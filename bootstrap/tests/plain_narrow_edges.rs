@@ -138,18 +138,18 @@ fn a_text_in_the_short_code_of_http2_is_read_from_the_first_bit_of_each_byte_to_
 const GREATEST: u64 = i64::MAX as u64;
 
 /// A program that makes a connection, a listener, and a socket of each handle,
-/// and a file of it, and prints what `release` gives back for each, and what it
+/// and a file to read and one to write of it, and prints what `release` gives back for each, and what it
 /// prints. `std.net` and `std.fs` each have a `release`, so they are two
 /// programs.
 fn handles(values: &[u64]) -> [(String, String); 2] {
     let mut net = "use std.console (console, print)\nuse std.net (connection, listener, release, socket)\n\nfn main() <console, alloc> {\n".to_string();
-    let mut fs = "use std.console (console, print)\nuse std.fs (file, release)\n\nfn main() <console, alloc> {\n".to_string();
+    let mut fs = "use std.console (console, print)\nuse std.fs (file_to_read, file_to_write, release)\n\nfn main() <console, alloc> {\n".to_string();
     let (mut net_said, mut fs_said) = (String::new(), String::new());
     for v in values {
         net += &format!("  c{v} = release(connection({v}))\n  l{v} = release(listener({v}))\n  s{v} = release(socket({v}))\n  print(\"{{c{v}}} {{l{v}}} {{s{v}}}\")\n");
         net_said += &format!("{v} {v} {v}\n");
-        fs += &format!("  f{v} = release(file({v}))\n  print(\"{{f{v}}}\")\n");
-        fs_said += &format!("{v}\n");
+        fs += &format!("  r{v} = release(file_to_read({v}))\n  w{v} = release(file_to_write({v}))\n  print(\"{{r{v}}} {{w{v}}}\")\n");
+        fs_said += &format!("{v} {v}\n");
     }
     net += "}\n";
     fs += "}\n";
@@ -173,7 +173,7 @@ fn a_handle_at_the_greatest_descriptor_is_given_back_whole_and_the_next_number_i
             assert_eq!(printed(&source), said, "{source}");
         }
     });
-    for (module, made) in [("net", "connection"), ("net", "listener"), ("net", "socket"), ("fs", "file")] {
+    for (module, made) in [("net", "connection"), ("net", "listener"), ("net", "socket"), ("fs", "file_to_read"), ("fs", "file_to_write")] {
         let source = format!(
             "use std.{module} ({made}, release)\n\nfn main() {{\n  n = release({made}({}))\n}}\n",
             GREATEST + 1

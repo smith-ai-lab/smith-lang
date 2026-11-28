@@ -3,14 +3,26 @@ use std.int (narrow)
 use std.list (append, copy, push)
 use std.task (Descriptor, Handle, task)
 
-pub struct File {
+// A file open to read, which `open_file` gives, and one open to write, which
+// `create_file` gives. Each is its own type, so `write` of a file opened to read,
+// or `read` of one made to write, is refused where it is written.
+pub struct ReadFile {
   handle: Descriptor
   opened: bool
   pub path: str
 }
 
-without Copy for File
-without Discard for File
+without Copy for ReadFile
+without Discard for ReadFile
+
+pub struct WriteFile {
+  handle: Descriptor
+  opened: bool
+  pub path: str
+}
+
+without Copy for WriteFile
+without Discard for WriteFile
 
 pub enum FsError {
   missing: str
@@ -36,25 +48,26 @@ pub enum Mode {
 }
 
 pub effect fs {
-  pub fn open_file(path: str) -> Result[File, FsError]
-  pub fn create_file(path: str; mode: Mode = .plain) -> Result[File, FsError]
-  pub fn close_file(f: take File)
-  pub fn size(f: File) -> Result[Nat, FsError]
-  pub fn read(f: File, range: Range) -> Result[List[Byte], FsError] <alloc>
-  pub fn write(f: File, at: Nat, bytes: List[Byte]) -> Result[(), FsError]
+  pub fn open_file(path: str) -> Result[ReadFile, FsError]
+  pub fn create_file(path: str; mode: Mode = .plain) -> Result[WriteFile, FsError]
+  pub fn close_read(f: take ReadFile)
+  pub fn close_write(f: take WriteFile)
+  pub fn size(f: ReadFile) -> Result[Nat, FsError]
+  pub fn read(f: ReadFile, range: Range) -> Result[List[Byte], FsError] <alloc>
+  pub fn write(f: WriteFile, at: Nat, bytes: List[Byte]) -> Result[(), FsError]
 }
 
-pub fn open[T](path: str, body: fn(File) -> Result[T, FsError]) -> Result[T, FsError] <fs> {
+pub fn open[T](path: str, body: fn(ReadFile) -> Result[T, FsError]) -> Result[T, FsError] <fs> {
   f = try open_file(path)
   result = body(f)
-  close_file(take f)
+  close_read(take f)
   result
 }
 
-pub fn create[T](path: str, body: fn(File) -> Result[T, FsError]; mode: Mode = .plain) -> Result[T, FsError] <fs> {
+pub fn create[T](path: str, body: fn(WriteFile) -> Result[T, FsError]; mode: Mode = .plain) -> Result[T, FsError] <fs> {
   f = try create_file(path, mode: mode)
   result = body(f)
-  close_file(take f)
+  close_write(take f)
   result
 }
 
@@ -69,24 +82,38 @@ pub fn write_all(path: str, bytes: List[Byte]; mode: Mode = .plain) -> Result[()
   write(f, 0, bytes)
 }
 
-// A handler that a test writes makes a `File` from a number it chooses, and reads
-// the number back with `handle`. A file made so is not one the system opened, and
-// the system's handler refuses it.
-pub fn file(handle: Descriptor) -> File {
-  named(handle, "")
+// A handler that a test writes makes a `ReadFile` or a `WriteFile` from a number it
+// chooses, and reads the number back with `handle`. A file made so is not one the
+// system opened, and the system's handler refuses it.
+pub fn file_to_read(handle: Descriptor) -> ReadFile {
+  named_to_read(handle, "")
+}
+
+pub fn file_to_write(handle: Descriptor) -> WriteFile {
+  named_to_write(handle, "")
 }
 
 // A file that no system opened, with the path its errors name.
-fn named(handle: Descriptor, path: str) -> File {
-  File(handle: handle, opened: false, path: path)
+fn named_to_read(handle: Descriptor, path: str) -> ReadFile {
+  ReadFile(handle: handle, opened: false, path: path)
+}
+
+fn named_to_write(handle: Descriptor, path: str) -> WriteFile {
+  WriteFile(handle: handle, opened: false, path: path)
 }
 
 pub trait Held[T] {
   fn handle(x: T) -> Descriptor
 }
 
-impl Held[File] {
-  fn handle(x: File) -> Descriptor {
+impl Held[ReadFile] {
+  fn handle(x: ReadFile) -> Descriptor {
+    x.handle
+  }
+}
+
+impl Held[WriteFile] {
+  fn handle(x: WriteFile) -> Descriptor {
     x.handle
   }
 }
@@ -98,8 +125,16 @@ pub trait Release[T] {
   fn release(x: take T) -> Descriptor
 }
 
-impl Release[File] {
-  fn release(x: take File) -> Descriptor {
+impl Release[ReadFile] {
+  fn release(x: take ReadFile) -> Descriptor {
+    h = x.handle
+    __consume(take x)
+    h
+  }
+}
+
+impl Release[WriteFile] {
+  fn release(x: take WriteFile) -> Descriptor {
     h = x.handle
     __consume(take x)
     h
@@ -152,8 +187,8 @@ fn failure(path: str, call: str, given: i64) -> FsError <alloc> {
   }
 }
 
-fn not_opened(f: File, call: str) -> FsError <alloc> {
-  .failed((f.path, "{call}: handle {f.handle} is not one the system opened"))
+fn not_opened(path: str, handle: Descriptor, call: str) -> FsError <alloc> {
+  .failed((path, "{call}: handle {handle} is not one the system opened"))
 }
 
 // The path as the kernel reads it, ended by a zero byte, when no byte of it is
@@ -230,29 +265,31 @@ fn wait_to_write(fd: Descriptor) <task> {
 // exists, do not wait, and close at an exec, as Linux writes them or macOS does.
 // A task that a scheduler runs opens a file as one that does not wait, so that a
 // read that has to wait gives the task back to the scheduler.
-// What Windows opens: the path, the access (read, or write), and the disposition
-// (an existing file, or a new one that empties one that exists), and whether the
-// handle came.
-fn opened_on_windows(path: str, call: str, where: List[Byte], access: i64, how: i64) -> Result[File, FsError] <alloc> {
-  fd = __system(19, 0, where, access, how, 0, 0)
-  if fd < 0 { return .err(failure(path, call, fd)) }
-  .ok(File(handle: fd, opened: true, path: path))
-}
-
-fn system_open_file(path: str) -> Result[File, FsError] <alloc, task> {
+fn system_open_file(path: str) -> Result[ReadFile, FsError] <alloc, task> {
   where = try system_name(path)
-  if on_windows() { return opened_on_windows(path, "open", where, 2147483648, 3) }
+  // Windows is given the access, read, and the disposition, an existing file.
+  if on_windows() {
+    handle = __system(19, 0, where, 2147483648, 3, 0, 0)
+    if handle < 0 { return .err(failure(path, "open", handle)) }
+    return .ok(ReadFile(handle: handle, opened: true, path: path))
+  }
   mut flags: i64 = 524288
   if on_macos() { flags = 16777216 }
   if __scheduled() { flags = if on_macos() { 16777220 } else { 526336 } }
   fd = __system(19, -100, where, flags, 0, 0, 0)
   if fd < 0 { return .err(failure(path, "open", fd)) }
-  .ok(File(handle: fd, opened: true, path: path))
+  .ok(ReadFile(handle: fd, opened: true, path: path))
 }
 
-fn system_create_file(path: str, mode: Mode) -> Result[File, FsError] <alloc, task> {
+fn system_create_file(path: str, mode: Mode) -> Result[WriteFile, FsError] <alloc, task> {
   where = try system_name(path)
-  if on_windows() { return opened_on_windows(path, "create", where, 1073741824, 2) }
+  // Windows is given the access, write, and the disposition, a new file that
+  // empties one that exists, and a file there has no mode.
+  if on_windows() {
+    handle = __system(19, 0, where, 1073741824, 2, 0, 0)
+    if handle < 0 { return .err(failure(path, "create", handle)) }
+    return .ok(WriteFile(handle: handle, opened: true, path: path))
+  }
   mut flags: i64 = 524865
   if on_macos() { flags = 16778753 }
   if __scheduled() { flags = if on_macos() { 16778757 } else { 526913 } }
@@ -265,10 +302,17 @@ fn system_create_file(path: str, mode: Mode) -> Result[File, FsError] <alloc, ta
       return .err(failure(path, "create", made))
     }
   }
-  .ok(File(handle: fd, opened: true, path: path))
+  .ok(WriteFile(handle: fd, opened: true, path: path))
 }
 
-fn system_close_file(f: take File) {
+fn system_close_read(f: take ReadFile) {
+  h = f.handle
+  opened = f.opened
+  __consume(take f)
+  if opened { _ = __system(28, h, 0, 0, 0, 0, 0) }
+}
+
+fn system_close_write(f: take WriteFile) {
   h = f.handle
   opened = f.opened
   __consume(take f)
@@ -301,8 +345,8 @@ fn probe(fd: i64) -> i64 <alloc> {
   __system(23, fd, nothing, 0, 0, 0, 0)
 }
 
-fn system_size(f: File) -> Result[Nat, FsError] <alloc> {
-  if not f.opened { return .err(not_opened(f, "size")) }
+fn system_size(f: ReadFile) -> Result[Nat, FsError] <alloc> {
+  if not f.opened { return .err(not_opened(f.path, f.handle, "size")) }
   asked = probe(f.handle)
   if asked == 0 - 21 { return .err(failure(f.path, "size", asked)) }
   end = end_of(f.handle)
@@ -320,8 +364,8 @@ fn would_block() -> i64 {
   if on_macos() { 0 - 35 } else { 0 - 11 }
 }
 
-fn system_read(f: File, range: Range) -> Result[List[Byte], FsError] <alloc, task> {
-  if not f.opened { return .err(not_opened(f, "read")) }
+fn system_read(f: ReadFile, range: Range) -> Result[List[Byte], FsError] <alloc, task> {
+  if not f.opened { return .err(not_opened(f.path, f.handle, "read")) }
   mut last: Nat = range.end
   asked = probe(f.handle)
   if asked == 0 - 21 { return .err(failure(f.path, "read", asked)) }
@@ -377,8 +421,8 @@ fn tail(xs: List[Byte], from: Nat) -> List[Byte] <alloc> {
   made
 }
 
-fn system_write(f: File, at: Nat, bytes: List[Byte]) -> Result[(), FsError] <alloc, task> {
-  if not f.opened { return .err(not_opened(f, "write")) }
+fn system_write(f: WriteFile, at: Nat, bytes: List[Byte]) -> Result[(), FsError] <alloc, task> {
+  if not f.opened { return .err(not_opened(f.path, f.handle, "write")) }
   mut done: Nat = 0
   mut stream = false
   // What is left to send once a write has sent only a part: the bytes are sent
@@ -481,7 +525,7 @@ pub fn memory_fs[T](files: take Files, body: fn() -> T <fs>) -> T <alloc> {
   fs(
     open_file: fn(path) {
       match found(held, path) {
-        .some(i) { .ok(named(i, path)) }
+        .some(i) { .ok(named_to_read(i, path)) }
         .none { .err(.missing(path)) }
       }
     },
@@ -489,21 +533,22 @@ pub fn memory_fs[T](files: take Files, body: fn() -> T <fs>) -> T <alloc> {
       match found(held, path) {
         .some(i) {
           held = holding(held, i, [])
-          .ok(named(i, path))
+          .ok(named_to_write(i, path))
         }
         .none {
           room: Option[Descriptor] = narrow(held.size)
           match room {
             .some(at) {
               held = push(take held, MemoryFile(path: path, bytes: []))
-              .ok(named(at, path))
+              .ok(named_to_write(at, path))
             }
             .none { .err(.failed((path, "create: no place for another file"))) }
           }
         }
       }
     },
-    close_file: fn(f) { n = release(take f) },
+    close_read: fn(f) { n = release(take f) },
+    close_write: fn(f) { n = release(take f) },
     size: fn(f) {
       at = handle(f)
       if at < held.size { .ok(held[at].bytes.size) } else { .err(.failed((f.path, "size: no such file"))) }

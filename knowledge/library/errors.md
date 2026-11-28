@@ -69,8 +69,8 @@ Where `photo.jpg` is not there, this writes `photo.jpg: no such file` to standar
 
 | Module | Error | Each case holds |
 | --- | --- | --- |
-| [`std.fs`](fs.md) | `FsError` | The path the operation was given, or the one the `File` was opened with |
+| [`std.fs`](fs.md) | `FsError` | The path the operation was given, or the one the `ReadFile` or `WriteFile` was opened with |
 | [`std.net`](net.md) | `NetError` | The host and the port, as `example.com:80`, that the operation was given, or the one the handle was opened with |
 | [`std.fetch`](fetch.md) | `FetchError` | The URL of the request |
 
-What a case holds is copied into it when the operation fails, so an operation that succeeds costs nothing for it. A handle that the error of a later operation names, as a `File` or a `Connection`, keeps what it was opened with.
+What a case holds is copied into it when the operation fails, so an operation that succeeds costs nothing for it. A handle that the error of a later operation names, as a `ReadFile` or a `Connection`, keeps what it was opened with.

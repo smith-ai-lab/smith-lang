@@ -1576,12 +1576,12 @@ impl<'a> Lowering<'a> {
         any
     }
 
-    /// Whether a value of the type holds a handle of `net`, or a `File`.
+    /// Whether a value of the type holds a handle of `net`, or a file of `fs`.
     fn holds_handle(&self, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
         let defs = self.typed.defs;
         let parts: Vec<Ty> = match ty {
             Ty::Struct(s, _) if defs.handles.iter().any(|(h, _)| h == s) => return true,
-            Ty::Struct(s, _) if Some(*s) == defs.file_handle => return true,
+            Ty::Struct(s, _) if defs.files.iter().any(|(h, _)| h == s) => return true,
             Ty::Struct(s, args) => defs.fields[*s].iter().map(|t| t.subst(args)).collect(),
             Ty::Enum(e, args) => (defs.cases[*e].iter().flatten())
                 .map(|t| t.subst(args))
@@ -1602,7 +1602,7 @@ impl<'a> Lowering<'a> {
         any
     }
 
-    /// Ends each handle of `net`, and each `File`, that a value holds, through
+    /// Ends each handle of `net`, and each file of `fs`, that a value holds, through
     /// the handler in force, where a task that was asked to end leaves.
     fn close_value(&mut self, out: &mut Out<'a>, ty: &Ty, values: &[form::Value]) {
         let defs = self.typed.defs;
@@ -1615,8 +1615,8 @@ impl<'a> Lowering<'a> {
                 self.end_handle(out, "net", end, ty, values);
                 return;
             }
-            Ty::Struct(s, _) if Some(*s) == defs.file_handle => {
-                self.end_handle(out, "fs", "close_file", ty, values);
+            Ty::Struct(s, _) if let Some((_, end)) = defs.files.iter().find(|(h, _)| h == s) => {
+                self.end_handle(out, "fs", end, ty, values);
                 return;
             }
             Ty::Struct(s, args) => defs.fields[*s].iter().map(|t| t.subst(args)).collect(),
