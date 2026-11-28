@@ -157,9 +157,9 @@ fn built(source: &[u8], target: Target) -> Result<Vec<u8>, Vec<Error>> {
 /// The hash of the compiler for the target in place `place`, which a part of
 /// each of two tests shares: it is the same for both, and is made once.
 fn hash_of_the_compiler(place: usize) -> &'static str {
-    static HASHES: OnceLock<Vec<OnceLock<String>>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| (0..PARTS).map(|_| OnceLock::new()).collect());
-    hashes[place].get_or_init(|| fingerprint_of(place, built))
+    static HASHES: OnceLock<Vec<crate::shared::Once<String>>> = OnceLock::new();
+    let hashes = HASHES.get_or_init(|| (0..PARTS).map(|_| crate::shared::Once::new()).collect());
+    hashes[place].get(|| fingerprint_of(place, built))
 }
 
 /// The hash of a compiler that builds as `build` says, for the target in

@@ -8,7 +8,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 
 use smith::lower;
 use smith::scalar::{
@@ -194,8 +193,8 @@ fn modules() -> Vec<Target> {
 /// Whether `node` is installed. A test that needs it says so and is skipped
 /// where it is not.
 fn node() -> bool {
-    static FOUND: OnceLock<bool> = OnceLock::new();
-    let found = *FOUND.get_or_init(|| {
+    static FOUND: crate::shared::Once<bool> = crate::shared::Once::new();
+    let found = *FOUND.get(|| {
         crate::clock::output_within(Command::new("node").arg("--version"), false)
             .is_ok_and(|o| o.status.success())
     });

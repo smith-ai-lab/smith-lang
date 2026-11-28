@@ -13,7 +13,6 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 
 use smith::lower;
 use smith::scalar::{self, Bits, Builder, Op, Outcome, Program, Stream, System};
@@ -81,8 +80,8 @@ fn support() -> PathBuf {
 /// Whether `node` and `miniflare` are installed. A test that needs them says
 /// so and is skipped where they are not.
 fn installed() -> bool {
-    static FOUND: OnceLock<bool> = OnceLock::new();
-    let found = *FOUND.get_or_init(|| {
+    static FOUND: crate::shared::Once<bool> = crate::shared::Once::new();
+    let found = *FOUND.get(|| {
         let node = crate::clock::output_within(Command::new("node").arg("--version"), false)
             .is_ok_and(|o| o.status.success());
         node && support().join("node_modules/miniflare").is_dir()
@@ -209,8 +208,8 @@ fn generated() -> Vec<(String, Vec<u8>, Outcome)> {
 /// build` for that target, to a program that ends with a status, and to the
 /// generated programs, with what the evaluator says for the last two.
 fn run() -> &'static (BTreeMap<String, Answer>, BTreeMap<String, Outcome>) {
-    static RUN: OnceLock<(BTreeMap<String, Answer>, BTreeMap<String, Outcome>)> = OnceLock::new();
-    RUN.get_or_init(|| {
+    static RUN: crate::shared::Once<(BTreeMap<String, Answer>, BTreeMap<String, Outcome>)> = crate::shared::Once::new();
+    RUN.get(|| {
         let dir = folder("worker");
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases/hello.smith");
         std::fs::copy(&source, dir.join("hello.smith")).unwrap();
