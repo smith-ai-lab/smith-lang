@@ -35,8 +35,8 @@ pub const ONCE: &[Test] = &[
         a_file_a_task_holds_when_it_fails_is_closed_by_the_handler_once,
     ),
     (
-        "a_cancelled_task_closes_the_file_of_memory_fs_as_release",
-        a_cancelled_task_closes_the_file_of_memory_fs_as_release,
+        "a_cancelled_task_closes_each_file_of_memory_fs_through_the_operation_of_its_kind",
+        a_cancelled_task_closes_each_file_of_memory_fs_through_the_operation_of_its_kind,
     ),
 ];
 
@@ -237,13 +237,14 @@ fn outer(n: 0..1000) -> u64 <fs, alloc> {
     );
 }
 
-/// Under `memory_fs` the closing is the handler's `release`, which a file of
-/// the memory ends without a system call, so a cancelled task that holds a file
-/// it opened and one it created leaves no file open, and the program ends.
-fn a_cancelled_task_closes_the_file_of_memory_fs_as_release() {
+/// Under `memory_fs` a cancelled task that holds a file it opened and one it
+/// created closes each through the operation of its kind: a handler between
+/// the tasks and `memory_fs` says each close it is asked and hands the file to
+/// the `close_read` or `close_write` of `memory_fs`, and the program ends.
+fn a_cancelled_task_closes_each_file_of_memory_fs_through_the_operation_of_its_kind() {
     let source = "use std.bits (u64)
 use std.console (console, print)
-use std.fs (MemoryFile, close_read, close_write, create_file, fs, memory_fs, open_file)
+use std.fs (MemoryFile, close_read, close_write, create_file, fs, memory_fs, open_file, read, size, write)
 use std.instant (ms)
 use std.task (spawn, task, test_ready, test_ready_by, test_scheduler_with_io)
 
@@ -277,10 +278,30 @@ fn run() -> u64 <fs, diverge, alloc> {
   1
 }
 
+fn telling[T](body: fn() -> T <fs>) -> T <fs, console, alloc> {
+  fs(
+    open_file: fn(path) { open_file(path) },
+    create_file: fn(path, mode) { create_file(path, mode: mode) },
+    close_read: fn(f) {
+      print(\"closed read {f.path}\")
+      close_read(take f)
+    },
+    close_write: fn(f) {
+      print(\"closed write {f.path}\")
+      close_write(take f)
+    },
+    size: fn(f) { size(f) },
+    read: fn(f, range) { read(f, range) },
+    write: fn(f, at, bytes) { write(f, at, bytes) },
+    body: body,
+  )
+}
+
 fn main() <console, alloc, diverge, fs> {
   with memory_fs([MemoryFile(path: \"a\", bytes: [1])])
+  with telling()
   print(\"{run()}\")
 }
 ";
-    assert_eq!(said(source), ["1"]);
+    assert_eq!(sorted(said(source)), ["1", "closed read a", "closed write b"]);
 }
