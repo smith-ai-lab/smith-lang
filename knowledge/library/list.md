@@ -10,6 +10,7 @@ built:
   - "`loop v in xs` over a `List` of any type, which is built as [`loop`](../language/loop.md) says"
   - "`==` of two lists of one type, and `Fmt` and `Repr` of a list, each as its element has them, alone and inside a struct, a tuple, an `Option`, or another list; the same for a `Slice`"
   - "a pattern in brackets in a `match` on a `List`, which matches a list of exactly that many elements, each part being any pattern, a bare name at the end taking the whole list"
+  - "an element of a `mut` list assigned as `xs[i] = e`, as [Indexing](../language/indexing.md#assigning-an-element) says"
   - "not `items`, slicing, summing, or a name for an element that cannot be copied in a pattern in brackets"
 ---
 
