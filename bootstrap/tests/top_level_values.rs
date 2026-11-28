@@ -419,7 +419,7 @@ pub fn listed(g: &mut Gen) -> Listed {
         .map(|r| format!("[{}]", r.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")))
         .collect();
     let source = format!(
-        "use std.bits (u64)\nuse std.console (console, print)\nuse std.list (freeze, push)\n\nkeywords: List[str] = [{}]\n\ngrid: List[List[u64]] = [{}]\n\nnames: Slice[str] = freeze([{}])\n\nfn main() <console, alloc> {{\n  loop k in keywords {{\n    print(k)\n  }}\n  loop row in grid {{\n    loop x in row {{\n      print(\"{{x}}\")\n    }}\n    print(\"-\")\n  }}\n  loop n in names {{\n    print(n)\n  }}\n  mut more = keywords\n  more = push(take more, \"end\")\n  mut longer = grid\n  longer = push(take longer, [1])\n  print(\"{{more.size}} {{keywords.size}} {{longer.size}} {{grid.size}}\")\n}}\n",
+        "use std.bits (u64)\nuse std.console (console, print)\nuse std.list (freeze, push)\n\nkeywords: List[str] = [{}]\n\ngrid: List[List[u64]] = [{}]\n\nnames: Slice[str] = freeze([{}])\n\nfn main() <console, alloc> {{\n  loop k in keywords {{\n    print(k)\n  }}\n  loop row in grid {{\n    loop x in row {{\n      print(\"{{x}}\")\n    }}\n    print(\"-\")\n  }}\n  loop n in names {{\n    print(n)\n  }}\n  mut more = keywords\n  push(mut more, \"end\")\n  mut longer = grid\n  push(mut longer, [1])\n  print(\"{{more.size}} {{keywords.size}} {{longer.size}} {{grid.size}}\")\n}}\n",
         quoted(&texts),
         lists.join(", "),
         quoted(&words),
@@ -476,7 +476,7 @@ fn every_executable_gives_each_element_of_a_list_at_the_top_level_of_texts_or_of
 /// A list read from the top level and pushed to is copied first, so the value
 /// is what it was the next time it is read.
 fn a_list_at_the_top_level_that_is_pushed_to_is_copied_and_stays_as_it_was() {
-    let source = "use std.bits (u64)\nuse std.console (console, print)\nuse std.list (push)\n\ntable: List[u64] = [1, 2, 3]\n\nfn grown() -> List[u64] <alloc> {\n  mut xs = table\n  xs = push(take xs, 4)\n  xs\n}\n\nfn main() <console, alloc> {\n  xs = grown()\n  print(\"{xs.size} {table.size}\")\n}\n";
+    let source = "use std.bits (u64)\nuse std.console (console, print)\nuse std.list (push)\n\ntable: List[u64] = [1, 2, 3]\n\nfn grown() -> List[u64] <alloc> {\n  mut xs = table\n  push(mut xs, 4)\n  xs\n}\n\nfn main() <console, alloc> {\n  xs = grown()\n  print(\"{xs.size} {table.size}\")\n}\n";
     assert_eq!(printed(source), "4 3\n");
 }
 
