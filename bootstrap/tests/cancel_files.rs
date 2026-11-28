@@ -152,8 +152,8 @@ fn a_cancelled_task_closes_both_files_of_a_struct_it_holds() {
 
 const LIST: &str = "fn hold_list(n: 0..1000) -> List[WriteFile] <fs, task, alloc> {
   mut fs: List[WriteFile] = []
-  fs = push(take fs, file_to_write(n))
-  fs = push(take fs, file_to_write(n + 1))
+  push(mut fs, file_to_write(n))
+  push(mut fs, file_to_write(n + 1))
   test_ready(n)
   fs
 }
@@ -198,7 +198,7 @@ fn a_file_a_task_holds_when_it_fails_is_closed_by_the_handler_once() {
     let functions = "fn eat() -> u64 <alloc> {
   mut xs: List[u64] = []
   loop i in 0..9223372036854775807 {
-    xs = push(take xs, i)
+    push(mut xs, i)
   }
   0
 }
