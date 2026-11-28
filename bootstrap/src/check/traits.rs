@@ -1888,9 +1888,9 @@ impl<'a> Checker<'a> {
         let refused = self.refusals;
         let mistakes = self.errors.len();
         // A call that changes a value with `mut` gives back what it is
-        // passed, so what it gives is settled by its arguments alone.
+        // passed, which its arguments settle, and what its function gives,
+        // which its place settles too.
         let gives_back = call.args.iter().any(|a| a.given_back);
-        let want = if gives_back { &Want::Any } else { want };
         let mut sol = self.arguments(body, call, sig, false, Some((k, want)), None);
         let reported = std::mem::replace(&mut self.no_impl, outer);
         if gives_back && self.errors.len() > mistakes {

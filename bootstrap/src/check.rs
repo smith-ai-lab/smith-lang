@@ -9634,7 +9634,10 @@ impl<'a> Checker<'a> {
                             });
                             needed
                         }
-                        None => self.expr(body, value, &Want::Any),
+                        None => {
+                            let want = self.kept_place(body, pattern, value, stmts.get(i + 1));
+                            self.expr(body, value, &want)
+                        }
                     };
                     let gives = self.not_stored(value, gives);
                     let mut binds = Vec::new();
@@ -9656,6 +9659,53 @@ impl<'a> Checker<'a> {
             };
         }
         end
+    }
+
+    /// What a call that passes `mut` and keeps what its function gives, which
+    /// is lowered to taking apart what it gives back, is wanted to give: the
+    /// places it gives back are settled by its arguments, and what its
+    /// function gives by the place it is kept in, as for any call. That place
+    /// is a binding written with a type, which is the statement after, or a
+    /// `mut` that it is assigned to.
+    fn kept_place(
+        &mut self,
+        body: &Body,
+        pattern: &Pattern,
+        value: &Expr,
+        next: Option<&Stmt>,
+    ) -> Want {
+        let (Expr::Call(call), Pattern::Tuple { items, .. }) = (value, pattern) else {
+            return Want::Any;
+        };
+        let Some(Pattern::Bind { name: kept, .. }) = items.last() else {
+            return Want::Any;
+        };
+        if !call.args.iter().any(|a| a.keeps) {
+            return Want::Any;
+        }
+        let placed = match next {
+            Some(Stmt::Define {
+                ty: Some(t),
+                value: Expr::Name { name, .. },
+                ..
+            }) if name == kept => {
+                // The binding reports what is wrong with its type itself.
+                let before = self.errors.len();
+                let t = self.ty(t, body.scope);
+                self.errors.truncate(before);
+                t
+            }
+            _ if body.vars.iter().any(|v| v == kept) => {
+                match body.names.iter().rfind(|(n, _)| n == kept) {
+                    Some((_, t)) => t.clone(),
+                    None => return Want::Any,
+                }
+            }
+            _ => return Want::Any,
+        };
+        let mut parts = vec![Ty::Unknown; items.len() - 1];
+        parts.push(placed);
+        Want::Ty(Ty::Tuple(parts))
     }
 
     /// Reports a value of type `ty` that holds a function, which a binding
