@@ -1,0 +1,35 @@
+use std.console (console, print)
+use std.bits (u8)
+
+struct Cursor {
+  at: u8
+}
+
+// What the body ends with changes `c`, and the change is given back.
+fn next(c: mut Cursor) -> u8 {
+  if c.at < 9 {
+    c.at = c.at + 1
+    c.at
+  } else {
+    9
+  }
+}
+
+// So does what a `return` gives.
+fn skip(c: mut Cursor, by: u8) -> bool {
+  if by == 0 { return false }
+  return if c.at < 9 {
+    c.at = c.at + 1
+    true
+  } else {
+    false
+  }
+}
+
+fn main() <console, alloc> {
+  mut c = Cursor(at: 0)
+  t = next(mut c)
+  print("{c.at} {t}")
+  moved = skip(mut c, 1)
+  print("{c.at} {moved}")
+}

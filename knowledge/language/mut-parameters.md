@@ -5,7 +5,7 @@ description: A mut parameter, which a function changes for its caller, means tak
 status: partial
 built:
   - "`mut` before a parameter's type, lowered to taking the value and giving it back, so a call that changes a value is built to the code of the call that takes it and assigns what it gives back"
-  - "a function with a `mut` parameter that gives a result, lowered to giving the values back before the result, and its call on a line of its own or as the whole right-hand side of a binding or an assignment, with a call anywhere else refused with where it may stand, and a result that nothing uses refused as any such value is"
+  - "a function with a `mut` parameter that gives a result, lowered to giving the values back before the result, which is worked out first, at the end of the body and at each `return`, and its call on a line of its own or as the whole right-hand side of a binding or an assignment, with a call anywhere else refused with where it may stand, and a result that nothing uses refused as any such value is"
   - "`f(mut x)` on a line of its own, of a `mut`, a field of one, or an item of a list held by one, and of several places that do not overlap"
   - "a call that leaves out `mut` where the parameter is `mut` refused with the call to write, `mut` where the parameter is not refused, and what is not a `mut`, a field, or an item refused"
   - "one place passed twice, or a place and a part of it, refused"
@@ -91,7 +91,7 @@ fn main() <console, alloc> {
 }
 ```
 
-This prints `2 1`. Such a function means taking the value and giving it back before what the body gives: `fn next(c: mut Cursor) -> u8` is `fn next(c: take Cursor) -> (Cursor, u8)`, with each `return v` giving `(c, v)`, and `t = next(mut c)` is `(c, t) = next(c)`. With several `mut` parameters, they are given back in their order before the result. They are built to the same code.
+This prints `2 1`. Such a function means taking the value and giving it back before what the body gives: `fn next(c: mut Cursor) -> u8` is `fn next(c: take Cursor) -> (Cursor, u8)`, with each `return v` giving `(c, v)`, and `t = next(mut c)` is `(c, t) = next(c)`. What the body ends with, and the value of each `return`, is worked out before `c` is given back, so a change it makes to `c` is in what the caller gets. With several `mut` parameters, they are given back in their order before the result. They are built to the same code.
 
 What the function gives is used as any value is. It is bound or assigned by the whole line, as `t = next(mut c)`, `mut t = next(mut c)`, or `d.last = next(mut c)`, and `show(next(mut c))` is refused. `next(mut c)` on a line of its own is refused, as a `u8` that nothing uses is, and `_ = next(mut c)` throws it away. A function that gives nothing is called on a line of its own, and binding or assigning its call is refused.
 
