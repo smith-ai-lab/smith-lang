@@ -84,6 +84,7 @@ fn lower_with(typed: &Typed, start: Instance, tasks: bool) -> Result<form::Progr
         poll_any: None,
         polling: HashMap::new(),
         detaches: Vec::new(),
+        drawn_ats: Vec::new(),
         asking: false,
         closing: false,
         defining_frame: false,
@@ -111,6 +112,7 @@ fn lower_with(typed: &Typed, start: Instance, tasks: bool) -> Result<form::Progr
             // that is lowered later may be the first to name.
             Body::PollAny => frames::poll_any_stub(&[]),
             Body::Detach(ty, asked) => lowering.detach_function(&ty, asked),
+            Body::DrawnAt(ty) => lowering.drawn_at(&ty),
         });
     }
     if let Some(at) = lowering.poll_any {
@@ -175,6 +177,9 @@ enum Body {
     /// The function that detaches each child a value of the type holds, which
     /// the compiler writes for the type as it writes `<eq[T]>`.
     Detach(Ty, bool),
+    /// The `Random` given to the type, drawn from a key at a depth of cases of
+    /// enums, which the compiler writes for a type whose draw is bounded by it.
+    DrawnAt(Ty),
 }
 
 struct Lowering<'a> {
@@ -211,6 +216,8 @@ struct Lowering<'a> {
     /// The function that detaches the children a value of each type holds, by
     /// its place among the program's functions.
     detaches: Vec<(Ty, bool, usize)>,
+    /// The place of the function that draws a value of each type at a depth.
+    drawn_ats: Vec<(Ty, usize)>,
     /// Whether a child that is dropped is asked to end, as it is where a task that
     /// is asked to end leaves, and not only detached.
     asking: bool,
@@ -1441,6 +1448,9 @@ impl<'a> Lowering<'a> {
             Body::Detach(ty, asked) => (self.detaches.iter())
                 .find(|(t, a, _)| t == ty && a == asked)
                 .map(|&(_, _, at)| at),
+            Body::DrawnAt(ty) => (self.drawn_ats.iter())
+                .find(|(t, _)| t == ty)
+                .map(|&(_, at)| at),
             Body::Lambda(_) | Body::Starter(_) => None,
         };
         found.unwrap_or_else(|| self.add(body))
@@ -1459,6 +1469,7 @@ impl<'a> Lowering<'a> {
             Body::Runtime(kind) => self.runtimes.push((kind.clone(), at)),
             Body::PollAny => self.poll_any = Some(at),
             Body::Detach(ty, asked) => self.detaches.push((ty.clone(), *asked, at)),
+            Body::DrawnAt(ty) => self.drawn_ats.push((ty.clone(), at)),
             Body::Lambda(_) | Body::Starter(_) => {}
         }
         self.bodies.push(body);

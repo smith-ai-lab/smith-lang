@@ -8,7 +8,6 @@ use std.utf8 (utf8)
 pub struct Key {
   a: u64
   b: u64
-  depth: u64
 }
 
 without Copy for Key
@@ -61,23 +60,7 @@ pub fn threefry(counter: Words, key: Words) -> Words {
   inject(x, third, key.first, 5)
 }
 
-fn key_of(words: Words) -> Key { Key(a: words.first, b: words.second, depth: 0) }
-
-// A key that `split` gives of `parent`, the first or the second, which is as
-// deep as its parent.
-fn child_of(words: Words, parent: Key, second: bool) -> Key {
-  Key(a: words.first, b: words.second, depth: parent.depth)
-}
-
-// The key, one level deeper: a part of a value of an enum's case is drawn from
-// it, so that a type that holds itself is drawn to a bounded depth.
-fn random_deeper(key: take Key) -> Key {
-  Key(a: key.a, b: key.b, depth: wrapping_add(key.depth, 1))
-}
-
-// How deep the key is: how many cases of enums the value it is drawn for is
-// held in.
-fn random_depth(key: Key) -> u64 { key.depth }
+fn key_of(words: Words) -> Key { Key(a: words.first, b: words.second) }
 
 pub fn seeded(seed: u64) -> Key {
   key_of(threefry(Words(first: 3, second: 0), Words(first: seed, second: 0)))
@@ -100,7 +83,7 @@ pub fn standard_normal(key: take Key) -> f32 {
 
 pub fn split(key: take Key) -> (Key, Key) {
   at = Words(first: key.a, second: key.b)
-  (child_of(threefry(Words(first: 1, second: 0), at), key, false), child_of(threefry(Words(first: 2, second: 0), at), key, true))
+  (key_of(threefry(Words(first: 1, second: 0), at)), key_of(threefry(Words(first: 2, second: 0), at)))
 }
 
 fn widen(b: Byte) -> u64 { b }

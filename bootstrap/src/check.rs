@@ -166,14 +166,7 @@ fn random_reached(file: &File, reached: &[Item]) -> Option<usize> {
 
 /// The functions of `std.random` that the `Random` a type is given draws
 /// with, which are read with the trait and checked when a program reaches it.
-const RANDOM_DRAWS: &[&str] = &[
-    "split",
-    "bits",
-    "random_offset",
-    "random_float_bits",
-    "random_deeper",
-    "random_depth",
-];
+const RANDOM_DRAWS: &[&str] = &["split", "bits", "random_offset", "random_float_bits"];
 
 /// The items of the standard library that the compiler finds by name, as
 /// `library_item` does, and so are read with their module.
@@ -4067,29 +4060,22 @@ fn tested_random() -> &'static str {
         let mut text = library_text("random").to_string();
         let changes = [
             (
-                "pub struct Key {\n  a: u64\n  b: u64\n  depth: u64\n}",
-                "pub struct Key {\n  a: u64\n  b: u64\n  depth: u64\n  place: u64\n  record: u64\n}",
+                "pub struct Key {\n  a: u64\n  b: u64\n}",
+                "pub struct Key {\n  a: u64\n  b: u64\n  place: u64\n  record: u64\n}",
             ),
             (
-                "Key(a: words.first, b: words.second, depth: 0) }",
-                "Key(a: words.first, b: words.second, depth: 0, place: 0, record: 0) }",
-            ),
-            (
-                "  Key(a: words.first, b: words.second, depth: parent.depth)\n",
-                "  below = wrapping_add(wrapping_mul(parent.place, 2), if second { 2 } else { 1 })\n  Key(a: words.first, b: words.second, depth: parent.depth, place: below, record: parent.record)\n",
-            ),
-            (
-                "  Key(a: key.a, b: key.b, depth: wrapping_add(key.depth, 1))\n",
-                "  Key(a: key.a, b: key.b, depth: wrapping_add(key.depth, 1), place: key.place, record: key.record)\n",
+                "fn key_of(words: Words) -> Key { Key(a: words.first, b: words.second) }",
+                "fn key_of(words: Words) -> Key { Key(a: words.first, b: words.second, place: 0, record: 0) }",
             ),
             (
                 "pub fn bits(key: take Key) -> u64 {\n  threefry(Words(first: 0, second: 0), Words(first: key.a, second: key.b)).first\n}",
                 "pub fn bits(key: take Key) -> u64 {\n  drawn = threefry(Words(first: 0, second: 0), Words(first: key.a, second: key.b)).first\n  if key.record == 0 { drawn } else { __choice(key.record, key.place, drawn) }\n}",
             ),
             (
-                "use std.list (freeze, push)\n",
-                "use std.list (copy, freeze, push)\n",
+                "  (key_of(threefry(Words(first: 1, second: 0), at)), key_of(threefry(Words(first: 2, second: 0), at)))",
+                "  below = wrapping_mul(key.place, 2)\n  (child(threefry(Words(first: 1, second: 0), at), wrapping_add(below, 1), key.record), child(threefry(Words(first: 2, second: 0), at), wrapping_add(below, 2), key.record))",
             ),
+            ("use std.list (freeze, push)\n", "use std.list (copy, freeze, push)\n"),
             (
                 "use std.int (wrapping_add, wrapping_shift_left, wrapping_sub)",
                 "use std.int (wrapping_add, wrapping_mul, wrapping_shift_left, wrapping_sub)",

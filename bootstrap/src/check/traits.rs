@@ -1249,7 +1249,7 @@ impl<'a> Defs<'a> {
             Ty::Int(_) => &["random_offset"],
             Ty::Float(_) => &["random_float_bits"],
             Ty::Nothing => &[],
-            Ty::Enum(..) => &["split", "bits", "random_deeper", "random_depth"],
+            Ty::Enum(..) => &["split", "bits"],
             _ => &["split"],
         };
         let mut out: Vec<Instance> = (names.iter())
@@ -1277,6 +1277,26 @@ impl<'a> Defs<'a> {
         (self.file.functions.iter())
             .position(|f| f.name == name && module_of(f.pos) == home)
             .unwrap_or_else(|| panic!("`{name}` of std.random"))
+    }
+
+    /// Whether drawing a value of `t` reaches an enum that holds itself, whose
+    /// draw is bounded by how deep it is, so that a draw of `t` is told it.
+    pub(super) fn draws_deeper(&self, t: &Ty, seen: &mut Vec<Ty>) -> bool {
+        if seen.contains(t) {
+            return false;
+        }
+        seen.push(t.clone());
+        match t {
+            Ty::Enum(e, args) => (self.cases[*e].iter().flatten()).any(|held| {
+                let held = held.subst(args);
+                self.holds_enum(&held, *e, &mut Vec::new()) || self.draws_deeper(&held, seen)
+            }),
+            Ty::Struct(s, args) => {
+                (self.data_types(*s, args).iter()).any(|field| self.draws_deeper(field, seen))
+            }
+            Ty::Tuple(items) => items.iter().any(|i| self.draws_deeper(i, seen)),
+            _ => false,
+        }
     }
 
     /// Whether a value of `t`, with the types `args`, can hold a value of the
