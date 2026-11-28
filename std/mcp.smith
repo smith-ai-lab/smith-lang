@@ -62,31 +62,28 @@ fn has(named: List[(str, RawJson)], name: str) -> bool {
 }
 
 impl Deserialize[Members] {
-  fn read[R: Reader](from: take R) -> (R, Result[Members, ReadError]) <alloc> {
-    (opened, began) = Reader.structure(take from, "Members")
+  fn read[R: Reader](from: mut R) -> Result[Members, ReadError] <alloc> {
+    began = Reader.structure(mut from, "Members")
     match began {
-      .err(e) { return (opened, Result.err(e)) }
+      .err(e) { return Result.err(e) }
       .ok(u) { }
     }
-    mut r = opened
     mut named: List[(str, RawJson)] = []
     loop round in 0..4294967296 {
-      (after, got) = Reader.field(take r)
-      r = after
+      got = Reader.field(mut from)
       match got {
-        .err(e) { return (r, Result.err(e)) }
+        .err(e) { return Result.err(e) }
         .ok(next) {
           match next {
             .none { break }
             .some(name) {
               if has(named, name) {
-                (w, e) = fail(take r, .twice(name))
-                return (w, Result.err(e))
+                e = fail(mut from, .twice(name))
+                return Result.err(e)
               }
-              (w, value): (R, Result[RawJson, ReadError]) = Deserialize.read(take r)
-              r = w
+              value: Result[RawJson, ReadError] = Deserialize.read(mut from)
               match value {
-                .err(e) { return (r, Result.err(e)) }
+                .err(e) { return Result.err(e) }
                 .ok(v) { push(mut named, (name, v)) }
               }
             }
@@ -94,7 +91,7 @@ impl Deserialize[Members] {
         }
       }
     }
-    (r, Result.ok(Members(named: named)))
+    Result.ok(Members(named: named))
   }
 }
 
