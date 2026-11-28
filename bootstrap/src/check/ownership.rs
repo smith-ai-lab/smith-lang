@@ -1433,9 +1433,33 @@ impl<'a> Walk<'a> {
                     name,
                     fields,
                     value,
+                    at,
                     ..
                 } => {
                     self.eval(st, value, Flow::Stored);
+                    // An element of a list is written where the list is, which
+                    // a lent list shares with what lent it.
+                    if let Some(element) = at
+                        && matches!(self.types.get(&addr(&element.0)), Some(Ty::List(_)))
+                        && let Some(by) = self.lent.get(name).cloned()
+                        && let Some(error) = self.error(
+                            element.0.pos(),
+                            format!("`{name}` is lent to {by}, and an element of a lent list cannot be assigned"),
+                        )
+                    {
+                        error.fix = Some(format!("write `take` before the type of `{name}`"));
+                    }
+                    // The element an assignment replaces is dropped.
+                    if let Some(element) = at
+                        && let Some(Ty::List(of)) = self.types.get(&addr(&element.0)).cloned()
+                        && has((self.defs, self.scope), DISCARD, &of[0], &mut Vec::new()).is_err()
+                    {
+                        let ty = self.defs.describe(&of[0], self.scope);
+                        self.error(
+                            element.0.pos(),
+                            format!("assigning an element of `{name}` drops the one it held, and {ty} cannot be dropped"),
+                        );
+                    }
                     // The value a name held is dropped where another takes its
                     // place, unless it was handed on, and the name owns the new.
                     if let (

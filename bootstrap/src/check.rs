@@ -9596,7 +9596,7 @@ impl<'a> Checker<'a> {
                     // as when it is read.
                     if let (Some(at), Some(held)) = (at, &needed) {
                         needed = match held {
-                            Ty::Array(..) | Ty::Matrix(..) => {
+                            Ty::Array(..) | Ty::Matrix(..) | Ty::List(_) => {
                                 Some(self.index(body, &at.0, &at.1, *pos))
                             }
                             Ty::Unknown => None,

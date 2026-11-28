@@ -8,7 +8,8 @@ built:
   - "an array whose size is in its type, `a[i]` read and `a[i] = e` assigned of a `mut`, which compile when `arith` proves `i` below the size, from the type of the index, an `if`, or a `requires`, and are refused with `cannot prove that `3 < 3`` otherwise"
   - "a matrix read as `m[r, c]` and assigned as `m[r, c] = e` of a `mut`, with one index for each size, each of which compiles when `arith` proves it below its size, and refused when the number of indices is not the number of sizes"
   - "`Index` in the prelude, as a trait a program implements for a type of its own: `x[i]` of that type is a call of the `at` its `impl` gives, which compiles where `valid` is proven, at the index, from a `valid` that is `true`, for a generic `impl` too, or a comparison of the index, and a type with no `impl` is refused with an error that names `Index`; a literal index is of the index type of the one `impl` the type has"
-  - "not an element of a list assigned, or `x[i]` of a type parameter that `Index` bounds"
+  - "an element of a `mut` list assigned as `xs[i] = e`, of a field as `v.f[i] = e`, or of a `mut` parameter, which compiles where `i < xs.size` is proven as a read is, and writes the list where it is; one that is lent, or whose elements have no `Discard`, is refused at the list, and the facts about the list are forgotten after it, so a second element is proven again"
+  - "not `x[i]` of a type parameter that `Index` bounds"
 ---
 
 # Indexing
@@ -156,13 +157,25 @@ fn bump(a: [3]f32) -> [3]f32 {
 
 `bump` gives `a` with its first element `1.0`, and the `a` that was passed is unchanged.
 
+An element of a `mut` [`List`](../library/list.md) is assigned the same way, where its index is proven as for a read, and the list changes where it is.
+
+```
+fn zeroed(xs: take List[Byte]) -> List[Byte] {
+  mut ys = xs
+  if 0 < ys.size { ys[0] = 0 }
+  ys
+}
+```
+
+A list is held by one name, so no other name sees the change. A list that is lent is shared with what lent it, so an element of one is not assigned: `fn zeroed(xs: List[Byte])` is refused at `ys[0]`, with the fix to write `take` before its type. The element that is replaced is dropped, so the elements of the list need [`Discard`](ownership.md#discard).
+
 ## The forms
 
 | Written | Means |
 | --- | --- |
 | `x[i]` | `at(x, i)`, the element at place `i`, compiled when `valid(x, i)` is proven |
 | `a[r, c]` | The element of a matrix at row `r` and column `c` |
-| `a[0] = e` | Assigns an element of a `mut` array |
+| `a[0] = e` | Assigns an element of a `mut` array or list |
 | `valid(x, i)` | Whether `x` has the index `i`, used to prove and never run |
 | `i: 0..n` on an index of size `n` | An index whose type proves it |
 | `loop i in 0..xs.size`, `if i < xs.size`, `requires i < xs.size` | The three ways to prove an index |

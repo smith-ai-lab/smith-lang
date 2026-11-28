@@ -2129,6 +2129,37 @@ impl<'a> Lowering<'a> {
                         result = Vec::new();
                         continue;
                     }
+                    // An element of a list is written where the list holds it,
+                    // as the list is held by this name alone.
+                    if let Some(element) = element
+                        && let list @ Ty::List(_) = self.typed.type_of(&element.0, env)
+                    {
+                        let held = self.expr(out, &element.0, env).1;
+                        let (at, number) = self.expr(out, &element.1, env);
+                        let place = match at {
+                            Ty::Int(t) if bits_of(t) == form::Bits::B64 => number[0],
+                            _ => out.widen(false, number[0]),
+                        };
+                        let scalars = self.element(&list);
+                        let (places, stride) = form::element(&scalars);
+                        let width = out.int(form::Bits::B64, i128::from(stride));
+                        let offset = out.binary(form::Binary::Mul, place, width);
+                        let address = out.binary(form::Binary::Add, held[0], offset);
+                        for ((ty, place), value) in scalars.iter().zip(places).zip(&value) {
+                            let to = out.moved(address, place);
+                            out.emit(
+                                form::Op::Store {
+                                    ty: *ty,
+                                    address: to,
+                                    value: *value,
+                                },
+                                Vec::new(),
+                            );
+                        }
+                        out.place = outer;
+                        result = Vec::new();
+                        continue;
+                    }
                     let (mut start, mut size) = self.offset(&ty, fields);
                     let mut value = value;
                     if let Some(element) = element {
