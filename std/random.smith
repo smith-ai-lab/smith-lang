@@ -90,11 +90,12 @@ fn widen(b: Byte) -> u64 { b }
 
 pub fn fresh() -> Key <entropy, alloc> {
   mut zeros: List[Byte] = []
-  loop i in 0..16 { zeros = push(take zeros, 0) }
+  loop i in 0..16 { push(mut zeros, 0) }
   mut first: u64 = 0
   mut second: u64 = 0
   mut position: u64 = 0
-  loop b in fill(take zeros) {
+  fill(mut zeros)
+  loop b in zeros {
     shifted = wrapping_shift_left(widen(b), bit_and(position, 7) * 8)
     if position < 8 {
       first = bit_or(first, shifted)
@@ -222,23 +223,35 @@ fn edge_32(which: u64) -> u64 {
 // The text adds a character drawn from the key: printable ASCII seven times in
 // eight, and otherwise any Unicode scalar value but a surrogate, written as
 // UTF-8. A choice of 0 gives a space.
-fn with_character(bytes: take List[Byte], key: take Key) -> List[Byte] <alloc> {
+fn with_character(bytes: mut List[Byte], key: take Key) <alloc> {
   (kind_key, value_key) = split(take key)
   kind: u64 = bits(take kind_key) % 8
   drawn = bits(take value_key)
   if kind != 7 {
-    return push(take bytes, 32 + drawn % 95)
+    push(mut bytes, 32 + drawn % 95)
+    return
   }
   scalar: u64 = drawn % 1112064
   c: u64 = if scalar >= 55296 { scalar + 2048 } else { scalar }
-  if c < 128 { return push(take bytes, c % 128) }
+  if c < 128 {
+    push(mut bytes, c % 128)
+    return
+  }
   if c < 2048 {
-    return push(push(take bytes, 192 + c / 64 % 32), 128 + c % 64)
+    push(mut bytes, 192 + c / 64 % 32)
+    push(mut bytes, 128 + c % 64)
+    return
   }
   if c < 65536 {
-    return push(push(push(take bytes, 224 + c / 4096 % 16), 128 + c / 64 % 64), 128 + c % 64)
+    push(mut bytes, 224 + c / 4096 % 16)
+    push(mut bytes, 128 + c / 64 % 64)
+    push(mut bytes, 128 + c % 64)
+    return
   }
-  push(push(push(push(take bytes, 240 + c / 262144 % 8), 128 + c / 4096 % 64), 128 + c / 64 % 64), 128 + c % 64)
+  push(mut bytes, 240 + c / 262144 % 8)
+  push(mut bytes, 128 + c / 4096 % 64)
+  push(mut bytes, 128 + c / 64 % 64)
+  push(mut bytes, 128 + c % 64)
 }
 
 impl Random[str] {
@@ -257,7 +270,7 @@ impl Random[str] {
     loop i in 0..64 {
       if i < size {
         (now, later) = split(take next)
-        bytes = with_character(take bytes, take now)
+        with_character(mut bytes, take now)
         next = later
       }
     }
