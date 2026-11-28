@@ -36,6 +36,22 @@ pub const ONCE: &[Test] = &[
         "the_report_lists_the_slowest_tests_and_the_suite_for_each_week",
         the_report_lists_the_slowest_tests_and_the_suite_for_each_week,
     ),
+    (
+        "a_merge_marked_as_taking_more_time_begins_the_history_of_each_test_it_made_slow_and_of_no_other",
+        a_merge_marked_as_taking_more_time_begins_the_history_of_each_test_it_made_slow_and_of_no_other,
+    ),
+    (
+        "two_slow_merges_in_a_row_begin_a_history_and_one_does_not",
+        two_slow_merges_in_a_row_begin_a_history_and_one_does_not,
+    ),
+    (
+        "a_history_with_a_slow_merge_now_and_then_begins_nothing",
+        a_history_with_a_slow_merge_now_and_then_begins_nothing,
+    ),
+    (
+        "a_description_takes_more_time_only_with_a_line_that_starts_so_and_gives_a_reason",
+        a_description_takes_more_time_only_with_a_line_that_starts_so_and_gives_a_reason,
+    ),
 ];
 
 fn github() -> PathBuf {
@@ -78,6 +94,29 @@ fn history(merges: usize, tests: &[(&str, u64)]) -> String {
         }
     }
     text
+}
+
+/// A history of merges, each the times of the tests and whether it is
+/// marked as taking more time, as the `times` workflow writes it.
+fn merges(all: &[(bool, &[(&str, u64)])]) -> String {
+    let mut text = String::from("commit,date,test,milliseconds\n");
+    for (merge, (marked, tests)) in all.iter().enumerate() {
+        if *marked {
+            text += &format!("m{merge},2026-11-01,,Takes more time.\n");
+        }
+        for (name, time) in tests.iter() {
+            text += &format!("m{merge},2026-11-01,{name},{time}\n");
+        }
+    }
+    text
+}
+
+/// The tests that `check-times.sh` names slow in a run of the times, against
+/// the history.
+fn slow_in(past: &str, now: &str) -> String {
+    let (passed, said) = run("check-times.sh", &[("h", past.to_string()), ("t", now.to_string())], &["h", "t"]);
+    assert!(passed, "{said}");
+    said
 }
 
 fn a_test_near_its_median_passes() {
@@ -171,6 +210,9 @@ fn the_report_lists_the_slowest_tests_and_the_suite_for_each_week() {
     for (commit, date, a, b) in [("c1", "2026-11-02", 1500, 50), ("c2", "2026-11-08", 1500, 70), ("c3", "2026-11-09", 1500, 90)] {
         text += &format!("{commit},{date},a,{a}\n{commit},{date},b,{b}\n");
     }
+    // A merge that is marked as taking more time is the same merge, and the
+    // line that marks it names no test.
+    text = text.replace("c2,2026-11-08,a", "c2,2026-11-08,,Takes more time.\nc2,2026-11-08,a");
     let files = [("ubuntu-latest.csv", text)];
     let (passed, said) = run("report-times.sh", &files, &["report", "."]);
     assert!(passed, "{said}");
@@ -181,4 +223,78 @@ fn the_report_lists_the_slowest_tests_and_the_suite_for_each_week() {
     let (passed, said) = run("report-times.sh", &files, &["over", ".", "ubuntu-latest", "1000"]);
     assert!(passed);
     assert_eq!(said, "a\n");
+}
+
+fn a_merge_marked_as_taking_more_time_begins_the_history_of_each_test_it_made_slow_and_of_no_other() {
+    // Ten merges of `a` at 40 ms and `b` at 1000, and a marked one that made
+    // `a` 300 ms and left `b` as it was, and five more like it.
+    let before: &[(&str, u64)] = &[("a", 40), ("b", 1000)];
+    let after: &[(&str, u64)] = &[("a", 300), ("b", 1000)];
+    let mut all = vec![(false, before); 10];
+    all.push((true, after));
+    all.extend(vec![(false, after); 5]);
+    let past = merges(&all);
+    // `a` is compared with 300 ms, and `b` with all of its times.
+    assert_eq!(slow_in(&past, "a,320\nb,1000\n"), "");
+    assert_eq!(slow_in(&past, "a,700\nb,2500\n"), "a\nb\n");
+    // Without the mark, the six slow merges are slow merges in a row, and `a`
+    // is begun again at the first of them, as the mark began it.
+    all[10].0 = false;
+    assert_eq!(slow_in(&merges(&all), "a,320\n"), "");
+    // A mark begins the history at once: one merge after it, the test has
+    // fewer than five times, so it is never slow.
+    let mut once = vec![(false, before); 10];
+    once.push((true, after));
+    assert_eq!(slow_in(&merges(&once), "a,320\nb,1000\n"), "");
+    // Unmarked, the one slow merge is noise, and the test is still slow.
+    once[10].0 = false;
+    assert_eq!(slow_in(&merges(&once), "a,320\nb,1000\n"), "a\n");
+}
+
+fn two_slow_merges_in_a_row_begin_a_history_and_one_does_not() {
+    let usual: &[(&str, u64)] = &[("a", 40)];
+    let slow: &[(&str, u64)] = &[("a", 300)];
+    // Two in a row: the test has two times now, and is never slow.
+    let mut all = vec![(false, usual); 10];
+    all.extend([(false, slow), (false, slow)]);
+    assert_eq!(slow_in(&merges(&all), "a,320\n"), "");
+    // Three more, and it is compared with them, and slow only against them.
+    all.extend(vec![(false, slow); 3]);
+    assert_eq!(slow_in(&merges(&all), "a,320\n"), "");
+    assert_eq!(slow_in(&merges(&all), "a,700\n"), "a\n");
+    // One alone, last or between usual ones, begins nothing.
+    let mut one = vec![(false, usual); 10];
+    one.push((false, slow));
+    assert_eq!(slow_in(&merges(&one), "a,320\n"), "a\n");
+    one.extend(vec![(false, usual); 3]);
+    assert_eq!(slow_in(&merges(&one), "a,320\n"), "a\n");
+    // Two slow merges with a usual one between are two of one each.
+    let mut apart = vec![(false, usual); 10];
+    apart.extend([(false, slow), (false, usual), (false, slow)]);
+    assert_eq!(slow_in(&merges(&apart), "a,320\n"), "a\n");
+}
+
+fn a_history_with_a_slow_merge_now_and_then_begins_nothing() {
+    // Forty merges of 40 ms, one in four of them 250 ms: no two in a row.
+    let usual: &[(&str, u64)] = &[("a", 40)];
+    let spike: &[(&str, u64)] = &[("a", 250)];
+    let all: Vec<(bool, &[(&str, u64)])> = (0..40).map(|k| (false, if k % 4 == 3 { spike } else { usual })).collect();
+    let past = merges(&all);
+    assert_eq!(slow_in(&past, "a,300\n"), "a\n");
+    assert_eq!(slow_in(&past, "a,100\n"), "");
+}
+
+fn a_description_takes_more_time_only_with_a_line_that_starts_so_and_gives_a_reason() {
+    for (description, takes) in [
+        ("Fixes a thing.\n\nTakes more time. Checking std.jsonrpc costs 60 ms.\n", true),
+        ("Takes more time. A reason, ended by Windows.\r\n", true),
+        ("Takes more time.\n", false),
+        ("It takes more time. A reason.\n", false),
+        ("", false),
+    ] {
+        let (said, _) = run("takes-more-time.sh", &[("d", description.to_string())], &["d"]);
+        assert_eq!(said, takes, "{description:?}");
+    }
+    let (said, _) = run("takes-more-time.sh", &[], &["no such file"]);
+    assert!(!said);
 }

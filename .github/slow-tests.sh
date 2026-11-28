@@ -44,8 +44,7 @@ if sh "$here/check-times.sh" "$temp/history" "$times" "$temp/again"; then
   exit 0
 fi
 echo
-if [ -n "${DESCRIPTION:-}" ] && [ -f "$DESCRIPTION" ] \
-  && tr -d '\r' < "$DESCRIPTION" | grep -Eq '^Takes more time\. +[^ ]'; then
+if [ -n "${DESCRIPTION:-}" ] && sh "$here/takes-more-time.sh" "$DESCRIPTION"; then
   echo "The description says why the change takes more time."
   exit 0
 fi

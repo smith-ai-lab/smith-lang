@@ -4,8 +4,10 @@ name: times
 # tests are compared with as `.github/check-times.sh` says. Runs after a merge,
 # never for a pull request, so it cannot hold one up. The times are kept on the
 # branch `times`, a file for each kind of runner, a line
-# `commit,date,test,milliseconds` for each test of each merge, and nothing on
-# the branch is ever changed, only added to.
+# `commit,date,test,milliseconds` for each test of each merge, and a line
+# `commit,date,,Takes more time.` before them for a merge whose pull request
+# said it takes more time, and nothing on the branch is ever changed, only
+# added to.
 on:
   push:
     branches: [main]
@@ -31,6 +33,8 @@ jobs:
     permissions:
       # Only this job may write, and only to the times branch.
       contents: write
+      # To read the description of the pull request that was merged.
+      pull-requests: read
     defaults:
       run:
         working-directory: bootstrap
@@ -68,8 +72,15 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           COMMIT: ${{ github.sha }}
           RUNNER: ${{ matrix.os }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
+          # A merge whose pull request said it takes more time is marked, with a
+          # line that names no test, and `check-times.sh` begins the history of
+          # each test it made slower there.
+          marked=
+          gh api "repos/${REPOSITORY}/commits/${COMMIT}/pulls" --jq '.[0].body // ""' > "$RUNNER_TEMP/description" || : > "$RUNNER_TEMP/description"
+          if sh ../.github/takes-more-time.sh "$RUNNER_TEMP/description"; then marked=1; fi
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           url="https://x-access-token:${TOKEN}@github.com/${REPOSITORY}.git"
@@ -89,6 +100,7 @@ jobs:
             if grep -q "^${COMMIT}," "$file"; then
               exit 0
             fi
+            if [ -n "$marked" ]; then echo "${COMMIT},${date},,Takes more time." >> "$file"; fi
             awk -F, -v c="$COMMIT" -v d="$date" '{ print c "," d "," $1 "," $2 }' "$RUNNER_TEMP/times" >> "$file"
             git -C "$kept" add "$RUNNER.csv"
             git -C "$kept" commit --quiet -m "chore(times): record ${COMMIT} on ${RUNNER}"
