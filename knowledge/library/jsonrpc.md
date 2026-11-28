@@ -119,12 +119,12 @@ Where the standard is silent, `read` does this:
 ## Writing
 
 ```
-fn write(to: take Text, message: Message) -> Text <alloc>
-fn write_batch(to: take Text, messages: List[Message]) -> Text <alloc>
+fn write(to: mut Text, message: Message) <alloc>
+fn write_batch(to: mut Text, messages: List[Message]) <alloc>
   requires messages.size > 0
 ```
 
-`write` appends one message to a [`Text`](text.md), with `"jsonrpc":"2.0"` first, and `write_batch` appends several as one array. `write_batch` requires that `messages` is not empty, as a batch of nothing is an array that `read` refuses: a call with `[]` is refused where it is written, with "cannot prove that `[].size > 0`, which `write_batch` requires of its arguments", and what answers a batch sends nothing when it has nothing to say. So every message that can be made is one `read` takes: for every message `m`, reading what `write` wrote gives `m`, and for every batch `ms` that `write_batch` is given, reading what it wrote gives a `.many` of the messages of `ms`, each as `.ok`.
+`write` appends one message to a [`Text`](text.md) it is passed `mut`, as `write(mut t, m)`, with `"jsonrpc":"2.0"` first, and `write_batch` appends several as one array. `write_batch` requires that `messages` is not empty, as a batch of nothing is an array that `read` refuses: a call with `[]` is refused where it is written, with "cannot prove that `[].size > 0`, which `write_batch` requires of its arguments", and what answers a batch sends nothing when it has nothing to say. So every message that can be made is one `read` takes: for every message `m`, reading what `write` wrote gives `m`, and for every batch `ms` that `write_batch` is given, reading what it wrote gives a `.many` of the messages of `ms`, each as `.ok`.
 
 ## The failures the standard names
 
@@ -143,7 +143,7 @@ Each gives the `Failure` with the code the standard gives it, -32700, -32600, -3
 | Written | Is |
 | --- | --- |
 | `read(text)` | One message, or a batch with each member read on its own, or the `Failure` to send back |
-| `write(to, m)`, `write_batch(to, ms)` | The message, or the batch, appended to a `Text` |
+| `write(mut to, m)`, `write_batch(mut to, ms)` | The message, or the batch, appended to `to` |
 | `Request`, `Notification`, `Response` | The three messages |
 | `Params` | None, an object, or an array, made by `object(raw)` and `array(raw)` |
 | `Id` | A whole number, a text, or `null` |
