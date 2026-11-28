@@ -158,7 +158,7 @@ fn program(steps: &[Step]) -> (String, String) {
     for step in steps {
         match *step {
             Step::Push(v) => {
-                main += &format!("  xs = push(take xs, {v})\n");
+                main += &format!("  push(mut xs, {v})\n");
                 xs.push(v);
             }
             Step::Set(i, v) => {
