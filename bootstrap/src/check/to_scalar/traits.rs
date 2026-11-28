@@ -41,6 +41,9 @@ impl<'a> Lowering<'a> {
         if defs.describe == Some(k) {
             return self.described(&given[0], &given[1]);
         }
+        if defs.random == Some(k) {
+            return self.drawn(&given[0]);
+        }
         if defs.from_text == Some(k) {
             return self.text_reading(fi, &given[0]);
         }
@@ -2037,4 +2040,272 @@ impl<'a> Lowering<'a> {
 
 fn defs_bool(l: &Lowering) -> Ty {
     l.typed.defs.bool_ty()
+}
+
+/// How deep a value of an enum that holds itself is drawn: past it, only a
+/// case that does not hold the enum is chosen.
+const DEEPEST: i128 = 8;
+
+impl<'a> Lowering<'a> {
+    /// The function of the `Random` given to `ty`, which takes a key and
+    /// gives a value of the type. A whole number is the simplest value of
+    /// its range, moved by what `offset` of `std.random` gives; a float is
+    /// the bits `float_bits` gives; a struct or a tuple is its parts, each
+    /// drawn from its own key of a `split`; and an enum is the case one
+    /// choice picks, holding what is drawn from a key one level deeper.
+    fn drawn(&mut self, ty: &Ty) -> form::Function {
+        let mut out = Out::new();
+        let key = out.params(&self.scalars(&self.key_ty()));
+        let values = self.draw(&mut out, ty, key);
+        out.blocks[out.current].end = form::End::Return(values);
+        form::Function {
+            types: out.types,
+            results: self.scalars(ty),
+            blocks: out.blocks,
+            cold: false,
+            name: String::new(),
+        }
+    }
+
+    fn key_ty(&self) -> Ty {
+        let key = (self.typed.defs.key).expect("a program that draws has the module");
+        Ty::Struct(key, Vec::new())
+    }
+
+    /// Calls the function of `std.random` with the name, which gives a value
+    /// of type `gives`.
+    fn call_random(
+        &mut self,
+        out: &mut Out<'a>,
+        name: &str,
+        args: Vec<form::Value>,
+        gives: &Ty,
+    ) -> Vec<form::Value> {
+        let f = self.typed.defs.random_function(name);
+        let function = self.place(Body::Copy(Instance {
+            template: Template::Free(f),
+            args: Vec::new(),
+        }));
+        out.emit(form::Op::Call { function, args }, self.scalars(gives))
+    }
+
+    /// The two keys `split` gives of the key.
+    fn split_key(
+        &mut self,
+        out: &mut Out<'a>,
+        key: Vec<form::Value>,
+    ) -> (Vec<form::Value>, Vec<form::Value>) {
+        let key_ty = self.key_ty();
+        let pair = Ty::Tuple(vec![key_ty.clone(), key_ty.clone()]);
+        let mut both = self.call_random(out, "split", key, &pair);
+        let second = both.split_off(self.size(&key_ty));
+        (both, second)
+    }
+
+    /// A value of the type drawn from the key, by the `Random` the type has.
+    fn draw_part(&mut self, out: &mut Out<'a>, ty: &Ty, key: Vec<form::Value>) -> Vec<form::Value> {
+        let defs = self.typed.defs;
+        let random = defs.random.expect("a program that draws has the module");
+        let (instance, _) = defs.chosen(random, 0, vec![ty.clone()], Vec::new());
+        let function = self.place(Body::Copy(instance));
+        out.emit(
+            form::Op::Call {
+                function,
+                args: key,
+            },
+            self.scalars(ty),
+        )
+    }
+
+    /// Each of the types drawn from a key of its own, split from the key one
+    /// after another, the last from what is left.
+    fn draw_parts(
+        &mut self,
+        out: &mut Out<'a>,
+        parts: &[Ty],
+        key: Vec<form::Value>,
+    ) -> Vec<form::Value> {
+        let mut values = Vec::new();
+        let mut rest = key;
+        for (i, part) in parts.iter().enumerate() {
+            let own = if i + 1 == parts.len() {
+                std::mem::take(&mut rest)
+            } else {
+                let (own, next) = self.split_key(out, rest);
+                rest = next;
+                own
+            };
+            values.extend(self.draw_part(out, part, own));
+        }
+        values
+    }
+
+    fn draw(&mut self, out: &mut Out<'a>, ty: &Ty, key: Vec<form::Value>) -> Vec<form::Value> {
+        let defs = self.typed.defs;
+        match ty {
+            Ty::Nothing => Vec::new(),
+            Ty::Int(t) => {
+                let (least, greatest) = (t.min(), t.max());
+                // The simplest value: 0, or the end of the range nearest it.
+                let origin = if least > 0 {
+                    least
+                } else if greatest < 0 {
+                    greatest
+                } else {
+                    0
+                };
+                let down = out.int(form::Bits::B64, origin - least);
+                let up = out.int(form::Bits::B64, greatest - origin);
+                let zero = out.int(form::Bits::B8, i128::from(origin == 0));
+                let pair = Ty::Tuple(vec![defs.bool_ty(), Ty::Int(Int::U64)]);
+                let moved = self.call_random(
+                    out,
+                    "random_offset",
+                    [key, vec![down, up, zero]].concat(),
+                    &pair,
+                );
+                let start = out.int(form::Bits::B64, origin);
+                let below = out.binary(form::Binary::Sub, start, moved[1]);
+                let above = out.binary(form::Binary::Add, start, moved[1]);
+                let value = out.choose(moved[0], below, above);
+                let bits = bits_of(*t);
+                vec![if bits == form::Bits::B64 {
+                    value
+                } else {
+                    out.narrow(value, bits)
+                }]
+            }
+            Ty::Float(f) => {
+                let float = float_bits(*f);
+                let wide = float == form::FloatBits::F64;
+                let wide_flag = out.int(form::Bits::B8, i128::from(wide));
+                let drawn = self.call_random(
+                    out,
+                    "random_float_bits",
+                    [key, vec![wide_flag]].concat(),
+                    &Ty::Int(Int::U64),
+                )[0];
+                // The bits are read as the float they are, through a word of
+                // the frame.
+                let (bits, word) = if wide {
+                    (drawn, form::Type::Int(form::Bits::B64))
+                } else {
+                    (
+                        out.narrow(drawn, form::Bits::B32),
+                        form::Type::Int(form::Bits::B32),
+                    )
+                };
+                let slot = out.emit(form::Op::Frame { bytes: 8 }, vec![form::Type::Address])[0];
+                out.emit(
+                    form::Op::Store {
+                        ty: word,
+                        address: slot,
+                        value: bits,
+                    },
+                    Vec::new(),
+                );
+                let ty = form::Type::Float(float);
+                out.emit(form::Op::Load { ty, address: slot }, vec![ty])
+            }
+            Ty::Tuple(items) => self.draw_parts(out, items, key),
+            Ty::Struct(s, args) => {
+                let parts = defs.data_types(*s, args);
+                let values = self.draw_parts(out, &parts, key);
+                self.close(out, ty, values)
+            }
+            Ty::Enum(e, args) => self.draw_case(out, *e, args, ty, key),
+            _ => unreachable!("a type that is given `Random`"),
+        }
+    }
+
+    /// A value of the enum `e`: the case a choice picks, of all of them, or,
+    /// past `DEEPEST` cases of enums, of those that do not hold `e`, holding
+    /// what is drawn from a key one level deeper. A choice of 0 picks the
+    /// first.
+    fn draw_case(
+        &mut self,
+        out: &mut Out<'a>,
+        e: usize,
+        args: &[Ty],
+        ty: &Ty,
+        key: Vec<form::Value>,
+    ) -> Vec<form::Value> {
+        let defs = self.typed.defs;
+        let held: Vec<Option<Ty>> = (defs.cases[e].iter())
+            .map(|t| t.as_ref().map(|t| t.subst(args)))
+            .collect();
+        let all: Vec<usize> = (0..held.len()).collect();
+        let shallow: Vec<usize> = (0..held.len())
+            .filter(|&k| {
+                held[k]
+                    .as_ref()
+                    .is_none_or(|t| !defs.holds_enum(t, e, &mut Vec::new()))
+            })
+            .collect();
+        let (choice_key, payload_key) = self.split_key(out, key);
+        let key_ty = self.key_ty();
+        let depth =
+            self.call_random(out, "random_depth", choice_key.clone(), &Ty::Int(Int::U64))[0];
+        let choice = self.call_random(out, "bits", choice_key, &Ty::Int(Int::U64))[0];
+        let deeper = self.call_random(out, "random_deeper", payload_key, &key_ty);
+        let results = self.scalars(ty);
+        let mut ends = Vec::new();
+        if shallow.len() == all.len() || shallow.is_empty() {
+            self.pick_case(out, e, args, ty, &held, &all, choice, &deeper, &mut ends);
+        } else {
+            let deepest = out.int(form::Bits::B64, DEEPEST);
+            let past = out.compare(form::Compare::LessU, depth, deepest);
+            let arms = out.switch(past, 2);
+            out.current = arms[1];
+            self.pick_case(out, e, args, ty, &held, &all, choice, &deeper, &mut ends);
+            out.current = arms[0];
+            self.pick_case(
+                out, e, args, ty, &held, &shallow, choice, &deeper, &mut ends,
+            );
+        }
+        out.join(&results, ends)
+    }
+
+    /// Ends the block being filled by picking, by `choice`, one of the cases
+    /// `among`, and building it in a block of its own, which is put in `ends`.
+    #[allow(clippy::too_many_arguments)]
+    fn pick_case(
+        &mut self,
+        out: &mut Out<'a>,
+        e: usize,
+        args: &[Ty],
+        ty: &Ty,
+        held: &[Option<Ty>],
+        among: &[usize],
+        choice: form::Value,
+        deeper: &[form::Value],
+        ends: &mut Vec<(usize, Vec<form::Value>)>,
+    ) {
+        let count = out.int(form::Bits::B64, among.len() as i128);
+        let at = out.binary(form::Binary::RemU, choice, count);
+        let at = out.narrow(at, form::Bits::B8);
+        let arms = out.switch(at, among.len());
+        let layout = self.layout(e, args);
+        for (arm, &k) in arms.into_iter().zip(among) {
+            out.current = arm;
+            let inside = match &held[k] {
+                Some(t) => self.draw_part(out, t, deeper.to_vec()),
+                None => Vec::new(),
+            };
+            let mut places: Vec<Option<form::Value>> = vec![None; layout.places.len()];
+            for (value, &place) in inside.iter().zip(&layout.cases[k]) {
+                places[place] = Some(*value);
+            }
+            let case = out.constant(
+                form::Constant::Int(k as u64),
+                form::Type::Int(form::Bits::B8),
+            );
+            let mut values = vec![case];
+            for (place, t) in places.into_iter().zip(&layout.places) {
+                values.push(place.unwrap_or_else(|| out.zero(*t)));
+            }
+            let values = self.close(out, ty, values);
+            ends.push((out.current, values));
+        }
+    }
 }

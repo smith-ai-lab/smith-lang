@@ -1,12 +1,14 @@
-use std.bits (bit_and, bit_or, bit_xor, shift_right, u64)
+use std.bits (bit_and, bit_or, bit_xor, shift_left, shift_right, u64)
 use std.entropy (entropy, fill)
 use std.float (cos, ln, sqrt)
-use std.int (wrapping_add, wrapping_shift_left)
-use std.list (push)
+use std.int (wrapping_add, wrapping_shift_left, wrapping_sub)
+use std.list (freeze, push)
+use std.utf8 (utf8)
 
 pub struct Key {
   a: u64
   b: u64
+  depth: u64
 }
 
 without Copy for Key
@@ -59,7 +61,23 @@ pub fn threefry(counter: Words, key: Words) -> Words {
   inject(x, third, key.first, 5)
 }
 
-fn key_of(words: Words) -> Key { Key(a: words.first, b: words.second) }
+fn key_of(words: Words) -> Key { Key(a: words.first, b: words.second, depth: 0) }
+
+// A key that `split` gives of `parent`, the first or the second, which is as
+// deep as its parent.
+fn child_of(words: Words, parent: Key, second: bool) -> Key {
+  Key(a: words.first, b: words.second, depth: parent.depth)
+}
+
+// The key, one level deeper: a part of a value of an enum's case is drawn from
+// it, so that a type that holds itself is drawn to a bounded depth.
+fn random_deeper(key: take Key) -> Key {
+  Key(a: key.a, b: key.b, depth: wrapping_add(key.depth, 1))
+}
+
+// How deep the key is: how many cases of enums the value it is drawn for is
+// held in.
+fn random_depth(key: Key) -> u64 { key.depth }
 
 pub fn seeded(seed: u64) -> Key {
   key_of(threefry(Words(first: 3, second: 0), Words(first: seed, second: 0)))
@@ -82,7 +100,7 @@ pub fn standard_normal(key: take Key) -> f32 {
 
 pub fn split(key: take Key) -> (Key, Key) {
   at = Words(first: key.a, second: key.b)
-  (key_of(threefry(Words(first: 1, second: 0), at)), key_of(threefry(Words(first: 2, second: 0), at)))
+  (child_of(threefry(Words(first: 1, second: 0), at), key, false), child_of(threefry(Words(first: 2, second: 0), at), key, true))
 }
 
 fn widen(b: Byte) -> u64 { b }
@@ -103,4 +121,166 @@ pub fn fresh() -> Key <entropy, alloc> {
     position = wrapping_add(position, 1)
   }
   key_of(Words(first: first, second: second))
+}
+
+// A value of the type that is good at finding mistakes, drawn from the key.
+// Every number type, `bool`, and `str` has it, and a struct, an enum, or a
+// tuple is given it when each of its parts has it.
+pub trait Random[T] {
+  fn random(key: take Key) -> T <alloc>
+}
+
+// Whether the value is an edge, which one value in eight is, by a choice of
+// its own. A choice of 0 is not one, so that a smaller choice leads away from
+// an edge to the simplest value.
+fn is_edge(key: take Key) -> bool { bits(take key) % 8 == 7 }
+
+// Where a whole number lies from the value of its range that is simplest, 0
+// or the end nearest 0: below it when the first is true, and how far. `down`
+// and `up` are how far the range reaches below and above, and `zero` is
+// whether the simplest value is 0. An edge is the simplest value, 1, -1, the
+// least, or the greatest, where the range holds it; any other value is drawn
+// with a width of bits first, so that small values are as common as large.
+// A choice of 0 gives the simplest value, and a smaller choice no farther one.
+fn random_offset(key: take Key, down: u64, up: u64, zero: bool) -> (bool, u64) {
+  (edge_key, rest) = split(take key)
+  (which_key, more) = split(take rest)
+  (width_key, last) = split(take more)
+  (side_key, value_key) = split(take last)
+  // Every choice is drawn whatever the value is, so that a value and a
+  // smaller one are drawn with as many choices.
+  edge = is_edge(take edge_key)
+  which: u64 = bits(take which_key)
+  width: u64 = bits(take width_key) % 65
+  drawn = bits(take value_key)
+  side = bits(take side_key)
+  if edge {
+    one_up = zero and up >= 1
+    one_down = zero and down >= 1
+    has_least = down >= 1
+    has_greatest = up >= 1
+    mut count: u64 = 1
+    if one_up { count = count + 1 }
+    if one_down { count = count + 1 }
+    if has_least { count = count + 1 }
+    if has_greatest { count = count + 1 }
+    // The edges in order, the simplest first: which of them is drawn.
+    mut left: u64 = which % count
+    if left == 0 { return (false, 0) }
+    left = wrapping_sub(left, 1)
+    if one_up {
+      if left == 0 { return (false, 1) }
+      left = wrapping_sub(left, 1)
+    }
+    if one_down {
+      if left == 0 { return (true, 1) }
+      left = wrapping_sub(left, 1)
+    }
+    if has_least {
+      if left == 0 { return (true, down) }
+    }
+    return (false, up)
+  }
+  one: u64 = 1
+  magnitude = if width == 64 { drawn } else { bit_and(drawn, wrapping_add(shift_left(one, width % 64), 0xFFFFFFFFFFFFFFFF)) }
+  below = if down == 0 { false } else if up == 0 { true } else { side % 2 == 1 }
+  reach = if below { down } else { up }
+  span: u64 = wrapping_add(reach, 1)
+  far = if span == 0 { magnitude } else { magnitude % span }
+  (below, far)
+}
+
+// The bits of a float of 64 bits, or of 32 in the low half when `wide` is
+// false. An edge is 0.0, -0.0, 1.0, -1.0, the least and the greatest finite
+// value, the least positive subnormal, the two infinities, or NaN, and any
+// other value is bits drawn as they come. A choice of 0 gives 0.0.
+fn random_float_bits(key: take Key, wide: bool) -> u64 {
+  (edge_key, rest) = split(take key)
+  (which_key, value_key) = split(take rest)
+  edge = is_edge(take edge_key)
+  which: u64 = bits(take which_key) % 10
+  drawn = bits(take value_key)
+  if edge {
+    return if wide { edge_64(which) } else { edge_32(which) }
+  }
+  if wide { drawn } else { bit_and(drawn, 0xFFFFFFFF) }
+}
+
+// The bits of the edge of a float of 64 bits at the place: 0.0, -0.0, 1.0,
+// -1.0, the least and the greatest finite value, the least positive
+// subnormal, the infinities, and NaN.
+fn edge_64(which: u64) -> u64 {
+  if which == 0 { return 0 }
+  if which == 1 { return 0x8000000000000000 }
+  if which == 2 { return 0x3FF0000000000000 }
+  if which == 3 { return 0xBFF0000000000000 }
+  if which == 4 { return 0xFFEFFFFFFFFFFFFF }
+  if which == 5 { return 0x7FEFFFFFFFFFFFFF }
+  if which == 6 { return 1 }
+  if which == 7 { return 0x7FF0000000000000 }
+  if which == 8 { return 0xFFF0000000000000 }
+  0x7FF8000000000000
+}
+
+// The bits of the edge of a float of 32 bits at the place, in the same order.
+fn edge_32(which: u64) -> u64 {
+  if which == 0 { return 0 }
+  if which == 1 { return 0x80000000 }
+  if which == 2 { return 0x3F800000 }
+  if which == 3 { return 0xBF800000 }
+  if which == 4 { return 0xFF7FFFFF }
+  if which == 5 { return 0x7F7FFFFF }
+  if which == 6 { return 1 }
+  if which == 7 { return 0x7F800000 }
+  if which == 8 { return 0xFF800000 }
+  0x7FC00000
+}
+
+// The text adds a character drawn from the key: printable ASCII seven times in
+// eight, and otherwise any Unicode scalar value but a surrogate, written as
+// UTF-8. A choice of 0 gives a space.
+fn with_character(bytes: take List[Byte], key: take Key) -> List[Byte] <alloc> {
+  (kind_key, value_key) = split(take key)
+  kind: u64 = bits(take kind_key) % 8
+  drawn = bits(take value_key)
+  if kind != 7 {
+    return push(take bytes, 32 + drawn % 95)
+  }
+  scalar: u64 = drawn % 1112064
+  c: u64 = if scalar >= 55296 { scalar + 2048 } else { scalar }
+  if c < 128 { return push(take bytes, c % 128) }
+  if c < 2048 {
+    return push(push(take bytes, 192 + c / 64 % 32), 128 + c % 64)
+  }
+  if c < 65536 {
+    return push(push(push(take bytes, 224 + c / 4096 % 16), 128 + c / 64 % 64), 128 + c % 64)
+  }
+  push(push(push(push(take bytes, 240 + c / 262144 % 8), 128 + c / 4096 % 64), 128 + c / 64 % 64), 128 + c % 64)
+}
+
+impl Random[str] {
+  // A text of up to 64 characters, its length drawn with a width of bits
+  // first, so that short texts are common. A choice of 0 gives the empty text.
+  fn random(key: take Key) -> str <alloc> {
+    (width_key, rest) = split(take key)
+    (size_key, characters) = split(take rest)
+    width: u64 = bits(take width_key) % 7
+    one: u64 = 1
+    bound: u64 = wrapping_add(shift_left(one, width % 7), 1)
+    drawn: u64 = bits(take size_key)
+    size: u64 = if bound > 0 { drawn % bound } else { 0 }
+    mut bytes: List[Byte] = []
+    mut next = characters
+    loop i in 0..64 {
+      if i < size {
+        (now, later) = split(take next)
+        bytes = with_character(take bytes, take now)
+        next = later
+      }
+    }
+    match utf8(freeze(take bytes)) {
+      .ok(text) { text }
+      .err(problem) { "" }
+    }
+  }
 }
