@@ -313,31 +313,30 @@ fn current(r: Reading) -> str {
 
 // The next parameter, from `at`, that the request has a part for, which
 // is a field the reader offers, or `.none` when there is no other.
-fn next_param(r: take Reading) -> (Reading, Option[str]) {
-  mut w = r
+fn next_param(r: mut Reading) -> Option[str] {
   mut found = false
-  loop i in 0..w.params.size {
-    if not found and i >= w.at and i < w.params.size {
-      p = w.params[i]
+  loop i in 0..r.params.size {
+    if not found and i >= r.at and i < r.params.size {
+      p = r.params[i]
       here = if p.body {
-        w.has_body
+        r.has_body
       } else {
-        has(find(w.path, p.name)) or has(find(w.query, p.name))
+        has(find(r.path, p.name)) or has(find(r.query, p.name))
       }
       if here {
         found = true
-        w.at = saturating_add(i, 1)
-        w.name = p.name
-        w.body = p.body
+        r.at = saturating_add(i, 1)
+        r.name = p.name
+        r.body = p.body
       }
     }
   }
   if found {
-    name = w.name
-    (w, Option.some(name))
+    name = r.name
+    Option.some(name)
   } else {
-    w.at = w.params.size
-    (w, Option.none)
+    r.at = r.params.size
+    Option.none
   }
 }
 
@@ -354,177 +353,145 @@ fn is_missing(p: Problem) -> bool {
   }
 }
 
-fn deeper(r: take Reading) -> Reading {
-  mut w = r
-  w.depth = saturating_add(w.depth, 1)
-  w
+fn deeper(r: mut Reading) {
+  r.depth = saturating_add(r.depth, 1)
 }
 
-fn shallower(r: take Reading) -> Reading {
-  mut w = r
-  w.depth = saturating_sub(w.depth, 1)
-  w
+fn shallower(r: mut Reading) {
+  r.depth = saturating_sub(r.depth, 1)
 }
 
 impl Reader[Reading] {
-  fn boolean(r: take Reading) -> (Reading, Result[bool, ReadError]) <alloc> {
-    if r.body {
-      mut w = r
-      (j, got) = Reader.boolean(w.json)
-      w.json = j
-      (w, got)
+  fn boolean(r: mut Reading) -> Result[bool, ReadError] <alloc> {
+    got: Result[bool, ReadError] = if r.body {
+      read = Reader.boolean(mut r.json)
+      read
     } else {
-      got: Result[bool, ReadError] = from_text(r.name, current(r))
-      (r, got)
+      from_text(r.name, current(r))
     }
+    got
   }
-  fn signed(r: take Reading) -> (Reading, Result[Int, ReadError]) <alloc> {
-    if r.body {
-      mut w = r
-      (j, got) = Reader.signed(w.json)
-      w.json = j
-      (w, got)
+  fn signed(r: mut Reading) -> Result[Int, ReadError] <alloc> {
+    got: Result[Int, ReadError] = if r.body {
+      read = Reader.signed(mut r.json)
+      read
     } else {
-      got: Result[Int, ReadError] = from_text(r.name, current(r))
-      (r, got)
+      from_text(r.name, current(r))
     }
+    got
   }
-  fn unsigned(r: take Reading) -> (Reading, Result[u64, ReadError]) <alloc> {
-    if r.body {
-      mut w = r
-      (j, got) = Reader.unsigned(w.json)
-      w.json = j
-      (w, got)
+  fn unsigned(r: mut Reading) -> Result[u64, ReadError] <alloc> {
+    got: Result[u64, ReadError] = if r.body {
+      read = Reader.unsigned(mut r.json)
+      read
     } else {
-      got: Result[u64, ReadError] = from_text(r.name, current(r))
-      (r, got)
+      from_text(r.name, current(r))
     }
+    got
   }
-  fn text(r: take Reading) -> (Reading, Result[str, ReadError]) <alloc> {
-    if r.body {
-      mut w = r
-      (j, got) = Reader.text(w.json)
-      w.json = j
-      (w, got)
+  fn text(r: mut Reading) -> Result[str, ReadError] <alloc> {
+    got: Result[str, ReadError] = if r.body {
+      read = Reader.text(mut r.json)
+      read
     } else {
-      t = current(r)
-      (r, Result.ok(t))
+      Result.ok(current(r))
     }
+    got
   }
-  fn nothing(r: take Reading) -> (Reading, Result[(), ReadError]) <alloc> {
-    if r.body {
-      mut w = r
-      (j, got) = Reader.nothing(w.json)
-      w.json = j
-      (w, got)
+  fn nothing(r: mut Reading) -> Result[(), ReadError] <alloc> {
+    got: Result[(), ReadError] = if r.body {
+      read = Reader.nothing(mut r.json)
+      read
     } else {
-      (r, Result.ok(()))
+      Result.ok(())
     }
+    got
   }
-  fn present(r: take Reading) -> (Reading, Result[bool, ReadError]) <alloc> {
-    if r.body {
-      mut w = r
-      (j, got) = Reader.present(w.json)
-      w.json = j
-      (w, got)
+  fn present(r: mut Reading) -> Result[bool, ReadError] <alloc> {
+    got: Result[bool, ReadError] = if r.body {
+      read = Reader.present(mut r.json)
+      read
     } else {
-      (r, Result.ok(true))
+      Result.ok(true)
     }
+    got
   }
-  fn sequence(r: take Reading) -> (Reading, Result[(), ReadError]) <alloc> {
-    mut w = deeper(take r)
-    (j, got) = Reader.sequence(w.json)
-    w.json = j
-    (w, got)
+  fn sequence(r: mut Reading) -> Result[(), ReadError] <alloc> {
+    deeper(mut r)
+    got = Reader.sequence(mut r.json)
+    got
   }
-  fn more(r: take Reading) -> (Reading, Result[bool, ReadError]) <alloc> {
-    mut w = r
-    (j, got) = Reader.more(w.json)
-    w.json = j
+  fn more(r: mut Reading) -> Result[bool, ReadError] <alloc> {
+    got = Reader.more(mut r.json)
     match got {
       .ok(again) {
-        if again { (w, got) } else { (shallower(take w), got) }
+        if not again { shallower(mut r) }
       }
-      .err(e) { (w, got) }
+      .err(e) { }
     }
+    got
   }
-  fn tuple(r: take Reading, size: Nat) -> (Reading, Result[(), ReadError]) <alloc> {
-    mut w = deeper(take r)
-    (j, got) = Reader.tuple(w.json, size)
-    w.json = j
-    (w, got)
+  fn tuple(r: mut Reading, size: Nat) -> Result[(), ReadError] <alloc> {
+    deeper(mut r)
+    got = Reader.tuple(mut r.json, size)
+    got
   }
-  fn end_tuple(r: take Reading) -> (Reading, Result[(), ReadError]) <alloc> {
-    mut w = shallower(take r)
-    (j, got) = Reader.end_tuple(w.json)
-    w.json = j
-    (w, got)
+  fn end_tuple(r: mut Reading) -> Result[(), ReadError] <alloc> {
+    shallower(mut r)
+    got = Reader.end_tuple(mut r.json)
+    got
   }
-  fn structure(r: take Reading, name: str) -> (Reading, Result[(), ReadError]) <alloc> {
-    if r.top {
-      mut w = deeper(take r)
-      (j, got) = Reader.structure(w.json, name)
-      w.json = j
-      (w, got)
-    } else {
-      mut w = r
-      w.top = true
-      (w, Result.ok(()))
+  fn structure(r: mut Reading, name: str) -> Result[(), ReadError] <alloc> {
+    if not r.top {
+      r.top = true
+      return Result.ok(())
     }
+    deeper(mut r)
+    got = Reader.structure(mut r.json, name)
+    got
   }
-  fn field(r: take Reading) -> (Reading, Result[Option[str], ReadError]) <alloc> {
-    if r.depth > 0 {
-      mut w = r
-      (j, got) = Reader.field(w.json)
-      w.json = j
-      match got {
-        .ok(named) {
-          match named {
-            .some(n) { (w, got) }
-            .none { (shallower(take w), got) }
-          }
+  fn field(r: mut Reading) -> Result[Option[str], ReadError] <alloc> {
+    if r.depth == 0 {
+      named = next_param(mut r)
+      return Result.ok(named)
+    }
+    got = Reader.field(mut r.json)
+    match got {
+      .ok(named) {
+        match named {
+          .some(n) { }
+          .none { shallower(mut r) }
         }
-        .err(e) { (w, got) }
       }
-    } else {
-      (w, named) = next_param(take r)
-      (w, Result.ok(named))
+      .err(e) { }
     }
+    got
   }
-  fn unknown(r: take Reading, name: str) -> (Reading, Result[(), ReadError]) <alloc> {
-    mut w = r
-    (j, got) = Reader.unknown(w.json, name)
-    w.json = j
-    (w, got)
+  fn unknown(r: mut Reading, name: str) -> Result[(), ReadError] <alloc> {
+    got = Reader.unknown(mut r.json, name)
+    got
   }
-  fn case(r: take Reading, of: str) -> (Reading, Result[str, ReadError]) <alloc> {
-    mut w = deeper(take r)
-    (j, got) = Reader.case(w.json, of)
-    w.json = j
-    (w, got)
+  fn case(r: mut Reading, of: str) -> Result[str, ReadError] <alloc> {
+    deeper(mut r)
+    got = Reader.case(mut r.json, of)
+    got
   }
-  fn end_case(r: take Reading) -> (Reading, Result[(), ReadError]) <alloc> {
-    mut w = shallower(take r)
-    (j, got) = Reader.end_case(w.json)
-    w.json = j
-    (w, got)
+  fn end_case(r: mut Reading) -> Result[(), ReadError] <alloc> {
+    shallower(mut r)
+    got = Reader.end_case(mut r.json)
+    got
   }
-  fn raw(r: take Reading, of: str) -> (Reading, Result[Slice[Byte], ReadError]) <alloc> {
-    mut w = r
-    (j, got) = Reader.raw(w.json, of)
-    w.json = j
-    (w, got)
+  fn raw(r: mut Reading, of: str) -> Result[Slice[Byte], ReadError] <alloc> {
+    got = Reader.raw(mut r.json, of)
+    got
   }
-  fn fail(r: take Reading, problem: Problem) -> (Reading, ReadError) <alloc> {
+  fn fail(r: mut Reading, problem: Problem) -> ReadError <alloc> {
     if r.depth > 0 or r.body {
-      mut w = r
-      (j, e) = Reader.fail(w.json, problem)
-      w.json = j
-      (w, e)
-    } else {
-      name = if is_missing(problem) { "" } else { r.name }
-      (r, ReadError(path: name, problem: problem, line: 0, column: 0))
+      e = Reader.fail(mut r.json, problem)
+      return e
     }
+    name = if is_missing(problem) { "" } else { r.name }
+    ReadError(path: name, problem: problem, line: 0, column: 0)
   }
 }
 
@@ -550,7 +517,8 @@ impl[A] FromRequest[A]
   requires Discard[A]
 {
   fn from_request(r: take Reading) -> Result[A, ReadError] <alloc> {
-    (w, got): (Reading, Result[A, ReadError]) = Deserialize.read(take r)
+    mut w = r
+    got: Result[A, ReadError] = Deserialize.read(mut w)
     match got {
       .err(e) { Result.err(e) }
       .ok(v) {
