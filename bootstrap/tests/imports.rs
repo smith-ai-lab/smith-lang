@@ -7,7 +7,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 
 use smith::diag::Pos;
 use smith::{check, compile, lower};
@@ -173,8 +172,8 @@ struct Module {
 /// Every module in `std/`, with what its source writes with `pub`, and the
 /// operations of each effect it writes with `pub`.
 fn library() -> &'static [Module] {
-    static LIBRARY: OnceLock<Vec<Module>> = OnceLock::new();
-    LIBRARY.get_or_init(|| {
+    static LIBRARY: crate::shared::Once<Vec<Module>> = crate::shared::Once::new();
+    LIBRARY.get(|| {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../std");
         let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
             .unwrap()

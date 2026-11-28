@@ -4,7 +4,6 @@
 //! `std/prelude.smith`, which `build.rs` divides into items, and an `impl` is
 //! lexed and parsed only when a program reaches its trait or a type it is for.
 
-use std::sync::OnceLock;
 
 use smith::{prelude_read, prelude_read_with, prelude_reached};
 
@@ -76,8 +75,8 @@ fn a_main_that_returns_a_result_reaches_the_functions_and_implementations_that_e
 
 /// The prelude's source, as the repository holds it.
 fn prelude_text() -> &'static str {
-    static TEXT: OnceLock<String> = OnceLock::new();
-    TEXT.get_or_init(|| {
+    static TEXT: crate::shared::Once<String> = crate::shared::Once::new();
+    TEXT.get(|| {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../std/prelude.smith");
         std::fs::read_to_string(path).unwrap()
     })

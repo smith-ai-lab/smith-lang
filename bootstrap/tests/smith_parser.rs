@@ -30,8 +30,8 @@ const FILES: u64 = 40;
 /// The lexer and the parser written in Smith, without the `main` of the lexer
 /// and the `use` lines of the parser, which the lexer has already.
 fn parser() -> &'static str {
-    static PARSER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    PARSER.get_or_init(|| {
+    static PARSER: crate::shared::Once<String> = crate::shared::Once::new();
+    PARSER.get(|| {
         let lexer = include_str!("../../compiler/lexer.smith");
         let lexer = &lexer[..lexer.find("\nfn main()").expect("lexer.smith has a main") + 1];
         let parser = include_str!("../../compiler/parser.smith");

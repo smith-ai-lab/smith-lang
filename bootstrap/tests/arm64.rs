@@ -34,8 +34,8 @@ pub const ONCE: &[Test] = &[
 /// nothing for each target, and not the program of a test for each, which the
 /// test of a large frame builds in 250 ms for each target, and keeps for one.
 fn arm64_targets() -> &'static [Target] {
-    static TARGETS: std::sync::OnceLock<Vec<Target>> = std::sync::OnceLock::new();
-    TARGETS.get_or_init(|| {
+    static TARGETS: crate::shared::Once<Vec<Target>> = crate::shared::Once::new();
+    TARGETS.get(|| {
         let nothing = holding(1);
         Target::ALL
             .iter()

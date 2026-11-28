@@ -4,7 +4,6 @@
 //! importing an effect brings the effect's name and nothing else.
 
 use std::path::Path;
-use std::sync::OnceLock;
 
 use smith::diag::{Error, Pos};
 
@@ -127,8 +126,8 @@ type Held = (String, &'static str);
 /// items written with `pub`, the functions of the traits written with `pub`,
 /// the effect `console`, and the names of sizes.
 fn names() -> &'static [Held] {
-    static NAMES: OnceLock<Vec<Held>> = OnceLock::new();
-    NAMES.get_or_init(|| {
+    static NAMES: crate::shared::Once<Vec<Held>> = crate::shared::Once::new();
+    NAMES.get(|| {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../std");
         let mut modules: Vec<_> = std::fs::read_dir(root)
             .unwrap()
