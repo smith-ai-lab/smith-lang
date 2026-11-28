@@ -76,12 +76,12 @@ fn lambdas_given_back(e: &mut Expr, errors: &mut Vec<Error>) {
     }
     let names: Vec<&str> = changed.iter().map(|(n, _)| n.as_str()).collect();
     let own = l.result.take();
-    let gives = own.is_some();
-    if gives {
+    let gives = own.clone();
+    if own.is_some() {
         l.result = Some(given_type(&changed, own));
     }
-    returns(&mut l.body, &names, ("the lambda", gives, errors));
-    ends_given(&mut l.body, &names, gives, l.end);
+    returns(&mut l.body, &names, ("the lambda", gives.as_ref(), errors));
+    ends_given(&mut l.body, &names, gives.as_ref(), l.end);
 }
 
 /// The type a function that gives back the parameters `changed` gives: the
@@ -105,19 +105,42 @@ fn given_type(changed: &[(String, Type)], own: Option<Type>) -> Type {
 }
 
 /// Makes a body give back the parameters `names` where it ends, before what
-/// it ends with when it `gives` a result.
-fn ends_given(body: &mut Vec<Stmt>, names: &[&str], gives: bool, end: Pos) {
-    match body.last_mut() {
+/// it ends with when it `gives` a result, of that type. What it ends with is
+/// worked out first, so that what it changes of a parameter is given back.
+fn ends_given(body: &mut Vec<Stmt>, names: &[&str], gives: Option<&Type>, end: Pos) {
+    match (body.last_mut(), gives) {
         // A body that ends with `return` gives the parameters back there.
-        Some(Stmt::Expr(Expr::Return { .. })) => {}
+        (Some(Stmt::Expr(Expr::Return { .. })), _) => {}
         // What the body ends with comes after the parameters.
-        Some(Stmt::Expr(last)) if gives => {
-            let value = std::mem::replace(last, Expr::Break { pos: end });
-            *last = given(names, Some(value), end);
+        (Some(Stmt::Expr(_)), Some(ty)) => {
+            let Some(Stmt::Expr(value)) = body.pop() else {
+                unreachable!("the last statement")
+            };
+            let value = worked_out(body, value, ty, end);
+            body.push(Stmt::Expr(given(names, Some(value), end)));
         }
-        _ if gives => {}
-        _ => body.push(Stmt::Expr(given(names, None, end))),
+        (_, Some(_)) => {}
+        (_, None) => body.push(Stmt::Expr(given(names, None, end))),
     }
+}
+
+/// The value as it is when it is a name, whose reading changes nothing, and
+/// otherwise a name of the type `ty` bound to it by a statement added to
+/// `stmts`, so that it is worked out before the parameters it may change are
+/// given back.
+fn worked_out(stmts: &mut Vec<Stmt>, value: Expr, ty: &Type, pos: Pos) -> Expr {
+    if matches!(value, Expr::Name { .. }) {
+        return value;
+    }
+    let name = format!("mut@{}:{}.given", pos.line, pos.col);
+    stmts.push(Stmt::Define {
+        name: name.clone(),
+        pos,
+        ty: Some(ty.clone()),
+        var: false,
+        value,
+    });
+    Expr::Name { name, pos }
 }
 
 /// Refuses each lambda in a function that reads or assigns a parameter of the
@@ -245,14 +268,14 @@ fn give_back(f: &mut Function, errors: &mut Vec<Error>, unbuilt: &mut Vec<Error>
         .collect();
     let names: Vec<&str> = changed.iter().map(|(n, _)| n.as_str()).collect();
     let own = f.result.take();
-    let gives = own.is_some();
+    let gives = own.clone();
     f.result = Some(given_type(&changed, own));
     if is_operation(f) {
         return;
     }
     let name = format!("`{}`", f.name);
-    returns(&mut f.body, &names, (&name, gives, errors));
-    ends_given(&mut f.body, &names, gives, f.end);
+    returns(&mut f.body, &names, (&name, gives.as_ref(), errors));
+    ends_given(&mut f.body, &names, gives.as_ref(), f.end);
 }
 
 /// What a function gives back: the parameter marked `mut`, or a tuple of
@@ -274,23 +297,45 @@ fn given(names: &[&str], value: Option<Expr>, pos: Pos) -> Expr {
 
 /// The function a `return` is in, as a message names it, whether it gives a result, and the
 /// mistakes found.
-type Within<'f> = (&'f str, bool, &'f mut Vec<Error>);
+type Within<'f> = (&'f str, Option<&'f Type>, &'f mut Vec<Error>);
 
 /// Makes each `return` of the function, and not of a lambda in it, give back
 /// the parameters marked `mut`, before its value when the function gives a
 /// result. A `return` with a value is refused when the function gives
 /// nothing, and one without when it gives a result.
-fn returns(stmts: &mut [Stmt], names: &[&str], within: Within) {
+fn returns(stmts: &mut Vec<Stmt>, names: &[&str], within: Within) {
     let (f, gives, errors) = within;
-    for stmt in stmts {
-        each_expr(stmt, &mut |e| returns_in(e, names, (f, gives, errors)));
+    let mut out = Vec::with_capacity(stmts.len());
+    for mut stmt in stmts.drain(..) {
+        // A `return` of a value on a line of its own works the value out
+        // before it gives the parameters back, as the end of a body does.
+        if let Some(ty) = gives
+            && let Stmt::Expr(Expr::Return {
+                value: Some(v),
+                pos,
+            }) = &mut stmt
+            && !matches!(**v, Expr::Name { .. })
+        {
+            let pos = *pos;
+            let mut v = std::mem::replace(&mut **v, Expr::Break { pos });
+            returns_in(&mut v, names, (f, gives, errors));
+            let value = worked_out(&mut out, v, ty, pos);
+            out.push(Stmt::Expr(Expr::Return {
+                value: Some(Box::new(given(names, Some(value), pos))),
+                pos,
+            }));
+            continue;
+        }
+        each_expr(&mut stmt, &mut |e| returns_in(e, names, (f, gives, errors)));
+        out.push(stmt);
     }
+    *stmts = out;
 }
 
 fn returns_in(e: &mut Expr, names: &[&str], (f, gives, errors): Within) {
     match e {
         Expr::Return { value, pos } => match value.take() {
-            None if gives => errors.push(
+            None if gives.is_some() => errors.push(
                 Error::new(
                     *pos,
                     format!("{f} gives a result, so `return` is written with a value"),
@@ -300,7 +345,7 @@ fn returns_in(e: &mut Expr, names: &[&str], (f, gives, errors): Within) {
             None => *value = Some(Box::new(given(names, None, *pos))),
             Some(mut v) => {
                 returns_in(&mut v, names, (f, gives, errors));
-                if gives {
+                if gives.is_some() {
                     *value = Some(Box::new(given(names, Some(*v), *pos)));
                 } else {
                     errors.push(
