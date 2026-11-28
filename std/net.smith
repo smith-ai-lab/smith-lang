@@ -658,25 +658,24 @@ fn send_to(fd: i64, packet: List[Byte], server: Place) {
 // it when it is believed, as `read_reply` says, with the code of an answer or of
 // a name that does not exist, over TCP when it was cut short; a failure of the
 // server is said, and any other code is ignored.
-fn believe(asked: take Asked, message: List[Byte], name: List[Byte], server: Place, ms: u64) -> Asked <alloc, task> {
-  mut made = asked
-  if made.answered { return made }
-  match read_reply(message, made.id, name, made.kind) {
+fn believe(asked: mut Asked, message: List[Byte], name: List[Byte], server: Place, ms: u64) <alloc, task> {
+  if asked.answered { return }
+  match read_reply(message, asked.id, name, asked.kind) {
     .some(r) {
       if r.code == 2 {
-        made.failed = true
+        asked.failed = true
       } else if r.code == 0 or r.code == 3 {
         if not r.truncated {
-          made.answered = true
-          made.addresses = r.addresses
+          asked.answered = true
+          asked.addresses = r.addresses
         } else {
-          match over_tcp(server, made.packet, ms) {
+          match over_tcp(server, asked.packet, ms) {
             .some(whole) {
-              match read_reply(whole, made.id, name, made.kind) {
+              match read_reply(whole, asked.id, name, asked.kind) {
                 .some(t) {
                   if not t.truncated and (t.code == 0 or t.code == 3) {
-                    made.answered = true
-                    made.addresses = t.addresses
+                    asked.answered = true
+                    asked.addresses = t.addresses
                   }
                 }
                 .none { }
@@ -689,7 +688,6 @@ fn believe(asked: take Asked, message: List[Byte], name: List[Byte], server: Pla
     }
     .none { }
   }
-  made
 }
 
 // What the nameservers said of a name, asked for its two kinds of address at
@@ -760,8 +758,8 @@ fn ask_name(fd: Descriptor, servers: List[Place], conf: Config, name: List[Byte]
       message = __sized(take buffer, count(got))
       loop v in 0..servers.size {
         if from_there(from, servers[v].bytes) {
-          one = believe(take one, message, name, servers[v], left)
-          two = believe(take two, message, name, servers[v], left)
+          believe(mut one, message, name, servers[v], left)
+          believe(mut two, message, name, servers[v], left)
           if one.failed or two.failed {
             failed = true
             one.failed = false
