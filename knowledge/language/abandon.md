@@ -15,7 +15,7 @@ trait Abandon[T] {
 }
 ```
 
-The scheduler calls `abandon` once for each value without `Discard` that the task owns when it is [cancelled](cancellation.md) or [ends another way](task-ending.md), in the order the values were made, last first, under the handlers in force where the task was. A `Connection` and a `File` have an `Abandon` that closes them through the handler of `net` or `fs`, which is how they are closed today.
+The scheduler calls `abandon` once for each value without `Discard` that the task owns when it is [cancelled](cancellation.md) or [ends another way](task-ending.md), in the order the values were made, last first, under the handlers in force where the task was. A `Connection`, a `ReadFile`, and a `WriteFile` have an `Abandon` that closes them through the handler of `net` or `fs`, which is how they are closed today.
 
 ## A type that has one
 

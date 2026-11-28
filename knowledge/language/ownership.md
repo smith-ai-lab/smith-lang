@@ -87,7 +87,7 @@ fn forget(path: str) -> Result[(), FsError] <fs> {
 }
 ```
 
-This is refused: `f` is a `File`, which cannot be dropped, and nothing closes it. A type with `Discard` is dropped without a word. A value without `Discard` must be taken on every path, which [Values used exactly once](resources.md) says, and looking at it, lending it, and reading a field of it take nothing. A field taken from a value that is made where it is read, as `keep(item: x).item`, leaves the rest of the value to be dropped, so it is accepted when every other field has `Discard`, as it is of a value bound to a name, and refused otherwise, at the value, with the first field that has none. A field that is only read, because its type has `Copy`, takes nothing, so the whole value is dropped, as it is when it is bound.
+This is refused: `f` is a `ReadFile`, which cannot be dropped, and nothing closes it. A type with `Discard` is dropped without a word. A value without `Discard` must be taken on every path, which [Values used exactly once](resources.md) says, and looking at it, lending it, and reading a field of it take nothing. A field taken from a value that is made where it is read, as `keep(item: x).item`, leaves the rest of the value to be dropped, so it is accepted when every other field has `Discard`, as it is of a value bound to a name, and refused otherwise, at the value, with the first field that has none. A field that is only read, because its type has `Copy`, takes nothing, so the whole value is dropped, as it is when it is bound.
 
 ## Copy and Discard in a generic function
 
