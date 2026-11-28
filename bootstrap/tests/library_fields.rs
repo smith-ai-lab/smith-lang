@@ -4,7 +4,6 @@
 //! here.
 
 use std::path::Path;
-use std::sync::OnceLock;
 
 use smith::check;
 
@@ -49,8 +48,8 @@ struct Hidden {
 }
 
 fn hidden() -> &'static [Hidden] {
-    static ALL: OnceLock<Vec<Hidden>> = OnceLock::new();
-    ALL.get_or_init(|| {
+    static ALL: crate::shared::Once<Vec<Hidden>> = crate::shared::Once::new();
+    ALL.get(|| {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../std");
         let mut files: Vec<_> = std::fs::read_dir(dir)
             .unwrap()

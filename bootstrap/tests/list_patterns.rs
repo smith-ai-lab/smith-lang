@@ -9,7 +9,6 @@
 //! An arm gives its place, and the sum of what its names hold, so the output
 //! shows which arm took each list and what each name held.
 
-use std::sync::OnceLock;
 
 use smith::diag::Pos;
 use smith::scalar::{self, Outcome};
@@ -204,9 +203,13 @@ fn values(ty: Ty) -> Vec<Val> {
 /// Every list the arms can tell from another, of the element type, made once
 /// for the type, as every case of every property asks for it.
 fn lists(ty: Ty) -> &'static [Vec<Val>] {
-    static ALL: [OnceLock<Vec<Vec<Val>>>; 4] =
-        [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()];
-    ALL[ty as usize].get_or_init(|| lists_of(ty))
+    static ALL: [crate::shared::Once<Vec<Vec<Val>>>; 4] = [
+        crate::shared::Once::new(),
+        crate::shared::Once::new(),
+        crate::shared::Once::new(),
+        crate::shared::Once::new(),
+    ];
+    ALL[ty as usize].get(|| lists_of(ty))
 }
 
 fn lists_of(ty: Ty) -> Vec<Vec<Val>> {

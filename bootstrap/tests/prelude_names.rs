@@ -5,7 +5,6 @@
 //! read from the source, so a parameter that is written later is covered.
 
 use std::path::Path;
-use std::sync::OnceLock;
 
 use smith::diag;
 
@@ -98,8 +97,8 @@ fn parameters(text: &str, into: &mut Vec<String>, defined: &mut Vec<String>) {
 
 /// Every type parameter written in the prelude's source and in `std/`.
 fn names() -> &'static [String] {
-    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
-    NAMES.get_or_init(|| {
+    static NAMES: crate::shared::Once<Vec<String>> = crate::shared::Once::new();
+    NAMES.get(|| {
         let (mut found, mut defined) = (Vec::new(), Vec::new());
         for source in sources() {
             parameters(&source, &mut found, &mut defined);

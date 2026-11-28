@@ -10,7 +10,6 @@
 //! The programs name no type of `std.mcp`: a name that a program imports from a
 //! module of the library with a list leaks into the modules it reaches.
 
-use std::sync::OnceLock;
 
 use smith::{lower, scalar};
 
@@ -397,8 +396,8 @@ fn replies(cases: &[Case]) -> Vec<Got> {
 
 /// The names that the schema gives a definition: what it requires and what it has.
 fn schema_names(definition: &str) -> (Vec<String>, Vec<String>) {
-    static SCHEMA: OnceLock<String> = OnceLock::new();
-    let schema = SCHEMA.get_or_init(|| standard::read_under("mcp/2026-07-28/schema", "schema.json"));
+    static SCHEMA: crate::shared::Once<String> = crate::shared::Once::new();
+    let schema = SCHEMA.get(|| standard::read_under("mcp/2026-07-28/schema", "schema.json"));
     // Only the definition is read as JSON: the schema is large, and the one test
     // that is first to ask would spend the time of reading all of it.
     let key = format!("\"{definition}\": {{");
