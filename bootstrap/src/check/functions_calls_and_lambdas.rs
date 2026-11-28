@@ -1360,11 +1360,13 @@ impl<'a> Checker<'a> {
             let refused = self.refusals;
             let refused_errors = self.errors.len();
             // A call that changes a value with `mut` gives back what it is
-            // passed, so what it gives is settled by its arguments alone, and
-            // a mistake in them is the one mistake of the line.
+            // passed, which its arguments settle, and what its function gives,
+            // which its place settles too: the part of what is wanted that
+            // the places are given back to is not known. A mistake in the
+            // arguments is the one mistake of the line.
             let gives_back = call.args.iter().any(|a| a.given_back);
             let placed = match want {
-                Want::Ty(t) if !gives_back => Some(t),
+                Want::Ty(t) => Some(t),
                 _ => None,
             };
             let is_print = defs.provided(f).is_some_and(|p| p.through.is_none());
