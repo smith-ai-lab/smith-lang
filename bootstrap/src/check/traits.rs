@@ -166,6 +166,11 @@ fn holds_as_kept(wide: &Ty, narrow: &Ty, inside: bool) -> bool {
     }
 }
 
+/// Whether a whole number is in the type.
+fn holds_a_range(t: &Ty) -> bool {
+    matches!(t, Ty::Int(_)) || t.args().iter().any(holds_a_range)
+}
+
 /// What a type parameter must implement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Bound {
@@ -857,7 +862,7 @@ impl<'a> Defs<'a> {
         let mut changed = Vec::new();
         for r in requires {
             let needed: Vec<Ty> = r.types.iter().map(|t| t.solved(sol)).collect();
-            if needed.iter().any(Ty::unknown) {
+            if needed.iter().any(Ty::unknown) || !needed.iter().any(holds_a_range) {
                 continue;
             }
             if let Found::Yes(met, _) = self.meets_types(r.of, &needed, scope, &mut Vec::new()) {
@@ -879,6 +884,32 @@ impl<'a> Defs<'a> {
             (Ty::Int(held), Ty::Int(r)) if k != self.wrapping => held.holds(*r),
             _ => unify(pattern, given, sol),
         }
+    }
+
+    /// The implementation of trait `k` written for the sizes that `types`,
+    /// some of them ranges, are kept at, which is the one a lookup finds
+    /// whenever there is one, as implementations for ranges that overlap are
+    /// refused unless they are for sizes, and a range uses the size it is kept
+    /// at.
+    fn at_kept_size(&self, k: usize, types: &[Ty]) -> Option<Found> {
+        let outs = &self.outs[k];
+        let ranges = (types.iter().zip(outs)).any(|(t, out)| !out && matches!(t, Ty::Int(_)));
+        if !ranges || k == self.wrapping || self.from_request == Some(k) {
+            return None;
+        }
+        let kept = |t: &Ty| match t {
+            Ty::Int(r) => Ty::Int(r.holder()),
+            t => t.clone(),
+        };
+        (self.impls_of[k].iter())
+            .filter_map(|&i| Some((i, self.impls[i].as_ref()?)))
+            .find(|(_, info)| {
+                info.chosen
+                    && info.scope.names.is_empty()
+                    && (info.args.iter().zip(types).zip(outs))
+                        .all(|((a, t), out)| *out || *a == kept(t))
+            })
+            .map(|(i, info)| Found::Yes(info.args.clone(), By::Impl(i, Vec::new())))
     }
 
     /// `Eq`, `Ord`, and `Fmt` of a range of more than 64 bits, for which no
@@ -907,6 +938,9 @@ impl<'a> Defs<'a> {
     ) -> Found {
         let wide = self.wide_at_64(k, types);
         let types = &wide[..];
+        if let Some(found) = self.at_kept_size(k, types) {
+            return found;
+        }
         let mut found: Vec<(usize, Vec<Ty>, Vec<Ty>)> = Vec::new();
         'impls: for &i in &self.impls_of[k] {
             let Some(info) = &self.impls[i] else {

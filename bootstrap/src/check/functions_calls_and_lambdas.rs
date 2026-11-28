@@ -1380,6 +1380,10 @@ impl<'a> Checker<'a> {
             if self.refusals != refused || self.function_for_parameter(&sol, call.pos) {
                 return Ty::Unknown;
             }
+            // A type parameter that is a range met through the implementation
+            // of a wider range is that range, and an argument it types is
+            // widened to it.
+            let mut widened = Vec::new();
             for r in &sig.scope.requires {
                 let types: Vec<Ty> = r.types.iter().map(|t| t.solved(&sol)).collect();
                 if types.contains(&Ty::Unknown) {
@@ -1399,13 +1403,13 @@ impl<'a> Checker<'a> {
                         ));
                     }
                     Found::Two(a, b) => self.errors.push(defs.ambiguous(call.pos, a, b)),
-                    Found::Yes(..) | Found::Unknown => {}
+                    Found::Yes(met, _) => widened.extend(defs.widened_params(r, &types, &met)),
+                    Found::Unknown => {}
                 }
             }
-            // A type parameter that is a range met through the implementation
-            // of a wider range is that range, and an argument it types is
-            // widened to it.
-            let widened = defs.widen_to_implementations(&sig.scope.requires, &mut sol, body.scope);
+            for (p, _, wide) in &widened {
+                sol[*p] = Some(wide.clone());
+            }
             if !widened.is_empty() {
                 let places = params_of(&sig.params, sig.by_position(), &call.args);
                 for (arg, p) in call.args.iter().zip(places.into_iter().flatten()) {
