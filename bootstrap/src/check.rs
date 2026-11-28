@@ -153,6 +153,28 @@ const TYPES_NOT_BUILT: &[&str] = &["usize", "f16", "bf16", "Pos", "Ptr", "Map"];
 /// as the whole number types of that many bits.
 const SIZES: &[&str] = &["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"];
 
+/// The trait `Random` of `std.random`, by its place in the file's traits, when
+/// what the program reaches holds it.
+fn random_reached(file: &File, reached: &[Item]) -> Option<usize> {
+    (reached.iter()).find_map(|item| match item {
+        Item::Trait(k) if file.traits[*k].name == "Random" && of_std(file.traits[*k].pos) => {
+            Some(*k)
+        }
+        _ => None,
+    })
+}
+
+/// The functions of `std.random` that the `Random` a type is given draws
+/// with, which are read with the trait and checked when a program reaches it.
+const RANDOM_DRAWS: &[&str] = &[
+    "split",
+    "bits",
+    "random_offset",
+    "random_float_bits",
+    "random_deeper",
+    "random_depth",
+];
+
 /// The items of the standard library that the compiler finds by name, as
 /// `library_item` does, and so are read with their module.
 const LEANED_ON: &[(&str, &str)] = &[
@@ -1066,6 +1088,11 @@ struct Defs<'a> {
     /// The standard library's `FromRequest`, which `std.http` defines, by its
     /// place in the file's traits, when the program has that module.
     from_request: Option<usize>,
+    /// The standard library's `Random` and `Key`, which `std.random` defines,
+    /// by their places in the file's traits and structs, when the program
+    /// has that module.
+    random: Option<usize>,
+    key: Option<usize>,
     /// The `ReadError` and the `Problem` of `std.deserialize`, by their places
     /// in the file's structs and enums, when the program has that module.
     read_error: Option<usize>,
@@ -2879,6 +2906,14 @@ fn check_file(
                 _ => None,
             })
             .collect();
+        // The `Random` a type is given draws with functions of `std.random`
+        // that no line of the program names.
+        let mut throughs = throughs;
+        if let Some(random) = (file.traits.iter()).find(|t| t.name == "Random" && of_std(t.pos)) {
+            for name in RANDOM_DRAWS {
+                throughs.push((name, random.pos));
+            }
+        }
         let before = lazy.reads;
         loaded.extend(wanted.iter().copied());
         loaded.sort_unstable();
@@ -3035,12 +3070,26 @@ fn check_file(
         types,
         trait_fns,
     };
-    let roots = roots_of(&file, start_at, whole);
+    let mut roots = roots_of(&file, start_at, whole);
+    let mut found = reach(&file, (&names, &resolution), &roots, true);
+    // What the `Random` a type is given draws with is called by no line, so
+    // it is checked when the program reaches the trait.
+    if let Some(random) = random_reached(&file, &found.items) {
+        let home = module_of(file.traits[random].pos);
+        roots.extend(
+            (file.functions.iter().enumerate())
+                .filter(|(_, f)| {
+                    module_of(f.pos) == home && RANDOM_DRAWS.contains(&f.name.as_str())
+                })
+                .map(|(i, _)| Item::Fn(i)),
+        );
+        found = reach(&file, (&names, &resolution), &roots, true);
+    }
     let Reached {
         items: reached,
         unbuilt,
         ..
-    } = reach(&file, (&names, &resolution), &roots, true);
+    } = found;
     let reached_types: Vec<Def> = (reached.iter())
         .filter_map(|r| match r {
             Item::Struct(s) => Some(Def::Struct(*s)),
@@ -3102,6 +3151,8 @@ fn check_file(
         describer: library_item(&file, &items, "std.describe", Kind::Trait, "Describer"),
         from_text: library_item(&file, &items, "std.fromtext", Kind::Trait, "FromText"),
         from_request: library_item(&file, &items, "std.http", Kind::Trait, "FromRequest"),
+        random: library_item(&file, &items, "std.random", Kind::Trait, "Random"),
+        key: library_item(&file, &items, "std.random", Kind::Struct, "Key"),
         read_error: library_item(&file, &items, "std.deserialize", Kind::Struct, "ReadError"),
         problem: library_item(&file, &items, "std.deserialize", Kind::Enum, "Problem"),
         frame: library_item(&file, &items, "std.task", Kind::Struct, "Frame"),
@@ -4016,25 +4067,32 @@ fn tested_random() -> &'static str {
         let mut text = library_text("random").to_string();
         let changes = [
             (
-                "pub struct Key {\n  a: u64\n  b: u64\n}",
-                "pub struct Key {\n  a: u64\n  b: u64\n  place: u64\n  record: u64\n}",
+                "pub struct Key {\n  a: u64\n  b: u64\n  depth: u64\n}",
+                "pub struct Key {\n  a: u64\n  b: u64\n  depth: u64\n  place: u64\n  record: u64\n}",
             ),
             (
-                "fn key_of(words: Words) -> Key { Key(a: words.first, b: words.second) }",
-                "fn key_of(words: Words) -> Key { Key(a: words.first, b: words.second, place: 0, record: 0) }",
+                "Key(a: words.first, b: words.second, depth: 0) }",
+                "Key(a: words.first, b: words.second, depth: 0, place: 0, record: 0) }",
+            ),
+            (
+                "  Key(a: words.first, b: words.second, depth: parent.depth)\n",
+                "  below = wrapping_add(wrapping_mul(parent.place, 2), if second { 2 } else { 1 })\n  Key(a: words.first, b: words.second, depth: parent.depth, place: below, record: parent.record)\n",
+            ),
+            (
+                "  Key(a: key.a, b: key.b, depth: wrapping_add(key.depth, 1))\n",
+                "  Key(a: key.a, b: key.b, depth: wrapping_add(key.depth, 1), place: key.place, record: key.record)\n",
             ),
             (
                 "pub fn bits(key: take Key) -> u64 {\n  threefry(Words(first: 0, second: 0), Words(first: key.a, second: key.b)).first\n}",
                 "pub fn bits(key: take Key) -> u64 {\n  drawn = threefry(Words(first: 0, second: 0), Words(first: key.a, second: key.b)).first\n  if key.record == 0 { drawn } else { __choice(key.record, key.place, drawn) }\n}",
             ),
             (
-                "  (key_of(threefry(Words(first: 1, second: 0), at)), key_of(threefry(Words(first: 2, second: 0), at)))",
-                "  below = wrapping_mul(key.place, 2)\n  (child(threefry(Words(first: 1, second: 0), at), wrapping_add(below, 1), key.record), child(threefry(Words(first: 2, second: 0), at), wrapping_add(below, 2), key.record))",
+                "use std.list (freeze, push)\n",
+                "use std.list (copy, freeze, push)\n",
             ),
-            ("use std.list (push)\n", ""),
             (
-                "use std.int (wrapping_add, wrapping_shift_left)",
-                "use std.int (wrapping_add, wrapping_mul, wrapping_shift_left, wrapping_sub)\nuse std.list (copy, push)",
+                "use std.int (wrapping_add, wrapping_shift_left, wrapping_sub)",
+                "use std.int (wrapping_add, wrapping_mul, wrapping_shift_left, wrapping_sub)",
             ),
         ];
         for (at, made) in changes {

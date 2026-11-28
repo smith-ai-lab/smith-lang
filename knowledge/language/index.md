@@ -155,7 +155,7 @@ The files are a tour. Read them in the order below: each one uses only what the 
 ## Tests
 
 - [tests.md](tests.md): tests found by convention, a function named `test_` that returns a `Result`, the `expect` check, and a test file as an ordinary module.
-- [random.md](random.md): the `Random` trait, which gives a value of a type that is good at finding mistakes, who has it without writing it, and how to take it away or replace it.
+- [random.md](random.md): the `Random` trait, which gives a value of a type that is good at finding mistakes, who has it without writing it, how its values are drawn, and how to take it away or replace it.
 - [properties.md](properties.md): a test that takes a `Key`, or typed parameters, which runs many times on random inputs, is shrunk to the smallest failure, and is proved first when the checker can.
 - [running-tests.md](running-tests.md): `smith test`, which runs every test or the ones chosen, in parallel, and what a failure and a run print.
 

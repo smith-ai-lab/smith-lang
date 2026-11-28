@@ -228,7 +228,8 @@ pub(super) fn withouts(defs: &Defs, errors: &mut Vec<Error>) -> Vec<(usize, Def)
                 .contains(&k)
                     || defs.serialize == Some(k)
                     || defs.deserialize == Some(k)
-                    || defs.describe == Some(k) =>
+                    || defs.describe == Some(k)
+                    || defs.random == Some(k) =>
             {
                 k
             }
@@ -998,6 +999,26 @@ impl<'a> Defs<'a> {
                 _ => None,
             };
         }
+        if self.random == Some(k) {
+            let taken = |d: Def| self.withouts.contains(&(k, d));
+            return match &types[0] {
+                Ty::Int(t) if !t.wide() => Some(Vec::new()),
+                Ty::Float(_) | Ty::Nothing => Some(Vec::new()),
+                // A proof field holds of the values a struct is built with,
+                // which values drawn one by one need not be.
+                Ty::Struct(s, args)
+                    if !taken(Def::Struct(*s))
+                        && self.data_fields(*s).len() == self.file.structs[*s].fields.len() =>
+                {
+                    Some(self.data_types(*s, args))
+                }
+                Ty::Enum(e, args) if !taken(Def::Enum(*e)) => (self.cases[*e].iter().flatten())
+                    .map(|t| Some(t.subst(args)))
+                    .collect(),
+                Ty::Tuple(items) => Some(items.clone()),
+                _ => None,
+            };
+        }
         if self.serialize == Some(k) || self.deserialize == Some(k) || self.describe == Some(k) {
             let taken = |d: Def| self.withouts.contains(&(k, d));
             return match &types[0] {
@@ -1135,6 +1156,9 @@ impl<'a> Defs<'a> {
         if self.describe == Some(k) {
             return self.describe_calls(&types[0], &types[1]);
         }
+        if self.random == Some(k) {
+            return self.random_calls(&types[0]);
+        }
         let run = |k: usize, t: &Ty| self.chosen(k, 0, vec![t.clone()], Vec::new()).0;
         if k == self.fmt {
             vec![run(self.repr, &types[0])]
@@ -1215,6 +1239,66 @@ impl<'a> Defs<'a> {
                 .map(|p| self.chosen(describe, 0, vec![p.clone()], vec![d.clone()]).0),
         );
         out
+    }
+
+    /// The copies a copy of the `Random` given to `t` runs: the functions of
+    /// `std.random` it draws with, and the `Random` of each part.
+    fn random_calls(&self, t: &Ty) -> Vec<Instance> {
+        let random = self.random.expect("a program that draws has the module");
+        let names: &[&str] = match t {
+            Ty::Int(_) => &["random_offset"],
+            Ty::Float(_) => &["random_float_bits"],
+            Ty::Nothing => &[],
+            Ty::Enum(..) => &["split", "bits", "random_deeper", "random_depth"],
+            _ => &["split"],
+        };
+        let mut out: Vec<Instance> = (names.iter())
+            .map(|name| Instance {
+                template: Template::Free(self.random_function(name)),
+                args: Vec::new(),
+            })
+            .collect();
+        let parts = self
+            .given_parts(random, std::slice::from_ref(t))
+            .expect("given");
+        out.extend(
+            parts
+                .iter()
+                .map(|p| self.chosen(random, 0, vec![p.clone()], Vec::new()).0),
+        );
+        out
+    }
+
+    /// The function of `std.random` with the name, which the `Random` a type
+    /// is given draws with.
+    pub(super) fn random_function(&self, name: &str) -> usize {
+        let random = self.random.expect("a program that draws has the module");
+        let home = module_of(self.file.traits[random].pos);
+        (self.file.functions.iter())
+            .position(|f| f.name == name && module_of(f.pos) == home)
+            .unwrap_or_else(|| panic!("`{name}` of std.random"))
+    }
+
+    /// Whether a value of `t`, with the types `args`, can hold a value of the
+    /// enum `e`, which a case of `e` that holds one does: through a field of
+    /// a struct, an element of a tuple, or what a case of an enum holds.
+    pub(super) fn holds_enum(&self, t: &Ty, e: usize, seen: &mut Vec<Ty>) -> bool {
+        if seen.contains(t) {
+            return false;
+        }
+        seen.push(t.clone());
+        match t {
+            Ty::Enum(f, args) => {
+                *f == e
+                    || (self.cases[*f].iter().flatten())
+                        .any(|held| self.holds_enum(&held.subst(args), e, seen))
+            }
+            Ty::Struct(s, args) => {
+                (self.data_types(*s, args).iter()).any(|field| self.holds_enum(field, e, seen))
+            }
+            Ty::Tuple(items) => items.iter().any(|i| self.holds_enum(i, e, seen)),
+            _ => false,
+        }
     }
 
     /// The copies a copy of the `Deserialize` given to `t` runs for a reader
@@ -1919,7 +2003,14 @@ impl<'a> Checker<'a> {
         // A type that only the result names is the one that is expected.
         let outs = &defs.outs[k];
         if let Want::Ty(
-            needed @ (Ty::Int(_) | Ty::Enum(..) | Ty::Struct(..) | Ty::Tuple(_) | Ty::Param(_)),
+            needed @ (Ty::Int(_)
+            | Ty::Float(_)
+            | Ty::Text
+            | Ty::Nothing
+            | Ty::Enum(..)
+            | Ty::Struct(..)
+            | Ty::Tuple(_)
+            | Ty::Param(_)),
         ) = want
         {
             let mut wanted = vec![None; sol.len()];
