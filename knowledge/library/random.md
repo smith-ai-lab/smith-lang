@@ -6,7 +6,7 @@ status: partial
 built:
   - "`std.random` with `Key`, `bits`, `split`, `seeded`, and `fresh`, and the generator of [The generator](#the-generator), which a test checks against the vectors Random123 publishes and against a model of it written in Rust"
   - "`uniform` and `standard_normal`, on every target and in the evaluator, which a test checks against a model written in Rust and for their mean and variance over 10000 keys"
-  - "the trait `Random` and its `random`, which [Random values for tests](../language/random.md) describes, with the impl for `str` written in Smith and the ones a number, a float, a struct, an enum, or a tuple is given made by the compiler from `random_offset`, `random_float_bits`, `random_deeper`, and `random_depth`, which no program calls by name"
+  - "the trait `Random` and its `random`, which [Random values for tests](../language/random.md) describes, with the impl for `str` written in Smith and the ones a number, a float, a struct, an enum, or a tuple is given made by the compiler from `split`, `bits`, `random_offset`, and `random_float_bits`, the last two of which no program calls by name"
   - "not built: `Sample`, `LogProb`, and `split_n`"
 ---
 
@@ -43,7 +43,7 @@ A secret, such as a token or the challenge of a passkey, is taken from `entropy`
 
 ## The generator
 
-A `Key` holds two numbers of 64 bits, `(k0, k1)`, and how many cases of enums deep the value it is drawn for is, which `split` keeps and only the `Random` an enum is given adds to. `bits` and `split` are one function of `(k0, k1)`, Threefry-2x64 with 20 rounds from Salmon, Moraes, Dror, and Shaw, "Parallel random numbers: as easy as 1, 2, 3", which Random123 publishes. `threefry(counter, key)` takes a counter and a key, each two numbers of 64 bits, and gives two numbers of 64 bits. Every number is read as an unsigned number of 64 bits, and `+` wraps.
+A `Key` holds two numbers of 64 bits, `(k0, k1)`, and `bits` and `split` are one function of it, Threefry-2x64 with 20 rounds from Salmon, Moraes, Dror, and Shaw, "Parallel random numbers: as easy as 1, 2, 3", which Random123 publishes. `threefry(counter, key)` takes a counter and a key, each two numbers of 64 bits, and gives two numbers of 64 bits. Every number is read as an unsigned number of 64 bits, and `+` wraps.
 
 A third word of the key is `k2 = k0 xor k1 xor 0x1BD11BDAA9FC1A22`. The state starts as `x0 = c0 + k0` and `x1 = c1 + k1`. Round `r`, from 0 to 19, is `x0 = x0 + x1`, then `x1` rotated left by the `r` mod 8 th of 16, 42, 12, 31, 16, 32, 24, 21, then `x1 = x1 xor x0`. After each fourth round, the one numbered `r = 3, 7, 11, 15, 19`, with `s = (r + 1) / 4`, the key is added: `x0 = x0 + ks[s mod 3]` and `x1 = x1 + ks[(s + 1) mod 3] + s`, where `ks` is `(k0, k1, k2)`. The result is `(x0, x1)`.
 

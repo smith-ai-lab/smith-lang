@@ -7,7 +7,7 @@
 // of a key, its choice, and the number of the draw that read it, or 0.
 
 fn child(words: Words, place: u64, record: u64) -> Key {
-  Key(a: words.first, b: words.second, depth: 0, place: place, record: record)
+  Key(a: words.first, b: words.second, place: place, record: record)
 }
 
 // How many times a property runs, each with a key of its own.

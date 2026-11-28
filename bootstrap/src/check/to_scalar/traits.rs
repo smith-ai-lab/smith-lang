@@ -2049,14 +2049,16 @@ const DEEPEST: i128 = 8;
 impl<'a> Lowering<'a> {
     /// The function of the `Random` given to `ty`, which takes a key and
     /// gives a value of the type. A whole number is the simplest value of
-    /// its range, moved by what `offset` of `std.random` gives; a float is
-    /// the bits `float_bits` gives; a struct or a tuple is its parts, each
-    /// drawn from its own key of a `split`; and an enum is the case one
-    /// choice picks, holding what is drawn from a key one level deeper.
+    /// its range, moved by what `random_offset` of `std.random` gives; a
+    /// float is the bits `random_float_bits` gives; a struct or a tuple is
+    /// its parts, each drawn from its own key of a `split`; and an enum is
+    /// the case one choice picks, holding what is drawn one case deeper. The
+    /// draw starts at a depth of 0.
     fn drawn(&mut self, ty: &Ty) -> form::Function {
         let mut out = Out::new();
         let key = out.params(&self.scalars(&self.key_ty()));
-        let values = self.draw(&mut out, ty, key);
+        let depth = out.int(form::Bits::B64, 0);
+        let values = self.draw(&mut out, ty, key, depth);
         out.blocks[out.current].end = form::End::Return(values);
         form::Function {
             types: out.types,
@@ -2065,6 +2067,26 @@ impl<'a> Lowering<'a> {
             cold: false,
             name: String::new(),
         }
+    }
+
+    /// The function that draws a value of `ty` as its given `Random` does,
+    /// from a key and the depth of cases of enums the value is held in, which
+    /// a part of a type whose draw is bounded by it is drawn with.
+    pub(super) fn drawn_at(&mut self, ty: &Ty) -> form::Function {
+        let mut out = Out::new();
+        let key = out.params(&self.scalars(&self.key_ty()));
+        let depth = out.params(&[WORD])[0];
+        let values = self.draw(&mut out, ty, key, depth);
+        out.blocks[out.current].end = form::End::Return(values);
+        let name = self.typed.defs.text(ty, &Scope::default());
+        form::Function {
+            types: out.types,
+            results: self.scalars(ty),
+            blocks: out.blocks,
+            cold: false,
+            name: String::new(),
+        }
+        .named(spaceless(format!("<random_at[{name}]>")))
     }
 
     fn key_ty(&self) -> Ty {
@@ -2102,19 +2124,28 @@ impl<'a> Lowering<'a> {
         (both, second)
     }
 
-    /// A value of the type drawn from the key, by the `Random` the type has.
-    fn draw_part(&mut self, out: &mut Out<'a>, ty: &Ty, key: Vec<form::Value>) -> Vec<form::Value> {
+    /// A value of the type drawn from the key, by the `Random` the type has:
+    /// at the depth, when it is the one the type was given and the depth
+    /// bounds its draw.
+    fn draw_part(
+        &mut self,
+        out: &mut Out<'a>,
+        ty: &Ty,
+        key: Vec<form::Value>,
+        depth: form::Value,
+    ) -> Vec<form::Value> {
         let defs = self.typed.defs;
         let random = defs.random.expect("a program that draws has the module");
         let (instance, _) = defs.chosen(random, 0, vec![ty.clone()], Vec::new());
-        let function = self.place(Body::Copy(instance));
-        out.emit(
-            form::Op::Call {
-                function,
-                args: key,
-            },
-            self.scalars(ty),
-        )
+        let (function, args) = if matches!(instance.template, Template::Given(..))
+            && defs.draws_deeper(ty, &mut Vec::new())
+        {
+            let function = self.place(Body::DrawnAt(ty.clone()));
+            (function, [key, vec![depth]].concat())
+        } else {
+            (self.place(Body::Copy(instance)), key)
+        };
+        out.emit(form::Op::Call { function, args }, self.scalars(ty))
     }
 
     /// Each of the types drawn from a key of its own, split from the key one
@@ -2124,6 +2155,7 @@ impl<'a> Lowering<'a> {
         out: &mut Out<'a>,
         parts: &[Ty],
         key: Vec<form::Value>,
+        depth: form::Value,
     ) -> Vec<form::Value> {
         let mut values = Vec::new();
         let mut rest = key;
@@ -2135,12 +2167,18 @@ impl<'a> Lowering<'a> {
                 rest = next;
                 own
             };
-            values.extend(self.draw_part(out, part, own));
+            values.extend(self.draw_part(out, part, own, depth));
         }
         values
     }
 
-    fn draw(&mut self, out: &mut Out<'a>, ty: &Ty, key: Vec<form::Value>) -> Vec<form::Value> {
+    fn draw(
+        &mut self,
+        out: &mut Out<'a>,
+        ty: &Ty,
+        key: Vec<form::Value>,
+        depth: form::Value,
+    ) -> Vec<form::Value> {
         let defs = self.typed.defs;
         match ty {
             Ty::Nothing => Vec::new(),
@@ -2207,21 +2245,20 @@ impl<'a> Lowering<'a> {
                 let ty = form::Type::Float(float);
                 out.emit(form::Op::Load { ty, address: slot }, vec![ty])
             }
-            Ty::Tuple(items) => self.draw_parts(out, items, key),
+            Ty::Tuple(items) => self.draw_parts(out, items, key, depth),
             Ty::Struct(s, args) => {
                 let parts = defs.data_types(*s, args);
-                let values = self.draw_parts(out, &parts, key);
+                let values = self.draw_parts(out, &parts, key, depth);
                 self.close(out, ty, values)
             }
-            Ty::Enum(e, args) => self.draw_case(out, *e, args, ty, key),
+            Ty::Enum(e, args) => self.draw_case(out, *e, args, ty, key, depth),
             _ => unreachable!("a type that is given `Random`"),
         }
     }
 
     /// A value of the enum `e`: the case a choice picks, of all of them, or,
     /// past `DEEPEST` cases of enums, of those that do not hold `e`, holding
-    /// what is drawn from a key one level deeper. A choice of 0 picks the
-    /// first.
+    /// what is drawn one case deeper. A choice of 0 picks the first.
     fn draw_case(
         &mut self,
         out: &mut Out<'a>,
@@ -2229,6 +2266,7 @@ impl<'a> Lowering<'a> {
         args: &[Ty],
         ty: &Ty,
         key: Vec<form::Value>,
+        depth: form::Value,
     ) -> Vec<form::Value> {
         let defs = self.typed.defs;
         let held: Vec<Option<Ty>> = (defs.cases[e].iter())
@@ -2243,11 +2281,12 @@ impl<'a> Lowering<'a> {
             })
             .collect();
         let (choice_key, payload_key) = self.split_key(out, key);
-        let key_ty = self.key_ty();
-        let depth =
-            self.call_random(out, "random_depth", choice_key.clone(), &Ty::Int(Int::U64))[0];
         let choice = self.call_random(out, "bits", choice_key, &Ty::Int(Int::U64))[0];
-        let deeper = self.call_random(out, "random_deeper", payload_key, &key_ty);
+        let one = out.int(form::Bits::B64, 1);
+        let deeper = Drawn {
+            key: payload_key,
+            depth: out.binary(form::Binary::Add, depth, one),
+        };
         let results = self.scalars(ty);
         let mut ends = Vec::new();
         if shallow.len() == all.len() || shallow.is_empty() {
@@ -2278,7 +2317,7 @@ impl<'a> Lowering<'a> {
         held: &[Option<Ty>],
         among: &[usize],
         choice: form::Value,
-        deeper: &[form::Value],
+        deeper: &Drawn,
         ends: &mut Vec<(usize, Vec<form::Value>)>,
     ) {
         let count = out.int(form::Bits::B64, among.len() as i128);
@@ -2289,7 +2328,7 @@ impl<'a> Lowering<'a> {
         for (arm, &k) in arms.into_iter().zip(among) {
             out.current = arm;
             let inside = match &held[k] {
-                Some(t) => self.draw_part(out, t, deeper.to_vec()),
+                Some(t) => self.draw_part(out, t, deeper.key.clone(), deeper.depth),
                 None => Vec::new(),
             };
             let mut places: Vec<Option<form::Value>> = vec![None; layout.places.len()];
@@ -2308,4 +2347,11 @@ impl<'a> Lowering<'a> {
             ends.push((out.current, values));
         }
     }
+}
+
+/// What a part of a case is drawn from: a key, and the depth of cases of
+/// enums the part is held in.
+struct Drawn {
+    key: Vec<form::Value>,
+    depth: form::Value,
 }
