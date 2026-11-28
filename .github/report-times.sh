@@ -4,7 +4,8 @@
 #        report-times.sh over <folder> <runner> <milliseconds>
 # <folder> holds a file `<runner>.csv` for each kind of runner, a line
 # `commit,date,test,milliseconds` for each test of each merge, oldest first,
-# after its header. `report` prints Markdown: for each kind of runner, the 20
+# after its header, and lines that name no test, which mark a merge and which
+# it passes over. `report` prints Markdown: for each kind of runner, the 20
 # tests with the greatest median over their last 20 times, and the time of the
 # whole suite for each week, the mean over the merges of the week of the sum of
 # the times of every test. `over` prints the name of each test whose median is
@@ -17,7 +18,7 @@ SLOWEST=20
 # Prints `test,median` for each test of the history in $1.
 medians() {
   awk -F, -v last="$LAST" '
-    FNR > 1 { count[$3]++; time[$3, count[$3]] = $4 }
+    FNR > 1 && $3 != "" { count[$3]++; time[$3, count[$3]] = $4 }
     END {
       for (name in count) {
         n = count[name]
@@ -38,7 +39,7 @@ medians() {
 # Prints `week,merges,mean total in milliseconds` for each week of the history in $1.
 weeks() {
   awk -F, '
-    FNR > 1 { total[$1] += $4; day[$1] = $2 }
+    FNR > 1 && $3 != "" { total[$1] += $4; day[$1] = $2 }
     END { for (c in total) print day[c] "," total[c] }
   ' "$1" | sort | while IFS=, read -r day total; do
     echo "$(date -u -d "$day" +%G-W%V),$total"
