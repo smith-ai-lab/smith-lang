@@ -93,7 +93,7 @@ fn main() <console, alloc> {
 
 This prints `2 1`. Such a function means taking the value and giving it back before what the body gives: `fn next(c: mut Cursor) -> u8` is `fn next(c: take Cursor) -> (Cursor, u8)`, with each `return v` giving `(c, v)`, and `t = next(mut c)` is `(c, t) = next(c)`. What the body ends with, and the value of each `return`, is worked out before `c` is given back, so a change it makes to `c` is in what the caller gets. With several `mut` parameters, they are given back in their order before the result. They are built to the same code.
 
-What the function gives is used as any value is. It is bound or assigned by the whole line, as `t = next(mut c)`, `mut t = next(mut c)`, or `d.last = next(mut c)`, and `show(next(mut c))` is refused. `next(mut c)` on a line of its own is refused, as a `u8` that nothing uses is, and `_ = next(mut c)` throws it away. A function that gives nothing is called on a line of its own, and binding or assigning its call is refused.
+What the function gives is used as any value is. It is bound or assigned by the whole line, as `t = next(mut c)`, `mut t = next(mut c)`, or `d.last = next(mut c)`, and `show(next(mut c))` is refused. `next(mut c)` on a line of its own is refused, as a `u8` that nothing uses is, and `_ = next(mut c)` throws it away. What the call gives is settled by its arguments, and not by a type written on the binding, so a function whose result is settled only by where it goes is called through its trait with the type named, as `Deserialize[T].read(mut r)` of [the library](../library/deserialize.md) is. A function that gives nothing is called on a line of its own, and binding or assigning its call is refused.
 
 ## In a trait, a function type, and an effect
 

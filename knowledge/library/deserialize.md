@@ -33,15 +33,15 @@ fn parse(text: str) -> Result[Point, ReadError] <alloc> {
 
 ## The trait
 
-`Deserialize` has one function, which takes a reader and gives it back with the value, or with what was wrong.
+`Deserialize` has one function, which reads a value from a reader it is passed `mut`, and gives the value or what was wrong.
 
 ```
 trait Deserialize[T] {
-  fn read[R: Reader](from: take R) -> (R, Result[T, ReadError]) <alloc>
+  fn read[R: Reader](from: mut R) -> Result[T, ReadError] <alloc>
 }
 ```
 
-The reader is [taken](../language/take.md) and given back, as a writer is. A value is built straight from what is read, and nothing is built in between.
+The reader is changed in place, as a writer is, so a value of `T` is read as `v = Deserialize[T].read(mut r)`, which names the type, as a call that passes [`mut`](../language/mut-parameters.md) is settled by its arguments and not by the place of what it gives. A value is built straight from what is read, and nothing is built in between.
 
 ## The shapes
 
@@ -49,23 +49,23 @@ A reader gives the shapes a [writer](serialize.md#the-shapes) takes, one at a ti
 
 ```
 trait Reader[R] {
-  fn boolean(r: take R) -> (R, Result[bool, ReadError]) <alloc>
-  fn signed(r: take R) -> (R, Result[Int, ReadError]) <alloc>
-  fn unsigned(r: take R) -> (R, Result[u64, ReadError]) <alloc>
-  fn text(r: take R) -> (R, Result[str, ReadError]) <alloc>
-  fn nothing(r: take R) -> (R, Result[(), ReadError]) <alloc>
-  fn present(r: take R) -> (R, Result[bool, ReadError]) <alloc>
-  fn sequence(r: take R) -> (R, Result[(), ReadError]) <alloc>
-  fn more(r: take R) -> (R, Result[bool, ReadError]) <alloc>
-  fn tuple(r: take R, size: Nat) -> (R, Result[(), ReadError]) <alloc>
-  fn end_tuple(r: take R) -> (R, Result[(), ReadError]) <alloc>
-  fn structure(r: take R, name: str) -> (R, Result[(), ReadError]) <alloc>
-  fn field(r: take R) -> (R, Result[Option[str], ReadError]) <alloc>
-  fn unknown(r: take R, name: str) -> (R, Result[(), ReadError]) <alloc>
-  fn case(r: take R, of: str) -> (R, Result[str, ReadError]) <alloc>
-  fn end_case(r: take R) -> (R, Result[(), ReadError]) <alloc>
-  fn raw(r: take R, of: str) -> (R, Result[Slice[Byte], ReadError]) <alloc>
-  fn fail(r: take R, problem: Problem) -> (R, ReadError) <alloc>
+  fn boolean(r: mut R) -> Result[bool, ReadError] <alloc>
+  fn signed(r: mut R) -> Result[Int, ReadError] <alloc>
+  fn unsigned(r: mut R) -> Result[u64, ReadError] <alloc>
+  fn text(r: mut R) -> Result[str, ReadError] <alloc>
+  fn nothing(r: mut R) -> Result[(), ReadError] <alloc>
+  fn present(r: mut R) -> Result[bool, ReadError] <alloc>
+  fn sequence(r: mut R) -> Result[(), ReadError] <alloc>
+  fn more(r: mut R) -> Result[bool, ReadError] <alloc>
+  fn tuple(r: mut R, size: Nat) -> Result[(), ReadError] <alloc>
+  fn end_tuple(r: mut R) -> Result[(), ReadError] <alloc>
+  fn structure(r: mut R, name: str) -> Result[(), ReadError] <alloc>
+  fn field(r: mut R) -> Result[Option[str], ReadError] <alloc>
+  fn unknown(r: mut R, name: str) -> Result[(), ReadError] <alloc>
+  fn case(r: mut R, of: str) -> Result[str, ReadError] <alloc>
+  fn end_case(r: mut R) -> Result[(), ReadError] <alloc>
+  fn raw(r: mut R, of: str) -> Result[Slice[Byte], ReadError] <alloc>
+  fn fail(r: mut R, problem: Problem) -> ReadError <alloc>
 }
 ```
 
@@ -132,7 +132,7 @@ enum Problem {
 
 | Written | Is |
 | --- | --- |
-| `read(r)` | A value of the type the place needs, read from the reader `r`, which is given back |
+| `v = Deserialize[T].read(mut r)` | A value of `T`, read from the reader `r` |
 | A struct, enum, tuple, list, or `Option` | Has `Deserialize` when its parts have |
 | A missing `Option` field | `.none` |
 | A missing field with a default | Its default |
