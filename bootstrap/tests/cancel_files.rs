@@ -1,5 +1,6 @@
-//! A `File` that a task owns when it is asked to end, or when it fails, is closed by the
-//! handler of `fs` in force, once: one that a function holds, one in a struct
+//! A `ReadFile` or a `WriteFile` that a task owns when it is asked to end, or when
+//! it fails, is closed by the operation of the handler of `fs` in force that
+//! closes its kind, once: one that a function holds, one in a struct
 //! of two, one in a list, and one that its lambda was given before it ran. A
 //! function that holds a file while it may wait and does not carry `fs` is
 //! refused where it is compiled.
@@ -39,15 +40,15 @@ pub const ONCE: &[Test] = &[
     ),
 ];
 
-/// A handler of `fs` that prints the number of each file it is asked to close,
-/// so the program says what the handler was asked.
+/// A handler of `fs` that prints the kind and the number of each file it is asked
+/// to close, so the program says what the handler was asked.
 fn program(functions: &str, tasks: &str) -> String {
     format!(
         "use std.bits (u64)
 use std.console (console, print)
 use std.instant (ms)
 use std.int (wrapping_add)
-use std.fs (close_file, file, fs, handle, release, File)
+use std.fs (ReadFile, WriteFile, close_read, close_write, file_to_read, file_to_write, fs, handle, release)
 use std.list (freeze, push)
 use std.task (Descriptor, join, spawn, task, test_ready, test_ready_by, test_scheduler_with_io)
 
@@ -63,8 +64,12 @@ fn main(args: List[str]) <console, alloc, diverge> {{
   r = fs(
     open_file: fn(path) {{ .err(.missing(path)) }},
     create_file: fn(path, mode) {{ .err(.missing(path)) }},
-    close_file: fn(f) {{
-      print(\"closed {{handle(f)}}\")
+    close_read: fn(f) {{
+      print(\"closed read {{handle(f)}}\")
+      n = release(take f)
+    }},
+    close_write: fn(f) {{
+      print(\"closed write {{handle(f)}}\")
       n = release(take f)
     }},
     size: fn(f) {{ .err(.missing(f.path)) }},
@@ -110,9 +115,9 @@ fn sorted(mut lines: Vec<String>) -> Vec<String> {
 }
 
 const HOLD: &str = "fn hold(n: Descriptor) -> u64 <fs, task> {
-  f = file(n)
+  f = file_to_read(n)
   test_ready(n)
-  close_file(take f)
+  close_read(take f)
   n
 }
 ";
@@ -120,20 +125,20 @@ const HOLD: &str = "fn hold(n: Descriptor) -> u64 <fs, task> {
 fn a_cancelled_task_closes_the_file_it_holds_through_the_handler_in_force_once() {
     let source = program(HOLD, "  _ = spawn { hold(5) }\n  _ = spawn { hold(6) }");
     for (seed, said) in said_for(&source, 8).into_iter().enumerate() {
-        assert_eq!(sorted(said), ["1", "closed 5", "closed 6"], "seed {seed}");
+        assert_eq!(sorted(said), ["1", "closed read 5", "closed read 6"], "seed {seed}");
     }
 }
 
 const PAIR: &str = "struct Pair {
-  a: File
-  b: File
+  a: ReadFile
+  b: WriteFile
 }
 
 fn hold_two(n: 0..1000) -> u64 <fs, task> {
-  p = Pair(a: file(n), b: file(n + 1))
+  p = Pair(a: file_to_read(n), b: file_to_write(n + 1))
   test_ready(n)
-  close_file(take p.a)
-  close_file(take p.b)
+  close_read(take p.a)
+  close_write(take p.b)
   n
 }
 ";
@@ -141,14 +146,14 @@ fn hold_two(n: 0..1000) -> u64 <fs, task> {
 fn a_cancelled_task_closes_both_files_of_a_struct_it_holds() {
     let source = program(PAIR, "  _ = spawn { hold_two(10) }");
     for (seed, said) in said_for(&source, 8).into_iter().enumerate() {
-        assert_eq!(sorted(said), ["1", "closed 10", "closed 11"], "seed {seed}");
+        assert_eq!(sorted(said), ["1", "closed read 10", "closed write 11"], "seed {seed}");
     }
 }
 
-const LIST: &str = "fn hold_list(n: 0..1000) -> List[File] <fs, task, alloc> {
-  mut fs: List[File] = []
-  fs = push(take fs, file(n))
-  fs = push(take fs, file(n + 1))
+const LIST: &str = "fn hold_list(n: 0..1000) -> List[WriteFile] <fs, task, alloc> {
+  mut fs: List[WriteFile] = []
+  fs = push(take fs, file_to_write(n))
+  fs = push(take fs, file_to_write(n + 1))
   test_ready(n)
   fs
 }
@@ -157,13 +162,13 @@ const LIST: &str = "fn hold_list(n: 0..1000) -> List[File] <fs, task, alloc> {
 fn a_cancelled_task_closes_each_file_of_a_list_it_holds() {
     let source = program(LIST, "  t = spawn { hold_list(20) }");
     for (seed, said) in said_for(&source, 8).into_iter().enumerate() {
-        assert_eq!(sorted(said), ["1", "closed 20", "closed 21"], "seed {seed}");
+        assert_eq!(sorted(said), ["1", "closed write 20", "closed write 21"], "seed {seed}");
     }
 }
 
-const SERVE: &str = "fn serve(f: take File) -> u64 <fs, task> {
+const SERVE: &str = "fn serve(f: take WriteFile) -> u64 <fs, task> {
   test_ready(1)
-  close_file(take f)
+  close_write(take f)
   3
 }
 ";
@@ -172,10 +177,10 @@ const SERVE: &str = "fn serve(f: take File) -> u64 <fs, task> {
 /// lambda was given is closed by the child's first check, once, and the child
 /// does nothing else.
 fn a_task_cancelled_before_it_ran_closes_the_file_its_lambda_was_given() {
-    let source = program(SERVE, "  f = file(9)\n  _ = spawn { serve(take f) }")
+    let source = program(SERVE, "  f = file_to_write(9)\n  _ = spawn { serve(take f) }")
             .replace("  late = test_ready_by(99, ms(10))\n", "");
     for (seed, said) in said_for(&source, 8).into_iter().enumerate() {
-        assert_eq!(sorted(said), ["1", "closed 9"], "seed {seed}");
+        assert_eq!(sorted(said), ["1", "closed write 9"], "seed {seed}");
     }
 }
 
@@ -184,7 +189,7 @@ fn a_task_cancelled_before_it_ran_closes_the_file_its_lambda_was_given() {
 fn a_file_that_is_closed_by_its_function_is_not_closed_again_when_no_task_is_asked_to_end() {
     let source = program(HOLD, "  _ = spawn { hold(4) }")
         .replace("test_scheduler_with_io(seed, [])", "test_scheduler_with_io(seed, [4])");
-    assert_eq!(sorted(said(&source)), ["1", "closed 4"]);
+    assert_eq!(sorted(said(&source)), ["1", "closed read 4"]);
 }
 
 /// A task that runs out of memory while it holds a file ends, and the handler
@@ -199,16 +204,16 @@ fn a_file_a_task_holds_when_it_fails_is_closed_by_the_handler_once() {
 }
 
 fn inner(n: Descriptor) -> u64 <fs, alloc> {
-  f = file(n)
+  f = file_to_write(n)
   x = eat()
-  close_file(take f)
+  close_write(take f)
   x
 }
 
 fn outer(n: 0..1000) -> u64 <fs, alloc> {
-  f = file(n)
+  f = file_to_read(n)
   x = inner(n + 1)
-  close_file(take f)
+  close_read(take f)
   x
 }
 ";
@@ -228,17 +233,17 @@ fn outer(n: 0..1000) -> u64 <fs, alloc> {
     // The function that failed ends what it owns first, and then its caller.
     assert_eq!(
         said(&source),
-        ["closed 6", "closed 5", "out of memory", "1"]
+        ["closed write 6", "closed read 5", "out of memory", "1"]
     );
 }
 
 /// Under `memory_fs` the closing is the handler's `release`, which a file of
-/// the memory ends without a system call, so a cancelled task leaves no file
-/// open and the program ends.
+/// the memory ends without a system call, so a cancelled task that holds a file
+/// it opened and one it created leaves no file open, and the program ends.
 fn a_cancelled_task_closes_the_file_of_memory_fs_as_release() {
     let source = "use std.bits (u64)
 use std.console (console, print)
-use std.fs (MemoryFile, fs, memory_fs, open_file, close_file)
+use std.fs (MemoryFile, close_read, close_write, create_file, fs, memory_fs, open_file)
 use std.instant (ms)
 use std.task (spawn, task, test_ready, test_ready_by, test_scheduler_with_io)
 
@@ -246,7 +251,18 @@ fn hold() -> u64 <fs, task, alloc> {
   match open_file(\"a\") {
     .ok(f) {
       test_ready(5)
-      close_file(take f)
+      close_read(take f)
+      1
+    }
+    .err(e) { 0 }
+  }
+}
+
+fn make() -> u64 <fs, task, alloc> {
+  match create_file(\"b\") {
+    .ok(f) {
+      test_ready(6)
+      close_write(take f)
       1
     }
     .err(e) { 0 }
@@ -256,6 +272,7 @@ fn hold() -> u64 <fs, task, alloc> {
 fn run() -> u64 <fs, diverge, alloc> {
   with test_scheduler_with_io(0, [])
   _ = spawn { hold() }
+  _ = spawn { make() }
   late = test_ready_by(99, ms(10))
   1
 }

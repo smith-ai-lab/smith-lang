@@ -18,13 +18,14 @@ use std::process::Command;
 #[cfg(unix)]
 use std::process::Stdio;
 
-use smith::diag::Error;
+use smith::diag::{Error, Pos};
 use smith::target::Target;
 use smith::{check, lower, scalar};
 
 use crate::Test;
 use crate::arguments::output_of;
 use crate::generate::{self, Gen};
+use crate::programs::pos_after;
 use crate::targets;
 
 pub const ONCE: &[Test] = &[
@@ -51,6 +52,10 @@ pub const ONCE: &[Test] = &[
     (
         "a_file_that_is_not_closed_or_is_closed_twice_or_is_used_after_it_is_closed_does_not_compile",
         a_file_that_is_not_closed_or_is_closed_twice_or_is_used_after_it_is_closed_does_not_compile,
+    ),
+    (
+        "a_file_opened_to_read_is_refused_a_write_and_one_made_to_write_a_read_where_it_is_written",
+        a_file_opened_to_read_is_refused_a_write_and_one_made_to_write_a_read_where_it_is_written,
     ),
     (
         "a_function_that_holds_a_file_while_it_may_wait_and_does_not_carry_fs_is_refused",
@@ -363,7 +368,8 @@ fn refusing[T](body: fn() -> T <fs>) -> T {
   fs(
     open_file: fn(path) { .err(.denied(path)) },
     create_file: fn(path, mode) { .err(.failed((path, \"disk\"))) },
-    close_file: fn(f) { n = release(take f) },
+    close_read: fn(f) { n = release(take f) },
+    close_write: fn(f) { n = release(take f) },
     size: fn(f) { .err(.missing(f.path)) },
     read: fn(f, range) { .err(.missing(f.path)) },
     write: fn(f, at, bytes) { .err(.denied(f.path)) },
@@ -440,21 +446,21 @@ fn main() -> Result[(), FsError] <console, fs, alloc> {{
     std::fs::remove_dir_all(dir).ok();
 }
 
-/// A call on a `File` is not given the path, so the path that its error names is
-/// the one the `File` keeps from `open`.
+/// A call on a `ReadFile` is not given the path, so the path that its error names
+/// is the one the `ReadFile` keeps from `open`.
 fn an_error_of_an_operation_on_a_file_names_the_path_the_file_was_opened_with() {
     let dir = folder();
     let d = dir.to_str().unwrap().replace('\\', "/");
-    std::fs::write(dir.join("data.bin"), b"abc").unwrap();
-    // A file that was opened to be read is refused a write.
+    std::fs::create_dir(dir.join("data.bin")).unwrap();
+    // A directory is opened, and the system refuses to read it.
     let source = format!(
         "use std.console (console, print)
-use std.fs (FsError, fs, open, write)
+use std.fs (FsError, fs, open, read)
 
 fn main() -> Result[(), FsError] <console, fs, alloc> {{
   with f = open(\"{d}/data.bin\")
-  match write(f, 0, [1]) {{
-    .ok(_) {{ print(\"written\") }}
+  match read(f, 0..1) {{
+    .ok(_) {{ print(\"read\") }}
     .err(e) {{ print(\"{{e}}\") }}
   }}
   .ok(())
@@ -686,7 +692,7 @@ fn errors(source: &str) -> Vec<Error> {
 /// A function that opens a file and then runs the lines.
 fn opened(lines: &str) -> String {
     format!(
-        "use std.fs (File, FsError, close_file, fs, open_file, read, size)
+        "use std.fs (FsError, close_read, fs, open_file, read, size)
 
 fn use_it(path: str) -> Result[(), FsError] <fs, alloc> {{
   value = try open_file(path)
@@ -705,29 +711,69 @@ fn main() <fs, alloc> {{
 
 fn a_file_that_is_not_closed_or_is_closed_twice_or_is_used_after_it_is_closed_does_not_compile() {
     let uses = "  match size(value) {\n    .ok(_) { }\n    .err(_) { }\n  }\n";
-    let ended = "  close_file(take value)\n";
+    let ended = "  close_read(take value)\n";
     let once = errors(&opened(&format!("{uses}{ended}")));
     assert!(once.is_empty(), "closed once: {once:?}");
     let not_ended = errors(&opened(uses));
-    assert!(not_ended.iter().any(|e| e.message.contains("File")), "not closed: {not_ended:?}");
+    assert!(not_ended.iter().any(|e| e.message.contains("ReadFile")), "not closed: {not_ended:?}");
     assert!(!errors(&opened(&format!("{ended}{ended}"))).is_empty(), "closed twice");
     assert!(!errors(&opened(&format!("{ended}{uses}"))).is_empty(), "used after it is closed");
+}
+
+/// `open` lends a `ReadFile` and `create` a `WriteFile`, so each operation that the
+/// other has is refused at the file it is given, naming the type it needs, and
+/// the operation that the file has is accepted in the same place.
+fn a_file_opened_to_read_is_refused_a_write_and_one_made_to_write_a_read_where_it_is_written() {
+    // The way the file is lent, the type it has, and each call, with the type
+    // the call needs.
+    let ways = [("open", "ReadFile"), ("create", "WriteFile")];
+    let calls = [("write(f, 0, [1])", "WriteFile"), ("read(f, 0..1)", "ReadFile"), ("size(f)", "ReadFile")];
+    for (lend, has) in ways {
+        for (call, needs) in calls {
+            let before = format!(
+                "use std.fs (FsError, create, fs, open, read, size, write)
+
+fn main() <fs, alloc> {{
+  match go() {{
+    .ok(_) {{ }}
+    .err(_) {{ }}
+  }}
+}}
+
+fn go() -> Result[(), FsError] <fs, alloc> {{
+  with f = {lend}(\"a\")
+  _ = "
+            );
+            let (name, _) = call.split_once('(').unwrap();
+            let source = format!("{before}{call}\n  .ok(())\n}}\n");
+            let found = errors(&source);
+            if has == needs {
+                assert!(found.is_empty(), "{source}: {found:?}");
+                continue;
+            }
+            let at: Pos = pos_after(&format!("{before}{name}("));
+            assert_eq!(found.len(), 1, "{source}: {found:?}");
+            assert_eq!(found[0].pos, at, "{source}: {found:?}");
+            assert!(found[0].message.contains(&format!("`{needs}` is needed")), "{source}: {found:?}");
+            assert!(found[0].message.contains(&format!("`{has}`")), "{source}: {found:?}");
+        }
+    }
 }
 
 fn a_function_that_holds_a_file_while_it_may_wait_and_does_not_carry_fs_is_refused() {
     let waiting = |effects: &str| {
         format!(
-            "use std.fs (File, close_file, file, fs)
+            "use std.fs (WriteFile, close_write, file_to_write, fs)
 use std.instant (ms)
 use std.time (sleep, time)
 
-fn pause(f: take File) -> File <{effects}> {{
+fn pause(f: take WriteFile) -> WriteFile <{effects}> {{
   sleep(ms(10))
   f
 }}
 
 fn main() <fs, time> {{
-  close_file(pause(file(3)))
+  close_write(pause(file_to_write(3)))
 }}
 "
         )
@@ -737,7 +783,7 @@ fn main() <fs, time> {{
         Err(errors) => format!("{errors:?}"),
     };
     assert!(
-        refused.contains("`pause` holds a `File` while it may wait, so it must carry `fs`"),
+        refused.contains("`pause` holds a `WriteFile` while it may wait, so it must carry `fs`"),
         "{refused}"
     );
     assert!(refused.contains("add `fs` to its effects"), "{refused}");

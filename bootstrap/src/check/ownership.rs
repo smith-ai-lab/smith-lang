@@ -298,7 +298,7 @@ fn may_hold(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
         Ty::Param(_) => return true,
         Ty::Struct(s, _) if Some(*s) == defs.task => return true,
         Ty::Struct(s, _) if defs.handles.iter().any(|(h, _)| h == s) => return true,
-        Ty::Struct(s, _) if Some(*s) == defs.file_handle => return true,
+        Ty::Struct(s, _) if defs.files.iter().any(|(h, _)| h == s) => return true,
         Ty::Struct(s, args) => defs.fields[*s].iter().map(|t| t.subst(args)).collect(),
         Ty::Enum(e, args) => (defs.cases[*e].iter().flatten())
             .map(|t| t.subst(args))
@@ -318,7 +318,7 @@ fn may_hold(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
 }
 
 /// The effects whose handles a value of the type holds: `net` for a connection,
-/// a listener, or a socket, and `fs` for a `File`.
+/// a listener, or a socket, and `fs` for a `ReadFile` or a `WriteFile`.
 fn handle_effects(defs: &Defs, ty: &Ty) -> Vec<&'static str> {
     fn walk(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>, found: &mut Vec<&'static str>) {
         let parts: Vec<Ty> = match ty {
@@ -328,7 +328,7 @@ fn handle_effects(defs: &Defs, ty: &Ty) -> Vec<&'static str> {
                 }
                 return;
             }
-            Ty::Struct(s, _) if Some(*s) == defs.file_handle => {
+            Ty::Struct(s, _) if defs.files.iter().any(|(h, _)| h == s) => {
                 if !found.contains(&"fs") {
                     found.push("fs");
                 }
@@ -360,7 +360,7 @@ fn handle_effects(defs: &Defs, ty: &Ty) -> Vec<&'static str> {
 fn holds_handle(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
     let parts: Vec<Ty> = match ty {
         Ty::Struct(s, _) if defs.handles.iter().any(|(h, _)| h == s) => return true,
-        Ty::Struct(s, _) if Some(*s) == defs.file_handle => return true,
+        Ty::Struct(s, _) if defs.files.iter().any(|(h, _)| h == s) => return true,
         Ty::Struct(s, args) => defs.fields[*s].iter().map(|t| t.subst(args)).collect(),
         Ty::Enum(e, args) => (defs.cases[*e].iter().flatten())
             .map(|t| t.subst(args))
@@ -2167,7 +2167,7 @@ impl<'a> Walk<'a> {
                 .map(Dropped::whole)
                 .collect()
         });
-        // A function that holds a handle of `net`, or a `File`, while it may wait
+        // A function that holds a handle of `net`, or a file of `fs`, while it may wait
         // must carry the effect of the handle, which a handler answers.
         let held = (st.as_ref()).and_then(|moved| {
             (moved.own.iter().filter(|o| o.depth >= base)).find_map(|o| {

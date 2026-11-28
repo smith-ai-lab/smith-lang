@@ -55,8 +55,13 @@ pub(super) const PROVIDED: &[Provided] = &[
     },
     Provided {
         effect: "fs",
-        operation: "close_file",
-        through: Some("system_close_file"),
+        operation: "close_read",
+        through: Some("system_close_read"),
+    },
+    Provided {
+        effect: "fs",
+        operation: "close_write",
+        through: Some("system_close_write"),
     },
     Provided {
         effect: "fs",

@@ -1096,9 +1096,9 @@ impl<'a> Lowering<'a> {
         (gives, result)
     }
 
-    /// Ends a handle of `net` or a `File` of `fs`, as the program that owns it
-    /// would by calling `end`, which is `close`, `stop`, `unbind`, or
-    /// `close_file`: through the handler in force, or the function the library
+    /// Ends a handle of `net` or a file of `fs`, as the program that owns it
+    /// would by calling `end`, which is `close`, `stop`, `unbind`, `close_read`, or
+    /// `close_write`: through the handler in force, or the function the library
     /// answers it with where none is.
     pub(super) fn end_handle(
         &mut self,
