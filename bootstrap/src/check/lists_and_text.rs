@@ -619,10 +619,11 @@ impl<'a> Checker<'a> {
                 all[2].clone()
             }
             Found::No => {
+                let because = defs.unmet_impl_bound(k, &types, body.scope);
                 self.errors.push(Error::new(
                     pos,
                     format!(
-                        "there is no implementation of `Index` for {}",
+                        "there is no implementation of `Index` for {}{because}",
                         defs.types_of(k, &types, body.scope)
                     ),
                 ));
