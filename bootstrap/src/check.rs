@@ -3660,6 +3660,32 @@ impl<'a> Names<'a> {
     }
 }
 
+/// The structs and enums a written type names, following type aliases so an
+/// `impl` written with an alias is reached when the underlying type is.
+fn nominal_types(
+    file: &File,
+    names: &Names,
+    ty: &Type,
+    seen: &mut Set<usize>,
+    out: &mut impl FnMut(Item),
+) {
+    for (name, pos) in type_names(ty) {
+        match names.type_item(pos, name) {
+            Some(Item::Struct(s)) => {
+                if let Some(alias) = &file.structs[s].alias {
+                    if seen.insert(s) {
+                        nominal_types(file, names, alias, seen, out);
+                    }
+                } else {
+                    out(Item::Struct(s));
+                }
+            }
+            Some(Item::Enum(e)) => out(Item::Enum(e)),
+            _ => {}
+        }
+    }
+}
+
 /// What the function the program starts at reaches, each item in the order
 /// it is first reached. A contract is not run, so what only a `requires` or an
 /// `ensures` names is reached only when `contracts` says to look in them, as
@@ -3690,14 +3716,20 @@ fn reach(
         if let Some(Item::Trait(k)) = names.type_item(im.pos, &im.name) {
             of_trait.entry(k).or_default().push(i);
         }
-        let mut named: Vec<(bool, usize)> = (im.args.iter())
-            .flat_map(type_names)
-            .filter_map(|(n, pos)| match names.type_item(pos, n) {
-                Some(Item::Struct(s)) => Some((false, s)),
-                Some(Item::Enum(e)) => Some((true, e)),
-                _ => None,
-            })
-            .collect();
+        let mut named: Vec<(bool, usize)> = Vec::new();
+        for t in &im.args {
+            nominal_types(
+                file,
+                names,
+                t,
+                &mut Set::default(),
+                &mut |item| match item {
+                    Item::Struct(s) => named.push((false, s)),
+                    Item::Enum(e) => named.push((true, e)),
+                    _ => {}
+                },
+            );
+        }
         named.sort_unstable();
         named.dedup();
         for item in named {
@@ -3716,10 +3748,10 @@ fn reach(
             .enumerate()
             .filter(|(j, _)| !outs.is_some_and(|g| g.get(*j).is_some_and(|g| g.out.is_some())));
         let mut types = Vec::new();
-        for (name, pos) in by.flat_map(|(_, t)| type_names(t)) {
-            if let Some(item @ (Item::Struct(_) | Item::Enum(_))) = names.type_item(pos, name) {
+        for (_, t) in by {
+            nominal_types(file, names, t, &mut Set::default(), &mut |item| {
                 types.push(item);
-            }
+            });
         }
         for_types.push(types);
     }
@@ -3745,11 +3777,14 @@ fn reach(
                     {
                         type_name(name, *pos, found);
                     }
-                    if let Expr::Name { name, pos } = e
-                        && let Some(f) = names.function_at(resolution, *pos, name)
-                        && !params.iter().any(|p| p.name == *name)
-                    {
-                        found.push(Item::Fn(f));
+                    if let Expr::Name { name, pos } = e {
+                        if matches!(name.as_str(), "true" | "false") {
+                            built("bool", found);
+                        } else if let Some(f) = names.function_at(resolution, *pos, name)
+                            && !params.iter().any(|p| p.name == *name)
+                        {
+                            found.push(Item::Fn(f));
+                        }
                     }
                     // A `loop` over a value runs the `each` of its `Iterate`.
                     if matches!(e, Expr::Loop(l) if l.over.is_some()) {

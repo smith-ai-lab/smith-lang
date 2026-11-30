@@ -1,0 +1,18 @@
+use std.console (console, print)
+
+trait Pick[T] {
+  fn pick(x: T) -> Nat
+}
+
+impl Pick[Byte] {
+  fn pick(x: Byte) -> Nat { 1 }
+}
+
+impl[T: Pick] Pick[(T, bool)] {
+  fn pick(x: (T, bool)) -> Nat { 0 }
+}
+
+fn main() <console, alloc> {
+  b: Byte = 3
+  print("{pick((b, true))}")
+}
