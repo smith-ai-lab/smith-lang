@@ -67,7 +67,8 @@ use effects_with_and_try::{
 use lists_and_text::{as_read, is_freeze, is_push, is_utf8};
 use names::{Naming, Resolution, own_final, renamed_tokens};
 use numbers_and_operators::{
-    Int, Narrowing, Numbers, flexible, is_float_call, literal_blocks, narrowing, own_range,
+    Int, Narrowing, Numbers, flexible, flexible_range, is_float_call, literal_blocks, narrowing,
+    own_range,
 };
 use proof_functions::Held;
 use traits::{
@@ -10797,25 +10798,28 @@ impl<'a> Checker<'a> {
                 }
                 Numbers::Decided(decided) => {
                     let (int, by) = decided[&r.from.pos()];
-                    self.deciding = by;
-                    self.expr(body, &r.from, &Want::Ty(Ty::Int(int)));
-                    // The end is not a number of the range, so it may be the one
-                    // above the greatest the counter has, which the type of the
-                    // counter does not hold.
-                    let end = match &r.to {
-                        Expr::Number {
-                            magnitude,
-                            negative: false,
-                            ..
-                        } if i128::try_from(*magnitude).ok() == int.max().checked_add(1) => {
-                            Int::between(int.min(), int.max() + 1).map_or(int, |wide| wide)
-                        }
-                        _ => int,
+                    // The counter reaches the end when the loop stops, so its
+                    // type holds every value from the first end to the second,
+                    // the end included, whatever its uses ask of it.
+                    let ends = flexible_range(&r.from)
+                        .and_then(|a| flexible_range(&r.to).and_then(|b| a.hull(b)));
+                    let (chosen, by) = match ends {
+                        Some(span) if !int.holds(span) => (span, None),
+                        _ => (int, by),
                     };
-                    self.expr(body, &r.to, &Want::Ty(Ty::Int(end)));
+                    self.deciding = by;
+                    let target = Ty::Int(chosen);
+                    let from = self.expr(body, &r.from, &Want::Ty(target.clone()));
+                    let to = self.expr(body, &r.to, &Want::Ty(target.clone()));
+                    self.expect(body, &r.from, &from, &target);
+                    self.expect(body, &r.to, &to, &target);
                     self.deciding = None;
-                    body.decided.insert(r.name.clone(), (int, by));
-                    return Ty::Int(int);
+                    if by.is_some() {
+                        body.decided.insert(r.name.clone(), (chosen, by));
+                    } else {
+                        body.decided.remove(&r.name);
+                    }
+                    return target;
                 }
             }
         }

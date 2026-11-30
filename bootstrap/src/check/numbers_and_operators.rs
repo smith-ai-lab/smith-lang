@@ -2032,6 +2032,34 @@ pub(super) fn own_range(value: &Expr, want: Want, comparing: bool) -> Want {
     }
 }
 
+/// The smallest range that holds every value a flexible expression can give.
+pub(super) fn flexible_range(value: &Expr) -> Option<Int> {
+    match value {
+        Expr::Number { .. } => literal_range(value),
+        Expr::Arith {
+            op, left, right, ..
+        } => exact(*op, flexible_range(left)?, flexible_range(right)?),
+        Expr::Match(m) => {
+            let mut joined: Option<Int> = None;
+            for arm in &m.arms {
+                if proof::ends_in_exit(&arm.body) {
+                    continue;
+                }
+                let Some(Stmt::Expr(e)) = arm.body.last() else {
+                    return None;
+                };
+                let r = flexible_range(e)?;
+                joined = Some(match joined {
+                    Some(prev) => prev.hull(r)?,
+                    None => r,
+                });
+            }
+            joined
+        }
+        _ => None,
+    }
+}
+
 /// The range that holds a whole number written out alone.
 fn literal_range(value: &Expr) -> Option<Int> {
     let Expr::Number {
@@ -2042,7 +2070,9 @@ fn literal_range(value: &Expr) -> Option<Int> {
     else {
         return None;
     };
-    let n = i128::try_from(*magnitude).ok()?;
-    let n = if *negative { -n } else { n };
-    Int::between(n, n)
+    let edge = Edge {
+        negative: *negative && *magnitude != 0,
+        size: *magnitude,
+    };
+    Int::between_bounds(edge, edge)
 }
