@@ -36,6 +36,14 @@ pub const ONCE: &[Test] = &[
         "throwing_away_a_value_without_discard_is_refused_as_any_drop_is",
         throwing_away_a_value_without_discard_is_refused_as_any_drop_is,
     ),
+    (
+        "an_underscore_in_any_pattern_runs_as_a_fresh_name_that_is_never_read",
+        an_underscore_in_any_pattern_runs_as_a_fresh_name_that_is_never_read,
+    ),
+    (
+        "an_underscore_in_patterns_still_drops_each_value_and_refuses_no_discard",
+        an_underscore_in_patterns_still_drops_each_value_and_refuses_no_discard,
+    ),
 ];
 
 /// What a function may give, as its type and a value of it. `()` has none.
@@ -170,4 +178,176 @@ fn throwing_away_a_value_without_discard_is_refused_as_any_drop_is() {
     assert!(!message.contains("`_` is"), "{found:?}");
     let fix = found[0].fix.as_deref().expect("a fix");
     assert!(fix.contains("takes it"), "{fix}");
+}
+
+/// One statement in a generated body that throws values away through `_` in a
+/// pattern or `_ = e`, parameterized by how each discarded slot is written.
+#[derive(Clone, Copy, Debug)]
+enum DiscardStep {
+    /// `_ = bump(mut c)`
+    MutCall(u64),
+    /// `(c, _) = step(c, k)`
+    TupleAssign(u64),
+    /// `(_, _) = pair(c, k)` (drops two values, one a `List[u64]`)
+    BothDiscard(u64),
+    /// `(_, (c, _)) = nested(c, k)`
+    Nested(u64),
+    /// `_ = [c, k]`
+    PlainList(u64),
+    /// `match tag(c) { .pair(_, _) { ... } .one(_) { ... } }`
+    Match(u64),
+    /// `loop (_, v) in [(1, k), (2, 1)] { ... }`
+    Loop(u64),
+}
+
+fn discard_program(steps: &[DiscardStep], fresh: bool) -> String {
+    let mut next = 0usize;
+    let mut slot = || -> String {
+        if fresh {
+            let name = format!("d{next}");
+            next += 1;
+            name
+        } else {
+            "_".to_string()
+        }
+    };
+    let mut body = String::from("  mut c: u64 = 1\n");
+    for step in steps {
+        match *step {
+            DiscardStep::MutCall(k) => {
+                let s = slot();
+                body.push_str(&format!("  {s} = bump(mut c, {k})\n"));
+            }
+            DiscardStep::TupleAssign(k) => {
+                let s = slot();
+                body.push_str(&format!("  (c, {s}) = step(c, {k})\n"));
+            }
+            DiscardStep::BothDiscard(k) => {
+                let s1 = slot();
+                let s2 = slot();
+                body.push_str(&format!("  ({s1}, {s2}) = pair(c, {k})\n"));
+            }
+            DiscardStep::Nested(k) => {
+                let s1 = slot();
+                let s2 = slot();
+                body.push_str(&format!("  ({s1}, (c, {s2})) = nested(c, {k})\n"));
+            }
+            DiscardStep::PlainList(k) => {
+                let s = slot();
+                body.push_str(&format!("  {s} = [c, {k}]\n"));
+            }
+            DiscardStep::Match(k) => {
+                let s1 = slot();
+                let s2 = slot();
+                let s3 = slot();
+                body.push_str(&format!(
+                    "  match tag(c) {{\n    .pair(({s1}, {s2})) {{ c = wrapping_add(c, {k}) }}\n    .one({s3}) {{ c = wrapping_add(c, 1) }}\n  }}\n"
+                ));
+            }
+            DiscardStep::Loop(k) => {
+                let s = slot();
+                body.push_str(&format!(
+                    "  loop ({s}, v) in pairs({k}) {{ c = wrapping_add(c, v) }}\n"
+                ));
+            }
+        }
+    }
+    body.push_str("  print(\"{c}\")\n");
+    with_header(format!(
+        "use std.int (wrapping_add)
+
+enum Tag {{
+  pair: (u64, u64)
+  one: u64
+}}
+
+fn bump(c: mut u64, k: u64) -> u64 {{
+  c = wrapping_add(c, k)
+  c
+}}
+
+fn step(c: u64, k: u64) -> (u64, u64) {{
+  (wrapping_add(c, k), k)
+}}
+
+fn pair(c: u64, k: u64) -> (List[u64], u64) <alloc> {{
+  ([c, k], k)
+}}
+
+fn nested(c: u64, k: u64) -> (u64, (u64, List[u64])) <alloc> {{
+  (k, (wrapping_add(c, k), [c]))
+}}
+
+fn pairs(k: u64) -> List[(u64, u64)] <alloc> {{
+  [(1, k), (2, 1)]
+}}
+
+fn tag(c: u64) -> Tag {{
+  if c % 2 == 0 {{ .pair((c, 1)) }} else {{ .one(c) }}
+}}
+
+fn main() <console, alloc> {{
+{body}}}
+"
+    ))
+}
+
+fn an_underscore_in_any_pattern_runs_as_a_fresh_name_that_is_never_read() {
+    generate::check(
+        8103,
+        20,
+        |g: &mut Gen| {
+            let n = 2 + g.below(4);
+            (0..n)
+                .map(|_| {
+                    let k = 1 + g.below(7) as u64;
+                    match g.below(7) {
+                        0 => DiscardStep::MutCall(k),
+                        1 => DiscardStep::TupleAssign(k),
+                        2 => DiscardStep::BothDiscard(k),
+                        3 => DiscardStep::Nested(k),
+                        4 => DiscardStep::PlainList(k),
+                        5 => DiscardStep::Match(k),
+                        _ => DiscardStep::Loop(k),
+                    }
+                })
+                .collect::<Vec<_>>()
+        },
+        |steps| {
+            let with_discard = discard_program(steps, false);
+            let with_fresh = discard_program(steps, true);
+            assert_eq!(errors(&with_discard), Vec::new(), "{with_discard}");
+            assert_eq!(run(&with_discard), run(&with_fresh), "{with_discard}");
+        },
+    );
+}
+
+fn an_underscore_in_patterns_still_drops_each_value_and_refuses_no_discard() {
+    let header = "struct Ticket {\n  id: u64\n}\n\nwithout Discard for Ticket\n\nfn open() -> Ticket { Ticket(id: 1) }\n\n";
+    let cases = [
+        // Two `_ = e` statements both report the drop.
+        "fn main() <console> {\n  _ = open()\n  _ = open()\n  print(\"done\")\n}\n",
+        // Two tuple patterns with `_` both report the drop.
+        "fn main() <console> {\n  (a, _) = (1, open())\n  (b, _) = (2, open())\n  print(\"done\")\n}\n",
+        // Two `_` in a single tuple pattern both report the drop.
+        "fn main() <console> {\n  (_, _) = (open(), open())\n  print(\"done\")\n}\n",
+    ];
+    for body in cases {
+        let source = with_header(format!("{header}{body}"));
+        let found = errors(&source);
+        assert_eq!(found.len(), 2, "{found:?}\n{source}");
+        for err in &found {
+            assert!(
+                err.message.contains("`_ =` throws this `Ticket` away"),
+                "{err:?}\n{source}"
+            );
+            assert!(err.message.contains("no `Discard`"), "{err:?}\n{source}");
+            assert!(!err.message.contains("_@"), "{err:?}\n{source}");
+        }
+    }
+    // `_` in a tuple pattern binds no name and cannot be read.
+    let read = with_header(
+        "fn main() <console> {\n  (a, _) = (\"a\", \"b\")\n  print(_)\n}\n".to_string(),
+    );
+    assert!(!errors(&read).is_empty(), "{read}");
 }

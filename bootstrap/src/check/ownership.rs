@@ -11,6 +11,8 @@
 //! `Copy` and `Discard` only where a bound asks. A function has `Copy` for
 //! now.
 
+use std::borrow::Cow;
+
 use super::*;
 use crate::parser::{Param, is_operation};
 
@@ -20,6 +22,22 @@ use crate::parser::{Param, is_operation};
 pub(super) const COPY: usize = usize::MAX;
 /// Stands for `Discard`, in the same way.
 pub(super) const DISCARD: usize = usize::MAX - 1;
+
+/// The slot name used internally for a binding or pattern name: `_` binds no
+/// name, so each `_` gets a slot of its own by position so later `_`s neither
+/// overwrite its drop nor collide in lowering.
+pub(super) fn discard_slot(name: &str, pos: Pos) -> Cow<'_, str> {
+    if name == "_" {
+        Cow::Owned(format!("_@{}:{}", pos.line, pos.col))
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+/// Whether an internal slot name stands for `_`.
+fn is_discard(name: &str) -> bool {
+    name == "_" || name.starts_with("_@")
+}
 
 /// Whether a type has the trait `which`, `COPY` or `DISCARD`: when no
 /// `without` takes it from the type, each of its parts has it, and each type
@@ -822,7 +840,7 @@ impl<'a> Walk<'a> {
             let (why, fix) = why_dropped(self.defs, self.scope, &h.ty, cause);
             let place = written(&(h.name.clone(), h.fields.clone()));
             // `_ =` is no name, so it says what it was written to do.
-            let message = if h.name == "_" && h.fields.is_empty() {
+            let message = if is_discard(&h.name) && h.fields.is_empty() {
                 let ty = self.defs.text(&h.ty, self.scope);
                 format!("`_ =` throws this `{ty}` away{why}")
             } else {
@@ -917,7 +935,10 @@ impl<'a> Walk<'a> {
     /// Notes each name a pattern binds to a part of a value of type `ty`.
     fn own_pattern(&mut self, st: &mut State, pattern: &Pattern, ty: &Ty) {
         match (pattern, ty) {
-            (Pattern::Bind { name, pos, .. }, ty) => self.own(st, name, *pos, ty),
+            (Pattern::Bind { name, pos, .. }, ty) => {
+                let key = discard_slot(name, *pos);
+                self.own(st, &key, *pos, ty);
+            }
             (
                 Pattern::Case {
                     name,
@@ -1416,17 +1437,18 @@ impl<'a> Walk<'a> {
                     {
                         self.holding.insert(name.clone(), held);
                     }
+                    let key = discard_slot(name, *pos);
                     // A `mut` that is bound again drops the value it held, if
                     // it did not hand it on.
                     let old = (st.as_ref())
-                        .and_then(|m| m.own.iter().find(|o| o.name == *name))
+                        .and_then(|m| m.own.iter().find(|o| o.name == *key))
                         .map(Dropped::whole);
                     if let Some(old) = old {
                         self.record(Site::Replace(addr(stmt)), vec![old]);
                     }
-                    self.bind(st, name, l);
+                    self.bind(st, &key, l);
                     if let Some(ty) = self.types.get(&addr(value)) {
-                        self.own(st, name, *pos, &ty.clone());
+                        self.own(st, &key, *pos, &ty.clone());
                     }
                 }
                 Stmt::Assign {
@@ -1616,7 +1638,10 @@ impl<'a> Walk<'a> {
 
     fn bind_pattern(&mut self, st: &mut State, pattern: &Pattern, lent: &Lent) {
         match pattern {
-            Pattern::Bind { name, .. } => self.bind(st, name, lent.clone()),
+            Pattern::Bind { name, pos, .. } => {
+                let key = discard_slot(name, *pos);
+                self.bind(st, &key, lent.clone());
+            }
             Pattern::Case { inner, .. } => {
                 if let Some(inner) = inner {
                     self.bind_pattern(st, inner, lent);

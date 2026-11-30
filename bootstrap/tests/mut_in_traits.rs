@@ -194,10 +194,11 @@ fn change_program(c: &Change, mutable: bool) -> String {
     // without writing it.
     let lambda_params = params.replace("take ", "");
     let lambda = format!("fn({lambda_params}){result} {{\n{body}\n}}");
-    // The calls, each of which binds what it gives, and the last is shown.
+    // The calls, each of which throws away what it gives until the last, which
+    // is shown.
     let calls: String = (0..c.calls)
         .map(|i| {
-            let kept = format!("t{i}");
+            let kept = if i + 1 == c.calls { "last" } else { "_" };
             match (mutable, c.gives) {
                 (true, false) => "  change(mut c)\n".to_string(),
                 (true, true) => format!("  {kept} = change(mut c)\n"),
@@ -208,8 +209,8 @@ fn change_program(c: &Change, mutable: bool) -> String {
         .collect();
     let (at, line) = c.start;
     let shown = match c.gives {
-        true => format!(" {{t{}}}", c.calls - 1),
-        false => String::new(),
+        true => " {last}",
+        false => "",
     };
     let run = format!(
         "  mut c = Cursor(at: {at}, line: {line})\n{calls}  print(\"{{c.at}} {{c.line}}{shown}\")\n"
