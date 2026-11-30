@@ -5,7 +5,7 @@
 #![cfg(unix)]
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -287,11 +287,18 @@ fn a_kept_connection_is_never_answered_by_the_run_before_a_save_and_that_run_end
     );
 }
 
-/// A page that says `before`, and whose route at `/held` says `asked` and then
-/// waits for a line of standard input before it answers, so that a test holds
-/// the run while it answers. `/` does not wait, since `listen` runs the routes
-/// for it once more after its listener is closed.
-const HELD: &str = "use std.console (console, input, print)\nuse std.http (Text, get, http, routes)\n\nfn index() -> Text {\n  Text(text: \"before\")\n}\n\nfn held() -> Text <console, alloc> {\n  print(\"asked\")\n  _ = input()\n  Text(text: \"held\")\n}\n\npub fn main() <http, console, alloc> {\n  with routes()\n  get(\"/\", index)\n  get(\"/held\", held)\n}\n";
+/// A page that says `before`, and whose route at `/held` connects to `gate` and
+/// reads from it until `smith --watch` tells the run to stop. Because `read` on
+/// a watched run only gives `.closed` once the control socket is closed, the
+/// route cannot answer until `old.stop()` has closed it, removing any race
+/// between the build finishing and the run being told to stop. `/` does not
+/// wait, since `listen` runs the routes for it once more after its listener is
+/// closed.
+fn held(gate: u16) -> String {
+    format!(
+        "use std.http (Text, http, request, respond, send)\nuse std.net (close, connect_to, net, read)\n\npub fn main() <http, net, alloc> {{\n  if request().path == \"/held\" {{\n    match connect_to(\"127.0.0.1\", {gate}) {{\n      .ok(c) {{\n        _ = read(c, 1)\n        close(take c)\n      }}\n      .err(e) {{}}\n    }}\n    send(respond(Text(text: \"held\")))\n  }} else {{\n    send(respond(Text(text: \"before\")))\n  }}\n}}\n"
+    )
+}
 
 /// A client sends its next request on a kept connection while the run is still
 /// answering the one before, and the run is told to stop before it answers.
@@ -302,9 +309,12 @@ fn a_request_waiting_on_a_kept_connection_when_the_run_is_stopped_is_not_answere
     if !runs_here() {
         return;
     }
+    let gate = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    gate.set_nonblocking(true).unwrap();
+    let gate_port = gate.local_addr().unwrap().port();
     let (dir, port) = served("watch_waiting", "unused");
-    std::fs::write(dir.join("main.smith"), HELD).unwrap();
-    let mut watch = Watch::start(&dir, &["--timings", "--watch", "serve", "--port", &port.to_string()], true);
+    std::fs::write(dir.join("main.smith"), held(gate_port)).unwrap();
+    let watch = Watch::start(&dir, &["--watch", "serve", "--port", &port.to_string()], false);
     let mut kept: Option<TcpStream> = None;
     wait_for("the run to listen", || {
         kept = TcpStream::connect(("127.0.0.1", port)).ok();
@@ -313,17 +323,20 @@ fn a_request_waiting_on_a_kept_connection_when_the_run_is_stopped_is_not_answere
     let mut kept = kept.unwrap();
     kept.set_read_timeout(Some(PATIENCE)).unwrap();
     send_kept(&mut kept, "/held").unwrap();
-    wait_for("the route to be asked", || watch.said().contains("asked"));
+    let mut gate_connection: Option<TcpStream> = None;
+    wait_for("the route to be asked", || {
+        gate_connection = gate.accept().ok().map(|(stream, _)| stream);
+        gate_connection.is_some()
+    });
+    let _gate_connection = gate_connection.unwrap();
     // The next request waits on the connection while the run answers.
     send_kept(&mut kept, "/").unwrap();
     std::fs::write(dir.join("main.smith"), page("after")).unwrap();
-    wait_for("the change to be built", || watch.builds() == 2);
-    watch.type_line();
     assert_eq!(answer_on(&mut kept).unwrap().body, "held");
     if let Ok(said) = answer_on(&mut kept) {
         assert_eq!(said.body, "after", "the waiting request was answered by the run before the save");
     }
-    wait_for("the second run to begin", || watch.said() == "started\nasked\nstarted\n");
+    wait_for("the second run to begin", || watch.said() == "started\nstarted\n");
     assert_eq!(ask(port).unwrap().body, "after");
     assert!(!watch.errors().contains("killed"), "the run before the save was killed: {}", watch.errors());
 }
