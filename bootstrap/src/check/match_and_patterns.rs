@@ -1,0 +1,741 @@
+//! Checks `match` expressions, patterns, exhaustiveness, and unreachable
+//! patterns.
+
+use super::*;
+
+/// Every enum named in a pattern, as in `b.T.case` or `T.case`.
+pub(super) fn pattern_types_in(pattern: &Pattern, out: &mut dyn FnMut(&str, Pos)) {
+    match pattern {
+        Pattern::Case {
+            qualifier, inner, ..
+        } => {
+            if let Some((q, pos)) = qualifier.as_deref() {
+                out(q, *pos);
+            }
+            if let Some(inner) = inner {
+                pattern_types_in(inner, out);
+            }
+        }
+        Pattern::Tuple { items, .. } | Pattern::List { items, .. } => {
+            for item in items {
+                pattern_types_in(item, out);
+            }
+        }
+        Pattern::Bind { .. } | Pattern::Number { .. } | Pattern::Text { .. } => {}
+    }
+}
+
+/// Each bare name in a pattern, with where it is, from left to right.
+pub(super) fn pattern_names(pattern: &Pattern) -> Vec<(&str, Pos)> {
+    match pattern {
+        Pattern::Bind { name, pos, .. } => vec![(name.as_str(), *pos)],
+        Pattern::Case { inner, .. } => inner.as_deref().map_or(Vec::new(), pattern_names),
+        Pattern::Tuple { items, .. } | Pattern::List { items, .. } => {
+            items.iter().flat_map(pattern_names).collect()
+        }
+        Pattern::Number { .. } | Pattern::Text { .. } => Vec::new(),
+    }
+}
+
+/// A pattern once checked: `Any` matches every value, as a bare name does,
+/// `Case` matches one case of an enum, by its place, and what it holds if a
+/// pattern for it is given, and `Tuple` matches a tuple whose elements its
+/// patterns match.
+///
+/// `Int` matches the whole number equal to it, and `Text` the text equal to
+/// it, and `List` a list of as many elements as it has patterns, whose
+/// elements they match.
+pub(super) enum Pat {
+    Any,
+    Case(usize, Option<Box<Pat>>),
+    Tuple(Vec<Pat>),
+    List(Vec<Pat>),
+    Int(i128),
+    Text(Vec<u8>),
+}
+
+const ANY: Pat = Pat::Any;
+
+/// Rows of patterns, one column for each value matched at once.
+type Rows<'p> = Vec<Vec<&'p Pat>>;
+
+/// The rows whose first pattern matches case `k`, with that pattern
+/// replaced by the one for what the case holds, if it `holds` something. A
+/// pattern that matches anything matches what it holds with anything too.
+fn specialize<'p>(rows: &[Vec<&'p Pat>], k: usize, holds: bool) -> Rows<'p> {
+    (rows.iter())
+        .filter_map(|r| {
+            let inner = match r[0] {
+                Pat::Any => &ANY,
+                Pat::Case(j, inner) if *j == k => inner.as_deref().unwrap_or(&ANY),
+                Pat::Case(..) | Pat::Tuple(_) | Pat::List(_) | Pat::Int(_) | Pat::Text(_) => {
+                    return None;
+                }
+            };
+            let mut row = if holds { vec![inner] } else { Vec::new() };
+            row.extend(&r[1..]);
+            Some(row)
+        })
+        .collect()
+}
+
+/// The rows with their first pattern, which matches a tuple of `n`,
+/// replaced by a pattern for each of its elements.
+fn spread<'p>(rows: &[Vec<&'p Pat>], n: usize) -> Rows<'p> {
+    (rows.iter())
+        .map(|r| {
+            let mut row: Vec<&Pat> = match r[0] {
+                Pat::Tuple(items) => items.iter().collect(),
+                _ => vec![&ANY; n],
+            };
+            row.extend(&r[1..]);
+            row
+        })
+        .collect()
+}
+
+/// The rows whose first pattern matches a list of `n` elements, with that
+/// pattern replaced by a pattern for each element. A pattern that matches
+/// anything matches each element with anything too.
+fn elements<'p>(rows: &[Vec<&'p Pat>], n: usize) -> Rows<'p> {
+    (rows.iter())
+        .filter_map(|r| {
+            let mut row: Vec<&Pat> = match r[0] {
+                Pat::Any => vec![&ANY; n],
+                Pat::List(items) if items.len() == n => items.iter().collect(),
+                _ => return None,
+            };
+            row.extend(&r[1..]);
+            Some(row)
+        })
+        .collect()
+}
+
+/// Whether some row's first pattern names a case.
+fn names_a_case(rows: &[Vec<&Pat>]) -> bool {
+    rows.iter().any(|r| matches!(r[0], Pat::Case(..)))
+}
+
+/// The values of types `tys` that none of the rows matches, as the
+/// patterns that match them are written, one for each type, in the order
+/// the enums declare their cases. A value no row matches any part of is a
+/// bare name, and a case none of the rows names is one pattern, with a bare
+/// name for what it holds.
+fn missing_rows(defs: &Defs, rows: &[Vec<&Pat>], tys: &[Ty]) -> Vec<Vec<String>> {
+    let Some((ty, rest)) = tys.split_first() else {
+        return if rows.is_empty() {
+            vec![Vec::new()]
+        } else {
+            Vec::new()
+        };
+    };
+    let any = |n: usize| vec!["_".to_string(); n];
+    match ty {
+        Ty::Tuple(_) if rows.is_empty() => vec![any(tys.len())],
+        Ty::Tuple(items) => {
+            let tys: Vec<Ty> = items.iter().chain(rest).cloned().collect();
+            (missing_rows(defs, &spread(rows, items.len()), &tys).into_iter())
+                .map(|left| {
+                    let (first, after) = left.split_at(items.len());
+                    let mut out = vec![format!("({})", first.join(", "))];
+                    out.extend_from_slice(after);
+                    out
+                })
+                .collect()
+        }
+        Ty::Enum(e, args) if rows.is_empty() || names_a_case(rows) => {
+            let mut out = Vec::new();
+            for (k, case) in defs.file.enums[*e].cases.iter().enumerate() {
+                let holds = defs.cases[*e][k].as_ref().map(|t| t.subst(args));
+                let tys: Vec<Ty> = holds.iter().chain(rest).cloned().collect();
+                let inside = specialize(rows, k, holds.is_some());
+                let left = if inside.is_empty() {
+                    vec![any(tys.len())]
+                } else {
+                    missing_rows(defs, &inside, &tys)
+                };
+                for left in left {
+                    let (first, after) = match holds {
+                        Some(_) => (format!(".{}({})", case.name, left[0]), &left[1..]),
+                        // The cases of `bool` are written as bare names.
+                        None if *e == defs.boolean => (case.name.clone(), &left[..]),
+                        None => (format!(".{}", case.name), &left[..]),
+                    };
+                    let mut row = vec![first];
+                    row.extend_from_slice(after);
+                    out.push(row);
+                }
+            }
+            out
+        }
+        // No list of literals covers every number or every text.
+        Ty::Int(_) | Ty::Flex(_) | Ty::Text | Ty::List(_) => {
+            let rows: Rows = (rows.iter())
+                .filter(|r| matches!(r[0], Pat::Any))
+                .map(|r| r[1..].to_vec())
+                .collect();
+            (missing_rows(defs, &rows, rest).into_iter())
+                .map(|left| {
+                    let mut row = vec!["_".to_string()];
+                    row.extend(left);
+                    row
+                })
+                .collect()
+        }
+        _ => {
+            let rows: Rows = rows.iter().map(|r| r[1..].to_vec()).collect();
+            (missing_rows(defs, &rows, rest).into_iter())
+                .map(|left| {
+                    let mut row = vec!["_".to_string()];
+                    row.extend(left);
+                    row
+                })
+                .collect()
+        }
+    }
+}
+
+/// The values of type `ty` that none of the patterns matches, as the
+/// patterns that match them are written.
+fn missing(defs: &Defs, patterns: &[&Pat], ty: &Ty) -> Vec<String> {
+    let rows: Rows = patterns.iter().map(|p| vec![*p]).collect();
+    (missing_rows(defs, &rows, std::slice::from_ref(ty)).into_iter())
+        .map(|mut left| left.remove(0))
+        .collect()
+}
+
+/// Whether `row` matches some values of types `tys` that none of `rows`
+/// matches.
+fn useful_row(defs: &Defs, rows: &[Vec<&Pat>], row: &[&Pat], tys: &[Ty]) -> bool {
+    let Some((ty, rest)) = tys.split_first() else {
+        return rows.is_empty();
+    };
+    match (row[0], ty) {
+        (_, Ty::Tuple(items)) => {
+            let tys: Vec<Ty> = items.iter().chain(rest).cloned().collect();
+            let rows = spread(rows, items.len());
+            let row = spread(&[row.to_vec()], items.len()).remove(0);
+            useful_row(defs, &rows, &row, &tys)
+        }
+        (Pat::Case(k, _), Ty::Enum(e, args)) => {
+            let holds = defs.cases[*e][*k].as_ref().map(|t| t.subst(args));
+            let tys: Vec<Ty> = holds.iter().chain(rest).cloned().collect();
+            let rows = specialize(rows, *k, holds.is_some());
+            let row = specialize(&[row.to_vec()], *k, holds.is_some()).remove(0);
+            useful_row(defs, &rows, &row, &tys)
+        }
+        (Pat::Any, Ty::Enum(e, args)) if names_a_case(rows) => (0..defs.file.enums[*e].cases.len())
+            .any(|k| {
+                let holds = defs.cases[*e][k].as_ref().map(|t| t.subst(args));
+                let tys: Vec<Ty> = holds.iter().chain(rest).cloned().collect();
+                let rows = specialize(rows, k, holds.is_some());
+                let row = specialize(&[row.to_vec()], k, holds.is_some()).remove(0);
+                useful_row(defs, &rows, &row, &tys)
+            }),
+        (Pat::List(items), Ty::List(of)) => {
+            let n = items.len();
+            let tys: Vec<Ty> = (0..n)
+                .map(|_| of[0].clone())
+                .chain(rest.iter().cloned())
+                .collect();
+            let rows = elements(rows, n);
+            let row = elements(&[row.to_vec()], n).remove(0);
+            useful_row(defs, &rows, &row, &tys)
+        }
+        (_, Ty::Int(_) | Ty::Flex(_) | Ty::Text | Ty::List(_)) => {
+            // A literal is matched again by the same literal and by a bare
+            // name, and a bare name only by a bare name.
+            let same = |p: &Pat| match (row[0], p) {
+                (_, Pat::Any) => true,
+                (Pat::Int(a), Pat::Int(b)) => a == b,
+                (Pat::Text(a), Pat::Text(b)) => a == b,
+                _ => false,
+            };
+            let rows: Rows = (rows.iter())
+                .filter(|r| same(r[0]))
+                .map(|r| r[1..].to_vec())
+                .collect();
+            useful_row(defs, &rows, &row[1..], rest)
+        }
+        _ => {
+            let rows: Rows = rows.iter().map(|r| r[1..].to_vec()).collect();
+            useful_row(defs, &rows, &row[1..], rest)
+        }
+    }
+}
+
+/// Whether the pattern matches some value of type `ty` that none of the
+/// patterns before it matches.
+fn useful(defs: &Defs, before: &[&Pat], pattern: &Pat, ty: &Ty) -> bool {
+    let rows: Rows = before.iter().map(|p| vec![*p]).collect();
+    useful_row(defs, &rows, &[pattern], std::slice::from_ref(ty))
+}
+
+impl<'a> Checker<'a> {
+    /// Checks a `match`: the value it takes apart, each pattern against
+    /// the value's type, each block, and that the patterns cover every
+    /// value once with none that is never reached. Used as an expression,
+    /// its blocks give the same type, which it gives.
+    pub(super) fn match_expr(&mut self, body: &mut Body<'a>, m: &Match, want: &Want) -> Ty {
+        let defs = self.defs;
+        if let Expr::Name { name, pos } = &m.of
+            && body.proofs.iter().any(|(n, _)| n == name)
+        {
+            self.errors.push(
+                Error::new(
+                    *pos,
+                    format!(
+                        "`{name}` is a proof, which is erased, so no `match` or `if` picks a value by it"
+                    ),
+                )
+                .with_fix("test the statement with `check`, which gives the proof where it holds"),
+            );
+            return Ty::Unknown;
+        }
+        match m.form {
+            Form::Match | Form::Try => {}
+            Form::If { otherwise } => return self.if_expr(body, m, otherwise, want),
+            Form::Not | Form::And | Form::Or => return self.logic(body, m),
+        }
+        // What `try` splits is what the function it is written in gives
+        // when it leaves.
+        let split = match m.form {
+            Form::Try => Want::Ty(Ty::Enum(defs.flow, vec![Ty::Unknown, body.returns.clone()])),
+            _ => Want::Any,
+        };
+        let errors = self.errors.len();
+        let mut of = self.expr(body, &m.of, &split);
+        // A `try` that is refused still gives what the step holds when it
+        // succeeds, so that what a block of it gives is known.
+        if matches!(m.form, Form::Try)
+            && self.errors.len() > errors
+            && of.unknown()
+            && let Expr::Call(split) = &m.of
+            && let Some(Ty::Enum(_, held)) = self.types.get(&addr(&split.args[0].value))
+            && let Some(kept) = held.first()
+        {
+            of = Ty::Enum(defs.flow, vec![kept.clone(), Ty::Unknown]);
+        }
+        let whole = self.whole_or_part(body, &m.of);
+        let outer = body.names.len();
+        let vars = body.vars.len();
+        let known = body.facts.mark();
+        let blocks: Vec<&[Stmt]> = m.arms.iter().map(|a| a.body.as_slice()).collect();
+        let assigned = self.assigned_vars(body, &blocks);
+        let (mut paths, mut excluded) = (Vec::new(), false);
+        let mut patterns: Vec<Option<Pat>> = Vec::new();
+        let mut first: Option<Ty> = None;
+        let mut later = Vec::new();
+        let mut ends = Vec::new();
+        for arm in &m.arms {
+            let mut binds = Vec::new();
+            let pattern = self.pattern(body, &arm.pattern, &of, &mut binds, None);
+            if let Some(p) = &pattern
+                && !of.unknown()
+                && patterns.iter().all(Option::is_some)
+            {
+                let before: Vec<&Pat> = patterns.iter().flatten().collect();
+                if !useful(defs, &before, p, &of) {
+                    self.errors.push(Error::new(
+                        arm.pattern.pos(),
+                        "this pattern is never reached, as the patterns before it match \
+                         everything it matches",
+                    ));
+                }
+            }
+            patterns.push(pattern);
+            body.define(binds);
+            // What a case holds is a part of the value matched, and so is
+            // each element of a tuple or a list.
+            if let Some(k) = whole
+                && !matches!(arm.pattern, Pattern::Bind { .. })
+            {
+                body.parts
+                    .extend((outer..body.names.len()).map(|at| (at, k)));
+            }
+            self.arm(
+                body,
+                arm,
+                want,
+                (&mut first, &mut later, &mut ends),
+                "a `match`",
+            );
+            if proof::ends_in_exit(&arm.body) {
+                excluded = true;
+            } else {
+                paths.push(self.leave_arm(body, &known, &assigned));
+            }
+            body.truncate_names(outer);
+            body.vars.truncate(vars);
+            body.facts.reset(&known);
+        }
+        self.settle(body, later, &mut first);
+        self.join(body, outer, paths, &assigned, excluded);
+        if !of.unknown() && patterns.iter().all(Option::is_some) {
+            let all: Vec<&Pat> = patterns.iter().flatten().collect();
+            let left = missing(defs, &all, &of);
+            if left == ["_"] {
+                self.errors.push(
+                    Error::new(m.pos, "this `match` does not cover the rest of the values")
+                        .with_fix("end with a bare name that covers the rest"),
+                );
+            } else if !left.is_empty() {
+                let left: Vec<&str> = left.iter().map(String::as_str).collect();
+                let blocks = if left.len() == 1 { "a block" } else { "blocks" };
+                let left = names(&left);
+                self.errors.push(
+                    Error::new(m.pos, format!("this `match` does not cover {left}")).with_fix(
+                        format!(
+                            "add {blocks} for {left}, or end with a bare name that covers the rest"
+                        ),
+                    ),
+                );
+            }
+        }
+        match want {
+            Want::Unused => Ty::Nothing,
+            Want::Ty(t) if !t.unknown() => t.clone(),
+            _ => first.unwrap_or(Ty::Nothing),
+        }
+    }
+
+    /// Checks a pattern against the type of what it matches, and gives it
+    /// as checked, or `None` if it holds a mistake. Each bare name it
+    /// defines goes in `binds`, with the type of what it names and whether
+    /// it is a `mut`.
+    ///
+    /// In a `match`, `assigned` is `None` and a bare name always defines a
+    /// name. In a binding, a bare name that is already a `mut` is assigned
+    /// and goes in `assigned`, and a case is not built yet.
+    pub(super) fn pattern(
+        &mut self,
+        body: &Body,
+        pattern: &Pattern,
+        ty: &Ty,
+        binds: &mut Vec<(String, Ty, bool)>,
+        mut assigned: Option<&mut Vec<String>>,
+    ) -> Option<Pat> {
+        let defs = self.defs;
+        let quietly = |checker: &mut Self,
+                       binds: &mut Vec<(String, Ty, bool)>,
+                       assigned: Option<&mut Vec<String>>,
+                       inner: &[&Pattern]| {
+            let mut assigned = assigned;
+            for inner in inner {
+                checker.pattern(body, inner, &Ty::Unknown, binds, assigned.as_deref_mut());
+            }
+            None
+        };
+        match pattern {
+            Pattern::Bind { name, pos, var } => {
+                if name == "_" && var.is_none() {
+                    return Some(Pat::Any);
+                }
+                let defined = body.names.iter().position(|(n, _)| n == name);
+                let in_pattern = binds.iter().any(|(n, ..)| n == name);
+                let is_var = body.vars.contains(name);
+                match (defined, &mut assigned) {
+                    (Some(at), Some(assigned)) if var.is_none() && !in_pattern => {
+                        if !is_var {
+                            self.errors.push(not_a_var(body, name, *pos, at));
+                            return None;
+                        }
+                        if assigned.contains(name) {
+                            self.errors.push(Error::new(
+                                *pos,
+                                format!("this pattern names `{name}` twice"),
+                            ));
+                            return None;
+                        }
+                        assigned.push(name.clone());
+                        let holds = &body.names[at].1;
+                        if !agrees(holds, ty) {
+                            self.errors.push(Error::new(
+                                *pos,
+                                format!(
+                                    "`{name}` is a `mut` that holds {}, and this pattern gives \
+                                     it {}",
+                                    defs.describe(holds, body.scope),
+                                    defs.describe(ty, body.scope)
+                                ),
+                            ));
+                            return None;
+                        }
+                        Some(Pat::Any)
+                    }
+                    _ if defined.is_some() || in_pattern => {
+                        // The name stands for what it matches all the same, as
+                        // not known, so that nothing it explains is reported.
+                        self.errors.push(self.defined_twice(body, name, *pos));
+                        binds.push((name.clone(), Ty::Unknown, var.is_some()));
+                        None
+                    }
+                    _ => {
+                        binds.push((name.clone(), ty.clone(), var.is_some()));
+                        Some(Pat::Any)
+                    }
+                }
+            }
+            Pattern::Tuple { pos, items } => {
+                let inner: Vec<&Pattern> = items.iter().collect();
+                let of = match ty {
+                    Ty::Tuple(of) if of.len() == items.len() => of,
+                    Ty::Unknown => return quietly(self, binds, assigned, &inner),
+                    other => {
+                        self.errors.push(Error::new(
+                            *pos,
+                            format!(
+                                "this pattern takes apart a tuple of {}, and it matches {}",
+                                items.len(),
+                                defs.describe(other, body.scope)
+                            ),
+                        ));
+                        return quietly(self, binds, assigned, &inner);
+                    }
+                };
+                let mut out = Some(Vec::new());
+                for (item, t) in items.iter().zip(of) {
+                    let item = self.pattern(body, item, t, binds, assigned.as_deref_mut());
+                    out = out.zip(item).map(|(mut out, item)| {
+                        out.push(item);
+                        out
+                    });
+                }
+                out.map(Pat::Tuple)
+            }
+            Pattern::List { pos, items } => {
+                let inner: Vec<&Pattern> = items.iter().collect();
+                if assigned.is_some() {
+                    self.errors
+                        .push(Error::unsupported(*pos, "a list in a binding's pattern"));
+                    return quietly(self, binds, assigned, &inner);
+                }
+                let element = match ty {
+                    Ty::List(of) => &of[0],
+                    Ty::Unknown => return quietly(self, binds, assigned, &inner),
+                    other => {
+                        self.errors.push(Error::new(
+                            *pos,
+                            format!(
+                                "this pattern takes apart a list, and it matches {}",
+                                defs.describe(other, body.scope)
+                            ),
+                        ));
+                        return quietly(self, binds, assigned, &inner);
+                    }
+                };
+                let mut out = Some(Vec::new());
+                for part in items {
+                    let before = binds.len();
+                    let item = self.pattern(body, part, element, binds, None);
+                    // A name holds a copy of its element, as the list keeps
+                    // the element.
+                    for (name, ty, _) in &binds[before..] {
+                        if name != "_"
+                            && *ty != Ty::Unknown
+                            && !ownership::copies(defs, body.scope, ty)
+                        {
+                            self.errors.push(Error::new(
+                                part.pos(),
+                                format!(
+                                    "`{name}` would hold {}, which a list keeps and cannot copy",
+                                    defs.describe(ty, body.scope)
+                                ),
+                            ));
+                        }
+                    }
+                    out = out.zip(item).map(|(mut out, item)| {
+                        out.push(item);
+                        out
+                    });
+                }
+                out.map(Pat::List)
+            }
+            Pattern::Number {
+                text,
+                magnitude,
+                negative,
+                pos,
+            } => {
+                if assigned.is_some() {
+                    self.errors
+                        .push(Error::unsupported(*pos, "a literal in a binding's pattern"));
+                    return None;
+                }
+                let literal = Expr::Number {
+                    text: text.clone(),
+                    magnitude: *magnitude,
+                    negative: *negative,
+                    pos: *pos,
+                };
+                match ty {
+                    Ty::Unknown => None,
+                    Ty::Int(_) | Ty::Flex(_) => {
+                        let errors = self.errors.len();
+                        self.number(
+                            body,
+                            &literal,
+                            *magnitude,
+                            *negative,
+                            *pos,
+                            &Want::Ty(ty.clone()),
+                        );
+                        if self.errors.len() > errors {
+                            return None;
+                        }
+                        let value = i128::try_from(*magnitude).ok()?;
+                        Some(Pat::Int(if *negative { -value } else { value }))
+                    }
+                    other => {
+                        self.errors.push(Error::new(
+                            *pos,
+                            format!(
+                                "this is a number, and this matches {}",
+                                defs.describe(other, body.scope)
+                            ),
+                        ));
+                        None
+                    }
+                }
+            }
+            Pattern::Text { text, pos } => {
+                if assigned.is_some() {
+                    self.errors
+                        .push(Error::unsupported(*pos, "a literal in a binding's pattern"));
+                    return None;
+                }
+                match ty {
+                    Ty::Unknown => None,
+                    Ty::Text => Some(Pat::Text(text.clone())),
+                    other => {
+                        self.errors.push(Error::new(
+                            *pos,
+                            format!(
+                                "this is a text, and this matches {}",
+                                defs.describe(other, body.scope)
+                            ),
+                        ));
+                        None
+                    }
+                }
+            }
+            Pattern::Case {
+                qualifier,
+                name,
+                pos,
+                inner,
+            } => {
+                let inner_list: Vec<&Pattern> = inner.as_deref().into_iter().collect();
+                if assigned.is_some() {
+                    self.errors
+                        .push(Error::unsupported(*pos, "a case in a binding's pattern"));
+                    return quietly(self, binds, assigned, &inner_list);
+                }
+                let expected = if let Some((q_name, q_pos)) = qualifier.as_deref() {
+                    if q_name.contains('@') && defs.refused_qualified.contains(q_pos) {
+                        return quietly(self, binds, assigned, &inner_list);
+                    }
+                    if !q_name.contains('@')
+                        && let Some((module, _)) = q_name.split_once('.')
+                    {
+                        self.errors.push(
+                            Error::new(*q_pos, format!("`{module}` is not an imported module"))
+                                .with_fix(
+                                    "to write a name after a module, import the module with `use`",
+                                ),
+                        );
+                        return quietly(self, binds, assigned, &inner_list);
+                    }
+                    let Some(qe) = defs.enum_at(*q_pos, q_name) else {
+                        let shown = written_name(q_name);
+                        self.errors.push(
+                            if defs.struct_at(*q_pos, q_name).is_some()
+                                || defs.trait_at(*q_pos, q_name).is_some()
+                                || defs.function(*q_pos, q_name).is_some()
+                            {
+                                Error::new(*q_pos, format!("`{shown}` is not an enum"))
+                            } else {
+                                Error::new(*q_pos, format!("there is no enum named `{shown}`"))
+                            },
+                        );
+                        return quietly(self, binds, assigned, &inner_list);
+                    };
+                    Some((qe, *q_pos))
+                } else {
+                    None
+                };
+                let (e, args) = match ty {
+                    Ty::Enum(e, args) => (*e, args),
+                    Ty::Unknown => return quietly(self, binds, assigned, &inner_list),
+                    other => {
+                        self.errors.push(Error::new(
+                            *pos,
+                            format!(
+                                "`.{name}` is a case, and this matches {}, which is not an enum",
+                                defs.describe(other, body.scope)
+                            ),
+                        ));
+                        return quietly(self, binds, assigned, &inner_list);
+                    }
+                };
+                if let Some((qe, q_pos)) = expected
+                    && qe != e
+                {
+                    let enum_name = written_name(&defs.file.enums[qe].name);
+                    self.errors.push(Error::new(
+                        q_pos,
+                        format!(
+                            "`{enum_name}.{name}` is a case of `{enum_name}`, and this matches {}",
+                            defs.describe(ty, body.scope)
+                        ),
+                    ));
+                    return quietly(self, binds, assigned, &inner_list);
+                }
+                let Some(k) = defs.case_of(e, name) else {
+                    let at = Pos {
+                        line: pos.line,
+                        col: pos.col + 1,
+                    };
+                    self.errors.push(Error::new(
+                        at,
+                        format!(
+                            "`{}` has no case named `{name}`",
+                            written_name(&defs.file.enums[e].name)
+                        ),
+                    ));
+                    return quietly(self, binds, assigned, &inner_list);
+                };
+                match (&defs.cases[e][k], inner) {
+                    (Some(holds), Some(inner)) => {
+                        let inner = self.pattern(body, inner, &holds.subst(args), binds, None)?;
+                        Some(Pat::Case(k, Some(Box::new(inner))))
+                    }
+                    (Some(holds), None) if holds.subst(args) == Ty::Nothing => {
+                        Some(Pat::Case(k, Some(Box::new(Pat::Any))))
+                    }
+                    (Some(holds), None) => {
+                        self.errors.push(
+                            Error::new(
+                                *pos,
+                                format!(
+                                    "`.{name}` holds {}, and its pattern gives none for it",
+                                    defs.describe(&holds.subst(args), body.scope)
+                                ),
+                            )
+                            .with_fix(format!("write `.{name}(x)` to name what it holds")),
+                        );
+                        None
+                    }
+                    (None, Some(inner)) => {
+                        self.errors.push(Error::new(
+                            inner.pos(),
+                            format!("`.{name}` holds nothing, so its pattern takes none"),
+                        ));
+                        None
+                    }
+                    (None, None) => Some(Pat::Case(k, None)),
+                }
+            }
+        }
+    }
+}
