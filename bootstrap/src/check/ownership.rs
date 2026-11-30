@@ -1315,11 +1315,12 @@ impl<'a> Walk<'a> {
                 }
                 None
             }
-            Expr::Index { of, index, .. } => {
+            Expr::Index { of, index, pos } => {
                 self.projecting = true;
                 self.eval(st, of, Flow::Lend);
                 self.projecting = false;
                 self.eval(st, index, Flow::Lend);
+                self.indexed(*pos, of, index);
                 None
             }
             Expr::Slice { of, from, to, .. } => {
@@ -2429,6 +2430,52 @@ impl<'a> Walk<'a> {
         } else {
             return;
         };
+        self.check_bounds(call.pos, bounds, &sol, &what);
+    }
+
+    /// Refuses `of[index]` when the `Index` implementation it chooses asks for
+    /// `Copy` or `Discard` on a type parameter that the given type lacks.
+    fn indexed(&mut self, pos: Pos, of: &Expr, index: &Expr) {
+        let Some(c) = self.types.get(&addr(of)) else {
+            return;
+        };
+        if matches!(
+            c,
+            Ty::List(_) | Ty::Slice(_) | Ty::Array(..) | Ty::Text | Ty::Unknown
+        ) {
+            return;
+        }
+        let Some(i) = self.types.get(&addr(index)) else {
+            return;
+        };
+        if i.unknown() {
+            return;
+        }
+        let defs = self.defs;
+        let k = defs.index;
+        let types = vec![c.clone(), i.clone(), Ty::Unknown];
+        if let Found::Yes(_, traits::By::Impl(im, chosen)) =
+            defs.find(k, &types, self.scope, &mut Vec::new())
+        {
+            let Some(info) = &defs.impls[im] else {
+                return;
+            };
+            let Some(fi) = traits::trait_function(&defs.file.traits[k], "at") else {
+                return;
+            };
+            let sol: Vec<Option<Ty>> = chosen.into_iter().map(Some).collect();
+            let what = format!(
+                "the implementation of `{}` chosen here",
+                defs.file.traits[k].name
+            );
+            self.check_bounds(pos, &info.fn_scopes[fi], &sol, &what);
+        }
+    }
+
+    /// Refuses the first type in `sol` that lacks `Copy` or `Discard` where
+    /// `bounds` asks for it.
+    fn check_bounds(&mut self, pos: Pos, bounds: &Scope, sol: &[Option<Ty>], what: &str) {
+        let defs = self.defs;
         for (i, t) in sol.iter().enumerate() {
             let Some(t) = t else {
                 continue;
@@ -2461,7 +2508,7 @@ impl<'a> Walk<'a> {
                 let p = lacking(defs, self.scope, which, t)?;
                 Some(format!("write `{}: {l}`", self.scope.names[p]))
             });
-            if let Some(error) = self.error(call.pos, message) {
+            if let Some(error) = self.error(pos, message) {
                 error.fix = fix;
             }
             return;

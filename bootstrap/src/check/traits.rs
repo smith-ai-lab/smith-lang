@@ -738,6 +738,46 @@ impl<'a> Defs<'a> {
         }
     }
 
+    /// The end of an error when `find` gave `Found::No`, naming the first
+    /// `requires` bound that kept a matching `impl` from being chosen.
+    pub(super) fn unmet_impl_bound(&self, k: usize, types: &[Ty], scope: &Scope) -> String {
+        let kept = self.kept_at_size(k, types);
+        let types = &kept[..];
+        for &i in &self.impls_of[k] {
+            let Some(info) = &self.impls[i] else {
+                continue;
+            };
+            if !info.chosen || info.scope.invalid.contains(&true) {
+                continue;
+            }
+            let mut sol = vec![None; info.scope.names.len()];
+            let fits = (info.args.iter().zip(types).zip(&self.outs[k]))
+                .filter(|(_, out)| !**out)
+                .all(|((pattern, given), _)| unify(pattern, given, &mut sol));
+            if !fits {
+                continue;
+            }
+            let Some(sol) = sol.into_iter().collect::<Option<Vec<Ty>>>() else {
+                continue;
+            };
+            for r in &info.scope.requires {
+                let needed: Vec<Ty> = r.types.iter().map(|t| t.subst(&sol)).collect();
+                if matches!(
+                    self.meets_types(r.of, &needed, scope, &mut Vec::new()),
+                    Found::No
+                ) {
+                    let because = self.blame(r.of, &needed, scope);
+                    return format!(
+                        ", as {} has no implementation of `{}`{because}",
+                        self.types_of(r.of, &needed, scope),
+                        self.file.traits[r.of].name
+                    );
+                }
+            }
+        }
+        String::new()
+    }
+
     /// The trait's types other than its `out` ones, as an error names them.
     pub(super) fn types_of(&self, k: usize, types: &[Ty], scope: &Scope) -> String {
         let shown: Vec<String> = (self.written(k, types).iter().zip(&self.outs[k]))

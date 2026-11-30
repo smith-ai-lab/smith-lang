@@ -205,33 +205,50 @@ fn a_map_matches_a_list_of_pairs_for_every_sequence_of_inserts() {
 
 fn a_map_is_a_value_and_refuses_bad_keys_and_field_writes() {
     // 1. Key without Eq is refused on insert and on indexing, naming Eq.
-    let no_eq_insert = "use std.map (Map, insert)\n\nstruct NoEq {\n  x: Byte\n}\nwithout Eq for NoEq\n\nfn main() <alloc> {\n  mut m: Map[NoEq, Byte] = []\n  insert(mut m, NoEq(x: 1), 2)\n}\n";
+    // The struct name does not contain "Eq" so the check tests the trait name.
+    let no_eq_insert = "use std.map (Map, insert)\n\nstruct Plain {\n  x: Byte\n}\nwithout Eq for Plain\n\nfn main() <alloc> {\n  mut m: Map[Plain, Byte] = []\n  insert(mut m, Plain(x: 1), 2)\n}\n";
     let errs = smith::check(no_eq_insert.as_bytes()).unwrap_err();
     assert!(
-        errs.iter().any(|e| e.message.contains("Eq")),
+        errs.iter().any(|e| e.message.contains("`Eq`")),
         "expected error naming Eq, got {errs:?}"
     );
 
-    let no_eq_index = "use std.map (Map)\n\nstruct NoEq {\n  x: Byte\n}\nwithout Eq for NoEq\n\nfn f(m: Map[NoEq, Byte]) -> Option[Byte] {\n  m[NoEq(x: 1)]\n}\n\nfn main() {\n  _ = f([])\n}\n";
+    let no_eq_index = "use std.map (Map)\n\nstruct Plain {\n  x: Byte\n}\nwithout Eq for Plain\n\nfn f(m: Map[Plain, Byte]) -> Option[Byte] {\n  m[Plain(x: 1)]\n}\n\nfn main() {\n  _ = f([])\n}\n";
     let errs = smith::check(no_eq_index.as_bytes()).unwrap_err();
     assert!(
-        errs.iter().any(|e| e.message.contains("Eq")),
+        errs.iter().any(|e| e.message.contains("`Eq`")),
         "expected error naming Eq, got {errs:?}"
     );
 
     // 2. Key without Hash is refused on insert and on indexing, naming Hash.
-    let no_hash_insert = "use std.map (Map, insert)\n\nstruct NoHash {\n  x: Byte\n}\nwithout Hash for NoHash\n\nfn main() <alloc> {\n  mut m: Map[NoHash, Byte] = []\n  insert(mut m, NoHash(x: 1), 2)\n}\n";
+    // The struct name does not contain "Hash" so the check tests the trait name.
+    let no_hash_insert = "use std.map (Map, insert)\n\nstruct Tag {\n  x: Byte\n}\nwithout Hash for Tag\n\nfn main() <alloc> {\n  mut m: Map[Tag, Byte] = []\n  insert(mut m, Tag(x: 1), 2)\n}\n";
     let errs = smith::check(no_hash_insert.as_bytes()).unwrap_err();
     assert!(
-        errs.iter().any(|e| e.message.contains("Hash")),
+        errs.iter().any(|e| e.message.contains("`Hash`")),
         "expected error naming Hash, got {errs:?}"
     );
 
-    let no_hash_index = "use std.map (Map)\n\nstruct NoHash {\n  x: Byte\n}\nwithout Hash for NoHash\n\nfn f(m: Map[NoHash, Byte]) -> Option[Byte] {\n  m[NoHash(x: 1)]\n}\n\nfn main() {\n  _ = f([])\n}\n";
+    let no_hash_index = "use std.map (Map)\n\nstruct Tag {\n  x: Byte\n}\nwithout Hash for Tag\n\nfn f(m: Map[Tag, Byte]) -> Option[Byte] {\n  m[Tag(x: 1)]\n}\n\nfn main() {\n  _ = f([])\n}\n";
     let errs = smith::check(no_hash_index.as_bytes()).unwrap_err();
     assert!(
-        errs.iter().any(|e| e.message.contains("Hash")),
+        errs.iter().any(|e| e.message.contains("`Hash`")),
         "expected error naming Hash, got {errs:?}"
+    );
+
+    // 2b. Indexing a Map whose value type lacks Copy is refused, naming Copy.
+    let list_val_index = "use std.map (Map, insert)\n\nfn main() <alloc> {\n  mut m: Map[str, List[Byte]] = []\n  insert(mut m, \"a\", [1, 2])\n  _ = m[\"a\"]\n}\n";
+    let errs = smith::check(list_val_index.as_bytes()).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.message.contains("`Copy`")),
+        "expected error naming Copy for List value, got {errs:?}"
+    );
+
+    let token_val_index = "use std.map (Map, insert)\n\nstruct Token {\n  x: Byte\n}\nwithout Copy for Token\n\nfn main() <alloc> {\n  mut m: Map[str, Token] = []\n  insert(mut m, \"a\", Token(x: 1))\n  _ = m[\"a\"]\n}\n";
+    let errs = smith::check(token_val_index.as_bytes()).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.message.contains("`Copy`")),
+        "expected error naming Copy for Token value, got {errs:?}"
     );
 
     // 3. A map is a value with no Copy: using it after moving it is refused.
