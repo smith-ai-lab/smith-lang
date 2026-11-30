@@ -1,3 +1,3 @@
 {
-  "install": "sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends qemu-user && rustup toolchain install 1.97.0 --component rustfmt --component clippy --profile minimal && (cd bootstrap/tests/support && npm ci --ignore-scripts) && (sed -i '/case \\$- in/,/esac/d' ~/.bashrc 2>/dev/null || true) && (grep -qF 'ulimit -n 4096' ~/.bashrc 2>/dev/null || echo 'ulimit -n 4096 2>/dev/null || true' >> ~/.bashrc)"
+  "install": "sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends qemu-user && (cd bootstrap && rustup show active-toolchain) && (cd bootstrap/tests/support && npm ci --ignore-scripts) && (sed -i '/case \\$- in/,/esac/d' ~/.bashrc 2>/dev/null || true) && (grep -qF 'ulimit -n 4096' ~/.bashrc 2>/dev/null || echo 'ulimit -n 4096 2>/dev/null || true' >> ~/.bashrc)"
 }

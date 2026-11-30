@@ -50,13 +50,13 @@ Then find any work left in flight.
 
 4. If it stopped with a question, answer in a comment on the issue. Answer from `knowledge/`. If it does not answer the question, it is a design question: ask the owner, agree on the answer, write it into `knowledge/` with the `update-knowledge` skill, and then answer. Then message the worker via `send_message` that the answer is on the issue.
 
-5. Create a separate clean review worktree from `origin/main` (for example `/home/antigravity/worktrees/review-pr-<m>`), symlink `bootstrap/tests/support/node_modules` into it, and start a separate `self` reviewer subagent (`Model: "inherit"`, `Workspace: "inherit"`) to review the pull request against the issue. The reviewer checks all of the following:
+5. Create a separate clean review worktree on a detached `HEAD` at the pull request head (for example `git worktree add --detach /home/antigravity/worktrees/review-pr-<m> origin/<branch>`), symlink `bootstrap/tests/support/node_modules` into it, and start a separate `self` reviewer subagent (`Model: "inherit"`, `Workspace: "inherit"`) to review the pull request against the issue. The reviewer checks all of the following:
 
    - Every line of "Must be true" has a test that would fail if the line were false, and the tests follow the `write-tests` skill.
    - Nothing from "Out of scope" was built.
    - `knowledge/` changed if what Smith is changed.
    - Every check passes and every commit is meaningful.
-   - Check out the branch in the review worktree and merge the newest `main` into it locally before anything else, and review that. A branch that passed alone may fail with what merged since, and the queue then stops for everyone.
+   - Check out the pull request head on a detached `HEAD` in the review worktree (never attaching the worker's local branch, which stays checked out in the worker's worktree) and merge the newest `main` into it locally before anything else, and review that. A branch that passed alone may fail with what merged since, and the queue then stops for everyone.
    - Run the checks, and run the tests with several values of `SMITH_SEED`. A generator draws other programs for each seed, and one seed passing says little.
    - Run the issue's example yourself, and write programs of your own that the tests did not: each form the issue names, each mistake it refuses, and the form beside each that it does not name. Read every error for a name the compiler made.
    - Plant a fault in what the pull request added, in the compiler and in a file of `std/` it changed, and see a test fail. A line that can be broken with every test passing has no test.
