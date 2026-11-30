@@ -131,6 +131,9 @@ pub struct Failure<T> {
     pub input: T,
     pub choices: Vec<usize>,
     pub message: String,
+    /// Whether replaying the failing choices passed, so the input could not be
+    /// shrunk.
+    pub replay_passed: bool,
 }
 
 /// Checks a property over `cases` generated inputs. The property fails by
@@ -173,19 +176,16 @@ pub fn check_cases<T: Debug>(
     property: impl Fn(&T),
 ) {
     let run = run_seed();
-    let failing = (from..from + cases).find_map(|case| {
-        let mut g = Gen::random(run, seed, case);
-        let input = generate(&mut g);
-        failure(&input, &property)?;
-        Some(shrink_for(SHRINKING, g.used, &generate, &property))
-    });
+    let failing = find_failure_in_cases(SHRINKING, run, seed, from, cases, &generate, &property);
     if let Some(failure) = failing {
+        let note = if failure.replay_passed {
+            "replaying the failing choices passed, so it could not be shrunk"
+        } else {
+            "the smallest of its failing inputs"
+        };
         panic!(
-            "the property fails for {:?}\n{}\n(the smallest of its failing inputs; its choices are {:?}; run again with SMITH_SEED={})",
-            failure.input,
-            failure.message,
-            failure.choices,
-            run_seed()
+            "the property fails for {:?}\n{}\n({}; its choices are {:?}; run again with SMITH_SEED={})",
+            failure.input, failure.message, note, failure.choices, run
         );
     }
 }
@@ -213,11 +213,31 @@ pub fn find_failure_shrinking_for<T>(
     generate: &impl Fn(&mut Gen) -> T,
     property: &impl Fn(&T),
 ) -> Option<Failure<T>> {
-    (0..cases).find_map(|case| {
+    find_failure_in_cases(time, run, seed, 0, cases, generate, property)
+}
+
+fn find_failure_in_cases<T>(
+    time: Duration,
+    run: u64,
+    seed: u64,
+    from: u64,
+    cases: u64,
+    generate: &impl Fn(&mut Gen) -> T,
+    property: &impl Fn(&T),
+) -> Option<Failure<T>> {
+    (from..from + cases).find_map(|case| {
         let mut g = Gen::random(run, seed, case);
         let input = generate(&mut g);
-        failure(&input, property)?;
-        Some(shrink_for(time, g.used, generate, property))
+        let message = failure(&input, property)?;
+        let choices = g.used;
+        Some(
+            try_shrink_for(time, choices.clone(), generate, property).unwrap_or(Failure {
+                input,
+                choices,
+                message,
+                replay_passed: true,
+            }),
+        )
     })
 }
 
@@ -247,6 +267,15 @@ pub fn shrink_for<T>(
     generate: &impl Fn(&mut Gen) -> T,
     property: &impl Fn(&T),
 ) -> Failure<T> {
+    try_shrink_for(time, choices, generate, property).expect("the input to shrink fails")
+}
+
+fn try_shrink_for<T>(
+    time: Duration,
+    choices: Vec<usize>,
+    generate: &impl Fn(&mut Gen) -> T,
+    property: &impl Fn(&T),
+) -> Option<Failure<T>> {
     let begin = Instant::now();
     let attempt = |choices: &[usize]| {
         let mut g = Gen::replay(choices);
@@ -256,9 +285,10 @@ pub fn shrink_for<T>(
             input,
             choices: g.used,
             message,
+            replay_passed: false,
         })
     };
-    let mut best = attempt(&choices).expect("the input to shrink fails");
+    let mut best = attempt(&choices)?;
     // Each step makes the choices smaller in length, then in order, so
     // shrinking ends. The bound only guards against a generator that
     // ignores its choices.
@@ -281,7 +311,7 @@ pub fn shrink_for<T>(
             }
         }
     }
-    best
+    Some(best)
 }
 
 /// Choices one step smaller than the given ones: with a run of them
@@ -332,9 +362,9 @@ fn failure<T>(input: &T, property: &impl Fn(&T)) -> Option<String> {
             }
         }));
     });
-    QUIET.set(true);
+    let was_quiet = QUIET.replace(true);
     let result = panic::catch_unwind(AssertUnwindSafe(|| property(input)));
-    QUIET.set(false);
+    QUIET.set(was_quiet);
     let payload = result.err()?;
     Some(if let Some(s) = payload.downcast_ref::<String>() {
         s.clone()

@@ -34,6 +34,14 @@ pub const ONCE: &[Test] = &[
         a_failing_property_whose_shrinking_runs_out_of_time_gives_its_own_message,
     ),
     (
+        "a_failing_property_that_passes_on_replay_keeps_its_original_message",
+        a_failing_property_that_passes_on_replay_keeps_its_original_message,
+    ),
+    (
+        "a_deterministic_failing_property_still_shrinks_through_check",
+        a_deterministic_failing_property_still_shrinks_through_check,
+    ),
+    (
         "the_evaluator_says_what_the_generator_built_the_program_to_print",
         the_evaluator_says_what_the_generator_built_the_program_to_print,
     ),
@@ -452,6 +460,132 @@ fn a_failing_property_whose_shrinking_runs_out_of_time_gives_its_own_message() {
         unshrunk.choices,
         shrunk.choices
     );
+}
+
+fn failure_message(g: &mut Gen) -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789 -:";
+    let len = 1 + g.below(20);
+    (0..len)
+        .map(|_| *g.pick(ALPHABET) as char)
+        .collect::<String>()
+}
+
+fn panic_text(result: std::thread::Result<()>) -> String {
+    let payload = result.expect_err("expected generate::check to panic");
+    if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else {
+        panic!("expected a string panic payload");
+    }
+}
+
+fn a_failing_property_that_passes_on_replay_keeps_its_original_message() {
+    use std::cell::{Cell, RefCell};
+    use std::panic::{self, AssertUnwindSafe};
+
+    let scenario = |g: &mut Gen| {
+        let inner_seed = g.below(10_000) as u64;
+        let fail_at = g.below(6);
+        let extra_cases = g.below(4) as u64;
+        let message = failure_message(g);
+        (inner_seed, fail_at, extra_cases, message)
+    };
+    generate::check(
+        13531,
+        40,
+        scenario,
+        |(inner_seed, fail_at, extra_cases, message)| {
+            let calls = Cell::new(0usize);
+            let failed_input = RefCell::new(None::<Vec<usize>>);
+            let cases = *fail_at as u64 + 1 + *extra_cases;
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                generate::check(
+                    *inner_seed,
+                    cases,
+                    |g| {
+                        let len = 1 + g.below(5);
+                        (0..len).map(|_| g.below(100)).collect::<Vec<usize>>()
+                    },
+                    |input| {
+                        let call = calls.get();
+                        calls.set(call + 1);
+                        if call == *fail_at {
+                            *failed_input.borrow_mut() = Some(input.clone());
+                            panic!("{message}");
+                        }
+                    },
+                );
+            }));
+            let output = panic_text(result);
+            let failing_input = failed_input
+                .into_inner()
+                .expect("the property ran the failing case");
+            assert!(
+                output.contains(message),
+                "missing original message {message:?} in:\n{output}"
+            );
+            assert!(
+                output.contains(&format!("{failing_input:?}")),
+                "missing failing input {failing_input:?} in:\n{output}"
+            );
+            assert!(
+                output.contains("replaying the failing choices passed"),
+                "missing replay note in:\n{output}"
+            );
+            assert!(
+                !output.contains("the input to shrink fails"),
+                "discarded original error:\n{output}"
+            );
+        },
+    );
+}
+
+fn a_deterministic_failing_property_still_shrinks_through_check() {
+    use std::panic::{self, AssertUnwindSafe};
+
+    let scenario = |g: &mut Gen| {
+        let inner_seed = g.below(10_000) as u64;
+        let threshold = 1 + g.below(6);
+        let message = failure_message(g);
+        (inner_seed, threshold, message)
+    };
+    generate::check(13532, 30, scenario, |(inner_seed, threshold, message)| {
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            generate::check(
+                *inner_seed,
+                200,
+                |g| {
+                    let len = g.below(6);
+                    (0..len).map(|_| g.below(10)).collect::<Vec<usize>>()
+                },
+                |xs| {
+                    if xs.iter().any(|&x| x >= *threshold) {
+                        panic!("{message}");
+                    }
+                },
+            );
+        }));
+        let output = panic_text(result);
+        let minimal = vec![*threshold];
+        assert!(
+            output.contains(&format!("the property fails for {minimal:?}")),
+            "did not shrink to {minimal:?} in:\n{output}"
+        );
+        assert!(
+            output.contains(message),
+            "missing failure message {message:?} in:\n{output}"
+        );
+        assert!(
+            output.contains("the smallest of its failing inputs"),
+            "missing shrink note in:\n{output}"
+        );
+        assert!(
+            !output.contains("replaying the failing choices passed"),
+            "unexpected replay note in:\n{output}"
+        );
+    });
 }
 
 fn the_evaluator_says_what_the_generator_built_the_program_to_print() {
