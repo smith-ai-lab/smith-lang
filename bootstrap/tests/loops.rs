@@ -10,6 +10,7 @@ use smith::{check, lower};
 use crate::Test;
 use crate::generate::{self, Gen};
 use crate::numbers::{INTS, Int, value, with_header};
+use crate::targets::{runnable, runs_as};
 
 pub const ONCE: &[Test] = &[
     (
@@ -104,7 +105,20 @@ pub const ONCE: &[Test] = &[
         "a_loop_over_a_range_is_one_counter_and_one_comparison_each_time_round",
         a_loop_over_a_range_is_one_counter_and_one_comparison_each_time_round,
     ),
+    (
+        "a_loop_over_0_to_256_binding_a_byte_prints_0_to_255_once_and_stops",
+        a_loop_over_0_to_256_binding_a_byte_prints_0_to_255_once_and_stops,
+    ),
+    (
+        "a_loop_whose_end_sits_at_the_edge_of_a_whole_number_type_runs_as_many_times_as_its_values",
+        a_loop_whose_end_sits_at_the_edge_of_a_whole_number_type_runs_as_many_times_as_its_values,
+    ),
 ];
+
+pub const MACHINE: &[Test] = &[(
+    "a_loop_whose_end_sits_at_the_edge_of_each_whole_number_type_counts_right_on_every_target",
+    a_loop_whose_end_sits_at_the_edge_of_each_whole_number_type_counts_right_on_every_target,
+)];
 
 fn run(source: &str) -> Outcome {
     let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for {source}"));
@@ -763,5 +777,114 @@ fn a_distance_to_an_end_is_proven_where_the_loop_goes_round_again_and_nowhere_be
             guard == ">=" && step == 1,
             "{errors:?} for {source}"
         );
+    }
+}
+
+/// `loop i in 0..256` with `b: Byte = i`, `bit_and(i, 255)`, or `show(i)` runs
+/// 256 times and stops, and a range that goes past `Byte` is refused at the
+/// narrower use rather than at the end of the range.
+fn a_loop_over_0_to_256_binding_a_byte_prints_0_to_255_once_and_stops() {
+    let expected: Vec<String> = (0..256).map(|n| n.to_string()).collect();
+    let bind = "use std.console (console, print)\n\nfn main() <console, alloc> {\n  loop i in 0..256 {\n    b: Byte = i\n    print(\"{b}\")\n  }\n}\n";
+    prints(bind, expected.clone());
+    let masked = "use std.bits (bit_and)\nuse std.console (console, print)\n\nfn main() <console, alloc> {\n  loop i in 0..256 {\n    b: Byte = bit_and(i, 255)\n    print(\"{b}\")\n  }\n}\n";
+    prints(masked, expected.clone());
+    let passed = "use std.console (console, print)\n\nfn show(b: Byte) <console, alloc> {\n  print(\"{b}\")\n}\n\nfn main() <console, alloc> {\n  loop i in 0..256 {\n    show(i)\n  }\n}\n";
+    prints(passed, expected);
+    // One past `Byte`: the counter holds `0..=257`, so `b: Byte = i` is refused
+    // at that binding.
+    let too_wide = "use std.console (console, print)\n\nfn main() <console, alloc> {\n  loop i in 0..257 {\n    b: Byte = i\n    print(\"{b}\")\n  }\n}\n";
+    let errors = check(too_wide.as_bytes()).expect_err(too_wide);
+    let use_line = 1 + too_wide
+        .lines()
+        .position(|l| l.contains("b: Byte = i"))
+        .unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.pos.line == use_line && e.message.contains("`i`")),
+        "{errors:?} does not refuse `b: Byte = i` at line {use_line}"
+    );
+}
+
+#[derive(Debug)]
+struct EdgeRange {
+    ty: Int,
+    from: i128,
+    to: i128,
+    overflows_use: bool,
+}
+
+/// A short range whose end sits at the upper edge of a whole-number type
+/// (`max + 1`, which the type does not hold) or one past it (`max + 2`, where
+/// binding to the type must be refused).
+fn edge_range(g: &mut Gen) -> EdgeRange {
+    let ty = *g.pick(INTS);
+    let overflows_use = g.one_in(4);
+    let to = ty.max() + 1 + i128::from(overflows_use);
+    let count = if overflows_use {
+        1 + g.below(4) as i128
+    } else {
+        g.below(5) as i128
+    };
+    let from = to - count;
+    EdgeRange {
+        ty,
+        from,
+        to,
+        overflows_use,
+    }
+}
+
+fn a_loop_whose_end_sits_at_the_edge_of_a_whole_number_type_runs_as_many_times_as_its_values() {
+    generate::check(1315, 24, edge_range, |r| {
+        let t = r.ty.name;
+        let expected = r.to - r.from;
+        let limit = expected + 2;
+        let bind_line = format!("    x: {t} = i");
+        let source = with_header(format!(
+            "fn main() <console, alloc> {{\n  mut count: Nat = 0\n  mut last: {t} = 0\n  loop i in {from}..{to} {{\n{bind_line}\n    last = x\n    count = wrapping_add(count, 1)\n    if count == {limit} {{ break }}\n  }}\n  print(\"{{count}} {{last}}\")\n}}\n",
+            from = r.from,
+            to = r.to,
+        ));
+        if r.overflows_use {
+            let errors = check(source.as_bytes()).expect_err(&source);
+            let use_line = 1 + source.lines().position(|l| l == bind_line).unwrap();
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.pos.line == use_line && e.message.contains("`i`")),
+                "{errors:?} does not refuse `{bind_line}` at line {use_line} for {source}"
+            );
+        } else {
+            let last = if expected == 0 { 0 } else { r.to - 1 };
+            prints(&source, vec![format!("{expected} {last}")]);
+        }
+    });
+}
+
+fn a_loop_whose_end_sits_at_the_edge_of_each_whole_number_type_counts_right_on_every_target() {
+    let counts = generate::sample(1315, 0, |g: &mut Gen| {
+        INTS.iter().map(|_| 1 + g.below(4) as i128).collect::<Vec<_>>()
+    });
+    let mut body = String::new();
+    let mut expected = String::new();
+    for (k, (ty, count)) in INTS.iter().zip(counts).enumerate() {
+        let t = ty.name;
+        let to = ty.max() + 1;
+        let from = to - count;
+        let limit = count + 2;
+        body += &format!(
+            "  mut n{k}: Nat = 0\n  mut last{k}: {t} = 0\n  loop i in {from}..{to} {{\n    x: {t} = i\n    last{k} = x\n    n{k} = wrapping_add(n{k}, 1)\n    if n{k} == {limit} {{ break }}\n  }}\n  print(\"{{n{k}}} {{last{k}}}\")\n"
+        );
+        expected += &format!("{count} {}\n", to - 1);
+    }
+    let source = with_header(format!("fn main() <console, alloc> {{\n{body}}}\n"));
+    let said = Outcome {
+        stdout: expected.into_bytes(),
+        status: 0,
+    };
+    for target in runnable() {
+        runs_as(source.as_bytes(), target, &said);
     }
 }

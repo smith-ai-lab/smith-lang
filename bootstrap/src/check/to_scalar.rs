@@ -2759,8 +2759,8 @@ impl<'a> Lowering<'a> {
         let range = match (&l.range, keep) {
             (Some(r), Some((home, ..))) => {
                 let t = Int::between(0, i128::from(home.size)).expect("a size");
-                let from = out.int(bits_of(t), 0);
-                let to = out.int(bits_of(t), i128::from(home.size));
+                let from = vec![out.int(bits_of(t), 0)];
+                let to = vec![out.int(bits_of(t), i128::from(home.size))];
                 Some((r.name.as_str(), t, from, to))
             }
             (Some(r), None) => {
@@ -2769,25 +2769,36 @@ impl<'a> Lowering<'a> {
                 let (Ty::Int(t), from) = self.expr(out, &r.from, env) else {
                     unreachable!("checked")
                 };
-                let from = from[0];
-                let to = self.expr(out, &r.to, env).1[0];
+                let to = self.expr(out, &r.to, env).1;
                 Some((r.name.as_str(), t, from, to))
             }
             (None, _) => None,
         };
         let start = held(out);
         let mut types: Vec<form::Type> = start.iter().map(|v| out.types[v.0]).collect();
-        let counter_type = range.map(|(_, t, ..)| form::Type::Int(bits_of(t)));
-        types.splice(0..0, counter_type);
+        let counter_types: Vec<form::Type> = match &range {
+            Some((_, t, ..)) if t.wide() => {
+                vec![
+                    form::Type::Int(form::Bits::B64),
+                    form::Type::Int(form::Bits::B64),
+                ]
+            }
+            Some((_, t, ..)) => vec![form::Type::Int(bits_of(*t))],
+            None => Vec::new(),
+        };
+        let counter_len = counter_types.len();
+        types.splice(0..0, counter_types);
         let head = out.new_block();
         let params: Vec<form::Value> = types.iter().map(|t| out.fresh(*t)).collect();
         out.blocks[head].params = params.clone();
         let mut args = start;
-        args.splice(0..0, range.map(|(.., from, _)| from));
+        if let Some((.., from, _)) = &range {
+            args.splice(0..0, from.iter().copied());
+        }
         let before = out.current;
         out.blocks[before].end = form::End::Jump(form::Jump { block: head, args });
         out.current = head;
-        let mut at_param = usize::from(range.is_some());
+        let mut at_param = counter_len;
         for &(f, at) in &carried {
             let size = out.frames[f][at].values.len();
             out.frames[f][at].values = params[at_param..at_param + size].to_vec();
@@ -2799,18 +2810,22 @@ impl<'a> Lowering<'a> {
             body: false,
         };
         let names = out.names().len();
-        if let Some((name, t, _, to)) = range {
+        if let Some((name, t, _, to)) = &range {
             // A number below the end is on this round, and the rest leave.
             let signed = t.signed();
-            let below = out.compare(
-                if signed {
-                    form::Compare::LessS
-                } else {
-                    form::Compare::LessU
-                },
-                params[0],
-                to,
-            );
+            let below = if t.wide() {
+                self.wide_less(out, (signed, signed), &params[..2], to)
+            } else {
+                out.compare(
+                    if signed {
+                        form::Compare::LessS
+                    } else {
+                        form::Compare::LessU
+                    },
+                    params[0],
+                    to[0],
+                )
+            };
             let [leave, inside] = out.switch(below, 2)[..] else {
                 unreachable!("two cases")
             };
@@ -2822,8 +2837,8 @@ impl<'a> Lowering<'a> {
             out.current = inside;
             match keep {
                 // Each index of a `for` is below its size.
-                Some((.., indices)) => self.define_indices(out, indices, (params[0], t)),
-                None => out.define(name, Ty::Int(t), vec![params[0]]),
+                Some((.., indices)) => self.define_indices(out, indices, (params[0], *t)),
+                None => out.define(name, Ty::Int(*t), params[..counter_len].to_vec()),
             }
         }
         out.loops.push(round);
@@ -2834,13 +2849,22 @@ impl<'a> Lowering<'a> {
         let round = out.loops.pop().expect("pushed");
         out.names_mut().truncate(names);
         let mut args = held(out);
-        if let Some((_, t, ..)) = range {
-            let one = out.int(bits_of(t), 1);
-            args.insert(0, out.binary(form::Binary::Add, params[0], one));
+        if let Some((_, t, ..)) = &range {
+            if t.wide() {
+                let one = out.int(form::Bits::B64, 1);
+                let low = out.binary(form::Binary::Add, params[0], one);
+                let carried = out.compare(form::Compare::LessU, low, params[0]);
+                let carry = out.resize(false, carried, form::Bits::B64);
+                let high = out.binary(form::Binary::Add, params[1], carry);
+                args.splice(0..0, [low, high]);
+            } else {
+                let one = out.int(bits_of(*t), 1);
+                args.insert(0, out.binary(form::Binary::Add, params[0], one));
+            }
         }
         let last = out.current;
         out.blocks[last].end = form::End::Jump(form::Jump { block: head, args });
-        let after: Vec<form::Type> = types[usize::from(range.is_some())..].to_vec();
+        let after: Vec<form::Type> = types[counter_len..].to_vec();
         let joined = out.join(&after, round.leaving);
         let mut at_param = 0;
         for (f, at) in carried {
