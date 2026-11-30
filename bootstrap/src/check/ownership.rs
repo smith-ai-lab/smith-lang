@@ -23,11 +23,11 @@ pub(super) const COPY: usize = usize::MAX;
 /// Stands for `Discard`, in the same way.
 pub(super) const DISCARD: usize = usize::MAX - 1;
 
-/// The slot name used internally for a binding or pattern name: `_` binds no
-/// name, so each `_` gets a slot of its own by position so later `_`s neither
-/// overwrite its drop nor collide in lowering.
-pub(super) fn discard_slot(name: &str, pos: Pos) -> Cow<'_, str> {
-    if name == "_" {
+/// The slot name used internally for a binding or pattern name: `_` without
+/// `mut` binds no name, so each `_` gets a slot of its own by position so
+/// later `_`s neither overwrite its drop nor collide in lowering.
+pub(super) fn discard_slot(name: &str, pos: Pos, var: bool) -> Cow<'_, str> {
+    if name == "_" && !var {
         Cow::Owned(format!("_@{}:{}", pos.line, pos.col))
     } else {
         Cow::Borrowed(name)
@@ -36,7 +36,7 @@ pub(super) fn discard_slot(name: &str, pos: Pos) -> Cow<'_, str> {
 
 /// Whether an internal slot name stands for `_`.
 fn is_discard(name: &str) -> bool {
-    name == "_" || name.starts_with("_@")
+    name.starts_with("_@")
 }
 
 /// Whether a type has the trait `which`, `COPY` or `DISCARD`: when no
@@ -935,8 +935,8 @@ impl<'a> Walk<'a> {
     /// Notes each name a pattern binds to a part of a value of type `ty`.
     fn own_pattern(&mut self, st: &mut State, pattern: &Pattern, ty: &Ty) {
         match (pattern, ty) {
-            (Pattern::Bind { name, pos, .. }, ty) => {
-                let key = discard_slot(name, *pos);
+            (Pattern::Bind { name, pos, var }, ty) => {
+                let key = discard_slot(name, *pos, var.is_some());
                 self.own(st, &key, *pos, ty);
             }
             (
@@ -1420,7 +1420,11 @@ impl<'a> Walk<'a> {
             let last = i + 1 == stmts.len();
             match stmt {
                 Stmt::Define {
-                    name, value, pos, ..
+                    name,
+                    value,
+                    pos,
+                    var,
+                    ..
                 } => {
                     let l = self.eval(st, value, Flow::Bind);
                     if let Expr::Lambda(lambda) = value
@@ -1437,7 +1441,7 @@ impl<'a> Walk<'a> {
                     {
                         self.holding.insert(name.clone(), held);
                     }
-                    let key = discard_slot(name, *pos);
+                    let key = discard_slot(name, *pos, *var);
                     // A `mut` that is bound again drops the value it held, if
                     // it did not hand it on.
                     let old = (st.as_ref())
@@ -1638,8 +1642,8 @@ impl<'a> Walk<'a> {
 
     fn bind_pattern(&mut self, st: &mut State, pattern: &Pattern, lent: &Lent) {
         match pattern {
-            Pattern::Bind { name, pos, .. } => {
-                let key = discard_slot(name, *pos);
+            Pattern::Bind { name, pos, var } => {
+                let key = discard_slot(name, *pos, var.is_some());
                 self.bind(st, &key, lent.clone());
             }
             Pattern::Case { inner, .. } => {

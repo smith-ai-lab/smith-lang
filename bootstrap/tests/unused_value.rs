@@ -350,4 +350,27 @@ fn an_underscore_in_patterns_still_drops_each_value_and_refuses_no_discard() {
         "fn main() <console> {\n  (a, _) = (\"a\", \"b\")\n  print(_)\n}\n".to_string(),
     );
     assert!(!errors(&read).is_empty(), "{read}");
+
+    // `mut _` in statements and patterns stays consistent between checking,
+    // ownership, and lowering.
+    let mut_cases = [
+        ("fn main() <console, alloc> {\n  mut _ = 1\n  print(\"{_}\")\n}\n", "1\n"),
+        (
+            "fn main() <console, alloc> {\n  (mut _, a) = (1, 2)\n  print(\"{_} {a}\")\n}\n",
+            "1 2\n",
+        ),
+        (
+            "fn main() <console, alloc> {\n  match (1, 2) {\n    (mut _, a) { print(\"{_} {a}\") }\n  }\n}\n",
+            "1 2\n",
+        ),
+        (
+            "fn main() <console, alloc> {\n  mut _ = 1\n  _ = 2\n  (_, b) = (3, 4)\n  print(\"{_} {b}\")\n}\n",
+            "1 4\n",
+        ),
+    ];
+    for (body, expected) in mut_cases {
+        let source = with_header(body.to_string());
+        assert_eq!(errors(&source), Vec::new(), "{source}");
+        assert_eq!(run(&source).stdout, expected.as_bytes().to_vec(), "{source}");
+    }
 }
