@@ -1132,6 +1132,9 @@ struct Defs<'a> {
     /// is, from its name to its `}`. It is refused, so how it writes a whole
     /// number type is not how the program writes it.
     refused: Vec<(Pos, Pos)>,
+    /// Places of qualified names refused by the import resolver, so that types
+    /// and patterns at those places resolve to `Ty::Unknown` without cascading.
+    refused_qualified: &'a [Pos],
     /// The names and types of the parameters of the function whose signature
     /// is being read, which a bound of a range may be.
     bound_params: RefCell<Vec<(String, Type)>>,
@@ -1351,7 +1354,7 @@ impl<'a> Defs<'a> {
     /// parameters of `scope`. Mistakes go in `errors`.
     fn resolve(&self, t: &Type, scope: &Scope, errors: &mut Vec<Error>) -> Ty {
         let name = t.name.as_str();
-        if t.unbuilt() {
+        if t.unbuilt() || self.refused_qualified.contains(&t.pos) {
             return Ty::Unknown;
         }
         // A statement is a type a proof is a value of, and a proof is erased.
@@ -1429,9 +1432,13 @@ impl<'a> Defs<'a> {
                 .iter()
                 .map(|a| self.resolve(a, scope, errors))
                 .collect();
-            let Some(args) =
-                self.arguments_of(&self.file.structs[s].generics, args, name, t, errors)
-            else {
+            let Some(args) = self.arguments_of(
+                &self.file.structs[s].generics,
+                args,
+                written_name(name),
+                t,
+                errors,
+            ) else {
                 return Ty::Unknown;
             };
             // An alias is the type it names, with its arguments in place of its
@@ -1449,7 +1456,10 @@ impl<'a> Defs<'a> {
                 let Some(&first) = scope.implicit_at.get(&t.pos) else {
                     errors.push(Error::unsupported(
                         t.pos,
-                        &format!("`{name}`, which holds a function, written anywhere but in a parameter's type or a field's type"),
+                        &format!(
+                            "`{}`, which holds a function, written anywhere but in a parameter's type or a field's type",
+                            written_name(name)
+                        ),
                     ));
                     return Ty::Unknown;
                 };
@@ -1467,8 +1477,13 @@ impl<'a> Defs<'a> {
                 .iter()
                 .map(|a| self.resolve(a, scope, errors))
                 .collect();
-            let Some(args) = self.arguments_of(&self.file.enums[e].generics, args, name, t, errors)
-            else {
+            let Some(args) = self.arguments_of(
+                &self.file.enums[e].generics,
+                args,
+                written_name(name),
+                t,
+                errors,
+            ) else {
                 return Ty::Unknown;
             };
             return if self.cyclic_enums[e] {
@@ -1547,11 +1562,22 @@ impl<'a> Defs<'a> {
             return Ty::Named(f);
         }
         errors.push(if self.trait_at(t.pos, name).is_some() {
-            Error::new(t.pos, format!("`{name}` is a trait, which is not a type"))
+            Error::new(
+                t.pos,
+                format!("`{}` is a trait, which is not a type", written_name(name)),
+            )
+        } else if !name.contains('@')
+            && let Some((module, _)) = name.split_once('.')
+        {
+            Error::new(t.pos, format!("`{module}` is not an imported module"))
+                .with_fix("to write a name after a module, import the module with `use`")
         } else if TYPES_NOT_BUILT.contains(&name) {
             Error::unsupported(t.pos, &format!("the type `{name}`"))
         } else {
-            Error::new(t.pos, format!("there is no type named `{name}`"))
+            Error::new(
+                t.pos,
+                format!("there is no type named `{}`", written_name(name)),
+            )
         });
         Ty::Unknown
     }
@@ -2733,8 +2759,7 @@ fn check_reading(
         file,
         items,
         lazy,
-        errors,
-        warnings,
+        (errors, warnings, &refused),
         (prelude, &numeric),
         (whole, want_core),
     );
@@ -2837,8 +2862,7 @@ fn check_file(
     file: File,
     items: Items,
     mut lazy: Lazy,
-    mut errors: Vec<Error>,
-    import_warnings: Vec<Error>,
+    (mut errors, import_warnings, refused_qualified): (Vec<Error>, Vec<Error>, &[Pos]),
     (prelude, numeric): (&Prelude, &[bool]),
     (whole, want_core): (bool, bool),
 ) -> Result<Checked, Vec<Error>> {
@@ -3189,6 +3213,7 @@ fn check_file(
             })
             .map(|f| (f.pos, f.end))
             .collect(),
+        refused_qualified,
         bound_params: RefCell::new(Vec::new()),
     };
     alias_cycles(&mut defs, &mut errors);
@@ -3789,6 +3814,13 @@ fn reach(
                     // A `loop` over a value runs the `each` of its `Iterate`.
                     if matches!(e, Expr::Loop(l) if l.over.is_some()) {
                         built("Iterate", found);
+                    }
+                    if let Expr::Match(m) = e {
+                        for arm in &m.arms {
+                            pattern_types_in(&arm.pattern, &mut |name, pos| {
+                                type_name(name, pos, found);
+                            });
+                        }
                     }
                 }
                 let calls = all.iter().filter_map(|e| match e {
@@ -6277,8 +6309,35 @@ fn names_in_expressions(values: Vec<&Expr>, out: &mut dyn FnMut(&str, Pos, Ask))
                 None => out(&call.callee, call.name_pos, Ask::Any),
             },
             Expr::Loop(l) if l.over.is_some() => out("Iterate", Pos::START, Ask::Any),
+            Expr::Match(m) => {
+                for arm in &m.arms {
+                    pattern_types_in(&arm.pattern, &mut |name, pos| out(name, pos, Ask::Type));
+                }
+            }
             _ => {}
         }
+    }
+}
+
+/// Every enum named in a pattern, as in `b.T.case` or `T.case`.
+fn pattern_types_in(pattern: &Pattern, out: &mut dyn FnMut(&str, Pos)) {
+    match pattern {
+        Pattern::Case {
+            qualifier, inner, ..
+        } => {
+            if let Some((q, pos)) = qualifier.as_deref() {
+                out(q, *pos);
+            }
+            if let Some(inner) = inner {
+                pattern_types_in(inner, out);
+            }
+        }
+        Pattern::Tuple { items, .. } | Pattern::List { items, .. } => {
+            for item in items {
+                pattern_types_in(item, out);
+            }
+        }
+        Pattern::Bind { .. } | Pattern::Number { .. } | Pattern::Text { .. } => {}
     }
 }
 
@@ -11278,13 +11337,51 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            Pattern::Case { name, pos, inner } => {
+            Pattern::Case {
+                qualifier,
+                name,
+                pos,
+                inner,
+            } => {
                 let inner_list: Vec<&Pattern> = inner.as_deref().into_iter().collect();
                 if assigned.is_some() {
                     self.errors
                         .push(Error::unsupported(*pos, "a case in a binding's pattern"));
                     return quietly(self, binds, assigned, &inner_list);
                 }
+                let expected = if let Some((q_name, q_pos)) = qualifier.as_deref() {
+                    if defs.refused_qualified.contains(q_pos) {
+                        return quietly(self, binds, assigned, &inner_list);
+                    }
+                    if !q_name.contains('@')
+                        && let Some((module, _)) = q_name.split_once('.')
+                    {
+                        self.errors.push(
+                            Error::new(*q_pos, format!("`{module}` is not an imported module"))
+                                .with_fix(
+                                    "to write a name after a module, import the module with `use`",
+                                ),
+                        );
+                        return quietly(self, binds, assigned, &inner_list);
+                    }
+                    let Some(qe) = defs.enum_at(*q_pos, q_name) else {
+                        let shown = written_name(q_name);
+                        self.errors.push(
+                            if defs.struct_at(*q_pos, q_name).is_some()
+                                || defs.trait_at(*q_pos, q_name).is_some()
+                                || defs.function(*q_pos, q_name).is_some()
+                            {
+                                Error::new(*q_pos, format!("`{shown}` is not an enum"))
+                            } else {
+                                Error::new(*q_pos, format!("there is no enum named `{shown}`"))
+                            },
+                        );
+                        return quietly(self, binds, assigned, &inner_list);
+                    };
+                    Some((qe, *q_pos))
+                } else {
+                    None
+                };
                 let (e, args) = match ty {
                     Ty::Enum(e, args) => (*e, args),
                     Ty::Unknown => return quietly(self, binds, assigned, &inner_list),
@@ -11299,6 +11396,19 @@ impl<'a> Checker<'a> {
                         return quietly(self, binds, assigned, &inner_list);
                     }
                 };
+                if let Some((qe, q_pos)) = expected
+                    && qe != e
+                {
+                    let enum_name = written_name(&defs.file.enums[qe].name);
+                    self.errors.push(Error::new(
+                        q_pos,
+                        format!(
+                            "`{enum_name}.{name}` is a case of `{enum_name}`, and this matches {}",
+                            defs.describe(ty, body.scope)
+                        ),
+                    ));
+                    return quietly(self, binds, assigned, &inner_list);
+                }
                 let Some(k) = defs.case_of(e, name) else {
                     let at = Pos {
                         line: pos.line,
@@ -11306,7 +11416,10 @@ impl<'a> Checker<'a> {
                     };
                     self.errors.push(Error::new(
                         at,
-                        format!("`{}` has no case named `{name}`", defs.file.enums[e].name),
+                        format!(
+                            "`{}` has no case named `{name}`",
+                            written_name(&defs.file.enums[e].name)
+                        ),
                     ));
                     return quietly(self, binds, assigned, &inner_list);
                 };

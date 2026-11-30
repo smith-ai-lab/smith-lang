@@ -50,6 +50,14 @@ pub const ONCE: &[Test] = &[
         aliases_each_mistake_is_one_error_at_its_place,
     ),
     (
+        "aliases_qualified_types_match_imported_types_in_every_position",
+        aliases_qualified_types_match_imported_types_in_every_position,
+    ),
+    (
+        "aliases_each_qualified_type_mistake_is_one_error_at_its_place",
+        aliases_each_qualified_type_mistake_is_one_error_at_its_place,
+    ),
+    (
         "aliases_the_examples_of_the_pages_give_what_the_pages_say",
         aliases_the_examples_of_the_pages_give_what_the_pages_say,
     ),
@@ -430,12 +438,194 @@ fn aliases_each_mistake_is_one_error_at_its_place() {
     );
 }
 
+/// A module with `pub` types (struct, enum, generic struct) and a main that
+/// writes them in every type position: binding annotation, parameter, result,
+/// field, type argument, and `match` pattern of an enum's case.
+#[derive(Debug)]
+struct QualifiedTypes {
+    module: &'static str,
+    aliased: bool,
+    numbers: [i32; 3],
+    open: bool,
+}
+
+fn qualified_types(g: &mut Gen) -> QualifiedTypes {
+    let number = |g: &mut Gen| g.below(90) as i32 + 1;
+    QualifiedTypes {
+        module: NAMES[g.below(NAMES.len())],
+        aliased: g.one_in(2),
+        numbers: [number(g), number(g), number(g)],
+        open: g.one_in(2),
+    }
+}
+
+/// After `use a.b` or `use a.b as c`, `b.T` and `c.T` name the `pub` type `T`
+/// of the module in every type position, and build and run as the same program
+/// does with the types imported by name.
+fn aliases_qualified_types_match_imported_types_in_every_position() {
+    generate::check(24, 24, qualified_types, |q| {
+        let [k0, k1, k2] = q.numbers;
+        let module_source = "use std.bits (i32)\nuse std.int (wrapping_add)\n\n\
+            pub struct Item {\n  pub v: i32\n}\n\n\
+            pub struct Box[X] {\n  pub inner: X\n}\n\n\
+            pub enum State {\n  open: i32\n  closed\n}\n\n\
+            pub fn make(n: i32) -> Item { Item(v: n) }\n\n\
+            pub fn bump(it: Item, d: i32) -> Item { Item(v: wrapping_add(it.v, d)) }\n";
+        let files = [(q.module, module_source)];
+        let (use_qualified, prefix) = if q.aliased {
+            (format!("use {} as m", q.module), "m.".to_string())
+        } else {
+            (format!("use {}", q.module), format!("{}.", last(q.module)))
+        };
+        let use_listed = format!("use {} (Box, Item, State, bump, make)", q.module);
+        let program = |use_line: &str, p: &str, pat_open: &str, pat_closed: &str| {
+            let state_expr = if q.open {
+                format!("{p}State.open({k1})")
+            } else {
+                format!("{p}State.closed")
+            };
+            format!(
+                "{use_line}\nuse std.bits (i32)\nuse std.console (console, print)\nuse std.int (wrapping_add)\n\n\
+                 struct Wrap {{\n  item: {p}Item\n  state: {p}State\n}}\n\n\
+                 fn step(it: {p}Item, b: {p}Box[{p}Item]) -> {p}State {{\n  \
+                   v = wrapping_add(it.v, b.inner.v)\n  \
+                   {state_expr}\n}}\n\n\
+                 fn read(w: Wrap) -> i32 {{\n  \
+                   match w.state {{\n    \
+                     {pat_open}(n) {{ wrapping_add(w.item.v, n) }}\n    \
+                     {pat_closed} {{ wrapping_add(w.item.v, {k2}) }}\n  \
+                   }}\n}}\n\n\
+                 fn main() <console, alloc> {{\n  \
+                   it: {p}Item = {p}make({k0})\n  \
+                   b: {p}Box[{p}Item] = {p}Box(inner: {p}bump(it, {k1}))\n  \
+                   st: {p}State = step(it, b)\n  \
+                   w: Wrap = Wrap(item: it, state: st)\n  \
+                   xs: List[{p}Item] = [it, b.inner]\n  \
+                   r = read(w)\n  \
+                   print(\"{{r}} {{xs.size}}\")\n}}\n"
+            )
+        };
+        let qualified_main = program(
+            &use_qualified,
+            &prefix,
+            &format!("{prefix}State.open"),
+            &format!("{prefix}State.closed"),
+        );
+        let listed_main = program(&use_listed, "", ".open", ".closed");
+        let got = lower_project(qualified_main.as_bytes(), &files)
+            .unwrap_or_else(|e| panic!("{e:?}\n{qualified_main}"));
+        let wanted = lower_project(listed_main.as_bytes(), &files)
+            .unwrap_or_else(|e| panic!("{e:?}\n{listed_main}"));
+        let shown = printed(&got);
+        assert_eq!(shown, printed(&wanted), "for\n{qualified_main}");
+        assert!(!shown.is_empty());
+    });
+}
+
+const TYPES_A: &str = "use std.bits (i32)\n\n\
+    pub struct Pub {\n  pub v: i32\n}\n\n\
+    struct Secret {\n  v: i32\n}\n\n\
+    pub enum PubEnum {\n  one\n  two: i32\n}\n\n\
+    enum SecretEnum {\n  one\n}\n\n\
+    pub fn make_enum() -> PubEnum { .one }\n";
+
+const TYPES_B: &str = "use std.bits (i32)\n\n\
+    pub struct Pub {\n  pub v: i32\n}\n";
+
+const TYPE_MISTAKE_KINDS: usize = 8;
+
+/// A mistake with a qualified type, where the error is, and what it mentions.
+fn placed_type_mistake(m: &Mistake) -> (String, Pos, &'static str) {
+    let pad = "\n".repeat(m.pad);
+    let (before, after, mentions): (String, String, &'static str) = match m.which {
+        // A type written with a module that is not imported.
+        0 => (
+            format!("{pad}use geo.util\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  x: "),
+            "ui.Pub = util.Pub(v: 1)\n  print(\"{x.v}\")\n}\n".to_string(),
+            "`ui`",
+        ),
+        // A match pattern written with a module that is not imported.
+        1 => (
+            format!("{pad}use geo.util\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  n = match util.make_enum() {{\n    "),
+            "ui.PubEnum.one { 1 }\n    _ { 2 }\n  }\n  print(\"{n}\")\n}\n".to_string(),
+            "`ui`",
+        ),
+        // A private type written with its module.
+        2 => (
+            format!("{pad}use geo.util\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  x: util."),
+            "Secret = 1\n  print(\"{x}\")\n}\n".to_string(),
+            "`Secret`",
+        ),
+        // A private enum in a match pattern written with its module.
+        3 => (
+            format!("{pad}use geo.util\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  n = match util.make_enum() {{\n    util."),
+            "SecretEnum.one { 1 }\n    _ { 2 }\n  }\n  print(\"{n}\")\n}\n".to_string(),
+            "`SecretEnum`",
+        ),
+        // A missing type written with its module.
+        4 => (
+            format!("{pad}use geo.util\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  x: util."),
+            "Missing = 1\n  print(\"{x}\")\n}\n".to_string(),
+            "`Missing`",
+        ),
+        // A missing enum in a match pattern written with its module.
+        5 => (
+            format!("{pad}use geo.util\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  n = match util.make_enum() {{\n    util."),
+            "Missing.one { 1 }\n    _ { 2 }\n  }\n  print(\"{n}\")\n}\n".to_string(),
+            "`Missing`",
+        ),
+        // A module whose name is a type the file defines.
+        6 => (
+            format!("{pad}use geo."),
+            "util\nuse std.bits (i32)\nuse std.console (console, print)\n\nstruct util {\n  v: i32\n}\n\nfn main() <console, alloc> {\n  u = util(v: 1)\n  print(\"{u.v}\")\n}\n".to_string(),
+            "`util`",
+        ),
+        // A module given a name that is a type the file lists.
+        _ => (
+            format!("{pad}use ui.util (Pub)\nuse std.console (console, print)\nuse geo.util as "),
+            "Pub\n\nfn main() <console, alloc> {\n  x: Pub = Pub(v: 1)\n  print(\"{x.v}\")\n}\n".to_string(),
+            "`Pub`",
+        ),
+    };
+    (format!("{before}{after}"), pos_after(&before), mentions)
+}
+
+/// Each mistake with a type written with a module is one error at its place:
+/// an unimported module, a private type, a missing type, or a module name
+/// that the file defines or lists as a type.
+fn aliases_each_qualified_type_mistake_is_one_error_at_its_place() {
+    generate::check(
+        25,
+        32,
+        |g| Mistake {
+            which: g.below(TYPE_MISTAKE_KINDS),
+            pad: g.below(4),
+        },
+        |m| {
+            let (main, at, mentions) = placed_type_mistake(m);
+            let files = [("geo.util", TYPES_A), ("ui.util", TYPES_B)];
+            let Err(errors) = lower_project(main.as_bytes(), &files) else {
+                panic!("accepted:\n{main}");
+            };
+            assert_eq!(errors.len(), 1, "{errors:?} for\n{main}");
+            let e: &Error = &errors[0];
+            assert_eq!(e.module, None, "{errors:?}");
+            assert_eq!(e.pos, at, "{errors:?} for\n{main}");
+            assert!(e.message.contains(mentions), "{e}");
+            assert!(!e.message.contains('@'), "{e}");
+        },
+    );
+}
+
 /// The examples of the pages, with the names of the pages, over whole
 /// numbers.
 fn aliases_the_examples_of_the_pages_give_what_the_pages_say() {
     let transaction = "use std.bits (i32)\nuse std.int (wrapping_add, wrapping_mul)\n\n\
+        pub struct Transaction {\n  pub id: i32\n}\n\n\
+        pub enum State {\n  open\n  closed\n}\n\n\
         pub fn begin(n: i32) -> i32 { wrapping_add(n, 1) }\n\n\
-        pub fn commit(n: i32) -> i32 { wrapping_mul(n, 3) }\n";
+        pub fn commit(n: i32) -> i32 { wrapping_mul(n, 3) }\n\n\
+        pub fn status(t: Transaction) -> State { if t.id > 0 { .open } else { .closed } }\n";
     let animation = "use std.bits (i32)\nuse std.int (wrapping_add)\n\n\
         pub fn begin(n: i32) -> i32 { wrapping_add(n, 100) }\n";
     let files = [("db.transaction", transaction), ("ui.animation", animation)];
@@ -453,6 +643,21 @@ fn aliases_the_examples_of_the_pages_give_what_the_pages_say() {
              c = transaction.commit(t)\n  print(\"{t} {c}\")\n}\n",
             "2 6",
         ),
+        // A type of an imported module, in a binding, parameter, result, and match pattern.
+        (
+            "use db.transaction\nuse std.console (console, print)\n\n\
+             fn finish(t: transaction.Transaction) -> transaction.State {\n  \
+               match transaction.status(t) {\n    \
+                 transaction.State.open { transaction.State.closed }\n    \
+                 transaction.State.closed { transaction.State.closed }\n  \
+               }\n}\n\n\
+             fn main() <console, alloc> {\n  \
+               t: transaction.Transaction = transaction.Transaction(id: 1)\n  \
+               s: transaction.State = finish(t)\n  \
+               label = match s {\n    transaction.State.open { \"open\" }\n    transaction.State.closed { \"closed\" }\n  }\n  \
+               print(\"{t.id} {label}\")\n}\n",
+            "1 closed",
+        ),
         // Two modules that share a name, each written with its module.
         (
             "use db.transaction\nuse std.console (console, print)\nuse ui.animation as animation\n\n\
@@ -466,6 +671,17 @@ fn aliases_the_examples_of_the_pages_give_what_the_pages_say() {
              fn main() <console, alloc> {\n  t = transaction.begin(1)\n  \
              a = anim.begin(1)\n  print(\"{t} {a}\")\n}\n",
             "2 101",
+        ),
+        // `m: jsonrpc.Message = ...` is read as a binding with a type, never as a bound.
+        (
+            "use std.console (console, print)\nuse std.jsonrpc\n\n\
+             fn main() <console, alloc> {\n  \
+               m: jsonrpc.Message = jsonrpc.Message.notification(jsonrpc.Notification(method: \"ping\", params: .none))\n  \
+               match m {\n    \
+                 jsonrpc.Message.notification(n) { print(\"{n.method}\") }\n    \
+                 _ { print(\"other\") }\n  \
+               }\n}\n",
+            "ping",
         ),
     ];
     for (source, wanted) in programs {

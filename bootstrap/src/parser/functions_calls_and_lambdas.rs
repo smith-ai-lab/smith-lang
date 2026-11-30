@@ -352,7 +352,12 @@ impl Parser<'_> {
         if !self.comparison_ahead() {
             return None;
         }
-        let (at, errors, unbuilt) = (self.at, self.errors.len(), self.unbuilt.len());
+        let (at, errors, unbuilt, qualified) = (
+            self.at,
+            self.errors.len(),
+            self.unbuilt.len(),
+            self.qualified.len(),
+        );
         let pos = self.pos();
         // The `{` after it opens the body, so no block follows a name in it.
         let no_lambda = std::mem::replace(&mut self.no_lambda, true);
@@ -366,6 +371,7 @@ impl Parser<'_> {
             self.at = at;
             self.errors.truncate(errors);
             self.unbuilt.truncate(unbuilt);
+            self.qualified.truncate(qualified);
             return None;
         };
         Some(Type {

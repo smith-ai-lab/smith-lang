@@ -37,6 +37,7 @@ pub(super) fn split(pos: Pos, operand: Expr) -> Expr {
     };
     let case = |case: &str, held: &String, body: Expr| Arm {
         pattern: Pattern::Case {
+            qualifier: None,
             name: case.to_string(),
             pos,
             inner: Some(Box::new(Pattern::Bind {
