@@ -3821,8 +3821,11 @@ fn reach(
                         built("Iterate", found);
                     }
                     // Indexing a value runs the `at` of its `Index`.
-                    if matches!(e, Expr::Index { .. }) {
-                        built("Index", found);
+                    if matches!(e, Expr::Index { .. })
+                        && let Some(&Item::Trait(k)) = names.types.get("Index")
+                        && of_trait.contains_key(&k)
+                    {
+                        found.push(Item::Trait(k));
                     }
                     if let Expr::Match(m) = e {
                         for arm in &m.arms {
@@ -6423,7 +6426,8 @@ impl<'a> Lazy<'a> {
                     _ => None,
                 })
                 .collect();
-            for &name in &traits {
+            let extra = (!types.is_empty() && !traits.contains("Index")).then_some(&"Index");
+            for &name in traits.iter().chain(extra) {
                 let outs: Vec<bool> = match names.types.get(name) {
                     Some(&Item::Trait(k)) => (file.traits[k].generics.iter())
                         .map(|g| g.out.is_some())
