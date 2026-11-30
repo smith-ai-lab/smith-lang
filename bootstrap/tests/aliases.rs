@@ -526,13 +526,14 @@ const TYPES_A: &str = "use std.bits (i32)\n\n\
     pub struct Pub {\n  pub v: i32\n}\n\n\
     struct Secret {\n  v: i32\n}\n\n\
     pub enum PubEnum {\n  one\n  two: i32\n}\n\n\
+    pub enum OtherEnum {\n  one\n}\n\n\
     enum SecretEnum {\n  one\n}\n\n\
     pub fn make_enum() -> PubEnum { .one }\n";
 
 const TYPES_B: &str = "use std.bits (i32)\n\n\
     pub struct Pub {\n  pub v: i32\n}\n";
 
-const TYPE_MISTAKE_KINDS: usize = 8;
+const TYPE_MISTAKE_KINDS: usize = 10;
 
 /// A mistake with a qualified type, where the error is, and what it mentions.
 fn placed_type_mistake(m: &Mistake) -> (String, Pos, &'static str) {
@@ -581,22 +582,35 @@ fn placed_type_mistake(m: &Mistake) -> (String, Pos, &'static str) {
             "`util`",
         ),
         // A module given a name that is a type the file lists.
-        _ => (
+        7 => (
             format!("{pad}use ui.util (Pub)\nuse std.console (console, print)\nuse geo.util as "),
             "Pub\n\nfn main() <console, alloc> {\n  x: Pub = Pub(v: 1)\n  print(\"{x.v}\")\n}\n".to_string(),
             "`Pub`",
+        ),
+        // A qualified match pattern naming a different enum than the matched value.
+        8 => (
+            format!("{pad}use geo.util\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  n = match util.make_enum() {{\n    "),
+            "util.OtherEnum.one { 1 }\n    _ { 2 }\n  }\n  print(\"{n}\")\n}\n".to_string(),
+            "`OtherEnum`",
+        ),
+        // A qualified match pattern naming a non-enum type.
+        _ => (
+            format!("{pad}use geo.util\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  n = match util.make_enum() {{\n    "),
+            "util.Pub.one { 1 }\n    _ { 2 }\n  }\n  print(\"{n}\")\n}\n".to_string(),
+            "not an enum",
         ),
     };
     (format!("{before}{after}"), pos_after(&before), mentions)
 }
 
 /// Each mistake with a type written with a module is one error at its place:
-/// an unimported module, a private type, a missing type, or a module name
-/// that the file defines or lists as a type.
+/// an unimported module, a private type, a missing type, a module name that
+/// the file defines or lists as a type, or a qualified match pattern naming
+/// a different enum or a non-enum.
 fn aliases_each_qualified_type_mistake_is_one_error_at_its_place() {
     generate::check(
         25,
-        32,
+        40,
         |g| Mistake {
             which: g.below(TYPE_MISTAKE_KINDS),
             pad: g.below(4),
@@ -682,6 +696,19 @@ fn aliases_the_examples_of_the_pages_give_what_the_pages_say() {
                  _ { print(\"other\") }\n  \
                }\n}\n",
             "ping",
+        ),
+        // `xs.size..10` and `xs.size..ys.size` remain range types when `..` follows.
+        (
+            "use std.console (console, print)\n\n\
+             fn at_least(xs: List[Nat], n: xs.size..10) -> Nat { n }\n\n\
+             fn between(xs: List[Nat], ys: List[Nat], n: xs.size..ys.size) -> Nat { n }\n\n\
+             fn main() <console, alloc> {\n  \
+               xs: List[Nat] = [1, 2]\n  \
+               ys: List[Nat] = [1, 2, 3, 4, 5]\n  \
+               a: xs.size..10 = 5\n  \
+               b: xs.size..ys.size = 3\n  \
+               print(\"{at_least(xs, a)} {between(xs, ys, b)}\")\n}\n",
+            "5 3",
         ),
     ];
     for (source, wanted) in programs {
