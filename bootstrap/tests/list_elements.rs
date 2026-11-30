@@ -25,6 +25,14 @@ pub const ONCE: &[Test] = &[
         "a_list_copied_or_passed_before_an_element_is_assigned_is_as_it_was",
         a_list_copied_or_passed_before_an_element_is_assigned_is_as_it_was,
     ),
+    (
+        "an_element_of_a_moved_list_cannot_be_assigned",
+        an_element_of_a_moved_list_cannot_be_assigned,
+    ),
+    (
+        "an_element_assigned_in_a_field_list_without_discard_gives_one_error",
+        an_element_assigned_in_a_field_list_without_discard_gives_one_error,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -303,5 +311,80 @@ fn an_element_of_a_list_is_assigned_only_where_it_is_proven_owned_and_droppable(
                 );
             }
         },
+    );
+}
+
+/// Assigning an element of a list that was given away is refused, whether the
+/// list is a `mut` local, a field of a `mut` struct whose field was taken, or
+/// a field of a `mut` struct that was taken whole, and the assignment does not
+/// bring the moved place back to life.
+fn an_element_of_a_moved_list_cannot_be_assigned() {
+    let cases = [
+        (
+            "use std.console (console, print)\n\nfn main() <console, alloc> {\n  mut xs: List[Byte] = [1, 2, 3]\n  zs = xs\n  ",
+            "xs[0] = 99\n  print(\"{",
+            "xs} {zs}\")\n}\n",
+        ),
+        (
+            "use std.console (console, print)\n\nstruct Shelf {\n  items: List[Byte]\n}\n\nfn main() <console, alloc> {\n  mut s = Shelf(items: [1, 2, 3])\n  if 0 < s.items.size {\n    zs = s.items\n    ",
+            "s.items[0] = 99\n    print(\"{",
+            "s.items} {zs}\")\n  }\n}\n",
+        ),
+        (
+            "use std.console (console, print)\n\nstruct Shelf {\n  items: List[Byte]\n}\n\nfn main() <console, alloc> {\n  mut s = Shelf(items: [1, 2, 3])\n  if 0 < s.items.size {\n    zs = s\n    ",
+            "s.items[0] = 99\n    print(\"{",
+            "s.items} {zs.items}\")\n  }\n}\n",
+        ),
+    ];
+    for (before_assign, between, after_read) in cases {
+        let source = format!("{before_assign}{between}{after_read}");
+        let assign_at = pos_after(before_assign);
+        let read_at = pos_after(&format!("{before_assign}{between}"));
+        let errors = lower(source.as_bytes()).err().unwrap_or_default();
+        assert_eq!(errors.len(), 2, "{errors:?} for {source}");
+        for at in [assign_at, read_at] {
+            assert!(
+                errors.iter().any(|e| e.pos == at && e.message.contains("given away")),
+                "no use-after-move error at {at:?}: {errors:?} for {source}"
+            );
+        }
+    }
+}
+
+/// Assigning an element of a list held in a struct field whose elements lack
+/// `Discard` gives one error at the list, and no second error claiming the
+/// whole field is replaced.
+fn an_element_assigned_in_a_field_list_without_discard_gives_one_error() {
+    let before = "use std.console (console, print)
+
+struct Shelf[T] {
+  items: List[T]
+}
+
+fn set[T](s: take Shelf[T], v: take T) -> (Shelf[T], Option[T]) {
+  mut t = s
+  if 1 < t.items.size {
+    ";
+    let source = format!(
+        "{before}t.items[1] = v
+    (t, .none)
+  }} else {{
+    (t, .some(v))
+  }}
+}}
+
+fn main() <console, alloc> {{
+  s = Shelf(items: [1, 2, 3])
+  (t, _) = set(take s, 2)
+  print(\"{{t.items}}\")
+}}
+"
+    );
+    let at = pos_after(before);
+    let errors = lower(source.as_bytes()).err().unwrap_or_default();
+    assert_eq!(errors.len(), 1, "{errors:?} for {source}");
+    assert!(
+        errors.iter().any(|e| e.pos == at && e.message.contains("dropped")),
+        "no error at {at:?} naming dropped: {errors:?} for {source}"
     );
 }

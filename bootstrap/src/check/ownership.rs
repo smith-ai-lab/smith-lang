@@ -1437,6 +1437,12 @@ impl<'a> Walk<'a> {
                     ..
                 } => {
                     self.eval(st, value, Flow::Stored);
+                    if let Some(element) = at {
+                        self.eval(st, &element.1, Flow::Lend);
+                        self.projecting = true;
+                        self.eval(st, &element.0, Flow::Lend);
+                        self.projecting = false;
+                    }
                     // An element of a list is written where the list is, which
                     // a lent list shares with what lent it.
                     if let Some(element) = at
@@ -1515,7 +1521,9 @@ impl<'a> Walk<'a> {
                             self.record(Site::Replace(addr(stmt)), vec![old]);
                         }
                     }
-                    if let Some(moved) = st {
+                    if at.is_none()
+                        && let Some(moved) = st
+                    {
                         let path: Path =
                             (name.clone(), fields.iter().map(|f| f.0.clone()).collect());
                         // The value a field held is dropped by the assignment,
