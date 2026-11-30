@@ -1,0 +1,165 @@
+use std.bits (u64, bit_and, bit_or, bit_xor, bit_not, shift_right)
+use std.int (wrapping_add, wrapping_mul, wrapping_shift_left)
+use std.list (push)
+
+pub struct Map[K, V] {
+  pub size: Nat
+  pub keys: List[K]
+  pub values: List[V]
+  table: List[u64]
+  groups: Nat
+}
+
+fn mix(h: u64) -> u64 {
+  factor: u64 = 0x9e37_79b9_7f4a_7c15
+  wrapping_mul(bit_xor(h, shift_right(h, 32)), factor)
+}
+
+fn tag_of(mixed: u64) -> u64 {
+  bit_or(bit_and(mixed, 0x7f), 0x80)
+}
+
+fn zero_bytes(x: u64) -> u64 {
+  low_mask: u64 = 0x7f7f_7f7f_7f7f_7f7f
+  high_mask: u64 = 0x8080_8080_8080_8080
+  low: u64 = bit_and(x, low_mask) + low_mask
+  bit_and(bit_not(bit_or(low, x)), high_mask)
+}
+
+fn first_set_lane(mask: u64) -> 0..8 {
+  mut left = mask
+  loop lane in 0..8 {
+    if bit_and(left, 0x80) != 0 { return lane }
+    left = shift_right(left, 8)
+  }
+  0
+}
+
+fn place_entry(table: mut List[u64], groups: Nat, mixed: u64, idx: Nat) {
+  if groups == 0 { return }
+  mask: u64 = groups - 1
+  tag = tag_of(mixed)
+  start: u64 = bit_and(shift_right(mixed, 7), mask)
+  nine: u64 = 9
+  loop step in 0..groups {
+    g: u64 = bit_and(wrapping_add(start, step), mask)
+    base: u64 = wrapping_mul(g, nine)
+    if base < table.size {
+      tags = table[base]
+      empties = zero_bytes(tags)
+      if empties != 0 {
+        lane = first_set_lane(empties)
+        offset: u64 = lane + 1
+        slot_at: u64 = wrapping_add(base, offset)
+        shift: Byte = lane * 8
+        table[base] = bit_or(tags, wrapping_shift_left(tag, shift))
+        if slot_at < table.size {
+          table[slot_at] = idx
+        }
+        return
+      }
+    }
+  }
+}
+
+fn find_slot[K, V](m: Map[K, V], key: K, mixed: u64) -> Option[Nat]
+  requires Eq[K]
+{
+  if m.groups == 0 { return .none }
+  mask: u64 = m.groups - 1
+  tag = tag_of(mixed)
+  spread: u64 = 0x0101_0101_0101_0101
+  needle = wrapping_mul(tag, spread)
+  start: u64 = bit_and(shift_right(mixed, 7), mask)
+  nine: u64 = 9
+  loop step in 0..m.groups {
+    g: u64 = bit_and(wrapping_add(start, step), mask)
+    base: u64 = wrapping_mul(g, nine)
+    if base < m.table.size {
+      tags = m.table[base]
+      matches = zero_bytes(bit_xor(tags, needle))
+      if matches != 0 {
+        mut left = matches
+        loop lane in 0..8 {
+          if bit_and(left, 0x80) != 0 {
+            offset: u64 = lane + 1
+            slot_at: u64 = wrapping_add(base, offset)
+            if slot_at < m.table.size {
+              idx = m.table[slot_at]
+              if idx < m.keys.size and m.keys[idx] == key {
+                return .some(idx)
+              }
+            }
+          }
+          left = shift_right(left, 8)
+          if left == 0 { break }
+        }
+      }
+      if zero_bytes(tags) != 0 { return .none }
+    }
+  }
+  .none
+}
+
+fn grow[K, V](m: mut Map[K, V]) <alloc>
+  requires Hash[K]
+{
+  two: u64 = 2
+  nine: u64 = 9
+  new_groups: Nat = if m.groups == 0 { 1 } else { wrapping_mul(m.groups, two) }
+  total: Nat = wrapping_mul(new_groups, nine)
+  mut table: List[u64] = []
+  loop j in 0..total {
+    push(mut table, 0)
+  }
+  loop i in 0..m.keys.size {
+    mixed = mix(Hash.hash(m.keys[i]))
+    place_entry(mut table, new_groups, mixed, i)
+  }
+  m.table = table
+  m.groups = new_groups
+}
+
+pub fn insert[K, V](m: mut Map[K, V], key: take K, value: take V) <alloc>
+  requires Eq[K]
+  requires Hash[K]
+  requires Discard[K]
+  requires Discard[V]
+{
+  mixed = mix(Hash.hash(key))
+  match find_slot(m, key, mixed) {
+    .some(idx) {
+      if idx < m.values.size {
+        m.values[idx] = value
+      }
+    }
+    .none {
+      six: u64 = 6
+      if m.groups == 0 or m.size >= wrapping_mul(m.groups, six) {
+        grow(mut m)
+      }
+      idx = m.keys.size
+      push(mut m.keys, take key)
+      push(mut m.values, take value)
+      m.size = m.keys.size
+      place_entry(mut m.table, m.groups, mixed, idx)
+    }
+  }
+}
+
+impl[K, V] Index[Map[K, V], K, Option[V]]
+  requires Eq[K]
+  requires Hash[K]
+  requires Copy[V]
+{
+  fn valid(c: Map[K, V], i: K) -> bool { true }
+  fn at(c: Map[K, V], i: K) -> Option[V] {
+    mixed = mix(Hash.hash(i))
+    match find_slot(c, i, mixed) {
+      .some(idx) {
+        if idx < c.values.size { .some(c.values[idx]) } else { .none }
+      }
+      .none { .none }
+    }
+  }
+}

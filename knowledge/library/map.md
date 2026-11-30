@@ -2,10 +2,10 @@
 type: specification
 title: Map
 description: Map, which finds a value by its key, kept in the order its entries were added, and the Hash trait a key needs.
-status: partial
+status: built
 built:
   - "`Hash`, which a whole number, `bool`, `()`, `str`, and every struct, enum, tuple, or list is given unless a part lacks it, which `without Hash for T` takes away, and which a type's own `impl` replaces"
-  - "not `Map`"
+  - "`Map` and `insert` in `std.map`, written in Smith: `[]` as the empty map where a map is expected, `insert(mut m, k, v)` growing in place, `m[k]` through `Index` with `valid` `true`, `m.size`, `m.keys`, and `m.values` as `pub` fields in insertion order, and a key type without `Eq` or `Hash` refused"
 ---
 
 # Map
@@ -13,10 +13,12 @@ built:
 A `Map[K, V]` holds values, each under a key, and finds a value by its key in a time that does not grow with the size of the map.
 
 ```
+use std.map (Map, insert)
+
 fn ages() -> Map[str, Byte] <alloc> {
   mut m: Map[str, Byte] = []
-  m = insert(m, "ada", 36)
-  m = insert(m, "alan", 41)
+  insert(mut m, "ada", 36)
+  insert(mut m, "alan", 41)
   m
 }
 
@@ -29,7 +31,7 @@ fn age_of(m: Map[str, Byte], name: str) -> Byte {
 ```
 
 - `[]` is the empty map where a map is expected.
-- `insert` gives a map with the value under the key, in place of any value the key had. A map is a value, as a [`List`](list.md) is: when the map it is given is a `mut` that is assigned the result, as in `m = insert(m, k, v)`, the map grows in place.
+- `insert(mut m, k, v)` puts the value under the key, in place of any value the key had. A map is a value, as a [`List`](list.md) is: it has no `Copy`, and `insert` changes the `mut` map it is given in place.
 - `m[key]` is `.some` of the value under the key, or `.none`. A map implements [`Index`](../language/indexing.md) with a `valid` that is `true`, since it answers for every key.
 - `m.size` is the number of entries.
 

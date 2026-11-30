@@ -1,0 +1,522 @@
+//! `Map[K, V]` of `std.map`: `[]`, `insert(mut m, k, v)`, `m[k]`, `m.size`,
+//! `m.keys`, and `m.values`, checked against a list-of-pairs model in the
+//! evaluator and in every executable the machine can run, plus O(1) key
+//! comparisons across 10, 1,000, and 100,000 keys.
+
+use smith::lower;
+use smith::scalar::{self, Constant, Datum, Instruction, Op, Program, Stream, System, Type};
+
+use crate::Test;
+use crate::generate::{self, Gen};
+use crate::targets::{fingerprinting, record, run, runnable, runs_as};
+
+pub const ONCE: &[Test] = &[
+    (
+        "ages_age_of_and_oldest_of_map_md_work",
+        ages_age_of_and_oldest_of_map_md_work,
+    ),
+    (
+        "a_map_matches_a_list_of_pairs_for_every_sequence_of_inserts",
+        a_map_matches_a_list_of_pairs_for_every_sequence_of_inserts,
+    ),
+    (
+        "a_map_is_a_value_and_refuses_bad_keys_and_field_writes",
+        a_map_is_a_value_and_refuses_bad_keys_and_field_writes,
+    ),
+];
+
+pub const MACHINE: &[Test] = &[
+    (
+        "every_executable_agrees_with_the_evaluator_on_maps",
+        every_executable_agrees_with_the_evaluator_on_maps,
+    ),
+    (
+        "lookup_key_comparisons_do_not_grow_with_map_size",
+        lookup_key_comparisons_do_not_grow_with_map_size,
+    ),
+];
+
+/// The `ages`, `age_of`, and `oldest` functions of `knowledge/library/map.md`.
+const MAP_MD_EXAMPLE: &str = r#"use std.console (console, print)
+use std.map (Map, insert)
+
+fn ages() -> Map[str, Byte] <alloc> {
+  mut m: Map[str, Byte] = []
+  insert(mut m, "ada", 36)
+  insert(mut m, "alan", 41)
+  m
+}
+
+fn age_of(m: Map[str, Byte], name: str) -> Byte {
+  match m[name] {
+    .some(age) { age }
+    .none { 0 }
+  }
+}
+
+fn oldest(m: Map[str, Byte]) -> Byte {
+  mut top: Byte = 0
+  loop i in 0..m.values.size {
+    if m.values[i] > top { top = m.values[i] }
+  }
+  top
+}
+
+fn main() <console, alloc> {
+  m = ages()
+  print("{age_of(m, "ada")} {age_of(m, "alan")} {age_of(m, "grace")} {oldest(m)} {m.size} {m.keys} {m.values}")
+}
+"#;
+
+const MAP_MD_SAID: &str = "36 41 0 41 2 [\"ada\", \"alan\"] [36, 41]\n";
+
+fn ages_age_of_and_oldest_of_map_md_work() {
+    let program = lower(MAP_MD_EXAMPLE.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let outcome = scalar::run(&scalar::passes(&program));
+    assert_eq!(outcome.status, 0);
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout), MAP_MD_SAID);
+}
+
+const KEY_POOL: &[&str] = &[
+    "ada", "alan", "grace", "edsger", "barbara", "donald", "leslie", "ken", "dennis", "niklaus",
+    "tony", "john", "marvin", "claude", "kurt", "alonzo",
+];
+
+#[derive(Debug)]
+struct InsertCase {
+    /// `(key_index, value)` pairs inserted into the `Map[str, Byte]`.
+    str_ops: Vec<(usize, u8)>,
+    /// Keys looked up in the `Map[str, Byte]`.
+    str_asked: Vec<usize>,
+    /// `(key, value)` pairs inserted into a `Map[u64, u64]` (triggers table growth).
+    int_ops: Vec<(u64, u64)>,
+    /// Keys looked up in the `Map[u64, u64]`.
+    int_asked: Vec<u64>,
+}
+
+fn gen_case(g: &mut Gen) -> InsertCase {
+    let str_len = g.below(18);
+    let str_ops = (0..str_len)
+        .map(|_| (g.below(KEY_POOL.len()), g.below(256) as u8))
+        .collect();
+    let str_asked = (0..4 + g.below(6))
+        .map(|_| g.below(KEY_POOL.len()))
+        .collect();
+    // Up to 16 inserts with distinct keys so `grow` runs (initial threshold is 6).
+    let int_len = g.below(16);
+    let int_ops = (0..int_len)
+        .map(|_| (g.below(14) as u64, g.below(1000) as u64))
+        .collect();
+    let int_asked = (0..4 + g.below(6)).map(|_| g.below(18) as u64).collect();
+    InsertCase {
+        str_ops,
+        str_asked,
+        int_ops,
+        int_asked,
+    }
+}
+
+/// Model of a `Map` as a list of `(K, V)` pairs in first-inserted order.
+fn model_apply<K: PartialEq + Copy, V: Copy>(ops: &[(K, V)]) -> Vec<(K, V)> {
+    let mut pairs: Vec<(K, V)> = Vec::new();
+    for &(k, v) in ops {
+        if let Some(entry) = pairs.iter_mut().find(|(ek, _)| *ek == k) {
+            entry.1 = v;
+        } else {
+            pairs.push((k, v));
+        }
+    }
+    pairs
+}
+
+fn case_program_and_expected(case: &InsertCase) -> (String, String) {
+    let mut src = String::from(
+        "use std.bits (u64)\nuse std.console (console, print)\nuse std.map (Map, insert)\n\n\
+         fn show_byte(o: Option[Byte]) -> str <alloc> {\n  match o {\n    .some(v) { \"{v}\" }\n    .none { \"-\" }\n  }\n}\n\n\
+         fn show_u64(o: Option[u64]) -> str <alloc> {\n  match o {\n    .some(v) { \"{v}\" }\n    .none { \"-\" }\n  }\n}\n\n\
+         fn main() <console, alloc> {\n  mut sm: Map[str, Byte] = []\n",
+    );
+    for &(k, v) in &case.str_ops {
+        src.push_str(&format!("  insert(mut sm, {:?}, {v})\n", KEY_POOL[k]));
+    }
+    src.push_str("  print(\"{sm.size} {sm.keys} {sm.values}\")\n");
+    for &k in &case.str_asked {
+        src.push_str(&format!("  print(show_byte(sm[{:?}]))\n", KEY_POOL[k]));
+    }
+    src.push_str("  mut im: Map[u64, u64] = []\n");
+    for &(k, v) in &case.int_ops {
+        src.push_str(&format!("  insert(mut im, {k}, {v})\n"));
+    }
+    src.push_str("  print(\"{im.size} {im.keys} {im.values}\")\n");
+    for &k in &case.int_asked {
+        src.push_str(&format!("  print(show_u64(im[{k}]))\n"));
+    }
+    src.push_str("}\n");
+
+    let str_model = model_apply(&case.str_ops);
+    let mut expected = String::new();
+    let str_keys: Vec<String> = str_model
+        .iter()
+        .map(|&(k, _)| format!("{:?}", KEY_POOL[k]))
+        .collect();
+    let str_vals: Vec<String> = str_model.iter().map(|&(_, v)| v.to_string()).collect();
+    expected.push_str(&format!(
+        "{} [{}] [{}]\n",
+        str_model.len(),
+        str_keys.join(", "),
+        str_vals.join(", ")
+    ));
+    for &k in &case.str_asked {
+        match str_model.iter().find(|&&(ek, _)| ek == k) {
+            Some(&(_, v)) => expected.push_str(&format!("{v}\n")),
+            None => expected.push_str("-\n"),
+        }
+    }
+
+    let int_model = model_apply(&case.int_ops);
+    let int_keys: Vec<String> = int_model.iter().map(|&(k, _)| k.to_string()).collect();
+    let int_vals: Vec<String> = int_model.iter().map(|&(_, v)| v.to_string()).collect();
+    expected.push_str(&format!(
+        "{} [{}] [{}]\n",
+        int_model.len(),
+        int_keys.join(", "),
+        int_vals.join(", ")
+    ));
+    for &k in &case.int_asked {
+        match int_model.iter().find(|&&(ek, _)| ek == k) {
+            Some(&(_, v)) => expected.push_str(&format!("{v}\n")),
+            None => expected.push_str("-\n"),
+        }
+    }
+
+    (src, expected)
+}
+
+fn a_map_matches_a_list_of_pairs_for_every_sequence_of_inserts() {
+    generate::check(0x4d41_5001, 6, gen_case, |c| {
+        let (src, expected) = case_program_and_expected(c);
+        let program = lower(src.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+        let outcome = scalar::run(&scalar::passes(&program));
+        assert_eq!(outcome.status, 0, "status {}\n{src}", outcome.status);
+        let got = String::from_utf8_lossy(&outcome.stdout);
+        assert_eq!(got, expected, "expected:\n{expected}\ngot:\n{got}\n{src}");
+    });
+}
+
+fn a_map_is_a_value_and_refuses_bad_keys_and_field_writes() {
+    // 1. Key without Eq is refused on insert and on indexing, naming Eq.
+    let no_eq_insert = "use std.map (Map, insert)\n\nstruct NoEq {\n  x: Byte\n}\nwithout Eq for NoEq\n\nfn main() <alloc> {\n  mut m: Map[NoEq, Byte] = []\n  insert(mut m, NoEq(x: 1), 2)\n}\n";
+    let errs = smith::check(no_eq_insert.as_bytes()).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.message.contains("Eq")),
+        "expected error naming Eq, got {errs:?}"
+    );
+
+    let no_eq_index = "use std.map (Map)\n\nstruct NoEq {\n  x: Byte\n}\nwithout Eq for NoEq\n\nfn f(m: Map[NoEq, Byte]) -> Option[Byte] {\n  m[NoEq(x: 1)]\n}\n\nfn main() {\n  _ = f([])\n}\n";
+    let errs = smith::check(no_eq_index.as_bytes()).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.message.contains("Eq")),
+        "expected error naming Eq, got {errs:?}"
+    );
+
+    // 2. Key without Hash is refused on insert and on indexing, naming Hash.
+    let no_hash_insert = "use std.map (Map, insert)\n\nstruct NoHash {\n  x: Byte\n}\nwithout Hash for NoHash\n\nfn main() <alloc> {\n  mut m: Map[NoHash, Byte] = []\n  insert(mut m, NoHash(x: 1), 2)\n}\n";
+    let errs = smith::check(no_hash_insert.as_bytes()).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.message.contains("Hash")),
+        "expected error naming Hash, got {errs:?}"
+    );
+
+    let no_hash_index = "use std.map (Map)\n\nstruct NoHash {\n  x: Byte\n}\nwithout Hash for NoHash\n\nfn f(m: Map[NoHash, Byte]) -> Option[Byte] {\n  m[NoHash(x: 1)]\n}\n\nfn main() {\n  _ = f([])\n}\n";
+    let errs = smith::check(no_hash_index.as_bytes()).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.message.contains("Hash")),
+        "expected error naming Hash, got {errs:?}"
+    );
+
+    // 3. A map is a value with no Copy: using it after moving it is refused.
+    let moved = "use std.console (console, print)\nuse std.map (Map, insert)\n\nfn main() <console, alloc> {\n  mut a: Map[str, Byte] = []\n  insert(mut a, \"ada\", 36)\n  mut b = a\n  insert(mut b, \"alan\", 41)\n  print(\"{a.size} {b.size}\")\n}\n";
+    assert!(
+        smith::check(moved.as_bytes()).is_err(),
+        "using a moved map should be refused"
+    );
+
+    // 4. insert on a lent (non-mut) map is refused.
+    let lent = "use std.map (Map, insert)\n\nfn add(m: Map[str, Byte]) <alloc> {\n  insert(mut m, \"ada\", 36)\n}\n\nfn main() <alloc> {\n  add([])\n}\n";
+    assert!(
+        smith::check(lent.as_bytes()).is_err(),
+        "insert on a lent map should be refused"
+    );
+
+    // 5. Assigning pub fields of Map from outside std.map is refused.
+    for bad in [
+        "use std.map (Map)\n\nfn main() {\n  mut m: Map[str, Byte] = []\n  m.size = 1\n}\n",
+        "use std.map (Map)\n\nfn main() {\n  mut m: Map[str, Byte] = []\n  m.keys = []\n}\n",
+        "use std.map (Map)\nuse std.list (push)\n\nfn main() <alloc> {\n  mut m: Map[str, Byte] = []\n  push(mut m.keys, \"ada\")\n}\n",
+    ] {
+        let errs = smith::check(bad.as_bytes()).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.message.contains("std.map")),
+            "expected error naming std.map, got {errs:?}"
+        );
+    }
+
+    // 6. Map held in a struct field and passed mut grows in place.
+    let in_struct = r#"use std.console (console, print)
+use std.map (Map, insert)
+
+struct Holder {
+  entries: Map[str, Byte]
+}
+
+fn put(h: mut Holder, k: str, v: Byte) <alloc> {
+  insert(mut h.entries, k, v)
+}
+
+fn main() <console, alloc> {
+  mut h = Holder(entries: [])
+  put(mut h, "ada", 36)
+  put(mut h, "alan", 41)
+  put(mut h, "ada", 37)
+  match h.entries["ada"] {
+    .some(v) { print("{h.entries.size} {v}") }
+    .none { print("missing") }
+  }
+}
+"#;
+    let program = lower(in_struct.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let outcome = scalar::run(&scalar::passes(&program));
+    assert_eq!(outcome.status, 0);
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout), "2 37\n");
+}
+
+fn every_executable_agrees_with_the_evaluator_on_maps() {
+    let example_outcome = scalar::Outcome {
+        stdout: MAP_MD_SAID.as_bytes().to_vec(),
+        status: 0,
+    };
+    for target in runnable() {
+        runs_as(MAP_MD_EXAMPLE.as_bytes(), target, &example_outcome);
+    }
+    generate::check(0x4d41_5002, 1, gen_case, |case| {
+        let (src, expected) = case_program_and_expected(case);
+        let case_outcome = scalar::Outcome {
+            stdout: expected.as_bytes().to_vec(),
+            status: 0,
+        };
+        for target in runnable() {
+            runs_as(src.as_bytes(), target, &case_outcome);
+        }
+    });
+}
+
+/// Instruments a lowered `scalar::Program` so that `at` (indexing `Map`) calls
+/// a cloned copy of `find_slot` that writes a single `.` byte to stdout on
+/// every call to `Key`'s `eq` function. Returns the modified program.
+fn instrument_lookup_comparisons(mut program: Program) -> Program {
+    // Find `at` (the `Index` impl function for `Map`), `find_slot`, and `eq`.
+    let at_id = program
+        .functions
+        .iter()
+        .position(|f| f.name.starts_with("std.map.at") || f.name == "at" || f.name.starts_with("at["))
+        .unwrap_or_else(|| {
+            let names: Vec<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
+            panic!("Index::at function not found in {names:?}");
+        });
+    let find_slot_id = program.functions[at_id]
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .find_map(|inst| match inst.op {
+            Op::Call { function, .. } => {
+                let name = &program.functions[function].name;
+                if name.contains("find_slot") {
+                    Some(function)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
+        .expect("find_slot called by Index::at");
+
+    let mut counted = program.functions[find_slot_id].clone();
+    counted.name = format!("{}_counted", counted.name);
+
+    // Add a 1-byte static "." to program data so we can emit 1 byte per key comparison.
+    let dot_index = program.data.len();
+    program.data.push(Datum::from(vec![b'.']));
+
+    // Find the `eq` call inside `counted` and insert a 1-byte write right before it.
+    let mut instrumented_calls = 0usize;
+    for block in &mut counted.blocks {
+        let mut new_insts = Vec::with_capacity(block.instructions.len());
+        for inst in block.instructions.drain(..) {
+            let is_eq_call = matches!(
+                inst.op,
+                Op::Call { function, .. }
+                    if program.functions[function].name == "eq"
+                        || program.functions[function].name.ends_with(".eq")
+                        || program.functions[function].name.contains("eq")
+            );
+            if is_eq_call {
+                instrumented_calls += 1;
+                let ptr = scalar::Value(counted.types.len());
+                counted.types.push(Type::Address);
+                new_insts.push(Instruction {
+                    results: vec![ptr],
+                    op: Op::Constant(Constant::Data(dot_index)),
+                    at: inst.at,
+                });
+
+                let one = scalar::Value(counted.types.len());
+                counted.types.push(Type::Int(scalar::Bits::B64));
+                new_insts.push(Instruction {
+                    results: vec![one],
+                    op: Op::Constant(Constant::Int(1)),
+                    at: inst.at,
+                });
+
+                new_insts.push(Instruction {
+                    results: Vec::new(),
+                    op: Op::System {
+                        call: System::Write(Stream::Stdout),
+                        args: vec![ptr, one],
+                    },
+                    at: inst.at,
+                });
+            }
+            new_insts.push(inst);
+        }
+        block.instructions = new_insts;
+    }
+    assert!(
+        instrumented_calls > 0,
+        "expected find_slot to call eq for Key"
+    );
+
+    let counted_id = program.functions.len();
+    program.functions.push(counted);
+
+    // Point `at`'s call of `find_slot` to `counted_id`.
+    for block in &mut program.functions[at_id].blocks {
+        for inst in &mut block.instructions {
+            if let Op::Call { function, .. } = &mut inst.op
+                && *function == find_slot_id
+            {
+                *function = counted_id;
+            }
+        }
+    }
+    program
+}
+
+/// For maps of 10, 1,000, and 100,000 keys drawn from a generator, the mean
+/// number of key comparisons in a lookup stays below 2.0.
+fn lookup_key_comparisons_do_not_grow_with_map_size() {
+    generate::check(
+        0x4d41_5003,
+        1,
+        |g| 1 + (g.below(1_000_000) as u64),
+        |&seed| {
+
+    // Use a two-field struct key so `Eq` is a real function call in the
+    // lowered scalar form (before inlining), letting us count every single
+    // key comparison performed during lookups.
+    let src = format!(
+        r#"use std.bits (u64, bit_xor)
+use std.console (console, print)
+use std.int (wrapping_add, wrapping_mul)
+use std.map (Map, insert)
+
+struct Key {{
+  a: u64
+  b: u64
+}}
+
+fn next_rng(s: u64) -> u64 {{
+  wrapping_add(wrapping_mul(s, 6364136223846793005), 1442695040888963407)
+}}
+
+fn key_at(seed: u64, i: u64) -> Key {{
+  x = next_rng(bit_xor(seed, i))
+  y = next_rng(x)
+  Key(a: x, b: y)
+}}
+
+fn measure(n: u64, seed: u64) <console, alloc>
+  requires n > 0
+{{
+  mut m: Map[Key, u64] = []
+  loop i in 0..n {{
+    insert(mut m, key_at(seed, i), i)
+  }}
+  print("START")
+  mut hits: u64 = 0
+  mut misses: u64 = 0
+  // 100 lookups of present keys spread across the map, and 100 absent keys.
+  step_prime: u64 = 7919
+  loop j in 0..100 {{
+    j_u64: u64 = j
+    idx: u64 = wrapping_mul(j_u64, step_prime) % n
+    match m[key_at(seed, idx)] {{
+      .some(v) {{ if v == idx {{ hits = wrapping_add(hits, 1) }} }}
+      .none {{ }}
+    }}
+    match m[key_at(seed, wrapping_add(n, j_u64))] {{
+      .some(_) {{ }}
+      .none {{ misses = wrapping_add(misses, 1) }}
+    }}
+  }}
+  print("\nEND {{m.size}} {{hits}} {{misses}}")
+}}
+
+fn main() <console, alloc> {{
+  measure(10, {seed})
+  measure(1000, {seed})
+  measure(100000, {seed})
+}}
+"#
+    );
+
+    let program = lower(src.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let instrumented = scalar::passes(&instrument_lookup_comparisons(program));
+    let target = runnable()
+        .into_iter()
+        .next()
+        .expect("at least one runnable target");
+    let bytes = target.emit(&instrumented);
+    record(target, &[&bytes]);
+    if fingerprinting() {
+        return;
+    }
+    let outcome = run(&bytes);
+    assert_eq!(outcome.status, 0);
+
+    let stdout = String::from_utf8_lossy(&outcome.stdout);
+    let expected_sizes = [10u64, 1000, 100000];
+    let mut lines = stdout.lines();
+    for expected_n in expected_sizes {
+        let start = lines.next().expect("START line");
+        assert_eq!(start, "START", "unexpected stdout:\n{stdout}");
+        let dots = lines.next().expect("dots line");
+        assert!(
+            dots.bytes().all(|b| b == b'.'),
+            "expected only comparison dots, got {dots:?}"
+        );
+        let end = lines.next().expect("END line");
+        assert_eq!(
+            end,
+            format!("END {expected_n} 100 100"),
+            "unexpected END line for n={expected_n}"
+        );
+        let comparisons = dots.len();
+        let mean = comparisons as f64 / 200.0;
+        assert!(
+            mean < 2.0,
+            "mean key comparisons for n={expected_n} was {mean:.3} ({comparisons} / 200), expected < 2.0"
+        );
+    }
+        },
+    );
+}

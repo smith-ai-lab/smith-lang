@@ -441,6 +441,9 @@ impl<'a> Checker<'a> {
                 }
                 slice.clone()
             }
+            Want::Ty(Ty::Struct(s, args)) if items.is_empty() && defs.map == Some(*s) => {
+                Ty::Struct(*s, args.clone())
+            }
             Want::Ty(Ty::Unknown) => {
                 for item in items {
                     self.expr(body, item, &Want::Ty(Ty::Unknown));
