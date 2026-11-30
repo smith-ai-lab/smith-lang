@@ -1354,7 +1354,7 @@ impl<'a> Defs<'a> {
     /// parameters of `scope`. Mistakes go in `errors`.
     fn resolve(&self, t: &Type, scope: &Scope, errors: &mut Vec<Error>) -> Ty {
         let name = t.name.as_str();
-        if t.unbuilt() || self.refused_qualified.contains(&t.pos) {
+        if t.unbuilt() || (name.contains('@') && self.refused_qualified.contains(&t.pos)) {
             return Ty::Unknown;
         }
         // A statement is a type a proof is a value of, and a proof is erased.
@@ -11350,7 +11350,7 @@ impl<'a> Checker<'a> {
                     return quietly(self, binds, assigned, &inner_list);
                 }
                 let expected = if let Some((q_name, q_pos)) = qualifier.as_deref() {
-                    if defs.refused_qualified.contains(q_pos) {
+                    if q_name.contains('@') && defs.refused_qualified.contains(q_pos) {
                         return quietly(self, binds, assigned, &inner_list);
                     }
                     if !q_name.contains('@')
