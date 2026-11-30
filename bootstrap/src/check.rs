@@ -174,6 +174,7 @@ const RANDOM_DRAWS: &[&str] = &["split", "bits", "random_offset", "random_float_
 const LEANED_ON: &[(&str, &str)] = &[
     ("std.deserialize", "ReadError"),
     ("std.deserialize", "Problem"),
+    ("std.map", "Map"),
     ("std.task", "Frame"),
     ("std.task", "Task"),
     ("std.task", "Poll"),
