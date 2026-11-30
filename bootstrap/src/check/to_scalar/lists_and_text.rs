@@ -507,6 +507,10 @@ impl<'a> Lowering<'a> {
             }
             return (ty, values);
         }
+        if matches!(ty, Ty::Struct(s, _) if self.typed.defs.map == Some(s)) {
+            let values = self.zeros(out, &ty);
+            return (ty, values);
+        }
         let scalars = self.element(&ty);
         let (places, stride) = form::element(&scalars);
         if matches!(ty, Ty::Slice(_)) {

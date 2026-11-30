@@ -148,7 +148,7 @@ const TEXT: &str = "str";
 
 /// The types the language and its library define that the compiler does
 /// not build yet.
-const TYPES_NOT_BUILT: &[&str] = &["usize", "f16", "bf16", "Pos", "Ptr", "Map"];
+const TYPES_NOT_BUILT: &[&str] = &["usize", "f16", "bf16", "Pos", "Ptr"];
 
 /// The names of sizes, which `std.bits` holds, and which the compiler knows
 /// as the whole number types of that many bits.
@@ -1087,6 +1087,9 @@ struct Defs<'a> {
     /// has that module.
     random: Option<usize>,
     key: Option<usize>,
+    /// The standard library's `Map`, which `std.map` defines, by its place in
+    /// the file's structs, when the program has that module.
+    map: Option<usize>,
     /// The `ReadError` and the `Problem` of `std.deserialize`, by their places
     /// in the file's structs and enums, when the program has that module.
     read_error: Option<usize>,
@@ -3172,6 +3175,7 @@ fn check_file(
         from_request: library_item(&file, &items, "std.http", Kind::Trait, "FromRequest"),
         random: library_item(&file, &items, "std.random", Kind::Trait, "Random"),
         key: library_item(&file, &items, "std.random", Kind::Struct, "Key"),
+        map: library_item(&file, &items, "std.map", Kind::Struct, "Map"),
         read_error: library_item(&file, &items, "std.deserialize", Kind::Struct, "ReadError"),
         problem: library_item(&file, &items, "std.deserialize", Kind::Enum, "Problem"),
         frame: library_item(&file, &items, "std.task", Kind::Struct, "Frame"),
@@ -3814,6 +3818,10 @@ fn reach(
                     // A `loop` over a value runs the `each` of its `Iterate`.
                     if matches!(e, Expr::Loop(l) if l.over.is_some()) {
                         built("Iterate", found);
+                    }
+                    // Indexing a value runs the `at` of its `Index`.
+                    if matches!(e, Expr::Index { .. }) {
+                        built("Index", found);
                     }
                     if let Expr::Match(m) = e {
                         for arm in &m.arms {
@@ -6309,6 +6317,7 @@ fn names_in_expressions(values: Vec<&Expr>, out: &mut dyn FnMut(&str, Pos, Ask))
                 None => out(&call.callee, call.name_pos, Ask::Any),
             },
             Expr::Loop(l) if l.over.is_some() => out("Iterate", Pos::START, Ask::Any),
+            Expr::Index { .. } => out("Index", Pos::START, Ask::Any),
             Expr::Match(m) => {
                 for arm in &m.arms {
                     pattern_types_in(&arm.pattern, &mut |name, pos| out(name, pos, Ask::Type));
