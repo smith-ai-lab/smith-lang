@@ -9656,7 +9656,7 @@ impl<'a> Checker<'a> {
                     value,
                 } => {
                     let mut needed = self.place(body, name, *pos, fields);
-                    // An element of an array is the place, and its index is proven
+                    // An element of an array or a list is the place, and its index is proven
                     // as when it is read.
                     if let (Some(at), Some(held)) = (at, &needed) {
                         needed = match held {
@@ -9669,7 +9669,7 @@ impl<'a> Checker<'a> {
                                 self.errors.push(Error::new(
                                     *pos,
                                     format!(
-                                        "an element is assigned in an array, and this is {given}"
+                                        "an element is assigned in an array or a list, and this is {given}"
                                     ),
                                 ));
                                 None
