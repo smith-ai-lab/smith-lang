@@ -3975,10 +3975,14 @@ impl<'a> Library<'a> {
         }
     }
 
-    /// `in_project`, with `std.net` as `smith --watch` builds it, which keeps the
-    /// socket a run listens on, as `watched_net` says.
+    /// `in_project`, with `std.net` and `std.http` as `smith --watch` builds
+    /// them, which keeps the socket a run listens on, answers the first request
+    /// of every accepted connection whole, and closes kept connections when told
+    /// to stop, as `watched_net` and `watched_http` say.
     pub fn in_project_watched(files: &'a dyn crate::Source, entry: Option<&'a str>) -> Library<'a> {
-        Library::in_project(files, entry).with_module("net", watched_net())
+        Library::in_project(files, entry)
+            .with_module("net", watched_net())
+            .with_module("http", watched_http())
     }
 
     /// `in_project`, with `std.random` as `smith test` builds it, which
@@ -4014,22 +4018,35 @@ impl<'a> Library<'a> {
 /// `std.net` as `smith --watch` builds it into the programs it runs, and into no
 /// other. The handler of `net` there asks `smith --watch` for the socket it
 /// listens on, and gives `.closed` from `accept` when `smith --watch` closes the
-/// control socket, and from every `read` of a connection once it is closed, which
-/// a read that waits is woken for. It is the module with lines added to the
-/// functions that listen, accept, and read, and the functions of
-/// `net_watched.smith` after it, so that the module every other program is built
-/// with is not changed by it.
+/// control socket, and from every `read` of a kept or outgoing connection once
+/// it is closed, which a read that waits is woken for. A freshly accepted
+/// connection starts with `kept: false` so its first request is read and
+/// answered whole even when the control socket closes right after `accept`. It
+/// is the module with lines added to `Connection` and the functions that listen,
+/// accept, connect, and read, and the functions of `net_watched.smith` after it,
+/// so that the module every other program is built with is not changed by it.
 fn watched_net() -> &'static str {
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TEXT.get_or_init(|| {
         let mut text = library_text("net").to_string();
         let stop = "if told_to_stop() { return .err(.closed(address_text(l.host, l.port))) }";
-        // A read once the run is told to stop gives `.closed`, before it looks
-        // for bytes, and so does a read that waited when the telling came.
+        // A read of a kept or outgoing connection once the run is told to stop
+        // gives `.closed`, before it looks for bytes, and so does a read that
+        // waited when the telling came. A freshly accepted connection (`kept:
+        // false`) finishes reading its first request before `std.http` marks it
+        // kept.
         let read_closed = "return .err(.closed(address_text(c.host, c.port)))";
-        let read_stop = format!("if told_to_stop() {{ {read_closed} }}");
+        let read_stop = format!("if c.kept and told_to_stop() {{ {read_closed} }}");
         // What each place is, and what it is made.
         let additions = [
+            (
+                "pub struct Connection {\n  handle: Descriptor\n  opened: bool\n  pub host: str\n  pub port: 0..65536\n}\n".to_string(),
+                "pub struct Connection {\n  handle: Descriptor\n  opened: bool\n  kept: bool\n  pub host: str\n  pub port: 0..65536\n}\n".to_string(),
+            ),
+            (
+                "  Connection(handle: handle, opened: false, host: \"\", port: 0)\n".to_string(),
+                "  Connection(handle: handle, opened: false, kept: true, host: \"\", port: 0)\n".to_string(),
+            ),
             (
                 "fn system_listen_on(host: str, wanted: Port) -> Result[Listener, NetError] <alloc> {\n  port = number_of(wanted)\n".to_string(),
                 "fn system_listen_on(host: str, wanted: Port) -> Result[Listener, NetError] <alloc> {\n  port = number_of(wanted)\n  if watched() { return watched_listen_on(host, port) }\n".to_string(),
@@ -4039,8 +4056,20 @@ fn watched_net() -> &'static str {
                 format!("      if not on_windows() {{ wait_to_read(l.handle) }}\n      {stop}\n"),
             ),
             (
+                "      if got >= 0 { return .ok(Connection(handle: got, opened: true, host: l.host, port: l.port)) }\n".to_string(),
+                "      if got >= 0 { return .ok(Connection(handle: got, opened: true, kept: false, host: l.host, port: l.port)) }\n".to_string(),
+            ),
+            (
                 "  loop attempt in 0..64 {\n    fd = __system(3, l.handle, 0, 0, 0, 0, 0)\n".to_string(),
                 format!("  loop attempt in 0..64 {{\n    {stop}\n    fd = __system(3, l.handle, 0, 0, 0, 0, 0)\n"),
+            ),
+            (
+                "    if fd >= 0 { return .ok(Connection(handle: fd, opened: true, host: l.host, port: l.port)) }\n".to_string(),
+                "    if fd >= 0 { return .ok(Connection(handle: fd, opened: true, kept: false, host: l.host, port: l.port)) }\n".to_string(),
+            ),
+            (
+                "  .ok(Connection(handle: fd, opened: true, host: host, port: port))\n".to_string(),
+                "  .ok(Connection(handle: fd, opened: true, kept: true, host: host, port: port))\n".to_string(),
             ),
             (
                 "fn system_read(c: Connection, most: 1..18446744073709551616) -> Result[Got, NetError] <alloc, task> {\n  if not c.opened { return .err(not_opened(address_text(c.host, c.port), \"read\", c.handle)) }\n".to_string(),
@@ -4048,7 +4077,7 @@ fn watched_net() -> &'static str {
             ),
             (
                 "      if got == would_block() {\n        wait_to_read(c.handle)\n".to_string(),
-                format!("      if got == would_block() {{\n        if not wait_to_read_or_stop(c.handle) {{ {read_closed} }}\n"),
+                format!("      if got == would_block() {{\n        if c.kept {{ if not wait_to_read_or_stop(c.handle) {{ {read_closed} }} }} else {{ wait_to_read(c.handle) }}\n"),
             ),
         ];
         for (at, made) in additions {
@@ -4061,6 +4090,45 @@ fn watched_net() -> &'static str {
         }
         text.push('\n');
         text.push_str(include_str!("net_watched.smith"));
+        text
+    })
+}
+
+/// `std.http` as `smith --watch` builds it into the programs it runs, and into
+/// no other. After answering the first request on an accepted connection, it
+/// marks the connection kept via `kept_connection` so that subsequent reads on
+/// the kept connection give `.closed` once `smith --watch` tells the run to
+/// stop.
+fn watched_http() -> &'static str {
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| {
+        let mut text = library_text("http").to_string();
+        let additions = [
+            (
+                "use std.net (Connection, Listener, NetError, accept, close, listen_on, net, read, stop, write)\n",
+                "use std.net (Connection, Listener, NetError, accept, close, kept_connection, listen_on, net, read, stop, write)\n",
+            ),
+            (
+                "fn serve_connection[T](c: Connection, body: fn() -> T <http>) <net, alloc, diverge>\n  requires Discard[T]\n{\n  loop {\n    if not serve_round(c, body) { break }\n  }\n}\n",
+                "fn serve_connection[T](c: take Connection, body: fn() -> T <http>) <net, alloc, diverge>\n  requires Discard[T]\n{\n  if not serve_round(c, body) {\n    close(take c)\n    return\n  }\n  kept = kept_connection(take c)\n  loop {\n    if not serve_round(kept, body) { break }\n  }\n  close(take kept)\n}\n",
+            ),
+            (
+                "        _ = spawn {\n          serve_connection(c, body)\n          close(take c)\n        }\n",
+                "        _ = spawn {\n          serve_connection(take c, body)\n        }\n",
+            ),
+            (
+                "      .ok(c) {\n        serve_connection(c, body)\n        close(take c)\n      }\n",
+                "      .ok(c) {\n        serve_connection(take c, body)\n      }\n",
+            ),
+        ];
+        for (at, made) in additions {
+            assert_eq!(
+                text.matches(at).count(),
+                1,
+                "std.http has changed under smith --watch: {at}"
+            );
+            text = text.replace(at, made);
+        }
         text
     })
 }

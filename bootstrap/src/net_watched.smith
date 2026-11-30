@@ -1,11 +1,13 @@
 // What the library of a program that `smith --watch` builds adds to `std.net`:
 // the handler asks `smith --watch` for the socket it listens on, and `accept`
 // gives `.closed` when `smith --watch` has closed its end of the control socket,
-// and so does every `read` of a connection from then on, even one that has
-// bytes waiting, and one that waits for bytes when it comes.
+// and so does every `read` of a kept or outgoing connection from then on, even
+// one that has bytes waiting, and one that waits for bytes when it comes. A
+// freshly accepted connection finishes its first request before `std.http`
+// marks it kept with `kept_connection`.
 // `watched_net` of `bootstrap/src/check.rs` puts these after the rest of the
-// module, and the lines it says into `system_listen_on`, `system_accept`, and
-// `system_read`.
+// module, and the lines it says into `Connection`, `system_listen_on`,
+// `system_accept`, `connect_place`, and `system_read`.
 
 // The descriptor on which `smith --watch` talks to the run it started. Only a
 // program that `smith --watch` builds has this code, so no other program looks at
@@ -157,4 +159,16 @@ fn wait_to_read_or_stop(fd: Descriptor) -> bool <alloc, task> {
     wait_to_read(fd)
   }
   not told_to_stop()
+}
+
+// Marks an accepted connection as kept after its first request has been
+// answered, so that reads on it give `.closed` once `smith --watch` tells the
+// run to stop.
+pub fn kept_connection(c: take Connection) -> Connection {
+  h = c.handle
+  opened = c.opened
+  host = c.host
+  port = c.port
+  __consume(take c)
+  Connection(handle: h, opened: opened, kept: true, host: host, port: port)
 }

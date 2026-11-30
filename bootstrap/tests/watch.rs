@@ -33,6 +33,10 @@ pub const MACHINE: &[Test] = &[
         a_request_waiting_on_a_kept_connection_when_the_run_is_stopped_is_not_answered_by_it,
     ),
     (
+        "an_accepted_connection_still_reading_its_first_request_is_answered_whole_when_stopped",
+        an_accepted_connection_still_reading_its_first_request_is_answered_whole_when_stopped,
+    ),
+    (
         "requests_sent_across_changes_are_answered_whole_by_the_old_program_or_the_new",
         requests_sent_across_changes_are_answered_whole_by_the_old_program_or_the_new,
     ),
@@ -336,6 +340,55 @@ fn a_request_waiting_on_a_kept_connection_when_the_run_is_stopped_is_not_answere
     if let Ok(said) = answer_on(&mut kept) {
         assert_eq!(said.body, "after", "the waiting request was answered by the run before the save");
     }
+    wait_for("the second run to begin", || watch.said() == "started\nstarted\n");
+    assert_eq!(ask(port).unwrap().body, "after");
+    assert!(!watch.errors().contains("killed"), "the run before the save was killed: {}", watch.errors());
+}
+
+/// A client opens a new connection and the run accepts it before the run is
+/// told to stop, while the first request is still arriving. Because the
+/// connection has not yet answered a request, it is not a kept connection: the
+/// old run finishes reading and answering that first request whole, closes it,
+/// and ends without being killed.
+fn an_accepted_connection_still_reading_its_first_request_is_answered_whole_when_stopped() {
+    if !runs_here() {
+        return;
+    }
+    let gate = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    gate.set_nonblocking(true).unwrap();
+    let gate_port = gate.local_addr().unwrap().port();
+    let (dir, port) = served("watch_first_request", "unused");
+    std::fs::write(dir.join("main.smith"), held(gate_port)).unwrap();
+    let watch = Watch::start(&dir, &["--watch", "serve", "--port", &port.to_string()], false);
+    let mut held_client: Option<TcpStream> = None;
+    wait_for("the run to listen", || {
+        held_client = TcpStream::connect(("127.0.0.1", port)).ok();
+        held_client.is_some()
+    });
+    let mut held_client = held_client.unwrap();
+    held_client.set_read_timeout(Some(PATIENCE)).unwrap();
+    send_kept(&mut held_client, "/held").unwrap();
+    let mut gate_connection: Option<TcpStream> = None;
+    wait_for("the route to be asked", || {
+        gate_connection = gate.accept().ok().map(|(stream, _)| stream);
+        gate_connection.is_some()
+    });
+    let _gate_connection = gate_connection.unwrap();
+    // Open a new connection and send only part of its first request, then send
+    // a complete request on a later connection so we know the old run has
+    // already accepted `fresh` and is reading its first request.
+    let mut fresh = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    fresh.set_read_timeout(Some(PATIENCE)).unwrap();
+    fresh.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+    assert_eq!(ask(port).unwrap().body, "before");
+    // Trigger a rebuild and wait until `/held` answers, which only happens once
+    // `smith --watch` has closed the control socket of the old run.
+    std::fs::write(dir.join("main.smith"), page("after")).unwrap();
+    assert_eq!(answer_on(&mut held_client).unwrap().body, "held");
+    // Finish the first request on `fresh`: the old run must still answer it
+    // whole instead of resetting or closing the connection.
+    fresh.write_all(b"host: localhost\r\nconnection: close\r\n\r\n").unwrap();
+    assert_eq!(answer_on(&mut fresh).unwrap().body, "before");
     wait_for("the second run to begin", || watch.said() == "started\nstarted\n");
     assert_eq!(ask(port).unwrap().body, "after");
     assert!(!watch.errors().contains("killed"), "the run before the save was killed: {}", watch.errors());
