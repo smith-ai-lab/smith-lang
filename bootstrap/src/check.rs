@@ -11052,6 +11052,9 @@ impl<'a> Checker<'a> {
         };
         match pattern {
             Pattern::Bind { name, pos, var } => {
+                if name == "_" && var.is_none() {
+                    return Some(Pat::Any);
+                }
                 let defined = body.names.iter().position(|(n, _)| n == name);
                 let in_pattern = binds.iter().any(|(n, ..)| n == name);
                 let is_var = body.vars.contains(name);

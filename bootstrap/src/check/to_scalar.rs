@@ -1338,10 +1338,13 @@ impl<'a> Lowering<'a> {
     /// and any other as a new name.
     fn bind(&self, out: &mut Out<'a>, pattern: &Pattern, ty: &Ty, values: Vec<form::Value>) {
         match pattern {
-            Pattern::Bind { name, .. } => match out.find(name) {
-                Some(at) => out.assign(at, values),
-                None => out.define(name, ty.clone(), values),
-            },
+            Pattern::Bind { name, pos, .. } => {
+                let key = super::ownership::discard_slot(name, *pos);
+                match out.find(&key) {
+                    Some(at) => out.assign(at, values),
+                    None => out.define(&key, ty.clone(), values),
+                }
+            }
             Pattern::Tuple { items, .. } => {
                 let Ty::Tuple(of) = ty else {
                     unreachable!("checked")
@@ -2039,12 +2042,15 @@ impl<'a> Lowering<'a> {
                 },
             );
             result = match stmt {
-                Stmt::Define { name, value, .. } => {
+                Stmt::Define {
+                    name, pos, value, ..
+                } => {
                     // A name stands for the values it is bound to, so a
                     // binding needs no instruction of its own. A block runs
                     // its statements once each, in order, so an assignment
                     // makes the name stand for the new values from then
                     // on, and a name bound to the old ones keeps them.
+                    let key = super::ownership::discard_slot(name, *pos);
                     self.defining_frame =
                         matches!(value, Expr::Call(c) if crate::check::frames::is_frame_call(c));
                     let written = value;
@@ -2056,7 +2062,7 @@ impl<'a> Lowering<'a> {
                         _ => ty,
                     };
                     self.defining_frame = false;
-                    self.keep_in_region(out, name, &value);
+                    self.keep_in_region(out, &key, &value);
                     // A `mut` that is bound again drops the value it held.
                     self.drop_at(out, Site::Replace(addr(stmt)));
                     let made = self.made_frame.take();
@@ -2069,16 +2075,16 @@ impl<'a> Lowering<'a> {
                         })),
                         _ => None,
                     };
-                    match out.find(name) {
+                    match out.find(&key) {
                         Some(at) => out.assign(at, value),
-                        None => out.define(name, ty, value),
+                        None => out.define(&key, ty, value),
                     }
                     if func.is_some() {
-                        let at = out.find(name).expect("defined");
+                        let at = out.find(&key).expect("defined");
                         out.names_mut()[at].func = func;
                     }
                     if let Some(k) = made {
-                        out.roots.push((name.clone(), k));
+                        out.roots.push((key.into_owned(), k));
                     }
                     Vec::new()
                 }
@@ -3278,8 +3284,10 @@ impl<'a> Lowering<'a> {
         let rows: Vec<Row> = (rows.into_iter())
             .map(|mut row| {
                 for (pattern, (ty, value)) in row.patterns.iter_mut().zip(columns) {
-                    if let Some(Pattern::Bind { name, .. }) = pattern {
-                        row.binds.push((name.clone(), ty.clone(), value.clone()));
+                    if let Some(Pattern::Bind { name, pos, .. }) = pattern {
+                        let key = super::ownership::discard_slot(name, *pos);
+                        row.binds
+                            .push((key.into_owned(), ty.clone(), value.clone()));
                         *pattern = None;
                     }
                 }
