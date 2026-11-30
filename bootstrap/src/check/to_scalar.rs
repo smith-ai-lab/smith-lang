@@ -1338,8 +1338,8 @@ impl<'a> Lowering<'a> {
     /// and any other as a new name.
     fn bind(&self, out: &mut Out<'a>, pattern: &Pattern, ty: &Ty, values: Vec<form::Value>) {
         match pattern {
-            Pattern::Bind { name, pos, .. } => {
-                let key = super::ownership::discard_slot(name, *pos);
+            Pattern::Bind { name, pos, var } => {
+                let key = super::ownership::discard_slot(name, *pos, var.is_some());
                 match out.find(&key) {
                     Some(at) => out.assign(at, values),
                     None => out.define(&key, ty.clone(), values),
@@ -2043,14 +2043,18 @@ impl<'a> Lowering<'a> {
             );
             result = match stmt {
                 Stmt::Define {
-                    name, pos, value, ..
+                    name,
+                    pos,
+                    var,
+                    value,
+                    ..
                 } => {
                     // A name stands for the values it is bound to, so a
                     // binding needs no instruction of its own. A block runs
                     // its statements once each, in order, so an assignment
                     // makes the name stand for the new values from then
                     // on, and a name bound to the old ones keeps them.
-                    let key = super::ownership::discard_slot(name, *pos);
+                    let key = super::ownership::discard_slot(name, *pos, *var);
                     self.defining_frame =
                         matches!(value, Expr::Call(c) if crate::check::frames::is_frame_call(c));
                     let written = value;
@@ -3284,8 +3288,8 @@ impl<'a> Lowering<'a> {
         let rows: Vec<Row> = (rows.into_iter())
             .map(|mut row| {
                 for (pattern, (ty, value)) in row.patterns.iter_mut().zip(columns) {
-                    if let Some(Pattern::Bind { name, pos, .. }) = pattern {
-                        let key = super::ownership::discard_slot(name, *pos);
+                    if let Some(Pattern::Bind { name, pos, var }) = pattern {
+                        let key = super::ownership::discard_slot(name, *pos, var.is_some());
                         row.binds
                             .push((key.into_owned(), ty.clone(), value.clone()));
                         *pattern = None;
