@@ -5,9 +5,9 @@ description: Take roadmap issues from open to merged by starting a worker agent 
 
 # Lead an issue
 
-The lead does not write the code. It starts a worker on an issue, stays out of the way until a pull request is ready, reviews it, and merges it. The lead runs on a more capable model than any worker, so that its review is the stronger read.
+The lead does not write the code. It starts a worker on an issue, stays out of the way until a pull request is ready, delegates review to a separate reviewer subagent in a clean worktree, and merges the pull request once review and checks pass.
 
-The owner and the lead decide the design of Smith together, in conversation, and both agree before anything is written into `knowledge/`. An issue that only builds what `knowledge/` already decides needs no further agreement: the lead writes it and starts a worker, so that building goes on while the design is discussed. Any other issue is agreed first. Everything else is the lead's to do: writing the issues they agreed, starting workers, reviewing pull requests, and merging them. The owner does not do those, and is not asked to.
+The owner and the lead decide the design of Smith together, in conversation, and both agree before anything is written into `knowledge/`. An issue that only builds what `knowledge/` already decides needs no further agreement: the lead writes it and starts a worker, so that building goes on while the design is discussed. Any other issue is agreed first. Everything else is the lead's to do: writing the issues they agreed, starting workers and reviewers, and merging pull requests. The owner does not do those, and is not asked to.
 
 ## Starting as a new lead
 
@@ -18,64 +18,72 @@ A lead's session ends and another begins, so nothing the work depends on lives o
 - The issue titled "Open design questions" lists what the owner and the lead have not yet agreed, with the lead's recommendation where it has one. Keep it current: add a question when one appears, and remove it when its answer is in `knowledge/`.
 - The skills in `.agents/skills/` say how the work is done.
 
-Then find the work the last lead left in flight, since a worker reports to the session that started it and that session is gone.
+Then find any work left in flight.
 
-- List the open pull requests and the cloud sessions on this repository that are still working.
-- Tell each worker that is still working to send its message to your session, with your session's id.
-- A pull request whose worker has stopped is yours to review, as in step 5.
+- Check open pull requests, active subagents (`manage_subagents` with `list`), and existing worktrees (`git worktree list`).
+- A pull request with no active worker is yours to review, as in step 5.
+- Remove stale worktrees left over from merged or closed pull requests (`git worktree remove`).
 
 ## Steps
 
 1. Take the first open sub-issue of the roadmap whose "After" issues are all closed. Read it, and see whether it is labelled `trivial`.
 
-2. Start one worker for it: a cloud agent on this repository, on the model [the table below](#models) gives for its size, at the default effort. Give it this brief and nothing more, with your own session's id in it.
+2. Keep the main checkout clean on `main`, fetch `origin/main`, and create an isolated git worktree for the issue (for example `/home/antigravity/worktrees/issue-<n>`) from `origin/main`. Symlink `bootstrap/tests/support/node_modules` from the main checkout into the worktree if present, and keep each worktree's own `target/` (never share `CARGO_TARGET_DIR` across concurrent worktrees).
+
+   Start one `self` worker subagent for it via `invoke_subagent` (`TypeName: "self"`, `Model: "inherit"`, `Workspace: "inherit"`), on the model [the table below](#models) gives. Give it this brief and nothing more.
 
    ```
-   Do issue #<n> in <owner>/<repo>. Follow the ship-change skill.
-   Stop when the pull request exists and every check passes, or when
-   you are blocked and have asked in a comment on the issue. When you
-   stop, send a message to session <lead session id> that says which,
-   with the pull request's number.
+   Do issue #<n> in <owner>/<repo>. Work strictly inside the git worktree at
+   /home/antigravity/worktrees/issue-<n>; do not modify the main checkout.
+   Follow the ship-change skill.
+   Your lane: <files>. Other workers are in: <files or none>.
+   Every test you add or change must pass for SMITH_SEED from 1 to 100 and
+   run well inside half a second.
+   Stop when the pull request exists and every check passes, or when you are
+   blocked and have asked in a comment on the issue. Report back with
+   send_message, naming the outcome and the pull request's number.
    ```
 
    The issue is the brief. If the worker would need more than this, the issue is missing something: fix the issue.
 
-3. Wait for the worker's message. Do not message it or check on it while it works, and do not subscribe to its pull request: each of those wakes the lead, and a wake costs the whole conversation again. But a worker can stop without a message, and then both of you wait. So before you end a turn while any worker works, schedule one check-in three hours out (`send_later`), and replace it rather than add a second. When it comes, look once at each worker's session status and its open pull requests. A worker that is idle with no message has stopped without saying so: read its last turn and act on it. If the owner writes and no message has come, look at GitHub once then.
+3. Wait for the worker's message. Subagent messages and completion wake the lead reactively, so do not poll `manage_subagents` or message the worker while it works. If the owner writes while a worker runs, check `manage_subagents` (`list`) and GitHub once.
 
-4. If it stopped with a question, answer in a comment on the issue. Answer from `knowledge/`. If it does not answer the question, it is a design question: ask the owner, agree on the answer, write it into `knowledge/` with the `update-knowledge` skill, and then answer. Then tell the worker the answer is on the issue.
+4. If it stopped with a question, answer in a comment on the issue. Answer from `knowledge/`. If it does not answer the question, it is a design question: ask the owner, agree on the answer, write it into `knowledge/` with the `update-knowledge` skill, and then answer. Then message the worker via `send_message` that the answer is on the issue.
 
-5. Review the pull request against the issue.
+5. Create a separate clean review worktree from `origin/main` (for example `/home/antigravity/worktrees/review-pr-<m>`), symlink `bootstrap/tests/support/node_modules` into it, and start a separate `self` reviewer subagent (`Model: "inherit"`, `Workspace: "inherit"`) to review the pull request against the issue. The reviewer checks all of the following:
 
    - Every line of "Must be true" has a test that would fail if the line were false, and the tests follow the `write-tests` skill.
    - Nothing from "Out of scope" was built.
    - `knowledge/` changed if what Smith is changed.
    - Every check passes and every commit is meaningful.
-   - Check out the branch and merge the newest `main` into it before anything else, and review that. A branch that passed alone may fail with what merged since, and the queue then stops for everyone.
+   - Check out the branch in the review worktree and merge the newest `main` into it locally before anything else, and review that. A branch that passed alone may fail with what merged since, and the queue then stops for everyone.
    - Run the checks, and run the tests with several values of `SMITH_SEED`. A generator draws other programs for each seed, and one seed passing says little.
    - Run the issue's example yourself, and write programs of your own that the tests did not: each form the issue names, each mistake it refuses, and the form beside each that it does not name. Read every error for a name the compiler made.
    - Plant a fault in what the pull request added, in the compiler and in a file of `std/` it changed, and see a test fail. A line that can be broken with every test passing has no test.
    - Read the whole diff, and in `knowledge/` read what was deleted as closely as what was added.
    - Start from what the pull request says it could not verify, and verify it.
 
-6. Post what you found as comments on the pull request, each on the line it is about where there is one. Each comment says what is wrong and what must be true instead. It does not say how to fix it. Post everything in one round. Then send the worker one message:
+6. The reviewer posts everything it found as comments on the pull request in one round, each on the line it is about where there is one, and reports back to the lead via `send_message`. Each comment says what is wrong and what must be true instead. It does not say how to fix it. If the reviewer found issues, the lead sends the original worker subagent (still in its worktree) one message via `send_message`:
 
    ```
    Address the review comments on pull request #<number>. Stop when
-   every check passes.
+   every check passes and report back with send_message.
    ```
+
+   Once the worker reports back with green checks, the lead messages the reviewer subagent to verify the fixes in its review worktree.
 
 7. Repeat steps 5 and 6 until nothing is left. Then add the pull request to the merge queue, as the `ship-change` skill describes. Ask for the merge only when every check has passed, and do not watch it. The queue merges it.
 
-8. Start the next worker. Before that, confirm the pull request merged, remove its closed issue from the roadmap's sub-issues, so that the roadmap lists only what is left, and archive the worker's session, so that finished sessions do not pile up. Tell the owner what merged, in a line or two, and anything the run showed that should change an issue or a skill.
+8. Start the next worker. Before that, confirm the pull request merged, remove its closed issue from the roadmap's sub-issues so that the roadmap lists only what is left, kill the finished worker and reviewer subagents (`manage_subagents` with `kill`), and remove their worktrees (`git worktree remove`) so finished subagents and worktrees do not pile up. Tell the owner what merged, in a line or two, and anything the run showed that should change an issue or a skill.
 
 ## Models
 
-An issue's label names the size of the task, and this table names the model for each size. It is the one place a model is named. Someone working with another provider adds a column for it and changes nothing else.
+An issue's label names the size of the task, and this table names the model for each size. It is the one place a model is named. When the lead runs on this model, invoke subagents with `Model: inherit`.
 
-| Label | Anthropic |
+| Label | Google / Antigravity |
 | --- | --- |
-| `trivial` | The newest Haiku |
-| None | The newest Sonnet |
+| `trivial` | Gemini 4 Neon (medium reasoning) |
+| None | Gemini 4 Neon (medium reasoning) |
 
 ## When a worker falls short
 
@@ -87,7 +95,7 @@ Work through these in order, and stop at the first that applies.
 
 ## Rules
 
-- One worker builds features at a time. A second may run beside it on upkeep, such as making tests faster, in files the first does not touch. Each time something merges while a second worker's pull request is open, look at that pull request: a conflict stops its checks, and its worker may be waiting in silence.
+- Keep parallel workers capped to 1–2 on a single VM. One worker builds features at a time; a second may run beside it on upkeep, such as making tests faster, in files the first does not touch. Set `CARGO_BUILD_JOBS=1` when two worktrees compile at once. Each time something merges while a second worker's pull request is open, look at that pull request: a conflict stops its checks, and its worker may be waiting in silence.
 - More than that runs together only when the owner asks, and never when each would have to move the same code into a shared place.
 - Two issues have workers at once only when their "Touches" lines do not meet, as a file and the folder that holds it do, and neither is under the other's "After". An issue with no "Touches" line runs alone.
 - An issue that changes generated code for cases that exist, so that its pull request says `Changes generated code.`, runs alone.
@@ -102,6 +110,6 @@ Work through these in order, and stop at the first that applies.
 - A pull request that touches `knowledge/language/` or `knowledge/grammar.md` changes the language. Merge it only when it writes down what the owner and the lead already agreed. A change to the language that nobody agreed is a design question for the owner, not something to merge or to settle in review.
 - Never merge with a failing or pending check.
 - A test that failed once and passed when run again is a finding. Find its cause or write an issue for it: in the merge queue it stops every pull request behind it.
-- One session does one issue. A review round goes to the session that wrote the pull request, and a new issue gets a new session.
+- One worker subagent and worktree does one issue. A review round goes to the worker subagent that wrote the pull request, and a new issue gets a new worker subagent and worktree.
 - A report of how fast a program runs gives how long it took to build beside it, to the owner and in a pull request. An issue that is about speed asks for both.
 - A brief names the files of its lane and the files other workers are in, asks that the tests it adds or changes pass for `SMITH_SEED` from 1 to 100, and that each runs well inside half a second.

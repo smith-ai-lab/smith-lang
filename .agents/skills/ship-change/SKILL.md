@@ -12,6 +12,7 @@ Every change reaches `main` through a pull request. Nothing is pushed to `main` 
 - You know which issue the change is for. Unless you were given one, take the first open sub-issue of the roadmap issue.
 - You have read its "Must be true" list. Every line of it becomes a test, written as the `write-tests` skill says.
 - You have read `knowledge/index.md` and every file the issue lists under "Read first". `knowledge/` is not loaded for you, so nothing in it is known until you open it.
+- If the lead assigned a git worktree, keep all edits and commands inside that worktree and do not modify the main checkout. Set `ulimit -n 4096` before running `cargo test`.
 
 ## The branch and its commits
 
@@ -36,7 +37,7 @@ Every change reaches `main` through a pull request. Nothing is pushed to `main` 
 
 - If a lead gave you the issue, stop once the pull request exists and every check passes. End your turn with the pull request's number. The lead reviews it and merges it.
 - A job that the runner cancelled or lost, and not a test that failed, is run again once with `gh api -X POST repos/{owner}/{repo}/actions/runs/<run>/rerun-failed-jobs`. If it does not pass the second time, stop and say so; don't wait for it.
-- Never end a turn waiting for something that will not wake you. While checks run, wait for them inside the turn, in a loop with a time limit, or subscribe to the pull request so that the result wakes you. A lead that gave you the issue is told every time you stop, whatever the reason: the checks passed, a check failed and you could not fix it, a check was cancelled twice, or you are blocked. Silence reads as "still working", so a worker that stops without a message stops the work.
+- Never end a turn waiting for something that will not wake you. While checks run, wait for them with `gh pr checks --watch` (or in a bounded loop) before reporting back to the lead. A lead that gave you the issue is told every time you stop, whatever the reason: the checks passed, a check failed and you could not fix it, a check was cancelled twice, or you are blocked. Silence reads as "still working", so a worker that stops without a message stops the work.
 - Otherwise, add the pull request to the merge queue with a rebase merge once every check is green.
 
 ## What you could not guess
