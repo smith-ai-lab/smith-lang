@@ -412,9 +412,17 @@ impl Type {
         } else if self.name.is_empty() {
             format!("({})", args.join(", "))
         } else if args.is_empty() {
-            self.name.clone()
+            self.name
+                .split('@')
+                .next()
+                .unwrap_or(&self.name)
+                .to_string()
         } else {
-            format!("{}[{}]", self.name, args.join(", "))
+            format!(
+                "{}[{}]",
+                self.name.split('@').next().unwrap_or(&self.name),
+                args.join(", ")
+            )
         }
     }
 
@@ -693,8 +701,11 @@ pub enum Pattern {
         var: Option<Pos>,
     },
     Case {
+        /// The enum written before the dot, as in `b.T.case` or `T.case`,
+        /// with where it starts, if any.
+        qualifier: Option<Box<(String, Pos)>>,
         name: String,
-        /// Where the dot is.
+        /// Where the dot before the case name is.
         pos: Pos,
         inner: Option<Box<Pattern>>,
     },
@@ -726,8 +737,10 @@ impl Pattern {
     pub fn pos(&self) -> Pos {
         match self {
             Pattern::Bind { pos, var, .. } => var.unwrap_or(*pos),
-            Pattern::Case { pos, .. }
-            | Pattern::Tuple { pos, .. }
+            Pattern::Case { qualifier, pos, .. } => {
+                qualifier.as_deref().map_or(*pos, |(_, at)| *at)
+            }
+            Pattern::Tuple { pos, .. }
             | Pattern::List { pos, .. }
             | Pattern::Number { pos, .. }
             | Pattern::Text { pos, .. } => *pos,
@@ -1218,6 +1231,7 @@ fn truth_named(name: &str, pos: Pos) -> Result<(), Error> {
 fn arm(name: &str, pos: Pos, body: Vec<Stmt>, end: Pos) -> Arm {
     Arm {
         pattern: Pattern::Case {
+            qualifier: None,
             name: name.to_string(),
             pos,
             inner: None,
@@ -1301,6 +1315,7 @@ fn checked_match(pos: Pos, call: &Call, arms: Vec<Arm>) -> Result<Match, Error> 
 /// The pattern of the case of `bool` named `name`.
 fn bool_case(name: &str, pos: Pos) -> Pattern {
     Pattern::Case {
+        qualifier: None,
         name: name.to_string(),
         pos,
         inner: None,
@@ -2089,11 +2104,24 @@ impl Parser<'_> {
         let names = std::mem::take(&mut self.name_bound_ok);
         match self.tok() {
             Tok::Ident(name) => {
-                let name = name.clone();
+                let mut name = name.clone();
                 self.bump();
-                if self.tok() == &Tok::Punct("..") || self.tok() == &Tok::Punct(".") {
+                // `a.size..b` is a range bound only when `..` follows it;
+                // otherwise `a.b` is a type of an imported module.
+                let is_range = self.tok() == &Tok::Punct("..")
+                    || (self.tok() == &Tok::Punct(".")
+                        && matches!(
+                            self.tokens.get(self.at + 2).map(|t| &t.tok),
+                            Some(Tok::Punct(".."))
+                        ));
+                if is_range {
                     let first = self.name_bound(name, pos)?;
                     return self.range_type(pos, names, Some(first));
+                }
+                if self.tok() == &Tok::Punct(".") {
+                    self.bump();
+                    let (member, member_pos) = self.ident("a type's name")?;
+                    name = self.qualify_type(name, pos, member, member_pos);
                 }
                 let mut args = Vec::new();
                 if self.tok() == &Tok::Punct("[") {
@@ -2431,6 +2459,7 @@ impl Parser<'_> {
     /// expression.
     fn tuple_statement(&mut self) -> Result<Stmt, Error> {
         let start = self.at;
+        let qualified = self.qualified.len();
         let mistake = match self.pattern() {
             Ok(pattern) if matches!(self.tok(), Tok::Punct(":" | "=")) => {
                 return self.destructure(pattern);
@@ -2439,6 +2468,7 @@ impl Parser<'_> {
             Err(e) => Some(e),
         };
         self.at = start;
+        self.qualified.truncate(qualified);
         // When neither reads it, the mistake to report is the one the
         // reading that got further found.
         let expr = match (self.expr(), &mistake) {
@@ -2957,6 +2987,47 @@ impl Parser<'_> {
         })
     }
 
+    /// Records a type written with an imported module before it, as `b.T`,
+    /// returning `T@a.b`, or `b.T` when `b` is not an imported module.
+    fn qualify_type(
+        &mut self,
+        qualifier: String,
+        pos: Pos,
+        member: String,
+        member_pos: Pos,
+    ) -> String {
+        match self.modules.iter().find(|(q, _)| *q == qualifier) {
+            Some((_, module)) => {
+                let module = module.clone();
+                self.qualified.push(Qualified {
+                    module: module.clone(),
+                    written: (qualifier, pos),
+                    name: (member.clone(), member_pos),
+                });
+                format!("{member}@{module}")
+            }
+            None => format!("{qualifier}.{member}"),
+        }
+    }
+
+    /// Parses the optional `(pattern)` after a case name in a pattern.
+    fn case_pattern_inner(&mut self) -> Result<Option<Box<Pattern>>, Error> {
+        let mut inner = None;
+        if self.tok() == &Tok::Punct("(") {
+            self.bump();
+            // `.a(())` is `.a`, as a case that holds `()` holds
+            // nothing.
+            if self.tok() == &Tok::Punct("(") && self.next_tok() == &Tok::Punct(")") {
+                self.bump();
+                self.bump();
+            } else {
+                inner = Some(Box::new(self.pattern()?));
+            }
+            self.expect_punct(")", "`)`")?;
+        }
+        Ok(inner)
+    }
+
     /// Parses a pattern.
     fn pattern(&mut self) -> Result<Pattern, Error> {
         let pos = self.pos();
@@ -2966,6 +3037,7 @@ impl Parser<'_> {
                 let name = name.clone();
                 self.bump();
                 Ok(Pattern::Case {
+                    qualifier: None,
                     name,
                     pos,
                     inner: None,
@@ -2974,6 +3046,31 @@ impl Parser<'_> {
             Tok::Ident(name) => {
                 let name = name.clone();
                 self.bump();
+                if self.tok() == &Tok::Punct(".") {
+                    let dot = self.pos();
+                    self.bump();
+                    let (second, second_pos) = self.ident("a case's name")?;
+                    if self.tok() == &Tok::Punct(".") {
+                        let dot2 = self.pos();
+                        self.bump();
+                        let (case, _) = self.ident("a case's name")?;
+                        let enum_name = self.qualify_type(name, pos, second, second_pos);
+                        let inner = self.case_pattern_inner()?;
+                        return Ok(Pattern::Case {
+                            qualifier: Some(Box::new((enum_name, pos))),
+                            name: case,
+                            pos: dot2,
+                            inner,
+                        });
+                    }
+                    let inner = self.case_pattern_inner()?;
+                    return Ok(Pattern::Case {
+                        qualifier: Some(Box::new((name, pos))),
+                        name: second,
+                        pos: dot,
+                        inner,
+                    });
+                }
                 Ok(Pattern::Bind {
                     name,
                     pos,
@@ -2992,20 +3089,13 @@ impl Parser<'_> {
             Tok::Punct(".") => {
                 self.bump();
                 let (name, _) = self.ident("a case's name")?;
-                let mut inner = None;
-                if self.tok() == &Tok::Punct("(") {
-                    self.bump();
-                    // `.a(())` is `.a`, as a case that holds `()` holds
-                    // nothing.
-                    if self.tok() == &Tok::Punct("(") && self.next_tok() == &Tok::Punct(")") {
-                        self.bump();
-                        self.bump();
-                    } else {
-                        inner = Some(Box::new(self.pattern()?));
-                    }
-                    self.expect_punct(")", "`)`")?;
-                }
-                Ok(Pattern::Case { name, pos, inner })
+                let inner = self.case_pattern_inner()?;
+                Ok(Pattern::Case {
+                    qualifier: None,
+                    name,
+                    pos,
+                    inner,
+                })
             }
             Tok::Punct("(") => {
                 let items = self.list(Self::pattern)?;

@@ -390,6 +390,7 @@ impl Writer<'_> {
         let p = self.place(at);
         Arm {
             pattern: Pattern::Case {
+                qualifier: None,
                 name: case.to_string(),
                 pos: p,
                 inner: None,

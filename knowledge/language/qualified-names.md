@@ -6,7 +6,8 @@ status: partial
 built:
   - "`use a.b`, which brings in the module of a project or of the library itself under its last segment, and `use a.b as c`, which brings it in as `c`, so that `b.name(x)` or `c.name(x)` calls a name of the module that the module writes with `pub`, a function or the construction of a struct, with the module's own names, as in the file that defines them, and an `impl` where it was; nothing is added to the executable by writing the module"
   - "an error at its place for a module whose last segment is the last segment of another imported without `as`, for a name of a module that the file defines, lists, or the prelude holds, for a name written with a module that is not imported, and for a name the module keeps private or does not have; and a warning from `smith check` for a module imported and never written before a name"
-  - "not a type of a module written with the module, as in `transaction.Transaction`, nor a name the compiler builds written with its module, as in `list.push(mut xs, 1)`; nor `as` after a module together with a list"
+  - "not a name the compiler builds written with its module, as in `list.push(mut xs, 1)`; nor `as` after a module together with a list"
+  - "a `pub` type of a module written with the module, as in `transaction.Transaction` or `anim.Frame`, wherever a type is written and in a `match` pattern of an enum's case (`b.T.case`), with the same errors at their places"
 ---
 
 # Importing a module
@@ -17,12 +18,27 @@ A `use` with no list brings in the module itself, under its last path segment. I
 use db.transaction
 
 fn transfer(db: Db) -> Result[(), DbError] <net> {
-  t = transaction.begin(db)
+  t: transaction.Transaction = transaction.begin(db)
   transaction.commit(t)
 }
 ```
 
-`db.transaction` is imported as `transaction`, its last segment, so `begin` is written `transaction.begin`.
+`db.transaction` is imported as `transaction`, its last segment, so `Transaction` is written `transaction.Transaction` and `begin` is written `transaction.begin`.
+
+## A type of a module
+
+A `pub` type of an imported module is written with the module's name wherever a type goes: a binding, a parameter, a result, a field, a type argument, or a `match` pattern of an enum's case.
+
+```
+use db.transaction
+
+fn finish(t: transaction.Transaction) -> transaction.State {
+  match transaction.status(t) {
+    transaction.State.open { transaction.State.closed }
+    transaction.State.closed { transaction.State.closed }
+  }
+}
+```
 
 ## A name that two modules share
 
