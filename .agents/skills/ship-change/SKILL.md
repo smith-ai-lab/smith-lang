@@ -12,7 +12,11 @@ Every change reaches `main` through a pull request. Nothing is pushed to `main` 
 - You know which issue the change is for. Unless you were given one, take the first open sub-issue of the roadmap issue.
 - You have read its "Must be true" list. Every line of it becomes a test, written as the `write-tests` skill says.
 - You have read `knowledge/index.md` and every file the issue lists under "Read first". `knowledge/` is not loaded for you, so nothing in it is known until you open it.
-- If the lead assigned a git worktree, keep all edits and commands inside that worktree and do not modify the main checkout. Set `ulimit -n 4096` before running `cargo test`.
+- Stay strictly inside your assigned worktree slot under `/home/antigravity/worktrees/` (for example `/home/antigravity/worktrees/worker-1` or `/home/antigravity/worktrees/worker-2`) and never modify the main checkout (`/home/antigravity/smith-ai-lab/smith-lang`).
+- Preserve the slot's caches: never delete `bootstrap/target/` (each slot keeps its own warm Cargo incremental cache at a stable path) or the `bootstrap/tests/support/node_modules` symlink (pointing to `/home/antigravity/smith-ai-lab/smith-lang/bootstrap/tests/support/node_modules`). If cleaning untracked files, exclude both: `git clean -fd -e bootstrap/target -e bootstrap/tests/support/node_modules`.
+- Never share `CARGO_TARGET_DIR` across slots.
+- Always run `cargo` from inside the slot's `bootstrap/` directory (never with `--manifest-path` from the repo root) so `bootstrap/rust-toolchain.toml` is picked up.
+- Set `ulimit -n 4096` before running `cargo test`.
 
 ## The branch and its commits
 
