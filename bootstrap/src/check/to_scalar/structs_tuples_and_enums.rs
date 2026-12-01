@@ -1,0 +1,357 @@
+//! Lowers structs, tuples, and enums: recursive node boxing/unboxing, enum
+//! payload layout, tuple element splitting, struct field offsets and nested
+//! updates, field reads, tuple expressions, enum cases, and struct
+//! construction.
+
+use super::*;
+
+/// How an enum holds its cases' parts: its places after the case number,
+/// and, for each case, the place of each scalar of what it holds.
+pub(super) struct Layout {
+    pub(super) places: Vec<form::Type>,
+    pub(super) cases: Vec<Vec<usize>>,
+}
+
+impl<'a> Lowering<'a> {
+    /// Whether a value of the type is the address of a node of its scalars,
+    /// as a struct or an enum that holds itself with no `List` between is.
+    pub(super) fn boxed(&self, ty: &Ty) -> bool {
+        let defs = self.typed.defs;
+        match ty {
+            Ty::Struct(s, _) => defs.boxed[*s],
+            Ty::Enum(e, _) => defs.boxed_enums[*e],
+            _ => false,
+        }
+    }
+
+    /// The scalars a node of the type holds, which are those a value of it
+    /// is lowered to when it is not kept in a node.
+    pub(super) fn inner_scalars(&self, ty: &Ty) -> Vec<form::Type> {
+        let mut all = Vec::new();
+        self.unboxed_into(ty, &mut |t| all.push(t));
+        all
+    }
+
+    /// The scalars of a value of the type, given its values: those its node
+    /// holds, read from it, when it is kept in one, and its values otherwise.
+    pub(super) fn open(
+        &mut self,
+        out: &mut Out<'a>,
+        ty: &Ty,
+        values: &[form::Value],
+    ) -> Vec<form::Value> {
+        if !self.boxed(ty) {
+            return values.to_vec();
+        }
+        let scalars = self.inner_scalars(ty);
+        let (places, _) = form::element(&scalars);
+        let at: Vec<(form::Type, u64)> = scalars.into_iter().zip(places).collect();
+        self.load(out, values[0], &at)
+    }
+
+    /// The values of a value of the type, given its scalars: the address of
+    /// a node they are stored in, asked of `alloc` as one element of a list
+    /// is, when it is kept in one, and its scalars otherwise.
+    pub(super) fn close(
+        &mut self,
+        out: &mut Out<'a>,
+        ty: &Ty,
+        scalars: Vec<form::Value>,
+    ) -> Vec<form::Value> {
+        if !self.boxed(ty) {
+            return scalars;
+        }
+        let (places, stride) = form::element(&self.inner_scalars(ty));
+        let bytes = out.int(form::Bits::B64, i128::from(stride.max(1)));
+        let start = out.emit(
+            form::Op::System {
+                call: form::System::Allocate,
+                args: vec![bytes],
+            },
+            vec![form::Type::Address],
+        )[0];
+        for (value, place) in scalars.into_iter().zip(places) {
+            let address = match place {
+                0 => start,
+                _ => {
+                    let by = out.int(form::Bits::B64, i128::from(place));
+                    out.binary(form::Binary::Add, start, by)
+                }
+            };
+            let ty = out.types[value.0];
+            out.emit(form::Op::Store { ty, address, value }, Vec::new());
+        }
+        vec![start]
+    }
+
+    /// The places of an enum, as the rule in the head of `to_scalar.rs` gives.
+    pub(super) fn layout(&self, e: usize, args: &[Ty]) -> Layout {
+        let defs = self.typed.defs;
+        let mut held = Vec::new();
+        for t in &defs.cases[e] {
+            held.push(match t {
+                Some(t) => self.scalars(&t.subst(args)),
+                None => Vec::new(),
+            });
+        }
+        // Each scalar type in the order it first appears, with the most
+        // places of it that a case needs.
+        let mut kinds: Vec<(form::Type, usize)> = Vec::new();
+        for scalars in &held {
+            let mut counts: Vec<(form::Type, usize)> = Vec::new();
+            for s in scalars {
+                match counts.iter_mut().find(|(t, _)| t == s) {
+                    Some((_, n)) => *n += 1,
+                    None => counts.push((*s, 1)),
+                }
+            }
+            for (t, n) in counts {
+                match kinds.iter_mut().find(|(k, _)| *k == t) {
+                    Some((_, most)) => *most = (*most).max(n),
+                    None => kinds.push((t, n)),
+                }
+            }
+        }
+        let mut places = Vec::new();
+        let mut start = Vec::new();
+        for (t, n) in &kinds {
+            start.push(places.len());
+            places.extend(std::iter::repeat_n(*t, *n));
+        }
+        let cases = held
+            .iter()
+            .map(|scalars| {
+                let mut used = vec![0; kinds.len()];
+                scalars
+                    .iter()
+                    .map(|s| {
+                        let k = kinds.iter().position(|(t, _)| t == s).expect("a kind");
+                        used[k] += 1;
+                        start[k] + used[k] - 1
+                    })
+                    .collect()
+            })
+            .collect();
+        Layout { places, cases }
+    }
+
+    /// The values of each element of a tuple of the types `items`, from the
+    /// values of the tuple.
+    pub(super) fn elements(&self, items: &[Ty], values: &[form::Value]) -> Vec<Vec<form::Value>> {
+        let mut at = 0;
+        let mut all = Vec::new();
+        for t in items {
+            let size = self.size(t);
+            at += size;
+            all.push(values[at - size..at].to_vec());
+        }
+        all
+    }
+
+    /// Where the values of a field, or of a field of a field for each
+    /// further name, are among the values of a value of the type, and how
+    /// many there are.
+    pub(super) fn offset(&self, ty: &Ty, fields: &[(String, Pos)]) -> (usize, usize) {
+        let mut ty = ty.clone();
+        let mut start = 0;
+        for (name, _) in fields {
+            let Ty::Struct(s, args) = ty else {
+                unreachable!("checked")
+            };
+            let defs = self.typed.defs;
+            let mut found = None;
+            for (field, t) in defs.file.structs[s].fields.iter().zip(&defs.fields[s]) {
+                let t = t.subst(&args);
+                if &field.name == name {
+                    found = Some(t);
+                    break;
+                }
+                start += self.size(&t);
+            }
+            ty = found.expect("checked");
+        }
+        (start, self.size(&ty))
+    }
+
+    /// Whether a field of a field, for each name, of a value of the type is
+    /// reached through a value kept in a node.
+    pub(super) fn through_node(&self, ty: &Ty, fields: &[(String, Pos)]) -> bool {
+        let mut ty = ty.clone();
+        for (name, _) in fields {
+            if self.boxed(&ty) {
+                return true;
+            }
+            let Ty::Struct(s, args) = ty else {
+                unreachable!("checked")
+            };
+            let defs = self.typed.defs;
+            let at = (defs.file.structs[s].fields.iter())
+                .position(|f| &f.name == name)
+                .expect("checked");
+            ty = defs.fields[s][at].subst(&args);
+        }
+        false
+    }
+
+    /// The values of a value of the type with the field of a field, for each
+    /// name, given `value`, each value on the way that is kept in a node
+    /// built again in a new one.
+    pub(super) fn replaced(
+        &mut self,
+        out: &mut Out<'a>,
+        ty: &Ty,
+        values: &[form::Value],
+        fields: &[(String, Pos)],
+        value: Vec<form::Value>,
+    ) -> Vec<form::Value> {
+        let Some((first, rest)) = fields.split_first() else {
+            return value;
+        };
+        let mut inner = self.open(out, ty, values);
+        let (start, size) = self.offset(ty, std::slice::from_ref(first));
+        let Ty::Struct(s, args) = ty else {
+            unreachable!("checked")
+        };
+        let defs = self.typed.defs;
+        let at = (defs.file.structs[*s].fields.iter())
+            .position(|f| f.name == first.0)
+            .expect("checked");
+        let part = defs.fields[*s][at].subst(args);
+        let held = inner[start..start + size].to_vec();
+        let changed = self.replaced(out, &part, &held, rest, value);
+        inner.splice(start..start + size, changed);
+        self.close(out, ty, inner)
+    }
+
+    /// Lowers `of.name`: a qualified enum case, a field of an indexed list
+    /// element, `bytes`/`size` on text/lists/slices, or a struct field read.
+    pub(super) fn field_expr(
+        &mut self,
+        out: &mut Out<'a>,
+        expr: &'a Expr,
+        of: &'a Expr,
+        name: &str,
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let typed = self.typed;
+        let defs = typed.defs;
+        let names: Vec<(String, Ty)> = (out.names().iter())
+            .map(|l| (l.name.clone(), l.ty.clone()))
+            .collect();
+        if defs.qualified_case(of, &names).is_some() {
+            let ty = typed.type_of(expr, env);
+            let Ty::Enum(e, _) = ty else {
+                unreachable!("checked")
+            };
+            let k = defs.case_of(e, name).expect("checked");
+            let values = self.case(out, &ty, k, None, env);
+            return (ty, values);
+        }
+        if indexed(of) && !self.over_array(of, env) && !self.by_trait(of, env) {
+            let (ty, address, scalars) = self.element_at(out, expr, env);
+            return (ty, self.load(out, address, &scalars));
+        }
+        let (of_ty, values) = self.expr(out, of, env);
+        if matches!(of_ty, Ty::Text) && name == "bytes" {
+            return (typed.type_of(expr, env), values);
+        }
+        if matches!(of_ty, Ty::List(_) | Ty::Slice(_) | Ty::Text) {
+            return (typed.type_of(expr, env), vec![values[1]]);
+        }
+        let values = self.open(out, &of_ty, &values);
+        let Ty::Struct(s, args) = of_ty else {
+            unreachable!("checked")
+        };
+        let mut at = 0;
+        for (field, ty) in defs.file.structs[s].fields.iter().zip(&defs.fields[s]) {
+            let ty = ty.subst(&args);
+            let size = self.size(&ty);
+            if field.name == name {
+                return (ty, values[at..at + size].to_vec());
+            }
+            at += size;
+        }
+        unreachable!("checked")
+    }
+
+    /// Lowers a tuple expression to the scalars of its elements in order.
+    pub(super) fn tuple_expr(
+        &mut self,
+        out: &mut Out<'a>,
+        items: &'a [Expr],
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let mut types = Vec::new();
+        let mut values = Vec::new();
+        for item in items {
+            let (ty, value) = self.expr(out, item, env);
+            types.push(ty);
+            values.extend(value);
+        }
+        (Ty::tuple(types), values)
+    }
+
+    /// The values of case `k` of the enum `ty`, holding the payload's
+    /// values, if it has one: the case, and the places, which the payload's
+    /// scalars fill by the rule and the zero of their type fills otherwise.
+    pub(super) fn case(
+        &mut self,
+        out: &mut Out<'a>,
+        ty: &Ty,
+        k: usize,
+        payload: Option<&'a Expr>,
+        env: &[Ty],
+    ) -> Vec<form::Value> {
+        let Ty::Enum(e, args) = ty else {
+            unreachable!("checked")
+        };
+        let layout = self.layout(*e, args);
+        let mut places: Vec<Option<form::Value>> = vec![None; layout.places.len()];
+        if let Some(p) = payload {
+            let (_, values) = self.expr(out, p, env);
+            for (value, &place) in values.iter().zip(&layout.cases[k]) {
+                places[place] = Some(*value);
+            }
+        }
+        let case = out.constant(
+            form::Constant::Int(k as u64),
+            form::Type::Int(form::Bits::B8),
+        );
+        let mut values = vec![case];
+        for (place, ty) in places.into_iter().zip(&layout.places) {
+            values.push(match place {
+                Some(v) => v,
+                None => out.zero(*ty),
+            });
+        }
+        self.close(out, ty, values)
+    }
+
+    /// Works out the fields in the order they are written, and then the
+    /// defaults of those left out in the order the struct declares them,
+    /// and gives their values in the order the struct declares them. `inner`
+    /// stands for the struct's type parameters, which its defaults are
+    /// written among.
+    pub(super) fn construction(
+        &mut self,
+        out: &mut Out<'a>,
+        call: &'a Call,
+        s: usize,
+        env: &[Ty],
+        inner: &[Ty],
+    ) -> Vec<form::Value> {
+        let defs = self.typed.defs;
+        let def = &defs.file.structs[s];
+        let mut fields: Vec<Vec<form::Value>> = vec![Vec::new(); def.fields.len()];
+        for Arg { name, value, .. } in &call.args {
+            let (_, value) = self.expr(out, value, env);
+            let (name, _) = name.as_ref().expect("checked");
+            let at = def.fields.iter().position(|f| &f.name == name);
+            fields[at.expect("checked")] = value;
+        }
+        for (at, default) in defs.left_out(call) {
+            fields[at] = self.expr(out, default, inner).1;
+        }
+        fields.concat()
+    }
+}
