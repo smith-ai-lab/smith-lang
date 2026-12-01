@@ -1390,7 +1390,7 @@ impl<'a> Checker<'a> {
                     }
                     if let (Ty::Int(_), Ty::Int(wide)) = (&from, &to) {
                         self.widened.insert(addr(&arg.value), *wide);
-                    } else if list_stride_changes(&from, &to) {
+                    } else if list_stride_changes(defs, &from, &to) {
                         self.errors.push(Error::new(
                             arg.value.pos(),
                             format!(
@@ -2369,9 +2369,10 @@ impl<'a> Checker<'a> {
     }
 }
 
-/// Whether widening `from` to `to` changes the byte size of an element held in
-/// memory behind a `List` or `Slice` pointer.
-pub(super) fn list_stride_changes(from: &Ty, to: &Ty) -> bool {
+/// Whether widening `from` to `to` changes the byte layout of values held in
+/// memory behind a pointer (`List`, `Slice`, or a boxed recursive `struct` or
+/// `enum`).
+pub(super) fn list_stride_changes(defs: &Defs, from: &Ty, to: &Ty) -> bool {
     fn bits_differ(a: &Ty, b: &Ty) -> bool {
         match (a, b) {
             (Ty::Int(x), Ty::Int(y)) => x.bits() != y.bits(),
@@ -2383,17 +2384,37 @@ pub(super) fn list_stride_changes(from: &Ty, to: &Ty) -> bool {
             | (Ty::Slice(x), Ty::Slice(y)) => {
                 x.len() == y.len() && x.iter().zip(y).any(|(a, b)| bits_differ(a, b))
             }
+            (Ty::Array(x, n), Ty::Array(y, m)) => n == m && bits_differ(&x[0], &y[0]),
             _ => false,
         }
     }
     match (from, to) {
         (Ty::List(a), Ty::List(b)) | (Ty::Slice(a), Ty::Slice(b)) => bits_differ(&a[0], &b[0]),
-        (Ty::Struct(s, a), Ty::Struct(t, b)) | (Ty::Enum(s, a), Ty::Enum(t, b)) => {
-            s == t && a.iter().zip(b).any(|(x, y)| list_stride_changes(x, y))
+        (Ty::Struct(s, a), Ty::Struct(t, b)) if s == t => {
+            if defs.boxed[*s] {
+                a.iter().zip(b).any(|(x, y)| bits_differ(x, y))
+            } else {
+                a.iter()
+                    .zip(b)
+                    .any(|(x, y)| list_stride_changes(defs, x, y))
+            }
+        }
+        (Ty::Enum(e, a), Ty::Enum(t, b)) if e == t => {
+            if defs.boxed_enums[*e] {
+                a.iter().zip(b).any(|(x, y)| bits_differ(x, y))
+            } else {
+                a.iter()
+                    .zip(b)
+                    .any(|(x, y)| list_stride_changes(defs, x, y))
+            }
         }
         (Ty::Tuple(a), Ty::Tuple(b)) => {
-            a.len() == b.len() && a.iter().zip(b).any(|(x, y)| list_stride_changes(x, y))
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .any(|(x, y)| list_stride_changes(defs, x, y))
         }
+        (Ty::Array(a, n), Ty::Array(b, m)) => n == m && list_stride_changes(defs, &a[0], &b[0]),
         _ => false,
     }
 }
