@@ -276,37 +276,6 @@ struct Ticket {
 without Copy for Ticket
 without Discard for Ticket
 
-fn redeem_all(ts: take List[Ticket]) -> (Nat, List[Ticket]) <alloc> {
-  mut total: Nat = 0
-  mut done: List[Ticket] = []
-  loop t in take ts {
-    total = wrapping_add(total, t.id)
-    push(mut done, take t)
-  }
-  (total, done)
-}
-
-fn main() <alloc> {
-  (n, kept) = redeem_all([])
-  _ = n
-  loop t in take kept {
-    _ = t.id
-  }
-}
-"#;
-    // Note: in `main` above `t` is not taken, so check `redeem_all` cleanly
-    // by returning `kept` from a helper with `diverge`.
-    let _ = valid;
-    let valid = r#"use std.int (wrapping_add)
-use std.list (push)
-
-struct Ticket {
-  id: Nat
-}
-
-without Copy for Ticket
-without Discard for Ticket
-
 fn end[T](x: take T) <diverge> {
   loop { }
 }
@@ -486,42 +455,98 @@ fn main() <alloc, diverge> {
 }
 
 /// When the element type has `Discard` (like `Task[u64]`), `break`, `return`,
-/// and empty rounds detach every unjoined child once each.
+/// and empty rounds detach every unjoined child once each, returning their
+/// stacks and frames to the pool so memory does not grow with rounds.
 fn loop_in_take_break_and_return_detach_remaining_tasks_once_each() {
-    let source = r#"use std.bits (u64)
+    let make = |mode: &str, rounds: u64| -> String {
+        let step = match mode {
+            "break" => {
+                r#"  loop h in take hs {
+    v = join(take h)
+    sum = wrapping_add(sum, wrapping_mul(v, 0))
+    break
+  }"#
+            }
+            "return" => {
+                r#"  v = first_of(take hs)
+  sum = wrapping_add(sum, wrapping_mul(v, 0))"#
+            }
+            _ => unreachable!(),
+        };
+        format!(
+            r#"use std.bits (u64)
 use std.console (console, print)
+use std.int (wrapping_add, wrapping_mul)
 use std.list (push)
-use std.task (Task, join, spawn, tasks)
+use std.task (Task, join, spawn, task, test_scheduler)
 
-fn early_return() -> u64 <alloc> {
-  with tasks()
-  mut hs: List[Task[u64]] = []
-  loop i in 1..5 { push(mut hs, spawn { i }) }
-  loop h in take hs {
-    v = join(take h)
-    if v == 2 { return v }
-  }
+fn build(n: u64) -> List[u64] <alloc> {{
+  mut acc: List[u64] = []
+  loop i in 0..n {{ push(mut acc, i) }}
+  acc
+}}
+
+fn total(xs: List[u64]) -> u64 {{
+  mut s: u64 = 0
+  loop x in xs {{ s = wrapping_add(s, x) }}
+  s
+}}
+
+fn first_of(hs: take List[Task[u64]]) -> u64 <task> {{
+  loop h in take hs {{
+    return join(take h)
+  }}
   0
-}
+}}
 
-fn main() <console, alloc> {
-  with tasks()
-  mut hs: List[Task[u64]] = []
-  loop i in 1..5 { push(mut hs, spawn { i }) }
-  loop h in take hs {
-    v = join(take h)
-    print("b:{v}")
-    if v == 2 { break }
-  }
+fn run_rounds(n: u64) -> u64 <task, alloc> {{
+  mut sum: u64 = 0
+  loop r in 0..n {{
+    mut hs: List[Task[u64]] = []
+    loop q in 0..4 {{ push(mut hs, spawn {{ total(build(250)) }}) }}
+{step}
+    // Give detached children a chance to finish and return their stacks.
+    j = spawn {{ wrapping_add(r, 1) }}
+    sum = wrapping_add(sum, wrapping_add(1, wrapping_mul(join(take j), 0)))
+  }}
   // Empty body drops every task cleanly.
   mut hs2: List[Task[u64]] = []
-  loop i in 1..4 { push(mut hs2, spawn { i }) }
-  loop h in take hs2 { }
-  r = early_return()
-  print("r:{r}")
-}
-"#;
-    assert_eq!(eval_stdout(source), "b:1\nb:2\nr:2\n");
+  loop i in 1..4 {{ push(mut hs2, spawn {{ i }}) }}
+  loop h in take hs2 {{ }}
+  sum
+}}
+
+fn main() <console, alloc, diverge> {{
+  with test_scheduler(1)
+  a = spawn {{ run_rounds({rounds}) }}
+  print("{{join(take a)}}")
+}}
+"#
+        )
+    };
+    let allocated = |source: &str| -> (String, usize) {
+        let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
+        assert_eq!(scalar::check(&program), Ok(()));
+        let (outcome, requests) = scalar::run_counting(&scalar::passes(&program), usize::MAX);
+        assert_eq!(outcome.status, 0);
+        (
+            String::from_utf8(outcome.stdout).expect("utf8"),
+            requests.iter().sum(),
+        )
+    };
+    for mode in ["break", "return"] {
+        let (few_out, few_bytes) = allocated(&make(mode, 4));
+        let (many_out, many_bytes) = allocated(&make(mode, 24));
+        assert_eq!((few_out, many_out), ("4\n".to_string(), "24\n".to_string()));
+        let more = many_bytes.saturating_sub(few_bytes);
+        // 20 extra rounds × 3 unjoined children × >= 4 KB stack/frame each
+        // would leak > 256 KB (one pool chunk) if remaining elements were not
+        // detached on `break`/`return`.
+        assert!(
+            more <= scalar::pool::CHUNK as usize,
+            "{mode}: {more} extra bytes allocated for 20 extra rounds (few={few_bytes}, many={many_bytes})"
+        );
+    }
 }
 
 /// A round of `loop x in take xs` in scalar form has one comparison and one
