@@ -114,6 +114,8 @@ pub trait Random[T] {
   fn random(key: take Key) -> T <alloc>
 }
 
+without Random for Key
+
 // Whether the value is an edge, which one value in eight is, by a choice of
 // its own. A choice of 0 is not one, so that a smaller choice leads away from
 // an edge to the simplest value.
