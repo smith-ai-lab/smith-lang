@@ -30,18 +30,35 @@ hash() {
     cut -d ' ' -f 1
 }
 
+pids=
 for target in $targets; do
-  for source in "$cases"/*.smith; do
-    file=$(basename "$source")
-    rm -rf "$work/case"
-    mkdir "$work/case"
-    cp "$source" "$work/case/$file"
-    if (cd "$work/case" && "$smith" build --target "$target" "$file") >/dev/null 2>&1; then
-      for built in "$work/case"/*; do
-        [ "$(basename "$built")" = "$file" ] && continue
-        case "$built" in *.js) continue ;; esac
-        echo "$target $file $(hash "$built")"
-      done
-    fi
-  done
+  (
+    tdir="$work/t-$target"
+    out="$work/out-$target"
+    : > "$out"
+    for source in "$cases"/*.smith; do
+      file=$(basename "$source")
+      rm -rf "$tdir"
+      mkdir "$tdir"
+      cp "$source" "$tdir/$file"
+      if (cd "$tdir" && "$smith" build --target "$target" "$file") >/dev/null 2>&1; then
+        for built in "$tdir"/*; do
+          [ "$(basename "$built")" = "$file" ] && continue
+          case "$built" in *.js) continue ;; esac
+          echo "$target $file $(hash "$built")" >> "$out"
+        done
+      fi
+    done
+  ) &
+  pids="$pids $!"
+done
+
+status=0
+for pid in $pids; do
+  wait "$pid" || status=1
+done
+[ "$status" -eq 0 ] || exit 1
+
+for target in $targets; do
+  cat "$work/out-$target"
 done

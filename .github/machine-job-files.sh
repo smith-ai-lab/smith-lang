@@ -7,4 +7,4 @@
 # Usage: git diff --name-only <base> <head> | machine-job-files.sh
 set -eu
 
-grep -E '^(\.github/workflows/(machine-test|ci)\.yml|\.github/machines|bootstrap/tests/main\.rs|bootstrap/tests/support/)' || true
+grep -E '^(\.github/workflows/(machine-test|ci)\.yml|\.github/actions/cargo-cache/|\.github/machines|bootstrap/tests/main\.rs|bootstrap/tests/support/)' || true

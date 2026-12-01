@@ -10,7 +10,10 @@ on:
   push:
     branches: [main]
     paths:
+      - bootstrap/**
+      - std/**
       - .github/actions/**
+      - .github/prune-incremental.sh
       - .github/workflows/warm.yml
   schedule:
     - cron: '17 3 * * *'
@@ -19,6 +22,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: warm
+  cancel-in-progress: true
+
 jobs:
   emulator:
     name: keep the emulator of x86-64 chips
@@ -26,3 +33,39 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/qemu
+
+  # Keeps a warm `bootstrap/target` on `main` for every kind of runner `ci`
+  # uses, so pull requests and the merge queue rebuild incrementally instead of
+  # compiling the compiler and every test file from nothing.
+  cargo:
+    name: keep the compiler's build cache on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: cargo
+        uses: ./.github/actions/cargo-cache
+      - name: Build the compiler and tests
+        if: steps.cargo.outputs.cache-hit != 'true'
+        working-directory: bootstrap
+        shell: bash
+        run: |
+          set -eu
+          cargo test --no-run --locked
+          if [ "${{ matrix.os }}" = ubuntu-latest ]; then
+            cargo build --locked
+            cargo clippy --all-targets --locked -- -D warnings
+          fi
+      - name: Prune old incremental sessions
+        if: steps.cargo.outputs.cache-hit != 'true'
+        shell: bash
+        run: sh .github/prune-incremental.sh bootstrap/target
+      - name: Save the build cache
+        if: steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: bootstrap/target
+          key: ${{ steps.cargo.outputs.key }}
