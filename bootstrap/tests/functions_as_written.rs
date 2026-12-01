@@ -41,6 +41,14 @@ pub const ONCE: &[Test] = &[
         "messages_preserve_at_in_strings_and_never_leak_module_suffixes",
         messages_preserve_at_in_strings_and_never_leak_module_suffixes,
     ),
+    (
+        "fix_effects_suggests_only_in_scope_effect_group_in_entry_and_modules",
+        fix_effects_suggests_only_in_scope_effect_group_in_entry_and_modules,
+    ),
+    (
+        "aliased_effect_is_named_as_written_in_top_level_value_and_for_loop",
+        aliased_effect_is_named_as_written_in_top_level_value_and_for_loop,
+    ),
 ];
 
 fn errors(source: &str) -> Vec<String> {
@@ -241,3 +249,87 @@ fn messages_preserve_at_in_strings_and_never_leak_module_suffixes() {
         }
     });
 }
+
+/// A suggested effect-group fix only names a group that is actually in scope
+/// in the function's module, both in the entry file (not confusing two
+/// same-named groups from different modules) and in non-entry modules.
+fn fix_effects_suggests_only_in_scope_effect_group_in_entry_and_modules() {
+    let mod_a = "pub effect fx_a {\n  pub fn op_a() -> Int\n}\n\n\
+                 pub effects grp = <fx_a>\n";
+    let mod_b = "pub effect fx_b {\n  pub fn op_b() -> Int\n}\n\n\
+                 pub effects grp = <fx_b>\n";
+
+    // Entry file imports `a`'s `grp` as `ga` and `b`'s `op_b` without `b`'s `grp`:
+    // missing `fx_b` must not suggest `<ga>`.
+    let entry = "use a (grp as ga)\nuse b (op_b)\n\n\
+                 fn ok() <ga> {}\n\n\
+                 fn f() -> Int {\n  op_b()\n}\n\n\
+                 fn main() {\n  x = f()\n}\n";
+    let Err(found) = lower_project(entry.as_bytes(), &[("a", mod_a), ("b", mod_b)]) else {
+        panic!("accepted missing effect `fx_b`");
+    };
+    let err = found
+        .iter()
+        .find(|e| e.message.contains("needs the `fx_b` effect"))
+        .unwrap_or_else(|| panic!("expected missing fx_b error, got {found:?}"));
+    let fix = err.fix.as_deref().unwrap_or("");
+    assert!(
+        !fix.contains("<ga>"),
+        "fix suggested wrong module's group: {err:?}"
+    );
+    assert!(
+        fix.contains("<fx_b>"),
+        "fix should name missing effect `fx_b`: {err:?}"
+    );
+
+    // Non-entry module `m` imports `a`'s `grp` as `ga` and misses `fx_a`:
+    // the fix should suggest `m`'s in-scope alias `<ga>`.
+    let mod_m = "use a (grp as ga, op_a)\n\n\
+                 pub fn run() -> Int {\n  op_a()\n}\n";
+    let entry_m = "use m (run)\n\nfn main() {\n  x = run()\n}\n";
+    let Err(found) = lower_project(entry_m.as_bytes(), &[("a", mod_a), ("m", mod_m)]) else {
+        panic!("accepted missing effect in module `m`");
+    };
+    let err = found
+        .iter()
+        .find(|e| e.message.contains("needs the `fx_a` effect"))
+        .unwrap_or_else(|| panic!("expected missing fx_a error, got {found:?}"));
+    let fix = err.fix.as_deref().unwrap_or("");
+    assert!(
+        fix.contains("<ga>"),
+        "fix in non-entry module should suggest in-scope alias `<ga>`: {err:?}"
+    );
+}
+
+/// Top-level value and `for`-loop effect errors name an aliased effect as the
+/// module wrote it rather than by its declared name.
+fn aliased_effect_is_named_as_written_in_top_level_value_and_for_loop() {
+    let mod_a = "pub effect fx_a {\n  pub fn op_a() -> Int\n}\n";
+
+    let top_level = "use a (fx_a as fa, op_a)\n\n\
+                     x: Int = op_a()\n\n\
+                     fn main() {\n  y = x\n}\n";
+    let Err(found) = lower_project(top_level.as_bytes(), &[("a", mod_a)]) else {
+        panic!("accepted effect in top-level value");
+    };
+    assert!(
+        found
+            .iter()
+            .any(|e| e.message.contains("needs the `fa` effect") && !e.message.contains("`fx_a`")),
+        "expected alias `fa` in top-level value diagnostic, got {found:?}"
+    );
+
+    let in_for = "use a (fx_a as fa, op_a)\n\n\
+                  fn f() -> [3]Int <fa, alloc> {\n  for i { op_a() }\n}\n\n\
+                  fn main() <alloc> {\n  x = fa(op_a: { 1 }) { f() }\n}\n";
+    let Err(found) = lower_project(in_for.as_bytes(), &[("a", mod_a)]) else {
+        panic!("accepted effect in for loop");
+    };
+    assert!(
+        found
+            .iter()
+            .any(|e| e.message.contains("needs the `fa` effect") && !e.message.contains("`fx_a`")),
+        "expected alias `fa` in for-loop diagnostic, got {found:?}"
+    );
+}
+

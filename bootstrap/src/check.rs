@@ -5378,13 +5378,11 @@ fn held_by_the_compiler(module: &File) -> HashSet<&str> {
     .collect()
 }
 
-/// The file with the items of the modules it imports among its own. A name
-/// the file lists keeps its name. Every other name of a module is its own,
-/// written with the module after it, so that it is not the name of anything in
-/// the file or in another module, and the file cannot write it. A module that
-/// lists names of another writes them as that module does. Items are checked
-/// and compiled only when the program reaches them, as the file's are, and an
-/// item of a module of the standard library is not read until then.
+/// The file with the items of the modules it imports among its own, keeping
+/// every item under the name as defined and recording each module's imports in
+/// `Resolution` so scope lookups resolve names without rewriting tokens. Items
+/// are checked and compiled only when the program reaches them, as the file's
+/// are, and an item of a module of the standard library is not read until then.
 fn splice<'a>(
     mut file: File,
     mut modules: Vec<Module<'a>>,

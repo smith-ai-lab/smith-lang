@@ -617,16 +617,27 @@ impl<'a> Defs<'a> {
             if beyond.is_empty() || !named(missing, &beyond) {
                 return None;
             }
-            if module_of(g.pos) == module {
+            let g_mod = module_of(g.pos);
+            if g_mod == module {
                 return Some(g.name.clone());
             }
-            self.file
-                .uses
-                .iter()
-                .filter(|u| module_of(u.pos) == module)
-                .flat_map(|u| &u.names)
-                .find(|l| l.name == g.name)
-                .map(|l| l.alias.as_ref().map_or(&l.name, |(a, _)| a).clone())
+            if module == 0 {
+                self.resolution
+                    .entry_imports
+                    .iter()
+                    .find_map(|(written, (home, orig))| {
+                        (*home == g_mod && orig == &g.name).then(|| written.clone())
+                    })
+            } else {
+                self.resolution
+                    .modules
+                    .get(&module)?
+                    .imports
+                    .iter()
+                    .find_map(|(written, orig, home)| {
+                        (*home == g_mod && orig == &g.name).then(|| written.clone())
+                    })
+            }
         });
         match group {
             Some(g) => out.push(g),
@@ -942,11 +953,12 @@ impl<'a> Checker<'a> {
                 return;
             }
             body.missing.push(effect.clone());
+            let written = self.defs.effect_written_in(f.pos, effect);
             self.errors.push(
                 Error::new(
                     f.pos,
                     format!(
-                        "`{name}` is worked out when the program is built, so it carries no effect, and {what} at line {} needs the `{effect_name}` effect",
+                        "`{name}` is worked out when the program is built, so it carries no effect, and {what} at line {} needs the `{written}` effect",
                         pos.line,
                     ),
                 )
@@ -956,12 +968,11 @@ impl<'a> Checker<'a> {
         }
         // The rounds of a `for` have no order, and an effect has one.
         if self.fors > 0 && effect_name != "alloc" {
+            let written = self.defs.effect_written_in(pos, effect);
             self.errors.push(
                 Error::new(
                     pos,
-                    format!(
-                        "a `for` may only allocate, and {what} needs the `{effect_name}` effect",
-                    ),
+                    format!("a `for` may only allocate, and {what} needs the `{written}` effect"),
                 )
                 .with_fix("write a `loop`, which runs in order"),
             );
