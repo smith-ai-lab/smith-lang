@@ -222,23 +222,25 @@ fn every_project_ends_with_status_0_when_its_tests_pass_and_1_when_one_fails() {
 /// A wrong form of a test: what is written after its name, and what it
 /// is.
 const WRONG: [&str; 4] = [
-    "(n: Nat) -> Result[(), Failed]",
+    "(n: mut Nat) -> Result[(), Failed]",
     "() -> bool",
     "()",
     "() -> Result[Nat, Failed]",
 ];
 
-/// For every function named `test_` that takes a parameter or does not give
-/// `Result[(), Failed]`, `smith test` is refused with one error at its name,
-/// which names the form a test has.
+/// For every function named `test_` that has a `mut` parameter or does not
+/// give `Result[(), Failed]`, `smith test` is refused with one error at its
+/// name, which names the form a test has.
 fn a_test_that_takes_a_parameter_or_gives_another_type_is_refused_with_one_error_naming_the_form() {
     let generate = |g: &mut Gen| {
         let form = *g.pick(&WRONG);
         let name = format!("test_{}", g.pick(&["a", "sum", "wrong_form"]));
         let body = if form.contains("bool") {
             "true"
-        } else if form.ends_with("Failed]") {
+        } else if form.contains("Result[Nat") {
             ".ok(1)"
+        } else if form.ends_with("Failed]") {
+            "expect { true }"
         } else {
             ""
         };

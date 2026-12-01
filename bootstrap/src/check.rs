@@ -61,7 +61,7 @@ use crate::hash::{Map, Set};
 use crate::parser::outline::{Kind as PieceKind, Piece, outline};
 use crate::parser::{
     Arg, ArithOp, Arm, Bound, Call, Enum, Expr, File, Form, Function, Generic, Impl, Lambda, Loop,
-    Match, Over, Part, Pattern, Qualified, Range, Stmt, Struct, Trait, Type, Use,
+    Match, Over, Param, Part, Pattern, Qualified, Range, Stmt, Struct, Trait, Type, Use,
 };
 use effects_with_and_try::{
     BUILT, BUILT_IN_EFFECTS, Effect, LIBRARY_EFFECTS, check_groups, declarations, is_arena_call,
@@ -3360,7 +3360,11 @@ fn check_file(
     for &item in &reached {
         match item {
             Item::Fn(f) if defs.is_operation(f) => {}
-            Item::Fn(f) => checker.body(Template::Free(f)),
+            Item::Fn(f) => {
+                if check_property_params(&defs, f, &mut checker.errors) {
+                    checker.body(Template::Free(f));
+                }
+            }
             Item::Impl(i) if !unbuilt.contains(&i) => {
                 if let Some(info) = &defs.impls[i] {
                     for (fi, at) in info.fns.iter().enumerate() {
@@ -5626,6 +5630,9 @@ fn splice<'a>(
             }
         }
     }
+    if resolution.module_named("std.random").is_some() {
+        expand_properties(&mut file);
+    }
     let items = Items(
         (namings.iter())
             .filter(|naming| naming.standard)
@@ -5649,6 +5656,243 @@ fn splice<'a>(
             failed: false,
         },
     )
+}
+
+/// Rewrites each `smith_test_<k>` wrapper for a typed-parameter property so it
+/// takes `smith_key: take Key@std.random`, splits the key for each parameter,
+/// and draws each argument with `random@std.random`.
+fn expand_properties(file: &mut File) {
+    let mut targets: Map<(usize, String), Vec<(bool, String)>> = Map::default();
+    for f in &file.functions {
+        if f.name.starts_with("test_") && !f.params.is_empty() && !of_prelude(f.pos) {
+            targets.insert(
+                (module_of(f.pos), f.name.clone()),
+                f.params
+                    .iter()
+                    .map(|p| (p.by_name, p.name.clone()))
+                    .collect(),
+            );
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    const MADE: usize = 1 << 24;
+    let mut made = 0usize;
+    let mut place = |at: Pos| {
+        made += 1;
+        Pos {
+            line: at.line,
+            col: MADE + made,
+        }
+    };
+    for f in &mut file.functions {
+        if !f.name.starts_with("smith_test_") || !f.params.is_empty() {
+            continue;
+        }
+        let Some(f) = Arc::get_mut(f) else {
+            continue;
+        };
+        let Some(Stmt::Expr(Expr::Match(m))) = f.body.last_mut() else {
+            continue;
+        };
+        let Expr::Call(c) = &mut m.of else {
+            continue;
+        };
+        if !c.args.is_empty() || c.qualifier.is_some() || c.through.is_some() {
+            continue;
+        }
+        let Some(params) = targets.get(&(module_of(f.pos), c.callee.clone())) else {
+            continue;
+        };
+        let at = f.pos;
+        let p = place(at);
+        f.params.push(Param {
+            name: "smith_key".to_string(),
+            pos: p,
+            ty: Type {
+                name: "Key@std.random".to_string(),
+                pos: p,
+                args: Vec::new(),
+                function: false,
+                range: None,
+                statement: None,
+                sizes: Vec::new(),
+            },
+            default: None,
+            take: true,
+            mutable: false,
+            takes: Vec::new(),
+            muts: Vec::new(),
+            effects: Vec::new(),
+            by_name: false,
+        });
+        let n = params.len();
+        let mut prefix = Vec::with_capacity(n.saturating_sub(1));
+        for i in 0..n.saturating_sub(1) {
+            let from = if i == 0 {
+                "smith_key".to_string()
+            } else {
+                format!("smith_rest_{i}")
+            };
+            let own = format!("smith_key_{i}");
+            let next = if i + 2 == n {
+                format!("smith_key_{}", n - 1)
+            } else {
+                format!("smith_rest_{}", i + 1)
+            };
+            let tp = place(at);
+            let p1 = place(at);
+            let p2 = place(at);
+            let cp = place(at);
+            let ap = place(at);
+            prefix.push(Stmt::Destructure {
+                pattern: Pattern::Tuple {
+                    pos: tp,
+                    items: vec![
+                        Pattern::Bind {
+                            name: own,
+                            pos: p1,
+                            var: None,
+                        },
+                        Pattern::Bind {
+                            name: next,
+                            pos: p2,
+                            var: None,
+                        },
+                    ],
+                },
+                ty: None,
+                value: Expr::Call(Call {
+                    through: None,
+                    qualifier: None,
+                    type_args: Vec::new(),
+                    callee: "split@std.random".to_string(),
+                    pos: cp,
+                    name_pos: cp,
+                    args: vec![Arg {
+                        name: None,
+                        value: Expr::Name {
+                            name: from,
+                            pos: ap,
+                        },
+                        after: false,
+                        mutable: None,
+                        given_back: false,
+                        keeps: false,
+                        take: Some(ap),
+                        written: true,
+                    }],
+                    end: cp,
+                }),
+            });
+        }
+        for (i, (by_name, param_name)) in params.iter().enumerate() {
+            let key_name = if n == 1 {
+                "smith_key".to_string()
+            } else {
+                format!("smith_key_{i}")
+            };
+            let cp = place(at);
+            let ap = place(at);
+            c.args.push(Arg {
+                name: by_name.then(|| (param_name.clone(), cp)),
+                value: Expr::Call(Call {
+                    through: None,
+                    qualifier: Some(("Random@std.random".to_string(), cp)),
+                    type_args: Vec::new(),
+                    callee: "random".to_string(),
+                    pos: cp,
+                    name_pos: cp,
+                    args: vec![Arg {
+                        name: None,
+                        value: Expr::Name {
+                            name: key_name,
+                            pos: ap,
+                        },
+                        after: false,
+                        mutable: None,
+                        given_back: false,
+                        keeps: false,
+                        take: Some(ap),
+                        written: true,
+                    }],
+                    end: cp,
+                }),
+                after: false,
+                mutable: None,
+                given_back: false,
+                keeps: false,
+                take: None,
+                written: true,
+            });
+        }
+        if !prefix.is_empty() {
+            let rest = std::mem::take(&mut f.body);
+            prefix.extend(rest);
+            f.body = prefix;
+        }
+    }
+}
+
+/// Checks that every typed parameter of a property has `Random`, reporting an
+/// error at the parameter that names the parameter and its type when one does
+/// not. Returns `false` when any parameter failed so the generated wrapper body
+/// is skipped without a duplicate error.
+fn check_property_params(defs: &Defs, f: usize, errors: &mut Vec<Error>) -> bool {
+    let wrapper = &defs.file.functions[f];
+    if !wrapper.name.starts_with("smith_test_")
+        || wrapper.params.len() != 1
+        || wrapper.params[0].ty.name != "Key@std.random"
+    {
+        return true;
+    }
+    let Some(Stmt::Expr(Expr::Match(m))) = wrapper.body.last() else {
+        return true;
+    };
+    let Expr::Call(c) = &m.of else {
+        return true;
+    };
+    let Some(target_idx) = defs
+        .function_names
+        .get_in(module_of(wrapper.pos), &c.callee)
+    else {
+        return true;
+    };
+    let Some(random) = defs.random else {
+        return true;
+    };
+    let target = &defs.file.functions[target_idx];
+    let sig = &defs.signatures[target_idx];
+    let scope = Scope::default();
+    let mut ok = true;
+    for (p, (_, ty)) in target.params.iter().zip(&sig.params) {
+        if *ty == Ty::Unknown {
+            ok = false;
+            continue;
+        }
+        match defs.meets_types(random, std::slice::from_ref(ty), &scope, &mut Vec::new()) {
+            Found::No => {
+                ok = false;
+                let because = defs.because(random, ty, &scope);
+                errors.push(Error::new(
+                    p.pos,
+                    format!(
+                        "parameter `{}` of `{}` has type `{}`, which has no implementation of `Random`{because}",
+                        p.name,
+                        target.name,
+                        defs.text(ty, &scope),
+                    ),
+                ));
+            }
+            Found::Two(a, b) => {
+                ok = false;
+                errors.push(defs.ambiguous(p.pos, a, b));
+            }
+            Found::Yes(..) | Found::Unknown => {}
+        }
+    }
+    ok
 }
 
 /// The items of `found` among the file's, but for the names the compiler

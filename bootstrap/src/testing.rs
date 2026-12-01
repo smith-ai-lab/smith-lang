@@ -26,19 +26,27 @@ pub fn is_test_file(name: &str) -> bool {
         .is_some_and(|stem| !stem.is_empty() && !stem.contains('.'))
 }
 
-/// A test of a file: its name, the effects it lists, and, for a property,
-/// the name the file gives `Key`, which it takes.
+/// How a test gets its inputs: none for an example, a `Key` it takes, or typed
+/// parameters drawn from a split key with `random`.
+enum Kind {
+    Example,
+    Key(String),
+    Typed,
+}
+
+/// A test of a file: its name, the effects it lists, and how it gets its
+/// inputs.
 pub struct Test {
     pub name: String,
     effects: Vec<String>,
-    key: Option<String>,
+    kind: Kind,
 }
 
 impl Test {
-    /// Whether the test is a property: one that takes a `Key`, and runs
-    /// `RUNS` times, each with a key of its own.
+    /// Whether the test is a property: one that takes a `Key` or typed
+    /// parameters, and runs `RUNS` times, each with a key of its own.
     pub fn is_property(&self) -> bool {
-        self.key.is_some()
+        !matches!(self.kind, Kind::Example)
     }
 }
 
@@ -69,7 +77,11 @@ pub fn read(source: &str) -> Result<Tests, Vec<Error>> {
         });
     };
     let failed = failed_name(&file);
-    let key = listed(&file, &["std", "random"], "Key").unwrap_or_else(|| "Key".to_string());
+    let key = listed(&file, &["std", "random"], "Key").or_else(|| {
+        let local = file.structs.iter().any(|s| s.name == "Key")
+            || file.enums.iter().any(|e| e.name == "Key");
+        (!local).then(|| "Key".to_string())
+    });
     let mut tests = Vec::new();
     let mut errors = Vec::new();
     for f in file
@@ -77,19 +89,29 @@ pub fn read(source: &str) -> Result<Tests, Vec<Error>> {
         .iter()
         .filter(|f| f.name.starts_with("test_"))
     {
-        let takes_key = match f.params.as_slice() {
-            [] => Some(false),
-            [p] if p.take && p.ty.name == key && p.ty.args.is_empty() && !p.ty.function => {
-                Some(true)
+        let kind = if !f.generics.is_empty()
+            || f.params.iter().any(|p| p.mutable || p.default.is_some())
+        {
+            None
+        } else {
+            match f.params.as_slice() {
+                [] => Some(Kind::Example),
+                [p] if p.take
+                    && key.as_deref() == Some(p.ty.name.as_str())
+                    && p.ty.args.is_empty()
+                    && !p.ty.function =>
+                {
+                    Some(Kind::Key(key.clone().expect("matched")))
+                }
+                _ => Some(Kind::Typed),
             }
-            _ => None,
         };
-        let (Some(takes_key), true) = (takes_key, gives_result(f, &failed)) else {
+        let (Some(kind), true) = (kind, gives_result(f, &failed)) else {
             errors.push(
                 Error::new(
                     f.pos,
                     format!(
-                        "`{}` is named as a test, and a test takes nothing, or a `Key` it takes, and gives `Result[(), Failed]`",
+                        "`{}` is named as a test, and a test takes nothing, a `Key` it takes, or typed parameters, and gives `Result[(), Failed]`",
                         f.name
                     ),
                 )
@@ -100,7 +122,7 @@ pub fn read(source: &str) -> Result<Tests, Vec<Error>> {
         tests.push(Test {
             name: f.name.clone(),
             effects: f.effects.iter().map(|(e, _)| e.clone()).collect(),
-            key: takes_key.then(|| key.clone()),
+            kind,
         });
     }
     let listed: Vec<&String> = tests.iter().flat_map(|t| &t.effects).collect();
@@ -193,9 +215,9 @@ impl Tests {
         for (k, name) in chosen {
             let test = self.test(name);
             let effects = with_alloc(&test.effects);
-            let (param, arg) = match &test.key {
-                Some(key) => (format!("smith_key: take {key}"), "take smith_key"),
-                None => (String::new(), ""),
+            let (param, arg) = match &test.kind {
+                Kind::Key(key) => (format!("smith_key: take {key}"), "take smith_key"),
+                Kind::Example | Kind::Typed => (String::new(), ""),
             };
             t.push_str(&format!(
                 "\npub fn smith_test_{k}({param}) -> Result[(), str] <{}> {{\n  match {name}({arg}) {{\n    .ok(smith_test_passed) {{ .ok(()) }}\n    .err(smith_test_failed) {{\n      smith_test_sides = match smith_test_failed.sides {{\n        .some(smith_test_two) {{ \"\\n  left:  {{smith_test_two.left}}\\n  right: {{smith_test_two.right}}\" }}\n        .none {{ \"\" }}\n      }}\n      .err(\"{{smith_test_failed.path}}:{{smith_test_failed.line}}:{{smith_test_failed.column}}: expected {{smith_test_failed.check}}{{smith_test_sides}}\")\n    }}\n  }}\n}}\n",
