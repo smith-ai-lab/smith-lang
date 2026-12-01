@@ -160,7 +160,9 @@ fn main() <console, alloc> {
 "
         .to_string(),
     );
-    let library: Vec<(&str, &str)> = ["bits", "console", "dns", "instant", "int", "list", "net", "task", "text", "time"]
+    let library: Vec<(&str, &str)> = [
+        "bits", "console", "dns", "instant", "int", "list", "net", "task", "text", "time", "utf8",
+    ]
         .into_iter()
         .map(|module| (module, smith::library_text(module)))
         .collect();
