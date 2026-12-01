@@ -6,6 +6,7 @@ status: partial
 built:
   - "`loop i in a..b` over whole numbers of one type, whose counter `arith` knows is in range of a `mut` list's `size` as of any other, which runs in order, ended by `break`"
   - "`loop v in xs` over a `List` of any type, which gives `v` each element from the first to the last, once each, over the list the loop began with, which a `mut` list assigned in the block does not change, and ended by `break` or left by `return`; the scalar form of its round is one comparison and one load, with no call and no check of the index"
+  - "`loop x in take xs` over a `List` the function owns, which gives `xs` away and gives each round ownership of its element, once each in order; `break` and `return` drop the remaining elements and are refused when the element type has no `Discard`; the scalar form of a round is one comparison and one load, with no call, no copy of the element, and no check of the index"
   - "`loop v in x` over a `str`, which gives `v` each byte of it, and over a type of a program's own that implements [`Iterate`](iterate.md)"
   - "`loop i in a..b` written only where `arith` proves `a <= b`, as [Ranges and slices](ranges.md#a-range-is-ordered) says, so `0..n` needs nothing written and `loop i in 5..2` is refused"
   - "not a `loop` over an array or `reversed`, or a counter whose type is a range"
@@ -264,6 +265,46 @@ fn before_zero(a: [4]Byte) -> u64 {
 
 `before_zero([5, 7, 0, 3])` is `2`.
 
+## Using up a list with `take`
+
+`loop v in xs` lends each element, so a block cannot take an element whose type has no [`Copy`](ownership.md). `loop x in take xs` takes the list and gives each round ownership of its element, once each, from the first to the last.
+
+```
+use std.int (wrapping_add)
+
+struct Ticket {
+  id: Nat
+}
+
+without Copy for Ticket
+without Discard for Ticket
+
+fn redeem(t: take Ticket) -> Nat
+
+fn redeem_all(ts: take List[Ticket]) -> Nat {
+  mut total: Nat = 0
+  loop t in take ts {
+    total = wrapping_add(total, redeem(take t))
+  }
+  total
+}
+```
+
+`ts` is given away by the loop, so using `ts` after it is refused as any use after a give-away is. `take` needs a `List` the function owns: over a lent list, a field of a lent value, or a `Slice`, it is refused.
+
+In each round `t` is owned by the block, as a parameter marked [`take`](take.md) is. Where its type has no [`Discard`](resources.md), every path through the round must take it, and leaving the loop early with `break` or `return` is refused because the elements not yet given would be dropped.
+
+```
+fn stop_early(ts: take List[Ticket]) {
+  loop t in take ts {
+    _ = redeem(take t)
+    break
+  }
+}
+```
+
+This is refused at `break`: "the elements of `ts` after this one would be dropped, and a `Ticket` cannot be dropped, as it has no `Discard`". Where the element type has `Discard`, `break` and `return` drop the remaining elements once each.
+
 ## Going backward
 
 A range goes up, and `loop i in 5..0` is refused: "cannot prove that `5 <= 0`, which the range `5..0` needs". Going backward is written with a reversed range.
@@ -287,6 +328,7 @@ This prints `2`, `1`, and `0`.
 | `loop i in a..b` where `a <= b` is not proven | Refused |
 | `loop i in reversed(a..b) { e }` | The same numbers, from the last to the first |
 | `loop v in x { e }` | The block with `v` as each element of the array `x`, in order |
+| `loop x in take xs { e }` | Takes the list `xs` and runs the block with `x` owning each element, in order |
 | `loop i in a..b invariant e { e2 }` | The same, with `e` proven before the first pass and at the end of each pass, and known in the block and after the loop |
 | `break` | Ends the nearest `loop` |
 

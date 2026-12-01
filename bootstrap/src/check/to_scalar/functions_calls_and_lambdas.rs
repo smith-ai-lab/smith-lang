@@ -1645,6 +1645,10 @@ impl<'a> Lowering<'a> {
         };
         let items = items.clone();
         items.iter().any(|item| {
+            if let Some(rest) = out.take_rest.iter().find(|r| r.name == item.name) {
+                let handles = self.holds_handle(&rest.elem, &mut Vec::new());
+                return !self.holds_none(&rest.elem) || handles;
+            }
             let Some(at) = out.find(&item.name) else {
                 return false;
             };

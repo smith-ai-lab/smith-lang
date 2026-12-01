@@ -57,16 +57,10 @@ impl<'a> Lowering<'a> {
         (Ty::Nothing, Vec::new())
     }
 
-    /// Lowers a `loop`. Each round is the block `head`, which takes the
-    /// number it is on, when the `loop` runs over a range, and the values
-    /// of the names the body assigns, and goes to the next round, or leaves
-    /// when the range is used up. A `break` leaves too, and the blocks that
-    /// leave meet in one, which gives the names their values after the
-    /// `loop`. For the `loop` of a `for`, `keep` is where the array is built
-    /// and the type of its element: the counter runs from 0 to the size, and
-    /// what the block gives on each round is written to the element at the
-    /// counter.
-    pub(super) fn round(&mut self, out: &mut Out<'a>, l: &'a Loop, keep: Option<Keep>, env: &[Ty]) {
+    /// The bindings in `out.frames` that `body` (or an active lambda, handler,
+    /// or scheduler) may assign, and therefore must be carried as loop header
+    /// parameters.
+    fn carried_of(&mut self, out: &mut Out<'a>, body: &'a [Stmt]) -> Vec<(usize, usize)> {
         // A name is a `mut` of the frame it is written in, so a name that
         // the body assigns is of this frame, and one that a lambda assigns
         // is of the frame the lambda is written in. A lambda written outside
@@ -84,7 +78,7 @@ impl<'a> Lowering<'a> {
                 })
                 .collect()
         };
-        let mut assigned: Vec<(usize, &str)> = (names_of(&l.body).into_iter())
+        let mut assigned: Vec<(usize, &str)> = (names_of(body).into_iter())
             .map(|name| (out.at, name))
             .collect();
         for bound in out.frames.iter().flatten() {
@@ -92,8 +86,6 @@ impl<'a> Lowering<'a> {
                 Some(Func::Lambda(lambda, frame, _)) => {
                     assigned.extend(names_of(&lambda.body).into_iter().map(|n| (*frame, n)));
                 }
-                // The block of a `loop` over a value assigns what it keeps
-                // of a `return` as well.
                 // The block of a `loop` over a value assigns what it keeps of
                 // a `return`, and the names it assigns itself, which a loop
                 // in the block that is being lowered does not carry for it,
@@ -136,6 +128,20 @@ impl<'a> Lowering<'a> {
                 }
             }
         }
+        carried
+    }
+
+    /// Lowers a `loop`. Each round is the block `head`, which takes the
+    /// number it is on, when the `loop` runs over a range, and the values
+    /// of the names the body assigns, and goes to the next round, or leaves
+    /// when the range is used up. A `break` leaves too, and the blocks that
+    /// leave meet in one, which gives the names their values after the
+    /// `loop`. For the `loop` of a `for`, `keep` is where the array is built
+    /// and the type of its element: the counter runs from 0 to the size, and
+    /// what the block gives on each round is written to the element at the
+    /// counter.
+    pub(super) fn round(&mut self, out: &mut Out<'a>, l: &'a Loop, keep: Option<Keep>, env: &[Ty]) {
+        let carried = self.carried_of(out, &l.body);
         let held = |out: &Out<'a>| -> Vec<form::Value> {
             (carried.iter())
                 .flat_map(|&(f, at)| out.frames[f][at].values.clone())
@@ -250,6 +256,101 @@ impl<'a> Lowering<'a> {
         let last = out.current;
         out.blocks[last].end = form::End::Jump(form::Jump { block: head, args });
         let after: Vec<form::Type> = types[counter_len..].to_vec();
+        let joined = out.join(&after, round.leaving);
+        let mut at_param = 0;
+        for (f, at) in carried {
+            let size = out.frames[f][at].values.len();
+            out.frames[f][at].values = joined[at_param..at_param + size].to_vec();
+            at_param += size;
+        }
+    }
+
+    /// Lowers `loop x in take xs`: one comparison and one load per round, with
+    /// no call and no bounds check. Each round owns its element; `break`,
+    /// `return`, and cancellation drop or close the remaining elements
+    /// (`i + 1 .. len`) via `out.take_rest`.
+    pub(super) fn take_loop(&mut self, out: &mut Out<'a>, l: &'a Loop, o: &'a Over, env: &[Ty]) {
+        let (Ty::List(of), list_values) = self.expr(out, &o.value, env) else {
+            unreachable!("checked")
+        };
+        let elem_ty = of[0].clone();
+        let ptr = list_values[0];
+        let len = list_values[1];
+        let scalars = self.scalars(&elem_ty);
+        let (places, stride) = form::element(&scalars);
+        let places: Vec<(form::Type, u64)> = scalars.into_iter().zip(places).collect();
+        let carried = self.carried_of(out, &l.body);
+        let held = |out: &Out<'a>| -> Vec<form::Value> {
+            (carried.iter())
+                .flat_map(|&(f, at)| out.frames[f][at].values.clone())
+                .collect()
+        };
+        let start = held(out);
+        let word = form::Type::Int(form::Bits::B64);
+        let mut types: Vec<form::Type> = Vec::with_capacity(1 + start.len());
+        types.push(word);
+        types.extend(start.iter().map(|v| out.types[v.0]));
+        let head = out.new_block();
+        let params: Vec<form::Value> = types.iter().map(|t| out.fresh(*t)).collect();
+        out.blocks[head].params = params.clone();
+        let zero = out.int(form::Bits::B64, 0);
+        let mut args = Vec::with_capacity(1 + start.len());
+        args.push(zero);
+        args.extend(start);
+        let before = out.current;
+        out.blocks[before].end = form::End::Jump(form::Jump { block: head, args });
+        out.current = head;
+        let mut at_param = 1;
+        for &(f, at) in &carried {
+            let size = out.frames[f][at].values.len();
+            out.frames[f][at].values = params[at_param..at_param + size].to_vec();
+            at_param += size;
+        }
+        let mut round = Round {
+            carried: carried.clone(),
+            leaving: Vec::new(),
+            body: false,
+        };
+        let names = out.names().len();
+        let i = params[0];
+        let below = out.compare(form::Compare::LessU, i, len);
+        let [leave, inside] = out.switch(below, 2)[..] else {
+            unreachable!("two cases")
+        };
+        out.current = leave;
+        self.drop_at(out, Site::Done(addr(l)));
+        round.leaving.push((out.current, held(out)));
+        out.current = inside;
+        let elem_values = if places.is_empty() {
+            Vec::new()
+        } else {
+            let stride_val = out.int(form::Bits::B64, i128::from(stride));
+            let offset = out.binary(form::Binary::Mul, i, stride_val);
+            let at = out.binary(form::Binary::Add, ptr, offset);
+            self.load(out, at, &places)
+        };
+        out.define(&o.name, elem_ty.clone(), elem_values);
+        out.take_rest.push(TakeRest {
+            name: rest_name(l),
+            elem: elem_ty,
+            ptr,
+            len,
+            index: i,
+            stride,
+        });
+        out.loops.push(round);
+        let _ = self.block(out, &l.body, env);
+        self.drop_at(out, Site::Round(addr(l)));
+        out.take_rest.pop();
+        let round = out.loops.pop().expect("pushed");
+        out.names_mut().truncate(names);
+        let one = out.int(form::Bits::B64, 1);
+        let next = out.binary(form::Binary::Add, i, one);
+        let mut args = held(out);
+        args.insert(0, next);
+        let last = out.current;
+        out.blocks[last].end = form::End::Jump(form::Jump { block: head, args });
+        let after: Vec<form::Type> = types[1..].to_vec();
         let joined = out.join(&after, round.leaving);
         let mut at_param = 0;
         for (f, at) in carried {

@@ -118,7 +118,7 @@ case       = "." IDENT [ "(" [ args ] ")" ] ;
 if         = "if" expr block [ "else" ( block | if ) ] ;
 match      = "match" expr "{" { pattern block } "}" ;
 for        = "for" IDENT { "," IDENT } block ;
-loop       = "loop" [ ( IDENT | tuple_pat ) "in" expr { "invariant" expr } | "decreases" expr { "," expr } ] block ;
+loop       = "loop" [ ( IDENT | tuple_pat ) "in" [ "take" ] expr { "invariant" expr } | "decreases" expr { "," expr } ] block ;
 lambda     = [ "fn" [ generics ] "(" lambda_arg { "," lambda_arg } ")" [ "->" type ] ] block ;
 lambda_arg = ( IDENT | tuple_pat ) [ ":" [ "mut" ] type ] ;   (* `mut` before the type of a parameter the lambda changes for its caller *)
 

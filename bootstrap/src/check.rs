@@ -2498,6 +2498,13 @@ fn written_with(s: &dyn Fn(&str) -> Option<String>, e: &Expr) -> String {
                 written_with(s, &r.from),
                 written_with(s, &r.to)
             ),
+            (None, Some(o)) if o.take.is_some() => {
+                format!(
+                    "loop {} in take {} {{ ... }}",
+                    o.name,
+                    written_with(s, &o.value)
+                )
+            }
             (None, Some(o)) => {
                 format!("loop {} in {} {{ ... }}", o.name, written_with(s, &o.value))
             }
@@ -3781,85 +3788,86 @@ fn reach(
         // passed as a value by its name.
         // A name of a parameter is the parameter in the function, so it is no
         // function of the module that has one of that name.
-        let called =
-            |values: Vec<&Expr>, params: &[crate::parser::Param], found: &mut Vec<Item>| {
-                let all = exprs(values.iter().copied());
-                for &e in &all {
-                    if let Expr::Field { of, .. } = e
-                        && let Expr::Name { name, pos } = &**of
-                    {
-                        type_name(name, *pos, found);
-                    }
-                    if let Expr::Name { name, pos } = e {
-                        if matches!(name.as_str(), "true" | "false") {
-                            built("bool", found);
-                        } else if let Some(f) = names.function_at(resolution, *pos, name)
-                            && !params.iter().any(|p| p.name == *name)
-                        {
-                            found.push(Item::Fn(f));
-                        }
-                    }
-                    // A `loop` over a value runs the `each` of its `Iterate`.
-                    if matches!(e, Expr::Loop(l) if l.over.is_some()) {
-                        built("Iterate", found);
-                    }
-                    // Indexing a value runs the `at` of its `Index`.
-                    if matches!(e, Expr::Index { .. })
-                        && let Some(Item::Trait(k)) = names.types.get_prelude("Index")
-                        && of_trait.contains_key(&k)
-                    {
-                        found.push(Item::Trait(k));
-                    }
-                    if let Expr::Match(m) = e {
-                        for arm in &m.arms {
-                            pattern_types_in(&arm.pattern, &mut |name, pos| {
-                                type_name(name, pos, found);
-                            });
-                        }
-                    }
+        let called = |values: Vec<&Expr>,
+                      params: &[crate::parser::Param],
+                      found: &mut Vec<Item>| {
+            let all = exprs(values.iter().copied());
+            for &e in &all {
+                if let Expr::Field { of, .. } = e
+                    && let Expr::Name { name, pos } = &**of
+                {
+                    type_name(name, *pos, found);
                 }
-                let calls = all.iter().filter_map(|e| match e {
-                    Expr::Call(call) => Some(call),
-                    _ => None,
-                });
-                for call in calls {
-                    // The types a call writes after its trait are named.
-                    for t in call.type_args.iter().filter_map(traits::expr_type) {
-                        type_names_in(&t, &mut |name, pos| type_name(name, pos, found));
-                    }
-                    if let Some((q, pos)) = &call.qualifier {
-                        type_name(q, *pos, found);
-                        continue;
-                    }
-                    let name = call.callee.as_str();
-                    if let Some(f) = names.function_at(resolution, call.name_pos, name)
-                        && !params.iter().any(|p| p.name == name)
+                if let Expr::Name { name, pos } = e {
+                    if matches!(name.as_str(), "true" | "false") {
+                        built("bool", found);
+                    } else if let Some(f) = names.function_at(resolution, *pos, name)
+                        && !params.iter().any(|p| p.name == *name)
                     {
                         found.push(Item::Fn(f));
-                        type_name(name, call.name_pos, found);
-                        continue;
-                    }
-                    type_name(name, call.name_pos, found);
-                    // A handler of an effect is given values of the types its
-                    // operations write, which no name in the program may say.
-                    if let Some(idx) =
-                        resolve_effect_index(resolution, &names.effects, call.name_pos, name)
-                    {
-                        let effect = &file.effects[idx];
-                        let home = module_of(effect.pos);
-                        for f in file.functions.iter().filter(|f| {
-                            crate::parser::is_operation(f)
-                                && module_of(f.pos) == home
-                                && effect.operations.contains(&f.name)
-                        }) {
-                            types_named(f, &mut |name, pos| type_name(name, pos, found));
-                        }
-                    }
-                    for (k, _) in names.trait_fns_at(file, resolution, call.name_pos, name) {
-                        found.push(Item::Trait(k));
                     }
                 }
-            };
+                // A `loop` over a value runs the `each` of its `Iterate`.
+                if matches!(e, Expr::Loop(l) if l.over.as_ref().is_some_and(|o| o.take.is_none())) {
+                    built("Iterate", found);
+                }
+                // Indexing a value runs the `at` of its `Index`.
+                if matches!(e, Expr::Index { .. })
+                    && let Some(Item::Trait(k)) = names.types.get_prelude("Index")
+                    && of_trait.contains_key(&k)
+                {
+                    found.push(Item::Trait(k));
+                }
+                if let Expr::Match(m) = e {
+                    for arm in &m.arms {
+                        pattern_types_in(&arm.pattern, &mut |name, pos| {
+                            type_name(name, pos, found);
+                        });
+                    }
+                }
+            }
+            let calls = all.iter().filter_map(|e| match e {
+                Expr::Call(call) => Some(call),
+                _ => None,
+            });
+            for call in calls {
+                // The types a call writes after its trait are named.
+                for t in call.type_args.iter().filter_map(traits::expr_type) {
+                    type_names_in(&t, &mut |name, pos| type_name(name, pos, found));
+                }
+                if let Some((q, pos)) = &call.qualifier {
+                    type_name(q, *pos, found);
+                    continue;
+                }
+                let name = call.callee.as_str();
+                if let Some(f) = names.function_at(resolution, call.name_pos, name)
+                    && !params.iter().any(|p| p.name == name)
+                {
+                    found.push(Item::Fn(f));
+                    type_name(name, call.name_pos, found);
+                    continue;
+                }
+                type_name(name, call.name_pos, found);
+                // A handler of an effect is given values of the types its
+                // operations write, which no name in the program may say.
+                if let Some(idx) =
+                    resolve_effect_index(resolution, &names.effects, call.name_pos, name)
+                {
+                    let effect = &file.effects[idx];
+                    let home = module_of(effect.pos);
+                    for f in file.functions.iter().filter(|f| {
+                        crate::parser::is_operation(f)
+                            && module_of(f.pos) == home
+                            && effect.operations.contains(&f.name)
+                    }) {
+                        types_named(f, &mut |name, pos| type_name(name, pos, found));
+                    }
+                }
+                for (k, _) in names.trait_fns_at(file, resolution, call.name_pos, name) {
+                    found.push(Item::Trait(k));
+                }
+            }
+        };
         let function = |f: &Function, found: &mut Vec<Item>| {
             types_named(f, &mut |name, pos| type_name(name, pos, found));
             let defaults = f.params.iter().filter_map(|p| p.default.as_ref());
@@ -5871,7 +5879,9 @@ fn names_in_expressions(values: Vec<&Expr>, out: &mut dyn FnMut(&str, Pos, Ask))
                 Some((q, pos)) => out(q, *pos, Ask::Any),
                 None => out(&call.callee, call.name_pos, Ask::Any),
             },
-            Expr::Loop(l) if l.over.is_some() => out("Iterate", Pos::START, Ask::Any),
+            Expr::Loop(l) if l.over.as_ref().is_some_and(|o| o.take.is_none()) => {
+                out("Iterate", Pos::START, Ask::Any)
+            }
             Expr::Index { .. } => out("Index", Pos::START, Ask::Any),
             Expr::Match(m) => {
                 for arm in &m.arms {
@@ -7277,6 +7287,7 @@ impl<'a> Typed<'a> {
             }
             if let Expr::Loop(l) = e
                 && let Some(o) = &l.over
+                && o.take.is_none()
                 && let Some(callee) = self.each_of(o, &instance.args)
             {
                 out.push((l.pos, callee));

@@ -248,6 +248,9 @@ pub(super) enum Site {
     Arm(usize),
     /// Where a loop over a range ends because the range does.
     Done(usize),
+    /// At the end of a round of `loop x in take xs` whose body is empty, where
+    /// the element ends.
+    Round(usize),
     /// After a call, where the task may be asked to end and the function leaves
     /// at once: what the function owns and has not handed on.
     Cancel(usize),
@@ -273,6 +276,12 @@ pub(super) struct Drops {
 /// The name a loop over a value that is not a name keeps it in.
 pub(super) fn held_name(l: &Loop) -> String {
     format!("<over {}>", addr(l))
+}
+
+/// The name a `loop x in take xs` uses for the elements of `xs` not yet given,
+/// which are dropped or closed on `break`, `return`, or cancellation.
+pub(super) fn rest_name(l: &Loop) -> String {
+    format!("<rest {}>", addr(l))
 }
 
 /// Whether a pattern binds a name.
@@ -445,6 +454,18 @@ enum Flow<'e> {
     Returned,
     /// It is the argument of a parameter marked `take` of the function.
     Taken(&'e str),
+    /// It is the list taken by `loop x in take xs`.
+    LoopTake,
+}
+
+/// An active loop being checked, for `break` exits and `loop x in take xs`
+/// remaining-element checks.
+struct BreakFrame {
+    depth: usize,
+    exits: Vec<(Moved, usize)>,
+    /// For `loop x in take xs` whose element type has no `Discard`: the written
+    /// list place (if any) and the element type.
+    undiscardable: Option<(Option<String>, Ty)>,
 }
 
 /// The most rounds a loop's body is read, which is far more than it needs.
@@ -526,7 +547,7 @@ struct Walk<'a> {
     lent: HashMap<String, String>,
     /// The states at each `break` of the loops being read, innermost last,
     /// each with the address of the `break`, and how deep the loop's block is.
-    breaks: Vec<(usize, Vec<(Moved, usize)>)>,
+    breaks: Vec<BreakFrame>,
     /// The lambdas being read, innermost last.
     inside: Vec<Frame>,
     /// The names that were used after they were given away.
@@ -1107,6 +1128,7 @@ impl<'a> Walk<'a> {
                 Flow::Returned => "returned".to_string(),
                 Flow::Stored => "stored".to_string(),
                 Flow::Taken(callee) => format!("passed to the `take` parameter of `{callee}`"),
+                Flow::LoopTake => "taken by `loop`".to_string(),
                 Flow::Lend => unreachable!("checked"),
             };
             let whole = if path.1.is_empty() {
@@ -1171,6 +1193,7 @@ impl<'a> Walk<'a> {
                     Flow::Taken(callee) => {
                         format!("passed to the `take` parameter of `{callee}`")
                     }
+                    Flow::LoopTake => "taken by `loop`".to_string(),
                     Flow::Lend | Flow::Bind => unreachable!("handled above"),
                 };
                 let whole = if path.1.is_empty() {
@@ -1366,15 +1389,32 @@ impl<'a> Walk<'a> {
                 self.looping(st, &f.round);
                 None
             }
-            Expr::Break { .. } => {
+            Expr::Break { pos } => {
+                // Leaving a `loop x in take xs` early drops the elements not yet
+                // given, which is refused when the element type has no `Discard`.
+                if let Some((target, elem_ty)) =
+                    self.breaks.last().and_then(|f| f.undiscardable.clone())
+                {
+                    let desc = self.defs.describe(&elem_ty, self.scope);
+                    let of = match target {
+                        Some(name) => format!("the elements of `{name}` after this one"),
+                        None => "the remaining elements of this list".to_string(),
+                    };
+                    self.error(
+                        *pos,
+                        format!(
+                            "{of} would be dropped, and {desc} cannot be dropped, as it has no `Discard`"
+                        ),
+                    );
+                }
                 // What the loop's block owns ends where it is left.
-                let inside = self.breaks.last().map(|(depth, _)| *depth);
+                let inside = self.breaks.last().map(|f| f.depth);
                 if let Some(depth) = inside {
                     let dying = self.dying(st, depth);
                     self.record(Site::Leave(addr(e)), dying);
                 }
-                if let (Some(moved), Some((_, exits))) = (st.take(), self.breaks.last_mut()) {
-                    exits.push((moved, addr(e)));
+                if let (Some(moved), Some(frame)) = (st.take(), self.breaks.last_mut()) {
+                    frame.exits.push((moved, addr(e)));
                 }
                 None
             }
@@ -1383,12 +1423,34 @@ impl<'a> Walk<'a> {
             // The value goes where the result of the function or the lambda
             // goes, so a lent value is not returned and a value without
             // `Copy` is given away, as the last expression gives it away.
-            Expr::Return { value, .. } => {
+            Expr::Return { pos, value } => {
                 if let Some(value) = value {
                     self.eval(st, value, Flow::Returned);
                 }
                 // What the function or the lambda owns ends where it returns.
                 let base = self.inside.last().map_or(0, |f| f.depth);
+                // Leaving any enclosing `loop x in take xs` of this function or
+                // lambda drops its remaining elements.
+                let leaving: Vec<(Option<String>, Ty)> = self
+                    .breaks
+                    .iter()
+                    .rev()
+                    .take_while(|f| f.depth >= base)
+                    .filter_map(|f| f.undiscardable.clone())
+                    .collect();
+                for (target, elem_ty) in leaving {
+                    let desc = self.defs.describe(&elem_ty, self.scope);
+                    let of = match target {
+                        Some(name) => format!("the elements of `{name}` after this one"),
+                        None => "the remaining elements of this list".to_string(),
+                    };
+                    self.error(
+                        *pos,
+                        format!(
+                            "{of} would be dropped, and {desc} cannot be dropped, as it has no `Discard`"
+                        ),
+                    );
+                }
                 let dying = self.dying(st, base);
                 self.record(Site::Leave(addr(e)), dying);
                 self.dropped(st);
@@ -1748,9 +1810,11 @@ impl<'a> Walk<'a> {
 
     fn looping(&mut self, st: &mut State, l: &Loop) {
         let (entry, saved) = (st.clone(), self.drops.clone());
-        let root = l.over.as_ref().map(|over| match self.place(&over.value) {
-            Some(path) => self.alias.get(&path.0).cloned().unwrap_or(path.0),
-            None => held_name(l),
+        let root = l.over.as_ref().and_then(|over| {
+            over.take.is_none().then(|| match self.place(&over.value) {
+                Some(path) => self.alias.get(&path.0).cloned().unwrap_or(path.0),
+                None => held_name(l),
+            })
         });
         if let Some(root) = &root {
             self.consumed.remove(root);
@@ -1775,14 +1839,19 @@ impl<'a> Walk<'a> {
             self.eval(st, &range.from, Flow::Lend);
             self.eval(st, &range.to, Flow::Lend);
         }
+        let taking = l.over.as_ref().is_some_and(|o| o.take.is_some());
         if let Some(over) = &l.over {
-            let made = self.place(&over.value).is_none()
-                && (self.types.get(&addr(&over.value))).is_some_and(|ty| self.holds(ty));
-            self.eval(
-                st,
-                &over.value,
-                if made { Flow::Stored } else { Flow::Lend },
-            );
+            if over.take.is_some() {
+                self.eval(st, &over.value, Flow::LoopTake);
+            } else {
+                let made = self.place(&over.value).is_none()
+                    && (self.types.get(&addr(&over.value))).is_some_and(|ty| self.holds(ty));
+                self.eval(
+                    st,
+                    &over.value,
+                    if made { Flow::Stored } else { Flow::Lend },
+                );
+            }
         }
         if let Some(measure) = &l.decreases {
             self.eval(st, measure, Flow::Lend);
@@ -1790,17 +1859,24 @@ impl<'a> Walk<'a> {
         for invariant in &l.invariants {
             self.eval(st, invariant, Flow::Lend);
         }
-        // The elements stay in the list, so the block is lent each one.
+        // The elements stay in the list, so the block is lent each one, unless
+        // `take` gives the loop ownership of the list and each round ownership
+        // of its element.
         let element = "this `loop`";
         // A loop over a value that is made where it is written holds it in a
         // name of its own until the loop ends, and what the block reads of an
         // element it reads of that value.
         let held = held_name(l);
-        let root = l.over.as_ref().map(|over| match self.place(&over.value) {
-            Some(path) => self.alias.get(&path.0).cloned().unwrap_or(path.0),
-            None => held.clone(),
-        });
-        if let Some(over) = &l.over
+        let root = (!taking)
+            .then(|| {
+                l.over.as_ref().map(|over| match self.place(&over.value) {
+                    Some(path) => self.alias.get(&path.0).cloned().unwrap_or(path.0),
+                    None => held.clone(),
+                })
+            })
+            .flatten();
+        if !taking
+            && let Some(over) = &l.over
             && self.place(&over.value).is_none()
             && let Some(ty) = self.types.get(&addr(&over.value)).cloned()
             && self.holds(&ty)
@@ -1811,10 +1887,39 @@ impl<'a> Walk<'a> {
         if let (Some(root), Some(moved)) = (self.consume.take(), st.as_mut()) {
             moved.own.retain(|o| o.name != root);
         }
+        let take_elem = taking
+            .then(|| {
+                let over = l.over.as_ref()?;
+                match self.types.get(&addr(&over.value)) {
+                    Some(Ty::List(of)) => Some(of[0].clone()),
+                    _ => None,
+                }
+            })
+            .flatten();
+        let rest = rest_name(l);
+        let undiscardable = if let (Some(over), Some(elem)) = (&l.over, &take_elem)
+            && undiscardable(self.defs, self.scope, elem).is_some()
+        {
+            let target = self.place(&over.value).map(|p| written(&p));
+            Some((target, elem.clone()))
+        } else {
+            None
+        };
+        if taking {
+            self.depth += 1;
+            if let (Some(over), Some(elem)) = (&l.over, &take_elem) {
+                let list_ty = Ty::List(vec![elem.clone()]);
+                self.track(st, &rest, over.value.pos(), &list_ty);
+            }
+        }
         let entry = st.clone();
         let before: Vec<Held> = entry.as_ref().map(|m| m.held.clone()).unwrap_or_default();
         let reused = self.reused.clone();
-        self.breaks.push((self.depth + 1, Vec::new()));
+        self.breaks.push(BreakFrame {
+            depth: if taking { self.depth } else { self.depth + 1 },
+            exits: Vec::new(),
+            undiscardable,
+        });
         let saved = self.drops.clone();
         // The body is read again, from what is known at the head of the loop
         // when the loop goes round, until that stops changing. What is known
@@ -1845,8 +1950,8 @@ impl<'a> Walk<'a> {
             // a later look finds: a later look reads the body from what is
             // known at the head by then, and a value given away in it again is
             // reported and no longer recorded.
-            if let Some((_, exits)) = self.breaks.last_mut() {
-                for (moved, _) in exits.drain(..) {
+            if let Some(frame) = self.breaks.last_mut() {
+                for (moved, _) in frame.exits.drain(..) {
                     for gone in moved.gone {
                         if !before_gone.iter().any(|(p, _)| *p == gone.0) {
                             before_gone.push(gone);
@@ -1855,16 +1960,52 @@ impl<'a> Walk<'a> {
                 }
             }
             let mut round = head.clone();
-            if let (Some(range), Some(_)) = (&l.range, &round) {
-                self.bind(&mut round, &range.name, None);
-            }
-            if let (Some(over), Some(_)) = (&l.over, &round) {
-                self.bind(&mut round, &over.name, Some(element.to_string()));
-                if let Some(root) = &root {
-                    self.alias.insert(over.name.clone(), root.clone());
+            if taking {
+                self.depth += 1;
+                if let (Some(over), Some(_)) = (&l.over, &round) {
+                    self.bind(&mut round, &over.name, None);
+                    if let Some(elem) = &take_elem {
+                        self.own(&mut round, &over.name, over.pos, elem);
+                    }
                 }
+                self.statements(&mut round, &l.body, Flow::Lend);
+                let dying = self.dying(&mut round, self.depth);
+                if let Some(last) = l.body.last() {
+                    self.record(Site::After(addr(last)), dying);
+                } else {
+                    self.record(Site::Round(addr(l)), dying);
+                }
+                if let (Some(over), Some(moved)) = (&l.over, &mut round) {
+                    let left: Vec<Held> = moved
+                        .held
+                        .iter()
+                        .filter(|h| h.name == over.name && h.pos == over.pos)
+                        .cloned()
+                        .collect();
+                    if !left.is_empty() {
+                        self.dropped(&Some(Moved {
+                            held: left,
+                            ..Moved::default()
+                        }));
+                        moved
+                            .held
+                            .retain(|h| !(h.name == over.name && h.pos == over.pos));
+                    }
+                    moved.gone.retain(|(p, _)| p.0 != over.name);
+                }
+                self.leave();
+            } else {
+                if let (Some(range), Some(_)) = (&l.range, &round) {
+                    self.bind(&mut round, &range.name, None);
+                }
+                if let (Some(over), Some(_)) = (&l.over, &round) {
+                    self.bind(&mut round, &over.name, Some(element.to_string()));
+                    if let Some(root) = &root {
+                        self.alias.insert(over.name.clone(), root.clone());
+                    }
+                }
+                self.block(&mut round, &l.body, Flow::Lend);
             }
-            self.block(&mut round, &l.body, Flow::Lend);
             let wider = join(head.clone(), round.clone());
             rounds.push(round);
             // The names used after they were given away are known too, as a
@@ -1874,13 +2015,19 @@ impl<'a> Walk<'a> {
             }
             head = wider;
         }
-        if let Some(over) = &l.over {
+        if !taking && let Some(over) = &l.over {
             self.alias.remove(&over.name);
+        }
+        if taking {
+            if let Some(moved) = &mut head {
+                moved.own.retain(|o| o.name != rest);
+            }
+            self.leave();
         }
         let exits = self
             .breaks
             .pop()
-            .map(|(_, exits)| exits)
+            .map(|frame| frame.exits)
             .unwrap_or_default();
         // The loop ends where a `break` leaves it, and where its range ends.
         // A path that owns what another handed on drops it before it ends, so
@@ -1912,6 +2059,9 @@ impl<'a> Walk<'a> {
             for round in rounds {
                 after = join(after, round);
             }
+        }
+        if taking && let Some(moved) = &mut after {
+            moved.own.retain(|o| o.name != rest);
         }
         // A value the loop was entered with and gives away again in each
         // round is reported there, and not also as dropped before the first.
