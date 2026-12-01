@@ -277,7 +277,13 @@ pub fn lower_project(
         files: &files,
         entry: None,
     };
-    checked_in(source, &project.library(), &mut Timings::new()).map(|checked| checked.program)
+    let mut library = project.library();
+    for &(name, text) in modules {
+        if let Some(short) = name.strip_prefix("std.") {
+            library.replace_module(short, text);
+        }
+    }
+    checked_in(source, &library, &mut Timings::new()).map(|checked| checked.program)
 }
 
 /// `compile`, recording how long each stage takes.
