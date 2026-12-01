@@ -588,13 +588,16 @@ fn size_of_append_is_proven_by_induction_on_b_and_its_caller_has_the_fact() {
         "{found:?}"
     );
 
-    // Replacing `arith(earlier, opened)` with `opened` directly states owed and given.
+    // Replacing `arith(earlier, opened)` with `opened` directly states owed and
+    // given, with indexing rendered cleanly rather than as internal core syntax.
     let found = append_refused(|s| s.replace("arith(earlier, opened)", "opened"));
     assert!(
-        found
-            .iter()
-            .any(|m| m.contains("a proof of `append(a, b).size == (a.size + b.size)` is owed")
-                && m.contains("`opened` proves")),
+        found.iter().any(|m| {
+            m.contains("a proof of `append(a, b).size == (a.size + b.size)` is owed")
+                && m.contains(
+                    "`opened` proves `append(a, b) == push(append(a, b[0..b.size - 1]), b[b.size - 1])`",
+                )
+        }),
         "{found:?}"
     );
 
@@ -629,6 +632,33 @@ fn size_of_append_is_proven_by_induction_on_b_and_its_caller_has_the_fact() {
             .any(|m| m.contains("`arith` proves an equality of whole numbers")),
         "{found:?}"
     );
+
+    // Soundness: `unfold` avoids capturing a free variable under a local `Bind`.
+    let capture_fn = "fn f(a: Nat) -> Nat\n  requires a < 100\n{\n  x = 1\n  a + x\n}\n\n";
+    let found = messages(&format!(
+        "{capture_fn}fn bad(x: Nat) -> f(x) == 2\n  requires x < 100\n{{\n  opened = unfold(f(x))\n  arith(opened)\n}}\n\n{MAIN}"
+    ));
+    assert!(
+        found.iter().any(|m| m.contains("`arith` cannot get")),
+        "{found:?}"
+    );
+    let found = messages(&format!(
+        "{capture_fn}fn good(x: Nat) -> f(x) == x + 1\n  requires x < 100\n{{\n  opened = unfold(f(x))\n  arith(opened)\n}}\n\n{MAIN}"
+    ));
+    assert!(found.is_empty(), "{found:?}");
+
+    // Soundness: a slice with a negative start bound gives no size in `arith`.
+    let found = messages(&format!(
+        "fn bad_neg(b: Slice[Byte], i: Int) -> b[i..0].size == 0 - i\n  requires i <= 0\n{{\n  arith()\n}}\n\n{MAIN}"
+    ));
+    assert!(
+        found.iter().any(|m| m.contains("`arith` cannot get")),
+        "{found:?}"
+    );
+    let found = messages(&format!(
+        "fn good_int(b: Slice[Byte], i: Int) -> b[i..b.size].size == b.size - i\n  requires 0 <= i and i <= b.size\n{{\n  arith()\n}}\n\n{MAIN}"
+    ));
+    assert!(found.is_empty(), "{found:?}");
 
     // Erasure: no executable holds `size_of_append` or `size_of_append_three`.
     let without = "use std.list (push, freeze)\nuse std.console (console, print)\n\n\

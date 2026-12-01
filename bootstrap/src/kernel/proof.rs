@@ -393,7 +393,15 @@ impl Check<'_> {
             Kind::Call {
                 callee: Callee::Operator(op),
                 ..
-            } if !matches!(op, Operator::Index | Operator::Size | Operator::Bytes) => {
+            } if !matches!(
+                op,
+                Operator::Index
+                    | Operator::Size
+                    | Operator::Bytes
+                    | Operator::Push
+                    | Operator::Slice
+            ) =>
+            {
                 format!("({})", self.render(part))
             }
             _ => self.render(part),
@@ -421,9 +429,13 @@ impl Check<'_> {
                 self.render(&args[2])
             ),
             Kind::Call {
+                callee: Callee::Operator(Operator::Index),
+                args,
+            } if args.len() == 2 => format!("{}[{}]", self.render(&args[0]), self.render(&args[1])),
+            Kind::Call {
                 callee: Callee::Operator(op),
                 args,
-            } if args.len() == 2 && !matches!(op, Operator::Index) => {
+            } if args.len() == 2 => {
                 format!("{} {} {}", sub(&args[0]), op.symbol(), sub(&args[1]))
             }
             Kind::Call {
@@ -474,7 +486,8 @@ fn put(t: &Term, from: &Term, to: &Term, found: &mut bool) -> Term {
     out
 }
 
-/// A term with each name in `map` put as the term it stands for.
+/// A term with each name in `map` put as the term it stands for, avoiding
+/// capture of free names in replacement terms under a `Bind`.
 fn substitute(t: &Term, map: &[(&str, &Term)]) -> Term {
     if let Kind::Name(n) = &t.kind
         && let Some((_, with)) = map.iter().find(|(k, _)| k == n)
@@ -484,10 +497,29 @@ fn substitute(t: &Term, map: &[(&str, &Term)]) -> Term {
     if let Kind::Bind { name, value, rest } = &t.kind {
         let value = substitute(value, map);
         let kept: Vec<(&str, &Term)> = map.iter().copied().filter(|(k, _)| k != name).collect();
-        let rest = substitute(rest, &kept);
+        let captures = kept.iter().any(|(_, with)| mentions_name(with, name));
+        let (bound, rest) = if captures {
+            let mut n = 0usize;
+            let fresh = loop {
+                let candidate = format!("{name}#{n}");
+                let clash = mentions_name(rest, &candidate)
+                    || kept
+                        .iter()
+                        .any(|(k, with)| *k == candidate || mentions_name(with, &candidate));
+                if !clash {
+                    break candidate;
+                }
+                n += 1;
+            };
+            let fresh_term = Term::new(Kind::Name(fresh.clone()), value.ty.clone(), t.pos);
+            let renamed = substitute(rest, &[(name.as_str(), &fresh_term)]);
+            (fresh, substitute(&renamed, &kept))
+        } else {
+            (name.clone(), substitute(rest, &kept))
+        };
         return Term::new(
             Kind::Bind {
-                name: name.clone(),
+                name: bound,
                 value: Box::new(value),
                 rest: Box::new(rest),
             },
@@ -498,6 +530,15 @@ fn substitute(t: &Term, map: &[(&str, &Term)]) -> Term {
     let mut out = t.clone();
     let _: Result<(), ()> = out.rebuild(&mut |part| Ok(substitute(part, map)));
     out
+}
+
+/// Whether `name` appears anywhere in `t`, as a reference or a binding.
+fn mentions_name(t: &Term, target: &str) -> bool {
+    match &t.kind {
+        Kind::Name(n) if n == target => true,
+        Kind::Bind { name, .. } if name == target => true,
+        _ => t.parts().iter().any(|p| mentions_name(p, target)),
+    }
 }
 
 /// Whether two terms are the same, without where each was written.
@@ -638,7 +679,7 @@ fn poly(t: &Term, known: &[(Term, bool)]) -> Option<Poly> {
                 } => {
                     let (from, to) = (poly(&range[1], known)?, poly(&range[2], known)?);
                     let whole = poly(&size_of(&range[0]), known)?;
-                    if inside(&from, &to, &whole, known) {
+                    if inside(&range[1], &from, &to, &whole, known) {
                         Some(minus(to, &from)?)
                     } else {
                         Some(BTreeMap::from([(vec![SIZE_OF.to_string() + &key(of)], 1)]))
@@ -666,11 +707,11 @@ fn minus(mut a: Poly, b: &Poly) -> Option<Poly> {
     Some(a)
 }
 
-/// Whether `from <= to <= whole` is known: each difference is not below nothing,
-/// where a size is not, a size the cases say is not nothing is at least one,
-/// and an inequality of whole numbers that the cases say holds is as much as
-/// it says.
-fn inside(from: &Poly, to: &Poly, whole: &Poly, known: &[(Term, bool)]) -> bool {
+/// Whether `0 <= from <= to <= whole` is known: each difference is not below
+/// nothing, where a size is not, a non-negative integer type is not, a size
+/// the cases say is not nothing is at least one, and an inequality of whole
+/// numbers that the cases say holds is as much as it says.
+fn inside(from_term: &Term, from: &Poly, to: &Poly, whole: &Poly, known: &[(Term, bool)]) -> bool {
     let (Some(a), Some(b)) = (minus(to.clone(), from), minus(whole.clone(), to)) else {
         return false;
     };
@@ -710,12 +751,15 @@ fn inside(from: &Poly, to: &Poly, whole: &Poly, known: &[(Term, bool)]) -> bool 
             }
         })
         .collect();
-    [a, b].iter().all(|d| {
+    let non_negative = |d: &Poly| {
         at_least_nothing(d, known)
             || facts
                 .iter()
                 .any(|f| minus(d.clone(), f).is_some_and(|rest| at_least_nothing(&rest, known)))
-    })
+    };
+    let from_non_negative =
+        matches!(from_term.ty, Type::Int { min, .. } if min >= 0) || non_negative(from);
+    from_non_negative && non_negative(&a) && non_negative(&b)
 }
 
 /// Whether a sum is not below nothing for what the cases say: its number is
