@@ -45,6 +45,14 @@ pub const MACHINE: &[Test] = &[
         "a_parameter_without_random_is_refused_naming_the_parameter_and_its_type",
         a_parameter_without_random_is_refused_naming_the_parameter_and_its_type,
     ),
+    (
+        "std_random_key_is_refused_as_a_typed_parameter",
+        std_random_key_is_refused_as_a_typed_parameter,
+    ),
+    (
+        "a_user_key_imported_from_another_module_is_drawn_as_a_typed_parameter",
+        a_user_key_imported_from_another_module_is_drawn_as_a_typed_parameter,
+    ),
 ];
 
 /// A folder holding one file of tests, `x_test.smith`, with the text.
@@ -548,4 +556,73 @@ fn a_parameter_without_random_is_refused_naming_the_parameter_and_its_type() {
         assert!(errors[0].contains(&format!("`{expected_ty}`")), "{said}");
         assert!(errors[0].contains("Random"), "{said}");
     });
+}
+
+/// `std.random.Key` has no `Random`, so neither `fn test_mix(k: take Key, a: i32)`
+/// nor `fn test_key_lent(k: Key)` can fabricate a `Key` as a typed parameter.
+fn std_random_key_is_refused_as_a_typed_parameter() {
+    let src = "\
+use std.bits (i32)
+use std.random (Key, bits)
+use std.test (Failed, expect)
+
+fn test_mix(k: take Key, a: i32) -> Result[(), Failed] {
+  expect { bits(take k) == 0 and a == a }
+}
+
+fn test_key_lent(k: Key) -> Result[(), Failed] {
+  expect { true }
+}
+";
+    let dir = project("key_not_random", src);
+    let ran = smith(&dir, &["test"]);
+    assert_eq!(ran.status.code(), Some(1), "{}", stderr(&ran));
+    let said = stderr(&ran);
+    for (name, param) in [("test_mix", "k"), ("test_key_lent", "k")] {
+        let line = src
+            .lines()
+            .position(|l| l.starts_with(&format!("fn {name}(")))
+            .unwrap()
+            + 1;
+        let col = src
+            .lines()
+            .nth(line - 1)
+            .unwrap()
+            .find(&format!("{param}: "))
+            .unwrap()
+            + 1;
+        assert!(
+            said.lines().any(|l| {
+                l.starts_with(&format!("x_test.smith:{line}:{col}: "))
+                    && l.contains(&format!("`{param}`"))
+                    && l.contains("`Key`")
+                    && l.contains("Random")
+            }),
+            "missing refusal for {name} in:\n{said}"
+        );
+    }
+}
+
+/// A user-defined `Key` imported from another module (`use other (Key)`) is
+/// not misclassified as `std.random.Key`, and is drawn via `Random` as a typed
+/// parameter.
+fn a_user_key_imported_from_another_module_is_drawn_as_a_typed_parameter() {
+    let dir = crate::cli::folder("imported_user_key");
+    std::fs::write(
+        dir.join("other.smith"),
+        "use std.bits (i32)\n\npub struct Key {\n  pub x: i32\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("x_test.smith"),
+        "use other (Key)\nuse std.test (Failed, expect)\n\nfn test_other_key(k: take Key) -> Result[(), Failed] {\n  expect { k.x == k.x }\n}\n",
+    )
+    .unwrap();
+    let ran = smith(&dir, &["test"]);
+    assert_eq!(ran.status.code(), Some(0), "{}", stderr(&ran));
+    assert!(
+        stdout(&ran).contains("passed x_test.smith test_other_key (100 runs)\n"),
+        "{}",
+        stdout(&ran)
+    );
 }

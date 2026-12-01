@@ -79,7 +79,15 @@ pub fn read(source: &str) -> Result<Tests, Vec<Error>> {
     let failed = failed_name(&file);
     let key = listed(&file, &["std", "random"], "Key").or_else(|| {
         let local = file.structs.iter().any(|s| s.name == "Key")
-            || file.enums.iter().any(|e| e.name == "Key");
+            || file.enums.iter().any(|e| e.name == "Key")
+            || file.uses.iter().any(|u| {
+                u.names.iter().any(|n| {
+                    n.alias
+                        .as_ref()
+                        .map_or(n.name.as_str(), |(a, _)| a.as_str())
+                        == "Key"
+                })
+            });
         (!local).then(|| "Key".to_string())
     });
     let mut tests = Vec::new();
