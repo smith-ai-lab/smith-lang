@@ -31,21 +31,17 @@ pub(super) struct Resolution {
     pub(super) entry_imports: super::Map<String, (usize, String)>,
 }
 
-/// What each module imports, by the module's number, which is small, so that
-/// it is found by a place in a list and not by a hash.
+/// What each module imports, by the module's number.
 #[derive(Default)]
-pub(super) struct Modules(Vec<Option<std::rc::Rc<Naming>>>);
+pub(super) struct Modules(super::Map<usize, std::rc::Rc<Naming>>);
 
 impl Modules {
     pub(super) fn get(&self, number: &usize) -> Option<&std::rc::Rc<Naming>> {
-        self.0.get(*number)?.as_ref()
+        self.0.get(number)
     }
 
     pub(super) fn insert(&mut self, number: usize, naming: std::rc::Rc<Naming>) {
-        if self.0.len() <= number {
-            self.0.resize(number + 1, None);
-        }
-        self.0[number] = Some(naming);
+        self.0.insert(number, naming);
     }
 }
 
@@ -54,9 +50,7 @@ impl<'m> IntoIterator for &'m Modules {
     type IntoIter = Box<dyn Iterator<Item = (usize, &'m std::rc::Rc<Naming>)> + 'm>;
 
     fn into_iter(self) -> Self::IntoIter {
-        Box::new(
-            (self.0.iter().enumerate()).filter_map(|(number, m)| m.as_ref().map(|m| (number, m))),
-        )
+        Box::new(self.0.iter().map(|(&number, m)| (number, m)))
     }
 }
 
@@ -83,8 +77,7 @@ impl Resolution {
         self.modules
             .0
             .iter()
-            .enumerate()
-            .find_map(|(n, m)| m.as_ref().filter(|m| m.name == name).map(|_| n))
+            .find_map(|(&n, m)| (m.name == name).then_some(n))
     }
 
     /// If `here` imports `name` from another module, returns
@@ -113,18 +106,20 @@ impl Resolution {
 }
 
 /// A table of items keyed by `(defining_module_number, name_as_defined)`, with
-/// prelude items kept separately so every module sees the prelude without
-/// seeing the entry file's own items.
+/// prelude and entry-file items kept directly so every module sees the prelude
+/// without seeing the entry file's own items.
 pub(super) struct ScopeTable<'a, V> {
     prelude: super::Map<&'a str, V>,
-    by_module: Vec<super::Map<&'a str, V>>,
+    entry: super::Map<&'a str, V>,
+    by_module: super::Map<usize, super::Map<&'a str, V>>,
 }
 
 impl<'a, V> Default for ScopeTable<'a, V> {
     fn default() -> Self {
         ScopeTable {
             prelude: super::Map::default(),
-            by_module: Vec::new(),
+            entry: super::Map::default(),
+            by_module: super::Map::default(),
         }
     }
 }
@@ -138,16 +133,25 @@ impl<'a, V: Copy> ScopeTable<'a, V> {
             return;
         }
         let m = super::module_of(pos);
-        if self.by_module.len() <= m {
-            self.by_module.resize_with(m + 1, Default::default);
+        if m == 0 {
+            self.entry.entry(name).or_insert(val);
+        } else {
+            self.by_module
+                .entry(m)
+                .or_default()
+                .entry(name)
+                .or_insert(val);
         }
-        self.by_module[m].entry(name).or_insert(val);
     }
 
     /// The item defined in `module` under `name`.
     #[inline]
     pub(super) fn get_in(&self, module: usize, name: &str) -> Option<V> {
-        self.by_module.get(module)?.get(name).copied()
+        if module == 0 {
+            self.entry.get(name).copied()
+        } else {
+            self.by_module.get(&module)?.get(name).copied()
+        }
     }
 
     /// The item defined in the prelude under `name`.
