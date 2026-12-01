@@ -183,6 +183,9 @@ pub(super) struct ImplInfo {
     /// Whether it is chosen by calls, which an implementation for types an
     /// earlier one already covers is not.
     pub(super) chosen: bool,
+    /// The earlier implementation that covers this one, when `chosen` is false
+    /// for that reason.
+    pub(super) covered_by: Option<usize>,
 }
 
 /// What implements a trait for some types.
@@ -368,16 +371,91 @@ pub(super) fn impl_info(defs: &Defs, im: &crate::parser::Impl) -> Option<ImplInf
         fns,
         fn_scopes,
         chosen,
+        covered_by: None,
     })
 }
 
 /// Whether two implementations of a trait are for some of the same types.
+/// Two implementations for different named sizes (such as `u8` and `u16`) may
+/// coexist; any other two ranges that share a whole number overlap.
 pub(super) fn overlaps(outs: &[bool], a: &ImplInfo, b: &ImplInfo) -> bool {
     let by = a.scope.names.len();
     let mut sol = vec![None; by + b.scope.names.len()];
     (a.args.iter().zip(&b.args).zip(outs))
         .filter(|(_, out)| !**out)
-        .all(|((x, y), _)| overlap(x, &shifted(y, by), &mut sol))
+        .all(|((x, y), _)| match (x, y) {
+            (Ty::Int(rx), Ty::Int(ry)) => {
+                *rx == *ry || (!(rx.is_size() && ry.is_size()) && rx.overlaps(*ry))
+            }
+            _ => overlap(x, &shifted(y, by), &mut sol),
+        })
+}
+
+/// Matches a trait implementation's parameter type `pattern` against `given`.
+/// When `allow_hold` is true, a range `pattern` matches any range it holds.
+fn fit_impl_arg(pattern: &Ty, given: &Ty, sol: &mut [Option<Ty>], allow_hold: bool) -> bool {
+    match (pattern, given) {
+        (Ty::Int(p), Ty::Int(g)) if allow_hold => *p == *g || p.holds(*g),
+        _ => unify(pattern, given, sol),
+    }
+}
+
+/// Whether `wide` is `narrow` or holds it at every range position when
+/// `allow_hold` is true.
+fn type_holds(wide: &Ty, narrow: &Ty, allow_hold: bool) -> bool {
+    match (wide, narrow) {
+        (Ty::Int(w), Ty::Int(n)) if allow_hold => *w == *n || w.holds(*n),
+        (Ty::Struct(s, a), Ty::Struct(t, b)) | (Ty::Enum(s, a), Ty::Enum(t, b)) => {
+            s == t && a.iter().zip(b).all(|(x, y)| type_holds(x, y, allow_hold))
+        }
+        (Ty::Tuple(a), Ty::Tuple(b))
+        | (Ty::Fn(a), Ty::Fn(b))
+        | (Ty::List(a), Ty::List(b))
+        | (Ty::Slice(a), Ty::Slice(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| type_holds(x, y, allow_hold))
+        }
+        (a, b) => a == b,
+    }
+}
+
+/// Widens any type parameter in `sol` where `pattern` names that parameter and
+/// `found` has a wider range holding the parameter's current range.
+fn widen_pattern(pattern: &Ty, found: &Ty, sol: &mut [Option<Ty>]) -> bool {
+    match (pattern, found) {
+        (Ty::Param(p), Ty::Int(to)) if *p < sol.len() => {
+            if let Some(Ty::Int(from)) = sol[*p]
+                && from != *to
+                && to.holds(from)
+            {
+                sol[*p] = Some(Ty::Int(*to));
+                return true;
+            }
+            false
+        }
+        (Ty::Struct(s, a), Ty::Struct(t, b)) | (Ty::Enum(s, a), Ty::Enum(t, b)) if s == t => {
+            let mut changed = false;
+            for (x, y) in a.iter().zip(b) {
+                if widen_pattern(x, y, sol) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        (Ty::Tuple(a), Ty::Tuple(b))
+        | (Ty::List(a), Ty::List(b))
+        | (Ty::Slice(a), Ty::Slice(b))
+            if a.len() == b.len() =>
+        {
+            let mut changed = false;
+            for (x, y) in a.iter().zip(b) {
+                if widen_pattern(x, y, sol) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        _ => false,
+    }
 }
 
 /// Gives `out` the names the `requires` lines that name a trait use, with
@@ -755,8 +833,7 @@ impl<'a> Defs<'a> {
     /// The end of an error when `find` gave `Found::No`, naming the first
     /// `requires` bound that kept a matching `impl` from being chosen.
     pub(super) fn unmet_impl_bound(&self, k: usize, types: &[Ty], scope: &Scope) -> String {
-        let kept = self.kept_at_size(k, types);
-        let types = &kept[..];
+        let allow_hold = k != self.wrapping;
         for &i in &self.impls_of[k] {
             let Some(info) = &self.impls[i] else {
                 continue;
@@ -767,7 +844,7 @@ impl<'a> Defs<'a> {
             let mut sol = vec![None; info.scope.names.len()];
             let fits = (info.args.iter().zip(types).zip(&self.outs[k]))
                 .filter(|(_, out)| !**out)
-                .all(|((pattern, given), _)| unify(pattern, given, &mut sol));
+                .all(|((pattern, given), _)| fit_impl_arg(pattern, given, &mut sol, allow_hold));
             if !fits {
                 continue;
             }
@@ -835,7 +912,7 @@ impl<'a> Defs<'a> {
             // A type that holds itself through a `List` is given a trait when
             // its parts are, itself among them, as the trait is a function
             // that calls itself.
-            return match self.given_parts(k, &self.kept_at_size(k, &key.1)) {
+            return match self.given_parts(k, &key.1) {
                 Some(_) => Found::Yes(types.to_vec(), By::Given),
                 None => Found::No,
             };
@@ -846,31 +923,6 @@ impl<'a> Defs<'a> {
         found
     }
 
-    /// The types of trait `k` as its implementations are written for them.
-    /// `Eq`, `Ord`, `Fmt`, `Repr`, and `Hash` are written once for every range,
-    /// which is the implementation of the size it is kept at, so a range is
-    /// the size it is kept at wherever one of these is looked up.
-    fn kept_at_size(&self, k: usize, types: &[Ty]) -> Vec<Ty> {
-        let by_size =
-            k == self.eq || k == self.ord() || k == self.fmt || k == self.repr || k == self.hash();
-        // `Eq`, `Ord`, and `Fmt` of a range of more than 64 bits are the
-        // comparison of two numbers and the digits of one, which are lowered where
-        // they are written and never call the implementation, so the
-        // implementation of the size of its sign stands for it; the others have
-        // none for such a range.
-        let compared = k == self.eq || k == self.ord() || k == self.fmt;
-        types
-            .iter()
-            .map(|t| match t {
-                Ty::Int(r) if r.wide() && compared => {
-                    Ty::Int(if r.signed() { Int::I64 } else { Int::U64 })
-                }
-                Ty::Int(r) if by_size => Ty::Int(r.holder()),
-                other => other.clone(),
-            })
-            .collect()
-    }
-
     fn find_impl(
         &self,
         k: usize,
@@ -878,8 +930,7 @@ impl<'a> Defs<'a> {
         scope: &Scope,
         stack: &mut Vec<(usize, Vec<Ty>)>,
     ) -> Found {
-        let kept = self.kept_at_size(k, types);
-        let types = &kept[..];
+        let allow_hold = k != self.wrapping;
         let mut found: Vec<(usize, Vec<Ty>, Vec<Ty>)> = Vec::new();
         'impls: for &i in &self.impls_of[k] {
             let Some(info) = &self.impls[i] else {
@@ -891,16 +942,20 @@ impl<'a> Defs<'a> {
             let mut sol = vec![None; info.scope.names.len()];
             let fits = (info.args.iter().zip(types).zip(&self.outs[k]))
                 .filter(|(_, out)| !**out)
-                .all(|((pattern, given), _)| unify(pattern, given, &mut sol));
+                .all(|((pattern, given), _)| fit_impl_arg(pattern, given, &mut sol, allow_hold));
             if !fits {
                 continue;
             }
-            let Some(sol) = sol.into_iter().collect::<Option<Vec<Ty>>>() else {
+            if sol.iter().any(Option::is_none) {
                 return Found::Unknown;
-            };
+            }
             if info.scope.invalid.contains(&true) {
                 return Found::Unknown;
             }
+            if !info.scope.requires.is_empty() {
+                self.widen_bounds_with(&info.scope.requires, &mut sol, scope, stack);
+            }
+            let sol: Vec<Ty> = sol.into_iter().map(|t| t.expect("solved")).collect();
             for r in &info.scope.requires {
                 let needed: Vec<Ty> = r.types.iter().map(|t| t.subst(&sol)).collect();
                 match self.meets_types(r.of, &needed, scope, stack) {
@@ -911,6 +966,36 @@ impl<'a> Defs<'a> {
             }
             let all = info.args.iter().map(|t| t.subst(&sol)).collect();
             found.push((i, all, sol));
+        }
+        if found.len() > 1 {
+            // Among implementations for different sizes that all hold a range,
+            // the one for the size the range is kept at is used.
+            let is_range_holder = |i: usize| {
+                let info = self.impls[i].as_ref().expect("known");
+                let mut any_int = false;
+                let all_holder = (info.args.iter().zip(types).zip(&self.outs[k]))
+                    .filter(|(_, out)| !**out)
+                    .all(|((pattern, given), _)| match (pattern, given) {
+                        (Ty::Int(p), Ty::Int(g)) => {
+                            any_int = true;
+                            *p == *g || *p == g.holder()
+                        }
+                        _ => true,
+                    });
+                any_int && all_holder
+            };
+            let is_wider_range = |i: usize| {
+                let info = self.impls[i].as_ref().expect("known");
+                (info.args.iter().zip(types).zip(&self.outs[k]))
+                    .filter(|(_, out)| !**out)
+                    .any(|((pattern, given), _)| match (pattern, given) {
+                        (Ty::Int(p), Ty::Int(g)) => *p != *g && *p != g.holder(),
+                        _ => false,
+                    })
+            };
+            if found.iter().any(|(i, ..)| is_range_holder(*i)) {
+                found.retain(|(i, ..)| !is_wider_range(*i));
+            }
         }
         if found.len() > 1 {
             // Of impls that all fit, the one that is for fewer types than
@@ -937,6 +1022,24 @@ impl<'a> Defs<'a> {
         }
         if k == self.function {
             return self.function_given(types);
+        }
+        // `Eq`, `Ord`, and `Fmt` of a range of more than 64 bits are lowered
+        // where they are written, as no 128-bit size is written in the prelude.
+        if (k == self.eq || k == self.ord() || k == self.fmt)
+            && (types.iter().zip(&self.outs[k]))
+                .filter(|(_, out)| !**out)
+                .all(|(t, _)| matches!(t, Ty::Int(r) if r.wide()))
+        {
+            let sized: Vec<Ty> = types
+                .iter()
+                .map(|t| match t {
+                    Ty::Int(r) if r.wide() => Ty::Int(if r.signed() { Int::I64 } else { Int::U64 }),
+                    other => other.clone(),
+                })
+                .collect();
+            if let Found::Yes(_, by) = self.find_impl(k, &sized, scope, stack) {
+                return Found::Yes(types.to_vec(), by);
+            }
         }
         match self.given_parts(k, types) {
             Some(parts) => self.given(k, types, &parts, scope, stack),
@@ -1416,10 +1519,17 @@ impl<'a> Defs<'a> {
     fn lacking(&self, k: usize, t: &Ty, scope: &Scope) -> Option<(usize, Ty)> {
         fn walk(defs: &Defs, k: usize, t: &Ty, scope: &Scope) -> (usize, Ty) {
             let types = [t.clone()];
+            let allow_hold = k != defs.wrapping;
             let written = (defs.impls_of[k].iter())
                 .filter_map(|&i| defs.impls[i].as_ref())
                 .any(|info| {
-                    info.chosen && unify(&info.args[0], t, &mut vec![None; info.scope.names.len()])
+                    info.chosen
+                        && fit_impl_arg(
+                            &info.args[0],
+                            t,
+                            &mut vec![None; info.scope.names.len()],
+                            allow_hold,
+                        )
                 });
             let parts = if written {
                 None
@@ -1541,6 +1651,7 @@ impl<'a> Defs<'a> {
     /// implementation does not fix are unknown. Gives `None` when no
     /// implementation fits.
     pub(super) fn fitting(&self, k: usize, types: &[Ty]) -> Option<Vec<Ty>> {
+        let allow_hold = k != self.wrapping;
         for &i in &self.impls_of[k] {
             let Some(info) = &self.impls[i] else {
                 continue;
@@ -1551,7 +1662,7 @@ impl<'a> Defs<'a> {
             let mut sol = vec![None; info.scope.names.len()];
             let fits = (info.args.iter().zip(types).zip(&self.outs[k]))
                 .filter(|(_, out)| !**out)
-                .all(|((pattern, given), _)| unify(pattern, given, &mut sol));
+                .all(|((pattern, given), _)| fit_impl_arg(pattern, given, &mut sol, allow_hold));
             if fits {
                 return Some(info.args.iter().map(|t| t.solved(&sol)).collect());
             }
@@ -1581,17 +1692,62 @@ impl<'a> Defs<'a> {
         scope: &Scope,
         stack: &mut Vec<(usize, Vec<Ty>)>,
     ) -> Found {
+        let allow_hold = k != self.wrapping;
         match self.find(k, types, scope, stack) {
             // The types that are `out` follow from the others, so they are not
             // compared: a bound that names one type leaves them as that type.
             Found::Yes(all, by) => {
-                let kept = self.kept_at_size(k, types);
-                let same = (all.iter().zip(&kept).zip(&self.outs[k]))
+                let same = (all.iter().zip(types).zip(&self.outs[k]))
                     .filter(|(_, out)| !**out)
-                    .all(|((a, b), _)| a == b);
+                    .all(|((a, b), _)| type_holds(a, b, allow_hold));
                 if same { Found::Yes(all, by) } else { Found::No }
             }
             other => other,
+        }
+    }
+
+    /// Widens any type parameter in `sol` whose range meets a `requires` bound
+    /// only through an implementation for a wider range, so that a type
+    /// parameter is never solved to a range that has no implementation of its
+    /// own for the bound.
+    pub(super) fn widen_bounds(
+        &self,
+        requires: &[Requirement],
+        sol: &mut [Option<Ty>],
+        scope: &Scope,
+    ) {
+        self.widen_bounds_with(requires, sol, scope, &mut Vec::new());
+    }
+
+    fn widen_bounds_with(
+        &self,
+        requires: &[Requirement],
+        sol: &mut [Option<Ty>],
+        scope: &Scope,
+        stack: &mut Vec<(usize, Vec<Ty>)>,
+    ) {
+        for _ in 0..=sol.len() * 4 {
+            let mut changed = false;
+            for r in requires {
+                let outs = &self.outs[r.of];
+                let types: Vec<Ty> = (r.types.iter().zip(outs))
+                    .map(|(t, out)| if *out { Ty::Unknown } else { t.solved(sol) })
+                    .collect();
+                if (types.iter().zip(outs)).any(|(t, out)| !out && t.unknown()) {
+                    continue;
+                }
+                let Found::Yes(all, _) = self.find(r.of, &types, scope, stack) else {
+                    continue;
+                };
+                for ((pattern, found), out) in r.types.iter().zip(&all).zip(outs) {
+                    if !out && widen_pattern(pattern, found, sol) {
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
         }
     }
 
@@ -1823,13 +1979,28 @@ impl<'a> Checker<'a> {
             }
         }
         if chosen && !info.chosen {
-            self.errors.push(Error::new(
-                im.pos,
+            let this = defs.types_of(k, &info.args, &info.scope);
+            let message = if let Some(earlier) = info.covered_by
+                && let Some(other) = &defs.impls[earlier]
+                && (other.args.iter().zip(&info.args).zip(&defs.outs[k]))
+                    .filter(|(_, out)| !**out)
+                    .any(|((a, b), _)| matches!((a, b), (Ty::Int(ra), Ty::Int(rb)) if ra != rb))
+            {
+                let inside = (other.args.iter().zip(&info.args).zip(&defs.outs[k]))
+                    .filter(|(_, out)| !**out)
+                    .all(|((a, b), _)| match (a, b) {
+                        (Ty::Int(ra), Ty::Int(rb)) => ra.holds(*rb),
+                        _ => true,
+                    });
+                let relation = if inside { "is inside" } else { "overlaps" };
                 format!(
-                    "`{name}` is already implemented for {}",
-                    defs.types_of(k, &info.args, &info.scope)
-                ),
-            ));
+                    "`{name}` is already implemented for {}, which {this} {relation}",
+                    defs.types_of(k, &other.args, &other.scope)
+                )
+            } else {
+                format!("`{name}` is already implemented for {this}")
+            };
+            self.errors.push(Error::new(im.pos, message));
         }
         for (j, f) in im.functions.iter().enumerate() {
             if im.functions[..j].iter().any(|g| g.name == f.name) {
@@ -2150,6 +2321,7 @@ impl<'a> Checker<'a> {
         if sol[n..].iter().any(Option::is_none) {
             return Ty::Unknown;
         }
+        defs.widen_bounds(&sig.scope.requires, &mut sol, body.scope);
         let own: Vec<Ty> = sol[n..].iter().flatten().map(Ty::concrete).collect();
         let types: Vec<Ty> = sol[..n]
             .iter()
@@ -2176,11 +2348,11 @@ impl<'a> Checker<'a> {
                 let function = defs.file.traits[k].functions[fi].name.as_str();
                 let shifts =
                     (bits && function.starts_with("shift_")) || function == "wrapping_shift_left";
-                if let (true, Ty::Int(t)) = (bits, &types[0]) {
+                if let (true, Ty::Int(t)) = (bits, &all[0]) {
                     body.facts.note_bit_call(call, sig, function, *t);
                 }
                 if shifts && self.errors.len() == mistakes {
-                    self.shift(body, call, sig, &types[0]);
+                    self.shift(body, call, sig, &all[0]);
                 }
                 if matches!(function, "wrapping_div" | "wrapping_rem")
                     && self.errors.len() == mistakes

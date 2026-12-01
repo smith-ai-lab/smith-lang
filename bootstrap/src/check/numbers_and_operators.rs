@@ -241,6 +241,24 @@ impl Int {
         other.holds_in(self)
     }
 
+    /// Whether the range is one of the eight named sizes.
+    pub(super) fn is_size(self) -> bool {
+        Int::ALL.contains(&self)
+    }
+
+    /// Whether the range holds no whole number.
+    pub(super) fn is_empty(self) -> bool {
+        self.top().less(self.bottom())
+    }
+
+    /// Whether the two ranges share at least one whole number.
+    pub(super) fn overlaps(self, other: Int) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && !self.top().less(other.bottom())
+            && !other.top().less(self.bottom())
+    }
+
     /// The range as `a..b`, which is how it is said to be a range.
     fn range(self) -> String {
         match self.above {

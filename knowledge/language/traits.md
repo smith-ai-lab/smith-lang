@@ -14,6 +14,7 @@ built:
   - "`Add`, `Sub`, `Mul`, `Div`, and `Rem`, declared by the prelude with `impl`s for the whole number types of 64 bits or fewer, as [Operators](operators.md) says"
   - "an `impl` that marks [`mut`](mut-parameters.md#in-a-trait-a-function-type-and-an-effect) exactly the parameters its trait's function marks, and one that marks another, or leaves one out, refused at the parameter, naming the trait"
   - "of two `impl`s that fit a call, the one for fewer types, chosen at the concrete type and not inside a generic function; two that fit with neither for fewer types, or for the same types, are refused"
+  - "a range of whole numbers finds an implementation for a range that holds it (among sizes, the one it is kept at, except `Wrapping`, which is exact), a bounded type parameter becomes the range of the implementation it meets the bound through, and two implementations for overlapping ranges other than two different named sizes are refused at the second"
 ---
 
 # Traits

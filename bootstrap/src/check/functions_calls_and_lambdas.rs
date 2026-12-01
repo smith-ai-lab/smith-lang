@@ -1377,6 +1377,31 @@ impl<'a> Checker<'a> {
             if name == "spawn" && of_std(defs.file.functions[f].pos) {
                 self.child_assigns(body, call);
             }
+            let before_widen = sol.clone();
+            defs.widen_bounds(&sig.scope.requires, &mut sol, body.scope);
+            if sol != before_widen
+                && let Some(places) = params_of(&sig.params, sig.by_position(), &call.args)
+            {
+                for (arg, at) in call.args.iter().zip(places) {
+                    let from = sig.params[at].1.solved(&before_widen);
+                    let to = sig.params[at].1.solved(&sol);
+                    if from == to {
+                        continue;
+                    }
+                    if let (Ty::Int(_), Ty::Int(wide)) = (&from, &to) {
+                        self.widened.insert(addr(&arg.value), *wide);
+                    } else if list_stride_changes(&from, &to) {
+                        self.errors.push(Error::new(
+                            arg.value.pos(),
+                            format!(
+                                "this gives {}, where {} is needed",
+                                defs.describe(&from, body.scope),
+                                defs.describe(&to, body.scope)
+                            ),
+                        ));
+                    }
+                }
+            }
             defs.complete_outs(&sig.scope.requires, &mut sol, body.scope);
             for (i, d) in sig.param_defaults.iter().enumerate() {
                 if let (None, Some(d)) = (&sol[i], d) {
@@ -2341,5 +2366,34 @@ impl<'a> Checker<'a> {
                 .cloned()
                 .or_else(|| arg.name.as_ref().map(|(n, _)| n.clone()))
         })
+    }
+}
+
+/// Whether widening `from` to `to` changes the byte size of an element held in
+/// memory behind a `List` or `Slice` pointer.
+pub(super) fn list_stride_changes(from: &Ty, to: &Ty) -> bool {
+    fn bits_differ(a: &Ty, b: &Ty) -> bool {
+        match (a, b) {
+            (Ty::Int(x), Ty::Int(y)) => x.bits() != y.bits(),
+            (Ty::Struct(s, x), Ty::Struct(t, y)) | (Ty::Enum(s, x), Ty::Enum(t, y)) => {
+                s == t && x.iter().zip(y).any(|(a, b)| bits_differ(a, b))
+            }
+            (Ty::Tuple(x), Ty::Tuple(y))
+            | (Ty::List(x), Ty::List(y))
+            | (Ty::Slice(x), Ty::Slice(y)) => {
+                x.len() == y.len() && x.iter().zip(y).any(|(a, b)| bits_differ(a, b))
+            }
+            _ => false,
+        }
+    }
+    match (from, to) {
+        (Ty::List(a), Ty::List(b)) | (Ty::Slice(a), Ty::Slice(b)) => bits_differ(&a[0], &b[0]),
+        (Ty::Struct(s, a), Ty::Struct(t, b)) | (Ty::Enum(s, a), Ty::Enum(t, b)) => {
+            s == t && a.iter().zip(b).any(|(x, y)| list_stride_changes(x, y))
+        }
+        (Ty::Tuple(a), Ty::Tuple(b)) => {
+            a.len() == b.len() && a.iter().zip(b).any(|(x, y)| list_stride_changes(x, y))
+        }
+        _ => false,
     }
 }
