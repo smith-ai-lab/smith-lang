@@ -65,6 +65,10 @@ pub const MACHINE: &[Test] = &[
         "every_proved_generated_property_passes_1000_runs",
         every_proved_generated_property_passes_1000_runs,
     ),
+    (
+        "proved_property_is_not_lowered_into_the_mixed_test_program",
+        proved_property_is_not_lowered_into_the_mixed_test_program,
+    ),
 ];
 
 /// A folder holding one file of tests, `x_test.smith`, with the text.
@@ -795,13 +799,26 @@ fn test_unproved_mut(x: u8) -> Result[(), Failed] {
     }
 
     // Failing properties that try to trick the prover (failing `try expect`
-    // before `expect { true }`, `true and false_fn`, early `return` of a
-    // failing `expect`) must NOT be proved and must fail when run.
+    // before `expect { true }`, `true and opaque_false`, early `return` of a
+    // failing `expect`, and mutations of `mut` struct fields including nested
+    // mutations) must NOT be proved and must fail when run.
     let failing = "\
 use std.bits (u8)
 use std.test (Failed, expect)
 
-fn opaque_false(x: u8) -> bool { x != x }
+struct Boxed {
+  n: u8
+  flag: bool
+}
+
+struct Outer {
+  inner: Boxed
+}
+
+fn opaque_false(x: u8) -> bool {
+  y = x
+  y != x
+}
 
 fn test_failing_try(x: u8) -> Result[(), Failed] {
   try expect { x < 10 }
@@ -816,6 +833,45 @@ fn test_early_return_err(x: u8) -> Result[(), Failed] {
   if x >= 10 { return expect { false } }
   expect { true }
 }
+
+fn test_mut_flag_field(b: bool) -> Result[(), Failed] {
+  mut s = Boxed(n: 0, flag: b)
+  if s.flag {
+    s.flag = false
+    expect { s.flag }
+  } else {
+    expect { true }
+  }
+}
+
+fn test_mut_int_field(x: u8) -> Result[(), Failed] {
+  mut s = Boxed(n: x, flag: true)
+  if s.n < 10 {
+    s.n = 20
+    expect { s.n < 10 }
+  } else {
+    expect { true }
+  }
+}
+
+fn test_mut_flag_aliased(b: bool) -> Result[(), Failed] {
+  mut s = Boxed(n: 0, flag: b)
+  c = s.flag
+  s.flag = false
+  expect { c == s.flag }
+}
+
+fn test_mut_nested_loop_and_struct(x: u8) -> Result[(), Failed] {
+  mut o = Outer(inner: Boxed(n: x, flag: true))
+  if o.inner.n < 10 {
+    loop i in 0..1 {
+      o.inner.n = 20
+    }
+    expect { o.inner.n < 10 }
+  } else {
+    expect { true }
+  }
+}
 ";
     let dir = project("failing_tricky", failing);
     let ran = smith(&dir, &["test"]);
@@ -825,6 +881,10 @@ fn test_early_return_err(x: u8) -> Result[(), Failed] {
         "test_failing_try",
         "test_and_opaque_false",
         "test_early_return_err",
+        "test_mut_flag_field",
+        "test_mut_int_field",
+        "test_mut_flag_aliased",
+        "test_mut_nested_loop_and_struct",
     ] {
         assert!(
             out.contains(&format!("failed x_test.smith {name}\n")),
@@ -989,4 +1049,66 @@ fn every_proved_generated_property_passes_1000_runs() {
         "expected at least one generated property to be proved"
     );
 }
+
+/// In a mixed test suite containing both a proved property and an unprovable
+/// property, the proved property is not lowered into the compiled test
+/// program at all (neither its wrapper nor its property runner appears in the
+/// scalar functions), while the unprovable property is lowered and run.
+fn proved_property_is_not_lowered_into_the_mixed_test_program() {
+    let source = "\
+use std.test (Failed, expect)
+
+fn id(b: bool) -> bool {
+  c = b
+  c
+}
+
+fn test_not_not(b: bool) -> Result[(), Failed] {
+  expect { not not b == b }
+}
+
+fn test_runs(b: bool) -> Result[(), Failed] {
+  expect { id(b) == b }
+}
+";
+    let tests = smith::testing::read(source).unwrap();
+    let chosen: Vec<(usize, &str)> = tests
+        .tests
+        .iter()
+        .enumerate()
+        .map(|(k, t)| (k, t.name.as_str()))
+        .collect();
+    let wrapped = tests.module(source, &chosen);
+    let file = smith::testing::File {
+        module: "x_test",
+        tests: &tests,
+        chosen: &chosen,
+    };
+    let program_src = smith::testing::program(&[file], 2, 1);
+    let files = |name: &str| (name == "x_test").then(|| wrapped.clone());
+    let project = smith::Project {
+        files: &files,
+        entry: None,
+    };
+    let (program, proved) = smith::lower_tests(program_src.as_bytes(), &project).unwrap();
+    assert!(proved.contains(&0), "expected test 0 to be proved: {proved:?}");
+    assert!(
+        !proved.contains(&1),
+        "expected test 1 not to be proved: {proved:?}"
+    );
+    let names: Vec<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
+    for absent in ["smith_property_0", "smith_test_0", "test_not_not"] {
+        assert!(
+            !names.iter().any(|n| n.contains(absent)),
+            "proved property `{absent}` should not be lowered into the test program: {names:?}"
+        );
+    }
+    for present in ["smith_property_1", "smith_test_1", "test_runs"] {
+        assert!(
+            names.iter().any(|n| n.contains(present)),
+            "unproved property `{present}` should be lowered into the test program: {names:?}"
+        );
+    }
+}
+
 
