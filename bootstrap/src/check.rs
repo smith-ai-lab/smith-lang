@@ -2584,6 +2584,9 @@ pub struct Checked {
     /// The core term of the functions of the file that have one, when it was
     /// asked for.
     pub core: Vec<crate::core::Function>,
+    /// The numbers of the properties (`smith_test_<k>`) that the checker
+    /// proved for every value of their parameter types, and which are not run.
+    pub proved: std::collections::BTreeSet<usize>,
 }
 
 /// `check`, and the core term of the functions of the file that have one.
@@ -3406,6 +3409,7 @@ fn check_file(
         template: Template::Free(start_at),
         args: Vec::new(),
     };
+    let proved = proved_properties(&defs, &reached, &mut checker);
     let kernel_calls = std::mem::take(&mut checker.kernel_calls);
     let unused_effects = std::mem::take(&mut checker.unused_effects);
     let holes = std::mem::take(&mut checker.holes);
@@ -3431,6 +3435,7 @@ fn check_file(
             .map(|(f, s)| (*f, s.names.len()))
             .collect(),
         lambda_base: checker.lambda_base,
+        proved_tests: proved.clone(),
     };
     let mut errors = Vec::new();
     typed.copies(
@@ -3486,6 +3491,7 @@ fn check_file(
         prelude_reached,
         prelude_loaded: loaded.len(),
         core,
+        proved,
         prelude_numeric: (prelude.numeric.iter().zip(numeric))
             .filter(|(_, wanted)| **wanted)
             .map(|(n, _)| n.names[0].to_string())
@@ -5895,6 +5901,47 @@ fn check_property_params(defs: &Defs, f: usize, errors: &mut Vec<Error>) -> bool
     ok
 }
 
+/// Tries to prove each reached typed-parameter property (`smith_test_<k>`)
+/// for every value of its parameter types, returning the set of proved test
+/// numbers `<k>`.
+fn proved_properties<'a>(
+    defs: &'a Defs<'a>,
+    reached: &[Item],
+    checker: &mut Checker<'a>,
+) -> std::collections::BTreeSet<usize> {
+    let mut proved = std::collections::BTreeSet::new();
+    for &item in reached {
+        let Item::Fn(f) = item else { continue };
+        let wrapper = &defs.file.functions[f];
+        let Some(k) = wrapper
+            .name
+            .strip_prefix("smith_test_")
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        if wrapper.params.len() != 1 || wrapper.params[0].ty.name != "Key@std.random" {
+            continue;
+        }
+        let Some(Stmt::Expr(Expr::Match(m))) = wrapper.body.last() else {
+            continue;
+        };
+        let Expr::Call(c) = &m.of else {
+            continue;
+        };
+        let Some(target_idx) = defs
+            .function_names
+            .get_in(module_of(wrapper.pos), &c.callee)
+        else {
+            continue;
+        };
+        if checker.prove_property(target_idx) {
+            proved.insert(k);
+        }
+    }
+    proved
+}
+
 /// The items of `found` among the file's, but for the names the compiler
 /// builds, which are in `held`.
 fn add_items(file: &mut File, found: File, held: &HashSet<String>) {
@@ -7190,6 +7237,9 @@ struct Typed<'a> {
     /// Where the type parameters of the operations that a lambda of such a
     /// handler is checked against begin, by the address of the lambda.
     lambda_base: Map<usize, usize>,
+    /// The numbers of the properties (`smith_test_<k>`) that the checker
+    /// proved, so lowering skips spawning and reporting them.
+    proved_tests: std::collections::BTreeSet<usize>,
 }
 
 impl<'a> Typed<'a> {

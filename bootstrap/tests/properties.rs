@@ -53,6 +53,18 @@ pub const MACHINE: &[Test] = &[
         "a_user_key_imported_from_another_module_is_drawn_as_a_typed_parameter",
         a_user_key_imported_from_another_module_is_drawn_as_a_typed_parameter,
     ),
+    (
+        "the_not_not_example_is_proved_and_not_run",
+        the_not_not_example_is_proved_and_not_run,
+    ),
+    (
+        "provable_properties_are_proved_and_unprovable_ones_run_as_before",
+        provable_properties_are_proved_and_unprovable_ones_run_as_before,
+    ),
+    (
+        "every_proved_generated_property_passes_1000_runs",
+        every_proved_generated_property_passes_1000_runs,
+    ),
 ];
 
 /// A folder holding one file of tests, `x_test.smith`, with the text.
@@ -319,17 +331,18 @@ fn a_pair_of_choices_is_shrunk_to_the_least_sum_that_fails() {
 
 const TYPED_EXAMPLE: &str = "use std.bits (i32)\nuse std.test (Failed, expect)\n\nfn test_order(a: i32, b: i32) -> Result[(), Failed] {\n  expect { (a < b) == (b > a) }\n}\n";
 
-/// The typed-parameter example of `properties.md` runs as a property and
-/// passes, with neither `std.random` imported nor `<alloc>` listed.
+/// The typed-parameter example of `properties.md` is proved by the checker
+/// and not run, with neither `std.random` imported nor `<alloc>` listed.
 fn the_typed_example_passes_as_a_property() {
     let dir = project("typed_example", TYPED_EXAMPLE);
     let ran = smith(&dir, &["test"]);
     assert_eq!(ran.status.code(), Some(0), "{}", stderr(&ran));
+    let out = stdout(&ran);
     assert!(
-        stdout(&ran).contains("passed x_test.smith test_order (100 runs)\n"),
-        "{}",
-        stdout(&ran)
+        out.contains("passed x_test.smith test_order (proved)\n"),
+        "{out}"
     );
+    assert!(!out.contains("slowest:"), "{out}");
 }
 
 /// A generated typed-parameter property: its parameter types (all with
@@ -615,7 +628,7 @@ fn a_user_key_imported_from_another_module_is_drawn_as_a_typed_parameter() {
     .unwrap();
     std::fs::write(
         dir.join("x_test.smith"),
-        "use other (Key)\nuse std.test (Failed, expect)\n\nfn test_other_key(k: take Key) -> Result[(), Failed] {\n  expect { k.x == k.x }\n}\n",
+        "use other (Key)\nuse std.bits (i32)\nuse std.test (Failed, expect)\n\nfn id(n: i32) -> i32 { n }\n\nfn test_other_key(k: take Key) -> Result[(), Failed] {\n  expect { id(k.x) == k.x }\n}\n",
     )
     .unwrap();
     let ran = smith(&dir, &["test"]);
@@ -626,3 +639,354 @@ fn a_user_key_imported_from_another_module_is_drawn_as_a_typed_parameter() {
         stdout(&ran)
     );
 }
+
+const NOT_NOT_EXAMPLE: &str = "\
+use std.test (Failed, expect)
+
+fn test_not_not(b: bool) -> Result[(), Failed] {
+  expect { not not b == b }
+}
+";
+
+/// The example of `properties.md` and issue #1251: `test_not_not` is reported
+/// as proved and is not run, both alone and alongside a property that runs.
+fn the_not_not_example_is_proved_and_not_run() {
+    let dir = project("not_not", NOT_NOT_EXAMPLE);
+    let ran = smith(&dir, &["test"]);
+    assert_eq!(ran.status.code(), Some(0), "{}", stderr(&ran));
+    let out = stdout(&ran);
+    assert!(
+        out.contains("passed x_test.smith test_not_not (proved)\n"),
+        "{out}"
+    );
+    assert!(!out.contains("100 runs"), "{out}");
+    assert!(!out.contains("slowest:"), "{out}");
+
+    // Alongside an unprovable property, `test_not_not` is still proved and
+    // absent from `slowest:`, while the unprovable property runs 100 times.
+    let mixed = "\
+use std.test (Failed, expect)
+
+fn id(b: bool) -> bool { b }
+
+fn test_not_not(b: bool) -> Result[(), Failed] {
+  expect { not not b == b }
+}
+
+fn test_runs(b: bool) -> Result[(), Failed] {
+  expect { id(b) == b }
+}
+";
+    let dir = project("not_not_mixed", mixed);
+    let ran = smith(&dir, &["test"]);
+    assert_eq!(ran.status.code(), Some(0), "{}", stderr(&ran));
+    let out = stdout(&ran);
+    assert!(
+        out.contains("passed x_test.smith test_not_not (proved)\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("passed x_test.smith test_runs (100 runs)\n"),
+        "{out}"
+    );
+    let slowest = out.split("slowest:").nth(1).unwrap_or("");
+    assert!(!slowest.contains("test_not_not"), "{out}");
+    assert!(slowest.contains("test_runs"), "{out}");
+}
+
+/// Provable properties across boolean logic, integer arithmetic, struct
+/// fields, predicates, `try expect`, `if`/`match`, and local bindings are
+/// reported as `(proved)` and not run; unprovable properties (including those
+/// with opaque calls, `mut`, custom `Eq`, or failing `try expect` / `return`)
+/// run as properties with the same results as before.
+fn provable_properties_are_proved_and_unprovable_ones_run_as_before() {
+    let passing = "\
+use std.bits (i32, u8)
+use std.test (Failed, expect)
+
+struct Boxed {
+  n: i32
+  flag: bool
+}
+
+fn inside(i: u8, n: u8) -> bool { i < n }
+fn id(x: u8) -> u8 { x }
+fn opaque_true(x: u8) -> bool { id(x) == x }
+
+fn test_demorgan(a: bool, b: bool) -> Result[(), Failed] {
+  expect { not (a and b) == (not a or not b) }
+}
+
+fn test_trichotomy(a: i32, b: i32) -> Result[(), Failed] {
+  expect { a < b or a == b or a > b }
+}
+
+fn test_if_binding(x: u8) -> Result[(), Failed] {
+  if x < 100 {
+    y = x + 10
+    expect { y > x }
+  } else {
+    expect { x >= 100 }
+  }
+}
+
+fn test_match_bool(b: bool) -> Result[(), Failed] {
+  match b {
+    true { expect { b } }
+    false { expect { not b } }
+  }
+}
+
+fn test_chained_try(x: u8, y: u8) -> Result[(), Failed] {
+  try expect { (x < y) == (y > x) }
+  expect { (x <= y) == (y >= x) }
+}
+
+fn test_fields(p: Boxed) -> Result[(), Failed] {
+  try expect { p.n == p.n }
+  expect { not not p.flag == p.flag }
+}
+
+fn test_predicate(a: u8, b: u8) -> Result[(), Failed] {
+  expect { inside(a, b) == (a < b) }
+}
+
+fn test_unproved_opaque(x: u8) -> Result[(), Failed] {
+  expect { id(x) == x }
+}
+
+fn test_unproved_and_opaque(x: u8) -> Result[(), Failed] {
+  expect { true and opaque_true(x) }
+}
+
+fn test_unproved_mut(x: u8) -> Result[(), Failed] {
+  mut y: u8 = 0
+  y = x
+  expect { y == x }
+}
+";
+    let dir = project("provable_and_unprovable", passing);
+    let ran = smith(&dir, &["test"]);
+    assert_eq!(ran.status.code(), Some(0), "{}", stderr(&ran));
+    let out = stdout(&ran);
+    for name in [
+        "test_demorgan",
+        "test_trichotomy",
+        "test_if_binding",
+        "test_match_bool",
+        "test_chained_try",
+        "test_fields",
+        "test_predicate",
+    ] {
+        assert!(
+            out.contains(&format!("passed x_test.smith {name} (proved)\n")),
+            "expected {name} to be proved:\n{out}"
+        );
+    }
+    for name in [
+        "test_unproved_opaque",
+        "test_unproved_and_opaque",
+        "test_unproved_mut",
+    ] {
+        assert!(
+            out.contains(&format!("passed x_test.smith {name} (100 runs)\n")),
+            "expected {name} to run 100 times:\n{out}"
+        );
+    }
+
+    // Failing properties that try to trick the prover (failing `try expect`
+    // before `expect { true }`, `true and false_fn`, early `return` of a
+    // failing `expect`) must NOT be proved and must fail when run.
+    let failing = "\
+use std.bits (u8)
+use std.test (Failed, expect)
+
+fn opaque_false(x: u8) -> bool { x != x }
+
+fn test_failing_try(x: u8) -> Result[(), Failed] {
+  try expect { x < 10 }
+  expect { true }
+}
+
+fn test_and_opaque_false(x: u8) -> Result[(), Failed] {
+  expect { true and opaque_false(x) }
+}
+
+fn test_early_return_err(x: u8) -> Result[(), Failed] {
+  if x >= 10 { return expect { false } }
+  expect { true }
+}
+";
+    let dir = project("failing_tricky", failing);
+    let ran = smith(&dir, &["test"]);
+    assert_eq!(ran.status.code(), Some(1), "{}{}", stdout(&ran), stderr(&ran));
+    let out = stdout(&ran);
+    for name in [
+        "test_failing_try",
+        "test_and_opaque_false",
+        "test_early_return_err",
+    ] {
+        assert!(
+            out.contains(&format!("failed x_test.smith {name}\n")),
+            "expected {name} to fail:\n{out}"
+        );
+        assert!(!out.contains("(proved)"), "{out}");
+    }
+}
+
+/// Generates a random boolean expression over parameters `b0, b1: bool` and
+/// `x, y: u8` (guaranteed to typecheck without overflow or redundant range
+/// comparisons).
+fn gen_bool_expr(g: &mut Gen, depth: usize) -> String {
+    if depth == 0 || g.one_in(3) {
+        match g.below(10) {
+            0 => "b0".to_string(),
+            1 => "b1".to_string(),
+            2 => "true".to_string(),
+            3 => "false".to_string(),
+            4 => {
+                let op = *g.pick(&["<", "<=", "==", "!=", ">", ">="]);
+                format!("(x {op} y)")
+            }
+            5 => {
+                let op = *g.pick(&["<", "<=", "==", "!=", ">", ">="]);
+                let k = 1 + g.below(254);
+                format!("(x {op} {k})")
+            }
+            6 => {
+                let op = *g.pick(&["<", "<=", "==", "!=", ">", ">="]);
+                let k = 1 + g.below(254);
+                format!("(y {op} {k})")
+            }
+            7 => "(not not b0 == b0)".to_string(),
+            8 => "((x < y) == (y > x))".to_string(),
+            _ => "(x < y or x == y or x > y)".to_string(),
+        }
+    } else {
+        match g.below(5) {
+            0 => format!("(not {})", gen_bool_expr(g, depth - 1)),
+            1 => format!(
+                "({} and {})",
+                gen_bool_expr(g, depth - 1),
+                gen_bool_expr(g, depth - 1)
+            ),
+            2 => format!(
+                "({} or {})",
+                gen_bool_expr(g, depth - 1),
+                gen_bool_expr(g, depth - 1)
+            ),
+            3 => format!(
+                "({} == {})",
+                gen_bool_expr(g, depth - 1),
+                gen_bool_expr(g, depth - 1)
+            ),
+            _ => format!(
+                "({} != {})",
+                gen_bool_expr(g, depth - 1),
+                gen_bool_expr(g, depth - 1)
+            ),
+        }
+    }
+}
+
+/// Generates a random property body over `(b0: bool, b1: bool, x: u8, y: u8)`.
+fn gen_property_body(g: &mut Gen) -> String {
+    match g.below(4) {
+        0 => format!("  expect {{ {} }}", gen_bool_expr(g, 2)),
+        1 => {
+            let cond = gen_bool_expr(g, 1);
+            let a = gen_bool_expr(g, 1);
+            let b = gen_bool_expr(g, 1);
+            format!(
+                "  if {cond} {{\n    expect {{ {a} }}\n  }} else {{\n    expect {{ {b} }}\n  }}"
+            )
+        }
+        2 => {
+            let a = gen_bool_expr(g, 1);
+            let b = gen_bool_expr(g, 1);
+            format!("  try expect {{ {a} }}\n  expect {{ {b} }}")
+        }
+        _ => {
+            let k = 1 + g.below(100);
+            let delta = 1 + g.below(50);
+            let op = *g.pick(&["<", "<=", ">", ">="]);
+            format!(
+                "  if x < {k} {{\n    z = x + {delta}\n    expect {{ z {op} x }}\n  }} else {{\n    expect {{ x >= {k} }}\n  }}"
+            )
+        }
+    }
+}
+
+/// Soundness property: no property is reported proved that a run would fail.
+/// For every generated property that `smith test` reports as `(proved)`,
+/// running its body 1,000 times on random inputs passes every single run.
+fn every_proved_generated_property_passes_1000_runs() {
+    const BATCH: usize = 20;
+    let gen_batch = |g: &mut Gen| -> (Vec<String>, u64) {
+        let bodies = (0..BATCH).map(|_| gen_property_body(g)).collect();
+        (bodies, g.below(1 << 30) as u64)
+    };
+    let total_proved = std::cell::Cell::new(0usize);
+    generate::check(12511, 2, gen_batch, |(bodies, seed)| {
+        let mut test_src = String::from("use std.bits (u8)\nuse std.test (Failed, expect)\n\n");
+        for (i, body) in bodies.iter().enumerate() {
+            test_src.push_str(&format!(
+                "fn test_g_{i}(b0: bool, b1: bool, x: u8, y: u8) -> Result[(), Failed] {{\n{body}\n}}\n\n"
+            ));
+        }
+        let dir = project("soundness_check", &test_src);
+        let ran = smith(&dir, &["test", "--seed", &seed.to_string()]);
+        let out = stdout(&ran);
+        assert!(
+            out.contains("test_g_0"),
+            "generated batch failed to compile:\n{}\n{test_src}",
+            stderr(&ran)
+        );
+        let proved_indices: Vec<usize> = (0..BATCH)
+            .filter(|i| out.contains(&format!("passed x_test.smith test_g_{i} (proved)\n")))
+            .collect();
+        total_proved.set(total_proved.get() + proved_indices.len());
+        if proved_indices.is_empty() {
+            return;
+        }
+        // Run every proved property 1,000 times on random inputs via `smith run`.
+        let mut runner = String::from(
+            "use std.bits (u8)\nuse std.console (console, print)\nuse std.random (Key, random, seeded, split)\nuse std.test (Failed, expect)\n\n",
+        );
+        for &i in &proved_indices {
+            runner.push_str(&format!(
+                "fn check_{i}(b0: bool, b1: bool, x: u8, y: u8) -> Result[(), Failed] {{\n{}\n}}\n\n",
+                bodies[i]
+            ));
+        }
+        runner.push_str(&format!(
+            "fn run_all() -> Result[(), Failed] <alloc> {{\n  mut k = seeded({seed})\n  loop round in 0..1000 {{\n    (k0, k1) = split(take k)\n    k = k1\n    (kb0, kr1) = split(take k0)\n    (kb1, kr2) = split(take kr1)\n    (kx, ky) = split(take kr2)\n    b0: bool = random(take kb0)\n    b1: bool = random(take kb1)\n    x: u8 = random(take kx)\n    y: u8 = random(take ky)\n"
+        ));
+        for &i in &proved_indices {
+            runner.push_str(&format!("    try check_{i}(b0, b1, x, y)\n"));
+        }
+        runner.push_str(
+            "  }\n  .ok(())\n}\n\nfn main() <console, alloc> {\n  match run_all() {\n    .ok(_) { print(\"ok\") }\n    .err(_) { print(\"failed\") }\n  }\n}\n",
+        );
+        let run_dir = crate::cli::folder("soundness_1000");
+        std::fs::write(run_dir.join("main.smith"), &runner).unwrap();
+        let exec = smith(&run_dir, &["run", "main.smith"]);
+        assert_eq!(
+            exec.status.code(),
+            Some(0),
+            "runner failed to compile/run:\nstdout: {}\nstderr: {}\nrunner:\n{runner}",
+            stdout(&exec),
+            stderr(&exec)
+        );
+        assert_eq!(
+            stdout(&exec).trim(),
+            "ok",
+            "a proved property failed within 1,000 runs!\nrunner:\n{runner}"
+        );
+    });
+    assert!(
+        total_proved.get() > 0,
+        "expected at least one generated property to be proved"
+    );
+}
+

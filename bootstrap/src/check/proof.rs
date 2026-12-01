@@ -170,6 +170,9 @@ pub(super) struct Facts {
     /// The names, by their place among the names, that were given a number
     /// that is the same every time, with the number.
     constants: Vec<(usize, i128)>,
+    /// The names, by their place among the names, that were given a `bool`
+    /// expression whose exact formulas for `true` and `false` are known.
+    bool_defs: Vec<(usize, Formula, Formula)>,
     keys: Vec<Key>,
     ids: HashMap<Key, usize>,
     /// The variable of each field, by its path: one field is one variable,
@@ -254,6 +257,7 @@ struct ByteRead {
 pub(super) struct Mark {
     known: usize,
     constants: usize,
+    bool_defs: usize,
     held: usize,
     steps: usize,
     literals: usize,
@@ -266,6 +270,7 @@ impl Facts {
         Mark {
             known: self.known.len(),
             constants: self.constants.len(),
+            bool_defs: self.bool_defs.len(),
             held: self.held.len(),
             steps: self.steps.len(),
             literals: self.literals.len(),
@@ -277,6 +282,7 @@ impl Facts {
     pub(super) fn reset(&mut self, mark: &Mark) {
         self.known.truncate(mark.known);
         self.constants.truncate(mark.constants);
+        self.bool_defs.truncate(mark.bool_defs);
         self.held.truncate(mark.held);
         self.steps.truncate(mark.steps);
         self.literals.truncate(mark.literals);
@@ -1155,13 +1161,53 @@ impl<'a> Checker<'a> {
         cond: &Expr,
         holds: bool,
     ) -> Option<Formula> {
+        self.said_in(body, facts, cond, holds, false)
+    }
+
+    /// Exact logical translation of `cond == holds`: returns `Some(f)` only
+    /// when `f` is equivalent to `cond == holds` (never dropping an unknown
+    /// conjunct), and also models `bool` bindings, `bool` fields, `bool`
+    /// equality, and `if` expressions over `bool`.
+    fn said_exact(
+        &self,
+        body: &Body<'a>,
+        facts: &mut Facts,
+        cond: &Expr,
+        holds: bool,
+    ) -> Option<Formula> {
+        self.said_in(body, facts, cond, holds, true)
+    }
+
+    fn said_in(
+        &self,
+        body: &Body<'a>,
+        facts: &mut Facts,
+        cond: &Expr,
+        holds: bool,
+        exact: bool,
+    ) -> Option<Formula> {
         let both = |a: Option<Formula>, b: Option<Formula>| match (a, b) {
             (Some(a), Some(b)) => Some(Formula::And(vec![a, b])),
+            _ if exact => None,
             (a, b) => a.or(b),
         };
         let either = |a: Option<Formula>, b: Option<Formula>| match (a, b) {
             (Some(a), Some(b)) => Some(Formula::Or(vec![a, b])),
             _ => None,
+        };
+        let bool_atom = |id: usize, holds: bool| {
+            let lin = if holds {
+                Lin {
+                    terms: BTreeMap::from([(id, 1)]),
+                    constant: -1,
+                }
+            } else {
+                Lin {
+                    terms: BTreeMap::from([(id, -1)]),
+                    constant: 0,
+                }
+            };
+            Formula::Ge(lin)
         };
         match cond {
             Expr::Name { name, .. }
@@ -1177,28 +1223,59 @@ impl<'a> Checker<'a> {
                     Formula::Or(Vec::new())
                 })
             }
+            Expr::Name { name, .. } if exact && facts.subst.is_none() => {
+                let at = body.names.iter().rposition(|(n, _)| n == name)?;
+                if body.names[at].1 != self.defs.bool_ty() || body.vars.contains(name) {
+                    return None;
+                }
+                if let Some((_, t, f)) = facts.bool_defs.iter().rfind(|(k, ..)| *k == at) {
+                    return Some(if holds { t.clone() } else { f.clone() });
+                }
+                let id = facts.id(Key::Name(at, 0, 1));
+                Some(bool_atom(id, holds))
+            }
+            Expr::Field { .. }
+                if exact
+                    && facts.subst.is_none()
+                    && self.types.get(&addr(cond)) == Some(&self.defs.bool_ty()) =>
+            {
+                let path = self.builder(body, facts, false).path(cond)?;
+                let id = facts.id(Key::Field(path, 0, 1));
+                Some(bool_atom(id, holds))
+            }
             Expr::Match(m) => {
                 let side = |arm: usize| match m.arms[arm].body.as_slice() {
                     [Stmt::Expr(e)] => Some(e),
                     _ => None,
                 };
                 match m.form {
-                    Form::Not => self.said(body, facts, &m.of, !holds),
+                    Form::Not => self.said_in(body, facts, &m.of, !holds, exact),
                     Form::And => {
                         let (a, b) = (
-                            self.said(body, facts, &m.of, holds),
-                            side(0).and_then(|e| self.said(body, facts, e, holds)),
+                            self.said_in(body, facts, &m.of, holds, exact),
+                            side(0).and_then(|e| self.said_in(body, facts, e, holds, exact)),
                         );
                         if holds { both(a, b) } else { either(a, b) }
                     }
                     Form::Or => {
                         let (a, b) = (
-                            self.said(body, facts, &m.of, holds),
-                            side(1).and_then(|e| self.said(body, facts, e, holds)),
+                            self.said_in(body, facts, &m.of, holds, exact),
+                            side(1).and_then(|e| self.said_in(body, facts, e, holds, exact)),
                         );
                         if holds { either(a, b) } else { both(a, b) }
                     }
                     Form::Match => self.said_order(body, facts, m, holds),
+                    Form::If { otherwise: true } if exact => {
+                        let (t, f) = (side(0)?, side(1)?);
+                        let ct = self.said_in(body, facts, &m.of, true, true)?;
+                        let cf = self.said_in(body, facts, &m.of, false, true)?;
+                        let th = self.said_in(body, facts, t, holds, true)?;
+                        let fh = self.said_in(body, facts, f, holds, true)?;
+                        Some(Formula::Or(vec![
+                            Formula::And(vec![ct, th]),
+                            Formula::And(vec![cf, fh]),
+                        ]))
+                    }
                     Form::If { .. } | Form::Try => None,
                 }
             }
@@ -1207,28 +1284,52 @@ impl<'a> Checker<'a> {
                     && call.callee == "eq"
                     && call.args.len() == 2 =>
             {
-                let (l, r) =
-                    self.operands(body, facts, &call.args[0].value, &call.args[1].value)?;
-                let (up, down) = (
-                    self.sum(body, facts, &l, &r, 0)?,
-                    self.sum(body, facts, &r, &l, 0)?,
-                );
-                if holds {
-                    Some(Formula::And(vec![up, down]))
-                } else {
+                let (a, b) = (&call.args[0].value, &call.args[1].value);
+                if let Some((l, r)) = self.operands(body, facts, a, b) {
                     let (up, down) = (
-                        self.sum(body, facts, &l, &r, -1)?,
-                        self.sum(body, facts, &r, &l, -1)?,
+                        self.sum(body, facts, &l, &r, 0)?,
+                        self.sum(body, facts, &r, &l, 0)?,
                     );
-                    Some(Formula::Or(vec![up, down]))
+                    return if holds {
+                        Some(Formula::And(vec![up, down]))
+                    } else {
+                        let (up, down) = (
+                            self.sum(body, facts, &l, &r, -1)?,
+                            self.sum(body, facts, &r, &l, -1)?,
+                        );
+                        Some(Formula::Or(vec![up, down]))
+                    };
                 }
+                if exact && facts.subst.is_none() {
+                    let bool_ty = self.defs.bool_ty();
+                    if self.types.get(&addr(a)) == Some(&bool_ty)
+                        && self.types.get(&addr(b)) == Some(&bool_ty)
+                    {
+                        let lt = self.said_in(body, facts, a, true, true)?;
+                        let lf = self.said_in(body, facts, a, false, true)?;
+                        let rt = self.said_in(body, facts, b, true, true)?;
+                        let rf = self.said_in(body, facts, b, false, true)?;
+                        return Some(if holds {
+                            Formula::Or(vec![
+                                Formula::And(vec![lt, rt]),
+                                Formula::And(vec![lf, rf]),
+                            ])
+                        } else {
+                            Formula::Or(vec![
+                                Formula::And(vec![lt, rf]),
+                                Formula::And(vec![lf, rt]),
+                            ])
+                        });
+                    }
+                }
+                None
             }
             Expr::Call(call) if super::lists_and_text::is_boundary(self.defs, call) => {
                 self.said_boundary(body, facts, call, holds)
             }
             Expr::Call(call) => match self.trait_function_of(facts, call) {
-                Some((k, fi)) => self.said_trait(body, facts, call, (k, fi), holds),
-                None => self.said_predicate(body, facts, call, holds),
+                Some((k, fi)) => self.said_trait(body, facts, call, (k, fi), holds, exact),
+                None => self.said_predicate(body, facts, call, holds, exact),
             },
             _ => None,
         }
@@ -1339,6 +1440,7 @@ impl<'a> Checker<'a> {
         call: &Call,
         (k, fi): (usize, usize),
         holds: bool,
+        exact: bool,
     ) -> Option<Formula> {
         let defs = self.defs;
         if facts.depth >= 16 {
@@ -1477,7 +1579,7 @@ impl<'a> Checker<'a> {
         let texts = facts.paths.replace(HashMap::new());
         let places = facts.places.replace(HashMap::new());
         facts.depth += 1;
-        let said = self.said(body, facts, inner, holds);
+        let said = self.said_in(body, facts, inner, holds, exact);
         facts.depth -= 1;
         facts.places = places;
         facts.paths = texts;
@@ -1497,6 +1599,7 @@ impl<'a> Checker<'a> {
         facts: &mut Facts,
         call: &Call,
         holds: bool,
+        exact: bool,
     ) -> Option<Formula> {
         // A predicate that calls itself, or others in a circle, is not read.
         if facts.depth >= 16 || call.qualifier.is_some() {
@@ -1531,7 +1634,7 @@ impl<'a> Checker<'a> {
         let texts = facts.paths.replace(HashMap::new());
         let places = facts.places.replace(HashMap::new());
         facts.depth += 1;
-        let said = self.said(body, facts, inner, holds);
+        let said = self.said_in(body, facts, inner, holds, exact);
         facts.depth -= 1;
         facts.subst = outer;
         facts.paths = texts;
@@ -4356,4 +4459,410 @@ pub(super) enum Unproven {
     Smaller(String),
     /// It may be below zero.
     NotBelowZero(String),
+}
+
+/// Maximum number of nodes in a formula passed to `arith` while proving a
+/// property, bounding solver work on deeply nested boolean expressions.
+const MAX_PROPERTY_FORMULA: usize = 256;
+
+fn formula_size(f: &Formula) -> usize {
+    match f {
+        Formula::Ge(_) => 1,
+        Formula::And(items) | Formula::Or(items) => {
+            1 + items.iter().map(formula_size).sum::<usize>()
+        }
+    }
+}
+
+/// Whether `e` contains a `return` or `try` outside any nested lambda, which
+/// could exit the enclosing property function with `.err(...)`.
+fn contains_exit(e: &Expr) -> bool {
+    fn stmts_exit(stmts: &[Stmt]) -> bool {
+        stmts.iter().any(|s| match s {
+            Stmt::Define { value, .. } | Stmt::Destructure { value, .. } | Stmt::Expr(value) => {
+                contains_exit(value)
+            }
+            Stmt::Assign { at, value, .. } => {
+                at.as_deref()
+                    .is_some_and(|(a, b)| contains_exit(a) || contains_exit(b))
+                    || contains_exit(value)
+            }
+        })
+    }
+    fn loop_exit(l: &Loop) -> bool {
+        l.range
+            .as_ref()
+            .is_some_and(|r| contains_exit(&r.from) || contains_exit(&r.to))
+            || l.over.as_ref().is_some_and(|o| contains_exit(&o.value))
+            || l.decreases.as_ref().is_some_and(contains_exit)
+            || l.invariants.iter().any(contains_exit)
+            || stmts_exit(&l.body)
+    }
+    match e {
+        Expr::Return { .. } => true,
+        Expr::Match(m) if matches!(m.form, Form::Try) => true,
+        Expr::Lambda(_) => false,
+        Expr::Unbuilt { .. }
+        | Expr::Hole { .. }
+        | Expr::Text { .. }
+        | Expr::Number { .. }
+        | Expr::Float { .. }
+        | Expr::Name { .. }
+        | Expr::Break { .. } => false,
+        Expr::Interp { parts, .. } => parts.iter().any(|p| match p {
+            crate::parser::Part::Expr(e) => contains_exit(e),
+            crate::parser::Part::Text(_) => false,
+        }),
+        Expr::Call(c) => {
+            c.through.as_deref().is_some_and(contains_exit)
+                || c.type_args.iter().any(contains_exit)
+                || c.args.iter().any(|a| contains_exit(&a.value))
+        }
+        Expr::Field { of, .. } => contains_exit(of),
+        Expr::Case { payload, .. } => payload.as_deref().is_some_and(contains_exit),
+        Expr::Match(m) => contains_exit(&m.of) || m.arms.iter().any(|a| stmts_exit(&a.body)),
+        Expr::Arith { left, right, .. } => contains_exit(left) || contains_exit(right),
+        Expr::Tuple { items, .. } | Expr::List { items, .. } => items.iter().any(contains_exit),
+        Expr::Index { of, index, .. } => contains_exit(of) || contains_exit(index),
+        Expr::Slice { of, from, to, .. } => {
+            contains_exit(of)
+                || from.as_deref().is_some_and(contains_exit)
+                || to.as_deref().is_some_and(contains_exit)
+        }
+        Expr::Loop(l) => loop_exit(l),
+        Expr::For(f) => loop_exit(&f.round),
+    }
+}
+
+impl<'a> Checker<'a> {
+    /// Tries to prove that a typed-parameter property `f` returns `.ok(())`
+    /// for every value of its parameter types.
+    ///
+    /// Only effect-free properties (no `diverge`, `alloc`, `console`, `fs`,
+    /// etc.) are proved, and `f` must already have passed type, ownership,
+    /// effect, termination, and arithmetic checking without errors.
+    pub(super) fn prove_property(&mut self, f: usize) -> bool {
+        let defs = self.defs;
+        let (def, sig) = (&defs.file.functions[f], &defs.signatures[f]);
+        if !def.effects.is_empty()
+            || !sig.effects.is_empty()
+            || !def.generics.is_empty()
+            || def.params.is_empty()
+        {
+            return false;
+        }
+        let mut body = Body {
+            f: Some(def),
+            default: None,
+            scope: &sig.scope,
+            listed: Vec::new(),
+            extra: Vec::new(),
+            unknown_effect: false,
+            missing: Vec::new(),
+            missing_at: Vec::new(),
+            used: Vec::new(),
+            names: sig.params.clone(),
+            params: sig.params.len(),
+            vars: Vec::new(),
+            numbers: Numbers::Off,
+            decided: HashMap::new(),
+            facts: Facts::default(),
+            tails: Vec::new(),
+            gives: sig.gives.clone(),
+            contract: false,
+            loops: 0,
+            outer_loops: 0,
+            returns: sig.gives.clone(),
+            returned: None,
+            lambdas: 0,
+            kept: 0,
+            proofs: Vec::new(),
+            call_proofs: HashMap::new(),
+            parts: Vec::new(),
+            has_hole: false,
+        };
+        let mut ok_names = Vec::new();
+        self.prove_property_block(&mut body, &def.body, &mut ok_names)
+    }
+
+    /// Whether `arith` proves `cond == holds` from the facts currently in `body`.
+    fn proves_property_cond(&mut self, body: &mut Body<'a>, cond: &Expr, holds: bool) -> bool {
+        let mut facts = std::mem::take(&mut body.facts);
+        let mark = facts.mark();
+        let goal = self.said_exact(body, &mut facts, cond, holds);
+        let proved = match goal {
+            Some(goal) if formula_size(&goal) <= MAX_PROPERTY_FORMULA => {
+                let bg = background(&facts, std::iter::once(&goal));
+                proves(&bg, &goal)
+            }
+            _ => false,
+        };
+        facts.reset(&mark);
+        body.facts = facts;
+        proved
+    }
+
+    /// Assumes `cond == holds` in `body`, preferring exact translation (which
+    /// also models `bool` bindings and `bool` equality) and falling back to
+    /// `said`.
+    fn assume_property_cond(&mut self, body: &mut Body<'a>, cond: &Expr, holds: bool) {
+        let mut facts = std::mem::take(&mut body.facts);
+        let formula = self
+            .said_exact(body, &mut facts, cond, holds)
+            .filter(|f| formula_size(f) <= MAX_PROPERTY_FORMULA)
+            .or_else(|| self.said(body, &mut facts, cond, holds));
+        if let Some(f) = formula {
+            facts.known.push(f);
+        }
+        body.facts = facts;
+    }
+
+    /// Records what a newly pushed non-`mut` binding (the last entry in
+    /// `body.names`) was given.
+    fn bind_property_value(
+        &mut self,
+        body: &mut Body<'a>,
+        value: &'a Expr,
+        ok_names: &mut Vec<usize>,
+    ) {
+        let at = body.names.len() - 1;
+        let ty = body.names[at].1.clone();
+        if ty == self.defs.bool_ty() {
+            let mut facts = std::mem::take(&mut body.facts);
+            let t = self.said_exact(body, &mut facts, value, true);
+            let f = self.said_exact(body, &mut facts, value, false);
+            if let (Some(t), Some(f)) = (t, f)
+                && formula_size(&t) <= MAX_PROPERTY_FORMULA
+                && formula_size(&f) <= MAX_PROPERTY_FORMULA
+            {
+                facts.bool_defs.push((at, t, f));
+            }
+            body.facts = facts;
+        } else if ty == body.gives {
+            if self.prove_property_ok(body, value, ok_names) {
+                ok_names.push(at);
+            }
+        } else {
+            self.assume_binding(body, value);
+        }
+    }
+
+    /// Whether every execution of `stmts` (producing `Result[(), Failed]`) is
+    /// proved to return `.ok(())`.
+    fn prove_property_block(
+        &mut self,
+        body: &mut Body<'a>,
+        stmts: &'a [Stmt],
+        ok_names: &mut Vec<usize>,
+    ) -> bool {
+        let Some((last, before)) = stmts.split_last() else {
+            return false;
+        };
+        let outer_names = body.names.len();
+        let outer_vars = body.vars.len();
+        let outer_ok = ok_names.len();
+        let mark = body.facts.mark();
+        let mut ok = true;
+        for stmt in before {
+            match stmt {
+                Stmt::Define {
+                    name, value, var, ..
+                } => {
+                    if contains_exit(value) {
+                        ok = false;
+                        break;
+                    }
+                    let ty = self.types.get(&addr(value)).cloned().unwrap_or(Ty::Unknown);
+                    body.names.push((name.clone(), ty));
+                    if *var {
+                        body.vars.push(name.clone());
+                    } else {
+                        self.bind_property_value(body, value, ok_names);
+                    }
+                }
+                Stmt::Destructure { pattern, value, .. } => {
+                    if contains_exit(value) {
+                        ok = false;
+                        break;
+                    }
+                    let (Pattern::Tuple { items, .. }, Some(Ty::Tuple(tys))) =
+                        (pattern, self.types.get(&addr(value)).cloned())
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    if items.len() != tys.len() {
+                        ok = false;
+                        break;
+                    }
+                    for (pat, ty) in items.iter().zip(tys) {
+                        let Pattern::Bind { name, var, .. } = pat else {
+                            ok = false;
+                            break;
+                        };
+                        body.names.push((name.clone(), ty));
+                        if var.is_some() {
+                            body.vars.push(name.clone());
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+                Stmt::Assign { at, value, .. } => {
+                    if at
+                        .as_deref()
+                        .is_some_and(|(a, b)| contains_exit(a) || contains_exit(b))
+                        || contains_exit(value)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                Stmt::Expr(e) => {
+                    if let Expr::Match(m) = e
+                        && matches!(m.form, Form::Try)
+                        && let Expr::Call(c) = &m.of
+                        && c.args.len() == 1
+                    {
+                        if !self.prove_property_ok(body, &c.args[0].value, ok_names) {
+                            ok = false;
+                            break;
+                        }
+                    } else if contains_exit(e) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if ok {
+            ok = match last {
+                Stmt::Expr(e) => self.prove_property_ok(body, e, ok_names),
+                _ => false,
+            };
+        }
+        body.names.truncate(outer_names);
+        body.vars.truncate(outer_vars);
+        ok_names.truncate(outer_ok);
+        body.facts.reset(&mark);
+        ok
+    }
+
+    /// Whether expression `e` (of type `Result[(), Failed]`) is proved to
+    /// evaluate to `.ok(())` without exiting with `.err(...)`.
+    fn prove_property_ok(
+        &mut self,
+        body: &mut Body<'a>,
+        e: &'a Expr,
+        ok_names: &mut Vec<usize>,
+    ) -> bool {
+        match e {
+            Expr::Case { name, payload, .. } if name == "ok" => {
+                payload.as_deref().is_none_or(|p| !contains_exit(p))
+            }
+            Expr::Return { value: Some(v), .. } => self.prove_property_ok(body, v, ok_names),
+            Expr::Name { name, .. } => body
+                .names
+                .iter()
+                .rposition(|(n, _)| n == name)
+                .is_some_and(|at| !body.vars.contains(name) && ok_names.contains(&at)),
+            Expr::Match(m) if matches!(m.form, Form::If { otherwise: true }) => {
+                if contains_exit(&m.of) || m.arms.len() != 2 {
+                    return false;
+                }
+                if self.proves_property_cond(body, &m.of, true) {
+                    return self.prove_property_block(body, &m.arms[0].body, ok_names);
+                }
+                if self.proves_property_cond(body, &m.of, false) {
+                    return self.prove_property_block(body, &m.arms[1].body, ok_names);
+                }
+                let mark = body.facts.mark();
+                self.assume_property_cond(body, &m.of, true);
+                let then_ok = self.prove_property_block(body, &m.arms[0].body, ok_names);
+                body.facts.reset(&mark);
+                if !then_ok {
+                    return false;
+                }
+                self.assume_property_cond(body, &m.of, false);
+                let else_ok = self.prove_property_block(body, &m.arms[1].body, ok_names);
+                body.facts.reset(&mark);
+                else_ok
+            }
+            Expr::Match(m) if matches!(m.form, Form::Match) => {
+                if contains_exit(&m.of) {
+                    return false;
+                }
+                if let [arm] = m.arms.as_slice()
+                    && let Pattern::Bind {
+                        name, var: None, ..
+                    } = &arm.pattern
+                {
+                    let outer_names = body.names.len();
+                    let outer_ok = ok_names.len();
+                    let mark = body.facts.mark();
+                    let ty = self.types.get(&addr(&m.of)).cloned().unwrap_or(Ty::Unknown);
+                    body.names.push((name.clone(), ty));
+                    self.bind_property_value(body, &m.of, ok_names);
+                    let ok = self.prove_property_block(body, &arm.body, ok_names);
+                    body.names.truncate(outer_names);
+                    ok_names.truncate(outer_ok);
+                    body.facts.reset(&mark);
+                    return ok;
+                }
+                if self.types.get(&addr(&m.of)) == Some(&self.defs.bool_ty()) {
+                    let mut saw_true = false;
+                    let mut saw_false = false;
+                    for arm in &m.arms {
+                        let mark = body.facts.mark();
+                        let outer_names = body.names.len();
+                        let ok = match &arm.pattern {
+                            Pattern::Case {
+                                name, inner: None, ..
+                            } if name == "true" => {
+                                saw_true = true;
+                                if self.proves_property_cond(body, &m.of, false) {
+                                    true
+                                } else {
+                                    self.assume_property_cond(body, &m.of, true);
+                                    self.prove_property_block(body, &arm.body, ok_names)
+                                }
+                            }
+                            Pattern::Case {
+                                name, inner: None, ..
+                            } if name == "false" => {
+                                saw_false = true;
+                                if self.proves_property_cond(body, &m.of, true) {
+                                    true
+                                } else {
+                                    self.assume_property_cond(body, &m.of, false);
+                                    self.prove_property_block(body, &arm.body, ok_names)
+                                }
+                            }
+                            Pattern::Bind {
+                                name, var: None, ..
+                            } => {
+                                if saw_true && !saw_false {
+                                    self.assume_property_cond(body, &m.of, false);
+                                } else if saw_false && !saw_true {
+                                    self.assume_property_cond(body, &m.of, true);
+                                }
+                                body.names.push((name.clone(), self.defs.bool_ty()));
+                                self.prove_property_block(body, &arm.body, ok_names)
+                            }
+                            _ => false,
+                        };
+                        body.names.truncate(outer_names);
+                        body.facts.reset(&mark);
+                        if !ok {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
 }

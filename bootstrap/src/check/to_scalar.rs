@@ -1685,6 +1685,11 @@ impl<'a> Lowering<'a> {
         let regions = out.regions.len();
         let mut result = Vec::new();
         for stmt in stmts {
+            if !self.typed.proved_tests.is_empty()
+                && is_proved_test_stmt(stmt, &self.typed.proved_tests)
+            {
+                continue;
+            }
             let outer = out.place;
             out.place = self.place_of(
                 out,
@@ -2352,5 +2357,29 @@ fn float_bits(float: Float) -> form::FloatBits {
     match float {
         Float::F32 => form::FloatBits::F32,
         Float::F64 => form::FloatBits::F64,
+    }
+}
+
+/// Whether `stmt` is the spawn or report statement in `smith_test_wave_<w>`
+/// for a property `<k>` that the checker proved and should not run.
+fn is_proved_test_stmt(stmt: &Stmt, proved: &std::collections::BTreeSet<usize>) -> bool {
+    match stmt {
+        Stmt::Define { name, .. } => name
+            .strip_prefix("smith_test_task_")
+            .and_then(|s| s.parse::<usize>().ok())
+            .is_some_and(|k| proved.contains(&k)),
+        Stmt::Expr(Expr::Call(c)) if c.callee == "smith_test_report" => {
+            c.args.first().is_some_and(|a| {
+                matches!(
+                    a.value,
+                    Expr::Number {
+                        magnitude,
+                        negative: false,
+                        ..
+                    } if usize::try_from(magnitude).is_ok_and(|k| proved.contains(&k))
+                )
+            })
+        }
+        _ => false,
     }
 }
