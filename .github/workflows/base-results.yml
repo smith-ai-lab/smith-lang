@@ -24,6 +24,9 @@ jobs:
         with:
           path: ${{ runner.temp }}/base-results
           key: base-results-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+      - name: Restore the build cache
+        if: steps.kept.outputs.cache-hit != 'true'
+        uses: ./.github/actions/cargo-cache
       - name: Make them
         if: steps.kept.outputs.cache-hit != 'true'
         run: sh .github/base-results.sh "$PWD" "$RUNNER_TEMP/base-results"

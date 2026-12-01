@@ -293,6 +293,7 @@ fn a_change_to_what_a_machine_job_is_made_of_is_named_and_one_to_an_executable_i
     let job = [
         ".github/workflows/machine-test.yml",
         ".github/workflows/ci.yml",
+        ".github/actions/cargo-cache/action.yml",
         ".github/machines",
         "bootstrap/tests/main.rs",
         "bootstrap/tests/support/clock.rs",

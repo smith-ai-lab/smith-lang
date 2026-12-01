@@ -69,6 +69,7 @@ jobs:
       # not installed.
       - name: Install the emulator of x86-64 chips
         uses: ./.github/actions/qemu
+      - uses: ./.github/actions/cargo-cache
       - name: Format
         run: cargo fmt --check
       - name: Lint
@@ -80,8 +81,10 @@ jobs:
       # The steps of every test, counted with the seed the `work` workflow
       # counts main with, so that a test is given the same input on both and
       # only a change of the compiler, the evaluator, or the test changes
-      # them. The runs above keep the seed of the commit.
+      # them. The runs above keep the seed of the commit. Only a pull request
+      # compares them; the merge queue skips this run.
       - name: Count the steps of every test
+        if: github.event_name == 'pull_request'
         run: SMITH_SEED=0 cargo test --locked -- --steps="$RUNNER_TEMP/steps" --times="$RUNNER_TEMP/times"
       - name: Say which tests take many more steps than on main
         if: github.event_name == 'pull_request'
@@ -122,8 +125,17 @@ jobs:
           exit "${status:-0}"
       - name: Timings
         run: target/debug/smith --timings build tests/cases/hello.smith
-      # The harness in `measure/` takes the compiler as a crate. It is built
-      # here and not run, as a time on a shared machine says nothing.
+
+  # The harness in `measure/` takes the compiler as a crate. It is built in its
+  # own job beside `linux` and not run, as a time on a shared machine says
+  # nothing.
+  measure:
+    name: build the harness that measures
+    needs: changes
+    if: needs.changes.outputs.compiler == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
       - name: Build the harness that measures
         working-directory: measure
         run: cargo build --release --locked
@@ -172,6 +184,7 @@ jobs:
         with:
           path: ${{ runner.temp }}/base-results
           key: base-results-${{ runner.os }}-${{ runner.arch }}-${{ steps.base.outputs.sha }}
+      - uses: ./.github/actions/cargo-cache
       - id: decide
         env:
           BASE: ${{ steps.base.outputs.sha }}
@@ -247,8 +260,12 @@ jobs:
               cp "$BASE_SMITH" "$RUNNER_TEMP/base-results/smith"
             fi
           fi
-          sh .github/hash-cases.sh bootstrap/target/debug/smith bootstrap/tests/cases > case-hashes
-          sh .github/hash-cases.sh "$BASE_SMITH" bootstrap/tests/cases > "$RUNNER_TEMP/base-case-hashes"
+          sh .github/hash-cases.sh bootstrap/target/debug/smith bootstrap/tests/cases > case-hashes &
+          head_hash=$!
+          sh .github/hash-cases.sh "$BASE_SMITH" bootstrap/tests/cases > "$RUNNER_TEMP/base-case-hashes" &
+          base_hash=$!
+          wait "$head_hash"
+          wait "$base_hash"
           echo "== the hashes of what was made"
           sha256sum base.fingerprint head.fingerprint case-hashes "$RUNNER_TEMP/base-case-hashes"
       - name: Say which cases this change builds to other bytes
@@ -330,7 +347,7 @@ jobs:
   lost2:
     name: which machines were still not found
     needs: [lost1, machine2]
-    if: ${{ !cancelled() && needs.lost1.result == 'success' }}
+    if: ${{ !cancelled() && needs.lost1.result == 'success' && needs.lost1.outputs.os != '' && needs.lost1.outputs.os != '[]' }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -406,7 +423,7 @@ jobs:
 
   ci:
     name: ci
-    needs: [changes, linux, decide, machine, machine2, machine3, install, commits, status]
+    needs: [changes, linux, measure, decide, machine, machine2, machine3, install, commits, status]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -442,6 +459,7 @@ jobs:
           sh .github/ci-result.sh
           "changes=${{ needs.changes.result }}"
           "linux=${{ needs.linux.result }}"
+          "measure=${{ needs.measure.result }}"
           "decide=${{ needs.decide.result }}"
           "machine=${{ steps.machine.outputs.result || needs.machine.result }}"
           "install=${{ needs.install.result }}"

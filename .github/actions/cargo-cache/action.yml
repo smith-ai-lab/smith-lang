@@ -1,0 +1,32 @@
+name: the compiler's build cache
+description: >
+  Restores `bootstrap/target` from the newest build kept on `main` for this
+  kind of runner, toolchain, and manifest, so that a job rebuilds only what
+  the change touched instead of building the compiler and every test file
+  from nothing. Read-only: `warm.yml` saves it on `main`.
+
+outputs:
+  cache-hit:
+    description: Whether the exact commit's cache was restored.
+    value: ${{ steps.restore.outputs.cache-hit }}
+  key:
+    description: The cache key for this runner, toolchain, manifest, and commit.
+    value: ${{ steps.key.outputs.key }}
+
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      run: |
+        set -eu
+        prefix="cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bootstrap/rust-toolchain.toml', 'bootstrap/Cargo.toml', 'bootstrap/Cargo.lock') }}"
+        echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+        echo "key=$prefix-${{ github.sha }}" >> "$GITHUB_OUTPUT"
+    - id: restore
+      uses: actions/cache/restore@v4
+      with:
+        path: bootstrap/target
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: |
+          ${{ steps.key.outputs.prefix }}-
