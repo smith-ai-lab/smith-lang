@@ -5,12 +5,13 @@ use super::*;
 
 impl<'a> Typed<'a> {
     /// The copy of the `each` that a `loop` over a value runs, where `env`
-    /// stands for the type parameters of the definition it is written in.
-    pub(super) fn each_of(&self, o: &Over, env: &[Ty]) -> Instance {
+    /// stands for the type parameters of the definition it is written in, or
+    /// none when the value's type is still unknown.
+    pub(super) fn each_of(&self, o: &Over, env: &[Ty]) -> Option<Instance> {
         let walked = as_read(&self.type_of(&o.value, env), &Ty::List(vec![Ty::Unknown]));
         let defs = self.defs;
-        defs.chosen(defs.iterate, 0, vec![walked, Ty::Unknown], Vec::new())
-            .0
+        defs.try_chosen(defs.iterate, 0, vec![walked, Ty::Unknown], Vec::new())
+            .map(|(instance, _)| instance)
     }
 }
 
