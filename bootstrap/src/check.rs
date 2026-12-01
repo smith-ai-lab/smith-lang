@@ -1066,6 +1066,7 @@ struct Defs<'a> {
     index: usize,
     convert: usize,
     bits: usize,
+    wrapping: usize,
     /// The prelude's `Function`, which every function with a name is given.
     function: usize,
     /// The standard library's `Serialize` and `Writer`, which `std.serialize`
@@ -3128,6 +3129,7 @@ fn check_file(
         index: prelude_item(&file, Kind::Trait, "Index"),
         convert: prelude_item(&file, Kind::Trait, "Convert"),
         bits: try_prelude_trait(&file, "Bits").unwrap_or(usize::MAX),
+        wrapping: try_prelude_trait(&file, "Wrapping").unwrap_or(usize::MAX),
         function: prelude_item(&file, Kind::Trait, "Function"),
         serialize: library_item(&file, &items, "std.serialize", Kind::Trait, "Serialize"),
         writer: library_item(&file, &items, "std.serialize", Kind::Trait, "Writer"),
@@ -3279,7 +3281,7 @@ fn check_file(
     // An implementation for types an earlier one covers is not chosen.
     for k in 0..file.traits.len() {
         for (at, &j) in defs.impls_of[k].iter().enumerate() {
-            let covered = defs.impls_of[k][..at].iter().any(|&i| {
+            let covered = defs.impls_of[k][..at].iter().copied().find(|&i| {
                 let a = defs.impls[i].as_ref().expect("listed");
                 let b = defs.impls[j].as_ref().expect("listed");
                 // An implementation that requires something stands for fewer
@@ -3293,8 +3295,9 @@ fn check_file(
                     && !defs.more_specific(i, j)
                     && !defs.more_specific(j, i)
             });
-            if covered && let Some(info) = &mut defs.impls[j] {
+            if let (Some(earlier), Some(info)) = (covered, &mut defs.impls[j]) {
                 info.chosen = false;
+                info.covered_by = Some(earlier);
             }
         }
     }
@@ -6967,6 +6970,7 @@ impl<'a> Typed<'a> {
                     .into_iter()
                     .map(|t| (t != Ty::Unknown).then_some(t))
                     .collect();
+                defs.widen_bounds(&sig.scope.requires, &mut some, &Scope::default());
                 defs.complete_outs(&sig.scope.requires, &mut some, &Scope::default());
                 some.into_iter().map(|t| t.unwrap_or(Ty::Unknown)).collect()
             };
@@ -7082,6 +7086,14 @@ impl<'a> Typed<'a> {
             }
         }
         let mut types = self.result_types(call, sig, env, types);
+        if !sig.scope.requires.is_empty() {
+            let mut some: Vec<Option<Ty>> = types
+                .into_iter()
+                .map(|t| (t != Ty::Unknown).then_some(t))
+                .collect();
+            defs.widen_bounds(&sig.scope.requires, &mut some, &Scope::default());
+            types = some.into_iter().map(|t| t.unwrap_or(Ty::Unknown)).collect();
+        }
         // The function's own type parameters follow the trait's.
         let own = types.split_off(defs.file.traits[k].generics.len());
         let (instance, mut all) = defs.chosen(k, fi, types, own.clone());

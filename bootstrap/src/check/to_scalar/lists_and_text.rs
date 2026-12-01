@@ -64,8 +64,58 @@ impl<'a> Lowering<'a> {
         }
         if as_list(&ty, param) {
             values.push(values[1]);
+            return values;
+        }
+        if ty != *param {
+            return self.widen_passed(out, &ty, param, values);
         }
         values
+    }
+
+    /// Widens the scalars of a value of type `from` to match a parameter of
+    /// type `to` when a range in `from` is held by a wider range in `to`.
+    fn widen_passed(
+        &mut self,
+        out: &mut Out<'a>,
+        from: &Ty,
+        to: &Ty,
+        values: Vec<form::Value>,
+    ) -> Vec<form::Value> {
+        if from == to || self.scalars(from) == self.scalars(to) {
+            return values;
+        }
+        match (from, to) {
+            (Ty::Int(a), Ty::Int(b)) if b.wide() => self.wide_from(out, *a, &values),
+            (Ty::Int(a), Ty::Int(b)) => vec![out.resize(a.signed(), values[0], bits_of(*b))],
+            (Ty::Tuple(a), Ty::Tuple(b)) if a.len() == b.len() => {
+                let mut at = 0;
+                let mut widened = Vec::new();
+                for (x, y) in a.iter().zip(b) {
+                    let n = self.size(x);
+                    widened.extend(self.widen_passed(out, x, y, values[at..at + n].to_vec()));
+                    at += n;
+                }
+                widened
+            }
+            (Ty::Struct(s, a), Ty::Struct(t, b)) if s == t => {
+                let defs = self.typed.defs;
+                let mut at = 0;
+                let mut widened = Vec::new();
+                for f in &defs.fields[*s] {
+                    let (x, y) = (f.subst(a), f.subst(b));
+                    let n = self.size(&x);
+                    widened.extend(self.widen_passed(out, &x, &y, values[at..at + n].to_vec()));
+                    at += n;
+                }
+                widened
+            }
+            (Ty::Enum(e, a), Ty::Enum(t, b)) if e == t && *e == self.typed.defs.option => {
+                let mut widened = vec![values[0]];
+                widened.extend(self.widen_passed(out, &a[0], &b[0], values[1..].to_vec()));
+                widened
+            }
+            _ => values,
+        }
     }
 
     /// Lowers `utf8(bytes)`: the text is the address and the size the bytes
