@@ -8,6 +8,9 @@ impl<'a> Typed<'a> {
     /// stands for the type parameters of the definition it is written in, or
     /// none when the value's type is still unknown.
     pub(super) fn each_of(&self, o: &Over, env: &[Ty]) -> Option<Instance> {
+        if o.take.is_some() {
+            return None;
+        }
         let walked = as_read(&self.type_of(&o.value, env), &Ty::List(vec![Ty::Unknown]));
         let defs = self.defs;
         defs.try_chosen(defs.iterate, 0, vec![walked, Ty::Unknown], Vec::new())
@@ -152,6 +155,23 @@ impl<'a> Checker<'a> {
     /// The type of the elements a `loop` runs over.
     fn element_of(&mut self, body: &mut Body<'a>, o: &Over, given: Ty) -> Ty {
         let defs = self.defs;
+        if o.take.is_some() {
+            return match given {
+                Ty::List(mut of) => of.pop().unwrap_or(Ty::Unknown),
+                other => {
+                    let mut error = Error::new(
+                        o.value.pos(),
+                        format!(
+                            "`loop ... in take` needs a `List`, and this is {}",
+                            defs.describe(&other, body.scope)
+                        ),
+                    );
+                    error.fix = Some("take away `take`".to_string());
+                    self.errors.push(error);
+                    Ty::Unknown
+                }
+            };
+        }
         let walked = as_read(&given, &Ty::List(vec![Ty::Unknown]));
         match defs.find(
             defs.iterate,

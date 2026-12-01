@@ -32,12 +32,14 @@ pub struct Range {
     pub to: Expr,
 }
 
-/// The head of a `loop` over the elements of a value: `v in xs`.
+/// The head of a `loop` over the elements of a value: `v in xs` or `v in take xs`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Over {
     /// The name each element is given, and where it is.
     pub name: String,
     pub pos: Pos,
+    /// Where `take` was written after `in`, if it was.
+    pub take: Option<Pos>,
     pub value: Expr,
 }
 
@@ -78,22 +80,36 @@ impl Parser<'_> {
                     return Err(self.expected("`in`", self.tok()));
                 }
                 self.bump();
+                let take = if self.tok() == &Tok::Keyword("take") {
+                    let at = self.pos();
+                    self.bump();
+                    Some(at)
+                } else {
+                    None
+                };
                 let no_lambda = std::mem::replace(&mut self.no_lambda, true);
                 let head = self.range_head();
                 self.no_lambda = no_lambda;
                 let head = head?;
                 invariants = self.invariants()?;
-                match head {
-                    (from, Some(to)) => Some(Range {
+                match (take, head) {
+                    (Some(at), (_, Some(_))) => {
+                        return Err(Error::new(
+                            at,
+                            "`loop ... in take` is for a list, not a range",
+                        ));
+                    }
+                    (None, (from, Some(to))) => Some(Range {
                         name,
                         pos: at,
                         from,
                         to,
                     }),
-                    (value, None) => {
+                    (take, (value, None)) => {
                         over = Some(Over {
                             name,
                             pos: at,
+                            take,
                             value,
                         });
                         None

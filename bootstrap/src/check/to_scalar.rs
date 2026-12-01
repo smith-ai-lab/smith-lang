@@ -39,7 +39,7 @@ mod top_values;
 mod traits;
 
 use super::lists_and_text::as_list;
-use super::ownership::{Site, held_name};
+use super::ownership::{Site, held_name, rest_name};
 use functions_calls_and_lambdas::{can_stop, has_return};
 use lists_and_text::indexed;
 use numbers_and_operators::{bits_of, signed};
@@ -246,6 +246,18 @@ struct Lowering<'a> {
 }
 
 /// A function being lowered.
+/// The remaining elements (`index + 1 .. len`) of an active `loop x in take xs`,
+/// which cold exit paths (`break`, `return`, cancellation) drop or close.
+#[derive(Clone)]
+struct TakeRest {
+    name: String,
+    elem: Ty,
+    ptr: form::Value,
+    len: form::Value,
+    index: form::Value,
+    stride: u64,
+}
+
 struct Out<'a> {
     /// The names defined so far in the function, which is the first frame,
     /// and in each function lowered in place inside it, one frame each.
@@ -258,6 +270,9 @@ struct Out<'a> {
     current: usize,
     /// The `loop`s being lowered, the innermost last.
     loops: Vec<Round>,
+    /// Active `loop x in take xs` loops whose remaining elements may need to
+    /// be dropped or closed on `break`, `return`, or cancellation.
+    take_rest: Vec<TakeRest>,
     /// The functions and lambdas being lowered, the innermost last, each
     /// with the blocks that leave it by a `return`, and the values they give.
     returns: Vec<Returns>,
@@ -587,6 +602,7 @@ impl<'a> Out<'a> {
             blocks: Vec::new(),
             current: 0,
             loops: Vec::new(),
+            take_rest: Vec::new(),
             returns: Vec::new(),
             sites: Vec::new(),
             dead: Vec::new(),
@@ -1294,6 +1310,27 @@ impl<'a> Lowering<'a> {
             return;
         };
         for item in items {
+            if let Some(rest) = out.take_rest.iter().find(|r| r.name == item.name).cloned() {
+                let handles = self.asking && self.holds_handle(&rest.elem, &mut Vec::new());
+                if self.holds_none(&rest.elem) && !handles {
+                    continue;
+                }
+                let one = out.int(form::Bits::B64, 1);
+                let next = out.binary(form::Binary::Add, rest.index, one);
+                let remaining = out.binary(form::Binary::Sub, rest.len, next);
+                let stride = out.int(form::Bits::B64, i128::from(rest.stride));
+                let offset = out.binary(form::Binary::Mul, next, stride);
+                let start = out.binary(form::Binary::Add, rest.ptr, offset);
+                let slice_ty = Ty::Slice(vec![rest.elem]);
+                let values = vec![start, remaining];
+                self.drop_value(out, &slice_ty, &values);
+                if handles {
+                    self.closing = true;
+                    self.close_value(out, &slice_ty, &values);
+                    self.closing = false;
+                }
+                continue;
+            }
             let Some(at) = out.find(&item.name) else {
                 continue;
             };
@@ -2198,6 +2235,7 @@ impl<'a> Lowering<'a> {
             Expr::Lambda(_) => unreachable!("checked"),
             Expr::Loop(l) => {
                 match &l.over {
+                    Some(o) if o.take.is_some() => self.take_loop(out, l, o, env),
                     Some(o) => self.each_loop(out, l, o, env),
                     None => self.round(out, l, None, env),
                 }
