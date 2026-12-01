@@ -305,7 +305,7 @@ impl<'a> Checker<'a> {
         let defs = self.defs;
         let appends = is_append(call);
         let name = &call.callee;
-        self.needs(body, "alloc", call.pos, &format!("`{name}`"));
+        self.needs_named(body, "alloc", call.pos, &format!("`{name}`"));
         let plain = call.args.iter().all(|a| a.name.is_none() && !a.after);
         if call.args.len() != 2 || !plain {
             let second = match appends {
@@ -394,7 +394,7 @@ impl<'a> Checker<'a> {
         match want {
             Want::Ty(Ty::List(of)) => {
                 if !items.is_empty() {
-                    self.needs(body, "alloc", pos, "a list that holds elements");
+                    self.needs_named(body, "alloc", pos, "a list that holds elements");
                 }
                 for item in items {
                     let given = self.expr(body, item, &Want::Ty(of[0].clone()));
@@ -682,7 +682,7 @@ impl<'a> Checker<'a> {
     pub(super) fn interpolation(&mut self, body: &mut Body<'a>, pos: Pos, parts: &[Part]) -> Ty {
         let needs = "a string that holds an expression";
         if body.default.is_some() {
-            self.needs(body, "alloc", pos, needs);
+            self.needs_named(body, "alloc", pos, needs);
             for part in parts {
                 if let Part::Expr(Expr::Call(call)) = part {
                     self.unknown_call(body, call);
@@ -690,7 +690,7 @@ impl<'a> Checker<'a> {
             }
             return Ty::Unknown;
         }
-        self.needs(body, "alloc", pos, needs);
+        self.needs_named(body, "alloc", pos, needs);
         for part in parts {
             if let Part::Expr(e) = part {
                 self.expr(body, e, &Want::Ty(Ty::Text));

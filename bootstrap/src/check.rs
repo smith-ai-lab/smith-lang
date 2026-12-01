@@ -64,8 +64,8 @@ use crate::parser::{
     Match, Over, Part, Pattern, Qualified, Range, Stmt, Struct, Trait, Type, Use,
 };
 use effects_with_and_try::{
-    BUILT, BUILT_IN_EFFECTS, LIBRARY_EFFECTS, declarations, expand_groups, is_arena_call,
-    provided_by,
+    BUILT, BUILT_IN_EFFECTS, Effect, LIBRARY_EFFECTS, check_groups, declarations, is_arena_call,
+    provided_by, resolve_effect_index,
 };
 use lists_and_text::{as_read, is_freeze, is_push, is_utf8};
 use match_and_patterns::{pattern_names, pattern_types_in};
@@ -925,11 +925,11 @@ struct Signature {
     gives_held: Vec<(usize, usize)>,
     /// The effects it carries that a caller must have, which are those it
     /// lists that the compiler builds.
-    effects: Vec<String>,
+    effects: Vec<Effect>,
     /// For each parameter that is a function with effects, the effects its
     /// function carries, which a lambda written for it may carry beside those
     /// of the function it is written in. A parameter that is not one has none.
-    fn_effects: Vec<Vec<String>>,
+    fn_effects: Vec<Vec<Effect>>,
 }
 
 impl Signature {
@@ -966,7 +966,7 @@ impl Signature {
             gives: Ty::Nothing,
             gives_param: None,
             gives_held: Vec::new(),
-            effects: vec!["console".to_string()],
+            effects: vec![Effect::Named("console".to_string())],
             fn_effects: Vec::new(),
         }
     }
@@ -991,6 +991,8 @@ struct Defs<'a> {
     function_memo: std::cell::RefCell<Vec<Map<Box<str>, Option<usize>>>>,
     /// The structs, enums, and traits, by what the file calls each.
     types: Types<'a>,
+    /// The declared effects and effect groups, by what the file calls each.
+    effect_names: Map<std::borrow::Cow<'a, str>, usize>,
     /// The functions of traits with each name, as the trait and the
     /// function's place in it.
     trait_fns: Map<&'a str, Vec<(usize, usize)>>,
@@ -1831,10 +1833,12 @@ impl<'a> Defs<'a> {
                 None => Vec::new(),
             },
             effects: {
-                let mut built: Vec<String> = Vec::new();
-                for (e, _) in &f.effects {
-                    if (BUILT.contains(&e.as_str()) || self.declares(e)) && !built.contains(e) {
-                        built.push(e.clone());
+                let mut built: Vec<Effect> = Vec::new();
+                for e in self.resolve_effects(&f.effects) {
+                    if (e.declared().is_some() || BUILT.contains(&e.written(self.file)))
+                        && !built.contains(&e)
+                    {
+                        built.push(e);
                     }
                 }
                 built
@@ -1843,7 +1847,7 @@ impl<'a> Defs<'a> {
             // with none has no list to make.
             fn_effects: if f.params.iter().any(|p| !p.effects.is_empty()) {
                 (f.params.iter())
-                    .map(|p| p.effects.iter().map(|(e, _)| e.clone()).collect())
+                    .map(|p| self.resolve_effects(&p.effects))
                     .collect()
             } else {
                 Vec::new()
@@ -2881,7 +2885,6 @@ fn check_file(
 ) -> Result<Checked, Vec<Error>> {
     let mut loaded: Vec<usize> = Vec::new();
     let mut file = split_needs(with_prelude(file, prelude, &loaded, numeric));
-    expand_groups(&mut file, &mut errors);
     let trait_names: Vec<String> = file.traits.iter().map(|t| t.name.clone()).collect();
     let base_impls: Vec<Arc<Impl>> = std::mem::take(&mut file.impls);
     let (base_functions, base_structs, base_enums) =
@@ -3100,12 +3103,21 @@ fn check_file(
 
     // Where the program starts: at `main`, or at the function that ends the
     // program with the status `main`'s result gives.
-    declarations(&file, main, &mut errors);
+    let mut effect_names: Map<std::borrow::Cow<str>, usize> =
+        Map::with_capacity_and_hasher(file.effects.len(), Default::default());
+    for (i, e) in file.effects.iter().enumerate() {
+        effect_names
+            .entry(resolution.def_key(e.pos, &e.name))
+            .or_insert(i);
+    }
+    check_groups(&file, &resolution, &effect_names, &mut errors);
+    declarations(&file, &resolution, &effect_names, main, &mut errors);
     let start_at = function_names.get(START).copied().unwrap_or(main);
     types.link(&resolution);
     let names = Names {
         functions: function_names,
         types,
+        effects: effect_names,
         trait_fns,
     };
     let mut roots = roots_of(&file, start_at, whole);
@@ -3136,7 +3148,8 @@ fn check_file(
         })
         .collect();
 
-    let (function_names, trait_fns, types) = (names.functions, names.trait_fns, names.types);
+    let (function_names, trait_fns, types, effect_names) =
+        (names.functions, names.trait_fns, names.types, names.effects);
     let mut defs = Defs {
         file: &file,
         whole,
@@ -3144,6 +3157,7 @@ fn check_file(
         function_names,
         function_memo: Default::default(),
         types,
+        effect_names,
         trait_fns,
         cyclic: vec![false; file.structs.len()],
         cyclic_enums: vec![false; file.enums.len()],
@@ -3562,6 +3576,7 @@ fn roots_of(file: &File, start_at: usize, whole: bool) -> Vec<Item> {
 struct Names<'a> {
     functions: Map<std::borrow::Cow<'a, str>, usize>,
     types: Types<'a>,
+    effects: Map<std::borrow::Cow<'a, str>, usize>,
     trait_fns: Map<&'a str, Vec<(usize, usize)>>,
 }
 
@@ -3718,12 +3733,19 @@ impl<'a> Names<'a> {
         let mut names = Names {
             functions: Map::with_capacity_and_hasher(file.functions.len(), Default::default()),
             types: Types::with_capacity(file.structs.len() + file.enums.len() + file.traits.len()),
+            effects: Map::with_capacity_and_hasher(file.effects.len(), Default::default()),
             trait_fns: Map::default(),
         };
         for (i, f) in file.functions.iter().enumerate() {
             names
                 .functions
                 .entry(resolution.def_key(f.pos, &f.name))
+                .or_insert(i);
+        }
+        for (i, e) in file.effects.iter().enumerate() {
+            names
+                .effects
+                .entry(resolution.def_key(e.pos, &e.name))
                 .or_insert(i);
         }
         for (i, s) in file.structs.iter().enumerate() {
@@ -3918,9 +3940,15 @@ fn reach(
                     type_name(name, call.name_pos, found);
                     // A handler of an effect is given values of the types its
                     // operations write, which no name in the program may say.
-                    if let Some(effect) = file.effects.iter().find(|e| e.name == name) {
+                    if let Some(idx) =
+                        resolve_effect_index(file, resolution, &names.effects, call.name_pos, name)
+                    {
+                        let effect = &file.effects[idx];
+                        let home = module_of(effect.pos);
                         for f in file.functions.iter().filter(|f| {
-                            crate::parser::is_operation(f) && effect.operations.contains(&f.name)
+                            crate::parser::is_operation(f)
+                                && module_of(f.pos) == home
+                                && effect.operations.contains(&f.name)
                         }) {
                             types_named(f, &mut |name, pos| type_name(name, pos, found));
                         }
@@ -5725,13 +5753,6 @@ fn splice<'a>(
             if plan.whole {
                 types.extend(modules[i].own_types());
             }
-            let mut effects: Set<String> = (modules[i].imports.iter())
-                .filter(|import| {
-                    (modules[import.from].file.effects.iter()).any(|e| e.name == import.name)
-                })
-                .map(|import| import.written.clone())
-                .collect();
-            effects.extend(modules[i].file.effects.iter().map(|e| e.name.clone()));
             let naming = std::rc::Rc::new(Naming {
                 name: modules[i].name.clone(),
                 number: modules[i].number,
@@ -5744,7 +5765,6 @@ fn splice<'a>(
                     .map(|(_, from)| modules[*from].number)
                     .collect(),
                 types,
-                effects,
             });
             resolution.modules.insert(modules[i].number, naming.clone());
             naming
@@ -5761,16 +5781,7 @@ fn splice<'a>(
         } = plan;
         if whole {
             let tokens = std::mem::take(&mut modules[i].tokens);
-            let naming = &namings[i];
-            let tokens = renamed_tokens(
-                &tokens,
-                &|n| {
-                    naming.rename(n, || {
-                        (modules[i].defined.contains(n), naming.types.contains(n))
-                    })
-                },
-                &through,
-            );
+            let tokens = renamed_tokens(&tokens, &through);
             let mut found = match crate::parser::parse_library(&tokens) {
                 Ok(found) => found,
                 Err(found) => {
@@ -6031,16 +6042,6 @@ impl LazyModule<'_> {
                 .is_some()
     }
 
-    /// What the module's name is written as in the file, when it is not as the
-    /// module writes it.
-    fn rename(&self, name: &str) -> Option<String> {
-        self.naming.rename(name, || {
-            let found = self.pieces.find(&self.source, &self.pieces.named, name);
-            let own_type = !found.is_empty() && self.all_types(found);
-            (self.defined.contains(name) || !found.is_empty(), own_type)
-        })
-    }
-
     /// Whether the items at these places are all structs, enums, or traits.
     fn all_types(&self, found: &[u32]) -> bool {
         (found.iter()).all(|&i| {
@@ -6075,7 +6076,7 @@ impl LazyModule<'_> {
                 return None;
             }
         };
-        let tokens = renamed_tokens(&tokens, &|n| self.rename(n), &self.through);
+        let tokens = renamed_tokens(&tokens, &self.through);
         match crate::parser::parse_library(&tokens) {
             Ok(mut found) => {
                 if self.asks_function {
@@ -7559,7 +7560,7 @@ impl<'a> Typed<'a> {
                 if let Some(f) = by_type.or_else(|| defs.function(call.name_pos, name)) {
                     return run(f);
                 }
-                if let Some(effect) = defs.effect_named(name) {
+                if let Some(effect) = defs.effect_def_at(call.name_pos, name) {
                     return Callee::Handle(effect);
                 }
                 if is_arena_call(defs, call) {
@@ -8062,20 +8063,20 @@ struct Body<'a> {
     default: Option<Vec<&'a str>>,
     scope: &'a Scope,
     /// The effects it lists that have a name, each once.
-    listed: Vec<&'a str>,
+    listed: Vec<Effect>,
     /// The effects a lambda being checked may carry beside those listed: those
     /// of the function type of the parameter it is written for.
-    extra: Vec<String>,
+    extra: Vec<Effect>,
     /// Whether it lists an effect with no such name, which may be one it
     /// needs misspelt, so that a missing effect is then not reported.
     unknown_effect: bool,
     /// The effects already reported missing, each reported once.
-    missing: Vec<String>,
+    missing: Vec<Effect>,
     /// The places in the errors of the fixes that write the effects the
     /// function lacks, which say the whole list once the body is checked.
     missing_at: Vec<usize>,
     /// The listed effects something in the body needed.
-    used: Vec<String>,
+    used: Vec<Effect>,
     /// The names defined so far, and what each gives.
     names: Vec<(String, Ty)>,
     /// How many of the names are parameters, which come first.
@@ -8767,17 +8768,14 @@ impl<'a> Checker<'a> {
         let view = defs.view(template);
         let f = view.f;
         let errors_before = self.errors.len();
-        let mut listed = Vec::new();
+        let listed = defs.resolve_effects(view.effects);
         let mut unknown_effect = false;
-        for (effect, _) in view.effects {
+        for (effect, pos) in view.effects {
             let effect = effect.as_str();
-            if !listed.contains(&effect) {
-                listed.push(effect);
-                unknown_effect |= !BUILT.contains(&effect)
-                    && !defs.declares(effect)
-                    && !LIBRARY_EFFECTS.contains(&effect)
-                    && !BUILT_IN_EFFECTS.contains(&effect);
-            }
+            unknown_effect |= !BUILT.contains(&effect)
+                && defs.effect_at(*pos, effect).is_none()
+                && !LIBRARY_EFFECTS.contains(&effect)
+                && !BUILT_IN_EFFECTS.contains(&effect);
         }
         self.inferred.clear();
         self.seen.clear();
@@ -8913,9 +8911,7 @@ impl<'a> Checker<'a> {
             _ => {}
         }
         if !body.missing_at.is_empty() && !f.name.starts_with("lambda@") {
-            let listed: Vec<&str> = body.listed.iter().map(|e| written_name(e)).collect();
-            let missing: Vec<&str> = body.missing.iter().map(|e| written_name(e)).collect();
-            let effects = defs.file.fix_effects(f, &listed, &missing);
+            let effects = defs.fix_effects(f, &body.listed, &body.missing);
             let effects: Vec<&str> = effects.iter().map(|e| e.as_str()).collect();
             let fix = format!("write `{}`", written(f, &effects));
             for &at in &body.missing_at {
@@ -8927,18 +8923,29 @@ impl<'a> Checker<'a> {
             && !body.unknown_effect
             && self.errors.len() == errors_before
         {
-            let is_used = |e: &str| body.used.iter().any(|u| written_name(u) == written_name(e));
-            // A group is used when anything in it is.
-            let entries = defs.file.listed(f.pos, view.effects);
-            let group_used = |e: &str| match defs.file.holds(e) {
-                Some(held) => held.iter().any(|h| is_used(h)),
-                None => is_used(e),
+            let is_used = |eff: &Effect| {
+                body.used.iter().any(|u| {
+                    u.matches(eff, defs.file)
+                        || (eff.declared().is_none()
+                            && u.written(defs.file) == eff.written(defs.file))
+                })
             };
-            let unused: Vec<&(String, Pos)> =
-                entries.iter().filter(|(e, _)| !group_used(e)).collect();
+            // A group is used when anything in it is.
+            let entries = view.effects;
+            let entry_used = |e: &str, pos: Pos| match defs.effect_at(pos, e) {
+                Some(i) if defs.file.effects[i].group.is_some() => {
+                    defs.group_holds(i).iter().any(is_used)
+                }
+                Some(i) => is_used(&Effect::Declared(i)),
+                None => is_used(&Effect::Named(e.to_string())),
+            };
+            let unused: Vec<&(String, Pos)> = entries
+                .iter()
+                .filter(|(e, pos)| !entry_used(e, *pos))
+                .collect();
             if !unused.is_empty() {
                 let kept: Vec<&str> = (entries.iter())
-                    .filter(|(e, _)| group_used(e))
+                    .filter(|(e, pos)| entry_used(e, *pos))
                     .map(|(e, _)| written_name(e))
                     .collect();
                 let fix = written(f, &kept);
@@ -8951,13 +8958,16 @@ impl<'a> Checker<'a> {
                     let known = (self.unused_effects.iter())
                         .any(|(_, _, e, p, _, _)| e == effect && p == at);
                     if !known {
+                        let is_group = defs
+                            .effect_at(*at, effect)
+                            .is_some_and(|i| defs.file.effects[i].group.is_some());
                         self.unused_effects.push((
                             f.pos,
                             f.name.clone(),
                             effect.clone(),
                             *at,
                             fix.clone(),
-                            defs.file.holds(effect).is_some(),
+                            is_group,
                         ));
                     }
                 }
