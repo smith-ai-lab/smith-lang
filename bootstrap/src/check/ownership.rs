@@ -2074,12 +2074,10 @@ impl<'a> Walk<'a> {
             None if defs.struct_at(call.name_pos, name).is_some() => None,
             None => match defs.function(call.name_pos, name) {
                 Some(f) => Some(defs.file.functions[f].params.as_slice()),
-                None => match defs.trait_fns_at(call.name_pos, name).map(Vec::as_slice) {
-                    Some([(k, fi), ..]) => {
-                        Some(defs.file.traits[*k].functions[*fi].params.as_slice())
-                    }
-                    _ => None,
-                },
+                None => defs
+                    .trait_fns_at(call.name_pos, name)
+                    .next()
+                    .map(|(k, fi)| defs.file.traits[k].functions[fi].params.as_slice()),
             },
         };
         let value_fn = self
@@ -2364,10 +2362,7 @@ impl<'a> Walk<'a> {
                 at.map(|fi| (k, fi))
             }),
             None if defs.function(call.name_pos, name).is_some() => None,
-            None => match defs.trait_fns_at(call.name_pos, name).map(Vec::as_slice) {
-                Some([(k, fi), ..]) => Some((*k, *fi)),
-                _ => None,
-            },
+            None => defs.trait_fns_at(call.name_pos, name).next(),
         };
         let solve = |params: &[(String, Ty)], gives: &Ty, vars: usize| {
             let mut sol: Vec<Option<Ty>> = vec![None; vars];

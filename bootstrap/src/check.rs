@@ -1164,10 +1164,8 @@ impl<'a> Defs<'a> {
     fn function(&self, pos: Pos, name: &str) -> Option<usize> {
         let here = module_of(pos);
         // The file that is built writes each name as it is, and a name of a
-        // module is the same function wherever the module writes it, which a
-        // debug build, that is asked what each token was written as, does not
-        // hold to.
-        if here == 0 || cfg!(debug_assertions) {
+        // module is the same function wherever the module writes it.
+        if here == 0 {
             return self.function_at(pos, name);
         }
         if let Some(found) = self
@@ -1189,7 +1187,7 @@ impl<'a> Defs<'a> {
 
     fn function_at(&self, pos: Pos, name: &str) -> Option<usize> {
         // The file that is built writes each name as it is.
-        if pos.line < STEP && !cfg!(debug_assertions) {
+        if pos.line < STEP {
             return self.function_names.get(name).copied();
         }
         let found = (self.resolution).find(pos, name, &|n| self.function_names.get(n).copied());
@@ -1300,25 +1298,27 @@ impl<'a> Defs<'a> {
         self.types.at(pos, name)
     }
 
-    /// The functions of traits that the name written at `pos` is.
-    fn trait_fns_at(&self, pos: Pos, name: &str) -> Option<&Vec<(usize, usize)>> {
-        self.by_scope(&self.trait_fns, pos, name)
+    /// The functions of traits that the module that wrote `name` at `pos` can
+    /// call without writing the trait before them.
+    fn trait_fns_at<'n>(
+        &'n self,
+        pos: Pos,
+        name: &'n str,
+    ) -> impl Iterator<Item = (usize, usize)> + 'n {
+        self.trait_fns
+            .get(name)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(move |&(k, _)| trait_fn_visible(self.file, &self.resolution, pos, name, k))
     }
 
-    /// The item of `table` that the name written at `pos` is, which in a
-    /// debug build is asked of the module that wrote it too.
-    fn by_scope<'t, V>(&self, table: &'t Map<&'a str, V>, pos: Pos, name: &str) -> Option<&'t V> {
-        let found = table.get(name);
-        if cfg!(debug_assertions) {
-            let key = self.resolution.key(pos, name, &|n| table.contains_key(n));
-            assert_eq!(
-                found.map(std::ptr::from_ref),
-                table.get(&*key).map(std::ptr::from_ref),
-                "`{name}` at {pos:?}, key `{key}`, written `{}`",
-                self.resolution.written_at(pos, name)
-            );
-        }
-        found
+    /// The single function of a trait that the module that wrote `name` at
+    /// `pos` can call without writing the trait before it, if there is one.
+    fn only_trait_fn(&self, pos: Pos, name: &str) -> Option<(usize, usize)> {
+        let mut found = self.trait_fns_at(pos, name);
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
     }
 
     /// The number a bound of the range type `t` stands for where only the
@@ -3028,14 +3028,18 @@ fn check_file(
                 format!("there is already {what} named `{name}`"),
             ));
         } else if !is_type
-            && function_names.get(&key).is_some_and(|&f| match claim {
-                // A function of a trait is no rival of a function in a module
-                // that cannot write the trait.
-                Claim::TraitFn(k, _) => (file.scopes.iter())
-                    .find(|(m, _)| *m == module_of(file.functions[f].pos))
-                    .is_some_and(|(_, traits)| traits.contains(&file.traits[k].name)),
-                _ => true,
-            })
+            && match claim {
+                // A function of a trait is no rival of a function in another
+                // module that does not list it.
+                Claim::TraitFn(k, _) => {
+                    let fn_key = resolution.def_key(pos, name);
+                    function_names.get(&fn_key).is_some_and(|&f| {
+                        !of_prelude(file.traits[k].pos)
+                            && trait_fn_visible(&file, &resolution, file.functions[f].pos, name, k)
+                    })
+                }
+                _ => function_names.contains_key(&key),
+            }
         {
             errors.push(Error::new(
                 pos,
@@ -3046,15 +3050,14 @@ fn check_file(
                 Claim::Fn(i) => {
                     // A function of the prelude's trait that no call needs a
                     // trait for is not a name the program may not use.
-                    // A trait the module that defines the function cannot write
-                    // is no rival of it.
-                    let writes = |k: usize| {
-                        (file.scopes.iter())
-                            .find(|(m, _)| *m == module_of(pos))
-                            .is_some_and(|(_, traits)| traits.contains(&file.traits[k].name))
-                    };
-                    let taken = (trait_fns.get(&*key).and_then(|f| f.first()))
-                        .filter(|(k, _)| !of_prelude(file.traits[*k].pos) && writes(*k));
+                    // A trait whose function the module cannot write bare is no
+                    // rival of it.
+                    let taken = trait_fns.get(name).and_then(|list| {
+                        list.iter().find(|&&(k, _)| {
+                            !of_prelude(file.traits[k].pos)
+                                && trait_fn_visible(&file, &resolution, pos, name, k)
+                        })
+                    });
                     if let Some(&(k, _)) = taken {
                         errors.push(Error::new(
                             pos,
@@ -3650,6 +3653,33 @@ impl<'a> Types<'a> {
     }
 }
 
+/// Whether the module that wrote `name` at `pos` can call the function of
+/// trait `k` without writing the trait before it: a trait of the prelude, a
+/// trait the module defines, or a function the module lists from the trait's
+/// module.
+fn trait_fn_visible(file: &File, resolution: &Resolution, pos: Pos, name: &str, k: usize) -> bool {
+    let t = &file.traits[k];
+    if of_prelude(t.pos) {
+        return true;
+    }
+    let here = module_of(pos);
+    let at = module_of(t.pos);
+    if at == here {
+        return true;
+    }
+    if here == 0 {
+        return resolution
+            .modules
+            .get(&at)
+            .is_some_and(|m| m.entry_imported.iter().any(|n| n == name));
+    }
+    resolution.modules.get(&here).is_some_and(|m| {
+        m.imports
+            .iter()
+            .any(|(w, _, home)| *home == at && w == name)
+    })
+}
+
 impl<'a> Names<'a> {
     /// The struct, enum, or trait that the module that wrote `name` at `pos`
     /// calls it.
@@ -3660,10 +3690,27 @@ impl<'a> Names<'a> {
     /// The function that the module that wrote `name` at `pos` calls it.
     fn function_at(&self, resolution: &Resolution, pos: Pos, name: &str) -> Option<usize> {
         // The file that is built writes each name as it is.
-        if pos.line < STEP && !cfg!(debug_assertions) {
+        if pos.line < STEP {
             return self.functions.get(name).copied();
         }
         resolution.find(pos, name, &|n| self.functions.get(n).copied())
+    }
+
+    /// The functions of traits that the module that wrote `name` at `pos` can
+    /// call without writing the trait before them.
+    fn trait_fns_at<'n>(
+        &'n self,
+        file: &'n File,
+        resolution: &'n Resolution,
+        pos: Pos,
+        name: &'n str,
+    ) -> impl Iterator<Item = (usize, usize)> + 'n {
+        self.trait_fns
+            .get(name)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(move |&(k, _)| trait_fn_visible(file, resolution, pos, name, k))
     }
 
     /// The names of the items of the file, with no mistake reported.
@@ -3878,7 +3925,7 @@ fn reach(
                             types_named(f, &mut |name, pos| type_name(name, pos, found));
                         }
                     }
-                    for &(k, _) in names.trait_fns.get(name).into_iter().flatten() {
+                    for (k, _) in names.trait_fns_at(file, resolution, call.name_pos, name) {
                         found.push(Item::Trait(k));
                     }
                 }
@@ -5690,6 +5737,7 @@ fn splice<'a>(
                 number: modules[i].number,
                 standard: modules[i].name.starts_with("std."),
                 kept,
+                entry_imported: std::mem::take(&mut modules[i].entry_imported),
                 aliased: modules[i].entry_aliased.clone(),
                 imports: std::mem::take(&mut plan.imports),
                 whole: (modules[i].aliases.iter())
@@ -5722,13 +5770,6 @@ fn splice<'a>(
                     })
                 },
                 &through,
-                &mut |pos, name, to| {
-                    if cfg!(debug_assertions) {
-                        resolution
-                            .written
-                            .insert((pos, to.to_string()), name.to_string());
-                    }
-                },
             );
             let mut found = match crate::parser::parse_library(&tokens) {
                 Ok(found) => found,
@@ -5759,7 +5800,6 @@ fn splice<'a>(
             held: std::mem::take(&mut module.held).into_iter().collect(),
             through,
             parsed: Vec::new(),
-            written: HashMap::new(),
             asks_function,
             failed: false,
         };
@@ -5941,9 +5981,6 @@ struct LazyModule<'a> {
     through: HashMap<String, HashMap<String, String>>,
     /// The items read since, by their place among the module's.
     parsed: Vec<Option<File>>,
-    /// The name each token of the items read was written as, by its place,
-    /// where the tokens were rewritten.
-    written: HashMap<(Pos, String), String>,
     /// Whether the file that is built writes `Function`, which a function of
     /// the module read is made a struct of arguments for.
     asks_function: bool,
@@ -6038,18 +6075,7 @@ impl LazyModule<'_> {
                 return None;
             }
         };
-        let mut renamed: Vec<((Pos, String), String)> = Vec::new();
-        let tokens = renamed_tokens(
-            &tokens,
-            &|n| self.rename(n),
-            &self.through,
-            &mut |pos, name, to| {
-                if cfg!(debug_assertions) {
-                    renamed.push(((pos, to.to_string()), name.to_string()));
-                }
-            },
-        );
-        self.written.extend(renamed);
+        let tokens = renamed_tokens(&tokens, &|n| self.rename(n), &self.through);
         match crate::parser::parse_library(&tokens) {
             Ok(mut found) => {
                 if self.asks_function {
@@ -6514,8 +6540,6 @@ impl<'a> Lazy<'a> {
             };
             self.reads += 1;
             traits::split_functions_needs(&mut found.functions, traits);
-            let written = std::mem::take(&mut self.modules[m].written);
-            self.resolution.written.extend(written);
             names_in_items(&found, &found.impls, &mut |name, pos, want| {
                 self.note(name, pos, want, &mut work)
             });
@@ -7119,10 +7143,8 @@ impl<'a> Defs<'a> {
                         params(&file.functions[f]),
                         Some(position(&file.functions[f])),
                     )
-                } else if let Some([(k, fi)]) =
-                    self.trait_fns_at(call.name_pos, name).map(Vec::as_slice)
-                {
-                    let f = &file.traits[*k].functions[*fi];
+                } else if let Some((k, fi)) = self.only_trait_fn(call.name_pos, name) {
+                    let f = &file.traits[k].functions[fi];
                     (params(f), Some(position(f)))
                 } else {
                     return Vec::new();
@@ -7543,7 +7565,9 @@ impl<'a> Typed<'a> {
                 if is_arena_call(defs, call) {
                     return Callee::Arena;
                 }
-                defs.trait_fns_at(call.name_pos, name).expect("checked")[0]
+                defs.trait_fns_at(call.name_pos, name)
+                    .next()
+                    .expect("checked")
             }
             Some((q, at)) => {
                 if let Some(e) = defs.enum_at(*at, q) {

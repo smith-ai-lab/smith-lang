@@ -1445,9 +1445,7 @@ impl<'a> Checker<'a> {
             }
             return gives;
         }
-        let mut of = (defs.trait_fns_at(call.name_pos, name))
-            .cloned()
-            .unwrap_or_default();
+        let mut of: Vec<(usize, usize)> = defs.trait_fns_at(call.name_pos, name).collect();
         if let [(k, _)] = of[..] {
             of.extend(defs.rivals(k, name, call.pos));
         }
