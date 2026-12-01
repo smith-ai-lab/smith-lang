@@ -1,0 +1,427 @@
+//! `strip_prefix` and `split_once` of `std.text`, and `decode` and `encode` of
+//! `std.utf8`.
+
+use smith::scalar;
+use smith::{check, lower};
+
+use crate::Test;
+use crate::generate::{self, Gen};
+
+pub const ONCE: &[Test] = &[
+    (
+        "examples_of_text_md_and_utf8_md_compile_and_give_what_the_pages_say",
+        examples_of_text_md_and_utf8_md_compile_and_give_what_the_pages_say,
+    ),
+    (
+        "split_once_and_strip_prefix_match_rust_and_starts_with_on_generated_text",
+        split_once_and_strip_prefix_match_rust_and_starts_with_on_generated_text,
+    ),
+    (
+        "split_once_and_strip_prefix_carry_no_alloc_and_request_no_memory",
+        split_once_and_strip_prefix_carry_no_alloc_and_request_no_memory,
+    ),
+    (
+        "encode_matches_unicode_scalar_values_and_roundtrips_with_decode",
+        encode_matches_unicode_scalar_values_and_roundtrips_with_decode,
+    ),
+    (
+        "decode_matches_rust_on_generated_bytes_and_positions",
+        decode_matches_rust_on_generated_bytes_and_positions,
+    ),
+    (
+        "program_functions_named_like_text_and_utf8_are_called_as_written",
+        program_functions_named_like_text_and_utf8_are_called_as_written,
+    ),
+];
+
+fn prints(source: &str) -> String {
+    let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for {source}"));
+    let outcome = scalar::run(&scalar::passes(&program));
+    assert_eq!(outcome.status, 0, "nonzero status for {source}");
+    String::from_utf8(outcome.stdout).unwrap()
+}
+
+fn examples_of_text_md_and_utf8_md_compile_and_give_what_the_pages_say() {
+    let source = r#"use std.bits (u32)
+use std.console (console, print)
+use std.text (append, append_ascii, finish, split_once, strip_prefix, text)
+use std.utf8 (decode, encode)
+
+fn flag_name(arg: str) -> Option[str] { strip_prefix(arg, "--") }
+
+fn setting(line: str) -> Option[(str, str)] { split_once(line, "=") }
+
+fn pair(name: str, value: str) -> str <alloc> {
+  mut t = text()
+  append(mut t, name)
+  append_ascii(mut t, '=')
+  append(mut t, value)
+  finish(take t)
+}
+
+fn demo_decode() -> (Option[(u32, Nat)], Option[(u32, Nat)], Option[(u32, Nat)]) {
+  (decode("abc", 1), decode("é", 0), decode("a€", 1))
+}
+
+fn demo_encode() -> (Option[str], Option[str], Option[str]) <alloc> {
+  (encode(97), encode(233), encode(55296))
+}
+
+fn main() <console, alloc> {
+  print("{flag_name("--out")} {flag_name("out")}")
+  print("{strip_prefix("out", "")} {strip_prefix("", "--")}")
+  print("{setting("depth=3")}")
+  print("{setting("a=b=c")}")
+  print("{setting("depth")}")
+  print("{setting("=3")}")
+  print("{setting("depth=")}")
+  print("{split_once("depth", "")}")
+  print("{pair("depth", "3")}")
+  print("{demo_decode()}")
+  empty: List[Byte] = []
+  print("{decode("abc", 3)} {decode(empty, 0)} {decode("é", 1)}")
+  print("{demo_encode()}")
+  print("{encode(57343)} {encode(1114112)}")
+}
+"#;
+    let expected = concat!(
+        ".some(\"out\") .none\n",
+        ".some(\"out\") .none\n",
+        ".some((\"depth\", \"3\"))\n",
+        ".some((\"a\", \"b=c\"))\n",
+        ".none\n",
+        ".some((\"\", \"3\"))\n",
+        ".some((\"depth\", \"\"))\n",
+        ".some((\"\", \"depth\"))\n",
+        "depth=3\n",
+        "(.some((98, 1)), .some((233, 2)), .some((8364, 3)))\n",
+        ".none .none .none\n",
+        "(.some(\"a\"), .some(\"é\"), .none)\n",
+        ".none .none\n",
+    );
+    assert_eq!(prints(source), expected);
+}
+
+const CHARS: &[char] = &['a', 'b', '=', ' ', 'é', '€', '中', '\u{1F600}'];
+
+fn draw_text(g: &mut Gen, max_chars: usize) -> String {
+    (0..g.below(max_chars + 1))
+        .map(|_| *g.pick(CHARS))
+        .collect()
+}
+
+#[derive(Debug)]
+struct TextCase {
+    s: String,
+    sep: String,
+}
+
+fn text_batch(g: &mut Gen) -> Vec<TextCase> {
+    (0..12)
+        .map(|_| {
+            let s = draw_text(g, 6);
+            let sep = match g.below(5) {
+                0 => String::new(),
+                1 if !s.is_empty() => {
+                    let boundaries: Vec<usize> = s
+                        .char_indices()
+                        .map(|(i, _)| i)
+                        .chain([s.len()])
+                        .collect();
+                    let a = g.below(boundaries.len());
+                    let b = a + g.below(boundaries.len() - a);
+                    s[boundaries[a]..boundaries[b]].to_string()
+                }
+                2 if !s.is_empty() => {
+                    let boundaries: Vec<usize> = s
+                        .char_indices()
+                        .map(|(i, _)| i)
+                        .chain([s.len()])
+                        .collect();
+                    let b = g.below(boundaries.len());
+                    s[..boundaries[b]].to_string()
+                }
+                _ => draw_text(g, 4),
+            };
+            TextCase { s, sep }
+        })
+        .collect()
+}
+
+fn split_once_and_strip_prefix_match_rust_and_starts_with_on_generated_text() {
+    generate::check(3090, 4, text_batch, |cases| {
+        let mut body = String::new();
+        let mut expected = String::new();
+        for (idx, c) in cases.iter().enumerate() {
+            let split_check = match c.s.split_once(&c.sep) {
+                None => format!("split_once(\"{}\", \"{}\") == .none", c.s, c.sep),
+                Some((before, rest)) => {
+                    assert_eq!(format!("{before}{}{rest}", c.sep), c.s);
+                    if !c.sep.is_empty() {
+                        assert!(!before.contains(&c.sep));
+                    } else {
+                        assert!(before.is_empty());
+                    }
+                    format!(
+                        "split_once(\"{}\", \"{}\") == .some((\"{before}\", \"{rest}\"))",
+                        c.s, c.sep
+                    )
+                }
+            };
+            let strip_check = match c.s.strip_prefix(&c.sep) {
+                None => format!("strip_prefix(\"{}\", \"{}\") == .none", c.s, c.sep),
+                Some(rest) => format!(
+                    "strip_prefix(\"{}\", \"{}\") == .some(\"{rest}\")",
+                    c.s, c.sep
+                ),
+            };
+            body += &format!(
+                "  agrees{idx} = match strip_prefix(\"{}\", \"{}\") {{\n    .some(_) {{ starts_with(\"{}\", \"{}\") }}\n    .none {{ not starts_with(\"{}\", \"{}\") }}\n  }}\n  print(\"{{{split_check}}} {{{strip_check}}} {{agrees{idx}}}\")\n",
+                c.s, c.sep, c.s, c.sep, c.s, c.sep
+            );
+            expected += "true true true\n";
+        }
+        let source = format!(
+            "use std.console (console, print)\nuse std.list (starts_with)\nuse std.text (split_once, strip_prefix)\n\nfn main() <console, alloc> {{\n{body}}}\n"
+        );
+        assert_eq!(prints(&source), expected, "for {source}");
+    });
+}
+
+fn split_once_and_strip_prefix_carry_no_alloc_and_request_no_memory() {
+    let pure = r#"use std.text (split_once, strip_prefix)
+
+fn check_pure(s: str, p: str, sep: str) -> bool {
+  a = strip_prefix(s, p)
+  b = split_once(s, sep)
+  c = strip_prefix("é€a", "é")
+  d = split_once("é€a", "€")
+  e = split_once("depth", "")
+  f = strip_prefix("out", "--")
+  a == .some("out") and b == .some(("depth", "3")) and c == .some("€a") and d == .some(("é", "a")) and e == .some(("", "depth")) and f == .none
+}
+
+fn main() {
+  ok = check_pure("--out", "--", "=")
+  if not ok { }
+}
+"#;
+    assert_eq!(check(pure.as_bytes()).err().unwrap_or_default(), Vec::new());
+    let program = lower(pure.as_bytes()).unwrap();
+    let (outcome, taken) = scalar::run_taking(&scalar::passes(&program), usize::MAX);
+    assert_eq!(outcome.status, 0);
+    assert!(
+        taken.is_empty(),
+        "strip_prefix/split_once allocated memory: {taken:?}"
+    );
+}
+
+fn code_batch(g: &mut Gen) -> Vec<u32> {
+    (0..20)
+        .map(|_| match g.below(7) {
+            0 => g.below(128) as u32,
+            1 => 128 + g.below(2048 - 128) as u32,
+            2 => 2048 + g.below(55296 - 2048) as u32,
+            3 => 55296 + g.below(57344 - 55296) as u32,
+            4 => 57344 + g.below(65536 - 57344) as u32,
+            5 => 65536 + g.below(1114112 - 65536) as u32,
+            _ => 1114112 + g.below(u32::MAX as usize - 1114112) as u32,
+        })
+        .collect()
+}
+
+fn run_encode_batch(codes: &[u32]) {
+    let mut body = String::new();
+    let mut expected = String::new();
+    for (idx, &code) in codes.iter().enumerate() {
+        match char::from_u32(code) {
+            Some(ch) => {
+                let mut buf = [0u8; 4];
+                let bytes = ch.encode_utf8(&mut buf).as_bytes();
+                let byte_checks: String = bytes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| format!("s[{i}] == {b}"))
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                body += &format!(
+                    "  ok{idx} = match encode({code}) {{\n    .none {{ false }}\n    .some(s) {{ s.size == {} and {byte_checks} and decode(s, 0) == .some(({code}, {})) }}\n  }}\n  print(\"{{ok{idx}}}\")\n",
+                    bytes.len(),
+                    bytes.len()
+                );
+            }
+            None => {
+                body += &format!("  print(\"{{encode({code}) == .none}}\")\n");
+            }
+        }
+        expected += "true\n";
+    }
+    let source = format!(
+        "use std.console (console, print)\nuse std.utf8 (decode, encode)\n\nfn main() <console, alloc> {{\n{body}}}\n"
+    );
+    assert_eq!(prints(&source), expected, "for {source}");
+}
+
+fn encode_matches_unicode_scalar_values_and_roundtrips_with_decode() {
+    run_encode_batch(&[
+        0,
+        1,
+        127,
+        128,
+        233,
+        2047,
+        2048,
+        8364,
+        55295,
+        55296,
+        56320,
+        57343,
+        57344,
+        65535,
+        65536,
+        0x1F600,
+        1114111,
+        1114112,
+        u32::MAX,
+    ]);
+    generate::check(3091, 4, code_batch, |codes| {
+        run_encode_batch(codes);
+    });
+}
+
+fn model_decode(bytes: &[u8], at: usize) -> Option<(u32, usize)> {
+    let tail = bytes.get(at..)?;
+    if tail.is_empty() {
+        return None;
+    }
+    let valid_prefix = match std::str::from_utf8(tail) {
+        Ok(s) => s,
+        Err(e) => {
+            if e.valid_up_to() == 0 {
+                return None;
+            }
+            std::str::from_utf8(&tail[..e.valid_up_to()]).unwrap()
+        }
+    };
+    let ch = valid_prefix.chars().next()?;
+    Some((ch as u32, ch.len_utf8()))
+}
+
+fn byte_list_literal(bytes: &[u8]) -> String {
+    let items: Vec<String> = bytes.iter().map(u8::to_string).collect();
+    format!("[{}]", items.join(", "))
+}
+
+#[derive(Debug)]
+struct DecodeCase {
+    bytes: Vec<u8>,
+    at: usize,
+}
+
+fn decode_batch(g: &mut Gen) -> Vec<DecodeCase> {
+    let defects: &[&[u8]] = &[
+        &[0x80],
+        &[0xBF],
+        &[0xC0, 0x80],
+        &[0xC1, 0xBF],
+        &[0xC2],
+        &[0xC2, 0x7F],
+        &[0xC2, 0xC0],
+        &[0xE0, 0x80, 0x80],
+        &[0xE0, 0x9F, 0xBF],
+        &[0xED, 0xA0, 0x80],
+        &[0xED, 0xBF, 0xBF],
+        &[0xE2, 0x82],
+        &[0xF0, 0x80, 0x80, 0x80],
+        &[0xF0, 0x8F, 0xBF, 0xBF],
+        &[0xF4, 0x90, 0x80, 0x80],
+        &[0xF5, 0x80, 0x80, 0x80],
+        &[0xF0, 0x90, 0x80],
+        &[0xFF],
+    ];
+    (0..16)
+        .map(|_| {
+            let bytes = match g.below(3) {
+                0 => draw_text(g, 4).into_bytes(),
+                1 => {
+                    let mut v = draw_text(g, 3).into_bytes();
+                    let at = g.below(v.len() + 1);
+                    let defect = *g.pick(defects);
+                    v.splice(at..at, defect.iter().copied());
+                    v
+                }
+                _ => (0..g.below(6)).map(|_| g.below(256) as u8).collect(),
+            };
+            let at = g.below(bytes.len() + 2);
+            DecodeCase { bytes, at }
+        })
+        .collect()
+}
+
+fn run_decode_batch(cases: &[DecodeCase]) {
+    let mut body = String::new();
+    let mut expected = String::new();
+    for (idx, c) in cases.iter().enumerate() {
+        let lit = byte_list_literal(&c.bytes);
+        let want = match model_decode(&c.bytes, c.at) {
+            None => ".none".to_string(),
+            Some((code, len)) => format!(".some(({code}, {len}))"),
+        };
+        body += &format!(
+            "  b{idx}: List[Byte] = {lit}\n  print(\"{{decode(b{idx}, {}) == {want}}}\")\n",
+            c.at
+        );
+        expected += "true\n";
+    }
+    let source = format!(
+        "use std.console (console, print)\nuse std.utf8 (decode)\n\nfn main() <console, alloc> {{\n{body}}}\n"
+    );
+    assert_eq!(prints(&source), expected, "for {source}");
+}
+
+fn decode_matches_rust_on_generated_bytes_and_positions() {
+    let edge_cases: Vec<DecodeCase> = vec![
+        DecodeCase { bytes: vec![], at: 0 },
+        DecodeCase { bytes: vec![b'a'], at: 1 },
+        DecodeCase { bytes: vec![b'a'], at: 5 },
+        DecodeCase { bytes: vec![0x80], at: 0 },
+        DecodeCase { bytes: vec![0xBF], at: 0 },
+        DecodeCase { bytes: vec![0xC0, 0x80], at: 0 },
+        DecodeCase { bytes: vec![0xC1, 0xBF], at: 0 },
+        DecodeCase { bytes: vec![0xC2, 0x80], at: 0 },
+        DecodeCase { bytes: vec![0xC2, 0x80], at: 1 },
+        DecodeCase { bytes: vec![0xC2], at: 0 },
+        DecodeCase { bytes: vec![0xDF, 0xBF], at: 0 },
+        DecodeCase { bytes: vec![0xE0, 0x9F, 0xBF], at: 0 },
+        DecodeCase { bytes: vec![0xE0, 0xA0, 0x80], at: 0 },
+        DecodeCase { bytes: vec![0xED, 0x9F, 0xBF], at: 0 },
+        DecodeCase { bytes: vec![0xED, 0xA0, 0x80], at: 0 },
+        DecodeCase { bytes: vec![0xED, 0xBF, 0xBF], at: 0 },
+        DecodeCase { bytes: vec![0xEE, 0x80, 0x80], at: 0 },
+        DecodeCase { bytes: vec![0xF0, 0x8F, 0xBF, 0xBF], at: 0 },
+        DecodeCase { bytes: vec![0xF0, 0x90, 0x80, 0x80], at: 0 },
+        DecodeCase { bytes: vec![0xF4, 0x8F, 0xBF, 0xBF], at: 0 },
+        DecodeCase { bytes: vec![0xF4, 0x90, 0x80, 0x80], at: 0 },
+        DecodeCase { bytes: vec![0xF5, 0x80, 0x80, 0x80], at: 0 },
+        DecodeCase { bytes: vec![0xFF], at: 0 },
+    ];
+    run_decode_batch(&edge_cases);
+    generate::check(3092, 4, decode_batch, |cases| {
+        run_decode_batch(cases);
+    });
+}
+
+fn program_functions_named_like_text_and_utf8_are_called_as_written() {
+    let source = r#"use std.console (console, print)
+
+fn strip_prefix(a: Byte, b: Byte) -> Byte { a }
+fn split_once(a: Byte, b: Byte) -> Byte { b }
+fn decode(a: Byte, b: Byte) -> Byte { a }
+fn encode(a: Byte) -> Byte { a }
+
+fn main() <console, alloc> {
+  print("{strip_prefix(1, 2)} {split_once(3, 4)} {decode(5, 6)} {encode(7)}")
+}
+"#;
+    assert_eq!(prints(source), "1 4 5 7\n");
+}

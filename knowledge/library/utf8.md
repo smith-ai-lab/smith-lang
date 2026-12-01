@@ -2,7 +2,7 @@
 type: specification
 title: UTF-8
 description: The functions of std.utf8 that read one character from bytes as its number and its length, and make the text of one character from its number.
-status: planned
+status: built
 ---
 
 # UTF-8
@@ -19,6 +19,7 @@ fn encode(code: u32) -> Option[str] <alloc>
 `decode` gives the number of the character that begins at `at`, and how many bytes it takes.
 
 ```
+use std.bits (u32)
 use std.utf8 (decode)
 
 fn demo() -> (Option[(u32, Nat)], Option[(u32, Nat)], Option[(u32, Nat)]) {

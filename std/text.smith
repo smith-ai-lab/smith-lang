@@ -1,4 +1,5 @@
-use std.list (push)
+use std.list (find, push, starts_with)
+use std.utf8 (utf8)
 
 pub struct Text {
   bytes: List[Byte]
@@ -18,4 +19,35 @@ pub fn append_ascii(t: mut Text, b: 0..128) <alloc> {
 
 pub fn finish(t: take Text) -> str {
   __finish(take t.bytes)
+}
+
+pub fn strip_prefix(s: str, prefix: str) -> Option[str] {
+  if prefix.size > s.size { return .none }
+  if not starts_with(s, prefix) { return .none }
+  match utf8(s.bytes[prefix.size..]) {
+    .ok(rest) { .some(rest) }
+    .err(_) { .none }
+  }
+}
+
+pub fn split_once(s: str, at: str) -> Option[(str, str)] {
+  match find(s, at) {
+    .none { .none }
+    .some(i) {
+      if at.size <= s.size and i <= s.size - at.size {
+        after = i + at.size
+        match utf8(s.bytes[..i]) {
+          .ok(before) {
+            match utf8(s.bytes[after..]) {
+              .ok(rest) { .some((before, rest)) }
+              .err(_) { .none }
+            }
+          }
+          .err(_) { .none }
+        }
+      } else {
+        .none
+      }
+    }
+  }
 }
