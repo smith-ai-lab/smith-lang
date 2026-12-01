@@ -2726,8 +2726,12 @@ fn check_reading(
         warnings,
         refused,
         unimported,
+        by_name,
         ..
     } = resolver;
+    if by_name.values().any(Option::is_none) {
+        return Err(localize(errors, &labels));
+    }
     // What the file uses that is not built is reported with its other
     // errors, as the parser read past it.
     errors.append(&mut file.unbuilt);
@@ -2959,6 +2963,9 @@ fn check_file(
         if wanted.is_empty() && from_modules.is_empty() && lazy.reads == before {
             break;
         }
+    }
+    if lazy.failed() {
+        return Err(errors);
     }
 
     // The first definition of a name holds it, and a later one is a
@@ -4086,6 +4093,18 @@ impl<'a> Library<'a> {
         self
     }
 
+    /// Replaces the module of the name with `text`, or adds it when the
+    /// library does not have one of that name.
+    pub(crate) fn replace_module(&mut self, name: &'a str, text: &'a str) {
+        for module in &mut self.modules {
+            if module.0 == name {
+                module.1 = text;
+                return;
+            }
+        }
+        self.modules.push((name, text));
+    }
+
     /// The source of the module with a name written as in a `use`.
     pub(crate) fn source(&self, module: &str) -> Option<std::borrow::Cow<'a, str>> {
         match module.split_once('.') {
@@ -4904,8 +4923,10 @@ impl<'l, 'a> Resolver<'l, 'a> {
             let tokens = match crate::lexer::lex(text.as_bytes()) {
                 Ok(tokens) => shifted(&tokens, number * STEP + p.line),
                 Err(errors) => {
-                    self.errors
-                        .extend(errors.into_iter().map(|e| e.in_module(&label)));
+                    self.errors.extend(errors.into_iter().map(|mut e| {
+                        e.pos.line += p.line;
+                        e.in_module(&label)
+                    }));
                     self.by_name.insert(name.to_string(), None);
                     return None;
                 }
@@ -5682,6 +5703,7 @@ fn splice<'a>(
         })
         .collect();
     let mut rest: Vec<LazyModule<'a>> = Vec::new();
+    let mut failed = false;
     for (i, plan) in plans.into_iter().enumerate() {
         let standard = modules[i].name.starts_with("std.");
         let Plan {
@@ -5712,6 +5734,7 @@ fn splice<'a>(
                 Ok(found) => found,
                 Err(found) => {
                     errors.extend(found);
+                    failed = true;
                     continue;
                 }
             };
@@ -5738,6 +5761,7 @@ fn splice<'a>(
             parsed: Vec::new(),
             written: HashMap::new(),
             asks_function,
+            failed: false,
         };
         lazy.parsed = (0..lazy.pieces.list.len()).map(|_| None).collect();
         // The traits, and what the compiler leans on, are read at once.
@@ -5811,6 +5835,7 @@ fn splice<'a>(
             filter,
             written: Vec::new(),
             reads: 0,
+            failed,
         }
     })
 }
@@ -5864,6 +5889,14 @@ struct Lazy<'a> {
     written: Vec<String>,
     /// How many items `load` has read.
     reads: usize,
+    /// Whether any module failed to lex or parse while being read.
+    failed: bool,
+}
+
+impl Lazy<'_> {
+    fn failed(&self) -> bool {
+        self.failed || self.modules.iter().any(|m| m.failed)
+    }
 }
 
 /// A set of the lengths and first letters that names have, so that a name
@@ -5914,6 +5947,8 @@ struct LazyModule<'a> {
     /// Whether the file that is built writes `Function`, which a function of
     /// the module read is made a struct of arguments for.
     asks_function: bool,
+    /// Whether any item of this module failed to lex or parse.
+    failed: bool,
 }
 
 impl LazyModule<'_> {
@@ -5992,8 +6027,17 @@ impl LazyModule<'_> {
         self.pieces.loaded[at] = true;
         let piece = self.pieces.list[at];
         let text = &self.source[piece.text.0..piece.text.1];
-        let tokens = crate::lexer::lex(text.as_bytes()).ok()?;
-        let tokens = shifted(&tokens, self.number * STEP + piece.line);
+        let tokens = match crate::lexer::lex(text.as_bytes()) {
+            Ok(tokens) => shifted(&tokens, self.number * STEP + piece.line),
+            Err(found) => {
+                errors.extend(found.into_iter().map(|mut e| {
+                    e.pos.line += self.number * STEP + piece.line;
+                    e
+                }));
+                self.failed = true;
+                return None;
+            }
+        };
         let mut renamed: Vec<((Pos, String), String)> = Vec::new();
         let tokens = renamed_tokens(
             &tokens,
@@ -6015,6 +6059,7 @@ impl LazyModule<'_> {
             }
             Err(found) => {
                 errors.extend(found);
+                self.failed = true;
                 None
             }
         }
