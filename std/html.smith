@@ -319,6 +319,12 @@ pub fn span(block: fn() <markup>; class: str = "", id: str = "") <markup> {
   holds_block("span", block)
 }
 
+pub fn div(block: fn() <markup>; class: str = "", id: str = "") <markup> {
+  start("div")
+  common(class, id)
+  holds_block("div", block)
+}
+
 pub fn ul(block: fn() <markup>; class: str = "", id: str = "") <markup> {
   start("ul")
   common(class, id)
