@@ -14,8 +14,8 @@ impl Fmt[Cat] {
 }
 
 fn main() <console> {
-  t = match Pet.cat(Cat(name: fmt(Cat(name: "")))) {
-    .cat(c) { fmt(c) }
+  t = match Pet.cat(Cat(name: Fmt.fmt(Cat(name: "")))) {
+    .cat(c) { Fmt.fmt(c) }
     .none { "" }
   }
 }

@@ -673,7 +673,7 @@ impl Writer<'_> {
             }
             Expr::Fmt(e) => {
                 self.site();
-                self.call("fmt(", &[e], ")");
+                self.call("Fmt.fmt(", &[e], ")");
             }
             Expr::Apply(arg, param, body) => {
                 self.site();

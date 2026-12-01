@@ -52,7 +52,7 @@ fn at(i: Byte, n: Byte) -> Byte
 
 `inside(9, 3)` is `false` and `inside(3, 9)` is `true`. A caller of `at` owes `inside(i, n)`, and `arith` reads through that call to the comparison `i < n` that it returns, so inside `at` it knows that `i < n` and that `n - i` fits.
 
-That is how `arith` proves the `valid` of an [index](indexing.md): `valid(c, i)` is a function that returns a `bool`, and `x[i]` compiles when the comparison it returns is proven.
+That is how `arith` proves the `valid` of an [index](indexing.md): `Index.valid(c, i)` is a function that returns a `bool`, and `x[i]` compiles when the comparison it returns is proven.
 
 ## The forms
 

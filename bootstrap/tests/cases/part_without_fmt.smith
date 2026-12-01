@@ -13,6 +13,6 @@ struct Door {
 
 fn main() <console, alloc> {
   door = Door(key: Key(secret: "k"), name: "front")
-  print("{repr(door)}")
+  print("{Repr.repr(door)}")
   print("{door}")
 }

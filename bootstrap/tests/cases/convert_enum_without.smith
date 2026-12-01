@@ -9,6 +9,6 @@ without Convert for Number
 
 fn main() <console, alloc> {
   n: Byte = 4
-  p: Number = convert(n)
+  p: Number = Convert.convert(n)
   print("{p}")
 }

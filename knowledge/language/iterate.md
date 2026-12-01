@@ -6,7 +6,7 @@ status: partial
 built:
   - "`Flow`, `Iterate`, and the `Try` of `Flow` in the prelude, with an `impl` of `Iterate` for a `List`, which `loop` runs over a `List` and over a `str` as its bytes with, and an `impl` of a type of a program's own, which `loop v in x` runs over as well, whose elements are of the type that `Iterate` gives for it"
   - "`break` and `return` in a `loop` over a value: a `break` answers `.stop`, and a `return` keeps its value, answers `.stop`, and gives the function the value once `each` is over, from any `if`, `match`, or loop in the block"
-  - "`each(x) fn(v) { ... }` as a call of a function that takes a function, whose lambda gives a `Flow`"
+  - "`Iterate.each(x) fn(v) { ... }` as a call of a function that takes a function, whose lambda gives a `Flow`"
   - "a `loop` whose block cannot answer `.stop` builds no `Flow` and tests none, and a `loop` over a type with no implementation of `Iterate` is one error that names the type"
   - "`try` inside a `loop`, as the `Countdown` of the page writes it"
   - "not an `each` that calls itself, as the `each` of a `Tree` does, since a function that calls itself is not built"
@@ -63,13 +63,13 @@ impl[T, U, R] Try[Flow[T, R], Flow[U, R], T] {
 }
 ```
 
-`each` is a function like any other, so it can be called with a lambda that gives a `Flow`, as a function that takes a function is in [Lambdas](lambdas.md). This prints `3` and `2`, and stops there.
+`Iterate.each` is a function like any other, so it can be called with a lambda that gives a `Flow`, as a function that takes a function is in [Lambdas](lambdas.md). This prints `3` and `2`, and stops there.
 
 ```
 use std.console (console, print)
 
 fn main() <console, alloc> {
-  each(Countdown(from: 3)) fn(v) {
+  Iterate.each(Countdown(from: 3)) fn(v) {
     print("{v}")
     if v == 2 { .stop } else { .go }
   }
@@ -78,7 +78,7 @@ fn main() <console, alloc> {
 
 ## Looping over it
 
-`loop v in x { ... }` calls `each(x)` with the block as its lambda, and the block answers `.go` when it reaches its end. A type that implements `Iterate` is looped over like a range, with the name the element.
+`loop v in x { ... }` calls `Iterate.each(x)` with the block as its lambda, and the block answers `.go` when it reaches its end. A type that implements `Iterate` is looped over like a range, with the name the element.
 
 ```
 use std.bits (i32)
@@ -90,7 +90,7 @@ fn largest(c: Countdown) -> i32 {
 }
 ```
 
-`largest(Countdown(from: 3))` is `3`. `loop v in x { ... }` is the form that is written to run a block for each element. A call of `each` with a lambda is what it means, and it is accepted because `each` is an ordinary function.
+`largest(Countdown(from: 3))` is `3`. `loop v in x { ... }` is the form that is written to run a block for each element. A call of `Iterate.each` with a lambda is what it means, and it is accepted because `each` is an ordinary function.
 
 ## What the body may do
 
@@ -131,9 +131,9 @@ impl Iterate[Tree, i32] {
     match t {
       .leaf { .go }
       .node(b) {
-        try each(b.left, body)
+        try Iterate.each(b.left, body)
         try body(b.value)
-        each(b.right, body)
+        Iterate.each(b.right, body)
       }
     }
   }
@@ -182,8 +182,8 @@ A loop whose block has no `break` and no `return` always answers `.go`, which th
 | --- | --- |
 | `impl Iterate[C, T] { fn each(c: C, body: fn(T) -> Flow) -> Flow { ... } }` | Makes `C` loopable, with elements of type `T` |
 | `try body(v)` in an `each` | Calls the block, and leaves `each` with `.stop` when the block said stop |
-| `loop v in x { e }` | The form that is written: the block run for each element of `x`, by a call of `each` |
-| `each(x) fn(v) { ... .go }` | A call of `each` with a lambda that gives a `Flow`, accepted because `each` is an ordinary function |
+| `loop v in x { e }` | The form that is written: the block run for each element of `x`, by a call of `Iterate.each` |
+| `Iterate.each(x) fn(v) { ... .go }` | A call of `Iterate.each` with a lambda that gives a `Flow`, accepted because `each` is an ordinary function |
 | `break`, `return` in the block | End the loop, and leave the function, as in any `loop` |
 
 Next: [What arith proves](arith.md)

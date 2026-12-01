@@ -534,6 +534,9 @@ impl<'a> Defs<'a> {
         let here = module_of(at);
         let written = written_name(name);
         let in_scope = |t: &Trait| {
+            if of_prelude(t.pos) {
+                return false;
+            }
             let home = module_of(t.pos);
             if home == here {
                 return true;
@@ -2323,7 +2326,7 @@ impl<'a> Checker<'a> {
                         call.callee
                     ),
                 )
-                .with_fix("write the type, as in `y: u32 = convert(x)`"),
+                .with_fix("write the type, as in `y: u32 = Convert.convert(x)`"),
             );
             return Ty::Unknown;
         }

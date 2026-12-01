@@ -673,7 +673,7 @@ fn write_stmt(m: &Model, s: &Stmt, depth: usize, out: &mut String) {
     let c = |c: &Cond| written(m, c, 0);
     match s {
         Stmt::Print(given) => out.push_str(&format!("{at}print(\"{{{}}}\")\n", c(given))),
-        Stmt::Repr(given) => out.push_str(&format!("{at}print(repr({}))\n", c(given))),
+        Stmt::Repr(given) => out.push_str(&format!("{at}print(Repr.repr({}))\n", c(given))),
         Stmt::Word(given) => out.push_str(&format!("{at}print(word({}))\n", c(given))),
         Stmt::Bind(i, given) => out.push_str(&format!("{at}b{i} = {}\n", c(given))),
         Stmt::If(given, then, otherwise) => {
@@ -706,7 +706,7 @@ fn write_stmt(m: &Model, s: &Stmt, depth: usize, out: &mut String) {
         }
         Stmt::Unit(i, given, a, repr) => {
             let shown = if *repr {
-                format!("repr(x{i})")
+                format!("Repr.repr(x{i})")
             } else {
                 format!("\"{{x{i}}}\"")
             };

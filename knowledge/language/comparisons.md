@@ -89,7 +89,7 @@ trait Ord[A, B = A] {
 
 Each of the four is one answer of `compare`, or all but one:
 
-| Written | Is true when `compare(a, b)` is |
+| Written | Is true when `Ord.compare(a, b)` is |
 | --- | --- |
 | `a < b` | `.less` |
 | `a <= b` | not `.greater` |
@@ -125,7 +125,7 @@ A program may write `Ord` for a type whose order is not part by part. A fraction
 
 ```
 impl Ord[Fraction] {
-  fn compare(a: Fraction, b: Fraction) -> Order { compare(a.top * b.bottom, b.top * a.bottom) }
+  fn compare(a: Fraction, b: Fraction) -> Order { Ord.compare(a.top * b.bottom, b.top * a.bottom) }
 }
 ```
 

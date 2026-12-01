@@ -236,8 +236,8 @@ impl Writer[Out] {
   fn boolean(w: mut Out, value: bool) <alloc> {
     if value { scalar(mut w, "true") } else { scalar(mut w, "false") }
   }
-  fn signed(w: mut Out, value: Int) <alloc> { scalar(mut w, fmt(value)) }
-  fn unsigned(w: mut Out, value: u64) <alloc> { scalar(mut w, fmt(value)) }
+  fn signed(w: mut Out, value: Int) <alloc> { scalar(mut w, Fmt.fmt(value)) }
+  fn unsigned(w: mut Out, value: u64) <alloc> { scalar(mut w, Fmt.fmt(value)) }
   fn text(w: mut Out, value: str) <alloc> {
     start(mut w)
     quote(mut w, value)

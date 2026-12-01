@@ -59,7 +59,7 @@ fn a_program_that_uses_nothing_the_prelude_defines_reaches_none_of_it() {
 fn a_function_that_nothing_reaches_changes_what_of_the_prelude_is_reached_by_nothing() {
     let uses = "use std.console (console, print)\n\n";
     let main = "fn main() <console> {\n  print(\"hi\")\n}\n";
-    let unused = "fn unused(n: Byte) -> str <alloc> {\n  \"{n} {repr(n)}\"\n}\n";
+    let unused = "fn unused(n: Byte) -> str <alloc> {\n  \"{n} {Repr.repr(n)}\"\n}\n";
     assert_eq!(
         reached(&format!("{uses}{unused}\n{main}")),
         reached(&format!("{uses}{main}"))

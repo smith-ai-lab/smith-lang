@@ -206,7 +206,7 @@ fn a_slice_is_written_as_a_list_is_alone_and_in_a_tuple_a_struct_and_an_option()
             let items: Vec<String> = numbers.iter().map(u64::to_string).collect();
             let text = format!("[{}]", items.join(", "));
             let program = with_header(format!(
-                "struct Held {{\n  items: Slice[Nat]\n}}\n\nfn main() <console, alloc> {{\n  xs: Slice[Nat] = {text}\n  print(\"{{xs}} {{repr(xs)}}\")\n  t: (Slice[Nat], Nat) = (xs, 1)\n  print(\"{{t}}\")\n  h = Held(items: xs)\n  print(\"{{h}}\")\n  o: Option[Slice[Nat]] = .some(xs)\n  print(\"{{o}}\")\n}}\n"
+                "struct Held {{\n  items: Slice[Nat]\n}}\n\nfn main() <console, alloc> {{\n  xs: Slice[Nat] = {text}\n  print(\"{{xs}} {{Repr.repr(xs)}}\")\n  t: (Slice[Nat], Nat) = (xs, 1)\n  print(\"{{t}}\")\n  h = Held(items: xs)\n  print(\"{{h}}\")\n  o: Option[Slice[Nat]] = .some(xs)\n  print(\"{{o}}\")\n}}\n"
             ));
             let want = format!(
                 "{text} {text}\n({text}, 1)\nHeld(items: {text})\n.some({text})\n"

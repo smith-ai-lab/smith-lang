@@ -318,7 +318,7 @@ fn program(lines: &[Item], walked: &Walked, form: Form) -> String {
             walked.type_name()
         ),
         Form::Each => format!(
-            "fn f(c: {}) -> Int {{\nmut acc: Int = 0\nmut kept: Int = 0\nmut left = false\n_ = each(c) fn(v) {{\n{block}.go\n}}\nif left {{ return kept }}\nwrapping_add(acc, 1000)\n}}\n",
+            "fn f(c: {}) -> Int {{\nmut acc: Int = 0\nmut kept: Int = 0\nmut left = false\n_ = Iterate.each(c) fn(v) {{\n{block}.go\n}}\nif left {{ return kept }}\nwrapping_add(acc, 1000)\n}}\n",
             walked.type_name()
         ),
     };
@@ -524,7 +524,7 @@ impl Iterate[Countdown, i32] {
 
 ";
     let each = format!(
-        "use std.bits (i32)\nuse std.console (console, print)\n\n{countdown}fn main() <console, alloc> {{\n  _ = each(Countdown(from: 3)) fn(v) {{\n    print(\"{{v}}\")\n    if v == 2 {{ .stop }} else {{ .go }}\n  }}\n  print(\"done\")\n}}\n"
+        "use std.bits (i32)\nuse std.console (console, print)\n\n{countdown}fn main() <console, alloc> {{\n  _ = Iterate.each(Countdown(from: 3)) fn(v) {{\n    print(\"{{v}}\")\n    if v == 2 {{ .stop }} else {{ .go }}\n  }}\n  print(\"done\")\n}}\n"
     );
     assert_eq!(evaluate(&each), Outcome { stdout: b"3\n2\ndone\n".to_vec(), status: 0 });
     let largest = format!(
@@ -604,7 +604,7 @@ fn each_of_a_list_called_directly_gives_stop_exactly_when_its_lambda_stopped() {
             let source = tracing(
                 "",
                 &format!("  xs: List[Int] = {}\n", list.written()),
-                "each(xs)",
+                "Iterate.each(xs)",
                 *stop,
             );
             assert_eq!(evaluate(&source), traced(xs, *stop), "for {source}");

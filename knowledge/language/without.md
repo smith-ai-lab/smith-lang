@@ -20,7 +20,7 @@ struct Cat {
 without Fmt for Cat
 ```
 
-`Cat` would be given `Fmt`, as [Repr](repr.md) says, and now it has none. `"{c}"` for a `Cat` named `c` is refused: "there is no implementation of `Fmt` for `Cat`". `repr(c)` still prints `Cat(name: "tom")`, as `Cat` keeps `Repr`.
+`Cat` would be given `Fmt`, as [Repr](repr.md) says, and now it has none. `"{c}"` for a `Cat` named `c` is refused: "there is no implementation of `Fmt` for `Cat`". `Repr.repr(c)` still prints `Cat(name: "tom")`, as `Cat` keeps `Repr`.
 
 ## Taking away what a type is given
 

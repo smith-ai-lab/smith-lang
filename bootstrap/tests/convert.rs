@@ -34,7 +34,7 @@ fn program(from: &str, to: &str, body: &str) -> String {
 fn convert_between_whole_numbers_is_refused_and_a_wider_range_takes_a_narrower_one_as_it_is() {
     for from in INTS {
         for to in INTS {
-            let source = program(from.name, to.name, "convert(x)");
+            let source = program(from.name, to.name, "Convert.convert(x)");
             let errors = check(source.as_bytes()).expect_err("refused");
             let says = errors
                 .iter()
@@ -63,7 +63,7 @@ fn convert_between_whole_numbers_is_refused_and_a_wider_range_takes_a_narrower_o
 fn a_conversion_of_a_conversion_is_refused_for_every_type() {
     for from in INTS {
         for to in INTS.iter().filter(|t| t.holds_all(*from) && *t != from) {
-            let source = program(from.name, to.name, "convert(convert(x))");
+            let source = program(from.name, to.name, "Convert.convert(Convert.convert(x))");
             let errors = check(source.as_bytes()).expect_err("an error");
             assert!(
                 errors

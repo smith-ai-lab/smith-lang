@@ -439,8 +439,8 @@ pub fn every_function() -> Vec<&'static scalar::Function> {
 fn an_array_of_literals_is_held_as_the_range_of_its_elements_and_is_well_formed() {
     for source in [
         "use std.console (console, print)\n\nfn main() <console, alloc> {\n  xs = [1, 2, 3]\n  print(\"{xs}\")\n}\n",
-        "use std.console (console, print)\n\nfn main() <console, alloc> {\n  xs = [1, 2, 3]\n  print(repr(xs[0]))\n  print(repr(xs[0]))\n}\n",
-        "use std.console (console, print)\n\nfn main() <console, alloc> {\n  xs = [-5, 100, 3]\n  ys = [300, 65000, 1]\n  print(repr(xs[0]))\n  print(repr(ys[1]))\n}\n",
+        "use std.console (console, print)\n\nfn main() <console, alloc> {\n  xs = [1, 2, 3]\n  print(Repr.repr(xs[0]))\n  print(Repr.repr(xs[0]))\n}\n",
+        "use std.console (console, print)\n\nfn main() <console, alloc> {\n  xs = [-5, 100, 3]\n  ys = [300, 65000, 1]\n  print(Repr.repr(xs[0]))\n  print(Repr.repr(ys[1]))\n}\n",
     ] {
         let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(scalar::check(&program), Ok(()), "{source}");

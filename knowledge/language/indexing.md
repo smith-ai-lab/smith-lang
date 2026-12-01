@@ -129,7 +129,7 @@ Only a type that implements `Index` can be indexed. With `n: Byte`, `n[0]` is re
 
 ## Indexing is a trait
 
-Indexing is a trait function, as an operator is. `x[i]` means `at(x, i)` from the `Index` trait, so any type may implement it, and nothing about the brackets of an array is special.
+Indexing is a trait function, as an operator is. `x[i]` means `Index.at(x, i)` from the `Index` trait, so any type may implement it, and nothing about the brackets of an array is special.
 
 ```
 trait Index[C, I, out T] {
@@ -139,7 +139,7 @@ trait Index[C, I, out T] {
 }
 ```
 
-`valid` says which indices a container has, and `at` requires it. For an array, `valid` is that the index is at least 0 and below the size. That is why `x[i]` is written with nothing beside it, and compiles when `arith` proves `valid(x, i)`. `valid` is used to prove, and it is never run for an index.
+`valid` says which indices a container has, and `at` requires it. For an array, `valid` is that the index is at least 0 and below the size. That is why `x[i]` is written with nothing beside it, and compiles when `arith` proves `Index.valid(x, i)`. `valid` is used to prove, and it is never run for an index.
 
 A [`List`](../library/list.md) implements `Index` with the index below `size`. A piece of a text is not read through `Index`: it is built in, and asks of both of its ends that they fall between characters, as [A piece of a text](text.md#a-piece-of-a-text) says. A type whose `at` answers for every index, as one that returns an `Option` does, has a `valid` that is `true`. A [`Map`](../library/map.md) is one, so `m[key]` is `.some` of the value or `.none`, and is never refused.
 
@@ -173,10 +173,10 @@ A list is held by one name, so no other name sees the change. A list that is len
 
 | Written | Means |
 | --- | --- |
-| `x[i]` | `at(x, i)`, the element at place `i`, compiled when `valid(x, i)` is proven |
+| `x[i]` | `Index.at(x, i)`, the element at place `i`, compiled when `Index.valid(x, i)` is proven |
 | `a[r, c]` | The element of a matrix at row `r` and column `c` |
 | `a[0] = e` | Assigns an element of a `mut` array or list |
-| `valid(x, i)` | Whether `x` has the index `i`, used to prove and never run |
+| `Index.valid(x, i)` | Whether `x` has the index `i`, used to prove and never run |
 | `i: 0..n` on an index of size `n` | An index whose type proves it |
 | `loop i in 0..xs.size`, `if i < xs.size`, `requires i < xs.size` | The three ways to prove an index |
 

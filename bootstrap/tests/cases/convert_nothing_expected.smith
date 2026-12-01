@@ -2,6 +2,6 @@ use std.console (console, print)
 
 fn main() <console, alloc> {
   small: Byte = 7
-  wide = convert(small)
+  wide = Convert.convert(small)
   print("{wide}")
 }

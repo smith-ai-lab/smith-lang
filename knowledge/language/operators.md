@@ -20,13 +20,13 @@ Each arithmetic operator has one trait, and the trait has one function.
 
 | Written | Means | Trait |
 | --- | --- | --- |
-| `a + b` | `add(a, b)` | `Add` |
-| `a - b` | `sub(a, b)` | `Sub` |
-| `a * b` | `mul(a, b)` | `Mul` |
-| `a / b` | `div(a, b)` | `Div` |
-| `a % b` | `rem(a, b)` | `Rem` |
-| `a ^ b` | `pow(a, b)` | `Pow` |
-| `-a` | `neg(a)` | `Neg` |
+| `a + b` | `Add.add(a, b)` | `Add` |
+| `a - b` | `Sub.sub(a, b)` | `Sub` |
+| `a * b` | `Mul.mul(a, b)` | `Mul` |
+| `a / b` | `Div.div(a, b)` | `Div` |
+| `a % b` | `Rem.rem(a, b)` | `Rem` |
+| `a ^ b` | `Pow.pow(a, b)` | `Pow` |
+| `-a` | `Neg.neg(a)` | `Neg` |
 
 The six that take two operands have one shape: the types of the two operands, and the type of the result, which they fix. Each has two functions: `valid`, which says for which operands the operator has an answer, and the function that gives it, which requires `valid`.
 
@@ -68,7 +68,7 @@ impl Add[Rect] {
 
 Two `Rect`s are added when both of their sides are, so `valid` says that, and with it known the two `+` inside `add` are proven.
 
-Now `unit + unit` is a `Rect`, and it means `add(unit, unit)`. The operator is the form that is written, and the call of `add` is accepted because `add` is an ordinary trait function.
+Now `unit + unit` is a `Rect`, and it means `Add.add(unit, unit)`. The operator is the form that is written, and the call of `Add.add` is accepted because `add` is an ordinary trait function.
 
 ```
 fn twice[T: Add](x: T) -> T

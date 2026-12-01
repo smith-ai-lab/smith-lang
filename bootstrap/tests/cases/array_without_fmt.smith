@@ -8,6 +8,6 @@ without Fmt for Key
 
 fn main() <console, alloc> {
   keys = [Key(secret: "a"), Key(secret: "b")]
-  print("{repr(keys)}")
+  print("{Repr.repr(keys)}")
   print("{keys}")
 }

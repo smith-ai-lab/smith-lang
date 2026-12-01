@@ -236,7 +236,7 @@ impl Writer<'_> {
                         Expr::Name { name, pos }
                     };
                     let pos = side.pos();
-                    shown.push(self.call(None, "repr", pos, vec![plain(side)]));
+                    shown.push(self.call(Some("Repr"), "repr", pos, vec![plain(side)]));
                 }
                 let right = shown.pop().expect("a comparison has two sides");
                 let left = shown.pop().expect("a comparison has two sides");

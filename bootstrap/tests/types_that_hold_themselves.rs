@@ -77,7 +77,7 @@ fn the_page_example_evaluates_negates_and_rewrites_a_tree() {
     let source = format!(
         "{PAGE}fn main() <console, alloc> {{\n  \
          e: Expr = .add(Pair(left: .num(1.0), right: .neg(.num(3.0))))\n  \
-         print(\"{{eval(e)}}\")\n  print(\"{{negate_all(e)}}\")\n  print(\"{{repr(rewritten(e))}}\")\n  \
+         print(\"{{eval(e)}}\")\n  print(\"{{negate_all(e)}}\")\n  print(\"{{Repr.repr(rewritten(e))}}\")\n  \
          print(\"{{eval(rewritten(e))}} {{eval(twice(e))}}\")\n}}\n"
     );
     let out = run(&source);
@@ -298,7 +298,7 @@ impl Shape {
         );
         if traits {
             main += &format!(
-                "  c: T = {}\n  print(\"{{a}}\")\n  print(\"{{repr(a)}}\")\n  print(\"{{hash(a) == hash(c)}} {{a == c}}\")\n",
+                "  c: T = {}\n  print(\"{{a}}\")\n  print(\"{{Repr.repr(a)}}\")\n  print(\"{{Hash.hash(a) == Hash.hash(c)}} {{a == c}}\")\n",
                 self.write(a, lists)
             );
         }
