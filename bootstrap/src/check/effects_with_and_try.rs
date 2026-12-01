@@ -238,29 +238,12 @@ impl Effect {
 /// Resolves an effect or effect-group name written at `pos` in its module's
 /// scope, returning its index in `file.effects`.
 pub(super) fn resolve_effect_index(
-    file: &File,
     resolution: &Resolution,
-    effect_names: &Map<std::borrow::Cow<'_, str>, usize>,
+    effect_names: &ScopeTable<'_, usize>,
     pos: Pos,
     name: &str,
 ) -> Option<usize> {
-    if pos.line < STEP {
-        return effect_names.get(name).copied();
-    }
-    let found = resolution.find(pos, name, &|n| effect_names.get(n).copied())?;
-    let (here, at) = (module_of(pos), module_of(file.effects[found].pos));
-    if here == 0 || at == here || at == 0 {
-        return Some(found);
-    }
-    resolution
-        .modules
-        .get(&here)
-        .is_some_and(|naming| {
-            naming.whole.contains(&at)
-                || (naming.imports.iter())
-                    .any(|(w, to, home)| (w == name || to == name) && *home == at)
-        })
-        .then_some(found)
+    effect_names.get_at(resolution, pos, name)
 }
 
 /// Whether a call is of `alloc`, the effect the compiler builds, which no file
@@ -299,7 +282,7 @@ impl<'a> Defs<'a> {
     /// The place among `file.effects` of the effect or group that `name` at
     /// `pos` names in its module's scope.
     pub(super) fn effect_at(&self, pos: Pos, name: &str) -> Option<usize> {
-        resolve_effect_index(self.file, &self.resolution, &self.effect_names, pos, name)
+        resolve_effect_index(&self.resolution, &self.effect_names, pos, name)
     }
 
     /// The place among `file.effects` of a plain (non-group) effect that `name`
@@ -372,15 +355,13 @@ impl<'a> Defs<'a> {
             }
             return def.name.clone();
         }
-        if let Some(m) = self.resolution.modules.get(&here) {
-            let key = self.resolution.def_key(def.pos, &def.name);
-            if let Some((w, _, _)) = m
+        if let Some(m) = self.resolution.modules.get(&here)
+            && let Some((w, _, _)) = m
                 .imports
                 .iter()
-                .find(|(_, to, home)| *home == at && to.as_str() == key.as_ref())
-            {
-                return w.clone();
-            }
+                .find(|(_, orig, home)| *home == at && orig == &def.name)
+        {
+            return w.clone();
         }
         def.name.clone()
     }
@@ -669,7 +650,7 @@ fn answered(effect: &EffectDef) -> bool {
 pub(super) fn declarations(
     file: &File,
     resolution: &Resolution,
-    effect_names: &Map<std::borrow::Cow<'_, str>, usize>,
+    effect_names: &ScopeTable<'_, usize>,
     main: usize,
     errors: &mut Vec<Error>,
 ) {
@@ -689,7 +670,7 @@ pub(super) fn declarations(
     }
     let mut reported: Vec<usize> = Vec::new();
     for (name, pos) in &file.functions[main].effects {
-        let Some(idx) = resolve_effect_index(file, resolution, effect_names, *pos, name) else {
+        let Some(idx) = resolve_effect_index(resolution, effect_names, *pos, name) else {
             continue;
         };
         let mut expanded = Vec::new();
@@ -1076,7 +1057,7 @@ impl<'a> Checker<'a> {
 pub(super) fn check_groups(
     file: &File,
     resolution: &Resolution,
-    effect_names: &Map<std::borrow::Cow<'_, str>, usize>,
+    effect_names: &ScopeTable<'_, usize>,
     errors: &mut Vec<Error>,
 ) {
     let has_groups = file.effects.iter().any(|e| e.group.is_some());
@@ -1115,7 +1096,7 @@ pub(super) fn check_groups(
 fn circle(
     file: &File,
     resolution: &Resolution,
-    effect_names: &Map<std::borrow::Cow<'_, str>, usize>,
+    effect_names: &ScopeTable<'_, usize>,
     chain: &mut Vec<usize>,
     seen: &mut Vec<usize>,
 ) -> bool {
@@ -1128,7 +1109,7 @@ fn circle(
         return false;
     };
     for (m, pos) in members {
-        let Some(target) = resolve_effect_index(file, resolution, effect_names, *pos, m) else {
+        let Some(target) = resolve_effect_index(resolution, effect_names, *pos, m) else {
             continue;
         };
         if target == chain[0] {
@@ -1171,7 +1152,7 @@ fn direct_twice(list: &[(String, Pos)], errors: &mut Vec<Error>) {
 fn flatten_group(
     file: &File,
     resolution: &Resolution,
-    effect_names: &Map<std::borrow::Cow<'_, str>, usize>,
+    effect_names: &ScopeTable<'_, usize>,
     g: usize,
     out: &mut Vec<Effect>,
     open: &mut Vec<usize>,
@@ -1184,7 +1165,7 @@ fn flatten_group(
     };
     open.push(g);
     for (m, pos) in members {
-        match resolve_effect_index(file, resolution, effect_names, *pos, m) {
+        match resolve_effect_index(resolution, effect_names, *pos, m) {
             Some(i) if file.effects[i].group.is_some() => {
                 flatten_group(file, resolution, effect_names, i, out, open);
             }

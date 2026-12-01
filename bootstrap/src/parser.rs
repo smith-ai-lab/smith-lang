@@ -70,10 +70,6 @@ pub struct File {
     /// Every name written with the name of an imported module before it, as
     /// in `transaction.begin(db)`.
     pub qualified: Vec<Qualified>,
-    /// For the modules of a program, the traits each can name, by the number
-    /// of its place and the names the traits have among the file's items. The
-    /// checker reads it to find a call that two of them could mean.
-    pub scopes: Vec<(usize, Vec<String>)>,
     /// What the file uses that is not built yet, which the parser read past
     /// by putting an `Expr::Unbuilt` or an unbuilt `Type` in its place, so
     /// that the rest of the file is checked.
@@ -754,16 +750,29 @@ pub struct Arg {
 /// statement, or one function's signature, only the first mistake is
 /// reported, as what follows it cannot be read with any confidence.
 pub fn parse(tokens: &[Token]) -> Result<File, Vec<Error>> {
-    parse_file(tokens, false)
+    parse_file(tokens, false, &[])
 }
 
 /// Parses a file of the library, in which an item may be written with `pub`
 /// and the names of those items are the file's exports.
 pub fn parse_library(tokens: &[Token]) -> Result<File, Vec<Error>> {
-    parse_file(tokens, true)
+    parse_file(tokens, true, &[])
 }
 
-fn parse_file(tokens: &[Token], library: bool) -> Result<File, Vec<Error>> {
+/// Parses a piece of a library module with the module aliases from its `use`
+/// lines already known.
+pub fn parse_library_with(
+    tokens: &[Token],
+    modules: &[(String, String)],
+) -> Result<File, Vec<Error>> {
+    parse_file(tokens, true, modules)
+}
+
+fn parse_file(
+    tokens: &[Token],
+    library: bool,
+    initial_modules: &[(String, String)],
+) -> Result<File, Vec<Error>> {
     let mut p = Parser {
         tokens,
         at: 0,
@@ -775,7 +784,7 @@ fn parse_file(tokens: &[Token], library: bool) -> Result<File, Vec<Error>> {
         no_lambda: false,
         in_index: false,
         binds: Vec::new(),
-        modules: Vec::new(),
+        modules: initial_modules.to_vec(),
         qualified: Vec::new(),
     };
     let mut uses = Vec::new();
@@ -987,7 +996,6 @@ fn parse_file(tokens: &[Token], library: bool) -> Result<File, Vec<Error>> {
             uses,
             exports,
             qualified: p.qualified,
-            scopes: Vec::new(),
             unbuilt: p.unbuilt,
             args: Vec::new(),
             abouts: Vec::new(),

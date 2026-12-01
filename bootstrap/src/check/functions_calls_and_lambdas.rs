@@ -385,7 +385,7 @@ impl<'a> Checker<'a> {
     pub(super) fn signature(&mut self, f: usize) {
         let defs = self.defs;
         let def = &defs.file.functions[f];
-        if defs.function_names.get("main") != Some(&f) {
+        if defs.function_names.get_in(0, "main") != Some(f) {
             self.generics(&def.generics, &format!("`{}`", def.name), Owner::Function);
             for g in &def.generics {
                 let named = (def.params.iter())
@@ -1579,7 +1579,12 @@ impl<'a> Checker<'a> {
             && matches!(&call.qualifier, Some((q, _)) if q == "Ord" || q == "Eq")
             && matches!(call.callee.as_str(), "compare" | "eq");
         for effect in &signature.effects {
-            self.needs(body, effect, call.pos, &format!("`{}`", call.callee));
+            self.needs(
+                body,
+                effect,
+                call.pos,
+                &format!("`{}`", written_name(&call.callee)),
+            );
         }
         let mut given: Vec<bool> = vec![false; signature.params.len()];
         // The whole number literals whose type is not known when they are

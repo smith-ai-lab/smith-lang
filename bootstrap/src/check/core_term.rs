@@ -454,7 +454,7 @@ impl<'a> Typed<'a> {
             );
         }
         if let Some(s) = (call.qualifier.is_none())
-            .then(|| self.defs.struct_named(&call.callee))
+            .then(|| self.defs.struct_at(call.name_pos, &call.callee))
             .flatten()
         {
             return self.core_struct(call, s, ty);
@@ -605,12 +605,13 @@ impl<'a> Typed<'a> {
     fn core_field(&self, of: &Expr, name: &str, pos: Pos, ty: core::Type) -> Option<Term> {
         if !self.types.contains_key(&addr(of)) {
             let Expr::Name {
-                name: enum_name, ..
+                name: enum_name,
+                pos: enum_pos,
             } = of
             else {
                 return None;
             };
-            self.defs.enum_named(enum_name)?;
+            self.defs.enum_at(*enum_pos, enum_name)?;
             return self.core_case(name, pos, None, ty);
         }
         let of_term = self.core_expr(of)?;

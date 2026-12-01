@@ -69,7 +69,7 @@ use effects_with_and_try::{
 };
 use lists_and_text::{as_read, is_freeze, is_push, is_utf8};
 use match_and_patterns::{pattern_names, pattern_types_in};
-use names::{Naming, Resolution, own_final, renamed_tokens};
+use names::{Naming, Resolution, ScopeTable};
 use numbers_and_operators::{
     Int, Narrowing, Numbers, flexible, flexible_range, is_float_call, literal_blocks, narrowing,
     own_range,
@@ -985,14 +985,11 @@ struct Defs<'a> {
     whole: bool,
     /// How each module wrote its names, and what each calls what.
     resolution: Resolution,
-    function_names: Map<std::borrow::Cow<'a, str>, usize>,
-    /// What a name written in a module is as a function, by the number of the
-    /// module, for the names that were asked.
-    function_memo: std::cell::RefCell<Vec<Map<Box<str>, Option<usize>>>>,
-    /// The structs, enums, and traits, by what the file calls each.
-    types: Types<'a>,
-    /// The declared effects and effect groups, by what the file calls each.
-    effect_names: Map<std::borrow::Cow<'a, str>, usize>,
+    function_names: ScopeTable<'a, usize>,
+    /// The structs, enums, and traits, keyed by `(defining_module, name)`.
+    types: ScopeTable<'a, Item>,
+    /// The declared effects and effect groups, keyed by `(defining_module, name)`.
+    effect_names: ScopeTable<'a, usize>,
     /// The functions of traits with each name, as the trait and the
     /// function's place in it.
     trait_fns: Map<&'a str, Vec<(usize, usize)>>,
@@ -1163,56 +1160,9 @@ struct Spelled {
 impl<'a> Defs<'a> {
     /// The function the name written at `pos` is: what the module that wrote
     /// it calls it, found among the file's functions.
+    #[inline]
     fn function(&self, pos: Pos, name: &str) -> Option<usize> {
-        let here = module_of(pos);
-        // The file that is built writes each name as it is, and a name of a
-        // module is the same function wherever the module writes it.
-        if here == 0 {
-            return self.function_at(pos, name);
-        }
-        if let Some(found) = self
-            .function_memo
-            .borrow()
-            .get(here)
-            .and_then(|m| m.get(name))
-        {
-            return *found;
-        }
-        let found = self.function_at(pos, name);
-        let mut memo = self.function_memo.borrow_mut();
-        if memo.len() <= here {
-            memo.resize_with(here + 1, Default::default);
-        }
-        memo[here].insert(name.into(), found);
-        found
-    }
-
-    fn function_at(&self, pos: Pos, name: &str) -> Option<usize> {
-        // The file that is built writes each name as it is.
-        if pos.line < STEP {
-            return self.function_names.get(name).copied();
-        }
-        let found = (self.resolution).find(pos, name, &|n| self.function_names.get(n).copied());
-        // A function another module of the library defines is not what a name
-        // means in a module that neither defines nor lists it, though the
-        // program lists it, and so the file writes it as it is.
-        let f = found?;
-        let (here, at) = (module_of(pos), module_of(self.file.functions[f].pos));
-        if here == 0 || at == here || at == 0 {
-            return found;
-        }
-        self.lists(here, at, name).then_some(f)
-    }
-
-    /// Whether the module `here` lists the name from the module `at`, or imports
-    /// that module whole.
-    #[cold]
-    fn lists(&self, here: usize, at: usize, name: &str) -> bool {
-        (self.resolution.modules.get(&here)).is_some_and(|naming| {
-            naming.whole.contains(&at)
-                || (naming.imports.iter())
-                    .any(|(w, to, home)| (w == name || to == name) && *home == at)
-        })
+        self.function_names.get_at(&self.resolution, pos, name)
     }
 
     /// The signature of a function, with the types of the names its lambdas read
@@ -1270,34 +1220,27 @@ impl<'a> Defs<'a> {
         }
     }
 
-    /// The struct that the file calls `name`.
-    fn struct_named(&self, name: &str) -> Option<usize> {
-        match self.types.get(name) {
-            Some(Item::Struct(s)) => Some(*s),
+    /// The struct that the prelude defines under `name`.
+    fn struct_prelude(&self, name: &str) -> Option<usize> {
+        match self.types.get_prelude(name) {
+            Some(Item::Struct(s)) => Some(s),
             _ => None,
         }
     }
 
-    /// The enum that the file calls `name`.
-    fn enum_named(&self, name: &str) -> Option<usize> {
-        match self.types.get(name) {
-            Some(Item::Enum(e)) => Some(*e),
-            _ => None,
-        }
-    }
-
-    /// The trait that the file calls `name`.
-    fn trait_named(&self, name: &str) -> Option<usize> {
-        match self.types.get(name) {
-            Some(Item::Trait(k)) => Some(*k),
+    /// The enum that the prelude defines under `name`.
+    fn enum_prelude(&self, name: &str) -> Option<usize> {
+        match self.types.get_prelude(name) {
+            Some(Item::Enum(e)) => Some(e),
             _ => None,
         }
     }
 
     /// The struct, enum, or trait that the module that wrote `name` at `pos`
     /// calls it.
+    #[inline]
     fn type_at(&self, pos: Pos, name: &str) -> Option<Item> {
-        self.types.at(pos, name)
+        self.types.get_at(&self.resolution, pos, name)
     }
 
     /// The functions of traits that the module that wrote `name` at `pos` can
@@ -1712,10 +1655,13 @@ impl<'a> Defs<'a> {
         self.resolve(t, scope, &mut Vec::new())
     }
 
-    /// Whether the name is that of a type, other than a type parameter.
-    fn is_type(&self, name: &str) -> bool {
-        matches!(self.types.get(name), Some(Item::Struct(_) | Item::Enum(_)))
-            || name == TEXT
+    /// Whether the name written at `pos` is that of a type, other than a type
+    /// parameter.
+    fn is_type(&self, pos: Pos, name: &str) -> bool {
+        matches!(
+            self.type_at(pos, name),
+            Some(Item::Struct(_) | Item::Enum(_))
+        ) || name == TEXT
             || name == "Slice"
             || Int::named(name).is_some()
             || TYPES_NOT_BUILT.contains(&name)
@@ -2913,11 +2859,11 @@ fn check_file(
             .chain(base_impls.iter().cloned())
             .collect();
         lazy.append(&mut file);
-        let names = Names::of(&file, &lazy.resolution);
-        let Some(&start_at) = names
+        let names = Names::of(&file);
+        let Some(start_at) = names
             .functions
-            .get(START)
-            .or_else(|| names.functions.get("main"))
+            .get_in(0, START)
+            .or_else(|| names.functions.get_in(0, "main"))
         else {
             break;
         };
@@ -2992,19 +2938,11 @@ fn check_file(
     }
     defined.sort_by_key(|(pos, _, _)| *pos);
     let resolution = std::mem::take(&mut lazy.resolution);
-    let mut function_names: Map<std::borrow::Cow<str>, usize> =
-        Map::with_capacity_and_hasher(file.functions.len(), Default::default());
-    let mut types = Types::with_capacity(file.structs.len() + file.enums.len() + file.traits.len());
+    let mut function_names: ScopeTable<usize> = ScopeTable::default();
+    let mut types: ScopeTable<Item> = ScopeTable::default();
     let mut trait_fns: Map<&str, Vec<(usize, usize)>> = Map::default();
     for (pos, name, claim) in defined {
         let is_type = matches!(claim, Claim::Struct(_) | Claim::Enum(_) | Claim::Trait(_));
-        // What the file calls the item, which a struct, an enum, or a trait
-        // does not write: the module that defines it does.
-        let key = if matches!(claim, Claim::TraitFn(..)) {
-            std::borrow::Cow::Borrowed(name)
-        } else {
-            resolution.def_key(pos, name)
-        };
         let prelude = |what: &str| {
             Error::unsupported(
                 pos,
@@ -3020,7 +2958,11 @@ fn check_file(
         };
         if prelude_name && !of_prelude(pos) {
             errors.push(prelude(name));
-        } else if let Some(first) = if is_type { types.get(&key) } else { None } {
+        } else if let Some(first) = if is_type {
+            types.get_own(pos, name)
+        } else {
+            None
+        } {
             let what = match first {
                 Item::Struct(_) => "a struct",
                 Item::Enum(_) => "an enum",
@@ -3034,14 +2976,11 @@ fn check_file(
             && match claim {
                 // A function of a trait is no rival of a function in another
                 // module that does not list it.
-                Claim::TraitFn(k, _) => {
-                    let fn_key = resolution.def_key(pos, name);
-                    function_names.get(&fn_key).is_some_and(|&f| {
-                        !of_prelude(file.traits[k].pos)
-                            && trait_fn_visible(&file, &resolution, file.functions[f].pos, name, k)
-                    })
-                }
-                _ => function_names.contains_key(&key),
+                Claim::TraitFn(k, _) => function_names.get_own(pos, name).is_some_and(|f| {
+                    !of_prelude(file.traits[k].pos)
+                        && trait_fn_visible(&file, &resolution, file.functions[f].pos, name, k)
+                }),
+                _ => function_names.get_own(pos, name).is_some(),
             }
         {
             errors.push(Error::new(
@@ -3070,17 +3009,17 @@ fn check_file(
                             ),
                         ));
                     } else {
-                        function_names.insert(key, i);
+                        function_names.insert(pos, name, i);
                     }
                 }
                 Claim::Struct(i) => {
-                    types.insert(pos, name, key, Item::Struct(i));
+                    types.insert(pos, name, Item::Struct(i));
                 }
                 Claim::Enum(i) => {
-                    types.insert(pos, name, key, Item::Enum(i));
+                    types.insert(pos, name, Item::Enum(i));
                 }
                 Claim::Trait(k) => {
-                    types.insert(pos, name, key, Item::Trait(k));
+                    types.insert(pos, name, Item::Trait(k));
                 }
                 Claim::TraitFn(k, i) => {
                     let list = trait_fns.entry(name).or_default();
@@ -3093,7 +3032,7 @@ fn check_file(
             }
         }
     }
-    let Some(&main) = function_names.get("main") else {
+    let Some(main) = function_names.get_in(0, "main") else {
         errors.push(Error::new(
             Pos::START,
             "there is no function named `main`, where the program starts",
@@ -3103,17 +3042,13 @@ fn check_file(
 
     // Where the program starts: at `main`, or at the function that ends the
     // program with the status `main`'s result gives.
-    let mut effect_names: Map<std::borrow::Cow<str>, usize> =
-        Map::with_capacity_and_hasher(file.effects.len(), Default::default());
+    let mut effect_names: ScopeTable<usize> = ScopeTable::default();
     for (i, e) in file.effects.iter().enumerate() {
-        effect_names
-            .entry(resolution.def_key(e.pos, &e.name))
-            .or_insert(i);
+        effect_names.insert(e.pos, &e.name, i);
     }
     check_groups(&file, &resolution, &effect_names, &mut errors);
     declarations(&file, &resolution, &effect_names, main, &mut errors);
-    let start_at = function_names.get(START).copied().unwrap_or(main);
-    types.link(&resolution);
+    let start_at = function_names.get_in(0, START).unwrap_or(main);
     let names = Names {
         functions: function_names,
         types,
@@ -3155,7 +3090,6 @@ fn check_file(
         whole,
         resolution,
         function_names,
-        function_memo: Default::default(),
         types,
         effect_names,
         trait_fns,
@@ -3574,98 +3508,10 @@ fn roots_of(file: &File, start_at: usize, whole: bool) -> Vec<Item> {
 
 /// What a name stands for in a file: the item that first defines it.
 struct Names<'a> {
-    functions: Map<std::borrow::Cow<'a, str>, usize>,
-    types: Types<'a>,
-    effects: Map<std::borrow::Cow<'a, str>, usize>,
+    functions: ScopeTable<'a, usize>,
+    types: ScopeTable<'a, Item>,
+    effects: ScopeTable<'a, usize>,
     trait_fns: Map<&'a str, Vec<(usize, usize)>>,
-}
-
-/// The structs, enums, and traits of a file, by what the file calls each, and by
-/// what the module that wrote each calls it, which a name written in another
-/// module may not be.
-struct Types<'a> {
-    names: Map<std::borrow::Cow<'a, str>, Named>,
-}
-
-/// What a name is: the item the file calls it, and the items that the modules
-/// that write it, and are not the file, call it. A name listed whose item is
-/// not in the file is `None`.
-#[derive(Default)]
-struct Named {
-    file: Option<Item>,
-    modules: Vec<(usize, Option<Item>)>,
-}
-
-impl<'a> Types<'a> {
-    fn with_capacity(n: usize) -> Types<'a> {
-        Types {
-            names: Map::with_capacity_and_hasher(n, Default::default()),
-        }
-    }
-
-    /// Adds the item, which the module that defines it writes as `name` and the
-    /// file calls `key`. The first item of a name holds it.
-    fn insert(&mut self, pos: Pos, name: &'a str, key: std::borrow::Cow<'a, str>, item: Item) {
-        let module = module_of(pos);
-        let same = key == name;
-        let named = self.names.entry(key).or_default();
-        let found = *named.file.get_or_insert(item);
-        if module == 0 {
-            return;
-        }
-        if same {
-            // The module writes the name as the file calls it.
-            named.modules.push((module, Some(found)));
-        } else {
-            let named = self
-                .names
-                .entry(std::borrow::Cow::Borrowed(name))
-                .or_default();
-            named.modules.push((module, Some(found)));
-        }
-    }
-
-    /// Adds what each module lists of the structs, enums, and traits of the
-    /// others, once every item is in.
-    fn link(&mut self, resolution: &Resolution) {
-        for (module, naming) in &resolution.modules {
-            for (written, to, _) in &naming.imports {
-                if naming.types.contains(written) {
-                    let item = self.names.get(to.as_str()).and_then(|n| n.file);
-                    let name = std::borrow::Cow::Owned(written.clone());
-                    self.names
-                        .entry(name)
-                        .or_default()
-                        .modules
-                        .push((module, item));
-                }
-            }
-        }
-    }
-
-    /// The item that the module that wrote `name` at `pos` calls it.
-    #[inline]
-    fn at(&self, pos: Pos, name: &str) -> Option<Item> {
-        let named = self.names.get(name)?;
-        // The file and the prelude write every name as it is.
-        let module = module_of(pos);
-        if module != 0
-            && let Some((_, found)) = named.modules.iter().find(|(m, _)| *m == module)
-        {
-            return *found;
-        }
-        named.file
-    }
-
-    /// The item the file calls `name`.
-    #[inline]
-    fn get(&self, name: &str) -> Option<&Item> {
-        self.names.get(name)?.file.as_ref()
-    }
-
-    fn contains_key(&self, name: &str) -> bool {
-        self.get(name).is_some()
-    }
 }
 
 /// Whether the module that wrote `name` at `pos` can call the function of
@@ -3698,17 +3544,13 @@ fn trait_fn_visible(file: &File, resolution: &Resolution, pos: Pos, name: &str, 
 impl<'a> Names<'a> {
     /// The struct, enum, or trait that the module that wrote `name` at `pos`
     /// calls it.
-    fn type_item(&self, pos: Pos, name: &str) -> Option<Item> {
-        self.types.at(pos, name)
+    fn type_item(&self, resolution: &Resolution, pos: Pos, name: &str) -> Option<Item> {
+        self.types.get_at(resolution, pos, name)
     }
 
     /// The function that the module that wrote `name` at `pos` calls it.
     fn function_at(&self, resolution: &Resolution, pos: Pos, name: &str) -> Option<usize> {
-        // The file that is built writes each name as it is.
-        if pos.line < STEP {
-            return self.functions.get(name).copied();
-        }
-        resolution.find(pos, name, &|n| self.functions.get(n).copied())
+        self.functions.get_at(resolution, pos, name)
     }
 
     /// The functions of traits that the module that wrote `name` at `pos` can
@@ -3729,36 +3571,27 @@ impl<'a> Names<'a> {
     }
 
     /// The names of the items of the file, with no mistake reported.
-    fn of(file: &'a File, resolution: &Resolution) -> Names<'a> {
+    fn of(file: &'a File) -> Names<'a> {
         let mut names = Names {
-            functions: Map::with_capacity_and_hasher(file.functions.len(), Default::default()),
-            types: Types::with_capacity(file.structs.len() + file.enums.len() + file.traits.len()),
-            effects: Map::with_capacity_and_hasher(file.effects.len(), Default::default()),
+            functions: ScopeTable::default(),
+            types: ScopeTable::default(),
+            effects: ScopeTable::default(),
             trait_fns: Map::default(),
         };
         for (i, f) in file.functions.iter().enumerate() {
-            names
-                .functions
-                .entry(resolution.def_key(f.pos, &f.name))
-                .or_insert(i);
+            names.functions.insert(f.pos, &f.name, i);
         }
         for (i, e) in file.effects.iter().enumerate() {
-            names
-                .effects
-                .entry(resolution.def_key(e.pos, &e.name))
-                .or_insert(i);
+            names.effects.insert(e.pos, &e.name, i);
         }
         for (i, s) in file.structs.iter().enumerate() {
-            let key = resolution.def_key(s.pos, &s.name);
-            names.types.insert(s.pos, &s.name, key, Item::Struct(i));
+            names.types.insert(s.pos, &s.name, Item::Struct(i));
         }
         for (i, e) in file.enums.iter().enumerate() {
-            let key = resolution.def_key(e.pos, &e.name);
-            names.types.insert(e.pos, &e.name, key, Item::Enum(i));
+            names.types.insert(e.pos, &e.name, Item::Enum(i));
         }
         for (k, t) in file.traits.iter().enumerate() {
-            let key = resolution.def_key(t.pos, &t.name);
-            names.types.insert(t.pos, &t.name, key, Item::Trait(k));
+            names.types.insert(t.pos, &t.name, Item::Trait(k));
             for (i, f) in t.functions.iter().enumerate() {
                 let list = names.trait_fns.entry(f.name.as_str()).or_default();
                 if !list.iter().any(|(t, _)| *t == k) {
@@ -3766,7 +3599,6 @@ impl<'a> Names<'a> {
                 }
             }
         }
-        names.types.link(resolution);
         names
     }
 }
@@ -3776,16 +3608,17 @@ impl<'a> Names<'a> {
 fn nominal_types(
     file: &File,
     names: &Names,
+    resolution: &Resolution,
     ty: &Type,
     seen: &mut Set<usize>,
     out: &mut impl FnMut(Item),
 ) {
     for (name, pos) in type_names(ty) {
-        match names.type_item(pos, name) {
+        match names.type_item(resolution, pos, name) {
             Some(Item::Struct(s)) => {
                 if let Some(alias) = &file.structs[s].alias {
                     if seen.insert(s) {
-                        nominal_types(file, names, alias, seen, out);
+                        nominal_types(file, names, resolution, alias, seen, out);
                     }
                 } else {
                     out(Item::Struct(s));
@@ -3824,7 +3657,7 @@ fn reach(
     let mut for_type: Map<(bool, usize), Vec<usize>> = Map::default();
     let mut of_trait: Map<usize, Vec<usize>> = Map::default();
     for (i, im) in file.impls.iter().enumerate() {
-        if let Some(Item::Trait(k)) = names.type_item(im.pos, &im.name) {
+        if let Some(Item::Trait(k)) = names.type_item(resolution, im.pos, &im.name) {
             of_trait.entry(k).or_default().push(i);
         }
         let mut named: Vec<(bool, usize)> = Vec::new();
@@ -3832,6 +3665,7 @@ fn reach(
             nominal_types(
                 file,
                 names,
+                resolution,
                 t,
                 &mut Set::default(),
                 &mut |item| match item {
@@ -3849,7 +3683,7 @@ fn reach(
         // The types the `impl` is chosen by, which are those of the arguments
         // the trait does not write `out` for: an `out` type is the answer of
         // a call that chooses the `impl`, so it is reached with it.
-        let outs = match names.type_item(im.pos, &im.name) {
+        let outs = match names.type_item(resolution, im.pos, &im.name) {
             Some(Item::Trait(k)) => Some(&file.traits[k].generics),
             _ => None,
         };
@@ -3860,9 +3694,16 @@ fn reach(
             .filter(|(j, _)| !outs.is_some_and(|g| g.get(*j).is_some_and(|g| g.out.is_some())));
         let mut types = Vec::new();
         for (_, t) in by {
-            nominal_types(file, names, t, &mut Set::default(), &mut |item| {
-                types.push(item);
-            });
+            nominal_types(
+                file,
+                names,
+                resolution,
+                t,
+                &mut Set::default(),
+                &mut |item| {
+                    types.push(item);
+                },
+            );
         }
         for_types.push(types);
     }
@@ -3870,10 +3711,10 @@ fn reach(
     while i < queue.len() {
         let mut found: Vec<Item> = Vec::new();
         let built = |name: &str, found: &mut Vec<Item>| {
-            found.extend(names.types.get(name));
+            found.extend(names.types.get_prelude(name));
         };
         let type_name = |name: &str, pos: Pos, found: &mut Vec<Item>| {
-            found.extend(names.type_item(pos, name));
+            found.extend(names.type_item(resolution, pos, name));
         };
         // A case written in full names its enum, and a function may be
         // passed as a value by its name.
@@ -3903,7 +3744,7 @@ fn reach(
                     }
                     // Indexing a value runs the `at` of its `Index`.
                     if matches!(e, Expr::Index { .. })
-                        && let Some(&Item::Trait(k)) = names.types.get("Index")
+                        && let Some(Item::Trait(k)) = names.types.get_prelude("Index")
                         && of_trait.contains_key(&k)
                     {
                         found.push(Item::Trait(k));
@@ -3941,7 +3782,7 @@ fn reach(
                     // A handler of an effect is given values of the types its
                     // operations write, which no name in the program may say.
                     if let Some(idx) =
-                        resolve_effect_index(file, resolution, &names.effects, call.name_pos, name)
+                        resolve_effect_index(resolution, &names.effects, call.name_pos, name)
                     {
                         let effect = &file.effects[idx];
                         let home = module_of(effect.pos);
@@ -3984,7 +3825,7 @@ fn reach(
                 // that has one, which `Function` is given to.
                 let pos = file.functions[f].pos;
                 if let Some((_, made, _)) = (file.args.iter()).find(|(at, ..)| *at == pos) {
-                    found.extend(names.type_item(pos, made));
+                    found.extend(names.type_item(resolution, pos, made));
                 }
             }
             Item::Struct(si) => {
@@ -4661,42 +4502,6 @@ struct Module<'a> {
 }
 
 impl Module<'_> {
-    /// Whether the module defines the name as a struct, an enum, or a trait,
-    /// and not as a function.
-    fn defines_type(&self, name: &str) -> bool {
-        let mut ty = (self.file.structs.iter().any(|s| s.name == name))
-            || (self.file.enums.iter().any(|e| e.name == name))
-            || (self.file.traits.iter().any(|t| t.name == name));
-        let mut function = self.file.functions.iter().any(|f| f.name == name);
-        if let Some(p) = &self.pieces {
-            for &i in p.find(&self.source, &p.named, name) {
-                match p.list[i as usize].kind {
-                    PieceKind::Fn => function = true,
-                    PieceKind::Struct | PieceKind::Enum | PieceKind::Trait => ty = true,
-                    PieceKind::Use | PieceKind::Impl | PieceKind::Effect | PieceKind::Without => {}
-                }
-            }
-        }
-        ty && !function
-    }
-
-    /// The names of the structs, enums, and traits the module defines that are
-    /// read with it and are not the names of functions.
-    fn own_types(&self) -> Vec<String> {
-        let functions: Set<&str> = self
-            .file
-            .functions
-            .iter()
-            .map(|f| f.name.as_str())
-            .collect();
-        (self.file.structs.iter().map(|s| &s.name))
-            .chain(self.file.enums.iter().map(|e| &e.name))
-            .chain(self.file.traits.iter().map(|t| &t.name))
-            .filter(|n| !functions.contains(n.as_str()))
-            .cloned()
-            .collect()
-    }
-
     /// Whether the module defines the name.
     fn defines(&self, name: &str) -> bool {
         self.defined.contains(name)
@@ -5591,123 +5396,13 @@ fn splice<'a>(
     asks_function: bool,
     entry_path: &str,
 ) -> (File, Items, Lazy<'a>) {
-    // The names each module writes as they are, since the file lists them, or
-    // since the compiler builds them.
-    let kept: Vec<Set<String>> = modules
-        .iter()
-        .map(|module| {
-            let standard = module.name.starts_with("std.");
-            let mut kept: Set<String> = module.entry_imported.iter().cloned().collect();
-            if standard {
-                kept.extend(
-                    (module.file.traits.iter())
-                        .filter(|t| module.exports.contains(&t.name))
-                        .flat_map(|t| t.functions.iter().map(|f| f.name.clone())),
-                );
-                kept.extend(module.held.iter().cloned());
-            }
-            kept
-        })
-        .collect();
-    // What a name a module defines is written as in the file: as it is, as
-    // the file that is built names it with `as`, or with the module after it.
-    let final_of = |from: usize, name: &str| -> Option<String> {
-        let module = &modules[from];
-        let standard = module.name.starts_with("std.");
-        if !module.defines(name) || (standard && name.starts_with("__")) {
-            return None;
-        }
-        Some(own_final(
-            &module.name,
-            &module.entry_aliased,
-            &kept[from],
-            name,
-        ))
-    };
-    let written =
-        |from: usize, name: &str| final_of(from, name).unwrap_or_else(|| name.to_string());
-    // The traits each file can name, which a call of one of their functions
-    // written without the trait is told from by: those the file defines and
-    // those it lists.
-    let mut scopes: Vec<(usize, Vec<String>)> = Vec::new();
-    let entry_traits: Vec<String> = (file.traits.iter())
-        .map(|t| t.name.clone())
-        .chain(modules.iter().enumerate().flat_map(|(i, m)| {
-            (m.file.traits.iter())
-                .filter(|t| {
-                    m.entry_imported.contains(&t.name)
-                        || m.entry_aliased.iter().any(|(n, _)| *n == t.name)
-                })
-                .filter_map(|t| final_of(i, &t.name))
-                .collect::<Vec<_>>()
-        }))
-        .collect();
-    scopes.push((0, entry_traits));
-    for (i, module) in modules.iter().enumerate() {
-        let own = (module.file.traits.iter()).filter_map(|t| final_of(i, &t.name));
-        let listed = module.imports.iter().filter_map(|i| {
-            let t = modules[i.from]
-                .file
-                .traits
-                .iter()
-                .find(|t| t.name == i.name)?;
-            Some(written(i.from, &t.name))
-        });
-        scopes.push((module.number, own.chain(listed).collect()));
-    }
-    // What each module writes of other modules' names, which is the same
-    // for what is read now and for what is read later.
-    struct Plan {
-        imports: Vec<(String, String, usize)>,
-        through: HashMap<String, HashMap<String, String>>,
-        /// Whether the module is read whole, as one that is not of the
-        /// standard library is.
-        whole: bool,
-    }
-    let mut plans: Vec<Plan> = (0..modules.len())
-        .map(|i| {
-            // The modules it imports itself are written before a name of
-            // their own, as `transaction.begin`, which is the name written
-            // alone.
-            let imports: Vec<(String, String, usize)> = modules[i]
-                .imports
-                .iter()
-                .map(|import| {
-                    let home = modules[import.from].number;
-                    (
-                        import.written.clone(),
-                        written(import.from, &import.name),
-                        home,
-                    )
-                })
-                .collect();
-            let through: HashMap<String, HashMap<String, String>> = modules[i]
-                .aliases
-                .iter()
-                .map(|(alias, from)| {
-                    let names = all_names(&modules[*from])
-                        .into_iter()
-                        .filter(|name| final_of(*from, name).is_some())
-                        .map(|name| (name.clone(), written(*from, &name)))
-                        .collect();
-                    (alias.clone(), names)
-                })
-                .collect();
-            let whole = modules[i].pieces.is_none();
-            Plan {
-                imports,
-                through,
-                whole,
-            }
-        })
-        .collect();
     // What the file calls the items of `std.test` that a call of `expect` is
     // written out with, and the text of each module it may be called in.
     let tests = (modules.iter().position(|m| m.name == "std.test")).map(|t| {
         let names = |expect: Vec<String>| expect::Names {
             expect,
-            failed: written(t, "Failed"),
-            sides: written(t, "Sides"),
+            failed: "Failed@std.test".to_string(),
+            sides: "Sides@std.test".to_string(),
         };
         let test = &modules[t];
         let entry = (test.entry_imported.iter())
@@ -5739,49 +5434,58 @@ fn splice<'a>(
         texts
     });
     let mut resolution = Resolution::default();
-    let namings: Vec<std::rc::Rc<Naming>> = plans
-        .iter_mut()
-        .zip(kept)
-        .enumerate()
-        .map(|(i, (plan, kept))| {
-            // The names it lists that are types, and the types it defines when
-            // it is read whole, which are written as they are.
-            let mut types: Set<String> = (modules[i].imports.iter())
-                .filter(|import| modules[import.from].defines_type(&import.name))
-                .map(|import| import.written.clone())
+    let module_aliases: Vec<Vec<(String, String)>> = modules
+        .iter()
+        .map(|m| {
+            m.aliases
+                .iter()
+                .map(|(alias, from)| (alias.clone(), modules[*from].name.clone()))
+                .collect()
+        })
+        .collect();
+    let namings: Vec<std::rc::Rc<Naming>> = (0..modules.len())
+        .map(|i| {
+            let imports: Vec<(String, String, usize)> = modules[i]
+                .imports
+                .iter()
+                .map(|import| {
+                    (
+                        import.written.clone(),
+                        import.name.clone(),
+                        modules[import.from].number,
+                    )
+                })
                 .collect();
-            if plan.whole {
-                types.extend(modules[i].own_types());
+            let number = modules[i].number;
+            for name in &modules[i].entry_imported {
+                resolution
+                    .entry_imports
+                    .insert(name.clone(), (number, name.clone()));
+            }
+            for (orig, alias) in &modules[i].entry_aliased {
+                resolution
+                    .entry_imports
+                    .insert(alias.clone(), (number, orig.clone()));
             }
             let naming = std::rc::Rc::new(Naming {
                 name: modules[i].name.clone(),
-                number: modules[i].number,
+                number,
                 standard: modules[i].name.starts_with("std."),
-                kept,
                 entry_imported: std::mem::take(&mut modules[i].entry_imported),
                 aliased: modules[i].entry_aliased.clone(),
-                imports: std::mem::take(&mut plan.imports),
-                whole: (modules[i].aliases.iter())
-                    .map(|(_, from)| modules[*from].number)
-                    .collect(),
-                types,
+                imports,
             });
-            resolution.modules.insert(modules[i].number, naming.clone());
+            resolution.modules.insert(number, naming.clone());
             naming
         })
         .collect();
     let mut rest: Vec<LazyModule<'a>> = Vec::new();
     let mut failed = false;
-    for (i, plan) in plans.into_iter().enumerate() {
+    for (i, aliases) in module_aliases.into_iter().enumerate() {
         let standard = modules[i].name.starts_with("std.");
-        let Plan {
-            imports: _,
-            through,
-            whole,
-        } = plan;
+        let whole = modules[i].pieces.is_none();
         if whole {
             let tokens = std::mem::take(&mut modules[i].tokens);
-            let tokens = renamed_tokens(&tokens, &through);
             let mut found = match crate::parser::parse_library(&tokens) {
                 Ok(found) => found,
                 Err(found) => {
@@ -5807,9 +5511,8 @@ fn splice<'a>(
             number: module.number,
             source: std::mem::take(&mut module.source),
             pieces: module.pieces.take().unwrap_or_else(|| unreachable!()),
-            defined: std::mem::take(&mut module.defined).into_iter().collect(),
             held: std::mem::take(&mut module.held).into_iter().collect(),
-            through,
+            aliases,
             parsed: Vec::new(),
             asks_function,
             failed: false,
@@ -5852,55 +5555,29 @@ fn splice<'a>(
             }
         }
     }
-    file.scopes = scopes;
     let items = Items(
         (namings.iter())
             .filter(|naming| naming.standard)
             .cloned()
             .collect(),
     );
-    (file, items, {
-        let mut filter = Filter {
-            bits: vec![0; 1024],
-        };
-        for module in &rest {
-            module.mark(&mut filter);
-        }
-        for naming in &namings {
-            for name in &naming.types {
-                filter.add(name, 0);
-            }
-            // What a module that is read whole lists is written as it lists it.
-            for (written, _, _) in &naming.imports {
-                filter.add(written, 0);
-            }
-        }
+    let done = (0..rest.len()).map(|_| Map::default()).collect();
+    let index = (rest.iter().enumerate())
+        .map(|(m, module)| (module.number, m))
+        .collect();
+    (
+        file,
+        items,
         Lazy {
             resolution,
-            index: (rest.iter().enumerate())
-                .map(|(m, module)| (module.number, m))
-                .collect(),
+            index,
             modules: rest,
-            done: Map::default(),
-            keys: Vec::new(),
-            filter,
+            done,
             written: Vec::new(),
             reads: 0,
             failed,
-        }
-    })
-}
-
-/// Every name a module defines.
-fn all_names(module: &Module) -> Vec<String> {
-    let mut names: Vec<String> = module.defined.iter().cloned().collect();
-    if let Some(p) = &module.pieces {
-        names.extend(p.named.iter().map(|&i| {
-            let piece = &p.list[i as usize];
-            module.source[piece.name.0..piece.name.1].to_string()
-        }));
-    }
-    names
+        },
+    )
 }
 
 /// The items of `found` among the file's, but for the names the compiler
@@ -5927,15 +5604,11 @@ struct Lazy<'a> {
     /// How each module wrote its names, and what each calls what.
     resolution: Resolution,
     modules: Vec<LazyModule<'a>>,
-    /// The names looked up, and for each the asks whose items are all read.
-    done: Map<String, u8>,
+    /// For each lazy module, the original names looked up and the asks whose
+    /// items are all read.
+    done: Vec<Map<String, u8>>,
     /// The place among `modules` of each, by the module's number.
     index: Map<usize, usize>,
-    /// What the file calls each name a module wrote, by the module's number,
-    /// for the names that were asked.
-    keys: Vec<Map<Box<str>, std::rc::Rc<str>>>,
-    /// What the names of the items not read may look like.
-    filter: Filter,
     /// The names the file that is built writes.
     written: Vec<String>,
     /// How many items `load` has read.
@@ -5950,46 +5623,18 @@ impl Lazy<'_> {
     }
 }
 
-/// A set of the lengths and first letters that names have, so that a name
-/// that is not one of a module's is told from one that may be without looking
-/// it up.
-struct Filter {
-    bits: Vec<u64>,
-}
-
-impl Filter {
-    fn at(len: usize, first: u8) -> (usize, u64) {
-        let k = (len.min(255) << 8) | first as usize;
-        (k / 64, 1 << (k % 64))
-    }
-
-    fn add(&mut self, name: &str, extra: usize) {
-        let (word, bit) = Filter::at(
-            name.len() + extra,
-            name.as_bytes().first().copied().unwrap_or(0),
-        );
-        self.bits[word] |= bit;
-    }
-
-    fn maybe(&self, name: &str) -> bool {
-        let (word, bit) = Filter::at(name.len(), name.as_bytes().first().copied().unwrap_or(0));
-        self.bits[word] & bit != 0
-    }
-}
-
 /// A module of the standard library whose items are read when they are
 /// reached.
 struct LazyModule<'a> {
-    /// What the module calls what.
+    /// What the module imports.
     naming: std::rc::Rc<Naming>,
     number: usize,
     source: std::borrow::Cow<'a, str>,
     pieces: Pieces,
-    /// The names of what is read with the module.
-    defined: Set<String>,
     /// The names the compiler builds, which are never read.
     held: Set<String>,
-    through: HashMap<String, HashMap<String, String>>,
+    /// Whole-module import aliases from this module's `use` lines: `(alias, module_name)`.
+    aliases: Vec<(String, String)>,
     /// The items read since, by their place among the module's.
     parsed: Vec<Option<File>>,
     /// Whether the file that is built writes `Function`, which a function of
@@ -6000,67 +5645,7 @@ struct LazyModule<'a> {
 }
 
 impl LazyModule<'_> {
-    /// Marks what the names of the items not read may look like: as the file
-    /// writes them, with the module after them or as they are.
-    fn mark(&self, filter: &mut Filter) {
-        for p in &self.pieces.list {
-            if matches!(p.kind, PieceKind::Fn | PieceKind::Struct | PieceKind::Enum) {
-                let name = &self.source[p.name.0..p.name.1];
-                filter.add(name, 1 + self.naming.name.len());
-                // A name is written as it is in the module, and in the others
-                // that list it.
-                filter.add(name, 0);
-            }
-        }
-        // What the module lists is written as it lists it.
-        for (written, _, _) in &self.naming.imports {
-            filter.add(written, 0);
-        }
-        for name in &self.naming.kept {
-            filter.add(name, 0);
-        }
-        for (_, alias) in &self.naming.aliased {
-            filter.add(alias, 0);
-        }
-    }
-
-    fn defines(&self, name: &str) -> bool {
-        self.defined.contains(name)
-            || !self
-                .pieces
-                .find(&self.source, &self.pieces.named, name)
-                .is_empty()
-    }
-
-    /// Whether the module defines the name as a function that is read when it
-    /// is reached.
-    fn defines_function(&self, name: &str) -> bool {
-        !self.held.contains(name)
-            && (self.pieces)
-                .find_kind(&self.source, &self.pieces.named, name, &[PieceKind::Fn])
-                .next()
-                .is_some()
-    }
-
-    /// Whether the items at these places are all structs, enums, or traits.
-    fn all_types(&self, found: &[u32]) -> bool {
-        (found.iter()).all(|&i| {
-            matches!(
-                self.pieces.list[i as usize].kind,
-                PieceKind::Struct | PieceKind::Enum | PieceKind::Trait
-            )
-        })
-    }
-
-    /// Whether the module defines the name as a struct, an enum, or a trait,
-    /// and not as a function.
-    fn defines_type(&self, name: &str) -> bool {
-        let found = self.pieces.find(&self.source, &self.pieces.named, name);
-        !found.is_empty() && self.all_types(found)
-    }
-
-    /// Reads the item at the place among the module's, with its names written
-    /// as the file writes them.
+    /// Reads the item at the place among the module's.
     fn read(&mut self, at: usize, errors: &mut Vec<Error>) -> Option<File> {
         self.pieces.loaded[at] = true;
         let piece = self.pieces.list[at];
@@ -6076,8 +5661,7 @@ impl LazyModule<'_> {
                 return None;
             }
         };
-        let tokens = renamed_tokens(&tokens, &self.through);
-        match crate::parser::parse_library(&tokens) {
+        match crate::parser::parse_library_with(&tokens, &self.aliases) {
             Ok(mut found) => {
                 if self.asks_function {
                     crate::function_args::add(&mut found, &self.source, self.number);
@@ -6092,95 +5676,34 @@ impl LazyModule<'_> {
         }
     }
 
-    /// The names, as the module writes them, that the name as the file writes
-    /// it may be, among those the module defines, and among those it lists
-    /// from other modules when `listed` says so.
-    fn originals<'n>(&'n self, written: &'n str, listed: bool) -> Vec<&'n str> {
-        self.naming.originals(written, listed)
+    /// Whether this module defines a struct or enum with `name`.
+    fn is_own_type(&self, name: &str) -> bool {
+        self.pieces
+            .find_kind(&self.source, &self.pieces.named, name, Ask::Type.kinds())
+            .next()
+            .is_some()
     }
 
-    /// The places of the items that are not read, which are not traits or
-    /// `impl`s, that the file may write as `written`, where a name is wanted
-    /// as `want` says.
-    fn provided(&self, written: &str, kinds: &[PieceKind]) -> Vec<usize> {
-        let mut out = Vec::new();
-        match written.split_once('@') {
-            Some((name, module)) => {
-                if module == self.naming.name {
-                    self.provides(name, written, kinds, &mut out);
-                }
-            }
-            None => {
-                if self.naming.kept.contains(written) {
-                    self.provides(written, written, kinds, &mut out);
-                }
-            }
-        }
-        for (from, alias) in &self.naming.aliased {
-            if alias == written {
-                self.provides(from, written, kinds, &mut out);
-            }
-        }
-        out
-    }
-
-    /// The places of the items not read that the module writes as `name` and
-    /// the file writes as `written`.
-    fn provides(&self, name: &str, written: &str, kinds: &[PieceKind], out: &mut Vec<usize>) {
-        if self.held.contains(name) {
-            return;
-        }
-        let items = (self.pieces).find_kind(&self.source, &self.pieces.named, name, kinds);
-        for i in items {
-            if !self.pieces.loaded[i] && self.final_of(name, self.pieces.list[i].kind) == written {
-                out.push(i);
-            }
-        }
-    }
-
-    /// What the file calls the item of the module that is written as `name` in
-    /// it, of the kind the piece is.
-    fn final_of<'n>(&self, name: &'n str, kind: PieceKind) -> std::borrow::Cow<'n, str> {
-        match kind {
-            PieceKind::Struct | PieceKind::Enum | PieceKind::Trait => self.naming.own_key(name),
-            _ => std::borrow::Cow::Owned(self.naming.final_name(name)),
-        }
-    }
-
-    /// Whether a struct or an enum that is not read is written as this.
-    fn is_type(&self, written: &str) -> bool {
-        self.originals(written, false).into_iter().any(|name| {
-            (self.pieces)
-                .find_kind(&self.source, &self.pieces.named, name, Ask::Type.kinds())
-                .next()
-                .is_some()
-        })
-    }
-
-    /// The places of the `impl`s of the trait, written as `written`, that
-    /// are not read and are for types that are all `reached`, except those
-    /// the trait writes `out` for. `own` is the names the module writes of
-    /// what is reached of its own, and `is_type` says whether a name that is
-    /// not the module's own is a struct or an enum.
+    /// The places of the `impl`s of `(trait_mod, trait_name)` that are not read
+    /// and are for types that are all `reached`, except those the trait writes
+    /// `out` for.
     fn impls_of(
         &self,
-        written: &str,
+        trait_mod: usize,
+        trait_name: &str,
         outs: &[bool],
-        reached: &Set<&str>,
-        own: &Set<&str>,
-        loaded_type: &dyn Fn(&str) -> bool,
-        lazy_type: &dyn Fn(&str) -> bool,
+        reached: &Set<(usize, &str)>,
+        loaded_type: &dyn Fn(usize, &str) -> bool,
+        lazy_type: &dyn Fn(usize, &str) -> bool,
     ) -> Vec<usize> {
-        let mut names: Vec<&str> = self.originals(written, true);
-        // A trait the module does not define or list is written as it is.
-        if !self.defines(written)
-            && !self
-                .naming
-                .imports
-                .iter()
-                .any(|(from, _, _)| from == written)
-        {
-            names.push(written);
+        let mut names: Vec<&str> = Vec::new();
+        if trait_mod == self.number || trait_mod == 0 {
+            names.push(trait_name);
+        }
+        for (written, orig, home) in &self.naming.imports {
+            if *home == trait_mod && orig == trait_name && !names.contains(&written.as_str()) {
+                names.push(written.as_str());
+            }
         }
         let mut out = Vec::new();
         for name in names {
@@ -6196,9 +5719,7 @@ impl LazyModule<'_> {
                         || arg
                             .split(|c: char| !(c.is_alphanumeric() || c == '_'))
                             .filter(|w| !w.is_empty())
-                            .all(|word| {
-                                self.type_is_reached(word, reached, own, loaded_type, lazy_type)
-                            })
+                            .all(|word| self.type_is_reached(word, reached, loaded_type, lazy_type))
                 });
                 if all {
                     out.push(i);
@@ -6213,40 +5734,18 @@ impl LazyModule<'_> {
     fn type_is_reached(
         &self,
         word: &str,
-        reached: &Set<&str>,
-        own: &Set<&str>,
-        loaded_type: &dyn Fn(&str) -> bool,
-        lazy_type: &dyn Fn(&str) -> bool,
+        reached: &Set<(usize, &str)>,
+        loaded_type: &dyn Fn(usize, &str) -> bool,
+        lazy_type: &dyn Fn(usize, &str) -> bool,
     ) -> bool {
-        if let Some((_, to, _)) = self.naming.imports.iter().find(|(from, _, _)| from == word) {
-            return !(loaded_type(to) || lazy_type(to)) || reached.contains(to.as_str());
+        if let Some((_, orig, home)) = self.naming.imports.iter().find(|(w, _, _)| w == word) {
+            return !(loaded_type(*home, orig) || lazy_type(*home, orig))
+                || reached.contains(&(*home, orig.as_str()));
         }
-        if self.defined.contains(word) {
-            let to = self.naming.final_name(word);
-            return !loaded_type(&to) || reached.contains(to.as_str());
+        if self.is_own_type(word) || loaded_type(self.number, word) {
+            return reached.contains(&(self.number, word));
         }
-        if !self
-            .pieces
-            .find(&self.source, &self.pieces.named, word)
-            .is_empty()
-        {
-            let kinds = Ask::Type.kinds();
-            let is = (self.pieces)
-                .find_kind(&self.source, &self.pieces.named, word, kinds)
-                .next()
-                .is_some();
-            if !is {
-                return true;
-            }
-            return own.contains(word)
-                || (self.naming.kept.contains(word) && reached.contains(word))
-                || self
-                    .naming
-                    .aliased
-                    .iter()
-                    .any(|(from, alias)| from == word && reached.contains(alias.as_str()));
-        }
-        !loaded_type(word) || reached.contains(word)
+        !loaded_type(0, word) || reached.contains(&(0, word))
     }
 }
 
@@ -6377,52 +5876,81 @@ impl<'a> Lazy<'a> {
         if self.modules.is_empty() {
             return Vec::new();
         }
-        // What the file calls the traits, structs, and enums that are reached.
-        let mut trait_keys = Vec::new();
-        let mut type_keys = Vec::new();
+        let mut traits: Vec<(usize, &str, Vec<bool>)> = Vec::new();
+        let mut types: Set<(usize, &str)> = Set::default();
         for item in &reached.items {
             match *item {
                 Item::Trait(k) => {
                     let t = &file.traits[k];
-                    trait_keys.push(self.resolution.def_key(t.pos, &t.name));
+                    let m = if of_prelude(t.pos) {
+                        0
+                    } else {
+                        module_of(t.pos)
+                    };
+                    let outs = t.generics.iter().map(|g| g.out.is_some()).collect();
+                    traits.push((m, t.name.as_str(), outs));
                 }
                 Item::Struct(s) => {
                     let s = &file.structs[s];
-                    type_keys.push(self.resolution.def_key(s.pos, &s.name));
+                    let m = if of_prelude(s.pos) {
+                        0
+                    } else {
+                        module_of(s.pos)
+                    };
+                    types.insert((m, s.name.as_str()));
                 }
                 Item::Enum(e) => {
                     let e = &file.enums[e];
-                    type_keys.push(self.resolution.def_key(e.pos, &e.name));
+                    let m = if of_prelude(e.pos) {
+                        0
+                    } else {
+                        module_of(e.pos)
+                    };
+                    types.insert((m, e.name.as_str()));
                 }
                 Item::Fn(_) | Item::Impl(_) => {}
             }
         }
-        let traits: Set<&str> = trait_keys.iter().map(|k| &**k).collect();
-        let types: Set<&str> = type_keys.iter().map(|k| &**k).collect();
-        let loaded_type =
-            |n: &str| matches!(names.types.get(n), Some(Item::Struct(_) | Item::Enum(_)));
+        if !types.is_empty() && !traits.iter().any(|(m, n, _)| *m == 0 && *n == "Index") {
+            let outs = match names.types.get_prelude("Index") {
+                Some(Item::Trait(k)) => file.traits[k]
+                    .generics
+                    .iter()
+                    .map(|g| g.out.is_some())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            traits.push((0, "Index", outs));
+        }
+        let loaded_type = |m: usize, n: &str| {
+            let item = if m == 0 {
+                names
+                    .types
+                    .get_prelude(n)
+                    .or_else(|| names.types.get_in(0, n))
+            } else {
+                names.types.get_in(m, n)
+            };
+            matches!(item, Some(Item::Struct(_) | Item::Enum(_)))
+        };
+        let lazy_type = |m: usize, n: &str| {
+            self.index
+                .get(&m)
+                .is_some_and(|&idx| self.modules[idx].is_own_type(n))
+        };
         let mut out: Vec<(usize, usize)> = Vec::new();
         for (m, module) in self.modules.iter().enumerate() {
-            let own: Set<&str> = types
-                .iter()
-                .filter_map(|t| match t.split_once('@') {
-                    Some((name, home)) if home == module.naming.name => Some(name),
-                    _ => None,
-                })
-                .collect();
-            let extra = (!types.is_empty() && !traits.contains("Index")).then_some(&"Index");
-            for &name in traits.iter().chain(extra) {
-                let outs: Vec<bool> = match names.types.get(name) {
-                    Some(&Item::Trait(k)) => (file.traits[k].generics.iter())
-                        .map(|g| g.out.is_some())
-                        .collect(),
-                    _ => Vec::new(),
-                };
+            for (trait_mod, trait_name, outs) in &traits {
                 out.extend(
                     module
-                        .impls_of(name, &outs, &types, &own, &loaded_type, &|n| {
-                            self.modules.iter().any(|m| m.is_type(n))
-                        })
+                        .impls_of(
+                            *trait_mod,
+                            trait_name,
+                            outs,
+                            &types,
+                            &loaded_type,
+                            &lazy_type,
+                        )
                         .into_iter()
                         .map(|i| (m, i)),
                 );
@@ -6433,83 +5961,57 @@ impl<'a> Lazy<'a> {
         out
     }
 
-    /// What the file calls the struct, enum, or trait that the module that
-    /// wrote `name` at `pos` calls it.
-    fn key<'k>(
-        resolution: &'k Resolution,
-        index: &Map<usize, usize>,
-        modules: &[LazyModule],
+    /// Resolves `(pos, name)` to `(target_module_number, original_name)` for
+    /// lazy loading.
+    fn resolve_target<'n>(
+        resolution: &'n Resolution,
         pos: Pos,
-        name: &'k str,
-    ) -> std::borrow::Cow<'k, str> {
-        use std::borrow::Cow;
-        let module = module_of(pos);
-        // The file and the prelude write every name as it is.
-        let Some(naming) = (module != 0)
-            .then(|| resolution.modules.get(&module))
-            .flatten()
-        else {
-            return Cow::Borrowed(name);
-        };
-        if let Some((_, to, _)) = naming.imports.iter().find(|(from, _, _)| from == name) {
-            return Cow::Borrowed(to);
+        name: &'n str,
+    ) -> Option<(usize, &'n str)> {
+        if let Some((home, member)) = resolution.qualified(name) {
+            return Some((home, member));
         }
-        let own = naming.types.contains(name)
-            || (index.get(&module)).is_some_and(|&m| modules[m].defines_type(name));
-        if own {
-            return naming.own_key(name);
+        let here = module_of(pos);
+        if here == 0 {
+            return resolution.import_of(0, name);
         }
-        // A function the module defines is what it calls the name, and the
-        // file calls it with the module after it, unless the file lists it.
-        if (index.get(&module)).is_some_and(|&m| modules[m].defines_function(name)) {
-            return Cow::Owned(naming.final_name(name));
+        if let Some((home, orig)) = resolution.import_of(here, name) {
+            return Some((home, orig));
         }
-        Cow::Borrowed(name)
+        Some((here, name))
     }
 
     /// Finds the items, not read, that a name written at `pos` calls for, once
     /// for each kind of ask.
     #[inline]
     fn note(&mut self, name: &str, pos: Pos, ask: Ask, work: &mut Vec<(usize, usize)>) {
-        if !self.filter.maybe(name) {
+        let Some((target, orig)) = Lazy::resolve_target(&self.resolution, pos, name) else {
+            return;
+        };
+        let Some(&m) = self.index.get(&target) else {
+            return;
+        };
+        if self.modules[m].held.contains(orig) {
             return;
         }
-        // The file and the prelude write every name as it is, and a module
-        // writes a name the same way wherever it is written.
-        let at = module_of(pos);
-        let cached: std::rc::Rc<str>;
-        let key: &str = if at == 0 {
-            name
-        } else {
-            let hit = self.keys.get(at).and_then(|m| m.get(name)).cloned();
-            cached = match hit {
-                Some(key) => key,
-                None => {
-                    let key: std::rc::Rc<str> =
-                        Lazy::key(&self.resolution, &self.index, &self.modules, pos, name)
-                            .as_ref()
-                            .into();
-                    if self.keys.len() <= at {
-                        self.keys.resize_with(at + 1, Default::default);
-                    }
-                    self.keys[at].insert(name.into(), key.clone());
-                    key
-                }
-            };
-            &cached
-        };
-        let done = self.done.get(key).copied().unwrap_or(0);
+        let done = self.done[m].get(orig).copied().unwrap_or(0);
         let kinds = ask.kinds_not(done);
         if kinds.is_empty() {
             return;
         }
-        for (m, module) in self.modules.iter().enumerate() {
-            work.extend(module.provided(key, kinds).into_iter().map(|i| (m, i)));
+        let module = &self.modules[m];
+        for i in module
+            .pieces
+            .find_kind(&module.source, &module.pieces.named, orig, kinds)
+        {
+            if !module.pieces.loaded[i] {
+                work.push((m, i));
+            }
         }
-        match self.done.get_mut(key) {
+        match self.done[m].get_mut(orig) {
             Some(bits) => *bits |= ask.bits(),
             None => {
-                self.done.insert(key.to_string(), ask.bits());
+                self.done[m].insert(orig.to_string(), ask.bits());
             }
         }
     }
@@ -8260,7 +7762,7 @@ impl<'a> Checker<'a> {
                 ));
             } else if !of_prelude(g.pos)
                 && !of_library(g.pos)
-                && (name == TEXT || defs.types.contains_key(name))
+                && (name == TEXT || defs.type_at(g.pos, name).is_some())
             {
                 self.errors.push(Error::new(
                     g.pos,
