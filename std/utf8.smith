@@ -1,7 +1,82 @@
+use std.bits (bit_and, bit_or, shift_left, shift_right, u32)
+use std.list (freeze, push)
+
 pub struct Utf8Error {
   pub at: Nat
 }
 
 pub fn utf8(bytes: Slice[Byte]) -> Result[str, Utf8Error] {
   __utf8(bytes)
+}
+
+pub fn decode(bytes: List[Byte], at: Nat) -> Option[(u32, Nat)] {
+  if at >= bytes.size { return .none }
+  b0 = bytes[at]
+  if b0 < 128 {
+    return .some((b0, 1))
+  }
+  if b0 >= 194 and b0 <= 223 {
+    if bytes.size < 2 or at > bytes.size - 2 { return .none }
+    b1 = bytes[at + 1]
+    if b1 < 128 or b1 >= 192 { return .none }
+    p0: u32 = b0 - 192
+    p1: u32 = b1 - 128
+    return .some((bit_or(shift_left(p0, 6), p1), 2))
+  }
+  if b0 >= 224 and b0 <= 239 {
+    if bytes.size < 3 or at > bytes.size - 3 { return .none }
+    b1 = bytes[at + 1]
+    b2 = bytes[at + 2]
+    if b1 < 128 or b1 >= 192 { return .none }
+    if b2 < 128 or b2 >= 192 { return .none }
+    if b0 == 224 and b1 < 160 { return .none }
+    if b0 == 237 and b1 >= 160 { return .none }
+    p0: u32 = b0 - 224
+    p1: u32 = b1 - 128
+    p2: u32 = b2 - 128
+    code = bit_or(bit_or(shift_left(p0, 12), shift_left(p1, 6)), p2)
+    return .some((code, 3))
+  }
+  if b0 >= 240 and b0 <= 244 {
+    if bytes.size < 4 or at > bytes.size - 4 { return .none }
+    b1 = bytes[at + 1]
+    b2 = bytes[at + 2]
+    b3 = bytes[at + 3]
+    if b1 < 128 or b1 >= 192 { return .none }
+    if b2 < 128 or b2 >= 192 { return .none }
+    if b3 < 128 or b3 >= 192 { return .none }
+    if b0 == 240 and b1 < 144 { return .none }
+    if b0 == 244 and b1 >= 144 { return .none }
+    p0: u32 = b0 - 240
+    p1: u32 = b1 - 128
+    p2: u32 = b2 - 128
+    p3: u32 = b3 - 128
+    code = bit_or(bit_or(shift_left(p0, 18), shift_left(p1, 12)), bit_or(shift_left(p2, 6), p3))
+    return .some((code, 4))
+  }
+  .none
+}
+
+pub fn encode(code: u32) -> Option[str] <alloc> {
+  if (code >= 55296 and code <= 57343) or code > 1114111 { return .none }
+  mut made: List[Byte] = []
+  if code < 128 {
+    push(mut made, code)
+  } else if code < 2048 {
+    push(mut made, bit_or(192, shift_right(code, 6)))
+    push(mut made, bit_or(128, bit_and(code, 63)))
+  } else if code < 65536 {
+    push(mut made, bit_or(224, shift_right(code, 12)))
+    push(mut made, bit_or(128, bit_and(shift_right(code, 6), 63)))
+    push(mut made, bit_or(128, bit_and(code, 63)))
+  } else {
+    push(mut made, bit_or(240, shift_right(code, 18)))
+    push(mut made, bit_or(128, bit_and(shift_right(code, 12), 63)))
+    push(mut made, bit_or(128, bit_and(shift_right(code, 6), 63)))
+    push(mut made, bit_or(128, bit_and(code, 63)))
+  }
+  match utf8(freeze(take made)) {
+    .ok(s) { .some(s) }
+    .err(_) { .none }
+  }
 }
