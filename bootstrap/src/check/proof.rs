@@ -2845,18 +2845,25 @@ fn boundary_ways(facts: &Facts, bound: &Bound, known: &[usize]) -> Option<Vec<Fo
     Some(ways)
 }
 
-/// The places of the expressions that a block can end with: its last
-/// expression, or those the blocks of its last `if` or `match` end with.
-pub(super) fn tails(stmts: &[Stmt], out: &mut Vec<usize>) {
-    match stmts.last() {
-        Some(Stmt::Expr(Expr::Match(m))) if matches!(m.form, Form::If { .. } | Form::Match) => {
+/// The places of the expressions that `expr` can end with: `expr` itself, or
+/// those the blocks of an `if` or `match` end with.
+pub(super) fn expr_tails(expr: &Expr, out: &mut Vec<usize>) {
+    match expr {
+        Expr::Match(m) if matches!(m.form, Form::If { .. } | Form::Match) => {
             for arm in &m.arms {
                 tails(&arm.body, out);
             }
         }
-        Some(Stmt::Expr(Expr::Return { .. })) => {}
-        Some(Stmt::Expr(e)) => out.push(addr(e)),
-        _ => {}
+        Expr::Return { .. } => {}
+        e => out.push(addr(e)),
+    }
+}
+
+/// The places of the expressions that a block can end with: its last
+/// expression, or those the blocks of its last `if` or `match` end with.
+pub(super) fn tails(stmts: &[Stmt], out: &mut Vec<usize>) {
+    if let Some(Stmt::Expr(e)) = stmts.last() {
+        expr_tails(e, out);
     }
 }
 

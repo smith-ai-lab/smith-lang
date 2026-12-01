@@ -6627,6 +6627,9 @@ enum Callee {
     /// `alloc`, called with the body to run, which gives the body a fresh
     /// arena that is freed whole when it ends.
     Arena,
+    /// A call whose target is unsettled because a `hole(name)` left a type
+    /// unknown.
+    Unknown,
 }
 
 /// For each argument of a call, the place of its parameter, or none when an
@@ -6939,7 +6942,7 @@ impl<'a> Typed<'a> {
     ) -> Option<(Instance, Ty)> {
         let defs = self.defs;
         let gives = self.type_of(expr, env);
-        if matches!(gives, Ty::Int(_) | Ty::Float(_) | Ty::Flex(_)) {
+        if matches!(gives, Ty::Int(_) | Ty::Float(_) | Ty::Flex(_) | Ty::Unknown) {
             return None;
         }
         let (k, name) = match op {
@@ -6955,7 +6958,7 @@ impl<'a> Typed<'a> {
             self.type_of(sides.1, env),
             gives.clone(),
         ];
-        let (instance, all) = defs.chosen(k, fi, types, Vec::new());
+        let (instance, all) = defs.try_chosen(k, fi, types, Vec::new())?;
         Some((instance, defs.trait_sigs[k][fi].gives.subst(&all)))
     }
 
@@ -6970,14 +6973,14 @@ impl<'a> Typed<'a> {
         let container = self.type_of(of, env);
         if matches!(
             container,
-            Ty::List(_) | Ty::Slice(_) | Ty::Array(..) | Ty::Matrix(..) | Ty::Text
+            Ty::List(_) | Ty::Slice(_) | Ty::Array(..) | Ty::Matrix(..) | Ty::Text | Ty::Unknown
         ) {
             return None;
         }
         let k = defs.index;
         let fi = traits::trait_function(&defs.file.traits[k], "at")?;
         let types = vec![container, self.type_of(index, env), self.type_of(expr, env)];
-        let (instance, all) = defs.chosen(k, fi, types, Vec::new());
+        let (instance, all) = defs.try_chosen(k, fi, types, Vec::new())?;
         Some((instance, defs.trait_sigs[k][fi].gives.subst(&all)))
     }
 
@@ -7053,12 +7056,20 @@ impl<'a> Typed<'a> {
                 _ => {}
             }
         }
-        if let Some(inner) = call.through.as_deref()
-            && !matches!(inner, Expr::Field { .. })
-            && let Ty::Struct(e, held) = self.type_of(inner, env)
-            && defs.env_lambda(e).is_some()
-        {
-            return Callee::Env(e, held);
+        if let Some(inner) = call.through.as_deref() {
+            match inner {
+                Expr::Field { of, .. } if self.type_of(of, env).unknown() => {
+                    return Callee::Unknown;
+                }
+                Expr::Field { .. } => {}
+                _ => match self.type_of(inner, env) {
+                    Ty::Unknown => return Callee::Unknown,
+                    Ty::Struct(e, held) if defs.env_lambda(e).is_some() => {
+                        return Callee::Env(e, held);
+                    }
+                    _ => {}
+                },
+            }
         }
         if let Some(&f) = self.named_calls.get(&addr(call))
             && (call.qualifier.is_some() || call.through.is_some())
@@ -7117,9 +7128,10 @@ impl<'a> Typed<'a> {
                 if is_arena_call(defs, call) {
                     return Callee::Arena;
                 }
-                defs.trait_fns_at(call.name_pos, name)
-                    .next()
-                    .expect("checked")
+                let Some(found) = defs.trait_fns_at(call.name_pos, name).next() else {
+                    return Callee::Unknown;
+                };
+                found
             }
             Some((q, at)) => {
                 if let Some(e) = defs.enum_at(*at, q) {
@@ -7156,7 +7168,9 @@ impl<'a> Typed<'a> {
         }
         // The function's own type parameters follow the trait's.
         let own = types.split_off(defs.file.traits[k].generics.len());
-        let (instance, mut all) = defs.chosen(k, fi, types, own.clone());
+        let Some((instance, mut all)) = defs.try_chosen(k, fi, types, own.clone()) else {
+            return Callee::Unknown;
+        };
         all.extend(own);
         Callee::Run(instance, sig.gives.subst(&all))
     }
@@ -7188,6 +7202,7 @@ impl<'a> Typed<'a> {
             | Callee::Boundary
             | Callee::Handle(_)
             | Callee::Arena
+            | Callee::Unknown
             | Callee::Float
             | Callee::Narrow(_) => Vec::new(),
         }
@@ -7262,8 +7277,9 @@ impl<'a> Typed<'a> {
             }
             if let Expr::Loop(l) = e
                 && let Some(o) = &l.over
+                && let Some(callee) = self.each_of(o, &instance.args)
             {
-                out.push((l.pos, self.each_of(o, &instance.args)));
+                out.push((l.pos, callee));
             }
             if let Expr::Arith {
                 op,

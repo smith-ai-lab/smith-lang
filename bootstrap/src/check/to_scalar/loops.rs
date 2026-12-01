@@ -276,7 +276,7 @@ impl<'a> Lowering<'a> {
     fn each_loop_blocks(&mut self, out: &mut Out<'a>, l: &'a Loop, o: &'a Over, env: &[Ty]) {
         let typed = self.typed;
         let defs = typed.defs;
-        let instance = typed.each_of(o, env);
+        let instance = typed.each_of(o, env).expect("checked");
         let view = defs.view(instance.template);
         let params: Vec<(String, Ty)> = (view.params.iter())
             .map(|(n, t)| (n.clone(), t.subst(&instance.args)))

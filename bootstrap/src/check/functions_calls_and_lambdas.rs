@@ -536,10 +536,9 @@ impl<'a> Checker<'a> {
                     t if t.unknown() => Want::Any,
                     t => Want::Ty(t.clone()),
                 };
-                let returning_tail =
-                    body.lambdas == 0 && body.f.is_some_and(|f| !f.ensures.is_empty());
-                if returning_tail {
-                    body.tails.push(addr(value));
+                let tails_before = body.tails.len();
+                if body.lambdas == 0 && body.f.is_some_and(|f| !f.ensures.is_empty()) {
+                    proof::expr_tails(value, &mut body.tails);
                 }
                 let gives = self.expr(body, value, &want);
                 match (&needed, &body.returned) {
@@ -559,9 +558,7 @@ impl<'a> Checker<'a> {
                     (t, None) if t.unknown() => body.returned = Some(gives),
                     (t, _) => self.expect(body, value, &gives, t),
                 }
-                if returning_tail {
-                    body.tails.pop();
-                }
+                body.tails.truncate(tails_before);
             }
         }
     }

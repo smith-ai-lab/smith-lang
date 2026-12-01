@@ -1263,16 +1263,19 @@ impl<'a> Defs<'a> {
     }
 
     /// The copy that runs function `fi` of trait `k` for `types`, which hold
-    /// no type parameter, and the trait's types, `out` ones included.
-    pub(super) fn chosen(
+    /// no type parameter, and the trait's types, `out` ones included, or none
+    /// when a type is still unknown (as from a `hole(name)`).
+    pub(super) fn try_chosen(
         &self,
         k: usize,
         fi: usize,
         types: Vec<Ty>,
         own: Vec<Ty>,
-    ) -> (Instance, Vec<Ty>) {
-        let Found::Yes(all, by) = self.find(k, &types, &Scope::default(), &mut Vec::new()) else {
-            unreachable!("checked")
+    ) -> Option<(Instance, Vec<Ty>)> {
+        let (all, by) = match self.find(k, &types, &Scope::default(), &mut Vec::new()) {
+            Found::Yes(all, by) => (all, by),
+            Found::Unknown => return None,
+            Found::No | Found::Two(..) => unreachable!("checked"),
         };
         let instance = match by {
             By::Impl(i, mut args) => {
@@ -1288,7 +1291,19 @@ impl<'a> Defs<'a> {
             },
             By::Bound => unreachable!("a copy has no type parameter"),
         };
-        (instance, all)
+        Some((instance, all))
+    }
+
+    /// The copy that runs function `fi` of trait `k` for `types`, which hold
+    /// no type parameter, and the trait's types, `out` ones included.
+    pub(super) fn chosen(
+        &self,
+        k: usize,
+        fi: usize,
+        types: Vec<Ty>,
+        own: Vec<Ty>,
+    ) -> (Instance, Vec<Ty>) {
+        self.try_chosen(k, fi, types, own).expect("checked")
     }
 
     /// The copies a copy of a given implementation runs: for `Fmt`, the

@@ -35,6 +35,14 @@ pub const ONCE: &[Test] = &[
         "a_function_with_a_hole_is_not_warned_for_unneeded_effects",
         a_function_with_a_hole_is_not_warned_for_unneeded_effects,
     ),
+    (
+        "unsettled_holes_in_trait_dispatch_do_not_panic",
+        unsettled_holes_in_trait_dispatch_do_not_panic,
+    ),
+    (
+        "return_branches_with_ensures_report_goal_on_tail_holes",
+        return_branches_with_ensures_report_goal_on_tail_holes,
+    ),
 ];
 
 fn smith_cli(dir: &Path, args: &[&str]) -> Output {
@@ -424,6 +432,156 @@ fn main() {eff_text} {{
                     .any(|w| w.message.contains("and nothing in it needs")),
                 "without a hole, unused effects must still warn: {warnings:?}"
             );
+        },
+    );
+}
+
+fn unsettled_holes_in_trait_dispatch_do_not_panic() {
+    generate::check(
+        83,
+        8,
+        |g| {
+            let rhs = hole_name(g, "rhs");
+            let lhs = hole_name(g, "lhs");
+            let a = hole_name(g, "a");
+            let n = 1 + g.below(10);
+            (rhs, lhs, a, n)
+        },
+        |(rhs, lhs, a, n)| {
+            let cases = [
+                (
+                    rhs.as_str(),
+                    format!("fn main() {{\n  x: Byte = {n} + hole({rhs})\n  _ = x\n}}\n"),
+                ),
+                (
+                    lhs.as_str(),
+                    format!("fn main() {{\n  x: Byte = hole({lhs}) + {n}\n  _ = x\n}}\n"),
+                ),
+                (
+                    a.as_str(),
+                    format!("fn main() {{\n  x = hole({a})\n  y = x + {n}\n  _ = y\n}}\n"),
+                ),
+                (
+                    a.as_str(),
+                    format!("fn main() <alloc> {{\n  x = hole({a})\n  _ = \"{{x}}\"\n}}\n"),
+                ),
+                (
+                    a.as_str(),
+                    format!("fn main() {{\n  x = hole({a})\n  _ = x[0]\n}}\n"),
+                ),
+                (
+                    a.as_str(),
+                    format!("fn main() {{\n  x = hole({a})\n  _ = x == {n}\n}}\n"),
+                ),
+                (
+                    a.as_str(),
+                    format!("fn main() {{\n  x = hole({a})\n  loop _ in x {{}}\n}}\n"),
+                ),
+            ];
+            for (name, src) in cases {
+                let reports =
+                    check(src.as_bytes()).unwrap_or_else(|e| panic!("unexpected error for {src}: {e:?}"));
+                assert_eq!(reports.len(), 1, "{reports:?}");
+                assert!(reports[0].message.contains(name), "{reports:?}");
+                let err = compile(src.as_bytes(), any()).expect_err("compile refuses unsettled hole");
+                assert!(
+                    err.iter().any(|e| e.message.contains(name)),
+                    "build refusal must name {name}: {err:?}"
+                );
+            }
+        },
+    );
+}
+
+fn return_branches_with_ensures_report_goal_on_tail_holes() {
+    generate::check(
+        97,
+        8,
+        |g| {
+            let bound = 1 + g.below(50);
+            let a = hole_name(g, "a");
+            let b = hole_name(g, "b");
+            (bound, a, b)
+        },
+        |(bound, a, b)| {
+            let goal = format!("`r > {bound}`");
+
+            // `return if ... { hole(a) } else { hole(b) }`
+            let if_src = format!(
+                "\
+fn pick(x: Nat) -> r: Nat
+  ensures r > {bound}
+{{
+  return if x > {bound} {{
+    hole({a})
+  }} else {{
+    hole({b})
+  }}
+}}
+
+fn main() {{
+  _ = pick(0)
+}}
+"
+            );
+            let reports = check(if_src.as_bytes()).expect("return if with holes checks cleanly");
+            assert_eq!(reports.len(), 2, "{reports:?}");
+            assert!(reports[0].message.contains(a), "{reports:?}");
+            assert_eq!(reports[0].goal.as_deref(), Some(goal.as_str()), "{reports:?}");
+            assert!(reports[1].message.contains(b), "{reports:?}");
+            assert_eq!(reports[1].goal.as_deref(), Some(goal.as_str()), "{reports:?}");
+
+            // Mixed branch: real value in one branch, hole in the other.
+            let mixed_src = format!(
+                "\
+fn pick(x: Nat) -> r: Nat
+  ensures r > {bound}
+{{
+  return if x > {bound} {{
+    x
+  }} else {{
+    hole({b})
+  }}
+}}
+
+fn main() {{
+  _ = pick(0)
+}}
+"
+            );
+            let reports = check(mixed_src.as_bytes()).expect("return if with one hole checks cleanly");
+            assert_eq!(reports.len(), 1, "{reports:?}");
+            assert!(reports[0].message.contains(b), "{reports:?}");
+            assert_eq!(reports[0].goal.as_deref(), Some(goal.as_str()), "{reports:?}");
+
+            // `return match ... { .left { hole(a) } .right { hole(b) } }`
+            let match_src = format!(
+                "\
+enum Choice {{
+  left
+  right
+}}
+
+fn choose(c: Choice) -> r: Nat
+  ensures r > {bound}
+{{
+  return match c {{
+    .left {{ hole({a}) }}
+    .right {{ hole({b}) }}
+  }}
+}}
+
+fn main() {{
+  _ = choose(Choice.left)
+}}
+"
+            );
+            let reports = check(match_src.as_bytes()).expect("return match with holes checks cleanly");
+            assert_eq!(reports.len(), 2, "{reports:?}");
+            assert!(reports[0].message.contains(a), "{reports:?}");
+            assert_eq!(reports[0].goal.as_deref(), Some(goal.as_str()), "{reports:?}");
+            assert!(reports[1].message.contains(b), "{reports:?}");
+            assert_eq!(reports[1].goal.as_deref(), Some(goal.as_str()), "{reports:?}");
         },
     );
 }
