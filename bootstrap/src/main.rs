@@ -590,10 +590,6 @@ fn test_in(
     if timings {
         eprintln!("{}", stages.report());
     }
-    let executable = folder.join(target.executable_name("tests"));
-    std::fs::create_dir_all(folder)
-        .and_then(|()| write_executable(&executable, &built.executable, true))
-        .map_err(|e| format!("{}: {e}", executable.display()))?;
     let named: BTreeMap<usize, (String, bool)> = (files.iter())
         .flat_map(|f| {
             f.chosen.iter().map(|(k, n)| {
@@ -606,7 +602,22 @@ fn test_in(
             })
         })
         .collect();
-    run_tests(&executable, &named, &mut ran)?;
+    let mut unproved = BTreeMap::new();
+    for (k, entry) in named {
+        if built.proved.contains(&k) {
+            println!("passed {} (proved)", entry.0);
+            ran.passed += 1;
+        } else {
+            unproved.insert(k, entry);
+        }
+    }
+    if !unproved.is_empty() {
+        let executable = folder.join(target.executable_name("tests"));
+        std::fs::create_dir_all(folder)
+            .and_then(|()| write_executable(&executable, &built.executable, true))
+            .map_err(|e| format!("{}: {e}", executable.display()))?;
+        run_tests(&executable, &unproved, &mut ran)?;
+    }
     Ok(ran)
 }
 

@@ -242,6 +242,9 @@ pub struct Built {
     /// a map was asked for. The text of the map is made by `map_text`, where it
     /// is written.
     pub map: Option<(Vec<target::Part>, Vec<String>)>,
+    /// The numbers of the properties (`smith_test_<k>`) that the checker
+    /// proved for every input and did not lower into the test executable.
+    pub proved: std::collections::BTreeSet<usize>,
 }
 
 impl Built {
@@ -282,8 +285,10 @@ pub fn compile_tests_timed(
     target: Target,
     timings: &mut Timings,
 ) -> Result<Built, Vec<diag::Error>> {
-    let program = checked_in(source, &project.library_tested(), timings)?.program;
-    emit(program, target, false, timings)
+    let checked = checked_in(source, &project.library_tested(), timings)?;
+    let mut built = emit(checked.program, target, false, timings)?;
+    built.proved = checked.proved;
+    Ok(built)
 }
 
 /// The program a source file describes, in the scalar form, when the modules
@@ -348,6 +353,7 @@ fn emit(
             executable,
             beside,
             map,
+            proved: std::collections::BTreeSet::new(),
         }
     }))
 }
