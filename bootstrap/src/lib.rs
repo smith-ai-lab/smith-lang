@@ -291,6 +291,17 @@ pub fn compile_tests_timed(
     Ok(built)
 }
 
+/// Lowers a `smith test` program and returns both its scalar form and the set
+/// of proved property numbers (`smith_test_<k>`) that were skipped from
+/// lowering.
+pub fn lower_tests(
+    source: &[u8],
+    project: &Project,
+) -> Result<(scalar::Program, std::collections::BTreeSet<usize>), Vec<diag::Error>> {
+    let checked = checked_in(source, &project.library_tested(), &mut Timings::new())?;
+    Ok((checked.program, checked.proved))
+}
+
 /// The program a source file describes, in the scalar form, when the modules
 /// the file imports are those given, each by its name and its source.
 pub fn lower_project(

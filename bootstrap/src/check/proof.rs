@@ -4534,13 +4534,85 @@ fn contains_exit(e: &Expr) -> bool {
     }
 }
 
+/// Whether `stmts` contains any `mut` binding, assignment, or `mut` call
+/// argument anywhere in its AST. Refusing properties with mutation ensures
+/// field and variable facts in `prove_property` can never become stale.
+fn contains_mutation(stmts: &[Stmt]) -> bool {
+    fn pat_mut(p: &Pattern) -> bool {
+        match p {
+            Pattern::Bind { var, .. } => var.is_some(),
+            Pattern::Case { inner, .. } => inner.as_deref().is_some_and(pat_mut),
+            Pattern::Tuple { items, .. } | Pattern::List { items, .. } => items.iter().any(pat_mut),
+            Pattern::Number { .. } | Pattern::Text { .. } => false,
+        }
+    }
+    fn loop_mut(l: &Loop) -> bool {
+        l.range
+            .as_ref()
+            .is_some_and(|r| expr_mut(&r.from) || expr_mut(&r.to))
+            || l.over.as_ref().is_some_and(|o| expr_mut(&o.value))
+            || l.decreases.as_ref().is_some_and(expr_mut)
+            || l.invariants.iter().any(expr_mut)
+            || contains_mutation(&l.body)
+    }
+    fn expr_mut(e: &Expr) -> bool {
+        match e {
+            Expr::Unbuilt { .. }
+            | Expr::Hole { .. }
+            | Expr::Text { .. }
+            | Expr::Number { .. }
+            | Expr::Float { .. }
+            | Expr::Name { .. }
+            | Expr::Break { .. } => false,
+            Expr::Interp { parts, .. } => parts.iter().any(|p| match p {
+                crate::parser::Part::Expr(e) => expr_mut(e),
+                crate::parser::Part::Text(_) => false,
+            }),
+            Expr::Call(c) => {
+                c.through.as_deref().is_some_and(expr_mut)
+                    || c.type_args.iter().any(expr_mut)
+                    || c.args
+                        .iter()
+                        .any(|a| a.mutable.is_some() || expr_mut(&a.value))
+            }
+            Expr::Field { of, .. } => expr_mut(of),
+            Expr::Case { payload, .. } => payload.as_deref().is_some_and(expr_mut),
+            Expr::Match(m) => {
+                expr_mut(&m.of)
+                    || m.arms
+                        .iter()
+                        .any(|a| pat_mut(&a.pattern) || contains_mutation(&a.body))
+            }
+            Expr::Arith { left, right, .. } => expr_mut(left) || expr_mut(right),
+            Expr::Tuple { items, .. } | Expr::List { items, .. } => items.iter().any(expr_mut),
+            Expr::Lambda(l) => l.mutable.iter().any(|m| *m) || contains_mutation(&l.body),
+            Expr::Index { of, index, .. } => expr_mut(of) || expr_mut(index),
+            Expr::Slice { of, from, to, .. } => {
+                expr_mut(of)
+                    || from.as_deref().is_some_and(expr_mut)
+                    || to.as_deref().is_some_and(expr_mut)
+            }
+            Expr::Loop(l) => loop_mut(l),
+            Expr::For(f) => loop_mut(&f.round),
+            Expr::Return { value, .. } => value.as_deref().is_some_and(expr_mut),
+        }
+    }
+    stmts.iter().any(|s| match s {
+        Stmt::Define { var, value, .. } => *var || expr_mut(value),
+        Stmt::Destructure { pattern, value, .. } => pat_mut(pattern) || expr_mut(value),
+        Stmt::Assign { .. } => true,
+        Stmt::Expr(e) => expr_mut(e),
+    })
+}
+
 impl<'a> Checker<'a> {
     /// Tries to prove that a typed-parameter property `f` returns `.ok(())`
     /// for every value of its parameter types.
     ///
-    /// Only effect-free properties (no `diverge`, `alloc`, `console`, `fs`,
-    /// etc.) are proved, and `f` must already have passed type, ownership,
-    /// effect, termination, and arithmetic checking without errors.
+    /// Only effect-free, mutation-free properties (no `diverge`, `alloc`,
+    /// `console`, `fs`, `mut`, etc.) are proved, and `f` must already have
+    /// passed type, ownership, effect, termination, and arithmetic checking
+    /// without errors.
     pub(super) fn prove_property(&mut self, f: usize) -> bool {
         let defs = self.defs;
         let (def, sig) = (&defs.file.functions[f], &defs.signatures[f]);
@@ -4548,6 +4620,8 @@ impl<'a> Checker<'a> {
             || !sig.effects.is_empty()
             || !def.generics.is_empty()
             || def.params.is_empty()
+            || def.params.iter().any(|p| p.mutable)
+            || contains_mutation(&def.body)
         {
             return false;
         }
