@@ -2883,7 +2883,11 @@ pub(super) fn written_contract(s: &dyn Fn(&str) -> Option<String>, e: &Expr) -> 
     match e {
         Expr::Match(m) => match m.form {
             Form::Not => match &m.of {
-                Expr::Call(c) if c.callee == "eq" && c.args.len() == 2 => {
+                Expr::Call(c)
+                    if c.qualifier.as_ref().is_some_and(|(q, _)| q == "Eq")
+                        && c.callee == "eq"
+                        && c.args.len() == 2 =>
+                {
                     format!("{} != {}", side(&c.args[0].value), side(&c.args[1].value))
                 }
                 inner => format!("not {}", group(inner)),
@@ -2917,7 +2921,11 @@ pub(super) fn written_contract(s: &dyn Fn(&str) -> Option<String>, e: &Expr) -> 
             }
             Form::If { .. } | Form::Try => written_with(s, e),
         },
-        Expr::Call(c) if c.callee == "eq" && c.args.len() == 2 => {
+        Expr::Call(c)
+            if c.qualifier.as_ref().is_some_and(|(q, _)| q == "Eq")
+                && c.callee == "eq"
+                && c.args.len() == 2 =>
+        {
             format!("{} == {}", side(&c.args[0].value), side(&c.args[1].value))
         }
         _ => written_with(s, e),

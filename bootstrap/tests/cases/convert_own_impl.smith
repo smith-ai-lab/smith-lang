@@ -13,6 +13,6 @@ impl Convert[Feet, Meters] {
 }
 
 fn main() <console, alloc> {
-  m: Meters = convert(Feet(value: 10))
+  m: Meters = Convert.convert(Feet(value: 10))
   print("{m.value}")
 }

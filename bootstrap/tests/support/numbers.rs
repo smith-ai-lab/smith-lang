@@ -493,7 +493,7 @@ fn line(g: &mut Gen, vars: &[Var], at: usize) -> Line {
         }
         1 => {
             line.text("repr ");
-            line.braced(&format!("repr({})", first.name), &first.value.to_string());
+            line.braced(&format!("Repr.repr({})", first.name), &first.value.to_string());
         }
         2 => {
             let op = *g.pick(&["==", "!=", "<", "<=", ">", ">="]);

@@ -100,12 +100,9 @@ const PRELUDE_LISTED: &[&str] = &[
     "Option",
     "Result",
     "Try",
-    "then",
     "Order",
     "Eq",
     "Ord",
-    "eq",
-    "compare",
     "Add",
     "Sub",
     "Mul",
@@ -113,27 +110,13 @@ const PRELUDE_LISTED: &[&str] = &[
     "Rem",
     "Pow",
     "Neg",
-    "add",
-    "sub",
-    "mul",
-    "div",
-    "rem",
-    "pow",
-    "neg",
     "Index",
-    "valid",
-    "at",
     "Iterate",
-    "each",
     "Flow",
     "Exit",
-    "exit",
     "Fmt",
     "Repr",
-    "fmt",
-    "repr",
     "Convert",
-    "convert",
     "Hash",
     "Copy",
     "Discard",
@@ -1269,6 +1252,21 @@ impl<'a> Defs<'a> {
         let mut found = self.trait_fns_at(pos, name);
         let first = found.next()?;
         found.next().is_none().then_some(first)
+    }
+
+    /// The prelude traits (excluding the compiler's internal numeric traits)
+    /// that declare a function named `name`.
+    fn prelude_trait_fns(&self, name: &str) -> Vec<(usize, usize)> {
+        self.trait_fns
+            .get(name)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&(k, _)| {
+                let t = &self.file.traits[k];
+                of_prelude(t.pos) && !matches!(t.name.as_str(), "Wrapping" | "Bits" | "Float")
+            })
+            .collect()
     }
 
     /// The number a bound of the range type `t` stands for where only the
@@ -3583,15 +3581,34 @@ struct Names<'a> {
 }
 
 /// Whether the module that wrote `name` at `pos` can call the function of
-/// trait `k` without writing the trait before it: a trait of the prelude, a
-/// trait the module defines, or a function the module lists from the trait's
-/// module.
+/// trait `k` without writing the trait before it: a trait the module defines,
+/// a function the module lists from the trait's module, or a numeric function
+/// of `std.int`, `std.bits`, or `std.float` that the compiler holds in a
+/// prelude trait.
 fn trait_fn_visible(file: &File, resolution: &Resolution, pos: Pos, name: &str, k: usize) -> bool {
     let t = &file.traits[k];
-    if of_prelude(t.pos) {
-        return true;
-    }
     let here = module_of(pos);
+    if of_prelude(t.pos) {
+        let module = match t.name.as_str() {
+            "Wrapping" => "std.int",
+            "Bits" => "std.bits",
+            "Float" => "std.float",
+            _ => return false,
+        };
+        return resolution
+            .modules
+            .get(&here)
+            .is_some_and(|m| m.name == module)
+            || resolution
+                .import_of(here, name)
+                .is_some_and(|(home, orig)| {
+                    orig == name
+                        && resolution
+                            .modules
+                            .get(&home)
+                            .is_some_and(|m| m.name == module)
+                });
+    }
     let at = module_of(t.pos);
     if at == here {
         return true;

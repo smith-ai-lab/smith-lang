@@ -1,7 +1,7 @@
 use std.bits (u64)
 use std.console (console, print)
 
-fn far(n: Byte) -> u64 { convert(convert(n)) }
+fn far(n: Byte) -> u64 { Convert.convert(Convert.convert(n)) }
 
 fn main() <console, alloc> {
   print("{far(7)}")

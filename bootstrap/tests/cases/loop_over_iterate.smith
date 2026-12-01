@@ -69,7 +69,7 @@ fn main() <console, alloc> {
   print("{find(Countdown(from: 4), 2)} {find(Countdown(from: 4), 9)}")
   loop b in "hi" { print("{b}") }
   print("{count_bytes("héllo")}")
-  r = each(Countdown(from: 3)) fn(v) {
+  r = Iterate.each(Countdown(from: 3)) fn(v) {
     print("{v}")
     if v == 2 { .stop } else { .go }
   }

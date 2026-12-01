@@ -12,10 +12,10 @@ enum Shape {
 }
 
 fn main() <console, alloc> {
-  r: Shape = convert(Rect(w: 1))
+  r: Shape = Convert.convert(Rect(w: 1))
   print("{r}")
   n: Byte = 4
   wide: u32 = n
-  c: Shape = convert(wide)
+  c: Shape = Convert.convert(wide)
   print("{c}")
 }

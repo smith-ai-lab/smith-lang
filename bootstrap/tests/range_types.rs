@@ -867,10 +867,10 @@ fn a_range_has_every_trait_a_whole_number_has_in_every_place_and_what_the_number
     // Each trait: a bounded function that asks for it, and what it prints of `p`.
     const TRAITS: [(&str, &str); 9] = [
         ("fn ask[T: Fmt](p: T) -> str <alloc> { \"{p}\" }", "print(ask(p))\n  print(\"{p}\")"),
-        ("fn ask[T: Repr](p: T) -> str <alloc> { repr(p) }", "print(ask(p))\n  print(repr(p))"),
+        ("fn ask[T: Repr](p: T) -> str <alloc> { Repr.repr(p) }", "print(ask(p))\n  print(Repr.repr(p))"),
         ("fn ask[T: Eq](p: T) -> bool { p == p }", "print(\"{ask(p)}\")\n  print(\"{p == p}\")"),
         ("fn ask[T: Ord](p: T) -> bool { p < p }", "print(\"{ask(p)}\")\n  print(\"{p <= p}\")"),
-        ("fn ask[T: Hash](p: T) -> u64 { hash(p) }", "print(\"{ask(p)}\")\n  print(\"{hash(p)}\")"),
+        ("fn ask[T: Hash](p: T) -> u64 { Hash.hash(p) }", "print(\"{ask(p)}\")\n  print(\"{Hash.hash(p)}\")"),
         ("fn ask[T: Copy](p: T) -> (T, T) { (p, p) }", "match ask(p) {\n    (a, b) { print(\"{a == b}\") }\n  }"),
         ("fn ask[T: Discard](p: T) -> bool { true }", "print(\"{ask(p)}\")"),
         (

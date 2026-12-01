@@ -26,19 +26,19 @@ struct Ring {
 }
 
 fn main() <console, alloc> {
-  print("{hash("ada")}")
-  print("{hash("")}")
-  print("{hash(-1)}")
-  print("{hash(true)}")
-  print("{hash(false)}")
-  print("{hash(())}")
-  print("{hash(Cat(name: "tom", age: 3))}")
-  print("{hash((1, "x"))}")
-  print("{hash(Pet.cat(Cat(name: "tom", age: 3)))}")
-  print("{hash(Pet.fish(-9))}")
-  print("{hash(Pet.none)}")
+  print("{Hash.hash("ada")}")
+  print("{Hash.hash("")}")
+  print("{Hash.hash(-1)}")
+  print("{Hash.hash(true)}")
+  print("{Hash.hash(false)}")
+  print("{Hash.hash(())}")
+  print("{Hash.hash(Cat(name: "tom", age: 3))}")
+  print("{Hash.hash((1, "x"))}")
+  print("{Hash.hash(Pet.cat(Cat(name: "tom", age: 3)))}")
+  print("{Hash.hash(Pet.fish(-9))}")
+  print("{Hash.hash(Pet.none)}")
   words: List[str] = ["a", "b"]
-  print("{hash(words)}")
-  print("{hash(Key(secret: "x"))}")
-  print("{hash(Ring(key: Key(secret: "x"), size: 2))}")
+  print("{Hash.hash(words)}")
+  print("{Hash.hash(Key(secret: "x"))}")
+  print("{Hash.hash(Ring(key: Key(secret: "x"), size: 2))}")
 }

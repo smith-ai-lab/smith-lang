@@ -1,9 +1,9 @@
 use std.bits (i8, u32)
 use std.console (console, print)
 
-fn widen(small: Byte) -> u32 { convert(small) }
+fn widen(small: Byte) -> u32 { Convert.convert(small) }
 
-fn sign(small: i8) -> Int { convert(small) }
+fn sign(small: i8) -> Int { Convert.convert(small) }
 
 fn main() <console, alloc> {
   print("{widen(200)}")

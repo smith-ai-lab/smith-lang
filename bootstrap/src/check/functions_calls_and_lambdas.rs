@@ -1502,10 +1502,27 @@ impl<'a> Checker<'a> {
                     body.names.iter().rfind(|(n, _)| n == name),
                     Some((_, Ty::Unknown))
                 ) {
-                    self.errors.push(Error::new(
-                        call.pos,
-                        format!("there is no function named `{name}`"),
-                    ));
+                    let prelude_of = defs.prelude_trait_fns(name);
+                    if !prelude_of.is_empty() {
+                        let traits: Vec<&str> = prelude_of
+                            .iter()
+                            .map(|(k, _)| written_name(&defs.file.traits[*k].name))
+                            .collect();
+                        let fixes: Vec<String> =
+                            traits.iter().map(|t| format!("`{t}.{name}`")).collect();
+                        self.errors.push(
+                            Error::new(
+                                call.pos,
+                                format!("`{name}` is a function of {}", names(&traits)),
+                            )
+                            .with_fix(format!("write {}", fixes.join(" or "))),
+                        );
+                    } else {
+                        self.errors.push(Error::new(
+                            call.pos,
+                            format!("there is no function named `{name}`"),
+                        ));
+                    }
                 }
                 self.unknown_call(body, call)
             }

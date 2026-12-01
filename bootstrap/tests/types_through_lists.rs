@@ -158,12 +158,12 @@ fn case(g: &mut Gen) -> Case {
         "use std.bits (u8)\nuse std.console (console, print)\n\n{}\n\
          fn main() <console, alloc> {{\n  \
          a: Node = {built_a}\n  b: Node = {built_b}\n  \
-         print(\"{{a == b}}\")\n  print(\"{{a}}\")\n  print(\"{{repr(a)}}\")\n",
+         print(\"{{a == b}}\")\n  print(\"{{a}}\")\n  print(\"{{Repr.repr(a)}}\")\n",
         shape.declarations(),
     );
     let mut stdout = format!("{same}\n{shown_a}\n{shown_a}\n");
     if same {
-        source += "  print(\"{hash(a) == hash(b)}\")\n";
+        source += "  print(\"{Hash.hash(a) == Hash.hash(b)}\")\n";
         stdout += "true\n";
     }
     source += "}\n";
@@ -218,7 +218,7 @@ fn hash_programs(t: &Tree) -> (String, String) {
     let levels = depth(t);
     let header = "use std.bits (u8)\nuse std.console (console, print)\n\n";
     let main = |a: String| {
-        format!("fn main() <console, alloc> {{\n  a = {a}\n  print(\"{{hash(a)}}\")\n}}\n")
+        format!("fn main() <console, alloc> {{\n  a = {a}\n  print(\"{{Hash.hash(a)}}\")\n}}\n")
     };
     let recursive = format!(
         "{header}struct Node {{\n  value: u8\n  kids: List[Node]\n}}\n\n{}",
@@ -256,8 +256,8 @@ fn deep(depth: usize) -> Case {
          fn main() <console, alloc> {{\n  \
          a = chain({depth})\n  b = chain({depth})\n  c = chain({})\n  \
          print(\"{{a == b}} {{a == c}}\")\n  \
-         print(\"{{hash(a) == hash(b)}} {{hash(a) == hash(c)}}\")\n  \
-         print(\"{{repr(a).size == {}}}\")\n}}\n",
+         print(\"{{Hash.hash(a) == Hash.hash(b)}} {{Hash.hash(a) == Hash.hash(c)}}\")\n  \
+         print(\"{{Repr.repr(a).size == {}}}\")\n}}\n",
         Shape::Direct.declarations(),
         depth - 1,
         // `Node(value: 2, kids: [` and `])` around the level under it.
@@ -305,8 +305,8 @@ fn a_type_that_holds_itself_through_a_list_has_a_trait_exactly_when_every_other_
     const ASKED: [(&str, &str); 4] = [
         ("Eq", "a == a"),
         ("Fmt", "a"),
-        ("Repr", "repr(a)"),
-        ("Hash", "hash(a)"),
+        ("Repr", "Repr.repr(a)"),
+        ("Hash", "Hash.hash(a)"),
     ];
     for shape in SHAPES {
         for (name, ask) in ASKED {

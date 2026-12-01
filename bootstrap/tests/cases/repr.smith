@@ -12,7 +12,7 @@ enum Pet {
 fn main() <console, alloc> {
   tom = Cat(name: "tom")
   print("{tom.name}")
-  print("{repr(tom.name)}")
+  print("{Repr.repr(tom.name)}")
   print("{tom}")
   print("{Pet.cat(Cat(name: "say \"hi\"\n"))}")
   print("{("a", Pet.none)}")

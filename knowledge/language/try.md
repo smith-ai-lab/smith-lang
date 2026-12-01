@@ -118,7 +118,7 @@ This is refused: "this gives a `Result[str, str]`, which nothing uses, so a fail
 `x = try e` splits `e` into a `Flow`, and goes on with the value in `.go`, or returns from the function with the value in `.stop`:
 
 ```
-x = match split(e) {
+x = match Try.split(e) {
   .go(v) { v }
   .stop(r) { return r }
 }
@@ -130,11 +130,11 @@ So `try` is written anywhere an expression is, and the rest of the function is n
 use std.bits (i32)
 
 fn parse_pair(a: str, b: str) -> Result[(i32, i32), ParseError] {
-  x = match split(parse_int(a)) {
+  x = match Try.split(parse_int(a)) {
     .go(v) { v }
     .stop(r) { return r }
   }
-  y = match split(parse_int(b)) {
+  y = match Try.split(parse_int(b)) {
     .go(v) { v }
     .stop(r) { return r }
   }
@@ -259,7 +259,7 @@ impl[T, U, E, F] Try[Result[T, E], Result[U, F], T]
   fn split(c: take Result[T, E]) -> Flow[T, Result[U, F]] {
     match c {
       .ok(x) { .go(x) }
-      .err(e) { .stop(.err(convert(take e))) }
+      .err(e) { .stop(.err(Convert.convert(take e))) }
     }
   }
 }
@@ -276,7 +276,7 @@ Only `try` converts. A function's own result is written out, as `.ok(p)` is.
 | `x = try e` | The value inside `e`, or return the failure |
 | `try e` | The same, for a step with no value to keep |
 | `.ok((try a, try b))` | `try` inside an expression, left to right |
-| `x = try e` | `match split(e)`, going on with `.go(v)` and doing `return r` for `.stop(r)` |
+| `x = try e` | `match Try.split(e)`, going on with `.go(v)` and doing `return r` for `.stop(r)` |
 | `impl Try[C, R, T]` | How a type joins, with its own `split` |
 | `Result[T, E]` into `Result[U, F]` | Allowed when `Convert[E, F]` exists |
 

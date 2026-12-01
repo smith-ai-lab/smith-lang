@@ -7,6 +7,6 @@ enum Pair {
 
 fn main() <console, alloc> {
   n: Byte = 4
-  p: Pair = convert(n)
+  p: Pair = Convert.convert(n)
   print("{p}")
 }

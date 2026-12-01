@@ -106,7 +106,7 @@ fn spread(values: &[(&str, &str)], count: u64, stride: u64, offset: u64) -> Vec<
     source.push_str("\nfn main() <console, alloc> {\n");
     for (ty, make) in values {
         source.push_str(&format!(
-            "  loop i in 0..{count} {{\n    n: u64 = i\n    k: u64 = wrapping_add(wrapping_mul(n, {stride}), {offset})\n    x: {ty} = {make}\n    print(\"{{hash(x)}}\")\n  }}\n"
+            "  loop i in 0..{count} {{\n    n: u64 = i\n    k: u64 = wrapping_add(wrapping_mul(n, {stride}), {offset})\n    x: {ty} = {make}\n    print(\"{{Hash.hash(x)}}\")\n  }}\n"
         ));
     }
     source.push_str("}\n");
@@ -164,7 +164,7 @@ fn values_that_are_equal_have_the_same_hash() {
         source.push_str("\nfn main() <console, alloc> {\n");
         for (ty, make) in VALUES {
             source.push_str(&format!(
-                "  loop i in 0..20 {{\n    n: u64 = i\n    k: u64 = wrapping_add(wrapping_mul(n, {stride}), {offset})\n    x: {ty} = {make}\n    y: {ty} = {make}\n    if hash(x) != hash(y) {{ print(\"{ty}\") }}\n    print(\"same\")\n  }}\n"
+                "  loop i in 0..20 {{\n    n: u64 = i\n    k: u64 = wrapping_add(wrapping_mul(n, {stride}), {offset})\n    x: {ty} = {make}\n    y: {ty} = {make}\n    if Hash.hash(x) != Hash.hash(y) {{ print(\"{ty}\") }}\n    print(\"same\")\n  }}\n"
             ));
         }
         source.push_str("}\n");
@@ -185,7 +185,7 @@ fn errors(source: &str) -> Vec<String> {
 
 fn a_type_has_no_hash_when_without_takes_it_or_a_part_lacks_it() {
     let key = "use std.console (console, print)\n\nstruct Key {\n  secret: str\n}\n\nwithout Hash for Key\n\nstruct Door {\n  key: Key\n}\n";
-    let main = |x: &str| format!("{key}\nfn main() <console, alloc> {{\n  print(\"{{hash({x})}}\")\n}}\n");
+    let main = |x: &str| format!("{key}\nfn main() <console, alloc> {{\n  print(\"{{Hash.hash({x})}}\")\n}}\n");
     let key_alone = errors(&main("Key(secret: \"a\")"));
     assert_eq!(key_alone.len(), 1, "{key_alone:?}");
     assert!(key_alone[0].contains("Hash") && key_alone[0].contains("Key"), "{key_alone:?}");
@@ -193,7 +193,7 @@ fn a_type_has_no_hash_when_without_takes_it_or_a_part_lacks_it() {
     assert_eq!(door.len(), 1, "{door:?}");
     assert!(door[0].contains("Hash") && door[0].contains("Door") && door[0].contains("Key"), "{door:?}");
     let in_list = errors(&format!(
-        "{key}\nfn main() <console, alloc> {{\n  xs: List[Key] = []\n  print(\"{{hash(xs)}}\")\n}}\n"
+        "{key}\nfn main() <console, alloc> {{\n  xs: List[Key] = []\n  print(\"{{Hash.hash(xs)}}\")\n}}\n"
     ));
     assert_eq!(in_list.len(), 1, "{in_list:?}");
     assert!(in_list[0].contains("Hash") && in_list[0].contains("Key"), "{in_list:?}");
@@ -207,7 +207,7 @@ fn a_type_has_no_hash_when_without_takes_it_or_a_part_lacks_it() {
 fn an_impl_of_hash_replaces_the_one_a_type_was_given() {
     generate::check(263, 8, |g| g.below(1000) as u64, |&n| {
         let source = format!(
-            "use std.bits (u64)\nuse std.console (console, print)\n\nstruct Cat {{\n  name: str\n}}\n\nstruct Home {{\n  cat: Cat\n}}\n\nimpl Hash[Cat] {{\n  fn hash(value: Cat) -> u64 {{ {n} }}\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{hash(Cat(name: \"tom\"))}}\")\n  print(\"{{hash(Home(cat: Cat(name: \"tim\")))}}\")\n}}\n"
+            "use std.bits (u64)\nuse std.console (console, print)\n\nstruct Cat {{\n  name: str\n}}\n\nstruct Home {{\n  cat: Cat\n}}\n\nimpl Hash[Cat] {{\n  fn hash(value: Cat) -> u64 {{ {n} }}\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{Hash.hash(Cat(name: \"tom\"))}}\")\n  print(\"{{Hash.hash(Home(cat: Cat(name: \"tim\")))}}\")\n}}\n"
         );
         let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} in\n{source}"));
         let out = String::from_utf8(scalar::run(&program).stdout).unwrap();

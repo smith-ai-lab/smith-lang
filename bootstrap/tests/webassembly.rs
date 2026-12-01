@@ -1041,7 +1041,7 @@ fn a_module_of_an_array_of_literals_given_to_a_function_of_the_type_of_its_eleme
     }
     for source in [
         "use std.console (console, print)\n\nfn main() <console, alloc> {\n  xs = [1, 2, 3]\n  print(\"{xs}\")\n}\n",
-        "use std.console (console, print)\n\nfn main() <console, alloc> {\n  xs = [1, 2, 3]\n  print(repr(xs[0]))\n  print(repr(xs[0]))\n}\n",
+        "use std.console (console, print)\n\nfn main() <console, alloc> {\n  xs = [1, 2, 3]\n  print(Repr.repr(xs[0]))\n  print(Repr.repr(xs[0]))\n}\n",
     ] {
         let program = after_the_pass(source.as_bytes());
         assert!(!scalar::run(&program).stdout.is_empty(), "{source}");
@@ -1084,10 +1084,10 @@ fn whole_numbers_of_every_width(g: &mut Gen) -> Widths {
     }
     for i in 0..arrays.len() {
         let at = g.below(3);
-        body += &format!("  print(repr(keep(a{i}[{at}])))\n");
+        body += &format!("  print(Repr.repr(keep(a{i}[{at}])))\n");
         let j = g.below(arrays.len());
         let other = g.below(3);
-        body += &format!("  print(repr(second(a{i}[{at}], a{j}[{other}])))\n");
+        body += &format!("  print(Repr.repr(second(a{i}[{at}], a{j}[{other}])))\n");
     }
     Widths {
         source: format!(

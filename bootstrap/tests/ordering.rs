@@ -409,7 +409,7 @@ fn an_ord_a_program_writes_replaces_the_one_a_type_was_given() {
         |g: &mut Gen| (*g.pick(&[-1i64, 0, 1, 2]), *g.pick(&[-1i64, 0, 1, 2])),
         |&(x, y)| {
             let source = format!(
-                "use std.console (console, print)\n\nstruct Rev {{\n  n: Int\n}}\n\nimpl Ord[Rev] {{\n  fn compare(a: Rev, b: Rev) -> Order {{ compare(b.n, a.n) }}\n}}\n\nfn main() <console, alloc> {{\n  a = (Rev(n: {x}), 0)\n  b = (Rev(n: {y}), 0)\n  print(\"{{a < b}} {{Rev(n: {x}) < Rev(n: {y})}}\")\n}}\n"
+                "use std.console (console, print)\n\nstruct Rev {{\n  n: Int\n}}\n\nimpl Ord[Rev] {{\n  fn compare(a: Rev, b: Rev) -> Order {{ Ord.compare(b.n, a.n) }}\n}}\n\nfn main() <console, alloc> {{\n  a = (Rev(n: {x}), 0)\n  b = (Rev(n: {y}), 0)\n  print(\"{{a < b}} {{Rev(n: {x}) < Rev(n: {y})}}\")\n}}\n"
             );
             let expected = format!("{} {}\n", y < x, y < x);
             assert_eq!(

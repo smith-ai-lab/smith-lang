@@ -4,8 +4,8 @@ title: Repr
 description: The Repr trait, which writes a value as Smith source, and the Fmt and Repr that structs, enums, tuples, and arrays are given.
 status: partial
 built:
-  - "`repr` and the `Repr` of a `str`, and the `Fmt` and `Repr` every struct, enum, tuple, `bool`, `()`, and integer type is given, which `without` takes away"
-  - "the `Fmt` and `Repr` of `f32` and `f64`, which are one text, in a text and in `repr`; not `f16` or `bf16`"
+  - "`Repr.repr` and the `Repr` of a `str`, and the `Fmt` and `Repr` every struct, enum, tuple, `bool`, `()`, and integer type is given, which `without` takes away"
+  - "the `Fmt` and `Repr` of `f32` and `f64`, which are one text, in a text and in `Repr.repr`; not `f16` or `bf16`"
   - "the `Fmt` and `Repr` of an array of a size written as a number, written `[1, 2, 3]` as a list is, which `[]` is for none, and which an array has when its element has it; not a matrix"
   - "the `Fmt` and `Repr` of a `List` or a `Slice`, written `[1, 2, 3]` with the `Repr` of each element, which is `[]` for none, and which a list has when its element has it"
 ---
@@ -20,7 +20,7 @@ trait Repr[T] {
 }
 ```
 
-`repr` is an ordinary function, called inside the braces of a string like any other. The braces always use `Fmt`, and a value never prints differently because of where it is.
+`Repr.repr` is an ordinary function, called inside the braces of a string like any other. The braces always use `Fmt`, and a value never prints differently because of where it is.
 
 ```
 use std.console (console, print)
@@ -31,7 +31,7 @@ struct Cat {
 
 fn describe(tom: Cat) <console, alloc> {
   print("{tom.name}")
-  print("{repr(tom.name)}")
+  print("{Repr.repr(tom.name)}")
   print("{tom}")
 }
 ```
@@ -40,8 +40,8 @@ fn describe(tom: Cat) <console, alloc> {
 
 ## What each type writes
 
-- The `Repr` of a `str` is the text in quotes, with its escapes. `repr("a\"b\n")` is `"a\"b\n"`. The `Fmt` of a `str` is the text alone.
-- For an integer and a `bool` the two are the same: `repr(7)` is `7` and `repr(true)` is `true`. A float is its shortest text, the fewest digits that read back as exactly that float, and shows its point, as in `2.0`: a float with a whole value ends in `.0`, a float from `10^-5` up to and including `10^16` is written with no exponent, as `0.00001`, `2.5`, and `10000000000000000.0`, and any other is `d.ddde-x`, with no point for one digit, as `1e22` and `1.5e-7`. Every finite float's text is a float literal, so it reads back as exactly that float. The two zeros are `0.0` and `-0.0`, the infinities `inf` and `-inf`, and a float that is not a number `nan`, which, with the infinities, is text only and not a literal. When two shortest texts are as near the float as each other, the one whose last digit is even is written.
+- The `Repr` of a `str` is the text in quotes, with its escapes. `Repr.repr("a\"b\n")` is `"a\"b\n"`. The `Fmt` of a `str` is the text alone.
+- For an integer and a `bool` the two are the same: `Repr.repr(7)` is `7` and `Repr.repr(true)` is `true`. A float is its shortest text, the fewest digits that read back as exactly that float, and shows its point, as in `2.0`: a float with a whole value ends in `.0`, a float from `10^-5` up to and including `10^16` is written with no exponent, as `0.00001`, `2.5`, and `10000000000000000.0`, and any other is `d.ddde-x`, with no point for one digit, as `1e22` and `1.5e-7`. Every finite float's text is a float literal, so it reads back as exactly that float. The two zeros are `0.0` and `-0.0`, the infinities `inf` and `-inf`, and a float that is not a number `nan`, which, with the infinities, is text only and not a literal. When two shortest texts are as near the float as each other, the one whose last digit is even is written.
 - The `Repr` of a struct is its construction, as in `Cat(name: "tom")`, with the `Repr` of each field.
 - A tuple is `("a", "b")` and the empty tuple is `()`.
 - A case of an enum is `.cat("a")` for a case that holds a value and `.none` for one that does not, with a leading dot as in a pattern.
@@ -56,7 +56,7 @@ enum Pet {
 }
 
 fn pets() <console, alloc> {
-  print("{repr(Pet.cat("a"))} {repr(Pet.none)} {repr(("a", "b"))} {repr(())}")
+  print("{Repr.repr(Pet.cat("a"))} {Repr.repr(Pet.none)} {Repr.repr(("a", "b"))} {Repr.repr(())}")
 }
 ```
 
@@ -83,9 +83,9 @@ fn leak(s: Secret) <console, alloc> {
 }
 ```
 
-This is refused: "there is no implementation of `Fmt` for `Secret`". `without Repr for Cat` does the same for `repr`, which is then refused with "there is no implementation of `Repr` for `Cat`".
+This is refused: "there is no implementation of `Fmt` for `Secret`". `without Repr for Cat` does the same for `Repr.repr`, which is then refused with "there is no implementation of `Repr` for `Cat`".
 
-A type that should read differently to a person implements `Fmt` itself, as [Strings that hold expressions](interpolation.md#fmt) shows, and its implementation replaces the one it was given. Its `Repr` stays: `repr(Money(cents: 5))` is still `Money(cents: 5)` after `Money` has its own `Fmt`.
+A type that should read differently to a person implements `Fmt` itself, as [Strings that hold expressions](interpolation.md#fmt) shows, and its implementation replaces the one it was given. Its `Repr` stays: `Repr.repr(Money(cents: 5))` is still `Money(cents: 5)` after `Money` has its own `Fmt`.
 
 ## The forms
 

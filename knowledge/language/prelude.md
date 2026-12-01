@@ -5,7 +5,7 @@ description: The names that are in scope in every file without a use, and what a
 status: partial
 built:
   - "every name below, `Int` and `Byte` among them, in scope in every file with no import"
-  - "not a prelude without functions: today the functions of these traits, as `add`, `div`, `compare`, and `convert`, are bare names in every file, so a file's own function of one of those names is refused"
+  - "no function in the prelude: a function of a prelude trait is called with its trait, as `Add.add(a, b)`, `Ord.compare(a, b)`, and `Convert.convert(x)`, a bare call of one with no such function in scope is refused naming the trait form, and a file may define or import functions of those names beside the operators and syntax"
   - "`Range`, a struct with `start` and `end`, both `Nat`, which `a..b` written as a value builds"
   - "not `Pos`"
   - "`check`, which is built in and needs no `use`, in `match check(e) { .some(p) { ... } .none { ... } }`, as [check](check.md) says"

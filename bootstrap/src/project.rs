@@ -411,7 +411,7 @@ impl Task {
             let call = format!("{}({})", self.name, args.join(", "));
             if self.gives_result {
                 out.push_str(&format!(
-                    "match {call} {{\n  .ok(done) {{ Result.ok(()) }}\n  .err(e) {{ Result.err(fmt(e)) }}\n}}\n"
+                    "match {call} {{\n  .ok(done) {{ Result.ok(()) }}\n  .err(e) {{ Result.err(Fmt.fmt(e)) }}\n}}\n"
                 ));
             } else {
                 out.push_str(&format!("{call}\nResult.ok(())\n"));

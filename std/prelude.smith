@@ -117,7 +117,7 @@ impl[T: Exit, E: Fmt] Exit[Result[T, E]] {
     match value {
       .ok(x) { Exit.exit(x) }
       .err(e) {
-        __eprint(fmt(e))
+        __eprint(Fmt.fmt(e))
         1
       }
     }
@@ -143,7 +143,7 @@ impl[T, U, E, F] Try[Result[T, E], Result[U, F], T]
   fn split(c: take Result[T, E]) -> Flow[T, Result[U, F]] {
     match c {
       .ok(x) { .go(x) }
-      .err(e) { .stop(.err(convert(take e))) }
+      .err(e) { .stop(.err(Convert.convert(take e))) }
     }
   }
 }

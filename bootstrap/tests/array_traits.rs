@@ -53,7 +53,7 @@ fn an_array_is_written_as_a_list_of_the_same_elements_is_by_fmt_and_by_repr() {
              a: [{size}]{ty} = [{items}]\n  \
              l: List[{ty}] = [{items}]\n  \
              print(\"{{a}}\")\n  print(\"{{l}}\")\n  \
-             print(\"{{repr(a)}}\")\n  print(\"{{repr(l)}}\")\n}}\n",
+             print(\"{{Repr.repr(a)}}\")\n  print(\"{{Repr.repr(l)}}\")\n}}\n",
             size = size_of(ty, n),
         ));
         let lines: Vec<String> = stdout(&program).lines().map(String::from).collect();
@@ -78,14 +78,14 @@ fn size_of(ty: &str, naive: usize) -> usize {
 fn an_array_written_with_no_type_prints_and_an_empty_array_prints_nothing_between_brackets() {
     let program = with_header(
         "fn main() <console, alloc> {\n  xs = [1, 2, 3]\n  print(\"{xs}\")\n  \
-         e: [0]Nat = []\n  print(\"{e}\")\n  print(\"{repr(e)}\")\n}\n"
+         e: [0]Nat = []\n  print(\"{e}\")\n  print(\"{Repr.repr(e)}\")\n}\n"
             .to_string(),
     );
     assert_eq!(stdout(&program), "[1, 2, 3]\n[]\n[]\n");
 }
 
 fn an_array_of_what_lacks_fmt_or_repr_is_refused_naming_the_element() {
-    for (taken, used) in [("Fmt", "{keys}"), ("Repr", "{repr(keys)}")] {
+    for (taken, used) in [("Fmt", "{keys}"), ("Repr", "{Repr.repr(keys)}")] {
         let program = with_header(format!(
             "struct Key {{\n  secret: str\n}}\n\nwithout {taken} for Key\n\n\
              fn main() <console, alloc> {{\n  keys = [Key(secret: \"a\")]\n  print(\"{used}\")\n}}\n"

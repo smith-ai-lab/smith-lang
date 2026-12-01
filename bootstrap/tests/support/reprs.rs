@@ -523,7 +523,7 @@ fn write_defs(m: &Model, out: &mut String) {
         }
     }
     out.push_str("fn shown[T: Fmt](x: T) -> str <alloc> { \"{x}\" }\n\n");
-    out.push_str("fn written[T: Repr](x: T) -> str <alloc> { repr(x) }\n\n");
+    out.push_str("fn written[T: Repr](x: T) -> str <alloc> { Repr.repr(x) }\n\n");
 }
 
 fn printed(m: &Model, v: &Val, way: Print) -> Vec<u8> {
@@ -536,8 +536,8 @@ fn printed(m: &Model, v: &Val, way: Print) -> Vec<u8> {
 fn print_line(way: Print, name: &str) -> String {
     match way {
         Print::Fmt => format!("  print(\"{{{name}}}\")\n"),
-        Print::Repr => format!("  print(repr({name}))\n"),
-        Print::ReprInBraces => format!("  print(\"{{repr({name})}}\")\n"),
+        Print::Repr => format!("  print(Repr.repr({name}))\n"),
+        Print::ReprInBraces => format!("  print(\"{{Repr.repr({name})}}\")\n"),
         Print::Shown => format!("  print(shown({name}))\n"),
         Print::Written => format!("  print(written({name}))\n"),
     }
