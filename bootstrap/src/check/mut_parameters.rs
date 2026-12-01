@@ -49,8 +49,8 @@ fn written_place(p: &Place) -> String {
 pub(super) fn is_old(defs: &Defs, call: &Call) -> bool {
     call.qualifier.is_none()
         && call.callee == "old"
-        && !defs.function_names.contains_key("old")
-        && defs.struct_named("old").is_none()
+        && defs.function(call.name_pos, "old").is_none()
+        && defs.struct_at(call.name_pos, "old").is_none()
 }
 
 /// The name `old` is written of, when `call` is `old` of a name.

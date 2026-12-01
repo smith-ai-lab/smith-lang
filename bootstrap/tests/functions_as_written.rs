@@ -6,6 +6,7 @@
 use smith::{check, lower_project};
 
 use crate::Test;
+use crate::generate::{self, Gen};
 
 pub const ONCE: &[Test] = &[
     (
@@ -31,6 +32,14 @@ pub const ONCE: &[Test] = &[
     (
         "a_function_named_like_an_unlisted_trait_function_builds_and_same_module_clashes",
         a_function_named_like_an_unlisted_trait_function_builds_and_same_module_clashes,
+    ),
+    (
+        "two_modules_with_same_named_effect_are_distinct_and_aliased_effects_work",
+        two_modules_with_same_named_effect_are_distinct_and_aliased_effects_work,
+    ),
+    (
+        "messages_preserve_at_in_strings_and_never_leak_module_suffixes",
+        messages_preserve_at_in_strings_and_never_leak_module_suffixes,
     ),
 ];
 
@@ -155,4 +164,80 @@ fn a_function_named_like_an_unlisted_trait_function_builds_and_same_module_clash
             "{found:?}"
         );
     }
+}
+
+/// Two modules declaring effects of the same name are distinct effects, can
+/// both be imported with `as` and handled in one file, and listing one does not
+/// satisfy the other.
+fn two_modules_with_same_named_effect_are_distinct_and_aliased_effects_work() {
+    let mod_a = "pub effect fx {\n  pub fn op_a() -> 0..100\n}\n";
+    let mod_b = "pub effect fx {\n  pub fn op_b() -> 0..100\n}\n";
+    let both = "use a (fx as fa, op_a)\nuse b (fx as fb, op_b)\nuse std.console (console, print)\n\n\
+                fn run() -> Int <fa, fb> {\n  op_a() + op_b()\n}\n\n\
+                fn main() <console, alloc> {\n  n = fa(op_a: { 10 }) {\n    fb(op_b: { 32 }) {\n      run()\n    }\n  }\n  print(\"{n}\")\n}\n";
+    let built = lower_project(both.as_bytes(), &[("a", mod_a), ("b", mod_b)])
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(smith::scalar::run(&built).stdout, b"42\n");
+
+    let wrong = "use a (fx, op_a)\nuse b (op_b)\n\n\
+                 fn f() -> Int <fx> {\n  op_a() + op_b()\n}\n\n\
+                 fn main() {\n  x = fx(op_a: { 1 }) { f() }\n}\n";
+    let Err(found) = lower_project(wrong.as_bytes(), &[("a", mod_a), ("b", mod_b)]) else {
+        panic!("accepted effect from module `a` as effect from module `b`");
+    };
+    assert!(
+        found.iter().any(|e| e.message.contains("needs the `fx` effect")),
+        "{found:?}"
+    );
+    for e in &found {
+        assert!(!e.message.contains("@b") && !e.message.contains("@a"), "{e:?}");
+        if let Some(fix) = &e.fix {
+            assert!(!fix.contains("@b") && !fix.contains("@a"), "{e:?}");
+        }
+    }
+
+    // A group from another module expands to its module's effects even when
+    // the caller does not import the underlying effect.
+    let mod_g = "pub effect fx {\n  pub fn op() -> Int\n}\n\n\
+                 pub effects grp = <fx>\n\n\
+                 pub fn run_it(body: fn() -> Int <grp>) -> Int {\n  fx(op: { 7 }) { body() }\n}\n";
+    let caller = "use g (grp, op, run_it)\nuse std.console (console, print)\n\n\
+                  fn work() -> Int <grp> {\n  op()\n}\n\n\
+                  fn main() <console, alloc> {\n  print(\"{run_it { work() }}\")\n}\n";
+    let built = lower_project(caller.as_bytes(), &[("g", mod_g)])
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(smith::scalar::run(&built).stdout, b"7\n");
+}
+
+/// Strings containing `@` in source code (such as in a `requires` or a type
+/// error in an imported module) are preserved intact in messages, and no
+/// message or fix leaks `@<module>`.
+fn messages_preserve_at_in_strings_and_never_leak_module_suffixes() {
+    let tags = ["x@y", "a@b.c", "user@host", "k@m"];
+    generate::check(642, 8, |g: &mut Gen| g.pick(&tags), |&tag| {
+        let module = format!(
+            "pub fn same(s: str) -> Int\n  requires s == \"{tag}\"\n{{\n  1\n}}\n\n\
+             fn helper() -> Int {{\n  \"not_an_int\"\n}}\n\n\
+             pub fn trigger() -> Int {{\n  same(\"other\") + helper()\n}}\n"
+        );
+        let entry = "use app.m (trigger)\n\nfn main() {\n  x = trigger()\n}\n";
+        let Err(found) = lower_project(entry.as_bytes(), &[("app.m", &module)]) else {
+            panic!("expected errors for {tag}");
+        };
+        assert!(
+            found.iter().any(|e| {
+                e.message.contains(tag) || e.goal.as_deref().is_some_and(|g| g.contains(tag))
+            }),
+            "tag `{tag}` was not preserved in {found:?}"
+        );
+        for e in &found {
+            assert!(!e.message.contains("@app.m"), "leaked @app.m in {e:?}");
+            if let Some(fix) = &e.fix {
+                assert!(!fix.contains("@app.m"), "leaked @app.m in fix of {e:?}");
+            }
+            if let Some(goal) = &e.goal {
+                assert!(!goal.contains("@app.m"), "leaked @app.m in goal of {e:?}");
+            }
+        }
+    });
 }

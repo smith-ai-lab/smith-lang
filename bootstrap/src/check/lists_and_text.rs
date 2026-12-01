@@ -63,8 +63,8 @@ pub(super) fn gives_away(defs: &Defs, call: &Call, arg: &Arg) -> bool {
 pub(super) fn is_utf8(defs: &Defs, call: &Call) -> bool {
     call.qualifier.is_none()
         && call.callee == "utf8"
-        && !defs.function_names.contains_key("utf8")
-        && defs.struct_named("utf8").is_none()
+        && defs.function(call.name_pos, "utf8").is_none()
+        && defs.struct_at(call.name_pos, "utf8").is_none()
 }
 
 /// Whether a call is of `boundary`, the fact that a place falls between two
@@ -73,8 +73,8 @@ pub(super) fn is_utf8(defs: &Defs, call: &Call) -> bool {
 pub(super) fn is_boundary(defs: &Defs, call: &Call) -> bool {
     call.qualifier.is_none()
         && call.callee == "boundary"
-        && !defs.function_names.contains_key("boundary")
-        && defs.struct_named("boundary").is_none()
+        && defs.function(call.name_pos, "boundary").is_none()
+        && defs.struct_at(call.name_pos, "boundary").is_none()
 }
 
 /// Whether a text, a slice, or an array is given where a list is needed, which
@@ -114,8 +114,8 @@ pub(super) fn as_read(given: &Ty, pattern: &Ty) -> Ty {
 pub(super) fn is_freeze(defs: &Defs, call: &Call) -> bool {
     call.qualifier.is_none()
         && call.callee == "freeze"
-        && !defs.function_names.contains_key("freeze")
-        && defs.struct_named("freeze").is_none()
+        && defs.function(call.name_pos, "freeze").is_none()
+        && defs.struct_at(call.name_pos, "freeze").is_none()
         || is_library_finish(call)
 }
 
@@ -164,10 +164,10 @@ impl<'a> Checker<'a> {
             self.expect(body, value, &given, &bytes);
         }
         let result = defs
-            .enum_named("Result")
+            .enum_prelude("Result")
             .expect("the prelude defines `Result`");
         let error = defs
-            .struct_named("Utf8Error")
+            .struct_prelude("Utf8Error")
             .expect("the prelude defines `Utf8Error`");
         Ty::Enum(result, vec![Ty::Text, Ty::Struct(error, Vec::new())])
     }

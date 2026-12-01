@@ -249,7 +249,7 @@ pub(super) fn withouts(defs: &Defs, errors: &mut Vec<Error>) -> Vec<(usize, Def)
                 continue;
             }
             None => {
-                let message = if defs.is_type(name) {
+                let message = if defs.is_type(w.name_pos, name) {
                     format!("`{name}` is not a trait")
                 } else {
                     format!("there is no trait named `{name}`")
@@ -453,13 +453,27 @@ impl<'a> Defs<'a> {
     /// another's when the file lists the trait and not the function, so the
     /// call is written with the trait.
     pub(super) fn rivals(&self, k: usize, name: &str, at: Pos) -> Vec<(usize, usize)> {
-        let Some((_, scope)) = (self.file.scopes.iter()).find(|(m, _)| *m == module_of(at)) else {
-            return Vec::new();
-        };
+        let here = module_of(at);
         let written = written_name(name);
-        (scope.iter())
-            .filter_map(|t| self.trait_named(t))
-            .filter(|&j| j != k)
+        let in_scope = |t: &Trait| {
+            let home = module_of(t.pos);
+            if home == here {
+                return true;
+            }
+            if here == 0 {
+                return self.resolution.modules.get(&home).is_some_and(|m| {
+                    m.entry_imported.iter().any(|n| n == &t.name)
+                        || m.aliased.iter().any(|(from, _)| from == &t.name)
+                });
+            }
+            self.resolution.modules.get(&here).is_some_and(|m| {
+                m.imports
+                    .iter()
+                    .any(|(_, orig, h)| *h == home && orig == &t.name)
+            })
+        };
+        (0..self.file.traits.len())
+            .filter(|&j| j != k && in_scope(&self.file.traits[j]))
             .filter_map(|j| Some((j, trait_function(&self.file.traits[j], written)?)))
             .collect()
     }
@@ -484,7 +498,7 @@ impl<'a> Defs<'a> {
             Error::unsupported(t.pos, "a size parameter")
         } else if TRAITS_NOT_BUILT.contains(&name) {
             Error::unsupported(t.pos, &format!("the trait `{name}`"))
-        } else if self.is_type(name) {
+        } else if self.is_type(t.pos, name) {
             Error::new(t.pos, format!("`{name}` is not a trait"))
         } else {
             Error::new(t.pos, format!("there is no trait named `{name}`"))
@@ -669,7 +683,7 @@ impl<'a> Defs<'a> {
                 let Some(of) = self.trait_at(*pos, name) else {
                     errors.push(if TRAITS_NOT_BUILT.contains(&name.as_str()) {
                         Error::unsupported(*pos, &format!("the trait `{name}`"))
-                    } else if self.is_type(name) {
+                    } else if self.is_type(*pos, name) {
                         Error::new(*pos, format!("`{name}` is not a trait"))
                     } else {
                         Error::new(*pos, format!("there is no trait named `{name}`"))
@@ -1755,7 +1769,7 @@ impl<'a> Checker<'a> {
         let Some(k) = defs.trait_at(im.pos, name) else {
             self.errors.push(if TRAITS_NOT_BUILT.contains(&name) {
                 Error::unsupported(im.pos, &format!("implementing `{name}`"))
-            } else if defs.is_type(name) {
+            } else if defs.is_type(im.pos, name) {
                 Error::new(im.pos, format!("`{name}` is not a trait"))
             } else {
                 Error::new(im.pos, format!("there is no trait named `{name}`"))
