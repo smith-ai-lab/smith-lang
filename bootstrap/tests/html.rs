@@ -75,6 +75,10 @@ pub const ONCE: &[Test] = &[
         "no_in_function_is_left_and_br_and_input_take_no_block",
         no_in_function_is_left_and_br_and_input_take_no_block,
     ),
+    (
+        "every_element_and_text_carry_markup_without_alloc",
+        every_element_and_text_carry_markup_without_alloc,
+    ),
 ];
 
 /// What the page says a text becomes: `<`, `>`, `&`, `"`, and `'` are
@@ -287,7 +291,7 @@ fn hello(name: str) <markup, alloc> {
   }
 }
 
-fn mixed(name: str) <markup, alloc> {
+fn mixed(name: str) <markup> {
   p() {
     text(\"Hello, \")
     b { text(name) }
@@ -295,13 +299,13 @@ fn mixed(name: str) <markup, alloc> {
   }
 }
 
-fn links() <markup, alloc> {
+fn links() <markup> {
   a(href: link(\"/notes/7\"), class: \"button\") { text(\"Open\") }
   input(name: \"title\", placeholder: \"Title\")
   br()
 }
 
-fn note_card(note: Note) <markup, alloc> {
+fn note_card(note: Note) <markup> {
   article(class: \"card\") {
     h2 { text(note.title) }
     p { text(note.body) }
@@ -311,7 +315,7 @@ fn note_card(note: Note) <markup, alloc> {
   }
 }
 
-fn notes(all: List[Note]) <markup, alloc> {
+fn notes(all: List[Note]) <markup> {
   ul() {
     loop note in all {
       li() {
@@ -321,7 +325,7 @@ fn notes(all: List[Note]) <markup, alloc> {
   }
 }
 
-fn layout(heading: str, inside: fn() <markup>) <markup, alloc> {
+fn layout(heading: str, inside: fn() <markup>) <markup> {
   html() {
     head() {
       title { text(heading) }
@@ -333,13 +337,13 @@ fn layout(heading: str, inside: fn() <markup>) <markup, alloc> {
   }
 }
 
-fn about() <markup, alloc> {
+fn about() <markup> {
   layout(\"About\") {
     p { text(\"Smith is a programming language.\") }
   }
 }
 
-fn frame(inside: Html) <markup, alloc> {
+fn frame(inside: Html) <markup> {
   span(class: \"frame\") {
     insert(inside)
   }
@@ -441,7 +445,7 @@ fn links() -> Html <alloc> {
   }
 }
 
-fn note_card(note: Note) <markup, alloc> {
+fn note_card(note: Note) <markup> {
   article(class: \"card\") {
     h2 { text(note.title) }
     p { text(note.body) }
@@ -744,3 +748,56 @@ fn no_in_function_is_left_and_br_and_input_take_no_block() {
         assert!(said.iter().any(|m| m.contains(&format!("`{element}`"))), "{said:?} for {source}");
     }
 }
+
+fn every_element_and_text_carry_markup_without_alloc() {
+    let component = "fn all_elements(t: str, attr: str) <markup> {
+  html(class: attr) {
+    head {
+      title { text(t) }
+    }
+    body {
+      h1 { text(t) }
+      h2 { text(t) }
+      article(class: attr) {
+        p {
+          b { text(t) }
+          span(id: attr) { text(t) }
+        }
+        ul {
+          li {
+            a(href: link(\"/x?a=1&b=2\"), class: attr) { text(t) }
+          }
+        }
+        br(class: attr)
+        input(name: attr, value: t)
+      }
+    }
+  }
+}
+";
+    generate::check(
+        8310,
+        5,
+        |g| (any_text(g), any_text(g)),
+        |(t, attr)| {
+            let et = reference_escape(t);
+            let ea = reference_escape(attr);
+            let a_attr = |name: &str, val: &str, esc: &str| {
+                if val.is_empty() { String::new() } else { format!(" {name}=\"{esc}\"") }
+            };
+            let class = a_attr("class", attr, &ea);
+            let id = a_attr("id", attr, &ea);
+            let name = a_attr("name", attr, &ea);
+            let value = a_attr("value", t, &et);
+            let expected = format!(
+                "<html{class}><head><title>{et}</title></head><body><h1>{et}</h1><h2>{et}</h2>\
+                 <article{class}><p><b>{et}</b><span{id}>{et}</span></p>\
+                 <ul><li><a href=\"/x?a=1&amp;b=2\"{class}>{et}</a></li></ul>\
+                 <br{class}><input{name}{value}></article></body></html>"
+            );
+            let call = format!("all_elements({}, {})", literal(t), literal(attr));
+            assert_eq!(shown(component, &[call]), [expected]);
+        },
+    );
+}
+
