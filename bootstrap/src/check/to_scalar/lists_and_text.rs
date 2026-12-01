@@ -109,9 +109,51 @@ impl<'a> Lowering<'a> {
                 }
                 widened
             }
-            (Ty::Enum(e, a), Ty::Enum(t, b)) if e == t && *e == self.typed.defs.option => {
-                let mut widened = vec![values[0]];
-                widened.extend(self.widen_passed(out, &a[0], &b[0], values[1..].to_vec()));
+            (Ty::Enum(e, a), Ty::Enum(t, b)) if e == t && !self.boxed(from) => {
+                let defs = self.typed.defs;
+                let from_layout = self.layout(*e, a);
+                let to_layout = self.layout(*e, b);
+                let tag = values[0];
+                let from_places = &values[1..];
+                let n_cases = defs.cases[*e].len();
+                let blocks = out.switch(tag, n_cases);
+                let mut ends = Vec::with_capacity(n_cases);
+                for (k, &block) in blocks.iter().enumerate() {
+                    out.current = block;
+                    let mut to_places: Vec<Option<form::Value>> =
+                        vec![None; to_layout.places.len()];
+                    if let Some(case_ty) = &defs.cases[*e][k] {
+                        let from_case = case_ty.subst(a);
+                        let to_case = case_ty.subst(b);
+                        let case_values: Vec<form::Value> = from_layout.cases[k]
+                            .iter()
+                            .map(|&place| from_places[place])
+                            .collect();
+                        let widened_case =
+                            self.widen_passed(out, &from_case, &to_case, case_values);
+                        for (value, &place) in widened_case.into_iter().zip(&to_layout.cases[k]) {
+                            to_places[place] = Some(value);
+                        }
+                    }
+                    let mut out_values = vec![tag];
+                    for (place, ty) in to_places.into_iter().zip(&to_layout.places) {
+                        out_values.push(match place {
+                            Some(v) => v,
+                            None => out.zero(*ty),
+                        });
+                    }
+                    ends.push((out.current, out_values));
+                }
+                let out_types = self.scalars(to);
+                out.join(&out_types, ends)
+            }
+            (Ty::Array(a, n), Ty::Array(b, m)) if n == m => {
+                let step = self.size(&a[0]);
+                let mut widened = Vec::new();
+                for i in 0..(*n as usize) {
+                    let slice = values[i * step..(i + 1) * step].to_vec();
+                    widened.extend(self.widen_passed(out, &a[0], &b[0], slice));
+                }
                 widened
             }
             _ => values,

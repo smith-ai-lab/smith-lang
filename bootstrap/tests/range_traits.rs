@@ -35,6 +35,14 @@ pub const ONCE: &[Test] = &[
         "generated_bounded_calls_widen_result_to_the_size_and_match_direct_calls",
         generated_bounded_calls_widen_result_to_the_size_and_match_direct_calls,
     ),
+    (
+        "trait_call_refuses_list_stride_widening",
+        trait_call_refuses_list_stride_widening,
+    ),
+    (
+        "widening_user_defined_generic_enums_preserves_signed_values_and_remaps_slots",
+        widening_user_defined_generic_enums_preserves_signed_values_and_remaps_slots,
+    ),
 ];
 
 fn printed(source: &str) -> String {
@@ -427,5 +435,70 @@ fn generated_bounded_calls_widen_result_to_the_size_and_match_direct_calls() {
                 "flip result must not fit {range_ty} without proof"
             );
         },
+    );
+}
+
+fn trait_call_refuses_list_stride_widening() {
+    // 1. Generic `impl` widening `List[0..10]` (8-bit) to `List[0..500]` (16-bit).
+    let generic_impl = "use std.console (console, print)\n\n\
+trait Tag[T] {\n  fn tag(x: T) -> str\n}\n\n\
+impl Tag[0..500] {\n  fn tag(x: 0..500) -> str { \"wide\" }\n}\n\n\
+impl[T] Tag[List[T]]\n  requires Tag[T]\n{\n  fn tag(x: List[T]) -> str {\n    if x.size > 0 { tag(x[0]) } else { \"empty\" }\n  }\n}\n\n\
+fn main() <console, alloc> {\n  xs: List[0..10] = [3]\n  print(tag(xs))\n}\n";
+    assert!(
+        check(generic_impl.as_bytes()).is_err(),
+        "generic impl widening List element stride must be refused"
+    );
+
+    // 2. Trait function with its own bounded type parameter widening `List[0..10]` to `List[0..500]`.
+    let own_bound = "use std.console (console, print)\n\n\
+trait Tag[T] {\n  fn tag(x: T) -> str\n}\n\n\
+impl Tag[0..500] {\n  fn tag(x: 0..500) -> str { \"wide\" }\n}\n\n\
+trait Emit[A] {\n  fn emit[W: Tag](a: A, xs: List[W]) -> str\n}\n\n\
+impl Emit[bool] {\n  fn emit[W: Tag](a: bool, xs: List[W]) -> str {\n    if xs.size > 0 { tag(xs[0]) } else { \"empty\" }\n  }\n}\n\n\
+fn main() <console, alloc> {\n  xs: List[0..10] = [3]\n  print(emit(true, xs))\n}\n";
+    assert!(
+        check(own_bound.as_bytes()).is_err(),
+        "trait function own bound widening List element stride must be refused"
+    );
+
+    // 3. Regular generic function widening `List[0..10]` to `List[0..500]`.
+    let generic_fn = "use std.console (console, print)\n\n\
+trait Tag[T] {\n  fn tag(x: T) -> str\n}\n\n\
+impl Tag[0..500] {\n  fn tag(x: 0..500) -> str { \"wide\" }\n}\n\n\
+fn first_tag[T: Tag](xs: List[T]) -> str {\n  if xs.size > 0 { tag(xs[0]) } else { \"empty\" }\n}\n\n\
+fn main() <console, alloc> {\n  xs: List[0..10] = [3]\n  print(first_tag(xs))\n}\n";
+    assert!(
+        check(generic_fn.as_bytes()).is_err(),
+        "generic function widening List element stride must be refused"
+    );
+}
+
+fn widening_user_defined_generic_enums_preserves_signed_values_and_remaps_slots() {
+    let source = "use std.console (console, print)\n\
+use std.int (wrapping_add)\n\n\
+trait Bump[T] {\n  fn bump(x: T) -> T\n}\n\n\
+impl Bump[Int] {\n  fn bump(x: Int) -> Int { wrapping_add(x, 1) }\n}\n\n\
+enum Wrap[T] {\n  val: T\n  empty\n}\n\n\
+enum Either[T] {\n  left: T\n  right: Int\n}\n\n\
+impl[T] Bump[Wrap[T]]\n  requires Bump[T]\n{\n  fn bump(x: Wrap[T]) -> Wrap[T] {\n    match x {\n      .val(v) { .val(bump(v)) }\n      .empty { .empty }\n    }\n  }\n}\n\n\
+fn bump_wrap[T: Bump](w: Wrap[T]) -> Wrap[T] {\n  match w {\n    .val(v) { .val(bump(v)) }\n    .empty { .empty }\n  }\n}\n\n\
+fn bump_either[T: Bump](e: Either[T]) -> Either[T] {\n  match e {\n    .left(v) { .left(bump(v)) }\n    .right(n) { .right(n) }\n  }\n}\n\n\
+fn main() <console, alloc> {\n  \
+x: -10..10 = -3\n  \
+w1: Wrap[-10..10] = Wrap.val(x)\n  \
+w2: Wrap[-10..10] = Wrap.empty\n  \
+e1: Either[-10..10] = Either.left(x)\n  \
+e2: Either[-10..10] = Either.right(1000)\n  \
+a: Wrap[Int] = bump_wrap(w1)\n  \
+b: Wrap[Int] = bump(w1)\n  \
+c: Wrap[Int] = bump_wrap(w2)\n  \
+d: Either[Int] = bump_either(e1)\n  \
+f: Either[Int] = bump_either(e2)\n  \
+print(\"{a} {b} {c} {d} {f}\")\n\
+}\n";
+    assert_eq!(
+        printed(source),
+        ".val(-2) .val(-2) .empty .left(-2) .right(1000)\n"
     );
 }

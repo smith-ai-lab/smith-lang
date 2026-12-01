@@ -2321,6 +2321,7 @@ impl<'a> Checker<'a> {
         if sol[n..].iter().any(Option::is_none) {
             return Ty::Unknown;
         }
+        let before_widen = sol.clone();
         defs.widen_bounds(&sig.scope.requires, &mut sol, body.scope);
         let own: Vec<Ty> = sol[n..].iter().flatten().map(Ty::concrete).collect();
         let types: Vec<Ty> = sol[..n]
@@ -2344,6 +2345,26 @@ impl<'a> Checker<'a> {
                     ));
                     return Ty::Unknown;
                 }
+                let mut resolved = all.clone();
+                resolved.extend(own.clone());
+                if let Some(places) = params_of(&sig.params, sig.by_position(), &call.args) {
+                    for (arg, at) in call.args.iter().zip(places) {
+                        let from = sig.params[at].1.solved(&before_widen);
+                        let to = sig.params[at].1.subst(&resolved);
+                        if from != to
+                            && functions_calls_and_lambdas::list_stride_changes(&from, &to)
+                        {
+                            self.errors.push(Error::new(
+                                arg.value.pos(),
+                                format!(
+                                    "this gives {}, where {} is needed",
+                                    defs.describe(&from, body.scope),
+                                    defs.describe(&to, body.scope)
+                                ),
+                            ));
+                        }
+                    }
+                }
                 let bits = k == defs.bits;
                 let function = defs.file.traits[k].functions[fi].name.as_str();
                 let shifts =
@@ -2366,9 +2387,7 @@ impl<'a> Checker<'a> {
                     self.contract_call(body, call, &defs.file.traits[k].functions[fi], sig);
                     body.facts.sibling = None;
                 }
-                let mut all = all;
-                all.extend(own);
-                sig.gives.subst(&all)
+                sig.gives.subst(&resolved)
             }
             Found::No => {
                 self.errors
