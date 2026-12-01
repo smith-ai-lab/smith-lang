@@ -4,7 +4,7 @@ title: Statements
 description: A statement is a type built from what data is built from, a proof is a value of it, and a boolean expression is the statement that it is true, so there is no second language for proofs.
 status: partial
 built:
-  - "a proof function, a function whose result is a statement, whose body is steps the kernel checks: `same`; `arith(p, q)`, which gives an equality of whole numbers that is the sum of the equalities `p` and `q` say, each times a number, with a product of unknowns taken as one unknown of its own; a name given by `unfold(f(x))`, which says that `f(x)` equals the body of `f` with `x` put in, where each condition the body tests is decided by the cases the proof is in; a name given by `replace(eq, p)`, which is the statement `p` proves with the right side of `eq`, a proof of `x == y`, put where `x` is written in it, in every place, and is refused when `x` is not written in it; and an `if` that splits the proof into cases, each of which knows which it is in; a name given by a call of a proof function, which is a proof of its statement for the arguments, so that a proof that calls itself on a smaller value, with its `decreases` proven as for any function, is an induction: `gauss` and the sum of a double; `arith` takes the size of `push(xs, x)` as one more than that of `xs`, and the size of `xs[a..b]` of a slice as `b - a` where the proof knows `a <= b <= xs.size`, from its `requires` or the case it is in; a statement as the type of a field, which is built as [A struct that holds a proof](proof-fields.md) says"
+  - "a proof function, a function whose result is a statement, whose body is steps the kernel checks: `same`; `arith(p, q)`, which gives an equality of whole numbers that is the sum of the equalities `p` and `q` say, each times a number, with a product of unknowns taken as one unknown of its own, where a handed proof of `x == y` between two lists also gives `x.size == y.size`, and the equalities and inequalities of whole numbers that the cases of an `if` say hold (`b.size == 0` where it holds and `b.size != 0` in the other) are facts as in `same`; a name given by `unfold(f(x))`, which says that `f(x)` equals the body of `f` with `x` put in, where each condition the body tests is decided by the cases the proof is in; a name given by `replace(eq, p)`, which is the statement `p` proves with the right side of `eq`, a proof of `x == y`, put where `x` is written in it, in every place, and is refused when `x` is not written in it; and an `if` that splits the proof into cases, each of which knows which it is in; a name given by a call of a proof function, which is a proof of its statement for the arguments, so that a proof that calls itself on a smaller value, with its `decreases` proven as for any function, is an induction: `gauss`, the sum of a double, and `size_of_append`, a proof about `append`; `arith` takes the size of `push(xs, x)` as one more than that of `xs`, and the size of `xs[a..b]` of a slice as `b - a` where the proof knows `a <= b <= xs.size`, from its `requires` or the case it is in; a statement as the type of a field, which is built as [A struct that holds a proof](proof-fields.md) says"
   - "a statement as the type of a parameter, which is a proof the caller owes: a call passes the name of a proof, one a `check` bound, one a call of a proof function gave, or one the caller was given, of a statement that proves the parameter's with the call's arguments put in and no more, and a name that is no proof is refused; a proof parameter has the default `arith`, which a call leaves out where `arith` proves the statement for its arguments and which a call may pass over by position or by name, and a proof parameter with no default is always passed; `requires e` is a proof parameter of `e` with that default that no call writes, and a parameter may be named `_`; every proof in scope is a fact `arith` uses; the proofs are erased, so the program is the one with each proof parameter, argument, and result taken out"
 ---
 
@@ -78,11 +78,21 @@ A `Sorted` is a list together with a proof that it is in order. The proof is a f
 A proof about every number, or every list, is a function that calls itself, and it is held to the rule every function is held to: it [ends](termination.md). The call on the smaller value is the step of the induction, and the check that the calls end is what makes it one.
 
 ```
-fn size_of_append(a: List[Byte], b: List[Byte]) -> append(a, b).size == a.size + b.size
+fn size_of_append(a: List[Byte], b: Slice[Byte]) -> append(a, b).size == a.size + b.size
   decreases b.size
+{
+  if b.size == 0 {
+    opened = unfold(append(a, b))
+    arith(opened)
+  } else {
+    earlier = size_of_append(a, b[..b.size - 1])
+    opened = unfold(append(a, b))
+    arith(earlier, opened)
+  }
+}
 ```
 
-`append` adds at the end, so the call on the smaller value is the one on `b` without its last element, and the measure is `b.size`. The size of that piece is what a [slice](ranges.md) and a `push` give, as [What is trusted](trust.md#what-the-kernel-does-by-itself) says. `size_of_append` is declared here without its body. Its result is a statement that names its parameters, and a call of it gives the caller that statement for the two lists it passes.
+`append` adds at the end, so the call on the smaller value is the one on `b` without its last element, and the measure is `b.size`. The size of that piece is what a [slice](ranges.md) and a `push` give, as [What is trusted](trust.md#what-the-kernel-does-by-itself) says. Its result is a statement that names its parameters, and a call of it gives the caller that statement for the two lists it passes.
 
 ## The steps of a proof
 
@@ -93,9 +103,9 @@ The body of a proof is made of a few steps, each a function whose result is a st
 | `same` | `a == a`, and any statement with nothing unknown in it, which the kernel runs |
 | `unfold(f(x))` | `f(x)` equals the body of `f` with `x` put in |
 | `replace(eq, p)` | The statement `p` proves, with the right side of `eq` put where its left side stood |
-| `arith(p, q)` | A fact about numbers that follows from the proofs it is handed |
+| `arith(p, q)` | A fact about numbers that follows from the proofs it is handed and the cases the proof is in |
 
-Nothing else is new. An `if` or a `match` splits a proof into cases, and each branch may use the case it is in. A call of the function by itself, on a smaller value, is the step of an induction.
+Nothing else is new. An `if` or a `match` splits a proof into cases, and each branch may use the case it is in. A call of the function by itself, on a smaller value, is the step of an induction. `arith` also takes a handed proof of `x == y` between two lists as `x.size == y.size`, and takes the equalities and inequalities of whole numbers that the cases of an `if` say hold (`b.size == 0` where `if b.size == 0` holds, and `b.size != 0` in the other) as facts, as `same` does.
 
 `replace(eq, p)` takes two proofs named before it, and gives a proof of the statement `p` proves, with the right side of the equality `eq` proves put in every place its left side is written. With `a(n)` defined as `b(n)` and `b(n)` as `n + 1`:
 
