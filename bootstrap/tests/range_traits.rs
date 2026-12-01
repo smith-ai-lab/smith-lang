@@ -472,6 +472,31 @@ fn main() <console, alloc> {\n  xs: List[0..10] = [3]\n  print(first_tag(xs))\n}
         check(generic_fn.as_bytes()).is_err(),
         "generic function widening List element stride must be refused"
     );
+
+    // 4. Boxed recursive generic enum widening `Chain[-5..5]` (8-bit) to `Chain[Int]` (64-bit).
+    let boxed_enum_fn = "use std.console (console, print)\n\
+use std.int (wrapping_add)\n\n\
+trait Bump[T] {\n  fn bump(x: T) -> T\n}\n\n\
+impl Bump[Int] {\n  fn bump(x: Int) -> Int { wrapping_add(x, 1) }\n}\n\n\
+enum Chain[T] {\n  cons: (T, Chain[T])\n  nil\n}\n\n\
+fn head_bump[T: Bump](c: Chain[T]) -> Option[T] {\n  match c {\n    .cons((v, _)) { .some(bump(v)) }\n    .nil { .none }\n  }\n}\n\n\
+fn main() <console, alloc> {\n  x: -5..5 = -3\n  c: Chain[-5..5] = Chain.cons((x, Chain.nil))\n  print(\"{head_bump(c)}\")\n}\n";
+    assert!(
+        check(boxed_enum_fn.as_bytes()).is_err(),
+        "generic function widening boxed recursive enum payload layout must be refused"
+    );
+
+    let boxed_enum_impl = "use std.console (console, print)\n\
+use std.int (wrapping_add)\n\n\
+trait Bump[T] {\n  fn bump(x: T) -> T\n}\n\n\
+impl Bump[Int] {\n  fn bump(x: Int) -> Int { wrapping_add(x, 1) }\n}\n\n\
+enum Chain[T] {\n  cons: (T, Chain[T])\n  nil\n}\n\n\
+impl[T] Bump[Chain[T]]\n  requires Bump[T]\n{\n  fn bump(x: Chain[T]) -> Chain[T] {\n    match x {\n      .cons((v, rest)) { .cons((bump(v), rest)) }\n      .nil { .nil }\n    }\n  }\n}\n\n\
+fn main() <console, alloc> {\n  x: -5..5 = -3\n  c: Chain[-5..5] = Chain.cons((x, Chain.nil))\n  print(\"{bump(c)}\")\n}\n";
+    assert!(
+        check(boxed_enum_impl.as_bytes()).is_err(),
+        "generic impl widening boxed recursive enum payload layout must be refused"
+    );
 }
 
 fn widening_user_defined_generic_enums_preserves_signed_values_and_remaps_slots() {

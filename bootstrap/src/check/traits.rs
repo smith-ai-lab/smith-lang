@@ -2352,7 +2352,7 @@ impl<'a> Checker<'a> {
                         let from = sig.params[at].1.solved(&before_widen);
                         let to = sig.params[at].1.subst(&resolved);
                         if from != to
-                            && functions_calls_and_lambdas::list_stride_changes(&from, &to)
+                            && functions_calls_and_lambdas::list_stride_changes(defs, &from, &to)
                         {
                             self.errors.push(Error::new(
                                 arg.value.pos(),
