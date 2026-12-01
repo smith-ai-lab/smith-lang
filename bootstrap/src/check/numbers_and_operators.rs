@@ -535,8 +535,8 @@ pub(super) fn bits_function(defs: &Defs, call: &Call) -> Option<BitFn> {
         None => {
             defs.function(call.name_pos, &call.callee).is_none()
                 && defs
-                    .trait_fns_at(call.name_pos, &call.callee)
-                    .is_some_and(|of| matches!(of[..], [(k, _)] if k == defs.bits))
+                    .only_trait_fn(call.name_pos, &call.callee)
+                    .is_some_and(|(k, _)| k == defs.bits)
         }
         Some((q, at)) => defs.trait_at(*at, q) == Some(defs.bits),
     };
@@ -707,7 +707,7 @@ pub(crate) fn is_float_call(defs: &Defs, call: &Call) -> bool {
         && call.args.len() == 1
         && defs.function(at, name).is_none()
         && defs.struct_at(at, name).is_none()
-        && defs.trait_fns_at(at, name).is_none()
+        && defs.trait_fns_at(at, name).next().is_none()
 }
 
 /// What is wanted of the side of an operator beside a float that its use
@@ -783,7 +783,7 @@ pub(super) fn narrowing(defs: &Defs, call: &Call) -> Option<Narrowing> {
     let (at, name) = (call.name_pos, call.callee.as_str());
     let taken = defs.function(at, name).is_some()
         || defs.struct_at(at, name).is_some()
-        || defs.trait_fns_at(at, name).is_some();
+        || defs.trait_fns_at(at, name).next().is_some();
     (call.qualifier.is_none() && !taken).then_some(named)
 }
 

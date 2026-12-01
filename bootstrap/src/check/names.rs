@@ -12,7 +12,6 @@ pub(super) fn renamed_tokens(
     tokens: &[crate::lexer::Token],
     rename: &dyn Fn(&str) -> Option<String>,
     through: &HashMap<String, HashMap<String, String>>,
-    record: &mut dyn FnMut(crate::diag::Pos, &str, &str),
 ) -> Vec<crate::lexer::Token> {
     use crate::lexer::{Piece, Tok, Token};
     // The depth of parentheses inside the parameters of a function, which is 0
@@ -176,7 +175,6 @@ pub(super) fn renamed_tokens(
                         Tok::Ident(member.cloned().unwrap_or_default())
                     }
                     Some(to) if !after_dot && !labelled && !case_defined && !is_parameter => {
-                        record(t.pos, name, &to);
                         Tok::Ident(to)
                     }
                     _ => t.tok.clone(),
@@ -186,9 +184,7 @@ pub(super) fn renamed_tokens(
                 pieces
                     .iter()
                     .map(|p| match p {
-                        Piece::Expr(inner) => {
-                            Piece::Expr(renamed_tokens(inner, rename, through, record))
-                        }
+                        Piece::Expr(inner) => Piece::Expr(renamed_tokens(inner, rename, through)),
                         text => text.clone(),
                     })
                     .collect(),
@@ -236,6 +232,8 @@ pub(super) struct Naming {
     pub(super) standard: bool,
     /// The names the module writes as they are.
     pub(super) kept: super::Set<String>,
+    /// The names the file that is built lists from this module, as they are.
+    pub(super) entry_imported: Vec<String>,
     /// The names the file that is built gives the module's names with `as`.
     pub(super) aliased: Vec<(String, String)>,
     /// What the module lists from other modules, as it writes each, as the
@@ -328,14 +326,10 @@ impl Naming {
     }
 }
 
-/// How each name of each module was written, and what each module calls what,
-/// so that the name a place means is told from what the module wrote there.
+/// What each module calls what, so that the name a place means is told from
+/// what the module wrote there.
 #[derive(Default)]
 pub(super) struct Resolution {
-    /// The name each rewritten token was written as, by its place and the name
-    /// it was rewritten to, since a name the parser makes up may share the place
-    /// of a token. Only a debug build keeps it.
-    pub(super) written: HashMap<(crate::diag::Pos, String), String>,
     /// What each module calls what, by the module's number.
     pub(super) modules: Modules,
 }
@@ -370,18 +364,6 @@ impl<'m> IntoIterator for &'m Modules {
 }
 
 impl Resolution {
-    /// The name as the module wrote it at `pos`, where `text` is what the
-    /// tokens say.
-    pub(super) fn written_at<'s>(&'s self, pos: crate::diag::Pos, text: &'s str) -> &'s str {
-        // Only a debug build keeps what was rewritten.
-        if self.written.is_empty() {
-            return text;
-        }
-        self.written
-            .get(&(pos, text.to_string()))
-            .map_or(text, String::as_str)
-    }
-
     /// A place as a person reads it: the line and the column in the file, and
     /// for a place in a module the module's file before them, so that a place
     /// in the library never shows as the number it is kept by.
@@ -416,8 +398,8 @@ impl Resolution {
         }
     }
 
-    /// What `get` finds for the name `text` at `pos`, asked as `key` asks for the
-    /// key and without making it as a string unless it is very long.
+    /// What `get` finds for the name `text` at `pos`, without making the key as
+    /// a string unless it is very long.
     pub(super) fn find<R>(
         &self,
         pos: crate::diag::Pos,
@@ -425,24 +407,23 @@ impl Resolution {
         get: &dyn Fn(&str) -> Option<R>,
     ) -> Option<R> {
         // The file that is built writes each name as it is.
-        if pos.line < super::STEP && self.written.is_empty() {
+        if pos.line < super::STEP {
             return get(text);
         }
-        let written = self.written_at(pos, text);
         let Some(module) = self.modules.get(&(pos.line / super::STEP)) else {
-            return get(written);
+            return get(text);
         };
-        if let Some((_, to, _)) = module.imports.iter().find(|(from, _, _)| from == written) {
+        if let Some((_, to, _)) = module.imports.iter().find(|(from, _, _)| from == text) {
             return get(to);
         }
-        if module.standard && written.starts_with("__") {
-            return get(written);
+        if module.standard && text.starts_with("__") {
+            return get(text);
         }
         // The name the module defines it as, made in a buffer, which is the
         // name of most of what a module calls that is not listed: one that the
         // file writes as it is, or with `as`, is asked for after it.
         let mut buffer = [0u8; 160];
-        let (a, b) = (written.as_bytes(), module.name.as_bytes());
+        let (a, b) = (text.as_bytes(), module.name.as_bytes());
         let n = a.len() + 1 + b.len();
         if n <= buffer.len() {
             buffer[..a.len()].copy_from_slice(a);
@@ -451,42 +432,12 @@ impl Resolution {
             if let Some(found) = std::str::from_utf8(&buffer[..n]).ok().and_then(get) {
                 return Some(found);
             }
-        } else if let Some(found) = get(&module.final_name(written)) {
+        } else if let Some(found) = get(&module.final_name(text)) {
             return Some(found);
         }
-        match module.aliased.iter().find(|(from, _)| from == written) {
-            Some((_, alias)) => get(alias).or_else(|| get(written)),
-            None => get(written),
-        }
-    }
-
-    /// What the name `text` at `pos` is called in the file that holds every
-    /// module, from what the module that wrote it calls what, where it names
-    /// what is not a type. `exists` says whether the file has an item of a
-    /// kind that is wanted with the name it is asked about, which tells a name
-    /// the module defines from one it does not.
-    pub(super) fn key<'s>(
-        &'s self,
-        pos: crate::diag::Pos,
-        text: &'s str,
-        exists: &dyn Fn(&str) -> bool,
-    ) -> std::borrow::Cow<'s, str> {
-        use std::borrow::Cow;
-        let written = self.written_at(pos, text);
-        let Some(module) = self.modules.get(&(pos.line / super::STEP)) else {
-            return Cow::Borrowed(written);
-        };
-        if let Some((_, to, _)) = module.imports.iter().find(|(from, _, _)| from == written) {
-            return Cow::Borrowed(to);
-        }
-        if module.standard && written.starts_with("__") {
-            return Cow::Borrowed(written);
-        }
-        let own = module.final_name(written);
-        if own != written && exists(&own) {
-            Cow::Owned(own)
-        } else {
-            Cow::Borrowed(written)
+        match module.aliased.iter().find(|(from, _)| from == text) {
+            Some((_, alias)) => get(alias).or_else(|| get(text)),
+            None => get(text),
         }
     }
 }
