@@ -2862,7 +2862,7 @@ fn check_file(
         let names = Names::of(&file);
         let Some(start_at) = names
             .functions
-            .get_in(0, START)
+            .get_prelude(START)
             .or_else(|| names.functions.get_in(0, "main"))
         else {
             break;
@@ -3048,7 +3048,7 @@ fn check_file(
     }
     check_groups(&file, &resolution, &effect_names, &mut errors);
     declarations(&file, &resolution, &effect_names, main, &mut errors);
-    let start_at = function_names.get_in(0, START).unwrap_or(main);
+    let start_at = function_names.get_prelude(START).unwrap_or(main);
     let names = Names {
         functions: function_names,
         types,
