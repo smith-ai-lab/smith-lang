@@ -41,6 +41,7 @@ impl<'a> Checker<'a> {
             proofs: Vec::new(),
             call_proofs: HashMap::new(),
             parts: Vec::new(),
+            has_hole: false,
         };
         // What the proof's caller owes is what it knows.
         for requirement in &def.requires {
@@ -70,6 +71,17 @@ impl<'a> Checker<'a> {
     fn proof_block(&mut self, body: &mut Body<'a>, stmts: &'a [Stmt], names: &mut Vec<String>) {
         match stmts {
             [Stmt::Expr(Expr::Name { name, .. })] if name == "same" => {}
+            [Stmt::Expr(Expr::Hole { name, pos })] => {
+                body.has_hole = true;
+                if let Some(statement) = body
+                    .f
+                    .and_then(|f| f.result.as_ref())
+                    .and_then(|t| t.statement.as_deref())
+                {
+                    let goal = proof::written_contract(&|_| None, statement);
+                    self.record_proof_hole(*pos, name, goal);
+                }
+            }
             // A proof given before, which proves what it proves.
             [Stmt::Expr(Expr::Name { name, .. })] if names.contains(name) => {}
             [Stmt::Expr(Expr::Call(c))] if c.callee == "arith" && c.qualifier.is_none() => {

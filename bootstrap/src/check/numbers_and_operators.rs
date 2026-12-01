@@ -1461,6 +1461,11 @@ impl<'a> Checker<'a> {
                 ));
                 return Ty::Unknown;
             }
+            Want::Proof => {
+                self.errors
+                    .push(Error::new(pos, "this is a float, where a proof is needed"));
+                return Ty::Unknown;
+            }
         };
         if float.bits_of(text, negative).is_none() {
             self.errors.push(Error::new(
@@ -1497,6 +1502,11 @@ impl<'a> Checker<'a> {
                     pos,
                     format!("this is a number, where {needed} is needed"),
                 ));
+                return Ty::Unknown;
+            }
+            Want::Proof => {
+                self.errors
+                    .push(Error::new(pos, "this is a number, where a proof is needed"));
                 return Ty::Unknown;
             }
         };

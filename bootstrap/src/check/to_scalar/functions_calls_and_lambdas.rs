@@ -109,7 +109,8 @@ pub(super) fn stops(body: &[Stmt], breaks: bool, returns: bool) -> bool {
             | Expr::Number { .. }
             | Expr::Float { .. }
             | Expr::Name { .. }
-            | Expr::Unbuilt { .. } => false,
+            | Expr::Unbuilt { .. }
+            | Expr::Hole { .. } => false,
         }
     }
     values(body).any(|e| one(e, breaks, returns))

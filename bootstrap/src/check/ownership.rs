@@ -1248,9 +1248,11 @@ impl<'a> Walk<'a> {
             }
         }
         match e {
-            Expr::Text { .. } | Expr::Number { .. } | Expr::Float { .. } | Expr::Unbuilt { .. } => {
-                None
-            }
+            Expr::Text { .. }
+            | Expr::Number { .. }
+            | Expr::Float { .. }
+            | Expr::Unbuilt { .. }
+            | Expr::Hole { .. } => None,
             Expr::Interp { parts, .. } => {
                 for part in parts {
                     if let Part::Expr(value) = part {

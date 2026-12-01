@@ -1973,6 +1973,7 @@ impl<'a> Lowering<'a> {
         let defs = typed.defs;
         match expr {
             Expr::Unbuilt { .. } => unreachable!("what is not built is an error"),
+            Expr::Hole { .. } => unreachable!("a program with a hole is not built"),
             Expr::Text { text, .. } => (Ty::Text, self.text(out, text)),
             Expr::Number {
                 magnitude,

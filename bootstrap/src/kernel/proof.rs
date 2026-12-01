@@ -51,6 +51,10 @@ impl Check<'_> {
                 ..
             } => self.same(owed),
             Kind::Call {
+                callee: Callee::Step(Step::Hole),
+                ..
+            } => Ok(()),
+            Kind::Call {
                 callee: Callee::Step(Step::Arith),
                 args,
             } => self.arith(args, owed),

@@ -20,6 +20,7 @@ const USAGE: &str =
        smith [--timings] <task> [--<flag> <value>...]
        smith [--timings] run [--target <target>] [<file>.smith [<word>...]]
        smith [--timings] check [<file>.smith]
+       smith [--timings] hole [<file>.smith]
        smith [--timings] test [<file>_test.smith] [--name <text>] [--seed <n>]
        smith [--timings] --watch <command>
        smith --version";
@@ -132,8 +133,9 @@ fn command(args: &[OsString]) -> Result<ExitCode, String> {
             run_to_the_end(&executable, &request.words)
         }
         "check" => check(rest, timings),
+        "hole" => hole(rest, timings),
         "test" => test(rest, timings),
-        "new" | "fmt" | "vendor" | "hole" | "find" | "deps" | "cost" => {
+        "new" | "fmt" | "vendor" | "find" | "deps" | "cost" => {
             Err(format!("smith {name} is not supported yet"))
         }
         task => run_task(task, rest, timings),
@@ -263,6 +265,48 @@ fn check_reading(
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// Reports each `hole(name)` in the entry, `main.smith` unless a file is
+/// named, in the order they are written.
+fn hole(args: &[OsString], timings: bool) -> Result<ExitCode, String> {
+    let mut entry = None;
+    for arg in args {
+        let arg = text(arg)?;
+        if arg == "--timings" || arg == "--watch" {
+            return Err(flag_of_smith(arg, "hole"));
+        } else if arg.starts_with("--") {
+            return Err(format!("unknown flag `{arg}`\n{USAGE}"));
+        } else if entry.is_some() {
+            return Err(format!("only one file can be checked\n{USAGE}"));
+        } else {
+            entry = Some(PathBuf::from(arg));
+        }
+    }
+    let entry = entry.unwrap_or_else(|| PathBuf::from("main.smith"));
+    let (_, source) = read_entry(&entry)?;
+    let files = Files::in_current_folder(&entry)?;
+    let project = files.project();
+    let mut stages = Timings::new();
+    match smith::holes_project_timed(&source, &project, &mut stages) {
+        Ok(holes) => {
+            let report = files.render(&entry.to_string_lossy(), &source, &holes);
+            print!("{report}");
+            if timings {
+                eprintln!("{}", stages.report());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(errors) => {
+            let mut report = files.render(&entry.to_string_lossy(), &source, &errors);
+            if timings {
+                report.push_str(&stages.report());
+                report.push('\n');
+            }
+            eprint!("{report}");
+            Ok(ExitCode::FAILURE)
+        }
+    }
 }
 
 /// `smith test`: runs the tests of every file of tests below the folder,

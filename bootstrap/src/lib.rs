@@ -138,7 +138,14 @@ pub fn check_timed(
     source: &[u8],
     timings: &mut Timings,
 ) -> Result<Vec<diag::Error>, Vec<diag::Error>> {
-    checked(source, timings).map(|checked| in_order(checked.warnings))
+    checked_only_in(source, &check::Library::standard(), timings).map(check_reports)
+}
+
+/// The `hole(name)` reports of a source file, in the order they are written,
+/// or the errors `compile` reports before a target is involved.
+pub fn holes(source: &[u8]) -> Result<Vec<diag::Error>, Vec<diag::Error>> {
+    checked_only_in(source, &check::Library::standard(), &mut Timings::new())
+        .map(|checked| in_order(checked.holes.into_iter().map(|h| h.report).collect()))
 }
 
 /// Where a project's modules are.
@@ -185,7 +192,25 @@ pub fn check_project_timed(
     project: &Project,
     timings: &mut Timings,
 ) -> Result<Vec<diag::Error>, Vec<diag::Error>> {
-    checked_in(source, &project.library(), timings).map(|checked| in_order(checked.warnings))
+    checked_only_in(source, &project.library(), timings).map(check_reports)
+}
+
+/// The `hole(name)` reports of a file that imports the modules of a project,
+/// in the order they are written, or the errors found before a target is
+/// involved.
+pub fn holes_project_timed(
+    source: &[u8],
+    project: &Project,
+    timings: &mut Timings,
+) -> Result<Vec<diag::Error>, Vec<diag::Error>> {
+    checked_only_in(source, &project.library(), timings)
+        .map(|checked| in_order(checked.holes.into_iter().map(|h| h.report).collect()))
+}
+
+fn check_reports(checked: check::Checked) -> Vec<diag::Error> {
+    let mut all = checked.warnings;
+    all.extend(checked.holes.into_iter().map(|h| h.report));
+    in_order(all)
 }
 
 /// The errors, or else the warnings, found in reading the file of a module
@@ -392,6 +417,23 @@ fn checked_in(
     library: &check::Library,
     timings: &mut Timings,
 ) -> Result<check::Checked, Vec<diag::Error>> {
+    checked_in_mode(source, library, timings, true)
+}
+
+fn checked_only_in(
+    source: &[u8],
+    library: &check::Library,
+    timings: &mut Timings,
+) -> Result<check::Checked, Vec<diag::Error>> {
+    checked_in_mode(source, library, timings, false)
+}
+
+fn checked_in_mode(
+    source: &[u8],
+    library: &check::Library,
+    timings: &mut Timings,
+    build: bool,
+) -> Result<check::Checked, Vec<diag::Error>> {
     let tokens = timings
         .stage("lex", || lexer::lex(source))
         .map_err(in_order)?;
@@ -402,7 +444,13 @@ fn checked_in(
         file.unbuilt.extend(unbuilt);
         with_function_args(&mut file, source);
         timings
-            .stage("check", || check::check(file, library))
+            .stage("check", || {
+                if build {
+                    check::check(file, library)
+                } else {
+                    check::check_only(file, library)
+                }
+            })
             .map_err(in_order)
     })
     .map_err(in_order)

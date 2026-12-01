@@ -871,6 +871,14 @@ impl<'a> Typed<'a> {
                 core::Type::Nothing,
                 *pos,
             )),
+            [Stmt::Expr(Expr::Hole { pos, .. })] => Some(Term::new(
+                Kind::Call {
+                    callee: Callee::Step(core::Step::Hole),
+                    args: Vec::new(),
+                },
+                core::Type::Nothing,
+                *pos,
+            )),
             [Stmt::Expr(Expr::Name { name, pos })] => Some(Term::new(
                 Kind::Name(name.clone()),
                 core::Type::Nothing,
