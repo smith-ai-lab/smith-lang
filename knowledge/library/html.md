@@ -4,11 +4,11 @@ title: HTML
 description: std.html, with which a page is written as calls of plain functions, one for each element, that write the page as they run, with every text escaped and every link one that runs no code, and render, which gives the page as an Html.
 status: partial
 built:
-  - "`std.html` declares the effect `markup`, which a page is written through as it runs, with `text`, which writes a text with `<`, `>`, `&`, `\"`, and `'` written as `&lt;`, `&gt;`, `&amp;`, `&quot;`, and `&#39;` before any handler is given it, and `insert`, which puts an `Html` inside the page being written"
-  - "`render`, the handler of `markup`, which keeps the page in a `Text` its operations append to and gives it as an `Html`, whose field is private to `std.html`, and which has `Fmt`, so `print(\"{page}\")` writes the page as its text"
+  - "`std.html` declares the effect `markup`, which a page is written through as it runs, with `text`, which writes a text with `<`, `>`, `&`, `\"`, and `'` written as `&lt;`, `&gt;`, `&amp;`, `&quot;`, and `&#39;`, and `insert`, which puts an `Html` inside the page being written"
+  - "`render`, the handler of `markup`, which keeps the page in a `Text` its operations append to, escaping text nodes and attribute values directly into it, and gives it as an `Html`, whose field is private to `std.html`, and which has `Fmt`, so `print(\"{page}\")` writes the page as its text"
   - "the operations of `markup` are private to `std.html`: a program that imports one, or handles `markup`, is refused, so `render` is the only handler and no function writes a text as HTML"
   - "a tag stays open until something that is not an attribute is written, so an attribute follows the tag it belongs to, and a handler answers `markup` with the operations `start`, `attribute`, `emit`, `include`, `void`, and `end`"
-  - "the elements `html`, `head`, `title`, `body`, `h1`, `h2`, `p`, `b`, `span`, `ul`, `li`, `article`, and `a`, each one function that takes its attributes by name, after the `;` of its parameters, and a block as its one parameter by position, as `h1 { text(\"Hi\") }`, with text written only by `text`, and `br` and `input`, which hold nothing and take no block, with attributes by name, each written only when it is given and not empty; every function that writes a page carries `alloc`"
+  - "the elements `html`, `head`, `title`, `body`, `h1`, `h2`, `p`, `b`, `span`, `ul`, `li`, `article`, and `a`, each one function that takes its attributes by name, after the `;` of its parameters, and a block as its one parameter by position, as `h1 { text(\"Hi\") }`, with text written only by `text`, and `br` and `input`, which hold nothing and take no block, with attributes by name, each written only when it is given and not empty; `text` and every element carry `markup` alone, while `render` carries `alloc`"
   - "`Link`, which `a` takes as its `href`, made by `link` from a link written out, which is refused where it is written when it holds a space or a control character or has a scheme but `http`, `https`, or `mailto`, and by `check_link` from a text known when the program runs, as a `Result` with a `LinkError`; no element has `src` yet"
   - "not `div`, whose name the prelude holds for division, not `attr`, whose name is a text written in the source and checked when the program is built, which waits on functions over code"
 ---
@@ -60,9 +60,9 @@ A block is statements and gives no value, so what an element holds is never the 
 An attribute is a parameter after the `;`, so it is given by name, and the name of one is checked when the program is built.
 
 ```
-fn p(block: fn() <markup>; class: str = "", id: str = "") <markup, alloc>
-fn a(block: fn() <markup>; href: Link, class: str = "", id: str = "") <markup, alloc>
-fn input(; name: str = "", placeholder: str = "", type: str = "", value: str = "", class: str = "", id: str = "") <markup, alloc>
+fn p(block: fn() <markup>; class: str = "", id: str = "") <markup>
+fn a(block: fn() <markup>; href: Link, class: str = "", id: str = "") <markup>
+fn input(; name: str = "", placeholder: str = "", type: str = "", value: str = "", class: str = "", id: str = "") <markup>
 ```
 
 ```
@@ -136,7 +136,7 @@ A part of a page is a function that carries the effect `markup`, which every ele
 
 ```
 // One note of the list.
-fn note_card(note: Note) <markup, alloc> {
+fn note_card(note: Note) <markup> {
   article(class: "card") {
     h2 { text(note.title) }
     p { text(note.body) }
@@ -210,7 +210,7 @@ fn note_page(id: str) -> Result[Html, str] <alloc, store> {
 A component that meets a failure handles it where it is, and writes what stands in its place.
 
 ```
-fn note_card(id: str) <markup, alloc, store> {
+fn note_card(id: str) <markup, store> {
   match load(id) {
     .ok(note) { h2 { text(note.title) } }
     .err(e) { p(class: "missing") { text("This note is gone.") } }
@@ -252,7 +252,7 @@ A file imports each element it uses, as any name, or imports the module and writ
 | `link("/notes/7")` | A `Link` from a link written out, checked where the program is built |
 | `check_link(text)` | A `Result` of a `Link` or a `LinkError` from a text known when the program runs |
 | `attr("data-id", "7")` | An attribute the library has no parameter for |
-| `fn card(n: Note) <markup, alloc>` | A component |
+| `fn card(n: Note) <markup>` | A component |
 | `fn layout(inside: fn() <markup>)` | A component that takes its caller's content |
 | `render() { ... }` | The page its block writes, as an `Html` |
 | `insert(page)` | An `Html` put inside another |

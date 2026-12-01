@@ -27,9 +27,6 @@ fn entity(b: Byte) -> str {
   }
 }
 
-// The text as HTML holds it as text and nothing else: `<`, `>`, `&`, `"`, and
-// `'` are written as entities, and every other byte as it is. The bytes between
-// two that are escaped are written together.
 // A page, which only `render` makes.
 pub struct Html {
   page: str
@@ -139,22 +136,21 @@ pub fn check_link(t: str) -> Result[Link, LinkError] {
 
 // What a page is written through, as it runs. A tag is left open until
 // something that is not an attribute is written, so that `attribute` may
-// follow `start`. A handler writes what it is given as it is: the texts are
-// escaped by `text` and by the elements, before they reach it.
+// follow `start`. `render` escapes text nodes and attribute values directly
+// into its accumulator, so callers carry only `markup` and not `alloc`.
 pub effect markup {
   fn start(tag: str)
   fn attribute(name: str, value: str)
-  fn emit(escaped: str)
+  fn emit(s: str)
   fn include(page: Html)
   fn void()
   fn end(tag: str)
 }
 
-// The text as HTML holds it as text and nothing else: `<`, `>`, `&`, `"`, and
-// `'` are written as entities, and every other byte as it is. The bytes between
-// two that are escaped are written together.
-pub fn escape(s: str) -> str <alloc> {
-  mut t = new_text()
+// Appends `s` to `to` as HTML holds it as text and nothing else: `<`, `>`,
+// `&`, `"`, and `'` are written as entities, and every other byte as it is.
+// The bytes between two that are escaped are written together.
+fn escape_into(to: mut Text, s: str) <alloc> {
   mut from: Nat = 0
   loop i in 0..s.size
     invariant from <= i
@@ -165,18 +161,26 @@ pub fn escape(s: str) -> str <alloc> {
     // Only a byte below 128 is escaped, and such a byte is a character of
     // its own, so a run ends before it and the next begins after it.
     if b < 128 and written.size > 0 {
-      run(mut t, s, from, i)
-      append(mut t, written)
+      run(mut to, s, from, i)
+      append(mut to, written)
       from = i + 1
     }
   }
-  run(mut t, s, from, s.size)
+  run(mut to, s, from, s.size)
+}
+
+// The text as HTML holds it as text and nothing else: `<`, `>`, `&`, `"`, and
+// `'` are written as entities, and every other byte as it is. The bytes between
+// two that are escaped are written together.
+pub fn escape(s: str) -> str <alloc> {
+  mut t = new_text()
+  escape_into(mut t, s)
   finish(take t)
 }
 
 // A text among other elements, written so that it is text and nothing else.
-pub fn text(s: str) <markup, alloc> {
-  emit(escape(s))
+pub fn text(s: str) <markup> {
+  emit(s)
 }
 
 // A page put inside the one that is being written.
@@ -208,12 +212,12 @@ pub fn render(writes: fn() <markup>) -> Html <alloc> {
       append(mut acc, " ")
       append(mut acc, name)
       append(mut acc, "=\"")
-      append(mut acc, value)
+      escape_into(mut acc, value)
       append(mut acc, "\"")
     },
-    emit: fn(escaped) {
+    emit: fn(s) {
       closed(mut acc, open)
-      append(mut acc, escaped)
+      escape_into(mut acc, s)
       open = false
     },
     include: fn(page) {
@@ -238,19 +242,19 @@ pub fn render(writes: fn() <markup>) -> Html <alloc> {
 }
 
 // An attribute written only when it is given, with its value escaped.
-fn given(name: str, value: str) <markup, alloc> {
+fn given(name: str, value: str) <markup> {
   if value.size > 0 {
-    attribute(name, escape(value))
+    attribute(name, value)
   }
 }
 
 // A link that is written as the attribute `name`, which is never empty.
-fn linked(name: str, to: Link) <markup, alloc> {
-  attribute(name, escape(to.target))
+fn linked(name: str, to: Link) <markup> {
+  attribute(name, to.target)
 }
 
 // The attributes every element may have, written after its own.
-fn common(class: str, id: str) <markup, alloc> {
+fn common(class: str, id: str) <markup> {
   given("class", class)
   given("id", id)
 }
@@ -261,92 +265,92 @@ fn holds_block(tag: str, block: fn() <markup>) <markup> {
   end(tag)
 }
 
-pub fn html(block: fn() <markup>; class: str = "", id: str = "") <markup, alloc> {
+pub fn html(block: fn() <markup>; class: str = "", id: str = "") <markup> {
   start("html")
   common(class, id)
   holds_block("html", block)
 }
 
-pub fn head(block: fn() <markup>; class: str = "", id: str = "") <markup, alloc> {
+pub fn head(block: fn() <markup>; class: str = "", id: str = "") <markup> {
   start("head")
   common(class, id)
   holds_block("head", block)
 }
 
-pub fn title(block: fn() <markup>; class: str = "", id: str = "") <markup, alloc> {
+pub fn title(block: fn() <markup>; class: str = "", id: str = "") <markup> {
   start("title")
   common(class, id)
   holds_block("title", block)
 }
 
-pub fn body(block: fn() <markup>; class: str = "", id: str = "") <markup, alloc> {
+pub fn body(block: fn() <markup>; class: str = "", id: str = "") <markup> {
   start("body")
   common(class, id)
   holds_block("body", block)
 }
 
-pub fn h1(block: fn() <markup>; class: str = "", id: str = "") <markup, alloc> {
+pub fn h1(block: fn() <markup>; class: str = "", id: str = "") <markup> {
   start("h1")
   common(class, id)
   holds_block("h1", block)
 }
 
-pub fn h2(block: fn() <markup>; class: str = "", id: str = "") <markup, alloc> {
+pub fn h2(block: fn() <markup>; class: str = "", id: str = "") <markup> {
   start("h2")
   common(class, id)
   holds_block("h2", block)
 }
 
-pub fn p(block: fn() <markup>; class: str = "", id: str = "") <markup, alloc> {
+pub fn p(block: fn() <markup>; class: str = "", id: str = "") <markup> {
   start("p")
   common(class, id)
   holds_block("p", block)
 }
 
-pub fn b(block: fn() <markup>; class: str = "", id: str = "") <markup, alloc> {
+pub fn b(block: fn() <markup>; class: str = "", id: str = "") <markup> {
   start("b")
   common(class, id)
   holds_block("b", block)
 }
 
-pub fn span(block: fn() <markup>; class: str = "", id: str = "") <markup, alloc> {
+pub fn span(block: fn() <markup>; class: str = "", id: str = "") <markup> {
   start("span")
   common(class, id)
   holds_block("span", block)
 }
 
-pub fn ul(block: fn() <markup>; class: str = "", id: str = "") <markup, alloc> {
+pub fn ul(block: fn() <markup>; class: str = "", id: str = "") <markup> {
   start("ul")
   common(class, id)
   holds_block("ul", block)
 }
 
-pub fn li(block: fn() <markup>; class: str = "", id: str = "") <markup, alloc> {
+pub fn li(block: fn() <markup>; class: str = "", id: str = "") <markup> {
   start("li")
   common(class, id)
   holds_block("li", block)
 }
 
-pub fn article(block: fn() <markup>; class: str = "", id: str = "") <markup, alloc> {
+pub fn article(block: fn() <markup>; class: str = "", id: str = "") <markup> {
   start("article")
   common(class, id)
   holds_block("article", block)
 }
 
-pub fn a(block: fn() <markup>; href: Link, class: str = "", id: str = "") <markup, alloc> {
+pub fn a(block: fn() <markup>; href: Link, class: str = "", id: str = "") <markup> {
   start("a")
   linked("href", href)
   common(class, id)
   holds_block("a", block)
 }
 
-pub fn br(; class: str = "", id: str = "") <markup, alloc> {
+pub fn br(; class: str = "", id: str = "") <markup> {
   start("br")
   common(class, id)
   void()
 }
 
-pub fn input(; name: str = "", placeholder: str = "", type: str = "", value: str = "", class: str = "", id: str = "") <markup, alloc> {
+pub fn input(; name: str = "", placeholder: str = "", type: str = "", value: str = "", class: str = "", id: str = "") <markup> {
   start("input")
   given("name", name)
   given("placeholder", placeholder)
