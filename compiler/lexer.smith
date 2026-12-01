@@ -7,7 +7,7 @@ use std.bits (bit_and, u64)
 use std.console (console, print)
 use std.fmt (hex)
 use std.int (saturating_add, saturating_mul, saturating_sub, wrapping_add, wrapping_mul)
-use std.list (freeze, push)
+use std.list (freeze, index_of, push, starts_with)
 use std.utf8 (utf8)
 
 struct Pos {
@@ -171,26 +171,6 @@ fn text_from(bytes: take List[Byte]) -> str {
     .ok(s) { s }
     .err(e) { "" }
   }
-}
-
-fn starts_with(src: List[Byte], at: Nat, p: List[Byte]) -> bool {
-  if at <= src.size and p.size <= src.size - at {
-    mut same = true
-    loop i in 0..p.size {
-      if src[at + i] != p[i] { same = false }
-    }
-    same
-  } else {
-    false
-  }
-}
-
-fn index_of(text: List[Byte], target: Byte) -> Option[Nat] {
-  mut found: Option[Nat] = .none
-  loop i in 0..text.size {
-    if found == .none and text[i] == target { found = .some(i) }
-  }
-  found
 }
 
 // ---- characters ----
@@ -556,9 +536,9 @@ fn first_why(a: Option[str], b: Option[str]) -> Option[str] {
 // lexical rules say, or none when it is.
 fn check_number(text: str) -> Option[str] <alloc> {
   bytes = text.bytes
-  if text.size >= 2 and text[0] == '0' and text[1] == 'x' {
+  if starts_with(text, "0x") {
     digits(part(bytes, 2, text.size), 16, "hexadecimal")
-  } else if text.size >= 2 and text[0] == '0' and text[1] == 'b' {
+  } else if starts_with(text, "0b") {
     digits(part(bytes, 2, text.size), 2, "binary")
   } else {
     mantissa_end = match index_of(text, 'e') {
@@ -611,7 +591,7 @@ fn number(lx: take Lexer, start: Pos) -> Lexer <alloc> {
   // The sign of an exponent belongs to the number.
   so_far = text_of(next.src, from, next.at)
   last = if so_far.size > 0 { so_far[so_far.size - 1] } else { 0 }
-  is_hex = so_far.size >= 2 and so_far[0] == '0' and so_far[1] == 'x'
+  is_hex = starts_with(so_far, "0x")
   if (last == 'e' or last == 'E') and not is_hex {
     match byte_at(next.src, next.at) {
       .some(sign) {
@@ -687,68 +667,69 @@ fn character(lx: take Lexer, start: Pos) -> Lexer <alloc> {
 // ---- punctuation ----
 
 // The punctuation that starts at `at`, longest first, and how long it is.
-fn punct_at(src: List[Byte], at: Nat) -> Option[(Punct, Nat)] {
-  if starts_with(src, at, "..") {
+fn punct_at(src: Slice[Byte], at: Nat) -> Option[(Punct, Nat)] {
+  rest = part(src, at, src.size)
+  if starts_with(rest, "..") {
     .some((.dot_dot, 2))
-  } else if starts_with(src, at, "->") {
+  } else if starts_with(rest, "->") {
     .some((.arrow, 2))
-  } else if starts_with(src, at, "+=") {
+  } else if starts_with(rest, "+=") {
     .some((.plus_equal, 2))
-  } else if starts_with(src, at, "-=") {
+  } else if starts_with(rest, "-=") {
     .some((.minus_equal, 2))
-  } else if starts_with(src, at, "*=") {
+  } else if starts_with(rest, "*=") {
     .some((.star_equal, 2))
-  } else if starts_with(src, at, "/=") {
+  } else if starts_with(rest, "/=") {
     .some((.slash_equal, 2))
-  } else if starts_with(src, at, "==") {
+  } else if starts_with(rest, "==") {
     .some((.equal_equal, 2))
-  } else if starts_with(src, at, "!=") {
+  } else if starts_with(rest, "!=") {
     .some((.bang_equal, 2))
-  } else if starts_with(src, at, "<=") {
+  } else if starts_with(rest, "<=") {
     .some((.less_equal, 2))
-  } else if starts_with(src, at, ">=") {
+  } else if starts_with(rest, ">=") {
     .some((.greater_equal, 2))
-  } else if starts_with(src, at, "(") {
+  } else if starts_with(rest, "(") {
     .some((.open_paren, 1))
-  } else if starts_with(src, at, ")") {
+  } else if starts_with(rest, ")") {
     .some((.close_paren, 1))
-  } else if starts_with(src, at, "[") {
+  } else if starts_with(rest, "[") {
     .some((.open_bracket, 1))
-  } else if starts_with(src, at, "]") {
+  } else if starts_with(rest, "]") {
     .some((.close_bracket, 1))
-  } else if starts_with(src, at, "\{") {
+  } else if starts_with(rest, "\{") {
     .some((.open_brace, 1))
-  } else if starts_with(src, at, "\}") {
+  } else if starts_with(rest, "\}") {
     .some((.close_brace, 1))
-  } else if starts_with(src, at, ",") {
+  } else if starts_with(rest, ",") {
     .some((.comma, 1))
-  } else if starts_with(src, at, ":") {
+  } else if starts_with(rest, ":") {
     .some((.colon, 1))
-  } else if starts_with(src, at, ".") {
+  } else if starts_with(rest, ".") {
     .some((.dot, 1))
-  } else if starts_with(src, at, "=") {
+  } else if starts_with(rest, "=") {
     .some((.equal, 1))
-  } else if starts_with(src, at, "<") {
+  } else if starts_with(rest, "<") {
     .some((.less, 1))
-  } else if starts_with(src, at, ">") {
+  } else if starts_with(rest, ">") {
     .some((.greater, 1))
-  } else if starts_with(src, at, "+") {
+  } else if starts_with(rest, "+") {
     .some((.plus, 1))
-  } else if starts_with(src, at, "-") {
+  } else if starts_with(rest, "-") {
     .some((.minus, 1))
-  } else if starts_with(src, at, "*") {
+  } else if starts_with(rest, "*") {
     .some((.star, 1))
-  } else if starts_with(src, at, "/") {
+  } else if starts_with(rest, "/") {
     .some((.slash, 1))
-  } else if starts_with(src, at, "@") {
+  } else if starts_with(rest, "@") {
     .some((.at_sign, 1))
-  } else if starts_with(src, at, "^") {
+  } else if starts_with(rest, "^") {
     .some((.caret, 1))
-  } else if starts_with(src, at, "!") {
+  } else if starts_with(rest, "!") {
     .some((.bang, 1))
-  } else if starts_with(src, at, "%") {
+  } else if starts_with(rest, "%") {
     .some((.percent, 1))
-  } else if starts_with(src, at, ";") {
+  } else if starts_with(rest, ";") {
     .some((.semicolon, 1))
   } else {
     .none

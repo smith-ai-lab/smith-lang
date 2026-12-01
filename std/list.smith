@@ -15,3 +15,51 @@ pub fn copy[T: Copy](list: List[T]) -> List[T] <alloc> {
 pub fn freeze[T](list: take List[T]) -> Slice[T] {
   __freeze(list)
 }
+
+pub fn contains[T: Eq](xs: List[T], x: T) -> bool {
+  loop i in 0..xs.size {
+    if xs[i] == x { return true }
+  }
+  false
+}
+
+pub fn index_of[T: Eq](xs: List[T], x: T) -> Option[Nat] {
+  loop i in 0..xs.size {
+    if xs[i] == x { return .some(i) }
+  }
+  .none
+}
+
+pub fn starts_with[T: Eq](xs: List[T], prefix: List[T]) -> bool {
+  if prefix.size > xs.size { return false }
+  loop i in 0..prefix.size {
+    if xs[i] != prefix[i] { return false }
+  }
+  true
+}
+
+pub fn ends_with[T: Eq](xs: List[T], suffix: List[T]) -> bool {
+  if suffix.size > xs.size { return false }
+  offset = xs.size - suffix.size
+  loop i in 0..suffix.size {
+    if xs[offset + i] != suffix[i] { return false }
+  }
+  true
+}
+
+pub fn find[T: Eq](xs: List[T], part: List[T]) -> Option[Nat] {
+  if part.size > xs.size { return .none }
+  if part.size == 0 { return .some(0) }
+  last = xs.size - part.size
+  loop at in 0..last + 1 {
+    mut same = true
+    loop j in 0..part.size {
+      if xs[at + j] != part[j] {
+        same = false
+        break
+      }
+    }
+    if same { return .some(at) }
+  }
+  .none
+}
