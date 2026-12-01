@@ -71,6 +71,10 @@ pub const ONCE: &[Test] = &[
         "a_result_that_is_a_type_is_read_as_a_type_still",
         a_result_that_is_a_type_is_read_as_a_type_still,
     ),
+    (
+        "size_of_append_is_proven_by_induction_on_b_and_its_caller_has_the_fact",
+        size_of_append_is_proven_by_induction_on_b_and_its_caller_has_the_fact,
+    ),
 ];
 
 fn messages(source: &str) -> Vec<String> {
@@ -467,3 +471,183 @@ fn replace_puts_the_right_side_of_an_equality_where_the_left_side_is_written_in_
     let found = messages(&format!("{}{MAIN}", CHAIN.replace("opened_a = unfold(a(n))\n  q = replace(opened_b, opened_a)", "q = replace(opened_b, opened_a)\n  opened_a = unfold(a(n))")));
     assert!(!found.is_empty(), "{found:?}");
 }
+
+const SIZE_OF_APPEND: &str = "use std.list (push, freeze)\nuse std.console (console, print)\n\n\
+fn append(a: take List[Byte], b: Slice[Byte]) -> List[Byte] <alloc>\n  decreases b.size\n{\n  if b.size == 0 {\n    a\n  } else {\n    mut joined = append(take a, b[..b.size - 1])\n    push(mut joined, b[b.size - 1])\n    joined\n  }\n}\n\n\
+fn size_of_append(a: List[Byte], b: Slice[Byte]) -> append(a, b).size == a.size + b.size\n  decreases b.size\n{\n  if b.size == 0 {\n    opened = unfold(append(a, b))\n    arith(opened)\n  } else {\n    earlier = size_of_append(a, b[..b.size - 1])\n    opened = unfold(append(a, b))\n    arith(earlier, opened)\n  }\n}\n\n\
+fn size_of_append_three(a: List[Byte], b: Slice[Byte], c: Slice[Byte]) -> append(append(a, b), c).size == a.size + b.size + c.size {\n  first = size_of_append(a, b)\n  second = size_of_append(append(a, b), c)\n  arith(first, second)\n}\n\n\
+fn needs_size(a: take List[Byte], b: Slice[Byte], p: append(a, b).size == a.size + b.size) -> List[Byte] <alloc> {\n  append(take a, b)\n}\n\n\
+fn main() <console, alloc> {\n  xs: List[Byte] = [1, 2]\n  ys: Slice[Byte] = freeze([3])\n  p = size_of_append(xs, ys)\n  joined = needs_size(take xs, ys, p)\n  print(\"{joined.size}\")\n}\n";
+
+fn append_refused(change: impl Fn(&str) -> String) -> Vec<String> {
+    match check(change(SIZE_OF_APPEND).as_bytes()) {
+        Ok(_) => Vec::new(),
+        Err(errors) => errors.into_iter().map(|e| e.message).collect(),
+    }
+}
+
+/// `size_of_append` compiles by induction on `b.size` using list-equality size
+/// and case equalities/inequalities in `arith`, a caller has the proven fact,
+/// any changed/dropped/swapped step is refused stating the statement owed, and
+/// no executable holds the proof.
+fn size_of_append_is_proven_by_induction_on_b_and_its_caller_has_the_fact() {
+    let found = append_refused(|s| s.to_string());
+    assert!(found.is_empty(), "{found:?}");
+
+    // Flipping the condition to `if b.size != 0` also works in both cases:
+    // `arith` uses `b.size != 0` in the first branch and `b.size == 0` in the second.
+    let found = append_refused(|s| {
+        s.replace(
+            "  if b.size == 0 {\n    a\n  } else {\n    mut joined = append(take a, b[..b.size - 1])\n    push(mut joined, b[b.size - 1])\n    joined\n  }",
+            "  if b.size != 0 {\n    mut joined = append(take a, b[..b.size - 1])\n    push(mut joined, b[b.size - 1])\n    joined\n  } else {\n    a\n  }",
+        )
+        .replace(
+            "  if b.size == 0 {\n    opened = unfold(append(a, b))\n    arith(opened)\n  } else {\n    earlier = size_of_append(a, b[..b.size - 1])\n    opened = unfold(append(a, b))\n    arith(earlier, opened)\n  }",
+            "  if b.size != 0 {\n    earlier = size_of_append(a, b[..b.size - 1])\n    opened = unfold(append(a, b))\n    arith(earlier, opened)\n  } else {\n    opened = unfold(append(a, b))\n    arith(opened)\n  }",
+        )
+    });
+    assert!(found.is_empty(), "{found:?}");
+
+    // Changing the statement owed to another number is refused by the kernel
+    // stating the statement owed and the proof given, and a caller expecting
+    // the original statement is also refused.
+    let found = append_refused(|s| {
+        s.replace(
+            "-> append(a, b).size == a.size + b.size\n",
+            "-> append(a, b).size == a.size + b.size + 1\n",
+        )
+    });
+    assert!(
+        found
+            .iter()
+            .any(|m| m.contains("`p` proves `append(xs, ys).size == xs.size + ys.size + 1`")
+                && m.contains("which is not `append(xs, ys).size == xs.size + ys.size`")),
+        "{found:?}"
+    );
+    let found = append_refused(|s| {
+        s.replace(
+            "append(a, b).size == a.size + b.size",
+            "append(a, b).size == a.size + b.size + 1",
+        )
+    });
+    assert!(
+        found
+            .iter()
+            .any(|m| m.contains("`arith` cannot get `append(a, b).size == ((a.size + b.size) + 1)`")
+                && m.contains("`opened`")),
+        "{found:?}"
+    );
+
+    // Dropping `earlier` from the inductive step is refused, naming owed and given.
+    let found = append_refused(|s| s.replace("arith(earlier, opened)", "arith(opened)"));
+    assert!(
+        found
+            .iter()
+            .any(|m| m.contains("`arith` cannot get `append(a, b).size == (a.size + b.size)`")
+                && m.contains("`opened`")),
+        "{found:?}"
+    );
+
+    // Dropping `opened` from the inductive step is refused, naming owed and given.
+    let found = append_refused(|s| s.replace("arith(earlier, opened)", "arith(earlier)"));
+    assert!(
+        found
+            .iter()
+            .any(|m| m.contains("`arith` cannot get `append(a, b).size == (a.size + b.size)`")
+                && m.contains("`earlier`")),
+        "{found:?}"
+    );
+
+    // Dropping `opened` from the base case is refused.
+    let found = append_refused(|s| s.replace("arith(opened)", "arith()"));
+    assert!(
+        found
+            .iter()
+            .any(|m| m.contains("`arith` cannot get `append(a, b).size == (a.size + b.size)`")
+                && m.contains("no proof")),
+        "{found:?}"
+    );
+
+    // Replacing `arith(opened)` with `opened` directly states owed and given.
+    let found = append_refused(|s| s.replace("arith(opened)", "opened"));
+    assert!(
+        found
+            .iter()
+            .any(|m| m.contains("a proof of `append(a, b).size == (a.size + b.size)` is owed")
+                && m.contains("`opened` proves `append(a, b) == a`")),
+        "{found:?}"
+    );
+
+    // Replacing `arith(earlier, opened)` with `earlier` directly states owed and given.
+    let found = append_refused(|s| s.replace("arith(earlier, opened)", "earlier"));
+    assert!(
+        found
+            .iter()
+            .any(|m| m.contains("a proof of `append(a, b).size == (a.size + b.size)` is owed")
+                && m.contains("`earlier` proves")),
+        "{found:?}"
+    );
+
+    // Replacing `arith(earlier, opened)` with `opened` directly states owed and given.
+    let found = append_refused(|s| s.replace("arith(earlier, opened)", "opened"));
+    assert!(
+        found
+            .iter()
+            .any(|m| m.contains("a proof of `append(a, b).size == (a.size + b.size)` is owed")
+                && m.contains("`opened` proves")),
+        "{found:?}"
+    );
+
+    // Unfolding a different call is refused.
+    let found = append_refused(|s| {
+        s.replace(
+            "unfold(append(a, b))",
+            "unfold(append(a, b[..b.size - 1]))",
+        )
+    });
+    assert!(!found.is_empty(), "{found:?}");
+
+    // Calling itself on a value that is not smaller is refused by termination.
+    let found = append_refused(|s| {
+        s.replace(
+            "earlier = size_of_append(a, b[..b.size - 1])",
+            "earlier = size_of_append(a, b)",
+        )
+    });
+    assert!(
+        found.iter().any(|m| m.contains("is smaller at this call")),
+        "{found:?}"
+    );
+
+    // Soundness: `arith` cannot prove `a == b` for lists from `a.size == b.size`.
+    let found = messages(&format!(
+        "fn eq_lists(a: List[Byte], b: List[Byte]) -> a == b\n  requires a.size == b.size\n{{\n  arith()\n}}\n\n{MAIN}"
+    ));
+    assert!(
+        found
+            .iter()
+            .any(|m| m.contains("`arith` proves an equality of whole numbers")),
+        "{found:?}"
+    );
+
+    // Erasure: no executable holds `size_of_append` or `size_of_append_three`.
+    let without = "use std.list (push, freeze)\nuse std.console (console, print)\n\n\
+fn append(a: take List[Byte], b: Slice[Byte]) -> List[Byte] <alloc>\n  decreases b.size\n{\n  if b.size == 0 {\n    a\n  } else {\n    mut joined = append(take a, b[..b.size - 1])\n    push(mut joined, b[b.size - 1])\n    joined\n  }\n}\n\n\
+fn needs_size(a: take List[Byte], b: Slice[Byte]) -> List[Byte] <alloc> {\n  append(take a, b)\n}\n\n\
+fn main() <console, alloc> {\n  xs: List[Byte] = [1, 2]\n  ys: Slice[Byte] = freeze([3])\n  joined = needs_size(take xs, ys)\n  print(\"{joined.size}\")\n}\n";
+    let with = lower(SIZE_OF_APPEND.as_bytes()).expect("builds");
+    let alone = lower(without.as_bytes()).expect("builds");
+    let unplaced = |text: String| {
+        let mut out = String::new();
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find("Place {") {
+            out.push_str(&rest[..at]);
+            rest = &rest[at..];
+            rest = &rest[rest.find('}').map_or(rest.len(), |end| end + 1)..];
+        }
+        out.push_str(rest);
+        out
+    };
+    assert_eq!(unplaced(format!("{with:?}")), unplaced(format!("{alone:?}")));
+}
+

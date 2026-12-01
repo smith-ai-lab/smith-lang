@@ -992,6 +992,18 @@ impl Builder<'_, '_> {
         if let Some(size) = written_size(of) {
             return Some(constant(size));
         }
+        // A piece `xs[from..to]` has size `to - from`.
+        if let Expr::Slice { of, from, to, .. } = of {
+            let start = match from {
+                Some(f) => self.lin(f)?,
+                None => constant(0),
+            };
+            let end = match to {
+                Some(t) => self.lin(t)?,
+                None => self.list_size(of)?,
+            };
+            return Some(self.combine(&end, -1, &start));
+        }
         let range = (0, self.size_most(of));
         if self.facts.subst.is_some() {
             return None;
@@ -2944,7 +2956,8 @@ impl<'a> Checker<'a> {
             f: Some(f),
             default: None,
             scope: &sig.scope,
-            listed: Vec::new(),
+            // A contract is never run, so the memory of what it names costs nothing.
+            listed: vec![super::Effect::Named("alloc".to_string())],
             extra: Vec::new(),
             unknown_effect: false,
             missing: Vec::new(),
@@ -2970,8 +2983,18 @@ impl<'a> Checker<'a> {
             parts: Vec::new(),
             has_hole: false,
         };
+        let proof_param = |e: &Expr| {
+            (0..f.params.len()).any(|k| {
+                f.params[k].default.is_none()
+                    && super::proof_functions::owed_by(f, k).is_some_and(|o| std::ptr::eq(o, e))
+            })
+        };
         for e in &f.requires {
-            self.contract(&mut body, e);
+            if proof_param(e) {
+                self.condition(&mut body, e);
+            } else {
+                self.contract(&mut body, e);
+            }
         }
         // A function that gives back only its parameters marked `mut`
         // ensures what it did to them.
@@ -3102,7 +3125,9 @@ impl<'a> Checker<'a> {
         callee: &Function,
         sig: &Signature,
     ) {
-        if !Self::decided(body) || (callee.requires.is_empty() && callee.ensures.is_empty()) {
+        if !Self::decided(body)
+            || (callee.requires.is_empty() && callee.ensures.is_empty() && !super::is_proof(callee))
+        {
             return;
         }
         let mut facts = std::mem::take(&mut body.facts);

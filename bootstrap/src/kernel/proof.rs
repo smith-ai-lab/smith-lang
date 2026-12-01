@@ -95,7 +95,7 @@ impl Check<'_> {
             Kind::Choose { of, arms } => {
                 for (pattern, block) in arms {
                     let held = matches!(pattern, Pattern::Case(1, None));
-                    self.known.push(((**of).clone(), held));
+                    self.known.push(unwrap_not((**of).clone(), held));
                     let result = self.steps(block, owed);
                     self.known.pop();
                     result?;
@@ -219,14 +219,22 @@ impl Check<'_> {
     fn decide(&self, t: &Term) -> Result<Term, String> {
         if let Kind::Choose { of, arms } = &t.kind {
             let of = self.decide(of)?;
-            let seen = self.known.iter().find(|(c, _)| same_shape(c, &of));
-            let Some((_, held)) = seen else {
-                return Err(format!(
-                    "`unfold` needs `{}` to be known to hold or not, and the cases so far do not say",
-                    self.render(&of)
-                ));
+            let held = match &of.kind {
+                Kind::Make(Make::Case(_, c), parts) if parts.is_empty() && (*c == 0 || *c == 1) => {
+                    *c == 1
+                }
+                _ => {
+                    let Some((_, held)) = self.known.iter().find(|(c, _)| same_shape(c, &of))
+                    else {
+                        return Err(format!(
+                            "`unfold` needs `{}` to be known to hold or not, and the cases so far do not say",
+                            self.render(&of)
+                        ));
+                    };
+                    *held
+                }
             };
-            let case = if *held { 1 } else { 0 };
+            let case = usize::from(held);
             let block = arms
                 .iter()
                 .find(|(p, _)| matches!(p, Pattern::Case(c, None) if *c == case))
@@ -332,8 +340,9 @@ impl Check<'_> {
     }
 
     /// `arith(p, q)` gives the statement owed if it is an equality that is the
-    /// sum of the equalities `p` and `q` say, each times a number, where a
-    /// product of unknowns is one unknown of its own.
+    /// sum of the equalities `p` and `q` say (and those the cases say hold),
+    /// each times a number, where a product of unknowns is one unknown of its
+    /// own. A handed equality `x == y` of two lists gives `x.size == y.size`.
     fn arith(&self, handed: &[Term], owed: &Term) -> Result<(), String> {
         let mut rows = Vec::new();
         let mut names = Vec::new();
@@ -347,11 +356,17 @@ impl Check<'_> {
                 ));
             };
             names.push(format!("`{n}`"));
-            rows.push(difference(fact, &self.known).ok_or_else(|| {
-                format!("`arith` reads equalities of whole numbers, and `{n}` is not one")
+            rows.push(difference_fact(fact, &self.known).ok_or_else(|| {
+                format!("`arith` reads equalities of whole numbers or lists, and `{n}` is not one")
             })?);
         }
-        let goal = difference(owed, &self.known).ok_or_else(|| {
+        for (c, held) in &self.known {
+            let (c, held) = unwrap_not(c.clone(), *held);
+            if held && let Some(row) = difference_goal(&c, &self.known) {
+                rows.push(row);
+            }
+        }
+        let goal = difference_goal(owed, &self.known).ok_or_else(|| {
             format!(
                 "`arith` proves an equality of whole numbers so far, and `{}` is not one",
                 self.render(owed)
@@ -386,6 +401,25 @@ impl Check<'_> {
         match &t.kind {
             Kind::Lit(crate::core::Lit::Int(n)) => n.to_string(),
             Kind::Name(n) => n.clone(),
+            Kind::Call {
+                callee: Callee::Operator(Operator::Size),
+                args,
+            } if args.len() == 1 => format!("{}.size", self.render(&args[0])),
+            Kind::Call {
+                callee: Callee::Operator(Operator::Push),
+                args,
+            } if args.len() == 2 => {
+                format!("push({}, {})", self.render(&args[0]), self.render(&args[1]))
+            }
+            Kind::Call {
+                callee: Callee::Operator(Operator::Slice),
+                args,
+            } if args.len() == 3 => format!(
+                "{}[{}..{}]",
+                self.render(&args[0]),
+                self.render(&args[1]),
+                self.render(&args[2])
+            ),
             Kind::Call {
                 callee: Callee::Operator(op),
                 args,
@@ -447,6 +481,20 @@ fn substitute(t: &Term, map: &[(&str, &Term)]) -> Term {
     {
         return (*with).clone();
     }
+    if let Kind::Bind { name, value, rest } = &t.kind {
+        let value = substitute(value, map);
+        let kept: Vec<(&str, &Term)> = map.iter().copied().filter(|(k, _)| k != name).collect();
+        let rest = substitute(rest, &kept);
+        return Term::new(
+            Kind::Bind {
+                name: name.clone(),
+                value: Box::new(value),
+                rest: Box::new(rest),
+            },
+            t.ty.clone(),
+            t.pos,
+        );
+    }
     let mut out = t.clone();
     let _: Result<(), ()> = out.rebuild(&mut |part| Ok(substitute(part, map)));
     out
@@ -462,9 +510,10 @@ fn key(t: &Term) -> String {
     t.show()
 }
 
-/// What two sides of an equality differ by, as a sum of products of the
-/// things that are not numbers.
-fn difference(statement: &Term, known: &[(Term, bool)]) -> Option<Poly> {
+/// What two sides of an equality that is a fact differ by, as a sum of
+/// products of the things that are not numbers. An equality `x == y` of two
+/// lists gives `x.size - y.size`.
+fn difference_fact(statement: &Term, known: &[(Term, bool)]) -> Option<Poly> {
     let Kind::Call {
         callee: Callee::Operator(Operator::Equal),
         args,
@@ -472,13 +521,41 @@ fn difference(statement: &Term, known: &[(Term, bool)]) -> Option<Poly> {
     else {
         return None;
     };
-    let mut d = poly(&args[0], known)?;
-    for (m, c) in poly(&args[1], known)? {
-        let entry = d.entry(m).or_insert(0);
-        *entry = entry.checked_sub(c)?;
+    if matches!(args[0].ty, Type::List(_) | Type::Slice(_))
+        && matches!(args[1].ty, Type::List(_) | Type::Slice(_))
+    {
+        let size_of = |list: &Term| {
+            Term::new(
+                Kind::Call {
+                    callee: Callee::Operator(Operator::Size),
+                    args: vec![list.clone()],
+                },
+                Type::int(0, i128::from(i64::MAX)),
+                list.pos,
+            )
+        };
+        return minus(
+            poly(&size_of(&args[0]), known)?,
+            &poly(&size_of(&args[1]), known)?,
+        );
     }
-    d.retain(|_, c| *c != 0);
-    Some(d)
+    difference_goal(statement, known)
+}
+
+/// What two sides of an equality of whole numbers differ by, as a sum of
+/// products of the things that are not numbers.
+fn difference_goal(statement: &Term, known: &[(Term, bool)]) -> Option<Poly> {
+    let Kind::Call {
+        callee: Callee::Operator(Operator::Equal),
+        args,
+    } = &statement.kind
+    else {
+        return None;
+    };
+    if !matches!(args[0].ty, Type::Int { .. }) || !matches!(args[1].ty, Type::Int { .. }) {
+        return None;
+    }
+    minus(poly(&args[0], known)?, &poly(&args[1], known)?)
 }
 
 /// A sum of products: each product is the names of what is multiplied, in order,
@@ -591,20 +668,46 @@ fn minus(mut a: Poly, b: &Poly) -> Option<Poly> {
 
 /// Whether `from <= to <= whole` is known: each difference is not below nothing,
 /// where a size is not, a size the cases say is not nothing is at least one,
-/// and a `<=` that the cases say holds is as much as it says.
+/// and an inequality of whole numbers that the cases say holds is as much as
+/// it says.
 fn inside(from: &Poly, to: &Poly, whole: &Poly, known: &[(Term, bool)]) -> bool {
     let (Some(a), Some(b)) = (minus(to.clone(), from), minus(whole.clone(), to)) else {
         return false;
     };
     let facts: Vec<Poly> = known
         .iter()
-        .filter(|(_, held)| *held)
-        .filter_map(|(c, _)| match &c.kind {
-            Kind::Call {
-                callee: Callee::Operator(Operator::LessEqual),
+        .filter_map(|(c, held)| {
+            let (c, held) = unwrap_not(c.clone(), *held);
+            let Kind::Call {
+                callee: Callee::Operator(op),
                 args,
-            } => minus(poly(&args[1], &[])?, &poly(&args[0], &[])?),
-            _ => None,
+            } = &c.kind
+            else {
+                return None;
+            };
+            if !matches!(args[0].ty, Type::Int { .. }) || !matches!(args[1].ty, Type::Int { .. }) {
+                return None;
+            }
+            let (l, r) = (poly(&args[0], &[])?, poly(&args[1], &[])?);
+            match (op, held) {
+                (Operator::LessEqual, true) | (Operator::Greater, false) => minus(r, &l),
+                (Operator::GreaterEqual, true) | (Operator::Less, false) => minus(l, &r),
+                (Operator::Less, true) | (Operator::GreaterEqual, false) => {
+                    let mut d = minus(r, &l)?;
+                    let entry = d.entry(Vec::new()).or_insert(0);
+                    *entry = entry.checked_sub(1)?;
+                    d.retain(|_, c| *c != 0);
+                    Some(d)
+                }
+                (Operator::Greater, true) | (Operator::LessEqual, false) => {
+                    let mut d = minus(l, &r)?;
+                    let entry = d.entry(Vec::new()).or_insert(0);
+                    *entry = entry.checked_sub(1)?;
+                    d.retain(|_, c| *c != 0);
+                    Some(d)
+                }
+                _ => None,
+            }
         })
         .collect();
     [a, b].iter().all(|d| {
@@ -646,27 +749,52 @@ fn at_least_nothing(d: &Poly, known: &[(Term, bool)]) -> bool {
 /// Whether the cases say the size is not `0`: it is not equal to it, or it is
 /// above it.
 fn is_not_nothing(size: &str, known: &[(Term, bool)]) -> bool {
-    known.iter().any(|(c, held)| match &c.kind {
-        Kind::Call {
-            callee: Callee::Operator(op),
-            args,
-        } => {
-            let is_size = |t: &Term| {
-                poly(t, &[])
-                    .is_some_and(|p| p.len() == 1 && p.contains_key(&vec![size.to_string()]))
-            };
-            let zero = |t: &Term| matches!(t.kind, Kind::Lit(crate::core::Lit::Int(0)));
-            match (op, held) {
-                (Operator::Equal, false) => {
-                    (is_size(&args[0]) && zero(&args[1])) || (zero(&args[0]) && is_size(&args[1]))
+    known.iter().any(|(c, held)| {
+        let (c, held) = unwrap_not(c.clone(), *held);
+        match &c.kind {
+            Kind::Call {
+                callee: Callee::Operator(op),
+                args,
+            } => {
+                let is_size = |t: &Term| {
+                    poly(t, &[])
+                        .is_some_and(|p| p.len() == 1 && p.contains_key(&vec![size.to_string()]))
+                };
+                let zero = |t: &Term| matches!(t.kind, Kind::Lit(crate::core::Lit::Int(0)));
+                match (op, held) {
+                    (Operator::Equal, false) => {
+                        (is_size(&args[0]) && zero(&args[1]))
+                            || (zero(&args[0]) && is_size(&args[1]))
+                    }
+                    (Operator::Greater, true) | (Operator::LessEqual, false) => {
+                        is_size(&args[0]) && zero(&args[1])
+                    }
+                    (Operator::Less, true) | (Operator::GreaterEqual, false) => {
+                        zero(&args[0]) && is_size(&args[1])
+                    }
+                    _ => false,
                 }
-                (Operator::Greater, true) => is_size(&args[0]) && zero(&args[1]),
-                (Operator::Less, true) => zero(&args[0]) && is_size(&args[1]),
-                _ => false,
             }
+            _ => false,
         }
-        _ => false,
     })
+}
+
+/// Unwraps `not c`, flipping whether it held, so `b.size != 0` is read as
+/// `b.size == 0` not holding, and its other case as `b.size == 0` holding.
+fn unwrap_not(mut term: Term, mut held: bool) -> (Term, bool) {
+    while let Kind::Choose { of, arms } = &term.kind
+        && let [
+            (Pattern::Case(1, None), then),
+            (Pattern::Case(0, None), otherwise),
+        ] = arms.as_slice()
+        && matches!(&then.kind, Kind::Make(Make::Case(_, 0), parts) if parts.is_empty())
+        && matches!(&otherwise.kind, Kind::Make(Make::Case(_, 1), parts) if parts.is_empty())
+    {
+        term = (**of).clone();
+        held = !held;
+    }
+    (term, held)
 }
 
 /// The conditions a boolean term says together: `a and b` is both.
