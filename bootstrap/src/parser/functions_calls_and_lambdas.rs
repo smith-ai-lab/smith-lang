@@ -609,6 +609,9 @@ impl Parser<'_> {
         name: String,
         pos: Pos,
     ) -> Result<Expr, Error> {
+        if qualifier.is_none() && name == "hole" && self.tok() == &Tok::Punct("(") {
+            return self.hole(pos);
+        }
         if self.tok() == &Tok::Punct("(") {
             return Ok(Expr::Call(self.call_rest(qualifier, name, pos)?));
         }
@@ -633,6 +636,34 @@ impl Parser<'_> {
                 pos,
             },
         })
+    }
+
+    /// Parses `hole(name)`, which stands in for code or a proof not yet written.
+    fn hole(&mut self, pos: Pos) -> Result<Expr, Error> {
+        self.bump();
+        self.skip_newlines();
+        let name = match self.tok() {
+            Tok::Ident(name) => {
+                let name = name.clone();
+                self.bump();
+                name
+            }
+            _ => {
+                return Err(Error::new(
+                    self.pos(),
+                    "`hole` takes a name, as `hole(name)`",
+                ));
+            }
+        };
+        self.skip_newlines();
+        if self.tok() != &Tok::Punct(")") {
+            return Err(Error::new(
+                self.pos(),
+                "`hole` takes one name, as `hole(name)`",
+            ));
+        }
+        self.bump();
+        Ok(Expr::Hole { name, pos })
     }
 
     /// Parses a lambda written after a call, if one is, as the call's last

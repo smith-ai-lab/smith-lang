@@ -431,6 +431,11 @@ pub enum Expr {
     Unbuilt {
         pos: Pos,
     },
+    /// `hole(name)`, which stands in for code or a proof not yet written.
+    Hole {
+        name: String,
+        pos: Pos,
+    },
     /// A string literal with its escapes applied.
     Text {
         text: Vec<u8>,
@@ -678,6 +683,7 @@ impl Expr {
             | Expr::Tuple { pos, .. }
             | Expr::List { pos, .. }
             | Expr::Unbuilt { pos }
+            | Expr::Hole { pos, .. }
             | Expr::Break { pos }
             | Expr::Return { pos, .. } => *pos,
             Expr::Index { of, .. } | Expr::Slice { of, .. } => of.pos(),
@@ -1051,7 +1057,20 @@ fn ident_uses(tokens: &[Token], before: Option<&Tok>, into: &mut Vec<(String, Po
                         Some(Tok::Punct("=" | "["))
                     ));
                 let label = matches!(tokens.get(i + 1).map(|t| &t.tok), Some(Tok::Punct(":")));
-                if !named && !label {
+                let hole_call = name == "hole"
+                    && previous != Some(&Tok::Punct("."))
+                    && matches!(tokens.get(i + 1).map(|t| &t.tok), Some(Tok::Punct("(")));
+                let hole_label = {
+                    let mut back = i;
+                    while back > 0 && tokens[back - 1].tok == Tok::Newline {
+                        back -= 1;
+                    }
+                    back >= 2
+                        && tokens[back - 1].tok == Tok::Punct("(")
+                        && matches!(&tokens[back - 2].tok, Tok::Ident(n) if n == "hole")
+                        && (back < 3 || tokens[back - 3].tok != Tok::Punct("."))
+                };
+                if !named && !label && !hole_call && !hole_label {
                     into.push((name.clone(), token.pos));
                 }
             }

@@ -267,6 +267,7 @@ pub(super) fn arena_signature() -> Signature {
             ..Scope::default()
         },
         defaults: vec![false],
+        proofs: Vec::new(),
         params: vec![("body".to_string(), Ty::Fn(vec![Ty::Param(0)]))],
         param_defaults: vec![None],
         named_from: None,
@@ -520,6 +521,7 @@ impl<'a> Defs<'a> {
                 ..Scope::default()
             },
             defaults: vec![false; params.len()],
+            proofs: Vec::new(),
             params,
             param_defaults: vec![None; count],
             named_from: None,
@@ -560,6 +562,7 @@ impl<'a> Defs<'a> {
                 ..Scope::default()
             },
             defaults: vec![false; params.len()],
+            proofs: Vec::new(),
             params,
             param_defaults: vec![None],
             named_from: None,

@@ -89,6 +89,8 @@ pub enum Step {
     /// `replace(eq, p)`, which gives the statement `p` proves with the right
     /// side of `eq` put where its left side is written.
     Replace,
+    /// `hole(name)`, which stands in for a proof step not yet written.
+    Hole,
 }
 
 impl Step {
@@ -99,6 +101,7 @@ impl Step {
             Step::Unfold => "unfold",
             Step::Arith => "arith",
             Step::Replace => "replace",
+            Step::Hole => "hole",
         }
     }
 }

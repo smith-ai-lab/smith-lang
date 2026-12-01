@@ -648,7 +648,7 @@ impl<'a> Checker<'a> {
         let quiet = Want::Ty(Ty::Unknown);
         let expected = match want {
             Want::Ty(t) => Some(t),
-            Want::Any | Want::Unused => None,
+            Want::Any | Want::Unused | Want::Proof => None,
         };
         let error = |checker: &mut Self, body: &mut Body<'a>, error: Option<Error>| {
             checker.errors.extend(error);
@@ -826,6 +826,7 @@ impl<'a> Checker<'a> {
             let field = (arg.name.as_ref())
                 .and_then(|(name, _)| def.fields.iter().position(|f| &f.name == name));
             let wanted = match field {
+                Some(i) if def.fields[i].ty.statement.is_some() => Want::Proof,
                 Some(i) => match defs.fields[s][i].partial(&sol) {
                     // A type that is not known yet is not one a mistake
                     // already explains.
@@ -1021,6 +1022,11 @@ pub(super) fn construction_as_call(defs: &Defs, s: usize) -> (Function, Signatur
             .collect(),
         written: Vec::new(),
         defaults: def
+            .fields
+            .iter()
+            .map(|f| f.ty.statement.is_some())
+            .collect(),
+        proofs: def
             .fields
             .iter()
             .map(|f| f.ty.statement.is_some())

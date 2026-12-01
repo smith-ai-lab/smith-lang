@@ -906,6 +906,8 @@ struct Signature {
     /// Whether each parameter has a default, so that a call may leave it
     /// out.
     defaults: Vec<bool>,
+    /// Whether each parameter's type is a statement, which takes a proof.
+    proofs: Vec<bool>,
     /// The type each type parameter takes when the arguments of a call do
     /// not settle it, among the type parameters, for those that have a
     /// default.
@@ -945,6 +947,7 @@ impl Signature {
             params: vec![("status".to_string(), Ty::Int(Int::U8))],
             written: Vec::new(),
             defaults: vec![false],
+            proofs: Vec::new(),
             param_defaults: Vec::new(),
             named_from: Some(1),
             gives: Ty::Nothing,
@@ -961,6 +964,7 @@ impl Signature {
             params: vec![("text".to_string(), Ty::Text)],
             written: Vec::new(),
             defaults: vec![false],
+            proofs: Vec::new(),
             param_defaults: Vec::new(),
             named_from: Some(1),
             gives: Ty::Nothing,
@@ -1741,6 +1745,7 @@ impl<'a> Defs<'a> {
                 .map(|p| (p.name.clone(), self.quietly(&p.ty, &scope)))
                 .collect(),
             defaults: f.params.iter().map(|p| p.default.is_some()).collect(),
+            proofs: f.params.iter().map(|p| p.ty.statement.is_some()).collect(),
             named_from: Some(
                 (f.params.iter())
                     .position(|p| p.by_name)
@@ -2507,6 +2512,7 @@ fn written_with(s: &dyn Fn(&str) -> Option<String>, e: &Expr) -> String {
         }
         Expr::Break { .. } => "break".to_string(),
         Expr::Unbuilt { .. } => "what is not built".to_string(),
+        Expr::Hole { name, .. } => format!("hole({name})"),
         Expr::Return { value: None, .. } => "return".to_string(),
         Expr::Return { value: Some(v), .. } => format!("return {}", written_with(s, v)),
     }
@@ -2552,9 +2558,16 @@ enum Claim {
 
 /// A file that has no error: the program it describes, and the warnings
 /// `smith check` reports about it.
+/// A `hole(name)` found while checking: its name and its report.
+pub struct Hole {
+    pub name: String,
+    pub report: Error,
+}
+
 pub struct Checked {
     pub program: crate::scalar::Program,
     pub warnings: Vec<Error>,
+    pub holes: Vec<Hole>,
     /// How many functions and implementations of the prelude the program
     /// reaches, which are the ones the checker checks.
     pub prelude_reached: (usize, usize),
@@ -2570,14 +2583,20 @@ pub struct Checked {
 
 /// `check`, and the core term of the functions of the file that have one.
 pub fn check_core(file: File, library: &Library) -> Result<Checked, Vec<Error>> {
-    check_reading(file, library, &PRELUDE, None, true)
+    check_reading(file, library, &PRELUDE, None, true, true)
 }
 
 /// Checks the file, and lowers what `main` reaches to the scalar form. Every
 /// error is reported, except one that a mistake already reported would
 /// explain.
 pub fn check(file: File, library: &Library) -> Result<Checked, Vec<Error>> {
-    check_with(file, library, &PRELUDE)
+    check_with(file, library, &PRELUDE, true)
+}
+
+/// Checks the file without building it, so programs with `hole(name)` are
+/// accepted and their holes reported.
+pub fn check_only(file: File, library: &Library) -> Result<Checked, Vec<Error>> {
+    check_with(file, library, &PRELUDE, false)
 }
 
 /// `check`, with the text of the prelude given, which is divided now.
@@ -2606,12 +2625,17 @@ pub(crate) fn check_with_source(
         impls: &impls,
         parsed: None,
     };
-    check_with(file, library, &prelude)
+    check_with(file, library, &prelude, true)
 }
 
 /// `check`, with the prelude given.
-fn check_with(file: File, library: &Library, prelude: &Prelude) -> Result<Checked, Vec<Error>> {
-    check_reading(file, library, prelude, None, false)
+fn check_with(
+    file: File,
+    library: &Library,
+    prelude: &Prelude,
+    build: bool,
+) -> Result<Checked, Vec<Error>> {
+    check_reading(file, library, prelude, None, false, build)
 }
 
 /// Which of the prelude's traits of numbers the module writes a name of: a
@@ -2637,6 +2661,7 @@ fn check_reading(
     prelude: &Prelude,
     whole: Option<&str>,
     want_core: bool,
+    build: bool,
 ) -> Result<Checked, Vec<Error>> {
     // Whether a function of a module is given a struct of arguments, which the
     // file that is built asks for by writing `Function`.
@@ -2725,12 +2750,18 @@ fn check_reading(
         lazy,
         (errors, warnings, &refused),
         (prelude, &numeric),
-        (whole, want_core),
+        (whole, want_core, build),
     );
     if unimported.is_empty() {
         return checked
             .map(|mut checked| {
                 checked.warnings = localize(checked.warnings, &labels);
+                for hole in &mut checked.holes {
+                    hole.report = localize(vec![hole.report.clone()], &labels)
+                        .into_iter()
+                        .next()
+                        .expect("one report");
+                }
                 checked
             })
             .map_err(|errors| {
@@ -2767,9 +2798,14 @@ fn check_library_part(library: &Library, part: usize, parts: usize) -> Vec<Error
     for (name, _) in library.modules.iter().skip(part).step_by(parts) {
         let tokens = crate::lexer::lex(b"fn main() {}\n").expect("the file lexes");
         let file = crate::parser::parse(&tokens).expect("the file parses");
-        if let Err(errors) =
-            check_reading(file, library, &PRELUDE, Some(&format!("std.{name}")), false)
-        {
+        if let Err(errors) = check_reading(
+            file,
+            library,
+            &PRELUDE,
+            Some(&format!("std.{name}")),
+            false,
+            true,
+        ) {
             found.extend(errors);
         }
     }
@@ -2828,7 +2864,7 @@ fn check_file(
     mut lazy: Lazy,
     (mut errors, import_warnings, refused_qualified): (Vec<Error>, Vec<Error>, &[Pos]),
     (prelude, numeric): (&Prelude, &[bool]),
-    (whole, want_core): (bool, bool),
+    (whole, want_core, build): (bool, bool, bool),
 ) -> Result<Checked, Vec<Error>> {
     let mut loaded: Vec<usize> = Vec::new();
     let mut file = split_needs(with_prelude(file, prelude, &loaded, numeric));
@@ -3363,6 +3399,7 @@ fn check_file(
     };
     let kernel_calls = std::mem::take(&mut checker.kernel_calls);
     let unused_effects = std::mem::take(&mut checker.unused_effects);
+    let holes = std::mem::take(&mut checker.holes);
     let as_value: Set<Pos> = (checker.fn_values.values())
         .map(|&i| file.functions[i].pos)
         .collect();
@@ -3403,7 +3440,27 @@ fn check_file(
         return Err(errors);
     }
 
-    let program = to_scalar::lower(&typed, start)?;
+    if !holes.is_empty() && build {
+        return Err(holes
+            .into_iter()
+            .map(|h| Error {
+                module: h.report.module,
+                ..Error::new(
+                    h.report.pos,
+                    format!("cannot build a program with `hole({})`", h.name),
+                )
+            })
+            .collect());
+    }
+    let program = if holes.is_empty() {
+        to_scalar::lower(&typed, start)?
+    } else {
+        crate::scalar::Program {
+            data: Vec::new(),
+            functions: Vec::new(),
+            main: 0,
+        }
+    };
     let core = if want_core {
         typed.core_terms()
     } else {
@@ -3416,6 +3473,7 @@ fn check_file(
     });
     Ok(Checked {
         program,
+        holes,
         prelude_reached,
         prelude_loaded: loaded.len(),
         core,
@@ -6332,6 +6390,7 @@ pub(crate) fn walk<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
         | Expr::Number { .. }
         | Expr::Float { .. }
         | Expr::Unbuilt { .. }
+        | Expr::Hole { .. }
         | Expr::Name { .. }
         | Expr::Break { .. } => {}
     }
@@ -6422,6 +6481,7 @@ pub(super) fn blocks<'a>(e: &'a Expr, out: &mut Vec<&'a [Stmt]>) {
         | Expr::Number { .. }
         | Expr::Float { .. }
         | Expr::Unbuilt { .. }
+        | Expr::Hole { .. }
         | Expr::Name { .. }
         | Expr::Break { .. }
         | Expr::Return { value: None, .. } => {}
@@ -7374,6 +7434,7 @@ impl<'a> Checker<'a> {
             fors: 0,
             ensuring: false,
             unused_effects: Vec::new(),
+            holes: Vec::new(),
             circles: Vec::new(),
         }
     }
@@ -7531,6 +7592,8 @@ struct Checker<'a> {
     /// of the function, its name, the effect, where it is listed, and the
     /// signature without the effects nothing in it needs.
     unused_effects: Vec<(Pos, String, String, Pos, String, bool)>,
+    /// Each `hole(name)` checked in the program, with its report.
+    holes: Vec<Hole>,
 }
 
 /// What is expected of an expression's value.
@@ -7542,6 +7605,8 @@ enum Want {
     Any,
     /// Its value must be of this type, which may be partly known.
     Ty(Ty),
+    /// A proof of a statement, which `call_contracts` checks.
+    Proof,
 }
 
 /// How a block ends.
@@ -7626,6 +7691,52 @@ struct Body<'a> {
     /// The names that are a part of a parameter, each by its place among the
     /// names, with the place of the parameter among those of the function.
     parts: Vec<(usize, usize)>,
+    /// Whether the body holds a `hole`, which exempts it from unused-effect warnings.
+    has_hole: bool,
+}
+
+impl<'a> Checker<'a> {
+    /// Records an expression `hole(name)` with its type, the effects the
+    /// enclosing function declares, and its `ensures` goal when in tail position.
+    fn record_expr_hole(&mut self, body: &Body<'a>, expr: &Expr, pos: Pos, name: &str, ty: &Ty) {
+        let ty_text = if ty.unknown() {
+            "unknown".to_string()
+        } else {
+            self.defs.text(ty, body.scope)
+        };
+        let effects = match body.f {
+            Some(f) if !f.effects.is_empty() => {
+                let list: Vec<&str> = f.effects.iter().map(|(e, _)| written_name(e)).collect();
+                format!("with effects `<{}>`", list.join(", "))
+            }
+            _ => "with no effects".to_string(),
+        };
+        let mut report = Error::new(pos, format!("hole `{name}` needs `{ty_text}` {effects}"));
+        if body.tails.contains(&addr(expr))
+            && let Some(f) = body.f
+            && !f.ensures.is_empty()
+        {
+            let goals: Vec<String> = f
+                .ensures
+                .iter()
+                .map(|e| proof::written_contract(&|_| None, e))
+                .collect();
+            report = report.with_goal(format!("`{}`", goals.join(" and ")));
+        }
+        self.holes.push(Hole {
+            name: name.to_string(),
+            report,
+        });
+    }
+
+    /// Records a proof `hole(name)` with the statement it owes.
+    pub(super) fn record_proof_hole(&mut self, pos: Pos, name: &str, statement: String) {
+        let report = Error::new(pos, format!("hole `{name}` needs a proof of `{statement}`"));
+        self.holes.push(Hole {
+            name: name.to_string(),
+            report,
+        });
+    }
 }
 
 impl<'a> Body<'a> {
@@ -8313,6 +8424,7 @@ impl<'a> Checker<'a> {
             proofs: Vec::new(),
             call_proofs: HashMap::new(),
             parts: Vec::new(),
+            has_hole: false,
         };
         body.facts.solving = self.solve.is_some();
         body.facts.reads_bytes = self.needs_boundaries(f);
@@ -8420,6 +8532,7 @@ impl<'a> Checker<'a> {
         if !view.effects.is_empty()
             && matches!(template, Template::Free(_))
             && !body.unknown_effect
+            && !body.has_hole
             && self.errors.len() == errors_before
         {
             let is_used = |eff: &Effect| {
@@ -8896,6 +9009,21 @@ impl<'a> Checker<'a> {
         let defs = self.defs;
         match expr {
             Expr::Unbuilt { .. } => Ty::Unknown,
+            Expr::Hole { name, pos } => {
+                body.has_hole = true;
+                if matches!(want, Want::Proof) {
+                    return Ty::Nothing;
+                }
+                let ty = match want {
+                    Want::Ty(t) => t.clone(),
+                    Want::Unused => Ty::Nothing,
+                    Want::Any | Want::Proof => Ty::Unknown,
+                };
+                if !matches!(body.numbers, Numbers::Finding(_)) && self.solve.is_none() {
+                    self.record_expr_hole(body, expr, *pos, name, &ty);
+                }
+                ty
+            }
             Expr::Text { .. } => Ty::Text,
             Expr::Number {
                 magnitude,
@@ -8978,7 +9106,7 @@ impl<'a> Checker<'a> {
                     ));
                     Ty::Unknown
                 }
-                Want::Any | Want::Unused => {
+                Want::Any | Want::Unused | Want::Proof => {
                     self.errors
                         .push(Error::new(l.pos, "a lambda is only passed to a call"));
                     Ty::Unknown
@@ -9021,6 +9149,7 @@ impl<'a> Checker<'a> {
         }
         let arm_want = match (want, &*first) {
             (Want::Unused, _) => Want::Unused,
+            (Want::Proof, _) => Want::Proof,
             (Want::Ty(t), _) => Want::Ty(t.clone()),
             // A block that gives a range may give another, so only a number
             // written out waits for the type of the first.

@@ -446,6 +446,7 @@ impl<'a> Checker<'a> {
             proofs: Vec::new(),
             call_proofs: HashMap::new(),
             parts: Vec::new(),
+            has_hole: false,
         };
         let gives = self.expr(&mut body, value, &Want::Ty(needed.clone()));
         self.expect(&mut body, value, &gives, needed);
@@ -535,6 +536,11 @@ impl<'a> Checker<'a> {
                     t if t.unknown() => Want::Any,
                     t => Want::Ty(t.clone()),
                 };
+                let returning_tail =
+                    body.lambdas == 0 && body.f.is_some_and(|f| !f.ensures.is_empty());
+                if returning_tail {
+                    body.tails.push(addr(value));
+                }
                 let gives = self.expr(body, value, &want);
                 match (&needed, &body.returned) {
                     (Ty::Nothing, _) => {
@@ -553,8 +559,8 @@ impl<'a> Checker<'a> {
                     (t, None) if t.unknown() => body.returned = Some(gives),
                     (t, _) => self.expect(body, value, &gives, t),
                 }
-                if body.lambdas == 0 && !body.tails.is_empty() {
-                    self.ensure(body, value);
+                if returning_tail {
+                    body.tails.pop();
                 }
             }
         }
@@ -1814,6 +1820,7 @@ impl<'a> Checker<'a> {
             let quiet = self.no_impl || matches!(via, Some((_, Want::Ty(Ty::Unknown))));
             let wanted = match param {
                 Some(_) if quiet => Want::Ty(Ty::Unknown),
+                Some(i) if signature.proofs.get(i).copied().unwrap_or(false) => Want::Proof,
                 Some(i) => match signature.params[i].1.partial(&sol) {
                     // A type that is not known yet is not one a mistake
                     // already explains.

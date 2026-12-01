@@ -95,6 +95,7 @@ impl Writer<'_> {
         }
         match e {
             Expr::Unbuilt { .. }
+            | Expr::Hole { .. }
             | Expr::Text { .. }
             | Expr::Number { .. }
             | Expr::Float { .. }

@@ -2953,6 +2953,7 @@ impl<'a> Checker<'a> {
             proofs: Vec::new(),
             call_proofs: HashMap::new(),
             parts: Vec::new(),
+            has_hole: false,
         };
         for e in &f.requires {
             self.contract(&mut body, e);
@@ -3112,6 +3113,7 @@ impl<'a> Checker<'a> {
                     }
                     places.insert(name.clone(), path);
                 }
+                texts.insert(name.clone(), written_expr(arg));
                 continue;
             }
             if matches!(ty, Ty::List(_) | Ty::Slice(_)) {
@@ -3349,6 +3351,12 @@ impl<'a> Checker<'a> {
         (param, callee): (&str, &str),
         texts: &HashMap<String, String>,
     ) -> bool {
+        if let Expr::Hole { name, pos } = arg {
+            self.proof_names.insert(addr(arg));
+            let written = written_contract(&|n| texts.get(n).cloned(), owed);
+            self.record_proof_hole(*pos, name, written);
+            return true;
+        }
         let (name, pos, held) = match arg {
             Expr::Name { name, pos } => {
                 let held = body.proofs.iter().rfind(|(n, _)| n == name);
@@ -3445,6 +3453,9 @@ impl<'a> Checker<'a> {
     /// At the end of a body, where `e` is what it gives: every `ensures`
     /// must be proven of it.
     pub(super) fn ensure(&mut self, body: &mut Body<'a>, e: &Expr) {
+        if matches!(e, Expr::Hole { .. }) {
+            return;
+        }
         let Some(f) = body.f else {
             return;
         };
@@ -3500,7 +3511,7 @@ impl<'a> Checker<'a> {
     /// `mut`, where `e` gives them back: every `ensures` must be proven of
     /// what they hold, and of what they were given, as `old` names it.
     fn ensure_changed(&mut self, body: &mut Body<'a>, f: &'a Function, e: &Expr) {
-        if !Self::decided(body) {
+        if matches!(e, Expr::Hole { .. }) || !Self::decided(body) {
             return;
         }
         let mut facts = std::mem::take(&mut body.facts);

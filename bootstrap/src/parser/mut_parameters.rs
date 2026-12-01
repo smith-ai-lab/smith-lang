@@ -615,6 +615,7 @@ pub(super) fn each_child(e: &mut Expr, visit: &mut dyn FnMut(&mut Expr)) {
         Expr::Return { value: Some(v), .. } => visit(v),
         Expr::For(_)
         | Expr::Unbuilt { .. }
+        | Expr::Hole { .. }
         | Expr::Text { .. }
         | Expr::Number { .. }
         | Expr::Float { .. }

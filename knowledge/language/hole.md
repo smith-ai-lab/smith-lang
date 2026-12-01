@@ -2,7 +2,7 @@
 type: specification
 title: hole
 description: hole stands in for code or a proof not yet written, and the compiler reports the type and the goal it needs.
-status: planned
+status: built
 ---
 
 # hole

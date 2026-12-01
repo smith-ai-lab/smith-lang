@@ -534,6 +534,11 @@ impl<'a> Checker<'a> {
                 }
                 Ty::Array(vec![element], items.len() as u64)
             }
+            Want::Proof => {
+                self.errors
+                    .push(Error::new(pos, "this is a list, where a proof is needed"));
+                Ty::Unknown
+            }
         }
     }
 
