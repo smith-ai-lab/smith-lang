@@ -79,6 +79,10 @@ pub const ONCE: &[Test] = &[
         "every_element_and_text_carry_markup_without_alloc",
         every_element_and_text_carry_markup_without_alloc,
     ),
+    (
+        "div_renders_with_attributes_children_and_beside_division",
+        div_renders_with_attributes_children_and_beside_division,
+    ),
 ];
 
 /// What the page says a text becomes: `<`, `>`, `&`, `"`, and `'` are
@@ -250,7 +254,7 @@ fn what_text_writes_holds_no_byte_of_markup_that_the_text_did_not_have_as_an_ent
 
 /// The elements and the names that the programs below use.
 const IMPORTS: &str = "use std.console (console, print)
-use std.html (Html, LinkError, a, article, b, body, br, check_link, h1, h2, head, html, input, insert, li, link, markup, p, render, span, text, title, ul)
+use std.html (Html, LinkError, a, article, b, body, br, check_link, div, h1, h2, head, html, input, insert, li, link, markup, p, render, span, text, title, ul)
 ";
 
 /// The lines a program prints that has the functions `functions` and, for each
@@ -710,7 +714,8 @@ fn a_text_is_refused_where_a_link_is_taken() {
     );
 }
 
-const ELEMENTS: &[&str] = &["html", "head", "title", "body", "h1", "h2", "p", "b", "span", "ul", "li", "article", "a"];
+const ELEMENTS: &[&str] =
+    &["html", "head", "title", "body", "h1", "h2", "p", "b", "span", "div", "ul", "li", "article", "a"];
 
 fn an_element_given_a_text_is_refused_and_so_is_one_given_no_block() {
     generate::check(
@@ -759,9 +764,11 @@ fn every_element_and_text_carry_markup_without_alloc() {
       h1 { text(t) }
       h2 { text(t) }
       article(class: attr) {
-        p {
-          b { text(t) }
-          span(id: attr) { text(t) }
+        div(class: attr, id: attr) {
+          p {
+            b { text(t) }
+            span(id: attr) { text(t) }
+          }
         }
         ul {
           li {
@@ -791,7 +798,7 @@ fn every_element_and_text_carry_markup_without_alloc() {
             let value = a_attr("value", t, &et);
             let expected = format!(
                 "<html{class}><head><title>{et}</title></head><body><h1>{et}</h1><h2>{et}</h2>\
-                 <article{class}><p><b>{et}</b><span{id}>{et}</span></p>\
+                 <article{class}><div{class}{id}><p><b>{et}</b><span{id}>{et}</span></p></div>\
                  <ul><li><a href=\"/x?a=1&amp;b=2\"{class}>{et}</a></li></ul>\
                  <br{class}><input{name}{value}></article></body></html>"
             );
@@ -800,4 +807,56 @@ fn every_element_and_text_carry_markup_without_alloc() {
         },
     );
 }
+
+fn div_renders_with_attributes_children_and_beside_division() {
+    let source = "\
+use std.bits (i32)
+use std.console (console, print)
+use std.html (Html, div, markup, p, render, text)
+
+fn card(label: str) <markup> {
+  div(class: \"card\") {
+    p { text(label) }
+  }
+}
+
+fn page(a: i32, b: i32) -> Html <alloc>
+  requires b != 0
+  requires not (a == -2147483648 and b == -1)
+{
+  q1 = a / b
+  q2 = Div.div(a, b)
+  render() {
+    div(class: \"outer\", id: \"main\") {
+      card(\"Hi\")
+      div {
+        p { text(\"{q1} {q2}\") }
+      }
+    }
+  }
+}
+
+fn main() <console, alloc> {
+  full = page(20, 4)
+  print(\"{full}\")
+  simple = render() {
+    div(class: \"card\") { p { text(\"Hi\") } }
+  }
+  print(\"{simple}\")
+}
+";
+    let lowered = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for {source}"));
+    let outcome = scalar::run(&lowered);
+    assert_eq!(outcome.status, 0, "for {source}");
+    let printed = String::from_utf8(outcome.stdout).unwrap();
+    let lines: Vec<&str> = printed.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "<div class=\"outer\" id=\"main\"><div class=\"card\"><p>Hi</p></div><div><p>5 5</p></div></div>",
+            "<div class=\"card\"><p>Hi</p></div>",
+        ]
+    );
+}
+
 
