@@ -138,7 +138,7 @@ fn a_bare_call_of_a_prelude_trait_function_is_one_error_that_names_the_trait_for
     let cases = [
         ("compare(1, 2)", "Ord.compare"),
         ("add(1, 2)", "Add.add"),
-        ("div(4, 2)", "Div.div"),
+        ("mul(4, 2)", "Mul.mul"),
         ("eq(1, 2)", "Eq.eq"),
         ("fmt(1)", "Fmt.fmt"),
         ("repr(1)", "Repr.repr"),
