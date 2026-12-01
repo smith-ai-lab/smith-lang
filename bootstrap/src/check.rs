@@ -4479,8 +4479,6 @@ struct Module<'a> {
     /// What an error in it says the module is: the name of a module of the
     /// standard library, and the path of the file of a module of a project.
     label: String,
-    /// The tokens of the file, at the lines of the module's number.
-    tokens: Vec<crate::lexer::Token>,
     file: File,
     /// The names a `use` may list: those its source writes with `pub`, the
     /// functions of the traits it writes with `pub`, and the operations of the
@@ -4754,7 +4752,6 @@ impl<'l, 'a> Resolver<'l, 'a> {
             held,
             name: name.to_string(),
             label,
-            tokens,
             file,
             exports,
             imports: Vec::new(),
@@ -4858,7 +4855,6 @@ impl<'l, 'a> Resolver<'l, 'a> {
             held,
             name: name.to_string(),
             label,
-            tokens: Vec::new(),
             file,
             exports,
             imports: Vec::new(),
@@ -5480,20 +5476,11 @@ fn splice<'a>(
         })
         .collect();
     let mut rest: Vec<LazyModule<'a>> = Vec::new();
-    let mut failed = false;
     for (i, aliases) in module_aliases.into_iter().enumerate() {
         let standard = modules[i].name.starts_with("std.");
         let whole = modules[i].pieces.is_none();
         if whole {
-            let tokens = std::mem::take(&mut modules[i].tokens);
-            let mut found = match crate::parser::parse_library(&tokens) {
-                Ok(found) => found,
-                Err(found) => {
-                    errors.extend(found);
-                    failed = true;
-                    continue;
-                }
-            };
+            let mut found = std::mem::take(&mut modules[i].file);
             if asks_function {
                 crate::function_args::add(&mut found, &modules[i].source, modules[i].number);
             }
@@ -5575,7 +5562,7 @@ fn splice<'a>(
             done,
             written: Vec::new(),
             reads: 0,
-            failed,
+            failed: false,
         },
     )
 }
