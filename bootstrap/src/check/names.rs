@@ -4,129 +4,22 @@
 
 use std::collections::{HashMap, HashSet};
 
-/// The tokens with each name of `rename` written as the name it maps to. A
-/// name is not written anew where it is the name of a field or of an argument
-/// given by name, which another module writes as the module that defines it
-/// did, nor where it follows a `.`. A parameter is written anew with its uses.
+/// The tokens with each name written through an imported module collapsed to
+/// the name the module defines it as.
 pub(super) fn renamed_tokens(
     tokens: &[crate::lexer::Token],
-    rename: &dyn Fn(&str) -> Option<String>,
     through: &HashMap<String, HashMap<String, String>>,
 ) -> Vec<crate::lexer::Token> {
     use crate::lexer::{Piece, Tok, Token};
-    // The depth of parentheses inside the parameters of a function, which is 0
-    // outside them, and whether the next `(` opens them.
-    let mut params = 0usize;
-    let mut signature = false;
+    if through.is_empty() {
+        return tokens.to_vec();
+    }
     let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
-    // How many tokens after this one a name written through its module takes.
     let mut skip = 0usize;
-    // Whether an `enum` was read and its `{` is not, and how many braces
-    // deep inside the body of an enum the tokens are, which is 0 outside it.
-    let mut enum_next = false;
-    let mut enum_depth = 0usize;
-    // The parameters of a function whose body is being read, with how many
-    // braces deep the body is, one entry for each function that holds the
-    // tokens, and the parameters of the one whose signature is being read, and
-    // whether its parameters have ended.
-    let mut bodies: Vec<(Vec<String>, usize)> = Vec::new();
-    let mut signed: Option<Vec<String>> = None;
-    let mut parameters_ended = false;
-    let mut brace = 0usize;
     for (i, t) in tokens.iter().enumerate() {
         if skip > 0 {
             skip -= 1;
             continue;
-        }
-        // A case that holds nothing is written alone on its line in the body of
-        // its enum, where it is the name the enum gives it, whatever another
-        // item of the module is called, as it is after a `.` where it is used.
-        let case_defined = enum_depth == 1
-            && matches!(
-                out.last(),
-                Some(Token {
-                    tok: Tok::Punct("{") | Tok::Newline,
-                    ..
-                })
-            );
-        match &t.tok {
-            Tok::Keyword("enum") => enum_next = true,
-            Tok::Punct("{") if enum_next => {
-                enum_next = false;
-                enum_depth = 1;
-            }
-            Tok::Punct("{") if enum_depth > 0 => enum_depth += 1,
-            Tok::Punct("}") if enum_depth > 0 => enum_depth -= 1,
-            _ => {}
-        }
-        // A parameter is its own name in its function, whatever an item of the
-        // module is called, as it is where a call names it.
-        let declared = params == 1
-            && signed.is_some()
-            && matches!(&t.tok, Tok::Ident(_))
-            && matches!(
-                tokens.get(i + 1),
-                Some(Token {
-                    tok: Tok::Punct(":"),
-                    ..
-                })
-            );
-        // The name of the result, which the clauses after it may write.
-        let result_named = parameters_ended
-            && signed.is_some()
-            && matches!(&t.tok, Tok::Ident(_))
-            && matches!(
-                out.last(),
-                Some(Token {
-                    tok: Tok::Punct("->"),
-                    ..
-                })
-            )
-            && matches!(
-                tokens.get(i + 1),
-                Some(Token {
-                    tok: Tok::Punct(":"),
-                    ..
-                })
-            );
-        match &t.tok {
-            Tok::Keyword("fn") => {
-                signed = Some(Vec::new());
-                parameters_ended = false;
-            }
-            Tok::Keyword("struct" | "enum" | "trait" | "impl") => signed = None,
-            Tok::Ident(name) if declared || result_named => {
-                if let Some(names) = &mut signed {
-                    names.push(name.clone());
-                }
-            }
-            Tok::Punct(")") if params == 1 && signed.is_some() => parameters_ended = true,
-            Tok::Punct("{") => {
-                brace += 1;
-                if parameters_ended && let Some(names) = signed.take() {
-                    bodies.push((names, brace));
-                }
-            }
-            Tok::Punct("}") => {
-                while bodies.last().is_some_and(|(_, depth)| *depth == brace) {
-                    bodies.pop();
-                }
-                brace = brace.saturating_sub(1);
-                signed = None;
-            }
-            _ => {}
-        }
-        match &t.tok {
-            // A function type in the parameters is not the start of a
-            // signature, and the call after the parameters is not one's.
-            Tok::Keyword("fn") if params == 0 => signature = true,
-            Tok::Punct("(") if params > 0 => params += 1,
-            Tok::Punct("(") if signature => {
-                signature = false;
-                params = 1;
-            }
-            Tok::Punct(")") if params > 0 => params -= 1,
-            _ => {}
         }
         let tok = match &t.tok {
             Tok::Ident(name) => {
@@ -137,14 +30,6 @@ pub(super) fn renamed_tokens(
                         ..
                     })
                 );
-                let labelled = matches!(
-                    tokens.get(i + 1),
-                    Some(Token {
-                        tok: Tok::Punct(":"),
-                        ..
-                    })
-                ) && params != 1;
-                // A module imported itself, written before a name of its own.
                 let member = match (tokens.get(i + 1), tokens.get(i + 2)) {
                     (
                         Some(Token {
@@ -158,33 +43,19 @@ pub(super) fn renamed_tokens(
                     ) if !after_dot => through.get(name).and_then(|names| names.get(member)),
                     _ => None,
                 };
-                // Between the `)` of the parameters and the `{` of the body, the
-                // clauses that name them are in the signature still.
-                let is_parameter = declared
-                    || result_named
-                    || (parameters_ended
-                        && signed
-                            .as_ref()
-                            .is_some_and(|names| names.iter().any(|n| n == name)))
-                    || bodies
-                        .iter()
-                        .any(|(names, _)| names.iter().any(|n| n == name));
-                match rename(name) {
-                    _ if member.is_some() => {
+                match member {
+                    Some(to) => {
                         skip = 2;
-                        Tok::Ident(member.cloned().unwrap_or_default())
+                        Tok::Ident(to.clone())
                     }
-                    Some(to) if !after_dot && !labelled && !case_defined && !is_parameter => {
-                        Tok::Ident(to)
-                    }
-                    _ => t.tok.clone(),
+                    None => t.tok.clone(),
                 }
             }
             Tok::Interp(pieces) => Tok::Interp(
                 pieces
                     .iter()
                     .map(|p| match p {
-                        Piece::Expr(inner) => Piece::Expr(renamed_tokens(inner, rename, through)),
+                        Piece::Expr(inner) => Piece::Expr(renamed_tokens(inner, through)),
                         text => text.clone(),
                     })
                     .collect(),
@@ -246,10 +117,6 @@ pub(super) struct Naming {
     /// traits, and, when the module is read whole, those it defines. A type is
     /// written as the module wrote it, and found by what the module calls it.
     pub(super) types: super::Set<String>,
-    /// The names the module lists that are the names of effects, and the
-    /// effects it defines, which are written as the file that is built names
-    /// them, as a function was before it was found by the module that wrote it.
-    pub(super) effects: super::Set<String>,
 }
 
 impl Naming {
@@ -262,26 +129,6 @@ impl Naming {
             None if self.kept.contains(name) => name.to_string(),
             None => format!("{name}@{}", self.name),
         }
-    }
-
-    /// What the name the module writes is written as in the file, when it is
-    /// not as the module writes it, which only the name of an effect is. A
-    /// function, a struct, an enum, and a trait are found by the name the
-    /// module wrote. `own` says whether the module defines the name, and
-    /// whether it defines it as a struct, an enum, or a trait.
-    pub(super) fn rename(&self, name: &str, own: impl FnOnce() -> (bool, bool)) -> Option<String> {
-        if !self.effects.contains(name) {
-            return None;
-        }
-        if let Some((_, to, _)) = self.imports.iter().find(|(from, _, _)| from == name) {
-            return (!self.types.contains(name)).then(|| to.clone());
-        }
-        let (defined, own_type) = own();
-        if !defined || own_type || (self.standard && name.starts_with("__")) {
-            return None;
-        }
-        let to = self.final_name(name);
-        (to != name).then_some(to)
     }
 
     /// The names, as the module writes them, that the name as the file writes

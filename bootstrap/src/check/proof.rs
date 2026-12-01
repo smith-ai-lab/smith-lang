@@ -3401,7 +3401,7 @@ impl<'a> Checker<'a> {
         let (def, sig) = (&self.defs.file.functions[f], &self.defs.signatures[f]);
         let fits = sig.gives == self.defs.bool_ty()
             && def.generics.is_empty()
-            && def.effects.iter().all(|(e, _)| e == "alloc")
+            && sig.effects.iter().all(crate::check::Effect::is_alloc)
             && r.args.len() == sig.params.len();
         fits.then_some(f)
     }

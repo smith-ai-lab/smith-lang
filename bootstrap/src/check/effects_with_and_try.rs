@@ -188,11 +188,86 @@ pub(super) fn written_name(name: &str) -> &str {
     name.split('@').next().unwrap_or(name)
 }
 
+/// A resolved effect: either one declared in the file (by its index in
+/// `file.effects`), or a built-in / undeclared effect by name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum Effect {
+    Declared(usize),
+    Named(String),
+}
+
+impl Effect {
+    /// The effect's name as written where it is declared (or as written in the
+    /// signature when not declared).
+    pub(super) fn written<'a>(&'a self, file: &'a File) -> &'a str {
+        match self {
+            Effect::Declared(i) => &file.effects[*i].name,
+            Effect::Named(name) => name.as_str(),
+        }
+    }
+
+    pub(super) fn declared(&self) -> Option<usize> {
+        match self {
+            Effect::Declared(i) => Some(*i),
+            Effect::Named(_) => None,
+        }
+    }
+
+    pub(super) fn is_alloc(&self) -> bool {
+        matches!(self, Effect::Named(name) if name == "alloc")
+    }
+
+    /// Whether two resolved effects are the same effect, treating the built-in
+    /// `console` (used by compiler built-ins like `__eprint`) as the same
+    /// effect as `std.console`'s declared `console`.
+    pub(super) fn matches(&self, other: &Effect, file: &File) -> bool {
+        self == other
+            || match (self, other) {
+                (Effect::Declared(i), Effect::Named(n))
+                | (Effect::Named(n), Effect::Declared(i))
+                    if n == "console" =>
+                {
+                    let e = &file.effects[*i];
+                    of_std(e.pos) && e.name == "console"
+                }
+                _ => false,
+            }
+    }
+}
+
+/// Resolves an effect or effect-group name written at `pos` in its module's
+/// scope, returning its index in `file.effects`.
+pub(super) fn resolve_effect_index(
+    file: &File,
+    resolution: &Resolution,
+    effect_names: &Map<std::borrow::Cow<'_, str>, usize>,
+    pos: Pos,
+    name: &str,
+) -> Option<usize> {
+    if pos.line < STEP {
+        return effect_names.get(name).copied();
+    }
+    let found = resolution.find(pos, name, &|n| effect_names.get(n).copied())?;
+    let (here, at) = (module_of(pos), module_of(file.effects[found].pos));
+    if here == 0 || at == here || at == 0 {
+        return Some(found);
+    }
+    resolution
+        .modules
+        .get(&here)
+        .is_some_and(|naming| {
+            naming.whole.contains(&at)
+                || (naming.imports.iter())
+                    .any(|(w, to, home)| (w == name || to == name) && *home == at)
+        })
+        .then_some(found)
+}
+
 /// Whether a call is of `alloc`, the effect the compiler builds, which no file
 /// declares, so that its handler has the body to run and no operation.
 pub(super) fn is_arena_call(defs: &Defs, call: &Call) -> bool {
     written_name(&call.callee) == "alloc"
-        && defs.effect_named(&call.callee).is_none()
+        && defs.effect_at(call.name_pos, &call.callee).is_none()
         && defs.function(call.name_pos, &call.callee).is_none()
 }
 
@@ -216,14 +291,98 @@ pub(super) fn arena_signature() -> Signature {
         gives_param: None,
         gives_held: Vec::new(),
         effects: Vec::new(),
-        fn_effects: vec![vec!["alloc".to_string()]],
+        fn_effects: vec![vec![Effect::Named("alloc".to_string())]],
     }
 }
 
 impl<'a> Defs<'a> {
-    /// Whether the file declares an effect with the name.
-    pub(super) fn declares(&self, effect: &str) -> bool {
-        self.file.effects.iter().any(|e| e.name == effect)
+    /// The place among `file.effects` of the effect or group that `name` at
+    /// `pos` names in its module's scope.
+    pub(super) fn effect_at(&self, pos: Pos, name: &str) -> Option<usize> {
+        resolve_effect_index(self.file, &self.resolution, &self.effect_names, pos, name)
+    }
+
+    /// The place among `file.effects` of a plain (non-group) effect that `name`
+    /// at `pos` names in its module's scope.
+    pub(super) fn effect_def_at(&self, pos: Pos, name: &str) -> Option<usize> {
+        self.effect_at(pos, name)
+            .filter(|&i| self.file.effects[i].group.is_none())
+    }
+
+    /// Resolves a list of written effects (expanding any effect groups into
+    /// their plain effects, deduplicated).
+    pub(super) fn resolve_effects(&self, list: &[(String, Pos)]) -> Vec<Effect> {
+        let mut out = Vec::new();
+        for (name, pos) in list {
+            match self.effect_at(*pos, name) {
+                Some(i) if self.file.effects[i].group.is_some() => {
+                    for e in self.group_holds(i) {
+                        if !out.contains(&e) {
+                            out.push(e);
+                        }
+                    }
+                }
+                Some(i) => {
+                    let e = Effect::Declared(i);
+                    if !out.contains(&e) {
+                        out.push(e);
+                    }
+                }
+                None => {
+                    let e = Effect::Named(name.clone());
+                    if !out.contains(&e) {
+                        out.push(e);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The plain effects that the group at index `g` in `file.effects` stands
+    /// for, each once.
+    pub(super) fn group_holds(&self, g: usize) -> Vec<Effect> {
+        let mut out = Vec::new();
+        flatten_group(
+            self.file,
+            &self.resolution,
+            &self.effect_names,
+            g,
+            &mut out,
+            &mut Vec::new(),
+        );
+        out
+    }
+
+    /// How `pos`'s module writes `effect` (respecting any `as` alias in scope).
+    pub(super) fn effect_written_in(&self, pos: Pos, effect: &Effect) -> String {
+        let Effect::Declared(i) = effect else {
+            return effect.written(self.file).to_string();
+        };
+        let def = &self.file.effects[*i];
+        let (here, at) = (module_of(pos), module_of(def.pos));
+        if here == at {
+            return def.name.clone();
+        }
+        if here == 0 {
+            if let Some(m) = self.resolution.modules.get(&at)
+                && let Some((_, alias)) = m.aliased.iter().find(|(from, _)| from == &def.name)
+            {
+                return alias.clone();
+            }
+            return def.name.clone();
+        }
+        if let Some(m) = self.resolution.modules.get(&here) {
+            let key = self.resolution.def_key(def.pos, &def.name);
+            if let Some((w, _, _)) = m
+                .imports
+                .iter()
+                .find(|(_, to, home)| *home == at && to.as_str() == key.as_ref())
+            {
+                return w.clone();
+            }
+        }
+        def.name.clone()
     }
 
     /// Whether the copy is of an operation of an effect.
@@ -235,7 +394,8 @@ impl<'a> Defs<'a> {
     /// place among the effect's operations.
     pub(super) fn operation_of(&self, f: usize) -> (usize, usize) {
         let f = &self.file.functions[f];
-        let effect = self.effect_named(&f.effects[0].0).expect("declared");
+        let (eff_name, eff_pos) = &f.effects[0];
+        let effect = self.effect_at(*eff_pos, eff_name).expect("declared");
         let at = (self.file.effects[effect].operations.iter())
             .position(|o| *o == f.name)
             .expect("listed");
@@ -254,12 +414,6 @@ impl<'a> Defs<'a> {
             .effects
             .get(effect)
             .is_some_and(|def| of_std(def.pos) && written_name(&def.name) == "task")
-    }
-
-    /// The place among the file's effects of the effect the name is the
-    /// handler of, when it is the name of one.
-    pub(super) fn effect_named(&self, name: &str) -> Option<usize> {
-        self.file.effects.iter().position(|e| e.name == name)
     }
 
     /// The error for a handler written at `at`, of an effect that another
@@ -373,7 +527,7 @@ impl<'a> Defs<'a> {
         let own = base + taken;
         params.push(("body".to_string(), Ty::Fn(vec![Ty::Param(own)])));
         let mut fn_effects = vec![Vec::new(); params.len()];
-        fn_effects[params.len() - 1] = vec![def.name.clone()];
+        fn_effects[params.len() - 1] = vec![Effect::Declared(effect)];
         let count = own + 1;
         Signature {
             written: Vec::new(),
@@ -414,7 +568,7 @@ impl<'a> Defs<'a> {
         }
         params.push(("body".to_string(), Ty::Fn(vec![Ty::Param(0)])));
         let mut fn_effects = vec![Vec::new(); params.len()];
-        fn_effects[params.len() - 1] = vec![def.name.clone()];
+        fn_effects[params.len() - 1] = vec![Effect::Declared(effect)];
         Signature {
             written: Vec::new(),
             scope: Scope {
@@ -438,11 +592,10 @@ impl<'a> Defs<'a> {
 
     /// Whether an effect is one a handler answers: it is declared, and the
     /// target does not answer it.
-    pub(super) fn handled(&self, effect: &str) -> bool {
-        self.file
-            .effects
-            .iter()
-            .any(|e| e.name == effect && !self.provided_effect(e))
+    pub(super) fn handled(&self, effect: &Effect) -> bool {
+        effect
+            .declared()
+            .is_some_and(|i| !self.provided_effect(&self.file.effects[i]))
     }
 
     /// Whether the target answers a declared effect: it is one of the
@@ -456,6 +609,50 @@ impl<'a> Defs<'a> {
     pub(super) fn provided(&self, f: usize) -> Option<&'static Provided> {
         provided_by(&self.file.functions[f])
     }
+
+    /// The effects a signature lists as it writes them, and the group in scope
+    /// of the function that holds exactly `missing` beyond what the function
+    /// lists, if one does, so that the fix may write its name. `listed` is the
+    /// effects the function lists, as a set.
+    pub(super) fn fix_effects(
+        &self,
+        f: &Function,
+        listed: &[Effect],
+        missing: &[Effect],
+    ) -> Vec<String> {
+        let mut out: Vec<String> = f
+            .effects
+            .iter()
+            .map(|(e, _)| written_name(e).to_string())
+            .collect();
+        let named = |effects: &[Effect], held: &[Effect]| {
+            held.iter().all(|h| effects.contains(h)) && effects.iter().all(|e| held.contains(e))
+        };
+        let module = module_of(f.pos);
+        let group = self.file.effects.iter().enumerate().find_map(|(idx, g)| {
+            g.group.as_ref()?;
+            let held = self.group_holds(idx);
+            let beyond: Vec<Effect> = held.into_iter().filter(|h| !listed.contains(h)).collect();
+            if beyond.is_empty() || !named(missing, &beyond) {
+                return None;
+            }
+            if module_of(g.pos) == module {
+                return Some(g.name.clone());
+            }
+            self.file
+                .uses
+                .iter()
+                .filter(|u| module_of(u.pos) == module)
+                .flat_map(|u| &u.names)
+                .find(|l| l.name == g.name)
+                .map(|l| l.alias.as_ref().map_or(&l.name, |(a, _)| a).clone())
+        });
+        match group {
+            Some(g) => out.push(g),
+            None => out.extend(missing.iter().map(|m| self.effect_written_in(f.pos, m))),
+        }
+        out
+    }
 }
 
 /// Whether the target answers a declared effect: it is one of the library's
@@ -467,11 +664,20 @@ fn answered(effect: &EffectDef) -> bool {
             .any(|p| p.effect == written_name(&effect.name))
 }
 
-/// The errors of the effects a file declares: an effect named twice, and the
-/// effects `main` carries that nothing answers.
-pub(super) fn declarations(file: &File, main: usize, errors: &mut Vec<Error>) {
+/// The errors of the effects a file declares: an effect named twice in the same
+/// module, and the effects `main` carries that nothing answers.
+pub(super) fn declarations(
+    file: &File,
+    resolution: &Resolution,
+    effect_names: &Map<std::borrow::Cow<'_, str>, usize>,
+    main: usize,
+    errors: &mut Vec<Error>,
+) {
     for (i, e) in file.effects.iter().enumerate() {
-        if file.effects[..i].iter().any(|d| d.name == e.name) {
+        if file.effects[..i]
+            .iter()
+            .any(|d| module_of(d.pos) == module_of(e.pos) && d.name == e.name)
+        {
             errors.push(Error::new(
                 e.pos,
                 format!(
@@ -481,18 +687,39 @@ pub(super) fn declarations(file: &File, main: usize, errors: &mut Vec<Error>) {
             ));
         }
     }
-    for (effect, pos) in &file.functions[main].effects {
-        let Some(declared) = file.effects.iter().find(|e| e.name == *effect) else {
+    let mut reported: Vec<usize> = Vec::new();
+    for (name, pos) in &file.functions[main].effects {
+        let Some(idx) = resolve_effect_index(file, resolution, effect_names, *pos, name) else {
             continue;
         };
-        if !answered(declared) {
-            errors.push(Error::new(
-                *pos,
-                format!(
-                    "`main` carries the `{}` effect, which the target does not provide and no handler answers",
-                    written_name(effect)
-                ),
-            ));
+        let mut expanded = Vec::new();
+        if file.effects[idx].group.is_some() {
+            flatten_group(
+                file,
+                resolution,
+                effect_names,
+                idx,
+                &mut expanded,
+                &mut Vec::new(),
+            );
+        } else {
+            expanded.push(Effect::Declared(idx));
+        }
+        for eff in expanded {
+            let Some(i) = eff.declared() else {
+                continue;
+            };
+            let declared = &file.effects[i];
+            if !answered(declared) && !reported.contains(&i) {
+                reported.push(i);
+                errors.push(Error::new(
+                    *pos,
+                    format!(
+                        "`main` carries the `{}` effect, which the target does not provide and no handler answers",
+                        written_name(&declared.name)
+                    ),
+                ));
+            }
         }
     }
 }
@@ -505,7 +732,7 @@ impl<'a> Checker<'a> {
         signature: &Signature,
         param: Option<usize>,
         value: &Expr,
-    ) -> Vec<String> {
+    ) -> Vec<Effect> {
         match (param, value) {
             (Some(i), Expr::Lambda(_)) => signature.fn_effects.get(i).cloned().unwrap_or_default(),
             _ => Vec::new(),
@@ -515,7 +742,7 @@ impl<'a> Checker<'a> {
     /// Checks the effects written on the function types of the parameters.
     pub(super) fn parameter_effects(&mut self, def: &Function) {
         for p in &def.params {
-            self.effects(self.defs.file.listed(p.pos, &p.effects));
+            self.effects(&p.effects);
         }
     }
 
@@ -672,7 +899,7 @@ impl<'a> Checker<'a> {
                 continue;
             }
             listed.push(effect);
-            if BUILT.contains(&effect) || self.defs.declares(effect) {
+            if BUILT.contains(&effect) || self.defs.effect_at(*pos, effect).is_some() {
                 continue;
             }
             if LIBRARY_EFFECTS.contains(&effect) || BUILT_IN_EFFECTS.contains(&effect) {
@@ -697,42 +924,49 @@ impl<'a> Checker<'a> {
     ) -> bool {
         // The default of a parameter that takes a function carries the effects
         // the type of the parameter lists, as the function calls it under them.
-        let unlisted = (signature.effects.iter()).find(|e| !body.extra.contains(e));
+        let unlisted = (signature.effects.iter())
+            .find(|e| !body.extra.iter().any(|x| x.matches(e, self.defs.file)));
         let (Some(_), Some(effect)) = (&body.default, unlisted) else {
             return false;
         };
+        let written = self.defs.effect_written_in(call.pos, effect);
         self.errors.push(Error::new(
             call.pos,
             format!(
-                "a default carries no effect, and `{}` needs the `{effect}` effect",
+                "a default carries no effect, and `{}` needs the `{written}` effect",
                 call.callee
             ),
         ));
         true
     }
 
+    /// Shorthand for `needs` with a built-in effect name (`alloc`, `diverge`).
+    pub(super) fn needs_named(&mut self, body: &mut Body, effect: &str, pos: Pos, what: &str) {
+        self.needs(body, &Effect::Named(effect.to_string()), pos, what);
+    }
+
     /// Reports that what is at `pos`, which an error names as `what`, needs
     /// an effect the body does not list, unless that is already reported or
     /// a listed effect with no such name may be it misspelt. A default lists
     /// none, so each thing in it that needs one is reported.
-    pub(super) fn needs(&mut self, body: &mut Body, effect: &str, pos: Pos, what: &str) {
+    pub(super) fn needs(&mut self, body: &mut Body, effect: &Effect, pos: Pos, what: &str) {
+        let effect_name = effect.written(self.defs.file);
         // A value at the top level is worked out when the program is built, by
         // the compiler, which gives the memory of what it writes itself.
         if let Some(f) = body.f
             && let Some(name) = crate::parser::value_name(&f.name)
         {
             let called = what.starts_with('`');
-            if (written_name(effect) == "alloc" && !called) || !body.missing.is_empty() {
+            if (effect_name == "alloc" && !called) || !body.missing.is_empty() {
                 return;
             }
-            body.missing.push(effect.to_string());
+            body.missing.push(effect.clone());
             self.errors.push(
                 Error::new(
                     f.pos,
                     format!(
-                        "`{name}` is worked out when the program is built, so it carries no effect, and {what} at line {} needs the `{}` effect",
+                        "`{name}` is worked out when the program is built, so it carries no effect, and {what} at line {} needs the `{effect_name}` effect",
                         pos.line,
-                        written_name(effect)
                     ),
                 )
                 .with_fix("do it in `main`, which lists its effects"),
@@ -740,13 +974,12 @@ impl<'a> Checker<'a> {
             return;
         }
         // The rounds of a `for` have no order, and an effect has one.
-        if self.fors > 0 && written_name(effect) != "alloc" {
+        if self.fors > 0 && effect_name != "alloc" {
             self.errors.push(
                 Error::new(
                     pos,
                     format!(
-                        "a `for` may only allocate, and {what} needs the `{}` effect",
-                        written_name(effect)
+                        "a `for` may only allocate, and {what} needs the `{effect_name}` effect",
                     ),
                 )
                 .with_fix("write a `loop`, which runs in order"),
@@ -756,7 +989,7 @@ impl<'a> Checker<'a> {
         // A group is a scheduler where none is in force and hands what it starts
         // to the one in force where one is, so it lists `task` for the copy that
         // is built for it, and no caller lists it for the group.
-        if written_name(effect) == "task"
+        if effect_name == "task"
             && what == "`tasks`"
             && self
                 .defs
@@ -765,40 +998,33 @@ impl<'a> Checker<'a> {
         {
             return;
         }
-        // A module of the library that lists an effect of another writes it
-        // with that module after it, which is the effect the table names. An
-        // effect that the file lists and does not import is written bare and is
-        // no effect of the file, so it stands for the effect it would import,
-        // and the missing import is reported once where it is listed. A bare
-        // name of an effect the file has is that effect alone.
-        let unimported =
-            |l: &str| !l.contains('@') && !self.defs.declares(l) && l == written_name(effect);
-        if body.listed.contains(&effect)
-            || body
-                .listed
-                .iter()
-                .any(|l| written_name(l) == effect || unimported(l))
+        // An effect that the file lists and does not import is unresolved
+        // (`Effect::Named`), so it stands for the effect it would import, and
+        // the missing import is reported once where it is listed. A declared
+        // effect of another module is distinct from a declared effect of this
+        // module with the same name.
+        let unimported = |l: &Effect| matches!(l, Effect::Named(n) if n == effect_name);
+        if body
+            .listed
+            .iter()
+            .any(|l| l.matches(effect, self.defs.file) || unimported(l))
         {
-            if !body.used.iter().any(|u| u == effect) {
-                body.used.push(effect.to_string());
+            if !body.used.iter().any(|u| u.matches(effect, self.defs.file)) {
+                body.used.push(effect.clone());
             }
             return;
         }
-        if body
-            .extra
-            .iter()
-            .any(|e| e == effect || written_name(e) == effect)
-            || body.unknown_effect
+        if body.extra.iter().any(|e| {
+            e.matches(effect, self.defs.file) || matches!(e, Effect::Named(n) if n == effect_name)
+        }) || body.unknown_effect
         {
             return;
         }
+        let shown = self.defs.effect_written_in(pos, effect);
         if body.default.is_some() {
             self.errors.push(Error::new(
                 pos,
-                format!(
-                    "a default carries no effect, and {what} needs the `{}` effect",
-                    written_name(effect)
-                ),
+                format!("a default carries no effect, and {what} needs the `{shown}` effect"),
             ));
             return;
         }
@@ -806,29 +1032,27 @@ impl<'a> Checker<'a> {
             self.errors.push(Error::new(
                 pos,
                 format!(
-                    "{what} needs the `{}` effect, and the type of a lambda that is bound, \
+                    "{what} needs the `{shown}` effect, and the type of a lambda that is bound, \
                      stored, or returned states none",
-                    written_name(effect)
                 ),
             ));
             return;
         }
-        if body.missing.iter().any(|m| m == effect) {
+        if body.missing.contains(effect) {
             return;
         }
-        body.missing.push(effect.to_string());
-        let listed: Vec<&str> = body.listed.iter().map(|e| written_name(e)).collect();
-        let missing: Vec<&str> = body.missing.iter().map(|e| written_name(e)).collect();
-        let effects = self.defs.file.fix_effects(body.owner(), &listed, &missing);
+        body.missing.push(effect.clone());
+        let effects = self
+            .defs
+            .fix_effects(body.owner(), &body.listed, &body.missing);
         let effects: Vec<&str> = effects.iter().map(|e| e.as_str()).collect();
         body.missing_at.push(self.errors.len());
         if body.owner().name.starts_with("lambda@") {
             self.errors.push(Error::new(
                 pos,
                 format!(
-                    "{what} needs the `{}` effect, and the type of a lambda that is bound, \
+                    "{what} needs the `{shown}` effect, and the type of a lambda that is bound, \
                      stored, or returned states none",
-                    written_name(effect)
                 ),
             ));
             return;
@@ -837,8 +1061,7 @@ impl<'a> Checker<'a> {
             Error::new(
                 pos,
                 format!(
-                    "{what} needs the `{}` effect, which `{}` does not declare",
-                    written_name(effect),
+                    "{what} needs the `{shown}` effect, which `{}` does not declare",
                     body.owner().name
                 ),
             )
@@ -847,110 +1070,74 @@ impl<'a> Checker<'a> {
     }
 }
 
-/// Replaces each group in the effects a function or a parameter lists with
-/// the effects it holds, as a set, so that the rest of the checker sees plain
-/// effects only. What was written is kept in `written_effects`. A group that
-/// names itself, and an effect or a group named twice in one list, are
-/// refused.
-pub(super) fn expand_groups(file: &mut File, errors: &mut Vec<Error>) {
-    let groups: HashMap<String, Vec<(String, Pos)>> = (file.effects.iter())
-        .filter_map(|e| Some((e.name.clone(), e.group.clone()?)))
-        .collect();
-    if groups.is_empty() {
+/// Checks every effect group in the file: refuses groups that name themselves
+/// (directly or through other groups) and effects or groups named twice in one
+/// list.
+pub(super) fn check_groups(
+    file: &File,
+    resolution: &Resolution,
+    effect_names: &Map<std::borrow::Cow<'_, str>, usize>,
+    errors: &mut Vec<Error>,
+) {
+    let has_groups = file.effects.iter().any(|e| e.group.is_some());
+    if !has_groups {
         return;
     }
-    let mut circles: HashSet<String> = HashSet::new();
-    for e in file.effects.iter().filter(|e| e.group.is_some()) {
-        let mut chain = vec![e.name.clone()];
-        if !circles.contains(&e.name) && circle(&groups, &mut chain, &mut Vec::new()) {
-            circles.extend(chain.iter().cloned());
-            let names: Vec<&str> = chain.iter().map(|n| written_name(n)).collect();
+    let mut circles: HashSet<usize> = HashSet::new();
+    for (idx, e) in file.effects.iter().enumerate() {
+        let Some(members) = &e.group else {
+            continue;
+        };
+        let mut chain = vec![idx];
+        if !circles.contains(&idx)
+            && circle(file, resolution, effect_names, &mut chain, &mut Vec::new())
+        {
+            circles.extend(chain.iter().copied());
+            let names: Vec<&str> = chain
+                .iter()
+                .map(|&i| file.effects[i].name.as_str())
+                .collect();
             errors.push(Error::new(
                 e.pos,
                 format!(
                     "the group `{}` names itself: {}",
-                    written_name(&e.name),
+                    e.name,
                     names.join(" -> ")
                 ),
             ));
         }
-        direct_twice(e.group.as_deref().unwrap_or_default(), errors);
+        direct_twice(members, errors);
     }
-    let mut written: HashMap<Pos, Vec<(String, Pos)>> = HashMap::new();
-    let mut expand = |list: &[(String, Pos)], at: Pos| -> Option<Vec<(String, Pos)>> {
-        if !list.iter().any(|(e, _)| groups.contains_key(e)) {
-            return None;
-        }
-        written.insert(at, list.to_vec());
-        let mut out = Vec::new();
-        for (effect, pos) in list {
-            flatten(&groups, effect, *pos, &mut out, &mut Vec::new());
-        }
-        Some(out)
-    };
-    let mut function = |f: &mut Function| {
-        if let Some(out) = expand(&f.effects, f.pos) {
-            f.effects = out;
-        }
-        for p in &mut f.params {
-            if let Some(out) = expand(&p.effects, p.pos) {
-                p.effects = out;
-            }
-        }
-    };
-    let touches = |f: &Function| {
-        (f.effects
-            .iter()
-            .chain(f.params.iter().flat_map(|p| &p.effects)))
-        .any(|(e, _)| groups.contains_key(e))
-    };
-    for f in &mut file.functions {
-        if touches(f) {
-            function(Arc::get_mut(f).expect("a function of the file is not shared"));
-        }
-    }
-    for t in &mut file.traits {
-        if t.functions.iter().any(touches) {
-            (Arc::get_mut(t).expect("a trait of the file is not shared"))
-                .functions
-                .iter_mut()
-                .for_each(&mut function);
-        }
-    }
-    for i in &mut file.impls {
-        if i.functions.iter().any(touches) {
-            (Arc::get_mut(i).expect("an impl of the file is not shared"))
-                .functions
-                .iter_mut()
-                .for_each(&mut function);
-        }
-    }
-    file.written_effects = written;
 }
 
 /// Whether the chain, which ends in a group, reaches the group it starts at
 /// again, which `chain` then says, ending where the circle closes.
 fn circle(
-    groups: &HashMap<String, Vec<(String, Pos)>>,
-    chain: &mut Vec<String>,
-    seen: &mut Vec<String>,
+    file: &File,
+    resolution: &Resolution,
+    effect_names: &Map<std::borrow::Cow<'_, str>, usize>,
+    chain: &mut Vec<usize>,
+    seen: &mut Vec<usize>,
 ) -> bool {
-    let last = chain.last().expect("a chain starts at a group").clone();
+    let last = *chain.last().expect("a chain starts at a group");
     if seen.contains(&last) {
         return false;
     }
-    seen.push(last.clone());
-    let Some(members) = groups.get(&last) else {
+    seen.push(last);
+    let Some(members) = file.effects[last].group.as_deref() else {
         return false;
     };
-    for (m, _) in members {
-        if *m == chain[0] {
-            chain.push(m.clone());
+    for (m, pos) in members {
+        let Some(target) = resolve_effect_index(file, resolution, effect_names, *pos, m) else {
+            continue;
+        };
+        if target == chain[0] {
+            chain.push(target);
             return true;
         }
-        if groups.contains_key(m) {
-            chain.push(m.clone());
-            if circle(groups, chain, seen) {
+        if file.effects[target].group.is_some() {
+            chain.push(target);
+            if circle(file, resolution, effect_names, chain, seen) {
                 return true;
             }
             chain.pop();
@@ -980,100 +1167,40 @@ fn direct_twice(list: &[(String, Pos)], errors: &mut Vec<Error>) {
     }
 }
 
-/// Adds the effects `name` stands for to `out`, each once.
-fn flatten(
-    groups: &HashMap<String, Vec<(String, Pos)>>,
-    name: &str,
-    pos: Pos,
-    out: &mut Vec<(String, Pos)>,
-    open: &mut Vec<String>,
+/// Adds the plain effects that group `g` stands for to `out`, each once.
+fn flatten_group(
+    file: &File,
+    resolution: &Resolution,
+    effect_names: &Map<std::borrow::Cow<'_, str>, usize>,
+    g: usize,
+    out: &mut Vec<Effect>,
+    open: &mut Vec<usize>,
 ) {
-    match groups.get(name) {
-        Some(members) if !open.iter().any(|o| o == name) => {
-            open.push(name.to_string());
-            for (m, _) in members {
-                flatten(groups, m, pos, out, open);
+    if open.contains(&g) {
+        return;
+    }
+    let Some(members) = file.effects[g].group.as_deref() else {
+        return;
+    };
+    open.push(g);
+    for (m, pos) in members {
+        match resolve_effect_index(file, resolution, effect_names, *pos, m) {
+            Some(i) if file.effects[i].group.is_some() => {
+                flatten_group(file, resolution, effect_names, i, out, open);
             }
-            open.pop();
+            Some(i) => {
+                let eff = Effect::Declared(i);
+                if !out.contains(&eff) {
+                    out.push(eff);
+                }
+            }
+            None => {
+                let eff = Effect::Named(m.clone());
+                if !out.contains(&eff) {
+                    out.push(eff);
+                }
+            }
         }
-        Some(_) => {}
-        None if out.iter().any(|(e, _)| e == name) => {}
-        None => out.push((name.to_string(), pos)),
     }
-}
-
-impl File {
-    /// The effects a function or parameter at `pos` lists as they were
-    /// written, which `effects` is when they name no group.
-    pub(super) fn listed<'f>(
-        &'f self,
-        pos: Pos,
-        effects: &'f [(String, Pos)],
-    ) -> &'f [(String, Pos)] {
-        self.written_effects.get(&pos).map_or(effects, |w| w)
-    }
-}
-
-impl File {
-    /// The effects the group `name` stands for, or nothing when `name` is not
-    /// a group.
-    pub(super) fn holds(&self, name: &str) -> Option<Vec<String>> {
-        let groups: HashMap<String, Vec<(String, Pos)>> = (self.effects.iter())
-            .filter_map(|e| Some((e.name.clone(), e.group.clone()?)))
-            .collect();
-        groups.contains_key(name).then(|| {
-            let mut out = Vec::new();
-            flatten(&groups, name, Pos::START, &mut out, &mut Vec::new());
-            out.into_iter().map(|(e, _)| e).collect()
-        })
-    }
-}
-
-impl File {
-    /// The effects a signature lists as it writes them, and the group in scope
-    /// of the function that holds exactly `missing` beyond what the function
-    /// lists, if one does, so that the fix may write its name. `listed` is the
-    /// effects the function lists, as a set.
-    pub(super) fn fix_effects(
-        &self,
-        f: &Function,
-        listed: &[&str],
-        missing: &[&str],
-    ) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .listed(f.pos, &f.effects)
-            .iter()
-            .map(|(e, _)| written_name(e).to_string())
-            .collect();
-        let named = |effects: &[&str], held: &[String]| {
-            held.iter().all(|h| effects.contains(&h.as_str()))
-                && effects.iter().all(|e| held.iter().any(|h| h == e))
-        };
-        let module = module_of(f.pos);
-        let group = self.effects.iter().find_map(|g| {
-            let held = self.holds(&g.name)?;
-            let beyond: Vec<String> = (held.iter())
-                .filter(|h| !listed.contains(&h.as_str()))
-                .cloned()
-                .collect();
-            if beyond.is_empty() || !named(missing, &beyond) {
-                return None;
-            }
-            let written = written_name(&g.name);
-            if module_of(g.pos) == module {
-                return Some(written.to_string());
-            }
-            self.uses
-                .iter()
-                .filter(|u| module_of(u.pos) == module)
-                .flat_map(|u| &u.names)
-                .find(|l| l.name == written)
-                .map(|l| l.alias.as_ref().map_or(&l.name, |(a, _)| a).clone())
-        });
-        match group {
-            Some(g) => out.push(g),
-            None => out.extend(missing.iter().map(|m| m.to_string())),
-        }
-        out
-    }
+    open.pop();
 }

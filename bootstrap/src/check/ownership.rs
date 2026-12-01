@@ -14,7 +14,7 @@
 use std::borrow::Cow;
 
 use super::*;
-use crate::parser::{Param, is_operation};
+use crate::parser::Param;
 
 /// Stands for `Copy` in `Defs::withouts`, where each trait is named by its
 /// place among the file's traits and `Copy`, which the prelude does not
@@ -2097,7 +2097,7 @@ impl<'a> Walk<'a> {
         }
         let handler_body = call.qualifier.is_none()
             && (super::effects_with_and_try::is_arena_call(defs, call)
-                || defs.effect_named(&call.callee).is_some()
+                || defs.effect_def_at(call.name_pos, &call.callee).is_some()
                 || super::frames::is_frame_call(call)
                 // The work of a child runs once, after the call has moved on,
                 // and the body of a group runs once, in its scheduler.
@@ -2183,17 +2183,21 @@ impl<'a> Walk<'a> {
                     // operation takes, as a function owns what it takes. The
                     // schedulers of `task` are left as they were.
                     let effect = defs
-                        .effect_named(&call.callee)
+                        .effect_def_at(call.name_pos, &call.callee)
                         .filter(|e| !defs.is_scheduler(*e));
                     let operation: Vec<bool> = match (&arg.name, effect) {
-                        (Some((op, _)), Some(_)) => (defs.file.functions.iter())
-                            .find(|f| {
-                                f.name == *op
-                                    && is_operation(f)
-                                    && f.effects.first().is_some_and(|e| e.0 == call.callee)
-                            })
-                            .map(|f| f.params.iter().map(|p| p.take).collect())
-                            .unwrap_or_default(),
+                        (Some((op, _)), Some(e)) => {
+                            let def = &defs.file.effects[e];
+                            defs.function(def.pos, op)
+                                .map(|f| {
+                                    defs.file.functions[f]
+                                        .params
+                                        .iter()
+                                        .map(|p| p.take)
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        }
                         _ => Vec::new(),
                     };
                     let takes = param.map(|p| p.takes.as_slice()).unwrap_or(&operation);
@@ -2239,7 +2243,8 @@ impl<'a> Walk<'a> {
         if let Some((_, (ty, needed))) = held
             && self.may_wait(call)
             && let Some(effect) = needed.into_iter().find(|effect| {
-                !(self.f.effects.iter()).any(|(e, _)| super::written_name(e) == *effect)
+                !(defs.resolve_effects(&self.f.effects).iter())
+                    .any(|e| e.written(defs.file) == *effect)
             })
         {
             let message = format!(
@@ -2310,8 +2315,8 @@ impl<'a> Walk<'a> {
         let defs = self.defs;
         call.qualifier.is_none()
             && defs.function(call.name_pos, &call.callee).is_some_and(|f| {
-                defs.file.functions[f].effects.iter().any(|(e, _)| {
-                    defs.effect_named(e).is_some_and(|at| {
+                defs.signatures[f].effects.iter().any(|e| {
+                    e.declared().is_some_and(|at| {
                         let e = &defs.file.effects[at];
                         super::of_std(e.pos)
                             && matches!(

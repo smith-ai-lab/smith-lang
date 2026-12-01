@@ -1533,7 +1533,7 @@ impl<'a> Checker<'a> {
             | "__fits_rem" => defs.bool_ty(),
             "__compare" => Ty::Enum(defs.order, Vec::new()),
             "__decimal" | "__float_text" => {
-                self.needs(body, "alloc", call.pos, &format!("`{}`", call.callee));
+                self.needs_named(body, "alloc", call.pos, &format!("`{}`", call.callee));
                 Ty::Text
             }
             _ => ty,
@@ -1554,7 +1554,7 @@ impl<'a> Checker<'a> {
             "__address_of" | "__choice" => Ty::Int(Int::U64),
             "__consume" => Ty::Nothing,
             "__reserve" => {
-                self.needs(body, "alloc", call.pos, "`__reserve`");
+                self.needs_named(body, "alloc", call.pos, "`__reserve`");
                 bytes
             }
             _ => tys.first().cloned().unwrap_or(bytes),

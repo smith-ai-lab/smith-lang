@@ -33,7 +33,7 @@ impl<'a> Checker<'a> {
             }
             // A proof is never run, so what it does last costs nothing.
             if !tail_positions(own).contains(&call.pos) && !body.contract && !is_proof(own) {
-                self.needs(
+                self.needs_named(
                     body,
                     "alloc",
                     call.pos,
@@ -352,12 +352,12 @@ impl<'a> Checker<'a> {
         let signature = &defs.signatures[g];
         if let Some(effect) = signature.effects.first() {
             let name = written_name(&defs.file.functions[g].name);
+            let shown = defs.effect_written_in(value.pos(), effect);
             self.errors.push(Error::new(
                 value.pos(),
                 format!(
-                    "`{name}` needs the `{}` effect, and {place} states none, so a function that \
+                    "`{name}` needs the `{shown}` effect, and {place} states none, so a function that \
                      needs one is not stored there",
-                    written_name(effect)
                 ),
             ));
         }
@@ -369,12 +369,12 @@ impl<'a> Checker<'a> {
         let defs = self.defs;
         if let Some(effect) = defs.signatures[g].effects.first() {
             let name = written_name(&defs.file.functions[g].name);
+            let shown = defs.effect_written_in(pos, effect);
             self.errors.push(Error::new(
                 pos,
                 format!(
-                    "`{name}` needs the `{}` effect, and this result type states none, so a \
+                    "`{name}` needs the `{shown}` effect, and this result type states none, so a \
                      function that needs one is not given",
-                    written_name(effect)
                 ),
             ));
         }
@@ -403,7 +403,7 @@ impl<'a> Checker<'a> {
         self.params(def, &defs.signatures[f].scope);
         self.defaults(def, &defs.signatures[f]);
         self.contracts(def, &defs.signatures[f]);
-        self.effects(self.defs.file.listed(def.pos, &def.effects));
+        self.effects(&def.effects);
         self.parameter_effects(def);
     }
 
@@ -416,7 +416,7 @@ impl<'a> Checker<'a> {
         needed: &Ty,
         scope: &'a Scope,
         params: Vec<&'a str>,
-        extra: Vec<String>,
+        extra: Vec<Effect>,
     ) {
         let mut body = Body {
             f: None,
@@ -1303,7 +1303,7 @@ impl<'a> Checker<'a> {
             return self.float_of(body, call, want);
         }
         if let (Some(effect), false) = (
-            defs.effect_named(name),
+            defs.effect_def_at(call.name_pos, name),
             defs.function(call.name_pos, name).is_some(),
         ) {
             return self.handler_call(body, call, effect);
@@ -2089,7 +2089,7 @@ impl<'a> Checker<'a> {
         if keeps_a_frame {
             for &m in &members {
                 let f = &defs.file.functions[m];
-                if !f.effects.iter().any(|(e, _)| e == "alloc") {
+                if !defs.signatures[m].effects.iter().any(Effect::is_alloc) {
                     self.errors.push(
                         Error::new(
                             f.pos,

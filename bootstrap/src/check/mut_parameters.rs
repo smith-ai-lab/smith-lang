@@ -290,7 +290,7 @@ impl<'a> Checker<'a> {
         }
         // A handler, given a lambda for each operation by its name.
         if call.qualifier.is_none()
-            && let Some(e) = defs.effect_named(&call.callee)
+            && let Some(e) = defs.effect_def_at(call.name_pos, &call.callee)
         {
             let def = &defs.file.effects[e];
             return Some(

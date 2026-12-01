@@ -117,8 +117,8 @@ pub(super) fn stops(body: &[Stmt], breaks: bool, returns: bool) -> bool {
 
 /// Whether an effect is one that waits for the system: `net`, `fs`, and `time` of
 /// the library.
-pub(super) fn of_a_waiting_effect(defs: &Defs, effect: &str) -> bool {
-    defs.effect_named(effect).is_some_and(|at| {
+pub(super) fn of_a_waiting_effect(defs: &Defs, effect: &crate::check::Effect) -> bool {
+    effect.declared().is_some_and(|at| {
         let e = &defs.file.effects[at];
         crate::check::of_std(e.pos)
             && matches!(crate::check::written_name(&e.name), "net" | "fs" | "time")
@@ -1406,7 +1406,7 @@ impl<'a> Lowering<'a> {
             t.args().iter().for_each(|a| names(a, found));
         }
         instance.args.iter().for_each(|t| names(t, &mut named));
-        let mut effects: Vec<&String> = match instance.template {
+        let mut effects: Vec<&crate::check::Effect> = match instance.template {
             Template::Free(f) if !defs.is_operation(f) => {
                 defs.signatures[f].effects.iter().collect()
             }
@@ -1422,13 +1422,13 @@ impl<'a> Lowering<'a> {
         let suspends = effects.iter().any(|e| of_a_waiting_effect(defs, e));
         let asks_the_scheduler = effects
             .iter()
-            .any(|e| defs.effect_named(e).is_some_and(|at| defs.is_scheduler(at)));
+            .any(|e| e.declared().is_some_and(|at| defs.is_scheduler(at)));
         let mut handled: Vec<usize> = effects
             .into_iter()
             .filter_map(|e| {
                 // An effect the target answers is handled where a handler is
                 // in force for it, and answered by the target where none is.
-                let at = defs.effect_named(e)?;
+                let at = e.declared()?;
                 (defs.handled(e) || out.handlers.iter().any(|h| h.effect == at)).then_some(at)
             })
             .collect();
@@ -1556,8 +1556,7 @@ impl<'a> Lowering<'a> {
         (defs.signatures[*f].effects.iter())
             .any(|e| {
                 defs.handled(e)
-                    || defs
-                        .effect_named(e)
+                    || e.declared()
                         .is_some_and(|at| out.handlers.iter().any(|h| h.effect == at))
             })
             .then_some(*f)
@@ -1752,7 +1751,7 @@ impl<'a> Lowering<'a> {
                     && defs.function(c.name_pos, &c.callee).is_some_and(|g| {
                         defs.signatures[g].effects.iter().any(|e| {
                             of_a_waiting_effect(defs, e)
-                                || defs.effect_named(e).is_some_and(|at| defs.is_scheduler(at))
+                                || e.declared().is_some_and(|at| defs.is_scheduler(at))
                         })
                     })
             })

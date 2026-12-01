@@ -1701,7 +1701,7 @@ impl<'a> Checker<'a> {
             }
             self.params(f, &defs.trait_sigs[k][i].scope);
             self.defaults(f, &defs.trait_sigs[k][i]);
-            self.effects(self.defs.file.listed(f.pos, &f.effects));
+            self.effects(&f.effects);
             for requirement in &f.requires {
                 self.trait_requirement(k, f, requirement);
             }
@@ -1905,7 +1905,7 @@ impl<'a> Checker<'a> {
         }
         let before = self.errors.len();
         self.params(f, scope);
-        self.effects(self.defs.file.listed(f.pos, &f.effects));
+        self.effects(&f.effects);
         if self.errors.len() > before {
             return;
         }
@@ -1953,12 +1953,12 @@ impl<'a> Checker<'a> {
             Some(t) => defs.quietly(t, scope),
             None => Ty::Nothing,
         };
-        fn set(effects: &[(String, Pos)]) -> Vec<&str> {
-            let mut set: Vec<&str> = effects.iter().map(|(e, _)| e.as_str()).collect();
-            set.sort_unstable();
+        let set = |effects: &[(String, Pos)]| -> Vec<Effect> {
+            let mut set = defs.resolve_effects(effects);
+            set.sort();
             set.dedup();
             set
-        }
+        };
         let written_from = (f.params.iter())
             .position(|p| p.by_name)
             .unwrap_or(f.params.len());
@@ -1993,7 +1993,10 @@ impl<'a> Checker<'a> {
         if gives != Ty::Nothing {
             text.push_str(&format!(" -> {}", defs.text(&gives, scope)));
         }
-        let effects = set(&trait_fn.effects);
+        let effects: Vec<String> = set(&trait_fn.effects)
+            .iter()
+            .map(|e| defs.effect_written_in(f.pos, e))
+            .collect();
         if !effects.is_empty() {
             text.push_str(&format!(" <{}>", effects.join(", ")));
         }

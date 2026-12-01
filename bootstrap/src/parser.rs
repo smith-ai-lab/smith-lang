@@ -52,10 +52,6 @@ pub struct File {
     pub enums: Vec<Arc<Enum>>,
     pub traits: Vec<Arc<Trait>>,
     pub effects: Vec<EffectDef>,
-    /// The effects a function or a parameter lists as written, by the place of
-    /// the function or parameter, for each whose list names a group. The list
-    /// the item holds is what the groups stand for.
-    pub written_effects: HashMap<Pos, Vec<(String, Pos)>>,
     pub impls: Vec<Arc<Impl>>,
     pub withouts: Vec<Without>,
     /// The `use` lines, which come before every other item.
@@ -975,7 +971,6 @@ fn parse_file(tokens: &[Token], library: bool) -> Result<File, Vec<Error>> {
             enums: share(enums),
             traits: share(traits),
             effects,
-            written_effects: HashMap::new(),
             impls: share(impls),
             withouts,
             written: if uses.is_empty() {

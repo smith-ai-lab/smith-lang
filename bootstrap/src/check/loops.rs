@@ -39,7 +39,7 @@ impl<'a> Checker<'a> {
             Some(r) => Some((r, self.range_type(body, r))),
             None => {
                 if l.decreases.is_none() && l.over.is_none() {
-                    self.needs(body, "diverge", l.pos, "an open-ended `loop`");
+                    self.needs_named(body, "diverge", l.pos, "an open-ended `loop`");
                 }
                 None
             }
