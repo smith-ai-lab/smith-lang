@@ -33,6 +33,18 @@ pub const MACHINE: &[Test] = &[
         "a_pair_of_choices_is_shrunk_to_the_least_sum_that_fails",
         a_pair_of_choices_is_shrunk_to_the_least_sum_that_fails,
     ),
+    (
+        "the_typed_example_passes_as_a_property",
+        the_typed_example_passes_as_a_property,
+    ),
+    (
+        "typed_parameters_match_a_split_key_in_inputs_results_seeds_and_shrinking",
+        typed_parameters_match_a_split_key_in_inputs_results_seeds_and_shrinking,
+    ),
+    (
+        "a_parameter_without_random_is_refused_naming_the_parameter_and_its_type",
+        a_parameter_without_random_is_refused_naming_the_parameter_and_its_type,
+    ),
 ];
 
 /// A folder holding one file of tests, `x_test.smith`, with the text.
@@ -295,4 +307,245 @@ fn a_pair_of_choices_is_shrunk_to_the_least_sum_that_fails() {
         assert_eq!(ran.status.code(), Some(1), "{failure}");
         assert_eq!(left_of(&failure), 1500, "{failure}");
     }
+}
+
+const TYPED_EXAMPLE: &str = "use std.bits (i32)\nuse std.test (Failed, expect)\n\nfn test_order(a: i32, b: i32) -> Result[(), Failed] {\n  expect { (a < b) == (b > a) }\n}\n";
+
+/// The typed-parameter example of `properties.md` runs as a property and
+/// passes, with neither `std.random` imported nor `<alloc>` listed.
+fn the_typed_example_passes_as_a_property() {
+    let dir = project("typed_example", TYPED_EXAMPLE);
+    let ran = smith(&dir, &["test"]);
+    assert_eq!(ran.status.code(), Some(0), "{}", stderr(&ran));
+    assert!(
+        stdout(&ran).contains("passed x_test.smith test_order (100 runs)\n"),
+        "{}",
+        stdout(&ran)
+    );
+}
+
+/// A generated typed-parameter property: its parameter types (all with
+/// `Random`, including user-defined structs, enums, tuples, and a custom
+/// `impl Random`), whether it fails on its first `u8` parameter, and its seed.
+#[derive(Debug)]
+struct TypedProperty {
+    params: Vec<&'static str>,
+    fails: bool,
+    seed: u64,
+}
+
+const TYPED_DEFS: &str = "\
+struct Point {
+  x: i32
+  y: u8
+}
+
+enum Shape {
+  dot
+  circle: i32
+}
+
+struct Pair {
+  a: i32
+  b: i32
+}
+
+impl Random[Pair] {
+  fn random(key: take Key) -> Pair <alloc> {
+    n: i32 = random(take key)
+    Pair(a: n, b: n)
+  }
+}
+";
+
+fn a_typed_property(g: &mut Gen) -> TypedProperty {
+    const KINDS: [&str; 8] = [
+        "i32",
+        "u8",
+        "bool",
+        "str",
+        "Point",
+        "Shape",
+        "(u8, bool)",
+        "Pair",
+    ];
+    let count = 1 + g.below(3);
+    let fails = g.one_in(2);
+    let mut params: Vec<&'static str> = (0..count).map(|_| *g.pick(&KINDS)).collect();
+    if fails {
+        // Ensure a `u8` parameter so the check fails frequently and shrinks.
+        params[0] = "u8";
+    }
+    TypedProperty {
+        params,
+        fails,
+        seed: g.below(1 << 30) as u64,
+    }
+}
+
+/// Builds one test file holding both `test_typed` (with typed parameters) and
+/// `test_key` (with explicit `Key`, `split`, and `random`). Both print every
+/// drawn input with their own prefix and run the same `expect`.
+fn typed_and_key_source(p: &TypedProperty) -> String {
+    let head = "use std.bits (i32, u8)\nuse std.console (console, print)\nuse std.random (Key, Random, random, split)\nuse std.test (Failed, expect)\n\n";
+    let mut typed_prints = String::new();
+    let mut key_prints = String::new();
+    for i in 0..p.params.len() {
+        typed_prints.push_str(&format!("  print(\"typed {i} {{Repr.repr(p{i})}}\")\n"));
+        key_prints.push_str(&format!("  print(\"key {i} {{Repr.repr(p{i})}}\")\n"));
+    }
+    let check = if p.fails {
+        "  expect { p0 < 120 }\n"
+    } else {
+        "  expect { p0 == p0 }\n"
+    };
+
+    let sig: Vec<String> = p
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, ty)| format!("p{i}: {ty}"))
+        .collect();
+    let typed = format!(
+        "fn test_typed({}) -> Result[(), Failed] <console, alloc> {{\n{typed_prints}{check}}}\n",
+        sig.join(", ")
+    );
+
+    let mut draws = String::new();
+    let n = p.params.len();
+    if n == 1 {
+        draws.push_str(&format!("  p0: {} = random(take key)\n", p.params[0]));
+    } else {
+        for i in 0..n - 1 {
+            let from = if i == 0 {
+                "key".to_string()
+            } else {
+                format!("rest_{i}")
+            };
+            let own = format!("k_{i}");
+            let next = if i + 2 == n {
+                format!("k_{}", n - 1)
+            } else {
+                format!("rest_{}", i + 1)
+            };
+            draws.push_str(&format!("  ({own}, {next}) = split(take {from})\n"));
+        }
+        for (i, ty) in p.params.iter().enumerate() {
+            draws.push_str(&format!("  p{i}: {ty} = random(take k_{i})\n"));
+        }
+    }
+    let keyed = format!(
+        "fn test_key(key: take Key) -> Result[(), Failed] <console, alloc> {{\n{draws}{key_prints}{check}}}\n"
+    );
+    format!("{head}{TYPED_DEFS}\n{typed}\n{keyed}")
+}
+
+fn prefixed_lines<'a>(said: &'a str, prefix: &str) -> Vec<&'a str> {
+    said.lines()
+        .filter_map(|l| l.strip_prefix(prefix))
+        .collect()
+}
+
+/// Splits `stderr` of a run with two failing tests into each failure's body
+/// (with the `x_test.smith:<line>:<col>: ` prefix stripped).
+fn failure_bodies(said: &str) -> Vec<String> {
+    let mut out: Vec<Vec<&str>> = Vec::new();
+    for line in said.lines() {
+        if let Some(rest) = line.strip_prefix("x_test.smith:")
+            && let Some((_, after)) = rest.split_once(": ")
+        {
+            out.push(vec![after]);
+        } else if let Some(last) = out.last_mut()
+            && !line.is_empty()
+        {
+            last.push(line);
+        }
+    }
+    out.into_iter().map(|ls| ls.join("\n")).collect()
+}
+
+/// For every property with typed parameters, it gives the same inputs,
+/// results, seeds, and shrinking as the same test written with a `Key`,
+/// `split`, and `random`.
+fn typed_parameters_match_a_split_key_in_inputs_results_seeds_and_shrinking() {
+    generate::check(12501, 2, a_typed_property, |p| {
+        let dir = project("typed_vs_key", &typed_and_key_source(p));
+        let seed = p.seed.to_string();
+        let ran = smith(&dir, &["test", "--seed", &seed]);
+        let out = stdout(&ran);
+        let err = stderr(&ran);
+        assert_eq!(
+            prefixed_lines(&out, "typed "),
+            prefixed_lines(&out, "key "),
+            "{out}{err}"
+        );
+        if ran.status.code() == Some(0) {
+            assert!(out.contains("passed x_test.smith test_typed (100 runs)\n"), "{out}");
+            assert!(out.contains("passed x_test.smith test_key (100 runs)\n"), "{out}");
+        } else {
+            assert_eq!(ran.status.code(), Some(1), "{out}{err}");
+            assert!(out.contains("failed x_test.smith test_typed\n"), "{out}");
+            assert!(out.contains("failed x_test.smith test_key\n"), "{out}");
+            let bodies = failure_bodies(&err);
+            assert_eq!(bodies.len(), 2, "{err}");
+            assert_eq!(bodies[0], bodies[1], "{err}");
+        }
+    });
+}
+
+/// A property parameter whose type lacks `Random` is refused at the parameter,
+/// naming the parameter and its type.
+fn a_parameter_without_random_is_refused_naming_the_parameter_and_its_type() {
+    let cases = |g: &mut Gen| {
+        let param = *g.pick(&["p", "item", "value"]);
+        let kind = g.below(4);
+        (param, kind)
+    };
+    generate::check(12502, 2, cases, |&(param, kind)| {
+        let (defs, sig, expected_ty) = match kind {
+            0 => (
+                "struct Point {\n  x: i32\n  y: i32\n}\n\nwithout Random for Point\n",
+                format!("{param}: Point"),
+                "Point",
+            ),
+            1 => (
+                "struct Point {\n  x: i32\n}\n\nwithout Random for Point\n\nstruct Door {\n  p: Point\n}\n",
+                format!("{param}: Door"),
+                "Door",
+            ),
+            2 => ("", format!("{param}: List[i32]"), "List[i32]"),
+            _ => (
+                "struct Point {\n  x: i32\n}\n\nwithout Random for Point\n",
+                format!("a: i32, {param}: Point"),
+                "Point",
+            ),
+        };
+        let src = format!(
+            "use std.bits (i32)\nuse std.random (Random)\nuse std.test (Failed, expect)\n\n{defs}\nfn test_bad({sig}) -> Result[(), Failed] {{\n  expect {{ true }}\n}}\n"
+        );
+        let dir = project("no_random", &src);
+        let ran = smith(&dir, &["test"]);
+        assert_eq!(ran.status.code(), Some(1), "{}", stderr(&ran));
+        let said = stderr(&ran);
+        let line = src.lines().position(|l| l.starts_with("fn test_bad(")).unwrap() + 1;
+        let col = src
+            .lines()
+            .nth(line - 1)
+            .unwrap()
+            .find(&format!("{param}: "))
+            .unwrap()
+            + 1;
+        let errors: Vec<&str> = said
+            .lines()
+            .filter(|l| l.starts_with("x_test.smith:"))
+            .collect();
+        assert_eq!(errors.len(), 1, "{said}");
+        assert!(
+            errors[0].starts_with(&format!("x_test.smith:{line}:{col}: ")),
+            "{said}"
+        );
+        assert!(errors[0].contains(&format!("`{param}`")), "{said}");
+        assert!(errors[0].contains(&format!("`{expected_ty}`")), "{said}");
+        assert!(errors[0].contains("Random"), "{said}");
+    });
 }

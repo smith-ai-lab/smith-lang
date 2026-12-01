@@ -6,7 +6,8 @@ status: partial
 built:
   - "a test that takes `key: take Key`, which `smith test` runs 100 times, each with a key of its own made from the seed of the run, until it fails, and says passed with the number of its runs"
   - "a failure shrunk by replaying with smaller choices, as [When it fails](#when-it-fails) says, and said with the seed, which `smith test --seed` gives the same failure with"
-  - "not typed parameters, or a property proved before it is run"
+  - "a test with typed parameters, each drawn from a split key with `random` of [`Random`](random.md), and refused when a parameter's type has no `Random`"
+  - "not a property proved before it is run"
 ---
 
 # Properties

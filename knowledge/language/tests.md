@@ -2,12 +2,7 @@
 type: specification
 title: Tests
 description: Tests found by convention, a function named test_ that returns a Result, the expect check, and a test file as an ordinary module.
-status: partial
-built:
-  - "every function named `test_` of a file `x_test.smith` is a test, and `smith test` runs it, as [Running tests](running-tests.md) says; a function named `test_` that takes a parameter or does not give `Result[(), Failed]` is refused with one error, at its name, that names the form a test has"
-  - "`expect { e }` and `try expect { e }`, as [Test](../library/test.md) says: a comparison that fails shows both of its sides as `repr` writes them, and any other check that fails is shown as written"
-  - "a test file as an ordinary module, whose errors are reported as those of any module, and a test that carries effects, which the system answers, unless the test installs a handler of one with `with`"
-  - "not a property, a test that takes a `Key` or typed parameters"
+status: built
 ---
 
 # Tests
