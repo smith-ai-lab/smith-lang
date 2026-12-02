@@ -1066,7 +1066,7 @@ fn map_iterate_yields_entries_in_insertion_order_and_supports_break_and_return()
     //    `(m.keys[i], m.values[i])` pairs in insertion order.
     generate::check(0x4d41_5005, 6, gen_case, |c| {
         let mut src = String::from(
-            "use std.bits (u64)\nuse std.console (console, print)\nuse std.list (push)\nuse std.map (Map, insert)\n\n\
+            "use std.console (console, print)\nuse std.list (push)\nuse std.map (Map, insert)\n\n\
              fn main() <console, alloc> {\n  mut sm: Map[str, Byte] = []\n",
         );
         for &(k, v) in &c.str_ops {
