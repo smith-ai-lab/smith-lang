@@ -1187,34 +1187,58 @@ impl<'a> Defs<'a> {
         Some(items.iter().map(|t| t.subst(&args[..own])).collect())
     }
 
-    /// The struct the name written at `pos` is, as `function` finds a function.
-    /// Type aliases are excluded so calling an alias is not treated as a
-    /// zero-field struct construction.
+    /// Resolves a type alias `s` to its underlying `Ty`, with any of its own
+    /// type parameters erased to `Ty::Unknown`.
+    fn resolve_alias(&self, s: usize) -> Option<Ty> {
+        let def = &self.file.structs[s];
+        let named = def.alias.as_ref()?;
+        if self.cyclic[s] {
+            return None;
+        }
+        let inner = self.quietly(named, &self.scope(&def.generics, &[]));
+        let unknowns = vec![Ty::Unknown; def.generics.len()];
+        Some(inner.subst(&unknowns))
+    }
+
+    /// The struct the name written at `pos` is, following type aliases, with
+    /// any type arguments fixed by the alias.
+    fn struct_with_args_at(&self, pos: Pos, name: &str) -> Option<(usize, Option<Vec<Ty>>)> {
+        let Item::Struct(s) = self.type_at(pos, name)? else {
+            return None;
+        };
+        if self.file.structs[s].alias.is_none() {
+            return Some((s, None));
+        }
+        match self.resolve_alias(s)? {
+            Ty::Struct(target, args) => Some((target, Some(args))),
+            _ => None,
+        }
+    }
+
+    /// The struct the name written at `pos` is, as `function` finds a function,
+    /// following type aliases that resolve to a struct.
     fn struct_at(&self, pos: Pos, name: &str) -> Option<usize> {
-        match self.type_at(pos, name) {
-            Some(Item::Struct(s)) if self.file.structs[s].alias.is_none() => Some(s),
+        self.struct_with_args_at(pos, name).map(|(s, _)| s)
+    }
+
+    /// The enum the name written at `pos` is, following type aliases, with any
+    /// type arguments fixed by the alias.
+    fn enum_with_args_at(&self, pos: Pos, name: &str) -> Option<(usize, Option<Vec<Ty>>)> {
+        match self.type_at(pos, name)? {
+            Item::Enum(e) => Some((e, None)),
+            Item::Struct(s) if self.file.structs[s].alias.is_some() => {
+                match self.resolve_alias(s)? {
+                    Ty::Enum(target, args) => Some((target, Some(args))),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
 
     /// The enum the name written at `pos` is, following type aliases.
     fn enum_at(&self, pos: Pos, name: &str) -> Option<usize> {
-        let mut item = self.type_at(pos, name)?;
-        let limit = self.file.structs.len();
-        for _ in 0..=limit {
-            match item {
-                Item::Enum(e) => return Some(e),
-                Item::Struct(s) if !self.cyclic[s] => {
-                    let alias = self.file.structs[s].alias.as_ref()?;
-                    if alias.function || alias.range.is_some() || alias.name.is_empty() {
-                        return None;
-                    }
-                    item = self.type_at(alias.pos, &alias.name)?;
-                }
-                _ => return None,
-            }
-        }
-        None
+        self.enum_with_args_at(pos, name).map(|(e, _)| e)
     }
 
     /// The trait the name written at `pos` is.
@@ -1701,16 +1725,48 @@ impl<'a> Defs<'a> {
         self.file.enums[e].cases.iter().position(|c| c.name == name)
     }
 
-    /// The enum and its case, if the expression names a case in full, as
-    /// in `Pet.none`, where `names` are the names defined.
-    fn qualified_case(&self, of: &Expr, names: &[(String, Ty)]) -> Option<usize> {
+    /// The enum and its fixed alias type arguments, if the expression names a
+    /// case in full, as in `Pet.none`, where `names` are the names defined.
+    fn qualified_case(
+        &self,
+        of: &Expr,
+        names: &[(String, Ty)],
+    ) -> Option<(usize, Option<Vec<Ty>>)> {
         let Expr::Name { name, pos } = of else {
             return None;
         };
         if names.iter().any(|(n, _)| n == name) {
             return None;
         }
-        self.enum_at(*pos, name)
+        self.enum_with_args_at(*pos, name)
+    }
+
+    /// Merges fixed type arguments from a struct alias with an outer `want`.
+    fn merge_struct_want(s: usize, alias_args: Option<Vec<Ty>>, want: &Want) -> Option<Want> {
+        let args = alias_args?;
+        let merged = match want {
+            Want::Ty(Ty::Struct(t, outer)) if *t == s && outer.len() == args.len() => args
+                .into_iter()
+                .zip(outer)
+                .map(|(a, o)| if a.unknown() { o.clone() } else { a })
+                .collect(),
+            _ => args,
+        };
+        Some(Want::Ty(Ty::Struct(s, merged)))
+    }
+
+    /// Merges fixed type arguments from an enum alias with an outer `want`.
+    fn merge_enum_want(e: usize, alias_args: Option<Vec<Ty>>, want: &Want) -> Option<Want> {
+        let args = alias_args?;
+        let merged = match want {
+            Want::Ty(Ty::Enum(f, outer)) if *f == e && outer.len() == args.len() => args
+                .into_iter()
+                .zip(outer)
+                .map(|(a, o)| if a.unknown() { o.clone() } else { a })
+                .collect(),
+            _ => args,
+        };
+        Some(Want::Ty(Ty::Enum(e, merged)))
     }
 
     /// A function's signature among the type parameters of `scope`.

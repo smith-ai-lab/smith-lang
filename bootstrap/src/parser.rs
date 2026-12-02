@@ -839,9 +839,14 @@ fn parse_file(
         p.skip_newlines();
         let start = p.at;
         let mut public = false;
-        // The file that is built may write `pub` before a function, which its
-        // `main` is written with where `project.smith` lists it.
-        if p.tok() == &Tok::Keyword("pub") && (library || p.peek(1) == &Tok::Keyword("fn")) {
+        // The file that is built may write `pub` before a function or a type
+        // alias, so a file with `main` can also export them for tests or other
+        // modules.
+        let pub_type =
+            matches!(p.peek(1), Tok::Ident(w) if w == "type") && matches!(p.peek(2), Tok::Ident(_));
+        if p.tok() == &Tok::Keyword("pub")
+            && (library || p.peek(1) == &Tok::Keyword("fn") || pub_type)
+        {
             public = true;
             p.bump();
         }

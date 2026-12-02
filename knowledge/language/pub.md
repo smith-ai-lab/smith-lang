@@ -4,13 +4,13 @@ title: Public and private
 description: Everything in a module is private unless marked pub, on an item, on a single field, or on a single operation of an effect, and what that lets another module do with a struct.
 status: partial
 built:
-  - "`pub` before a `fn`, `struct`, `enum`, or `trait` of a module of a project, which is then the name another module lists in a `use`, and the functions of a `pub` trait, which are listed by their own names"
+  - "`pub` before a `fn`, `struct`, `type`, `enum`, or `trait` of a module of a project, which is then the name another module lists in a `use`, and the functions of a `pub` trait, which are listed by their own names"
   - "a name that is not `pub` refused in a `use` with its own error, and a name written with no `use` refused as any name that is not there"
   - "`pub` before a field of a struct of a module of a project or of the library, and a field without it refused, at its place, in another module when it is read, assigned, or built by a call of the struct"
   - "a field, `pub` or not, assigned only in the module that defines its struct, and refused in any other at the assignment, naming the field and that module, whether it is written `v.f = e`, `v.f.g = e`, `v.f[i] = e`, or `g(mut v.f)`"
   - "`pub` before an operation of an effect of a module of a project or of the library, and an operation without it private to its module, which no other module imports, calls, or handles"
-  - "`pub` before a `fn` in the file that is built, which `smith build` accepts and which lets `project.smith` list its `main`"
-  - "not `pub` before an `effect`, or before anything but a `fn` in the file that is built"
+  - "`pub` before a `fn` or `type` in the file that is built, which `smith build` and `smith check` accept and which lets `project.smith` list its `main`"
+  - "not `pub` before an `effect`, or before anything but a `fn` or `type` in the file that is built"
 ---
 
 # Public and private

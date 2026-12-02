@@ -712,7 +712,7 @@ impl<'a> Checker<'a> {
                         );
                         return quietly(self, binds, assigned, &inner_list);
                     }
-                    let Some(qe) = defs.enum_at(*q_pos, q_name) else {
+                    let Some((qe, q_args)) = defs.enum_with_args_at(*q_pos, q_name) else {
                         let shown = written_name(q_name);
                         self.errors.push(
                             if matches!(defs.type_at(*q_pos, q_name), Some(Item::Struct(_)))
@@ -726,7 +726,7 @@ impl<'a> Checker<'a> {
                         );
                         return quietly(self, binds, assigned, &inner_list);
                     };
-                    Some((qe, *q_pos))
+                    Some((qe, q_args, *q_pos, q_name))
                 } else {
                     None
                 };
@@ -744,18 +744,31 @@ impl<'a> Checker<'a> {
                         return quietly(self, binds, assigned, &inner_list);
                     }
                 };
-                if let Some((qe, q_pos)) = expected
-                    && qe != e
-                {
-                    let enum_name = written_name(&defs.file.enums[qe].name);
-                    self.errors.push(Error::new(
-                        q_pos,
-                        format!(
-                            "`{enum_name}.{name}` is a case of `{enum_name}`, and this matches {}",
-                            defs.describe(ty, body.scope)
-                        ),
-                    ));
-                    return quietly(self, binds, assigned, &inner_list);
+                if let Some((qe, q_args, q_pos, q_name)) = expected {
+                    let args_mismatch = q_args.as_ref().is_some_and(|qa| {
+                        qa.len() != args.len()
+                            || qa
+                                .iter()
+                                .zip(args)
+                                .any(|(a, b)| !a.unknown() && !agrees(a, b))
+                    });
+                    if qe != e || args_mismatch {
+                        let expected_desc = match q_args {
+                            Some(qa) if !qa.is_empty() && !qa.iter().any(Ty::unknown) => {
+                                defs.describe(&Ty::Enum(qe, qa), body.scope)
+                            }
+                            _ => format!("`{}`", written_name(&defs.file.enums[qe].name)),
+                        };
+                        let shown = written_name(q_name);
+                        self.errors.push(Error::new(
+                            q_pos,
+                            format!(
+                                "`{shown}.{name}` is a case of {expected_desc}, and this matches {}",
+                                defs.describe(ty, body.scope)
+                            ),
+                        ));
+                        return quietly(self, binds, assigned, &inner_list);
+                    }
                 }
                 let Some(k) = defs.case_of(e, name) else {
                     let at = Pos {

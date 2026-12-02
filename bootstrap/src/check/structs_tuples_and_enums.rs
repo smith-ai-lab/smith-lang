@@ -552,8 +552,17 @@ impl<'a> Checker<'a> {
         want: &Want,
     ) -> Ty {
         let defs = self.defs;
-        if let Some(e) = defs.qualified_case(of, &body.names) {
-            return self.case(body, Some(e), name, of.pos(), pos, None, want);
+        if let Some((e, alias_args)) = defs.qualified_case(of, &body.names) {
+            let merged = Defs::merge_enum_want(e, alias_args, want);
+            return self.case(
+                body,
+                Some(e),
+                name,
+                of.pos(),
+                pos,
+                None,
+                merged.as_ref().unwrap_or(want),
+            );
         }
         match self.expr(body, of, &Want::Any) {
             Ty::List(_) | Ty::Slice(_) | Ty::Text if name == "size" => Ty::Int(Int::U64),
