@@ -48,7 +48,7 @@ fn main() <console, alloc> {
 }
 ```
 
-This prints only `done`. The counter is a name for the number of this round and not a `mut`, so the block cannot assign it. `loop i in 0..3 { i = 5 }` is refused: "`i` is not a `mut`, so it cannot be assigned to", with the fix "declare it with `mut`: write `mut i` where it is defined". A `loop` gives nothing, so a function whose block ends in one gives nothing. `fn count() -> u64 { loop i in 0..3 { } }` is refused: "this gives nothing, where a `u64` is needed".
+This prints only `done`. The counter is a name for the number of this round and not a `mut`, so the block cannot assign it. `loop i in 0..3 { i = 5 }` is refused: "`i` is not a `mut`, so it cannot be assigned to", with the fix "declare it with `mut`: write `mut i` where it is defined". When the block does not use the counter or element, writing `_` in its place defines no name, as in [`_ = e`](bindings.md#a-value-that-nothing-uses), so nested and sequential loops may each write `_`. A `loop` gives nothing, so a function whose block ends in one gives nothing. `fn count() -> u64 { loop i in 0..3 { } }` is refused: "this gives nothing, where a `u64` is needed".
 
 ## The type of the counter
 

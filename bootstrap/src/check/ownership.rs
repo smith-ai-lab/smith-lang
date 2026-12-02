@@ -1963,9 +1963,10 @@ impl<'a> Walk<'a> {
             if taking {
                 self.depth += 1;
                 if let (Some(over), Some(_)) = (&l.over, &round) {
-                    self.bind(&mut round, &over.name, None);
+                    let key = discard_slot(&over.name, over.pos, false);
+                    self.bind(&mut round, &key, None);
                     if let Some(elem) = &take_elem {
-                        self.own(&mut round, &over.name, over.pos, elem);
+                        self.own(&mut round, &key, over.pos, elem);
                     }
                 }
                 self.statements(&mut round, &l.body, Flow::Lend);
@@ -1976,10 +1977,11 @@ impl<'a> Walk<'a> {
                     self.record(Site::Round(addr(l)), dying);
                 }
                 if let (Some(over), Some(moved)) = (&l.over, &mut round) {
+                    let key = discard_slot(&over.name, over.pos, false);
                     let left: Vec<Held> = moved
                         .held
                         .iter()
-                        .filter(|h| h.name == over.name && h.pos == over.pos)
+                        .filter(|h| h.name == key && h.pos == over.pos)
                         .cloned()
                         .collect();
                     if !left.is_empty() {
@@ -1987,18 +1989,20 @@ impl<'a> Walk<'a> {
                             held: left,
                             ..Moved::default()
                         }));
-                        moved
-                            .held
-                            .retain(|h| !(h.name == over.name && h.pos == over.pos));
+                        moved.held.retain(|h| !(h.name == key && h.pos == over.pos));
                     }
-                    moved.gone.retain(|(p, _)| p.0 != over.name);
+                    moved.gone.retain(|(p, _)| p.0 != key);
                 }
                 self.leave();
             } else {
-                if let (Some(range), Some(_)) = (&l.range, &round) {
+                if let (Some(range), Some(_)) = (&l.range, &round)
+                    && range.name != "_"
+                {
                     self.bind(&mut round, &range.name, None);
                 }
-                if let (Some(over), Some(_)) = (&l.over, &round) {
+                if let (Some(over), Some(_)) = (&l.over, &round)
+                    && over.name != "_"
+                {
                     self.bind(&mut round, &over.name, Some(element.to_string()));
                     if let Some(root) = &root {
                         self.alias.insert(over.name.clone(), root.clone());
@@ -2015,7 +2019,10 @@ impl<'a> Walk<'a> {
             }
             head = wider;
         }
-        if !taking && let Some(over) = &l.over {
+        if !taking
+            && let Some(over) = &l.over
+            && over.name != "_"
+        {
             self.alias.remove(&over.name);
         }
         if taking {

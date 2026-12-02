@@ -229,7 +229,11 @@ impl<'a> Lowering<'a> {
             match keep {
                 // Each index of a `for` is below its size.
                 Some((.., indices)) => self.define_indices(out, indices, (params[0], *t)),
-                None => out.define(name, Ty::Int(*t), params[..counter_len].to_vec()),
+                None => {
+                    if *name != "_" {
+                        out.define(name, Ty::Int(*t), params[..counter_len].to_vec());
+                    }
+                }
             }
         }
         out.loops.push(round);
@@ -329,7 +333,8 @@ impl<'a> Lowering<'a> {
             let at = out.binary(form::Binary::Add, ptr, offset);
             self.load(out, at, &places)
         };
-        out.define(&o.name, elem_ty.clone(), elem_values);
+        let key = super::ownership::discard_slot(&o.name, o.pos, false);
+        out.define(&key, elem_ty.clone(), elem_values);
         out.take_rest.push(TakeRest {
             name: rest_name(l),
             elem: elem_ty,

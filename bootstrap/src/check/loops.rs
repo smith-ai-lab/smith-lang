@@ -77,13 +77,16 @@ impl<'a> Checker<'a> {
         let outer = body.names.len();
         let vars = body.vars.len();
         let known = body.facts.mark();
+        let named_range = l.range.as_ref().filter(|r| r.name != "_");
         // The ends of a range are worked out once, when the loop starts, so
         // what they say is about the values before any round begins.
         if let Some((r, ty)) = counter {
-            if body.names.iter().any(|(n, _)| n == &r.name) {
-                self.errors.push(self.defined_twice(body, &r.name, r.pos));
+            if r.name != "_" {
+                if body.names.iter().any(|(n, _)| n == &r.name) {
+                    self.errors.push(self.defined_twice(body, &r.name, r.pos));
+                }
+                body.names.push((r.name.clone(), ty));
             }
-            body.names.push((r.name.clone(), ty));
             // An invariant is about the counter and the names outside.
             self.invariant = true;
             for invariant in &l.invariants {
@@ -91,8 +94,10 @@ impl<'a> Checker<'a> {
             }
             self.invariant = false;
             self.range_ordered(body, r);
-            self.invariants_before(body, l, Some(r));
-            self.assume_range(body, r);
+            self.invariants_before(body, l, named_range);
+            if r.name != "_" {
+                self.assume_range(body, r);
+            }
         }
         if let Some((o, ty)) = element {
             // An invariant of a loop over a value is about the names outside
@@ -103,17 +108,19 @@ impl<'a> Checker<'a> {
             }
             self.invariant = false;
             self.invariants_before(body, l, None);
-            if body.names.iter().any(|(n, _)| n == &o.name) {
-                self.errors.push(self.defined_twice(body, &o.name, o.pos));
-            }
-            body.names.push((o.name.clone(), ty));
-            // Each element of a list or a slice is a part of it.
-            if matches!(
-                self.types.get(&addr(&o.value)),
-                Some(Ty::List(_) | Ty::Slice(_))
-            ) && let Some(k) = self.whole_or_part(body, &o.value)
-            {
-                body.parts.push((body.names.len() - 1, k));
+            if o.name != "_" {
+                if body.names.iter().any(|(n, _)| n == &o.name) {
+                    self.errors.push(self.defined_twice(body, &o.name, o.pos));
+                }
+                body.names.push((o.name.clone(), ty));
+                // Each element of a list or a slice is a part of it.
+                if matches!(
+                    self.types.get(&addr(&o.value)),
+                    Some(Ty::List(_) | Ty::Slice(_))
+                ) && let Some(k) = self.whole_or_part(body, &o.value)
+                {
+                    body.parts.push((body.names.len() - 1, k));
+                }
             }
         }
         self.begin_round(body, &assigned);
@@ -129,12 +136,12 @@ impl<'a> Checker<'a> {
         if let (Some(e), Some(start)) = (measure, &start) {
             self.decreased(body, l, e, start);
         }
-        self.invariants_after_pass(body, l, l.range.as_ref());
+        self.invariants_after_pass(body, l, named_range);
         body.truncate_names(outer);
         body.vars.truncate(vars);
         body.facts.reset(&known);
         self.forget(body, &assigned);
-        self.invariants_after_loop(body, l, l.range.as_ref(), &assigned);
+        self.invariants_after_loop(body, l, named_range, &assigned);
         Ty::Nothing
     }
 
@@ -233,10 +240,12 @@ impl<'a> Checker<'a> {
                     self.expect(body, &r.from, &from, &target);
                     self.expect(body, &r.to, &to, &target);
                     self.deciding = None;
-                    if by.is_some() {
-                        body.decided.insert(r.name.clone(), (chosen, by));
-                    } else {
-                        body.decided.remove(&r.name);
+                    if r.name != "_" {
+                        if by.is_some() {
+                            body.decided.insert(r.name.clone(), (chosen, by));
+                        } else {
+                            body.decided.remove(&r.name);
+                        }
                     }
                     return target;
                 }
