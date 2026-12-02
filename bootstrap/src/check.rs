@@ -1188,19 +1188,33 @@ impl<'a> Defs<'a> {
     }
 
     /// The struct the name written at `pos` is, as `function` finds a function.
+    /// Type aliases are excluded so calling an alias is not treated as a
+    /// zero-field struct construction.
     fn struct_at(&self, pos: Pos, name: &str) -> Option<usize> {
         match self.type_at(pos, name) {
-            Some(Item::Struct(s)) => Some(s),
+            Some(Item::Struct(s)) if self.file.structs[s].alias.is_none() => Some(s),
             _ => None,
         }
     }
 
-    /// The enum the name written at `pos` is.
+    /// The enum the name written at `pos` is, following type aliases.
     fn enum_at(&self, pos: Pos, name: &str) -> Option<usize> {
-        match self.type_at(pos, name) {
-            Some(Item::Enum(e)) => Some(e),
-            _ => None,
+        let mut item = self.type_at(pos, name)?;
+        let limit = self.file.structs.len();
+        for _ in 0..=limit {
+            match item {
+                Item::Enum(e) => return Some(e),
+                Item::Struct(s) if !self.cyclic[s] => {
+                    let alias = self.file.structs[s].alias.as_ref()?;
+                    if alias.function || alias.range.is_some() || alias.name.is_empty() {
+                        return None;
+                    }
+                    item = self.type_at(alias.pos, &alias.name)?;
+                }
+                _ => return None,
+            }
         }
+        None
     }
 
     /// The trait the name written at `pos` is.

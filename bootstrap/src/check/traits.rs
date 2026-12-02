@@ -265,7 +265,7 @@ pub(super) fn withouts(defs: &Defs, errors: &mut Vec<Error>) -> Vec<(usize, Def)
             }
         };
         let ty = w.ty.as_str();
-        let d = if let Some(s) = defs.struct_at(w.ty_pos, ty) {
+        let d = if let Some(Item::Struct(s)) = defs.type_at(w.ty_pos, ty) {
             if let Some(named) = &defs.file.structs[s].alias {
                 errors.push(
                     Error::new(
