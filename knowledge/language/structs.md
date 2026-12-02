@@ -79,7 +79,6 @@ A struct's fields are written one to a line. `struct Rect { w: i32, h: i32 }` is
 A field of a [`mut`](mut.md) can be assigned with `=`.
 
 ```
-use std.bits (i32)
 use std.console (console, print)
 
 fn widen(r: Rect, to: i32) -> Rect {
@@ -117,7 +116,6 @@ This gives "`r` is not a `mut`, so it cannot be assigned to", with the fix "decl
 A field may have a default, written after its type with `=`, as a [parameter's](functions.md) is. A default is a fixed value, and any field may have one, wherever it stands. Construction may then leave the field out.
 
 ```
-use std.bits (i32)
 use std.console (console, print)
 
 struct Border {
@@ -135,7 +133,6 @@ fn main() <console, alloc> {
 This prints `1 0 4 0`. A field that comes after one with a default may have none, because fields are always given by name.
 
 ```
-use std.bits (i32)
 use std.console (console, print)
 
 struct Margin {

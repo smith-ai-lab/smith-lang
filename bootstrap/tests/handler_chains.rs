@@ -416,7 +416,6 @@ fn program(chain: &Chain, split: bool) -> String {
     };
     format!(
         "use std.alloc (arena)
-use std.bits (u64)
 use std.console (console, print)
 use std.http ({http})
 use std.int (wrapping_add)

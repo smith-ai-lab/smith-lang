@@ -35,8 +35,7 @@ pub const ONCE: &[Test] = &[
 /// and says what it did after `joins`, which is what a test puts there.
 fn program(joins: &str) -> String {
     format!(
-        "use std.bits (u64)
-use std.console (console, print)
+        "use std.console (console, print)
 use std.instant (ms)
 use std.list (push)
 use std.task (join, spawn, test_ready_by, test_scheduler)
@@ -87,8 +86,7 @@ fn the_outcome_of_a_child_that_ran_out_of_memory_says_so_and_its_parent_goes_on(
 }
 
 fn the_outcome_of_a_child_that_returns_a_value_is_that_value() {
-    let source = "use std.bits (u64)
-use std.console (console, print)
+    let source = "use std.console (console, print)
 use std.task (outcome, spawn, test_scheduler)
 
 fn run() <console, alloc, diverge> {
@@ -112,8 +110,7 @@ fn main() <console, alloc, diverge> {
 /// The middle task joins a child that runs out of memory, so it ends by the same
 /// failure, and the root, which asks for its outcome, is told that one.
 fn a_task_that_joins_a_child_that_ran_out_of_memory_ends_by_the_same_failure_which_its_own_parent_sees() {
-    let source = "use std.bits (u64)
-use std.console (console, print)
+    let source = "use std.console (console, print)
 use std.list (push)
 use std.task (join, outcome, spawn, task, test_scheduler)
 

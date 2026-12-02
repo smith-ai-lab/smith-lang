@@ -271,7 +271,7 @@ fn arith_proves_a_sum_and_a_difference_of_a_nat_from_what_is_known_of_it() {
 fn nat_and_u64_are_one_type() {
     generate::check(3639, 20, count, |n| {
         let source = with_header(format!(
-            "use std.bits (u64)\nuse std.int (wrapping_add)\n\nfn count(n: Nat) -> u64 {{ n }}\n\nfn back(n: u64) -> Nat {{ n }}\n\nfn main() <console, alloc> {{\n  a: Nat = {n}\n  b: u64 = a\n  l: List[Nat] = [a]\n  m: List[u64] = l\n  print(\"{{count(a)}} {{back(b)}} {{a == b}} {{wrapping_add(a, b)}} {{m[0]}}\")\n}}\n"
+            "use std.int (wrapping_add)\n\nfn count(n: Nat) -> u64 {{ n }}\n\nfn back(n: u64) -> Nat {{ n }}\n\nfn main() <console, alloc> {{\n  a: Nat = {n}\n  b: u64 = a\n  l: List[Nat] = [a]\n  m: List[u64] = l\n  print(\"{{count(a)}} {{back(b)}} {{a == b}} {{wrapping_add(a, b)}} {{m[0]}}\")\n}}\n"
         ));
         let twice = (*n as u128 * 2) as u64;
         assert_eq!(stdout(&source), format!("{n} {n} true {twice} {n}\n"), "for\n{source}");

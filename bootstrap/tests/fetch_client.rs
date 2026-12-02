@@ -78,8 +78,7 @@ fn program(connections: &[Vec<Vec<u8>>], connect: &str, call: &str) -> String {
         .collect();
     let listed = each.join(", ");
     format!(
-        "use std.bits (u64)
-use std.console (console, print)
+        "use std.console (console, print)
 use std.fetch (client, get, head, post, put, patch, delete)
 use std.int (saturating_add)
 use std.list (copy, freeze, push)
@@ -413,8 +412,7 @@ wrote
 /// case and has exactly what that method has, and a reply with a body past the
 /// limit the request carries is `.too_big` whatever the handler meant.
 fn a_handler_of_a_test_answers_each_method_with_no_network_and_a_body_past_the_limit_is_too_big() {
-    let source = "use std.bits (u64)
-use std.console (console, print)
+    let source = "use std.console (console, print)
 use std.fetch (Reply, delete, fetch, get, head, patch, post, put)
 use std.list (freeze, push)
 use std.message (content, content_type, form, json, size, text)

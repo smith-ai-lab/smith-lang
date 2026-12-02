@@ -1,4 +1,4 @@
-use std.bits (bit_and, shift_right, u64)
+use std.bits (bit_and, shift_right)
 use std.list (freeze, push)
 use std.utf8 (utf8)
 

@@ -97,7 +97,7 @@ fn uses(lines: &[(&str, String)]) -> String {
 }
 
 /// What the one file that holds every module and the main imports.
-const ONE_FILE_USES: &str = "use std.bits (i32)\nuse std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\n\n";
+const ONE_FILE_USES: &str = "use std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\n\n";
 
 /// The items of the module `i`. Written as a file of the module, each item
 /// that others use is `pub`, the struct has a private field, and the module
@@ -112,10 +112,7 @@ fn items(t: &Tree, i: usize, separate: bool) -> String {
     let [k0, k1, k2, k3] = t.numbers[i];
     let mut text = String::new();
     if separate {
-        let mut lines = vec![
-            ("std.bits", "i32".to_string()),
-            ("std.int", "wrapping_add, wrapping_mul".to_string()),
-        ];
+        let mut lines = vec![("std.int", "wrapping_add, wrapping_mul".to_string())];
         if let Some(j) = t.modules[i].1 {
             lines.push((t.modules[j].0, format!("S{j}, f{j}, make{j}, sum{j}")));
         }
@@ -152,7 +149,6 @@ fn main_text(t: &Tree, with_uses: bool) -> String {
     let mut text = String::new();
     if with_uses {
         let mut lines = vec![
-            ("std.bits", "i32".to_string()),
             ("std.console", "console, print".to_string()),
             ("std.int", "wrapping_add".to_string()),
         ];
@@ -209,7 +205,7 @@ struct Mistake {
 
 const KINDS: usize = 11;
 
-const GEO: &str = "use std.bits (i32)\nuse std.int (wrapping_add)\n\n\
+const GEO: &str = "use std.int (wrapping_add)\n\n\
     pub fn f0(n: i32) -> i32 { wrapping_add(n, 1) }\n\n\
     pub struct S0 {\n  pub a: i32\n  b: i32\n}\n\n\
     pub fn make0(x: i32) -> S0 { S0(a: x, b: 2) }\n\n\
@@ -218,7 +214,7 @@ const GEO: &str = "use std.bits (i32)\nuse std.int (wrapping_add)\n\n\
     pub fn bump0(s: mut S0) {\n  s.a = wrapping_add(s.a, 1)\n  s.b = s.a\n}\n\n\
     fn secret(n: i32) -> i32 { n }\n";
 
-const MATH: &str = "use geo (S0, f0)\nuse std.bits (i32)\n\n\
+const MATH: &str = "use geo (S0, f0)\n\n\
     pub trait T1[X] {\n  fn t1(x: X) -> i32\n}\n\n\
     impl T1[S0] {\n  fn t1(x: S0) -> i32 { f0(x.a) }\n}\n";
 
@@ -236,7 +232,7 @@ fn placed(m: &Mistake) -> Placed {
     let pad = "\n".repeat(m.pad);
     let head = "use geo (S0, make0)\nuse std.console (console, print)\nuse util.math (T1, t1)\n\n";
     let head_with_bits =
-        "use geo (S0, make0)\nuse std.bits (i32)\nuse std.console (console, print)\nuse util.math (T1, t1)\n\n";
+        "use geo (S0, make0)\nuse std.console (console, print)\nuse util.math (T1, t1)\n\n";
     let body = |code: &str| format!("fn main() <console> {{\n{code}  print(\"x\")\n}}\n");
     let plain = |main: String, at: Pos, mentions: &'static [&'static str]| Placed {
         main,
@@ -266,7 +262,7 @@ fn placed(m: &Mistake) -> Placed {
             let before = "use ";
             let geo = GEO.replacen("\n\n", "\nuse util.math (t1)\n\n", 1);
             let math = format!(
-                "{pad}{before}geo (f0)\nuse std.bits (i32)\n\npub fn t1(n: i32) -> i32 {{ f0(n) }}\n"
+                "{pad}{before}geo (f0)\n\npub fn t1(n: i32) -> i32 {{ f0(n) }}\n"
             );
             Placed {
                 main: format!("use geo (f0)\nuse std.console (console, print)\n\n{}", body("")),
@@ -365,7 +361,7 @@ fn project_a_file_nothing_reaches_is_never_read_by_a_build_and_is_checked() {
                 "fn broken( {{{\n",
                 "use ghost (x)\n",
                 "use geo (nothing_there)\n",
-                "use std.bits (i32)\n\npub struct S {\n  pub x: i32\n",
+                "\npub struct S {\n  pub x: i32\n",
                 "use geo (f0)\nuse geo (f0)\n",
             ][kind];
             let wrong = format!("{}{bad}", "\n".repeat(pad));
@@ -411,7 +407,7 @@ fn write_project(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
 const MAIN_ENTRY: &str = "use db.transaction (Transaction, begin, commit)\nuse std.console (console, print)\n\n\
     fn main() <console> {\n  t = begin(41)\n  if commit(t) == 42 { print(\"committed\") } else { print(\"lost\") }\n}\n";
 
-const TRANSACTION: &str = "use std.bits (i32)\nuse std.int (wrapping_add)\n\n\
+const TRANSACTION: &str = "use std.int (wrapping_add)\n\n\
     pub struct Transaction {\n  id: i32\n}\n\n\
     pub fn begin(n: i32) -> Transaction { Transaction(id: wrapping_add(n, 1)) }\n\n\
     pub fn commit(t: Transaction) -> i32 { t.id }\n";

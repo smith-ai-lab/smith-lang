@@ -50,7 +50,6 @@ fn output_of(source: &str) -> String {
 }
 
 const CURSOR: &str = "use std.console (console, print)
-use std.bits (u8)
 
 struct Cursor {
   at: u8
@@ -65,7 +64,6 @@ struct Doc {
 
 fn a_function_that_changes_a_cursor_gives_a_result_as_the_issue_says() {
     let source = "use std.console (console, print)
-use std.bits (u8)
 
 struct Cursor {
   at: u8

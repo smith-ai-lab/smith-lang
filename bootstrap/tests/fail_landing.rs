@@ -40,8 +40,7 @@ pub const ONCE: &[Test] = &[
 /// functions it is given.
 fn program(functions: &str, tasks: &str) -> String {
     format!(
-        "use std.bits (u64)
-use std.console (console, print)
+        "use std.console (console, print)
 use std.list (push)
 use std.net (close, connection, handle, net, release, Connection)
 use std.task (Descriptor, join, outcome, spawn, task, test_scheduler)

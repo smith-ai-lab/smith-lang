@@ -163,9 +163,9 @@ fn refused(source: &str) -> Vec<String> {
 }
 
 fn a_loop_over_a_range_sums_and_an_open_ended_loop_counts_until_it_breaks() {
-    let sum = "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add)\n\nfn sum_below(n: u64) -> u64 {\n  mut total: u64 = 0\n  loop i in 0..n { total = wrapping_add(total, i) }\n  total\n}\n\nfn main() <console, alloc> {\n  print(\"{sum_below(10)}\")\n}\n";
+    let sum = "use std.console (console, print)\nuse std.int (wrapping_add)\n\nfn sum_below(n: u64) -> u64 {\n  mut total: u64 = 0\n  loop i in 0..n { total = wrapping_add(total, i) }\n  total\n}\n\nfn main() <console, alloc> {\n  print(\"{sum_below(10)}\")\n}\n";
     prints(sum, vec!["45".into()]);
-    let count = "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add, wrapping_sub)\n\nfn takes(from: u64, step: u64) -> u64 <diverge> {\n  mut left: u64 = from\n  mut times: u64 = 0\n  loop {\n    if left < step { break }\n    left = wrapping_sub(left, step)\n    times = wrapping_add(times, 1)\n  }\n  times\n}\n\nfn main() <console, alloc, diverge> {\n  print(\"{takes(10, 3)}\")\n}\n";
+    let count = "use std.console (console, print)\nuse std.int (wrapping_add, wrapping_sub)\n\nfn takes(from: u64, step: u64) -> u64 <diverge> {\n  mut left: u64 = from\n  mut times: u64 = 0\n  loop {\n    if left < step { break }\n    left = wrapping_sub(left, step)\n    times = wrapping_add(times, 1)\n  }\n  times\n}\n\nfn main() <console, alloc, diverge> {\n  print(\"{takes(10, 3)}\")\n}\n";
     prints(count, vec!["3".into()]);
 }
 
@@ -773,7 +773,7 @@ fn two_literal_ends_of_a_range_take_the_type_the_counter_is_used_as() {
 /// `count_to` and `steps` of `open-loop.md`, whose measure is below zero if the
 /// place is past the end, though no round that goes on begins there.
 fn a_distance_to_an_end_is_proven_where_the_loop_goes_round_again_and_nowhere_before() {
-    let page = "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add)\n\n\
+    let page = "use std.console (console, print)\nuse std.int (wrapping_add)\n\n\
         fn count_to(size: u64) -> u64 {\n  mut at: u64 = 0\n  mut n: u64 = 0\n  loop decreases size - at {\n    if at >= size { break }\n    at = at + 1\n    n = wrapping_add(n, 1)\n  }\n  n\n}\n\n\
         fn skip(src: List[Byte], at: u64) -> next: u64\n  requires at < src.size\n  ensures next > at and next <= src.size\n{\n  at + 1\n}\n\n\
         fn steps(src: List[Byte]) -> u64 {\n  mut at: u64 = 0\n  mut n: u64 = 0\n  loop decreases src.size - at {\n    if at >= src.size { break }\n    at = skip(src, at)\n    n = wrapping_add(n, 1)\n  }\n  n\n}\n\n\
@@ -989,7 +989,7 @@ fn a_discarded_loop_binder_works_over_values_take_lists_invariants_and_outer_dis
 fn nested_discarded_take_loops_drop_each_element_without_leaking_memory() {
     let make = |rounds: usize| {
         format!(
-            "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\nuse std.list (push)\nuse std.task (Task, join, spawn, task, test_scheduler)\n\nfn build(n: u64) -> List[u64] <alloc> {{\n  mut acc: List[u64] = []\n  loop i in 0..n {{ push(mut acc, i) }}\n  acc\n}}\n\nfn run_rounds(n: u64) -> u64 <task, alloc> {{\n  mut done: u64 = 0\n  loop r in 0..n {{\n    mut outer: List[Task[u64]] = []\n    loop _ in 0..2 {{ push(mut outer, spawn {{ build(1024).size }}) }}\n    loop _ in take outer {{\n      mut inner: List[Task[u64]] = []\n      loop _ in 0..2 {{ push(mut inner, spawn {{ r }}) }}\n      loop _ in take inner {{\n        done = wrapping_add(done, 1)\n        break\n      }}\n    }}\n    // Give detached children a chance to finish and return their stacks.\n    j = spawn {{ wrapping_add(r, 1) }}\n    done = wrapping_add(done, wrapping_mul(join(take j), 0))\n  }}\n  done\n}}\n\nfn main() <console, alloc, diverge> {{\n  with test_scheduler(1)\n  a = spawn {{ run_rounds({rounds}) }}\n  print(\"{{join(take a)}}\")\n}}\n"
+            "use std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\nuse std.list (push)\nuse std.task (Task, join, spawn, task, test_scheduler)\n\nfn build(n: u64) -> List[u64] <alloc> {{\n  mut acc: List[u64] = []\n  loop i in 0..n {{ push(mut acc, i) }}\n  acc\n}}\n\nfn run_rounds(n: u64) -> u64 <task, alloc> {{\n  mut done: u64 = 0\n  loop r in 0..n {{\n    mut outer: List[Task[u64]] = []\n    loop _ in 0..2 {{ push(mut outer, spawn {{ build(1024).size }}) }}\n    loop _ in take outer {{\n      mut inner: List[Task[u64]] = []\n      loop _ in 0..2 {{ push(mut inner, spawn {{ r }}) }}\n      loop _ in take inner {{\n        done = wrapping_add(done, 1)\n        break\n      }}\n    }}\n    // Give detached children a chance to finish and return their stacks.\n    j = spawn {{ wrapping_add(r, 1) }}\n    done = wrapping_add(done, wrapping_mul(join(take j), 0))\n  }}\n  done\n}}\n\nfn main() <console, alloc, diverge> {{\n  with test_scheduler(1)\n  a = spawn {{ run_rounds({rounds}) }}\n  print(\"{{join(take a)}}\")\n}}\n"
         )
     };
     let allocated = |source: &str| -> (String, usize) {

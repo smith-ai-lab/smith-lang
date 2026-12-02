@@ -347,8 +347,6 @@ This is refused: "`xs` is a `List[7..8]`, inferred from `push(xs, 7)` at line 7;
 The type of a block is what it gives. A `try` in a block returns a failure from the block, so the block must give a type that [`try`](try.md) can return a failure from.
 
 ```
-use std.bits (u64)
-
 fn around[T](body: fn() -> T) -> T { body() }
 
 fn step(n: u64) -> Result[u64, str] { .ok(n) }

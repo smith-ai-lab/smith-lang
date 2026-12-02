@@ -58,7 +58,7 @@ fn run(source: &str) -> Outcome {
     scalar::run(&program)
 }
 
-const HEADER: &str = "use std.console (console, print)\nuse std.bits (u64)\nuse std.int (wrapping_add)\n\n";
+const HEADER: &str = "use std.console (console, print)\nuse std.int (wrapping_add)\n\n";
 
 /// A tree: a leaf holds a number, and a node holds a number and its forest.
 const TREE: &str = "enum Tree {\n  leaf: u64\n  node: Node\n}\n\n\

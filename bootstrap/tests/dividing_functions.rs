@@ -104,7 +104,7 @@ fn wrapping_div_and_wrapping_rem_keep_the_low_bits_of_the_quotient() {
 /// What the checker says of a function `f` of two numbers that is called.
 fn refused(function: &str) -> Result<(), String> {
     let source = with_header(format!(
-        "use std.bits (i8)\nuse std.console (console, print)\nuse std.int (wrapping_div, wrapping_rem)\n\n{function}\n\nfn main() <console, alloc> {{\n  print(\"{{f(1, 2)}}\")\n}}\n"
+        "use std.console (console, print)\nuse std.int (wrapping_div, wrapping_rem)\n\n{function}\n\nfn main() <console, alloc> {{\n  print(\"{{f(1, 2)}}\")\n}}\n"
     ));
     lower(source.as_bytes()).map(|_| ()).map_err(|e| format!("{e:?}"))
 }

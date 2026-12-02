@@ -103,7 +103,7 @@ fn an_effect_a_file_does_not_list_is_no_effect_of_the_file() {
 /// A trait function whose trait is loaded via another module, or whose trait
 /// is listed without listing the function, is not callable bare.
 fn a_trait_function_not_listed_by_the_file_is_not_called_bare() {
-    let shapes = "use std.bits (i32)\n\n\
+    let shapes = "\n\
                   pub struct S {\n  pub w: i32\n}\n\n\
                   pub fn make(w: i32) -> S { S(w: w) }\n\n\
                   pub trait TA[X] {\n  fn measure(x: X) -> i32\n}\n\n\
@@ -125,15 +125,15 @@ fn a_trait_function_not_listed_by_the_file_is_not_called_bare() {
 /// module does not make a bare call of the first trait's listed function
 /// ambiguous.
 fn a_trait_of_another_module_does_not_clash_with_a_listed_trait_function() {
-    let shapes = "use std.bits (i32)\n\n\
+    let shapes = "\n\
                   pub struct S {\n  pub w: i32\n}\n\n\
                   pub fn make(w: i32) -> S { S(w: w) }\n\n\
                   pub trait TA[X] {\n  fn measure(x: X) -> i32\n}\n\n\
                   impl TA[S] {\n  fn measure(x: S) -> i32 { x.w }\n}\n";
-    let solids = "use shapes (S)\nuse std.bits (i32)\n\n\
+    let solids = "use shapes (S)\n\n\
                   pub trait TB[X] {\n  fn measure(x: X) -> i32\n}\n\n\
                   impl TB[S] {\n  fn measure(x: S) -> i32 { 0 }\n}\n";
-    let helper = "use shapes (S, make)\nuse solids (TB)\nuse std.bits (i32)\n\n\
+    let helper = "use shapes (S, make)\nuse solids (TB)\n\n\
                   pub fn touch() -> i32 { TB.measure(make(1)) }\n";
     let source = "use helper (touch)\nuse shapes (S, TA, make, measure)\nuse std.console (console, print)\n\n\
                   fn main() <console, alloc> {\n  print(\"{measure(make(7))} {touch()}\")\n}\n";

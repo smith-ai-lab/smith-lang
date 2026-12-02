@@ -17,7 +17,6 @@ built:
 Every function ends unless it carries `diverge`, which means it may not finish. A function that ends is one a caller can rely on to give a value.
 
 ```
-use std.bits (u64)
 use std.int (wrapping_add)
 
 fn sum_below(n: u64) -> u64 {
@@ -30,7 +29,6 @@ fn sum_below(n: u64) -> u64 {
 `sum_below(10)` is `45`. It carries no effect, and the compiler knows it ends because a `loop` over a range ends: the range is worked out once, as [`loop`](loop.md) says. So does a `loop` over an array or over an `Iterate` type, and so does a recursion that goes only into a part of its argument.
 
 ```
-use std.bits (u64)
 use std.int (wrapping_add)
 
 fn total(xs: Slice[u64]) -> u64 <alloc> {

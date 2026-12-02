@@ -303,7 +303,7 @@ impl Shape {
             );
         }
         format!(
-            "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\n\n{}{}\
+            "use std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\n\n{}{}\
              fn main() <console, alloc> {{\n{main}}}\n",
             self.declarations(lists),
             self.walk(lists)
@@ -468,7 +468,7 @@ impl Chain {
             })
             .collect();
         format!(
-            "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\n\n{}{}\
+            "use std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\n\n{}{}\
              fn chain(depth: Nat) -> T <alloc> {{\n  mut t = T.leaf(1)\n  \
              loop level in 0..depth {{\n    t = .node(N(value: level % 5, {}))\n  }}\n  t\n}}\n\n\
              fn main() <console, alloc> {{\n  print(\"{{walk(chain({}))}}\")\n}}\n",
@@ -533,7 +533,7 @@ fn in_arena(n: usize, calls: usize) -> String {
         slots: vec![Slot::Direct, Slot::Tuple],
     };
     format!(
-        "use std.alloc (arena)\nuse std.bits (u64)\nuse std.console (console, print)\n\
+        "use std.alloc (arena)\nuse std.console (console, print)\n\
          use std.int (wrapping_add, wrapping_mul)\n\n{}{}\
          fn chain(depth: Nat) -> T <alloc> {{\n  mut t = T.leaf(1)\n  \
          loop level in 0..depth {{\n    t = .node(N(value: level % 5, s0: t, s1: (3, .leaf(2))))\n  }}\n  t\n}}\n\n\
@@ -569,7 +569,7 @@ fn a_type_that_holds_itself_as_a_parameter_of_a_function_it_holds_is_refused() {
         ("enum T {\n  wrap: fn(U) -> u8\n  stop: u8\n}\n\nstruct U {\n  t: List[T]\n}\n", "U"),
     ] {
         let source = format!(
-            "use std.bits (u8)\n\n{declarations}\nfn main() {{\n  x: T = T.stop(1)\n}}\n"
+            "\n{declarations}\nfn main() {{\n  x: T = T.stop(1)\n}}\n"
         );
         let errors = lower(source.as_bytes()).expect_err(&source);
         let refused: Vec<_> = (errors.iter())
@@ -605,7 +605,7 @@ fn a_type_of_which_no_value_can_be_made_is_refused_at_its_name() {
         ("struct Loop {\n  o: Option[Loop]\n  x: Loop\n}\n", vec!["Loop"]),
     ] {
         let source = format!(
-            "use std.bits (u8)\n\n{declarations}\nfn main() {{\n  x: Option[Loop] = .none\n}}\n"
+            "\n{declarations}\nfn main() {{\n  x: Option[Loop] = .none\n}}\n"
         );
         let errors = lower(source.as_bytes()).expect_err(&source);
         // A cycle of such types is refused once, at the first declared.
@@ -630,7 +630,7 @@ fn a_type_of_which_no_value_can_be_made_is_refused_at_its_name() {
             false => out,
         };
         let accepted = format!(
-            "use std.bits (u8)\n\n{out}\nfn main() {{\n  x: Option[Loop] = .none\n}}\n"
+            "\n{out}\nfn main() {{\n  x: Option[Loop] = .none\n}}\n"
         );
         lower(accepted.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for\n{accepted}"));
     }

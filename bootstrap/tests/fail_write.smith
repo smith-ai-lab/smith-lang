@@ -1,4 +1,3 @@
-use std.bits (u64)
 use std.console (console, print)
 use std.instant (ms)
 use std.task (spawn, tasks)

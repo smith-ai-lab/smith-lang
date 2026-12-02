@@ -1,5 +1,4 @@
 use std.console (console, print)
-use std.bits (u8)
 
 struct Cursor {
   at: u8

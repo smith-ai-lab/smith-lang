@@ -93,7 +93,7 @@ pub const MACHINE: &[Test] = &[(
     every_executable_gives_what_the_evaluator_gives_for_a_handler_whose_state_holds_a_list,
 )];
 
-const USES: &str = "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\nuse std.list (freeze, push)\nuse std.net (Connection, Listener, NetError, accept, close, connection, handle, listen, listener, net, release, write)\nuse std.task (join, spawn, task, tasks, test_scheduler)\n\n";
+const USES: &str = "use std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\nuse std.list (freeze, push)\nuse std.net (Connection, Listener, NetError, accept, close, connection, handle, listen, listener, net, release, write)\nuse std.task (join, spawn, task, tasks, test_scheduler)\n\n";
 
 fn program(items: &str) -> String {
     format!("{USES}{items}")

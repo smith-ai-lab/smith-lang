@@ -98,7 +98,7 @@ fn left_of(said: &str) -> u64 {
     line.trim().parse().unwrap_or_else(|_| panic!("{said}"))
 }
 
-const EXAMPLE: &str = "use std.bits (u64)\nuse std.random (Key, bits)\nuse std.test (Failed, expect)\n\nfn test_small(key: take Key) -> Result[(), Failed] {\n  n: u64 = bits(take key) % 64\n  expect { n < 10 }\n}\n";
+const EXAMPLE: &str = "use std.random (Key, bits)\nuse std.test (Failed, expect)\n\nfn test_small(key: take Key) -> Result[(), Failed] {\n  n: u64 = bits(take key) % 64\n  expect { n < 10 }\n}\n";
 
 /// The example of the issue: `n` below 10 fails for most keys, and the least
 /// choice that fails is 10, which the failure says with the seed of the run.
@@ -157,7 +157,7 @@ fn text_of(p: &Property) -> String {
         )
     };
     format!(
-        "use std.bits (u64)\nuse std.console (console, print)\nuse std.random (Key, bits, split)\nuse std.test (Failed, expect)\n\nfn below() -> u64 {{ {t} }}\n\nfn test_drawn(key: take Key) -> Result[(), Failed] <console, alloc> {{\n{body}}}\n"
+        "use std.console (console, print)\nuse std.random (Key, bits, split)\nuse std.test (Failed, expect)\n\nfn below() -> u64 {{ {t} }}\n\nfn test_drawn(key: take Key) -> Result[(), Failed] <console, alloc> {{\n{body}}}\n"
     )
 }
 
@@ -287,7 +287,7 @@ fn least_text(p: &Least) -> String {
         None => "a < least()".to_string(),
     };
     format!(
-        "use std.bits (u64)\nuse std.console (console, print)\nuse std.random (Key, bits)\nuse std.test (Failed, expect)\n\nfn least() -> u64 {{ {} }}\n\nfn test_least(key: take Key) -> Result[(), Failed] <console, alloc> {{\n  a = bits(take key)\n  print(\"drawn {{a}}\")\n  expect {{ {check} }}\n}}\n",
+        "use std.console (console, print)\nuse std.random (Key, bits)\nuse std.test (Failed, expect)\n\nfn least() -> u64 {{ {} }}\n\nfn test_least(key: take Key) -> Result[(), Failed] <console, alloc> {{\n  a = bits(take key)\n  print(\"drawn {{a}}\")\n  expect {{ {check} }}\n}}\n",
         p.least
     )
 }
@@ -319,7 +319,7 @@ fn every_choice_is_shrunk_to_the_least_that_fails_in_a_bounded_number_of_replays
     });
 }
 
-const PAIR: &str = "use std.bits (u64)\nuse std.random (Key, bits, split)\nuse std.test (Failed, expect)\n\nfn test_pair(key: take Key) -> Result[(), Failed] {\n  (ka, kb) = split(take key)\n  a: u64 = bits(take ka) % 1000\n  b: u64 = bits(take kb) % 1000\n  expect { a + b < 1500 }\n}\n";
+const PAIR: &str = "use std.random (Key, bits, split)\nuse std.test (Failed, expect)\n\nfn test_pair(key: take Key) -> Result[(), Failed] {\n  (ka, kb) = split(take key)\n  a: u64 = bits(take ka) % 1000\n  b: u64 = bits(take kb) % 1000\n  expect { a + b < 1500 }\n}\n";
 
 /// Two choices from `split`, modulo 1000, that fail when they add to 1500 or
 /// more, are shrunk to two that add to 1500 exactly, for every seed.
@@ -333,7 +333,7 @@ fn a_pair_of_choices_is_shrunk_to_the_least_sum_that_fails() {
     }
 }
 
-const TYPED_EXAMPLE: &str = "use std.bits (i32)\nuse std.test (Failed, expect)\n\nfn test_order(a: i32, b: i32) -> Result[(), Failed] {\n  expect { (a < b) == (b > a) }\n}\n";
+const TYPED_EXAMPLE: &str = "use std.test (Failed, expect)\n\nfn test_order(a: i32, b: i32) -> Result[(), Failed] {\n  expect { (a < b) == (b > a) }\n}\n";
 
 /// The typed-parameter example of `properties.md` is proved by the checker
 /// and not run, with neither `std.random` imported nor `<alloc>` listed.
@@ -412,7 +412,7 @@ fn a_typed_property(g: &mut Gen) -> TypedProperty {
 /// `test_key` (with explicit `Key`, `split`, and `random`). Both print every
 /// drawn input with their own prefix and run the same `expect`.
 fn typed_and_key_source(p: &TypedProperty) -> String {
-    let head = "use std.bits (i32, u8)\nuse std.console (console, print)\nuse std.random (Key, Random, random, split)\nuse std.test (Failed, expect)\n\n";
+    let head = "use std.console (console, print)\nuse std.random (Key, Random, random, split)\nuse std.test (Failed, expect)\n\n";
     let mut typed_prints = String::new();
     let mut key_prints = String::new();
     for i in 0..p.params.len() {
@@ -546,7 +546,7 @@ fn a_parameter_without_random_is_refused_naming_the_parameter_and_its_type() {
             ),
         };
         let src = format!(
-            "use std.bits (i32)\nuse std.random (Random)\nuse std.test (Failed, expect)\n\n{defs}\nfn test_bad({sig}) -> Result[(), Failed] {{\n  expect {{ true }}\n}}\n"
+            "use std.random (Random)\nuse std.test (Failed, expect)\n\n{defs}\nfn test_bad({sig}) -> Result[(), Failed] {{\n  expect {{ true }}\n}}\n"
         );
         let dir = project("no_random", &src);
         let ran = smith(&dir, &["test"]);
@@ -579,7 +579,6 @@ fn a_parameter_without_random_is_refused_naming_the_parameter_and_its_type() {
 /// nor `fn test_key_lent(k: Key)` can fabricate a `Key` as a typed parameter.
 fn std_random_key_is_refused_as_a_typed_parameter() {
     let src = "\
-use std.bits (i32)
 use std.random (Key, bits)
 use std.test (Failed, expect)
 
@@ -627,12 +626,12 @@ fn a_user_key_imported_from_another_module_is_drawn_as_a_typed_parameter() {
     let dir = crate::cli::folder("imported_user_key");
     std::fs::write(
         dir.join("other.smith"),
-        "use std.bits (i32)\n\npub struct Key {\n  pub x: i32\n}\n",
+        "\npub struct Key {\n  pub x: i32\n}\n",
     )
     .unwrap();
     std::fs::write(
         dir.join("x_test.smith"),
-        "use other (Key)\nuse std.bits (i32)\nuse std.test (Failed, expect)\n\nfn id(n: i32) -> i32 { n }\n\nfn test_other_key(k: take Key) -> Result[(), Failed] {\n  expect { id(k.x) == k.x }\n}\n",
+        "use other (Key)\nuse std.test (Failed, expect)\n\nfn id(n: i32) -> i32 { n }\n\nfn test_other_key(k: take Key) -> Result[(), Failed] {\n  expect { id(k.x) == k.x }\n}\n",
     )
     .unwrap();
     let ran = smith(&dir, &["test"]);
@@ -705,7 +704,6 @@ fn test_runs(b: bool) -> Result[(), Failed] {
 /// run as properties with the same results as before.
 fn provable_properties_are_proved_and_unprovable_ones_run_as_before() {
     let passing = "\
-use std.bits (i32, u8)
 use std.test (Failed, expect)
 
 struct Boxed {
@@ -803,7 +801,6 @@ fn test_unproved_mut(x: u8) -> Result[(), Failed] {
     // failing `expect`, and mutations of `mut` struct fields including nested
     // mutations) must NOT be proved and must fail when run.
     let failing = "\
-use std.bits (u8)
 use std.test (Failed, expect)
 
 struct Boxed {
@@ -988,7 +985,7 @@ fn every_proved_generated_property_passes_1000_runs() {
     };
     let total_proved = std::cell::Cell::new(0usize);
     generate::check(12511, 2, gen_batch, |(bodies, seed)| {
-        let mut test_src = String::from("use std.bits (u8)\nuse std.test (Failed, expect)\n\n");
+        let mut test_src = String::from("use std.test (Failed, expect)\n\n");
         for (i, body) in bodies.iter().enumerate() {
             test_src.push_str(&format!(
                 "fn test_g_{i}(b0: bool, b1: bool, x: u8, y: u8) -> Result[(), Failed] {{\n{body}\n}}\n\n"
@@ -1011,7 +1008,7 @@ fn every_proved_generated_property_passes_1000_runs() {
         }
         // Run every proved property 1,000 times on random inputs via `smith run`.
         let mut runner = String::from(
-            "use std.bits (u8)\nuse std.console (console, print)\nuse std.random (Key, random, seeded, split)\nuse std.test (Failed, expect)\n\n",
+            "use std.console (console, print)\nuse std.random (Key, random, seeded, split)\nuse std.test (Failed, expect)\n\n",
         );
         for &i in &proved_indices {
             runner.push_str(&format!(

@@ -100,7 +100,7 @@ fn body(items: &[Item]) -> String {
 impl Program {
     fn source(&self) -> String {
         let mut text = String::from(
-            "use std.bits (i32)\nuse std.console (console, print)\nuse std.int (wrapping_add)\n\n\
+            "use std.console (console, print)\nuse std.int (wrapping_add)\n\n\
              effect fx {\n  fn tick() -> i32\n}\n\n\
              fn counter[T](start: i32, step: i32, body: fn() -> T <fx>) -> T {\n  mut n: i32 = start\n  \
              fx(\n    tick: {\n      n = wrapping_add(n, step)\n      n\n    },\n    body: body,\n  )\n}\n\n",

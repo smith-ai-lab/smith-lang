@@ -92,7 +92,7 @@ fn a_program_asks_the_system_at_most_once_for_each_64_kb_it_uses_and_once_more()
 fn a_program_that_pushes_for_a_long_time_asks_at_most_once_for_each_64_kb_it_uses_and_once_more() {
     for n in [1, 100, 5000, 40000] {
         let source = format!(
-            "use std.bits (u64)\nuse std.list (push)\n\nfn main() <alloc> {{\n  mut xs: List[u64] = []\n  mut ys: List[Byte] = []\n  loop i in 0..{n} {{\n    push(mut xs, i)\n    push(mut ys, 1)\n  }}\n}}\n"
+            "use std.list (push)\n\nfn main() <alloc> {{\n  mut xs: List[u64] = []\n  mut ys: List[Byte] = []\n  loop i in 0..{n} {{\n    push(mut xs, i)\n    push(mut ys, 1)\n  }}\n}}\n"
         );
         asks_in_large_pieces(source.as_bytes(), None);
     }

@@ -1,4 +1,3 @@
-use std.bits (u64)
 use std.console (console, print)
 
 fn twice(n: u64) -> r: u64 <alloc>

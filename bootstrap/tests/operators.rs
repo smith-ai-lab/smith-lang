@@ -170,7 +170,7 @@ fn structs(g: &mut Gen) -> Structs {
     let n = 1 + g.below(3);
     let same = g.one_in(2);
     let (second, result) = if same { ("A", "A") } else { ("B", "C") };
-    let mut source = String::from("use std.bits (i64)\nuse std.int (wrapping_add, wrapping_sub, wrapping_mul)\n\n");
+    let mut source = String::from("use std.int (wrapping_add, wrapping_sub, wrapping_mul)\n\n");
     let names = if same { vec!["A"] } else { vec!["A", "B", "C"] };
     for name in &names {
         source.push_str(&format!("struct {name} {{\n"));

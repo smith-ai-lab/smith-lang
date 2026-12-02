@@ -34,7 +34,6 @@ fn fetch_twice(url: str) -> Result[(List[Byte], List[Byte]), NetError] <net, all
 A [`mut`](mut.md) is read as its value at the moment of the spawn, and the child cannot assign it. Results come back through `join`.
 
 ```
-use std.bits (i32)
 use std.task (join, spawn, tasks)
 
 fn snapshot() -> i32 {
@@ -51,7 +50,6 @@ The child read `n` as `1`, so `join(take t)` is `2` and `snapshot()` is `7`.
 A child that assigns a `mut` is refused: "this child assigns `n`, which belongs to the function it is spawned in, and a child reads a `mut` as it was at the spawn", with the fix "give the new value back as the value of the child, and read it with `join`".
 
 ```
-use std.bits (i32)
 use std.task (join, spawn, tasks)
 
 fn counted() -> i32 {

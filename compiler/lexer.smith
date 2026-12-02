@@ -3,7 +3,7 @@
 // same line and column, and the same message for each mistake.
 
 use std.ascii (is_digit, is_hex_digit, is_letter)
-use std.bits (bit_and, u64)
+use std.bits (bit_and)
 use std.console (console, print)
 use std.fmt (hex)
 use std.int (saturating_add, saturating_mul, saturating_sub, wrapping_add, wrapping_mul)

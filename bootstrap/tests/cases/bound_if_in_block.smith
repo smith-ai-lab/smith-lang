@@ -1,4 +1,3 @@
-use std.bits (i32)
 use std.console (console, print)
 
 fn first(a: i32, b: i32) -> i32 {

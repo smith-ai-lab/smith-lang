@@ -160,7 +160,7 @@ struct Program {
 fn a_program(g: &mut Gen) -> Program {
     let checks: Vec<Check> = (0..1 + g.below(4)).map(|k| a_check(g, k)).collect();
     let mut source = String::from(
-        "use std.bits (i64)\nuse std.console (console, print)\nuse std.test (Failed, expect)\n\n\
+        "use std.console (console, print)\nuse std.test (Failed, expect)\n\n\
          fn same_whole(x: i64) -> i64 { x }\n\
          fn same_text(x: str) -> str { x }\n\
          fn same_truth(x: bool) -> bool { x }\n",

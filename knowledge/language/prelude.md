@@ -4,18 +4,18 @@ title: The prelude
 description: The names that are in scope in every file without a use, and what a file imports for everything else.
 status: partial
 built:
-  - "every name below, `Int` and `Byte` among them, in scope in every file with no import"
+  - "every name below, `Int`, `Nat`, `Byte`, `u8` to `u128`, and `i8` to `i128` among them, in scope in every file with no import"
   - "no function in the prelude: a function of a prelude trait is called with its trait, as `Add.add(a, b)`, `Ord.compare(a, b)`, and `Convert.convert(x)`, a bare call of one with no such function in scope is refused naming the trait form, and a file may define or import functions of those names beside the operators and syntax"
   - "`Range`, a struct with `start` and `end`, both `Nat`, which `a..b` written as a value builds"
   - "not `Pos`"
   - "`check`, which is built in and needs no `use`, in `match check(e) { .some(p) { ... } .none { ... } }`, as [check](check.md) says"
   - "`boundary`, which is built in and needs no `use`, as [A piece of a text](text.md#a-piece-of-a-text) says"
-  - "a name of the standard library outside the table, such as `print`, `console`, `push`, `narrow`, a `wrapping_` function, or the name of a size, is refused where a file uses it with no `use`, and the error names the module to import it from"
+  - "a name of the standard library outside the table, such as `print`, `console`, `push`, `narrow`, a `wrapping_` function, or a function of `Bits`, is refused where a file uses it with no `use`, and the error names the module to import it from"
 ---
 
 # The prelude
 
-A small set of names is in scope in every file with no `use`. It is called the prelude, and it is as small as it can be: a name is in it only when the syntax of the language means that name, when it is a trait that every type or every function is given with no `impl`, or, for `Int`, `Nat`, `Pos`, and `Byte`, when it says what a number is for. There is no other way in, and so no name is in it for convenience. The syntax means types, traits, and effects, and never a function, so no function is in it. `boundary`, which a piece of a text means, is a fact that is proven and never computed.
+A small set of names is in scope in every file with no `use`. It is called the prelude, and it is as small as it can be: a name is in it only when the syntax of the language means that name, when it is a trait that every type or every function is given with no `impl`, or when it is a built-in number type (`Int`, `Nat`, `Pos`, `Byte`, `u8` to `u128`, `i8` to `i128`, and the float types). There is no other way in, and so no name is in it for convenience. The syntax means types, traits, and effects, and never a function, so no function is in it. `boundary`, which a piece of a text means, is a fact that is proven and never computed.
 
 ```
 use std.console (console, print)
@@ -33,7 +33,7 @@ The prelude is not a module that a file imports, since its names are in scope al
 
 | In the prelude | The syntax that means it |
 | --- | --- |
-| `Int`, `Nat`, `Pos`, `Byte`, the float types, `bool`, `str` | A literal, the size of an array, and a byte of a text |
+| `Int`, `Nat`, `Pos`, `Byte`, `u8` to `u128`, `i8` to `i128`, the float types, `bool`, `str` | A literal, the size of an array, and a byte of a text |
 | `List`, `Slice` | A list written in brackets, as `[1, 2, 3]`, and the piece of one written `x[a..b]`, which is a `Slice`, as a `str` is |
 | `Option`, `Result`, `Flow` with its two types, and `Try` | `try` |
 | `Order`, `Eq`, and `Ord` | `==`, `!=`, `<`, `<=`, `>`, and `>=` |
@@ -77,7 +77,7 @@ fn lines_of(path: str) -> Result[List[Byte], FsError] <fs, alloc> {
 }
 ```
 
-`push` grows a list, and no syntax means it, so it is imported. So are `freeze`, `push`, and `copy` of [`std.list`](../library/list.md), and the functions of [`std.int`](../library/int.md), the names of sizes, `u8` to `i64`, and the functions of `Bits`, from [`std.bits`](../library/bits.md), `utf8`, `Map`, and the array functions such as `sum` and `map`. An effect the standard library declares is imported as any effect is, by its name, with each operation the file calls: `fs` and `read_all` above, and `console` and `print` in the first program.
+`push` grows a list, and no syntax means it, so it is imported. So are `freeze`, `push`, and `copy` of [`std.list`](../library/list.md), and the functions of [`std.int`](../library/int.md), `Bits` and its functions from [`std.bits`](../library/bits.md), `utf8`, `Map`, and the array functions such as `sum` and `map`. An effect the standard library declares is imported as any effect is, by its name, with each operation the file calls: `fs` and `read_all` above, and `console` and `print` in the first program.
 
 A name used and not imported is refused, and the error names the module to import it from, as [Importing with use](use.md#a-name-that-is-missing) says.
 
@@ -99,10 +99,10 @@ Two different functions never share a bare name. Where two traits each have a fu
 
 | A name | Needs a `use`? |
 | --- | --- |
-| A type or trait that some syntax means | No |
+| A type or trait that some syntax means, or a built-in number type | No |
 | A function of such a trait, as `Add.add` | No, and it is written with the trait's name |
 | `alloc`, `diverge`, and the other built-in effects | No |
-| `push`, `wrapping_add`, `u32`, `sum`, `Map`, and every other name of `std` | Yes |
+| `push`, `wrapping_add`, `bit_and`, `sum`, `Map`, and every other name of `std` | Yes |
 | `console`, `fs`, `net`, `time`, `ui`, and their operations, `print` among them | Yes |
 | A name of a program's own module | Yes |
 | A definition named as a prelude name is, or as a name the file imported | Refused: a name means one thing |

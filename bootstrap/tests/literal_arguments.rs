@@ -502,7 +502,7 @@ impl Placed {
 
 fn a_literal_for_a_type_parameter_takes_the_type_the_place_of_the_result_needs() {
     // The program of the issue.
-    let issue = "use std.bits (i32)\nuse std.console (console, print)\nuse std.int (wrapping_add)\n\nfn id[A](a: take A) -> A { a }\n\nfn takes(n: Byte) -> Byte { n }\n\n\
+    let issue = "use std.console (console, print)\nuse std.int (wrapping_add)\n\nfn id[A](a: take A) -> A { a }\n\nfn takes(n: Byte) -> Byte { n }\n\n\
         fn pair[A, B](a: take A, b: take B) -> (A, B) { (a, b) }\n\n\
         fn main() <console, alloc> {\n  y: Byte = id(7)\n  (r, s): (Byte, i32) = pair(3, 4)\n  \
         k: Byte = 200\n  print(\"{y} {r} {s} {takes(id(7))} {wrapping_add(k, id(5))}\")\n}\n";

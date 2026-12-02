@@ -13,9 +13,7 @@ pub const ONCE: &[Test] = &[(
 )];
 
 /// `run` gives what its block gives, whatever `T` is, which no call settles.
-const RUN: &str = "use std.bits (i64)
-
-fn run[T](body: fn() -> Result[T, str]) -> Result[T, str] { body() }
+const RUN: &str = "fn run[T](body: fn() -> Result[T, str]) -> Result[T, str] { body() }
 
 fn step() -> Result[i64, str] { .ok(1) }
 

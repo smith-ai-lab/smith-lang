@@ -149,7 +149,7 @@ fn the_sizes_of_whole_numbers_are_read_to_their_ends_and_refused_one_past() {
     ];
     for (ty, least, greatest, below, above) in sizes {
         let source = format!(
-            "use std.bits (i8, i16, i32, u8, u16, u32, u64)\n{USES}fn show(text: str) -> str <alloc> {{\n  \
+            "{USES}fn show(text: str) -> str <alloc> {{\n  \
              got: Result[{ty}, ReadError] = from_text(\"n\", text)\n  match got {{\n    \
              .ok(v) {{ \"{{v}}\" }}\n    .err(e) {{ \"err\" }}\n  }}\n}}\n\n\
              fn main() <console, alloc> {{\n  print(show(\"{least}\"))\n  print(show(\"{greatest}\"))\n  \
@@ -212,7 +212,7 @@ fn a_type_with_no_reading_from_a_text_is_refused_where_it_is_read() {
 
 fn every_executable_reads_a_text_as_the_evaluator_does() {
     let source = format!(
-        "use std.bits (i8, u64)\n{USES}fn show(text: str) -> str <alloc> {{\n  \
+        "{USES}fn show(text: str) -> str <alloc> {{\n  \
          got: Result[-5..200, ReadError] = from_text(\"n\", text)\n  match got {{\n    \
          .ok(v) {{ \"{{v}}\" }}\n    .err(e) {{ \"err\" }}\n  }}\n}}\n\n\
          fn wide(text: str) -> str <alloc> {{\n  got: Result[u64, ReadError] = from_text(\"n\", text)\n  \

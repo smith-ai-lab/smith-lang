@@ -59,7 +59,7 @@ fn digits(g: &mut Gen) -> Vec<u64> {
 /// A program that writes each number in upper and lower hexadecimal and in
 /// binary, and what it prints.
 fn hexes(values: &[u64]) -> (String, String) {
-    let mut source = "use std.bits (u64)\nuse std.console (console, print)\nuse std.fmt (binary, hex)\n\nfn show(n: u64) <console, alloc> {\n  print(\"{hex(n)} {hex(n, letters: .lower)} {binary(n)}\")\n}\n\nfn main() <console, alloc> {\n".to_string();
+    let mut source = "use std.console (console, print)\nuse std.fmt (binary, hex)\n\nfn show(n: u64) <console, alloc> {\n  print(\"{hex(n)} {hex(n, letters: .lower)} {binary(n)}\")\n}\n\nfn main() <console, alloc> {\n".to_string();
     let mut said = String::new();
     for v in values {
         source += &format!("  show({v})\n");

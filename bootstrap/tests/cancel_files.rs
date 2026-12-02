@@ -44,8 +44,7 @@ pub const ONCE: &[Test] = &[
 /// to close, so the program says what the handler was asked.
 fn program(functions: &str, tasks: &str) -> String {
     format!(
-        "use std.bits (u64)
-use std.console (console, print)
+        "use std.console (console, print)
 use std.instant (ms)
 use std.int (wrapping_add)
 use std.fs (ReadFile, WriteFile, close_read, close_write, file_to_read, file_to_write, fs, handle, release)
@@ -242,8 +241,7 @@ fn outer(n: 0..1000) -> u64 <fs, alloc> {
 /// the tasks and `memory_fs` says each close it is asked and hands the file to
 /// the `close_read` or `close_write` of `memory_fs`, and the program ends.
 fn a_cancelled_task_closes_each_file_of_memory_fs_through_the_operation_of_its_kind() {
-    let source = "use std.bits (u64)
-use std.console (console, print)
+    let source = "use std.console (console, print)
 use std.fs (MemoryFile, close_read, close_write, create_file, fs, memory_fs, open_file, read, size, write)
 use std.instant (ms)
 use std.task (spawn, task, test_ready, test_ready_by, test_scheduler_with_io)

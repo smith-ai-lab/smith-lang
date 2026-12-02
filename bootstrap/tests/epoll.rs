@@ -30,8 +30,7 @@ pub const MACHINE: &[Test] = &[
 
 /// A server that accepts two connections, runs a task for each that reads once
 /// and writes what it read, and prints the bytes it echoed.
-const PAIR: &str = r#"use std.bits (u64)
-use std.console (console, print)
+const PAIR: &str = r#"use std.console (console, print)
 use std.deserialize (ReadError)
 use std.fromtext (from_text)
 use std.int (wrapping_add)
@@ -82,8 +81,7 @@ fn main(args: List[str]) <console, net, alloc> {
 
 /// A server that accepts three connections. A task of a group of its own holds
 /// two of them, and another task of the first group holds the third.
-const NESTED: &str = r#"use std.bits (u64)
-use std.console (console, print)
+const NESTED: &str = r#"use std.console (console, print)
 use std.deserialize (ReadError)
 use std.fromtext (from_text)
 use std.int (wrapping_add)

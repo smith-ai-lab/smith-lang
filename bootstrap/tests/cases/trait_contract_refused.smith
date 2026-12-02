@@ -1,4 +1,3 @@
-use std.bits (u8)
 use std.console (console, print)
 
 trait Plus[A, B = A, out C = A] {

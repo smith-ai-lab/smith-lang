@@ -186,7 +186,6 @@ fn room(x: Byte) -> Byte {
 A predicate may be longer than `arith` reads, with a `loop` or a `match`. When every argument of the call is written out, the compiler works the predicate out when the program is built, one step at a time, and the call is proven if it gives `true`.
 
 ```
-use std.bits (i32)
 use std.console (console, print)
 
 fn has(xs: List[i32], k: i32) -> bool {

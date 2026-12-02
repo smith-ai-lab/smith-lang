@@ -267,13 +267,8 @@ fn a_range_written_two_ways_is_one_type() {
         ("-2147483648..2147483648", "i32"),
     ] {
         let source = with_header(format!(
-            "use std.bits ({name})\n\nfn same(n: {name}) -> {written} {{ n }}\n\nfn main() <console, alloc> {{\n  a: {written} = 7\n  b: {name} = same(a)\n  print(\"{{b}}\")\n}}\n"
+            "fn same(n: {name}) -> {written} {{ n }}\n\nfn main() <console, alloc> {{\n  a: {written} = 7\n  b: {name} = same(a)\n  print(\"{{b}}\")\n}}\n"
         ));
-        let source = if matches!(name, "Byte" | "Nat" | "Int") {
-            source.replace(&format!("use std.bits ({name})\n"), "")
-        } else {
-            source
-        };
         assert_eq!(stdout(&source), "7\n", "for\n{source}");
     }
 }

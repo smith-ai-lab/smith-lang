@@ -43,7 +43,7 @@ fn with_uses(body: &str) -> String {
     } else {
         format!("use std.int ({})\n", ints.join(", "))
     };
-    format!("use std.bits (u64)\nuse std.console (console, print)\n{int}\n{body}")
+    format!("use std.console (console, print)\n{int}\n{body}")
 }
 
 fn run(source: &str) -> Outcome {

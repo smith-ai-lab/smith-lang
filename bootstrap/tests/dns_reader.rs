@@ -112,8 +112,7 @@ fn every_truncated_and_every_corrupted_form_of_an_answer_is_read_to_its_end_and_
     }
     let cuts = if cut { "m.size" } else { "0" };
     let source = format!(
-        "use std.bits (u16)
-use std.console (console, print)
+        "use std.console (console, print)
 use std.dns (read_reply)
 use std.int (saturating_add)
 use std.list (push)

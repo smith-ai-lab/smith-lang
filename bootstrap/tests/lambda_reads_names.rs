@@ -149,7 +149,7 @@ fn a_lambda_that_reads_a_value_of_a_type_parameter_is_built_for_each_type() {
 }
 
 fn a_lambda_that_reads_a_lent_value_or_assigns_a_name_of_its_function_is_refused_where_it_is_bound() {
-    let head = "use std.console (console, print)\nuse std.bits (u8)\n\n";
+    let head = "use std.console (console, print)\n\n";
     let refused = [
         "fn kept(rate: f32) -> f32 {\n  mut xs: List[f32] = [rate]\n  g = fn(i: u8) -> f32 { xs[0] }\n  xs.push(1.0)\n  g(0)\n}\n",
         "fn kept(rate: f32) -> f32 {\n  mut n: f32 = rate\n  g = fn(x: f32) -> f32 {\n    n = n + x\n    n\n  }\n  g(1.0)\n}\n",

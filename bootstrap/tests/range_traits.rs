@@ -407,7 +407,7 @@ fn generated_bounded_calls_widen_result_to_the_size_and_match_direct_calls() {
         |&(size_ty, lo, hi, val)| {
             let range_ty = format!("{lo}..{hi}");
             let ok = format!(
-                "use std.bits (Bits, bit_not, {size_ty})\n\
+                "use std.bits (Bits, bit_not)\n\
                  use std.console (console, print)\n\
                  use std.int (wrapping_add)\n\n\
                  trait Bump[T] {{\n  fn bump(x: T) -> T\n}}\n\n\
@@ -703,7 +703,7 @@ fn main() <alloc> {\n  \
 
     // Same-width signedness mismatch (0..100 is unsigned 8-bit, impl Tag[i8] is
     // signed 8-bit) must still widen and refuse narrow-range preservation.
-    let signedness_mismatch = "use std.bits (i8)\n\
+    let signedness_mismatch = "\
 use std.map (Map)\n\n\
 trait Tag[T] {\n  fn tag(x: T) -> str\n}\n\n\
 impl Tag[i8] {\n  fn tag(x: i8) -> str { \"signed\" }\n}\n\n\

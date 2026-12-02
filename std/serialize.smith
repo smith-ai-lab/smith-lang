@@ -1,5 +1,3 @@
-use std.bits (u64)
-
 pub trait Writer[W] {
   fn boolean(w: mut W, value: bool) <alloc>
   fn signed(w: mut W, value: Int) <alloc>

@@ -557,7 +557,7 @@ fn a_program_that_holds_numbers_and_builds_no_text_is_lowered_and_prints_what_it
 }
 
 fn a_program_that_prints_a_number_is_lowered_and_prints_it() {
-    let source = "use std.bits (i32)\nuse std.console (console, print)\n\nfn main() <console, alloc> { x: i32 = -12\n print(\"{x}\") }\n";
+    let source = "use std.console (console, print)\n\nfn main() <console, alloc> { x: i32 = -12\n print(\"{x}\") }\n";
     let s = lowered_from(source.as_bytes(), None).scalar;
     assert_eq!(scalar::check(&s), Ok(()));
     assert_eq!(scalar::run(&s).stdout, b"-12\n");

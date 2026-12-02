@@ -39,7 +39,6 @@ fn output_of(source: &str) -> String {
 /// written out does not settle, and one whose function type gives such a
 /// number.
 const HEAD: &str = "use std.console (console, print)
-use std.bits (i32, u8)
 
 struct Count {
   n: u8

@@ -69,7 +69,6 @@ Both traits are given automatically, as [`Copy`](ownership.md) is: a struct, an 
 `without` takes one away. After `without Fmt for Secret`, a `Secret` cannot be put in braces.
 
 ```
-use std.bits (i32)
 use std.console (console, print)
 
 struct Secret {

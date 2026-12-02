@@ -31,8 +31,6 @@ fn main() <console> {
 A function that lists no effects is pure. It does nothing outside itself, so it can be called anywhere.
 
 ```
-use std.bits (i32)
-
 fn first(a: i32, b: i32) -> i32 { a }
 ```
 

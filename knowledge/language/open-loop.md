@@ -13,7 +13,6 @@ built:
 An open-ended `loop` has no range. It runs its block again and again until a `break` ends it.
 
 ```
-use std.bits (u64)
 use std.int (wrapping_add, wrapping_sub)
 
 fn takes(from: u64, step: u64) -> u64 <diverge> {
@@ -55,7 +54,6 @@ This is refused: "`takes` needs the `diverge` effect, which `main` does not decl
 A loop written `loop decreases e { ... }` is an open-ended loop that is proven to end, and its function lists no `diverge`. The expression `e`, the measure, is made of whole numbers. At each place the loop goes round again, [`arith`](arith.md) must prove two things of it: that it is not below zero, and that it is smaller than it was when that round began. A number that gets smaller each round and never goes below zero cannot do so forever, so the loop ends. The measure is never computed when the program runs, so it is reasoned about as an exact number, with no type it must fit, as the size of an array is.
 
 ```
-use std.bits (u64)
 use std.int (wrapping_add)
 
 fn count_down(n: u64) -> u64 {
@@ -75,7 +73,6 @@ fn count_down(n: u64) -> u64 {
 A loop whose measure does not get smaller is refused. Here nothing changes `left`.
 
 ```
-use std.bits (u64)
 use std.int (wrapping_add)
 
 fn count_down(n: u64) -> u64 {
@@ -96,7 +93,6 @@ This is refused: "cannot prove that `left` is smaller than when the round began,
 The measure is checked only where the loop goes round again, and nowhere before. So a loop that moves a place toward an end is proven to end by the distance that is left, though nothing says the place is inside when the round begins.
 
 ```
-use std.bits (u64)
 use std.int (wrapping_add)
 
 fn count_to(size: u64) -> u64 {

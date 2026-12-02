@@ -1,4 +1,3 @@
-use std.bits (i8, u32)
 use std.console (console, print)
 
 fn widen(small: Byte) -> u32 { Convert.convert(small) }

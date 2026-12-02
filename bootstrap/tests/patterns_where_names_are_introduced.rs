@@ -150,7 +150,7 @@ const BUMP: i32 = 100;
 fn uses(text: &str) -> String {
     let mut out = String::new();
     if text.contains("i32") {
-        out.push_str("use std.bits (i32)\n");
+        out.push_str("");
     }
     out.push_str("use std.console (console, print)\n");
     if text.contains("wrapping_add(") {
@@ -324,7 +324,7 @@ fn without_places(messages: Vec<String>) -> Vec<String> {
 }
 
 fn the_examples_of_the_page_on_tuples_for_a_parameter_and_a_loop_give_what_it_says() {
-    let source = "use std.bits (i32)\nuse std.console (console, print)\nuse std.int (wrapping_add)\n\nfn first((n, s): (i32, str)) -> i32 { n }\n\nfn total(pairs: List[(str, i32)]) -> i32 {\n  mut sum = 0\n  loop (name, count) in pairs { sum = wrapping_add(sum, count) }\n  sum\n}\n\nfn main() <console, alloc> {\n  pairs: List[(str, i32)] = [(\"a\", 4), (\"b\", 5)]\n  print(\"{first((7, \"x\"))}\")\n  print(\"{total(pairs)}\")\n}\n";
+    let source = "use std.console (console, print)\nuse std.int (wrapping_add)\n\nfn first((n, s): (i32, str)) -> i32 { n }\n\nfn total(pairs: List[(str, i32)]) -> i32 {\n  mut sum = 0\n  loop (name, count) in pairs { sum = wrapping_add(sum, count) }\n  sum\n}\n\nfn main() <console, alloc> {\n  pairs: List[(str, i32)] = [(\"a\", 4), (\"b\", 5)]\n  print(\"{first((7, \"x\"))}\")\n  print(\"{total(pairs)}\")\n}\n";
     assert_eq!(
         run(source),
         Outcome {

@@ -164,13 +164,13 @@ fn built(g: &mut Gen) -> Built {
     let (a0, a1, s) = (list(&arrays.a[0]), list(&arrays.a[1]), list(&arrays.s));
     let source = if stated {
         format!(
-            "use std.bits (u8, u64)\n\nfn build(a0: [{n}]u8, a1: [{n}]u8, s: [{m}]u8) -> [{n}]u64 {{ for i {{ {e} }} }}\n\nfn main() <console, alloc> {{\n  print(\"{{build({a0}, {a1}, {s})}}\")\n}}\n",
+            "\nfn build(a0: [{n}]u8, a1: [{n}]u8, s: [{m}]u8) -> [{n}]u64 {{ for i {{ {e} }} }}\n\nfn main() <console, alloc> {{\n  print(\"{{build({a0}, {a1}, {s})}}\")\n}}\n",
             m = n + 1,
             e = written(&block)
         )
     } else {
         format!(
-            "use std.bits (u8)\n\nfn main() <console, alloc> {{\n  a0: [{n}]u8 = {a0}\n  a1: [{n}]u8 = {a1}\n  s: [{m}]u8 = {s}\n  r = for i {{ {e} }}\n  print(\"{{r}}\")\n}}\n",
+            "\nfn main() <console, alloc> {{\n  a0: [{n}]u8 = {a0}\n  a1: [{n}]u8 = {a1}\n  s: [{m}]u8 = {s}\n  r = for i {{ {e} }}\n  print(\"{{r}}\")\n}}\n",
             m = n + 1,
             e = written(&block)
         )
@@ -252,7 +252,7 @@ fn an_index_takes_its_size_from_each_array_read_at_it_alone_and_from_the_stated_
                 None => format!("\n  x = for {index} {{ {block} }}\n  print(\"{{x}}\")\n"),
             };
             let source = with_header(format!(
-                "use std.bits (u8, u16)\n\nfn f(a: [{p}]u8, b: [{q}]u8){signature} {{ {body}{end}}}\n\nfn main() <console, alloc> {{\n  y = f({}, {})\n  print(\"done\")\n}}\n",
+                "\nfn f(a: [{p}]u8, b: [{q}]u8){signature} {{ {body}{end}}}\n\nfn main() <console, alloc> {{\n  y = f({}, {})\n  print(\"done\")\n}}\n",
                 ones(p),
                 ones(q)
             ));
@@ -300,7 +300,7 @@ fn an_index_in_arithmetic_takes_no_size_and_its_read_is_proven_in_range_or_refus
             let xs = format!("[{}]", vec!["1"; m].join(", "));
             if unstated {
                 let source = with_header(format!(
-                    "use std.bits (u8)\n\nfn main() <console, alloc> {{\n  x: [{m}]u8 = {xs}\n  y = for j {{ x[j + {d}] }}\n  print(\"{{y}}\")\n}}\n"
+                    "\nfn main() <console, alloc> {{\n  x: [{m}]u8 = {xs}\n  y = for j {{ x[j + {d}] }}\n  print(\"{{y}}\")\n}}\n"
                 ));
                 let errors = check(source.as_bytes()).expect_err(&source);
                 assert!(
@@ -310,7 +310,7 @@ fn an_index_in_arithmetic_takes_no_size_and_its_read_is_proven_in_range_or_refus
                 return;
             }
             let source = with_header(format!(
-                "use std.bits (u8)\n\nfn shifted(x: [{m}]u8) -> [{r}]u8 {{ for j {{ x[j + {d}] }} }}\n\nfn main() <console, alloc> {{\n  print(\"{{shifted({xs})}}\")\n}}\n"
+                "\nfn shifted(x: [{m}]u8) -> [{r}]u8 {{ for j {{ x[j + {d}] }} }}\n\nfn main() <console, alloc> {{\n  print(\"{{shifted({xs})}}\")\n}}\n"
             ));
             match check(source.as_bytes()) {
                 Ok(_) => assert!(r + d <= m, "for\n{source}"),
@@ -338,7 +338,7 @@ fn a_block_that_needs_an_effect_other_than_alloc_is_refused() {
     ];
     for &(module, effect, callee, block) in calls {
         let source = with_header(format!(
-            "use {module}\nuse std.bits (u8)\n\nfn f() -> [3]Nat <{effect}, alloc> {{ for i {block} }}\n\nfn main() <{effect}, console, alloc> {{\n  x = f()\n  print(\"done\")\n}}\n"
+            "use {module}\n\nfn f() -> [3]Nat <{effect}, alloc> {{ for i {block} }}\n\nfn main() <{effect}, console, alloc> {{\n  x = f()\n  print(\"done\")\n}}\n"
         ).replace("<alloc, alloc>", "<alloc>").replace("<alloc, console, alloc>", "<console, alloc>"));
         match check(source.as_bytes()) {
             Ok(_) => assert!(callee.is_empty(), "for\n{source}"),

@@ -57,7 +57,7 @@ fn printed(source: &str) -> String {
 
 /// A program that reads each value as a `u64` of JSON, and what it prints.
 fn json(values: &[u128]) -> (String, String) {
-    let mut source = "use std.bits (u64)\nuse std.console (console, print)\nuse std.deserialize (ReadError)\nuse std.json (describe, from_json)\n\nfn whole(s: str) <console, alloc> {\n  r: Result[u64, ReadError] = from_json(s)\n  match r {\n    .ok(n) { print(\"{n}\") }\n    .err(e) { print(describe(e)) }\n  }\n}\n\nfn main() <console, alloc> {\n".to_string();
+    let mut source = "use std.console (console, print)\nuse std.deserialize (ReadError)\nuse std.json (describe, from_json)\n\nfn whole(s: str) <console, alloc> {\n  r: Result[u64, ReadError] = from_json(s)\n  match r {\n    .ok(n) { print(\"{n}\") }\n    .err(e) { print(describe(e)) }\n  }\n}\n\nfn main() <console, alloc> {\n".to_string();
     let mut said = String::new();
     for v in values {
         source += &format!("  whole(\"{v}\")\n");

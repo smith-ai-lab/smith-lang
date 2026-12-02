@@ -1,4 +1,3 @@
-use std.bits (u64)
 use std.console (console, print)
 
 fn far(n: Byte) -> u64 { Convert.convert(Convert.convert(n)) }

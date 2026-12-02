@@ -54,9 +54,7 @@ fn errors(source: &str) -> Vec<Error> {
 
 /// The types a type parameter is given. `Key` has `Discard` and not `Copy`,
 /// `Soft` has `Copy` and not `Discard`, and `Raw` has neither.
-const TYPES: &str = "use std.bits (u64)
-
-struct Key {
+const TYPES: &str = "struct Key {
   secret: u64
 }
 

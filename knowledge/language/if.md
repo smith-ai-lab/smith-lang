@@ -21,7 +21,6 @@ fn relu(x: f32) -> f32 {
 `relu(-2.0)` is `0.0` and `relu(3.0)` is `3.0`. The condition comes after `if`, with no parentheses, and the blocks are in braces. An `if` is an expression, so it may stand anywhere a value may: as the last line of a function, as an argument, or as the value of a [binding](bindings.md).
 
 ```
-use std.bits (i32)
 use std.console (console, print)
 
 fn sign(n: i32) -> str {
@@ -67,8 +66,6 @@ fn main() <console> {
 This gives "this gives a `bool`, and the first block gives text, where the blocks of an `if` give the same type". When the function states the type, the message names it instead.
 
 ```
-use std.bits (i32)
-
 fn describe(n: i32) -> str {
   if n < 0 { "negative" } else { 7 }
 }
@@ -109,8 +106,6 @@ fn main() <console> {
 This prints `shown`. Using the `if` where a value is needed is refused.
 
 ```
-use std.bits (i32)
-
 fn describe(n: i32) -> str {
   if n < 0 { "negative" }
 }
@@ -150,8 +145,6 @@ This prints `b`. A name defined inside a block can be used only inside it, as [B
 `else` may be followed by another `if`, which makes a chain. The first condition that holds picks the block, and the last `else` runs when none does.
 
 ```
-use std.bits (i32)
-
 fn grade(n: i32) -> str {
   if n < 50 { "fail" } else if n < 80 { "pass" } else { "distinction" }
 }

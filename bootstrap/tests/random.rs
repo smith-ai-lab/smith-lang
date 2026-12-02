@@ -96,7 +96,7 @@ fn printed(source: &str) -> String {
     String::from_utf8(scalar::run(&program).stdout).unwrap()
 }
 
-const HEAD: &str = "use std.bits (u64)\nuse std.console (console, print)\nuse std.fmt (hex)\nuse std.random (Words, bits, seeded, split, threefry)\n\n";
+const HEAD: &str = "use std.console (console, print)\nuse std.fmt (hex)\nuse std.random (Words, bits, seeded, split, threefry)\n\n";
 
 /// The vectors of `kat_vectors` of Random123 for `threefry2x64 20`: the
 /// counter and key of all zeros, of all ones, and of the digits of pi.
@@ -377,7 +377,7 @@ fn draws_from_many_keys_have_the_mean_and_spread_of_their_distribution_on_every_
 }
 
 /// A program that prints the bits of a fresh key twice, by two keys.
-const FRESH: &str = "use std.bits (u64)\nuse std.console (console, print)\nuse std.entropy (entropy)\nuse std.random (bits, fresh)\n\n\
+const FRESH: &str = "use std.console (console, print)\nuse std.entropy (entropy)\nuse std.random (bits, fresh)\n\n\
 fn main() <console, entropy, alloc> {\n  print(\"{bits(fresh())} {bits(fresh())}\")\n}\n";
 
 /// For every target this machine runs, a fresh key is not the same twice in one

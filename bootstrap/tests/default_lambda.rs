@@ -161,7 +161,7 @@ fn a_default_lambda_that_uses_a_parameter_or_carries_an_effect_the_type_does_not
 fn a_parameter_with_a_default_lambda_still_comes_after_those_without_one_unless_it_is_the_last() {
     let program = |params: &str| {
         format!(
-            "use std.bits (i32)\nuse std.console (console, print)\n\n\
+            "use std.console (console, print)\n\n\
              fn f({params}) -> i32 {{ body() }}\n\n\
              fn main() <console, alloc> {{\n  print(\"{{f(1)}}\")\n}}\n"
         )
@@ -213,7 +213,7 @@ fn a_call_that_leaves_the_function_out_is_the_instructions_of_the_call_that_writ
 fn a_function_with_a_default_lambda_is_passed_as_a_value_exactly_as_one_without_it_is() {
     let program = |default: &str| {
         format!(
-            "use std.bits (i32)\nuse std.console (console, print)\n\n\
+            "use std.console (console, print)\n\n\
              fn r(a: i32, body: fn(i32) -> i32{default}) -> i32 {{ body(a) }}\n\n\
              fn apply(f: fn(i32, fn(i32) -> i32) -> i32, v: i32) -> i32 {{ v }}\n\n\
              fn main() <console, alloc> {{\n  print(\"{{apply(r, 3)}}\")\n}}\n"

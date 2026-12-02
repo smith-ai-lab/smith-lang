@@ -58,7 +58,7 @@ The bits of a negative number depend on how wide it is kept, and so do the bits 
 | `0..4294967296` | `-2147483648..2147483648` |
 | `0..18446744073709551616`, the `Nat` | `-9223372036854775808..9223372036854775808`, the `Int` |
 
-The names of these are the sizes, `u8` to `i64`, in [`std.bits`](../library/bits.md). These are the functions of the `Bits` trait above, which each of these ranges has and no other range has.
+The names of these are the sizes `u8` to `u64` and `i8` to `i64`, which are in the [prelude](prelude.md). These are the functions of the `Bits` trait above, which each of these ranges has and no other range has.
 
 ```
 use std.bits (bit_not)
@@ -90,7 +90,7 @@ This prints `8 14 6 243`, which is `0b1000`, `0b1110`, `0b0110`, and `0b11110011
 A function does the common job of picking a part out of a number.
 
 ```
-use std.bits (bit_and, u32)
+use std.bits (bit_and)
 use std.console (console, print)
 
 fn low_byte(x: u32) -> u32 { bit_and(x, 0xff) }
@@ -110,7 +110,7 @@ This prints `120`, which is `0x78`.
 A shift that drops the bits that leave the top is `wrapping_shift_left` of [`std.int`](../library/int.md), a function of the ranges that fill a size, as `wrapping_mul` is. Nothing wraps unless a function that wraps is called.
 
 ```
-use std.bits (bit_and, i8, shift_left, shift_right, u32)
+use std.bits (bit_and, shift_left, shift_right)
 use std.console (console, print)
 use std.int (wrapping_shift_left)
 
@@ -134,7 +134,7 @@ This prints `86`, `48 3`, `224 480 120`, and `-16 -4`. The `240` of `u` loses it
 A shift compiles only when `by` is proven to be below 64 for a number that is not negative, and below the number of bits in the range for `wrapping_shift_left` and for a number that may be negative, as an index is proven below a size. Nothing tests it when the program runs.
 
 ```
-use std.bits (shift_right, u32)
+use std.bits (shift_right)
 
 fn down(x: u32, by: Byte) -> u32 {
   shift_right(x, by)
@@ -144,7 +144,7 @@ fn down(x: u32, by: Byte) -> u32 {
 This is refused: `by` may be 255, which no shift allows. A condition proves it for the block it guards.
 
 ```
-use std.bits (shift_right, u32)
+use std.bits (shift_right)
 use std.console (console, print)
 
 fn down(x: u32, by: Byte) -> u32 {
