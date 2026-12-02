@@ -715,7 +715,7 @@ impl<'a> Checker<'a> {
                     let Some(qe) = defs.enum_at(*q_pos, q_name) else {
                         let shown = written_name(q_name);
                         self.errors.push(
-                            if defs.struct_at(*q_pos, q_name).is_some()
+                            if matches!(defs.type_at(*q_pos, q_name), Some(Item::Struct(_)))
                                 || defs.trait_at(*q_pos, q_name).is_some()
                                 || defs.function(*q_pos, q_name).is_some()
                             {

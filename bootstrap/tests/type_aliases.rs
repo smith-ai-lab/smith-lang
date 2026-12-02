@@ -44,6 +44,22 @@ pub const ONCE: &[Test] = &[
         "without_for_an_alias_is_refused_and_the_dead_code_warning_calls_it_an_alias",
         without_for_an_alias_is_refused_and_the_dead_code_warning_calls_it_an_alias,
     ),
+    (
+        "a_pub_alias_imported_or_qualified_matches_its_underlying_type",
+        a_pub_alias_imported_or_qualified_matches_its_underlying_type,
+    ),
+    (
+        "a_private_alias_is_refused_whether_imported_or_qualified",
+        a_private_alias_is_refused_whether_imported_or_qualified,
+    ),
+    (
+        "a_pub_alias_can_name_module_types_private_aliases_and_other_modules",
+        a_pub_alias_can_name_module_types_private_aliases_and_other_modules,
+    ),
+    (
+        "a_pub_alias_in_std_and_cyclic_pub_alias_behave_as_specified",
+        a_pub_alias_in_std_and_cyclic_pub_alias_behave_as_specified,
+    ),
 ];
 
 /// The types an alias may name, with a value of each, and the number of type
@@ -258,4 +274,320 @@ fn without_for_an_alias_is_refused_and_the_dead_code_warning_calls_it_an_alias()
         "use std.console (console, print)\n\ntype Bytes = List[Byte]\n\nfn main() <console> {\n  print(\"x\")\n}\n",
     );
     assert!(dead.iter().any(|m| m.contains("the alias `Bytes` is dead code")), "{dead:?}");
+}
+
+/// How module `b` imports and names a `pub type` from module `a`.
+#[derive(Clone, Copy, Debug)]
+enum ImportStyle {
+    /// `use a (Name)` -> `Name`
+    Listed,
+    /// `use a (Name as Local)` -> `Local`
+    Aliased,
+    /// `use a` -> `a.Name`
+    Qualified,
+    /// `use a as m` -> `m.Name`
+    ModuleAliased,
+}
+
+const IMPORT_STYLES: &[ImportStyle] = &[
+    ImportStyle::Listed,
+    ImportStyle::Aliased,
+    ImportStyle::Qualified,
+    ImportStyle::ModuleAliased,
+];
+
+/// Every generic or non-generic `pub type` alias imported via `use a (Name)`,
+/// `use a (Name as Local)`, `use a` (`a.Name`), or `use a as m` (`m.Name`)
+/// compiles to the same bytes and enforces the same type checks as writing the
+/// underlying type directly.
+fn a_pub_alias_imported_or_qualified_matches_its_underlying_type() {
+    generate::check(
+        96,
+        12,
+        |g| (g.below(TARGETS.len()), IMPORT_STYLES[g.below(IMPORT_STYLES.len())]),
+        |&(target, style)| {
+            let (ty, val) = TARGETS[target];
+            let module = format!(
+                "pub type Alias = {ty}\n\
+                 pub type Pair[T] = (T, T)\n\
+                 pub type Wrap[T] = List[T]\n"
+            );
+            let files = |name: &str| (name == "a").then(|| module.clone());
+            let project = Project { files: &files, entry: None };
+            let (use_line, alias_ty, pair_ty, wrap_ty) = match style {
+                ImportStyle::Listed => (
+                    "use a (Alias, Pair, Wrap)",
+                    "Alias",
+                    "Pair[Alias]",
+                    "Wrap[Alias]",
+                ),
+                ImportStyle::Aliased => (
+                    "use a (Alias as Local, Pair as P, Wrap as W)",
+                    "Local",
+                    "P[Local]",
+                    "W[Local]",
+                ),
+                ImportStyle::Qualified => (
+                    "use a",
+                    "a.Alias",
+                    "a.Pair[a.Alias]",
+                    "a.Wrap[a.Alias]",
+                ),
+                ImportStyle::ModuleAliased => (
+                    "use a as net",
+                    "net.Alias",
+                    "net.Pair[net.Alias]",
+                    "net.Wrap[net.Alias]",
+                ),
+            };
+            let with = format!(
+                "use std.console (console, print)\n{use_line}\n\n\
+                 fn pass(x: {alias_ty}) -> {alias_ty} {{ x }}\n\
+                 fn twice(p: {pair_ty}) -> ({ty}, {ty}) {{ p }}\n\
+                 fn hold(xs: {wrap_ty}) -> Int {{ xs.size }}\n\n\
+                 fn main() <console, alloc> {{\n  \
+                   v: {ty} = {val}\n  \
+                   w: {alias_ty} = pass(v)\n  \
+                   (x, y) = twice((w, v))\n  \
+                   n = hold([x, y])\n  \
+                   print(\"{{n}}\")\n\
+                 }}\n"
+            );
+            let plain = format!(
+                "use std.console (console, print)\n\n\
+                 fn pass(x: {ty}) -> {ty} {{ x }}\n\
+                 fn twice(p: ({ty}, {ty})) -> ({ty}, {ty}) {{ p }}\n\
+                 fn hold(xs: List[{ty}]) -> Int {{ xs.size }}\n\n\
+                 fn main() <console, alloc> {{\n  \
+                   v: {ty} = {val}\n  \
+                   w: {ty} = pass(v)\n  \
+                   (x, y) = twice((w, v))\n  \
+                   n = hold([x, y])\n  \
+                   print(\"{{n}}\")\n\
+                 }}\n"
+            );
+            let built = compile_project_timed(
+                with.as_bytes(),
+                &project,
+                any(),
+                &mut smith::timings::Timings::new(),
+            )
+            .unwrap_or_else(|e| panic!("{e:?}\n{with}"));
+            let direct = compile(plain.as_bytes(), any())
+                .unwrap_or_else(|e| panic!("{e:?}\n{plain}"));
+            assert!(built == direct, "cross-module alias changed bytes:\n{with}");
+
+            // Wrong type argument count is refused across modules too.
+            let wrong_arity_ty = match style {
+                ImportStyle::Listed => "Pair[Int, Int]",
+                ImportStyle::Aliased => "P[Int, Int]",
+                ImportStyle::Qualified => "a.Pair[Int, Int]",
+                ImportStyle::ModuleAliased => "net.Pair[Int, Int]",
+            };
+            let bad_arity = format!(
+                "use std.console (console, print)\n{use_line}\n\n\
+                 fn f(p: {wrong_arity_ty}) {{}}\n\n\
+                 fn main() <console> {{\n  f((1, 2))\n  print(\"x\")\n}}\n"
+            );
+            let err = compile_project_timed(
+                bad_arity.as_bytes(),
+                &project,
+                any(),
+                &mut smith::timings::Timings::new(),
+            )
+            .expect_err("wrong arity on imported generic alias must be refused");
+            assert!(
+                err.iter().any(|e| e.message.contains("takes 1 type argument")
+                    && e.message.contains("gives 2")),
+                "{err:?}"
+            );
+        },
+    );
+}
+
+/// A non-`pub` `type Secret = 0..10` in module `a` is refused when imported via
+/// `use a (Secret)` or referenced as `a.Secret` / `m.Secret`.
+fn a_private_alias_is_refused_whether_imported_or_qualified() {
+    let module = "type Secret = 0..10\npub type Public = 0..10\n";
+    let files = |name: &str| (name == "a").then(|| module.to_string());
+    let project = Project { files: &files, entry: None };
+    let cases = [
+        "use std.console (console, print)\nuse a (Secret)\n\nfn f(x: Secret) {}\n\nfn main() <console> {\n  print(\"x\")\n}\n",
+        "use std.console (console, print)\nuse a\n\nfn f(x: a.Secret) {}\n\nfn main() <console> {\n  print(\"x\")\n}\n",
+        "use std.console (console, print)\nuse a as m\n\nfn f(x: m.Secret) {}\n\nfn main() <console> {\n  print(\"x\")\n}\n",
+    ];
+    for source in cases {
+        let errors = compile_project_timed(
+            source.as_bytes(),
+            &project,
+            any(),
+            &mut smith::timings::Timings::new(),
+        )
+        .expect_err("a private alias must be refused");
+        assert!(
+            errors.iter().any(|e| e.message.contains("`Secret`")),
+            "expected error mentioning `Secret` for:\n{source}\ngot: {errors:?}"
+        );
+    }
+}
+
+/// A `pub type` alias can reference structs, enums, private aliases, and `pub`
+/// aliases from other modules (both listed and qualified), and range checks
+/// behave identically to writing the underlying range directly.
+fn a_pub_alias_can_name_module_types_private_aliases_and_other_modules() {
+    let mod_c = "pub type BasePort = 0..65536\n";
+    let mod_d = "pub type RawBase = 0..65536\n";
+    let mod_a = "\
+        use c (BasePort)\n\
+        use d as raw\n\n\
+        type PrivateSmall = 0..100\n\
+        pub type Small = PrivateSmall\n\
+        pub type Port = BasePort\n\
+        pub type RawPort = raw.RawBase\n\
+        pub struct Point {\n  pub x: Int\n  pub y: Int\n}\n\
+        pub type Points = List[Point]\n\
+        pub enum Color {\n  red\n  blue\n}\n\
+        pub type Hue = Color\n\
+        struct Hidden {\n  n: Int\n}\n\
+        pub type Handle = Hidden\n\
+        pub fn make_handle(n: Int) -> Handle { Hidden(n: n) }\n\
+        pub fn read_handle(h: Handle) -> Int { h.n }\n\
+        pub fn make_point(x: Int, y: Int) -> Point { Point(x: x, y: y) }\n\
+        pub fn make_color() -> Hue { Color.red }\n";
+    let files = |name: &str| match name {
+        "a" => Some(mod_a.to_string()),
+        "c" => Some(mod_c.to_string()),
+        "d" => Some(mod_d.to_string()),
+        _ => None,
+    };
+    let project = Project { files: &files, entry: None };
+    let main_src = "\
+        use a\n\
+        use std.console (console, print)\n\n\
+        fn check_port(p: a.Port, r: a.RawPort, s: a.Small) -> Int {\n  \
+          p + r + s\n\
+        }\n\n\
+        fn count_points(ps: a.Points) -> Int { ps.size }\n\n\
+        fn is_red(h: a.Hue) -> Int {\n  \
+          match h {\n    \
+            a.Hue.red { 1 }\n    \
+            a.Hue.blue { 0 }\n  \
+          }\n\
+        }\n\n\
+        fn main() <console, alloc> {\n  \
+          p: 0..65536 = 80\n  \
+          r: a.RawPort = p\n  \
+          s: a.Small = 10\n  \
+          ps: a.Points = [a.make_point(1, 2)]\n  \
+          h: a.Handle = a.make_handle(7)\n  \
+          c: a.Hue = a.Hue.red\n  \
+          total = check_port(p, r, s) + count_points(ps) + a.read_handle(h) + is_red(c)\n  \
+          print(\"{total}\")\n\
+        }\n";
+    compile_project_timed(
+        main_src.as_bytes(),
+        &project,
+        any(),
+        &mut smith::timings::Timings::new(),
+    )
+    .unwrap_or_else(|e| panic!("{e:?}\n{main_src}"));
+
+    // Out-of-range value is refused for an imported/qualified `pub type` range alias.
+    let overflow = "\
+        use a\n\
+        use std.console (console, print)\n\n\
+        fn main() <console> {\n  \
+          p: a.Port = 70000\n  \
+          print(\"x\")\n\
+        }\n";
+    let err = compile_project_timed(
+        overflow.as_bytes(),
+        &project,
+        any(),
+        &mut smith::timings::Timings::new(),
+    )
+    .expect_err("out-of-range value must be refused for qualified pub type");
+    assert!(
+        err.iter().any(|e| e.message.contains("`Port`") && e.message.contains("70000")),
+        "{err:?}"
+    );
+
+    // Calling a non-struct `pub type` alias as if it were a zero-field struct is refused.
+    let bad_call = "\
+        use a\n\
+        use std.console (console, print)\n\n\
+        fn main() <console> {\n  \
+          _ = a.Port()\n  \
+          print(\"x\")\n\
+        }\n";
+    let err = compile_project_timed(
+        bad_call.as_bytes(),
+        &project,
+        any(),
+        &mut smith::timings::Timings::new(),
+    )
+    .expect_err("calling a range type alias as a constructor must be refused");
+    assert!(
+        err.iter().any(|e| e.message.contains("`Port`")),
+        "{err:?}"
+    );
+}
+
+/// `pub type` aliases in `std` work both imported and qualified, and a cyclic
+/// `pub type` in an imported module is refused with its cycle chain.
+fn a_pub_alias_in_std_and_cyclic_pub_alias_behave_as_specified() {
+    let listed = "\
+        use std.console (console, print)\n\
+        use std.http2 (Stream)\n\n\
+        fn pass(s: Stream) -> 1..2147483648 { s }\n\n\
+        fn main() <console, alloc> {\n  \
+          s: Stream = 3\n  \
+          n = pass(s)\n  \
+          print(\"{n}\")\n\
+        }\n";
+    let qualified = "\
+        use std.console (console, print)\n\
+        use std.http2\n\n\
+        fn pass(s: http2.Stream) -> 1..2147483648 { s }\n\n\
+        fn main() <console, alloc> {\n  \
+          s: http2.Stream = 3\n  \
+          n = pass(s)\n  \
+          print(\"{n}\")\n\
+        }\n";
+    let direct = "\
+        use std.console (console, print)\n\n\
+        fn pass(s: 1..2147483648) -> 1..2147483648 { s }\n\n\
+        fn main() <console, alloc> {\n  \
+          s: 1..2147483648 = 3\n  \
+          n = pass(s)\n  \
+          print(\"{n}\")\n\
+        }\n";
+    let a = compile(listed.as_bytes(), any()).unwrap_or_else(|e| panic!("{e:?}"));
+    let b = compile(qualified.as_bytes(), any()).unwrap_or_else(|e| panic!("{e:?}"));
+    let c = compile(direct.as_bytes(), any()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(a == c, "std pub type imported changed bytes");
+    assert!(b == c, "std pub type qualified changed bytes");
+
+    // Cyclic `pub type` in an imported module is refused with the cycle chain.
+    let cyclic_mod = "pub type LoopA = LoopB\ntype LoopB = List[LoopA]\n";
+    let files = |name: &str| (name == "a").then(|| cyclic_mod.to_string());
+    let project = Project { files: &files, entry: None };
+    let use_cyclic = "\
+        use a\n\
+        use std.console (console, print)\n\n\
+        fn f(x: a.LoopA) {}\n\n\
+        fn main() <console> {\n  \
+          print(\"x\")\n\
+        }\n";
+    let err = compile_project_timed(
+        use_cyclic.as_bytes(),
+        &project,
+        any(),
+        &mut smith::timings::Timings::new(),
+    )
+    .expect_err("cyclic pub type in imported module must be refused");
+    assert!(
+        err.iter().any(|e| e.message.contains("LoopA -> LoopB -> LoopA")),
+        "{err:?}"
+    );
 }

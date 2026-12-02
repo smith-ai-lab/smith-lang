@@ -1614,7 +1614,7 @@ impl<'a> Checker<'a> {
                     } else {
                         self.errors.push(Error::new(
                             call.pos,
-                            format!("there is no function named `{name}`"),
+                            format!("there is no function named `{}`", written_name(name)),
                         ));
                     }
                 }
