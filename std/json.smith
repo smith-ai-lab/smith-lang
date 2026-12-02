@@ -1,4 +1,4 @@
-use std.bits (bit_and, bit_not, bit_or, shift_left, shift_right, u32, u64)
+use std.bits (bit_and, bit_not, bit_or, shift_left, shift_right)
 use std.deserialize (Deserialize, Problem, ReadError, Reader, fail, read)
 use std.int (saturating_add, saturating_sub, wrapping_add, wrapping_mul, wrapping_shift_left, wrapping_sub)
 use std.list (freeze, push)

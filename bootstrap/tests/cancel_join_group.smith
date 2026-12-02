@@ -1,6 +1,5 @@
 // The chain of `cancel_join.smith`, run by the group of the program: the fourth task sleeps for ten
 // minutes, and the second, which sleeps 100 milliseconds, then runs out of memory.
-use std.bits (u64)
 use std.console (console, print)
 use std.instant (ms)
 use std.int (wrapping_add)

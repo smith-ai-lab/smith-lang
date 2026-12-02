@@ -1,4 +1,3 @@
-use std.bits (u16)
 use std.console (console, print)
 
 struct ParseError {

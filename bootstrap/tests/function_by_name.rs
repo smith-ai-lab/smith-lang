@@ -60,7 +60,7 @@ impl Shape {
         let args = vec!["7"; self.parameters].join(", ");
         let mut uses = String::new();
         if self.parameters > 0 {
-            uses.push_str("use std.bits (u64)\n");
+            uses.push_str("");
         }
         if self.console {
             uses.push_str("use std.console (console, print)\n");

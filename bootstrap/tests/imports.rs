@@ -237,10 +237,6 @@ const MAIN: &str = "fn main() <console> {\n  print(\"hi\")\n}\n";
 /// A program that prints, with the `use` it needs.
 const HELLO: &str = "use std.console (console, print)\n\nfn main() <console> {\n  print(\"hi\")\n}\n";
 
-/// The names of the sizes, which `std.bits` holds and the files of `std/` do
-/// not write with `pub`.
-const SIZES: [&str; 6] = ["i16", "i32", "i8", "u16", "u32", "u64"];
-
 /// The names the compiler supplies outside the prelude, by the module the
 /// pages of `knowledge/library/` name for each.
 fn supplied() -> Vec<(&'static str, Vec<String>)> {
@@ -348,12 +344,6 @@ fn names_used(source: &str) -> Vec<(&'static str, String)> {
     for module in library() {
         let mut names: Vec<String> = (module.names.iter())
             .map(|(n, _)| n.clone())
-            .chain(
-                SIZES
-                    .iter()
-                    .filter(|_| module.name == "bits")
-                    .map(|n| n.to_string()),
-            )
             .filter(|n| written.contains(n) && !defined.contains(n))
             .collect();
         names.sort();
@@ -822,7 +812,7 @@ fn an_error_in_a_function_a_program_reaches_is_at_its_place_in_the_module() {
     generate::check(30, 10, |g| (g.below(5), g.below(6), g.below(5)), |&(lines, indent, name)| {
         let name = ["nonesuch", "missing_one", "gone", "n_a", "no_such"][name];
         let head = format!(
-            "use std.bits (i32)\n\n{}pub fn bad(n: i32) -> i32 {{\n{}",
+            "{}pub fn bad(n: i32) -> i32 {{\n{}",
             "\n".repeat(lines),
             " ".repeat(indent)
         );
@@ -893,8 +883,8 @@ fn a_name_a_module_does_not_export_costs_a_lookup_and_names_the_module_that_does
             }
         }
     }
-    let plain = "use std.bits (u8)\n\nfn main() {\n}\n";
-    let wrong = "use std.bits (u8, Zz)\n\nfn main() {\n}\n";
+    let plain = "use std.bits (bit_and)\n\nfn main() {\n}\n";
+    let wrong = "use std.bits (bit_and, Zz)\n\nfn main() {\n}\n";
     let (_, without) = allocated(|| check(plain.as_bytes()));
     let (result, with) = allocated(|| check(wrong.as_bytes()));
     assert!(result.is_err(), "Zz is not a name of std.bits");

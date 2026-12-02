@@ -429,8 +429,7 @@ fn main() <console, alloc> {
 /// A function that allocates on one path only, and gives back what it made.
 /// What `main` holds before and after the calls is read at the end.
 const ALLOCATES_ON_ONE_PATH: Written = Written {
-    source: "use std.bits (u64)
-use std.console (console, print)
+    source: "use std.console (console, print)
 use std.int (wrapping_add)
 use std.list (push)
 

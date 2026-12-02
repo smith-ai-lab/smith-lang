@@ -43,7 +43,7 @@ pub const ONCE: &[Test] = &[
 
 /// What every example starts with: the effect, which the page takes from the
 /// library.
-const HEAD: &str = "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\n\neffect time {\n  fn now() -> u64\n}\n\n";
+const HEAD: &str = "use std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\n\neffect time {\n  fn now() -> u64\n}\n\n";
 
 const FIXED: &str =
     "fn fixed_clock[T](body: fn() -> T <time>) -> T {\n  time(now: { 42 }, body: body)\n}\n\n";
@@ -149,7 +149,7 @@ fn one_function_that_asks_is_answered_by_each_handler_it_runs_under() {
 
 /// What `task-handlers.md` gives, with `test_scheduler` for the scheduler so that a
 /// seed picks the order the children run in.
-const TASKS: &str = "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\nuse std.task (join, spawn, test_scheduler)\n\neffect time {\n  fn now() -> u64\n}\n\n";
+const TASKS: &str = "use std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\nuse std.task (join, spawn, test_scheduler)\n\neffect time {\n  fn now() -> u64\n}\n\n";
 
 /// `two_readings` of `task-handlers.md`: each child asks the clock that counts,
 /// and the two ticks are one and two, whichever child runs first.

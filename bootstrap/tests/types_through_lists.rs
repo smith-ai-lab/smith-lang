@@ -155,7 +155,7 @@ fn case(g: &mut Gen) -> Case {
     let (built_b, _) = shape.write(&b);
     let same = a == b;
     let mut source = format!(
-        "use std.bits (u8)\nuse std.console (console, print)\n\n{}\n\
+        "use std.console (console, print)\n\n{}\n\
          fn main() <console, alloc> {{\n  \
          a: Node = {built_a}\n  b: Node = {built_b}\n  \
          print(\"{{a == b}}\")\n  print(\"{{a}}\")\n  print(\"{{Repr.repr(a)}}\")\n",
@@ -216,7 +216,7 @@ fn hash_programs(t: &Tree) -> (String, String) {
         format!("{name}(value: {}, kids: [{}])", t.value, kids.join(", "))
     }
     let levels = depth(t);
-    let header = "use std.bits (u8)\nuse std.console (console, print)\n\n";
+    let header = "use std.console (console, print)\n\n";
     let main = |a: String| {
         format!("fn main() <console, alloc> {{\n  a = {a}\n  print(\"{{Hash.hash(a)}}\")\n}}\n")
     };
@@ -249,7 +249,7 @@ fn a_tree_holding_itself_through_a_list_is_hashed_as_the_same_shape_of_types_tha
 /// and how long the text `repr` gives for the first is.
 fn deep(depth: usize) -> Case {
     let source = format!(
-        "use std.bits (u8)\nuse std.console (console, print)\n\n{}\n\
+        "use std.console (console, print)\n\n{}\n\
          fn chain(depth: Nat) -> Node <alloc> {{\n  \
          mut t = Node(value: 1, kids: [])\n  \
          loop i in 0..depth {{\n    t = Node(value: 2, kids: [t])\n  }}\n  t\n}}\n\n\
@@ -313,7 +313,7 @@ fn a_type_that_holds_itself_through_a_list_has_a_trait_exactly_when_every_other_
             for lacking in [None, Some(name)] {
                 let (declarations, value) = with_opaque(shape, lacking);
                 let source = format!(
-                    "use std.bits (u8)\nuse std.console (console, print)\n\n{declarations}\n\
+                    "use std.console (console, print)\n\n{declarations}\n\
                      fn main() <console, alloc> {{\n  a: Node = {value}\n  print(\"{{{ask}}}\")\n}}\n"
                 );
                 let found = lower(source.as_bytes());

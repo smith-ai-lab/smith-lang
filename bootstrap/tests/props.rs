@@ -797,8 +797,7 @@ fn a_var_a_lambda_assigns_holds_what_the_calls_give_however_the_function_calls_i
 /// the calls inside it, so the `k` of `outer` is what it was before the loop.
 fn a_var_a_function_called_in_place_has_the_value_it_had_when_a_loop_around_the_call_runs_no_round()
 {
-    let source = r#"use std.bits (u32)
-use std.console (console, print)
+    let source = r#"use std.console (console, print)
 use std.int (wrapping_add)
 
 fn inner(n: u32, body: fn(u32)) <diverge> {

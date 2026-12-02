@@ -246,7 +246,6 @@ pub struct File<'a> {
 
 /// The names the program itself uses, by the module.
 const OWN: &[(&str, &[&str])] = &[
-    ("std.bits", &["u64"]),
     ("std.console", &["console", "print"]),
     ("std.task", &["Failure", "outcome", "spawn", "tasks"]),
 ];

@@ -20,7 +20,11 @@ pub(super) fn bits_of(t: Int) -> form::Bits {
 /// The value of a whole number literal.
 pub(super) fn signed(magnitude: u128, negative: bool) -> i128 {
     let magnitude = magnitude as i128;
-    if negative { -magnitude } else { magnitude }
+    if negative {
+        magnitude.wrapping_neg()
+    } else {
+        magnitude
+    }
 }
 
 impl<'a> Lowering<'a> {
@@ -37,8 +41,7 @@ impl<'a> Lowering<'a> {
         let Ty::Int(t) = ty else {
             unreachable!("checked")
         };
-        let magnitude = magnitude as i128;
-        let value = if negative { -magnitude } else { magnitude };
+        let value = signed(magnitude, negative);
         if t.wide() {
             return (
                 ty,

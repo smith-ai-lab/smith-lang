@@ -49,8 +49,7 @@ pub const MACHINE: &[Test] = &[(
     loop_in_take_joins_spawned_tasks_on_every_target,
 )];
 
-const TASKS_PROGRAM: &str = r#"use std.bits (u64)
-use std.console (console, print)
+const TASKS_PROGRAM: &str = r#"use std.console (console, print)
 use std.int (wrapping_add)
 use std.list (push)
 use std.task (Task, join, spawn, tasks)
@@ -115,8 +114,7 @@ fn loop_in_take_visits_each_element_once_in_order_including_empty() {
                 pushes.push_str(&format!("  push(mut xs, Item(v: {v}))\n"));
             }
             let source = format!(
-                "use std.bits (u64)
-use std.console (console, print)
+                "use std.console (console, print)
 use std.int (wrapping_add)
 use std.list (push)
 
@@ -154,9 +152,7 @@ fn main() <console, alloc> {{
 /// lists, fields of lent structs, strings, and ranges, with fixes.
 fn loop_in_take_gives_away_the_list_and_refuses_slices_and_lent_values() {
     // Use after loop is refused.
-    let reused = r#"use std.bits (u64)
-
-fn f(xs: take List[u64]) -> Nat {
+    let reused = r#"fn f(xs: take List[u64]) -> Nat {
   loop x in take xs { }
   xs.size
 }
@@ -172,8 +168,7 @@ fn main() <alloc> {
     );
 
     // Slice is refused with a fix.
-    let slice = r#"use std.bits (u64)
-use std.list (freeze)
+    let slice = r#"use std.list (freeze)
 
 fn f(xs: Slice[u64]) {
   loop x in take xs { }
@@ -192,9 +187,7 @@ fn main() <alloc> {
     );
 
     // Lent list is refused with a fix.
-    let lent = r#"use std.bits (u64)
-
-fn f(xs: List[u64]) {
+    let lent = r#"fn f(xs: List[u64]) {
   loop x in take xs { }
 }
 
@@ -211,9 +204,7 @@ fn main() <alloc> {
     );
 
     // Field of lent struct is refused with a fix.
-    let lent_field = r#"use std.bits (u64)
-
-struct Box {
+    let lent_field = r#"struct Box {
   xs: List[u64]
 }
 
@@ -474,8 +465,7 @@ fn loop_in_take_break_and_return_detach_remaining_tasks_once_each() {
             _ => unreachable!(),
         };
         format!(
-            r#"use std.bits (u64)
-use std.console (console, print)
+            r#"use std.console (console, print)
 use std.int (wrapping_add, wrapping_mul)
 use std.list (push)
 use std.task (Task, join, spawn, task, test_scheduler)
@@ -552,8 +542,7 @@ fn main() <console, alloc, diverge> {{
 /// A round of `loop x in take xs` in scalar form has one comparison and one
 /// load, with no call and no bounds check.
 fn loop_in_take_round_is_one_comparison_and_one_load_with_no_call() {
-    let source = r#"use std.bits (u64)
-use std.console (console, print)
+    let source = r#"use std.console (console, print)
 use std.int (wrapping_add)
 
 fn sum_take(xs: take List[u64]) -> u64 {
@@ -649,8 +638,7 @@ fn main() <time, alloc> {
     }"#
         };
         let source = format!(
-            r#"use std.bits (u64)
-use std.console (console, print)
+            r#"use std.console (console, print)
 use std.instant (ms)
 use std.list (push)
 use std.net (close, connection, handle, net, release, Connection)

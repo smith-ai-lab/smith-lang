@@ -204,19 +204,9 @@ fn a_program_that_does_not_list_read_error_is_one_error_at_the_name_it_lacks() {
     }
 }
 
-/// The line that imports the sizes the text names, and nothing if it names
-/// none.
-fn bits_line(text: &str) -> String {
-    let mut sizes: Vec<&str> = ["i16", "i32", "i64", "i8", "u16", "u32", "u64", "u8"]
-        .into_iter()
-        .filter(|n| text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == *n))
-        .collect();
-    sizes.sort();
-    if sizes.is_empty() {
-        String::new()
-    } else {
-        format!("use std.bits ({})\n", sizes.join(", "))
-    }
+/// Sizes are in the prelude, so no `use std.bits` line is needed for them.
+fn bits_line(_text: &str) -> String {
+    String::new()
 }
 
 /// The source of a module of the library from its start up to the item that
@@ -248,8 +238,7 @@ fn a_program_that_defines_the_names_of_the_library_beside_the_library_listed_as_
         let lists = !deserialize.is_empty();
         let error = if lists { "LibError" } else { "ReadError" };
         let source = format!(
-            "use std.bits (u64)
-use std.console (console, print)
+            "use std.console (console, print)
 {deserialize}use std.json (from_json, to_json)
 {serialize}use std.utf8 (utf8)
 

@@ -225,8 +225,7 @@ fn errors_of(source: &str) -> Vec<String> {
 }
 
 fn a_main_that_returns_a_type_with_no_exit_is_refused_and_the_error_names_the_type_and_the_trait() {
-    let types = "use std.bits (i32)
-use std.console (console)
+    let types = "use std.console (console)
 
 struct Plain {
   n: i32
@@ -256,8 +255,7 @@ enum Mood {
 }
 
 fn try_works_in_a_main_that_returns_a_result() {
-    let source = "use std.bits (i32)
-use std.console (console, print)
+    let source = "use std.console (console, print)
 
 fn half(x: i32) -> Result[i32, str] {
   if x > 0 { .ok(x) } else { .err(\"not above zero\") }

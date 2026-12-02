@@ -1,4 +1,4 @@
-use std.bits (shift_left, u32)
+use std.bits (shift_left)
 use std.console (console, print)
 
 fn up(x: u32, by: Byte) -> u32 {

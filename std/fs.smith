@@ -1,4 +1,4 @@
-use std.bits (bit_and, bit_or, i64, shift_left, shift_right, u64)
+use std.bits (bit_and, bit_or, shift_left, shift_right)
 use std.int (narrow)
 use std.list (append, copy, push)
 use std.task (Descriptor, Handle, task)

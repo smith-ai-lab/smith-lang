@@ -19,7 +19,6 @@ fn encode(code: u32) -> Option[str] <alloc>
 `decode` gives the number of the character that begins at `at`, and how many bytes it takes.
 
 ```
-use std.bits (u32)
 use std.utf8 (decode)
 
 fn demo() -> (Option[(u32, Nat)], Option[(u32, Nat)], Option[(u32, Nat)]) {

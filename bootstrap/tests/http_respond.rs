@@ -76,7 +76,7 @@ fn a_value_with_serialize_is_answered_as_json_with_status_200() {
     };
     generate::check(8501, 3, users, |all| {
         let mut source = format!(
-            "use std.bits (u64)\nuse std.console (console, print)\nuse std.http (Respond, Response, status_of)\n{SHOWN}\nstruct User {{\n  id: u64\n  name: str\n}}\n\n{SHOW}fn main() <console, alloc> {{\n"
+            "use std.console (console, print)\nuse std.http (Respond, Response, status_of)\n{SHOWN}\nstruct User {{\n  id: u64\n  name: str\n}}\n\n{SHOW}fn main() <console, alloc> {{\n"
         );
         let mut expected = String::new();
         for (id, name) in all {
@@ -95,7 +95,7 @@ fn a_value_with_serialize_is_answered_as_json_with_status_200() {
 
 fn a_result_is_answered_as_its_value_or_as_its_error_with_the_status_of_the_error() {
     let source = format!(
-        "use std.bits (u64)\nuse std.console (console, print)\nuse std.http (BadRequest, NotFound, Respond, Response, Unauthorized, status_of)\n{SHOWN}\nstruct User {{\n  id: u64\n}}\n\n{SHOW}\
+        "use std.console (console, print)\nuse std.http (BadRequest, NotFound, Respond, Response, Unauthorized, status_of)\n{SHOWN}\nstruct User {{\n  id: u64\n}}\n\n{SHOW}\
 fn main() <console, alloc> {{\n  \
 ok: Result[User, NotFound] = Result.ok(User(id: 7))\n  show(Respond[Result[User, NotFound]].respond(ok))\n  \
 a: Result[User, NotFound] = Result.err(NotFound(message: \"no\"))\n  show(Respond[Result[User, NotFound]].respond(a))\n  \
@@ -126,7 +126,7 @@ t: Result[Picture, Taken] = Result.err(Taken(name: \"ana\"))\n  show(send(t))\n}
     );
 }
 
-const EACH: &str = "use std.bits (u64)\nuse std.console (console, print)\nuse std.html (render, text)\nuse std.http (NotFound, Redirect, Respond, Response, Text, status_of)\nuse std.list (freeze)\nuse std.message (HeaderName, HeaderValue, content, content_type)\nuse std.utf8 (utf8)\n\nstruct User {\n  id: u64\n}\n\n";
+const EACH: &str = "use std.console (console, print)\nuse std.html (render, text)\nuse std.http (NotFound, Redirect, Respond, Response, Text, status_of)\nuse std.list (freeze)\nuse std.message (HeaderName, HeaderValue, content, content_type)\nuse std.utf8 (utf8)\n\nstruct User {\n  id: u64\n}\n\n";
 
 fn every_executable_answers_each_kind_of_value_as_the_evaluator_does() {
     let source = format!(

@@ -34,8 +34,7 @@ pub const MACHINE: &[Test] = &[(
 /// for. With one read, `b` is `a`, and no task is lost.
 fn a_time_is_come_exactly_when_none_of_it_is_left_and_a_time_between_two_reads_of_the_clock_is_lost_by_two_reads_and_by_no_one()
 {
-    let source = "use std.bits (u64)
-use std.console (console, print)
+    let source = "use std.console (console, print)
 use std.instant (instant, ms)
 use std.int (wrapping_add)
 use std.task (time_left)

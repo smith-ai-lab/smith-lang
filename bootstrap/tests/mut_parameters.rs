@@ -69,8 +69,7 @@ fn output_of(source: &str) -> String {
     String::from_utf8(scalar::run(&program).stdout).expect("text")
 }
 
-const CURSOR: &str = "use std.bits (u8)
-use std.console (console, print)
+const CURSOR: &str = "use std.console (console, print)
 
 struct Cursor {
   at: u8
@@ -526,9 +525,7 @@ fn main() <console, alloc> {{
 }
 
 fn a_function_does_not_store_return_or_give_a_lambda_a_parameter_marked_mut() {
-    let types = "use std.bits (u8)
-
-struct Log {
+    let types = "struct Log {
   items: List[u8]
   count: u8
 }
@@ -721,9 +718,7 @@ fn main() <alloc> {{
 fn what_was_known_of_a_value_before_a_call_changes_it_is_not_known_after() {
     let program = |changed: &str| {
         format!(
-            "use std.bits (u8)
-
-fn zero(n: u8) requires n == 0 {{
+            "fn zero(n: u8) requires n == 0 {{
 }}
 
 fn same(n: mut u8) {{

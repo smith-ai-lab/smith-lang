@@ -86,7 +86,7 @@ fn push(smith: &Path, work: &Path) {
     for n in SIZES {
         let program = |reps: usize, body: &str| {
             format!(
-                "use std.bits (u64)\nuse std.console (console, print)\nuse std.list (push)\n\nfn main() <console, alloc> {{\n  mut last: Nat = 0\n  loop k in 0..{reps} {{\n    mut xs: List[u64] = []\n    loop i in 0..{n} {{ {body} }}\n    last = xs.size\n  }}\n  print(\"{{last}}\")\n}}\n"
+                "use std.console (console, print)\nuse std.list (push)\n\nfn main() <console, alloc> {{\n  mut last: Nat = 0\n  loop k in 0..{reps} {{\n    mut xs: List[u64] = []\n    loop i in 0..{n} {{ {body} }}\n    last = xs.size\n  }}\n  print(\"{{last}}\")\n}}\n"
             )
         };
         let (time, reps) = smith_time(smith, work, "push", &n.to_string(), |reps| {

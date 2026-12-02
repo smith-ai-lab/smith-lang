@@ -1,4 +1,4 @@
-use std.bits (bit_and, shift_right, u64)
+use std.bits (bit_and, shift_right)
 use std.instant (Duration, Instant, instant, milliseconds as span_ms)
 use std.int (clamp, wrapping_add, wrapping_mul)
 use std.list (push)

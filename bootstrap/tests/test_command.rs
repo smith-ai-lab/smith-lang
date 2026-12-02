@@ -60,7 +60,7 @@ fn stdout(output: &std::process::Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-const ADD: &str = "use std.bits (u32, u64)\n\npub fn add(a: u32, b: u32) -> u64 { a + b }\n";
+const ADD: &str = "\npub fn add(a: u32, b: u32) -> u64 { a + b }\n";
 
 const ADD_TEST: &str = "use add (add)\nuse std.test (Failed, expect)\n\nfn test_one_and_one() -> Result[(), Failed] {\n  expect { add(1, 1) == 2 }\n}\n\nfn test_wrong() -> Result[(), Failed] {\n  try expect { add(1, 1) == 2 }\n  expect { add(2, 2) == 5 }\n}\n";
 
@@ -165,7 +165,7 @@ fn test_file(cases: &[Case], module: &str) -> String {
 }
 
 fn a_project(g: &mut Gen) -> Project {
-    let module = "use std.bits (u32, u64)\n\npub fn double(n: u32) -> u64 { n + n }\n";
+    let module = "\npub fn double(n: u32) -> u64 { n + n }\n";
     let mut files = vec![("calc/double.smith".to_string(), module.to_string())];
     let mut tests = Vec::new();
     let mut k = 0;
@@ -282,7 +282,7 @@ fn a_test_that_takes_a_parameter_or_gives_another_type_is_refused_with_one_error
 /// that is one longer, so that what its failure says, with both lists, is
 /// long.
 fn building(count: usize) -> String {
-    let mut text = "use std.bits (u64)\nuse std.list (push)\nuse std.test (Failed, expect)\n".to_string();
+    let mut text = "use std.list (push)\nuse std.test (Failed, expect)\n".to_string();
     for k in 0..count {
         let longer = 200 + k % 2;
         text.push_str(&format!(
@@ -454,7 +454,7 @@ fn a_run_of_one_file_builds_only_what_it_reaches_and_a_mistake_elsewhere_is_not_
         let dir = project(
             "reaches",
             &[
-                ("lib/broken.smith".to_string(), format!("use std.bits (u64)\n\n{mistake}")),
+                ("lib/broken.smith".to_string(), format!("\n{mistake}")),
                 ("good_test.smith".to_string(), good.to_string()),
                 ("bad_test.smith".to_string(), bad.to_string()),
             ],

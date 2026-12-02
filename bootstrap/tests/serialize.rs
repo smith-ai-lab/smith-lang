@@ -669,7 +669,7 @@ fn serialize_and_writer_are_imported_with_use_and_are_not_in_the_prelude() {
         "{found:?}"
     );
     let body = "struct Count {\n  n: u64\n}\n\nfn show[W: Writer](w: mut W) <alloc> { }\n\nfn main() <alloc> {\n  mut c = Count(n: 0)\n  show(mut c)\n}\n";
-    let bound = format!("use std.bits (u64)\n\n{body}");
+    let bound = format!("\n{body}");
     let bound = bound.as_str();
     let found = errors(bound);
     assert!(
@@ -677,7 +677,7 @@ fn serialize_and_writer_are_imported_with_use_and_are_not_in_the_prelude() {
         "{found:?}"
     );
     // With `use`, the same program asks for a writer, and is given one.
-    let imported = format!("use std.bits (u64)\nuse std.serialize (Serialize, Writer, write)\n\n{body}");
+    let imported = format!("use std.serialize (Serialize, Writer, write)\n\n{body}");
     let found = errors(&imported);
     assert!(
         found.iter().any(|e| e.message.contains("`Writer`") && e.message.contains("`Count`")),

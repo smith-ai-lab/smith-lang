@@ -19,8 +19,6 @@ built:
 Two traits say what may happen to a value. `Copy` means it may be duplicated, and `Discard` means it may be dropped unused.
 
 ```
-use std.bits (u64)
-
 struct Point {
   x: u64
   y: u64

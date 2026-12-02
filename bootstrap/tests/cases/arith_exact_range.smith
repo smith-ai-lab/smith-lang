@@ -1,4 +1,3 @@
-use std.bits (i32)
 use std.console (console, print)
 
 fn sum(a: 0..256, b: 0..256) -> 0..511 { a + b }

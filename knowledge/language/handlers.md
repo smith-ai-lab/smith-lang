@@ -21,8 +21,6 @@ built:
 A handler is a function that runs a lambda with an effect handled, and it is installed with [`with`](with.md). It is declared by putting the effect on its lambda parameter, and it handles the effect by calling the effect's name, as [Declaring an effect](effect-declarations.md) describes.
 
 ```
-use std.bits (u64)
-
 fn fixed_clock[T](body: fn() -> T <time>) -> T {
   time(now: { 42 }, body: body)
 }
@@ -58,7 +56,6 @@ A handler keeps state when what answers an effect changes as it is asked, as a c
 A handler is an ordinary function. This one is a clock for tests, which reads one tick later every time it is asked.
 
 ```
-use std.bits (u64)
 use std.int (clamp)
 
 fn fake_clock[T](body: fn() -> T <time>) -> T {
@@ -88,7 +85,6 @@ fn two_readings() -> (u64, u64) {
 The lambda of an operation runs under the handlers outside its own. A handler whose operation reads the clock gets the clock that was in force around its `with`.
 
 ```
-use std.bits (u64)
 use std.int (clamp)
 
 fn doubled_clock[T](body: fn() -> T <time>) -> T <time> {
@@ -132,8 +128,6 @@ fn main() <console> {
 The lambda for an operation takes what the operation takes, as a function takes what its parameters mark `take`: it uses the value or gives it away, exactly once, and a value without [`Discard`](resources.md) that it drops is refused at the parameter. A parameter the operation does not mark `take` is lent. This holds for every effect but `task`, whose handlers are the library's: the `start` lambdas of `tasks`, `group`, and `test_scheduler_with_io` in `std/task.smith` lend a `Frame` that they do not end.
 
 ```
-use std.bits (u64)
-
 struct Token {
   n: u64
 }
@@ -156,8 +150,6 @@ This is refused at `t`: "`t` is dropped here, as nothing takes it, and a `Token`
 The handler in force at every call is known when the program is built, because `with` is part of the source and a lambda cannot escape. The compiler builds a copy of a function for each handler it runs under, as it does for each type a generic function is used with. A handler is the function that handles the effect and not each `with` that installs it, and what the handler holds, as `tick` below, is given to the copy as a call gives arguments. `report` below is built once, for `fixed`, and runs under `fixed(1)` and under `fixed(2)`.
 
 ```
-use std.bits (u64)
-
 fn fixed[T](tick: u64, body: fn() -> T <time>) -> T {
   time(now: { tick }, body: body)
 }

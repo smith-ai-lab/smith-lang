@@ -41,7 +41,7 @@ fn each_maker_of_a_payload_gives_its_content_type_and_the_length_of_its_bytes() 
     let words = |g: &mut Gen| (0..2).map(|_| *g.pick(WORDS)).collect::<Vec<&str>>().concat();
     generate::check(9401, 6, words, |word| {
         let source = format!(
-            "{USES}use std.bits (u64)\nuse std.html (render, text as inside)\nuse std.message (Payload, bytes, content, content_type, form, header_value, html, json, size, text)\n\nstruct User {{\n  id: u64\n  name: str\n}}\n\n{SHOW}fn main() <console, alloc> {{\n  \
+            "{USES}use std.html (render, text as inside)\nuse std.message (Payload, bytes, content, content_type, form, header_value, html, json, size, text)\n\nstruct User {{\n  id: u64\n  name: str\n}}\n\n{SHOW}fn main() <console, alloc> {{\n  \
 show(json(User(id: 7, name: \"{word}\")))\n  \
 show(text(\"{word}\"))\n  \
 show(html(render() {{ inside(\"{word}\") }}))\n  \

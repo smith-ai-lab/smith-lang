@@ -1,4 +1,4 @@
-use std.bits (bit_or, u64)
+use std.bits (bit_or)
 use std.console (console, print)
 use std.int (wrapping_shift_left)
 

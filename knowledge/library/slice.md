@@ -20,7 +20,6 @@ A `Slice[T]` is a run of elements that cannot change. A [`List`](list.md) is wha
 The `size` of a `Slice` is below 2 to the 48, as that of a [`List`](list.md) is, so a `loop` over one has fewer than 2 to the 48 passes.
 
 ```
-use std.bits (u64)
 use std.int (wrapping_mul)
 use std.list (freeze, push)
 
@@ -58,8 +57,6 @@ That is the whole rule, and it is why nothing has to follow which name can see w
 `s[a..b]` is the elements from `a` up to `b` as a `Slice`, which shares the memory of `s`. It is kept, stored, and returned like any value.
 
 ```
-use std.bits (u64)
-
 struct Halves {
   left: Slice[u64]
   right: Slice[u64]

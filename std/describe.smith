@@ -1,5 +1,3 @@
-use std.bits (u64)
-
 pub trait Describer[D] {
   fn boolean(d: mut D) <alloc>
   fn signed(d: mut D, least: Int, greatest: Int) <alloc>

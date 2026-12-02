@@ -74,8 +74,7 @@ fn request(id: u64) -> String {
 /// program runs, so that one executable is every case of the kind.
 fn program(tested: bool) -> String {
     format!(
-        "use std.bits (u64)
-use std.console (console, print)
+        "use std.console (console, print)
 use std.deserialize (ReadError)
 use std.fromtext (ReadText, from_text)
 use std.http (get, http, listen, routes)

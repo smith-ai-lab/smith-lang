@@ -67,7 +67,7 @@ fn source(all: &[Kind]) -> String {
         .map(|(i, k)| format!("p{i}: {}", written(*k)))
         .collect();
     format!(
-        "use std.bits (u8, u64)\nuse std.deserialize (Deserialize)\nuse std.http (Request, Response, get, http, routes)\n\n\
+        "use std.deserialize (Deserialize)\nuse std.http (Request, Response, get, http, routes)\n\n\
 struct Note {{\n  text: str\n}}\n\nstruct Nope {{\n  n: u8\n}}\n\nwithout Deserialize for Nope\n\n\
 fn f({}) -> u64 {{ 1 }}\n\n\
 fn app() <http, alloc> {{\n  with routes()\n  get(\"/f\", f)\n}}\n\n\
@@ -117,7 +117,7 @@ fn a_function_whose_parameters_are_not_all_read_from_a_text_but_one_is_refused_n
 }
 
 fn a_parameter_of_a_type_with_its_own_from_text_is_refused_as_not_read_by_a_route_yet() {
-    let source = "use std.bits (u64)\nuse std.fromtext (FromText)\nuse std.http (Request, Response, get, http, routes)\n\n\
+    let source = "use std.fromtext (FromText)\nuse std.http (Request, Response, get, http, routes)\n\n\
 struct Day {\n  n: u64\n}\n\nimpl FromText[Day] {\n  fn parse(text: str) -> Option[Day] { Option.some(Day(n: 1)) }\n  fn expects() -> str { \"a day\" }\n}\n\n\
 fn f(day: Day) -> u64 { day.n }\n\n\
 fn app() <http, alloc> {\n  with routes()\n  get(\"/f\", f)\n}\n\n\

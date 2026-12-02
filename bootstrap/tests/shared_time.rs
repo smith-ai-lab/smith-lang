@@ -42,7 +42,7 @@ fn together() -> bool {
 /// Work of a known number of steps: lowering a program and running it in the
 /// evaluator, as making a shared program does.
 fn work() -> usize {
-    let source = "use std.bits (u64)\nuse std.list (push)\n\nfn main() <alloc> {\n  mut xs: List[u64] = []\n  loop i in 0..100000 { push(mut xs, i) }\n}\n";
+    let source = "use std.list (push)\n\nfn main() <alloc> {\n  mut xs: List[u64] = []\n  loop i in 0..100000 { push(mut xs, i) }\n}\n";
     let program = smith::lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
     smith::scalar::run(&program).stdout.len()
 }

@@ -1,4 +1,4 @@
-use std.bits (bit_and, bit_not, bit_or, bit_xor, shift_left, shift_right, u32)
+use std.bits (bit_and, bit_not, bit_or, bit_xor, shift_left, shift_right)
 use std.int (wrapping_add, wrapping_shift_left)
 
 fn rotate_right(x: u32, by: Byte) -> u32

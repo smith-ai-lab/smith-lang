@@ -66,8 +66,6 @@ fn entry[m: Nat, k: Nat](a: [m, k]f32, r: 0..m, c: 0..k) -> f32 { a[r, c] }
 Inside `loop i in 0..xs.size`, `i` is below `xs.size`.
 
 ```
-use std.bits (u32)
-
 fn largest(xs: List[u32]) -> u32 {
   mut best: u32 = 0
   loop i in 0..xs.size {

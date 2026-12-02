@@ -89,7 +89,7 @@ fn text_of(source: Source, built: &str, literal: &str) -> String {
 
 /// The program, and what it prints.
 fn program(c: &Case) -> (String, String) {
-    let mut s = String::from("use std.bits (u64)\nuse std.console (console, print)\nuse std.list (push)\n\n");
+    let mut s = String::from("use std.console (console, print)\nuse std.list (push)\n\n");
     let list = matches!(c.shape, Shape::List);
     let held = match c.shape {
         Shape::Struct => "struct Held {\n  n: u64\n  tag: str\n  body: str\n}\n\n",

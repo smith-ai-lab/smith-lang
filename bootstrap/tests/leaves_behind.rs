@@ -359,7 +359,7 @@ fn called_by(program: &Program, from: usize) -> Vec<usize> {
 /// request is its result takes the stack for results and no other, and gives
 /// it back, as a function that has a temporary takes both.
 fn a_function_takes_the_stacks_it_uses_and_no_others() {
-    let source = "use std.bits (u64)\nuse std.int (wrapping_add)\n\nfn plain(n: u64) -> u64 { wrapping_add(n, 1) }\n\nfn result() -> List[u64] <alloc> { [1, 2, 3] }\n\nfn temporary() -> Nat <alloc> {\n  xs: List[u64] = [1, 2, 3]\n  xs.size\n}\n\nfn main() <alloc> {\n  a = plain(1)\n  b = result()\n  c = temporary()\n}\n";
+    let source = "use std.int (wrapping_add)\n\nfn plain(n: u64) -> u64 { wrapping_add(n, 1) }\n\nfn result() -> List[u64] <alloc> { [1, 2, 3] }\n\nfn temporary() -> Nat <alloc> {\n  xs: List[u64] = [1, 2, 3]\n  xs.size\n}\n\nfn main() <alloc> {\n  a = plain(1)\n  b = result()\n  c = temporary()\n}\n";
     let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
     // What the program starts with calls `main`.
     let main = called_by(&program, program.main)[0];

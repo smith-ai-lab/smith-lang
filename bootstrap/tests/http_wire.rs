@@ -84,8 +84,7 @@ fn program(name: &str, routes: &[Route]) -> String {
         reads += &format!("        if handle(c) == {} {{\n          .ok(.bytes(Chunk(bytes: {})))\n        }} else ", i + 2, request(r.path));
     }
     format!(
-        "use std.bits (u64)
-use std.console (console, print)
+        "use std.console (console, print)
 use std.html (Html, p, render, text)
 use std.http (NotFound, Redirect, Text, get, http, listen, routes)
 use std.int (wrapping_add)

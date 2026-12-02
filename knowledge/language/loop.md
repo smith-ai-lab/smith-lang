@@ -185,7 +185,6 @@ This is refused: "`break` is inside a lambda, which cannot end a `loop` outside 
 The two ends of a range are worked out when the loop starts. Assigning a `mut` that an end was read from changes nothing about how many rounds there are.
 
 ```
-use std.bits (u64)
 use std.console (console, print)
 use std.int (wrapping_add)
 
@@ -218,8 +217,6 @@ fn next(n: Byte) -> Byte {
 This is what makes `xs[i]` compile in `loop i in 0..xs.size`, as [Indexing](indexing.md#from-a-loop) shows. The ends are worked out once, so `arith` ties them to nothing that a `mut` the loop assigns holds in a later round, or after an assignment in this one. So the `ys[i]` below is refused, since `ys` is assigned before it.
 
 ```
-use std.bits (u32)
-
 fn last_of(xs: List[u32]) -> u32 {
   mut ys = xs
   mut t: u32 = 0
@@ -238,8 +235,6 @@ This is refused: "cannot prove that `i < ys.size`, which indexing `ys` needs", w
 A `loop` runs over an array as well as over a range. It runs once for each element in order, and the name is the element.
 
 ```
-use std.bits (u32)
-
 fn largest(a: [3]u32) -> u32 {
   mut best: u32 = 0
   loop v in a { if v > best { best = v } }
@@ -250,7 +245,6 @@ fn largest(a: [3]u32) -> u32 {
 `largest([4, 9, 6])` is `9`. `break` ends a loop over an array as it ends one over a range.
 
 ```
-use std.bits (u64)
 use std.int (wrapping_add)
 
 fn before_zero(a: [4]Byte) -> u64 {

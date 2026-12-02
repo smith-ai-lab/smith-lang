@@ -40,7 +40,7 @@ fn printed(source: &str) -> String {
 
 /// A function of a path part `id`, of the query parts `limit` and `size`, and
 /// of the body `note`, which is run on a request given as its parts.
-const PROGRAM: &str = "use std.bits (u64, u8)\nuse std.console (console, print)\nuse std.describe (Describe)\nuse std.deserialize (Problem, ReadError)\nuse std.http (FromRequest, Part, no_params, params_of, reading)\n\n\
+const PROGRAM: &str = "use std.console (console, print)\nuse std.describe (Describe)\nuse std.deserialize (Problem, ReadError)\nuse std.http (FromRequest, Part, no_params, params_of, reading)\n\n\
 struct Note {\n  text: str\n}\n\n\
 struct Args {\n  id: u64\n  limit: Option[u8]\n  size: u8 = 20\n  note: Option[Note]\n}\n\n\
 fn kind(p: Problem) -> str {\n  match p {\n    .missing(m) { \"missing\" }\n    .malformed { \"malformed\" }\n    .shape(s) { \"shape\" }\n    .range(n) { \"range\" }\n    .case(c) { \"case\" }\n    .unknown(u) { \"unknown\" }\n    .twice(t) { \"twice\" }\n    .proof(w) { \"proof\" }\n  }\n}\n\n\
@@ -170,7 +170,7 @@ fn the_parameters_of_a_function_are_read_from_the_path_the_query_and_the_body_as
 }
 
 fn the_names_of_the_parameters_are_told_in_order_with_the_ones_of_the_body_marked() {
-    let source = "use std.bits (u64)\nuse std.console (console, print)\nuse std.describe (Describe)\nuse std.http (no_params, params_of)\n\n\
+    let source = "use std.console (console, print)\nuse std.describe (Describe)\nuse std.http (no_params, params_of)\n\n\
 struct Note {\n  text: str\n}\n\n\
 struct Args {\n  id: u64\n  words: Option[str]\n  flag: bool\n  note: Note\n  tags: List[str]\n}\n\n\
 fn main() <console, alloc> {\n  mut p = no_params()\n  Describe[Args].describe(mut p)\n  loop each in params_of(take p) {\n    print(\"{each.name} {each.body}\")\n  }\n}\n";

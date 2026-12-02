@@ -28,8 +28,7 @@ fn call(id: u32, name: &str, arguments: &str) -> String {
 
 /// The server of the page, and a handler of `console` whose lines are given to
 /// it, which keeps what is printed.
-const SERVER: &str = "use std.bits (u64)
-use std.console (console, print)
+const SERVER: &str = "use std.console (console, print)
 use std.int (wrapping_add)
 use std.list (push)
 use std.mcp (mcp, messages, stdio, tool)

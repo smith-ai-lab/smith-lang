@@ -122,7 +122,6 @@ This gives "there is no name `inner` defined before this in `main`".
 A name stops where its block ends, so the same name may be defined again after it. Two loops that stand one after the other may both count with `i`, and the arms of a [`match`](match.md) may each bind `v`.
 
 ```
-use std.bits (u64)
 use std.int (wrapping_add)
 
 fn both(xs: List[u64], ys: List[u64]) -> u64 {

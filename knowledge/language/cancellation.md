@@ -62,7 +62,6 @@ If the page comes first, the sleeping child is cancelled when the block ends, an
 A cancelled task that is waiting, as for a read, ends at once. One that is running ends the next time it would suspend, so code that never suspends is never interrupted.
 
 ```
-use std.bits (u64)
 use std.int (wrapping_add)
 
 fn busy(n: u64) -> u64 {

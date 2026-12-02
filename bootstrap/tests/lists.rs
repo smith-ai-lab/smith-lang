@@ -141,8 +141,7 @@ fn prints(source: &str, lines: Vec<String>) {
 }
 
 /// The `use` lines a program opens with, and the blank line after them: each
-/// module of `imports` with the names it is imported for, and `std.bits` with
-/// each size that `text`, the rest of the program, writes. One line to a
+/// module of `imports` with the names it is imported for. One line to a
 /// module, the modules sorted by path and the names by byte, and no line for a
 /// module with no name.
 pub fn header(imports: &[(&str, &[&str])], text: &str) -> String {
@@ -152,9 +151,6 @@ pub fn header(imports: &[(&str, &[&str])], text: &str) -> String {
         line.extend(names.iter().map(|n| n.to_string()));
     }
     for word in text.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
-        if ["i8", "i16", "i32", "u16", "u32", "u64"].contains(&word) {
-            modules.entry("std.bits".to_string()).or_default().push(word.to_string());
-        }
         if word == "freeze" {
             modules.entry("std.list".to_string()).or_default().push(word.to_string());
         }
@@ -346,7 +342,7 @@ fn a_var_list_and_a_var_field_are_known_to_arith_until_they_are_assigned() {
         )
     };
     let field = |body: &str| {
-        let uses = header(&[("std.bits", &["u64"]), ("std.console", &["console", "print"])], "");
+        let uses = header(&[("std.console", &["console", "print"])], "");
         format!(
             "{uses}struct Cursor {{\n  at: u64\n}}\n\nfn main() <console, alloc> {{\n  mut c = Cursor(at: 1)\n  n: u64 = 5\n  if c.at < n {{\n{body}\n  }}\n}}\n"
         )
@@ -1231,7 +1227,7 @@ fn pushes_by(setup: &str, loop_body: &str, n: usize) -> usize {
     ))
 }
 
-const ACC: &str = "use std.bits (u64)\nuse std.list (push)\n\nstruct Acc {\n  items: List[u64]\n  n: u64\n}\n\nfn add(a: take Acc, x: u64) -> Acc <alloc> {\n  mut next = a\n  push(mut next.items, x)\n  next\n}\n\nfn more(items: take List[u64], x: u64) -> List[u64] <alloc> {\n  mut grown = items\n  push(mut grown, x)\n  grown\n}\n\n";
+const ACC: &str = "use std.list (push)\n\nstruct Acc {\n  items: List[u64]\n  n: u64\n}\n\nfn add(a: take Acc, x: u64) -> Acc <alloc> {\n  mut next = a\n  push(mut next.items, x)\n  next\n}\n\nfn more(items: take List[u64], x: u64) -> List[u64] <alloc> {\n  mut grown = items\n  push(mut grown, x)\n  grown\n}\n\n";
 
 /// A list grown in the way `form` says asks for memory as many times as one
 /// grown in a plain `mut` may, as many as the logarithm of the pushes, however
@@ -1263,7 +1259,7 @@ fn a_list_that_a_function_pushes_to_and_returns_grows_as_a_plain_var_does() {
 /// that a list of `n` of them has room for between `n` and `2n` elements of
 /// the size the types give.
 fn an_element_takes_its_scalars_at_their_sizes_and_a_whole_number_of_its_largest() {
-    let mixed = "use std.bits (u32)\nuse std.list (push)\n\nstruct M {\n  a: Byte\n  b: u32\n  c: Byte\n}\n\nfn main() <alloc> {\n  mut xs: List[M] = []\n  loop i in 0..3 { push(mut xs, M(a: 1, b: 2, c: 3)) }\n}\n";
+    let mixed = "use std.list (push)\n\nstruct M {\n  a: Byte\n  b: u32\n  c: Byte\n}\n\nfn main() <alloc> {\n  mut xs: List[M] = []\n  loop i in 0..3 { push(mut xs, M(a: 1, b: 2, c: 3)) }\n}\n";
     let program = lower(mixed.as_bytes()).expect("compiles");
     let (_, asked) = scalar::run_taking(&program, usize::MAX);
     let asked = growth::rooms(&asked);
@@ -1348,7 +1344,7 @@ fn reading_a_field_of_an_element_reads_only_the_scalars_of_that_field() {
 /// The program of the issue: a loop over a list sums it, and needs neither
 /// `diverge` nor anything but the effects of its body.
 fn a_loop_over_a_list_sums_it() {
-    let source = "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add)\n\nfn main() <console, alloc> {\n  xs: List[u64] = [1, 2, 3]\n  mut sum: u64 = 0\n  loop v in xs { sum = wrapping_add(sum, v) }\n  print(\"{sum}\")\n}\n";
+    let source = "use std.console (console, print)\nuse std.int (wrapping_add)\n\nfn main() <console, alloc> {\n  xs: List[u64] = [1, 2, 3]\n  mut sum: u64 = 0\n  loop v in xs { sum = wrapping_add(sum, v) }\n  print(\"{sum}\")\n}\n";
     prints(source, vec!["6".into()]);
 }
 
@@ -1405,7 +1401,6 @@ fn a_loop_over_a_list_of_any_type_gives_each_element_of_the_list_it_began_with_u
         let push: &[&str] = if l.before.is_empty() && l.push.is_none() { &[] } else { &["push"] };
         let uses = header(
             &[
-                ("std.bits", &["u64"]),
                 ("std.console", &["console", "print"]),
                 ("std.int", &["wrapping_add"]),
                 ("std.list", push),

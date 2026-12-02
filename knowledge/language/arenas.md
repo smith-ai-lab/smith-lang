@@ -30,7 +30,6 @@ This prints `hello world`. `greet` builds a text whose length depends on `name`,
 A function that builds a text with an expression in it, or grows a `List`, carries `alloc`.
 
 ```
-use std.bits (u64)
 use std.console (console, print)
 use std.int (wrapping_mul)
 use std.list (push)
@@ -53,7 +52,6 @@ This prints `5`. Leaving `alloc` out of `squares` is refused: "`push` needs the 
 A function's temporaries are released when it returns, and its result is built directly in its caller's memory, so nothing is copied on return.
 
 ```
-use std.bits (u64)
 use std.int (wrapping_add)
 
 fn sum_of_squares(n: u64) -> u64 <alloc> {

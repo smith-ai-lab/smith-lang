@@ -45,7 +45,7 @@ fn printed(source: &str) -> String {
     String::from_utf8(scalar::run(&program).stdout).unwrap()
 }
 
-const HEAD: &str = "use std.bits (i8, i16, i32, i64, u8, u16, u32, u64)\nuse std.console (console, print)\nuse std.random (Key, Random, bits, random, seeded, split)\n\n";
+const HEAD: &str = "use std.console (console, print)\nuse std.random (Key, Random, bits, random, seeded, split)\n\n";
 
 /// A type that has `Random`, as it is written, with the least and the
 /// greatest value a whole number of it may be.
@@ -309,7 +309,7 @@ fn project(label: &str, text: &str) -> PathBuf {
 /// of an enum, and 0.0, in a struct and a tuple of them.
 fn choices_of_zero_give_the_simplest_value_of_every_type() {
     let text = format!(
-        "use std.bits (i32, u8)\nuse std.console (console, print)\nuse std.random (Key, random)\nuse std.test (Failed, expect)\n\n{PARTS}fn never() -> bool {{ false }}\n\nfn test_simplest(key: take Key) -> Result[(), Failed] <console, alloc> {{\n  v: (i32, u8, str, bool, f64, f32, Point, Shape, 3..9, -9..-3) = random(take key)\n  print(\"drawn {{v}}\")\n  expect {{ never() }}\n}}\n"
+        "use std.console (console, print)\nuse std.random (Key, random)\nuse std.test (Failed, expect)\n\n{PARTS}fn never() -> bool {{ false }}\n\nfn test_simplest(key: take Key) -> Result[(), Failed] <console, alloc> {{\n  v: (i32, u8, str, bool, f64, f32, Point, Shape, 3..9, -9..-3) = random(take key)\n  print(\"drawn {{v}}\")\n  expect {{ never() }}\n}}\n"
     );
     let dir = project("simplest", &text);
     let ran = smith(&dir, &["test", "--seed", "7"]);

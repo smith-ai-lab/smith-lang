@@ -89,6 +89,16 @@ include!(concat!(env!("OUT_DIR"), "/std_modules.rs"));
 const PRELUDE_LISTED: &[&str] = &[
     "Int",
     "Byte",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
     "f16",
     "bf16",
     "f32",
@@ -139,10 +149,6 @@ const TEXT: &str = "str";
 /// not build yet.
 const TYPES_NOT_BUILT: &[&str] = &["usize", "f16", "bf16", "Pos", "Ptr"];
 
-/// The names of sizes, which `std.bits` holds, and which the compiler knows
-/// as the whole number types of that many bits.
-const SIZES: &[&str] = &["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"];
-
 /// The trait `Random` of `std.random`, by its place in the file's traits, when
 /// what the program reaches holds it.
 fn random_reached(file: &File, reached: &[Item]) -> Option<usize> {
@@ -185,10 +191,12 @@ const PRELUDE_TYPES: &[&str] = &[
     "i16",
     "i32",
     "i64",
+    "i128",
     "u8",
     "u16",
     "u32",
     "u64",
+    "u128",
 ];
 
 /// Whether the type, or a type inside it, is one that is not built yet.
@@ -4491,24 +4499,16 @@ fn not_defined(module: &str, kind: Kind, name: &str) -> ! {
 }
 
 /// The module of the standard library, written as after `std.`, that a name
-/// the prelude does not hold is imported from: the module that exports it,
-/// the one that holds an effect the compiler builds, or `bits` for a size.
+/// the prelude does not hold is imported from: the module that exports it or
+/// the one that holds an effect the compiler builds.
 fn std_home(name: &str) -> Option<&'static str> {
     if PRELUDE_LISTED.contains(&name) {
         return None;
-    }
-    if SIZES.contains(&name) {
-        return Some("bits");
     }
     STD_EXPORTS
         .iter()
         .find(|(_, names)| names.contains(&name))
         .map(|(module, _)| *module)
-}
-
-/// Whether a name is one of the sizes, and the module is `std.bits`.
-fn of_bits(module: &str, name: &str) -> bool {
-    module == "std.bits" && SIZES.contains(&name)
 }
 
 /// Whether a definition is in a module of the library or of the project.
@@ -5278,10 +5278,9 @@ impl<'l, 'a> Resolver<'l, 'a> {
                         )
                         .with_fix(format!("delete `{name}` from the `use`")),
                     )
-                } else if !self.read[slot].exports(name) && !of_bits(&module, name) {
+                } else if !self.read[slot].exports(name) {
                     Some(self.missing(&module, slot, name, pos))
-                } else if item.alias.is_some() && (self.fixed(slot, name) || of_bits(&module, name))
-                {
+                } else if item.alias.is_some() && self.fixed(slot, name) {
                     Some(Error::unsupported(
                         at_name,
                         "`as` on a name the compiler builds",
@@ -5378,18 +5377,7 @@ impl<'l, 'a> Resolver<'l, 'a> {
     ) {
         let own: Vec<&str> = match reader {
             Reader::Entry => Vec::new(),
-            Reader::Module(of) => (self.read[of].exports.iter())
-                .map(String::as_str)
-                .chain(
-                    if self.read[of].name == "std.bits" {
-                        SIZES
-                    } else {
-                        &[]
-                    }
-                    .iter()
-                    .copied(),
-                )
-                .collect(),
+            Reader::Module(of) => self.read[of].exports.iter().map(String::as_str).collect(),
         };
         let listed: Vec<&str> = (uses.iter().flat_map(|u| &u.names))
             .map(|n| {
@@ -5486,11 +5474,8 @@ impl<'l, 'a> Resolver<'l, 'a> {
                 .with_fix(format!("write `pub` before `{name}` in `{}`", read.label));
         }
         let mut error = Error::new(pos, format!("`{module}` has no name `{name}`"));
-        let home = self.homes().get(name).copied();
-        if let Some(home) = home {
+        if let Some(home) = self.homes().get(name).copied() {
             error = error.with_fix(format!("write `use std.{home} ({name})`"));
-        } else if SIZES.contains(&name) {
-            error = error.with_fix(format!("write `use std.bits ({name})`"));
         }
         error
     }

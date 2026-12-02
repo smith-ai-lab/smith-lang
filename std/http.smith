@@ -1,5 +1,4 @@
 use std.alloc (arena)
-use std.bits (u16, u64)
 use std.deserialize (Deserialize, Problem, ReadError, Reader)
 use std.describe (Describe, Describer)
 use std.fromtext (from_text)

@@ -34,7 +34,6 @@ Under `smith test` the key is backed by a recorded sequence of choices. A key ha
 A failure is shrunk by replaying the test with smaller choices, and every shrunk input is one the test's own code built. One sequence of choices is smaller than another when it has fewer choices, or as many and the first that differs is less, read as a `u64`. A replay is kept when it fails with smaller choices, and the shrinking ends when no replay it tries is kept. The failure says the smallest failing input and the seed.
 
 ```
-use std.bits (u64)
 use std.random (Key, bits)
 use std.test (Failed, expect)
 
@@ -53,8 +52,6 @@ If `decode(encode(text)) == text` fails for a text of 140 characters, the test i
 Typed parameters are shorthand. Each is drawn from a split key with `random`, the one function of the [`Random`](random.md) trait.
 
 ```
-use std.bits (i32)
-
 fn test_order(a: i32, b: i32) -> Result[(), Failed] {
   expect { (a < b) == (b > a) }
 }
@@ -63,8 +60,6 @@ fn test_order(a: i32, b: i32) -> Result[(), Failed] {
 This is the same as writing the keys out.
 
 ```
-use std.bits (i32)
-
 fn test_order(key: take Key) -> Result[(), Failed] {
   (ka, kb) = split(take key)
   a: i32 = random(ka)

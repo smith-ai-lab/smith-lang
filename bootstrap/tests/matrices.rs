@@ -242,7 +242,7 @@ fn built(g: &mut Gen) -> Built {
         printed.push_str(&format!("{}\n", value(&block, &weights, &v, &at)));
     }
     Built {
-        source: with_header(format!("use std.bits (u8, u64)\n\n{build}{main}")),
+        source: with_header(format!("\n{build}{main}")),
         printed,
     }
 }
@@ -308,7 +308,7 @@ fn each_index_takes_its_size_from_its_own_axis_of_each_array_and_of_the_stated_t
                 ),
             };
             let source = with_header(format!(
-                "use std.bits (u8, u16)\n\nfn f(a: [{p}, {q}]u8, b: [{r}, {s}]u8){signature} {{ {body}}}\n\n\
+                "\nfn f(a: [{p}, {q}]u8, b: [{r}, {s}]u8){signature} {{ {body}}}\n\n\
                  fn main() <console, alloc> {{\n  a: [{p}, {q}]u8 = for i, j {{ 1 }}\n  b: [{r}, {s}]u8 = for i, j {{ 1 }}\n  {call}\n  print(\"done\")\n}}\n"
             ));
             let given = |sizes: [(bool, usize); 3]| -> Vec<usize> {
@@ -378,7 +378,7 @@ fn an_element_is_read_and_written_at_indices_proven_below_each_size_and_refused_
                 ),
             };
             let source = with_header(format!(
-                "use std.bits (u16)\n\n{set}fn main() <console, alloc> {{\n  a: [{p}, {q}]u16 = for i, j {{ i * 10 + j }}\n  b = {call}\n  loop i in 0..{p} {{ loop j in 0..{q} {{ print(\"{{b[i, j]}}\") }} }}\n}}\n"
+                "\n{set}fn main() <console, alloc> {{\n  a: [{p}, {q}]u16 = for i, j {{ i * 10 + j }}\n  b = {call}\n  loop i in 0..{p} {{ loop j in 0..{q} {{ print(\"{{b[i, j]}}\") }} }}\n}}\n"
             ));
             match check(source.as_bytes()) {
                 Ok(_) => {
@@ -445,7 +445,7 @@ fn two_matrix_types_are_the_same_exactly_when_every_size_and_the_element_are() {
             let zero = if *element == "f32" { "0.0" } else { "0" };
             let names = NAMES[..sizes.len()].join(", ");
             let source = with_header(format!(
-                "use std.bits (u8, u16)\n\nfn pass(x: {given}) -> {needed} {{ x }}\n\n\
+                "\nfn pass(x: {given}) -> {needed} {{ x }}\n\n\
                  fn main() <console, alloc> {{\n  x: {given} = for {names} {{ {zero} }}\n  y = pass(x)\n  print(\"done\")\n}}\n",
                 given = written(sizes, element),
                 needed = written(wanted, wanted_element),

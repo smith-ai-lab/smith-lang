@@ -87,12 +87,14 @@ impl Int {
     pub(super) const I16: Int = Int::sized(true, 16);
     pub(super) const I32: Int = Int::sized(true, 32);
     pub(super) const I64: Int = Int::sized(true, 64);
+    pub(super) const I128: Int = Int::sized(true, 128);
     pub(super) const U8: Int = Int::sized(false, 8);
     pub(super) const U16: Int = Int::sized(false, 16);
     pub(super) const U32: Int = Int::sized(false, 32);
     pub(super) const U64: Int = Int::sized(false, 64);
+    pub(super) const U128: Int = Int::sized(false, 128);
 
-    /// The sizes the compiler keeps a range at, which each has a name.
+    /// The single-word sizes the compiler keeps a range at, which each has a name.
     pub(super) const ALL: [Int; 8] = [
         Int::I8,
         Int::I16,
@@ -196,7 +198,16 @@ impl Int {
     /// The name a size is written with, which is `u8` for `0..256`.
     fn size_name(self) -> Option<&'static str> {
         const NAMES: [&str; 8] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"];
-        Int::ALL.iter().position(|t| *t == self).map(|i| NAMES[i])
+        if let Some(i) = Int::ALL.iter().position(|t| *t == self) {
+            return Some(NAMES[i]);
+        }
+        if self == Int::I128 {
+            return Some("i128");
+        }
+        if self == Int::U128 {
+            return Some("u128");
+        }
+        None
     }
 
     /// How the type is written when no name of it is: `a..b`.
@@ -214,13 +225,19 @@ impl Int {
     /// The type a name written in a file stands for: `Int` is `i64`, `Nat`
     /// is `u64`, and `Byte` is `u8`.
     pub(super) fn named(name: &str) -> Option<Int> {
-        let name = match name {
-            "Int" => "i64",
-            "Byte" => "u8",
-            "Nat" => "u64",
-            _ => name,
-        };
-        Int::ALL.into_iter().find(|t| t.size_name() == Some(name))
+        match name {
+            "Int" | "i64" => Some(Int::I64),
+            "Byte" | "u8" => Some(Int::U8),
+            "Nat" | "u64" => Some(Int::U64),
+            "i8" => Some(Int::I8),
+            "i16" => Some(Int::I16),
+            "i32" => Some(Int::I32),
+            "i128" => Some(Int::I128),
+            "u16" => Some(Int::U16),
+            "u32" => Some(Int::U32),
+            "u128" => Some(Int::U128),
+            _ => None,
+        }
     }
 
     /// Whether the type has a negative value, so that it is kept signed.
@@ -241,9 +258,9 @@ impl Int {
         other.holds_in(self)
     }
 
-    /// Whether the range is one of the eight named sizes.
+    /// Whether the range is one of the named sizes.
     pub(super) fn is_size(self) -> bool {
-        Int::ALL.contains(&self)
+        self.size_name().is_some()
     }
 
     /// Whether the range holds no whole number.
@@ -1510,12 +1527,11 @@ impl<'a> Checker<'a> {
                 return Ty::Unknown;
             }
         };
-        let value = if negative {
-            -(magnitude as i128)
-        } else {
-            magnitude as i128
+        let edge = Edge {
+            negative: negative && magnitude != 0,
+            size: magnitude,
         };
-        let fits = int.min() <= value && value <= int.max();
+        let fits = !edge.less(int.bottom()) && !int.top().less(edge);
         // A character outside ASCII takes more than one byte in a text.
         let wide = expr_is_wide_character(expr, magnitude);
         if fits && wide && int.bits() == 8 {
@@ -1533,14 +1549,18 @@ impl<'a> Checker<'a> {
                 Some(at) => format!(", as the use at {}:{} needs", at.line, at.col),
                 None => String::new(),
             };
+            let max = if int.above == 0 {
+                int.max().to_string()
+            } else {
+                int.top().size.to_string()
+            };
             self.errors.push(Error::new(
                 pos,
                 format!(
-                    "`{}` does not fit `{}`{because}, which holds {} to {}",
+                    "`{}` does not fit `{}`{because}, which holds {} to {max}",
                     written_expr(expr),
                     self.defs.text(&Ty::Int(int), &Scope::default()),
                     int.min(),
-                    int.max()
                 ),
             ));
         }

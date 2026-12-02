@@ -92,7 +92,7 @@ fn refused(source: &str) -> Vec<String> {
 /// A program of `count` with `body`, which `main` calls.
 fn counting(header: &str, body: &str) -> String {
     format!(
-        "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add)\n\nfn count(n: u64, acc: u64) -> u64{header}\n{{\n  {body}\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{count(5, 0)}}\")\n}}\n"
+        "use std.console (console, print)\nuse std.int (wrapping_add)\n\nfn count(n: u64, acc: u64) -> u64{header}\n{{\n  {body}\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{count(5, 0)}}\")\n}}\n"
     )
 }
 
@@ -140,7 +140,7 @@ fn a_decreases_is_a_whole_number_of_an_unsigned_type_over_the_parameters() {
             "{errors:?} for {source}"
         );
     }
-    let signed = "use std.bits (i64, u64)\nuse std.console (console, print)\n\nfn f(n: i64) -> i64\n  decreases n\n{\n  n\n}\n\nfn main() <console, alloc> {\n  print(\"{f(3)}\")\n}\n";
+    let signed = "use std.console (console, print)\n\nfn f(n: i64) -> i64\n  decreases n\n{\n  n\n}\n\nfn main() <console, alloc> {\n  print(\"{f(3)}\")\n}\n";
     let errors = refused(signed);
     assert!(errors.iter().any(|e| e.contains("unsigned type")), "{errors:?}");
 }
@@ -257,7 +257,7 @@ fn a_call_of_itself_where_the_decreases_is_not_proven_smaller_is_refused_with_th
 /// in a dictionary are, and no one of the parts alone goes down at each.
 fn two_parts(measure: &str, inner: &str) -> String {
     format!(
-        "use std.bits (u64)\nuse std.console (console, print)\n\nfn f(n: u64, m: u64) -> u64\n  decreases {measure}\n{{\n  if m > 0 {{\n    {inner}\n  }} else if n > 0 {{\n    f(n - 1, 5)\n  }} else {{\n    0\n  }}\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{f(3, 4)}}\")\n}}\n"
+        "use std.console (console, print)\n\nfn f(n: u64, m: u64) -> u64\n  decreases {measure}\n{{\n  if m > 0 {{\n    {inner}\n  }} else if n > 0 {{\n    f(n - 1, 5)\n  }} else {{\n    0\n  }}\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{f(3, 4)}}\")\n}}\n"
     )
 }
 
@@ -300,7 +300,7 @@ fn an_executable_of_a_function_that_calls_itself_fifty_million_times_prints_the_
 fn depth(body: &str, header: &str, at: &[u64]) -> String {
     let prints: String = at.iter().map(|n| format!("  print(\"{{depth({n})}}\")\n")).collect();
     format!(
-        "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add)\n\nfn depth(n: u64) -> u64{header}\n  decreases n\n{{\n  {body}\n}}\n\nfn main() <console, alloc> {{\n{prints}}}\n"
+        "use std.console (console, print)\nuse std.int (wrapping_add)\n\nfn depth(n: u64) -> u64{header}\n  decreases n\n{{\n  {body}\n}}\n\nfn main() <console, alloc> {{\n{prints}}}\n"
     )
 }
 
@@ -362,7 +362,7 @@ fn a_call_of_itself_that_is_not_the_last_thing_a_function_does_needs_alloc_and_a
 fn ring(header: &str, even_measure: &str, odd_measure: &str, at: &[u64]) -> String {
     let prints: String = at.iter().map(|n| format!("  print(\"{{even({n})}}\")\n")).collect();
     format!(
-        "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add)\n\nfn even(n: u64) -> u64{header}{even_measure}\n{{\n  if n == 0 {{ 0 }} else {{ wrapping_add(odd(n - 1), 1) }}\n}}\n\nfn odd(n: u64) -> u64{header}{odd_measure}\n{{\n  if n == 0 {{ 0 }} else {{ wrapping_add(even(n - 1), 2) }}\n}}\n\nfn main() <console, alloc> {{\n{prints}}}\n"
+        "use std.console (console, print)\nuse std.int (wrapping_add)\n\nfn even(n: u64) -> u64{header}{even_measure}\n{{\n  if n == 0 {{ 0 }} else {{ wrapping_add(odd(n - 1), 1) }}\n}}\n\nfn odd(n: u64) -> u64{header}{odd_measure}\n{{\n  if n == 0 {{ 0 }} else {{ wrapping_add(even(n - 1), 2) }}\n}}\n\nfn main() <console, alloc> {{\n{prints}}}\n"
     )
 }
 
@@ -377,7 +377,7 @@ fn ring_gives(n: u64) -> u64 {
 /// goes from 2 to 1 to 0, and then the first gets smaller.
 fn parts(n: u64) -> String {
     format!(
-        "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add)\n\nfn sum(n: u64) -> u64 <alloc>\n  decreases n, 2\n{{\n  if n == 0 {{ 0 }} else {{ wrapping_add(product(n), 1) }}\n}}\n\nfn product(n: u64) -> u64 <alloc>\n  decreases n, 1\n{{\n  wrapping_add(atom(n), 1)\n}}\n\nfn atom(n: u64) -> u64 <alloc>\n  decreases n, 0\n{{\n  if n == 0 {{ 0 }} else {{ wrapping_add(sum(n - 1), 1) }}\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{sum({n})}}\")\n}}\n"
+        "use std.console (console, print)\nuse std.int (wrapping_add)\n\nfn sum(n: u64) -> u64 <alloc>\n  decreases n, 2\n{{\n  if n == 0 {{ 0 }} else {{ wrapping_add(product(n), 1) }}\n}}\n\nfn product(n: u64) -> u64 <alloc>\n  decreases n, 1\n{{\n  wrapping_add(atom(n), 1)\n}}\n\nfn atom(n: u64) -> u64 <alloc>\n  decreases n, 0\n{{\n  if n == 0 {{ 0 }} else {{ wrapping_add(sum(n - 1), 1) }}\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{sum({n})}}\")\n}}\n"
     )
 }
 
@@ -407,7 +407,7 @@ fn an_executable_of_functions_that_call_each_other_a_million_deep_prints_the_sum
         runs_as(source.as_bytes(), target, &said);
     }
     // Two functions that call each other last are loops, and carry nothing.
-    let last = "use std.bits (u64)\nuse std.console (console, print)\n\nfn even(n: u64) -> u64\n  decreases n\n{\n  if n == 0 { 0 } else { odd(n - 1) }\n}\n\nfn odd(n: u64) -> u64\n  decreases n\n{\n  if n == 0 { 1 } else { even(n - 1) }\n}\n\nfn main() <console, alloc> {\n  print(\"{even(5000000)}\")\n  print(\"{odd(5000000)}\")\n}\n";
+    let last = "use std.console (console, print)\n\nfn even(n: u64) -> u64\n  decreases n\n{\n  if n == 0 { 0 } else { odd(n - 1) }\n}\n\nfn odd(n: u64) -> u64\n  decreases n\n{\n  if n == 0 { 1 } else { even(n - 1) }\n}\n\nfn main() <console, alloc> {\n  print(\"{even(5000000)}\")\n  print(\"{odd(5000000)}\")\n}\n";
     assert_eq!(refused(last), Vec::<String>::new());
     let said = Outcome {
         stdout: b"0\n1\n".to_vec(),

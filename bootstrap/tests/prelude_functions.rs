@@ -37,7 +37,6 @@ fn run(source: &str) -> String {
 /// interpolation, and `Trait.function(...)` beside them.
 fn a_file_defines_add_div_and_compare_beside_operators_on_numbers_and_its_own_type() {
     let source = "\
-use std.bits (i32)
 use std.console (console, print)
 use std.int (wrapping_add)
 
@@ -109,7 +108,6 @@ fn main() <console, alloc> {
 fn a_file_imports_div_from_std_html_beside_a_division() {
     let html = "pub fn div(body: str) -> str <alloc> {\n  \"<div>{body}</div>\"\n}\n";
     let source = "\
-use std.bits (i32)
 use std.console (console, print)
 use std.html (div)
 

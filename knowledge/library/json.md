@@ -143,7 +143,6 @@ The settings hold for the whole value that is written or read. A type that needs
 `from_json` takes a text and gives a `Result` of the type that the place of the result needs, as [Deserialize](deserialize.md) says. `from_json_as` takes the settings too.
 
 ```
-use std.bits (u64)
 use std.deserialize (Problem, ReadError)
 use std.json (from_json)
 

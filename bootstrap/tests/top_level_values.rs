@@ -98,7 +98,7 @@ const VALUES: &[(&str, &str, &str)] = &[
 /// A file with one top-level value, written with or without its type, and a
 /// function that does not read it, and the place of its name.
 fn file(name: &str, value: &str, ty: Option<&str>, above: usize) -> (String, Pos) {
-    let mut out = String::from("use std.bits (u64)\n\nstruct Rect {\n  w: u64\n  h: u64\n}\n\n");
+    let mut out = String::from("\nstruct Rect {\n  w: u64\n  h: u64\n}\n\n");
     out += "fn area(r: Rect) -> u64 { r.w }\n\n";
     for i in 0..above {
         out += &format!("fn above{i}() -> u64 {{ {i} }}\n\n");
@@ -289,7 +289,7 @@ fn expr(g: &mut Gen, kind: Kind, depth: usize, v: &Values) -> (String, String) {
     }
 }
 
-const HEAD: &str = "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add)\nuse std.list (freeze)\n\nstruct P {\n  a: u64\n  b: u64\n}\n\nenum Choice {\n  none\n  one: u64\n}\n\nfn add(x: u64, y: u64) -> u64 { wrapping_add(x, y) }\n\nfn sum(xs: List[u64]) -> u64 {\n  mut total: u64 = 0\n  loop x in xs {\n    total = wrapping_add(total, x)\n  }\n  total\n}\n\nfn first(p: P) -> u64 { p.a }\n\nfn pick(c: Choice) -> u64 {\n  match c {\n    .none { 0 }\n    .one(n) { n }\n  }\n}\n\nfn left(t: (u64, P)) -> u64 {\n  (n, p) = t\n  wrapping_add(n, p.b)\n}\n\nfn show_pair(p: P) -> str <alloc> { \"{p.a}/{p.b}\" }\n\nfn show_choice(c: Choice) -> str <alloc> {\n  match c {\n    .none { \"none\" }\n    .one(n) { \"one {n}\" }\n  }\n}\n\nfn show_tuple(t: (u64, P)) -> str <alloc> {\n  (n, p) = t\n  \"{n} {show_pair(p)}\"\n}\n\nfn show_list(xs: List[u64]) -> str <alloc> { \"{xs.size} {sum(xs)}\" }\n\nfn show_texts(xs: List[str]) -> str <alloc> {\n  mut all = \"\"\n  loop x in xs {\n    all = \"{all}{x},\"\n  }\n  all\n}\n\nfn show_rows(xs: List[List[u64]]) -> str <alloc> {\n  mut all = \"\"\n  loop row in xs {\n    all = \"{all}{show_list(row)};\"\n  }\n  all\n}\n\nfn show_words(xs: Slice[str]) -> str <alloc> {\n  mut all = \"\"\n  loop x in xs {\n    all = \"{all}{x}.\"\n  }\n  all\n}\n\n";
+const HEAD: &str = "use std.console (console, print)\nuse std.int (wrapping_add)\nuse std.list (freeze)\n\nstruct P {\n  a: u64\n  b: u64\n}\n\nenum Choice {\n  none\n  one: u64\n}\n\nfn add(x: u64, y: u64) -> u64 { wrapping_add(x, y) }\n\nfn sum(xs: List[u64]) -> u64 {\n  mut total: u64 = 0\n  loop x in xs {\n    total = wrapping_add(total, x)\n  }\n  total\n}\n\nfn first(p: P) -> u64 { p.a }\n\nfn pick(c: Choice) -> u64 {\n  match c {\n    .none { 0 }\n    .one(n) { n }\n  }\n}\n\nfn left(t: (u64, P)) -> u64 {\n  (n, p) = t\n  wrapping_add(n, p.b)\n}\n\nfn show_pair(p: P) -> str <alloc> { \"{p.a}/{p.b}\" }\n\nfn show_choice(c: Choice) -> str <alloc> {\n  match c {\n    .none { \"none\" }\n    .one(n) { \"one {n}\" }\n  }\n}\n\nfn show_tuple(t: (u64, P)) -> str <alloc> {\n  (n, p) = t\n  \"{n} {show_pair(p)}\"\n}\n\nfn show_list(xs: List[u64]) -> str <alloc> { \"{xs.size} {sum(xs)}\" }\n\nfn show_texts(xs: List[str]) -> str <alloc> {\n  mut all = \"\"\n  loop x in xs {\n    all = \"{all}{x},\"\n  }\n  all\n}\n\nfn show_rows(xs: List[List[u64]]) -> str <alloc> {\n  mut all = \"\"\n  loop row in xs {\n    all = \"{all}{show_list(row)};\"\n  }\n  all\n}\n\nfn show_words(xs: Slice[str]) -> str <alloc> {\n  mut all = \"\"\n  loop x in xs {\n    all = \"{all}{x}.\"\n  }\n  all\n}\n\n";
 
 /// The type a value of the kind states, and the function that shows one.
 fn typed(kind: Kind) -> (&'static str, &'static str) {
@@ -364,7 +364,7 @@ fn every_executable_reads_the_values_at_the_top_level_as_the_evaluator_does() {
 fn reading_a_list_at_the_top_level_in_every_round_of_a_loop_asks_for_no_memory() {
     let numbers: Vec<String> = (0..1000).map(|n| n.to_string()).collect();
     let source = format!(
-        "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add)\n\ntable: List[u64] = [{}]\n\nfn main() <console> {{\n  mut acc: u64 = 0\n  loop i in 0..1000 {{\n    if i < table.size {{\n      acc = wrapping_add(acc, table[i])\n    }}\n  }}\n  if acc == 499500 {{\n    print(\"read\")\n  }} else {{\n    print(\"wrong\")\n  }}\n}}\n",
+        "use std.console (console, print)\nuse std.int (wrapping_add)\n\ntable: List[u64] = [{}]\n\nfn main() <console> {{\n  mut acc: u64 = 0\n  loop i in 0..1000 {{\n    if i < table.size {{\n      acc = wrapping_add(acc, table[i])\n    }}\n  }}\n  if acc == 499500 {{\n    print(\"read\")\n  }} else {{\n    print(\"wrong\")\n  }}\n}}\n",
         numbers.join(", ")
     );
     let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
@@ -384,7 +384,7 @@ fn reading_a_list_of_texts_or_of_lists_at_the_top_level_in_every_round_of_a_loop
     // In each round, the 11 bytes of the texts and the 6 of the lists.
     let total = 50 * (11 + 6);
     let source = format!(
-        "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add)\n\nkeywords: List[str] = [\"if\", \"loop\", \"match\"]\n\ngrid: List[List[u64]] = [[1, 2], [], [3]]\n\nfn main() <console> {{\n  mut acc: u64 = 0\n  loop i in 0..50 {{\n    loop k in keywords {{\n      acc = wrapping_add(acc, k.size)\n    }}\n    loop row in grid {{\n      loop x in row {{\n        acc = wrapping_add(acc, x)\n      }}\n    }}\n  }}\n  if acc == {total} {{\n    print(\"read\")\n  }} else {{\n    print(\"wrong\")\n  }}\n}}\n"
+        "use std.console (console, print)\nuse std.int (wrapping_add)\n\nkeywords: List[str] = [\"if\", \"loop\", \"match\"]\n\ngrid: List[List[u64]] = [[1, 2], [], [3]]\n\nfn main() <console> {{\n  mut acc: u64 = 0\n  loop i in 0..50 {{\n    loop k in keywords {{\n      acc = wrapping_add(acc, k.size)\n    }}\n    loop row in grid {{\n      loop x in row {{\n        acc = wrapping_add(acc, x)\n      }}\n    }}\n  }}\n  if acc == {total} {{\n    print(\"read\")\n  }} else {{\n    print(\"wrong\")\n  }}\n}}\n"
     );
     let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
     let (outcome, requests) = scalar::run_counting(&program, usize::MAX);
@@ -419,7 +419,7 @@ pub fn listed(g: &mut Gen) -> Listed {
         .map(|r| format!("[{}]", r.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")))
         .collect();
     let source = format!(
-        "use std.bits (u64)\nuse std.console (console, print)\nuse std.list (freeze, push)\n\nkeywords: List[str] = [{}]\n\ngrid: List[List[u64]] = [{}]\n\nnames: Slice[str] = freeze([{}])\n\nfn main() <console, alloc> {{\n  loop k in keywords {{\n    print(k)\n  }}\n  loop row in grid {{\n    loop x in row {{\n      print(\"{{x}}\")\n    }}\n    print(\"-\")\n  }}\n  loop n in names {{\n    print(n)\n  }}\n  mut more = keywords\n  push(mut more, \"end\")\n  mut longer = grid\n  push(mut longer, [1])\n  print(\"{{more.size}} {{keywords.size}} {{longer.size}} {{grid.size}}\")\n}}\n",
+        "use std.console (console, print)\nuse std.list (freeze, push)\n\nkeywords: List[str] = [{}]\n\ngrid: List[List[u64]] = [{}]\n\nnames: Slice[str] = freeze([{}])\n\nfn main() <console, alloc> {{\n  loop k in keywords {{\n    print(k)\n  }}\n  loop row in grid {{\n    loop x in row {{\n      print(\"{{x}}\")\n    }}\n    print(\"-\")\n  }}\n  loop n in names {{\n    print(n)\n  }}\n  mut more = keywords\n  push(mut more, \"end\")\n  mut longer = grid\n  push(mut longer, [1])\n  print(\"{{more.size}} {{keywords.size}} {{longer.size}} {{grid.size}}\")\n}}\n",
         quoted(&texts),
         lists.join(", "),
         quoted(&words),
@@ -476,7 +476,7 @@ fn every_executable_gives_each_element_of_a_list_at_the_top_level_of_texts_or_of
 /// A list read from the top level and pushed to is copied first, so the value
 /// is what it was the next time it is read.
 fn a_list_at_the_top_level_that_is_pushed_to_is_copied_and_stays_as_it_was() {
-    let source = "use std.bits (u64)\nuse std.console (console, print)\nuse std.list (push)\n\ntable: List[u64] = [1, 2, 3]\n\nfn grown() -> List[u64] <alloc> {\n  mut xs = table\n  push(mut xs, 4)\n  xs\n}\n\nfn main() <console, alloc> {\n  xs = grown()\n  print(\"{xs.size} {table.size}\")\n}\n";
+    let source = "use std.console (console, print)\nuse std.list (push)\n\ntable: List[u64] = [1, 2, 3]\n\nfn grown() -> List[u64] <alloc> {\n  mut xs = table\n  push(mut xs, 4)\n  xs\n}\n\nfn main() <console, alloc> {\n  xs = grown()\n  print(\"{xs.size} {table.size}\")\n}\n";
     assert_eq!(printed(source), "4 3\n");
 }
 
@@ -505,7 +505,7 @@ fn assigning_to_a_value_at_the_top_level_or_defining_its_name_again_is_one_error
             let name = if *long { "unit_limit" } else { "limit" };
             let (before, after, in_main, assigns) = AGAIN[*form];
             let mut source = format!(
-                "use std.bits (u64)\nuse std.console (console, print)\n\nstruct Rect {{\n  w: 0..9\n  h: 0..9\n}}\n\n{name}: Rect = Rect(w: 1, h: 1)\n\n"
+                "use std.console (console, print)\n\nstruct Rect {{\n  w: 0..9\n  h: 0..9\n}}\n\n{name}: Rect = Rect(w: 1, h: 1)\n\n"
             );
             let mut at = Pos::START;
             if !in_main {
@@ -561,7 +561,7 @@ fn a_value_at_the_top_level_that_needs_an_effect_or_is_defined_by_itself_is_one_
         |(form, long)| {
             let name = if *long { "unit_limit" } else { "limit" };
             let (items, wrong) = WRONG[*form];
-            let head = "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add)\n\nfn add(x: u64, y: u64) -> u64 { wrapping_add(x, y) }\n\n";
+            let head = "use std.console (console, print)\nuse std.int (wrapping_add)\n\nfn add(x: u64, y: u64) -> u64 { wrapping_add(x, y) }\n\n";
             let source = format!(
                 "{head}{}\nfn main() <console, alloc> {{\n  print(\"{{{name}}}\")\n}}\n",
                 items.replace("NAME", name)

@@ -60,19 +60,9 @@ fn literal(ty: &str, k: usize) -> String {
     }
 }
 
-/// The program with the imports it needs, and the whole number types an
-/// element may be, which a program that does not write one leaves out.
+/// The program with the imports it needs.
 fn header(program: String) -> String {
-    let uses = ["u8", "u32", "i64"]
-        .into_iter()
-        .filter(|t| program.contains(t))
-        .collect::<Vec<_>>();
-    let imports = if uses.is_empty() {
-        String::new()
-    } else {
-        format!("use std.bits ({})\n", uses.join(", "))
-    };
-    with_header(imports + &program)
+    with_header(program)
 }
 
 fn lowered(source: &str) -> scalar::Program {

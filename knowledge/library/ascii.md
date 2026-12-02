@@ -18,7 +18,6 @@ fn is_space(b: Byte) -> bool
 
 ```
 use std.ascii (is_digit)
-use std.bits (u64)
 use std.int (wrapping_add)
 
 fn digits(s: str) -> u64 {

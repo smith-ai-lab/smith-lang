@@ -1,4 +1,4 @@
-use std.bits (bit_and, shift_right, u16)
+use std.bits (bit_and, shift_right)
 use std.int (narrow, saturating_add)
 use std.list (append, copy, push)
 

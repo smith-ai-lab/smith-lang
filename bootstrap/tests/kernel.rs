@@ -126,7 +126,7 @@ fn a_false_comparison_is_reported_where_it_is_written_with_the_numbers_it_compar
     assert_eq!(v, Value::Case(0, vec![]));
     let w = w.expect("a reason");
     assert_eq!(w.text(), "`9 < 3` is false");
-    assert_eq!(w.pos.line, 1 + 3, "the comparison is on the fourth line, after the header");
+    assert_eq!(w.pos.line, 1 + 2, "the comparison is on the third line, after the header");
     // The second side of an `and` is what made it false, with its own numbers.
     let (v, w) = why(source, "both", vec![1, 200]);
     assert_eq!(v, Value::Case(0, vec![]));

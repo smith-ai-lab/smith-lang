@@ -49,7 +49,6 @@ pub enum Failure { out_of_memory, refused_write }
 - `std.task` also defines `Frame`, `Wait`, `Handle`, and `Poll`, which a scheduler is written with beside the compiler's `__frame`, `__poll`, `__result`, `__wait`, `__address`, and `__frame_at`. A program has no use for them, and cannot make a `Frame`.
 
 ```
-use std.bits (u64)
 use std.int (wrapping_mul)
 use std.task (join, spawn, tasks)
 

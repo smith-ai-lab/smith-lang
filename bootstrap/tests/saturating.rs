@@ -65,7 +65,6 @@ pub const MACHINE: &[Test] = &[(
 
 /// The program of the issue, with the line that imports the two functions.
 const IMPORTED: &str = "use std.console (console, print)
-use std.bits (u8)
 use std.int (saturating_add, saturating_sub)
 
 fn main() <console, alloc> {
