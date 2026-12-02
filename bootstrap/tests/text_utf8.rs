@@ -44,6 +44,14 @@ pub const ONCE: &[Test] = &[
         "next_word_carries_no_alloc_and_requests_no_memory",
         next_word_carries_no_alloc_and_requests_no_memory,
     ),
+    (
+        "words_iterates_same_sequence_as_split_whitespace_on_generated_and_edge_text",
+        words_iterates_same_sequence_as_split_whitespace_on_generated_and_edge_text,
+    ),
+    (
+        "words_carries_no_alloc_requests_no_memory_and_supports_break_and_return",
+        words_carries_no_alloc_requests_no_memory_and_supports_break_and_return,
+    ),
 ];
 
 fn prints(source: &str) -> String {
@@ -676,4 +684,138 @@ fn main() {
         "next_word allocated memory: {taken:?}"
     );
 }
+
+fn run_words_iterate_batch(cases: &[String]) {
+    let mut body = String::new();
+    let mut expected = String::new();
+    for (idx, s) in cases.iter().enumerate() {
+        let s_expr = smith_str_expr(s);
+        body += &format!(
+            "  s{idx} = {s_expr}\n  print(\"{{collect_via_words(s{idx}) == split_whitespace(s{idx})}}\")\n"
+        );
+        expected += "true\n";
+    }
+    let source = format!(
+        r#"use std.console (console, print)
+use std.list (push)
+use std.text (append, append_ascii, finish, split_whitespace, text, words)
+
+fn join_cr(parts: List[str]) -> str <alloc> {{
+  mut t = text()
+  loop i in 0..parts.size {{
+    if i > 0 {{ append_ascii(mut t, 13) }}
+    append(mut t, parts[i])
+  }}
+  finish(take t)
+}}
+
+fn collect_via_words(s: str) -> List[str] <alloc> {{
+  mut result: List[str] = []
+  loop w in words(s) {{
+    push(mut result, w)
+  }}
+  result
+}}
+
+fn main() <console, alloc> {{
+{body}}}
+"#
+    );
+    assert_eq!(prints(&source), expected, "for {source}");
+}
+
+fn words_iterates_same_sequence_as_split_whitespace_on_generated_and_edge_text() {
+    let edge_cases: Vec<String> = [
+        "",
+        " ",
+        " \t\r\n ",
+        "a",
+        "  57\t55\n76  ",
+        "\r\na\r\nb\r",
+        "é\u{00A0}€\t中\n\u{1F600}",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    run_words_iterate_batch(&edge_cases);
+    generate::check(3094, 4, word_batch, |cases| {
+        run_words_iterate_batch(cases);
+    });
+}
+
+fn words_carries_no_alloc_requests_no_memory_and_supports_break_and_return() {
+    let pure = r#"use std.console (console, print)
+use std.int (saturating_add)
+use std.text (words)
+
+fn count_words(s: str) -> Nat {
+  mut n: Nat = 0
+  loop _ in words(s) {
+    n = saturating_add(n, 1)
+  }
+  n
+}
+
+fn count_until(s: str, stop: str) -> Nat {
+  mut n: Nat = 0
+  loop w in words(s) {
+    if w == stop { break }
+    n = saturating_add(n, 1)
+  }
+  n
+}
+
+fn has_word(s: str, target: str) -> bool {
+  loop w in words(s) {
+    if w == target { return true }
+  }
+  false
+}
+
+fn second_word(s: str) -> Option[str] {
+  mut seen: Nat = 0
+  loop w in words(s) {
+    seen = saturating_add(seen, 1)
+    if seen == 2 { return .some(w) }
+  }
+  .none
+}
+
+fn stopped_early(s: str, target: str) -> bool {
+  match Iterate.each(words(s), fn(w) { if w == target { .stop } else { .go } }) {
+    .stop { true }
+    .go { false }
+  }
+}
+
+fn main() <console> {
+  ok = count_words("") == 0 and
+    count_words(" \t\n ") == 0 and
+    count_words("  57\t55\n76  ") == 3 and
+    count_words("é€ 中") == 2 and
+    count_until("alpha beta gamma", "beta") == 1 and
+    count_until("alpha beta gamma", "gamma") == 2 and
+    count_until("alpha beta gamma", "delta") == 3 and
+    has_word("alpha beta gamma", "alpha") and
+    has_word("alpha beta gamma", "gamma") and
+    not has_word("alpha beta gamma", "delta") and
+    not has_word("   ", "a") and
+    second_word("  one\ttwo\nthree") == .some("two") and
+    second_word("only") == .none and
+    stopped_early("a b c", "b") and
+    not stopped_early("a b c", "z")
+  if ok { print("ok") } else { print("fail") }
+}
+"#;
+    assert_eq!(check(pure.as_bytes()).err().unwrap_or_default(), Vec::new());
+    let program = lower(pure.as_bytes()).unwrap();
+    let (outcome, taken) = scalar::run_taking(&scalar::passes(&program), usize::MAX);
+    assert_eq!(outcome.status, 0);
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout), "ok\n");
+    assert!(
+        taken.is_empty(),
+        "loop over words(s) allocated memory: {taken:?}"
+    );
+}
+
 

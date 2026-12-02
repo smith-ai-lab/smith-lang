@@ -206,3 +206,15 @@ impl[K, V] Index[Map[K, V], K, Option[V]]
     }
   }
 }
+
+impl[K, V] Iterate[Map[K, V], (K, V)]
+  requires Discard[K]
+  requires Discard[V]
+{
+  fn each(c: Map[K, V], body: fn((K, V)) -> Flow) -> Flow {
+    loop i in 0..c.keys.size {
+      try body((c.keys[i], c.values[i]))
+    }
+    .go
+  }
+}

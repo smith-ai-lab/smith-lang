@@ -7,6 +7,7 @@ built:
   - "`Hash`, which a whole number, `bool`, `()`, `str`, and every struct, enum, tuple, or list is given unless a part lacks it, which `without Hash for T` takes away, and which a type's own `impl` replaces"
   - "`Map` and `insert` in `std.map`, written in Smith: `[]` as the empty map where a map is expected, `insert(mut m, k, v)` growing in place, `m[k]` through `Index` with `valid` `true`, `m.size`, `m.keys`, and `m.values` as `pub` fields in insertion order with `same_size: keys.size == values.size` as a proof field, and a key type without `Eq` or `Hash` refused"
   - "`update(mut m, k, initial, f)` in `std.map`, updating an existing value in place with `f` or inserting `initial` in one lookup"
+  - "`impl[K, V] Iterate[Map[K, V], (K, V)]` in `std.map` (with `Discard[K]` and `Discard[V]`), walking `(key, value)` pairs in insertion order with no allocation"
 ---
 
 # Map
@@ -50,13 +51,13 @@ fn count_words(words: List[str]) -> Map[str, Nat] <alloc> {
 }
 ```
 
-A map keeps its entries in the order their keys were first added. `m.keys` and `m.values` are lists in that order, and the value at a place belongs to the key at the same place. `Map` carries a [proof field](../language/proof-fields.md) that `keys.size == values.size`, so a loop over `0..m.keys.size` indexes `m.values[i]` without an extra check. So a walk over a map is a walk over two lists, and it visits the same entries in the same order every time the program runs.
+A map keeps its entries in the order their keys were first added. `m.keys` and `m.values` are lists in that order, and the value at a place belongs to the key at the same place. `Map` carries a [proof field](../language/proof-fields.md) that `keys.size == values.size`, so a loop over `0..m.keys.size` indexes `m.values[i]` without an extra check. `Map[K, V]` also implements [`Iterate`](../language/iterate.md) with elements of type `(K, V)` (requiring `Discard[K]` and `Discard[V]`), so `loop (k, v) in m` visits each `(m.keys[i], m.values[i])` pair in insertion order with no allocation.
 
 ```
 fn oldest(m: Map[str, Byte]) -> Byte {
   mut top: Byte = 0
-  loop i in 0..m.values.size {
-    if m.values[i] > top { top = m.values[i] }
+  loop (_, age) in m {
+    if age > top { top = age }
   }
   top
 }
