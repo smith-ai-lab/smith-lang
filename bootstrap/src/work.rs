@@ -6,8 +6,9 @@
 //! program. The count does not depend on the machine, as a time does, and is
 //! read by `tests/build_scales.rs`.
 //!
-//! Threading counts too, the parameters and instructions of the blocks it goes
-//! through, which `tests/pass_depth.rs` reads.
+//! Inlining and threading count too: the parameters and instructions of the
+//! blocks that inlining moves into a caller, and of the blocks that threading
+//! goes through, which `tests/pass_depth.rs` reads.
 //!
 //! And every part of the compiler that a test calls counts its steps, which the
 //! harness adds up for each test and compares with main: one for each
@@ -23,6 +24,7 @@ use std::cell::Cell;
 thread_local! {
     static ITEMS: Cell<u64> = const { Cell::new(0) };
     static INSTANCES: Cell<u64> = const { Cell::new(0) };
+    static MOVED: Cell<u64> = const { Cell::new(0) };
     static GONE_THROUGH: Cell<u64> = const { Cell::new(0) };
     static STEPS: Cell<u64> = const { Cell::new(0) };
 }
@@ -37,6 +39,12 @@ pub fn steps() -> u64 {
     STEPS.get()
 }
 
+/// Inlining moved or copied a block of this many parameters and instructions
+/// into a caller.
+pub(crate) fn moved(size: usize) {
+    MOVED.set(MOVED.get() + size as u64);
+}
+
 /// Threading went through a block of this many parameters and instructions.
 pub(crate) fn gone_through(size: usize) {
     GONE_THROUGH.set(GONE_THROUGH.get() + size as u64);
@@ -45,6 +53,9 @@ pub(crate) fn gone_through(size: usize) {
 /// What the scalar passes have looked at so far, in this thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Looked {
+    /// The parameters and instructions of the blocks that inlining moved or
+    /// copied into a caller, one block each time it was placed and renamed.
+    pub moved: u64,
     /// The parameters and instructions of the blocks that threading went
     /// through, one block each time a jump was sent past it.
     pub gone_through: u64,
@@ -53,6 +64,7 @@ pub struct Looked {
 /// What the scalar passes have looked at so far, in the thread that asks.
 pub fn looked() -> Looked {
     Looked {
+        moved: MOVED.get(),
         gone_through: GONE_THROUGH.get(),
     }
 }

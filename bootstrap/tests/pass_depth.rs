@@ -103,6 +103,7 @@ fn passes(source: &str) -> Vec<(&'static str, u64, u64, Allocated, Looked)> {
             let after = looked();
             program = made;
             let did_look = Looked {
+                moved: after.moved - before.moved,
                 gone_through: after.gone_through - before.gone_through,
             };
             seen.push(($name, given, size(&program), did, did_look));
@@ -127,6 +128,7 @@ fn no_pass_does_more_for_a_program_twice_as_deep_than_in_proportion_to_what_it_i
         let counts = [
             ("leaves", a.2, b.2),
             ("asks to allocate", a.3.calls, b.3.calls),
+            ("moves of the blocks of inlining", a.4.moved, b.4.moved),
             ("goes through of the blocks of threading", a.4.gone_through, b.4.gone_through),
         ];
         for (what, at_few, at_many) in counts {
