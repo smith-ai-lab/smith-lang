@@ -2,6 +2,8 @@
 //! and `Never`), and function types that may name their parameters (`P gives Q`
 //! and `for every x, P`).
 
+use std::collections::HashSet;
+
 use super::*;
 use crate::parser::{Arm, Match};
 
@@ -173,8 +175,25 @@ impl Defs<'_> {
         }
     }
 
-    /// The `Prop::Fn` of a function definition whose result is a statement.
+    /// The `Prop::Fn` of a function definition when used as a first-class proof
+    /// function value. A function with `requires` preconditions or effects
+    /// cannot satisfy a `Prop::Fn` that omits them.
     pub(super) fn fn_prop(&self, f: usize) -> Option<Prop> {
+        let def = &self.file.functions[f];
+        let proof_params = def
+            .params
+            .iter()
+            .filter(|p| p.ty.statement.is_some())
+            .count();
+        if def.requires.len() > proof_params || !def.effects.is_empty() {
+            return None;
+        }
+        self.fn_prop_for_call(f)
+    }
+
+    /// The `Prop::Fn` of a top-level proof function definition for a direct
+    /// call (which checks `def.requires` and `def.decreases` separately).
+    pub(super) fn fn_prop_for_call(&self, f: usize) -> Option<Prop> {
         let def = &self.file.functions[f];
         let sig = &self.signatures[f];
         let result_ty = def.result.as_ref()?;
@@ -354,6 +373,129 @@ pub(super) fn subst_expr(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
     }
 }
 
+/// Collects all identifier names appearing in `expr`.
+fn free_vars_expr(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::Name { name, .. } => {
+            out.insert(name.clone());
+        }
+        Expr::Field { of, .. } => free_vars_expr(of, out),
+        Expr::Index { of, index, .. } => {
+            free_vars_expr(of, out);
+            free_vars_expr(index, out);
+        }
+        Expr::Slice { of, from, to, .. } => {
+            free_vars_expr(of, out);
+            if let Some(f) = from {
+                free_vars_expr(f, out);
+            }
+            if let Some(t) = to {
+                free_vars_expr(t, out);
+            }
+        }
+        Expr::Arith { left, right, .. } => {
+            free_vars_expr(left, out);
+            free_vars_expr(right, out);
+        }
+        Expr::Tuple { items, .. } | Expr::List { items, .. } => {
+            for item in items {
+                free_vars_expr(item, out);
+            }
+        }
+        Expr::Case {
+            payload: Some(p), ..
+        } => free_vars_expr(p, out),
+        Expr::Call(c) => {
+            if let Some(t) = &c.through {
+                free_vars_expr(t, out);
+            }
+            for a in &c.args {
+                free_vars_expr(&a.value, out);
+            }
+        }
+        Expr::Match(m) => {
+            free_vars_expr(&m.of, out);
+            for a in &m.arms {
+                for s in &a.body {
+                    if let Stmt::Expr(e) = s {
+                        free_vars_expr(e, out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collects all free variable names appearing in `prop`.
+fn free_vars_prop(prop: &Prop, out: &mut HashSet<String>) {
+    match prop {
+        Prop::Bool { expr, .. } => free_vars_expr(expr, out),
+        Prop::Tuple(items) => {
+            for item in items {
+                free_vars_prop(item, out);
+            }
+        }
+        Prop::Enum { cases, .. } => {
+            for (_, p) in cases {
+                free_vars_prop(p, out);
+            }
+        }
+        Prop::Fn { params, result } => {
+            let mut bound = HashSet::new();
+            for p in params {
+                if let Some(pr) = &p.prop {
+                    let mut sub = HashSet::new();
+                    free_vars_prop(pr, &mut sub);
+                    for v in sub {
+                        if !bound.contains(&v) {
+                            out.insert(v);
+                        }
+                    }
+                }
+                if let Some(name) = &p.name {
+                    bound.insert(name.clone());
+                }
+            }
+            let mut sub = HashSet::new();
+            free_vars_prop(result, &mut sub);
+            for v in sub {
+                if !bound.contains(&v) {
+                    out.insert(v);
+                }
+            }
+        }
+    }
+}
+
+/// Collects all variable names (both free and bound) appearing in `prop`.
+fn all_vars_prop(prop: &Prop, out: &mut HashSet<String>) {
+    match prop {
+        Prop::Bool { expr, .. } => free_vars_expr(expr, out),
+        Prop::Tuple(items) => {
+            for item in items {
+                all_vars_prop(item, out);
+            }
+        }
+        Prop::Enum { cases, .. } => {
+            for (_, p) in cases {
+                all_vars_prop(p, out);
+            }
+        }
+        Prop::Fn { params, result } => {
+            for p in params {
+                if let Some(pr) = &p.prop {
+                    all_vars_prop(pr, out);
+                }
+                if let Some(name) = &p.name {
+                    out.insert(name.clone());
+                }
+            }
+            all_vars_prop(result, out);
+        }
+    }
+}
+
 /// Capture-avoiding substitution of free names in `prop`.
 pub(super) fn subst_prop(prop: &Prop, map: &HashMap<String, Expr>) -> Prop {
     if map.is_empty() {
@@ -373,15 +515,47 @@ pub(super) fn subst_prop(prop: &Prop, map: &HashMap<String, Expr>) -> Prop {
                 .collect(),
         },
         Prop::Fn { params, result } => {
+            let mut used = HashSet::new();
+            all_vars_prop(prop, &mut used);
+            for e in map.values() {
+                free_vars_expr(e, &mut used);
+            }
             let mut inner = map.clone();
             let mut new_params = Vec::with_capacity(params.len());
             for p in params {
                 let prop = p.prop.as_ref().map(|pr| subst_prop(pr, &inner));
-                if let Some(name) = &p.name {
+                let new_name = if let Some(name) = &p.name {
                     inner.remove(name);
-                }
+                    let captured = inner.values().any(|e| {
+                        let mut fvs = HashSet::new();
+                        free_vars_expr(e, &mut fvs);
+                        fvs.contains(name)
+                    });
+                    if captured {
+                        let mut k = 0usize;
+                        let fresh = loop {
+                            let cand = format!("{name}$cap{k}");
+                            if used.insert(cand.clone()) {
+                                break cand;
+                            }
+                            k += 1;
+                        };
+                        inner.insert(
+                            name.clone(),
+                            Expr::Name {
+                                name: fresh.clone(),
+                                pos: Pos::START,
+                            },
+                        );
+                        Some(fresh)
+                    } else {
+                        Some(name.clone())
+                    }
+                } else {
+                    None
+                };
                 new_params.push(PropParam {
-                    name: p.name.clone(),
+                    name: new_name,
                     ty: p.ty.clone(),
                     prop,
                 });
@@ -568,10 +742,14 @@ fn patterns_eq(a: &Pattern, b: &Pattern) -> bool {
 /// Whether two `Prop`s are alpha-equivalent (equal after renaming bound
 /// parameter names of `Prop::Fn`).
 pub(super) fn props_eq(a: &Prop, b: &Prop) -> bool {
+    props_eq_at(a, b, 0)
+}
+
+fn props_eq_at(a: &Prop, b: &Prop, next_id: usize) -> bool {
     match (a, b) {
         (Prop::Bool { expr: e1, .. }, Prop::Bool { expr: e2, .. }) => exprs_alpha_eq(e1, e2),
         (Prop::Tuple(t1), Prop::Tuple(t2)) => {
-            t1.len() == t2.len() && t1.iter().zip(t2).all(|(x, y)| props_eq(x, y))
+            t1.len() == t2.len() && t1.iter().zip(t2).all(|(x, y)| props_eq_at(x, y, next_id))
         }
         (Prop::Enum { def: d1, cases: c1 }, Prop::Enum { def: d2, cases: c2 }) => {
             d1 == d2
@@ -579,7 +757,7 @@ pub(super) fn props_eq(a: &Prop, b: &Prop) -> bool {
                 && c1
                     .iter()
                     .zip(c2)
-                    .all(|((n1, p1), (n2, p2))| n1 == n2 && props_eq(p1, p2))
+                    .all(|((n1, p1), (n2, p2))| n1 == n2 && props_eq_at(p1, p2, next_id))
         }
         (
             Prop::Fn {
@@ -596,13 +774,14 @@ pub(super) fn props_eq(a: &Prop, b: &Prop) -> bool {
             }
             let mut m1 = HashMap::new();
             let mut m2 = HashMap::new();
-            for (k, (a_p, b_p)) in p1.iter().zip(p2).enumerate() {
+            let mut id = next_id;
+            for (a_p, b_p) in p1.iter().zip(p2) {
                 if a_p.ty != b_p.ty {
                     return false;
                 }
                 match (&a_p.prop, &b_p.prop) {
                     (Some(pa), Some(pb)) => {
-                        if !props_eq(&subst_prop(pa, &m1), &subst_prop(pb, &m2)) {
+                        if !props_eq_at(&subst_prop(pa, &m1), &subst_prop(pb, &m2), id) {
                             return false;
                         }
                     }
@@ -610,9 +789,10 @@ pub(super) fn props_eq(a: &Prop, b: &Prop) -> bool {
                     _ => return false,
                 }
                 let canon = Expr::Name {
-                    name: format!("@{k}"),
+                    name: format!("@{id}"),
                     pos: Pos::START,
                 };
+                id += 1;
                 if let Some(n) = &a_p.name {
                     m1.insert(n.clone(), canon.clone());
                 }
@@ -620,7 +800,7 @@ pub(super) fn props_eq(a: &Prop, b: &Prop) -> bool {
                     m2.insert(n.clone(), canon);
                 }
             }
-            props_eq(&subst_prop(r1, &m1), &subst_prop(r2, &m2))
+            props_eq_at(&subst_prop(r1, &m1), &subst_prop(r2, &m2), id)
         }
         _ => false,
     }
@@ -810,6 +990,42 @@ impl<'a> Checker<'a> {
         call: &Call,
         fn_prop: &Prop,
     ) -> Option<Prop> {
+        self.check_prop_call_with_map(body, call, fn_prop)
+            .map(|(res, _)| res)
+    }
+
+    /// Checks a direct call to a top-level proof function `f`, enforcing both
+    /// `f.requires` (with arguments substituted in) and `f.decreases`
+    /// (termination on recursive calls).
+    pub(super) fn check_top_proof_call(
+        &mut self,
+        body: &mut Body<'a>,
+        call: &Call,
+        f: usize,
+    ) -> Option<Prop> {
+        let fn_prop = self.defs.fn_prop_for_call(f)?;
+        let (res, map) = self.check_prop_call_with_map(body, call, &fn_prop)?;
+        let def = &self.defs.file.functions[f];
+        let proof_params = def
+            .params
+            .iter()
+            .filter(|p| p.ty.statement.is_some())
+            .count();
+        for req in def.requires.iter().skip(proof_params) {
+            let goal = subst_expr(req, &map);
+            self.prove_bool_with_arith(body, call.pos, &goal);
+        }
+        let sig = &self.defs.signatures[f];
+        self.call_decreases(body, call, f, sig);
+        Some(res)
+    }
+
+    fn check_prop_call_with_map(
+        &mut self,
+        body: &mut Body<'a>,
+        call: &Call,
+        fn_prop: &Prop,
+    ) -> Option<(Prop, HashMap<String, Expr>)> {
         let Prop::Fn { params, result } = fn_prop else {
             return None;
         };
@@ -858,7 +1074,7 @@ impl<'a> Checker<'a> {
         let res = self.evaluate_prop(body, &res);
         self.assume_prop(body, &res);
         body.expr_props.insert(addr(call), res.clone());
-        Some(res)
+        Some((res, map))
     }
 
     /// Refuses an argument that names a `mut` when passed into a statement.
@@ -920,7 +1136,7 @@ impl<'a> Checker<'a> {
             },
             Expr::Name { name, pos } => {
                 // Local proof in scope?
-                if let Some((_, prop)) = body.props.iter().rev().find(|(n, _)| n == name).cloned() {
+                if let Some(prop) = body.lookup_prop(name) {
                     self.proof_names.insert(addr(expr));
                     if self.check_prop_satisfies(body, *pos, &prop, owed) {
                         body.expr_props.insert(addr(expr), prop.clone());
@@ -1067,7 +1283,7 @@ impl<'a> Checker<'a> {
         }
         match expr {
             Expr::Name { name, pos } => {
-                if let Some((_, prop)) = body.props.iter().rev().find(|(n, _)| n == name).cloned() {
+                if let Some(prop) = body.lookup_prop(name) {
                     self.proof_names.insert(addr(expr));
                     body.expr_props.insert(addr(expr), prop.clone());
                     return Some(prop);
@@ -1126,6 +1342,9 @@ impl<'a> Checker<'a> {
                 None
             }
             Expr::Call(call) => {
+                if let Some(p) = body.expr_props.get(&addr(call)).cloned() {
+                    return Some(p);
+                }
                 // 1. Calling a struct proof field: `s.ordered(i, j, p)`
                 if let Some(Expr::Field { of, .. }) = call.through.as_deref() {
                     let of_ty = self.expr(body, of, &Want::Any);
@@ -1157,12 +1376,7 @@ impl<'a> Checker<'a> {
                 // 2. Calling a local proof-function binding: `f(i, j, p)`
                 if call.qualifier.is_none()
                     && call.through.is_none()
-                    && let Some((_, fn_prop)) = body
-                        .props
-                        .iter()
-                        .rev()
-                        .find(|(n, _)| n == &call.callee)
-                        .cloned()
+                    && let Some(fn_prop) = body.lookup_prop(&call.callee)
                     && matches!(fn_prop, Prop::Fn { .. })
                 {
                     return self.check_prop_call(body, call, &fn_prop);
@@ -1171,9 +1385,8 @@ impl<'a> Checker<'a> {
                 if call.qualifier.is_none()
                     && call.through.is_none()
                     && let Some(f) = self.defs.function(call.name_pos, &call.callee)
-                    && let Some(fn_prop) = self.defs.fn_prop(f)
                 {
-                    return self.check_prop_call(body, call, &fn_prop);
+                    return self.check_top_proof_call(body, call, f);
                 }
                 None
             }
@@ -1206,6 +1419,91 @@ impl<'a> Checker<'a> {
         let props_mark = body.props.len();
         let proofs_mark = body.proofs.len();
         let facts_mark = body.facts.mark();
+        // If any lambda parameter name collides with a free variable of the
+        // expected `Prop::Fn`, bind a fresh alias for the outer variable before
+        // pushing the lambda parameters so the lambda parameter cannot capture
+        // the outer free variable.
+        let mut free_in_owed = HashSet::new();
+        free_vars_prop(owed, &mut free_in_owed);
+        let mut outer_rename = HashMap::new();
+        for (lname, _) in &l.params {
+            if free_in_owed.contains(lname) && !outer_rename.contains_key(lname) {
+                let outer_name = format!("{lname}@outer{}", body.names.len());
+                let outer_ty = body
+                    .names
+                    .iter()
+                    .rev()
+                    .find(|(n, _)| n == lname)
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or(Ty::Unknown);
+                body.names.push((outer_name.clone(), outer_ty.clone()));
+                if matches!(outer_ty, Ty::Int(_)) {
+                    let eq_expr = Expr::Call(Call {
+                        qualifier: Some(("Eq".to_string(), Pos::START)),
+                        callee: "eq".to_string(),
+                        through: None,
+                        pos: Pos::START,
+                        name_pos: Pos::START,
+                        type_args: Vec::new(),
+                        args: vec![
+                            crate::parser::Arg {
+                                name: None,
+                                value: Expr::Name {
+                                    name: outer_name.clone(),
+                                    pos: Pos::START,
+                                },
+                                after: false,
+                                take: None,
+                                mutable: None,
+                                given_back: false,
+                                keeps: false,
+                                written: false,
+                            },
+                            crate::parser::Arg {
+                                name: None,
+                                value: Expr::Name {
+                                    name: lname.clone(),
+                                    pos: Pos::START,
+                                },
+                                after: false,
+                                take: None,
+                                mutable: None,
+                                given_back: false,
+                                keeps: false,
+                                written: false,
+                            },
+                        ],
+                        end: Pos::START,
+                    });
+                    self.assume_prop(
+                        body,
+                        &Prop::Bool {
+                            expr: Box::new(eq_expr),
+                            held: None,
+                        },
+                    );
+                }
+                outer_rename.insert(
+                    lname.clone(),
+                    Expr::Name {
+                        name: outer_name,
+                        pos: Pos::START,
+                    },
+                );
+            }
+        }
+        let renamed_owed = if outer_rename.is_empty() {
+            None
+        } else {
+            Some(subst_prop(owed, &outer_rename))
+        };
+        let (params, result) = match &renamed_owed {
+            Some(Prop::Fn {
+                params: rp,
+                result: rr,
+            }) => (rp.as_slice(), rr.as_ref()),
+            _ => (params, result),
+        };
         let mut rename = HashMap::new();
         for (i, ((lname, lpos), expected_p)) in l.params.iter().zip(params).enumerate() {
             let expected_prop = expected_p.prop.as_ref().map(|p| subst_prop(p, &rename));
@@ -1256,7 +1554,7 @@ impl<'a> Checker<'a> {
                 if let Prop::Bool { held: Some(h), .. } = &ep {
                     body.proofs.push((lname.clone(), h.clone()));
                 }
-                body.props.push((lname.clone(), ep));
+                body.push_prop(lname.clone(), ep);
             }
             if let Some(ename) = &expected_p.name {
                 rename.insert(
@@ -1293,7 +1591,9 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        body.lambdas += 1;
         self.check_proof_stmts(body, &l.body, &expected_res);
+        body.lambdas -= 1;
         body.truncate_names(names_mark);
         body.props.truncate(props_mark);
         body.proofs.truncate(proofs_mark);
@@ -1343,8 +1643,10 @@ impl<'a> Checker<'a> {
                 ty,
                 var: false,
                 value,
+                pos,
                 ..
             } => {
+                let errors_before = self.errors.len();
                 let prop = if let Some(t) = ty
                     && let Some(owed) = self.defs.prop_of(t, body.scope, &[])
                 {
@@ -1359,18 +1661,58 @@ impl<'a> Checker<'a> {
                         body.proofs.push((name.clone(), h.clone()));
                     }
                     body.names.push((name.clone(), Ty::Proof));
-                    body.props.push((name.clone(), p));
+                    body.push_prop(name.clone(), p);
+                } else if self.errors.len() == errors_before {
+                    self.errors.push(Error::new(
+                        *pos,
+                        "a proof block only holds proofs, as a proof is erased",
+                    ));
                 }
+            }
+            Stmt::Define { var: true, pos, .. } => {
+                self.errors.push(Error::new(
+                    *pos,
+                    "a proof cannot define a `mut`, as a proof is erased",
+                ));
             }
             Stmt::Destructure { pattern, value, .. } => {
+                let errors_before = self.errors.len();
                 if let Some(p) = self.infer_proof_expr(body, value) {
                     self.bind_proof_pattern(body, pattern, &p);
+                } else if self.errors.len() == errors_before {
+                    self.errors.push(Error::new(
+                        pattern.pos(),
+                        "a proof block only destructures proofs, as a proof is erased",
+                    ));
                 }
             }
-            Stmt::Expr(e) => {
-                let _ = self.infer_proof_expr(body, e);
+            Stmt::Assign { pos, .. } => {
+                self.errors.push(Error::new(
+                    *pos,
+                    "a proof cannot assign a `mut`, as a proof is erased",
+                ));
             }
-            _ => {}
+            Stmt::Expr(Expr::Return { pos, .. }) => {
+                self.errors.push(Error::new(
+                    *pos,
+                    "a proof cannot `return` a value, as a proof is erased",
+                ));
+            }
+            Stmt::Expr(Expr::Break { pos }) => {
+                self.errors.push(Error::new(
+                    *pos,
+                    "a proof cannot `break`, as a proof is erased",
+                ));
+            }
+            Stmt::Expr(e) => {
+                let errors_before = self.errors.len();
+                if self.infer_proof_expr(body, e).is_none() && self.errors.len() == errors_before {
+                    self.errors.push(Error::new(
+                        e.pos(),
+                        "this is not a proof, and a proof block cannot run code that reaches the executable",
+                    ));
+                }
+            }
         }
     }
 
@@ -1390,7 +1732,7 @@ impl<'a> Checker<'a> {
                     body.proofs.push((name.clone(), h.clone()));
                 }
                 body.names.push((name.clone(), Ty::Proof));
-                body.props.push((name.clone(), p));
+                body.push_prop(name.clone(), p);
             }
             (Pattern::Tuple { items, .. }, Prop::Tuple(props)) if items.len() == props.len() => {
                 for (pat, pr) in items.iter().zip(props) {
@@ -1417,7 +1759,7 @@ impl<'a> Checker<'a> {
                 if let Prop::Bool { held: Some(h), .. } = &p {
                     body.proofs.push((name.clone(), h.clone()));
                 }
-                body.props.push((name.clone(), p));
+                body.push_prop(name.clone(), p);
             }
             (Pattern::Tuple { items, .. }, Prop::Tuple(props)) if items.len() == props.len() => {
                 for (pat, pr) in items.iter().zip(props) {
@@ -1629,7 +1971,8 @@ impl<'a> Checker<'a> {
                     ));
                 }
             }
-            // Check arm body: no runtime effects, no `mut` assignments, no runtime return!
+            // Check arm body: no runtime effects, no `mut` assignments, no
+            // runtime return/break/continue.
             for s in statements(&arm.body) {
                 match s {
                     Stmt::Assign { pos, .. } => {
@@ -1644,23 +1987,41 @@ impl<'a> Checker<'a> {
                             "a `match` on a proof cannot `return` a value, as a proof is erased",
                         ));
                     }
+                    Stmt::Expr(Expr::Break { pos }) => {
+                        self.errors.push(Error::new(
+                            *pos,
+                            "a `match` on a proof cannot `break`, as a proof is erased",
+                        ));
+                    }
                     _ => {}
                 }
             }
             if let Some(target) = &inferred {
                 self.check_proof_stmts(body, &arm.body, target);
-            } else if let Some((Stmt::Expr(last), init)) = arm.body.split_last() {
+            } else if let Some((last, init)) = arm.body.split_last() {
                 for s in init {
                     self.check_proof_step_stmt(body, s);
                 }
-                if let Some(p) = self.infer_proof_expr(body, last) {
-                    inferred = Some(p);
-                } else {
-                    self.errors.push(Error::new(
-                        last.pos(),
-                        "a `match` on a proof gives a proof and no value that reaches the executable",
-                    ));
+                match last {
+                    Stmt::Expr(last) => {
+                        if let Some(p) = self.infer_proof_expr(body, last) {
+                            inferred = Some(p);
+                        } else {
+                            self.errors.push(Error::new(
+                                last.pos(),
+                                "a `match` on a proof gives a proof and no value that reaches the executable",
+                            ));
+                        }
+                    }
+                    _ => {
+                        self.check_proof_step_stmt(body, last);
+                    }
                 }
+            } else {
+                self.errors.push(Error::new(
+                    arm.end,
+                    "a `match` on a proof gives a proof and no value that reaches the executable",
+                ));
             }
             body.truncate_names(names_mark);
             body.props.truncate(props_mark);

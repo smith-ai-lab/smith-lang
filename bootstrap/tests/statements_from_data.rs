@@ -35,6 +35,14 @@ pub const ONCE: &[Test] = &[
         "every_row_of_why_a_statement_is_a_type_compiles_and_is_erased",
         every_row_of_why_a_statement_is_a_type_compiles_and_is_erased,
     ),
+    (
+        "compound_proof_soundness_rejects_capture_shadowing_requires_recursion_and_scope_leaks",
+        compound_proof_soundness_rejects_capture_shadowing_requires_recursion_and_scope_leaks,
+    ),
+    (
+        "proof_match_refuses_non_name_scrutinee_runtime_values_effects_mutation_return_and_missing_arms",
+        proof_match_refuses_non_name_scrutinee_runtime_values_effects_mutation_return_and_missing_arms,
+    ),
 ];
 
 fn accepted(source: &str) -> bool {
@@ -566,4 +574,326 @@ fn main() <console, alloc> {
         .to_string(),
     );
     assert_eq!(lowered(&program), lowered(&bare));
+}
+
+/// Soundness regressions: variable capture in substitution, nested `Prop::Fn`
+/// binder collision, lambda parameter shadowing outer free variables,
+/// `requires` preconditions on proof function values, non-decreasing recursive
+/// `Never` / compound proofs, and `body.props` leaking out of lexical scopes
+/// must all be refused.
+fn compound_proof_soundness_rejects_capture_shadowing_requires_recursion_and_scope_leaks() {
+    // 1. Variable capture in `subst_prop`: `x` substituted with `i` must not
+    // be captured by `fn(i: i32) -> x == i`.
+    let capture = with_header(
+        "fn exploit(x: i32, f: fn(i: i32) -> x == i) -> i32 {
+  f(x + 1)
+  10 / (x - x)
+}
+
+fn trigger(i: i32) -> i32 {
+  exploit(i, fn(i: i32) -> i == i { arith })
+}
+
+fn main() <console, alloc> {
+  print(\"{trigger(1)}\")
+}
+"
+        .to_string(),
+    );
+    assert!(!accepted(&capture), "variable capture must be refused");
+
+    // 2. Nested `Prop::Fn` binder collision in `props_eq`:
+    // `fn(x: i32) -> fn(y: i32) -> y == y` must not match
+    // `fn(u: i32) -> fn(v: i32) -> u == v`.
+    let nested_collision = with_header(
+        "fn inner(x: i32) -> fn(y: i32) -> y == y {
+  fn(y: i32) -> y == y { arith }
+}
+
+fn take_nested(f: fn(u: i32) -> fn(v: i32) -> u == v) -> i32 {
+  g = f(1)
+  g(2)
+  10 / (1 - 1)
+}
+
+fn main() <console, alloc> {
+  print(\"{take_nested(inner)}\")
+}
+"
+        .to_string(),
+    );
+    assert!(
+        !accepted(&nested_collision),
+        "nested binder collision must be refused"
+    );
+
+    // 3. Lambda parameter shadowing an outer free variable in `check_proof_lambda`:
+    // `fn(y: i32) { arith }` must not satisfy `fn(x: i32) -> x == y`.
+    let lambda_shadow = with_header(
+        "fn take_all_eq(y: i32, f: fn(x: i32) -> x == y) -> i32 {
+  f(y + 1)
+  10 / (y - y)
+}
+
+fn trigger(y: i32) -> i32 {
+  take_all_eq(y, fn(y: i32) { arith })
+}
+
+fn main() <console, alloc> {
+  print(\"{trigger(1)}\")
+}
+"
+        .to_string(),
+    );
+    assert!(
+        !accepted(&lambda_shadow),
+        "lambda parameter shadowing outer free var must be refused"
+    );
+
+    // 4. `Defs::fn_prop` must not drop `requires` preconditions.
+    let dropped_requires = with_header(
+        "fn fake(x: i32) -> x > 0
+  requires x > 0
+{ arith }
+
+fn take_all_pos(f: fn(z: i32) -> z > 0) -> i32 {
+  f(0)
+  10 / 0
+}
+
+fn main() <console, alloc> {
+  print(\"{take_all_pos(fake)}\")
+}
+"
+        .to_string(),
+    );
+    assert!(
+        !accepted(&dropped_requires),
+        "proof function with `requires` must not satisfy unconditional fn type"
+    );
+
+    // 5a. Recursive `Never` with non-decreasing `decreases` must be refused.
+    let non_decreasing_never = with_header(
+        "enum Never {}
+
+fn loop_never(n: Nat) -> Never
+  decreases n
+{
+  loop_never(n)
+}
+
+fn bad() -> i32 {
+  n = loop_never(1)
+  p: 0 > 0 = n
+  10 / 0
+}
+
+fn main() <console, alloc> {
+  print(\"{bad()}\")
+}
+"
+        .to_string(),
+    );
+    assert!(
+        !accepted(&non_decreasing_never),
+        "non-decreasing recursive Never must be refused"
+    );
+
+    // 5b. Recursive `Never` without `decreases` must be refused.
+    let no_decreases_never = with_header(
+        "enum Never {}
+
+fn loop_never(n: Nat) -> Never {
+  loop_never(n)
+}
+
+fn main() <console, alloc> {
+  print(\"{1}\")
+}
+"
+        .to_string(),
+    );
+    assert!(
+        !accepted(&no_decreases_never),
+        "recursive Never without decreases must be refused"
+    );
+
+    // 6. `body.props` must not leak out of a `match check(...)` arm into `.none`.
+    let scope_leak = with_header(
+        "fn take_pair(x: i32, pair: (x > 0, x > 0)) -> i32 {
+  10 / x
+}
+
+fn bad(x: i32) -> i32 {
+  match check(x > 0) {
+    .some(p) { 0 }
+    .none { take_pair(x, (p, p)) }
+  }
+}
+
+fn main() <console, alloc> {
+  print(\"{bad(0)}\")
+}
+"
+        .to_string(),
+    );
+    assert!(
+        !accepted(&scope_leak),
+        "proof bound in .some(p) must not leak into .none"
+    );
+}
+
+/// Proof `match` refuses non-name proof scrutinees returning runtime values,
+/// effectful calls, `mut` assignments, `return`, and non-exhaustive arms —
+/// cleanly with diagnostics and no compiler panic.
+fn proof_match_refuses_non_name_scrutinee_runtime_values_effects_mutation_return_and_missing_arms() {
+    // 7. Non-name scrutinee (`make_either(x, p)`) returning a runtime value.
+    let non_name_scrutinee = with_header(
+        "enum Either[P, Q] {
+  left: P
+  right: Q
+}
+
+fn make_either(x: i32, p: x > 0) -> Either[x > 0, x < 0] {
+  .left(p)
+}
+
+fn bad(x: i32, p: x > 0) -> i32 {
+  match make_either(x, p) {
+    .left(a) { 1 }
+    .right(b) { 2 }
+  }
+}
+
+fn main() <console, alloc> {
+  match check(1 > 0) {
+    .some(p) { print(\"{bad(1, p)}\") }
+    .none { print(\"0\") }
+  }
+}
+"
+        .to_string(),
+    );
+    assert!(
+        !accepted(&non_name_scrutinee),
+        "proof match on call returning runtime value must be refused"
+    );
+
+    // 8a. Effectful call (`print`) inside a proof `match` arm must be refused
+    // cleanly without panicking.
+    let effectful_arm = with_header(
+        "enum Either[P, Q] {
+  left: P
+  right: Q
+}
+
+fn bad(x: i32, e: Either[x > 5, x > 0]) <console, alloc> {
+  match e {
+    .left(p) {
+      print(\"leaked\")
+      p
+    }
+    .right(q) { q }
+  }
+}
+
+fn main() <console, alloc> {
+  match check(6 > 5) {
+    .some(p) { bad(6, .left(p)) }
+    .none {}
+  }
+}
+"
+        .to_string(),
+    );
+    assert!(
+        !accepted(&effectful_arm),
+        "effectful call in proof match arm must be refused"
+    );
+
+    // 8b. `mut` assignment inside a proof `match` arm must be refused.
+    let mut_assign_arm = with_header(
+        "enum Either[P, Q] {
+  left: P
+  right: Q
+}
+
+fn bad(x: i32, e: Either[x > 5, x > 0]) -> i32 {
+  mut out = 0
+  match e {
+    .left(p) {
+      out = 1
+      p
+    }
+    .right(q) { q }
+  }
+  out
+}
+
+fn main() <console, alloc> {
+  match check(6 > 5) {
+    .some(p) { print(\"{bad(6, .left(p))}\") }
+    .none { print(\"0\") }
+  }
+}
+"
+        .to_string(),
+    );
+    assert!(
+        !accepted(&mut_assign_arm),
+        "mut assignment in proof match arm must be refused"
+    );
+
+    // 8c. `return` inside a proof `match` arm must be refused.
+    let return_arm = with_header(
+        "enum Either[P, Q] {
+  left: P
+  right: Q
+}
+
+fn bad(x: i32, e: Either[x > 5, x > 0]) -> i32 {
+  match e {
+    .left(p) { return 1 }
+    .right(q) { return 2 }
+  }
+  0
+}
+
+fn main() <console, alloc> {
+  match check(6 > 5) {
+    .some(p) { print(\"{bad(6, .left(p))}\") }
+    .none { print(\"0\") }
+  }
+}
+"
+        .to_string(),
+    );
+    assert!(
+        !accepted(&return_arm),
+        "return in proof match arm must be refused"
+    );
+
+    // 8d. Non-exhaustive proof `match` (missing `.right`) must be refused.
+    let missing_arm = with_header(
+        "enum Either[P, Q] {
+  left: P
+  right: Q
+}
+
+fn bad(x: i32, e: Either[x > 5, x > 0]) -> x > 0 {
+  match e {
+    .left(p) { arith }
+  }
+}
+
+fn main() <console, alloc> {
+  print(\"{1}\")
+}
+"
+        .to_string(),
+    );
+    assert!(
+        !accepted(&missing_arm),
+        "non-exhaustive proof match must be refused"
+    );
 }

@@ -3544,12 +3544,7 @@ impl<'a> Checker<'a> {
             return true;
         }
         if let Expr::Name { name, .. } = arg
-            && body
-                .props
-                .iter()
-                .rev()
-                .find(|(n, _)| n == name)
-                .is_some_and(|(_, p)| p.is_never())
+            && body.lookup_prop(name).is_some_and(|p| p.is_never())
         {
             self.proof_names.insert(addr(arg));
             return true;

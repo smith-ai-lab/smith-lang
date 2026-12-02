@@ -8061,9 +8061,10 @@ struct Body<'a> {
     /// What each call of a proof function proved, by the address of the call,
     /// for the name the call is bound to or the parameter it is passed for.
     call_proofs: HashMap<usize, Held>,
-    /// Compound statements in scope, each by its name (boolean statements,
-    /// tuples of proofs, proof enums, `Never`, and proof functions).
-    props: Vec<(String, statements::Prop)>,
+    /// Compound statements in scope, each by its place in `names` and name
+    /// (boolean statements, tuples of proofs, proof enums, `Never`, and proof
+    /// functions).
+    props: Vec<(usize, String, statements::Prop)>,
     /// The `Prop` of each proof expression checked in this body, by address.
     expr_props: HashMap<usize, statements::Prop>,
     /// The names that are a part of a parameter, each by its place among the
@@ -8119,10 +8120,32 @@ impl<'a> Checker<'a> {
 
 impl<'a> Body<'a> {
     /// Leaves only the first `n` names defined, and forgets that a name
-    /// left out is a part of a parameter.
+    /// left out is a part of a parameter or a proof in scope.
     fn truncate_names(&mut self, n: usize) {
         self.names.truncate(n);
         self.parts.retain(|&(at, _)| at < n);
+        self.props.retain(|(at, _, _)| *at < n);
+    }
+
+    /// Records a compound statement `prop` for the most recently bound `name`.
+    pub(super) fn push_prop(&mut self, name: String, prop: statements::Prop) {
+        let at = self
+            .names
+            .iter()
+            .rposition(|(n, _)| n == &name)
+            .unwrap_or(self.names.len());
+        self.props.push((at, name, prop));
+    }
+
+    /// Looks up the compound statement of `name` in the current lexical scope,
+    /// returning `None` if `name` is not in scope or was shadowed by a non-proof.
+    pub(super) fn lookup_prop(&self, name: &str) -> Option<statements::Prop> {
+        let active = self.names.iter().rposition(|(n, _)| n == name)?;
+        self.props
+            .iter()
+            .rev()
+            .find(|(at, n, _)| *at == active && n == name)
+            .map(|(_, _, p)| p.clone())
     }
 
     /// Defines the names a pattern binds, each with its type and whether it
@@ -9246,7 +9269,7 @@ impl<'a> Checker<'a> {
                                         {
                                             body.proofs.push((name.clone(), h.clone()));
                                         }
-                                        body.props.push((name.clone(), prop));
+                                        body.push_prop(name.clone(), prop);
                                     }
                                 }
                             }
@@ -9459,9 +9482,7 @@ impl<'a> Checker<'a> {
                     read
                 } else if let Some((_, ty)) = body.names.iter().rfind(|(n, _)| n == name) {
                     let ty = ty.clone();
-                    if let Some((_, prop)) =
-                        body.props.iter().rev().find(|(n, _)| n == name).cloned()
-                    {
+                    if let Some(prop) = body.lookup_prop(name) {
                         self.proof_names.insert(addr(expr));
                         body.expr_props.insert(addr(expr), prop);
                     }
@@ -9748,13 +9769,13 @@ impl<'a> Checker<'a> {
             body.names.push((name.clone(), Ty::Proof));
             let held = self.held(body, &m.of);
             body.proofs.push((name.clone(), held.clone()));
-            body.props.push((
+            body.push_prop(
                 name.clone(),
                 statements::Prop::Bool {
                     expr: Box::new(m.of.clone()),
                     held: Some(held),
                 },
-            ));
+            );
         }
     }
 

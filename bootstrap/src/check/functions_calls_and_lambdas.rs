@@ -17,7 +17,13 @@ impl<'a> Checker<'a> {
     /// rule, with the measure the callee states, and the goal that cannot be
     /// proven is kept: it is a mistake only when the callee calls the function
     /// back, as `recursion` finds.
-    fn call_decreases(&mut self, body: &mut Body<'a>, call: &Call, callee: usize, sig: &Signature) {
+    pub(super) fn call_decreases(
+        &mut self,
+        body: &mut Body<'a>,
+        call: &Call,
+        callee: usize,
+        sig: &Signature,
+    ) {
         let defs = self.defs;
         let Some(own) = body.f else { return };
         let target = &*defs.file.functions[callee];
@@ -32,7 +38,11 @@ impl<'a> Checker<'a> {
                 return;
             }
             // A proof is never run, so what it does last costs nothing.
-            if !tail_positions(own).contains(&call.pos) && !body.contract && !is_proof(own) {
+            if !tail_positions(own).contains(&call.pos)
+                && !body.contract
+                && !is_proof(own)
+                && !defs.is_proof_ty(&body.gives)
+            {
                 self.needs_named(
                     body,
                     "alloc",
@@ -1181,7 +1191,7 @@ impl<'a> Checker<'a> {
         // Calling a local proof-function binding, as `ordered(i, j, p)`.
         if call.qualifier.is_none()
             && call.through.is_none()
-            && let Some((_, fn_prop)) = body.props.iter().rev().find(|(n, _)| n == name).cloned()
+            && let Some(fn_prop) = body.lookup_prop(name)
             && matches!(fn_prop, statements::Prop::Fn { .. })
         {
             if let Some(res) = self.check_prop_call(body, call, &fn_prop) {
@@ -1194,9 +1204,8 @@ impl<'a> Checker<'a> {
             && call.through.is_none()
             && let Some(f) = defs.function(call.name_pos, name)
             && defs.is_compound_proof_fn(f)
-            && let Some(fn_prop) = defs.fn_prop(f)
         {
-            if let Some(res) = self.check_prop_call(body, call, &fn_prop) {
+            if let Some(res) = self.check_top_proof_call(body, call, f) {
                 return self.prop_ty(&res);
             }
             return Ty::Proof;

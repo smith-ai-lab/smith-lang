@@ -279,7 +279,7 @@ impl<'a> Checker<'a> {
     pub(super) fn match_expr(&mut self, body: &mut Body<'a>, m: &Match, want: &Want) -> Ty {
         let defs = self.defs;
         if let Expr::Name { name, pos } = &m.of {
-            if let Some((_, prop)) = body.props.iter().rev().find(|(n, _)| n == name).cloned() {
+            if let Some(prop) = body.lookup_prop(name) {
                 if matches!(prop, statements::Prop::Enum { .. }) && matches!(m.form, Form::Match) {
                     // A `match` on a proof enum may use each case's statement
                     // in its arm, and gives no value that reaches the executable.
@@ -340,6 +340,37 @@ impl<'a> Checker<'a> {
         };
         let errors = self.errors.len();
         let mut of = self.expr(body, &m.of, &split);
+        if defs.is_proof_ty(&of) {
+            if matches!(m.form, Form::Match) && matches!(of, Ty::Enum(..)) {
+                if let Want::Ty(t) = want
+                    && !t.unknown()
+                    && !defs.is_proof_ty(t)
+                    && *t != Ty::Nothing
+                {
+                    self.errors.push(Error::new(
+                        m.of.pos(),
+                        format!(
+                            "this is a proof, which is erased, so no `match` picks a value of {} by it",
+                            defs.describe(t, body.scope)
+                        ),
+                    ));
+                    return Ty::Unknown;
+                }
+                let res = self.check_proof_match(body, m, None);
+                return match res {
+                    Some(p) => self.prop_ty(&p),
+                    None => Ty::Nothing,
+                };
+            }
+            self.errors.push(
+                Error::new(
+                    m.of.pos(),
+                    "this is a proof, which is erased, so no `match` or `if` picks a value by it",
+                )
+                .with_fix("test the statement with `check`, which gives the proof where it holds"),
+            );
+            return Ty::Unknown;
+        }
         // A `try` that is refused still gives what the step holds when it
         // succeeds, so that what a block of it gives is known.
         if matches!(m.form, Form::Try)
