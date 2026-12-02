@@ -806,10 +806,22 @@ fn props_eq_at(a: &Prop, b: &Prop, next_id: usize) -> bool {
     }
 }
 
+/// Strips synthetic compiler suffixes (`@outerN`, `$capN`) so user-facing
+/// diagnostics always show the original source name.
+pub(super) fn clean_name(n: &str) -> Option<String> {
+    if let Some((base, _)) = n.split_once("@outer") {
+        Some(base.to_string())
+    } else if let Some((base, _)) = n.split_once("$cap") {
+        Some(base.to_string())
+    } else {
+        None
+    }
+}
+
 /// Human-readable form of a `Prop` for diagnostics.
 pub(super) fn written_prop(prop: &Prop, defs: &Defs) -> String {
     match prop {
-        Prop::Bool { expr, .. } => proof::written_contract(&|_| None, expr),
+        Prop::Bool { expr, .. } => proof::written_contract(&clean_name, expr),
         Prop::Tuple(items) => {
             let parts: Vec<String> = items.iter().map(|p| written_prop(p, defs)).collect();
             format!("({})", parts.join(", "))
@@ -835,7 +847,10 @@ pub(super) fn written_prop(prop: &Prop, defs: &Defs) -> String {
                         None => defs.describe(&p.ty, &Scope::default()),
                     };
                     match &p.name {
-                        Some(n) => format!("{n}: {ty}"),
+                        Some(n) => {
+                            let shown = clean_name(n);
+                            format!("{}: {ty}", shown.as_deref().unwrap_or(n))
+                        }
                         None => ty,
                     }
                 })
@@ -990,13 +1005,16 @@ impl<'a> Checker<'a> {
         call: &Call,
         fn_prop: &Prop,
     ) -> Option<Prop> {
-        self.check_prop_call_with_map(body, call, fn_prop)
-            .map(|(res, _)| res)
+        let (res, _) = self.check_prop_call_args(body, call, fn_prop)?;
+        let res = self.evaluate_prop(body, &res);
+        self.assume_prop(body, &res);
+        body.expr_props.insert(addr(call), res.clone());
+        Some(res)
     }
 
     /// Checks a direct call to a top-level proof function `f`, enforcing both
     /// `f.requires` (with arguments substituted in) and `f.decreases`
-    /// (termination on recursive calls).
+    /// (termination on recursive calls) *before* assuming the callee's result.
     pub(super) fn check_top_proof_call(
         &mut self,
         body: &mut Body<'a>,
@@ -1004,7 +1022,7 @@ impl<'a> Checker<'a> {
         f: usize,
     ) -> Option<Prop> {
         let fn_prop = self.defs.fn_prop_for_call(f)?;
-        let (res, map) = self.check_prop_call_with_map(body, call, &fn_prop)?;
+        let (res, map) = self.check_prop_call_args(body, call, &fn_prop)?;
         let def = &self.defs.file.functions[f];
         let proof_params = def
             .params
@@ -1017,10 +1035,13 @@ impl<'a> Checker<'a> {
         }
         let sig = &self.defs.signatures[f];
         self.call_decreases(body, call, f, sig);
+        let res = self.evaluate_prop(body, &res);
+        self.assume_prop(body, &res);
+        body.expr_props.insert(addr(call), res.clone());
         Some(res)
     }
 
-    fn check_prop_call_with_map(
+    fn check_prop_call_args(
         &mut self,
         body: &mut Body<'a>,
         call: &Call,
@@ -1071,9 +1092,6 @@ impl<'a> Checker<'a> {
             }
         }
         let res = subst_prop(result, &map);
-        let res = self.evaluate_prop(body, &res);
-        self.assume_prop(body, &res);
-        body.expr_props.insert(addr(call), res.clone());
         Some((res, map))
     }
 
