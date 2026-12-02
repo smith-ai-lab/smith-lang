@@ -666,7 +666,11 @@ impl<'a> Lowering<'a> {
                 unreachable!("checked")
             };
             let magnitude = *magnitude as i128;
-            let number = if *negative { -magnitude } else { magnitude };
+            let number = if *negative {
+                magnitude.wrapping_neg()
+            } else {
+                magnitude
+            };
             bytes.extend_from_slice(&number.to_le_bytes()[..width]);
         }
         let count = out.int(form::Bits::B64, items.len() as i128);

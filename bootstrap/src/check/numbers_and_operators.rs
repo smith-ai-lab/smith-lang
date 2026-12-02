@@ -214,12 +214,29 @@ impl Int {
     pub(super) fn name(self) -> String {
         match self.size_name() {
             Some(name) => name.to_string(),
-            None if self.above == 0 => format!("{}..{}", self.min, self.max + 1),
+            None if self.above == 0 => match self.max.checked_add(1) {
+                Some(end) => format!("{}..{end}", self.min),
+                None => format!("{}..170141183460469231731687303715884105728", self.min),
+            },
             None => match self.top().size.checked_add(1) {
                 Some(end) => format!("{}..{end}", self.min),
                 None => format!("{}..340282366920938463463374607431768211456", self.min),
             },
         }
+    }
+
+    /// The greatest number of the range written out.
+    pub(super) fn max_text(self) -> String {
+        if self.above == 0 {
+            self.max.to_string()
+        } else {
+            self.top().size.to_string()
+        }
+    }
+
+    /// Whether `self` holds a number above every number of `other`.
+    pub(super) fn above_max(self, other: Int) -> bool {
+        other.top().less(self.top())
     }
 
     /// The type a name written in a file stands for: `Int` is `i64`, `Nat`
@@ -279,8 +296,14 @@ impl Int {
     /// The range as `a..b`, which is how it is said to be a range.
     fn range(self) -> String {
         match self.above {
-            0 => format!("{}..{}", self.min, self.max + 1),
-            _ => self.name(),
+            0 => match self.max.checked_add(1) {
+                Some(end) => format!("{}..{end}", self.min),
+                None => format!("{}..170141183460469231731687303715884105728", self.min),
+            },
+            _ => match self.top().size.checked_add(1) {
+                Some(end) => format!("{}..{end}", self.min),
+                None => format!("{}..340282366920938463463374607431768211456", self.min),
+            },
         }
     }
 
@@ -909,11 +932,11 @@ impl<'a> Checker<'a> {
                     ..
                 } = value
                 {
-                    let n = match negative {
-                        true => -(*magnitude as i128),
-                        false => *magnitude as i128,
+                    let edge = Edge {
+                        negative: *negative && *magnitude != 0,
+                        size: *magnitude,
                     };
-                    if let Some(own) = Int::between(n, n)
+                    if let Some(own) = Int::between_bounds(edge, edge)
                         && (!var || !int.holds(own))
                         && !expr_is_wide_character(value, *magnitude)
                     {
@@ -1549,18 +1572,14 @@ impl<'a> Checker<'a> {
                 Some(at) => format!(", as the use at {}:{} needs", at.line, at.col),
                 None => String::new(),
             };
-            let max = if int.above == 0 {
-                int.max().to_string()
-            } else {
-                int.top().size.to_string()
-            };
             self.errors.push(Error::new(
                 pos,
                 format!(
-                    "`{}` does not fit `{}`{because}, which holds {} to {max}",
+                    "`{}` does not fit `{}`{because}, which holds {} to {}",
                     written_expr(expr),
                     self.defs.text(&Ty::Int(int), &Scope::default()),
                     int.min(),
+                    int.max_text(),
                 ),
             ));
         }
