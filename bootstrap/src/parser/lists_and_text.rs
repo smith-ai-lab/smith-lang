@@ -57,6 +57,7 @@ fn interpolated(
             keeps: false,
             take: None,
             written: false,
+            piped: None,
         }],
         end: pos,
     }))
@@ -93,7 +94,7 @@ impl Parser<'_> {
             return self.piece(of, None, at);
         }
         let in_index = std::mem::replace(&mut self.in_index, true);
-        let index = self.either();
+        let index = self.pipe();
         self.in_index = in_index;
         let mut index = index?;
         if self.tok() == &Tok::Punct("..") {

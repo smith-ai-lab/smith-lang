@@ -1423,6 +1423,9 @@ impl<'a> Checker<'a> {
                 })
         });
         if let Some(f) = named.or_else(|| defs.function(call.name_pos, name)) {
+            if named.is_some() && self.passed_mut_to_function(body, call, f) {
+                return self.unknown_call(body, call);
+            }
             let sig = &defs.signatures[f];
             // `quiet` waits for tasks that no handle names, which the language
             // does not give a program: it is for the servers of the library.

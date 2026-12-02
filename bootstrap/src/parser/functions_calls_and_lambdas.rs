@@ -723,6 +723,7 @@ impl Parser<'_> {
             keeps: false,
             take: None,
             written: false,
+            piped: None,
         }))
     }
 
@@ -883,6 +884,7 @@ impl Parser<'_> {
             keeps: false,
             take,
             written: true,
+            piped: None,
         })
     }
 }

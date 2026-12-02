@@ -65,13 +65,21 @@ pub(super) fn old_name<'e>(defs: &Defs, call: &'e Call) -> Option<&'e str> {
 }
 
 /// The parameter an argument is given to: its name, whether it is marked
-/// `mut`, and, for a parameter a lambda may be passed to, how the lambda
-/// marks its own.
+/// `mut`, whether it is marked `take`, and, for a parameter a lambda may be
+/// passed to, how the lambda marks its own.
 #[derive(Clone)]
 struct Marked {
     name: String,
     mutable: bool,
+    take: bool,
     lambda: Option<LambdaMarks>,
+}
+
+/// A resolved callee whose parameters are checked directly.
+#[derive(Clone, Copy)]
+enum Target {
+    Trait(usize, usize),
+    Function(usize),
 }
 
 /// How a lambda passed where a function is needed marks its parameters:
@@ -228,7 +236,20 @@ impl<'a> Checker<'a> {
         fi: usize,
     ) -> bool {
         let before = self.errors.len();
-        self.mut_mistakes(body, call, Some((k, fi)));
+        self.mut_mistakes(body, call, Some(Target::Trait(k, fi)));
+        self.errors.len() > before
+    }
+
+    /// Checks a call of the resolved function `f`, such as one held in a local
+    /// or a field, as `passed_mut` checks a direct call.
+    pub(super) fn passed_mut_to_function(
+        &mut self,
+        body: &Body<'a>,
+        call: &Call,
+        f: usize,
+    ) -> bool {
+        let before = self.errors.len();
+        self.mut_mistakes(body, call, Some(Target::Function(f)));
         self.errors.len() > before
     }
 
@@ -240,7 +261,7 @@ impl<'a> Checker<'a> {
         &self,
         body: &Body<'a>,
         call: &Call,
-        trait_fn: Option<(usize, usize)>,
+        target: Option<Target>,
     ) -> Option<Vec<Option<Marked>>> {
         let defs = self.defs;
         let unknown = vec![None; call.args.len()];
@@ -254,17 +275,21 @@ impl<'a> Checker<'a> {
                         Some(Marked {
                             name: p.name.clone(),
                             mutable: p.mutable,
+                            take: p.take,
                             lambda: lambda_marks(p),
                         })
                     })
                     .collect(),
             )
         };
-        if let Some((k, fi)) = trait_fn {
-            return by_sig(
-                &defs.trait_sigs[k][fi],
-                &defs.file.traits[k].functions[fi].params,
-            );
+        if let Some(target) = target {
+            return match target {
+                Target::Trait(k, fi) => by_sig(
+                    &defs.trait_sigs[k][fi],
+                    &defs.file.traits[k].functions[fi].params,
+                ),
+                Target::Function(f) => by_sig(&defs.signatures[f], &defs.file.functions[f].params),
+            };
         }
         if call.through.is_some() {
             return Some(unknown);
@@ -272,15 +297,15 @@ impl<'a> Checker<'a> {
         if body.names.iter().any(|(n, _)| *n == call.callee) {
             // A parameter of a function type is called with its arguments in
             // the order of its parameters.
-            let muts = (body.f.into_iter().flat_map(|f| &f.params))
-                .find(|p| p.name == call.callee && p.ty.function)
-                .map(|p| &p.muts);
-            return Some(match muts {
-                Some(muts) if call.qualifier.is_none() => (call.args.iter().enumerate())
+            let fn_param = (body.f.into_iter().flat_map(|f| &f.params))
+                .find(|p| p.name == call.callee && p.ty.function);
+            return Some(match fn_param {
+                Some(p) if call.qualifier.is_none() => (call.args.iter().enumerate())
                     .map(|(i, a)| {
                         Some(Marked {
                             name: written_expr(&a.value),
-                            mutable: *muts.get(i)?,
+                            mutable: *p.muts.get(i)?,
+                            take: *p.takes.get(i)?,
                             lambda: None,
                         })
                     })
@@ -301,6 +326,7 @@ impl<'a> Checker<'a> {
                         Some(Marked {
                             name: op.clone(),
                             mutable: false,
+                            take: false,
                             lambda: Some(operation_marks(f)),
                         })
                     })
@@ -325,6 +351,27 @@ impl<'a> Checker<'a> {
                                 written_expr(&a.value)
                             },
                             mutable: i == 0,
+                            take: i == 0,
+                            lambda: None,
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        // `freeze` and `std.text.finish`, which the compiler builds, take the
+        // list they are given, as their signatures in `std.list` say.
+        if is_freeze(defs, call) && !body.contract {
+            return Some(
+                (call.args.iter().enumerate())
+                    .map(|(i, a)| {
+                        Some(Marked {
+                            name: if i == 0 {
+                                "list".into()
+                            } else {
+                                written_expr(&a.value)
+                            },
+                            mutable: false,
+                            take: i == 0,
                             lambda: None,
                         })
                     })
@@ -392,9 +439,9 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn mut_mistakes(&mut self, body: &Body<'a>, call: &Call, trait_fn: Option<(usize, usize)>) {
+    fn mut_mistakes(&mut self, body: &Body<'a>, call: &Call, target: Option<Target>) {
         let defs = self.defs;
-        let Some(params) = self.marked_params(body, call, trait_fn) else {
+        let Some(params) = self.marked_params(body, call, target) else {
             return;
         };
         self.lambda_mistakes(call, &params);
@@ -407,6 +454,37 @@ impl<'a> Checker<'a> {
         let mut places: Vec<Place> = Vec::new();
         for (arg, param) in call.args.iter().zip(&params) {
             let changed = param.as_ref().is_some_and(|p| p.mutable);
+            let taken = param.as_ref().is_some_and(|p| p.take);
+            if let Some(at) = arg.piped
+                && (changed || taken)
+            {
+                let mut fixed = call.clone();
+                if let Some(first) = fixed.args.first_mut() {
+                    if changed {
+                        first.mutable = Some(first.value.pos());
+                    } else if matches!(
+                        &first.value,
+                        Expr::Name { .. } | Expr::Field { .. } | Expr::Index { .. }
+                    ) {
+                        first.take = Some(first.value.pos());
+                    }
+                }
+                let names = |_: usize, a: &Arg| a.name.as_ref().map(|(n, _)| n.clone());
+                let fix = format!("write `{}`", self.call_written(&fixed, &names));
+                let kind = if changed { "mut" } else { "take" };
+                let param_name = &param.as_ref().expect("changed or taken").name;
+                self.errors.push(
+                    Error::new(
+                        at,
+                        format!(
+                            "`|>` cannot pass `{}` to `{callee}`, because `{param_name}` is `{kind}` and `{kind}` must be written explicitly",
+                            written_expr(&arg.value),
+                        ),
+                    )
+                    .with_fix(fix),
+                );
+                continue;
+            }
             match arg.mutable {
                 None if changed => {
                     unmarked = unmarked.or(Some((arg, &param.as_ref().expect("changed").name)));

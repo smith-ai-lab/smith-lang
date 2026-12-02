@@ -501,6 +501,7 @@ fn plain(value: Expr) -> Arg {
         keeps: false,
         take: None,
         written: false,
+        piped: None,
     }
 }
 

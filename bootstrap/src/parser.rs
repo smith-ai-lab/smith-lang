@@ -778,6 +778,9 @@ pub struct Arg {
     /// `take` can be written before it, and not a lambda after the call,
     /// or an argument the parser makes.
     pub written: bool,
+    /// Where `|>` piped this argument into the call, if it was piped:
+    /// a piped argument cannot be `mut` or `take`.
+    pub piped: Option<Pos>,
 }
 
 /// Parses a file into its definitions.
@@ -2255,11 +2258,56 @@ impl Parser<'_> {
     }
 
     fn expr_inside(&mut self) -> Result<Expr, Error> {
-        let expr = self.either()?;
+        let expr = self.pipe()?;
         if continues_expression(self.tok()) {
             return Err(self.continuation());
         }
         Ok(expr)
+    }
+
+    /// Parses operands joined by `|>`, which groups to the left and pipes the
+    /// left side as the first positional argument of the call on the right.
+    pub(super) fn pipe(&mut self) -> Result<Expr, Error> {
+        let mut left = self.either()?;
+        while self.pipe_follows() {
+            self.skip_newlines();
+            let op_pos = self.pos();
+            self.bump();
+            self.skip_newlines();
+            let right = self.either()?;
+            let Expr::Call(mut call) = right else {
+                return Err(Error::new(
+                    right.pos(),
+                    "`|>` pipes into a function call, not this expression",
+                )
+                .with_fix("write a call with parentheses on the right of `|>`, as `x |> f()`"));
+            };
+            call.args.insert(
+                0,
+                Arg {
+                    name: None,
+                    value: left,
+                    after: false,
+                    mutable: None,
+                    given_back: false,
+                    keeps: false,
+                    take: None,
+                    written: false,
+                    piped: Some(op_pos),
+                },
+            );
+            left = Expr::Call(call);
+        }
+        Ok(left)
+    }
+
+    /// Whether `|>` follows, on this line or after line breaks.
+    fn pipe_follows(&self) -> bool {
+        let mut at = self.at;
+        while matches!(self.tokens.get(at).map(|t| &t.tok), Some(Tok::Newline)) {
+            at += 1;
+        }
+        matches!(self.tokens.get(at).map(|t| &t.tok), Some(Tok::Punct("|>")))
     }
 
     /// Parses operands joined by `or`.
