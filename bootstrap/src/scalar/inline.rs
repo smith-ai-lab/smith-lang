@@ -40,15 +40,47 @@ pub fn inline(program: Program) -> Program {
     let (data, main) = (program.data, program.main);
     let mut pending: Vec<Option<Function>> = program.functions.into_iter().map(Some).collect();
     let mut done: Vec<Option<Function>> = pending.iter().map(|_| None).collect();
+    let mut replaced = vec![false; pending.len()];
+    let mut min_size = vec![0usize; pending.len()];
+    // Decide which functions are replaced, callees first. A single-site
+    // function is always replaced and stays in `pending` until its caller is
+    // built; a multi-site function is only materialized here when its lower
+    // bound is small enough that it might fit `LEAF_BOUND`.
     for &f in &order {
-        let function = inlined(pending[f].take().unwrap(), &mut done, &sites);
-        done[f] = Some(function);
+        let func = pending[f].as_ref().unwrap();
+        min_size[f] = min_inlined_size(func, &replaced, &min_size);
+        if func.cold {
+            continue;
+        }
+        if sites[f] == 1 {
+            replaced[f] = true;
+        } else if sites[f] > 1 && min_size[f] <= LEAF_BOUND {
+            let mut inliner = Inliner {
+                pending: &mut pending,
+                done: &done,
+                sites: &sites,
+                replaced: &replaced,
+            };
+            let materialized = inliner.materialize(f);
+            replaced[f] = is_small(&materialized);
+            done[f] = Some(materialized);
+        }
     }
-    // What is left is what `main` still calls, in the order of the program.
+    // Materialize what `main` still calls, in one top-down walk per kept
+    // function so a chain of single-site callees is shifted once.
     let mut kept = vec![false; done.len()];
     kept[main] = true;
     let mut stack = vec![main];
     while let Some(f) = stack.pop() {
+        if done[f].is_none() {
+            let mut inliner = Inliner {
+                pending: &mut pending,
+                done: &done,
+                sites: &sites,
+                replaced: &replaced,
+            };
+            done[f] = Some(inliner.materialize(f));
+        }
         for callee in calls(done[f].as_ref().unwrap()) {
             if !kept[callee] {
                 kept[callee] = true;
@@ -112,6 +144,36 @@ fn is_small(f: &Function) -> bool {
     size <= BOUND || (size <= LEAF_BOUND && calls(f).is_empty())
 }
 
+/// A lower bound on `size(f)` after every replaced call in `f` is inlined.
+/// Replacing a call removes the call instruction, adds a continuation block
+/// end, and inserts the callee's blocks; `chained` may truncate a landing
+/// block from `Resume` onward, never the block itself.
+fn min_inlined_size(f: &Function, replaced: &[bool], min_size: &[usize]) -> usize {
+    let mut total = 0usize;
+    for b in &f.blocks {
+        total += 1;
+        for i in &b.instructions {
+            if matches!(
+                i.op,
+                Op::System {
+                    call: System::Resume,
+                    ..
+                }
+            ) {
+                break;
+            }
+            if let Op::Call { function, .. } = i.op
+                && replaced[function]
+            {
+                total = total.saturating_add(min_size[function]);
+                continue;
+            }
+            total += 1;
+        }
+    }
+    total
+}
+
 /// The function of each call in the function, in order.
 pub(super) fn calls(f: &Function) -> Vec<usize> {
     (f.blocks.iter())
@@ -123,155 +185,224 @@ pub(super) fn calls(f: &Function) -> Vec<usize> {
         .collect()
 }
 
-/// The function with each call that the rule replaces replaced by the
-/// callee's blocks. A block that holds such a call is cut where the call
-/// was: what came before jumps to a copy of the callee's blocks, which
-/// return by jumping to a block that takes the call's results and holds
-/// what came after.
-fn inlined(f: Function, done: &mut [Option<Function>], sites: &[usize]) -> Function {
-    // Whether a call of the function is replaced.
-    let replaced = |done: &[Option<Function>], function: usize| {
-        let callee = done[function].as_ref().unwrap();
-        !(callee.cold || (sites[function] != 1 && !is_small(callee)))
-    };
-    if !(f.blocks.iter().flat_map(|b| &b.instructions))
-        .any(|i| matches!(&i.op, Op::Call { function, .. } if replaced(done, *function)))
-    {
-        return f;
+struct Inliner<'a> {
+    pending: &'a mut [Option<Function>],
+    done: &'a [Option<Function>],
+    sites: &'a [usize],
+    replaced: &'a [bool],
+}
+
+impl Inliner<'_> {
+    /// The function with each call that the rule replaces replaced by the
+    /// callee's blocks, expanding single-site callees top-down directly into
+    /// this function so each block is placed and renamed once.
+    fn materialize(&mut self, f: usize) -> Function {
+        let func = self.pending[f].take().unwrap();
+        if !(func.blocks.iter().flat_map(|b| &b.instructions))
+            .any(|i| matches!(&i.op, Op::Call { function, .. } if self.replaced[*function]))
+        {
+            return func;
+        }
+        let Function {
+            mut types,
+            results,
+            blocks: old,
+            cold,
+            name,
+        } = func;
+        let mut blocks: Vec<Block> = Vec::new();
+        self.emit(old, 0, None, &mut blocks, &mut types);
+        Function {
+            types,
+            results,
+            blocks,
+            cold,
+            name,
+        }
     }
-    let Function {
-        mut types,
-        results,
-        blocks: old,
-        cold,
-        name,
-    } = f;
-    let mut blocks: Vec<Block> = Vec::new();
-    // Where each block of `f` starts in `blocks`, and which blocks end as a
-    // block of `f` does, with jumps to blocks of `f`.
-    let mut first = Vec::with_capacity(old.len());
-    let mut original_ends = Vec::with_capacity(old.len());
-    // The jumps, as a block and the place of the jump in its end, that go to a
-    // block of `f`, which is not placed until all of `f` is.
-    let mut later: Vec<(usize, usize, usize)> = Vec::new();
-    for block in old {
-        let Block {
-            params,
-            instructions,
-            end,
-        } = block;
-        let mut at = blocks.len();
-        first.push(at);
-        blocks.push(Block {
-            params,
-            instructions: Vec::new(),
-            end: End::Return(Vec::new()),
-        });
-        // The block of `f` that is the landing of the call that ends this block's
-        // instructions, when the call has one: the first jump of the choice on
-        // `Unwinding` that follows the call.
-        let outer = outer_landing(&instructions, &end);
-        for (index, instruction) in instructions.into_iter().enumerate() {
-            let Instruction {
-                results: call_results,
-                op,
-                at: place,
-            } = instruction;
-            let (function, args) = match op {
-                Op::Call { function, args } if replaced(done, function) => (function, args),
-                op => {
-                    blocks[at].instructions.push(Instruction {
-                        results: call_results,
-                        op,
-                        at: place,
-                    });
-                    continue;
-                }
-            };
-            // The blocks of the callee for this call: its own when this is the only
-            // call of it, and a copy when it is not.
-            let base = types.len();
-            let copied = if sites[function] == 1 {
-                let callee = done[function].take().unwrap();
-                types.extend(callee.types);
-                callee.blocks
-            } else {
-                let callee = done[function].as_ref().unwrap();
-                types.extend_from_slice(&callee.types);
-                callee.blocks.clone()
-            };
-            let rename = |v: Value| Value(v.0 + base);
-            let entry = blocks.len();
-            let after = entry + copied.len();
-            blocks[at].end = End::Jump(Jump { block: entry, args });
-            for mut block in copied {
-                block.params.iter_mut().for_each(|v| *v = rename(*v));
-                for i in &mut block.instructions {
-                    i.results.iter_mut().for_each(|v| *v = rename(*v));
-                    i.op.rename(&rename);
-                }
-                block.end = match block.end {
-                    End::Return(mut values) => {
-                        values.iter_mut().for_each(|v| *v = rename(*v));
-                        End::Jump(Jump {
-                            block: after,
-                            args: values,
-                        })
-                    }
-                    mut end => {
-                        if let End::Switch { on, .. } = &mut end {
-                            *on = rename(*on);
-                        }
-                        for j in super::graph::jumps_mut(&mut end) {
-                            j.block += entry;
-                            j.args.iter_mut().for_each(|v| *v = rename(*v));
-                        }
-                        end
-                    }
-                };
-                blocks.push(block);
+
+    /// Emits `old` into `blocks` and `types`, shifting its values by `base`.
+    /// When `returns` is `Some`, `old` is an inlined callee: its `Return` ends
+    /// become jumps to the continuation block, recorded in `returns` to be
+    /// patched once the continuation block's index is known.
+    fn emit(
+        &mut self,
+        old: Vec<Block>,
+        base: usize,
+        mut returns: Option<&mut Vec<usize>>,
+        blocks: &mut Vec<Block>,
+        types: &mut Vec<super::Type>,
+    ) {
+        let rename = |v: Value| Value(v.0 + base);
+        let mut first = Vec::with_capacity(old.len());
+        let mut original_ends = Vec::with_capacity(old.len());
+        let mut later: Vec<(usize, usize, usize)> = Vec::new();
+        for block in old {
+            let Block {
+                mut params,
+                instructions,
+                mut end,
+            } = block;
+            if returns.is_some() {
+                crate::work::moved(params.len() + instructions.len() + 1);
             }
-            at = blocks.len();
+            if base != 0 {
+                params.iter_mut().for_each(|v| *v = rename(*v));
+            }
+            let mut at = blocks.len();
+            first.push(at);
             blocks.push(Block {
-                params: call_results,
+                params,
                 instructions: Vec::new(),
                 end: End::Return(Vec::new()),
             });
-            if let Some((landing, _, args)) = outer.as_ref().filter(|(_, call, _)| *call == index) {
-                chained(
-                    &mut blocks,
-                    &mut types,
-                    entry..after,
-                    (*landing, args),
-                    place,
-                    &mut later,
-                );
+            // The block of this function that is the landing of the call that
+            // ends this block's instructions, when the call has one: the first
+            // jump of the choice on `Unwinding` that follows the call.
+            let outer = outer_landing(&instructions, &end);
+            for (index, instruction) in instructions.into_iter().enumerate() {
+                let Instruction {
+                    results: mut call_results,
+                    mut op,
+                    at: place,
+                } = instruction;
+                if base != 0 {
+                    call_results.iter_mut().for_each(|v| *v = rename(*v));
+                    op.rename(&rename);
+                }
+                let (function, args) = match op {
+                    Op::Call { function, args } if self.replaced[function] => (function, args),
+                    op => {
+                        blocks[at].instructions.push(Instruction {
+                            results: call_results,
+                            op,
+                            at: place,
+                        });
+                        continue;
+                    }
+                };
+                // The blocks of the callee for this call: emitted directly from
+                // `pending` when this is the only call of it, and copied from
+                // its already-materialized `done` body when it is not.
+                let callee_base = types.len();
+                let entry = blocks.len();
+                blocks[at].end = End::Jump(Jump { block: entry, args });
+                let mut callee_returns = Vec::new();
+                if self.sites[function] == 1 {
+                    let callee = self.pending[function].take().unwrap();
+                    types.extend(callee.types);
+                    self.emit(
+                        callee.blocks,
+                        callee_base,
+                        Some(&mut callee_returns),
+                        blocks,
+                        types,
+                    );
+                } else {
+                    let callee = self.done[function].as_ref().unwrap();
+                    types.extend_from_slice(&callee.types);
+                    let callee_rename = |v: Value| Value(v.0 + callee_base);
+                    let after = entry + callee.blocks.len();
+                    for mut cb in callee.blocks.clone() {
+                        crate::work::moved(cb.params.len() + cb.instructions.len() + 1);
+                        cb.params.iter_mut().for_each(|v| *v = callee_rename(*v));
+                        for i in &mut cb.instructions {
+                            i.results.iter_mut().for_each(|v| *v = callee_rename(*v));
+                            i.op.rename(&callee_rename);
+                        }
+                        cb.end = match cb.end {
+                            End::Return(mut values) => {
+                                values.iter_mut().for_each(|v| *v = callee_rename(*v));
+                                End::Jump(Jump {
+                                    block: after,
+                                    args: values,
+                                })
+                            }
+                            mut end => {
+                                if let End::Switch { on, .. } = &mut end {
+                                    *on = callee_rename(*on);
+                                }
+                                for j in super::graph::jumps_mut(&mut end) {
+                                    j.block += entry;
+                                    j.args.iter_mut().for_each(|v| *v = callee_rename(*v));
+                                }
+                                end
+                            }
+                        };
+                        blocks.push(cb);
+                    }
+                }
+                let after = blocks.len();
+                for ret in callee_returns {
+                    if let End::Jump(j) = &mut blocks[ret].end {
+                        j.block = after;
+                    }
+                }
+                at = after;
+                blocks.push(Block {
+                    params: call_results,
+                    instructions: Vec::new(),
+                    end: End::Return(Vec::new()),
+                });
+                if let Some((landing, _, args)) =
+                    outer.as_ref().filter(|(_, call, _)| *call == index)
+                {
+                    let args: Vec<Value> = if base != 0 {
+                        args.iter().map(|&v| rename(v)).collect()
+                    } else {
+                        args.clone()
+                    };
+                    chained(
+                        blocks,
+                        types,
+                        entry..after,
+                        (*landing, &args),
+                        place,
+                        &mut later,
+                    );
+                }
+            }
+            if base != 0 {
+                match &mut end {
+                    End::Return(values) => values.iter_mut().for_each(|v| *v = rename(*v)),
+                    End::Jump(j) => j.args.iter_mut().for_each(|v| *v = rename(*v)),
+                    End::Switch { on, jumps } => {
+                        *on = rename(*on);
+                        for j in jumps {
+                            j.args.iter_mut().for_each(|v| *v = rename(*v));
+                        }
+                    }
+                }
+            }
+            match (&mut returns, end) {
+                (Some(ret_blocks), End::Return(values)) => {
+                    blocks[at].end = End::Jump(Jump {
+                        block: 0,
+                        args: values,
+                    });
+                    ret_blocks.push(at);
+                }
+                (_, end) => {
+                    blocks[at].end = end;
+                    original_ends.push(at);
+                }
             }
         }
-        blocks[at].end = end;
-        original_ends.push(at);
-    }
-    for (block, jump, to) in later {
-        match &mut blocks[block].end {
-            End::Jump(j) => j.block = first[to],
-            End::Switch { jumps, .. } => jumps[jump].block = first[to],
-            End::Return(_) => {}
+        for (block, jump, to) in later {
+            match &mut blocks[block].end {
+                End::Jump(j) => j.block = first[to],
+                End::Switch { jumps, .. } => jumps[jump].block = first[to],
+                End::Return(_) => {}
+            }
         }
-    }
-    for at in original_ends {
-        let to = |j: &mut Jump| j.block = first[j.block];
-        match &mut blocks[at].end {
-            End::Jump(j) => to(j),
-            End::Switch { jumps, .. } => jumps.iter_mut().for_each(to),
-            End::Return(_) => {}
+        for at in original_ends {
+            let to = |j: &mut Jump| j.block = first[j.block];
+            match &mut blocks[at].end {
+                End::Jump(j) => to(j),
+                End::Switch { jumps, .. } => jumps.iter_mut().for_each(to),
+                End::Return(_) => {}
+            }
         }
-    }
-    Function {
-        types,
-        results,
-        blocks,
-        cold,
-        name,
     }
 }
 
@@ -321,7 +452,7 @@ fn chained(
 ) {
     // The blocks that the landings of the copy are made of: a call in one of them
     // is a failure inside a landing, which ends the program, and is left as it is.
-    let mut in_landing = vec![false; blocks.len()];
+    let mut in_landing = vec![false; copy.len()];
     let mut stack: Vec<usize> = Vec::new();
     for b in copy.clone() {
         let has_unwinding = blocks[b].instructions.iter().any(|i| {
@@ -338,13 +469,13 @@ fn chained(
         }
     }
     while let Some(b) = stack.pop() {
-        if !in_landing[b] {
-            in_landing[b] = true;
+        if copy.contains(&b) && !in_landing[b - copy.start] {
+            in_landing[b - copy.start] = true;
             stack.extend(super::graph::jumps(&blocks[b].end).iter().map(|j| j.block));
         }
     }
-    for b in copy {
-        if in_landing[b] {
+    for b in copy.clone() {
+        if in_landing[b - copy.start] {
             if let Some(r) = blocks[b].instructions.iter().position(|i| {
                 matches!(
                     i.op,
