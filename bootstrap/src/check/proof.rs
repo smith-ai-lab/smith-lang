@@ -4781,7 +4781,7 @@ impl<'a> Checker<'a> {
         facts.reset(&mark);
         body.facts = facts;
         if !ok {
-            let written = written_contract(&|_| None, goal);
+            let written = written_contract(&super::statements::clean_name, goal);
             self.errors
                 .push(Error::new(pos, format!("cannot prove that `{written}`")));
         }

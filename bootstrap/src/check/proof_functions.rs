@@ -353,7 +353,7 @@ impl<'a> Checker<'a> {
         body.facts = facts;
         Held {
             formula,
-            text: proof::written_contract(&|_| None, e),
+            text: proof::written_contract(&statements::clean_name, e),
         }
     }
 

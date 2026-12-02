@@ -628,7 +628,8 @@ fn main() <console, alloc> {
     );
 
     // 3. Lambda parameter shadowing an outer free variable in `check_proof_lambda`:
-    // `fn(y: i32) { arith }` must not satisfy `fn(x: i32) -> x == y`.
+    // `fn(y: i32) { arith }` must not satisfy `fn(x: i32) -> x == y`, and the
+    // diagnostic must not expose synthetic `@outer` / `$cap` names.
     let lambda_shadow = with_header(
         "fn take_all_eq(y: i32, f: fn(x: i32) -> x == y) -> i32 {
   f(y + 1)
@@ -645,12 +646,16 @@ fn main() <console, alloc> {
 "
         .to_string(),
     );
-    assert!(
-        !accepted(&lambda_shadow),
-        "lambda parameter shadowing outer free var must be refused"
-    );
+    let shadow_errs = check(lambda_shadow.as_bytes()).expect_err("lambda shadowing must be refused");
+    for err in &shadow_errs {
+        assert!(
+            !err.message.contains("@outer") && !err.message.contains("$cap"),
+            "diagnostic leaked synthetic name: {}",
+            err.message
+        );
+    }
 
-    // 4. `Defs::fn_prop` must not drop `requires` preconditions.
+    // 4a. `Defs::fn_prop` must not drop `requires` preconditions.
     let dropped_requires = with_header(
         "fn fake(x: i32) -> x > 0
   requires x > 0
@@ -670,6 +675,29 @@ fn main() <console, alloc> {
     assert!(
         !accepted(&dropped_requires),
         "proof function with `requires` must not satisfy unconditional fn type"
+    );
+
+    // 4b. Direct call to a proof function with `requires` must not assume its
+    // result before checking its `requires`.
+    let forge_requires = with_header(
+        "fn fake(x: i32) -> x > 0
+  requires x > 0
+{ arith }
+
+fn forge(x: i32) -> i32 {
+  _ = fake(x)
+  10 / x
+}
+
+fn main() <console, alloc> {
+  print(\"{forge(0)}\")
+}
+"
+        .to_string(),
+    );
+    assert!(
+        !accepted(&forge_requires),
+        "direct proof call must not prove its own `requires` from its result"
     );
 
     // 5a. Recursive `Never` with non-decreasing `decreases` must be refused.
@@ -716,6 +744,26 @@ fn main() <console, alloc> {
     assert!(
         !accepted(&no_decreases_never),
         "recursive Never without decreases must be refused"
+    );
+
+    // 5c. Recursive compound proof must not assume its own contradictory result
+    // before checking `decreases`.
+    let self_proving_decreases = with_header(
+        "fn loop_bad(n: Nat) -> (n < n, n < n)
+  decreases n
+{
+  loop_bad(n)
+}
+
+fn main() <console, alloc> {
+  print(\"{1}\")
+}
+"
+        .to_string(),
+    );
+    assert!(
+        !accepted(&self_proving_decreases),
+        "recursive proof call must not prove its own `decreases` from its result"
     );
 
     // 6. `body.props` must not leak out of a `match check(...)` arm into `.none`.
