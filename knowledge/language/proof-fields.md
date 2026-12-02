@@ -5,7 +5,7 @@ description: A statement about values is a type, a struct holds a proof as a fie
 status: partial
 built:
   - "a struct whose field has a statement as its type, a proof field, such as `inside: at <= size`: a construction leaves it out and `arith` builds it from the values given, refused with the goal stated for them where it cannot, or gives a proof of the statement for those values and no other; a value of the struct that is read from a parameter, a field, an item of a list at a number or a name, a `mut`, or a name bound by a `loop` has the statement of its fields as a fact; the field is in no value, no layout, and no executable"
-  - "an assignment to a field that a proof field's statement or the type of another field names is refused, with the fix that builds the value again; a field nothing names is assigned as before"
+  - "an assignment to a field that a proof field's statement or the type of another field names is refused, with the fix that builds the value again; assigning an element of a list field (`s.xs[i] = v`) is permitted when proof fields only name its `.size`; a field nothing names is assigned as before"
   - "`Eq`, `Ord`, `Fmt`, `Repr`, `Hash`, `Serialize`, and `Describe` of a struct that leave its proof fields out, and the automatic `Deserialize` of a struct that holds one, which reads its data fields and then tests the statement of each proof field of what was read, giving the error `proof` when one is false"
   - "not a fact for a value taken apart by a pattern of its fields; not a proof field in a case of an enum"
 ---
@@ -51,7 +51,7 @@ fn past[size: Nat](c: Cursor[size]) -> Cursor[size] {
 }
 ```
 
-This is refused: "`at` cannot be assigned, as `inside` is a proof about it", with the fix "build the value again, as `Cursor(at: e)`". A field the statement does not name is assigned as any other. The value is built again, which proves it again.
+This is refused: "`at` cannot be assigned, as `inside` is a proof about it", with the fix "build the value again, as `Cursor(at: e)`". A field the statement does not name is assigned as any other, and an element of a list field (`s.xs[i] = v`) may be assigned when proof fields only name its `.size`, as replacing an element does not change its length. Otherwise the value is built again, which proves it again.
 
 ```
 fn forward[size: Nat](c: Cursor[size], to: Nat) -> Cursor[size]

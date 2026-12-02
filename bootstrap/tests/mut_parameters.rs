@@ -592,6 +592,130 @@ fn main() <alloc> {{
 "
     );
     assert!(errors(&source).is_empty(), "{:?} for {source}", errors(&source));
+
+    // Reassigning the `mut` parameter whole (`l = rebuild(take l)`) is allowed,
+    // since the new value immediately replaces it.
+    let rebuild = format!(
+        "{types}
+fn rebuild(l: take Log) -> Log {{
+  items = l.items
+  Log(items: items, count: l.count)
+}}
+
+fn keep(l: mut Log) {{
+  l = rebuild(take l)
+}}
+
+fn main() <alloc> {{
+  mut l = Log(items: [], count: 0)
+  keep(mut l)
+}}
+"
+    );
+    assert!(errors(&rebuild).is_empty(), "{:?} for {rebuild}", errors(&rebuild));
+
+    // Whole-variable reassignment that consumes `take l` is still refused when
+    // the right-hand side exits early (`return`, `break`, `try`), consumes
+    // `take l` twice, or reads `l` after `take l`.
+    let bad_replacements = [
+        // Early `return` after `take l`.
+        format!(
+            "{types}
+fn keep(l: mut Log, stop: bool) {{
+  l = {{
+    burn(take l)
+    if stop {{ return }}
+    Log(items: [], count: 0)
+  }}
+}}
+
+fn main() <alloc> {{
+  mut l = Log(items: [], count: 0)
+  keep(mut l, true)
+}}
+"
+        ),
+        // Early `break` after `take l`.
+        format!(
+            "{types}
+fn keep(l: mut Log, stop: bool) {{
+  loop _ in 0..1 {{
+    l = {{
+      burn(take l)
+      if stop {{ break }}
+      Log(items: [], count: 0)
+    }}
+  }}
+}}
+
+fn main() <alloc> {{
+  mut l = Log(items: [], count: 0)
+  keep(mut l, true)
+}}
+"
+        ),
+        // Early exit via `try` after `take l`.
+        format!(
+            "{types}
+fn fail(l: take Log) -> Result[Log, u8] {{
+  burn(take l)
+  .err(1)
+}}
+
+fn keep(l: mut Log) -> Result[(), u8] {{
+  l = try fail(take l)
+  .ok(())
+}}
+
+fn main() <alloc> {{
+  mut l = Log(items: [], count: 0)
+  _ = keep(mut l)
+}}
+"
+        ),
+        // Consuming `take l` twice.
+        format!(
+            "{types}
+fn both(a: take Log, b: take Log) -> Log {{
+  burn(take b)
+  a
+}}
+
+fn keep(l: mut Log) {{
+  l = both(take l, take l)
+}}
+
+fn main() <alloc> {{
+  mut l = Log(items: [], count: 0)
+  keep(mut l)
+}}
+"
+        ),
+        // Reading `l` after `take l`.
+        format!(
+            "{types}
+fn after(a: take Log, n: u8) -> Log {{
+  burn(take a)
+  Log(items: [], count: n)
+}}
+
+fn keep(l: mut Log) {{
+  l = after(take l, l.count)
+}}
+
+fn main() <alloc> {{
+  mut l = Log(items: [], count: 0)
+  keep(mut l)
+}}
+"
+        ),
+    ];
+    for source in bad_replacements {
+        assert!(
+            !errors(&source).is_empty(),
+            "expected error for invalid whole-variable mut replacement:\n{source}"
+        );
+    }
 }
 
 fn what_was_known_of_a_value_before_a_call_changes_it_is_not_known_after() {
