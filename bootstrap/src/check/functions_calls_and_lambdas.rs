@@ -1301,10 +1301,11 @@ impl<'a> Checker<'a> {
             _ => None,
         });
         if let (Some((q, at)), None) = (&call.qualifier, in_field) {
-            if let Some(e) = defs.enum_at(*at, q)
+            if let Some((e, alias_args)) = defs.enum_with_args_at(*at, q)
                 && !body.names.iter().any(|(n, _)| n == q)
             {
-                return self.qualified_case(body, call, e, want);
+                let merged = Defs::merge_enum_want(e, alias_args, want);
+                return self.qualified_case(body, call, e, merged.as_ref().unwrap_or(want));
             }
             let Some(k) = defs.trait_at(*at, q) else {
                 self.errors.push(if body.names.iter().any(|(n, _)| n == q) {
@@ -1348,8 +1349,9 @@ impl<'a> Checker<'a> {
             let items = items.clone();
             return self.value_call(body, call, &items);
         }
-        if let Some(s) = defs.struct_at(call.name_pos, name) {
-            return self.construction(body, call, s, want);
+        if let Some((s, alias_args)) = defs.struct_with_args_at(call.name_pos, name) {
+            let merged = Defs::merge_struct_want(s, alias_args, want);
+            return self.construction(body, call, s, merged.as_ref().unwrap_or(want));
         }
         if is_ending_call(call, "__eprint") {
             let mut print = Signature::print();

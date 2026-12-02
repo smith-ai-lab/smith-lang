@@ -60,6 +60,10 @@ pub const ONCE: &[Test] = &[
         "a_pub_alias_in_std_and_cyclic_pub_alias_behave_as_specified",
         a_pub_alias_in_std_and_cyclic_pub_alias_behave_as_specified,
     ),
+    (
+        "pub_type_in_entry_file_and_alias_constructors_enforce_type_arguments",
+        pub_type_in_entry_file_and_alias_constructors_enforce_type_arguments,
+    ),
 ];
 
 /// The types an alias may name, with a value of each, and the number of type
@@ -590,4 +594,163 @@ fn a_pub_alias_in_std_and_cyclic_pub_alias_behave_as_specified() {
         err.iter().any(|e| e.message.contains("LoopA -> LoopB -> LoopA")),
         "{err:?}"
     );
+}
+
+/// A built entry file may write `pub type` alongside `pub fn` and `fn main()`,
+/// struct construction through a `pub type` alias works and enforces fixed type
+/// arguments, and parameterized enum aliases enforce their type arguments in
+/// constructors and match patterns.
+fn pub_type_in_entry_file_and_alias_constructors_enforce_type_arguments() {
+    // 1. Entry file with `pub type`, `pub fn`, and `fn main()` passes both
+    // `check` and `compile`, and another file can import its `pub type`.
+    let entry = "\
+        use std.console (console, print)\n\n\
+        pub type Id = 0..2_000_000\n\n\
+        pub fn solve(x: Id) -> Int { x + 1 }\n\n\
+        fn main() <console, alloc> {\n  \
+          id: Id = 41\n  \
+          n = solve(id)\n  \
+          print(\"{n}\")\n\
+        }\n";
+    let warnings = smith::check(entry.as_bytes())
+        .unwrap_or_else(|e| panic!("entry file with pub type failed check: {e:?}"));
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    compile(entry.as_bytes(), any())
+        .unwrap_or_else(|e| panic!("entry file with pub type failed compile: {e:?}"));
+
+    let files = |name: &str| (name == "day1").then(|| entry.to_string());
+    let project = Project { files: &files, entry: None };
+    let consumer = "\
+        use day1 (Id, solve)\n\
+        use std.console (console, print)\n\n\
+        fn main() <console, alloc> {\n  \
+          x: Id = 41\n  \
+          n = solve(x)\n  \
+          print(\"{n}\")\n\
+        }\n";
+    compile_project_timed(
+        consumer.as_bytes(),
+        &project,
+        any(),
+        &mut smith::timings::Timings::new(),
+    )
+    .unwrap_or_else(|e| panic!("importing pub type from entry module failed: {e:?}"));
+
+    // 2. Parameterized enum aliases and struct aliases enforce their type
+    // arguments, while non-struct aliases remain uncallable.
+    let mod_a = "\
+        pub type Port = 0..65536\n\
+        pub type IntOpt = Option[Int]\n\
+        pub struct Point {\n  pub x: Int\n  pub y: Int\n}\n\
+        pub type Pos = Point\n\
+        pub struct Box[T] {\n  pub v: T\n}\n\
+        pub type IntBox = Box[Int]\n";
+    let files = |name: &str| (name == "a").then(|| mod_a.to_string());
+    let project = Project { files: &files, entry: None };
+
+    // Valid: Pos(x: 1, y: 2), IntBox(v: 42), IntOpt.some(42), IntOpt.none without annotations.
+    let via_aliases = "\
+        use a\n\
+        use std.console (console, print)\n\n\
+        fn unwrap_int(o: Option[Int]) -> Int {\n  \
+          match o {\n    \
+            a.IntOpt.some(n) { n }\n    \
+            a.IntOpt.none { 0 }\n  \
+          }\n\
+        }\n\n\
+        fn main() <console, alloc> {\n  \
+          p = a.Pos(x: 1, y: 2)\n  \
+          b = a.IntBox(v: 42)\n  \
+          o1 = a.IntOpt.some(b.v)\n  \
+          o2 = a.IntOpt.none\n  \
+          total = p.x + p.y + unwrap_int(o1) + unwrap_int(o2)\n  \
+          print(\"{total}\")\n\
+        }\n";
+    let via_direct = "\
+        use a\n\
+        use std.console (console, print)\n\n\
+        fn unwrap_int(o: Option[Int]) -> Int {\n  \
+          match o {\n    \
+            Option.some(n) { n }\n    \
+            Option.none { 0 }\n  \
+          }\n\
+        }\n\n\
+        fn main() <console, alloc> {\n  \
+          p = a.Point(x: 1, y: 2)\n  \
+          b = a.Box(v: 42)\n  \
+          o1 = Option.some(b.v)\n  \
+          o2: Option[Int] = Option.none\n  \
+          total = p.x + p.y + unwrap_int(o1) + unwrap_int(o2)\n  \
+          print(\"{total}\")\n\
+        }\n";
+    let built_alias = compile_project_timed(
+        via_aliases.as_bytes(),
+        &project,
+        any(),
+        &mut smith::timings::Timings::new(),
+    )
+    .unwrap_or_else(|e| panic!("valid alias constructors failed: {e:?}"));
+    let built_direct = compile_project_timed(
+        via_direct.as_bytes(),
+        &project,
+        any(),
+        &mut smith::timings::Timings::new(),
+    )
+    .unwrap_or_else(|e| panic!("direct constructors failed: {e:?}"));
+    assert!(
+        built_alias == built_direct,
+        "struct/enum alias constructors produced different bytes than direct constructors"
+    );
+
+    // Invalid: wrong payload type for parameterized enum alias without annotation.
+    let bad_enum_ctor = "\
+        use a\n\
+        use std.console (console, print)\n\n\
+        fn main() <console> {\n  \
+          _ = a.IntOpt.some(\"oops\")\n  \
+          print(\"x\")\n\
+        }\n";
+    compile_project_timed(
+        bad_enum_ctor.as_bytes(),
+        &project,
+        any(),
+        &mut smith::timings::Timings::new(),
+    )
+    .expect_err("a.IntOpt.some(\"oops\") must be refused");
+
+    // Invalid: matching Option[str] against a.IntOpt.some.
+    let bad_enum_match = "\
+        use a\n\
+        use std.console (console, print)\n\n\
+        fn main() <console> {\n  \
+          o: Option[str] = Option.some(\"hi\")\n  \
+          _ = match o {\n    \
+            a.IntOpt.some(_) { 1 }\n    \
+            a.IntOpt.none { 0 }\n  \
+          }\n  \
+          print(\"x\")\n\
+        }\n";
+    compile_project_timed(
+        bad_enum_match.as_bytes(),
+        &project,
+        any(),
+        &mut smith::timings::Timings::new(),
+    )
+    .expect_err("matching Option[str] against a.IntOpt must be refused");
+
+    // Invalid: wrong field type for parameterized struct alias without annotation.
+    let bad_struct_ctor = "\
+        use a\n\
+        use std.console (console, print)\n\n\
+        fn main() <console> {\n  \
+          _ = a.IntBox(v: \"oops\")\n  \
+          print(\"x\")\n\
+        }\n";
+    compile_project_timed(
+        bad_struct_ctor.as_bytes(),
+        &project,
+        any(),
+        &mut smith::timings::Timings::new(),
+    )
+    .expect_err("a.IntBox(v: \"oops\") must be refused");
 }
