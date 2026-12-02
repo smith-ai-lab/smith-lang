@@ -8,6 +8,8 @@ built:
   - "an error at its place for a module whose last segment is the last segment of another imported without `as`, for a name of a module that the file defines, lists, or the prelude holds, for a name written with a module that is not imported, and for a name the module keeps private or does not have; and a warning from `smith check` for a module imported and never written before a name"
   - "not a name the compiler builds written with its module, as in `list.push(mut xs, 1)`; nor `as` after a module together with a list"
   - "a `pub` type of a module written with the module, as in `transaction.Transaction` or `anim.Frame`, wherever a type is written and in a `match` pattern of an enum's case (`b.T.case`), with the same errors at their places"
+  - "grouped module imports `use parent (a, b)` (and `use parent (a as c, b)`) for `std` and for project folders whose prefix is not itself a module, identical to writing `use parent.a` and `use parent.b` on separate lines, with errors for a missing submodule, a module listed twice in a group, or a second qualifier import of the same module, and a warning from `smith check` at an unused module in the group"
+  - "a module qualifier import (`use a.b` or `use a (b)`) alongside a name-list import (`use a.b (name)`) of the same module in one file, allowing both `b.other` and `name`"
 ---
 
 # Importing a module
@@ -68,17 +70,50 @@ a = anim.begin(view)
 
 Here `ui.animation` is imported as `anim`, and the other is still `transaction`.
 
+## Grouping modules under one prefix
+
+Several submodules under the same prefix can be imported on one line by listing them in parentheses after the prefix.
+
+```
+use std (int, map, text)
+use db (rows, transaction)
+```
+
+Each name in the list brings in that submodule under its own name, or under another name with `as`, behaving the same as writing `use std.int`, `use std.map`, and `use std.text` on separate lines.
+
+```
+use std (map as m, text)
+```
+
+`std` is always a prefix for submodules of the standard library. Any other prefix is a group of submodules when no module exists at the prefix itself and at least one listed name is a submodule under it; when a module exists at that path, `use m (a, b)` lists names of `m` as [Importing with use](use.md) describes.
+
+Listing the same submodule twice in a group, as `use std (map, map)`, or importing the same module again as a qualifier, as `use std (map)` together with `use std.map`, is refused.
+
+## A module and its names together
+
+A file may import a module as a qualifier and also list specific names from that same module on a second `use` line.
+
+```
+use std (map, text)
+use std.map (Map)
+```
+
+Then `Map` is written unqualified while other names of `std.map` are written as `map.insert` or `map.update`. A listed name still cannot clash with the module's qualifier name in the same file, and two name-list `use` lines for the same module are refused.
+
 ## The same rules as a list
 
-All `use` lines sit at the top of the file, one per module, and nothing is re-exported, as [Importing with use](use.md) describes.
+All `use` lines sit at the top of the file, at most one qualifier import and one name-list import per module, and nothing is re-exported, as [Importing with use](use.md) describes.
 
 ## The forms
 
 | Written | Means |
 | --- | --- |
-| `use m (a, b)` | The names `a` and `b` of `m` are in this file |
+| `use m (a, b)` | The names `a` and `b` of module `m` are in this file |
 | `use m (a as c)` | The name `a` of `m` is in this file as `c` |
 | `use a.b` | The module itself, as `b`, so `b.name` is a name of it |
 | `use a.b as c` | The module itself, as `c`, so `c.name` is a name of it |
+| `use p (a, b)` | The submodules `p.a` and `p.b`, as `a` and `b` |
+| `use p (a as c, b)` | The submodule `p.a` as `c` and `p.b` as `b` |
+| `use a.b` and `use a.b (name)` | Both `b.other` and `name` are in this file |
 
 Next: [Where an impl lives](impl-placement.md)

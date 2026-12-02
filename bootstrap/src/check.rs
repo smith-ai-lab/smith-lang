@@ -4241,6 +4241,36 @@ impl<'a> Library<'a> {
             _ => self.project.as_ref()?.files.source(module).map(Into::into),
         }
     }
+
+    /// Whether `module` is a module itself (a standard library module, a
+    /// project file, or the project entry file).
+    pub(crate) fn has_module(&self, module: &str) -> bool {
+        if let Some(project) = &self.project
+            && project.entry == Some(module)
+        {
+            return true;
+        }
+        self.source(module).is_some()
+    }
+
+    /// Whether `use <prefix> (<names>)` is a grouped module import (importing
+    /// submodules `<prefix>.<name>`) rather than a name-list import from a
+    /// module `<prefix>`.
+    ///
+    /// `std` is always a module group. Any other prefix is a module group when
+    /// `<prefix>` itself is not a module and at least one `<prefix>.<name>` is
+    /// a module.
+    pub(crate) fn is_module_group(&self, prefix: &str, names: &[&str]) -> bool {
+        if prefix == "std" {
+            return true;
+        }
+        if self.has_module(prefix) {
+            return false;
+        }
+        names
+            .iter()
+            .any(|name| self.has_module(&format!("{prefix}.{name}")))
+    }
 }
 
 /// `std.net` as `smith --watch` builds it into the programs it runs, and into no
@@ -4924,7 +4954,9 @@ impl<'l, 'a> Resolver<'l, 'a> {
                 }
             },
         };
-        let mut file = match crate::parser::parse_library(&tokens) {
+        let mut file = match crate::parser::parse_library_with_groups(&tokens, &|p, n| {
+            self.library.is_module_group(p, n)
+        }) {
             Ok(file) => file,
             Err(errors) => {
                 self.errors.extend(errors);
@@ -5186,7 +5218,9 @@ impl<'l, 'a> Resolver<'l, 'a> {
         qualified: &[Qualified],
         used: &[(String, Pos)],
     ) {
-        let mut modules: Vec<String> = Vec::new();
+        let mut qualified_modules: Vec<String> = Vec::new();
+        let mut listed_modules: Vec<String> = Vec::new();
+        let mut listed_names: Vec<&str> = Vec::new();
         let mut taken: Vec<(String, String)> = Vec::new();
         // The modules imported themselves: the name each is written as, the
         // module, and its place among those read.
@@ -5195,10 +5229,103 @@ impl<'l, 'a> Resolver<'l, 'a> {
             let parts: Vec<&str> = u.module.iter().map(|(n, _)| n.as_str()).collect();
             let module = parts.join(".");
             let at = u.module[0].1;
+            let qualifier_imports = if !u.listed {
+                let (called, pos) = u.called();
+                Some(vec![(module.clone(), at, called, pos, None)])
+            } else {
+                let item_names: Vec<&str> = u.names.iter().map(|n| n.name.as_str()).collect();
+                if self.library.is_module_group(&module, &item_names) {
+                    Some(
+                        u.names
+                            .iter()
+                            .map(|item| {
+                                let sub = format!("{module}.{}", item.name);
+                                let called = item
+                                    .alias
+                                    .as_ref()
+                                    .map_or(item.name.as_str(), |(a, _)| a.as_str());
+                                let pos = item.alias.as_ref().map_or(item.pos, |(_, p)| *p);
+                                (sub, item.pos, called, pos, Some(item.name.as_str()))
+                            })
+                            .collect(),
+                    )
+                } else {
+                    None
+                }
+            };
+            if let Some(imports) = qualifier_imports {
+                let mut in_group: Vec<String> = Vec::new();
+                for (sub, mod_pos, called, pos, grouped_name) in imports {
+                    let Some(slot) = self.module(&sub, mod_pos) else {
+                        continue;
+                    };
+                    if in_group.contains(&sub) {
+                        let short = grouped_name.unwrap_or(&sub);
+                        self.errors.push(
+                            Error::new(mod_pos, format!("`{sub}` is listed twice"))
+                                .with_fix(format!("list `{short}` once")),
+                        );
+                        continue;
+                    }
+                    in_group.push(sub.clone());
+                    if qualified_modules.contains(&sub) {
+                        self.errors.push(
+                            Error::new(
+                                mod_pos,
+                                format!("`{sub}` is already imported by an earlier `use`"),
+                            )
+                            .with_fix(format!("delete the second import of `{sub}`")),
+                        );
+                        continue;
+                    }
+                    qualified_modules.push(sub.clone());
+                    let error = if let Some((_, other, _)) =
+                        named.iter().find(|(n, ..)| n == called)
+                    {
+                        Some(
+                            Error::new(
+                                pos,
+                                format!(
+                                    "`{sub}` and `{other}` are both `{called}`: a name means one thing"
+                                ),
+                            )
+                            .with_fix(format!("write `as` after `{sub}` to give it another name")),
+                        )
+                    } else {
+                        self.clash(called, pos, defined, &taken, "a module")
+                    };
+                    match error {
+                        Some(error) => self.errors.push(error),
+                        None => {
+                            named.push((called.to_string(), sub.clone(), slot));
+                            if let Reader::Module(of) = reader {
+                                self.read[of].aliases.push((called.to_string(), slot));
+                            }
+                            // What a divided module writes is not looked for, so
+                            // a module it imports is not found to be unused.
+                            let divided = matches!(
+                                reader,
+                                Reader::Module(of) if self.read[of].pieces.is_some()
+                            );
+                            if !divided && !qualified.iter().any(|q| q.written.0 == called) {
+                                let fix = match grouped_name {
+                                    Some(short) => format!("delete `{short}` from the `use`"),
+                                    None => "delete the `use`".to_string(),
+                                };
+                                self.warnings.push(
+                                    Error::new(pos, format!("`{sub}` is imported and never used"))
+                                        .with_fix(fix),
+                                );
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(slot) = self.module(&module, at) else {
                 continue;
             };
-            if modules.contains(&module) {
+            if listed_modules.contains(&module) {
                 self.errors.push(
                     Error::new(
                         at,
@@ -5210,45 +5337,12 @@ impl<'l, 'a> Resolver<'l, 'a> {
                 );
                 continue;
             }
-            modules.push(module.clone());
-            if !u.listed {
-                let (called, pos) = u.called();
-                let error = if let Some((_, other, _)) = named.iter().find(|(n, ..)| n == called) {
-                    Some(
-                        Error::new(
-                            pos,
-                            format!("`{module}` and `{other}` are both `{called}`: a name means one thing"),
-                        )
-                        .with_fix(format!("write `as` after `{module}` to give it another name")),
-                    )
-                } else {
-                    self.clash(called, pos, defined, &taken, "a module")
-                };
-                match error {
-                    Some(error) => self.errors.push(error),
-                    None => {
-                        named.push((called.to_string(), module.clone(), slot));
-                        if let Reader::Module(of) = reader {
-                            self.read[of].aliases.push((called.to_string(), slot));
-                        }
-                        // What a divided module writes is not looked for, so
-                        // a module it imports is not found to be unused.
-                        let divided =
-                            matches!(reader, Reader::Module(of) if self.read[of].pieces.is_some());
-                        if !divided && !qualified.iter().any(|q| q.written.0 == called) {
-                            self.warnings.push(
-                                Error::new(pos, format!("`{module}` is imported and never used"))
-                                    .with_fix("delete the `use`"),
-                            );
-                        }
-                    }
-                }
-                continue;
-            }
+            listed_modules.push(module.clone());
             let mut listed: Vec<&str> = Vec::new();
             for item in &u.names {
                 let (name, pos) = (item.name.as_str(), item.pos);
                 let written_as = item.alias.as_ref().map_or(name, |(a, _)| a.as_str());
+                listed_names.push(written_as);
                 let at_name = item.alias.as_ref().map_or(pos, |(_, at)| *at);
                 let error = if listed.contains(&name) {
                     Some(
@@ -5342,7 +5436,7 @@ impl<'l, 'a> Resolver<'l, 'a> {
                 }
             }
         }
-        self.unimported(reader, uses, defined, &named, used);
+        self.unimported(reader, &listed_names, defined, &named, used);
         for q in qualified {
             let Some((_, module, slot)) = named.iter().find(|(n, ..)| *n == q.written.0) else {
                 continue;
@@ -5370,7 +5464,7 @@ impl<'l, 'a> Resolver<'l, 'a> {
     fn unimported(
         &mut self,
         reader: Reader,
-        uses: &[Use],
+        listed: &[&str],
         defined: &HashSet<String>,
         named: &[(String, String, usize)],
         used: &[(String, Pos)],
@@ -5379,13 +5473,6 @@ impl<'l, 'a> Resolver<'l, 'a> {
             Reader::Entry => Vec::new(),
             Reader::Module(of) => self.read[of].exports.iter().map(String::as_str).collect(),
         };
-        let listed: Vec<&str> = (uses.iter().flat_map(|u| &u.names))
-            .map(|n| {
-                n.alias
-                    .as_ref()
-                    .map_or(n.name.as_str(), |(a, _)| a.as_str())
-            })
-            .collect();
         let mut first: Vec<&str> = Vec::new();
         let mut errors = Vec::new();
         for (name, pos) in used {

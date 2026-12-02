@@ -389,7 +389,8 @@ pub fn lower_in(
     let tokens = lexer::lex(source).map_err(in_order)?;
     let modules = check::Library::new(library);
     values::run(tokens, &modules, |tokens, unbuilt| {
-        let mut file = parser::parse(&tokens).map_err(in_order)?;
+        let mut file = parser::parse_with_groups(&tokens, &|p, n| modules.is_module_group(p, n))
+            .map_err(in_order)?;
         file.unbuilt.extend(unbuilt);
         with_function_args(&mut file, source);
         check::check(file, &modules).map_err(in_order)
@@ -416,7 +417,8 @@ pub fn core_terms(source: &[u8]) -> Result<Vec<core::Function>, Vec<diag::Error>
     let tokens = lexer::lex(source).map_err(in_order)?;
     let modules = check::Library::standard();
     values::run(tokens, &modules, |tokens, unbuilt| {
-        let mut file = parser::parse(&tokens).map_err(in_order)?;
+        let mut file = parser::parse_with_groups(&tokens, &|p, n| modules.is_module_group(p, n))
+            .map_err(in_order)?;
         file.unbuilt.extend(unbuilt);
         with_function_args(&mut file, source);
         check::check_core(file, &modules).map_err(in_order)
@@ -456,7 +458,9 @@ fn checked_in_mode(
         .map_err(in_order)?;
     values::run(tokens, library, |tokens, unbuilt| {
         let mut file = timings
-            .stage("parse", || parser::parse(&tokens))
+            .stage("parse", || {
+                parser::parse_with_groups(&tokens, &|p, n| library.is_module_group(p, n))
+            })
             .map_err(in_order)?;
         file.unbuilt.extend(unbuilt);
         with_function_args(&mut file, source);

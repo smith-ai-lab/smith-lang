@@ -132,6 +132,9 @@ pub fn read(source: &str) -> Result<Read, Vec<Error>> {
         let effects: Vec<String> = f.effects.iter().map(|(e, _)| e.clone()).collect();
         let mut imports = Vec::new();
         for u in &file.uses {
+            if !u.listed || (u.module.len() == 1 && u.module[0].0 == "std") {
+                continue;
+            }
             let listed: Vec<String> = u
                 .names
                 .iter()

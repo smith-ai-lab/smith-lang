@@ -17,6 +17,7 @@ built:
   - "a name of the standard library outside the prelude that a file uses and neither defines, binds, nor imports is one error at its first use, whose fix says `use std.module (name)`, and an effect that is imported brings its name alone, so `print` is imported as `console` is"
   - "not `pub` in the file that is built"
   - "a function, struct, enum, trait, or `impl` of a module of the standard library whose source is Smith is compiled when a program reaches it, as one of the program's own file is, so the library can be written in Smith; the library's names that the compiler builds, as [the compiler's design](../compiler.md#bootstrap) says, are still supplied by it"
+  - "both a module import (`use a.b` or `use a (b)`) and a name-list `use a.b (name)` for the same module in one file, while two name-list `use` lines for the same module are still refused"
 ---
 
 # Importing with use
@@ -154,7 +155,7 @@ If `rollback` is never used in the file, `smith check` warns about it.
 
 ## Where `use` is written
 
-All `use` lines sit at the top of the file, one per module. Two names from one module are listed in one `use`, not written as two.
+All `use` lines sit at the top of the file. Two names from one module are listed in one `use`, not written as two; a file may also import the same module as a qualifier on another line, as [Importing a module](qualified-names.md#a-module-and-its-names-together) shows.
 
 ```
 use db.transaction (Transaction, begin, commit)

@@ -787,13 +787,31 @@ pub struct Arg {
 /// statement, or one function's signature, only the first mistake is
 /// reported, as what follows it cannot be read with any confidence.
 pub fn parse(tokens: &[Token]) -> Result<File, Vec<Error>> {
-    parse_file(tokens, false, &[])
+    parse_file(tokens, false, &[], &|prefix, _| prefix == "std")
+}
+
+/// Parses a file with a predicate that tells whether `use prefix (names...)`
+/// imports submodules `prefix.<name>` rather than names from module `prefix`.
+pub fn parse_with_groups(
+    tokens: &[Token],
+    is_group: &dyn Fn(&str, &[&str]) -> bool,
+) -> Result<File, Vec<Error>> {
+    parse_file(tokens, false, &[], is_group)
 }
 
 /// Parses a file of the library, in which an item may be written with `pub`
 /// and the names of those items are the file's exports.
 pub fn parse_library(tokens: &[Token]) -> Result<File, Vec<Error>> {
-    parse_file(tokens, true, &[])
+    parse_file(tokens, true, &[], &|prefix, _| prefix == "std")
+}
+
+/// Parses a file of the library with a predicate that tells whether
+/// `use prefix (names...)` imports submodules rather than listed names.
+pub fn parse_library_with_groups(
+    tokens: &[Token],
+    is_group: &dyn Fn(&str, &[&str]) -> bool,
+) -> Result<File, Vec<Error>> {
+    parse_file(tokens, true, &[], is_group)
 }
 
 /// Parses a piece of a library module with the module aliases from its `use`
@@ -802,13 +820,14 @@ pub fn parse_library_with(
     tokens: &[Token],
     modules: &[(String, String)],
 ) -> Result<File, Vec<Error>> {
-    parse_file(tokens, true, modules)
+    parse_file(tokens, true, modules, &|prefix, _| prefix == "std")
 }
 
 fn parse_file(
     tokens: &[Token],
     library: bool,
     initial_modules: &[(String, String)],
+    is_group: &dyn Fn(&str, &[&str]) -> bool,
 ) -> Result<File, Vec<Error>> {
     let mut p = Parser {
         tokens,
@@ -871,6 +890,20 @@ fn parse_file(
                         let (name, _) = u.called();
                         let module: Vec<&str> = u.module.iter().map(|(n, _)| n.as_str()).collect();
                         p.modules.push((name.to_string(), module.join(".")));
+                    } else {
+                        let prefix: Vec<&str> = u.module.iter().map(|(n, _)| n.as_str()).collect();
+                        let prefix = prefix.join(".");
+                        let names: Vec<&str> = u.names.iter().map(|n| n.name.as_str()).collect();
+                        if is_group(&prefix, &names) {
+                            for item in &u.names {
+                                let called = item
+                                    .alias
+                                    .as_ref()
+                                    .map_or(item.name.as_str(), |(a, _)| a.as_str());
+                                p.modules
+                                    .push((called.to_string(), format!("{prefix}.{}", item.name)));
+                            }
+                        }
                     }
                     uses.push(u);
                     after_uses = p.at;
