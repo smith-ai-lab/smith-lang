@@ -17,7 +17,7 @@ built:
   - "the `size` of a name as a bound, `0..xs.size` or `xs.size..256`, wherever a name is a bound, where `xs` is a `List` or a `Slice` that is a parameter or an `=` binding, and no other field and no bound that is worked out, such as `0..n + 1` or `0..g.rows`, which is refused with \"a bound is a whole number, a name, or the `size` of a name\""
   - "not the `size` of a `str` or of an array as a bound, as no fact is known of the size of a text"
   - "a `mut` with no stated type given the smallest range that holds every value it is given"
-  - "a range has every trait implemented for a range that holds it, among sizes the one it is kept at, with overlapping range implementations refused at the second (except two different named sizes), and a bounded type parameter widened to the range of the implementation it meets the bound through; `Wrapping` stays only for a range that fills a size"
+  - "a range has every trait implemented for a range that holds it, among sizes the one it is kept at, with overlapping range implementations refused at the second (except two different named sizes), and a bounded type parameter widened to the range of the implementation it meets the bound through, except a type parameter held by a `mut` parameter whose bounds never produce that type and whose implementations keep the same size and signedness; `Wrapping` stays only for a range that fills a size"
 ---
 
 # Number types
@@ -158,7 +158,7 @@ use std.bits (Bits, bit_not)
 fn flip[T: Bits](a: T) -> T { bit_not(a) }
 ```
 
-With `x: 0..10 = 3`, `flip(x)` solves `T` to `u8`, widens `x`, and gives `252` as a `u8`, the same as `bit_not(x)`. Binding `flip(x)` to a `0..10` is refused unless it is proven to fit.
+With `x: 0..10 = 3`, `flip(x)` solves `T` to `u8`, widens `x`, and gives `252` as a `u8`, the same as `bit_not(x)`. Binding `flip(x)` to a `0..10` is refused unless it is proven to fit. A type parameter held by a `mut` parameter keeps its narrow range when every bound it meets through a wider range belongs to a trait that never produces that type and whose implementation has the same size and signedness (as `Eq` and `Hash` do for `insert(mut m, k, v)` on a `Map[0..2_000_000, Nat]`), so the `mut` value keeps its range and keys outside it are still refused.
 
 Two implementations for ranges that overlap are refused, whether one range is inside the other or each holds numbers of the other. So the implementation a call uses never depends on how narrow a range was inferred. This is refused with the `impl` above.
 

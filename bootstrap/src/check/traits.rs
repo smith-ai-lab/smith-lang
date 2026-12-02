@@ -421,14 +421,73 @@ fn type_holds(wide: &Ty, narrow: &Ty, allow_hold: bool) -> bool {
     }
 }
 
+/// Collects every type parameter index occurring anywhere inside `ty`.
+fn collect_params(ty: &Ty, out: &mut [bool]) {
+    match ty {
+        Ty::Param(p) if *p < out.len() => out[*p] = true,
+        Ty::Struct(_, args)
+        | Ty::Enum(_, args)
+        | Ty::Tuple(args)
+        | Ty::List(args)
+        | Ty::Slice(args)
+        | Ty::Array(args, _)
+        | Ty::Matrix(args, _)
+        | Ty::Fn(args) => {
+            for a in args {
+                collect_params(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Which type parameters of `sig` appear in a `mut` parameter of `func`.
+pub(super) fn mut_type_params(func: &crate::parser::Function, sig: &Signature) -> Vec<bool> {
+    let mut in_mut = vec![false; sig.scope.names.len()];
+    for (p, (_, ty)) in func.params.iter().zip(&sig.params) {
+        if p.mutable {
+            collect_params(ty, &mut in_mut);
+        }
+    }
+    in_mut
+}
+
+/// Whether `ty` mentions `Ty::Param(param)` in a positive (output/covariant)
+/// position when `positive` is true, or negative (input/contravariant) when
+/// false.
+fn mentions_positive(ty: &Ty, param: usize, positive: bool) -> bool {
+    match ty {
+        Ty::Param(p) => positive && *p == param,
+        Ty::Fn(items) => match items.split_last() {
+            Some((ret, args)) => {
+                mentions_positive(ret, param, positive)
+                    || args.iter().any(|a| mentions_positive(a, param, !positive))
+            }
+            None => false,
+        },
+        Ty::Struct(_, args)
+        | Ty::Enum(_, args)
+        | Ty::Tuple(args)
+        | Ty::List(args)
+        | Ty::Slice(args)
+        | Ty::Array(args, _)
+        | Ty::Matrix(args, _) => args.iter().any(|a| mentions_positive(a, param, positive)),
+        _ => false,
+    }
+}
+
 /// Widens any type parameter in `sol` where `pattern` names that parameter and
-/// `found` has a wider range holding the parameter's current range.
-fn widen_pattern(pattern: &Ty, found: &Ty, sol: &mut [Option<Ty>]) -> bool {
+/// `found` has a wider range holding the parameter's current range, unless the
+/// parameter is in `preserve` and `found` has the same bit width and signedness.
+fn widen_pattern(pattern: &Ty, found: &Ty, sol: &mut [Option<Ty>], preserve: &[bool]) -> bool {
     match (pattern, found) {
         (Ty::Param(p), Ty::Int(to)) if *p < sol.len() => {
             if let Some(Ty::Int(from)) = sol[*p]
                 && from != *to
                 && to.holds(from)
+                && !(preserve.get(*p).copied().unwrap_or(false)
+                    && from.bits() == to.bits()
+                    && from.signed() == to.signed())
             {
                 sol[*p] = Some(Ty::Int(*to));
                 return true;
@@ -438,7 +497,7 @@ fn widen_pattern(pattern: &Ty, found: &Ty, sol: &mut [Option<Ty>]) -> bool {
         (Ty::Struct(s, a), Ty::Struct(t, b)) | (Ty::Enum(s, a), Ty::Enum(t, b)) if s == t => {
             let mut changed = false;
             for (x, y) in a.iter().zip(b) {
-                if widen_pattern(x, y, sol) {
+                if widen_pattern(x, y, sol, preserve) {
                     changed = true;
                 }
             }
@@ -451,7 +510,7 @@ fn widen_pattern(pattern: &Ty, found: &Ty, sol: &mut [Option<Ty>]) -> bool {
         {
             let mut changed = false;
             for (x, y) in a.iter().zip(b) {
-                if widen_pattern(x, y, sol) {
+                if widen_pattern(x, y, sol, preserve) {
                     changed = true;
                 }
             }
@@ -959,7 +1018,7 @@ impl<'a> Defs<'a> {
                 return Found::Unknown;
             }
             if !info.scope.requires.is_empty() {
-                self.widen_bounds_with(&info.scope.requires, &mut sol, scope, stack);
+                self.widen_bounds_with(&info.scope.requires, &mut sol, scope, &[], stack);
             }
             let sol: Vec<Ty> = sol.into_iter().map(|t| t.expect("solved")).collect();
             for r in &info.scope.requires {
@@ -1727,17 +1786,33 @@ impl<'a> Defs<'a> {
         }
     }
 
+    /// Whether any function of trait `k` can produce a value involving trait
+    /// parameter `param` (in its return type, including lowered `mut`
+    /// parameters, or in a callback argument's parameter position).
+    fn trait_produces_param(&self, k: usize, param: usize) -> bool {
+        self.trait_sigs[k].iter().any(|sig| {
+            mentions_positive(&sig.gives, param, true)
+                || sig
+                    .params
+                    .iter()
+                    .any(|(_, p)| mentions_positive(p, param, false))
+        })
+    }
+
     /// Widens any type parameter in `sol` whose range meets a `requires` bound
     /// only through an implementation for a wider range, so that a type
     /// parameter is never solved to a range that has no implementation of its
-    /// own for the bound.
+    /// own for the bound. A type parameter marked in `preserve` keeps its
+    /// narrow range when the trait does not produce it and the implementation's
+    /// range has the same bit width and signedness.
     pub(super) fn widen_bounds(
         &self,
         requires: &[Requirement],
         sol: &mut [Option<Ty>],
         scope: &Scope,
+        preserve: &[bool],
     ) {
-        self.widen_bounds_with(requires, sol, scope, &mut Vec::new());
+        self.widen_bounds_with(requires, sol, scope, preserve, &mut Vec::new());
     }
 
     fn widen_bounds_with(
@@ -1745,6 +1820,7 @@ impl<'a> Defs<'a> {
         requires: &[Requirement],
         sol: &mut [Option<Ty>],
         scope: &Scope,
+        preserve: &[bool],
         stack: &mut Vec<(usize, Vec<Ty>)>,
     ) {
         for _ in 0..=sol.len() * 4 {
@@ -1760,8 +1836,13 @@ impl<'a> Defs<'a> {
                 let Found::Yes(all, _) = self.find(r.of, &types, scope, stack) else {
                     continue;
                 };
-                for ((pattern, found), out) in r.types.iter().zip(&all).zip(outs) {
-                    if !out && widen_pattern(pattern, found, sol) {
+                for ((j, (pattern, found)), out) in r.types.iter().zip(&all).enumerate().zip(outs) {
+                    let kept = if self.trait_produces_param(r.of, j) {
+                        &[][..]
+                    } else {
+                        preserve
+                    };
+                    if !out && widen_pattern(pattern, found, sol, kept) {
                         changed = true;
                     }
                 }
@@ -2343,7 +2424,8 @@ impl<'a> Checker<'a> {
             return Ty::Unknown;
         }
         let before_widen = sol.clone();
-        defs.widen_bounds(&sig.scope.requires, &mut sol, body.scope);
+        let preserve = mut_type_params(&defs.file.traits[k].functions[fi], sig);
+        defs.widen_bounds(&sig.scope.requires, &mut sol, body.scope, &preserve);
         let own: Vec<Ty> = sol[n..].iter().flatten().map(Ty::concrete).collect();
         let types: Vec<Ty> = sol[..n]
             .iter()

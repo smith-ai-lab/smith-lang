@@ -7389,7 +7389,8 @@ impl<'a> Typed<'a> {
                     .into_iter()
                     .map(|t| (t != Ty::Unknown).then_some(t))
                     .collect();
-                defs.widen_bounds(&sig.scope.requires, &mut some, &Scope::default());
+                let preserve = traits::mut_type_params(&defs.file.functions[f], sig);
+                defs.widen_bounds(&sig.scope.requires, &mut some, &Scope::default(), &preserve);
                 defs.complete_outs(&sig.scope.requires, &mut some, &Scope::default());
                 some.into_iter().map(|t| t.unwrap_or(Ty::Unknown)).collect()
             };
@@ -7519,7 +7520,8 @@ impl<'a> Typed<'a> {
                 .into_iter()
                 .map(|t| (t != Ty::Unknown).then_some(t))
                 .collect();
-            defs.widen_bounds(&sig.scope.requires, &mut some, &Scope::default());
+            let preserve = traits::mut_type_params(&defs.file.traits[k].functions[fi], sig);
+            defs.widen_bounds(&sig.scope.requires, &mut some, &Scope::default(), &preserve);
             types = some.into_iter().map(|t| t.unwrap_or(Ty::Unknown)).collect();
         }
         // The function's own type parameters follow the trait's.

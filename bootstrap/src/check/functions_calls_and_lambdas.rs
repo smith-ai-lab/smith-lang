@@ -1473,7 +1473,8 @@ impl<'a> Checker<'a> {
                 self.child_assigns(body, call);
             }
             let before_widen = sol.clone();
-            defs.widen_bounds(&sig.scope.requires, &mut sol, body.scope);
+            let preserve = traits::mut_type_params(&defs.file.functions[f], sig);
+            defs.widen_bounds(&sig.scope.requires, &mut sol, body.scope, &preserve);
             if sol != before_widen
                 && let Some(places) = params_of(&sig.params, sig.by_position(), &call.args)
             {
