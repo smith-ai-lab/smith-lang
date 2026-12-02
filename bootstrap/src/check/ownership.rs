@@ -1491,7 +1491,11 @@ impl<'a> Walk<'a> {
                     var,
                     ..
                 } => {
+                    let replacing = !*var && self.changed.remove(name);
                     let l = self.eval(st, value, Flow::Bind);
+                    if replacing {
+                        self.changed.insert(name.clone());
+                    }
                     if let Expr::Lambda(lambda) = value
                         && let Some(s) = self.defs.env_of(lambda)
                     {
@@ -1527,7 +1531,11 @@ impl<'a> Walk<'a> {
                     at,
                     ..
                 } => {
+                    let replacing = fields.is_empty() && at.is_none() && self.changed.remove(name);
                     self.eval(st, value, Flow::Stored);
+                    if replacing {
+                        self.changed.insert(name.clone());
+                    }
                     if let Some(element) = at {
                         self.eval(st, &element.1, Flow::Lend);
                         self.projecting = true;

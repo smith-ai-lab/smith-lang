@@ -6,6 +6,7 @@ pub struct Map[K, V] {
   pub size: Nat
   pub keys: List[K]
   pub values: List[V]
+  same_size: keys.size == values.size
   table: List[u64]
   groups: Nat
 }
@@ -120,6 +121,29 @@ fn grow[K, V](m: mut Map[K, V]) <alloc>
   m.groups = new_groups
 }
 
+fn insert_new[K, V](m: take Map[K, V], key: take K, value: take V, mixed: u64) -> Map[K, V] <alloc>
+  requires Discard[K]
+  requires Discard[V]
+{
+  mut keys = m.keys
+  mut values = m.values
+  mut table = m.table
+  idx = keys.size
+  push(mut keys, take key)
+  push(mut values, take value)
+  place_entry(mut table, m.groups, mixed, idx)
+  final_keys = keys
+  final_values = values
+  match check(final_keys.size == final_values.size) {
+    .some(p) {
+      Map(size: final_keys.size, keys: final_keys, values: final_values, same_size: p, table: table, groups: m.groups)
+    }
+    .none {
+      []
+    }
+  }
+}
+
 pub fn insert[K, V](m: mut Map[K, V], key: take K, value: take V) <alloc>
   requires Eq[K]
   requires Hash[K]
@@ -138,11 +162,7 @@ pub fn insert[K, V](m: mut Map[K, V], key: take K, value: take V) <alloc>
       if m.groups == 0 or m.size >= wrapping_mul(m.groups, six) {
         grow(mut m)
       }
-      idx = m.keys.size
-      push(mut m.keys, take key)
-      push(mut m.values, take value)
-      m.size = m.keys.size
-      place_entry(mut m.table, m.groups, mixed, idx)
+      m = insert_new(take m, take key, take value, mixed)
     }
   }
 }
