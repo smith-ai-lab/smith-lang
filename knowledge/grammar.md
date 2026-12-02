@@ -129,7 +129,7 @@ type       = statement
            | "(" [ type { "," type } ] ")"
            | "fn" "(" [ fn_arg { "," fn_arg } ] ")" [ "->" type ] [ effects ] ;
 bound      = [ "-" ] LITERAL | IDENT [ "." "size" ] ;
-fn_arg     = [ "take" | "mut" ] type ;
+fn_arg     = [ ( IDENT | "_" ) ":" ] [ "take" | "mut" ] type ;
 size       = expr ;
 statement  = operand CMP operand ;
 type_arg   = type | expr ;
@@ -141,7 +141,7 @@ type_arg   = type | expr ;
 - **No name lookup.** Parsing never needs to know what a name refers to, so definitions parse independently and in parallel. `x = e` with a bare name is one form to the parser, and the checker decides whether it defines `x` or assigns to a `mut`.
 - **One token of lookahead,** with one exception: a statement that starts like a tuple is read as an expression and converted to a pattern when `=` follows. This is still linear time.
 - **A `<` after a parameter list or a result opens effects,** since no comparison can stand there, and a comma inside the effects never ends a parameter or a type argument. A function type, as `fn() <console>`, so ends at its `>`, and a parameter, a `,` or `]`, or a `{` can follow it, with one token of lookahead.
-- **A `;` ends the parameters that may be given by position.** It stands once in a list of parameters, between two parameters or before the first, and before it a parameter is given by position or by name, and after it by name only, as [Functions](language/functions.md#parameters-by-position-and-by-name) says. It stands in no other place, so a call, a statement, and a function type, which has no names, never hold one.
+- **A `;` ends the parameters that may be given by position.** It stands once in a list of parameters, between two parameters or before the first, and before it a parameter is given by position or by name, and after it by name only, as [Functions](language/functions.md#parameters-by-position-and-by-name) says. It stands in no other place, so a call, a statement, and a function type never hold one.
 - **A statement in a type position is a comparison,** such as `value < n`, where `CMP` is one of the comparison operators. It is the type of its proofs.
 - **A bound of a range type is a whole number, a name, or the `size` of a name,** as `0..256`, `0..n`, or `0..xs.size`, and `a..b` is a type only where a type is expected, as it is an expression elsewhere. `a.b` in a type position is a range bound only when `..` follows it; otherwise it is a type of an imported module, as in `m: jsonrpc.Message = ...`, because `..` never follows a type name.
 - **`f[n](x)` and `a[i]` are the same postfix form,** and the brackets may hold several expressions separated by commas. The type checker tells a type argument from an index. A `requires` that names a trait, as `requires Convert[A, B]`, is that form too, and the checker tells it from a statement about values.

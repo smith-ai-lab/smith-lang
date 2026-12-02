@@ -445,6 +445,8 @@ impl<'a> Checker<'a> {
             kept: 0,
             proofs: Vec::new(),
             call_proofs: HashMap::new(),
+            props: Vec::new(),
+            expr_props: HashMap::new(),
             parts: Vec::new(),
             has_hole: false,
         };
@@ -1176,12 +1178,93 @@ impl<'a> Checker<'a> {
                 }
             },
         };
+        // Calling a local proof-function binding, as `ordered(i, j, p)`.
+        if call.qualifier.is_none()
+            && call.through.is_none()
+            && let Some((_, fn_prop)) = body.props.iter().rev().find(|(n, _)| n == name).cloned()
+            && matches!(fn_prop, statements::Prop::Fn { .. })
+        {
+            if let Some(res) = self.check_prop_call(body, call, &fn_prop) {
+                return self.prop_ty(&res);
+            }
+            return Ty::Proof;
+        }
+        // Calling a top-level compound proof function.
+        if call.qualifier.is_none()
+            && call.through.is_none()
+            && let Some(f) = defs.function(call.name_pos, name)
+            && defs.is_compound_proof_fn(f)
+            && let Some(fn_prop) = defs.fn_prop(f)
+        {
+            if let Some(res) = self.check_prop_call(body, call, &fn_prop) {
+                return self.prop_ty(&res);
+            }
+            return Ty::Proof;
+        }
+        // Calling a proof-function field of a local struct, as `s.ordered(i, j, p)`.
+        if call.through.is_none()
+            && let Some((q, qpos)) = &call.qualifier
+            && let Some((_, Ty::Struct(s, _))) = body.names.iter().rev().find(|(n, _)| n == q)
+        {
+            let s = *s;
+            let def = &defs.file.structs[s];
+            if let Some(fi) = def.fields.iter().position(|f| f.name == call.callee)
+                && let Some(raw) = defs.prop_of(&def.fields[fi].ty, &defs.struct_scopes[s], &[])
+                && matches!(raw, statements::Prop::Fn { .. })
+            {
+                let receiver_expr = Expr::Name {
+                    name: q.clone(),
+                    pos: *qpos,
+                };
+                let mut map = HashMap::new();
+                for f in &def.fields {
+                    map.insert(
+                        f.name.clone(),
+                        Expr::Field {
+                            of: Box::new(receiver_expr.clone()),
+                            name: f.name.clone(),
+                            pos: call.name_pos,
+                        },
+                    );
+                }
+                let fn_prop = statements::subst_prop(&raw, &map);
+                if let Some(res) = self.check_prop_call(body, call, &fn_prop) {
+                    return self.prop_ty(&res);
+                }
+                return Ty::Proof;
+            }
+        }
         // The field of a name or of what an expression gives, as in
         // `sale.discount(x)` and `shop.pricing.discount(x)`.
         let field = match call.through.as_deref() {
             Some(Expr::Field { of, .. }) => match self.expr(body, of, &Want::Any) {
                 Ty::Unknown => return self.unknown_call(body, call),
                 receiver => {
+                    if let Ty::Struct(s, _) = &receiver {
+                        let def = &defs.file.structs[*s];
+                        if let Some(fi) = def.fields.iter().position(|f| f.name == call.callee)
+                            && let Some(raw) =
+                                defs.prop_of(&def.fields[fi].ty, &defs.struct_scopes[*s], &[])
+                            && matches!(raw, statements::Prop::Fn { .. })
+                        {
+                            let mut map = HashMap::new();
+                            for f in &def.fields {
+                                map.insert(
+                                    f.name.clone(),
+                                    Expr::Field {
+                                        of: of.clone(),
+                                        name: f.name.clone(),
+                                        pos: call.name_pos,
+                                    },
+                                );
+                            }
+                            let fn_prop = statements::subst_prop(&raw, &map);
+                            if let Some(res) = self.check_prop_call(body, call, &fn_prop) {
+                                return self.prop_ty(&res);
+                            }
+                            return Ty::Proof;
+                        }
+                    }
                     let held = self.held_in(&receiver, &call.callee);
                     if held.is_none() {
                         self.errors.push(Error::unsupported(
@@ -1438,6 +1521,7 @@ impl<'a> Checker<'a> {
                 }
             }
             self.contract_call(body, call, &defs.file.functions[f], sig);
+            self.check_compound_proof_args(body, call, &defs.file.functions[f], sig);
             self.call_decreases(body, call, f, sig);
             // A division that wraps is of a divisor that is not zero.
             if matches!(name, "wrapping_div" | "wrapping_rem")
@@ -1905,6 +1989,17 @@ impl<'a> Checker<'a> {
             } else {
                 own_range(&arg.value, wanted, comparing)
             };
+            // A compound proof parameter (tuple, enum, Never, proof function) is
+            // checked with the call's value arguments substituted in, after the
+            // value arguments are checked.
+            if let Some(i) = param
+                && !signature.proofs.get(i).copied().unwrap_or(false)
+                && self.defs.is_proof_ty(&signature.params[i].1)
+            {
+                self.types
+                    .insert(addr(&arg.value), signature.params[i].1.clone());
+                continue;
+            }
             let mark = body.extra.len();
             body.extra
                 .extend(self.lambda_effects(signature, param, &arg.value));
@@ -1918,6 +2013,13 @@ impl<'a> Checker<'a> {
             match param {
                 Some(i) => {
                     let pattern = &signature.params[i].1;
+                    // `Never` (an enum with no case) is accepted wherever any
+                    // statement is owed.
+                    if matches!(wanted, Want::Proof)
+                        && matches!(&gives, Ty::Enum(e, _) if defs.file.enums[*e].cases.is_empty())
+                    {
+                        continue;
+                    }
                     self.comparing = comparing;
                     defs.writing(&here, written, || {
                         self.fit(body, &arg.value, &gives, pattern, &mut sol, vars)

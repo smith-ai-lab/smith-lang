@@ -280,6 +280,10 @@ pub struct Type {
     /// `[2, 3]f32`, whose name is `ARRAY` and whose one `args` is the type of
     /// its elements. It is empty for any other type.
     pub sizes: Vec<u64>,
+    /// The optional parameter names of a function type, written
+    /// `fn(i: Nat, p: i < n) -> ...`, in parameter order. Empty when none
+    /// of the parameters is named or when this is not a function type.
+    pub param_names: Vec<Option<String>>,
 }
 
 /// A bound of a range type: a whole number written out, the name of a
@@ -355,6 +359,16 @@ impl Type {
             format!("[{}]{}", sizes.join(", "), args.join(", "))
         } else if self.function {
             let (gives, params) = args.split_last().expect("a result");
+            let params: Vec<String> = params
+                .iter()
+                .enumerate()
+                .map(
+                    |(i, p)| match self.param_names.get(i).and_then(|n| n.as_deref()) {
+                        Some(name) => format!("{name}: {p}"),
+                        None => p.clone(),
+                    },
+                )
+                .collect();
             if self
                 .args
                 .last()
@@ -384,6 +398,23 @@ impl Type {
     /// Whether the type is one that is not built yet.
     pub fn unbuilt(&self) -> bool {
         self.name == UNBUILT
+    }
+
+    /// Whether the type is syntactically a proof: a boolean statement, a
+    /// tuple of syntactic proofs, or a function type whose result is one.
+    pub fn is_syntactic_proof(&self) -> bool {
+        self.statement.is_some()
+            || (self.name.is_empty()
+                && !self.function
+                && !self.args.is_empty()
+                && self.args.iter().all(Type::is_syntactic_proof))
+            || self.is_proof_fn()
+    }
+
+    /// Whether the type is a function type whose result is syntactically a
+    /// proof, such as `fn(i: Nat, p: i < n) -> xs[i] <= xs[j]`.
+    pub fn is_proof_fn(&self) -> bool {
+        self.function && self.args.last().is_some_and(Type::is_syntactic_proof)
     }
 }
 
@@ -1703,6 +1734,7 @@ impl Parser<'_> {
                 range: None,
                 statement: None,
                 sizes,
+                param_names: Vec::new(),
             });
         }
         self.unbuilt.push(Error::unsupported(pos, "an array type"));
@@ -1722,6 +1754,7 @@ impl Parser<'_> {
                     range: None,
                     statement: None,
                     sizes: Vec::new(),
+                    param_names: Vec::new(),
                 }),
                 _ => {}
             }
@@ -1736,6 +1769,7 @@ impl Parser<'_> {
             range: None,
             statement: None,
             sizes: Vec::new(),
+            param_names: Vec::new(),
         })
     }
 
@@ -1834,6 +1868,7 @@ impl Parser<'_> {
                     range: None,
                     statement: None,
                     sizes: Vec::new(),
+                    param_names: Vec::new(),
                 })
             }
             Tok::Number(_) | Tok::Punct("-") => self.range_type(pos, names, None),
@@ -1897,6 +1932,7 @@ impl Parser<'_> {
                     range: None,
                     statement: None,
                     sizes: Vec::new(),
+                    param_names: Vec::new(),
                 });
             }
             _ => {}
@@ -1909,6 +1945,7 @@ impl Parser<'_> {
             range: Some((first, end)),
             statement: None,
             sizes: Vec::new(),
+            param_names: Vec::new(),
         })
     }
 
@@ -2023,7 +2060,7 @@ impl Parser<'_> {
         let mut types = Vec::new();
         self.skip_newlines();
         loop {
-            types.push(self.ty()?);
+            types.push(self.type_or_statement()?);
             self.skip_newlines();
             match self.tok() {
                 Tok::Punct(",") => {
@@ -2045,17 +2082,17 @@ impl Parser<'_> {
     /// to the block. A `with` passes the rest of the block to a call.
     fn statement_into(&mut self, block: &mut Block) -> Result<(), Error> {
         match self.statement_line()? {
-            Line::With(wrapper) => block.wrap(wrapper),
-            Line::Stmt(stmt) => block.inner.push(stmt),
+            Line::With(wrapper) => block.wrap(*wrapper),
+            Line::Stmt(stmt) => block.inner.push(*stmt),
         }
         Ok(())
     }
 
     fn statement_line(&mut self) -> Result<Line, Error> {
         let line = if self.tok() == &Tok::Keyword("with") {
-            Line::With(self.with()?)
+            Line::With(Box::new(self.with()?))
         } else {
-            Line::Stmt(self.statement()?)
+            Line::Stmt(Box::new(self.statement()?))
         };
         match self.tok() {
             Tok::Newline | Tok::Punct("}") => Ok(line),
@@ -2123,11 +2160,18 @@ impl Parser<'_> {
             self.bump();
             // A name that cannot change is a bound of a binding's type, and a
             // `mut` can change.
-            self.name_bound_ok = !var && self.tok() != &Tok::Keyword("fn");
-            self.no_names = var.then_some(NoNames::Var);
-            let written = self.ty();
-            self.name_bound_ok = false;
-            self.no_names = None;
+            let proof = (!var).then(|| self.param_statement_type()).flatten();
+            let written = match proof {
+                Some(statement) => Ok(statement),
+                None => {
+                    self.name_bound_ok = !var && self.tok() != &Tok::Keyword("fn");
+                    self.no_names = var.then_some(NoNames::Var);
+                    let written = self.ty();
+                    self.name_bound_ok = false;
+                    self.no_names = None;
+                    written
+                }
+            };
             ty = Some(written?);
         }
         self.assignment_not_built()?;

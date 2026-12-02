@@ -1037,6 +1037,9 @@ impl<'a> Lowering<'a> {
     /// that is not kept in a node is lowered to.
     fn unboxed_into(&self, ty: &Ty, put: &mut dyn FnMut(form::Type)) {
         let defs = self.typed.defs;
+        if defs.is_proof_ty(ty) {
+            return;
+        }
         match ty {
             Ty::Text | Ty::Slice(_) => {
                 put(form::Type::Address);
@@ -1076,7 +1079,13 @@ impl<'a> Lowering<'a> {
                     put(place);
                 }
             }
-            Ty::Param(_) | Ty::Fn(_) | Ty::Named(_) | Ty::Nothing | Ty::Unknown | Ty::Flex(_) => {}
+            Ty::Param(_)
+            | Ty::Fn(_)
+            | Ty::Named(_)
+            | Ty::Nothing
+            | Ty::Proof
+            | Ty::Unknown
+            | Ty::Flex(_) => {}
         }
     }
 
@@ -2013,6 +2022,19 @@ impl<'a> Lowering<'a> {
     ) -> (Ty, Vec<form::Value>) {
         let typed = self.typed;
         let defs = typed.defs;
+        if let Some(ty) = typed.types.get(&addr(expr)) {
+            let ty = ty.subst(env);
+            if defs.is_proof_ty(&ty) {
+                return (ty, Vec::new());
+            }
+        }
+        if let Expr::Match(m) = expr
+            && matches!(m.form, Form::Match)
+            && let Some(of_ty) = typed.types.get(&addr(&m.of))
+            && defs.is_proof_ty(&of_ty.subst(env))
+        {
+            return (Ty::Nothing, Vec::new());
+        }
         match expr {
             Expr::Unbuilt { .. } => unreachable!("what is not built is an error"),
             Expr::Hole { .. } => unreachable!("a program with a hole is not built"),
@@ -2154,8 +2176,10 @@ impl<'a> Lowering<'a> {
                     self.operation_call(out, call, instance, gives, env)
                 }
                 Callee::Run(instance, gives)
-                    if (defs.params(instance.template).iter())
-                        .any(|(_, t)| t.subst(&instance.args).holds_fn()) =>
+                    if (defs.params(instance.template).iter()).any(|(_, t)| {
+                        let t = t.subst(&instance.args);
+                        t.holds_fn() && !defs.is_proof_ty(&t)
+                    }) =>
                 {
                     self.in_place(out, call, instance, gives, env)
                 }

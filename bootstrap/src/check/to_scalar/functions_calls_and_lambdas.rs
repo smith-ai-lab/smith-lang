@@ -508,6 +508,15 @@ impl<'a> Lowering<'a> {
         (name, ty): &(String, Ty),
         env: &[Ty],
     ) -> Bound<'a> {
+        if self.typed.defs.is_proof_ty(ty) {
+            return Bound {
+                name: name.clone(),
+                func: None,
+                ty: ty.clone(),
+                values: Vec::new(),
+                home: None,
+            };
+        }
         // A lambda that holds the values of the names it read is given as the
         // struct that holds them, and called as the lambda it is.
         if let Ty::Fn(_) = ty {

@@ -82,8 +82,8 @@ pub(super) fn split(pos: Pos, operand: Expr) -> Expr {
 
 /// A line of a block: a statement, or a `with`.
 pub(super) enum Line {
-    Stmt(Stmt),
-    With(Wrapper),
+    Stmt(Box<Stmt>),
+    With(Box<Wrapper>),
 }
 
 /// What a statement passes the rest of its block to: a call, with a lambda

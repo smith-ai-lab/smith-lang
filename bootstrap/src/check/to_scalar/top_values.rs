@@ -148,7 +148,13 @@ impl<'a> Lowering<'a> {
                 }
                 into.extend(places);
             }
-            Ty::Param(_) | Ty::Fn(_) | Ty::Named(_) | Ty::Nothing | Ty::Unknown | Ty::Flex(_) => {
+            Ty::Param(_)
+            | Ty::Fn(_)
+            | Ty::Named(_)
+            | Ty::Nothing
+            | Ty::Proof
+            | Ty::Unknown
+            | Ty::Flex(_) => {
                 for _ in self.scalars(ty) {
                     scalars.next();
                 }

@@ -669,6 +669,14 @@ impl Builder<'_, '_> {
             Expr::Field { of, name, .. } if name == "size" && written_size(of).is_some() => {
                 self.list_size(of)
             }
+            Expr::Field { of, name, .. }
+                if name == "size" && matches!(self.types.get(&addr(of)), Some(Ty::Array(_, _))) =>
+            {
+                let Some(Ty::Array(_, n)) = self.types.get(&addr(of)) else {
+                    unreachable!()
+                };
+                Some(constant(*n as i128))
+            }
             Expr::Field { of, name, .. } => {
                 let (lo, mut hi) = self.range_of(e);
                 if name == "size" {
@@ -752,6 +760,19 @@ impl Builder<'_, '_> {
             Expr::Index { of, index, .. } if self.facts.reads_bytes => match self.text_of_bytes(of)
             {
                 Some(text) => self.byte(e, text, index),
+                None => match self.path(e) {
+                    Some(path) => {
+                        let (lo, hi) = self.range_of(e);
+                        Some(self.variable(Key::Field(path, lo, hi)))
+                    }
+                    None => self.goal.then(|| self.fresh(e)),
+                },
+            },
+            Expr::Index { .. } => match self.path(e) {
+                Some(path) => {
+                    let (lo, hi) = self.range_of(e);
+                    Some(self.variable(Key::Field(path, lo, hi)))
+                }
                 None => self.goal.then(|| self.fresh(e)),
             },
             _ => self.goal.then(|| self.fresh(e)),
@@ -1072,6 +1093,19 @@ impl Builder<'_, '_> {
                 Expr::Name { name, .. } => places.get(name).cloned(),
                 Expr::Call(call) => places.get(&old_of(self.checker.defs, call)?).cloned(),
                 Expr::Field { of, name, .. } => Some(format!("{}.{name}", self.path(of)?)),
+                Expr::Index { of, index, .. } => {
+                    let base = self.path(of)?;
+                    let at = match &**index {
+                        Expr::Number {
+                            magnitude,
+                            negative: false,
+                            ..
+                        } => magnitude.to_string(),
+                        Expr::Name { .. } => self.path(index)?,
+                        _ => return None,
+                    };
+                    (!base.contains('@') && !at.contains('@')).then(|| format!("{base}[{at}]"))
+                }
                 _ => None,
             };
         }
@@ -3083,6 +3117,8 @@ impl<'a> Checker<'a> {
             kept: 0,
             proofs: Vec::new(),
             call_proofs: HashMap::new(),
+            props: Vec::new(),
+            expr_props: HashMap::new(),
             parts: Vec::new(),
             has_hole: false,
         };
@@ -3500,6 +3536,31 @@ impl<'a> Checker<'a> {
             self.record_proof_hole(*pos, name, written);
             return true;
         }
+        // Ex falso: a value of an enum with no case (`Never`) proves any statement.
+        if let Some(prop) = body.expr_props.get(&addr(arg))
+            && prop.is_never()
+        {
+            self.proof_names.insert(addr(arg));
+            return true;
+        }
+        if let Expr::Name { name, .. } = arg
+            && body
+                .props
+                .iter()
+                .rev()
+                .find(|(n, _)| n == name)
+                .is_some_and(|(_, p)| p.is_never())
+        {
+            self.proof_names.insert(addr(arg));
+            return true;
+        }
+        // `arith` proves the statement from what is known in scope.
+        if let Expr::Name { name, .. } = arg
+            && name == "arith"
+        {
+            self.proof_names.insert(addr(arg));
+            return false;
+        }
         let (name, pos, held) = match arg {
             Expr::Name { name, pos } => {
                 let held = body.proofs.iter().rfind(|(n, _)| n == name);
@@ -3514,7 +3575,13 @@ impl<'a> Checker<'a> {
             Expr::Call(c) if body.call_proofs.contains_key(&addr(c)) => {
                 (c.callee.as_str(), c.pos, body.call_proofs[&addr(c)].clone())
             }
-            _ => return false,
+            _ => match body.expr_props.get(&addr(arg)).cloned() {
+                Some(super::statements::Prop::Bool { expr, held }) => {
+                    let h = held.unwrap_or_else(|| self.held(body, &expr));
+                    ("proof", arg.pos(), h)
+                }
+                _ => return false,
+            },
         };
         self.proof_names.insert(addr(arg));
         let written = written_contract(&|n| texts.get(n).cloned(), owed);
@@ -4677,6 +4744,8 @@ impl<'a> Checker<'a> {
             kept: 0,
             proofs: Vec::new(),
             call_proofs: HashMap::new(),
+            props: Vec::new(),
+            expr_props: HashMap::new(),
             parts: Vec::new(),
             has_hole: false,
         };
@@ -4684,6 +4753,66 @@ impl<'a> Checker<'a> {
         self.prove_property_block(&mut body, &def.body, &mut ok_names)
     }
 
+    /// Proves a boolean statement `goal` from `body.facts` using `arith`,
+    /// reporting an error at `pos` when `arith` cannot prove it.
+    pub(super) fn prove_bool_with_arith(&mut self, body: &mut Body<'a>, pos: Pos, goal: &Expr) {
+        let was_contract = std::mem::replace(&mut body.contract, true);
+        let errors_before = self.errors.len();
+        self.condition(body, goal);
+        self.errors.truncate(errors_before);
+        body.contract = was_contract;
+        let mut facts = std::mem::take(&mut body.facts);
+        let mark = facts.mark();
+        let said = self.said(body, &mut facts, goal, true);
+        let ok = match said {
+            Some(formula) => {
+                let mut known = facts.known.clone();
+                for (id, key) in facts.keys.iter().enumerate() {
+                    if let Some((lo, hi)) = key.range() {
+                        known.push(at_least_zero(Lin {
+                            terms: BTreeMap::from([(id, 1)]),
+                            constant: -lo,
+                        }));
+                        known.push(at_least_zero(Lin {
+                            terms: BTreeMap::from([(id, -1)]),
+                            constant: hi,
+                        }));
+                    }
+                }
+                proves(&known, &formula)
+            }
+            None => false,
+        };
+        facts.reset(&mark);
+        body.facts = facts;
+        if !ok {
+            let written = written_contract(&|_| None, goal);
+            self.errors
+                .push(Error::new(pos, format!("cannot prove that `{written}`")));
+        }
+    }
+}
+
+/// Whether `given` alone (plus the type ranges of variables in `body.facts`)
+/// proves `owed`.
+pub(super) fn arith_proves_from(body: &Body, given: &Formula, owed: &Formula) -> bool {
+    let mut known = vec![given.clone()];
+    for (id, key) in body.facts.keys.iter().enumerate() {
+        if let Some((lo, hi)) = key.range() {
+            known.push(at_least_zero(Lin {
+                terms: BTreeMap::from([(id, 1)]),
+                constant: -lo,
+            }));
+            known.push(at_least_zero(Lin {
+                terms: BTreeMap::from([(id, -1)]),
+                constant: hi,
+            }));
+        }
+    }
+    proves(&known, owed)
+}
+
+impl<'a> Checker<'a> {
     /// Whether `arith` proves `cond == holds` from the facts currently in `body`.
     fn proves_property_cond(&mut self, body: &mut Body<'a>, cond: &Expr, holds: bool) -> bool {
         let mut facts = std::mem::take(&mut body.facts);

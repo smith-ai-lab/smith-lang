@@ -50,6 +50,7 @@ mod ownership;
 mod proof;
 mod proof_functions;
 mod scope;
+mod statements;
 mod structs_tuples_and_enums;
 mod to_scalar;
 mod traits;
@@ -459,6 +460,8 @@ enum Ty {
     Param(usize),
     /// The empty tuple, `()`, which a function with no return type gives.
     Nothing,
+    /// A proof of a statement, which is erased before code generation.
+    Proof,
     /// A whole number bound to a name, whose type the uses of the name have
     /// not yet decided, by its place among those of the function. It exists
     /// only while the uses are looked at, before the body is checked.
@@ -1316,7 +1319,7 @@ impl<'a> Defs<'a> {
         }
         // A statement is a type a proof is a value of, and a proof is erased.
         if t.statement.is_some() {
-            return Ty::Nothing;
+            return Ty::Proof;
         }
         if let Some((first, end)) = &t.range {
             let (Some(min), Some(end)) = (
@@ -1543,7 +1546,7 @@ impl<'a> Defs<'a> {
     /// not a proof, which is erased and is in no value.
     fn data_fields(&self, s: usize) -> Vec<usize> {
         (0..self.file.structs[s].fields.len())
-            .filter(|&i| self.file.structs[s].fields[i].ty.statement.is_none())
+            .filter(|&i| !self.is_proof_ty(&self.fields[s][i]))
             .collect()
     }
 
@@ -2147,6 +2150,7 @@ impl<'a> Defs<'a> {
             Ty::Param(p) => scope.names[*p].clone(),
             Ty::Named(f) => written_name(&self.file.functions[*f].name).to_string(),
             Ty::Nothing => "()".to_string(),
+            Ty::Proof => "proof".to_string(),
             Ty::Unknown => "nothing".to_string(),
             Ty::Flex(_) => "number".to_string(),
         }
@@ -2157,6 +2161,7 @@ impl<'a> Defs<'a> {
         match ty {
             Ty::Text => "text".to_string(),
             Ty::Nothing | Ty::Unknown => "nothing".to_string(),
+            Ty::Proof => "a proof".to_string(),
             Ty::Struct(s, _) if self.env_lambda(*s).is_some() => {
                 "a lambda that reads names of its function".to_string()
             }
@@ -3383,7 +3388,7 @@ fn check_file(
     checker.recursion(start_at, &mut Set::default(), &mut Set::default());
     // A proof function is called by no code, so it is where its own walk starts.
     for (k, f) in file.functions.iter().enumerate() {
-        if is_proof(f) && !of_prelude(f.pos) {
+        if (is_proof(f) || defs.is_proof_fn_def(k)) && !of_prelude(f.pos) {
             checker.recursion(k, &mut Set::default(), &mut Set::default());
         }
     }
@@ -3546,7 +3551,11 @@ fn roots_of(file: &File, start_at: usize, whole: bool) -> Vec<Item> {
     // value at the top level is checked whether or not a function reads it.
     roots.extend(
         (file.functions.iter().enumerate())
-            .filter(|(_, f)| is_proof(f) || crate::parser::value_name(&f.name).is_some())
+            .filter(|(_, f)| {
+                is_proof(f)
+                    || f.result.as_ref().is_some_and(Type::is_syntactic_proof)
+                    || crate::parser::value_name(&f.name).is_some()
+            })
             .map(|(i, _)| Item::Fn(i)),
     );
     if whole {
@@ -3895,16 +3904,35 @@ fn reach(
                 }
             }
         };
+        fn collect_type_stmts<'a>(t: &'a Type, out: &mut Vec<&'a Expr>) {
+            if let Some(s) = t.statement.as_deref() {
+                out.push(s);
+            }
+            for a in &t.args {
+                collect_type_stmts(a, out);
+            }
+        }
         let function = |f: &Function, found: &mut Vec<Item>| {
             types_named(f, &mut |name, pos| type_name(name, pos, found));
             let defaults = f.params.iter().filter_map(|p| p.default.as_ref());
-            let statement = f.result.as_ref().and_then(|t| t.statement.as_deref());
-            let contracts = (f.requires.iter().chain(&f.ensures))
+            let mut ty_stmts = Vec::new();
+            if contracts {
+                for p in &f.params {
+                    collect_type_stmts(&p.ty, &mut ty_stmts);
+                }
+                if let Some(res) = &f.result {
+                    collect_type_stmts(res, &mut ty_stmts);
+                }
+            }
+            let contract_exprs = (f.requires.iter().chain(&f.ensures))
                 .chain(&f.decreases)
-                .chain(statement)
-                .filter(|_| contracts);
+                .filter(|_| contracts)
+                .chain(ty_stmts);
             called(
-                values(&f.body).chain(defaults).chain(contracts).collect(),
+                values(&f.body)
+                    .chain(defaults)
+                    .chain(contract_exprs)
+                    .collect(),
                 &f.params,
                 found,
             );
@@ -3935,9 +3963,15 @@ fn reach(
                 let defaults = s.fields.iter().filter_map(|f| f.default.as_ref());
                 // What a proof field says is a contract, which is reached
                 // only where contracts are looked in.
-                let statements = (s.fields.iter())
-                    .filter_map(|f| f.ty.statement.as_deref())
-                    .filter(|_| contracts);
+                let mut statements = Vec::new();
+                if contracts {
+                    for f in &s.fields {
+                        collect_type_stmts(&f.ty, &mut statements);
+                    }
+                    if let Some(alias) = &s.alias {
+                        collect_type_stmts(alias, &mut statements);
+                    }
+                }
                 called(defaults.chain(statements).collect(), &[], &mut found);
                 found.extend(
                     for_type
@@ -5724,6 +5758,7 @@ fn expand_properties(file: &mut File) {
                 range: None,
                 statement: None,
                 sizes: Vec::new(),
+                param_names: Vec::new(),
             },
             default: None,
             take: true,
@@ -8026,6 +8061,11 @@ struct Body<'a> {
     /// What each call of a proof function proved, by the address of the call,
     /// for the name the call is bound to or the parameter it is passed for.
     call_proofs: HashMap<usize, Held>,
+    /// Compound statements in scope, each by its name (boolean statements,
+    /// tuples of proofs, proof enums, `Never`, and proof functions).
+    props: Vec<(String, statements::Prop)>,
+    /// The `Prop` of each proof expression checked in this body, by address.
+    expr_props: HashMap<usize, statements::Prop>,
     /// The names that are a part of a parameter, each by its place among the
     /// names, with the place of the parameter among those of the function.
     parts: Vec<(usize, usize)>,
@@ -8164,7 +8204,7 @@ impl<'a> Checker<'a> {
     /// Reports the first function type in a type, which only a parameter's
     /// type may be.
     fn no_function(&mut self, t: &Type) -> bool {
-        if t.function {
+        if t.function && !t.is_proof_fn() {
             self.errors.push(Error::unsupported(
                 t.pos,
                 "a function type other than a parameter's type",
@@ -8542,7 +8582,7 @@ impl<'a> Checker<'a> {
     /// and then checked, with each decided and the mistakes reported.
     fn body(&mut self, template: Template) {
         if let Template::Free(f) = template
-            && is_proof(&self.defs.file.functions[f])
+            && (is_proof(&self.defs.file.functions[f]) || self.defs.is_proof_fn_def(f))
         {
             self.proof_function(f);
             return;
@@ -8761,6 +8801,8 @@ impl<'a> Checker<'a> {
             kept: 0,
             proofs: Vec::new(),
             call_proofs: HashMap::new(),
+            props: Vec::new(),
+            expr_props: HashMap::new(),
             parts: Vec::new(),
             has_hole: false,
         };
@@ -9129,6 +9171,18 @@ impl<'a> Checker<'a> {
                                     self.expect(body, value, &gives, &taken);
                                     needed
                                 }
+                                Some(t) if self.defs.prop_of(t, body.scope, &[]).is_some() => {
+                                    let owed = self
+                                        .defs
+                                        .prop_of(t, body.scope, &[])
+                                        .expect("checked above");
+                                    self.check_prop_well_formed(body, &owed);
+                                    let needed = self.ty(t, body.scope);
+                                    self.check_proof_expr(body, value, &owed);
+                                    self.types.insert(addr(value), needed.clone());
+                                    body.expr_props.insert(addr(value), owed);
+                                    needed
+                                }
                                 Some(t) => {
                                     let needed = self.ty(t, body.scope);
                                     let defs = self.defs;
@@ -9184,6 +9238,16 @@ impl<'a> Checker<'a> {
                                     self.assume_binding(body, value);
                                     self.note_bounds(body, &named);
                                     self.hold_called_proof(body, name, value);
+                                    if let Some(prop) = body.expr_props.get(&addr(value)).cloned() {
+                                        let prop = self.evaluate_prop(body, &prop);
+                                        self.assume_prop(body, &prop);
+                                        if let statements::Prop::Bool { held: Some(h), .. } = &prop
+                                            && !body.proofs.iter().any(|(n, _)| n == name)
+                                        {
+                                            body.proofs.push((name.clone(), h.clone()));
+                                        }
+                                        body.props.push((name.clone(), prop));
+                                    }
                                 }
                             }
                         }
@@ -9250,6 +9314,9 @@ impl<'a> Checker<'a> {
                     let mut assigned = Vec::new();
                     self.pattern(body, pattern, &gives, &mut binds, Some(&mut assigned));
                     body.define(binds);
+                    if let Some(prop) = body.expr_props.get(&addr(value)).cloned() {
+                        self.bind_proof_pattern_facts(body, pattern, &prop);
+                    }
                     let held = self.assigned_vars(body, &[std::slice::from_ref(stmt)]);
                     self.forget(body, &held);
                     End::Binding(pattern.pos())
@@ -9350,7 +9417,7 @@ impl<'a> Checker<'a> {
             Expr::Hole { name, pos } => {
                 body.has_hole = true;
                 if matches!(want, Want::Proof) {
-                    return Ty::Nothing;
+                    return Ty::Proof;
                 }
                 let ty = match want {
                     Want::Ty(t) => t.clone(),
@@ -9376,6 +9443,13 @@ impl<'a> Checker<'a> {
             } => self.float_literal(body, expr, (text, *negative), *pos, want),
             Expr::Interp { pos, parts } => self.interpolation(body, *pos, parts),
             Expr::Name { name, pos } => {
+                if name == "arith"
+                    && (matches!(want, Want::Proof)
+                        || matches!(want, Want::Ty(t) if defs.is_proof_ty(t)))
+                {
+                    self.proof_names.insert(addr(expr));
+                    return Ty::Proof;
+                }
                 if let Some(read) = body
                     .names
                     .iter()
@@ -9384,8 +9458,19 @@ impl<'a> Checker<'a> {
                 {
                     read
                 } else if let Some((_, ty)) = body.names.iter().rfind(|(n, _)| n == name) {
-                    ty.clone()
+                    let ty = ty.clone();
+                    if let Some((_, prop)) =
+                        body.props.iter().rev().find(|(n, _)| n == name).cloned()
+                    {
+                        self.proof_names.insert(addr(expr));
+                        body.expr_props.insert(addr(expr), prop);
+                    }
+                    ty
                 } else if let (Some(f), None) = (defs.function(*pos, name), &body.default) {
+                    if let Some(prop) = defs.fn_prop(f) {
+                        self.proof_names.insert(addr(expr));
+                        body.expr_props.insert(addr(expr), prop);
+                    }
                     self.function_value(body, expr, f, *pos)
                 } else if name == "true" || name == "false" {
                     defs.bool_ty()
@@ -9416,7 +9501,31 @@ impl<'a> Checker<'a> {
             Expr::Slice { of, from, to, pos } => {
                 self.piece(body, of, (from.as_deref(), to.as_deref()), *pos)
             }
-            Expr::Field { of, name, pos } => self.field_expr(body, of, name, *pos, want),
+            Expr::Field { of, name, pos } => {
+                let ty = self.field_expr(body, of, name, *pos, want);
+                if let Some(Ty::Struct(s, _)) = self.types.get(&addr(&**of)).cloned() {
+                    let def = &defs.file.structs[s];
+                    if let Some(fi) = def.fields.iter().position(|f| f.name == *name)
+                        && let Some(raw) =
+                            defs.prop_of(&def.fields[fi].ty, &defs.struct_scopes[s], &[])
+                    {
+                        let mut map = HashMap::new();
+                        for f in &def.fields {
+                            map.insert(
+                                f.name.clone(),
+                                Expr::Field {
+                                    of: of.clone(),
+                                    name: f.name.clone(),
+                                    pos: *pos,
+                                },
+                            );
+                        }
+                        let prop = statements::subst_prop(&raw, &map);
+                        body.expr_props.insert(addr(expr), prop);
+                    }
+                }
+                ty
+            }
             Expr::Case { name, pos, payload } => {
                 let at = Pos {
                     line: pos.line,
@@ -9457,7 +9566,22 @@ impl<'a> Checker<'a> {
                 self.returning(body, value.as_deref(), *pos);
                 Ty::Nothing
             }
-            Expr::Tuple { items, .. } => self.tuple_expr(body, items, want),
+            Expr::Tuple { items, .. } => {
+                let ty = self.tuple_expr(body, items, want);
+                if !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|it| body.expr_props.contains_key(&addr(it)))
+                {
+                    let props: Vec<statements::Prop> = items
+                        .iter()
+                        .map(|it| body.expr_props[&addr(it)].clone())
+                        .collect();
+                    body.expr_props
+                        .insert(addr(expr), statements::Prop::Tuple(props));
+                }
+                ty
+            }
         }
     }
 
@@ -9621,9 +9745,16 @@ impl<'a> Checker<'a> {
     /// Where a `check` held, the name it bound is a proof of what it tested.
     fn hold_proof(&mut self, body: &mut Body<'a>, m: &Match) {
         if let Some((name, _)) = &m.checked {
-            body.names.push((name.clone(), Ty::Nothing));
+            body.names.push((name.clone(), Ty::Proof));
             let held = self.held(body, &m.of);
-            body.proofs.push((name.clone(), held));
+            body.proofs.push((name.clone(), held.clone()));
+            body.props.push((
+                name.clone(),
+                statements::Prop::Bool {
+                    expr: Box::new(m.of.clone()),
+                    held: Some(held),
+                },
+            ));
         }
     }
 
@@ -9704,6 +9835,7 @@ impl<'a> Checker<'a> {
         // A value that cannot be dropped is reported where it is dropped, as
         // ownership says.
         if matches!(gives, Ty::Nothing)
+            || self.defs.is_proof_ty(gives)
             || gives.unknown()
             || !ownership::discards(self.defs, body.scope, gives)
         {

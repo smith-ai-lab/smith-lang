@@ -67,6 +67,7 @@ pub(super) fn expr_type(e: &Expr) -> Option<Type> {
             range: None,
             statement: None,
             sizes: Vec::new(),
+            param_names: Vec::new(),
         }),
         Expr::Index {
             of,
@@ -90,6 +91,7 @@ pub(super) fn expr_type(e: &Expr) -> Option<Type> {
                 range: None,
                 statement: None,
                 sizes: Vec::new(),
+                param_names: Vec::new(),
             })
         }
         Expr::Tuple { pos, items } => Some(Type {
@@ -100,6 +102,7 @@ pub(super) fn expr_type(e: &Expr) -> Option<Type> {
             range: None,
             statement: None,
             sizes: Vec::new(),
+            param_names: Vec::new(),
         }),
         _ => None,
     }

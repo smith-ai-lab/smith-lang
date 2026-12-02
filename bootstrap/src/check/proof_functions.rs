@@ -5,8 +5,13 @@ use super::*;
 
 impl<'a> Checker<'a> {
     /// Checks a proof function: its statement is a `bool` over its
-    /// parameters. Its body is a proof, which the kernel checks.
+    /// parameters, or a compound statement built from tuples, enums, `Never`,
+    /// or function types.
     pub(super) fn proof_function(&mut self, f: usize) {
+        if self.defs.is_compound_proof_fn(f) {
+            self.compound_proof_function(f);
+            return;
+        }
         let defs = self.defs;
         let (def, sig) = (&defs.file.functions[f], &defs.signatures[f]);
         let Some(statement) = def.result.as_ref().and_then(|t| t.statement.as_deref()) else {
@@ -40,6 +45,8 @@ impl<'a> Checker<'a> {
             kept: 0,
             proofs: Vec::new(),
             call_proofs: HashMap::new(),
+            props: Vec::new(),
+            expr_props: HashMap::new(),
             parts: Vec::new(),
             has_hole: false,
         };
@@ -61,6 +68,68 @@ impl<'a> Checker<'a> {
         self.hold_params(&mut body, def);
         let mut names: Vec<String> = body.proofs.iter().map(|(n, _)| n.clone()).collect();
         self.proof_block(&mut body, &def.body, &mut names);
+    }
+
+    /// Checks a proof function whose result or parameters use compound
+    /// statements (tuples, enums, `Never`, function types) or `arith`.
+    fn compound_proof_function(&mut self, f: usize) {
+        let defs = self.defs;
+        let (def, sig) = (&defs.file.functions[f], &defs.signatures[f]);
+        let Some(result_ty) = def.result.as_ref() else {
+            return;
+        };
+        let Some(result_prop) = defs.prop_of(result_ty, &sig.scope, &[]) else {
+            return;
+        };
+        let mut body = Body {
+            f: Some(def),
+            default: None,
+            scope: &sig.scope,
+            listed: vec![Effect::Named("alloc".to_string())],
+            extra: Vec::new(),
+            unknown_effect: false,
+            missing: Vec::new(),
+            missing_at: Vec::new(),
+            used: Vec::new(),
+            names: sig.params.clone(),
+            params: sig.params.len(),
+            vars: Vec::new(),
+            numbers: Numbers::Off,
+            decided: HashMap::new(),
+            facts: proof::Facts::default(),
+            tails: Vec::new(),
+            gives: sig.gives.clone(),
+            contract: false,
+            loops: 0,
+            outer_loops: 0,
+            returns: sig.gives.clone(),
+            returned: None,
+            lambdas: 0,
+            kept: 0,
+            proofs: Vec::new(),
+            call_proofs: HashMap::new(),
+            props: Vec::new(),
+            expr_props: HashMap::new(),
+            parts: Vec::new(),
+            has_hole: false,
+        };
+        for requirement in &def.requires {
+            self.assume(&mut body, requirement, true);
+        }
+        for p in &def.params {
+            if let Some(prop) = defs.prop_of(&p.ty, &sig.scope, &[]) {
+                self.check_prop_well_formed(&mut body, &prop);
+            }
+        }
+        self.check_prop_well_formed(&mut body, &result_prop);
+        if !def.effects.is_empty() {
+            self.errors.push(Error::new(
+                def.pos,
+                format!("`{}` is a proof, which carries no effect", def.name),
+            ));
+        }
+        self.hold_params(&mut body, def);
+        self.check_proof_stmts(&mut body, &def.body, &result_prop);
     }
 }
 
@@ -259,7 +328,7 @@ fn stmt_pos(s: &Stmt) -> Pos {
 
 /// What a proof says, which is what a name that holds one is a proof of: the
 /// statement as `arith` reads it, where it does, and as it is written.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct Held {
     pub(super) formula: Option<super::arith::Formula>,
     pub(super) text: String,
@@ -289,12 +358,24 @@ impl<'a> Checker<'a> {
     }
 
     /// The proofs a function is given are its parameters whose type is a
-    /// statement, each a proof of it.
+    /// statement (boolean, tuple, enum, `Never`, or proof function).
     pub(super) fn hold_params(&mut self, body: &mut Body<'a>, f: &'a Function) {
         for place in 0..f.params.len() {
             if let Some(statement) = owed_by(f, place) {
                 let held = self.held(body, statement);
-                body.proofs.push((f.params[place].name.clone(), held));
+                body.proofs
+                    .push((f.params[place].name.clone(), held.clone()));
+                body.props.push((
+                    f.params[place].name.clone(),
+                    statements::Prop::Bool {
+                        expr: Box::new(statement.clone()),
+                        held: Some(held),
+                    },
+                ));
+            } else if let Some(prop) = self.defs.prop_of(&f.params[place].ty, body.scope, &[]) {
+                let prop = self.evaluate_prop(body, &prop);
+                self.assume_prop(body, &prop);
+                body.props.push((f.params[place].name.clone(), prop));
             }
         }
     }
