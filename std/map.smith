@@ -167,6 +167,29 @@ pub fn insert[K, V](m: mut Map[K, V], key: take K, value: take V) <alloc>
   }
 }
 
+pub fn update[K, V](m: mut Map[K, V], key: take K, initial: take V, f: fn(V) -> V) <alloc>
+  requires Eq[K]
+  requires Hash[K]
+  requires Discard[K]
+  requires Discard[V]
+{
+  mixed = mix(Hash.hash(key))
+  match find_slot(m, key, mixed) {
+    .some(idx) {
+      if idx < m.values.size {
+        m.values[idx] = f(m.values[idx])
+      }
+    }
+    .none {
+      six: u64 = 6
+      if m.groups == 0 or m.size >= wrapping_mul(m.groups, six) {
+        grow(mut m)
+      }
+      m = insert_new(take m, take key, take initial, mixed)
+    }
+  }
+}
+
 impl[K, V] Index[Map[K, V], K, Option[V]]
   requires Eq[K]
   requires Hash[K]

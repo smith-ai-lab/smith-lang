@@ -27,6 +27,14 @@ pub const ONCE: &[Test] = &[
         "map_keys_and_values_have_the_same_size_with_no_runtime_cost",
         map_keys_and_values_have_the_same_size_with_no_runtime_cost,
     ),
+    (
+        "update_inserts_or_updates_in_place_and_keeps_insertion_order",
+        update_inserts_or_updates_in_place_and_keeps_insertion_order,
+    ),
+    (
+        "update_matches_check_and_insert_with_one_lookup_per_call",
+        update_matches_check_and_insert_with_one_lookup_per_call,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -484,13 +492,343 @@ fn main() <alloc> {
     );
 }
 
+/// The `count_words` example for `update` in `knowledge/library/map.md`.
+const UPDATE_MD_EXAMPLE: &str = r#"use std.console (console, print)
+use std.int (saturating_add)
+use std.map (Map, update)
+
+fn count_words(words: List[str]) -> Map[str, Nat] <alloc> {
+  mut counts: Map[str, Nat] = []
+  loop w in words {
+    update(mut counts, w, 1, fn(c) { saturating_add(c, 1) })
+  }
+  counts
+}
+
+fn main() <console, alloc> {
+  m = count_words(["a", "b", "a", "c", "a", "b"])
+  print("{m.size} {m.keys} {m.values}")
+}
+"#;
+
+const UPDATE_MD_SAID: &str = "3 [\"a\", \"b\", \"c\"] [3, 2, 1]\n";
+
+fn update_inserts_or_updates_in_place_and_keeps_insertion_order() {
+    // 1. The `count_words` example of `knowledge/library/map.md` works.
+    let program = lower(UPDATE_MD_EXAMPLE.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let outcome = scalar::run(&scalar::passes(&program));
+    assert_eq!(outcome.status, 0);
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout), UPDATE_MD_SAID);
+
+    // 2. Calling `update` three times on `"a"` gives `.some(3)` and `size == 1`,
+    //    and adding more keys preserves first-insertion order and `same_size`.
+    let three_times = r#"use std.console (console, print)
+use std.int (saturating_add)
+use std.map (Map, update)
+
+fn sum_via_keys(m: Map[str, Nat]) -> Nat {
+  mut total: Nat = 0
+  loop i in 0..m.keys.size {
+    total = saturating_add(total, m.values[i])
+  }
+  total
+}
+
+fn main() <console, alloc> {
+  mut counts: Map[str, Nat] = []
+  update(mut counts, "a", 1, fn(c) { saturating_add(c, 1) })
+  update(mut counts, "a", 1, fn(c) { saturating_add(c, 1) })
+  update(mut counts, "a", 1, fn(c) { saturating_add(c, 1) })
+  match counts["a"] {
+    .some(n) { print("{n} {counts.size}") }
+    .none { print("missing") }
+  }
+  update(mut counts, "b", 1, fn(c) { saturating_add(c, 1) })
+  update(mut counts, "c", 1, fn(c) { saturating_add(c, 1) })
+  update(mut counts, "d", 1, fn(c) { saturating_add(c, 1) })
+  update(mut counts, "e", 1, fn(c) { saturating_add(c, 1) })
+  update(mut counts, "f", 1, fn(c) { saturating_add(c, 1) })
+  update(mut counts, "g", 1, fn(c) { saturating_add(c, 1) })
+  update(mut counts, "b", 1, fn(c) { saturating_add(c, 1) })
+  print("{counts.size} {counts.keys} {counts.values} {sum_via_keys(counts)}")
+}
+"#;
+    let program = lower(three_times.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let outcome = scalar::run(&scalar::passes(&program));
+    assert_eq!(outcome.status, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&outcome.stdout),
+        "3 1\n7 [\"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\"] [3, 2, 1, 1, 1, 1, 1] 10\n"
+    );
+
+    // 3. `update` works with non-Copy values (no `Copy[V]` bound needed).
+    let non_copy = r#"use std.console (console, print)
+use std.int (saturating_add)
+use std.map (Map, update)
+
+struct Counter {
+  n: Nat
+}
+without Copy for Counter
+
+fn main() <console, alloc> {
+  mut groups: Map[str, Counter] = []
+  update(mut groups, "x", Counter(n: 1), fn(c) { Counter(n: saturating_add(c.n, 1)) })
+  update(mut groups, "x", Counter(n: 9), fn(c) { Counter(n: saturating_add(c.n, 1)) })
+  update(mut groups, "y", Counter(n: 5), fn(c) { Counter(n: saturating_add(c.n, 1)) })
+  if groups.values.size == 2 {
+    print("{groups.size} {groups.keys} {groups.values[0].n} {groups.values[1].n}")
+  }
+}
+"#;
+    let program = lower(non_copy.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let outcome = scalar::run(&scalar::passes(&program));
+    assert_eq!(outcome.status, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&outcome.stdout),
+        "2 [\"x\", \"y\"] 2 5\n"
+    );
+
+    // 4. Key without Eq or Hash is refused on `update`, naming the missing trait.
+    let no_eq = "use std.map (Map, update)\n\nstruct Plain {\n  x: Byte\n}\nwithout Eq for Plain\n\nfn main() <alloc> {\n  mut m: Map[Plain, Byte] = []\n  update(mut m, Plain(x: 1), 1, fn(v) { v })\n}\n";
+    let errs = smith::check(no_eq.as_bytes()).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.message.contains("`Eq`")),
+        "expected error naming Eq, got {errs:?}"
+    );
+
+    let no_hash = "use std.map (Map, update)\n\nstruct Tag {\n  x: Byte\n}\nwithout Hash for Tag\n\nfn main() <alloc> {\n  mut m: Map[Tag, Byte] = []\n  update(mut m, Tag(x: 1), 1, fn(v) { v })\n}\n";
+    let errs = smith::check(no_hash.as_bytes()).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.message.contains("`Hash`")),
+        "expected error naming Hash, got {errs:?}"
+    );
+
+    // 5. `update` on a lent (non-mut) map is refused.
+    let lent = "use std.map (Map, update)\n\nfn bump(m: Map[str, Byte]) <alloc> {\n  update(mut m, \"a\", 1, fn(v) { v })\n}\n\nfn main() <alloc> {\n  bump([])\n}\n";
+    assert!(
+        smith::check(lent.as_bytes()).is_err(),
+        "update on a lent map should be refused"
+    );
+}
+
+/// Inserts a 1-byte stdout write at the entry of every function whose name
+/// matches `predicate`, so we can count exact call counts across a run.
+fn instrument_function_entries(
+    mut program: Program,
+    predicate: impl Fn(&str) -> bool,
+    marker: u8,
+) -> (Program, usize) {
+    let dot_index = program.data.len();
+    program.data.push(Datum::from(vec![marker]));
+    let mut matched = 0usize;
+    for func in &mut program.functions {
+        if !predicate(&func.name) {
+            continue;
+        }
+        matched += 1;
+        let at = func
+            .blocks
+            .first()
+            .and_then(|b| b.instructions.first())
+            .map(|i| i.at)
+            .unwrap_or_default();
+        let ptr = scalar::Value(func.types.len());
+        func.types.push(Type::Address);
+        let one = scalar::Value(func.types.len());
+        func.types.push(Type::Int(scalar::Bits::B64));
+        let prefix = vec![
+            Instruction {
+                results: vec![ptr],
+                op: Op::Constant(Constant::Data(dot_index)),
+                at,
+            },
+            Instruction {
+                results: vec![one],
+                op: Op::Constant(Constant::Int(1)),
+                at,
+            },
+            Instruction {
+                results: Vec::new(),
+                op: Op::System {
+                    call: System::Write(Stream::Stdout),
+                    args: vec![ptr, one],
+                },
+                at,
+            },
+        ];
+        if let Some(entry) = func.blocks.first_mut() {
+            entry.instructions.splice(0..0, prefix);
+        }
+    }
+    (program, matched)
+}
+
+fn update_matches_check_and_insert_with_one_lookup_per_call() {
+    // 1. Property: for every sequence of keys (including growth past 6 keys),
+    //    `update` produces the exact same `size`, `keys`, `values`, and `m[k]`
+    //    as checking `m[k]` and calling `insert`, while probing `find_slot`
+    //    once per `update` (instead of twice).
+    generate::check(
+        0x4d41_5004,
+        6,
+        |g| {
+            let len = 1 + g.below(18);
+            let keys: Vec<usize> = (0..len).map(|_| g.below(KEY_POOL.len())).collect();
+            let asked: Vec<usize> = (0..4 + g.below(6))
+                .map(|_| g.below(KEY_POOL.len()))
+                .collect();
+            (keys, asked)
+        },
+        |(keys, asked)| {
+            let mut src = String::from(
+                "use std.console (console, print)\nuse std.int (saturating_add)\nuse std.map (Map, insert, update)\n\n\
+                 fn show_nat(o: Option[Nat]) -> str <alloc> {\n  match o {\n    .some(v) { \"{v}\" }\n    .none { \"-\" }\n  }\n}\n\n\
+                 fn main() <console, alloc> {\n  mut via_update: Map[str, Nat] = []\n  print(\"U\")\n",
+            );
+            for &k in keys {
+                src.push_str(&format!(
+                    "  update(mut via_update, {:?}, 1, fn(c) {{ saturating_add(c, 1) }})\n",
+                    KEY_POOL[k]
+                ));
+            }
+            src.push_str("\n  print(\"\\nI\")\n  mut via_insert: Map[str, Nat] = []\n");
+            for &k in keys {
+                src.push_str(&format!(
+                    "  match via_insert[{:?}] {{\n    .some(c) {{ insert(mut via_insert, {:?}, saturating_add(c, 1)) }}\n    .none {{ insert(mut via_insert, {:?}, 1) }}\n  }}\n",
+                    KEY_POOL[k], KEY_POOL[k], KEY_POOL[k]
+                ));
+            }
+            src.push_str("\n  print(\"\\nRESULT\")\n");
+            src.push_str(
+                "  print(\"{via_update.size} {via_update.keys} {via_update.values}\")\n\
+                 print(\"{via_insert.size} {via_insert.keys} {via_insert.values}\")\n",
+            );
+            for &k in asked {
+                src.push_str(&format!(
+                    "  print(\"{{show_nat(via_update[{:?}])}} {{show_nat(via_insert[{:?}])}}\")\n",
+                    KEY_POOL[k], KEY_POOL[k]
+                ));
+            }
+            src.push_str("}\n");
+
+            let program = lower(src.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+            let (instrumented, matched) =
+                instrument_function_entries(program, |name| name.contains("find_slot"), b'.');
+            assert!(matched > 0, "expected find_slot in lowered program");
+            let outcome = scalar::run(&scalar::passes(&instrumented));
+            assert_eq!(outcome.status, 0, "status {}\n{src}", outcome.status);
+
+            let stdout = String::from_utf8_lossy(&outcome.stdout);
+            let mut lines = stdout.lines();
+            assert_eq!(lines.next(), Some("U"), "stdout:\n{stdout}");
+            let update_probes = lines.next().expect("update probes line");
+            assert_eq!(lines.next(), Some("I"), "stdout:\n{stdout}");
+            let insert_probes = lines.next().expect("insert probes line");
+            assert_eq!(lines.next(), Some("RESULT"), "stdout:\n{stdout}");
+
+            assert_eq!(
+                update_probes.len(),
+                keys.len(),
+                "expected 1 find_slot probe per update ({}), got {}\n{stdout}",
+                keys.len(),
+                update_probes.len()
+            );
+            assert_eq!(
+                insert_probes.len(),
+                2 * keys.len(),
+                "expected 2 find_slot probes per check+insert ({}), got {}\n{stdout}",
+                2 * keys.len(),
+                insert_probes.len()
+            );
+
+            let u_summary = lines.next().expect("via_update summary");
+            let i_summary = lines.next().expect("via_insert summary");
+            assert_eq!(
+                u_summary, i_summary,
+                "update vs check+insert mismatch:\n{u_summary}\n{i_summary}"
+            );
+
+            for _ in asked {
+                let line = lines.next().expect("lookup line");
+                let rest = line
+                    .strip_prefix("..")
+                    .unwrap_or_else(|| panic!("expected two lookup probes on line {line:?}\n{stdout}"));
+                let mut parts = rest.split(' ');
+                let u_val = parts.next().expect("u_val");
+                let i_val = parts.next().expect("i_val");
+                assert_eq!(u_val, i_val, "lookup mismatch on line {line:?}\n{stdout}");
+            }
+        },
+    );
+
+    // 2. `Hash.hash` is called exactly once per `update` (when no table growth occurs).
+    let hash_once = r#"use std.bits (u64)
+use std.console (console, print)
+use std.int (saturating_add)
+use std.map (Map, update)
+
+struct Key {
+  id: u64
+}
+
+impl Hash[Key] {
+  fn hash(value: Key) -> u64 {
+    value.id
+  }
+}
+
+fn main() <console, alloc> {
+  mut m: Map[Key, Nat] = []
+  update(mut m, Key(id: 1), 1, fn(c) { saturating_add(c, 1) })
+  update(mut m, Key(id: 2), 1, fn(c) { saturating_add(c, 1) })
+  print("H")
+  update(mut m, Key(id: 1), 1, fn(c) { saturating_add(c, 1) })
+  update(mut m, Key(id: 2), 1, fn(c) { saturating_add(c, 1) })
+  update(mut m, Key(id: 3), 1, fn(c) { saturating_add(c, 1) })
+  update(mut m, Key(id: 1), 1, fn(c) { saturating_add(c, 1) })
+  print("\nDONE {m.size} {m.values}")
+}
+"#;
+    let program = lower(hash_once.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let fn_names: Vec<String> = program.functions.iter().map(|f| f.name.clone()).collect();
+    let (instrumented, matched) = instrument_function_entries(
+        program,
+        |name| name.contains(".hash[") || name.ends_with(".hash") || name == "hash",
+        b'h',
+    );
+    assert!(
+        matched > 0,
+        "expected Key's Hash.hash in lowered program: {fn_names:?}"
+    );
+    let outcome = scalar::run(&scalar::passes(&instrumented));
+    assert_eq!(outcome.status, 0);
+    let stdout = String::from_utf8_lossy(&outcome.stdout);
+    let after_h = stdout
+        .split_once("H\n")
+        .expect("H marker")
+        .1;
+    let mut lines = after_h.lines();
+    let hashes = lines.next().expect("hashes line");
+    assert_eq!(
+        hashes, "hhhh",
+        "expected exactly 4 Hash.hash calls for 4 updates without growth, got {hashes:?}\n{stdout}"
+    );
+    assert_eq!(lines.next(), Some("DONE 3 [3, 2, 1]"));
+}
+
 fn every_executable_agrees_with_the_evaluator_on_maps() {
     let example_outcome = scalar::Outcome {
         stdout: MAP_MD_SAID.as_bytes().to_vec(),
         status: 0,
     };
+    let update_outcome = scalar::Outcome {
+        stdout: UPDATE_MD_SAID.as_bytes().to_vec(),
+        status: 0,
+    };
     for target in runnable() {
         runs_as(MAP_MD_EXAMPLE.as_bytes(), target, &example_outcome);
+        runs_as(UPDATE_MD_EXAMPLE.as_bytes(), target, &update_outcome);
     }
     generate::check(0x4d41_5002, 1, gen_case, |case| {
         let (src, expected) = case_program_and_expected(case);
