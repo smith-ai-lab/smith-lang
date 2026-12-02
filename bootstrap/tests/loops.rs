@@ -989,7 +989,7 @@ fn a_discarded_loop_binder_works_over_values_take_lists_invariants_and_outer_dis
 fn nested_discarded_take_loops_drop_each_element_without_leaking_memory() {
     let make = |rounds: usize| {
         format!(
-            "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add)\nuse std.list (push)\n\nfn chunk() -> List[u64] <alloc> {{\n  mut xs: List[u64] = []\n  loop i in 0..512 {{\n    push(mut xs, i)\n  }}\n  xs\n}}\n\nfn main() <console, alloc> {{\n  mut done: Nat = 0\n  loop _ in 0..{rounds} {{\n    outer: List[List[u64]] = [chunk(), chunk()]\n    loop _ in take outer {{\n      inner: List[List[u64]] = [[1, 2], [3, 4]]\n      loop _ in take inner {{\n        done = wrapping_add(done, 1)\n        break\n      }}\n    }}\n  }}\n  print(\"{{done}}\")\n}}\n"
+            "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\nuse std.list (push)\nuse std.task (Task, join, spawn, task, test_scheduler)\n\nfn build(n: u64) -> List[u64] <alloc> {{\n  mut acc: List[u64] = []\n  loop i in 0..n {{ push(mut acc, i) }}\n  acc\n}}\n\nfn run_rounds(n: u64) -> u64 <task, alloc> {{\n  mut done: u64 = 0\n  loop r in 0..n {{\n    mut outer: List[Task[u64]] = []\n    loop _ in 0..2 {{ push(mut outer, spawn {{ build(1024).size }}) }}\n    loop _ in take outer {{\n      mut inner: List[Task[u64]] = []\n      loop _ in 0..2 {{ push(mut inner, spawn {{ r }}) }}\n      loop _ in take inner {{\n        done = wrapping_add(done, 1)\n        break\n      }}\n    }}\n    // Give detached children a chance to finish and return their stacks.\n    j = spawn {{ wrapping_add(r, 1) }}\n    done = wrapping_add(done, wrapping_mul(join(take j), 0))\n  }}\n  done\n}}\n\nfn main() <console, alloc, diverge> {{\n  with test_scheduler(1)\n  a = spawn {{ run_rounds({rounds}) }}\n  print(\"{{join(take a)}}\")\n}}\n"
         )
     };
     let allocated = |source: &str| -> (String, usize) {
@@ -1003,15 +1003,11 @@ fn nested_discarded_take_loops_drop_each_element_without_leaking_memory() {
         )
     };
     let (few_out, few_bytes) = allocated(&make(2));
-    let (many_out, many_bytes) = allocated(&make(18));
-    assert_eq!((few_out, many_out), ("4\n".to_string(), "36\n".to_string()));
-    let more = many_bytes.saturating_sub(few_bytes);
-    // 16 extra rounds × 2 outer elements × 4 KB each = 128 KB (> one 64 KB
-    // pool chunk) would leak if the inner `loop _ in take` overwrote the outer
-    // `_` ownership slot.
-    assert!(
-        more < scalar::pool::CHUNK as usize,
-        "{more} extra bytes allocated for 16 extra rounds (few={few_bytes}, many={many_bytes})"
+    let (many_out, many_bytes) = allocated(&make(12));
+    assert_eq!((few_out, many_out), ("4\n".to_string(), "24\n".to_string()));
+    assert_eq!(
+        many_bytes, few_bytes,
+        "extra bytes allocated for 10 extra rounds (few={few_bytes}, many={many_bytes})"
     );
 }
 
