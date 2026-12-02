@@ -979,7 +979,7 @@ impl Builder<'_, '_> {
                     let product = self.scaled(power, &a);
                     let (mut up, down) = (
                         product.negated().unwrap_or_default(),
-                        self.combine(&product, 1, &constant(-t.min())),
+                        self.combine(&product, 1, &constant(t.min().saturating_neg())),
                     );
                     up.constant = up.constant.saturating_add(t.max());
                     let fits = Formula::And(vec![Formula::Ge(up), Formula::Ge(down)]);
@@ -2405,7 +2405,7 @@ impl<'a> Checker<'a> {
                 let mut up = value.negated();
                 if let Some(up) = &mut up {
                     up.constant = up.constant.saturating_add(t.max());
-                    goals.push((format!("<= {}", t.max()), Formula::Ge(up.clone())));
+                    goals.push((format!("<= {}", t.max_text()), Formula::Ge(up.clone())));
                 }
             }
             if below {
@@ -2414,7 +2414,7 @@ impl<'a> Checker<'a> {
                 goals.push((format!(">= {}", t.min()), Formula::Ge(down)));
             }
         } else {
-            goals.push((format!("<= {}", t.max()), Formula::Or(Vec::new())));
+            goals.push((format!("<= {}", t.max_text()), Formula::Or(Vec::new())));
         }
         let used = background(&facts, goals.iter().map(|(_, g)| g));
         body.facts = facts;
@@ -2573,13 +2573,13 @@ impl<'a> Checker<'a> {
         let lin = builder.lin(value).filter(|_| !builder.overflow);
         // The sides of the range of `to` that a value of `from` can leave.
         let mut goals = Vec::new();
-        if from.max() > to.max() {
+        if from.above_max(to) {
             let up = lin.as_ref().and_then(|l| {
                 let mut up = l.negated()?;
                 up.constant = up.constant.checked_add(to.max())?;
                 Some(Formula::Ge(up))
             });
-            goals.push((format!("<= {}", to.max()), up));
+            goals.push((format!("<= {}", to.max_text()), up));
         }
         if from.min() < to.min() {
             let down = lin.as_ref().and_then(|l| {
@@ -2708,7 +2708,7 @@ impl<'a> Checker<'a> {
         ) && to.signed()
             && to.min() == -to.max() - 1
             && from.min() >= to.min()
-            && from.max() <= to.max() + 1
+            && to.max().checked_add(1).is_some_and(|m| from.max() <= m)
         {
             return self.quotient_fits(body, value, to);
         }
@@ -2761,9 +2761,11 @@ fn background<'g>(facts: &Facts, goals: impl Iterator<Item = &'g Formula>) -> Ve
                 terms: BTreeMap::from([(id, 1)]),
                 constant: 0,
             };
-            let mut over = me.clone();
-            over.constant = -lo;
-            used.push(Formula::Ge(over));
+            if let Some(neg_lo) = lo.checked_neg() {
+                let mut over = me.clone();
+                over.constant = neg_lo;
+                used.push(Formula::Ge(over));
+            }
             let mut under = me.negated().expect("small");
             under.constant = hi;
             used.push(Formula::Ge(under));

@@ -18,6 +18,10 @@ pub const ONCE: &[Test] = &[
         sized_integers_compile_to_the_same_bytes_as_their_ranges,
     ),
     (
+        "wide_128_bit_extremes_and_arithmetic_behave_without_panics_or_truncation",
+        wide_128_bit_extremes_and_arithmetic_behave_without_panics_or_truncation,
+    ),
+    (
         "a_value_of_int_is_a_value_of_i64_and_a_value_of_byte_is_a_value_of_u8",
         a_value_of_int_is_a_value_of_i64_and_a_value_of_byte_is_a_value_of_u8,
     ),
@@ -111,11 +115,66 @@ fn sized_integers_compile_to_the_same_bytes_as_their_ranges() {
     let u128_ok = "fn f(x: u128) -> u128 { x }\nfn main() {\n  a: u128 = 0\n  b: u128 = 340282366920938463463374607431768211455\n  c = f(a)\n  d = f(b)\n}\n";
     assert!(builds(u128_ok).is_ok(), "{}", errors(u128_ok));
     assert!(smith::check(b"fn main() { v: u128 = -1 }\n").is_err());
+    assert!(
+        smith::check(b"fn main() { v: u128 = 340282366920938463463374607431768211456 }\n").is_err(),
+        "u128::MAX + 1 must be refused"
+    );
     let i128_ok = "fn f(x: i128) -> i128 { x }\nfn main() {\n  a: i128 = -170141183460469231731687303715884105728\n  b: i128 = 170141183460469231731687303715884105727\n  c = f(a)\n  d = f(b)\n}\n";
     assert!(builds(i128_ok).is_ok(), "{}", errors(i128_ok));
     assert!(
         smith::check(b"fn main() { v: i128 = 170141183460469231731687303715884105728 }\n").is_err()
     );
+    assert!(
+        smith::check(b"fn main() { v: i128 = -170141183460469231731687303715884105729 }\n").is_err(),
+        "i128::MIN - 1 must be refused"
+    );
+}
+
+fn wide_128_bit_extremes_and_arithmetic_behave_without_panics_or_truncation() {
+    // Untyped bindings with i128::MIN and u128::MAX must not panic or mis-infer.
+    let untyped = "use std.console (console, print)\n\n\
+        fn show_i(a: i128) <console, alloc> { print(\"{a}\") }\n\
+        fn show_u(a: u128) <console, alloc> { print(\"{a}\") }\n\
+        fn main() <console, alloc> {\n  \
+          x = -170141183460469231731687303715884105728\n  \
+          y = 340282366920938463463374607431768211455\n  \
+          show_i(x)\n  \
+          show_u(y)\n\
+        }\n";
+    let program = smith::lower(untyped.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let out = String::from_utf8(smith::scalar::run(&program).stdout).unwrap();
+    assert_eq!(
+        out,
+        "-170141183460469231731687303715884105728\n340282366920938463463374607431768211455\n"
+    );
+
+    // Reachable unproven i128/u128 addition must not panic and must report true 128-bit bounds.
+    let bad_i128 = "fn f(a: i128, b: i128) -> i128 { a + b }\nfn main() { c = f(1, 2) }\n";
+    let said = errors(bad_i128);
+    assert!(
+        said.contains("170141183460469231731687303715884105727"),
+        "expected i128::MAX in error: {said}"
+    );
+    let bad_u128 = "fn f(a: u128, b: u128) -> u128 { a + b }\nfn main() { c = f(1, 2) }\n";
+    let said = errors(bad_u128);
+    assert!(
+        said.contains("340282366920938463463374607431768211455")
+            && !said.contains("170141183460469231731687303715884105727"),
+        "expected u128::MAX (not i128::MAX) in error: {said}"
+    );
+
+    // Reachable proven i128 arithmetic and exact u64+u64 -> u128 compile and run cleanly.
+    let ok_arith = "use std.console (console, print)\n\n\
+        fn add_i(a: i128, b: i128) -> i128\n  requires a >= -100 and a <= 100 and b >= -100 and b <= 100\n{\n  a + b\n}\n\
+        fn add_u(a: u64, b: u64) -> u128 {\n  a + b\n}\n\
+        fn main() <console, alloc> {\n  print(\"{add_i(-30, 50)} {add_u(18446744073709551615, 1)}\")\n}\n";
+    let program = smith::lower(ok_arith.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let out = String::from_utf8(smith::scalar::run(&program).stdout).unwrap();
+    assert_eq!(out, "20 18446744073709551616\n");
+
+    // Narrowing u128 to i128 without proof is refused.
+    let narrow_bad = "fn f(a: u128) -> i128 { a }\nfn main() { c = f(1) }\n";
+    assert!(smith::check(narrow_bad.as_bytes()).is_err());
 }
 
 fn a_value_of_int_is_a_value_of_i64_and_a_value_of_byte_is_a_value_of_u8() {
@@ -149,11 +208,22 @@ fn an_error_names_a_type_as_the_file_wrote_it() {
 }
 
 fn sized_integers_are_in_the_prelude_and_not_imported_from_std_bits() {
-    for name in [
+    let all = [
         "Int", "Byte", "Nat", "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128",
-    ] {
+    ];
+    for name in all {
         let said = errors(&format!("use std.bits ({name})\nfn main() {{ }}\n"));
         assert!(said.contains("is in the prelude"), "{name}: {said}");
+    }
+    for name in [
+        "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128",
+    ] {
+        let redef = format!("struct {name} {{\n  v: Int\n}}\nfn main() {{ }}\n");
+        let said = errors(&redef);
+        assert!(
+            smith::check(redef.as_bytes()).is_err() && said.contains(name),
+            "redefining `{name}` as a struct must be refused: {said}"
+        );
     }
     let said = errors("use std.list (u16)\nfn main() { }\n");
     assert!(said.contains("is in the prelude"), "{said}");

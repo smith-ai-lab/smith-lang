@@ -60,10 +60,17 @@ pub(super) fn number(text: String, negative: bool, pos: Pos) -> Result<Expr, Err
     let mut magnitude = 0u128;
     for c in digits.chars().filter(|c| *c != '_') {
         let digit = c.to_digit(base).expect("a digit the lexer found") as u128;
-        magnitude = magnitude
+        let Some(next) = magnitude
             .checked_mul(base as u128)
             .and_then(|m| m.checked_add(digit))
-            .unwrap_or(u128::MAX);
+        else {
+            let written = if negative { format!("-{text}") } else { text };
+            return Err(Error::new(
+                pos,
+                format!("`{written}` is too large for any whole number type"),
+            ));
+        };
+        magnitude = next;
     }
     Ok(Expr::Number {
         text,
