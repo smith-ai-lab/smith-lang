@@ -71,6 +71,7 @@ pub(super) fn split(pos: Pos, operand: Expr) -> Expr {
                 keeps: false,
                 take: None,
                 written: false,
+                piped: None,
             }],
             end: pos,
         }),
@@ -136,6 +137,7 @@ impl Block {
                 keeps: false,
                 take: None,
                 written: false,
+                piped: None,
             });
             before.push(Stmt::Expr(Expr::Call(call)));
             self.inner = before;

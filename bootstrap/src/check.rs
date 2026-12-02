@@ -5965,6 +5965,7 @@ fn expand_properties(file: &mut File) {
                         keeps: false,
                         take: Some(ap),
                         written: true,
+                        piped: None,
                     }],
                     end: cp,
                 }),
@@ -5999,6 +6000,7 @@ fn expand_properties(file: &mut File) {
                         keeps: false,
                         take: Some(ap),
                         written: true,
+                        piped: None,
                     }],
                     end: cp,
                 }),
@@ -6008,6 +6010,7 @@ fn expand_properties(file: &mut File) {
                 keeps: false,
                 take: None,
                 written: true,
+                piped: None,
             });
         }
         if !prefix.is_empty() {

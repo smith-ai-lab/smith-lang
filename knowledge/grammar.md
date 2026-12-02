@@ -8,6 +8,7 @@ built:
   - "`group_def`: `effects IDENT = effects`, with `pub` in a module, and a group in any list of `effects`"
   - "`params`: the parameters of a function before a `;` are given by position or by name and those after it by name only, and a call, a statement, and a function type hold no `;`"
   - "`value_def`: a value at the top level states its type, `IDENT \":\" type \"=\" expr`, and one that does not is refused at its name; not with `pub`"
+  - "`|>`: left-associative pipe operator at lowest binary precedence, continuing across line breaks before or after `|>`, with a call on its right"
 ---
 
 # Smith grammar
@@ -17,7 +18,7 @@ This grammar is the single source of truth for syntax. It is a first draft, and 
 ## Lexical rules
 
 - Source text is UTF-8. Spaces and tabs separate tokens, and a line break is a line feed. A carriage return is an error anywhere in a file, inside a string or a comment too. Any other character that belongs to no token, string, or comment is an error.
-- A newline ends a statement, except inside `( )` or `[ ]`, after an operator or comma, or before `requires`, `ensures`, `decreases`, `invariant`, and the `{` that opens a function's body, or that opens an `impl`'s after a `requires`, or a `loop`'s after an `invariant`. A block inside `( )` or `[ ]` separates its own statements by newlines as usual.
+- A newline ends a statement, except inside `( )` or `[ ]`, after an operator or comma, or before `|>`, `requires`, `ensures`, `decreases`, `invariant`, and the `{` that opens a function's body, or that opens an `impl`'s after a `requires`, or a `loop`'s after an `invariant`. A block inside `( )` or `[ ]` separates its own statements by newlines as usual.
 - Commas appear only inside `( )` and `[ ]`, in a list of effects in `< >`, and between the indices of a `for`. A semicolon appears only in a list of parameters, where it stands once, after the parameters that may be given by position.
 - An identifier, `IDENT`, is a letter or `_` followed by letters, digits, and `_`, and is not a keyword, and is not `_` alone, which is a token of its own: the pattern that throws a value away. The letters are `a` to `z` and `A` to `Z`.
 - The keywords are `and`, `as`, `break`, `decreases`, `derive`, `effect`, `effects`, `else`, `ensures`, `enum`, `fn`, `for`, `foreign`, `if`, `impl`, `in`, `invariant`, `loop`, `match`, `mut`, `not`, `or`, `out`, `pub`, `requires`, `return`, `struct`, `take`, `trait`, `try`, `use`, `with`, and `without`. The word `type` is a keyword only where an item starts and a name follows it, so it is an identifier anywhere else, as in a parameter named `type`.
@@ -35,6 +36,7 @@ Operators bind more tightly further down the table.
 
 | Operators | Associativity |
 | --- | --- |
+| `|>` | left |
 | `or` | left |
 | `and` | left |
 | `not` | prefix |
@@ -46,7 +48,7 @@ Operators bind more tightly further down the table.
 | `^` | right |
 | call, index, `.` | left |
 
-`not` covers the whole comparison that follows it, so `not a < b` means `not (a < b)`. The EBNF below gives the forms an expression can take, and this table alone says how its operators group.
+`not` covers the whole comparison that follows it, so `not a < b` means `not (a < b)`. `|>` requires a call on its right and passes its left side as that call's first positional argument, as [Operators](language/operators.md#the-pipe-operator) says. The EBNF below gives the forms an expression can take, and this table alone says how its operators group.
 
 ## EBNF
 

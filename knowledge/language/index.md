@@ -26,7 +26,7 @@ The files are a tour. Read them in the order below: each one uses only what the 
 - [traits.md](traits.md): a trait as a set of functions over one or more types, an `impl` that supplies them, how a call finds the `impl`, and the defaults of a trait's parameters.
 - [bounds.md](bounds.md): what a function or an `impl` needs of its type parameters, written as a bound or as `requires`, and how an `impl` with type parameters is chosen.
 - [out-parameters.md](out-parameters.md): a trait parameter marked `out`, which the others determine, and a default for a trait parameter.
-- [operators.md](operators.md): an arithmetic operator as a call of a trait function, operands of different types, and `derive`.
+- [operators.md](operators.md): an arithmetic operator as a call of a trait function, operands of different types, `derive`, and the pipe operator `|>`.
 - [comparisons.md](comparisons.md): `==` and `!=` through `Eq`, `<`, `<=`, `>`, and `>=` through `Ord`, and the laws every implementation keeps.
 - [automatic-traits.md](automatic-traits.md): the `Eq` and `Ord` that a struct, an enum, a tuple, or an array is given, how each orders its values, and `without`.
 

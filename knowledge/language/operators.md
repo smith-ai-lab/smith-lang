@@ -1,13 +1,14 @@
 ---
 type: specification
 title: Operators
-description: An arithmetic operator as a call of a trait function, operands of different types, and derive, which writes an impl field by field.
+description: An arithmetic operator as a call of a trait function, operands of different types, derive, and the pipe operator |> for chaining calls.
 status: partial
 built:
   - "`a + b`, `a - b`, and `a * b` as calls of `Add.add`, `Sub.sub`, and `Mul.mul` where the two sides are not both whole numbers or both floats: an `impl` of the trait for the two types, whose `valid` is `true` or a comparison of the whole numbers it is given, makes the operator work on a type of a program's own, with the third type of the trait as its result, and no `impl` is one error that names the trait and both types"
   - "a type parameter that `Add`, `Sub`, or `Mul` bounds has the operator, `valid` is proven by a `requires` of the same call or at the call by the `impl` of the type, and for `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, and `u64` it is that the answer fits, which the `impl` of the prelude says with a function the compiler builds, so the operator is one instruction in a copy for a whole number type; a product of two sides that are not numbers known is not proven"
   - "`Div` and `Rem`, declared by the prelude as `Add` is, with an `impl` for each of `i8` to `i64` and `u8` to `u64` whose `valid` is that `a / b` or `a % b` of the type compiles: the divisor is not zero and, for a signed type, the least number is not divided by -1, which `%` asks only of `i64`; `Div.div(a, b)` and `Rem.rem(a, b)` are called by name, and `a / b` and `a % b` where a side is a type parameter bound by `Div` or `Rem` are calls of them, proven and made one instruction in a copy for a whole number type as `+` is, with a signed `%` of fewer than 64 bits taken to twice the size first"
   - "a whole number's `+`, `-`, `*`, `/`, and `%`, where both sides are whole numbers, as [Integer arithmetic](arithmetic.md) says, which is not a call; `/` and `%` of a type of a program's own, `^`, `-a`, floats, and `derive` are not built"
+  - "`x |> f(a, b)` as `f(x, a, b)` (and `x |> f()` as `f(x)`), grouping to the left at lowest binary precedence and continuing across line breaks before or after `|>`, refusing a non-call right side and refusing any callee whose first parameter is `mut` or `take`"
 ---
 
 # Operators
@@ -124,6 +125,33 @@ derive Add for Circle
 
 This is the `impl` written out field by field, and it is the short way to write it.
 
+## The pipe operator
+
+`|>` passes the value on its left as the first positional argument of the call on its right: `x |> f(a, b)` means `f(x, a, b)`, and `x |> f()` means `f(x)`. It groups to the left with lower precedence than every other binary operator, so `a + b |> f(1) |> g(2)` means `g(f(a + b, 1), 2)`, and builds to the same code.
+
+```
+use std.console (console, print)
+
+fn bump(x: 0..100, by: 0..100) -> 0..200 {
+  x + by
+}
+
+fn double(x: 0..200) -> 0..400 {
+  x * 2
+}
+
+fn main() <console, alloc> {
+  res = 1 + 2
+    |> bump(4)
+    |> double()
+  print("{res}")
+}
+```
+
+`|>` may start a new line, as above, or end one. The right side may be any call — a plain function, a module-qualified function `m.f(a)`, a trait function `Trait.f(a)`, or a call with named arguments `f(by: 4)` — and a right side that is not a call, such as `x |> 5` or `x |> double`, is refused: "`|>` pipes into a function call, not this expression".
+
+`|>` never hides `mut` or `take`. Piping into a function whose first parameter is marked [`mut`](mut-parameters.md) or [`take`](take.md), such as `xs |> push(3)` or `xs |> freeze()`, is refused: "`|>` cannot pass `xs` to `push`, because `list` is `mut` and `mut` must be written explicitly", with the call to write instead (`push(mut xs, 3)` or `freeze(take xs)`).
+
 ## The forms
 
 | Written | Is |
@@ -134,5 +162,6 @@ This is the `impl` written out field by field, and it is the short way to write 
 | `impl Add[Rect] { ... }` | `+` for two `Rect`s |
 | `impl Mul[f32, Weights, Weights] { ... }` | `*` for a number and a `Weights` |
 | `derive Add for Circle` | An `Add` that works field by field |
+| `x |> f(a, b)` | `f(x, a, b)`, where `f`'s first parameter is neither `mut` nor `take` |
 
 Next: [Comparisons](comparisons.md)

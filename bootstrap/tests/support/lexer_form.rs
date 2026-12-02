@@ -94,6 +94,7 @@ fn punct_place(p: Punct) -> Nat {
     .bang { 28 }
     .percent { 29 }
     .semicolon { 30 }
+    .pipe { 31 }
   }
 }
 
