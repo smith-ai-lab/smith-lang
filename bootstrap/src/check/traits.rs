@@ -1823,6 +1823,22 @@ impl<'a> Defs<'a> {
         preserve: &[bool],
         stack: &mut Vec<(usize, Vec<Ty>)>,
     ) {
+        let mut kept = preserve.to_vec();
+        if kept.iter().any(|&p| p) {
+            let mut produced = vec![false; kept.len()];
+            for r in requires {
+                for (j, (pattern, out)) in r.types.iter().zip(&self.outs[r.of]).enumerate() {
+                    if *out || self.trait_produces_param(r.of, j) {
+                        collect_params(pattern, &mut produced);
+                    }
+                }
+            }
+            for (k, p) in kept.iter_mut().zip(&produced) {
+                if *p {
+                    *k = false;
+                }
+            }
+        }
         for _ in 0..=sol.len() * 4 {
             let mut changed = false;
             for r in requires {
@@ -1836,13 +1852,8 @@ impl<'a> Defs<'a> {
                 let Found::Yes(all, _) = self.find(r.of, &types, scope, stack) else {
                     continue;
                 };
-                for ((j, (pattern, found)), out) in r.types.iter().zip(&all).enumerate().zip(outs) {
-                    let kept = if self.trait_produces_param(r.of, j) {
-                        &[][..]
-                    } else {
-                        preserve
-                    };
-                    if !out && widen_pattern(pattern, found, sol, kept) {
+                for (pattern, found) in r.types.iter().zip(&all) {
+                    if widen_pattern(pattern, found, sol, &kept) {
                         changed = true;
                     }
                 }

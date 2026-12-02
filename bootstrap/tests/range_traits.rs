@@ -647,6 +647,77 @@ fn main() <alloc> {\n  \
         errors.iter().any(|e| e.message.contains("0..10")),
         "expected type mismatch naming 0..10, got {errors:?}"
     );
+
+    // Soundness: an `out` trait parameter that produces a wider range must still
+    // widen `K` and refuse smuggling into a `mut` narrow range (both when `K`
+    // also appears in an input position and when `K` only appears in `out`).
+    let out_param_smuggle = "trait Make[T, out U] {\n  fn make(x: T) -> U\n}\n\n\
+impl Make[Byte, Byte] {\n  fn make(x: Byte) -> Byte { 200 }\n}\n\n\
+fn smuggle[K](xs: mut List[K])\n  requires Make[K, K]\n  requires Discard[K]\n{\n  \
+  if xs.size > 0 { xs[0] = make(xs[0]) }\n\
+}\n\n\
+fn main() <alloc> {\n  \
+  mut xs: List[0..10] = [0]\n  \
+  smuggle(mut xs)\n\
+}\n";
+    let errors = check(out_param_smuggle.as_bytes())
+        .expect_err("mut generic with out-param trait producing K must widen and refuse");
+    assert!(
+        errors.iter().any(|e| e.message.contains("0..10")),
+        "expected type mismatch naming 0..10, got {errors:?}"
+    );
+
+    let out_only_smuggle = "trait Produce[A, out U] {\n  fn produce(a: A) -> U\n}\n\n\
+impl Produce[bool, Byte] {\n  fn produce(a: bool) -> Byte { 200 }\n}\n\n\
+fn smuggle[K](xs: mut List[K])\n  requires Produce[bool, K]\n  requires Discard[K]\n{\n  \
+  if xs.size > 0 { xs[0] = produce(true) }\n\
+}\n\n\
+fn main() <alloc> {\n  \
+  mut xs: List[0..10] = [0]\n  \
+  smuggle(mut xs)\n\
+}\n";
+    let errors = check(out_only_smuggle.as_bytes())
+        .expect_err("mut generic with out-only trait producing K must widen and refuse");
+    assert!(
+        errors.iter().any(|e| e.message.contains("0..10")),
+        "expected type mismatch naming 0..10, got {errors:?}"
+    );
+
+    // Soundness: a trait whose function passes T to a callback (`fn(T) -> Nat`)
+    // produces T and must still widen and refuse narrow-range preservation.
+    let produces_callback = "trait Feed[T] {\n  fn feed(x: T, f: fn(T) -> Nat) -> Nat\n}\n\n\
+impl Feed[Byte] {\n  fn feed(x: Byte, f: fn(Byte) -> Nat) -> Nat { f(200) }\n}\n\n\
+fn feed_list[K](xs: mut List[K]) -> Nat\n  requires Feed[K]\n{\n  \
+  if xs.size > 0 { feed(xs[0], fn(v: K) -> Nat { 1 }) } else { 0 }\n\
+}\n\n\
+fn main() <alloc> {\n  \
+  mut xs: List[0..10] = [0]\n  \
+  _ = feed_list(mut xs)\n\
+}\n";
+    let errors = check(produces_callback.as_bytes())
+        .expect_err("mut generic with callback-producing trait must still widen and refuse");
+    assert!(
+        errors.iter().any(|e| e.message.contains("0..10")),
+        "expected type mismatch naming 0..10, got {errors:?}"
+    );
+
+    // Same-width signedness mismatch (0..100 is unsigned 8-bit, impl Tag[i8] is
+    // signed 8-bit) must still widen and refuse narrow-range preservation.
+    let signedness_mismatch = "use std.bits (i8)\n\
+use std.map (Map)\n\n\
+trait Tag[T] {\n  fn tag(x: T) -> str\n}\n\n\
+impl Tag[i8] {\n  fn tag(x: i8) -> str { \"signed\" }\n}\n\n\
+fn tag_map[K](m: mut Map[K, Nat], k: K) -> str\n  requires Tag[K]\n{\n  tag(k)\n}\n\n\
+fn main() <alloc> {\n  \
+  mut m: Map[0..100, Nat] = []\n  \
+  _ = tag_map(mut m, 3)\n\
+}\n";
+    let errors = check(signedness_mismatch.as_bytes())
+        .expect_err("mut generic with same-width signedness mismatch must still widen and refuse");
+    assert!(
+        errors.iter().any(|e| e.message.contains("0..100")),
+        "expected type mismatch naming 0..100, got {errors:?}"
+    );
 }
 
 fn generated_mut_generic_preserves_range_and_refuses_out_of_range_key() {
