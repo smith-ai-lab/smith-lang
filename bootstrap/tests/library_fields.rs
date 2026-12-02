@@ -172,6 +172,10 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
   f(text())
 }
 "),
+        "Words" => ("Words, words", "fn main() {
+  f(words(\"a\"))
+}
+"),
         "Decoder" => ("Decoder, decoder", "fn main() <alloc> {
   f(decoder())
 }

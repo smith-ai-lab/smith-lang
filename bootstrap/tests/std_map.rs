@@ -35,6 +35,14 @@ pub const ONCE: &[Test] = &[
         "update_matches_check_and_insert_with_one_lookup_per_call",
         update_matches_check_and_insert_with_one_lookup_per_call,
     ),
+    (
+        "map_iterate_yields_entries_in_insertion_order_and_supports_break_and_return",
+        map_iterate_yields_entries_in_insertion_order_and_supports_break_and_return,
+    ),
+    (
+        "map_iterate_carries_no_alloc_and_allocates_no_memory",
+        map_iterate_carries_no_alloc_and_allocates_no_memory,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -1051,3 +1059,211 @@ fn main() <console, alloc> {{
         },
     );
 }
+
+fn map_iterate_yields_entries_in_insertion_order_and_supports_break_and_return() {
+    // 1. Property: for every sequence of map insertions (including updates and
+    //    table growth past 6 keys), `loop (k, v) in m` yields the exact
+    //    `(m.keys[i], m.values[i])` pairs in insertion order.
+    generate::check(0x4d41_5005, 6, gen_case, |c| {
+        let mut src = String::from(
+            "use std.console (console, print)\nuse std.list (push)\nuse std.map (Map, insert)\n\n\
+             fn main() <console, alloc> {\n  mut sm: Map[str, Byte] = []\n",
+        );
+        for &(k, v) in &c.str_ops {
+            src.push_str(&format!("  insert(mut sm, {:?}, {v})\n", KEY_POOL[k]));
+        }
+        src.push_str(
+            "  mut sk: List[str] = []\n  mut sv: List[Byte] = []\n  loop (k, v) in sm {\n    push(mut sk, k)\n    push(mut sv, v)\n  }\n  print(\"{sk == sm.keys} {sv == sm.values}\")\n",
+        );
+        src.push_str("  mut im: Map[u64, u64] = []\n");
+        for &(k, v) in &c.int_ops {
+            src.push_str(&format!("  insert(mut im, {k}, {v})\n"));
+        }
+        src.push_str(
+            "  mut ik: List[u64] = []\n  mut iv: List[u64] = []\n  loop (k, v) in im {\n    push(mut ik, k)\n    push(mut iv, v)\n  }\n  print(\"{ik == im.keys} {iv == im.values}\")\n}\n",
+        );
+
+        let program = lower(src.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+        let outcome = scalar::run(&scalar::passes(&program));
+        assert_eq!(outcome.status, 0, "status {}\n{src}", outcome.status);
+        assert_eq!(
+            String::from_utf8_lossy(&outcome.stdout),
+            "true true\ntrue true\n",
+            "for {src}"
+        );
+    });
+
+    // 2. `loop (k, v) in m`, `loop entry in m`, `break`, `return`, empty map,
+    //    `Iterate.each`, and non-Copy values.
+    let features = r#"use std.console (console, print)
+use std.int (saturating_add)
+use std.map (Map, insert)
+
+struct Counter {
+  n: Nat
+}
+without Copy for Counter
+
+fn sum_until(m: Map[str, Nat], stop: str) -> Nat {
+  mut total: Nat = 0
+  loop (k, v) in m {
+    if k == stop { break }
+    total = saturating_add(total, v)
+  }
+  total
+}
+
+fn find_key_for_value(m: Map[str, Nat], target: Nat) -> Option[str] {
+  loop (k, v) in m {
+    if v == target { return .some(k) }
+  }
+  .none
+}
+
+fn sum_entries(m: Map[str, Nat]) -> Nat {
+  mut total: Nat = 0
+  loop entry in m {
+    (_, v) = entry
+    total = saturating_add(total, v)
+  }
+  total
+}
+
+fn stopped_early(m: Map[str, Nat], stop: str) -> bool {
+  match Iterate.each(m, fn(entry) {
+    (k, _) = entry
+    if k == stop { .stop } else { .go }
+  }) {
+    .stop { true }
+    .go { false }
+  }
+}
+
+fn sum_non_copy(m: Map[str, Counter]) -> Nat {
+  mut total: Nat = 0
+  loop (_, c) in m {
+    total = saturating_add(total, c.n)
+  }
+  total
+}
+
+fn main() <console, alloc> {
+  empty: Map[str, Nat] = []
+  mut m: Map[str, Nat] = []
+  insert(mut m, "a", 10)
+  insert(mut m, "b", 20)
+  insert(mut m, "c", 30)
+  mut nc: Map[str, Counter] = []
+  insert(mut nc, "x", Counter(n: 4))
+  insert(mut nc, "y", Counter(n: 7))
+  ok = sum_entries(empty) == 0 and
+    sum_entries(m) == 60 and
+    sum_until(m, "b") == 10 and
+    sum_until(m, "c") == 30 and
+    sum_until(m, "z") == 60 and
+    find_key_for_value(m, 20) == .some("b") and
+    find_key_for_value(m, 99) == .none and
+    stopped_early(m, "b") and
+    not stopped_early(m, "z") and
+    sum_non_copy(nc) == 11
+  if ok { print("ok") } else { print("fail") }
+}
+"#;
+    let program = lower(features.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let outcome = scalar::run(&scalar::passes(&program));
+    assert_eq!(outcome.status, 0);
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout), "ok\n");
+}
+
+fn map_iterate_carries_no_alloc_and_allocates_no_memory() {
+    // 1. Iterating an empty map carries no `<alloc>` and allocates 0 bytes.
+    let empty_pure = r#"use std.console (console, print)
+use std.int (saturating_add)
+use std.map (Map)
+
+fn sum(m: Map[str, Nat]) -> Nat {
+  mut total: Nat = 0
+  loop (_, v) in m {
+    total = saturating_add(total, v)
+  }
+  total
+}
+
+fn main() <console> {
+  m: Map[str, Nat] = []
+  if sum(m) == 0 { print("ok") } else { print("fail") }
+}
+"#;
+    assert_eq!(smith::check(empty_pure.as_bytes()).err().unwrap_or_default(), Vec::new());
+    let program = lower(empty_pure.as_bytes()).unwrap();
+    let (outcome, taken) = scalar::run_taking(&scalar::passes(&program), usize::MAX);
+    assert_eq!(outcome.status, 0);
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout), "ok\n");
+    assert!(
+        taken.is_empty(),
+        "iterating empty Map allocated memory: {taken:?}"
+    );
+
+    // 2. Iterating a populated map (full, with break, with return) allocates
+    //    0 additional bytes compared to building the same map without iterating.
+    let build_only = r#"use std.console (console, print)
+use std.map (Map, insert)
+
+fn main() <console, alloc> {
+  mut m: Map[str, Nat] = []
+  insert(mut m, "a", 10)
+  insert(mut m, "b", 20)
+  insert(mut m, "c", 30)
+  if m.size == 3 { print("ok") } else { print("fail") }
+}
+"#;
+    let build_and_iterate = r#"use std.console (console, print)
+use std.int (saturating_add)
+use std.map (Map, insert)
+
+fn sum_all(m: Map[str, Nat]) -> Nat {
+  mut total: Nat = 0
+  loop (_, v) in m {
+    total = saturating_add(total, v)
+  }
+  total
+}
+
+fn sum_until(m: Map[str, Nat], stop: str) -> Nat {
+  mut total: Nat = 0
+  loop (k, v) in m {
+    if k == stop { break }
+    total = saturating_add(total, v)
+  }
+  total
+}
+
+fn has_val(m: Map[str, Nat], target: Nat) -> bool {
+  loop (_, v) in m {
+    if v == target { return true }
+  }
+  false
+}
+
+fn main() <console, alloc> {
+  mut m: Map[str, Nat] = []
+  insert(mut m, "a", 10)
+  insert(mut m, "b", 20)
+  insert(mut m, "c", 30)
+  ok = m.size == 3 and sum_all(m) == 60 and sum_until(m, "c") == 30 and has_val(m, 20)
+  if ok { print("ok") } else { print("fail") }
+}
+"#;
+    let p_build = lower(build_only.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let p_iter = lower(build_and_iterate.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let (out_build, taken_build) = scalar::run_taking(&scalar::passes(&p_build), usize::MAX);
+    let (out_iter, taken_iter) = scalar::run_taking(&scalar::passes(&p_iter), usize::MAX);
+    assert_eq!(out_build.status, 0);
+    assert_eq!(out_iter.status, 0);
+    assert_eq!(String::from_utf8_lossy(&out_iter.stdout), "ok\n");
+    assert_eq!(
+        taken_iter, taken_build,
+        "iterating Map allocated extra memory: build={taken_build:?}, iter={taken_iter:?}"
+    );
+}
+
