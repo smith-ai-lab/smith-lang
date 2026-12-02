@@ -640,9 +640,11 @@ impl<'a> Lowering<'a> {
                 let mut limits: Vec<usize> = out.frames.iter().map(Vec::len).collect();
                 limits[frame] = before;
                 let over = each.over.as_ref().expect("a loop over a value");
-                for mut arg in args {
-                    arg.name = over.name.clone();
-                    out.names_mut().push(arg);
+                if over.name != "_" {
+                    for mut arg in args {
+                        arg.name = over.name.clone();
+                        out.names_mut().push(arg);
+                    }
                 }
                 let code = Code::Each(each, !quiet);
                 let result = self.leaving(out, code, &each_env, (gives, false), limits);

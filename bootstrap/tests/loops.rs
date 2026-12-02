@@ -113,6 +113,14 @@ pub const ONCE: &[Test] = &[
         "a_loop_whose_end_sits_at_the_edge_of_a_whole_number_type_runs_as_many_times_as_its_values",
         a_loop_whose_end_sits_at_the_edge_of_a_whole_number_type_runs_as_many_times_as_its_values,
     ),
+    (
+        "a_discarded_loop_binder_works_in_nested_and_sequential_loops",
+        a_discarded_loop_binder_works_in_nested_and_sequential_loops,
+    ),
+    (
+        "a_discarded_loop_binder_works_over_values_take_lists_invariants_and_outer_discards",
+        a_discarded_loop_binder_works_over_values_take_lists_invariants_and_outer_discards,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -888,3 +896,85 @@ fn a_loop_whose_end_sits_at_the_edge_of_each_whole_number_type_counts_right_on_e
         runs_as(source.as_bytes(), target, &said);
     }
 }
+
+fn a_discarded_loop_binder_works_in_nested_and_sequential_loops() {
+    generate::check(
+        1384,
+        16,
+        |g: &mut Gen| {
+            (
+                g.below(5),
+                g.below(5),
+                g.below(5),
+                g.below(5),
+                g.one_in(4),
+            )
+        },
+        |&(a, b, c, d, read_underscore)| {
+            let extra = if read_underscore {
+                "      x = _\n      _ = x\n"
+            } else {
+                ""
+            };
+            let source = with_header(format!(
+                "fn main() <console, alloc> {{\n  mut total: Nat = 0\n  loop _ in 0..{a} {{\n    loop _ in 0..{b} {{\n{extra}      total = wrapping_add(total, 1)\n    }}\n  }}\n  loop _ in 0..{c} {{\n    total = wrapping_add(total, 1)\n  }}\n  loop _ in 0..{d} {{\n    total = wrapping_add(total, 1)\n  }}\n  print(\"{{total}}\")\n}}\n"
+            ));
+            if read_underscore {
+                let errors = refused(&source);
+                assert!(
+                    !errors.is_empty() && errors.iter().any(|m| m.contains("`_`")),
+                    "expected reading `_` to be refused, got {errors:?}\n{source}"
+                );
+            } else {
+                let expected = a * b + c + d;
+                prints(&source, vec![expected.to_string()]);
+            }
+        },
+    );
+}
+
+fn a_discarded_loop_binder_works_over_values_take_lists_invariants_and_outer_discards() {
+    // Enclosing `_ = ...`, `fn f(_: Nat)`, nested & sequential `loop _ in ...`
+    // over ranges, lists, and `take` lists with heap-owning elements, plus an
+    // invariant on a discarded-counter range loop.
+    let valid = with_header(
+        "fn helper(_: Nat) -> Nat <alloc> {\n  _ = 1\n  mut count: Nat = 0\n  mut a: Nat = 0\n  mut b: Nat = 0\n  loop _ in 0..3 invariant a == b {\n    if a < 10 {\n      a = a + 1\n      b = b + 1\n    }\n    loop _ in 0..4 {\n      count = wrapping_add(count, 1)\n    }\n  }\n  _ = a - b\n  loop _ in 0..2 {\n    count = wrapping_add(count, 1)\n  }\n  xs: List[u64] = [1, 2]\n  ys: List[u64] = [3, 4, 5]\n  loop _ in xs {\n    loop _ in ys {\n      count = wrapping_add(count, 1)\n    }\n  }\n  outer: List[List[u64]] = [[1], [2]]\n  loop _ in take outer {\n    inner: List[List[u64]] = [[3], [4], [5]]\n    loop _ in take inner {\n      count = wrapping_add(count, 1)\n    }\n  }\n  count\n}\n\nfn main() <console, alloc> {\n  print(\"{helper(0)}\")\n}\n"
+            .to_string(),
+    );
+    // 3*4 + 2 + 2*3 + 2*3 = 12 + 2 + 6 + 6 = 26
+    prints(&valid, vec!["26".to_string()]);
+
+    // Reading `_` inside a `loop _ in xs` is still refused.
+    let read_over = with_header(
+        "fn main() <console, alloc> {\n  xs: List[u64] = [1, 2]\n  loop _ in xs {\n    x = _\n    _ = x\n  }\n}\n"
+            .to_string(),
+    );
+    let errors = refused(&read_over);
+    assert!(
+        !errors.is_empty() && errors.iter().any(|m| m.contains("`_`")),
+        "{errors:?}\n{read_over}"
+    );
+
+    // `loop _ in take ts` still refuses dropping an element without `Discard`.
+    let undiscardable = with_header(
+        "struct Ticket {\n  id: Nat\n}\n\nwithout Copy for Ticket\nwithout Discard for Ticket\n\nfn drop_all(ts: take List[Ticket]) {\n  loop _ in take ts { }\n}\n\nfn main() <alloc> {\n  drop_all([Ticket(id: 1)])\n}\n"
+            .to_string(),
+    );
+    let errors = refused(&undiscardable);
+    assert!(
+        !errors.is_empty() && errors.iter().any(|m| m.contains("Ticket")),
+        "{errors:?}\n{undiscardable}"
+    );
+
+    // An invalid invariant on `loop _ in 0..3` is still refused.
+    let bad_invariant = with_header(
+        "fn main() {\n  mut acc: Nat = 0\n  loop _ in 0..3 invariant acc == 0 {\n    acc = wrapping_add(acc, 1)\n  }\n}\n"
+            .to_string(),
+    );
+    let errors = refused(&bad_invariant);
+    assert!(
+        !errors.is_empty() && errors.iter().any(|m| m.contains("invariant")),
+        "{errors:?}\n{bad_invariant}"
+    );
+}
+
