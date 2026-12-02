@@ -81,12 +81,14 @@ pub fn read(source: &str) -> Result<Tests, Vec<Error>> {
         let local = file.structs.iter().any(|s| s.name == "Key")
             || file.enums.iter().any(|e| e.name == "Key")
             || file.uses.iter().any(|u| {
-                u.names.iter().any(|n| {
-                    n.alias
-                        .as_ref()
-                        .map_or(n.name.as_str(), |(a, _)| a.as_str())
-                        == "Key"
-                })
+                u.listed
+                    && !(u.module.len() == 1 && u.module[0].0 == "std")
+                    && u.names.iter().any(|n| {
+                        n.alias
+                            .as_ref()
+                            .map_or(n.name.as_str(), |(a, _)| a.as_str())
+                            == "Key"
+                    })
             });
         (!local).then(|| "Key".to_string())
     });
@@ -136,6 +138,9 @@ pub fn read(source: &str) -> Result<Tests, Vec<Error>> {
     let listed: Vec<&String> = tests.iter().flat_map(|t| &t.effects).collect();
     let mut imports = Vec::new();
     for u in &file.uses {
+        if !u.listed || (u.module.len() == 1 && u.module[0].0 == "std") {
+            continue;
+        }
         let names: Vec<(String, String)> = (u.names.iter())
             .map(|n| {
                 let alias = n.alias.as_ref().map_or(&n.name, |(a, _)| a);
@@ -167,18 +172,23 @@ fn failed_name(file: &parser::File) -> String {
 
 /// The name the file gives `name` of the module, when a `use` lists it.
 fn listed(file: &parser::File, of: &[&str], name: &str) -> Option<String> {
-    let u = file.uses.iter().find(|u| {
+    file.uses.iter().find_map(|u| {
+        if !u.listed {
+            return None;
+        }
         let module: Vec<&str> = u.module.iter().map(|(n, _)| n.as_str()).collect();
-        module == of
-    })?;
-    let listed = u.names.iter().find(|n| n.name == name)?;
-    Some(
-        listed
-            .alias
-            .as_ref()
-            .map_or(&listed.name, |(a, _)| a)
-            .clone(),
-    )
+        if module != of {
+            return None;
+        }
+        let listed = u.names.iter().find(|n| n.name == name)?;
+        Some(
+            listed
+                .alias
+                .as_ref()
+                .map_or(&listed.name, |(a, _)| a)
+                .clone(),
+        )
+    })
 }
 
 /// Whether the function's result is written `Result[(), Failed]`.
