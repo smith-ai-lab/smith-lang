@@ -365,17 +365,17 @@ impl<'a> Checker<'a> {
                 let held = self.held(body, statement);
                 body.proofs
                     .push((f.params[place].name.clone(), held.clone()));
-                body.props.push((
+                body.push_prop(
                     f.params[place].name.clone(),
                     statements::Prop::Bool {
                         expr: Box::new(statement.clone()),
                         held: Some(held),
                     },
-                ));
+                );
             } else if let Some(prop) = self.defs.prop_of(&f.params[place].ty, body.scope, &[]) {
                 let prop = self.evaluate_prop(body, &prop);
                 self.assume_prop(body, &prop);
-                body.props.push((f.params[place].name.clone(), prop));
+                body.push_prop(f.params[place].name.clone(), prop);
             }
         }
     }
