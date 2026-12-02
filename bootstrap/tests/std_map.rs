@@ -439,7 +439,38 @@ fn main() <console, alloc> {{
     assert_eq!(outcome.status, 0);
     assert_eq!(String::from_utf8_lossy(&outcome.stdout), "9\n");
 
-    // 3. Constructing `std.map.Map` with mismatched `keys` and `values` is
+    // 3. Assigning an element of a list field is refused when a proof field
+    // mentions the list beyond `.size` (not just `xs.size`).
+    let beyond_size = r#"struct Head {
+  xs: List[Byte]
+  head: xs.size > 0 and xs[0] > 0
+}
+
+fn overwrite(h: mut Head) {
+  if 0 < h.xs.size {
+    h.xs[0] = 0
+  }
+}
+
+fn main() <alloc> {
+  xs: List[Byte] = [1]
+  match check(xs.size > 0 and xs[0] > 0) {
+    .some(p) {
+      mut h = Head(xs: xs, head: p)
+      overwrite(mut h)
+    }
+    .none { }
+  }
+}
+"#;
+    let errs = smith::check(beyond_size.as_bytes()).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("cannot be assigned") && e.message.contains("head")),
+        "expected field-assignment error naming `head` when assigning element of list named beyond .size, got {errs:?}"
+    );
+
+    // 4. Constructing `std.map.Map` with mismatched `keys` and `values` is
     // refused at build time.
     let bad_map = r#"use std.map (Map)
 
