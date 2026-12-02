@@ -5,7 +5,7 @@ description: Map, which finds a value by its key, kept in the order its entries 
 status: built
 built:
   - "`Hash`, which a whole number, `bool`, `()`, `str`, and every struct, enum, tuple, or list is given unless a part lacks it, which `without Hash for T` takes away, and which a type's own `impl` replaces"
-  - "`Map` and `insert` in `std.map`, written in Smith: `[]` as the empty map where a map is expected, `insert(mut m, k, v)` growing in place, `m[k]` through `Index` with `valid` `true`, `m.size`, `m.keys`, and `m.values` as `pub` fields in insertion order, and a key type without `Eq` or `Hash` refused"
+  - "`Map` and `insert` in `std.map`, written in Smith: `[]` as the empty map where a map is expected, `insert(mut m, k, v)` growing in place, `m[k]` through `Index` with `valid` `true`, `m.size`, `m.keys`, and `m.values` as `pub` fields in insertion order with `same_size: keys.size == values.size` as a proof field, and a key type without `Eq` or `Hash` refused"
 ---
 
 # Map
@@ -35,7 +35,7 @@ fn age_of(m: Map[str, Byte], name: str) -> Byte {
 - `m[key]` is `.some` of the value under the key, or `.none`. A map implements [`Index`](../language/indexing.md) with a `valid` that is `true`, since it answers for every key.
 - `m.size` is the number of entries.
 
-A map keeps its entries in the order their keys were first added. `m.keys` and `m.values` are lists in that order, and the value at a place belongs to the key at the same place. So a walk over a map is a walk over two lists, and it visits the same entries in the same order every time the program runs.
+A map keeps its entries in the order their keys were first added. `m.keys` and `m.values` are lists in that order, and the value at a place belongs to the key at the same place. `Map` carries a [proof field](../language/proof-fields.md) that `keys.size == values.size`, so a loop over `0..m.keys.size` indexes `m.values[i]` without an extra check. So a walk over a map is a walk over two lists, and it visits the same entries in the same order every time the program runs.
 
 ```
 fn oldest(m: Map[str, Byte]) -> Byte {

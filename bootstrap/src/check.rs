@@ -7401,10 +7401,10 @@ impl<'a> Typed<'a> {
             None => {
                 let name = call.callee.as_str();
                 if defs.struct_at(call.name_pos, name).is_some() {
-                    let Ty::Struct(s, args) = self.types[&addr(call)].subst(env) else {
-                        unreachable!("checked")
+                    return match self.types[&addr(call)].subst(env) {
+                        Ty::Struct(s, args) => Callee::Construct(s, args),
+                        _ => Callee::Unknown,
                     };
-                    return Callee::Construct(s, args);
                 }
                 if name == "__eprint" {
                     return Callee::Eprint;
@@ -9197,7 +9197,7 @@ impl<'a> Checker<'a> {
                     at,
                     value,
                 } => {
-                    let mut needed = self.place(body, name, *pos, fields);
+                    let mut needed = self.place(body, name, *pos, fields, at.is_some());
                     // An element of an array or a list is the place, and its index is proven
                     // as when it is read.
                     if let (Some(at), Some(held)) = (at, &needed) {

@@ -23,6 +23,10 @@ pub const ONCE: &[Test] = &[
         "a_map_is_a_value_and_refuses_bad_keys_and_field_writes",
         a_map_is_a_value_and_refuses_bad_keys_and_field_writes,
     ),
+    (
+        "map_keys_and_values_have_the_same_size_with_no_runtime_cost",
+        map_keys_and_values_have_the_same_size_with_no_runtime_cost,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -305,6 +309,148 @@ fn main() <console, alloc> {
     let outcome = scalar::run(&scalar::passes(&program));
     assert_eq!(outcome.status, 0);
     assert_eq!(String::from_utf8_lossy(&outcome.stdout), "2 37\n");
+}
+
+fn map_keys_and_values_have_the_same_size_with_no_runtime_cost() {
+    // 1. Looping over `0..m.keys.size` indexes `m.values[i]` with no
+    // `if i < m.values.size` guard, and likewise `0..m.values.size` indexes
+    // `m.keys[i]`, on both `[]` and maps grown by `insert` (including updates
+    // and growth past the initial 6-entry threshold).
+    let loop_over_keys = r#"use std.console (console, print)
+use std.map (Map, insert)
+
+fn sum_values(m: Map[str, Byte]) -> Nat {
+  mut total: Nat = 0
+  loop i in 0..m.keys.size {
+    if total <= 10000 {
+      total = total + m.values[i]
+    }
+  }
+  total
+}
+
+fn count_keys_via_values(m: Map[str, Byte]) -> Nat {
+  mut count: Nat = 0
+  loop i in 0..m.values.size {
+    if m.keys[i].size > 0 and count < 10000 {
+      count = count + 1
+    }
+  }
+  count
+}
+
+fn main() <console, alloc> {
+  empty: Map[str, Byte] = []
+  mut m: Map[str, Byte] = []
+  insert(mut m, "a", 10)
+  insert(mut m, "b", 20)
+  insert(mut m, "c", 30)
+  insert(mut m, "d", 40)
+  insert(mut m, "e", 50)
+  insert(mut m, "f", 60)
+  insert(mut m, "g", 70)
+  insert(mut m, "b", 25)
+  print("{sum_values(empty)} {sum_values(m)} {count_keys_via_values(m)}")
+}
+"#;
+    let program = lower(loop_over_keys.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    // The proof field has zero runtime cost: `Map` has 11 scalars (size: 1,
+    // keys: 3, values: 3, table: 3, groups: 1) and 0 for `same_size`.
+    let sum_fn = program
+        .functions
+        .iter()
+        .find(|f| f.name.contains("sum_values"))
+        .expect("sum_values function");
+    assert_eq!(
+        sum_fn.blocks[0].params.len(),
+        11,
+        "Map[str, Byte] should carry 0 scalars for same_size, got {} params",
+        sum_fn.blocks[0].params.len()
+    );
+    let outcome = scalar::run(&scalar::passes(&program));
+    assert_eq!(outcome.status, 0);
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout), "0 285 7\n");
+
+    // 2. A generic struct with `same_size: keys.size == values.size` refuses
+    // mismatched `keys` and `values` lengths at build time and refuses
+    // mutating `keys` or `values` directly, while allowing element assignment
+    // `values[i] = v` (which preserves `values.size`) and zero runtime cost.
+    let pair_with_proof = r#"use std.list (push)
+
+struct Pair[K, V] {
+  keys: List[K]
+  values: List[V]
+  same_size: keys.size == values.size
+}
+"#;
+    let mismatched = format!(
+        "{pair_with_proof}\nfn main() <alloc> {{\n  p: Pair[str, Byte] = Pair(keys: [\"a\"], values: [1, 2])\n  _ = p.keys.size\n}}\n"
+    );
+    let errs = smith::check(mismatched.as_bytes()).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.message.contains("same_size")),
+        "expected error naming same_size, got {errs:?}"
+    );
+
+    let bad_push = format!(
+        "{pair_with_proof}\nfn main() <alloc> {{\n  mut p: Pair[str, Byte] = Pair(keys: [\"a\"], values: [1])\n  push(mut p.keys, \"b\")\n}}\n"
+    );
+    let errs = smith::check(bad_push.as_bytes()).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.message.contains("same_size")),
+        "expected error naming same_size, got {errs:?}"
+    );
+
+    let elem_write_and_erasure = |proof_line: &str| {
+        format!(
+            r#"use std.console (console, print)
+
+struct Pair[K, V] {{
+  keys: List[K]
+  values: List[V]
+  {proof_line}
+}}
+
+fn set_first(p: mut Pair[str, Byte], v: Byte) {{
+  if 0 < p.values.size {{
+    p.values[0] = v
+  }}
+}}
+
+fn main() <console, alloc> {{
+  mut p: Pair[str, Byte] = Pair(keys: ["a"], values: [1])
+  set_first(mut p, 9)
+  if 0 < p.values.size {{
+    print("{{p.values[0]}}")
+  }}
+}}
+"#
+        )
+    };
+    let with_proof = lower(elem_write_and_erasure("same_size: keys.size == values.size").as_bytes())
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let without_proof =
+        lower(elem_write_and_erasure("").as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        with_proof, without_proof,
+        "proof field on generic struct with list fields must have zero runtime cost"
+    );
+    let outcome = scalar::run(&scalar::passes(&with_proof));
+    assert_eq!(outcome.status, 0);
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout), "9\n");
+
+    // 3. Constructing `std.map.Map` with mismatched `keys` and `values` is
+    // refused at build time.
+    let bad_map = r#"use std.map (Map)
+
+fn main() <alloc> {
+  _ = Map(size: 1, keys: ["a"], values: [1, 2], table: [], groups: 0)
+}
+"#;
+    assert!(
+        smith::check(bad_map.as_bytes()).is_err(),
+        "constructing Map with mismatched keys and values must be refused"
+    );
 }
 
 fn every_executable_agrees_with_the_evaluator_on_maps() {

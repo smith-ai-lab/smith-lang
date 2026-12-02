@@ -427,6 +427,7 @@ impl<'a> Checker<'a> {
         name: &str,
         pos: Pos,
         fields: &[(String, Pos)],
+        indexed: bool,
     ) -> Option<Ty> {
         let defs = self.defs;
         let Some(at) = body.names.iter().position(|(n, _)| n == name) else {
@@ -463,7 +464,7 @@ impl<'a> Checker<'a> {
                                 let held: Vec<&str> =
                                     fields[..k].iter().map(|(f, _)| f.as_str()).collect();
                                 let held = [name].into_iter().chain(held).collect::<Vec<_>>();
-                                self.refuse_named_field(def, field, *pos, &held.join("."));
+                                self.refuse_named_field(def, field, *pos, &held.join("."), indexed);
                             }
                             defs.fields[s][at].subst(&args)
                         }
@@ -494,10 +495,22 @@ impl<'a> Checker<'a> {
 
     /// Refuses the assignment of a field that a proof field's statement, or
     /// the type of another field, names: it would leave the proof proving what
-    /// is no longer so.
-    fn refuse_named_field(&mut self, def: &Struct, field: &str, pos: Pos, held: &str) {
+    /// is no longer so. Assigning an element of a list field (`indexed`) does
+    /// not change its size, so a proof field that only names `field.size` is
+    /// still true.
+    fn refuse_named_field(
+        &mut self,
+        def: &Struct,
+        field: &str,
+        pos: Pos,
+        held: &str,
+        indexed: bool,
+    ) {
         for other in &def.fields {
             if other.name == field || !names_the_field(&other.ty, field) {
+                continue;
+            }
+            if indexed && only_names_size(&other.ty, field) {
                 continue;
             }
             let message = if other.ty.statement.is_some() {
@@ -1056,6 +1069,31 @@ fn names_the_field(t: &Type, field: &str) -> bool {
     t.range.as_ref().is_some_and(|(a, b)| bound(a) || bound(b))
         || t.name == field
         || t.args.iter().any(|a| names_the_field(a, field))
+}
+
+/// Whether `t` is a statement that only mentions `field` through `field.size`,
+/// so assigning an element `x.field[i] = v` preserves it.
+fn only_names_size(t: &Type, field: &str) -> bool {
+    let Some(statement) = t.statement.as_deref() else {
+        return false;
+    };
+    let mut all = Vec::new();
+    walk(statement, &mut all);
+    let sized: HashSet<usize> = all
+        .iter()
+        .filter_map(|e| match e {
+            Expr::Field { of, name, .. }
+                if name == "size"
+                    && matches!(of.as_ref(), Expr::Name { name: n, .. } if n == field) =>
+            {
+                Some(addr(of.as_ref()))
+            }
+            _ => None,
+        })
+        .collect();
+    all.iter()
+        .filter(|e| matches!(e, Expr::Name { name, .. } if name == field))
+        .all(|e| sized.contains(&addr(*e)))
 }
 
 /// Refuses type aliases that name themselves, directly or through other
