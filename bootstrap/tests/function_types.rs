@@ -47,27 +47,14 @@ pub const ONCE: &[Test] = &[
 const INTS: [&str; 8] = ["i8", "i16", "i32", "Int", "Byte", "u16", "u32", "u64"];
 
 /// The `use` line that imports the sizes among `types`, and the blank line
-/// after it, or nothing when none is a size: `Int` and `Byte` are the prelude's.
-fn sizes(types: &[&str]) -> String {
-    let mut names: Vec<&str> = types
-        .iter()
-        .copied()
-        .filter(|t| !["Int", "Byte", "bool", "str"].contains(t))
-        .collect();
-    names.sort();
-    names.dedup();
-    if names.is_empty() {
-        String::new()
-    } else {
-        format!("use std.bits ({})\n\n", names.join(", "))
-    }
+/// Sizes are in the prelude, so no `use std.bits` line is needed.
+fn sizes(_types: &[&str]) -> String {
+    String::new()
 }
 
-/// The `use` lines of a program that prints and writes the sizes among `types`.
-fn bits_and_console(types: &[&str]) -> String {
-    let bits = sizes(types);
-    let bits = bits.strip_suffix('\n').unwrap_or("");
-    format!("{bits}use std.console (console, print)\n\n")
+/// The `use` lines of a program that prints.
+fn bits_and_console(_types: &[&str]) -> String {
+    "use std.console (console, print)\n\n".to_string()
 }
 
 fn printed(source: &str) -> Vec<u8> {
@@ -84,7 +71,7 @@ fn a_lambda_does_the_same_whichever_of_its_types_it_writes() {
         "fn(v: u64) -> u64 { wrapping_mul(v, 2) }",
     ] {
         let source = format!(
-            "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_mul)\n\n\
+            "use std.console (console, print)\nuse std.int (wrapping_mul)\n\n\
              fn twice(x: u64, f: fn(u64) -> u64) -> u64 {{ f(f(x)) }}\n\n\
              fn main() <console, alloc> {{\n  r = twice(3) {lambda}\n  print(\"{{r}}\")\n}}\n"
         );

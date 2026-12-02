@@ -44,8 +44,7 @@ fn printed(source: &str) -> String {
 
 /// The routes of the program, a handler of `http` that gives one request and
 /// prints its response, and a handler of `store`.
-const PROGRAM: &str = "use std.bits (u8, u64)
-use std.console (console, print)
+const PROGRAM: &str = "use std.console (console, print)
 use std.http (NotFound, Request, Response, delete, get, http, post, routes, routing, status_of)
 use std.list (freeze)
 use std.message (Method, content)

@@ -383,7 +383,7 @@ fn a_proof_function_is_in_no_executable() {
 }
 
 /// What a push and a slice are, written as proofs.
-pub const LISTS: &str = "use std.bits (u64)\nuse std.list (push, freeze)\nuse std.console (console, print)\n\n\
+pub const LISTS: &str = "use std.list (push, freeze)\nuse std.console (console, print)\n\n\
 fn push_grows(xs: take List[Byte], x: take Byte) -> push(xs, x).size == xs.size + 1 {\n  arith()\n}\n\n\
 fn slice_size(xs: Slice[Byte], a: u64, b: u64) -> xs[a..b].size == b - a\n  requires a <= b and b <= xs.size\n{\n  arith()\n}\n\n\
 fn grown(xs: take List[Byte], x: take Byte) -> List[Byte] <alloc> {\n  mut ys = xs\n  push(mut ys, x)\n  ys\n}\n\n\
@@ -416,7 +416,7 @@ fn a_push_has_one_more_and_a_slice_has_the_difference_of_its_ends_only_where_it_
     assert!(found.iter().any(|m| m.contains("`arith` cannot get")), "{found:?}");
 }
 
-const BOUND: &str = "use std.bits (u64)\nuse std.console (console, print)\n\n\
+const BOUND: &str = "use std.console (console, print)\n\n\
 fn twice(n: u64) -> u64\n  requires n < 100\n{\n  k = n + n\n  k + 1\n}\n\n\
 fn twice_and_one(n: u64) -> twice(n) == n + n + 1\n  requires n < 100\n{\n  opened = unfold(twice(n))\n  arith(opened)\n}\n\n\
 fn main() <console, alloc> {\n  print(\"{twice(4)}\")\n}\n";

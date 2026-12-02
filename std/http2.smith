@@ -1,4 +1,4 @@
-use std.bits (bit_and, bit_or, shift_right, u16, u32, u64)
+use std.bits (bit_and, bit_or, shift_right)
 use std.http1 (Read)
 use std.int (saturating_sub, wrapping_add, wrapping_mul, wrapping_shift_left, wrapping_sub)
 use std.list (freeze, push)

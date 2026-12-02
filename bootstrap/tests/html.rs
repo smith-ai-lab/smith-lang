@@ -810,7 +810,6 @@ fn every_element_and_text_carry_markup_without_alloc() {
 
 fn div_renders_with_attributes_children_and_beside_division() {
     let source = "\
-use std.bits (i32)
 use std.console (console, print)
 use std.html (Html, div, markup, p, render, text)
 

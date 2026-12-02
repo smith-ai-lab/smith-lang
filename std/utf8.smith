@@ -1,4 +1,4 @@
-use std.bits (bit_and, bit_or, shift_left, shift_right, u32)
+use std.bits (bit_and, bit_or, shift_left, shift_right)
 use std.list (freeze, push)
 
 pub struct Utf8Error {

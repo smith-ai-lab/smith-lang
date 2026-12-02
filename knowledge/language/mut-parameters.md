@@ -72,7 +72,6 @@ A function that changes a `mut` parameter can also give a result, as a lexer's `
 
 ```
 use std.console (console, print)
-use std.bits (u8)
 
 struct Cursor {
   at: u8
@@ -102,7 +101,6 @@ A trait's function, a function type, and an operation of an [effect](effect-decl
 
 ```
 use std.console (console, print)
-use std.bits (u8)
 
 struct Count {
   n: u8

@@ -41,7 +41,7 @@ fn case(g: &mut Gen) -> Case {
 
 fn program(c: &Case) -> (String, String) {
     let mut s = String::from(
-        "use std.bits (u64)\nuse std.console (console, print)\n\nstruct Args {\n  id: u64\n}\n\neffect near {\n  fn find(id: u64) -> u64\n}\n\neffect far {\n  fn base() -> u64\n}\n\n",
+        "use std.console (console, print)\n\nstruct Args {\n  id: u64\n}\n\neffect near {\n  fn find(id: u64) -> u64\n}\n\neffect far {\n  fn base() -> u64\n}\n\n",
     );
     s += &format!(
         "fn answer_near[T](body: fn() -> T <near>) -> T {{\n  near(find: fn(id) {{ {} }}, body: body)\n}}\n\nfn answer_far[T](body: fn() -> T <far>) -> T {{\n  far(base: {{ {} }}, body: body)\n}}\n\n",

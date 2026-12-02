@@ -257,7 +257,7 @@ fn a_host_that_gives_no_bytes_ends_the_module_and_says_so_before_anything_is_use
 /// A program that fills 70000 bytes, which is more than the 65536 that
 /// `getRandomValues` takes at a time, and counts the bytes that are not 0, and
 /// those among the last thousand, which only a second piece fills.
-const LARGE: &str = "use std.bits (u64)\nuse std.console (console, print)\nuse std.entropy (entropy, fill)\nuse std.int (wrapping_add)\nuse std.list (push)\n\n\
+const LARGE: &str = "use std.console (console, print)\nuse std.entropy (entropy, fill)\nuse std.int (wrapping_add)\nuse std.list (push)\n\n\
 fn main() <console, entropy, alloc> {\n  \
 mut bytes: List[Byte] = []\n  loop i in 0..70000 { push(mut bytes, 0) }\n  \
 fill(mut bytes)\n  filled = bytes\n  mut all: u64 = 0\n  mut last: u64 = 0\n  \

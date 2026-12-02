@@ -302,7 +302,6 @@ This is refused, as `a` and `b` are of two ranges. The fix is to bind the narrow
 
 ```
 use std.console (console, print)
-use std.bits (u8)
 use std.int (saturating_add, saturating_sub)
 
 fn main() <console, alloc> {

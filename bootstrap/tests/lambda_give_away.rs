@@ -60,15 +60,13 @@ impl Src {
 }
 
 /// The names of the library the programs of this file use.
-const USES: &str = "use std.bits (u64)
-use std.console (console, print)
+const USES: &str = "use std.console (console, print)
 use std.int (wrapping_add)
 
 ";
 
 /// The same for a program that adds nothing.
-const USES_WITHOUT_ADD: &str = "use std.bits (u64)
-use std.console (console, print)
+const USES_WITHOUT_ADD: &str = "use std.console (console, print)
 
 ";
 

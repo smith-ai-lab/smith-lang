@@ -152,7 +152,7 @@ fn a_caller_of_an_operation_carries_its_effect_and_is_refused_naming_the_operati
 {
     let program = |carries: &str, main: &str| {
         format!(
-            "use std.bits (u64)\n\neffect time {{\n  fn now() -> u64\n}}\n\n\
+            "\neffect time {{\n  fn now() -> u64\n}}\n\n\
              fn stamp() -> u64{carries} {{\n  now()\n}}\n\nfn main(){main} {{\n  x = stamp()\n}}\n"
         )
     };
@@ -190,7 +190,7 @@ fn a_function_that_calls_an_operation_or_what_carries_the_effect_checks_exactly_
             (ops, k, carries, give)
         },
         |(ops, k, carries, give)| {
-            let mut source = String::from("use std.bits (i32, u64)\n\n");
+            let mut source = String::from("\n");
             source += &declaration(false, ops);
             let mut expected: Vec<Pos> = Vec::new();
             for (i, carried) in carries.iter().enumerate() {
@@ -249,7 +249,7 @@ fn an_effect_and_each_operation_of_a_module_are_imported_each_by_its_own_name() 
             (ops, g.below(2) == 0, g.below(2) == 0)
         },
         |(ops, effect, operation)| {
-            let module = format!("use std.bits (i32, u64)\n\n{}", declaration(true, ops));
+            let module = format!("\n{}", declaration(true, ops));
             let names: Vec<&str> = [(*effect, "fx"), (*operation, "op0")]
                 .iter()
                 .filter(|(listed, _)| *listed)
@@ -369,7 +369,7 @@ fn a_handler_lambda_of_an_operation_with_type_parameters_gives_the_value_it_is_g
 /// operation is called at.
 fn a_handler_in_a_generic_function_keeps_the_type_parameters_of_the_operation_and_of_the_function_apart()
 {
-    let source = "use std.bits (u64)\nuse std.console (console, print)\n\neffect store {\n  fn put[T](x: take T) -> T\n}\n\nfn same[T](x: take T) -> T { x }\n\nfn through[U](u: take U) -> U <alloc> {\n  store(put: fn(x) { same(take x) }, body: { put(take u) })\n}\n\nfn main() <console, alloc> {\n  a = through(\"g\")\n  b: u64 = through(5)\n  r = store(put: fn(x) { same(take x) }, body: {\n    c = put(\"s\")\n    d: u64 = put(7)\n    \"{c} {d}\"\n  })\n  print(\"{a} {b} {r}\")\n}\n";
+    let source = "use std.console (console, print)\n\neffect store {\n  fn put[T](x: take T) -> T\n}\n\nfn same[T](x: take T) -> T { x }\n\nfn through[U](u: take U) -> U <alloc> {\n  store(put: fn(x) { same(take x) }, body: { put(take u) })\n}\n\nfn main() <console, alloc> {\n  a = through(\"g\")\n  b: u64 = through(5)\n  r = store(put: fn(x) { same(take x) }, body: {\n    c = put(\"s\")\n    d: u64 = put(7)\n    \"{c} {d}\"\n  })\n  print(\"{a} {b} {r}\")\n}\n";
     assert_eq!(printed(source), "g 5 s 7\n");
 }
 

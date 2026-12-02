@@ -67,7 +67,7 @@ fn build_project_case(c: &ProjectCase) -> (&'static str, String, String, Pos) {
     let name = PROJECT_MODULES[c.module_idx];
     let pad = "\n".repeat(c.pad);
     let indent = " ".repeat(2 + c.indent);
-    let header = "use std.bits (i32)\nuse std.console (print)\n\n";
+    let header = "use std.console (print)\n\n";
     let (module, at) = match c.mistake {
         // Lexical: invalid character inside `f`.
         0 => {
@@ -246,7 +246,7 @@ fn a_mistake_in_a_library_module_given_to_lower_project_is_reported_at_its_place
                     let idx = orig.find(needle).unwrap() + needle.len();
                     let before = format!("{}{pad}  ", &orig[..idx]);
                     let broken = format!("{before}$\n{}", &orig[idx..]);
-                    let main = "use std.bits (i32)\nuse std.console (console, print)\nuse std.int (wrapping_sub)\n\nfn main() <console, alloc> {\n  x: i32 = wrapping_sub(3, 1)\n  print(\"{x}\")\n}\n";
+                    let main = "use std.console (console, print)\nuse std.int (wrapping_sub)\n\nfn main() <console, alloc> {\n  x: i32 = wrapping_sub(3, 1)\n  print(\"{x}\")\n}\n";
                     ("int", broken, main, pos_after(&before))
                 }
                 // Wrapper item in `std.int` read by `read_divided`: grammar error.
@@ -256,7 +256,7 @@ fn a_mistake_in_a_library_module_given_to_lower_project_is_reported_at_its_place
                     let idx = orig.find(needle).unwrap() + needle.len();
                     let before = format!("{}{pad}  x = 1 + ", &orig[..idx]);
                     let broken = format!("{before})\n{}", &orig[idx..]);
-                    let main = "use std.bits (i32)\nuse std.console (console, print)\nuse std.int (wrapping_sub)\n\nfn main() <console, alloc> {\n  x: i32 = wrapping_sub(3, 1)\n  print(\"{x}\")\n}\n";
+                    let main = "use std.console (console, print)\nuse std.int (wrapping_sub)\n\nfn main() <console, alloc> {\n  x: i32 = wrapping_sub(3, 1)\n  print(\"{x}\")\n}\n";
                     ("int", broken, main, pos_after(&before))
                 }
             };

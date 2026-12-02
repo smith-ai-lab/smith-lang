@@ -2229,7 +2229,6 @@ const STD_NAMES: &[(&str, &[&str])] = &[
         "std.bits",
         &[
             "Bits", "bit_and", "bit_not", "bit_or", "bit_xor", "shift_left", "shift_right",
-            "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
         ],
     ),
     ("std.console", &["console", "print"]),

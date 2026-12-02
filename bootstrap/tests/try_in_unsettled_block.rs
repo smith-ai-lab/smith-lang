@@ -58,7 +58,7 @@ const PLACES: &[Place] = &[
     Place::BlockInLoop,
 ];
 
-const HEAD: &str = "use std.bits (u64)\n";
+const HEAD: &str = "";
 
 const FUNCTIONS: &str = "fn around[T](body: fn() -> T) -> T { body() }\n\n\
                          fn step(n: u64) -> Result[u64, str] { .ok(n) }\n\n";

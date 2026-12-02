@@ -1381,7 +1381,7 @@ fn deserialize_and_reader_are_imported_with_use_and_are_not_in_the_prelude() {
         "{found:?}"
     );
     let body = "struct Count {\n  n: u64\n}\n\nfn pass[R: Reader](r: mut R) <alloc> { }\n\nfn main() <alloc> {\n  mut c = Count(n: 0)\n  pass(mut c)\n}\n";
-    let bound = format!("use std.bits (u64)\n\n{body}");
+    let bound = format!("\n{body}");
     let bound = bound.as_str();
     let found = errors(bound);
     assert!(
@@ -1389,7 +1389,7 @@ fn deserialize_and_reader_are_imported_with_use_and_are_not_in_the_prelude() {
         "{found:?}"
     );
     // With `use`, the same program asks for a reader, and is given one.
-    let imported = format!("use std.bits (u64)\nuse std.deserialize (Reader)\n\n{body}");
+    let imported = format!("use std.deserialize (Reader)\n\n{body}");
     let found = errors(&imported);
     assert!(
         found.iter().any(|e| e.message.contains("`Reader`") && e.message.contains("`Count`")),

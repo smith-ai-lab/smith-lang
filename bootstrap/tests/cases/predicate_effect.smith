@@ -1,5 +1,4 @@
 use std.console (console, print)
-use std.bits (u64)
 
 fn settled(n: u64) -> bool <diverge> { n == 0 }
 

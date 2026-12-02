@@ -47,7 +47,6 @@ fn language() -> (HeaderName, HeaderValue) <alloc> {
 A payload is the body of a message together with the type that says what it is. Its content type and its length come only from how it was made, so the two headers that describe a body are never written by hand and never disagree with it.
 
 ```
-use std.bits (u64)
 use std.html (Html)
 use std.message (Payload, bytes, form, header_value, html, json, text)
 

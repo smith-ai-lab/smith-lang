@@ -54,8 +54,7 @@ fn prints(source: &str) -> String {
 }
 
 fn examples_of_text_md_and_utf8_md_compile_and_give_what_the_pages_say() {
-    let source = r#"use std.bits (u32)
-use std.console (console, print)
+    let source = r#"use std.console (console, print)
 use std.text (append, append_ascii, finish, split_once, strip_prefix, text)
 use std.utf8 (decode, encode)
 

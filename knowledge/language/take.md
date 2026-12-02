@@ -47,8 +47,6 @@ No part of a lent value is returned either, and there is no exception. The check
 A function that gives back what it was passed, or passes it to a lambda that keeps it, takes it. A function type marks a parameter `take` as a function does. `lend_once` passes its key to its lambda, which keeps it, so the parameter of the lambda's type is marked.
 
 ```
-use std.bits (u64)
-
 fn lend_once(k: take Key, body: fn(take Key) -> u64) -> u64 { body(take k) }
 ```
 
@@ -61,7 +59,6 @@ A function is a value like any other, and calling it takes it. So how often a fu
 A lambda is lent the names around it that it reads or assigns, and takes the ones it gives away. A lambda that takes a value without `Copy` has no `Copy` itself. This one gives `acc` to `freeze`, so it can be called once.
 
 ```
-use std.bits (u64)
 use std.list (freeze)
 
 fn finish(xs: take List[Byte], f: take fn(take List[Byte]) -> u64) -> u64 { f(take xs) }
@@ -76,7 +73,6 @@ fn collect(acc: take List[Byte], xs: take List[Byte]) -> u64 {
 A parameter that is not marked `take` lends the function, as it lends any value, and a lent value is only taken when it has `Copy`. So a lent function is one that can be called again, and a lambda that gives a value away is refused there.
 
 ```
-use std.bits (u64)
 use std.list (freeze)
 
 fn twice(xs: take List[Byte], f: fn(take List[Byte]) -> u64) -> u64 { f(take xs) }

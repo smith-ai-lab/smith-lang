@@ -260,7 +260,6 @@ impl Named[Cat] {
 A trait's function takes type parameters of its own, with [bounds](bounds.md), as any function does. They are the function's and not the trait's, so one function serves every type that meets the bound.
 
 ```
-use std.bits (u64)
 use std.console (console, print)
 use std.int (wrapping_add)
 

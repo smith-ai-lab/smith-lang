@@ -112,7 +112,7 @@ fn pair(g: &mut Gen) -> Pair {
 }
 
 /// What a module that holds the functions of `items` imports.
-const ITEMS_USES: &str = "use std.bits (i32)\nuse std.int (wrapping_add, wrapping_mul)\n\n";
+const ITEMS_USES: &str = "use std.int (wrapping_add, wrapping_mul)\n\n";
 
 /// The module `i` of a pair as a file: it exports `f` and `g`, and has a
 /// private function that both modules name alike. Written for one file,
@@ -169,7 +169,6 @@ fn main_text(p: &Pair, form: usize) -> String {
         .lines()
         .map(|l| (l.split(' ').nth(1).unwrap_or(""), l.to_string()))
         .collect();
-    lines.push(("std.bits", "use std.bits (i32)".to_string()));
     lines.push(("std.console", "use std.console (console, print)".to_string()));
     lines.push(("std.int", "use std.int (wrapping_add)".to_string()));
     lines.sort();
@@ -185,7 +184,7 @@ fn main_text(p: &Pair, form: usize) -> String {
 fn one_file(p: &Pair) -> String {
     let x = p.arg;
     format!(
-        "use std.bits (i32)\nuse std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\n\n{}{}fn helper(n: i32) -> i32 {{ wrapping_add(n, 7) }}\n\n\
+        "use std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\n\n{}{}fn helper(n: i32) -> i32 {{ wrapping_add(n, 7) }}\n\n\
          fn main() <console, alloc> {{\n  \
          print(\"{{f0({x})}} {{g0({x})}} {{f1({x})}} {{g1({x})}} {{helper({x})}}\")\n}}\n",
         items(p, 0, false),
@@ -255,7 +254,7 @@ fn aliases_every_way_to_write_a_name_of_a_module_builds_the_same_executable(part
 /// name.
 fn shapes(k: i32) -> String {
     format!(
-        "use std.bits (i32)\nuse std.int (wrapping_add)\n\n\
+        "use std.int (wrapping_add)\n\n\
          pub struct S {{\n  pub w: i32\n}}\n\n\
          pub fn make(w: i32) -> S {{ S(w: w) }}\n\n\
          pub trait TA[X] {{\n  fn size(x: X) -> i32\n}}\n\n\
@@ -265,7 +264,7 @@ fn shapes(k: i32) -> String {
 
 fn solids(k: i32) -> String {
     format!(
-        "use shapes (S)\nuse std.bits (i32)\nuse std.int (wrapping_mul)\n\n\
+        "use shapes (S)\nuse std.int (wrapping_mul)\n\n\
          pub trait TB[X] {{\n  fn size(x: X) -> i32\n}}\n\n\
          impl TB[S] {{\n  fn size(x: S) -> i32 {{ wrapping_mul(x.w, {k}) }}\n}}\n"
     )
@@ -308,7 +307,7 @@ fn aliases_a_function_two_traits_share_is_written_with_its_trait(part: u64) {
         let got = lower_project(main.as_bytes(), &files)
             .unwrap_or_else(|e| panic!("{e:?}\n{main}\n{files:?}"));
         let one = format!(
-            "use std.bits (i32)\nuse std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\n\n\
+            "use std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\n\n\
              struct S {{\n  w: i32\n}}\n\n\
              trait TA[X] {{\n  fn size_a(x: X) -> i32\n}}\n\n\
              impl TA[S] {{\n  fn size_a(x: S) -> i32 {{ wrapping_add(x.w, {ka}) }}\n}}\n\n\
@@ -324,12 +323,12 @@ fn aliases_a_function_two_traits_share_is_written_with_its_trait(part: u64) {
     });
 }
 
-const UTIL_A: &str = "use std.bits (i32)\nuse std.int (wrapping_add)\n\n\
+const UTIL_A: &str = "use std.int (wrapping_add)\n\n\
     pub fn f(n: i32) -> i32 { wrapping_add(n, 1) }\n\n\
     pub fn h(n: i32) -> i32 { n }\n\n\
     fn secret(n: i32) -> i32 { n }\n";
 
-const UTIL_B: &str = "use std.bits (i32)\nuse std.int (wrapping_mul)\n\n\
+const UTIL_B: &str = "use std.int (wrapping_mul)\n\n\
     pub fn f(n: i32) -> i32 { wrapping_mul(n, 2) }\n";
 
 /// One mistake, and the error it must give.
@@ -350,7 +349,7 @@ fn placed(m: &Mistake) -> (String, Pos, &'static str) {
         // An alias that the file defines.
         0 => (
             format!("{pad}use geo.util (f as "),
-            format!("g)\nuse std.bits (i32)\nuse std.console (console, print)\n\nfn g() -> i32 {{ 1 }}\n\n{}", main("  x = 1\n")),
+            format!("g)\nuse std.console (console, print)\n\nfn g() -> i32 {{ 1 }}\n\n{}", main("  x = 1\n")),
             "`g`",
         ),
         // An alias that another listed name has.
@@ -465,7 +464,7 @@ fn qualified_types(g: &mut Gen) -> QualifiedTypes {
 fn aliases_qualified_types_match_imported_types_in_every_position() {
     generate::check(24, 24, qualified_types, |q| {
         let [k0, k1, k2] = q.numbers;
-        let module_source = "use std.bits (i32)\nuse std.int (wrapping_add)\n\n\
+        let module_source = "use std.int (wrapping_add)\n\n\
             pub struct Item {\n  pub v: i32\n}\n\n\
             pub struct Box[X] {\n  pub inner: X\n}\n\n\
             pub enum State {\n  open: i32\n  closed\n}\n\n\
@@ -485,7 +484,7 @@ fn aliases_qualified_types_match_imported_types_in_every_position() {
                 format!("{p}State.closed")
             };
             format!(
-                "{use_line}\nuse std.bits (i32)\nuse std.console (console, print)\nuse std.int (wrapping_add)\n\n\
+                "{use_line}\nuse std.console (console, print)\nuse std.int (wrapping_add)\n\n\
                  struct Wrap {{\n  item: {p}Item\n  state: {p}State\n}}\n\n\
                  fn step(it: {p}Item, b: {p}Box[{p}Item]) -> {p}State {{\n  \
                    v = wrapping_add(it.v, b.inner.v)\n  \
@@ -522,7 +521,7 @@ fn aliases_qualified_types_match_imported_types_in_every_position() {
     });
 }
 
-const TYPES_A: &str = "use std.bits (i32)\n\n\
+const TYPES_A: &str = "\n\
     pub struct Pub {\n  pub v: i32\n}\n\n\
     struct Secret {\n  v: i32\n}\n\n\
     pub enum PubEnum {\n  one\n  two: i32\n}\n\n\
@@ -530,7 +529,7 @@ const TYPES_A: &str = "use std.bits (i32)\n\n\
     enum SecretEnum {\n  one\n}\n\n\
     pub fn make_enum() -> PubEnum { .one }\n";
 
-const TYPES_B: &str = "use std.bits (i32)\n\n\
+const TYPES_B: &str = "\n\
     pub struct Pub {\n  pub v: i32\n}\n";
 
 const TYPE_MISTAKE_KINDS: usize = 10;
@@ -578,7 +577,7 @@ fn placed_type_mistake(m: &Mistake) -> (String, Pos, &'static str) {
         // A module whose name is a type the file defines.
         6 => (
             format!("{pad}use geo."),
-            "util\nuse std.bits (i32)\nuse std.console (console, print)\n\nstruct util {\n  v: i32\n}\n\nfn main() <console, alloc> {\n  u = util(v: 1)\n  print(\"{u.v}\")\n}\n".to_string(),
+            "util\nuse std.console (console, print)\n\nstruct util {\n  v: i32\n}\n\nfn main() <console, alloc> {\n  u = util(v: 1)\n  print(\"{u.v}\")\n}\n".to_string(),
             "`util`",
         ),
         // A module given a name that is a type the file lists.
@@ -634,13 +633,13 @@ fn aliases_each_qualified_type_mistake_is_one_error_at_its_place() {
 /// The examples of the pages, with the names of the pages, over whole
 /// numbers.
 fn aliases_the_examples_of_the_pages_give_what_the_pages_say() {
-    let transaction = "use std.bits (i32)\nuse std.int (wrapping_add, wrapping_mul)\n\n\
+    let transaction = "use std.int (wrapping_add, wrapping_mul)\n\n\
         pub struct Transaction {\n  pub id: i32\n}\n\n\
         pub enum State {\n  open\n  closed\n}\n\n\
         pub fn begin(n: i32) -> i32 { wrapping_add(n, 1) }\n\n\
         pub fn commit(n: i32) -> i32 { wrapping_mul(n, 3) }\n\n\
         pub fn status(t: Transaction) -> State { if t.id > 0 { .open } else { .closed } }\n";
-    let animation = "use std.bits (i32)\nuse std.int (wrapping_add)\n\n\
+    let animation = "use std.int (wrapping_add)\n\n\
         pub fn begin(n: i32) -> i32 { wrapping_add(n, 100) }\n";
     let files = [("db.transaction", transaction), ("ui.animation", animation)];
     let programs = [

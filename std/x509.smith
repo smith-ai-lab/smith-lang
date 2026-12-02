@@ -1,4 +1,3 @@
-use std.bits (u64)
 use std.der (Value, bits, children, object, text, value, whole)
 use std.base64 (decode)
 use std.instant (Instant, instant)

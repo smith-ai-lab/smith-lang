@@ -6,8 +6,8 @@ status: partial
 built:
   - "not `Pos`, which no file can write yet"
   - "`f32` and `f64`, as the type of a parameter, a result, a field, an item of a list, and a binding, `+`, `-`, `*`, and `/` of two floats of one type, a `-` before a float, `float(n)` of a whole number, which is the `f32` or `f64` its use decides and an `f64` when nothing does, the text of a float in a string and in `repr`, and an error where a whole number and a float meet in an operator, on every target; not `f16` or `bf16`, not an `f32` beside an `f64`, and not `%` of floats"
-  - "`i8` to `i64` and `u8` to `u64`, `==`, `!=`, `<`, `<=`, `>`, and `>=` between two of one type, and an error where two types meet in an operator"
-  - "`Int`, `Nat`, and `Byte`, in every file with no import, the same types as `i64`, `u64`, and `u8`, `Nat` the type of the `size` of a `List` and of a `str` and of a `loop` variable over `0..xs.size`, and `use std.bits (u8, u16, u32, u64, i8, i16, i32, i64)`, or any of them, the names of sizes, which a file that writes one with no import is refused"
+  - "`i8` to `i128` and `u8` to `u128`, `==`, `!=`, `<`, `<=`, `>`, and `>=` between two of one type, and an error where two types meet in an operator"
+  - "`Int`, `Nat`, `Byte`, `u8` to `u128`, and `i8` to `i128`, in every file with no import, `Int`, `Nat`, and `Byte` the same types as `i64`, `u64`, and `u8`, `Nat` the type of the `size` of a `List` and of a `str` and of a `loop` variable over `0..xs.size`"
   - "`a..b` written as a type, with whole numbers for its bounds, held by a parameter, a result, a field, a list, an `Option`, and a tuple, an empty range as a type, a range of 65 to 128 bits written as a type, held in two words, a literal that must be in the range, and `==`, `<`, and the rest between two of one range, and the text of one. A range is one type of its bounds, so one range meets another only where their bounds are the same, and a range whose second bound is below its first refused"
   - "a range taken where a range that holds every number of it is needed, with nothing written, at a binding, a `mut`, an argument, a field, an item of a list, a result, and a block of an `if` or a `match` given where a type is needed, kept at the size of the wider range, and the smallest range that holds the blocks of an `if` or a `match` that give ranges where no type is needed"
   - "a range taken where a narrower one is needed, at the same places, which compiles when a condition or a `requires` shows that it fits, and is refused otherwise with an error that says what could not be proven"
@@ -193,16 +193,14 @@ fn longer(a: List[Byte], b: List[Byte]) -> Nat {
 }
 ```
 
-No name of a whole number type is in the compiler. The names of sizes are in the module [`std.bits`](../library/bits.md), and a file that works with sizes imports them.
+The prelude also holds the names of machine sizes, which need no import.
 
 | Name | Is |
 | --- | --- |
-| `u8`, `u16`, `u32`, `u64` | `0..256`, `0..65536`, `0..4294967296`, `0..18446744073709551616` |
-| `i8`, `i16`, `i32`, `i64` | `-128..128`, `-32768..32768`, `-2147483648..2147483648`, `-9223372036854775808..9223372036854775808` |
+| `u8`, `u16`, `u32`, `u64`, `u128` | `0..256`, `0..65536`, `0..4294967296`, `0..18446744073709551616`, `0..340282366920938463463374607431768211456` |
+| `i8`, `i16`, `i32`, `i64`, `i128` | `-128..128`, `-32768..32768`, `-2147483648..2147483648`, `-9223372036854775808..9223372036854775808`, `-170141183460469231731687303715884105728..170141183460469231731687303715884105728` |
 
 ```
-use std.bits (u64)
-
 fn count(n: Nat) -> u64 { n }
 ```
 
@@ -246,7 +244,7 @@ How many bytes a range takes, and in what form, is the compiler's choice, and a 
 | --- | --- |
 | `a..b` | The whole numbers from `a` up to but not including `b` |
 | `Int`, `Nat`, `Pos`, `Byte` | The 64-bit signed range, the 64-bit range from 0, the 64-bit range from 1, and `0..256`, with no import |
-| `u8` to `u64`, `i8` to `i64` | The ranges that fill 8 to 64 bits, imported from `std.bits` |
+| `u8` to `u128`, `i8` to `i128` | The ranges that fill 8 to 128 bits, with no import |
 | `f16`, `bf16`, `f32`, `f64` | A float of 16, 16, 32, or 64 bits |
 | A name with no stated type | The smallest range that holds every value it is given |
 | A range where a wider one is expected | Accepted, with nothing written |

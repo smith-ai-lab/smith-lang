@@ -83,7 +83,7 @@ pub const MACHINE: &[Test] = &[(
     every_executable_prints_what_the_evaluator_says_when_children_are_joined,
 )];
 
-const USES: &str = "use std.bits (u64)\nuse std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\nuse std.list (copy, push)\nuse std.net (NetError)\nuse std.random (Key, bits, seeded, split)\nuse std.task (join, spawn, tasks)\n\n";
+const USES: &str = "use std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\nuse std.list (copy, push)\nuse std.net (NetError)\nuse std.random (Key, bits, seeded, split)\nuse std.task (join, spawn, tasks)\n\n";
 
 /// The text of a program that reads the pages' effects, with the imports.
 fn program(items: &str) -> String {

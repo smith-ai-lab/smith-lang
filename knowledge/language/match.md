@@ -31,8 +31,6 @@ fn go(l: Light) -> bool {
 A case that holds a value is written with a pattern for it in parentheses. A bare name there introduces a new variable for what the case holds, and the block can use it.
 
 ```
-use std.bits (i32)
-
 fn sides(s: Shape) -> i32 {
   match s {
     .circle(c) { 0 }

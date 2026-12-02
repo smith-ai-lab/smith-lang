@@ -80,7 +80,7 @@ fn program(c: &Case, before: &str, argument: &str) -> (String, usize, usize) {
     let (narrow, wide) = (SIZES[c.narrow].0, SIZES[c.wide].0);
     let function = FUNCTIONS[c.function];
     let head = format!(
-        "use std.bits ({narrow}, {wide})\nuse std.console (console, print)\nuse std.int ({function})\n\n\
+        "use std.console (console, print)\nuse std.int ({function})\n\n\
          fn id(v: {narrow}) -> {narrow} {{ v }}\n\n\
          fn f(b: bool, y: {narrow}) -> {wide} {{\n  s: {wide} = 7\n{before}"
     );

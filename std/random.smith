@@ -1,4 +1,4 @@
-use std.bits (bit_and, bit_or, bit_xor, shift_left, shift_right, u64)
+use std.bits (bit_and, bit_or, bit_xor, shift_left, shift_right)
 use std.entropy (entropy, fill)
 use std.float (cos, ln, sqrt)
 use std.int (wrapping_add, wrapping_shift_left, wrapping_sub)

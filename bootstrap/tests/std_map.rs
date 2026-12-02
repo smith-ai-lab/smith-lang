@@ -143,7 +143,7 @@ fn model_apply<K: PartialEq + Copy, V: Copy>(ops: &[(K, V)]) -> Vec<(K, V)> {
 
 fn case_program_and_expected(case: &InsertCase) -> (String, String) {
     let mut src = String::from(
-        "use std.bits (u64)\nuse std.console (console, print)\nuse std.map (Map, insert)\n\n\
+        "use std.console (console, print)\nuse std.map (Map, insert)\n\n\
          fn show_byte(o: Option[Byte]) -> str <alloc> {\n  match o {\n    .some(v) { \"{v}\" }\n    .none { \"-\" }\n  }\n}\n\n\
          fn show_u64(o: Option[u64]) -> str <alloc> {\n  match o {\n    .some(v) { \"{v}\" }\n    .none { \"-\" }\n  }\n}\n\n\
          fn main() <console, alloc> {\n  mut sm: Map[str, Byte] = []\n",
@@ -763,8 +763,7 @@ fn update_matches_check_and_insert_with_one_lookup_per_call() {
     );
 
     // 2. `Hash.hash` is called exactly once per `update` (when no table growth occurs).
-    let hash_once = r#"use std.bits (u64)
-use std.console (console, print)
+    let hash_once = r#"use std.console (console, print)
 use std.int (saturating_add)
 use std.map (Map, update)
 
@@ -956,7 +955,7 @@ fn lookup_key_comparisons_do_not_grow_with_map_size() {
     // lowered scalar form (before inlining), letting us count every single
     // key comparison performed during lookups.
     let src = format!(
-        r#"use std.bits (u64, bit_xor)
+        r#"use std.bits (bit_xor)
 use std.console (console, print)
 use std.int (wrapping_add, wrapping_mul)
 use std.map (Map, insert)

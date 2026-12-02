@@ -107,8 +107,6 @@ fn on_ok[T, U, E](r: take Result[T, E], body: fn(T) -> Result[U, E]) -> Result[U
 With it, a function that takes two steps reads in a line each:
 
 ```
-use std.bits (i32)
-
 fn parse_pair(a: str, b: str) -> Result[(i32, i32), ParseError] {
   with x = on_ok(parse_int(a))
   with y = on_ok(parse_int(b))

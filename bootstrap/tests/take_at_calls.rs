@@ -39,7 +39,7 @@ fn errors(source: &str) -> Vec<Error> {
 fn a_key_split_is_written_take_and_a_split_without_it_is_refused_with_the_call_to_write() {
     let program = |arg: &str| {
         format!(
-            "use std.bits (u64)\nuse std.int (wrapping_add)\nuse std.random (Key, bits, seeded, split)\n\nfn two(k: take Key) -> u64 {{\n  (a, b) = split({arg})\n  wrapping_add(bits(take a), bits(take b))\n}}\n\nfn main() {{\n  n = two(seeded(1))\n  _ = n\n}}\n"
+            "use std.int (wrapping_add)\nuse std.random (Key, bits, seeded, split)\n\nfn two(k: take Key) -> u64 {{\n  (a, b) = split({arg})\n  wrapping_add(bits(take a), bits(take b))\n}}\n\nfn main() {{\n  n = two(seeded(1))\n  _ = n\n}}\n"
         )
     };
     let marked = program("take k");
@@ -83,7 +83,7 @@ fn given(g: &mut Gen) -> Given {
     }
 }
 
-const HEAD: &str = "use std.bits (u64)\n\nstruct Key {\n  secret: u64\n}\n\nwithout Copy for Key\n\nstruct Pt {\n  x: u64\n  y: u64\n}\n\n";
+const HEAD: &str = "\nstruct Key {\n  secret: u64\n}\n\nwithout Copy for Key\n\nstruct Pt {\n  x: u64\n  y: u64\n}\n\n";
 
 /// A program whose `main` gives what `g` says to a parameter marked `take`,
 /// and where the argument starts.
@@ -161,7 +161,7 @@ fn a_payload_made_in_the_call_is_posted_with_no_take() {
     // `post` takes its payload, as the `post` of `std.fetch` does.
     let program = |body: &str| {
         format!(
-            "use std.bits (u64)\nuse std.message (Payload, json)\n\nfn post(url: str, payload: take Payload) -> Nat {{ url.size }}\n\nfn send(url: str, item: u64) -> Nat <alloc> {{\n  {body}\n}}\n\nfn main() <alloc> {{\n  n = send(\"a\", 1)\n  _ = n\n}}\n"
+            "use std.message (Payload, json)\n\nfn post(url: str, payload: take Payload) -> Nat {{ url.size }}\n\nfn send(url: str, item: u64) -> Nat <alloc> {{\n  {body}\n}}\n\nfn main() <alloc> {{\n  n = send(\"a\", 1)\n  _ = n\n}}\n"
         )
     };
     let made = program("post(url, json(item))");

@@ -1,4 +1,3 @@
-use std.bits (i64, u8)
 use std.console (console, print)
 
 struct Cat {

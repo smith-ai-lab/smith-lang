@@ -74,9 +74,7 @@ fn errors(source: &str) -> Vec<Error> {
 }
 
 /// `Res` has neither trait, and `Tok` has `Discard` and not `Copy`.
-const TYPES: &str = "use std.bits (u64)
-
-struct Res {
+const TYPES: &str = "struct Res {
   n: u64
 }
 
@@ -779,9 +777,7 @@ fn a_value_without_discard_is_refused_exactly_where_a_path_drops_it_or_takes_it_
 // What the issue says, as it says it.
 
 fn a_function_that_forgets_a_value_without_discard_is_one_error_at_the_value() {
-    let head = "use std.bits (u64)
-
-struct Res {
+    let head = "struct Res {
   n: u64
 }
 
@@ -800,9 +796,7 @@ fn forget(";
 }
 
 /// The types and the functions the examples of the page use.
-const PAGE: &str = "use std.bits (u64)
-
-struct Transaction {
+const PAGE: &str = "struct Transaction {
   id: u64
 }
 
@@ -946,9 +940,7 @@ fn a_value_that_is_made_and_not_used_is_dropped() {
 }
 
 /// The types and functions the probes of a review use.
-const PARTS: &str = "use std.bits (u64)
-
-struct Tx {
+const PARTS: &str = "struct Tx {
   id: u64
 }
 
@@ -1337,7 +1329,7 @@ fn a_field_taken_from_a_value_bound_to_no_name_is_refused_where_the_bound_value_
                 if names.is_empty() { String::new() } else { format!("[{}]", names.join(", ")) }
             };
             let ty_of = |i: usize| if discard[i] { "u64".to_string() } else { format!("P{i}") };
-            let mut source = String::from("use std.bits (u64)\n\nstruct Holder");
+            let mut source = String::from("\nstruct Holder");
             source += &generics(&params);
             source += " {\n";
             for i in 0..count {

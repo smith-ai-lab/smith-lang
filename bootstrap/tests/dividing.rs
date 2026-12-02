@@ -323,7 +323,7 @@ fn division_and_what_is_left_over_bind_as_multiplication_does() {
 /// What the checker says of a file of one function.
 fn checked(function: &str) -> Result<(), String> {
     let source = with_header(format!(
-        "use std.bits (i8)\nuse std.console (console, print)\n\n{function}\n\nfn main() <console, alloc> {{\n  print(\"{{f(1, 2)}}\")\n}}\n"
+        "use std.console (console, print)\n\n{function}\n\nfn main() <console, alloc> {{\n  print(\"{{f(1, 2)}}\")\n}}\n"
     ));
     lower(source.as_bytes()).map(|_| ()).map_err(|e| format!("{e:?}"))
 }

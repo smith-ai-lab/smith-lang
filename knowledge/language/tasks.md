@@ -98,7 +98,6 @@ fn warm(url: str) <net, alloc> {
 A function that spawns without opening its own group spawns into its caller's, and it carries the `task` effect, which `std.task` declares. The caller that opens the group does not carry it.
 
 ```
-use std.bits (i32)
 use std.task (spawn, task, tasks)
 
 fn start(n: i32) <task> {

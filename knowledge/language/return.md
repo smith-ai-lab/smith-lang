@@ -68,8 +68,6 @@ This is refused, since `1` is not text.
 A `return` inside a `loop` ends the loop and the function.
 
 ```
-use std.bits (u64)
-
 fn index_of(xs: List[Byte], target: Byte) -> Option[u64] {
   loop i in 0..xs.size {
     if xs[i] == target { return .some(i) }
@@ -115,8 +113,6 @@ There are three ways out of `header`: the `try`, the `return`, and the last line
 [`try`](try.md) leaves with a failure it was handed. `return` leaves with a value the function chooses.
 
 ```
-use std.bits (u16)
-
 fn port(text: str) -> Result[u16, PortError] {
   n = try parse_int(text)
   if n < 0 or n > 65535 { return .err(.too_big) }
@@ -129,8 +125,6 @@ fn port(text: str) -> Result[u16, PortError] {
 A value that must be used exactly once, as [Values used exactly once](resources.md) describes, must be used on the way a `return` leaves by, as on every other way. Here the file is not closed when the `try` leaves.
 
 ```
-use std.bits (u64)
-
 fn peek(path: str) -> Result[u64, FsError] <fs> {
   f = try open_file(path)
   n = try size(f)

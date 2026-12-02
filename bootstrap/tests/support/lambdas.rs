@@ -1668,7 +1668,7 @@ pub fn loop_program(g: &mut Gen) -> LoopCase {
         "wrapping_add"
     };
     let text = format!(
-        "use std.bits (u32)\nuse std.console (console, print)\nuse std.int ({int})\n\n{text}"
+        "use std.console (console, print)\nuse std.int ({int})\n\n{text}"
     );
     LoopCase {
         source: text,

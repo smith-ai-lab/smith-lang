@@ -112,7 +112,7 @@ fn named(g: &mut Gen) -> Vec<Named> {
 
 /// The program that tells the name and the comment of each function.
 fn names_source(fs: &[Named]) -> String {
-    let mut source = String::from("use std.bits (i32)\nuse std.console (console, print)\n\n");
+    let mut source = String::from("use std.console (console, print)\n\n");
     for (k, f) in fs.iter().enumerate() {
         for line in &f.comment {
             source += &format!("// {line}\n");
@@ -189,7 +189,7 @@ impl Callee {
             format!("\\{{{}\\}}", fields.join(", "))
         };
         format!(
-            "use std.bits (i32)\nuse std.console (console, print)\n\
+            "use std.console (console, print)\n\
              use std.deserialize (ReadError)\nuse std.json (FromJson, from_json)\n\n\
              fn pick({}) -> i32 {{ a{} }}\n\n\
              fn run[F, A, R](f: F, text: str) -> Option[R] <alloc>\n  \
@@ -230,7 +230,7 @@ fn a_lambda_a_generic_function_and_one_that_takes_a_function_have_no_function_an
  {
     let program = |arg: &str| {
         format!(
-            "use std.bits (i32)\nuse std.console (console, print)\n\n\
+            "use std.console (console, print)\n\n\
              fn first[T](xs: List[T]) -> i32 {{ 1 }}\n\
              fn keep(f: fn(i32) -> i32) -> i32 {{ f(1) }}\n\
              fn plain(x: i32) -> i32 {{ x }}\n\n\
@@ -262,7 +262,7 @@ fn a_lambda_a_generic_function_and_one_that_takes_a_function_have_no_function_an
 /// The struct of the arguments is made only for a program that writes
 /// `Function`, so one that does not has the structs and functions it had.
 fn a_program_that_does_not_write_function_builds_no_struct_of_arguments() {
-    let plain = "use std.bits (i32)\nuse std.console (console, print)\n\n\
+    let plain = "use std.console (console, print)\n\n\
         fn pick(x: i32, y: i32) -> i32 { y }\n\n\
         fn main() <console, alloc> {\n  print(\"{pick(1, 2)}\")\n}\n";
     let asking = format!(

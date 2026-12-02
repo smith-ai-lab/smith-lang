@@ -13,8 +13,6 @@ built:
 A tuple groups values without naming them. It is written as the values in parentheses, and its type is the types in parentheses.
 
 ```
-use std.bits (i32)
-
 fn sides(w: i32, h: i32) -> (i32, i32) { (w, h) }
 ```
 
@@ -65,7 +63,6 @@ This gives "this pattern takes apart a tuple of 3, and it matches a `(i32, i32)`
 A tuple's pattern may stand wherever a name is introduced, and not only on the left of a binding: as a parameter of a function, as a parameter of a [lambda](lambdas.md), and as the name of a [`loop`](loop.md).
 
 ```
-use std.bits (i32)
 use std.int (wrapping_add)
 
 fn first((n, s): (i32, str)) -> i32 { n }
@@ -82,7 +79,6 @@ fn total(pairs: List[(str, i32)]) -> i32 {
 Only a pattern that always matches may stand in these places and on the left of a binding: a name, and a tuple of such patterns. A pattern that names a case, a literal, or a list may not match, so it is written in a [`match`](match.md). A binding that needs one case of a value is a `match` whose other arm leaves with a [`return`](return.md).
 
 ```
-use std.bits (i32)
 use std.int (wrapping_add)
 
 fn double(x: Option[i32]) -> i32 {
@@ -121,7 +117,6 @@ This prints `3 9`. Assigning to `a` is refused, as it is for any name that is no
 A pattern may name a `mut` that is already defined, and then it assigns to it where it would otherwise define a new name. One pattern may define some names and assign to others. In `(total, rest) = split(total)`, `total` is a `mut`, so it is assigned, and `rest` is new, so it is defined.
 
 ```
-use std.bits (i32)
 use std.console (console, print)
 
 fn split(n: i32) -> (i32, i32) { (n, 1) }
@@ -149,7 +144,6 @@ fn main() <console, alloc> {
 This prints `2 1`. The order of the elements is seen when they do something.
 
 ```
-use std.bits (i32)
 use std.console (console, print)
 
 fn tick(name: str, n: i32) -> i32 <console> {

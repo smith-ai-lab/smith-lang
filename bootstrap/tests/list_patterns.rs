@@ -378,7 +378,7 @@ fn arm_lines(c: &Case) -> Vec<String> {
 /// lowered once.
 fn program(cases: &[(&Case, Vec<String>)]) -> (String, Vec<usize>) {
     let mut out = String::from(
-        "use std.bits (i32)\nuse std.console (console, print)\nuse std.int (wrapping_add)\n\n",
+        "use std.console (console, print)\nuse std.int (wrapping_add)\n\n",
     );
     let mut at = Vec::new();
     for (k, (c, lines)) in cases.iter().enumerate() {
@@ -472,15 +472,15 @@ fn a_pattern_that_the_ones_before_it_cover_is_one_error_at_that_arm() {
 }
 
 fn a_pattern_in_brackets_on_what_is_no_list_is_refused() {
-    let source = "use std.bits (i32)\nuse std.console (console, print)\n\nfn pick(n: i32) -> i32 {\n  match n {\n    [] { 0 }\n    _ { 1 }\n  }\n}\n\nfn main() <console, alloc> {\n  print(\"{pick(1)}\")\n}\n";
+    let source = "use std.console (console, print)\n\nfn pick(n: i32) -> i32 {\n  match n {\n    [] { 0 }\n    _ { 1 }\n  }\n}\n\nfn main() <console, alloc> {\n  print(\"{pick(1)}\")\n}\n";
     let errors = refused(source);
     assert_eq!(errors.len(), 1, "{errors:?}");
-    assert_eq!(errors[0].pos, Pos { line: 6, col: 5 });
+    assert_eq!(errors[0].pos, Pos { line: 5, col: 5 });
 }
 
 fn a_name_in_a_pattern_in_brackets_is_refused_for_an_element_that_cannot_be_copied() {
-    let source = "use std.bits (i32)\nuse std.console (console, print)\n\nfn pick(xs: List[List[i32]]) -> i32 {\n  match xs {\n    [a] { 1 }\n    _ { 0 }\n  }\n}\n\nfn main() <console, alloc> {\n  xs: List[List[i32]] = []\n  print(\"{pick(xs)}\")\n}\n";
+    let source = "use std.console (console, print)\n\nfn pick(xs: List[List[i32]]) -> i32 {\n  match xs {\n    [a] { 1 }\n    _ { 0 }\n  }\n}\n\nfn main() <console, alloc> {\n  xs: List[List[i32]] = []\n  print(\"{pick(xs)}\")\n}\n";
     let errors = refused(source);
     assert_eq!(errors.len(), 1, "{errors:?}");
-    assert_eq!(errors[0].pos.line, 6);
+    assert_eq!(errors[0].pos.line, 5);
 }

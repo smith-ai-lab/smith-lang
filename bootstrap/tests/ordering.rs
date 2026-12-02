@@ -44,15 +44,9 @@ const INTS: &[(&str, &[i128])] = &[
     ("Byte", &[0, 1, 200, 255]),
 ];
 
-/// The `use` lines of a program: `print` and `console`, which it uses, and
-/// `i8` when it writes it, then the blank line.
-fn uses(text: &str) -> String {
-    let bits = if text.contains("i8") {
-        "use std.bits (i8)\n"
-    } else {
-        ""
-    };
-    format!("{bits}use std.console (console, print)\n\n")
+/// The `use` lines of a program: `print` and `console`, then the blank line.
+fn uses(_text: &str) -> String {
+    "use std.console (console, print)\n\n".to_string()
 }
 
 /// The texts: some are the start of another, and some differ by bytes that

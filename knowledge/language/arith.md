@@ -127,8 +127,6 @@ fn climb(x: Byte) -> Byte {
 **The size of a list.** A list has the `size` of the list it was given, whether it is bound to a name or to a `mut`, and `size` is a value in a comparison, as in a `requires`, an `if`, and the range of a `loop`. It is what proves an index, as [Indexing](indexing.md) says.
 
 ```
-use std.bits (u64)
-
 fn plus(xs: List[Byte]) -> u64 {
   if xs.size < 100 { xs.size + 100 } else { 0 }
 }

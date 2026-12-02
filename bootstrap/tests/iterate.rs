@@ -484,7 +484,7 @@ fn gives_away(head: &str, defined_inside: bool) -> String {
         ("  k = Key(secret: 1)\n", "print(\"{spend(take k)}\")")
     };
     format!(
-        "use std.bits (u64)\nuse std.console (console, print)\n\nstruct Key {{\n  secret: u64\n}}\n\nwithout Copy for Key\n\n{DOWN}fn spend(k: take Key) -> u64 {{ k.secret }}\n\nfn main() <console, alloc> {{\n{outside}  xs: List[Int] = [1, 2]\n  loop v in {head} {{\n    {inside}\n  }}\n}}\n"
+        "use std.console (console, print)\n\nstruct Key {{\n  secret: u64\n}}\n\nwithout Copy for Key\n\n{DOWN}fn spend(k: take Key) -> u64 {{ k.secret }}\n\nfn main() <console, alloc> {{\n{outside}  xs: List[Int] = [1, 2]\n  loop v in {head} {{\n    {inside}\n  }}\n}}\n"
     )
 }
 
@@ -524,17 +524,17 @@ impl Iterate[Countdown, i32] {
 
 ";
     let each = format!(
-        "use std.bits (i32)\nuse std.console (console, print)\n\n{countdown}fn main() <console, alloc> {{\n  _ = Iterate.each(Countdown(from: 3)) fn(v) {{\n    print(\"{{v}}\")\n    if v == 2 {{ .stop }} else {{ .go }}\n  }}\n  print(\"done\")\n}}\n"
+        "use std.console (console, print)\n\n{countdown}fn main() <console, alloc> {{\n  _ = Iterate.each(Countdown(from: 3)) fn(v) {{\n    print(\"{{v}}\")\n    if v == 2 {{ .stop }} else {{ .go }}\n  }}\n  print(\"done\")\n}}\n"
     );
     assert_eq!(evaluate(&each), Outcome { stdout: b"3\n2\ndone\n".to_vec(), status: 0 });
     let largest = format!(
-        "use std.bits (i32)\nuse std.console (console, print)\n\n{countdown}fn largest(c: Countdown) -> i32 {{\n  mut top = 0\n  loop v in c {{ if v > top {{ top = v }} }}\n  top\n}}\n\nfn first_small(c: Countdown) -> i32 {{\n  mut found = 0\n  loop v in c {{\n    if v < 3 {{\n      found = v\n      break\n    }}\n  }}\n  found\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{largest(Countdown(from: 3))}}\")\n  print(\"{{first_small(Countdown(from: 5))}}\")\n}}\n"
+        "use std.console (console, print)\n\n{countdown}fn largest(c: Countdown) -> i32 {{\n  mut top = 0\n  loop v in c {{ if v > top {{ top = v }} }}\n  top\n}}\n\nfn first_small(c: Countdown) -> i32 {{\n  mut found = 0\n  loop v in c {{\n    if v < 3 {{\n      found = v\n      break\n    }}\n  }}\n  found\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{largest(Countdown(from: 3))}}\")\n  print(\"{{first_small(Countdown(from: 5))}}\")\n}}\n"
     );
     assert_eq!(evaluate(&largest), Outcome { stdout: b"3\n2\n".to_vec(), status: 0 });
     // The block of a loop is checked where it is written, against the effects
     // of the function that has the loop.
     let show = format!(
-        "use std.bits (i32)\nuse std.console (console, print)\n\n{countdown}fn show(c: Countdown) <alloc> {{\n  loop v in c {{ print(\"{{v}}\") }}\n}}\n\nfn main() <console, alloc> {{\n  show(Countdown(from: 2))\n}}\n"
+        "use std.console (console, print)\n\n{countdown}fn show(c: Countdown) <alloc> {{\n  loop v in c {{ print(\"{{v}}\") }}\n}}\n\nfn main() <console, alloc> {{\n  show(Countdown(from: 2))\n}}\n"
     );
     let found = errors(&show);
     assert!(found.iter().any(|e| e.message.contains("console")), "{found:?}");

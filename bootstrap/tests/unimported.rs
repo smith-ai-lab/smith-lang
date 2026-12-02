@@ -179,9 +179,6 @@ fn names() -> &'static [Held] {
         for name in ["task", "start", "finish"] {
             found.push((name.to_string(), "task"));
         }
-        for size in ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"] {
-            found.push((size.to_string(), "bits"));
-        }
         // A name that two modules export, as `boolean` of `Reader` and of
         // `Writer`, is told to come from the first of them.
         found.sort();
@@ -429,19 +426,23 @@ fn a_name_the_file_binds_defines_or_only_writes_as_a_field_is_not_refused() {
     }
 }
 
-/// `u32` and the other names of sizes are imported from `std.bits`, with the
-/// fix saying so, and `Int`, `Byte`, and `Nat` are in every file.
+/// `u8`..`u128`, `i8`..`i128`, `Int`, `Byte`, and `Nat` are in the prelude,
+/// while bitwise operations remain in `std.bits`.
 fn the_names_of_sizes_are_imported_and_int_byte_and_nat_are_not() {
-    for size in ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"] {
+    for size in [
+        "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128",
+    ] {
         let program = format!("fn f(x: {size}) -> {size} {{ x }}\n\nfn main() {{ }}\n");
         let said = missing(&program);
-        assert_eq!(said.len(), 1, "{size}: {said:?}");
-        assert!(mentions(&said[0], size, "bits"), "{size}: {:?}", said[0]);
-        let said = missing(&format!("use std.bits ({size})\n\n{program}"));
         assert!(said.is_empty(), "{size}: {said:?}");
     }
     let program = "fn f(a: Int, b: Byte, c: Nat) -> Int { a }\n\nfn main() { }\n";
     assert!(missing(program).is_empty());
+    let bit_call = "fn f(x: u32) -> u32 { bit_and(x, 255) }\n\nfn main() { }\n";
+    let said = missing(bit_call);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(mentions(&said[0], "bit_and", "bits"), "{:?}", said[0]);
+    assert!(missing(&format!("use std.bits (bit_and)\n\n{bit_call}")).is_empty());
 }
 
 /// `Slice` is in the prelude, as a piece of a list written `x[a..b]` means it,

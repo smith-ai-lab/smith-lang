@@ -56,7 +56,6 @@ fn output_of(source: &str) -> String {
 
 fn a_function_bound_by_a_trait_changes_a_value_through_it_as_the_issue_says() {
     let source = "use std.console (console, print)
-use std.bits (u8)
 
 struct Count {
   n: u8
@@ -86,8 +85,7 @@ fn main() <console, alloc> {
     assert_eq!(output_of(source), "2\n", "for {source}");
 }
 
-const CURSOR: &str = "use std.bits (u8)
-use std.console (console, print)
+const CURSOR: &str = "use std.console (console, print)
 
 struct Cursor {
   at: u8
@@ -501,7 +499,7 @@ fn unmarked_program(u: &Unmarked, line: &str) -> (String, String) {
     // What the call is given, which has no `Copy`.
     let made = if u.take { "b" } else { "mut b" };
     let made = format!("  {made} = Bag(items: [1])\n");
-    let types = "use std.bits (u8)\n\nstruct Bag {\n  items: List[u8]\n}\n";
+    let types = "\nstruct Bag {\n  items: List[u8]\n}\n";
     let (before, after) = match u.callee {
         Callee::Trait | Callee::Bound => {
             let declared = format!(

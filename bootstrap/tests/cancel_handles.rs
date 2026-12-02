@@ -43,8 +43,7 @@ pub const ONCE: &[Test] = &[
 /// handler was asked.
 fn program(functions: &str, tasks: &str) -> String {
     format!(
-        "use std.bits (u64)
-use std.console (console, print)
+        "use std.console (console, print)
 use std.instant (ms)
 use std.int (wrapping_add)
 use std.net (close, connection, handle, net, release, write, Connection)

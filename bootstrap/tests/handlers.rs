@@ -114,7 +114,7 @@ impl Program {
     /// The source: the effect, the handler, and a `main` that prints what each
     /// call gives, under the handler.
     fn source(&self) -> String {
-        let mut text = String::from("use std.bits (i32)\nuse std.console (console, print)\n\n");
+        let mut text = String::from("use std.console (console, print)\n\n");
         text += "effect fx {\n";
         for (k, op) in self.operations.iter().enumerate() {
             // The parameters with a default come last, and are given by name,
@@ -181,7 +181,7 @@ impl Program {
     /// The same program with nothing to handle: each call is replaced by what
     /// it gives.
     fn direct(&self) -> String {
-        let mut text = String::from("use std.bits (i32)\nuse std.console (console, print)\n\n");
+        let mut text = String::from("use std.console (console, print)\n\n");
         text += "fn main() <console, alloc> {\n";
         for line in String::from_utf8(self.prints()).unwrap().lines() {
             text += &format!("  print(\"{{{line}}}\")\n");

@@ -116,8 +116,7 @@ fn run_with(target: Target, source: &str, words: &[&str], limit: Option<u32>, du
 }
 
 /// The names the programs share: a task that sleeps and says so.
-const NAP: &str = "use std.bits (u64)
-use std.console (console, print)
+const NAP: &str = "use std.console (console, print)
 use std.instant (ms)
 use std.int (wrapping_sub)
 use std.task (join, spawn, task, tasks)
@@ -248,8 +247,7 @@ fn main() <console, alloc, time> {{
 
 /// A task that waits for the datagram socket with a deadline, and says which
 /// came first, once it has said that its socket is open.
-const BY: &str = "use std.bits (u64)
-use std.console (console, print)
+const BY: &str = "use std.console (console, print)
 use std.deserialize (ReadError)
 use std.fromtext (from_text)
 use std.net (NetError, bind, handle, net)
@@ -307,8 +305,7 @@ fn a_task_that_waits_for_a_socket_with_a_deadline_wakes_by_its_time_with_no_data
 /// A thousand tasks of a test's scheduler that each sleep as many milliseconds as
 /// their number says, and say so when they wake, and one that sleeps longer, and
 /// how long the program took by the clock that is not the test's.
-const VIRTUAL: &str = "use std.bits (u64)
-use std.console (console, print)
+const VIRTUAL: &str = "use std.console (console, print)
 use std.instant (ms, since_1970)
 use std.int (wrapping_sub)
 use std.task (join, spawn, task, test_scheduler)
@@ -344,8 +341,7 @@ fn main(args: List[str]) <console, alloc, time, diverge> {
 /// makes is cut to the most the system takes, and the long task is ended when
 /// the block ends, so the program ends at once and not after the long sleep.
 fn a_group_ends_within_a_second_with_a_task_that_sleeps_the_largest_number_left_unjoined() {
-    let source = "use std.bits (u64)
-use std.console (console, print)
+    let source = "use std.console (console, print)
 use std.instant (ms)
 use std.task (join, spawn, task, tasks)
 use std.time (sleep, time)
@@ -387,8 +383,7 @@ fn a_task_that_sleeps_the_largest_number_is_still_waiting_when_one_that_sleeps_a
     // program, which is built once, and each says what the one before it says.
     let seeds = 0..10;
     let mut source = String::from(
-        "use std.bits (u64)
-use std.console (console, print)
+        "use std.console (console, print)
 use std.instant (ms)
 use std.task (join, spawn, task, test_scheduler)
 use std.time (sleep, time)
@@ -455,8 +450,7 @@ fn under_the_scheduler_of_a_test_a_thousand_sleeps_wake_in_the_order_of_their_ti
 /// Two tasks that wait for a handle until a time, of which the test says one
 /// handle is ready: the handles are two numbers that differ only above the 24th
 /// bit, and which one is ready is given by the words the program is started with.
-const HANDLES: &str = "use std.bits (u64)
-use std.console (console, print)
+const HANDLES: &str = "use std.console (console, print)
 use std.deserialize (ReadError)
 use std.fromtext (from_text)
 use std.instant (ms)

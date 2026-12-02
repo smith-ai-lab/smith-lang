@@ -342,7 +342,7 @@ fn a_program_that_prints_asks_its_host_for_the_console_and_no_other_does() {
         ("is_empty", "fn main() {\n}\n", false),
         (
             "builds_text",
-            "use std.bits (u64)\nuse std.list (push)\n\nfn main() <alloc> {\n  mut xs: List[u64] = [1, 2, 3]\n  push(mut xs, 4)\n}\n",
+            "use std.list (push)\n\nfn main() <alloc> {\n  mut xs: List[u64] = [1, 2, 3]\n  push(mut xs, 4)\n}\n",
             false,
         ),
     ];
@@ -863,8 +863,7 @@ fn every_module_runs_the_programs_of_floats_written_in_smith_as_the_evaluator_do
 const FUNCTIONS_THAT_CALL_ONE_ANOTHER: &[(&str, &str)] = &[
     (
         // Two functions that call each other, one of them from inside a loop.
-        "use std.bits (u64)
-use std.console (console, print)
+        "use std.console (console, print)
 use std.int (wrapping_add)
 
 fn string(n: u64, fuel: u64) -> u64 <alloc>
@@ -894,8 +893,7 @@ fn main() <console, alloc> {
     (
         // Three functions in a circle, each with a loop that calls the next, a
         // `break`, and a pair for a result.
-        "use std.bits (u64)
-use std.console (console, print)
+        "use std.console (console, print)
 use std.int (wrapping_add)
 
 fn token(n: u64, fuel: u64) -> u64 <alloc>
@@ -947,8 +945,7 @@ fn main() <console, alloc> {
     ),
     (
         // A function that calls itself and then runs a loop.
-        "use std.bits (u64)
-use std.console (console, print)
+        "use std.console (console, print)
 use std.int (wrapping_add)
 
 fn walk(n: u64) -> u64 <alloc>
@@ -976,8 +973,7 @@ fn main() <console, alloc> {
     (
         // Two functions that call each other with no loop, where the return of
         // the call joins the branch that made none.
-        "use std.bits (u64)
-use std.console (console, print)
+        "use std.console (console, print)
 
 fn even(n: u64) -> bool <alloc>
   decreases n

@@ -70,18 +70,9 @@ fn words(n: u64, k: u64) -> List[str] <alloc> {
 ";
 
 /// The `use` lines of a program that has `DECLARATIONS`, and a `main` that makes
-/// values of these types: the sizes it names are imported, and no other.
-fn header(values: &[(&str, &str)]) -> String {
-    let mut bits = vec!["bit_and"];
-    for size in ["i32", "u16", "u32", "u64"] {
-        if size == "u32" || size == "u64" || values.iter().any(|(ty, _)| ty == &size) {
-            bits.push(size);
-        }
-    }
-    format!(
-        "use std.bits ({})\nuse std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\nuse std.list (push)\n\n",
-        bits.join(", ")
-    )
+/// values of these types.
+fn header(_values: &[(&str, &str)]) -> String {
+    "use std.bits (bit_and)\nuse std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\nuse std.list (push)\n\n".to_string()
 }
 
 const VALUES: &[(&str, &str)] = &[
@@ -207,7 +198,7 @@ fn a_type_has_no_hash_when_without_takes_it_or_a_part_lacks_it() {
 fn an_impl_of_hash_replaces_the_one_a_type_was_given() {
     generate::check(263, 8, |g| g.below(1000) as u64, |&n| {
         let source = format!(
-            "use std.bits (u64)\nuse std.console (console, print)\n\nstruct Cat {{\n  name: str\n}}\n\nstruct Home {{\n  cat: Cat\n}}\n\nimpl Hash[Cat] {{\n  fn hash(value: Cat) -> u64 {{ {n} }}\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{Hash.hash(Cat(name: \"tom\"))}}\")\n  print(\"{{Hash.hash(Home(cat: Cat(name: \"tim\")))}}\")\n}}\n"
+            "use std.console (console, print)\n\nstruct Cat {{\n  name: str\n}}\n\nstruct Home {{\n  cat: Cat\n}}\n\nimpl Hash[Cat] {{\n  fn hash(value: Cat) -> u64 {{ {n} }}\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{Hash.hash(Cat(name: \"tom\"))}}\")\n  print(\"{{Hash.hash(Home(cat: Cat(name: \"tim\")))}}\")\n}}\n"
         );
         let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} in\n{source}"));
         let out = String::from_utf8(scalar::run(&program).stdout).unwrap();

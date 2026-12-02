@@ -1,7 +1,6 @@
 // A chain of four tasks that each hold two connections, the first of which its parent gave it,
 // run by the scheduler of a test. The second task runs out of memory at its second step, while the third
 // waits for the fourth, which waits for a handle that is never ready.
-use std.bits (u64)
 use std.console (console, print)
 use std.instant (ms)
 use std.int (wrapping_add)

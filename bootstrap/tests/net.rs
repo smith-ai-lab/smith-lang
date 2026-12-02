@@ -771,8 +771,7 @@ fn a_target_that_has_no_network_and_no_clock_refuses_a_program_that_carries_them
 /// body given, and whose caller is the lines given.
 fn reading(read: &str, caller: &str) -> String {
     format!(
-        "use std.bits (u8)
-use std.console (console, print)
+        "use std.console (console, print)
 use std.list (copy)
 use std.net (Chunk, NetError, connect, connection, net, read, release)
 

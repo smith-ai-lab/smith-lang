@@ -84,7 +84,7 @@ fn program(g: &mut Gen) -> Program {
 
 impl Program {
     fn source(&self) -> String {
-        let mut text = String::from("use std.bits (i32)\nuse std.console (console, print)\n\n");
+        let mut text = String::from("use std.console (console, print)\n\n");
         text += "effect fx {\n  fn ask(a: i32) -> i32\n}\n\n";
         for (k, answer) in self.handlers.iter().enumerate() {
             let gives = match answer {
@@ -173,7 +173,7 @@ fn a_function_that_runs_under_two_handlers_is_built_once_for_each_and_once_under
 fn a_function_runs_under_a_handler_inside_another_that_answers_by_asking_the_one_outside() {
     generate::check(7403, 30, |g: &mut Gen| (number(g), number(g)), |(outer, asked)| {
         let source = format!(
-            "use std.bits (i32)\nuse std.console (console, print)\n\n\
+            "use std.console (console, print)\n\n\
              effect fx {{\n  fn ask(a: i32) -> i32\n}}\n\n\
              fn fixed[T](k: i32, body: fn() -> T <fx>) -> T {{\n  fx(ask: fn(a) {{ k }}, body: body)\n}}\n\n\
              fn through[T](body: fn() -> T <fx>) -> T <fx> {{\n  fx(ask: fn(a) {{ ask(a) }}, body: body)\n}}\n\n\
