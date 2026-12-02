@@ -1,7 +1,7 @@
 ---
 type: specification
 title: Text functions
-description: The functions of std.text that cut a text in two or take a prefix off it, which give back pieces that share its memory, and Text, a text that grows and becomes a str with nothing read again.
+description: The functions of std.text that cut a text in two, take a prefix off it, or split it into words, which give back pieces that share its memory, and Text, a text that grows and becomes a str with nothing read again.
 status: built
 ---
 
@@ -14,9 +14,11 @@ The module `std.text` holds the functions that give text back. A search or a com
 ```
 fn split_once(s: str, at: str) -> Option[(str, str)]
 fn strip_prefix(s: str, prefix: str) -> Option[str]
+fn next_word(s: str) -> Option[(str, str)]
+fn split_whitespace(s: str) -> List[str] <alloc>
 ```
 
-Each piece shares the memory of `s`, so nothing is copied and neither function carries `alloc`.
+Each piece shares the memory of `s`, so nothing is copied. Only `split_whitespace` carries `alloc`, for the list of pieces it returns.
 
 ## Taking a prefix off
 
@@ -43,6 +45,29 @@ fn setting(line: str) -> Option[(str, str)] { split_once(line, "=") }
 `setting("depth=3")` is `.some(("depth", "3"))`. `setting("a=b=c")` is `.some(("a", "b=c"))`, cut at the first `=` only, and `setting("depth")` is `.none`. Nothing is left out: `setting("=3")` is `.some(("", "3"))` and `setting("depth=")` is `.some(("depth", ""))`.
 
 An empty `at` is at the start of every text, as it is for [`find`](list-functions.md), so `split_once("depth", "")` is `.some(("", "depth"))`. So for every `s` and `at`, what `split_once` gives is `.none` or two pieces with `at` between them that make up `s`.
+
+## Words
+
+`next_word` and `split_whitespace` split a text on ASCII whitespace: space (`' '`), tab (`'\t'`), line feed (`'\n'`), and carriage return (byte 13).
+
+`next_word` skips leading ASCII whitespace and gives `.some((word, rest))`, where `word` is non-empty and holds no ASCII whitespace and `rest` is the text after it, or `.none` when `s` holds no non-whitespace byte. It carries no `alloc`.
+
+`split_whitespace` gives a `List[str]` of all words of `s` in order, each a piece that shares the memory of `s`.
+
+```
+use std.text (next_word, split_whitespace)
+
+fn first_word(line: str) -> Option[str] {
+  match next_word(line) {
+    .some((word, _)) { .some(word) }
+    .none { .none }
+  }
+}
+```
+
+`first_word("  57\t55\n76  ")` is `.some("57")`, and `first_word(" \t\n ")` is `.none`. `next_word("  57\t55\n76  ")` is `.some(("57", "\t55\n76  "))`. `split_whitespace("  57\t55\n76  ")` is `["57", "55", "76"]`, and `split_whitespace(" \t\n ")` is `[]`. Carriage return, byte 13, is skipped in the same way.
+
+For every text `s`, every word `split_whitespace(s)` gives is non-empty and holds no ASCII whitespace, and repeating `next_word` on each `rest` yields the same words in the same order.
 
 ## Building a text
 
@@ -111,3 +136,5 @@ fn wrong(b: Byte) -> Text <alloc> {
 | `append_ascii(mut t, b)` | `t` with the byte `b`, which is below 128, at its end |
 | `finish(take t)` | The `str` of what `t` holds, with nothing read again |
 | `split_once(s, at)` | `.some` of the text before the first `at` and the text after it, or `.none`; an empty `at` is at the start |
+| `next_word(s)` | `.some` of the next non-empty word and the text after it, skipping leading ASCII whitespace, or `.none` |
+| `split_whitespace(s)` | The `List[str]` of all ASCII-whitespace-separated words of `s` in order, with `alloc` |

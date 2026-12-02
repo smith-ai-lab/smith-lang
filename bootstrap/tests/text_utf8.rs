@@ -1,5 +1,5 @@
-//! `strip_prefix` and `split_once` of `std.text`, and `decode` and `encode` of
-//! `std.utf8`.
+//! `strip_prefix`, `split_once`, `next_word`, and `split_whitespace` of
+//! `std.text`, and `decode` and `encode` of `std.utf8`.
 
 use smith::scalar;
 use smith::{check, lower};
@@ -31,6 +31,18 @@ pub const ONCE: &[Test] = &[
     (
         "program_functions_named_like_text_and_utf8_are_called_as_written",
         program_functions_named_like_text_and_utf8_are_called_as_written,
+    ),
+    (
+        "examples_of_next_word_and_split_whitespace_in_text_md_compile_and_match",
+        examples_of_next_word_and_split_whitespace_in_text_md_compile_and_match,
+    ),
+    (
+        "next_word_and_split_whitespace_match_ascii_words_on_generated_and_edge_text",
+        next_word_and_split_whitespace_match_ascii_words_on_generated_and_edge_text,
+    ),
+    (
+        "next_word_carries_no_alloc_and_requests_no_memory",
+        next_word_carries_no_alloc_and_requests_no_memory,
     ),
 ];
 
@@ -425,3 +437,243 @@ fn main() <console, alloc> {
 "#;
     assert_eq!(prints(source), "1 4 5 7\n");
 }
+
+fn examples_of_next_word_and_split_whitespace_in_text_md_compile_and_match() {
+    let source = r#"use std.console (console, print)
+use std.text (append, append_ascii, finish, next_word, split_whitespace, text)
+
+fn first_word(line: str) -> Option[str] {
+  match next_word(line) {
+    .some((word, _)) { .some(word) }
+    .none { .none }
+  }
+}
+
+fn join_cr(parts: List[str]) -> str <alloc> {
+  mut t = text()
+  loop i in 0..parts.size {
+    if i > 0 { append_ascii(mut t, 13) }
+    append(mut t, parts[i])
+  }
+  finish(take t)
+}
+
+fn main() <console, alloc> {
+  print("{first_word("  57\t55\n76  ") == .some("57")}")
+  print("{first_word(" \t\n ") == .none}")
+  print("{next_word("  57\t55\n76  ") == .some(("57", "\t55\n76  "))}")
+  expected: List[str] = ["57", "55", "76"]
+  empty: List[str] = []
+  print("{split_whitespace("  57\t55\n76  ") == expected}")
+  ws_cr = join_cr([" \t", "\n "])
+  print("{split_whitespace(ws_cr) == empty}")
+  print("{next_word(ws_cr) == .none}")
+  with_cr = join_cr(["", "\n57", "55"])
+  expected_cr: List[str] = ["57", "55"]
+  print("{split_whitespace(with_cr) == expected_cr}")
+  print("{next_word(with_cr) == .some(("57", join_cr(["", "55"])))}")
+}
+"#;
+    assert_eq!(prints(source), "true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n");
+}
+
+const WORD_CHARS: &[char] = &[
+    'a',
+    '5',
+    ' ',
+    '\t',
+    '\n',
+    '\r',
+    'é',
+    '€',
+    '中',
+    '\u{00A0}',
+    '\u{1F600}',
+];
+
+fn word_batch(g: &mut Gen) -> Vec<String> {
+    (0..12)
+        .map(|_| {
+            (0..g.below(9))
+                .map(|_| *g.pick(WORD_CHARS))
+                .collect()
+        })
+        .collect()
+}
+
+fn smith_literal(s: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn smith_str_expr(s: &str) -> String {
+    if !s.contains('\r') {
+        return smith_literal(s);
+    }
+    let parts: Vec<String> = s.split('\r').map(smith_literal).collect();
+    format!("join_cr([{}])", parts.join(", "))
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn rust_next_word(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() && is_ascii_ws(bytes[start]) {
+        start += 1;
+    }
+    if start == bytes.len() {
+        return None;
+    }
+    let mut end = start;
+    while end < bytes.len() && !is_ascii_ws(bytes[end]) {
+        end += 1;
+    }
+    Some((&s[start..end], &s[end..]))
+}
+
+fn run_word_batch(cases: &[String]) {
+    let mut body = String::new();
+    let mut expected = String::new();
+    for (idx, s) in cases.iter().enumerate() {
+        let words: Vec<&str> = s
+            .split([' ', '\t', '\r', '\n'])
+            .filter(|w| !w.is_empty())
+            .collect();
+        for w in &words {
+            assert!(!w.is_empty());
+            assert!(!w.bytes().any(is_ascii_ws));
+        }
+        let s_expr = smith_str_expr(s);
+        let words_expr = format!(
+            "[{}]",
+            words
+                .iter()
+                .map(|w| smith_str_expr(w))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let first_check = match rust_next_word(s) {
+            None => format!("next_word(s{idx}) == .none"),
+            Some((word, rest)) => format!(
+                "next_word(s{idx}) == .some(({}, {}))",
+                smith_str_expr(word),
+                smith_str_expr(rest)
+            ),
+        };
+        body += &format!(
+            "  s{idx} = {s_expr}\n  want{idx}: List[str] = {words_expr}\n  got{idx} = split_whitespace(s{idx})\n  stream{idx} = collect_words(s{idx})\n  print(\"{{got{idx} == want{idx}}} {{stream{idx} == got{idx}}} {{{first_check}}}\")\n"
+        );
+        expected += "true true true\n";
+    }
+    let source = format!(
+        r#"use std.console (console, print)
+use std.list (push)
+use std.text (append, append_ascii, finish, next_word, split_whitespace, text)
+
+fn join_cr(parts: List[str]) -> str <alloc> {{
+  mut t = text()
+  loop i in 0..parts.size {{
+    if i > 0 {{ append_ascii(mut t, 13) }}
+    append(mut t, parts[i])
+  }}
+  finish(take t)
+}}
+
+fn collect_words(s: str) -> List[str] <alloc> {{
+  mut words: List[str] = []
+  mut cur = s
+  loop _ in 0..s.size + 1 {{
+    match next_word(cur) {{
+      .some((word, rest)) {{
+        push(mut words, word)
+        cur = rest
+      }}
+      .none {{ break }}
+    }}
+  }}
+  words
+}}
+
+fn main() <console, alloc> {{
+{body}}}
+"#
+    );
+    assert_eq!(prints(&source), expected, "for {source}");
+}
+
+fn next_word_and_split_whitespace_match_ascii_words_on_generated_and_edge_text() {
+    let edge_cases: Vec<String> = [
+        "",
+        " ",
+        " \t\r\n ",
+        "a",
+        "  57\t55\n76  ",
+        "\r\na\r\nb\r",
+        "é\u{00A0}€\t中\n\u{1F600}",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    run_word_batch(&edge_cases);
+    generate::check(3093, 4, word_batch, |cases| {
+        run_word_batch(cases);
+    });
+}
+
+fn next_word_carries_no_alloc_and_requests_no_memory() {
+    let pure = r#"use std.text (next_word)
+
+fn check_pure(s: str) -> bool {
+  a = next_word(s)
+  b = next_word(" \t\n ")
+  c = next_word("")
+  d = next_word("é€")
+  e = match next_word("  57\t55\n76  ") {
+    .some((w1, r1)) {
+      match next_word(r1) {
+        .some((w2, r2)) {
+          match next_word(r2) {
+            .some((w3, r3)) {
+              w1 == "57" and w2 == "55" and w3 == "76" and next_word(r3) == .none
+            }
+            .none { false }
+          }
+        }
+        .none { false }
+      }
+    }
+    .none { false }
+  }
+  a == .some(("57", "\t55")) and b == .none and c == .none and d == .some(("é€", "")) and e
+}
+
+fn main() {
+  ok = check_pure("  57\t55")
+  if not ok { }
+}
+"#;
+    assert_eq!(check(pure.as_bytes()).err().unwrap_or_default(), Vec::new());
+    let program = lower(pure.as_bytes()).unwrap();
+    let (outcome, taken) = scalar::run_taking(&scalar::passes(&program), usize::MAX);
+    assert_eq!(outcome.status, 0);
+    assert!(
+        taken.is_empty(),
+        "next_word allocated memory: {taken:?}"
+    );
+}
+
