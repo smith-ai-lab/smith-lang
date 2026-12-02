@@ -151,6 +151,9 @@ fn value_of(cx: &Cx, value: &mut Expr, kept: Kept, out: &mut Vec<Function>) {
                     Some((name, _)) => def.fields.iter().find(|f| &f.name == name),
                     None => def.fields.get(i),
                 };
+                if field.is_some_and(|f| f.ty.is_proof_fn()) {
+                    continue;
+                }
                 let kept = match field.and_then(|f| f.function.as_ref()) {
                     Some(ty) => Kept::Like(ty, &def.generics),
                     None => Kept::Anywhere,
@@ -427,6 +430,7 @@ fn env_struct(cx: &Cx, l: &Lambda, inferred: bool) -> Option<Struct> {
                 range: None,
                 statement: None,
                 sizes: Vec::new(),
+                param_names: Vec::new(),
             },
             function: None,
             default: None,

@@ -60,7 +60,7 @@ impl<'a> Typed<'a> {
                 let (result, params) = of.split_last()?;
                 core::Type::Fn(self.core_types(params)?, Box::new(self.core_type(result)?))
             }
-            Ty::Nothing => core::Type::Nothing,
+            Ty::Nothing | Ty::Proof => core::Type::Nothing,
             _ => return None,
         })
     }
@@ -1054,7 +1054,9 @@ impl<'a> Typed<'a> {
             .functions
             .iter()
             .enumerate()
-            .filter(|(_, f)| is_proof(f) && !of_prelude(f.pos))
+            .filter(|(i, f)| {
+                is_proof(f) && !of_prelude(f.pos) && !self.defs.is_compound_proof_fn(*i)
+            })
             .collect();
         if proofs.is_empty() {
             return Vec::new();

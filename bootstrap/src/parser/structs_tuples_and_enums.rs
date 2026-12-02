@@ -81,7 +81,7 @@ impl Parser<'_> {
             // for each function it holds, as the function a value of a
             // function type is must be known when the program is built.
             let mut function = None;
-            if ty.function {
+            if ty.function && !ty.is_proof_fn() {
                 function = Some(ty.clone());
                 let implicit = format!("{name}@function");
                 generics.push(Generic {
@@ -99,6 +99,7 @@ impl Parser<'_> {
                     range: None,
                     statement: None,
                     sizes: Vec::new(),
+                    param_names: Vec::new(),
                 };
             }
             let mut default = None;
@@ -138,7 +139,7 @@ impl Parser<'_> {
         let (name, pos) = self.defined("the alias's name")?;
         let generics = self.generics()?;
         self.expect_punct("=", "`=` and the type the alias names")?;
-        let ty = self.ty()?;
+        let ty = self.type_or_statement()?;
         match self.tok() {
             Tok::Newline | Tok::Eof => Ok(Struct {
                 name,
@@ -167,7 +168,7 @@ impl Parser<'_> {
             let mut ty = None;
             if self.tok() == &Tok::Punct(":") {
                 self.bump();
-                ty = Some(self.ty()?);
+                ty = Some(self.type_or_statement()?);
             }
             match self.tok() {
                 Tok::Newline | Tok::Punct("}") => {}
@@ -190,7 +191,7 @@ impl Parser<'_> {
     /// Parses a tuple type in parentheses, refusing a function type written
     /// without `fn` and one type in parentheses.
     pub(super) fn tuple_type(&mut self, pos: Pos) -> Result<Type, Error> {
-        let mut args = self.list(Self::ty)?;
+        let mut args = self.list(Self::type_or_statement)?;
         if self.tok() == &Tok::Punct("->") {
             let tuple = Type {
                 name: String::new(),
@@ -200,9 +201,10 @@ impl Parser<'_> {
                 range: None,
                 statement: None,
                 sizes: Vec::new(),
+                param_names: Vec::new(),
             };
             self.bump();
-            let result = self.ty()?;
+            let result = self.type_or_statement()?;
             let params = tuple.args.iter().map(Type::written).collect::<Vec<_>>();
             let fix = format!("fn({}) -> {}", params.join(", "), result.written());
             return Err(Error::new(
@@ -224,6 +226,7 @@ impl Parser<'_> {
             range: None,
             statement: None,
             sizes: Vec::new(),
+            param_names: Vec::new(),
         })
     }
 

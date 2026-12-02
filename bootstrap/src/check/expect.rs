@@ -329,6 +329,7 @@ impl Writer<'_> {
             range: None,
             statement: None,
             sizes: Vec::new(),
+            param_names: Vec::new(),
         };
         let body = vec![
             Stmt::Define {

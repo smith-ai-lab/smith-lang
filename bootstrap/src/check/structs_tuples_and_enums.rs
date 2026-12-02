@@ -386,6 +386,7 @@ impl<'a> Checker<'a> {
         if let Some((function, signature)) = &defs.constructions[s] {
             self.contracts(function, signature);
         }
+        self.check_struct_compound_proof_defs(s);
     }
 
     /// Checks an enum: its type parameters, each named by a case's type,
@@ -808,6 +809,26 @@ impl<'a> Checker<'a> {
         let before = self.errors.len();
         let mut unknown = false;
         for arg in &call.args {
+            let field = (arg.name.as_ref())
+                .and_then(|(name, _)| def.fields.iter().position(|f| &f.name == name));
+            let is_compound_proof = field.is_some_and(|i| {
+                def.fields[i].ty.statement.is_none() && defs.is_proof_ty(&defs.fields[s][i])
+            });
+            if is_compound_proof {
+                if let Some(i) = field {
+                    if given[i] {
+                        self.errors.push(Error::new(
+                            arg.name.as_ref().expect("named").1,
+                            format!("the `{}` field is given twice", def.fields[i].name),
+                        ));
+                    } else {
+                        given[i] = true;
+                    }
+                    self.types
+                        .insert(addr(&arg.value), defs.fields[s][i].clone());
+                }
+                continue;
+            }
             if let Expr::Lambda(l) = &arg.value
                 && defs.env_of(l).is_none()
             {
@@ -815,16 +836,12 @@ impl<'a> Checker<'a> {
                     l.pos,
                     "a lambda cannot be stored in a field, as it is only passed to a call",
                 ));
-                let field = (arg.name.as_ref())
-                    .and_then(|(name, _)| def.fields.iter().position(|f| &f.name == name));
                 if let Some(i) = field {
                     given[i] = true;
                 }
                 by_position |= arg.name.is_none() && !arg.after;
                 continue;
             }
-            let field = (arg.name.as_ref())
-                .and_then(|(name, _)| def.fields.iter().position(|f| &f.name == name));
             let wanted = match field {
                 Some(i) if def.fields[i].ty.statement.is_some() => Want::Proof,
                 Some(i) => match defs.fields[s][i].partial(&sol) {
@@ -866,6 +883,13 @@ impl<'a> Checker<'a> {
                     Some(i) => {
                         given[i] = true;
                         let pattern = &defs.fields[s][i];
+                        // `Never` (an enum with no case) is accepted wherever
+                        // any statement is owed.
+                        if matches!(wanted, Want::Proof)
+                            && matches!(&gives, Ty::Enum(e, _) if defs.file.enums[*e].cases.is_empty())
+                        {
+                            continue;
+                        }
                         self.settled = true;
                         defs.writing(&here, written, || {
                             self.fit(body, &arg.value, &gives, pattern, &mut sol, vars)
@@ -916,6 +940,15 @@ impl<'a> Checker<'a> {
         }
         if self.errors.len() == before && def.fields.iter().any(|f| f.ty.statement.is_some()) {
             self.owe_proof_fields(body, call, s);
+        }
+        if self.errors.len() == before
+            && def
+                .fields
+                .iter()
+                .enumerate()
+                .any(|(i, f)| f.ty.statement.is_none() && defs.is_proof_ty(&defs.fields[s][i]))
+        {
+            self.check_struct_proof_fields(body, call, s);
         }
         if self.errors.len() == before && self.function_for_parameter(&sol, call.pos) {
             return Ty::Unknown;

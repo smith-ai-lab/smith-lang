@@ -278,19 +278,54 @@ impl<'a> Checker<'a> {
     /// its blocks give the same type, which it gives.
     pub(super) fn match_expr(&mut self, body: &mut Body<'a>, m: &Match, want: &Want) -> Ty {
         let defs = self.defs;
-        if let Expr::Name { name, pos } = &m.of
-            && body.proofs.iter().any(|(n, _)| n == name)
-        {
-            self.errors.push(
-                Error::new(
-                    *pos,
-                    format!(
-                        "`{name}` is a proof, which is erased, so no `match` or `if` picks a value by it"
-                    ),
-                )
-                .with_fix("test the statement with `check`, which gives the proof where it holds"),
-            );
-            return Ty::Unknown;
+        if let Expr::Name { name, pos } = &m.of {
+            if let Some((_, prop)) = body.props.iter().rev().find(|(n, _)| n == name).cloned() {
+                if matches!(prop, statements::Prop::Enum { .. }) && matches!(m.form, Form::Match) {
+                    // A `match` on a proof enum may use each case's statement
+                    // in its arm, and gives no value that reaches the executable.
+                    if let Want::Ty(t) = want
+                        && !t.unknown()
+                        && !defs.is_proof_ty(t)
+                        && *t != Ty::Nothing
+                    {
+                        self.errors.push(Error::new(
+                            *pos,
+                            format!(
+                                "`{name}` is a proof, which is erased, so no `match` picks a value of {} by it",
+                                defs.describe(t, body.scope)
+                            ),
+                        ));
+                        return Ty::Unknown;
+                    }
+                    let res = self.check_proof_match(body, m, None);
+                    return match res {
+                        Some(p) => self.prop_ty(&p),
+                        None => Ty::Nothing,
+                    };
+                }
+                self.errors.push(
+                    Error::new(
+                        *pos,
+                        format!(
+                            "`{name}` is a proof, which is erased, so no `match` or `if` picks a value by it"
+                        ),
+                    )
+                    .with_fix("test the statement with `check`, which gives the proof where it holds"),
+                );
+                return Ty::Unknown;
+            }
+            if body.proofs.iter().any(|(n, _)| n == name) {
+                self.errors.push(
+                    Error::new(
+                        *pos,
+                        format!(
+                            "`{name}` is a proof, which is erased, so no `match` or `if` picks a value by it"
+                        ),
+                    )
+                    .with_fix("test the statement with `check`, which gives the proof where it holds"),
+                );
+                return Ty::Unknown;
+            }
         }
         match m.form {
             Form::Match | Form::Try => {}

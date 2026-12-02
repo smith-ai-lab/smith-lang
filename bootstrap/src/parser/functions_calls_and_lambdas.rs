@@ -320,9 +320,22 @@ impl Parser<'_> {
         }
     }
 
+    /// Reads a type or a statement (a comparison, or comparisons joined with
+    /// `and`, `or`, `not`), trying a statement first.
+    pub(super) fn type_or_statement(&mut self) -> Result<Type, Error> {
+        if let Some(statement) = self.param_statement_type() {
+            Ok(statement)
+        } else {
+            self.ty()
+        }
+    }
+
     /// Reads the type of a parameter when it is a statement, which ends at the
     /// `,` or `)` that ends the parameter, or at the `=` of its default.
     pub(super) fn param_statement_type(&mut self) -> Option<Type> {
+        if self.tok() == &Tok::Keyword("fn") {
+            return None;
+        }
         let mut depth = 0usize;
         let mut found = false;
         for (i, token) in self.tokens[self.at..].iter().enumerate() {
@@ -331,7 +344,7 @@ impl Parser<'_> {
                 Tok::Punct("(" | "[" | "{") => depth += 1,
                 Tok::Punct(")" | "]" | "}") if depth == 0 => break,
                 Tok::Punct(")" | "]" | "}") => depth -= 1,
-                Tok::Punct("," | "=") if depth == 0 => break,
+                Tok::Punct("," | "=") | Tok::Newline if depth == 0 => break,
                 Tok::Punct("==" | "!=" | "<" | "<=" | ">" | ">=")
                 | Tok::Keyword("and" | "or" | "not") => found = true,
                 Tok::Eof => break,
@@ -382,12 +395,16 @@ impl Parser<'_> {
             range: None,
             statement: Some(Box::new(statement)),
             sizes: Vec::new(),
+            param_names: Vec::new(),
         })
     }
 
     /// Where the effects are written after a result that is a statement, as in
     /// `-> a > 0 <console>`, which a proof does not carry.
     fn effects_after_statement(&self) -> Option<Pos> {
+        if self.tok() == &Tok::Keyword("fn") {
+            return None;
+        }
         let mut compared = false;
         for (i, token) in self.tokens[self.at..].iter().enumerate() {
             match &token.tok {
@@ -410,6 +427,9 @@ impl Parser<'_> {
     /// `{` or the line break that ends what follows, which only a statement
     /// has: no type is written with one.
     fn comparison_ahead(&self) -> bool {
+        if self.tok() == &Tok::Keyword("fn") {
+            return false;
+        }
         for (i, token) in self.tokens[self.at..].iter().enumerate() {
             match &token.tok {
                 Tok::Punct("<") if self.effects_at(self.at + i) => return false,
@@ -537,14 +557,34 @@ impl Parser<'_> {
         }
         let marked = self.list(|p| {
             let at = p.pos();
+            let param_name = match (p.tok(), p.next_tok()) {
+                (Tok::Ident(n), Tok::Punct(":")) => {
+                    let n = n.clone();
+                    p.bump();
+                    p.bump();
+                    Some(n)
+                }
+                (Tok::Punct("_"), Tok::Punct(":")) => {
+                    p.bump();
+                    p.bump();
+                    None
+                }
+                _ => None,
+            };
             let mutable = p.tok() == &Tok::Keyword("mut");
             if mutable {
                 p.bump();
             }
             let take = !mutable && p.taking();
-            Ok(((take, mutable, at), p.ty()?))
+            Ok(((take, mutable, at, param_name), p.type_or_statement()?))
         })?;
-        let (marks, mut args): (Vec<(bool, bool, Pos)>, Vec<Type>) = marked.into_iter().unzip();
+        type FnParamMark = (bool, bool, Pos, Option<String>);
+        let (marks, mut args): (Vec<FnParamMark>, Vec<Type>) = marked.into_iter().unzip();
+        let param_names: Vec<Option<String>> = if marks.iter().any(|m| m.3.is_some()) {
+            marks.iter().map(|m| m.3.clone()).collect()
+        } else {
+            Vec::new()
+        };
         let nothing = Type {
             name: String::new(),
             pos,
@@ -553,18 +593,19 @@ impl Parser<'_> {
             range: None,
             statement: None,
             sizes: Vec::new(),
+            param_names: Vec::new(),
         };
         let own = if self.tok() == &Tok::Punct("->") {
             self.bump();
-            Some(self.ty()?)
+            Some(self.type_or_statement()?)
         } else {
             None
         };
         let changed: Vec<Type> = (marks.iter().zip(&args))
-            .filter(|((_, mutable, _), _)| *mutable)
+            .filter(|((_, mutable, _, _), _)| *mutable)
             .map(|(_, t)| t.clone())
             .collect();
-        if let (false, Some((_, _, at))) = (kept, marks.iter().find(|m| m.1)) {
+        if let (false, Some((_, _, at, _))) = (kept, marks.iter().find(|m| m.1)) {
             self.unbuilt.push(Error::unsupported(
                 *at,
                 "`mut` in a function type that is not the type of a parameter",
@@ -593,8 +634,9 @@ impl Parser<'_> {
             range: None,
             statement: None,
             sizes: Vec::new(),
+            param_names,
         };
-        let takes = marks.iter().map(|(t, m, _)| *t || *m).collect();
+        let takes = marks.iter().map(|(t, m, _, _)| *t || *m).collect();
         let muts = marks.iter().map(|m| m.1).collect();
         Ok((function, (takes, muts), effects))
     }
@@ -724,7 +766,11 @@ impl Parser<'_> {
                     self.bump();
                 }
                 mutable.push(changes);
-                types.push(if typed { Some(self.ty()?) } else { None });
+                types.push(if typed {
+                    Some(self.type_or_statement()?)
+                } else {
+                    None
+                });
                 self.skip_newlines();
                 match self.tok() {
                     Tok::Punct(",") => {
@@ -738,7 +784,7 @@ impl Parser<'_> {
             self.bump();
             if self.tok() == &Tok::Punct("->") {
                 self.bump();
-                result = Some(self.ty()?);
+                result = Some(self.type_or_statement()?);
             }
         }
         self.expect_punct("{", "`{` to open the lambda's body")?;
