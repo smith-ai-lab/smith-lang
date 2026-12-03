@@ -201,6 +201,43 @@ pub fn split_once(s: str, at: str) -> Option[(str, str)] {
   }
 }
 
+pub fn trim_start(s: str) -> str {
+  mut start: Nat = 0
+  loop i in 0..s.size
+    invariant start == i
+    invariant boundary(s, start)
+  {
+    b = s[i]
+    if b == ' ' or b == '\t' or b == '\n' or b == 13 {
+      start = i + 1
+    } else {
+      return s[start..]
+    }
+  }
+  ""
+}
+
+pub fn trim_end(s: str) -> str {
+  mut end: Nat = s.size
+  loop i in 0..s.size
+    invariant end == s.size - i
+    invariant boundary(s, end)
+  {
+    idx = end - 1
+    b = s[idx]
+    if b == ' ' or b == '\t' or b == '\n' or b == 13 {
+      end = idx
+    } else {
+      return s[..end]
+    }
+  }
+  ""
+}
+
+pub fn trim(s: str) -> str {
+  trim_end(trim_start(s))
+}
+
 pub fn next_word(s: str) -> Option[(str, str)] {
   mut start: Nat = 0
   mut in_word = false
