@@ -75,6 +75,7 @@ A backslash writes a character that would otherwise mean something else. These e
 | `\\` | A backslash |
 | `\{` and `\}` | A brace |
 | `\n` | A line break |
+| `\r` | A carriage return |
 | `\t` | A tab |
 
 ```
@@ -87,7 +88,7 @@ fn show(x: i32, y: i32) <Console, Alloc> {
 
 `show(3, 4)` prints `point {3, 4}`. `print("a\tb\\c \"q\"\nnext")` prints `a`, a tab, `b\c "q"`, and on the next line `next`.
 
-- Any other character after a backslash is refused: "unknown escape: a backslash is followed by `q`, not one of " \ { } n t".
+- Any other character after a backslash is refused: "unknown escape: a backslash is followed by `q`, not one of " \ { } n r t".
 - A brace that is not escaped always opens or closes an expression. A `}` on its own, as in `"a } b"`, is refused: "a `}` in a string closes no expression", with the fix "write `\}` for a brace". A `{` that is never closed, as in `"{x"`, is refused as a string with no closing quote.
 - A string literal ends on the line it starts. A string that runs onto the next line is refused: "this string has no closing quote on the line it starts". A line break in the text is written `\n`.
 
@@ -97,7 +98,7 @@ fn show(x: i32, y: i32) <Console, Alloc> {
 | --- | --- |
 | `"{e}"` | The `Fmt` of `e`, written in place |
 | `"\{"` and `"\}"` | A brace |
-| `"\n"` and `"\t"` | A line break and a tab |
+| `"\n"`, `"\r"`, and `"\t"` | A line break, a carriage return, and a tab |
 | `"\""` and `"\\"` | A quote and a backslash |
 
 Next: [Repr](repr.md)

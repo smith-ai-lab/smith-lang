@@ -340,7 +340,7 @@ impl<'a> Lexer<'a> {
             Some('\\') => {
                 self.bump();
                 match self.peek() {
-                    Some(c @ ('\'' | '\\' | 'n' | 't')) => {
+                    Some(c @ ('\'' | '\\' | 'n' | 'r' | 't')) => {
                         self.bump();
                         text.push('\\');
                         text.push(c);
@@ -355,7 +355,7 @@ impl<'a> Lexer<'a> {
                             at,
                             format!(
                                 "unknown escape: a backslash is followed by {after}, \
-                                 not one of ' \\ n t"
+                                 not one of ' \\ n r t"
                             ),
                         ));
                         if matches!(other, Some(c) if c != '\n') {
@@ -440,6 +440,7 @@ impl<'a> Lexer<'a> {
                         Some('{') => b'{',
                         Some('}') => b'}',
                         Some('n') => b'\n',
+                        Some('r') => b'\r',
                         Some('t') => b'\t',
                         other => {
                             let after = match other {
@@ -450,7 +451,7 @@ impl<'a> Lexer<'a> {
                                 at,
                                 format!(
                                     "unknown escape: a backslash is followed by {after}, \
-                                     not one of \" \\ {{ }} n t"
+                                     not one of \" \\ {{ }} n r t"
                                 ),
                             ));
                             match other {

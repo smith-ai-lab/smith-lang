@@ -78,6 +78,10 @@ pub const MACHINE: &[Test] = &[
         "strings_nested_to_any_depth_are_lexed_as_the_rust_lexer_does",
         strings_nested_to_any_depth_are_lexed_as_the_rust_lexer_does,
     ),
+    (
+        "carriage_return_escapes_are_lexed_as_the_rust_lexer_does",
+        carriage_return_escapes_are_lexed_as_the_rust_lexer_does,
+    ),
 ];
 
 /// How many programs of each generator a test lexes, and from how many of
@@ -283,5 +287,22 @@ fn a_character_a_mistake_names_is_shown_as_the_rust_lexer_shows_it() {
         texts.push(format!("\"\\{c}\"\n").into_bytes());
         texts.push(format!("'\\{c}'\n").into_bytes());
     }
+    lexes_as_the_rust_lexer_does(&texts);
+}
+
+fn carriage_return_escapes_are_lexed_as_the_rust_lexer_does() {
+    let texts: Vec<Vec<u8>> = [
+        "'\\r'\n",
+        "\"\\r\"\n",
+        "\"a\\r\\nb\"\n",
+        "\"a\\r{x}\\r\\nb\"\n",
+        "'\\q'\n",
+        "\"\\q\"\n",
+        "'\\",
+        "\"\\",
+    ]
+    .into_iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect();
     lexes_as_the_rust_lexer_does(&texts);
 }

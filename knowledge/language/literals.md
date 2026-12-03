@@ -4,7 +4,7 @@ title: Literals
 description: How a number, a character, a text, true, false, or an array is written in code, which trait gives each its value, and how the type of a literal is decided.
 status: partial
 built:
-  - "string literals that become `str`, `bool` with `true` and `false`, whole number literals in decimal, hexadecimal, and binary, with a `-` before one, that become `i8` to `i64` and `u8` to `u64`, as its use decides or `i64` when nothing does, including a literal given for a type parameter, which the place of the call's result decides when it names the parameter, a literal operand taking the type of the other, and a character between single quotes, with the escapes `\'`, `\\`, `\n`, and `\t`, as a whole number, an error as a `u8` when it is not ASCII"
+  - "string literals that become `str`, `bool` with `true` and `false`, whole number literals in decimal, hexadecimal, and binary, with a `-` before one, that become `i8` to `i64` and `u8` to `u64`, as its use decides or `i64` when nothing does, including a literal given for a type parameter, which the place of the call's result decides when it names the parameter, a literal operand taking the type of the other, and a character between single quotes, with the escapes `\'`, `\\`, `\n`, `\r`, and `\t`, as a whole number, an error as a `u8` when it is not ASCII"
   - "a whole number that ends a block of an `if` or a `match` that gives a value, which takes the type of the other blocks, or of the place the value is used when every block ends in one"
   - "an array written in brackets where an array of a size written as a number is expected, which is refused when it has another number of elements"
   - "an array written in brackets where nothing says its type, as long as it is written, of the smallest range that holds its whole numbers, taken where a `List` of a wider whole number is needed, and refused when no one type holds its elements or it has none"
@@ -193,7 +193,7 @@ fn scaled(w: Weights) -> Weights {
 
 ## A character
 
-A whole number may be written as a character between single quotes, and it is the character's code: `'a'` is `97`, the range `97..98`. It is a whole number like any other, and `b - '0'` is arithmetic. The escapes are `\'`, `\\`, `\n`, and `\t`.
+A whole number may be written as a character between single quotes, and it is the character's code: `'a'` is `97`, the range `97..98`. It is a whole number like any other, and `b - '0'` is arithmetic. The escapes are `\'`, `\\`, `\n`, `\r`, and `\t`.
 
 ```
 use std.console (Console, print)
@@ -202,11 +202,11 @@ fn is_digit(b: Byte) -> bool { b >= '0' and b <= '9' }
 
 fn main() <Console, Alloc> {
   print("{is_digit('7')} {is_digit('x')}")
-  print("{'a'} {'\''} {'\\'} {'\n'} {'\t'}")
+  print("{'a'} {'\''} {'\\'} {'\n'} {'\r'} {'\t'}")
 }
 ```
 
-This prints `true false` and then `97 39 92 10 9`. A character holds one character, so `'ab'` is refused: "a character has no closing `'`, and holds one character only".
+This prints `true false` and then `97 39 92 10 13 9`. A character holds one character, so `'ab'` is refused: "a character has no closing `'`, and holds one character only".
 
 A character outside ASCII takes more than one byte in a `str`, so as a `Byte` it is refused, and in a wider range it is its code point.
 
