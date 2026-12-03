@@ -221,12 +221,13 @@ fn lift_lambda(cx: &Cx, l: &Lambda, kept: Kept) -> Option<Function> {
         .params
         .iter()
         .zip(types)
-        .map(|((name, pos), ty)| Param {
+        .enumerate()
+        .map(|(i, ((name, pos), ty))| Param {
             name: name.clone(),
             pos: *pos,
             ty,
             default: None,
-            take: false,
+            take: l.takes.get(i).copied().unwrap_or(false),
             mutable: false,
             takes: Vec::new(),
             muts: Vec::new(),
@@ -240,7 +241,7 @@ fn lift_lambda(cx: &Cx, l: &Lambda, kept: Kept) -> Option<Function> {
         .map(|p| Param {
             // A lambda owns what it takes, so a parameter of a type of its own
             // is given away to the lambda.
-            take: own.contains(p.ty.name.as_str()) && p.ty.args.is_empty(),
+            take: p.take || (own.contains(p.ty.name.as_str()) && p.ty.args.is_empty()),
             ..p
         })
         .collect();

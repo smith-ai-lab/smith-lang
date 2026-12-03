@@ -11,6 +11,7 @@ built:
   - "a lambda that leaves out the type of a parameter or of its result where it is stored in a field or returned, which it takes from the function type of the field or of the result, and a choice between lambdas given to a name, refused as a choice between functions is"
   - "a lambda that reads names of its function, holds the values they have as fields of the value that holds it, bound to a name, stored in a field, returned, and passed to a parameter of a function type, as the paragraph below says"
   - "a lambda bound to a name that leaves out the type of a parameter or of its result, whose parameters are the smallest range that holds each argument of the calls of it in the same body, as [Inference](inference.md#a-lambdas-parameters) says, and refused with where to write them where no call gives them"
+  - "a lambda written in braces with its parameters before `->`, as `{ x -> x + 1 }`, `{ a, b -> a + b }`, `{ _ -> 0 }`, `{ x: i32 -> x + 1 }`, `{ c: mut Count -> c.n = 0 }`, and `{ xs: take List[Byte] -> xs.size }`, building to the same code as `fn(...) { ... }`"
 ---
 
 # Lambdas
@@ -46,37 +47,37 @@ A function that gives nothing has no arrow, as `fn(f32)`, and one that takes not
 
 ## Writing a lambda
 
-A lambda is the word `fn`, the names of its parameters in parentheses, and a block. It is written after the call's `)`, on the same line, and it is the argument for the last parameter before the `;`, which is the last parameter of a function that has none.
+A lambda is written in braces with its parameters before `->`, as `{ v -> v * 0.5 }`, or with `fn` and its parameters in parentheses before the block, as `fn(v) { v * 0.5 }`. Both mean the same and build to the same code. It is written after the call's `)`, on the same line, and it is the argument for the last parameter before the `;`, which is the last parameter of a function that has none.
 
 ```
 fn quarter(x: f32) -> f32 {
-  twice(x) fn(v) { v * 0.5 }
+  twice(x) { v -> v * 0.5 }
 }
 ```
 
-Here `fn(v) { v * 0.5 }` is the `f` of `twice`, so `quarter(8.0)` is `2.0`.
+Here `{ v -> v * 0.5 }` is the `f` of `twice`, so `quarter(8.0)` is `2.0`.
 
-- The types of a lambda's parameters and of its result are those of the function type it is passed as, so `v` is an `f32`. A lambda may write them as a function does, `fn(v: f32) -> f32 { v * 0.5 }`, each one or none. A type that is written and is not the one the function type needs is refused at the type.
-- A lambda uses the type parameters of the function it is written in, and may write its own, as [Where a lambda may go](#where-a-lambda-may-go) shows. A lambda bound to a name and called in the same body has its parameters inferred from those calls, as [Inference](inference.md#a-lambdas-parameters) says. When nothing decides the type of its parameters, it writes them.
-- A lambda has as many parameters as that function type. `twice(x) fn(a, b) { a }` is refused: "this lambda takes 2 parameters, where a `fn(f32) -> f32` is needed, which takes 1".
+- The types of a lambda's parameters and of its result are those of the function type it is passed as, so `v` is an `f32`. A lambda may write parameter types, `{ v: f32 -> v * 0.5 }`, `mut` or `take` before a type, `{ c: mut Count -> c.n = 0 }` and `{ xs: take List[Byte] -> xs.size }`, or `_` for a parameter it does not use, `{ _ -> 0.0 }`. With `fn`, it may also write its result type, `fn(v: f32) -> f32 { v * 0.5 }`. A type that is written and is not the one the function type needs is refused at the type.
+- A lambda uses the type parameters of the function it is written in, and may write its own after `fn`, as [Where a lambda may go](#where-a-lambda-may-go) shows. A lambda bound to a name and called in the same body has its parameters inferred from those calls, as [Inference](inference.md#a-lambdas-parameters) says. When nothing decides the type of its parameters, it writes them.
+- A lambda has as many parameters as that function type. `twice(x) { a, b -> a }` is refused: "this lambda takes 2 parameters, where a `fn(f32) -> f32` is needed, which takes 1".
 - The value of a lambda is the last expression of its block, as for a function. Its block may have several lines.
 
 ```
 fn nudge(x: f32) -> f32 {
-  twice(x) fn(v) {
+  twice(x) { v ->
     half = v * 0.5
     half + 1.0
   }
 }
 ```
 
-A lambda with several parameters names each.
+A lambda with several parameters names each before `->`.
 
 ```
 fn combine(a: f32, b: f32, f: fn(f32, f32) -> f32) -> f32 { f(a, b) }
 
 fn total(a: f32, b: f32) -> f32 {
-  combine(a, b) fn(x, y) { x + y }
+  combine(a, b) { x, y -> x + y }
 }
 ```
 
@@ -255,12 +256,14 @@ Two keywords of later pages stop at a lambda. [`try`](try.md) inside a lambda re
 
 | Written | Is |
 | --- | --- |
-| `f(a) fn(x) { e }` | A lambda that takes `x`, as the last argument of `f` |
-| `f(a) fn(x, y) { e }` | A lambda that takes `x` and `y` |
+| `f(a) { x -> e }` and `f(a) fn(x) { e }` | A lambda that takes `x`, as the last argument of `f` |
+| `f(a) { x, y -> e }` and `f(a) fn(x, y) { e }` | A lambda that takes `x` and `y` |
+| `f(a) { _ -> e }` | A lambda that ignores its parameter |
+| `f(a) { x: T -> e }` | A lambda that writes the type of `x` (also `mut T` or `take T`) |
 | `f(a) fn(x: T) -> R { e }` | A lambda that writes the type of `x` and of its result |
 | `fn(T) -> R` | The type of a function that takes a `T` and gives an `R` |
 | `f(a) { e }` | A lambda that takes nothing |
-| `f { e }` and `f fn(x) { e }` | A lambda as the only argument |
+| `f { e }`, `f { x -> e }`, and `f fn(x) { e }` | A lambda as the only argument |
 | `f(a, g: { e }) { e2 }` | Two lambdas: `g` by name, after the `;` of `f`, and the last before it after the call |
 
 Next: [Function values](function-values.md)

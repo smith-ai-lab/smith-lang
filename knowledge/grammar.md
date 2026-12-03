@@ -8,7 +8,8 @@ built:
   - "`group_def`: `effects IDENT = effects`, with `pub` in a module, and a group in any list of `effects`"
   - "`params`: the parameters of a function before a `;` are given by position or by name and those after it by name only, and a call, a statement, and a function type hold no `;`"
   - "`value_def`: a value at the top level states its type, `IDENT \":\" type \"=\" expr`, and one that does not is refused at its name; not with `pub`"
-  - "`|>`: left-associative pipe operator at lowest binary precedence, continuing across line breaks before or after `|>`, with a call on its right"
+  - "`|>`: left-associative pipe operator at lowest binary precedence, continuing across line breaks before or after `|>`, with a call on its right (including a call with a trailing lambda)"
+  - "`lambda`: brace lambdas `{ lambda_arg { \",\" lambda_arg } \"->\" { stmt } }` alongside `fn(...) [-> type] { ... }` and zero-arg `{ ... }`, with `_` and `take` or `mut` parameter annotations"
 ---
 
 # Smith grammar
@@ -19,7 +20,7 @@ This grammar is the single source of truth for syntax. It is a first draft, and 
 
 - Source text is UTF-8. Spaces and tabs separate tokens, and a line break is a line feed. A carriage return is an error anywhere in a file, inside a string or a comment too. Any other character that belongs to no token, string, or comment is an error.
 - A newline ends a statement, except inside `( )` or `[ ]`, after an operator or comma, or before `|>`, `requires`, `ensures`, `decreases`, `invariant`, and the `{` that opens a function's body, or that opens an `impl`'s after a `requires`, or a `loop`'s after an `invariant`. A block inside `( )` or `[ ]` separates its own statements by newlines as usual.
-- Commas appear only inside `( )` and `[ ]`, in a list of effects in `< >`, and between the indices of a `for`. A semicolon appears only in a list of parameters, where it stands once, after the parameters that may be given by position.
+- Commas appear only inside `( )` and `[ ]`, in a list of effects in `< >`, between the indices of a `for`, and between the parameters before `->` of a brace lambda. A semicolon appears only in a list of parameters, where it stands once, after the parameters that may be given by position.
 - An identifier, `IDENT`, is a letter or `_` followed by letters, digits, and `_`, and is not a keyword, and is not `_` alone, which is a token of its own: the pattern that throws a value away. The letters are `a` to `z` and `A` to `Z`.
 - The keywords are `and`, `as`, `break`, `decreases`, `derive`, `effect`, `effects`, `else`, `ensures`, `enum`, `fn`, `for`, `foreign`, `if`, `impl`, `in`, `invariant`, `loop`, `match`, `mut`, `not`, `or`, `out`, `pub`, `requires`, `return`, `struct`, `take`, `trait`, `try`, `use`, `with`, and `without`. The word `type` is a keyword only where an item starts and a name follows it, so it is an identifier anywhere else, as in a parameter named `type`.
 - A comment starts with `//`, stands on its own line, and attaches to the definition, parameter, field, case, `requires`, or statement that follows it.
@@ -121,8 +122,9 @@ if         = "if" expr block [ "else" ( block | if ) ] ;
 match      = "match" expr "{" { pattern block } "}" ;
 for        = "for" IDENT { "," IDENT } block ;
 loop       = "loop" [ ( IDENT | tuple_pat ) "in" [ "take" ] expr { "invariant" expr } | "decreases" expr { "," expr } ] block ;
-lambda     = [ "fn" [ generics ] "(" lambda_arg { "," lambda_arg } ")" [ "->" type ] ] block ;
-lambda_arg = ( IDENT | tuple_pat ) [ ":" [ "mut" ] type ] ;   (* `mut` before the type of a parameter the lambda changes for its caller *)
+lambda     = "fn" [ generics ] "(" lambda_arg { "," lambda_arg } ")" [ "->" type ] block
+           | "{" [ lambda_arg { "," lambda_arg } "->" ] { stmt } "}" ;
+lambda_arg = ( IDENT | "_" | tuple_pat ) [ ":" [ "take" | "mut" ] type ] ;   (* `mut` before the type of a parameter the lambda changes for its caller, `take` before one it owns *)
 
 type       = statement
            | [ IDENT "." ] IDENT [ "[" type_arg { "," type_arg } "]" ]
@@ -141,7 +143,7 @@ type_arg   = type | expr ;
 
 - **A string that is a pattern holds no expression.** A literal is a pattern only in a `match`.
 - **No name lookup.** Parsing never needs to know what a name refers to, so definitions parse independently and in parallel. `x = e` with a bare name is one form to the parser, and the checker decides whether it defines `x` or assigns to a `mut`.
-- **One token of lookahead,** with one exception: a statement that starts like a tuple is read as an expression and converted to a pattern when `=` follows. This is still linear time.
+- **One token of lookahead,** with two linear-time exceptions: a statement that starts like a tuple is read as an expression and converted to a pattern when `=` follows; and after `{` of a lambda, the parser scans ahead for a parameter list followed by `->` (distinguishing `{ x -> ... }` and `{ x: fn(i32) -> i32 -> ... }` from zero-argument blocks `{ x }` and `{ x: fn(i32) -> i32 = f }`).
 - **A `<` after a parameter list or a result opens effects,** since no comparison can stand there, and a comma inside the effects never ends a parameter or a type argument. A function type, as `fn() <Console>`, so ends at its `>`, and a parameter, a `,` or `]`, or a `{` can follow it, with one token of lookahead.
 - **A `;` ends the parameters that may be given by position.** It stands once in a list of parameters, between two parameters or before the first, and before it a parameter is given by position or by name, and after it by name only, as [Functions](language/functions.md#parameters-by-position-and-by-name) says. It stands in no other place, so a call, a statement, and a function type never hold one.
 - **A statement in a type position is a comparison,** such as `value < n`, where `CMP` is one of the comparison operators. It is the type of its proofs.
