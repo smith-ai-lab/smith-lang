@@ -449,7 +449,13 @@ impl<'a> Checker<'a> {
             .then(|| defs.function(call.name_pos, &call.callee))
             .flatten()
             .filter(|_| !body.names.iter().any(|(n, _)| *n == call.callee));
-        let callee = written_name(&call.callee);
+        let callee = if !call.callee.is_empty() {
+            written_name(&call.callee).to_string()
+        } else if let Some(through) = &call.through {
+            written_expr(through)
+        } else {
+            String::new()
+        };
         let mut unmarked = None;
         let mut places: Vec<Place> = Vec::new();
         for (arg, param) in call.args.iter().zip(&params) {
