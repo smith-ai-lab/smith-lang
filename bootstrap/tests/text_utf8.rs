@@ -1,7 +1,7 @@
 //! `strip_prefix`, `split_once`, `next_word`, and `split_whitespace` of
 //! `std.text`, including `decode` and `encode`.
 
-use smith::scalar;
+use smith::scalar::{self, Constant, Function, Op, Outcome};
 use smith::{check, lower};
 
 use crate::Test;
@@ -51,6 +51,14 @@ pub const ONCE: &[Test] = &[
     (
         "words_carries_no_alloc_requests_no_memory_and_supports_break_and_return",
         words_carries_no_alloc_requests_no_memory_and_supports_break_and_return,
+    ),
+    (
+        "words_loop_inlines_single_site_helper_above_leaf_bound",
+        words_loop_inlines_single_site_helper_above_leaf_bound,
+    ),
+    (
+        "words_loop_matches_split_whitespace_and_stops_on_break_and_return",
+        words_loop_matches_split_whitespace_and_stops_on_break_and_return,
     ),
 ];
 
@@ -816,5 +824,238 @@ fn main() <Console> {
         "loop over words(s) allocated memory: {taken:?}"
     );
 }
+
+const WORDS_HELPER_MARK: u64 = 7_654_321;
+
+fn holds_words_mark(f: &Function) -> bool {
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .any(|i| i.op == Op::Constant(Constant::Int(WORDS_HELPER_MARK)))
+}
+
+fn words_loop_inlines_single_site_helper_above_leaf_bound() {
+    let mut helper_body = format!("  mut acc: u64 = wrapping_add(w.size, {WORDS_HELPER_MARK})\n");
+    for step in 1..=25u64 {
+        helper_body.push_str(&format!(
+            "  acc = wrapping_add(wrapping_mul(acc, 3), {step})\n"
+        ));
+    }
+    helper_body.push_str("  acc\n");
+
+    let source = format!(
+        r#"use std.console (Console, print)
+use std.int (wrapping_add, wrapping_mul)
+use std.text
+
+fn score(w: str) -> u64 {{
+{helper_body}}}
+
+fn main() <Console, Alloc> {{
+  mut total: u64 = 0
+  loop w in text.words("  alpha\tbeta\ngamma") {{
+    total = wrapping_add(total, score(w))
+  }}
+  print("{{total}}")
+}}
+"#
+    );
+
+    let lowered = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for {source}"));
+    let before = scalar::tail(lowered.clone());
+    let helper_before = before
+        .functions
+        .iter()
+        .enumerate()
+        .find(|&(idx, f)| idx != before.main && holds_words_mark(f))
+        .expect("helper `score` should exist out-of-line before inlining");
+    assert!(
+        scalar::size(helper_before.1) > scalar::LEAF_BOUND,
+        "helper size {} must exceed LEAF_BOUND ({})",
+        scalar::size(helper_before.1),
+        scalar::LEAF_BOUND
+    );
+
+    let after = scalar::inline(before);
+    scalar::check(&after).expect("inlined scalar program is well-formed");
+    assert!(
+        !after
+            .functions
+            .iter()
+            .enumerate()
+            .any(|(idx, f)| idx != after.main && holds_words_mark(f)),
+        "expected no out-of-line copy of `score` after scalar::inline(scalar::tail(program))"
+    );
+    assert!(
+        holds_words_mark(&after.functions[after.main]),
+        "expected `score` to be inlined into `main`"
+    );
+
+    let expected = scalar::run(&lowered);
+    assert_eq!(expected.status, 0);
+    assert_eq!(scalar::run(&after), expected);
+
+    let final_program = scalar::passes(&lowered);
+    assert!(
+        !final_program
+            .functions
+            .iter()
+            .enumerate()
+            .any(|(idx, f)| idx != final_program.main && holds_words_mark(f)),
+        "expected no out-of-line copy of `score` after scalar::passes"
+    );
+    assert_eq!(scalar::run(&final_program), expected);
+}
+
+fn ascii_word_string(g: &mut Gen) -> String {
+    const CHARS: &[char] = &[' ', '\t', '\n', '\r', 'a', 'b', 'c', '0', '1', '-'];
+    let len = g.below(18);
+    let mut s = String::with_capacity(len);
+    for _ in 0..len {
+        s.push(*g.pick(CHARS));
+    }
+    s
+}
+
+fn ascii_word_batch(g: &mut Gen) -> Vec<String> {
+    let count = 1 + g.below(8);
+    (0..count).map(|_| ascii_word_string(g)).collect()
+}
+
+fn run_words_break_return_batch(cases: &[String]) {
+    let mut body = String::new();
+    let mut expected_out = String::new();
+
+    for (idx, s) in cases.iter().enumerate() {
+        let words: Vec<&str> = s
+            .split([' ', '\t', '\n', '\r'])
+            .filter(|w| !w.is_empty())
+            .collect();
+        let s_expr = smith_str_expr(s);
+
+        let mut targets: Vec<&str> = Vec::new();
+        if let Some(&last) = words.last() {
+            targets.push(last);
+        }
+        if let Some(&first) = words.first()
+            && !targets.contains(&first)
+        {
+            targets.push(first);
+        }
+        targets.push("!");
+
+        body += &format!(
+            "  s{idx} = {s_expr}\n  ok{idx} = collect_words(s{idx}) == text.split_whitespace(s{idx})\n"
+        );
+        for (t_idx, target) in targets.iter().enumerate() {
+            let t_expr = smith_str_expr(target);
+            let pos = words.iter().position(|w| w == target);
+            let prefix_words: Vec<&str> = match pos {
+                Some(p) => words[..p].to_vec(),
+                None => words.clone(),
+            };
+            let prefix_expr = format!(
+                "[{}]",
+                prefix_words
+                    .iter()
+                    .map(|w| smith_str_expr(w))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let ret_expr = match pos {
+                Some(p) => format!(".some({p})"),
+                None => ".none".to_string(),
+            };
+            body += &format!(
+                "  b{idx}_{t_idx} = take_until(s{idx}, {t_expr}) == {prefix_expr}\n  r{idx}_{t_idx} = find_word_index(s{idx}, {t_expr}) == {ret_expr}\n"
+            );
+            body += &format!(
+                "  print(\"{{ok{idx}}} {{b{idx}_{t_idx}}} {{r{idx}_{t_idx}}}\")\n"
+            );
+            expected_out += "true true true\n";
+        }
+    }
+
+    let source = format!(
+        r#"use std.console (Console, print)
+use std.int (saturating_add)
+use std.list (push)
+use std.text
+
+fn join_cr(parts: List[str]) -> str <Alloc> {{
+  mut t = text.new()
+  loop i in 0..parts.size {{
+    if i > 0 {{ text.append_ascii(mut t, 13) }}
+    text.append(mut t, parts[i])
+  }}
+  text.finish(take t)
+}}
+
+fn collect_words(s: str) -> List[str] <Alloc> {{
+  mut result: List[str] = []
+  loop w in text.words(s) {{
+    push(mut result, w)
+  }}
+  result
+}}
+
+fn take_until(s: str, target: str) -> List[str] <Alloc> {{
+  mut result: List[str] = []
+  loop w in text.words(s) {{
+    if w == target {{ break }}
+    push(mut result, w)
+  }}
+  result
+}}
+
+fn find_word_index(s: str, target: str) -> Option[Nat] {{
+  mut idx: Nat = 0
+  loop w in text.words(s) {{
+    if w == target {{ return .some(idx) }}
+    idx = saturating_add(idx, 1)
+  }}
+  .none
+}}
+
+fn main() <Console, Alloc> {{
+{body}}}
+"#
+    );
+
+    let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for {source}"));
+    let outcome = scalar::run(&scalar::passes(&program));
+    assert_eq!(
+        outcome,
+        Outcome {
+            stdout: expected_out.into_bytes(),
+            status: 0,
+        },
+        "for {source}"
+    );
+}
+
+fn words_loop_matches_split_whitespace_and_stops_on_break_and_return() {
+    let edge_cases: Vec<String> = [
+        "",
+        " ",
+        " \t\n\r ",
+        "a",
+        "  a  ",
+        "a b",
+        "a b c",
+        "\t\r\nfoo\r\nbar baz",
+        "first\tsecond\nthird\rfourth",
+        "dup x dup",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    run_words_break_return_batch(&edge_cases);
+
+    generate::check(141701, 5, ascii_word_batch, |cases| {
+        run_words_break_return_batch(cases);
+    });
+}
+
 
 
