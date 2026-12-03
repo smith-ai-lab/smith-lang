@@ -260,23 +260,14 @@ pub fn words(s: str) -> Words {
 
 impl Iterate[Words, str] {
   fn each(c: Words, body: fn(str) -> Flow) -> Flow {
-    s = c.text
-    mut start: Nat = 0
-    mut in_word = false
-    loop i in 0..(s.size + 1)
-      invariant start <= i
-      invariant boundary(s, start)
-    {
-      if i == s.size or s[i] == ' ' or s[i] == '\t' or s[i] == '\n' or s[i] == 13 {
-        if in_word {
-          try body(s[start..i])
-          in_word = false
+    mut rest = c.text
+    loop _ in 0..c.text.size {
+      match next_word(rest) {
+        .none { break }
+        .some((word, after)) {
+          try body(word)
+          rest = after
         }
-        if i < s.size {
-          start = i + 1
-        }
-      } else {
-        in_word = true
       }
     }
     .go
