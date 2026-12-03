@@ -2485,8 +2485,8 @@ fn written_with(s: &dyn Fn(&str) -> Option<String>, e: &Expr) -> String {
                 })
                 .collect();
             let mut text = match &call.qualifier {
-                Some((q, _)) => format!("{q}.{}({})", call.callee, args.join(", ")),
-                None => format!("{}({})", call.callee, args.join(", ")),
+                Some((q, _)) => format!("{q}.{}({})", written_name(&call.callee), args.join(", ")),
+                None => format!("{}({})", written_name(&call.callee), args.join(", ")),
             };
             for a in call.args.iter().filter(|a| a.after) {
                 text.push_str(&format!(" {}", written_with(s, &a.value)));

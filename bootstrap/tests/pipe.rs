@@ -525,4 +525,58 @@ fn main() <alloc> {
             "expected pipe-take error for:\n{source}\ngot: {errors:?}"
         );
     }
+
+    // Regression: module-qualified call (`t |> text.finish()`) must not leak `@module`
+    // in either the diagnostic message or its `fix:`.
+    let qualified = "\
+use std.text
+fn main() <alloc> {
+  t = text.text()
+  _ = t |> text.finish()
+}
+";
+    let errors = check(qualified.as_bytes()).expect_err("should be refused");
+    let err = errors
+        .iter()
+        .find(|e| e.message.contains("|>") && e.message.contains("take"))
+        .unwrap_or_else(|| panic!("expected pipe-take error, got: {errors:?}"));
+    assert!(
+        !err.message.contains('@'),
+        "diagnostic leaked mangled name: {err:?}"
+    );
+    let fix = err.fix.as_deref().unwrap_or("");
+    assert!(
+        !fix.contains('@') && fix.contains("text.finish(take t)"),
+        "unexpected fix for module-qualified pipe: {err:?}"
+    );
+
+    // Regression: call-through-expression (`b |> get_fn()()`) must render the callee
+    // expression cleanly in both the diagnostic message and its `fix:`.
+    let through = "\
+struct Boxed { v: List[i32] }
+fn consume(b: take Boxed) -> Nat {
+  b.v.size
+}
+fn get_fn() -> fn(take Boxed) -> Nat {
+  consume
+}
+fn main() <alloc> {
+  b = Boxed(v: [1])
+  _ = b |> get_fn()()
+}
+";
+    let errors = check(through.as_bytes()).expect_err("should be refused");
+    let err = errors
+        .iter()
+        .find(|e| e.message.contains("|>") && e.message.contains("take"))
+        .unwrap_or_else(|| panic!("expected pipe-take error, got: {errors:?}"));
+    assert!(
+        !err.message.contains("``") && err.message.contains("get_fn()"),
+        "empty or broken callee in diagnostic: {err:?}"
+    );
+    let fix = err.fix.as_deref().unwrap_or("");
+    assert!(
+        fix.contains("get_fn()(take b)"),
+        "unexpected fix for call-through-expression pipe: {err:?}"
+    );
 }

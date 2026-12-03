@@ -2470,16 +2470,29 @@ impl<'a> Checker<'a> {
                 None => text,
             });
         }
-        let qualifier = call
-            .qualifier
-            .as_ref()
-            .map_or(String::new(), |(q, _)| format!("{q}."));
+        let head = if let Some(through) = &call.through {
+            written_expr(through)
+        } else if call.qualifier.is_none() && call.callee.contains('@') {
+            self.defs
+                .file
+                .qualified
+                .iter()
+                .find(|q| q.name.1 == call.name_pos)
+                .map(|q| format!("{}.{}", q.written.0, q.name.0))
+                .unwrap_or_else(|| written_name(&call.callee).to_string())
+        } else {
+            let qualifier = call
+                .qualifier
+                .as_ref()
+                .map_or(String::new(), |(q, _)| format!("{q}."));
+            format!("{qualifier}{}", written_name(&call.callee))
+        };
         let parentheses = if args.is_empty() && !after.is_empty() {
             String::new()
         } else {
             format!("({})", args.join(", "))
         };
-        format!("{qualifier}{}{parentheses}{after}", call.callee)
+        format!("{head}{parentheses}{after}")
     }
 
     /// The call with each argument by position that is for a parameter after
