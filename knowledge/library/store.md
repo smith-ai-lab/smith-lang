@@ -1,30 +1,30 @@
 ---
 type: specification
 title: Stored values
-description: The store effect, which keeps bytes under keys past the end of the program, what it promises, together, which keeps the writes of a block together, save and load, which keep any value that has Serialize, and where the bytes are kept.
+description: The Store effect, which keeps bytes under keys past the end of the program, what it promises, together, which keeps the writes of a block together, save and load, which keep any value that has Serialize, and where the bytes are kept.
 status: planned
 ---
 
 # Stored values
 
-The module `std.store` declares the `store` [effect](../language/effect-declarations.md), by which a program keeps values that are still there when it runs again. A program says what it keeps and under which key. Where the bytes are kept is the deployment's to say, as where requests come from is for [`http`](http.md).
+The module `std.store` declares the `Store` [effect](../language/effect-declarations.md), by which a program keeps values that are still there when it runs again. A program says what it keeps and under which key. Where the bytes are kept is the deployment's to say, as where requests come from is for [`Http`](http.md).
 
 Most programs keep a value of a type of their own, with `save` and `load`.
 
 ```
 use std.deserialize (ReadError)
-use std.store (store, load, save, StoreError)
+use std.store (Store, StoreError, load, save)
 
 struct User {
   name: str
   visits: Nat
 }
 
-fn remember(id: str, user: User) -> Result[(), StoreError] <store, Alloc> {
+fn remember(id: str, user: User) -> Result[(), StoreError] <Store, Alloc> {
   save(id, user)
 }
 
-fn recall(id: str) -> Result[Option[User], StoreError] <store, Alloc> {
+fn recall(id: str) -> Result[Option[User], StoreError] <Store, Alloc> {
   load(id)
 }
 ```
@@ -32,8 +32,8 @@ fn recall(id: str) -> Result[Option[User], StoreError] <store, Alloc> {
 After `remember("user/7", User(name: "Ada", visits: 3))`, `recall("user/7")` is `.ok(.some(User(name: "Ada", visits: 3)))`, in this run of the program and in the next. `recall("user/8")` is `.ok(.none)`, as nothing was kept under that key.
 
 ```
-fn save[T: Serialize](key: str, value: T) -> Result[(), StoreError] <store, Alloc>
-fn load[T: Deserialize](key: str) -> Result[Option[T], StoreError] <store, Alloc>
+fn save[T: Serialize](key: str, value: T) -> Result[(), StoreError] <Store, Alloc>
+fn load[T: Deserialize](key: str) -> Result[Option[T], StoreError] <Store, Alloc>
 ```
 
 Both are written in Smith with the operations below. `save` keeps the bytes of [`to_json`](json.md) of the value, and `load` reads them with `from_json` as the type the place of its result needs. So what is kept is in one format that the program chose, whatever answers the effect, and a value kept under one deployment is read under another.
@@ -43,7 +43,7 @@ Both are written in Smith with the operations below. `save` keeps the bytes of [
 The effect moves bytes, and knows no type.
 
 ```
-effect store {
+effect Store {
   fn get(key: str) -> Result[Option[Slice[Byte]], StoreError]
   fn put(key: str, value: Slice[Byte]) -> Result[(), StoreError]
   fn delete(key: str) -> Result[(), StoreError]
@@ -80,11 +80,11 @@ An operation takes bytes and no value with `Serialize`, because an operation is 
 `begin()` gives a `Group`, which has neither `Copy` nor `Discard`, and `keep` and `drop_writes` each take it with `take`. So a `Group` is a value [used exactly once](../language/resources.md): it is ended by `keep` or by `drop_writes`, on every path, and not twice. Its field is private to `std.store`, so no other module makes one or changes one.
 
 ```
-fn opened() <store> {
+fn opened() <Store> {
   g = begin()
 }
 
-fn ended_twice() -> Result[(), StoreError] <store> {
+fn ended_twice() -> Result[(), StoreError] <Store> {
   g = begin()
   try keep(g)
   keep(g)
@@ -93,13 +93,13 @@ fn ended_twice() -> Result[(), StoreError] <store> {
 
 Both are refused where they are written: the first drops `g`, which no `keep` or `drop_writes` took, and the second uses `g` again after `keep` took it. A `keep` with no group has nothing to take, and is refused as any name that is not there is.
 
-A handler of `store` makes a `Group` from a number of its own choosing with `group`, and `handle` gives the number back from the one it is lent, so it knows which group a call is about. `release` takes a `Group` and ends it with nothing written, and gives back its number, as [a handler of `net`](net.md#making-a-value-in-a-handler) does for a connection. A handler's `keep` and `drop_writes` each end the `Group` they take, with `release` or by passing it on.
+A handler of `Store` makes a `Group` from a number of its own choosing with `group`, and `handle` gives the number back from the one it is lent, so it knows which group a call is about. `release` takes a `Group` and ends it with nothing written, and gives back its number, as [a handler of `Net`](net.md#making-a-value-in-a-handler) does for a connection. A handler's `keep` and `drop_writes` each end the `Group` they take, with `release` or by passing it on.
 
 ```
-use std.store (group, release, store)
+use std.store (Store, group, release)
 
-fn nothing[T](body: fn() -> T <store>) -> T {
-  store(
+fn nothing[T](body: fn() -> T <Store>) -> T {
+  Store(
     begin: fn() { group(1) },
     keep: fn(g) {
       _ = release(g)
@@ -117,7 +117,7 @@ fn nothing[T](body: fn() -> T <store>) -> T {
 
 ## What it promises
 
-Whatever answers `store` keeps two promises, and one that cannot is not allowed to answer it.
+Whatever answers `Store` keeps two promises, and one that cannot is not allowed to answer it.
 
 - **A read sees every write before it.** `get` after a `put` of the same key gives those bytes, in this run and in every later one, from wherever the program runs.
 - **The writes of one group are kept together, or none is.** What a program writes inside [`together`](#writes-that-are-kept-together) is all there when the block ends well, and when it ends with an error, or the machine stops before it ends, none of it is.
@@ -128,9 +128,9 @@ Whatever answers `store` keeps two promises, and one that cannot is not allowed 
 
 ```
 use std.int (clamp)
-use std.store (StoreError, load, save, store, together)
+use std.store (Store, StoreError, load, save, together)
 
-fn move_points(from: str, to: str, n: Nat) -> Result[(), StoreError] <store, Alloc> {
+fn move_points(from: str, to: str, n: Nat) -> Result[(), StoreError] <Store, Alloc> {
   with together()
   a: Option[Nat] = try load(from)
   b: Option[Nat] = try load(to)
@@ -153,7 +153,7 @@ fn move_points(from: str, to: str, n: Nat) -> Result[(), StoreError] <store, All
 Either both accounts change or neither does. When the block gives `.ok`, both writes are kept. When it gives `.err`, at the first `try` or at its end, nothing it wrote is kept. No reader, in this program or another, ever sees one write without the other.
 
 ```
-fn together[T](body: fn() -> Result[T, StoreError] <store>) -> Result[T, StoreError] <store>
+fn together[T](body: fn() -> Result[T, StoreError] <Store>) -> Result[T, StoreError] <Store>
 ```
 
 - `together` is written with the group: it calls `begin`, runs the block, and ends the group it was given with `keep` when the block gives `.ok`, and with `drop_writes` when it gives `.err`, so it ends it once on each path.
@@ -165,11 +165,11 @@ fn together[T](body: fn() -> Result[T, StoreError] <store>) -> Result[T, StoreEr
 
 ## Where the bytes are kept
 
-What answers `store` is the deployment and not the program.
+What answers `Store` is the deployment and not the program.
 
 - A test answers it with a handler that keeps a [`Map`](map.md) in memory, so a program that keeps values is tested with no disk. Its `begin` makes a `Group` with `group`, and its `keep` and `drop_writes` end the one they take.
-- A native executable answers it with a handler written in Smith over [`fs`](fs.md).
-- In a WebAssembly module its operations are imports, and the host supplies a store that keeps both promises. A store whose reads may be behind its writes keeps neither, so it does not answer `store`.
+- A native executable answers it with a handler written in Smith over [`Fs`](fs.md).
+- In a WebAssembly module its operations are imports, and the host supplies a store that keeps both promises. A store whose reads may be behind its writes keeps neither, so it does not answer `Store`.
 
 ## The forms
 

@@ -144,17 +144,17 @@ fn main() <Http, store, Alloc> {
 A guard decides, before a route runs, whether the request may reach it. It is written with [`with`](../language/with.md), and the routes after it in its block are the ones it guards.
 
 ```
-use std.http (Caller, bearer, caller, get, identity, routes)
+use std.http (Caller, Identity, bearer, caller, get, routes)
 
-fn check(token: str) -> Option[Caller] <store>
+fn check(token: str) -> Option[Caller] <Store>
 
 fn health() -> str { "ok" }
 
-fn my_notes() -> List[Note] <identity, store> {
+fn my_notes() -> List[Note] <Identity, Store> {
   notes_of(caller().subject)
 }
 
-fn main() <Http, store, Alloc> {
+fn main() <Http, Store, Alloc> {
   with routes()
   get("/health", health)
   with bearer(check)
@@ -165,7 +165,7 @@ fn main() <Http, store, Alloc> {
 `/health` is answered for anyone. A request to `/notes` reaches `my_notes` only when it carries `Authorization: Bearer` with a token for which `check` gives `.some`. Any other request to it is answered 401, and `my_notes` does not run.
 
 ```
-effect identity {
+effect Identity {
   fn caller() -> Caller
 }
 
@@ -174,23 +174,23 @@ struct Caller {
   scopes: List[str]
 }
 
-fn bearer[T](check: fn(token: str) -> Option[Caller], body: fn() -> T <identity>) -> T
+fn bearer[T](check: fn(token: str) -> Option[Caller], body: fn() -> T <Identity>) -> T
 ```
 
-- **Who is calling is an effect.** `bearer` answers `identity` for the routes it guards, with the `Caller` that `check` gave. A function that needs to know who is calling carries `identity` and calls `caller()`.
-- **A route that is not guarded cannot ask.** `get("/notes", my_notes)` written before the `with bearer(check)` line is refused when the program is built, because `my_notes` carries `identity` and nothing there answers it. So a route that needs a caller cannot be left open by mistake.
-- **A guard is a function,** and a program writes its own in the same way: one that answers `identity` from a cookie, or one that asks for a scope and answers 403 without it.
+- **Who is calling is an effect.** `bearer` answers `Identity` for the routes it guards, with the `Caller` that `check` gave. A function that needs to know who is calling carries `Identity` and calls `caller()`.
+- **A route that is not guarded cannot ask.** `get("/notes", my_notes)` written before the `with bearer(check)` line is refused when the program is built, because `my_notes` carries `Identity` and nothing there answers it. So a route that needs a caller cannot be left open by mistake.
+- **A guard is a function,** and a program writes its own in the same way: one that answers `Identity` from a cookie, or one that asks for a scope and answers 403 without it.
 
 ## Where the requests come from
 
-`routes` asks for each request and gives each response through the effect `Http`, and does not know where they come from. What answers `http` is the deployment and not the program. A native executable, for every system Smith builds for, listens on a socket. In a [WebAssembly module](../compiler.md#the-host-of-a-webassembly-module) the operations of `Http` are imports, which a host that is called for each request supplies. A test answers `http` with a handler of its own that gives the requests it wants, so a server is tested with no network. The source is the same for all of them, and what a deployment needs told, as the port a socket listens on, is said in `project.smith` and not in the program, as [Deployments](../language/deployments.md) says.
+`routes` asks for each request and gives each response through the effect `Http`, and does not know where they come from. What answers `Http` is the deployment and not the program. A native executable, for every system Smith builds for, listens on a socket. In a [WebAssembly module](../compiler.md#the-host-of-a-webassembly-module) the operations of `Http` are imports, which a host that is called for each request supplies. A test answers `Http` with a handler of its own that gives the requests it wants, so a server is tested with no network. The source is the same for all of them, and what a deployment needs told, as the port a socket listens on, is said in `project.smith` and not in the program, as [Deployments](../language/deployments.md) says.
 
 ```
 fn listen[T](body: fn() -> T <Http>; port: 1..65536) -> T <Net, Alloc, Diverge>
   requires Discard[T]
 ```
 
-`listen` is the handler of a native executable. It answers `http` for the block it is given by listening on the port, through `net`, and is installed with `with listen(port: 8080)`. The port is a `1..65536`, so `listen(port: 70000)` is refused where it is written, and a port that is known only when the program runs is made one by `narrow` of [`std.int`](int.md), or is a flag of a deployment whose type is `1..65536`. A server serves until its listener is closed. A real server's `accept` says so only when [`smith --watch`](../language/project-tasks.md#watching-a-task) stops the run, so `listen` carries `Diverge`, and so does the deployment that installs it, and `listen` gives the `T` that its block gives only where `accept` gives `.closed`, which a test handler of `Net` does after the connections it chose to give: `listen` then stops accepting, waits for the connections it already took to be served, and returns. In a run that `smith --watch` stops, every read of a connection gives `.closed` from then on, so a kept connection that waits for its next request is closed at once, and the run ends when the requests it has read are answered.
+`listen` is the handler of a native executable. It answers `Http` for the block it is given by listening on the port, through `Net`, and is installed with `with listen(port: 8080)`. The port is a `1..65536`, so `listen(port: 70000)` is refused where it is written, and a port that is known only when the program runs is made one by `narrow` of [`std.int`](int.md), or is a flag of a deployment whose type is `1..65536`. A server serves until its listener is closed. A real server's `accept` says so only when [`smith --watch`](../language/project-tasks.md#watching-a-task) stops the run, so `listen` carries `Diverge`, and so does the deployment that installs it, and `listen` gives the `T` that its block gives only where `accept` gives `.closed`, which a test handler of `Net` does after the connections it chose to give: `listen` then stops accepting, waits for the connections it already took to be served, and returns. In a run that `smith --watch` stops, every read of a connection gives `.closed` from then on, so a kept connection that waits for its next request is closed at once, and the run ends when the requests it has read are answered.
 
 - **One connection at a time.** `listen` listens on the port at every address of the machine, takes a connection, serves the requests it sends one after another, and takes the next connection when it ends. For each request it runs the block once, with `request` giving that request and `send` taking its response, so `routes` answers it.
 - **A closed listener ends the serving.** When `accept` gives `.closed`, `listen` takes no more connections, runs each connection it took, in a task of its own on Linux, to its end, and returns what the block gives when nothing asks it. Another error of `accept` is passed over, as before. A test gives `listen` a handler of `Net` that makes the connections, reads each a request, and keeps what `write` was given, and reads it after `listen` has returned, with no socket opened.
