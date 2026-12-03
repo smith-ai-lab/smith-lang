@@ -1,5 +1,5 @@
-//! `strip_prefix`, `split_once`, `next_word`, and `split_whitespace` of
-//! `std.text`, including `decode` and `encode`.
+//! `strip_prefix`, `split_once`, `trim`, `trim_start`, `trim_end`, `next_word`,
+//! and `split_whitespace` of `std.text`, including `decode` and `encode`.
 
 use smith::scalar::{self, Constant, Function, Op, Outcome};
 use smith::{check, lower};
@@ -59,6 +59,14 @@ pub const ONCE: &[Test] = &[
     (
         "words_loop_matches_split_whitespace_and_stops_on_break_and_return",
         words_loop_matches_split_whitespace_and_stops_on_break_and_return,
+    ),
+    (
+        "trim_functions_carry_no_alloc_request_no_memory_and_match_text_md_examples",
+        trim_functions_carry_no_alloc_request_no_memory_and_match_text_md_examples,
+    ),
+    (
+        "trim_functions_match_ascii_trim_on_generated_and_edge_text",
+        trim_functions_match_ascii_trim_on_generated_and_edge_text,
     ),
 ];
 
@@ -1054,6 +1062,124 @@ fn words_loop_matches_split_whitespace_and_stops_on_break_and_return() {
 
     generate::check(141701, 5, ascii_word_batch, |cases| {
         run_words_break_return_batch(cases);
+    });
+}
+
+fn rust_trim_start(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() && is_ascii_ws(bytes[start]) {
+        start += 1;
+    }
+    assert!(s.is_char_boundary(start));
+    &s[start..]
+}
+
+fn rust_trim_end(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && is_ascii_ws(bytes[end - 1]) {
+        end -= 1;
+    }
+    assert!(s.is_char_boundary(end));
+    &s[..end]
+}
+
+fn rust_trim(s: &str) -> &str {
+    rust_trim_end(rust_trim_start(s))
+}
+
+fn trim_functions_carry_no_alloc_request_no_memory_and_match_text_md_examples() {
+    let nbsp = "\u{00A0}";
+    let pure = format!(
+        r#"use std.console (Console, print)
+use std.text
+
+fn clean(line: str) -> str {{ text.trim(line) }}
+
+fn main() <Console> {{
+  ok = clean("  \t\nhello world\n ") == "hello world" and
+    text.trim_start("  hi  ") == "hi  " and
+    text.trim_end("  hi  ") == "  hi" and
+    text.trim("  café  ") == "café" and
+    text.trim("") == "" and
+    text.trim_start("") == "" and
+    text.trim_end("") == "" and
+    text.trim(" \t\n ") == "" and
+    text.trim_start(" \t\n ") == "" and
+    text.trim_end(" \t\n ") == "" and
+    text.trim("hello") == "hello" and
+    text.trim_start("hello") == "hello" and
+    text.trim_end("hello") == "hello" and
+    text.trim(" {nbsp}café{nbsp} ") == "{nbsp}café{nbsp}"
+  if ok {{ print("ok") }} else {{ print("fail") }}
+}}
+"#
+    );
+    assert_eq!(check(pure.as_bytes()).err().unwrap_or_default(), Vec::new());
+    let program = lower(pure.as_bytes()).unwrap();
+    let (outcome, taken) = scalar::run_taking(&scalar::passes(&program), usize::MAX);
+    assert_eq!(outcome.status, 0);
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout), "ok\n");
+    assert!(
+        taken.is_empty(),
+        "trim/trim_start/trim_end allocated memory: {taken:?}"
+    );
+}
+
+fn run_trim_batch(cases: &[String]) {
+    let mut body = String::new();
+    let mut expected = String::new();
+    for (idx, s) in cases.iter().enumerate() {
+        let s_expr = smith_str_expr(s);
+        let want_start = smith_str_expr(rust_trim_start(s));
+        let want_end = smith_str_expr(rust_trim_end(s));
+        let want_both = smith_str_expr(rust_trim(s));
+        body += &format!(
+            "  s{idx} = {s_expr}\n  t{idx} = trim(s{idx})\n  ts{idx} = trim_start(s{idx})\n  te{idx} = trim_end(s{idx})\n  print(\"{{t{idx} == {want_both}}} {{ts{idx} == {want_start}}} {{te{idx} == {want_end}}} {{t{idx} == trim_start(te{idx})}}\")\n"
+        );
+        expected += "true true true true\n";
+    }
+    let source = format!(
+        r#"use std.console (Console, print)
+use std.text (append, append_ascii, finish, new, trim, trim_end, trim_start)
+
+fn join_cr(parts: List[str]) -> str <Alloc> {{
+  mut t = new()
+  loop i in 0..parts.size {{
+    if i > 0 {{ append_ascii(mut t, 13) }}
+    append(mut t, parts[i])
+  }}
+  finish(take t)
+}}
+
+fn main() <Console, Alloc> {{
+{body}}}
+"#
+    );
+    assert_eq!(prints(&source), expected, "for {source}");
+}
+
+fn trim_functions_match_ascii_trim_on_generated_and_edge_text() {
+    let edge_cases: Vec<String> = [
+        "",
+        " ",
+        " \t\r\n ",
+        "a",
+        "hello",
+        "  \t\nhello world\n ",
+        "  hi  ",
+        "\r\n\t a \t\r\n",
+        "  café  ",
+        "\t\r\n  é€中\u{1F600}  \r\n\t",
+        " \u{00A0}é\u{00A0} ",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    run_trim_batch(&edge_cases);
+    generate::check(3095, 4, word_batch, |cases| {
+        run_trim_batch(cases);
     });
 }
 

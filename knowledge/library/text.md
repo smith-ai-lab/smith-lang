@@ -1,7 +1,7 @@
 ---
 type: specification
 title: Text functions
-description: The std.text module: building a Text, splitting and walking words, UTF-8 conversion and character encoding/decoding, number bases, ASCII predicates, and reading values from text with FromText, ReadText, and parse.
+description: The std.text module: building a Text, trimming, splitting and walking words, UTF-8 conversion and character encoding/decoding, number bases, ASCII predicates, and reading values from text with FromText, ReadText, and parse.
 status: built
 ---
 
@@ -9,11 +9,14 @@ status: built
 
 The `size` of a [`str`](../language/text.md) is below 2 to the 48, as that of a [`List`](list.md) is, so a `loop` over one has fewer than 2 to the 48 passes, and a sum of its bytes is below 2 to the 56.
 
-The module `std.text` holds the functions and types for working with text: building a `Text`, cutting a text into pieces or words, UTF-8 conversion and character encoding/decoding, formatting whole numbers in base 16 or base 2, ASCII byte predicates, and reading values from text. A search or a comparison of text is a [list function](list-functions.md), since a [`str`](../language/text.md) is used as its bytes.
+The module `std.text` holds the functions and types for working with text: building a `Text`, trimming and cutting a text into pieces or words, UTF-8 conversion and character encoding/decoding, formatting whole numbers in base 16 or base 2, ASCII byte predicates, and reading values from text. A search or a comparison of text is a [list function](list-functions.md), since a [`str`](../language/text.md) is used as its bytes.
 
 ```
 fn split_once(s: str, at: str) -> Option[(str, str)]
 fn strip_prefix(s: str, prefix: str) -> Option[str]
+fn trim(s: str) -> str
+fn trim_start(s: str) -> str
+fn trim_end(s: str) -> str
 fn next_word(s: str) -> Option[(str, str)]
 fn words(s: str) -> Words
 fn split_whitespace(s: str) -> List[str] <Alloc>
@@ -46,6 +49,18 @@ fn setting(line: str) -> Option[(str, str)] { split_once(line, "=") }
 `setting("depth=3")` is `.some(("depth", "3"))`. `setting("a=b=c")` is `.some(("a", "b=c"))`, cut at the first `=` only, and `setting("depth")` is `.none`. Nothing is left out: `setting("=3")` is `.some(("", "3"))` and `setting("depth=")` is `.some(("depth", ""))`.
 
 An empty `at` is at the start of every text, as it is for [`find`](list-functions.md), so `split_once("depth", "")` is `.some(("", "depth"))`. So for every `s` and `at`, what `split_once` gives is `.none` or two pieces with `at` between them that make up `s`.
+
+## Trimming whitespace
+
+`trim`, `trim_start`, and `trim_end` drop leading and trailing ASCII whitespace — space (`' '`), tab (`'\t'`), line feed (`'\n'`), and carriage return (byte 13) — and give a piece sharing the memory of `s`, with no `Alloc`.
+
+```
+use std.text (trim, trim_end, trim_start)
+
+fn clean(line: str) -> str { trim(line) }
+```
+
+`clean("  \t\nhello world\n ")` is `"hello world"`, `trim_start("  hi  ")` is `"hi  "`, and `trim_end("  hi  ")` is `"  hi"`. When `s` is empty or holds only ASCII whitespace, all three give `""`. Non-ASCII whitespace is left untouched, and multi-byte UTF-8 characters are never split: `trim("  café  ")` is `"café"`.
 
 ## Words
 
@@ -246,6 +261,9 @@ fn id_of(part: str) -> Option[u64] {
 | `finish(take t)` | The `str` of what `t` holds, with nothing read again |
 | `strip_prefix(s, prefix)` | `.some` of the text after `prefix`, or `.none` when `s` does not begin with it |
 | `split_once(s, at)` | `.some` of the text before the first `at` and the text after it, or `.none`; an empty `at` is at the start |
+| `trim(s)` | `s` without leading or trailing ASCII whitespace, with no `Alloc` |
+| `trim_start(s)` | `s` without leading ASCII whitespace, with no `Alloc` |
+| `trim_end(s)` | `s` without trailing ASCII whitespace, with no `Alloc` |
 | `next_word(s)` | `.some` of the next non-empty word and the text after it, skipping leading ASCII whitespace, or `.none` |
 | `words(s)` | A `Words` over `s` implementing `Iterate` for `str`, walking each ASCII-whitespace-separated word with no `Alloc` |
 | `split_whitespace(s)` | The `List[str]` of all ASCII-whitespace-separated words of `s` in order, with `Alloc` |
