@@ -4,8 +4,8 @@ title: MCP
 description: std.mcp, with which a program is a Model Context Protocol server whose tools, resources, and prompts are plain functions, each described by its own comment and its parameters.
 status: partial
 built:
-  - "`Incoming`, `Reply`, the effect `messages`, `Server` with `name`, `version`, `instructions`, `ttl`, and `origins`, and `reply_to(server, incoming)`, which answers one message of the protocol with one `Reply`, an enum of an answer, nothing, or a refusal with its 4xx status: `server/discover`, the checks of the version, of `_meta`, of the headers, and of the origin, and the failures with the statuses the protocol gives them, and -32601 with 404 for every other method; an origin the server does not list is refused with 403 and a failure with no id"
-  - "`mcp(name, version, instructions, ttl, origins)`, written with `with`, which answers the one message `messages` gives with what the lines after it say, `tool(f)` of a function that has `Function`, with `Deserialize` and `Describe` of its `Args`, which lists it with its name, its comment, and the schema of `Args` that `std.jsonschema` gives, and calls it for a `tools/call` of its name with the arguments read from the message, giving a value or a `Result` whose `.err` is a result marked as an error, `-32602` for arguments that do not fit, with the path and the problem of the `ReadError`, and for a tool the server has not, and `server/discover` telling of `tools` when a line offers one, and `stdio()`, which runs the lines once for each line of the standard input, writes each answer as one line, none for a notification, answers `console` so that `print` goes to the standard error, and ends when input does"
+  - "`Incoming`, `Reply`, the effect `Messages`, `Server` with `name`, `version`, `instructions`, `ttl`, and `origins`, and `reply_to(server, incoming)`, which answers one message of the protocol with one `Reply`, an enum of an answer, nothing, or a refusal with its 4xx status: `server/discover`, the checks of the version, of `_meta`, of the headers, and of the origin, and the failures with the statuses the protocol gives them, and -32601 with 404 for every other method; an origin the server does not list is refused with 403 and a failure with no id"
+  - "`mcp(name, version, instructions, ttl, origins)`, written with `with`, which answers the one message `messages` gives with what the lines after it say, `tool(f)` of a function that has `Function`, with `Deserialize` and `Describe` of its `Args`, which lists it with its name, its comment, and the schema of `Args` that `std.jsonschema` gives, and calls it for a `tools/call` of its name with the arguments read from the message, giving a value or a `Result` whose `.err` is a result marked as an error, `-32602` for arguments that do not fit, with the path and the problem of the `ReadError`, and for a tool the server has not, and `server/discover` telling of `tools` when a line offers one, and `stdio()`, which runs the lines once for each line of the standard input, writes each answer as one line, none for a notification, answers `Console` so that `print` goes to the standard error, and ends when input does"
   - "the comment of a function given to `tool` and of the types it takes and gives reaches the executable, as `Describe` says of a type that is described, and no other does"
   - "the executable is entered through `local` of `project.smith`, which installs `stdio` and calls `main`, built with `smith build local` and run with `smith local`, as the example says, and the effects of a tool are required of the function that names it"
   - "not `resource`, `prompt`, or `at`, which wait on `std.http` and on handlers that are given more than a function that is passed by name"
@@ -16,7 +16,7 @@ built:
 `std.mcp` makes a program a server of the Model Context Protocol. A tool is a plain function. Its name is the function's name, its description is the comment on the function, and the schema of its input is made from its parameters.
 
 ```
-use std.mcp (mcp, messages, tool)
+use std.mcp (Messages, mcp, tool)
 
 // Divides one whole number by another.
 fn divide(
@@ -34,7 +34,7 @@ fn divide(
   }
 }
 
-pub fn main() <messages, alloc> {
+pub fn main() <Messages, Alloc> {
   with mcp(name: "calc", version: "1")
   tool(divide)
 }
@@ -52,10 +52,10 @@ A tool is a function with a name. Each parameter is a member of the object a cli
 
 ## The tools of a server
 
-`mcp` takes what it needs by name, `name` and `version`, and `instructions`, `ttl`, and `origins` where they are wanted, as `fn mcp(body: fn() <lines, alloc>; name: str, version: str, ...)` says, and it is written with [`with`](../language/with.md), so the lines after it are what the server offers, and they are run for one message, the one `messages` gives, which they answer, and then `main` ends. A server does not loop: whatever carries the messages runs `main` again for the next. `tool(f)` answers a message that calls `f`, adds `f` to the answer of one that lists the tools, and does nothing for any other.
+`mcp` takes what it needs by name, `name` and `version`, and `instructions`, `ttl`, and `origins` where they are wanted, as `fn mcp(body: fn() <Lines, Alloc>; name: str, version: str, ...)` says, and it is written with [`with`](../language/with.md), so the lines after it are what the server offers, and they are run for one message, the one `messages` gives, which they answer, and then `main` ends. A server does not loop: whatever carries the messages runs `main` again for the next. `tool(f)` answers a message that calls `f`, adds `f` to the answer of one that lists the tools, and does nothing for any other.
 
 ```
-fn main() <messages, net, alloc> {
+fn main() <Messages, Net, Alloc> {
   with mcp(name: "pages", version: "1")
   tool(add)
   tool(divide)
@@ -69,7 +69,7 @@ One of those arguments is `ttl`, how many milliseconds a client may keep what it
 
 The server speaks the version of the protocol dated 2026-07-28, which has no handshake and keeps nothing between two requests. A client that sends `server/discover` is told the versions the server speaks, the capabilities its lines imply, and the instructions `mcp` was given, if any, and every result carries the server's name and version. A request that names a version the server does not speak is answered with the failure -32022 and the versions it does, and a client of an earlier version that begins with `initialize` is answered the same way.
 
-No tool is stored in a value. A tool may have any effects, and they are required of the function its name is written in, as [the effects of a function that is passed](../language/effects.md#a-lambdas-effects) are: a server with a tool that carries `net` has a `main` that carries `net`, so the first line of `main` says everything the server can reach. Which tool a message calls is settled when the program is built, and a call of a tool is a direct call.
+No tool is stored in a value. A tool may have any effects, and they are required of the function its name is written in, as [the effects of a function that is passed](../language/effects.md#a-lambdas-effects) are: a server with a tool that carries `Net` has a `main` that carries `Net`, so the first line of `main` says everything the server can reach. Which tool a message calls is settled when the program is built, and a call of a tool is a direct call.
 
 `tool` takes a function that has [`Function`](../language/traits.md#an-impl-for-a-function), which every function with a name is given, and that is how it has the function's name, its comment, and its parameters with theirs: it reads the arguments struct from the message with [`Deserialize`](deserialize.md), calls the function, and describes the struct with [`Describe`](describe.md) for a client that lists the tools. `tool` reads no code. `tool` carries an effect that `mcp` handles, which is how a line with no value to pass along reaches the message being answered.
 
@@ -86,7 +86,7 @@ fn note(id: Nat) -> Result[Note, NotFound] <store>
 // Every note there is.
 fn notes() -> List[Note] <store>
 
-fn main() <messages, store, alloc> {
+fn main() <Messages, store, Alloc> {
   with mcp(name: "notes", version: "1")
   resource("notes://all", notes)
   resource("notes://note/:id", note)
@@ -116,7 +116,7 @@ fn summarise(
   .ok("Summarise this note in {sentences} sentences:\n{n.text}")
 }
 
-fn main() <messages, store, alloc> {
+fn main() <Messages, store, Alloc> {
   with mcp(name: "notes", version: "1")
   prompt(summarise)
 }
@@ -154,7 +154,7 @@ enum Reply {
   refused: (400..500, str)
 }
 
-effect messages {
+effect Messages {
   fn message() -> Incoming
   fn answer(reply: Reply)
 }
@@ -165,31 +165,31 @@ effect messages {
 
 The protocol asks a server to hold the headers of a request to the message inside it, and to choose the status by how the message fails, so `mcp` does both and what carries the message knows nothing of the protocol. `mcp` refuses with status 400 a message whose `Mcp-Method` header is not its method, whose `Mcp-Name` header is not the tool, the prompt, or the address it names, or whose `MCP-Protocol-Version` header is not the version it says inside, each only where there are headers. It refuses with 404 a method it has not, answers with nothing a message that needs no answer, refuses with 400 a request that names a version the server does not speak or leaves out the `_meta` the protocol requires, as the protocol gives each of those failures, and refuses with 403 a message of an origin it does not list, with a failure that has no id. Every other answer is an `.answer`.
 
-One message is answered by `reply_to(server, incoming)`, which takes a `Server` holding the arguments of `mcp` and gives the `Reply`, with no effect but `alloc`, so that what carries the messages, and a test, need no handler to try it.
+One message is answered by `reply_to(server, incoming)`, which takes a `Server` holding the arguments of `mcp` and gives the `Reply`, with no effect but `Alloc`, so that what carries the messages, and a test, need no handler to try it.
 
-`mcp` asks for one message and gives its answer through the effect `messages`, and does not know where it comes from. It does not read until input ends, so `main` needs no `diverge`. What answers `messages` is the deployment and not the program, and whatever carries the messages does any looping:
+`mcp` asks for one message and gives its answer through the effect `Messages`, and does not know where it comes from. It does not read until input ends, so `main` needs no `diverge`. What answers `messages` is the deployment and not the program, and whatever carries the messages does any looping:
 
 - A server a client starts on the same machine reads each line of the standard input as a message and writes each answer to the standard output. `stdio`, of `std.mcp`, is the handler that does it: it runs the rest of `main` once for each line, and ends when input does, installed in a [deployment](../language/deployments.md) as `listen` is.
-- A server on the network takes the message from an HTTP request, one request being one message, and gives the answer as its response, with nothing that loops, as the protocol's transport over HTTP says. In a [WebAssembly module](../compiler.md#the-host-of-a-webassembly-module) the operations of `messages` are imports, which the host supplies from the request it was called with.
+- A server on the network takes the message from an HTTP request, one request being one message, and gives the answer as its response, with nothing that loops, as the protocol's transport over HTTP says. In a [WebAssembly module](../compiler.md#the-host-of-a-webassembly-module) the operations of `Messages` are imports, which the host supplies from the request it was called with.
 - Beside other routes of one server, [`at`](http.md#a-server-of-messages-at-a-path) supplies the messages from a path.
 
 The source is the same for all three.
 
 ```
 use main (main)
-use std.console (console)
+use std.console (Console)
 use std.mcp (stdio)
 use std.project (Package)
 
 package: Package = Package(name: "calc")
 
-pub fn local() <console, alloc> {
+pub fn local() <Console, Alloc> {
   with stdio()
   main()
 }
 ```
 
-`smith build local` gives the executable a client starts. Nothing but messages may be written to the standard output of such a server, or the client loses its place, so `stdio` answers `console` too while it runs: what a tool writes with `print` goes to the standard error, where a client keeps a server's log. A tool that prints is safe, and what it prints is seen.
+`smith build local` gives the executable a client starts. Nothing but messages may be written to the standard output of such a server, or the client loses its place, so `stdio` answers `Console` too while it runs: what a tool writes with `print` goes to the standard error, where a client keeps a server's log. A tool that prints is safe, and what it prints is seen.
 
 ## The forms
 

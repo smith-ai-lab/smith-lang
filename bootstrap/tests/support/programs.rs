@@ -1027,9 +1027,9 @@ const ITEMS: &[(&str, &str)] = &[
 pub const UNREACHED: &[&str] = &[
     "fn unused() { print(\"a\") }",
     "fn unused() -> str { nope() }",
-    "fn unused() <console> { unused() }",
+    "fn unused() <Console> { unused() }",
     "fn unused(a: f16) {}",
-    "fn unused() <console> {\n  x = \"a\"\n  x = \"b\"\n  print(x, \"c\")\n}",
+    "fn unused() <Console> {\n  x = \"a\"\n  x = \"b\"\n  print(x, \"c\")\n}",
     "fn unused() -> str {}",
     "fn unused(n: Nope) -> str { n.x }",
     "struct Unused {\n  a: Nope\n}",
@@ -1332,7 +1332,7 @@ fn signature_with_console(m: &Model, f: &Func) -> String {
         Some(ty) => format!(" -> {}", m.type_name(ty)),
         None => String::new(),
     };
-    format!("fn {}({params}){result} <console>", f.name)
+    format!("fn {}({params}){result} <Console>", f.name)
 }
 
 /// Writes function `f`, which holds the mistake if `site`. Gives whether
@@ -1742,13 +1742,13 @@ fn effects(b: &mut Builder, func: &Func, no_console: bool, main: bool) {
     // Each effect, with what its error must mention if it is the mistake.
     let mut list: Vec<(&str, Option<String>)> = Vec::new();
     if func.lists_console && !no_console {
-        list.push(("console", None));
+        list.push(("Console", None));
     }
     if main {
         let extra = match b.kind {
             Some(Kind::EffectNotBuilt) => {
                 let name =
-                    *b.g.pick(&["ui", "gpu", "exec"]);
+                    *b.g.pick(&["Ui", "Gpu", "Exec"]);
                 Some((name, NOT_BUILT.to_string()))
             }
             Some(Kind::UnknownEffect) => {
@@ -1764,7 +1764,7 @@ fn effects(b: &mut Builder, func: &Func, no_console: bool, main: bool) {
         if b.is(Kind::EffectTwice) {
             // Whichever is written second is the mistake.
             let at = b.g.below(2);
-            list.insert(at, ("console", None));
+            list.insert(at, ("Console", None));
             list[1].1 = Some("already listed".to_string());
         }
     }
@@ -1781,7 +1781,7 @@ fn effects(b: &mut Builder, func: &Func, no_console: bool, main: bool) {
         }
         if let Some(mentions) = mistake {
             // A name listed twice is fixed by writing it once.
-            let fix = (mentions == "already listed").then(|| "write `<console>`".to_string());
+            let fix = (mentions == "already listed").then(|| "write `<Console>`".to_string());
             b.mark(mentions, fix);
         }
         b.push(name);
@@ -1814,7 +1814,7 @@ fn expr(b: &mut Builder, m: &Model, expr: &Expr, console_site: &Option<String>) 
                 && b.mistake.is_none()
                 && let Some(fix) = console_site
             {
-                b.mark("`console`", Some(fix.clone()));
+                b.mark("`Console`", Some(fix.clone()));
             }
             if site && b.is(Kind::UnknownFunction) {
                 let name = *b.g.pick(&["prin", "println", "nope", "Print"]);
@@ -2120,7 +2120,7 @@ fn header(text: &str) -> String {
     let words: Vec<&str> = text
         .split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .collect();
-    let names: Vec<&str> = ["console", "print"]
+    let names: Vec<&str> = ["Console", "print"]
         .into_iter()
         .filter(|n| words.contains(n))
         .collect();
@@ -2184,11 +2184,11 @@ fn finish(b: Builder, stdout: Vec<u8>, reached: usize) -> Case {
 pub fn shared_and_copied(g: &mut Gen) -> (String, String) {
     let count = 1 + g.below(FIELDS.len());
     let fields = &FIELDS[..count];
-    let mut program = String::from("use std.console (console, print)\n\nstruct Name {\n");
+    let mut program = String::from("use std.console (Console, print)\n\nstruct Name {\n");
     for field in fields {
         program.push_str(&format!("  {field}: str\n"));
     }
-    program.push_str("}\n\nfn same(n: Name) -> Name { n }\n\nfn main() <console> {\n");
+    program.push_str("}\n\nfn same(n: Name) -> Name { n }\n\nfn main() <Console> {\n");
     let mut order: Vec<usize> = (0..count).collect();
     let mut given = Vec::new();
     while !order.is_empty() {
@@ -2231,7 +2231,7 @@ const STD_NAMES: &[(&str, &[&str])] = &[
             "Bits", "bit_and", "bit_not", "bit_or", "bit_xor", "shift_left", "shift_right",
         ],
     ),
-    ("std.console", &["console", "print"]),
+    ("std.console", &["Console", "print"]),
     ("std.fmt", &["binary", "hex"]),
     (
         "std.int",

@@ -55,7 +55,7 @@ fn output_of(source: &str) -> String {
 }
 
 fn a_function_bound_by_a_trait_changes_a_value_through_it_as_the_issue_says() {
-    let source = "use std.console (console, print)
+    let source = "use std.console (Console, print)
 
 struct Count {
   n: u8
@@ -76,7 +76,7 @@ fn twice[T: Step](t: mut T) {
   step(mut t)
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut c = Count(n: 0)
   twice(mut c)
   print(\"{c.n}\")
@@ -85,7 +85,7 @@ fn main() <console, alloc> {
     assert_eq!(output_of(source), "2\n", "for {source}");
 }
 
-const CURSOR: &str = "use std.console (console, print)
+const CURSOR: &str = "use std.console (Console, print)
 
 struct Cursor {
   at: u8
@@ -232,17 +232,17 @@ impl Change[Cursor] {{
   }}
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
 {run}}}
 "
             )
         }
         Of::FunctionType => format!(
             "{CURSOR}
-fn changing(change: fn({type_params}){result}) <console, alloc> {{
+fn changing(change: fn({type_params}){result}) <Console, Alloc> {{
 {run}}}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   changing({lambda})
 }}
 "
@@ -257,11 +257,11 @@ fn changed[T](body: fn() -> T <changer>) -> T {{
   changer(change: {lambda}, body: body)
 }}
 
-fn run() <console, alloc> {{
+fn run() <Console, Alloc> {{
   with changed()
 {run}}}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   run()
 }}
 "
@@ -370,7 +370,7 @@ impl Move[Cursor] {{
 {}  }}
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
 {made}  move({})
 {shown}}}
 ",
@@ -426,7 +426,7 @@ fn moved[T](body: fn() -> T <mover>) -> T {{
                         ", body: body)
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   with moved()
 {made}{call}{shown}}}
 "
@@ -436,10 +436,10 @@ fn main() <console, alloc> {{
                 (
                     format!(
                         "{CURSOR}
-fn moving(move: fn({})) <console, alloc> {{
+fn moving(move: fn({})) <Console, Alloc> {{
 {made}{call}{shown}}}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   moving(",
                         declared.join(", ")
                     ),
@@ -506,22 +506,22 @@ fn unmarked_program(u: &Unmarked, line: &str) -> (String, String) {
                 "{types}\ntrait G[T] {{\n  fn g(t: {marked} T){gives}\n}}\n\nimpl G[Bag] {{\n  fn g(t: {marked} Bag){gives} {{{body}}}\n}}\n"
             );
             match u.callee {
-                Callee::Trait => (format!("{declared}\nfn main() <alloc> {{\n{made}"), "}\n".to_string()),
+                Callee::Trait => (format!("{declared}\nfn main() <Alloc> {{\n{made}"), "}\n".to_string()),
                 _ => (
                     format!("{declared}\nfn through[T: G](b: {marked} T) {{\n"),
-                    format!("}}\n\nfn main() <alloc> {{\n{made}  through({marked} b)\n}}\n"),
+                    format!("}}\n\nfn main() <Alloc> {{\n{made}  through({marked} b)\n}}\n"),
                 ),
             }
         }
         Callee::FunctionType => (
-            format!("{types}\nfn calling(g: fn({marked} Bag){gives}) <alloc> {{\n{made}"),
-            format!("}}\n\nfn main() <alloc> {{\n  calling(fn(t: {marked} Bag){gives} {{{body}}})\n}}\n"),
+            format!("{types}\nfn calling(g: fn({marked} Bag){gives}) <Alloc> {{\n{made}"),
+            format!("}}\n\nfn main() <Alloc> {{\n  calling(fn(t: {marked} Bag){gives} {{{body}}})\n}}\n"),
         ),
         Callee::Operation => (
             format!(
-                "{types}\neffect gs {{\n  fn g(t: {marked} Bag){gives}\n}}\n\nfn handled[T](body: fn() -> T <gs>) -> T {{\n  gs(g: fn(t: {marked} Bag){gives} {{{body}}}, body: body)\n}}\n\nfn run() <alloc> {{\n  with handled()\n{made}"
+                "{types}\neffect gs {{\n  fn g(t: {marked} Bag){gives}\n}}\n\nfn handled[T](body: fn() -> T <gs>) -> T {{\n  gs(g: fn(t: {marked} Bag){gives} {{{body}}}, body: body)\n}}\n\nfn run() <Alloc> {{\n  with handled()\n{made}"
             ),
-            "}\n\nfn main() <alloc> {\n  run()\n}\n".to_string(),
+            "}\n\nfn main() <Alloc> {\n  run()\n}\n".to_string(),
         ),
     };
     let source = format!("{before}  {line}\n{after}");

@@ -74,13 +74,13 @@ fn request(id: u64) -> String {
 /// program runs, so that one executable is every case of the kind.
 fn program(tested: bool) -> String {
     format!(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 use std.deserialize (ReadError)
 use std.fromtext (ReadText, from_text)
-use std.http (get, http, listen, routes)
+use std.http (Http, get, listen, routes)
 use std.int (wrapping_add)
 use std.list (push)
-use std.net (Chunk, connection, handle, listener, net, release)
+use std.net (Chunk, Net, connection, handle, listener, release)
 {uses}
 struct User {{
   id: u64
@@ -91,16 +91,16 @@ fn user(id: u64) -> User {{
   User(id: id, name: \"Ana\")
 }}
 
-fn app() <http, alloc> {{
+fn app() <Http, Alloc> {{
   with routes()
   get(\"/users/:id\", user)
 }}
 
-fn recording[T](connections: 0..1000, body: fn() -> T <net>) -> (T, List[List[Byte]]) <alloc> {{
+fn recording[T](connections: 0..1000, body: fn() -> T <Net>) -> (T, List[List[Byte]]) <Alloc> {{
   mut accepted: u64 = 0
   mut asked: List[u64] = []
   mut kept: List[List[Byte]] = []
-  result = net(
+  result = Net(
     listen_on: fn(host, port) {{ .ok(listener(1)) }},
     accept: fn(l) {{
       accepted = wrapping_add(accepted, 1)
@@ -144,13 +144,13 @@ fn recording[T](connections: 0..1000, body: fn() -> T <net>) -> (T, List[List[By
   (result, kept)
 }}
 
-fn run(connections: 0..1000, seed: u64) -> ((), List[List[Byte]]) <alloc, diverge> {{
+fn run(connections: 0..1000, seed: u64) -> ((), List[List[Byte]]) <Alloc, Diverge> {{
   with recording(connections)
 {scheduler}  with listen(port: 80)
   app()
 }}
 
-fn number(text: str) -> u64 <alloc> {{
+fn number(text: str) -> u64 <Alloc> {{
   got: Result[u64, ReadError] = from_text(\"n\", text)
   match got {{
     .ok(v) {{ v }}
@@ -158,7 +158,7 @@ fn number(text: str) -> u64 <alloc> {{
   }}
 }}
 
-fn count(text: str) -> 0..1000 <alloc> {{
+fn count(text: str) -> 0..1000 <Alloc> {{
   got: Result[0..1000, ReadError] = from_text(\"connections\", text)
   match got {{
     .ok(v) {{ v }}
@@ -166,7 +166,7 @@ fn count(text: str) -> 0..1000 <alloc> {{
   }}
 }}
 
-fn show(writes: List[List[Byte]]) <console, alloc> {{
+fn show(writes: List[List[Byte]]) <Console, Alloc> {{
   print(\"{{writes.size}}\")
   loop i in 0..writes.size {{
     inner = writes[i]
@@ -176,7 +176,7 @@ fn show(writes: List[List[Byte]]) <console, alloc> {{
   }}
 }}
 
-fn main(args: List[str]) <console, alloc, diverge> {{
+fn main(args: List[str]) <Console, Alloc, Diverge> {{
   if args.size == 2 {{
     (done, writes) = run(count(args[0]), number(args[1]))
     show(writes)
@@ -311,7 +311,7 @@ fn listen_returns_when_it_is_closed_after_three_connections_part_3_of_3() {
 /// `quiet` waits for tasks that no handle names, which a program is not given: it
 /// joins the handle of each task it waits for, or drops it.
 fn a_program_that_calls_quiet_is_refused() {
-    let source = "use std.task (quiet, spawn, task, tasks)\n\nfn main() <alloc, task> {\n  quiet()\n}\n";
+    let source = "use std.task (Tasks, quiet, spawn, tasks)\n\nfn main() <Alloc, Tasks> {\n  quiet()\n}\n";
     match lower(source.as_bytes()) {
         Ok(_) => panic!("a program that calls `quiet` was built"),
         Err(errors) => {

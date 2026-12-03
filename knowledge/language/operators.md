@@ -130,7 +130,7 @@ This is the `impl` written out field by field, and it is the short way to write 
 `|>` passes the value on its left as the first positional argument of the call on its right: `x |> f(a, b)` means `f(x, a, b)`, and `x |> f()` means `f(x)`. It groups to the left with lower precedence than every other binary operator, so `a + b |> f(1) |> g(2)` means `g(f(a + b, 1), 2)`, and builds to the same code.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 fn bump(x: 0..100, by: 0..100) -> 0..200 {
   x + by
@@ -140,7 +140,7 @@ fn double(x: 0..200) -> 0..400 {
   x * 2
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   res = 1 + 2
     |> bump(4)
     |> double()

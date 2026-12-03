@@ -409,7 +409,7 @@ fn frame(g: &mut Gen) -> F {
 }
 
 /// The start of every program that reads frames: how a frame is printed.
-const FRAMES: &str = "use std.console (console, print)
+const FRAMES: &str = "use std.console (Console, print)
 use std.http1 (Read)
 use std.http2 (Continuation, Data, Dependency, Frame, GoAway, Headers, Ping, Promise, Reset, Target, Window, frame, write_frame)
 use std.int (wrapping_add)
@@ -422,12 +422,12 @@ fn pad(p: Option[Byte]) -> Int {
   }
 }
 
-fn bytes_of(b: Slice[Byte]) <console, alloc> {
+fn bytes_of(b: Slice[Byte]) <Console, Alloc> {
   print(\"{b.size}\")
   loop x in b { print(\"{x}\") }
 }
 
-fn describe(f: Frame) <console, alloc> {
+fn describe(f: Frame) <Console, Alloc> {
   match f {
     .data(d) {
       print(\"data {d.stream} {d.end_stream} {pad(d.padding)}\")
@@ -472,7 +472,7 @@ fn describe(f: Frame) <console, alloc> {
   }
 }
 
-fn verdict(b: Slice[Byte], largest: Nat) <console, alloc> {
+fn verdict(b: Slice[Byte], largest: Nat) <Console, Alloc> {
   r = if largest == 16384 { frame(b) } else { frame(b, largest: largest) }
   match r {
     .complete((f, used)) {
@@ -492,13 +492,13 @@ fn same(a: List[Byte], b: Slice[Byte]) -> bool {
   true
 }
 
-fn written(f: Frame, expected: Slice[Byte]) <console, alloc> {
+fn written(f: Frame, expected: Slice[Byte]) <Console, Alloc> {
   mut l: List[Byte] = []
   write_frame(mut l, f)
   print(\"written {same(l, expected)}\")
 }
 
-fn early(b: Slice[Byte]) <console, alloc> {
+fn early(b: Slice[Byte]) <Console, Alloc> {
   mut count: Nat = 0
   loop k in 0..b.size {
     match frame(b[0..k]) {
@@ -528,7 +528,7 @@ fn a_frame_is_written_as_its_bytes_and_read_from_them_and_a_front_part_of_it_is_
         },
         |frames| {
             let mut source = FRAMES.to_string();
-            source += "fn main() <console, alloc> {\n";
+            source += "fn main() <Console, Alloc> {\n";
             let mut expected = Vec::new();
             for (i, (f, noise, tail)) in frames.iter().enumerate() {
                 let bytes = f.bytes();
@@ -649,7 +649,7 @@ fn a_frame_with_one_fault_the_page_lists_is_refused_and_without_it_is_read() {
         |g| (0..g.below(20) + 10).map(|_| frame(g)).collect::<Vec<F>>(),
         |frames| {
             let mut source = FRAMES.to_string();
-            source += "fn main() <console, alloc> {\n";
+            source += "fn main() <Console, Alloc> {\n";
             let mut expected = Vec::new();
             for f in frames {
                 let bytes = f.bytes();
@@ -690,7 +690,7 @@ fn bytes_of_any_kind_are_read_as_a_frame_or_refused_and_never_end_the_program() 
         },
         |inputs| {
             let mut source = FRAMES.to_string();
-            source += "fn main() <console, alloc> {\n";
+            source += "fn main() <Console, Alloc> {\n";
             for b in inputs {
                 source += &format!("  verdict({}, 16384)\n", list(b));
             }
@@ -735,7 +735,7 @@ const PLACES: &[(&str, &str, u64, u64)] = &[
 /// a function of its own, so that the module is lowered once, and the place of each number.
 fn writing(numbers: &[u64]) -> (String, Vec<smith::diag::Pos>) {
     let mut source = String::from(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 use std.http2 (Continuation, Data, Frame, Headers, Promise, Reset, Window, write_frame)
 
 ",
@@ -743,11 +743,11 @@ use std.http2 (Continuation, Data, Frame, Headers, Promise, Reset, Window, write
     let mut at = Vec::new();
     for (i, (&(_, template, _, _), number)) in PLACES.iter().zip(numbers).enumerate() {
         let (head, tail) = template.split_once("{}").expect("a place");
-        source += &format!("fn written{i}() -> Frame <alloc> {{\n  {head}");
+        source += &format!("fn written{i}() -> Frame <Alloc> {{\n  {head}");
         at.push(crate::programs::pos_after(&source));
         source += &format!("{number}{tail}\n}}\n\n");
     }
-    source += "fn main() <console, alloc> {\n";
+    source += "fn main() <Console, Alloc> {\n";
     for i in 0..numbers.len() {
         source += &format!("  mut l{i}: List[Byte] = []\n  write_frame(mut l{i}, written{i}())\n  print(\"{{l{i}.size}}\")\n");
     }
@@ -824,7 +824,7 @@ fn the_frame_types_settings_and_error_codes_of_rfc_9113_are_read_and_written_as_
         other => panic!("no frame is named {other}"),
     };
     let mut source = FRAMES.to_string();
-    source += "fn main() <console, alloc> {\n";
+    source += "fn main() <Console, Alloc> {\n";
     let mut expected = Vec::new();
     for (name, number) in &types {
         let f = sample(name);
@@ -869,12 +869,12 @@ fn the_frame_types_settings_and_error_codes_of_rfc_9113_are_read_and_written_as_
 /// and `probe`, which reads one reference to each place of the dynamic table
 /// from the first to one past the last, so that a table is seen entry by entry
 /// through the module alone.
-const HEADERS: &str = "use std.console (console, print)
+const HEADERS: &str = "use std.console (Console, print)
 use std.http2 (Decoder, Encoder, decode, decoder, encode, encoder)
 use std.int (wrapping_add)
 use std.list (freeze, push)
 
-fn show(r: Result[List[(str, str)], str]) <console, alloc> {
+fn show(r: Result[List[(str, str)], str]) <Console, Alloc> {
   match r {
     .ok(headers) {
       loop (n, v) in headers { print(\"{n}: {v}\") }
@@ -884,13 +884,13 @@ fn show(r: Result[List[(str, str)], str]) <console, alloc> {
   }
 }
 
-fn reference(i: 0..128) -> Slice[Byte] <alloc> {
+fn reference(i: 0..128) -> Slice[Byte] <Alloc> {
   mut l: List[Byte] = []
   push(mut l, 128 + i)
   freeze(take l)
 }
 
-fn probe(d: take Decoder, places: 0..66) -> Decoder <console, alloc> {
+fn probe(d: take Decoder, places: 0..66) -> Decoder <Console, Alloc> {
   mut t = d
   loop i in 0..places + 1 {
     r = decode(mut t, reference(62 + i), largest: 65536)
@@ -911,7 +911,7 @@ fn shown<N: AsRef<str>, V: AsRef<str>>(headers: &[(N, V)]) -> Vec<String> {
 fn the_examples_of_rfc_7541_appendix_c_decode_to_the_headers_and_the_table_it_gives() {
     for series in rfc::appendix_c() {
         let mut source = HEADERS.to_string();
-        source += "fn main() <console, alloc> {\n";
+        source += "fn main() <Console, Alloc> {\n";
         let table = series.table;
         source += &if table == 4096 { "  d0 = decoder()\n".to_string() } else { format!("  d0 = decoder(table: {table})\n") };
         let mut expected = Vec::new();
@@ -946,12 +946,12 @@ fn the_headers_of_appendix_c_are_encoded_to_blocks_that_read_back_and_to_the_byt
     for (at, series) in all.iter().enumerate().skip(4) {
         let (table, short) = (series.table, at == 5 || at == 7);
         let mut source = HEADERS.to_string();
-        source += "fn empty() -> List[Byte] { [] }\n\nfn dump(w: List[Byte]) <console, alloc> {\n  loop b in w { print(\"{b}\") }\n  print(\"end\")\n}\n\n";
+        source += "fn empty() -> List[Byte] { [] }\n\nfn dump(w: List[Byte]) <Console, Alloc> {\n  loop b in w { print(\"{b}\") }\n  print(\"end\")\n}\n\n";
         for (n, example) in series.examples.iter().enumerate() {
             source += &function(&format!("headers{n}"), &example.headers);
         }
         let make = |name: &str| if table == 4096 { format!("{name}()") } else { format!("{name}(table: {table})") };
-        source += &format!("\nfn main() <console, alloc> {{\n  e0 = {}\n  d0 = {}\n", make("encoder"), make("decoder"));
+        source += &format!("\nfn main() <Console, Alloc> {{\n  e0 = {}\n  d0 = {}\n", make("encoder"), make("decoder"));
         let mut expected = Vec::new();
         for (n, example) in series.examples.iter().enumerate() {
             let secret = example.headers.iter().any(|(name, _)| name == "set-cookie");
@@ -996,7 +996,7 @@ fn the_headers_of_appendix_c_are_encoded_to_blocks_that_read_back_and_to_the_byt
 
 fn the_static_table_is_the_one_of_rfc_7541_appendix_a() {
     let mut source = HEADERS.to_string();
-    source += "fn main() <console, alloc> {\n  d0 = decoder(table: 4096)\n";
+    source += "fn main() <Console, Alloc> {\n  d0 = decoder(table: 4096)\n";
     let mut expected = Vec::new();
     for (i, (name, value)) in rfc::static_table().iter().enumerate() {
         source += &format!("  mut d{n} = d{i}\n  r{i} = decode(mut d{n}, {}, largest: 65536)\n  show(r{i})\n", list(&[0x80 | (i as u8 + 1)]), n = i + 1);
@@ -1012,7 +1012,7 @@ fn the_numbers_of_rfc_7541_appendix_c_1_are_read_from_their_bytes() {
     let numbers = rfc::integers();
     assert_eq!(numbers, vec![10, 1337]);
     let mut source = HEADERS.to_string();
-    source += "fn main() <console, alloc> {\n";
+    source += "fn main() <Console, Alloc> {\n";
     let mut expected = Vec::new();
     for (i, n) in numbers.iter().enumerate() {
         let block = number(0x20, 5, *n);
@@ -1053,9 +1053,9 @@ fn the_short_code_of_rfc_7541_appendix_b_is_read_and_written_for_every_byte() {
     // Only the bytes that no text of UTF-8 holds are not in the text.
     assert_eq!(unreachable, vec![0xc0, 0xc1, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff]);
     let mut source = HEADERS.replace("use std.list (freeze, push)\n", "use std.list (freeze, push)\nuse std.utf8 (utf8)\n");
-    source += "fn empty() -> List[Byte] { [] }\n\nfn text(b: take List[Byte]) -> str {\n  match utf8(freeze(take b)) {\n    .ok(t) { t }\n    .err(e) { \"\" }\n  }\n}\n\nfn dump(w: List[Byte]) <console, alloc> {\n  loop b in w { print(\"{b}\") }\n  print(\"end\")\n}\n\n";
-    source += &format!("fn value() -> str <alloc> {{ text({}) }}\n\n", list(&text));
-    source += "fn main() <console, alloc> {\n  mut e = encoder()\n  mut w = empty()\n  encode(mut e, mut w, [(\"x\", value())])\n  dump(w)\n";
+    source += "fn empty() -> List[Byte] { [] }\n\nfn text(b: take List[Byte]) -> str {\n  match utf8(freeze(take b)) {\n    .ok(t) { t }\n    .err(e) { \"\" }\n  }\n}\n\nfn dump(w: List[Byte]) <Console, Alloc> {\n  loop b in w { print(\"{b}\") }\n  print(\"end\")\n}\n\n";
+    source += &format!("fn value() -> str <Alloc> {{ text({}) }}\n\n", list(&text));
+    source += "fn main() <Console, Alloc> {\n  mut e = encoder()\n  mut w = empty()\n  encode(mut e, mut w, [(\"x\", value())])\n  dump(w)\n";
     let block = [vec![0x00], string(b"x", false), string(&text, true)].concat();
     source += &format!("  mut d = decoder()\n  r = decode(mut d, {}, largest: 65536)\n  show(r)\n", list(&block));
     // A symbol that no text holds, between two texts of one byte.
@@ -1223,7 +1223,7 @@ fn headers(g: &mut Gen) -> Vec<(String, String)> {
 /// The headers as a function of the program.
 fn function(name: &str, headers: &[(String, String)]) -> String {
     let items: Vec<String> = headers.iter().map(|(n, v)| format!("({}, {})", quoted(n), quoted(v))).collect();
-    format!("fn {name}() -> List[(str, str)] <alloc> {{ [{}] }}\n", items.join(", "))
+    format!("fn {name}() -> List[(str, str)] <Alloc> {{ [{}] }}\n", items.join(", "))
 }
 
 fn nested(h: &[(String, String)]) -> Vec<(&str, &str)> {
@@ -1253,7 +1253,7 @@ fn decoding_what_was_encoded_gives_the_headers_over_blocks_with_one_encoder_and_
                 for (i, h) in blocks.iter().enumerate() {
                     source += &function(&format!("headers{k}_{i}"), h);
                 }
-                source += &format!("\nfn case{k}() <console, alloc> {{\n  e0 = encoder(table: {table})\n  d0 = decoder(table: {table})\n");
+                source += &format!("\nfn case{k}() <Console, Alloc> {{\n  e0 = encoder(table: {table})\n  d0 = decoder(table: {table})\n");
                 for (i, h) in blocks.iter().enumerate() {
                     source += &format!(
                         "  mut e{n} = e{i}\n  mut w{i} = empty()\n  encode(mut e{n}, mut w{i}, headers{k}_{i}())\n  mut d{n} = d{i}\n  r{i} = decode(mut d{n}, freeze(take w{i}), largest: 65536)\n  show(r{i})\n",
@@ -1264,7 +1264,7 @@ fn decoding_what_was_encoded_gives_the_headers_over_blocks_with_one_encoder_and_
                 source += "}\n\n";
                 calls += &format!("  case{k}()\n");
             }
-            source += &format!("fn main() <console, alloc> {{\n{calls}}}\n");
+            source += &format!("fn main() <Console, Alloc> {{\n{calls}}}\n");
             assert_eq!(lines(&source), expected, "{cases:?}");
         },
     );
@@ -1333,7 +1333,7 @@ fn a_block_is_an_error_where_the_page_says_and_a_block_without_that_fault_is_rea
         ),
     ];
     let mut source = HEADERS.to_string();
-    source += "fn main() <console, alloc> {\n";
+    source += "fn main() <Console, Alloc> {\n";
     let mut expected = Vec::new();
     for (c, (_, table, blocks)) in cases.iter().enumerate() {
         source += &format!("  d{c}x0 = decoder(table: {table})\n");
@@ -1397,11 +1397,11 @@ fn a_text_in_the_short_code_is_read_and_one_with_wrong_padding_or_its_end_is_an_
                 _ => ([coded.clone(), vec![0xff, 0xff, 0xff, 0xff]].concat(), true),
             };
             let block = [vec![0x00], string(b"a", false), number(0x80, 7, bad.len()), bad].concat();
-            source += &format!("fn case{k}() <console, alloc> {{\n  mut d = decoder(table: 4096)\n  r = decode(mut d, {}, largest: 65536)\n  show(r)\n}}\n\n", list(&block));
+            source += &format!("fn case{k}() <Console, Alloc> {{\n  mut d = decoder(table: 4096)\n  r = decode(mut d, {}, largest: 65536)\n  show(r)\n}}\n\n", list(&block));
             calls += &format!("  case{k}()\n");
             expected.extend(if fault_is_there { vec!["error".to_string()] } else { shown(&[("a", value)]) });
             }
-            source += &format!("fn main() <console, alloc> {{\n{calls}}}\n");
+            source += &format!("fn main() <Console, Alloc> {{\n{calls}}}\n");
             assert_eq!(lines(&source), expected, "{cases:?}");
         },
     );
@@ -1429,7 +1429,7 @@ fn a_block_of_more_than_largest_bytes_is_an_error_and_of_largest_or_fewer_is_rea
                     block.extend(literal(n.as_bytes(), v.as_bytes(), *short));
                 }
                 let total: usize = h.iter().map(|(n, v)| n.len() + v.len()).sum();
-                source += &format!("fn case{k}() <console, alloc> {{\n");
+                source += &format!("fn case{k}() <Console, Alloc> {{\n");
                 source += &format!("  mut a = decoder(table: 4096)\n  r = decode(mut a, {}, largest: {total})\n  show(r)\n", list(&block));
                 if total > 0 {
                     source += &format!("  mut b = decoder(table: 4096)\n  s = decode(mut b, {}, largest: {})\n  show(s)\n", list(&block), total - 1);
@@ -1441,7 +1441,7 @@ fn a_block_of_more_than_largest_bytes_is_an_error_and_of_largest_or_fewer_is_rea
                     expected.push("error".to_string());
                 }
             }
-            source += &format!("fn main() <console, alloc> {{\n{calls}}}\n");
+            source += &format!("fn main() <Console, Alloc> {{\n{calls}}}\n");
             assert_eq!(lines(&source), expected, "{cases:?}");
         },
     );
@@ -1455,7 +1455,7 @@ fn a_block_that_comes_to_more_than_largest_bytes_is_an_error_before_that_much_me
         let characters = 8 * m;
         let block = [vec![0x00], string(b"a", false), number(0x80, 7, value.len()), value].concat();
         let source = HEADERS.to_string()
-            + &format!("fn main() <console, alloc> {{\n  mut d = decoder(table: 4096)\n  r = decode(mut d, {}, largest: {largest})\n  show(r)\n}}\n", list(&block));
+            + &format!("fn main() <Console, Alloc> {{\n  mut d = decoder(table: 4096)\n  r = decode(mut d, {}, largest: {largest})\n  show(r)\n}}\n", list(&block));
         let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
         let (outcome, taken) = scalar::run_taking(&program, usize::MAX);
         assert_eq!(outcome.status, 0);
@@ -1496,7 +1496,7 @@ fn a_header_named_authorization_cookie_or_set_cookie_is_written_never_indexed_an
             source += "fn empty() -> List[Byte] { [] }\n\n";
             source += &function("headers", h);
             source += &format!(
-                "\nfn dump(w: List[Byte]) <console, alloc> {{\n  loop b in w {{ print(\"{{b}}\") }}\n  print(\"end\")\n}}\n\nfn main() <console, alloc> {{\n  e0 = encoder(table: {table})\n  mut e1 = e0\n  mut w1 = empty()\n  encode(mut e1, mut w1, headers())\n  mut e2 = e1\n  mut w2 = empty()\n  encode(mut e2, mut w2, headers())\n  dump(w1)\n  dump(w2)\n  d0 = decoder(table: {table})\n  mut d1 = d0\n  r1 = decode(mut d1, freeze(take w1), largest: 65536)\n  mut d2 = d1\n  r2 = decode(mut d2, freeze(take w2), largest: 65536)\n  show(r2)\n  d3 = probe(take d2, 40)\n}}\n"
+                "\nfn dump(w: List[Byte]) <Console, Alloc> {{\n  loop b in w {{ print(\"{{b}}\") }}\n  print(\"end\")\n}}\n\nfn main() <Console, Alloc> {{\n  e0 = encoder(table: {table})\n  mut e1 = e0\n  mut w1 = empty()\n  encode(mut e1, mut w1, headers())\n  mut e2 = e1\n  mut w2 = empty()\n  encode(mut e2, mut w2, headers())\n  dump(w1)\n  dump(w2)\n  d0 = decoder(table: {table})\n  mut d1 = d0\n  r1 = decode(mut d1, freeze(take w1), largest: 65536)\n  mut d2 = d1\n  r2 = decode(mut d2, freeze(take w2), largest: 65536)\n  show(r2)\n  d3 = probe(take d2, 40)\n}}\n"
             );
             let out = lines(&source);
             let mut blocks: Vec<Vec<u8>> = Vec::new();
@@ -1551,7 +1551,7 @@ fn blocks_of_any_bytes_are_read_or_an_error_and_never_end_the_program(part: u64)
         },
         |blocks| {
             let mut source = HEADERS.to_string();
-            source += "fn main() <console, alloc> {\n";
+            source += "fn main() <Console, Alloc> {\n";
             for (i, b) in blocks.iter().enumerate() {
                 source += &format!("  mut d{i} = decoder(table: 256)\n  r{i} = decode(mut d{i}, {}, largest: 64)\n  show(r{i})\n", list(b));
             }

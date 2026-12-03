@@ -201,7 +201,7 @@ fn calls_of_functions_with_effects(g: &mut Gen) -> File {
     let mut calls = Vec::new();
     let mut asked: Vec<&str> = Vec::new();
     for i in 0..1 + g.below(4) {
-        let built = *g.pick(&["console", "alloc", "none"]);
+        let built = *g.pick(&["Console", "Alloc", "none"]);
         let mut listed: Vec<&str> = Vec::new();
         let mut first = true;
         file.push(&format!("fn f{i}()"));
@@ -211,15 +211,15 @@ fn calls_of_functions_with_effects(g: &mut Gen) -> File {
             let effect = match g.below(4) {
                 0 | 1 if built != "none" => built,
                 0 => "consol",
-                1 => "gpu",
-                2 => "ui",
+                1 => "Gpu",
+                2 => "Ui",
                 _ => "consol",
             };
             if listed.contains(&effect) {
                 file.mistake(effect, format!("`{effect}` effect is already listed"));
             } else if effect == "consol" {
                 file.mistake(effect, "no effect named `consol`");
-            } else if effect == "gpu" || effect == "ui" {
+            } else if effect == "Gpu" || effect == "Ui" {
                 file.mistake(effect, format!("the `{effect}` effect is not supported yet"));
             } else {
                 file.push(effect);
@@ -230,7 +230,7 @@ fn calls_of_functions_with_effects(g: &mut Gen) -> File {
             file.push(">");
         }
         file.push(" {}\n");
-        calls.push((i, listed.iter().find(|e| ["console", "alloc"].contains(e)).copied()));
+        calls.push((i, listed.iter().find(|e| ["Console", "Alloc"].contains(e)).copied()));
     }
     file.push("fn main() {\n");
     for (i, effect) in calls {
@@ -268,8 +268,8 @@ const DEFAULT_PIECES: &[&str] = &[
 ];
 
 /// A file whose function `greet`, with a default text for its parameter,
-/// needs the `console` effect and lists none, and whose default may hold an
-/// expression, which needs the `alloc` effect that a default carries none of.
+/// needs the `Console` effect and lists none, and whose default may hold an
+/// expression, which needs the `Alloc` effect that a default carries none of.
 fn file_with_a_default_text(g: &mut Gen) -> File {
     let mut file = File::default();
     let mut default = String::from("\"");
@@ -282,14 +282,14 @@ fn file_with_a_default_text(g: &mut Gen) -> File {
     default.push('"');
     file.push("fn greet(who: str = ");
     if interpolated {
-        file.mistake(&default, "needs the `alloc` effect");
+        file.mistake(&default, "needs the `Alloc` effect");
     } else {
         file.push(&default);
     }
     file.push(") {\n  ");
-    file.mistake("print", "needs the `console` effect");
-    file.push("(\"x\")\n}\n\nfn main() <console> {\n  greet()\n}\n");
-    file.fix = Some(format!("write `fn greet(who: str = {default}) <console>`"));
+    file.mistake("print", "needs the `Console` effect");
+    file.push("(\"x\")\n}\n\nfn main() <Console> {\n  greet()\n}\n");
+    file.fix = Some(format!("write `fn greet(who: str = {default}) <Console>`"));
     file
 }
 
@@ -298,7 +298,7 @@ fn the_fix_for_a_missing_effect_writes_the_signature_with_its_defaults_as_they_w
 }
 
 /// A file whose `main` calls functions whose defaults each hold one thing that needs the
-/// `alloc` effect, which a default carries none of: a list with elements, or
+/// `Alloc` effect, which a default carries none of: a list with elements, or
 /// a call of `copy`. Each is refused where the thing is written, and a
 /// default that needs nothing is not.
 fn file_with_defaults_that_need_an_effect(g: &mut Gen) -> File {
@@ -414,7 +414,7 @@ fn file_with_an_implementation_with_a_type_parameter(g: &mut Gen) -> File {
     file.push(&format!(
         "] Named[{types}] {{\n  fn name_of(x: {types}) -> str {{ \"a\" }}\n}}\n\n"
     ));
-    file.push("fn main() <console> {\n  print(");
+    file.push("fn main() <Console> {\n  print(");
     if !named {
         file.mistake("name_of", "no implementation of `Named`");
     } else {
@@ -622,7 +622,7 @@ fn write_pattern(
 fn file_with_patterns_that_assign_twice(g: &mut Gen) -> File {
     let mut file = File::default();
     let vars = 1 + g.below(3);
-    file.push("fn main() <console, alloc> {\n");
+    file.push("fn main() <Console, Alloc> {\n");
     for i in 0..vars {
         file.push(&format!("  mut v{i} = {i}\n"));
     }

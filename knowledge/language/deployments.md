@@ -22,14 +22,14 @@ use std.store (files)
 
 package: Package = Package(name: "notes")
 
-pub fn serve(; port: 1..65536 = 8080) <net, fs, alloc, diverge> {
+pub fn serve(; port: 1..65536 = 8080) <Net, Fs, Alloc, Diverge> {
   with listen(port: port)
   with files(folder: "data")
   main()
 }
 ```
 
-Here `main` carries `http`, `store`, and `alloc`. `listen` answers `http` from a socket, through `net`, and `files` answers `store` from a folder, through `fs`. So `serve` carries only `net`, `fs`, `alloc`, and `diverge`, which the system provides, as a server serves until it is stopped.
+Here `main` carries `Http`, `store`, and `alloc`. `listen` answers `http` from a socket, through `net`, and `files` answers `store` from a folder, through `fs`. So `serve` carries only `net`, `fs`, `Alloc`, and `Diverge`, which the system provides, as a server serves until it is stopped.
 
 Nothing here is new. A deployment is a [task](project-tasks.md), its settings are its parameters, a handler is installed with [`with`](with.md), and what a handler needs told, as a port, is an argument.
 
@@ -54,12 +54,12 @@ use std.project (Package, build)
 
 package: Package = Package(name: "notes")
 
-pub fn cloud() <http, alloc> {
+pub fn cloud() <Http, Alloc> {
   with durable()
   main()
 }
 
-pub fn deploy() -> Result[(), DeployError] <fs, alloc> {
+pub fn deploy() -> Result[(), DeployError] <Fs, Alloc> {
   module = try build(package, start: cloud, target: .wasm)
   try worker(module, to: "dist")
 }
@@ -75,7 +75,7 @@ An executable is built only when everything its start carries has an answer on i
 - On WebAssembly, each effect the start carries is an import of the module, as [The host of a WebAssembly module](../compiler.md#the-host-of-a-webassembly-module) says.
 
 ```
-pub fn forgot(; port: 1..65536 = 8080) <net, alloc, diverge> {
+pub fn forgot(; port: 1..65536 = 8080) <Net, Alloc, Diverge> {
   with listen(port: port)
   main()
 }

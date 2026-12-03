@@ -57,7 +57,7 @@ pub fn decode(bytes: List[Byte], at: Nat) -> Option[(u32, Nat)] {
   .none
 }
 
-pub fn encode(code: u32) -> Option[str] <alloc> {
+pub fn encode(code: u32) -> Option[str] <Alloc> {
   if (code >= 55296 and code <= 57343) or code > 1114111 { return .none }
   mut made: List[Byte] = []
   if code < 128 {

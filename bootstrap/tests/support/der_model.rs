@@ -264,10 +264,10 @@ pub fn node(g: &mut Gen, depth: usize) -> Node {
 /// Source that prints, for each input, what `value` and `children` give.
 pub fn values_program(inputs: &[Vec<u8>]) -> String {
     let mut source = String::from(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 use std.der (Parts, Value, children, value)
 
-fn name(v: Value) -> str <alloc> {
+fn name(v: Value) -> str <Alloc> {
   match v {
     .boolean(b) { \"boolean\" }
     .integer(n) { \"integer\" }
@@ -321,14 +321,14 @@ fn held(v: Value) -> Option[Parts] {
   }
 }
 
-fn count(p: Parts) -> str <alloc> {
+fn count(p: Parts) -> str <Alloc> {
   match children(p) {
     .ok(cs) { \"{cs.size}\" }
     .err(e) { \"x\" }
   }
 }
 
-fn show(b: Slice[Byte]) <console, alloc> {
+fn show(b: Slice[Byte]) <Console, Alloc> {
   match value(b) {
     .err(e) { print(\"err\") }
     .ok((v, rest)) {
@@ -363,7 +363,7 @@ fn show(b: Slice[Byte]) <console, alloc> {
     for (i, input) in inputs.iter().enumerate() {
         source += &format!("fn input{i}() -> Slice[Byte] {{ {} }}\n\n", literal(input));
     }
-    source += "fn main() <console, alloc> {\n";
+    source += "fn main() <Console, Alloc> {\n";
     for i in 0..inputs.len() {
         source += &format!("  show(input{i}())\n");
     }

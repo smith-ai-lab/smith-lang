@@ -5,10 +5,10 @@ description: Ending a group's block is the one way to cancel a task, and a cance
 status: partial
 built:
   - "when the block of a scheduler ends, in a native executable and under `test_scheduler`, each task that is still in its group is ended and the frame and the stack it held go back to the pool, the one started last first, so a child is ended before the task that started it, and a block that leaves children waiting for ever, 1,000 times over, asks the system for the memory it asks for 20 times over"
-  - "a task is asked to end by a bit of its frame, which each function the task is in reads from its own frame, and after each call that may suspend the task a function leaves at once when the bit is set, with zeros for what it gives, as the call it is in is left by its own callee, and the exit asks the children the function holds to end; when the block of a scheduler ends, each task still in its group is asked to end, and each leaves by those exits, or by the first look of its lambda if it has not run, the one started last first, so a child is ended before its parent; in the block of a loop over a value the exit answers `.stop`, so the loop does not go on to the next element, and the function leaves once the loop has stopped, for a block that calls a function that carries `net`, `time`, or `task`"
-  - "the handles of `net` and the `ReadFile`s and `WriteFile`s of `fs` that a task owns when it is ended, in a value, a struct, a tuple, an array, an enum, or a list, or that the lambda of a task that has not run was given, are closed by the handler in force, once, and a peer sees the end of the file while the program goes on, for a thousand such tasks one after another under a limit of 256 descriptors"
+  - "a task is asked to end by a bit of its frame, which each function the task is in reads from its own frame, and after each call that may suspend the task a function leaves at once when the bit is set, with zeros for what it gives, as the call it is in is left by its own callee, and the exit asks the children the function holds to end; when the block of a scheduler ends, each task still in its group is asked to end, and each leaves by those exits, or by the first look of its lambda if it has not run, the one started last first, so a child is ended before its parent; in the block of a loop over a value the exit answers `.stop`, so the loop does not go on to the next element, and the function leaves once the loop has stopped, for a block that calls a function that carries `Net`, `time`, or `task`"
+  - "the handles of `Net` and the `ReadFile`s and `WriteFile`s of `Fs` that a task owns when it is ended, in a value, a struct, a tuple, an array, an enum, or a list, or that the lambda of a task that has not run was given, are closed by the handler in force, once, and a peer sees the end of the file while the program goes on, for a thousand such tasks one after another under a limit of 256 descriptors"
   - "a task that is asked to end while it waits for a child asks the child to end and goes on waiting, so the child, and each task and connection under it, ends by its own exits before the task does, also when the task that waits is asked to end by the failure of its parent and not by the end of a block"
-  - "not built: the ending of the values a task held that are not children, handles of `net`, or files of `fs`, a group opened inside a task that a scheduler runs, which ends its own children, and the block waiting for the children it cancelled"
+  - "not built: the ending of the values a task held that are not children, handles of `Net`, or files of `Fs`, a group opened inside a task that a scheduler runs, which ends its own children, and the block waiting for the children it cancelled"
 ---
 
 # Cancellation
@@ -16,7 +16,7 @@ built:
 Ending a group's block is the one way to cancel. When the block of `with tasks()` ends, each child still running is cancelled. User code cannot end a task in any other way.
 
 ```
-fn first_page(a: str, b: str) -> Result[List[Byte], NetError] <net, alloc> {
+fn first_page(a: str, b: str) -> Result[List[Byte], NetError] <Net, Alloc> {
   with tasks()
   ta = spawn { fetch(a) }
   tb = spawn { fetch(b) }
@@ -31,16 +31,16 @@ fn first_page(a: str, b: str) -> Result[List[Byte], NetError] <net, alloc> {
 Giving up on work that takes too long is ordinary code: spawn the work and a wait, take the first to finish, and let the end of the block cancel the other. This fetches a page, or says that 5 seconds passed.
 
 ```
-use std.fetch (FetchError, Response, fetch, get)
+use std.fetch (Fetch, FetchError, Response, get)
 use std.instant (seconds)
-use std.time (sleep, time)
+use std.time (Time, sleep)
 
 enum Outcome {
   page: Result[Response[65536], FetchError]
   late
 }
 
-fn fetch_within_5_seconds(url: str) -> Result[Response[65536], FetchError] <fetch, time, alloc> {
+fn fetch_within_5_seconds(url: str) -> Result[Response[65536], FetchError] <Fetch, Time, Alloc> {
   with tasks()
   work = spawn { Outcome.page(get[65536](url)) }
   wait = spawn {
@@ -84,7 +84,7 @@ fn leave(n: u64) {
 A task's own children are cancelled with it.
 
 ```
-fn outer(a: str) <net, alloc> {
+fn outer(a: str) <Net, Alloc> {
   with tasks()
   _ = spawn {
     with tasks()

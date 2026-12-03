@@ -1,8 +1,8 @@
-use std.console (console, print)
+use std.console (Console, print)
 use std.instant (ms, since_1970)
-use std.time (now, sleep, time)
+use std.time (now, sleep, Time)
 
-fn main() <console, time, alloc> {
+fn main() <Console, Time, Alloc> {
   before = now()
   sleep(ms(150))
   after = now()

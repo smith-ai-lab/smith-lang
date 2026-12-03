@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Cursor {
   at: Nat
@@ -9,7 +9,7 @@ fn past(c: Cursor) -> Cursor {
   Cursor(at: c.at + 1)
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   c = past(Cursor(at: 4))
   print("{c.at}")
 }

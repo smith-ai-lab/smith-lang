@@ -71,7 +71,7 @@ The first is called `step(mut c)`, and the second `c = step(take c)`. Every valu
 A function that changes a `mut` parameter can also give a result, as a lexer's `next` changes its cursor and gives the token it read.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Cursor {
   at: u8
@@ -83,7 +83,7 @@ fn next(c: mut Cursor) -> u8 {
   was
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut c = Cursor(at: 0)
   _ = next(mut c)
   t = next(mut c)
@@ -100,7 +100,7 @@ What the function gives is used as any value is. It is bound or assigned by the 
 A trait's function, a function type, and an operation of an [effect](effect-declarations.md) mark a parameter `mut` as a function does, and it means what it means for a function. `fn step(t: mut T)` in a trait is `fn step(t: take T) -> T`, `fn(mut Count)` is `fn(take Count) -> Count`, and with a result `fn(mut Count) -> u8` is `fn(take Count) -> (Count, u8)`. They are built to the same code.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Count {
   n: u8
@@ -121,7 +121,7 @@ fn twice[T: Step](t: mut T) {
   step(mut t)
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut c = Count(n: 0)
   twice(mut c)
   print("{c.n}")

@@ -22,7 +22,7 @@ impl<'a> Checker<'a> {
             default: None,
             scope: &sig.scope,
             // A proof is never run, so the memory of what it names costs nothing.
-            listed: vec![Effect::Named("alloc".to_string())],
+            listed: vec![Effect::Named("Alloc".to_string())],
             extra: Vec::new(),
             unknown_effect: false,
             missing: Vec::new(),
@@ -85,7 +85,7 @@ impl<'a> Checker<'a> {
             f: Some(def),
             default: None,
             scope: &sig.scope,
-            listed: vec![Effect::Named("alloc".to_string())],
+            listed: vec![Effect::Named("Alloc".to_string())],
             extra: Vec::new(),
             unknown_effect: false,
             missing: Vec::new(),

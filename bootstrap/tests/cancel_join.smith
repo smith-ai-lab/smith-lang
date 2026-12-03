@@ -1,14 +1,14 @@
 // A chain of four tasks that each hold two connections, the first of which its parent gave it,
 // run by the scheduler of a test. The second task runs out of memory at its second step, while the third
 // waits for the fourth, which waits for a handle that is never ready.
-use std.console (console, print)
+use std.console (Console, print)
 use std.instant (ms)
 use std.int (wrapping_add)
 use std.list (push)
-use std.net (Connection, close, connection, handle, net, release)
-use std.task (Descriptor, outcome, spawn, task, test_ready, test_ready_by, test_scheduler_with_io)
+use std.net (Connection, close, connection, handle, Net, release)
+use std.task (Descriptor, outcome, spawn, Tasks, test_ready, test_ready_by, test_scheduler_with_io)
 
-fn eat() -> u64 <alloc> {
+fn eat() -> u64 <Alloc> {
   mut xs: List[u64] = []
   loop i in 0..9223372036854775807 {
     push(mut xs, i)
@@ -16,12 +16,12 @@ fn eat() -> u64 <alloc> {
   0
 }
 
-fn opened(id: Descriptor) -> Connection <console, alloc> {
+fn opened(id: Descriptor) -> Connection <Console, Alloc> {
   print("opened {id}")
   connection(id)
 }
 
-fn n3(c: take Connection) -> u64 <net, task, console, alloc> {
+fn n3(c: take Connection) -> u64 <Net, Tasks, Console, Alloc> {
   a = opened(8)
   test_ready(9)
   close(take a)
@@ -29,7 +29,7 @@ fn n3(c: take Connection) -> u64 <net, task, console, alloc> {
   0
 }
 
-fn n2(c: take Connection) -> u64 <net, task, console, alloc> {
+fn n2(c: take Connection) -> u64 <Net, Tasks, Console, Alloc> {
   a = opened(6)
   g = opened(7)
   t = spawn { n3(take g) }
@@ -44,7 +44,7 @@ fn n2(c: take Connection) -> u64 <net, task, console, alloc> {
   total
 }
 
-fn n1(c: take Connection) -> u64 <net, task, console, alloc> {
+fn n1(c: take Connection) -> u64 <Net, Tasks, Console, Alloc> {
   a = opened(4)
   g = opened(5)
   t = spawn { n2(take g) }
@@ -57,7 +57,7 @@ fn n1(c: take Connection) -> u64 <net, task, console, alloc> {
   0
 }
 
-fn n0(c: take Connection) -> u64 <net, task, console, alloc> {
+fn n0(c: take Connection) -> u64 <Net, Tasks, Console, Alloc> {
   a = opened(2)
   g = opened(3)
   t = spawn { n1(take g) }
@@ -67,7 +67,7 @@ fn n0(c: take Connection) -> u64 <net, task, console, alloc> {
   0
 }
 
-fn run() -> u64 <net, diverge, alloc, console> {
+fn run() -> u64 <Net, Diverge, Alloc, Console> {
   with test_scheduler_with_io(22, [12, 13])
   g = opened(1)
   _ = spawn { n0(take g) }
@@ -76,8 +76,8 @@ fn run() -> u64 <net, diverge, alloc, console> {
   1
 }
 
-fn main() <console, alloc, diverge> {
-  r = net(
+fn main() <Console, Alloc, Diverge> {
+  r = Net(
     listen_on: fn(host, port) { .err(.refused(host)) },
     accept: fn(l) { .err(.closed(l.host)) },
     stop: fn(l) { n = release(take l) },

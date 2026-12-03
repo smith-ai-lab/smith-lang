@@ -69,7 +69,7 @@ A test is an ordinary function. It lists its effects as any function does, and t
 use std.http (get, listen, routes)
 use std.test (Failed, expect)
 
-fn test_a_request_is_answered() -> Result[(), Failed] <alloc> {
+fn test_a_request_is_answered() -> Result[(), Failed] <Alloc> {
   with other_side()
   with listen(port: 80)
   with routes()
@@ -78,7 +78,7 @@ fn test_a_request_is_answered() -> Result[(), Failed] <alloc> {
 }
 ```
 
-`other_side` is a handler of [`net`](../library/net.md#making-a-value-in-a-handler) that makes a `Connection` with `connection` and answers `read` with the bytes of a request, so the server is tested with no socket and no port. The test carries `alloc` and nothing else, and `alloc` is answered by the system as it is for `main`.
+`other_side` is a handler of [`net`](../library/net.md#making-a-value-in-a-handler) that makes a `Connection` with `connection` and answers `read` with the bytes of a request, so the server is tested with no socket and no port. The test carries `Alloc` and nothing else, and `Alloc` is answered by the system as it is for `main`.
 
 ## A test file is an ordinary module
 

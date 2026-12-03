@@ -1,7 +1,7 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 fn far(n: Byte) -> u64 { Convert.convert(Convert.convert(n)) }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{far(7)}")
 }

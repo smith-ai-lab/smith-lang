@@ -134,7 +134,7 @@ fn tested(g: &mut Gen) -> Tested {
     }
     Tested {
         source: with_header(format!(
-            "{predicate}fn f(x: {t}, y: {t}) -> {t} {{\n{body}}}\n\nfn main() <console, alloc> {{\n{calls}}}\n"
+            "{predicate}fn f(x: {t}, y: {t}) -> {t} {{\n{body}}}\n\nfn main() <Console, Alloc> {{\n{calls}}}\n"
         )),
         stdout,
     }
@@ -202,7 +202,7 @@ fn goal(g: &mut Gen) -> Goal {
         }
         body.push_str("  } else {\n    0\n  }\n");
         with_header(format!(
-            "fn f(x: {t}, y: {t}) -> {t} {{\n{body}}}\n\nfn main() <console, alloc> {{\n  print(\"{{f(1, 2)}}\")\n}}\n"
+            "fn f(x: {t}, y: {t}) -> {t} {{\n{body}}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f(1, 2)}}\")\n}}\n"
         ))
     };
     let mut fits = true;
@@ -265,15 +265,15 @@ fn refused(g: &mut Gen) -> (Refused, String) {
             "noisy",
             "limit = a",
             format!("noisy(limit) {op} {n}"),
-            "fn noisy(n: Nat) -> Nat <console, alloc> {\n  print(\"{n}\")\n  n\n}\n\n",
+            "fn noisy(n: Nat) -> Nat <Console, Alloc> {\n  print(\"{n}\")\n  n\n}\n\n",
         )
     };
     let program = |bound: &str, statement: &str, effect: &str, listed: &str| {
         with_header(format!(
-            "{effect}fn f(a: Nat) -> Nat {listed}{{\n  {bound}\n  match check({statement}) {{\n    .some(p) {{ 1 }}\n    .none {{ 0 }}\n  }}\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{f(1)}}\")\n}}\n"
+            "{effect}fn f(a: Nat) -> Nat {listed}{{\n  {bound}\n  match check({statement}) {{\n    .some(p) {{ 1 }}\n    .none {{ 0 }}\n  }}\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f(1)}}\")\n}}\n"
         ))
     };
-    let listed = if by_var { "" } else { "<console, alloc> " };
+    let listed = if by_var { "" } else { "<Console, Alloc> " };
     let allowed = if by_var {
         program("count = a", &format!("count {op} {n}"), effect, listed)
     } else {
@@ -311,7 +311,7 @@ fn a_check_of_a_statement_that_names_a_var_or_carries_an_effect_is_refused() {
 /// `check` proves it in its first arm.
 fn a_check_of_a_product_of_two_sizes_proves_what_a_call_requires() {
     let source = with_header(
-        "fn fill(rows: Nat, cols: Nat, limit: Nat) -> Nat\n  requires rows * cols <= limit\n{\n  limit - rows * cols\n}\n\nfn fill_checked(rows: Nat, cols: Nat, limit: Nat) -> Option[Nat] {\n  match check(rows * cols <= limit) {\n    .some(p) { .some(fill(rows, cols, limit)) }\n    .none { .none }\n  }\n}\n\nfn main() <console, alloc> {\n  print(\"{fill_checked(2, 3, 10)}\")\n  print(\"{fill_checked(4, 4, 10)}\")\n}\n"
+        "fn fill(rows: Nat, cols: Nat, limit: Nat) -> Nat\n  requires rows * cols <= limit\n{\n  limit - rows * cols\n}\n\nfn fill_checked(rows: Nat, cols: Nat, limit: Nat) -> Option[Nat] {\n  match check(rows * cols <= limit) {\n    .some(p) { .some(fill(rows, cols, limit)) }\n    .none { .none }\n  }\n}\n\nfn main() <Console, Alloc> {\n  print(\"{fill_checked(2, 3, 10)}\")\n  print(\"{fill_checked(4, 4, 10)}\")\n}\n"
             .to_string(),
     );
     let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for {source}"));

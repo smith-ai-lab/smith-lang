@@ -169,7 +169,7 @@ impl Program {
     }
 
     fn head(&self) -> String {
-        let mut text = String::from("use std.console (console, print)\nuse std.int (wrapping_add)\n\n");
+        let mut text = String::from("use std.console (Console, print)\nuse std.int (wrapping_add)\n\n");
         for (k, add) in self.adds.iter().enumerate() {
             text += &format!("fn f{k}(x: Int) -> Int {{ wrapping_add(x, {add}) }}\n");
         }
@@ -178,7 +178,7 @@ impl Program {
     }
 
     fn main(body: &str) -> String {
-        format!("fn main() <console, alloc> {{\n{body}  print(\"{{r}}\")\n}}\n")
+        format!("fn main() <Console, Alloc> {{\n{body}  print(\"{{r}}\")\n}}\n")
     }
 
     /// The program that holds the function in the way `hold` says.
@@ -277,7 +277,7 @@ fn builds_to_the_bytes(holds: &[Hold], lambda: bool, bare: bool) {
 /// elements of a list, a `mut` given one and then another, and a function that
 /// returns one by a branch.
 fn a_value_that_could_be_one_of_two_functions_is_one_error_at_the_second() {
-    let head = "use std.console (console, print)\n\n\
+    let head = "use std.console (Console, print)\n\n\
                 fn half(x: f32) -> f32 { x * 0.5 }\n\
                 fn dbl(x: f32) -> f32 { x * 2.0 }\n\n\
                 struct Held {\n  run: fn(f32) -> f32\n}\n\n";
@@ -289,9 +289,9 @@ fn a_value_that_could_be_one_of_two_functions_is_one_error_at_the_second() {
     ];
     for (before, second, after) in cases {
         let source = format!(
-            "{head}fn main() <console, alloc> {{\n{before}{second}{after}  print(\"{{r}}\")\n}}\n"
+            "{head}fn main() <Console, Alloc> {{\n{before}{second}{after}  print(\"{{r}}\")\n}}\n"
         );
-        let at = crate::programs::pos_after(&format!("{head}fn main() <console, alloc> {{\n{before}"));
+        let at = crate::programs::pos_after(&format!("{head}fn main() <Console, Alloc> {{\n{before}"));
         let found = check(source.as_bytes()).expect_err("refused");
         assert_eq!(found.len(), 1, "{found:?} for\n{source}");
         assert_eq!(found[0].pos.line, at.line, "{found:?} for\n{source}");
@@ -306,7 +306,7 @@ fn a_value_that_could_be_one_of_two_functions_is_one_error_at_the_second() {
     }
     let branch = format!(
         "{head}fn pick(c: bool) -> fn(f32) -> f32 {{\n  if c {{ half }} else {{ dbl }}\n}}\n\n\
-         fn main() <console, alloc> {{\n  f = pick(true)\n  print(\"{{f(1.0)}}\")\n}}\n"
+         fn main() <Console, Alloc> {{\n  f = pick(true)\n  print(\"{{f(1.0)}}\")\n}}\n"
     );
     let found = check(branch.as_bytes()).expect_err("refused");
     assert_eq!(found.len(), 1, "{found:?}");
@@ -330,7 +330,7 @@ enum Kind {
 #[derive(Debug)]
 struct Generated {
     adds: [u8; 3],
-    /// Whether each function prints, which needs the `console` effect.
+    /// Whether each function prints, which needs the `Console` effect.
     loud: [bool; 3],
     argument: u8,
     source: String,
@@ -345,11 +345,11 @@ fn generated(g: &mut Gen) -> Generated {
     let argument = g.below(50) as u8;
     let loud = [g.below(3) == 0, g.below(3) == 0, g.below(3) == 0];
     let mut refused = false;
-    let mut text = String::from("use std.console (console, print)\nuse std.int (wrapping_add)\n\n");
+    let mut text = String::from("use std.console (Console, print)\nuse std.int (wrapping_add)\n\n");
     for (k, add) in adds.iter().enumerate() {
         if loud[k] {
             text += &format!(
-                "fn f{k}(x: Int) -> Int <console> {{\n  print(\"side\")\n  wrapping_add(x, {add})\n}}\n"
+                "fn f{k}(x: Int) -> Int <Console> {{\n  print(\"side\")\n  wrapping_add(x, {add})\n}}\n"
             );
         } else {
             text += &format!("fn f{k}(x: Int) -> Int {{ wrapping_add(x, {add}) }}\n");
@@ -365,7 +365,7 @@ fn generated(g: &mut Gen) -> Generated {
     text += "fn apply(f: fn(Int) -> Int, x: Int) -> Int { f(x) }\n";
     text += "fn via(h: Held, x: Int) -> Int { apply(h.run, x) }\n";
     text += "fn sold(s: Shop, x: Int) -> Int { s.held.run(x) }\n\n";
-    text += "fn main() <console, alloc> {\n";
+    text += "fn main() <Console, Alloc> {\n";
     // What each name holds, by its place among the names of its kind.
     let mut names: Vec<(String, Kind, usize)> = Vec::new();
     let mut calls: Vec<(String, usize)> = Vec::new();
@@ -489,8 +489,8 @@ fn every_accepted_program_that_holds_named_functions_prints_what_calling_them_di
 /// where it goes into a field or is given as a result, and is not refused where
 /// it is passed to a call, which is checked at the call.
 fn a_function_that_needs_an_effect_is_not_stored_in_a_field_or_given_as_a_result() {
-    let head = "use std.console (console, print)\n\n\
-                fn loud(x: f32) -> f32 <console> {\n  print(\"side\")\n  x\n}\n\n\
+    let head = "use std.console (Console, print)\n\n\
+                fn loud(x: f32) -> f32 <Console> {\n  print(\"side\")\n  x\n}\n\n\
                 fn twice_f(x: f32, f: fn(f32) -> f32) -> f32 { f(f(x)) }\n\n\
                 struct Pricing {\n  discount: fn(f32) -> f32\n}\n\n\
                 fn quiet(p: Pricing) -> f32 { p.discount(1.0) }\n\n\
@@ -498,7 +498,7 @@ fn a_function_that_needs_an_effect_is_not_stored_in_a_field_or_given_as_a_result
                 fn made() -> Pricing { Pricing(discount: loud) }\n\n\
                 fn wrap(f: fn(f32) -> f32) -> Pricing { Pricing(discount: f) }\n\n\
                 fn half(x: f32) -> f32 { x * 0.5 }\n\n";
-    let main = |body: &str| format!("{head}fn main() <console, alloc> {{\n{body}}}\n");
+    let main = |body: &str| format!("{head}fn main() <Console, Alloc> {{\n{body}}}\n");
     let refused = [
         "  print(\"{quiet(Pricing(discount: loud))}\")\n",
         "  f = loud\n  print(\"{quiet(Pricing(discount: f))}\")\n",
@@ -510,7 +510,7 @@ fn a_function_that_needs_an_effect_is_not_stored_in_a_field_or_given_as_a_result
         let source = main(body);
         let found = check(source.as_bytes()).expect_err("refused");
         assert!(
-            found.iter().any(|e| e.message.contains("`loud` needs the `console` effect, and")
+            found.iter().any(|e| e.message.contains("`loud` needs the `Console` effect, and")
                 && e.message.contains("states none")),
             "{found:?} for\n{source}"
         );
@@ -524,27 +524,27 @@ fn a_function_that_needs_an_effect_is_not_stored_in_a_field_or_given_as_a_result
     let run = main("  print(\"{wrap(half).discount(3.0)}\")\n");
     assert_eq!(scalar::run(&lower(run.as_bytes()).expect("builds")).stdout, b"1.5\n");
     // From a function that does not declare the effect, it stays refused.
-    let without = main("  x = quiet(wrap(loud))\n").replace("fn main() <console, alloc>", "fn main() <alloc>");
+    let without = main("  x = quiet(wrap(loud))\n").replace("fn main() <Console, Alloc>", "fn main() <Alloc>");
     assert!(check(without.as_bytes()).is_err());
     // Passed to a call, it is the caller's effect, and the caller declares it.
     let passed = main("  print(\"{twice_f(1.0, loud)}\")\n");
     assert!(check(passed.as_bytes()).is_ok(), "{:?}", check(passed.as_bytes()));
-    let silent = passed.replace("fn main() <console, alloc>", "fn main() <alloc>");
+    let silent = passed.replace("fn main() <Console, Alloc>", "fn main() <Alloc>");
     assert!(check(silent.as_bytes()).is_err());
 }
 
 /// A lambda that needs an effect is held where a type states none, so it is
 /// refused where it is kept.
 fn a_lambda_that_needs_an_effect_is_refused_where_it_is_kept() {
-    let head = "use std.console (console, print)\n\n\
+    let head = "use std.console (Console, print)\n\n\
                 struct Pricing {\n  discount: fn(f32) -> f32\n}\n\n";
     let loud = format!(
         "{head}fn kept() -> Pricing {{\n  Pricing(discount: fn(v: f32) -> f32 {{\n    print(\"x\")\n    v\n  }})\n}}\n\n\
-         fn main() <console> {{\n  k = kept()\n}}\n"
+         fn main() <Console> {{\n  k = kept()\n}}\n"
     );
     let found = check(loud.as_bytes()).expect_err("refused");
     assert!(
-        found.iter().any(|e| e.message.contains("`console` effect") && e.message.contains("states none")),
+        found.iter().any(|e| e.message.contains("`Console` effect") && e.message.contains("states none")),
         "{found:?}"
     );
 }
@@ -565,8 +565,8 @@ fn which_lambda_a_value_is_is_known_when_the_program_is_built() {
     // Two lambdas of the same text, written twice, are each their own type, so a
     // function that takes the struct is built once for each.
     let both = format!(
-        "use std.console (console, print)\n\n{head}fn priced(p: Pricing, x: f32) -> f32 {{ p.discount(x) }}\n\n\
-         fn main() <console, alloc> {{\n  a = Pricing(discount: fn(v: f32) -> f32 {{ v * 2.0 }})\n  \
+        "use std.console (Console, print)\n\n{head}fn priced(p: Pricing, x: f32) -> f32 {{ p.discount(x) }}\n\n\
+         fn main() <Console, Alloc> {{\n  a = Pricing(discount: fn(v: f32) -> f32 {{ v * 2.0 }})\n  \
          b = Pricing(discount: fn(v: f32) -> f32 {{ v * 3.0 }})\n  print(\"{{priced(a, 1.0)}} {{priced(b, 1.0)}}\")\n}}\n"
     );
     assert_eq!(scalar::run(&lower(both.as_bytes()).expect("builds")).stdout, b"2.0 3.0\n");
@@ -574,9 +574,9 @@ fn which_lambda_a_value_is_is_known_when_the_program_is_built() {
 
 /// A lambda may write its own type parameters, and each call settles them.
 fn a_lambda_that_writes_type_parameters_is_called_with_each_type() {
-    let source = r#"use std.console (console, print)
+    let source = r#"use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   same = fn[T](x: T) -> T { x }
   print("{same(1)} {same("a")}")
 }

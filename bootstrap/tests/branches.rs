@@ -57,10 +57,10 @@ pub const ONCE: &[Test] = &[
 /// Programs that print nothing, so that their code is all the executable
 /// holds, and that compare values the compiler cannot know.
 const QUIET: &[&str] = &[
-    "use std.list (push)\n\nfn main() <alloc> {\n  mut xs: List[u64] = []\n  loop i in 0..1000 { push(mut xs, i) }\n}\n",
+    "use std.list (push)\n\nfn main() <Alloc> {\n  mut xs: List[u64] = []\n  loop i in 0..1000 { push(mut xs, i) }\n}\n",
     "use std.list (push)
 
-fn main() <alloc> {
+fn main() <Alloc> {
   mut xs: List[u64] = []
   loop i in 0..100 { push(mut xs, i) }
   mut best: u64 = 0
@@ -136,7 +136,7 @@ fn a_push_that_has_room_is_20_instructions_or_fewer_in_a_loop_on_x86_64() {
     // instruction that holds it is the loop's own test.
     const PUSHES: i64 = 1_000_003;
     let source = format!(
-        "use std.console (console, print)\nuse std.list (push)\n\nfn main() <console, alloc> {{\n  mut xs: List[u64] = []\n  loop i in 0..{PUSHES} {{ push(mut xs, i) }}\n  print(\"{{xs.size}}\")\n}}\n"
+        "use std.console (Console, print)\nuse std.list (push)\n\nfn main() <Console, Alloc> {{\n  mut xs: List[u64] = []\n  loop i in 0..{PUSHES} {{ push(mut xs, i) }}\n  print(\"{{xs.size}}\")\n}}\n"
     );
     let mut read = 0;
     for target in Target::ALL {

@@ -39,14 +39,14 @@ The lines before `with` run as they are written, and the names they define may b
 A function that runs its lambda between two things of its own shows the order. `wrap` runs what it is given, then prints `after`.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn wrap(body: fn()) <console> {
+fn wrap(body: fn()) <Console> {
   body()
   print("after")
 }
 
-fn main() <console> {
+fn main() <Console> {
   print("before")
   with wrap()
   print("in")
@@ -59,9 +59,9 @@ This prints `before`, `in`, `in again`, and `after`: the lines under `with` run 
 When nothing follows the `with`, the lambda has no lines. The `main` below prints `after`.
 
 ```
-use std.console (console)
+use std.console (Console)
 
-fn main() <console> {
+fn main() <Console> {
   with wrap()
 }
 ```
@@ -69,9 +69,9 @@ fn main() <console> {
 Two `with`s nest, the second inside the lambda of the first, so the lines under the second run inside both. This prints `in`, then `after` twice.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   with wrap()
   with wrap()
   print("in")
@@ -85,7 +85,7 @@ When the function gives its lambda a value, `with x = f(args)` names it. It mean
 ```
 fn lend(name: str, body: fn(str) -> str) -> str { body(name) }
 
-fn greeting() -> str <alloc> {
+fn greeting() -> str <Alloc> {
   with who = lend("Ana")
   "hello {who}"
 }

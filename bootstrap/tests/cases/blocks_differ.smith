@@ -1,11 +1,11 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 enum Pet {
   cat: str
   none
 }
 
-fn main() <console> {
+fn main() <Console> {
   p: Pet = .cat("Tom")
   name = match p {
     .cat(c) { c }

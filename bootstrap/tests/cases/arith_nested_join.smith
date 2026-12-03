@@ -1,6 +1,6 @@
-use std.console (console, print)
+use std.console (Console, print)
 
-fn f(xs: List[u8]) <console, alloc> {
+fn f(xs: List[u8]) <Console, Alloc> {
   mut at: Nat = 0
   loop i in 0..xs.size
     invariant at <= i
@@ -16,4 +16,4 @@ fn f(xs: List[u8]) <console, alloc> {
   print("{at}")
 }
 
-fn main() <console, alloc> { f([1, 20, 3]) }
+fn main() <Console, Alloc> { f([1, 20, 3]) }

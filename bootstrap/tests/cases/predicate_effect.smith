@@ -1,6 +1,6 @@
-use std.console (console, print)
+use std.console (Console, print)
 
-fn settled(n: u64) -> bool <diverge> { n == 0 }
+fn settled(n: u64) -> bool <Diverge> { n == 0 }
 
 fn first(n: u64) -> u64
   requires settled(n)
@@ -8,4 +8,4 @@ fn first(n: u64) -> u64
   n
 }
 
-fn main() <console, alloc> { print("{first(0)}") }
+fn main() <Console, Alloc> { print("{first(0)}") }

@@ -17,7 +17,7 @@ A `Map[K, V]` holds values, each under a key, and finds a value by its key in a 
 ```
 use std.map (Map, insert)
 
-fn ages() -> Map[str, Byte] <alloc> {
+fn ages() -> Map[str, Byte] <Alloc> {
   mut m: Map[str, Byte] = []
   insert(mut m, "ada", 36)
   insert(mut m, "alan", 41)
@@ -42,7 +42,7 @@ fn age_of(m: Map[str, Byte], name: str) -> Byte {
 use std.int (saturating_add)
 use std.map (Map, update)
 
-fn count_words(words: List[str]) -> Map[str, Nat] <alloc> {
+fn count_words(words: List[str]) -> Map[str, Nat] <Alloc> {
   mut counts: Map[str, Nat] = []
   loop w in words {
     update(mut counts, w, 1, fn(c) { saturating_add(c, 1) })

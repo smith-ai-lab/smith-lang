@@ -24,7 +24,7 @@ struct Point {
   y: Int
 }
 
-fn parse(text: str) -> Result[Point, ReadError] <alloc> {
+fn parse(text: str) -> Result[Point, ReadError] <Alloc> {
   from_json(text)
 }
 ```
@@ -37,7 +37,7 @@ fn parse(text: str) -> Result[Point, ReadError] <alloc> {
 
 ```
 trait Deserialize[T] {
-  fn read[R: Reader](from: mut R) -> Result[T, ReadError] <alloc>
+  fn read[R: Reader](from: mut R) -> Result[T, ReadError] <Alloc>
 }
 ```
 
@@ -49,23 +49,23 @@ A reader gives the shapes a [writer](serialize.md#the-shapes) takes, one at a ti
 
 ```
 trait Reader[R] {
-  fn boolean(r: mut R) -> Result[bool, ReadError] <alloc>
-  fn signed(r: mut R) -> Result[Int, ReadError] <alloc>
-  fn unsigned(r: mut R) -> Result[u64, ReadError] <alloc>
-  fn text(r: mut R) -> Result[str, ReadError] <alloc>
-  fn nothing(r: mut R) -> Result[(), ReadError] <alloc>
-  fn present(r: mut R) -> Result[bool, ReadError] <alloc>
-  fn sequence(r: mut R) -> Result[(), ReadError] <alloc>
-  fn more(r: mut R) -> Result[bool, ReadError] <alloc>
-  fn tuple(r: mut R, size: Nat) -> Result[(), ReadError] <alloc>
-  fn end_tuple(r: mut R) -> Result[(), ReadError] <alloc>
-  fn structure(r: mut R, name: str) -> Result[(), ReadError] <alloc>
-  fn field(r: mut R) -> Result[Option[str], ReadError] <alloc>
-  fn unknown(r: mut R, name: str) -> Result[(), ReadError] <alloc>
-  fn case(r: mut R, of: str) -> Result[str, ReadError] <alloc>
-  fn end_case(r: mut R) -> Result[(), ReadError] <alloc>
-  fn raw(r: mut R, of: str) -> Result[Slice[Byte], ReadError] <alloc>
-  fn fail(r: mut R, problem: Problem) -> ReadError <alloc>
+  fn boolean(r: mut R) -> Result[bool, ReadError] <Alloc>
+  fn signed(r: mut R) -> Result[Int, ReadError] <Alloc>
+  fn unsigned(r: mut R) -> Result[u64, ReadError] <Alloc>
+  fn text(r: mut R) -> Result[str, ReadError] <Alloc>
+  fn nothing(r: mut R) -> Result[(), ReadError] <Alloc>
+  fn present(r: mut R) -> Result[bool, ReadError] <Alloc>
+  fn sequence(r: mut R) -> Result[(), ReadError] <Alloc>
+  fn more(r: mut R) -> Result[bool, ReadError] <Alloc>
+  fn tuple(r: mut R, size: Nat) -> Result[(), ReadError] <Alloc>
+  fn end_tuple(r: mut R) -> Result[(), ReadError] <Alloc>
+  fn structure(r: mut R, name: str) -> Result[(), ReadError] <Alloc>
+  fn field(r: mut R) -> Result[Option[str], ReadError] <Alloc>
+  fn unknown(r: mut R, name: str) -> Result[(), ReadError] <Alloc>
+  fn case(r: mut R, of: str) -> Result[str, ReadError] <Alloc>
+  fn end_case(r: mut R) -> Result[(), ReadError] <Alloc>
+  fn raw(r: mut R, of: str) -> Result[Slice[Byte], ReadError] <Alloc>
+  fn fail(r: mut R, problem: Problem) -> ReadError <Alloc>
 }
 ```
 

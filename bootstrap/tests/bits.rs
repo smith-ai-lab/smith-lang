@@ -133,7 +133,7 @@ fn expected(kinds: &[(&str, i64)]) -> BTreeMap<String, i64> {
 /// parameters and body written.
 fn with(params: &str, gives: &str, requires: &str, body: &str, args: &str) -> String {
     with_header(format!(
-        "fn f({params}) -> {gives}\n{requires}{{\n  {body}\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{f({args})}}\")\n}}\n"
+        "fn f({params}) -> {gives}\n{requires}{{\n  {body}\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f({args})}}\")\n}}\n"
     ))
 }
 
@@ -250,7 +250,7 @@ fn a_shift_compiles_exactly_when_its_amount_is_proven_below_the_bits_of_the_type
                     ty.bits
                 };
                 let source = with_header(format!(
-                    "fn f(x: {0}, by: Byte) -> {0}\n  requires by <= {limit}\n{{\n  {function}(x, by)\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{f(1, 0)}}\")\n}}\n",
+                    "fn f(x: {0}, by: Byte) -> {0}\n  requires by <= {limit}\n{{\n  {function}(x, by)\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f(1, 0)}}\")\n}}\n",
                     ty.name
                 ));
                 let fits = limit < below;
@@ -381,7 +381,7 @@ fn what_arith_knows_of_a_value_that_goes_to_a_narrower_type_and_of_no_narrowing(
         known.push(format!("x <= {k}"));
         let program = |value: &str, needed: i128, requires: &str| {
             with_header(format!(
-                "fn g(y: {to_t}) -> {to_t}\n  requires y <= {needed}\n{{\n  y\n}}\n\nfn f(x: {from_t}) -> {to_t}\n{requires}{{\n  y: {to_t} = {value}\n  g(y)\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{f(1)}}\")\n}}\n",
+                "fn g(y: {to_t}) -> {to_t}\n  requires y <= {needed}\n{{\n  y\n}}\n\nfn f(x: {from_t}) -> {to_t}\n{requires}{{\n  y: {to_t} = {value}\n  g(y)\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f(1)}}\")\n}}\n",
                 to_t = to.name,
                 from_t = from.name,
             ))
@@ -518,7 +518,7 @@ fn program(r: &Range) -> String {
     };
     let needs = requiring(&[(r.needs < r.ty.max()).then(|| format!("y <= {}", r.needs))]);
     with_header(format!(
-        "fn g(y: {t}) -> {t}\n{needs}{{\n  y\n}}\n\nfn f({params}) -> {t}\n{requires}{{\n  g({function}(x, {second}))\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{f({args})}}\")\n}}\n",
+        "fn g(y: {t}) -> {t}\n{needs}{{\n  y\n}}\n\nfn f({params}) -> {t}\n{requires}{{\n  g({function}(x, {second}))\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f({args})}}\")\n}}\n",
         args = if params.contains("z") {
             format!("{}, {}", r.least, r.least)
         } else {
@@ -756,7 +756,7 @@ fn a_shift_by_a_number_compiles_exactly_when_it_is_below_the_bits_of_the_type(pa
                     ty.bits
                 };
                 let source = with_header(format!(
-                    "fn f(x: {0}) -> {0} {{ {function}(x, {by}) }}\n\nfn main() <console, alloc> {{\n  print(\"{{f(1)}}\")\n}}\n",
+                    "fn f(x: {0}) -> {0} {{ {function}(x, {by}) }}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f(1)}}\")\n}}\n",
                     ty.name
                 ));
                 let result = check(source.as_bytes());
@@ -784,7 +784,7 @@ fn a_shift_by_a_number_compiles_exactly_when_it_is_below_the_bits_of_the_type(pa
 fn a_mask_of_a_number_keeps_a_sum_with_it_inside_the_type() {
     let source = |mask: u32| {
         with_header(format!(
-            "fn f(x: Byte) -> Byte {{ bit_and(x, {mask}) + 200 }}\n\nfn main() <console, alloc> {{\n  print(\"{{f(255)}}\")\n}}\n"
+            "fn f(x: Byte) -> Byte {{ bit_and(x, {mask}) + 200 }}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f(255)}}\")\n}}\n"
         ))
     };
     let program = lower(source(31).as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
@@ -867,7 +867,7 @@ fn holds_least(l: &Least) {
     let needs = requiring(&[(l.needs > l.ty.min()).then(|| format!("y >= {}", l.needs))]);
     let requires = requiring(&[bounded("x", l.ty, l.least, l.most)]);
     let source = with_header(format!(
-        "fn g(y: {t}) -> {t}\n{needs}{{\n  y\n}}\n\nfn f(x: {t}) -> {t}\n{requires}{{\n  g(shift_right(x, {by}))\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{f({least})}}\")\n}}\n",
+        "fn g(y: {t}) -> {t}\n{needs}{{\n  y\n}}\n\nfn f(x: {t}) -> {t}\n{requires}{{\n  g(shift_right(x, {by}))\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f({least})}}\")\n}}\n",
         least = l.least,
         by = l.by,
     ));

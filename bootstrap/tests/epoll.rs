@@ -30,15 +30,15 @@ pub const MACHINE: &[Test] = &[
 
 /// A server that accepts two connections, runs a task for each that reads once
 /// and writes what it read, and prints the bytes it echoed.
-const PAIR: &str = r#"use std.console (console, print)
+const PAIR: &str = r#"use std.console (Console, print)
 use std.deserialize (ReadError)
 use std.fromtext (from_text)
 use std.int (wrapping_add)
 use std.list (freeze)
-use std.net (Connection, NetError, accept, close, listen, net, read, write)
+use std.net (Connection, Net, NetError, accept, close, listen, read, write)
 use std.task (join, spawn, tasks)
 
-fn turn(c: take Connection) -> u64 <net, alloc> {
+fn turn(c: take Connection) -> u64 <Net, Alloc> {
   mut size: u64 = 0
   match read(c, 64) {
     .ok(.bytes(chunk)) {
@@ -52,7 +52,7 @@ fn turn(c: take Connection) -> u64 <net, alloc> {
   size
 }
 
-fn pair(port: 1..65536) -> Result[u64, NetError] <console, net, alloc> {
+fn pair(port: 1..65536) -> Result[u64, NetError] <Console, Net, Alloc> {
   with tasks()
   with l = listen("127.0.0.1", .at(port))
   print("ready")
@@ -63,7 +63,7 @@ fn pair(port: 1..65536) -> Result[u64, NetError] <console, net, alloc> {
   .ok(wrapping_add(join(take ta), join(take tb)))
 }
 
-fn main(args: List[str]) <console, net, alloc> {
+fn main(args: List[str]) <Console, Net, Alloc> {
   if args.size == 0 { return }
   port_word = args[0]
   number: Result[1..65536, ReadError] = from_text("port", port_word)
@@ -81,15 +81,15 @@ fn main(args: List[str]) <console, net, alloc> {
 
 /// A server that accepts three connections. A task of a group of its own holds
 /// two of them, and another task of the first group holds the third.
-const NESTED: &str = r#"use std.console (console, print)
+const NESTED: &str = r#"use std.console (Console, print)
 use std.deserialize (ReadError)
 use std.fromtext (from_text)
 use std.int (wrapping_add)
 use std.list (freeze)
-use std.net (Connection, NetError, accept, close, listen, net, read, write)
-use std.task (join, spawn, task, tasks)
+use std.net (Connection, Net, NetError, accept, close, listen, read, write)
+use std.task (Tasks, join, spawn, tasks)
 
-fn turn(c: take Connection) -> u64 <net, alloc> {
+fn turn(c: take Connection) -> u64 <Net, Alloc> {
   mut size: u64 = 0
   match read(c, 64) {
     .ok(.bytes(chunk)) {
@@ -103,14 +103,14 @@ fn turn(c: take Connection) -> u64 <net, alloc> {
   size
 }
 
-fn inner(a: take Connection, b: take Connection) -> u64 <net, alloc, task> {
+fn inner(a: take Connection, b: take Connection) -> u64 <Net, Alloc, Tasks> {
   with tasks()
   ta = spawn { turn(take a) }
   tb = spawn { turn(take b) }
   wrapping_add(join(take ta), join(take tb))
 }
 
-fn pair(port: 1..65536) -> Result[u64, NetError] <console, net, alloc> {
+fn pair(port: 1..65536) -> Result[u64, NetError] <Console, Net, Alloc> {
   with tasks()
   with l = listen("127.0.0.1", .at(port))
   print("ready")
@@ -135,7 +135,7 @@ fn pair(port: 1..65536) -> Result[u64, NetError] <console, net, alloc> {
   .ok(wrapping_add(join(take outer), join(take other)))
 }
 
-fn main(args: List[str]) <console, net, alloc> {
+fn main(args: List[str]) <Console, Net, Alloc> {
   if args.size == 0 { return }
   port_word = args[0]
   number: Result[1..65536, ReadError] = from_text("port", port_word)

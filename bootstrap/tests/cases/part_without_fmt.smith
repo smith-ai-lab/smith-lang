@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Key {
   secret: str
@@ -11,7 +11,7 @@ struct Door {
   name: str
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   door = Door(key: Key(secret: "k"), name: "front")
   print("{Repr.repr(door)}")
   print("{door}")

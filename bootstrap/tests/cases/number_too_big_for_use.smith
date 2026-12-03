@@ -1,8 +1,8 @@
-use std.console (console)
+use std.console (Console)
 
 fn byte(n: Byte) -> Byte { n }
 
-fn main() <console> {
+fn main() <Console> {
   x = 300
   byte(x)
 }

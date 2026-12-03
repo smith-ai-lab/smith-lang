@@ -49,7 +49,7 @@ fn output_of(source: &str) -> String {
     String::from_utf8(scalar::run(&program).stdout).expect("text")
 }
 
-const CURSOR: &str = "use std.console (console, print)
+const CURSOR: &str = "use std.console (Console, print)
 
 struct Cursor {
   at: u8
@@ -63,7 +63,7 @@ struct Doc {
 ";
 
 fn a_function_that_changes_a_cursor_gives_a_result_as_the_issue_says() {
-    let source = "use std.console (console, print)
+    let source = "use std.console (Console, print)
 
 struct Cursor {
   at: u8
@@ -75,7 +75,7 @@ fn next(c: mut Cursor) -> u8 {
   was
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut c = Cursor(at: 0)
   _ = next(mut c)
   t = next(mut c)
@@ -227,7 +227,7 @@ fn change_program(c: &Change, mutable: bool) -> String {
         .chain((0..c.calls).map(|k| format!("{{r{k}}}")))
         .collect();
     format!(
-        "{CURSOR}\n{function}\n\nfn main() <console, alloc> {{\n{made}{calls}  print(\"{}\")\n}}\n",
+        "{CURSOR}\n{function}\n\nfn main() <Console, Alloc> {{\n{made}{calls}  print(\"{}\")\n}}\n",
         shown.join(" ")
     )
 }
@@ -273,7 +273,7 @@ fn step(c: mut Cursor) {{
 fn show(n: u8) {{
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   mut c = Cursor(at: 0, line: 0)
   mut d = Doc(cursor: Cursor(at: 5, line: 0), last: 0)
   {line}
@@ -325,15 +325,15 @@ fn a_result_of_a_call_that_passes_mut_that_nothing_uses_is_refused_as_any_such_v
         let program = |call: &str| {
             format!(
                 "{CURSOR}
-fn changes(c: mut Cursor) -> {ty} <alloc> {{
+fn changes(c: mut Cursor) -> {ty} <Alloc> {{
   {value}
 }}
 
-fn reads(c: Cursor) -> {ty} <alloc> {{
+fn reads(c: Cursor) -> {ty} <Alloc> {{
   {value}
 }}
 
-fn main() <alloc> {{
+fn main() <Alloc> {{
   mut c = Cursor(at: 0, line: 0)
   {call}
   c.line = 1

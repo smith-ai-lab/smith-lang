@@ -36,11 +36,11 @@ fn numbers(g: &mut Gen) -> (u64, u64, u64) {
 fn a_handler_makes_a_listener_a_connection_and_a_socket_from_numbers_and_reads_them_back() {
     generate::check_cases(7, 0, 3, numbers, |&(l, c, s)| {
         let source = format!(
-            "use std.console (console, print)
-use std.net (Address, accept, bind_to, close, connection, handle, listen_on, listener, net, release, send, socket, stop, unbind, write)
+            "use std.console (Console, print)
+use std.net (Address, Net, accept, bind_to, close, connection, handle, listen_on, listener, release, send, socket, stop, unbind, write)
 
-fn faked[T](body: fn() -> T <net>) -> T <console, alloc> {{
-  net(
+fn faked[T](body: fn() -> T <Net>) -> T <Console, Alloc> {{
+  Net(
     listen_on: fn(host, port) {{ .ok(listener({l})) }},
     accept: fn(l) {{
       print(\"{{handle(l)}}\")
@@ -65,7 +65,7 @@ fn faked[T](body: fn() -> T <net>) -> T <console, alloc> {{
   )
 }}
 
-fn use_all() <net, alloc> {{
+fn use_all() <Net, Alloc> {{
   match listen_on(\"h\", .at(1)) {{
     .ok(l) {{
       match accept(l) {{
@@ -94,7 +94,7 @@ fn use_all() <net, alloc> {{
   }}
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   with faked()
   use_all()
 }}
@@ -112,14 +112,14 @@ fn main() <console, alloc> {{
 /// the connection and how many bytes it was asked for.
 fn server(handle: u64) -> String {
     format!(
-        "use std.console (console)
+        "use std.console (Console)
 use std.list (copy, freeze)
-use std.mcp (messages, mcp, stdio, tool)
-use std.net (Chunk, NetError, connect, connection, handle, net, read, release, write)
+use std.mcp (Messages, mcp, stdio, tool)
+use std.net (Chunk, Net, NetError, connect, connection, handle, read, release, write)
 use std.utf8 (utf8)
 
 // Asks the peer a word, and gives what it answers.
-fn ask(word: str) -> Result[str, NetError] <net, alloc> {{
+fn ask(word: str) -> Result[str, NetError] <Net, Alloc> {{
   with c = connect(\"peer.test\", 7)
   try write(c, word.bytes)
   match try read(c, 64) {{
@@ -133,13 +133,13 @@ fn ask(word: str) -> Result[str, NetError] <net, alloc> {{
   }}
 }}
 
-fn serve() <messages, net, alloc> {{
+fn serve() <Messages, Net, Alloc> {{
   with mcp(name: \"peer\", version: \"1\")
   tool(ask)
 }}
 
-fn peer[T](body: fn() -> T <net>) -> T <alloc> {{
-  net(
+fn peer[T](body: fn() -> T <Net>) -> T <Alloc> {{
+  Net(
     listen_on: fn(host, port) {{ .err(.refused(host)) }},
     accept: fn(l) {{ .err(.refused(l.host)) }},
     stop: fn(l) {{ n = release(take l) }},
@@ -158,7 +158,7 @@ fn peer[T](body: fn() -> T <net>) -> T <alloc> {{
   )
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   with peer()
   with stdio()
   serve()
@@ -184,10 +184,10 @@ fn a_server_of_messages_whose_tool_asks_the_network_is_answered_over_a_handler_o
 
 /// What the system's handler is given that it did not open: a number that is
 /// open in the process, standard output, in each of the three values.
-const MADE_UP: &str = "use std.console (console, print)
-use std.net (Address, NetError, accept, close, connection, listener, net, read, send, receive, socket, stop, unbind, write)
+const MADE_UP: &str = "use std.console (Console, print)
+use std.net (Address, NetError, accept, close, connection, listener, Net, read, send, receive, socket, stop, unbind, write)
 
-fn said(e: NetError) -> str <alloc> {
+fn said(e: NetError) -> str <Alloc> {
   match e {
     .failed((address, m)) { m }
     .unknown_host(h) { \"unknown host\" }
@@ -197,7 +197,7 @@ fn said(e: NetError) -> str <alloc> {
   }
 }
 
-fn main() <console, net, alloc> {
+fn main() <Console, Net, Alloc> {
   c = connection(1)
   match write(c, \"SHOULD NOT APPEAR\\n\".bytes) {
     .ok(u) { print(\"wrote\") }

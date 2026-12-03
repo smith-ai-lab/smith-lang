@@ -1,9 +1,9 @@
 use std.bits (bit_and)
-use std.console (console, print)
+use std.console (Console, print)
 use std.int (wrapping_add)
 use std.list (push)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   a: Byte = 250
   mut xs: List[Byte] = []
   push(mut xs, wrapping_add(a, 10))

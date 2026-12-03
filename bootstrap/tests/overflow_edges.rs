@@ -57,7 +57,7 @@ fn printed(source: &str) -> String {
 
 /// A program that reads each value as a `u64` of JSON, and what it prints.
 fn json(values: &[u128]) -> (String, String) {
-    let mut source = "use std.console (console, print)\nuse std.deserialize (ReadError)\nuse std.json (describe, from_json)\n\nfn whole(s: str) <console, alloc> {\n  r: Result[u64, ReadError] = from_json(s)\n  match r {\n    .ok(n) { print(\"{n}\") }\n    .err(e) { print(describe(e)) }\n  }\n}\n\nfn main() <console, alloc> {\n".to_string();
+    let mut source = "use std.console (Console, print)\nuse std.deserialize (ReadError)\nuse std.json (describe, from_json)\n\nfn whole(s: str) <Console, Alloc> {\n  r: Result[u64, ReadError] = from_json(s)\n  match r {\n    .ok(n) { print(\"{n}\") }\n    .err(e) { print(describe(e)) }\n  }\n}\n\nfn main() <Console, Alloc> {\n".to_string();
     let mut said = String::new();
     for v in values {
         source += &format!("  whole(\"{v}\")\n");
@@ -83,7 +83,7 @@ fn a_whole_number_of_json_near_the_greatest_u64_is_read_exactly_when_it_fits() {
 /// most dots there may be, and a number that does not fit is no option, which
 /// leaves the 1 there is when nothing is said.
 fn dns(values: &[u128]) -> (String, String) {
-    let mut source = "use std.console (console, print)\nuse std.dns (config)\n\nfn dots(s: str) <console, alloc> {\n  print(\"{config(s.bytes).dots}\")\n}\n\nfn main() <console, alloc> {\n".to_string();
+    let mut source = "use std.console (Console, print)\nuse std.dns (config)\n\nfn dots(s: str) <Console, Alloc> {\n  print(\"{config(s.bytes).dots}\")\n}\n\nfn main() <Console, Alloc> {\n".to_string();
     let mut said = String::new();
     for v in values {
         source += &format!("  dots(\"options ndots:{v}\\n\")\n");
@@ -102,12 +102,12 @@ fn an_option_of_dns_near_the_greatest_nat_is_taken_exactly_when_it_fits() {
 
 /// The bytes of a text with each `~` a carriage return, which a text of Smith
 /// has no escape for, and the functions that show what `std.http1` reads.
-const HTTP1: &str = "use std.console (console, print)\nuse std.http1 (Body, Read, body_of, chunk, request_head)\nuse std.list (freeze, push)\n\nfn wire(s: str) -> List[Byte] <alloc> {\n  mut made: List[Byte] = []\n  loop i in 0..s.size {\n    b = s[i]\n    push(mut made, if b == '~' { 13 } else { b })\n  }\n  made\n}\n\nfn length(s: str) <console, alloc> {\n  match request_head(freeze(wire(s))) {\n    .complete((h, used)) {\n      match body_of(h.headers) {\n        .ok(.length(n)) { print(\"{n}\") }\n        .ok(_) { print(\"no length\") }\n        .err(why) { print(why) }\n      }\n    }\n    .incomplete { print(\"incomplete\") }\n    .refused(why) { print(why) }\n  }\n}\n\nfn piece(s: str) <console, alloc> {\n  match chunk(freeze(wire(s)), limit: 18446744073709551615) {\n    .complete((c, used)) { print(\"complete\") }\n    .incomplete { print(\"incomplete\") }\n    .refused(why) { print(why) }\n  }\n}\n\n";
+const HTTP1: &str = "use std.console (Console, print)\nuse std.http1 (Body, Read, body_of, chunk, request_head)\nuse std.list (freeze, push)\n\nfn wire(s: str) -> List[Byte] <Alloc> {\n  mut made: List[Byte] = []\n  loop i in 0..s.size {\n    b = s[i]\n    push(mut made, if b == '~' { 13 } else { b })\n  }\n  made\n}\n\nfn length(s: str) <Console, Alloc> {\n  match request_head(freeze(wire(s))) {\n    .complete((h, used)) {\n      match body_of(h.headers) {\n        .ok(.length(n)) { print(\"{n}\") }\n        .ok(_) { print(\"no length\") }\n        .err(why) { print(why) }\n      }\n    }\n    .incomplete { print(\"incomplete\") }\n    .refused(why) { print(why) }\n  }\n}\n\nfn piece(s: str) <Console, Alloc> {\n  match chunk(freeze(wire(s)), limit: 18446744073709551615) {\n    .complete((c, used)) { print(\"complete\") }\n    .incomplete { print(\"incomplete\") }\n    .refused(why) { print(why) }\n  }\n}\n\n";
 
 /// A program that reads each value as the `content-length` of a request, and
 /// what it prints.
 fn lengths(values: &[u128]) -> (String, String) {
-    let mut source = format!("{HTTP1}fn main() <console, alloc> {{\n");
+    let mut source = format!("{HTTP1}fn main() <Console, Alloc> {{\n");
     let mut said = String::new();
     for v in values {
         source += &format!("  length(\"GET / HTTP/1.1~\\nHost: a~\\nContent-Length: {v}~\\n~\\n\")\n");
@@ -134,7 +134,7 @@ fn a_content_length_of_http1_near_the_greatest_nat_is_read_exactly_when_it_fits(
 /// too long, and one whose end fits waits for more bytes. A size that is no
 /// `Nat` is too large.
 fn chunks(values: &[u128]) -> (String, String) {
-    let mut source = format!("{HTTP1}fn main() <console, alloc> {{\n");
+    let mut source = format!("{HTTP1}fn main() <Console, Alloc> {{\n");
     let mut said = String::new();
     for v in values {
         let hex = format!("{v:x}");

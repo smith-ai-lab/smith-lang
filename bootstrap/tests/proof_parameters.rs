@@ -194,7 +194,7 @@ fn program_of(lowering: Lowered, source: &str) -> smith::scalar::Program {
 fn calls(o: &Owing) -> [String; 3] {
     let t = o.ty;
     let (owed, tested) = (&o.owed, &o.tested);
-    let main = "fn main() <console, alloc> {\n  print(\"{f(1, 2)}\")\n}\n";
+    let main = "fn main() <Console, Alloc> {\n  print(\"{f(1, 2)}\")\n}\n";
     [
         with_header(format!(
             "fn g(x: {t}, y: {t}, p: {owed}) -> {t} {{ x }}\n\nfn f(x: {t}, y: {t}) -> {t} {{\n  match check({tested}) {{\n    .some(q) {{ g(y, x, q) }}\n    .none {{ 0 }}\n  }}\n}}\n\n{main}"
@@ -228,7 +228,7 @@ fn a_call_compiles_exactly_when_the_proof_passed_is_of_the_statement_with_the_ar
         let (t, owed, tested) = (o.ty, &o.owed, &o.tested);
         let outer = swapped(owed);
         let nested = with_header(format!(
-            "fn g(x: {t}, y: {t}, p: {owed}) -> {t} {{ x }}\n\nfn f(x: {t}, y: {t}) -> {t} {{\n  if {outer} {{\n    match check({tested}) {{\n      .some(q) {{ g(y, x, q) }}\n      .none {{ 0 }}\n    }}\n  }} else {{ 0 }}\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{f(1, 2)}}\")\n}}\n"
+            "fn g(x: {t}, y: {t}, p: {owed}) -> {t} {{ x }}\n\nfn f(x: {t}, y: {t}) -> {t} {{\n  if {outer} {{\n    match check({tested}) {{\n      .some(q) {{ g(y, x, q) }}\n      .none {{ 0 }}\n    }}\n  }} else {{ 0 }}\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f(1, 2)}}\")\n}}\n"
         ));
         assert_eq!(accepted(&nested), ok, "for\n{nested}\nand\n{requires}");
         if ok {
@@ -243,7 +243,7 @@ fn a_proof_left_out_where_arith_is_the_default_is_built_from_what_is_known(part:
     generate::check_part(132, 80, part, 6, owing, |o| {
         let t = o.ty;
         let (owed, tested) = (&o.owed, &o.tested);
-        let main = "fn main() <console, alloc> {\n  print(\"{f(1, 2)}\")\n}\n";
+        let main = "fn main() <Console, Alloc> {\n  print(\"{f(1, 2)}\")\n}\n";
         let program = |callee: &str, call: &str| {
             with_header(format!(
                 "{callee}\n\nfn f(x: {t}, y: {t}) -> {t} {{\n  if {tested} {{ {call} }} else {{ 0 }}\n}}\n\n{main}"
@@ -285,7 +285,7 @@ fn a_proof_a_call_gives_is_passed_on_and_the_program_is_the_one_without_proofs(p
     generate::check_part(133, 80, part, 6, owing, |o| {
         let t = o.ty;
         let (owed, tested) = (&o.owed, &o.tested);
-        let main = "fn main() <console, alloc> {\n  print(\"{f(1, 2)}\")\n}\n";
+        let main = "fn main() <Console, Alloc> {\n  print(\"{f(1, 2)}\")\n}\n";
         let keep = format!("fn keep(x: {t}, y: {t}, p: {owed}) -> {owed} {{ p }}");
         let need = format!("fn need(x: {t}, y: {t}, p: {owed}) -> {t} {{ x }}");
         let held = with_header(format!(
@@ -329,7 +329,7 @@ fn a_proof_that_is_not_passed_or_not_a_proof_or_picked_by_is_refused_with_its_na
         let t = o.ty;
         let owed = &o.owed;
         let head = format!("fn g(x: {t}, y: {t}, proof: {owed}) -> {t} {{ x }}\n\n");
-        let main = "fn main() <console, alloc> {\n  print(\"{f(1, 2)}\")\n}\n";
+        let main = "fn main() <Console, Alloc> {\n  print(\"{f(1, 2)}\")\n}\n";
         let program = |body: &str| {
             with_header(format!(
                 "{head}fn f(x: {t}, y: {t}) -> {t} {{\n{body}\n}}\n\n{main}"
@@ -360,7 +360,7 @@ fn a_proof_that_is_not_passed_or_not_a_proof_or_picked_by_is_refused_with_its_na
 fn a_function_that_gives_a_proof_and_carries_an_effect_is_refused() {
     let source = |step: &str| {
         with_header(format!(
-            "fn noisy(n: Nat) -> Nat <console, alloc> {{\n  print(\"{{n}}\")\n  n\n}}\n\nfn keep(a: Nat, p: a > 0) -> a > 0 {{\n{step}\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{1}}\")\n}}\n"
+            "fn noisy(n: Nat) -> Nat <Console, Alloc> {{\n  print(\"{{n}}\")\n  n\n}}\n\nfn keep(a: Nat, p: a > 0) -> a > 0 {{\n{step}\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{1}}\")\n}}\n"
         ))
     };
     assert!(accepted(&source("  p")), "{:?}", check(source("  p").as_bytes()));
@@ -371,7 +371,7 @@ fn a_function_that_gives_a_proof_and_carries_an_effect_is_refused() {
 /// proves is a fact after the call, so the division that needs it is proven.
 fn a_proof_of_a_check_is_a_fact_after_a_call_that_gives_it_back() {
     let source = with_header(
-        "fn keep(a: Byte, p: a > 0) -> a > 0 { p }\n\nfn use_it(a: Byte) -> Byte {\n  match check(a > 0) {\n    .some(p) {\n      keep(a, p)\n      255 / a\n    }\n    .none { 0 }\n  }\n}\n\nfn main() <console, alloc> {\n  print(\"{use_it(5)}\")\n  print(\"{use_it(0)}\")\n}\n"
+        "fn keep(a: Byte, p: a > 0) -> a > 0 { p }\n\nfn use_it(a: Byte) -> Byte {\n  match check(a > 0) {\n    .some(p) {\n      keep(a, p)\n      255 / a\n    }\n    .none { 0 }\n  }\n}\n\nfn main() <Console, Alloc> {\n  print(\"{use_it(5)}\")\n  print(\"{use_it(0)}\")\n}\n"
             .to_string(),
     );
     let program = lowered(&source);
@@ -383,7 +383,7 @@ fn a_proof_of_a_check_is_a_fact_after_a_call_that_gives_it_back() {
 /// is a parameter, and a proof a function is given is one it passes on.
 fn a_proof_parameter_is_a_fact_in_the_function_and_a_proof_to_pass_on() {
     let source = with_header(
-        "fn first(xs: List[Byte], p: xs.size > 0) -> Byte { xs[0] }\n\nfn second_first(xs: List[Byte], p: xs.size > 0) -> Byte { first(xs, p) }\n\nfn lone(xs: List[Byte]) -> Byte {\n  match check(xs.size > 0) {\n    .some(q) { second_first(xs, q) }\n    .none { 0 }\n  }\n}\n\nfn main() <console, alloc> {\n  xs: List[Byte] = [7, 8]\n  print(\"{lone(xs)}\")\n  print(\"{first(xs)}\")\n}\n"
+        "fn first(xs: List[Byte], p: xs.size > 0) -> Byte { xs[0] }\n\nfn second_first(xs: List[Byte], p: xs.size > 0) -> Byte { first(xs, p) }\n\nfn lone(xs: List[Byte]) -> Byte {\n  match check(xs.size > 0) {\n    .some(q) { second_first(xs, q) }\n    .none { 0 }\n  }\n}\n\nfn main() <Console, Alloc> {\n  xs: List[Byte] = [7, 8]\n  print(\"{lone(xs)}\")\n  print(\"{first(xs)}\")\n}\n"
             .to_string(),
     );
     // `first(xs)` with no proof passed is refused, as `p` has no default.
@@ -414,7 +414,7 @@ fn a_proof_of_a_statement_that_names_a_var_is_refused_with_the_name_of_the_var()
         };
         let source = |bound: &str, passed: &str| {
             with_header(format!(
-                "{keep}\n\nfn f(m: Nat) -> Nat {{\n  {bound}\n  match check(m {op} {n}) {{\n    .some(p) {{\n      {drop}keep({passed}, p)\n      1\n    }}\n    .none {{ 0 }}\n  }}\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{f(1)}}\")\n}}\n"
+                "{keep}\n\nfn f(m: Nat) -> Nat {{\n  {bound}\n  match check(m {op} {n}) {{\n    .some(p) {{\n      {drop}keep({passed}, p)\n      1\n    }}\n    .none {{ 0 }}\n  }}\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f(1)}}\")\n}}\n"
             ))
         };
         refused(&source("mut n = m", "n"), "`n`");
@@ -430,7 +430,7 @@ fn a_proof_of_a_statement_that_names_a_var_is_refused_with_the_name_of_the_var()
 /// calls it and binds what it gives, and the program is never lowered.
 fn a_proof_function_that_is_refused_is_one_error_and_never_reaches_the_lowering() {
     let source = with_header(
-        "fn more(a: Nat, p: a > 3) -> a > 2 { arith(p) }\n\nfn need(a: Nat) -> Nat\n  requires a > 2\n{ a }\n\nfn f(a: Nat) -> Nat {\n  match check(a > 3) {\n    .some(p) {\n      q = more(a, p)\n      need(a)\n    }\n    .none { 0 }\n  }\n}\n\nfn main() <console, alloc> {\n  print(\"{f(5)}\")\n}\n"
+        "fn more(a: Nat, p: a > 3) -> a > 2 { arith(p) }\n\nfn need(a: Nat) -> Nat\n  requires a > 2\n{ a }\n\nfn f(a: Nat) -> Nat {\n  match check(a > 3) {\n    .some(p) {\n      q = more(a, p)\n      need(a)\n    }\n    .none { 0 }\n  }\n}\n\nfn main() <Console, Alloc> {\n  print(\"{f(5)}\")\n}\n"
             .to_string(),
     );
     refused(&source, "`arith`");
@@ -440,7 +440,7 @@ fn a_proof_function_that_is_refused_is_one_error_and_never_reaches_the_lowering(
 /// A function that gives a proof lists no effect, and is told why.
 fn a_function_that_gives_a_proof_with_an_effect_listed_is_refused_saying_why() {
     let source = with_header(
-        "fn bad(a: Nat, p: a > 0) -> a > 0 <console> { p }\n\nfn main() <console, alloc> {\n  print(\"{1}\")\n}\n"
+        "fn bad(a: Nat, p: a > 0) -> a > 0 <Console> { p }\n\nfn main() <Console, Alloc> {\n  print(\"{1}\")\n}\n"
             .to_string(),
     );
     refused(&source, "carries no effect");
@@ -452,7 +452,7 @@ fn a_function_that_gives_a_proof_with_an_effect_listed_is_refused_saying_why() {
 fn a_name_bound_to_a_proof_is_read_when_arith_may_use_it_and_not_otherwise() {
     let source = |tail: &str| {
         with_header(format!(
-            "fn more(a: Nat, p: a == 3) -> a + 1 == 4 {{ arith(p) }}\n\nfn need(a: Nat) -> Nat\n  requires a > 2\n{{ a }}\n\nfn f(a: Nat) -> Nat {{\n  match check(a == 3) {{\n    .some(p) {{\n      q = more(a, p)\n      {tail}\n    }}\n    .none {{ 0 }}\n  }}\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{f(3)}}\")\n}}\n"
+            "fn more(a: Nat, p: a == 3) -> a + 1 == 4 {{ arith(p) }}\n\nfn need(a: Nat) -> Nat\n  requires a > 2\n{{ a }}\n\nfn f(a: Nat) -> Nat {{\n  match check(a == 3) {{\n    .some(p) {{\n      q = more(a, p)\n      {tail}\n    }}\n    .none {{ 0 }}\n  }}\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f(3)}}\")\n}}\n"
         ))
     };
     let used = source("need(a)");

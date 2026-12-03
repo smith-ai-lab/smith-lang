@@ -25,11 +25,11 @@ fn hypot(a: f32, b: f32) -> f32 {
 A name may be bound to another name, or to a call.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 fn shout() -> str { "hey" }
 
-fn main() <console> {
+fn main() <Console> {
   word = shout()
   same = word
   print(same)
@@ -43,9 +43,9 @@ This prints `hey`.
 A binding may state its type, written as a parameter's is, with a colon after the name.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   word: str = "typed"
   print(word)
 }
@@ -54,9 +54,9 @@ fn main() <console> {
 This prints `typed`. Most bindings do not state their type, because what the body says already settles it, as [Inference](inference.md) shows, and `word = "typed"` means the same. A value of another type is refused.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   word: str = 5
   print(word)
 }
@@ -69,9 +69,9 @@ This gives "this is a number, where text is needed".
 A name is never defined where it can already be used, so there is no shadowing, and it keeps its value. Binding it again, or assigning to it, is refused.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   word = "first"
   word = "second"
   print(word)
@@ -94,9 +94,9 @@ fn shout(word: str) -> str {
 A name can be used only after the line that defines it.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   print(word)
   word = "late"
 }
@@ -107,9 +107,9 @@ This gives "there is no name `word` defined before this in `main`".
 A name defined inside a block, such as the block of an [`if`](if.md), can be used only inside that block.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   if true { inner = "here" }
   print(inner)
 }
@@ -158,11 +158,11 @@ fn mended(x: str) -> str {
 A statement that is not the last of its block has the value `()`, or it is refused. A call whose value is a `str`, a `Result`, or anything but `()`, written alone on a line, is a value that nothing uses.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 fn shout() -> str { "hey" }
 
-fn main() <console> {
+fn main() <Console> {
   shout()
   print("done")
 }
@@ -173,11 +173,11 @@ This gives "this gives a `str`, which nothing uses", with the fix "bind it to a 
 `_ = e` throws a value away on purpose. `_` is no name: it defines nothing, and any number of them may stand in a block.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 fn shout() -> str { "hey" }
 
-fn main() <console> {
+fn main() <Console> {
   _ = shout()
   _ = shout()
   print("done")

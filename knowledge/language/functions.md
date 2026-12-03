@@ -28,9 +28,9 @@ A call writes the name and an argument for each parameter, in order. `area(2.0, 
 A body is a block, and the last expression of a block is its value, so `area` gives `w * h`. A block may have several lines. Each line is a statement, and the last one is the value.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn echo(text: str) -> str <console> {
+fn echo(text: str) -> str <Console> {
   print(text)
   text
 }
@@ -38,16 +38,16 @@ fn echo(text: str) -> str <console> {
 
 `echo("hi")` prints `hi` and gives `"hi"`.
 
-A function that does something outside itself says so after its type, as `<console>` does here. That is an [effect](effects.md).
+A function that does something outside itself says so after its type, as `<Console>` does here. That is an [effect](effects.md).
 
 ## A function that gives nothing
 
 A function with nothing to give leaves out `->` and the type. Its body gives nothing, and so does a call to it.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn say(text: str) <console> {
+fn say(text: str) <Console> {
   print(text)
   print(text)
 }
@@ -86,14 +86,14 @@ fn first(a: str, b: str) -> str { a }
 Arguments are evaluated from left to right, in the order they are written.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn noisy(text: str) -> str <console> {
+fn noisy(text: str) -> str <Console> {
   print(text)
   text
 }
 
-fn main() <console> {
+fn main() <Console> {
   print(first(noisy("one"), noisy("two")))
 }
 ```
@@ -105,15 +105,15 @@ This prints `one`, `two`, and `one`.
 A list of parameters is split by `;`. A parameter before it is given by position or by name, as in Python, and one after it only by name. A list with no `;` is all before it.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn show(label: str; n: str = "x", m: str = "y") <console> {
+fn show(label: str; n: str = "x", m: str = "y") <Console> {
   print(label)
   print(n)
   print(m)
 }
 
-fn main() <console> {
+fn main() <Console> {
   show("a", m: "Z")
 }
 ```
@@ -160,7 +160,7 @@ fn scale(x: f32; by: f32 = 2.0) -> f32 { x * by }
 A parameter before `;` may have a default too, and is then left out from the end, as the last of the parameters by position.
 
 ```
-fn greet(name: str, greeting: str = "hello") -> str <alloc> { "{greeting} {name}" }
+fn greet(name: str, greeting: str = "hello") -> str <Alloc> { "{greeting} {name}" }
 ```
 
 `greet("Ada")` is `"hello Ada"`, and `greet("Ada", "hi")` is `"hi Ada"`.
@@ -169,12 +169,12 @@ Three rules keep defaults simple.
 
 - Among the parameters by position, those with defaults come after those without. The one exception is a final parameter before `;` that takes a function, described under [`with`](with.md). `fn f(a: str = "p", b: str)` is refused: "`b` has no default, and comes after `a`, which has one", with the fix "move `b` before `a`, or give it a default". The parameters after `;` are given by name, so they stand in any order.
 - A default is a fixed value. It is an expression that uses no parameter, and it is worked out when the program is built, so it never depends on when or where the call happens. `fn tag(label: str, n: str = label)` is refused: "a default uses no parameter, and `label` is one".
-- A default carries no effect. A list that holds elements needs `alloc`, so `fn f(a: List[u8] = [1, 2])`, with a call of `f()` in `main`, is refused: "a default carries no effect, and a list that holds elements needs the `alloc` effect", at the `[`. So is a text that holds an expression, and so is a call of a function that needs `alloc`, as `copy([])` of `std.list`. `[]` needs none, and is allowed.
+- A default carries no effect. A list that holds elements needs `Alloc`, so `fn f(a: List[u8] = [1, 2])`, with a call of `f()` in `main`, is refused: "a default carries no effect, and a list that holds elements needs the `Alloc` effect", at the `[`. So is a text that holds an expression, and so is a call of a function that needs `Alloc`, as `copy([])` of `std.list`. `[]` needs none, and is allowed.
 
 The default of a parameter that takes a function is a lambda. It uses no parameter, as any default, and it carries the effects that the type of the parameter lists and no other, since the function that is given it calls it under them.
 
 ```
-fn p(body: fn() <markup> = { }; inside: str = "", class: str = "") <markup> { ... }
+fn p(body: fn() <Markup> = { }; inside: str = "", class: str = "") <Markup> { ... }
 ```
 
 `p(class: "x")` and `p() { ... }` both call it, and a call that leaves `body` out gets `{ }` where the call is written. A function that takes a function cannot be passed as a value yet, with a default or without one.
@@ -186,9 +186,9 @@ The compiler fills in a missing argument where the call is written. The function
 A function may be called above the place where it is written.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   print(before())
 }
 
@@ -229,7 +229,7 @@ fn first(
 | --- | --- |
 | `fn f(a: T, b: U) -> V { e }` | A function that gives a `V` |
 | `fn f(a: T) { e }` | A function that gives nothing |
-| `fn f(a: T) -> V <console> { e }` | A function with an effect |
+| `fn f(a: T) -> V <Console> { e }` | A function with an effect |
 | `f(x, y)` | A call with arguments by position |
 | `fn f(a: T; b: U) -> V { e }` | A function whose `a` is given by position or by name and `b` by name |
 | `f(x, b: y)` and `f(x, c: z, b: y)` | A call with arguments by name after those by position, in any order |

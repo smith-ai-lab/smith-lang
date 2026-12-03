@@ -1,11 +1,11 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Node {
   value: u8
   kids: List[Node]
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   a = Node(value: 0, kids: [Node(value: 1, kids: []), Node(value: 1, kids: [])])
   b = Node(value: 0, kids: [Node(value: 1, kids: []), Node(value: 2, kids: [])])
   c = Node(value: 0, kids: [Node(value: 1, kids: []), Node(value: 1, kids: [])])

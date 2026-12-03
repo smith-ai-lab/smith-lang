@@ -267,7 +267,7 @@ fn peek(r: Rd) -> Shape {
     helper(
         &mut out,
         &format!(
-            "fn step(r: Rd, line: str) -> Rd <alloc> {{
+            "fn step(r: Rd, line: str) -> Rd <Alloc> {{
   at = if r.at < r.shapes.size {{ r.at + 1 }} else {{ r.at }}
   if r.log {{ {} }} else {{ {} }}
 }}",
@@ -278,7 +278,7 @@ fn peek(r: Rd) -> Shape {
     helper(
         &mut out,
         &format!(
-            "fn stepa(r: Rd, line: str, arg: str) -> Rd <alloc> {{
+            "fn stepa(r: Rd, line: str, arg: str) -> Rd <Alloc> {{
   at = if r.at < r.shapes.size {{ r.at + 1 }} else {{ r.at }}
   if r.log {{ {} }} else {{ {} }}
 }}",
@@ -289,7 +289,7 @@ fn peek(r: Rd) -> Shape {
     helper(
         &mut out,
         &format!(
-            "fn note(r: Rd, line: str) -> Rd <alloc> {{
+            "fn note(r: Rd, line: str) -> Rd <Alloc> {{
   if r.log {{ {} }} else {{ r }}
 }}",
             rd(&[("asked", "\"{r.asked}{line}\\n\"")])
@@ -298,7 +298,7 @@ fn peek(r: Rd) -> Shape {
     helper(
         &mut out,
         &format!(
-            "fn notea(r: Rd, line: str, arg: str) -> Rd <alloc> {{
+            "fn notea(r: Rd, line: str, arg: str) -> Rd <Alloc> {{
   if r.log {{ {} }} else {{ r }}
 }}",
             rd(&[("asked", "\"{r.asked}{line} {arg}\\n\"")])
@@ -342,7 +342,7 @@ fn peek(r: Rd) -> Shape {
     );
     helper(
         &mut out,
-        "fn named(r: Rd, name: str) -> Rd <alloc> {
+        "fn named(r: Rd, name: str) -> Rd <Alloc> {
   if r.log { set(r, \"{parent(r)}.{name}\") } else { r }
 }",
     );
@@ -401,7 +401,7 @@ fn peek(r: Rd) -> Shape {
     helper(
         &mut out,
         &format!(
-            "fn next(r: Rd) -> Rd <alloc> {{
+            "fn next(r: Rd) -> Rd <Alloc> {{
   if r.log {{
     match r.depth {{
 {arms}      _ {{ r }}
@@ -412,7 +412,7 @@ fn peek(r: Rd) -> Shape {
     );
     helper(
         &mut out,
-        "fn casing(r: Rd, name: str) -> Rd <alloc> {
+        "fn casing(r: Rd, name: str) -> Rd <Alloc> {
   if r.log {
     e = enter(r)
     set(e, \"{parent(e)}/{name}\")
@@ -427,7 +427,7 @@ fn peek(r: Rd) -> Shape {
     );
     helper(
         &mut out,
-        "fn show(e: ReadError) -> str <alloc> {
+        "fn show(e: ReadError) -> str <Alloc> {
   match e.problem {
     .malformed { \"malformed\" }
     .missing(n) { \"missing {n}\" }
@@ -443,7 +443,7 @@ fn peek(r: Rd) -> Shape {
     // What each function does: the shape it takes, and what it gives.
     let simple = |name: &str, of: &str, shape: &str, value: &str| {
         format!(
-            "  fn {name}(r: mut Rd) -> Result[{of}, ReadError] <alloc> {{
+            "  fn {name}(r: mut Rd) -> Result[{of}, ReadError] <Alloc> {{
     match peek(r) {{
       {shape} {{
         got: Result[{of}, ReadError] = Result.ok({value})
@@ -467,7 +467,7 @@ fn peek(r: Rd) -> Shape {
     out.push_str(&simple("text", "str", ".text(v)", "v"));
     out.push_str(&simple("nothing", "()", ".nothing", "()"));
     out.push_str(
-        "  fn raw(r: mut Rd, of: str) -> Result[Slice[Byte], ReadError] <alloc> {
+        "  fn raw(r: mut Rd, of: str) -> Result[Slice[Byte], ReadError] <Alloc> {
     match peek(r) {
       .text(v) {
         got: Result[Slice[Byte], ReadError] = Result.ok(v.bytes)
@@ -484,7 +484,7 @@ fn peek(r: Rd) -> Shape {
 ",
     );
     out.push_str(
-        "  fn present(r: mut Rd) -> Result[bool, ReadError] <alloc> {
+        "  fn present(r: mut Rd) -> Result[bool, ReadError] <Alloc> {
     match peek(r) {
       .present {
         got: Result[bool, ReadError] = Result.ok(true)
@@ -503,7 +503,7 @@ fn peek(r: Rd) -> Shape {
       }
     }
   }
-  fn sequence(r: mut Rd) -> Result[(), ReadError] <alloc> {
+  fn sequence(r: mut Rd) -> Result[(), ReadError] <Alloc> {
     match peek(r) {
       .sequence(n) {
         got: Result[(), ReadError] = Result.ok(())
@@ -517,7 +517,7 @@ fn peek(r: Rd) -> Shape {
       }
     }
   }
-  fn more(r: mut Rd) -> Result[bool, ReadError] <alloc> {
+  fn more(r: mut Rd) -> Result[bool, ReadError] <Alloc> {
     match peek(r) {
       .end_sequence {
         got: Result[bool, ReadError] = Result.ok(false)
@@ -531,7 +531,7 @@ fn peek(r: Rd) -> Shape {
       }
     }
   }
-  fn tuple(r: mut Rd, size: Nat) -> Result[(), ReadError] <alloc> {
+  fn tuple(r: mut Rd, size: Nat) -> Result[(), ReadError] <Alloc> {
     match peek(r) {
       .tuple(n) {
         if n == size {
@@ -551,7 +551,7 @@ fn peek(r: Rd) -> Shape {
       }
     }
   }
-  fn end_tuple(r: mut Rd) -> Result[(), ReadError] <alloc> {
+  fn end_tuple(r: mut Rd) -> Result[(), ReadError] <Alloc> {
     match peek(r) {
       .end_tuple {
         got: Result[(), ReadError] = Result.ok(())
@@ -565,7 +565,7 @@ fn peek(r: Rd) -> Shape {
       }
     }
   }
-  fn structure(r: mut Rd, name: str) -> Result[(), ReadError] <alloc> {
+  fn structure(r: mut Rd, name: str) -> Result[(), ReadError] <Alloc> {
     match peek(r) {
       .structure(n) {
         if n == name {
@@ -585,7 +585,7 @@ fn peek(r: Rd) -> Shape {
       }
     }
   }
-  fn field(r: mut Rd) -> Result[Option[str], ReadError] <alloc> {
+  fn field(r: mut Rd) -> Result[Option[str], ReadError] <Alloc> {
     match peek(r) {
       .field(n) {
         got: Result[Option[str], ReadError] = Result.ok(Option.some(n))
@@ -604,7 +604,7 @@ fn peek(r: Rd) -> Shape {
       }
     }
   }
-  fn unknown(r: mut Rd, name: str) -> Result[(), ReadError] <alloc> {
+  fn unknown(r: mut Rd, name: str) -> Result[(), ReadError] <Alloc> {
     if r.lenient {
       got: Result[(), ReadError] = Result.ok(())
       r = stepa(r, \"unknown\", name)
@@ -616,7 +616,7 @@ fn peek(r: Rd) -> Shape {
       got
     }
   }
-  fn case(r: mut Rd, of: str) -> Result[str, ReadError] <alloc> {
+  fn case(r: mut Rd, of: str) -> Result[str, ReadError] <Alloc> {
     match peek(r) {
       .case(n) {
         got: Result[str, ReadError] = Result.ok(n)
@@ -630,12 +630,12 @@ fn peek(r: Rd) -> Shape {
       }
     }
   }
-  fn end_case(r: mut Rd) -> Result[(), ReadError] <alloc> {
+  fn end_case(r: mut Rd) -> Result[(), ReadError] <Alloc> {
     got: Result[(), ReadError] = Result.ok(())
     r = leave(note(r, \"end_case\"))
     got
   }
-  fn fail(r: mut Rd, problem: Problem) -> ReadError <alloc> {
+  fn fail(r: mut Rd, problem: Problem) -> ReadError <Alloc> {
     got: ReadError = ReadError(path: path_of(r), problem: problem, line: 0, column: 0)
     r = note(r, \"fail\")
     got
@@ -656,7 +656,7 @@ fn a_struct_is_read_from_its_name_each_field_and_its_end() {
   y: Int
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   xs: List[Shape] = [Shape.structure(\"Point\"), Shape.field(\"x\"), Shape.signed(3), Shape.field(\"y\"), Shape.signed(4), Shape.end_structure]
   mut r = {}
   p: Result[Point, ReadError] = read(mut r)
@@ -684,7 +684,7 @@ fn a_rawjson_read_from_a_reader_of_another_format_is_the_bytes_of_its_text() {
     let source = with_import(
         &[("std.json", &["RawJson", "raw_text"])],
         &format!(
-            "{}fn main() <console, alloc> {{\n  xs: List[Shape] = [Shape.text(\"[1.50, 1e400]\")]\n  mut r = {}\n  v: Result[RawJson, ReadError] = read(mut r)\n  match v {{\n    .ok(x) {{ print(raw_text(x)) }}\n    .err(e) {{ print(show(e)) }}\n  }}\n}}\n",
+            "{}fn main() <Console, Alloc> {{\n  xs: List[Shape] = [Shape.text(\"[1.50, 1e400]\")]\n  mut r = {}\n  v: Result[RawJson, ReadError] = read(mut r)\n  match v {{\n    .ok(x) {{ print(raw_text(x)) }}\n    .err(e) {{ print(show(e)) }}\n  }}\n}}\n",
             reader(),
             fresh("xs", false, false)
         ),
@@ -709,7 +709,7 @@ fn a_rawjson_is_never_read_from_bytes_a_reader_gives_that_are_not_one_json_value
             let source = with_import(
                 &[("std.json", &["RawJson", "raw_text"])],
                 &format!(
-                    "{}fn main() <console, alloc> {{\n  xs: List[Shape] = [Shape.text(\"{text}\")]\n  mut r = {}\n  v: Result[RawJson, ReadError] = read(mut r)\n  match v {{\n    .ok(x) {{ print(\"ok {{raw_text(x)}}\") }}\n    .err(e) {{ print(\"err {{show(e)}}\") }}\n  }}\n}}\n",
+                    "{}fn main() <Console, Alloc> {{\n  xs: List[Shape] = [Shape.text(\"{text}\")]\n  mut r = {}\n  v: Result[RawJson, ReadError] = read(mut r)\n  match v {{\n    .ok(x) {{ print(\"ok {{raw_text(x)}}\") }}\n    .err(e) {{ print(\"err {{show(e)}}\") }}\n  }}\n}}\n",
                     reader(),
                     fresh("xs", false, false)
                 ),
@@ -924,7 +924,7 @@ fn definitions(defs: &Defs, own_impl: bool) -> String {
     if own_impl {
         out.push_str(
             "impl Deserialize[Celsius] {
-  fn read[R: Reader](from: mut R) -> Result[Celsius, ReadError] <alloc> {
+  fn read[R: Reader](from: mut R) -> Result[Celsius, ReadError] <Alloc> {
     n = Reader.signed(mut from)
     match n {
       .ok(d) { Result.ok(Celsius(degrees: d)) }
@@ -934,7 +934,7 @@ fn definitions(defs: &Defs, own_impl: bool) -> String {
 }
 
 impl Serialize[Celsius] {
-  fn write[W: Writer](value: Celsius, to: mut W) <alloc> { Writer.signed(mut to, value.degrees) }
+  fn write[W: Writer](value: Celsius, to: mut W) <Alloc> { Writer.signed(mut to, value.degrees) }
 }
 
 ",
@@ -976,7 +976,7 @@ fn case(g: &mut Gen, parts: Parts, own_impl: bool, log: bool, writes: bool) -> C
             ("std.serialize", write),
         ],
         &format!(
-            "{}{}{}fn main() <console, alloc> {{\n  xs: List[Shape] = [{}]\n  mut r = {}\n  v: Result[{}, ReadError] = ",
+            "{}{}{}fn main() <Console, Alloc> {{\n  xs: List[Shape] = [{}]\n  mut r = {}\n  v: Result[{}, ReadError] = ",
             reader(),
             serialize::log(),
             definitions(&defs, own_impl),
@@ -1097,7 +1097,7 @@ fn a_field_left_out_is_none_or_its_default_or_an_error_that_names_it() {
         }
         source.push_str("}\n\nstruct Wrap {\n  inner: Tool\n}\n\n");
         source.push_str(
-            "fn report(v: Result[Wrap, ReadError]) <console, alloc> {
+            "fn report(v: Result[Wrap, ReadError]) <Console, Alloc> {
   match v {
     .ok(x) {
       mut l = Log(lines: \"\")
@@ -1108,7 +1108,7 @@ fn a_field_left_out_is_none_or_its_default_or_an_error_that_names_it() {
   }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
 ",
         );
         let mut expected = String::new();
@@ -1203,7 +1203,7 @@ fn main() <console, alloc> {
 // A number that does not fit, and a shape that is not the one asked for.
 
 fn a_number_outside_its_type_is_range_with_the_types_name() {
-    let mut source = format!("{}fn main() <console, alloc> {{\n", reader());
+    let mut source = format!("{}fn main() <Console, Alloc> {{\n", reader());
     let mut expected = String::new();
     let mut at = 0;
     for (name, least, greatest) in INTS {
@@ -1380,7 +1380,7 @@ fn deserialize_and_reader_are_imported_with_use_and_are_not_in_the_prelude() {
         found.iter().any(|e| e.message.contains("`read`")),
         "{found:?}"
     );
-    let body = "struct Count {\n  n: u64\n}\n\nfn pass[R: Reader](r: mut R) <alloc> { }\n\nfn main() <alloc> {\n  mut c = Count(n: 0)\n  pass(mut c)\n}\n";
+    let body = "struct Count {\n  n: u64\n}\n\nfn pass[R: Reader](r: mut R) <Alloc> { }\n\nfn main() <Alloc> {\n  mut c = Count(n: 0)\n  pass(mut c)\n}\n";
     let bound = format!("\n{body}");
     let bound = bound.as_str();
     let found = errors(bound);
@@ -1400,7 +1400,7 @@ fn deserialize_and_reader_are_imported_with_use_and_are_not_in_the_prelude() {
         &format!(
             "{}{}",
             reader(),
-            "fn pass[R: Reader](r: mut R) <alloc> { }\n\nfn main() <alloc> {\n  xs: List[Shape] = [Shape.over]\n  mut c = RD\n  pass(mut c)\n}\n"
+            "fn pass[R: Reader](r: mut R) <Alloc> { }\n\nfn main() <Alloc> {\n  xs: List[Shape] = [Shape.over]\n  mut c = RD\n  pass(mut c)\n}\n"
                 .replace("RD", &fresh("xs", true, false))
         ),
     );
@@ -1409,14 +1409,14 @@ fn deserialize_and_reader_are_imported_with_use_and_are_not_in_the_prelude() {
 }
 
 fn a_program_that_never_reads_a_value_is_the_program_it_was() {
-    let items = "struct Point {\n  x: Int\n  y: Int\n}\n\nfn main() <console, alloc> {\n  p = Point(x: 3, y: 4)\n  print(\"{p.x} {p.y}\")\n}\n";
-    let base = format!("use std.console (console, print)\n\n{items}");
+    let items = "struct Point {\n  x: Int\n  y: Int\n}\n\nfn main() <Console, Alloc> {\n  p = Point(x: 3, y: 4)\n  print(\"{p.x} {p.y}\")\n}\n";
+    let base = format!("use std.console (Console, print)\n\n{items}");
     // The same program, with the module imported and everything that reads a
     // value defined, and a function that reads that nothing calls.
     let extended = with_import(
         &[],
         &format!(
-            "{}fn unused(r: Rd) -> Result[Point, ReadError] <alloc> {{\n  mut s = r\n  got: Result[Point, ReadError] = read(mut s)\n  got\n}}\n\n{items}",
+            "{}fn unused(r: Rd) -> Result[Point, ReadError] <Alloc> {{\n  mut s = r\n  got: Result[Point, ReadError] = read(mut s)\n  got\n}}\n\n{items}",
             reader()
         ),
     );

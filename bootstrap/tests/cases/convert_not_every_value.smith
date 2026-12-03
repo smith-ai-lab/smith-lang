@@ -1,7 +1,7 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 fn same_size(n: u32) -> i32 { Convert.convert(n) }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{same_size(7)}")
 }

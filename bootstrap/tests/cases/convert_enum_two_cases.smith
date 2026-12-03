@@ -1,11 +1,11 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 enum Pair {
   left: Byte
   right: Byte
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   n: Byte = 4
   p: Pair = Convert.convert(n)
   print("{p}")

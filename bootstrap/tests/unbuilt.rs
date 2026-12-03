@@ -91,7 +91,7 @@ const UNBUILT: &[Unbuilt] = &[
         parsed: true,
     },
     Unbuilt {
-        declares: "fn u{i}() -> Int <@gpu> { 1 }\n",
+        declares: "fn u{i}() -> Int <@Gpu> { 1 }\n",
         call: "u{i}()",
         parsed: false,
     },
@@ -173,7 +173,7 @@ fn written(g: &mut Gen, before: &str, runs: bool) -> (String, Vec<Pos>, String, 
         };
         let declares = one.declares.replace("{i}", &i.to_string());
         for (module, name) in [
-            ("std.console", "console"),
+            ("std.console", "Console"),
             ("std.int", "wrapping_add"),
             ("std.int", "wrapping_sub"),
         ] {
@@ -318,12 +318,12 @@ fn program_that_runs_unbuilt(g: &mut Gen) -> (Vec<u8>, Expected, Vec<Pos>) {
     source.push_str("\n}\n\n");
     let (more, mut places, calls, mut uses) = written(g, &source, true);
     source.push_str(&more);
-    source.push_str("\nfn main() <console, alloc> {\n  a = bad(1)\n");
+    source.push_str("\nfn main() <Console, Alloc> {\n  a = bad(1)\n");
     source.push_str(&calls);
     source.push_str("  print(\"{a}\")\n}\n");
     uses.entry("std.console".to_string())
         .or_default()
-        .extend(["console".to_string(), "print".to_string()]);
+        .extend(["Console".to_string(), "print".to_string()]);
     let head = header(&uses);
     // What is written is placed from the start of the text, and the lines of
     // the `use` lines move it all down.
@@ -352,10 +352,10 @@ fn what_is_not_built_and_is_used_gives_its_error_and_the_mistake_of_another_func
 /// A value that is not built is the value of a binding that is read, of a
 /// field, of a condition, and of an argument, and nothing is said of any.
 fn a_value_that_is_not_built_is_said_nothing_of_where_it_is_used() {
-    let before = "use std.console (console, print)\nuse std.int (wrapping_add)\n\nfn f() -> Int <console, alloc> {\n  x = ";
+    let before = "use std.console (Console, print)\nuse std.int (wrapping_add)\n\nfn f() -> Int <Console, Alloc> {\n  x = ";
     let source = format!(
         "{before}(1)(2)\n  y = x\n  a = if y == 2 {{ 1 }} else {{ 2 }}\n  b = wrapping_add(y, a)\n  print(\"{{y}}{{b}}\")\n  b\n}}\n\n\
-         fn main() <console, alloc> {{\n  print(\"{{f()}}\")\n}}\n"
+         fn main() <Console, Alloc> {{\n  print(\"{{f()}}\")\n}}\n"
     );
     let found = lower(source.as_bytes()).expect_err("an error");
     assert_eq!(found.len(), 1, "{found:?}");
@@ -367,8 +367,8 @@ fn a_value_that_is_not_built_is_said_nothing_of_where_it_is_used() {
 /// writes `u64`, and an error that needs a `u64` still says `u64`, as it does
 /// without that function.
 fn a_signature_that_is_not_built_does_not_change_how_a_later_error_names_a_type() {
-    let head = "use std.console (console, print)\nuse std.int (wrapping_mul)\n\nfn u0(n: Nat, a: ";
-    let main = "[n]Int) -> Int { 1 }\n\nfn main() <console, alloc> {\n  one: u64 = 1\n  two: Byte = 2\n  print(\"{wrapping_mul(one, ";
+    let head = "use std.console (Console, print)\nuse std.int (wrapping_mul)\n\nfn u0(n: Nat, a: ";
+    let main = "[n]Int) -> Int { 1 }\n\nfn main() <Console, Alloc> {\n  one: u64 = 1\n  two: Byte = 2\n  print(\"{wrapping_mul(one, ";
     let source = format!("{head}{main}two)}}\")\n}}\n");
     let mistake = Expected {
         at: pos_after(&format!("{head}{main}")),

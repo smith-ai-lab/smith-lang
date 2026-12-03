@@ -2,15 +2,15 @@ use std.bits (bit_and, shift_right)
 use std.instant (Duration, Instant, instant, milliseconds as span_ms)
 use std.int (clamp, wrapping_add, wrapping_mul)
 use std.list (push)
-use std.task (task, wait_for_time)
+use std.task (Tasks, wait_for_time)
 
-pub effect time {
+pub effect Time {
   pub fn now() -> Instant
   pub fn sleep(span: Duration)
 }
 
 // The eight bytes of a number, the low one first, as the kernel reads them.
-fn put(bytes: mut List[Byte], n: u64) <alloc> {
+fn put(bytes: mut List[Byte], n: u64) <Alloc> {
   loop i in 0..8 {
     push(mut bytes, bit_and(shift_right(n, 8 * i), 255))
   }
@@ -37,7 +37,7 @@ fn milliseconds(seconds: u64, nanoseconds: u64) -> u64 {
 
 // A reading of the clock past the end of what an `Instant` holds is taken for
 // that end.
-fn system_now() -> Instant <alloc> {
+fn system_now() -> Instant <Alloc> {
   mut stamp: List[Byte] = __reserve(16)
   put(mut stamp, 0)
   put(mut stamp, 0)
@@ -46,7 +46,7 @@ fn system_now() -> Instant <alloc> {
   instant(reading)
 }
 
-fn system_sleep(span: Duration) <alloc, task> {
+fn system_sleep(span: Duration) <Alloc, Tasks> {
   ms: u64 = span_ms(span)
   // A task that a scheduler runs waits for the time and lets the others run, and
   // any other call waits on the thread.

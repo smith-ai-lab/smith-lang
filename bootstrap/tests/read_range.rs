@@ -73,7 +73,7 @@ impl Range {
 }
 
 /// `use`s for what a program that reads JSON needs.
-const USES: &str = "use std.console (console, print)\nuse std.deserialize (ReadError)\nuse std.json (FromJson, from_json)\n\n";
+const USES: &str = "use std.console (Console, print)\nuse std.deserialize (ReadError)\nuse std.json (FromJson, from_json)\n\n";
 
 /// Each of the four numbers is read into `struct P { a: least..end }`, and is
 /// the number when it is in the range and `err` when it is not. The ranges of
@@ -81,12 +81,12 @@ const USES: &str = "use std.console (console, print)\nuse std.deserialize (ReadE
 fn a_number_read_into_a_range_is_read_exactly_when_it_is_in_the_range_at_both_ends_and_one_past() {
     generate::check(7941, 1, ranges, |rs| {
         let mut source = USES.to_string();
-        let mut main = String::from("fn main() <console, alloc> {\n");
+        let mut main = String::from("fn main() <Console, Alloc> {\n");
         let mut said = String::new();
         for (j, r) in rs.iter().enumerate() {
             source += &format!(
                 "struct P{j} {{ a: {}..{} }}\n\n\
-                 fn show{j}(r: Result[P{j}, ReadError]) -> str <alloc> {{\n  match r {{\n    \
+                 fn show{j}(r: Result[P{j}, ReadError]) -> str <Alloc> {{\n  match r {{\n    \
                  .ok(p) {{ \"{{p.a}}\" }}\n    .err(e) {{ \"err\" }}\n  }}\n}}\n\n",
                 r.least, r.end
             );
@@ -115,18 +115,18 @@ fn a_number_read_for_an_argument_of_a_function_called_by_call_is_held_to_the_ran
  {
     generate::check(7942, 1, ranges, |rs| {
         let mut source = format!(
-            "{USES}fn run[F, A, R](f: F, text: str) -> Option[R] <alloc>\n  \
+            "{USES}fn run[F, A, R](f: F, text: str) -> Option[R] <Alloc>\n  \
              requires Function[F, A, R]\n  requires FromJson[A]\n  requires Discard[A]\n{{\n  \
              r: Result[A, ReadError] = from_json(text)\n  match r {{\n    \
              .ok(args) {{ Option.some(Function.call(f, take args)) }}\n    .err(e) {{ Option.none }}\n  }}\n}}\n\n"
         );
-        let mut main = String::from("fn main() <console, alloc> {\n");
+        let mut main = String::from("fn main() <Console, Alloc> {\n");
         let mut said = String::new();
         for (j, r) in rs.iter().enumerate() {
             let (l, e) = (r.least, r.end);
             source += &format!(
                 "fn pick{j}(a: {l}..{e}, b: {l}..{e} = {l}) -> {l}..{e} {{ a }}\n\n\
-                 fn show{j}(o: Option[{l}..{e}]) -> str <alloc> {{\n  match o {{\n    \
+                 fn show{j}(o: Option[{l}..{e}]) -> str <Alloc> {{\n  match o {{\n    \
                  .some(v) {{ \"{{v}}\" }}\n    .none {{ \"none\" }}\n  }}\n}}\n\n"
             );
             for (k, n) in r.numbers().into_iter().enumerate() {
@@ -151,9 +151,9 @@ fn a_number_read_for_an_argument_of_a_function_called_by_call_is_held_to_the_ran
 fn every_executable_refuses_a_number_outside_the_range_it_is_read_into() {
     let source = format!(
         "{USES}struct P {{ a: 0..1000 }}\n\n\
-         fn show(r: Result[P, ReadError]) -> str <alloc> {{\n  match r {{\n    \
+         fn show(r: Result[P, ReadError]) -> str <Alloc> {{\n  match r {{\n    \
          .ok(p) {{ \"{{p.a}}\" }}\n    .err(e) {{ \"err\" }}\n  }}\n}}\n\n\
-         fn main() <console, alloc> {{\n  \
+         fn main() <Console, Alloc> {{\n  \
          r: Result[P, ReadError] = from_json(\"\\{{\\\"a\\\": 5000\\}}\")\n  \
          print(show(r))\n}}\n"
     );

@@ -169,13 +169,13 @@ fn main_text(p: &Pair, form: usize) -> String {
         .lines()
         .map(|l| (l.split(' ').nth(1).unwrap_or(""), l.to_string()))
         .collect();
-    lines.push(("std.console", "use std.console (console, print)".to_string()));
+    lines.push(("std.console", "use std.console (Console, print)".to_string()));
     lines.push(("std.int", "use std.int (wrapping_add)".to_string()));
     lines.sort();
     let head: String = lines.iter().map(|(_, l)| format!("{l}\n")).collect();
     format!(
         "{head}\nfn helper(n: i32) -> i32 {{ wrapping_add(n, 7) }}\n\n\
-         fn main() <console, alloc> {{\n  \
+         fn main() <Console, Alloc> {{\n  \
          print(\"{{{fa}({x})}} {{{ga}({x})}} {{{fb}({x})}} {{{gb}({x})}} {{helper({x})}}\")\n}}\n"
     )
 }
@@ -184,8 +184,8 @@ fn main_text(p: &Pair, form: usize) -> String {
 fn one_file(p: &Pair) -> String {
     let x = p.arg;
     format!(
-        "use std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\n\n{}{}fn helper(n: i32) -> i32 {{ wrapping_add(n, 7) }}\n\n\
-         fn main() <console, alloc> {{\n  \
+        "use std.console (Console, print)\nuse std.int (wrapping_add, wrapping_mul)\n\n{}{}fn helper(n: i32) -> i32 {{ wrapping_add(n, 7) }}\n\n\
+         fn main() <Console, Alloc> {{\n  \
          print(\"{{f0({x})}} {{g0({x})}} {{f1({x})}} {{g1({x})}} {{helper({x})}}\")\n}}\n",
         items(p, 0, false),
         items(p, 1, false)
@@ -300,20 +300,20 @@ fn aliases_a_function_two_traits_share_is_written_with_its_trait(part: u64) {
         let list = if t.lists { ", size" } else { "" };
         let x = t.arg;
         let main = format!(
-            "use shapes (S, TA, make{list})\nuse solids (TB)\nuse std.console (console, print)\n\n\
-             fn main() <console, alloc> {{\n  \
+            "use shapes (S, TA, make{list})\nuse solids (TB)\nuse std.console (Console, print)\n\n\
+             fn main() <Console, Alloc> {{\n  \
              print(\"{{TA.size(make({x}))}} {{TB.size(make({x}))}}\")\n}}\n"
         );
         let got = lower_project(main.as_bytes(), &files)
             .unwrap_or_else(|e| panic!("{e:?}\n{main}\n{files:?}"));
         let one = format!(
-            "use std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\n\n\
+            "use std.console (Console, print)\nuse std.int (wrapping_add, wrapping_mul)\n\n\
              struct S {{\n  w: i32\n}}\n\n\
              trait TA[X] {{\n  fn size_a(x: X) -> i32\n}}\n\n\
              impl TA[S] {{\n  fn size_a(x: S) -> i32 {{ wrapping_add(x.w, {ka}) }}\n}}\n\n\
              trait TB[X] {{\n  fn size_b(x: X) -> i32\n}}\n\n\
              impl TB[S] {{\n  fn size_b(x: S) -> i32 {{ wrapping_mul(x.w, {kb}) }}\n}}\n\n\
-             fn main() <console, alloc> {{\n  \
+             fn main() <Console, Alloc> {{\n  \
              print(\"{{size_a(S(w: {x}))}} {{size_b(S(w: {x}))}}\")\n}}\n"
         );
         let wanted = smith::lower(one.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{one}"));
@@ -344,56 +344,56 @@ const KINDS: usize = 8;
 /// The file with the mistake, where the error is, and what it mentions.
 fn placed(m: &Mistake) -> (String, Pos, &'static str) {
     let pad = "\n".repeat(m.pad);
-    let main = |code: &str| format!("fn main() <console, alloc> {{\n{code}  print(\"{{x}}\")\n}}\n");
+    let main = |code: &str| format!("fn main() <Console, Alloc> {{\n{code}  print(\"{{x}}\")\n}}\n");
     let (before, after, mentions): (String, String, &'static str) = match m.which {
         // An alias that the file defines.
         0 => (
             format!("{pad}use geo.util (f as "),
-            format!("g)\nuse std.console (console, print)\n\nfn g() -> i32 {{ 1 }}\n\n{}", main("  x = 1\n")),
+            format!("g)\nuse std.console (Console, print)\n\nfn g() -> i32 {{ 1 }}\n\n{}", main("  x = 1\n")),
             "`g`",
         ),
         // An alias that another listed name has.
         1 => (
-            format!("{pad}use geo.util (f, h)\nuse std.console (console, print)\nuse ui.util (f as "),
+            format!("{pad}use geo.util (f, h)\nuse std.console (Console, print)\nuse ui.util (f as "),
             format!("h)\n\n{}", main("  x = 1\n")),
             "`h`",
         ),
         // Two modules that are written alike.
         2 => (
-            format!("{pad}use geo.util\nuse std.console (console, print)\nuse ui."),
+            format!("{pad}use geo.util\nuse std.console (Console, print)\nuse ui."),
             format!("util\n\n{}", main("  x = 1\n")),
             "`util`",
         ),
         // A name written with a module that is not imported.
         3 => (
-            format!("{pad}use geo.util (f)\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  x = "),
+            format!("{pad}use geo.util (f)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {{\n  x = "),
             "ui.f(1)\n  print(\"{x}\")\n}\n".to_string(),
             "`ui`",
         ),
         // A function of two traits, written without the trait.
         4 => (
             format!(
-                "{pad}use shapes (S, TA, make, size)\nuse solids (TB)\nuse std.console (console, print)\n\n\
-                 fn main() <console, alloc> {{\n  x = "
+                "{pad}use shapes (S, TA, make, size)\nuse solids (TB)\nuse std.console (Console, print)\n\n\
+                 fn main() <Console, Alloc> {{\n  x = "
             ),
             "size(make(1))\n  print(\"{x}\")\n}\n".to_string(),
             "`size`",
         ),
         // A name the module keeps private, written with the module.
         5 => (
-            format!("{pad}use geo.util\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  x = util."),
+            format!("{pad}use geo.util\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {{\n  x = util."),
             "secret(1)\n  print(\"{x}\")\n}\n".to_string(),
             "`secret`",
         ),
         // A name the module does not have, written with the module.
         6 => (
-            format!("{pad}use geo.util\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  x = util."),
+            format!("{pad}use geo.util\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {{\n  x = util."),
             "nothing(1)\n  print(\"{x}\")\n}\n".to_string(),
             "`nothing`",
         ),
         // A module written as a name that is listed.
         _ => (
-            format!("{pad}use ui.util (f)\nuse std.console (console, print)\nuse geo.util as "),
+            format!("{pad}use ui.util (f)\nuse std.console (Console, print)\nuse geo.util as "),
             format!("f\n\n{}", main("  x = 1\n")),
             "`f`",
         ),
@@ -484,7 +484,7 @@ fn aliases_qualified_types_match_imported_types_in_every_position() {
                 format!("{p}State.closed")
             };
             format!(
-                "{use_line}\nuse std.console (console, print)\nuse std.int (wrapping_add)\n\n\
+                "{use_line}\nuse std.console (Console, print)\nuse std.int (wrapping_add)\n\n\
                  struct Wrap {{\n  item: {p}Item\n  state: {p}State\n}}\n\n\
                  fn step(it: {p}Item, b: {p}Box[{p}Item]) -> {p}State {{\n  \
                    v = wrapping_add(it.v, b.inner.v)\n  \
@@ -494,7 +494,7 @@ fn aliases_qualified_types_match_imported_types_in_every_position() {
                      {pat_open}(n) {{ wrapping_add(w.item.v, n) }}\n    \
                      {pat_closed} {{ wrapping_add(w.item.v, {k2}) }}\n  \
                    }}\n}}\n\n\
-                 fn main() <console, alloc> {{\n  \
+                 fn main() <Console, Alloc> {{\n  \
                    it: {p}Item = {p}make({k0})\n  \
                    b: {p}Box[{p}Item] = {p}Box(inner: {p}bump(it, {k1}))\n  \
                    st: {p}State = step(it, b)\n  \
@@ -540,61 +540,61 @@ fn placed_type_mistake(m: &Mistake) -> (String, Pos, &'static str) {
     let (before, after, mentions): (String, String, &'static str) = match m.which {
         // A type written with a module that is not imported.
         0 => (
-            format!("{pad}use geo.util\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  x: "),
+            format!("{pad}use geo.util\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {{\n  x: "),
             "ui.Pub = util.Pub(v: 1)\n  print(\"{x.v}\")\n}\n".to_string(),
             "`ui`",
         ),
         // A match pattern written with a module that is not imported.
         1 => (
-            format!("{pad}use geo.util\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  n = match util.make_enum() {{\n    "),
+            format!("{pad}use geo.util\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {{\n  n = match util.make_enum() {{\n    "),
             "ui.PubEnum.one { 1 }\n    _ { 2 }\n  }\n  print(\"{n}\")\n}\n".to_string(),
             "`ui`",
         ),
         // A private type written with its module.
         2 => (
-            format!("{pad}use geo.util\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  x: util."),
+            format!("{pad}use geo.util\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {{\n  x: util."),
             "Secret = 1\n  print(\"{x}\")\n}\n".to_string(),
             "`Secret`",
         ),
         // A private enum in a match pattern written with its module.
         3 => (
-            format!("{pad}use geo.util\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  n = match util.make_enum() {{\n    util."),
+            format!("{pad}use geo.util\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {{\n  n = match util.make_enum() {{\n    util."),
             "SecretEnum.one { 1 }\n    _ { 2 }\n  }\n  print(\"{n}\")\n}\n".to_string(),
             "`SecretEnum`",
         ),
         // A missing type written with its module.
         4 => (
-            format!("{pad}use geo.util\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  x: util."),
+            format!("{pad}use geo.util\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {{\n  x: util."),
             "Missing = 1\n  print(\"{x}\")\n}\n".to_string(),
             "`Missing`",
         ),
         // A missing enum in a match pattern written with its module.
         5 => (
-            format!("{pad}use geo.util\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  n = match util.make_enum() {{\n    util."),
+            format!("{pad}use geo.util\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {{\n  n = match util.make_enum() {{\n    util."),
             "Missing.one { 1 }\n    _ { 2 }\n  }\n  print(\"{n}\")\n}\n".to_string(),
             "`Missing`",
         ),
         // A module whose name is a type the file defines.
         6 => (
             format!("{pad}use geo."),
-            "util\nuse std.console (console, print)\n\nstruct util {\n  v: i32\n}\n\nfn main() <console, alloc> {\n  u = util(v: 1)\n  print(\"{u.v}\")\n}\n".to_string(),
+            "util\nuse std.console (Console, print)\n\nstruct util {\n  v: i32\n}\n\nfn main() <Console, Alloc> {\n  u = util(v: 1)\n  print(\"{u.v}\")\n}\n".to_string(),
             "`util`",
         ),
         // A module given a name that is a type the file lists.
         7 => (
-            format!("{pad}use ui.util (Pub)\nuse std.console (console, print)\nuse geo.util as "),
-            "Pub\n\nfn main() <console, alloc> {\n  x: Pub = Pub(v: 1)\n  print(\"{x.v}\")\n}\n".to_string(),
+            format!("{pad}use ui.util (Pub)\nuse std.console (Console, print)\nuse geo.util as "),
+            "Pub\n\nfn main() <Console, Alloc> {\n  x: Pub = Pub(v: 1)\n  print(\"{x.v}\")\n}\n".to_string(),
             "`Pub`",
         ),
         // A qualified match pattern naming a different enum than the matched value.
         8 => (
-            format!("{pad}use geo.util\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  n = match util.make_enum() {{\n    "),
+            format!("{pad}use geo.util\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {{\n  n = match util.make_enum() {{\n    "),
             "util.OtherEnum.one { 1 }\n    _ { 2 }\n  }\n  print(\"{n}\")\n}\n".to_string(),
             "`OtherEnum`",
         ),
         // A qualified match pattern naming a non-enum type.
         _ => (
-            format!("{pad}use geo.util\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  n = match util.make_enum() {{\n    "),
+            format!("{pad}use geo.util\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {{\n  n = match util.make_enum() {{\n    "),
             "util.Pub.one { 1 }\n    _ { 2 }\n  }\n  print(\"{n}\")\n}\n".to_string(),
             "not an enum",
         ),
@@ -645,26 +645,26 @@ fn aliases_the_examples_of_the_pages_give_what_the_pages_say() {
     let programs = [
         // `as` on a name.
         (
-            "use db.transaction (begin)\nuse std.console (console, print)\nuse ui.animation (begin as start)\n\n\
-             fn main() <console, alloc> {\n  t = begin(1)\n  a = start(1)\n  print(\"{t} {a}\")\n}\n",
+            "use db.transaction (begin)\nuse std.console (Console, print)\nuse ui.animation (begin as start)\n\n\
+             fn main() <Console, Alloc> {\n  t = begin(1)\n  a = start(1)\n  print(\"{t} {a}\")\n}\n",
             "2 101",
         ),
         // A module imported, and a name written with it.
         (
-            "use db.transaction\nuse std.console (console, print)\n\n\
-             fn main() <console, alloc> {\n  t = transaction.begin(1)\n  \
+            "use db.transaction\nuse std.console (Console, print)\n\n\
+             fn main() <Console, Alloc> {\n  t = transaction.begin(1)\n  \
              c = transaction.commit(t)\n  print(\"{t} {c}\")\n}\n",
             "2 6",
         ),
         // A type of an imported module, in a binding, parameter, result, and match pattern.
         (
-            "use db.transaction\nuse std.console (console, print)\n\n\
+            "use db.transaction\nuse std.console (Console, print)\n\n\
              fn finish(t: transaction.Transaction) -> transaction.State {\n  \
                match transaction.status(t) {\n    \
                  transaction.State.open { transaction.State.closed }\n    \
                  transaction.State.closed { transaction.State.closed }\n  \
                }\n}\n\n\
-             fn main() <console, alloc> {\n  \
+             fn main() <Console, Alloc> {\n  \
                t: transaction.Transaction = transaction.Transaction(id: 1)\n  \
                s: transaction.State = finish(t)\n  \
                label = match s {\n    transaction.State.open { \"open\" }\n    transaction.State.closed { \"closed\" }\n  }\n  \
@@ -673,22 +673,22 @@ fn aliases_the_examples_of_the_pages_give_what_the_pages_say() {
         ),
         // Two modules that share a name, each written with its module.
         (
-            "use db.transaction\nuse std.console (console, print)\nuse ui.animation as animation\n\n\
-             fn main() <console, alloc> {\n  t = transaction.begin(1)\n  \
+            "use db.transaction\nuse std.console (Console, print)\nuse ui.animation as animation\n\n\
+             fn main() <Console, Alloc> {\n  t = transaction.begin(1)\n  \
              a = animation.begin(1)\n  print(\"{t} {a}\")\n}\n",
             "2 101",
         ),
         // A module under another name.
         (
-            "use db.transaction\nuse std.console (console, print)\nuse ui.animation as anim\n\n\
-             fn main() <console, alloc> {\n  t = transaction.begin(1)\n  \
+            "use db.transaction\nuse std.console (Console, print)\nuse ui.animation as anim\n\n\
+             fn main() <Console, Alloc> {\n  t = transaction.begin(1)\n  \
              a = anim.begin(1)\n  print(\"{t} {a}\")\n}\n",
             "2 101",
         ),
         // `m: jsonrpc.Message = ...` is read as a binding with a type, never as a bound.
         (
-            "use std.console (console, print)\nuse std.jsonrpc\n\n\
-             fn main() <console, alloc> {\n  \
+            "use std.console (Console, print)\nuse std.jsonrpc\n\n\
+             fn main() <Console, Alloc> {\n  \
                m: jsonrpc.Message = jsonrpc.Message.notification(jsonrpc.Notification(method: \"ping\", params: .none))\n  \
                match m {\n    \
                  jsonrpc.Message.notification(n) { print(\"{n.method}\") }\n    \
@@ -698,10 +698,10 @@ fn aliases_the_examples_of_the_pages_give_what_the_pages_say() {
         ),
         // `xs.size..10` and `xs.size..ys.size` remain range types when `..` follows.
         (
-            "use std.console (console, print)\n\n\
+            "use std.console (Console, print)\n\n\
              fn at_least(xs: List[Nat], n: xs.size..10) -> Nat { n }\n\n\
              fn between(xs: List[Nat], ys: List[Nat], n: xs.size..ys.size) -> Nat { n }\n\n\
-             fn main() <console, alloc> {\n  \
+             fn main() <Console, Alloc> {\n  \
                xs: List[Nat] = [1, 2]\n  \
                ys: List[Nat] = [1, 2, 3, 4, 5]\n  \
                a: xs.size..10 = 5\n  \

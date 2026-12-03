@@ -41,10 +41,10 @@ fn program(outer: &str, inner: &str, call: &str, block: usize, bound: bool) -> S
         format!("s = {call}(s, {argument})")
     };
     format!(
-        "use std.console (console, print)\nuse std.int (wrapping_add)\n\n\
+        "use std.console (Console, print)\nuse std.int (wrapping_add)\n\n\
          fn pick(a: u64, b: u64) -> u64 {{ b }}\n\n\
          fn f(b: bool) -> u64 {{\n  mut s{outer} = 0\n  {body}\n  s\n}}\n\n\
-         fn main() <console, alloc> {{\n  print(\"{{f(true)}} {{f(false)}}\")\n}}\n"
+         fn main() <Console, Alloc> {{\n  print(\"{{f(true)}} {{f(false)}}\")\n}}\n"
     )
 }
 

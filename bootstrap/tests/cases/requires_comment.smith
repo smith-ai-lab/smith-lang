@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 fn gap(a: Byte, b: Byte) -> Byte
   // The first number must not be below the second.
@@ -8,4 +8,4 @@ fn gap(a: Byte, b: Byte) -> Byte
   a - b
 }
 
-fn main() <console, alloc> { print("{gap(3, 5)}") }
+fn main() <Console, Alloc> { print("{gap(3, 5)}") }

@@ -7,23 +7,23 @@ status: planned
 
 # The foreign effect
 
-The compiler cannot see what foreign code does, so `foreign` cannot be handled away. A function that makes a foreign call carries `foreign`, and so does every caller, up to `main`. A dependency cannot make one unseen.
+The compiler cannot see what foreign code does, so `foreign` cannot be handled away. A function that makes a foreign call carries `Foreign`, and so does every caller, up to `main`. A dependency cannot make one unseen.
 
 ```
-fn write_bytes(buf: Ptr[Byte], len: usize) -> isize <foreign> {
+fn write_bytes(buf: Ptr[Byte], len: usize) -> isize <Foreign> {
   write(1, buf, len)
 }
 
-fn announce(buf: Ptr[Byte], len: usize) <foreign> {
+fn announce(buf: Ptr[Byte], len: usize) <Foreign> {
   _ = write_bytes(buf, len)
 }
 ```
 
-`announce` calls `write_bytes`, so it carries `foreign`. A `main` that calls `announce` carries it too, and a `main` that leaves it out is refused. The compiler does not build this refusal, so no words are quoted.
+`announce` calls `write_bytes`, so it carries `Foreign`. A `main` that calls `announce` carries it too, and a `main` that leaves it out is refused. The compiler does not build this refusal, so no words are quoted.
 
 ## Keeping a call in one place
 
-A foreign call is kept in one place by putting it behind an [effect](effect-declarations.md). The lambdas of a [handler](handlers.md) are checked against the function that installs it, so only that function carries `foreign`, and the code running under the handler carries the effect it handles.
+A foreign call is kept in one place by putting it behind an [effect](effect-declarations.md). The lambdas of a [handler](handlers.md) are checked against the function that installs it, so only that function carries `Foreign`, and the code running under the handler carries the effect it handles.
 
 A program that wraps a system library declares an effect for it and installs its handler once, near `main`.
 
@@ -32,33 +32,33 @@ effect beep {
   fn ring() -> isize
 }
 
-fn bell[T](buf: Ptr[Byte], body: fn() -> T <beep>) -> T <foreign> {
+fn bell[T](buf: Ptr[Byte], body: fn() -> T <beep>) -> T <Foreign> {
   beep(ring: { write(1, buf, 1) }, body: body)
 }
 
 fn ding() -> isize <beep> { ring() }
 
-fn rung(buf: Ptr[Byte]) -> isize <foreign> {
+fn rung(buf: Ptr[Byte]) -> isize <Foreign> {
   with bell(buf)
   ding()
 }
 ```
 
-`ding` carries `beep` and not `foreign`: it runs under the handler. `bell` installs the handler and calls `write`, so it carries `foreign`, and so does `rung`, which calls `bell`.
+`ding` carries `beep` and not `foreign`: it runs under the handler. `bell` installs the handler and calls `write`, so it carries `Foreign`, and so does `rung`, which calls `bell`.
 
 ## How print carries console alone
 
-This is how `print` carries `console` alone. An executable starts in a short piece of the standard library that the operating system calls. It holds every effect, installs the real handlers for the effects `main` lists, and then calls `main`.
+This is how `print` carries `Console` alone. An executable starts in a short piece of the standard library that the operating system calls. It holds every effect, installs the real handlers for the effects `main` lists, and then calls `main`.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   print("hello")
 }
 ```
 
-`main` lists `console` and not `foreign`. The piece that calls `main` installs the real handler for `console`, so `main` does not carry `foreign`.
+`main` lists `Console` and not `foreign`. The piece that calls `main` installs the real handler for `Console`, so `main` does not carry `Foreign`.
 
 ## The forms
 

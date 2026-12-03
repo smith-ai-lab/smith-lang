@@ -1894,7 +1894,7 @@ impl<'a> Checker<'a> {
             f: None,
             default: None,
             scope,
-            listed: vec![Effect::Named("alloc".to_string())],
+            listed: vec![Effect::Named("Alloc".to_string())],
             extra: Vec::new(),
             unknown_effect: false,
             missing: Vec::new(),

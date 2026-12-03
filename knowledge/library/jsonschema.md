@@ -13,7 +13,7 @@ built:
 `std.jsonschema` is the [`Describer`](describe.md#the-describer) of JSON Schema for the JSON that [`std.json`](json.md) writes and reads. A type is described to it with `Describe`, and `schema_text` gives the schema as a text. The schema is of draft 2020-12, which the Model Context Protocol takes as its default dialect, so no `$schema` is written.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 use std.describe (Describe)
 use std.json (Json)
 use std.jsonschema (json_schema, schema_text)
@@ -27,7 +27,7 @@ struct Note {
   tags: List[str]
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut schema = json_schema(Json(cases: .key, names: .written))
   Describe[Note].describe(mut schema)
   print(schema_text(take schema))

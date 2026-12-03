@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Cat {
   name: str
@@ -12,6 +12,6 @@ impl Named[Cat] {
   fn name_of(x: Cat, title: str = "Dr") -> str { title }
 }
 
-fn main() <console> {
+fn main() <Console> {
   print(name_of(Cat(name: "Tom")))
 }

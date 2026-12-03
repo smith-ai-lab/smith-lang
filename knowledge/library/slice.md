@@ -7,8 +7,8 @@ built:
   - "`Slice[T]`, a type written like `List[T]`, which has `Copy` and `Discard`, so it is bound, stored in a struct, a tuple, or an enum, passed, and returned freely, and `freeze(take xs)`, which takes a list and gives its memory as a `Slice` with nothing copied: the address and the size, and no instruction"
   - "`Slice` in every file with no import, as a piece of a list written `x[a..b]` means it, and `freeze`, a function of `std.list` that a file imports, which is refused with no import"
   - "`s[a..b]`, `s[..k]`, and `s[k..]` on a `Slice`, a `Slice` that shares the memory of `s`, which compiles when `arith` proves `a <= b` and `b <= s.size`, and has `b - a` elements, with `size`, an index, and `loop` on a slice as on a list"
-  - "a slice given to a parameter of type `List[T]` that is not `take`, as a list and a text are, with no call and no copy, and refused where the parameter takes a list, with the fix `copy`; `copy(s)` gives a new `List`, carrying `alloc`"
-  - "a slice written out of whole numbers where a `Slice` is expected, which is data in the executable with no `alloc` and no request for memory"
+  - "a slice given to a parameter of type `List[T]` that is not `take`, as a list and a text are, with no call and no copy, and refused where the parameter takes a list, with the fix `copy`; `copy(s)` gives a new `List`, carrying `Alloc`"
+  - "a slice written out of whole numbers where a `Slice` is expected, which is data in the executable with no `Alloc` and no request for memory"
   - "no `push` on a slice, and no assignment to an element, which no list has yet either"
   - "not a piece of a `List`, a slice written out of anything but whole numbers written out, `Eq`, `Fmt`, `Hash`, `Repr`, or `Serialize` of a slice, or a `str` made of one"
 ---
@@ -23,7 +23,7 @@ The `size` of a `Slice` is below 2 to the 48, as that of a [`List`](list.md) is,
 use std.int (wrapping_mul)
 use std.list (freeze, push)
 
-fn evens(n: u64) -> Slice[u64] <alloc> {
+fn evens(n: u64) -> Slice[u64] <Alloc> {
   mut built: List[u64] = []
   loop i in 0..n { push(mut built, wrapping_mul(i, 2)) }
   freeze(take built)
@@ -95,8 +95,8 @@ A lent value is not kept, stored, returned, or grown, as [Lending and take](../l
 | From | To | Written | Costs |
 | --- | --- | --- | --- |
 | `List[T]` | `Slice[T]` | `freeze(take xs)` | Nothing, and `xs` is given up |
-| `Slice[T]` | `List[T]` | `copy(s)` | A copy of the elements, and `alloc` |
-| A piece of a `List[T]` | `List[T]` | `copy(xs[a..b])` | A copy of the elements, and `alloc` |
+| `Slice[T]` | `List[T]` | `copy(s)` | A copy of the elements, and `Alloc` |
+| A piece of a `List[T]` | `List[T]` | `copy(xs[a..b])` | A copy of the elements, and `Alloc` |
 
 A piece of a `List` is lent like the list itself: it is passed, looped over, and read, and it is not given a name or stored. A program that keeps a piece of a list either copies it or freezes the list first.
 
@@ -106,7 +106,7 @@ A piece of a `List` is lent like the list itself: it is passed, looped over, and
 | --- | --- |
 | `Slice[T]` | A run of `T` that cannot change, with `Copy` |
 | `freeze(take xs)` | The memory of the list `xs` as a `Slice`, with nothing copied |
-| `s: Slice[u8] = [2, 3]` | A slice whose elements are data in the executable, with no `alloc` |
+| `s: Slice[u8] = [2, 3]` | A slice whose elements are data in the executable, with no `Alloc` |
 | `s[a..b]` on a `Slice` | A `Slice` that shares the memory of `s` |
 | `xs[a..b]` on a `List` | A lent piece of `xs`, for a function that reads |
 | `copy(s)` | A new `List` with the elements of `s` |

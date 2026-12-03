@@ -1002,7 +1002,7 @@ impl Writer {
     }
 
     fn program(&mut self, m: &Model) {
-        self.push("use std.console (console, print)\n\n");
+        self.push("use std.console (Console, print)\n\n");
         self.push("struct Cat {\n  name: str\n}\n\nenum Pet {\n");
         for (name, holds) in cases() {
             self.push(&format!("  {name}"));
@@ -1011,9 +1011,9 @@ impl Writer {
             }
             self.push("\n");
         }
-        self.push("}\n\nfn say(text: str) <console> { print(text) }\n");
+        self.push("}\n\nfn say(text: str) <Console> { print(text) }\n");
         self.push("\nfn swap[A: Copy, B: Copy](pair: (A, B)) -> (B, A) {\n  (a, b) = pair\n  (b, a)\n}\n");
-        self.push("\nfn main() <console> {\n");
+        self.push("\nfn main() <Console> {\n");
         self.stmts(&m.main, 1);
         self.push("}\n");
         for (i, f) in m.fns.iter().enumerate() {
@@ -1021,7 +1021,7 @@ impl Writer {
             if f.written {
                 self.push(&format!(" -> {}", type_text(&f.result)));
             }
-            self.push(" <console> {\n");
+            self.push(" <Console> {\n");
             self.stmts(&f.body, 1);
             self.push("}\n");
         }

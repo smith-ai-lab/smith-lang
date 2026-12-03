@@ -50,11 +50,11 @@ impl Shape {
         let mut effects = Vec::new();
         let mut body = String::new();
         if self.console {
-            effects.push("console");
+            effects.push("Console");
             body.push_str("  print(\"hi\")\n");
         }
         if self.alloc {
-            effects.push("alloc");
+            effects.push("Alloc");
             body.push_str("  s = \"a{1}\"\n");
         }
         let args = vec!["7"; self.parameters].join(", ");
@@ -63,7 +63,7 @@ impl Shape {
             uses.push_str("");
         }
         if self.console {
-            uses.push_str("use std.console (console, print)\n");
+            uses.push_str("use std.console (Console, print)\n");
         }
         if !uses.is_empty() {
             uses.push('\n');
@@ -78,9 +78,9 @@ impl Shape {
     /// The effects `main` lists to allow `hi`.
     fn listed(&self) -> &'static str {
         match (self.console, self.alloc) {
-            (true, true) => "console, alloc",
-            (true, false) => "console",
-            _ => "alloc",
+            (true, true) => "Console, Alloc",
+            (true, false) => "Console",
+            _ => "Alloc",
         }
     }
 
@@ -136,13 +136,13 @@ fn an_effect_the_function_passed_by_name_needs_is_one_error_at_the_name_as_for_i
 /// outermost lambda is written in.
 fn a_name_inside_a_lambda_asks_the_function_the_lambda_is_written_in_at_any_depth() {
     generate::check(303, 6, |g| 1 + g.below(3), |&depth| {
-        let head = "use std.console (console, print)\n\nfn hi() <console> { print(\"hi\") }\n\n\
+        let head = "use std.console (Console, print)\n\nfn hi() <Console> { print(\"hi\") }\n\n\
                     fn run(f: fn()) { f() }\n\n";
         let mut inner = "run(hi)".to_string();
         for _ in 0..depth {
             inner = format!("run {{ {inner} }}");
         }
-        let allowed = format!("{head}fn main() <console> {{\n  {inner}\n}}\n");
+        let allowed = format!("{head}fn main() <Console> {{\n  {inner}\n}}\n");
         let program = lower(allowed.as_bytes()).unwrap_or_else(|e| panic!("{e:?} in {allowed}"));
         assert_eq!(scalar::run(&program).stdout, b"hi\n");
         let refused = format!("{head}fn main() {{\n  {inner}\n}}\n");
@@ -151,6 +151,6 @@ fn a_name_inside_a_lambda_asks_the_function_the_lambda_is_written_in_at_any_dept
         let error = &found[0];
         let at = refused.rfind("(hi)").expect("the name") + 1;
         assert_eq!(error.pos, pos_after(&refused[..at]), "{error}");
-        assert!(error.message.contains("console") && error.message.contains("main"), "{error}");
+        assert!(error.message.contains("Console") && error.message.contains("main"), "{error}");
     });
 }

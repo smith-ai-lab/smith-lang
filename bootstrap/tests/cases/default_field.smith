@@ -1,11 +1,11 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Border {
   style: str = "solid"
   colour: str = "black"
 }
 
-fn main() <console> {
+fn main() <Console> {
   print(Border().style)
   print(Border(colour: "red").colour)
 }

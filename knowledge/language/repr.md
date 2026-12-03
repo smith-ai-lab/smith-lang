@@ -16,20 +16,20 @@ built:
 
 ```
 trait Repr[T] {
-  fn repr(value: T) -> str <alloc>
+  fn repr(value: T) -> str <Alloc>
 }
 ```
 
 `Repr.repr` is an ordinary function, called inside the braces of a string like any other. The braces always use `Fmt`, and a value never prints differently because of where it is.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Cat {
   name: str
 }
 
-fn describe(tom: Cat) <console, alloc> {
+fn describe(tom: Cat) <Console, Alloc> {
   print("{tom.name}")
   print("{Repr.repr(tom.name)}")
   print("{tom}")
@@ -48,14 +48,14 @@ fn describe(tom: Cat) <console, alloc> {
 - An array or list is `[1, 2, 3]`, and an array of arrays is `[[1, 2], [3, 4]]`.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 enum Pet {
   cat: str
   none
 }
 
-fn pets() <console, alloc> {
+fn pets() <Console, Alloc> {
   print("{Repr.repr(Pet.cat("a"))} {Repr.repr(Pet.none)} {Repr.repr(("a", "b"))} {Repr.repr(())}")
 }
 ```
@@ -69,7 +69,7 @@ Both traits are given automatically, as [`Copy`](ownership.md) is: a struct, an 
 `without` takes one away. After `without Fmt for Secret`, a `Secret` cannot be put in braces.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Secret {
   key: i32
@@ -77,7 +77,7 @@ struct Secret {
 
 without Fmt for Secret
 
-fn leak(s: Secret) <console, alloc> {
+fn leak(s: Secret) <Console, Alloc> {
   print("{s}")
 }
 ```

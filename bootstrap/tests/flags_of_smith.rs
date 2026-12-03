@@ -33,11 +33,11 @@ pub const ONCE: &[Test] = &[
     ),
 ];
 
-const HELLO: &str = "use std.console (console, print)\n\nfn main() <console> {\n  print(\"hello world\")\n}\n";
+const HELLO: &str = "use std.console (Console, print)\n\nfn main() <Console> {\n  print(\"hello world\")\n}\n";
 
-const EACH: &str = "use std.console (console, print)\n\nfn main(args: List[str]) <console, alloc> {\n  loop i in 0..args.size {\n    print(args[i])\n  }\n}\n";
+const EACH: &str = "use std.console (Console, print)\n\nfn main(args: List[str]) <Console, Alloc> {\n  loop i in 0..args.size {\n    print(args[i])\n  }\n}\n";
 
-const TASKS_MAIN: &str = "use std.console (console, print)\n\npub fn main() <console> {\n  print(\"main\")\n}\n";
+const TASKS_MAIN: &str = "use std.console (Console, print)\n\npub fn main() <Console> {\n  print(\"main\")\n}\n";
 
 fn runs_here() -> bool {
     Target::host().is_some()
@@ -60,7 +60,7 @@ fn probe_project(name: &str, parameters: &[&str]) -> std::path::PathBuf {
     let parameters_text = if declared.is_empty() { String::new() } else { format!("; {}", declared.join(", ")) };
     let prints: String = parameters.iter().map(|p| format!("  print({p})\n")).collect();
     let text = format!(
-        "use std.console (console, print)\n\npub fn probe({}) <console> {{\n{prints}  print(\"ran\")\n}}\n",
+        "use std.console (Console, print)\n\npub fn probe({}) <Console> {{\n{prints}  print(\"ran\")\n}}\n",
         parameters_text
     );
     project(name, &[("main.smith", TASKS_MAIN), ("project.smith", &text)])

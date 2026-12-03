@@ -9,11 +9,11 @@ pub fn text() -> Text {
   Text(bytes: [])
 }
 
-pub fn append(t: mut Text, s: str) <alloc> {
+pub fn append(t: mut Text, s: str) <Alloc> {
   __append(mut t.bytes, s)
 }
 
-pub fn append_ascii(t: mut Text, b: 0..128) <alloc> {
+pub fn append_ascii(t: mut Text, b: 0..128) <Alloc> {
   push(mut t.bytes, b)
 }
 
@@ -76,7 +76,7 @@ pub fn next_word(s: str) -> Option[(str, str)] {
   }
 }
 
-pub fn split_whitespace(s: str) -> List[str] <alloc> {
+pub fn split_whitespace(s: str) -> List[str] <Alloc> {
   mut words: List[str] = []
   mut start: Nat = 0
   mut in_word = false

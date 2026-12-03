@@ -1,5 +1,5 @@
 use std.bits (bit_and, shift_right)
-use std.console (console, print)
+use std.console (Console, print)
 
 fn digit(n: u64) -> Byte
   requires n < 10
@@ -7,7 +7,7 @@ fn digit(n: u64) -> Byte
   n
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   x: u32 = 0x12ab
   print("{bit_and(x, 0xff)}")
   print("{bit_and(shift_right(x, 12), 0xf)}")

@@ -44,11 +44,11 @@ fn a_range_written_as_a_value_has_the_ends_it_was_written_with_and_is_given_to_a
         |g: &mut Gen| (g.below(1000), g.below(1000)),
         |&(a, b)| {
             let source = format!(
-                "use std.console (console, print)
+                "use std.console (Console, print)
 
 fn ends(r: Range) -> (Nat, Nat) {{ (r.start, r.end) }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   r = {a}..{b}
   print(\"{{r.start}} {{r.end}}\")
   (x, y) = ends({a}..{b})
@@ -72,10 +72,10 @@ fn main() <console, alloc> {{
 }
 
 fn a_range_is_still_a_loop_head_a_piece_and_a_type_where_they_were() {
-    let source = "use std.console (console, print)
+    let source = "use std.console (Console, print)
 use std.list (freeze)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   loop i in 2..5 { print(\"{i}\") }
   bytes: List[Byte] = [10, 20, 30, 40]
   xs = freeze(take bytes)

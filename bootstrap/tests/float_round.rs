@@ -215,7 +215,7 @@ fn rounding_program(bits: FloatBits, g: &mut Gen) -> String {
          fn same(a: {t}, b: {t}) -> bool {{\n  \
            (a == b and 1.0 / a == 1.0 / b) or (a != a and b != b)\n\
          }}\n\n\
-         fn main() <console, alloc> {{\n  xs: List[{t}] = [{}]\n",
+         fn main() <Console, Alloc> {{\n  xs: List[{t}] = [{}]\n",
         values.iter().map(|x| written(bits, *x)).collect::<Vec<_>>().join(", ")
     );
     for (i, x) in values.iter().enumerate() {
@@ -254,7 +254,7 @@ fn roundings_are_what_rust_says(bits: FloatBits, seed: u64) {
 fn round_of_a_half_goes_to_the_even_whole_number_and_floor_goes_below() {
     let source = with_header(
         "use std.float (floor, ceil, trunc, round)\n\n\
-         fn main() <console, alloc> {\n  \
+         fn main() <Console, Alloc> {\n  \
            x: f64 = -2.5\n  \
            print(\"{floor(x)} {ceil(x)} {trunc(x)} {round(x)}\")\n  \
            print(\"{round(2.5)} {round(3.5)} {floor(-0.0)} {ceil(-0.5)}\")\n  \

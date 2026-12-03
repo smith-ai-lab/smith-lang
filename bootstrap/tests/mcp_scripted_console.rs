@@ -28,10 +28,10 @@ fn call(id: u32, name: &str, arguments: &str) -> String {
 
 /// The server of the page, and a handler of `console` whose lines are given to
 /// it, which keeps what is printed.
-const SERVER: &str = "use std.console (console, print)
+const SERVER: &str = "use std.console (Console, print)
 use std.int (wrapping_add)
 use std.list (push)
-use std.mcp (mcp, messages, stdio, tool)
+use std.mcp (Messages, mcp, stdio, tool)
 
 // Divides one whole number by another.
 fn divide(
@@ -49,15 +49,15 @@ fn divide(
   }
 }
 
-fn serve() <messages, alloc> {
+fn serve() <Messages, Alloc> {
   with mcp(name: \"calc\", version: \"1\")
   tool(divide)
 }
 
-fn scripted[T](lines: List[str], body: fn() -> T <console>) -> (T, List[str]) <alloc> {
+fn scripted[T](lines: List[str], body: fn() -> T <Console>) -> (T, List[str]) <Alloc> {
   mut next: u64 = 0
   mut printed: List[str] = []
-  result = console(
+  result = Console(
     print: fn(text, end, to) {
       push(mut printed, text)
     },
@@ -74,7 +74,7 @@ fn scripted[T](lines: List[str], body: fn() -> T <console>) -> (T, List[str]) <a
   (result, printed)
 }
 
-fn run(lines: List[str]) -> ((), List[str]) <alloc> {
+fn run(lines: List[str]) -> ((), List[str]) <Alloc> {
   with scripted(lines)
   with stdio()
   serve()
@@ -91,7 +91,7 @@ fn a_scripted_handler_of_console_that_keeps_what_the_server_printed_is_read_afte
     ];
     let lines: Vec<String> = messages.iter().map(|m| lit(m)).collect();
     let source = format!(
-        "{SERVER}fn main() <console, alloc> {{\n  (done, printed) = run([{}])\n  print(\"{{printed.size}}\")\n  loop i in 0..printed.size {{\n    line = printed[i]\n    print(line)\n  }}\n}}\n",
+        "{SERVER}fn main() <Console, Alloc> {{\n  (done, printed) = run([{}])\n  print(\"{{printed.size}}\")\n  loop i in 0..printed.size {{\n    line = printed[i]\n    print(line)\n  }}\n}}\n",
         lines.join(", ")
     );
     let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for {source}"));

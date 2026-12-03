@@ -42,23 +42,23 @@ fn prints(source: &str) -> String {
 }
 
 fn examples_of_list_functions_md_compile_and_give_what_the_page_says() {
-    let source = r#"use std.console (console, print)
+    let source = r#"use std.console (Console, print)
 use std.list (append, contains, ends_with, find, index_of, starts_with)
 
 fn is_arrow(source: str) -> bool { starts_with(source, "->") }
 
-fn demo_element() -> (bool, Option[Nat], Option[Nat]) <alloc> {
+fn demo_element() -> (bool, Option[Nat], Option[Nat]) <Alloc> {
   xs: List[Nat] = [3, 5, 8]
   ys: List[Nat] = [3, 5, 8, 5]
   (contains(xs, 5), index_of(ys, 5), index_of("a=b", '='))
 }
 
-fn demo_part() -> (Option[Nat], bool, bool) <alloc> {
+fn demo_part() -> (Option[Nat], bool, bool) <Alloc> {
   xs: List[Nat] = [1, 2, 3]
   (find("let x = 1", "x ="), starts_with(xs, [1, 2]), ends_with("main.smith", ".smith"))
 }
 
-fn demo_append() -> (List[Nat], List[Nat]) <alloc> {
+fn demo_append() -> (List[Nat], List[Nat]) <Alloc> {
   mut a: List[Nat] = [1, 2]
   append(mut a, [3])
   mut b: List[Nat] = []
@@ -66,7 +66,7 @@ fn demo_append() -> (List[Nat], List[Nat]) <alloc> {
   (a, b)
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   empty: List[Nat] = []
   xs12: List[Nat] = [1, 2]
   xs1: List[Nat] = [1]
@@ -208,7 +208,7 @@ fn byte_list_functions_match_plain_loops() {
             );
         }
         let source = format!(
-            "use std.console (console, print)\nuse std.list (append, contains, ends_with, find, index_of, starts_with)\n\nfn main() <console, alloc> {{\n{body}}}\n"
+            "use std.console (Console, print)\nuse std.list (append, contains, ends_with, find, index_of, starts_with)\n\nfn main() <Console, Alloc> {{\n{body}}}\n"
         );
         assert_eq!(prints(&source), expected, "for {source}");
     });
@@ -274,7 +274,7 @@ fn struct_list_functions_match_plain_loops() {
             );
         }
         let source = format!(
-            "use std.console (console, print)\nuse std.list (append, contains, ends_with, find, index_of, starts_with)\n\nstruct Tag {{\n  a: Byte\n  b: Byte\n}}\n\nfn main() <console, alloc> {{\n{body}}}\n"
+            "use std.console (Console, print)\nuse std.list (append, contains, ends_with, find, index_of, starts_with)\n\nstruct Tag {{\n  a: Byte\n  b: Byte\n}}\n\nfn main() <Console, Alloc> {{\n{body}}}\n"
         );
         assert_eq!(prints(&source), expected, "for {source}");
     });
@@ -309,7 +309,7 @@ fn each_function_takes_a_str_and_gives_the_same_answer_as_for_its_bytes() {
             expected += "true true true true true true\n";
         }
         let source = format!(
-            "use std.console (console, print)\nuse std.list (append, contains, ends_with, find, index_of, starts_with)\n\nfn main() <console, alloc> {{\n{body}}}\n"
+            "use std.console (Console, print)\nuse std.list (append, contains, ends_with, find, index_of, starts_with)\n\nfn main() <Console, Alloc> {{\n{body}}}\n"
         );
         assert_eq!(prints(&source), expected, "for {source}");
     });
@@ -353,7 +353,7 @@ fn ask(xs: List[List[Byte]], part: List[List[Byte]], elem: List[Byte]) -> bool {
   c and sw and not ew and i == .some(0) and f == .some(0)
 }
 
-fn main() <alloc> {
+fn main() <Alloc> {
   a: List[Byte] = [1, 2]
   b: List[Byte] = [3]
   xs: List[List[Byte]] = [a, b]
@@ -372,7 +372,7 @@ fn main() <alloc> {
 }
 
 fn a_program_function_with_the_same_name_is_called_as_written() {
-    let source = r#"use std.console (console, print)
+    let source = r#"use std.console (Console, print)
 
 fn contains(a: Byte, b: Byte) -> Byte { a }
 fn index_of(a: Byte, b: Byte) -> Byte { b }
@@ -380,7 +380,7 @@ fn find(a: Byte, b: Byte) -> Byte { a }
 fn starts_with(a: Byte, b: Byte) -> Byte { b }
 fn ends_with(a: Byte, b: Byte) -> Byte { a }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{contains(1, 2)} {index_of(1, 2)} {find(3, 4)} {starts_with(3, 4)} {ends_with(5, 6)}")
 }
 "#;

@@ -30,7 +30,7 @@ fn refusal(source: &str) -> String {
 fn a_setting_that_is_for_reading_is_refused_where_text_is_written() {
     let program = |call: &str| {
         format!(
-            "use std.json (Json, from_json_as, to_json_as)\n\nfn main() <alloc> {{\n  json = Json(cases: .key, names: .written)\n  {call}\n}}\n"
+            "use std.json (Json, from_json_as, to_json_as)\n\nfn main() <Alloc> {{\n  json = Json(cases: .key, names: .written)\n  {call}\n}}\n"
         )
     };
     // The setting of reading is given where text is read, and is no part of
@@ -46,7 +46,7 @@ fn a_setting_that_is_for_reading_is_refused_where_text_is_written() {
 }
 
 fn a_boolean_is_refused_where_a_file_mode_or_the_letters_of_a_number_are_given() {
-    let program = |uses: &str, call: &str| format!("use std.fmt (hex)\nuse std.fs (fs, write_all)\n{uses}\nfn main() <fs, alloc> {{\n  {call}\n}}\n");
+    let program = |uses: &str, call: &str| format!("use std.fmt (hex)\nuse std.fs (Fs, write_all)\n{uses}\nfn main() <Fs, Alloc> {{\n  {call}\n}}\n");
     for call in ["_ = hex(233, letters: .lower)", "_ = write_all(\"x\", [], mode: .executable)"] {
         assert_eq!(refusal(&program("", call)), "", "{call}");
     }

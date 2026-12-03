@@ -1,12 +1,12 @@
-pub fn push[T](list: mut List[T], item: take T) <alloc> {
+pub fn push[T](list: mut List[T], item: take T) <Alloc> {
   __push(mut list, item)
 }
 
-pub fn append[T](a: mut List[T], b: List[T]) <alloc> {
+pub fn append[T](a: mut List[T], b: List[T]) <Alloc> {
   __append(mut a, b)
 }
 
-pub fn copy[T: Copy](list: List[T]) -> List[T] <alloc> {
+pub fn copy[T: Copy](list: List[T]) -> List[T] <Alloc> {
   mut made: List[T] = []
   loop x in list { push(mut made, x) }
   made

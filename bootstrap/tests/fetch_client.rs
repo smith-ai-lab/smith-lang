@@ -78,28 +78,28 @@ fn program(connections: &[Vec<Vec<u8>>], connect: &str, call: &str) -> String {
         .collect();
     let listed = each.join(", ");
     format!(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 use std.fetch (client, get, head, post, put, patch, delete)
 use std.int (saturating_add)
 use std.list (copy, freeze, push)
 use std.message (bytes, form, header_name, header_value, text)
-use std.net (Chunk, connection, net, release)
+use std.net (Chunk, Net, connection, release)
 use std.utf8 (utf8)
 
-fn shown(b: take List[Byte]) -> str <alloc> {{
+fn shown(b: take List[Byte]) -> str <Alloc> {{
   match utf8(freeze(take b)) {{
     .ok(t) {{ t }}
     .err(e) {{ \"not text\" }}
   }}
 }}
 
-fn playing[T](body: fn() -> T <net>) -> T <console, alloc> {{
+fn playing[T](body: fn() -> T <Net>) -> T <Console, Alloc> {{
   mut connections: List[List[List[Byte]]] = [{listed}]
   mut script: List[List[Byte]] = []
   mut left: List[Byte] = []
   mut written: List[Byte] = []
   mut asked: u64 = 0
-  result = net(
+  result = Net(
     listen_on: fn(host, port) {{ .err(.refused(\"{{host}}:{{port}}\")) }},
     accept: fn(l) {{ .err(.refused(\"{{l.host}}:{{l.port}}\")) }},
     stop: fn(l) {{ n = release(take l) }},
@@ -162,7 +162,7 @@ fn playing[T](body: fn() -> T <net>) -> T <console, alloc> {{
   result
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   with playing()
   with client()
 {call}}}
@@ -412,8 +412,8 @@ wrote
 /// case and has exactly what that method has, and a reply with a body past the
 /// limit the request carries is `.too_big` whatever the handler meant.
 fn a_handler_of_a_test_answers_each_method_with_no_network_and_a_body_past_the_limit_is_too_big() {
-    let source = "use std.console (console, print)
-use std.fetch (Reply, delete, fetch, get, head, patch, post, put)
+    let source = "use std.console (Console, print)
+use std.fetch (Fetch, Reply, delete, get, head, patch, post, put)
 use std.list (freeze, push)
 use std.message (content, content_type, form, json, size, text)
 use std.utf8 (utf8)
@@ -422,21 +422,21 @@ struct Item {
   id: u64
 }
 
-fn shown(b: take List[Byte]) -> str <alloc> {
+fn shown(b: take List[Byte]) -> str <Alloc> {
   match utf8(freeze(take b)) {
     .ok(t) { t }
     .err(e) { \"not text\" }
   }
 }
 
-fn listed(t: str) -> List[Byte] <alloc> {
+fn listed(t: str) -> List[Byte] <Alloc> {
   mut made: List[Byte] = []
   loop i in 0..t.size { push(mut made, t[i]) }
   made
 }
 
-fn main() <console, alloc> {
-  fetch(
+fn main() <Console, Alloc> {
+  Fetch(
     send: fn(request) {
       match request {
         .get(u) {
@@ -510,7 +510,7 @@ head 204 0
 fn a_request_that_is_wrong_is_refused_where_it_is_written_with_a_message_that_names_the_method(part: usize) {
     let in_main = |line: &str| {
         format!(
-            "use std.console (console, print)\nuse std.fetch (fetch, get, head, post)\nuse std.message (text)\n\nfn main() <console, fetch, alloc> {{\n  {line}\n  print(\"x\")\n}}\n"
+            "use std.console (Console, print)\nuse std.fetch (Fetch, get, head, post)\nuse std.message (text)\n\nfn main() <Console, Fetch, Alloc> {{\n  {line}\n  print(\"x\")\n}}\n"
         )
     };
     let wrong = [
@@ -520,7 +520,7 @@ fn a_request_that_is_wrong_is_refused_where_it_is_written_with_a_message_that_na
         (in_main("e = head(\"http://x/\", limit: 4)"), "`head", "has no parameter named `limit`"),
         (in_main("f = head(\"http://x/\", text(\"y\"))"), "`head`", "is given by name"),
         (
-            "use std.console (console, print)\nuse std.fetch (fetch, head)\n\nfn main() <console, fetch, alloc> {\n  match head(\"http://x/\") {\n    .ok(seen) { print(\"{seen.body.bytes.size}\") }\n    .err(e) { print(\"{e}\") }\n  }\n}\n".to_string(),
+            "use std.console (Console, print)\nuse std.fetch (Fetch, head)\n\nfn main() <Console, Fetch, Alloc> {\n  match head(\"http://x/\") {\n    .ok(seen) { print(\"{seen.body.bytes.size}\") }\n    .err(e) { print(\"{e}\") }\n  }\n}\n".to_string(),
             "HeadResponse",
             "body",
         ),

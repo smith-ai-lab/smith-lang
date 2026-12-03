@@ -72,7 +72,7 @@ fn main_text(p: &Pair) -> String {
     let mut uses = [
         (a, format!("Shown{list}")),
         (b, "Drawn".to_string()),
-        ("std.console", "console, print".to_string()),
+        ("std.console", "Console, print".to_string()),
         ("std.int", "wrapping_add, wrapping_mul".to_string()),
     ];
     uses.sort();
@@ -84,7 +84,7 @@ fn main_text(p: &Pair) -> String {
          impl Shown[Mine] {{\n  fn show(x: Mine) -> i32 {{ wrapping_add(x.n, {ka}) }}\n}}\n\n\
          impl Drawn[Yours] {{\n  fn show(x: Yours) -> i32 {{ wrapping_mul(x.n, {kb}) }}\n}}\n\n\
          impl Drawn[Mine] {{\n  fn show(x: Mine) -> i32 {{ wrapping_mul(x.n, {kb}) }}\n}}\n\n\
-         fn main() <console, alloc> {{\n  \
+         fn main() <Console, Alloc> {{\n  \
          print(\"{{Shown.show(Mine(n: {x}))}} {{Drawn.show(Yours(n: {x}))}} {{Drawn.show(Mine(n: {x}))}}\")\n}}\n"
     )
 }
@@ -94,7 +94,7 @@ fn one_file(p: &Pair) -> String {
     let [ka, kb] = p.numbers;
     let x = p.arg;
     format!(
-        "use std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\n\n\
+        "use std.console (Console, print)\nuse std.int (wrapping_add, wrapping_mul)\n\n\
          trait Shown[T] {{\n  fn show_a(x: T) -> i32\n}}\n\n\
          trait Drawn[T] {{\n  fn show_b(x: T) -> i32\n}}\n\n\
          struct Mine {{\n  n: i32\n}}\n\n\
@@ -102,7 +102,7 @@ fn one_file(p: &Pair) -> String {
          impl Shown[Mine] {{\n  fn show_a(x: Mine) -> i32 {{ wrapping_add(x.n, {ka}) }}\n}}\n\n\
          impl Drawn[Yours] {{\n  fn show_b(x: Yours) -> i32 {{ wrapping_mul(x.n, {kb}) }}\n}}\n\n\
          impl Drawn[Mine] {{\n  fn show_b(x: Mine) -> i32 {{ wrapping_mul(x.n, {kb}) }}\n}}\n\n\
-         fn main() <console, alloc> {{\n  \
+         fn main() <Console, Alloc> {{\n  \
          print(\"{{Shown.show_a(Mine(n: {x}))}} {{Drawn.show_b(Yours(n: {x}))}} {{Drawn.show_b(Mine(n: {x}))}}\")\n}}\n"
     )
 }
@@ -111,10 +111,10 @@ fn one_file(p: &Pair) -> String {
 /// builds and prints what the function gives.
 fn impl_imported_a_trait_listed_without_its_function_is_implemented() {
     let animation = "pub trait Shown[T] {\n  fn show(x: T) -> str\n}\n";
-    let main = "use std.console (console, print)\nuse ui.animation (Shown)\n\n\
+    let main = "use std.console (Console, print)\nuse ui.animation (Shown)\n\n\
         struct Mine {\n  n: i32\n}\n\n\
         impl Shown[Mine] {\n  fn show(x: Mine) -> str { \"shown\" }\n}\n\n\
-        fn main() <console, alloc> {\n  print(Shown.show(Mine(n: 1)))\n}\n";
+        fn main() <Console, Alloc> {\n  print(Shown.show(Mine(n: 1)))\n}\n";
     let program = lower_project(main.as_bytes(), &[("ui.animation", animation)])
         .unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(smith::scalar::run(&program).stdout, b"shown\n");
@@ -166,9 +166,9 @@ struct Mistake {
 fn placed(m: &Mistake) -> (String, Pos, &'static str) {
     let pad = "\n".repeat(m.pad);
     let head = format!(
-        "{pad}use std.console (console, print)\nuse ui.animation (Shown)\n\nstruct Mine {{\n  n: i32\n}}\n\n"
+        "{pad}use std.console (Console, print)\nuse ui.animation (Shown)\n\nstruct Mine {{\n  n: i32\n}}\n\n"
     );
-    let main = "fn main() <console, alloc> {\n  print(\"{Shown.show(Mine(n: 1))}\")\n}\n";
+    let main = "fn main() <Console, Alloc> {\n  print(\"{Shown.show(Mine(n: 1))}\")\n}\n";
     if m.lacks {
         let before = head;
         let text = format!("{before}impl Shown[Mine] {{\n}}\n\n{main}");

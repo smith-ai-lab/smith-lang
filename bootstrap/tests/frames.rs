@@ -78,7 +78,7 @@ fn with_std<'a>(library: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
 
 /// What the module of the library gives a program of the tests: the work a
 /// lambda is, the waits it makes, and the functions that poll frames.
-const HEAD: &str = "use std.bits (bit_and)\nuse std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul, wrapping_rem)\nuse std.float (sqrt)\nuse std.task (Frame, Handle, Poll, Wait)\n\nstruct Pair {\n  a: u8\n  b: u32\n}\n\nenum Shape {\n  circle: u16\n  square: u64\n  dot\n}\n\nfn fold_i8(x: i8) -> u64 { x + 128 }\n\nfn fold_i16(x: i16) -> u64 { x + 32768 }\n\nfn fold_i32(x: i32) -> u64 { x + 2147483648 }\n\nfn fold_i64(x: i64) -> u64 { x + 9223372036854775807 + 1 }\n\nfn fold_u8(x: u8) -> u64 {\n  w: u64 = x\n  w\n}\n\nfn fold_u16(x: u16) -> u64 {\n  w: u64 = x\n  w\n}\n\nfn fold_u32(x: u32) -> u64 {\n  w: u64 = x\n  w\n}\n\nfn fold_u64(x: u64) -> u64 {\n  w: u64 = x\n  w\n}\n\nfn fold_bool(x: bool) -> u64 { if x { 7 } else { 9 } }\n\nfn fold_f32(x: f32) -> u64 {\n  half: f32 = 1.5\n  if x == half { 2 } else { 3 }\n}\n\nfn fold_f64(x: f64) -> u64 {\n  half: f64 = 2.5\n  if x == half { 2 } else { 3 }\n}\n\nfn fold_text(x: str) -> u64 {\n  n: u64 = x.size\n  n\n}\n\nfn fold_pair(x: Pair) -> u64 {\n  a: u64 = x.a\n  b: u64 = x.b\n  wrapping_add(a, b)\n}\n\nfn fold_shape(x: Shape) -> u64 {\n  match x {\n    .circle(r) {\n      wide: u64 = r\n      wide\n    }\n    .square(s) { s }\n    .dot { 11 }\n  }\n}\n\nfn fold_list(xs: take List[u64]) -> u64 {\n  mut sum: u64 = 0\n  loop v in xs { sum = wrapping_add(sum, v) }\n  sum\n}\n\nfn step0(acc: u64) -> u64 {\n  __wait(.read(Handle(number: bit_and(acc, 9223372036854775807))))\n  wrapping_add(acc, 1)\n}\n\nfn step1(acc: u64) -> u64 {\n  __wait(.write(Handle(number: bit_and(acc, 9223372036854775807))))\n  wrapping_add(acc, 2)\n}\n\nfn step2(acc: u64) -> u64 {\n  __wait(.time(acc))\n  wrapping_add(acc, 3)\n}\n\nfn step3(acc: u64) -> u64 {\n  __wait(.task(acc))\n  wrapping_add(acc, 4)\n}\n\nfn mix(hash: u64, kind: u64, handle: u64) -> u64 {\n  wrapping_add(wrapping_mul(hash, 1000003), wrapping_add(wrapping_mul(kind, 1000000007), handle))\n}\n\nfn fold_wait(hash: u64, w: Wait) -> u64 {\n  match w {\n    .read(h) { mix(hash, 0, h.number) }\n    .write(h) { mix(hash, 1, h.number) }\n    .time(t) { mix(hash, 2, t) }\n    .task(t) { mix(hash, 3, t) }\n    .read_by(h) { mix(hash, 4, h.number) }\n    .write_by(h) { mix(hash, 5, h.number) }\n  }\n}\n\n";
+const HEAD: &str = "use std.bits (bit_and)\nuse std.console (Console, print)\nuse std.int (wrapping_add, wrapping_mul, wrapping_rem)\nuse std.float (sqrt)\nuse std.task (Frame, Handle, Poll, Wait)\n\nstruct Pair {\n  a: u8\n  b: u32\n}\n\nenum Shape {\n  circle: u16\n  square: u64\n  dot\n}\n\nfn fold_i8(x: i8) -> u64 { x + 128 }\n\nfn fold_i16(x: i16) -> u64 { x + 32768 }\n\nfn fold_i32(x: i32) -> u64 { x + 2147483648 }\n\nfn fold_i64(x: i64) -> u64 { x + 9223372036854775807 + 1 }\n\nfn fold_u8(x: u8) -> u64 {\n  w: u64 = x\n  w\n}\n\nfn fold_u16(x: u16) -> u64 {\n  w: u64 = x\n  w\n}\n\nfn fold_u32(x: u32) -> u64 {\n  w: u64 = x\n  w\n}\n\nfn fold_u64(x: u64) -> u64 {\n  w: u64 = x\n  w\n}\n\nfn fold_bool(x: bool) -> u64 { if x { 7 } else { 9 } }\n\nfn fold_f32(x: f32) -> u64 {\n  half: f32 = 1.5\n  if x == half { 2 } else { 3 }\n}\n\nfn fold_f64(x: f64) -> u64 {\n  half: f64 = 2.5\n  if x == half { 2 } else { 3 }\n}\n\nfn fold_text(x: str) -> u64 {\n  n: u64 = x.size\n  n\n}\n\nfn fold_pair(x: Pair) -> u64 {\n  a: u64 = x.a\n  b: u64 = x.b\n  wrapping_add(a, b)\n}\n\nfn fold_shape(x: Shape) -> u64 {\n  match x {\n    .circle(r) {\n      wide: u64 = r\n      wide\n    }\n    .square(s) { s }\n    .dot { 11 }\n  }\n}\n\nfn fold_list(xs: take List[u64]) -> u64 {\n  mut sum: u64 = 0\n  loop v in xs { sum = wrapping_add(sum, v) }\n  sum\n}\n\nfn step0(acc: u64) -> u64 {\n  __wait(.read(Handle(number: bit_and(acc, 9223372036854775807))))\n  wrapping_add(acc, 1)\n}\n\nfn step1(acc: u64) -> u64 {\n  __wait(.write(Handle(number: bit_and(acc, 9223372036854775807))))\n  wrapping_add(acc, 2)\n}\n\nfn step2(acc: u64) -> u64 {\n  __wait(.time(acc))\n  wrapping_add(acc, 3)\n}\n\nfn step3(acc: u64) -> u64 {\n  __wait(.task(acc))\n  wrapping_add(acc, 4)\n}\n\nfn mix(hash: u64, kind: u64, handle: u64) -> u64 {\n  wrapping_add(wrapping_mul(hash, 1000003), wrapping_add(wrapping_mul(kind, 1000000007), handle))\n}\n\nfn fold_wait(hash: u64, w: Wait) -> u64 {\n  match w {\n    .read(h) { mix(hash, 0, h.number) }\n    .write(h) { mix(hash, 1, h.number) }\n    .time(t) { mix(hash, 2, t) }\n    .task(t) { mix(hash, 3, t) }\n    .read_by(h) { mix(hash, 4, h.number) }\n    .write_by(h) { mix(hash, 5, h.number) }\n  }\n}\n\n";
 
 /// A kind of value a lambda may read.
 #[derive(Clone, Copy, Debug)]
@@ -270,10 +270,10 @@ fn module_of(case: &[Lambda]) -> String {
     for (k, l) in case.iter().enumerate() {
         // The same work behind a function that is called, with no frame of its
         // own for what it reads.
-        s += &format!("fn plain{k}() -> u64 <alloc> {{\n{}{}}}\n\n", l.defines(k), l.body(k, "  "));
+        s += &format!("fn plain{k}() -> u64 <Alloc> {{\n{}{}}}\n\n", l.defines(k), l.body(k, "  "));
     }
     for how in ["made", "reference"] {
-        s += &format!("pub fn drive_{how}(order: u64) <console, alloc> {{\n");
+        s += &format!("pub fn drive_{how}(order: u64) <Console, Alloc> {{\n");
         for (k, l) in case.iter().enumerate() {
             if how == "made" {
                 s += &format!("{}  f{k} = __frame({{\n{}  }})\n", l.defines(k), l.body(k, "    "));
@@ -315,7 +315,7 @@ fn module_of(case: &[Lambda]) -> String {
 }
 
 fn main_of(orders: &[u64]) -> String {
-    let mut s = String::from("use std.console (console, print)\nuse std.frames (drive_made, drive_reference)\n\nfn floats_equal(a: f32, b: f32, c: f64, d: f64) -> bool { a == b and c == d }\n\nfn main() <console, alloc> {\n  same = floats_equal(1.5, 1.5, 2.5, 2.5)\n");
+    let mut s = String::from("use std.console (Console, print)\nuse std.frames (drive_made, drive_reference)\n\nfn floats_equal(a: f32, b: f32, c: f64, d: f64) -> bool { a == b and c == d }\n\nfn main() <Console, Alloc> {\n  same = floats_equal(1.5, 1.5, 2.5, 2.5)\n");
     for o in orders {
         s += &format!("  print(\"made {o}\")\n  drive_made({o})\n  print(\"reference {o}\")\n  drive_reference({o})\n");
     }
@@ -419,17 +419,17 @@ fn a_frame_read_at_a_type_its_lambda_does_not_give_is_refused() {
 /// `T`, and no other frame is read where its lambda is not seen: a number that
 /// is not read from a `Task` is refused.
 fn a_frame_that_finish_gives_for_a_number_that_is_not_a_tasks_is_refused() {
-    let module = "use std.task (finish, task)\n\npub fn unseen(n: u64) -> u64 <task> {\n  r: u64 = __result(finish(n))\n  r\n}\n";
-    let main = "use std.frames (unseen)\nuse std.task (task)\n\nfn main() <task> {\n  a = unseen(1)\n}\n";
+    let module = "use std.task (Tasks, finish)\n\npub fn unseen(n: u64) -> u64 <Tasks> {\n  r: u64 = __result(finish(n))\n  r\n}\n";
+    let main = "use std.frames (unseen)\nuse std.task (Tasks)\n\nfn main() <Tasks> {\n  a = unseen(1)\n}\n";
     let error = lowered(main, module).expect_err("a frame of a number nothing says is a task's");
     assert!(error.contains("what this frame gives is not known here"), "{error}");
 }
 
 fn a_name_a_lambda_takes_moves_into_the_frame_and_a_second_use_is_refused() {
-    let module = "use std.int (wrapping_add)\nuse std.task (Frame)\n\nfn total(xs: take List[u64]) -> u64 {\n  mut s: u64 = 0\n  loop v in xs { s = wrapping_add(s, v) }\n  s\n}\n\npub fn once() -> u64 <alloc> {\n  xs: List[u64] = [1, 2, 3]\n  f = __frame({ total(take xs) })\n  r: u64 = __result(take f)\n  r\n}\n\npub fn twice() -> u64 <alloc> {\n  xs: List[u64] = [1, 2, 3]\n  f = __frame({ total(take xs) })\n  g = total(take xs)\n  r: u64 = __result(take f)\n  wrapping_add(r, g)\n}\n";
-    let main = "use std.frames (once)\n\nfn main() <alloc> {\n  a = once()\n}\n";
+    let module = "use std.int (wrapping_add)\nuse std.task (Frame)\n\nfn total(xs: take List[u64]) -> u64 {\n  mut s: u64 = 0\n  loop v in xs { s = wrapping_add(s, v) }\n  s\n}\n\npub fn once() -> u64 <Alloc> {\n  xs: List[u64] = [1, 2, 3]\n  f = __frame({ total(take xs) })\n  r: u64 = __result(take f)\n  r\n}\n\npub fn twice() -> u64 <Alloc> {\n  xs: List[u64] = [1, 2, 3]\n  f = __frame({ total(take xs) })\n  g = total(take xs)\n  r: u64 = __result(take f)\n  wrapping_add(r, g)\n}\n";
+    let main = "use std.frames (once)\n\nfn main() <Alloc> {\n  a = once()\n}\n";
     lowered(main, module).expect("a list taken once");
-    let main = "use std.frames (twice)\n\nfn main() <alloc> {\n  a = twice()\n}\n";
+    let main = "use std.frames (twice)\n\nfn main() <Alloc> {\n  a = twice()\n}\n";
     let error = lowered(main, module).expect_err("a list taken twice");
     assert!(error.contains("xs"), "{error}");
 }
@@ -438,13 +438,13 @@ fn a_name_a_lambda_takes_moves_into_the_frame_and_a_second_use_is_refused() {
 const HANDLERS: &str = "use std.int (wrapping_add)\nuse std.task (Frame, Poll, Wait)\n\npub effect sense {\n  pub fn reading() -> u64\n}\n\npub fn fixed[T](n: u64, body: fn() -> T <sense>) -> T {\n  sense(reading: { n }, body: body)\n}\n\npub fn counting[T](body: fn() -> T <sense>) -> T {\n  mut n: u64 = 0\n  sense(\n    reading: {\n      n = wrapping_add(n, 1)\n      n\n    },\n    body: body,\n  )\n}\n\npub fn read() -> u64 <sense> {\n  f = __frame({ reading() })\n  match __poll(f) {\n    .done { }\n    .waiting(w) { }\n    .failed(kind) { }\n  }\n  r: u64 = __result(take f)\n  r\n}\n";
 
 fn a_frame_under_a_handler_that_holds_state_reads_and_changes_it() {
-    let main = "use std.console (console, print)\nuse std.frames (counting, read)\n\nfn main() <console, alloc> {\n  with counting()\n  a = read()\n  b = read()\n  print(\"{a} {b}\")\n}\n";
+    let main = "use std.console (Console, print)\nuse std.frames (counting, read)\n\nfn main() <Console, Alloc> {\n  with counting()\n  a = read()\n  b = read()\n  print(\"{a} {b}\")\n}\n";
     let program = lowered(main, HANDLERS).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(String::from_utf8(run(&program).stdout).unwrap(), "1 2\n");
 }
 
 fn a_frame_under_a_handler_without_state_reads_what_the_handler_holds() {
-    let main = "use std.console (console, print)\nuse std.frames (fixed, read)\n\nfn main() <console, alloc> {\n  with fixed(42)\n  print(\"{read()}\")\n}\n";
+    let main = "use std.console (Console, print)\nuse std.frames (fixed, read)\n\nfn main() <Console, Alloc> {\n  with fixed(42)\n  print(\"{read()}\")\n}\n";
     let program = lowered(main, HANDLERS).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(String::from_utf8(run(&program).stdout).unwrap(), "42\n");
 }
@@ -452,7 +452,7 @@ fn a_frame_under_a_handler_without_state_reads_what_the_handler_holds() {
 fn a_program_that_makes_no_frame_is_built_as_it_was() {
     // A program with no frame has no function that waits, so `suspend` gives it
     // back as it was, and the passes after it see the program they always did.
-    let program = smith::lower(b"use std.console (console, print)\n\nfn main() <console, alloc> {\n  print(\"hello\")\n}\n")
+    let program = smith::lower(b"use std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(\"hello\")\n}\n")
         .unwrap();
     let suspended = scalar::suspend(program.clone()).expect("no wait");
     assert_eq!(suspended.program, program);

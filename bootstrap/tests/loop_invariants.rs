@@ -115,7 +115,7 @@ impl Steps {
         };
         with_header(format!(
             "fn f() -> 0..{} {{\n  mut acc{declared} = {}\n  loop i in 0..{}{head} {{\n    acc = acc + {}\n  }}\n  acc\n}}\n\n\
-             fn main() <console, alloc> {{\n  print(\"{{f()}}\")\n}}\n",
+             fn main() <Console, Alloc> {{\n  print(\"{{f()}}\")\n}}\n",
             self.last() + 1,
             self.start,
             self.passes,
@@ -203,7 +203,7 @@ fn an_invariant_gives_the_range_after_the_loop_unless_a_break_can_end_it() {
             with_header(format!(
                 "fn f(n: 0..10) -> 0..{bound} {{\n  mut acc: 0..1000 = 0\n  \
                  loop i in 0..n invariant acc == {} * i {{\n{extra}    acc = acc + {}\n  }}\n  acc\n}}\n\n\
-                 fn main() <console, alloc> {{\n  print(\"{{f({})}}\")\n}}\n",
+                 fn main() <Console, Alloc> {{\n  print(\"{{f({})}}\")\n}}\n",
                 s.step, s.step, s.passes
             ))
         };
@@ -238,7 +238,7 @@ fn the_invariant_must_hold_where_the_counter_is_the_end_of_the_range_and_before_
     let program = |head: &str| {
         with_header(format!(
             "fn f() -> 0..257 {{\n  mut acc: 0..257 = 0\n  loop i in 0..256 {head} {{\n    acc = acc + 1\n  }}\n  acc\n}}\n\n\
-             fn main() <console, alloc> {{\n  print(\"{{f()}}\")\n}}\n"
+             fn main() <Console, Alloc> {{\n  print(\"{{f()}}\")\n}}\n"
         ))
     };
     let kept = program("invariant acc == i");
@@ -259,7 +259,7 @@ fn the_invariant_must_hold_where_the_counter_is_the_end_of_the_range_and_before_
     let zero = |held: i128| {
         with_header(format!(
             "fn f() -> 0..3 {{\n  mut acc: 0..3 = 0\n  loop i in 2..2 invariant acc == {held} {{\n    acc = 2\n  }}\n  acc\n}}\n\n\
-             fn main() <console, alloc> {{\n  print(\"{{f()}}\")\n}}\n"
+             fn main() <Console, Alloc> {{\n  print(\"{{f()}}\")\n}}\n"
         ))
     };
     assert_eq!(
@@ -282,7 +282,7 @@ fn an_invariant_of_a_loop_over_a_list_is_about_the_names_outside_it_and_holds_af
     let program = |head: &str| {
         with_header(format!(
             "fn f(xs: List[Byte]) -> Nat {{\n  mut a = 0\n  mut b = 0\n  loop v in xs {head} {{\n    a = a + 1\n    b = b + 1\n  }}\n  a - b\n}}\n\n\
-             fn main() <console, alloc> {{\n  print(\"{{f([1, 2, 3])}}\")\n}}\n"
+             fn main() <Console, Alloc> {{\n  print(\"{{f([1, 2, 3])}}\")\n}}\n"
         ))
     };
     assert_eq!(
@@ -309,7 +309,7 @@ fn an_invariant_ties_two_names_that_no_template_ties() {
     let program = |head: &str| {
         with_header(format!(
             "fn gap() -> Nat {{\n  mut a: 0..11 = 0\n  mut b: 0..11 = 0\n  loop i in 0..10 {head} {{\n    a = a + 1\n    b = b + 1\n  }}\n  a - b\n}}\n\n\
-             fn main() <console, alloc> {{\n  print(\"{{gap()}}\")\n}}\n"
+             fn main() <Console, Alloc> {{\n  print(\"{{gap()}}\")\n}}\n"
         ))
     };
     assert_eq!(
@@ -328,7 +328,7 @@ fn an_invariant_ties_two_names_that_no_template_ties() {
 fn an_invariant_on_its_own_line_and_two_of_them_are_read() {
     let source = with_header(
         "fn gap() -> Nat {\n  mut a: 0..11 = 0\n  mut b: 0..11 = 0\n  loop i in 0..10\n    invariant a == i\n    invariant b == a\n  {\n    a = a + 1\n    b = b + 1\n  }\n  a - b\n}\n\n\
-         fn main() <console, alloc> {\n  print(\"{gap()}\")\n}\n"
+         fn main() <Console, Alloc> {\n  print(\"{gap()}\")\n}\n"
             .to_string(),
     );
     assert_eq!(

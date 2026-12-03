@@ -4,16 +4,16 @@ title: Async
 description: All I/O is async and reads as sequential code, suspending a task under an async handler and blocking under a blocking one.
 status: partial
 built:
-  - "a call of `read` or `write` of `fs` suspends its task under the scheduler in force on Linux, when the file would make it wait, and blocks otherwise"
-  - "a call that waits for a connection, `read`, `write`, or `accept` of `net`, suspends its task under the scheduler in force, on Linux with `epoll` and on macOS, on both chips, with `kqueue`, and blocks under a blocking handler, as the source is the same for both"
+  - "a call of `read` or `write` of `Fs` suspends its task under the scheduler in force on Linux, when the file would make it wait, and blocks otherwise"
+  - "a call that waits for a connection, `read`, `write`, or `accept` of `Net`, suspends its task under the scheduler in force, on Linux with `epoll` and on macOS, on both chips, with `kqueue`, and blocks under a blocking handler, as the source is the same for both"
 ---
 
 # Async
 
-All I/O is async and reads as sequential code. A call such as `fetch(a)` carries the `net` effect, and the source is the same whichever handler runs it.
+All I/O is async and reads as sequential code. A call such as `fetch(a)` carries the `Net` effect, and the source is the same whichever handler runs it.
 
 ```
-fn fetch_pair(a: str, b: str) -> Result[(List[Byte], List[Byte]), NetError] <net, alloc> {
+fn fetch_pair(a: str, b: str) -> Result[(List[Byte], List[Byte]), NetError] <Net, Alloc> {
   pa = try fetch(a)
   pb = try fetch(b)
   .ok((pa, pb))
@@ -28,7 +28,7 @@ The scheduler in force suspends a task. The scheduler is a handler of [`task`](t
 
 ## What it compiles to
 
-- A function with a suspending effect compiles to a state machine whose frame lives in its task's arena. Tasks need no stacks of their own. `fetch_pair` is such a function, since it carries `net`, which suspends under the scheduler. [The compiler](../compiler.md#effects) says how the state machine is made.
+- A function with a suspending effect compiles to a state machine whose frame lives in its task's arena. Tasks need no stacks of their own. `fetch_pair` is such a function, since it carries `Net`, which suspends under the scheduler. [The compiler](../compiler.md#effects) says how the state machine is made.
 - Pure code compiles as ordinary functions. `reading` of [Handlers](handlers.md) carries no effect, so it is an ordinary function.
 
 ## The forms

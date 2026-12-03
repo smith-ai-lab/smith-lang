@@ -34,12 +34,12 @@ pub const MACHINE: &[Test] = &[(
 /// for. With one read, `b` is `a`, and no task is lost.
 fn a_time_is_come_exactly_when_none_of_it_is_left_and_a_time_between_two_reads_of_the_clock_is_lost_by_two_reads_and_by_no_one()
 {
-    let source = "use std.console (console, print)
+    let source = "use std.console (Console, print)
 use std.instant (instant, ms)
 use std.int (wrapping_add)
 use std.task (time_left)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut wrong: u64 = 0
   mut lost_two: u64 = 0
   mut lost_one: u64 = 0
@@ -77,12 +77,12 @@ fn main() <console, alloc> {
     assert_eq!(String::from_utf8(outcome.stdout).unwrap(), format!("0 {lost} 0\n"));
 }
 
-const PROGRAM: &str = "use std.console (console, print)
+const PROGRAM: &str = "use std.console (Console, print)
 use std.instant (ms)
-use std.task (join, spawn, task, tasks)
-use std.time (sleep, time)
+use std.task (Tasks, join, spawn, tasks)
+use std.time (Time, sleep)
 
-fn main() <console, alloc, time> {
+fn main() <Console, Alloc, Time> {
   with tasks()
   t = spawn { sleep(ms(600)) }
   join(take t)

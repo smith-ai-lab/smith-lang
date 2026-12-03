@@ -153,7 +153,7 @@ pub fn value(bytes: Slice[Byte]) -> Result[(Value, Slice[Byte]), str] {
 
 // The values that the contents of a sequence, a set, or a context value built
 // of parts hold.
-pub fn children(of: Parts) -> Result[List[Value], str] <alloc> {
+pub fn children(of: Parts) -> Result[List[Value], str] <Alloc> {
   mut parts: List[Value] = []
   mut rest = of.bytes
   loop i in 0..of.bytes.size {
@@ -194,7 +194,7 @@ fn ascii_of(bytes: Slice[Byte]) -> Result[str, str] {
   text_of(bytes)
 }
 
-pub fn object(of: Object) -> Result[List[Nat], str] <alloc> {
+pub fn object(of: Object) -> Result[List[Nat], str] <Alloc> {
   c = of.bytes
   mut arcs: List[Nat] = []
   mut n: Nat = 0

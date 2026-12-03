@@ -4,7 +4,7 @@ title: The open-ended loop
 description: An open-ended loop runs its block again and again until break, carries the diverge effect, and with decreases is proven to end.
 status: partial
 built:
-  - "an open-ended `loop` ended by `break`, whose function carries `diverge`, and `loop decreases e` with a measure of whole numbers of any types, never computed, that `arith` proves not below zero and smaller than when the round began at every place the loop goes round again, and nothing is asked of it when the round begins, so a distance to an end is a measure"
+  - "an open-ended `loop` ended by `break`, whose function carries `Diverge`, and `loop decreases e` with a measure of whole numbers of any types, never computed, that `arith` proves not below zero and smaller than when the round began at every place the loop goes round again, and nothing is asked of it when the round begins, so a distance to an end is a measure"
   - "not a measure of several parts on a loop"
 ---
 
@@ -15,7 +15,7 @@ An open-ended `loop` has no range. It runs its block again and again until a `br
 ```
 use std.int (wrapping_add, wrapping_sub)
 
-fn takes(from: u64, step: u64) -> u64 <diverge> {
+fn takes(from: u64, step: u64) -> u64 <Diverge> {
   mut left: u64 = from
   mut times: u64 = 0
   loop {
@@ -33,21 +33,21 @@ There is no `while`. A loop that goes on while something holds is an open-ended 
 
 A loop that goes on until something is found, and not once for each of a known number of things, is an open-ended loop with a measure. A loop over a range that is left by `break` before its end, with a counter nothing reads, is this loop written the long way.
 
-## Why the function says `diverge`
+## Why the function says `Diverge`
 
-An open-ended loop may not end, as `takes(10, 0)` does not, since `left` is never below `0`. So the function that has one lists the `diverge` effect, and so does every function that calls it. Without it, `takes` is refused: "an open-ended `loop` needs the `diverge` effect, which `takes` does not declare", with the fix "write `fn takes(from: u64, step: u64) -> u64 <diverge>`".
+An open-ended loop may not end, as `takes(10, 0)` does not, since `left` is never below `0`. So the function that has one lists the `Diverge` effect, and so does every function that calls it. Without it, `takes` is refused: "an open-ended `loop` needs the `Diverge` effect, which `takes` does not declare", with the fix "write `fn takes(from: u64, step: u64) -> u64 <Diverge>`".
 
 A caller is refused in the same way.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{takes(10, 3)}")
 }
 ```
 
-This is refused: "`takes` needs the `diverge` effect, which `main` does not declare", with the fix "write `fn main() <console, alloc, diverge>`". [The effects Smith provides](provided-effects.md#built-in) lists `diverge`, and [Effects](effects.md) says how a signature lists them.
+This is refused: "`takes` needs the `Diverge` effect, which `main` does not declare", with the fix "write `fn main() <Console, Alloc, Diverge>`". [The effects Smith provides](provided-effects.md#built-in) lists `Diverge`, and [Effects](effects.md) says how a signature lists them.
 
 ## A loop that is proven to end
 
@@ -68,7 +68,7 @@ fn count_down(n: u64) -> u64 {
 }
 ```
 
-`count_down(5)` is `5`. A round that goes on has passed `left == 0`, so `left` is at least `1` and the subtraction fits, and it ends with `left` one smaller. Nothing here says `diverge`, and a `main` that prints `count_down(5)` needs only `console` and `alloc`.
+`count_down(5)` is `5`. A round that goes on has passed `left == 0`, so `left` is at least `1` and the subtraction fits, and it ends with `left` one smaller. Nothing here says `Diverge`, and a `main` that prints `count_down(5)` needs only `Console` and `alloc`.
 
 A loop whose measure does not get smaller is refused. Here nothing changes `left`.
 
@@ -139,8 +139,8 @@ How `decreases` proves a function that calls itself to end is on [Termination](t
 
 | Written | Is |
 | --- | --- |
-| `loop { e }` | Runs the block until a `break`; its function and every caller list `diverge` |
-| `loop decreases e { e2 }` | The same, with the measure `e` proven not below zero and smaller each time round again; no `diverge` |
+| `loop { e }` | Runs the block until a `break`; its function and every caller list `Diverge` |
+| `loop decreases e { e2 }` | The same, with the measure `e` proven not below zero and smaller each time round again; no `Diverge` |
 | `break` | Ends the nearest `loop` |
 
 Next: [Iterate](iterate.md)

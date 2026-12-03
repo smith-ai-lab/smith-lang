@@ -42,9 +42,9 @@ fn output_of(source: &str) -> Vec<u8> {
 }
 
 fn a_number_of_a_range_is_the_end_of_a_piece_as_the_issue_shows() {
-    let source = "use std.console (console, print)
+    let source = "use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   xs = \"abc\"
   j: 1..3 = 1
   if xs.size == 3 {
@@ -66,9 +66,9 @@ fn every_end(low: usize, high: usize, value: usize, nat: bool) -> String {
     let above = high + 1;
     let text = "a".repeat(high);
     format!(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 
-fn cut(xs: Slice[Byte], j: {low}..{high}) <console, alloc>
+fn cut(xs: Slice[Byte], j: {low}..{high}) <Console, Alloc>
   requires xs.size == {high}
 {{
 {convert}  print(\"{{xs[{end}..{high}].size}} {{xs[..{end}].size}} {{xs[{end}..].size}}\")
@@ -80,7 +80,7 @@ fn cut(xs: Slice[Byte], j: {low}..{high}) <console, alloc>
   print(\"{{r.start}} {{r.end}}\")
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   s = \"{text}\"
   if s.bytes.size == {high} {{
     cut(s.bytes, {value})
@@ -182,7 +182,7 @@ fn passes_past_a_byte(g: &mut Gen) -> (String, String) {
     let past = 256 + g.below(200);
     let most = past - low;
     let source = format!(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 
 fn passes(b: {low}..{high}) -> Nat {{
   mut n = 0
@@ -193,7 +193,7 @@ fn passes(b: {low}..{high}) -> Nat {{
   n
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   print(\"{{passes({value})}}\")
 }}
 "

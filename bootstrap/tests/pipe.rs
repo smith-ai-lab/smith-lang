@@ -130,7 +130,7 @@ fn every_pure_pipe_chain_compiles_to_the_same_bytes_as_nested_calls() {
 /// named arguments, multi-line chains with comments, and `try`.
 fn pipe_chains_across_modules_traits_generics_function_values_named_args_and_try() {
     let source = "\
-use std.console (console, print)
+use std.console (Console, print)
 use std.int (wrapping_add, wrapping_mul)
 use std.text
 
@@ -170,7 +170,7 @@ fn run_try(x: i32) -> Result[i32, str] {
   .ok(v |> wrapping_add(1))
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   inc = fn(x: i32) -> i32 { wrapping_add(x, 1) }
   start: i32 = 2
   a = start
@@ -205,7 +205,7 @@ fn main() <console, alloc> {
 
     // Also check the example in knowledge/language/operators.md compiles and prints 14.
     let doc_example = "\
-use std.console (console, print)
+use std.console (Console, print)
 
 fn bump(x: 0..100, by: 0..100) -> 0..200 {
   x + by
@@ -215,7 +215,7 @@ fn double(x: 0..200) -> 0..400 {
   x * 2
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   res = 1 + 2
     |> bump(4)
     |> double()
@@ -235,7 +235,7 @@ fn main() <console, alloc> {
 /// `|>` binds more loosely than `or`, `and`, `not`, comparisons, and arithmetic.
 fn pipe_has_lower_precedence_than_or_and_comparisons_and_arithmetic() {
     let piped = "\
-use std.console (console, print)
+use std.console (Console, print)
 
 fn flip(b: bool) -> bool {
   not b
@@ -257,14 +257,14 @@ fn run2(x: i32, y: i32) -> str
   true and x < y |> flip() |> show_bool()
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   a = run(2, 3)
   b = run2(2, 1)
   print(\"{a} {b}\")
 }
 ";
     let nested = "\
-use std.console (console, print)
+use std.console (Console, print)
 
 fn flip(b: bool) -> bool {
   not b
@@ -286,7 +286,7 @@ fn run2(x: i32, y: i32) -> str
   show_bool(flip(true and x < y))
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   a = run(2, 3)
   b = run2(2, 1)
   print(\"{a} {b}\")
@@ -333,7 +333,7 @@ fn pipe_into_a_mut_first_parameter_is_refused() {
         // Builtin `std.list.push`
         "\
 use std.list (push)
-fn main() <alloc> {
+fn main() <Alloc> {
   mut xs: List[i32] = []
   xs |> push(3)
 }
@@ -432,7 +432,7 @@ fn pipe_into_a_take_first_parameter_is_refused() {
         // Builtin `std.list.freeze` on a variable
         "\
 use std.list (freeze)
-fn main() <alloc> {
+fn main() <Alloc> {
   xs: List[i32] = [1, 2]
   _ = xs |> freeze()
 }
@@ -440,10 +440,10 @@ fn main() <alloc> {
         // Builtin `std.list.freeze` on a temporary expression
         "\
 use std.list (freeze)
-fn make() -> List[i32] <alloc> {
+fn make() -> List[i32] <Alloc> {
   [1, 2]
 }
-fn main() <alloc> {
+fn main() <Alloc> {
   _ = make() |> freeze()
 }
 ",
@@ -453,7 +453,7 @@ struct Boxed { v: List[i32] }
 fn consume(b: take Boxed) -> Nat {
   b.v.size
 }
-fn main() <alloc> {
+fn main() <Alloc> {
   b = Boxed(v: [1])
   _ = b |> consume()
 }
@@ -487,7 +487,7 @@ impl Consume[Boxed] {
     x.v.size
   }
 }
-fn main() <alloc> {
+fn main() <Alloc> {
   b = Boxed(v: [1])
   _ = b |> Consume.consume()
 }
@@ -498,7 +498,7 @@ struct Boxed { v: List[i32] }
 fn apply(f: fn(take Boxed) -> Nat, b: take Boxed) -> Nat {
   b |> f()
 }
-fn main() <alloc> {
+fn main() <Alloc> {
   b = Boxed(v: [1])
   _ = apply(fn(x) { x.v.size }, take b)
 }
@@ -509,7 +509,7 @@ struct Boxed { v: List[i32] }
 fn consume(b: take Boxed) -> Nat {
   b.v.size
 }
-fn main() <alloc> {
+fn main() <Alloc> {
   b = Boxed(v: [1])
   g = consume
   _ = b |> g()
@@ -530,7 +530,7 @@ fn main() <alloc> {
     // in either the diagnostic message or its `fix:`.
     let qualified = "\
 use std.text
-fn main() <alloc> {
+fn main() <Alloc> {
   t = text.text()
   _ = t |> text.finish()
 }
@@ -560,7 +560,7 @@ fn consume(b: take Boxed) -> Nat {
 fn get_fn() -> fn(take Boxed) -> Nat {
   consume
 }
-fn main() <alloc> {
+fn main() <Alloc> {
   b = Boxed(v: [1])
   _ = b |> get_fn()()
 }

@@ -25,9 +25,9 @@ A range `a..b` is the numbers from `a` up to `b`, and it excludes `b`. It is als
 A [`loop`](loop.md) runs over a range.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   loop i in 0..3 { print("{i}") }
 }
 ```
@@ -45,15 +45,15 @@ loop i in 5..2 { print("{i}") }
 This is refused: "cannot prove that `5 <= 2`, which the range `5..2` needs". For names that `arith` knows nothing of, the proof is stated, as for a slice, with an `if` or a `requires`.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn show_from(from: Nat, to: Nat) <console, alloc>
+fn show_from(from: Nat, to: Nat) <Console, Alloc>
   requires from <= to
 {
   loop i in from..to { print("{i}") }
 }
 
-fn show_if(from: Nat, to: Nat) <console, alloc> {
+fn show_if(from: Nat, to: Nat) <Console, Alloc> {
   if from <= to {
     loop i in from..to { print("{i}") }
   }

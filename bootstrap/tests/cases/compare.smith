@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Cat {
   name: str
@@ -8,12 +8,12 @@ fn word(same: bool) -> str {
   if same { "same" } else { "different" }
 }
 
-fn loud(text: str) -> bool <console> {
+fn loud(text: str) -> bool <Console> {
   print(text)
   true
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   tom = Cat(name: "tom")
   print(word(tom == Cat(name: "tom")))
   print(word((tom, "a") == (Cat(name: "tim"), "a")))

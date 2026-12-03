@@ -32,7 +32,7 @@ const LINES: usize = 60;
 /// A program that reaches `Area`, with `extra` after it.
 fn program(extra: &str) -> String {
     with_imports(&format!(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 
 struct Square {{
   side: Int
@@ -52,7 +52,7 @@ impl Area[Square] {{
   }}
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   print(\"{{area(Square(side: 3))}}\")
 }}
 {extra}"
@@ -167,7 +167,7 @@ fn case(g: &mut Gen) -> Case {
     let body = if mistake { "x.missing + 1" } else { "\"s\"" };
     let uses = if made { "\n  print(show(Unused(n: 2)))" } else { "" };
     let source = format!(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 use std.utf8 (Utf8Error)
 
 trait Show[T] {{
@@ -190,7 +190,7 @@ impl Show[{ty}] {{
   fn show(x: {ty}) -> str {{ {body} }}
 }}
 
-fn main() <console> {{
+fn main() <Console> {{
   print(show(A(n: 1))){uses}
 }}
 "

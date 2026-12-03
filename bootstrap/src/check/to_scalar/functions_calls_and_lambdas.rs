@@ -116,13 +116,13 @@ pub(super) fn stops(body: &[Stmt], breaks: bool, returns: bool) -> bool {
     values(body).any(|e| one(e, breaks, returns))
 }
 
-/// Whether an effect is one that waits for the system: `net`, `fs`, and `time` of
+/// Whether an effect is one that waits for the system: `Net`, `Fs`, and `Time` of
 /// the library.
 pub(super) fn of_a_waiting_effect(defs: &Defs, effect: &crate::check::Effect) -> bool {
     effect.declared().is_some_and(|at| {
         let e = &defs.file.effects[at];
         crate::check::of_std(e.pos)
-            && matches!(crate::check::written_name(&e.name), "net" | "fs" | "time")
+            && matches!(crate::check::written_name(&e.name), "Net" | "Fs" | "Time")
     })
 }
 

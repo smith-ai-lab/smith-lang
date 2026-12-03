@@ -1,8 +1,8 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 fn repeat(word: str = "again", body: fn(str) -> str) -> str { body(word) }
 
-fn main() <console> {
+fn main() <Console> {
   print(repeat fn(w) { w })
   print(repeat("once") fn(w) { w })
 }

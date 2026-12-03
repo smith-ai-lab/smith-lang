@@ -58,7 +58,7 @@ fn run(source: &str) -> Outcome {
     scalar::run(&program)
 }
 
-const HEADER: &str = "use std.console (console, print)\nuse std.int (wrapping_add)\n\n";
+const HEADER: &str = "use std.console (Console, print)\nuse std.int (wrapping_add)\n\n";
 
 /// A tree: a leaf holds a number, and a node holds a number and its forest.
 const TREE: &str = "enum Tree {\n  leaf: u64\n  node: Node\n}\n\n\
@@ -68,11 +68,11 @@ const TREE: &str = "enum Tree {\n  leaf: u64\n  node: Node\n}\n\n\
 fn a_walk_into_a_slice_and_into_a_tree_needs_no_decreases() {
     let source = format!(
         "{HEADER}struct Node {{\n  value: u64\n  kids: List[Node]\n}}\n\n\
-         fn total(xs: Slice[u64]) -> u64 <alloc> {{\n  \
+         fn total(xs: Slice[u64]) -> u64 <Alloc> {{\n  \
          if xs.size == 0 {{ 0 }} else {{ wrapping_add(xs[0], total(xs[1..])) }}\n}}\n\n\
-         fn count(n: Node) -> u64 <alloc> {{\n  \
+         fn count(n: Node) -> u64 <Alloc> {{\n  \
          mut c: u64 = 1\n  loop k in n.kids {{ c = wrapping_add(c, count(k)) }}\n  c\n}}\n\n\
-         fn main() <console, alloc> {{\n  \
+         fn main() <Console, Alloc> {{\n  \
          print(\"{{total([4, 9, 6])}}\")\n  \
          print(\"{{count(Node(value: 0, kids: [Node(value: 1, kids: []), Node(value: 2, kids: [])]))}}\")\n}}\n"
     );
@@ -140,8 +140,8 @@ fn self_call(g: &mut Gen) -> SelfCall {
     };
     let body = walk(names[walked], levels, 0, &call);
     let source = format!(
-        "{HEADER}{TREE}fn f(a: Tree, b: Tree) -> u64 <alloc> {{\n{body}\n}}\n\n\
-         fn main() <console, alloc> {{\n  t = Tree.leaf(1)\n  print(\"{{f(t, t)}}\")\n}}\n"
+        "{HEADER}{TREE}fn f(a: Tree, b: Tree) -> u64 <Alloc> {{\n{body}\n}}\n\n\
+         fn main() <Console, Alloc> {{\n  t = Tree.leaf(1)\n  print(\"{{f(t, t)}}\")\n}}\n"
     );
     SelfCall {
         source,
@@ -182,9 +182,9 @@ fn piece(g: &mut Gen) -> (String, Option<&'static str>) {
     ];
     let (piece, prints) = *g.pick(&PIECES);
     let source = format!(
-        "{HEADER}fn total(xs: Slice[u64]) -> u64 <alloc> {{\n  \
+        "{HEADER}fn total(xs: Slice[u64]) -> u64 <Alloc> {{\n  \
          if xs.size == 0 {{ 0 }} else {{ wrapping_add(xs[0], total({piece})) }}\n}}\n\n\
-         fn main() <console, alloc> {{\n  print(\"{{total([4, 9, 6])}}\")\n}}\n"
+         fn main() <Console, Alloc> {{\n  print(\"{{total([4, 9, 6])}}\")\n}}\n"
     );
     (source, prints)
 }
@@ -222,11 +222,11 @@ fn circle(g: &mut Gen) -> (String, bool) {
     let into_g = call("g", pf, "n", "Node(value: 1, forest: Forest(trees: []))");
     let into_f = call("f", pg, "k", "Tree.leaf(1)");
     let source = format!(
-        "{HEADER}{TREE}fn f(a: Tree, b: Tree) -> u64 <alloc> {{\n  \
+        "{HEADER}{TREE}fn f(a: Tree, b: Tree) -> u64 <Alloc> {{\n  \
          match {walked_f} {{\n    .leaf(v) {{ v }}\n    .node(n) {{ {into_g} }}\n  }}\n}}\n\n\
-         fn g(a: Node, b: Node) -> u64 <alloc> {{\n  mut s = {walked_g}.value\n  \
+         fn g(a: Node, b: Node) -> u64 <Alloc> {{\n  mut s = {walked_g}.value\n  \
          loop k in {walked_g}.forest.trees {{ s = wrapping_add(s, {into_f}) }}\n  s\n}}\n\n\
-         fn main() <console, alloc> {{\n  t = Tree.leaf(1)\n  print(\"{{f(t, t)}}\")\n}}\n",
+         fn main() <Console, Alloc> {{\n  t = Tree.leaf(1)\n  print(\"{{f(t, t)}}\")\n}}\n",
         walked_f = names[pf],
         walked_g = names[pg],
     );
@@ -282,7 +282,7 @@ fn deep(walk: Walk) -> impl Fn(&mut Gen) -> Deep {
 
 /// A walk of the tree with a `decreases` over a fuel parameter, which the
 /// tree and the circle are held to.
-const SUM_FUEL: &str = "fn sum_fuel(t: Tree, fuel: u64) -> u64 <alloc>\n  decreases fuel\n{\n  \
+const SUM_FUEL: &str = "fn sum_fuel(t: Tree, fuel: u64) -> u64 <Alloc>\n  decreases fuel\n{\n  \
      if fuel == 0 {\n    0\n  } else {\n    match t {\n      .leaf(v) { v }\n      .node(n) {\n        \
      mut s = n.value\n        loop k in n.forest.trees {\n          \
      s = wrapping_add(s, sum_fuel(k, fuel - 1))\n        }\n        s\n      }\n    }\n  }\n}\n\n";
@@ -316,7 +316,7 @@ impl Deep {
         let (functions, build, print) = match self.walk {
             Walk::Tree => (
                 format!(
-                    "fn sum(t: Tree) -> u64 <alloc> {{\n  match t {{\n    .leaf(v) {{ v }}\n    .node(n) {{\n      \
+                    "fn sum(t: Tree) -> u64 <Alloc> {{\n  match t {{\n    .leaf(v) {{ v }}\n    .node(n) {{\n      \
                      mut s = n.value\n      loop k in n.forest.trees {{ s = wrapping_add(s, sum(k)) }}\n      s\n    }}\n  }}\n}}\n\n{SUM_FUEL}"
                 ),
                 true,
@@ -324,17 +324,17 @@ impl Deep {
             ),
             Walk::Circle => (
                 format!(
-                    "fn odd(t: Tree) -> u64 <alloc> {{\n  match t {{\n    .leaf(v) {{ v }}\n    .node(n) {{ even(n) }}\n  }}\n}}\n\n\
-                     fn even(n: Node) -> u64 <alloc> {{\n  mut s = n.value\n  \
+                    "fn odd(t: Tree) -> u64 <Alloc> {{\n  match t {{\n    .leaf(v) {{ v }}\n    .node(n) {{ even(n) }}\n  }}\n}}\n\n\
+                     fn even(n: Node) -> u64 <Alloc> {{\n  mut s = n.value\n  \
                      loop k in n.forest.trees {{ s = wrapping_add(s, odd(k)) }}\n  s\n}}\n\n{SUM_FUEL}"
                 ),
                 true,
                 format!("{{odd(t)}} {{sum_fuel(t, {fuel})}}"),
             ),
             Walk::Slice => (
-                "fn total(xs: Slice[u64]) -> u64 <alloc> {\n  \
+                "fn total(xs: Slice[u64]) -> u64 <Alloc> {\n  \
                  if xs.size == 0 { 0 } else { wrapping_add(xs[0], total(xs[1..])) }\n}\n\n\
-                 fn total_fuel(xs: Slice[u64], fuel: u64) -> u64 <alloc>\n  decreases fuel\n{\n  \
+                 fn total_fuel(xs: Slice[u64], fuel: u64) -> u64 <Alloc>\n  decreases fuel\n{\n  \
                  if xs.size == 0 or fuel == 0 { 0 } else { wrapping_add(xs[0], total_fuel(xs[1..], fuel - 1)) }\n}\n\n"
                     .to_string(),
                 false,
@@ -356,7 +356,7 @@ impl Deep {
         let frozen = if build { "" } else { "s = freeze(take xs)\n  " };
         format!(
             "{HEADER}use std.list (freeze, push)\n\n{types}{functions}\
-             fn main() <console, alloc> {{\n  {made}\n  \
+             fn main() <Console, Alloc> {{\n  {made}\n  \
              loop level in 0..{depth} {{\n    v = level * {value} % 7\n    {kept}\n  }}\n  \
              {frozen}print(\"{print}\")\n}}\n"
         )
@@ -406,18 +406,18 @@ fn an_executable_walks_a_deep_tree_structurally_as_with_fuel() {
 }
 
 fn a_structural_call_that_is_not_the_last_thing_needs_alloc() {
-    for effects in ["", " <alloc>"] {
+    for effects in ["", " <Alloc>"] {
         let source = format!(
             "{HEADER}fn total(xs: Slice[u64]) -> u64{effects} {{\n  \
              if xs.size == 0 {{ 0 }} else {{ wrapping_add(xs[0], total(xs[1..])) }}\n}}\n\n\
-             fn main() <console, alloc> {{\n  print(\"{{total([4, 9, 6])}}\")\n}}\n"
+             fn main() <Console, Alloc> {{\n  print(\"{{total([4, 9, 6])}}\")\n}}\n"
         );
         let found = lower(source.as_bytes());
         match effects {
             "" => {
                 let errors = found.expect_err(&source);
                 assert!(
-                    errors.len() == 1 && errors[0].message.contains("`alloc`"),
+                    errors.len() == 1 && errors[0].message.contains("`Alloc`"),
                     "{errors:?} for\n{source}"
                 );
             }

@@ -1,7 +1,7 @@
 use std.bits (bit_and, bit_or, shift_left, shift_right)
 use std.int (narrow)
 use std.list (append, copy, push)
-use std.task (Descriptor, Handle, task)
+use std.task (Descriptor, Handle, Tasks)
 
 // A file open to read, which `open_file` gives, and one open to write, which
 // `create_file` gives. Each is its own type, so `write` of a file opened to read,
@@ -32,7 +32,7 @@ pub enum FsError {
 
 // What a person reads: the path, and then what went wrong.
 impl Fmt[FsError] {
-  fn fmt(value: FsError) -> str <alloc> {
+  fn fmt(value: FsError) -> str <Alloc> {
     match value {
       .missing(path) { "{path}: no such file" }
       .denied(path) { "{path}: permission denied" }
@@ -47,37 +47,37 @@ pub enum Mode {
   executable
 }
 
-pub effect fs {
+pub effect Fs {
   pub fn open_file(path: str) -> Result[ReadFile, FsError]
   pub fn create_file(path: str; mode: Mode = .plain) -> Result[WriteFile, FsError]
   pub fn close_read(f: take ReadFile)
   pub fn close_write(f: take WriteFile)
   pub fn size(f: ReadFile) -> Result[Nat, FsError]
-  pub fn read(f: ReadFile, range: Range) -> Result[List[Byte], FsError] <alloc>
+  pub fn read(f: ReadFile, range: Range) -> Result[List[Byte], FsError] <Alloc>
   pub fn write(f: WriteFile, at: Nat, bytes: List[Byte]) -> Result[(), FsError]
 }
 
-pub fn open[T](path: str, body: fn(ReadFile) -> Result[T, FsError]) -> Result[T, FsError] <fs> {
+pub fn open[T](path: str, body: fn(ReadFile) -> Result[T, FsError]) -> Result[T, FsError] <Fs> {
   f = try open_file(path)
   result = body(f)
   close_read(take f)
   result
 }
 
-pub fn create[T](path: str, body: fn(WriteFile) -> Result[T, FsError]; mode: Mode = .plain) -> Result[T, FsError] <fs> {
+pub fn create[T](path: str, body: fn(WriteFile) -> Result[T, FsError]; mode: Mode = .plain) -> Result[T, FsError] <Fs> {
   f = try create_file(path, mode: mode)
   result = body(f)
   close_write(take f)
   result
 }
 
-pub fn read_all(path: str) -> Result[List[Byte], FsError] <fs, alloc> {
+pub fn read_all(path: str) -> Result[List[Byte], FsError] <Fs, Alloc> {
   with f = open(path)
   n = try size(f)
   read(f, 0..n)
 }
 
-pub fn write_all(path: str, bytes: List[Byte]; mode: Mode = .plain) -> Result[(), FsError] <fs> {
+pub fn write_all(path: str, bytes: List[Byte]; mode: Mode = .plain) -> Result[(), FsError] <Fs> {
   with f = create(path, mode: mode)
   write(f, 0, bytes)
 }
@@ -169,7 +169,7 @@ fn count(given: i64) -> Nat {
 // What the kernel gave, when it refused: minus its error number. A file that is
 // not there is a name or a directory of the path that does not exist, and one the
 // program may not read is a permission it lacks.
-fn failure(path: str, call: str, given: i64) -> FsError <alloc> {
+fn failure(path: str, call: str, given: i64) -> FsError <Alloc> {
   code = 0 - given
   // Windows says a file or a folder of the path is not there with 2 and 3, and
   // that the program may not use it with 5.
@@ -187,13 +187,13 @@ fn failure(path: str, call: str, given: i64) -> FsError <alloc> {
   }
 }
 
-fn not_opened(path: str, handle: Descriptor, call: str) -> FsError <alloc> {
+fn not_opened(path: str, handle: Descriptor, call: str) -> FsError <Alloc> {
   .failed((path, "{call}: handle {handle} is not one the system opened"))
 }
 
 // The path as the kernel reads it, ended by a zero byte, when no byte of it is
 // zero.
-fn name(path: str) -> Result[List[Byte], FsError] <alloc> {
+fn name(path: str) -> Result[List[Byte], FsError] <Alloc> {
   mut made: List[Byte] = []
   loop i in 0..path.size {
     if path[i] == 0 { return .err(.failed((path, "a path holds a zero byte"))) }
@@ -204,13 +204,13 @@ fn name(path: str) -> Result[List[Byte], FsError] <alloc> {
 }
 
 // A unit of UTF-16, the low byte first.
-fn put16(made: mut List[Byte], unit: 0..65536) <alloc> {
+fn put16(made: mut List[Byte], unit: 0..65536) <Alloc> {
   push(mut made, bit_and(unit, 255))
   push(mut made, shift_right(unit, 8))
 }
 
 // What a code point is in UTF-16: one unit, or two where it is above 65535.
-fn put_point(made: mut List[Byte], point: 0..2097152) <alloc> {
+fn put_point(made: mut List[Byte], point: 0..2097152) <Alloc> {
   if point < 65536 {
     put16(mut made, point)
   } else {
@@ -224,7 +224,7 @@ fn put_point(made: mut List[Byte], point: 0..2097152) <alloc> {
 
 // The path as Windows reads it: UTF-16, the low byte of a unit first, and ended
 // by a unit of zero, when no unit of it is zero.
-fn wide_name(path: str) -> Result[List[Byte], FsError] <alloc> {
+fn wide_name(path: str) -> Result[List[Byte], FsError] <Alloc> {
   mut made: List[Byte] = []
   mut need: 0..4 = 0
   mut point: 0..2097152 = 0
@@ -254,15 +254,15 @@ fn wide_name(path: str) -> Result[List[Byte], FsError] <alloc> {
 }
 
 // The path as the system reads it.
-fn system_name(path: str) -> Result[List[Byte], FsError] <alloc> {
+fn system_name(path: str) -> Result[List[Byte], FsError] <Alloc> {
   if on_windows() { wide_name(path) } else { name(path) }
 }
 
-fn wait_to_read(fd: Descriptor) <task> {
+fn wait_to_read(fd: Descriptor) <Tasks> {
   __wait(.read(Handle(number: fd)))
 }
 
-fn wait_to_write(fd: Descriptor) <task> {
+fn wait_to_write(fd: Descriptor) <Tasks> {
   __wait(.write(Handle(number: fd)))
 }
 
@@ -270,7 +270,7 @@ fn wait_to_write(fd: Descriptor) <task> {
 // exists, do not wait, and close at an exec, as Linux writes them or macOS does.
 // A task that a scheduler runs opens a file as one that does not wait, so that a
 // read that has to wait gives the task back to the scheduler.
-fn system_open_file(path: str) -> Result[ReadFile, FsError] <alloc, task> {
+fn system_open_file(path: str) -> Result[ReadFile, FsError] <Alloc, Tasks> {
   where = try system_name(path)
   // Windows is given the access, read, and the disposition, an existing file.
   if on_windows() {
@@ -286,7 +286,7 @@ fn system_open_file(path: str) -> Result[ReadFile, FsError] <alloc, task> {
   .ok(ReadFile(handle: fd, opened: true, path: path))
 }
 
-fn system_create_file(path: str, mode: Mode) -> Result[WriteFile, FsError] <alloc, task> {
+fn system_create_file(path: str, mode: Mode) -> Result[WriteFile, FsError] <Alloc, Tasks> {
   where = try system_name(path)
   // Windows is given the access, write, and the disposition, a new file that
   // empties one that exists, and a file there has no mode.
@@ -334,7 +334,7 @@ fn end_of(fd: i64) -> i64 {
 
 // What the kernel says of reading no byte at the start: a directory refuses with
 // 21, and a file that has no places with 29.
-fn probe(fd: i64) -> i64 <alloc> {
+fn probe(fd: i64) -> i64 <Alloc> {
   if on_windows() {
     one: List[Byte] = __reserve(1)
     asked = __system(23, fd, one, 1, 0, 0, 0)
@@ -350,7 +350,7 @@ fn probe(fd: i64) -> i64 <alloc> {
   __system(23, fd, nothing, 0, 0, 0, 0)
 }
 
-fn system_size(f: ReadFile) -> Result[Nat, FsError] <alloc> {
+fn system_size(f: ReadFile) -> Result[Nat, FsError] <Alloc> {
   if not f.opened { return .err(not_opened(f.path, f.handle, "size")) }
   asked = probe(f.handle)
   if asked == 0 - 21 { return .err(failure(f.path, "size", asked)) }
@@ -369,7 +369,7 @@ fn would_block() -> i64 {
   if on_macos() { 0 - 35 } else { 0 - 11 }
 }
 
-fn system_read(f: ReadFile, range: Range) -> Result[List[Byte], FsError] <alloc, task> {
+fn system_read(f: ReadFile, range: Range) -> Result[List[Byte], FsError] <Alloc, Tasks> {
   if not f.opened { return .err(not_opened(f.path, f.handle, "read")) }
   mut last: Nat = range.end
   asked = probe(f.handle)
@@ -418,7 +418,7 @@ fn system_read(f: ReadFile, range: Range) -> Result[List[Byte], FsError] <alloc,
 }
 
 // The bytes of the list from the place `from`.
-fn tail(xs: List[Byte], from: Nat) -> List[Byte] <alloc> {
+fn tail(xs: List[Byte], from: Nat) -> List[Byte] <Alloc> {
   mut made: List[Byte] = []
   if from <= xs.size {
     loop i in from..xs.size { push(mut made, xs[i]) }
@@ -426,7 +426,7 @@ fn tail(xs: List[Byte], from: Nat) -> List[Byte] <alloc> {
   made
 }
 
-fn system_write(f: WriteFile, at: Nat, bytes: List[Byte]) -> Result[(), FsError] <alloc, task> {
+fn system_write(f: WriteFile, at: Nat, bytes: List[Byte]) -> Result[(), FsError] <Alloc, Tasks> {
   if not f.opened { return .err(not_opened(f.path, f.handle, "write")) }
   mut done: Nat = 0
   mut stream = false
@@ -481,7 +481,7 @@ fn found(files: List[MemoryFile], path: str) -> Option[Descriptor] {
 }
 
 // The files with the one at `at` holding `bytes`, and every other as it was.
-fn holding(files: List[MemoryFile], at: Nat, bytes: List[Byte]) -> List[MemoryFile] <alloc> {
+fn holding(files: List[MemoryFile], at: Nat, bytes: List[Byte]) -> List[MemoryFile] <Alloc> {
   mut made: List[MemoryFile] = []
   loop i in 0..files.size {
     if i == at {
@@ -494,7 +494,7 @@ fn holding(files: List[MemoryFile], at: Nat, bytes: List[Byte]) -> List[MemoryFi
 }
 
 // The bytes of the range that the file holds, which are fewer when it ends first.
-fn piece(bytes: List[Byte], range: Range) -> List[Byte] <alloc> {
+fn piece(bytes: List[Byte], range: Range) -> List[Byte] <Alloc> {
   last = if range.end < bytes.size { range.end } else { bytes.size }
   mut made: List[Byte] = []
   if range.start <= last {
@@ -507,7 +507,7 @@ fn piece(bytes: List[Byte], range: Range) -> List[Byte] <alloc> {
 
 // What a file of `old` holds once `bytes` are put in it from the place `at`: the
 // bytes before the place that it did not hold are zeros.
-fn put(old: List[Byte], at: Nat, bytes: List[Byte], total: Nat) -> List[Byte] <alloc> {
+fn put(old: List[Byte], at: Nat, bytes: List[Byte], total: Nat) -> List[Byte] <Alloc> {
   mut made: List[Byte] = []
   loop k in 0..total {
     if k >= at and k - at < bytes.size {
@@ -525,9 +525,9 @@ fn put(old: List[Byte], at: Nat, bytes: List[Byte], total: Nat) -> List[Byte] <a
 // the files there are when the body begins, a file that is created is added, and
 // a file is found by its path. A file is open by the number of its place in the
 // list, and nothing in memory is refused or fails.
-pub fn memory_fs[T](files: take Files, body: fn() -> T <fs>) -> T <alloc> {
+pub fn memory_fs[T](files: take Files, body: fn() -> T <Fs>) -> T <Alloc> {
   mut held = files
-  fs(
+  Fs(
     open_file: fn(path) {
       match found(held, path) {
         .some(i) { .ok(named_to_read(i, path)) }

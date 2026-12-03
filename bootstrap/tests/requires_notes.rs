@@ -159,7 +159,7 @@ fn call(g: &mut Gen) -> Call {
     let t = ty.name;
     Call {
         source: with_header(format!(
-            "fn needs(i: {t}) -> {t}\n{lines}{{\n  i\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{needs({arg})}}\")\n}}\n"
+            "fn needs(i: {t}) -> {t}\n{lines}{{\n  i\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{needs({arg})}}\")\n}}\n"
         )),
         requires,
         arg,
@@ -220,7 +220,7 @@ fn a_comment_above_a_requires_of_a_trait_function_is_told_at_a_call_through_an_i
         let source = with_header(format!(
             "trait Plus[A, B = A, out C = A] {{\n  fn valid(a: A, b: B) -> bool\n  fn plus(a: A, b: B) -> C\n{comment}    requires valid(a, b)\n}}\n\n\
              impl Plus[u8] {{\n  fn valid(a: u8, b: u8) -> bool {{ a <= 255 - b }}\n  fn plus(a: u8, b: u8) -> u8 {{ a + b }}\n}}\n\n\
-             fn main() <console, alloc> {{\n  n: u8 = 200\n  print(\"{{Plus.plus(n, n)}}\")\n}}\n"
+             fn main() <Console, Alloc> {{\n  n: u8 = 200\n  print(\"{{Plus.plus(n, n)}}\")\n}}\n"
         ));
         let errors = check(source.as_bytes()).expect_err("a call that fails its `requires`");
         assert!(
@@ -240,7 +240,7 @@ fn a_comment_above_a_requires_that_the_kernel_works_out_is_told_with_what_it_fou
         let source = with_header(format!(
             "fn has(xs: List[i32], k: i32) -> bool {{\n  mut found = false\n  loop v in xs {{\n    if v == k {{\n      found = true\n      break\n    }}\n  }}\n  found\n}}\n\n\
              fn pick(xs: List[i32], k: i32) -> i32\n{comment}  requires has(xs, k)\n{{\n  k\n}}\n\n\
-             fn main() <console, alloc> {{ print(\"{{pick([1, 2, 3], 5)}}\") }}\n"
+             fn main() <Console, Alloc> {{ print(\"{{pick([1, 2, 3], 5)}}\") }}\n"
         ));
         let errors = check(source.as_bytes()).expect_err("a call that fails its `requires`");
         assert!(
@@ -257,7 +257,7 @@ fn a_comment_above_a_requires_that_the_kernel_works_out_is_told_with_what_it_fou
 /// item, so that `requires` is refused with no comment.
 fn alike_requires_that_fail_are_one_error_and_a_comment_apart_from_its_requires_is_not_told() {
     let source = with_header(
-        "fn needs(i: Byte) -> Byte\n  requires 2 < i\n  // The\n\n  requires 2 >= i\n  requires 2 >= i\n{\n  i\n}\n\nfn main() <console, alloc> {\n  print(\"{needs(253)}\")\n}\n"
+        "fn needs(i: Byte) -> Byte\n  requires 2 < i\n  // The\n\n  requires 2 >= i\n  requires 2 >= i\n{\n  i\n}\n\nfn main() <Console, Alloc> {\n  print(\"{needs(253)}\")\n}\n"
             .to_string(),
     );
     let errors = check(source.as_bytes()).expect_err("a call that fails its `requires`");
@@ -272,7 +272,7 @@ fn alike_requires_that_fail_are_one_error_and_a_comment_apart_from_its_requires_
 /// says another between them, and are one error, and the other is one.
 fn alike_requires_with_another_that_fails_between_them_are_one_error() {
     let source = with_header(
-        "fn needs(i: u32) -> u32\n  requires not (2 == i)\n  requires i > 5\n  requires 2 != i\n{\n  i\n}\n\nfn main() <console, alloc> {\n  print(\"{needs(2)}\")\n}\n"
+        "fn needs(i: u32) -> u32\n  requires not (2 == i)\n  requires i > 5\n  requires 2 != i\n{\n  i\n}\n\nfn main() <Console, Alloc> {\n  print(\"{needs(2)}\")\n}\n"
             .to_string(),
     );
     let errors = check(source.as_bytes()).expect_err("a call that fails its `requires`");
@@ -288,7 +288,7 @@ fn the_goal_is_written_under_the_comment() {
     generate::check(7914, 20, words, |lines| {
         let comment: String = lines.iter().map(|l| format!("  // {l}\n")).collect();
         let source = with_header(format!(
-            "fn gap(a: u8, b: u8) -> u8\n{comment}  requires a >= b\n{{\n  a - b\n}}\n\nfn main() <console, alloc> {{ print(\"{{gap(3, 5)}}\") }}\n"
+            "fn gap(a: u8, b: u8) -> u8\n{comment}  requires a >= b\n{{\n  a - b\n}}\n\nfn main() <Console, Alloc> {{ print(\"{{gap(3, 5)}}\") }}\n"
         ));
         let errors = check(source.as_bytes()).expect_err("a call that fails its `requires`");
         let shown = diag::render("main.smith", source.as_bytes(), &errors);

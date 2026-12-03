@@ -57,10 +57,10 @@ pub const MACHINE: &[Test] = &[
 ];
 
 /// The `ages`, `age_of`, and `oldest` functions of `knowledge/library/map.md`.
-const MAP_MD_EXAMPLE: &str = r#"use std.console (console, print)
+const MAP_MD_EXAMPLE: &str = r#"use std.console (Console, print)
 use std.map (Map, insert)
 
-fn ages() -> Map[str, Byte] <alloc> {
+fn ages() -> Map[str, Byte] <Alloc> {
   mut m: Map[str, Byte] = []
   insert(mut m, "ada", 36)
   insert(mut m, "alan", 41)
@@ -82,7 +82,7 @@ fn oldest(m: Map[str, Byte]) -> Byte {
   top
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   m = ages()
   print("{age_of(m, "ada")} {age_of(m, "alan")} {age_of(m, "grace")} {oldest(m)} {m.size} {m.keys} {m.values}")
 }
@@ -151,10 +151,10 @@ fn model_apply<K: PartialEq + Copy, V: Copy>(ops: &[(K, V)]) -> Vec<(K, V)> {
 
 fn case_program_and_expected(case: &InsertCase) -> (String, String) {
     let mut src = String::from(
-        "use std.console (console, print)\nuse std.map (Map, insert)\n\n\
-         fn show_byte(o: Option[Byte]) -> str <alloc> {\n  match o {\n    .some(v) { \"{v}\" }\n    .none { \"-\" }\n  }\n}\n\n\
-         fn show_u64(o: Option[u64]) -> str <alloc> {\n  match o {\n    .some(v) { \"{v}\" }\n    .none { \"-\" }\n  }\n}\n\n\
-         fn main() <console, alloc> {\n  mut sm: Map[str, Byte] = []\n",
+        "use std.console (Console, print)\nuse std.map (Map, insert)\n\n\
+         fn show_byte(o: Option[Byte]) -> str <Alloc> {\n  match o {\n    .some(v) { \"{v}\" }\n    .none { \"-\" }\n  }\n}\n\n\
+         fn show_u64(o: Option[u64]) -> str <Alloc> {\n  match o {\n    .some(v) { \"{v}\" }\n    .none { \"-\" }\n  }\n}\n\n\
+         fn main() <Console, Alloc> {\n  mut sm: Map[str, Byte] = []\n",
     );
     for &(k, v) in &case.str_ops {
         src.push_str(&format!("  insert(mut sm, {:?}, {v})\n", KEY_POOL[k]));
@@ -226,7 +226,7 @@ fn a_map_matches_a_list_of_pairs_for_every_sequence_of_inserts() {
 fn a_map_is_a_value_and_refuses_bad_keys_and_field_writes() {
     // 1. Key without Eq is refused on insert and on indexing, naming Eq.
     // The struct name does not contain "Eq" so the check tests the trait name.
-    let no_eq_insert = "use std.map (Map, insert)\n\nstruct Plain {\n  x: Byte\n}\nwithout Eq for Plain\n\nfn main() <alloc> {\n  mut m: Map[Plain, Byte] = []\n  insert(mut m, Plain(x: 1), 2)\n}\n";
+    let no_eq_insert = "use std.map (Map, insert)\n\nstruct Plain {\n  x: Byte\n}\nwithout Eq for Plain\n\nfn main() <Alloc> {\n  mut m: Map[Plain, Byte] = []\n  insert(mut m, Plain(x: 1), 2)\n}\n";
     let errs = smith::check(no_eq_insert.as_bytes()).unwrap_err();
     assert!(
         errs.iter().any(|e| e.message.contains("`Eq`")),
@@ -242,7 +242,7 @@ fn a_map_is_a_value_and_refuses_bad_keys_and_field_writes() {
 
     // 2. Key without Hash is refused on insert and on indexing, naming Hash.
     // The struct name does not contain "Hash" so the check tests the trait name.
-    let no_hash_insert = "use std.map (Map, insert)\n\nstruct Tag {\n  x: Byte\n}\nwithout Hash for Tag\n\nfn main() <alloc> {\n  mut m: Map[Tag, Byte] = []\n  insert(mut m, Tag(x: 1), 2)\n}\n";
+    let no_hash_insert = "use std.map (Map, insert)\n\nstruct Tag {\n  x: Byte\n}\nwithout Hash for Tag\n\nfn main() <Alloc> {\n  mut m: Map[Tag, Byte] = []\n  insert(mut m, Tag(x: 1), 2)\n}\n";
     let errs = smith::check(no_hash_insert.as_bytes()).unwrap_err();
     assert!(
         errs.iter().any(|e| e.message.contains("`Hash`")),
@@ -257,14 +257,14 @@ fn a_map_is_a_value_and_refuses_bad_keys_and_field_writes() {
     );
 
     // 2b. Indexing a Map whose value type lacks Copy is refused, naming Copy.
-    let list_val_index = "use std.map (Map, insert)\n\nfn main() <alloc> {\n  mut m: Map[str, List[Byte]] = []\n  insert(mut m, \"a\", [1, 2])\n  _ = m[\"a\"]\n}\n";
+    let list_val_index = "use std.map (Map, insert)\n\nfn main() <Alloc> {\n  mut m: Map[str, List[Byte]] = []\n  insert(mut m, \"a\", [1, 2])\n  _ = m[\"a\"]\n}\n";
     let errs = smith::check(list_val_index.as_bytes()).unwrap_err();
     assert!(
         errs.iter().any(|e| e.message.contains("`Copy`")),
         "expected error naming Copy for List value, got {errs:?}"
     );
 
-    let token_val_index = "use std.map (Map, insert)\n\nstruct Token {\n  x: Byte\n}\nwithout Copy for Token\n\nfn main() <alloc> {\n  mut m: Map[str, Token] = []\n  insert(mut m, \"a\", Token(x: 1))\n  _ = m[\"a\"]\n}\n";
+    let token_val_index = "use std.map (Map, insert)\n\nstruct Token {\n  x: Byte\n}\nwithout Copy for Token\n\nfn main() <Alloc> {\n  mut m: Map[str, Token] = []\n  insert(mut m, \"a\", Token(x: 1))\n  _ = m[\"a\"]\n}\n";
     let errs = smith::check(token_val_index.as_bytes()).unwrap_err();
     assert!(
         errs.iter().any(|e| e.message.contains("`Copy`")),
@@ -272,14 +272,14 @@ fn a_map_is_a_value_and_refuses_bad_keys_and_field_writes() {
     );
 
     // 3. A map is a value with no Copy: using it after moving it is refused.
-    let moved = "use std.console (console, print)\nuse std.map (Map, insert)\n\nfn main() <console, alloc> {\n  mut a: Map[str, Byte] = []\n  insert(mut a, \"ada\", 36)\n  mut b = a\n  insert(mut b, \"alan\", 41)\n  print(\"{a.size} {b.size}\")\n}\n";
+    let moved = "use std.console (Console, print)\nuse std.map (Map, insert)\n\nfn main() <Console, Alloc> {\n  mut a: Map[str, Byte] = []\n  insert(mut a, \"ada\", 36)\n  mut b = a\n  insert(mut b, \"alan\", 41)\n  print(\"{a.size} {b.size}\")\n}\n";
     assert!(
         smith::check(moved.as_bytes()).is_err(),
         "using a moved map should be refused"
     );
 
     // 4. insert on a lent (non-mut) map is refused.
-    let lent = "use std.map (Map, insert)\n\nfn add(m: Map[str, Byte]) <alloc> {\n  insert(mut m, \"ada\", 36)\n}\n\nfn main() <alloc> {\n  add([])\n}\n";
+    let lent = "use std.map (Map, insert)\n\nfn add(m: Map[str, Byte]) <Alloc> {\n  insert(mut m, \"ada\", 36)\n}\n\nfn main() <Alloc> {\n  add([])\n}\n";
     assert!(
         smith::check(lent.as_bytes()).is_err(),
         "insert on a lent map should be refused"
@@ -289,7 +289,7 @@ fn a_map_is_a_value_and_refuses_bad_keys_and_field_writes() {
     for bad in [
         "use std.map (Map)\n\nfn main() {\n  mut m: Map[str, Byte] = []\n  m.size = 1\n}\n",
         "use std.map (Map)\n\nfn main() {\n  mut m: Map[str, Byte] = []\n  m.keys = []\n}\n",
-        "use std.map (Map)\nuse std.list (push)\n\nfn main() <alloc> {\n  mut m: Map[str, Byte] = []\n  push(mut m.keys, \"ada\")\n}\n",
+        "use std.map (Map)\nuse std.list (push)\n\nfn main() <Alloc> {\n  mut m: Map[str, Byte] = []\n  push(mut m.keys, \"ada\")\n}\n",
     ] {
         let errs = smith::check(bad.as_bytes()).unwrap_err();
         assert!(
@@ -299,18 +299,18 @@ fn a_map_is_a_value_and_refuses_bad_keys_and_field_writes() {
     }
 
     // 6. Map held in a struct field and passed mut grows in place.
-    let in_struct = r#"use std.console (console, print)
+    let in_struct = r#"use std.console (Console, print)
 use std.map (Map, insert)
 
 struct Holder {
   entries: Map[str, Byte]
 }
 
-fn put(h: mut Holder, k: str, v: Byte) <alloc> {
+fn put(h: mut Holder, k: str, v: Byte) <Alloc> {
   insert(mut h.entries, k, v)
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut h = Holder(entries: [])
   put(mut h, "ada", 36)
   put(mut h, "alan", 41)
@@ -332,7 +332,7 @@ fn map_keys_and_values_have_the_same_size_with_no_runtime_cost() {
     // `if i < m.values.size` guard, and likewise `0..m.values.size` indexes
     // `m.keys[i]`, on both `[]` and maps grown by `insert` (including updates
     // and growth past the initial 6-entry threshold).
-    let loop_over_keys = r#"use std.console (console, print)
+    let loop_over_keys = r#"use std.console (Console, print)
 use std.map (Map, insert)
 
 fn sum_values(m: Map[str, Byte]) -> Nat {
@@ -355,7 +355,7 @@ fn count_keys_via_values(m: Map[str, Byte]) -> Nat {
   count
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   empty: Map[str, Byte] = []
   mut m: Map[str, Byte] = []
   insert(mut m, "a", 10)
@@ -400,7 +400,7 @@ struct Pair[K, V] {
 }
 "#;
     let mismatched = format!(
-        "{pair_with_proof}\nfn main() <alloc> {{\n  p: Pair[str, Byte] = Pair(keys: [\"a\"], values: [1, 2])\n  _ = p.keys.size\n}}\n"
+        "{pair_with_proof}\nfn main() <Alloc> {{\n  p: Pair[str, Byte] = Pair(keys: [\"a\"], values: [1, 2])\n  _ = p.keys.size\n}}\n"
     );
     let errs = smith::check(mismatched.as_bytes()).unwrap_err();
     assert!(
@@ -409,7 +409,7 @@ struct Pair[K, V] {
     );
 
     let bad_push = format!(
-        "{pair_with_proof}\nfn main() <alloc> {{\n  mut p: Pair[str, Byte] = Pair(keys: [\"a\"], values: [1])\n  push(mut p.keys, \"b\")\n}}\n"
+        "{pair_with_proof}\nfn main() <Alloc> {{\n  mut p: Pair[str, Byte] = Pair(keys: [\"a\"], values: [1])\n  push(mut p.keys, \"b\")\n}}\n"
     );
     let errs = smith::check(bad_push.as_bytes()).unwrap_err();
     assert!(
@@ -419,7 +419,7 @@ struct Pair[K, V] {
 
     let elem_write_and_erasure = |proof_line: &str| {
         format!(
-            r#"use std.console (console, print)
+            r#"use std.console (Console, print)
 
 struct Pair[K, V] {{
   keys: List[K]
@@ -433,7 +433,7 @@ fn set_first(p: mut Pair[str, Byte], v: Byte) {{
   }}
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   mut p: Pair[str, Byte] = Pair(keys: ["a"], values: [1])
   set_first(mut p, 9)
   if 0 < p.values.size {{
@@ -468,7 +468,7 @@ fn overwrite(h: mut Head) {
   }
 }
 
-fn main() <alloc> {
+fn main() <Alloc> {
   xs: List[Byte] = [1]
   match check(xs.size > 0 and xs[0] > 0) {
     .some(p) {
@@ -490,7 +490,7 @@ fn main() <alloc> {
     // refused at build time.
     let bad_map = r#"use std.map (Map)
 
-fn main() <alloc> {
+fn main() <Alloc> {
   _ = Map(size: 1, keys: ["a"], values: [1, 2], table: [], groups: 0)
 }
 "#;
@@ -501,11 +501,11 @@ fn main() <alloc> {
 }
 
 /// The `count_words` example for `update` in `knowledge/library/map.md`.
-const UPDATE_MD_EXAMPLE: &str = r#"use std.console (console, print)
+const UPDATE_MD_EXAMPLE: &str = r#"use std.console (Console, print)
 use std.int (saturating_add)
 use std.map (Map, update)
 
-fn count_words(words: List[str]) -> Map[str, Nat] <alloc> {
+fn count_words(words: List[str]) -> Map[str, Nat] <Alloc> {
   mut counts: Map[str, Nat] = []
   loop w in words {
     update(mut counts, w, 1, fn(c) { saturating_add(c, 1) })
@@ -513,7 +513,7 @@ fn count_words(words: List[str]) -> Map[str, Nat] <alloc> {
   counts
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   m = count_words(["a", "b", "a", "c", "a", "b"])
   print("{m.size} {m.keys} {m.values}")
 }
@@ -530,7 +530,7 @@ fn update_inserts_or_updates_in_place_and_keeps_insertion_order() {
 
     // 2. Calling `update` three times on `"a"` gives `.some(3)` and `size == 1`,
     //    and adding more keys preserves first-insertion order and `same_size`.
-    let three_times = r#"use std.console (console, print)
+    let three_times = r#"use std.console (Console, print)
 use std.int (saturating_add)
 use std.map (Map, update)
 
@@ -542,7 +542,7 @@ fn sum_via_keys(m: Map[str, Nat]) -> Nat {
   total
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut counts: Map[str, Nat] = []
   update(mut counts, "a", 1, fn(c) { saturating_add(c, 1) })
   update(mut counts, "a", 1, fn(c) { saturating_add(c, 1) })
@@ -570,7 +570,7 @@ fn main() <console, alloc> {
     );
 
     // 3. `update` works with non-Copy values (no `Copy[V]` bound needed).
-    let non_copy = r#"use std.console (console, print)
+    let non_copy = r#"use std.console (Console, print)
 use std.int (saturating_add)
 use std.map (Map, update)
 
@@ -579,7 +579,7 @@ struct Counter {
 }
 without Copy for Counter
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut groups: Map[str, Counter] = []
   update(mut groups, "x", Counter(n: 1), fn(c) { Counter(n: saturating_add(c.n, 1)) })
   update(mut groups, "x", Counter(n: 9), fn(c) { Counter(n: saturating_add(c.n, 1)) })
@@ -598,14 +598,14 @@ fn main() <console, alloc> {
     );
 
     // 4. Key without Eq or Hash is refused on `update`, naming the missing trait.
-    let no_eq = "use std.map (Map, update)\n\nstruct Plain {\n  x: Byte\n}\nwithout Eq for Plain\n\nfn main() <alloc> {\n  mut m: Map[Plain, Byte] = []\n  update(mut m, Plain(x: 1), 1, fn(v) { v })\n}\n";
+    let no_eq = "use std.map (Map, update)\n\nstruct Plain {\n  x: Byte\n}\nwithout Eq for Plain\n\nfn main() <Alloc> {\n  mut m: Map[Plain, Byte] = []\n  update(mut m, Plain(x: 1), 1, fn(v) { v })\n}\n";
     let errs = smith::check(no_eq.as_bytes()).unwrap_err();
     assert!(
         errs.iter().any(|e| e.message.contains("`Eq`")),
         "expected error naming Eq, got {errs:?}"
     );
 
-    let no_hash = "use std.map (Map, update)\n\nstruct Tag {\n  x: Byte\n}\nwithout Hash for Tag\n\nfn main() <alloc> {\n  mut m: Map[Tag, Byte] = []\n  update(mut m, Tag(x: 1), 1, fn(v) { v })\n}\n";
+    let no_hash = "use std.map (Map, update)\n\nstruct Tag {\n  x: Byte\n}\nwithout Hash for Tag\n\nfn main() <Alloc> {\n  mut m: Map[Tag, Byte] = []\n  update(mut m, Tag(x: 1), 1, fn(v) { v })\n}\n";
     let errs = smith::check(no_hash.as_bytes()).unwrap_err();
     assert!(
         errs.iter().any(|e| e.message.contains("`Hash`")),
@@ -613,7 +613,7 @@ fn main() <console, alloc> {
     );
 
     // 5. `update` on a lent (non-mut) map is refused.
-    let lent = "use std.map (Map, update)\n\nfn bump(m: Map[str, Byte]) <alloc> {\n  update(mut m, \"a\", 1, fn(v) { v })\n}\n\nfn main() <alloc> {\n  bump([])\n}\n";
+    let lent = "use std.map (Map, update)\n\nfn bump(m: Map[str, Byte]) <Alloc> {\n  update(mut m, \"a\", 1, fn(v) { v })\n}\n\nfn main() <Alloc> {\n  bump([])\n}\n";
     assert!(
         smith::check(lent.as_bytes()).is_err(),
         "update on a lent map should be refused"
@@ -690,9 +690,9 @@ fn update_matches_check_and_insert_with_one_lookup_per_call() {
         },
         |(keys, asked)| {
             let mut src = String::from(
-                "use std.console (console, print)\nuse std.int (saturating_add)\nuse std.map (Map, insert, update)\n\n\
-                 fn show_nat(o: Option[Nat]) -> str <alloc> {\n  match o {\n    .some(v) { \"{v}\" }\n    .none { \"-\" }\n  }\n}\n\n\
-                 fn main() <console, alloc> {\n  mut via_update: Map[str, Nat] = []\n  print(\"U\")\n",
+                "use std.console (Console, print)\nuse std.int (saturating_add)\nuse std.map (Map, insert, update)\n\n\
+                 fn show_nat(o: Option[Nat]) -> str <Alloc> {\n  match o {\n    .some(v) { \"{v}\" }\n    .none { \"-\" }\n  }\n}\n\n\
+                 fn main() <Console, Alloc> {\n  mut via_update: Map[str, Nat] = []\n  print(\"U\")\n",
             );
             for &k in keys {
                 src.push_str(&format!(
@@ -771,7 +771,7 @@ fn update_matches_check_and_insert_with_one_lookup_per_call() {
     );
 
     // 2. `Hash.hash` is called exactly once per `update` (when no table growth occurs).
-    let hash_once = r#"use std.console (console, print)
+    let hash_once = r#"use std.console (Console, print)
 use std.int (saturating_add)
 use std.map (Map, update)
 
@@ -785,7 +785,7 @@ impl Hash[Key] {
   }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut m: Map[Key, Nat] = []
   update(mut m, Key(id: 1), 1, fn(c) { saturating_add(c, 1) })
   update(mut m, Key(id: 2), 1, fn(c) { saturating_add(c, 1) })
@@ -964,7 +964,7 @@ fn lookup_key_comparisons_do_not_grow_with_map_size() {
     // key comparison performed during lookups.
     let src = format!(
         r#"use std.bits (bit_xor)
-use std.console (console, print)
+use std.console (Console, print)
 use std.int (wrapping_add, wrapping_mul)
 use std.map (Map, insert)
 
@@ -983,7 +983,7 @@ fn key_at(seed: u64, i: u64) -> Key {{
   Key(a: x, b: y)
 }}
 
-fn measure(n: u64, seed: u64) <console, alloc>
+fn measure(n: u64, seed: u64) <Console, Alloc>
   requires n > 0
 {{
   mut m: Map[Key, u64] = []
@@ -1010,7 +1010,7 @@ fn measure(n: u64, seed: u64) <console, alloc>
   print("\nEND {{m.size}} {{hits}} {{misses}}")
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   measure(10, {seed})
   measure(1000, {seed})
   measure(100000, {seed})
@@ -1066,8 +1066,8 @@ fn map_iterate_yields_entries_in_insertion_order_and_supports_break_and_return()
     //    `(m.keys[i], m.values[i])` pairs in insertion order.
     generate::check(0x4d41_5005, 6, gen_case, |c| {
         let mut src = String::from(
-            "use std.console (console, print)\nuse std.list (push)\nuse std.map (Map, insert)\n\n\
-             fn main() <console, alloc> {\n  mut sm: Map[str, Byte] = []\n",
+            "use std.console (Console, print)\nuse std.list (push)\nuse std.map (Map, insert)\n\n\
+             fn main() <Console, Alloc> {\n  mut sm: Map[str, Byte] = []\n",
         );
         for &(k, v) in &c.str_ops {
             src.push_str(&format!("  insert(mut sm, {:?}, {v})\n", KEY_POOL[k]));
@@ -1095,7 +1095,7 @@ fn map_iterate_yields_entries_in_insertion_order_and_supports_break_and_return()
 
     // 2. `loop (k, v) in m`, `loop entry in m`, `break`, `return`, empty map,
     //    `Iterate.each`, and non-Copy values.
-    let features = r#"use std.console (console, print)
+    let features = r#"use std.console (Console, print)
 use std.int (saturating_add)
 use std.map (Map, insert)
 
@@ -1147,7 +1147,7 @@ fn sum_non_copy(m: Map[str, Counter]) -> Nat {
   total
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   empty: Map[str, Nat] = []
   mut m: Map[str, Nat] = []
   insert(mut m, "a", 10)
@@ -1176,8 +1176,8 @@ fn main() <console, alloc> {
 }
 
 fn map_iterate_carries_no_alloc_and_allocates_no_memory() {
-    // 1. Iterating an empty map carries no `<alloc>` and allocates 0 bytes.
-    let empty_pure = r#"use std.console (console, print)
+    // 1. Iterating an empty map carries no `<Alloc>` and allocates 0 bytes.
+    let empty_pure = r#"use std.console (Console, print)
 use std.int (saturating_add)
 use std.map (Map)
 
@@ -1189,7 +1189,7 @@ fn sum(m: Map[str, Nat]) -> Nat {
   total
 }
 
-fn main() <console> {
+fn main() <Console> {
   m: Map[str, Nat] = []
   if sum(m) == 0 { print("ok") } else { print("fail") }
 }
@@ -1206,10 +1206,10 @@ fn main() <console> {
 
     // 2. Iterating a populated map (full, with break, with return) allocates
     //    0 additional bytes compared to building the same map without iterating.
-    let build_only = r#"use std.console (console, print)
+    let build_only = r#"use std.console (Console, print)
 use std.map (Map, insert)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut m: Map[str, Nat] = []
   insert(mut m, "a", 10)
   insert(mut m, "b", 20)
@@ -1217,7 +1217,7 @@ fn main() <console, alloc> {
   if m.size == 3 { print("ok") } else { print("fail") }
 }
 "#;
-    let build_and_iterate = r#"use std.console (console, print)
+    let build_and_iterate = r#"use std.console (Console, print)
 use std.int (saturating_add)
 use std.map (Map, insert)
 
@@ -1245,7 +1245,7 @@ fn has_val(m: Map[str, Nat], target: Nat) -> bool {
   false
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut m: Map[str, Nat] = []
   insert(mut m, "a", 10)
   insert(mut m, "b", 20)

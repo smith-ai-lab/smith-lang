@@ -1,5 +1,5 @@
 use std.bits (bit_and, bit_or, bit_xor, shift_left, shift_right)
-use std.entropy (entropy, fill)
+use std.entropy (Entropy, fill)
 use std.float (cos, ln, sqrt)
 use std.int (wrapping_add, wrapping_shift_left, wrapping_sub)
 use std.list (freeze, push)
@@ -88,7 +88,7 @@ pub fn split(key: take Key) -> (Key, Key) {
 
 fn widen(b: Byte) -> u64 { b }
 
-pub fn fresh() -> Key <entropy, alloc> {
+pub fn fresh() -> Key <Entropy, Alloc> {
   mut zeros: List[Byte] = []
   loop i in 0..16 { push(mut zeros, 0) }
   mut first: u64 = 0
@@ -111,7 +111,7 @@ pub fn fresh() -> Key <entropy, alloc> {
 // Every number type, `bool`, and `str` has it, and a struct, an enum, or a
 // tuple is given it when each of its parts has it.
 pub trait Random[T] {
-  fn random(key: take Key) -> T <alloc>
+  fn random(key: take Key) -> T <Alloc>
 }
 
 without Random for Key
@@ -225,7 +225,7 @@ fn edge_32(which: u64) -> u64 {
 // The text adds a character drawn from the key: printable ASCII seven times in
 // eight, and otherwise any Unicode scalar value but a surrogate, written as
 // UTF-8. A choice of 0 gives a space.
-fn with_character(bytes: mut List[Byte], key: take Key) <alloc> {
+fn with_character(bytes: mut List[Byte], key: take Key) <Alloc> {
   (kind_key, value_key) = split(take key)
   kind: u64 = bits(take kind_key) % 8
   drawn = bits(take value_key)
@@ -259,7 +259,7 @@ fn with_character(bytes: mut List[Byte], key: take Key) <alloc> {
 impl Random[str] {
   // A text of up to 64 characters, its length drawn with a width of bits
   // first, so that short texts are common. A choice of 0 gives the empty text.
-  fn random(key: take Key) -> str <alloc> {
+  fn random(key: take Key) -> str <Alloc> {
     (width_key, rest) = split(take key)
     (size_key, characters) = split(take rest)
     width: u64 = bits(take width_key) % 7

@@ -54,7 +54,7 @@ fn sizes(_types: &[&str]) -> String {
 
 /// The `use` lines of a program that prints.
 fn bits_and_console(_types: &[&str]) -> String {
-    "use std.console (console, print)\n\n".to_string()
+    "use std.console (Console, print)\n\n".to_string()
 }
 
 fn printed(source: &str) -> Vec<u8> {
@@ -71,9 +71,9 @@ fn a_lambda_does_the_same_whichever_of_its_types_it_writes() {
         "fn(v: u64) -> u64 { wrapping_mul(v, 2) }",
     ] {
         let source = format!(
-            "use std.console (console, print)\nuse std.int (wrapping_mul)\n\n\
+            "use std.console (Console, print)\nuse std.int (wrapping_mul)\n\n\
              fn twice(x: u64, f: fn(u64) -> u64) -> u64 {{ f(f(x)) }}\n\n\
-             fn main() <console, alloc> {{\n  r = twice(3) {lambda}\n  print(\"{{r}}\")\n}}\n"
+             fn main() <Console, Alloc> {{\n  r = twice(3) {lambda}\n  print(\"{{r}}\")\n}}\n"
         );
         assert_eq!(printed(&source), b"12\n", "{lambda}");
     }
@@ -188,14 +188,14 @@ fn types_in_parentheses_are_a_tuple_and_fn_with_them_is_a_function_wherever_a_ty
         let source = format!(
             "{uses}struct S {{\n  t: {tuple}\n}}\n\
              fn make(t: {tuple}) -> {tuple} {{ t }}\n\n\
-             fn main() <alloc> {{\n  s = S(t: make((1, 2)))\n  u: {tuple} = s.t\n  \
+             fn main() <Alloc> {{\n  s = S(t: make((1, 2)))\n  u: {tuple} = s.t\n  \
              xs: List[{tuple}] = [u]\n}}\n"
         );
         lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} in {source}"));
         // The function gives nothing, so it is called for what it does.
         let source = format!(
-            "{}fn run(f: fn({a}, {b})) <console> {{ f(1, 2) }}\n\n\
-             fn main() <console, alloc> {{\n  run fn(x, y) {{ print(\"{{x}}\") }}\n}}\n",
+            "{}fn run(f: fn({a}, {b})) <Console> {{ f(1, 2) }}\n\n\
+             fn main() <Console, Alloc> {{\n  run fn(x, y) {{ print(\"{{x}}\") }}\n}}\n",
             bits_and_console(&[a, b])
         );
         lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} in {source}"));
@@ -220,7 +220,7 @@ fn types_in_parentheses_are_a_tuple_and_fn_with_them_is_a_function_wherever_a_ty
 /// with a `main` that reaches each.
 const REACHED: [(&str, &str, &str); 2] = [
     ("fn h(a: @A, b: @B) {}\n\nfn main() {\n  g: ", " = h\n}\n", ""),
-    ("fn main() <alloc> {\n  g: List[", "] = []\n}\n", ""),
+    ("fn main() <Alloc> {\n  g: List[", "] = []\n}\n", ""),
 ];
 
 /// Whether `text` writes a function type as `(T) -> R`: a list of types in

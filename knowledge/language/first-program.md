@@ -14,9 +14,9 @@ A program is a file with a function named `main`, where it starts. It ends when 
 `print` takes a `str` and writes it, and a line break, to standard output.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   print("hello world")
 }
 ```
@@ -24,19 +24,19 @@ fn main() <console> {
 This prints `hello world`. A `main` that prints twice prints two lines, in order.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   print("one")
   print("two")
 }
 ```
 
-This prints `one`, then `two`. `print` and the effect `console` are imported from [std.console](../library/console.md) on the first line, as [the prelude](prelude.md) says of every name that syntax does not mean.
+This prints `one`, then `two`. `print` and the effect `Console` are imported from [std.console](../library/console.md) on the first line, as [the prelude](prelude.md) says of every name that syntax does not mean.
 
-## `<console>`
+## `<Console>`
 
-`<console>` after the parentheses says that `main` may print. It is an [effect](effects.md), which a function must list for everything it does outside itself, and `print` needs `console`. Without it the program is refused:
+`<Console>` after the parentheses says that `main` may print. It is an [effect](effects.md), which a function must list for everything it does outside itself, and `print` needs `Console`. Without it the program is refused:
 
 ```
 use std.console (print)
@@ -46,7 +46,7 @@ fn main() {
 }
 ```
 
-This gives "`print` needs the `console` effect, which `main` does not declare", with the fix "write `fn main() <console>`".
+This gives "`print` needs the `Console` effect, which `main` does not declare", with the fix "write `fn main() <Console>`".
 
 A program with no `main` is refused too: "there is no function named `main`, where the program starts".
 
@@ -55,14 +55,14 @@ A program with no `main` is refused too: "there is no function named `main`, whe
 A string may hold an expression in braces. Its value is written into the text where the braces are.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("hi {2 + 3}")
 }
 ```
 
-This prints `hi 5`. A string with an expression in it needs the `alloc` effect as well, so `main` lists both. Leaving it out is refused: "a string that holds an expression needs the `alloc` effect, which `main` does not declare", with the fix "write `fn main() <console, alloc>`". [Strings that hold expressions](interpolation.md) says the rest.
+This prints `hi 5`. A string with an expression in it needs the `Alloc` effect as well, so `main` lists both. Leaving it out is refused: "a string that holds an expression needs the `Alloc` effect, which `main` does not declare", with the fix "write `fn main() <Console, Alloc>`". [Strings that hold expressions](interpolation.md) says the rest.
 
 ## Running it
 

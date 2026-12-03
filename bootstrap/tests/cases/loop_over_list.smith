@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 use std.int (wrapping_add)
 use std.list (push)
 
@@ -20,7 +20,7 @@ fn first_over(xs: List[u64], limit: u64) -> u64 {
   0
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   xs: List[u64] = [1, 2, 3]
   print("{sum(xs)}")
   print("{first_over(xs, 1)} {first_over(xs, 5)}")

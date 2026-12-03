@@ -1,10 +1,10 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 fn twice(body: fn()) {
   body()
   body()
 }
 
-fn main() <console> {
+fn main() <Console> {
   twice { print("hi") }
 }

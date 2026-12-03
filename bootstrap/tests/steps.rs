@@ -54,7 +54,7 @@ fn taken<T>(f: impl FnOnce() -> T) -> (T, u64) {
     (value, steps() - before)
 }
 
-const HELLO: &str = "use std.console (console, print)\n\nfn main() <console> { print(\"hello\") }\n";
+const HELLO: &str = "use std.console (Console, print)\n\nfn main() <Console> { print(\"hello\") }\n";
 
 fn the_same_program_takes_the_same_steps_every_time() {
     for target in Target::ALL {
@@ -77,7 +77,7 @@ fn the_same_program_takes_the_same_steps_every_time() {
 /// A program that prints a line `lines` times, each with a call of its own.
 fn printing(lines: usize) -> String {
     let body = "  print(\"a\")\n".repeat(lines);
-    format!("use std.console (console, print)\n\nfn main() <console> {{\n{body}}}\n")
+    format!("use std.console (Console, print)\n\nfn main() <Console> {{\n{body}}}\n")
 }
 
 fn each_line_of_a_body_adds_the_same_steps_to_checking_and_lowering_it() {

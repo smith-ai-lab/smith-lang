@@ -3,7 +3,7 @@ use std.dns (Config, candidates, config, hosts, ipv4, ipv6, query, read_reply)
 use std.instant (ms as span)
 use std.int (clamp, narrow, saturating_add, saturating_sub, wrapping_add, wrapping_mul, wrapping_sub)
 use std.list (append, copy, freeze, push)
-use std.task (Descriptor, Handle, task, wait_to_read_by)
+use std.task (Descriptor, Handle, Tasks, wait_to_read_by)
 use std.text (Text, append_ascii, finish, text)
 
 pub struct Listener {
@@ -49,7 +49,7 @@ pub enum NetError {
 
 // What a person reads: the host and the port, and then what went wrong.
 impl Fmt[NetError] {
-  fn fmt(value: NetError) -> str <alloc> {
+  fn fmt(value: NetError) -> str <Alloc> {
     match value {
       .unknown_host(address) { "{address}: unknown host" }
       .refused(address) { "{address}: connection refused" }
@@ -61,7 +61,7 @@ impl Fmt[NetError] {
 }
 
 // The host and the port as an error names them, as `example.com:80`.
-fn address_text(host: str, port: 0..65536) -> str <alloc> {
+fn address_text(host: str, port: 0..65536) -> str <Alloc> {
   "{host}:{port}"
 }
 
@@ -85,37 +85,37 @@ pub enum Port {
   at: 1..65536
 }
 
-pub effect net {
+pub effect Net {
   pub fn listen_on(host: str, port: Port) -> Result[Listener, NetError]
   pub fn accept(l: Listener) -> Result[Connection, NetError]
   pub fn stop(l: take Listener)
 
   pub fn connect_to(host: str, port: 1..65536) -> Result[Connection, NetError]
-  pub fn read(c: Connection, most: 1..18446744073709551616) -> Result[Got, NetError] <alloc>
+  pub fn read(c: Connection, most: 1..18446744073709551616) -> Result[Got, NetError] <Alloc>
   pub fn write(c: Connection, bytes: Slice[Byte]) -> Result[(), NetError]
   pub fn close(c: take Connection)
 
   pub fn bind_to(host: str, port: Port) -> Result[Socket, NetError]
   pub fn send(s: Socket, to: Address, bytes: Slice[Byte]) -> Result[(), NetError]
-  pub fn receive(s: Socket, most: Nat) -> Result[(Address, List[Byte]), NetError] <alloc>
+  pub fn receive(s: Socket, most: Nat) -> Result[(Address, List[Byte]), NetError] <Alloc>
   pub fn unbind(s: take Socket)
 }
 
-pub fn listen[T](host: str, port: Port, body: fn(Listener) -> Result[T, NetError]) -> Result[T, NetError] <net> {
+pub fn listen[T](host: str, port: Port, body: fn(Listener) -> Result[T, NetError]) -> Result[T, NetError] <Net> {
   l = try listen_on(host, port)
   result = body(l)
   stop(take l)
   result
 }
 
-pub fn connect[T](host: str, port: 1..65536, body: fn(Connection) -> Result[T, NetError]) -> Result[T, NetError] <net> {
+pub fn connect[T](host: str, port: 1..65536, body: fn(Connection) -> Result[T, NetError]) -> Result[T, NetError] <Net> {
   c = try connect_to(host, port)
   result = body(c)
   close(take c)
   result
 }
 
-pub fn bind[T](host: str, port: Port, body: fn(Socket) -> Result[T, NetError]) -> Result[T, NetError] <net> {
+pub fn bind[T](host: str, port: Port, body: fn(Socket) -> Result[T, NetError]) -> Result[T, NetError] <Net> {
   s = try bind_to(host, port)
   result = body(s)
   unbind(take s)
@@ -205,12 +205,12 @@ fn on_windows() -> bool {
 
 // What a value the system did not open is answered with: its handle is not one
 // the program owns, so no call is made with it.
-fn not_opened(address: str, call: str, h: i64) -> NetError <alloc> {
+fn not_opened(address: str, call: str, h: i64) -> NetError <Alloc> {
   .failed((address, "{call}: handle {h} is not one the system opened"))
 }
 
 // What the kernel gave, when it refused: minus its error number.
-fn failure(address: str, call: str, given: i64) -> NetError <alloc> {
+fn failure(address: str, call: str, given: i64) -> NetError <Alloc> {
   code = 0 - given
   mac = on_macos()
   win = on_windows()
@@ -249,7 +249,7 @@ struct Place {
 
 // The address as the kernel reads it, from the bytes of an address of four or
 // of sixteen.
-fn sockaddr(address: List[Byte], port: 0..65536) -> Place <alloc> {
+fn sockaddr(address: List[Byte], port: 0..65536) -> Place <Alloc> {
   high = bit_and(shift_right(port, 8), 255)
   low = bit_and(port, 255)
   mut made: List[Byte] = []
@@ -288,7 +288,7 @@ fn sockaddr(address: List[Byte], port: 0..65536) -> Place <alloc> {
   Place(family: family, bytes: made)
 }
 
-fn place(host: str, port: 0..65536) -> Result[Place, NetError] <alloc> {
+fn place(host: str, port: 0..65536) -> Result[Place, NetError] <Alloc> {
   if host == "localhost" {
     return place("127.0.0.1", port)
   }
@@ -303,7 +303,7 @@ fn place(host: str, port: 0..65536) -> Result[Place, NetError] <alloc> {
 }
 
 // Four bytes that the kernel reads as the number `n`.
-fn number(n: Byte) -> List[Byte] <alloc> {
+fn number(n: Byte) -> List[Byte] <Alloc> {
   mut made: List[Byte] = []
   push(mut made, n)
   push(mut made, 0)
@@ -312,7 +312,7 @@ fn number(n: Byte) -> List[Byte] <alloc> {
   made
 }
 
-fn zeros(n: Nat) -> List[Byte] <alloc> {
+fn zeros(n: Nat) -> List[Byte] <Alloc> {
   mut made: List[Byte] = []
   loop k in 0..n { push(mut made, 0) }
   made
@@ -324,7 +324,7 @@ fn hex_char(d: 0..16) -> 0..128 {
 }
 
 // The digits of a group, with none that is a zero at the front.
-fn hex(t: mut Text, n: Nat) <alloc> {
+fn hex(t: mut Text, n: Nat) <Alloc> {
   if n >= 4096 { append_ascii(mut t, hex_char((n / 4096) % 16)) }
   if n >= 256 { append_ascii(mut t, hex_char((n / 256) % 16)) }
   if n >= 16 { append_ascii(mut t, hex_char((n / 16) % 16)) }
@@ -333,7 +333,7 @@ fn hex(t: mut Text, n: Nat) <alloc> {
 
 // The host a peer's address holds, from the family it says and where the
 // address is in the bytes.
-fn host_text(bytes: List[Byte]) -> str <alloc> {
+fn host_text(bytes: List[Byte]) -> str <Alloc> {
   if bytes.size < 24 { return "" }
   mut family = bytes[0]
   if on_macos() { family = bytes[1] }
@@ -389,7 +389,7 @@ fn host_text(bytes: List[Byte]) -> str <alloc> {
 
 // Lets a socket of the family of colons take the numbers written with dots
 // too, which Linux does and macOS asks for.
-fn dual_stack(fd: i64) <alloc> {
+fn dual_stack(fd: i64) <Alloc> {
   off = number(0)
   mut name: i64 = 26
   if on_macos() or on_windows() { name = 27 }
@@ -427,7 +427,7 @@ fn number_of(port: Port) -> 0..65536 {
   }
 }
 
-fn system_listen_on(host: str, wanted: Port) -> Result[Listener, NetError] <alloc> {
+fn system_listen_on(host: str, wanted: Port) -> Result[Listener, NetError] <Alloc> {
   port = number_of(wanted)
   where = try place(host, port)
   fd = __system(0, where.family, 1, 0, 0, 0, 0)
@@ -468,15 +468,15 @@ fn system_listen_on(host: str, wanted: Port) -> Result[Listener, NetError] <allo
 
 // Waits until the descriptor can be read, as a task that a scheduler runs does,
 // which is known where the copy is built.
-fn wait_to_read(fd: Descriptor) <task> {
+fn wait_to_read(fd: Descriptor) <Tasks> {
   __wait(.read(Handle(number: fd)))
 }
 
-fn wait_to_write(fd: Descriptor) <task> {
+fn wait_to_write(fd: Descriptor) <Tasks> {
   __wait(.write(Handle(number: fd)))
 }
 
-fn system_accept(l: Listener) -> Result[Connection, NetError] <alloc, task> {
+fn system_accept(l: Listener) -> Result[Connection, NetError] <Alloc, Tasks> {
   if not l.opened { return .err(not_opened(address_text(l.host, l.port), "accept", l.handle)) }
   if __scheduled() {
     loop attempt in 0..1000000 {
@@ -505,7 +505,7 @@ fn system_stop(l: take Listener) {
 
 // The bytes of a file, up to 60000 of them, or none when it cannot be opened,
 // which is how a file that is not there is read. Only Linux is asked.
-fn file_text(path: str) -> List[Byte] <alloc> {
+fn file_text(path: str) -> List[Byte] <Alloc> {
   mut made: List[Byte] = []
   if on_macos() or on_windows() { return made }
   mut name: List[Byte] = []
@@ -526,7 +526,7 @@ fn file_text(path: str) -> List[Byte] <alloc> {
 }
 
 // The eight bytes of a number, the low one first, as the kernel reads them.
-fn eight(n: u64) -> List[Byte] <alloc> {
+fn eight(n: u64) -> List[Byte] <Alloc> {
   mut made: List[Byte] = []
   loop i in 0..8 { push(mut made, bit_and(shift_right(n, 8 * i), 255)) }
   made
@@ -534,14 +534,14 @@ fn eight(n: u64) -> List[Byte] <alloc> {
 
 // Makes a call that waits on the socket give up after the milliseconds: a read
 // of it for 20 and a write of it for 21, which Linux gives to the level 1.
-fn wait_at_most(fd: i64, name: i64, ms: u64) <alloc> {
+fn wait_at_most(fd: i64, name: i64, ms: u64) <Alloc> {
   mut value: List[Byte] = eight(ms / 1000)
   append(mut value, eight((ms % 1000) * 1000))
   __system(6, fd, 1, name, value, 16, 0)
 }
 
 // The milliseconds the clock of the system says, which only goes forward.
-fn clock() -> u64 <alloc> {
+fn clock() -> u64 <Alloc> {
   mut stamp = eight(0)
   append(mut stamp, eight(0))
   mut which: i64 = 1
@@ -579,7 +579,7 @@ fn from_there(from: List[Byte], to: List[Byte]) -> bool {
 
 // What a nameserver gives over TCP, when it has to, for a question that did not
 // fit in one datagram: the message, which has its length in two bytes before it.
-fn over_tcp(server: Place, question: List[Byte], ms: u64) -> Option[List[Byte]] <alloc, task> {
+fn over_tcp(server: Place, question: List[Byte], ms: u64) -> Option[List[Byte]] <Alloc, Tasks> {
   fd = __system(0, server.family, 1, 0, 0, 0, 0)
   if fd < 0 { return .none }
   wait_at_most(fd, 20, ms)
@@ -658,7 +658,7 @@ fn send_to(fd: i64, packet: List[Byte], server: Place) {
 // it when it is believed, as `read_reply` says, with the code of an answer or of
 // a name that does not exist, over TCP when it was cut short; a failure of the
 // server is said, and any other code is ignored.
-fn believe(asked: mut Asked, message: List[Byte], name: List[Byte], server: Place, ms: u64) <alloc, task> {
+fn believe(asked: mut Asked, message: List[Byte], name: List[Byte], server: Place, ms: u64) <Alloc, Tasks> {
   if asked.answered { return }
   match read_reply(message, asked.id, name, asked.kind) {
     .some(r) {
@@ -699,7 +699,7 @@ fn believe(asked: mut Asked, message: List[Byte], name: List[Byte], server: Plac
 // from the place it was asked; a failure of the nameserver is asked again at
 // once, four times at most, and any other code is ignored. A message that was
 // cut short is asked over TCP of the nameserver that sent it.
-fn ask_name(fd: Descriptor, servers: List[Place], conf: Config, name: List[Byte], address: str, random: fn(mut List[Byte])) -> Result[Option[List[List[Byte]]], NetError] <alloc, task> {
+fn ask_name(fd: Descriptor, servers: List[Place], conf: Config, name: List[Byte], address: str, random: fn(mut List[Byte])) -> Result[Option[List[List[Byte]]], NetError] <Alloc, Tasks> {
   mut ids: List[Byte] = [0, 0, 0, 0]
   random(mut ids)
   if ids.size < 4 { return .err(.failed((address, "lookup: no random bytes"))) }
@@ -789,7 +789,7 @@ fn ask_name(fd: Descriptor, servers: List[Place], conf: Config, name: List[Byte]
 // nobody can predict: `getrandom` fills at most 256 bytes whole, and when it
 // gives less the lookup has none, and says so, and never goes on with bytes that
 // were not filled.
-fn random_bytes(bytes: mut List[Byte]) <alloc> {
+fn random_bytes(bytes: mut List[Byte]) <Alloc> {
   size = bytes.size
   if on_macos() or on_windows() or size > 256 {
     bytes = []
@@ -808,7 +808,7 @@ fn random_bytes(bytes: mut List[Byte]) <alloc> {
 // when it has the name, and otherwise those the nameservers of
 // `/etc/resolv.conf` give for the first name of the list that has one. A name
 // that has none is `unknown_host`.
-pub fn resolve(host: str, hosts_text: List[Byte], resolv_text: List[Byte], port: 0..65536, named: str, random: fn(mut List[Byte])) -> Result[List[List[Byte]], NetError] <alloc, task> {
+pub fn resolve(host: str, hosts_text: List[Byte], resolv_text: List[Byte], port: 0..65536, named: str, random: fn(mut List[Byte])) -> Result[List[List[Byte]], NetError] <Alloc, Tasks> {
   inside = hosts(hosts_text, host)
   if inside.size > 0 { return .ok(inside) }
   conf = config(resolv_text)
@@ -857,7 +857,7 @@ pub fn resolve(host: str, hosts_text: List[Byte], resolv_text: List[Byte], port:
 }
 
 // Opens a connection to the place, as a number written with dots or colons is.
-fn connect_place(where: Place, host: str, port: 0..65536) -> Result[Connection, NetError] <alloc> {
+fn connect_place(where: Place, host: str, port: 0..65536) -> Result[Connection, NetError] <Alloc> {
   fd = __system(0, where.family, 1, 0, 0, 0, 0)
   if fd < 0 { return .err(failure(address_text(host, port), "socket", fd)) }
   if where.family != 2 { dual_stack(fd) }
@@ -869,7 +869,7 @@ fn connect_place(where: Place, host: str, port: 0..65536) -> Result[Connection, 
   .ok(Connection(handle: fd, opened: true, host: host, port: port))
 }
 
-fn system_connect_to(host: str, port: 1..65536) -> Result[Connection, NetError] <alloc, task> {
+fn system_connect_to(host: str, port: 1..65536) -> Result[Connection, NetError] <Alloc, Tasks> {
   match place(host, port) {
     .ok(where) { return connect_place(where, host, port) }
     .err(e) {
@@ -892,7 +892,7 @@ fn arrived(bytes: take List[Byte]) -> Got {
   if bytes.size == 0 { .ended } else { .bytes(Chunk(bytes: bytes)) }
 }
 
-fn system_read(c: Connection, most: 1..18446744073709551616) -> Result[Got, NetError] <alloc, task> {
+fn system_read(c: Connection, most: 1..18446744073709551616) -> Result[Got, NetError] <Alloc, Tasks> {
   if not c.opened { return .err(not_opened(address_text(c.host, c.port), "read", c.handle)) }
   buffer: List[Byte] = __reserve(most)
   if __scheduled() {
@@ -927,7 +927,7 @@ fn count(given: i64) -> Nat {
   }
 }
 
-fn system_write(c: Connection, bytes: Slice[Byte]) -> Result[(), NetError] <alloc, task> {
+fn system_write(c: Connection, bytes: Slice[Byte]) -> Result[(), NetError] <Alloc, Tasks> {
   if not c.opened { return .err(not_opened(address_text(c.host, c.port), "write", c.handle)) }
   mut sent: Nat = 0
   mut flags: i64 = no_signal()
@@ -959,7 +959,7 @@ fn system_close(c: take Connection) {
   if opened { _ = __system(9, h, 0, 0, 0, 0, 0) }
 }
 
-fn system_bind_to(host: str, wanted: Port) -> Result[Socket, NetError] <alloc> {
+fn system_bind_to(host: str, wanted: Port) -> Result[Socket, NetError] <Alloc> {
   port = number_of(wanted)
   where = try place(host, port)
   fd = __system(0, where.family, 2, 0, 0, 0, 0)
@@ -973,7 +973,7 @@ fn system_bind_to(host: str, wanted: Port) -> Result[Socket, NetError] <alloc> {
   .ok(Socket(handle: fd, opened: true, host: host, port: port))
 }
 
-fn system_send(s: Socket, to: Address, bytes: Slice[Byte]) -> Result[(), NetError] <alloc> {
+fn system_send(s: Socket, to: Address, bytes: Slice[Byte]) -> Result[(), NetError] <Alloc> {
   if not s.opened { return .err(not_opened(address_text(s.host, s.port), "send", s.handle)) }
   where = try place(to.host, to.port)
   loop attempt in 0..64 {
@@ -984,7 +984,7 @@ fn system_send(s: Socket, to: Address, bytes: Slice[Byte]) -> Result[(), NetErro
   .err(.failed((address_text(to.host, to.port), "send: interrupted")))
 }
 
-fn system_receive(s: Socket, most: Nat) -> Result[(Address, List[Byte]), NetError] <alloc> {
+fn system_receive(s: Socket, most: Nat) -> Result[(Address, List[Byte]), NetError] <Alloc> {
   if not s.opened { return .err(not_opened(address_text(s.host, s.port), "receive", s.handle)) }
   mut buffer: List[Byte] = []
   if most > 0 { buffer = __reserve(most) }

@@ -49,7 +49,7 @@ pub const MACHINE: &[Test] = &[
 /// A list is copied, put in a struct as a copy, read by a function it is lent
 /// to, and given as a copy to a function that changes its own, before an
 /// element of it is assigned.
-const BEFORE: &str = "use std.console (console, print)
+const BEFORE: &str = "use std.console (Console, print)
 use std.list (copy)
 
 struct Shelf {
@@ -66,7 +66,7 @@ fn changed(xs: take List[Byte]) -> List[Byte] {
   ys
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut xs: List[Byte] = [1, 2, 3]
   kept = copy(xs)
   s = Shelf(items: copy(xs))
@@ -129,7 +129,7 @@ fn steps(g: &mut Gen) -> Vec<Step> {
         .collect()
 }
 
-const HEAD: &str = "use std.console (console, print)
+const HEAD: &str = "use std.console (Console, print)
 use std.list (copy, push)
 
 struct Shelf {
@@ -148,7 +148,7 @@ fn program(steps: &[Step]) -> (String, String) {
     let mut shelf = [1u8, 2, 3];
     let mut names: Vec<&str> = vec!["a", "b", "c"];
     let mut main = String::from(
-        "fn main() <console, alloc> {\n  mut xs: List[Byte] = []\n  mut s = Shelf(items: [1, 2, 3], names: [\"a\", \"b\", \"c\"])\n",
+        "fn main() <Console, Alloc> {\n  mut xs: List[Byte] = []\n  mut s = Shelf(items: [1, 2, 3], names: [\"a\", \"b\", \"c\"])\n",
     );
     let mut said = String::new();
     let shown = |v: &[u8]| {
@@ -254,14 +254,14 @@ fn assigned(t: &Assigned) -> (String, Vec<(Pos, &'static str)>) {
         None => " ".to_string(),
     };
     let before = format!(
-        "use std.console (console, print)\n\nfn set[T{bound}]({param}, v: take T) -> {gives}{requires}{{\n  {binding} = xs\n  "
+        "use std.console (Console, print)\n\nfn set[T{bound}]({param}, v: take T) -> {gives}{requires}{{\n  {binding} = xs\n  "
     );
     let call = match t.lent {
         true => "  zs: List[Byte] = [1, 2, 3]\n  print(\"{set(zs, 2)}\")\n",
         false => "  zs: List[Byte] = [1, 2, 3]\n  ws = set(take zs, 2)\n  print(\"{ws}\")\n",
     };
     let source = format!(
-        "{before}ys[1] = v\n  {end}\n}}\n\nfn main() <console, alloc> {{\n{call}}}\n"
+        "{before}ys[1] = v\n  {end}\n}}\n\nfn main() <Console, Alloc> {{\n{call}}}\n"
     );
     let at = pos_after(&before);
     let mut wanted = Vec::new();
@@ -321,17 +321,17 @@ fn an_element_of_a_list_is_assigned_only_where_it_is_proven_owned_and_droppable(
 fn an_element_of_a_moved_list_cannot_be_assigned() {
     let cases = [
         (
-            "use std.console (console, print)\n\nfn main() <console, alloc> {\n  mut xs: List[Byte] = [1, 2, 3]\n  zs = xs\n  ",
+            "use std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  mut xs: List[Byte] = [1, 2, 3]\n  zs = xs\n  ",
             "xs[0] = 99\n  print(\"{",
             "xs} {zs}\")\n}\n",
         ),
         (
-            "use std.console (console, print)\n\nstruct Shelf {\n  items: List[Byte]\n}\n\nfn main() <console, alloc> {\n  mut s = Shelf(items: [1, 2, 3])\n  if 0 < s.items.size {\n    zs = s.items\n    ",
+            "use std.console (Console, print)\n\nstruct Shelf {\n  items: List[Byte]\n}\n\nfn main() <Console, Alloc> {\n  mut s = Shelf(items: [1, 2, 3])\n  if 0 < s.items.size {\n    zs = s.items\n    ",
             "s.items[0] = 99\n    print(\"{",
             "s.items} {zs}\")\n  }\n}\n",
         ),
         (
-            "use std.console (console, print)\n\nstruct Shelf {\n  items: List[Byte]\n}\n\nfn main() <console, alloc> {\n  mut s = Shelf(items: [1, 2, 3])\n  if 0 < s.items.size {\n    zs = s\n    ",
+            "use std.console (Console, print)\n\nstruct Shelf {\n  items: List[Byte]\n}\n\nfn main() <Console, Alloc> {\n  mut s = Shelf(items: [1, 2, 3])\n  if 0 < s.items.size {\n    zs = s\n    ",
             "s.items[0] = 99\n    print(\"{",
             "s.items} {zs.items}\")\n  }\n}\n",
         ),
@@ -355,7 +355,7 @@ fn an_element_of_a_moved_list_cannot_be_assigned() {
 /// `Discard` gives one error at the list, and no second error claiming the
 /// whole field is replaced.
 fn an_element_assigned_in_a_field_list_without_discard_gives_one_error() {
-    let before = "use std.console (console, print)
+    let before = "use std.console (Console, print)
 
 struct Shelf[T] {
   items: List[T]
@@ -373,7 +373,7 @@ fn set[T](s: take Shelf[T], v: take T) -> (Shelf[T], Option[T]) {
   }}
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   s = Shelf(items: [1, 2, 3])
   (t, _) = set(take s, 2)
   print(\"{{t.items}}\")

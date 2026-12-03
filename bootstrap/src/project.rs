@@ -215,10 +215,10 @@ impl Read {
 }
 
 impl Task {
-    /// Whether the task carries `diverge`, which is a task that never ends by
+    /// Whether the task carries `Diverge`, which is a task that never ends by
     /// itself.
     pub fn diverges(&self) -> bool {
-        self.effects.iter().any(|e| e == "diverge")
+        self.effects.iter().any(|e| e == "Diverge")
     }
 
     /// The first of the words that is a flag of `smith` the task has no
@@ -273,8 +273,8 @@ impl Task {
     /// 0, and otherwise calls the task.
     pub fn program(&self) -> String {
         let mut effects = self.effects.clone();
-        if !effects.iter().any(|e| e == "alloc") {
-            effects.push("alloc".to_string());
+        if !effects.iter().any(|e| e == "Alloc") {
+            effects.push("Alloc".to_string());
         }
         let mut t = String::new();
         t.push_str(&format!("use project ({})\n", self.name));
@@ -434,8 +434,8 @@ fn fail_with(message: &str) -> String {
 
 /// The effects a system answers, as `provided-effects.md` lists them.
 const PROVIDED: &[&str] = &[
-    "console", "fs", "net", "time", "entropy", "ui", "alloc", "task", "gpu", "diverge", "foreign",
-    "exec",
+    "Console", "Fs", "Net", "Time", "Entropy", "Ui", "Alloc", "Tasks", "Gpu", "Diverge", "Foreign",
+    "Exec",
 ];
 
 /// Says of an error in `project.smith` that the task does not list an effect,

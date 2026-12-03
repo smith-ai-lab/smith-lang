@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 use std.int (wrapping_add)
 
 struct Rect {
@@ -17,7 +17,7 @@ fn twice[T: Add](x: T) -> T
   x + x
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   unit = Rect(w: 1, h: 2)
   big = twice(unit)
   print("{big.w} {big.h}")

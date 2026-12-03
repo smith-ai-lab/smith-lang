@@ -37,7 +37,7 @@ fn run(source: &str) -> String {
 /// interpolation, and `Trait.function(...)` beside them.
 fn a_file_defines_add_div_and_compare_beside_operators_on_numbers_and_its_own_type() {
     let source = "\
-use std.console (console, print)
+use std.console (Console, print)
 use std.int (wrapping_add)
 
 struct Boxed {
@@ -84,7 +84,7 @@ fn split(x: Option[i32]) -> Option[i32] {
   .some(v)
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   a: i32 = 10
   b: i32 = 2
   p = Boxed(n: 3)
@@ -106,12 +106,12 @@ fn main() <console, alloc> {
 
 /// A file imports `div` from `std.html` and calls it beside `/` and `Div.div`.
 fn a_file_imports_div_from_std_html_beside_a_division() {
-    let html = "pub fn div(body: str) -> str <alloc> {\n  \"<div>{body}</div>\"\n}\n";
+    let html = "pub fn div(body: str) -> str <Alloc> {\n  \"<div>{body}</div>\"\n}\n";
     let source = "\
-use std.console (console, print)
+use std.console (Console, print)
 use std.html (div)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   a: i32 = 20
   b: i32 = 4
   print(div(\"hi\"))
@@ -146,7 +146,7 @@ fn a_bare_call_of_a_prelude_trait_function_is_one_error_that_names_the_trait_for
         ("valid(1, 2)", "Add.valid"),
     ];
     for (call, expected) in cases {
-        let before = "fn main() <alloc> {\n  _ = ";
+        let before = "fn main() <Alloc> {\n  _ = ";
         let source = format!("{before}{call}\n}}\n");
         let errors = smith::check(source.as_bytes()).unwrap_err();
         assert_eq!(errors.len(), 1, "for `{call}`: {errors:?}");

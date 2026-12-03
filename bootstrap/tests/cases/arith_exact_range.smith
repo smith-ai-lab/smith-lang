@@ -1,8 +1,8 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 fn sum(a: 0..256, b: 0..256) -> 0..511 { a + b }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   a: 0..256 = 20
   b: 0..256 = 5
   c: i32 = -7

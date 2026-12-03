@@ -23,9 +23,9 @@ fn show[T: Named](x: T) -> str { name_of(x) }
 `show(Cat(name: "Tom"))` is `"Tom"`. A call with a type that has no `impl` of `Named` is refused where it is called.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   print(show(Cat(name: "Tom")))
   print(show(Bird(name: "Tweety")))
 }
@@ -117,7 +117,7 @@ For `b: Box[str] = Box(item: "inside")`, `show(b)` is `"inside"`, and a box of a
 A use that two `impl`s fit is refused. Here a `Box[i64]` fits both of the `impl`s of `Box[T]`, as `i64` has `Show` and `Ord`.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 trait Show[T] {
   fn show(x: T) -> str
@@ -143,7 +143,7 @@ impl[T] Show[Box[T]]
   fn show(x: Box[T]) -> str { "ordered" }
 }
 
-fn main() <console> {
+fn main() <Console> {
   b: Box[Int] = Box(item: 1)
   print(show(b))
 }

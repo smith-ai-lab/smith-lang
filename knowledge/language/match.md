@@ -49,9 +49,9 @@ A case the enum does not have is refused: `.blue { ... }` on a `Light` gives "`L
 A `match` whose value is used is an expression, and its blocks give the same type. Blocks that give whole numbers give the smallest range that holds the values of all of them, as for an [`if`](if.md#both-blocks-give-the-same-type).
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   l = Light.red
   word = match l {
     .green { "go" }
@@ -77,9 +77,9 @@ fn go(l: Light) -> str {
 This gives "this is a number, where text is needed". Used as a statement, nothing its blocks give is read, so each block ends in `()`, and they agree in that.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   match Light.red {
     .green { print("go") }
     .yellow { print("slow") }

@@ -63,10 +63,10 @@ fn errors(source: &str) -> Vec<String> {
 /// that writes names as they are once confused.
 fn a_name_listed_from_one_library_module_is_no_other_modules_name() {
     let programs = [
-        "use std.json (Cases, to_json)\nuse std.html (Html, render, text)\n\nfn show(h: Html) {\n}\n\nfn main() <alloc> {\n  show(render() {\n    text(to_json(1))\n  })\n}\n",
-        "use std.html (Html, render)\n\nfn f(s: Html) {\n}\n\nfn main() <alloc> {\n  f(render() { })\n}\n",
-        "use std.mcp (Incoming)\nuse std.jsonrpc (read)\n\nfn f(i: Incoming) {\n}\n\nfn main() <alloc> {\n  match read(\"1\") {\n    .ok(r) { }\n    .err(e) { }\n  }\n}\n",
-        "use std.text (text, finish)\nuse std.mcp (Incoming)\n\nfn f(i: Incoming) {\n}\n\nfn main() <alloc> {\n  t = finish(text())\n}\n",
+        "use std.json (Cases, to_json)\nuse std.html (Html, render, text)\n\nfn show(h: Html) {\n}\n\nfn main() <Alloc> {\n  show(render() {\n    text(to_json(1))\n  })\n}\n",
+        "use std.html (Html, render)\n\nfn f(s: Html) {\n}\n\nfn main() <Alloc> {\n  f(render() { })\n}\n",
+        "use std.mcp (Incoming)\nuse std.jsonrpc (read)\n\nfn f(i: Incoming) {\n}\n\nfn main() <Alloc> {\n  match read(\"1\") {\n    .ok(r) { }\n    .err(e) { }\n  }\n}\n",
+        "use std.text (text, finish)\nuse std.mcp (Incoming)\n\nfn f(i: Incoming) {\n}\n\nfn main() <Alloc> {\n  t = finish(text())\n}\n",
     ];
     for source in programs {
         let found = errors(source);
@@ -135,8 +135,8 @@ fn a_trait_of_another_module_does_not_clash_with_a_listed_trait_function() {
                   impl TB[S] {\n  fn measure(x: S) -> i32 { 0 }\n}\n";
     let helper = "use shapes (S, make)\nuse solids (TB)\n\n\
                   pub fn touch() -> i32 { TB.measure(make(1)) }\n";
-    let source = "use helper (touch)\nuse shapes (S, TA, make, measure)\nuse std.console (console, print)\n\n\
-                  fn main() <console, alloc> {\n  print(\"{measure(make(7))} {touch()}\")\n}\n";
+    let source = "use helper (touch)\nuse shapes (S, TA, make, measure)\nuse std.console (Console, print)\n\n\
+                  fn main() <Console, Alloc> {\n  print(\"{measure(make(7))} {touch()}\")\n}\n";
     let built = lower_project(
         source.as_bytes(),
         &[("shapes", shapes), ("solids", solids), ("helper", helper)],
@@ -149,10 +149,10 @@ fn a_trait_of_another_module_does_not_clash_with_a_listed_trait_function() {
 /// another module that this file does not list succeeds; defining both in the
 /// same module is refused regardless of order.
 fn a_function_named_like_an_unlisted_trait_function_builds_and_same_module_clashes() {
-    let source = "use std.console (console, print)\nuse std.mcp (Incoming)\n\n\
+    let source = "use std.console (Console, print)\nuse std.mcp (Incoming)\n\n\
                   fn f(i: Incoming) {}\n\n\
                   fn read(s: str) -> str { s }\n\n\
-                  fn main() <console, alloc> {\n  print(read(\"ok\"))\n}\n";
+                  fn main() <Console, Alloc> {\n  print(read(\"ok\"))\n}\n";
     let built = smith::lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(smith::scalar::run(&built).stdout, b"ok\n");
 
@@ -180,9 +180,9 @@ fn a_function_named_like_an_unlisted_trait_function_builds_and_same_module_clash
 fn two_modules_with_same_named_effect_are_distinct_and_aliased_effects_work() {
     let mod_a = "pub effect fx {\n  pub fn op_a() -> 0..100\n}\n";
     let mod_b = "pub effect fx {\n  pub fn op_b() -> 0..100\n}\n";
-    let both = "use a (fx as fa, op_a)\nuse b (fx as fb, op_b)\nuse std.console (console, print)\n\n\
+    let both = "use a (fx as fa, op_a)\nuse b (fx as fb, op_b)\nuse std.console (Console, print)\n\n\
                 fn run() -> Int <fa, fb> {\n  op_a() + op_b()\n}\n\n\
-                fn main() <console, alloc> {\n  n = fa(op_a: { 10 }) {\n    fb(op_b: { 32 }) {\n      run()\n    }\n  }\n  print(\"{n}\")\n}\n";
+                fn main() <Console, Alloc> {\n  n = fa(op_a: { 10 }) {\n    fb(op_b: { 32 }) {\n      run()\n    }\n  }\n  print(\"{n}\")\n}\n";
     let built = lower_project(both.as_bytes(), &[("a", mod_a), ("b", mod_b)])
         .unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(smith::scalar::run(&built).stdout, b"42\n");
@@ -209,9 +209,9 @@ fn two_modules_with_same_named_effect_are_distinct_and_aliased_effects_work() {
     let mod_g = "pub effect fx {\n  pub fn op() -> Int\n}\n\n\
                  pub effects grp = <fx>\n\n\
                  pub fn run_it(body: fn() -> Int <grp>) -> Int {\n  fx(op: { 7 }) { body() }\n}\n";
-    let caller = "use g (grp, op, run_it)\nuse std.console (console, print)\n\n\
+    let caller = "use g (grp, op, run_it)\nuse std.console (Console, print)\n\n\
                   fn work() -> Int <grp> {\n  op()\n}\n\n\
-                  fn main() <console, alloc> {\n  print(\"{run_it { work() }}\")\n}\n";
+                  fn main() <Console, Alloc> {\n  print(\"{run_it { work() }}\")\n}\n";
     let built = lower_project(caller.as_bytes(), &[("g", mod_g)])
         .unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(smith::scalar::run(&built).stdout, b"7\n");
@@ -320,8 +320,8 @@ fn aliased_effect_is_named_as_written_in_top_level_value_and_for_loop() {
     );
 
     let in_for = "use a (fx_a as fa, op_a)\n\n\
-                  fn f() -> [3]Int <fa, alloc> {\n  for i { op_a() }\n}\n\n\
-                  fn main() <alloc> {\n  x = fa(op_a: { 1 }) { f() }\n}\n";
+                  fn f() -> [3]Int <fa, Alloc> {\n  for i { op_a() }\n}\n\n\
+                  fn main() <Alloc> {\n  x = fa(op_a: { 1 }) { f() }\n}\n";
     let Err(found) = lower_project(in_for.as_bytes(), &[("a", mod_a)]) else {
         panic!("accepted effect in for loop");
     };

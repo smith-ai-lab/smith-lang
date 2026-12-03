@@ -1,8 +1,8 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 fn step(word: str) -> (str, str) { ("two", word) }
 
-fn main() <console> {
+fn main() <Console> {
   mut word = "one"
   (word, before) = step(word)
   print(before)

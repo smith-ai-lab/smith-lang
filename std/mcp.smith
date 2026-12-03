@@ -1,5 +1,5 @@
 use std.base64
-use std.console (console, input, print)
+use std.console (Console, input, print)
 use std.describe (Describe)
 use std.deserialize (Deserialize, ReadError, Reader, fail)
 use std.json (Json, RawJson, describe, from_json, json_string, raw_text, to_json)
@@ -29,7 +29,7 @@ pub enum Reply {
   refused: (400..500, str)
 }
 
-pub effect messages {
+pub effect Messages {
   fn message() -> Incoming
   fn answer(reply: Reply)
 }
@@ -62,7 +62,7 @@ fn has(named: List[(str, RawJson)], name: str) -> bool {
 }
 
 impl Deserialize[Members] {
-  fn read[R: Reader](from: mut R) -> Result[Members, ReadError] <alloc> {
+  fn read[R: Reader](from: mut R) -> Result[Members, ReadError] <Alloc> {
     began = Reader.structure(mut from, "Members")
     match began {
       .err(e) { return Result.err(e) }
@@ -111,7 +111,7 @@ fn kind(raw: RawJson) -> Byte {
 }
 
 // The text a member is, when it is one.
-fn member_text(named: List[(str, RawJson)], name: str) -> Option[str] <alloc> {
+fn member_text(named: List[(str, RawJson)], name: str) -> Option[str] <Alloc> {
   match find(named, name) {
     .none { .none }
     .some(raw) {
@@ -153,7 +153,7 @@ fn ends(s: str, suffix: str) -> bool {
 // The text a header holds, which a client writes as `=?base64?` and the base64 of
 // the UTF-8 of the text and `?=` when the text is not safe to write as it is.
 // None for one that begins as that and is not base64 of a text.
-fn header_text(value: str) -> Option[str] <alloc> {
+fn header_text(value: str) -> Option[str] <Alloc> {
   if begins(value, "=?base64?") and ends(value, "?=") {
     if value.size < 11 { return .none }
     match utf8(value.bytes[9..value.size - 2]) {
@@ -177,7 +177,7 @@ fn header_text(value: str) -> Option[str] <alloc> {
 
 // The text of an error response. An id that could not be read is left out, as
 // the protocol writes it, where JSON-RPC writes `null`.
-fn failure_text(id: Option[str], code: Int, message: str, data: Option[str]) -> str <alloc> {
+fn failure_text(id: Option[str], code: Int, message: str, data: Option[str]) -> str <Alloc> {
   mut b = texts.text()
   texts.append(mut b, "\{\"jsonrpc\":\"2.0\"")
   match id {
@@ -202,7 +202,7 @@ fn failure_text(id: Option[str], code: Int, message: str, data: Option[str]) -> 
   texts.finish(take b)
 }
 
-fn success_text(id: str, result: str) -> str <alloc> {
+fn success_text(id: str, result: str) -> str <Alloc> {
   mut b = texts.text()
   texts.append(mut b, "\{\"jsonrpc\":\"2.0\",\"id\":")
   texts.append(mut b, id)
@@ -213,12 +213,12 @@ fn success_text(id: str, result: str) -> str <alloc> {
 }
 
 // A failure the message is answered with, as any answer is.
-fn failure(id: Option[str], code: Int, message: str, data: Option[str]) -> Reply <alloc> {
+fn failure(id: Option[str], code: Int, message: str, data: Option[str]) -> Reply <Alloc> {
   Reply.answer(failure_text(id, code, message, data))
 }
 
 // A failure the carrier sends with a status of refusal.
-fn refusal(id: Option[str], code: Int, message: str, data: Option[str], status: 400..500) -> Reply <alloc> {
+fn refusal(id: Option[str], code: Int, message: str, data: Option[str], status: 400..500) -> Reply <Alloc> {
   Reply.refused((status, failure_text(id, code, message, data)))
 }
 
@@ -228,7 +228,7 @@ struct Unsupported {
 }
 
 // -32022, with the versions the server speaks, for a version it does not.
-fn unsupported(id: str, requested: str) -> Reply <alloc> {
+fn unsupported(id: str, requested: str) -> Reply <Alloc> {
   data = to_json(Unsupported(supported: [spoken()], requested: requested))
   refusal(.some(id), -32022, "Unsupported protocol version", .some(data), 400)
 }
@@ -245,7 +245,7 @@ struct ResultMeta {
 }
 
 impl Serialize[ResultMeta] {
-  fn write[W: Writer](value: ResultMeta, to: mut W) <alloc> {
+  fn write[W: Writer](value: ResultMeta, to: mut W) <Alloc> {
     Writer.structure(mut to, "ResultMeta", 1)
     Writer.field(mut to, "io.modelcontextprotocol/serverInfo")
     Serialize.write(value.server_info, mut to)
@@ -260,7 +260,7 @@ struct Capabilities {
 // What the lines of the server imply: an object with a member for each kind of
 // offer, which is empty for a server that offers none.
 impl Serialize[Capabilities] {
-  fn write[W: Writer](value: Capabilities, to: mut W) <alloc> {
+  fn write[W: Writer](value: Capabilities, to: mut W) <Alloc> {
     mut count: Nat = 0
     if value.tools { count = 1 }
     Writer.structure(mut to, "Capabilities", count)
@@ -284,7 +284,7 @@ struct Discovered {
 // The result of `server/discover`, with the members written as the protocol
 // names them, and `instructions` left out when there are none.
 impl Serialize[Discovered] {
-  fn write[W: Writer](value: Discovered, to: mut W) <alloc> {
+  fn write[W: Writer](value: Discovered, to: mut W) <Alloc> {
     mut count: Nat = 5
     match value.instructions {
       .some(s) { count = 6 }
@@ -314,7 +314,7 @@ impl Serialize[Discovered] {
   }
 }
 
-fn discovered(server: Server, tools: bool) -> str <alloc> {
+fn discovered(server: Server, tools: bool) -> str <Alloc> {
   to_json(Discovered(
     supported_versions: [spoken()],
     capabilities: Capabilities(tools: tools),
@@ -345,7 +345,7 @@ struct Seen {
   members: List[(str, RawJson)]
 }
 
-fn seen_of(params: Option[RawJson]) -> Result[Seen, str] <alloc> {
+fn seen_of(params: Option[RawJson]) -> Result[Seen, str] <Alloc> {
   match params {
     .none { Result.err("params has no `_meta`") }
     .some(p) {
@@ -388,7 +388,7 @@ fn seen_of(params: Option[RawJson]) -> Result[Seen, str] <alloc> {
 // What is wrong with the headers of a request that came over HTTP, as a code
 // and a sentence, or none when they hold to the message. A message with no
 // headers came by the standard input and has nothing to hold to.
-fn header_fault(headers: List[(str, str)], method: str, seen: Seen) -> Option[(Int, str)] <alloc> {
+fn header_fault(headers: List[(str, str)], method: str, seen: Seen) -> Option[(Int, str)] <Alloc> {
   if headers.size == 0 { return .none }
   match header(headers, "mcp-protocol-version") {
     .none { return .some((-32020, "Header mismatch: the request has no `MCP-Protocol-Version` header")) }
@@ -415,7 +415,7 @@ fn header_fault(headers: List[(str, str)], method: str, seen: Seen) -> Option[(I
   .none
 }
 
-fn name_fault(headers: List[(str, str)], seen: Seen, key: str) -> Option[(Int, str)] <alloc> {
+fn name_fault(headers: List[(str, str)], seen: Seen, key: str) -> Option[(Int, str)] <Alloc> {
   match member_text(seen.members, key) {
     .none { .some((-32602, "params has no text `{key}`")) }
     .some(want) {
@@ -435,7 +435,7 @@ fn name_fault(headers: List[(str, str)], seen: Seen, key: str) -> Option[(Int, s
 }
 
 // The version a client of the earlier protocol says it speaks in `initialize`.
-fn said_version(params: Option[RawJson]) -> str <alloc> {
+fn said_version(params: Option[RawJson]) -> str <Alloc> {
   match params {
     .none { "" }
     .some(p) {
@@ -453,7 +453,7 @@ fn said_version(params: Option[RawJson]) -> str <alloc> {
   }
 }
 
-fn request_route(server: Server, incoming: Incoming, id: str, method: str, params: Option[RawJson]) -> Routed <alloc> {
+fn request_route(server: Server, incoming: Incoming, id: str, method: str, params: Option[RawJson]) -> Routed <Alloc> {
   if method == "initialize" {
     return Routed.done(unsupported(id, said_version(params)))
   }
@@ -501,7 +501,7 @@ enum Routed {
   lines: Call
 }
 
-fn call_of(id: str, method: str, params: Option[RawJson]) -> Call <alloc> {
+fn call_of(id: str, method: str, params: Option[RawJson]) -> Call <Alloc> {
   mut name: Option[str] = .none
   mut arguments = "\{\}"
   match params {
@@ -523,11 +523,11 @@ fn call_of(id: str, method: str, params: Option[RawJson]) -> Call <alloc> {
   Call(id: id, method: method, name: name, arguments: arguments)
 }
 
-fn meta_text(server: Server) -> str <alloc> {
+fn meta_text(server: Server) -> str <Alloc> {
   to_json(ResultMeta(server_info: ServerInfo(name: server.name, version: server.version)))
 }
 
-fn list_text(server: Server, entries: List[str]) -> str <alloc> {
+fn list_text(server: Server, entries: List[str]) -> str <Alloc> {
   mut b = texts.text()
   texts.append(mut b, "\{\"resultType\":\"complete\",\"tools\":[")
   loop i in 0..entries.size {
@@ -544,7 +544,7 @@ fn list_text(server: Server, entries: List[str]) -> str <alloc> {
 
 // The result of a call: what the tool gave, as text and as structured content,
 // marked as an error when it failed.
-fn call_text(server: Server, failed: bool, value: str) -> str <alloc> {
+fn call_text(server: Server, failed: bool, value: str) -> str <Alloc> {
   mut b = texts.text()
   texts.append(mut b, "\{\"resultType\":\"complete\",\"content\":[\{\"type\":\"text\",\"text\":")
   texts.append(mut b, json_string(value))
@@ -560,7 +560,7 @@ fn call_text(server: Server, failed: bool, value: str) -> str <alloc> {
 // What the server answers to a message of its lines, from what the lines gave:
 // whether any line asked, the entries of the tools, the result of the one tool
 // that was called, and the failure of reading its arguments.
-fn conclude(server: Server, call: Call, asked: bool, entries: List[str], result: Option[str], fault: Option[(Int, str)]) -> Reply <alloc> {
+fn conclude(server: Server, call: Call, asked: bool, entries: List[str], result: Option[str], fault: Option[(Int, str)]) -> Reply <Alloc> {
   if call.method == "server/discover" {
     return Reply.answer(success_text(call.id, discovered(server, asked)))
   }
@@ -592,7 +592,7 @@ fn conclude(server: Server, call: Call, asked: bool, entries: List[str], result:
 
 // What the server answers to one message when no line answers it, so that it
 // offers nothing.
-pub fn reply_to(server: Server, incoming: Incoming) -> Reply <alloc> {
+pub fn reply_to(server: Server, incoming: Incoming) -> Reply <Alloc> {
   match route(server, incoming) {
     .done(reply) { reply }
     .lines(call) { conclude(server, call, false, [], .none, .none) }
@@ -601,7 +601,7 @@ pub fn reply_to(server: Server, incoming: Incoming) -> Reply <alloc> {
 
 // What the lines of a server ask of the message they are run for, and what they
 // say of it.
-effect lines {
+effect Lines {
   fn asked() -> Call
   fn listed(entry: str)
   fn answered(failed: bool, value: str)
@@ -611,13 +611,13 @@ effect lines {
 // `mcp` answers the message `messages` gives with what the lines after it say,
 // and the lines are run for that one message.
 pub fn mcp(
-  body: fn() <lines, alloc>;
+  body: fn() <Lines, Alloc>;
   name: str,
   version: str,
   instructions: Option[str] = .none,
   ttl: Nat = 0,
   origins: take List[str] = [],
-) <messages, alloc> {
+) <Messages, Alloc> {
   server = Server(name: name, version: version, instructions: instructions, ttl: ttl, origins: origins)
   match route(server, message()) {
     .done(reply) { answer(reply) }
@@ -626,7 +626,7 @@ pub fn mcp(
       mut entries: List[str] = []
       mut result: Option[str] = .none
       mut failure: Option[(Int, str)] = .none
-      lines(
+      Lines(
         asked: {
           any = true
           call
@@ -645,7 +645,7 @@ pub fn mcp(
 // lines of the server answer. A message of a page that the server does not list
 // is refused before it is read, and one that needs no answer, a notification, is
 // answered by none.
-fn route(server: Server, incoming: Incoming) -> Routed <alloc> {
+fn route(server: Server, incoming: Incoming) -> Routed <Alloc> {
   if from_another_origin(server.origins, incoming.headers) {
     return Routed.done(refusal(.none, -32600, "Origin not allowed", .none, 403))
   }
@@ -675,14 +675,14 @@ fn route(server: Server, incoming: Incoming) -> Routed <alloc> {
 // What a tool gave, as the text of its value and whether it is a failure: a
 // tool gives a value, or a `Result` of one whose `.err` is a failure.
 trait Gave[R] {
-  fn gave(r: take R) -> (bool, str) <alloc>
+  fn gave(r: take R) -> (bool, str) <Alloc>
 }
 
 impl[T] Gave[T]
   requires Serialize[T]
   requires Discard[T]
 {
-  fn gave(r: take T) -> (bool, str) <alloc> { (false, to_json(r)) }
+  fn gave(r: take T) -> (bool, str) <Alloc> { (false, to_json(r)) }
 }
 
 impl[T, E] Gave[Result[T, E]]
@@ -691,7 +691,7 @@ impl[T, E] Gave[Result[T, E]]
   requires Discard[T]
   requires Discard[E]
 {
-  fn gave(r: take Result[T, E]) -> (bool, str) <alloc> {
+  fn gave(r: take Result[T, E]) -> (bool, str) <Alloc> {
     match r {
       .ok(v) { (false, to_json(v)) }
       .err(e) { (true, to_json(e)) }
@@ -701,7 +701,7 @@ impl[T, E] Gave[Result[T, E]]
 
 // The entry of a tool in the list of the tools: its name, its comment, and the
 // schema of what it takes, with a description for each parameter.
-fn entry_of[F, A, R](f: F) -> str <alloc>
+fn entry_of[F, A, R](f: F) -> str <Alloc>
   requires Function[F, A, R]
   requires Describe[A]
 {
@@ -722,7 +722,7 @@ fn entry_of[F, A, R](f: F) -> str <alloc>
 // The function `f` offered as a tool. It is listed when the message lists the
 // tools, and it is called, with its arguments read from the message, when the
 // message calls it by its name. For any other message it does nothing.
-pub fn tool[F, A, R](f: F) <lines, alloc>
+pub fn tool[F, A, R](f: F) <Lines, Alloc>
   requires Function[F, A, R]
   requires Deserialize[A]
   requires Discard[A]
@@ -754,12 +754,12 @@ pub fn tool[F, A, R](f: F) <lines, alloc>
 // the standard input is one message, the lines under `stdio` are run for each,
 // and each answer is written as one line of the standard output. What the lines
 // print goes to the standard error. It ends when the input does.
-pub fn stdio(body: fn() <messages, console, alloc>) <console, alloc> {
+pub fn stdio(body: fn() <Messages, Console, Alloc>) <Console, Alloc> {
   loop round in 0..4294967296 {
     match input() {
       .none { break }
       .some(line) {
-        messages(
+        Messages(
           message: { Incoming(text: line, headers: []) },
           answer: fn(reply) {
             match reply {
@@ -769,7 +769,7 @@ pub fn stdio(body: fn() <messages, console, alloc>) <console, alloc> {
             }
           },
           body: {
-            console(
+            Console(
               print: fn(text, end, to) { print(text, end: end, to: .stderr) },
               input: fn(prompt) { input(prompt) },
               body: body,

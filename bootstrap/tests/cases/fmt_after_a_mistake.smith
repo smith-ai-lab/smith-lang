@@ -1,4 +1,4 @@
-use std.console (console)
+use std.console (Console)
 
 struct Cat {
   name: str
@@ -10,10 +10,10 @@ enum Pet {
 }
 
 impl Fmt[Cat] {
-  fn fmt(value: Cat) -> str <alloc> { "{value.name}" }
+  fn fmt(value: Cat) -> str <Alloc> { "{value.name}" }
 }
 
-fn main() <console> {
+fn main() <Console> {
   t = match Pet.cat(Cat(name: Fmt.fmt(Cat(name: "")))) {
     .cat(c) { Fmt.fmt(c) }
     .none { "" }

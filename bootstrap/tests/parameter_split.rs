@@ -120,9 +120,9 @@ impl Shape {
         };
         let shown: Vec<String> = (0..self.count).map(|i| format!("{{a{i}}}")).collect();
         format!(
-            "use std.console (console, print)\n\n\
-             fn noisy(n: Byte) -> Byte <console, alloc> {{\n  print(\"{{n}}\")\n  n\n}}\n\n\
-             fn f({list}) <console, alloc> {{\n  print(\"{}\")\n}}\n\n",
+            "use std.console (Console, print)\n\n\
+             fn noisy(n: Byte) -> Byte <Console, Alloc> {{\n  print(\"{{n}}\")\n  n\n}}\n\n\
+             fn f({list}) <Console, Alloc> {{\n  print(\"{}\")\n}}\n\n",
             shown.join(" ")
         )
     }
@@ -208,7 +208,7 @@ fn prints(shape: &Shape, call: &Call) -> Vec<u8> {
 }
 
 fn main_with(call: &str) -> String {
-    format!("fn main() <console, alloc> {{\n  {call}\n}}\n")
+    format!("fn main() <Console, Alloc> {{\n  {call}\n}}\n")
 }
 
 /// The call that a fix says to write, from the text `write `call``.
@@ -524,11 +524,11 @@ fn a_list_with_no_semicolon_may_be_given_by_position_or_by_name() {
 /// `;` is written in a parameter list, once, and is refused in a call, between
 /// statements, and a second time in a list.
 fn a_semicolon_is_written_in_a_parameter_list_and_nowhere_else() {
-    let header = "use std.console (console, print)\n\nfn f(a: Byte; b: Byte = 2) { }\n\n";
+    let header = "use std.console (Console, print)\n\nfn f(a: Byte; b: Byte = 2) { }\n\n";
     for (body, at) in [
-        ("fn main() <console> {\n  f(1; 2)\n}\n", "; 2"),
-        ("fn main() <console> {\n  f(1)\n  x = 1; y = 2\n}\n", "; y"),
-        ("fn main() <console> {\n  f(1);\n}\n", ");"),
+        ("fn main() <Console> {\n  f(1; 2)\n}\n", "; 2"),
+        ("fn main() <Console> {\n  f(1)\n  x = 1; y = 2\n}\n", "; y"),
+        ("fn main() <Console> {\n  f(1);\n}\n", ");"),
     ] {
         let source = format!("{header}{body}");
         let found = errors(&source);
@@ -576,12 +576,12 @@ fn the_last_parameter_before_the_semicolon_is_the_block_of_a_call() {
         |(class, inside, left_out)| {
             let program = |call: &str| {
                 format!(
-                    "use std.console (console, print)\n\n\
-                     fn p(block: fn() <console>; class: str = \"c\", id: str = \"i\") <console> {{\n  \
+                    "use std.console (Console, print)\n\n\
+                     fn p(block: fn() <Console>; class: str = \"c\", id: str = \"i\") <Console> {{\n  \
                      print(class)\n  print(id)\n  block()\n}}\n\n\
-                     fn a(block: fn() <console>; href: str, class: str = \"c\") <console> {{\n  \
+                     fn a(block: fn() <Console>; href: str, class: str = \"c\") <Console> {{\n  \
                      print(href)\n  block()\n}}\n\n\
-                     fn main() <console> {{\n  {call}\n}}\n"
+                     fn main() <Console> {{\n  {call}\n}}\n"
                 )
             };
             let by_name = if *left_out {
@@ -634,10 +634,10 @@ fn the_last_parameter_before_the_semicolon_is_the_block_of_a_call() {
 fn a_block_after_a_call_fills_the_last_parameter_before_the_semicolon_and_naming_it_too_is_refused() {
     let program = |call: &str| {
         format!(
-            "use std.console (console, print)\n\n\
-             fn p(block: fn() <console>; class: str = \"c\") <console> {{\n  \
+            "use std.console (Console, print)\n\n\
+             fn p(block: fn() <Console>; class: str = \"c\") <Console> {{\n  \
              print(class)\n  block()\n}}\n\n\
-             fn main() <console> {{\n  {call}\n}}\n"
+             fn main() <Console> {{\n  {call}\n}}\n"
         )
     };
     let block = outcome(&program("p(class: \"x\") { print(\"in\") }")).stdout;
@@ -655,10 +655,10 @@ fn a_block_after_a_call_fills_the_last_parameter_before_the_semicolon_and_naming
 /// A struct is built with its fields named, and a function type has no `;`, so
 /// the arguments of a function that a name holds are by position.
 fn a_struct_is_built_with_its_fields_named_and_a_function_type_has_no_semicolon() {
-    let source = "use std.console (console, print)\n\nstruct Cursor {\n  at: Nat\n  to: Nat = 0\n}\n\n\
+    let source = "use std.console (Console, print)\n\nstruct Cursor {\n  at: Nat\n  to: Nat = 0\n}\n\n\
                   fn twice(f: fn(Nat) -> Nat, n: Nat) -> Nat { f(f(n)) }\n\n\
                   fn next(n: Nat) -> Nat { n }\n\n\
-                  fn main() <console, alloc> {\n  c = Cursor(at: 4)\n  print(\"{c.at} {twice(next, 1)}\")\n}\n";
+                  fn main() <Console, Alloc> {\n  c = Cursor(at: 4)\n  print(\"{c.at} {twice(next, 1)}\")\n}\n";
     assert_eq!(outcome(source).stdout, b"4 1\n");
     let by_position = source.replace("Cursor(at: 4)", "Cursor(4)");
     assert!(!errors(&by_position).is_empty());
@@ -676,8 +676,8 @@ fn a_struct_is_built_with_its_fields_named_and_a_function_type_has_no_semicolon(
 fn the_library_gives_its_options_by_name_and_the_rest_by_position() {
     let program = |body: &str| {
         format!(
-            "use std.console (console, print)\nuse std.fmt (binary, hex)\n\n\
-             fn main() <console, alloc> {{\n  {body}\n}}\n"
+            "use std.console (Console, print)\nuse std.fmt (binary, hex)\n\n\
+             fn main() <Console, Alloc> {{\n  {body}\n}}\n"
         )
     };
     let built = |body: &str| errors(&program(body)).is_empty();
@@ -704,7 +704,7 @@ fn the_library_gives_its_options_by_name_and_the_rest_by_position() {
     let page = |call: &str| {
         format!(
             "use std.html (a, link, p, render, text)\n\n\
-             fn main() <alloc> {{\n  page = render() {{\n    {call}\n  }}\n  same = page\n}}\n"
+             fn main() <Alloc> {{\n  page = render() {{\n    {call}\n  }}\n  same = page\n}}\n"
         )
     };
     assert!(errors(&page("p(class: \"note\") { text(\"x\") }")).is_empty());
@@ -729,9 +729,9 @@ fn the_library_gives_its_options_by_name_and_the_rest_by_position() {
 fn the_fix_of_a_call_given_the_other_way_is_the_whole_call() {
     let program = |call: &str| {
         format!(
-            "use std.console (console, print)\nuse std.html (p, render, text)\n\n\
-             fn show(label: str; n: str = \"x\") <console> {{ print(label) }}\n\n\
-             fn main() <console, alloc> {{\n  {call}\n}}\n"
+            "use std.console (Console, print)\nuse std.html (p, render, text)\n\n\
+             fn show(label: str; n: str = \"x\") <Console> {{ print(label) }}\n\n\
+             fn main() <Console, Alloc> {{\n  {call}\n}}\n"
         )
     };
     let fix_of = |call: &str, message: &str| -> String {
@@ -759,10 +759,10 @@ fn the_fix_of_a_call_given_the_other_way_is_the_whole_call() {
 fn an_implementation_has_the_semicolon_of_the_function_it_implements() {
     let program = |in_trait: &str, in_impl: &str| {
         format!(
-            "use std.console (console, print)\n\nstruct Cat {{\n  name: str\n}}\n\n\
+            "use std.console (Console, print)\n\nstruct Cat {{\n  name: str\n}}\n\n\
              trait Named[T] {{\n  fn name_of({in_trait}) -> str\n}}\n\n\
              impl Named[Cat] {{\n  fn name_of({in_impl}) -> str {{ x.name }}\n}}\n\n\
-             fn main() <console> {{\n  print(name_of(Cat(name: \"Tom\"), title: \"Mr\"))\n}}\n"
+             fn main() <Console> {{\n  print(name_of(Cat(name: \"Tom\"), title: \"Mr\"))\n}}\n"
         )
     };
     let same = "x: T; title: str = \"Dr\"";

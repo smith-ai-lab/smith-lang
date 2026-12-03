@@ -61,11 +61,11 @@ pub fn schema_text(to: take JsonSchema) -> str {
   finish(take to.buffer)
 }
 
-fn emit(to: mut JsonSchema, s: str) <alloc> {
+fn emit(to: mut JsonSchema, s: str) <Alloc> {
   append(mut to.buffer, s)
 }
 
-fn emit_json_string(to: mut JsonSchema, s: str) <alloc> {
+fn emit_json_string(to: mut JsonSchema, s: str) <Alloc> {
   append(mut to.buffer, json_string(s))
 }
 
@@ -77,12 +77,12 @@ fn refuses(unknown: Unknown) -> bool {
 }
 
 // The name of a member of a struct, as `to_json_as` writes it, as a string.
-fn member_name(w: JsonSchema, name: str) -> str <alloc> {
+fn member_name(w: JsonSchema, name: str) -> str <Alloc> {
   json_string(written_member(name, w.settings))
 }
 
 // Begins an object, with the comment that waits for a value, and `first`.
-fn node(to: mut JsonSchema, first: str) <alloc> {
+fn node(to: mut JsonSchema, first: str) <Alloc> {
   emit(mut to, "\{")
   if to.about != "" {
     about = to.about
@@ -94,17 +94,17 @@ fn node(to: mut JsonSchema, first: str) <alloc> {
   emit(mut to, first)
 }
 
-fn leaf(to: mut JsonSchema, first: str) <alloc> {
+fn leaf(to: mut JsonSchema, first: str) <Alloc> {
   value_begins(mut to, false)
   node(mut to, first)
   emit(mut to, "\}")
 }
 
-fn closed(to: mut JsonSchema) <alloc> {
+fn closed(to: mut JsonSchema) <Alloc> {
   if refuses(to.unknown) { emit(mut to, ",\"additionalProperties\":false") }
 }
 
-fn enter(to: mut JsonSchema, scope: Scope, tail: str) <alloc> {
+fn enter(to: mut JsonSchema, scope: Scope, tail: str) <Alloc> {
   push(mut to.saved, Saved(scope: to.scope, count: to.count, tail: to.tail, required: to.required, case: to.case, below: to.top))
   to.top = to.saved.size
   to.scope = scope
@@ -129,7 +129,7 @@ fn leave(to: mut JsonSchema) {
 // Begins a value: a `,` where it follows another element, and, where it is
 // what a case holds, the object round it. `structure` says whether the value
 // is a struct, whose members then stand beside the tag.
-fn value_begins(to: mut JsonSchema, structure: bool) <alloc> {
+fn value_begins(to: mut JsonSchema, structure: bool) <Alloc> {
   match to.scope {
     .alts {
       if to.count > 0 { emit(mut to, ",") }
@@ -144,7 +144,7 @@ fn value_begins(to: mut JsonSchema, structure: bool) <alloc> {
   }
 }
 
-fn held_value(to: mut JsonSchema, structure: bool) <alloc> {
+fn held_value(to: mut JsonSchema, structure: bool) <Alloc> {
   case = to.case
   match to.settings.cases {
     .key {
@@ -167,46 +167,46 @@ fn held_value(to: mut JsonSchema, structure: bool) <alloc> {
 }
 
 impl Describer[JsonSchema] {
-  fn boolean(d: mut JsonSchema) <alloc> { leaf(mut d, "\"type\":\"boolean\"") }
-  fn signed(d: mut JsonSchema, least: Int, greatest: Int) <alloc> {
+  fn boolean(d: mut JsonSchema) <Alloc> { leaf(mut d, "\"type\":\"boolean\"") }
+  fn signed(d: mut JsonSchema, least: Int, greatest: Int) <Alloc> {
     leaf(mut d, "\"type\":\"integer\",\"minimum\":{least},\"maximum\":{greatest}")
   }
-  fn unsigned(d: mut JsonSchema, least: u64, greatest: u64) <alloc> {
+  fn unsigned(d: mut JsonSchema, least: u64, greatest: u64) <Alloc> {
     leaf(mut d, "\"type\":\"integer\",\"minimum\":{least},\"maximum\":{greatest}")
   }
-  fn text(d: mut JsonSchema) <alloc> { leaf(mut d, "\"type\":\"string\"") }
-  fn nothing(d: mut JsonSchema) <alloc> { leaf(mut d, "\"type\":\"null\"") }
-  fn optional(d: mut JsonSchema) <alloc> {
+  fn text(d: mut JsonSchema) <Alloc> { leaf(mut d, "\"type\":\"string\"") }
+  fn nothing(d: mut JsonSchema) <Alloc> { leaf(mut d, "\"type\":\"null\"") }
+  fn optional(d: mut JsonSchema) <Alloc> {
     value_begins(mut d, false)
     node(mut d, "\"anyOf\":[")
     enter(mut d, .alts, ",\{\"type\":\"null\"\}]\}")
   }
-  fn end_optional(d: mut JsonSchema) <alloc> {
+  fn end_optional(d: mut JsonSchema) <Alloc> {
     tail = d.tail
     emit(mut d, tail)
     leave(mut d)
   }
-  fn sequence(d: mut JsonSchema) <alloc> {
+  fn sequence(d: mut JsonSchema) <Alloc> {
     value_begins(mut d, false)
     node(mut d, "\"type\":\"array\",\"items\":")
     enter(mut d, .wrap, "\}")
   }
-  fn end_sequence(d: mut JsonSchema) <alloc> {
+  fn end_sequence(d: mut JsonSchema) <Alloc> {
     tail = d.tail
     emit(mut d, tail)
     leave(mut d)
   }
-  fn tuple(d: mut JsonSchema, size: Nat) <alloc> {
+  fn tuple(d: mut JsonSchema, size: Nat) <Alloc> {
     value_begins(mut d, false)
     node(mut d, "\"type\":\"array\",\"prefixItems\":[")
     enter(mut d, .alts, "],\"minItems\":{size},\"maxItems\":{size}\}")
   }
-  fn end_tuple(d: mut JsonSchema) <alloc> {
+  fn end_tuple(d: mut JsonSchema) <Alloc> {
     tail = d.tail
     emit(mut d, tail)
     leave(mut d)
   }
-  fn structure(d: mut JsonSchema, name: str, about: str, fields: Nat) <alloc> {
+  fn structure(d: mut JsonSchema, name: str, about: str, fields: Nat) <Alloc> {
     value_begins(mut d, true)
     merge = d.merge
     d.merge = false
@@ -225,7 +225,7 @@ impl Describer[JsonSchema] {
       }
     }
   }
-  fn field(d: mut JsonSchema, name: str, about: str, optional: bool) <alloc> {
+  fn field(d: mut JsonSchema, name: str, about: str, optional: bool) <Alloc> {
     if d.count > 0 { emit(mut d, ",") }
     d.count = saturating_add(d.count, 1)
     written = member_name(d, name)
@@ -235,7 +235,7 @@ impl Describer[JsonSchema] {
       d.required = if d.required == "" { written } else { "{d.required},{written}" }
     }
   }
-  fn end_structure(d: mut JsonSchema) <alloc> {
+  fn end_structure(d: mut JsonSchema) <Alloc> {
     emit(mut d, "\}")
     if d.required != "" {
       required = d.required
@@ -245,13 +245,13 @@ impl Describer[JsonSchema] {
     emit(mut d, "\}")
     leave(mut d)
   }
-  fn enumeration(d: mut JsonSchema, name: str, about: str, cases: Nat) <alloc> {
+  fn enumeration(d: mut JsonSchema, name: str, about: str, cases: Nat) <Alloc> {
     value_begins(mut d, false)
     if d.about == "" { d.about = about }
     node(mut d, "\"oneOf\":[")
     enter(mut d, .alts, "]\}")
   }
-  fn case(d: mut JsonSchema, name: str, about: str, holds: bool) <alloc> {
+  fn case(d: mut JsonSchema, name: str, about: str, holds: bool) <Alloc> {
     value_begins(mut d, false)
     d.about = about
     if holds {
@@ -271,12 +271,12 @@ impl Describer[JsonSchema] {
       enter(mut d, .plain, "")
     }
   }
-  fn end_enumeration(d: mut JsonSchema) <alloc> {
+  fn end_enumeration(d: mut JsonSchema) <Alloc> {
     tail = d.tail
     emit(mut d, tail)
     leave(mut d)
   }
-  fn end_case(d: mut JsonSchema) <alloc> {
+  fn end_case(d: mut JsonSchema) <Alloc> {
     match d.scope {
       .keyed {
         case = d.case
@@ -298,7 +298,7 @@ impl Describer[JsonSchema] {
     }
     leave(mut d)
   }
-  fn map(d: mut JsonSchema) <alloc> { leaf(mut d, "\"type\":\"object\"") }
+  fn map(d: mut JsonSchema) <Alloc> { leaf(mut d, "\"type\":\"object\"") }
 }
 
 fn tag_of(json: Json) -> str {

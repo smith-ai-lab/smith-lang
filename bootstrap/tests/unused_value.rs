@@ -87,7 +87,7 @@ fn program(ty: &str, value: &str, place: &str, form: &str) -> String {
         _ => format!("  loop i in 0..1 {{ {statement} }}\n  print(\"done\")\n"),
     };
     with_header(format!(
-        "enum Light {{\n  red\n  green\n}}\n\n{make}\nfn main() <console> {{\n{body}}}\n"
+        "enum Light {{\n  red\n  green\n}}\n\n{make}\nfn main() <Console> {{\n{body}}}\n"
     ))
 }
 
@@ -152,13 +152,13 @@ fn an_underscore_defines_no_name_and_any_number_may_stand_in_a_block() {
         |count| {
             let lines = "  _ = make()\n".repeat(*count);
             let source = with_header(format!(
-                "fn make() -> str {{ \"hey\" }}\n\nfn main() <console> {{\n{lines}  print(\"done\")\n}}\n"
+                "fn make() -> str {{ \"hey\" }}\n\nfn main() <Console> {{\n{lines}  print(\"done\")\n}}\n"
             ));
             assert_eq!(errors(&source), Vec::new(), "{source}");
             assert_eq!(run(&source).stdout, b"done\n".to_vec(), "{source}");
             // The name `_` cannot be read.
             let read = with_header(format!(
-                "fn make() -> str {{ \"hey\" }}\n\nfn main() <console> {{\n{lines}  print(_)\n}}\n"
+                "fn make() -> str {{ \"hey\" }}\n\nfn main() <Console> {{\n{lines}  print(_)\n}}\n"
             ));
             assert!(!errors(&read).is_empty(), "{read}");
         },
@@ -167,7 +167,7 @@ fn an_underscore_defines_no_name_and_any_number_may_stand_in_a_block() {
 
 fn throwing_away_a_value_without_discard_is_refused_as_any_drop_is() {
     let source = with_header(
-        "struct Ticket {\n  id: u64\n}\n\nwithout Discard for Ticket\n\nfn open() -> Ticket { Ticket(id: 1) }\n\nfn main() <console> {\n  _ = open()\n  print(\"done\")\n}\n"
+        "struct Ticket {\n  id: u64\n}\n\nwithout Discard for Ticket\n\nfn open() -> Ticket { Ticket(id: 1) }\n\nfn main() <Console> {\n  _ = open()\n  print(\"done\")\n}\n"
             .to_string(),
     );
     let found = errors(&source);
@@ -270,15 +270,15 @@ fn step(c: u64, k: u64) -> (u64, u64) {{
   (wrapping_add(c, k), k)
 }}
 
-fn pair(c: u64, k: u64) -> (List[u64], u64) <alloc> {{
+fn pair(c: u64, k: u64) -> (List[u64], u64) <Alloc> {{
   ([c, k], k)
 }}
 
-fn nested(c: u64, k: u64) -> (u64, (u64, List[u64])) <alloc> {{
+fn nested(c: u64, k: u64) -> (u64, (u64, List[u64])) <Alloc> {{
   (k, (wrapping_add(c, k), [c]))
 }}
 
-fn pairs(k: u64) -> List[(u64, u64)] <alloc> {{
+fn pairs(k: u64) -> List[(u64, u64)] <Alloc> {{
   [(1, k), (2, 1)]
 }}
 
@@ -286,7 +286,7 @@ fn tag(c: u64) -> Tag {{
   if c % 2 == 0 {{ .pair((c, 1)) }} else {{ .one(c) }}
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
 {body}}}
 "
     ))
@@ -326,11 +326,11 @@ fn an_underscore_in_patterns_still_drops_each_value_and_refuses_no_discard() {
     let header = "struct Ticket {\n  id: u64\n}\n\nwithout Discard for Ticket\n\nfn open() -> Ticket { Ticket(id: 1) }\n\n";
     let cases = [
         // Two `_ = e` statements both report the drop.
-        "fn main() <console> {\n  _ = open()\n  _ = open()\n  print(\"done\")\n}\n",
+        "fn main() <Console> {\n  _ = open()\n  _ = open()\n  print(\"done\")\n}\n",
         // Two tuple patterns with `_` both report the drop.
-        "fn main() <console> {\n  (a, _) = (1, open())\n  (b, _) = (2, open())\n  print(\"done\")\n}\n",
+        "fn main() <Console> {\n  (a, _) = (1, open())\n  (b, _) = (2, open())\n  print(\"done\")\n}\n",
         // Two `_` in a single tuple pattern both report the drop.
-        "fn main() <console> {\n  (_, _) = (open(), open())\n  print(\"done\")\n}\n",
+        "fn main() <Console> {\n  (_, _) = (open(), open())\n  print(\"done\")\n}\n",
     ];
     for body in cases {
         let source = with_header(format!("{header}{body}"));
@@ -347,24 +347,24 @@ fn an_underscore_in_patterns_still_drops_each_value_and_refuses_no_discard() {
     }
     // `_` in a tuple pattern binds no name and cannot be read.
     let read = with_header(
-        "fn main() <console> {\n  (a, _) = (\"a\", \"b\")\n  print(_)\n}\n".to_string(),
+        "fn main() <Console> {\n  (a, _) = (\"a\", \"b\")\n  print(_)\n}\n".to_string(),
     );
     assert!(!errors(&read).is_empty(), "{read}");
 
     // `mut _` in statements and patterns stays consistent between checking,
     // ownership, and lowering.
     let mut_cases = [
-        ("fn main() <console, alloc> {\n  mut _ = 1\n  print(\"{_}\")\n}\n", "1\n"),
+        ("fn main() <Console, Alloc> {\n  mut _ = 1\n  print(\"{_}\")\n}\n", "1\n"),
         (
-            "fn main() <console, alloc> {\n  (mut _, a) = (1, 2)\n  print(\"{_} {a}\")\n}\n",
+            "fn main() <Console, Alloc> {\n  (mut _, a) = (1, 2)\n  print(\"{_} {a}\")\n}\n",
             "1 2\n",
         ),
         (
-            "fn main() <console, alloc> {\n  match (1, 2) {\n    (mut _, a) { print(\"{_} {a}\") }\n  }\n}\n",
+            "fn main() <Console, Alloc> {\n  match (1, 2) {\n    (mut _, a) { print(\"{_} {a}\") }\n  }\n}\n",
             "1 2\n",
         ),
         (
-            "fn main() <console, alloc> {\n  mut _ = 1\n  _ = 2\n  (_, b) = (3, 4)\n  print(\"{_} {b}\")\n}\n",
+            "fn main() <Console, Alloc> {\n  mut _ = 1\n  _ = 2\n  (_, b) = (3, 4)\n  print(\"{_} {b}\")\n}\n",
             "1 4\n",
         ),
     ];

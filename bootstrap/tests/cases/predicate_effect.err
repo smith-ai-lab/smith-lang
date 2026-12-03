@@ -1,8 +1,8 @@
-predicate_effect.smith:6:12: `settled` needs the `diverge` effect, which `first` does not declare
+predicate_effect.smith:6:12: `settled` needs the `Diverge` effect, which `first` does not declare
   6 |   requires settled(n)
     |            ^
-  fix: write `fn first(n: u64) -> u64 <diverge>`
+  fix: write `fn first(n: u64) -> u64 <Diverge>`
 predicate_effect.smith:11:38: cannot prove that `settled(0)`, which `first` requires of its arguments
-  11 | fn main() <console, alloc> { print("{first(0)}") }
+  11 | fn main() <Console, Alloc> { print("{first(0)}") }
      |                                      ^
   fix: check the arguments first with an `if`, or state it in a `requires`

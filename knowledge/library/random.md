@@ -29,17 +29,17 @@ fn bits(key: take Key) -> u64
 
 ## Where a key comes from
 
-A `Key` made from a seed gives the same bits each run, so a program that starts from one repeats, which a test and a model's training need. A `Key` made from [`entropy`](entropy.md) does not repeat, so a function that makes one lists `entropy`.
+A `Key` made from a seed gives the same bits each run, so a program that starts from one repeats, which a test and a model's training need. A `Key` made from [`Entropy`](entropy.md) does not repeat, so a function that makes one lists `Entropy`.
 
 ```
 fn seeded(seed: u64) -> Key
-fn fresh() -> Key <entropy, alloc>
+fn fresh() -> Key <Entropy, Alloc>
 fn split(key: take Key) -> (Key, Key)
 ```
 
-`seeded` makes a `Key` from a number, `fresh` asks `entropy` for the 16 bytes of one, and `split` gives two keys from one, which a program uses to draw from two places that must not give the same bits. A `Key` is used once, so each of these functions that takes one has none left for the caller.
+`seeded` makes a `Key` from a number, `fresh` asks `Entropy` for the 16 bytes of one, and `split` gives two keys from one, which a program uses to draw from two places that must not give the same bits. A `Key` is used once, so each of these functions that takes one has none left for the caller.
 
-A secret, such as a token or the challenge of a passkey, is taken from `entropy` itself and never from a `Key`. A `Key` is a way to repeat or split randomness, and a secret is what no one can repeat.
+A secret, such as a token or the challenge of a passkey, is taken from `Entropy` itself and never from a `Key`. A `Key` is a way to repeat or split randomness, and a secret is what no one can repeat.
 
 ## The generator
 
@@ -54,7 +54,7 @@ What a key gives is fixed by the counter that is put in, so the numbers a progra
 | `seeded(seed)` | The key `threefry((3, 0), (seed, 0))` |
 | `bits(take key)` | The first number of `threefry((0, 0), (k0, k1))`, as a `u64` |
 | `split(take key)` | The keys `threefry((1, 0), (k0, k1))` and `threefry((2, 0), (k0, k1))`, in that order |
-| `fresh()` | The key whose `k0` is the first 8 bytes `entropy` filled and `k1` the next 8, each read with its first byte the least |
+| `fresh()` | The key whose `k0` is the first 8 bytes `Entropy` filled and `k1` the next 8, each read with its first byte the least |
 
 A counter that begins with 0, 1, 2, or 3 never meets another use of the generator, so `bits`, `split`, and `seeded` of one key do not give the same numbers. The numbers of `threefry((0, 0), (0, 0))` are `c2b6e3a8c2c69865` and `6f81ed42f350084d`, as Random123 publishes.
 

@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 enum Number {
   small: Byte
@@ -7,7 +7,7 @@ enum Number {
 
 without Convert for Number
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   n: Byte = 4
   p: Number = Convert.convert(n)
   print("{p}")

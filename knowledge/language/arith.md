@@ -21,9 +21,9 @@ built:
 `arith` is the procedure that proves, when the program is built, that a value fits the range it enters, as [Integer arithmetic](arithmetic.md) says, and that an index is in range. It decides whole-number facts with no quantifier, and nothing more, which is why it always answers yes or no, in a time that can be predicted. It gives a proof that the [kernel](trust.md) checks, and it never searches. It is the default of a [proof parameter](statements.md#a-proof-parameter-may-have-a-default) and of a [proof field](proof-fields.md#making-one), and `requires e` is a parameter of `e` with that default.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   a: Byte = 20
   b: Byte = 5
   print("{a * b}")

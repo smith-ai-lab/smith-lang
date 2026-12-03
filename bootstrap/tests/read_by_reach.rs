@@ -206,10 +206,10 @@ impl Area[Shape{n}] {{
     text
 }
 
-const PROGRAM: &str = "use std.console (console, print)
+const PROGRAM: &str = "use std.console (Console, print)
 use std.m (total)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(\"{total(3)}\")
 }
 ";

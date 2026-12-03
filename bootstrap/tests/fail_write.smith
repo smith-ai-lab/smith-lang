@@ -1,18 +1,18 @@
-use std.console (console, print)
+use std.console (Console, print)
 use std.instant (ms)
 use std.task (spawn, tasks)
-use std.time (sleep, time)
+use std.time (sleep, Time)
 
 // Writes until the system refuses, which it does once the reader of standard
 // output has gone, and ends the task and no more.
-fn chatter() <console> {
+fn chatter() <Console> {
   loop i in 0..1000 {
     print("a line the reader has gone from")
   }
 }
 
 // The reader has gone by the time the child writes.
-fn main() <console, alloc, time> {
+fn main() <Console, Alloc, Time> {
   sleep(ms(300))
   with tasks()
   _ = spawn { chatter() }

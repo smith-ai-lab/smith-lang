@@ -18,9 +18,9 @@ fn next(p: Port) -> Port { p }
 A value of `Port` is accepted wherever a `0..65536` is needed, and the other way round, and every check gives the same answer for the one as for the other.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   a: Port = 80
   b: 0..65536 = next(a)
   print("{b}")

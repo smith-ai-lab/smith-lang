@@ -25,9 +25,9 @@ built:
 A plain `+`, `-`, or `*` gives the exact range of its result, so it cannot fail and asks for nothing.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   a: 0..256 = 20
   b: 0..256 = 5
   print("{a + b} {a - b} {a * b}")
@@ -86,7 +86,7 @@ The binding states `0..101`, and the argument of `takes` is a `0..101`, so each 
 A condition that bounds the value is a proof, inside the block it guards.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 fn next(i: 0..256) -> 0..256 {
   if i < 255 { i + 1 } else { 255 }
@@ -96,7 +96,7 @@ fn gap(a: 0..256, b: 0..256) -> 0..256 {
   if a >= b { a - b } else { 0 }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{next(7)} {next(255)} {gap(5, 3)} {gap(3, 5)}")
 }
 ```
@@ -136,13 +136,13 @@ fn next_checked(i: Byte) -> Option[Byte] { narrow(i + 1) }
 `clamp(x)` gives the value of the range expected that is nearest `x`: `x` when it is in the range, the least value when `x` is below it, and the greatest when it is above.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 fn next_saturating(i: Byte) -> Byte { clamp(i + 1) }
 
 fn floor(x: Int) -> Byte { clamp(x) }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{next_saturating(255)} {next_saturating(7)} {floor(-3)} {floor(300)}")
 }
 ```
@@ -176,12 +176,12 @@ fn seats(x: f64) -> Option[0..500] { narrow(x) }
 `clamp(x)` of a float gives the value of the range expected that is nearest `x`. A float with a fraction goes to the nearest whole number, and one that is exactly half way between two goes to the even one. A float below the range gives the least value, and one above it the greatest, as an infinity does. A float that is not a number gives the greatest value, as it comes after every other float where floats are ordered, as [Comparisons](comparisons.md) says.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 use std.int (clamp)
 
 fn level(x: f64) -> Byte { clamp(x) }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{level(2.4)} {level(2.5)} {level(3.5)} {level(-7.0)} {level(1e30)}")
 }
 ```
@@ -265,12 +265,12 @@ fn share_of(total: Nat, n: 0..101) -> Nat {
 Nothing wraps unless a function that wraps is called. `wrapping_add`, `wrapping_sub`, and `wrapping_mul` keep the low bits of the result, and they are functions of the ranges that fill a size exactly, `0..256`, `0..65536`, and the others that [Bit operations](bits.md#a-number-that-may-be-negative-and-bit_not) lists.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 use std.int (wrapping_add, wrapping_mul, wrapping_sub)
 
 fn next_wrapping(i: Byte) -> Byte { wrapping_add(i, 1) }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   x: Byte = 0
   y: -128..128 = 100
   print("{next_wrapping(255)} {next_wrapping(7)}")
@@ -301,10 +301,10 @@ This is refused, as `a` and `b` are of two ranges. The fix is to bind the narrow
 `saturating_add`, `saturating_sub`, and `saturating_mul` of [`std.int`](../library/int.md) give the value of the type nearest the exact result: the result when it fits, the greatest value when it is above, and the least when it is below. They are functions of the same ranges as the functions that wrap, and a file imports them as it imports any other.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 use std.int (saturating_add, saturating_sub)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   a: u8 = 250
   b: u8 = 3
   print("{saturating_add(a, 10)} {saturating_sub(b, 5)}")

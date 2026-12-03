@@ -132,10 +132,10 @@ fn sized_integers_compile_to_the_same_bytes_as_their_ranges() {
 
 fn wide_128_bit_extremes_and_arithmetic_behave_without_panics_or_truncation() {
     // Untyped bindings with i128::MIN and u128::MAX must not panic or mis-infer.
-    let untyped = "use std.console (console, print)\n\n\
-        fn show_i(a: i128) <console, alloc> { print(\"{a}\") }\n\
-        fn show_u(a: u128) <console, alloc> { print(\"{a}\") }\n\
-        fn main() <console, alloc> {\n  \
+    let untyped = "use std.console (Console, print)\n\n\
+        fn show_i(a: i128) <Console, Alloc> { print(\"{a}\") }\n\
+        fn show_u(a: u128) <Console, Alloc> { print(\"{a}\") }\n\
+        fn main() <Console, Alloc> {\n  \
           x = -170141183460469231731687303715884105728\n  \
           y = 340282366920938463463374607431768211455\n  \
           show_i(x)\n  \
@@ -164,10 +164,10 @@ fn wide_128_bit_extremes_and_arithmetic_behave_without_panics_or_truncation() {
     );
 
     // Reachable proven i128 arithmetic and exact u64+u64 -> u128 compile and run cleanly.
-    let ok_arith = "use std.console (console, print)\n\n\
+    let ok_arith = "use std.console (Console, print)\n\n\
         fn add_i(a: i128, b: i128) -> i128\n  requires a >= -100 and a <= 100 and b >= -100 and b <= 100\n{\n  a + b\n}\n\
         fn add_u(a: u64, b: u64) -> u128 {\n  a + b\n}\n\
-        fn main() <console, alloc> {\n  print(\"{add_i(-30, 50)} {add_u(18446744073709551615, 1)}\")\n}\n";
+        fn main() <Console, Alloc> {\n  print(\"{add_i(-30, 50)} {add_u(18446744073709551615, 1)}\")\n}\n";
     let program = smith::lower(ok_arith.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
     let out = String::from_utf8(smith::scalar::run(&program).stdout).unwrap();
     assert_eq!(out, "20 18446744073709551616\n");

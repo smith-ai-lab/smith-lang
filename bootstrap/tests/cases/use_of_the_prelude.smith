@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 use std.prelude (Option)
 
-fn main() <console> { print("hello") }
+fn main() <Console> { print("hello") }

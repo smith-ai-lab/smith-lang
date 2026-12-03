@@ -29,7 +29,7 @@ pub const ONCE: &[Test] = &[
 ];
 
 /// The effects a function may list.
-const EFFECTS: [&str; 2] = ["console", "alloc"];
+const EFFECTS: [&str; 2] = ["Console", "Alloc"];
 
 #[derive(Debug)]
 struct Case {
@@ -61,7 +61,7 @@ fn case(g: &mut Gen) -> Case {
         body += "  xs: List[Int] = [1, 2]\n";
     }
     let source = with_imports(&format!(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 
 fn work(){} {{
 {body}}}
@@ -125,16 +125,16 @@ fn an_effect_a_function_lists_and_nothing_in_it_needs_is_a_warning_at_the_effect
 
 fn a_function_used_as_a_value_is_not_warned_for_the_effects_it_lists() {
     let source = with_imports(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 
-fn quiet() <console> {
+fn quiet() <Console> {
 }
 
-fn takes(body: fn() <console>) {
+fn takes(body: fn() <Console>) {
   body()
 }
 
-fn main() <console> {
+fn main() <Console> {
   takes(quiet)
   print(\"done\")
 }
@@ -149,15 +149,15 @@ fn main() <console> {
 
 fn an_effect_needed_only_inside_a_lambda_of_the_function_is_needed() {
     let source = with_imports(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 
 fn run[T](body: fn() -> T) -> T { body() }
 
-fn work() <console> {
+fn work() <Console> {
   run { print(\"hi\") }
 }
 
-fn main() <console> {
+fn main() <Console> {
   work()
 }
 ",
@@ -168,22 +168,22 @@ fn main() <console> {
 
 fn a_function_of_an_impl_is_not_warned_for_the_effects_it_lists() {
     let source = with_imports(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 
 struct Quiet {
   n: Int
 }
 
 trait Greet[T] {
-  fn greet(x: T) <console>
+  fn greet(x: T) <Console>
 }
 
 impl Greet[Quiet] {
-  fn greet(x: Quiet) <console> {
+  fn greet(x: Quiet) <Console> {
   }
 }
 
-fn main() <console> {
+fn main() <Console> {
   greet(Quiet(n: 1))
   print(\"done\")
 }

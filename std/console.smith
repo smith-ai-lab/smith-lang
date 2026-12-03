@@ -3,7 +3,7 @@ pub enum Stream {
   stderr
 }
 
-pub effect console {
+pub effect Console {
   pub fn print(text: str; end: str = "\n", to: Stream = .stdout)
-  pub fn input(prompt: str = "") -> Option[str] <alloc>
+  pub fn input(prompt: str = "") -> Option[str] <Alloc>
 }

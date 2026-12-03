@@ -96,7 +96,7 @@ fn giving(g: &Given) -> (String, String, usize) {
     };
     let mark = if g.marked { "take " } else { "" };
     let mut source = format!(
-        "{HEAD}struct Holder {{\n  item: {ty}\n  n: u64\n}}\n\nfn sink(x: take {ty}) -> u64 {{ 1 }}\n\nfn main() <alloc> {{\n  {made}\n  r = sink({mark}"
+        "{HEAD}struct Holder {{\n  item: {ty}\n  n: u64\n}}\n\nfn sink(x: take {ty}) -> u64 {{ 1 }}\n\nfn main() <Alloc> {{\n  {made}\n  r = sink({mark}"
     );
     let at = source.len();
     source += &format!("{arg})\n  _ = r\n}}\n");
@@ -161,7 +161,7 @@ fn a_payload_made_in_the_call_is_posted_with_no_take() {
     // `post` takes its payload, as the `post` of `std.fetch` does.
     let program = |body: &str| {
         format!(
-            "use std.message (Payload, json)\n\nfn post(url: str, payload: take Payload) -> Nat {{ url.size }}\n\nfn send(url: str, item: u64) -> Nat <alloc> {{\n  {body}\n}}\n\nfn main() <alloc> {{\n  n = send(\"a\", 1)\n  _ = n\n}}\n"
+            "use std.message (Payload, json)\n\nfn post(url: str, payload: take Payload) -> Nat {{ url.size }}\n\nfn send(url: str, item: u64) -> Nat <Alloc> {{\n  {body}\n}}\n\nfn main() <Alloc> {{\n  n = send(\"a\", 1)\n  _ = n\n}}\n"
         )
     };
     let made = program("post(url, json(item))");

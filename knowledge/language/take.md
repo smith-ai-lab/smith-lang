@@ -94,7 +94,7 @@ fn both(f: fn(str)) {
   f("b")
 }
 
-fn gather() -> str <alloc> {
+fn gather() -> str <Alloc> {
   mut last = ""
   mut page = text()
   both() fn(part) {

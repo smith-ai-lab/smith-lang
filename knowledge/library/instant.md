@@ -39,9 +39,9 @@ The field of each is private, as [Public and private](../language/pub.md) says: 
 
 ```
 use std.instant (Duration, between, ms)
-use std.time (now, sleep, time)
+use std.time (Time, now, sleep)
 
-fn how_long() -> Duration <time, alloc> {
+fn how_long() -> Duration <Time, Alloc> {
   start = now()
   sleep(ms(250))
   later = now()
@@ -65,4 +65,4 @@ An `Instant` and a `Duration` are what these take and give:
 - `not_before` and `not_after` of an x509 `Certificate` are `Instant`s, so `now() < c.not_after` is a comparison of two `Instant`s and is right.
 - `wait_for_time`, `wait_to_read_by`, `wait_to_write_by`, and `test_ready_by` of [`std.task`](task.md) take a `Duration`, and `time_left(deadline, now)` takes two `Instant`s and gives a `Duration`.
 
-A handler of `time` answers `now` with an `Instant` and takes a `Duration` in `sleep`, so a test builds a reading with `instant(n)` and reads a span with `milliseconds(d)`.
+A handler of `Time` answers `now` with an `Instant` and takes a `Duration` in `sleep`, so a test builds a reading with `instant(n)` and reads a span with `milliseconds(d)`.

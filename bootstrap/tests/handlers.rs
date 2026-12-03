@@ -114,7 +114,7 @@ impl Program {
     /// The source: the effect, the handler, and a `main` that prints what each
     /// call gives, under the handler.
     fn source(&self) -> String {
-        let mut text = String::from("use std.console (console, print)\n\n");
+        let mut text = String::from("use std.console (Console, print)\n\n");
         text += "effect fx {\n";
         for (k, op) in self.operations.iter().enumerate() {
             // The parameters with a default come last, and are given by name,
@@ -148,7 +148,7 @@ impl Program {
             };
             text += &format!("    op{k}: {head}{{ {gives} }},\n");
         }
-        text += "    body: body,\n  )\n}\n\nfn main() <console, alloc> {\n  with handler()\n";
+        text += "    body: body,\n  )\n}\n\nfn main() <Console, Alloc> {\n  with handler()\n";
         for call in &self.calls {
             let args: Vec<String> = (self.operations[call.op].params.iter().enumerate())
                 .zip(&call.args)
@@ -181,8 +181,8 @@ impl Program {
     /// The same program with nothing to handle: each call is replaced by what
     /// it gives.
     fn direct(&self) -> String {
-        let mut text = String::from("use std.console (console, print)\n\n");
-        text += "fn main() <console, alloc> {\n";
+        let mut text = String::from("use std.console (Console, print)\n\n");
+        text += "fn main() <Console, Alloc> {\n";
         for line in String::from_utf8(self.prints()).unwrap().lines() {
             text += &format!("  print(\"{{{line}}}\")\n");
         }
@@ -215,7 +215,7 @@ fn a_body_given_to_a_handler_carries_its_effect_and_every_other_effect_is_requir
         let listed = if *lists {
             source.clone()
         } else {
-            source.replace("fn main() <console, alloc> {", "fn main() <alloc> {")
+            source.replace("fn main() <Console, Alloc> {", "fn main() <Alloc> {")
         };
         let found = check(listed.as_bytes()).err().unwrap_or_default();
         if *lists {
@@ -230,7 +230,7 @@ fn a_body_given_to_a_handler_carries_its_effect_and_every_other_effect_is_requir
             col: 3,
         };
         assert_eq!(found.iter().map(|e| e.pos).collect::<Vec<_>>(), vec![at], "for\n{listed}");
-        assert!(found[0].message.contains("`print`") && found[0].message.contains("`console`"));
+        assert!(found[0].message.contains("`print`") && found[0].message.contains("`Console`"));
         assert!(found[0].message.contains("`main`"), "{found:?}");
     });
 }

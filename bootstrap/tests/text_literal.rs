@@ -80,7 +80,7 @@ fn refused(source: &str) -> Vec<String> {
 }
 
 fn the_byte_at_the_last_place_of_a_text_written_out_is_read_with_no_check() {
-    let source = "use std.console (console, print)\n\nfn main() <console, alloc> {\n  s = \"hello\"\n  print(\"{s.bytes[4]}\")\n}\n";
+    let source = "use std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  s = \"hello\"\n  print(\"{s.bytes[4]}\")\n}\n";
     prints(source, b"111\n".to_vec());
 }
 
@@ -90,7 +90,7 @@ fn the_byte_at_the_last_place_of_a_text_written_out_is_read_with_no_check() {
 fn sized(l: &Literal, size: usize) -> String {
     let n = l.bytes.len();
     format!(
-        "use std.console (console, print)\n\nfn size(s: str) -> Nat\n  requires s.size == {size}\n  requires s.bytes.size == {size}\n{{\n  s.size\n}}\n\nfn main() <console, alloc> {{\n  s = \"{w}\"\n  t = s\n  a = size(\"{w}\")\n  b = size(s)\n  c = size(t)\n  last = t.bytes[{n} - 1]\n  m: Nat = \"{w}\".size\n  print(\"{{a}} {{b}} {{c}} {{m}} {{last}}\")\n}}\n",
+        "use std.console (Console, print)\n\nfn size(s: str) -> Nat\n  requires s.size == {size}\n  requires s.bytes.size == {size}\n{{\n  s.size\n}}\n\nfn main() <Console, Alloc> {{\n  s = \"{w}\"\n  t = s\n  a = size(\"{w}\")\n  b = size(s)\n  c = size(t)\n  last = t.bytes[{n} - 1]\n  m: Nat = \"{w}\".size\n  print(\"{{a}} {{b}} {{c}} {{m}} {{last}}\")\n}}\n",
         w = l.written,
     )
 }
@@ -124,7 +124,7 @@ fn cut_at(l: &Literal, places: &[usize]) -> String {
         })
         .collect();
     format!(
-        "use std.console (console, print)\n\nfn cut(s: str, i: Nat) -> str\n  requires i <= s.size\n  requires boundary(s, i)\n{{\n  s[..i]\n}}\n\nfn main() <console, alloc> {{\n  s = \"{}\"\n{cuts}}}\n",
+        "use std.console (Console, print)\n\nfn cut(s: str, i: Nat) -> str\n  requires i <= s.size\n  requires boundary(s, i)\n{{\n  s[..i]\n}}\n\nfn main() <Console, Alloc> {{\n  s = \"{}\"\n{cuts}}}\n",
         l.written
     )
 }

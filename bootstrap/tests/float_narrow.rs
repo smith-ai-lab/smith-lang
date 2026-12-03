@@ -198,7 +198,7 @@ fn case(bits: FloatBits, g: &mut Gen) -> Case {
     }
     let source = format!(
         "use std.float (round)\nuse std.int (clamp, narrow)\n\n{functions}\
-         fn main() <console, alloc, diverge> {{\n{body}}}\n"
+         fn main() <Console, Alloc, Diverge> {{\n{body}}}\n"
     );
     Case {
         source: with_header(source),
@@ -250,7 +250,7 @@ fn clamp_of_a_float_rounds_a_half_to_the_even_one_and_narrow_takes_only_a_whole_
          fn level(x: f64) -> Byte { clamp(x) }\n\n\
          fn seats(x: f64) -> Option[0..500] { narrow(x) }\n\n\
          fn shown(x: f64) -> 0..501 {\n  match seats(x) {\n    .some(n) { n }\n    .none { 500 }\n  }\n}\n\n\
-         fn main() <console, alloc> {\n  \
+         fn main() <Console, Alloc> {\n  \
            print(\"{level(2.4)} {level(2.5)} {level(3.5)} {level(-7.0)} {level(1e30)}\")\n  \
            print(\"{clamp_byte(floor(2.9))}\")\n  \
            print(\"{shown(12.0)} {shown(12.5)} {shown(500.0)} {shown(-1.0)}\")\n\

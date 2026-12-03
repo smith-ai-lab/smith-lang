@@ -138,13 +138,13 @@ fn program(case: &Case, through_name: bool) -> (String, u64) {
         call_literal
     };
     let source = format!(
-        "use std.console (console, print)\n\n\
+        "use std.console (Console, print)\n\n\
 {decls}\
 trait Pick[T] {{\n  fn pick(x: T) -> Nat\n}}\n\n\
 impl Pick[Byte] {{\n  fn pick(x: Byte) -> Nat {{ 1 }}\n}}\n\n\
 impl Pick[str] {{\n  fn pick(x: str) -> Nat {{ 2 }}\n}}\n\n\
 {impl_def}\n\
-fn main() <console, alloc> {{\n\
+fn main() <Console, Alloc> {{\n\
 {setup}\
 {body}\
 }}\n"

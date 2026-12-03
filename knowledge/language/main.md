@@ -14,9 +14,9 @@ status: built
 `main` may take the words after the program's name, as a list.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main(args: List[str]) <console, alloc> {
+fn main(args: List[str]) <Console, Alloc> {
   print("started with {args.size} arguments")
 }
 ```
@@ -31,7 +31,7 @@ What `main` returns decides the status the program ends with. `main` may return 
 
 ```
 trait Exit[T] {
-  fn exit(value: T) -> Byte <console, alloc>
+  fn exit(value: T) -> Byte <Console, Alloc>
 }
 ```
 
@@ -39,9 +39,9 @@ trait Exit[T] {
 - A `Result[T, E]` gives what its `T` gives when it is `.ok`. When it is `.err(e)`, it writes `e` to standard error, as [`Fmt`](interpolation.md#fmt) turns it into text, and gives 1.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() -> Result[(), str] <console, alloc> {
+fn main() -> Result[(), str] <Console, Alloc> {
   print("started")
   .err("could not finish")
 }
@@ -52,7 +52,7 @@ This prints `started` to standard output and `could not finish` to standard erro
 - A program that needs other statuses implements `Exit` for a type of its own.
 
 ```
-use std.console (console)
+use std.console (Console)
 
 enum Outcome {
   done
@@ -60,7 +60,7 @@ enum Outcome {
 }
 
 impl Exit[Outcome] {
-  fn exit(value: Outcome) -> Byte <console, alloc> {
+  fn exit(value: Outcome) -> Byte <Console, Alloc> {
     match value {
       .done { 0 }
       .usage { 2 }
@@ -68,7 +68,7 @@ impl Exit[Outcome] {
   }
 }
 
-fn main() -> Outcome <console, alloc> { .usage }
+fn main() -> Outcome <Console, Alloc> { .usage }
 ```
 
 This program ends with status 2.

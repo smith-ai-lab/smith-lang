@@ -87,7 +87,7 @@ fn prints(source: &str) -> String {
 /// The program of the issue, with the way it lists `std.deserialize`.
 fn program(list: &str, error: &str) -> String {
     format!(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 use std.deserialize {list}
 use std.json (from_json, to_json)
 
@@ -95,7 +95,7 @@ struct P {{
   x: Int
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   r: Result[P, {error}] = from_json(\"\\{{\\\"x\\\":1\\}}\")
   match r {{
     .ok(t) {{ print(to_json(t)) }}
@@ -139,11 +139,11 @@ fn round_trip(g: &mut Gen) -> (String, usize) {
     let defs_source = defs.source();
     let bits = bits_line(&format!("{defs_source} {name} {value}"));
     let mut source = format!(
-        "{bits}use std.console (console, print)
+        "{bits}use std.console (Console, print)
 use std.deserialize {list}
 use std.json (Json, from_json, from_json_as, to_json, to_json_as)
 
-{}fn main() <console, alloc> {{
+{}fn main() <Console, Alloc> {{
   v: {name} = {value}
   t = to_json(v)
   r: Result[{name}, {error}] = from_json(t)
@@ -238,7 +238,7 @@ fn a_program_that_defines_the_names_of_the_library_beside_the_library_listed_as_
         let lists = !deserialize.is_empty();
         let error = if lists { "LibError" } else { "ReadError" };
         let source = format!(
-            "use std.console (console, print)
+            "use std.console (Console, print)
 {deserialize}use std.json (from_json, to_json)
 {serialize}use std.utf8 (utf8)
 
@@ -247,7 +247,7 @@ struct P {{
 }}
 
 {defined}
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   r: Result[P, {error}] = from_json(\"\\{{\\\"x\\\":1\\}}\")
   match r {{
     .ok(t) {{ print(to_json(t)) }}

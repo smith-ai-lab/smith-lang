@@ -47,7 +47,7 @@ fn decided(source: &str) -> Vec<(String, Option<String>)> {
 /// fact the body does not need.
 fn printing(declarations: &str, comparison: &str) -> String {
     with_header(format!(
-        "fn main() <console, alloc> {{\n{declarations}  print(\"{{{comparison}}}\")\n}}\n"
+        "fn main() <Console, Alloc> {{\n{declarations}  print(\"{{{comparison}}}\")\n}}\n"
     ))
 }
 
@@ -177,8 +177,8 @@ fn a_comparison_of_two_ranges_is_refused_exactly_when_every_pair_of_numbers_answ
 fn a_comparison_is_refused_in_a_requires_an_ensures_and_a_proof_as_it_is_in_a_body() {
     // `main` reaches the function, as a function that nothing reaches is not
     // checked, though a proof is.
-    let main = "fn main() <console, alloc> { print(\"{f(1)}\") }\n";
-    let proof = "fn main() <console, alloc> { print(\"{1}\") }\n";
+    let main = "fn main() <Console, Alloc> { print(\"{f(1)}\") }\n";
+    let proof = "fn main() <Console, Alloc> { print(\"{1}\") }\n";
     for source in [
         format!("fn f(x: 0..256) -> 0..256\n  requires x < 300\n{{\n  x\n}}\n\n{main}"),
         format!("fn f(x: 0..256) -> r: 0..256\n  ensures r >= 0\n{{\n  x\n}}\n\n{main}"),
@@ -195,7 +195,7 @@ fn a_comparison_is_refused_in_a_requires_an_ensures_and_a_proof_as_it_is_in_a_bo
 /// refused: where `x` is below 10 by a `requires`, `x < 20` is true, and the
 /// two types say nothing of it.
 fn a_comparison_that_only_a_fact_decides_is_not_refused() {
-    let main = "fn main() <console, alloc> { print(\"{f(1)}\") }\n";
+    let main = "fn main() <Console, Alloc> { print(\"{f(1)}\") }\n";
     for source in [
         format!("fn f(x: 0..256) -> bool\n  requires x < 10\n{{\n  x < 20\n}}\n\n{main}"),
         format!("fn f(x: 0..256) -> 0..256\n  requires x < 10 and x < 20\n{{\n  x\n}}\n\n{main}"),

@@ -51,8 +51,8 @@ fn place(source: &str, from: &str, needle: &str) -> Pos {
 /// A program whose `main` holds `line`, with the time of the library in reach.
 fn program(line: &str) -> String {
     format!(
-        "use std.instant (after, between, ms, until)\nuse std.time (now, sleep, time)\n\n\
-         fn main() <time, alloc> {{\n  a = now()\n  d = ms(5)\n  {line}\n}}\n"
+        "use std.instant (after, between, ms, until)\nuse std.time (Time, now, sleep)\n\n\
+         fn main() <Time, Alloc> {{\n  a = now()\n  d = ms(5)\n  {line}\n}}\n"
     )
 }
 
@@ -107,8 +107,8 @@ fn a_point_and_a_span_give_a_point_or_none_and_two_points_give_a_span_or_none() 
         let left = if y > x { y - x } else { 0 };
         let between = if late > early { format!(".some(ms({}))", late - early) } else { ".some(ms(0))".to_string() };
         let source = format!(
-            "use std.console (console, print)\nuse std.instant (after, between, instant, ms, until)\n\n\
-             fn main() <console, alloc> {{\n  a = instant({early})\n  b = instant({late})\n  \
+            "use std.console (Console, print)\nuse std.instant (after, between, instant, ms, until)\n\n\
+             fn main() <Console, Alloc> {{\n  a = instant({early})\n  b = instant({late})\n  \
              print(\"{{between(a, b) == {between}}} {{between(b, a) == .none}} {{after(a, ms({late})) == .some(instant({sum}))}} {{until(instant({y}), instant({x})) == ms({left})}}\")\n}}\n",
             sum = early + late,
         );
@@ -120,8 +120,8 @@ fn a_point_and_a_span_give_a_point_or_none_and_two_points_give_a_span_or_none() 
 }
 
 fn a_point_is_compared_with_a_point_and_a_span_with_a_span_and_a_second_is_a_thousand_milliseconds() {
-    let source = "use std.console (console, print)\nuse std.instant (instant, ms, seconds)\n\n\
-                  fn main() <console, alloc> {\n  \
+    let source = "use std.console (Console, print)\nuse std.instant (instant, ms, seconds)\n\n\
+                  fn main() <Console, Alloc> {\n  \
                   print(\"{instant(1) < instant(2)} {instant(2) <= instant(2)} {ms(1000) == seconds(1)} {ms(999) < seconds(1)}\")\n}\n";
     let said = String::from_utf8(outcome(source).stdout).unwrap();
     assert_eq!(said, "true true true true\n");

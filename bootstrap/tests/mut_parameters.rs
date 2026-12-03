@@ -69,7 +69,7 @@ fn output_of(source: &str) -> String {
     String::from_utf8(scalar::run(&program).stdout).expect("text")
 }
 
-const CURSOR: &str = "use std.console (console, print)
+const CURSOR: &str = "use std.console (Console, print)
 
 struct Cursor {
   at: u8
@@ -89,7 +89,7 @@ fn step(c: mut Cursor) {{
   if c.at < 9 {{ c.at = c.at + 1 }}
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   mut c = Cursor(at: 0, line: 1)
   step(mut c)
   step(mut c)
@@ -201,7 +201,7 @@ fn change_program(c: &Change, mutable: bool) -> String {
         format!("  {place} = change({place})\n")
     };
     format!(
-        "{CURSOR}\n{function}\n\nfn main() <console, alloc> {{\n  {made}\n{}  print(\"{{{place}.at}} {{{place}.line}}\")\n}}\n",
+        "{CURSOR}\n{function}\n\nfn main() <Console, Alloc> {{\n  {made}\n{}  print(\"{{{place}.at}} {{{place}.line}}\")\n}}\n",
         call.repeat(c.calls)
     )
 }
@@ -286,7 +286,7 @@ fn look(c: Cursor) -> u8 {{ c.at }}
 
 {function}
 
-fn main() <alloc> {{
+fn main() <Alloc> {{
   mut c = Cursor(at: 0, line: 0)
   {call}
 }}
@@ -423,7 +423,7 @@ fn a_call_marks_mut_exactly_the_arguments_whose_parameters_are_mut() {
 fn what_is_passed_mut_is_a_var_or_a_field_or_an_item_of_one() {
     let program = |made: &str, passed: &str| {
         format!(
-            "{CURSOR}\nfn step(c: mut Cursor) {{\n  if c.at < 9 {{ c.at = c.at + 1 }}\n}}\n\nfn start() -> Cursor {{ Cursor(at: 0, line: 0) }}\n\nfn main() <alloc> {{\n  {made}\n  step(mut {passed})\n}}\n"
+            "{CURSOR}\nfn step(c: mut Cursor) {{\n  if c.at < 9 {{ c.at = c.at + 1 }}\n}}\n\nfn start() -> Cursor {{ Cursor(at: 0, line: 0) }}\n\nfn main() <Alloc> {{\n  {made}\n  step(mut {passed})\n}}\n"
         )
     };
     let start = "Cursor(at: 0, line: 0)";
@@ -483,7 +483,7 @@ fn one_place_is_passed_mut_once_and_places_that_do_not_overlap_are_passed_togeth
 fn both[T, U](p: mut T, q: mut U) {{
 }}
 
-fn main() <alloc> {{
+fn main() <Alloc> {{
   mut a = Doc(cursor: {start}, other: Cursor(at: 3, line: 4))
   mut b = Doc(cursor: {start}, other: {start})
   mut xs = [{start}, Cursor(at: 5, line: 6)]
@@ -512,7 +512,7 @@ fn swap(p: mut Cursor, q: mut Cursor) {{
   q.at = t
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   mut d = Doc(cursor: Cursor(at: 1, line: 0), other: Cursor(at: 2, line: 0))
   swap(mut d.cursor, mut d.other)
   mut xs = [Cursor(at: 3, line: 0), Cursor(at: 4, line: 0)]
@@ -560,7 +560,7 @@ fn keep(l: mut Log) {{
   {line}
 }}
 
-fn main() <alloc> {{
+fn main() <Alloc> {{
   mut l = Log(items: [], count: 0)
   keep(mut l)
 }}
@@ -582,7 +582,7 @@ fn keep(l: mut Log) {{
   if n < 9 {{ l.count = n + 1 }}
 }}
 
-fn main() <alloc> {{
+fn main() <Alloc> {{
   mut l = Log(items: [], count: 0)
   keep(mut l)
 }}
@@ -603,7 +603,7 @@ fn keep(l: mut Log) {{
   l = rebuild(take l)
 }}
 
-fn main() <alloc> {{
+fn main() <Alloc> {{
   mut l = Log(items: [], count: 0)
   keep(mut l)
 }}
@@ -626,7 +626,7 @@ fn keep(l: mut Log, stop: bool) {{
   }}
 }}
 
-fn main() <alloc> {{
+fn main() <Alloc> {{
   mut l = Log(items: [], count: 0)
   keep(mut l, true)
 }}
@@ -645,7 +645,7 @@ fn keep(l: mut Log, stop: bool) {{
   }}
 }}
 
-fn main() <alloc> {{
+fn main() <Alloc> {{
   mut l = Log(items: [], count: 0)
   keep(mut l, true)
 }}
@@ -664,7 +664,7 @@ fn keep(l: mut Log) -> Result[(), u8] {{
   .ok(())
 }}
 
-fn main() <alloc> {{
+fn main() <Alloc> {{
   mut l = Log(items: [], count: 0)
   _ = keep(mut l)
 }}
@@ -682,7 +682,7 @@ fn keep(l: mut Log) {{
   l = both(take l, take l)
 }}
 
-fn main() <alloc> {{
+fn main() <Alloc> {{
   mut l = Log(items: [], count: 0)
   keep(mut l)
 }}
@@ -700,7 +700,7 @@ fn keep(l: mut Log) {{
   l = after(take l, l.count)
 }}
 
-fn main() <alloc> {{
+fn main() <Alloc> {{
   mut l = Log(items: [], count: 0)
   keep(mut l)
 }}

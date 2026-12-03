@@ -84,7 +84,7 @@ fn messages(source: &str) -> Vec<String> {
     }
 }
 
-const MAIN: &str = "fn main() <console, alloc> { print(\"{1}\") }\n";
+const MAIN: &str = "fn main() <Console, Alloc> { print(\"{1}\") }\n";
 
 /// For each way a statement is written, what is refused is what `same` cannot
 /// prove of it, and nothing about how it is written: the statement is a `bool`.
@@ -132,7 +132,7 @@ fn a_proof_function_is_checked_though_no_code_reaches_it() {
 /// that built before is read another way.
 fn a_result_that_is_a_type_is_read_as_a_type_still() {
     let found = messages(
-        "fn a(n: u64) -> u64 { n }\n\nfn b(n: u64) -> List[u64] <alloc> { [n] }\n\nfn c(n: u64) -> r: u64 ensures r == n { n }\n\nfn main() <console, alloc> {\n  print(\"{a(1)}\")\n  print(\"{b(1).size}\")\n  print(\"{c(1)}\")\n}\n"
+        "fn a(n: u64) -> u64 { n }\n\nfn b(n: u64) -> List[u64] <Alloc> { [n] }\n\nfn c(n: u64) -> r: u64 ensures r == n { n }\n\nfn main() <Console, Alloc> {\n  print(\"{a(1)}\")\n  print(\"{b(1).size}\")\n  print(\"{c(1)}\")\n}\n"
     );
     assert!(found.is_empty(), "{found:?}");
 }
@@ -383,12 +383,12 @@ fn a_proof_function_is_in_no_executable() {
 }
 
 /// What a push and a slice are, written as proofs.
-pub const LISTS: &str = "use std.list (push, freeze)\nuse std.console (console, print)\n\n\
+pub const LISTS: &str = "use std.list (push, freeze)\nuse std.console (Console, print)\n\n\
 fn push_grows(xs: take List[Byte], x: take Byte) -> push(xs, x).size == xs.size + 1 {\n  arith()\n}\n\n\
 fn slice_size(xs: Slice[Byte], a: u64, b: u64) -> xs[a..b].size == b - a\n  requires a <= b and b <= xs.size\n{\n  arith()\n}\n\n\
-fn grown(xs: take List[Byte], x: take Byte) -> List[Byte] <alloc> {\n  mut ys = xs\n  push(mut ys, x)\n  ys\n}\n\n\
+fn grown(xs: take List[Byte], x: take Byte) -> List[Byte] <Alloc> {\n  mut ys = xs\n  push(mut ys, x)\n  ys\n}\n\n\
 fn cut(xs: Slice[Byte], a: u64, b: u64) -> u64\n  requires a <= b and b <= xs.size\n{\n  xs[a..b].size\n}\n\n\
-fn main() <console, alloc> {\n  xs: List[Byte] = [1]\n  s: Slice[Byte] = freeze([1, 2, 3])\n  if 3 <= s.size {\n    print(\"{grown(take xs, 2).size} {cut(s, 1, 3)}\")\n  }\n}\n";
+fn main() <Console, Alloc> {\n  xs: List[Byte] = [1]\n  s: Slice[Byte] = freeze([1, 2, 3])\n  if 3 <= s.size {\n    print(\"{grown(take xs, 2).size} {cut(s, 1, 3)}\")\n  }\n}\n";
 
 fn lists_refused(change: impl Fn(&str) -> String) -> Vec<String> {
     match check(change(LISTS).as_bytes()) {
@@ -416,10 +416,10 @@ fn a_push_has_one_more_and_a_slice_has_the_difference_of_its_ends_only_where_it_
     assert!(found.iter().any(|m| m.contains("`arith` cannot get")), "{found:?}");
 }
 
-const BOUND: &str = "use std.console (console, print)\n\n\
+const BOUND: &str = "use std.console (Console, print)\n\n\
 fn twice(n: u64) -> u64\n  requires n < 100\n{\n  k = n + n\n  k + 1\n}\n\n\
 fn twice_and_one(n: u64) -> twice(n) == n + n + 1\n  requires n < 100\n{\n  opened = unfold(twice(n))\n  arith(opened)\n}\n\n\
-fn main() <console, alloc> {\n  print(\"{twice(4)}\")\n}\n";
+fn main() <Console, Alloc> {\n  print(\"{twice(4)}\")\n}\n";
 
 /// A name the body of a function binds is the value it is given, in what
 /// `unfold` says, and what is said of it is checked as it is for any other.
@@ -472,12 +472,12 @@ fn replace_puts_the_right_side_of_an_equality_where_the_left_side_is_written_in_
     assert!(!found.is_empty(), "{found:?}");
 }
 
-const SIZE_OF_APPEND: &str = "use std.list (push, freeze)\nuse std.console (console, print)\n\n\
-fn append(a: take List[Byte], b: Slice[Byte]) -> List[Byte] <alloc>\n  decreases b.size\n{\n  if b.size == 0 {\n    a\n  } else {\n    mut joined = append(take a, b[..b.size - 1])\n    push(mut joined, b[b.size - 1])\n    joined\n  }\n}\n\n\
+const SIZE_OF_APPEND: &str = "use std.list (push, freeze)\nuse std.console (Console, print)\n\n\
+fn append(a: take List[Byte], b: Slice[Byte]) -> List[Byte] <Alloc>\n  decreases b.size\n{\n  if b.size == 0 {\n    a\n  } else {\n    mut joined = append(take a, b[..b.size - 1])\n    push(mut joined, b[b.size - 1])\n    joined\n  }\n}\n\n\
 fn size_of_append(a: List[Byte], b: Slice[Byte]) -> append(a, b).size == a.size + b.size\n  decreases b.size\n{\n  if b.size == 0 {\n    opened = unfold(append(a, b))\n    arith(opened)\n  } else {\n    earlier = size_of_append(a, b[..b.size - 1])\n    opened = unfold(append(a, b))\n    arith(earlier, opened)\n  }\n}\n\n\
 fn size_of_append_three(a: List[Byte], b: Slice[Byte], c: Slice[Byte]) -> append(append(a, b), c).size == a.size + b.size + c.size {\n  first = size_of_append(a, b)\n  second = size_of_append(append(a, b), c)\n  arith(first, second)\n}\n\n\
-fn needs_size(a: take List[Byte], b: Slice[Byte], p: append(a, b).size == a.size + b.size) -> List[Byte] <alloc> {\n  append(take a, b)\n}\n\n\
-fn main() <console, alloc> {\n  xs: List[Byte] = [1, 2]\n  ys: Slice[Byte] = freeze([3])\n  p = size_of_append(xs, ys)\n  joined = needs_size(take xs, ys, p)\n  print(\"{joined.size}\")\n}\n";
+fn needs_size(a: take List[Byte], b: Slice[Byte], p: append(a, b).size == a.size + b.size) -> List[Byte] <Alloc> {\n  append(take a, b)\n}\n\n\
+fn main() <Console, Alloc> {\n  xs: List[Byte] = [1, 2]\n  ys: Slice[Byte] = freeze([3])\n  p = size_of_append(xs, ys)\n  joined = needs_size(take xs, ys, p)\n  print(\"{joined.size}\")\n}\n";
 
 fn append_refused(change: impl Fn(&str) -> String) -> Vec<String> {
     match check(change(SIZE_OF_APPEND).as_bytes()) {
@@ -661,10 +661,10 @@ fn size_of_append_is_proven_by_induction_on_b_and_its_caller_has_the_fact() {
     assert!(found.is_empty(), "{found:?}");
 
     // Erasure: no executable holds `size_of_append` or `size_of_append_three`.
-    let without = "use std.list (push, freeze)\nuse std.console (console, print)\n\n\
-fn append(a: take List[Byte], b: Slice[Byte]) -> List[Byte] <alloc>\n  decreases b.size\n{\n  if b.size == 0 {\n    a\n  } else {\n    mut joined = append(take a, b[..b.size - 1])\n    push(mut joined, b[b.size - 1])\n    joined\n  }\n}\n\n\
-fn needs_size(a: take List[Byte], b: Slice[Byte]) -> List[Byte] <alloc> {\n  append(take a, b)\n}\n\n\
-fn main() <console, alloc> {\n  xs: List[Byte] = [1, 2]\n  ys: Slice[Byte] = freeze([3])\n  joined = needs_size(take xs, ys)\n  print(\"{joined.size}\")\n}\n";
+    let without = "use std.list (push, freeze)\nuse std.console (Console, print)\n\n\
+fn append(a: take List[Byte], b: Slice[Byte]) -> List[Byte] <Alloc>\n  decreases b.size\n{\n  if b.size == 0 {\n    a\n  } else {\n    mut joined = append(take a, b[..b.size - 1])\n    push(mut joined, b[b.size - 1])\n    joined\n  }\n}\n\n\
+fn needs_size(a: take List[Byte], b: Slice[Byte]) -> List[Byte] <Alloc> {\n  append(take a, b)\n}\n\n\
+fn main() <Console, Alloc> {\n  xs: List[Byte] = [1, 2]\n  ys: Slice[Byte] = freeze([3])\n  joined = needs_size(take xs, ys)\n  print(\"{joined.size}\")\n}\n";
     let with = lower(SIZE_OF_APPEND.as_bytes()).expect("builds");
     let alone = lower(without.as_bytes()).expect("builds");
     let unplaced = |text: String| {

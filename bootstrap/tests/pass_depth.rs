@@ -43,7 +43,7 @@ fn program(depth: usize) -> String {
     let key = format!("{}\"c0\"{}", "{\"c0\":".repeat(depth - 1), "}".repeat(depth - 1));
     let text: Vec<String> = key.bytes().map(|b| b.to_string()).collect();
     format!(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 use std.deserialize (ReadError)
 use std.json (Json, from_json_as, to_json_as)
 use std.list (freeze)
@@ -56,7 +56,7 @@ fn s(bytes: take List[Byte]) -> str {{
   }}
 }}
 
-{types}fn main() <console, alloc> {{
+{types}fn main() <Console, Alloc> {{
   v: E0 = {value}
   k = Json(cases: .key, names: .written)
   r: Result[E0, ReadError] = from_json_as(s([{}]), k)

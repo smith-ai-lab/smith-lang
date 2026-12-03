@@ -1,10 +1,10 @@
-use std.console (console, print)
-use std.entropy (entropy, fill)
+use std.console (Console, print)
+use std.entropy (Entropy, fill)
 use std.fmt (hex)
 use std.list (push)
 
-fn fixed[T](body: fn() -> T <entropy>) -> T <alloc> {
-  entropy(
+fn fixed[T](body: fn() -> T <Entropy>) -> T <Alloc> {
+  Entropy(
     fill: fn(bytes: mut List[Byte]) {
       mut made: List[Byte] = []
       loop i in 0..bytes.size { push(mut made, 171) }
@@ -14,7 +14,7 @@ fn fixed[T](body: fn() -> T <entropy>) -> T <alloc> {
   )
 }
 
-fn draw() -> str <entropy, alloc> {
+fn draw() -> str <Entropy, Alloc> {
   mut bytes: List[Byte] = [0, 0, 0, 0]
   mut line = ""
   fill(mut bytes)
@@ -22,7 +22,7 @@ fn draw() -> str <entropy, alloc> {
   line
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   with fixed()
   print(draw())
 }

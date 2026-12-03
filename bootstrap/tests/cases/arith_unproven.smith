@@ -1,7 +1,7 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 fn next(i: Byte) -> Byte { i + 1 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{next(254)}")
 }

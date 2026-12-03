@@ -153,7 +153,7 @@ fn escaped(texts: &[String]) -> Vec<String> {
         body += &format!("  print(escape({}))\n", literal(text));
     }
     let source = format!(
-        "use std.console (console, print)\nuse std.html (escape)\n\nfn main() <console, alloc> {{\n{body}}}\n"
+        "use std.console (Console, print)\nuse std.html (escape)\n\nfn main() <Console, Alloc> {{\n{body}}}\n"
     );
     let lowered = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for {source}"));
     let outcome = scalar::run(&lowered);
@@ -253,8 +253,8 @@ fn what_text_writes_holds_no_byte_of_markup_that_the_text_did_not_have_as_an_ent
 }
 
 /// The elements and the names that the programs below use.
-const IMPORTS: &str = "use std.console (console, print)
-use std.html (Html, LinkError, a, article, b, body, br, check_link, div, h1, h2, head, html, input, insert, li, link, markup, p, render, span, text, title, ul)
+const IMPORTS: &str = "use std.console (Console, print)
+use std.html (Html, LinkError, Markup, a, article, b, body, br, check_link, div, h1, h2, head, html, input, insert, li, link, p, render, span, text, title, ul)
 ";
 
 /// The lines a program prints that has the functions `functions` and, for each
@@ -265,7 +265,7 @@ fn shown(functions: &str, calls: &[String]) -> Vec<String> {
     for (i, call) in calls.iter().enumerate() {
         body += &format!("  page{i} = render() {{\n    {call}\n  }}\n  print(\"{{page{i}}}\")\n");
     }
-    let source = format!("{IMPORTS}\n{functions}\nfn main() <console, alloc> {{\n{body}}}\n");
+    let source = format!("{IMPORTS}\n{functions}\nfn main() <Console, Alloc> {{\n{body}}}\n");
     let lowered = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for {source}"));
     let outcome = scalar::run(&lowered);
     assert_eq!(outcome.status, 0, "for {source}");
@@ -283,7 +283,7 @@ const EXAMPLES: &str = "struct Note {
   pinned: bool
 }
 
-fn hello(name: str) <markup, alloc> {
+fn hello(name: str) <Markup, Alloc> {
   html() {
     head() {
       title { text(\"Hello\") }
@@ -295,7 +295,7 @@ fn hello(name: str) <markup, alloc> {
   }
 }
 
-fn mixed(name: str) <markup> {
+fn mixed(name: str) <Markup> {
   p() {
     text(\"Hello, \")
     b { text(name) }
@@ -303,13 +303,13 @@ fn mixed(name: str) <markup> {
   }
 }
 
-fn links() <markup> {
+fn links() <Markup> {
   a(href: link(\"/notes/7\"), class: \"button\") { text(\"Open\") }
   input(name: \"title\", placeholder: \"Title\")
   br()
 }
 
-fn note_card(note: Note) <markup> {
+fn note_card(note: Note) <Markup> {
   article(class: \"card\") {
     h2 { text(note.title) }
     p { text(note.body) }
@@ -319,7 +319,7 @@ fn note_card(note: Note) <markup> {
   }
 }
 
-fn notes(all: List[Note]) <markup> {
+fn notes(all: List[Note]) <Markup> {
   ul() {
     loop note in all {
       li() {
@@ -329,7 +329,7 @@ fn notes(all: List[Note]) <markup> {
   }
 }
 
-fn layout(heading: str, inside: fn() <markup>) <markup> {
+fn layout(heading: str, inside: fn() <Markup>) <Markup> {
   html() {
     head() {
       title { text(heading) }
@@ -341,19 +341,19 @@ fn layout(heading: str, inside: fn() <markup>) <markup> {
   }
 }
 
-fn about() <markup> {
+fn about() <Markup> {
   layout(\"About\") {
     p { text(\"Smith is a programming language.\") }
   }
 }
 
-fn frame(inside: Html) <markup> {
+fn frame(inside: Html) <Markup> {
   span(class: \"frame\") {
     insert(inside)
   }
 }
 
-fn framed() <markup, alloc> {
+fn framed() <Markup, Alloc> {
   inside = render() {
     about()
   }
@@ -415,7 +415,7 @@ fn a_text_given_to_an_element_or_an_attribute_is_escaped_as_the_reference_escape
 /// The examples of the page, written with `render` as the page writes them,
 /// and `main` reaching each, so that every target builds them.
 fn the_examples_of_the_page_build_for_every_target() {
-    let source = "use std.html (Html, a, article, b, body, br, check_link, h1, h2, head, html, input, insert, li, link, markup, p, render, span, text, title, ul)
+    let source = "use std.html (Html, Markup, a, article, b, body, br, check_link, h1, h2, head, html, input, insert, li, link, p, render, span, text, title, ul)
 
 struct Note {
   title: str
@@ -423,7 +423,7 @@ struct Note {
   pinned: bool
 }
 
-fn hello(name: str) -> Html <alloc> {
+fn hello(name: str) -> Html <Alloc> {
   render() {
     html() {
       head() {
@@ -437,7 +437,7 @@ fn hello(name: str) -> Html <alloc> {
   }
 }
 
-fn links() -> Html <alloc> {
+fn links() -> Html <Alloc> {
   render() {
     p() {
       text(\"Hello, \")
@@ -449,7 +449,7 @@ fn links() -> Html <alloc> {
   }
 }
 
-fn note_card(note: Note) <markup> {
+fn note_card(note: Note) <Markup> {
   article(class: \"card\") {
     h2 { text(note.title) }
     p { text(note.body) }
@@ -459,7 +459,7 @@ fn note_card(note: Note) <markup> {
   }
 }
 
-fn notes(all: List[Note]) -> Html <alloc> {
+fn notes(all: List[Note]) -> Html <Alloc> {
   render() {
     ul() {
       loop note in all {
@@ -471,7 +471,7 @@ fn notes(all: List[Note]) -> Html <alloc> {
   }
 }
 
-fn layout(heading: str, inside: fn() <markup>) -> Html <alloc> {
+fn layout(heading: str, inside: fn() <Markup>) -> Html <Alloc> {
   render() {
     html() {
       head() {
@@ -485,13 +485,13 @@ fn layout(heading: str, inside: fn() <markup>) -> Html <alloc> {
   }
 }
 
-fn about() -> Html <alloc> {
+fn about() -> Html <Alloc> {
   layout(\"About\") {
     p { text(\"Smith is a programming language.\") }
   }
 }
 
-fn frame(inside: Html) -> Html <alloc> {
+fn frame(inside: Html) -> Html <Alloc> {
   render() {
     span(class: \"frame\") {
       insert(inside)
@@ -499,20 +499,20 @@ fn frame(inside: Html) -> Html <alloc> {
   }
 }
 
-fn home() -> Html <alloc> {
+fn home() -> Html <Alloc> {
   render() {
     a(href: link(\"/\")) { text(\"Home\") }
   }
 }
 
-fn profile(site: str) -> Html <alloc> {
+fn profile(site: str) -> Html <Alloc> {
   match check_link(site) {
     .ok(to) { render() { a(href: to) { text(\"Site\") } } }
     .err(e) { render() { p { text(\"{e}\") } } }
   }
 }
 
-fn main() <alloc> {
+fn main() <Alloc> {
   one = hello(\"Ana\")
   two = links()
   three = notes([])
@@ -551,14 +551,14 @@ fn an_operation_of_markup_is_refused_outside_std_html_to_import_and_markup_is_re
             "{operation}: {said:?}"
         );
     }
-    let handler = "use std.html (markup)
+    let handler = "use std.html (Markup)
 
 fn main() {
-  with markup(start: fn(tag) { }, attribute: fn(name, value) { }, emit: fn(text) { }, include: fn(page) { }, void: { }, end: fn(tag) { })
+  with Markup(start: fn(tag) { }, attribute: fn(name, value) { }, emit: fn(text) { }, include: fn(page) { }, void: { }, end: fn(tag) { })
 }
 ";
     let said = refused(handler);
-    assert!(said.iter().any(|m| m.contains("`markup`") && m.contains("private")), "{said:?}");
+    assert!(said.iter().any(|m| m.contains("`Markup`") && m.contains("private")), "{said:?}");
     // Every operation is named as one that is private, so none was left out.
     for operation in OPERATIONS {
         assert!(said.iter().any(|m| m.contains(&format!("`{operation}`"))), "{operation}: {said:?}");
@@ -606,7 +606,7 @@ fn program_of(lines: &[String]) -> String {
     for line in lines {
         body += &format!("  {line}\n");
     }
-    format!("{IMPORTS}\nfn main() <console, alloc> {{\n{body}}}\n")
+    format!("{IMPORTS}\nfn main() <Console, Alloc> {{\n{body}}}\n")
 }
 
 fn a_link_is_made_from_a_text_exactly_when_the_reference_says_it_runs_no_code() {
@@ -663,7 +663,7 @@ fn a_link_written_out_that_runs_code_is_refused_where_it_is_written_and_the_othe
         any_link,
         |text| {
             let source = format!(
-                "use std.html (a, link, render)\n\nfn main() <alloc> {{\n  page = render() {{\n    a(href: link({})) {{ }}\n  }}\n  same = page\n}}\n",
+                "use std.html (a, link, render)\n\nfn main() <Alloc> {{\n  page = render() {{\n    a(href: link({})) {{ }}\n  }}\n  same = page\n}}\n",
                 literal(text)
             );
             let said = messages(&source);
@@ -704,7 +704,7 @@ fn a_text_is_refused_where_a_link_is_taken() {
         any_link,
         |text| {
             let source = format!(
-                "use std.html (a, a, render)\n\nfn main() <alloc> {{\n  page = render() {{\n    a(href: {}) {{ }}\n    a(href: {}) {{ }}\n  }}\n  same = page\n}}\n",
+                "use std.html (a, a, render)\n\nfn main() <Alloc> {{\n  page = render() {{\n    a(href: {}) {{ }}\n    a(href: {}) {{ }}\n  }}\n  same = page\n}}\n",
                 literal(text),
                 literal(text)
             );
@@ -725,13 +725,13 @@ fn an_element_given_a_text_is_refused_and_so_is_one_given_no_block() {
         |element| {
             let href = if *element == "a" { ", href: link(\"/x\")" } else { "" };
             let text = format!(
-                "use std.html ({element}, link, render)\n\nfn main() <alloc> {{\n  page = render() {{\n    {element}(\"Hi\"{href}) {{ }}\n  }}\n  same = page\n}}\n"
+                "use std.html ({element}, link, render)\n\nfn main() <Alloc> {{\n  page = render() {{\n    {element}(\"Hi\"{href}) {{ }}\n  }}\n  same = page\n}}\n"
             );
             let said = messages(&text);
             assert!(said.iter().any(|m| m.contains(&format!("of `{element}` is given by name"))), "{said:?} for {text}");
             let href = if *element == "a" { "href: link(\"/x\")" } else { "" };
             let neither = format!(
-                "use std.html ({element}, link, render)\n\nfn main() <alloc> {{\n  page = render() {{\n    {element}({href})\n  }}\n  same = page\n}}\n"
+                "use std.html ({element}, link, render)\n\nfn main() <Alloc> {{\n  page = render() {{\n    {element}({href})\n  }}\n  same = page\n}}\n"
             );
             let said = messages(&neither);
             assert!(said.iter().any(|m| m.contains(&format!("`{element}`")) && m.contains("`block`")), "{said:?} for {neither}");
@@ -747,7 +747,7 @@ fn no_in_function_is_left_and_br_and_input_take_no_block() {
     }
     for element in ["br", "input"] {
         let source = format!(
-            "use std.html ({element}, render)\n\nfn main() <alloc> {{\n  page = render() {{\n    {element}() {{ }}\n  }}\n  same = page\n}}\n"
+            "use std.html ({element}, render)\n\nfn main() <Alloc> {{\n  page = render() {{\n    {element}() {{ }}\n  }}\n  same = page\n}}\n"
         );
         let said = messages(&source);
         assert!(said.iter().any(|m| m.contains(&format!("`{element}`"))), "{said:?} for {source}");
@@ -755,7 +755,7 @@ fn no_in_function_is_left_and_br_and_input_take_no_block() {
 }
 
 fn every_element_and_text_carry_markup_without_alloc() {
-    let component = "fn all_elements(t: str, attr: str) <markup> {
+    let component = "fn all_elements(t: str, attr: str) <Markup> {
   html(class: attr) {
     head {
       title { text(t) }
@@ -810,16 +810,16 @@ fn every_element_and_text_carry_markup_without_alloc() {
 
 fn div_renders_with_attributes_children_and_beside_division() {
     let source = "\
-use std.console (console, print)
-use std.html (Html, div, markup, p, render, text)
+use std.console (Console, print)
+use std.html (Html, Markup, div, p, render, text)
 
-fn card(label: str) <markup> {
+fn card(label: str) <Markup> {
   div(class: \"card\") {
     p { text(label) }
   }
 }
 
-fn page(a: i32, b: i32) -> Html <alloc>
+fn page(a: i32, b: i32) -> Html <Alloc>
   requires b != 0
   requires not (a == -2147483648 and b == -1)
 {
@@ -835,7 +835,7 @@ fn page(a: i32, b: i32) -> Html <alloc>
   }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   full = page(20, 4)
   print(\"{full}\")
   simple = render() {

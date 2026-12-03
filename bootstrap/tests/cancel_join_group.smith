@@ -1,14 +1,14 @@
 // The chain of `cancel_join.smith`, run by the group of the program: the fourth task sleeps for ten
 // minutes, and the second, which sleeps 100 milliseconds, then runs out of memory.
-use std.console (console, print)
+use std.console (Console, print)
 use std.instant (ms)
 use std.int (wrapping_add)
 use std.list (push)
-use std.net (Connection, close, connection, handle, net, release)
-use std.task (Descriptor, join, outcome, spawn, task, tasks)
-use std.time (sleep, time)
+use std.net (Connection, close, connection, handle, Net, release)
+use std.task (Descriptor, join, outcome, spawn, Tasks, tasks)
+use std.time (sleep, Time)
 
-fn eat() -> u64 <alloc> {
+fn eat() -> u64 <Alloc> {
   mut xs: List[u64] = []
   loop i in 0..9223372036854775807 {
     push(mut xs, i)
@@ -16,12 +16,12 @@ fn eat() -> u64 <alloc> {
   0
 }
 
-fn opened(id: Descriptor) -> Connection <console, alloc> {
+fn opened(id: Descriptor) -> Connection <Console, Alloc> {
   print("opened {id}")
   connection(id)
 }
 
-fn n3(c: take Connection) -> u64 <net, task, console, alloc, time> {
+fn n3(c: take Connection) -> u64 <Net, Tasks, Console, Alloc, Time> {
   a = opened(8)
   sleep(ms(600000))
   close(take a)
@@ -29,7 +29,7 @@ fn n3(c: take Connection) -> u64 <net, task, console, alloc, time> {
   0
 }
 
-fn n2(c: take Connection) -> u64 <net, task, console, alloc, time> {
+fn n2(c: take Connection) -> u64 <Net, Tasks, Console, Alloc, Time> {
   a = opened(6)
   g = opened(7)
   t = spawn { n3(take g) }
@@ -43,7 +43,7 @@ fn n2(c: take Connection) -> u64 <net, task, console, alloc, time> {
   total
 }
 
-fn n1(c: take Connection) -> u64 <net, task, console, alloc, time> {
+fn n1(c: take Connection) -> u64 <Net, Tasks, Console, Alloc, Time> {
   a = opened(4)
   g = opened(5)
   t = spawn { n2(take g) }
@@ -56,7 +56,7 @@ fn n1(c: take Connection) -> u64 <net, task, console, alloc, time> {
   0
 }
 
-fn n0(c: take Connection) -> u64 <net, task, console, alloc, time> {
+fn n0(c: take Connection) -> u64 <Net, Tasks, Console, Alloc, Time> {
   a = opened(2)
   g = opened(3)
   t = spawn { n1(take g) }
@@ -66,7 +66,7 @@ fn n0(c: take Connection) -> u64 <net, task, console, alloc, time> {
   0
 }
 
-fn run() -> u64 <net, diverge, alloc, console, time> {
+fn run() -> u64 <Net, Diverge, Alloc, Console, Time> {
   with tasks()
   g = opened(1)
   t = spawn { n0(take g) }
@@ -75,8 +75,8 @@ fn run() -> u64 <net, diverge, alloc, console, time> {
   1
 }
 
-fn main() <console, alloc, diverge, time> {
-  r = net(
+fn main() <Console, Alloc, Diverge, Time> {
+  r = Net(
     listen_on: fn(host, port) { .err(.refused(host)) },
     accept: fn(l) { .err(.closed(l.host)) },
     stop: fn(l) { n = release(take l) },

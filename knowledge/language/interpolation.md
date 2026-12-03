@@ -14,9 +14,9 @@ built:
 Every string literal may hold expressions in braces, and there is no other kind of string. Each expression is turned into text by the `Fmt` trait, and the pieces are joined into one `str`.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn greet(name: str, age: i32) <console, alloc> {
+fn greet(name: str, age: i32) <Console, Alloc> {
   print("hello {name}, you are {age}")
 }
 ```
@@ -26,7 +26,7 @@ fn greet(name: str, age: i32) <console, alloc> {
 - The braces hold any expression of a type that has `Fmt`, as `{2 + 3}` does.
 - Nothing is special-cased. A `str` in braces goes through its own `Fmt` implementation, like a value of any other type.
 - `print` never formats anything: it only ever receives a `str`.
-- A string with an expression in it has a size known only at run time, so it carries `alloc`. A plain string literal does not.
+- A string with an expression in it has a size known only at run time, so it carries `Alloc`. A plain string literal does not.
 - Empty braces are refused: "expected an expression, found `}`". So is a name that is not defined: "there is no name `missing` defined before this in `main`".
 
 ## `Fmt`
@@ -35,7 +35,7 @@ fn greet(name: str, age: i32) <console, alloc> {
 
 ```
 trait Fmt[T] {
-  fn fmt(value: T) -> str <alloc>
+  fn fmt(value: T) -> str <Alloc>
 }
 ```
 
@@ -44,17 +44,17 @@ A `str`, an integer, and a `bool` have it, and the text they give is the value a
 A type that should read differently implements `Fmt` itself.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Money {
   cents: i32
 }
 
 impl Fmt[Money] {
-  fn fmt(value: Money) -> str <alloc> { "{value.cents} cents" }
+  fn fmt(value: Money) -> str <Alloc> { "{value.cents} cents" }
 }
 
-fn price(m: Money) <console, alloc> {
+fn price(m: Money) <Console, Alloc> {
   print("{m}")
 }
 ```
@@ -78,9 +78,9 @@ A backslash writes a character that would otherwise mean something else. These e
 | `\t` | A tab |
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn show(x: i32, y: i32) <console, alloc> {
+fn show(x: i32, y: i32) <Console, Alloc> {
   print("point \{{x}, {y}\}")
 }
 ```

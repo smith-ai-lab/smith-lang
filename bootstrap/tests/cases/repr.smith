@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Cat {
   name: str
@@ -9,7 +9,7 @@ enum Pet {
   none
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   tom = Cat(name: "tom")
   print("{tom.name}")
   print("{Repr.repr(tom.name)}")

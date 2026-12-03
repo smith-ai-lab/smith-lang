@@ -63,7 +63,7 @@ fn outcome(source: &str) -> Outcome {
 /// A program with one statement in a function that has `alloc`.
 fn program(uses: &str, line: &str) -> String {
     let module = if uses.starts_with("header_") { "message" } else { "http" };
-    format!("use std.{module} ({uses})\n\nfn main() <alloc> {{\n  {line}\n}}\n")
+    format!("use std.{module} ({uses})\n\nfn main() <Alloc> {{\n  {line}\n}}\n")
 }
 
 /// The text with the case of each letter chosen by the generator.
@@ -125,7 +125,7 @@ fn a_status_outside_the_range_of_statuses_is_refused_where_it_is_written() {
 /// A program that builds a response with a body of the status.
 fn with_body(status: u64) -> String {
     format!(
-        "use std.http (Response, WithBody)\nuse std.message (text)\n\nfn main() <alloc> {{\n  r = Response.with_body(WithBody(status: {status}, headers: [], body: text(\"x\")))\n}}\n"
+        "use std.http (Response, WithBody)\nuse std.message (text)\n\nfn main() <Alloc> {{\n  r = Response.with_body(WithBody(status: {status}, headers: [], body: text(\"x\")))\n}}\n"
     )
 }
 
@@ -182,7 +182,7 @@ fn a_method_that_is_a_text_is_refused_for_a_request() {
     );
     let said = messages(&source);
     assert!(said.iter().any(|m| m.contains("Method")), "{said:?} for\n{source}");
-    let source = "use std.http (Request)\nuse std.message (Method)\n\nfn main() <alloc> {\n  r = Request(method: .get, path: \"/\", query: \"\", headers: [], body: \"\")\n}\n";
+    let source = "use std.http (Request)\nuse std.message (Method)\n\nfn main() <Alloc> {\n  r = Request(method: .get, path: \"/\", query: \"\", headers: [], body: \"\")\n}\n";
     assert!(messages(source).is_empty(), "{:?}", messages(source));
 }
 
@@ -193,7 +193,7 @@ fn a_name_and_a_value_known_when_the_program_runs_are_made_by_check_or_say_why_n
     };
     generate::check(9105, 8, names, |name| {
         let source = format!(
-            "use std.console (console, print)\nuse std.message (check_name)\n\nfn main() <console, alloc> {{\n  match check_name(\"{name}\") {{\n    .ok(n) {{ print(\"{{n}}\") }}\n    .err(e) {{ print(\"no\") }}\n  }}\n}}\n"
+            "use std.console (Console, print)\nuse std.message (check_name)\n\nfn main() <Console, Alloc> {{\n  match check_name(\"{name}\") {{\n    .ok(n) {{ print(\"{{n}}\") }}\n    .err(e) {{ print(\"no\") }}\n  }}\n}}\n"
         );
         let said = String::from_utf8(outcome(&source).stdout).unwrap();
         assert_eq!(said, format!("{}\n", name.to_ascii_lowercase()), "for\n{source}");
@@ -204,7 +204,7 @@ fn a_name_and_a_value_known_when_the_program_runs_are_made_by_check_or_say_why_n
     };
     generate::check(9106, 6, refused, |name| {
         let source = format!(
-            "use std.console (console, print)\nuse std.message (check_name, check_value)\n\nfn main() <console, alloc> {{\n  match check_name(\"{name}\") {{\n    .ok(n) {{ print(\"made\") }}\n    .err(e) {{ print(\"{{e}}\") }}\n  }}\n  match check_value(\"a\\nb\") {{\n    .ok(v) {{ print(\"made\") }}\n    .err(e) {{ print(\"line break\") }}\n  }}\n}}\n"
+            "use std.console (Console, print)\nuse std.message (check_name, check_value)\n\nfn main() <Console, Alloc> {{\n  match check_name(\"{name}\") {{\n    .ok(n) {{ print(\"made\") }}\n    .err(e) {{ print(\"{{e}}\") }}\n  }}\n  match check_value(\"a\\nb\") {{\n    .ok(v) {{ print(\"made\") }}\n    .err(e) {{ print(\"line break\") }}\n  }}\n}}\n"
         );
         let said = String::from_utf8(outcome(&source).stdout).unwrap();
         assert!(said.starts_with(&format!("{name}: ")), "{said} for\n{source}");

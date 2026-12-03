@@ -27,7 +27,7 @@ without Fmt for Cat
 `without` works for any trait that is derived automatically. The traits so far are `Copy` and `Discard` from [Ownership](ownership.md), `Fmt` and `Repr`, `Eq` and `Ord` from [Traits](traits.md), and `Random` from [Random values for tests](random.md).
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Cat {
   name: str
@@ -35,7 +35,7 @@ struct Cat {
 
 without Eq for Cat
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   a = Cat(name: "tom")
   b = Cat(name: "tom")
   print("{a == b}")

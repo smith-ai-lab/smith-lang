@@ -19,7 +19,7 @@ A `use` with no list brings in the module itself, under its last path segment. I
 ```
 use db.transaction
 
-fn transfer(db: Db) -> Result[(), DbError] <net> {
+fn transfer(db: Db) -> Result[(), DbError] <Net> {
   t: transaction.Transaction = transaction.begin(db)
   transaction.commit(t)
 }

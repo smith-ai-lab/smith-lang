@@ -15,7 +15,7 @@ trait Abandon[T] {
 }
 ```
 
-The scheduler calls `abandon` once for each value without `Discard` that the task owns when it is [cancelled](cancellation.md) or [ends another way](task-ending.md), in the order the values were made, last first, under the handlers in force where the task was. A `Connection`, a `ReadFile`, and a `WriteFile` have an `Abandon` that closes them through the handler of `net` or `fs`, which is how they are closed today.
+The scheduler calls `abandon` once for each value without `Discard` that the task owns when it is [cancelled](cancellation.md) or [ends another way](task-ending.md), in the order the values were made, last first, under the handlers in force where the task was. A `Connection`, a `ReadFile`, and a `WriteFile` have an `Abandon` that closes them through the handler of `Net` or `fs`, which is how they are closed today.
 
 ## A type that has one
 
@@ -29,18 +29,18 @@ struct Transaction {
 without Copy for Transaction
 without Discard for Transaction
 
-fn begin(db: Db) -> Transaction <net>
-fn debit(t: Transaction, amount: u64) <net>
-fn commit(t: take Transaction) -> Result[(), DbError] <net>
-fn rollback(t: take Transaction) -> Result[(), DbError] <net>
+fn begin(db: Db) -> Transaction <Net>
+fn debit(t: Transaction, amount: u64) <Net>
+fn commit(t: take Transaction) -> Result[(), DbError] <Net>
+fn rollback(t: take Transaction) -> Result[(), DbError] <Net>
 
 impl Abandon[Transaction] {
-  fn abandon(t: take Transaction) <net> {
+  fn abandon(t: take Transaction) <Net> {
     _ = rollback(t)
   }
 }
 
-fn transfer(db: Db) -> Result[(), DbError] <net> {
+fn transfer(db: Db) -> Result[(), DbError] <Net> {
   t = begin(db)
   debit(t, 100)
   commit(take t)
@@ -54,14 +54,14 @@ If `transfer` is cancelled at `debit`, the scheduler calls `abandon` of `t`, and
 A function that owns a value without `Discard` while it calls something that may wait needs the type of the value to have an `Abandon`, and carries the effects its `abandon` carries. Where the type has none, the function is refused, as the same function with no `impl` above is.
 
 ```
-fn transfer(db: Db) -> Result[(), DbError] <net> {
+fn transfer(db: Db) -> Result[(), DbError] <Net> {
   t = begin(db)
   debit(t, 100)
   commit(take t)
 }
 ```
 
-This is refused at `debit`: "`transfer` holds a `Transaction` while it may wait, and a `Transaction` has no `Abandon`", with the fix "write an `impl Abandon[Transaction]`". With the `impl` and without `net` in the signature it is refused: "`transfer` holds a `Transaction` while it may wait, so it must carry `net`, which its `abandon` carries".
+This is refused at `debit`: "`transfer` holds a `Transaction` while it may wait, and a `Transaction` has no `Abandon`", with the fix "write an `impl Abandon[Transaction]`". With the `impl` and without `net` in the signature it is refused: "`transfer` holds a `Transaction` while it may wait, so it must carry `Net`, which its `abandon` carries".
 
 A function that holds the value where nothing may wait needs none, since the task cannot end there. A value that a function has given to another, or moved into a child, is not owned there, so `abandon` is called once, by the task that owns it.
 

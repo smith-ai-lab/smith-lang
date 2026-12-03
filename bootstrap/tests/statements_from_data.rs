@@ -83,7 +83,7 @@ fn diff_bound(s: Sorted, i: Nat, j: Nat, p: i < j and j < s.xs.size) -> Byte {
   s.xs[j] - s.xs[i]
 }
 
-fn single(x: Byte) -> Sorted <alloc> {
+fn single(x: Byte) -> Sorted <Alloc> {
   xs: List[Byte] = [x]
   Sorted(
     xs: xs,
@@ -91,7 +91,7 @@ fn single(x: Byte) -> Sorted <alloc> {
   )
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   s = single(5)
   print(\"{s.xs.size}\")
 }
@@ -103,12 +103,12 @@ fn main() <console, alloc> {
   xs: List[Byte]
 }
 
-fn single(x: Byte) -> Sorted <alloc> {
+fn single(x: Byte) -> Sorted <Alloc> {
   xs: List[Byte] = [x]
   Sorted(xs: xs)
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   s = single(5)
   print(\"{s.xs.size}\")
 }
@@ -128,7 +128,7 @@ fn diff(s: Sorted, i: Nat, j: Nat, p: i < j and j < s.xs.size) -> Byte {
   s.xs[j] - s.xs[i]
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   s = Sorted(
     xs: [1],
     ordered: fn(i: Nat, j: Nat, p: i < j and j < [1].size) -> [1][i] <= [1][j] { arith },
@@ -150,13 +150,13 @@ fn main() <console, alloc> {
   ordered: fn(i: Nat, j: Nat, p: i < j and j < xs.size) -> xs[i] <= xs[j]
 }
 
-fn break_it(s: Sorted) -> Sorted <alloc> {
+fn break_it(s: Sorted) -> Sorted <Alloc> {
   mut t = s
   t.xs = [2, 1]
   t
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   xs: List[Byte] = [1]
   s = Sorted(
     xs: xs,
@@ -205,7 +205,7 @@ fn use_fn(x: {t}, y: {t}, f: fn(x: {t}, y: {t}, p: {cond}) -> {cond}) -> {t} {{
   }}
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   print(\"{{use_fn(1, 2, prove_it)}}\")
 }}
 "
@@ -219,7 +219,7 @@ fn use_fn(x: {t}, y: {t}) -> {t} {{
   }} else {{ 0 }}
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   print(\"{{use_fn(1, 2)}}\")
 }}
 "
@@ -234,7 +234,7 @@ fn main() <console, alloc> {{
 
 fn use_fn(x: {t}, y: {t}, f: fn(x: {t}, y: {t}, p: {cond}) -> {cond}) -> {t} {{ x }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   print(\"{{use_fn(1, 2, wrong)}}\")
 }}
 "
@@ -275,7 +275,7 @@ fn caller(x: {t}, y: {t}) -> {t} {{
   }}
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   print(\"{{caller(1, 2)}}\")
 }}
 "
@@ -295,7 +295,7 @@ fn caller(x: {t}, y: {t}) -> {t} {{
   }} else {{ 0 }}
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   print(\"{{caller(1, 2)}}\")
 }}
 "
@@ -344,7 +344,7 @@ fn caller(x: i32) -> i32 {{
   }}
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   print(\"{{caller(1)}}\")
 }}
 "
@@ -360,7 +360,7 @@ fn caller(x: i32) -> i32 {{
   }}
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   print(\"{{caller(1)}}\")
 }}
 "
@@ -381,7 +381,7 @@ fn bad(x: i32, e: Either[x < {a}, x < {b}]) -> i32 {{
   }}
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   match check(0 < {a}) {{
     .some(p) {{ print(\"{{bad(0, .left(p))}}\") }}
     .none {{ print(\"0\") }}
@@ -427,14 +427,14 @@ fn use_never(n: Never) -> Nat {
   c.at
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(\"{1}\")
 }
 "
         .to_string(),
     );
     let bare = with_header(
-        "fn main() <console, alloc> {
+        "fn main() <Console, Alloc> {
   print(\"{1}\")
 }
 "
@@ -448,7 +448,7 @@ fn main() <console, alloc> {
 
 fn bad() -> Never { .anything }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   _ = bad()
   print(\"{1}\")
 }
@@ -526,7 +526,7 @@ fn run(n: i32) -> i32 {
   }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(\"{run(6)}\")
 }
 "
@@ -567,7 +567,7 @@ fn run(n: i32) -> i32 {
   }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(\"{run(6)}\")
 }
 "
@@ -594,7 +594,7 @@ fn trigger(i: i32) -> i32 {
   exploit(i, fn(i: i32) -> i == i { arith })
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(\"{trigger(1)}\")
 }
 "
@@ -616,7 +616,7 @@ fn take_nested(f: fn(u: i32) -> fn(v: i32) -> u == v) -> i32 {
   10 / (1 - 1)
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(\"{take_nested(inner)}\")
 }
 "
@@ -640,7 +640,7 @@ fn trigger(y: i32) -> i32 {
   take_all_eq(y, fn(y: i32) { arith })
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(\"{trigger(1)}\")
 }
 "
@@ -666,7 +666,7 @@ fn take_all_pos(f: fn(z: i32) -> z > 0) -> i32 {
   10 / 0
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(\"{take_all_pos(fake)}\")
 }
 "
@@ -689,7 +689,7 @@ fn forge(x: i32) -> i32 {
   10 / x
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(\"{forge(0)}\")
 }
 "
@@ -716,7 +716,7 @@ fn bad() -> i32 {
   10 / 0
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(\"{bad()}\")
 }
 "
@@ -735,7 +735,7 @@ fn loop_never(n: Nat) -> Never {
   loop_never(n)
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(\"{1}\")
 }
 "
@@ -755,7 +755,7 @@ fn main() <console, alloc> {
   loop_bad(n)
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(\"{1}\")
 }
 "
@@ -779,7 +779,7 @@ fn bad(x: i32) -> i32 {
   }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(\"{bad(0)}\")
 }
 "
@@ -813,7 +813,7 @@ fn bad(x: i32, p: x > 0) -> i32 {
   }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   match check(1 > 0) {
     .some(p) { print(\"{bad(1, p)}\") }
     .none { print(\"0\") }
@@ -835,7 +835,7 @@ fn main() <console, alloc> {
   right: Q
 }
 
-fn bad(x: i32, e: Either[x > 5, x > 0]) <console, alloc> {
+fn bad(x: i32, e: Either[x > 5, x > 0]) <Console, Alloc> {
   match e {
     .left(p) {
       print(\"leaked\")
@@ -845,7 +845,7 @@ fn bad(x: i32, e: Either[x > 5, x > 0]) <console, alloc> {
   }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   match check(6 > 5) {
     .some(p) { bad(6, .left(p)) }
     .none {}
@@ -878,7 +878,7 @@ fn bad(x: i32, e: Either[x > 5, x > 0]) -> i32 {
   out
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   match check(6 > 5) {
     .some(p) { print(\"{bad(6, .left(p))}\") }
     .none { print(\"0\") }
@@ -907,7 +907,7 @@ fn bad(x: i32, e: Either[x > 5, x > 0]) -> i32 {
   0
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   match check(6 > 5) {
     .some(p) { print(\"{bad(6, .left(p))}\") }
     .none { print(\"0\") }
@@ -934,7 +934,7 @@ fn bad(x: i32, e: Either[x > 5, x > 0]) -> x > 0 {
   }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(\"{1}\")
 }
 "

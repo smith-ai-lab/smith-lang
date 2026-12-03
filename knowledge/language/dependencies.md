@@ -66,17 +66,17 @@ fn announce() {
 }
 ```
 
-`config` is pure because `parse` has no effects. `announce` is refused if `shout` is `fn shout(text: str) <console>`, since `announce` does not declare `console`: "`shout` needs the `console` effect, which `announce` does not declare".
+`config` is pure because `parse` has no effects. `announce` is refused if `shout` is `fn shout(text: str) <Console>`, since `announce` does not declare `Console`: "`shout` needs the `Console` effect, which `announce` does not declare".
 
 ## Nothing runs on its own
 
 Nothing runs because a dependency is present. Its code runs only when the project calls it.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 use vendor.toml.parse (parse)
 
-fn main() <console> {
+fn main() <Console> {
   print("hello")
 }
 ```

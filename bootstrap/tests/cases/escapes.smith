@@ -1,7 +1,7 @@
 // Escapes and text that is not ASCII.
 
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   print("tab\there \"quoted\" \\ \{braces\} café\nnext line")
 }

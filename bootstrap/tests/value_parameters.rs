@@ -120,12 +120,12 @@ const BOX: &str = "struct Box[most: Nat] { at: 0..most }\n\nfn top[most: Nat]() 
 fn the_top_of_a_box_is_one_below_its_size_and_a_box_of_nothing_is_refused_with_the_number() {
     generate::check(4100, 20, |g: &mut Gen| (number(g), number(g)), |(k, j)| {
         let source = with_header(format!(
-            "{BOX}\nfn main() <console, alloc> {{\n  print(\"{{top[{k}]().at}}\")\n  b: Box[{j}] = top[{j}]()\n  print(\"{{b.at}}\")\n}}\n"
+            "{BOX}\nfn main() <Console, Alloc> {{\n  print(\"{{top[{k}]().at}}\")\n  b: Box[{j}] = top[{j}]()\n  print(\"{{b.at}}\")\n}}\n"
         ));
         assert_eq!(stdout(&source), format!("{}\n{}\n", k - 1, j - 1), "for\n{source}");
     });
     let source = with_header(format!(
-        "{BOX}\nfn main() <console, alloc> {{\n  b = top[0]()\n  print(\"{{b.at}}\")\n}}\n"
+        "{BOX}\nfn main() <Console, Alloc> {{\n  b = top[0]()\n  print(\"{{b.at}}\")\n}}\n"
     ));
     let found = messages(&source);
     assert!(!found.is_empty(), "for\n{source}");
@@ -140,7 +140,7 @@ fn the_top_of_a_box_is_one_below_its_size_and_a_box_of_nothing_is_refused_with_t
 fn a_function_of_a_number_is_checked_as_if_the_number_were_written_where_the_name_is() {
     generate::check(4101, 30, |g: &mut Gen| (number(g), number(g)), |(k, bound)| {
         let source = with_header(format!(
-            "fn under[n: Nat]() -> 0..{bound} {{ n }}\n\nfn main() <console, alloc> {{\n  print(\"{{under[{k}]()}}\")\n}}\n"
+            "fn under[n: Nat]() -> 0..{bound} {{ n }}\n\nfn main() <Console, Alloc> {{\n  print(\"{{under[{k}]()}}\")\n}}\n"
         ));
         assert_eq!(compiles(&source), k < bound, "for\n{source}");
         if k < bound {
@@ -156,7 +156,7 @@ fn a_struct_of_one_number_is_the_type_of_another_exactly_when_the_numbers_are_eq
         (k, if g.one_in(3) { number(g) } else { k })
     }, |(k, j)| {
         let source = with_header(format!(
-            "{BOX}\nfn main() <console, alloc> {{\n  a: Box[{k}] = top[{k}]()\n  b: Box[{j}] = a\n  print(\"{{b.at}}\")\n}}\n"
+            "{BOX}\nfn main() <Console, Alloc> {{\n  a: Box[{k}] = top[{k}]()\n  b: Box[{j}] = a\n  print(\"{{b.at}}\")\n}}\n"
         ));
         assert_eq!(compiles(&source), k == j, "for\n{source}");
     });
@@ -167,7 +167,7 @@ fn a_struct_of_one_number_is_the_type_of_another_exactly_when_the_numbers_are_eq
 fn a_number_left_out_of_a_call_is_taken_from_an_argument_or_from_the_type_the_call_gives() {
     generate::check(4103, 20, |g: &mut Gen| (number(g), number(g)), |(k, j)| {
         let source = with_header(format!(
-            "{BOX}\nfn size[n: Nat](b: Box[n]) -> Nat {{ n }}\n\nfn main() <console, alloc> {{\n  a: Box[{k}] = top()\n  b = Box[{j}](at: 0)\n  c: Box[{j}] = Box(at: 0)\n  print(\"{{size(a)}} {{size(b)}} {{size(c)}} {{size(top[{j}]())}} {{a.at}}\")\n}}\n"
+            "{BOX}\nfn size[n: Nat](b: Box[n]) -> Nat {{ n }}\n\nfn main() <Console, Alloc> {{\n  a: Box[{k}] = top()\n  b = Box[{j}](at: 0)\n  c: Box[{j}] = Box(at: 0)\n  print(\"{{size(a)}} {{size(b)}} {{size(c)}} {{size(top[{j}]())}} {{a.at}}\")\n}}\n"
         ));
         assert_eq!(
             stdout(&source),
@@ -183,7 +183,7 @@ fn a_number_that_nothing_says_is_refused_naming_the_parameter() {
     generate::check(4104, 6, |g: &mut Gen| g.below(3), |which| {
         let call = ["x = top()", "x = Box(at: 0)", "x = size(top())"][*which];
         let source = with_header(format!(
-            "{BOX}\nfn size[n: Nat](b: Box[n]) -> Nat {{ n }}\n\nfn main() <console, alloc> {{\n  {call}\n}}\n"
+            "{BOX}\nfn size[n: Nat](b: Box[n]) -> Nat {{ n }}\n\nfn main() <Console, Alloc> {{\n  {call}\n}}\n"
         ));
         let found = messages(&source);
         assert!(!found.is_empty(), "for\n{source}");
@@ -199,7 +199,7 @@ fn a_number_that_nothing_says_is_refused_naming_the_parameter() {
 fn the_name_of_a_number_is_a_nat_in_the_body_and_a_bound_in_the_type_of_a_field() {
     generate::check(4105, 20, |g: &mut Gen| (number(g), g.below(40)), |(k, below)| {
         let source = with_header(format!(
-            "struct Cell[n: Nat] {{ at: 0..n }}\n\nfn shown[n: Nat]() -> Nat {{ n }}\n\nfn main() <console, alloc> {{\n  print(\"{{shown[{k}]()}}\")\n  c: Cell[{k}] = Cell(at: {below})\n  print(\"{{c.at}}\")\n}}\n"
+            "struct Cell[n: Nat] {{ at: 0..n }}\n\nfn shown[n: Nat]() -> Nat {{ n }}\n\nfn main() <Console, Alloc> {{\n  print(\"{{shown[{k}]()}}\")\n  c: Cell[{k}] = Cell(at: {below})\n  print(\"{{c.at}}\")\n}}\n"
         ));
         assert_eq!(compiles(&source), (*below as u64) < *k, "for\n{source}");
         if (*below as u64) < *k {
@@ -213,10 +213,10 @@ fn the_name_of_a_number_is_a_nat_in_the_body_and_a_bound_in_the_type_of_a_field(
 fn a_program_with_numbers_as_parameters_builds_the_bytes_of_the_program_written_with_them_put_in() {
     generate::check(4106, 8, |g: &mut Gen| (1 + g.below(50), 1 + g.below(50)), |(k, j)| {
         let with = with_header(format!(
-            "{BOX}\nfn size[n: Nat](b: Box[n]) -> Nat {{ n }}\n\nfn main() <console, alloc> {{\n  print(\"{{top[{k}]().at}}\")\n  b: Box[{j}] = top()\n  print(\"{{size(b)}}\")\n}}\n"
+            "{BOX}\nfn size[n: Nat](b: Box[n]) -> Nat {{ n }}\n\nfn main() <Console, Alloc> {{\n  print(\"{{top[{k}]().at}}\")\n  b: Box[{j}] = top()\n  print(\"{{size(b)}}\")\n}}\n"
         ));
         let by_hand = with_header(format!(
-            "struct Box{k} {{ at: 0..{k} }}\n\nstruct Box{j} {{ at: 0..{j} }}\n\nfn top{k}() -> Box{k} {{ Box{k}(at: {}) }}\n\nfn top{j}() -> Box{j} {{ Box{j}(at: {}) }}\n\nfn size{j}(b: Box{j}) -> Nat {{ {j} }}\n\nfn main() <console, alloc> {{\n  print(\"{{top{k}().at}}\")\n  b: Box{j} = top{j}()\n  print(\"{{size{j}(b)}}\")\n}}\n",
+            "struct Box{k} {{ at: 0..{k} }}\n\nstruct Box{j} {{ at: 0..{j} }}\n\nfn top{k}() -> Box{k} {{ Box{k}(at: {}) }}\n\nfn top{j}() -> Box{j} {{ Box{j}(at: {}) }}\n\nfn size{j}(b: Box{j}) -> Nat {{ {j} }}\n\nfn main() <Console, Alloc> {{\n  print(\"{{top{k}().at}}\")\n  b: Box{j} = top{j}()\n  print(\"{{size{j}(b)}}\")\n}}\n",
             k - 1,
             j - 1
         ));
@@ -236,11 +236,11 @@ fn a_program_with_numbers_as_parameters_builds_the_bytes_of_the_program_written_
 fn a_pos_is_a_number_above_zero_and_zero_is_refused_where_it_is_written() {
     generate::check(4107, 20, |g: &mut Gen| number(g) - 1, |k| {
         let source = with_header(format!(
-            "fn same[n: Pos]() -> Nat {{ n }}\n\nfn main() <console, alloc> {{\n  print(\"{{same[{k}]()}}\")\n}}\n"
+            "fn same[n: Pos]() -> Nat {{ n }}\n\nfn main() <Console, Alloc> {{\n  print(\"{{same[{k}]()}}\")\n}}\n"
         ));
         assert_eq!(compiles(&source), *k >= 1, "for\n{source}");
         let boxed = with_header(format!(
-            "struct Row[n: Pos] {{ at: 0..n }}\n\nfn main() <console, alloc> {{\n  r: Row[{k}] = Row(at: 0)\n  print(\"{{r.at}}\")\n}}\n"
+            "struct Row[n: Pos] {{ at: 0..n }}\n\nfn main() <Console, Alloc> {{\n  r: Row[{k}] = Row(at: 0)\n  print(\"{{r.at}}\")\n}}\n"
         ));
         assert_eq!(compiles(&boxed), *k >= 1, "for\n{boxed}");
     });
@@ -250,7 +250,7 @@ fn a_pos_is_a_number_above_zero_and_zero_is_refused_where_it_is_written() {
 /// that said.
 fn a_list_of_parameters_that_has_a_type_beside_a_number_is_refused_as_not_built() {
     let source = with_header(
-        "fn pick[T, n: Nat](x: T) -> T { x }\n\nfn main() <console, alloc> {\n  print(\"{pick(1)}\")\n}\n"
+        "fn pick[T, n: Nat](x: T) -> T { x }\n\nfn main() <Console, Alloc> {\n  print(\"{pick(1)}\")\n}\n"
             .to_string(),
     );
     let errors = check(source.as_bytes()).expect_err("a type and a number in one list");
@@ -262,7 +262,7 @@ fn a_list_of_parameters_that_has_a_type_beside_a_number_is_refused_as_not_built(
 fn a_copy_that_is_refused_says_which_numbers_it_was_made_for_where_the_item_is_written() {
     generate::check(4108, 10, |g: &mut Gen| 1 + g.below(30), |k| {
         let source = with_header(format!(
-            "fn bad[n: Nat]() -> 0..{k} {{ n }}\n\nfn main() <console, alloc> {{\n  print(\"{{bad[{k}]()}}\")\n}}\n"
+            "fn bad[n: Nat]() -> 0..{k} {{ n }}\n\nfn main() <Console, Alloc> {{\n  print(\"{{bad[{k}]()}}\")\n}}\n"
         ));
         let line = source
             .lines()
@@ -283,7 +283,7 @@ fn a_number_below_zero_is_refused_as_not_a_nat_and_not_as_one_that_is_not_writte
     generate::check(4109, 10, |g: &mut Gen| 1 + g.below(1000), |k| {
         for call in [format!("x = twice[-{k}]()"), format!("x: Box[-{k}] = twice[1]()")] {
             let source = with_header(format!(
-                "struct Box[n: Nat] {{ at: 0..n }}\n\nfn twice[n: Nat]() -> Nat {{ n }}\n\nfn main() <console, alloc> {{\n  {call}\n}}\n"
+                "struct Box[n: Nat] {{ at: 0..n }}\n\nfn twice[n: Nat]() -> Nat {{ n }}\n\nfn main() <Console, Alloc> {{\n  {call}\n}}\n"
             ));
             let found = messages(&source);
             assert!(
@@ -320,11 +320,11 @@ fn defaulted(k: u64) -> String {
 fn a_use_that_leaves_a_number_out_and_that_nothing_settles_is_the_use_written_with_its_default(part: u64) {
     generate::check_part(4110, 20, part, 2, |g: &mut Gen| number(g), |k| {
         let left_out = with_header(format!(
-            "{}\nfn main() <console, alloc> {{\n  print(\"{{top().at}}\")\n  b: Box = Box(at: 0)\n  print(\"{{size(b)}}\")\n  print(\"{{size(Box(at: 0))}}\")\n}}\n",
+            "{}\nfn main() <Console, Alloc> {{\n  print(\"{{top().at}}\")\n  b: Box = Box(at: 0)\n  print(\"{{size(b)}}\")\n  print(\"{{size(Box(at: 0))}}\")\n}}\n",
             defaulted(*k)
         ));
         let written = with_header(format!(
-            "{}\nfn main() <console, alloc> {{\n  print(\"{{top[{k}]().at}}\")\n  b: Box[{k}] = Box[{k}](at: 0)\n  print(\"{{size(b)}}\")\n  print(\"{{size(Box[{k}](at: 0))}}\")\n}}\n",
+            "{}\nfn main() <Console, Alloc> {{\n  print(\"{{top[{k}]().at}}\")\n  b: Box[{k}] = Box[{k}](at: 0)\n  print(\"{{size(b)}}\")\n  print(\"{{size(Box[{k}](at: 0))}}\")\n}}\n",
             defaulted(*k)
         ));
         let said = stdout(&left_out);
@@ -341,7 +341,7 @@ fn a_use_that_leaves_a_number_out_and_that_nothing_settles_is_the_use_written_wi
 fn a_number_that_an_argument_or_the_wanted_type_settles_is_taken_over_the_default() {
     generate::check(4111, 20, |g: &mut Gen| (number(g), number(g)), |(k, j)| {
         let source = with_header(format!(
-            "{}\nfn main() <console, alloc> {{\n  a: Box[{j}] = top()\n  b: Box[{j}] = Box(at: 0)\n  c = top[{j}]()\n  print(\"{{size(a)}} {{size(b)}} {{size(c)}} {{top[{j}]().at}} {{a.at}}\")\n}}\n",
+            "{}\nfn main() <Console, Alloc> {{\n  a: Box[{j}] = top()\n  b: Box[{j}] = Box(at: 0)\n  c = top[{j}]()\n  print(\"{{size(a)}} {{size(b)}} {{size(c)}} {{top[{j}]().at}} {{a.at}}\")\n}}\n",
             defaulted(*k)
         ));
         assert_eq!(
@@ -357,7 +357,7 @@ fn a_number_that_an_argument_or_the_wanted_type_settles_is_taken_over_the_defaul
 fn a_default_that_its_kind_does_not_hold_is_refused_where_it_is_written() {
     generate::check(4112, 10, |g: &mut Gen| (g.one_in(2), g.below(1000) as u64), |(item_is_struct, k)| {
         let item = if *item_is_struct { "struct S[n: Pos = 0] { at: 0..n }" } else { "fn f[n: Pos = 0]() -> Nat { n }" };
-        let source = with_header(format!("{item}\n\nfn main() <console, alloc> {{\n  print(\"{k}\")\n}}\n"));
+        let source = with_header(format!("{item}\n\nfn main() <Console, Alloc> {{\n  print(\"{k}\")\n}}\n"));
         let errors = check(source.as_bytes()).expect_err("a default of zero for a `Pos`");
         let at = place(&source, "= 0");
         let at = smith::diag::Pos { line: at.line, col: at.col + 2 };
@@ -379,7 +379,7 @@ fn a_number_with_no_default_after_one_with_a_default_is_refused_at_the_number() 
         } else {
             format!("fn f[a: Nat = {k}, b: Nat]() -> Nat {{ b }}")
         };
-        let source = with_header(format!("{item}\n\nfn main() <console, alloc> {{\n  print(\"1\")\n}}\n"));
+        let source = with_header(format!("{item}\n\nfn main() <Console, Alloc> {{\n  print(\"1\")\n}}\n"));
         let errors = check(source.as_bytes()).expect_err("a number with no default after a default");
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0].pos, place(&source, "b: Nat"), "{errors:?}");
@@ -397,7 +397,7 @@ fn a_use_may_write_the_numbers_before_those_with_a_default_and_no_fewer() {
         let head = format!("struct Grid[w: Nat, h: Nat = {b}] {{ x: 0..w\n  y: 0..h }}\n\nfn cells[w: Nat, h: Nat = {b}](g: Grid[w, h]) -> Nat {{ h }}\n");
         let program = |ty: &str, call: &str| {
             with_header(format!(
-                "{head}\nfn main() <console, alloc> {{\n  g: {ty} = Grid(x: 0, y: 0)\n  print(\"{{{call}(g)}}\")\n}}\n"
+                "{head}\nfn main() <Console, Alloc> {{\n  g: {ty} = Grid(x: 0, y: 0)\n  print(\"{{{call}(g)}}\")\n}}\n"
             ))
         };
         let short = program(&format!("Grid[{a}]"), "cells");

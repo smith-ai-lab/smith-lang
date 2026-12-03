@@ -123,7 +123,7 @@ pub const ONCE: &[Test] = &[
 fn certificates_program(inputs: &[Vec<u8>]) -> String {
     let mut source = String::from(
         "use std.bits (bit_and, shift_right)
-use std.console (console, print)
+use std.console (Console, print)
 use std.instant (since_1970)
 use std.int (wrapping_add)
 use std.list (freeze, push)
@@ -134,7 +134,7 @@ fn digit(d: Byte) -> Byte {
   if d < 10 { wrapping_add(d, '0') } else { wrapping_add(d, 87) }
 }
 
-fn hex(b: Slice[Byte]) -> str <alloc> {
+fn hex(b: Slice[Byte]) -> str <Alloc> {
   mut built: List[Byte] = []
   loop i in 0..b.size {
     push(mut built, digit(shift_right(b[i], 4)))
@@ -146,7 +146,7 @@ fn hex(b: Slice[Byte]) -> str <alloc> {
   }
 }
 
-fn dotted(arcs: List[Nat]) -> str <alloc> {
+fn dotted(arcs: List[Nat]) -> str <Alloc> {
   mut s = \"\"
   loop i in 0..arcs.size {
     if i == 0 { s = \"{arcs[i]}\" } else { s = \"{s}.{arcs[i]}\" }
@@ -154,7 +154,7 @@ fn dotted(arcs: List[Nat]) -> str <alloc> {
   s
 }
 
-fn joined(names: List[str]) -> str <alloc> {
+fn joined(names: List[str]) -> str <Alloc> {
   mut s = \"\"
   loop i in 0..names.size {
     if i == 0 { s = names[i] } else { s = \"{s},{names[i]}\" }
@@ -162,7 +162,7 @@ fn joined(names: List[str]) -> str <alloc> {
   s
 }
 
-fn show(b: Slice[Byte]) <console, alloc> {
+fn show(b: Slice[Byte]) <Console, Alloc> {
   match certificate(b) {
     .err(e) { print(\"err\") }
     .ok(c) {
@@ -186,7 +186,7 @@ fn show(b: Slice[Byte]) <console, alloc> {
     for (i, input) in inputs.iter().enumerate() {
         source += &format!("fn input{i}() -> Slice[Byte] {{ {} }}\n\n", literal(input));
     }
-    source += "fn main() <console, alloc> {\n";
+    source += "fn main() <Console, Alloc> {\n";
     for i in 0..inputs.len() {
         source += &format!("  show(input{i}())\n");
     }
@@ -652,7 +652,7 @@ fn reading_a_certificate_asks_for_memory_that_does_not_depend_on_the_bytes_of_it
     let requests = |extra: usize| {
         let bytes = longer(extra);
         let source = format!(
-            "use std.console (console, print)\nuse std.x509 (certificate)\n\nfn input() -> Slice[Byte] {{ {} }}\n\nfn main() <console, alloc> {{\n  match certificate(input()) {{\n    .ok(c) {{ print(\"{{c.subject.size}}\") }}\n    .err(e) {{ print(e) }}\n  }}\n}}\n",
+            "use std.console (Console, print)\nuse std.x509 (certificate)\n\nfn input() -> Slice[Byte] {{ {} }}\n\nfn main() <Console, Alloc> {{\n  match certificate(input()) {{\n    .ok(c) {{ print(\"{{c.subject.size}}\") }}\n    .err(e) {{ print(e) }}\n  }}\n}}\n",
             literal(&bytes)
         );
         let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
@@ -932,7 +932,7 @@ fn base64(bytes: &[u8]) -> String {
 fn pem_program(inputs: &[Vec<u8>]) -> String {
     let mut source = String::from(
         "use std.bits (bit_and, shift_right)
-use std.console (console, print)
+use std.console (Console, print)
 use std.int (wrapping_add)
 use std.list (freeze, push)
 use std.utf8 (utf8)
@@ -942,7 +942,7 @@ fn digit(d: Byte) -> Byte {
   if d < 10 { wrapping_add(d, '0') } else { wrapping_add(d, 87) }
 }
 
-fn hex(b: List[Byte]) -> str <alloc> {
+fn hex(b: List[Byte]) -> str <Alloc> {
   mut built: List[Byte] = []
   loop i in 0..b.size {
     push(mut built, digit(shift_right(b[i], 4)))
@@ -954,7 +954,7 @@ fn hex(b: List[Byte]) -> str <alloc> {
   }
 }
 
-fn show(bytes: Slice[Byte]) <console, alloc> {
+fn show(bytes: Slice[Byte]) <Console, Alloc> {
   match utf8(bytes) {
     .err(e) { print(\"not text\") }
     .ok(t) {
@@ -975,7 +975,7 @@ fn show(bytes: Slice[Byte]) <console, alloc> {
     for (i, input) in inputs.iter().enumerate() {
         source += &format!("fn input{i}() -> Slice[Byte] {{ {} }}\n\n", literal(input));
     }
-    source += "fn main() <console, alloc> {\n";
+    source += "fn main() <Console, Alloc> {\n";
     for i in 0..inputs.len() {
         source += &format!("  show(input{i}())\n");
     }

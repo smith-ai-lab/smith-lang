@@ -45,7 +45,7 @@ impl<'a> Checker<'a> {
             {
                 self.needs_named(
                     body,
-                    "alloc",
+                    "Alloc",
                     call.pos,
                     "a call of itself that is not the last thing the function does",
                 );
@@ -2262,12 +2262,12 @@ impl<'a> Checker<'a> {
                         Error::new(
                             f.pos,
                             format!(
-                                "{} is in a circle of functions that call each other, which keeps a frame at a call that is not the last thing a function does, so it needs the `alloc` effect, which `{}` does not declare",
+                                "{} is in a circle of functions that call each other, which keeps a frame at a call that is not the last thing a function does, so it needs the `Alloc` effect, which `{}` does not declare",
                                 name(m),
                                 f.name
                             ),
                         )
-                        .with_fix(format!("add `alloc` to the effects of `{}`", f.name)),
+                        .with_fix(format!("add `Alloc` to the effects of `{}`", f.name)),
                     );
                 }
             }

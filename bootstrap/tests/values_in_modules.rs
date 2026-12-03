@@ -73,7 +73,7 @@ fn items(public: bool, default: u64) -> String {
 /// program that is given a number and passes it on.
 fn the_items_of_a_module_with_a_whole_number_parameter_are_used_from_another_as_in_one_file() {
     let module = "pub struct Box[most: Nat] {\n  pub n: 0..most\n}\n\npub fn make[most: Nat](n: 0..most) -> Box[most] {\n  Box[most](n: n)\n}\n";
-    let main = "fn get[limit: Nat](x: 0..limit) -> Box[limit] {\n  make[limit](x)\n}\n\nfn main() <console, alloc> {\n  b = get[16](3)\n  print(\"{b.n}\")\n}\n";
+    let main = "fn get[limit: Nat](x: 0..limit) -> Box[limit] {\n  make[limit](x)\n}\n\nfn main() <Console, Alloc> {\n  b = get[16](3)\n  print(\"{b.n}\")\n}\n";
     let split = numbers::with_header(format!("use std.gen (Box, make)\n\n{main}"));
     let one = numbers::with_header(format!("{}\n{main}", module.replace("pub ", "")));
     assert_eq!(printed(&split, &[("gen", module)]), b"3\n");
@@ -133,7 +133,7 @@ fn program(c: &Case) -> (String, String) {
         }
     }
     let main = format!(
-        "fn pass[limit: Nat](x: 0..limit) -> Box[limit] {{\n  make[limit](x)\n}}\n\nfn main() <console, alloc> {{\n{body}}}\n"
+        "fn pass[limit: Nat](x: 0..limit) -> Box[limit] {{\n  make[limit](x)\n}}\n\nfn main() <Console, Alloc> {{\n{body}}}\n"
     );
     (main, said)
 }
@@ -170,7 +170,7 @@ fn a_use_of_an_item_of_a_module_that_writes_the_numbers_wrong_is_refused_at_its_
             _ => ("make[-1](0)", "not a `Nat`"),
         };
         let source = numbers::with_header(format!(
-            "use std.gen (make)\n\n{pad}fn main() <console, alloc> {{\n  a = {call}\n  print(\"{{a.n}}\")\n}}\n"
+            "use std.gen (make)\n\n{pad}fn main() <Console, Alloc> {{\n  a = {call}\n  print(\"{{a.n}}\")\n}}\n"
         ));
         let errors = built(&source, &[("gen", &module)]).unwrap_err();
         let found: Vec<_> = errors.iter().filter(|e| e.message.contains(mention)).collect();
@@ -187,7 +187,7 @@ fn an_error_in_the_copy_of_an_item_of_a_module_is_at_its_place_in_the_module_and
         let pad = "\n".repeat(lines);
         let module = format!("{pad}pub fn below[most: Nat](n: 0..most) -> Nat {{\n  most - {}\n}}\n", k + 1);
         let source = numbers::with_header(format!(
-            "use std.gen (below)\n\nfn main() <console, alloc> {{\n  print(\"{{below[{k}](0)}}\")\n}}\n"
+            "use std.gen (below)\n\nfn main() <Console, Alloc> {{\n  print(\"{{below[{k}](0)}}\")\n}}\n"
         ));
         let errors = built(&source, &[("gen", &module)]).unwrap_err();
         let at = module.lines().position(|l| l.contains("most - ")).unwrap() + 1;
@@ -206,7 +206,7 @@ fn a_module_of_a_project_with_items_with_whole_number_parameters_is_used_by_the_
     std::fs::write(dir.join("boxes.smith"), items(true, 7)).unwrap();
     std::fs::write(
         dir.join("main.smith"),
-        "use boxes (Box, make, top, width)\nuse std.console (console, print)\n\nfn main() <console, alloc> {\n  a = make[16](3)\n  b: Box[5] = make(4)\n  c = top()\n  print(\"{a.n} {b.n} {width(b)} {width(c)}\")\n}\n",
+        "use boxes (Box, make, top, width)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  a = make[16](3)\n  b: Box[5] = make(4)\n  c = top()\n  print(\"{a.n} {b.n} {width(b)} {width(c)}\")\n}\n",
     )
     .unwrap();
     let ran = crate::cli::smith(&dir, &["run", "main.smith"]);

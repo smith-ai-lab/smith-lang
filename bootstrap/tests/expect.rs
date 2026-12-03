@@ -160,7 +160,7 @@ struct Program {
 fn a_program(g: &mut Gen) -> Program {
     let checks: Vec<Check> = (0..1 + g.below(4)).map(|k| a_check(g, k)).collect();
     let mut source = String::from(
-        "use std.console (console, print)\nuse std.test (Failed, expect)\n\n\
+        "use std.console (Console, print)\nuse std.test (Failed, expect)\n\n\
          fn same_whole(x: i64) -> i64 { x }\n\
          fn same_text(x: str) -> str { x }\n\
          fn same_truth(x: bool) -> bool { x }\n",
@@ -184,7 +184,7 @@ fn a_program(g: &mut Gen) -> Program {
         }
     }
     source.push_str(
-        "\nfn show(r: Result[(), Failed]) <console, alloc> {\n  match r {\n    .ok(done) { print(\"held\") }\n    .err(f) {\n      print(\"{f.path}:{f.line}:{f.column}: expected {f.check}\")\n      match f.sides {\n        .some(s) {\n          print(\"left: {s.left}\")\n          print(\"right: {s.right}\")\n        }\n        .none { }\n      }\n    }\n  }\n}\n\nfn main() <console, alloc> {\n",
+        "\nfn show(r: Result[(), Failed]) <Console, Alloc> {\n  match r {\n    .ok(done) { print(\"held\") }\n    .err(f) {\n      print(\"{f.path}:{f.line}:{f.column}: expected {f.check}\")\n      match f.sides {\n        .some(s) {\n          print(\"left: {s.left}\")\n          print(\"right: {s.right}\")\n        }\n        .none { }\n      }\n    }\n  }\n}\n\nfn main() <Console, Alloc> {\n",
     );
     for k in 0..checks.len() {
         source.push_str(&format!("  show(check{k}())\n"));

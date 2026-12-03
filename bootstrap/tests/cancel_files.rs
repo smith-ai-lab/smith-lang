@@ -44,23 +44,23 @@ pub const ONCE: &[Test] = &[
 /// to close, so the program says what the handler was asked.
 fn program(functions: &str, tasks: &str) -> String {
     format!(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 use std.instant (ms)
 use std.int (wrapping_add)
-use std.fs (ReadFile, WriteFile, close_read, close_write, file_to_read, file_to_write, fs, handle, release)
+use std.fs (Fs, ReadFile, WriteFile, close_read, close_write, file_to_read, file_to_write, handle, release)
 use std.list (freeze, push)
-use std.task (Descriptor, join, spawn, task, test_ready, test_ready_by, test_scheduler_with_io)
+use std.task (Descriptor, Tasks, join, spawn, test_ready, test_ready_by, test_scheduler_with_io)
 
 {functions}
-fn run(seed: u64) -> u64 <fs, diverge, alloc> {{
+fn run(seed: u64) -> u64 <Fs, Diverge, Alloc> {{
   with test_scheduler_with_io(seed, [])
 {tasks}
   late = test_ready_by(99, ms(10))
   1
 }}
 
-fn main(args: List[str]) <console, alloc, diverge> {{
-  r = fs(
+fn main(args: List[str]) <Console, Alloc, Diverge> {{
+  r = Fs(
     open_file: fn(path) {{ .err(.missing(path)) }},
     create_file: fn(path, mode) {{ .err(.missing(path)) }},
     close_read: fn(f) {{
@@ -113,7 +113,7 @@ fn sorted(mut lines: Vec<String>) -> Vec<String> {
     lines
 }
 
-const HOLD: &str = "fn hold(n: Descriptor) -> u64 <fs, task> {
+const HOLD: &str = "fn hold(n: Descriptor) -> u64 <Fs, Tasks> {
   f = file_to_read(n)
   test_ready(n)
   close_read(take f)
@@ -133,7 +133,7 @@ const PAIR: &str = "struct Pair {
   b: WriteFile
 }
 
-fn hold_two(n: 0..1000) -> u64 <fs, task> {
+fn hold_two(n: 0..1000) -> u64 <Fs, Tasks> {
   p = Pair(a: file_to_read(n), b: file_to_write(n + 1))
   test_ready(n)
   close_read(take p.a)
@@ -149,7 +149,7 @@ fn a_cancelled_task_closes_both_files_of_a_struct_it_holds() {
     }
 }
 
-const LIST: &str = "fn hold_list(n: 0..1000) -> List[WriteFile] <fs, task, alloc> {
+const LIST: &str = "fn hold_list(n: 0..1000) -> List[WriteFile] <Fs, Tasks, Alloc> {
   mut fs: List[WriteFile] = []
   push(mut fs, file_to_write(n))
   push(mut fs, file_to_write(n + 1))
@@ -165,7 +165,7 @@ fn a_cancelled_task_closes_each_file_of_a_list_it_holds() {
     }
 }
 
-const SERVE: &str = "fn serve(f: take WriteFile) -> u64 <fs, task> {
+const SERVE: &str = "fn serve(f: take WriteFile) -> u64 <Fs, Tasks> {
   test_ready(1)
   close_write(take f)
   3
@@ -194,7 +194,7 @@ fn a_file_that_is_closed_by_its_function_is_not_closed_again_when_no_task_is_ask
 /// A task that runs out of memory while it holds a file ends, and the handler
 /// closes the file once, two calls deep as well, and its parent is told.
 fn a_file_a_task_holds_when_it_fails_is_closed_by_the_handler_once() {
-    let functions = "fn eat() -> u64 <alloc> {
+    let functions = "fn eat() -> u64 <Alloc> {
   mut xs: List[u64] = []
   loop i in 0..9223372036854775807 {
     push(mut xs, i)
@@ -202,14 +202,14 @@ fn a_file_a_task_holds_when_it_fails_is_closed_by_the_handler_once() {
   0
 }
 
-fn inner(n: Descriptor) -> u64 <fs, alloc> {
+fn inner(n: Descriptor) -> u64 <Fs, Alloc> {
   f = file_to_write(n)
   x = eat()
   close_write(take f)
   x
 }
 
-fn outer(n: 0..1000) -> u64 <fs, alloc> {
+fn outer(n: 0..1000) -> u64 <Fs, Alloc> {
   f = file_to_read(n)
   x = inner(n + 1)
   close_read(take f)
@@ -225,10 +225,10 @@ fn outer(n: 0..1000) -> u64 <fs, alloc> {
 ";
     let source = program(functions, tasks)
         .replace("  late = test_ready_by(99, ms(10))\n", "")
-        .replace("use std.task (Descriptor, join,", "use std.task (Descriptor, outcome, join,")
+        .replace("use std.task (Descriptor, Tasks, join,", "use std.task (Descriptor, Tasks, outcome, join,")
         .replace("test_scheduler_with_io(seed, [])", "test_scheduler(3)")
         .replace("test_ready_by, test_scheduler_with_io)", "test_ready_by, test_scheduler_with_io, test_scheduler)")
-        .replace("fn run(seed: u64) -> u64 <fs, diverge, alloc>", "fn run(seed: u64) -> u64 <fs, diverge, alloc, console>");
+        .replace("fn run(seed: u64) -> u64 <Fs, Diverge, Alloc>", "fn run(seed: u64) -> u64 <Fs, Diverge, Alloc, Console>");
     // The function that failed ends what it owns first, and then its caller.
     assert_eq!(
         said(&source),
@@ -241,12 +241,12 @@ fn outer(n: 0..1000) -> u64 <fs, alloc> {
 /// the tasks and `memory_fs` says each close it is asked and hands the file to
 /// the `close_read` or `close_write` of `memory_fs`, and the program ends.
 fn a_cancelled_task_closes_each_file_of_memory_fs_through_the_operation_of_its_kind() {
-    let source = "use std.console (console, print)
-use std.fs (MemoryFile, close_read, close_write, create_file, fs, memory_fs, open_file, read, size, write)
+    let source = "use std.console (Console, print)
+use std.fs (Fs, MemoryFile, close_read, close_write, create_file, memory_fs, open_file, read, size, write)
 use std.instant (ms)
-use std.task (spawn, task, test_ready, test_ready_by, test_scheduler_with_io)
+use std.task (Tasks, spawn, test_ready, test_ready_by, test_scheduler_with_io)
 
-fn hold() -> u64 <fs, task, alloc> {
+fn hold() -> u64 <Fs, Tasks, Alloc> {
   match open_file(\"a\") {
     .ok(f) {
       test_ready(5)
@@ -257,7 +257,7 @@ fn hold() -> u64 <fs, task, alloc> {
   }
 }
 
-fn make() -> u64 <fs, task, alloc> {
+fn make() -> u64 <Fs, Tasks, Alloc> {
   match create_file(\"b\") {
     .ok(f) {
       test_ready(6)
@@ -268,7 +268,7 @@ fn make() -> u64 <fs, task, alloc> {
   }
 }
 
-fn run() -> u64 <fs, diverge, alloc> {
+fn run() -> u64 <Fs, Diverge, Alloc> {
   with test_scheduler_with_io(0, [])
   _ = spawn { hold() }
   _ = spawn { make() }
@@ -276,8 +276,8 @@ fn run() -> u64 <fs, diverge, alloc> {
   1
 }
 
-fn telling[T](body: fn() -> T <fs>) -> T <fs, console, alloc> {
-  fs(
+fn telling[T](body: fn() -> T <Fs>) -> T <Fs, Console, Alloc> {
+  Fs(
     open_file: fn(path) { open_file(path) },
     create_file: fn(path, mode) { create_file(path, mode: mode) },
     close_read: fn(f) {
@@ -295,7 +295,7 @@ fn telling[T](body: fn() -> T <fs>) -> T <fs, console, alloc> {
   )
 }
 
-fn main() <console, alloc, diverge, fs> {
+fn main() <Console, Alloc, Diverge, Fs> {
   with memory_fs([MemoryFile(path: \"a\", bytes: [1])])
   with telling()
   print(\"{run()}\")

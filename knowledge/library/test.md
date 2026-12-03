@@ -37,4 +37,4 @@ pub struct Sides {
 }
 ```
 
-A `Failed` holds the file of the `expect`, its line and column, and the check as it is written. When the check is a comparison, with `==`, `!=`, `<`, `<=`, `>`, or `>=`, `sides` holds what each side was, as `repr` writes it, and each side is worked out once. Any other check, `not (a == b)` among them, has no sides. A test that lists no `alloc` can fail: the failure asks for its memory under a handler of its own.
+A `Failed` holds the file of the `expect`, its line and column, and the check as it is written. When the check is a comparison, with `==`, `!=`, `<`, `<=`, `>`, or `>=`, `sides` holds what each side was, as `repr` writes it, and each side is worked out once. Any other check, `not (a == b)` among them, has no sides. A test that lists no `Alloc` can fail: the failure asks for its memory under a handler of its own.

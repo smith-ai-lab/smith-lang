@@ -97,7 +97,7 @@ fn uses(lines: &[(&str, String)]) -> String {
 }
 
 /// What the one file that holds every module and the main imports.
-const ONE_FILE_USES: &str = "use std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\n\n";
+const ONE_FILE_USES: &str = "use std.console (Console, print)\nuse std.int (wrapping_add, wrapping_mul)\n\n";
 
 /// The items of the module `i`. Written as a file of the module, each item
 /// that others use is `pub`, the struct has a private field, and the module
@@ -149,7 +149,7 @@ fn main_text(t: &Tree, with_uses: bool) -> String {
     let mut text = String::new();
     if with_uses {
         let mut lines = vec![
-            ("std.console", "console, print".to_string()),
+            ("std.console", "Console, print".to_string()),
             ("std.int", "wrapping_add".to_string()),
         ];
         for (i, (name, _)) in t.modules.iter().enumerate() {
@@ -158,7 +158,7 @@ fn main_text(t: &Tree, with_uses: bool) -> String {
         text += &uses(&lines);
     }
     let [a, b, c] = t.args;
-    text += "fn helper(n: i32) -> i32 { wrapping_add(n, 7) }\n\nfn main() <console, alloc> {\n";
+    text += "fn helper(n: i32) -> i32 { wrapping_add(n, 7) }\n\nfn main() <Console, Alloc> {\n";
     for i in 0..t.modules.len() {
         text += &format!(
             "  print(\"{{f{i}({a})}} {{sum{i}(make{i}({b}))}} {{make{i}({c}).a}} {{val{i}(.two({a}))}} {{val{i}(.one)}} {{t{i}(make{i}({b}))}} {{mix{i}({c})}} {{helper({a})}}\")\n"
@@ -230,10 +230,10 @@ struct Placed {
 
 fn placed(m: &Mistake) -> Placed {
     let pad = "\n".repeat(m.pad);
-    let head = "use geo (S0, make0)\nuse std.console (console, print)\nuse util.math (T1, t1)\n\n";
+    let head = "use geo (S0, make0)\nuse std.console (Console, print)\nuse util.math (T1, t1)\n\n";
     let head_with_bits =
-        "use geo (S0, make0)\nuse std.console (console, print)\nuse util.math (T1, t1)\n\n";
-    let body = |code: &str| format!("fn main() <console> {{\n{code}  print(\"x\")\n}}\n");
+        "use geo (S0, make0)\nuse std.console (Console, print)\nuse util.math (T1, t1)\n\n";
+    let body = |code: &str| format!("fn main() <Console> {{\n{code}  print(\"x\")\n}}\n");
     let plain = |main: String, at: Pos, mentions: &'static [&'static str]| Placed {
         main,
         modules: vec![("geo", GEO.to_string()), ("util.math", MATH.to_string())],
@@ -244,17 +244,17 @@ fn placed(m: &Mistake) -> Placed {
     match m.which {
         0 => {
             let before = format!("{pad}use geo (make0)\nuse ");
-            let main = format!("{before}ghost.deep (x)\nuse std.console (console, print)\n\n{}", body(""));
+            let main = format!("{before}ghost.deep (x)\nuse std.console (Console, print)\n\n{}", body(""));
             plain(main, pos_after(&before), &["ghost.deep"])
         }
         1 => {
             let before = format!("{pad}use geo (make0, ");
-            let main = format!("{before}secret)\nuse std.console (console, print)\n\n{}", body(""));
+            let main = format!("{before}secret)\nuse std.console (Console, print)\n\n{}", body(""));
             plain(main, pos_after(&before), &["secret"])
         }
         2 => {
             let before = format!("{pad}use geo (");
-            let main = format!("{before}nothing_there)\nuse std.console (console, print)\n\n{}", body(""));
+            let main = format!("{before}nothing_there)\nuse std.console (Console, print)\n\n{}", body(""));
             plain(main, pos_after(&before), &["nothing_there"])
         }
         3 => {
@@ -265,7 +265,7 @@ fn placed(m: &Mistake) -> Placed {
                 "{pad}{before}geo (f0)\n\npub fn t1(n: i32) -> i32 {{ f0(n) }}\n"
             );
             Placed {
-                main: format!("use geo (f0)\nuse std.console (console, print)\n\n{}", body("")),
+                main: format!("use geo (f0)\nuse std.console (Console, print)\n\n{}", body("")),
                 modules: vec![("geo", geo), ("util.math", math)],
                 module: Some("util/math.smith"),
                 at: pos_after(&format!("{pad}{before}")),
@@ -273,35 +273,35 @@ fn placed(m: &Mistake) -> Placed {
             }
         }
         4 => {
-            let before = format!("{pad}{head}{}", "fn main() <console> {\n  n = make0(1).");
+            let before = format!("{pad}{head}{}", "fn main() <Console> {\n  n = make0(1).");
             let main = format!("{before}b\n  print(\"x\")\n}}\n");
             plain(main, pos_after(&before), &["`b`"])
         }
         5 => {
-            let before = format!("{pad}{head}fn main() <console> {{\n  s = ");
+            let before = format!("{pad}{head}fn main() <Console> {{\n  s = ");
             let main = format!("{before}S0(a: 1, b: 2)\n  print(\"x\")\n}}\n");
             plain(main, pos_after(&before), &["S0"])
         }
         6 => {
-            let before = format!("{pad}{head}fn main() <console> {{\n  mut s = make0(1)\n  s.");
+            let before = format!("{pad}{head}fn main() <Console> {{\n  mut s = make0(1)\n  s.");
             let main = format!("{before}b = 3\n  print(\"x\")\n}}\n");
             plain(main, pos_after(&before), &["`b`"])
         }
         8 => {
             // A `pub` field is read from another module and assigned only in
             // its own.
-            let before = format!("{pad}{head}fn main() <console> {{\n  mut s = make0(1)\n  s.");
+            let before = format!("{pad}{head}fn main() <Console> {{\n  mut s = make0(1)\n  s.");
             let main = format!("{before}a = s.a\n  print(\"x\")\n}}\n");
             plain(main, pos_after(&before), &["`a`", "`geo`"])
         }
         9 => {
-            let before = format!("{pad}use geo (wrap0)\nuse std.console (console, print)\n\nfn main() <console> {{\n  mut w = wrap0(1)\n  w.");
+            let before = format!("{pad}use geo (wrap0)\nuse std.console (Console, print)\n\nfn main() <Console> {{\n  mut w = wrap0(1)\n  w.");
             let main = format!("{before}inner.a = 3\n  print(\"x\")\n}}\n");
             plain(main, pos_after(&before), &["`inner`", "`geo`"])
         }
         10 => {
             let before = format!(
-                "{pad}{head_with_bits}fn zero(n: mut i32) {{\n  n = 0\n}}\n\nfn main() <console> {{\n  mut s = make0(1)\n  zero(mut s."
+                "{pad}{head_with_bits}fn zero(n: mut i32) {{\n  n = 0\n}}\n\nfn main() <Console> {{\n  mut s = make0(1)\n  zero(mut s."
             );
             let main = format!("{before}a)\n  print(\"x\")\n}}\n");
             plain(main, pos_after(&before), &["`a`", "`geo`"])
@@ -365,7 +365,7 @@ fn project_a_file_nothing_reaches_is_never_read_by_a_build_and_is_checked() {
                 "use geo (f0)\nuse geo (f0)\n",
             ][kind];
             let wrong = format!("{}{bad}", "\n".repeat(pad));
-            let main = "use geo (f0)\nuse std.console (console, print)\n\nfn main() <console, alloc> {\n  print(\"{f0(1)}\")\n}\n";
+            let main = "use geo (f0)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(\"{f0(1)}\")\n}\n";
             let reached = [("geo", GEO)];
             let with = [("geo", GEO), ("extra.stray", wrong.as_str())];
             assert_eq!(
@@ -404,8 +404,8 @@ fn write_project(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
     dir
 }
 
-const MAIN_ENTRY: &str = "use db.transaction (Transaction, begin, commit)\nuse std.console (console, print)\n\n\
-    fn main() <console> {\n  t = begin(41)\n  if commit(t) == 42 { print(\"committed\") } else { print(\"lost\") }\n}\n";
+const MAIN_ENTRY: &str = "use db.transaction (Transaction, begin, commit)\nuse std.console (Console, print)\n\n\
+    fn main() <Console> {\n  t = begin(41)\n  if commit(t) == 42 { print(\"committed\") } else { print(\"lost\") }\n}\n";
 
 const TRANSACTION: &str = "use std.int (wrapping_add)\n\n\
     pub struct Transaction {\n  id: i32\n}\n\n\

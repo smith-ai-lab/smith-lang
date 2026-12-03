@@ -38,18 +38,18 @@ fn errors(source: &str, modules: &[(&str, &str)]) -> Vec<Error> {
 
 /// The module of the page: `record` is the module's own, and `pay` and `audit`
 /// are what other modules use.
-const LEDGER: &str = "use std.console (console, print)\n\n\
+const LEDGER: &str = "use std.console (Console, print)\n\n\
     pub effect ledger {\n  fn record(line: str)\n}\n\n\
-    pub fn pay(amount: Nat) <ledger, alloc> {\n  record(\"paid {amount}\")\n}\n\n\
-    pub fn audit[T](body: fn() -> T <ledger>) -> T <console> {\n  \
+    pub fn pay(amount: Nat) <ledger, Alloc> {\n  record(\"paid {amount}\")\n}\n\n\
+    pub fn audit[T](body: fn() -> T <ledger>) -> T <Console> {\n  \
     ledger(record: fn(line) { print(line) }, body: body)\n}\n";
 
 /// Another module imports `ledger`, writes `<ledger>`, calls `pay`, and runs
 /// under `audit`: what is recorded is what the functions of the ledger record.
 fn the_ledger_of_the_page_is_called_and_handled_by_its_own_module_and_used_by_another() {
-    let source = "use std.console (console)\nuse app.ledger (ledger, pay, audit)\n\n\
-        fn twice() <ledger, alloc> {\n  pay(1)\n  pay(2)\n}\n\n\
-        fn main() <console, alloc> {\n  audit() {\n    twice()\n  }\n}\n";
+    let source = "use std.console (Console)\nuse app.ledger (ledger, pay, audit)\n\n\
+        fn twice() <ledger, Alloc> {\n  pay(1)\n  pay(2)\n}\n\n\
+        fn main() <Console, Alloc> {\n  audit() {\n    twice()\n  }\n}\n";
     let found = errors(source, &[("app.ledger", LEDGER)]);
     assert!(found.is_empty(), "{found:?}");
     let program = lower_project(source.as_bytes(), &[("app.ledger", LEDGER)]).expect("builds");
@@ -60,8 +60,8 @@ fn the_ledger_of_the_page_is_called_and_handled_by_its_own_module_and_used_by_an
 /// another module are each refused, once, at the place that names it.
 fn a_call_an_import_and_a_handler_of_a_private_operation_from_another_module_are_one_error_each() {
     let modules = [("app.ledger", LEDGER)];
-    let imported = "use std.console (console)\nuse app.ledger (ledger, record)\n\n\
-        fn main() <console> {\n}\n";
+    let imported = "use std.console (Console)\nuse app.ledger (ledger, record)\n\n\
+        fn main() <Console> {\n}\n";
     let found = errors(imported, &modules);
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].message, "`record` is private to `app.ledger`");
@@ -71,17 +71,17 @@ fn a_call_an_import_and_a_handler_of_a_private_operation_from_another_module_are
         Some("write `pub` before `record` in `app/ledger.smith`")
     );
 
-    let called = "use std.console (console)\nuse app.ledger (ledger, audit)\n\n\
-        fn note() <ledger, alloc> {\n  record(\"x\")\n}\n\n\
-        fn main() <console, alloc> {\n  audit() {\n    note()\n  }\n}\n";
+    let called = "use std.console (Console)\nuse app.ledger (ledger, audit)\n\n\
+        fn note() <ledger, Alloc> {\n  record(\"x\")\n}\n\n\
+        fn main() <Console, Alloc> {\n  audit() {\n    note()\n  }\n}\n";
     let found = errors(called, &modules);
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].pos.line, 5, "{found:?}");
 
-    let handled = "use std.console (console)\nuse app.ledger (ledger)\n\n\
+    let handled = "use std.console (Console)\nuse app.ledger (ledger)\n\n\
         fn quiet[T](body: fn() -> T <ledger>) -> T {\n  \
         ledger(record: fn(line) { }, body: body)\n}\n\n\
-        fn main() <console> {\n  quiet() { }\n}\n";
+        fn main() <Console> {\n  quiet() { }\n}\n";
     let found = errors(handled, &modules);
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].pos.line, 5, "{found:?}");

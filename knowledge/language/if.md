@@ -21,13 +21,13 @@ fn relu(x: f32) -> f32 {
 `relu(-2.0)` is `0.0` and `relu(3.0)` is `3.0`. The condition comes after `if`, with no parentheses, and the blocks are in braces. An `if` is an expression, so it may stand anywhere a value may: as the last line of a function, as an argument, or as the value of a [binding](bindings.md).
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 fn sign(n: i32) -> str {
   if n < 0 { "negative" } else { "not negative" }
 }
 
-fn main() <console> {
+fn main() <Console> {
   word = if sign(-3) == "negative" { "yes" } else { "no" }
   print(word)
   print(sign(4))
@@ -41,9 +41,9 @@ This prints `yes` and then `not negative`.
 A condition is a `bool`, such as what `<`, `<=`, `>`, `>=`, `==`, and `!=` give. Anything else is refused.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   if 1 { print("x") }
 }
 ```
@@ -55,9 +55,9 @@ This gives "this is a number, where a `bool` is needed". A name of another type 
 With an `else`, the `if` gives what the block that ran gives, so both blocks give the same type.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   word = if true { "a" } else { true }
   print(word)
 }
@@ -76,13 +76,13 @@ This gives "this is a number, where text is needed".
 Blocks that give whole numbers give the smallest range that holds the values of both, as each block's value is accepted by that range with nothing written.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 fn pick(c: bool, x: 0..256) -> 0..256 {
   if c { 1 } else { x }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   y = if true { 1 } else { 300 }
   print("{pick(false, 7)} {y}")
 }
@@ -95,9 +95,9 @@ This prints `7 1`. In `pick` the blocks give a `1..2` and a `0..256`, so the `if
 An `if` with no `else` gives `()`, and its block ends in `()`, since what the block gives is not read. It is for what its block does.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   if true { print("shown") }
   if false { print("hidden") }
 }
@@ -129,9 +129,9 @@ This gives "this gives a `Result[str, str]`, which nothing uses, so a failure wo
 A block may assign to a [`mut`](mut.md) of the function around it, which is how a block does something to the function. The name it assigns is the one defined outside.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   mut word = "a"
   if true { word = "b" } else { word = "c" }
   print(word)
@@ -159,9 +159,9 @@ The `else` is written on the line where the block before it ends. On a line of i
 `not`, `and`, and `or` combine conditions into one. They take `bool`s and give a `bool`, and any other operand is refused: `if not "a" { ... }` gives "this gives text, where a `bool` is needed".
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   a = true
   b = false
   print(if a and not b { "yes" } else { "no" })
@@ -175,9 +175,9 @@ This prints `yes`, `no`, and `yes`.
 `not` binds most tightly, then `and`, then `or`, so `a or b and c` means `a or (b and c)`. Parentheses group the other way, as in `(a or b) and c`.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   a = true
   b = false
   c = false
@@ -191,14 +191,14 @@ This prints `yes`, then `no`.
 `and` and `or` evaluate their right side only when the left side has not settled the answer. `and` stops at a `false`, and `or` stops at a `true`. So a right side that prints shows whether it ran.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn loud(text: str, answer: bool) -> bool <console> {
+fn loud(text: str, answer: bool) -> bool <Console> {
   print(text)
   answer
 }
 
-fn main() <console> {
+fn main() <Console> {
   if loud("one", false) and loud("two", true) { print("both") }
   if loud("three", true) or loud("four", true) { print("either") }
 }

@@ -1,7 +1,7 @@
-use std.console (console, print)
+use std.console (Console, print)
 use std.int (saturating_add, saturating_mul, wrapping_sub)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   least: Int = -9_223_372_036_854_775_808
   greatest: u64 = 0xffff_ffff_ffff_ffff
   print("{least} {greatest} {Repr.repr(least)}")

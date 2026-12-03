@@ -85,14 +85,14 @@ The files are a tour. Read them in the order below: each one uses only what the 
 ## Loops
 
 - [loop.md](loop.md): `loop` over a range, which runs a block once for each number in order, the type of its counter, `break`, and what `arith` knows inside it.
-- [open-loop.md](open-loop.md): `loop` with no range, which runs until `break` and carries `diverge`, and `loop decreases`, which is proven to end.
+- [open-loop.md](open-loop.md): `loop` with no range, which runs until `break` and carries `Diverge`, and `loop decreases`, which is proven to end.
 - [iterate.md](iterate.md): the `Iterate` trait, which makes a type loopable, how `loop v in x` calls its `each`, and `Flow`, by which a loop is stopped.
 
 ## Proofs
 
 - [arith.md](arith.md): what the `arith` procedure proves by itself and from what, what it cannot decide, and what the compiler says when it cannot prove.
 - [contracts.md](contracts.md): `requires` and `ensures` on a function, what the caller owes and what the function gives.
-- [termination.md](termination.md): every function ends unless it carries `diverge`, and `decreases` on a function that calls itself.
+- [termination.md](termination.md): every function ends unless it carries `Diverge`, and `decreases` on a function that calls itself.
 - [proof-fields.md](proof-fields.md): a struct that holds a proof, `Pos`, an index that travels as a range `0..n`, and a fact kept in a type for every round of a loop.
 - [check.md](check.md): `check`, which gives a proof of outside data when a test passes, and a failure that is returned.
 - [proof-functions.md](proof-functions.md): a proof passed, returned, and held, and a predicate as a function that returns `bool`.
@@ -103,7 +103,7 @@ The files are a tour. Read them in the order below: each one uses only what the 
 ## Memory and recursion
 
 - [buffers.md](buffers.md): when an array gets a buffer and when it fuses into the code that reads it.
-- [arenas.md](arenas.md): the `alloc` effect, which data of a size known only at run time carries, and `with arena()`.
+- [arenas.md](arenas.md): the `Alloc` effect, which data of a size known only at run time carries, and `with arena()`.
 - [recursion.md](recursion.md): a tail call as a loop, other recursion with its frames in an arena, and why the stack cannot overflow.
 - [recursive-types.md](recursive-types.md): a type that contains itself, which is how a tree is written, and a graph as a collection plus indices.
 
@@ -132,7 +132,7 @@ The files are a tour. Read them in the order below: each one uses only what the 
 ## The system outside
 
 - [foreign.md](foreign.md): a foreign declaration with a C signature, called directly in the C calling convention, reaching the operating system and its libraries only.
-- [foreign-effect.md](foreign-effect.md): why `foreign` cannot be handled away, how a foreign call is kept behind an effect, and how `print` carries `console` alone.
+- [foreign-effect.md](foreign-effect.md): why `foreign` cannot be handled away, how a foreign call is kept behind an effect, and how `print` carries `Console` alone.
 - [system-frameworks.md](system-frameworks.md): how AppKit and UIKit are reached through the Objective-C runtime's C functions, and how the OS calls back in.
 
 ## Modules and projects

@@ -13,9 +13,9 @@ built:
 `mut` defines a local that can change. `mut x = e` is a [binding](bindings.md) that may be given a new value later.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   mut word = "first"
   print(word)
   word = "second"
@@ -36,9 +36,9 @@ A `mut` may state its type, as a binding does: `mut word: str = "first"`. It alw
 A `mut` has one type, so a new value of another type is refused. The range of a whole number is part of its type, as the next section says.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   mut word = "a"
   word = 5
   print(word)
@@ -54,9 +54,9 @@ A name is never defined where it can already be used, `mut` or not. `mut word = 
 A `mut` with no stated type has the range that its body gives it: the smallest that holds every value it is given, as [Inference](inference.md) says. A value that its use does not hold is refused, with the range inferred, where it was inferred from, and the use that needs less.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut level: 0..101 = 0
   level = 100
   print("{level}")
@@ -81,9 +81,9 @@ fn grow(start: f32, rate: f32) -> f32 {
 `grow(10.0, 0.5)` is `16.0`. With a whole number, `n += 1` is `n = n + 1`, and the result enters the range of `n`, as [Integer arithmetic](arithmetic.md#where-a-value-enters-a-narrower-range) says.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut n: 0..11 = 0
   n += 1
   print("{n}")

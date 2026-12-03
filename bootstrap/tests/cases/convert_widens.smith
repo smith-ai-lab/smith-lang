@@ -1,10 +1,10 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 fn widen(small: Byte) -> u32 { Convert.convert(small) }
 
 fn sign(small: i8) -> Int { Convert.convert(small) }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{widen(200)}")
   print("{sign(-5)}")
 }

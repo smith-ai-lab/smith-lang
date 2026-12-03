@@ -1,7 +1,7 @@
-use std.console (console, print)
+use std.console (Console, print)
 use std.int (saturating_add, wrapping_add)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   a: i32 = 40
   b: Byte = 250
   print("{a} {wrapping_add(b, 10)} {saturating_add(b, 10)}")

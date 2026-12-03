@@ -64,9 +64,9 @@ impl[T, U, R] Try[Flow[T, R], Flow[U, R], T] {
 `Iterate.each` is a function like any other, so it can be called with a lambda that gives a `Flow`, as a function that takes a function is in [Lambdas](lambdas.md). This prints `3` and `2`, and stops there.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   Iterate.each(Countdown(from: 3)) fn(v) {
     print("{v}")
     if v == 2 { .stop } else { .go }
@@ -92,17 +92,17 @@ fn largest(c: Countdown) -> i32 {
 
 The body is a lambda that cannot escape, as [Lambdas](lambdas.md) says of every lambda. So it is inlined, and a `loop` over a user type costs nothing extra.
 
-Its effects are checked where it is written, in the function that has the loop. A body that prints needs `console` in that function.
+Its effects are checked where it is written, in the function that has the loop. A body that prints needs `Console` in that function.
 
 ```
 use std.console (print)
 
-fn show(c: Countdown) <alloc> {
+fn show(c: Countdown) <Alloc> {
   loop v in c { print("{v}") }
 }
 ```
 
-This is refused, because `show` does not list `console`, which the `print` in the body needs.
+This is refused, because `show` does not list `Console`, which the `print` in the body needs.
 
 ## A walk over a tree
 

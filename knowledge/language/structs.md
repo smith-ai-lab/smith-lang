@@ -28,11 +28,11 @@ struct Rect {
 A struct is made by calling its name, with every field given by name. `.` reads a field.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 fn wider(a: Rect, b: Rect) -> bool { a.w > b.w }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   r = Rect(w: 3, h: 4)
   print("{r.w} {r.h}")
 }
@@ -79,7 +79,7 @@ A struct's fields are written one to a line. `struct Rect { w: i32, h: i32 }` is
 A field of a [`mut`](mut.md) can be assigned with `=`.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 fn widen(r: Rect, to: i32) -> Rect {
   mut wide = r
@@ -87,7 +87,7 @@ fn widen(r: Rect, to: i32) -> Rect {
   wide
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   r = Rect(w: 3, h: 4)
   w = widen(r, 9)
   print("{r.w} {w.w} {w.h}")
@@ -101,9 +101,9 @@ The other forms of assignment, `+=`, `-=`, `*=`, and `/=`, work on a field as th
 A field that a [proof field](proof-fields.md#changing-a-field) or the type of another field names is not assigned: the value is built again. Assigning to a field of a name that is not a `mut` is refused, and so is assigning to a field in another module than the one that defines its struct, as [Building and changing a struct from another module](pub.md#building-and-changing-a-struct-from-another-module) says.
 
 ```
-use std.console (console)
+use std.console (Console)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   r = Rect(w: 3, h: 4)
   r.w = 5
 }
@@ -116,14 +116,14 @@ This gives "`r` is not a `mut`, so it cannot be assigned to", with the fix "decl
 A field may have a default, written after its type with `=`, as a [parameter's](functions.md) is. A default is a fixed value, and any field may have one, wherever it stands. Construction may then leave the field out.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Border {
   width: i32 = 1
   inset: i32 = 0
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   thin = Border()
   wide = Border(width: 4)
   print("{thin.width} {thin.inset} {wide.width} {wide.inset}")
@@ -133,14 +133,14 @@ fn main() <console, alloc> {
 This prints `1 0 4 0`. A field that comes after one with a default may have none, because fields are always given by name.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Margin {
   width: i32 = 1
   inset: i32
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   a = Margin(inset: 2)
   b = Margin(width: 4, inset: 3)
   print("{a.width} {a.inset} {b.width} {b.inset}")
@@ -181,7 +181,7 @@ A top-level value with no type is refused, at its name: `unit = Rect(w: 1, h: 1)
 
 A top-level value is fixed. It is worked out when the program is built and kept in the executable, so it costs nothing when the program starts, and it cannot be assigned, as no name that is not a `mut` can.
 
-It is made of literals, structs, enums, tuples, lists, other top-level values, and calls of functions that carry no effect. A list is allowed, though building one in a function needs `alloc`, since here the compiler builds it.
+It is made of literals, structs, enums, tuples, lists, other top-level values, and calls of functions that carry no effect. A list is allowed, though building one in a function needs `Alloc`, since here the compiler builds it.
 
 ```
 keywords: List[str] = ["fn", "if", "else", "loop", "match"]
@@ -191,7 +191,7 @@ fn area(r: Rect) -> Int { r.w * r.h }
 unit_area: Int = area(unit)
 ```
 
-A top-level value that needs an effect is refused: one that prints, reads a file, or calls a function that carries `diverge`. So is one that is defined by itself, directly or through another. What a program must do when it starts, it does in `main`, where its effects are in the signature. What a build must read from the project's files, a [build step](build-steps.md) reads.
+A top-level value that needs an effect is refused: one that prints, reads a file, or calls a function that carries `Diverge`. So is one that is defined by itself, directly or through another. What a program must do when it starts, it does in `main`, where its effects are in the signature. What a build must read from the project's files, a [build step](build-steps.md) reads.
 
 ## The forms
 

@@ -21,9 +21,9 @@ enum FsError {
 A program that reacts to a failure matches the case. One that only reports it does not look inside.
 
 ```
-use std.fs (fs, read_all, FsError)
+use std.fs (Fs, read_all, FsError)
 
-fn load(path: str) -> Result[List[Byte], FsError] <fs, alloc> {
+fn load(path: str) -> Result[List[Byte], FsError] <Fs, Alloc> {
   match read_all(path) {
     .ok(bytes) { .ok(bytes) }
     .err(e) {
@@ -52,10 +52,10 @@ Each error type has a `Fmt`, so `"{e}"` is a line a person reads: what it was gi
 A [`main`](../language/main.md) that returns a `Result` writes its error with this `Fmt`, so a program that reads its files with `try` says what failed with nothing more written.
 
 ```
-use std.console (console, print)
-use std.fs (fs, read_all, write_all, FsError)
+use std.console (Console, print)
+use std.fs (Fs, read_all, write_all, FsError)
 
-fn main() -> Result[(), FsError] <console, fs, alloc> {
+fn main() -> Result[(), FsError] <Console, Fs, Alloc> {
   bytes = try read_all("photo.jpg")
   try write_all("photo-copy.jpg", bytes)
   print("copied {bytes.size} bytes")

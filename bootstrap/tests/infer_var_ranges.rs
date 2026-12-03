@@ -361,7 +361,7 @@ fn run(source: &str) -> Outcome {
 fn a_var_given_a_loops_counter_is_the_range_of_the_counter_and_a_use_of_it_that_fits_is_accepted() {
     let source = with_header(
         "fn small(x: 0..10) -> 0..10 { x }\n\n\
-         fn main() <console, alloc> {\n  mut last = 0\n  loop i in 0..5 { last = i }\n  print(\"{small(last)}\")\n}\n"
+         fn main() <Console, Alloc> {\n  mut last = 0\n  loop i in 0..5 { last = i }\n  print(\"{small(last)}\")\n}\n"
             .to_string(),
     );
     assert_eq!(
@@ -378,7 +378,7 @@ fn a_var_given_a_loops_counter_is_the_range_of_the_counter_and_a_use_of_it_that_
 /// inferred, and is refused at the assignment, with the range to state.
 fn a_var_that_a_loop_gives_itself_times_a_number_is_refused_at_the_assignment_with_the_range_to_state() {
     let source = with_header(
-        "fn main() <console, alloc> {\n  mut sum = 0\n  loop i in 0..5 { sum = sum * 2 }\n  print(\"{sum}\")\n}\n"
+        "fn main() <Console, Alloc> {\n  mut sum = 0\n  loop i in 0..5 { sum = sum * 2 }\n  print(\"{sum}\")\n}\n"
             .to_string(),
     );
     let errors = lower(source.as_bytes()).expect_err("a mut changed by itself");
@@ -423,7 +423,7 @@ fn turns(g: &mut Gen) -> Vec<Turn> {
 /// program that is refused, and the program prints what the steps give.
 fn every_generated_body_that_gives_a_var_loop_counters_and_numbers_is_accepted_and_prints_what_the_steps_give() {
     generate::check(63, 60, turns, |steps| {
-        let mut source = String::from("fn main() <console, alloc> {\n  mut v = 0\n");
+        let mut source = String::from("fn main() <Console, Alloc> {\n  mut v = 0\n");
         let (mut held, mut expected) = (0i128, String::new());
         for step in steps {
             match step {
@@ -459,7 +459,7 @@ fn every_generated_body_that_gives_a_var_loop_counters_and_numbers_is_accepted_a
 /// the `mut` has so far is said in neither.
 fn a_var_changed_by_itself_in_a_loop_is_refused_beside_every_other_error_of_the_program() {
     let source = with_header(
-        "fn main() <console> {\n  mut sum = 0\n  loop i in 0..5 { sum = sum * 2 }\n  print(\"{sum}\")\n}\n"
+        "fn main() <Console> {\n  mut sum = 0\n  loop i in 0..5 { sum = sum * 2 }\n  print(\"{sum}\")\n}\n"
             .to_string(),
     );
     let errors = lower(source.as_bytes()).expect_err("two mistakes");
@@ -474,7 +474,7 @@ fn a_var_changed_by_itself_in_a_loop_is_refused_beside_every_other_error_of_the_
     assert!(
         errors
             .iter()
-            .any(|e| e.pos.line == print && e.message.contains("`alloc`")),
+            .any(|e| e.pos.line == print && e.message.contains("`Alloc`")),
         "{errors:?} for\n{source}"
     );
     assert!(
@@ -506,7 +506,7 @@ fn a_list_or_an_option_written_with_nothing_is_what_stating_the_type_its_uses_ne
             *p.numbers.iter().max().expect("a number"),
         );
         let body = |declared: &str| {
-            let mut out = format!("fn main() <console, alloc> {{\n  mut xs{declared} = []\n");
+            let mut out = format!("fn main() <Console, Alloc> {{\n  mut xs{declared} = []\n");
             for n in &p.numbers {
                 out.push_str(&format!("  push(mut xs, {n})\n"));
             }
@@ -537,7 +537,7 @@ fn a_list_and_an_option_written_with_nothing_are_settled_by_what_they_are_given_
          fn total(xs: List[0..256]) -> Nat { xs.size }\n\n\
          fn used() -> Nat {\n  xs = []\n  total(xs)\n}\n\n\
          fn pick(c: bool) -> Option[Nat] {\n  mut o = .none\n  if c { o = .some(7) }\n  o\n}\n\n\
-         fn main() <console, alloc> {\n  mut ys = []\n  push(mut ys, 3)\n  push(mut ys, 200)\n  \
+         fn main() <Console, Alloc> {\n  mut ys = []\n  push(mut ys, 3)\n  push(mut ys, 200)\n  \
          print(\"{used()} {ys.size} {pick(true)} {pick(false)}\")\n}\n"
             .to_string(),
     );
@@ -581,7 +581,7 @@ fn prints(source: &str, said: &str) {
 /// the counter, and the program prints the number of rounds.
 fn a_list_written_with_nothing_that_a_loop_counter_is_pushed_to_has_the_range_of_the_counter() {
     prints(
-        "use std.list (push)\n\nfn main() <console, alloc> {\n  mut xs = []\n  \
+        "use std.list (push)\n\nfn main() <Console, Alloc> {\n  mut xs = []\n  \
          loop i in 0..5 { push(mut xs, i) }\n  print(\"{xs.size}\")\n}\n",
         "5\n",
     );
@@ -593,12 +593,12 @@ fn a_list_written_with_nothing_that_a_loop_counter_is_pushed_to_has_the_range_of
 fn a_list_or_a_var_with_a_written_range_that_a_loop_counter_is_given_to_may_end_the_loop_one_above_it()
  {
     prints(
-        "use std.list (push)\n\nfn main() <console, alloc> {\n  mut xs: List[0..5] = []\n  \
+        "use std.list (push)\n\nfn main() <Console, Alloc> {\n  mut xs: List[0..5] = []\n  \
          loop i in 0..5 { push(mut xs, i) }\n  print(\"{xs.size}\")\n}\n",
         "5\n",
     );
     prints(
-        "fn main() <console, alloc> {\n  mut last: 0..5 = 0\n  loop i in 0..5 { last = i }\n  \
+        "fn main() <Console, Alloc> {\n  mut last: 0..5 = 0\n  loop i in 0..5 { last = i }\n  \
          print(\"{last}\")\n}\n",
         "4\n",
     );
@@ -609,7 +609,7 @@ fn a_list_or_a_var_with_a_written_range_that_a_loop_counter_is_given_to_may_end_
 fn a_push_of_the_program_is_not_the_push_that_settles_a_list() {
     let source = with_header(
         "fn push(xs: take List[Byte], n: 0..10) -> List[Byte] { xs }\n\n\
-         fn main() <console, alloc> {\n  mut xs = []\n  xs = push(xs, 300)\n  \
+         fn main() <Console, Alloc> {\n  mut xs = []\n  xs = push(xs, 300)\n  \
          print(\"{xs.size}\")\n}\n"
             .to_string(),
     );
@@ -629,13 +629,13 @@ fn a_push_of_the_program_is_not_the_push_that_settles_a_list() {
 /// it has, what it was inferred from and where, and what the use needs.
 fn a_list_pushed_to_for_another_name_is_settled_and_a_use_that_needs_less_says_what_was_inferred() {
     prints(
-        "use std.list (push)\n\nfn main() <console, alloc> {\n  mut xs = []\n  \
+        "use std.list (push)\n\nfn main() <Console, Alloc> {\n  mut xs = []\n  \
          push(mut xs, 4)\n  ys = xs\n  print(\"{ys.size}\")\n}\n",
         "1\n",
     );
     let source = with_header(
         "use std.list (push)\n\nfn small(xs: List[0..3]) -> Nat { xs.size }\n\n\
-         fn main() <alloc> {\n  mut xs = []\n  push(mut xs, 7)\n  n = small(xs)\n}\n"
+         fn main() <Alloc> {\n  mut xs = []\n  push(mut xs, 7)\n  n = small(xs)\n}\n"
             .to_string(),
     );
     let errors = lower(source.as_bytes()).expect_err("a list that is too wide");

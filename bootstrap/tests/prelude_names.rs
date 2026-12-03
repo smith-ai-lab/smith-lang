@@ -143,7 +143,7 @@ fn program(kind: usize, name: &str, mistake: bool) -> String {
     };
     let last = if mistake { "\n  print(nope)" } else { "" };
     format!(
-        "use std.console (console, print)\n\n{items}\nfn main() <console, alloc> {{\n  {shown}{last}\n}}\n"
+        "use std.console (Console, print)\n\n{items}\nfn main() <Console, Alloc> {{\n  {shown}{last}\n}}\n"
     )
 }
 

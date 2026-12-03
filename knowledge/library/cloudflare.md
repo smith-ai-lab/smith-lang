@@ -16,12 +16,12 @@ use std.project (Package, build)
 
 package: Package = Package(name: "notes")
 
-pub fn cloud() <http, alloc> {
+pub fn cloud() <Http, Alloc> {
   with durable()
   main()
 }
 
-pub fn deploy() -> Result[(), DeployError] <fs, alloc> {
+pub fn deploy() -> Result[(), DeployError] <Fs, Alloc> {
   module = try build(package, start: cloud, target: .wasm)
   try worker(module, to: "dist")
 }
@@ -33,7 +33,7 @@ After `smith deploy`, the folder `dist` holds the module, the file of JavaScript
 
 | Effect | Answered by |
 | --- | --- |
-| [`http`](http.md) | The Worker: each request Cloudflare hands it is a request of `http`, and what the program gives is its response. The deployment leaves `http` to it |
+| [`http`](http.md) | The Worker: each request Cloudflare hands it is a request of `Http`, and what the program gives is its response. The deployment leaves `http` to it |
 | [`store`](store.md) | `durable()`, which keeps each value in the storage of a Durable Object |
 | [`messages`](mcp.md) | `http`, through [`at`](http.md#a-server-of-messages-at-a-path), or the request itself for a program that is only a server of messages |
 
@@ -42,7 +42,7 @@ After `smith deploy`, the folder `dist` holds the module, the file of JavaScript
 ## What worker writes
 
 ```
-fn worker(module: Built, to: str) -> Result[(), DeployError] <fs, alloc>
+fn worker(module: Built, to: str) -> Result[(), DeployError] <Fs, Alloc>
   requires module.target == .wasm
 ```
 

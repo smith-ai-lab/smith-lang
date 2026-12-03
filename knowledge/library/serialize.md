@@ -14,7 +14,7 @@ built:
 `Serialize` is the trait by which a value describes its shape to a writer. The writer knows a format, such as JSON, and the value knows none.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 use std.json (to_json)
 
 struct Point {
@@ -22,7 +22,7 @@ struct Point {
   y: Int
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(to_json(Point(x: 3, y: 4)))
 }
 ```
@@ -35,13 +35,13 @@ This prints `{"x":3,"y":4}`. `Point` has `Serialize` without a line written for 
 
 ```
 trait Serialize[T] {
-  fn write[W: Writer](value: T, to: mut W) <alloc>
+  fn write[W: Writer](value: T, to: mut W) <Alloc>
 }
 ```
 
 The writer is changed in place, as [`mut`](../language/mut-parameters.md) says, so a value is written straight to where it goes, as `write(value, mut w)`, and nothing is built in between.
 
-Every function of `Serialize` and of `Writer` has the effect `alloc` and no other. A format writes into memory, and what is done with the bytes, sending them to a file or over a network, is done by whoever asked for them, with their own effects, so a writer does no input or output. A writer that asks for no memory writes `<alloc>` on its functions as its trait does, since an `impl` has the effects of its trait's function, and asks for none when it runs.
+Every function of `Serialize` and of `Writer` has the effect `Alloc` and no other. A format writes into memory, and what is done with the bytes, sending them to a file or over a network, is done by whoever asked for them, with their own effects, so a writer does no input or output. A writer that asks for no memory writes `<Alloc>` on its functions as its trait does, since an `impl` has the effects of its trait's function, and asks for none when it runs.
 
 ## The shapes
 
@@ -64,28 +64,28 @@ A value describes itself with twelve shapes and no others. A format is a type th
 
 ```
 trait Writer[W] {
-  fn boolean(w: mut W, value: bool) <alloc>
-  fn signed(w: mut W, value: Int) <alloc>
-  fn unsigned(w: mut W, value: u64) <alloc>
-  fn text(w: mut W, value: str) <alloc>
-  fn nothing(w: mut W) <alloc>
-  fn absent(w: mut W) <alloc>
-  fn present(w: mut W) <alloc>
-  fn sequence(w: mut W, size: Nat) <alloc>
-  fn end_sequence(w: mut W) <alloc>
-  fn tuple(w: mut W, size: Nat) <alloc>
-  fn end_tuple(w: mut W) <alloc>
-  fn structure(w: mut W, name: str, fields: Nat) <alloc>
-  fn field(w: mut W, name: str) <alloc>
-  fn end_structure(w: mut W) <alloc>
-  fn case(w: mut W, of: str, name: str, holds: bool) <alloc>
-  fn map(w: mut W, size: Nat) <alloc>
-  fn end_map(w: mut W) <alloc>
-  fn raw(w: mut W, of: str, bytes: Slice[Byte]) <alloc>
+  fn boolean(w: mut W, value: bool) <Alloc>
+  fn signed(w: mut W, value: Int) <Alloc>
+  fn unsigned(w: mut W, value: u64) <Alloc>
+  fn text(w: mut W, value: str) <Alloc>
+  fn nothing(w: mut W) <Alloc>
+  fn absent(w: mut W) <Alloc>
+  fn present(w: mut W) <Alloc>
+  fn sequence(w: mut W, size: Nat) <Alloc>
+  fn end_sequence(w: mut W) <Alloc>
+  fn tuple(w: mut W, size: Nat) <Alloc>
+  fn end_tuple(w: mut W) <Alloc>
+  fn structure(w: mut W, name: str, fields: Nat) <Alloc>
+  fn field(w: mut W, name: str) <Alloc>
+  fn end_structure(w: mut W) <Alloc>
+  fn case(w: mut W, of: str, name: str, holds: bool) <Alloc>
+  fn map(w: mut W, size: Nat) <Alloc>
+  fn end_map(w: mut W) <Alloc>
+  fn raw(w: mut W, of: str, bytes: Slice[Byte]) <Alloc>
 }
 ```
 
-`Writer` has a `float(w: mut W, value: f64) <alloc>` for the shape of a float, which is written once `f64` is built. `of` names the format that `bytes` are in, as `"json"` does for the text of a [`RawJson`](json.md#a-part-of-the-text-that-is-read-later). A writer of that format writes the bytes where they go, as one value, with nothing copied but the bytes into its output. Any other writer writes them as a text, as `text` does, so bytes are never put into a format they are not in. The bytes are a text until there is a format that is not text and a shape for bytes, so a writer is not given bytes that are not UTF-8. How a shape looks in the output is the format's to say: whether a case of an enum is a text or an object in JSON is said by `std.json`, and `Serialize` says only that it is a case.
+`Writer` has a `float(w: mut W, value: f64) <Alloc>` for the shape of a float, which is written once `f64` is built. `of` names the format that `bytes` are in, as `"json"` does for the text of a [`RawJson`](json.md#a-part-of-the-text-that-is-read-later). A writer of that format writes the bytes where they go, as one value, with nothing copied but the bytes into its output. Any other writer writes them as a text, as `text` does, so bytes are never put into a format they are not in. The bytes are a text until there is a format that is not text and a shape for bytes, so a writer is not given bytes that are not UTF-8. How a shape looks in the output is the format's to say: whether a case of an enum is a text or an object in JSON is said by `std.json`, and `Serialize` says only that it is a case.
 
 ## Given automatically
 
@@ -95,7 +95,7 @@ A struct, an enum, a tuple, a list, a slice, and an `Option` have `Serialize` wh
 use std.serialize (Serialize, Writer)
 
 impl Serialize[Point] {
-  fn write[W: Writer](value: Point, to: mut W) <alloc> {
+  fn write[W: Writer](value: Point, to: mut W) <Alloc> {
     structure(mut to, "Point", 2)
     field(mut to, "x")
     write(value.x, mut to)
@@ -134,7 +134,7 @@ struct Celsius {
 }
 
 impl Serialize[Celsius] {
-  fn write[W: Writer](value: Celsius, to: mut W) <alloc> { signed(mut to, value.degrees) }
+  fn write[W: Writer](value: Celsius, to: mut W) <Alloc> { signed(mut to, value.degrees) }
 }
 ```
 

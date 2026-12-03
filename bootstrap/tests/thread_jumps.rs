@@ -361,7 +361,7 @@ fn costs_what_the_arms_cost(context: Context) {
                 &function("f", kind, context, with_case),
                 &["f"],
                 &[0, 1, 2, 3, 4, 5, 6, 7, 8],
-                "console, alloc",
+                "Console, Alloc",
             );
             (shape(&source), source)
         };
@@ -389,7 +389,7 @@ fn kinds_program(g: &mut Gen) -> Program {
         }
     }
     let called: Vec<&str> = names.iter().map(|(n, ..)| n.as_str()).collect();
-    let source = with_main(declarations, &functions, &called, &xs, "console, alloc");
+    let source = with_main(declarations, &functions, &called, &xs, "Console, Alloc");
     let said = expected_lines(&xs, |x| {
         names
             .iter()
@@ -424,7 +424,7 @@ fn by_either(n: u64) -> u64 {
   if b { 1 } else { 2 }
 }
 ";
-    let source = with_main("", functions, &["by_number", "by_flag", "by_either"], &xs, "console, alloc");
+    let source = with_main("", functions, &["by_number", "by_flag", "by_either"], &xs, "Console, Alloc");
     let said = expected_lines(&xs, |x| {
         let k = if x < 3 { 1 } else { x - 3 };
         let number = match k {
@@ -452,7 +452,7 @@ enum Phase {
   stop
 }
 
-fn run(n: u64) -> u64 <diverge> {
+fn run(n: u64) -> u64 <Diverge> {
   mut phase: Phase = .up
   mut total: u64 = 0
   mut rounds: u64 = 0
@@ -474,7 +474,7 @@ fn run(n: u64) -> u64 <diverge> {
   total
 }
 ";
-    let source = with_main("", functions, &["run"], &xs, "console, alloc, diverge");
+    let source = with_main("", functions, &["run"], &xs, "Console, Alloc, Diverge");
     let said = expected_lines(&xs, |x| {
         let (mut up, mut total, mut rounds) = (true, 0u64, 0u64);
         // `n` rounds, but at least one, as the test is made after the first.
@@ -497,7 +497,7 @@ fn read_again_program(g: &mut Gen) -> Program {
     let xs = numbers(g);
     let declarations = "enum Shape {\n  circle: u64\n  square: u64\n  none\n}\n";
     let functions = "\
-fn describe(n: u64) -> u64 <console, alloc> {
+fn describe(n: u64) -> u64 <Console, Alloc> {
   s: Shape = if n < 3 { .circle(n) } else { .none }
   r: u64 = match s {
     .circle(v) { wrapping_add(v, 1) }
@@ -508,7 +508,7 @@ fn describe(n: u64) -> u64 <console, alloc> {
   r
 }
 ";
-    let source = with_main(declarations, functions, &["describe"], &xs, "console, alloc");
+    let source = with_main(declarations, functions, &["describe"], &xs, "Console, Alloc");
     let said = expected_lines(&xs, |x| {
         if x < 3 {
             vec![format!(".circle({x})"), (x + 1).to_string()]
@@ -524,7 +524,7 @@ fn describe(n: u64) -> u64 <console, alloc> {
 fn effects_program(g: &mut Gen) -> Program {
     let xs = numbers(g);
     let functions = "\
-fn shown(e: Option[u64]) -> u64 <console, alloc> {
+fn shown(e: Option[u64]) -> u64 <Console, Alloc> {
   print(\"seen\")
   match e {
     .some(v) { v }
@@ -532,11 +532,11 @@ fn shown(e: Option[u64]) -> u64 <console, alloc> {
   }
 }
 
-fn once(n: u64) -> u64 <console, alloc> {
+fn once(n: u64) -> u64 <Console, Alloc> {
   shown(if n < 3 { .some(n) } else { .none })
 }
 
-fn pushed(n: u64) -> u64 <alloc> {
+fn pushed(n: u64) -> u64 <Alloc> {
   mut l: List[u64] = [0]
   e: Option[u64] = if n < 3 { .some(n) } else { .none }
   push(mut l, wrapping_add(n, 5))
@@ -548,7 +548,7 @@ fn pushed(n: u64) -> u64 <alloc> {
   wrapping_add(wrapping_mul(r, 1000), last)
 }
 ";
-    let source = with_main("", functions, &["once", "pushed"], &xs, "console, alloc");
+    let source = with_main("", functions, &["once", "pushed"], &xs, "Console, Alloc");
     let said = expected_lines(&xs, |x| {
         let r = if x < 3 { x } else { 7 };
         vec!["seen".to_string(), r.to_string(), (r * 1000 + x + 5).to_string()]
@@ -579,7 +579,7 @@ fn chain(n: u64) -> u64 {
 
 fn chain_program(g: &mut Gen) -> Program {
     let xs = numbers(g);
-    let source = with_main("", chain_functions(), &["chain"], &xs, "console, alloc");
+    let source = with_main("", chain_functions(), &["chain"], &xs, "Console, Alloc");
     let said = expected_lines(&xs, |x| vec![if x < 3 { "1" } else { "2" }.to_string()]);
     (source, said)
 }
@@ -589,8 +589,8 @@ fn chain_program(g: &mut Gen) -> Program {
 fn a_chain_of_three_is_one_choice() {
     let by_if = "fn chain(n: u64) -> u64 {\n  if n < 3 { 1 } else { 2 }\n}\n";
     let xs = [0, 1, 2, 3, 4, 5, 6, 7, 8];
-    let with = with_main("", chain_functions(), &["chain"], &xs, "console, alloc");
-    let without = with_main("", by_if, &["chain"], &xs, "console, alloc");
+    let with = with_main("", chain_functions(), &["chain"], &xs, "Console, Alloc");
+    let without = with_main("", by_if, &["chain"], &xs, "Console, Alloc");
     assert_eq!(shape(&with), shape(&without), "for {with}");
 }
 
