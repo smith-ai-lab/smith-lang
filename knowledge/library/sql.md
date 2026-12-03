@@ -1,14 +1,14 @@
 ---
 type: specification
 title: SQL queries
-description: The Sql effect, linear Tx transactions, the typed |> query builder with compile-time predicate and projection lowering, parameterized fragments, and swappable handlers including in-memory execution and SQLite/PostgreSQL dialect rendering.
+description: The Sql effect, linear Tx transactions, the typed |> query builder with compile-time predicate and projection lowering, parameterized fragments, and swappable handlers including pure-Smith <Fs> persistence (sql.open and scoped sql.memory) and SQLite/PostgreSQL dialect rendering.
 status: partial
 built:
   - "`std.sql` with `pub effect Sql` (`query`, `execute`, `begin`, `commit`, `rollback`), linear `Tx` (`without Copy` and `without Discard`), `make_tx`, `tx_id`, `release_tx`, and `transaction`"
   - "typed `|>` query builder (`table`, `from`, `where`, `order_by`, `limit`, `all`, `one`, `insert`, `delete`) over plain row structs using `Serialize` and `Deserialize`"
   - "compile-time typechecking and lowering of `sql.where` predicates (`u.field`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `and`, `or`, `not`, literals, `.none`, and outer-scope captured variables bound as `Value` parameters) and `sql.order_by` projections (`{ u -> u.field }`), with compile-time refusal of unsupported expressions"
   - "parameterized `Fragment` escape hatch (`fragment`, `sql_text`, `param`, `append_fragment`, `query_fragment`, `exec_fragment`) refusing dynamic or interpolated SQL strings at compile time"
-  - "`memory` in-memory `<Sql>` handler with transaction commit and rollback, plus `render_sqlite` (`?`) and `render_postgres` (`$1, $2, ...`) dialect renderers; live SQLite C FFI and PostgreSQL wire drivers are not built yet"
+  - "single pure-Smith `<Fs>`-backed storage and query engine: `open(path)` persists to `path` over `<Fs, Alloc>` (initializing empty if missing, persisting standalone writes and outermost transaction commits, rejecting corrupted or truncated files cleanly), and `memory` runs the same `<Fs>`-backed engine in a private `fs.memory` scoped inside its `<Sql>` handler operations without intercepting the caller's `<Fs>`; plus `render_sqlite` (`?`) and `render_postgres` (`$1, $2, ...`) dialect renderers"
 ---
 
 # SQL queries
@@ -111,7 +111,8 @@ frag = sql.fragment("WITH ranked AS (SELECT *, ROW_NUMBER() OVER (ORDER BY age D
 
 Because queries target the `Sql` effect, the same `<Sql>` function runs unchanged under different handlers:
 
-- `sql.memory` runs `select`, `insert`, `delete`, and `transaction` (including commit and rollback) in memory for fast, deterministic tests.
+- `sql.open(path)` runs the pure-Smith `<Fs>`-backed storage and query engine over the caller's [`Fs`](fs.md) effect and returns `Result[T, Error]`. Opening a non-existent `path` initializes an empty database; standalone `execute` calls and outermost `commit(take tx)` persist to `path`, while rolled-back transactions do not persist; corrupted or truncated database files return `.err(.storage(...))` cleanly. Because `sql.open` uses `<Fs, Alloc>`, it works identically against real files on disk and under an outer `fs.memory(...)`.
+- `sql.memory` runs the exact same `<Fs>`-backed engine in a private `fs.memory` scoped strictly inside its `<Sql>` handler operations, so code inside `sql.memory { ... }` that calls `fs.read_all` or `fs.write_all` still hits the caller's outer `<Fs>` untouched.
 - `sql.render_sqlite(stmt)` renders any `Statement` into `Rendered(sql, params)` with `?` placeholders.
 - `sql.render_postgres(stmt)` renders any `Statement` into `Rendered(sql, params)` with `$1, $2, ...` placeholders.
 - Convenience helpers `render_query_sqlite`, `render_query_postgres`, `render_fragment_sqlite`, and `render_fragment_postgres` render a `Query` or `Fragment` directly.
@@ -130,5 +131,6 @@ Because queries target the `Sql` effect, the same `<Sql>` function runs unchange
 | `sql.transaction { ... }` | Run a block in a transaction; commit on `.ok`, roll back on `.err` |
 | `sql.begin()`, `sql.commit(take tx)`, `sql.rollback(take tx)` | Low-level linear `Tx` operations |
 | `sql.fragment("...") \|> sql.param(v) \|> sql.sql_text("...")` | Parameterized SQL fragment refusing dynamic SQL strings at compile time |
-| `sql.memory { ... }` | In-memory `<Sql>` handler with commit and rollback |
+| `sql.open(path) { ... }` | Persistent `<Fs, Alloc>`-backed `<Sql>` handler with commit and rollback |
+| `sql.memory { ... }` | Same `<Fs>`-backed `<Sql>` engine in a private in-memory filesystem without intercepting the caller's `<Fs>` |
 | `sql.render_sqlite(stmt)`, `sql.render_postgres(stmt)` | Dialect-specific SQL rendering (`?` vs `$1, $2, ...`) |

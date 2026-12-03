@@ -1,15 +1,20 @@
+use std.bits (bit_and, bit_or, bit_xor, shift_right)
 use std.deserialize (Deserialize, Problem, ReadError, Reader, read)
+use std.fs (Error as FsError, Fs, memory as fs_memory, read_all, write_all)
+use std.int (wrapping_mul, wrapping_shift_left)
 use std.list (freeze, push)
 use std.serialize (Serialize, Writer, write)
 use std.text (Text, append, finish, from_utf8, new as new_text)
 
-// What went wrong when running a query, decoding a row, or ending a transaction.
+// What went wrong when running a query, decoding a row, ending a transaction,
+// or reading/writing the database file.
 pub enum Error {
   not_found: str
   multiple_rows: str
   decode: str
   query: str
   transaction: str
+  storage: str
 }
 
 impl Fmt[Error] {
@@ -20,6 +25,7 @@ impl Fmt[Error] {
       .decode(reason) { "sql decode: {reason}" }
       .query(reason) { "sql query: {reason}" }
       .transaction(reason) { "sql transaction: {reason}" }
+      .storage(reason) { "sql storage: {reason}" }
     }
   }
 }
@@ -957,7 +963,7 @@ pub fn render_fragment_postgres(f: Fragment) -> Rendered <Alloc> {
   render_postgres(.fragment(clone_fragment(f)))
 }
 
-// --- In-memory `Sql` handler (for tests and local execution) ---
+// --- Pure-Smith `<Fs>`-backed SQL storage & query engine ---
 
 struct MemTable {
   name: str
@@ -969,7 +975,7 @@ struct Snapshot {
   tables: List[MemTable]
 }
 
-struct MemoryDb {
+struct DbState {
   tables: List[MemTable]
   snapshots: List[Snapshot]
   next_tx: Nat
@@ -1114,7 +1120,367 @@ fn find_table(tables: List[MemTable], name: str) -> Option[Nat] {
   .none
 }
 
-fn mem_query(state: MemoryDb, stmt: Statement) -> Result[List[RowData], Error] <Alloc> {
+// --- Binary persistence codec ("SMDB" v1 + FNV-1a checksum) ---
+
+fn checksum32(bytes: List[Byte], count: Nat) -> u32 {
+  mut h: u32 = 2166136261
+  loop i in 0..bytes.size {
+    if i >= count { break }
+    b: u32 = bytes[i]
+    h = wrapping_mul(bit_xor(h, b), 16777619)
+  }
+  h
+}
+
+fn push_len(buf: mut List[Byte], n: Nat) <Alloc> {
+  push(mut buf, bit_and(n, 255))
+  push(mut buf, bit_and(shift_right(n, 8), 255))
+  push(mut buf, bit_and(shift_right(n, 16), 255))
+  push(mut buf, bit_and(shift_right(n, 24), 255))
+}
+
+fn push_u32_le(buf: mut List[Byte], n: u32) <Alloc> {
+  push(mut buf, bit_and(n, 255))
+  push(mut buf, bit_and(shift_right(n, 8), 255))
+  push(mut buf, bit_and(shift_right(n, 16), 255))
+  push(mut buf, bit_and(shift_right(n, 24), 255))
+}
+
+fn push_u64_le(buf: mut List[Byte], n: u64) <Alloc> {
+  push(mut buf, bit_and(n, 255))
+  push(mut buf, bit_and(shift_right(n, 8), 255))
+  push(mut buf, bit_and(shift_right(n, 16), 255))
+  push(mut buf, bit_and(shift_right(n, 24), 255))
+  push(mut buf, bit_and(shift_right(n, 32), 255))
+  push(mut buf, bit_and(shift_right(n, 40), 255))
+  push(mut buf, bit_and(shift_right(n, 48), 255))
+  push(mut buf, bit_and(shift_right(n, 56), 255))
+}
+
+fn push_str(buf: mut List[Byte], s: str) <Alloc> {
+  bytes = s.bytes
+  push_len(mut buf, bytes.size)
+  loop i in 0..bytes.size {
+    push(mut buf, bytes[i])
+  }
+}
+
+fn push_value(buf: mut List[Byte], v: Value) <Alloc> {
+  match v {
+    .null {
+      push(mut buf, 0)
+    }
+    .boolean(b) {
+      push(mut buf, 1)
+      push(mut buf, if b { 1 } else { 0 })
+    }
+    .integer(n) {
+      push(mut buf, 2)
+      if n >= 0 {
+        push(mut buf, 0)
+        mag: u64 = n
+        push_u64_le(mut buf, mag)
+      } else {
+        push(mut buf, 1)
+        mag: u64 = 0 - (n + 1)
+        push_u64_le(mut buf, mag)
+      }
+    }
+    .unsigned(u) {
+      push(mut buf, 3)
+      push_u64_le(mut buf, u)
+    }
+    .text(s) {
+      push(mut buf, 4)
+      push_str(mut buf, s)
+    }
+  }
+}
+
+fn encode_db(tables: List[MemTable]) -> List[Byte] <Alloc> {
+  mut buf: List[Byte] = []
+  // Magic "SMDB", version 1, 3 reserved zero bytes
+  push(mut buf, 83)
+  push(mut buf, 77)
+  push(mut buf, 68)
+  push(mut buf, 66)
+  push(mut buf, 1)
+  push(mut buf, 0)
+  push(mut buf, 0)
+  push(mut buf, 0)
+  push_len(mut buf, tables.size)
+  loop t in 0..tables.size {
+    push_str(mut buf, tables[t].name)
+    rows = tables[t].rows
+    push_len(mut buf, rows.size)
+    loop r in 0..rows.size {
+      cols = rows[r].columns
+      push_len(mut buf, cols.size)
+      loop c in 0..cols.size {
+        push_str(mut buf, cols[c].name)
+        push_value(mut buf, cols[c].value)
+      }
+    }
+  }
+  crc = checksum32(buf, buf.size)
+  push_u32_le(mut buf, crc)
+  buf
+}
+
+struct ByteDecoder {
+  bytes: List[Byte]
+  pos: Nat
+  end: Nat
+}
+
+fn remaining(d: ByteDecoder) -> Nat {
+  if d.pos <= d.end { d.end - d.pos } else { 0 }
+}
+
+fn read_byte(d: mut ByteDecoder) -> Result[Byte, Error] {
+  if d.pos >= d.end or d.pos >= d.bytes.size {
+    return .err(.storage("unexpected end of database file"))
+  }
+  b = d.bytes[d.pos]
+  d.pos = d.pos + 1
+  .ok(b)
+}
+
+fn read_u32_le(bytes: List[Byte], at: Nat) -> Result[u32, Error] {
+  if bytes.size < 4 or at > bytes.size - 4 {
+    return .err(.storage("unexpected end of database file"))
+  }
+  b0: u32 = bytes[at]
+  b1: u32 = bytes[at + 1]
+  b2: u32 = bytes[at + 2]
+  b3: u32 = bytes[at + 3]
+  v = bit_or(
+    bit_or(b0, wrapping_shift_left(b1, 8)),
+    bit_or(wrapping_shift_left(b2, 16), wrapping_shift_left(b3, 24)),
+  )
+  .ok(v)
+}
+
+fn read_len(d: mut ByteDecoder) -> Result[Nat, Error] {
+  if remaining(d) < 4 or d.bytes.size < 4 or d.pos > d.bytes.size - 4 {
+    return .err(.storage("unexpected end of database file"))
+  }
+  p = d.pos
+  b0: u32 = d.bytes[p]
+  b1: u32 = d.bytes[p + 1]
+  b2: u32 = d.bytes[p + 2]
+  b3: u32 = d.bytes[p + 3]
+  v = bit_or(
+    bit_or(b0, wrapping_shift_left(b1, 8)),
+    bit_or(wrapping_shift_left(b2, 16), wrapping_shift_left(b3, 24)),
+  )
+  d.pos = p + 4
+  n: Nat = v
+  .ok(n)
+}
+
+fn read_u64_le(d: mut ByteDecoder) -> Result[u64, Error] {
+  if remaining(d) < 8 or d.bytes.size < 8 or d.pos > d.bytes.size - 8 {
+    return .err(.storage("unexpected end of database file"))
+  }
+  p = d.pos
+  b0: u64 = d.bytes[p]
+  b1: u64 = d.bytes[p + 1]
+  b2: u64 = d.bytes[p + 2]
+  b3: u64 = d.bytes[p + 3]
+  b4: u64 = d.bytes[p + 4]
+  b5: u64 = d.bytes[p + 5]
+  b6: u64 = d.bytes[p + 6]
+  b7: u64 = d.bytes[p + 7]
+  lo = bit_or(
+    bit_or(b0, wrapping_shift_left(b1, 8)),
+    bit_or(wrapping_shift_left(b2, 16), wrapping_shift_left(b3, 24)),
+  )
+  hi = bit_or(
+    bit_or(wrapping_shift_left(b4, 32), wrapping_shift_left(b5, 40)),
+    bit_or(wrapping_shift_left(b6, 48), wrapping_shift_left(b7, 56)),
+  )
+  d.pos = p + 8
+  .ok(bit_or(lo, hi))
+}
+
+fn read_str(d: mut ByteDecoder) -> Result[str, Error] <Alloc> {
+  len_res = read_len(mut d)
+  match len_res {
+    .err(e) { .err(e) }
+    .ok(len) {
+      if len > remaining(d) or d.pos > d.bytes.size or len > d.bytes.size - d.pos {
+        return .err(.storage("truncated string in database file"))
+      }
+      mut raw: List[Byte] = []
+      start = d.pos
+      end = start + len
+      loop i in start..end {
+        if i < d.bytes.size {
+          push(mut raw, d.bytes[i])
+        }
+      }
+      d.pos = end
+      match from_utf8(freeze(take raw)) {
+        .ok(s) { .ok(s) }
+        .err(_) { .err(.storage("invalid utf-8 in database file")) }
+      }
+    }
+  }
+}
+
+fn read_value(d: mut ByteDecoder) -> Result[Value, Error] <Alloc> {
+  tag_res = read_byte(mut d)
+  match tag_res {
+    .err(e) { .err(e) }
+    .ok(tag) {
+      if tag == 0 {
+        .ok(.null)
+      } else if tag == 1 {
+        b_res = read_byte(mut d)
+        match b_res {
+          .err(e) { .err(e) }
+          .ok(b) {
+            if b == 0 {
+              .ok(.boolean(false))
+            } else if b == 1 {
+              .ok(.boolean(true))
+            } else {
+              .err(.storage("invalid boolean value in database file"))
+            }
+          }
+        }
+      } else if tag == 2 {
+        sign_res = read_byte(mut d)
+        match sign_res {
+          .err(e) { .err(e) }
+          .ok(sign) {
+            mag_res = read_u64_le(mut d)
+            match mag_res {
+              .err(e) { .err(e) }
+              .ok(mag) {
+                if mag > 9223372036854775807 {
+                  .err(.storage("out-of-range integer in database file"))
+                } else if sign == 0 {
+                  n: Int = mag
+                  .ok(.integer(n))
+                } else if sign == 1 {
+                  pos: Int = mag
+                  .ok(.integer((0 - pos) - 1))
+                } else {
+                  .err(.storage("invalid integer sign in database file"))
+                }
+              }
+            }
+          }
+        }
+      } else if tag == 3 {
+        u_res = read_u64_le(mut d)
+        match u_res {
+          .err(e) { .err(e) }
+          .ok(u) { .ok(.unsigned(u)) }
+        }
+      } else if tag == 4 {
+        s_res = read_str(mut d)
+        match s_res {
+          .err(e) { .err(e) }
+          .ok(s) { .ok(.text(s)) }
+        }
+      } else {
+        .err(.storage("unknown value tag in database file"))
+      }
+    }
+  }
+}
+
+fn decode_db(bytes: take List[Byte]) -> Result[List[MemTable], Error] <Alloc> {
+  // Minimum valid file: 8-byte header + 4-byte table_count + 4-byte checksum = 16 bytes
+  if bytes.size < 16 {
+    return .err(.storage("truncated database file"))
+  }
+  if bytes[0] != 83 or bytes[1] != 77 or bytes[2] != 68 or bytes[3] != 66 {
+    return .err(.storage("invalid database file header"))
+  }
+  if bytes[4] != 1 or bytes[5] != 0 or bytes[6] != 0 or bytes[7] != 0 {
+    return .err(.storage("unsupported database file version"))
+  }
+  payload_end = bytes.size - 4
+  expected_crc = try read_u32_le(bytes, payload_end)
+  actual_crc = checksum32(bytes, payload_end)
+  if expected_crc != actual_crc {
+    return .err(.storage("database file checksum mismatch"))
+  }
+
+  mut d = ByteDecoder(bytes: bytes, pos: 8, end: payload_end)
+  tc_res = read_len(mut d)
+  table_count = try tc_res
+  if table_count > remaining(d) {
+    return .err(.storage("corrupted table count in database file"))
+  }
+  mut tables: List[MemTable] = []
+  loop t in 0..table_count {
+    tname_res = read_str(mut d)
+    table_name = try tname_res
+    rc_res = read_len(mut d)
+    row_count = try rc_res
+    if row_count > remaining(d) {
+      return .err(.storage("corrupted row count in database file"))
+    }
+    mut rows: List[RowData] = []
+    loop r in 0..row_count {
+      cc_res = read_len(mut d)
+      col_count = try cc_res
+      if col_count > remaining(d) {
+        return .err(.storage("corrupted column count in database file"))
+      }
+      mut cols: List[ColumnValue] = []
+      loop c in 0..col_count {
+        cname_res = read_str(mut d)
+        col_name = try cname_res
+        val_res = read_value(mut d)
+        val = try val_res
+        push(mut cols, ColumnValue(name: col_name, value: val))
+      }
+      push(mut rows, RowData(columns: cols))
+    }
+    push(mut tables, MemTable(name: table_name, rows: rows))
+  }
+  if d.pos != payload_end {
+    return .err(.storage("trailing bytes in database file"))
+  }
+  .ok(tables)
+}
+
+// --- Engine operations over `<Fs>` ---
+
+fn fs_error_to_sql(e: FsError) -> Error <Alloc> {
+  .storage("{e}")
+}
+
+fn engine_load(path: str) -> Result[DbState, Error] <Fs, Alloc> {
+  match read_all(path) {
+    .ok(bytes) {
+      tables = try decode_db(take bytes)
+      .ok(DbState(tables: tables, snapshots: [], next_tx: 1))
+    }
+    .err(.missing(_)) {
+      .ok(DbState(tables: [], snapshots: [], next_tx: 1))
+    }
+    .err(e) {
+      .err(fs_error_to_sql(e))
+    }
+  }
+}
+
+fn engine_save(path: str, tables: List[MemTable]) -> Result[(), Error] <Fs, Alloc> {
+  bytes = encode_db(tables)
+  match write_all(path, bytes) {
+    .ok(_) { .ok(()) }
+    .err(e) { .err(fs_error_to_sql(e)) }
+  }
+}
+
+fn engine_query(state: DbState, stmt: Statement) -> Result[List[RowData], Error] <Alloc> {
   match stmt {
     .select(plan) {
       match find_table(state.tables, plan.table) {
@@ -1145,12 +1511,12 @@ fn mem_query(state: MemoryDb, stmt: Statement) -> Result[List[RowData], Error] <
         }
       }
     }
-    .fragment(_) { .err(.query("in-memory handler does not execute raw SQL fragments")) }
+    .fragment(_) { .err(.query("built-in SQL engine does not execute raw SQL fragments")) }
     _ { .err(.query("expected a SELECT statement in query")) }
   }
 }
 
-fn mem_execute(state: MemoryDb, stmt: Statement) -> (MemoryDb, Result[Nat, Error]) <Alloc> {
+fn engine_execute(path: str, state: DbState, stmt: Statement) -> (DbState, Result[Nat, Error]) <Fs, Alloc> {
   mut tables = clone_tables(state.tables)
   snapshots = clone_snapshots(state.snapshots)
   match stmt {
@@ -1169,16 +1535,27 @@ fn mem_execute(state: MemoryDb, stmt: Statement) -> (MemoryDb, Result[Nat, Error
           push(mut tables, MemTable(name: plan.table, rows: rows))
         }
       }
-      (MemoryDb(tables: tables, snapshots: snapshots, next_tx: state.next_tx), .ok(1))
+      if snapshots.size == 0 {
+        match engine_save(path, tables) {
+          .ok(_) {}
+          .err(e) {
+            return (
+              DbState(tables: clone_tables(state.tables), snapshots: snapshots, next_tx: state.next_tx),
+              .err(e)
+            )
+          }
+        }
+      }
+      (DbState(tables: tables, snapshots: snapshots, next_tx: state.next_tx), .ok(1))
     }
     .delete(plan) {
       match find_table(tables, plan.table) {
         .none {
-          (MemoryDb(tables: tables, snapshots: snapshots, next_tx: state.next_tx), .ok(0))
+          (DbState(tables: tables, snapshots: snapshots, next_tx: state.next_tx), .ok(0))
         }
         .some(idx) {
           if idx >= tables.size {
-            return (MemoryDb(tables: tables, snapshots: snapshots, next_tx: state.next_tx), .ok(0))
+            return (DbState(tables: tables, snapshots: snapshots, next_tx: state.next_tx), .ok(0))
           }
           mut kept: List[RowData] = []
           mut removed: Nat = 0
@@ -1193,31 +1570,42 @@ fn mem_execute(state: MemoryDb, stmt: Statement) -> (MemoryDb, Result[Nat, Error
             }
           }
           tables[idx] = MemTable(name: tables[idx].name, rows: kept)
-          (MemoryDb(tables: tables, snapshots: snapshots, next_tx: state.next_tx), .ok(removed))
+          if snapshots.size == 0 and removed > 0 {
+            match engine_save(path, tables) {
+              .ok(_) {}
+              .err(e) {
+                return (
+                  DbState(tables: clone_tables(state.tables), snapshots: snapshots, next_tx: state.next_tx),
+                  .err(e)
+                )
+              }
+            }
+          }
+          (DbState(tables: tables, snapshots: snapshots, next_tx: state.next_tx), .ok(removed))
         }
       }
     }
     .fragment(_) {
       (
-        MemoryDb(tables: tables, snapshots: snapshots, next_tx: state.next_tx),
-        .err(.query("in-memory handler does not execute raw SQL fragments"))
+        DbState(tables: tables, snapshots: snapshots, next_tx: state.next_tx),
+        .err(.query("built-in SQL engine does not execute raw SQL fragments"))
       )
     }
     _ {
       (
-        MemoryDb(tables: tables, snapshots: snapshots, next_tx: state.next_tx),
+        DbState(tables: tables, snapshots: snapshots, next_tx: state.next_tx),
         .err(.query("expected an INSERT or DELETE statement in execute"))
       )
     }
   }
 }
 
-fn mem_begin(state: MemoryDb) -> (MemoryDb, Result[Tx, Error]) <Alloc> {
+fn engine_begin(state: DbState) -> (DbState, Result[Tx, Error]) <Alloc> {
   id = state.next_tx
   mut snapshots = clone_snapshots(state.snapshots)
   push(mut snapshots, Snapshot(id: id, tables: clone_tables(state.tables)))
   next_id = if state.next_tx < 1000000000 { state.next_tx + 1 } else { state.next_tx }
-  (MemoryDb(tables: clone_tables(state.tables), snapshots: snapshots, next_tx: next_id), .ok(make_tx(id)))
+  (DbState(tables: clone_tables(state.tables), snapshots: snapshots, next_tx: next_id), .ok(make_tx(id)))
 }
 
 fn pop_snapshot(snapshots: List[Snapshot]) -> Option[(List[Snapshot], Snapshot)] <Alloc> {
@@ -1233,45 +1621,60 @@ fn pop_snapshot(snapshots: List[Snapshot]) -> Option[(List[Snapshot], Snapshot)]
   .some((rest, top))
 }
 
-fn mem_commit(state: MemoryDb, tx: take Tx) -> (MemoryDb, Result[(), Error]) <Alloc> {
-  id = release_tx(take tx)
+fn engine_commit_id(path: str, state: DbState, id: Nat) -> (DbState, Result[(), Error]) <Fs, Alloc> {
   match pop_snapshot(state.snapshots) {
     .none {
       (
-        MemoryDb(tables: clone_tables(state.tables), snapshots: clone_snapshots(state.snapshots), next_tx: state.next_tx),
+        DbState(tables: clone_tables(state.tables), snapshots: clone_snapshots(state.snapshots), next_tx: state.next_tx),
         .err(.transaction("no active transaction to commit"))
       )
     }
     .some((rest, top)) {
       if top.id != id {
         (
-          MemoryDb(tables: clone_tables(state.tables), snapshots: clone_snapshots(state.snapshots), next_tx: state.next_tx),
+          DbState(tables: clone_tables(state.tables), snapshots: clone_snapshots(state.snapshots), next_tx: state.next_tx),
           .err(.transaction("mismatched transaction handle on commit"))
         )
       } else {
-        (MemoryDb(tables: clone_tables(state.tables), snapshots: rest, next_tx: state.next_tx), .ok(()))
+        if rest.size == 0 {
+          match engine_save(path, state.tables) {
+            .ok(_) {}
+            .err(e) {
+              return (
+                DbState(tables: top.tables, snapshots: rest, next_tx: state.next_tx),
+                .err(e)
+              )
+            }
+          }
+        }
+        (DbState(tables: clone_tables(state.tables), snapshots: rest, next_tx: state.next_tx), .ok(()))
       }
     }
   }
 }
 
-fn mem_rollback(state: MemoryDb, tx: take Tx) -> (MemoryDb, Result[(), Error]) <Alloc> {
+fn engine_commit(path: str, state: DbState, tx: take Tx) -> (DbState, Result[(), Error]) <Fs, Alloc> {
+  id = release_tx(take tx)
+  engine_commit_id(path, state, id)
+}
+
+fn engine_rollback(state: DbState, tx: take Tx) -> (DbState, Result[(), Error]) <Alloc> {
   id = release_tx(take tx)
   match pop_snapshot(state.snapshots) {
     .none {
       (
-        MemoryDb(tables: clone_tables(state.tables), snapshots: clone_snapshots(state.snapshots), next_tx: state.next_tx),
+        DbState(tables: clone_tables(state.tables), snapshots: clone_snapshots(state.snapshots), next_tx: state.next_tx),
         .err(.transaction("no active transaction to roll back"))
       )
     }
     .some((rest, top)) {
       if top.id != id {
         (
-          MemoryDb(tables: clone_tables(state.tables), snapshots: clone_snapshots(state.snapshots), next_tx: state.next_tx),
+          DbState(tables: clone_tables(state.tables), snapshots: clone_snapshots(state.snapshots), next_tx: state.next_tx),
           .err(.transaction("mismatched transaction handle on rollback"))
         )
       } else {
-        (MemoryDb(tables: top.tables, snapshots: rest, next_tx: state.next_tx), .ok(()))
+        (DbState(tables: top.tables, snapshots: rest, next_tx: state.next_tx), .ok(()))
       }
     }
   }
@@ -1285,30 +1688,84 @@ fn clone_snapshots(xs: List[Snapshot]) -> List[Snapshot] <Alloc> {
   acc
 }
 
-// Run `body` against an in-memory SQL store with full transaction commit/rollback.
-pub fn memory[T](body: fn() -> T <Sql>) -> T <Alloc> {
-  mut state = MemoryDb(tables: [], snapshots: [], next_tx: 1)
-  Sql(
-    query: fn(stmt) { mem_query(state, stmt) },
+// Open (or initialize) a database file at `path` over `<Fs>` and run `body`
+// with `<Sql>` handled. Standalone writes and outermost transaction commits
+// persist to `path`; rolled-back transactions do not.
+pub fn open[T](path: str, body: fn() -> T <Sql>) -> Result[T, Error] <Fs, Alloc> {
+  mut state = try engine_load(path)
+  val = Sql(
+    query: fn(stmt) { engine_query(state, stmt) },
     execute: fn(stmt) {
-      (next, res) = mem_execute(state, stmt)
+      (next, ans) = engine_execute(path, state, stmt)
       state = next
-      res
+      ans
     },
     begin: {
-      (next, res) = mem_begin(state)
+      (next, ans) = engine_begin(state)
       state = next
-      res
+      ans
     },
     commit: fn(tx) {
-      (next, res) = mem_commit(state, take tx)
+      (next, ans) = engine_commit(path, state, take tx)
       state = next
-      res
+      ans
     },
     rollback: fn(tx) {
-      (next, res) = mem_rollback(state, take tx)
+      (next, ans) = engine_rollback(state, take tx)
       state = next
-      res
+      ans
+    },
+    body: body,
+  )
+  .ok(take val)
+}
+
+fn private_load(path: str) -> DbState <Alloc> {
+  with fs_memory([])
+  match engine_load(path) {
+    .ok(s) { s }
+    .err(_) { DbState(tables: [], snapshots: [], next_tx: 1) }
+  }
+}
+
+fn private_execute(path: str, state: DbState, stmt: Statement) -> (DbState, Result[Nat, Error]) <Alloc> {
+  with fs_memory([])
+  engine_execute(path, state, stmt)
+}
+
+fn private_commit(path: str, state: DbState, tx: take Tx) -> (DbState, Result[(), Error]) <Alloc> {
+  id = release_tx(take tx)
+  with fs_memory([])
+  engine_commit_id(path, state, id)
+}
+
+// Run `body` against the `<Fs>`-backed SQL engine using a private in-memory
+// filesystem scoped strictly inside the `<Sql>` handler operations, so `body`
+// still sees the caller's outer `<Fs>` untouched.
+pub fn memory[T](body: fn() -> T <Sql>) -> T <Alloc> {
+  mem_path = "__sql_memory__"
+  mut state = private_load(mem_path)
+  Sql(
+    query: fn(stmt) { engine_query(state, stmt) },
+    execute: fn(stmt) {
+      (next, ans) = private_execute(mem_path, state, stmt)
+      state = next
+      ans
+    },
+    begin: {
+      (next, ans) = engine_begin(state)
+      state = next
+      ans
+    },
+    commit: fn(tx) {
+      (next, ans) = private_commit(mem_path, state, take tx)
+      state = next
+      ans
+    },
+    rollback: fn(tx) {
+      (next, ans) = engine_rollback(state, take tx)
+      state = next
+      ans
     },
     body: body,
   )
