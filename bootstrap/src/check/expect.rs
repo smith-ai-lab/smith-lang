@@ -292,6 +292,7 @@ impl Writer<'_> {
             params: Vec::new(),
             types: Vec::new(),
             mutable: Vec::new(),
+            takes: Vec::new(),
             result: None,
             body: vec![Stmt::Expr(failed)],
             end: p,

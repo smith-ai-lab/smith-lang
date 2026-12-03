@@ -9,6 +9,7 @@ built:
   - "`Div` and `Rem`, declared by the prelude as `Add` is, with an `impl` for each of `i8` to `i64` and `u8` to `u64` whose `valid` is that `a / b` or `a % b` of the type compiles: the divisor is not zero and, for a signed type, the least number is not divided by -1, which `%` asks only of `i64`; `Div.div(a, b)` and `Rem.rem(a, b)` are called by name, and `a / b` and `a % b` where a side is a type parameter bound by `Div` or `Rem` are calls of them, proven and made one instruction in a copy for a whole number type as `+` is, with a signed `%` of fewer than 64 bits taken to twice the size first"
   - "a whole number's `+`, `-`, `*`, `/`, and `%`, where both sides are whole numbers, as [Integer arithmetic](arithmetic.md) says, which is not a call; `/` and `%` of a type of a program's own, `^`, `-a`, floats, and `derive` are not built"
   - "`x |> f(a, b)` as `f(x, a, b)` (and `x |> f()` as `f(x)`), grouping to the left at lowest binary precedence and continuing across line breaks before or after `|>`, refusing a non-call right side and refusing any callee whose first parameter is `mut` or `take`"
+  - "`x |> f { u -> ... }` as `f(x) { u -> ... }` and `x |> f(a) { u -> ... }` as `f(x, a) { u -> ... }`, continuing across line breaks and refusing any callee whose first parameter is `mut` or `take`"
 ---
 
 # Operators
@@ -148,9 +149,17 @@ fn main() <Console, Alloc> {
 }
 ```
 
-`|>` may start a new line, as above, or end one. The right side may be any call — a plain function, a module-qualified function `m.f(a)`, a trait function `Trait.f(a)`, or a call with named arguments `f(by: 4)` — and a right side that is not a call, such as `x |> 5` or `x |> double`, is refused: "`|>` pipes into a function call, not this expression".
+`|>` may start a new line, as above, or end one. The right side may be any call — a plain function, a module-qualified function `m.f(a)`, a trait function `Trait.f(a)`, a call with named arguments `f(by: 4)`, or a call with a trailing [lambda](lambdas.md), with or without parentheses — and a right side that is not a call, such as `x |> 5` or `x |> double`, is refused: "`|>` pipes into a function call, not this expression".
 
-`|>` never hides `mut` or `take`. Piping into a function whose first parameter is marked [`mut`](mut-parameters.md) or [`take`](take.md), such as `xs |> push(3)` or `xs |> freeze()`, is refused: "`|>` cannot pass `xs` to `push`, because `list` is `mut` and `mut` must be written explicitly", with the call to write instead (`push(mut xs, 3)` or `freeze(take xs)`).
+```
+xs
+  |> filter { x -> x > 0 }
+  |> map_list { x -> x * 2 }
+```
+
+Here `xs |> filter { x -> x > 0 }` means `filter(xs) { x -> x > 0 }`, and `xs |> order_by(.asc) { u -> u.name }` means `order_by(xs, .asc) { u -> u.name }`.
+
+`|>` never hides `mut` or `take`. Piping into a function whose first parameter is marked [`mut`](mut-parameters.md) or [`take`](take.md), such as `xs |> push(3)`, `xs |> freeze()`, or `xs |> update_in_place { x -> x + 1 }`, is refused: "`|>` cannot pass `xs` to `push`, because `list` is `mut` and `mut` must be written explicitly", with the call to write instead (`push(mut xs, 3)` or `freeze(take xs)`).
 
 ## The forms
 
@@ -163,5 +172,6 @@ fn main() <Console, Alloc> {
 | `impl Mul[f32, Weights, Weights] { ... }` | `*` for a number and a `Weights` |
 | `derive Add for Circle` | An `Add` that works field by field |
 | `x |> f(a, b)` | `f(x, a, b)`, where `f`'s first parameter is neither `mut` nor `take` |
+| `x |> f { u -> e }` | `f(x) { u -> e }`, a piped call with a trailing lambda |
 
 Next: [Comparisons](comparisons.md)

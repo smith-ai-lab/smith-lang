@@ -586,6 +586,8 @@ pub struct Lambda {
     /// Whether each parameter is marked `mut` before its type, which the
     /// lambda changes for its caller, as a function does.
     pub mutable: Vec<bool>,
+    /// Whether each parameter is marked `take` before its type.
+    pub takes: Vec<bool>,
     pub result: Option<Type>,
     pub body: Vec<Stmt>,
     /// Where the `}` that closes its body is.
@@ -1370,6 +1372,11 @@ impl Parser<'_> {
     fn peek(&self, by: usize) -> &Tok {
         let at = (self.at + by).min(self.tokens.len() - 1);
         &self.tokens[at].tok
+    }
+
+    /// The token at index `at`, or the last.
+    fn tok_at(&self, at: usize) -> &Tok {
+        &self.tokens[at.min(self.tokens.len() - 1)].tok
     }
 
     fn bump(&mut self) {
@@ -2467,8 +2474,15 @@ impl Parser<'_> {
             || (self.tok() == &Tok::Punct("(")
                 && (matches!(expr, Expr::Call(_) | Expr::Field { .. })
                     || matches!(&expr, Expr::Index { of, .. } if matches!(&**of, Expr::Name { .. }))))
+            || (!self.no_lambda
+                && matches!(self.tok(), Tok::Punct("{") | Tok::Keyword("fn"))
+                && (matches!(expr, Expr::Field { .. })
+                    || matches!(&expr, Expr::Index { of, .. } if matches!(&**of, Expr::Name { .. }))))
         {
-            if self.tok() == &Tok::Punct("(") {
+            if self.tok() == &Tok::Punct("(")
+                || (!self.no_lambda && matches!(self.tok(), Tok::Punct("{") | Tok::Keyword("fn")))
+            {
+                let has_parens = self.tok() == &Tok::Punct("(");
                 if let Expr::Index {
                     of,
                     index,
@@ -2478,7 +2492,22 @@ impl Parser<'_> {
                     let Expr::Name { name, pos: at } = *of else {
                         unreachable!("checked")
                     };
-                    let mut call = self.call_rest(None, name, at)?;
+                    let mut call = if has_parens {
+                        self.call_rest(None, name, at)?
+                    } else {
+                        let lambda = self.lambda_after()?.expect("checked");
+                        let end = lambda.value.pos();
+                        Call {
+                            through: None,
+                            qualifier: None,
+                            type_args: Vec::new(),
+                            callee: name,
+                            pos: at,
+                            name_pos: at,
+                            args: vec![lambda],
+                            end,
+                        }
+                    };
                     call.type_args = match *index {
                         Expr::Tuple { items, pos } if pos == bracket => items,
                         one => vec![one],
@@ -2492,7 +2521,22 @@ impl Parser<'_> {
                     Expr::Field { name, pos, .. } => (name.clone(), *pos),
                     _ => (String::new(), at),
                 };
-                let mut call = self.call_rest(None, name, name_pos)?;
+                let mut call = if has_parens {
+                    self.call_rest(None, name, name_pos)?
+                } else {
+                    let lambda = self.lambda_after()?.expect("checked");
+                    let end = lambda.value.pos();
+                    Call {
+                        through: None,
+                        qualifier: None,
+                        type_args: Vec::new(),
+                        callee: name,
+                        pos: at,
+                        name_pos,
+                        args: vec![lambda],
+                        end,
+                    }
+                };
                 call.pos = at;
                 call.through = Some(Box::new(expr));
                 expr = Expr::Call(call);
@@ -2530,13 +2574,17 @@ impl Parser<'_> {
                     name: qualifier,
                     pos: at,
                 } => self.call_or_name(Some((qualifier, at)), name, pos)?,
-                // `Trait[Type].function(...)`: the types written name the types
-                // the trait's function is for.
+                // `Trait[Type].function(...)` or `Trait[Type].function { ... }`:
+                // the types written name the types the trait's function is for.
                 Expr::Index {
                     of,
                     index,
                     pos: bracket,
-                } if matches!(&*of, Expr::Name { .. }) && self.tok() == &Tok::Punct("(") => {
+                } if matches!(&*of, Expr::Name { .. })
+                    && (self.tok() == &Tok::Punct("(")
+                        || (!self.no_lambda
+                            && matches!(self.tok(), Tok::Punct("{") | Tok::Keyword("fn")))) =>
+                {
                     let Expr::Name {
                         name: qualifier,
                         pos: at,
@@ -2544,7 +2592,22 @@ impl Parser<'_> {
                     else {
                         unreachable!("checked")
                     };
-                    let mut call = self.call_rest(Some((qualifier, at)), name, pos)?;
+                    let mut call = if self.tok() == &Tok::Punct("(") {
+                        self.call_rest(Some((qualifier, at)), name, pos)?
+                    } else {
+                        let lambda = self.lambda_after()?.expect("checked");
+                        let end = lambda.value.pos();
+                        Call {
+                            through: None,
+                            qualifier: Some((qualifier, at)),
+                            type_args: Vec::new(),
+                            callee: name,
+                            pos: at,
+                            name_pos: pos,
+                            args: vec![lambda],
+                            end,
+                        }
+                    };
                     // Types separated by commas are a tuple that starts at the
                     // bracket, and a tuple type in parentheses, which starts at
                     // its own parenthesis, is one type.

@@ -737,6 +737,7 @@ impl Parser<'_> {
         let mut binds = Vec::new();
         let mut generics = Vec::new();
         let mut mutable = Vec::new();
+        let mut takes = Vec::new();
         if self.tok() == &Tok::Keyword("fn") {
             self.bump();
             generics = self.generics()?;
@@ -750,28 +751,13 @@ impl Parser<'_> {
                 .with_fix("leave out `fn()`"));
             }
             loop {
-                if starts_pattern(self.tok()) {
-                    let pattern = self.binder()?;
-                    let (name, pos) = hidden(&pattern);
-                    binds.push(taken_apart(pattern, &name, pos));
-                    params.push((name, pos));
-                } else {
-                    params.push(self.defined("a parameter's name")?);
-                }
-                let typed = self.tok() == &Tok::Punct(":");
-                if typed {
-                    self.bump();
-                }
-                let changes = typed && self.tok() == &Tok::Keyword("mut");
-                if changes {
-                    self.bump();
-                }
-                mutable.push(changes);
-                types.push(if typed {
-                    Some(self.type_or_statement()?)
-                } else {
-                    None
-                });
+                self.lambda_param(
+                    &mut params,
+                    &mut types,
+                    &mut mutable,
+                    &mut takes,
+                    &mut binds,
+                )?;
                 self.skip_newlines();
                 match self.tok() {
                     Tok::Punct(",") => {
@@ -787,8 +773,34 @@ impl Parser<'_> {
                 self.bump();
                 result = Some(self.type_or_statement()?);
             }
+            self.expect_punct("{", "`{` to open the lambda's body")?;
+        } else {
+            self.expect_punct("{", "`{` to open the lambda's body")?;
+            if self.brace_lambda_has_params() {
+                self.skip_newlines();
+                loop {
+                    self.lambda_param(
+                        &mut params,
+                        &mut types,
+                        &mut mutable,
+                        &mut takes,
+                        &mut binds,
+                    )?;
+                    self.skip_newlines();
+                    match self.tok() {
+                        Tok::Punct(",") => {
+                            self.bump();
+                            self.skip_newlines();
+                        }
+                        Tok::Punct("->") => {
+                            self.bump();
+                            break;
+                        }
+                        tok => return Err(self.expected("`,` or `->`", tok)),
+                    }
+                }
+            }
         }
-        self.expect_punct("{", "`{` to open the lambda's body")?;
         let no_lambda = std::mem::replace(&mut self.no_lambda, false);
         let body = self.block_rest(binds);
         self.no_lambda = no_lambda;
@@ -799,10 +811,212 @@ impl Parser<'_> {
             params,
             types,
             mutable,
+            takes,
             result,
             body,
             end,
         })
+    }
+
+    /// Parses one parameter of a lambda: its name, `_`, or tuple pattern,
+    /// optionally followed by `: [mut | take] type`.
+    fn lambda_param(
+        &mut self,
+        params: &mut Vec<Named>,
+        types: &mut Vec<Option<Type>>,
+        mutable: &mut Vec<bool>,
+        takes: &mut Vec<bool>,
+        binds: &mut Vec<Stmt>,
+    ) -> Result<(), Error> {
+        if self.tok() == &Tok::Punct("_") || matches!(self.tok(), Tok::Ident(n) if n == "_") {
+            let pos = self.pos();
+            self.bump();
+            params.push((format!("pattern@{}:{}", pos.line, pos.col), pos));
+        } else if starts_pattern(self.tok()) {
+            let pattern = self.binder()?;
+            let (name, pos) = hidden(&pattern);
+            binds.push(taken_apart(pattern, &name, pos));
+            params.push((name, pos));
+        } else {
+            params.push(self.defined("a parameter's name")?);
+        }
+        let typed = self.tok() == &Tok::Punct(":");
+        if typed {
+            self.bump();
+            self.skip_newlines();
+        }
+        let changes = typed && self.tok() == &Tok::Keyword("mut");
+        if changes {
+            self.bump();
+        }
+        let take = typed && !changes && self.tok() == &Tok::Keyword("take");
+        if take {
+            self.bump();
+        }
+        mutable.push(changes);
+        takes.push(take);
+        types.push(if typed {
+            Some(self.type_or_statement()?)
+        } else {
+            None
+        });
+        Ok(())
+    }
+
+    /// Whether the tokens directly after `{` form a brace-lambda parameter
+    /// header (`param { "," param } "->"`), as opposed to a zero-argument
+    /// block `{ body }`.
+    fn brace_lambda_has_params(&self) -> bool {
+        let mut i = self.at;
+        self.skip_newlines_at(&mut i);
+        loop {
+            match self.tok_at(i) {
+                Tok::Ident(_) | Tok::Punct("_") => i += 1,
+                Tok::Punct("(") => {
+                    if !self.skip_balanced_at(&mut i, "(", ")") {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            if self.tok_at(i) == &Tok::Punct(":") {
+                i += 1;
+                self.skip_newlines_at(&mut i);
+                if matches!(self.tok_at(i), Tok::Keyword("mut" | "take")) {
+                    i += 1;
+                }
+                if !self.scan_type_at(&mut i) {
+                    return false;
+                }
+            }
+            self.skip_newlines_at(&mut i);
+            match self.tok_at(i) {
+                Tok::Punct("->") => return true,
+                Tok::Punct(",") => {
+                    i += 1;
+                    self.skip_newlines_at(&mut i);
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn skip_newlines_at(&self, i: &mut usize) {
+        while self.tok_at(*i) == &Tok::Newline {
+            *i += 1;
+        }
+    }
+
+    fn skip_balanced_at(&self, i: &mut usize, open: &'static str, close: &'static str) -> bool {
+        if self.tok_at(*i) != &Tok::Punct(open) {
+            return false;
+        }
+        let mut depth = 0usize;
+        loop {
+            match self.tok_at(*i) {
+                Tok::Punct(p) if *p == open => {
+                    depth += 1;
+                    *i += 1;
+                }
+                Tok::Punct(p) if *p == close => {
+                    depth -= 1;
+                    *i += 1;
+                    if depth == 0 {
+                        return true;
+                    }
+                }
+                Tok::Eof => return false,
+                _ => *i += 1,
+            }
+        }
+    }
+
+    fn scan_type_at(&self, i: &mut usize) -> bool {
+        match self.tok_at(*i) {
+            Tok::Keyword("fn") => {
+                *i += 1;
+                if !self.skip_balanced_at(i, "(", ")") {
+                    return false;
+                }
+                if self.tok_at(*i) == &Tok::Punct("->") {
+                    *i += 1;
+                    if !self.scan_type_at(i) {
+                        return false;
+                    }
+                }
+                if self.tok_at(*i) == &Tok::Punct("<") && !self.skip_balanced_at(i, "<", ">") {
+                    return false;
+                }
+                true
+            }
+            Tok::Punct("(") => self.skip_balanced_at(i, "(", ")"),
+            Tok::Punct("[") => {
+                if !self.skip_balanced_at(i, "[", "]") {
+                    return false;
+                }
+                self.scan_type_at(i)
+            }
+            Tok::Punct("-") | Tok::Number(_) => {
+                if self.tok_at(*i) == &Tok::Punct("-") {
+                    *i += 1;
+                }
+                if !matches!(self.tok_at(*i), Tok::Number(_)) {
+                    return false;
+                }
+                *i += 1;
+                if self.tok_at(*i) != &Tok::Punct("..") {
+                    return false;
+                }
+                *i += 1;
+                self.scan_bound_at(i)
+            }
+            Tok::Ident(_) => {
+                *i += 1;
+                if self.tok_at(*i) == &Tok::Punct(".")
+                    && matches!(self.tok_at(*i + 1), Tok::Ident(_))
+                {
+                    *i += 2;
+                }
+                if self.tok_at(*i) == &Tok::Punct("[") && !self.skip_balanced_at(i, "[", "]") {
+                    return false;
+                }
+                if self.tok_at(*i) == &Tok::Punct("..") {
+                    *i += 1;
+                    if !self.scan_bound_at(i) {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn scan_bound_at(&self, i: &mut usize) -> bool {
+        match self.tok_at(*i) {
+            Tok::Punct("-") => {
+                *i += 1;
+                if !matches!(self.tok_at(*i), Tok::Number(_)) {
+                    return false;
+                }
+                *i += 1;
+                true
+            }
+            Tok::Number(_) => {
+                *i += 1;
+                true
+            }
+            Tok::Ident(_) => {
+                *i += 1;
+                if self.tok_at(*i) == &Tok::Punct(".")
+                    && matches!(self.tok_at(*i + 1), Tok::Ident(_))
+                {
+                    *i += 2;
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Parses the arguments of a call, from its `(`.
