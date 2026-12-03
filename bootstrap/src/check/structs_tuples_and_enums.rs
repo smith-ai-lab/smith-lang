@@ -622,6 +622,7 @@ impl<'a> Checker<'a> {
 
     /// Checks a tuple expression against what is wanted of each element.
     pub(super) fn tuple_expr(&mut self, body: &mut Body<'a>, items: &[Expr], want: &Want) -> Ty {
+        let defs = self.defs;
         // What is wanted of each element, where it is known.
         let wants: Vec<Want> = match want {
             Want::Ty(Ty::Tuple(of)) if of.len() == items.len() => (of.iter())
@@ -630,6 +631,28 @@ impl<'a> Checker<'a> {
                     t => Want::Ty(t.clone()),
                 })
                 .collect(),
+            Want::Ty(Ty::Enum(e, args))
+                if !defs.withouts.contains(&(defs.convert(), Def::Enum(*e)))
+                    && !args.iter().any(Ty::unknown) =>
+            {
+                let tuple_cases: Vec<Vec<Ty>> = defs.cases[*e]
+                    .iter()
+                    .filter_map(|held| match held.as_ref()?.subst(args) {
+                        Ty::Tuple(of) if of.len() == items.len() => Some(of),
+                        _ => None,
+                    })
+                    .collect();
+                if tuple_cases.len() == 1 {
+                    (tuple_cases[0].iter())
+                        .map(|t| match t {
+                            Ty::Unknown => Want::Any,
+                            t => Want::Ty(t.clone()),
+                        })
+                        .collect()
+                } else {
+                    vec![Want::Any; items.len()]
+                }
+            }
             Want::Ty(Ty::Unknown) => vec![Want::Ty(Ty::Unknown); items.len()],
             _ => vec![Want::Any; items.len()],
         };
@@ -648,6 +671,11 @@ impl<'a> Checker<'a> {
                     }
                     *got = Ty::Int(n);
                 }
+            } else if let Want::Ty(Ty::Enum(e, args)) = want
+                && *got != Ty::Enum(*e, args.clone())
+                && self.try_wrap_enum(body, item, got, *e, args)
+            {
+                *got = Ty::Enum(*e, args.clone());
             }
         }
         Ty::tuple(given)

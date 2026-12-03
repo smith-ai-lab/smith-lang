@@ -3558,6 +3558,7 @@ fn check_file(
         types: checker.types,
         drops: checker.drops,
         widened: checker.widened,
+        wrapped: checker.wrapped,
         value_calls: checker.value_calls,
         fn_values: checker.fn_values,
         named: checker.named,
@@ -7539,6 +7540,9 @@ struct Typed<'a> {
     /// The expressions that give a range where a wider one is needed, by
     /// their addresses, with the wider range each is taken as.
     widened: HashMap<usize, Int>,
+    /// The expressions implicitly wrapped into a unique matching case of an
+    /// expected enum, by their addresses, with the enum type and case index.
+    wrapped: HashMap<usize, (Ty, usize)>,
     /// The calls of a name that holds a function, by their addresses.
     value_calls: Set<usize>,
     /// The names of functions passed as values, by their addresses, with
@@ -7643,6 +7647,9 @@ impl<'a> Typed<'a> {
         let defs = self.defs;
         let given = |i: usize| {
             let arg = &call.args[i].value;
+            if let Some((to, _)) = self.wrapped.get(&addr(arg)) {
+                return to.subst(env);
+            }
             match self.widened.get(&addr(arg)) {
                 Some(wide) => Ty::Int(*wide),
                 None if self.named.contains(&addr(arg)) => Ty::Named(self.fn_values[&addr(arg)]),
@@ -8076,6 +8083,7 @@ impl<'a> Checker<'a> {
             types: HashMap::new(),
             drops: ownership::Drops::default(),
             widened: HashMap::new(),
+            wrapped: HashMap::new(),
             negated: Set::default(),
             infer_on: false,
             solve: None,
@@ -8159,6 +8167,9 @@ struct Checker<'a> {
     /// The expressions that give a range where a wider one is needed, by
     /// their addresses, with the wider range each is taken as.
     widened: HashMap<usize, Int>,
+    /// The expressions implicitly wrapped into a unique matching case of an
+    /// expected enum, by their addresses, with the enum type and case index.
+    wrapped: HashMap<usize, (Ty, usize)>,
     /// The `==` calls that a `!=` negates, by their addresses, which the
     /// `!=` reports and not the call.
     negated: Set<usize>,
@@ -8640,6 +8651,147 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Wraps `value`, of type `given`, into a unique matching case of enum `e`
+    /// with type arguments `args`, if `e` allows `Convert` and has one.
+    fn try_wrap_enum(
+        &mut self,
+        body: &mut Body<'a>,
+        value: &Expr,
+        given: &Ty,
+        e: usize,
+        args: &[Ty],
+    ) -> bool {
+        let defs = self.defs;
+        if defs.withouts.contains(&(defs.convert(), Def::Enum(e))) {
+            return false;
+        }
+        let target = Ty::Enum(e, args.to_vec());
+        if target.unknown() || given.unknown() || *given == target {
+            return false;
+        }
+        // 1. Exact payload match (same rule as `Convert` for enums).
+        let mut exact = None;
+        let mut exact_count = 0usize;
+        for (k, held) in defs.cases[e].iter().enumerate() {
+            if let Some(h) = held
+                && h.subst(args) == *given
+            {
+                exact = Some(k);
+                exact_count += 1;
+            }
+        }
+        if exact_count == 1 {
+            let k = exact.expect("count is 1");
+            self.wrapped.insert(addr(value), (target, k));
+            return true;
+        }
+        if exact_count > 1 {
+            return false;
+        }
+        // 2. Integer range or undecided literal (`Ty::Int` / `Ty::Flex`) matching
+        //    a unique integer case.
+        match given {
+            Ty::Int(g) => {
+                let mut int_cases: Vec<(usize, Int)> = Vec::new();
+                for (k, held) in defs.cases[e].iter().enumerate() {
+                    if let Some(h) = held
+                        && let Ty::Int(n) = h.subst(args)
+                    {
+                        int_cases.push((k, n));
+                    }
+                }
+                let holding: Vec<(usize, Int)> = int_cases
+                    .iter()
+                    .copied()
+                    .filter(|(_, n)| n.holds(*g))
+                    .collect();
+                if holding.len() == 1 {
+                    let (k, n) = holding[0];
+                    self.note_need(body, value, n);
+                    if *g != n {
+                        self.widened.insert(addr(value), n);
+                    }
+                    self.wrapped.insert(addr(value), (target, k));
+                    return true;
+                }
+                if holding.len() > 1 {
+                    return false;
+                }
+                if int_cases.len() == 1 {
+                    let (k, n) = int_cases[0];
+                    self.note_need(body, value, n);
+                    self.widened.insert(addr(value), n);
+                    self.enters(body, value, (*g, n));
+                    self.wrapped.insert(addr(value), (target, k));
+                    return true;
+                }
+                false
+            }
+            Ty::Flex(_) => {
+                let mut int_cases: Vec<(usize, Int)> = Vec::new();
+                for (k, held) in defs.cases[e].iter().enumerate() {
+                    if let Some(h) = held
+                        && let Ty::Int(n) = h.subst(args)
+                    {
+                        int_cases.push((k, n));
+                    }
+                }
+                if int_cases.len() == 1 {
+                    let (k, n) = int_cases[0];
+                    use_at(value.pos());
+                    flex_pair(given, &Ty::Int(n));
+                    self.wrapped.insert(addr(value), (target, k));
+                    return true;
+                }
+                false
+            }
+            // 3. Function values (`Ty::Named` / lambda env `Ty::Struct`) matching
+            //    a unique `Ty::Fn` case.
+            Ty::Named(g) => {
+                let items = defs.function_items(*g);
+                let mut found = None;
+                let mut count = 0usize;
+                for (k, held) in defs.cases[e].iter().enumerate() {
+                    if let Some(h) = held
+                        && let Ty::Fn(case_items) = h.subst(args)
+                        && case_items == items
+                    {
+                        found = Some(k);
+                        count += 1;
+                    }
+                }
+                if count == 1 {
+                    self.wrapped
+                        .insert(addr(value), (target, found.expect("1")));
+                    return true;
+                }
+                false
+            }
+            Ty::Struct(s, held_args) if defs.env_lambda(*s).is_some() => {
+                if let Some(items) = defs.env_items(*s, held_args) {
+                    let mut found = None;
+                    let mut count = 0usize;
+                    for (k, held) in defs.cases[e].iter().enumerate() {
+                        if let Some(h) = held
+                            && let Ty::Fn(case_items) = h.subst(args)
+                            && case_items == items
+                        {
+                            found = Some(k);
+                            count += 1;
+                        }
+                    }
+                    if count == 1 {
+                        self.wrapped
+                            .insert(addr(value), (target, found.expect("1")));
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Reports a value that gives `given` where `needed` is needed.
     fn expect(&mut self, body: &mut Body<'a>, value: &Expr, given: &Ty, needed: &Ty) {
         let defs = self.defs;
@@ -8654,6 +8806,8 @@ impl<'a> Checker<'a> {
                     use_at(value.pos());
                     flex_pair(g, n)
                 } => {}
+            (given, Ty::Enum(e, args))
+                if *given != *needed && self.try_wrap_enum(body, value, given, *e, args) => {}
             (Ty::Nothing, needed) if needed != given => {
                 let needed = defs.describe(needed, body.scope);
                 self.errors.push(self.nothing_where(value, &needed));
@@ -8716,6 +8870,12 @@ impl<'a> Checker<'a> {
         match (given, pattern) {
             (_, Ty::Unknown) | (Ty::Unknown, _) => {}
             (Ty::Nothing, pattern) if !matches!(pattern, Ty::Nothing | Ty::Param(_)) => {
+                if !self.comparing
+                    && let Ty::Enum(e, args) = pattern.partial(sol)
+                    && self.try_wrap_enum(body, value, given, e, &args)
+                {
+                    return;
+                }
                 let needed = defs.describe_pattern(pattern, sol, vars, body.scope);
                 self.errors.push(self.nothing_where(value, &needed));
             }
@@ -8866,6 +9026,13 @@ impl<'a> Checker<'a> {
                 let before = sol.to_vec();
                 let read = as_read(given, pattern);
                 if !unify(pattern, &read, sol) {
+                    if !self.comparing
+                        && let Ty::Enum(e, args) = pattern.partial(&before)
+                        && self.try_wrap_enum(body, value, given, e, &args)
+                    {
+                        sol.clone_from_slice(&before);
+                        return;
+                    }
                     let needed = defs.describe_pattern(pattern, &before, vars, body.scope);
                     let message = match given {
                         Ty::Text if read != *given => format!(
@@ -8991,6 +9158,7 @@ impl<'a> Checker<'a> {
     fn solve_ranges(&mut self, template: Template) {
         let (errors, refusals, no_impl) = (self.errors.len(), self.refusals, self.no_impl);
         let widened = self.widened.clone();
+        let wrapped = self.wrapped.clone();
         let mut before: HashMap<Pos, Int> = HashMap::new();
         let mut before_elems: HashMap<Pos, Ty> = HashMap::new();
         let mut put: HashMap<Pos, Vec<(Pos, String)>> = HashMap::new();
@@ -9068,6 +9236,7 @@ impl<'a> Checker<'a> {
             before_elems = merged;
         };
         self.widened = widened;
+        self.wrapped = wrapped;
         self.solved.elems = last.merged_elems();
         self.solved.ranges = last.totals;
         self.solved.given = last.given;
@@ -9996,7 +10165,8 @@ impl<'a> Checker<'a> {
         }
         let ty = first.clone().unwrap_or(Ty::Int(Int::I64));
         for value in later {
-            self.expr(body, value, &Want::Ty(ty.clone()));
+            let gives = self.expr(body, value, &Want::Ty(ty.clone()));
+            self.expect(body, value, &gives, &ty);
         }
         first.get_or_insert(ty);
     }
@@ -10235,6 +10405,12 @@ impl<'a> Checker<'a> {
                 self.enters(body, value, (*g, *n));
             }
             return gives;
+        }
+        // A value is wrapped into an enum with a unique matching case.
+        if let (Ty::Enum(e, args), End::Value(_, value)) = (needed, &end)
+            && self.try_wrap_enum(body, value, &gives, *e, args)
+        {
+            return needed.clone();
         }
         let gives_what = match (&end, &gives) {
             (End::Empty, _) => "this block is empty, which gives nothing".to_string(),

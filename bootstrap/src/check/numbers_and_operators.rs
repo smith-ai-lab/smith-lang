@@ -1490,11 +1490,34 @@ impl<'a> Checker<'a> {
         pos: Pos,
         want: &Want,
     ) -> Ty {
+        let defs = self.defs;
         let float = match want {
             Want::Ty(Ty::Float(float)) => *float,
             Want::Any | Want::Unused | Want::Ty(Ty::Unknown | Ty::Flex(_)) => Float::F64,
+            Want::Ty(Ty::Enum(e, args))
+                if !defs.withouts.contains(&(defs.convert(), Def::Enum(*e)))
+                    && !args.iter().any(Ty::unknown) =>
+            {
+                let float_cases: Vec<Float> = defs.cases[*e]
+                    .iter()
+                    .filter_map(|held| match held.as_ref().map(|h| h.subst(args)) {
+                        Some(Ty::Float(f)) => Some(f),
+                        _ => None,
+                    })
+                    .collect();
+                if float_cases.len() == 1 {
+                    float_cases[0]
+                } else {
+                    let needed = defs.describe(&Ty::Enum(*e, args.clone()), body.scope);
+                    self.errors.push(Error::new(
+                        pos,
+                        format!("this is a float, where {needed} is needed"),
+                    ));
+                    return Ty::Unknown;
+                }
+            }
             Want::Ty(needed) => {
-                let needed = self.defs.describe(needed, body.scope);
+                let needed = defs.describe(needed, body.scope);
                 self.errors.push(Error::new(
                     pos,
                     format!("this is a float, where {needed} is needed"),
@@ -1532,10 +1555,55 @@ impl<'a> Checker<'a> {
         want: &Want,
     ) -> Ty {
         let defs = self.defs;
+        let edge = Edge {
+            negative: negative && magnitude != 0,
+            size: magnitude,
+        };
+        // A character outside ASCII takes more than one byte in a text.
+        let wide = expr_is_wide_character(expr, magnitude);
         let int = match want {
             Want::Ty(Ty::Int(int)) => *int,
             Want::Any | Want::Unused => Int::I64,
             Want::Ty(t @ (Ty::Unknown | Ty::Flex(_))) => return t.clone(),
+            Want::Ty(Ty::Enum(e, args))
+                if !defs.withouts.contains(&(defs.convert(), Def::Enum(*e)))
+                    && !args.iter().any(Ty::unknown) =>
+            {
+                let int_cases: Vec<Int> = defs.cases[*e]
+                    .iter()
+                    .filter_map(|held| match held.as_ref().map(|h| h.subst(args)) {
+                        Some(Ty::Int(n)) => Some(n),
+                        _ => None,
+                    })
+                    .collect();
+                let picked = if int_cases.len() == 1 {
+                    Some(int_cases[0])
+                } else if int_cases.len() > 1 {
+                    let fitting: Vec<Int> = int_cases
+                        .iter()
+                        .copied()
+                        .filter(|n| {
+                            !edge.less(n.bottom())
+                                && !n.top().less(edge)
+                                && !(wide && n.bits() == 8)
+                        })
+                        .collect();
+                    (fitting.len() == 1).then(|| fitting[0])
+                } else {
+                    None
+                };
+                match picked {
+                    Some(int) => int,
+                    None => {
+                        let needed = defs.describe(&Ty::Enum(*e, args.clone()), body.scope);
+                        self.errors.push(Error::new(
+                            pos,
+                            format!("this is a number, where {needed} is needed"),
+                        ));
+                        return Ty::Unknown;
+                    }
+                }
+            }
             Want::Ty(needed) => {
                 let needed = defs.describe(needed, body.scope);
                 self.errors.push(Error::new(
@@ -1550,13 +1618,7 @@ impl<'a> Checker<'a> {
                 return Ty::Unknown;
             }
         };
-        let edge = Edge {
-            negative: negative && magnitude != 0,
-            size: magnitude,
-        };
         let fits = !edge.less(int.bottom()) && !int.top().less(edge);
-        // A character outside ASCII takes more than one byte in a text.
-        let wide = expr_is_wide_character(expr, magnitude);
         if fits && wide && int.bits() == 8 {
             self.errors.push(Error::new(
                 pos,

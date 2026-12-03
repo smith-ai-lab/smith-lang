@@ -447,6 +447,34 @@ impl<'a> Checker<'a> {
                 }
                 Ty::Unknown
             }
+            Want::Ty(Ty::Enum(e, args))
+                if !defs.withouts.contains(&(defs.convert(), Def::Enum(*e)))
+                    && !args.iter().any(Ty::unknown) =>
+            {
+                let seq_cases: Vec<Ty> = defs.cases[*e]
+                    .iter()
+                    .filter_map(|held| {
+                        let t = held.as_ref()?.subst(args);
+                        match &t {
+                            Ty::List(_) | Ty::Array(..) | Ty::Slice(_) => Some(t),
+                            Ty::Struct(s, _) if items.is_empty() && defs.map == Some(*s) => Some(t),
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                if seq_cases.len() == 1 {
+                    return self.list_literal(body, pos, items, &Want::Ty(seq_cases[0].clone()));
+                }
+                for item in items {
+                    self.expr(body, item, &Want::Ty(Ty::Unknown));
+                }
+                let needed = defs.describe(&Ty::Enum(*e, args.clone()), body.scope);
+                self.errors.push(Error::new(
+                    pos,
+                    format!("this is a list, where {needed} is needed"),
+                ));
+                Ty::Unknown
+            }
             Want::Ty(needed) => {
                 for item in items {
                     self.expr(body, item, &Want::Ty(Ty::Unknown));
