@@ -37,7 +37,8 @@ pub enum Runtime {
     Join(usize),
     /// Takes a text, and gives a new text that is it written as a string
     /// literal: in double quotes, with a backslash before each `"`, `\`,
-    /// `{`, and `}`, and each line break and tab written `\n` and `\t`.
+    /// `{`, and `}`, and each line break, carriage return, and tab written
+    /// `\n`, `\r`, and `\t`.
     Escape,
     /// Takes two texts, and gives a byte that is 1 if they have the same
     /// bytes and 0 if they do not.
@@ -450,8 +451,9 @@ fn is_one_of(f: &mut Builder, c: Value, of: &[u8]) -> Value {
 }
 
 /// The characters that are written after a backslash, which are the
-/// characters themselves, and `n` and `t` for a line break and a tab.
-const ESCAPED: &[u8] = b"\"\\{}\n\t";
+/// characters themselves, and `n`, `r`, and `t` for a line break, a carriage
+/// return, and a tab.
+const ESCAPED: &[u8] = b"\"\\{}\n\r\t";
 
 fn escape() -> Function {
     let mut f = Builder::new();
@@ -497,10 +499,12 @@ fn escape() -> Function {
         let slash = byte(f, b'\\');
         f.store(at, slash);
         let line = is(f, c, b'\n');
+        let cr = is(f, c, b'\r');
         let tab = is(f, c, b'\t');
-        let (n, t) = (byte(f, b'n'), byte(f, b't'));
+        let (n, r, t) = (byte(f, b'n'), byte(f, b'r'), byte(f, b't'));
         let for_tab = f.choose(tab, t, c);
-        let named = f.choose(line, n, for_tab);
+        let for_cr = f.choose(cr, r, for_tab);
+        let named = f.choose(line, n, for_cr);
         let one = int(f, 1);
         let second = after(f, at, one);
         f.store(second, named);
