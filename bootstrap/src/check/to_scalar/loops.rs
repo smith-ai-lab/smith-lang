@@ -390,7 +390,12 @@ impl<'a> Lowering<'a> {
         let flow = Ty::Enum(defs.flow, vec![Ty::Nothing, Ty::Nothing]);
         let outer = out.names().len();
         if has_return(&l.body) {
-            let gives = out.returns.last().expect("checked").gives.clone();
+            let gives = match out.returns.last().expect("checked") {
+                Returns {
+                    kept: Some(kept), ..
+                } => out.frames[kept.frame][kept.value].ty.clone(),
+                returns => returns.gives.clone(),
+            };
             let ran = self.truth(out, false);
             out.define(KEPT_RAN, Ty::Enum(defs.boolean, Vec::new()), vec![ran]);
             let zeros = self
@@ -461,7 +466,9 @@ impl<'a> Lowering<'a> {
         }
         if out.names().len() > outer {
             // The function gives what a `return` in the block kept, when
-            // one ran.
+            // one ran; when this loop is inside another `loop` over a value,
+            // it hands the kept value on to the enclosing loop and answers
+            // `.stop` to stop it as well.
             let ran = out.names()[outer].values[0];
             let kept = out.names()[outer + 1].values.clone();
             let [no, yes] = out.switch(ran, 2)[..] else {
@@ -469,11 +476,29 @@ impl<'a> Lowering<'a> {
             };
             let limits = out.returns.last().expect("checked").limits.clone();
             out.current = yes;
-            let names = self.names_now(out, &limits);
+            let (args, names) = match out.returns.last().and_then(|r| r.kept) {
+                Some(outer_kept) => {
+                    let ran = self.truth(out, true);
+                    let stop = self.flow(out, true);
+                    let saved_ran = std::mem::replace(
+                        &mut out.frames[outer_kept.frame][outer_kept.ran].values,
+                        vec![ran],
+                    );
+                    let saved_value = std::mem::replace(
+                        &mut out.frames[outer_kept.frame][outer_kept.value].values,
+                        kept,
+                    );
+                    let names = self.names_now(out, &limits);
+                    out.frames[outer_kept.frame][outer_kept.ran].values = saved_ran;
+                    out.frames[outer_kept.frame][outer_kept.value].values = saved_value;
+                    (vec![stop], names)
+                }
+                None => (kept, self.names_now(out, &limits)),
+            };
             let returns = out.returns.last_mut().expect("checked");
             returns.ends.push(Leaving {
                 block: yes,
-                args: kept,
+                args,
                 names,
             });
             out.current = no;

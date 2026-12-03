@@ -57,6 +57,18 @@ pub const ONCE: &[Test] = &[
         "a_function_may_be_named_each_and_a_loop_over_a_list_still_runs",
         a_function_may_be_named_each_and_a_loop_over_a_list_still_runs,
     ),
+    (
+        "nested_iterate_words_and_bytes_with_try_returns_option",
+        nested_iterate_words_and_bytes_with_try_returns_option,
+    ),
+    (
+        "nested_iterate_three_deep_and_void_return_and_lambda_return",
+        nested_iterate_three_deep_and_void_return_and_lambda_return,
+    ),
+    (
+        "nested_iterate_with_return_try_and_break_matches_indexed_range_loop",
+        nested_iterate_with_return_try_and_break_matches_indexed_range_loop,
+    ),
 ];
 
 /// A test of the element or of `acc`.
@@ -611,3 +623,437 @@ fn each_of_a_list_called_directly_gives_stop_exactly_when_its_lambda_stopped() {
         },
     );
 }
+
+fn nested_iterate_words_and_bytes_with_try_returns_option() {
+    let source = "use std.console (Console, print)
+use std.int (wrapping_add)
+use std.text (split_whitespace, words)
+
+fn helper(b: Byte) -> Option[u64] {
+  if b == 120 {
+    .none
+  } else {
+    .some(b)
+  }
+}
+
+fn sum_words(input: str) -> Option[u64] {
+  mut total: u64 = 0
+  loop word in words(input) {
+    loop b in word {
+      next = try helper(b)
+      total = wrapping_add(total, next)
+    }
+  }
+  .some(total)
+}
+
+fn sum_words_range(input: str) -> Option[u64] <Alloc> {
+  ws = split_whitespace(input)
+  mut total: u64 = 0
+  loop i in 0..ws.size {
+    word = ws[i]
+    loop j in 0..word.size {
+      next = try helper(word[j])
+      total = wrapping_add(total, next)
+    }
+  }
+  .some(total)
+}
+
+fn show(r: Option[u64]) -> str <Alloc> {
+  match r {
+    .none { \"none\" }
+    .some(n) { \"some {n}\" }
+  }
+}
+
+fn main() <Console, Alloc> {
+  print(\"{show(sum_words(\"ab cd\"))}|{show(sum_words_range(\"ab cd\"))}\")
+  print(\"{show(sum_words(\"ab x cd\"))}|{show(sum_words_range(\"ab x cd\"))}\")
+  print(\"{show(sum_words(\"ax cd\"))}|{show(sum_words_range(\"ax cd\"))}\")
+  print(\"{show(sum_words(\"\"))}|{show(sum_words_range(\"\"))}\")
+}
+";
+    // 'a'=97, 'b'=98, 'c'=99, 'd'=100 -> 97+98+99+100 = 394
+    assert_eq!(
+        evaluate(source),
+        says("some 394|some 394\nnone|none\nnone|none\nsome 0|some 0")
+    );
+}
+
+fn nested_iterate_three_deep_and_void_return_and_lambda_return() {
+    let source = "use std.console (Console, print)
+use std.int (wrapping_add)
+use std.text (split_whitespace, words)
+
+struct Down {
+  from: u64
+}
+
+impl Iterate[Down, u64] {
+  fn each(c: Down, body: fn(u64) -> Flow) -> Flow {
+    loop i in 0..c.from {
+      try body(c.from - i)
+    }
+    .go
+  }
+}
+
+fn check_byte(b: Byte, fail: Byte) -> Option[u64] {
+  if b == fail { .none } else { .some(b) }
+}
+
+fn three_deep_iter(rows: List[List[str]], fail: Byte, stop_b: Byte) -> Option[u64] {
+  mut total: u64 = 0
+  loop row in rows {
+    loop s in row {
+      loop b in s {
+        if b == stop_b { break }
+        v = try check_byte(b, fail)
+        if b == 122 { return .some(wrapping_add(total, 999)) }
+        total = wrapping_add(total, v)
+      }
+      if s == \"end\" { break }
+    }
+    if row.size == 0 { break }
+  }
+  .some(total)
+}
+
+fn three_deep_range(rows: List[List[str]], fail: Byte, stop_b: Byte) -> Option[u64] {
+  mut total: u64 = 0
+  loop i in 0..rows.size {
+    row = rows[i]
+    loop j in 0..row.size {
+      s = row[j]
+      loop k in 0..s.size {
+        b = s[k]
+        if b == stop_b { break }
+        v = try check_byte(b, fail)
+        if b == 122 { return .some(wrapping_add(total, 999)) }
+        total = wrapping_add(total, v)
+      }
+      if s == \"end\" { break }
+    }
+    if row.size == 0 { break }
+  }
+  .some(total)
+}
+
+fn words_str_down_iter(input: str, limit: u64) -> Option[u64] {
+  mut total: u64 = 0
+  loop w in words(input) {
+    loop b in w {
+      loop d in Down(from: 3) {
+        if b == 120 { return .none }
+        total = wrapping_add(total, d)
+        if total > limit { return .some(total) }
+      }
+    }
+  }
+  .some(total)
+}
+
+fn words_str_down_range(input: str, limit: u64) -> Option[u64] <Alloc> {
+  ws = split_whitespace(input)
+  mut total: u64 = 0
+  loop i in 0..ws.size {
+    w = ws[i]
+    loop j in 0..w.size {
+      b = w[j]
+      loop k in 0..3 {
+        d: u64 = 3 - k
+        if b == 120 { return .none }
+        total = wrapping_add(total, d)
+        if total > limit { return .some(total) }
+      }
+    }
+  }
+  .some(total)
+}
+
+fn void_nested(input: str) <Console, Alloc> {
+  loop w in words(input) {
+    loop b in w {
+      if b == 120 {
+        print(\"hit\")
+        return
+      }
+    }
+    print(w)
+  }
+  print(\"done\")
+}
+
+fn run_fn(f: fn() -> u64) -> u64 { f() }
+
+fn nested_with_lambda(input: str) -> Option[u64] {
+  mut total: u64 = 0
+  loop w in words(input) {
+    part = run_fn {
+      mut sub: u64 = 0
+      loop b in w {
+        if b == 98 { return sub }
+        bw: u64 = b
+        sub = wrapping_add(sub, bw)
+      }
+      sub
+    }
+    if part == 0 { return .none }
+    total = wrapping_add(total, part)
+  }
+  .some(total)
+}
+
+fn show(r: Option[u64]) -> str <Alloc> {
+  match r {
+    .none { \"none\" }
+    .some(n) { \"some {n}\" }
+  }
+}
+
+fn main() <Console, Alloc> {
+  rows: List[List[str]] = [[\"ab\", \"cd\"], [\"ez\", \"fg\"]]
+  print(\"{show(three_deep_iter(rows, 120, 98))}|{show(three_deep_range(rows, 120, 98))}\")
+  print(\"{show(three_deep_iter(rows, 99, 0))}|{show(three_deep_range(rows, 99, 0))}\")
+  print(\"{show(three_deep_iter([[\"ab\", \"end\", \"x\"]], 120, 0))}|{show(three_deep_range([[\"ab\", \"end\", \"x\"]], 120, 0))}\")
+  print(\"{show(words_str_down_iter(\"ab c\", 100))}|{show(words_str_down_range(\"ab c\", 100))}\")
+  print(\"{show(words_str_down_iter(\"ab c\", 8))}|{show(words_str_down_range(\"ab c\", 8))}\")
+  print(\"{show(words_str_down_iter(\"a x b\", 100))}|{show(words_str_down_range(\"a x b\", 100))}\")
+  void_nested(\"hi ax bye\")
+  void_nested(\"ok\")
+  print(show(nested_with_lambda(\"ab ac\")))
+  print(show(nested_with_lambda(\"ba ac\")))
+}
+";
+    // three_deep 1: 'a'=97, 'b' breaks; 'c'=99, 'd'=100; 'e'=101, 'z'=122 returns 97+99+100+101+999 = 1396
+    // three_deep 2: 'c'=99 fails -> none
+    // three_deep 3: 'a'=97, 'b'=98, 'e'=101, 'n'=110, 'd'=100, then "end" breaks before "x" -> 506
+    // words_str_down 1: 3 bytes * (3+2+1) = 18
+    // words_str_down 2: 3+2+1+3 = 9 (> 8)
+    // words_str_down 3: 'x' -> none
+    // void_nested 1: prints "hi", then "hit" and returns
+    // void_nested 2: prints "ok", "done"
+    // nested_with_lambda 1: "ab" -> 'a'=97; "ac" -> 'a'=97 + 'c'=99 = 196; total = 293
+    // nested_with_lambda 2: "ba" -> 'b' returns 0 -> part == 0 returns .none
+    assert_eq!(
+        evaluate(source),
+        says(
+            "some 1396|some 1396\n\
+             none|none\n\
+             some 506|some 506\n\
+             some 18|some 18\n\
+             some 9|some 9\n\
+             none|none\n\
+             hi\nhit\nok\ndone\n\
+             some 293\n\
+             none"
+        )
+    );
+}
+
+/// Iterable kind used by the nested `Iterate` equivalence property test.
+#[derive(Clone, Copy, Debug)]
+enum NestKind {
+    Str,
+    List,
+    Words,
+    Down,
+}
+
+impl NestKind {
+    const ALL: [NestKind; 4] = [NestKind::Str, NestKind::List, NestKind::Words, NestKind::Down];
+
+    /// Emits `(iterate_header, range_setup_and_header, elem_u64_expr)` for this iterable.
+    /// `var` is the loop variable name (`a` for outer, `b` for inner).
+    fn emit(self, var: &str, idx: &str, seed_val: usize) -> (String, String, String) {
+        match self {
+            NestKind::Str => {
+                let s = ["", "a", "abc", "xby", "abxc"][seed_val % 5];
+                let iter_hdr = format!("loop {var}_b in \"{s}\" {{\n  {var}: u64 = {var}_b");
+                let range_hdr = format!(
+                    "{var}_src = \"{s}\"\nloop {idx} in 0..{var}_src.size {{\n  {var}: u64 = {var}_src[{idx}]"
+                );
+                (iter_hdr, range_hdr, var.to_string())
+            }
+            NestKind::List => {
+                let list = [
+                    "[]",
+                    "[97]",
+                    "[97, 98, 99]",
+                    "[120, 98, 121]",
+                    "[97, 98, 120, 99]",
+                ][seed_val % 5];
+                let iter_hdr = format!("{var}_xs: List[u64] = {list}\nloop {var} in {var}_xs {{");
+                let range_hdr = format!(
+                    "{var}_xs: List[u64] = {list}\nloop {idx} in 0..{var}_xs.size {{\n  {var} = {var}_xs[{idx}]"
+                );
+                (iter_hdr, range_hdr, var.to_string())
+            }
+            NestKind::Words => {
+                let s = ["", "ab", "ab cd", "a x cd", "ab cd ef"][seed_val % 5];
+                let iter_hdr = format!(
+                    "loop {var}_w in words(\"{s}\") {{\n  {var}: u64 = wrapping_add(96, {var}_w.size)"
+                );
+                let range_hdr = format!(
+                    "{var}_ws = split_whitespace(\"{s}\")\nloop {idx} in 0..{var}_ws.size {{\n  {var}_w = {var}_ws[{idx}]\n  {var}: u64 = wrapping_add(96, {var}_w.size)"
+                );
+                (iter_hdr, range_hdr, var.to_string())
+            }
+            NestKind::Down => {
+                let n = (seed_val % 4) as u64;
+                let iter_hdr = format!("loop {var} in Down(from: {n}) {{");
+                let range_hdr = format!("loop {idx} in 0..{n} {{\n  {var}: u64 = {n} - {idx}");
+                (iter_hdr, range_hdr, var.to_string())
+            }
+        }
+    }
+}
+
+/// Action injected into an outer or inner loop body.
+#[derive(Clone, Copy, Debug)]
+enum NestAction {
+    None,
+    BreakOn(u64),
+    ReturnOn(u64),
+    TryOn(u64),
+}
+
+impl NestAction {
+    fn draw(g: &mut Gen) -> Self {
+        let targets = [0, 1, 2, 97, 98, 99, 120];
+        let k = targets[g.below(targets.len())];
+        match g.below(4) {
+            0 => NestAction::None,
+            1 => NestAction::BreakOn(k),
+            2 => NestAction::ReturnOn(k),
+            _ => NestAction::TryOn(k),
+        }
+    }
+
+    fn emit(self, val_expr: &str) -> String {
+        match self {
+            NestAction::None => String::new(),
+            NestAction::BreakOn(k) => format!("if {val_expr} == {k} {{ break }}"),
+            NestAction::ReturnOn(k) => {
+                format!("if {val_expr} == {k} {{ return .some(wrapping_add(acc, 1000)) }}")
+            }
+            NestAction::TryOn(k) => {
+                format!("acc = wrapping_add(acc, try step({val_expr}, {k}))")
+            }
+        }
+    }
+}
+
+fn nested_iterate_with_return_try_and_break_matches_indexed_range_loop() {
+    generate::check(
+        712,
+        24,
+        |g| {
+            let outer_kind = NestKind::ALL[g.below(4)];
+            let inner_kind = NestKind::ALL[g.below(4)];
+            let outer_seed = g.below(5);
+            let inner_seed = g.below(5);
+            let outer_pre = NestAction::draw(g);
+            let inner_a = NestAction::draw(g);
+            let inner_b = NestAction::draw(g);
+            let outer_post = NestAction::draw(g);
+            (
+                outer_kind, inner_kind, outer_seed, inner_seed, outer_pre, inner_a, inner_b,
+                outer_post,
+            )
+        },
+        |&(
+            outer_kind,
+            inner_kind,
+            outer_seed,
+            inner_seed,
+            outer_pre,
+            inner_a,
+            inner_b,
+            outer_post,
+        )| {
+            let (o_iter, o_range, o_val) = outer_kind.emit("a", "oi", outer_seed);
+            let (i_iter, i_range, i_val) = inner_kind.emit("b", "ii", inner_seed);
+            let pre = outer_pre.emit(&o_val);
+            let in1 = inner_a.emit(&i_val);
+            let in2 = inner_b.emit(&i_val);
+            let post = outer_post.emit(&o_val);
+            let iter_alloc = if matches!(outer_kind, NestKind::List)
+                || matches!(inner_kind, NestKind::List)
+            {
+                " <Alloc>"
+            } else {
+                ""
+            };
+            let range_alloc = if matches!(outer_kind, NestKind::List | NestKind::Words)
+                || matches!(inner_kind, NestKind::List | NestKind::Words)
+            {
+                " <Alloc>"
+            } else {
+                ""
+            };
+            let body = |o_hdr: &str, i_hdr: &str| {
+                format!(
+                    "  mut acc: u64 = 0\n\
+                     {o_hdr}\n\
+                       acc = wrapping_add(acc, {o_val})\n\
+                       {pre}\n\
+                       {i_hdr}\n\
+                         {in1}\n\
+                         acc = wrapping_add(acc, {i_val})\n\
+                         {in2}\n\
+                       }}\n\
+                       {post}\n\
+                     }}\n\
+                     .some(acc)\n"
+                )
+            };
+            let source = format!(
+                "use std.console (Console, print)\n\
+                 use std.int (wrapping_add)\n\
+                 use std.text (split_whitespace, words)\n\n\
+                 struct Down {{\n\
+                   from: u64\n\
+                 }}\n\n\
+                 impl Iterate[Down, u64] {{\n\
+                   fn each(c: Down, body: fn(u64) -> Flow) -> Flow {{\n\
+                     loop i in 0..c.from {{\n\
+                       try body(c.from - i)\n\
+                     }}\n\
+                     .go\n\
+                   }}\n\
+                 }}\n\n\
+                 fn step(x: u64, fail: u64) -> Option[u64] {{\n\
+                   if x == fail {{ .none }} else {{ .some(x) }}\n\
+                 }}\n\n\
+                 fn via_iterate() -> Option[u64]{iter_alloc} {{\n\
+                 {}\
+                 }}\n\n\
+                 fn via_range() -> Option[u64]{range_alloc} {{\n\
+                 {}\
+                 }}\n\n\
+                 fn show(r: Option[u64]) -> str <Alloc> {{\n\
+                   match r {{\n\
+                     .none {{ \"none\" }}\n\
+                     .some(n) {{ \"some {{n}}\" }}\n\
+                   }}\n\
+                 }}\n\n\
+                 fn main() <Console, Alloc> {{\n\
+                   a = show(via_iterate())\n\
+                   b = show(via_range())\n\
+                   print(\"{{a == b}}\")\n\
+                   if a != b {{\n\
+                     print(\"iter={{a}} range={{b}}\")\n\
+                   }}\n\
+                 }}\n",
+                body(&o_iter, &i_iter),
+                body(&o_range, &i_range),
+            );
+            assert_eq!(evaluate(&source), says("true"), "for {source}");
+        },
+    );
+}
+
+
