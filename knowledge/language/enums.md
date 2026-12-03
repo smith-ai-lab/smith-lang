@@ -7,6 +7,7 @@ built:
   - "enums whose cases hold a type or nothing, with type parameters, and cases built with a leading dot or in full"
   - "a case that holds `()` built and matched without it, as `.more`, and `.more(())` in a pattern meaning the same"
   - "a case, written as `.some(x)` or `.none`, as a part of a pattern in brackets that matches a `List`"
+  - "implicit single-step wrapping of a value into an expected enum when a unique case holds its type and `without Convert` is not written"
 ---
 
 # Enums
@@ -132,6 +133,12 @@ fn nothing() -> Option[Byte] { .none }
 
 [Type parameters](type-parameters.md) says how a program writes its own.
 
+Where the expected enum type is known and exactly one case holds the value's type, the value may be written directly and wraps into that case in one step, unless `without Convert` is written for the enum, as [Conversion](conversion.md#types-of-a-programs-own) says.
+
+```
+fn wrap_rect(r: Rect) -> Shape { r }
+```
+
 ## The forms
 
 | Written | Is |
@@ -142,5 +149,6 @@ fn nothing() -> Option[Byte] { .none }
 | `.a` | A case that holds nothing, where the expected type is known |
 | `.a` where `a` holds `()` | The same: a case that holds `()` holds nothing |
 | `E.a(e)` and `E.a` | The same, written in full, which is written where the expected type is not known, and accepted anywhere |
+| `e` where `E` is expected | The unique case of `E` holding `e`'s type, in one step, unless `without Convert for E` is written |
 
 Next: [Match](match.md)

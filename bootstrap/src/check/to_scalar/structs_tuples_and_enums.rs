@@ -302,16 +302,28 @@ impl<'a> Lowering<'a> {
         payload: Option<&'a Expr>,
         env: &[Ty],
     ) -> Vec<form::Value> {
+        let values = match payload {
+            Some(p) => self.expr(out, p, env).1,
+            None => Vec::new(),
+        };
+        self.wrap_case(out, ty, k, &values)
+    }
+
+    /// Packs already-evaluated payload scalars into case `k` of enum `ty`.
+    pub(super) fn wrap_case(
+        &mut self,
+        out: &mut Out<'a>,
+        ty: &Ty,
+        k: usize,
+        payload: &[form::Value],
+    ) -> Vec<form::Value> {
         let Ty::Enum(e, args) = ty else {
             unreachable!("checked")
         };
         let layout = self.layout(*e, args);
         let mut places: Vec<Option<form::Value>> = vec![None; layout.places.len()];
-        if let Some(p) = payload {
-            let (_, values) = self.expr(out, p, env);
-            for (value, &place) in values.iter().zip(&layout.cases[k]) {
-                places[place] = Some(*value);
-            }
+        for (value, &place) in payload.iter().zip(&layout.cases[k]) {
+            places[place] = Some(*value);
         }
         let case = out.constant(
             form::Constant::Int(k as u64),

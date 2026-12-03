@@ -7,6 +7,7 @@ built:
   - "an `impl Convert` of a program's own, and the conversion an enum is given from the type of exactly one of its cases, the type that is expected picking which, with `without Convert` taking an enum's away"
   - "`Convert.convert` between two whole numbers is refused, and where the second holds every value of the first the error says that a wider range takes a narrower one with nothing written, and that the value is written as it is"
   - "`narrow` and `clamp` between whole number types, the type that is expected picking the result, which for `narrow` is an `Option` of it, and an error that says to write the value as it is when the second type holds every value of the first"
+  - "implicit single-step wrapping of a value into an expected enum with a unique matching case, unless `without Convert` is written for the enum"
 ---
 
 # Conversion
@@ -57,13 +58,13 @@ impl Convert[Feet, Meters] {
 }
 ```
 
-An enum is given a conversion from the type of each of its cases, as it is given `Eq`. So a value becomes the case that holds it:
+An enum is given a conversion from the type of each of its cases, as it is given `Eq`. Wherever the expected enum type is known — a return value, block tail expression, function, struct, or enum argument, `mut` assignment, typed binding, or `if`/`match` arm — a value whose type matches a unique case wraps into that case in one step with nothing written:
 
 ```
-s: Shape = Convert.convert(Rect(w: 1.0, h: 1.0))
+s: Shape = Rect(w: 1.0, h: 1.0)
 ```
 
-`s` is `.rect(Rect(w: 1.0, h: 1.0))`. A type that two cases hold has no conversion, since it would not say which case, and `without Convert for Shape` takes them all away.
+`s` is `.rect(Rect(w: 1.0, h: 1.0))`, the same value as `Convert.convert(Rect(w: 1.0, h: 1.0))`. A narrower whole-number range or literal that fits a unique integer case wraps the same way. A type that two cases hold (such as `str` in `Result[str, str]`, or an integer literal where two integer cases fit it) is refused, `without Convert for Shape` takes both `Convert` and implicit wrapping away, and wrapping never chains across two enums.
 
 ## Two types in an operator
 
@@ -85,6 +86,6 @@ impl[A, B] Add[B, A, B]
 
 So an `f32` plus an `f64` is an `f64`. The other arithmetic operators, `Eq`, and `Ord` have the same two implementations, so an `f32` is compared with an `f64` too. They are written for every type and not for floats alone, so `Feet` is added to `Meters` once `Meters` implements `Add`. A whole number has its own `Add`, whose result is the range that [Integer arithmetic](arithmetic.md) gives, and it is not one of these.
 
-Nothing is converted without a call. The operators call `Convert.convert` in these implementations, [`try`](try.md) calls it on a failure, and everywhere else it is written.
+Except for an enum's own single-step unique-case wrapping, nothing is converted without a call. User-defined `impl Convert` and float widening stay explicit: operators call `Convert.convert` in these implementations, [`try`](try.md) calls it on a failure, and everywhere else it is written.
 
 Next: [Lambdas](lambdas.md)

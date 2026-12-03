@@ -1985,6 +1985,14 @@ impl<'a> Lowering<'a> {
             }
             _ => (ty, values),
         };
+        let given = match self.typed.wrapped.get(&addr(expr)) {
+            Some((to, k)) => {
+                let to = to.subst(env);
+                let values = self.wrap_case(out, &to, *k, &given.1);
+                (to, values)
+            }
+            None => given,
+        };
         out.place = outer;
         given
     }
