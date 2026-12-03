@@ -1,7 +1,7 @@
 use std.deserialize (Deserialize, Problem, ReadError, Reader, read)
-use std.list (push)
+use std.list (freeze, push)
 use std.serialize (Serialize, Writer, write)
-use std.text (Text, append, append_ascii, finish, new as new_text)
+use std.text (Text, append, finish, from_utf8, new as new_text)
 
 // What went wrong when running a query, decoding a row, or ending a transaction.
 pub enum Error {
@@ -731,36 +731,30 @@ fn push_placeholder(r: mut Renderer, value: Value) <Alloc> {
   }
 }
 
-fn append_ident(r: mut Renderer, name: str) <Alloc> {
-  append(mut r.buf, "\"")
-  bytes = name.bytes
-  loop i in 0..bytes.size {
-    b = bytes[i]
-    if b == '"' {
-      append(mut r.buf, "\"\"")
-    } else if b < 128 {
-      append_ascii(mut r.buf, b)
-    } else {
-      append(mut r.buf, "?")
-    }
-  }
-  append(mut r.buf, "\"")
-}
-
-fn append_literal_text(r: mut Renderer, s: str) <Alloc> {
-  append(mut r.buf, "'")
+fn append_quoted(r: mut Renderer, s: str, quote: Byte) <Alloc> {
+  mut buf: List[Byte] = []
+  push(mut buf, quote)
   bytes = s.bytes
   loop i in 0..bytes.size {
     b = bytes[i]
-    if b == '\'' {
-      append(mut r.buf, "''")
-    } else if b < 128 {
-      append_ascii(mut r.buf, b)
-    } else {
-      append(mut r.buf, "?")
+    push(mut buf, b)
+    if b == quote {
+      push(mut buf, quote)
     }
   }
-  append(mut r.buf, "'")
+  push(mut buf, quote)
+  match from_utf8(freeze(take buf)) {
+    .ok(text) { append(mut r.buf, text) }
+    .err(_) { append(mut r.buf, s) }
+  }
+}
+
+fn append_ident(r: mut Renderer, name: str) <Alloc> {
+  append_quoted(mut r, name, '"')
+}
+
+fn append_literal_text(r: mut Renderer, s: str) <Alloc> {
+  append_quoted(mut r, s, '\'')
 }
 
 fn render_literal(r: mut Renderer, v: Value) <Alloc> {
@@ -786,9 +780,10 @@ fn render_op(op: CompareOp) -> str {
   }
 }
 
-fn is_null_literal(e: Expr) -> bool {
+fn is_null_expr(e: Expr) -> bool {
   match e {
     .literal(.null) { true }
+    .param(.null) { true }
     _ { false }
   }
 }
@@ -799,7 +794,7 @@ fn render_expr(r: mut Renderer, e: Expr) <Alloc> {
     .literal(v) { render_literal(mut r, v) }
     .param(v) { push_placeholder(mut r, v) }
     .compare(c) {
-      if is_null_literal(c.right) {
+      if is_null_expr(c.right) {
         match c.op {
           .eq {
             render_expr(mut r, c.left)
@@ -807,6 +802,24 @@ fn render_expr(r: mut Renderer, e: Expr) <Alloc> {
           }
           .ne {
             render_expr(mut r, c.left)
+            append(mut r.buf, " IS NOT NULL")
+          }
+          _ {
+            render_expr(mut r, c.left)
+            append(mut r.buf, " ")
+            append(mut r.buf, render_op(c.op))
+            append(mut r.buf, " ")
+            render_expr(mut r, c.right)
+          }
+        }
+      } else if is_null_expr(c.left) {
+        match c.op {
+          .eq {
+            render_expr(mut r, c.right)
+            append(mut r.buf, " IS NULL")
+          }
+          .ne {
+            render_expr(mut r, c.right)
             append(mut r.buf, " IS NOT NULL")
           }
           _ {
@@ -951,9 +964,14 @@ struct MemTable {
   rows: List[RowData]
 }
 
+struct Snapshot {
+  id: Nat
+  tables: List[MemTable]
+}
+
 struct MemoryDb {
   tables: List[MemTable]
-  snapshots: List[List[MemTable]]
+  snapshots: List[Snapshot]
   next_tx: Nat
 }
 
@@ -1195,27 +1213,28 @@ fn mem_execute(state: MemoryDb, stmt: Statement) -> (MemoryDb, Result[Nat, Error
 }
 
 fn mem_begin(state: MemoryDb) -> (MemoryDb, Result[Tx, Error]) <Alloc> {
-  mut snapshots = clone_snapshots(state.snapshots)
-  push(mut snapshots, clone_tables(state.tables))
   id = state.next_tx
+  mut snapshots = clone_snapshots(state.snapshots)
+  push(mut snapshots, Snapshot(id: id, tables: clone_tables(state.tables)))
   next_id = if state.next_tx < 1000000000 { state.next_tx + 1 } else { state.next_tx }
   (MemoryDb(tables: clone_tables(state.tables), snapshots: snapshots, next_tx: next_id), .ok(make_tx(id)))
 }
 
-fn pop_snapshot(snapshots: List[List[MemTable]]) -> Option[(List[List[MemTable]], List[MemTable])] <Alloc> {
+fn pop_snapshot(snapshots: List[Snapshot]) -> Option[(List[Snapshot], Snapshot)] <Alloc> {
   if snapshots.size == 0 {
     return .none
   }
   last_idx = snapshots.size - 1
-  mut rest: List[List[MemTable]] = []
+  mut rest: List[Snapshot] = []
   loop i in 0..last_idx {
-    push(mut rest, clone_tables(snapshots[i]))
+    push(mut rest, Snapshot(id: snapshots[i].id, tables: clone_tables(snapshots[i].tables)))
   }
-  .some((rest, clone_tables(snapshots[last_idx])))
+  top = Snapshot(id: snapshots[last_idx].id, tables: clone_tables(snapshots[last_idx].tables))
+  .some((rest, top))
 }
 
 fn mem_commit(state: MemoryDb, tx: take Tx) -> (MemoryDb, Result[(), Error]) <Alloc> {
-  _ = release_tx(take tx)
+  id = release_tx(take tx)
   match pop_snapshot(state.snapshots) {
     .none {
       (
@@ -1223,14 +1242,21 @@ fn mem_commit(state: MemoryDb, tx: take Tx) -> (MemoryDb, Result[(), Error]) <Al
         .err(.transaction("no active transaction to commit"))
       )
     }
-    .some((rest, _)) {
-      (MemoryDb(tables: clone_tables(state.tables), snapshots: rest, next_tx: state.next_tx), .ok(()))
+    .some((rest, top)) {
+      if top.id != id {
+        (
+          MemoryDb(tables: clone_tables(state.tables), snapshots: clone_snapshots(state.snapshots), next_tx: state.next_tx),
+          .err(.transaction("mismatched transaction handle on commit"))
+        )
+      } else {
+        (MemoryDb(tables: clone_tables(state.tables), snapshots: rest, next_tx: state.next_tx), .ok(()))
+      }
     }
   }
 }
 
 fn mem_rollback(state: MemoryDb, tx: take Tx) -> (MemoryDb, Result[(), Error]) <Alloc> {
-  _ = release_tx(take tx)
+  id = release_tx(take tx)
   match pop_snapshot(state.snapshots) {
     .none {
       (
@@ -1238,16 +1264,23 @@ fn mem_rollback(state: MemoryDb, tx: take Tx) -> (MemoryDb, Result[(), Error]) <
         .err(.transaction("no active transaction to roll back"))
       )
     }
-    .some((rest, saved)) {
-      (MemoryDb(tables: saved, snapshots: rest, next_tx: state.next_tx), .ok(()))
+    .some((rest, top)) {
+      if top.id != id {
+        (
+          MemoryDb(tables: clone_tables(state.tables), snapshots: clone_snapshots(state.snapshots), next_tx: state.next_tx),
+          .err(.transaction("mismatched transaction handle on rollback"))
+        )
+      } else {
+        (MemoryDb(tables: top.tables, snapshots: rest, next_tx: state.next_tx), .ok(()))
+      }
     }
   }
 }
 
-fn clone_snapshots(xs: List[List[MemTable]]) -> List[List[MemTable]] <Alloc> {
-  mut acc: List[List[MemTable]] = []
+fn clone_snapshots(xs: List[Snapshot]) -> List[Snapshot] <Alloc> {
+  mut acc: List[Snapshot] = []
   loop i in 0..xs.size {
-    push(mut acc, clone_tables(xs[i]))
+    push(mut acc, Snapshot(id: xs[i].id, tables: clone_tables(xs[i].tables)))
   }
   acc
 }

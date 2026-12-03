@@ -5907,6 +5907,19 @@ fn splice<'a>(
                 sql::expand(f, names, &mut made, errors);
             }
         }
+        for imp in &mut file.impls {
+            let number = module_of(imp.pos);
+            let Some((_, names)) = (sql_mods.iter())
+                .find(|(n, _)| *n == number && !(number == 0 && of_prelude(imp.pos)))
+            else {
+                continue;
+            };
+            if let Some(imp) = std::sync::Arc::get_mut(imp) {
+                for f in &mut imp.functions {
+                    sql::expand(f, names, &mut made, errors);
+                }
+            }
+        }
     }
     if resolution.module_named("std.random").is_some() {
         expand_properties(&mut file);

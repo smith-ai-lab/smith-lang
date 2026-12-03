@@ -97,10 +97,10 @@ impl Writer<'_> {
                 return;
             }
             if self.names.sql_text.contains(&c.callee) {
-                if let Some(first) = c.args.first_mut() {
-                    self.expr(&mut first.value);
-                }
                 self.check_literal_arg(c, 1, "sql_text");
+                for a in &mut c.args {
+                    self.expr(&mut a.value);
+                }
                 return;
             }
         }
@@ -110,8 +110,25 @@ impl Writer<'_> {
             | Expr::Text { .. }
             | Expr::Number { .. }
             | Expr::Float { .. }
-            | Expr::Name { .. }
             | Expr::Break { .. } => {}
+            Expr::Name { name, pos } => {
+                if self.names.where_fn.contains(name)
+                    || self.names.order_by.contains(name)
+                    || self.names.fragment.contains(name)
+                    || self.names.sql_text.contains(name)
+                {
+                    let short = name.split('@').next().unwrap_or(name);
+                    self.errors.push(
+                        Error::new(
+                            *pos,
+                            format!(
+                                "`{short}` is checked at compile time and must be called directly, not passed as a function value"
+                            ),
+                        )
+                        .with_fix(format!("call `{short}(...)` directly")),
+                    );
+                }
+            }
             Expr::Interp { parts, .. } => {
                 for part in parts {
                     if let crate::parser::Part::Expr(e) = part {
@@ -198,7 +215,12 @@ impl Writer<'_> {
     }
 
     fn check_literal_arg(&mut self, call: &Call, index: usize, fn_name: &str) {
-        let Some(arg) = call.args.get(index) else {
+        let arg = call
+            .args
+            .iter()
+            .find(|a| a.name.as_ref().is_some_and(|(n, _)| n == "text"))
+            .or_else(|| call.args.get(index));
+        let Some(arg) = arg else {
             return;
         };
         if !matches!(arg.value, Expr::Text { .. }) {
