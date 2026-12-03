@@ -1,5 +1,5 @@
 //! `strip_prefix`, `split_once`, `next_word`, and `split_whitespace` of
-//! `std.text`, and `decode` and `encode` of `std.utf8`.
+//! `std.text`, including `decode` and `encode`.
 
 use smith::scalar;
 use smith::{check, lower};
@@ -63,15 +63,15 @@ fn prints(source: &str) -> String {
 
 fn examples_of_text_md_and_utf8_md_compile_and_give_what_the_pages_say() {
     let source = r#"use std.console (Console, print)
-use std.text (append, append_ascii, finish, split_once, strip_prefix, text)
-use std.utf8 (decode, encode)
+use std.text (append, append_ascii, decode, encode, finish, new, split_once, strip_prefix)
+
 
 fn flag_name(arg: str) -> Option[str] { strip_prefix(arg, "--") }
 
 fn setting(line: str) -> Option[(str, str)] { split_once(line, "=") }
 
 fn pair(name: str, value: str) -> str <Alloc> {
-  mut t = text()
+  mut t = new()
   append(mut t, name)
   append_ascii(mut t, '=')
   append(mut t, value)
@@ -276,7 +276,7 @@ fn run_encode_batch(codes: &[u32]) {
         expected += "true\n";
     }
     let source = format!(
-        "use std.console (Console, print)\nuse std.utf8 (decode, encode)\n\nfn main() <Console, Alloc> {{\n{body}}}\n"
+        "use std.console (Console, print)\nuse std.text (decode, encode)\n\nfn main() <Console, Alloc> {{\n{body}}}\n"
     );
     assert_eq!(prints(&source), expected, "for {source}");
 }
@@ -393,7 +393,7 @@ fn run_decode_batch(cases: &[DecodeCase]) {
         expected += "true\n";
     }
     let source = format!(
-        "use std.console (Console, print)\nuse std.utf8 (decode)\n\nfn main() <Console, Alloc> {{\n{body}}}\n"
+        "use std.console (Console, print)\nuse std.text (decode)\n\nfn main() <Console, Alloc> {{\n{body}}}\n"
     );
     assert_eq!(prints(&source), expected, "for {source}");
 }
@@ -447,7 +447,7 @@ fn main() <Console, Alloc> {
 
 fn examples_of_next_word_and_split_whitespace_in_text_md_compile_and_match() {
     let source = r#"use std.console (Console, print)
-use std.text (append, append_ascii, finish, next_word, split_whitespace, text)
+use std.text (append, append_ascii, finish, next_word, split_whitespace, new)
 
 fn first_word(line: str) -> Option[str] {
   match next_word(line) {
@@ -457,7 +457,7 @@ fn first_word(line: str) -> Option[str] {
 }
 
 fn join_cr(parts: List[str]) -> str <Alloc> {
-  mut t = text()
+  mut t = new()
   loop i in 0..parts.size {
     if i > 0 { append_ascii(mut t, 13) }
     append(mut t, parts[i])
@@ -590,10 +590,10 @@ fn run_word_batch(cases: &[String]) {
     let source = format!(
         r#"use std.console (Console, print)
 use std.list (push)
-use std.text (append, append_ascii, finish, next_word, split_whitespace, text)
+use std.text (append, append_ascii, finish, next_word, split_whitespace, new)
 
 fn join_cr(parts: List[str]) -> str <Alloc> {{
-  mut t = text()
+  mut t = new()
   loop i in 0..parts.size {{
     if i > 0 {{ append_ascii(mut t, 13) }}
     append(mut t, parts[i])
@@ -697,10 +697,10 @@ fn run_words_iterate_batch(cases: &[String]) {
     let source = format!(
         r#"use std.console (Console, print)
 use std.list (push)
-use std.text (append, append_ascii, finish, split_whitespace, text, words)
+use std.text (append, append_ascii, finish, split_whitespace, new, words)
 
 fn join_cr(parts: List[str]) -> str <Alloc> {{
-  mut t = text()
+  mut t = new()
   loop i in 0..parts.size {{
     if i > 0 {{ append_ascii(mut t, 13) }}
     append(mut t, parts[i])

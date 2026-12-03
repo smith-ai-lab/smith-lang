@@ -1,4 +1,4 @@
-use std.text (Text, append, finish, text as new_text)
+use std.text (Text, append, finish, new as new_text)
 
 // The bytes of `s` from `from` up to `end`, which are whole characters, as
 // they are, with nothing read again.

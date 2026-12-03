@@ -1,11 +1,12 @@
-use std.list (find, push, starts_with)
-use std.utf8 (utf8)
+use std.bits (bit_and, bit_or, shift_left, shift_right)
+use std.deserialize (Problem, ReadError)
+use std.list (find, freeze, push, starts_with)
 
 pub struct Text {
   bytes: List[Byte]
 }
 
-pub fn text() -> Text {
+pub fn new() -> Text {
   Text(bytes: [])
 }
 
@@ -21,10 +22,158 @@ pub fn finish(t: take Text) -> str {
   __finish(take t.bytes)
 }
 
+pub struct Utf8Error {
+  pub at: Nat
+}
+
+pub fn from_utf8(bytes: Slice[Byte]) -> Result[str, Utf8Error] {
+  __utf8(bytes)
+}
+
+pub fn decode(bytes: List[Byte], at: Nat) -> Option[(u32, Nat)] {
+  if at >= bytes.size { return .none }
+  b0 = bytes[at]
+  if b0 < 128 {
+    return .some((b0, 1))
+  }
+  if b0 >= 194 and b0 <= 223 {
+    if bytes.size < 2 or at > bytes.size - 2 { return .none }
+    b1 = bytes[at + 1]
+    if b1 < 128 or b1 >= 192 { return .none }
+    p0: u32 = b0 - 192
+    p1: u32 = b1 - 128
+    return .some((bit_or(shift_left(p0, 6), p1), 2))
+  }
+  if b0 >= 224 and b0 <= 239 {
+    if bytes.size < 3 or at > bytes.size - 3 { return .none }
+    b1 = bytes[at + 1]
+    b2 = bytes[at + 2]
+    if b1 < 128 or b1 >= 192 { return .none }
+    if b2 < 128 or b2 >= 192 { return .none }
+    if b0 == 224 and b1 < 160 { return .none }
+    if b0 == 237 and b1 >= 160 { return .none }
+    p0: u32 = b0 - 224
+    p1: u32 = b1 - 128
+    p2: u32 = b2 - 128
+    code = bit_or(bit_or(shift_left(p0, 12), shift_left(p1, 6)), p2)
+    return .some((code, 3))
+  }
+  if b0 >= 240 and b0 <= 244 {
+    if bytes.size < 4 or at > bytes.size - 4 { return .none }
+    b1 = bytes[at + 1]
+    b2 = bytes[at + 2]
+    b3 = bytes[at + 3]
+    if b1 < 128 or b1 >= 192 { return .none }
+    if b2 < 128 or b2 >= 192 { return .none }
+    if b3 < 128 or b3 >= 192 { return .none }
+    if b0 == 240 and b1 < 144 { return .none }
+    if b0 == 244 and b1 >= 144 { return .none }
+    p0: u32 = b0 - 240
+    p1: u32 = b1 - 128
+    p2: u32 = b2 - 128
+    p3: u32 = b3 - 128
+    code = bit_or(bit_or(shift_left(p0, 18), shift_left(p1, 12)), bit_or(shift_left(p2, 6), p3))
+    return .some((code, 4))
+  }
+  .none
+}
+
+pub fn encode(code: u32) -> Option[str] <Alloc> {
+  if (code >= 55296 and code <= 57343) or code > 1114111 { return .none }
+  mut made: List[Byte] = []
+  if code < 128 {
+    push(mut made, code)
+  } else if code < 2048 {
+    push(mut made, bit_or(192, shift_right(code, 6)))
+    push(mut made, bit_or(128, bit_and(code, 63)))
+  } else if code < 65536 {
+    push(mut made, bit_or(224, shift_right(code, 12)))
+    push(mut made, bit_or(128, bit_and(shift_right(code, 6), 63)))
+    push(mut made, bit_or(128, bit_and(code, 63)))
+  } else {
+    push(mut made, bit_or(240, shift_right(code, 18)))
+    push(mut made, bit_or(128, bit_and(shift_right(code, 12), 63)))
+    push(mut made, bit_or(128, bit_and(shift_right(code, 6), 63)))
+    push(mut made, bit_or(128, bit_and(code, 63)))
+  }
+  match from_utf8(freeze(take made)) {
+    .ok(s) { .some(s) }
+    .err(_) { .none }
+  }
+}
+
+pub fn is_digit(b: Byte) -> bool { b >= '0' and b <= '9' }
+
+pub fn is_hex_digit(b: Byte) -> bool {
+  (b >= '0' and b <= '9') or (b >= 'a' and b <= 'f') or (b >= 'A' and b <= 'F')
+}
+
+pub fn is_letter(b: Byte) -> bool {
+  (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')
+}
+
+pub fn is_space(b: Byte) -> bool {
+  b == ' ' or b == '\t' or b == '\n' or b == 13
+}
+
+fn digits_text(bytes: take List[Byte]) -> str {
+  match from_utf8(freeze(take bytes)) {
+    .ok(t) { t }
+    .err(e) { "" }
+  }
+}
+
+// The letters of a number in base 16 that are above 9.
+pub enum Letters {
+  upper
+  lower
+}
+
+fn hex_digit(d: 0..16, letters: Letters) -> Byte {
+  if d < 10 {
+    48 + d
+  } else {
+    match letters {
+      .upper { 55 + d }
+      .lower { 87 + d }
+    }
+  }
+}
+
+pub fn hex(n: u64; width: Byte = 0, letters: Letters = .upper) -> str <Alloc> {
+  mut digits: List[Byte] = []
+  if 16 <= width {
+    loop i in 16..width { push(mut digits, '0') }
+  }
+  mut started: bool = false
+  loop j in 0..16 {
+    pos = 15 - j
+    d = bit_and(shift_right(n, pos * 4), 15)
+    if d > 0 { started = true }
+    if started or pos < width or pos == 0 { push(mut digits, hex_digit(d, letters)) }
+  }
+  digits_text(take digits)
+}
+
+pub fn binary(n: u64; width: Byte = 0) -> str <Alloc> {
+  mut digits: List[Byte] = []
+  if 64 <= width {
+    loop i in 64..width { push(mut digits, '0') }
+  }
+  mut started: bool = false
+  loop j in 0..64 {
+    pos = 63 - j
+    d = bit_and(shift_right(n, pos), 1)
+    if d > 0 { started = true }
+    if started or pos < width or pos == 0 { push(mut digits, hex_digit(d, .upper)) }
+  }
+  digits_text(take digits)
+}
+
 pub fn strip_prefix(s: str, prefix: str) -> Option[str] {
   if prefix.size > s.size { return .none }
   if not starts_with(s, prefix) { return .none }
-  match utf8(s.bytes[prefix.size..]) {
+  match from_utf8(s.bytes[prefix.size..]) {
     .ok(rest) { .some(rest) }
     .err(_) { .none }
   }
@@ -36,9 +185,9 @@ pub fn split_once(s: str, at: str) -> Option[(str, str)] {
     .some(i) {
       if at.size <= s.size and i <= s.size - at.size {
         after = i + at.size
-        match utf8(s.bytes[..i]) {
+        match from_utf8(s.bytes[..i]) {
           .ok(before) {
-            match utf8(s.bytes[after..]) {
+            match from_utf8(s.bytes[after..]) {
               .ok(rest) { .some((before, rest)) }
               .err(_) { .none }
             }
@@ -133,6 +282,52 @@ impl Iterate[Words, str] {
       body(s[start..])
     } else {
       .go
+    }
+  }
+}
+
+pub trait FromText[T] {
+  fn parse(text: str) -> Option[T]
+  fn expects() -> str
+}
+
+fn whole(text: str) -> bool {
+  mut digits = false
+  mut only = true
+  loop i in 0..text.size {
+    b = text[i]
+    if b >= '0' and b <= '9' {
+      digits = true
+    } else if not (i == 0 and b == '-') {
+      only = false
+    }
+  }
+  digits and only
+}
+
+fn starts_whole(words: str) -> bool {
+  words.size >= 14 and words[0] == 'a' and words[2] == 'w' and words[3] == 'h'
+}
+
+pub trait ReadText[T] {
+  fn from_text(name: str, text: str) -> Result[T, ReadError]
+}
+
+impl[T] ReadText[T]
+  requires FromText[T]
+{
+  fn from_text(name: str, text: str) -> Result[T, ReadError] {
+    match FromText[T].parse(text) {
+      .some(value) { Result.ok(value) }
+      .none {
+        wanted = FromText[T].expects()
+        problem = if whole(text) and starts_whole(wanted) {
+          Problem.range(wanted)
+        } else {
+          Problem.shape((wanted, "a text"))
+        }
+        Result.err(ReadError(path: name, problem: problem, line: 0, column: 0))
+      }
     }
   }
 }

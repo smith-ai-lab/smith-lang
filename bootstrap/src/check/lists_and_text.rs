@@ -33,7 +33,7 @@ fn is_library_finish(call: &Call) -> bool {
 /// Whether a call is of a function that only the library calls, and that a
 /// function of this file builds, rather than an intrinsic of numbers.
 pub(super) fn is_library_call(call: &Call) -> bool {
-    is_library_append(call) || is_library_finish(call)
+    is_library_append(call) || is_library_finish(call) || is_utf8(call)
 }
 
 /// Whether a call is of `append`, as `push` is of `push`.
@@ -58,13 +58,10 @@ pub(super) fn gives_away(defs: &Defs, call: &Call, arg: &Arg) -> bool {
     }
 }
 
-/// Whether a call is of `utf8`, which the compiler builds, and no function
-/// of the program takes the name of.
-pub(super) fn is_utf8(defs: &Defs, call: &Call) -> bool {
-    call.qualifier.is_none()
-        && call.callee == "utf8"
-        && defs.function(call.name_pos, "utf8").is_none()
-        && defs.struct_at(call.name_pos, "utf8").is_none()
+/// Whether a call is of `__utf8`, which `from_utf8` of `std.text` calls to
+/// check a slice of bytes and return it as a `str`.
+pub(super) fn is_utf8(call: &Call) -> bool {
+    call.qualifier.is_none() && call.callee == "__utf8" && of_std(call.pos)
 }
 
 /// Whether a call is of `boundary`, the fact that a place falls between two

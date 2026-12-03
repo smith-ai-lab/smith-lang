@@ -289,7 +289,7 @@ fn the_example_of_the_issue_is_read_and_written_as_it_says() {
     let text = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
     assert_eq!(reads(&[text.to_string()]), ["request ping number 1", "no params"]);
     let source = format!(
-        "{}fn main() <Console, Alloc> {{\n  mut t = texts.text()\n  jsonrpc.write(mut t, .request(jsonrpc.Request(id: .number(1), method: \"ping\", params: .none)))\n  print(texts.finish(take t))\n}}\n",
+        "{}fn main() <Console, Alloc> {{\n  mut t = texts.new()\n  jsonrpc.write(mut t, .request(jsonrpc.Request(id: .number(1), method: \"ping\", params: .none)))\n  print(texts.finish(take t))\n}}\n",
         header()
     );
     assert_eq!(printed(&source), [text]);
@@ -432,7 +432,7 @@ fn a_message_written_is_read_back_as_the_message_and_so_is_a_batch(part: u64) {
             for (i, m) in singles.iter().enumerate() {
                 let (e, raw) = expression(m, "v");
                 let body = format!(
-                    "mut t = texts.text()\njsonrpc.write(mut t, {e})\ns = texts.finish(take t)\nprint(s)\nshow(s)\n"
+                    "mut t = texts.new()\njsonrpc.write(mut t, {e})\ns = texts.finish(take t)\nprint(s)\nshow(s)\n"
                 );
                 functions += &format!("fn single{i}() <Console, Alloc> {{\n{}}}\n\n", with_raw(&raw, "v", has_params(m), &body));
                 calls += &format!("  single{i}()\n");
@@ -445,7 +445,7 @@ fn a_message_written_is_read_back_as_the_message_and_so_is_a_batch(part: u64) {
                     ms.iter().enumerate().map(|(k, m)| expression(m, &format!("v{k}"))).collect();
                 let items: Vec<&str> = made.iter().map(|(e, _)| e.as_str()).collect();
                 let mut body = format!(
-                    "mut t = texts.text()\njsonrpc.write_batch(mut t, [{}])\ns = texts.finish(take t)\nprint(s)\nshow(s)\n",
+                    "mut t = texts.new()\njsonrpc.write_batch(mut t, [{}])\ns = texts.finish(take t)\nprint(s)\nshow(s)\n",
                     items.join(", ")
                 );
                 for (k, (_, raw)) in made.iter().enumerate().rev() {
@@ -909,7 +909,7 @@ fn parameters_that_are_no_object_or_array_and_a_batch_of_nothing_are_refused_whe
     let notification = |params: &str| format!("jsonrpc.Notification(method: \"n\", params: {params})");
     // What is right is built.
     let right = program(&format!(
-        "  match raw_json(\"[1]\") {{\n    .ok(v) {{\n      match jsonrpc.array(v) {{\n        .some(p) {{ _ = {} }}\n        .none {{ }}\n      }}\n    }}\n    .err(e) {{ }}\n  }}\n  mut t = texts.text()\n  jsonrpc.write_batch(mut t, [.notification({})])\n  _ = texts.finish(take t)\n",
+        "  match raw_json(\"[1]\") {{\n    .ok(v) {{\n      match jsonrpc.array(v) {{\n        .some(p) {{ _ = {} }}\n        .none {{ }}\n      }}\n    }}\n    .err(e) {{ }}\n  }}\n  mut t = texts.new()\n  jsonrpc.write_batch(mut t, [.notification({})])\n  _ = texts.finish(take t)\n",
         notification("p"),
         notification(".none")
     ));
@@ -930,9 +930,9 @@ fn parameters_that_are_no_object_or_array_and_a_batch_of_nothing_are_refused_whe
     // A batch of nothing is not written, and the message says what is not proven.
     for empty in ["[]", "no_messages"] {
         let body = if empty == "[]" {
-            "  mut t = texts.text()\n  jsonrpc.write_batch(mut t, [])\n  _ = texts.finish(take t)\n".to_string()
+            "  mut t = texts.new()\n  jsonrpc.write_batch(mut t, [])\n  _ = texts.finish(take t)\n".to_string()
         } else {
-            format!("  none = [.notification({})]\n  rest = none[1..]\n  mut t = texts.text()\n  jsonrpc.write_batch(mut t, rest)\n  _ = texts.finish(take t)\n", notification(".none"))
+            format!("  none = [.notification({})]\n  rest = none[1..]\n  mut t = texts.new()\n  jsonrpc.write_batch(mut t, rest)\n  _ = texts.finish(take t)\n", notification(".none"))
         };
         let wrong = refusal(&program(&body));
         assert!(wrong.contains("write_batch") && wrong.contains("size > 0"), "{wrong:?} for {empty}");

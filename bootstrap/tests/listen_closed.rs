@@ -76,7 +76,7 @@ fn program(tested: bool) -> String {
     format!(
         "use std.console (Console, print)
 use std.deserialize (ReadError)
-use std.fromtext (ReadText, from_text)
+use std.text (ReadText, from_text)
 use std.http (Http, get, listen, routes)
 use std.int (wrapping_add)
 use std.list (push)

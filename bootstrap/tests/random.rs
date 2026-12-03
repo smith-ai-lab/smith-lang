@@ -96,7 +96,7 @@ fn printed(source: &str) -> String {
     String::from_utf8(scalar::run(&program).stdout).unwrap()
 }
 
-const HEAD: &str = "use std.console (Console, print)\nuse std.fmt (hex)\nuse std.random (Words, bits, seeded, split, threefry)\n\n";
+const HEAD: &str = "use std.console (Console, print)\nuse std.text (hex)\nuse std.random (Words, bits, seeded, split, threefry)\n\n";
 
 /// The vectors of `kat_vectors` of Random123 for `threefry2x64 20`: the
 /// counter and key of all zeros, of all ones, and of the digits of pi.

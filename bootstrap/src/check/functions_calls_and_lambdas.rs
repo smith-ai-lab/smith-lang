@@ -1384,7 +1384,7 @@ impl<'a> Checker<'a> {
         if is_freeze(defs, call) {
             return self.freeze(body, call, want);
         }
-        if is_utf8(defs, call) {
+        if is_utf8(call) {
             return self.utf8(body, call);
         }
         if lists_and_text::is_boundary(defs, call) {
@@ -1471,6 +1471,48 @@ impl<'a> Checker<'a> {
             };
             let is_print = defs.provided(f).is_some_and(|p| p.through.is_none());
             let mut sol = self.arguments(body, call, sig, is_print, None, placed);
+            if !call.type_args.is_empty() {
+                let arity = sig.scope.names.len();
+                if call.type_args.len() != arity {
+                    self.errors.push(Error::new(
+                        call.pos,
+                        format!(
+                            "`{name}` takes {}, and this gives {}",
+                            count(arity, "type"),
+                            call.type_args.len()
+                        ),
+                    ));
+                } else {
+                    let mut types: Vec<Ty> = Vec::new();
+                    let mut ok = true;
+                    for e in &call.type_args {
+                        let Some(t) = traits::expr_type(e) else {
+                            self.errors.push(Error::new(e.pos(), "this is not a type"));
+                            ok = false;
+                            break;
+                        };
+                        types.push(defs.resolve(&t, body.scope, &mut self.errors));
+                    }
+                    if ok {
+                        for (i, t) in types.iter().enumerate() {
+                            if t.unknown() {
+                                continue;
+                            }
+                            match &sol[i] {
+                                None => sol[i] = Some(t.clone()),
+                                Some(s) if agrees(s, t) => {}
+                                Some(_) => self.errors.push(Error::new(
+                                    call.type_args[i].pos(),
+                                    format!(
+                                        "the type written for `{name}` is not the type its arguments give"
+                                    ),
+                                )),
+                            }
+                        }
+                        self.type_args.insert(addr(call), types);
+                    }
+                }
+            }
             if gives_back && self.errors.len() > refused_errors {
                 return Ty::Unknown;
             }

@@ -683,7 +683,7 @@ fn of_sign(signed: bool) -> Vec<Int> {
 /// for each case.
 fn runtime_program(signed: bool) -> String {
     let same = of_sign(signed);
-    let mut source = String::from("use std.deserialize (ReadError)\nuse std.fromtext (ReadText, from_text)\n\n");
+    let mut source = String::from("use std.deserialize (ReadError)\nuse std.text (ReadText, from_text)\n\n");
     for (i, ty) in same.iter().enumerate() {
         let ty = ty.name;
         source += &format!(

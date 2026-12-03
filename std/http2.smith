@@ -2,7 +2,7 @@ use std.bits (bit_and, bit_or, shift_right)
 use std.http1 (Read)
 use std.int (saturating_sub, wrapping_add, wrapping_mul, wrapping_shift_left, wrapping_sub)
 use std.list (freeze, push)
-use std.utf8 (utf8)
+use std.text (from_utf8)
 
 // The frames.
 
@@ -616,7 +616,7 @@ fn read_text(b: Slice[Byte], start: Nat, room: Nat) -> Result[(str, Nat), str] <
         match huffman(bytes, room) {
           .err(why) { Result.err(why) }
           .ok(list) {
-            match utf8(freeze(take list)) {
+            match from_utf8(freeze(take list)) {
               .ok(t) { Result.ok((t, end)) }
               .err(e) { Result.err("a text that is not UTF-8") }
             }
@@ -624,7 +624,7 @@ fn read_text(b: Slice[Byte], start: Nat, room: Nat) -> Result[(str, Nat), str] <
         }
       } else {
         if n.value > room { return Result.err("headers of more bytes than are read") }
-        match utf8(bytes) {
+        match from_utf8(bytes) {
           .ok(t) { Result.ok((t, end)) }
           .err(e) { Result.err("a text that is not UTF-8") }
         }

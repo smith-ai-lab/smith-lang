@@ -33,6 +33,10 @@ pub const ONCE: &[Test] = &[
         "a_type_with_no_reading_from_a_text_is_refused_where_it_is_read",
         a_type_with_no_reading_from_a_text_is_refused_where_it_is_read,
     ),
+    (
+        "consolidated_std_text_qualified_calls_and_parse_work",
+        consolidated_std_text_qualified_calls_and_parse_work,
+    ),
 ];
 
 /// The executables of the programs are checked against the evaluator.
@@ -70,7 +74,7 @@ fn range(g: &mut Gen) -> Range {
     }
 }
 
-const USES: &str = "use std.console (Console, print)\nuse std.deserialize (Problem, ReadError)\nuse std.fromtext (ReadText, from_text)\n\n";
+const USES: &str = "use std.console (Console, print)\nuse std.deserialize (Problem, ReadError)\nuse std.text (ReadText, from_text)\n\n";
 
 /// What the rule says of a text read into the range: the number, or the kind
 /// of the problem, which is `range` for digits that are out of it.
@@ -230,3 +234,70 @@ fn every_executable_reads_a_text_as_the_evaluator_does() {
         targets::runs_as(source.as_bytes(), target, &said);
     }
 }
+
+/// Module-qualified calls into consolidated `std.text`, including `text.new()`,
+/// `text.from_utf8(bytes)`, `text.decode`, `text.encode`, `text.hex`,
+/// `text.binary`, ASCII predicates, and `text.parse[T](s)` with both builtin
+/// and custom `FromText` implementations.
+fn consolidated_std_text_qualified_calls_and_parse_work() {
+    let source = r#"use std.console (Console, print)
+use std.list (freeze)
+use std.text
+use std.text (FromText, strip_prefix)
+
+struct Id {
+  value: u64
+}
+
+impl FromText[Id] {
+  fn parse(text: str) -> Option[Id] {
+    match strip_prefix(text, "id:") {
+      .some(rest) {
+        match FromText[u64].parse(rest) {
+          .some(n) { .some(Id(value: n)) }
+          .none { .none }
+        }
+      }
+      .none { .none }
+    }
+  }
+  fn expects() -> str { "an id" }
+}
+
+fn main() <Console, Alloc> {
+  mut b = text.new()
+  text.append(mut b, "id")
+  text.append_ascii(mut b, ':')
+  text.append(mut b, "42")
+  word = text.finish(take b)
+  match text.parse[Id](word) {
+    .some(id) { print("id={id.value}") }
+    .none { print("none") }
+  }
+  match text.parse[Id]("bad") {
+    .some(_) { print("bad-some") }
+    .none { print("bad-none") }
+  }
+  raw: List[Byte] = [104, 105]
+  match text.from_utf8(freeze(take raw)) {
+    .ok(s) { print("utf8={s}") }
+    .err(e) { print("err={e.at}") }
+  }
+  match text.decode("é", 0) {
+    .some((code, len)) { print("dec={code},{len}") }
+    .none { print("dec=none") }
+  }
+  match text.encode(233) {
+    .some(s) { print("enc={s}") }
+    .none { print("enc=none") }
+  }
+  print("{text.hex(255)} {text.binary(5, width: 4)}")
+  print("{text.is_digit('7')} {text.is_hex_digit('f')} {text.is_letter('Z')} {text.is_space('\t')}")
+}
+"#;
+    assert_eq!(
+        printed(source),
+        "id=42\nbad-none\nutf8=hi\ndec=233,2\nenc=é\nFF 0101\ntrue true true true\n"
+    );
+}
+

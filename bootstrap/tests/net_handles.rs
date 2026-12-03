@@ -116,7 +116,7 @@ fn server(handle: u64) -> String {
 use std.list (copy, freeze)
 use std.mcp (Messages, mcp, stdio, tool)
 use std.net (Chunk, Net, NetError, connect, connection, handle, read, release, write)
-use std.utf8 (utf8)
+use std.text (from_utf8)
 
 // Asks the peer a word, and gives what it answers.
 fn ask(word: str) -> Result[str, NetError] <Net, Alloc> {{
@@ -124,7 +124,7 @@ fn ask(word: str) -> Result[str, NetError] <Net, Alloc> {{
   try write(c, word.bytes)
   match try read(c, 64) {{
     .bytes(chunk) {{
-      match utf8(freeze(take chunk.bytes)) {{
+      match from_utf8(freeze(take chunk.bytes)) {{
         .ok(text) {{ .ok(text) }}
         .err(e) {{ .err(.failed((\"peer.test:7\", \"not text\"))) }}
       }}

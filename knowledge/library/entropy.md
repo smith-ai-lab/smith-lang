@@ -24,7 +24,7 @@ effect Entropy {
 ```
 use std.console (Console, print)
 use std.entropy (Entropy, fill)
-use std.fmt (hex)
+use std.text (hex)
 
 fn main() <Console, Entropy, Alloc> {
   mut bytes: List[Byte] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]

@@ -1,7 +1,7 @@
 use std.console (Console, print)
 use std.fetch (client, get)
 use std.deserialize (ReadError)
-use std.fromtext (from_text)
+use std.text (from_text)
 use std.instant (ms)
 use std.net (Net)
 use std.task (join, spawn, Tasks, tasks)

@@ -3,7 +3,7 @@ use std.base64 (decode)
 use std.instant (Instant, instant)
 use std.int (narrow, wrapping_add, wrapping_mul)
 use std.list (push)
-use std.text (Text, append_ascii, finish, text as new_text)
+use std.text (Text, append_ascii, finish, new as new_text)
 
 // What a certificate may sign: `unstated` when it has no extension that says,
 // `leaf` when the extension says it signs no certificate, and `authority` when

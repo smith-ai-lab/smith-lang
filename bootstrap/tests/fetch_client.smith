@@ -1,11 +1,11 @@
 use std.console (Console, print)
 use std.deserialize (ReadError)
 use std.fetch (client, delete, get, head, patch, post, put)
-use std.fromtext (from_text)
+use std.text (from_text, from_utf8)
 use std.list (freeze)
 use std.message (bytes, form, header_name, header_value, json, text)
 use std.net (Net)
-use std.utf8 (utf8)
+
 
 struct Item {
   id: u64
@@ -13,7 +13,7 @@ struct Item {
 }
 
 fn shown(b: take List[Byte]) -> str <Alloc> {
-  match utf8(freeze(take b)) {
+  match from_utf8(freeze(take b)) {
     .ok(t) { t }
     .err(e) { "not text" }
   }

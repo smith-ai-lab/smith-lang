@@ -1,7 +1,6 @@
 use std.alloc (arena)
 use std.deserialize (Deserialize, Problem, ReadError, Reader)
 use std.describe (Describe, Describer)
-use std.fromtext (from_text)
 use std.html (Html)
 use std.http1 (RequestHead, body_of, chunk, request_head)
 use std.int (saturating_add, saturating_sub)
@@ -11,7 +10,7 @@ use std.message (HeaderName, HeaderValue, Method, Payload, bytes, check_value, c
 use std.net (Connection, Listener, Net, NetError, accept, close, listen_on, read, stop, write)
 use std.serialize (Serialize)
 use std.task (quiet, spawn, tasks)
-use std.utf8 (utf8)
+use std.text (from_text, from_utf8)
 
 pub struct Request {
   pub method: Method
@@ -86,7 +85,7 @@ impl Status[Unauthorized] {
 // they are no text.
 fn piece(s: str, a: Nat, b: Nat) -> str {
   if a <= b and b <= s.size {
-    match utf8(s.bytes[a..b]) {
+    match from_utf8(s.bytes[a..b]) {
       .ok(t) { t }
       .err(e) { "" }
     }
@@ -1127,7 +1126,7 @@ fn serve_one[T](c: Connection, body: fn() -> T <Http>) -> bool <Net, Alloc>
           return false
         }
         .ok((payload, after_body)) {
-          match utf8(payload) {
+          match from_utf8(payload) {
             .err(e) {
               _ = sent(c, response_bytes(refusal(), false))
               return false

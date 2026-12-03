@@ -91,7 +91,7 @@ fn every_executable_for_this_machine_that_asks_for_entropy_prints_64_hex_digits_
 
 /// A program that prints 32 bytes from `entropy` as hex, and what it prints
 /// after them, which a refusal must not reach.
-pub const DRAW: &str = "use std.console (Console, print)\nuse std.entropy (Entropy, fill)\nuse std.fmt (hex)\n\n\
+pub const DRAW: &str = "use std.console (Console, print)\nuse std.entropy (Entropy, fill)\nuse std.text (hex)\n\n\
 fn main() <Console, Entropy, Alloc> {\n  \
 mut bytes: List[Byte] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]\n  \
 mut line = \"\"\n  fill(mut bytes)\n  loop b in bytes { line = \"{line}{hex(b, width: 2, letters: .lower)}\" }\n  print(line)\n}\n";

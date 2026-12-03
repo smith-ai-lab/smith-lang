@@ -674,7 +674,7 @@ fn a_function_the_passes_fold_to_constants_has_a_line_and_no_at_line() {
 /// cannot be left without its name.
 /// A text that is appended to in a function of its own, which holds the code
 /// of `<append>`.
-const APPENDED: &str = "use std.console (Console, print)\nuse std.text (Text, append, finish, text)\n\nfn put_text(to: take Text, s: str) -> Text <Alloc> {\n  mut grown = to\n  append(mut grown, s)\n  grown\n}\n\nfn main() <Alloc, Console> {\n  mut w = text()\n  w = put_text(take w, \"hi\")\n  w = put_text(take w, \"there\")\n  w = put_text(take w, \"you\")\n  w = put_text(take w, \"all\")\n  print(finish(take w))\n}\n";
+const APPENDED: &str = "use std.console (Console, print)\nuse std.text (Text, append, finish, new)\n\nfn put_text(to: take Text, s: str) -> Text <Alloc> {\n  mut grown = to\n  append(mut grown, s)\n  grown\n}\n\nfn main() <Alloc, Console> {\n  mut w = new()\n  w = put_text(take w, \"hi\")\n  w = put_text(take w, \"there\")\n  w = put_text(take w, \"you\")\n  w = put_text(take w, \"all\")\n  print(finish(take w))\n}\n";
 
 fn a_function_with_no_at_line_holds_no_place_but_its_own() {
     // A text that is appended to, in a function of its own, which holds the

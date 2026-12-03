@@ -671,12 +671,12 @@ fn a_struct_is_built_with_its_fields_named_and_a_function_type_has_no_semicolon(
 }
 
 /// The options of the library are given by name, and the rest by position or by name: the
-/// attributes of `std.html`, `width` and `letters` of `std.fmt`, and `end` and
+/// attributes of `std.html`, `width` and `letters` of `std.text`, and `end` and
 /// `to` of `print`.
 fn the_library_gives_its_options_by_name_and_the_rest_by_position() {
     let program = |body: &str| {
         format!(
-            "use std.console (Console, print)\nuse std.fmt (binary, hex)\n\n\
+            "use std.console (Console, print)\nuse std.text (binary, hex)\n\n\
              fn main() <Console, Alloc> {{\n  {body}\n}}\n"
         )
     };

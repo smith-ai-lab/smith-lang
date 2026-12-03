@@ -117,7 +117,7 @@ fn a_function_whose_parameters_are_not_all_read_from_a_text_but_one_is_refused_n
 }
 
 fn a_parameter_of_a_type_with_its_own_from_text_is_refused_as_not_read_by_a_route_yet() {
-    let source = "use std.fromtext (FromText)\nuse std.http (Http, Request, Response, get, routes)\n\n\
+    let source = "use std.text (FromText)\nuse std.http (Http, Request, Response, get, routes)\n\n\
 struct Day {\n  n: u64\n}\n\nimpl FromText[Day] {\n  fn parse(text: str) -> Option[Day] { Option.some(Day(n: 1)) }\n  fn expects() -> str { \"a day\" }\n}\n\n\
 fn f(day: Day) -> u64 { day.n }\n\n\
 fn app() <Http, Alloc> {\n  with routes()\n  get(\"/f\", f)\n}\n\n\

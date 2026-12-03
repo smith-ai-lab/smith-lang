@@ -278,7 +278,7 @@ fn lines(printed: &[u8]) -> Vec<String> {
 /// Source that turns bytes into a text, which a literal cannot do for a byte
 /// below a space other than a line break and a tab.
 const TEXT: &str = "fn s(bytes: take List[Byte]) -> str {
-  match utf8(freeze(take bytes)) {
+  match from_utf8(freeze(take bytes)) {
     .ok(t) { t }
     .err(e) { \"\" }
   }
@@ -312,7 +312,7 @@ fn with_import(json: &[&str], rest: String) -> String {
             ("std.deserialize", &["ReadError"]),
             ("std.json", json),
             ("std.list", push),
-            ("std.utf8", &["utf8"]),
+            ("std.text", &["from_utf8"]),
         ],
         &rest,
     );

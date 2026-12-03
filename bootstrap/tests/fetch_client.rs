@@ -84,10 +84,10 @@ use std.int (saturating_add)
 use std.list (copy, freeze, push)
 use std.message (bytes, form, header_name, header_value, text)
 use std.net (Chunk, Net, connection, release)
-use std.utf8 (utf8)
+use std.text (from_utf8)
 
 fn shown(b: take List[Byte]) -> str <Alloc> {{
-  match utf8(freeze(take b)) {{
+  match from_utf8(freeze(take b)) {{
     .ok(t) {{ t }}
     .err(e) {{ \"not text\" }}
   }}
@@ -416,14 +416,14 @@ fn a_handler_of_a_test_answers_each_method_with_no_network_and_a_body_past_the_l
 use std.fetch (Fetch, Reply, delete, get, head, patch, post, put)
 use std.list (freeze, push)
 use std.message (content, content_type, form, json, size, text)
-use std.utf8 (utf8)
+use std.text (from_utf8)
 
 struct Item {
   id: u64
 }
 
 fn shown(b: take List[Byte]) -> str <Alloc> {
-  match utf8(freeze(take b)) {
+  match from_utf8(freeze(take b)) {
     .ok(t) { t }
     .err(e) { \"not text\" }
   }

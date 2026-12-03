@@ -168,8 +168,8 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
   f(render() { })
 }
 "),
-        "Text" => ("Text, text", "fn main() {
-  f(text())
+        "Text" => ("Text, new", "fn main() {
+  f(new())
 }
 "),
         "Words" => ("Words, words", "fn main() {

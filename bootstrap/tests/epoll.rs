@@ -32,7 +32,7 @@ pub const MACHINE: &[Test] = &[
 /// and writes what it read, and prints the bytes it echoed.
 const PAIR: &str = r#"use std.console (Console, print)
 use std.deserialize (ReadError)
-use std.fromtext (from_text)
+use std.text (from_text)
 use std.int (wrapping_add)
 use std.list (freeze)
 use std.net (Connection, Net, NetError, accept, close, listen, read, write)
@@ -83,7 +83,7 @@ fn main(args: List[str]) <Console, Net, Alloc> {
 /// two of them, and another task of the first group holds the third.
 const NESTED: &str = r#"use std.console (Console, print)
 use std.deserialize (ReadError)
-use std.fromtext (from_text)
+use std.text (from_text)
 use std.int (wrapping_add)
 use std.list (freeze)
 use std.net (Connection, Net, NetError, accept, close, listen, read, write)

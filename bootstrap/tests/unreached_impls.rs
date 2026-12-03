@@ -168,7 +168,7 @@ fn case(g: &mut Gen) -> Case {
     let uses = if made { "\n  print(show(Unused(n: 2)))" } else { "" };
     let source = format!(
         "use std.console (Console, print)
-use std.utf8 (Utf8Error)
+use std.text (Utf8Error)
 
 trait Show[T] {{
   fn show(x: T) -> str

@@ -5,13 +5,10 @@ The modules of the standard library, one file each, named for the module. A modu
 - [list.md](list.md): `List`, an array kept together with its size, which can grow.
 - [slice.md](slice.md): `Slice`, a run of elements that cannot change and is shared freely, made from a `List` by `freeze`.
 - [list-functions.md](list-functions.md): `std.list`'s functions that search and compare any list, a text among them, and `append`.
-- [text.md](text.md): `std.text`'s `split_once` and `strip_prefix`, which cut a text into pieces that share its memory, and `Text`, a text that grows and becomes a `str` with nothing read again.
+- [text.md](text.md): `std.text`: `Text` builder (`new`, `append`, `append_ascii`, `finish`), splitting and words (`strip_prefix`, `split_once`, `next_word`, `words`, `split_whitespace`), UTF-8 (`from_utf8`, `decode`, `encode`, `Utf8Error`), number bases (`hex`, `binary`, `Letters`), ASCII predicates, and `FromText`, `ReadText`, and `parse`.
 - [int.md](int.md): `std.int`, `narrow` and `clamp`, which take a value into the range expected, and arithmetic that wraps, for the ranges that fill a size.
 - [float.md](float.md): `std.float`, `sqrt`, `exp`, `ln`, `sin`, and `cos`, each rounded once, and `floor`, `ceil`, `trunc`, and `round`, which round a float to a whole number that is still a float.
 - [bits.md](bits.md): `std.bits`, the `Bits` trait, and its functions on the bits of a range that fills a size.
-- [ascii.md](ascii.md): `std.ascii`, which says whether a byte is a digit, a hexadecimal digit, a letter, or a space.
-- [utf8.md](utf8.md): `std.utf8`'s `decode` and `encode`, which turn between one character's number and its bytes.
-- [fmt.md](fmt.md): `std.fmt`'s `hex` and `binary`, which write a whole number in base 16 or base 2, padded with zeros.
 - [map.md](map.md): `Map`, which finds a value by its key, kept in the order its entries were added, and the `Hash` trait a key needs.
 - [http1.md](http1.md): `std.http1`, which reads and writes the messages of HTTP/1.1 as bytes, with nothing read that the standard says to refuse.
 - [http2.md](http2.md): `std.http2`, which reads and writes the frames of HTTP/2 and the compressed headers of HPACK as bytes.
@@ -19,7 +16,6 @@ The modules of the standard library, one file each, named for the module. A modu
 - [serialize.md](serialize.md): `Serialize`, by which a value describes its shape to a writer that knows a format, and `Writer`, which a format has.
 - [deserialize.md](deserialize.md): `Deserialize`, by which a value is built from a reader that knows a format, `Reader`, which a format has, and what is done with a missing field.
 - [jsonschema.md](jsonschema.md): `std.jsonschema`, a `Describer` that gives the JSON Schema of a type for the JSON that `std.json` writes and reads.
-- [fromtext.md](fromtext.md): `FromText`, by which a value is read from one text, as a part of a path or a blank is, given to the whole numbers, `bool`, and `str`, and `from_text`.
 - [describe.md](describe.md): `Describe`, by which a type says what it is made of with no value in hand, each part with its comment, and `Describer`, which a format for descriptions has.
 - [json.md](json.md): `std.json`, which writes a value that has `Serialize` as JSON text and reads JSON text into a value that has `Deserialize`, the settings for how a case and a field's name look, and `RawJson`.
 - [jsonrpc.md](jsonrpc.md): `std.jsonrpc`, which reads and writes the messages of JSON-RPC 2.0 as values, with parameters and results left as `RawJson`.

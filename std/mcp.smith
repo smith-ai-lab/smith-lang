@@ -8,7 +8,6 @@ use std.jsonrpc
 use std.list (freeze, push)
 use std.serialize (Serialize, Writer)
 use std.text as texts
-use std.utf8 (utf8)
 
 // A message of a client, and what carried it knows of it: the headers of the
 // request it came in, each name in small letters, and none for a message that
@@ -156,13 +155,13 @@ fn ends(s: str, suffix: str) -> bool {
 fn header_text(value: str) -> Option[str] <Alloc> {
   if begins(value, "=?base64?") and ends(value, "?=") {
     if value.size < 11 { return .none }
-    match utf8(value.bytes[9..value.size - 2]) {
+    match texts.from_utf8(value.bytes[9..value.size - 2]) {
       .err(e) { .none }
       .ok(encoded) {
         match base64.decode(encoded) {
           .none { .none }
           .some(bytes) {
-            match utf8(freeze(take bytes)) {
+            match texts.from_utf8(freeze(take bytes)) {
               .ok(t) { .some(t) }
               .err(e) { .none }
             }
@@ -178,7 +177,7 @@ fn header_text(value: str) -> Option[str] <Alloc> {
 // The text of an error response. An id that could not be read is left out, as
 // the protocol writes it, where JSON-RPC writes `null`.
 fn failure_text(id: Option[str], code: Int, message: str, data: Option[str]) -> str <Alloc> {
-  mut b = texts.text()
+  mut b = texts.new()
   texts.append(mut b, "\{\"jsonrpc\":\"2.0\"")
   match id {
     .some(i) {
@@ -203,7 +202,7 @@ fn failure_text(id: Option[str], code: Int, message: str, data: Option[str]) -> 
 }
 
 fn success_text(id: str, result: str) -> str <Alloc> {
-  mut b = texts.text()
+  mut b = texts.new()
   texts.append(mut b, "\{\"jsonrpc\":\"2.0\",\"id\":")
   texts.append(mut b, id)
   texts.append(mut b, ",\"result\":")
@@ -528,7 +527,7 @@ fn meta_text(server: Server) -> str <Alloc> {
 }
 
 fn list_text(server: Server, entries: List[str]) -> str <Alloc> {
-  mut b = texts.text()
+  mut b = texts.new()
   texts.append(mut b, "\{\"resultType\":\"complete\",\"tools\":[")
   loop i in 0..entries.size {
     if i > 0 { texts.append(mut b, ",") }
@@ -545,7 +544,7 @@ fn list_text(server: Server, entries: List[str]) -> str <Alloc> {
 // The result of a call: what the tool gave, as text and as structured content,
 // marked as an error when it failed.
 fn call_text(server: Server, failed: bool, value: str) -> str <Alloc> {
-  mut b = texts.text()
+  mut b = texts.new()
   texts.append(mut b, "\{\"resultType\":\"complete\",\"content\":[\{\"type\":\"text\",\"text\":")
   texts.append(mut b, json_string(value))
   texts.append(mut b, "\}],\"structuredContent\":")
@@ -708,7 +707,7 @@ fn entry_of[F, A, R](f: F) -> str <Alloc>
   mut described = json_schema(Json(cases: .key, names: .written))
   Describe[A].describe(mut described)
   schema = schema_text(take described)
-  mut b = texts.text()
+  mut b = texts.new()
   texts.append(mut b, "\{\"name\":")
   texts.append(mut b, json_string(Function.name(f)))
   texts.append(mut b, ",\"description\":")

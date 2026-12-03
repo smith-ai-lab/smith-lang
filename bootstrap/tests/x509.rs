@@ -127,7 +127,7 @@ use std.console (Console, print)
 use std.instant (since_1970)
 use std.int (wrapping_add)
 use std.list (freeze, push)
-use std.utf8 (utf8)
+use std.text (from_utf8)
 use std.x509 (certificate)
 
 fn digit(d: Byte) -> Byte {
@@ -140,7 +140,7 @@ fn hex(b: Slice[Byte]) -> str <Alloc> {
     push(mut built, digit(shift_right(b[i], 4)))
     push(mut built, digit(bit_and(b[i], 15)))
   }
-  match utf8(freeze(take built)) {
+  match from_utf8(freeze(take built)) {
     .ok(t) { t }
     .err(e) { \"\" }
   }
@@ -935,7 +935,7 @@ fn pem_program(inputs: &[Vec<u8>]) -> String {
 use std.console (Console, print)
 use std.int (wrapping_add)
 use std.list (freeze, push)
-use std.utf8 (utf8)
+use std.text (from_utf8)
 use std.x509 (pem)
 
 fn digit(d: Byte) -> Byte {
@@ -948,14 +948,14 @@ fn hex(b: List[Byte]) -> str <Alloc> {
     push(mut built, digit(shift_right(b[i], 4)))
     push(mut built, digit(bit_and(b[i], 15)))
   }
-  match utf8(freeze(take built)) {
+  match from_utf8(freeze(take built)) {
     .ok(t) { t }
     .err(e) { \"\" }
   }
 }
 
 fn show(bytes: Slice[Byte]) <Console, Alloc> {
-  match utf8(bytes) {
+  match from_utf8(bytes) {
     .err(e) { print(\"not text\") }
     .ok(t) {
       match pem(t) {
