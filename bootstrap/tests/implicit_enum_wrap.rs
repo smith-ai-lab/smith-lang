@@ -42,6 +42,18 @@ pub const ONCE: &[Test] = &[
         "implicit_wrapping_matches_convert_for_generated_enums",
         implicit_wrapping_matches_convert_for_generated_enums,
     ),
+    (
+        "without_discard_enum_binding_and_field_overwrite_are_refused",
+        without_discard_enum_binding_and_field_overwrite_are_refused,
+    ),
+    (
+        "overwriting_task_in_enum_with_implicitly_wrapped_value_detaches_without_leak",
+        overwriting_task_in_enum_with_implicitly_wrapped_value_detaches_without_leak,
+    ),
+    (
+        "non_copy_payload_implicit_wrapping_requires_take_and_refuses_use_after_move",
+        non_copy_payload_implicit_wrapping_requires_take_and_refuses_use_after_move,
+    ),
 ];
 
 fn run(source: &str) -> String {
@@ -467,10 +479,184 @@ fn implicit_wrapping_matches_convert_for_generated_enums() {
         let imp_out = scalar::run(&imp);
         let exp_out = scalar::run(&exp);
         assert_eq!(imp_out, exp_out);
-        assert_eq!(
-            imp_out.status, 0,
-            "nonzero status:\n{}",
-            c.implicit_src
-        );
+        assert_eq!(imp_out.status, 0, "nonzero status:\n{}", c.implicit_src);
     });
 }
+
+fn without_discard_enum_binding_and_field_overwrite_are_refused() {
+    let decls = r#"
+struct Res {
+  id: i64
+}
+
+without Copy for Res
+without Discard for Res
+
+enum MaybeRes {
+  num: i64
+  res: Res
+}
+
+struct Holder {
+  slot: MaybeRes
+}
+
+fn consume(r: take MaybeRes) <Diverge> {
+  loop {
+    n = 1
+  }
+}
+
+fn inspect(r: MaybeRes) {
+  match r {
+    .num(_) {}
+    .res(_) {}
+  }
+}
+"#;
+
+    // 1. Undiscardable binding with implicitly wrapped payload must be refused.
+    let implicit_binding = with_header(format!(
+        "{decls}\nfn main() {{\n  x: MaybeRes = 42\n}}\n"
+    ));
+    let explicit_binding = with_header(format!(
+        "{decls}\nfn main() {{\n  x: MaybeRes = .num(42)\n}}\n"
+    ));
+    let imp_err = check(implicit_binding.as_bytes()).expect_err("implicit binding must be refused");
+    let exp_err = check(explicit_binding.as_bytes()).expect_err("explicit binding must be refused");
+    assert!(
+        imp_err[0].message.contains("dropped"),
+        "expected drop error, got: {imp_err:?}"
+    );
+    assert_eq!(imp_err[0].message, exp_err[0].message);
+
+    // 2. Overwriting an undiscardable struct field with an implicitly wrapped value must be refused.
+    let implicit_field = with_header(format!(
+        "{decls}\nfn main() <Diverge> {{\n  mut h = Holder(slot: .res(Res(id: 1)))\n  h.slot = 42\n  consume(take h.slot)\n}}\n"
+    ));
+    let explicit_field = with_header(format!(
+        "{decls}\nfn main() <Diverge> {{\n  mut h = Holder(slot: .res(Res(id: 1)))\n  h.slot = .num(42)\n  consume(take h.slot)\n}}\n"
+    ));
+    let imp_err =
+        check(implicit_field.as_bytes()).expect_err("implicit field overwrite must be refused");
+    let exp_err =
+        check(explicit_field.as_bytes()).expect_err("explicit field overwrite must be refused");
+    assert!(
+        imp_err[0].message.contains("dropped"),
+        "expected drop error, got: {imp_err:?}"
+    );
+    assert_eq!(imp_err[0].message, exp_err[0].message);
+
+    // 3. Reassigning a retaken undiscardable field with an implicitly wrapped value must still
+    //    track the field as undiscardable if dropped at scope end.
+    let implicit_retaken = with_header(format!(
+        "{decls}\nfn main() <Diverge> {{\n  mut h = Holder(slot: .res(Res(id: 1)))\n  consume(take h.slot)\n  h.slot = 42\n}}\n"
+    ));
+    let retaken_err = check(implicit_retaken.as_bytes()).expect_err(
+        "retaken field reassigned an implicitly wrapped MaybeRes must not be silently dropped",
+    );
+    assert!(
+        retaken_err[0].message.contains("dropped"),
+        "expected drop error, got: {retaken_err:?}"
+    );
+
+    // 4. Passing an implicitly wrapped temporary to a lent parameter must be refused when
+    //    the enum is `without Discard`.
+    let implicit_temp = with_header(format!("{decls}\nfn main() {{\n  inspect(42)\n}}\n"));
+    let explicit_temp = with_header(format!("{decls}\nfn main() {{\n  inspect(.num(42))\n}}\n"));
+    let imp_err = check(implicit_temp.as_bytes()).expect_err("implicit temp must be refused");
+    let exp_err = check(explicit_temp.as_bytes()).expect_err("explicit temp must be refused");
+    assert!(
+        imp_err[0].message.contains("dropped"),
+        "expected drop error, got: {imp_err:?}"
+    );
+    assert_eq!(imp_err[0].message, exp_err[0].message);
+}
+
+fn overwriting_task_in_enum_with_implicitly_wrapped_value_detaches_without_leak() {
+    let make_program = |rounds: usize, body: &str| {
+        format!(
+            "use std.console (Console, print)\n\
+             use std.task (Task, Tasks, spawn, test_scheduler)\n\n\
+             enum MaybeTask {{\n  num: i64\n  job: Task[i64]\n}}\n\n\
+             struct Holder {{\n  slot: MaybeTask\n}}\n\n\
+             fn run() -> i64 <Diverge, Alloc> {{\n  \
+               with test_scheduler(0)\n  \
+               loop _ in 0..{rounds} {{\n{body}  }}\n  \
+               1\n\
+             }}\n\n\
+             fn main() <Console, Diverge, Alloc> {{\n  \
+               print(\"{{run()}}\")\n\
+             }}\n"
+        )
+    };
+    let measure = |src: &str| {
+        let program = lower(src.as_bytes()).unwrap_or_else(|e| panic!("failed:\n{src}\n{e:?}"));
+        assert_eq!(scalar::check(&program), Ok(()));
+        let pp = scalar::passes(&program);
+        let (outcome, requests) = scalar::run_counting(&pp, usize::MAX);
+        assert_eq!(outcome.status, 0);
+        assert_eq!(outcome.stdout, b"1\n");
+        requests.iter().sum::<usize>()
+    };
+
+    // Overwriting a `mut` variable holding a Task in an enum with `42`.
+    let var_body = "    mut x: MaybeTask = spawn { 1 }\n    x = 42\n";
+    let few_var = measure(&make_program(5, var_body));
+    let many_var = measure(&make_program(40, var_body));
+    assert_eq!(few_var, many_var, "mut var overwrite must detach old Task");
+
+    // Overwriting a struct field holding a Task in an enum with `42`.
+    let field_body = "    mut h = Holder(slot: spawn { 1 })\n    h.slot = 42\n";
+    let few_field = measure(&make_program(5, field_body));
+    let many_field = measure(&make_program(40, field_body));
+    assert_eq!(
+        few_field, many_field,
+        "struct field overwrite must detach old Task"
+    );
+}
+
+fn non_copy_payload_implicit_wrapping_requires_take_and_refuses_use_after_move() {
+    let decls = r#"
+enum MaybeList {
+  num: i64
+  items: List[i32]
+}
+
+fn consume(v: take MaybeList) -> i64 {
+  match v {
+    .num(n) { n }
+    .items(_) { 3 }
+  }
+}
+"#;
+
+    // Non-Copy payload (`List[i32]`) passed to `take MaybeList` requires `take`.
+    let missing_take = with_header(format!(
+        "{decls}\nfn main() <Alloc> {{\n  xs: List[i32] = [1, 2, 3]\n  _ = consume(xs)\n}}\n"
+    ));
+    let err = check(missing_take.as_bytes())
+        .expect_err("non-Copy payload passed to `take MaybeList` must require `take`");
+    assert!(
+        err[0].message.contains("take"),
+        "expected missing take error, got: {err:?}"
+    );
+
+    // Use-after-move of `xs` after `consume(take xs)` must be refused.
+    let use_after_move = with_header(format!(
+        "{decls}\nfn main() <Alloc> {{\n  xs: List[i32] = [1, 2, 3]\n  _ = consume(take xs)\n  _ = consume(take xs)\n}}\n"
+    ));
+    let err = check(use_after_move.as_bytes())
+        .expect_err("using xs after `consume(take xs)` must be refused");
+    assert!(
+        err[0].message.contains("given away"),
+        "expected use-after-move error, got: {err:?}"
+    );
+
+    // Valid move with `take xs`, plus Copy payload `n: i64` passed without `take` and still usable.
+    let valid = format!(
+        "{decls}\nfn main() <Console, Alloc> {{\n  xs: List[i32] = [1, 2, 3]\n  n: i64 = 10\n  a = consume(take xs)\n  b = consume(n)\n  print(\"{{a}}|{{b}}|{{n}}\")\n}}\n"
+    );
+    assert_eq!(run(&valid), "3|10|10\n");
+}
+
