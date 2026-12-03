@@ -4230,6 +4230,14 @@ impl<'a> Library<'a> {
         }
     }
 
+    /// Like `new`, but marks each module as an embedded standard library module.
+    pub fn embedded(modules: &[(&'a str, &'a str)]) -> Library<'a> {
+        Library {
+            modules: modules.iter().map(|&(m, s)| (m, s, true)).collect(),
+            project: None,
+        }
+    }
+
     /// The standard library, which the executable holds.
     pub fn standard() -> Library<'static> {
         Library {
@@ -4267,10 +4275,11 @@ impl<'a> Library<'a> {
     }
 
     /// The library with the module of the name given the text.
-    fn with_module(mut self, name: &str, text: &'static str) -> Library<'a> {
+    pub(crate) fn with_module(mut self, name: &str, text: &'static str) -> Library<'a> {
         for module in &mut self.modules {
             if module.0 == name {
                 module.1 = text;
+                module.2 = false;
             }
         }
         self

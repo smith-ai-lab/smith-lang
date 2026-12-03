@@ -410,6 +410,32 @@ pub fn compile_in(
     Ok(emit(program, target, false, &mut Timings::new())?.executable)
 }
 
+/// Checks a source file with one standard library module replaced via
+/// `Library::with_module`, matching how watched and tested builds override
+/// embedded standard library modules.
+pub fn check_with_module(
+    source: &[u8],
+    name: &str,
+    text: &'static str,
+) -> Result<Vec<diag::Error>, Vec<diag::Error>> {
+    let library = check::Library::standard().with_module(name, text);
+    checked_only_in(source, &library, &mut Timings::new()).map(check_reports)
+}
+
+/// Checks a source file against a custom set of embedded standard library
+/// modules whose bodies skip re-proving on user builds.
+pub fn check_in_embedded(
+    source: &[u8],
+    library: &[(&str, &str)],
+) -> Result<Vec<diag::Error>, Vec<diag::Error>> {
+    checked_only_in(
+        source,
+        &check::Library::embedded(library),
+        &mut Timings::new(),
+    )
+    .map(check_reports)
+}
+
 /// The core term of each function of a source file that has one, which is a
 /// function made of whole numbers and `bool`, or the errors `compile` reports
 /// before a target is involved.

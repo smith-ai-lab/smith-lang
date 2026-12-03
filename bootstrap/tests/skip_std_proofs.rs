@@ -24,6 +24,14 @@ pub const ONCE: &[Test] = &[
         "non_embedded_project_modules_are_fully_proof_checked",
         non_embedded_project_modules_are_fully_proof_checked,
     ),
+    (
+        "with_module_override_is_proof_checked",
+        with_module_override_is_proof_checked,
+    ),
+    (
+        "user_proof_can_call_embedded_std_proof",
+        user_proof_can_call_embedded_std_proof,
+    ),
 ];
 
 fn emit_scalar(program: scalar::Program, target: Target) -> Vec<u8> {
@@ -229,5 +237,89 @@ pub fn bad_loop() -> Nat {
     assert!(
         errors.iter().any(|e| e.message.contains("invariant")),
         "expected invariant failure in project module, got: {errors:?}"
+    );
+}
+
+fn with_module_override_is_proof_checked() {
+    let main_inv = b"\
+use std.base64 (bad_loop)
+
+fn main() {
+  _ = bad_loop()
+}
+";
+    let broken_invariant = "\
+pub fn bad_loop() -> Nat {
+  mut n: Nat = 0
+  loop i in 0..4
+    invariant n == 0
+  {
+    n = n + 1
+  }
+  n
+}
+";
+    let errors = smith::check_with_module(main_inv, "base64", broken_invariant)
+        .expect_err("module replaced via with_module with broken invariant must be rejected");
+    assert!(
+        errors.iter().any(|e| e.message.contains("invariant")),
+        "expected invariant failure in with_module override, got: {errors:?}"
+    );
+
+    let main_index = b"\
+use std.base64 (bad_index)
+
+fn main() {
+  _ = bad_index([1, 2])
+}
+";
+    let broken_index = "\
+pub fn bad_index(xs: List[Int]) -> Int {
+  xs[5]
+}
+";
+    assert!(
+        smith::check_with_module(main_index, "base64", broken_index).is_err(),
+        "module replaced via with_module with unproven indexing must be rejected"
+    );
+}
+
+fn user_proof_can_call_embedded_std_proof() {
+    let embedded_std = "\
+pub fn double(n: Byte) -> Int {
+  n + n
+}
+
+pub fn double_is_add(n: Byte) -> double(n) == n + n {
+  opened = unfold(double(n))
+  arith(opened)
+}
+";
+    let good_user = b"\
+use std.lemmas (double, double_is_add)
+
+fn user_proof(x: Byte) -> double(x) == 2 * x {
+  p = double_is_add(x)
+  arith(p)
+}
+
+fn main() {}
+";
+    smith::check_in_embedded(good_user, &[("lemmas", embedded_std)])
+        .expect("user proof calling an embedded std proof function must succeed");
+
+    let bad_user = b"\
+use std.lemmas (double, double_is_add)
+
+fn user_proof(x: Byte) -> double(x) == 3 * x {
+  p = double_is_add(x)
+  arith(p)
+}
+
+fn main() {}
+";
+    assert!(
+        smith::check_in_embedded(bad_user, &[("lemmas", embedded_std)]).is_err(),
+        "broken user proof calling an embedded std proof function must still be rejected"
     );
 }
