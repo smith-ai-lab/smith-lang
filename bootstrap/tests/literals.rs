@@ -180,6 +180,7 @@ fn main() <Console, Alloc> {
     print(\"{interp.size} {interp.bytes[1]} {interp.bytes[3]} {interp.bytes[4]}\")
   }
   print(\"{kind(13)} {kind('\\r')} {kind(10)} {kind(97)}\")
+  print(\"{Repr.repr(one)} {Repr.repr(crlf)}\")
 }
 ";
     assert_eq!(
@@ -190,6 +191,7 @@ fn main() <Console, Alloc> {
             "4 97 13 10 98",
             "6 13 13 10",
             "cr cr lf other",
+            "\"\\r\" \"a\\r\\nb\"",
         ]
     );
 }

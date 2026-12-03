@@ -1432,7 +1432,7 @@ fn write_text(b: &mut Builder, text: Vec<Value>) {
 /// A text of the characters the runtime treats in its own way and some it
 /// does not.
 fn some_text(g: &mut Gen) -> Vec<u8> {
-    const BYTES: &[u8] = b"ab \"\\{}\n\t\0\xff-9";
+    const BYTES: &[u8] = b"ab \"\\{}\n\r\t\0\xff-9";
     (0..g.below(7)).map(|_| *g.pick(BYTES)).collect()
 }
 
@@ -1464,6 +1464,7 @@ fn literal(text: &[u8]) -> Vec<u8> {
         match b {
             b'"' | b'\\' | b'{' | b'}' => out += &format!("\\{}", b as char),
             b'\n' => out += "\\n",
+            b'\r' => out += "\\r",
             b'\t' => out += "\\t",
             _ => out.extend(std::iter::once(b as char)),
         }

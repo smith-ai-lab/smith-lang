@@ -450,6 +450,7 @@ fn repr(text: &[u8]) -> Vec<u8> {
         match b {
             b'"' | b'\\' | b'{' | b'}' => out.extend([b'\\', b]),
             b'\n' => out.extend(b"\\n"),
+            b'\r' => out.extend(b"\\r"),
             b'\t' => out.extend(b"\\t"),
             b => out.push(b),
         }
