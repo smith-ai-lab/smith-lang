@@ -56,6 +56,7 @@ impl<'a> Checker<'a> {
             || (!itself && own.decreases.len() != target.decreases.len())
             || body.lambdas > 0
             || body.contract
+            || body.skip_proofs
             || matches!(body.numbers, Numbers::Finding(_))
         {
             return;
@@ -459,6 +460,7 @@ impl<'a> Checker<'a> {
             expr_props: HashMap::new(),
             parts: Vec::new(),
             has_hole: false,
+            skip_proofs: self.defs.skip_proofs(value.pos()),
         };
         let gives = self.expr(&mut body, value, &Want::Ty(needed.clone()));
         self.expect(&mut body, value, &gives, needed);

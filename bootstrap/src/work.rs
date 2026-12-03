@@ -27,6 +27,7 @@ thread_local! {
     static MOVED: Cell<u64> = const { Cell::new(0) };
     static GONE_THROUGH: Cell<u64> = const { Cell::new(0) };
     static STEPS: Cell<u64> = const { Cell::new(0) };
+    static PROOFS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// A part of the compiler took this many steps.
@@ -37,6 +38,17 @@ pub(crate) fn step(steps: u64) {
 /// The steps taken so far, in the thread that asks.
 pub fn steps() -> u64 {
     STEPS.get()
+}
+
+/// `arith` was asked to prove a goal.
+pub(crate) fn proof() {
+    PROOFS.set(PROOFS.get() + 1);
+}
+
+/// How many times `arith` has been asked to prove a goal so far, in the thread
+/// that asks.
+pub fn proofs() -> u64 {
+    PROOFS.get()
 }
 
 /// Inlining moved or copied a block of this many parameters and instructions

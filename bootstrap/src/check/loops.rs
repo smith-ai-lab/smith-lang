@@ -125,7 +125,9 @@ impl<'a> Checker<'a> {
         }
         self.begin_round(body, &assigned);
         self.assume_invariants(body, l);
-        let start = measure.and_then(|e| self.measure_of(body, std::slice::from_ref(e), &[]));
+        let start = (!body.skip_proofs)
+            .then(|| measure.and_then(|e| self.measure_of(body, std::slice::from_ref(e), &[])))
+            .flatten();
         body.loops += 1;
         self.rounds.push(passes.1);
         if let End::Value(gives, value) = self.block(body, &l.body, &Want::Unused) {

@@ -1055,7 +1055,10 @@ impl<'a> Typed<'a> {
             .iter()
             .enumerate()
             .filter(|(i, f)| {
-                is_proof(f) && !of_prelude(f.pos) && !self.defs.is_compound_proof_fn(*i)
+                is_proof(f)
+                    && !of_prelude(f.pos)
+                    && !self.defs.skip_proofs(f.pos)
+                    && !self.defs.is_compound_proof_fn(*i)
             })
             .collect();
         if proofs.is_empty() {
