@@ -2091,7 +2091,7 @@ fn literal_text(b: &mut Builder, pieces: &[usize], kind: Option<Kind>) {
                 Some(Kind::UnknownEscape) => {
                     b.mark("unknown escape", None);
                     b.push("\\");
-                    b.pick(&["q", "x", "0", " ", "u", "é", "'", "r"]);
+                    b.pick(&["q", "x", "0", " ", "u", "é", "'", "v"]);
                 }
                 Some(Kind::BraceInString) => {
                     b.mark("closes no expression", Some("`\\}`".to_string()));
