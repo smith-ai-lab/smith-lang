@@ -100,10 +100,10 @@ fn generic(g: &mut Gen) -> Generic {
     let t = ty.name;
     Generic {
         direct: with_header(format!(
-            "fn main() <console, alloc> {{\n  x: {t} = {a}\n  y: {t} = {b}\n  print(\"{{{wrapping}(x, y)}}\")\n}}\n"
+            "fn main() <Console, Alloc> {{\n  x: {t} = {a}\n  y: {t} = {b}\n  print(\"{{{wrapping}(x, y)}}\")\n}}\n"
         )),
         source: with_header(format!(
-            "fn apply[T: {tr}](x: T, y: T) -> T\n  requires {tr}.valid(x, y)\n{{\n  x {sign} y\n}}\n\nfn main() <console, alloc> {{\n  x: {t} = {a}\n  y: {t} = {b}\n  print(\"{{apply(x, y)}}\")\n}}\n"
+            "fn apply[T: {tr}](x: T, y: T) -> T\n  requires {tr}.valid(x, y)\n{{\n  x {sign} y\n}}\n\nfn main() <Console, Alloc> {{\n  x: {t} = {a}\n  y: {t} = {b}\n  print(\"{{apply(x, y)}}\")\n}}\n"
         )),
         answer,
         fits: ty.min() <= answer && answer <= ty.max(),
@@ -202,7 +202,7 @@ fn structs(g: &mut Gen) -> Structs {
             .collect();
         format!("{name}({})", parts.join(", "))
     };
-    source.push_str("fn main() <console, alloc> {\n");
+    source.push_str("fn main() <Console, Alloc> {\n");
     source.push_str(&format!("  x = {}\n  y = {}\n", build("A", &x), build(second, &y)));
     source.push_str(&format!("  by_operator = x {sign} y\n  by_name = {tr}.{function}(x, y)\n"));
     let mut prints = String::new();
@@ -270,7 +270,7 @@ fn an_operator_between_types_with_no_impl_is_one_error_that_names_the_trait_and_
 /// `Div.div(7, 2)` is 3 and `Rem.rem(7, 2)` is 1, of an `Int` and of a `u8`.
 fn div_and_rem_called_by_name_divide_an_int_and_a_byte() {
     let source = with_header(
-        "fn main() <console, alloc> {\n  print(\"{Div.div(7, 2)} {Rem.rem(7, 2)}\")\n  a: Byte = 7\n  b: Byte = 2\n  print(\"{Div.div(a, b)} {Rem.rem(a, b)}\")\n}\n"
+        "fn main() <Console, Alloc> {\n  print(\"{Div.div(7, 2)} {Rem.rem(7, 2)}\")\n  a: Byte = 7\n  b: Byte = 2\n  print(\"{Div.div(a, b)} {Rem.rem(a, b)}\")\n}\n"
             .to_string(),
     );
     let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
@@ -331,7 +331,7 @@ fn division(ty: Int, quotient: bool, (a, b): (i128, i128)) -> Divided {
     // function of the operator by name.
     let program = |of: &str, sign: &str, (a, b): (i128, i128)| {
         with_header(format!(
-            "fn apply[T: {of}](x: T, y: T) -> T\n  requires {of}.valid(x, y)\n{{\n  x {sign} y\n}}\n\nfn main() <console, alloc> {{\n  x: {t} = {a}\n  y: {t} = {b}\n  print(\"{{apply(x, y)}}\")\n  print(\"{{{tr}.{function}(x, y)}}\")\n}}\n"
+            "fn apply[T: {of}](x: T, y: T) -> T\n  requires {of}.valid(x, y)\n{{\n  x {sign} y\n}}\n\nfn main() <Console, Alloc> {{\n  x: {t} = {a}\n  y: {t} = {b}\n  print(\"{{apply(x, y)}}\")\n  print(\"{{{tr}.{function}(x, y)}}\")\n}}\n"
         ))
     };
     Divided {
@@ -341,7 +341,7 @@ fn division(ty: Int, quotient: bool, (a, b): (i128, i128)) -> Divided {
         beyond: if !quotient && ty.signed && ty.bits < 64 { 3 } else { 0 },
         answer,
         asked: with_header(format!(
-            "fn main() <console, alloc> {{\n  x: {t} = {a}\n  y: {t} = {b}\n  print(\"{{{tr}.valid(x, y)}}\")\n}}\n"
+            "fn main() <Console, Alloc> {{\n  x: {t} = {a}\n  y: {t} = {b}\n  print(\"{{{tr}.valid(x, y)}}\")\n}}\n"
         )),
     }
 }

@@ -26,7 +26,7 @@ fn hex_digit(d: 0..16, letters: Letters) -> Byte {
   }
 }
 
-pub fn hex(n: u64; width: Byte = 0, letters: Letters = .upper) -> str <alloc> {
+pub fn hex(n: u64; width: Byte = 0, letters: Letters = .upper) -> str <Alloc> {
   mut digits: List[Byte] = []
   if 16 <= width {
     loop i in 16..width { push(mut digits, '0') }
@@ -41,7 +41,7 @@ pub fn hex(n: u64; width: Byte = 0, letters: Letters = .upper) -> str <alloc> {
   text(take digits)
 }
 
-pub fn binary(n: u64; width: Byte = 0) -> str <alloc> {
+pub fn binary(n: u64; width: Byte = 0) -> str <Alloc> {
   mut digits: List[Byte] = []
   if 64 <= width {
     loop i in 64..width { push(mut digits, '0') }

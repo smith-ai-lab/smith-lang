@@ -1,11 +1,11 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Name {
   first: str
   last: str
 }
 
-fn main() <console> {
+fn main() <Console> {
   mut name = Name(first: "Ada", last: "Byron")
   kept = name
   name.last = "Lovelace"

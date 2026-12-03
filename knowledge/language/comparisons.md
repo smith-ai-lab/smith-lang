@@ -27,7 +27,7 @@ trait Eq[A, B = A] {
 A text, a struct, an enum, a tuple, a `bool`, `()`, and a whole number each have `Eq`, so they are compared with `==`.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Cat {
   name: str
@@ -38,7 +38,7 @@ fn word(b: bool) -> str {
   if b { "yes" } else { "no" }
 }
 
-fn main() <console> {
+fn main() <Console> {
   tom = Cat(name: "Tom", age: 3)
   print(word("abc" == "abc"))
   print(word((1, "a") == (1, "a")))

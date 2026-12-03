@@ -1,18 +1,18 @@
-use std.console (console, print)
+use std.console (Console, print)
 use std.fetch (client, get)
 use std.deserialize (ReadError)
 use std.fromtext (from_text)
 use std.instant (ms)
-use std.net (net)
-use std.task (join, spawn, task, tasks)
-use std.time (sleep, time)
+use std.net (Net)
+use std.task (join, spawn, Tasks, tasks)
+use std.time (sleep, Time)
 
-fn address(port: 1..65536, path: str) -> str <alloc> {
+fn address(port: 1..65536, path: str) -> str <Alloc> {
   "http://127.0.0.1:{port}{path}"
 }
 
 // A send that is cancelled when its group ends, while the program goes on.
-fn cancelled(port: 1..65536) <console, net, time, alloc> {
+fn cancelled(port: 1..65536) <Console, Net, Time, Alloc> {
   with tasks()
   with client()
   _ = spawn {
@@ -26,7 +26,7 @@ fn cancelled(port: 1..65536) <console, net, time, alloc> {
 
 // Two sends at once, in tasks of one group: the first server answers late, and
 // the second's answer is what the program prints first.
-fn pair(first: 1..65536, second: 1..65536) <console, net, time, alloc> {
+fn pair(first: 1..65536, second: 1..65536) <Console, Net, Time, Alloc> {
   with tasks()
   with client()
   a = spawn {
@@ -45,7 +45,7 @@ fn pair(first: 1..65536, second: 1..65536) <console, net, time, alloc> {
   join(take b)
 }
 
-fn main(args: List[str]) <console, net, time, alloc> {
+fn main(args: List[str]) <Console, Net, Time, Alloc> {
   if args.size < 2 { return }
   port: Result[1..65536, ReadError] = from_text("port", args[1])
   match port {

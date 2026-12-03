@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 trait Show[T] {
   fn show(x: T) -> str
@@ -24,7 +24,7 @@ impl[T] Show[Box[T]]
   fn show(x: Box[T]) -> str { "ordered" }
 }
 
-fn main() <console> {
+fn main() <Console> {
   b: Box[Int] = Box(item: 1)
   print(show(b))
 }

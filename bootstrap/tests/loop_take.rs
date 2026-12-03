@@ -49,12 +49,12 @@ pub const MACHINE: &[Test] = &[(
     loop_in_take_joins_spawned_tasks_on_every_target,
 )];
 
-const TASKS_PROGRAM: &str = r#"use std.console (console, print)
+const TASKS_PROGRAM: &str = r#"use std.console (Console, print)
 use std.int (wrapping_add)
 use std.list (push)
 use std.task (Task, join, spawn, tasks)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   with tasks()
   mut hs: List[Task[u64]] = []
   loop i in 1..4 { push(mut hs, spawn { i }) }
@@ -114,7 +114,7 @@ fn loop_in_take_visits_each_element_once_in_order_including_empty() {
                 pushes.push_str(&format!("  push(mut xs, Item(v: {v}))\n"));
             }
             let source = format!(
-                "use std.console (console, print)
+                "use std.console (Console, print)
 use std.int (wrapping_add)
 use std.list (push)
 
@@ -126,7 +126,7 @@ without Copy for Item
 
 fn consume(it: take Item) -> u64 {{ it.v }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   mut xs: List[Item] = []
 {pushes}  mut count: u64 = 0
   loop it in take xs {{
@@ -157,7 +157,7 @@ fn loop_in_take_gives_away_the_list_and_refuses_slices_and_lent_values() {
   xs.size
 }
 
-fn main() <alloc> {
+fn main() <Alloc> {
   _ = f([1, 2])
 }
 "#;
@@ -174,7 +174,7 @@ fn f(xs: Slice[u64]) {
   loop x in take xs { }
 }
 
-fn main() <alloc> {
+fn main() <Alloc> {
   f(freeze([1, 2]))
 }
 "#;
@@ -191,7 +191,7 @@ fn main() <alloc> {
   loop x in take xs { }
 }
 
-fn main() <alloc> {
+fn main() <Alloc> {
   f([1, 2])
 }
 "#;
@@ -212,7 +212,7 @@ fn f(b: Box) {
   loop x in take b.xs { }
 }
 
-fn main() <alloc> {
+fn main() <Alloc> {
   f(Box(xs: [1, 2]))
 }
 "#;
@@ -267,11 +267,11 @@ struct Ticket {
 without Copy for Ticket
 without Discard for Ticket
 
-fn end[T](x: take T) <diverge> {
+fn end[T](x: take T) <Diverge> {
   loop { }
 }
 
-fn redeem_all(ts: take List[Ticket]) -> (Nat, List[Ticket]) <alloc> {
+fn redeem_all(ts: take List[Ticket]) -> (Nat, List[Ticket]) <Alloc> {
   mut total: Nat = 0
   mut done: List[Ticket] = []
   loop t in take ts {
@@ -281,7 +281,7 @@ fn redeem_all(ts: take List[Ticket]) -> (Nat, List[Ticket]) <alloc> {
   (total, done)
 }
 
-fn main() <alloc, diverge> {
+fn main() <Alloc, Diverge> {
   (n, kept) = redeem_all([Ticket(id: 1)])
   _ = n
   end(take kept)
@@ -301,17 +301,17 @@ fn main() <alloc, diverge> {
 without Copy for Transaction
 without Discard for Transaction
 
-fn commit(t: take Transaction) <diverge> {
+fn commit(t: take Transaction) <Diverge> {
   loop { }
 }
 
-fn f(ts: take List[Transaction], ok: bool) <diverge> {
+fn f(ts: take List[Transaction], ok: bool) <Diverge> {
   loop t in take ts {
     if ok { commit(take t) }
   }
 }
 
-fn main() <alloc, diverge> {
+fn main() <Alloc, Diverge> {
   f([Transaction(id: 1)], true)
 }
 "#;
@@ -341,7 +341,7 @@ fn f(ks: take List[Key]) {
   }
 }
 
-fn main() <alloc> {
+fn main() <Alloc> {
   f([Key(id: 1)])
 }
 "#;
@@ -362,18 +362,18 @@ fn loop_in_take_refuses_break_and_return_when_element_lacks_discard() {
 without Copy for Transaction
 without Discard for Transaction
 
-fn commit(t: take Transaction) <diverge> {
+fn commit(t: take Transaction) <Diverge> {
   loop { }
 }
 
-fn f(xs: take List[Transaction]) <diverge> {
+fn f(xs: take List[Transaction]) <Diverge> {
   loop t in take xs {
     commit(take t)
     break
   }
 }
 
-fn main() <alloc, diverge> {
+fn main() <Alloc, Diverge> {
   f([Transaction(id: 1)])
 }
 "#;
@@ -391,18 +391,18 @@ fn main() <alloc, diverge> {
 without Copy for Transaction
 without Discard for Transaction
 
-fn commit(t: take Transaction) <diverge> {
+fn commit(t: take Transaction) <Diverge> {
   loop { }
 }
 
-fn f(xs: take List[Transaction]) <diverge> {
+fn f(xs: take List[Transaction]) <Diverge> {
   loop t in take xs {
     commit(take t)
     return
   }
 }
 
-fn main() <alloc, diverge> {
+fn main() <Alloc, Diverge> {
   f([Transaction(id: 1)])
 }
 "#;
@@ -421,11 +421,11 @@ fn main() <alloc, diverge> {
 without Copy for Transaction
 without Discard for Transaction
 
-fn commit(t: take Transaction) <diverge> {
+fn commit(t: take Transaction) <Diverge> {
   loop { }
 }
 
-fn f(xs: take List[Transaction]) <diverge> {
+fn f(xs: take List[Transaction]) <Diverge> {
   loop t in take xs {
     loop i in 0..3 {
       if i == 1 { break }
@@ -434,7 +434,7 @@ fn f(xs: take List[Transaction]) <diverge> {
   }
 }
 
-fn main() <alloc, diverge> {
+fn main() <Alloc, Diverge> {
   f([Transaction(id: 1)])
 }
 "#;
@@ -465,12 +465,12 @@ fn loop_in_take_break_and_return_detach_remaining_tasks_once_each() {
             _ => unreachable!(),
         };
         format!(
-            r#"use std.console (console, print)
+            r#"use std.console (Console, print)
 use std.int (wrapping_add, wrapping_mul)
 use std.list (push)
-use std.task (Task, join, spawn, task, test_scheduler)
+use std.task (Task, Tasks, join, spawn, test_scheduler)
 
-fn build(n: u64) -> List[u64] <alloc> {{
+fn build(n: u64) -> List[u64] <Alloc> {{
   mut acc: List[u64] = []
   loop i in 0..n {{ push(mut acc, i) }}
   acc
@@ -482,14 +482,14 @@ fn total(xs: List[u64]) -> u64 {{
   s
 }}
 
-fn first_of(hs: take List[Task[u64]]) -> u64 <task> {{
+fn first_of(hs: take List[Task[u64]]) -> u64 <Tasks> {{
   loop h in take hs {{
     return join(take h)
   }}
   0
 }}
 
-fn run_rounds(n: u64) -> u64 <task, alloc> {{
+fn run_rounds(n: u64) -> u64 <Tasks, Alloc> {{
   mut sum: u64 = 0
   loop r in 0..n {{
     mut hs: List[Task[u64]] = []
@@ -506,7 +506,7 @@ fn run_rounds(n: u64) -> u64 <task, alloc> {{
   sum
 }}
 
-fn main() <console, alloc, diverge> {{
+fn main() <Console, Alloc, Diverge> {{
   with test_scheduler(1)
   a = spawn {{ run_rounds({rounds}) }}
   print("{{join(take a)}}")
@@ -542,7 +542,7 @@ fn main() <console, alloc, diverge> {{
 /// A round of `loop x in take xs` in scalar form has one comparison and one
 /// load, with no call and no bounds check.
 fn loop_in_take_round_is_one_comparison_and_one_load_with_no_call() {
-    let source = r#"use std.console (console, print)
+    let source = r#"use std.console (Console, print)
 use std.int (wrapping_add)
 
 fn sum_take(xs: take List[u64]) -> u64 {
@@ -553,7 +553,7 @@ fn sum_take(xs: take List[u64]) -> u64 {
   total
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{sum_take([1, 2, 3, 4])}")
 }
 "#;
@@ -599,22 +599,22 @@ fn main() <console, alloc> {
 fn loop_in_take_cancel_exit_closes_remaining_handles_once_each() {
     let missing_net = r#"use std.instant (ms)
 use std.net (Connection, connection, release)
-use std.time (sleep, time)
+use std.time (Time, sleep)
 
-fn wait_each(cs: take List[Connection]) <time> {
+fn wait_each(cs: take List[Connection]) <Time> {
   loop c in take cs {
     _ = release(take c)
     sleep(ms(10))
   }
 }
 
-fn main() <time, alloc> {
+fn main() <Time, Alloc> {
   wait_each([connection(1)])
 }
 "#;
     let errors = check(missing_net.as_bytes()).expect_err("missing net");
     assert!(
-        errors.iter().any(|e| e.message.contains("net")),
+        errors.iter().any(|e| e.message.contains("Net")),
         "expected missing net error, got: {errors:?}"
     );
 
@@ -638,19 +638,19 @@ fn main() <time, alloc> {
     }"#
         };
         let source = format!(
-            r#"use std.console (console, print)
+            r#"use std.console (Console, print)
 use std.instant (ms)
 use std.list (push)
-use std.net (close, connection, handle, net, release, Connection)
-use std.task (Descriptor, spawn, task, test_ready, test_ready_by, test_scheduler_with_io)
+use std.net (close, connection, handle, Net, release, Connection)
+use std.task (Descriptor, Tasks, spawn, test_ready, test_ready_by, test_scheduler_with_io)
 
-fn drain(cs: take List[Connection], wait_on: Descriptor) <net, task> {{
+fn drain(cs: take List[Connection], wait_on: Descriptor) <Net, Tasks> {{
   loop c in take cs {{
 {body}
   }}
 }}
 
-fn run(seed: u64) -> u64 <net, diverge, alloc> {{
+fn run(seed: u64) -> u64 <Net, Diverge, Alloc> {{
   with test_scheduler_with_io(seed, [])
   mut cs: List[Connection] = []
   push(mut cs, connection(1))
@@ -661,8 +661,8 @@ fn run(seed: u64) -> u64 <net, diverge, alloc> {{
   1
 }}
 
-fn main() <console, alloc, diverge> {{
-  r = net(
+fn main() <Console, Alloc, Diverge> {{
+  r = Net(
     listen_on: fn(host, port) {{ .err(.refused(host)) }},
     accept: fn(l) {{ .err(.closed(l.host)) }},
     stop: fn(l) {{ n = release(take l) }},

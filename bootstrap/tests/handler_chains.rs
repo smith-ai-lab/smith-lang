@@ -356,7 +356,7 @@ fn user(id: u64) -> User {
             format!(
                 "use std.html (Html, body, h1, html, render, text)
 
-fn page() -> Html <alloc> {{
+fn page() -> Html <Alloc> {{
   render {{
     html {{
       body {{
@@ -378,13 +378,13 @@ fn page() -> Html <alloc> {{
   fn say(t: str)
 }}
 
-fn noted(body: fn() <note>) -> str <alloc> {{
+fn noted(body: fn() <note>) -> str <Alloc> {{
   mut said = \"\"
   note(say: fn(t) {{ said = \"{{said}}{{t}}\" }}, body: body)
   said
 }}
 
-fn page() -> Text <alloc> {{
+fn page() -> Text <Alloc> {{
   Text(text: noted {{
 {said}  }})
 }}
@@ -410,20 +410,20 @@ fn program(chain: &Chain, split: bool) -> String {
     let (functions, add) = route_source(&chain.route);
     let routes = format!("{}  with routes()\n  {add}\n", arena(chain.arena_before_routes));
     let (app, inline) = if split {
-        (format!("fn app() <http, alloc> {{\n{routes}}}\n\n"), "  app()\n".to_string())
+        (format!("fn app() <Http, Alloc> {{\n{routes}}}\n\n"), "  app()\n".to_string())
     } else {
         (String::new(), routes)
     };
     format!(
         "use std.alloc (arena)
-use std.console (console, print)
+use std.console (Console, print)
 use std.http ({http})
 use std.int (wrapping_add)
 use std.list (push)
-use std.net (Chunk, connection, handle, listener, net, release)
+use std.net (Chunk, Net, connection, handle, listener, release)
 {uses}
 {functions}{app}// The bytes of the text, with each line ended as HTTP ends one.
-fn listed(t: str) -> List[Byte] <alloc> {{
+fn listed(t: str) -> List[Byte] <Alloc> {{
   mut made: List[Byte] = []
   loop i in 0..t.size {{
     if t.bytes[i] == 10 {{ push(mut made, 13) }}
@@ -432,11 +432,11 @@ fn listed(t: str) -> List[Byte] <alloc> {{
   made
 }}
 
-fn recording[T](body: fn() -> T <net>) -> (T, List[List[Byte]]) <alloc> {{
+fn recording[T](body: fn() -> T <Net>) -> (T, List[List[Byte]]) <Alloc> {{
   mut accepted: u64 = 0
   mut asked: List[u64] = []
   mut kept: List[List[Byte]] = []
-  result = net(
+  result = Net(
     listen_on: fn(host, port) {{ .ok(listener(1)) }},
     accept: fn(l) {{
       accepted = wrapping_add(accepted, 1)
@@ -481,12 +481,12 @@ fn recording[T](body: fn() -> T <net>) -> (T, List[List[Byte]]) <alloc> {{
   (result, kept)
 }}
 
-fn run() -> ((), List[List[Byte]]) <alloc, diverge> {{
+fn run() -> ((), List[List[Byte]]) <Alloc, Diverge> {{
   with recording()
 {scheduler}{before_listen}  with listen(port: 80)
 {inline}}}
 
-fn main() <console, alloc, diverge> {{
+fn main() <Console, Alloc, Diverge> {{
   (done, writes) = run()
   print(\"{{writes.size}}\")
   loop i in 0..writes.size {{
@@ -498,8 +498,8 @@ fn main() <console, alloc, diverge> {{
 }}
 ",
         http = match chain.route {
-            Route::Noted(_) => "Text, get, http, listen, routes",
-            Route::User | Route::Page(_) => "get, http, listen, routes",
+            Route::Noted(_) => "Http, Text, get, listen, routes",
+            Route::User | Route::Page(_) => "Http, get, listen, routes",
         },
         uses = scheduler.0,
         scheduler = scheduler.1,
@@ -854,13 +854,13 @@ fn a_server_that_installs_listen_and_routes_in_one_function_is_built_whatever_el
 /// the handler of `net` that the system gives, is built.
 fn a_server_with_no_net_handler_of_its_own_that_installs_listen_and_routes_in_main_is_built() {
     let source = "use std.http (listen, routes, get, Text)
-use std.net (net)
+use std.net (Net)
 
 fn hello() -> Text {
   Text(text: \"Hello, world\")
 }
 
-fn main() <net, alloc, diverge> {
+fn main() <Net, Alloc, Diverge> {
   with listen(port: 8080)
   with routes()
   get(\"/\", hello)

@@ -59,7 +59,7 @@ fn digits(g: &mut Gen) -> Vec<u64> {
 /// A program that writes each number in upper and lower hexadecimal and in
 /// binary, and what it prints.
 fn hexes(values: &[u64]) -> (String, String) {
-    let mut source = "use std.console (console, print)\nuse std.fmt (binary, hex)\n\nfn show(n: u64) <console, alloc> {\n  print(\"{hex(n)} {hex(n, letters: .lower)} {binary(n)}\")\n}\n\nfn main() <console, alloc> {\n".to_string();
+    let mut source = "use std.console (Console, print)\nuse std.fmt (binary, hex)\n\nfn show(n: u64) <Console, Alloc> {\n  print(\"{hex(n)} {hex(n, letters: .lower)} {binary(n)}\")\n}\n\nfn main() <Console, Alloc> {\n".to_string();
     let mut said = String::new();
     for v in values {
         source += &format!("  show({v})\n");
@@ -90,7 +90,7 @@ fn characters(g: &mut Gen) -> Vec<u32> {
 /// A program that reads each character as an escape of a text of JSON and
 /// prints its bytes, and what it prints.
 fn escapes(values: &[u32]) -> (String, String) {
-    let mut source = "use std.console (console, print)\nuse std.deserialize (ReadError)\nuse std.json (describe, from_json)\n\nfn bytes(json: str) <console, alloc> {\n  r: Result[str, ReadError] = from_json(json)\n  match r {\n    .ok(s) {\n      loop b in s.bytes { print(\"{b}\") }\n      print(\"end\")\n    }\n    .err(e) { print(describe(e)) }\n  }\n}\n\nfn main() <console, alloc> {\n".to_string();
+    let mut source = "use std.console (Console, print)\nuse std.deserialize (ReadError)\nuse std.json (describe, from_json)\n\nfn bytes(json: str) <Console, Alloc> {\n  r: Result[str, ReadError] = from_json(json)\n  match r {\n    .ok(s) {\n      loop b in s.bytes { print(\"{b}\") }\n      print(\"end\")\n    }\n    .err(e) { print(describe(e)) }\n  }\n}\n\nfn main() <Console, Alloc> {\n".to_string();
     let mut said = String::new();
     for v in values {
         source += &format!("  bytes(\"\\\"\\\\u{v:04x}\\\"\")\n");
@@ -121,7 +121,7 @@ const SHORT: &[u8] = &[0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x9
 fn short_code() -> (String, String) {
     let mut block = vec![0x41u8, 0x80 | SHORT.len() as u8];
     block.extend(SHORT);
-    let mut source = "use std.console (console, print)\nuse std.http2 (decode, decoder)\nuse std.list (freeze, push)\n\nfn main() <console, alloc> {\n  mut l: List[Byte] = []\n".to_string();
+    let mut source = "use std.console (Console, print)\nuse std.http2 (decode, decoder)\nuse std.list (freeze, push)\n\nfn main() <Console, Alloc> {\n  mut l: List[Byte] = []\n".to_string();
     for b in block {
         source += &format!("  push(mut l, {b})\n");
     }
@@ -142,8 +142,8 @@ const GREATEST: u64 = i64::MAX as u64;
 /// prints. `std.net` and `std.fs` each have a `release`, so they are two
 /// programs.
 fn handles(values: &[u64]) -> [(String, String); 2] {
-    let mut net = "use std.console (console, print)\nuse std.net (connection, listener, release, socket)\n\nfn main() <console, alloc> {\n".to_string();
-    let mut fs = "use std.console (console, print)\nuse std.fs (file_to_read, file_to_write, release)\n\nfn main() <console, alloc> {\n".to_string();
+    let mut net = "use std.console (Console, print)\nuse std.net (connection, listener, release, socket)\n\nfn main() <Console, Alloc> {\n".to_string();
+    let mut fs = "use std.console (Console, print)\nuse std.fs (file_to_read, file_to_write, release)\n\nfn main() <Console, Alloc> {\n".to_string();
     let (mut net_said, mut fs_said) = (String::new(), String::new());
     for v in values {
         net += &format!("  c{v} = release(connection({v}))\n  l{v} = release(listener({v}))\n  s{v} = release(socket({v}))\n  print(\"{{c{v}}} {{l{v}}} {{s{v}}}\")\n");

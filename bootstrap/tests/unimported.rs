@@ -170,13 +170,13 @@ fn names() -> &'static [Held] {
                 }
             }
         }
-        found.push(("console".to_string(), "console"));
+        found.push(("Console".to_string(), "console"));
         // An operation of an effect, which the lines above do not read, and
         // which `std.html` has a function of the name of too.
         found.push(("input".to_string(), "console"));
         // The effect of task groups, and its two operations, one of which a
         // function of `std.text` has the name of too.
-        for name in ["task", "start", "finish"] {
+        for name in ["Tasks", "start", "finish"] {
             found.push((name.to_string(), "task"));
         }
         // A name that two modules export, as `boolean` of `Reader` and of
@@ -204,16 +204,16 @@ fn mentions(e: &Error, name: &str, module: &str) -> bool {
         && e.fix.as_deref().is_some_and(|fix| fix.contains(&format!("use std.{module} ({name})")))
 }
 
-/// `fn main() <console> { print("hi") }` with no `use` is refused with one
+/// `fn main() <Console> { print("hi") }` with no `use` is refused with one
 /// error for each name it lacks, at the name's first use.
 fn a_program_with_no_use_is_one_error_for_each_missing_name_at_its_first_use() {
     let before_console = "fn main() <";
-    let before_print = "fn main() <console> { ";
-    let source = "fn main() <console> { print(\"hi\") }\n";
+    let before_print = "fn main() <Console> { ";
+    let source = "fn main() <Console> { print(\"hi\") }\n";
     let said = missing(source);
     assert_eq!(said.len(), 2, "{said:?}");
     assert_eq!(said[0].pos, pos_after(before_console));
-    assert!(mentions(&said[0], "console", "console"), "{:?}", said[0]);
+    assert!(mentions(&said[0], "Console", "console"), "{:?}", said[0]);
     assert_eq!(said[1].pos, pos_after(before_print));
     assert!(mentions(&said[1], "print", "console"), "{:?}", said[1]);
 }
@@ -232,7 +232,7 @@ const SHAPES: &[Shape] = &[
         program: "fn f(first: NAME, second: NAME) { }\n\nfn main() { }\n",
     },
     Shape {
-        program: "fn main() <alloc> {\n  s = \"{NAME(1)} and {NAME(2)}\"\n}\n",
+        program: "fn main() <Alloc> {\n  s = \"{NAME(1)} and {NAME(2)}\"\n}\n",
     },
 ];
 
@@ -333,18 +333,18 @@ fn errors_of(source: &str) -> Vec<Error> {
 /// No error says the listed effect is undeclared or lists an effect twice.
 fn an_effect_that_is_listed_and_not_imported_is_one_error_the_missing_import() {
     let bodies = ["print(\"hi\")", "print(\"a\")\n  print(\"b\")", "x = \"{1}\"\n  print(x)"];
-    let signatures = ["fn hi() <console> ", "pub fn hi() <console> "];
+    let signatures = ["fn hi() <Console> ", "pub fn hi() <Console> "];
     for signature in signatures {
         for body in bodies {
             let source = format!("use std.console (print)\n\n{signature}{{\n  {body}\n}}\n\nfn main() {{ }}\n");
             let said = errors_of(&source);
             assert_eq!(said.len(), 1, "{said:?}\n{source}");
-            let before = &source[..source.find("console> {").unwrap()];
+            let before = &source[..source.find("Console> {").unwrap()];
             assert_eq!(said[0].pos, pos_after(before), "{source}");
-            assert!(mentions(&said[0], "console", "console"), "{:?}", said[0]);
+            assert!(mentions(&said[0], "Console", "console"), "{:?}", said[0]);
             for e in &said {
                 assert!(!e.message.contains("does not declare"), "{e:?}");
-                assert!(!e.fix.as_deref().unwrap_or("").contains("console, console"), "{e:?}");
+                assert!(!e.fix.as_deref().unwrap_or("").contains("Console, Console"), "{e:?}");
             }
         }
     }
@@ -353,13 +353,13 @@ fn an_effect_that_is_listed_and_not_imported_is_one_error_the_missing_import() {
 /// The caller of such a function is still told that it does not declare the
 /// effect, and the fix lists the effect once.
 fn a_caller_of_a_function_whose_effect_is_not_imported_is_told_to_list_the_effect_once() {
-    let source = "use std.console (print)\n\nfn hi() <console> { print(\"hi\") }\n\nfn main() { hi() }\n";
+    let source = "use std.console (print)\n\nfn hi() <Console> { print(\"hi\") }\n\nfn main() { hi() }\n";
     let said = errors_of(source);
     let undeclared: Vec<&Error> = said.iter().filter(|e| e.message.contains("does not declare")).collect();
     assert_eq!(undeclared.len(), 1, "{said:?}");
     assert!(undeclared[0].message.contains("`hi`"), "{:?}", undeclared[0]);
     let fix = undeclared[0].fix.as_deref().unwrap();
-    assert_eq!(fix.matches("console").count(), 1, "{fix}");
+    assert_eq!(fix.matches("Console").count(), 1, "{fix}");
 }
 
 /// Two modules that each declare an effect of one name have two effects. A
@@ -386,17 +386,17 @@ fn a_listed_effect_satisfies_a_needed_one_only_when_they_are_the_same_effect() {
     assert!(err.contains("`shout` needs the `log` effect, which `go` does not declare"), "{err}");
 }
 
-/// Importing `console` brings the effect and not `print`, and importing
+/// Importing `Console` brings the effect and not `print`, and importing
 /// `print` brings the function and not the effect.
 fn importing_an_effect_brings_its_name_alone() {
-    let body = "fn main() <console> { print(\"hi\") }\n";
-    let said = missing(&format!("use std.console (console)\n\n{body}"));
+    let body = "fn main() <Console> { print(\"hi\") }\n";
+    let said = missing(&format!("use std.console (Console)\n\n{body}"));
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(mentions(&said[0], "print", "console"), "{:?}", said[0]);
     let said = missing(&format!("use std.console (print)\n\n{body}"));
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(mentions(&said[0], "console", "console"), "{:?}", said[0]);
-    let said = missing(&format!("use std.console (console, print)\n\n{body}"));
+    assert!(mentions(&said[0], "Console", "console"), "{:?}", said[0]);
+    let said = missing(&format!("use std.console (Console, print)\n\n{body}"));
     assert!(said.is_empty(), "{said:?}");
 }
 
@@ -404,7 +404,7 @@ fn importing_an_effect_brings_its_name_alone() {
 /// is written is its own, so no import is asked for it.
 fn a_name_the_file_binds_defines_or_only_writes_as_a_field_is_not_refused() {
     for (name, _) in names() {
-        if name == "console" {
+        if name == "Console" {
             continue;
         }
         let programs = [

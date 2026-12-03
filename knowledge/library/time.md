@@ -12,10 +12,10 @@ built:
 
 # Time
 
-The module `std.time` declares the `time` [effect](../language/effect-declarations.md). It is how a program reads the clock and waits for a time. A time is an `Instant` and a span of time is a `Duration`, as [Instants and durations](instant.md) says, so a point is never waited for and a span is never read from the clock.
+The module `std.time` declares the `Time` [effect](../language/effect-declarations.md). It is how a program reads the clock and waits for a time. A time is an `Instant` and a span of time is a `Duration`, as [Instants and durations](instant.md) says, so a point is never waited for and a span is never read from the clock.
 
 ```
-effect time {
+effect Time {
   fn now() -> Instant
   fn sleep(span: Duration)
 }
@@ -28,9 +28,9 @@ effect time {
 
 ```
 use std.instant (Instant, ms)
-use std.time (now, sleep, time)
+use std.time (Time, now, sleep)
 
-fn pause_and_read() -> Instant <time> {
+fn pause_and_read() -> Instant <Time> {
   sleep(ms(250))
   now()
 }
@@ -39,6 +39,6 @@ fn pause_and_read() -> Instant <time> {
 `sleep(now())` is refused, as an `Instant` is where a `Duration` is needed, and so is `sleep(250)`, as a number is. `now() + now()` is refused, as an `Instant` has no `+`.
 
 - `sleep` suspends the task that calls it, as a wait for a file or the network does, so it does not hold up the other tasks. A task that is cancelled while it sleeps ends at once, as [Cancellation](../language/cancellation.md) says of any task that is waiting, and the rest of the `sleep` does not run.
-- A function that calls `sleep` lists `time`, as one that calls `now` does, and a function that lists no effect never waits for a time.
+- A function that calls `sleep` lists `Time`, as one that calls `now` does, and a function that lists no effect never waits for a time.
 - A handler answers both operations, so a test gives the clock the readings it wants and a `sleep` that returns at once, with no wait.
 - The first of a child that sleeps and a child that works is how a program gives up on work that takes too long, as [Cancellation](../language/cancellation.md#a-deadline) shows.

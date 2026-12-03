@@ -1,8 +1,8 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 fn pick(first: str; second: str = "default") -> str { second }
 
-fn main() <console> {
+fn main() <Console> {
   print(pick("a"))
   print(pick("a", second: "b"))
   print(pick("a", second: "c"))

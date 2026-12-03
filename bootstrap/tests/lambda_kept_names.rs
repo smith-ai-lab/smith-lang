@@ -104,7 +104,7 @@ fn program_of(g: &mut Gen, holds: &[Hold]) -> Program {
 }
 
 impl Program {
-    const HEAD: &'static str = "use std.console (console, print)\nuse std.int (wrapping_add)\n\n\
+    const HEAD: &'static str = "use std.console (Console, print)\nuse std.int (wrapping_add)\n\n\
                                 struct Held {\n  run: fn(Int) -> Int\n}\n\n\
                                 struct Step[F] {\n  run: F\n}\n\n\
                                 struct Shop {\n  held: Held\n}\n\n\
@@ -152,7 +152,7 @@ impl Program {
     }
 
     fn main(body: &str) -> String {
-        format!("fn main() <console, alloc> {{\n{body}  print(\"{{r}}\")\n}}\n")
+        format!("fn main() <Console, Alloc> {{\n{body}  print(\"{{r}}\")\n}}\n")
     }
 
     /// The program that holds the lambda in the way `hold` says.
@@ -261,12 +261,12 @@ fn a_lambda_that_reads_names_and_is_stored_builds_to_the_bytes_of_its_body_writt
 /// The values that a lambda holds are those of the call of its function that
 /// gave it, so a function that makes one gives each call its own.
 fn a_lambda_that_reads_names_is_one_type_that_holds_the_values_each_call_of_its_function_gives_it() {
-    let source = "use std.console (console, print)\n\n\
+    let source = "use std.console (Console, print)\n\n\
                   struct Pricing {\n  discount: fn(f32) -> f32\n}\n\n\
                   fn scaler(k: f32) -> fn(f32) -> f32 {\n  fn(x: f32) -> f32 { x * k }\n}\n\n\
                   fn sale(rate: f32) -> Pricing {\n  Pricing(discount: fn(v: f32) -> f32 { v - rate })\n}\n\n\
                   fn priced(p: Pricing, x: f32) -> f32 { p.discount(x) }\n\n\
-                  fn main() <console, alloc> {\n  a = sale(1.0)\n  b = sale(3.0)\n  \
+                  fn main() <Console, Alloc> {\n  a = sale(1.0)\n  b = sale(3.0)\n  \
                   print(\"{scaler(3.0)(2.0)} {priced(a, 5.0)} {priced(b, 5.0)} {b.discount(5.0)}\")\n}\n";
     let ran = scalar::run(&lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}")));
     assert_eq!(ran.stdout, b"6.0 4.0 2.0 2.0\n");
@@ -275,9 +275,9 @@ fn a_lambda_that_reads_names_is_one_type_that_holds_the_values_each_call_of_its_
 /// A lambda that reads a value whose type is a type parameter of its function is
 /// kept at each type the function is called at.
 fn a_lambda_that_reads_names_of_a_function_with_type_parameters_is_kept_for_each_type() {
-    let source = "use std.console (console, print)\n\n\
+    let source = "use std.console (Console, print)\n\n\
                   fn first[T: Copy](a: T) -> fn(T) -> T {\n  fn(b: T) -> T { a }\n}\n\n\
-                  fn main() <console, alloc> {\n  print(\"{first(1)(2)} {first(1.5)(2.5)}\")\n}\n";
+                  fn main() <Console, Alloc> {\n  print(\"{first(1)(2)} {first(1.5)(2.5)}\")\n}\n";
     let ran = scalar::run(&lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}")));
     assert_eq!(ran.stdout, b"1 1.5\n");
 }
@@ -286,8 +286,8 @@ fn a_lambda_that_reads_names_of_a_function_with_type_parameters_is_kept_for_each
 /// as `how` says, with the call of the lambda it gives or the struct it gives.
 fn refused_source(item: &str, how: &str) -> String {
     format!(
-        "use std.console (console, print)\n\nstruct Pricing {{\n  discount: fn(f32) -> f32\n}}\n\n{item}\n\
-         fn main() <console, alloc> {{\n  print(\"{{{how}}}\")\n}}\n"
+        "use std.console (Console, print)\n\nstruct Pricing {{\n  discount: fn(f32) -> f32\n}}\n\n{item}\n\
+         fn main() <Console, Alloc> {{\n  print(\"{{{how}}}\")\n}}\n"
     )
 }
 
@@ -351,7 +351,7 @@ fn a_lambda_that_reads_names_and_needs_an_effect_is_refused_where_it_is_kept() {
         let source = refused_source(&item, call);
         let found = check(source.as_bytes()).expect_err("refused");
         assert!(
-            found.iter().any(|e| e.message.contains("`console` effect") && e.message.contains("states none")),
+            found.iter().any(|e| e.message.contains("`Console` effect") && e.message.contains("states none")),
             "{found:?} for\n{source}"
         );
     }
@@ -391,14 +391,14 @@ fn which_lambda_that_reads_names_a_value_is_is_known_when_the_program_is_built()
 /// body gives it, though what a function gives is known before its body is
 /// checked, and a function that gives what another gives is refused.
 fn a_lambda_that_is_returned_reads_any_name_of_its_function() {
-    let source = "use std.console (console, print)\n\n\
+    let source = "use std.console (Console, print)\n\n\
                   fn scaler(k: f32) -> fn(f32) -> f32 {\n  k2 = k * 2.0\n  fn(x: f32) -> f32 { x * k2 }\n}\n\n\
-                  fn main() <console, alloc> {\n  print(\"{scaler(3.0)(2.0)}\")\n}\n";
+                  fn main() <Console, Alloc> {\n  print(\"{scaler(3.0)(2.0)}\")\n}\n";
     let ran = scalar::run(&lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}")));
     assert_eq!(ran.stdout, b"12.0\n");
     let chained = source.replace(
-        "fn main() <console, alloc> {\n",
-        "fn twice() -> fn(f32) -> f32 { scaler(2.0) }\n\nfn main() <console, alloc> {\n  r = twice()(1.0)\n",
+        "fn main() <Console, Alloc> {\n",
+        "fn twice() -> fn(f32) -> f32 { scaler(2.0) }\n\nfn main() <Console, Alloc> {\n  r = twice()(1.0)\n",
     );
     let found = check(chained.as_bytes()).expect_err("refused");
     assert!(found.iter().any(|e| e.message.contains("must be known when the program is built")), "{found:?}");
@@ -408,21 +408,21 @@ fn a_lambda_that_is_returned_reads_any_name_of_its_function() {
 /// function owns, so a later use of the name is a use after it was given away,
 /// and a value that is lent is refused.
 fn a_lambda_that_reads_a_value_without_copy_that_its_function_owns_takes_it() {
-    let head = "use std.console (console, print)\n\nstruct P {\n  d: fn(f32) -> f32\n}\n\n";
-    let main = "fn main() <console, alloc> {\n  ys: List[f32] = [1.0, 2.0, 3.0]\n  \
+    let head = "use std.console (Console, print)\n\nstruct P {\n  d: fn(f32) -> f32\n}\n\n";
+    let main = "fn main() <Console, Alloc> {\n  ys: List[f32] = [1.0, 2.0, 3.0]\n  \
                 print(\"{made(1.0).d(2.0)} {ret(ys)(2.0)}\")\n}\n";
-    let owned = "fn made(k: f32) -> P <alloc> {\n  xs: List[f32] = [k, 2.0]\n  \
+    let owned = "fn made(k: f32) -> P <Alloc> {\n  xs: List[f32] = [k, 2.0]\n  \
                  P(d: fn(x: f32) -> f32 { x + float(xs.size) })\n}\n\n\
                  fn ret(xs: take List[f32]) -> fn(f32) -> f32 {\n  fn(x: f32) -> f32 { x + float(xs.size) }\n}\n\n";
     let ran = scalar::run(&lower(format!("{head}{owned}{main}").as_bytes()).unwrap_or_else(|e| panic!("{e:?}")));
     assert_eq!(ran.stdout, b"4.0 5.0\n");
     // Used after the lambda took it, stored and returned.
     let after = [
-        "fn made(k: f32) -> P <alloc> {\n  xs: List[f32] = [k, 2.0]\n  \
+        "fn made(k: f32) -> P <Alloc> {\n  xs: List[f32] = [k, 2.0]\n  \
          p = P(d: fn(x: f32) -> f32 { x + float(xs.size) })\n  n = xs.size\n  if n > 0 { p } else { p }\n}\n\n\
          fn ret(xs: take List[f32]) -> fn(f32) -> f32 {\n  fn(x: f32) -> f32 { x + float(xs.size) }\n}\n\n",
         // The name the lambda is bound to is stored, which gives away what it holds.
-        "fn made(k: f32) -> P <alloc> {\n  xs: List[f32] = [k, 2.0]\n  f = fn(x: f32) -> f32 { x + float(xs.size) }\n  \
+        "fn made(k: f32) -> P <Alloc> {\n  xs: List[f32] = [k, 2.0]\n  f = fn(x: f32) -> f32 { x + float(xs.size) }\n  \
          p = P(d: f)\n  n = xs.size\n  if n > 0 { p } else { p }\n}\n\n\
          fn ret(xs: take List[f32]) -> fn(f32) -> f32 {\n  fn(x: f32) -> f32 { x + float(xs.size) }\n}\n\n",
     ];

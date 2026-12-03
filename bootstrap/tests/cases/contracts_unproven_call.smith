@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 fn next(i: Byte) -> r: Byte
   requires i < 255
@@ -11,6 +11,6 @@ fn after(x: Byte) -> Byte {
   next(x)
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{after(3)}")
 }

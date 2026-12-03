@@ -1,4 +1,4 @@
-effects_listed_twice.smith:3:21: the `console` effect is already listed
-  3 | fn main() <console, console> {
+effects_listed_twice.smith:3:21: the `Console` effect is already listed
+  3 | fn main() <Console, Console> {
     |                     ^
-  fix: write `<console>`
+  fix: write `<Console>`

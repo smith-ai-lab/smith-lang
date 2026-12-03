@@ -38,7 +38,7 @@ fn output_of(source: &str) -> String {
 /// that only its place names, a generic function whose type a whole number
 /// written out does not settle, and one whose function type gives such a
 /// number.
-const HEAD: &str = "use std.console (console, print)
+const HEAD: &str = "use std.console (Console, print)
 
 struct Count {
   n: u8
@@ -156,7 +156,7 @@ fn program(steps: &[Step], written: bool) -> String {
         body += &format!("  print(\"{{v{i}}}\")\n");
     }
     body += "  print(\"{c.n}\")\n";
-    format!("{HEAD}fn main() <console, alloc> {{\n{body}}}\n")
+    format!("{HEAD}fn main() <Console, Alloc> {{\n{body}}}\n")
 }
 
 /// The value a `mut` of the type starts with before a call is assigned to it.
@@ -201,7 +201,7 @@ fn a_call_that_passes_mut_takes_the_type_of_its_result_from_its_place_and_builds
 fn a_mistake_in_an_argument_passed_mut_is_the_one_error_of_its_line_whatever_its_place_asks() {
     for call in ["draw(mut d)", "first(mut d, 7)", "over(mut d, fn(n) { 7 })"] {
         let ty = "u8";
-        let source = format!("{HEAD}fn main() <console, alloc> {{\n  mut c = Count(n: 0)\n  v: {ty} = {call}\n}}\n");
+        let source = format!("{HEAD}fn main() <Console, Alloc> {{\n  mut c = Count(n: 0)\n  v: {ty} = {call}\n}}\n");
         let found = errors(&source);
         assert_eq!(found.len(), 1, "{found:?} for {source}");
         assert!(found[0].message.contains("`d`"), "{found:?} for {source}");

@@ -1,5 +1,5 @@
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main(args: List[str]) <console, alloc> {
+fn main(args: List[str]) <Console, Alloc> {
   print("started with {args.size} arguments")
 }

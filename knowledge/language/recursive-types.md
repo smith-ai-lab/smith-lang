@@ -27,7 +27,7 @@ struct Pair {
   right: Expr
 }
 
-fn eval(e: Expr) -> f64 <alloc> {
+fn eval(e: Expr) -> f64 <Alloc> {
   match e {
     .num(v) { v }
     .neg(x) { -eval(x) }
@@ -36,7 +36,7 @@ fn eval(e: Expr) -> f64 <alloc> {
 }
 ```
 
-`Expr` holds an `Expr` in `neg`, and holds one through `Pair` in `add`. `eval` recurses over it, so it carries `alloc` as [Recursion](recursion.md) says.
+`Expr` holds an `Expr` in `neg`, and holds one through `Pair` in `add`. `eval` recurses over it, so it carries `Alloc` as [Recursion](recursion.md) says.
 
 ## Where a type may hold itself
 
@@ -56,14 +56,14 @@ fn twice(x: Expr) -> Expr { .add(Pair(left: x, right: x)) }
 
 Nodes are bumped into the [arena](arenas.md) and dropped with it, so there is no per-node allocation, reference count, or collector. No address is observable, so the compiler picks the layout, such as 32-bit offsets within the arena.
 
-A value of a struct or an enum that holds itself with no `List` between is kept as one address, of a node that holds its scalars. The node is asked of `alloc` as a list of one element is, so it is in the arena a list built there would be in. Building the value stores the node, and reading a part of it loads the node. Such a type needs a way out: `struct Loop { next: Loop }` is refused at its name, as no value of it can be made.
+A value of a struct or an enum that holds itself with no `List` between is kept as one address, of a node that holds its scalars. The node is asked of `Alloc` as a list of one element is, so it is in the arena a list built there would be in. Building the value stores the node, and reading a part of it loads the node. Such a type needs a way out: `struct Loop { next: Loop }` is refused at its name, as no value of it can be made.
 
 ## Changing a tree
 
 Changing a tree builds new nodes and leaves the old ones until the arena is dropped.
 
 ```
-fn negate_all(e: Expr) -> Expr <alloc> {
+fn negate_all(e: Expr) -> Expr <Alloc> {
   match e {
     .num(v) { .num(-v) }
     .neg(x) { x }
@@ -75,7 +75,7 @@ fn negate_all(e: Expr) -> Expr <alloc> {
 A pass that rewrites a tree many times runs in its own arena and builds its result in the parent's.
 
 ```
-fn rewritten(e: Expr) -> Expr <alloc> {
+fn rewritten(e: Expr) -> Expr <Alloc> {
   with arena()
   negate_all(negate_all(e))
 }

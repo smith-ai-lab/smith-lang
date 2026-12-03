@@ -1,6 +1,6 @@
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   word = "first"
   word = "second"
   print(word)

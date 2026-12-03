@@ -91,13 +91,13 @@ fn main() {
 
     // Check a function that declares effects reports them on the hole.
     let with_effects = "\
-use std.console (console)
+use std.console (Console)
 
-fn work() -> Byte <console, alloc> {
+fn work() -> Byte <Console, Alloc> {
   hole(step)
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   _ = work()
 }
 ";
@@ -106,7 +106,7 @@ fn main() <console, alloc> {
     assert!(eff_reports[0].message.contains("step"), "{eff_reports:?}");
     assert!(eff_reports[0].message.contains("Byte"), "{eff_reports:?}");
     assert!(
-        eff_reports[0].message.contains("<console, alloc>"),
+        eff_reports[0].message.contains("<Console, Alloc>"),
         "{eff_reports:?}"
     );
 
@@ -175,7 +175,7 @@ fn pick({arg_name}: List[Byte]) -> Byte {{
   first({arg_name}, hole({param_hole}))
 }}
 
-fn main() <alloc> {{
+fn main() <Alloc> {{
   xs: List[Byte] = [1]
   _ = pick(xs)
 }}
@@ -361,7 +361,7 @@ fn smith_hole_lists_every_hole_in_source_order() {
 }
 
 fn a_function_with_a_hole_is_not_warned_for_unneeded_effects() {
-    const EFFECTS: [&str; 2] = ["console", "alloc"];
+    const EFFECTS: [&str; 2] = ["Console", "Alloc"];
     generate::check(
         71,
         16,
@@ -385,12 +385,12 @@ fn a_function_with_a_hole_is_not_warned_for_unneeded_effects() {
                 format!("<{}>", listed.join(", "))
             };
             let group_def = if *use_group {
-                "effects both = <console, alloc>\n\n"
+                "effects both = <Console, Alloc>\n\n"
             } else {
                 ""
             };
             let console_use = if *c || *use_group {
-                "use std.console (console)\n\n"
+                "use std.console (Console)\n\n"
             } else {
                 ""
             };
@@ -463,7 +463,7 @@ fn unsettled_holes_in_trait_dispatch_do_not_panic() {
                 ),
                 (
                     a.as_str(),
-                    format!("fn main() <alloc> {{\n  x = hole({a})\n  _ = \"{{x}}\"\n}}\n"),
+                    format!("fn main() <Alloc> {{\n  x = hole({a})\n  _ = \"{{x}}\"\n}}\n"),
                 ),
                 (
                     a.as_str(),

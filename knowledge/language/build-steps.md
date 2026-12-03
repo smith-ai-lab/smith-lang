@@ -19,7 +19,7 @@ package: Package = Package(
   ],
 )
 
-fn route_table(dir: Dir) -> Source <fs, alloc> {
+fn route_table(dir: Dir) -> Source <Fs, Alloc> {
   render_router(files(dir))
 }
 ```
@@ -32,10 +32,10 @@ The build runs the step before compiling, on every build, so generated source ca
 
 ## What a step may do
 
-A step may read the project's files and nothing else, with no network and no clock. Its effects say so, so `route_table` lists `fs` and `alloc`. A step that lists `net` or `time` is refused.
+A step may read the project's files and nothing else, with no network and no clock. Its effects say so, so `route_table` lists `Fs` and `alloc`. A step that lists `Net` or `time` is refused.
 
 ```
-fn stamped_routes(dir: Dir) -> Source <fs, time, alloc> {
+fn stamped_routes(dir: Dir) -> Source <Fs, Time, Alloc> {
   render_router(files(dir))
 }
 ```
@@ -61,6 +61,6 @@ There are no macros that rewrite code in place.
 | Written | Means |
 | --- | --- |
 | `Generate(run: f, inputs: dir, output: file)` | Before every build, runs `f` on `dir` and writes its source to `file` |
-| `fn f(dir: Dir) -> Source <fs, alloc>` | A step: it reads the project's files and has no network and no clock |
+| `fn f(dir: Dir) -> Source <Fs, Alloc>` | A step: it reads the project's files and has no network and no clock |
 
 Next: [Project tasks](project-tasks.md)

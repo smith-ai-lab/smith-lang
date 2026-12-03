@@ -54,13 +54,13 @@ A trait function is called like any other function. The call finds the `impl` fr
 A call of a trait function for types that have no `impl` is refused.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 trait Named[T] {
   fn name_of(x: T) -> str
 }
 
-fn main() <console> {
+fn main() <Console> {
   print(name_of(Cat(name: "Tom")))
 }
 ```
@@ -72,7 +72,7 @@ The error is "there is no implementation of `Named` for `Cat`".
 When the types of a call fit two `impl`s, the one that is for fewer types is used: the types of the other stand for the types of this one, and not the other way round.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 trait Named[T] {
   fn name_of(x: T) -> str
@@ -90,7 +90,7 @@ impl Named[Cat] {
   fn name_of(x: Cat) -> str { x.name }
 }
 
-fn main() <console> {
+fn main() <Console> {
   print(name_of(Cat(name: "Tom")))
   print(name_of("Tom"))
 }
@@ -137,7 +137,7 @@ A trait has at most one `impl` for a choice of types. A second `impl Named[Cat]`
 Each trait is its own set of functions, so two traits may have a function of the same name. A call that could mean either is refused, and it is written with the name of the trait, as `Named.label(c)`.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 trait Named[T] {
   fn label(x: T) -> str
@@ -155,7 +155,7 @@ impl Titled[Cat] {
   fn label(x: Cat) -> str { "Mr" }
 }
 
-fn main() <console> {
+fn main() <Console> {
   c = Cat(name: "Tom")
   print(Named.label(c))
   print(Titled.label(c))
@@ -230,7 +230,7 @@ fn scale(
 `Args` is a struct like any other, so it is given what a struct is given: it is read from a format by [`Deserialize`](../library/deserialize.md), with a field that has a default left out, and it describes itself, each field with its comment, by [`Describe`](../library/describe.md). A library that reads its fields from a request is given [`FromRequest`](../library/http.md#where-a-parameter-comes-from) for it only when each field has `FromText` or `Option` of one, except at most one that has `Deserialize`, which the compiler decides, so a function that the request cannot be read for is refused where its name is given, with the parameter named. That is how a library calls a function it was given with arguments it read, and tells whoever asks what the function takes, with no part of the function written twice. A function with a `take` parameter has `Args` with that field, which `call` spends. A function with type parameters, one that takes a function, and one with a pattern for a parameter, as `fn f((a, b): (i32, i32))`, which has no name for a field, are not given `Function`, and naming one where `F: Function` is expected is refused. A function that takes a function with a name bounds it by `Function`.
 
 ```
-fn told[F: Function](f: F) -> str <alloc> { "{Function.name(f)}: {Function.about(f)}" }
+fn told[F: Function](f: F) -> str <Alloc> { "{Function.name(f)}: {Function.about(f)}" }
 ```
 
 `told(scale)` is `"scale: Makes a length longer or shorter."`. A lambda has no name and no comment, and no `Function`, so `told(fn(x) { x })` is refused. The compiler does not build `Function`, so no words are quoted.
@@ -260,7 +260,7 @@ impl Named[Cat] {
 A trait's function takes type parameters of its own, with [bounds](bounds.md), as any function does. They are the function's and not the trait's, so one function serves every type that meets the bound.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 use std.int (wrapping_add)
 
 trait Sink[W] {
@@ -283,7 +283,7 @@ impl Emit[u64] {
   fn emit[W: Sink](value: u64, to: take W) -> W { put(take to, value) }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   n: u64 = 7
   t = emit(n, Total(sum: 1))
   print("{t.sum}")

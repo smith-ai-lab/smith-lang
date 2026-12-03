@@ -204,11 +204,11 @@ fn gives_result(f: &Function, failed: &str) -> bool {
         && t.args[1].args.is_empty()
 }
 
-/// The effects of a test and `alloc`, which its failure is written with, as
+/// The effects of a test and `Alloc`, which its failure is written with, as
 /// a signature lists them.
 fn with_alloc(effects: &[String]) -> Vec<String> {
-    let mut all = vec!["alloc".to_string()];
-    all.extend(effects.iter().filter(|e| *e != "alloc").cloned());
+    let mut all = vec!["Alloc".to_string()];
+    all.extend(effects.iter().filter(|e| *e != "Alloc").cloned());
     all
 }
 
@@ -256,7 +256,7 @@ pub struct File<'a> {
 
 /// The names the program itself uses, by the module.
 const OWN: &[(&str, &[&str])] = &[
-    ("std.console", &["console", "print"]),
+    ("std.console", &["Console", "print"]),
     ("std.task", &["Failure", "outcome", "spawn", "tasks"]),
 ];
 
@@ -306,7 +306,7 @@ pub fn program(files: &[File], width: usize, seed: u64) -> String {
             add(module, (*name).to_string());
         }
     }
-    let mut effects = vec!["alloc".to_string(), "console".to_string()];
+    let mut effects = vec!["Alloc".to_string(), "Console".to_string()];
     // What runs each property, by its number.
     let mut properties = String::new();
     for file in files {
@@ -405,17 +405,17 @@ pub fn program(files: &[File], width: usize, seed: u64) -> String {
 
 /// What the program prints of each test.
 const SAID: &str = "
-fn smith_test_began(smith_test_at: u64) -> u64 <console, alloc> {
+fn smith_test_began(smith_test_at: u64) -> u64 <Console, Alloc> {
   print(\"@smith-test began {smith_test_at}\")
   smith_test_at
 }
 
-fn smith_test_done(smith_test_at: u64, smith_test_result: Result[(), str]) -> Result[(), str] <console, alloc> {
+fn smith_test_done(smith_test_at: u64, smith_test_result: Result[(), str]) -> Result[(), str] <Console, Alloc> {
   print(\"@smith-test done {smith_test_at}\")
   smith_test_result
 }
 
-fn smith_test_report(smith_test_at: u64, smith_test_outcome: Result[Result[(), str], Failure]) <console, alloc> {
+fn smith_test_report(smith_test_at: u64, smith_test_outcome: Result[Result[(), str], Failure]) <Console, Alloc> {
   match smith_test_outcome {
     .ok(smith_test_result) {
       match smith_test_result {

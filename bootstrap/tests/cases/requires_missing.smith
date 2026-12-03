@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 trait Pair[A, B] {
   fn join(a: A, b: B) -> str
@@ -16,6 +16,6 @@ fn show_both[A, B](a: A, b: B) -> str
   join(a, b)
 }
 
-fn main() <console> {
+fn main() <Console> {
   print(show_both("a", one()))
 }

@@ -10,12 +10,12 @@ built:
 
 # HTTP/1.1 messages
 
-The module `std.http1` turns bytes into the messages of HTTP/1.1 and back, as RFC 9112 writes them. It carries no effect but `alloc`: it is given bytes and gives values, and knows nothing of sockets. What reads the bytes from a connection is a handler of [`http`](http.md) or of [`fetch`](fetch.md).
+The module `std.http1` turns bytes into the messages of HTTP/1.1 and back, as RFC 9112 writes them. It carries no effect but `Alloc`: it is given bytes and gives values, and knows nothing of sockets. What reads the bytes from a connection is a handler of [`http`](http.md) or of [`fetch`](fetch.md).
 
 ```
 use std.http1 (Read, request_head)
 
-fn first_line(bytes: Slice[Byte]) -> str <alloc> {
+fn first_line(bytes: Slice[Byte]) -> str <Alloc> {
   match request_head(bytes) {
     .complete((head, used)) { "{head.method} {head.target}" }
     .incomplete { "more bytes are needed" }
@@ -59,8 +59,8 @@ enum Body {
   chunked
 }
 
-fn request_head(bytes: Slice[Byte]; limit: Nat = 16384) -> Read[RequestHead] <alloc>
-fn response_head(bytes: Slice[Byte]; limit: Nat = 16384) -> Read[ResponseHead] <alloc>
+fn request_head(bytes: Slice[Byte]; limit: Nat = 16384) -> Read[RequestHead] <Alloc>
+fn response_head(bytes: Slice[Byte]; limit: Nat = 16384) -> Read[ResponseHead] <Alloc>
 fn body_of(headers: List[(str, str)]) -> Result[Body, str]
 fn chunk(bytes: Slice[Byte]; limit: Nat = 16384) -> Read[Slice[Byte]]
 ```
@@ -89,9 +89,9 @@ The readers take the strict side of each, so that two servers cannot read one me
 ## Writing
 
 ```
-fn write_request_head(to: mut Text, head: RequestHead) <alloc>
-fn write_response_head(to: mut Text, head: ResponseHead) <alloc>
-fn write_chunk(to: mut List[Byte], bytes: Slice[Byte]) <alloc>
+fn write_request_head(to: mut Text, head: RequestHead) <Alloc>
+fn write_response_head(to: mut Text, head: ResponseHead) <Alloc>
+fn write_chunk(to: mut List[Byte], bytes: Slice[Byte]) <Alloc>
 ```
 
 Each adds what it writes to what it is passed `mut`. A head is text, so it is added to a [`Text`](text.md#building-a-text). A name or a value that holds a line break is not written: the two head functions are refused such a value by a `requires`, so a header that came from outside cannot add a line of its own.

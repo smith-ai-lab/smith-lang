@@ -1,7 +1,7 @@
 use std.http1 (ResponseHead, body_of, chunk, response_head)
 use std.list (append, copy, freeze, push)
 use std.message (HeaderName, HeaderValue, Method, Payload, content, content_type, size)
-use std.net (Connection, NetError, connect, net, read, write)
+use std.net (Connection, Net, NetError, connect, read, write)
 use std.deserialize (ReadError)
 use std.fromtext (from_text)
 use std.int (narrow, saturating_add, saturating_sub)
@@ -75,7 +75,7 @@ pub enum FetchError {
 
 // What a person reads: the address, and then what went wrong.
 impl Fmt[FetchError] {
-  fn fmt(value: FetchError) -> str <alloc> {
+  fn fmt(value: FetchError) -> str <Alloc> {
     match value {
       .address(url) { "{url}: not an address" }
       .unreachable(url) { "{url}: server not reached" }
@@ -86,7 +86,7 @@ impl Fmt[FetchError] {
   }
 }
 
-pub effect fetch {
+pub effect Fetch {
   pub fn send(request: Request) -> Result[Reply, FetchError]
 }
 
@@ -140,7 +140,7 @@ fn port_of(s: str) -> Option[1..65536] {
 
 // The place an address names, for an address that begins `http://`, or why it
 // is not one: `https` is not built yet, and any other address is no address.
-fn place_of(url: str) -> Result[Place, FetchError] <alloc> {
+fn place_of(url: str) -> Result[Place, FetchError] <Alloc> {
   if begins(url, "https://") {
     return Result.err(FetchError.failed((url, "https is not built yet")))
   }
@@ -201,13 +201,13 @@ fn method_name(m: Method) -> str {
 }
 
 // The line break that ends a line of a head.
-fn ended(line: mut List[Byte]) <alloc> {
+fn ended(line: mut List[Byte]) <Alloc> {
   push(mut line, 13)
   push(mut line, 10)
 }
 
 // Whether a header of this name is among those the program gave.
-fn names(headers: List[(HeaderName, HeaderValue)], name: str) -> bool <alloc> {
+fn names(headers: List[(HeaderName, HeaderValue)], name: str) -> bool <Alloc> {
   mut found = false
   loop i in 0..headers.size {
     (n, v) = headers[i]
@@ -220,7 +220,7 @@ fn names(headers: List[(HeaderName, HeaderValue)], name: str) -> bool <alloc> {
 // gave one, `connection: close`, the headers the program gave, and for a request
 // with a body the type and the length of it, which are its payload's and no header
 // can be. `type_of` is empty for a request with no body.
-fn request_bytes(method: Method, place: Place, headers: List[(HeaderName, HeaderValue)], type_of: str, body: List[Byte]) -> List[Byte] <alloc> {
+fn request_bytes(method: Method, place: Place, headers: List[(HeaderName, HeaderValue)], type_of: str, body: List[Byte]) -> List[Byte] <Alloc> {
   mut made: List[Byte] = []
   append(mut made, "{method_name(method)} {place.target} HTTP/1.1".bytes)
   ended(mut made)
@@ -262,7 +262,7 @@ fn most_read(wanted: Nat) -> 1..65537 {
 }
 
 // The bytes held and what the connection sent next, asking for at most `wanted`.
-fn more(c: Connection, held: Slice[Byte], wanted: Nat) -> Result[Slice[Byte], Trouble] <net, alloc> {
+fn more(c: Connection, held: Slice[Byte], wanted: Nat) -> Result[Slice[Byte], Trouble] <Net, Alloc> {
   match read(c, most_read(wanted)) {
     .ok(.bytes(got)) {
       mut joined = copy(held)
@@ -281,7 +281,7 @@ fn after(bytes: Slice[Byte], used: Nat) -> Slice[Byte] {
 
 // The head of the response, and the bytes that follow it. A head is at most
 // 16384 bytes, and each round has one more byte of it.
-fn read_head(c: Connection) -> Result[(ResponseHead, Slice[Byte]), Trouble] <net, alloc> {
+fn read_head(c: Connection) -> Result[(ResponseHead, Slice[Byte]), Trouble] <Net, Alloc> {
   mut bytes: Slice[Byte] = []
   loop round in 0..16400 {
     if bytes.size > 0 {
@@ -301,7 +301,7 @@ fn read_head(c: Connection) -> Result[(ResponseHead, Slice[Byte]), Trouble] <net
 
 // The first `size` bytes of a body that the head says has that many, with those
 // that came with the head.
-fn read_sized(c: Connection, held: Slice[Byte], size: Nat, limit: Nat) -> Result[List[Byte], Trouble] <net, alloc> {
+fn read_sized(c: Connection, held: Slice[Byte], size: Nat, limit: Nat) -> Result[List[Byte], Trouble] <Net, Alloc> {
   if size > limit { return Result.err(Trouble.big) }
   mut bytes = held
   loop round in 0..limit + 2 {
@@ -315,7 +315,7 @@ fn read_sized(c: Connection, held: Slice[Byte], size: Nat, limit: Nat) -> Result
 }
 
 // A body that runs to the end of the connection, of at most `limit` bytes.
-fn read_to_end(c: Connection, held: Slice[Byte], limit: Nat) -> Result[List[Byte], Trouble] <net, alloc> {
+fn read_to_end(c: Connection, held: Slice[Byte], limit: Nat) -> Result[List[Byte], Trouble] <Net, Alloc> {
   mut bytes = held
   loop round in 0..limit + 2 {
     if bytes.size > limit { return Result.err(Trouble.big) }
@@ -337,7 +337,7 @@ fn read_to_end(c: Connection, held: Slice[Byte], limit: Nat) -> Result[List[Byte
 }
 
 // A body in chunks, whole, of at most `limit` bytes.
-fn read_chunks(c: Connection, held: Slice[Byte], limit: Nat) -> Result[List[Byte], Trouble] <net, alloc> {
+fn read_chunks(c: Connection, held: Slice[Byte], limit: Nat) -> Result[List[Byte], Trouble] <Net, Alloc> {
   mut bytes = held
   mut body: List[Byte] = []
   loop round in 0..limit + 65536 {
@@ -377,7 +377,7 @@ fn has_body(method: Method, status: 100..600) -> bool {
 }
 
 // The body of the response after its head, as its head says it is framed.
-fn read_body(c: Connection, head: ResponseHead, held: Slice[Byte], method: Method, limit: Nat) -> Result[List[Byte], Trouble] <net, alloc> {
+fn read_body(c: Connection, head: ResponseHead, held: Slice[Byte], method: Method, limit: Nat) -> Result[List[Byte], Trouble] <Net, Alloc> {
   if not has_body(method, head.status) { return Result.ok([]) }
   match body_of(head.headers) {
     .ok(framing) {
@@ -393,7 +393,7 @@ fn read_body(c: Connection, head: ResponseHead, held: Slice[Byte], method: Metho
 
 // What the request says to the server and what the server answers, on a
 // connection that is closed when it ends, on every path.
-fn converse(c: Connection, method: Method, wire: List[Byte], limit: Nat) -> Result[Reply, Trouble] <net, alloc> {
+fn converse(c: Connection, method: Method, wire: List[Byte], limit: Nat) -> Result[Reply, Trouble] <Net, Alloc> {
   match write(c, freeze(copy(wire))) {
     .ok(sent) { }
     .err(e) { return Result.err(Trouble.broke(e)) }
@@ -404,7 +404,7 @@ fn converse(c: Connection, method: Method, wire: List[Byte], limit: Nat) -> Resu
 }
 
 // What went wrong, as the error of the request to `url`.
-fn error_of(url: str, limit: Nat, trouble: Trouble) -> FetchError <alloc> {
+fn error_of(url: str, limit: Nat, trouble: Trouble) -> FetchError <Alloc> {
   match trouble {
     .ended { FetchError.failed((url, "the server closed the connection before it answered")) }
     .refused(why) { FetchError.failed((url, "not an answer: {why}")) }
@@ -425,14 +425,14 @@ fn error_of(url: str, limit: Nat, trouble: Trouble) -> FetchError <alloc> {
 
 // The conversation with the server of a place, on a connection of its own that
 // ends with it, on every path.
-fn conversation(place: Place, method: Method, wire: List[Byte], limit: Nat) -> Result[Result[Reply, Trouble], NetError] <net, alloc> {
+fn conversation(place: Place, method: Method, wire: List[Byte], limit: Nat) -> Result[Result[Reply, Trouble], NetError] <Net, Alloc> {
   with c = connect(place.host, place.port)
   Result.ok(converse(c, method, wire, limit))
 }
 
 // One request to the server at `url`, and its answer, which is the server's
 // whatever its status, or why there is none.
-fn exchange(method: Method, url: str, headers: List[(HeaderName, HeaderValue)], type_of: str, body: List[Byte], limit: Nat) -> Result[Reply, FetchError] <net, alloc> {
+fn exchange(method: Method, url: str, headers: List[(HeaderName, HeaderValue)], type_of: str, body: List[Byte], limit: Nat) -> Result[Reply, FetchError] <Net, Alloc> {
   place = try place_of(url)
   wire = request_bytes(method, place, headers, type_of, body)
   match conversation(place, method, wire, limit) {
@@ -458,7 +458,7 @@ struct Asked {
   body: List[Byte]
 }
 
-fn asked(request: Request) -> Asked <alloc> {
+fn asked(request: Request) -> Asked <Alloc> {
   match request {
     .get(u) { Asked(method: .get, url: u.url, most: u.most, headers: copied(u.headers), type_of: "", body: []) }
     .head(u) { Asked(method: .head, url: u.url, most: u.most, headers: copied(u.headers), type_of: "", body: []) }
@@ -469,12 +469,12 @@ fn asked(request: Request) -> Asked <alloc> {
   }
 }
 
-fn with_body(method: Method, u: Upload) -> Asked <alloc> {
+fn with_body(method: Method, u: Upload) -> Asked <Alloc> {
   Asked(method: method, url: u.url, most: u.most, headers: copied(u.headers), type_of: "{content_type(u.payload)}", body: content(u.payload))
 }
 
 // What a request is asked of the network as.
-fn answer(request: Request) -> Result[Reply, FetchError] <net, alloc> {
+fn answer(request: Request) -> Result[Reply, FetchError] <Net, Alloc> {
   a = asked(request)
   exchange(a.method, a.url, a.headers, a.type_of, a.body, a.most)
 }
@@ -483,8 +483,8 @@ fn answer(request: Request) -> Result[Reply, FetchError] <net, alloc> {
 // each request to a connection of its own, through `net`, and reading the answer,
 // of which it holds at most the bytes of body the request says. A call that waits
 // suspends its task, as every call of `net` does.
-pub fn client[T](body: fn() -> T <fetch>) -> T <net, alloc> {
-  fetch(
+pub fn client[T](body: fn() -> T <Fetch>) -> T <Net, Alloc> {
+  Fetch(
     send: fn(request) { answer(request) },
     body: body,
   )
@@ -494,7 +494,7 @@ pub fn client[T](body: fn() -> T <fetch>) -> T <net, alloc> {
 // host is given the host and the port, the most bytes of body, and the request as
 // it is written, each of the first three on a line of its own, and gives back what
 // the server wrote, as many bytes as it wrote, to the end or to the most it holds.
-fn through_host(place: Place, wire: List[Byte], most: Nat) -> Result[List[Byte], Trouble] <alloc> {
+fn through_host(place: Place, wire: List[Byte], most: Nat) -> Result[List[Byte], Trouble] <Alloc> {
   mut request: List[Byte] = []
   append(mut request, "{place.host}\n{place.port}\n{most}\n".bytes)
   append(mut request, wire)
@@ -519,7 +519,7 @@ fn through_host(place: Place, wire: List[Byte], most: Nat) -> Result[List[Byte],
 }
 
 // The body of a response that is all in memory, after its head.
-fn buffered_body(head: ResponseHead, held: Slice[Byte], method: Method, limit: Nat) -> Result[List[Byte], Trouble] <alloc> {
+fn buffered_body(head: ResponseHead, held: Slice[Byte], method: Method, limit: Nat) -> Result[List[Byte], Trouble] <Alloc> {
   if not has_body(method, head.status) { return Result.ok([]) }
   match body_of(head.headers) {
     .ok(framing) {
@@ -544,7 +544,7 @@ fn buffered_body(head: ResponseHead, held: Slice[Byte], method: Method, limit: N
 }
 
 // A body in chunks that is all in memory, whole.
-fn buffered_chunks(held: Slice[Byte], limit: Nat) -> Result[List[Byte], Trouble] <alloc> {
+fn buffered_chunks(held: Slice[Byte], limit: Nat) -> Result[List[Byte], Trouble] <Alloc> {
   mut bytes = held
   mut body: List[Byte] = []
   loop round in 0..saturating_add(held.size, 1) {
@@ -563,7 +563,7 @@ fn buffered_chunks(held: Slice[Byte], limit: Nat) -> Result[List[Byte], Trouble]
 }
 
 // The reply that the bytes a server wrote are, of which the body is at most `limit`.
-fn reply_of(all: Slice[Byte], method: Method, limit: Nat) -> Result[Reply, Trouble] <alloc> {
+fn reply_of(all: Slice[Byte], method: Method, limit: Nat) -> Result[Reply, Trouble] <Alloc> {
   match response_head(all) {
     .complete((head, used)) {
       body = try buffered_body(head, after(all, used), method, limit)
@@ -575,7 +575,7 @@ fn reply_of(all: Slice[Byte], method: Method, limit: Nat) -> Result[Reply, Troub
 }
 
 // One request through the host, and its answer.
-fn through(request: Request) -> Result[Reply, FetchError] <alloc> {
+fn through(request: Request) -> Result[Reply, FetchError] <Alloc> {
   a = asked(request)
   place = try place_of(a.url)
   wire = request_bytes(a.method, place, a.headers, a.type_of, a.body)
@@ -592,15 +592,15 @@ fn through(request: Request) -> Result[Reply, FetchError] <alloc> {
 
 // The handler of a WebAssembly module: it answers `fetch` for the block by giving
 // each request to the host the module imports, which makes it and gives the answer.
-pub fn host[T](body: fn() -> T <fetch>) -> T <alloc> {
-  fetch(
+pub fn host[T](body: fn() -> T <Fetch>) -> T <Alloc> {
+  Fetch(
     send: fn(request) { through(request) },
     body: body,
   )
 }
 
 // The headers again, as a list of the request's own.
-fn copied(headers: List[(HeaderName, HeaderValue)]) -> List[(HeaderName, HeaderValue)] <alloc> {
+fn copied(headers: List[(HeaderName, HeaderValue)]) -> List[(HeaderName, HeaderValue)] <Alloc> {
   mut made: List[(HeaderName, HeaderValue)] = []
   loop i in 0..headers.size {
     push(mut made, headers[i])
@@ -609,7 +609,7 @@ fn copied(headers: List[(HeaderName, HeaderValue)]) -> List[(HeaderName, HeaderV
 }
 
 // The response to a request, with a body of at most `limit` bytes.
-fn ask[limit: Nat](request: take Request, url: str) -> Result[Response[limit], FetchError] <fetch, alloc> {
+fn ask[limit: Nat](request: take Request, url: str) -> Result[Response[limit], FetchError] <Fetch, Alloc> {
   reply = try send(request)
   if reply.body.size <= limit {
     Result.ok(Response(status: reply.status, headers: reply.headers, body: Body(bytes: reply.body)))
@@ -618,29 +618,29 @@ fn ask[limit: Nat](request: take Request, url: str) -> Result[Response[limit], F
   }
 }
 
-pub fn get[limit: Nat = 1048576](url: str; headers: List[(HeaderName, HeaderValue)] = []) -> Result[Response[limit], FetchError] <fetch, alloc> {
+pub fn get[limit: Nat = 1048576](url: str; headers: List[(HeaderName, HeaderValue)] = []) -> Result[Response[limit], FetchError] <Fetch, Alloc> {
   ask[limit](Request.get(Url(url: url, most: limit, headers: copied(headers))), url)
 }
 
-pub fn delete[limit: Nat = 1048576](url: str; headers: List[(HeaderName, HeaderValue)] = []) -> Result[Response[limit], FetchError] <fetch, alloc> {
+pub fn delete[limit: Nat = 1048576](url: str; headers: List[(HeaderName, HeaderValue)] = []) -> Result[Response[limit], FetchError] <Fetch, Alloc> {
   ask[limit](Request.delete(Url(url: url, most: limit, headers: copied(headers))), url)
 }
 
-pub fn post[limit: Nat = 1048576](url: str, payload: take Payload; headers: List[(HeaderName, HeaderValue)] = []) -> Result[Response[limit], FetchError] <fetch, alloc> {
+pub fn post[limit: Nat = 1048576](url: str, payload: take Payload; headers: List[(HeaderName, HeaderValue)] = []) -> Result[Response[limit], FetchError] <Fetch, Alloc> {
   ask[limit](Request.post(Upload(url: url, most: limit, payload: payload, headers: copied(headers))), url)
 }
 
-pub fn put[limit: Nat = 1048576](url: str, payload: take Payload; headers: List[(HeaderName, HeaderValue)] = []) -> Result[Response[limit], FetchError] <fetch, alloc> {
+pub fn put[limit: Nat = 1048576](url: str, payload: take Payload; headers: List[(HeaderName, HeaderValue)] = []) -> Result[Response[limit], FetchError] <Fetch, Alloc> {
   ask[limit](Request.put(Upload(url: url, most: limit, payload: payload, headers: copied(headers))), url)
 }
 
-pub fn patch[limit: Nat = 1048576](url: str, payload: take Payload; headers: List[(HeaderName, HeaderValue)] = []) -> Result[Response[limit], FetchError] <fetch, alloc> {
+pub fn patch[limit: Nat = 1048576](url: str, payload: take Payload; headers: List[(HeaderName, HeaderValue)] = []) -> Result[Response[limit], FetchError] <Fetch, Alloc> {
   ask[limit](Request.patch(Upload(url: url, most: limit, payload: payload, headers: copied(headers))), url)
 }
 
 // The status and the headers of what the server answers to a request for the head
 // alone. There is no body to read, so there is no limit.
-pub fn head(url: str; headers: List[(HeaderName, HeaderValue)] = []) -> Result[HeadResponse, FetchError] <fetch, alloc> {
+pub fn head(url: str; headers: List[(HeaderName, HeaderValue)] = []) -> Result[HeadResponse, FetchError] <Fetch, Alloc> {
   reply = try send(Request.head(Url(url: url, most: 0, headers: copied(headers))))
   Result.ok(HeadResponse(status: reply.status, headers: reply.headers))
 }

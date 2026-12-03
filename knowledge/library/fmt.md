@@ -15,8 +15,8 @@ enum Letters {
   lower
 }
 
-fn hex(n: u64; width: Byte = 0, letters: Letters = .upper) -> str <alloc>
-fn binary(n: u64; width: Byte = 0) -> str <alloc>
+fn hex(n: u64; width: Byte = 0, letters: Letters = .upper) -> str <Alloc>
+fn binary(n: u64; width: Byte = 0) -> str <Alloc>
 ```
 
 Both allocate, as the text is new memory. `width` and `letters` are options, so they come after the `;` and a call names them, as [Functions](../language/functions.md#parameters-by-position-and-by-name) says.
@@ -28,7 +28,7 @@ Both allocate, as the text is new memory. `width` and `letters` are options, so 
 ```
 use std.fmt (hex)
 
-fn demo() -> (str, str, str) <alloc> {
+fn demo() -> (str, str, str) <Alloc> {
   (hex(255), hex(233, width: 4), hex(255, letters: .lower))
 }
 ```
@@ -42,7 +42,7 @@ fn demo() -> (str, str, str) <alloc> {
 ```
 use std.fmt (binary)
 
-fn demo() -> (str, str) <alloc> {
+fn demo() -> (str, str) <Alloc> {
   (binary(5), binary(5, width: 8))
 }
 ```
@@ -68,7 +68,7 @@ The largest `u64`, 18446744073709551615, is `"FFFFFFFFFFFFFFFF"` in `hex`, sixte
 ```
 use std.fmt (hex)
 
-fn byte(b: Byte) -> str <alloc> { hex(b, width: 2) }
+fn byte(b: Byte) -> str <Alloc> { hex(b, width: 2) }
 ```
 
 `byte(10)` is `"0A"`.
@@ -77,8 +77,8 @@ fn byte(b: Byte) -> str <alloc> { hex(b, width: 2) }
 
 | Written | Gives |
 | --- | --- |
-| `hex(n)` | The digits of `n` in base 16, in upper case, with `alloc` |
+| `hex(n)` | The digits of `n` in base 16, in upper case, with `Alloc` |
 | `hex(n, width: w)` | The same, with zeros before them until there are `w` digits |
 | `hex(n, letters: .lower)` | The same, in lower case |
-| `binary(n)` | The digits of `n` in base 2, with `alloc` |
+| `binary(n)` | The digits of `n` in base 2, with `Alloc` |
 | `binary(n, width: w)` | The same, with zeros before them until there are `w` digits |

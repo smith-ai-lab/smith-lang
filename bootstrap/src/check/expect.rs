@@ -297,7 +297,7 @@ impl Writer<'_> {
             end: p,
         }));
         let p = self.place(at);
-        let failure = self.call(None, "alloc", p, vec![named("body", made, p)]);
+        let failure = self.call(None, "Alloc", p, vec![named("body", made, p)]);
         let err = self.case("err", at, failure);
         let p = self.place(at);
         let unit = Expr::Tuple {

@@ -52,7 +52,7 @@ fn stdout(source: &str) -> String {
 fn grid_gives_the_rows_the_page_says() {
     let source = with_header(
         "fn grid() -> [2, 3]f32 { for i, j { float(i) * 3.0 + float(j) } }\n\n\
-         fn main() <console, alloc> {\n  g = grid()\n  \
+         fn main() <Console, Alloc> {\n  g = grid()\n  \
          print(\"{g[0, 0]} {g[0, 1]} {g[0, 2]}\")\n  \
          print(\"{g[1, 0]} {g[1, 1]} {g[1, 2]}\")\n  \
          print(\"{g[1, 2]}\")\n}\n"
@@ -185,7 +185,7 @@ fn built(g: &mut Gen) -> Built {
         .collect();
     let v_written: Vec<String> = v.iter().map(u64::to_string).collect();
     let mut main = format!(
-        "fn main() <console, alloc> {{\n  a: [{s}]u8 = for {n} {{ {w} + 1 }}\n  t: [{r}]u8 = for {rn} {{ a[{n}] }}\n  v: [{last}]u8 = [{vs}]\n",
+        "fn main() <Console, Alloc> {{\n  a: [{s}]u8 = for {n} {{ {w} + 1 }}\n  t: [{r}]u8 = for {rn} {{ a[{n}] }}\n  v: [{last}]u8 = [{vs}]\n",
         s = joined(&numbers),
         n = names.join(", "),
         w = weighted.join(" + "),
@@ -309,7 +309,7 @@ fn each_index_takes_its_size_from_its_own_axis_of_each_array_and_of_the_stated_t
             };
             let source = with_header(format!(
                 "\nfn f(a: [{p}, {q}]u8, b: [{r}, {s}]u8){signature} {{ {body}}}\n\n\
-                 fn main() <console, alloc> {{\n  a: [{p}, {q}]u8 = for i, j {{ 1 }}\n  b: [{r}, {s}]u8 = for i, j {{ 1 }}\n  {call}\n  print(\"done\")\n}}\n"
+                 fn main() <Console, Alloc> {{\n  a: [{p}, {q}]u8 = for i, j {{ 1 }}\n  b: [{r}, {s}]u8 = for i, j {{ 1 }}\n  {call}\n  print(\"done\")\n}}\n"
             ));
             let given = |sizes: [(bool, usize); 3]| -> Vec<usize> {
                 sizes.iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect()
@@ -364,21 +364,21 @@ fn an_element_is_read_and_written_at_indices_proven_below_each_size_and_refused_
             let (set, call, fits) = match ranges {
                 None => (
                     format!(
-                        "fn set(a: [{p}, {q}]u16) -> [{p}, {q}]u16 <console, alloc> {{\n  mut b = a\n  b[{r}, {c}] = 99\n  print(\"{{b[{r}, {c}]}}\")\n  b\n}}\n\n"
+                        "fn set(a: [{p}, {q}]u16) -> [{p}, {q}]u16 <Console, Alloc> {{\n  mut b = a\n  b[{r}, {c}] = 99\n  print(\"{{b[{r}, {c}]}}\")\n  b\n}}\n\n"
                     ),
                     "set(a)".to_string(),
                     (r < p, c < q),
                 ),
                 Some((rs, cs)) => (
                     format!(
-                        "fn set(a: [{p}, {q}]u16, r: 0..{rs}, c: 0..{cs}) -> [{p}, {q}]u16 <console, alloc> {{\n  mut b = a\n  b[r, c] = 99\n  print(\"{{b[r, c]}}\")\n  b\n}}\n\n"
+                        "fn set(a: [{p}, {q}]u16, r: 0..{rs}, c: 0..{cs}) -> [{p}, {q}]u16 <Console, Alloc> {{\n  mut b = a\n  b[r, c] = 99\n  print(\"{{b[r, c]}}\")\n  b\n}}\n\n"
                     ),
                     format!("set(a, {}, {})", r.min(rs - 1), c.min(cs - 1)),
                     (rs <= p, cs <= q),
                 ),
             };
             let source = with_header(format!(
-                "\n{set}fn main() <console, alloc> {{\n  a: [{p}, {q}]u16 = for i, j {{ i * 10 + j }}\n  b = {call}\n  loop i in 0..{p} {{ loop j in 0..{q} {{ print(\"{{b[i, j]}}\") }} }}\n}}\n"
+                "\n{set}fn main() <Console, Alloc> {{\n  a: [{p}, {q}]u16 = for i, j {{ i * 10 + j }}\n  b = {call}\n  loop i in 0..{p} {{ loop j in 0..{q} {{ print(\"{{b[i, j]}}\") }} }}\n}}\n"
             ));
             match check(source.as_bytes()) {
                 Ok(_) => {
@@ -446,7 +446,7 @@ fn two_matrix_types_are_the_same_exactly_when_every_size_and_the_element_are() {
             let names = NAMES[..sizes.len()].join(", ");
             let source = with_header(format!(
                 "\nfn pass(x: {given}) -> {needed} {{ x }}\n\n\
-                 fn main() <console, alloc> {{\n  x: {given} = for {names} {{ {zero} }}\n  y = pass(x)\n  print(\"done\")\n}}\n",
+                 fn main() <Console, Alloc> {{\n  x: {given} = for {names} {{ {zero} }}\n  y = pass(x)\n  print(\"done\")\n}}\n",
                 given = written(sizes, element),
                 needed = written(wanted, wanted_element),
             ));

@@ -1,11 +1,11 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 struct P {
   n: Nat
   s: str
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   xs: [3]Nat = [1, 2, 3]
   print("{xs}")
   print("{Repr.repr(xs)}")

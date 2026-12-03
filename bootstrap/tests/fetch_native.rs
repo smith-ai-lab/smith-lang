@@ -337,12 +337,12 @@ fn a_send_that_waits_suspends_its_task_and_no_other() {
 }
 
 /// The program a module is built from: a request, and what it gets or why not.
-const MODULE: &str = r#"use std.console (console, print)
+const MODULE: &str = r#"use std.console (Console, print)
 use std.fetch (get, host)
 use std.utf8 (utf8)
 use std.list (freeze)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   with host()
   match get[8]("http://127.0.0.1:PORT/a", headers: []) {
     .ok(r) {

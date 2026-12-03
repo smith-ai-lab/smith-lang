@@ -124,9 +124,9 @@ fn a_case(g: &mut Gen, k: usize) -> Case {
     let kinds = if cfg!(windows) { 3 } else { 4 };
     let (effects, body) = match g.below(kinds) {
         0 => ("", vec![check]),
-        3 => (" <time>", vec!["sleep(ms(1))".to_string(), check]),
+        3 => (" <Time>", vec!["sleep(ms(1))".to_string(), check]),
         1 => (
-            " <console>",
+            " <Console>",
             vec![format!("print(\"printed by test {k}\")"), check],
         ),
         _ => (
@@ -148,8 +148,8 @@ fn a_case(g: &mut Gen, k: usize) -> Case {
 
 fn test_file(cases: &[Case], module: &str) -> String {
     let mut text = format!(
-        "use {module} (double)\nuse std.console (console, input, print)\nuse std.instant (ms)\nuse std.test (Failed, expect)\nuse std.time (sleep, time)\n\n\
-         fn silent[T](body: fn() -> T <console>) -> T {{\n  console(\n    print: fn(text, end, to) {{ }},\n    input: fn(prompt) {{ .none }},\n    body: body,\n  )\n}}\n"
+        "use {module} (double)\nuse std.console (Console, input, print)\nuse std.instant (ms)\nuse std.test (Failed, expect)\nuse std.time (Time, sleep)\n\n\
+         fn silent[T](body: fn() -> T <Console>) -> T {{\n  Console(\n    print: fn(text, end, to) {{ }},\n    input: fn(prompt) {{ .none }},\n    body: body,\n  )\n}}\n"
     );
     for case in cases {
         text.push_str(&format!(
@@ -207,7 +207,7 @@ fn every_project_ends_with_status_0_when_its_tests_pass_and_1_when_one_fails() {
                 let k = &case.name["test_".len()..];
                 assert_eq!(
                     said.contains(&format!("printed by test {k}\n")),
-                    case.effects.contains("console"),
+                    case.effects.contains("Console"),
                     "{said}"
                 );
                 assert!(!said.contains(&format!("silenced in test {k}")), "{said}");
@@ -286,7 +286,7 @@ fn building(count: usize) -> String {
     for k in 0..count {
         let longer = 200 + k % 2;
         text.push_str(&format!(
-            "\nfn test_{k}() -> Result[(), Failed] <alloc> {{\n  mut xs: List[u64] = []\n  loop i in 0..200 {{ push(mut xs, i) }}\n  mut ys: List[u64] = []\n  loop i in 0..{longer} {{ push(mut ys, i) }}\n  expect {{ xs == ys }}\n}}\n"
+            "\nfn test_{k}() -> Result[(), Failed] <Alloc> {{\n  mut xs: List[u64] = []\n  loop i in 0..200 {{ push(mut xs, i) }}\n  mut ys: List[u64] = []\n  loop i in 0..{longer} {{ push(mut ys, i) }}\n  expect {{ xs == ys }}\n}}\n"
         ));
     }
     text

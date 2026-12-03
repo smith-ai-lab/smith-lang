@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 fn lower(t: str) -> bool {
   mut ok = true
@@ -17,4 +17,4 @@ fn greet(name: str) -> u64
   name.size
 }
 
-fn main() <console, alloc> { print("{greet("ada")} {greet("grace")}") }
+fn main() <Console, Alloc> { print("{greet("ada")} {greet("grace")}") }

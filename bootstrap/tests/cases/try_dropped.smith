@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 fn find(name: str, have: Option[str]) -> Result[str, str] {
   match have {
@@ -12,7 +12,7 @@ fn both(a: Option[str]) -> Result[str, str] {
   .ok("done")
 }
 
-fn main() <console> {
+fn main() <Console> {
   match both(.none) {
     .ok(text) { print(text) }
     .err(why) { print(why) }

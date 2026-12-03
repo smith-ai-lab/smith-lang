@@ -4,7 +4,7 @@ title: for
 description: A for describes an array by the value at every index, and each index gets its size from an array it reads or from the type the for is written for.
 status: partial
 built:
-  - "`for i { e }` with one index whose size is a number, which it takes from each array that is a name read at the index alone, `a[i]`, and from the type the `for` is written for, as a result, an argument, or a binding that states its type; it is refused when two of these differ or none gives a size, the index is the range below the size, so `arith` proves a read at it or at arithmetic on it, `x[i + 1]`, which gives it no size, the block is refused when it needs an effect but `alloc`, and the array is held in the frame, so no memory is asked for"
+  - "`for i { e }` with one index whose size is a number, which it takes from each array that is a name read at the index alone, `a[i]`, and from the type the `for` is written for, as a result, an argument, or a binding that states its type; it is refused when two of these differ or none gives a size, the index is the range below the size, so `arith` proves a read at it or at arithmetic on it, `x[i + 1]`, which gives it no size, the block is refused when it needs an effect but `Alloc`, and the array is held in the frame, so no memory is asked for"
   - "an index whose size is a whole number parameter, as in `product`, taken from the arrays it reads and the type the `for` is written for in each copy of the function, as for a size written as a number"
   - "`for i, j { e }` and more indices, the matrix whose element at each pair of indices is what the block gives there, each index taking its size from its own axis of each array or matrix that is a name read at the indices alone, as `a[i, j]`, `t[j, i]` or `v[j]`, and of the type the `for` is written for, which is refused when it has another number of sizes, with sizes written as numbers or as whole number parameters, and held in the frame as for one index"
   - "not a size known only when the program runs, a block that assigns a `mut` outside it, or elements without `Copy`"
@@ -103,23 +103,23 @@ fn shifted(x: [5]f32) -> [4]f32 { for i { x[i + 1] } }
 
 The iterations of a `for` are independent, so every `for` may run across SIMD lanes, threads, or a GPU. The keyword states that order does not matter, where a [`loop`](loop.md) runs in order. What follows from this for a block that changes a `mut` is in [Accumulation](accumulation.md).
 
-The same holds for effects. A `for` body may only allocate: it carries no effect but `alloc`, since an effect has an order and the iterations have none.
+The same holds for effects. A `for` body may only allocate: it carries no effect but `Alloc`, since an effect has an order and the iterations have none.
 
 ```
-use std.console (console, print)
-use std.time (now, time)
+use std.console (Console, print)
+use std.time (Time, now)
 
-fn stamps() -> [4]u64 <time> { for i { now() } }
+fn stamps() -> [4]u64 <Time> { for i { now() } }
 
-fn lines(n: Nat) <console> { for i { print("{i}") } }
+fn lines(n: Nat) <Console> { for i { print("{i}") } }
 ```
 
-Both are refused: "a `for` may only allocate, and `now` needs the `time` effect", with the fix "write a `loop`, which runs in order". Work in order is a `loop`, as the writes are here.
+Both are refused: "a `for` may only allocate, and `now` needs the `Time` effect", with the fix "write a `loop`, which runs in order". Work in order is a `loop`, as the writes are here.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn lines(n: Nat) <console, alloc> {
+fn lines(n: Nat) <Console, Alloc> {
   loop i in 0..n { print("{i}") }
 }
 ```
@@ -133,6 +133,6 @@ fn lines(n: Nat) <console, alloc> {
 | `a[i]` in the block | Gives `i` the size of the axis of `a` |
 | A stated type for the `for` | Gives each index the size of its axis |
 | `x[i + 1]` in the block | Gives `i` no size |
-| An effect other than `alloc` in the block | Refused: write a `loop` |
+| An effect other than `Alloc` in the block | Refused: write a `loop` |
 
 Next: [Operators on arrays](element-wise.md)

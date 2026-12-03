@@ -405,7 +405,7 @@ fn functions(n: &Node, k: &mut usize, out: &mut String, fails: Option<(usize, us
     }
     body += "  total\n";
     let params = if n.given.is_some() { "c0: take Connection" } else { "" };
-    *out += &format!("fn n{me}({params}) -> u64 <net, task, console, alloc> {{\n{body}}}\n\n");
+    *out += &format!("fn n{me}({params}) -> u64 <Net, Tasks, Console, Alloc> {{\n{body}}}\n\n");
     me
 }
 
@@ -420,15 +420,15 @@ fn program(c: &Case) -> String {
     let wait = if c.waits { "  late = test_ready_by(999999, ms(10))\n" } else { "" };
     let ready: Vec<String> = c.ready.iter().map(u64::to_string).collect();
     format!(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 use std.instant (ms)
 use std.int (wrapping_add)
-use std.net (Connection, close, connection, handle, net, release)
+use std.net (Connection, Net, close, connection, handle, release)
 use std.list (push)
-use std.task (Descriptor, join, outcome, spawn, task, test_ready, test_ready_by, test_scheduler_with_io)
+use std.task (Descriptor, Tasks, join, outcome, spawn, test_ready, test_ready_by, test_scheduler_with_io)
 
 // Asks for more memory than the system gives, so that the task that calls it ends.
-fn eat() -> u64 <alloc> {{
+fn eat() -> u64 <Alloc> {{
   mut xs: List[u64] = []
   loop i in 0..9223372036854775807 {{
     push(mut xs, i)
@@ -436,20 +436,20 @@ fn eat() -> u64 <alloc> {{
   0
 }}
 
-fn opened(id: Descriptor) -> Connection <console, alloc> {{
+fn opened(id: Descriptor) -> Connection <Console, Alloc> {{
   print(\"opened {{id}}\")
   connection(id)
 }}
 
-{functions_text}fn run() -> u64 <net, diverge, alloc, console> {{
+{functions_text}fn run() -> u64 <Net, Diverge, Alloc, Console> {{
   with test_scheduler_with_io({}, [{}])
 {start}
 {wait}  print(\"root done\")
   1
 }}
 
-fn main() <console, alloc, diverge> {{
-  r = net(
+fn main() <Console, Alloc, Diverge> {{
+  r = Net(
     listen_on: fn(host, port) {{ .err(.refused(host)) }},
     accept: fn(l) {{ .err(.closed(l.host)) }},
     stop: fn(l) {{ n = release(take l) }},

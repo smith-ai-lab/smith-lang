@@ -137,7 +137,7 @@ fn refused(source: &str, names: &str) {
     );
 }
 
-const MAIN: &str = "fn main() <console, alloc> {\n  print(\"{f(1, 2)}\")\n}\n";
+const MAIN: &str = "fn main() <Console, Alloc> {\n  print(\"{f(1, 2)}\")\n}\n";
 
 /// A struct that holds `x`, `y`, and the proof of the statement over them,
 /// and the one with the proof taken out by hand.
@@ -241,13 +241,13 @@ fn a_value_of_the_struct_has_the_statement_of_its_fields_wherever_it_is_held() {
         let (t, owed) = (o.ty, &o.owed);
         let (held, _) = pair(t, owed);
         let oracle = with_header(format!(
-            "fn need(x: {t}, y: {t}) -> {t}\n  requires {owed}\n{{ x }}\n\nfn f(x: {t}, y: {t}) -> {t}\n  requires {owed}\n{{ need(y, x) }}\n\nfn g(x: {t}, y: {t}) -> {t} {{\n  if {owed} {{ f(x, y) }} else {{ 0 }}\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{g(1, 2)}}\")\n}}\n"
+            "fn need(x: {t}, y: {t}) -> {t}\n  requires {owed}\n{{ x }}\n\nfn f(x: {t}, y: {t}) -> {t}\n  requires {owed}\n{{ need(y, x) }}\n\nfn g(x: {t}, y: {t}) -> {t} {{\n  if {owed} {{ f(x, y) }} else {{ 0 }}\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{g(1, 2)}}\")\n}}\n"
         ));
         let implied = accepted(&oracle);
         for (place, function, setup, call) in holders(t) {
             // A value of the struct is only made where its proof is built.
             let main = format!(
-                "fn main() <console, alloc> {{\n  match check({owed_at}) {{\n    .some(q) {{\n      c = P(x: 1, y: 2, ok: q)\n{setup}      print(\"{{{call}}}\")\n    }}\n    .none {{ print(\"none\") }}\n  }}\n}}\n",
+                "fn main() <Console, Alloc> {{\n  match check({owed_at}) {{\n    .some(q) {{\n      c = P(x: 1, y: 2, ok: q)\n{setup}      print(\"{{{call}}}\")\n    }}\n    .none {{ print(\"none\") }}\n  }}\n}}\n",
                 owed_at = at(owed, "1", "2"),
             );
             let program = |function: &str| with_header(format!("{held}{function}\n\n{main}"));
@@ -301,7 +301,7 @@ fn the_executable_of_a_struct_with_proof_fields_is_that_of_the_struct_without_th
                         format!("  lo: {}\n  hi: {}\n  more: {}\n", a.name, a.name, b.name)
                     };
                     with_header(format!(
-                        "struct Span {{\n{fields}}}\n\nstruct Holder {{\n  span: Span\n  tag: {}\n}}\n\nfn widen(s: Span) -> Span {{\n  Span(lo: s.lo, hi: s.hi, more: s.more)\n}}\n\nfn main() <console, alloc> {{\n  s = Span(lo: {lo}, hi: {hi}, more: 3)\n  mut xs: List[Span] = []\n  push(mut xs, s)\n  push(mut xs, widen(s))\n  h = Holder(span: s, tag: 1)\n  print(\"{{xs.size}} {{h.span.hi}} {{s == widen(s)}} {{s < widen(s)}}\")\n  print(\"{{s}}\")\n  print(\"{{Repr.repr(h)}}\")\n}}\n",
+                        "struct Span {{\n{fields}}}\n\nstruct Holder {{\n  span: Span\n  tag: {}\n}}\n\nfn widen(s: Span) -> Span {{\n  Span(lo: s.lo, hi: s.hi, more: s.more)\n}}\n\nfn main() <Console, Alloc> {{\n  s = Span(lo: {lo}, hi: {hi}, more: 3)\n  mut xs: List[Span] = []\n  push(mut xs, s)\n  push(mut xs, widen(s))\n  h = Holder(span: s, tag: 1)\n  print(\"{{xs.size}} {{h.span.hi}} {{s == widen(s)}} {{s < widen(s)}}\")\n  print(\"{{s}}\")\n  print(\"{{Repr.repr(h)}}\")\n}}\n",
                         b.name
                     ))
                 };
@@ -321,7 +321,7 @@ fn a_field_that_a_proof_field_names_is_refused_an_assignment_and_another_is_not(
         let named = ["x", "y"][which];
         let source = |field: &str| {
             with_header(format!(
-                "struct P {{\n  x: {t}\n  y: {t}\n  ok: x <= y\n  z: {t}\n}}\n\nfn f(c: P) -> P {{\n  mut d = c\n  d.{field} = 1\n  d\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{f(P(x: 0, y: 0, z: 0)).z}}\")\n}}\n",
+                "struct P {{\n  x: {t}\n  y: {t}\n  ok: x <= y\n  z: {t}\n}}\n\nfn f(c: P) -> P {{\n  mut d = c\n  d.{field} = 1\n  d\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f(P(x: 0, y: 0, z: 0)).z}}\")\n}}\n",
                 t = t.name
             ))
         };
@@ -341,7 +341,7 @@ fn a_field_that_a_proof_field_names_is_refused_an_assignment_and_another_is_not(
     });
 }
 
-const READ_HEAD: &str = "use std.console (console, print)\nuse std.deserialize (ReadError)\nuse std.json (FromJson, from_json, describe, to_json)\n\n";
+const READ_HEAD: &str = "use std.console (Console, print)\nuse std.deserialize (ReadError)\nuse std.json (FromJson, from_json, describe, to_json)\n\n";
 
 /// For every statement over two numbers and every two numbers, the struct that
 /// holds the statement is read from JSON exactly when the statement holds of
@@ -358,7 +358,7 @@ fn a_struct_with_a_proof_field_is_read_exactly_when_the_statement_holds_of_what_
         },
         |(text, x, y, says)| {
             let source = format!(
-                "{READ_HEAD}struct P {{\n  x: i32\n  y: i32\n  ok: {text}\n}}\n\nfn parse(text: str) -> Result[P, ReadError] <alloc> {{\n  from_json(text)\n}}\n\nfn main() <console, alloc> {{\n  match parse(\"\\{{\\\"x\\\": {x}, \\\"y\\\": {y}\\}}\") {{\n    .ok(p) {{ print(\"read {{p.x}} {{p.y}}\") }}\n    .err(e) {{ print(describe(e)) }}\n  }}\n}}\n"
+                "{READ_HEAD}struct P {{\n  x: i32\n  y: i32\n  ok: {text}\n}}\n\nfn parse(text: str) -> Result[P, ReadError] <Alloc> {{\n  from_json(text)\n}}\n\nfn main() <Console, Alloc> {{\n  match parse(\"\\{{\\\"x\\\": {x}, \\\"y\\\": {y}\\}}\") {{\n    .ok(p) {{ print(\"read {{p.x}} {{p.y}}\") }}\n    .err(e) {{ print(describe(e)) }}\n  }}\n}}\n"
             );
             let source = with_header(source);
             let said = output(&source);
@@ -379,7 +379,7 @@ fn a_struct_with_a_proof_field_is_read_exactly_when_the_statement_holds_of_what_
 /// with the path of the value and the statement as it is written.
 fn a_value_that_was_read_has_the_fact_and_a_value_that_breaks_it_is_refused_with_its_path() {
     let source = with_header(format!(
-        "{READ_HEAD}struct Cursor {{\n  at: Nat\n  inside: at <= 10\n}}\n\nstruct Doc {{\n  cursors: List[Cursor]\n}}\n\nfn parse(text: str) -> Result[Doc, ReadError] <alloc> {{\n  from_json(text)\n}}\n\nfn again(c: Cursor) -> Nat {{ Cursor(at: c.at).at }}\n\nfn main() <console, alloc> {{\n  match parse(\"\\{{\\\"cursors\\\": [\\{{\\\"at\\\": 3\\}}, \\{{\\\"at\\\": 11\\}}]\\}}\") {{\n    .ok(d) {{ print(\"{{d.cursors.size}}\") }}\n    .err(e) {{ print(describe(e)) }}\n  }}\n  match parse(\"\\{{\\\"cursors\\\": [\\{{\\\"at\\\": 3\\}}]\\}}\") {{\n    .ok(d) {{ print(\"{{d.cursors.size}}\") }}\n    .err(e) {{ print(describe(e)) }}\n  }}\n}}\n"
+        "{READ_HEAD}struct Cursor {{\n  at: Nat\n  inside: at <= 10\n}}\n\nstruct Doc {{\n  cursors: List[Cursor]\n}}\n\nfn parse(text: str) -> Result[Doc, ReadError] <Alloc> {{\n  from_json(text)\n}}\n\nfn again(c: Cursor) -> Nat {{ Cursor(at: c.at).at }}\n\nfn main() <Console, Alloc> {{\n  match parse(\"\\{{\\\"cursors\\\": [\\{{\\\"at\\\": 3\\}}, \\{{\\\"at\\\": 11\\}}]\\}}\") {{\n    .ok(d) {{ print(\"{{d.cursors.size}}\") }}\n    .err(e) {{ print(describe(e)) }}\n  }}\n  match parse(\"\\{{\\\"cursors\\\": [\\{{\\\"at\\\": 3\\}}]\\}}\") {{\n    .ok(d) {{ print(\"{{d.cursors.size}}\") }}\n    .err(e) {{ print(describe(e)) }}\n  }}\n}}\n"
     ));
     let said = output(&source);
     let lines: Vec<&str> = said.lines().collect();
@@ -389,7 +389,7 @@ fn a_value_that_was_read_has_the_fact_and_a_value_that_breaks_it_is_refused_with
     );
     assert_eq!(lines[1], "1", "{said} for\n{source}");
     let usable = with_header(format!(
-        "{READ_HEAD}struct Cursor {{\n  at: Nat\n  inside: at <= 10\n}}\n\nfn parse(text: str) -> Result[Cursor, ReadError] <alloc> {{\n  from_json(text)\n}}\n\nfn main() <console, alloc> {{\n  match parse(\"\\{{\\\"at\\\": 4\\}}\") {{\n    .ok(c) {{ print(\"{{Cursor(at: c.at).at}}\") }}\n    .err(e) {{ print(describe(e)) }}\n  }}\n}}\n"
+        "{READ_HEAD}struct Cursor {{\n  at: Nat\n  inside: at <= 10\n}}\n\nfn parse(text: str) -> Result[Cursor, ReadError] <Alloc> {{\n  from_json(text)\n}}\n\nfn main() <Console, Alloc> {{\n  match parse(\"\\{{\\\"at\\\": 4\\}}\") {{\n    .ok(c) {{ print(\"{{Cursor(at: c.at).at}}\") }}\n    .err(e) {{ print(describe(e)) }}\n  }}\n}}\n"
     ));
     assert_eq!(output(&usable), "4\n", "for\n{usable}");
 }
@@ -397,7 +397,7 @@ fn a_value_that_was_read_has_the_fact_and_a_value_that_breaks_it_is_refused_with
 /// A struct with a proof field is written as the data it holds.
 fn a_struct_with_a_proof_field_is_written_as_the_data_it_holds() {
     let written = with_header(format!(
-        "{READ_HEAD}struct Span {{\n  lo: Nat\n  hi: Nat\n  ok: lo <= hi\n}}\n\nfn make(lo: Nat, hi: Nat) -> Option[Span] {{\n  match check(lo <= hi) {{\n    .some(q) {{ .some(Span(lo: lo, hi: hi, ok: q)) }}\n    .none {{ .none }}\n  }}\n}}\n\nfn main() <console, alloc> {{\n  match make(1, 2) {{\n    .some(s) {{ print(to_json(s)) }}\n    .none {{ print(\"none\") }}\n  }}\n}}\n"
+        "{READ_HEAD}struct Span {{\n  lo: Nat\n  hi: Nat\n  ok: lo <= hi\n}}\n\nfn make(lo: Nat, hi: Nat) -> Option[Span] {{\n  match check(lo <= hi) {{\n    .some(q) {{ .some(Span(lo: lo, hi: hi, ok: q)) }}\n    .none {{ .none }}\n  }}\n}}\n\nfn main() <Console, Alloc> {{\n  match make(1, 2) {{\n    .some(s) {{ print(to_json(s)) }}\n    .none {{ print(\"none\") }}\n  }}\n}}\n"
     ));
     assert_eq!(output(&written), "{\"lo\":1,\"hi\":2}\n", "for\n{written}");
 }
@@ -407,7 +407,7 @@ fn a_struct_with_a_proof_field_is_written_as_the_data_it_holds() {
 fn eq_ord_fmt_and_repr_leave_a_proof_field_out() {
     generate::check(5607, 30, |g: &mut Gen| (g.below(50), g.below(50)), |&(a, b)| {
         let source = with_header(format!(
-            "struct Cursor[size: Nat] {{\n  at: Nat\n  inside: at <= size\n}}\n\nfn main() <console, alloc> {{\n  a = Cursor[100](at: {a})\n  b = Cursor[100](at: {b})\n  print(\"{{a == b}} {{a < b}} {{a > b}}\")\n  print(\"{{a}}\")\n  print(\"{{Repr.repr(a)}}\")\n}}\n"
+            "struct Cursor[size: Nat] {{\n  at: Nat\n  inside: at <= size\n}}\n\nfn main() <Console, Alloc> {{\n  a = Cursor[100](at: {a})\n  b = Cursor[100](at: {b})\n  print(\"{{a == b}} {{a < b}} {{a > b}}\")\n  print(\"{{a}}\")\n  print(\"{{Repr.repr(a)}}\")\n}}\n"
         ));
         let expected = format!(
             "{} {} {}\nCursor(at: {a})\nCursor(at: {a})\n",
@@ -424,12 +424,12 @@ fn eq_ord_fmt_and_repr_leave_a_proof_field_out() {
 fn a_range_written_as_a_value_is_made_exactly_where_its_ends_are_proven_in_order() {
     generate::check(5608, 30, |g: &mut Gen| (g.below(30), g.below(30)), |&(a, b)| {
         let numbers = with_header(format!(
-            "fn main() <console, alloc> {{\n  r = {a}..{b}\n  print(\"{{r.start}}\")\n}}\n"
+            "fn main() <Console, Alloc> {{\n  r = {a}..{b}\n  print(\"{{r.start}}\")\n}}\n"
         ));
         assert_eq!(accepted(&numbers), a <= b, "for\n{numbers}");
         let names = |guard: &str, close: &str| {
             with_header(format!(
-                "fn size(from: Nat, to: Nat) -> Nat {guard}{{\n  r = from..to\n  r.end - r.start\n}}{close}\n\nfn main() <console, alloc> {{\n  print(\"{{size({a}, {b})}}\")\n}}\n"
+                "fn size(from: Nat, to: Nat) -> Nat {guard}{{\n  r = from..to\n  r.end - r.start\n}}{close}\n\nfn main() <Console, Alloc> {{\n  print(\"{{size({a}, {b})}}\")\n}}\n"
             ))
         };
         let open = names("", "");
@@ -457,15 +457,15 @@ fn step[size: Nat](c: Cursor[size]) -> Cursor[size] {
 /// values given.
 fn the_cursor_and_step_of_the_page_compile_and_a_step_outside_the_if_is_refused_with_its_goal() {
     let program = with_header(format!(
-        "{CURSOR}fn main() <console, alloc> {{\n  c = step(first())\n  print(\"{{c.at}}\")\n}}\n"
+        "{CURSOR}fn main() <Console, Alloc> {{\n  c = step(first())\n  print(\"{{c.at}}\")\n}}\n"
     ));
     assert_eq!(output(&program), "5\n");
     let outside = with_header(format!(
-        "{CURSOR}fn past[size: Nat](c: Cursor[size]) -> Cursor[size] {{\n  Cursor(at: c.at + 1)\n}}\n\nfn main() <console, alloc> {{\n  c = past(first())\n  print(\"{{c.at}}\")\n}}\n"
+        "{CURSOR}fn past[size: Nat](c: Cursor[size]) -> Cursor[size] {{\n  Cursor(at: c.at + 1)\n}}\n\nfn main() <Console, Alloc> {{\n  c = past(first())\n  print(\"{{c.at}}\")\n}}\n"
     ));
     refused(&outside, "cannot prove `inside` of `Cursor`: `(c.at + 1) <= 10`");
     let beyond = with_header(format!(
-        "{CURSOR}fn main() <console, alloc> {{\n  c: Cursor[10] = Cursor(at: 11)\n  print(\"{{c.at}}\")\n}}\n"
+        "{CURSOR}fn main() <Console, Alloc> {{\n  c: Cursor[10] = Cursor(at: 11)\n  print(\"{{c.at}}\")\n}}\n"
     ));
     refused(&beyond, "cannot prove `inside` of `Cursor`: `11 <= 10`");
 }

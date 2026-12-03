@@ -1,24 +1,24 @@
 pub trait Writer[W] {
-  fn boolean(w: mut W, value: bool) <alloc>
-  fn signed(w: mut W, value: Int) <alloc>
-  fn unsigned(w: mut W, value: u64) <alloc>
-  fn text(w: mut W, value: str) <alloc>
-  fn nothing(w: mut W) <alloc>
-  fn absent(w: mut W) <alloc>
-  fn present(w: mut W) <alloc>
-  fn sequence(w: mut W, size: Nat) <alloc>
-  fn end_sequence(w: mut W) <alloc>
-  fn tuple(w: mut W, size: Nat) <alloc>
-  fn end_tuple(w: mut W) <alloc>
-  fn structure(w: mut W, name: str, fields: Nat) <alloc>
-  fn field(w: mut W, name: str) <alloc>
-  fn end_structure(w: mut W) <alloc>
-  fn case(w: mut W, of: str, name: str, holds: bool) <alloc>
-  fn map(w: mut W, size: Nat) <alloc>
-  fn end_map(w: mut W) <alloc>
-  fn raw(w: mut W, of: str, bytes: Slice[Byte]) <alloc>
+  fn boolean(w: mut W, value: bool) <Alloc>
+  fn signed(w: mut W, value: Int) <Alloc>
+  fn unsigned(w: mut W, value: u64) <Alloc>
+  fn text(w: mut W, value: str) <Alloc>
+  fn nothing(w: mut W) <Alloc>
+  fn absent(w: mut W) <Alloc>
+  fn present(w: mut W) <Alloc>
+  fn sequence(w: mut W, size: Nat) <Alloc>
+  fn end_sequence(w: mut W) <Alloc>
+  fn tuple(w: mut W, size: Nat) <Alloc>
+  fn end_tuple(w: mut W) <Alloc>
+  fn structure(w: mut W, name: str, fields: Nat) <Alloc>
+  fn field(w: mut W, name: str) <Alloc>
+  fn end_structure(w: mut W) <Alloc>
+  fn case(w: mut W, of: str, name: str, holds: bool) <Alloc>
+  fn map(w: mut W, size: Nat) <Alloc>
+  fn end_map(w: mut W) <Alloc>
+  fn raw(w: mut W, of: str, bytes: Slice[Byte]) <Alloc>
 }
 
 pub trait Serialize[T] {
-  fn write[W: Writer](value: T, to: mut W) <alloc>
+  fn write[W: Writer](value: T, to: mut W) <Alloc>
 }

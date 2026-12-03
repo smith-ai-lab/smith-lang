@@ -985,7 +985,7 @@ impl Writer<'_> {
 
     fn program(&mut self) {
         let m = self.m;
-        self.push("use std.console (console, print)\n\n");
+        self.push("use std.console (Console, print)\n\n");
         self.push("struct Cat {\n  name: str\n}\n");
         for def in &m.enums {
             self.push(&format!("\nenum {}", def.name));
@@ -1003,7 +1003,7 @@ impl Writer<'_> {
             }
             self.push("}\n");
         }
-        self.push("\nfn main() <console> {\n");
+        self.push("\nfn main() <Console> {\n");
         self.stmts(&m.main, 1);
         self.push("}\n");
         for (i, f) in m.fns.iter().enumerate() {

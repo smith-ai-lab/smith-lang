@@ -1,9 +1,9 @@
-use std.console (console, print)
+use std.console (Console, print)
 
-fn show(body: fn() <alloc, console>) <console, alloc> {
+fn show(body: fn() <Alloc, Console>) <Console, Alloc> {
   body()
 }
 
-fn main() <alloc, console> {
+fn main() <Alloc, Console> {
   show({ print("{1 + 1}") })
 }

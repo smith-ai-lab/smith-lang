@@ -27,7 +27,7 @@ fn peek_no_wait() -> i64 {
 // closed it, which is how a run is told to stop, and any other number that is
 // not an error when it holds bytes. A program that `smith --watch` did not
 // start has no such socket, and the call gives another error. Windows has none.
-fn control_peek() -> i64 <alloc> {
+fn control_peek() -> i64 <Alloc> {
   if on_windows() { return -9 }
   mut buffer: List[Byte] = __reserve(1)
   mut seen: i64 = -4
@@ -39,14 +39,14 @@ fn control_peek() -> i64 <alloc> {
 }
 
 // Whether the control socket is there and `smith --watch` has not closed it.
-fn watched() -> bool <alloc> {
+fn watched() -> bool <Alloc> {
   seen = control_peek()
   seen == would_block() or seen > 0
 }
 
 // Whether `smith --watch` has closed the control socket, which is how a run is
 // told to stop.
-fn told_to_stop() -> bool <alloc> {
+fn told_to_stop() -> bool <Alloc> {
   control_peek() == 0
 }
 
@@ -60,7 +60,7 @@ fn whole(a: Byte, b: Byte, c: Byte, d: Byte) -> Descriptor {
 // `o` and the descriptor of its socket, which the kernel makes a descriptor of
 // this program, or with `e` and the number of the error that listening on the
 // address gave.
-fn watched_listen_on(host: str, port: 0..65536) -> Result[Listener, NetError] <alloc> {
+fn watched_listen_on(host: str, port: 0..65536) -> Result[Listener, NetError] <Alloc> {
   address = address_text(host, port)
   request = "listen {host} {port}\n"
   sent = __system(7, control(), request, request.size, no_signal(), 0, 0)
@@ -118,7 +118,7 @@ fn watched_listen_on(host: str, port: 0..65536) -> Result[Listener, NetError] <a
 }
 
 // The four bytes of a number, the low one first.
-fn four(n: u64) -> List[Byte] <alloc> {
+fn four(n: u64) -> List[Byte] <Alloc> {
   mut made: List[Byte] = []
   loop i in 0..4 { push(mut made, bit_and(shift_right(n, 8 * i), 255)) }
   made
@@ -127,7 +127,7 @@ fn four(n: u64) -> List[Byte] <alloc> {
 // Asks the queue to say when the descriptor can be read: an event of `epoll` on
 // Linux, which is the same twelve bytes on every machine as the scheduler's,
 // and a `kevent` of 32 bytes on macOS, which reads and is added.
-fn watch_read(queue: Descriptor, fd: Descriptor) <alloc> {
+fn watch_read(queue: Descriptor, fd: Descriptor) <Alloc> {
   if on_macos() {
     mut change = four(fd)
     append(mut change, four(0))
@@ -148,7 +148,7 @@ fn watch_read(queue: Descriptor, fd: Descriptor) <alloc> {
 // that a connection that waits for its next request is ended at once. The task
 // waits for a queue of its own that holds the two, an `epoll` of Linux or a
 // `kqueue` of macOS, which the scheduler waits for as for any descriptor.
-fn wait_to_read_or_stop(fd: Descriptor) -> bool <alloc, task> {
+fn wait_to_read_or_stop(fd: Descriptor) -> bool <Alloc, Tasks> {
   queue = if on_macos() { __system(16, 0, 0, 0, 0, 0, 0) } else { __system(13, 0, 0, 0, 0, 0, 0) }
   if queue >= 0 {
     watch_read(queue, fd)

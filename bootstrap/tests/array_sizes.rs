@@ -75,7 +75,7 @@ fn product_of_two_arrays_of_one_size_gives_the_products_and_two_sizes_are_refuse
         |(a, b, m)| {
             let n = a.len();
             let source = with_header(format!(
-                "{PRODUCT}\nfn main() <console, alloc> {{\n  a: [{n}]f32 = {}\n  b: [{n}]f32 = {}\n  print(\"{{product(a, b)}}\")\n}}\n",
+                "{PRODUCT}\nfn main() <Console, Alloc> {{\n  a: [{n}]f32 = {}\n  b: [{n}]f32 = {}\n  print(\"{{product(a, b)}}\")\n}}\n",
                 written(a),
                 written(b)
             ));
@@ -86,7 +86,7 @@ fn product_of_two_arrays_of_one_size_gives_the_products_and_two_sizes_are_refuse
             }
             let other: Vec<u64> = (0..*m as u64).collect();
             let source = with_header(format!(
-                "{PRODUCT}\nfn main() <console, alloc> {{\n  a: [{n}]f32 = {}\n  b: [{m}]f32 = {}\n  print(\"{{product(a, b)}}\")\n}}\n",
+                "{PRODUCT}\nfn main() <Console, Alloc> {{\n  a: [{n}]f32 = {}\n  b: [{m}]f32 = {}\n  print(\"{{product(a, b)}}\")\n}}\n",
                 written(a),
                 written(&other)
             ));
@@ -114,7 +114,7 @@ fn a_function_of_a_size_builds_the_bytes_of_the_functions_written_with_each_size
         let ones = |n: usize| written(&vec![1; n]);
         let main = |product: &str, zeros: &str, zeros_k: &str| {
             format!(
-                "fn main() <console, alloc> {{\n  a: [{k}]f32 = {}\n  print(\"{{{product}(a, a)}}\")\n  z: [{j}]f32 = {zeros}()\n  print(\"{{z}}\")\n  print(\"{{{zeros_k}()}}\")\n}}\n",
+                "fn main() <Console, Alloc> {{\n  a: [{k}]f32 = {}\n  print(\"{{{product}(a, a)}}\")\n  z: [{j}]f32 = {zeros}()\n  print(\"{{z}}\")\n  print(\"{{{zeros_k}()}}\")\n}}\n",
                 ones(*k)
             )
         };
@@ -212,7 +212,7 @@ fn a_size_worked_out_from_others_is_that_number_exactly_and_no_other() {
             let program = |stated: i64| {
                 with_header(format!(
                     "fn widen[n: Nat, w: Nat](a: [n]f32, kernel: [w]f32) -> [{}]f32 {{ for i {{ 1.0 }} }}\n\n\
-                     fn main() <console, alloc> {{\n  a: [{n}]f32 = {}\n  k: [{w}]f32 = {}\n  x: [{stated}]f32 = widen(a, k)\n  print(\"{{x}}\")\n}}\n",
+                     fn main() <Console, Alloc> {{\n  a: [{n}]f32 = {}\n  k: [{w}]f32 = {}\n  x: [{stated}]f32 = widen(a, k)\n  print(\"{{x}}\")\n}}\n",
                     size_written(s),
                     written(&vec![0; *n as usize]),
                     written(&vec![0; *w as usize])
@@ -246,7 +246,7 @@ fn an_index_proven_below_a_size_that_is_a_name_runs_and_one_that_is_not_is_refus
             with_header(format!(
                 "fn bump{head}(a: [{size}]f32) -> [{size}]f32 {{\n  mut b = a\n  b[{i}] = 9.0\n  b\n}}\n\n\
                  fn total{head}(a: [{size}]f32) -> f32 {{\n  mut sum: f32 = 0.0\n  loop k in 0..{size} {{ sum = sum + a[k] }}\n  sum\n}}\n\n\
-                 fn main() <console, alloc> {{\n  a: [{n}]f32 = {a}\n  b = bump(a)\n  print(\"{{b[{i}]}} {{total(b)}} {{total(a)}}\")\n}}\n"
+                 fn main() <Console, Alloc> {{\n  a: [{n}]f32 = {a}\n  b = bump(a)\n  print(\"{{b[{i}]}} {{total(b)}} {{total(a)}}\")\n}}\n"
             ))
         };
         let named = program("[n: Nat]", "n");
@@ -287,7 +287,7 @@ fn a_size_is_settled_from_an_array_of_ranges_and_from_an_array_written_out() {
             let source = with_header(format!(
                 "fn last[n: Nat](a: [n]0..10) -> 0..10 {{ a[n - 1] }}\n\n\
                  fn glue[n: Nat, m: Nat](a: [n]0..10, b: [m]0..10) -> [n + m]0..10 {{ for i {{ a[0] }} }}\n\n\
-                 fn main() <console, alloc> {{\n  a: [{n}]0..10 = {}\n  b: [{m}]0..10 = {}\n  print(\"{{last(a)}} {{last({})}}\")\n  print(\"{{glue(a, b)}}\")\n}}\n",
+                 fn main() <Console, Alloc> {{\n  a: [{n}]0..10 = {}\n  b: [{m}]0..10 = {}\n  print(\"{{last(a)}} {{last({})}}\")\n  print(\"{{glue(a, b)}}\")\n}}\n",
                 whole(a),
                 whole(b),
                 whole(b)
@@ -313,7 +313,7 @@ fn the_fix_for_a_size_nothing_settles_writes_the_sizes_the_arguments_settle() {
     generate::check(4906, 4, size, |n| {
         let source = with_header(format!(
             "fn pick[n: Nat, m: Nat](a: [n]0..10) -> 0..10 {{ a[0] }}\n\n\
-             fn main() <console, alloc> {{\n  a: [{n}]0..10 = {}\n  print(\"{{pick(a)}}\")\n}}\n",
+             fn main() <Console, Alloc> {{\n  a: [{n}]0..10 = {}\n  print(\"{{pick(a)}}\")\n}}\n",
             whole(&vec![1; *n])
         ));
         let errors = check(source.as_bytes()).expect_err(&source);

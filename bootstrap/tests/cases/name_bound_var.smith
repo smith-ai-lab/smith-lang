@@ -1,6 +1,6 @@
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   n: Nat = 5
   mut i: 0..n = 0
   print("{i}")

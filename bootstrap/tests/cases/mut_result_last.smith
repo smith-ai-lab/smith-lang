@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Cursor {
   at: u8
@@ -25,7 +25,7 @@ fn skip(c: mut Cursor, by: u8) -> bool {
   }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut c = Cursor(at: 0)
   t = next(mut c)
   print("{c.at} {t}")

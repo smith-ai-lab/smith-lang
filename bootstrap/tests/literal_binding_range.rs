@@ -42,30 +42,30 @@ fn printed(source: &str) -> String {
 }
 
 fn a_number_bound_to_a_name_keeps_its_range_beside_a_typed_value_in_a_function_a_var_and_a_lambda() {
-    let head = "use std.console (console, print)\n\n";
+    let head = "use std.console (Console, print)\n\n";
     let sources = [
-        format!("{head}fn g(a: 1..3) -> 11..13 {{\n  k = 10\n  a + k\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{g(2)}}\")\n}}\n"),
-        format!("{head}fn g(a: 1..3) -> 11..13 {{\n  mut k = 10\n  a + k\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{g(2)}}\")\n}}\n"),
+        format!("{head}fn g(a: 1..3) -> 11..13 {{\n  k = 10\n  a + k\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{g(2)}}\")\n}}\n"),
+        format!("{head}fn g(a: 1..3) -> 11..13 {{\n  mut k = 10\n  a + k\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{g(2)}}\")\n}}\n"),
     ];
     for source in sources {
         assert_eq!(printed(&source), "12\n", "for\n{source}");
     }
     let lambda = format!(
-        "{head}fn main() <console, alloc> {{\n  k = 10\n  f = fn(a) {{ a + k }}\n  print(\"{{f(1)}} {{f(2)}}\")\n}}\n"
+        "{head}fn main() <Console, Alloc> {{\n  k = 10\n  f = fn(a) {{ a + k }}\n  print(\"{{f(1)}} {{f(2)}}\")\n}}\n"
     );
     assert_eq!(printed(&lambda), "11 12\n");
 }
 
 fn a_number_written_in_place_beside_a_typed_value_is_still_decided_by_its_use() {
-    let source = "use std.console (console, print)\n\nfn g(a: 1..3) -> 11..13 { a + 10 }\n\n\
-                  fn main() <console, alloc> {\n  print(\"{g(2)}\")\n}\n";
+    let source = "use std.console (Console, print)\n\nfn g(a: 1..3) -> 11..13 { a + 10 }\n\n\
+                  fn main() <Console, Alloc> {\n  print(\"{g(2)}\")\n}\n";
     assert_eq!(printed(source), "12\n");
 }
 
 fn a_comparison_that_the_range_of_a_bound_number_decides_is_refused_as_with_the_range_written() {
     let program = |binding: &str| {
         format!(
-            "use std.console (console, print)\n\nfn main() <console> {{\n  a: -15..-13 = -15\n  {binding}\n  \
+            "use std.console (Console, print)\n\nfn main() <Console> {{\n  a: -15..-13 = -15\n  {binding}\n  \
              if a < k {{ print(\"less\") }} else {{ print(\"not\") }}\n}}\n"
         )
     };
@@ -114,9 +114,9 @@ fn a_bound_number_beside_a_typed_value_is_accepted_and_refused_as_the_range_writ
             };
             let program = |binding: String| {
                 format!(
-                    "use std.console (console, print)\n\n\
+                    "use std.console (Console, print)\n\n\
                      fn takes(b: {}..{}) -> {}..{} {{ b }}\n\n\
-                     fn main() <console, alloc> {{\n  a: {}..{} = {}\n  {binding}\n{body}}}\n",
+                     fn main() <Console, Alloc> {{\n  a: {}..{} = {}\n  {binding}\n{body}}}\n",
                     u.low, u.high, u.low, u.high, u.low, u.high, u.low
                 )
             };

@@ -84,12 +84,12 @@ fn program(name: &str, routes: &[Route]) -> String {
         reads += &format!("        if handle(c) == {} {{\n          .ok(.bytes(Chunk(bytes: {})))\n        }} else ", i + 2, request(r.path));
     }
     format!(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 use std.html (Html, p, render, text)
-use std.http (NotFound, Redirect, Text, get, http, listen, routes)
+use std.http (Http, NotFound, Redirect, Text, get, listen, routes)
 use std.int (wrapping_add)
 use std.list (push)
-use std.net (Chunk, connection, handle, listener, net, release)
+use std.net (Chunk, Net, connection, handle, listener, release)
 
 struct User {{
   id: u64
@@ -100,7 +100,7 @@ fn user() -> User {{
   User(id: 7, name: \"{name}\")
 }}
 
-fn page() -> Html <alloc> {{
+fn page() -> Html <Alloc> {{
   render() {{ p {{ text(\"{name}\") }} }}
 }}
 
@@ -118,7 +118,7 @@ fn missing() -> Result[User, NotFound] {{
   Result.err(NotFound(message: \"no user\"))
 }}
 
-fn app() <http, alloc> {{
+fn app() <Http, Alloc> {{
   with routes()
   get(\"/user\", user)
   get(\"/page\", page)
@@ -128,11 +128,11 @@ fn app() <http, alloc> {{
   get(\"/missing\", missing)
 }}
 
-fn recording[T](body: fn() -> T <net>) -> (T, List[(u64, List[Byte])]) <alloc> {{
+fn recording[T](body: fn() -> T <Net>) -> (T, List[(u64, List[Byte])]) <Alloc> {{
   mut accepted: u64 = 0
   mut asked: List[u64] = []
   mut kept: List[(u64, List[Byte])] = []
-  result = net(
+  result = Net(
     listen_on: fn(host, port) {{ .ok(listener(1)) }},
     accept: fn(l) {{
       accepted = wrapping_add(accepted, 1)
@@ -172,13 +172,13 @@ fn recording[T](body: fn() -> T <net>) -> (T, List[(u64, List[Byte])]) <alloc> {
   (result, kept)
 }}
 
-fn run() -> ((), List[(u64, List[Byte])]) <alloc, diverge> {{
+fn run() -> ((), List[(u64, List[Byte])]) <Alloc, Diverge> {{
   with recording()
   with listen(port: 80)
   app()
 }}
 
-fn main() <console, alloc, diverge> {{
+fn main() <Console, Alloc, Diverge> {{
   (done, writes) = run()
   loop i in 0..writes.size {{
     (who, inner) = writes[i]

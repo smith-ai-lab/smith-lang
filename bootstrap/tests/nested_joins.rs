@@ -207,11 +207,11 @@ fn source(p: &Program, inline: bool) -> String {
         }
     }
     let mut out = String::from(
-        "use std.console (console, print)\n\nfn f(c: Nat) <console, alloc>\n  requires c <= 1000\n{\n  mut r: Byte = 0\n",
+        "use std.console (Console, print)\n\nfn f(c: Nat) <Console, Alloc>\n  requires c <= 1000\n{\n  mut r: Byte = 0\n",
     );
     write(p, &p.body, inline, "  ", &mut out);
     out.push_str(&format!("  x: Byte = r + {}\n  print(\"{{x}}\")\n}}\n\n", p.k));
-    out.push_str("fn main() <console, alloc> {\n");
+    out.push_str("fn main() <Console, Alloc> {\n");
     for c in RUN {
         out.push_str(&format!("  f({c})\n"));
     }

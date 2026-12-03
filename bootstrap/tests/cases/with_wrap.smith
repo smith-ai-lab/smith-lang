@@ -1,11 +1,11 @@
-use std.console (console, print)
+use std.console (Console, print)
 
-fn wrap(body: fn()) <console> {
+fn wrap(body: fn()) <Console> {
   body()
   print("after")
 }
 
-fn main() <console> {
+fn main() <Console> {
   with wrap()
   print("in")
 }

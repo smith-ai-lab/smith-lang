@@ -57,11 +57,11 @@ enum Chars {
 }
 
 fn value(bytes: Slice[Byte]) -> Result[(Value, Slice[Byte]), str]
-fn children(of: Parts) -> Result[List[Value], str] <alloc>
+fn children(of: Parts) -> Result[List[Value], str] <Alloc>
 fn whole(of: Integer) -> Result[Slice[Byte], str]
 fn text(of: Chars) -> Result[str, str]
 fn bits(of: Bits) -> Result[(Slice[Byte], Nat), str]
-fn object(of: Object) -> Result[List[Nat], str] <alloc>
+fn object(of: Object) -> Result[List[Nat], str] <Alloc>
 ```
 
 - `value` reads one value from the front of the bytes and gives it with the bytes after it. A `Value` is the kind its tag says, holding its contents, which are a piece of what was given, so nothing is copied.
@@ -104,8 +104,8 @@ struct Certificate {
   signing: Signing
 }
 
-fn certificate(bytes: Slice[Byte]) -> Result[Certificate, str] <alloc>
-fn pem(text: str) -> Result[List[List[Byte]], str] <alloc>
+fn certificate(bytes: Slice[Byte]) -> Result[Certificate, str] <Alloc>
+fn pem(text: str) -> Result[List[List[Byte]], str] <Alloc>
 ```
 
 - `certificate` reads one certificate of version 3. `signed` is the part the signature is over, as the bytes it was, and `issuer` and `subject` are the bytes of each name, as two names are the same when their bytes are.

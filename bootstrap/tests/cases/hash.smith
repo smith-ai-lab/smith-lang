@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Cat {
   name: str
@@ -24,7 +24,7 @@ struct Ring {
   size: u16
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{Hash.hash("ada")}")
   print("{Hash.hash("")}")
   print("{Hash.hash(-1)}")

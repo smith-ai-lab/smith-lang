@@ -19,9 +19,9 @@ built:
 ## Reading an element
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   xs: List[Byte] = [10, 20, 30]
   print("{xs[0]}")
   print("{xs[2]}")
@@ -35,9 +35,9 @@ This prints `10` and `30`. The same is written on an array, as `a[0]` for a `[3]
 An index is a whole number, and it must be at least 0 and below the size of what it reads. The compiler proves that, with the procedure [`arith`](arith.md), from what is in scope, which includes the range that is the type of the index. When it cannot, the program is refused.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   xs: List[Byte] = [10, 20, 30]
   print("{xs[3]}")
 }

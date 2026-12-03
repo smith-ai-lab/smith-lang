@@ -53,7 +53,7 @@ fn whole_of(v: Value) -> Result[Slice[Byte], str] {
   }
 }
 
-fn object_of(v: Value) -> Result[List[Nat], str] <alloc> {
+fn object_of(v: Value) -> Result[List[Nat], str] <Alloc> {
   match v {
     .object(o) { object(o) }
     _ { .err("a value that is not an object identifier") }
@@ -68,7 +68,7 @@ fn bits_of(v: Value) -> Result[(Slice[Byte], Nat), str] {
 }
 
 // The values inside a value that holds others.
-fn inside(v: Value) -> Result[List[Value], str] <alloc> {
+fn inside(v: Value) -> Result[List[Value], str] <Alloc> {
   match v {
     .sequence(p) { children(p) }
     .set(p) { children(p) }
@@ -86,7 +86,7 @@ fn whole_bits(v: Value) -> Result[Slice[Byte], str] {
 
 // The parts of a sequence, which there must be at least `least` of and at most
 // `most`.
-fn parts(v: Value, least: Nat, most: Nat) -> Result[List[Value], str] <alloc> {
+fn parts(v: Value, least: Nat, most: Nat) -> Result[List[Value], str] <Alloc> {
   xs = match v {
     .sequence(p) { try children(p) }
     _ { return .err("a value that is not a sequence") }
@@ -95,7 +95,7 @@ fn parts(v: Value, least: Nat, most: Nat) -> Result[List[Value], str] <alloc> {
   .ok(xs)
 }
 
-fn algorithm_of(v: Value) -> Result[List[Nat], str] <alloc> {
+fn algorithm_of(v: Value) -> Result[List[Nat], str] <Alloc> {
   xs = try parts(v, 1, 2)
   if xs.size == 0 { return .err("an algorithm with no identifier") }
   object_of(xs[0])
@@ -229,7 +229,7 @@ fn is_id_ce(arcs: List[Nat], n: Nat) -> bool {
   arcs.size == 4 and arcs[0] == 2 and arcs[1] == 5 and arcs[2] == 29 and arcs[3] == n
 }
 
-fn dns_names(v: Value, names: take List[str]) -> Result[List[str], str] <alloc> {
+fn dns_names(v: Value, names: take List[str]) -> Result[List[str], str] <Alloc> {
   mut found = names
   xs = try inside(v)
   if xs.size == 0 { return .err("a subject alternative name of no names") }
@@ -246,7 +246,7 @@ fn dns_names(v: Value, names: take List[str]) -> Result[List[str], str] <alloc> 
 }
 
 // What an extension that says whether a certificate may sign others holds.
-fn basic_constraints(v: Value) -> Result[Signing, str] <alloc> {
+fn basic_constraints(v: Value) -> Result[Signing, str] <Alloc> {
   xs = try inside(v)
   if xs.size > 2 { return .err("basic constraints of more than two parts") }
   mut authority = false
@@ -291,7 +291,7 @@ struct Found {
 }
 
 // The extensions, which are the parts of a sequence of them.
-fn extensions(list: Value) -> Result[Found, str] <alloc> {
+fn extensions(list: Value) -> Result[Found, str] <Alloc> {
   xs = try parts(list, 1, 1000000)
   mut names: List[str] = []
   mut signing: Signing = .unstated
@@ -332,13 +332,13 @@ fn extensions(list: Value) -> Result[Found, str] <alloc> {
 }
 
 // The two times of a validity.
-fn validity(v: Value) -> Result[(Instant, Instant), str] <alloc> {
+fn validity(v: Value) -> Result[(Instant, Instant), str] <Alloc> {
   xs = try parts(v, 2, 2)
   if xs.size < 2 { return .err("a validity of too few parts") }
   .ok((try moment(xs[0]), try moment(xs[1])))
 }
 
-pub fn certificate(bytes: Slice[Byte]) -> Result[Certificate, str] <alloc> {
+pub fn certificate(bytes: Slice[Byte]) -> Result[Certificate, str] <Alloc> {
   (outer, whole_outer, after) = try next_value(bytes)
   if after.size > 0 { return .err("bytes left after the certificate") }
   held = match outer {
@@ -473,7 +473,7 @@ fn started(input: str, from: Nat, end: Nat) -> begin: Nat
   end
 }
 
-fn read_line(state: take Pem, input: str, from: Nat, to: Nat) -> Result[Pem, str] <alloc> {
+fn read_line(state: take Pem, input: str, from: Nat, to: Nat) -> Result[Pem, str] <Alloc> {
   mut s = state
   if to > input.size or from > to { return .err("a line that is not in the text") }
   end = trimmed(input, from, to)
@@ -527,7 +527,7 @@ fn read_line(state: take Pem, input: str, from: Nat, to: Nat) -> Result[Pem, str
   .ok(s)
 }
 
-pub fn pem(input: str) -> Result[List[List[Byte]], str] <alloc> {
+pub fn pem(input: str) -> Result[List[List[Byte]], str] <Alloc> {
   mut s = Pem(found: [], body: new_text(), at: .outside)
   mut from: Nat = 0
   mut i: Nat = 0

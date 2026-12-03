@@ -84,11 +84,11 @@ fn calls(g: &mut Gen) -> Vec<Call> {
 /// position, and `inside` and `class` are given by name.
 fn source(calls: &[Call]) -> String {
     let mut text = String::from(
-        "use std.console (console, print)\n\n\
-         effect markup {\n  fn emit(text: str)\n}\n\n\
-         fn p(body: fn() <markup> = { emit(\"D\") }; inside: str = \"i\", class: str = \"c\") <markup> {\n  \
+        "use std.console (Console, print)\n\n\
+         effect Markup {\n  fn emit(text: str)\n}\n\n\
+         fn p(body: fn() <Markup> = { emit(\"D\") }; inside: str = \"i\", class: str = \"c\") <Markup> {\n  \
          emit(class)\n  emit(inside)\n  body()\n}\n\n\
-         fn page() <markup> {\n",
+         fn page() <Markup> {\n",
     );
     for call in calls {
         let mut args = Vec::new();
@@ -105,7 +105,7 @@ fn source(calls: &[Call]) -> String {
         text += "\n";
     }
     text + "}\n\n\
-        fn main() <console> {\n  markup(emit: fn(t) { print(t) }, body: { page() })\n}\n"
+        fn main() <Console> {\n  Markup(emit: fn(t) { print(t) }, body: { page() })\n}\n"
 }
 
 fn prints(calls: &[Call]) -> Vec<u8> {
@@ -134,10 +134,10 @@ fn a_call_gets_the_default_lambda_exactly_when_it_leaves_the_function_out() {
 fn a_default_lambda_that_uses_a_parameter_or_carries_an_effect_the_type_does_not_list_is_refused() {
     let program = |default: &str| {
         format!(
-            "use std.console (console, print)\n\n\
-             effect markup {{\n  fn emit(text: str)\n}}\n\n\
-             fn p(inside: str, body: fn() <markup> = {default}) <markup> {{\n  body()\n}}\n\n\
-             fn main() <console> {{\n  markup(emit: fn(t) {{ print(t) }}, body: {{ p(\"x\") }})\n}}\n"
+            "use std.console (Console, print)\n\n\
+             effect Markup {{\n  fn emit(text: str)\n}}\n\n\
+             fn p(inside: str, body: fn() <Markup> = {default}) <Markup> {{\n  body()\n}}\n\n\
+             fn main() <Console> {{\n  Markup(emit: fn(t) {{ print(t) }}, body: {{ p(\"x\") }})\n}}\n"
         )
     };
     assert!(errors(&program("{ emit(\"D\") }")).is_empty());
@@ -151,7 +151,7 @@ fn a_default_lambda_that_uses_a_parameter_or_carries_an_effect_the_type_does_not
     assert!(
         other
             .iter()
-            .any(|e| e.message == "a default carries no effect, and `print` needs the `console` effect"),
+            .any(|e| e.message == "a default carries no effect, and `print` needs the `Console` effect"),
         "{other:?}"
     );
 }
@@ -161,9 +161,9 @@ fn a_default_lambda_that_uses_a_parameter_or_carries_an_effect_the_type_does_not
 fn a_parameter_with_a_default_lambda_still_comes_after_those_without_one_unless_it_is_the_last() {
     let program = |params: &str| {
         format!(
-            "use std.console (console, print)\n\n\
+            "use std.console (Console, print)\n\n\
              fn f({params}) -> i32 {{ body() }}\n\n\
-             fn main() <console, alloc> {{\n  print(\"{{f(1)}}\")\n}}\n"
+             fn main() <Console, Alloc> {{\n  print(\"{{f(1)}}\")\n}}\n"
         )
     };
     let after = errors(&program("body: fn() -> i32 = { 1 }, n: i32"));
@@ -194,11 +194,11 @@ fn a_call_that_leaves_the_function_out_is_the_instructions_of_the_call_that_writ
     generate::check(7702, 30, |g: &mut Gen| (word(g), word(g)), |(inside, default)| {
         let program = |call: &str| {
             format!(
-                "use std.console (console, print)\n\n\
-                 effect markup {{\n  fn emit(text: str)\n}}\n\n\
-                 fn p(inside: str, body: fn() <markup> = {{ emit(\"{default}\") }}) <markup> {{\n  \
+                "use std.console (Console, print)\n\n\
+                 effect Markup {{\n  fn emit(text: str)\n}}\n\n\
+                 fn p(inside: str, body: fn() <Markup> = {{ emit(\"{default}\") }}) <Markup> {{\n  \
                  emit(inside)\n  body()\n}}\n\n\
-                 fn main() <console> {{\n  markup(emit: fn(t) {{ print(t) }}, body: {{ {call} }})\n}}\n"
+                 fn main() <Console> {{\n  Markup(emit: fn(t) {{ print(t) }}, body: {{ {call} }})\n}}\n"
             )
         };
         let left_out = program(&format!("p(\"{inside}\")"));
@@ -213,10 +213,10 @@ fn a_call_that_leaves_the_function_out_is_the_instructions_of_the_call_that_writ
 fn a_function_with_a_default_lambda_is_passed_as_a_value_exactly_as_one_without_it_is() {
     let program = |default: &str| {
         format!(
-            "use std.console (console, print)\n\n\
+            "use std.console (Console, print)\n\n\
              fn r(a: i32, body: fn(i32) -> i32{default}) -> i32 {{ body(a) }}\n\n\
              fn apply(f: fn(i32, fn(i32) -> i32) -> i32, v: i32) -> i32 {{ v }}\n\n\
-             fn main() <console, alloc> {{\n  print(\"{{apply(r, 3)}}\")\n}}\n"
+             fn main() <Console, Alloc> {{\n  print(\"{{apply(r, 3)}}\")\n}}\n"
         )
     };
     let with = errors(&program(" = fn(x) { x }"));

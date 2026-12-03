@@ -9,7 +9,7 @@ built:
 
 # HTTP/2 frames and headers
 
-The module `std.http2` turns bytes into the frames of HTTP/2, as RFC 9113 writes them, and reads and writes the compressed headers of HPACK, as RFC 7541 does. Like [`std.http1`](http1.md) it is given bytes and gives values, carries no effect but `alloc`, and knows nothing of sockets or of which stream is open: a handler of [`http`](http.md) holds that.
+The module `std.http2` turns bytes into the frames of HTTP/2, as RFC 9113 writes them, and reads and writes the compressed headers of HPACK, as RFC 7541 does. Like [`std.http1`](http1.md) it is given bytes and gives values, carries no effect but `Alloc`, and knows nothing of sockets or of which stream is open: a handler of [`http`](http.md) holds that.
 
 ## Frames
 
@@ -31,8 +31,8 @@ enum Frame {
   unknown: 10..256
 }
 
-fn frame(bytes: Slice[Byte]; largest: Nat = 16384) -> Read[Frame] <alloc>
-fn write_frame(to: mut List[Byte], frame: Frame) <alloc>
+fn frame(bytes: Slice[Byte]; largest: Nat = 16384) -> Read[Frame] <Alloc>
+fn write_frame(to: mut List[Byte], frame: Frame) <Alloc>
 ```
 
 - `frame` reads one frame and gives it with how many bytes it took, in the [`Read`](http1.md#reading) of `std.http1`. A frame's bytes, as the data of `data`, are a piece of what was given.
@@ -67,10 +67,10 @@ struct Decoder
 struct Encoder
 
 fn decoder(; table: Nat = 4096) -> Decoder
-fn decode(d: mut Decoder, block: Slice[Byte]; largest: Nat = 65536) -> Result[List[(str, str)], str] <alloc>
+fn decode(d: mut Decoder, block: Slice[Byte]; largest: Nat = 65536) -> Result[List[(str, str)], str] <Alloc>
 
 fn encoder(; table: Nat = 4096) -> Encoder
-fn encode(e: mut Encoder, to: mut List[Byte], headers: List[(str, str)]) <alloc>
+fn encode(e: mut Encoder, to: mut List[Byte], headers: List[(str, str)]) <Alloc>
 ```
 
 - A `Decoder` and an `Encoder` hold the table of headers that HPACK builds up over a connection, so each is passed [`mut`](../language/mut-parameters.md), as `r = decode(mut d, block)`, and one is kept for each direction of each connection.

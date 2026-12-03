@@ -83,7 +83,7 @@ pub const MACHINE: &[Test] = &[(
     every_executable_prints_what_the_evaluator_says_when_children_are_joined,
 )];
 
-const USES: &str = "use std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\nuse std.list (copy, push)\nuse std.net (NetError)\nuse std.random (Key, bits, seeded, split)\nuse std.task (join, spawn, tasks)\n\n";
+const USES: &str = "use std.console (Console, print)\nuse std.int (wrapping_add, wrapping_mul)\nuse std.list (copy, push)\nuse std.net (NetError)\nuse std.random (Key, bits, seeded, split)\nuse std.task (join, spawn, tasks)\n\n";
 
 /// The text of a program that reads the pages' effects, with the imports.
 fn program(items: &str) -> String {
@@ -109,10 +109,10 @@ fn refused(source: &str) -> String {
 
 /// `fetch`, declared as an effect that the test handles, and the two functions
 /// of `tasks.md`.
-const FETCH: &str = "effect web {\n  fn fetch(url: str) -> Result[List[Byte], NetError]\n}\n\nfn fetch_one(url: str) -> Result[List[Byte], NetError] <web, alloc> {\n  with tasks()\n  t = spawn { fetch(url) }\n  join(take t)\n}\n\nfn fetch_both(a: str, b: str) -> Result[(List[Byte], List[Byte]), NetError] <web, alloc> {\n  with tasks()\n  ta = spawn { fetch(a) }\n  tb = spawn { fetch(b) }\n  pa = try join(take ta)\n  pb = try join(take tb)\n  .ok((pa, pb))\n}\n\nfn served[T](body: fn() -> T <web>) -> T <alloc> {\n  web(fetch: fn(url) -> Result[List[Byte], NetError] { if url.size == 0 { .err(.refused(url)) } else { .ok([7, 8]) } }, body: body)\n}\n\n";
+const FETCH: &str = "effect web {\n  fn fetch(url: str) -> Result[List[Byte], NetError]\n}\n\nfn fetch_one(url: str) -> Result[List[Byte], NetError] <web, Alloc> {\n  with tasks()\n  t = spawn { fetch(url) }\n  join(take t)\n}\n\nfn fetch_both(a: str, b: str) -> Result[(List[Byte], List[Byte]), NetError] <web, Alloc> {\n  with tasks()\n  ta = spawn { fetch(a) }\n  tb = spawn { fetch(b) }\n  pa = try join(take ta)\n  pb = try join(take tb)\n  .ok((pa, pb))\n}\n\nfn served[T](body: fn() -> T <web>) -> T <Alloc> {\n  web(fetch: fn(url) -> Result[List[Byte], NetError] { if url.size == 0 { .err(.refused(url)) } else { .ok([7, 8]) } }, body: body)\n}\n\n";
 
 fn fetch_one_and_fetch_both_give_what_the_page_says_under_a_handler_of_fetch() {
-    let main = "fn main() <console, alloc> {\n  with served()\n  one = fetch_one(\"a\")\n  match one {\n    .ok(page) { print(\"one {page.size}\") }\n    .err(e) { print(\"one failed\") }\n  }\n  both = fetch_both(\"a\", \"bb\")\n  match both {\n    .ok(pages) {\n      (x, y) = pages\n      print(\"both {x.size} {y.size}\")\n    }\n    .err(e) { print(\"both failed\") }\n  }\n  failed = fetch_both(\"a\", \"\")\n  match failed {\n    .ok(pages) { print(\"no\") }\n    .err(e) { print(\"second failed\") }\n  }\n}\n";
+    let main = "fn main() <Console, Alloc> {\n  with served()\n  one = fetch_one(\"a\")\n  match one {\n    .ok(page) { print(\"one {page.size}\") }\n    .err(e) { print(\"one failed\") }\n  }\n  both = fetch_both(\"a\", \"bb\")\n  match both {\n    .ok(pages) {\n      (x, y) = pages\n      print(\"both {x.size} {y.size}\")\n    }\n    .err(e) { print(\"both failed\") }\n  }\n  failed = fetch_both(\"a\", \"\")\n  match failed {\n    .ok(pages) { print(\"no\") }\n    .err(e) { print(\"second failed\") }\n  }\n}\n";
     let said = run(&program(&format!("{FETCH}{main}")));
     assert_eq!(said, "one 2\nboth 2 2\nsecond failed\n");
 }
@@ -125,7 +125,7 @@ fn fetch_one_and_fetch_both_give_what_the_page_says_under_a_handler_of_fetch() {
 fn counting(cases: &[(usize, usize)]) -> String {
     let mut s = String::new();
     for (i, &(spawned, joined)) in cases.iter().enumerate() {
-        s += &format!("fn group{i}() -> u64 <console, alloc> {{\n  with tasks()\n");
+        s += &format!("fn group{i}() -> u64 <Console, Alloc> {{\n  with tasks()\n");
         for k in 0..spawned {
             s += &format!("  t{k} = spawn {{\n    print(\"c{k}\")\n    v: u64 = {}\n    v\n  }}\n", k + 1);
         }
@@ -135,7 +135,7 @@ fn counting(cases: &[(usize, usize)]) -> String {
         }
         s += "  total\n}\n\n";
     }
-    s += "fn main() <console, alloc> {\n";
+    s += "fn main() <Console, Alloc> {\n";
     for i in 0..cases.len() {
         s += &format!("  print(\"end {{group{i}()}}\")\n");
     }
@@ -207,7 +207,7 @@ fn sharing(cases: &[(u64, u64)]) -> String {
             "fn snapshot{i}() -> u64 {{\n  mut n: u64 = {a}\n  with tasks()\n  t = spawn {{ wrapping_add(n, 1) }}\n  n = {b}\n  wrapping_add(n, join(take t))\n}}\n\n"
         );
     }
-    s += "fn twice(x: str) -> (u64, u64) {\n  with tasks()\n  ta = spawn { wrapping_add(x.size, 1) }\n  tb = spawn { wrapping_mul(x.size, 2) }\n  (join(take ta), join(take tb))\n}\n\nfn main() <console, alloc> {\n  (p, q) = twice(\"abc\")\n";
+    s += "fn twice(x: str) -> (u64, u64) {\n  with tasks()\n  ta = spawn { wrapping_add(x.size, 1) }\n  tb = spawn { wrapping_mul(x.size, 2) }\n  (join(take ta), join(take tb))\n}\n\nfn main() <Console, Alloc> {\n  (p, q) = twice(\"abc\")\n";
     for i in 0..cases.len() {
         s += &format!("  print(\"{{snapshot{i}()}} {{p}} {{q}}\")\n");
     }
@@ -257,19 +257,19 @@ fn page_block(page: &str, needle: &str) -> String {
 fn the_programs_of_the_pages_build_as_the_pages_write_them_and_give_what_they_say() {
     let snapshot = page_block("task-sharing.md", "fn snapshot()");
     let said = run(&format!(
-        "use std.console (console, print)\n{snapshot}\nfn main() <console, alloc> {{\n  print(\"{{snapshot()}}\")\n}}\n"
+        "use std.console (Console, print)\n{snapshot}\nfn main() <Console, Alloc> {{\n  print(\"{{snapshot()}}\")\n}}\n"
     ));
     assert_eq!(said, "7\n");
     let start = page_block("tasks.md", "fn start_two()");
     let said = run(&format!(
-        "use std.console (console, print)\n{start}\nfn main() <console, alloc> {{\n  start_two()\n  print(\"done\")\n}}\n"
+        "use std.console (Console, print)\n{start}\nfn main() <Console, Alloc> {{\n  start_two()\n  print(\"done\")\n}}\n"
     ));
     assert_eq!(said, "done\n");
 }
 
 /// A program cannot read the value of a child without joining it.
 fn a_task_holds_its_value_where_only_join_reads_it() {
-    let source = program("fn peek() -> u64 {\n  with tasks()\n  t = spawn { 1 }\n  t.number\n}\n\nfn main() <console, alloc> {\n  print(\"{peek()}\")\n}\n");
+    let source = program("fn peek() -> u64 {\n  with tasks()\n  t = spawn { 1 }\n  t.number\n}\n\nfn main() <Console, Alloc> {\n  print(\"{peek()}\")\n}\n");
     let errors = refused(&source);
     assert!(errors.contains("private"), "{errors}");
 }
@@ -282,10 +282,10 @@ fn both(cases: &[(u64, bool)]) -> String {
     for (i, &(_, first)) in cases.iter().enumerate() {
         let (a, b) = if first { ("ta", "tb") } else { ("tb", "ta") };
         s += &format!(
-            "fn both{i}(n: u64) -> str <alloc> {{\n  with tasks()\n  ta = spawn {{ wrapping_add(n, 1) }}\n  tb = spawn {{ \"word\" }}\n  x = join(take {a})\n  y = join(take {b})\n  \"{{x}} {{y}}\"\n}}\n\n"
+            "fn both{i}(n: u64) -> str <Alloc> {{\n  with tasks()\n  ta = spawn {{ wrapping_add(n, 1) }}\n  tb = spawn {{ \"word\" }}\n  x = join(take {a})\n  y = join(take {b})\n  \"{{x}} {{y}}\"\n}}\n\n"
         );
     }
-    s += "fn main() <console, alloc> {\n";
+    s += "fn main() <Console, Alloc> {\n";
     for (i, (n, _)) in cases.iter().enumerate() {
         s += &format!("  print(both{i}({n}))\n");
     }
@@ -324,8 +324,8 @@ fn two_children_of_different_result_types_joined_in_either_order_give_their_own_
 /// A program that opens no group has `main` carry `task`, and the system's
 /// scheduler runs each child to its end where it starts.
 fn a_program_with_no_group_has_the_system_run_each_child_to_its_end_where_it_starts() {
-    let source = program("fn main() <console, alloc, task> {\n  a = spawn {\n    print(\"a\")\n    v: u64 = 1\n    v\n  }\n  b = spawn {\n    print(\"b\")\n    v: u64 = 2\n    v\n  }\n  y: u64 = join(take b)\n  x: u64 = join(take a)\n  print(\"{x} {y}\")\n}\n")
-        .replace("use std.task (join, spawn, tasks)", "use std.task (join, spawn, task)");
+    let source = program("fn main() <Console, Alloc, Tasks> {\n  a = spawn {\n    print(\"a\")\n    v: u64 = 1\n    v\n  }\n  b = spawn {\n    print(\"b\")\n    v: u64 = 2\n    v\n  }\n  y: u64 = join(take b)\n  x: u64 = join(take a)\n  print(\"{x} {y}\")\n}\n")
+        .replace("use std.task (join, spawn, tasks)", "use std.task (Tasks, join, spawn)");
     assert_eq!(run(&source), "a\nb\n1 2\n");
 }
 
@@ -333,14 +333,14 @@ fn a_program_with_no_group_has_the_system_run_each_child_to_its_end_where_it_sta
 /// no `start` gave, so that `join` reads memory that holds no frame: this program
 /// built and ended with status 1 and nothing printed before it was refused.
 fn a_handler_of_task_written_in_a_program_is_refused() {
-    let source = program("fn shift[T](body: fn() -> T <task>) -> T <task> {\n  task(\n    start: fn(work: Frame) -> u64 { 4096 },\n    finish: fn(child: u64) -> Frame { finish(child) },\n    body: body,\n  )\n}\n\nfn main() <console, alloc> {\n  with tasks()\n  with shift()\n  b = spawn { \"seven\" }\n  s: str = join(take b)\n  print(s)\n}\n")
-        .replace("use std.task (join, spawn, tasks)", "use std.task (Frame, finish, join, spawn, task, tasks)");
+    let source = program("fn shift[T](body: fn() -> T <Tasks>) -> T <Tasks> {\n  Tasks(\n    start: fn(work: Frame) -> u64 { 4096 },\n    finish: fn(child: u64) -> Frame { finish(child) },\n    body: body,\n  )\n}\n\nfn main() <Console, Alloc> {\n  with tasks()\n  with shift()\n  b = spawn { \"seven\" }\n  s: str = join(take b)\n  print(s)\n}\n")
+        .replace("use std.task (join, spawn, tasks)", "use std.task (Frame, Tasks, finish, join, spawn, tasks)");
     let errors = refused(&source);
-    assert!(errors.contains("`task` is handled only by the schedulers of `std.task`"), "{errors}");
+    assert!(errors.contains("`Tasks` is handled only by the schedulers of `std.task`"), "{errors}");
 }
 
 fn a_child_that_assigns_a_var_is_refused() {
-    let source = program("fn counted() -> u64 {\n  mut n: u64 = 0\n  with tasks()\n  t = spawn { n = 7 }\n  _ = join(t)\n  n\n}\n\nfn main() <console, alloc> {\n  print(\"{counted()}\")\n}\n");
+    let source = program("fn counted() -> u64 {\n  mut n: u64 = 0\n  with tasks()\n  t = spawn { n = 7 }\n  _ = join(t)\n  n\n}\n\nfn main() <Console, Alloc> {\n  print(\"{counted()}\")\n}\n");
     let errors = refused(&source);
     assert!(errors.contains("this child assigns `n`"), "{errors}");
 }
@@ -348,7 +348,7 @@ fn a_child_that_assigns_a_var_is_refused() {
 fn a_value_used_once_moves_into_the_child_and_a_second_use_is_refused() {
     let items = |first: &str, second: &str| {
         program(&format!(
-            "fn two_draws(key: take Key) -> u64 {{\n  (k1, k2) = split(take key)\n  with tasks()\n  ta = spawn {{ bits(take {first}) }}\n  tb = spawn {{ bits(take {second}) }}\n  wrapping_add(join(take ta), join(take tb))\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{two_draws(seeded(1))}}\")\n}}\n"
+            "fn two_draws(key: take Key) -> u64 {{\n  (k1, k2) = split(take key)\n  with tasks()\n  ta = spawn {{ bits(take {first}) }}\n  tb = spawn {{ bits(take {second}) }}\n  wrapping_add(join(take ta), join(take tb))\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{two_draws(seeded(1))}}\")\n}}\n"
         ))
     };
     let said = run(&items("k1", "k2"));
@@ -356,7 +356,7 @@ fn a_value_used_once_moves_into_the_child_and_a_second_use_is_refused() {
     let errors = refused(&items("k1", "k1"));
     assert!(errors.contains("`k1` is used here, after it was given away"), "{errors}");
     // The parent that spawned with the key has none left.
-    let after = program("fn after(key: take Key) -> u64 {\n  with tasks()\n  ta = spawn { bits(take key) }\n  wrapping_add(join(take ta), bits(take key))\n}\n\nfn main() <console, alloc> {\n  print(\"{after(seeded(1))}\")\n}\n");
+    let after = program("fn after(key: take Key) -> u64 {\n  with tasks()\n  ta = spawn { bits(take key) }\n  wrapping_add(join(take ta), bits(take key))\n}\n\nfn main() <Console, Alloc> {\n  print(\"{after(seeded(1))}\")\n}\n");
     let errors = refused(&after);
     assert!(errors.contains("`key` is used here, after it was given away"), "{errors}");
 }
@@ -364,18 +364,18 @@ fn a_value_used_once_moves_into_the_child_and_a_second_use_is_refused() {
 fn a_function_that_spawns_with_no_group_carries_task_and_its_caller_that_opens_one_does_not() {
     let source = |effect: &str| {
         program(&format!(
-            "fn start(n: u64){effect} {{\n  _ = spawn {{ wrapping_mul(n, 2) }}\n  ()\n}}\n\nfn start_two() {{\n  with tasks()\n  start(1)\n  start(2)\n}}\n\nfn main() <console, alloc> {{\n  start_two()\n  print(\"done\")\n}}\n"
+            "fn start(n: u64){effect} {{\n  _ = spawn {{ wrapping_mul(n, 2) }}\n  ()\n}}\n\nfn start_two() {{\n  with tasks()\n  start(1)\n  start(2)\n}}\n\nfn main() <Console, Alloc> {{\n  start_two()\n  print(\"done\")\n}}\n"
         ))
-        .replace("use std.task (join, spawn, tasks)", "use std.task (join, spawn, task, tasks)")
+        .replace("use std.task (join, spawn, tasks)", "use std.task (Tasks, join, spawn, tasks)")
     };
-    assert_eq!(run(&source(" <task>")), "done\n");
+    assert_eq!(run(&source(" <Tasks>")), "done\n");
     let errors = refused(&source(""));
-    assert!(errors.contains("`spawn` needs the `task` effect, which `start` does not declare"), "{errors}");
+    assert!(errors.contains("`spawn` needs the `Tasks` effect, which `start` does not declare"), "{errors}");
     // A caller with no group of its own carries it too.
-    let caller = program("fn start(n: u64) <task> {\n  _ = spawn { n }\n  ()\n}\n\nfn start_two() {\n  start(1)\n}\n\nfn main() <console, alloc> {\n  start_two()\n}\n")
-        .replace("use std.task (join, spawn, tasks)", "use std.task (join, spawn, task, tasks)");
+    let caller = program("fn start(n: u64) <Tasks> {\n  _ = spawn { n }\n  ()\n}\n\nfn start_two() {\n  start(1)\n}\n\nfn main() <Console, Alloc> {\n  start_two()\n}\n")
+        .replace("use std.task (join, spawn, tasks)", "use std.task (Tasks, join, spawn, tasks)");
     let errors = refused(&caller);
-    assert!(errors.contains("`start` needs the `task` effect"), "{errors}");
+    assert!(errors.contains("`start` needs the `Tasks` effect"), "{errors}");
 }
 
 const CLOCK: &str = "effect clock {\n  fn now() -> u64\n}\n\nfn fake_clock[T](body: fn() -> T <clock>) -> T {\n  mut ticks: u64 = 0\n  clock(\n    now: {\n      ticks = wrapping_add(ticks, 1)\n      ticks\n    },\n    body: body,\n  )\n}\n\nfn fixed[T](tick: u64, body: fn() -> T <clock>) -> T {\n  clock(now: { tick }, body: body)\n}\n\n";
@@ -387,7 +387,7 @@ const CLOCK: &str = "effect clock {\n  fn now() -> u64\n}\n\nfn fake_clock[T](bo
 fn readings(cases: &[(usize, u64)]) -> String {
     let mut s = String::from(CLOCK);
     for (i, &(children, tick)) in cases.iter().enumerate() {
-        s += &format!("fn readings{i}() -> List[u64] <alloc> {{\n  with fixed({tick})\n  with tasks()\n");
+        s += &format!("fn readings{i}() -> List[u64] <Alloc> {{\n  with fixed({tick})\n  with tasks()\n");
         for k in 0..children {
             s += &format!("  t{k} = spawn {{ now() }}\n");
         }
@@ -397,7 +397,7 @@ fn readings(cases: &[(usize, u64)]) -> String {
         }
         s += "  all\n}\n\n";
     }
-    s += "fn main() <console, alloc> {\n";
+    s += "fn main() <Console, Alloc> {\n";
     for i in 0..cases.len() {
         s += &format!("  xs{i} = readings{i}()\n  loop j in 0..xs{i}.size {{ print(\"{{xs{i}[j]}}\") }}\n  print(\"end\")\n");
     }
@@ -441,7 +441,7 @@ fn a_child_runs_under_the_handlers_in_force_where_it_was_spawned() {
 /// asks: the state goes through the poll, and is never copied into the child.
 fn a_child_under_a_handler_that_holds_state_reads_and_changes_it() {
     let source = program(&format!(
-        "{CLOCK}fn readings() -> u64 {{\n  with fake_clock()\n  with tasks()\n  t = spawn {{ now() }}\n  u = spawn {{ now() }}\n  wrapping_add(wrapping_mul(join(take t), 10), join(take u))\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{readings()}}\")\n}}\n"
+        "{CLOCK}fn readings() -> u64 {{\n  with fake_clock()\n  with tasks()\n  t = spawn {{ now() }}\n  u = spawn {{ now() }}\n  wrapping_add(wrapping_mul(join(take t), 10), join(take u))\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{readings()}}\")\n}}\n"
     ));
     assert_eq!(run(&source), "12\n");
 }
@@ -452,7 +452,7 @@ fn a_child_under_a_handler_that_holds_state_reads_and_changes_it() {
 fn a_child_gives_its_memory_back_when_it_ends_and_its_result_is_built_in_its_parents() {
     let asked = |rounds: u64| {
         let source = program(&format!(
-            "fn build(n: u64) -> List[u64] <alloc> {{\n  mut acc: List[u64] = []\n  loop i in 0..n {{ push(mut acc, wrapping_mul(i, i)) }}\n  acc\n}}\n\nfn total(xs: List[u64]) -> u64 {{\n  mut s: u64 = 0\n  loop i in 0..xs.size {{ s = wrapping_add(s, xs[i]) }}\n  s\n}}\n\nfn child_sum(n: u64) -> u64 <alloc> {{\n  with tasks()\n  t = spawn {{ total(build(n)) }}\n  join(take t)\n}}\n\nfn child_list(n: u64) -> List[u64] <alloc> {{\n  with tasks()\n  t = spawn {{ build(n) }}\n  join(take t)\n}}\n\nfn main() <console, alloc> {{\n  mut sum: u64 = 0\n  loop j in 0..{rounds} {{\n    sum = wrapping_add(sum, child_sum(50))\n  }}\n  xs = child_list(10)\n  pad = build(300)\n  print(\"{{sum}} {{total(xs)}} {{xs.size}} {{total(pad)}}\")\n}}\n"
+            "fn build(n: u64) -> List[u64] <Alloc> {{\n  mut acc: List[u64] = []\n  loop i in 0..n {{ push(mut acc, wrapping_mul(i, i)) }}\n  acc\n}}\n\nfn total(xs: List[u64]) -> u64 {{\n  mut s: u64 = 0\n  loop i in 0..xs.size {{ s = wrapping_add(s, xs[i]) }}\n  s\n}}\n\nfn child_sum(n: u64) -> u64 <Alloc> {{\n  with tasks()\n  t = spawn {{ total(build(n)) }}\n  join(take t)\n}}\n\nfn child_list(n: u64) -> List[u64] <Alloc> {{\n  with tasks()\n  t = spawn {{ build(n) }}\n  join(take t)\n}}\n\nfn main() <Console, Alloc> {{\n  mut sum: u64 = 0\n  loop j in 0..{rounds} {{\n    sum = wrapping_add(sum, child_sum(50))\n  }}\n  xs = child_list(10)\n  pad = build(300)\n  print(\"{{sum}} {{total(xs)}} {{xs.size}} {{total(pad)}}\")\n}}\n"
         ));
         let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
         let (outcome, requests) = scalar::run_counting(&program, usize::MAX);
@@ -476,11 +476,11 @@ fn every_executable_prints_what_the_evaluator_says_when_children_are_joined() {
     // one program, so that the library of tasks is lowered and built once, and
     // the executable prints what the evaluator prints for all of them.
     let draw = |g: &mut Gen| (1 + g.below(5), 1 + g.below(5));
-    let mut s = format!("{CLOCK}fn build(n: u64) -> List[u64] <alloc> {{\n  mut acc: List[u64] = []\n  loop i in 0..n {{ push(mut acc, wrapping_mul(i, 3)) }}\n  acc\n}}\n\nfn total(xs: List[u64]) -> u64 {{\n  mut s: u64 = 0\n  loop i in 0..xs.size {{ s = wrapping_add(s, xs[i]) }}\n  s\n}}\n\n");
+    let mut s = format!("{CLOCK}fn build(n: u64) -> List[u64] <Alloc> {{\n  mut acc: List[u64] = []\n  loop i in 0..n {{ push(mut acc, wrapping_mul(i, 3)) }}\n  acc\n}}\n\nfn total(xs: List[u64]) -> u64 {{\n  mut s: u64 = 0\n  loop i in 0..xs.size {{ s = wrapping_add(s, xs[i]) }}\n  s\n}}\n\n");
     let mut main = String::new();
     for case in 0..6 {
         let (children, reads) = generate::sample(333, case, draw);
-        s += &format!("fn readings{case}() -> u64 <alloc> {{\n  with fixed(7)\n  with tasks()\n  mut sum: u64 = 0\n");
+        s += &format!("fn readings{case}() -> u64 <Alloc> {{\n  with fixed(7)\n  with tasks()\n  mut sum: u64 = 0\n");
         for k in 0..children {
             s += &format!("  t{k} = spawn {{ wrapping_add(now(), total(build({}))) }}\n", reads + k);
         }
@@ -490,7 +490,7 @@ fn every_executable_prints_what_the_evaluator_says_when_children_are_joined() {
         s += "  sum\n}\n\n";
         main += &format!("  print(\"{{readings{case}()}}\")\n");
     }
-    s += &format!("fn main() <console, alloc> {{\n{main}}}\n");
+    s += &format!("fn main() <Console, Alloc> {{\n{main}}}\n");
     let source = program(&s);
     let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
     let said = scalar::run(&scalar::passes(&program));
@@ -506,14 +506,14 @@ fn every_executable_prints_what_the_evaluator_says_when_children_are_joined() {
 /// a child that had ended. A function that lends the handle may not join it,
 /// and one that takes it may.
 fn a_child_is_joined_once_and_a_handle_is_given_away_only_where_it_is_taken() {
-    let twice = program("fn main() <console, alloc> {\n  with tasks()\n  t = spawn { \"seven\" }\n  a = join(take t)\n  b = join(take t)\n  print(\"{a} {b}\")\n}\n");
+    let twice = program("fn main() <Console, Alloc> {\n  with tasks()\n  t = spawn { \"seven\" }\n  a = join(take t)\n  b = join(take t)\n  print(\"{a} {b}\")\n}\n");
     let errors = refused(&twice);
     assert!(errors.contains("`t` is used here, after it was given away"), "{errors}");
     let once = |param: &str| {
         program(&format!(
-            "fn wait(t: {param}Task[str]) -> str <task> {{\n  join(take t)\n}}\n\nfn main() <console, alloc> {{\n  with tasks()\n  t = spawn {{ \"seven\" }}\n  print(wait({param}t))\n}}\n"
+            "fn wait(t: {param}Task[str]) -> str <Tasks> {{\n  join(take t)\n}}\n\nfn main() <Console, Alloc> {{\n  with tasks()\n  t = spawn {{ \"seven\" }}\n  print(wait({param}t))\n}}\n"
         ))
-        .replace("use std.task (join, spawn, tasks)", "use std.task (Task, join, spawn, task, tasks)")
+        .replace("use std.task (join, spawn, tasks)", "use std.task (Task, Tasks, join, spawn, tasks)")
     };
     assert_eq!(run(&once("take ")), "seven\n");
     let errors = refused(&once(""));
@@ -545,7 +545,7 @@ fn a_spawn_written_in_an_argument_or_an_expression_is_joined_as_one_bound_first_
 /// The shapes of a spawn written where it is joined, each under a group and
 /// under a scheduler of a test: the functions they share, and for each the
 /// call, and what it gives.
-const IN_PLACE_ITEMS: &str = "fn pair(x: take Task[u64], y: take Task[u64]) -> u64 <task> {\n  wrapping_add(join(take x), join(take y))\n}\n\nfn twice(x: take Task[u64]) -> u64 <task> {\n  wrapping_add(join(take x), 1)\n}\n\n";
+const IN_PLACE_ITEMS: &str = "fn pair(x: take Task[u64], y: take Task[u64]) -> u64 <Tasks> {\n  wrapping_add(join(take x), join(take y))\n}\n\nfn twice(x: take Task[u64]) -> u64 <Tasks> {\n  wrapping_add(join(take x), 1)\n}\n\n";
 
 /// What `a_spawn_written_in_an_argument_or_an_expression_is_joined_as_one_bound_first_is`
 /// runs for each of the cases, as one program, which is lowered once: for each
@@ -567,7 +567,7 @@ fn joined_in_place(cases: &[(u64, u64, u64)]) -> (Vec<Vec<String>>, Vec<Vec<Stri
         let mut lines = Vec::new();
         for (call, answer) in shapes {
             for opening in ["with tasks()".to_string(), format!("with test_scheduler({seed})")] {
-                items += &format!("fn run{n}() -> u64 <alloc, diverge> {{\n  {opening}\n  v: u64 = {call}\n  v\n}}\n\n");
+                items += &format!("fn run{n}() -> u64 <Alloc, Diverge> {{\n  {opening}\n  v: u64 = {call}\n  v\n}}\n\n");
                 main += &format!("  print(\"{{run{n}()}}\")\n");
                 lines.push(answer.to_string());
                 n += 1;
@@ -575,8 +575,8 @@ fn joined_in_place(cases: &[(u64, u64, u64)]) -> (Vec<Vec<String>>, Vec<Vec<Stri
         }
         expected.push(lines);
     }
-    let source = program(&format!("{items}fn main() <console, alloc, diverge> {{\n{main}}}\n"))
-        .replace("use std.task (join, spawn, tasks)", "use std.task (Task, join, spawn, task, tasks, test_scheduler)");
+    let source = program(&format!("{items}fn main() <Console, Alloc, Diverge> {{\n{main}}}\n"))
+        .replace("use std.task (join, spawn, tasks)", "use std.task (Task, Tasks, join, spawn, tasks, test_scheduler)");
     let said = run(&source);
     let lines: Vec<String> = said.lines().map(String::from).collect();
     assert_eq!(lines.len(), n, "{said}");

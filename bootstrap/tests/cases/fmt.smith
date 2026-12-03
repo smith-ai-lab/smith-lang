@@ -1,13 +1,13 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Cat {
   name: str
 }
 
 impl Fmt[Cat] {
-  fn fmt(value: Cat) -> str <alloc> { "a cat named {value.name}" }
+  fn fmt(value: Cat) -> str <Alloc> { "a cat named {value.name}" }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{Cat(name: "tom")}")
 }

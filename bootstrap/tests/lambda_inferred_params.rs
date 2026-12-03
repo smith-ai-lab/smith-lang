@@ -136,9 +136,9 @@ impl Case {
             .collect();
         let (low, high) = self.sum();
         format!(
-            "use std.console (console, print)\n\n\
+            "use std.console (Console, print)\n\n\
              fn go({}) -> {low}..{} {{\n  f = {lambda}\n  {}\n}}\n\n\
-             fn main() <console, alloc> {{\n  print(\"{{go({})}}\")\n}}\n",
+             fn main() <Console, Alloc> {{\n  print(\"{{go({})}}\")\n}}\n",
             params.join(", "),
             high + 1,
             calls.join(" + "),
@@ -294,9 +294,9 @@ fn a_bound_lambda_called_with_what_its_own_calls_give_so_that_its_range_grows_is
 }
 
 fn a_bound_lambda_called_with_what_its_own_calls_give_that_settles_is_inferred() {
-    let source = "use std.console (console, print)\n\n\
+    let source = "use std.console (Console, print)\n\n\
                   fn chain(a: 0..40) -> 0..100 {\n  half = fn(v) { v / 2 }\n  y = half(a)\n  z = half(y)\n  half(z) + half(10)\n}\n\n\
-                  fn main() <console, alloc> {\n  print(\"{chain(3)}\")\n}\n";
+                  fn main() <Console, Alloc> {\n  print(\"{chain(3)}\")\n}\n";
     let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for\n{source}"));
     assert_eq!(scalar::run(&program).stdout, b"5\n");
 }
@@ -313,8 +313,8 @@ fn a_bound_lambda_that_reads_names_keeps_the_types_of_those_names_and_takes_the_
             let (low, high) = (x.min(y), x.max(y));
             let top = high + k + 1;
             let calls = format!("f({x}) + f({y})");
-            let head = "use std.console (console, print)\n\n";
-            let tail = "\nfn main() <console, alloc> {\n";
+            let head = "use std.console (Console, print)\n\n";
+            let tail = "\nfn main() <Console, Alloc> {\n";
             let programs = [
                 format!("{head}fn run(k: 0..{}) -> 0..{} {{\n  f = fn(a) {{ a + k }}\n  {calls}\n}}\n{tail}  print(\"{{run({k})}}\")\n}}\n", k + 1, 2 * top),
                 format!("{head}{tail}  mut k: 0..{} = {k}\n  f = fn(a) {{ a + k }}\n  print(\"{{{calls}}}\")\n}}\n", k + 1),

@@ -1,9 +1,9 @@
-use std.console (console, print)
+use std.console (Console, print)
 use std.int (saturating_mul)
 
 fn double(n: Byte) -> Byte { saturating_mul(n, 2) }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   x = 10
   print("{double(x)}")
   y = 10

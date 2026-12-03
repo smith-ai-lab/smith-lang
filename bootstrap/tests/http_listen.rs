@@ -451,18 +451,18 @@ fn under_a_handler() -> Vec<String> {
         s.replace('\\', "\\\\").replace('"', "\\\"").replace('{', "\\{").replace('}', "\\}")
     };
     let mut main = String::from(
-        "fn said(r: Response) -> str <alloc> {\n  match r {\n    .headers_only(h) { \"\" }\n    .with_body(w) {\n      match utf8(freeze(content(w.body))) {\n        .ok(t) { t }\n        .err(e) { \"\" }\n      }\n    }\n  }\n}\n\nfn copy_of(r: Request) -> Request <alloc> {\n  Request(method: r.method, path: r.path, query: r.query, headers: [], body: r.body)\n}\n\n\
-         fn once[T](asked: Request, sink: fn(Response), body: fn() -> T <http>) -> T <alloc> {\n  http(request: { copy_of(asked) }, send: fn(r) { sink(r) }, body: body)\n}\n\n\
-         fn ask(method: Method, path: str, body: str) <console, alloc> {\n  with once(Request(method: method, path: path, query: \"\", headers: [], body: body), fn(r) { print(\"{status_of(r)} {said(r)}\") })\n  app()\n}\n\n\
-         fn main() <console, alloc> {\n",
+        "fn said(r: Response) -> str <Alloc> {\n  match r {\n    .headers_only(h) { \"\" }\n    .with_body(w) {\n      match utf8(freeze(content(w.body))) {\n        .ok(t) { t }\n        .err(e) { \"\" }\n      }\n    }\n  }\n}\n\nfn copy_of(r: Request) -> Request <Alloc> {\n  Request(method: r.method, path: r.path, query: r.query, headers: [], body: r.body)\n}\n\n\
+         fn once[T](asked: Request, sink: fn(Response), body: fn() -> T <Http>) -> T <Alloc> {\n  Http(request: { copy_of(asked) }, send: fn(r) { sink(r) }, body: body)\n}\n\n\
+         fn ask(method: Method, path: str, body: str) <Console, Alloc> {\n  with once(Request(method: method, path: path, query: \"\", headers: [], body: body), fn(r) { print(\"{status_of(r)} {said(r)}\") })\n  app()\n}\n\n\
+         fn main() <Console, Alloc> {\n",
     );
     for (method, path, body) in REQUESTS {
         main.push_str(&format!("  ask(.{}, \"{path}\", \"{}\")\n", method.to_lowercase(), quoted(body)));
     }
     main.push_str("}\n");
     let routes = routes()
-        .replace("use std.http (get, http, listen, post, routes)", "use std.console (console, print)\nuse std.http (Request, Response, get, http, post, routes, status_of)\nuse std.list (freeze)\nuse std.message (Method, content)\nuse std.utf8 (utf8)")
-        .replace("use std.net (net)\n", "")
+        .replace("use std.http (Http, get, listen, post, routes)", "use std.console (Console, print)\nuse std.http (Http, Request, Response, get, post, routes, status_of)\nuse std.list (freeze)\nuse std.message (Method, content)\nuse std.utf8 (utf8)")
+        .replace("use std.net (Net)\n", "")
         .replace("use std.deserialize (ReadError)\nuse std.fromtext (from_text)\n", "");
     let source = format!("{routes}\n{main}");
     let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
@@ -663,10 +663,10 @@ fn a_thousand_connections_open_at_once_are_each_answered() {
 const NEVER_ACCEPTS: &str = "use std.deserialize (ReadError)
 use std.fromtext (from_text)
 use std.instant (ms)
-use std.net (listen_on, net, stop)
-use std.time (sleep, time)
+use std.net (Net, listen_on, stop)
+use std.time (Time, sleep)
 
-fn main(args: List[str]) <net, time, alloc> {
+fn main(args: List[str]) <Net, Time, Alloc> {
   if args.size == 0 { return }
   number: Result[1..65536, ReadError] = from_text(\"port\", args[0])
   match number {
@@ -772,11 +772,11 @@ fn the_deployment_of_the_page_built_by_its_name_answers_on_the_port_it_is_given(
     }
     let dir = folder("http_listen_project");
     let main = routes()
-        .replace("use std.http (get, http, listen, post, routes)", "use std.http (get, http, post, routes)")
-        .replace("use std.net (net)\n", "")
+        .replace("use std.http (Http, get, listen, post, routes)", "use std.http (Http, get, post, routes)")
+        .replace("use std.net (Net)\n", "")
         .replace("use std.deserialize (ReadError)\nuse std.fromtext (from_text)\n", "")
         .replace("fn app()", "pub fn main()");
-    let project = "use main (main)\nuse std.http (listen)\nuse std.net (net)\nuse std.project (Package)\n\npackage = Package(name: \"users\")\n\npub fn serve(; port: 1..65536 = 8080) <net, alloc, diverge> {\n  with listen(port: port)\n  main()\n}\n";
+    let project = "use main (main)\nuse std.http (listen)\nuse std.net (Net)\nuse std.project (Package)\n\npackage = Package(name: \"users\")\n\npub fn serve(; port: 1..65536 = 8080) <Net, Alloc, Diverge> {\n  with listen(port: port)\n  main()\n}\n";
     std::fs::write(dir.join("main.smith"), main).unwrap();
     std::fs::write(dir.join("project.smith"), project).unwrap();
     let built = smith(&dir, &["build", "serve"]);

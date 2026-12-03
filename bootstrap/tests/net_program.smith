@@ -1,8 +1,8 @@
-use std.console (console, print)
+use std.console (Console, print)
 use std.deserialize (ReadError)
 use std.fromtext (from_text)
 use std.list (append, freeze, push)
-use std.net (Address, Connection, NetError, accept, bind, close, connect, listen, net, read, receive, write)
+use std.net (Address, Connection, NetError, accept, bind, close, connect, listen, Net, read, receive, write)
 use std.utf8 (utf8)
 
 fn name(e: NetError) -> str {
@@ -35,7 +35,7 @@ fn text(bytes: take List[Byte]) -> str {
 
 // What `echo_once` of the library's page does, with a line to say that the
 // listener is open, so that a test connects after it and not before.
-fn once(port: 1..65536) -> Result[(), NetError] <console, net, alloc> {
+fn once(port: 1..65536) -> Result[(), NetError] <Console, Net, Alloc> {
   with l = listen("127.0.0.1", .at(port))
   print("ready")
   c = try accept(l)
@@ -44,14 +44,14 @@ fn once(port: 1..65536) -> Result[(), NetError] <console, net, alloc> {
   result
 }
 
-fn turn(c: Connection) -> Result[(), NetError] <net, alloc> {
+fn turn(c: Connection) -> Result[(), NetError] <Net, Alloc> {
   match try read(c, 4096) {
     .bytes(chunk) { write(c, freeze(take chunk.bytes)) }
     .ended { .ok(()) }
   }
 }
 
-fn drain(c: Connection) -> Result[List[Byte], NetError] <net, alloc> {
+fn drain(c: Connection) -> Result[List[Byte], NetError] <Net, Alloc> {
   mut all: List[Byte] = []
   loop round in 0..2000000 {
     match try read(c, 4096) {
@@ -62,7 +62,7 @@ fn drain(c: Connection) -> Result[List[Byte], NetError] <net, alloc> {
   .ok(all)
 }
 
-fn send_back(c: Connection) -> Result[Nat, NetError] <net, alloc> {
+fn send_back(c: Connection) -> Result[Nat, NetError] <Net, Alloc> {
   all = try drain(c)
   size = all.size
   try write(c, freeze(take all))
@@ -70,7 +70,7 @@ fn send_back(c: Connection) -> Result[Nat, NetError] <net, alloc> {
 }
 
 // Reads until the other side finishes sending, and then sends all of it back.
-fn everything(port: 1..65536) -> Result[Nat, NetError] <console, net, alloc> {
+fn everything(port: 1..65536) -> Result[Nat, NetError] <Console, Net, Alloc> {
   with l = listen("127.0.0.1", .at(port))
   print("ready")
   c = try accept(l)
@@ -80,7 +80,7 @@ fn everything(port: 1..65536) -> Result[Nat, NetError] <console, net, alloc> {
 }
 
 // What `ask` of the library's page does, at the port a test gives.
-fn ask(port: 1..65536, question: str) -> Result[List[Byte], NetError] <net, alloc> {
+fn ask(port: 1..65536, question: str) -> Result[List[Byte], NetError] <Net, Alloc> {
   with c = connect("127.0.0.1", port)
   try write(c, question.bytes)
   match try read(c, 4096) {
@@ -89,14 +89,14 @@ fn ask(port: 1..65536, question: str) -> Result[List[Byte], NetError] <net, allo
   }
 }
 
-fn datagram(port: 1..65536) -> Result[(Address, List[Byte]), NetError] <console, net, alloc> {
+fn datagram(port: 1..65536) -> Result[(Address, List[Byte]), NetError] <Console, Net, Alloc> {
   with s = bind("127.0.0.1", .at(port))
   print("ready")
   receive(s, 1024)
 }
 
 // Writes until the other side's close is told, which a write after it gives.
-fn writing(port: 1..65536) -> Result[(), NetError] <net, alloc> {
+fn writing(port: 1..65536) -> Result[(), NetError] <Net, Alloc> {
   with c = connect("127.0.0.1", port)
   mut block: List[Byte] = []
   loop k in 0..65536 { push(mut block, 7) }
@@ -107,32 +107,32 @@ fn writing(port: 1..65536) -> Result[(), NetError] <net, alloc> {
   .ok(())
 }
 
-fn listening(port: 1..65536) -> Result[(), NetError] <net> {
+fn listening(port: 1..65536) -> Result[(), NetError] <Net> {
   with l = listen("127.0.0.1", .at(port))
   .ok(())
 }
 
 // An address that no interface of the machine holds, which the system refuses.
-fn elsewhere(port: 1..65536) -> Result[(), NetError] <net> {
+fn elsewhere(port: 1..65536) -> Result[(), NetError] <Net> {
   with l = listen("192.0.2.7", .at(port))
   .ok(())
 }
 
 // A listener and a socket at the port that the system chooses.
-fn anywhere() -> Result[(), NetError] <net> {
+fn anywhere() -> Result[(), NetError] <Net> {
   with l = listen("127.0.0.1", .any)
   with s = bind("127.0.0.1", .any)
   .ok(())
 }
 
-fn answer(what: Result[(), NetError]) <console> {
+fn answer(what: Result[(), NetError]) <Console> {
   match what {
     .ok(()) { print("ok") }
     .err(e) { print(name(e)) }
   }
 }
 
-fn at(port: str, then: fn(1..65536)) <console> {
+fn at(port: str, then: fn(1..65536)) <Console> {
   number: Result[1..65536, ReadError] = from_text("port", port)
   match number {
     .ok(p) { then(p) }
@@ -140,7 +140,7 @@ fn at(port: str, then: fn(1..65536)) <console> {
   }
 }
 
-fn main(args: List[str]) <console, net, alloc> {
+fn main(args: List[str]) <Console, Net, Alloc> {
   if args.size == 0 {
     print("usage")
     return

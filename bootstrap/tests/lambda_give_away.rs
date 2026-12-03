@@ -60,13 +60,13 @@ impl Src {
 }
 
 /// The names of the library the programs of this file use.
-const USES: &str = "use std.console (console, print)
+const USES: &str = "use std.console (Console, print)
 use std.int (wrapping_add)
 
 ";
 
 /// The same for a program that adds nothing.
-const USES_WITHOUT_ADD: &str = "use std.console (console, print)
+const USES_WITHOUT_ADD: &str = "use std.console (Console, print)
 
 ";
 
@@ -101,7 +101,7 @@ fn printed(source: &str) -> String {
 
 /// What `main` of a program prints for a function `user` of three keys.
 const MAIN: &str = "
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(\"{user(Key(secret: 3), Key(secret: 5), Key(secret: 11))}\")
 }
 ";
@@ -582,7 +582,7 @@ fn a_function_that_may_not_call_its_function_is_given_a_lambda_that_gives_away_o
         src.push("run(false, take z) ");
         let at = src.mark();
         src.push("fn(y) { keep(take x) }\n}\n\n");
-        src.push("fn main() <console, alloc> {\n  print(\"{sink(user(Key(secret: 3), Key(secret: 4)))}\")\n}\n");
+        src.push("fn main() <Console, Alloc> {\n  print(\"{sink(user(Key(secret: 3), Key(secret: 4)))}\")\n}\n");
         (src.text, at)
     };
     let (discarding, _) = program(": Discard");

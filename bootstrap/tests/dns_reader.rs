@@ -112,13 +112,13 @@ fn every_truncated_and_every_corrupted_form_of_an_answer_is_read_to_its_end_and_
     }
     let cuts = if cut { "m.size" } else { "0" };
     let source = format!(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 use std.dns (read_reply)
 use std.int (saturating_add)
 use std.list (push)
 
 // How many addresses the message holds, and 99 when it is not believed.
-fn read(m: List[Byte], kind: u16) -> Nat <alloc> {{
+fn read(m: List[Byte], kind: u16) -> Nat <Alloc> {{
   match read_reply(m, 4660, \"a.test\", kind) {{
     .some(r) {{ r.addresses.size }}
     .none {{ 99 }}
@@ -126,7 +126,7 @@ fn read(m: List[Byte], kind: u16) -> Nat <alloc> {{
 }}
 
 // The message with the byte at `at` made `value`.
-fn changed(m: List[Byte], at: Nat, value: Byte) -> List[Byte] <alloc> {{
+fn changed(m: List[Byte], at: Nat, value: Byte) -> List[Byte] <Alloc> {{
   mut made: List[Byte] = []
   loop i in 0..m.size {{
     if i == at {{ push(mut made, value) }} else {{ push(mut made, m[i]) }}
@@ -135,7 +135,7 @@ fn changed(m: List[Byte], at: Nat, value: Byte) -> List[Byte] <alloc> {{
 }}
 
 // The message whose first bytes are the first `n`.
-fn first(m: List[Byte], n: Nat) -> List[Byte] <alloc> {{
+fn first(m: List[Byte], n: Nat) -> List[Byte] <Alloc> {{
   mut made: List[Byte] = []
   loop i in 0..m.size {{
     if i < n {{ push(mut made, m[i]) }}
@@ -143,7 +143,7 @@ fn first(m: List[Byte], n: Nat) -> List[Byte] <alloc> {{
   made
 }}
 
-fn survey(m: List[Byte], kind: u16) <console, alloc> {{
+fn survey(m: List[Byte], kind: u16) <Console, Alloc> {{
   mut believed: Nat = 0
   loop n in 0..{cuts} {{
     if read(first(m, n), kind) != 99 {{ believed = saturating_add(believed, 1) }}
@@ -162,7 +162,7 @@ fn survey(m: List[Byte], kind: u16) <console, alloc> {{
   print(\"{{read(m, kind)}} {{believed}} {{corrupted}}\")
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
 {calls}}}
 "
     );

@@ -45,6 +45,10 @@ pub const ONCE: &[Test] = &[
         a_handler_of_an_operation_with_type_parameters_gives_the_value_the_model_gives,
     ),
     (
+        "lowercase_built_in_and_library_effect_names_are_refused_as_unknown",
+        lowercase_built_in_and_library_effect_names_are_refused_as_unknown,
+    ),
+    (
         "a_handler_lambda_that_treats_a_type_parameter_of_its_operation_as_a_type_is_refused",
         a_handler_lambda_that_treats_a_type_parameter_of_its_operation_as_a_type_is_refused,
     ),
@@ -152,13 +156,13 @@ fn a_caller_of_an_operation_carries_its_effect_and_is_refused_naming_the_operati
 {
     let program = |carries: &str, main: &str| {
         format!(
-            "\neffect time {{\n  fn now() -> u64\n}}\n\n\
+            "\neffect Time {{\n  fn now() -> u64\n}}\n\n\
              fn stamp() -> u64{carries} {{\n  now()\n}}\n\nfn main(){main} {{\n  x = stamp()\n}}\n"
         )
     };
-    // It checks: `main` carries `time` too, and what is said is that nothing
+    // It checks: `main` carries `Time` too, and what is said is that nothing
     // answers it, at `main` and not in `stamp`.
-    let source = program(" <time>", " <time>");
+    let source = program(" <Time>", " <Time>");
     let accepted = errors(&source);
     assert_eq!(accepted.len(), 1, "{accepted:?}");
     assert_eq!(accepted[0].pos.line, place(&source, "fn main").line);
@@ -166,10 +170,10 @@ fn a_caller_of_an_operation_carries_its_effect_and_is_refused_naming_the_operati
     let refused = errors(&source);
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert_eq!(refused[0].pos, place(&source, "now()\n}\n\nfn main"));
-    for name in ["`now`", "`time`", "`stamp`"] {
+    for name in ["`now`", "`Time`", "`stamp`"] {
         assert!(refused[0].message.contains(name), "{name} in {refused:?}");
     }
-    assert!(refused[0].fix.as_deref().is_some_and(|f| f.contains("time")));
+    assert!(refused[0].fix.as_deref().is_some_and(|f| f.contains("Time")));
 }
 
 /// A chain of functions, the first of which calls an operation and each other
@@ -285,18 +289,18 @@ fn console_is_declared_by_the_library_and_print_is_its_operation() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../std/console.smith"),
     )
     .unwrap();
-    assert!(library.lines().any(|l| l.starts_with("pub effect console")));
+    assert!(library.lines().any(|l| l.starts_with("pub effect Console")));
     assert!(!library.contains("__print"));
     assert!(!library.lines().any(|l| l.starts_with("pub fn print")));
-    let source = "use std.console (console, print)\n\nfn greet() {\n  print(\"hi\")\n}\n\n\
-                  fn main() <console> {\n  greet()\n}\n";
+    let source = "use std.console (Console, print)\n\nfn greet() {\n  print(\"hi\")\n}\n\n\
+                  fn main() <Console> {\n  greet()\n}\n";
     let refused = errors(source);
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert_eq!(refused[0].pos, place(source, "print(\"hi\")"));
-    for name in ["`print`", "`console`", "`greet`"] {
+    for name in ["`print`", "`Console`", "`greet`"] {
         assert!(refused[0].message.contains(name), "{name} in {refused:?}");
     }
-    let program = source.replace("fn greet()", "fn greet() <console>");
+    let program = source.replace("fn greet()", "fn greet() <Console>");
     assert!(errors(&program).is_empty(), "{:?}", errors(&program));
 }
 
@@ -309,17 +313,17 @@ fn an_effect_that_reaches_main_with_no_answer_is_one_error_naming_it() {
         30,
         |g: &mut Gen| (g.below(3) + 1, g.below(2) == 0, g.below(2) == 0),
         |(count, with_console, with_alloc)| {
-            let mut source = String::from("use std.console (console, print)\n\n");
+            let mut source = String::from("use std.console (Console, print)\n\n");
             let names: Vec<String> = (0..*count).map(|i| format!("fx{i}")).collect();
             for name in &names {
                 source += &format!("effect {name} {{\n  fn go_{name}()\n}}\n\n");
             }
             let mut listed = names.clone();
             if *with_console {
-                listed.push("console".to_string());
+                listed.push("Console".to_string());
             }
             if *with_alloc {
-                listed.push("alloc".to_string());
+                listed.push("Alloc".to_string());
             }
             source += &format!("fn main() <{}> {{\n}}\n", listed.join(", "));
             let found = errors(&source);
@@ -358,9 +362,9 @@ fn printed(source: &str) -> String {
 /// and the type the handler gives were one, and one that built a struct of the
 /// type panicked.
 fn a_handler_lambda_of_an_operation_with_type_parameters_gives_the_value_it_is_given() {
-    let pass = "use std.console (console, print)\n\neffect store {\n  fn put[T](x: take T) -> T\n}\n\nfn same[T](x: take T) -> T { x }\n\nfn main() <console, alloc> {\n  r = store(put: fn(x) { same(take x) }, body: { put(\"s\") })\n  print(r)\n}\n";
+    let pass = "use std.console (Console, print)\n\neffect store {\n  fn put[T](x: take T) -> T\n}\n\nfn same[T](x: take T) -> T { x }\n\nfn main() <Console, Alloc> {\n  r = store(put: fn(x) { same(take x) }, body: { put(\"s\") })\n  print(r)\n}\n";
     assert_eq!(printed(pass), "s\n");
-    let built = "use std.console (console, print)\n\nstruct Tk[T] {\n  value: T\n}\n\neffect jobs {\n  fn run[T](work: take fn() -> T) -> Tk[T]\n}\n\nfn main() <console, alloc> {\n  r = jobs(run: fn(work) { Tk(value: work()) }, body: { run({ \"x\" }) })\n  print(r.value)\n}\n";
+    let built = "use std.console (Console, print)\n\nstruct Tk[T] {\n  value: T\n}\n\neffect jobs {\n  fn run[T](work: take fn() -> T) -> Tk[T]\n}\n\nfn main() <Console, Alloc> {\n  r = jobs(run: fn(work) { Tk(value: work()) }, body: { run({ \"x\" }) })\n  print(r.value)\n}\n";
     assert_eq!(printed(built), "x\n");
 }
 
@@ -369,7 +373,7 @@ fn a_handler_lambda_of_an_operation_with_type_parameters_gives_the_value_it_is_g
 /// operation is called at.
 fn a_handler_in_a_generic_function_keeps_the_type_parameters_of_the_operation_and_of_the_function_apart()
 {
-    let source = "use std.console (console, print)\n\neffect store {\n  fn put[T](x: take T) -> T\n}\n\nfn same[T](x: take T) -> T { x }\n\nfn through[U](u: take U) -> U <alloc> {\n  store(put: fn(x) { same(take x) }, body: { put(take u) })\n}\n\nfn main() <console, alloc> {\n  a = through(\"g\")\n  b: u64 = through(5)\n  r = store(put: fn(x) { same(take x) }, body: {\n    c = put(\"s\")\n    d: u64 = put(7)\n    \"{c} {d}\"\n  })\n  print(\"{a} {b} {r}\")\n}\n";
+    let source = "use std.console (Console, print)\n\neffect store {\n  fn put[T](x: take T) -> T\n}\n\nfn same[T](x: take T) -> T { x }\n\nfn through[U](u: take U) -> U <Alloc> {\n  store(put: fn(x) { same(take x) }, body: { put(take u) })\n}\n\nfn main() <Console, Alloc> {\n  a = through(\"g\")\n  b: u64 = through(5)\n  r = store(put: fn(x) { same(take x) }, body: {\n    c = put(\"s\")\n    d: u64 = put(7)\n    \"{c} {d}\"\n  })\n  print(\"{a} {b} {r}\")\n}\n";
     assert_eq!(printed(source), "g 5 s 7\n");
 }
 
@@ -436,12 +440,12 @@ fn a_handler_of_an_operation_with_type_parameters_gives_the_value_the_model_give
             let handler = format!("fx(put: {lambda_text}, body: body)");
             let source = if *wrapped {
                 format!(
-                    "use std.console (console, print)\n\n{prelude}effect fx {{\n  {operation}\n}}\n\nfn run[R](body: fn() -> R <fx>) -> R {{\n  {handler}\n}}\n\nfn main() <console, alloc> {{\n  with run()\n{calls}}}\n"
+                    "use std.console (Console, print)\n\n{prelude}effect fx {{\n  {operation}\n}}\n\nfn run[R](body: fn() -> R <fx>) -> R {{\n  {handler}\n}}\n\nfn main() <Console, Alloc> {{\n  with run()\n{calls}}}\n"
                 )
             } else {
                 let body = &calls;
                 format!(
-                    "use std.console (console, print)\n\n{prelude}effect fx {{\n  {operation}\n}}\n\nfn main() <console, alloc> {{\n  fx(put: {lambda_text}, body: {{\n{body}  }})\n}}\n"
+                    "use std.console (Console, print)\n\n{prelude}effect fx {{\n  {operation}\n}}\n\nfn main() <Console, Alloc> {{\n  fx(put: {lambda_text}, body: {{\n{body}  }})\n}}\n"
                 )
             };
             let expected: String = model.iter().map(|m| format!("{m}\n")).collect();
@@ -479,7 +483,7 @@ fn a_handler_lambda_that_treats_a_type_parameter_of_its_operation_as_a_type_is_r
                 )
             };
             let source = format!(
-                "use std.console (console, print)\n\neffect fx {{\n  {operation}\n}}\n\nfn main() <console, alloc> {{\n  r = fx(put: {}, body: {{ {call} }})\n  print(r)\n}}\n",
+                "use std.console (Console, print)\n\neffect fx {{\n  {operation}\n}}\n\nfn main() <Console, Alloc> {{\n  r = fx(put: {}, body: {{ {call} }})\n  print(r)\n}}\n",
                 lambdas[*lambda]
             );
             let found = errors(&source);
@@ -489,4 +493,20 @@ fn a_handler_lambda_that_treats_a_type_parameter_of_its_operation_as_a_type_is_r
             assert!(found.iter().all(|e| e.pos.line == at.line), "for\n{source}\n{found:?}");
         },
     );
+}
+
+/// Old lowercase built-in and library effect names are refused as unknown
+/// effects, while their PascalCase names are accepted.
+fn lowercase_built_in_and_library_effect_names_are_refused_as_unknown() {
+    for old in ["alloc", "diverge", "gpu", "exec", "ui", "console", "task"] {
+        let source = format!("fn main() <{old}> {{ }}\n");
+        let found = errors(&source);
+        assert!(
+            found.iter().any(|e| e.message.contains(&format!("no effect named `{old}`"))),
+            "expected unknown effect for `{old}`, got {found:?}"
+        );
+    }
+    let ok = "use std.console (Console, print)\nuse std.task (Tasks, join, spawn, tasks)\n\nfn spin() <Diverge> { loop { } }\n\nfn work() -> str <Tasks, Alloc> {\n  t = spawn { \"ok\" }\n  join(take t)\n}\n\nfn main() <Console, Alloc> {\n  with tasks()\n  print(work())\n}\n";
+    let found = errors(ok);
+    assert!(found.is_empty(), "{found:?}");
 }

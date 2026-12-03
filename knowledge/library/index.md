@@ -37,13 +37,13 @@ The modules of the standard library, one file each, named for the module. A modu
 - [oauth.md](oauth.md): `std.oauth`, with which a server is an OAuth resource server: it says which authorization server to use and lets in only a request with a token from it.
 - [random.md](random.md): random bits from a key, distributions as ordinary structs with the `Sample` and `LogProb` traits, and how a program adds its own.
 - [errors.md](errors.md): what each case of an error of the library holds, so its message says what failed and on what, and the `Fmt` that writes it.
-- [fs.md](fs.md): the `fs` effect, for files: a file open for a block, ranges of it read as values, and reading and writing a whole file.
-- [net.md](net.md): the `net` effect, for connections and datagrams, each a value used exactly once.
+- [fs.md](fs.md): the `Fs` effect, for files: a file open for a block, ranges of it read as values, and reading and writing a whole file.
+- [net.md](net.md): the `Net` effect, for connections and datagrams, each a value used exactly once.
 - [store.md](store.md): the `store` effect, which keeps bytes under keys past the end of the program, and `save` and `load`, which keep any value that has `Serialize`.
-- [fetch.md](fetch.md): the `fetch` effect, by which a program sends an HTTP request to another server, and what answers it natively and in a WebAssembly module.
+- [fetch.md](fetch.md): the `Fetch` effect, by which a program sends an HTTP request to another server, and what answers it natively and in a WebAssembly module.
 - [alloc.md](alloc.md): `std.alloc`, with `arena`, which gives the rest of a block an arena of its own that is freed whole when the block ends.
 - [task.md](task.md): `std.task`, with `tasks`, `spawn`, and `join`, which open a task group, start a child in it, and wait for the child's value.
-- [console.md](console.md): the `console` effect, for a program's standard input, output, and error.
-- [time.md](time.md): the `time` effect, by which a program reads the clock and waits for a time.
+- [console.md](console.md): the `Console` effect, for a program's standard input, output, and error.
+- [time.md](time.md): the `Time` effect, by which a program reads the clock and waits for a time.
 - [instant.md](instant.md): `std.instant`, with `Instant` and `Duration`, the types of a point and of a span of time.
-- [entropy.md](entropy.md): the `entropy` effect, which gives a program bytes nobody can predict from the operating system or the WebAssembly host.
+- [entropy.md](entropy.md): the `Entropy` effect, which gives a program bytes nobody can predict from the operating system or the WebAssembly host.

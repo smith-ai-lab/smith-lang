@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 fn inside(i: Byte, n: Byte) -> bool { i < n }
 
@@ -8,4 +8,4 @@ fn at(i: Byte, n: Byte) -> Byte
   n - i
 }
 
-fn main() <console, alloc> { print("{at(3, 9)} {inside(9, 3)}") }
+fn main() <Console, Alloc> { print("{at(3, 9)} {inside(9, 3)}") }

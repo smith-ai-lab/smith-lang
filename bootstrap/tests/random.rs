@@ -96,7 +96,7 @@ fn printed(source: &str) -> String {
     String::from_utf8(scalar::run(&program).stdout).unwrap()
 }
 
-const HEAD: &str = "use std.console (console, print)\nuse std.fmt (hex)\nuse std.random (Words, bits, seeded, split, threefry)\n\n";
+const HEAD: &str = "use std.console (Console, print)\nuse std.fmt (hex)\nuse std.random (Words, bits, seeded, split, threefry)\n\n";
 
 /// The vectors of `kat_vectors` of Random123 for `threefry2x64 20`: the
 /// counter and key of all zeros, of all ones, and of the digits of pi.
@@ -121,7 +121,7 @@ const VECTORS: [([u64; 2], [u64; 2], [u64; 2]); 3] = [
 /// The generator the page gives is the one Random123 publishes, for the three
 /// vectors that file holds, and the Rust model is it too.
 fn threefry_gives_the_published_vectors() {
-    let mut body = String::from("fn main() <console, alloc> {\n");
+    let mut body = String::from("fn main() <Console, Alloc> {\n");
     for (i, (counter, key, _)) in VECTORS.iter().enumerate() {
         body += &format!(
             "  r{i} = threefry(Words(first: {}, second: {}), Words(first: {}, second: {}))\n  print(\"{{hex(r{i}.first, width: 16, letters: .lower)}} {{hex(r{i}.second, width: 16, letters: .lower)}}\")\n",
@@ -153,7 +153,7 @@ fn seeds(g: &mut Gen) -> Vec<u64> {
 /// `split` makes of it, are those the model gives; and the three differ.
 fn bits_and_split_and_seeded_give_what_the_model_of_the_generator_gives_for_every_seed() {
     generate::check(160, 12, seeds, |seeds| {
-        let mut body = String::from("fn main() <console, alloc> {\n");
+        let mut body = String::from("fn main() <Console, Alloc> {\n");
         for (i, seed) in seeds.iter().enumerate() {
             body += &format!(
                 "  (a{i}, b{i}) = split(seeded({seed}))\n  print(\"{{bits(seeded({seed}))}} {{bits(take a{i})}} {{bits(take b{i})}}\")\n"
@@ -184,7 +184,7 @@ fn bits_and_split_and_seeded_give_what_the_model_of_the_generator_gives_for_ever
 
 /// A key given to `bits` or `split` is given away, so a second use is refused.
 fn a_key_is_used_once() {
-    let twice = format!("{HEAD}fn main() <console, alloc> {{\n  key = seeded(1)\n  print(\"{{bits(take key)}} {{bits(take key)}}\")\n}}\n");
+    let twice = format!("{HEAD}fn main() <Console, Alloc> {{\n  key = seeded(1)\n  print(\"{{bits(take key)}} {{bits(take key)}}\")\n}}\n");
     let Err(errors) = check(twice.as_bytes()) else {
         panic!("a key was used twice");
     };
@@ -192,7 +192,7 @@ fn a_key_is_used_once() {
         errors.iter().any(|e| e.message.contains("key")),
         "{errors:?}"
     );
-    let once = format!("{HEAD}fn main() <console, alloc> {{\n  key = seeded(1)\n  print(\"{{bits(take key)}}\")\n}}\n");
+    let once = format!("{HEAD}fn main() <Console, Alloc> {{\n  key = seeded(1)\n  print(\"{{bits(take key)}}\")\n}}\n");
     assert!(check(once.as_bytes()).is_ok());
 }
 
@@ -229,12 +229,12 @@ const EDGES: [(u64, u64); 8] = [
     (45_371_710, (1 << 24) - 1),
 ];
 
-const FLOATS: &str = "use std.console (console, print)\nuse std.random (seeded, split, standard_normal, uniform)\n\n";
+const FLOATS: &str = "use std.console (Console, print)\nuse std.random (seeded, split, standard_normal, uniform)\n\n";
 
 /// A program that prints, for each seed, what `uniform` and `standard_normal`
 /// draw from its key, one line for each.
 fn drawing(seeds: &[u64]) -> String {
-    let mut source = format!("{FLOATS}fn main() <console, alloc> {{\n");
+    let mut source = format!("{FLOATS}fn main() <Console, Alloc> {{\n");
     for seed in seeds {
         source += &format!("  print(\"{{uniform(seeded({seed}))}} {{standard_normal(seeded({seed}))}}\")\n");
     }
@@ -332,7 +332,7 @@ const DRAWS: usize = 10_000;
 /// machine builds is the same in every run.
 fn draws_from_many_keys_have_the_mean_and_spread_of_their_distribution_on_every_executable() {
     let source = format!(
-        "{FLOATS}fn main() <console, alloc> {{\n  mut key = seeded(918)\n  loop i in 0..{DRAWS} {{\n    \
+        "{FLOATS}fn main() <Console, Alloc> {{\n  mut key = seeded(918)\n  loop i in 0..{DRAWS} {{\n    \
          (rest, here) = split(take key)\n    (one, other) = split(take here)\n    key = rest\n    \
          print(\"{{uniform(take one)}} {{standard_normal(take other)}}\")\n  }}\n}}\n"
     );
@@ -377,8 +377,8 @@ fn draws_from_many_keys_have_the_mean_and_spread_of_their_distribution_on_every_
 }
 
 /// A program that prints the bits of a fresh key twice, by two keys.
-const FRESH: &str = "use std.console (console, print)\nuse std.entropy (entropy)\nuse std.random (bits, fresh)\n\n\
-fn main() <console, entropy, alloc> {\n  print(\"{bits(fresh())} {bits(fresh())}\")\n}\n";
+const FRESH: &str = "use std.console (Console, print)\nuse std.entropy (Entropy)\nuse std.random (bits, fresh)\n\n\
+fn main() <Console, Entropy, Alloc> {\n  print(\"{bits(fresh())} {bits(fresh())}\")\n}\n";
 
 /// For every target this machine runs, a fresh key is not the same twice in one
 /// run, and not the same in two runs.

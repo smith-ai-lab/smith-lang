@@ -4,13 +4,13 @@ title: Tasks
 description: A task group opened with tasks(), children started with spawn and waited for with join, and the task effect.
 status: partial
 built:
-  - "`with tasks()`, `spawn`, and `join`, imported from `std.task`, with `fetch_one` and `fetch_both` as the page writes them, under a handler of `fetch` that a test writes: `join(take t)` is what the child's lambda gave"
+  - "`with tasks()`, `spawn`, and `join`, imported from `std.task`, with `fetch_one` and `fetch_both` as the page writes them, under a handler of `Fetch` that a test writes: `join(take t)` is what the child's lambda gave"
   - "a child's lambda runs exactly once if it is joined, a child that is not joined is cancelled when the block ends, and nothing of a child runs after its group's block has ended"
-  - "a function that spawns with no group of its own carries `task`, and its caller that opens the group does not; leaving `task` out is refused: \"`spawn` needs the `task` effect, which `start` does not declare\""
-  - "`task` is declared by `std.task` and is imported as `net` is, `use std.task (task, join, spawn, tasks)`; a group that no scheduler is in force of is the scheduler of its children, which wait in `epoll` on Linux and in `kqueue` on macOS, as [Task](../library/task.md) says, and a group inside a task that a scheduler runs hands its children to that scheduler, so no child is found still running when the block ends"
-  - "only `std.task` handles `task`, with `tasks()` and the schedulers it has, and a program that writes a handler of it is refused"
-  - "the operations of `net` suspend the task that calls them in a group, `read`, `write`, and `accept` waiting for the connection while other tasks run, on Linux and on macOS, and block on Windows, which waits for an issue of its own, and a function that opens a group needs no more than before"
-  - "a read or a write of `fs` suspends the task that calls it in a group on Linux when the file would make it wait, as a pipe with nothing in it does, and the others run meanwhile"
+  - "a function that spawns with no group of its own carries `Tasks`, and its caller that opens the group does not; leaving `task` out is refused: \"`spawn` needs the `Tasks` effect, which `start` does not declare\""
+  - "`task` is declared by `std.task` and is imported as `net` is, `use std.task (Tasks, join, spawn, tasks)`; a group that no scheduler is in force of is the scheduler of its children, which wait in `epoll` on Linux and in `kqueue` on macOS, as [Task](../library/task.md) says, and a group inside a task that a scheduler runs hands its children to that scheduler, so no child is found still running when the block ends"
+  - "only `std.task` handles `Tasks`, with `tasks()` and the schedulers it has, and a program that writes a handler of it is refused"
+  - "the operations of `Net` suspend the task that calls them in a group, `read`, `write`, and `accept` waiting for the connection while other tasks run, on Linux and on macOS, and block on Windows, which waits for an issue of its own, and a function that opens a group needs no more than before"
+  - "a read or a write of `Fs` suspends the task that calls it in a group on Linux when the file would make it wait, as a pipe with nothing in it does, and the others run meanwhile"
   - "`with test_scheduler(seed)` of `std.task` runs the tasks in an order that the seed picks, so that a test finds a mistake of order: one seed always gives one order, and a child may start a grandchild and join it, as [Task](../library/task.md) says"
   - "not built: `first`, and a child that runs at the same time as its parent, and a child that runs under a handler that holds state, which is refused as not built yet, as [Handlers and tasks](task-handlers.md) says"
 ---
@@ -19,14 +19,14 @@ built:
 
 Concurrent work runs in tasks, and there are no raw threads or locks. Data is immutable or uniquely owned, so data races cannot be written. `with tasks()` opens a task group. `spawn` takes the child's work as a [lambda](lambdas.md) and starts it in the nearest group, and `join` waits for the child and gives its value.
 
-`fetch` is shown by its signature alone. A call such as `fetch(a)` carries the `net` effect.
+`fetch` is shown by its signature alone. A call such as `fetch(a)` carries the `Net` effect.
 
 ```
 use std.task (join, spawn, tasks)
 
-fn fetch(url: str) -> Result[List[Byte], NetError] <net, alloc>
+fn fetch(url: str) -> Result[List[Byte], NetError] <Net, Alloc>
 
-fn fetch_one(url: str) -> Result[List[Byte], NetError] <net, alloc> {
+fn fetch_one(url: str) -> Result[List[Byte], NetError] <Net, Alloc> {
   with tasks()
   t = spawn { fetch(url) }
   join(take t)
@@ -42,7 +42,7 @@ A child runs at the same time as its parent, so two spawns run two children toge
 ```
 use std.task (join, spawn, tasks)
 
-fn fetch_both(a: str, b: str) -> Result[(List[Byte], List[Byte]), NetError] <net, alloc> {
+fn fetch_both(a: str, b: str) -> Result[(List[Byte], List[Byte]), NetError] <Net, Alloc> {
   with tasks()
   ta = spawn { fetch(a) }
   tb = spawn { fetch(b) }
@@ -61,7 +61,7 @@ fn fetch_both(a: str, b: str) -> Result[(List[Byte], List[Byte]), NetError] <net
 ```
 use std.task (join, spawn, tasks)
 
-fn quickest(a: str, b: str, c: str) -> Result[List[Byte], NetError] <net, alloc> {
+fn quickest(a: str, b: str, c: str) -> Result[List[Byte], NetError] <Net, Alloc> {
   with tasks()
   ta = spawn { fetch(a) }
   tb = spawn { fetch(b) }
@@ -84,7 +84,7 @@ When the block of `with tasks()` ends, the children still running are cancelled,
 ```
 use std.task (join, spawn, tasks)
 
-fn warm(url: str) <net, alloc> {
+fn warm(url: str) <Net, Alloc> {
   with tasks()
   _ = spawn { fetch(url) }
   ()
@@ -95,12 +95,12 @@ fn warm(url: str) <net, alloc> {
 
 ## A function that spawns without a group
 
-A function that spawns without opening its own group spawns into its caller's, and it carries the `task` effect, which `std.task` declares. The caller that opens the group does not carry it.
+A function that spawns without opening its own group spawns into its caller's, and it carries the `Tasks` effect, which `std.task` declares. The caller that opens the group does not carry it.
 
 ```
-use std.task (spawn, task, tasks)
+use std.task (Tasks, spawn, tasks)
 
-fn start(n: i32) <task> {
+fn start(n: i32) <Tasks> {
   _ = spawn { n * 2 }
   ()
 }
@@ -112,7 +112,7 @@ fn start_two() {
 }
 ```
 
-Leaving `task` out of `start` is refused, as is any effect left out of a signature: "`spawn` needs the `task` effect, which `start` does not declare", with the fix "write `fn start(n: i32) <task>`".
+Leaving `task` out of `start` is refused, as is any effect left out of a signature: "`spawn` needs the `Tasks` effect, which `start` does not declare", with the fix "write `fn start(n: i32) <Tasks>`".
 
 ## The forms
 
@@ -123,6 +123,6 @@ Leaving `task` out of `start` is refused, as is any effect left out of a signatu
 | `spawn { e }` | A child that runs `e`, in the nearest group |
 | `join(take t)` | The value of the child `t`, after waiting for it |
 | `first(t, others)` | The value of the first of `t` and the children in `others` to finish, with the children that did not: `(T, List[Task[T]])` |
-| `<task>` | A function that spawns into its caller's group |
+| `<Tasks>` | A function that spawns into its caller's group |
 
 Next: [What a spawned task may use](task-sharing.md)

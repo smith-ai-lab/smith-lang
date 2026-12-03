@@ -1,7 +1,7 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 fn greet(greeting: str = "hello", name: str) -> str { greeting }
 
-fn main() <console> {
+fn main() <Console> {
   print(greet("hello", "Ada"))
 }

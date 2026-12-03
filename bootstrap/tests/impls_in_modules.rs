@@ -85,13 +85,13 @@ fn program(c: &Case, home: &str) -> (String, String) {
             .map(|i| format!("    match open_{i}({}) {{\n      .ok(b) {{ drop_{i}({give}b) }}\n      .err(e) {{ print(\"{{e}}\") }}\n    }}\n", c.weights[i]))
             .collect();
         let source = format!(
-            "use {home} (scale, weight, {uses})\n\nfn main() <console, alloc> {{\n  scale({handlers}) {{\n{calls}  }}\n}}\n"
+            "use {home} (scale, weight, {uses})\n\nfn main() <Console, Alloc> {{\n  scale({handlers}) {{\n{calls}  }}\n}}\n"
         );
         return (source, format!("{}\n", c.weights[0]));
     }
     let uses = ops(&|i| format!("make_{i}"));
     let sum = ops(&|i| format!("{{weight(make_{i}({}))}}", c.weights[i])).replace(", ", " ");
-    let source = format!("use {home} (weight, {uses})\n\nfn main() <console, alloc> {{\n  print(\"{sum}\")\n}}\n");
+    let source = format!("use {home} (weight, {uses})\n\nfn main() <Console, Alloc> {{\n  print(\"{sum}\")\n}}\n");
     let said: Vec<String> = c.weights.iter().map(|w| w.to_string()).collect();
     (source, said.join(" ") + "\n")
 }
@@ -129,16 +129,16 @@ fn a_call_of_a_trait_function_whose_impls_are_in_a_module_gives_what_the_impl_gi
 /// gives them.
 fn a_handler_that_ends_each_value_of_net_with_the_release_of_std_net_is_checked_and_runs() {
     let source = crate::numbers::with_header(
-        "use std.net (Chunk, Got, NetError, close, connect, net, read, release, write)
+        "use std.net (Chunk, Got, Net, NetError, close, connect, read, release, write)
 
-fn ask(question: str) -> Result[Got, NetError] <net, alloc> {
+fn ask(question: str) -> Result[Got, NetError] <Net, Alloc> {
   with c = connect(\"example.test\", 7)
   try write(c, question.bytes)
   read(c, 16)
 }
 
-fn main() <console, alloc> {
-  net(
+fn main() <Console, Alloc> {
+  Net(
     listen_on: fn(host, port) { .err(.refused(host)) },
     accept: fn(l) { .err(.refused(l.host)) },
     stop: fn(l) { n = release(take l) },

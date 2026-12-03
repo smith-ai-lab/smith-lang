@@ -244,9 +244,9 @@ pub fn top[most: Nat = 10]() -> Box[most] { Box(at: most - 1) }
 
 ```
 use boxes (Box, top)
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   a: Box[3] = top()
   print("{a.at} {top().at}")
 }
@@ -307,7 +307,7 @@ A value that says nothing of its element type takes it from what the body does w
 ```
 use std.list (push)
 
-fn one() -> List[1..2] <alloc> {
+fn one() -> List[1..2] <Alloc> {
   mut xs = []
   push(mut xs, 1)
   xs
@@ -333,7 +333,7 @@ use std.list (push)
 
 fn small(xs: List[0..3]) -> Nat { xs.size }
 
-fn main() <alloc> {
+fn main() <Alloc> {
   mut xs = []
   push(mut xs, 7)
   n = small(xs)

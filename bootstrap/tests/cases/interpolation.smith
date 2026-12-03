@@ -1,8 +1,8 @@
-use std.console (console, print)
+use std.console (Console, print)
 
-fn greet(name: str) -> str <alloc> { "hello {name}" }
+fn greet(name: str) -> str <Alloc> { "hello {name}" }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(greet("world"))
   print("point \{{greet("a")}, b\}")
 }

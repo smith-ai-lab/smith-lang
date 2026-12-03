@@ -40,13 +40,13 @@ pub const ONCE: &[Test] = &[
 /// functions it is given.
 fn program(functions: &str, tasks: &str) -> String {
     format!(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 use std.list (push)
-use std.net (close, connection, handle, net, release, Connection)
-use std.task (Descriptor, join, outcome, spawn, task, test_scheduler)
+use std.net (close, connection, handle, Net, release, Connection)
+use std.task (Descriptor, Tasks, join, outcome, spawn, test_scheduler)
 
 // Asks for more memory than the evaluator gives, so that the task ends.
-fn eat() -> u64 <alloc> {{
+fn eat() -> u64 <Alloc> {{
   mut xs: List[u64] = []
   loop i in 0..9223372036854775807 {{
     push(mut xs, i)
@@ -55,14 +55,14 @@ fn eat() -> u64 <alloc> {{
 }}
 
 {functions}
-fn run() -> u64 <net, diverge, alloc, console> {{
+fn run() -> u64 <Net, Diverge, Alloc, Console> {{
   with test_scheduler(3)
 {tasks}
   1
 }}
 
-fn main() <console, alloc, diverge> {{
-  r = net(
+fn main() <Console, Alloc, Diverge> {{
+  r = Net(
     listen_on: fn(host, port) {{ .err(.refused(host)) }},
     accept: fn(l) {{ .err(.closed(l.host)) }},
     stop: fn(l) {{ n = release(take l) }},
@@ -99,7 +99,7 @@ fn said_by(source: &str, program: scalar::Program) -> Vec<String> {
     text.lines().map(str::to_string).collect()
 }
 
-const OWNER: &str = "fn owner(n: Descriptor) -> u64 <net, alloc> {
+const OWNER: &str = "fn owner(n: Descriptor) -> u64 <Net, Alloc> {
   c = connection(n)
   x = eat()
   close(take c)
@@ -120,14 +120,14 @@ fn a_task_that_runs_out_of_memory_closes_the_connection_it_opened_once_and_its_p
     assert_eq!(lines, ["closed 5", "out of memory", "1"]);
 }
 
-const TWO_DEEP: &str = "fn inner(n: Descriptor) -> u64 <net, alloc> {
+const TWO_DEEP: &str = "fn inner(n: Descriptor) -> u64 <Net, Alloc> {
   c = connection(n)
   x = eat()
   close(take c)
   x
 }
 
-fn outer(n: Descriptor) -> u64 <net, alloc> {
+fn outer(n: Descriptor) -> u64 <Net, Alloc> {
   c = connection(n)
   x = inner(6)
   close(take c)
@@ -143,11 +143,11 @@ fn a_task_that_runs_out_of_memory_two_calls_deep_closes_the_connection_of_each_f
     assert_eq!(lines, ["closed 6", "closed 5", "out of memory", "1"]);
 }
 
-const THROUGH_A_CALL_INLINED: &str = "fn middle() -> u64 <alloc> {
+const THROUGH_A_CALL_INLINED: &str = "fn middle() -> u64 <Alloc> {
   eat()
 }
 
-fn owner(n: Descriptor) -> u64 <net, alloc> {
+fn owner(n: Descriptor) -> u64 <Net, Alloc> {
   c = connection(n)
   x = middle()
   close(take c)
@@ -160,14 +160,14 @@ fn a_failure_in_a_function_that_owns_nothing_and_is_inlined_ends_what_its_caller
     assert_eq!(lines, ["closed 5", "out of memory", "1"]);
 }
 
-const OWNS_AND_INLINED: &str = "fn middle(n: Descriptor) -> u64 <net, alloc> {
+const OWNS_AND_INLINED: &str = "fn middle(n: Descriptor) -> u64 <Net, Alloc> {
   c = connection(n)
   x = eat()
   close(take c)
   x
 }
 
-fn owner(n: Descriptor) -> u64 <net, alloc> {
+fn owner(n: Descriptor) -> u64 <Net, Alloc> {
   c = connection(n)
   x = middle(6)
   close(take c)
@@ -185,11 +185,11 @@ fn a_failure_in_an_inlined_function_that_owns_ends_what_it_owns_and_then_what_it
 fn a_big_literal() -> String {
     let items = vec!["i"; 4000].join(", ");
     format!(
-        "fn big(i: u64) -> List[u64] <alloc> {{
+        "fn big(i: u64) -> List[u64] <Alloc> {{
   [{items}]
 }}
 
-fn owner(n: Descriptor) -> u64 <net, alloc> {{
+fn owner(n: Descriptor) -> u64 <Net, Alloc> {{
   c = connection(n)
   mut kept: List[List[u64]] = []
   loop i in 0..9223372036854775807 {{
@@ -219,7 +219,7 @@ fn a_function_that_holds_a_connection_and_calls_a_small_allocating_helper_that_i
 
 fn a_task_that_does_not_fail_closes_its_connection_where_it_closes_it_and_nowhere_else() {
     let source = program(
-        "fn owner(n: Descriptor) -> u64 <net, alloc> {
+        "fn owner(n: Descriptor) -> u64 <Net, Alloc> {
   c = connection(n)
   close(take c)
   n

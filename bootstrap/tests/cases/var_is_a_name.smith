@@ -1,6 +1,6 @@
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   var = 2
   mut n = var
   n = n + var

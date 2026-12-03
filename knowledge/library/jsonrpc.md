@@ -78,7 +78,7 @@ enum Received {
   many: List[Result[Message, Failure]]
 }
 
-fn read(text: str) -> Result[Received, Failure] <alloc>
+fn read(text: str) -> Result[Received, Failure] <Alloc>
 ```
 
 `read` takes the text of one JSON value. An object is one message. An array is a batch, and each member is read on its own, so one bad member does not lose the rest.
@@ -86,7 +86,7 @@ fn read(text: str) -> Result[Received, Failure] <alloc>
 ```
 use std.jsonrpc (Message, Received, read)
 
-fn method_of(text: str) -> str <alloc> {
+fn method_of(text: str) -> str <Alloc> {
   match read(text) {
     .ok(.one(.request(r))) { r.method }
     .ok(.one(.notification(n))) { n.method }
@@ -119,8 +119,8 @@ Where the standard is silent, `read` does this:
 ## Writing
 
 ```
-fn write(to: mut Text, message: Message) <alloc>
-fn write_batch(to: mut Text, messages: List[Message]) <alloc>
+fn write(to: mut Text, message: Message) <Alloc>
+fn write_batch(to: mut Text, messages: List[Message]) <Alloc>
   requires messages.size > 0
 ```
 
@@ -131,8 +131,8 @@ fn write_batch(to: mut Text, messages: List[Message]) <alloc>
 ```
 fn parse_error() -> Failure
 fn invalid_request() -> Failure
-fn method_not_found(method: str) -> Failure <alloc>
-fn invalid_params(why: str) -> Failure <alloc>
+fn method_not_found(method: str) -> Failure <Alloc>
+fn invalid_params(why: str) -> Failure <Alloc>
 fn internal_error() -> Failure
 ```
 

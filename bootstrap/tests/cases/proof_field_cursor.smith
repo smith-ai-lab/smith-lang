@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Cursor {
   at: Nat
@@ -11,7 +11,7 @@ fn step(c: Cursor) -> Cursor {
   if c.at < 10 { Cursor(at: c.at + 1) } else { c }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   c = step(first())
   print("{c.at}")
   print("{c == step(first())}")

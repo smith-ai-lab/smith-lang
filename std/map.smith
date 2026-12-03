@@ -102,7 +102,7 @@ fn find_slot[K, V](m: Map[K, V], key: K, mixed: u64) -> Option[Nat]
   .none
 }
 
-fn grow[K, V](m: mut Map[K, V]) <alloc>
+fn grow[K, V](m: mut Map[K, V]) <Alloc>
   requires Hash[K]
 {
   two: u64 = 2
@@ -121,7 +121,7 @@ fn grow[K, V](m: mut Map[K, V]) <alloc>
   m.groups = new_groups
 }
 
-fn insert_new[K, V](m: take Map[K, V], key: take K, value: take V, mixed: u64) -> Map[K, V] <alloc>
+fn insert_new[K, V](m: take Map[K, V], key: take K, value: take V, mixed: u64) -> Map[K, V] <Alloc>
   requires Discard[K]
   requires Discard[V]
 {
@@ -144,7 +144,7 @@ fn insert_new[K, V](m: take Map[K, V], key: take K, value: take V, mixed: u64) -
   }
 }
 
-pub fn insert[K, V](m: mut Map[K, V], key: take K, value: take V) <alloc>
+pub fn insert[K, V](m: mut Map[K, V], key: take K, value: take V) <Alloc>
   requires Eq[K]
   requires Hash[K]
   requires Discard[K]
@@ -167,7 +167,7 @@ pub fn insert[K, V](m: mut Map[K, V], key: take K, value: take V) <alloc>
   }
 }
 
-pub fn update[K, V](m: mut Map[K, V], key: take K, initial: take V, f: fn(V) -> V) <alloc>
+pub fn update[K, V](m: mut Map[K, V], key: take K, initial: take V, f: fn(V) -> V) <Alloc>
   requires Eq[K]
   requires Hash[K]
   requires Discard[K]

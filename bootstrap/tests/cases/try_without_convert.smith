@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 struct A {
   x: Nat
@@ -15,6 +15,6 @@ fn go() -> Result[str, B] {
   .ok(s)
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{go()}")
 }

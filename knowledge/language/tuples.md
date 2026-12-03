@@ -19,9 +19,9 @@ fn sides(w: i32, h: i32) -> (i32, i32) { (w, h) }
 `sides(3, 4)` is a tuple of two `i32`s. A tuple is taken apart by a pattern on the left of a binding: each name in the pattern is defined as the value in the same place.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   (a, b) = sides(3, 4)
   print("{a} {b}")
 }
@@ -30,9 +30,9 @@ fn main() <console, alloc> {
 This prints `3 4`. The values may have different types, and a tuple may have any number of them. Tuples nest, and a pattern nests the same way.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   (n, word, flag) = (1, "one", true)
   ((a, b), c) = ((1, 2), 3)
   print("{n} {word} {flag} {a} {b} {c}")
@@ -101,9 +101,9 @@ Each of these is the same program as the one that has a name there and the patte
 A name in a pattern is immutable, as any [binding](bindings.md) is. `mut` before a name makes that one a [`mut`](mut.md).
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   (a, mut b) = sides(3, 4)
   b = 9
   print("{a} {b}")
@@ -117,11 +117,11 @@ This prints `3 9`. Assigning to `a` is refused, as it is for any name that is no
 A pattern may name a `mut` that is already defined, and then it assigns to it where it would otherwise define a new name. One pattern may define some names and assign to others. In `(total, rest) = split(total)`, `total` is a `mut`, so it is assigned, and `rest` is new, so it is defined.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 fn split(n: i32) -> (i32, i32) { (n, 1) }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut total = 5
   (total, rest) = split(total)
   print("{total} {rest}")
@@ -131,9 +131,9 @@ fn main() <console, alloc> {
 This prints `5 1`. The elements of the tuple on the right are evaluated from left to right, and only then is anything assigned, so a swap needs no third name.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut a = 1
   mut b = 2
   (a, b) = (b, a)
@@ -144,14 +144,14 @@ fn main() <console, alloc> {
 This prints `2 1`. The order of the elements is seen when they do something.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn tick(name: str, n: i32) -> i32 <console> {
+fn tick(name: str, n: i32) -> i32 <Console> {
   print(name)
   n
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   (a, b) = (tick("first", 1), tick("second", 2))
   print("{a} {b}")
 }
@@ -166,11 +166,11 @@ A pattern names a `mut` once. `(a, a) = (2, 3)` is refused, whether `a` is a `mu
 The empty tuple `()` has no parts. It is what a function with no return type returns, and what an [`if`](if.md) with no `else` gives. A function that says `-> ()` and one that says no return type are the same function.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn greet() <console> { print("hi") }
+fn greet() <Console> { print("hi") }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   x = greet()
   y: () = x
 }

@@ -84,7 +84,7 @@ fn a_sum_over_an_array_of_the_program_prints_what_it_is_and_the_range_is_what_a_
  {
     let body = |after: &str| {
         with_header(format!(
-            "fn main() <console, alloc> {{\n  xs = [1, 2, 3]\n  mut acc = 0\n  loop x in xs {{\n    acc = acc + x\n  }}\n{after}}}\n"
+            "fn main() <Console, Alloc> {{\n  xs = [1, 2, 3]\n  mut acc = 0\n  loop x in xs {{\n    acc = acc + x\n  }}\n{after}}}\n"
         ))
     };
     assert_eq!(
@@ -95,7 +95,7 @@ fn a_sum_over_an_array_of_the_program_prints_what_it_is_and_the_range_is_what_a_
         }
     );
     let source = with_header(
-        "fn takes(v: 0..9) -> 0..9 { v }\n\nfn main() <alloc> {\n  xs = [1, 2, 3]\n  mut acc = 0\n  loop x in xs {\n    acc = acc + x\n  }\n  y = takes(acc)\n}\n"
+        "fn takes(v: 0..9) -> 0..9 { v }\n\nfn main() <Alloc> {\n  xs = [1, 2, 3]\n  mut acc = 0\n  loop x in xs {\n    acc = acc + x\n  }\n  y = takes(acc)\n}\n"
             .to_string(),
     );
     let said = refused(&source);
@@ -113,7 +113,7 @@ fn a_count_over_a_list_is_below_two_to_the_48_and_a_sum_of_bytes_is_below_two_to
     let count = |holds: &str| {
         with_header(format!(
             "fn evens(xs: List[Nat]) -> {holds} {{\n  mut n = 0\n  loop x in xs {{\n    if x % 2 == 0 {{ n = n + 1 }}\n  }}\n  n\n}}\n\n\
-             fn main() <console, alloc> {{\n  print(\"{{evens([1, 2, 4, 5])}}\")\n}}\n"
+             fn main() <Console, Alloc> {{\n  print(\"{{evens([1, 2, 4, 5])}}\")\n}}\n"
         ))
     };
     assert_eq!(
@@ -131,7 +131,7 @@ fn a_count_over_a_list_is_below_two_to_the_48_and_a_sum_of_bytes_is_below_two_to
     let sum = |holds: &str| {
         with_header(format!(
             "fn total(xs: List[Byte]) -> {holds} {{\n  mut acc = 0\n  loop b in xs {{ acc = acc + b }}\n  acc\n}}\n\n\
-             fn main() <console, alloc> {{\n  print(\"{{total([200, 100, 255])}}\")\n}}\n"
+             fn main() <Console, Alloc> {{\n  print(\"{{total([200, 100, 255])}}\")\n}}\n"
         ))
     };
     assert_eq!(
@@ -148,7 +148,7 @@ fn a_count_over_a_list_is_below_two_to_the_48_and_a_sum_of_bytes_is_below_two_to
 /// gives the choices, and the compiler adds no check.
 fn a_sum_of_nats_is_refused_with_the_range_why_and_the_choices() {
     let source = with_header(
-        "fn total(xs: List[Nat]) -> Nat {\n  mut acc = 0\n  loop x in xs { acc = acc + x }\n  acc\n}\n\nfn main() <alloc> {\n  y = total([1, 2])\n}\n"
+        "fn total(xs: List[Nat]) -> Nat {\n  mut acc = 0\n  loop x in xs { acc = acc + x }\n  acc\n}\n\nfn main() <Alloc> {\n  y = total([1, 2])\n}\n"
             .to_string(),
     );
     let errors = lower(source.as_bytes()).expect_err("a sum that is not finite");
@@ -168,7 +168,7 @@ fn a_sum_of_nats_is_refused_with_the_range_why_and_the_choices() {
 fn a_requires_that_bounds_the_size_of_a_list_makes_a_sum_of_nats_finite() {
     let source = with_header(
         "fn total(xs: List[0..1000]) -> 0..100001\n  requires xs.size <= 100\n{\n  mut acc = 0\n  loop x in xs { acc = acc + x }\n  acc\n}\n\n\
-         fn main() <console, alloc> {\n  xs: List[0..1000] = [5, 6]\n  if xs.size <= 100 {\n    print(\"{total(xs)}\")\n  }\n}\n"
+         fn main() <Console, Alloc> {\n  xs: List[0..1000] = [5, 6]\n  if xs.size <= 100 {\n    print(\"{total(xs)}\")\n  }\n}\n"
             .to_string(),
     );
     assert_eq!(
@@ -186,7 +186,7 @@ fn a_loop_that_counts_down_is_proven_where_it_cannot_pass_below_the_range() {
     let down = |start: u32, holds: &str| {
         with_header(format!(
             "fn down(d: 1..4) -> {holds} {{\n  mut n = {start}\n  loop i in 0..10 {{ n = n - d }}\n  n\n}}\n\n\
-             fn main() <console, alloc> {{\n  print(\"{{down(3)}}\")\n}}\n"
+             fn main() <Console, Alloc> {{\n  print(\"{{down(3)}}\")\n}}\n"
         ))
     };
     assert_eq!(
@@ -206,7 +206,7 @@ fn a_loop_that_counts_down_is_proven_where_it_cannot_pass_below_the_range() {
 fn a_change_that_no_template_covers_is_refused_with_the_range_to_state() {
     for step in ["acc = acc * 2", "acc = acc + acc"] {
         let source = with_header(format!(
-            "fn f(n: 0..11) -> 0..2049 {{\n  mut acc = 1\n  loop i in 0..n {{\n    {step}\n  }}\n  acc\n}}\n\nfn main() <alloc> {{\n  x = f(3)\n}}\n"
+            "fn f(n: 0..11) -> 0..2049 {{\n  mut acc = 1\n  loop i in 0..n {{\n    {step}\n  }}\n  acc\n}}\n\nfn main() <Alloc> {{\n  x = f(3)\n}}\n"
         ));
         let said = refused(&source);
         assert!(
@@ -322,7 +322,7 @@ impl Loop {
         with_header(format!(
             "fn needs(v: {lo}..{hi}) -> {lo}..{hi} {{ v }}\n\n\
              fn f({}) -> Int {{\n  {}\n  needs(acc)\n}}\n\n\
-             fn main() <console, alloc> {{\n  print(\"{{f({})}}\")\n  print(\"{{f({})}}\")\n}}\n",
+             fn main() <Console, Alloc> {{\n  print(\"{{f({})}}\")\n  print(\"{{f({})}}\")\n}}\n",
             self.signature, self.body, self.call_most, self.call_least
         ))
     }
@@ -366,7 +366,7 @@ fn a_net_change_of_a_pass_that_adds_and_takes_in_nested_loops_is_the_range_the_d
     let program = |holds: &str| {
         with_header(format!(
             "fn f(c: bool) -> {holds} {{\n  mut s = 0\n  loop i in 0..10 {{\n    loop j in 0..10 {{ s = s + 3 }}\n    if c {{ s = s - 1 }}\n  }}\n  s\n}}\n\n\
-             fn main() <console, alloc> {{\n  print(\"{{f(true)}} {{f(false)}}\")\n}}\n"
+             fn main() <Console, Alloc> {{\n  print(\"{{f(true)}} {{f(false)}}\")\n}}\n"
         ))
     };
     assert_eq!(
@@ -468,7 +468,7 @@ fn no_range_inferred_for_generated_nested_loops_that_add_and_take_leaves_out_a_v
             with_header(format!(
                 "fn needs(v: {lo}..{hi}) -> {lo}..{hi} {{ v }}\n\n\
                  fn f(c: bool) -> Int {{\n  mut s = 1000\n{text}  needs(s)\n}}\n\n\
-                 fn main() <console, alloc> {{\n  print(\"{{f(true)}} {{f(false)}}\")\n}}\n"
+                 fn main() <Console, Alloc> {{\n  print(\"{{f(true)}} {{f(false)}}\")\n}}\n"
             ))
         };
         for (lo, hi) in [(least, most), (least + 1, most + 1)] {
@@ -533,7 +533,7 @@ fn places(g: &mut Gen) -> Place {
                 before: String::new(),
                 expression: path,
                 argument: value,
-                effects: "<alloc>",
+                effects: "<Alloc>",
                 requires: "",
             }
         }
@@ -544,7 +544,7 @@ fn places(g: &mut Gen) -> Place {
             before: "  if xss.size == 0 {\n    return 0\n  }\n".to_string(),
             expression: "xss[0]".to_string(),
             argument: format!("[{}]", make(ty)),
-            effects: "<alloc>",
+            effects: "<Alloc>",
             requires: "",
         },
         // A name that a tuple was taken apart into.
@@ -554,17 +554,17 @@ fn places(g: &mut Gen) -> Place {
             before: "  (xs, n) = t\n".to_string(),
             expression: "xs".to_string(),
             argument: format!("({}, 1)", make(ty)),
-            effects: "<alloc>",
+            effects: "<Alloc>",
             requires: "",
         },
         // What a call gives.
         3 => Place {
-            declarations: format!("fn make() -> {ty} <alloc> {{ {} }}\n", make(ty)),
+            declarations: format!("fn make() -> {ty} <Alloc> {{ {} }}\n", make(ty)),
             parameter: String::new(),
             before: String::new(),
             expression: "make()".to_string(),
             argument: String::new(),
-            effects: "<alloc>",
+            effects: "<Alloc>",
             requires: "",
         },
         // A name.
@@ -574,7 +574,7 @@ fn places(g: &mut Gen) -> Place {
             before: String::new(),
             expression: "xs".to_string(),
             argument: make(ty),
-            effects: "<alloc>",
+            effects: "<Alloc>",
             requires: "",
         },
     }
@@ -585,7 +585,7 @@ impl Place {
         let imports = "use std.list (freeze)\n\n";
         with_header(format!(
             "{imports}{}\nfn f({}) -> {holds} {}\n{}{{\n{}  {}.size\n}}\n\n\
-             fn main() <console, alloc> {{\n  print(\"{{f({})}}\")\n}}\n",
+             fn main() <Console, Alloc> {{\n  print(\"{{f({})}}\")\n}}\n",
             self.declarations, self.parameter, self.effects, self.requires, self.before, self.expression, self.argument
         ))
     }
@@ -609,7 +609,7 @@ fn the_size_of_a_list_a_text_and_a_slice_is_below_two_to_the_48_wherever_it_is_r
 fn a_field_named_size_that_is_not_the_size_of_a_list_is_not_below_two_to_the_48() {
     let source = with_header(
         "struct Sized {\n  size: Nat\n}\n\nfn f(s: Sized) -> 0..281474976710656 { s.size }\n\n\
-         fn main() <console, alloc> {\n  print(\"{f(Sized(size: 3))}\")\n}\n"
+         fn main() <Console, Alloc> {\n  print(\"{f(Sized(size: 3))}\")\n}\n"
             .to_string(),
     );
     assert!(check(source.as_bytes()).is_err(), "accepted\n{source}");
@@ -622,7 +622,7 @@ fn many_loops(loops: usize) -> String {
     for k in 0..loops {
         out.push_str(&format!("  mut a{k} = {k}\n  loop x in xs {{ a{k} = a{k} + x }}\n"));
     }
-    out.push_str("  a0\n}\n\nfn main() <alloc> {\n  y = f([1, 2, 3, 4])\n}\n");
+    out.push_str("  a0\n}\n\nfn main() <Alloc> {\n  y = f([1, 2, 3, 4])\n}\n");
     with_header(out)
 }
 

@@ -1,9 +1,9 @@
-use std.console (console, print)
+use std.console (Console, print)
 
-fn show_from(from: Nat, to: Nat) <console, alloc> {
+fn show_from(from: Nat, to: Nat) <Console, Alloc> {
   loop i in from..to { print("{i}") }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   show_from(1, 3)
 }

@@ -116,13 +116,13 @@ fn run_with(target: Target, source: &str, words: &[&str], limit: Option<u32>, du
 }
 
 /// The names the programs share: a task that sleeps and says so.
-const NAP: &str = "use std.console (console, print)
+const NAP: &str = "use std.console (Console, print)
 use std.instant (ms)
 use std.int (wrapping_sub)
-use std.task (join, spawn, task, tasks)
-use std.time (now, sleep, time)
+use std.task (Tasks, join, spawn, tasks)
+use std.time (Time, now, sleep)
 
-fn nap(n: 0..1000) -> u64 <console, time, alloc, task> {
+fn nap(n: 0..1000) -> u64 <Console, Time, Alloc, Tasks> {
   sleep(ms(n))
   print(\"woke {n}\")
   n
@@ -134,12 +134,12 @@ fn nap(n: 0..1000) -> u64 <console, time, alloc, task> {
 /// sleeps of a millisecond, one after another, take at least 2,000 milliseconds
 /// by the clock of the test, and about 1,000 when each is woken early.
 fn a_task_that_sleeps_is_never_woken_before_the_time_it_asked_for() {
-    let source = "use std.console (console, print)
+    let source = "use std.console (Console, print)
 use std.instant (ms)
-use std.task (join, spawn, task, tasks)
-use std.time (sleep, time)
+use std.task (Tasks, join, spawn, tasks)
+use std.time (Time, sleep)
 
-fn main() <console, alloc, time> {
+fn main() <Console, Alloc, Time> {
   loop i in 0..2000 {
     with tasks()
     t = spawn { sleep(ms(1)) }
@@ -162,12 +162,12 @@ fn main() <console, alloc, time> {
 /// 2,000 groups, each of which waits and so makes a queue, run where only 64
 /// descriptors may be open: it ends only if each group closes its queue.
 fn a_thousand_groups_one_after_another_each_close_the_queue_they_made() {
-    let source = "use std.console (console, print)
+    let source = "use std.console (Console, print)
 use std.instant (ms)
-use std.task (join, spawn, task, tasks)
-use std.time (sleep, time)
+use std.task (Tasks, join, spawn, tasks)
+use std.time (Time, sleep)
 
-fn main() <console, alloc, time> {
+fn main() <Console, Alloc, Time> {
   loop i in 0..2000 {
     with tasks()
     t = spawn { sleep(ms(1)) }
@@ -188,7 +188,7 @@ fn main() <console, alloc, time> {
 fn two_tasks_that_sleep_wake_in_the_order_of_their_times_and_the_program_takes_the_longer_of_them() {
     let source = format!(
         "{NAP}
-fn main() <console, alloc, time> {{
+fn main() <Console, Alloc, Time> {{
   with tasks()
   a = spawn {{ nap(300) }}
   b = spawn {{ nap(100) }}
@@ -213,13 +213,13 @@ fn main() <console, alloc, time> {{
 fn a_thousand_tasks_that_each_sleep_wake_once_each_and_the_program_takes_the_time_of_one() {
     let source = format!(
         "{NAP}
-fn sleeper(i: u64) -> u64 <console, time, alloc, task> {{
+fn sleeper(i: u64) -> u64 <Console, Time, Alloc, Tasks> {{
   sleep(ms(100))
   print(\"{{i}}\")
   i
 }}
 
-fn main() <console, alloc, time> {{
+fn main() <Console, Alloc, Time> {{
   with tasks()
   loop i in 0..1000 {{
     t = spawn {{ sleeper(i) }}
@@ -247,20 +247,20 @@ fn main() <console, alloc, time> {{
 
 /// A task that waits for the datagram socket with a deadline, and says which
 /// came first, once it has said that its socket is open.
-const BY: &str = "use std.console (console, print)
+const BY: &str = "use std.console (Console, print)
 use std.deserialize (ReadError)
 use std.fromtext (from_text)
-use std.net (NetError, bind, handle, net)
+use std.net (Net, NetError, bind, handle)
 use std.instant (ms)
-use std.task (join, spawn, task, tasks, wait_to_read_by)
+use std.task (Tasks, join, spawn, tasks, wait_to_read_by)
 
-fn waiting(port: 1..65536, limit: 0..100000) -> Result[bool, NetError] <console, net, alloc, task> {
+fn waiting(port: 1..65536, limit: 0..100000) -> Result[bool, NetError] <Console, Net, Alloc, Tasks> {
   with s = bind(\"127.0.0.1\", .at(port))
   print(\"ready\")
   .ok(wait_to_read_by(handle(s), ms(limit)))
 }
 
-fn main(args: List[str]) <console, alloc, net> {
+fn main(args: List[str]) <Console, Alloc, Net> {
   if args.size < 2 { return }
   number: Result[1..65536, ReadError] = from_text(\"port\", args[0])
   limit: Result[0..100000, ReadError] = from_text(\"limit\", args[1])
@@ -305,19 +305,19 @@ fn a_task_that_waits_for_a_socket_with_a_deadline_wakes_by_its_time_with_no_data
 /// A thousand tasks of a test's scheduler that each sleep as many milliseconds as
 /// their number says, and say so when they wake, and one that sleeps longer, and
 /// how long the program took by the clock that is not the test's.
-const VIRTUAL: &str = "use std.console (console, print)
+const VIRTUAL: &str = "use std.console (Console, print)
 use std.instant (ms, since_1970)
 use std.int (wrapping_sub)
-use std.task (join, spawn, task, test_scheduler)
-use std.time (now, sleep, time)
+use std.task (Tasks, join, spawn, test_scheduler)
+use std.time (Time, now, sleep)
 
-fn sleeper(i: 0..5001) -> u64 <console, time, alloc, task> {
+fn sleeper(i: 0..5001) -> u64 <Console, Time, Alloc, Tasks> {
   sleep(ms(i))
   print(\"{i}\")
   i
 }
 
-fn main(args: List[str]) <console, alloc, time, diverge> {
+fn main(args: List[str]) <Console, Alloc, Time, Diverge> {
   before = now()
   with test_scheduler(7)
   loop i in 1..1001 {
@@ -341,24 +341,24 @@ fn main(args: List[str]) <console, alloc, time, diverge> {
 /// makes is cut to the most the system takes, and the long task is ended when
 /// the block ends, so the program ends at once and not after the long sleep.
 fn a_group_ends_within_a_second_with_a_task_that_sleeps_the_largest_number_left_unjoined() {
-    let source = "use std.console (console, print)
+    let source = "use std.console (Console, print)
 use std.instant (ms)
-use std.task (join, spawn, task, tasks)
-use std.time (sleep, time)
+use std.task (Tasks, join, spawn, tasks)
+use std.time (Time, sleep)
 
-fn long() -> u64 <console, time, alloc, task> {
+fn long() -> u64 <Console, Time, Alloc, Tasks> {
   sleep(ms(4611686018427387903))
   print(\"long woke\")
   0
 }
 
-fn short() -> u64 <console, time, alloc, task> {
+fn short() -> u64 <Console, Time, Alloc, Tasks> {
   sleep(ms(10))
   print(\"short\")
   1
 }
 
-fn main() <console, alloc, time> {
+fn main() <Console, Alloc, Time> {
   with tasks()
   a = spawn { long() }
   b = spawn { short() }
@@ -383,19 +383,19 @@ fn a_task_that_sleeps_the_largest_number_is_still_waiting_when_one_that_sleeps_a
     // program, which is built once, and each says what the one before it says.
     let seeds = 0..10;
     let mut source = String::from(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 use std.instant (ms)
-use std.task (join, spawn, task, test_scheduler)
-use std.time (sleep, time)
+use std.task (Tasks, join, spawn, test_scheduler)
+use std.time (Time, sleep)
 
-fn long() -> u64 <console, time, alloc, task> {
+fn long() -> u64 <Console, Time, Alloc, Tasks> {
   sleep(ms(5))
   sleep(ms(4611686018427387903))
   print(\"long woke\")
   0
 }
 
-fn short() -> u64 <console, time, alloc, task> {
+fn short() -> u64 <Console, Time, Alloc, Tasks> {
   sleep(ms(10))
   print(\"short\")
   1
@@ -405,7 +405,7 @@ fn short() -> u64 <console, time, alloc, task> {
     );
     for seed in seeds.clone() {
         source += &format!(
-            "fn run{seed}() <console, alloc, time, diverge> {{
+            "fn run{seed}() <Console, Alloc, Time, Diverge> {{
   with test_scheduler({seed})
   a = spawn {{ long() }}
   b = spawn {{ short() }}
@@ -416,7 +416,7 @@ fn short() -> u64 <console, time, alloc, task> {
 "
         );
     }
-    source += "fn main() <console, alloc, time, diverge> {\n";
+    source += "fn main() <Console, Alloc, Time, Diverge> {\n";
     for seed in seeds.clone() {
         source += &format!("  run{seed}()\n");
     }
@@ -450,17 +450,17 @@ fn under_the_scheduler_of_a_test_a_thousand_sleeps_wake_in_the_order_of_their_ti
 /// Two tasks that wait for a handle until a time, of which the test says one
 /// handle is ready: the handles are two numbers that differ only above the 24th
 /// bit, and which one is ready is given by the words the program is started with.
-const HANDLES: &str = "use std.console (console, print)
+const HANDLES: &str = "use std.console (Console, print)
 use std.deserialize (ReadError)
 use std.fromtext (from_text)
 use std.instant (ms)
-use std.task (Descriptor, join, spawn, task, test_ready_by, test_scheduler_with_io)
+use std.task (Descriptor, Tasks, join, spawn, test_ready_by, test_scheduler_with_io)
 
-fn waits(handle: Descriptor) -> bool <task> {
+fn waits(handle: Descriptor) -> bool <Tasks> {
   test_ready_by(handle, ms(20))
 }
 
-fn main(args: List[str]) <console, alloc, diverge> {
+fn main(args: List[str]) <Console, Alloc, Diverge> {
   if args.size < 1 { return }
   which: Result[u64, ReadError] = from_text(\"handle\", args[0])
   match which {

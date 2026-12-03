@@ -76,9 +76,9 @@ This is refused, as `0..101` does not fill a size, and no function can say which
 
 ```
 use std.bits (bit_and, bit_not, bit_or, bit_xor)
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   a: Byte = 0b1100
   b: Byte = 0b1010
   print("{bit_and(a, b)} {bit_or(a, b)} {bit_xor(a, b)} {bit_not(a)}")
@@ -91,11 +91,11 @@ A function does the common job of picking a part out of a number.
 
 ```
 use std.bits (bit_and)
-use std.console (console, print)
+use std.console (Console, print)
 
 fn low_byte(x: u32) -> u32 { bit_and(x, 0xff) }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   x: u32 = 0x12345678
   print("{low_byte(x)}")
 }
@@ -111,12 +111,12 @@ A shift that drops the bits that leave the top is `wrapping_shift_left` of [`std
 
 ```
 use std.bits (bit_and, shift_left, shift_right)
-use std.console (console, print)
+use std.console (Console, print)
 use std.int (wrapping_shift_left)
 
 fn second_byte(x: u32) -> u32 { bit_and(shift_right(x, 8), 0xff) }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   a: Byte = 0b1100
   u: Byte = 0b1111_0000
   s: i8 = -8
@@ -145,13 +145,13 @@ This is refused: `by` may be 255, which no shift allows. A condition proves it f
 
 ```
 use std.bits (shift_right)
-use std.console (console, print)
+use std.console (Console, print)
 
 fn down(x: u32, by: Byte) -> u32 {
   if by < 64 { shift_right(x, by) } else { 0 }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{down(256, 4)} {down(256, 70)}")
 }
 ```
@@ -163,11 +163,11 @@ This prints `16 0`. An amount that is a number is proven by itself, so `wrapping
 Small numbers are packed into a larger one with `+` and `*`, as in `reg * 8 + rm`. Their ranges say that they do not run into each other, so nothing is proven. It compiles to the same shifts.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 fn pack(reg: 0..8, rm: 0..8) -> 0..64 { reg * 8 + rm }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{pack(3, 5)}")
 }
 ```

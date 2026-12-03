@@ -11,7 +11,7 @@ The module `std.utf8` holds `decode` and `encode`, which turn between one charac
 
 ```
 fn decode(bytes: List[Byte], at: Nat) -> Option[(u32, Nat)]
-fn encode(code: u32) -> Option[str] <alloc>
+fn encode(code: u32) -> Option[str] <Alloc>
 ```
 
 ## Reading a character
@@ -41,7 +41,7 @@ fn demo() -> (Option[(u32, Nat)], Option[(u32, Nat)], Option[(u32, Nat)]) {
 ```
 use std.utf8 (encode)
 
-fn demo() -> (Option[str], Option[str], Option[str]) <alloc> {
+fn demo() -> (Option[str], Option[str], Option[str]) <Alloc> {
   (encode(97), encode(233), encode(55296))
 }
 ```
@@ -53,5 +53,5 @@ fn demo() -> (Option[str], Option[str], Option[str]) <alloc> {
 | Written | Gives |
 | --- | --- |
 | `decode(bytes, at)` | `.some` of the number of the character that begins at `at` and the bytes it takes, or `.none` |
-| `encode(code)` | `.some` of the text of the character numbered `code`, with `alloc`, or `.none` |
+| `encode(code)` | `.some` of the text of the character numbered `code`, with `Alloc`, or `.none` |
 | `utf8(bytes)` | A whole text from bytes, as [Text and bytes](../language/text.md) says |

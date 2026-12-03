@@ -80,7 +80,7 @@ fn program(c: &Case, before: &str, argument: &str) -> (String, usize, usize) {
     let (narrow, wide) = (SIZES[c.narrow].0, SIZES[c.wide].0);
     let function = FUNCTIONS[c.function];
     let head = format!(
-        "use std.console (console, print)\nuse std.int ({function})\n\n\
+        "use std.console (Console, print)\nuse std.int ({function})\n\n\
          fn id(v: {narrow}) -> {narrow} {{ v }}\n\n\
          fn f(b: bool, y: {narrow}) -> {wide} {{\n  s: {wide} = 7\n{before}"
     );
@@ -94,7 +94,7 @@ fn program(c: &Case, before: &str, argument: &str) -> (String, usize, usize) {
     let column = call.len() + 1 + if c.first { 0 } else { "s, ".len() };
     let source = format!(
         "{head}{call}{args})\n}}\n\n\
-         fn main() <console, alloc> {{\n  print(\"{{f(true, id(1))}}\")\n}}\n"
+         fn main() <Console, Alloc> {{\n  print(\"{{f(true, id(1))}}\")\n}}\n"
     );
     (source, line, column)
 }

@@ -810,8 +810,8 @@ fn mistake(g: &mut Gen, kind: Kind) -> (Stmt, Option<Item>) {
             item(
                 "fn quiet() {\n  twice { ",
                 "print(\"a\") }\n}",
-                "needs the `console` effect, which `quiet` does not declare",
-                Some("`fn quiet() <console>`"),
+                "needs the `Console` effect, which `quiet` does not declare",
+                Some("`fn quiet() <Console>`"),
             ),
         ),
     }
@@ -1225,9 +1225,9 @@ impl Writer {
     }
 
     fn program(&mut self, m: &Model) {
-        self.push("use std.console (console, print)\n\n");
+        self.push("use std.console (Console, print)\n\n");
         self.push("struct Cat {\n  name: str\n}\n\nenum Pet {\n  cat: Cat\n  none\n}\n");
-        self.push("\nfn say(text: str) <console> { print(text) }\n");
+        self.push("\nfn say(text: str) <Console> { print(text) }\n");
         for (name, params, result, body) in PLAIN {
             let params: Vec<String> = (params.iter().enumerate())
                 .map(|(i, t)| format!("a{i}: {}", type_text(t)))
@@ -1240,7 +1240,7 @@ impl Writer {
         }
         self.push("\nfn twice(body: fn()) {\n  body()\n  body()\n}\n");
         self.push("\nfn apply(text: str, f: fn(str) -> str) -> str { f(text) }\n");
-        self.push("\nfn main() <console> {\n");
+        self.push("\nfn main() <Console> {\n");
         self.stmts(&m.main, 1);
         self.push("}\n");
         for (h, ho) in m.hos.iter().enumerate() {
@@ -1267,7 +1267,7 @@ impl Writer {
                 self.push(&format!(" -> {}", type_text(&ho.result)));
             }
             if ho.console {
-                self.push(" <console>");
+                self.push(" <Console>");
             }
             // Nothing is known of `T` but what its bounds say.
             if ho.generic {
@@ -1641,7 +1641,7 @@ pub fn loop_program(g: &mut Gen) -> LoopCase {
         String::from("struct Pair {\n  a: u32\n  b: u32\n}\n\nenum Mode {\n  one\n  two\n}\n");
     for (at, shape) in shapes.iter().enumerate() {
         let diverge = if diverges(shape, &shapes[..at]) {
-            " <diverge>"
+            " <Diverge>"
         } else {
             ""
         };
@@ -1652,13 +1652,13 @@ pub fn loop_program(g: &mut Gen) -> LoopCase {
         text.push_str("}\n");
     }
     let diverge = if diverges(&shapes[called], &shapes[..called]) {
-        "diverge, "
+        "Diverge, "
     } else {
         ""
     };
     let mode = if second { ".two" } else { ".one" };
     text.push_str(&format!(
-        "\nfn main() <{diverge}console, alloc> {{\n  mut a: u32 = 0\n  mut b: u32 = 0\n  mut p = Pair(a: 0, b: 0)\n  f{called}({n}, {mode}) fn(x) {{\n    {}\n  }}\n  print(\"{{a}} {{b}} {{p.a}}\")\n}}\n",
+        "\nfn main() <{diverge}Console, Alloc> {{\n  mut a: u32 = 0\n  mut b: u32 = 0\n  mut p = Pair(a: 0, b: 0)\n  f{called}({n}, {mode}) fn(x) {{\n    {}\n  }}\n  print(\"{{a}} {{b}} {{p.a}}\")\n}}\n",
         effect.text()
     ));
     // `wrapping_mul` is written by only some of the effects.
@@ -1668,7 +1668,7 @@ pub fn loop_program(g: &mut Gen) -> LoopCase {
         "wrapping_add"
     };
     let text = format!(
-        "use std.console (console, print)\nuse std.int ({int})\n\n{text}"
+        "use std.console (Console, print)\nuse std.int ({int})\n\n{text}"
     );
     LoopCase {
         source: text,

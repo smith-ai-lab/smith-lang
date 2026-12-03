@@ -124,11 +124,11 @@ fn build_project_case(c: &ProjectCase) -> (&'static str, String, String, Pos) {
     let last = name.rsplit('.').next().unwrap();
     let main = if c.qualified {
         format!(
-            "use {name}\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  print(\"{{{last}.f(1)}}\")\n}}\n"
+            "use {name}\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {{\n  print(\"{{{last}.f(1)}}\")\n}}\n"
         )
     } else {
         format!(
-            "use {name} (f)\nuse std.console (console, print)\n\nfn main() <console, alloc> {{\n  print(\"{{f(1)}}\")\n}}\n"
+            "use {name} (f)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {{\n  print(\"{{f(1)}}\")\n}}\n"
         )
     };
     (name, module, main, at)
@@ -188,7 +188,7 @@ fn a_mistake_in_a_library_module_given_to_lower_project_is_reported_at_its_place
                     let idx = orig.find(needle).unwrap() + needle.len();
                     let before = format!("{}{pad}  ", &orig[..idx]);
                     let broken = format!("{before}$\n{}", &orig[idx..]);
-                    let main = "use std.ascii (is_letter)\nuse std.console (console, print)\n\nfn main() <console, alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
+                    let main = "use std.ascii (is_letter)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
                     ("ascii", broken, main, pos_after(&before))
                 }
                 // Lazy item in `std.ascii`: lexical error (`\r`).
@@ -198,7 +198,7 @@ fn a_mistake_in_a_library_module_given_to_lower_project_is_reported_at_its_place
                     let idx = orig.find(needle).unwrap() + needle.len();
                     let before = format!("{}{pad}  ", &orig[..idx]);
                     let broken = format!("{before}\r\n{}", &orig[idx..]);
-                    let main = "use std.ascii (is_letter)\nuse std.console (console, print)\n\nfn main() <console, alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
+                    let main = "use std.ascii (is_letter)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
                     ("ascii", broken, main, pos_after(&before))
                 }
                 // Whole-file fallback in `std.ascii`: unclosed string breaks `outline`.
@@ -208,7 +208,7 @@ fn a_mistake_in_a_library_module_given_to_lower_project_is_reported_at_its_place
                     let idx = orig.find(needle).unwrap() + needle.len();
                     let before = format!("{}{pad}  s = ", &orig[..idx]);
                     let broken = format!("{before}\"oops\n{}", &orig[idx..]);
-                    let main = "use std.ascii (is_letter)\nuse std.console (console, print)\n\nfn main() <console, alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
+                    let main = "use std.ascii (is_letter)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
                     ("ascii", broken, main, pos_after(&before))
                 }
                 // Lazy item in `std.ascii`: grammar error (`x = 1 + )`).
@@ -218,7 +218,7 @@ fn a_mistake_in_a_library_module_given_to_lower_project_is_reported_at_its_place
                     let idx = orig.find(needle).unwrap() + needle.len();
                     let before = format!("{}{pad}  x = 1 + ", &orig[..idx]);
                     let broken = format!("{before})\n{}", &orig[idx..]);
-                    let main = "use std.ascii (is_letter)\nuse std.console (console, print)\n\nfn main() <console, alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
+                    let main = "use std.ascii (is_letter)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
                     ("ascii", broken, main, pos_after(&before))
                 }
                 // Whole-file fallback in `std.ascii`: top-level `x = 1 +` breaks `outline`.
@@ -226,7 +226,7 @@ fn a_mistake_in_a_library_module_given_to_lower_project_is_reported_at_its_place
                     let orig = library_text("ascii");
                     let before = format!("{orig}{pad}x = 1 +");
                     let at = pos_after(&before);
-                    let main = "use std.ascii (is_letter)\nuse std.console (console, print)\n\nfn main() <console, alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
+                    let main = "use std.ascii (is_letter)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
                     ("ascii", before, main, at)
                 }
                 // Lazy item in `std.ascii`: checker error (unknown function).
@@ -236,7 +236,7 @@ fn a_mistake_in_a_library_module_given_to_lower_project_is_reported_at_its_place
                     let idx = orig.find(needle).unwrap() + needle.len();
                     let before = format!("{}{pad}  ", &orig[..idx]);
                     let broken = format!("{before}nonesuch(b)\n  {}", &orig[idx..]);
-                    let main = "use std.ascii (is_letter)\nuse std.console (console, print)\n\nfn main() <console, alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
+                    let main = "use std.ascii (is_letter)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
                     ("ascii", broken, main, pos_after(&before))
                 }
                 // Wrapper item in `std.int` read by `read_divided`: lexical error (`$`).
@@ -246,7 +246,7 @@ fn a_mistake_in_a_library_module_given_to_lower_project_is_reported_at_its_place
                     let idx = orig.find(needle).unwrap() + needle.len();
                     let before = format!("{}{pad}  ", &orig[..idx]);
                     let broken = format!("{before}$\n{}", &orig[idx..]);
-                    let main = "use std.console (console, print)\nuse std.int (wrapping_sub)\n\nfn main() <console, alloc> {\n  x: i32 = wrapping_sub(3, 1)\n  print(\"{x}\")\n}\n";
+                    let main = "use std.console (Console, print)\nuse std.int (wrapping_sub)\n\nfn main() <Console, Alloc> {\n  x: i32 = wrapping_sub(3, 1)\n  print(\"{x}\")\n}\n";
                     ("int", broken, main, pos_after(&before))
                 }
                 // Wrapper item in `std.int` read by `read_divided`: grammar error.
@@ -256,7 +256,7 @@ fn a_mistake_in_a_library_module_given_to_lower_project_is_reported_at_its_place
                     let idx = orig.find(needle).unwrap() + needle.len();
                     let before = format!("{}{pad}  x = 1 + ", &orig[..idx]);
                     let broken = format!("{before})\n{}", &orig[idx..]);
-                    let main = "use std.console (console, print)\nuse std.int (wrapping_sub)\n\nfn main() <console, alloc> {\n  x: i32 = wrapping_sub(3, 1)\n  print(\"{x}\")\n}\n";
+                    let main = "use std.console (Console, print)\nuse std.int (wrapping_sub)\n\nfn main() <Console, Alloc> {\n  x: i32 = wrapping_sub(3, 1)\n  print(\"{x}\")\n}\n";
                     ("int", broken, main, pos_after(&before))
                 }
             };

@@ -61,8 +61,8 @@ fn program_of(g: &mut Gen) -> Program {
 
 impl Program {
     fn head(&self) -> String {
-        let mut text = String::from("use std.console (console, print)\nuse std.int (wrapping_add)\n\n");
-        text += "fn main() <console, alloc> {\n";
+        let mut text = String::from("use std.console (Console, print)\nuse std.int (wrapping_add)\n\n");
+        text += "fn main() <Console, Alloc> {\n";
         for (i, value) in self.reads.iter().enumerate() {
             text += &format!("  k{i}: Int = {value}\n");
         }
@@ -123,16 +123,16 @@ fn a_lambda_that_reads_names_gives_what_its_body_gives_for_the_values_they_had_w
         assert_eq!(ran.stdout, p.says().as_bytes(), "for\n{bound}");
     });
     // A `mut` that is assigned after the lambda is bound is not what it reads.
-    let source = "use std.console (console, print)\n\nfn main() <console, alloc> {\n  mut k: f32 = 3.0\n  \
+    let source = "use std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  mut k: f32 = 3.0\n  \
                   f = fn(x: f32) -> f32 { x * k }\n  k = 10.0\n  print(\"{f(2.0)} {k}\")\n}\n";
     let ran = scalar::run(&lower(source.as_bytes()).expect("builds"));
     assert_eq!(ran.stdout, b"6.0 10.0\n");
 }
 
 fn a_lambda_that_reads_a_name_of_a_function_with_type_parameters_is_called_with_each_type() {
-    let source = "use std.console (console, print)\n\n\
+    let source = "use std.console (Console, print)\n\n\
                   fn first[T: Copy](a: T, b: T) -> T {\n  g = fn(x: T) -> T { a }\n  g(b)\n}\n\n\
-                  fn main() <console, alloc> {\n  print(\"{first(1, 2)} {first(1.5, 2.5)}\")\n}\n";
+                  fn main() <Console, Alloc> {\n  print(\"{first(1, 2)} {first(1.5, 2.5)}\")\n}\n";
     let ran = scalar::run(&lower(source.as_bytes()).expect("builds"));
     assert_eq!(ran.stdout, b"1 1.5\n");
 }
@@ -140,22 +140,22 @@ fn a_lambda_that_reads_a_name_of_a_function_with_type_parameters_is_called_with_
 /// A lambda that reads a name whose type is a type parameter of its function, or
 /// holds one, is called at each type the function is called at.
 fn a_lambda_that_reads_a_value_of_a_type_parameter_is_built_for_each_type() {
-    let source = "use std.console (console, print)\n\n\
+    let source = "use std.console (Console, print)\n\n\
                   fn count[T](xs: List[T]) -> Nat {\n  size = fn(i: Nat) -> Nat { xs.size }\n  size(0)\n}\n\n\
-                  fn main() <console, alloc> {\n  a: List[Nat] = [1, 2, 3]\n  b: List[str] = [\"a\", \"b\"]\n  \
+                  fn main() <Console, Alloc> {\n  a: List[Nat] = [1, 2, 3]\n  b: List[str] = [\"a\", \"b\"]\n  \
                   print(\"{count(a)} {count(b)}\")\n}\n";
     let ran = scalar::run(&lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}")));
     assert_eq!(ran.stdout, b"3 2\n");
 }
 
 fn a_lambda_that_reads_a_lent_value_or_assigns_a_name_of_its_function_is_refused_where_it_is_bound() {
-    let head = "use std.console (console, print)\n\n";
+    let head = "use std.console (Console, print)\n\n";
     let refused = [
         "fn kept(rate: f32) -> f32 {\n  mut xs: List[f32] = [rate]\n  g = fn(i: u8) -> f32 { xs[0] }\n  xs.push(1.0)\n  g(0)\n}\n",
         "fn kept(rate: f32) -> f32 {\n  mut n: f32 = rate\n  g = fn(x: f32) -> f32 {\n    n = n + x\n    n\n  }\n  g(1.0)\n}\n",
     ];
     for item in refused {
-        let source = format!("{head}{item}\nfn main() <console> {{\n  print(\"{{kept([1.0])}}\")\n}}\n");
+        let source = format!("{head}{item}\nfn main() <Console> {{\n  print(\"{{kept([1.0])}}\")\n}}\n");
         let found = check(source.as_bytes()).expect_err("refused");
         assert!(
             found.iter().any(|e| e.message.starts_with("a lambda cannot be bound to a name")),
@@ -169,8 +169,8 @@ fn a_lambda_that_reads_a_lent_value_or_assigns_a_name_of_its_function_is_refused
 /// on all, is a use after it was given away, and giving it away after the last
 /// call is not.
 fn a_name_that_a_bound_lambda_holds_is_not_given_away_before_the_last_call_of_the_lambda() {
-    let head = "use std.console (console, print)\n\nfn eat(xs: take List[Nat]) -> Nat { xs.size }\n\n\
-                fn main() <console, alloc> {\n  xs: List[Nat] = [1, 2, 3]\n  \
+    let head = "use std.console (Console, print)\n\nfn eat(xs: take List[Nat]) -> Nat { xs.size }\n\n\
+                fn main() <Console, Alloc> {\n  xs: List[Nat] = [1, 2, 3]\n  \
                 f = fn(i: 0..10) -> Nat { xs.size + i }\n";
     let early = format!("{head}  n = eat(take xs)\n  print(\"{{f(0)}} {{n}}\")\n}}\n");
     let on_a_path =

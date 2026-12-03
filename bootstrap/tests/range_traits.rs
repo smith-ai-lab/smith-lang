@@ -59,18 +59,18 @@ fn printed(source: &str) -> String {
 }
 
 fn the_pages_double_example_and_overlapping_impls() {
-    let works = "use std.console (console, print)\n\n\
+    let works = "use std.console (Console, print)\n\n\
 trait Double[T] {\n  fn double(x: T) -> Nat\n}\n\n\
 impl Double[Byte] {\n  fn double(x: Byte) -> Nat { x * 2 }\n}\n\n\
 fn twice(x: 0..10) -> Nat { double(x) }\n\n\
-fn main() <console, alloc> {\n  print(\"{twice(3)}\")\n}\n";
+fn main() <Console, Alloc> {\n  print(\"{twice(3)}\")\n}\n";
     assert_eq!(printed(works), "6\n");
 
-    let inside = "use std.console (console, print)\n\n\
+    let inside = "use std.console (Console, print)\n\n\
 trait Double[T] {\n  fn double(x: T) -> Nat\n}\n\n\
 impl Double[Byte] {\n  fn double(x: Byte) -> Nat { x * 2 }\n}\n\n\
 impl Double[0..100] {\n  fn double(x: 0..100) -> Nat { x + x }\n}\n\n\
-fn main() <console, alloc> {\n  x: 0..10 = 3\n  print(\"{double(x)}\")\n}\n";
+fn main() <Console, Alloc> {\n  x: 0..10 = 3\n  print(\"{double(x)}\")\n}\n";
     let errors = check(inside.as_bytes()).expect_err("inside range impl refused");
     assert!(
         errors.iter().any(|e| {
@@ -82,11 +82,11 @@ fn main() <console, alloc> {\n  x: 0..10 = 3\n  print(\"{double(x)}\")\n}\n";
         "{errors:?}"
     );
 
-    let overlaps = "use std.console (console, print)\n\n\
+    let overlaps = "use std.console (Console, print)\n\n\
 trait Double[T] {\n  fn double(x: T) -> Nat\n}\n\n\
 impl Double[0..100] {\n  fn double(x: 0..100) -> Nat { x + x }\n}\n\n\
 impl Double[-50..50] {\n  fn double(x: -50..50) -> Nat { 0 }\n}\n\n\
-fn main() <console, alloc> {\n  x: 0..10 = 3\n  print(\"{double(x)}\")\n}\n";
+fn main() <Console, Alloc> {\n  x: 0..10 = 3\n  print(\"{double(x)}\")\n}\n";
     let errors = check(overlaps.as_bytes()).expect_err("overlapping range impl refused");
     assert!(
         errors.iter().any(|e| {
@@ -139,7 +139,7 @@ fn a_range_gets_the_impl_that_holds_it_and_none_otherwise() {
         },
         |&(r0, r1, r2, (v0, v1), which)| {
             let impls = format!(
-                "use std.console (console, print)\n\n\
+                "use std.console (Console, print)\n\n\
 trait Tag[T] {{\n  fn tag(x: T) -> str\n}}\n\n\
 struct Box[T] {{\n  item: T\n}}\n\n\
 impl Tag[{}..{}] {{\n  fn tag(x: {}..{}) -> str {{ \"r0\" }}\n}}\n\n\
@@ -157,7 +157,7 @@ fn ask_list[T: Tag](xs: List[T]) -> str\n  requires xs.size > 0\n{{ tag(xs[0]) }
             if which < 3 {
                 let want = format!("r{which}");
                 let source = format!(
-                    "{impls}fn main() <console, alloc> {{\n  \
+                    "{impls}fn main() <Console, Alloc> {{\n  \
                      x: {ty} = {val}\n  \
                      b: Box[{ty}] = Box(item: x)\n  \
                      o: Option[{ty}] = Option.some(x)\n  \
@@ -184,7 +184,7 @@ fn ask_list[T: Tag](xs: List[T]) -> str\n  requires xs.size > 0\n{{ tag(xs[0]) }
                     format!("x: {ty} = {val}\n  p: ({ty}, {ty}) = (x, x)\n  print(ask_pair(p))"),
                     format!("x: {ty} = {val}\n  xs: List[{ty}] = [x]\n  print(ask_list(xs))"),
                 ] {
-                    let source = format!("{impls}fn main() <console, alloc> {{\n  {call}\n}}\n");
+                    let source = format!("{impls}fn main() <Console, Alloc> {{\n  {call}\n}}\n");
                     let errors = check(source.as_bytes()).expect_err("no impl holds range");
                     assert!(
                         errors.iter().any(|e| e.message.contains("`Tag`")),
@@ -222,11 +222,11 @@ fn overlapping_range_impls_are_refused_at_the_second() {
         },
         |&(a0, a1, b0, b1, inside)| {
             let source = format!(
-                "use std.console (console, print)\n\n\
+                "use std.console (Console, print)\n\n\
                  trait Mark[T] {{\n  fn mark(x: T) -> Nat\n}}\n\n\
                  impl Mark[{a0}..{a1}] {{\n  fn mark(x: {a0}..{a1}) -> Nat {{ 1 }}\n}}\n\n\
                  impl Mark[{b0}..{b1}] {{\n  fn mark(x: {b0}..{b1}) -> Nat {{ 2 }}\n}}\n\n\
-                 fn main() <console, alloc> {{\n  x: {a0}..{a1} = {a0}\n  print(\"{{mark(x)}}\")\n}}\n"
+                 fn main() <Console, Alloc> {{\n  x: {a0}..{a1} = {a0}\n  print(\"{{mark(x)}}\")\n}}\n"
             );
             let errors = check(source.as_bytes()).expect_err("overlapping range impls refused");
             let relation = if inside { "is inside" } else { "overlaps" };
@@ -257,9 +257,9 @@ fn wrapping_is_only_for_a_range_that_fills_a_size() {
     ];
     for (_, full, narrow) in SIZES {
         let ok = format!(
-            "use std.console (console, print)\n\
+            "use std.console (Console, print)\n\
              use std.int (saturating_add, wrapping_add)\n\n\
-             fn main() <console, alloc> {{\n  \
+             fn main() <Console, Alloc> {{\n  \
              x: {full} = 1\n  \
              print(\"{{wrapping_add(x, 1)}} {{saturating_add(x, 1)}}\")\n\
              }}\n"
@@ -268,10 +268,10 @@ fn wrapping_is_only_for_a_range_that_fills_a_size() {
 
         for op in ["wrapping_add", "saturating_add"] {
             let bad = format!(
-                "use std.console (console, print)\n\
+                "use std.console (Console, print)\n\
                  use std.int ({op})\n\n\
                  fn f(x: {narrow}) -> {narrow} {{ {op}(x, 1) }}\n\n\
-                 fn main() <console, alloc> {{\n  x: {narrow} = 1\n  print(\"{{f(x)}}\")\n}}\n"
+                 fn main() <Console, Alloc> {{\n  x: {narrow} = 1\n  print(\"{{f(x)}}\")\n}}\n"
             );
             let errors = check(bad.as_bytes()).expect_err("narrow range has no Wrapping");
             assert!(
@@ -286,9 +286,9 @@ fn wrapping_is_only_for_a_range_that_fills_a_size() {
         ("fn f(i: 0..101) -> Byte { wrapping_add(i, 1) }", "f(1)"),
     ] {
         let bad = format!(
-            "use std.console (console, print)\n\
+            "use std.console (Console, print)\n\
              use std.int (wrapping_add)\n\n{sig}\n\n\
-             fn main() <console, alloc> {{\n  print(\"{{{call}}}\")\n}}\n"
+             fn main() <Console, Alloc> {{\n  print(\"{{{call}}}\")\n}}\n"
         );
         let errors = check(bad.as_bytes()).expect_err("0..101 has no Wrapping");
         assert!(
@@ -301,9 +301,9 @@ fn wrapping_is_only_for_a_range_that_fills_a_size() {
 fn a_bounded_type_parameter_becomes_the_wider_range() {
     // Prelude `Bits`: `flip(x)` prints 252 and is typed `u8`.
     let flip_ok = "use std.bits (Bits, bit_not)\n\
-use std.console (console, print)\n\n\
+use std.console (Console, print)\n\n\
 fn flip[T: Bits](a: T) -> T { bit_not(a) }\n\n\
-fn main() <console, alloc> {\n  \
+fn main() <Console, Alloc> {\n  \
 x: 0..10 = 3\n  \
 print(\"{flip(x)}\")\n\
 }\n";
@@ -322,7 +322,7 @@ y: 0..10 = flip(x)\n\
 
     // Program's own trait `Step[T] { fn step(x: T) -> T }`, through a generic
     // function, an `impl`, `Option`, a struct, a tuple, and a `List`.
-    let header = "use std.console (console, print)\n\
+    let header = "use std.console (Console, print)\n\
 use std.int (wrapping_add)\n\n\
 trait Step[T] {\n  fn step(x: T) -> T\n}\n\n\
 impl Step[Byte] {\n  fn step(x: Byte) -> Byte { wrapping_add(x, 1) }\n}\n\n\
@@ -332,10 +332,10 @@ fn go[T: Step](x: T) -> T { step(x) }\n\
 fn go_opt[T: Step](o: Option[T]) -> Option[T] {\n  match o {\n    .some(x) { .some(step(x)) }\n    .none { .none }\n  }\n}\n\
 fn go_box[T: Step](b: Box[T]) -> Box[T] { Box(item: step(b.item)) }\n\
 fn go_pair[T: Step](p: (T, T)) -> (T, T) {\n  match p {\n    (a, b) { (step(a), step(b)) }\n  }\n}\n\
-fn go_list[T: Step](xs: List[T]) -> List[T] <alloc>\n  requires xs.size > 0\n{ [step(xs[0])] }\n\n";
+fn go_list[T: Step](xs: List[T]) -> List[T] <Alloc>\n  requires xs.size > 0\n{ [step(xs[0])] }\n\n";
 
     let ok = format!(
-        "{header}fn main() <console, alloc> {{\n  \
+        "{header}fn main() <Console, Alloc> {{\n  \
          x: 0..10 = 9\n  \
          b: Box[0..10] = Box(item: x)\n  \
          o: Option[0..10] = Option.some(x)\n  \
@@ -361,7 +361,7 @@ fn go_list[T: Step](xs: List[T]) -> List[T] <alloc>\n  requires xs.size > 0\n{ [
         "r: List[0..10] = go_list(xs)",
     ] {
         let bad = format!(
-            "{header}fn main() <alloc> {{\n  \
+            "{header}fn main() <Alloc> {{\n  \
              x: 0..10 = 9\n  \
              b: Box[0..10] = Box(item: x)\n  \
              o: Option[0..10] = Option.some(x)\n  \
@@ -408,13 +408,13 @@ fn generated_bounded_calls_widen_result_to_the_size_and_match_direct_calls() {
             let range_ty = format!("{lo}..{hi}");
             let ok = format!(
                 "use std.bits (Bits, bit_not)\n\
-                 use std.console (console, print)\n\
+                 use std.console (Console, print)\n\
                  use std.int (wrapping_add)\n\n\
                  trait Bump[T] {{\n  fn bump(x: T) -> T\n}}\n\n\
                  impl Bump[{size_ty}] {{\n  fn bump(x: {size_ty}) -> {size_ty} {{ wrapping_add(x, 1) }}\n}}\n\n\
                  fn flip[T: Bits](a: T) -> T {{ bit_not(a) }}\n\
                  fn go[T: Bump](a: T) -> T {{ bump(a) }}\n\n\
-                 fn main() <console, alloc> {{\n  \
+                 fn main() <Console, Alloc> {{\n  \
                  x: {range_ty} = {val}\n  \
                  a: {size_ty} = flip(x)\n  \
                  b: {size_ty} = bit_not(x)\n  \
@@ -448,59 +448,59 @@ fn generated_bounded_calls_widen_result_to_the_size_and_match_direct_calls() {
 
 fn trait_call_refuses_list_stride_widening() {
     // 1. Generic `impl` widening `List[0..10]` (8-bit) to `List[0..500]` (16-bit).
-    let generic_impl = "use std.console (console, print)\n\n\
+    let generic_impl = "use std.console (Console, print)\n\n\
 trait Tag[T] {\n  fn tag(x: T) -> str\n}\n\n\
 impl Tag[0..500] {\n  fn tag(x: 0..500) -> str { \"wide\" }\n}\n\n\
 impl[T] Tag[List[T]]\n  requires Tag[T]\n{\n  fn tag(x: List[T]) -> str {\n    if x.size > 0 { tag(x[0]) } else { \"empty\" }\n  }\n}\n\n\
-fn main() <console, alloc> {\n  xs: List[0..10] = [3]\n  print(tag(xs))\n}\n";
+fn main() <Console, Alloc> {\n  xs: List[0..10] = [3]\n  print(tag(xs))\n}\n";
     assert!(
         check(generic_impl.as_bytes()).is_err(),
         "generic impl widening List element stride must be refused"
     );
 
     // 2. Trait function with its own bounded type parameter widening `List[0..10]` to `List[0..500]`.
-    let own_bound = "use std.console (console, print)\n\n\
+    let own_bound = "use std.console (Console, print)\n\n\
 trait Tag[T] {\n  fn tag(x: T) -> str\n}\n\n\
 impl Tag[0..500] {\n  fn tag(x: 0..500) -> str { \"wide\" }\n}\n\n\
 trait Emit[A] {\n  fn emit[W: Tag](a: A, xs: List[W]) -> str\n}\n\n\
 impl Emit[bool] {\n  fn emit[W: Tag](a: bool, xs: List[W]) -> str {\n    if xs.size > 0 { tag(xs[0]) } else { \"empty\" }\n  }\n}\n\n\
-fn main() <console, alloc> {\n  xs: List[0..10] = [3]\n  print(emit(true, xs))\n}\n";
+fn main() <Console, Alloc> {\n  xs: List[0..10] = [3]\n  print(emit(true, xs))\n}\n";
     assert!(
         check(own_bound.as_bytes()).is_err(),
         "trait function own bound widening List element stride must be refused"
     );
 
     // 3. Regular generic function widening `List[0..10]` to `List[0..500]`.
-    let generic_fn = "use std.console (console, print)\n\n\
+    let generic_fn = "use std.console (Console, print)\n\n\
 trait Tag[T] {\n  fn tag(x: T) -> str\n}\n\n\
 impl Tag[0..500] {\n  fn tag(x: 0..500) -> str { \"wide\" }\n}\n\n\
 fn first_tag[T: Tag](xs: List[T]) -> str {\n  if xs.size > 0 { tag(xs[0]) } else { \"empty\" }\n}\n\n\
-fn main() <console, alloc> {\n  xs: List[0..10] = [3]\n  print(first_tag(xs))\n}\n";
+fn main() <Console, Alloc> {\n  xs: List[0..10] = [3]\n  print(first_tag(xs))\n}\n";
     assert!(
         check(generic_fn.as_bytes()).is_err(),
         "generic function widening List element stride must be refused"
     );
 
     // 4. Boxed recursive generic enum widening `Chain[-5..5]` (8-bit) to `Chain[Int]` (64-bit).
-    let boxed_enum_fn = "use std.console (console, print)\n\
+    let boxed_enum_fn = "use std.console (Console, print)\n\
 use std.int (wrapping_add)\n\n\
 trait Bump[T] {\n  fn bump(x: T) -> T\n}\n\n\
 impl Bump[Int] {\n  fn bump(x: Int) -> Int { wrapping_add(x, 1) }\n}\n\n\
 enum Chain[T] {\n  cons: (T, Chain[T])\n  nil\n}\n\n\
 fn head_bump[T: Bump](c: Chain[T]) -> Option[T] {\n  match c {\n    .cons((v, _)) { .some(bump(v)) }\n    .nil { .none }\n  }\n}\n\n\
-fn main() <console, alloc> {\n  x: -5..5 = -3\n  c: Chain[-5..5] = Chain.cons((x, Chain.nil))\n  print(\"{head_bump(c)}\")\n}\n";
+fn main() <Console, Alloc> {\n  x: -5..5 = -3\n  c: Chain[-5..5] = Chain.cons((x, Chain.nil))\n  print(\"{head_bump(c)}\")\n}\n";
     assert!(
         check(boxed_enum_fn.as_bytes()).is_err(),
         "generic function widening boxed recursive enum payload layout must be refused"
     );
 
-    let boxed_enum_impl = "use std.console (console, print)\n\
+    let boxed_enum_impl = "use std.console (Console, print)\n\
 use std.int (wrapping_add)\n\n\
 trait Bump[T] {\n  fn bump(x: T) -> T\n}\n\n\
 impl Bump[Int] {\n  fn bump(x: Int) -> Int { wrapping_add(x, 1) }\n}\n\n\
 enum Chain[T] {\n  cons: (T, Chain[T])\n  nil\n}\n\n\
 impl[T] Bump[Chain[T]]\n  requires Bump[T]\n{\n  fn bump(x: Chain[T]) -> Chain[T] {\n    match x {\n      .cons((v, rest)) { .cons((bump(v), rest)) }\n      .nil { .nil }\n    }\n  }\n}\n\n\
-fn main() <console, alloc> {\n  x: -5..5 = -3\n  c: Chain[-5..5] = Chain.cons((x, Chain.nil))\n  print(\"{bump(c)}\")\n}\n";
+fn main() <Console, Alloc> {\n  x: -5..5 = -3\n  c: Chain[-5..5] = Chain.cons((x, Chain.nil))\n  print(\"{bump(c)}\")\n}\n";
     assert!(
         check(boxed_enum_impl.as_bytes()).is_err(),
         "generic impl widening boxed recursive enum payload layout must be refused"
@@ -508,7 +508,7 @@ fn main() <console, alloc> {\n  x: -5..5 = -3\n  c: Chain[-5..5] = Chain.cons((x
 }
 
 fn widening_user_defined_generic_enums_preserves_signed_values_and_remaps_slots() {
-    let source = "use std.console (console, print)\n\
+    let source = "use std.console (Console, print)\n\
 use std.int (wrapping_add)\n\n\
 trait Bump[T] {\n  fn bump(x: T) -> T\n}\n\n\
 impl Bump[Int] {\n  fn bump(x: Int) -> Int { wrapping_add(x, 1) }\n}\n\n\
@@ -517,7 +517,7 @@ enum Either[T] {\n  left: T\n  right: Int\n}\n\n\
 impl[T] Bump[Wrap[T]]\n  requires Bump[T]\n{\n  fn bump(x: Wrap[T]) -> Wrap[T] {\n    match x {\n      .val(v) { .val(bump(v)) }\n      .empty { .empty }\n    }\n  }\n}\n\n\
 fn bump_wrap[T: Bump](w: Wrap[T]) -> Wrap[T] {\n  match w {\n    .val(v) { .val(bump(v)) }\n    .empty { .empty }\n  }\n}\n\n\
 fn bump_either[T: Bump](e: Either[T]) -> Either[T] {\n  match e {\n    .left(v) { .left(bump(v)) }\n    .right(n) { .right(n) }\n  }\n}\n\n\
-fn main() <console, alloc> {\n  \
+fn main() <Console, Alloc> {\n  \
 x: -10..10 = -3\n  \
 w1: Wrap[-10..10] = Wrap.val(x)\n  \
 w2: Wrap[-10..10] = Wrap.empty\n  \
@@ -539,9 +539,9 @@ print(\"{a} {b} {c} {d} {f}\")\n\
 fn mut_map_preserves_narrow_integer_range_keys() {
     // Issue #1383 example: Map[0..2_000_000, Nat] preserves key range across insert,
     // lookup gives .some(1), and m.keys[0] retains type 0..2_000_000.
-    let map_ok = "use std.console (console, print)\n\
+    let map_ok = "use std.console (Console, print)\n\
 use std.map (Map, insert)\n\n\
-fn main() <console, alloc> {\n  \
+fn main() <Console, Alloc> {\n  \
   mut m: Map[0..2_000_000, Nat] = []\n  \
   insert(mut m, 42, 1)\n  \
   got = m[42]\n  \
@@ -553,16 +553,16 @@ fn main() <console, alloc> {\n  \
     assert_eq!(printed(map_ok), ".some(1) 42\n");
 
     // Nested narrow ranges in Map[0..10, 0..20], List[0..10], and Option[0..10].
-    let nested_ok = "use std.console (console, print)\n\
+    let nested_ok = "use std.console (Console, print)\n\
 use std.list (push)\n\
 use std.map (Map, insert)\n\n\
-fn push_if_new[K](xs: mut List[K], k: take K) <alloc>\n  requires Eq[K]\n  requires Discard[K]\n{\n  \
+fn push_if_new[K](xs: mut List[K], k: take K) <Alloc>\n  requires Eq[K]\n  requires Discard[K]\n{\n  \
   if xs.size == 0 or xs[0] != k { push(mut xs, take k) }\n\
 }\n\n\
 fn set_opt[K](o: mut Option[K], k: K)\n  requires Eq[K]\n  requires Copy[K]\n  requires Discard[K]\n{\n  \
   if o != .some(k) { o = .some(k) }\n\
 }\n\n\
-fn main() <console, alloc> {\n  \
+fn main() <Console, Alloc> {\n  \
   mut m: Map[0..10, 0..20] = []\n  \
   insert(mut m, 3, 17)\n  \
   mut xs: List[0..10] = []\n  \
@@ -582,7 +582,7 @@ fn main() <console, alloc> {\n  \
     for bad_key in ["2_000_000", "-1"] {
         let bad = format!(
             "use std.map (Map, insert)\n\n\
-             fn main() <alloc> {{\n  \
+             fn main() <Alloc> {{\n  \
                mut m: Map[0..2_000_000, Nat] = []\n  \
                insert(mut m, {bad_key}, 1)\n\
              }}\n"
@@ -600,10 +600,10 @@ fn main() <console, alloc> {\n  \
 use std.map (Map, insert)\n\n\
 trait Step[T] {\n  fn step(x: T) -> T\n}\n\n\
 impl Step[Byte] {\n  fn step(x: Byte) -> Byte { wrapping_add(x, 1) }\n}\n\n\
-fn bump_map[K](m: mut Map[K, Nat], k: K) <alloc>\n  requires Eq[K]\n  requires Hash[K]\n  requires Discard[K]\n  requires Step[K]\n{\n  \
+fn bump_map[K](m: mut Map[K, Nat], k: K) <Alloc>\n  requires Eq[K]\n  requires Hash[K]\n  requires Discard[K]\n  requires Step[K]\n{\n  \
   insert(mut m, step(k), 1)\n\
 }\n\n\
-fn main() <alloc> {\n  \
+fn main() <Alloc> {\n  \
   mut m: Map[0..10, Nat] = []\n  \
   bump_map(mut m, 9)\n\
 }\n";
@@ -620,7 +620,7 @@ impl Bump[Byte] {\n  fn bump(x: mut Byte) { x = wrapping_add(x, 1) }\n}\n\n\
 fn bump_first[K](xs: mut List[K])\n  requires Bump[K]\n{\n  \
   if xs.size > 0 { bump(mut xs[0]) }\n\
 }\n\n\
-fn main() <alloc> {\n  \
+fn main() <Alloc> {\n  \
   mut xs: List[0..10] = [9]\n  \
   bump_first(mut xs)\n\
 }\n";
@@ -637,7 +637,7 @@ fn main() <alloc> {\n  \
 trait Tag[T] {\n  fn tag(x: T) -> str\n}\n\n\
 impl Tag[0..500] {\n  fn tag(x: 0..500) -> str { \"wide\" }\n}\n\n\
 fn tag_map[K](m: mut Map[K, Nat], k: K) -> str\n  requires Tag[K]\n{\n  tag(k)\n}\n\n\
-fn main() <alloc> {\n  \
+fn main() <Alloc> {\n  \
   mut m: Map[0..10, Nat] = []\n  \
   _ = tag_map(mut m, 3)\n\
 }\n";
@@ -656,7 +656,7 @@ impl Make[Byte, Byte] {\n  fn make(x: Byte) -> Byte { 200 }\n}\n\n\
 fn smuggle[K](xs: mut List[K])\n  requires Make[K, K]\n  requires Discard[K]\n{\n  \
   if xs.size > 0 { xs[0] = make(xs[0]) }\n\
 }\n\n\
-fn main() <alloc> {\n  \
+fn main() <Alloc> {\n  \
   mut xs: List[0..10] = [0]\n  \
   smuggle(mut xs)\n\
 }\n";
@@ -672,7 +672,7 @@ impl Produce[bool, Byte] {\n  fn produce(a: bool) -> Byte { 200 }\n}\n\n\
 fn smuggle[K](xs: mut List[K])\n  requires Produce[bool, K]\n  requires Discard[K]\n{\n  \
   if xs.size > 0 { xs[0] = produce(true) }\n\
 }\n\n\
-fn main() <alloc> {\n  \
+fn main() <Alloc> {\n  \
   mut xs: List[0..10] = [0]\n  \
   smuggle(mut xs)\n\
 }\n";
@@ -690,7 +690,7 @@ impl Feed[Byte] {\n  fn feed(x: Byte, f: fn(Byte) -> Nat) -> Nat { f(200) }\n}\n
 fn feed_list[K](xs: mut List[K]) -> Nat\n  requires Feed[K]\n{\n  \
   if xs.size > 0 { feed(xs[0], fn(v: K) -> Nat { 1 }) } else { 0 }\n\
 }\n\n\
-fn main() <alloc> {\n  \
+fn main() <Alloc> {\n  \
   mut xs: List[0..10] = [0]\n  \
   _ = feed_list(mut xs)\n\
 }\n";
@@ -708,7 +708,7 @@ use std.map (Map)\n\n\
 trait Tag[T] {\n  fn tag(x: T) -> str\n}\n\n\
 impl Tag[i8] {\n  fn tag(x: i8) -> str { \"signed\" }\n}\n\n\
 fn tag_map[K](m: mut Map[K, Nat], k: K) -> str\n  requires Tag[K]\n{\n  tag(k)\n}\n\n\
-fn main() <alloc> {\n  \
+fn main() <Alloc> {\n  \
   mut m: Map[0..100, Nat] = []\n  \
   _ = tag_map(mut m, 3)\n\
 }\n";
@@ -769,7 +769,7 @@ fn generated_mut_generic_preserves_range_and_refuses_out_of_range_key() {
         |&(lo, hi, val, bad)| {
             let range_ty = format!("{lo}..{hi}");
             let ok = format!(
-                "use std.console (console, print)\n\
+                "use std.console (Console, print)\n\
                  use std.map (Map, insert)\n\n\
                  fn touch[K](m: mut Map[K, Nat], k: K) -> Nat\n  \
                    requires Eq[K]\n  \
@@ -777,7 +777,7 @@ fn generated_mut_generic_preserves_range_and_refuses_out_of_range_key() {
                  {{\n  \
                    if m.keys.size > 0 and m.keys[0] == k {{ Hash.hash(k) }} else {{ 0 }}\n\
                  }}\n\n\
-                 fn main() <console, alloc> {{\n  \
+                 fn main() <Console, Alloc> {{\n  \
                    mut m: Map[{range_ty}, Nat] = []\n  \
                    insert(mut m, {val}, 1)\n  \
                    _ = touch(mut m, {val})\n  \
@@ -798,7 +798,7 @@ fn generated_mut_generic_preserves_range_and_refuses_out_of_range_key() {
                  {{\n  \
                    if m.keys.size > 0 and m.keys[0] == k {{ Hash.hash(k) }} else {{ 0 }}\n\
                  }}\n\n\
-                 fn main() <alloc> {{\n  \
+                 fn main() <Alloc> {{\n  \
                    mut m: Map[{range_ty}, Nat] = []\n  \
                    _ = touch(mut m, {bad})\n\
                  }}\n"

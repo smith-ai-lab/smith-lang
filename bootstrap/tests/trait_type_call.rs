@@ -73,7 +73,7 @@ fn program(g: &mut Gen) -> Program {
 
 impl Program {
     fn source(&self) -> String {
-        let mut text = String::from("use std.console (console, print)\n\n");
+        let mut text = String::from("use std.console (Console, print)\n\n");
         for k in 0..self.says.len() {
             text += &format!("struct S{k} {{\n  x: str\n}}\n\n");
         }
@@ -83,7 +83,7 @@ impl Program {
                 "impl Tagged[S{k}] {{\n  fn tag(prefix: str) -> str {{ \"{said}\" }}\n}}\n\n"
             );
         }
-        text += "fn main() <console> {\n";
+        text += "fn main() <Console> {\n";
         for k in &self.asked {
             text += &format!("  print(Tagged[S{k}].tag(\"p\"))\n");
         }
@@ -115,11 +115,11 @@ fn a_call_with_the_type_written_after_the_trait_runs_the_impl_for_that_type() {
 fn a_function_that_names_no_type_of_its_trait_is_refused_without_the_type_written() {
     let source = |call: &str| {
         format!(
-            "use std.console (console, print)\n\n\
+            "use std.console (Console, print)\n\n\
              struct Cat {{\n  x: str\n}}\n\n\
              trait Tagged[T] {{\n  fn tag(prefix: str) -> str\n}}\n\n\
              impl Tagged[Cat] {{\n  fn tag(prefix: str) -> str {{ \"cat\" }}\n}}\n\n\
-             fn main() <console> {{\n  print({call})\n}}\n"
+             fn main() <Console> {{\n  print({call})\n}}\n"
         )
     };
     assert!(errors(&source("Tagged[Cat].tag(\"p\")")).is_empty());
@@ -139,11 +139,11 @@ fn a_function_that_names_no_type_of_its_trait_is_refused_without_the_type_writte
 fn a_type_written_with_no_impl_or_the_wrong_number_of_types_is_one_error() {
     let source = |call: &str| {
         format!(
-            "use std.console (console, print)\n\n\
+            "use std.console (Console, print)\n\n\
              struct Cat {{\n  x: str\n}}\n\nstruct Dog {{\n  x: str\n}}\n\n\
              trait Tagged[T] {{\n  fn tag(prefix: str) -> str\n}}\n\n\
              impl Tagged[Cat] {{\n  fn tag(prefix: str) -> str {{ \"cat\" }}\n}}\n\n\
-             fn main() <console> {{\n  print({call})\n}}\n"
+             fn main() <Console> {{\n  print({call})\n}}\n"
         )
     };
     let none = errors(&source("Tagged[Dog].tag(\"p\")"));
@@ -165,14 +165,14 @@ fn a_type_parameter_written_after_the_trait_runs_the_impl_of_the_type_it_stands_
     generate::check(7932, 30, program, |p| {
         let mut source = p.source();
         source = source.replace(
-            "fn main() <console> {\n",
-            "fn tagged[T: Tagged](x: T) -> str {\n  Tagged[T].tag(\"p\")\n}\n\nfn main() <console> {\n",
+            "fn main() <Console> {\n",
+            "fn tagged[T: Tagged](x: T) -> str {\n  Tagged[T].tag(\"p\")\n}\n\nfn main() <Console> {\n",
         );
         // Ask by a value of each type instead of by the written type.
         let mut said = String::new();
         let main = source.find("fn main()").expect("main");
         source.truncate(main);
-        source += "fn main() <console> {\n";
+        source += "fn main() <Console> {\n";
         for k in &p.asked {
             source += &format!("  print(tagged(S{k}(x: \"a\")))\n");
             said += &format!("{}\n", p.says[*k]);
@@ -196,12 +196,12 @@ fn every_executable_of_a_call_with_the_type_written_prints_what_the_evaluator_sa
 /// A tuple in parentheses, `()`, and a tuple inside a type written, are each
 /// one type, and not the list of types that commas in the brackets make.
 fn a_tuple_or_unit_type_written_after_the_trait_is_one_type() {
-    let source = "use std.console (console, print)\n\n\
+    let source = "use std.console (Console, print)\n\n\
          trait Tagged[T] {\n  fn tag(prefix: str) -> str\n}\n\n\
          impl Tagged[()] {\n  fn tag(prefix: str) -> str { \"unit\" }\n}\n\n\
          impl Tagged[(Int, str)] {\n  fn tag(prefix: str) -> str { \"pair\" }\n}\n\n\
          impl Tagged[Option[(Int, str)]] {\n  fn tag(prefix: str) -> str { \"maybe\" }\n}\n\n\
-         fn main() <console> {\n  print(Tagged[()].tag(\"p\"))\n  print(Tagged[(Int, str)].tag(\"p\"))\n  print(Tagged[Option[(Int, str)]].tag(\"p\"))\n}\n";
+         fn main() <Console> {\n  print(Tagged[()].tag(\"p\"))\n  print(Tagged[(Int, str)].tag(\"p\"))\n  print(Tagged[Option[(Int, str)]].tag(\"p\"))\n}\n";
     let found = errors(source);
     assert!(found.is_empty(), "{found:?}");
     assert_eq!(outcome(source).stdout, b"unit\npair\nmaybe\n");

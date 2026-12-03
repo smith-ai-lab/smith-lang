@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Token {
   n: u64
@@ -14,7 +14,7 @@ fn closed[T](body: fn() -> T <gate>) -> T {
   gate(pass: fn(t) { }, body: body)
 }
 
-fn main() <console> {
+fn main() <Console> {
   with closed()
   pass(Token(n: 1))
   print("x")

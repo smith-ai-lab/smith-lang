@@ -540,13 +540,13 @@ fn a_number_that_is_not_a_port_or_not_a_size_to_read_is_refused_where_it_is_writ
                 continue;
             }
             let (before, number, after) = match place {
-                0 => ("fn run() -> Result[(), NetError] <net, alloc> {\n  with c = connect(\"h\", ", wrong, ")\n  .ok(())\n}\n"),
+                0 => ("fn run() -> Result[(), NetError] <Net, Alloc> {\n  with c = connect(\"h\", ", wrong, ")\n  .ok(())\n}\n"),
                 1 => (
-                    "fn run() -> Result[(), NetError] <net, alloc> {\n  with c = connect(\"h\", 1)\n  match read(c, ",
+                    "fn run() -> Result[(), NetError] <Net, Alloc> {\n  with c = connect(\"h\", 1)\n  match read(c, ",
                     0,
                     ") {\n    .ok(g) { .ok(()) }\n    .err(e) { .err(e) }\n  }\n}\n",
                 ),
-                _ => ("fn run() <net, alloc, diverge> {\n  with listen(port: ", wrong, ")\n}\n"),
+                _ => ("fn run() <Net, Alloc, Diverge> {\n  with listen(port: ", wrong, ")\n}\n"),
             };
             let call = if place == 2 {
                 "  run()\n"
@@ -554,11 +554,11 @@ fn a_number_that_is_not_a_port_or_not_a_size_to_read_is_refused_where_it_is_writ
                 "  match run() {\n    .ok(()) { }\n    .err(e) { }\n  }\n"
             };
             let head = if place == 2 {
-                "use std.http (listen)\nuse std.net (net)\n\n"
+                "use std.http (listen)\nuse std.net (Net)\n\n"
             } else {
-                "use std.net (NetError, connect, net, read)\n\n"
+                "use std.net (Net, NetError, connect, read)\n\n"
             };
-            let source = format!("{head}{before}{number}{after}\nfn main() <net, alloc, diverge> {{\n{call}}}\n");
+            let source = format!("{head}{before}{number}{after}\nfn main() <Net, Alloc, Diverge> {{\n{call}}}\n");
             let at = crate::programs::pos_after(&format!("{head}{before}"));
             let found = lower(source.as_bytes()).err().unwrap_or_default();
             assert_eq!(found.len(), 1, "{found:?} for\n{source}");
@@ -573,7 +573,7 @@ fn a_number_that_is_not_a_port_or_not_a_size_to_read_is_refused_where_it_is_writ
 /// how to end it in.
 fn opened(ty: &str, open: &str, end: &str, lines: &str) -> String {
     let mut names = vec![
-        "Address", ty, "NetError", "accept", "close", end, open, "net", "send", "write",
+        "Address", ty, "NetError", "accept", "close", end, open, "Net", "send", "write",
     ];
     names.sort();
     names.dedup();
@@ -581,9 +581,9 @@ fn opened(ty: &str, open: &str, end: &str, lines: &str) -> String {
     let port = if open == "connect_to" { "1" } else { ".any" };
     format!(
         "use std.list (freeze)\nuse std.net ({names})\n\n\
-         fn run() -> Result[(), NetError] <net, alloc> {{\n  \
+         fn run() -> Result[(), NetError] <Net, Alloc> {{\n  \
          value = try {open}(\"127.0.0.1\", {port})\n{lines}  .ok(())\n}}\n\n\
-         fn main() <net, alloc> {{\n  match run() {{\n    .ok(()) {{ }}\n    .err(e) {{ }}\n  }}\n}}\n"
+         fn main() <Net, Alloc> {{\n  match run() {{\n    .ok(()) {{ }}\n    .err(e) {{ }}\n  }}\n}}\n"
     )
 }
 
@@ -672,10 +672,10 @@ fn a_handler_a_test_writes_answers_net_and_time_with_no_system_call(part: usize)
 
 /// Each case written by its `Fmt`: the address, and then what went wrong.
 fn each_case_of_a_net_error_is_written_as_its_address_and_what_went_wrong() {
-    let source = "use std.console (console, print)
+    let source = "use std.console (Console, print)
 use std.net (NetError)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   errors: List[NetError] = [
     .unknown_host(\"example.com:80\"),
     .refused(\"example.com:80\"),
@@ -697,20 +697,20 @@ fn main() <console, alloc> {
 
 /// A handler answers `net` and `time`, and the code under it is what a
 /// program with no handler would have.
-const HANDLED: &str = "use std.console (console, print)
+const HANDLED: &str = "use std.console (Console, print)
 use std.instant (instant, since_1970)
 use std.list (freeze)
-use std.net (Chunk, Connection, Got, NetError, close, connect, net, read, release, write)
-use std.time (now, time)
+use std.net (Chunk, Connection, Got, Net, NetError, close, connect, read, release, write)
+use std.time (Time, now)
 
-fn ask(question: str) -> Result[Got, NetError] <net, alloc> {
+fn ask(question: str) -> Result[Got, NetError] <Net, Alloc> {
   with c = connect(\"example.test\", 7)
   try write(c, question.bytes)
   read(c, 16)
 }
 
-fn main() <console, alloc> {
-  net(
+fn main() <Console, Alloc> {
+  Net(
     listen_on: fn(host, port) { .err(.refused(host)) },
     accept: fn(l) { .err(.refused(l.host)) },
     stop: fn(l) { n = release(take l) },
@@ -723,7 +723,7 @@ fn main() <console, alloc> {
     receive: fn(s, most) { .err(.refused(s.host)) },
     unbind: fn(s) { n = release(take s) }
   ) {
-    time(now: { instant(11) }, sleep: fn(span) { }) {
+    Time(now: { instant(11) }, sleep: fn(span) { }) {
       match ask(\"x\") {
         .ok(bytes) { print(\"answered\") }
         .err(.refused(address)) { print(\"refused {address} {since_1970(now())}\") }
@@ -771,17 +771,17 @@ fn a_target_that_has_no_network_and_no_clock_refuses_a_program_that_carries_them
 /// body given, and whose caller is the lines given.
 fn reading(read: &str, caller: &str) -> String {
     format!(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 use std.list (copy)
-use std.net (Chunk, NetError, connect, connection, net, read, release)
+use std.net (Chunk, Net, NetError, connect, connection, read, release)
 
-fn ask() -> Result[u8, NetError] <net, alloc> {{
+fn ask() -> Result[u8, NetError] <Net, Alloc> {{
   with c = connect(\"example.test\", 7)
 {caller}
 }}
 
-fn main() <console, alloc> {{
-  net(
+fn main() <Console, Alloc> {{
+  Net(
     listen_on: fn(host, port) {{ .err(.refused(host)) }},
     accept: fn(l) {{ .err(.refused(l.host)) }},
     stop: fn(l) {{ n = release(take l) }},

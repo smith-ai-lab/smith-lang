@@ -61,13 +61,13 @@ pub const ONCE: &[Test] = &[
     ),
 ];
 
-const HELLO: &str = "use std.console (console, print)\n\nfn main() <console> { print(\"hello world\") }\n";
+const HELLO: &str = "use std.console (Console, print)\n\nfn main() <Console> { print(\"hello world\") }\n";
 
 /// The program of the issue that asked for warnings: a function nothing
 /// calls, and a binding nothing reads.
-const TWO_WARNINGS: &str = "use std.console (console, print)\n\nfn unused() -> str { \"never called\" }
+const TWO_WARNINGS: &str = "use std.console (Console, print)\n\nfn unused() -> str { \"never called\" }
 
-fn main() <console> {
+fn main() <Console> {
   word = \"never read\"
   print(\"hello\")
 }
@@ -158,7 +158,7 @@ fn a_discarded_value_is_never_reported_as_a_name_that_is_not_read() {
         ),
         (
             "a loop",
-            "fn main() <diverge> {\n  loop {\n    _ = s()\n  }\n}\n",
+            "fn main() <Diverge> {\n  loop {\n    _ = s()\n  }\n}\n",
         ),
     ];
     for (place, body) in places {
@@ -378,14 +378,14 @@ fn linted(g: &mut Gen) -> Linted {
         main.insert(at, format!("spare = {}", literal(g)));
         at
     });
-    items.push(function("fn main() <console>".to_string(), &main, unread));
+    items.push(function("fn main() <Console>".to_string(), &main, unread));
     let dead = match place {
         Place::Nothing | Place::UnreadBinding => None,
         Place::DeadFunction => Some(Item {
             text: g
                 .pick(&[
                     "fn spare() -> str { \"a\" }",
-                    "fn spare(p1: str) <console> { print(p1) }",
+                    "fn spare(p1: str) <Console> { print(p1) }",
                 ])
                 .to_string(),
             marks: vec![(3, "dead code")],
@@ -419,7 +419,7 @@ fn linted(g: &mut Gen) -> Linted {
         order.push(items.remove(g.below(items.len())));
     }
     // Every program prints, and writes `console` and `print` for it.
-    let mut source = String::from("use std.console (console, print)\n\n");
+    let mut source = String::from("use std.console (Console, print)\n\n");
     let mut warnings = Vec::new();
     for (at, item) in order.into_iter().enumerate() {
         if at > 0 {

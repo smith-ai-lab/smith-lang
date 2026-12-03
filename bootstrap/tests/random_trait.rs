@@ -45,7 +45,7 @@ fn printed(source: &str) -> String {
     String::from_utf8(scalar::run(&program).stdout).unwrap()
 }
 
-const HEAD: &str = "use std.console (console, print)\nuse std.random (Key, Random, bits, random, seeded, split)\n\n";
+const HEAD: &str = "use std.console (Console, print)\nuse std.random (Key, Random, bits, random, seeded, split)\n\n";
 
 /// A type that has `Random`, as it is written, with the least and the
 /// greatest value a whole number of it may be.
@@ -105,7 +105,7 @@ fn drawing(kind: &Kind, seed: u64, count: usize) -> String {
         _ => "{v}",
     };
     format!(
-        "{HEAD}fn draw(seed: u64) <console, alloc> {{\n  mut k = seeded(seed)\n  loop i in 0..{count} {{\n    (now, later) = split(take k)\n    v: {ty} = random(take now)\n    print(\"{show}\")\n    k = later\n  }}\n}}\n\nfn main() <console, alloc> {{\n  draw({seed})\n  draw({seed})\n}}\n"
+        "{HEAD}fn draw(seed: u64) <Console, Alloc> {{\n  mut k = seeded(seed)\n  loop i in 0..{count} {{\n    (now, later) = split(take k)\n    v: {ty} = random(take now)\n    print(\"{show}\")\n    k = later\n  }}\n}}\n\nfn main() <Console, Alloc> {{\n  draw({seed})\n  draw({seed})\n}}\n"
     )
 }
 
@@ -228,12 +228,12 @@ fn a_struct_a_tuple_and_an_enum_are_drawn_from_their_parts_each_from_its_own_key
         for (i, seed) in seeds.iter().enumerate() {
             body.push_str(&format!("  case_{i}()\n"));
             items.push_str(&format!(
-                "fn case_{i}() <console, alloc> {{\n  p: Point = random(seeded({seed}))\n  (px, py) = split(seeded({seed}))\n  x: i32 = random(take px)\n  y: u8 = random(take py)\n  print(\"{{p}} {{Point(x: x, y: y)}}\")\n\
+                "fn case_{i}() <Console, Alloc> {{\n  p: Point = random(seeded({seed}))\n  (px, py) = split(seeded({seed}))\n  x: i32 = random(take px)\n  y: u8 = random(take py)\n  print(\"{{p}} {{Point(x: x, y: y)}}\")\n\
                  \x20 t: (i32, bool, str) = random(seeded({seed}))\n  (ta, tr) = split(seeded({seed}))\n  (tb, tc) = split(take tr)\n  a: i32 = random(take ta)\n  b: bool = random(take tb)\n  c: str = random(take tc)\n  print(\"{{t}} {{(a, b, c)}}\")\n\
                  \x20 s: Shape = random(seeded({seed}))\n  (kc, kp) = split(seeded({seed}))\n  case = bits(take kc) % 3\n  made: Shape = if case == 0 {{ .dot }} else if case == 1 {{ .circle(random(take kp)) }} else {{ .rect(random(take kp)) }}\n  print(\"{{s}} {{made}}\")\n}}\n\n"
             ));
         }
-        let source = format!("{HEAD}{PARTS}{items}fn main() <console, alloc> {{\n{body}}}\n");
+        let source = format!("{HEAD}{PARTS}{items}fn main() <Console, Alloc> {{\n{body}}}\n");
         let said = printed(&source);
         let lines: Vec<&str> = said.lines().collect();
         assert_eq!(lines.len(), 3 * seeds.len(), "{said}");
@@ -251,7 +251,7 @@ fn a_struct_a_tuple_and_an_enum_are_drawn_from_their_parts_each_from_its_own_key
 /// whose own `impl` gives two equal fields is drawn with them, for every seed.
 fn without_random_is_refused_where_a_value_is_drawn_and_an_own_impl_replaces_the_given_one() {
     let taken = format!(
-        "{HEAD}struct Point {{\n  x: i32\n}}\n\nwithout Random for Point\n\nfn main() <console, alloc> {{\n  p: Point = random(seeded(1))\n  print(\"{{p}}\")\n}}\n"
+        "{HEAD}struct Point {{\n  x: i32\n}}\n\nwithout Random for Point\n\nfn main() <Console, Alloc> {{\n  p: Point = random(seeded(1))\n  print(\"{{p}}\")\n}}\n"
     );
     let Err(errors) = check(taken.as_bytes()) else {
         panic!("a value of a type without `Random` was drawn");
@@ -267,11 +267,11 @@ fn without_random_is_refused_where_a_value_is_drawn_and_an_own_impl_replaces_the
         for (i, seed) in seeds.iter().enumerate() {
             body.push_str(&format!("  case_{i}()\n"));
             items.push_str(&format!(
-                "fn case_{i}() <console, alloc> {{\n  p: Pair = random(seeded({seed}))\n  n: i32 = random(seeded({seed}))\n  print(\"{{p.a}} {{p.b}} {{n}}\")\n}}\n\n"
+                "fn case_{i}() <Console, Alloc> {{\n  p: Pair = random(seeded({seed}))\n  n: i32 = random(seeded({seed}))\n  print(\"{{p.a}} {{p.b}} {{n}}\")\n}}\n\n"
             ));
         }
         let source = format!(
-            "{HEAD}struct Pair {{\n  a: i32\n  b: i32\n}}\n\nimpl Random[Pair] {{\n  fn random(key: take Key) -> Pair <alloc> {{\n    n: i32 = random(take key)\n    Pair(a: n, b: n)\n  }}\n}}\n\n{items}fn main() <console, alloc> {{\n{body}}}\n"
+            "{HEAD}struct Pair {{\n  a: i32\n  b: i32\n}}\n\nimpl Random[Pair] {{\n  fn random(key: take Key) -> Pair <Alloc> {{\n    n: i32 = random(take key)\n    Pair(a: n, b: n)\n  }}\n}}\n\n{items}fn main() <Console, Alloc> {{\n{body}}}\n"
         );
         for line in printed(&source).lines() {
             let parts: Vec<&str> = line.split(' ').collect();
@@ -287,7 +287,7 @@ fn a_type_that_holds_itself_is_drawn_to_a_bounded_depth() {
     let seed = |g: &mut Gen| g.below(1 << 30) as u64;
     generate::check(13345, 2, seed, |seed| {
         let source = format!(
-            "{HEAD}use std.int (wrapping_add)\n\nenum Tree {{\n  node: (Tree, Tree)\n  leaf\n}}\n\nfn depth(t: Tree) -> u64 <alloc> {{\n  match t {{\n    .leaf {{ 1 }}\n    .node((l, r)) {{\n      a = depth(l)\n      b = depth(r)\n      wrapping_add(if a > b {{ a }} else {{ b }}, 1)\n    }}\n  }}\n}}\n\nfn main() <console, alloc> {{\n  mut k = seeded({seed})\n  loop i in 0..40 {{\n    (now, later) = split(take k)\n    t: Tree = random(take now)\n    print(\"{{depth(t)}}\")\n    k = later\n  }}\n}}\n"
+            "{HEAD}use std.int (wrapping_add)\n\nenum Tree {{\n  node: (Tree, Tree)\n  leaf\n}}\n\nfn depth(t: Tree) -> u64 <Alloc> {{\n  match t {{\n    .leaf {{ 1 }}\n    .node((l, r)) {{\n      a = depth(l)\n      b = depth(r)\n      wrapping_add(if a > b {{ a }} else {{ b }}, 1)\n    }}\n  }}\n}}\n\nfn main() <Console, Alloc> {{\n  mut k = seeded({seed})\n  loop i in 0..40 {{\n    (now, later) = split(take k)\n    t: Tree = random(take now)\n    print(\"{{depth(t)}}\")\n    k = later\n  }}\n}}\n"
         );
         let said = printed(&source);
         let depths: Vec<u64> = said.lines().map(|l| l.parse().unwrap()).collect();
@@ -309,7 +309,7 @@ fn project(label: &str, text: &str) -> PathBuf {
 /// of an enum, and 0.0, in a struct and a tuple of them.
 fn choices_of_zero_give_the_simplest_value_of_every_type() {
     let text = format!(
-        "use std.console (console, print)\nuse std.random (Key, random)\nuse std.test (Failed, expect)\n\n{PARTS}fn never() -> bool {{ false }}\n\nfn test_simplest(key: take Key) -> Result[(), Failed] <console, alloc> {{\n  v: (i32, u8, str, bool, f64, f32, Point, Shape, 3..9, -9..-3) = random(take key)\n  print(\"drawn {{v}}\")\n  expect {{ never() }}\n}}\n"
+        "use std.console (Console, print)\nuse std.random (Key, random)\nuse std.test (Failed, expect)\n\n{PARTS}fn never() -> bool {{ false }}\n\nfn test_simplest(key: take Key) -> Result[(), Failed] <Console, Alloc> {{\n  v: (i32, u8, str, bool, f64, f32, Point, Shape, 3..9, -9..-3) = random(take key)\n  print(\"drawn {{v}}\")\n  expect {{ never() }}\n}}\n"
     );
     let dir = project("simplest", &text);
     let ran = smith(&dir, &["test", "--seed", "7"]);

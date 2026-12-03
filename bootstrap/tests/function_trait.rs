@@ -112,15 +112,15 @@ fn named(g: &mut Gen) -> Vec<Named> {
 
 /// The program that tells the name and the comment of each function.
 fn names_source(fs: &[Named]) -> String {
-    let mut source = String::from("use std.console (console, print)\n\n");
+    let mut source = String::from("use std.console (Console, print)\n\n");
     for (k, f) in fs.iter().enumerate() {
         for line in &f.comment {
             source += &format!("// {line}\n");
         }
         source += &format!("fn f{k}(x: i32) -> i32 {{ x }}\n\n");
     }
-    source += "fn told[F: Function](f: F) -> str <alloc> {\n  \"{Function.name(f)}|{Function.about(f)}\"\n}\n\n";
-    source += "fn main() <console, alloc> {\n";
+    source += "fn told[F: Function](f: F) -> str <Alloc> {\n  \"{Function.name(f)}|{Function.about(f)}\"\n}\n\n";
+    source += "fn main() <Console, Alloc> {\n";
     for k in 0..fs.len() {
         source += &format!("  print(told(f{k}))\n");
     }
@@ -189,15 +189,15 @@ impl Callee {
             format!("\\{{{}\\}}", fields.join(", "))
         };
         format!(
-            "use std.console (console, print)\n\
+            "use std.console (Console, print)\n\
              use std.deserialize (ReadError)\nuse std.json (FromJson, from_json)\n\n\
              fn pick({}) -> i32 {{ a{} }}\n\n\
-             fn run[F, A, R](f: F, text: str) -> Option[R] <alloc>\n  \
+             fn run[F, A, R](f: F, text: str) -> Option[R] <Alloc>\n  \
              requires Function[F, A, R]\n  requires FromJson[A]\n  requires Discard[A]\n{{\n  \
              r: Result[A, ReadError] = from_json(text)\n  match r {{\n    \
              .ok(args) {{ Option.some(Function.call(f, take args)) }}\n    .err(e) {{ Option.none }}\n  }}\n}}\n\n\
-             fn show(o: Option[i32]) -> str <alloc> {{\n  match o {{\n    .some(v) {{ \"{{v}}\" }}\n    .none {{ \"none\" }}\n  }}\n}}\n\n\
-             fn main() <console, alloc> {{\n  text = \"{text}\"\n  print(show(run(pick, text)))\n}}\n",
+             fn show(o: Option[i32]) -> str <Alloc> {{\n  match o {{\n    .some(v) {{ \"{{v}}\" }}\n    .none {{ \"none\" }}\n  }}\n}}\n\n\
+             fn main() <Console, Alloc> {{\n  text = \"{text}\"\n  print(show(run(pick, text)))\n}}\n",
             params.join(", "),
             self.gives
         )
@@ -230,12 +230,12 @@ fn a_lambda_a_generic_function_and_one_that_takes_a_function_have_no_function_an
  {
     let program = |arg: &str| {
         format!(
-            "use std.console (console, print)\n\n\
+            "use std.console (Console, print)\n\n\
              fn first[T](xs: List[T]) -> i32 {{ 1 }}\n\
              fn keep(f: fn(i32) -> i32) -> i32 {{ f(1) }}\n\
              fn plain(x: i32) -> i32 {{ x }}\n\n\
              fn told[F: Function](f: F) -> str {{ Function.name(f) }}\n\n\
-             fn main() <console> {{\n  print(told({arg}))\n}}\n"
+             fn main() <Console> {{\n  print(told({arg}))\n}}\n"
         )
     };
     assert!(errors(&program("plain")).is_empty());
@@ -262,12 +262,12 @@ fn a_lambda_a_generic_function_and_one_that_takes_a_function_have_no_function_an
 /// The struct of the arguments is made only for a program that writes
 /// `Function`, so one that does not has the structs and functions it had.
 fn a_program_that_does_not_write_function_builds_no_struct_of_arguments() {
-    let plain = "use std.console (console, print)\n\n\
+    let plain = "use std.console (Console, print)\n\n\
         fn pick(x: i32, y: i32) -> i32 { y }\n\n\
-        fn main() <console, alloc> {\n  print(\"{pick(1, 2)}\")\n}\n";
+        fn main() <Console, Alloc> {\n  print(\"{pick(1, 2)}\")\n}\n";
     let asking = format!(
         "{plain}\nfn told[F: Function](f: F) -> str {{ Function.name(f) }}\n\
-         fn also() <console> {{\n  print(told(pick))\n}}\n"
+         fn also() <Console> {{\n  print(told(pick))\n}}\n"
     );
     let count = |source: &str| lower(source.as_bytes()).expect("a program").functions.len();
     // The program that asks is the one that grows, by the functions it asks for.

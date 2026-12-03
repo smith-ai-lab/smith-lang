@@ -70,7 +70,7 @@ struct Cursor[size: Nat] {
 `without Eq for Key` takes away the `Eq` that `Key` was given. Then `Key` cannot be compared, and neither can a type that has a `Key`.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Key {
   secret: str
@@ -82,7 +82,7 @@ struct Door {
   key: Key
 }
 
-fn main() <console> {
+fn main() <Console> {
   a = Door(key: Key(secret: "a"))
   if a == a { print("same") }
 }

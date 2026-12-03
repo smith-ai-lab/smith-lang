@@ -92,7 +92,7 @@ fn case(g: &mut Gen) -> Case {
 impl Case {
     /// The program, with each type written as an alias, or out.
     fn source(&self, aliased: bool) -> String {
-        let mut text = String::from("use std.console (console, print)\n\n");
+        let mut text = String::from("use std.console (Console, print)\n\n");
         if aliased {
             for (i, &t) in self.names.iter().enumerate() {
                 text += &format!("type A{i} = {}\n", TARGETS[t].0);
@@ -112,7 +112,7 @@ impl Case {
         }
         let pair = if aliased { "Pair[Int]" } else { "(Int, Int)" };
         text += &format!("fn twice(p: {pair}) -> {pair} {{ p }}\n\n");
-        text += "fn main() <console, alloc> {\n";
+        text += "fn main() <Console, Alloc> {\n";
         for (i, &t) in self.names.iter().enumerate() {
             // A value of the alias is taken where the type is, and back.
             let other = if aliased { TARGETS[t].0.to_string() } else { ty(i) };
@@ -142,7 +142,7 @@ fn messages(source: &str) -> Vec<String> {
 
 fn an_alias_that_names_itself_is_refused_at_its_declaration_with_the_chain() {
     generate::check(92, 6, |g| (1 + g.below(3), g.below(2) == 0), |&(length, listed)| {
-        let mut text = String::from("use std.console (console, print)\n\n");
+        let mut text = String::from("use std.console (Console, print)\n\n");
         for i in 0..length {
             let next = format!("A{}", (i + 1) % length);
             // A `List` of it does not make it a type that is held out of line.
@@ -152,7 +152,7 @@ fn an_alias_that_names_itself_is_refused_at_its_declaration_with_the_chain() {
                 format!("type A{i} = ({next}, Int)\n")
             };
         }
-        text += "\nfn f(a: A0) {}\n\nfn main() <console> {\n  print(\"x\")\n}\n";
+        text += "\nfn f(a: A0) {}\n\nfn main() <Console> {\n  print(\"x\")\n}\n";
         let found = messages(&text);
         let chain: Vec<String> = (0..=length).map(|i| format!("A{}", i % length)).collect();
         assert!(
@@ -170,7 +170,7 @@ fn a_use_with_the_wrong_number_of_type_arguments_is_refused_with_the_count() {
         let use_ = if given == 0 { "Many".to_string() } else { format!("Many[{}]", args.join(", ")) };
         let value = vec!["1"; takes + 1].join(", ");
         let text = format!(
-            "use std.console (console, print)\n\ntype Many[{}] = ({}, Int)\n\nfn f(x: {use_}) {{}}\n\nfn main() <console> {{\n  f(({value}))\n  print(\"x\")\n}}\n",
+            "use std.console (Console, print)\n\ntype Many[{}] = ({}, Int)\n\nfn f(x: {use_}) {{}}\n\nfn main() <Console> {{\n  f(({value}))\n  print(\"x\")\n}}\n",
             params.join(", "),
             held.join(", "),
         );
@@ -185,8 +185,8 @@ fn an_alias_a_module_makes_pub_is_imported_and_stands_as_what_it_names() {
     let module = "pub type Port = 0..65536\npub type Pair[T] = (T, T)\n";
     let files = |name: &str| (name == "m").then(|| module.to_string());
     let project = Project { files: &files, entry: None };
-    let with = "use std.console (console, print)\nuse m (Pair, Port as P)\n\nfn show(p: P, q: Pair[Int]) -> (P, Pair[Int]) { (p, q) }\n\nfn main() <console, alloc> {\n  (a, (b, c)) = show(80, (1, 2))\n  print(\"{a} {b} {c}\")\n}\n";
-    let out = "use std.console (console, print)\n\nfn show(p: 0..65536, q: (Int, Int)) -> (0..65536, (Int, Int)) { (p, q) }\n\nfn main() <console, alloc> {\n  (a, (b, c)) = show(80, (1, 2))\n  print(\"{a} {b} {c}\")\n}\n";
+    let with = "use std.console (Console, print)\nuse m (Pair, Port as P)\n\nfn show(p: P, q: Pair[Int]) -> (P, Pair[Int]) { (p, q) }\n\nfn main() <Console, Alloc> {\n  (a, (b, c)) = show(80, (1, 2))\n  print(\"{a} {b} {c}\")\n}\n";
+    let out = "use std.console (Console, print)\n\nfn show(p: 0..65536, q: (Int, Int)) -> (0..65536, (Int, Int)) { (p, q) }\n\nfn main() <Console, Alloc> {\n  (a, (b, c)) = show(80, (1, 2))\n  print(\"{a} {b} {c}\")\n}\n";
     let built = compile_project_timed(
         with.as_bytes(),
         &project,
@@ -200,7 +200,7 @@ fn an_alias_a_module_makes_pub_is_imported_and_stands_as_what_it_names() {
     let private = |name: &str| (name == "m").then(|| "type Port = 0..65536\n".to_string());
     let project = Project { files: &private, entry: None };
     let refused = compile_project_timed(
-        "use std.console (console, print)\nuse m (Port)\n\nfn main() <console> {\n  print(\"x\")\n}\n".as_bytes(),
+        "use std.console (Console, print)\nuse m (Port)\n\nfn main() <Console> {\n  print(\"x\")\n}\n".as_bytes(),
         &project,
         any(),
         &mut smith::timings::Timings::new(),
@@ -211,12 +211,12 @@ fn an_alias_a_module_makes_pub_is_imported_and_stands_as_what_it_names() {
 fn an_alias_has_no_impl_of_its_own_and_an_error_names_the_alias() {
     // An `impl` for the alias is an `impl` for what it names, which has one.
     let twice = messages(
-        "use std.console (console, print)\n\nstruct Dog { n: Int }\ntype Pet = Dog\n\nimpl Fmt[Dog] {\n  fn fmt(value: Dog) -> str <alloc> { \"dog\" }\n}\nimpl Fmt[Pet] {\n  fn fmt(value: Pet) -> str <alloc> { \"pet\" }\n}\n\nfn main() <console, alloc> {\n  p: Pet = Dog(n: 1)\n  print(\"{p}\")\n}\n",
+        "use std.console (Console, print)\n\nstruct Dog { n: Int }\ntype Pet = Dog\n\nimpl Fmt[Dog] {\n  fn fmt(value: Dog) -> str <Alloc> { \"dog\" }\n}\nimpl Fmt[Pet] {\n  fn fmt(value: Pet) -> str <Alloc> { \"pet\" }\n}\n\nfn main() <Console, Alloc> {\n  p: Pet = Dog(n: 1)\n  print(\"{p}\")\n}\n",
     );
     assert!(twice.iter().any(|m| m.contains("`Fmt` is already implemented for")), "{twice:?}");
     // The alias is named where the program wrote it.
     let named = messages(
-        "use std.console (console, print)\n\ntype Port = 0..65536\n\nfn main() <console> {\n  a: Port = 70000\n  print(\"x\")\n}\n",
+        "use std.console (Console, print)\n\ntype Port = 0..65536\n\nfn main() <Console> {\n  a: Port = 70000\n  print(\"x\")\n}\n",
     );
     assert!(named.iter().any(|m| m.contains("`Port`")), "{named:?}");
     assert!(named.iter().all(|m| !m.contains("u16")), "{named:?}");
@@ -234,7 +234,7 @@ fn an_error_names_a_type_as_the_place_that_needs_it_writes_it() {
         };
         let note = if annotation { "  n: Port = \"x\"\n" } else { "" };
         let text = format!(
-            "use std.console (console, print)\n\ntype Port = 0..65536\n\n{}{}\nfn main() <console> {{\n  open(\"a\")\n  width(\"b\")\n{note}  print(\"x\")\n}}\n",
+            "use std.console (Console, print)\n\ntype Port = 0..65536\n\n{}{}\nfn main() <Console> {{\n  open(\"a\")\n  width(\"b\")\n{note}  print(\"x\")\n}}\n",
             place(a),
             place(b),
         );
@@ -255,7 +255,7 @@ fn an_error_names_a_field_as_the_struct_writes_it() {
             "  width: 0..65536\n  port: Port\n"
         };
         let text = format!(
-            "use std.console (console, print)\n\ntype Port = 0..65536\n\nstruct Socket {{\n{fields}}}\n\nfn main() <console> {{\n  s = Socket(port: \"a\", width: \"b\")\n  print(\"x\")\n}}\n"
+            "use std.console (Console, print)\n\ntype Port = 0..65536\n\nstruct Socket {{\n{fields}}}\n\nfn main() <Console> {{\n  s = Socket(port: \"a\", width: \"b\")\n  print(\"x\")\n}}\n"
         );
         let found = messages(&text);
         let needed = |m: &String, ty: &str| m.contains(&format!("where a `{ty}` is needed"));
@@ -266,7 +266,7 @@ fn an_error_names_a_field_as_the_struct_writes_it() {
 
 fn without_for_an_alias_is_refused_and_the_dead_code_warning_calls_it_an_alias() {
     let source = with_imports(
-        "use std.console (console, print)\n\ntype Bytes = List[Byte]\nwithout Copy for Bytes\n\nfn main() <console> {\n  print(\"x\")\n}\n",
+        "use std.console (Console, print)\n\ntype Bytes = List[Byte]\nwithout Copy for Bytes\n\nfn main() <Console> {\n  print(\"x\")\n}\n",
     );
     let errors = smith::check(source.as_bytes()).expect_err("an alias has no `without`");
     assert!(
@@ -275,7 +275,7 @@ fn without_for_an_alias_is_refused_and_the_dead_code_warning_calls_it_an_alias()
         "{errors:?}"
     );
     let dead = messages(
-        "use std.console (console, print)\n\ntype Bytes = List[Byte]\n\nfn main() <console> {\n  print(\"x\")\n}\n",
+        "use std.console (Console, print)\n\ntype Bytes = List[Byte]\n\nfn main() <Console> {\n  print(\"x\")\n}\n",
     );
     assert!(dead.iter().any(|m| m.contains("the alias `Bytes` is dead code")), "{dead:?}");
 }
@@ -345,11 +345,11 @@ fn a_pub_alias_imported_or_qualified_matches_its_underlying_type() {
                 ),
             };
             let with = format!(
-                "use std.console (console, print)\n{use_line}\n\n\
+                "use std.console (Console, print)\n{use_line}\n\n\
                  fn pass(x: {alias_ty}) -> {alias_ty} {{ x }}\n\
                  fn twice(p: {pair_ty}) -> ({ty}, {ty}) {{ p }}\n\
                  fn hold(xs: {wrap_ty}) -> Int {{ xs.size }}\n\n\
-                 fn main() <console, alloc> {{\n  \
+                 fn main() <Console, Alloc> {{\n  \
                    v: {ty} = {val}\n  \
                    w: {alias_ty} = pass(v)\n  \
                    (x, y) = twice((w, v))\n  \
@@ -358,11 +358,11 @@ fn a_pub_alias_imported_or_qualified_matches_its_underlying_type() {
                  }}\n"
             );
             let plain = format!(
-                "use std.console (console, print)\n\n\
+                "use std.console (Console, print)\n\n\
                  fn pass(x: {ty}) -> {ty} {{ x }}\n\
                  fn twice(p: ({ty}, {ty})) -> ({ty}, {ty}) {{ p }}\n\
                  fn hold(xs: List[{ty}]) -> Int {{ xs.size }}\n\n\
-                 fn main() <console, alloc> {{\n  \
+                 fn main() <Console, Alloc> {{\n  \
                    v: {ty} = {val}\n  \
                    w: {ty} = pass(v)\n  \
                    (x, y) = twice((w, v))\n  \
@@ -389,9 +389,9 @@ fn a_pub_alias_imported_or_qualified_matches_its_underlying_type() {
                 ImportStyle::ModuleAliased => "net.Pair[Int, Int]",
             };
             let bad_arity = format!(
-                "use std.console (console, print)\n{use_line}\n\n\
+                "use std.console (Console, print)\n{use_line}\n\n\
                  fn f(p: {wrong_arity_ty}) {{}}\n\n\
-                 fn main() <console> {{\n  f((1, 2))\n  print(\"x\")\n}}\n"
+                 fn main() <Console> {{\n  f((1, 2))\n  print(\"x\")\n}}\n"
             );
             let err = compile_project_timed(
                 bad_arity.as_bytes(),
@@ -416,9 +416,9 @@ fn a_private_alias_is_refused_whether_imported_or_qualified() {
     let files = |name: &str| (name == "a").then(|| module.to_string());
     let project = Project { files: &files, entry: None };
     let cases = [
-        "use std.console (console, print)\nuse a (Secret)\n\nfn f(x: Secret) {}\n\nfn main() <console> {\n  print(\"x\")\n}\n",
-        "use std.console (console, print)\nuse a\n\nfn f(x: a.Secret) {}\n\nfn main() <console> {\n  print(\"x\")\n}\n",
-        "use std.console (console, print)\nuse a as m\n\nfn f(x: m.Secret) {}\n\nfn main() <console> {\n  print(\"x\")\n}\n",
+        "use std.console (Console, print)\nuse a (Secret)\n\nfn f(x: Secret) {}\n\nfn main() <Console> {\n  print(\"x\")\n}\n",
+        "use std.console (Console, print)\nuse a\n\nfn f(x: a.Secret) {}\n\nfn main() <Console> {\n  print(\"x\")\n}\n",
+        "use std.console (Console, print)\nuse a as m\n\nfn f(x: m.Secret) {}\n\nfn main() <Console> {\n  print(\"x\")\n}\n",
     ];
     for source in cases {
         let errors = compile_project_timed(
@@ -467,7 +467,7 @@ fn a_pub_alias_can_name_module_types_private_aliases_and_other_modules() {
     let project = Project { files: &files, entry: None };
     let main_src = "\
         use a\n\
-        use std.console (console, print)\n\n\
+        use std.console (Console, print)\n\n\
         fn check_port(p: a.Port, r: a.RawPort, s: a.Small) -> Int {\n  \
           p + r + s\n\
         }\n\n\
@@ -478,7 +478,7 @@ fn a_pub_alias_can_name_module_types_private_aliases_and_other_modules() {
             a.Hue.blue { 0 }\n  \
           }\n\
         }\n\n\
-        fn main() <console, alloc> {\n  \
+        fn main() <Console, Alloc> {\n  \
           p: 0..65536 = 80\n  \
           r: a.RawPort = p\n  \
           s: a.Small = 10\n  \
@@ -499,8 +499,8 @@ fn a_pub_alias_can_name_module_types_private_aliases_and_other_modules() {
     // Out-of-range value is refused for an imported/qualified `pub type` range alias.
     let overflow = "\
         use a\n\
-        use std.console (console, print)\n\n\
-        fn main() <console> {\n  \
+        use std.console (Console, print)\n\n\
+        fn main() <Console> {\n  \
           p: a.Port = 70000\n  \
           print(\"x\")\n\
         }\n";
@@ -519,8 +519,8 @@ fn a_pub_alias_can_name_module_types_private_aliases_and_other_modules() {
     // Calling a non-struct `pub type` alias as if it were a zero-field struct is refused.
     let bad_call = "\
         use a\n\
-        use std.console (console, print)\n\n\
-        fn main() <console> {\n  \
+        use std.console (Console, print)\n\n\
+        fn main() <Console> {\n  \
           _ = a.Port()\n  \
           print(\"x\")\n\
         }\n";
@@ -541,27 +541,27 @@ fn a_pub_alias_can_name_module_types_private_aliases_and_other_modules() {
 /// `pub type` in an imported module is refused with its cycle chain.
 fn a_pub_alias_in_std_and_cyclic_pub_alias_behave_as_specified() {
     let listed = "\
-        use std.console (console, print)\n\
+        use std.console (Console, print)\n\
         use std.http2 (Stream)\n\n\
         fn pass(s: Stream) -> 1..2147483648 { s }\n\n\
-        fn main() <console, alloc> {\n  \
+        fn main() <Console, Alloc> {\n  \
           s: Stream = 3\n  \
           n = pass(s)\n  \
           print(\"{n}\")\n\
         }\n";
     let qualified = "\
-        use std.console (console, print)\n\
+        use std.console (Console, print)\n\
         use std.http2\n\n\
         fn pass(s: http2.Stream) -> 1..2147483648 { s }\n\n\
-        fn main() <console, alloc> {\n  \
+        fn main() <Console, Alloc> {\n  \
           s: http2.Stream = 3\n  \
           n = pass(s)\n  \
           print(\"{n}\")\n\
         }\n";
     let direct = "\
-        use std.console (console, print)\n\n\
+        use std.console (Console, print)\n\n\
         fn pass(s: 1..2147483648) -> 1..2147483648 { s }\n\n\
-        fn main() <console, alloc> {\n  \
+        fn main() <Console, Alloc> {\n  \
           s: 1..2147483648 = 3\n  \
           n = pass(s)\n  \
           print(\"{n}\")\n\
@@ -578,9 +578,9 @@ fn a_pub_alias_in_std_and_cyclic_pub_alias_behave_as_specified() {
     let project = Project { files: &files, entry: None };
     let use_cyclic = "\
         use a\n\
-        use std.console (console, print)\n\n\
+        use std.console (Console, print)\n\n\
         fn f(x: a.LoopA) {}\n\n\
-        fn main() <console> {\n  \
+        fn main() <Console> {\n  \
           print(\"x\")\n\
         }\n";
     let err = compile_project_timed(
@@ -604,10 +604,10 @@ fn pub_type_in_entry_file_and_alias_constructors_enforce_type_arguments() {
     // 1. Entry file with `pub type`, `pub fn`, and `fn main()` passes both
     // `check` and `compile`, and another file can import its `pub type`.
     let entry = "\
-        use std.console (console, print)\n\n\
+        use std.console (Console, print)\n\n\
         pub type Id = 0..2_000_000\n\n\
         pub fn solve(x: Id) -> Int { x + 1 }\n\n\
-        fn main() <console, alloc> {\n  \
+        fn main() <Console, Alloc> {\n  \
           id: Id = 41\n  \
           n = solve(id)\n  \
           print(\"{n}\")\n\
@@ -622,8 +622,8 @@ fn pub_type_in_entry_file_and_alias_constructors_enforce_type_arguments() {
     let project = Project { files: &files, entry: None };
     let consumer = "\
         use day1 (Id, solve)\n\
-        use std.console (console, print)\n\n\
-        fn main() <console, alloc> {\n  \
+        use std.console (Console, print)\n\n\
+        fn main() <Console, Alloc> {\n  \
           x: Id = 41\n  \
           n = solve(x)\n  \
           print(\"{n}\")\n\
@@ -651,14 +651,14 @@ fn pub_type_in_entry_file_and_alias_constructors_enforce_type_arguments() {
     // Valid: Pos(x: 1, y: 2), IntBox(v: 42), IntOpt.some(42), IntOpt.none without annotations.
     let via_aliases = "\
         use a\n\
-        use std.console (console, print)\n\n\
+        use std.console (Console, print)\n\n\
         fn unwrap_int(o: Option[Int]) -> Int {\n  \
           match o {\n    \
             a.IntOpt.some(n) { n }\n    \
             a.IntOpt.none { 0 }\n  \
           }\n\
         }\n\n\
-        fn main() <console, alloc> {\n  \
+        fn main() <Console, Alloc> {\n  \
           p = a.Pos(x: 1, y: 2)\n  \
           b = a.IntBox(v: 42)\n  \
           o1 = a.IntOpt.some(b.v)\n  \
@@ -668,14 +668,14 @@ fn pub_type_in_entry_file_and_alias_constructors_enforce_type_arguments() {
         }\n";
     let via_direct = "\
         use a\n\
-        use std.console (console, print)\n\n\
+        use std.console (Console, print)\n\n\
         fn unwrap_int(o: Option[Int]) -> Int {\n  \
           match o {\n    \
             Option.some(n) { n }\n    \
             Option.none { 0 }\n  \
           }\n\
         }\n\n\
-        fn main() <console, alloc> {\n  \
+        fn main() <Console, Alloc> {\n  \
           p = a.Point(x: 1, y: 2)\n  \
           b = a.Box(v: 42)\n  \
           o1 = Option.some(b.v)\n  \
@@ -705,8 +705,8 @@ fn pub_type_in_entry_file_and_alias_constructors_enforce_type_arguments() {
     // Invalid: wrong payload type for parameterized enum alias without annotation.
     let bad_enum_ctor = "\
         use a\n\
-        use std.console (console, print)\n\n\
-        fn main() <console> {\n  \
+        use std.console (Console, print)\n\n\
+        fn main() <Console> {\n  \
           _ = a.IntOpt.some(\"oops\")\n  \
           print(\"x\")\n\
         }\n";
@@ -721,8 +721,8 @@ fn pub_type_in_entry_file_and_alias_constructors_enforce_type_arguments() {
     // Invalid: matching Option[str] against a.IntOpt.some.
     let bad_enum_match = "\
         use a\n\
-        use std.console (console, print)\n\n\
-        fn main() <console> {\n  \
+        use std.console (Console, print)\n\n\
+        fn main() <Console> {\n  \
           o: Option[str] = Option.some(\"hi\")\n  \
           _ = match o {\n    \
             a.IntOpt.some(_) { 1 }\n    \
@@ -741,8 +741,8 @@ fn pub_type_in_entry_file_and_alias_constructors_enforce_type_arguments() {
     // Invalid: wrong field type for parameterized struct alias without annotation.
     let bad_struct_ctor = "\
         use a\n\
-        use std.console (console, print)\n\n\
-        fn main() <console> {\n  \
+        use std.console (Console, print)\n\n\
+        fn main() <Console> {\n  \
           _ = a.IntBox(v: \"oops\")\n  \
           print(\"x\")\n\
         }\n";

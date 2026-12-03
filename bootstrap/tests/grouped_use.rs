@@ -49,7 +49,7 @@ fn printed(program: &smith::scalar::Program) -> Vec<u8> {
 /// `as` aliases inside the group.
 fn grouped_std_use_imports_qualifiers_and_matches_separate_lines() {
     let body = "\
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut m: map.Map[str, i32] = []
   map.insert(mut m, \"k\", 42)
   parts = text.split_whitespace(\"a b\")
@@ -59,8 +59,8 @@ fn main() <console, alloc> {
   }
 }
 ";
-    let grouped = format!("use std (console, map, text)\n\n{body}");
-    let separate = format!("use std.console\nuse std.map\nuse std.text\n\n{body}");
+    let grouped = format!("use std (console, map, text)\nuse std.console (Console)\n\n{body}");
+    let separate = format!("use std.console\nuse std.console (Console)\nuse std.map\nuse std.text\n\n{body}");
 
     let prog_grouped = lower(grouped.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{grouped}"));
     let prog_separate = lower(separate.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{separate}"));
@@ -80,9 +80,9 @@ fn main() <console, alloc> {
     // `as` inside a grouped module import works identically to `use std.map as m`.
     let aliased_grouped = "\
 use std (console as con, map as m, text)
-use std.console (console)
+use std.console (Console)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut d: m.Map[str, i32] = []
   m.insert(mut d, \"k\", 7)
   parts = text.split_whitespace(\"x y\")
@@ -96,9 +96,9 @@ fn main() <console, alloc> {
 use std.console as con
 use std.map as m
 use std.text
-use std.console (console)
+use std.console (Console)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut d: m.Map[str, i32] = []
   m.insert(mut d, \"k\", 7)
   parts = text.split_whitespace(\"x y\")
@@ -127,22 +127,22 @@ fn grouped_std_pairs_compile_to_same_bytes_as_separate_lines() {
     const MODS: &[StdMod] = &[
         StdMod {
             name: "console",
-            effect: "console",
+            effect: "Console",
             expr: "console.print(\"ok\")",
         },
         StdMod {
             name: "map",
-            effect: "alloc",
+            effect: "Alloc",
             expr: "mut m: map.Map[str, i32] = []\n  map.insert(mut m, \"k\", 1)",
         },
         StdMod {
             name: "text",
-            effect: "alloc",
+            effect: "Alloc",
             expr: "_ = text.split_whitespace(\"a b\")",
         },
         StdMod {
             name: "base64",
-            effect: "alloc",
+            effect: "Alloc",
             expr: "_ = base64.decode(\"aGk=\")",
         },
     ];
@@ -170,8 +170,13 @@ fn grouped_std_pairs_compile_to_same_bytes_as_separate_lines() {
                 a.expr,
                 b.expr
             );
-            let grouped = format!("use std ({}, {})\n{body}", a.name, b.name);
-            let separate = format!("use std.{}\nuse std.{}\n{body}", a.name, b.name);
+            let console_eff = if effects.contains(&"Console") {
+                "use std.console (Console)\n"
+            } else {
+                ""
+            };
+            let grouped = format!("use std ({}, {})\n{console_eff}{body}", a.name, b.name);
+            let separate = format!("use std.{}\nuse std.{}\n{console_eff}{body}", a.name, b.name);
 
             let bytes_grouped =
                 compile(grouped.as_bytes(), target).unwrap_or_else(|e| panic!("{e:?}\n{grouped}"));
@@ -242,9 +247,9 @@ fn grouped_project_use_compiles_to_same_bytes_as_separate_lines() {
             };
 
             let body = format!(
-                "use std.console (console, print)\n\
+                "use std.console (Console, print)\n\
                  use helper (both)\n\n\
-                 fn main() <console, alloc> {{\n  \
+                 fn main() <Console, Alloc> {{\n  \
                    u: {a}.Item = {a}.make(1)\n  \
                    print(\"{{u.n}}:{{{b}.bump(u.n)}}:{{both(2)}}\")\n\
                  }}\n"
@@ -274,9 +279,9 @@ fn module_qualifier_and_name_list_for_same_module_both_work() {
     // 1. Grouped qualifier + name-list for std.console.
     let grouped_and_list = "\
 use std (console, map)
-use std.console (print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   m: map.Map[str, i32] = []
   console.print(\"a:{m.size}\")
   print(\"b\")
@@ -288,9 +293,9 @@ fn main() <console, alloc> {
     // 2. Single qualifier + name-list for std.console.
     let single_and_list = "\
 use std.console
-use std.console (print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   console.print(\"one\")
   print(\"two\")
 }
@@ -300,10 +305,10 @@ fn main() <console> {
 
     // 3. Reverse order: name-list first, then grouped qualifier.
     let list_then_grouped = "\
-use std.console (print)
+use std.console (Console, print)
 use std (console, map)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   m: map.Map[str, i32] = []
   print(\"first:{m.size}\")
   console.print(\"second\")
@@ -314,11 +319,11 @@ fn main() <console, alloc> {
 
     // 4. Module qualifier + type name from std.map (`Map` + `map.insert`).
     let map_combo = "\
-use std.console (console, print)
+use std.console (Console, print)
 use std.map
 use std.map (Map)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut m: Map[str, i32] = []
   map.insert(mut m, \"x\", 9)
   print(\"{m.size}\")
@@ -330,9 +335,9 @@ fn main() <console, alloc> {
     // 5. Aliased module qualifier + name-list (`use std.console as c` + `use std.console (print)`).
     let aliased_combo = "\
 use std.console as c
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console> {
+fn main() <Console> {
   c.print(\"via-c\")
   print(\"bare\")
 }
@@ -349,11 +354,11 @@ fn main() <console> {
         ("db.orders", "pub fn count() -> i32 { 3 }\n"),
     ];
     let proj_combo = "\
-use std.console (console, print)
+use std.console (Console, print)
 use db (users, orders)
 use db.users (User)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   u: User = users.make(5)
   print(\"{u.id}:{orders.count()}\")
 }
@@ -379,7 +384,7 @@ fn grouped_use_mistakes_are_refused_at_their_place() {
 
     // Duplicate module inside `use std (map, map)`.
     let dup_in_group =
-        "use std (map, map)\n\nfn main() <alloc> {\n  _ = map.Map[str, i32]\n}\n";
+        "use std (map, map)\n\nfn main() <Alloc> {\n  _ = map.Map[str, i32]\n}\n";
     let comma = dup_in_group.find(", map").unwrap() + 2;
     check_refused(dup_in_group, pos_after(&dup_in_group[..comma]), "std.map");
 
@@ -387,7 +392,7 @@ fn grouped_use_mistakes_are_refused_at_their_place() {
     let dup_aliased_group = "\
 use std (map as a, map as b)
 
-fn main() <alloc> {
+fn main() <Alloc> {
   m: a.Map[str, i32] = []
   _ = m.size
 }
@@ -404,7 +409,7 @@ fn main() <alloc> {
 use std.console
 use std (console)
 
-fn main() <console> {
+fn main() <Console> {
   console.print(\"hi\")
 }
 ";
@@ -416,7 +421,7 @@ fn main() <console> {
 use std (console)
 use std.console
 
-fn main() <console> {
+fn main() <Console> {
   console.print(\"hi\")
 }
 ";
@@ -428,7 +433,7 @@ fn main() <console> {
 use std.map
 use std.map as m
 
-fn main() <alloc> {
+fn main() <Alloc> {
   d: map.Map[str, i32] = []
   _ = d.size
 }
@@ -439,9 +444,9 @@ fn main() <alloc> {
     // Two name-list imports of the same module.
     let two_lists = "\
 use std.console (print)
-use std.console (console)
+use std.console (Console)
 
-fn main() <console> {
+fn main() <Console> {
   print(\"hi\")
 }
 ";
@@ -489,8 +494,9 @@ fn main() <console> {
 fn grouped_use_warns_at_unused_module() {
     let source = "\
 use std (console, map)
+use std.console (Console)
 
-fn main() <console> {
+fn main() <Console> {
   console.print(\"hi\")
 }
 ";

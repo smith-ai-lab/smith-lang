@@ -55,9 +55,9 @@ fn make(r: Rect) -> Shape { .rect(r) }
 Where the expected type is not known, the case is written in full, with the name of the enum before the dot. This form is allowed anywhere.
 
 ```
-use std.console (console)
+use std.console (Console)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   s = Shape.rect(Rect(w: 7, h: 1))
   e = Shape.empty
 }
@@ -66,9 +66,9 @@ fn main() <console, alloc> {
 The dot form where the type is not known is refused.
 
 ```
-use std.console (console)
+use std.console (Console)
 
-fn main() <console> {
+fn main() <Console> {
   s = .empty
 }
 ```

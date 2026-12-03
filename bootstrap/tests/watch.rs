@@ -74,20 +74,20 @@ fn runs_here() -> bool {
 
 /// The task that serves the page. It says that it started, so that a test sees
 /// each run begin.
-const SERVE: &str = "use main (main)\nuse std.console (console, print)\nuse std.http (listen)\nuse std.net (net)\nuse std.project (Package)\n\npackage = Package(name: \"site\")\n\npub fn serve(; port: 1..65536 = 8080) <console, net, alloc, diverge> {\n  print(\"started\")\n  with listen(port: port)\n  main()\n}\n";
+const SERVE: &str = "use main (main)\nuse std.console (Console, print)\nuse std.http (listen)\nuse std.net (Net)\nuse std.project (Package)\n\npackage = Package(name: \"site\")\n\npub fn serve(; port: 1..65536 = 8080) <Console, Net, Alloc, Diverge> {\n  print(\"started\")\n  with listen(port: port)\n  main()\n}\n";
 
 /// A `main.smith` whose only route gives the text.
 fn page(text: &str) -> String {
     format!(
-        "use std.http (Text, get, http, routes)\n\nfn index() -> Text {{\n  Text(text: \"{text}\")\n}}\n\npub fn main() <http, alloc> {{\n  with routes()\n  get(\"/\", index)\n}}\n"
+        "use std.http (Http, Text, get, routes)\n\nfn index() -> Text {{\n  Text(text: \"{text}\")\n}}\n\npub fn main() <Http, Alloc> {{\n  with routes()\n  get(\"/\", index)\n}}\n"
     )
 }
 
 /// What a person breaks a page with: each is a file that does not build.
 const BREAKS: [&str; 3] = [
     "fn index( {\n",
-    "pub fn main() <http, alloc> {\n  nowhere()\n}\n",
-    "pub fn main() <http, alloc> {\n  with routes()\n  get(\"/\", index)\n}\n",
+    "pub fn main() <Http, Alloc> {\n  nowhere()\n}\n",
+    "pub fn main() <Http, Alloc> {\n  with routes()\n  get(\"/\", index)\n}\n",
 ];
 
 /// A `smith --watch` that has been started, which is ended when the test ends,
@@ -300,7 +300,7 @@ fn a_kept_connection_is_never_answered_by_the_run_before_a_save_and_that_run_end
 /// closed.
 fn held(gate: u16) -> String {
     format!(
-        "use std.http (Text, http, request, respond, send)\nuse std.net (close, connect_to, net, read)\n\npub fn main() <http, net, alloc> {{\n  if request().path == \"/held\" {{\n    match connect_to(\"127.0.0.1\", {gate}) {{\n      .ok(c) {{\n        _ = read(c, 1)\n        close(take c)\n      }}\n      .err(e) {{}}\n    }}\n    send(respond(Text(text: \"held\")))\n  }} else {{\n    send(respond(Text(text: \"before\")))\n  }}\n}}\n"
+        "use std.http (Http, Text, request, respond, send)\nuse std.net (Net, close, connect_to, read)\n\npub fn main() <Http, Net, Alloc> {{\n  if request().path == \"/held\" {{\n    match connect_to(\"127.0.0.1\", {gate}) {{\n      .ok(c) {{\n        _ = read(c, 1)\n        close(take c)\n      }}\n      .err(e) {{}}\n    }}\n    send(respond(Text(text: \"held\")))\n  }} else {{\n    send(respond(Text(text: \"before\")))\n  }}\n}}\n"
     )
 }
 
@@ -524,7 +524,7 @@ fn requests_sent_across_changes_are_answered_whole_by_the_old_program_or_the_new
 /// A task that writes a line when it starts, reads a line, and writes another.
 fn waiting(text: &str) -> String {
     format!(
-        "use std.console (console, input, print)\n\npub fn main() <console, alloc> {{\n  print(\"begin {text}\")\n  _ = input()\n  print(\"end {text}\")\n}}\n"
+        "use std.console (Console, input, print)\n\npub fn main() <Console, Alloc> {{\n  print(\"begin {text}\")\n  _ = input()\n  print(\"end {text}\")\n}}\n"
     )
 }
 
@@ -533,7 +533,7 @@ fn a_task_without_diverge_is_run_again_and_a_run_still_going_is_let_end() {
         return;
     }
     let dir = folder("watch_task");
-    let project = "use main (main)\nuse std.console (console)\n\npub fn tick() <console, alloc> {\n  main()\n}\n";
+    let project = "use main (main)\nuse std.console (Console)\n\npub fn tick() <Console, Alloc> {\n  main()\n}\n";
     std::fs::write(dir.join("project.smith"), project).unwrap();
     std::fs::write(dir.join("main.smith"), waiting("v1")).unwrap();
     let mut watch = Watch::start(&dir, &["--timings", "--watch", "tick"], true);
@@ -559,7 +559,7 @@ fn check_and_run_do_again_what_they_did_after_each_save() {
         return;
     }
     let dir = folder("watch_commands");
-    let hello = |who: &str| format!("use std.console (console, print)\n\nfn main() <console> {{\n  print(\"hello {who}\")\n}}\n");
+    let hello = |who: &str| format!("use std.console (Console, print)\n\nfn main() <Console> {{\n  print(\"hello {who}\")\n}}\n");
     std::fs::write(dir.join("hello.smith"), hello("one")).unwrap();
     let running = Watch::start(&dir, &["--watch", "run", "hello.smith"], false);
     wait_for("the first run", || running.said() == "hello one\n");
@@ -569,7 +569,7 @@ fn check_and_run_do_again_what_they_did_after_each_save() {
     // The report of `check` is the same each time it is made, and says what is
     // wrong with the file as it is.
     let checked = folder("watch_check");
-    let broken = |name: &str| format!("use std.console (console, print)\n\nfn main() <console> {{\n  {name}()\n}}\n");
+    let broken = |name: &str| format!("use std.console (Console, print)\n\nfn main() <Console> {{\n  {name}()\n}}\n");
     std::fs::write(checked.join("main.smith"), broken("first_nowhere")).unwrap();
     let watch = Watch::start(&checked, &["--watch", "check"], false);
     wait_for("the first report", || watch.errors().contains("first_nowhere"));

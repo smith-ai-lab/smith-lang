@@ -1,12 +1,12 @@
-use std.console (console, print)
+use std.console (Console, print)
 use std.list (push)
 
 effect log {
   fn note(v: u64)
-  fn all() -> List[u64] <alloc>
+  fn all() -> List[u64] <Alloc>
 }
 
-fn recording[T](body: fn() -> T <log>) -> T <alloc> {
+fn recording[T](body: fn() -> T <log>) -> T <Alloc> {
   mut seen: List[u64] = []
   log(
     note: fn(v) {
@@ -19,13 +19,13 @@ fn recording[T](body: fn() -> T <log>) -> T <alloc> {
   )
 }
 
-fn run() -> List[u64] <alloc> {
+fn run() -> List[u64] <Alloc> {
   with recording()
   note(1)
   note(2)
   all()
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{run()}")
 }

@@ -8,24 +8,24 @@ built:
   - "`open` and `create`, written for `with`, which lend the file to the rest of the block and close it afterwards on every path, and `read_all` and `write_all`, written with the operations as the page shows them"
   - "on Linux, on x86-64 and arm64, the system answers every operation with the kernel's own calls: `openat`, `pread64`, `pwrite64`, `lseek`, `fchmod`, and `close`, with `read` and `write` for a file that has no places; a file that is not there is `missing`, one the program may not read or write is `denied`, and any other refusal is `failed` with the call and the system's error number, as `read: error 21` for a directory, each holding the path, and no operation ends the program"
   - "`read` gives the bytes that lie in the range, fewer where the file ends first and none past its end, and reads a range of a file of a million bytes with one call; `write_all` of `mode: .executable` makes a file that the system runs, also one that existed"
-  - "a task in a group that calls `read` or `write` suspends when the file would make it wait, as a pipe does with nothing in it, and the others run meanwhile, as [Files that have no places](#files-that-have-no-places) says; a function that holds a `ReadFile` or a `WriteFile` while it may wait and does not carry `fs` is refused where it is compiled"
-  - "`memory_fs`, a handler of `fs` over files kept in memory, with `file_to_read`, `file_to_write`, `handle`, and `release`, by which a handler that a test writes makes, reads the number of, and ends a `ReadFile` or a `WriteFile`, as [Handlers](#handlers-of-fs) says"
-  - "on macOS, on x86-64 and arm64, the system answers with the wrappers of `libSystem` of the same names, `openat`, `pread`, `pwrite`, `lseek`, `fchmod`, `read`, `write`, and `close`, with the flags and the error numbers of that kernel, and on Windows, on x86-64 and arm64, with `CreateFileW`, which the path is given to in UTF-16, the functions `ReadFile` and `WriteFile` of `KERNEL32.dll`, which a place is given to by an `OVERLAPPED`, `GetFileSizeEx`, and `CloseHandle`, with each refusal read as the same `missing`, `denied`, or `failed` as on Linux; a program that does not carry `fs` imports none of them, and a file written as `mode: .executable` is one that macOS runs, and one that Windows runs by its name, which has no mode"
-  - "a `ReadFile` or a `WriteFile` that a task holds, directly, in a struct, a list, or a lambda that never ran, is closed by the `close_read` or `close_write` of the handler in force, once, when the task is cancelled or fails, as a handle of `net` is"
+  - "a task in a group that calls `read` or `write` suspends when the file would make it wait, as a pipe does with nothing in it, and the others run meanwhile, as [Files that have no places](#files-that-have-no-places) says; a function that holds a `ReadFile` or a `WriteFile` while it may wait and does not carry `Fs` is refused where it is compiled"
+  - "`memory_fs`, a handler of `Fs` over files kept in memory, with `file_to_read`, `file_to_write`, `handle`, and `release`, by which a handler that a test writes makes, reads the number of, and ends a `ReadFile` or a `WriteFile`, as [Handlers](#handlers-of-fs) says"
+  - "on macOS, on x86-64 and arm64, the system answers with the wrappers of `libSystem` of the same names, `openat`, `pread`, `pwrite`, `lseek`, `fchmod`, `read`, `write`, and `close`, with the flags and the error numbers of that kernel, and on Windows, on x86-64 and arm64, with `CreateFileW`, which the path is given to in UTF-16, the functions `ReadFile` and `WriteFile` of `KERNEL32.dll`, which a place is given to by an `OVERLAPPED`, `GetFileSizeEx`, and `CloseHandle`, with each refusal read as the same `missing`, `denied`, or `failed` as on Linux; a program that does not carry `Fs` imports none of them, and a file written as `mode: .executable` is one that macOS runs, and one that Windows runs by its name, which has no mode"
+  - "a `ReadFile` or a `WriteFile` that a task holds, directly, in a struct, a list, or a lambda that never ran, is closed by the `close_read` or `close_write` of the handler in force, once, when the task is cancelled or fails, as a handle of `Net` is"
   - "`FsError` has a `Fmt` that writes the message of [Errors of the library](errors.md), so a `main` that returns a `Result` of it and uses `try` writes `photo.jpg: no such file` to standard error and ends with status 1 on each target `fs` is built for"
-  - "not built: WebAssembly, where a program that carries `fs` is refused naming the target, and the wait of a task for a file that has no places on Windows"
+  - "not built: WebAssembly, where a program that carries `Fs` is refused naming the target, and the wait of a task for a file that has no places on Windows"
 ---
 
 # Files
 
-The module `std.fs` declares the `fs` [effect](../language/effect-declarations.md). A program reads a file by asking for a range of its bytes, which it gets as a value.
+The module `std.fs` declares the `Fs` [effect](../language/effect-declarations.md). A program reads a file by asking for a range of its bytes, which it gets as a value.
 
 Most programs read a whole file, or write one.
 
 ```
-use std.fs (fs, read_all, write_all, FsError)
+use std.fs (Fs, read_all, write_all, FsError)
 
-fn copy(from: str, to: str) -> Result[(), FsError] <fs, alloc> {
+fn copy(from: str, to: str) -> Result[(), FsError] <Fs, Alloc> {
   bytes = try read_all(from)
   write_all(to, bytes)
 }
@@ -39,9 +39,9 @@ fn copy(from: str, to: str) -> Result[(), FsError] <fs, alloc> {
 Both are written in Smith with the operations below, and a program that needs less than a whole file uses those. `open` is written for [`with`](../language/with.md): it lends the file to the rest of the block and closes it afterwards, on every path. `create` is written the same way for a file that is made.
 
 ```
-use std.fs (fs, open, read, size, FsError)
+use std.fs (Fs, open, read, size, FsError)
 
-fn header(path: str) -> Result[List[Byte], FsError] <fs, alloc> {
+fn header(path: str) -> Result[List[Byte], FsError] <Fs, Alloc> {
   with f = open(path)
   read(f, 0..64)
 }
@@ -50,9 +50,9 @@ fn header(path: str) -> Result[List[Byte], FsError] <fs, alloc> {
 A file open to read and a file open to write are two types. `open_file` gives a `ReadFile`, which has `size` and `read`, and `create_file` gives a `WriteFile`, which has `write`. So a write of a file opened to read is refused where it is written.
 
 ```
-use std.fs (fs, open, write, FsError)
+use std.fs (Fs, open, write, FsError)
 
-fn stamp(path: str) -> Result[(), FsError] <fs, alloc> {
+fn stamp(path: str) -> Result[(), FsError] <Fs, Alloc> {
   with f = open(path)
   write(f, 0, [1])
 }
@@ -75,13 +75,13 @@ enum Mode {
   executable
 }
 
-effect fs {
+effect Fs {
   fn open_file(path: str) -> Result[ReadFile, FsError]
   fn create_file(path: str; mode: Mode = .plain) -> Result[WriteFile, FsError]
   fn close_read(f: take ReadFile)
   fn close_write(f: take WriteFile)
   fn size(f: ReadFile) -> Result[Nat, FsError]
-  fn read(f: ReadFile, range: Range) -> Result[List[Byte], FsError] <alloc>
+  fn read(f: ReadFile, range: Range) -> Result[List[Byte], FsError] <Alloc>
   fn write(f: WriteFile, at: Nat, bytes: List[Byte]) -> Result[(), FsError]
 }
 ```
@@ -110,14 +110,14 @@ Each case of `FsError` holds the path, and `failed` holds what the system said b
 
 A file that has no places, as a pipe has none, cannot be read from a place, so `read` gives what it has at the time, at most as many bytes as the range is long, and the range's start says nothing. `size` of it is refused with `failed`. A task in a [group](../language/tasks.md) opens each file so that a call that would wait gives the task back, and the system's scheduler waits for the file with the other tasks' waits, so a read of a pipe that nothing has written to yet holds up no other task. A regular file never makes a task wait.
 
-## Handlers of `fs`
+## Handlers of `Fs`
 
 A handler supplies the seven operations, so a test runs code that reads and writes files over files kept in memory, as `memory_fs` does under [Handlers](../language/handlers.md).
 
 ```
 use std.fs (FsError, MemoryFile, memory_fs, read_all)
 
-fn fixture() -> Result[List[Byte], FsError] <alloc> {
+fn fixture() -> Result[List[Byte], FsError] <Alloc> {
   with memory_fs([MemoryFile(path: "model.toml", bytes: [1, 2, 3])])
   read_all("model.toml")
 }
@@ -128,10 +128,10 @@ fn fixture() -> Result[List[Byte], FsError] <alloc> {
 A handler that refuses builds the case with what it was given: the path for `open_file` and `create_file`, and the path of the file it is lent, `f.path`, for the others.
 
 ```
-use std.fs (fs, release)
+use std.fs (Fs, release)
 
-fn refusing[T](body: fn() -> T <fs>) -> T {
-  fs(
+fn refusing[T](body: fn() -> T <Fs>) -> T {
+  Fs(
     open_file: fn(path) { .err(.denied(path)) },
     create_file: fn(path, mode) { .err(.failed((path, "disk"))) },
     close_read: fn(f) { n = release(take f) },

@@ -29,7 +29,7 @@ fn index_of[T: Eq](xs: List[T], x: T) -> Option[Nat]
 ```
 use std.list (contains, index_of)
 
-fn demo() -> (bool, Option[Nat], Option[Nat]) <alloc> {
+fn demo() -> (bool, Option[Nat], Option[Nat]) <Alloc> {
   xs: List[Nat] = [3, 5, 8]
   ys: List[Nat] = [3, 5, 8, 5]
   (contains(xs, 5), index_of(ys, 5), index_of("a=b", '='))
@@ -51,7 +51,7 @@ fn ends_with[T: Eq](xs: List[T], suffix: List[T]) -> bool
 ```
 use std.list (ends_with, find, starts_with)
 
-fn demo() -> (Option[Nat], bool, bool) <alloc> {
+fn demo() -> (Option[Nat], bool, bool) <Alloc> {
   xs: List[Nat] = [1, 2, 3]
   (find("let x = 1", "x ="), starts_with(xs, [1, 2]), ends_with("main.smith", ".smith"))
 }
@@ -73,13 +73,13 @@ A part is found where it first begins, so `find("abab", "ab")` is `.some(0)`. A 
 `append` adds the elements of `b` after those of `a`, which it is passed `mut`. It needs no `Eq`, as it compares nothing, and it allocates, as [`push`](list.md) does.
 
 ```
-fn append[T: Copy](a: mut List[T], b: List[T]) <alloc>
+fn append[T: Copy](a: mut List[T], b: List[T]) <Alloc>
 ```
 
 ```
 use std.list (append)
 
-fn demo() -> (List[Nat], List[Nat]) <alloc> {
+fn demo() -> (List[Nat], List[Nat]) <Alloc> {
   mut a: List[Nat] = [1, 2]
   append(mut a, [3])
   mut b: List[Nat] = []
@@ -101,4 +101,4 @@ fn demo() -> (List[Nat], List[Nat]) <alloc> {
 | `find(xs, part)` | `.some` of the place where `part` first begins, or `.none`; an empty `part` is at 0 |
 | `starts_with(xs, prefix)` | `true` when `xs` begins with `prefix`; an empty `prefix` is always one |
 | `ends_with(xs, suffix)` | `true` when `xs` ends with `suffix`; an empty `suffix` is always one |
-| `append(mut a, b)` | `a` with the elements of `b` after its own, with `alloc` |
+| `append(mut a, b)` | `a` with the elements of `b` after its own, with `Alloc` |

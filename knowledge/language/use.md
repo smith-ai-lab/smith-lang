@@ -14,7 +14,7 @@ built:
   - "`use m (a as c)`, which gives the name `a` of the module `m` the name `c` in this file only, so that two modules' `begin` are both used, and a function of a trait or of the library that the compiler builds is not given another name; an error at its place for a `c` that the file defines, that the prelude holds, that another `use` lists, or that is the name of an imported module, and nothing in the executable says `c`"
   - "a function of a trait that two traits the file can name both have, called with no trait written before it, is one error at the call, which says to write `Trait.function`; `Trait.function(x)` is the call of that trait's function, for a trait the file defines or lists"
   - "an `impl` of a trait that a file lists with `use`, whose functions the file does not list: a function written in the `impl` is the function of that trait of the same name, so two traits of two modules that each have `show` are both implemented in one file, and an `impl` that lacks a function of the trait or writes one it does not have is one error at its place that names the function as the module wrote it"
-  - "a name of the standard library outside the prelude that a file uses and neither defines, binds, nor imports is one error at its first use, whose fix says `use std.module (name)`, and an effect that is imported brings its name alone, so `print` is imported as `console` is"
+  - "a name of the standard library outside the prelude that a file uses and neither defines, binds, nor imports is one error at its first use, whose fix says `use std.module (name)`, and an effect that is imported brings its name alone, so `print` is imported as `Console` is"
   - "not `pub` in the file that is built"
   - "a function, struct, enum, trait, or `impl` of a module of the standard library whose source is Smith is compiled when a program reaches it, as one of the program's own file is, so the library can be written in Smith; the library's names that the compiler builds, as [the compiler's design](../compiler.md#bootstrap) says, are still supplied by it"
   - "both a module import (`use a.b` or `use a (b)`) and a name-list `use a.b (name)` for the same module in one file, while two name-list `use` lines for the same module are still refused"
@@ -27,7 +27,7 @@ A module uses another module's names by listing them in a `use`: the module's na
 ```
 use db.transaction (Transaction, begin, commit)
 
-fn transfer(db: Db) -> Result[(), DbError] <net> {
+fn transfer(db: Db) -> Result[(), DbError] <Net> {
   t = begin(db)
   commit(take t)
 }
@@ -79,7 +79,7 @@ fn size(r: Rect) -> i32 {
 An `impl` of a trait needs the trait listed and not its functions. A function written inside `impl Shown[Mine]` is the function `show` of `Shown`, whether or not the file lists `show`. A `use` lists a trait's function only so that a call may be written without the trait before it.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 use ui.animation (Shown)
 
 struct Mine {
@@ -90,7 +90,7 @@ impl Shown[Mine] {
   fn show(x: Mine) -> str { "shown" }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(Shown.show(Mine(n: 1)))
 }
 ```
@@ -116,7 +116,7 @@ This is refused at the second `use`. Modules are not built, so no words are quot
 use db.transaction (begin)
 use ui.animation (begin as start)
 
-fn open(db: Db, view: View) <net, ui> {
+fn open(db: Db, view: View) <Net, Ui> {
   t = begin(db)
   a = start(view)
 }
@@ -135,7 +135,7 @@ The names in a list are written in the order the formatter gives them, which is 
 A name used and not imported is an error, and the error names the module to import it from.
 
 ```
-fn transfer(db: Db) -> Result[(), DbError] <net> {
+fn transfer(db: Db) -> Result[(), DbError] <Net> {
   t = begin(db)
   commit(take t)
 }
@@ -161,7 +161,7 @@ All `use` lines sit at the top of the file. Two names from one module are listed
 use db.transaction (Transaction, begin, commit)
 use model.tokenizer (decode, encode)
 
-fn transfer(db: Db) -> Result[(), DbError] <net> {
+fn transfer(db: Db) -> Result[(), DbError] <Net> {
   t = begin(db)
   commit(take t)
 }

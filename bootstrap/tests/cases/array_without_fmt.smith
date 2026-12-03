@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Key {
   secret: str
@@ -6,7 +6,7 @@ struct Key {
 
 without Fmt for Key
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   keys = [Key(secret: "a"), Key(secret: "b")]
   print("{Repr.repr(keys)}")
   print("{keys}")

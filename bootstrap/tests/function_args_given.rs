@@ -46,13 +46,13 @@ fn outcome(source: &str) -> Outcome {
 
 /// The generic function that reads the arguments of a function from JSON and
 /// says them in each form a struct has, and calls the function with them.
-const RUN: &str = "fn run[F, A, R](f: F, text: str) -> str <alloc>\n  \
+const RUN: &str = "fn run[F, A, R](f: F, text: str) -> str <Alloc>\n  \
     requires Function[F, A, R]\n  requires FromJson[A]\n  requires Serialize[A]\n  \
     requires Eq[A]\n  requires Repr[A]\n  requires Discard[A]\n{\n  \
     r: Result[A, ReadError] = from_json(text)\n  match r {\n    \
     .ok(a) { \"{Repr.repr(a)} {to_json(a)} {Eq.eq(a, a)}\" }\n    .err(e) { \"none\" }\n  }\n}\n\n";
 
-const USES: &str = "use std.console (console, print)\nuse std.deserialize (ReadError)\n\
+const USES: &str = "use std.console (Console, print)\nuse std.deserialize (ReadError)\n\
     use std.json (FromJson, from_json, to_json)\nuse std.serialize (Serialize)\n\n";
 
 /// The parameters of a function, each with its default if it has one and the
@@ -104,7 +104,7 @@ fn the_arguments_of_a_function_are_read_written_compared_and_shown_as_a_struct_i
             said += &format!("pick{n}.Args({}) {{{}}} true\n", shown.join(", "), written.join(","));
         }
         let source = format!(
-            "{USES}{functions}{RUN}fn main() <console, alloc> {{\n{}}}\n",
+            "{USES}{functions}{RUN}fn main() <Console, Alloc> {{\n{}}}\n",
             calls.concat()
         );
         assert_eq!(outcome(&source).stdout, said.into_bytes(), "for\n{source}");
@@ -117,9 +117,9 @@ fn the_arguments_of_a_function_are_read_written_compared_and_shown_as_a_struct_i
 fn a_function_with_a_pattern_for_a_parameter_has_no_function_and_one_with_a_take_parameter_has(part: u64) {
     let program = |name: &str| {
         format!(
-            "{USES}fn pat((a, b): (str, str)) -> str <alloc> {{ \"{{a}}{{b}}\" }}\n\n\
+            "{USES}fn pat((a, b): (str, str)) -> str <Alloc> {{ \"{{a}}{{b}}\" }}\n\n\
              fn spend(x: take str) -> str {{ x }}\n\n{RUN}\
-             fn main() <console, alloc> {{\n  print(run({name}, \"\\{{\\\"x\\\": \\\"v\\\"\\}}\"))\n}}\n"
+             fn main() <Console, Alloc> {{\n  print(run({name}, \"\\{{\\\"x\\\": \\\"v\\\"\\}}\"))\n}}\n"
         )
     };
     // Each of the three is a part, so that no part compiles the same text twice.
@@ -143,7 +143,7 @@ fn call_holds_the_function_once_and_no_copy_of_it() {
     // One level of `call` and three.
     for through in &[1usize, 3] {
         let mut source = format!(
-            "use std.console (console, print)\nuse std.deserialize (ReadError)\nuse std.int (wrapping_mul)\n\
+            "use std.console (Console, print)\nuse std.deserialize (ReadError)\nuse std.int (wrapping_mul)\n\
              use std.json (FromJson, from_json)\n\nfn grow(a: Int) -> Int {{ wrapping_mul(a, {MARK}) }}\n\n\
              fn call0[F, A, R](f: F, a: take A) -> R\n  requires Function[F, A, R]\n{{\n  Function.call(f, take a)\n}}\n\n"
         );
@@ -154,11 +154,11 @@ fn call_holds_the_function_once_and_no_copy_of_it() {
             );
         }
         source += &format!(
-            "fn run[F, A, R](f: F, text: str) -> Option[R] <alloc>\n  requires Function[F, A, R]\n  \
+            "fn run[F, A, R](f: F, text: str) -> Option[R] <Alloc>\n  requires Function[F, A, R]\n  \
              requires FromJson[A]\n  requires Discard[A]\n{{\n  r: Result[A, ReadError] = from_json(text)\n  \
              match r {{\n    .ok(a) {{ Option.some(call{}(f, take a)) }}\n    .err(e) {{ Option.none }}\n  }}\n}}\n\n\
-             fn show(o: Option[Int]) -> str <alloc> {{\n  match o {{\n    .some(v) {{ \"{{v}}\" }}\n    .none {{ \"none\" }}\n  }}\n}}\n\n\
-             fn main() <console, alloc> {{\n  print(show(run(grow, \"\\{{\\\"a\\\": 3\\}}\")))\n}}\n",
+             fn show(o: Option[Int]) -> str <Alloc> {{\n  match o {{\n    .some(v) {{ \"{{v}}\" }}\n    .none {{ \"none\" }}\n  }}\n}}\n\n\
+             fn main() <Console, Alloc> {{\n  print(show(run(grow, \"\\{{\\\"a\\\": 3\\}}\")))\n}}\n",
             through - 1
         );
         let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for\n{source}"));

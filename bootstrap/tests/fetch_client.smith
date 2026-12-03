@@ -1,10 +1,10 @@
-use std.console (console, print)
+use std.console (Console, print)
 use std.deserialize (ReadError)
 use std.fetch (client, delete, get, head, patch, post, put)
 use std.fromtext (from_text)
 use std.list (freeze)
 use std.message (bytes, form, header_name, header_value, json, text)
-use std.net (net)
+use std.net (Net)
 use std.utf8 (utf8)
 
 struct Item {
@@ -12,19 +12,19 @@ struct Item {
   name: str
 }
 
-fn shown(b: take List[Byte]) -> str <alloc> {
+fn shown(b: take List[Byte]) -> str <Alloc> {
   match utf8(freeze(take b)) {
     .ok(t) { t }
     .err(e) { "not text" }
   }
 }
 
-fn address(port: 1..65536, path: str) -> str <alloc> {
+fn address(port: 1..65536, path: str) -> str <Alloc> {
   "http://127.0.0.1:{port}{path}"
 }
 
 // Each kind of request, one connection each, and what each gets.
-fn basic(port: 1..65536, closed: 1..65536) <console, net, alloc> {
+fn basic(port: 1..65536, closed: 1..65536) <Console, Net, Alloc> {
   with client()
   match get[64](address(port, "/a")) {
     .ok(r) { print("get {r.status} {shown(take r.body.bytes)} {r.headers.size}") }
@@ -76,7 +76,7 @@ fn basic(port: 1..65536, closed: 1..65536) <console, net, alloc> {
   }
 }
 
-fn main(args: List[str]) <console, net, alloc> {
+fn main(args: List[str]) <Console, Net, Alloc> {
   if args.size < 3 { return }
   port: Result[1..65536, ReadError] = from_text("port", args[1])
   match port {

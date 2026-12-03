@@ -1,7 +1,7 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 fn same(n: u32) -> u32 { Convert.convert(n) }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{same(7)}")
 }

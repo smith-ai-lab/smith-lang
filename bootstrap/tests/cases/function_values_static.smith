@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 fn half(x: f32) -> f32 { x * 0.5 }
 fn double(x: f32) -> f32 { x * 2.0 }
@@ -63,7 +63,7 @@ fn both() -> (f32, f32) {
   (priced(Pricing(discount: half), 8.0), priced(Pricing(discount: double), 8.0))
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{eight()} {sale_price(8.0)} {chosen_half(8.0)} {chosen_bound(8.0)} {quarter(8.0)}")
   print("{both()} {priced(made(), 8.0)}")
   shop = Shop(name: "a", pricing: Pricing(discount: double))

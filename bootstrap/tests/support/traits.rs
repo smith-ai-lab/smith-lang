@@ -1245,7 +1245,7 @@ impl WrittenOut<'_> {
             text.push_str(&format!(" -> {}", self.type_name(r)));
         }
         if console {
-            text.push_str(" <console>");
+            text.push_str(" <Console>");
         }
         text.push_str(" {\n");
         for stmt in m.body_of(*t) {
@@ -1624,7 +1624,7 @@ fn trait_fn_text(m: &Model, f: &TraitFn, args: &[Ty], names: &[&str]) -> String 
         type_text(m, &f.result.subst(args), names)
     );
     if f.console {
-        text.push_str(" <console>");
+        text.push_str(" <Console>");
     }
     text
 }
@@ -1745,7 +1745,7 @@ fn differing(
     let params: Vec<String> = params.iter().map(|(p, t)| format!("{p}: {t}")).collect();
     let mut text = format!("{}({}) -> {result}", f.name, param_list(&params, 1));
     if console {
-        text.push_str(" <console>");
+        text.push_str(" <Console>");
     }
     (text, renamed)
 }
@@ -1786,7 +1786,7 @@ fn function(b: &mut Builder, m: &Model, f: usize, reached: bool, sites: &Sites) 
         b.push(&format!(" -> {}", type_text(m, r, &names)));
     }
     if def.console {
-        b.push(" <console>");
+        b.push(" <Console>");
     }
     // Nothing is known of a type parameter but what its bounds say, so the
     // body may copy, drop and return its values only when each is `Copy` and `Discard`.
@@ -2072,7 +2072,7 @@ fn call_args(
 pub fn boxes(g: &mut Gen) -> (String, Vec<u8>) {
     let labelled = g.one_in(2);
     let mut source = String::from(
-        "use std.console (console, print)\n\nstruct Box[T] {\n  item: T\n  label: str\n}\n\nstruct Cat {\n  name: str\n}\n\n\
+        "use std.console (Console, print)\n\nstruct Box[T] {\n  item: T\n  label: str\n}\n\nstruct Cat {\n  name: str\n}\n\n\
          trait Named[T] {\n  fn name_of(x: T) -> str\n}\n\n\
          impl Named[Cat] {\n  fn name_of(x: Cat) -> str { x.name }\n}\n\n\
          impl Named[str] {\n  fn name_of(x: str) -> str { x }\n}\n\n",
@@ -2082,7 +2082,7 @@ pub fn boxes(g: &mut Gen) -> (String, Vec<u8>) {
     } else {
         "impl[T: Named] Named[Box[T]] {\n  fn name_of(x: Box[T]) -> str { name_of(x.item) }\n}\n\n"
     });
-    source.push_str("fn main() <console> {\n");
+    source.push_str("fn main() <Console> {\n");
     let mut stdout = Vec::new();
     for _ in 0..1 + g.below(4) {
         let depth = g.below(4);
@@ -2138,7 +2138,7 @@ pub fn requires(g: &mut Gen) -> Requires {
     let through_show = g.one_in(2);
     let shown: Vec<bool> = TYPES.iter().map(|_| g.one_in(2)).collect();
     let mut source = String::from(
-        "use std.console (console, print)\n\nstruct Cat {\n  name: str\n}\n\nfn one() -> Int { 1 }\n\n\
+        "use std.console (Console, print)\n\nstruct Cat {\n  name: str\n}\n\nfn one() -> Int { 1 }\n\n\
          trait Show[T] {\n  fn show(x: T) -> str\n}\n\n\
          trait Pair[A, B] {\n  fn join(a: A, b: B) -> str\n}\n\n",
     );
@@ -2172,7 +2172,7 @@ pub fn requires(g: &mut Gen) -> Requires {
         "fn show_both[A, B](a: A, b: B) -> str\n  requires Pair[A, B]\n{\n  join(a, b)\n}\n\n",
     );
     let (a, b) = (g.below(TYPES.len()), g.below(TYPES.len()));
-    source.push_str("fn main() <console> {\n");
+    source.push_str("fn main() <Console> {\n");
     let line = source.lines().count() + 1;
     source.push_str(&format!(
         "  print(show_both({}, {}))\n}}\n",

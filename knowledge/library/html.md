@@ -4,11 +4,11 @@ title: HTML
 description: std.html, with which a page is written as calls of plain functions, one for each element, that write the page as they run, with every text escaped and every link one that runs no code, and render, which gives the page as an Html.
 status: partial
 built:
-  - "`std.html` declares the effect `markup`, which a page is written through as it runs, with `text`, which writes a text with `<`, `>`, `&`, `\"`, and `'` written as `&lt;`, `&gt;`, `&amp;`, `&quot;`, and `&#39;`, and `insert`, which puts an `Html` inside the page being written"
-  - "`render`, the handler of `markup`, which keeps the page in a `Text` its operations append to, escaping text nodes and attribute values directly into it, and gives it as an `Html`, whose field is private to `std.html`, and which has `Fmt`, so `print(\"{page}\")` writes the page as its text"
-  - "the operations of `markup` are private to `std.html`: a program that imports one, or handles `markup`, is refused, so `render` is the only handler and no function writes a text as HTML"
+  - "`std.html` declares the effect `Markup`, which a page is written through as it runs, with `text`, which writes a text with `<`, `>`, `&`, `\"`, and `'` written as `&lt;`, `&gt;`, `&amp;`, `&quot;`, and `&#39;`, and `insert`, which puts an `Html` inside the page being written"
+  - "`render`, the handler of `Markup`, which keeps the page in a `Text` its operations append to, escaping text nodes and attribute values directly into it, and gives it as an `Html`, whose field is private to `std.html`, and which has `Fmt`, so `print(\"{page}\")` writes the page as its text"
+  - "the operations of `Markup` are private to `std.html`: a program that imports one, or handles `Markup`, is refused, so `render` is the only handler and no function writes a text as HTML"
   - "a tag stays open until something that is not an attribute is written, so an attribute follows the tag it belongs to, and a handler answers `markup` with the operations `start`, `attribute`, `emit`, `include`, `void`, and `end`"
-  - "the elements `html`, `head`, `title`, `body`, `h1`, `h2`, `p`, `b`, `span`, `div`, `ul`, `li`, `article`, and `a`, each one function that takes its attributes by name, after the `;` of its parameters, and a block as its one parameter by position, as `h1 { text(\"Hi\") }`, with text written only by `text`, and `br` and `input`, which hold nothing and take no block, with attributes by name, each written only when it is given and not empty; `text` and every element carry `markup` alone, while `render` carries `alloc`"
+  - "the elements `html`, `head`, `title`, `body`, `h1`, `h2`, `p`, `b`, `span`, `div`, `ul`, `li`, `article`, and `a`, each one function that takes its attributes by name, after the `;` of its parameters, and a block as its one parameter by position, as `h1 { text(\"Hi\") }`, with text written only by `text`, and `br` and `input`, which hold nothing and take no block, with attributes by name, each written only when it is given and not empty; `text` and every element carry `Markup` alone, while `render` carries `Alloc`"
   - "`Link`, which `a` takes as its `href`, made by `link` from a link written out, which is refused where it is written when it holds a space or a control character or has a scheme but `http`, `https`, or `mailto`, and by `check_link` from a text known when the program runs, as a `Result` with a `LinkError`; no element has `src` yet"
   - "not `attr`, whose name is a text written in the source and checked when the program is built, which waits on functions over code"
 ---
@@ -20,7 +20,7 @@ built:
 ```
 use std.html (render, Html, html, head, title, body, h1, p, text)
 
-fn hello(name: str) -> Html <alloc> {
+fn hello(name: str) -> Html <Alloc> {
   render() {
     html {
       head {
@@ -60,9 +60,9 @@ A block is statements and gives no value, so what an element holds is never the 
 An attribute is a parameter after the `;`, so it is given by name, and the name of one is checked when the program is built.
 
 ```
-fn p(block: fn() <markup>; class: str = "", id: str = "") <markup>
-fn a(block: fn() <markup>; href: Link, class: str = "", id: str = "") <markup>
-fn input(; name: str = "", placeholder: str = "", type: str = "", value: str = "", class: str = "", id: str = "") <markup>
+fn p(block: fn() <Markup>; class: str = "", id: str = "") <Markup>
+fn a(block: fn() <Markup>; href: Link, class: str = "", id: str = "") <Markup>
+fn input(; name: str = "", placeholder: str = "", type: str = "", value: str = "", class: str = "", id: str = "") <Markup>
 ```
 
 ```
@@ -98,13 +98,13 @@ A link is made in one of two ways, and `Link` has no other, as its field is priv
 ```
 use std.html (Html, a, check_link, link, p, render, text)
 
-fn home() -> Html <alloc> {
+fn home() -> Html <Alloc> {
   render() {
     a(href: link("/")) { text("Home") }
   }
 }
 
-fn profile(site: str) -> Html <alloc> {
+fn profile(site: str) -> Html <Alloc> {
   match check_link(site) {
     .ok(to) { render() { a(href: to) { text("Site") } } }
     .err(e) { render() { p { text("{e}") } } }
@@ -121,7 +121,7 @@ A text given to `text` or to an attribute is written so that it is text and noth
 No function writes a text as HTML. What is already HTML is an `Html`, which only `render` makes, and `insert` puts one inside another page.
 
 ```
-fn frame(inside: Html) -> Html <alloc> {
+fn frame(inside: Html) -> Html <Alloc> {
   render() {
     span(class: "frame") {
       insert(inside)
@@ -132,11 +132,11 @@ fn frame(inside: Html) -> Html <alloc> {
 
 ## A component
 
-A part of a page is a function that carries the effect `markup`, which every element carries. It is called where it belongs, as an element is.
+A part of a page is a function that carries the effect `Markup`, which every element carries. It is called where it belongs, as an element is.
 
 ```
 // One note of the list.
-fn note_card(note: Note) <markup> {
+fn note_card(note: Note) <Markup> {
   article(class: "card") {
     h2 { text(note.title) }
     p { text(note.body) }
@@ -146,7 +146,7 @@ fn note_card(note: Note) <markup> {
   }
 }
 
-fn notes(all: List[Note]) -> Html <alloc> {
+fn notes(all: List[Note]) -> Html <Alloc> {
   render() {
     ul {
       loop note in all {
@@ -161,10 +161,10 @@ fn notes(all: List[Note]) -> Html <alloc> {
 
 `if`, `loop`, and `match` are the language's own, and work in a page as anywhere, so there is no other language for a page that chooses or repeats.
 
-A component that puts its caller's content somewhere takes it as a block, a lambda that carries `markup`.
+A component that puts its caller's content somewhere takes it as a block, a lambda that carries `Markup`.
 
 ```
-fn layout(heading: str, inside: fn() <markup>) -> Html <alloc> {
+fn layout(heading: str, inside: fn() <Markup>) -> Html <Alloc> {
   render() {
     html {
       head {
@@ -178,7 +178,7 @@ fn layout(heading: str, inside: fn() <markup>) -> Html <alloc> {
   }
 }
 
-fn about() -> Html <alloc> {
+fn about() -> Html <Alloc> {
   layout("About") {
     p { text("Smith is a programming language.") }
   }
@@ -187,9 +187,9 @@ fn about() -> Html <alloc> {
 
 ## Where the page goes
 
-Each element writes through the effect `markup`, and `render` is the [handler](../language/handlers.md) that answers it: it runs its block, gathers what the block writes into one text, and gives it as an `Html`. So a function that calls `render` carries no `markup`, and a component, which does not, carries it.
+Each element writes through the effect `Markup`, and `render` is the [handler](../language/handlers.md) that answers it: it runs its block, gathers what the block writes into one text, and gives it as an `Html`. So a function that calls `render` carries no `markup`, and a component, which does not, carries it.
 
-The operations of `markup` are private to `std.html`, as [an operation is unless it is marked `pub`](../language/effect-declarations.md#an-operation-is-private-unless-it-is-marked-pub). A program writes `<markup>` and calls the elements, `text`, `attr`, and `insert`, and nothing else reaches the page, so `render` is the only handler and no function writes a text as HTML.
+The operations of `Markup` are private to `std.html`, as [an operation is unless it is marked `pub`](../language/effect-declarations.md#an-operation-is-private-unless-it-is-marked-pub). A program writes `<Markup>` and calls the elements, `text`, `attr`, and `insert`, and nothing else reaches the page, so `render` is the only handler and no function writes a text as HTML.
 
 Nothing is sent or printed while a page is written.
 
@@ -198,7 +198,7 @@ Nothing is sent or printed while a page is written.
 A block gives no value, so nothing fails through one: a [`try`](../language/try.md) in a block has no function to leave. What can fail a page is done before the page is written.
 
 ```
-fn note_page(id: str) -> Result[Html, str] <alloc, store> {
+fn note_page(id: str) -> Result[Html, str] <Alloc, store> {
   note = try load(id)
   .ok(render() {
     h1 { text(note.title) }
@@ -210,7 +210,7 @@ fn note_page(id: str) -> Result[Html, str] <alloc, store> {
 A component that meets a failure handles it where it is, and writes what stands in its place.
 
 ```
-fn note_card(id: str) <markup, store> {
+fn note_card(id: str) <Markup, store> {
   match load(id) {
     .ok(note) { h2 { text(note.title) } }
     .err(e) { p(class: "missing") { text("This note is gone.") } }
@@ -225,10 +225,10 @@ An `Html` is given to whatever wants a page. A route of an [HTTP server](http.md
 An `Html` has [`Fmt`](fmt.md), which writes the page as its text. So a program prints a page, writes it to a file, or compares it in a test, as it does any value that has `Fmt`.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 use std.html (render, p, text)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   page = render() {
     p { text("a < b") }
   }
@@ -252,7 +252,7 @@ A file imports each element it uses, as any name, or imports the module and writ
 | `link("/notes/7")` | A `Link` from a link written out, checked where the program is built |
 | `check_link(text)` | A `Result` of a `Link` or a `LinkError` from a text known when the program runs |
 | `attr("data-id", "7")` | An attribute the library has no parameter for |
-| `fn card(n: Note) <markup>` | A component |
-| `fn layout(inside: fn() <markup>)` | A component that takes its caller's content |
+| `fn card(n: Note) <Markup>` | A component |
+| `fn layout(inside: fn() <Markup>)` | A component that takes its caller's content |
 | `render() { ... }` | The page its block writes, as an `Html` |
 | `insert(page)` | An `Html` put inside another |

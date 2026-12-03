@@ -64,10 +64,10 @@ pub const MACHINE: &[Test] = &[(
 )];
 
 /// The program of the issue, with the line that imports the two functions.
-const IMPORTED: &str = "use std.console (console, print)
+const IMPORTED: &str = "use std.console (Console, print)
 use std.int (saturating_add, saturating_sub)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   a: u8 = 250
   b: u8 = 3
   print(\"{saturating_add(a, 10)} {saturating_sub(b, 5)}\")
@@ -129,7 +129,7 @@ fn the_prelude_has_no_saturating_or_checked_function_and_nothing_in_smith_is_a_c
     for f in ["checked_add", "checked_sub", "checked_mul", "checked_div", "checked_rem"] {
         for import in ["", "use std.int (narrow)\n"] {
             let source = format!(
-                "use std.console (console, print)\n{import}\nfn main() <console, alloc> {{\n  a: Byte = 7\n  print(\"{{{f}(a, 2)}}\")\n}}\n"
+                "use std.console (Console, print)\n{import}\nfn main() <Console, Alloc> {{\n  a: Byte = 7\n  print(\"{{{f}(a, 2)}}\")\n}}\n"
             );
             let errors = lower(source.as_bytes()).expect_err("a `checked_` function");
             assert!(errors.iter().any(|e| e.message.contains(f)), "{errors:?}");
@@ -176,7 +176,7 @@ fn wrapping_type(ty: &str) -> &str {
 /// A program that prints what `body` writes of two values of `ty` that the
 /// compiler cannot know.
 fn with_values(ty: &str, body: &str) -> String {
-    with_header(format!("fn main() <console, alloc> {{\n  xs: List[{ty}] = [3, 4]\n  x = xs[0]\n  y = xs[1]\n{body}}}\n"))
+    with_header(format!("fn main() <Console, Alloc> {{\n  xs: List[{ty}] = [3, 4]\n  x = xs[0]\n  y = xs[1]\n{body}}}\n"))
 }
 
 /// For each target whose executable the tests read, how many instructions it
@@ -258,7 +258,7 @@ fn answers(name: &str, ty: Int, g: &mut Gen) -> (String, String) {
     let values = tried(ty, g);
     let list: Vec<String> = values.iter().map(|v| v.to_string()).collect();
     let mut source = format!(
-        "fn main() <console, alloc, diverge> {{\n  xs: List[{name}] = [{}]\n  loop i in 0..xs.size {{\n    loop j in 0..xs.size {{\n      x = xs[i]\n      y = xs[j]\n",
+        "fn main() <Console, Alloc, Diverge> {{\n  xs: List[{name}] = [{}]\n  loop i in 0..xs.size {{\n    loop j in 0..xs.size {{\n      x = xs[i]\n      y = xs[j]\n",
         list.join(", ")
     );
     for (_, _, f) in FUNCTIONS {

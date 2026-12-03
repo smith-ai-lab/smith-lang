@@ -19,13 +19,13 @@ fn character(v: Byte, url: bool) -> 0..128
   }
 }
 
-fn put(t: mut Text, v: Byte, url: bool) <alloc>
+fn put(t: mut Text, v: Byte, url: bool) <Alloc>
   requires v < 64
 {
   append_ascii(mut t, character(v, url))
 }
 
-fn spell(bytes: Slice[Byte], url: bool) -> str <alloc> {
+fn spell(bytes: Slice[Byte], url: bool) -> str <Alloc> {
   mut built = text()
   mut state: Byte = 0
   mut rest: Byte = 0
@@ -55,11 +55,11 @@ fn spell(bytes: Slice[Byte], url: bool) -> str <alloc> {
   finish(take built)
 }
 
-pub fn encode(bytes: Slice[Byte]) -> str <alloc> {
+pub fn encode(bytes: Slice[Byte]) -> str <Alloc> {
   spell(bytes, false)
 }
 
-pub fn encode_url(bytes: Slice[Byte]) -> str <alloc> {
+pub fn encode_url(bytes: Slice[Byte]) -> str <Alloc> {
   spell(bytes, true)
 }
 
@@ -82,7 +82,7 @@ fn value(c: Byte, url: bool) -> Option[0..64] {
   }
 }
 
-fn unspell(s: str, url: bool) -> Option[List[Byte]] <alloc> {
+fn unspell(s: str, url: bool) -> Option[List[Byte]] <Alloc> {
   mut bytes: List[Byte] = []
   mut state: Byte = 0
   mut rest: Byte = 0
@@ -133,10 +133,10 @@ fn unspell(s: str, url: bool) -> Option[List[Byte]] <alloc> {
   }
 }
 
-pub fn decode(s: str) -> Option[List[Byte]] <alloc> {
+pub fn decode(s: str) -> Option[List[Byte]] <Alloc> {
   unspell(s, false)
 }
 
-pub fn decode_url(s: str) -> Option[List[Byte]] <alloc> {
+pub fn decode_url(s: str) -> Option[List[Byte]] <Alloc> {
   unspell(s, true)
 }

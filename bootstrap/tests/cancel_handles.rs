@@ -43,23 +43,23 @@ pub const ONCE: &[Test] = &[
 /// handler was asked.
 fn program(functions: &str, tasks: &str) -> String {
     format!(
-        "use std.console (console, print)
+        "use std.console (Console, print)
 use std.instant (ms)
 use std.int (wrapping_add)
-use std.net (close, connection, handle, net, release, write, Connection)
+use std.net (close, connection, handle, Net, release, write, Connection)
 use std.list (freeze, push)
-use std.task (Descriptor, join, spawn, task, test_ready, test_ready_by, test_scheduler_with_io)
+use std.task (Descriptor, Tasks, join, spawn, test_ready, test_ready_by, test_scheduler_with_io)
 
 {functions}
-fn run(seed: u64) -> u64 <net, diverge, alloc> {{
+fn run(seed: u64) -> u64 <Net, Diverge, Alloc> {{
   with test_scheduler_with_io(seed, [])
 {tasks}
   late = test_ready_by(99, ms(10))
   1
 }}
 
-fn main(args: List[str]) <console, alloc, diverge> {{
-  r = net(
+fn main(args: List[str]) <Console, Alloc, Diverge> {{
+  r = Net(
     listen_on: fn(host, port) {{ .err(.refused(host)) }},
     accept: fn(l) {{ .err(.closed(l.host)) }},
     stop: fn(l) {{ n = release(take l) }},
@@ -116,7 +116,7 @@ fn sorted(mut lines: Vec<String>) -> Vec<String> {
     lines
 }
 
-const HOLD: &str = "fn hold(n: Descriptor) -> u64 <net, task> {
+const HOLD: &str = "fn hold(n: Descriptor) -> u64 <Net, Tasks> {
   c = connection(n)
   test_ready(n)
   close(take c)
@@ -136,7 +136,7 @@ const PAIR: &str = "struct Pair {
   b: Connection
 }
 
-fn hold_two(n: 0..1000) -> u64 <net, task> {
+fn hold_two(n: 0..1000) -> u64 <Net, Tasks> {
   p = Pair(a: connection(n), b: connection(n + 1))
   test_ready(n)
   close(take p.a)
@@ -152,7 +152,7 @@ fn a_cancelled_task_closes_both_connections_of_a_struct_it_holds() {
     }
 }
 
-const GIVEN: &str = "fn parent(n: Descriptor) -> u64 <net, task> {
+const GIVEN: &str = "fn parent(n: Descriptor) -> u64 <Net, Tasks> {
   child = spawn { connection(n) }
   c = join(take child)
   test_ready(n)
@@ -175,16 +175,16 @@ fn a_connection_given_to_a_parent_by_join_is_closed_once_by_the_parent_and_not_b
 }
 
 fn a_function_that_holds_a_connection_while_it_may_wait_and_does_not_carry_net_is_refused() {
-    let source = "use std.net (Connection, close, connection, net)
+    let source = "use std.net (Connection, Net, close, connection)
 use std.instant (ms)
-use std.time (sleep, time)
+use std.time (Time, sleep)
 
-fn relay(c: take Connection) -> Connection <time> {
+fn relay(c: take Connection) -> Connection <Time> {
   sleep(ms(10))
   c
 }
 
-fn main() <time, net> {
+fn main() <Time, Net> {
   close(relay(connection(3)))
 }
 ";
@@ -193,13 +193,13 @@ fn main() <time, net> {
         Err(errors) => format!("{errors:?}"),
     };
     assert!(
-        errors.contains("`relay` holds a `Connection` while it may wait, so it must carry `net`"),
+        errors.contains("`relay` holds a `Connection` while it may wait, so it must carry `Net`"),
         "{errors}"
     );
-    assert!(errors.contains("add `net` to its effects"), "{errors}");
+    assert!(errors.contains("add `Net` to its effects"), "{errors}");
 }
 
-const FINISH: &str = "fn finish(n: Descriptor) -> u64 <net, task> {
+const FINISH: &str = "fn finish(n: Descriptor) -> u64 <Net, Tasks> {
   c = connection(n)
   test_ready(n)
   close(take c)
@@ -215,7 +215,7 @@ fn a_connection_that_is_closed_by_its_function_is_not_closed_again_when_no_task_
     assert_eq!(sorted(said(&source)), ["1", "closed 4"]);
 }
 
-const LIST: &str = "fn hold_list(n: 0..1000) -> List[Connection] <net, task, alloc> {
+const LIST: &str = "fn hold_list(n: 0..1000) -> List[Connection] <Net, Tasks, Alloc> {
   mut cs: List[Connection] = []
   push(mut cs, connection(n))
   push(mut cs, connection(n + 1))
@@ -231,7 +231,7 @@ fn a_cancelled_task_closes_each_connection_of_a_list_it_holds() {
     }
 }
 
-const SERVE: &str = "fn serve(c: take Connection) -> u64 <net, task> {
+const SERVE: &str = "fn serve(c: take Connection) -> u64 <Net, Tasks> {
   test_ready(1)
   close(take c)
   3

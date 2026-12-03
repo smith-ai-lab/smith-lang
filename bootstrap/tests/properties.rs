@@ -157,7 +157,7 @@ fn text_of(p: &Property) -> String {
         )
     };
     format!(
-        "use std.console (console, print)\nuse std.random (Key, bits, split)\nuse std.test (Failed, expect)\n\nfn below() -> u64 {{ {t} }}\n\nfn test_drawn(key: take Key) -> Result[(), Failed] <console, alloc> {{\n{body}}}\n"
+        "use std.console (Console, print)\nuse std.random (Key, bits, split)\nuse std.test (Failed, expect)\n\nfn below() -> u64 {{ {t} }}\n\nfn test_drawn(key: take Key) -> Result[(), Failed] <Console, Alloc> {{\n{body}}}\n"
     )
 }
 
@@ -287,7 +287,7 @@ fn least_text(p: &Least) -> String {
         None => "a < least()".to_string(),
     };
     format!(
-        "use std.console (console, print)\nuse std.random (Key, bits)\nuse std.test (Failed, expect)\n\nfn least() -> u64 {{ {} }}\n\nfn test_least(key: take Key) -> Result[(), Failed] <console, alloc> {{\n  a = bits(take key)\n  print(\"drawn {{a}}\")\n  expect {{ {check} }}\n}}\n",
+        "use std.console (Console, print)\nuse std.random (Key, bits)\nuse std.test (Failed, expect)\n\nfn least() -> u64 {{ {} }}\n\nfn test_least(key: take Key) -> Result[(), Failed] <Console, Alloc> {{\n  a = bits(take key)\n  print(\"drawn {{a}}\")\n  expect {{ {check} }}\n}}\n",
         p.least
     )
 }
@@ -336,7 +336,7 @@ fn a_pair_of_choices_is_shrunk_to_the_least_sum_that_fails() {
 const TYPED_EXAMPLE: &str = "use std.test (Failed, expect)\n\nfn test_order(a: i32, b: i32) -> Result[(), Failed] {\n  expect { (a < b) == (b > a) }\n}\n";
 
 /// The typed-parameter example of `properties.md` is proved by the checker
-/// and not run, with neither `std.random` imported nor `<alloc>` listed.
+/// and not run, with neither `std.random` imported nor `<Alloc>` listed.
 fn the_typed_example_passes_as_a_property() {
     let dir = project("typed_example", TYPED_EXAMPLE);
     let ran = smith(&dir, &["test"]);
@@ -376,7 +376,7 @@ struct Pair {
 }
 
 impl Random[Pair] {
-  fn random(key: take Key) -> Pair <alloc> {
+  fn random(key: take Key) -> Pair <Alloc> {
     n: i32 = random(take key)
     Pair(a: n, b: n)
   }
@@ -412,7 +412,7 @@ fn a_typed_property(g: &mut Gen) -> TypedProperty {
 /// `test_key` (with explicit `Key`, `split`, and `random`). Both print every
 /// drawn input with their own prefix and run the same `expect`.
 fn typed_and_key_source(p: &TypedProperty) -> String {
-    let head = "use std.console (console, print)\nuse std.random (Key, Random, random, split)\nuse std.test (Failed, expect)\n\n";
+    let head = "use std.console (Console, print)\nuse std.random (Key, Random, random, split)\nuse std.test (Failed, expect)\n\n";
     let mut typed_prints = String::new();
     let mut key_prints = String::new();
     for i in 0..p.params.len() {
@@ -432,7 +432,7 @@ fn typed_and_key_source(p: &TypedProperty) -> String {
         .map(|(i, ty)| format!("p{i}: {ty}"))
         .collect();
     let typed = format!(
-        "fn test_typed({}) -> Result[(), Failed] <console, alloc> {{\n{typed_prints}{check}}}\n",
+        "fn test_typed({}) -> Result[(), Failed] <Console, Alloc> {{\n{typed_prints}{check}}}\n",
         sig.join(", ")
     );
 
@@ -460,7 +460,7 @@ fn typed_and_key_source(p: &TypedProperty) -> String {
         }
     }
     let keyed = format!(
-        "fn test_key(key: take Key) -> Result[(), Failed] <console, alloc> {{\n{draws}{key_prints}{check}}}\n"
+        "fn test_key(key: take Key) -> Result[(), Failed] <Console, Alloc> {{\n{draws}{key_prints}{check}}}\n"
     );
     format!("{head}{TYPED_DEFS}\n{typed}\n{keyed}")
 }
@@ -1008,7 +1008,7 @@ fn every_proved_generated_property_passes_1000_runs() {
         }
         // Run every proved property 1,000 times on random inputs via `smith run`.
         let mut runner = String::from(
-            "use std.console (console, print)\nuse std.random (Key, random, seeded, split)\nuse std.test (Failed, expect)\n\n",
+            "use std.console (Console, print)\nuse std.random (Key, random, seeded, split)\nuse std.test (Failed, expect)\n\n",
         );
         for &i in &proved_indices {
             runner.push_str(&format!(
@@ -1017,13 +1017,13 @@ fn every_proved_generated_property_passes_1000_runs() {
             ));
         }
         runner.push_str(&format!(
-            "fn run_all() -> Result[(), Failed] <alloc> {{\n  mut k = seeded({seed})\n  loop round in 0..1000 {{\n    (k0, k1) = split(take k)\n    k = k1\n    (kb0, kr1) = split(take k0)\n    (kb1, kr2) = split(take kr1)\n    (kx, ky) = split(take kr2)\n    b0: bool = random(take kb0)\n    b1: bool = random(take kb1)\n    x: u8 = random(take kx)\n    y: u8 = random(take ky)\n"
+            "fn run_all() -> Result[(), Failed] <Alloc> {{\n  mut k = seeded({seed})\n  loop round in 0..1000 {{\n    (k0, k1) = split(take k)\n    k = k1\n    (kb0, kr1) = split(take k0)\n    (kb1, kr2) = split(take kr1)\n    (kx, ky) = split(take kr2)\n    b0: bool = random(take kb0)\n    b1: bool = random(take kb1)\n    x: u8 = random(take kx)\n    y: u8 = random(take ky)\n"
         ));
         for &i in &proved_indices {
             runner.push_str(&format!("    try check_{i}(b0, b1, x, y)\n"));
         }
         runner.push_str(
-            "  }\n  .ok(())\n}\n\nfn main() <console, alloc> {\n  match run_all() {\n    .ok(_) { print(\"ok\") }\n    .err(_) { print(\"failed\") }\n  }\n}\n",
+            "  }\n  .ok(())\n}\n\nfn main() <Console, Alloc> {\n  match run_all() {\n    .ok(_) { print(\"ok\") }\n    .err(_) { print(\"failed\") }\n  }\n}\n",
         );
         let run_dir = crate::cli::folder("soundness_1000");
         std::fs::write(run_dir.join("main.smith"), &runner).unwrap();

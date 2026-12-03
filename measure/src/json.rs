@@ -31,7 +31,7 @@ fn text_size() -> usize {
 fn smith_program(reps: usize, body: &str) -> String {
     format!(
         "use std.bits (bit_and)
-use std.console (console, print)
+use std.console (Console, print)
 use std.json (to_json)
 use std.list (push)
 
@@ -41,7 +41,7 @@ struct Item {{
   on: bool
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   mut last: Nat = 0
   loop k in 0..{reps} {{
     mut xs: List[Item] = []
@@ -225,7 +225,7 @@ fn build_time(smith: &Path, work: &Path, name: &str) -> Duration {
 fn smith_reader(reps: usize, body: &str) -> String {
     format!(
         "use std.bits (bit_and)
-use std.console (console, print)
+use std.console (Console, print)
 use std.deserialize (Problem, ReadError)
 use std.json (from_json, to_json)
 use std.list (push)
@@ -236,7 +236,7 @@ struct Item {{
   on: bool
 }}
 
-fn main() <console, alloc> {{
+fn main() <Console, Alloc> {{
   mut last: Nat = 0
   loop k in 0..{reps} {{
     mut xs: List[Item] = []

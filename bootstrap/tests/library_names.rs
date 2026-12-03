@@ -40,10 +40,10 @@ fn printed(main: &str, modules: &[(&str, &str)]) -> String {
 /// and calls it does not make the other the same function.
 fn a_function_the_program_lists_and_a_function_of_a_trait_of_the_library_with_one_name_both_stand() {
     let main = "\
-use std.console (console, print)
+use std.console (Console, print)
 use std.jsonrpc (read)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   match read(\"1\") {
     .ok(r) { print(\"read\") }
     .err(e) { print(\"refused\") }
@@ -57,11 +57,11 @@ fn main() <console, alloc> {
 /// the functions of the traits of `std.deserialize`, calls `text`.
 fn a_function_the_program_lists_of_one_module_is_not_what_another_module_calls_by_that_name() {
     let main = "\
-use std.console (console, print)
+use std.console (Console, print)
 use std.der (text)
 use std.json (raw_json, raw_text)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   match raw_json(\"[1, 2]\") {
     .ok(r) { print(raw_text(r)) }
     .err(e) { print(\"refused\") }
@@ -82,10 +82,10 @@ fn wrap(; body: Nat) -> Nat { body }
 pub fn render(body: Nat) -> Nat { wrap(body: body) }
 ";
     let main = "\
-use std.console (console, print)
+use std.console (Console, print)
 use shapes (render)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(\"{render(5)}\")
 }
 ";
@@ -106,11 +106,11 @@ use other as o
 pub fn both(n: 0..100) -> Nat { base.twice(n) + o.twice(n) }
 ";
     let main = "\
-use std.console (console, print)
+use std.console (Console, print)
 use mid (both)
 use other (twice)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(\"{both(1)} {twice(1)}\")
 }
 ";

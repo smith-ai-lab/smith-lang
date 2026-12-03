@@ -41,7 +41,7 @@ pub const ONCE: &[Test] = &[
     ),
 ];
 
-const EFFECTS: [&str; 2] = ["console", "alloc"];
+const EFFECTS: [&str; 2] = ["Console", "Alloc"];
 
 /// The groups of a program and what each names: a group names effects and
 /// the groups before it, so that no group names itself.
@@ -110,7 +110,7 @@ impl Case {
         } else {
             list(self.listed.clone())
         };
-        let mut text = String::from("use std.console (console, print)\n\n");
+        let mut text = String::from("use std.console (Console, print)\n\n");
         if !out {
             for (i, names) in self.groups.iter().enumerate() {
                 text += &format!("effects g{i} = <{}>\n", list(names.clone()));
@@ -120,10 +120,10 @@ impl Case {
         // The function does what every effect it lists is for, and the caller
         // lists the same as the function does.
         text += &format!("fn work() <{written}> {{\n");
-        if held.iter().any(|h| h == "console") {
+        if held.iter().any(|h| h == "Console") {
             text += "  print(\"hello\")\n";
         }
-        if held.iter().any(|h| h == "alloc") {
+        if held.iter().any(|h| h == "Alloc") {
             text += "  xs: List[Int] = [1, 2]\n";
         }
         text += &format!("}}\n\nfn main() <{written}> {{\n  work()\n}}\n");
@@ -150,7 +150,7 @@ fn refusals(source: &str) -> Vec<String> {
 
 fn a_group_that_names_itself_is_refused_at_its_declaration_with_the_chain() {
     generate::check(78, 6, |g| 2 + g.below(3), |&length| {
-        let mut text = String::from("use std.console (console, print)\n\n");
+        let mut text = String::from("use std.console (Console, print)\n\n");
         for i in 0..length {
             text += &format!("effects g{i} = <g{}, console>\n", (i + 1) % length);
         }
@@ -166,26 +166,26 @@ fn a_group_that_names_itself_is_refused_at_its_declaration_with_the_chain() {
 
 fn naming_a_group_or_an_effect_twice_directly_is_refused_and_overlap_is_not() {
     let twice = refusals(
-        "use std.console (console, print)\neffects both = <console, alloc>\nfn main() <both, both> {\n  print(\"x\")\n}\n",
+        "use std.console (Console, print)\neffects both = <Console, Alloc>\nfn main() <both, both> {\n  print(\"x\")\n}\n",
     );
     assert!(twice.iter().any(|m| m.contains("`both` effect is already listed")), "{twice:?}");
     let inside = refusals(
-        "use std.console (console, print)\neffects both = <console, console>\nfn main() <both> {\n  print(\"x\")\n}\n",
+        "use std.console (Console, print)\neffects both = <Console, Console>\nfn main() <both> {\n  print(\"x\")\n}\n",
     );
-    assert!(inside.iter().any(|m| m.contains("`console` effect is already listed")), "{inside:?}");
+    assert!(inside.iter().any(|m| m.contains("`Console` effect is already listed")), "{inside:?}");
     let overlap = refusals(
-        "use std.console (console, print)\neffects a = <console, alloc>\neffects b = <console>\neffects c = <a, b, console>\nfn main() <a, b, c, alloc> {\n  print(\"x{1}\")\n}\n",
+        "use std.console (Console, print)\neffects a = <Console, Alloc>\neffects b = <Console>\neffects c = <a, b, Console>\nfn main() <a, b, c, Alloc> {\n  print(\"x{1}\")\n}\n",
     );
     assert!(overlap.is_empty(), "{overlap:?}");
 }
 
 fn a_group_in_a_signature_is_warned_of_only_when_nothing_in_it_is_used() {
     let used = refusals(
-        "use std.console (console, print)\neffects both = <console, alloc>\nfn handle() <both> {\n  print(\"x\")\n}\nfn main() <both> {\n  handle()\n}\n",
+        "use std.console (Console, print)\neffects both = <Console, Alloc>\nfn handle() <both> {\n  print(\"x\")\n}\nfn main() <both> {\n  handle()\n}\n",
     );
     assert!(used.is_empty(), "a group that is partly used is not warned of: {used:?}");
     let unused = refusals(
-        "use std.console (console, print)\neffects both = <console, alloc>\nfn handle() <both> {\n}\nfn main() <both> {\n  handle()\n  print(\"x\")\n}\n",
+        "use std.console (Console, print)\neffects both = <Console, Alloc>\nfn handle() <both> {\n}\nfn main() <both> {\n  handle()\n  print(\"x\")\n}\n",
     );
     assert!(
         unused.iter().any(|m| m.contains("`handle` lists `both`, and nothing in it needs any of its effects")),
@@ -195,13 +195,13 @@ fn a_group_in_a_signature_is_warned_of_only_when_nothing_in_it_is_used() {
 
 fn the_fix_writes_the_name_of_a_group_that_holds_exactly_what_is_missing() {
     let source = with_imports(
-        "use std.console (console, print)\neffects both = <console, alloc>\nfn greet() {\n  print(\"x\")\n  xs: List[Int] = [1]\n}\nfn main() <both> {\n  greet()\n}\n",
+        "use std.console (Console, print)\neffects both = <Console, Alloc>\nfn greet() {\n  print(\"x\")\n  xs: List[Int] = [1]\n}\nfn main() <both> {\n  greet()\n}\n",
     );
     let errors = smith::check(source.as_bytes()).expect_err("greet lists nothing");
     let fixes: Vec<&str> = errors.iter().filter_map(|e| e.fix.as_deref()).collect();
     assert!(fixes.iter().any(|f| f.contains("fn greet() <both>")), "{fixes:?}");
     let part = with_imports(
-        "use std.console (console, print)\neffects both = <console, alloc>\nfn greet() {\n  print(\"x\")\n}\nfn main() <both> {\n  greet()\n}\n",
+        "use std.console (Console, print)\neffects both = <Console, Alloc>\nfn greet() {\n  print(\"x\")\n}\nfn main() <both> {\n  greet()\n}\n",
     );
     let errors = smith::check(part.as_bytes()).expect_err("greet lists nothing");
     assert!(
@@ -211,11 +211,11 @@ fn the_fix_writes_the_name_of_a_group_that_holds_exactly_what_is_missing() {
 }
 
 fn a_group_a_module_makes_pub_is_imported_by_any_name_and_stands_as_its_effects() {
-    let module = "use std.console (console)\n\npub effects server = <console, alloc>\npub effects wide = <server>\n";
+    let module = "use std.console (Console)\n\npub effects server = <Console, Alloc>\npub effects wide = <server>\n";
     let files = |name: &str| (name == "m").then(|| module.to_string());
     let project = Project { files: &files, entry: None };
-    let with = "use std.console (console, print)\nuse m (wide, server as srv)\n\nfn two() <wide> {\n  print(\"hi\")\n}\n\nfn main() <srv> {\n  two()\n}\n";
-    let out = "use std.console (console, print)\n\nfn two() <console, alloc> {\n  print(\"hi\")\n}\n\nfn main() <console, alloc> {\n  two()\n}\n";
+    let with = "use std.console (Console, print)\nuse m (wide, server as srv)\n\nfn two() <wide> {\n  print(\"hi\")\n}\n\nfn main() <srv> {\n  two()\n}\n";
+    let out = "use std.console (Console, print)\n\nfn two() <Console, Alloc> {\n  print(\"hi\")\n}\n\nfn main() <Console, Alloc> {\n  two()\n}\n";
     let built = compile_project_timed(
         with.as_bytes(),
         &project,
@@ -230,11 +230,11 @@ fn a_group_a_module_makes_pub_is_imported_by_any_name_and_stands_as_its_effects(
 fn every_fix_for_a_missing_effect_in_one_function_writes_the_whole_list_it_needs() {
     let program = |group: bool| {
         with_imports(&format!(
-            "use std.console (console, print)\n{}\nfn shout(n: str) <console, alloc> {{\n  print(\"hi {{n}}\")\n}}\nfn main() {{\n  shout(\"Ana\")\n}}\n",
-            if group { "effects talk = <console, alloc>" } else { "" }
+            "use std.console (Console, print)\n{}\nfn shout(n: str) <Console, Alloc> {{\n  print(\"hi {{n}}\")\n}}\nfn main() {{\n  shout(\"Ana\")\n}}\n",
+            if group { "effects talk = <Console, Alloc>" } else { "" }
         ))
     };
-    for (group, want) in [(true, "fn main() <talk>"), (false, "fn main() <console, alloc>")] {
+    for (group, want) in [(true, "fn main() <talk>"), (false, "fn main() <Console, Alloc>")] {
         let errors = smith::check(program(group).as_bytes()).expect_err("main lists nothing");
         let fixes: Vec<&str> = errors.iter().filter_map(|e| e.fix.as_deref()).collect();
         assert_eq!(fixes.len(), 2, "one fix for each effect missing: {fixes:?}");

@@ -1,9 +1,9 @@
-use std.console (console)
+use std.console (Console)
 
 struct Box[T] {
   item: T
 }
 
-fn main() <console> {
+fn main() <Console> {
   x = Box(item: .left)
 }

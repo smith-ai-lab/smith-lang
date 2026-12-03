@@ -4,14 +4,14 @@
 use super::*;
 use crate::parser::{EffectDef, is_operation};
 
-/// The effects the standard library declares, other than `console`.
-pub(super) const LIBRARY_EFFECTS: &[&str] = &["fs", "net", "task", "time", "ui"];
+/// The effects the standard library declares, other than `Console`.
+pub(super) const LIBRARY_EFFECTS: &[&str] = &["Fs", "Net", "Tasks", "Time", "Ui"];
 
 /// The effects the compiler builds.
-pub(super) const BUILT: &[&str] = &["console", "alloc", "diverge"];
+pub(super) const BUILT: &[&str] = &["Console", "Alloc", "Diverge"];
 
 /// The effects built into the compiler.
-pub(super) const BUILT_IN_EFFECTS: &[&str] = &["alloc", "gpu", "diverge", "foreign", "exec"];
+pub(super) const BUILT_IN_EFFECTS: &[&str] = &["Alloc", "Gpu", "Diverge", "Foreign", "Exec"];
 
 /// An operation of an effect that the target answers when the effect reaches
 /// `main` with no handler: the effect and the operation as the library's
@@ -29,142 +29,142 @@ pub(super) struct Provided {
 /// The operations the target provides, which a handler will replace.
 pub(super) const PROVIDED: &[Provided] = &[
     Provided {
-        effect: "console",
+        effect: "Console",
         operation: "print",
         through: None,
     },
     Provided {
-        effect: "console",
+        effect: "Console",
         operation: "input",
         through: None,
     },
     Provided {
-        effect: "entropy",
+        effect: "Entropy",
         operation: "fill",
         through: None,
     },
     Provided {
-        effect: "fs",
+        effect: "Fs",
         operation: "open_file",
         through: Some("system_open_file"),
     },
     Provided {
-        effect: "fs",
+        effect: "Fs",
         operation: "create_file",
         through: Some("system_create_file"),
     },
     Provided {
-        effect: "fs",
+        effect: "Fs",
         operation: "close_read",
         through: Some("system_close_read"),
     },
     Provided {
-        effect: "fs",
+        effect: "Fs",
         operation: "close_write",
         through: Some("system_close_write"),
     },
     Provided {
-        effect: "fs",
+        effect: "Fs",
         operation: "size",
         through: Some("system_size"),
     },
     Provided {
-        effect: "fs",
+        effect: "Fs",
         operation: "read",
         through: Some("system_read"),
     },
     Provided {
-        effect: "fs",
+        effect: "Fs",
         operation: "write",
         through: Some("system_write"),
     },
     Provided {
-        effect: "net",
+        effect: "Net",
         operation: "listen_on",
         through: Some("system_listen_on"),
     },
     Provided {
-        effect: "net",
+        effect: "Net",
         operation: "accept",
         through: Some("system_accept"),
     },
     Provided {
-        effect: "net",
+        effect: "Net",
         operation: "stop",
         through: Some("system_stop"),
     },
     Provided {
-        effect: "net",
+        effect: "Net",
         operation: "connect_to",
         through: Some("system_connect_to"),
     },
     Provided {
-        effect: "net",
+        effect: "Net",
         operation: "read",
         through: Some("system_read"),
     },
     Provided {
-        effect: "net",
+        effect: "Net",
         operation: "write",
         through: Some("system_write"),
     },
     Provided {
-        effect: "net",
+        effect: "Net",
         operation: "close",
         through: Some("system_close"),
     },
     Provided {
-        effect: "net",
+        effect: "Net",
         operation: "bind_to",
         through: Some("system_bind_to"),
     },
     Provided {
-        effect: "net",
+        effect: "Net",
         operation: "send",
         through: Some("system_send"),
     },
     Provided {
-        effect: "net",
+        effect: "Net",
         operation: "receive",
         through: Some("system_receive"),
     },
     Provided {
-        effect: "net",
+        effect: "Net",
         operation: "unbind",
         through: Some("system_unbind"),
     },
     Provided {
-        effect: "task",
+        effect: "Tasks",
         operation: "start",
         through: Some("system_start"),
     },
     Provided {
-        effect: "task",
+        effect: "Tasks",
         operation: "finish",
         through: Some("system_finish"),
     },
     Provided {
-        effect: "task",
+        effect: "Tasks",
         operation: "quiet",
         through: Some("system_quiet"),
     },
     Provided {
-        effect: "task",
+        effect: "Tasks",
         operation: "timed_out",
         through: Some("system_timed_out"),
     },
     Provided {
-        effect: "task",
+        effect: "Tasks",
         operation: "limit",
         through: Some("system_limit"),
     },
     Provided {
-        effect: "time",
+        effect: "Time",
         operation: "now",
         through: Some("system_now"),
     },
     Provided {
-        effect: "time",
+        effect: "Time",
         operation: "sleep",
         through: Some("system_sleep"),
     },
@@ -214,21 +214,21 @@ impl Effect {
     }
 
     pub(super) fn is_alloc(&self) -> bool {
-        matches!(self, Effect::Named(name) if name == "alloc")
+        matches!(self, Effect::Named(name) if name == "Alloc")
     }
 
     /// Whether two resolved effects are the same effect, treating the built-in
-    /// `console` (used by compiler built-ins like `__eprint`) as the same
-    /// effect as `std.console`'s declared `console`.
+    /// `Console` (used by compiler built-ins like `__eprint`) as the same
+    /// effect as `std.console`'s declared `Console`.
     pub(super) fn matches(&self, other: &Effect, file: &File) -> bool {
         self == other
             || match (self, other) {
                 (Effect::Declared(i), Effect::Named(n))
                 | (Effect::Named(n), Effect::Declared(i))
-                    if n == "console" =>
+                    if n == "Console" =>
                 {
                     let e = &file.effects[*i];
-                    of_std(e.pos) && e.name == "console"
+                    of_std(e.pos) && e.name == "Console"
                 }
                 _ => false,
             }
@@ -246,16 +246,16 @@ pub(super) fn resolve_effect_index(
     effect_names.get_at(resolution, pos, name)
 }
 
-/// Whether a call is of `alloc`, the effect the compiler builds, which no file
+/// Whether a call is of `Alloc`, the effect the compiler builds, which no file
 /// declares, so that its handler has the body to run and no operation.
 pub(super) fn is_arena_call(defs: &Defs, call: &Call) -> bool {
-    written_name(&call.callee) == "alloc"
+    written_name(&call.callee) == "Alloc"
         && defs.effect_at(call.name_pos, &call.callee).is_none()
         && defs.function(call.name_pos, &call.callee).is_none()
 }
 
-/// The signature of a call of `alloc`: the body to run, which may carry
-/// `alloc`, and gives what the call gives.
+/// The signature of a call of `Alloc`: the body to run, which may carry
+/// `Alloc`, and gives what the call gives.
 pub(super) fn arena_signature() -> Signature {
     Signature {
         written: Vec::new(),
@@ -275,7 +275,7 @@ pub(super) fn arena_signature() -> Signature {
         gives_param: None,
         gives_held: Vec::new(),
         effects: Vec::new(),
-        fn_effects: vec![vec![Effect::Named("alloc".to_string())]],
+        fn_effects: vec![vec![Effect::Named("Alloc".to_string())]],
     }
 }
 
@@ -389,13 +389,13 @@ impl<'a> Defs<'a> {
         is_operation(&self.file.functions[f])
     }
 
-    /// Whether an effect is `task` of `std.task`, whose handlers are the
+    /// Whether an effect is `Tasks` of `std.task`, whose handlers are the
     /// schedulers, whose state goes through each poll.
     pub(super) fn is_scheduler(&self, effect: usize) -> bool {
         self.file
             .effects
             .get(effect)
-            .is_some_and(|def| of_std(def.pos) && written_name(&def.name) == "task")
+            .is_some_and(|def| of_std(def.pos) && written_name(&def.name) == "Tasks")
     }
 
     /// The error for a handler written at `at`, of an effect that another
@@ -744,15 +744,15 @@ impl<'a> Checker<'a> {
     /// Checks a call of the name of an effect, which handles it: the lambdas
     /// for the operations and the body, which gives what the call gives.
     pub(super) fn handler_call(&mut self, body: &mut Body<'a>, call: &Call, effect: usize) -> Ty {
-        // A handler of `task` is written in `std/`: one that a program writes
+        // A handler of `Tasks` is written in `std/`: one that a program writes
         // could give `finish` a number that no `start` gave, drop a frame, or
         // give one child's frame for another's number.
         let def = &self.defs.file.effects[effect];
-        if of_std(def.pos) && written_name(&def.name) == "task" && !of_std(call.pos) {
+        if of_std(def.pos) && written_name(&def.name) == "Tasks" && !of_std(call.pos) {
             self.errors.push(
                 Error::new(
                     call.name_pos,
-                    "`task` is handled only by the schedulers of `std.task`, since a handler that is not one of them could give a frame for the wrong number",
+                    "`Tasks` is handled only by the schedulers of `std.task`, since a handler that is not one of them could give a frame for the wrong number",
                 )
                 .with_fix("write `with tasks()`, which `std.task` has"),
             );
@@ -935,7 +935,7 @@ impl<'a> Checker<'a> {
         true
     }
 
-    /// Shorthand for `needs` with a built-in effect name (`alloc`, `diverge`).
+    /// Shorthand for `needs` with a built-in effect name (`Alloc`, `Diverge`).
     pub(super) fn needs_named(&mut self, body: &mut Body, effect: &str, pos: Pos, what: &str) {
         self.needs(body, &Effect::Named(effect.to_string()), pos, what);
     }
@@ -952,7 +952,7 @@ impl<'a> Checker<'a> {
             && let Some(name) = crate::parser::value_name(&f.name)
         {
             let called = what.starts_with('`');
-            if (effect_name == "alloc" && !called) || !body.missing.is_empty() {
+            if (effect_name == "Alloc" && !called) || !body.missing.is_empty() {
                 return;
             }
             body.missing.push(effect.clone());
@@ -970,7 +970,7 @@ impl<'a> Checker<'a> {
             return;
         }
         // The rounds of a `for` have no order, and an effect has one.
-        if self.fors > 0 && effect_name != "alloc" {
+        if self.fors > 0 && effect_name != "Alloc" {
             let written = self.defs.effect_written_in(pos, effect);
             self.errors.push(
                 Error::new(
@@ -982,9 +982,9 @@ impl<'a> Checker<'a> {
             return;
         }
         // A group is a scheduler where none is in force and hands what it starts
-        // to the one in force where one is, so it lists `task` for the copy that
+        // to the one in force where one is, so it lists `Tasks` for the copy that
         // is built for it, and no caller lists it for the group.
-        if effect_name == "task"
+        if effect_name == "Tasks"
             && what == "`tasks`"
             && self
                 .defs

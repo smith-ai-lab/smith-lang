@@ -39,7 +39,7 @@ pub enum HeaderError {
 }
 
 impl Fmt[HeaderError] {
-  fn fmt(value: HeaderError) -> str <alloc> {
+  fn fmt(value: HeaderError) -> str <Alloc> {
     match value {
       .not_a_token(t) { "{t}: not a header name, which is letters, digits, and the marks of a token" }
       .written_by_the_library(t) { "{t}: a header the library writes, so it is not given" }
@@ -49,11 +49,11 @@ impl Fmt[HeaderError] {
 }
 
 impl Fmt[HeaderName] {
-  fn fmt(value: HeaderName) -> str <alloc> { value.token }
+  fn fmt(value: HeaderName) -> str <Alloc> { value.token }
 }
 
 impl Fmt[HeaderValue] {
-  fn fmt(value: HeaderValue) -> str <alloc> { value.text }
+  fn fmt(value: HeaderValue) -> str <Alloc> { value.text }
 }
 
 // The byte, in a small letter if it is a capital letter.
@@ -117,7 +117,7 @@ fn one_line(s: str) -> bool {
 }
 
 // The text with its letters in small letters.
-fn small(t: str) -> str <alloc> {
+fn small(t: str) -> str <Alloc> {
   mut bytes: List[Byte] = []
   loop i in 0..t.size {
     push(mut bytes, lowered(t[i]))
@@ -131,7 +131,7 @@ fn small(t: str) -> str <alloc> {
 // The name of a header, written out. A name that is no token, or that the
 // library writes, is refused where the call is written, whatever the case of its
 // letters, and the name is kept in small letters.
-pub fn header_name(t: str) -> HeaderName <alloc>
+pub fn header_name(t: str) -> HeaderName <Alloc>
   requires a_token(t)
   requires not_written_by_the_library(t)
 {
@@ -140,7 +140,7 @@ pub fn header_name(t: str) -> HeaderName <alloc>
 
 // The name of a header that is known only when the program runs, or the reason
 // it is not one.
-pub fn check_name(t: str) -> Result[HeaderName, HeaderError] <alloc> {
+pub fn check_name(t: str) -> Result[HeaderName, HeaderError] <Alloc> {
   if not a_token(t) {
     .err(.not_a_token(t))
   } else if not not_written_by_the_library(t) {
@@ -184,35 +184,35 @@ pub fn size(p: Payload) -> Nat {
 }
 
 // The bytes of a payload.
-pub fn content(p: Payload) -> List[Byte] <alloc> {
+pub fn content(p: Payload) -> List[Byte] <Alloc> {
   mut made: List[Byte] = []
   append(mut made, p.data)
   made
 }
 
 // The JSON of a value, as `application/json`.
-pub fn json[T: Serialize](value: T) -> Payload <alloc> {
+pub fn json[T: Serialize](value: T) -> Payload <Alloc> {
   mut made: List[Byte] = []
   append(mut made, to_json(value).bytes)
   Payload(kind: header_value("application/json"), data: made)
 }
 
 // A text, as `text/plain; charset=utf-8`.
-pub fn text(s: str) -> Payload <alloc> {
+pub fn text(s: str) -> Payload <Alloc> {
   mut made: List[Byte] = []
   append(mut made, s.bytes)
   Payload(kind: header_value("text/plain; charset=utf-8"), data: made)
 }
 
 // A page, as `text/html; charset=utf-8`.
-pub fn html(page: Html) -> Payload <alloc> {
+pub fn html(page: Html) -> Payload <Alloc> {
   mut made: List[Byte] = []
   append(mut made, "{page}".bytes)
   Payload(kind: header_value("text/html; charset=utf-8"), data: made)
 }
 
 // Bytes of a type that is given, as it is.
-pub fn bytes(data: List[Byte], content_type: HeaderValue) -> Payload <alloc> {
+pub fn bytes(data: List[Byte], content_type: HeaderValue) -> Payload <Alloc> {
   mut made: List[Byte] = []
   append(mut made, data)
   Payload(kind: content_type, data: made)
@@ -230,7 +230,7 @@ fn plain_in_form(b: Byte) -> bool {
 
 // A text as a part of a form: a space is `+`, and any byte that is not plain is
 // a percent sign and its two digits.
-fn form_part(t: str) -> List[Byte] <alloc> {
+fn form_part(t: str) -> List[Byte] <Alloc> {
   mut made: List[Byte] = []
   loop i in 0..t.size {
     b = t[i]
@@ -249,7 +249,7 @@ fn form_part(t: str) -> List[Byte] <alloc> {
 
 // Pairs of texts, as `application/x-www-form-urlencoded`: each name and value
 // is a form part, joined by `=`, and the pairs by `&`.
-pub fn form(pairs: List[(str, str)]) -> Payload <alloc> {
+pub fn form(pairs: List[(str, str)]) -> Payload <Alloc> {
   mut made: List[Byte] = []
   loop i in 0..pairs.size {
     (name, value) = pairs[i]

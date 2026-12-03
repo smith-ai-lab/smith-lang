@@ -49,16 +49,16 @@ struct Out {
   top: Nat
 }
 
-fn put(to: mut Out, b: 0..128) <alloc> {
+fn put(to: mut Out, b: 0..128) <Alloc> {
   append_ascii(mut to.bytes, b)
 }
 
-fn put_text(to: mut Out, s: str) <alloc> {
+fn put_text(to: mut Out, s: str) <Alloc> {
   append(mut to.bytes, s)
 }
 
 // A hexadecimal digit, in lower case, of a number below 16.
-fn put_hex(to: mut Out, d: Byte) <alloc> {
+fn put_hex(to: mut Out, d: Byte) <Alloc> {
   if d < 10 {
     put(mut to, d + 48)
   } else if d < 16 {
@@ -68,7 +68,7 @@ fn put_hex(to: mut Out, d: Byte) <alloc> {
 
 // The bytes of `s` from `from` up to `end`, which are whole characters, as
 // they are.
-fn run(to: mut Out, s: str, from: Nat, end: Nat) <alloc> {
+fn run(to: mut Out, s: str, from: Nat, end: Nat) <Alloc> {
   if from == 0 and end == s.size {
     put_text(mut to, s)
   } else if from < end and end <= s.size {
@@ -80,7 +80,7 @@ fn run(to: mut Out, s: str, from: Nat, end: Nat) <alloc> {
 }
 
 // How a byte that a string cannot hold as it is is written.
-fn escape(to: mut Out, b: Byte) <alloc> {
+fn escape(to: mut Out, b: Byte) <Alloc> {
   if b == '"' {
     put_text(mut to, "\\\"")
   } else if b == '\\' {
@@ -105,7 +105,7 @@ fn escape(to: mut Out, b: Byte) <alloc> {
 // The text as the inside of a string of JSON: `"`, `\`, and the bytes below a
 // space are written as escapes, and every other byte as it is. The bytes
 // between two that are escaped are written together.
-fn body(to: mut Out, s: str) <alloc> {
+fn body(to: mut Out, s: str) <Alloc> {
   mut from: Nat = 0
   loop i in 0..s.size {
     b = s[i]
@@ -119,7 +119,7 @@ fn body(to: mut Out, s: str) <alloc> {
   run(mut to, s, from, s.size)
 }
 
-fn quote(to: mut Out, s: str) <alloc> {
+fn quote(to: mut Out, s: str) <Alloc> {
   put_text(mut to, "\"")
   body(mut to, s)
   put_text(mut to, "\"")
@@ -129,7 +129,7 @@ fn quote(to: mut Out, s: str) <alloc> {
 // the letter in upper case. A `_` that follows a `_`, that ends the name, or
 // that is followed by anything else stays, so two names written with lower
 // case letters, digits, and `_` are never made one.
-fn camel_case(to: mut Out, name: str) <alloc> {
+fn camel_case(to: mut Out, name: str) <Alloc> {
   mut from: Nat = 0
   mut after: Nat = 0
   mut before: Byte = 0
@@ -148,7 +148,7 @@ fn camel_case(to: mut Out, name: str) <alloc> {
 
 // Starts a value: a `,` where the value follows another, or what a case
 // that holds a value gives before it.
-fn start(to: mut Out) <alloc> {
+fn start(to: mut Out) <Alloc> {
   if to.tagged {
     put_text(mut to, ",\"value\":")
     push(mut to.opens, Open(depth: to.depth, below: to.top))
@@ -161,7 +161,7 @@ fn start(to: mut Out) <alloc> {
 }
 
 // Ends a value, and closes each case whose value it is.
-fn ended(to: mut Out) <alloc> {
+fn ended(to: mut Out) <Alloc> {
   to.comma = true
   loop j in 0..to.top {
     t = to.top
@@ -179,19 +179,19 @@ fn ended(to: mut Out) <alloc> {
   }
 }
 
-fn scalar(to: mut Out, s: str) <alloc> {
+fn scalar(to: mut Out, s: str) <Alloc> {
   start(mut to)
   put_text(mut to, s)
   ended(mut to)
 }
 
-fn open(to: mut Out, b: 0..128) <alloc> {
+fn open(to: mut Out, b: 0..128) <Alloc> {
   start(mut to)
   put(mut to, b)
   to.depth = saturating_add(to.depth, 1)
 }
 
-fn close(to: mut Out, b: 0..128) <alloc> {
+fn close(to: mut Out, b: 0..128) <Alloc> {
   put(mut to, b)
   to.depth = saturating_sub(to.depth, 1)
   ended(mut to)
@@ -199,7 +199,7 @@ fn close(to: mut Out, b: 0..128) <alloc> {
 
 // The bytes as the bytes of a text: each byte that does not begin a character
 // of UTF-8 is U+FFFD.
-fn text_of(bytes: Slice[Byte]) -> str <alloc> {
+fn text_of(bytes: Slice[Byte]) -> str <Alloc> {
   mut acc = text()
   mut i: Nat = 0
   loop k in 0..bytes.size {
@@ -233,24 +233,24 @@ fn text_of(bytes: Slice[Byte]) -> str <alloc> {
 }
 
 impl Writer[Out] {
-  fn boolean(w: mut Out, value: bool) <alloc> {
+  fn boolean(w: mut Out, value: bool) <Alloc> {
     if value { scalar(mut w, "true") } else { scalar(mut w, "false") }
   }
-  fn signed(w: mut Out, value: Int) <alloc> { scalar(mut w, Fmt.fmt(value)) }
-  fn unsigned(w: mut Out, value: u64) <alloc> { scalar(mut w, Fmt.fmt(value)) }
-  fn text(w: mut Out, value: str) <alloc> {
+  fn signed(w: mut Out, value: Int) <Alloc> { scalar(mut w, Fmt.fmt(value)) }
+  fn unsigned(w: mut Out, value: u64) <Alloc> { scalar(mut w, Fmt.fmt(value)) }
+  fn text(w: mut Out, value: str) <Alloc> {
     start(mut w)
     quote(mut w, value)
     ended(mut w)
   }
-  fn nothing(w: mut Out) <alloc> { scalar(mut w, "null") }
-  fn absent(w: mut Out) <alloc> { scalar(mut w, "null") }
-  fn present(w: mut Out) <alloc> { if w.tagged { start(mut w) } }
-  fn sequence(w: mut Out, size: Nat) <alloc> { open(mut w, '[') }
-  fn end_sequence(w: mut Out) <alloc> { close(mut w, ']') }
-  fn tuple(w: mut Out, size: Nat) <alloc> { open(mut w, '[') }
-  fn end_tuple(w: mut Out) <alloc> { close(mut w, ']') }
-  fn structure(w: mut Out, name: str, fields: Nat) <alloc> {
+  fn nothing(w: mut Out) <Alloc> { scalar(mut w, "null") }
+  fn absent(w: mut Out) <Alloc> { scalar(mut w, "null") }
+  fn present(w: mut Out) <Alloc> { if w.tagged { start(mut w) } }
+  fn sequence(w: mut Out, size: Nat) <Alloc> { open(mut w, '[') }
+  fn end_sequence(w: mut Out) <Alloc> { close(mut w, ']') }
+  fn tuple(w: mut Out, size: Nat) <Alloc> { open(mut w, '[') }
+  fn end_tuple(w: mut Out) <Alloc> { close(mut w, ']') }
+  fn structure(w: mut Out, name: str, fields: Nat) <Alloc> {
     if w.tagged {
       w.tagged = false
       w.depth = saturating_add(w.depth, 1)
@@ -258,7 +258,7 @@ impl Writer[Out] {
       open(mut w, '{')
     }
   }
-  fn field(w: mut Out, name: str) <alloc> {
+  fn field(w: mut Out, name: str) <Alloc> {
     lead = if w.comma { ",\"" } else { "\"" }
     put_text(mut w, lead)
     match w.settings.names {
@@ -268,8 +268,8 @@ impl Writer[Out] {
     w.comma = false
     put_text(mut w, "\":")
   }
-  fn end_structure(w: mut Out) <alloc> { close(mut w, '}') }
-  fn case(w: mut Out, of: str, name: str, holds: bool) <alloc> {
+  fn end_structure(w: mut Out) <Alloc> { close(mut w, '}') }
+  fn case(w: mut Out, of: str, name: str, holds: bool) <Alloc> {
     match w.settings.cases {
       .key {
         start(mut w)
@@ -300,9 +300,9 @@ impl Writer[Out] {
       }
     }
   }
-  fn map(w: mut Out, size: Nat) <alloc> { open(mut w, '[') }
-  fn end_map(w: mut Out) <alloc> { close(mut w, ']') }
-  fn raw(w: mut Out, of: str, bytes: Slice[Byte]) <alloc> {
+  fn map(w: mut Out, size: Nat) <Alloc> { open(mut w, '[') }
+  fn end_map(w: mut Out) <Alloc> { close(mut w, ']') }
+  fn raw(w: mut Out, of: str, bytes: Slice[Byte]) <Alloc> {
     start(mut w)
     if of == "json" {
       match utf8(bytes) {
@@ -383,7 +383,7 @@ fn same_bytes(bytes: List[Byte], t: str) -> bool {
 }
 
 // The name of a field as `Out` writes it.
-fn written_name(name: str, camel: bool) -> str <alloc> {
+fn written_name(name: str, camel: bool) -> str <Alloc> {
   mut w = Out(settings: Json(cases: .key, names: .camel), bytes: text(), depth: 0, comma: false, tagged: false, opens: [], top: 0)
   if camel {
     camel_case(mut w, name)
@@ -394,21 +394,21 @@ fn written_name(name: str, camel: bool) -> str <alloc> {
 }
 
 impl Writer[Check] {
-  fn boolean(w: mut Check, value: bool) <alloc> { begin(mut w) }
-  fn signed(w: mut Check, value: Int) <alloc> { begin(mut w) }
-  fn unsigned(w: mut Check, value: u64) <alloc> { begin(mut w) }
-  fn text(w: mut Check, value: str) <alloc> { begin(mut w) }
-  fn nothing(w: mut Check) <alloc> { begin(mut w) }
-  fn absent(w: mut Check) <alloc> { begin(mut w) }
-  fn present(w: mut Check) <alloc> { begin(mut w) }
-  fn sequence(w: mut Check, size: Nat) <alloc> { deeper(mut w) }
-  fn end_sequence(w: mut Check) <alloc> { shallower(mut w) }
-  fn tuple(w: mut Check, size: Nat) <alloc> { deeper(mut w) }
-  fn end_tuple(w: mut Check) <alloc> { shallower(mut w) }
-  fn map(w: mut Check, size: Nat) <alloc> { deeper(mut w) }
-  fn end_map(w: mut Check) <alloc> { shallower(mut w) }
-  fn raw(w: mut Check, of: str, bytes: Slice[Byte]) <alloc> { begin(mut w) }
-  fn structure(w: mut Check, name: str, fields: Nat) <alloc> {
+  fn boolean(w: mut Check, value: bool) <Alloc> { begin(mut w) }
+  fn signed(w: mut Check, value: Int) <Alloc> { begin(mut w) }
+  fn unsigned(w: mut Check, value: u64) <Alloc> { begin(mut w) }
+  fn text(w: mut Check, value: str) <Alloc> { begin(mut w) }
+  fn nothing(w: mut Check) <Alloc> { begin(mut w) }
+  fn absent(w: mut Check) <Alloc> { begin(mut w) }
+  fn present(w: mut Check) <Alloc> { begin(mut w) }
+  fn sequence(w: mut Check, size: Nat) <Alloc> { deeper(mut w) }
+  fn end_sequence(w: mut Check) <Alloc> { shallower(mut w) }
+  fn tuple(w: mut Check, size: Nat) <Alloc> { deeper(mut w) }
+  fn end_tuple(w: mut Check) <Alloc> { shallower(mut w) }
+  fn map(w: mut Check, size: Nat) <Alloc> { deeper(mut w) }
+  fn end_map(w: mut Check) <Alloc> { shallower(mut w) }
+  fn raw(w: mut Check, of: str, bytes: Slice[Byte]) <Alloc> { begin(mut w) }
+  fn structure(w: mut Check, name: str, fields: Nat) <Alloc> {
     if w.held {
       w.held = false
       push(mut w.frames, Beside(depth: saturating_add(w.depth, 1), of: w.of, case: w.case, below: w.top))
@@ -418,7 +418,7 @@ impl Writer[Check] {
       deeper(mut w)
     }
   }
-  fn field(w: mut Check, name: str) <alloc> {
+  fn field(w: mut Check, name: str) <Alloc> {
     m = w.top
     if m > 0 and m <= w.frames.size {
       frame = w.frames[m - 1]
@@ -428,7 +428,7 @@ impl Writer[Check] {
       }
     }
   }
-  fn end_structure(w: mut Check) <alloc> {
+  fn end_structure(w: mut Check) <Alloc> {
     m = w.top
     if m > 0 and m <= w.frames.size {
       frame = w.frames[m - 1]
@@ -436,7 +436,7 @@ impl Writer[Check] {
     }
     shallower(mut w)
   }
-  fn case(w: mut Check, of: str, name: str, holds: bool) <alloc> {
+  fn case(w: mut Check, of: str, name: str, holds: bool) <Alloc> {
     begin(mut w)
     if holds {
       w.held = true
@@ -446,7 +446,7 @@ impl Writer[Check] {
   }
 }
 
-fn clash_in[T: Serialize](value: T, json: Json) -> Option[Clash] <alloc> {
+fn clash_in[T: Serialize](value: T, json: Json) -> Option[Clash] <Alloc> {
   match json.cases {
     .key { Option.none }
     .tag(t) {
@@ -461,32 +461,32 @@ fn clash_in[T: Serialize](value: T, json: Json) -> Option[Clash] <alloc> {
   }
 }
 
-fn render[T: Serialize](value: T, json: Json) -> str <alloc> {
+fn render[T: Serialize](value: T, json: Json) -> str <Alloc> {
   mut w = Out(settings: json, bytes: text(), depth: 0, comma: false, tagged: false, opens: [], top: 0)
   write(value, mut w)
   finish(take w.bytes)
 }
 
-pub fn to_json_as[T: Serialize](value: T, json: Json) -> Result[str, Clash] <alloc> {
+pub fn to_json_as[T: Serialize](value: T, json: Json) -> Result[str, Clash] <Alloc> {
   match clash_in(value, json) {
     .none { Result.ok(render(value, json)) }
     .some(c) { Result.err(c) }
   }
 }
 
-pub fn to_json[T: Serialize](value: T) -> str <alloc> {
+pub fn to_json[T: Serialize](value: T) -> str <Alloc> {
   render(value, Json(cases: .key, names: .written))
 }
 
 // A text as a string of JSON, between its quotes.
-pub fn json_string(s: str) -> str <alloc> {
+pub fn json_string(s: str) -> str <Alloc> {
   mut w = Out(settings: Json(cases: .key, names: .written), bytes: text(), depth: 0, comma: false, tagged: false, opens: [], top: 0)
   quote(mut w, s)
   finish(take w.bytes)
 }
 
 // The name of a field as `to_json_as` writes it with the settings.
-pub fn written_member(name: str, json: Json) -> str <alloc> {
+pub fn written_member(name: str, json: Json) -> str <Alloc> {
   camel = match json.names {
     .written { false }
     .camel { true }
@@ -761,7 +761,7 @@ fn frame_at(frames: List[Frame], at: Nat) -> Frame {
 // JSON value, and stops at the first place that is `target` or beyond, where
 // it says which containers are open. The containers are kept as the byte that
 // opened each, so a value that holds none asks for no memory.
-fn walk(b: Slice[Byte], start: Nat, target: Nat) -> Result[Walk, Bad] <alloc> {
+fn walk(b: Slice[Byte], start: Nat, target: Nat) -> Result[Walk, Bad] <Alloc> {
   mut frames: List[Frame] = []
   mut top: Nat = 0
   mut key: Nat = 0
@@ -864,7 +864,7 @@ fn walk(b: Slice[Byte], start: Nat, target: Nat) -> Result[Walk, Bad] <alloc> {
 
 // The end of the value that starts at `start`, which is checked to be one
 // whole JSON value.
-fn scan(b: Slice[Byte], start: Nat) -> Result[Nat, Bad] <alloc> {
+fn scan(b: Slice[Byte], start: Nat) -> Result[Nat, Bad] <Alloc> {
   match walk(b, start, saturating_add(b.size, 1)) {
     .ok(w) {
       match w.bad {
@@ -890,7 +890,7 @@ fn member(b: Slice[Byte], at: Nat) -> Result[Nat, Bad] {
 }
 
 // A character of the number `code`, as bytes.
-fn put_char(to: mut List[Byte], code: u32) <alloc> {
+fn put_char(to: mut List[Byte], code: u32) <Alloc> {
   if code < 128 {
     push(mut to, code)
   } else if code < 2048 {
@@ -910,7 +910,7 @@ fn put_char(to: mut List[Byte], code: u32) <alloc> {
 
 // Takes the bytes of a string that `quoted` checked from `at` to `end`, with
 // its escapes undone.
-fn unescape(b: Slice[Byte], at: Nat, end: Nat) -> List[Byte] <alloc> {
+fn unescape(b: Slice[Byte], at: Nat, end: Nat) -> List[Byte] <Alloc> {
   mut acc: List[Byte] = []
   mut i = saturating_add(at, 1)
   loop k in 0..b.size {
@@ -955,7 +955,7 @@ fn unescape(b: Slice[Byte], at: Nat, end: Nat) -> List[Byte] <alloc> {
 
 // The text that the string at `at`, which ends at `end`, stands for. A string
 // with nothing to undo is a piece of the input, so nothing is copied for it.
-fn text_at(b: Slice[Byte], q: Quoted, at: Nat) -> str <alloc> {
+fn text_at(b: Slice[Byte], q: Quoted, at: Nat) -> str <Alloc> {
   lo = saturating_add(at, 1)
   hi = saturating_sub(q.end, 1)
   if not q.escaped and lo <= hi and hi <= b.size {
@@ -1000,7 +1000,7 @@ fn written_camel(name: List[Byte]) -> (bool, bool) {
 // field that is written as the member's name, with each upper case letter read
 // as a `_` and the letter in lower case. A member that is not a name that is
 // written is given with a space before it, which is no name of a field.
-fn field_name(b: Slice[Byte], q: Quoted, at: Nat) -> str <alloc> {
+fn field_name(b: Slice[Byte], q: Quoted, at: Nat) -> str <Alloc> {
   lo = saturating_add(at, 1)
   hi = saturating_sub(q.end, 1)
   if not q.escaped and lo <= hi and hi <= b.size {
@@ -1028,14 +1028,14 @@ fn field_name(b: Slice[Byte], q: Quoted, at: Nat) -> str <alloc> {
 
 // The path to the place `at`, which is the way to the value there from the
 // top, as `tools[2].timeout`.
-fn path_at(b: Slice[Byte], at: Nat) -> str <alloc> {
+fn path_at(b: Slice[Byte], at: Nat) -> str <Alloc> {
   match walk(b, skip_space(b, 0), at) {
     .ok(w) { render_path(b, w) }
     .err(e) { "" }
   }
 }
 
-fn put_member(b: Slice[Byte], to: mut List[Byte], kind: Byte, key: Nat, index: Nat) <alloc> {
+fn put_member(b: Slice[Byte], to: mut List[Byte], kind: Byte, key: Nat, index: Nat) <Alloc> {
   if kind == '{' {
     match quoted(b, key) {
       .ok(q) {
@@ -1053,7 +1053,7 @@ fn put_member(b: Slice[Byte], to: mut List[Byte], kind: Byte, key: Nat, index: N
   }
 }
 
-fn render_path(b: Slice[Byte], w: Walk) -> str <alloc> {
+fn render_path(b: Slice[Byte], w: Walk) -> str <Alloc> {
   // The open containers, innermost first.
   mut chain: List[Nat] = []
   mut t = w.top
@@ -1093,19 +1093,19 @@ fn place(b: Slice[Byte], at: Nat) -> (Nat, Nat) {
   (line, saturating_add(saturating_sub(at, row), 1))
 }
 
-fn read_error(b: Slice[Byte], bad: Bad) -> ReadError <alloc> {
+fn read_error(b: Slice[Byte], bad: Bad) -> ReadError <Alloc> {
   (line, column) = place(b, bad.at)
   ReadError(path: path_at(b, bad.at), problem: bad.problem, line: line, column: column)
 }
 
-fn grown_nat(items: Slice[Nat], item: Nat) -> Slice[Nat] <alloc> {
+fn grown_nat(items: Slice[Nat], item: Nat) -> Slice[Nat] <Alloc> {
   mut acc: List[Nat] = []
   loop i in 0..items.size { push(mut acc, items[i]) }
   push(mut acc, item)
   freeze(take acc)
 }
 
-fn grown_byte(items: Slice[Byte], item: Byte) -> Slice[Byte] <alloc> {
+fn grown_byte(items: Slice[Byte], item: Byte) -> Slice[Byte] <Alloc> {
   mut acc: List[Byte] = []
   loop i in 0..items.size { push(mut acc, items[i]) }
   push(mut acc, item)
@@ -1145,7 +1145,7 @@ fn tag_at(r: In) -> Nat {
 }
 
 // The reader with the tag of a case that is open at `at`.
-fn tagged(r: take In, at: Nat) -> Result[In, Bad] <alloc> {
+fn tagged(r: take In, at: Nat) -> Result[In, Bad] <Alloc> {
   mut w = r
   w.tags = grown_nat(w.tags, at)
   Result.ok(w)
@@ -1173,7 +1173,7 @@ fn top_closes(r: In) -> bool {
 }
 
 // The reader with the innermost case not taking a `}` to close.
-fn top_not_closing(r: mut In) <alloc> {
+fn top_not_closing(r: mut In) <Alloc> {
   n = saturating_sub(r.cases, 1)
   if r.cases == 0 {
   } else if n < 64 {
@@ -1218,31 +1218,31 @@ pub struct In {
   tags: Slice[Nat]
 }
 
-fn failed_bool(r: In, bad: Bad) -> Result[bool, ReadError] <alloc> {
+fn failed_bool(r: In, bad: Bad) -> Result[bool, ReadError] <Alloc> {
   Result.err(read_error(r.bytes, bad))
 }
 
-fn failed_i64(r: In, bad: Bad) -> Result[Int, ReadError] <alloc> {
+fn failed_i64(r: In, bad: Bad) -> Result[Int, ReadError] <Alloc> {
   Result.err(read_error(r.bytes, bad))
 }
 
-fn failed_u64(r: In, bad: Bad) -> Result[u64, ReadError] <alloc> {
+fn failed_u64(r: In, bad: Bad) -> Result[u64, ReadError] <Alloc> {
   Result.err(read_error(r.bytes, bad))
 }
 
-fn failed_str(r: In, bad: Bad) -> Result[str, ReadError] <alloc> {
+fn failed_str(r: In, bad: Bad) -> Result[str, ReadError] <Alloc> {
   Result.err(read_error(r.bytes, bad))
 }
 
-fn failed_bytes(r: In, bad: Bad) -> Result[Slice[Byte], ReadError] <alloc> {
+fn failed_bytes(r: In, bad: Bad) -> Result[Slice[Byte], ReadError] <Alloc> {
   Result.err(read_error(r.bytes, bad))
 }
 
-fn failed_unit(r: In, bad: Bad) -> Result[(), ReadError] <alloc> {
+fn failed_unit(r: In, bad: Bad) -> Result[(), ReadError] <Alloc> {
   Result.err(read_error(r.bytes, bad))
 }
 
-fn failed_name(r: In, bad: Bad) -> Result[Option[str], ReadError] <alloc> {
+fn failed_name(r: In, bad: Bad) -> Result[Option[str], ReadError] <Alloc> {
   Result.err(read_error(r.bytes, bad))
 }
 
@@ -1254,7 +1254,7 @@ fn ends_value(c: Byte) -> bool {
 // Where the value that is asked for starts, past what comes before it: the
 // `,` between two elements of a tuple, and the `"value":` of a case that holds
 // a value and is written with a tag.
-fn value_start(r: In) -> Result[Nat, Bad] <alloc> {
+fn value_start(r: In) -> Result[Nat, Bad] <Alloc> {
   b = r.bytes
   a = skip_space(b, r.at)
   c = byte(b, a)
@@ -1344,7 +1344,7 @@ fn whole(b: Slice[Byte], a: Nat, of: str) -> Result[Whole, Bad] {
   }
 }
 
-fn literal(r: mut In, a: Nat, w: str, wanted: str) -> Result[(), ReadError] <alloc> {
+fn literal(r: mut In, a: Nat, w: str, wanted: str) -> Result[(), ReadError] <Alloc> {
   match word(r.bytes, a, w) {
     .ok(e) {
       moved(mut r, e, a)
@@ -1357,7 +1357,7 @@ fn literal(r: mut In, a: Nat, w: str, wanted: str) -> Result[(), ReadError] <all
   }
 }
 
-fn pushed(r: take In, form: 0..2) -> Result[In, Bad] <alloc> {
+fn pushed(r: take In, form: 0..2) -> Result[In, Bad] <Alloc> {
   mut w = r
   n = w.cases
   if n < 64 {
@@ -1380,7 +1380,7 @@ struct Found {
 // Looks for the member named `tag` among the members of the object that opens
 // at `open`, in any place, passing over the others. It gives the `missing` of
 // the tag at the `}` that ends an object that has none.
-fn find_tag(b: Slice[Byte], open: Nat, tag: str) -> Result[Found, Bad] <alloc> {
+fn find_tag(b: Slice[Byte], open: Nat, tag: str) -> Result[Found, Bad] <Alloc> {
   mut at = skip_space(b, saturating_add(open, 1))
   mut first = true
   loop k in 0..saturating_add(b.size, 1) {
@@ -1417,7 +1417,7 @@ fn find_tag(b: Slice[Byte], open: Nat, tag: str) -> Result[Found, Bad] <alloc> {
 }
 
 impl Reader[In] {
-  fn boolean(r: mut In) -> Result[bool, ReadError] <alloc> {
+  fn boolean(r: mut In) -> Result[bool, ReadError] <Alloc> {
     match value_start(r) {
       .err(e) { failed_bool(r, e) }
       .ok(a) {
@@ -1451,7 +1451,7 @@ impl Reader[In] {
       }
     }
   }
-  fn signed(r: mut In) -> Result[Int, ReadError] <alloc> {
+  fn signed(r: mut In) -> Result[Int, ReadError] <Alloc> {
     match value_start(r) {
       .err(e) { failed_i64(r, e) }
       .ok(a) {
@@ -1481,7 +1481,7 @@ impl Reader[In] {
       }
     }
   }
-  fn unsigned(r: mut In) -> Result[u64, ReadError] <alloc> {
+  fn unsigned(r: mut In) -> Result[u64, ReadError] <Alloc> {
     match value_start(r) {
       .err(e) { failed_u64(r, e) }
       .ok(a) {
@@ -1502,7 +1502,7 @@ impl Reader[In] {
       }
     }
   }
-  fn text(r: mut In) -> Result[str, ReadError] <alloc> {
+  fn text(r: mut In) -> Result[str, ReadError] <Alloc> {
     match value_start(r) {
       .err(e) { failed_str(r, e) }
       .ok(a) {
@@ -1524,7 +1524,7 @@ impl Reader[In] {
       }
     }
   }
-  fn nothing(r: mut In) -> Result[(), ReadError] <alloc> {
+  fn nothing(r: mut In) -> Result[(), ReadError] <Alloc> {
     match value_start(r) {
       .err(e) { failed_unit(r, e) }
       .ok(a) {
@@ -1533,7 +1533,7 @@ impl Reader[In] {
       }
     }
   }
-  fn present(r: mut In) -> Result[bool, ReadError] <alloc> {
+  fn present(r: mut In) -> Result[bool, ReadError] <Alloc> {
     match value_start(r) {
       .err(e) { failed_bool(r, e) }
       .ok(a) {
@@ -1555,7 +1555,7 @@ impl Reader[In] {
       }
     }
   }
-  fn sequence(r: mut In) -> Result[(), ReadError] <alloc> {
+  fn sequence(r: mut In) -> Result[(), ReadError] <Alloc> {
     match value_start(r) {
       .err(e) { failed_unit(r, e) }
       .ok(a) {
@@ -1569,7 +1569,7 @@ impl Reader[In] {
       }
     }
   }
-  fn more(r: mut In) -> Result[bool, ReadError] <alloc> {
+  fn more(r: mut In) -> Result[bool, ReadError] <Alloc> {
     b = r.bytes
     a = skip_space(b, r.at)
     c = byte(b, a)
@@ -1592,7 +1592,7 @@ impl Reader[In] {
       failed_bool(r, malformed(a))
     }
   }
-  fn tuple(r: mut In, size: Nat) -> Result[(), ReadError] <alloc> {
+  fn tuple(r: mut In, size: Nat) -> Result[(), ReadError] <Alloc> {
     match value_start(r) {
       .err(e) { failed_unit(r, e) }
       .ok(a) {
@@ -1606,7 +1606,7 @@ impl Reader[In] {
       }
     }
   }
-  fn end_tuple(r: mut In) -> Result[(), ReadError] <alloc> {
+  fn end_tuple(r: mut In) -> Result[(), ReadError] <Alloc> {
     a = skip_space(r.bytes, r.at)
     c = byte(r.bytes, a)
     if c == ']' {
@@ -1620,7 +1620,7 @@ impl Reader[In] {
       failed_unit(r, malformed(a))
     }
   }
-  fn structure(r: mut In, name: str) -> Result[(), ReadError] <alloc> {
+  fn structure(r: mut In, name: str) -> Result[(), ReadError] <Alloc> {
     if r.pending {
       moved(mut r, r.at, r.mark)
       top_not_closing(mut r)
@@ -1640,7 +1640,7 @@ impl Reader[In] {
       }
     }
   }
-  fn field(r: mut In) -> Result[Option[str], ReadError] <alloc> {
+  fn field(r: mut In) -> Result[Option[str], ReadError] <Alloc> {
     b = r.bytes
     tag = tag_at(r)
     mut at = r.at
@@ -1696,7 +1696,7 @@ impl Reader[In] {
     moved(mut r, r.at, at)
     failed_name(r, malformed(at))
   }
-  fn unknown(r: mut In, name: str) -> Result[(), ReadError] <alloc> {
+  fn unknown(r: mut In, name: str) -> Result[(), ReadError] <Alloc> {
     // The member as the text has it, which is not `name` when that was made
     // from it.
     given = match quoted(r.bytes, r.mark) {
@@ -1728,7 +1728,7 @@ impl Reader[In] {
       }
     }
   }
-  fn case(r: mut In, of: str) -> Result[str, ReadError] <alloc> {
+  fn case(r: mut In, of: str) -> Result[str, ReadError] <Alloc> {
     match value_start(r) {
       .err(e) { failed_str(r, e) }
       .ok(a) {
@@ -1832,7 +1832,7 @@ impl Reader[In] {
       }
     }
   }
-  fn end_case(r: mut In) -> Result[(), ReadError] <alloc> {
+  fn end_case(r: mut In) -> Result[(), ReadError] <Alloc> {
     closes = top_closes(r)
     empty = r.pending
     tag = tag_at(r)
@@ -1900,7 +1900,7 @@ impl Reader[In] {
       failed_unit(r, malformed(at))
     }
   }
-  fn raw(r: mut In, of: str) -> Result[Slice[Byte], ReadError] <alloc> {
+  fn raw(r: mut In, of: str) -> Result[Slice[Byte], ReadError] <Alloc> {
     match value_start(r) {
       .err(e) { failed_bytes(r, e) }
       .ok(a) {
@@ -1948,14 +1948,14 @@ impl Reader[In] {
       }
     }
   }
-  fn fail(r: mut In, problem: Problem) -> ReadError <alloc> {
+  fn fail(r: mut In, problem: Problem) -> ReadError <Alloc> {
     read_error(r.bytes, Bad(at: r.mark, problem: problem))
   }
 }
 
 // Looks in the members of the object from `from`, after the value of a member
 // named `name`, for another of that name, and gives it as `twice` at its name.
-fn again(b: Slice[Byte], from: Nat, name: str) -> Option[Bad] <alloc> {
+fn again(b: Slice[Byte], from: Nat, name: str) -> Option[Bad] <Alloc> {
   mut at = from
   loop k in 0..b.size {
     at = skip_space(b, at)
@@ -1990,7 +1990,7 @@ pub fn json_in(text: str) -> In {
 
 // Whether the reader is at the end of its text, as one value is read from
 // it, with nothing but space after.
-pub fn json_ended(r: In) -> Result[(), ReadError] <alloc> {
+pub fn json_ended(r: In) -> Result[(), ReadError] <Alloc> {
   a = skip_space(r.bytes, r.at)
   if a < r.bytes.size {
     Result.err(read_error(r.bytes, malformed(a)))
@@ -2000,15 +2000,15 @@ pub fn json_ended(r: In) -> Result[(), ReadError] <alloc> {
 }
 
 pub trait FromJson[T] {
-  fn from_json_as(text: str, json: Json; unknown: Unknown = .ignore) -> Result[T, ReadError] <alloc>
-  fn from_json(text: str) -> Result[T, ReadError] <alloc>
+  fn from_json_as(text: str, json: Json; unknown: Unknown = .ignore) -> Result[T, ReadError] <Alloc>
+  fn from_json(text: str) -> Result[T, ReadError] <Alloc>
 }
 
 impl[T] FromJson[T]
   requires Deserialize[T]
   requires Discard[T]
 {
-  fn from_json_as(text: str, json: Json; unknown: Unknown) -> Result[T, ReadError] <alloc> {
+  fn from_json_as(text: str, json: Json; unknown: Unknown) -> Result[T, ReadError] <Alloc> {
     bytes = text.bytes
     mut r = In(bytes: bytes, at: 0, mark: 0, json: json, unknown: unknown, forms: 0, deep: [], cases: 0, pending: false, tags: [])
     result: Result[T, ReadError] = read(mut r)
@@ -2024,7 +2024,7 @@ impl[T] FromJson[T]
       }
     }
   }
-  fn from_json(text: str) -> Result[T, ReadError] <alloc> {
+  fn from_json(text: str) -> Result[T, ReadError] <Alloc> {
     from_json_as(text, Json(cases: .key, names: .written))
   }
 }
@@ -2040,7 +2040,7 @@ pub fn raw_text(raw: RawJson) -> str { raw.text }
 
 // The text of one whole JSON value, with the space round it left out, or where
 // the bytes are not one.
-fn whole_value(bytes: Slice[Byte]) -> Result[str, Bad] <alloc> {
+fn whole_value(bytes: Slice[Byte]) -> Result[str, Bad] <Alloc> {
   a = skip_space(bytes, 0)
   match scan(bytes, a) {
     .err(e) { Result.err(e) }
@@ -2063,7 +2063,7 @@ fn whole_value(bytes: Slice[Byte]) -> Result[str, Bad] <alloc> {
 // A `RawJson` of the text, which is checked to be one whole JSON value, with
 // the space round it left out, as it is when it is read. A text that is not
 // gives the error that reading it gives.
-pub fn raw_json(text: str) -> Result[RawJson, ReadError] <alloc> {
+pub fn raw_json(text: str) -> Result[RawJson, ReadError] <Alloc> {
   bytes = text.bytes
   match whole_value(bytes) {
     .ok(t) { Result.ok(RawJson(text: t)) }
@@ -2072,13 +2072,13 @@ pub fn raw_json(text: str) -> Result[RawJson, ReadError] <alloc> {
 }
 
 impl Serialize[RawJson] {
-  fn write[W: Writer](value: RawJson, to: mut W) <alloc> {
+  fn write[W: Writer](value: RawJson, to: mut W) <Alloc> {
     Writer.raw(mut to, "json", value.text.bytes)
   }
 }
 
 impl Deserialize[RawJson] {
-  fn read[R: Reader](from: mut R) -> Result[RawJson, ReadError] <alloc> {
+  fn read[R: Reader](from: mut R) -> Result[RawJson, ReadError] <Alloc> {
     got = Reader.raw(mut from, "json")
     read: Result[RawJson, ReadError] = match got {
       .err(e) { Result.err(e) }
@@ -2100,7 +2100,7 @@ impl Deserialize[RawJson] {
 // What the error says, as `1:57: tools[2].timeout: expected a whole number,
 // found a text`: the line and the column, the path when there is one, and the
 // problem.
-pub fn describe(e: ReadError) -> str <alloc> {
+pub fn describe(e: ReadError) -> str <Alloc> {
   what = match e.problem {
     .malformed { "not valid JSON" }
     .missing(n) { "missing `{n}`" }

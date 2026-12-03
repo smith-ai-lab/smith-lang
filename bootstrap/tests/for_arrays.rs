@@ -56,7 +56,7 @@ fn ramp_and_doubled_give_the_arrays_the_page_says() {
     let source = with_header(
         "fn ramp() -> [4]f32 { for i { float(i) } }\n\n\
          fn doubled(a: [3]f32) -> [3]f32 { for i { a[i] * 2.0 } }\n\n\
-         fn main() <console, alloc> {\n  print(\"{ramp()}\")\n  print(\"{doubled([1.0, 2.0, 3.0])}\")\n}\n"
+         fn main() <Console, Alloc> {\n  print(\"{ramp()}\")\n  print(\"{doubled([1.0, 2.0, 3.0])}\")\n}\n"
             .to_string(),
     );
     assert_eq!(
@@ -164,13 +164,13 @@ fn built(g: &mut Gen) -> Built {
     let (a0, a1, s) = (list(&arrays.a[0]), list(&arrays.a[1]), list(&arrays.s));
     let source = if stated {
         format!(
-            "\nfn build(a0: [{n}]u8, a1: [{n}]u8, s: [{m}]u8) -> [{n}]u64 {{ for i {{ {e} }} }}\n\nfn main() <console, alloc> {{\n  print(\"{{build({a0}, {a1}, {s})}}\")\n}}\n",
+            "\nfn build(a0: [{n}]u8, a1: [{n}]u8, s: [{m}]u8) -> [{n}]u64 {{ for i {{ {e} }} }}\n\nfn main() <Console, Alloc> {{\n  print(\"{{build({a0}, {a1}, {s})}}\")\n}}\n",
             m = n + 1,
             e = written(&block)
         )
     } else {
         format!(
-            "\nfn main() <console, alloc> {{\n  a0: [{n}]u8 = {a0}\n  a1: [{n}]u8 = {a1}\n  s: [{m}]u8 = {s}\n  r = for i {{ {e} }}\n  print(\"{{r}}\")\n}}\n",
+            "\nfn main() <Console, Alloc> {{\n  a0: [{n}]u8 = {a0}\n  a1: [{n}]u8 = {a1}\n  s: [{m}]u8 = {s}\n  r = for i {{ {e} }}\n  print(\"{{r}}\")\n}}\n",
             m = n + 1,
             e = written(&block)
         )
@@ -245,14 +245,14 @@ fn an_index_takes_its_size_from_each_array_read_at_it_alone_and_from_the_stated_
             let ones = |n: usize| format!("[{}]", vec!["1"; n].join(", "));
             let (signature, end) = match stated {
                 Some(r) => (format!(" -> [{r}]u16"), String::new()),
-                None => (" <console, alloc>".to_string(), String::new()),
+                None => (" <Console, Alloc>".to_string(), String::new()),
             };
             let body = match stated {
                 Some(_) => format!("for {index} {{ {block} }}"),
                 None => format!("\n  x = for {index} {{ {block} }}\n  print(\"{{x}}\")\n"),
             };
             let source = with_header(format!(
-                "\nfn f(a: [{p}]u8, b: [{q}]u8){signature} {{ {body}{end}}}\n\nfn main() <console, alloc> {{\n  y = f({}, {})\n  print(\"done\")\n}}\n",
+                "\nfn f(a: [{p}]u8, b: [{q}]u8){signature} {{ {body}{end}}}\n\nfn main() <Console, Alloc> {{\n  y = f({}, {})\n  print(\"done\")\n}}\n",
                 ones(p),
                 ones(q)
             ));
@@ -300,7 +300,7 @@ fn an_index_in_arithmetic_takes_no_size_and_its_read_is_proven_in_range_or_refus
             let xs = format!("[{}]", vec!["1"; m].join(", "));
             if unstated {
                 let source = with_header(format!(
-                    "\nfn main() <console, alloc> {{\n  x: [{m}]u8 = {xs}\n  y = for j {{ x[j + {d}] }}\n  print(\"{{y}}\")\n}}\n"
+                    "\nfn main() <Console, Alloc> {{\n  x: [{m}]u8 = {xs}\n  y = for j {{ x[j + {d}] }}\n  print(\"{{y}}\")\n}}\n"
                 ));
                 let errors = check(source.as_bytes()).expect_err(&source);
                 assert!(
@@ -310,7 +310,7 @@ fn an_index_in_arithmetic_takes_no_size_and_its_read_is_proven_in_range_or_refus
                 return;
             }
             let source = with_header(format!(
-                "\nfn shifted(x: [{m}]u8) -> [{r}]u8 {{ for j {{ x[j + {d}] }} }}\n\nfn main() <console, alloc> {{\n  print(\"{{shifted({xs})}}\")\n}}\n"
+                "\nfn shifted(x: [{m}]u8) -> [{r}]u8 {{ for j {{ x[j + {d}] }} }}\n\nfn main() <Console, Alloc> {{\n  print(\"{{shifted({xs})}}\")\n}}\n"
             ));
             match check(source.as_bytes()) {
                 Ok(_) => assert!(r + d <= m, "for\n{source}"),
@@ -332,14 +332,14 @@ fn an_index_in_arithmetic_takes_no_size_and_its_read_is_proven_in_range_or_refus
 /// not.
 fn a_block_that_needs_an_effect_other_than_alloc_is_refused() {
     let calls: &[(&str, &str, &str, &str)] = &[
-        ("std.time (now, time)", "time", "now", "{ t = now()\n 1 }"),
-        ("std.console (console, print)", "console", "print", "{ print(\"a\")\n 1 }"),
-        ("std.console (console)", "alloc", "", "{ t = \"{i}\"\n t.size }"),
+        ("std.time (Time, now)", "Time", "now", "{ t = now()\n 1 }"),
+        ("std.console (Console, print)", "Console", "print", "{ print(\"a\")\n 1 }"),
+        ("std.console (Console)", "Alloc", "", "{ t = \"{i}\"\n t.size }"),
     ];
     for &(module, effect, callee, block) in calls {
         let source = with_header(format!(
-            "use {module}\n\nfn f() -> [3]Nat <{effect}, alloc> {{ for i {block} }}\n\nfn main() <{effect}, console, alloc> {{\n  x = f()\n  print(\"done\")\n}}\n"
-        ).replace("<alloc, alloc>", "<alloc>").replace("<alloc, console, alloc>", "<console, alloc>"));
+            "use {module}\n\nfn f() -> [3]Nat <{effect}, Alloc> {{ for i {block} }}\n\nfn main() <{effect}, Console, Alloc> {{\n  x = f()\n  print(\"done\")\n}}\n"
+        ).replace("<Alloc, Alloc>", "<Alloc>").replace("<Alloc, Console, Alloc>", "<Console, Alloc>"));
         match check(source.as_bytes()) {
             Ok(_) => assert!(callee.is_empty(), "for\n{source}"),
             Err(errors) => {

@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 struct Cat {
   name: str
@@ -18,7 +18,7 @@ fn name_of(p: Pet) -> str {
   }
 }
 
-fn main() <console> {
+fn main() <Console> {
   print(name_of(.cat(Cat(name: "Tom"))))
   print(name_of(.stray("Rex")))
   print(name_of(Pet.none))

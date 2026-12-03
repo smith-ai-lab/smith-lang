@@ -344,20 +344,20 @@ fn may_hold(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
     any
 }
 
-/// The effects whose handles a value of the type holds: `net` for a connection,
-/// a listener, or a socket, and `fs` for a `ReadFile` or a `WriteFile`.
+/// The effects whose handles a value of the type holds: `Net` for a connection,
+/// a listener, or a socket, and `Fs` for a `ReadFile` or a `WriteFile`.
 fn handle_effects(defs: &Defs, ty: &Ty) -> Vec<&'static str> {
     fn walk(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>, found: &mut Vec<&'static str>) {
         let parts: Vec<Ty> = match ty {
             Ty::Struct(s, _) if defs.handles.iter().any(|(h, _)| h == s) => {
-                if !found.contains(&"net") {
-                    found.push("net");
+                if !found.contains(&"Net") {
+                    found.push("Net");
                 }
                 return;
             }
             Ty::Struct(s, _) if defs.files.iter().any(|(h, _)| h == s) => {
-                if !found.contains(&"fs") {
-                    found.push("fs");
+                if !found.contains(&"Fs") {
+                    found.push("Fs");
                 }
                 return;
             }
@@ -2488,7 +2488,7 @@ impl<'a> Walk<'a> {
                         super::of_std(e.pos)
                             && matches!(
                                 super::written_name(&e.name),
-                                "net" | "fs" | "time" | "task"
+                                "Net" | "Fs" | "Time" | "Tasks"
                             )
                     })
                 })

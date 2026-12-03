@@ -31,7 +31,7 @@ pub const MACHINE: &[Test] = &[(
 /// The types the program indexes, and their implementations of `Index`: one
 /// whose `valid` is `true` and whose `at` gives an `Option`, one whose `valid`
 /// is a comparison of the index, and one for every key and value type.
-const TYPES: &str = "use std.console (console, print)
+const TYPES: &str = "use std.console (Console, print)
 
 struct Shelf {
   items: List[Byte]
@@ -76,14 +76,14 @@ struct Point {
   y: Byte
 }
 
-fn shown(o: Option[Byte]) -> str <alloc> {
+fn shown(o: Option[Byte]) -> str <Alloc> {
   match o {
     .some(v) { \"{v}\" }
     .none { \"-\" }
   }
 }
 
-fn y_of(o: Option[Point]) -> str <alloc> {
+fn y_of(o: Option[Point]) -> str <Alloc> {
   match o {
     .some(p) { \"{p.y}\" }
     .none { \"-\" }
@@ -132,7 +132,7 @@ fn list<T>(items: &[T], each: impl Fn(&T) -> String) -> String {
 
 /// The program, and what the model says it prints.
 fn program(t: &Indexing) -> (String, String) {
-    let mut main = String::from("fn main() <console, alloc> {\n");
+    let mut main = String::from("fn main() <Console, Alloc> {\n");
     let mut said = String::new();
     let shown = |v: Option<&u8>| v.map_or("-".to_string(), |v| v.to_string());
     main += &format!("  s = Shelf(items: {})\n", list(&t.items, |b| b.to_string()));
@@ -209,7 +209,7 @@ fn guarded(t: &Guarded) -> (String, Option<(Pos, &'static str)>) {
     let before = format!("{head}{open}");
     let name = if t.of_byte { "n" } else { "p" };
     let close = if t.guard.is_some() { " } else { 0 }" } else { "" };
-    let main = "fn main() <console, alloc> {\n  print(\"{read(Pair(a: 1, b: 2), 3, 1)}\")\n}\n";
+    let main = "fn main() <Console, Alloc> {\n  print(\"{read(Pair(a: 1, b: 2), 3, 1)}\")\n}\n";
     let source = format!("{before}{name}[i]{close}\n}}\n\n{main}");
     let at = pos_after(&format!("{before}{name}"));
     let wanted = if t.of_byte {

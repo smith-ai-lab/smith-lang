@@ -135,11 +135,11 @@ const PRELUDE_LISTED: &[&str] = &[
     "FromFloat",
     "FromString",
     "FromArray",
-    "alloc",
-    "gpu",
-    "diverge",
-    "foreign",
-    "exec",
+    "Alloc",
+    "Gpu",
+    "Diverge",
+    "Foreign",
+    "Exec",
 ];
 
 /// The one type the prelude defines that the compiler builds so far.
@@ -411,7 +411,7 @@ fn start_function(file: &File) -> String {
     else {
         return String::new();
     };
-    let mut effects: Vec<&str> = vec!["console", "alloc"];
+    let mut effects: Vec<&str> = vec!["Console", "Alloc"];
     for (name, _) in &main.effects {
         if !effects.contains(&name.as_str()) {
             effects.push(name);
@@ -964,7 +964,7 @@ impl Signature {
             gives: Ty::Nothing,
             gives_param: None,
             gives_held: Vec::new(),
-            effects: vec![Effect::Named("console".to_string())],
+            effects: vec![Effect::Named("Console".to_string())],
             fn_effects: Vec::new(),
         }
     }
@@ -4306,8 +4306,8 @@ fn watched_net() -> &'static str {
                 "  Connection(handle: handle, opened: false, kept: true, host: \"\", port: 0)\n".to_string(),
             ),
             (
-                "fn system_listen_on(host: str, wanted: Port) -> Result[Listener, NetError] <alloc> {\n  port = number_of(wanted)\n".to_string(),
-                "fn system_listen_on(host: str, wanted: Port) -> Result[Listener, NetError] <alloc> {\n  port = number_of(wanted)\n  if watched() { return watched_listen_on(host, port) }\n".to_string(),
+                "fn system_listen_on(host: str, wanted: Port) -> Result[Listener, NetError] <Alloc> {\n  port = number_of(wanted)\n".to_string(),
+                "fn system_listen_on(host: str, wanted: Port) -> Result[Listener, NetError] <Alloc> {\n  port = number_of(wanted)\n  if watched() { return watched_listen_on(host, port) }\n".to_string(),
             ),
             (
                 "      if not on_windows() { wait_to_read(l.handle) }\n".to_string(),
@@ -4330,8 +4330,8 @@ fn watched_net() -> &'static str {
                 "  .ok(Connection(handle: fd, opened: true, kept: true, host: host, port: port))\n".to_string(),
             ),
             (
-                "fn system_read(c: Connection, most: 1..18446744073709551616) -> Result[Got, NetError] <alloc, task> {\n  if not c.opened { return .err(not_opened(address_text(c.host, c.port), \"read\", c.handle)) }\n".to_string(),
-                format!("fn system_read(c: Connection, most: 1..18446744073709551616) -> Result[Got, NetError] <alloc, task> {{\n  if not c.opened {{ return .err(not_opened(address_text(c.host, c.port), \"read\", c.handle)) }}\n  {read_stop}\n"),
+                "fn system_read(c: Connection, most: 1..18446744073709551616) -> Result[Got, NetError] <Alloc, Tasks> {\n  if not c.opened { return .err(not_opened(address_text(c.host, c.port), \"read\", c.handle)) }\n".to_string(),
+                format!("fn system_read(c: Connection, most: 1..18446744073709551616) -> Result[Got, NetError] <Alloc, Tasks> {{\n  if not c.opened {{ return .err(not_opened(address_text(c.host, c.port), \"read\", c.handle)) }}\n  {read_stop}\n"),
             ),
             (
                 "      if got == would_block() {\n        wait_to_read(c.handle)\n".to_string(),
@@ -4363,12 +4363,12 @@ fn watched_http() -> &'static str {
         let mut text = library_text("http").to_string();
         let additions = [
             (
-                "use std.net (Connection, Listener, NetError, accept, close, listen_on, net, read, stop, write)\n",
-                "use std.net (Connection, Listener, NetError, accept, close, kept_connection, listen_on, net, read, stop, write)\n",
+                "use std.net (Connection, Listener, Net, NetError, accept, close, listen_on, read, stop, write)\n",
+                "use std.net (Connection, Listener, Net, NetError, accept, close, kept_connection, listen_on, read, stop, write)\n",
             ),
             (
-                "fn serve_connection[T](c: Connection, body: fn() -> T <http>) <net, alloc, diverge>\n  requires Discard[T]\n{\n  loop {\n    if not serve_round(c, body) { break }\n  }\n}\n",
-                "fn serve_connection[T](c: take Connection, body: fn() -> T <http>) <net, alloc, diverge>\n  requires Discard[T]\n{\n  if not serve_round(c, body) {\n    close(take c)\n    return\n  }\n  kept = kept_connection(take c)\n  loop {\n    if not serve_round(kept, body) { break }\n  }\n  close(take kept)\n}\n",
+                "fn serve_connection[T](c: Connection, body: fn() -> T <Http>) <Net, Alloc, Diverge>\n  requires Discard[T]\n{\n  loop {\n    if not serve_round(c, body) { break }\n  }\n}\n",
+                "fn serve_connection[T](c: take Connection, body: fn() -> T <Http>) <Net, Alloc, Diverge>\n  requires Discard[T]\n{\n  if not serve_round(c, body) {\n    close(take c)\n    return\n  }\n  kept = kept_connection(take c)\n  loop {\n    if not serve_round(kept, body) { break }\n  }\n  close(take kept)\n}\n",
             ),
             (
                 "        _ = spawn {\n          serve_connection(c, body)\n          close(take c)\n        }\n",
@@ -9112,9 +9112,9 @@ impl<'a> Checker<'a> {
                     .collect();
                 let fix = written(f, &kept);
                 for (effect, at) in unused {
-                    // A function of the library lists `task` to be built for the
+                    // A function of the library lists `Tasks` to be built for the
                     // scheduler it runs under, though it asks nothing of it.
-                    if written_name(effect) == "task" && of_std(f.pos) {
+                    if written_name(effect) == "Tasks" && of_std(f.pos) {
                         continue;
                     }
                     let known = (self.unused_effects.iter())

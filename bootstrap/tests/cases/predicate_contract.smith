@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 fn lt(i: Byte, n: Byte) -> bool { i < n }
 fn roomy(i: Byte, n: Byte) -> bool { lt(i, n) and not (n == 0) }
@@ -21,6 +21,6 @@ fn plus(x: Byte) -> Byte
   x + 100
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{pick(3, 4)} {room(7)} {lt(1, 2)} {plus(5)}")
 }

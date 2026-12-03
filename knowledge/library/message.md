@@ -15,7 +15,7 @@ built:
 ```
 use std.message (Payload, text)
 
-fn greeting() -> Payload <alloc> {
+fn greeting() -> Payload <Alloc> {
   text("hello")
 }
 ```
@@ -31,7 +31,7 @@ A header is a name and a value, and each is a type that holds only what may be w
 ```
 use std.message (HeaderName, HeaderValue, header_name, header_value)
 
-fn language() -> (HeaderName, HeaderValue) <alloc> {
+fn language() -> (HeaderName, HeaderValue) <Alloc> {
   (header_name("Accept-Language"), header_value("en"))
 }
 ```
@@ -54,7 +54,7 @@ struct Item {
   id: u64
 }
 
-fn kinds(item: Item, page: Html) -> List[Payload] <alloc> {
+fn kinds(item: Item, page: Html) -> List[Payload] <Alloc> {
   [json(item), form([("name", "Ana Lee")]), text("hello"), html(page), bytes([137, 80], header_value("image/png"))]
 }
 ```

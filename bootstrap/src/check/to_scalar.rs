@@ -1257,7 +1257,7 @@ impl<'a> Lowering<'a> {
         any
     }
 
-    /// Ends each handle of `net`, and each file of `fs`, that a value holds, through
+    /// Ends each handle of `Net`, and each file of `Fs`, that a value holds, through
     /// the handler in force, where a task that was asked to end leaves.
     fn close_value(&mut self, out: &mut Out<'a>, ty: &Ty, values: &[form::Value]) {
         let defs = self.typed.defs;
@@ -1267,11 +1267,11 @@ impl<'a> Lowering<'a> {
         }
         let parts: Vec<Ty> = match ty {
             Ty::Struct(s, _) if let Some((_, end)) = defs.handles.iter().find(|(h, _)| h == s) => {
-                self.end_handle(out, "net", end, ty, values);
+                self.end_handle(out, "Net", end, ty, values);
                 return;
             }
             Ty::Struct(s, _) if let Some((_, end)) = defs.files.iter().find(|(h, _)| h == s) => {
-                self.end_handle(out, "fs", end, ty, values);
+                self.end_handle(out, "Fs", end, ty, values);
                 return;
             }
             Ty::Struct(s, args) => defs.fields[*s].iter().map(|t| t.subst(args)).collect(),

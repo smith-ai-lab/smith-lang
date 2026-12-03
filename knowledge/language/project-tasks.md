@@ -4,12 +4,12 @@ title: Project tasks
 description: A public function in project.smith, run by name, whose parameters are its command-line flags and whose effects say what it may do.
 status: partial
 built:
-  - "a public function of `project.smith`, read as the module `project` from the nearest `project.smith` at or above the folder the command runs in, built with `smith build <task>` and run with `smith <task> --<flag> <value>`, whose parameters of `str`, a whole number, `bool`, one with a default, and an `Option` are its flags, spelled as the parameter is, with a `bool` bare and one with a default or of type `Option` left out as the page says"
+  - "a public function of `project.smith`, read as the module `project` from the nearest `project.smith` at or above the folder the command runs in, built with `smith build <Tasks>` and run with `smith <Tasks> --<flag> <value>`, whose parameters of `str`, a whole number, `bool`, one with a default, and an `Option` are its flags, spelled as the parameter is, with a `bool` bare and one with a default or of type `Option` left out as the page says"
   - "a flag spelled another way, a flag given twice, a value that does not read as its parameter's type, and a missing required flag, each one error that names the flag, and a task that gives `.err(e)` printing `e` and ending with a status that is not 0"
   - "a task named as a command, refused where it is written"
   - "a parameter of a task written before or after the `;`, each one a flag"
   - "a name that is no command and no task, said as one of three errors: no `project.smith`, one that does not compile, or one with no task of that name"
-  - "`smith --watch <task>`, on Linux and macOS, which runs a task again after each change, as [Watching](command-line.md#watching) says, stops a task that carries `diverge` when the next run is built, and keeps the socket that a task listens on from one run to the next, so that no connection is refused or reset while the program is built again, and the old run, which is told it is closed by `accept` giving `.closed`, answers the first request of every connection it accepted, and closes each kept connection at its next read, which gives `.closed` from then on, at once for a connection that waits for its next request, so that it ends without being killed"
+  - "`smith --watch <Tasks>`, on Linux and macOS, which runs a task again after each change, as [Watching](command-line.md#watching) says, stops a task that carries `Diverge` when the next run is built, and keeps the socket that a task listens on from one run to the next, so that no connection is refused or reset while the program is built again, and the old run, which is told it is closed by `accept` giving `.closed`, answers the first request of every connection it accepted, and closes each kept connection at its next read, which gives `.closed` from then on, at once for a connection that waits for its next request, so that it ends without being killed"
   - "not `build` of `std.project` called from a task, `exec`, a parameter of another type, a task with more than six parameters that have a default, or a project that has grown into several packages, or a task watched on Windows"
 ---
 
@@ -18,7 +18,7 @@ built:
 A task is a public function in `project.smith`, run by name. `smith deploy --env staging` runs the task `deploy` with `env` set to `"staging"`.
 
 ```
-pub fn deploy(env: str) -> Result[(), DeployError] <fs, net, alloc> {
+pub fn deploy(env: str) -> Result[(), DeployError] <Fs, Net, Alloc> {
   binary = try build(package, target: .linux_x64)
   upload(binary, to: env)
 }
@@ -35,17 +35,17 @@ A task's parameters are named flags. `env` is the flag `--env`. A flag is spelle
 - There are no positional arguments on the command line, so every parameter of a task is a flag, whether it is written before the `;` or after it. `pub fn serve(port: 1..65536 = 8080)` runs as `smith serve --port 3000`.
 
 ```
-pub fn deploy(env: str, verbose: bool, region: str = "eu", note: Option[str]) -> Result[(), DeployError] <fs, net, alloc>
+pub fn deploy(env: str, verbose: bool, region: str = "eu", note: Option[str]) -> Result[(), DeployError] <Fs, Net, Alloc>
 ```
 
 `smith deploy --env staging` leaves out the other three flags. `smith deploy --env staging --verbose --region us` gives `verbose` and `region`.
 
 ## Its effects say what it may do
 
-A task declares its effects like any function. A task that runs another program needs the `exec` effect.
+A task declares its effects like any function. A task that runs another program needs the `Exec` effect.
 
 ```
-pub fn format_all() <exec>
+pub fn format_all() <Exec>
 ```
 
 ## Building in a task
@@ -53,7 +53,7 @@ pub fn format_all() <exec>
 `build` of `std.project` builds the package, as `smith build` does, and gives what it built.
 
 ```
-fn build(package: Package; target: Target, start: fn() = main) -> Result[Built, BuildError] <fs, alloc>
+fn build(package: Package; target: Target, start: fn() = main) -> Result[Built, BuildError] <Fs, Alloc>
 
 struct Built {
   target: Target
@@ -69,7 +69,7 @@ struct BuildError {
 - `target` is a case of `Target`, as `.linux_x64` or `.wasm`, and `start` is the function the executable starts at, which is `main` when none is given, as [Deployments](deployments.md) says.
 - A `Built` says where the executable was written, as `path`, and what was written with it, as `beside`: for `.wasm`, the file of JavaScript that loads the module. A task hands it on, as `upload(binary, to: env)` does above.
 - A `BuildError` holds what `smith build` would have printed, one text for each error, with its file, line, and column. A task that fails with one prints them and ends with a status that is not 0.
-- `build` carries `fs` and `alloc`, as it reads the sources and writes the executable, so a task that builds carries them.
+- `build` carries `Fs` and `Alloc`, as it reads the sources and writes the executable, so a task that builds carries them.
 
 ## A task that fails
 
@@ -77,9 +77,9 @@ A `Result` error prints its message and exits non-zero. When `deploy` above give
 
 ## Watching a task
 
-`smith --watch serve --port 9000` runs the task `serve` as `smith serve --port 9000` does, and runs it again each time a file it was built from changes, as [Watching](command-line.md#watching) says. A task that carries `diverge` never ends by itself, so it is the one kind of run that is not let end.
+`smith --watch serve --port 9000` runs the task `serve` as `smith serve --port 9000` does, and runs it again each time a file it was built from changes, as [Watching](command-line.md#watching) says. A task that carries `Diverge` never ends by itself, so it is the one kind of run that is not let end.
 
-- **A task that carries `diverge` is stopped** when the next run is built.
+- **A task that carries `Diverge` is stopped** when the next run is built.
 - **A socket the task listens on is kept by `smith --watch`** and given to the next run, which listens on the same address. A run that is stopped is told so by its listener: `accept` gives `.closed`, so `listen` takes no more connections, answers the first request of every connection it accepted, closes each kept connection at its next read, and returns, as [HTTP server](../library/http.md#where-the-requests-come-from) says. A connection made in the meantime waits in the socket for the next run, so a page loaded while the program is built again is answered, by one run or the other, and never refused.
 - **A kept connection goes to the next run.** Once a connection has answered a request, and once the run is told to stop, every read of it gives `.closed`, even one whose bytes are waiting, and a read that waits is woken to give it. So a connection that a browser keeps is closed at once, and a request sent on it after the run read its last is answered by no run, as RFC 9112 lets a server close a connection it kept. The browser sends the request again on a new connection, which waits in the socket for the new run.
 - **A run that does not end is killed.** A run that has not ended ten seconds after it was told to stop is killed, and `smith --watch` says so on standard error.
@@ -105,7 +105,7 @@ $ smith serve
 Built-in command names are reserved, so a task named `build` is a compile error.
 
 ```
-pub fn build() <fs>
+pub fn build() <Fs>
 ```
 
 ## A project that has grown
@@ -141,8 +141,8 @@ serving/
 | `--batch_size 64` | The parameter `batch_size`, spelled as it is in the source |
 | `verbose: bool` | A bare flag, `--verbose` |
 | `region: str = "eu"` or `note: Option[str]` | A flag that may be left out |
-| `<exec>` | The task may run another program |
-| `smith --watch name --flag value` | `smith name --flag value`, run again each time a file it was built from changes, with a task that carries `diverge` stopped and its sockets kept |
+| `<Exec>` | The task may run another program |
+| `smith --watch name --flag value` | `smith name --flag value`, run again each time a file it was built from changes, with a task that carries `Diverge` stopped and its sockets kept |
 | A task named like a built-in command | A compile error |
 | `smith name`, with no task `name` | The one reason: no `project.smith`, one that does not compile, or no such task |
 

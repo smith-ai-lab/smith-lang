@@ -7,19 +7,19 @@ built:
   - "`effect e { fn op(a: T = x) -> U }` declares an effect, and each operation is a function with no body that carries the effect, with the parameters, result, and defaults of any function, so a caller lists the effect, whether it calls the operation or a function that carries it, and a default may be left out of a call"
   - "`pub effect` in a module is imported with `use` by its name, and each operation by its own name, and an effect or an operation used with no import is refused as any name is"
   - "`pub` before an operation of an effect, which another module imports by its own name and calls, and an operation without it, refused in another module's `use` as any private name is, and refused in a handler written there with one error at the effect's name that lists the private operations"
-  - "`console` is declared by `std/console.smith` and `print` is its operation, built from its declaration with its defaults, which a program that reaches `main` with no handler has answered by the target and which a handler replaces"
+  - "`Console` is declared by `std/console.smith` and `print` is its operation, built from its declaration with its defaults, which a program that reaches `main` with no handler has answered by the target and which a handler replaces"
   - "the effect's name is a function that takes a lambda for each operation, each taking every parameter of the operation, and the body to run, and gives what the body gives"
-  - "`net` and `time` are declared by `std/net.smith` and `std/time.smith`, and a program that reaches `main` on Linux with no handler has each of their operations answered by the system, by a function of the module that asks the kernel for plain numbers and builds the `Result` or the handle from them, which a handler replaces"
+  - "`Net` and `Time` are declared by `std/net.smith` and `std/time.smith`, and a program that reaches `main` on Linux with no handler has each of their operations answered by the system, by a function of the module that asks the kernel for plain numbers and builds the `Result` or the handle from them, which a handler replaces"
   - "an effect that the program declares and lists in `main`, which the target does not provide and no handler answers, is one error at its name in the list that names the effect"
   - "a handler of an operation that has type parameters of its own checks each lambda against them as parameters of its own, kept apart from those of the function the handler is written in, so the lambda is checked once and is the same for every type the operation is called at, and one that takes a type parameter to be a given type is refused at the lambda"
 ---
 
 # Declaring an effect
 
-An effect is declared by listing its operations. The standard library declares `time` this way, as [Time](../library/time.md) says. A clock of a program's own, which counts ticks and gives a number, is declared the same way, and this page and the pages after it use one.
+An effect is declared by listing its operations. The standard library declares `Time` this way, as [Time](../library/time.md) says. A clock of a program's own, which counts ticks and gives a number, is declared the same way, and this page and the pages after it use one.
 
 ```
-effect time {
+effect Time {
   fn now() -> u64
 }
 ```
@@ -30,25 +30,25 @@ An operation is written as a function with no body.
 
 The declaration gives two things, and nothing else is generated.
 
-- Each operation is an ordinary function that carries the effect. `now()` has the signature `fn now() -> u64 <time>`.
+- Each operation is an ordinary function that carries the effect. `now()` has the signature `fn now() -> u64 <Time>`.
 - The effect's name is a function that handles it. It takes a lambda for each operation, named as the operation is, and the body to run. Calling it is to an effect what calling a struct's name is to a struct: the arguments are given by name.
 
 ## An operation carries its effect
 
-Because `now` carries `time`, a caller must have `time`, as for any function with an effect.
+Because `now` carries `Time`, a caller must have `Time`, as for any function with an effect.
 
 ```
-fn stamp() -> u64 <time> { now() }
+fn stamp() -> u64 <Time> { now() }
 ```
 
-`print` is an operation of `console` in the same way, so a function that calls it without `console` is refused: "`print` needs the `console` effect, which `greet` does not declare". [Effects](effects.md) shows the whole refusal.
+`print` is an operation of `Console` in the same way, so a function that calls it without `Console` is refused: "`print` needs the `Console` effect, which `greet` does not declare". [Effects](effects.md) shows the whole refusal.
 
 ## The name that handles it
 
-The name of the effect is called with a lambda for each operation, and then the body. [Handlers](handlers.md) says what to do with it. For `time` it reads:
+The name of the effect is called with a lambda for each operation, and then the body. [Handlers](handlers.md) says what to do with it. For `Time` it reads:
 
 ```
-time(now: { 42 }, body: body)
+Time(now: { 42 }, body: body)
 ```
 
 ## Defaults
@@ -56,7 +56,7 @@ time(now: { 42 }, body: body)
 An operation may give its parameters defaults, like any function, and a parameter with a default is given by name, after the `;`. The lambda that a handler supplies for it takes every argument, whether or not a call gave it.
 
 ```
-effect log {
+effect Log {
   fn write(text: str; level: i32 = 0)
 }
 ```
@@ -64,44 +64,44 @@ effect log {
 A call may leave `level` out, as in `write("started")`, or give it, as in `write("failed", level: 2)`. The lambda that handles `write` names both parameters.
 
 ```
-log(write: fn(text, level) { ... }, body: body)
+Log(write: fn(text, level) { ... }, body: body)
 ```
 
 ## An effect of your own
 
-A program declares its own effects in the same way, so nothing about `time` is special. An effect is a name like any other: it is defined in one module and imported by name, as [Importing with use](use.md) describes.
+A program declares its own effects in the same way, so nothing about `Time` is special. An effect is a name like any other: it is defined in one module and imported by name, as [Importing with use](use.md) describes.
 
 ```
-pub effect log {
+pub effect Log {
   pub fn write(text: str; level: i32 = 0)
 }
 ```
 
-Written in `app/log.smith`, this effect is imported by another file with `use app.log (log, write)`: importing an effect brings in its name and nothing else, so each operation the file calls is imported by its own name, as [Nothing is imported implicitly](use.md#nothing-is-imported-implicitly) describes. The effects the standard library declares need no import, as [The effects Smith provides](provided-effects.md) says.
+Written in `app/log.smith`, this effect is imported by another file with `use app.log (Log, write)`: importing an effect brings in its name and nothing else, so each operation the file calls is imported by its own name, as [Nothing is imported implicitly](use.md#nothing-is-imported-implicitly) describes. The effects the standard library declares need no import, as [The effects Smith provides](provided-effects.md) says.
 
 ## An operation is private unless it is marked pub
 
 An operation follows the rule of everything in a module, as a field of a struct does: it is private unless `pub` is written before it. `pub effect` opens the effect's name, and `pub fn` inside it opens that operation.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-pub effect ledger {
+pub effect Ledger {
   fn record(line: str)
 }
 
-pub fn pay(amount: Nat) <ledger, alloc> {
+pub fn pay(amount: Nat) <Ledger, Alloc> {
   record("paid {amount}")
 }
 
-pub fn audit[T](body: fn() -> T <ledger>) -> T <console> {
-  ledger(record: fn(line) { print(line) }, body: body)
+pub fn audit[T](body: fn() -> T <Ledger>) -> T <Console> {
+  Ledger(record: fn(line) { print(line) }, body: body)
 }
 ```
 
-Another module imports `ledger`, writes `<ledger>` on its own functions, calls `pay`, and runs under `audit`. It cannot call `record`: `use app.ledger (record)` is refused as any private name is. It cannot handle `ledger` either, since a handler names every operation, and one it cannot name it cannot give a function for. That is one error, at the effect's name in the handler, which lists the operations that are private: "`ledger` has operations that are private to `app.ledger`, so it cannot be handled here: `record`", with the fix "write `pub` before `record` in `app/ledger.smith`". So what is recorded is what this module's functions record, and nothing else.
+Another module imports `Ledger`, writes `<Ledger>` on its own functions, calls `pay`, and runs under `audit`. It cannot call `record`: `use app.ledger (record)` is refused as any private name is. It cannot handle `Ledger` either, since a handler names every operation, and one it cannot name it cannot give a function for. That is one error, at the effect's name in the handler, which lists the operations that are private: "`Ledger` has operations that are private to `app.ledger`, so it cannot be handled here: `record`", with the fix "write `pub` before `record` in `app/ledger.smith`". So what is recorded is what this module's functions record, and nothing else.
 
-An effect that any program may ask and answer, as `log` above, marks each operation `pub`.
+An effect that any program may ask and answer, as `Log` above, marks each operation `pub`.
 
 ## An operation with type parameters
 

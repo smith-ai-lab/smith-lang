@@ -338,11 +338,11 @@ fn a_program_that_prints_asks_its_host_for_the_console_and_no_other_does() {
         return;
     }
     let sources = [
-        ("prints", "use std.console (console, print)\n\nfn main() <console> { print(\"hi\") }\n", true),
+        ("prints", "use std.console (Console, print)\n\nfn main() <Console> { print(\"hi\") }\n", true),
         ("is_empty", "fn main() {\n}\n", false),
         (
             "builds_text",
-            "use std.list (push)\n\nfn main() <alloc> {\n  mut xs: List[u64] = [1, 2, 3]\n  push(mut xs, 4)\n}\n",
+            "use std.list (push)\n\nfn main() <Alloc> {\n  mut xs: List[u64] = [1, 2, 3]\n  push(mut xs, 4)\n}\n",
             false,
         ),
     ];
@@ -368,12 +368,12 @@ fn a_program_that_prints_asks_its_host_for_the_console_and_no_other_does() {
 
 fn a_program_with_an_effect_that_is_not_built_is_one_error_that_names_it() {
     for target in modules() {
-        let (dir, output) = built(target, "waits", b"fn main() <ui> {\n}\n");
+        let (dir, output) = built(target, "waits", b"fn main() <Ui> {\n}\n");
         assert!(!output.status.success());
         let errors = stderr(&output);
         let places = errors.lines().filter(|l| l.contains(".smith:")).count();
         assert_eq!(places, 1, "{errors}");
-        assert!(errors.contains("`ui`"), "{errors}");
+        assert!(errors.contains("`Ui`"), "{errors}");
         assert!(!dir.join(target.executable_name("waits")).exists());
         assert!(!dir.join("waits.js").exists());
     }
@@ -863,10 +863,10 @@ fn every_module_runs_the_programs_of_floats_written_in_smith_as_the_evaluator_do
 const FUNCTIONS_THAT_CALL_ONE_ANOTHER: &[(&str, &str)] = &[
     (
         // Two functions that call each other, one of them from inside a loop.
-        "use std.console (console, print)
+        "use std.console (Console, print)
 use std.int (wrapping_add)
 
-fn string(n: u64, fuel: u64) -> u64 <alloc>
+fn string(n: u64, fuel: u64) -> u64 <Alloc>
   decreases fuel
 {
   mut total: u64 = 0
@@ -878,13 +878,13 @@ fn string(n: u64, fuel: u64) -> u64 <alloc>
   total
 }
 
-fn expression(n: u64, fuel: u64) -> u64 <alloc>
+fn expression(n: u64, fuel: u64) -> u64 <Alloc>
   decreases fuel
 {
   if fuel > 0 { wrapping_add(n, string(n, fuel - 1)) } else { n }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(\"{string(1, 6)}\")
 }
 ",
@@ -893,16 +893,16 @@ fn main() <console, alloc> {
     (
         // Three functions in a circle, each with a loop that calls the next, a
         // `break`, and a pair for a result.
-        "use std.console (console, print)
+        "use std.console (Console, print)
 use std.int (wrapping_add)
 
-fn token(n: u64, fuel: u64) -> u64 <alloc>
+fn token(n: u64, fuel: u64) -> u64 <Alloc>
   decreases fuel
 {
   if n % 2 == 0 and fuel > 0 { string(n, fuel - 1) } else { n }
 }
 
-fn string(n: u64, fuel: u64) -> u64 <alloc>
+fn string(n: u64, fuel: u64) -> u64 <Alloc>
   decreases fuel
 {
   mut total: u64 = 0
@@ -916,7 +916,7 @@ fn string(n: u64, fuel: u64) -> u64 <alloc>
   total
 }
 
-fn expression(n: u64, fuel: u64) -> (u64, bool) <alloc>
+fn expression(n: u64, fuel: u64) -> (u64, bool) <Alloc>
   decreases fuel
 {
   mut total: u64 = 0
@@ -933,7 +933,7 @@ fn expression(n: u64, fuel: u64) -> (u64, bool) <alloc>
   (total, closed)
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut total: u64 = 0
   loop i in 0..5 {
     total = wrapping_add(total, token(i, 6))
@@ -945,10 +945,10 @@ fn main() <console, alloc> {
     ),
     (
         // A function that calls itself and then runs a loop.
-        "use std.console (console, print)
+        "use std.console (Console, print)
 use std.int (wrapping_add)
 
-fn walk(n: u64) -> u64 <alloc>
+fn walk(n: u64) -> u64 <Alloc>
   decreases n
 {
   if n == 0 {
@@ -964,7 +964,7 @@ fn walk(n: u64) -> u64 <alloc>
   }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(\"{walk(5)}\")
 }
 ",
@@ -973,21 +973,21 @@ fn main() <console, alloc> {
     (
         // Two functions that call each other with no loop, where the return of
         // the call joins the branch that made none.
-        "use std.console (console, print)
+        "use std.console (Console, print)
 
-fn even(n: u64) -> bool <alloc>
+fn even(n: u64) -> bool <Alloc>
   decreases n
 {
   if n == 0 { true } else { not odd(n - 1) }
 }
 
-fn odd(n: u64) -> bool <alloc>
+fn odd(n: u64) -> bool <Alloc>
   decreases n
 {
   if n == 0 { false } else { not even(n - 1) }
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print(\"{even(10)}\")
 }
 ",
@@ -1036,8 +1036,8 @@ fn a_module_of_an_array_of_literals_given_to_a_function_of_the_type_of_its_eleme
         return;
     }
     for source in [
-        "use std.console (console, print)\n\nfn main() <console, alloc> {\n  xs = [1, 2, 3]\n  print(\"{xs}\")\n}\n",
-        "use std.console (console, print)\n\nfn main() <console, alloc> {\n  xs = [1, 2, 3]\n  print(Repr.repr(xs[0]))\n  print(Repr.repr(xs[0]))\n}\n",
+        "use std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  xs = [1, 2, 3]\n  print(\"{xs}\")\n}\n",
+        "use std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  xs = [1, 2, 3]\n  print(Repr.repr(xs[0]))\n  print(Repr.repr(xs[0]))\n}\n",
     ] {
         let program = after_the_pass(source.as_bytes());
         assert!(!scalar::run(&program).stdout.is_empty(), "{source}");
@@ -1087,7 +1087,7 @@ fn whole_numbers_of_every_width(g: &mut Gen) -> Widths {
     }
     Widths {
         source: format!(
-            "use std.console (console, print)\n\nfn keep[T](x: take T) -> T {{ x }}\n\nfn second[A, B](a: A, b: take B) -> B {{ b }}\n\nfn main() <console, alloc> {{\n{body}}}\n"
+            "use std.console (Console, print)\n\nfn keep[T](x: take T) -> T {{ x }}\n\nfn second[A, B](a: A, b: take B) -> B {{ b }}\n\nfn main() <Console, Alloc> {{\n{body}}}\n"
         ),
     }
 }

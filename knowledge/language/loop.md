@@ -40,9 +40,9 @@ fn sum_below(n: Nat) -> Nat {
 The head of a loop is a range `a..b`, as [Ranges and slices](ranges.md) says, and it is not a `Range` value. It runs from `a` up to `b` and excludes `b`, so the block of `loop i in 0..3` runs with `0`, `1`, and `2`. A range whose ends are equal has no numbers, and runs the block no times. The first end is proven not to be above the second, as [Ranges and slices](ranges.md#a-range-is-ordered) says: `0..n` needs nothing written, and `loop i in a..b` needs `a <= b` from an `if` or a `requires`.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   loop i in 2..2 { print("{i}") }
   print("done")
 }
@@ -55,9 +55,9 @@ This prints only `done`. The counter is a name for the number of this round and 
 The counter is a range: from the least value the first end can have to the greatest value the second end can have, which it stays below. With `n: 0..11`, the counter of `loop i in 0..n` is a `0..10`, as `n` is at most 10 and the counter is below it.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   loop j in 0..3 {
     x: Byte = 250
     print("{x + j}")
@@ -135,9 +135,9 @@ A `loop` over a list or a `str` takes an `invariant` too, with no counter: it na
 `break` ends the loop at once, and the code after the loop goes on. [`return`](return.md) ends the loop and the function with it.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   loop i in 0..10 {
     if i == 3 { break }
     print("{i}")
@@ -150,9 +150,9 @@ This prints `0`, `1`, and `2`. When `i` is `3` the loop ends, and the rounds for
 `break` ends the nearest loop around it and no other. In this one it ends the inner loop each time, so the outer loop still runs three rounds.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   loop i in 0..3 {
     loop j in 0..3 {
       if j == 1 { break }
@@ -167,11 +167,11 @@ This prints `0 0`, `1 0`, and `2 0`.
 A `break` that is in no loop has nothing to end: "`break` is outside a `loop`, so there is nothing for it to end". A `break` inside a [lambda](lambdas.md) does not reach a loop outside the lambda, and it is refused.
 
 ```
-use std.console (console)
+use std.console (Console)
 
 fn twice(body: fn()) { body() }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   loop i in 0..3 {
     twice { break }
   }
@@ -185,10 +185,10 @@ This is refused: "`break` is inside a lambda, which cannot end a `loop` outside 
 The two ends of a range are worked out when the loop starts. Assigning a `mut` that an end was read from changes nothing about how many rounds there are.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 use std.int (wrapping_add)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   mut n: u64 = 3
   loop i in 0..n {
     n = wrapping_add(n, 1)
@@ -304,9 +304,9 @@ This is refused at `break`: "the elements of `ts` after this one would be droppe
 A range goes up, and `loop i in 5..0` is refused: "cannot prove that `5 <= 0`, which the range `5..0` needs". Going backward is written with a reversed range.
 
 ```
-use std.console (console, print)
+use std.console (Console, print)
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   loop i in reversed(0..3) { print("{i}") }
 }
 ```

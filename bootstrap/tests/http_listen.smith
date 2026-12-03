@@ -1,7 +1,7 @@
 use std.deserialize (ReadError)
 use std.fromtext (from_text)
-use std.http (get, http, listen, post, routes)
-use std.net (net)
+use std.http (Http, get, listen, post, routes)
+use std.net (Net)
 
 struct User {
   id: u64
@@ -21,14 +21,14 @@ fn create(new: NewUser) -> User {
 }
 
 // The program of the page's deployment: two routes.
-fn app() <http, alloc> {
+fn app() <Http, Alloc> {
   with routes()
   get("/users/:id", user)
   post("/users", create)
 }
 
 // What `serve` of `project.smith` does, at the port a test gives.
-fn main(args: List[str]) <net, alloc, diverge> {
+fn main(args: List[str]) <Net, Alloc, Diverge> {
   if args.size == 0 { return }
   number: Result[1..65536, ReadError] = from_text("port", args[0])
   match number {

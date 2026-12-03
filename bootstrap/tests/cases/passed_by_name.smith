@@ -1,10 +1,10 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 fn apply(text: str, f: fn(str) -> str) -> str { f(text) }
 
 fn pick(second: fn() -> str; first: fn() -> str) -> str { second() }
 
-fn main() <console> {
+fn main() <Console> {
   mut seen = "none"
   given = apply("a") fn(t) {
     seen = t

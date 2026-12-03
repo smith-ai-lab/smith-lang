@@ -1,10 +1,10 @@
 use std.bits (shift_left)
-use std.console (console, print)
+use std.console (Console, print)
 
 fn up(x: u32, by: Byte) -> u32 {
   shift_left(x, by)
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   print("{up(1, 40)}")
 }

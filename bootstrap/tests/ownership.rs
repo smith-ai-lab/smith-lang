@@ -985,13 +985,13 @@ fn without_copy_and_without_discard_are_refused_for_what_is_not_a_type_of_the_pr
 without Copy for Key
 without Discard for Key
 
-fn end[T](x: take T) <diverge> {
+fn end[T](x: take T) <Diverge> {
   loop {
     n = 1
   }
 }
 
-fn main() <diverge> {
+fn main() <Diverge> {
   k = Key(secret: 1)
   end(take k)
 }
@@ -1020,7 +1020,7 @@ fn the_element_a_loop_over_a_list_gives_is_lent_and_is_refused_where_it_is_retur
   n + 0
 }}
 
-fn main() <alloc> {{
+fn main() <Alloc> {{
   ks: List[Key] = [Key(secret: 1)]
   a = total(ks)
   b = total(ks)
@@ -1034,7 +1034,7 @@ fn main() <alloc> {{
   Key(secret: 0)
 }}
 
-fn main() <alloc> {{
+fn main() <Alloc> {{
   ks: List[Key] = [Key(secret: 1)]
   k = first(ks)
 }}
@@ -1053,7 +1053,7 @@ fn main() <alloc> {{
 /// loop. It gives the program and the two places.
 fn broken_out(body: &str) -> (String, Pos, Option<Pos>) {
     // A loop with no range ends only by a `break`, and says so in the effects.
-    let effects = if body.contains("loop {") { " <diverge>" } else { "" };
+    let effects = if body.contains("loop {") { " <Diverge>" } else { "" };
     let head = format!("{PRELUDE}\nfn f(v: take Holder, c: bool, d: Dir) -> u64{effects} {{\n");
     let source = format!("{head}{body}}}\n\nfn main(){effects} {{\n  r = f(Holder(key: Key(secret: 1), count: 2), true, Dir.north)\n}}\n");
     let mut given = None;

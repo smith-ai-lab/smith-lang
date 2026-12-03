@@ -1,4 +1,4 @@
-use std.console (console, print)
+use std.console (Console, print)
 
 trait Plus[A, B = A, out C = A] {
   fn valid(a: A, b: B) -> bool
@@ -17,7 +17,7 @@ fn twice[T: Plus](x: T) -> T
   Plus.plus(x, x)
 }
 
-fn main() <console, alloc> {
+fn main() <Console, Alloc> {
   n: u8 = 200
   print("{twice(n)}")
 }

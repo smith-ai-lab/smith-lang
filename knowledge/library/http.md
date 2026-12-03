@@ -7,10 +7,10 @@ built:
   - "`std.http`, with `Request`, `Response`, `Status` and the errors `NotFound`, `BadRequest`, and `Unauthorized` with 404, 400, and 401, and the readers of a request's parts: `segments`, `route_match`, which gives each `:name` part of a path that a pattern fits, and `query_parts`"
   - "`Params`, which a type that is told of the parameters of a function says them in order with each marked as read from the body or not, and `Reading` with `FromRequest`, which reads a struct of those parameters from the parts of the path, the members of the query, and the body, as `Deserialize` reads it: a part as the type of its parameter by [`from_text`](fromtext.md), and a struct, an enum, a list, or a tuple from the body as JSON"
   - "`Respond`, whose function `respond(value)` gives a `Response`: `Serialize` gives it for every type with `Serialize`, as JSON with status 200 and the header `content-type: application/json`, and the library writes `impl`s for `Html` (status 200, `text/html; charset=utf-8`), `Text` (200, `text/plain; charset=utf-8`), `Redirect` (302 with the header `location`), `()` (204, no body), and `Result[T, E]` for a `T` with `Respond` and an `E` with `Status` and `Serialize`, which is the response of the value, or status `status(e)` with `e` as JSON; a type's own `impl` is the one used, as [Traits](../language/traits.md#when-two-impls-fit) says"
-  - "the effect `http`, whose operations `request` and `send` are what a deployment answers, `routes`, the handler that asks `http` for the request, answers it with the first route whose method and path it fits and with 404 when none does, and gives the response to `http`, and `get`, `post`, `put`, `patch`, and `delete`, which each take a path and a function, read its parameters from the request by `FromRequest`, call it through `Function`, answer with what it gives by `Respond`, and answer 400 with the path and the problem of the `ReadError` as JSON when the request does not fit; the effects of the function are asked of the handlers in force where its name is written, so a `with` of a handler of them is written before `with routes()`"
+  - "the effect `Http`, whose operations `request` and `send` are what a deployment answers, `routes`, the handler that asks `http` for the request, answers it with the first route whose method and path it fits and with 404 when none does, and gives the response to `http`, and `get`, `post`, `put`, `patch`, and `delete`, which each take a path and a function, read its parameters from the request by `FromRequest`, call it through `Function`, answer with what it gives by `Respond`, and answer 400 with the path and the problem of the `ReadError` as JSON when the request does not fit; the effects of the function are asked of the handlers in force where its name is written, so a `with` of a handler of them is written before `with routes()`"
   - "`FromRequest`, which `get` and the other methods require of the struct of the function's parameters, is found for it only when each parameter has `FromText` (or is an `Option` of a type that has it) except at most one that has `Deserialize`, read from the body; a function with a parameter that is neither, or with two for the body, is refused where its name is given, with an error that names the parameters, and a type of a program's own `FromText` is refused as not used by a route yet"
   - "`listen(port: p)` of `std.http` on Linux, macOS, and Windows, on x86-64 and arm64, which answers `http` from a socket as [Where the requests come from](#where-the-requests-come-from) says, with each connection in a task of its own, on Linux and on macOS, so that a connection that says nothing holds up no other and 1,000 connections held open at once are each answered, and one connection at a time on Windows, where every call waits where it is, with `with arena()` around each request so that a connection serving requests asks the system for the same memory after 50 requests as after 2,000, and with the frame and the stack of a connection given back when it ends, so that a second wave of 1,000 connections asks the system for no more than the first, and a head of at most 16384 bytes and a body of at most a megabyte, read by `std.http1` whether it has a length or comes in chunks"
-  - "`listen` returns when `accept` gives `.closed`, after the connections it took have been served, which a test handler of `net` that keeps what `write` was given does, and what `write` was given is read after `listen` has returned, for every order that a scheduler of a test of any seed runs the connections in"
+  - "`listen` returns when `accept` gives `.closed`, after the connections it took have been served, which a test handler of `Net` that keeps what `write` was given does, and what `write` was given is read after `listen` has returned, for every order that a scheduler of a test of any seed runs the connections in"
   - "`Response` is an enum of `headers_only`, a `HeadersOnly` of a status and headers, and `with_body`, a `WithBody` that also has a `body` that is a `Payload` of [`std.message`](message.md), which `json`, `form`, `text`, `html`, and `bytes` make, and a proof field `has_body` that the status is 200 or more and is not 204 or 304, so a `WithBody` of any other status is refused where it is written, with the goal stated, and `status_of` gives the status of either; a status is a `100..600`, as `Status.status` gives; `listen` writes the `content-type` and the `content-length` of the payload of a `with_body`, and `content-length: 0` and no `content-type` for a `headers_only`; a header of a response is a `HeaderName` and a `HeaderValue` of `std.message`, which only `header_name` and `header_value` make from texts written out, where the program is built, and `check_name` and `check_value` make from texts known when it runs, as a `Result` with a `HeaderError`; a `header_name` of a text that is no token, or is `content-type`, `content-length`, `connection`, or `transfer-encoding` in any case of its letters, and a `header_value` of a text with a line break, are refused where they are written, with the call and its text in the message; `Request.method` is the `Method` of `std.message`, and a request whose method is not one of its cases is answered 501 and the connection is closed"
   - "not the check of a path that names a part the function has no parameter for, `at`, a guard, or the reading of a percent sign in a part"
 ---
@@ -35,7 +35,7 @@ fn user(id: u64) -> Result[User, NotFound] <store>
 
 fn create_user(new: NewUser) -> User <store>
 
-fn main() <http, store, alloc> {
+fn main() <Http, store, Alloc> {
   with routes()
   get("/users/:id", user)
   post("/users", create_user)
@@ -60,7 +60,7 @@ What a function gives says what the response is, through the trait `Respond`.
 
 ```
 trait Respond[T] {
-  fn respond(value: T) -> Response <alloc>
+  fn respond(value: T) -> Response <Alloc>
 }
 ```
 
@@ -113,7 +113,7 @@ struct Picture {
 }
 
 impl Respond[Picture] {
-  fn respond(value: Picture) -> Response <alloc> {
+  fn respond(value: Picture) -> Response <Alloc> {
     Response.with_body(WithBody(status: 200, headers: [], body: bytes(value.png, header_value("image/png"))))
   }
 }
@@ -123,10 +123,10 @@ A function of a route is a plain function. It names nothing of HTTP unless it gi
 
 ## A server of messages at a path
 
-`at` puts what follows it at a path. The block it is given asks for messages through the effect `messages`, as an [MCP](mcp.md) server does, and `at` answers that effect from the requests to its path: [`message`](mcp.md#where-the-messages-come-from) is the body of the request with its headers, and what `answer` is given is the response, with the status it says. `at` reads nothing of the message and checks nothing of the protocol. A request to the path that is not a POST is answered 405.
+`at` puts what follows it at a path. The block it is given asks for messages through the effect `Messages`, as an [MCP](mcp.md) server does, and `at` answers that effect from the requests to its path: [`message`](mcp.md#where-the-messages-come-from) is the body of the request with its headers, and what `answer` is given is the response, with the status it says. `at` reads nothing of the message and checks nothing of the protocol. A request to the path that is not a POST is answered 405.
 
 ```
-fn main() <http, store, alloc> {
+fn main() <Http, store, Alloc> {
   with routes()
   get("/health", health)
   at("/mcp") {
@@ -154,7 +154,7 @@ fn my_notes() -> List[Note] <identity, store> {
   notes_of(caller().subject)
 }
 
-fn main() <http, store, alloc> {
+fn main() <Http, store, Alloc> {
   with routes()
   get("/health", health)
   with bearer(check)
@@ -183,17 +183,17 @@ fn bearer[T](check: fn(token: str) -> Option[Caller], body: fn() -> T <identity>
 
 ## Where the requests come from
 
-`routes` asks for each request and gives each response through the effect `http`, and does not know where they come from. What answers `http` is the deployment and not the program. A native executable, for every system Smith builds for, listens on a socket. In a [WebAssembly module](../compiler.md#the-host-of-a-webassembly-module) the operations of `http` are imports, which a host that is called for each request supplies. A test answers `http` with a handler of its own that gives the requests it wants, so a server is tested with no network. The source is the same for all of them, and what a deployment needs told, as the port a socket listens on, is said in `project.smith` and not in the program, as [Deployments](../language/deployments.md) says.
+`routes` asks for each request and gives each response through the effect `Http`, and does not know where they come from. What answers `http` is the deployment and not the program. A native executable, for every system Smith builds for, listens on a socket. In a [WebAssembly module](../compiler.md#the-host-of-a-webassembly-module) the operations of `Http` are imports, which a host that is called for each request supplies. A test answers `http` with a handler of its own that gives the requests it wants, so a server is tested with no network. The source is the same for all of them, and what a deployment needs told, as the port a socket listens on, is said in `project.smith` and not in the program, as [Deployments](../language/deployments.md) says.
 
 ```
-fn listen[T](body: fn() -> T <http>; port: 1..65536) -> T <net, alloc, diverge>
+fn listen[T](body: fn() -> T <Http>; port: 1..65536) -> T <Net, Alloc, Diverge>
   requires Discard[T]
 ```
 
-`listen` is the handler of a native executable. It answers `http` for the block it is given by listening on the port, through `net`, and is installed with `with listen(port: 8080)`. The port is a `1..65536`, so `listen(port: 70000)` is refused where it is written, and a port that is known only when the program runs is made one by `narrow` of [`std.int`](int.md), or is a flag of a deployment whose type is `1..65536`. A server serves until its listener is closed. A real server's `accept` says so only when [`smith --watch`](../language/project-tasks.md#watching-a-task) stops the run, so `listen` carries `diverge`, and so does the deployment that installs it, and `listen` gives the `T` that its block gives only where `accept` gives `.closed`, which a test handler of `net` does after the connections it chose to give: `listen` then stops accepting, waits for the connections it already took to be served, and returns. In a run that `smith --watch` stops, every read of a connection gives `.closed` from then on, so a kept connection that waits for its next request is closed at once, and the run ends when the requests it has read are answered.
+`listen` is the handler of a native executable. It answers `http` for the block it is given by listening on the port, through `net`, and is installed with `with listen(port: 8080)`. The port is a `1..65536`, so `listen(port: 70000)` is refused where it is written, and a port that is known only when the program runs is made one by `narrow` of [`std.int`](int.md), or is a flag of a deployment whose type is `1..65536`. A server serves until its listener is closed. A real server's `accept` says so only when [`smith --watch`](../language/project-tasks.md#watching-a-task) stops the run, so `listen` carries `Diverge`, and so does the deployment that installs it, and `listen` gives the `T` that its block gives only where `accept` gives `.closed`, which a test handler of `Net` does after the connections it chose to give: `listen` then stops accepting, waits for the connections it already took to be served, and returns. In a run that `smith --watch` stops, every read of a connection gives `.closed` from then on, so a kept connection that waits for its next request is closed at once, and the run ends when the requests it has read are answered.
 
 - **One connection at a time.** `listen` listens on the port at every address of the machine, takes a connection, serves the requests it sends one after another, and takes the next connection when it ends. For each request it runs the block once, with `request` giving that request and `send` taking its response, so `routes` answers it.
-- **A closed listener ends the serving.** When `accept` gives `.closed`, `listen` takes no more connections, runs each connection it took, in a task of its own on Linux, to its end, and returns what the block gives when nothing asks it. Another error of `accept` is passed over, as before. A test gives `listen` a handler of `net` that makes the connections, reads each a request, and keeps what `write` was given, and reads it after `listen` has returned, with no socket opened.
+- **A closed listener ends the serving.** When `accept` gives `.closed`, `listen` takes no more connections, runs each connection it took, in a task of its own on Linux, to its end, and returns what the block gives when nothing asks it. Another error of `accept` is passed over, as before. A test gives `listen` a handler of `Net` that makes the connections, reads each a request, and keeps what `write` was given, and reads it after `listen` has returned, with no socket opened.
 - **A request is read by [`std.http1`](http1.md),** its head of at most 16384 bytes and its body of at most a megabyte, whether the body has a length or comes in chunks, and a body that is not UTF-8 is refused. The path and the query of the target are the parts of `Request`.
 - **A response is written whole.** Its status line has the reason of the status, and its headers are those the block gave, none of which is `content-type`, `content-length`, `connection`, or `transfer-encoding`, as [A header](message.md#a-header) says. Then comes the `content-type` of its payload, when it has one, and the `content-length`, which is the size of the payload, or 0 for a `headers_only`, so every response, with no body or with one, says where it ends, with the one length.
 - **A request that is refused is answered 400 and the connection is closed.** That is every request `std.http1` refuses, a body that is too long or not UTF-8, and one the connection ends in the middle of, which is closed with nothing said. The next connection is served.
@@ -242,7 +242,7 @@ A header of a response is a name and a value, and each is a type that holds only
 ```
 use std.message (HeaderName, HeaderValue, header_name, header_value)
 
-fn page_headers() -> List[(HeaderName, HeaderValue)] <alloc> {
+fn page_headers() -> List[(HeaderName, HeaderValue)] <Alloc> {
   [(header_name("Cache-Control"), header_value("no-store"))]
 }
 ```

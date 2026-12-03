@@ -163,9 +163,9 @@ fn refused(source: &str) -> Vec<String> {
 }
 
 fn a_loop_over_a_range_sums_and_an_open_ended_loop_counts_until_it_breaks() {
-    let sum = "use std.console (console, print)\nuse std.int (wrapping_add)\n\nfn sum_below(n: u64) -> u64 {\n  mut total: u64 = 0\n  loop i in 0..n { total = wrapping_add(total, i) }\n  total\n}\n\nfn main() <console, alloc> {\n  print(\"{sum_below(10)}\")\n}\n";
+    let sum = "use std.console (Console, print)\nuse std.int (wrapping_add)\n\nfn sum_below(n: u64) -> u64 {\n  mut total: u64 = 0\n  loop i in 0..n { total = wrapping_add(total, i) }\n  total\n}\n\nfn main() <Console, Alloc> {\n  print(\"{sum_below(10)}\")\n}\n";
     prints(sum, vec!["45".into()]);
-    let count = "use std.console (console, print)\nuse std.int (wrapping_add, wrapping_sub)\n\nfn takes(from: u64, step: u64) -> u64 <diverge> {\n  mut left: u64 = from\n  mut times: u64 = 0\n  loop {\n    if left < step { break }\n    left = wrapping_sub(left, step)\n    times = wrapping_add(times, 1)\n  }\n  times\n}\n\nfn main() <console, alloc, diverge> {\n  print(\"{takes(10, 3)}\")\n}\n";
+    let count = "use std.console (Console, print)\nuse std.int (wrapping_add, wrapping_sub)\n\nfn takes(from: u64, step: u64) -> u64 <Diverge> {\n  mut left: u64 = from\n  mut times: u64 = 0\n  loop {\n    if left < step { break }\n    left = wrapping_sub(left, step)\n    times = wrapping_add(times, 1)\n  }\n  times\n}\n\nfn main() <Console, Alloc, Diverge> {\n  print(\"{takes(10, 3)}\")\n}\n";
     prints(count, vec!["3".into()]);
 }
 
@@ -209,7 +209,7 @@ fn span(g: &mut Gen) -> Span {
 
 fn show(ty: Int, a: i128, b: i128) -> String {
     with_header(format!(
-        "fn show(a: {t}, b: {t}) <console, alloc>\n  requires a <= b\n{{\n  loop i in a..b {{ print(\"{{i}}\") }}\n}}\n\nfn main() <console, alloc> {{\n  show({a}, {b})\n}}\n",
+        "fn show(a: {t}, b: {t}) <Console, Alloc>\n  requires a <= b\n{{\n  loop i in a..b {{ print(\"{{i}}\") }}\n}}\n\nfn main() <Console, Alloc> {{\n  show({a}, {b})\n}}\n",
         t = ty.name
     ))
 }
@@ -254,7 +254,7 @@ fn a_loop_over_a_range_compiles_exactly_when_arith_proves_that_it_is_ordered() {
                 Said::Backward => ("\n  requires b <= a", "", ""),
             };
             let source = with_header(format!(
-                "fn show(a: {t}, b: {t}) <console, alloc>{requires}\n{{\n{open}  loop i in a..b {{ print(\"{{i}}\") }}\n{close}}}\n\nfn main() <console, alloc> {{\n  show(1, 2)\n}}\n",
+                "fn show(a: {t}, b: {t}) <Console, Alloc>{requires}\n{{\n{open}  loop i in a..b {{ print(\"{{i}}\") }}\n{close}}}\n\nfn main() <Console, Alloc> {{\n  show(1, 2)\n}}\n",
                 t = ty.name
             ));
             let errors = refused(&source);
@@ -277,7 +277,7 @@ fn a_loop_over_a_range_compiles_exactly_when_arith_proves_that_it_is_ordered() {
 /// written out are ordered exactly when the first is not above the second.
 fn a_loop_over_a_range_from_zero_or_over_two_numbers_written_out_needs_nothing_written() {
     let from_zero = with_header(
-        "fn each(n: Nat, xs: List[Byte]) <console, alloc> {\n  loop i in 0..n { print(\"{i}\") }\n  loop j in 0..xs.size { print(\"{j}\") }\n}\n\nfn main() <console, alloc> {\n  each(2, [1, 2])\n}\n"
+        "fn each(n: Nat, xs: List[Byte]) <Console, Alloc> {\n  loop i in 0..n { print(\"{i}\") }\n  loop j in 0..xs.size { print(\"{j}\") }\n}\n\nfn main() <Console, Alloc> {\n  each(2, [1, 2])\n}\n"
             .to_string(),
     );
     assert_eq!(refused(&from_zero), Vec::<String>::new());
@@ -287,7 +287,7 @@ fn a_loop_over_a_range_from_zero_or_over_two_numbers_written_out_needs_nothing_w
         |g| (g.below(12), g.below(12)),
         |(a, b)| {
             let source = with_header(format!(
-                "fn main() <console, alloc> {{\n  loop i in {a}..{b} {{ print(\"{{i}}\") }}\n}}\n"
+                "fn main() <Console, Alloc> {{\n  loop i in {a}..{b} {{ print(\"{{i}}\") }}\n}}\n"
             ));
             let errors = refused(&source);
             if a <= b {
@@ -349,7 +349,7 @@ fn inside_a_loop_over_a_range_arith_knows_the_counter_is_inside_the_range() {
             format!("i - {}", r.by)
         };
         let source = with_header(format!(
-            "fn main() <console, alloc> {{\n  lo: {t} = {lo}\n  hi: {t} = {hi}\n  loop i in lo..hi {{\n    x: {t} = {operation}\n    print(\"{{x}}\")\n  }}\n}}\n",
+            "fn main() <Console, Alloc> {{\n  lo: {t} = {lo}\n  hi: {t} = {hi}\n  loop i in lo..hi {{\n    x: {t} = {operation}\n    print(\"{{x}}\")\n  }}\n}}\n",
             t = r.ty.name,
             lo = r.lo,
             hi = r.hi,
@@ -382,7 +382,7 @@ fn a_break_ends_the_nearest_loop_around_it_and_no_other() {
         |g| (g.below(6) as u32, g.below(6) as u32),
         |&(n, m)| {
             let source = with_header(format!(
-                "fn rounds(n: u32, m: u32) -> u32 <diverge> {{\n  mut total: u32 = 0\n  loop i in 0..n {{\n    mut done: u32 = 0\n    loop {{\n      if done >= m {{ break }}\n      done = wrapping_add(done, 1)\n      total = wrapping_add(total, 1)\n    }}\n  }}\n  total\n}}\n\nfn main() <console, alloc, diverge> {{\n  print(\"{{rounds({n}, {m})}}\")\n}}\n"
+                "fn rounds(n: u32, m: u32) -> u32 <Diverge> {{\n  mut total: u32 = 0\n  loop i in 0..n {{\n    mut done: u32 = 0\n    loop {{\n      if done >= m {{ break }}\n      done = wrapping_add(done, 1)\n      total = wrapping_add(total, 1)\n    }}\n  }}\n  total\n}}\n\nfn main() <Console, Alloc, Diverge> {{\n  print(\"{{rounds({n}, {m})}}\")\n}}\n"
             ));
             prints(&source, vec![(n * m).to_string()]);
         },
@@ -391,15 +391,15 @@ fn a_break_ends_the_nearest_loop_around_it_and_no_other() {
     // round has done.
     for stop in 0..5 {
         let source = with_header(format!(
-            "fn until(stop: Int) -> Int {{\n  mut seen: Int = 0\n  loop i in 0..10 {{\n    if i == stop {{ break }}\n    seen = wrapping_add(seen, 1)\n  }}\n  seen\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{until({stop})}}\")\n}}\n"
+            "fn until(stop: Int) -> Int {{\n  mut seen: Int = 0\n  loop i in 0..10 {{\n    if i == stop {{ break }}\n    seen = wrapping_add(seen, 1)\n  }}\n  seen\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{until({stop})}}\")\n}}\n"
         ));
         prints(&source, vec![stop.to_string()]);
     }
 }
 
 fn a_break_with_no_loop_to_end_is_an_error() {
-    let outside = "use std.console (console)\n\nfn stop() {\n  break\n}\n\nfn main() <console, alloc> {\n  stop()\n}\n";
-    let in_lambda = "use std.console (console)\n\nfn twice(body: fn()) {\n  body()\n  body()\n}\n\nfn main() <console, alloc> {\n  loop i in 0..3 {\n    twice({ break })\n  }\n}\n";
+    let outside = "use std.console (Console)\n\nfn stop() {\n  break\n}\n\nfn main() <Console, Alloc> {\n  stop()\n}\n";
+    let in_lambda = "use std.console (Console)\n\nfn twice(body: fn()) {\n  body()\n  body()\n}\n\nfn main() <Console, Alloc> {\n  loop i in 0..3 {\n    twice({ break })\n  }\n}\n";
     for source in [outside, in_lambda] {
         let errors = refused(source);
         assert!(
@@ -407,24 +407,24 @@ fn a_break_with_no_loop_to_end_is_an_error() {
             "{errors:?} does not name `break` for {source}"
         );
     }
-    let fine = "use std.console (console, print)\n\nfn main() <console, alloc> {\n  loop i in 0..3 {\n    if i == 1 { break }\n    print(\"{i}\")\n  }\n}\n";
+    let fine = "use std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  loop i in 0..3 {\n    if i == 1 { break }\n    print(\"{i}\")\n  }\n}\n";
     assert_eq!(refused(fine), Vec::<String>::new());
 }
 
 fn an_open_ended_loop_makes_its_function_and_every_caller_carry_diverge() {
     let program = |first: &str, second: &str, main: &str| {
         with_header(format!(
-            "fn once() -> Byte{first} {{\n  loop {{ break }}\n  1\n}}\n\nfn twice() -> Byte{second} {{\n  once()\n}}\n\nfn main() <console, alloc{main}> {{\n  print(\"{{twice()}}\")\n}}\n"
+            "fn once() -> Byte{first} {{\n  loop {{ break }}\n  1\n}}\n\nfn twice() -> Byte{second} {{\n  once()\n}}\n\nfn main() <Console, Alloc{main}> {{\n  print(\"{{twice()}}\")\n}}\n"
         ))
     };
-    let all = " <diverge>";
-    let names = |source: &str| refused(source).iter().any(|e| e.contains("`diverge`"));
-    assert!(!names(&program(all, all, ", diverge")));
-    assert!(names(&program("", all, ", diverge")));
-    assert!(names(&program(all, "", ", diverge")));
+    let all = " <Diverge>";
+    let names = |source: &str| refused(source).iter().any(|e| e.contains("`Diverge`"));
+    assert!(!names(&program(all, all, ", Diverge")));
+    assert!(names(&program("", all, ", Diverge")));
+    assert!(names(&program(all, "", ", Diverge")));
     assert!(names(&program(all, all, "")));
     // A loop over a range adds no effect, and stays pure.
-    let pure = "use std.console (console, print)\nuse std.int (wrapping_add)\n\nfn total(n: Byte) -> Byte {\n  mut sum: Byte = 0\n  loop i in 0..n { sum = wrapping_add(sum, i) }\n  sum\n}\n\nfn main() <console, alloc> {\n  print(\"{total(4)}\")\n}\n";
+    let pure = "use std.console (Console, print)\nuse std.int (wrapping_add)\n\nfn total(n: Byte) -> Byte {\n  mut sum: Byte = 0\n  loop i in 0..n { sum = wrapping_add(sum, i) }\n  sum\n}\n\nfn main() <Console, Alloc> {\n  print(\"{total(4)}\")\n}\n";
     prints(pure, vec!["6".into()]);
 }
 
@@ -436,14 +436,14 @@ fn a_var_assigned_in_a_loop_is_known_to_arith_in_the_round_that_gave_it_and_only
         let t = ty.name;
         let goal = format!("x + 1 <= {}", ty.max());
         let inside = with_header(format!(
-            "fn main() <console, alloc> {{\n  mut x: {t} = 1\n  loop i in 0..2 {{\n    x = 1\n    y: {t} = x + 1\n    print(\"{{y}}\")\n  }}\n}}\n"
+            "fn main() <Console, Alloc> {{\n  mut x: {t} = 1\n  loop i in 0..2 {{\n    x = 1\n    y: {t} = x + 1\n    print(\"{{y}}\")\n  }}\n}}\n"
         ));
         assert_eq!(refused(&inside), Vec::<String>::new(), "for {inside}");
         let after = with_header(format!(
-            "fn main() <console, alloc> {{\n  mut x: {t} = 1\n  loop i in 0..2 {{ x = 1 }}\n  y: {t} = x + 1\n  print(\"{{y}}\")\n}}\n"
+            "fn main() <Console, Alloc> {{\n  mut x: {t} = 1\n  loop i in 0..2 {{ x = 1 }}\n  y: {t} = x + 1\n  print(\"{{y}}\")\n}}\n"
         ));
         let earlier = with_header(format!(
-            "fn main() <console, alloc> {{\n  mut x: {t} = 1\n  loop i in 0..2 {{\n    y: {t} = x + 1\n    print(\"{{y}}\")\n    x = 1\n  }}\n}}\n"
+            "fn main() <Console, Alloc> {{\n  mut x: {t} = 1\n  loop i in 0..2 {{\n    y: {t} = x + 1\n    print(\"{{y}}\")\n    x = 1\n  }}\n}}\n"
         ));
         for source in [after, earlier] {
             let errors = refused(&source);
@@ -472,12 +472,12 @@ fn the_ends_of_a_range_are_values_from_when_the_loop_starts_and_nothing_ties_the
     };
     let list = |before: &str, after: &str| {
         with_header(format!(
-            "fn run(f: fn()) {{ f() }}\n\nfn main() <console, alloc> {{\n  mut xs: List[Byte] = [1, 2, 3]\n  loop i in 0..xs.size {{\n    {before}\n    print(\"{{xs[i]}}\")\n    {after}\n  }}\n}}\n"
+            "fn run(f: fn()) {{ f() }}\n\nfn main() <Console, Alloc> {{\n  mut xs: List[Byte] = [1, 2, 3]\n  loop i in 0..xs.size {{\n    {before}\n    print(\"{{xs[i]}}\")\n    {after}\n  }}\n}}\n"
         ))
     };
     let number = |before: &str, after: &str| {
         with_header(format!(
-            "fn run(f: fn()) {{ f() }}\n\nfn f(n: Byte) -> Byte {{\n  mut m: Byte = n\n  mut s: Byte = 0\n  loop i in 0..m {{\n    {before}\n    s = m - i - 1\n    {after}\n  }}\n  s\n}}\n\nfn main() <console, alloc> {{ print(\"{{f(3)}}\") }}\n"
+            "fn run(f: fn()) {{ f() }}\n\nfn f(n: Byte) -> Byte {{\n  mut m: Byte = n\n  mut s: Byte = 0\n  loop i in 0..m {{\n    {before}\n    s = m - i - 1\n    {after}\n  }}\n  s\n}}\n\nfn main() <Console, Alloc> {{ print(\"{{f(3)}}\") }}\n"
         ))
     };
     for ((name, list_assign), (_, number_assign)) in wrap("xs = []").into_iter().zip(wrap("m = 0"))
@@ -506,15 +506,15 @@ fn a_break_in_an_if_gives_arith_the_condition_that_is_false_in_the_rest_of_the_r
         let t = ty.name;
         let round = "    if left < 3 { break }\n    left = left - 3\n";
         let plain = with_header(format!(
-            "fn f(n: {t}) -> {t} <diverge> {{\n  mut left: {t} = n\n  loop {{\n{round}  }}\n  left\n}}\n\nfn main() <console, alloc, diverge> {{\n  print(\"{{f(7)}}\")\n}}\n"
+            "fn f(n: {t}) -> {t} <Diverge> {{\n  mut left: {t} = n\n  loop {{\n{round}  }}\n  left\n}}\n\nfn main() <Console, Alloc, Diverge> {{\n  print(\"{{f(7)}}\")\n}}\n"
         ));
         let ranged = with_header(format!(
-            "fn f(n: {t}) -> {t} {{\n  mut left: {t} = n\n  loop i in 0..5 {{\n{round}  }}\n  left\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{f(7)}}\")\n}}\n"
+            "fn f(n: {t}) -> {t} {{\n  mut left: {t} = n\n  loop i in 0..5 {{\n{round}  }}\n  left\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f(7)}}\")\n}}\n"
         ));
         let mut sources = vec![plain, ranged];
         if !ty.signed {
             sources.push(with_header(format!(
-                "fn f(n: {t}) -> {t} {{\n  mut left: {t} = n\n  loop decreases left {{\n{round}  }}\n  left\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{f(7)}}\")\n}}\n"
+                "fn f(n: {t}) -> {t} {{\n  mut left: {t} = n\n  loop decreases left {{\n{round}  }}\n  left\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f(7)}}\")\n}}\n"
             )));
         }
         for source in sources {
@@ -522,27 +522,27 @@ fn a_break_in_an_if_gives_arith_the_condition_that_is_false_in_the_rest_of_the_r
         }
     }
     // Without the `if`, nothing says `left` is at least 3.
-    let bare = "use std.console (console, print)\n\nfn f(n: Byte) -> Byte <diverge> {\n  mut left: Byte = n\n  loop {\n    left = left - 3\n  }\n  left\n}\n\nfn main() <console, alloc, diverge> {\n  print(\"{f(7)}\")\n}\n";
+    let bare = "use std.console (Console, print)\n\nfn f(n: Byte) -> Byte <Diverge> {\n  mut left: Byte = n\n  loop {\n    left = left - 3\n  }\n  left\n}\n\nfn main() <Console, Alloc, Diverge> {\n  print(\"{f(7)}\")\n}\n";
     assert!(refused(bare).iter().any(|e| e.contains("left - 3")));
 }
 
 fn count_program(with: &str) -> String {
     with_header(format!(
-        "fn count() -> u64{effects} {{\n  mut left: u64 = 10\n  mut times: u64 = 0\n  loop{with} {{\n    if left < 3 {{ break }}\n    left = left - 3\n    times = wrapping_add(times, 1)\n  }}\n  times\n}}\n\nfn main() <console, alloc{more}> {{\n  print(\"{{count()}}\")\n}}\n",
-        effects = if with.is_empty() { " <diverge>" } else { "" },
-        more = if with.is_empty() { ", diverge" } else { "" },
+        "fn count() -> u64{effects} {{\n  mut left: u64 = 10\n  mut times: u64 = 0\n  loop{with} {{\n    if left < 3 {{ break }}\n    left = left - 3\n    times = wrapping_add(times, 1)\n  }}\n  times\n}}\n\nfn main() <Console, Alloc{more}> {{\n  print(\"{{count()}}\")\n}}\n",
+        effects = if with.is_empty() { " <Diverge>" } else { "" },
+        more = if with.is_empty() { ", Diverge" } else { "" },
     ))
 }
 
 /// The loop that counts how many threes fit in ten.
 fn a_loop_that_decreases_a_measure_ends_without_diverge() {
     prints(&count_program(" decreases left"), vec!["3".into()]);
-    // Without `decreases`, the function needs `diverge`.
+    // Without `decreases`, the function needs `Diverge`.
     let without = count_program("")
-        .replace(" <diverge>", "")
-        .replace(", diverge", "");
+        .replace(" <Diverge>", "")
+        .replace(", Diverge", "");
     assert!(
-        refused(&without).iter().any(|e| e.contains("`diverge`")),
+        refused(&without).iter().any(|e| e.contains("`Diverge`")),
         "for {without}"
     );
     prints(&count_program(""), vec!["3".into()]);
@@ -593,7 +593,7 @@ fn a_loop_with_decreases_compiles_exactly_when_the_measure_gets_smaller_and_stay
             format!("    if left < {guard} {{ break }}\n    left = left - {step}\n")
         };
         let source = with_header(format!(
-            "fn f(n: {t}) -> {t} {{\n  mut left: {t} = n\n  loop decreases left {{\n{rest}  }}\n  left\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{f(5)}}\")\n}}\n"
+            "fn f(n: {t}) -> {t} {{\n  mut left: {t} = n\n  loop decreases left {{\n{rest}  }}\n  left\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f(5)}}\")\n}}\n"
         ));
         let errors = refused(&source);
         let fits = step <= guard;
@@ -629,7 +629,7 @@ fn a_round_that_always_ends_in_break_has_no_place_to_go_round_again() {
             "if left == 0 { break } else { break }",
         ] {
             let source = with_header(format!(
-                "fn f(n: {t}) -> {t} {{\n  mut left: {t} = n\n  loop decreases left {{\n    {round}\n  }}\n  left\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{f(5)}}\")\n}}\n"
+                "fn f(n: {t}) -> {t} {{\n  mut left: {t} = n\n  loop decreases left {{\n    {round}\n  }}\n  left\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f(5)}}\")\n}}\n"
             ));
             assert_eq!(refused(&source), Vec::<String>::new(), "for {source}");
         }
@@ -678,7 +678,7 @@ fn every_loop_with_decreases_that_compiles_ends() {
     generate::check(59, 60, countdown, |c| {
         let (t, start, step) = (c.ty.name, c.start, c.step);
         let source = with_header(format!(
-            "fn rounds(n: {t}) -> u64 {{\n  mut left: {t} = n\n  mut times: u64 = 0\n  loop decreases left {{\n    if left < {step} {{ break }}\n    left = left - {step}\n    times = wrapping_add(times, 1)\n  }}\n  times\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{rounds({start})}}\")\n}}\n"
+            "fn rounds(n: {t}) -> u64 {{\n  mut left: {t} = n\n  mut times: u64 = 0\n  loop decreases left {{\n    if left < {step} {{ break }}\n    left = left - {step}\n    times = wrapping_add(times, 1)\n  }}\n  times\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{rounds({start})}}\")\n}}\n"
         ));
         prints(&source, vec![(start / step).to_string()]);
     });
@@ -691,12 +691,12 @@ fn a_measure_is_never_computed_when_the_program_runs() {
         let t = ty.name;
         let program = |head: &str, effects: &str| {
             with_header(format!(
-                "fn f(n: {t}) -> {t}{effects} {{\n  mut left: {t} = n\n  loop{head} {{\n    if left < 3 {{ break }}\n    left = left - 3\n  }}\n  left\n}}\n\nfn main() <console, alloc{effects2}> {{\n  print(\"{{f(10)}}\")\n}}\n",
-                effects2 = if effects.is_empty() { "" } else { ", diverge" },
+                "fn f(n: {t}) -> {t}{effects} {{\n  mut left: {t} = n\n  loop{head} {{\n    if left < 3 {{ break }}\n    left = left - 3\n  }}\n  left\n}}\n\nfn main() <Console, Alloc{effects2}> {{\n  print(\"{{f(10)}}\")\n}}\n",
+                effects2 = if effects.is_empty() { "" } else { ", Diverge" },
             ))
         };
         let with = lower(program(" decreases left", "").as_bytes()).expect("compiles");
-        let without = lower(program("", " <diverge>").as_bytes()).expect("compiles");
+        let without = lower(program("", " <Diverge>").as_bytes()).expect("compiles");
         assert_eq!(with, without, "for {t}");
     }
 }
@@ -707,7 +707,7 @@ fn a_measure_is_never_computed_when_the_program_runs() {
 fn a_loop_over_a_range_is_one_counter_and_one_comparison_each_time_round() {
     for ty in INTS {
         let source = with_header(format!(
-            "fn main() <console> {{\n  a: {t} = {a}\n  b: {t} = {b}\n  loop i in a..b {{ print(\"x\") }}\n}}\n",
+            "fn main() <Console> {{\n  a: {t} = {a}\n  b: {t} = {b}\n  loop i in a..b {{ print(\"x\") }}\n}}\n",
             t = ty.name,
             a = ty.min(),
             b = ty.max()
@@ -754,7 +754,7 @@ fn two_literal_ends_of_a_range_take_the_type_the_counter_is_used_as() {
         let (t, max) = (ty.name, ty.max());
         let source = |from: i128, by: i128| {
             with_header(format!(
-                "fn f() -> {t} {{\n  mut s: {t} = 0\n  loop i in {from}..{max} {{ s = i + {by} }}\n  s\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{f()}}\")\n}}\n"
+                "fn f() -> {t} {{\n  mut s: {t} = 0\n  loop i in {from}..{max} {{ s = i + {by} }}\n  s\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f()}}\")\n}}\n"
             ))
         };
         prints(&source(max - 3, 1), vec![max.to_string()]);
@@ -766,24 +766,24 @@ fn two_literal_ends_of_a_range_take_the_type_the_counter_is_used_as() {
         );
     }
     // Nothing decides, so the numbers are `Int`.
-    let nothing = "use std.console (console, print)\n\nfn main() <console, alloc> {\n  loop i in 0..3 { print(\"{i}\") }\n}\n";
+    let nothing = "use std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  loop i in 0..3 { print(\"{i}\") }\n}\n";
     prints(nothing, vec!["0".into(), "1".into(), "2".into()]);
 }
 
 /// `count_to` and `steps` of `open-loop.md`, whose measure is below zero if the
 /// place is past the end, though no round that goes on begins there.
 fn a_distance_to_an_end_is_proven_where_the_loop_goes_round_again_and_nowhere_before() {
-    let page = "use std.console (console, print)\nuse std.int (wrapping_add)\n\n\
+    let page = "use std.console (Console, print)\nuse std.int (wrapping_add)\n\n\
         fn count_to(size: u64) -> u64 {\n  mut at: u64 = 0\n  mut n: u64 = 0\n  loop decreases size - at {\n    if at >= size { break }\n    at = at + 1\n    n = wrapping_add(n, 1)\n  }\n  n\n}\n\n\
         fn skip(src: List[Byte], at: u64) -> next: u64\n  requires at < src.size\n  ensures next > at and next <= src.size\n{\n  at + 1\n}\n\n\
         fn steps(src: List[Byte]) -> u64 {\n  mut at: u64 = 0\n  mut n: u64 = 0\n  loop decreases src.size - at {\n    if at >= src.size { break }\n    at = skip(src, at)\n    n = wrapping_add(n, 1)\n  }\n  n\n}\n\n\
-        fn main() <console, alloc> {\n  print(\"{count_to(3)} {steps([1, 2, 3, 4])}\")\n}\n";
+        fn main() <Console, Alloc> {\n  print(\"{count_to(3)} {steps([1, 2, 3, 4])}\")\n}\n";
     prints(page, vec!["3 4".into()]);
     // The place goes toward the end by `step`, and the loop breaks where the
     // place is at or past the end, or only past it.
     for (guard, step) in [(">=", 1), (">=", 2), (">=", 0), (">", 1)] {
         let source = with_header(format!(
-            "fn f(size: u64) -> u64 {{\n  mut at: u64 = 0\n  loop decreases size - at {{\n    if at {guard} size {{ break }}\n    at = at + {step}\n  }}\n  at\n}}\n\nfn main() <console, alloc> {{\n  print(\"{{f(3)}}\")\n}}\n"
+            "fn f(size: u64) -> u64 {{\n  mut at: u64 = 0\n  loop decreases size - at {{\n    if at {guard} size {{ break }}\n    at = at + {step}\n  }}\n  at\n}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f(3)}}\")\n}}\n"
         ));
         let errors = refused(&source);
         // Past the end the measure is below zero, which is only left alone where
@@ -801,15 +801,15 @@ fn a_distance_to_an_end_is_proven_where_the_loop_goes_round_again_and_nowhere_be
 /// narrower use rather than at the end of the range.
 fn a_loop_over_0_to_256_binding_a_byte_prints_0_to_255_once_and_stops() {
     let expected: Vec<String> = (0..256).map(|n| n.to_string()).collect();
-    let bind = "use std.console (console, print)\n\nfn main() <console, alloc> {\n  loop i in 0..256 {\n    b: Byte = i\n    print(\"{b}\")\n  }\n}\n";
+    let bind = "use std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  loop i in 0..256 {\n    b: Byte = i\n    print(\"{b}\")\n  }\n}\n";
     prints(bind, expected.clone());
-    let masked = "use std.bits (bit_and)\nuse std.console (console, print)\n\nfn main() <console, alloc> {\n  loop i in 0..256 {\n    b: Byte = bit_and(i, 255)\n    print(\"{b}\")\n  }\n}\n";
+    let masked = "use std.bits (bit_and)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  loop i in 0..256 {\n    b: Byte = bit_and(i, 255)\n    print(\"{b}\")\n  }\n}\n";
     prints(masked, expected.clone());
-    let passed = "use std.console (console, print)\n\nfn show(b: Byte) <console, alloc> {\n  print(\"{b}\")\n}\n\nfn main() <console, alloc> {\n  loop i in 0..256 {\n    show(i)\n  }\n}\n";
+    let passed = "use std.console (Console, print)\n\nfn show(b: Byte) <Console, Alloc> {\n  print(\"{b}\")\n}\n\nfn main() <Console, Alloc> {\n  loop i in 0..256 {\n    show(i)\n  }\n}\n";
     prints(passed, expected);
     // One past `Byte`: the counter holds `0..=257`, so `b: Byte = i` is refused
     // at that binding.
-    let too_wide = "use std.console (console, print)\n\nfn main() <console, alloc> {\n  loop i in 0..257 {\n    b: Byte = i\n    print(\"{b}\")\n  }\n}\n";
+    let too_wide = "use std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  loop i in 0..257 {\n    b: Byte = i\n    print(\"{b}\")\n  }\n}\n";
     let errors = check(too_wide.as_bytes()).expect_err(too_wide);
     let use_line = 1 + too_wide
         .lines()
@@ -859,7 +859,7 @@ fn a_loop_whose_end_sits_at_the_edge_of_a_whole_number_type_runs_as_many_times_a
         let limit = expected + 2;
         let bind_line = format!("    x: {t} = i");
         let source = with_header(format!(
-            "fn main() <console, alloc> {{\n  mut count: Nat = 0\n  mut last: {t} = 0\n  loop i in {from}..{to} {{\n{bind_line}\n    last = x\n    count = wrapping_add(count, 1)\n    if count == {limit} {{ break }}\n  }}\n  print(\"{{count}} {{last}}\")\n}}\n",
+            "fn main() <Console, Alloc> {{\n  mut count: Nat = 0\n  mut last: {t} = 0\n  loop i in {from}..{to} {{\n{bind_line}\n    last = x\n    count = wrapping_add(count, 1)\n    if count == {limit} {{ break }}\n  }}\n  print(\"{{count}} {{last}}\")\n}}\n",
             from = r.from,
             to = r.to,
         ));
@@ -895,7 +895,7 @@ fn a_loop_whose_end_sits_at_the_edge_of_each_whole_number_type_counts_right_on_e
         );
         expected += &format!("{count} {}\n", to - 1);
     }
-    let source = with_header(format!("fn main() <console, alloc> {{\n{body}}}\n"));
+    let source = with_header(format!("fn main() <Console, Alloc> {{\n{body}}}\n"));
     let said = Outcome {
         stdout: expected.into_bytes(),
         status: 0,
@@ -925,7 +925,7 @@ fn a_discarded_loop_binder_works_in_nested_and_sequential_loops() {
                 ""
             };
             let source = with_header(format!(
-                "fn main() <console, alloc> {{\n  mut total: Nat = 0\n  loop _ in 0..{a} {{\n    loop _ in 0..{b} {{\n{extra}      total = wrapping_add(total, 1)\n    }}\n  }}\n  loop _ in 0..{c} {{\n    total = wrapping_add(total, 1)\n  }}\n  loop _ in 0..{d} {{\n    total = wrapping_add(total, 1)\n  }}\n  print(\"{{total}}\")\n}}\n"
+                "fn main() <Console, Alloc> {{\n  mut total: Nat = 0\n  loop _ in 0..{a} {{\n    loop _ in 0..{b} {{\n{extra}      total = wrapping_add(total, 1)\n    }}\n  }}\n  loop _ in 0..{c} {{\n    total = wrapping_add(total, 1)\n  }}\n  loop _ in 0..{d} {{\n    total = wrapping_add(total, 1)\n  }}\n  print(\"{{total}}\")\n}}\n"
             ));
             if read_underscore {
                 let errors = refused(&source);
@@ -946,7 +946,7 @@ fn a_discarded_loop_binder_works_over_values_take_lists_invariants_and_outer_dis
     // over ranges, lists, and `take` lists with heap-owning elements, plus an
     // invariant on a discarded-counter range loop.
     let valid = with_header(
-        "fn helper(_: Nat) -> Nat <alloc> {\n  _ = 1\n  mut count: Nat = 0\n  mut a: Nat = 0\n  mut b: Nat = 0\n  loop _ in 0..3 invariant a == b {\n    if a < 10 {\n      a = a + 1\n      b = b + 1\n    }\n    loop _ in 0..4 {\n      count = wrapping_add(count, 1)\n    }\n  }\n  _ = a - b\n  loop _ in 0..2 {\n    count = wrapping_add(count, 1)\n  }\n  xs: List[u64] = [1, 2]\n  ys: List[u64] = [3, 4, 5]\n  loop _ in xs {\n    loop _ in ys {\n      count = wrapping_add(count, 1)\n    }\n  }\n  outer: List[List[u64]] = [[1], [2]]\n  loop _ in take outer {\n    inner: List[List[u64]] = [[3], [4], [5]]\n    loop _ in take inner {\n      count = wrapping_add(count, 1)\n    }\n  }\n  count\n}\n\nfn main() <console, alloc> {\n  print(\"{helper(0)}\")\n}\n"
+        "fn helper(_: Nat) -> Nat <Alloc> {\n  _ = 1\n  mut count: Nat = 0\n  mut a: Nat = 0\n  mut b: Nat = 0\n  loop _ in 0..3 invariant a == b {\n    if a < 10 {\n      a = a + 1\n      b = b + 1\n    }\n    loop _ in 0..4 {\n      count = wrapping_add(count, 1)\n    }\n  }\n  _ = a - b\n  loop _ in 0..2 {\n    count = wrapping_add(count, 1)\n  }\n  xs: List[u64] = [1, 2]\n  ys: List[u64] = [3, 4, 5]\n  loop _ in xs {\n    loop _ in ys {\n      count = wrapping_add(count, 1)\n    }\n  }\n  outer: List[List[u64]] = [[1], [2]]\n  loop _ in take outer {\n    inner: List[List[u64]] = [[3], [4], [5]]\n    loop _ in take inner {\n      count = wrapping_add(count, 1)\n    }\n  }\n  count\n}\n\nfn main() <Console, Alloc> {\n  print(\"{helper(0)}\")\n}\n"
             .to_string(),
     );
     // 3*4 + 2 + 2*3 + 2*3 = 12 + 2 + 6 + 6 = 26
@@ -954,7 +954,7 @@ fn a_discarded_loop_binder_works_over_values_take_lists_invariants_and_outer_dis
 
     // Reading `_` inside a `loop _ in xs` is still refused.
     let read_over = with_header(
-        "fn main() <console, alloc> {\n  xs: List[u64] = [1, 2]\n  loop _ in xs {\n    x = _\n    _ = x\n  }\n}\n"
+        "fn main() <Console, Alloc> {\n  xs: List[u64] = [1, 2]\n  loop _ in xs {\n    x = _\n    _ = x\n  }\n}\n"
             .to_string(),
     );
     let errors = refused(&read_over);
@@ -965,7 +965,7 @@ fn a_discarded_loop_binder_works_over_values_take_lists_invariants_and_outer_dis
 
     // `loop _ in take ts` still refuses dropping an element without `Discard`.
     let undiscardable = with_header(
-        "struct Ticket {\n  id: Nat\n}\n\nwithout Copy for Ticket\nwithout Discard for Ticket\n\nfn drop_all(ts: take List[Ticket]) {\n  loop _ in take ts { }\n}\n\nfn main() <alloc> {\n  drop_all([Ticket(id: 1)])\n}\n"
+        "struct Ticket {\n  id: Nat\n}\n\nwithout Copy for Ticket\nwithout Discard for Ticket\n\nfn drop_all(ts: take List[Ticket]) {\n  loop _ in take ts { }\n}\n\nfn main() <Alloc> {\n  drop_all([Ticket(id: 1)])\n}\n"
             .to_string(),
     );
     let errors = refused(&undiscardable);
@@ -989,7 +989,7 @@ fn a_discarded_loop_binder_works_over_values_take_lists_invariants_and_outer_dis
 fn nested_discarded_take_loops_drop_each_element_without_leaking_memory() {
     let make = |rounds: usize| {
         format!(
-            "use std.console (console, print)\nuse std.int (wrapping_add, wrapping_mul)\nuse std.list (push)\nuse std.task (Task, join, spawn, task, test_scheduler)\n\nfn build(n: u64) -> List[u64] <alloc> {{\n  mut acc: List[u64] = []\n  loop i in 0..n {{ push(mut acc, i) }}\n  acc\n}}\n\nfn run_rounds(n: u64) -> u64 <task, alloc> {{\n  mut done: u64 = 0\n  loop r in 0..n {{\n    mut outer: List[Task[u64]] = []\n    loop _ in 0..2 {{ push(mut outer, spawn {{ build(1024).size }}) }}\n    loop _ in take outer {{\n      mut inner: List[Task[u64]] = []\n      loop _ in 0..2 {{ push(mut inner, spawn {{ r }}) }}\n      loop _ in take inner {{\n        done = wrapping_add(done, 1)\n        break\n      }}\n    }}\n    // Give detached children a chance to finish and return their stacks.\n    j = spawn {{ wrapping_add(r, 1) }}\n    done = wrapping_add(done, wrapping_mul(join(take j), 0))\n  }}\n  done\n}}\n\nfn main() <console, alloc, diverge> {{\n  with test_scheduler(1)\n  a = spawn {{ run_rounds({rounds}) }}\n  print(\"{{join(take a)}}\")\n}}\n"
+            "use std.console (Console, print)\nuse std.int (wrapping_add, wrapping_mul)\nuse std.list (push)\nuse std.task (Task, Tasks, join, spawn, test_scheduler)\n\nfn build(n: u64) -> List[u64] <Alloc> {{\n  mut acc: List[u64] = []\n  loop i in 0..n {{ push(mut acc, i) }}\n  acc\n}}\n\nfn run_rounds(n: u64) -> u64 <Tasks, Alloc> {{\n  mut done: u64 = 0\n  loop r in 0..n {{\n    mut outer: List[Task[u64]] = []\n    loop _ in 0..2 {{ push(mut outer, spawn {{ build(1024).size }}) }}\n    loop _ in take outer {{\n      mut inner: List[Task[u64]] = []\n      loop _ in 0..2 {{ push(mut inner, spawn {{ r }}) }}\n      loop _ in take inner {{\n        done = wrapping_add(done, 1)\n        break\n      }}\n    }}\n    // Give detached children a chance to finish and return their stacks.\n    j = spawn {{ wrapping_add(r, 1) }}\n    done = wrapping_add(done, wrapping_mul(join(take j), 0))\n  }}\n  done\n}}\n\nfn main() <Console, Alloc, Diverge> {{\n  with test_scheduler(1)\n  a = spawn {{ run_rounds({rounds}) }}\n  print(\"{{join(take a)}}\")\n}}\n"
         )
     };
     let allocated = |source: &str| -> (String, usize) {
@@ -1015,7 +1015,7 @@ fn a_discarded_range_loop_does_not_attach_range_bounds_to_an_outer_binding() {
     // `k` is the last outer binding in `body.names` before `loop _ in 0..xs.size`.
     // The discarded loop must not attach `0 <= k < xs.size` to `k`.
     let source =
-        "fn bad(xs: List[Byte], k: Nat) {\n  loop _ in 0..xs.size {\n    _ = xs[k]\n  }\n}\n\nfn main() <alloc> {\n  bad([1, 2, 3], 100)\n}\n";
+        "fn bad(xs: List[Byte], k: Nat) {\n  loop _ in 0..xs.size {\n    _ = xs[k]\n  }\n}\n\nfn main() <Alloc> {\n  bad([1, 2, 3], 100)\n}\n";
     let errors = refused(source);
     assert!(
         !errors.is_empty() && errors.iter().any(|m| m.contains("k < xs.size")),

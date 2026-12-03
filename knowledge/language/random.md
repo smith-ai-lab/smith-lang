@@ -4,7 +4,7 @@ title: Random values for tests
 description: The Random trait, which gives a value of a type that is good at finding mistakes, who has it without writing it, how its values are drawn, and how to take it away or replace it.
 status: partial
 built:
-  - "`trait Random[T] { fn random(key: take Key) -> T <alloc> }` in `std.random`, whose `random(take key)` is of the type its place asks for"
+  - "`trait Random[T] { fn random(key: take Key) -> T <Alloc> }` in `std.random`, whose `random(take key)` is of the type its place asks for"
   - "`Random` of every whole-number type and every range of 64 bits or fewer, of `f32`, `f64`, `bool`, `()`, and `str`, drawn as [How a value is drawn](#how-a-value-is-drawn) says"
   - "`Random` given to a struct, an enum, and a tuple whose every part has it, a part drawn from its own key of a `split`, an enum's case by one choice, and a type that holds itself drawn to a depth of 8 cases of enums"
   - "`without Random for T`, which is refused where a value of `T` is drawn, and a type's own `impl Random[T]`, which replaces the one it was given"
@@ -17,11 +17,11 @@ built:
 
 ```
 trait Random[T] {
-  fn random(key: take Key) -> T <alloc>
+  fn random(key: take Key) -> T <Alloc>
 }
 ```
 
-A `Key` is used once, as [Lending and take](take.md) describes, so `random` takes it. A text, and a type that holds itself, are built in memory, so `random` lists `alloc`.
+A `Key` is used once, as [Lending and take](take.md) describes, so `random` takes it. A text, and a type that holds itself, are built in memory, so `random` lists `Alloc`.
 
 ```
 n: i32 = random(take key)
@@ -77,7 +77,7 @@ struct Pair {
 }
 
 impl Random[Pair] {
-  fn random(key: take Key) -> Pair <alloc> {
+  fn random(key: take Key) -> Pair <Alloc> {
     n: i32 = random(take key)
     Pair(a: n, b: n)
   }
