@@ -36,6 +36,7 @@ The modules of the standard library, one file each, named for the module. A modu
 - [fs.md](fs.md): the `Fs` effect, for files: a file open for a block, ranges of it read as values, and reading and writing a whole file.
 - [net.md](net.md): the `Net` effect, for connections and datagrams, each a value used exactly once.
 - [store.md](store.md): the `store` effect, which keeps bytes under keys past the end of the program, and `save` and `load`, which keep any value that has `Serialize`.
+- [sql.md](sql.md): `std.sql`, with the `Sql` effect, linear `Tx` transactions, typed `|>` query builder with compile-time predicate/projection lowering, parameterized fragments, in-memory handler, and SQLite/PostgreSQL dialect renderers.
 - [fetch.md](fetch.md): the `Fetch` effect, by which a program sends an HTTP request to another server, and what answers it natively and in a WebAssembly module.
 - [alloc.md](alloc.md): `std.alloc`, with `arena`, which gives the rest of a block an arena of its own that is freed whole when the block ends.
 - [task.md](task.md): `std.task`, with `tasks`, `spawn`, and `join`, which open a task group, start a child in it, and wait for the child's value.

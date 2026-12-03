@@ -164,6 +164,13 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
 }
 ",
         ),
+        "Fragment" => (
+            "Fragment, fragment",
+            "fn main() <Alloc> {
+  f(fragment(\"SELECT 1\"))
+}
+",
+        ),
         "Html" => ("Html, render", "fn main() <Alloc> {
   f(render() { })
 }
