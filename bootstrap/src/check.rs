@@ -9103,6 +9103,7 @@ impl<'a> Checker<'a> {
             let unmarked = ownership::check(
                 self.defs,
                 &self.types,
+                &self.wrapped,
                 (view.f, scope, &view.params),
                 &mut self.errors,
                 &mut self.drops,

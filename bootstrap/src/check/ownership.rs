@@ -536,6 +536,7 @@ fn join(a: State, b: State) -> State {
 struct Walk<'a> {
     defs: &'a Defs<'a>,
     types: &'a HashMap<usize, Ty>,
+    wrapped: &'a HashMap<usize, (Ty, usize)>,
     f: &'a Function,
     scope: &'a Scope,
     errors: &'a mut Vec<Error>,
@@ -636,6 +637,7 @@ fn given_back(f: &Function) -> HashSet<usize> {
 pub(super) fn check(
     defs: &Defs,
     types: &HashMap<usize, Ty>,
+    wrapped: &HashMap<usize, (Ty, usize)>,
     (f, scope, params): (&Function, &Scope, &[(String, Ty)]),
     errors: &mut Vec<Error>,
     drops: &mut Drops,
@@ -643,6 +645,7 @@ pub(super) fn check(
     let mut walk = Walk {
         defs,
         types,
+        wrapped,
         f,
         scope,
         errors,
@@ -742,6 +745,15 @@ impl<'a> Walk<'a> {
 
     fn copies(&self, e: &Expr) -> bool {
         (self.types.get(&addr(e))).is_none_or(|ty| copies(self.defs, self.scope, ty))
+    }
+
+    /// The type an expression gives after any implicit single-step enum
+    /// wrapping, or its unwrapped type otherwise.
+    fn value_type(&self, e: &Expr) -> Option<&'a Ty> {
+        self.wrapped
+            .get(&addr(e))
+            .map(|(ty, _)| ty)
+            .or_else(|| self.types.get(&addr(e)))
     }
 
     /// Whether a value of the type may hold a child task.
@@ -879,11 +891,11 @@ impl<'a> Walk<'a> {
         let made = matches!(
             e,
             Expr::Call(_) | Expr::Tuple { .. } | Expr::List { .. } | Expr::Case { .. }
-        );
+        ) || self.wrapped.contains_key(&addr(e));
         if !made {
             return;
         }
-        let Some(ty) = self.types.get(&addr(e)) else {
+        let Some(ty) = self.value_type(e) else {
             return;
         };
         let Some(cause) = undiscardable(self.defs, self.scope, ty) else {
@@ -1520,7 +1532,7 @@ impl<'a> Walk<'a> {
                         self.record(Site::Replace(addr(stmt)), vec![old]);
                     }
                     self.bind(st, &key, l);
-                    if let Some(ty) = self.types.get(&addr(value)) {
+                    if let Some(ty) = self.value_type(value) {
                         self.own(st, &key, *pos, &ty.clone());
                     }
                 }
@@ -1572,7 +1584,7 @@ impl<'a> Walk<'a> {
                             fields, at: None, ..
                         },
                         Some(ty),
-                    ) = (stmt, self.types.get(&addr(value)).cloned())
+                    ) = (stmt, self.value_type(value).cloned())
                         && fields.is_empty()
                         && self.holds(&ty)
                         && !self.lent.contains_key(name)
@@ -1598,7 +1610,7 @@ impl<'a> Walk<'a> {
                             fields, at: None, ..
                         },
                         Some(ty),
-                    ) = (stmt, self.types.get(&addr(value)).cloned())
+                    ) = (stmt, self.value_type(value).cloned())
                         && !fields.is_empty()
                         && self.holds(&ty)
                         && !self.lent.contains_key(name)
@@ -1628,7 +1640,7 @@ impl<'a> Walk<'a> {
                         // The value a field held is dropped by the assignment,
                         // unless it was taken.
                         let kept = !moved.gone.iter().any(|(p, _)| overlap(p, &path));
-                        let old = self.types.get(&addr(value)).cloned();
+                        let old = self.value_type(value).cloned();
                         let cause = old.and_then(|ty| {
                             let cause = undiscardable(self.defs, self.scope, &ty)?;
                             Some((ty, cause))
@@ -1650,7 +1662,7 @@ impl<'a> Walk<'a> {
                         // there to be taken again.
                         let retaken = moved.gone.iter().any(|(p, _)| *p == path);
                         if let (true, Some(ty), Some(at)) =
-                            (retaken, self.types.get(&addr(value)), fields.last())
+                            (retaken, self.value_type(value), fields.last())
                             && undiscardable(self.defs, self.scope, ty).is_some()
                         {
                             moved.held.push(Held {
@@ -1668,7 +1680,7 @@ impl<'a> Walk<'a> {
                 Stmt::Destructure { pattern, value, .. } => {
                     let l = self.eval(st, value, Flow::Bind);
                     self.bind_pattern(st, pattern, &l);
-                    if let Some(ty) = self.types.get(&addr(value)) {
+                    if let Some(ty) = self.value_type(value) {
                         self.own_pattern(st, pattern, &ty.clone());
                     }
                 }
