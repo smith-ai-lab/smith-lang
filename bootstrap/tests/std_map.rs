@@ -43,6 +43,10 @@ pub const ONCE: &[Test] = &[
         "map_iterate_carries_no_alloc_and_allocates_no_memory",
         map_iterate_carries_no_alloc_and_allocates_no_memory,
     ),
+    (
+        "map_probing_uses_proofs_with_fewer_branches_and_steps",
+        map_probing_uses_proofs_with_fewer_branches_and_steps,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -1266,4 +1270,76 @@ fn main() <Console, Alloc> {
         "iterating Map allocated extra memory: build={taken_build:?}, iter={taken_iter:?}"
     );
 }
+
+fn map_probing_uses_proofs_with_fewer_branches_and_steps() {
+    let bench = r#"use std.console (Console, print)
+use std.int (saturating_add, wrapping_add, wrapping_mul)
+use std.map (Map, update)
+
+fn next_rng(s: u64) -> u64 {
+  wrapping_add(wrapping_mul(s, 6364136223846793005), 1442695040888963407)
+}
+
+fn main() <Console, Alloc> {
+  mut m: Map[u64, Nat] = []
+  mut s: u64 = 42
+  loop i in 0..96 {
+    s = next_rng(s)
+    k: u64 = s % 32
+    update(mut m, k, 1, fn(c) { saturating_add(c, 1) })
+  }
+  mut hits: Nat = 0
+  loop k in 0..64 {
+    match m[k] {
+      .some(v) { hits = saturating_add(hits, v) }
+      .none { }
+    }
+  }
+  print("{m.size} {hits}")
+}
+"#;
+    let lowered = lower(bench.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let count_switches = |needle: &str| -> usize {
+        lowered
+            .functions
+            .iter()
+            .find(|f| f.name.contains(needle))
+            .unwrap_or_else(|| panic!("expected function matching {needle}"))
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.end, scalar::End::Switch { .. }))
+            .count()
+    };
+    let find_slot_switches = count_switches("find_slot");
+    let find_empty_switches = count_switches("find_empty");
+    assert!(
+        find_slot_switches <= 9,
+        "expected find_slot to have at most 9 branches (no table bounds checks), got {find_slot_switches}"
+    );
+    assert!(
+        find_empty_switches <= 3,
+        "expected find_empty to have at most 3 branches (no table bounds checks), got {find_empty_switches}"
+    );
+    let optimized = scalar::passes(&lowered);
+    let (outcome, steps) = scalar::run_measured(&optimized);
+    assert_eq!(outcome.status, 0);
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout), "32 96\n");
+    assert!(
+        steps < 30_500,
+        "expected proof-checked map probing benchmark to run in < 30500 steps, got {steps}"
+    );
+
+    // Constructing `Map` with a table whose size is not `groups * 9` is refused.
+    let bad_table = r#"use std.map (Map)
+
+fn main() <Alloc> {
+  _ = Map(size: 0, keys: [], values: [], table: [0], groups: 1)
+}
+"#;
+    assert!(
+        smith::check(bad_table.as_bytes()).is_err(),
+        "constructing Map with table.size != groups * 9 must be refused"
+    );
+}
+
 
