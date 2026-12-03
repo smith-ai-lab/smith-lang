@@ -362,6 +362,7 @@ A Smith executable carries everything it runs. All of its code is compiled from 
 - **Bodies check independently.** Signatures are complete, so bodies are checked in parallel across every core.
 - **Rules, not search.** Every optimization above is a fixed rule.
 - **Proofs are checked, not found.**
+- **Embedded `std/` bodies are not re-proved on user builds.** Every function body, proof function, and loop invariant of `std/` is verified when the library is checked whole (`check_library` and `check_standard_library_part`, which `tests/read_by_reach.rs` runs). On a user build, type checking, call-site `requires` checks on calls into `std/`, integer-width inference, and lowering still run on reached `std/` items, while `arith` and kernel proof verification inside embedded `std/` bodies is skipped. Non-embedded project modules on disk are always fully proof-checked.
 - **No cache.** There is nothing to invalidate, download, or go stale.
 
 ## Platform layer

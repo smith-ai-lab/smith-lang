@@ -1000,6 +1000,10 @@ struct Defs<'a> {
     /// Whether every item of the library is checked, as a check of the library
     /// does, and not those a program reaches.
     whole: bool,
+    /// Module numbers of embedded `std/` modules whose function bodies were
+    /// already verified when the library was checked, so proof checking inside
+    /// their bodies is skipped on user builds. Empty when `whole` is true.
+    skip_std_proofs: Set<usize>,
     /// How each module wrote its names, and what each calls what.
     resolution: Resolution,
     function_names: ScopeTable<'a, usize>,
@@ -1176,6 +1180,13 @@ struct Spelled {
 }
 
 impl<'a> Defs<'a> {
+    /// Whether proof verification (`arith` / kernel) inside bodies at `pos` is
+    /// skipped because `pos` is in an embedded `std/` module on a user build.
+    #[inline]
+    pub(super) fn skip_proofs(&self, pos: Pos) -> bool {
+        of_std(pos) && self.skip_std_proofs.contains(&module_of(pos))
+    }
+
     /// The function the name written at `pos` is: what the module that wrote
     /// it calls it, found among the file's functions.
     #[inline]
@@ -2859,6 +2870,17 @@ fn check_reading(
     let (mut file, items, mut lazy) = splice(file, read, &mut errors, asks_function, &entry_path);
     lazy.written = written;
     file.modules = module_names(&labels, library);
+    let skip_std_proofs: Set<usize> = if whole {
+        Set::default()
+    } else {
+        labels
+            .iter()
+            .filter(|(number, label)| {
+                *number < FIRST_PROJECT && library.is_embedded(&format!("std.{label}"))
+            })
+            .map(|(number, _)| *number)
+            .collect()
+    };
     let checked = check_file(
         file,
         items,
@@ -2866,6 +2888,7 @@ fn check_reading(
         (errors, warnings, &refused),
         (prelude, &numeric),
         (whole, want_core, build),
+        skip_std_proofs,
     );
     if unimported.is_empty() {
         return checked
@@ -2910,7 +2933,7 @@ pub fn check_library(library: &Library) -> Vec<Error> {
 /// `parts`, each read whole and checked whole.
 fn check_library_part(library: &Library, part: usize, parts: usize) -> Vec<Error> {
     let mut found = Vec::new();
-    for (name, _) in library.modules.iter().skip(part).step_by(parts) {
+    for (name, _, _) in library.modules.iter().skip(part).step_by(parts) {
         let tokens = crate::lexer::lex(b"fn main() {}\n").expect("the file lexes");
         let file = crate::parser::parse(&tokens).expect("the file parses");
         if let Err(errors) = check_reading(
@@ -2943,7 +2966,7 @@ pub fn modules_whose_held_names_differ() -> Vec<String> {
         held
     };
     (library.modules.iter())
-        .map(|(name, _)| format!("std.{name}"))
+        .map(|(name, _, _)| format!("std.{name}"))
         .filter(|name| held(name, false) != held(name, true))
         .collect()
 }
@@ -2980,6 +3003,7 @@ fn check_file(
     (mut errors, import_warnings, refused_qualified): (Vec<Error>, Vec<Error>, &[Pos]),
     (prelude, numeric): (&Prelude, &[bool]),
     (whole, want_core, build): (bool, bool, bool),
+    skip_std_proofs: Set<usize>,
 ) -> Result<Checked, Vec<Error>> {
     let mut loaded: Vec<usize> = Vec::new();
     let mut file = split_needs(with_prelude(file, prelude, &loaded, numeric));
@@ -3245,6 +3269,7 @@ fn check_file(
     let mut defs = Defs {
         file: &file,
         whole,
+        skip_std_proofs,
         resolution,
         function_names,
         types,
@@ -4182,7 +4207,7 @@ struct Reached {
 /// of a project, which give the modules the standard library does not hold.
 /// The standard library is the files of `std/`.
 pub struct Library<'a> {
-    modules: Vec<(&'a str, &'a str)>,
+    modules: Vec<(&'a str, &'a str, bool)>,
     project: Option<Project<'a>>,
 }
 
@@ -4200,7 +4225,7 @@ impl<'a> Library<'a> {
     /// The library of the modules, given as a name and a source each.
     pub fn new(modules: &[(&'a str, &'a str)]) -> Library<'a> {
         Library {
-            modules: modules.to_vec(),
+            modules: modules.iter().map(|&(m, s)| (m, s, false)).collect(),
             project: None,
         }
     }
@@ -4210,7 +4235,7 @@ impl<'a> Library<'a> {
         Library {
             modules: LIBRARY_MODULES
                 .iter()
-                .filter_map(|m| library_source(m).map(|s| (*m, s)))
+                .filter_map(|m| library_source(m).map(|s| (*m, s, true)))
                 .collect(),
             project: None,
         }
@@ -4257,10 +4282,19 @@ impl<'a> Library<'a> {
         for module in &mut self.modules {
             if module.0 == name {
                 module.1 = text;
+                module.2 = false;
                 return;
             }
         }
-        self.modules.push((name, text));
+        self.modules.push((name, text, false));
+    }
+
+    /// Whether `module` is an embedded standard library module built into the
+    /// compiler, rather than a custom or replaced module.
+    fn is_embedded(&self, module: &str) -> bool {
+        module
+            .strip_prefix("std.")
+            .is_some_and(|short| self.modules.iter().any(|(m, _, e)| *m == short && *e))
     }
 
     /// The source of the module with a name written as in a `use`.
@@ -4269,8 +4303,8 @@ impl<'a> Library<'a> {
             Some(("std", short)) => self
                 .modules
                 .iter()
-                .find(|(m, _)| *m == short)
-                .map(|(_, s)| (*s).into()),
+                .find(|(m, _, _)| *m == short)
+                .map(|(_, s, _)| (*s).into()),
             _ if module == "std" => None,
             _ => self.project.as_ref()?.files.source(module).map(Into::into),
         }
@@ -4901,7 +4935,7 @@ impl<'l, 'a> Resolver<'l, 'a> {
     fn homes(&self) -> &HashMap<String, &'a str> {
         self.homes.get_or_init(|| {
             let mut homes = HashMap::new();
-            for (module, _) in &self.library.modules {
+            for (module, _, _) in &self.library.modules {
                 let Some(source) = self.library.source(&format!("std.{module}")) else {
                     continue;
                 };
@@ -5219,7 +5253,7 @@ impl<'l, 'a> Resolver<'l, 'a> {
                             .library
                             .modules
                             .iter()
-                            .map(|(m, _)| format!("`std.{m}`"))
+                            .map(|(m, _, _)| format!("`std.{m}`"))
                             .collect();
                         error.with_fix(format!("import from one of {}", known.join(", ")))
                     } else {
@@ -8335,6 +8369,9 @@ struct Body<'a> {
     parts: Vec<(usize, usize)>,
     /// Whether the body holds a `hole`, which exempts it from unused-effect warnings.
     has_hole: bool,
+    /// Whether proof verification (`arith` / kernel) inside this body is
+    /// skipped because it belongs to an embedded `std/` module on a user build.
+    skip_proofs: bool,
 }
 
 impl<'a> Checker<'a> {
@@ -9091,9 +9128,10 @@ impl<'a> Checker<'a> {
             expr_props: HashMap::new(),
             parts: Vec::new(),
             has_hole: false,
+            skip_proofs: self.defs.skip_proofs(f.pos),
         };
         body.facts.solving = self.solve.is_some();
-        body.facts.reads_bytes = self.needs_boundaries(f);
+        body.facts.reads_bytes = !body.skip_proofs && self.needs_boundaries(f);
         if let Template::Free(_) = template {
             self.hold_changed(&mut body, f);
             for requirement in &f.requires {
@@ -9101,7 +9139,7 @@ impl<'a> Checker<'a> {
             }
             self.hold_params(&mut body, f);
             self.measure_parts(&mut body, f);
-            if !f.ensures.is_empty() {
+            if !f.ensures.is_empty() && !body.skip_proofs {
                 proof::tails(&f.body, &mut body.tails);
             }
         } else if let Template::Impl(i, place) = template

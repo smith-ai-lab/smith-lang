@@ -65,6 +65,7 @@ impl Lin {
 /// Whether the goal follows from the facts: no values of the variables make
 /// every fact true and the goal false.
 pub fn proves(facts: &[Formula], goal: &Formula) -> bool {
+    crate::work::proof();
     let Some(denied) = goal.not() else {
         return false;
     };
@@ -78,6 +79,7 @@ pub fn proves(facts: &[Formula], goal: &Formula) -> bool {
 /// `proves` of `or` of the ways, and is quicker for it, as the ways are tried
 /// one at a time where the facts are only constraints.
 pub fn proves_one_of(facts: &[Formula], ways: &[Formula]) -> bool {
+    crate::work::proof();
     let denied: Option<Vec<Formula>> = ways.iter().map(Formula::not).collect();
     let Some(denied) = denied else {
         return false;

@@ -1994,7 +1994,7 @@ impl<'a> Checker<'a> {
         index: &Expr,
         pos: Pos,
     ) {
-        if !Self::decided(body) || body.contract {
+        if !Self::decided(body) || body.contract || body.skip_proofs {
             return;
         }
         let mut facts = std::mem::take(&mut body.facts);
@@ -2033,7 +2033,7 @@ impl<'a> Checker<'a> {
     /// is not above its second, and if it does not, the goal it could not
     /// prove.
     pub(super) fn range_ordered(&mut self, body: &mut Body<'a>, r: &Range) {
-        if !Self::decided(body) || body.contract {
+        if !Self::decided(body) || body.contract || body.skip_proofs {
             return;
         }
         let mut facts = std::mem::take(&mut body.facts);
@@ -2073,7 +2073,7 @@ impl<'a> Checker<'a> {
         pos: Pos,
         text: bool,
     ) {
-        if !Self::decided(body) || body.contract {
+        if !Self::decided(body) || body.contract || body.skip_proofs {
             return;
         }
         let mut facts = std::mem::take(&mut body.facts);
@@ -2161,6 +2161,9 @@ impl<'a> Checker<'a> {
         if !Self::decided(body) || body.contract {
             return false;
         }
+        if body.skip_proofs {
+            return true;
+        }
         let mut facts = std::mem::take(&mut body.facts);
         let mut builder = self.builder(body, &mut facts, true);
         let size = builder.list_size(of);
@@ -2205,7 +2208,7 @@ impl<'a> Checker<'a> {
         (whole, op): (String, ArithOp),
         op_pos: Pos,
     ) {
-        if !Self::decided(body) || body.contract {
+        if !Self::decided(body) || body.contract || body.skip_proofs {
             return;
         }
         let mut facts = std::mem::take(&mut body.facts);
@@ -2290,7 +2293,7 @@ impl<'a> Checker<'a> {
         else {
             return;
         };
-        if self.zero_divisors.contains(op_pos) {
+        if body.skip_proofs || self.zero_divisors.contains(op_pos) {
             return;
         }
         let mut facts = std::mem::take(&mut body.facts);
@@ -2379,7 +2382,7 @@ impl<'a> Checker<'a> {
     }
 
     pub(super) fn fits(&mut self, body: &mut Body<'a>, e: &Expr, t: Int) {
-        if !Self::decided(body) || body.contract {
+        if !Self::decided(body) || body.contract || body.skip_proofs {
             return;
         }
         let Expr::Arith { op, op_pos, .. } = e else {
@@ -2466,7 +2469,7 @@ impl<'a> Checker<'a> {
         what: &str,
         pos: Pos,
     ) {
-        if !Self::decided(body) || body.contract {
+        if !Self::decided(body) || body.contract || body.skip_proofs {
             return;
         }
         if !self.proves_at_most(body, by, limit - 1) {
@@ -2565,7 +2568,7 @@ impl<'a> Checker<'a> {
         (written, pos): (&str, Pos),
         fix: &str,
     ) {
-        if !Self::decided(body) || body.contract {
+        if !Self::decided(body) || body.contract || body.skip_proofs {
             return;
         }
         let mut facts = std::mem::take(&mut body.facts);
@@ -2619,7 +2622,7 @@ impl<'a> Checker<'a> {
         (name, end): (&str, bool),
         pos: Pos,
     ) {
-        if !Self::decided(body) || body.contract {
+        if !Self::decided(body) || body.contract || body.skip_proofs {
             return;
         }
         let mut facts = std::mem::take(&mut body.facts);
@@ -2691,6 +2694,9 @@ impl<'a> Checker<'a> {
     /// Reports a value of range `from` that enters the narrower range `to`
     /// where `arith` does not show that it fits.
     pub(super) fn enters(&mut self, body: &mut Body<'a>, value: &Expr, (from, to): (Int, Int)) {
+        if body.skip_proofs {
+            return;
+        }
         // A quotient that leaves a signed type does so only for the least
         // number divided by -1, which its own proof asks for, whatever else is
         // known of its operands.
@@ -3123,6 +3129,7 @@ impl<'a> Checker<'a> {
             expr_props: HashMap::new(),
             parts: Vec::new(),
             has_hole: false,
+            skip_proofs: self.defs.skip_proofs(f.pos),
         };
         let proof_param = |e: &Expr| {
             (0..f.params.len()).any(|k| {
@@ -3271,6 +3278,16 @@ impl<'a> Checker<'a> {
         {
             return;
         }
+        if body.skip_proofs {
+            for &(arg, place) in &args {
+                if owed_by(callee, place).is_some() {
+                    self.proof_names.insert(addr(arg));
+                }
+            }
+            if callee.ensures.is_empty() && !super::is_proof(callee) {
+                return;
+            }
+        }
         let mut facts = std::mem::take(&mut body.facts);
         let mut sums = HashMap::new();
         let mut texts: HashMap<String, String> = HashMap::new();
@@ -3347,80 +3364,85 @@ impl<'a> Checker<'a> {
         facts.paths = Some(paths);
         facts.places = Some(places);
         facts.args = Some(given);
-        self.statements_name_no_var(body, &args, callee);
-        // A proof written at the call is one of what the parameter owes.
-        let mut judged = Vec::new();
-        for &(arg, place) in &args {
-            if let Some(owed) = owed_by(callee, place) {
-                let name = (callee.params[place].name.as_str(), callee.name.as_str());
-                if self.proof_argument(body, &mut facts, arg, owed, name, &texts) {
-                    judged.extend(callee.requires.iter().position(|r| std::ptr::eq(r, owed)));
+        if !body.skip_proofs {
+            self.statements_name_no_var(body, &args, callee);
+            // A proof written at the call is one of what the parameter owes.
+            let mut judged = Vec::new();
+            for &(arg, place) in &args {
+                if let Some(owed) = owed_by(callee, place) {
+                    let name = (callee.params[place].name.as_str(), callee.name.as_str());
+                    if self.proof_argument(body, &mut facts, arg, owed, name, &texts) {
+                        judged.extend(callee.requires.iter().position(|r| std::ptr::eq(r, owed)));
+                    }
                 }
             }
-        }
-        // A proof parameter with no default is always passed, and the call that
-        // leaves it out is refused for that, not also for what it owes.
-        let left_out: Vec<usize> = (0..callee.params.len())
-            .filter(|&k| callee.params[k].default.is_none() && !args.iter().any(|(_, p)| *p == k))
-            .filter_map(|k| {
-                owed_by(callee, k)
-                    .and_then(|owed| callee.requires.iter().position(|r| std::ptr::eq(r, owed)))
-            })
-            .collect();
-        for (at, requirement) in callee.requires.iter().enumerate() {
-            // A proof that is passed is judged for what it proves alone.
-            if left_out.contains(&at) || judged.contains(&at) {
-                continue;
-            }
-            let said = self.said(body, &mut facts, requirement, true);
-            let proved = said
-                .as_ref()
-                .is_some_and(|g| proves(&background(&facts, std::iter::once(g)), g));
-            if !proved {
-                let goal = written_contract(&|n| texts.get(n).cloned(), requirement);
-                let note = callee.note(requirement);
-                if said.is_none()
-                    && let Some(call) = call
-                    && let Some(mut pending) = self.for_the_kernel(requirement, call, sig, &goal)
-                {
-                    pending.note = note.map(str::to_string);
-                    self.kernel_calls.push(pending);
+            // A proof parameter with no default is always passed, and the call that
+            // leaves it out is refused for that, not also for what it owes.
+            let left_out: Vec<usize> = (0..callee.params.len())
+                .filter(|&k| {
+                    callee.params[k].default.is_none() && !args.iter().any(|(_, p)| *p == k)
+                })
+                .filter_map(|k| {
+                    owed_by(callee, k)
+                        .and_then(|owed| callee.requires.iter().position(|r| std::ptr::eq(r, owed)))
+                })
+                .collect();
+            for (at, requirement) in callee.requires.iter().enumerate() {
+                // A proof that is passed is judged for what it proves alone.
+                if left_out.contains(&at) || judged.contains(&at) {
                     continue;
                 }
-                // What a construction cannot prove is said of the field.
-                let field = self
-                    .defs
-                    .constructions
-                    .iter()
-                    .flatten()
-                    .any(|(f, _)| std::ptr::eq(f, callee));
-                let proof_field = (0..callee.params.len())
-                    .find(|&k| owed_by(callee, k).is_some_and(|o| std::ptr::eq(o, requirement)))
-                    .filter(|_| field);
-                let error = match (note, proof_field) {
-                    (_, Some(k)) => {
-                        let of = crate::values::copy_of(&callee.name)
-                            .map_or(callee.name.as_str(), |(template, _)| template);
-                        Error::new(
+                let said = self.said(body, &mut facts, requirement, true);
+                let proved = said
+                    .as_ref()
+                    .is_some_and(|g| proves(&background(&facts, std::iter::once(g)), g));
+                if !proved {
+                    let goal = written_contract(&|n| texts.get(n).cloned(), requirement);
+                    let note = callee.note(requirement);
+                    if said.is_none()
+                        && let Some(call) = call
+                        && let Some(mut pending) =
+                            self.for_the_kernel(requirement, call, sig, &goal)
+                    {
+                        pending.note = note.map(str::to_string);
+                        self.kernel_calls.push(pending);
+                        continue;
+                    }
+                    // What a construction cannot prove is said of the field.
+                    let field = self
+                        .defs
+                        .constructions
+                        .iter()
+                        .flatten()
+                        .any(|(f, _)| std::ptr::eq(f, callee));
+                    let proof_field = (0..callee.params.len())
+                        .find(|&k| owed_by(callee, k).is_some_and(|o| std::ptr::eq(o, requirement)))
+                        .filter(|_| field);
+                    let error = match (note, proof_field) {
+                        (_, Some(k)) => {
+                            let of = crate::values::copy_of(&callee.name)
+                                .map_or(callee.name.as_str(), |(template, _)| template);
+                            Error::new(
+                                pos,
+                                format!(
+                                    "cannot prove `{}` of `{of}`: `{goal}`",
+                                    callee.params[k].name
+                                ),
+                            )
+                        }
+                        (Some(note), None) => Error::new(pos, note).with_goal(format!("`{goal}`")),
+                        (None, None) => Error::new(
                             pos,
                             format!(
-                                "cannot prove `{}` of `{of}`: `{goal}`",
-                                callee.params[k].name
+                                "cannot prove that `{goal}`, which `{}` requires of its arguments",
+                                callee.name
                             ),
-                        )
-                    }
-                    (Some(note), None) => Error::new(pos, note).with_goal(format!("`{goal}`")),
-                    (None, None) => Error::new(
-                        pos,
-                        format!(
-                            "cannot prove that `{goal}`, which `{}` requires of its arguments",
-                            callee.name
                         ),
-                    ),
-                };
-                self.errors.push(error.with_fix(
-                    "check the arguments first with an `if`, or state it in a `requires`",
-                ));
+                    };
+                    self.errors.push(error.with_fix(
+                        "check the arguments first with an `if`, or state it in a `requires`",
+                    ));
+                }
             }
         }
         if callee.result_name.is_none() && gives_back(callee) {
@@ -3660,7 +3682,7 @@ impl<'a> Checker<'a> {
     /// At the end of a body, where `e` is what it gives: every `ensures`
     /// must be proven of it.
     pub(super) fn ensure(&mut self, body: &mut Body<'a>, e: &Expr) {
-        if matches!(e, Expr::Hole { .. }) {
+        if body.skip_proofs || matches!(e, Expr::Hole { .. }) {
             return;
         }
         let Some(f) = body.f else {
@@ -3718,7 +3740,7 @@ impl<'a> Checker<'a> {
     /// `mut`, where `e` gives them back: every `ensures` must be proven of
     /// what they hold, and of what they were given, as `old` names it.
     fn ensure_changed(&mut self, body: &mut Body<'a>, f: &'a Function, e: &Expr) {
-        if matches!(e, Expr::Hole { .. }) || !Self::decided(body) {
+        if body.skip_proofs || matches!(e, Expr::Hole { .. }) || !Self::decided(body) {
             return;
         }
         let mut facts = std::mem::take(&mut body.facts);
@@ -3968,7 +3990,7 @@ impl<'a> Checker<'a> {
     /// of a range, if it has one, the last name: `arith` must prove that each
     /// invariant holds, with the counter as the first end of the range.
     pub(super) fn invariants_before(&mut self, body: &mut Body<'a>, l: &Loop, r: Option<&Range>) {
-        if l.invariants.is_empty() || !Self::decided(body) || body.contract {
+        if l.invariants.is_empty() || !Self::decided(body) || body.contract || body.skip_proofs {
             return;
         }
         let mark = body.facts.mark();
@@ -4042,7 +4064,11 @@ impl<'a> Checker<'a> {
         l: &Loop,
         r: Option<&Range>,
     ) {
-        if l.invariants.is_empty() || !Self::decided(body) || body.contract || ends_in_exit(&l.body)
+        if l.invariants.is_empty()
+            || !Self::decided(body)
+            || body.contract
+            || body.skip_proofs
+            || ends_in_exit(&l.body)
         {
             return;
         }
@@ -4513,7 +4539,7 @@ impl<'a> Checker<'a> {
     /// `start` when the round began: `arith` must prove that `e` is smaller,
     /// and is not below zero.
     pub(super) fn decreased(&mut self, body: &mut Body<'a>, l: &Loop, e: &Expr, start: &[Lin]) {
-        if !Self::decided(body) || body.contract || ends_in_exit(&l.body) {
+        if body.skip_proofs || !Self::decided(body) || body.contract || ends_in_exit(&l.body) {
             return;
         }
         let parts = std::slice::from_ref(e);
@@ -4745,6 +4771,7 @@ impl<'a> Checker<'a> {
             expr_props: HashMap::new(),
             parts: Vec::new(),
             has_hole: false,
+            skip_proofs: false,
         };
         let mut ok_names = Vec::new();
         self.prove_property_block(&mut body, &def.body, &mut ok_names)
@@ -4753,6 +4780,9 @@ impl<'a> Checker<'a> {
     /// Proves a boolean statement `goal` from `body.facts` using `arith`,
     /// reporting an error at `pos` when `arith` cannot prove it.
     pub(super) fn prove_bool_with_arith(&mut self, body: &mut Body<'a>, pos: Pos, goal: &Expr) {
+        if body.skip_proofs {
+            return;
+        }
         let was_contract = std::mem::replace(&mut body.contract, true);
         let errors_before = self.errors.len();
         self.condition(body, goal);

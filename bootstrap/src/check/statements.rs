@@ -1926,6 +1926,7 @@ impl<'a> Checker<'a> {
             expr_props: HashMap::new(),
             parts: Vec::new(),
             has_hole: false,
+            skip_proofs: false,
         };
         for (i, field) in def.fields.iter().enumerate() {
             if field.ty.statement.is_none()

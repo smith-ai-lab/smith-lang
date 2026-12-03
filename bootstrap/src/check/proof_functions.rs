@@ -49,6 +49,7 @@ impl<'a> Checker<'a> {
             expr_props: HashMap::new(),
             parts: Vec::new(),
             has_hole: false,
+            skip_proofs: self.defs.skip_proofs(def.pos),
         };
         // What the proof's caller owes is what it knows.
         for requirement in &def.requires {
@@ -59,6 +60,9 @@ impl<'a> Checker<'a> {
         body.contract = true;
         self.condition(&mut body, statement);
         body.contract = false;
+        if body.skip_proofs {
+            return;
+        }
         if !def.effects.is_empty() {
             self.errors.push(Error::new(
                 def.pos,
@@ -75,6 +79,9 @@ impl<'a> Checker<'a> {
     fn compound_proof_function(&mut self, f: usize) {
         let defs = self.defs;
         let (def, sig) = (&defs.file.functions[f], &defs.signatures[f]);
+        if defs.skip_proofs(def.pos) {
+            return;
+        }
         let Some(result_ty) = def.result.as_ref() else {
             return;
         };
@@ -112,6 +119,7 @@ impl<'a> Checker<'a> {
             expr_props: HashMap::new(),
             parts: Vec::new(),
             has_hole: false,
+            skip_proofs: false,
         };
         for requirement in &def.requires {
             self.assume(&mut body, requirement, true);
