@@ -1431,7 +1431,13 @@ impl<'a> Lowering<'a> {
         // The network and the clock suspend a task, and a copy that calls them
         // under a scheduler is given the scheduler's state, as one that calls
         // `spawn` is.
-        let suspends = effects.iter().any(|e| of_a_waiting_effect(defs, e));
+        let suspends = effects.iter().any(|e| of_a_waiting_effect(defs, e))
+            || matches!(
+                instance.template,
+                Template::Free(f)
+                    if crate::check::of_std(defs.file.functions[f].pos)
+                        && crate::check::written_name(&defs.file.functions[f].name) == "system_sleep"
+            );
         let asks_the_scheduler = effects
             .iter()
             .any(|e| e.declared().is_some_and(|at| defs.is_scheduler(at)));

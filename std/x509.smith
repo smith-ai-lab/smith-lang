@@ -1,6 +1,6 @@
 use std.der (Value, bits, children, object, text, value, whole)
 use std.base64 (decode)
-use std.instant (Instant, instant)
+use std.time (Instant, instant)
 use std.int (narrow, wrapping_add, wrapping_mul)
 use std.list (push)
 use std.text (Text, append_ascii, finish, new as new_text)

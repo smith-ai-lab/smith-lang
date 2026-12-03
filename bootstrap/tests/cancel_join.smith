@@ -2,7 +2,7 @@
 // run by the scheduler of a test. The second task runs out of memory at its second step, while the third
 // waits for the fourth, which waits for a handle that is never ready.
 use std.console (Console, print)
-use std.instant (ms)
+use std.time (ms)
 use std.int (wrapping_add)
 use std.list (push)
 use std.net (Connection, close, connection, handle, Net, release)

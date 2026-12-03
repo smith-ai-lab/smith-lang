@@ -1,7 +1,6 @@
 use std.console (Console, print)
-use std.instant (ms)
 use std.task (spawn, tasks)
-use std.time (sleep, Time)
+use std.time (Time, ms, sleep)
 
 // Writes until the system refuses, which it does once the reader of standard
 // output has gone, and ends the task and no more.

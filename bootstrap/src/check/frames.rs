@@ -14,6 +14,7 @@ pub(super) enum Kind {
     Poll,
     Result,
     Wait,
+    WaitTime,
     Address,
     At,
     Scheduled,
@@ -33,6 +34,7 @@ pub(super) fn kind(call: &Call) -> Option<Kind> {
         "__poll" => Some(Kind::Poll),
         "__result" => Some(Kind::Result),
         "__wait" => Some(Kind::Wait),
+        "__wait_time" => Some(Kind::WaitTime),
         "__address" => Some(Kind::Address),
         "__frame_at" => Some(Kind::At),
         "__scheduled" => Some(Kind::Scheduled),
@@ -67,23 +69,6 @@ impl<'a> Checker<'a> {
         want: &Want,
     ) -> Ty {
         let defs = self.defs;
-        if kind == Kind::Scheduled {
-            // Whether a scheduler that holds state is in force where the call is
-            // written, which is known when the copy is built, so an `if` on it
-            // is lowered as the one block that holds.
-            return self.defs.bool_ty();
-        }
-        let (Some(frame), Some(poll), Some(wait)) = (defs.frame, defs.poll, defs.wait) else {
-            self.errors.push(Error::new(
-                call.pos,
-                format!(
-                    "`{}` needs `std.task`, which this program does not use",
-                    call.callee
-                ),
-            ));
-            return self.unknown_call(body, call);
-        };
-        let frame = Ty::Struct(frame, Vec::new());
         let one = |name: &str, ty: Ty, gives: Ty| Signature {
             written: Vec::new(),
             scope: Scope::default(),
@@ -98,6 +83,30 @@ impl<'a> Checker<'a> {
             effects: Vec::new(),
             fn_effects: vec![Vec::new()],
         };
+        if kind == Kind::Scheduled {
+            // Whether a scheduler that holds state is in force where the call is
+            // written, which is known when the copy is built, so an `if` on it
+            // is lowered as the one block that holds.
+            return self.defs.bool_ty();
+        }
+        if kind == Kind::WaitTime {
+            // Suspends a scheduled task for a span of milliseconds without
+            // requiring `std.time` to import `std.task`.
+            let signature = one("ms", Ty::Int(Int::U64), Ty::Nothing);
+            self.arguments(body, call, &signature, false, None, None);
+            return Ty::Nothing;
+        }
+        let (Some(frame), Some(poll), Some(wait)) = (defs.frame, defs.poll, defs.wait) else {
+            self.errors.push(Error::new(
+                call.pos,
+                format!(
+                    "`{}` needs `std.task`, which this program does not use",
+                    call.callee
+                ),
+            ));
+            return self.unknown_call(body, call);
+        };
+        let frame = Ty::Struct(frame, Vec::new());
         match kind {
             Kind::Frame => {
                 // The lambda may carry the effects of the function it is
@@ -161,7 +170,9 @@ impl<'a> Checker<'a> {
                 self.arguments(body, call, &signature, false, None, None);
                 gives
             }
-            Kind::Scheduled => unreachable!("answered before the frame's types are read"),
+            Kind::Scheduled | Kind::WaitTime => {
+                unreachable!("answered before the frame's types are read")
+            }
             Kind::Drop => {
                 // A frame whose result nothing reads, given back whole.
                 let signature = one("frame", frame, Ty::Nothing);

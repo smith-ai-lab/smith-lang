@@ -116,14 +116,14 @@ This is refused at the first `t`, which the assignment drops.
 `open` below is written for [`with`](with.md): it lends the handle to the rest of the caller's block, and closes it afterwards. Leaving out `close_read`, or putting a step that can fail between opening and closing, does not compile. The body's own effects, here `Alloc` from `read`, are allowed because `first_bytes` declares them.
 
 ```
-fn open[T](path: str, body: fn(ReadFile) -> Result[T, FsError]) -> Result[T, FsError] <Fs> {
+fn open[T](path: str, body: fn(ReadFile) -> Result[T, Error]) -> Result[T, Error] <Fs> {
   handle = try open_file(path)
   r = body(handle)
   close_read(take handle)
   r
 }
 
-fn first_bytes(path: str) -> Result[List[Byte], FsError] <Fs, Alloc> {
+fn first_bytes(path: str) -> Result[List[Byte], Error] <Fs, Alloc> {
   with f = open(path)
   read(f, 0..16)
 }

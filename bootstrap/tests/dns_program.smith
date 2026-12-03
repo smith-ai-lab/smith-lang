@@ -1,12 +1,11 @@
 use std.console (Console, print)
 use std.deserialize (ReadError)
 use std.text (from_text)
-use std.instant (ms)
 use std.int (wrapping_add)
 use std.list (push)
 use std.net (NetError, resolve)
 use std.task (join, spawn, Tasks, tasks)
-use std.time (sleep, Time)
+use std.time (Time, ms, sleep)
 
 // The bytes of an address, each as a number and a dot after it but the last.
 fn written(address: List[Byte]) -> str <Alloc> {

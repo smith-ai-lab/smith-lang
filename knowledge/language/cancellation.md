@@ -32,8 +32,7 @@ Giving up on work that takes too long is ordinary code: spawn the work and a wai
 
 ```
 use std.fetch (Fetch, FetchError, Response, get)
-use std.instant (seconds)
-use std.time (Time, sleep)
+use std.time (Time, seconds, sleep)
 
 enum Outcome {
   page: Result[Response[65536], FetchError]

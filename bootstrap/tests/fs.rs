@@ -1,11 +1,11 @@
 //! `std.fs` reads and writes files by the system's own calls on Linux, and over
-//! files kept in memory under `memory_fs`, with the same source and the same
+//! files kept in memory under `memory`, with the same source and the same
 //! answers.
 //!
 //! The programs that the tests run are one text that a test fills with lines: a
-//! test of what must be true of files runs it under `memory_fs`, in the
+//! test of what must be true of files runs it under `memory`, in the
 //! evaluator for the small sizes, and natively, on Linux, for every size, and
-//! under `memory_fs` natively for the large ones, and compares what it printed
+//! under `memory` natively for the large ones, and compares what it printed
 //! with what the test works out in Rust from the numbers it chose.
 //!
 //! The tests that make pipes and read modes run where the system has them, which
@@ -114,14 +114,14 @@ fn program(body: &str, dir: &str, memory: bool) -> String {
     // Windows reads a path written with `/` as it reads one written with `\\`.
     let body = body.replace("DIR", &dir.replace('\\', "/"));
     let main = if memory {
-        "fn main() <Console, Alloc> {\n  with memory_fs([])\n  run()\n}\n"
+        "fn main() <Console, Alloc> {\n  with memory([])\n  run()\n}\n"
     } else {
         "fn main() <Console, Alloc, Fs> {\n  run()\n}\n"
     };
     format!(
         "use std.bits (bit_and)
 use std.console (Console, print)
-use std.fs (Fs, FsError, MemoryFile, create, create_file, memory_fs, open, read, read_all, size, write, write_all)
+use std.fs (Fs, Error, MemoryFile, create, create_file, memory, open, read, read_all, size, write, write_all)
 use std.list (push)
 
 fn byte_at(i: Nat) -> Byte {{
@@ -135,24 +135,24 @@ fn content(n: Nat) -> List[Byte] <Alloc> {{
   made
 }}
 
-fn head(path: str) -> Result[List[Byte], FsError] <Fs, Alloc> {{
+fn head(path: str) -> Result[List[Byte], Error] <Fs, Alloc> {{
   with f = open(path)
   read(f, 0..64)
 }}
 
-fn window(path: str, from: Nat, to: Nat) -> Result[List[Byte], FsError] <Fs, Alloc>
+fn window(path: str, from: Nat, to: Nat) -> Result[List[Byte], Error] <Fs, Alloc>
   requires from <= to
 {{
   with f = open(path)
   read(f, from..to)
 }}
 
-fn copy(from: str, to: str) -> Result[(), FsError] <Fs, Alloc> {{
+fn copy(from: str, to: str) -> Result[(), Error] <Fs, Alloc> {{
   bytes = try read_all(from)
   write_all(to, bytes)
 }}
 
-fn kind(e: FsError) -> str {{
+fn kind(e: Error) -> str {{
   match e {{
     .missing(path) {{ \"missing\" }}
     .denied(path) {{ \"denied\" }}
@@ -263,7 +263,7 @@ fn a_copy_of_a_file_has_the_bytes_of_the_original_natively() {
     for said in native(&natively) {
         assert_eq!(said, copy_expected(LARGE));
     }
-    // The same source under `memory_fs`, built as an executable.
+    // The same source under `memory`, built as an executable.
     let kept = program(&copy_lines(LARGE), "m", true);
     for said in native(&kept) {
         assert_eq!(said, copy_expected(LARGE));
@@ -338,7 +338,7 @@ fn a_file_that_is_not_there_is_missing_under_memory_fs() {
     let body = "  match read_all(\"m/nothing\") {\n    .ok(_) { print(\"read\") }\n    .err(e) { print(kind(e)) }\n  }\n  match open_it(\"m/nothing\") {\n    .ok(_) { print(\"opened\") }\n    .err(e) { print(kind(e)) }\n  }\n";
     let source = program(body, "m", true).replace(
         "fn kind(",
-        "fn open_it(path: str) -> Result[(), FsError] <Fs> {\n  with f = open(path)\n  .ok(())\n}\n\nfn kind(",
+        "fn open_it(path: str) -> Result[(), Error] <Fs> {\n  with f = open(path)\n  .ok(())\n}\n\nfn kind(",
     );
     assert_eq!(evaluated(&source), "missing\nmissing\n", "for {source}");
 }
@@ -347,9 +347,9 @@ fn a_file_that_is_not_there_is_missing_under_memory_fs() {
 /// program that goes on after each refusal.
 fn a_handler_that_refuses_gives_denied_and_failed_as_values_and_no_operation_ends_the_program() {
     let source = "use std.console (Console, print)
-use std.fs (Fs, FsError, read_all, release, write_all)
+use std.fs (Fs, Error, read_all, release, write_all)
 
-fn kind(e: FsError) -> str {
+fn kind(e: Error) -> str {
   match e {
     .missing(path) { \"missing\" }
     .denied(path) { \"denied\" }
@@ -357,7 +357,7 @@ fn kind(e: FsError) -> str {
   }
 }
 
-fn tell(r: Result[List[Byte], FsError]) <Console, Alloc> {
+fn tell(r: Result[List[Byte], Error]) <Console, Alloc> {
   match r {
     .ok(_) { print(\"ok\") }
     .err(e) { print(kind(e)) }
@@ -393,10 +393,10 @@ fn main() <Console, Alloc> {
 /// Each case written by its `Fmt`: the path, and then what went wrong.
 fn each_case_of_an_fs_error_is_written_as_its_path_and_what_went_wrong() {
     let source = "use std.console (Console, print)
-use std.fs (FsError)
+use std.fs (Error)
 
 fn main() <Console, Alloc> {
-  errors: List[FsError] = [
+  errors: List[Error] = [
     .missing(\"missing.txt\"),
     .denied(\"secret.key\"),
     .failed((\"data.bin\", \"read: error 5\")),
@@ -417,9 +417,9 @@ fn a_main_that_returns_an_fs_error_with_try_says_what_failed_and_ends_with_statu
     let d = dir.to_str().unwrap().replace('\\', "/");
     let source = format!(
         "use std.console (Console, print)
-use std.fs (Fs, FsError, read_all, write_all)
+use std.fs (Fs, Error, read_all, write_all)
 
-fn main() -> Result[(), FsError] <Console, Fs, Alloc> {{
+fn main() -> Result[(), Error] <Console, Fs, Alloc> {{
   bytes = try read_all(\"{d}/photo.jpg\")
   try write_all(\"{d}/photo-copy.jpg\", bytes)
   print(\"copied {{bytes.size}} bytes\")
@@ -455,9 +455,9 @@ fn an_error_of_an_operation_on_a_file_names_the_path_the_file_was_opened_with() 
     // A directory is opened, and the system refuses to read it.
     let source = format!(
         "use std.console (Console, print)
-use std.fs (Fs, FsError, open, read)
+use std.fs (Fs, Error, open, read)
 
-fn main() -> Result[(), FsError] <Console, Fs, Alloc> {{
+fn main() -> Result[(), Error] <Console, Fs, Alloc> {{
   with f = open(\"{d}/data.bin\")
   match read(f, 0..1) {{
     .ok(_) {{ print(\"read\") }}
@@ -613,12 +613,11 @@ fn a_task_that_waits_to_read_a_file_suspends_only_itself() {
 fn a_task_that_waits_to_read_a_file_suspends_only_itself() {
     use std::os::unix::fs::OpenOptionsExt;
     let source = "use std.console (Console, print)
-use std.fs (Fs, FsError, open, read)
-use std.instant (ms)
+use std.fs (Fs, Error, open, read)
 use std.task (Tasks, join, spawn, tasks)
-use std.time (Time, sleep)
+use std.time (Time, ms, sleep)
 
-fn pull(path: str) -> Result[Nat, FsError] <Fs, Alloc, Console> {
+fn pull(path: str) -> Result[Nat, Error] <Fs, Alloc, Console> {
   with f = open(path)
   print(\"waiting\")
   bytes = try read(f, 0..5)
@@ -692,9 +691,9 @@ fn errors(source: &str) -> Vec<Error> {
 /// A function that opens a file and then runs the lines.
 fn opened(lines: &str) -> String {
     format!(
-        "use std.fs (Fs, FsError, close_read, open_file, read, size)
+        "use std.fs (Fs, Error, close_read, open_file, read, size)
 
-fn use_it(path: str) -> Result[(), FsError] <Fs, Alloc> {{
+fn use_it(path: str) -> Result[(), Error] <Fs, Alloc> {{
   value = try open_file(path)
 {lines}  .ok(())
 }}
@@ -731,7 +730,7 @@ fn a_file_opened_to_read_is_refused_a_write_and_one_made_to_write_a_read_where_i
     for (lend, has) in ways {
         for (call, needs) in calls {
             let before = format!(
-                "use std.fs (Fs, FsError, create, open, read, size, write)
+                "use std.fs (Fs, Error, create, open, read, size, write)
 
 fn main() <Fs, Alloc> {{
   match go() {{
@@ -740,7 +739,7 @@ fn main() <Fs, Alloc> {{
   }}
 }}
 
-fn go() -> Result[(), FsError] <Fs, Alloc> {{
+fn go() -> Result[(), Error] <Fs, Alloc> {{
   with f = {lend}(\"a\")
   _ = "
             );
@@ -764,8 +763,7 @@ fn a_function_that_holds_a_file_while_it_may_wait_and_does_not_carry_fs_is_refus
     let waiting = |effects: &str| {
         format!(
             "use std.fs (Fs, WriteFile, close_write, file_to_write)
-use std.instant (ms)
-use std.time (Time, sleep)
+use std.time (Time, ms, sleep)
 
 fn pause(f: take WriteFile) -> WriteFile <{effects}> {{
   sleep(ms(10))

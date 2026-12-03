@@ -1,10 +1,9 @@
 use std.deserialize (ReadError)
 use std.text (from_text)
-use std.instant (ms)
 use std.list (push)
 use std.net (Connection, Listener, NetError, accept, close, listen, Net, read)
 use std.task (spawn, Tasks, tasks)
-use std.time (sleep, Time)
+use std.time (Time, ms, sleep)
 
 // Waits for the peer to say something, which it never does.
 fn hold(c: take Connection) <Net, Tasks, Alloc> {

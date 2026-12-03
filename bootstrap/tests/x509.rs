@@ -124,7 +124,7 @@ fn certificates_program(inputs: &[Vec<u8>]) -> String {
     let mut source = String::from(
         "use std.bits (bit_and, shift_right)
 use std.console (Console, print)
-use std.instant (since_1970)
+use std.time (since_1970)
 use std.int (wrapping_add)
 use std.list (freeze, push)
 use std.text (from_utf8)

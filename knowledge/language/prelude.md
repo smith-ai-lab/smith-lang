@@ -69,10 +69,10 @@ So `add`, `sub`, `div`, `compare`, `convert`, and the others are not names a fil
 A name that is not in the table is imported. That holds for the rest of the standard library as for a program's own modules.
 
 ```
-use std.fs (Fs, FsError, read_all)
+use std.fs (Fs, Error, read_all)
 use std.list (push)
 
-fn lines_of(path: str) -> Result[List[Byte], FsError] <Fs, Alloc> {
+fn lines_of(path: str) -> Result[List[Byte], Error] <Fs, Alloc> {
   read_all(path)
 }
 ```

@@ -9,7 +9,7 @@ description: Every error type of the standard library is an enum whose cases hol
 An operation of the standard library that can fail gives a `Result`, and its error is an [enum](../language/enums.md) of the ways it fails. Each case holds what the operation was given that a message needs, so the error says what failed and what it failed on. A case that has more to say holds a tuple.
 
 ```
-enum FsError {
+enum Error {
   missing: str
   denied: str
   failed: (str, str)
@@ -21,9 +21,9 @@ enum FsError {
 A program that reacts to a failure matches the case. One that only reports it does not look inside.
 
 ```
-use std.fs (Fs, read_all, FsError)
+use std.fs (Fs, read_all, Error)
 
-fn load(path: str) -> Result[List[Byte], FsError] <Fs, Alloc> {
+fn load(path: str) -> Result[List[Byte], Error] <Fs, Alloc> {
   match read_all(path) {
     .ok(bytes) { .ok(bytes) }
     .err(e) {
@@ -53,9 +53,9 @@ A [`main`](../language/main.md) that returns a `Result` writes its error with th
 
 ```
 use std.console (Console, print)
-use std.fs (Fs, read_all, write_all, FsError)
+use std.fs (Fs, read_all, write_all, Error)
 
-fn main() -> Result[(), FsError] <Console, Fs, Alloc> {
+fn main() -> Result[(), Error] <Console, Fs, Alloc> {
   bytes = try read_all("photo.jpg")
   try write_all("photo-copy.jpg", bytes)
   print("copied {bytes.size} bytes")
@@ -69,7 +69,7 @@ Where `photo.jpg` is not there, this writes `photo.jpg: no such file` to standar
 
 | Module | Error | Each case holds |
 | --- | --- | --- |
-| [`std.fs`](fs.md) | `FsError` | The path the operation was given, or the one the `ReadFile` or `WriteFile` was opened with |
+| [`std.fs`](fs.md) | `Error` | The path the operation was given, or the one the `ReadFile` or `WriteFile` was opened with |
 | [`std.net`](net.md) | `NetError` | The host and the port, as `example.com:80`, that the operation was given, or the one the handle was opened with |
 | [`std.fetch`](fetch.md) | `FetchError` | The URL of the request |
 

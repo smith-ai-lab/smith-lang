@@ -36,7 +36,7 @@ pub const ONCE: &[Test] = &[
 fn program(joins: &str) -> String {
     format!(
         "use std.console (Console, print)
-use std.instant (ms)
+use std.time (ms)
 use std.list (push)
 use std.task (join, spawn, test_ready_by, test_scheduler)
 

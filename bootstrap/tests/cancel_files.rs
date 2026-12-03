@@ -45,7 +45,7 @@ pub const ONCE: &[Test] = &[
 fn program(functions: &str, tasks: &str) -> String {
     format!(
         "use std.console (Console, print)
-use std.instant (ms)
+use std.time (ms)
 use std.int (wrapping_add)
 use std.fs (Fs, ReadFile, WriteFile, close_read, close_write, file_to_read, file_to_write, handle, release)
 use std.list (freeze, push)
@@ -236,14 +236,14 @@ fn outer(n: 0..1000) -> u64 <Fs, Alloc> {
     );
 }
 
-/// Under `memory_fs` a cancelled task that holds a file it opened and one it
+/// Under `memory` a cancelled task that holds a file it opened and one it
 /// created closes each through the operation of its kind: a handler between
-/// the tasks and `memory_fs` says each close it is asked and hands the file to
-/// the `close_read` or `close_write` of `memory_fs`, and the program ends.
+/// the tasks and `memory` says each close it is asked and hands the file to
+/// the `close_read` or `close_write` of `memory`, and the program ends.
 fn a_cancelled_task_closes_each_file_of_memory_fs_through_the_operation_of_its_kind() {
     let source = "use std.console (Console, print)
-use std.fs (Fs, MemoryFile, close_read, close_write, create_file, memory_fs, open_file, read, size, write)
-use std.instant (ms)
+use std.fs (Fs, MemoryFile, close_read, close_write, create_file, memory, open_file, read, size, write)
+use std.time (ms)
 use std.task (Tasks, spawn, test_ready, test_ready_by, test_scheduler_with_io)
 
 fn hold() -> u64 <Fs, Tasks, Alloc> {
@@ -296,7 +296,7 @@ fn telling[T](body: fn() -> T <Fs>) -> T <Fs, Console, Alloc> {
 }
 
 fn main() <Console, Alloc, Diverge, Fs> {
-  with memory_fs([MemoryFile(path: \"a\", bytes: [1])])
+  with memory([MemoryFile(path: \"a\", bytes: [1])])
   with telling()
   print(\"{run()}\")
 }

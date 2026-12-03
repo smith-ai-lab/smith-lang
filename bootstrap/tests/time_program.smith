@@ -1,6 +1,5 @@
 use std.console (Console, print)
-use std.instant (ms, since_1970)
-use std.time (now, sleep, Time)
+use std.time (Time, ms, now, since_1970, sleep)
 
 fn main() <Console, Time, Alloc> {
   before = now()

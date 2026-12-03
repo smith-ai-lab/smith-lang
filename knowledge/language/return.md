@@ -98,7 +98,7 @@ fn clamp_all(xs: List[Int]) -> List[Int] <Alloc> {
 Nothing unwinds. A `return` gives a value to whatever called the function or lambda it is in, and that caller goes on with its next line, as after any call. So after a [`with`](with.md), where the rest of the block is a lambda, the function that was given the lambda still finishes its work.
 
 ```
-fn header(path: str) -> Result[List[Byte], FsError] <Fs, Alloc> {
+fn header(path: str) -> Result[List[Byte], Error] <Fs, Alloc> {
   with f = open(path)
   n = try size(f)
   if n < 64 { return .err(.failed((path, "too short"))) }
@@ -125,7 +125,7 @@ fn port(text: str) -> Result[u16, PortError] {
 A value that must be used exactly once, as [Values used exactly once](resources.md) describes, must be used on the way a `return` leaves by, as on every other way. Here the file is not closed when the `try` leaves.
 
 ```
-fn peek(path: str) -> Result[u64, FsError] <Fs> {
+fn peek(path: str) -> Result[u64, Error] <Fs> {
   f = try open_file(path)
   n = try size(f)
   close_read(take f)

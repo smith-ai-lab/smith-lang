@@ -80,7 +80,7 @@ Reading a list lends it and copies nothing: its `size`, an element, and passing 
 A value that is never used is dropped, and that is an error when its type lacks `Discard`.
 
 ```
-fn forget(path: str) -> Result[(), FsError] <Fs> {
+fn forget(path: str) -> Result[(), Error] <Fs> {
   f = try open_file(path)
   .ok(())
 }
