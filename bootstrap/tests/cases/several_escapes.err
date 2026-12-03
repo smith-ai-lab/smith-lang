@@ -1,7 +1,7 @@
-several_escapes.smith:4:14: unknown escape: a backslash is followed by `q`, not one of " \ { } n t
+several_escapes.smith:4:14: unknown escape: a backslash is followed by `q`, not one of " \ { } n r t
   4 |   print("one \q two \x three } four")
     |              ^
-several_escapes.smith:4:21: unknown escape: a backslash is followed by `x`, not one of " \ { } n t
+several_escapes.smith:4:21: unknown escape: a backslash is followed by `x`, not one of " \ { } n r t
   4 |   print("one \q two \x three } four")
     |                     ^
 several_escapes.smith:4:30: a `}` in a string closes no expression

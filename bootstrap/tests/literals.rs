@@ -26,6 +26,10 @@ pub const ONCE: &[Test] = &[
         the_escapes_of_a_character_are_39_92_10_and_9,
     ),
     (
+        "carriage_return_escape_in_strings_and_characters",
+        carriage_return_escape_in_strings_and_characters,
+    ),
+    (
         "a_character_outside_ascii_is_refused_as_a_u8_and_is_its_code_point_as_a_wider_type",
         a_character_outside_ascii_is_refused_as_a_u8_and_is_its_code_point_as_a_wider_type,
     ),
@@ -150,6 +154,44 @@ fn the_escapes_of_a_character_are_39_92_10_and_9() {
             assert_eq!(prints(&source), [code.to_string()], "for {source}");
         }
     }
+}
+
+fn carriage_return_escape_in_strings_and_characters() {
+    let source = "use std.console (Console, print)
+
+fn kind(b: Byte) -> str {
+  match b {
+    '\\r' { \"cr\" }
+    '\\n' { \"lf\" }
+    other { \"other\" }
+  }
+}
+
+fn main() <Console, Alloc> {
+  cr: Byte = '\\r'
+  print(\"{cr == 13} {cr}\")
+  one = \"\\r\"
+  print(\"{one.size} {one.bytes[0]}\")
+  crlf = \"a\\r\\nb\"
+  print(\"{crlf.size} {crlf.bytes[0]} {crlf.bytes[1]} {crlf.bytes[2]} {crlf.bytes[3]}\")
+  x = 1
+  interp = \"a\\r{x}\\r\\nb\"
+  if interp.bytes.size == 6 {
+    print(\"{interp.size} {interp.bytes[1]} {interp.bytes[3]} {interp.bytes[4]}\")
+  }
+  print(\"{kind(13)} {kind('\\r')} {kind(10)} {kind(97)}\")
+}
+";
+    assert_eq!(
+        prints(source),
+        [
+            "true 13",
+            "1 13",
+            "4 97 13 10 98",
+            "6 13 13 10",
+            "cr cr lf other",
+        ]
+    );
 }
 
 fn a_character_outside_ascii_is_refused_as_a_u8_and_is_its_code_point_as_a_wider_type() {

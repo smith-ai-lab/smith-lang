@@ -1,3 +1,3 @@
-unknown_escape.smith:3:31: unknown escape: a backslash is followed by `q`, not one of " \ { } n t
+unknown_escape.smith:3:31: unknown escape: a backslash is followed by `q`, not one of " \ { } n r t
   3 | fn main() <Console> { print("a\q") }
     |                               ^

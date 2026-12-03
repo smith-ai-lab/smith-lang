@@ -35,6 +35,7 @@ pub(super) fn number(text: String, negative: bool, pos: Pos) -> Result<Expr, Err
             "\\'" => '\'',
             "\\\\" => '\\',
             "\\n" => '\n',
+            "\\r" => '\r',
             "\\t" => '\t',
             _ => inner.chars().next().expect("a character the lexer found"),
         };

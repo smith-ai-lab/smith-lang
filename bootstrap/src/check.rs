@@ -2474,6 +2474,7 @@ fn written_with(s: &dyn Fn(&str) -> Option<String>, e: &Expr) -> String {
                         out.push(c);
                     }
                     '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
                     '\t' => out.push_str("\\t"),
                     c => out.push(c),
                 }

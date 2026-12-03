@@ -639,11 +639,11 @@ fn character(lx: take Lexer, start: Pos) -> Lexer <Alloc> {
         escaped = bump(take opened)
         match byte_at(escaped.src, escaped.at) {
           .some(e) {
-            if e == '\'' or e == '\\' or e == 'n' or e == 't' {
+            if e == '\'' or e == '\\' or e == 'n' or e == 'r' or e == 't' {
               close_character(bump(take escaped), start, from, true)
             } else {
               shown = after_backslash(escaped)
-              wrong = error_at(take escaped, at, "unknown escape: a backslash is followed by {shown}, not one of ' \\ n t")
+              wrong = error_at(take escaped, at, "unknown escape: a backslash is followed by {shown}, not one of ' \\ n r t")
               if e == '\n' {
                 close_character(take wrong, start, from, false)
               } else {
@@ -652,7 +652,7 @@ fn character(lx: take Lexer, start: Pos) -> Lexer <Alloc> {
             }
           }
           .none {
-            wrong = error_at(take escaped, at, "unknown escape: a backslash is followed by nothing, not one of ' \\ n t")
+            wrong = error_at(take escaped, at, "unknown escape: a backslash is followed by nothing, not one of ' \\ n r t")
             close_character(take wrong, start, from, false)
           }
         }
@@ -806,18 +806,18 @@ fn string(lx: take Lexer, start: Pos, fuel: u64) -> Lexer <Alloc>
           next = bump(take next)
           match byte_at(next.src, next.at) {
             .some(e) {
-              if e == '"' or e == '\\' or e == '{' or e == '}' or e == 'n' or e == 't' {
+              if e == '"' or e == '\\' or e == '{' or e == '}' or e == 'n' or e == 'r' or e == 't' {
                 next = bump(take next)
-                decoded: Byte = if e == 'n' { '\n' } else if e == 't' { '\t' } else { e }
+                decoded: Byte = if e == 'n' { '\n' } else if e == 'r' { '\r' } else if e == 't' { '\t' } else { e }
                 push(mut value, decoded)
               } else {
                 shown = after_backslash(next)
-                next = error_at(take next, at, "unknown escape: a backslash is followed by {shown}, not one of \" \\ \{ \} n t")
+                next = error_at(take next, at, "unknown escape: a backslash is followed by {shown}, not one of \" \\ \{ \} n r t")
                 if e == '\n' { break } else { next = bump_char(take next) }
               }
             }
             .none {
-              next = error_at(take next, at, "unknown escape: a backslash is followed by nothing, not one of \" \\ \{ \} n t")
+              next = error_at(take next, at, "unknown escape: a backslash is followed by nothing, not one of \" \\ \{ \} n r t")
               break
             }
           }
