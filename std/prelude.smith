@@ -124,6 +124,15 @@ impl[T: Exit, E: Fmt] Exit[Result[T, E]] {
   }
 }
 
+impl[T: Exit] Exit[Option[T]] {
+  fn exit(value: Option[T]) -> u8 <Console, Alloc> {
+    match value {
+      .some(x) { Exit.exit(x) }
+      .none { 1 }
+    }
+  }
+}
+
 trait Try[C, R, out T] {
   fn split(c: take C) -> Flow[T, R]
 }

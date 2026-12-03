@@ -49,6 +49,18 @@ fn main() -> Result[(), str] <Console, Alloc> {
 
 This prints `started` to standard output and `could not finish` to standard error, and the program ends with status 1. Because a failure that `main` returns ends the program, `main` can use [`try`](try.md).
 
+- An `Option[T]` gives what its `T` gives when it is `.some`. When it is `.none`, it gives 1 and writes nothing to standard error.
+
+```
+use std.console (Console)
+
+fn main() -> Option[()] <Console, Alloc> {
+  .none
+}
+```
+
+This writes nothing and ends with status 1, and lets `main` use `try` on an `Option` directly.
+
 - A program that needs other statuses implements `Exit` for a type of its own.
 
 ```
@@ -82,6 +94,8 @@ This program ends with status 2.
 | Nothing | 0 |
 | `Result[T, E]` that is `.ok` | What `T` gives |
 | `Result[T, E]` that is `.err(e)` | 1, after `e` is written to standard error |
+| `Option[T]` that is `.some` | What `T` gives |
+| `Option[T]` that is `.none` | 1 |
 | A type with its own `Exit` | What its `exit` gives |
 
 Next: [Text and bytes](text.md)

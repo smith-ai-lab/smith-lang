@@ -35,6 +35,14 @@ pub const ONCE: &[Test] = &[
         try_works_in_a_main_that_returns_a_result,
     ),
     (
+        "a_main_that_returns_an_option_ends_with_zero_for_some_and_one_for_none",
+        a_main_that_returns_an_option_ends_with_zero_for_some_and_one_for_none,
+    ),
+    (
+        "an_option_of_a_type_with_its_own_exit_delegates_some_and_gives_one_for_none",
+        an_option_of_a_type_with_its_own_exit_delegates_some_and_gives_one_for_none,
+    ),
+    (
         "a_main_that_returns_nothing_is_not_wrapped",
         a_main_that_returns_nothing_is_not_wrapped,
     ),
@@ -241,7 +249,7 @@ enum Mood {
         ("i32", "3"),
         ("Plain", "Plain(n: 1)"),
         ("Mood", ".calm"),
-        ("Option[()]", ".none"),
+        ("Option[i32]", ".none"),
         ("Result[Plain, str]", ".ok(Plain(n: 1))"),
     ] {
         let source = format!("{types}fn main() -> {ty} <Console, Alloc> {{ {value} }}\n");
@@ -279,6 +287,87 @@ fn main() -> Result[(), str] <Console, Alloc> {
             b"not above zero\n".to_vec()
         )
     );
+}
+
+fn a_main_that_returns_an_option_ends_with_zero_for_some_and_one_for_none() {
+    assert_eq!(
+        said("use std.console (Console)\n\nfn main() -> Option[()] <Console, Alloc> {\n  .some(())\n}\n"),
+        (
+            Outcome {
+                stdout: Vec::new(),
+                status: 0,
+            },
+            Vec::new(),
+        )
+    );
+    assert_eq!(
+        said("use std.console (Console)\n\nfn main() -> Option[()] <Console, Alloc> {\n  .none\n}\n"),
+        (
+            Outcome {
+                stdout: Vec::new(),
+                status: 1,
+            },
+            Vec::new(),
+        )
+    );
+    let via_try = "use std.console (Console, print)
+
+fn positive(x: i32) -> Option[i32] {
+  if x > 0 { .some(x) } else { .none }
+}
+
+fn main() -> Option[()] <Console, Alloc> {
+  a = try positive(4)
+  print(\"{a}\")
+  b = try positive(0)
+  print(\"{b}\")
+  .some(())
+}
+";
+    assert_eq!(
+        said(via_try),
+        (
+            Outcome {
+                stdout: b"4\n".to_vec(),
+                status: 1,
+            },
+            Vec::new(),
+        )
+    );
+}
+
+fn an_option_of_a_type_with_its_own_exit_delegates_some_and_gives_one_for_none() {
+    let defs = "use std.console (Console)
+
+enum Outcome {
+  done
+  usage
+}
+
+impl Exit[Outcome] {
+  fn exit(value: Outcome) -> Byte <Console, Alloc> {
+    match value {
+      .done { 0 }
+      .usage { 2 }
+    }
+  }
+}
+
+";
+    for (body, expected) in [(".some(.done)", 0), (".some(.usage)", 2), (".none", 1)] {
+        let source = format!("{defs}fn main() -> Option[Outcome] <Console, Alloc> {{ {body} }}\n");
+        assert_eq!(
+            said(&source),
+            (
+                Outcome {
+                    stdout: Vec::new(),
+                    status: expected,
+                },
+                Vec::new(),
+            ),
+            "{body}"
+        );
+    }
 }
 
 fn a_main_that_returns_nothing_is_not_wrapped() {
