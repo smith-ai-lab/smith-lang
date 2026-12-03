@@ -50,6 +50,7 @@ mod ownership;
 mod proof;
 mod proof_functions;
 mod scope;
+mod sql;
 mod statements;
 mod structs_tuples_and_enums;
 mod to_scalar;
@@ -163,6 +164,24 @@ fn random_reached(file: &File, reached: &[Item]) -> Option<usize> {
 /// The functions of `std.random` that the `Random` a type is given draws
 /// with, which are read with the trait and checked when a program reaches it.
 const RANDOM_DRAWS: &[&str] = &["split", "bits", "random_offset", "random_float_bits"];
+
+/// The functions of `std.sql` that compile-time `sql.where` / `sql.order_by`
+/// lowering emits calls to.
+const SQL_HELPERS: &[&str] = &[
+    "__where_ast",
+    "__order_by_ast",
+    "col_expr",
+    "lit_bool",
+    "lit_int",
+    "lit_uint",
+    "lit_text",
+    "lit_null",
+    "param_expr",
+    "cmp_expr",
+    "and_expr",
+    "or_expr",
+    "not_expr",
+];
 
 /// The items of the standard library that the compiler finds by name, as
 /// `library_item` does, and so are read with their module.
@@ -3028,6 +3047,11 @@ fn check_file(
                 throughs.push((name, random.pos));
             }
         }
+        if let Some(sql_eff) = (file.effects.iter()).find(|e| e.name == "Sql" && of_std(e.pos)) {
+            for name in SQL_HELPERS {
+                throughs.push((name, sql_eff.pos));
+            }
+        }
         let before = lazy.reads;
         loaded.extend(wanted.iter().copied());
         loaded.sort_unstable();
@@ -5708,6 +5732,55 @@ fn splice<'a>(
         );
         texts
     });
+    let sql_mods = (modules.iter().position(|m| m.name == "std.sql")).map(|s| {
+        let collect_entry = |orig: &str, m: &Module<'_>| -> Vec<String> {
+            let mut v = vec![format!("{orig}@std.sql")];
+            for n in &m.entry_imported {
+                if n == orig {
+                    v.push(n.clone());
+                }
+            }
+            for (n, a) in &m.entry_aliased {
+                if n == orig {
+                    v.push(a.clone());
+                }
+            }
+            v
+        };
+        let collect_mod = |orig: &str, m: &Module<'_>| -> Vec<String> {
+            let mut v = vec![format!("{orig}@std.sql")];
+            for i in &m.imports {
+                if i.from == s && i.name == orig {
+                    v.push(i.written.clone());
+                }
+            }
+            v
+        };
+        let sql_mod = &modules[s];
+        let entry_names = sql::Names {
+            where_fn: collect_entry("where", sql_mod),
+            order_by: collect_entry("order_by", sql_mod),
+            fragment: collect_entry("fragment", sql_mod),
+            sql_text: collect_entry("sql_text", sql_mod),
+        };
+        let mut list = vec![(0, entry_names)];
+        list.extend(
+            (modules.iter())
+                .filter(|m| !m.name.starts_with("std."))
+                .map(|m| {
+                    (
+                        m.number,
+                        sql::Names {
+                            where_fn: collect_mod("where", m),
+                            order_by: collect_mod("order_by", m),
+                            fragment: collect_mod("fragment", m),
+                            sql_text: collect_mod("sql_text", m),
+                        },
+                    )
+                }),
+        );
+        list
+    });
     let mut resolution = Resolution::default();
     let module_aliases: Vec<Vec<(String, String)>> = modules
         .iter()
@@ -5818,6 +5891,20 @@ fn splice<'a>(
             // A function of a project's module is its own, as it was just read.
             if let Some(f) = std::sync::Arc::get_mut(f) {
                 expect::expand(f, names, path, source, &mut made, errors);
+            }
+        }
+    }
+    if let Some(sql_mods) = sql_mods {
+        let mut made = 0;
+        for f in &mut file.functions {
+            let number = module_of(f.pos);
+            let Some((_, names)) = (sql_mods.iter())
+                .find(|(n, _)| *n == number && !(number == 0 && of_prelude(f.pos)))
+            else {
+                continue;
+            };
+            if let Some(f) = std::sync::Arc::get_mut(f) {
+                sql::expand(f, names, &mut made, errors);
             }
         }
     }

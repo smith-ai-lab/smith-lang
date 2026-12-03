@@ -1,0 +1,134 @@
+---
+type: specification
+title: SQL queries
+description: The Sql effect, linear Tx transactions, the typed |> query builder with compile-time predicate and projection lowering, parameterized fragments, and swappable handlers including in-memory execution and SQLite/PostgreSQL dialect rendering.
+status: partial
+built:
+  - "`std.sql` with `pub effect Sql` (`query`, `execute`, `begin`, `commit`, `rollback`), linear `Tx` (`without Copy` and `without Discard`), `make_tx`, `tx_id`, `release_tx`, and `transaction`"
+  - "typed `|>` query builder (`table`, `from`, `where`, `order_by`, `limit`, `all`, `one`, `insert`, `delete`) over plain row structs using `Serialize` and `Deserialize`"
+  - "compile-time typechecking and lowering of `sql.where` predicates (`u.field`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `and`, `or`, `not`, literals, `.none`, and outer-scope captured variables bound as `Value` parameters) and `sql.order_by` projections (`{ u -> u.field }`), with compile-time refusal of unsupported expressions"
+  - "parameterized `Fragment` escape hatch (`fragment`, `sql_text`, `param`, `append_fragment`, `query_fragment`, `exec_fragment`) refusing dynamic or interpolated SQL strings at compile time"
+  - "`memory` in-memory `<Sql>` handler with transaction commit and rollback, plus `render_sqlite` (`?`) and `render_postgres` (`$1, $2, ...`) dialect renderers; live SQLite C FFI and PostgreSQL wire drivers are not built yet"
+---
+
+# SQL queries
+
+The module `std.sql` declares the `Sql` [effect](../language/effect-declarations.md) and a typed query builder chained with [`|>`](../language/operators.md#the-pipe-operator) and trailing [lambdas](../language/lambdas.md). A program writes queries over plain row structs and runs the same `<Sql>` functions unchanged under any handler: an in-memory handler for tests, or a SQLite or PostgreSQL handler in deployment.
+
+```
+use std.sql
+use std.sql (Sql)
+
+struct User {
+  id: Int
+  name: str
+  age: Int
+  active: bool
+}
+
+fn active_adults(users: sql.Table[User], min_age: Int) -> Result[List[User], sql.Error] <Sql, Alloc> {
+  sql.from(users)
+    |> sql.where { u -> u.age >= min_age and u.active }
+    |> sql.order_by(.asc) { u -> u.name }
+    |> sql.limit(50)
+    |> sql.all()
+}
+```
+
+`users` is a `sql.Table[User]` created with `users: sql.Table[User] = sql.table("users")`. Rows are plain structs encoded with [`Serialize`](serialize.md) on `insert` and decoded with [`Deserialize`](deserialize.md) on `all` and `one`.
+
+## The effect
+
+The effect carries dialect-agnostic structured statements and raw column/value rows (`RowData`), with no generic parameters on its operations.
+
+```
+pub effect Sql {
+  pub fn query(stmt: Statement) -> Result[List[RowData], Error] <Alloc>
+  pub fn execute(stmt: Statement) -> Result[Nat, Error] <Alloc>
+  pub fn begin() -> Result[Tx, Error]
+  pub fn commit(tx: take Tx) -> Result[(), Error]
+  pub fn rollback(tx: take Tx) -> Result[(), Error]
+}
+
+pub struct Tx {
+  id: Nat
+}
+
+without Copy for Tx
+without Discard for Tx
+```
+
+- `query` executes a `Statement` (a `SelectPlan` or `Fragment`) and returns rows of `ColumnValue` pairs.
+- `execute` executes a write `Statement` (`InsertPlan`, `DeletePlan`, or `Fragment`) and returns the number of affected rows.
+- `begin`, `commit`, and `rollback` manage a transaction using a linear `Tx` handle.
+
+## Linear transactions
+
+`Tx` has neither `Copy` nor `Discard`, so it is a value [used exactly once](../language/resources.md): every control-flow path must pass `take tx` to `commit` or `rollback`, and using `tx` twice or dropping it on any branch is refused at compile time.
+
+Most code uses `transaction`, which opens a `Tx`, commits when the block returns `.ok`, and rolls back when it returns `.err`:
+
+```
+res: Result[(), sql.Error] = sql.transaction {
+  _ = try sql.insert(users, alice)
+  _ = try sql.insert(users, bob)
+  .ok(())
+}
+```
+
+A custom handler creates a `Tx` with `make_tx(id)`, inspects it with `tx_id(tx)`, and consumes it with `release_tx(take tx)`.
+
+## Compile-time predicate and projection lowering
+
+Predicates passed to `sql.where` and column projections passed to `sql.order_by` are checked and lowered at **compile time**:
+
+- Smith's normal typechecker checks the lambda against `Row`: unknown columns (`u.missing`), mismatched operand types (`u.age >= "oops"`), and non-boolean predicates are refused as ordinary type errors.
+- Supported predicate expressions are lowered into structured `sql.Expr` values at compile time:
+  - row column reads (`u.field`)
+  - comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`)
+  - boolean logic (`and`, `or`, `not`)
+  - literals (`true`, `false`, numbers, strings, `.none`)
+  - outer-scope captured variables and field reads (`min_age`, `cfg.limit`), which are always bound as `sql.Value` parameters via `Serialize` and never interpolated into SQL text
+- Unsupported expressions inside `sql.where` — such as calling an arbitrary Smith function (`helper(u.age) > 0`), indexing a list, interpolated strings, local bindings, or mutations — are refused at compile time.
+- `sql.order_by` accepts only a single column projection `{ u -> u.field }` and refuses any other expression at compile time.
+
+## Parameterized fragments
+
+For SQL features beyond the structured builder — such as CTEs and window functions — `std.sql` provides `Fragment`:
+
+```
+frag = sql.fragment("WITH ranked AS (SELECT *, ROW_NUMBER() OVER (ORDER BY age DESC) AS rn FROM users WHERE age >= ")
+  |> sql.param(min_age)
+  |> sql.sql_text(") SELECT * FROM ranked WHERE rn <= ")
+  |> sql.param(10)
+```
+
+- `fragment` and `sql_text` require a plain compile-time SQL string literal. Passing an interpolated string (`"... {name}"`), a variable, or a function call is refused at compile time.
+- `param` binds any `Serialize` value as a typed `Value` parameter, rendered as `?` (SQLite) or `$1, $2, ...` (PostgreSQL).
+- `query_fragment` and `exec_fragment` run a `Fragment` through the `Sql` effect.
+
+## Swappable handlers and dialect rendering
+
+Because queries target the `Sql` effect, the same `<Sql>` function runs unchanged under different handlers:
+
+- `sql.memory` runs `select`, `insert`, `delete`, and `transaction` (including commit and rollback) in memory for fast, deterministic tests.
+- `sql.render_sqlite(stmt)` renders any `Statement` into `Rendered(sql, params)` with `?` placeholders.
+- `sql.render_postgres(stmt)` renders any `Statement` into `Rendered(sql, params)` with `$1, $2, ...` placeholders.
+- Convenience helpers `render_query_sqlite`, `render_query_postgres`, `render_fragment_sqlite`, and `render_fragment_postgres` render a `Query` or `Fragment` directly.
+
+## The forms
+
+| Written | Is |
+| --- | --- |
+| `t: sql.Table[Row] = sql.table("name")` | A typed handle for table `"name"` |
+| `sql.from(t)` | A `Query[Row]` reading from `t` |
+| `q \|> sql.where { u -> ... }` | A compile-time typechecked and lowered SQL `WHERE` predicate |
+| `q \|> sql.order_by(.asc) { u -> u.col }` | A compile-time checked `ORDER BY` clause (`.asc` or `.desc`) |
+| `q \|> sql.limit(n)` | A `LIMIT n` clause |
+| `q \|> sql.all()`, `q \|> sql.one()` | Execute a `SELECT` and decode rows via `Deserialize` |
+| `sql.insert(t, row)`, `q \|> sql.delete()` | Execute an `INSERT` (via `Serialize`) or `DELETE` |
+| `sql.transaction { ... }` | Run a block in a transaction; commit on `.ok`, roll back on `.err` |
+| `sql.begin()`, `sql.commit(take tx)`, `sql.rollback(take tx)` | Low-level linear `Tx` operations |
+| `sql.fragment("...") \|> sql.param(v) \|> sql.sql_text("...")` | Parameterized SQL fragment refusing dynamic SQL strings at compile time |
+| `sql.memory { ... }` | In-memory `<Sql>` handler with commit and rollback |
+| `sql.render_sqlite(stmt)`, `sql.render_postgres(stmt)` | Dialect-specific SQL rendering (`?` vs `$1, $2, ...`) |

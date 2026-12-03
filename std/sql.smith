@@ -1,0 +1,1362 @@
+use std.deserialize (Deserialize, Problem, ReadError, Reader, read)
+use std.list (push)
+use std.serialize (Serialize, Writer, write)
+use std.text (Text, append, append_ascii, finish, new as new_text)
+
+// What went wrong when running a query, decoding a row, or ending a transaction.
+pub enum Error {
+  not_found: str
+  multiple_rows: str
+  decode: str
+  query: str
+  transaction: str
+}
+
+impl Fmt[Error] {
+  fn fmt(value: Error) -> str <Alloc> {
+    match value {
+      .not_found(table) { "{table}: no matching row" }
+      .multiple_rows(table) { "{table}: expected one row, found more than one" }
+      .decode(reason) { "sql decode: {reason}" }
+      .query(reason) { "sql query: {reason}" }
+      .transaction(reason) { "sql transaction: {reason}" }
+    }
+  }
+}
+
+// A typed SQL scalar value carried in parameters, literals, and result rows.
+pub enum Value {
+  null
+  boolean: bool
+  integer: Int
+  unsigned: u64
+  text: str
+}
+
+// A single column name and value inside a raw database row.
+pub struct ColumnValue {
+  pub name: str
+  pub value: Value
+}
+
+// One row returned by or sent to a `Sql` handler, as column name/value pairs.
+pub struct RowData {
+  pub columns: List[ColumnValue]
+}
+
+// A linear transaction handle: neither copied nor dropped, so every path must
+// end it with `commit(take tx)` or `rollback(take tx)`.
+pub struct Tx {
+  id: Nat
+}
+
+without Copy for Tx
+without Discard for Tx
+
+// For handlers: create a `Tx`, inspect its handle id, and consume it.
+pub fn make_tx(id: Nat) -> Tx {
+  Tx(id: id)
+}
+
+pub fn tx_id(tx: Tx) -> Nat {
+  tx.id
+}
+
+pub fn release_tx(tx: take Tx) -> Nat {
+  h = tx.id
+  __consume(take tx)
+  h
+}
+
+// Sort order for `order_by`.
+pub enum Direction {
+  asc
+  desc
+}
+
+// Comparison operators supported in compile-time lowered `where` predicates.
+pub enum CompareOp {
+  eq
+  ne
+  lt
+  lte
+  gt
+  gte
+}
+
+pub struct CompareExpr {
+  pub op: CompareOp
+  pub left: Expr
+  pub right: Expr
+}
+
+pub struct PairExpr {
+  pub left: Expr
+  pub right: Expr
+}
+
+// Structured SQL predicate expression built at compile time from `sql.where`.
+pub enum Expr {
+  column: str
+  literal: Value
+  param: Value
+  compare: CompareExpr
+  both: PairExpr
+  either: PairExpr
+  negate: Expr
+}
+
+// One `ORDER BY` clause.
+pub struct OrderBy {
+  pub column: str
+  pub direction: Direction
+}
+
+// A typed table handle carrying its row struct type `Row`.
+pub struct Table[Row] {
+  pub name: str
+  marker: Option[Row]
+}
+
+// A typed query builder chained with `|>`.
+pub struct Query[Row] {
+  pub table: str
+  pub filters: List[Expr]
+  pub orders: List[OrderBy]
+  pub limit: Option[Nat]
+  marker: Option[Row]
+}
+
+// One piece of a parameterized SQL fragment: either a compile-time literal SQL
+// chunk or a bound parameter value.
+pub enum FragmentPart {
+  sql: str
+  bound: Value
+}
+
+// A parameterized SQL fragment for CTEs, window functions, and dialect-specific
+// clauses. Its parts are private so raw runtime strings can never be injected.
+pub struct Fragment {
+  parts: List[FragmentPart]
+}
+
+// Dialect-agnostic structured SQL statement passed to the `Sql` effect.
+pub struct SelectPlan {
+  pub table: str
+  pub filters: List[Expr]
+  pub orders: List[OrderBy]
+  pub limit: Option[Nat]
+}
+
+pub struct InsertPlan {
+  pub table: str
+  pub row: RowData
+}
+
+pub struct DeletePlan {
+  pub table: str
+  pub filters: List[Expr]
+}
+
+pub enum Statement {
+  select: SelectPlan
+  insert: InsertPlan
+  delete: DeletePlan
+  fragment: Fragment
+}
+
+// Rendered SQL text with dialect-specific placeholders and bound parameters.
+pub struct Rendered {
+  pub sql: str
+  pub params: List[Value]
+}
+
+pub enum Dialect {
+  sqlite
+  postgres
+}
+
+// The `Sql` effect separates query authoring from backend execution.
+pub effect Sql {
+  pub fn query(stmt: Statement) -> Result[List[RowData], Error] <Alloc>
+  pub fn execute(stmt: Statement) -> Result[Nat, Error] <Alloc>
+  pub fn begin() -> Result[Tx, Error]
+  pub fn commit(tx: take Tx) -> Result[(), Error]
+  pub fn rollback(tx: take Tx) -> Result[(), Error]
+}
+
+// Run `body` inside a transaction, committing on `.ok` and rolling back on `.err`.
+pub fn transaction[T](body: fn() -> Result[T, Error]) -> Result[T, Error] <Sql>
+  requires Discard[T]
+{
+  tx = try begin()
+  match body() {
+    .ok(v) {
+      try commit(take tx)
+      .ok(take v)
+    }
+    .err(e) {
+      try rollback(take tx)
+      .err(e)
+    }
+  }
+}
+
+// --- Query builder API ---
+
+pub trait SqlTable[Row] {
+  fn table(name: str) -> Table[Row]
+}
+
+impl[Row] SqlTable[Row] {
+  fn table(name: str) -> Table[Row] {
+    Table(name: name, marker: .none)
+  }
+}
+
+pub fn from[Row](t: Table[Row]) -> Query[Row] {
+  Query(table: t.name, filters: [], orders: [], limit: .none, marker: .none)
+}
+
+// Filter rows with a predicate lambda. The compiler typechecks `predicate`
+// against `Row` and lowers it into a structured `Expr` at compile time.
+pub fn where[Row](q: Query[Row], predicate: fn(Row) -> bool) -> Query[Row] <Alloc> {
+  clone_query(q)
+}
+
+// Order rows by a column projection lambda. The compiler typechecks `key`
+// against `Row` and lowers it to a column name at compile time.
+pub fn order_by[Row, K](q: Query[Row], direction: Direction, key: fn(Row) -> K) -> Query[Row] <Alloc> {
+  clone_query(q)
+}
+
+pub fn limit[Row](q: Query[Row], count: Nat) -> Query[Row] <Alloc> {
+  Query(
+    table: q.table,
+    filters: clone_exprs(q.filters),
+    orders: clone_orders(q.orders),
+    limit: .some(count),
+    marker: .none,
+  )
+}
+
+pub fn to_statement[Row](q: Query[Row]) -> Statement <Alloc> {
+  .select(SelectPlan(
+    table: q.table,
+    filters: clone_exprs(q.filters),
+    orders: clone_orders(q.orders),
+    limit: q.limit,
+  ))
+}
+
+pub fn all[Row](q: Query[Row]) -> Result[List[Row], Error] <Sql, Alloc>
+  requires Deserialize[Row]
+  requires Discard[Row]
+{
+  rows = try query(to_statement(q))
+  decode_rows(rows)
+}
+
+pub fn one[Row](q: Query[Row]) -> Result[Row, Error] <Sql, Alloc>
+  requires Deserialize[Row]
+  requires Discard[Row]
+{
+  rows = try query(to_statement(q))
+  if rows.size == 0 {
+    .err(.not_found(q.table))
+  } else if rows.size > 1 {
+    .err(.multiple_rows(q.table))
+  } else {
+    decode_row(rows[0])
+  }
+}
+
+pub fn insert[Row: Serialize](t: Table[Row], row: Row) -> Result[Nat, Error] <Sql, Alloc> {
+  data = encode_row(row)
+  execute(.insert(InsertPlan(table: t.name, row: data)))
+}
+
+pub fn delete[Row](q: Query[Row]) -> Result[Nat, Error] <Sql, Alloc> {
+  execute(.delete(DeletePlan(table: q.table, filters: clone_exprs(q.filters))))
+}
+
+// --- Parameterized fragment escape hatch ---
+
+// Start a SQL fragment from a compile-time literal SQL string.
+// The compiler refuses dynamic or interpolated strings.
+pub fn fragment(text: str) -> Fragment <Alloc> {
+  mut parts: List[FragmentPart] = []
+  push(mut parts, .sql(text))
+  Fragment(parts: parts)
+}
+
+// Append a compile-time literal SQL string to a fragment.
+// The compiler refuses dynamic or interpolated strings.
+pub fn sql_text(f: Fragment, text: str) -> Fragment <Alloc> {
+  mut parts = clone_parts(f.parts)
+  push(mut parts, .sql(text))
+  Fragment(parts: parts)
+}
+
+// Append a bound parameter value to a fragment. Never interpolated into SQL text.
+pub fn param[T: Serialize](f: Fragment, value: T) -> Fragment <Alloc> {
+  mut parts = clone_parts(f.parts)
+  push(mut parts, .bound(to_value(value)))
+  Fragment(parts: parts)
+}
+
+pub fn append_fragment(f: Fragment, other: Fragment) -> Fragment <Alloc> {
+  mut parts = clone_parts(f.parts)
+  loop i in 0..other.parts.size {
+    push(mut parts, other.parts[i])
+  }
+  Fragment(parts: parts)
+}
+
+pub trait QueryFragment[Row] {
+  fn query_fragment(f: Fragment) -> Result[List[Row], Error] <Sql, Alloc>
+}
+
+impl[Row] QueryFragment[Row]
+  requires Deserialize[Row]
+  requires Discard[Row]
+{
+  fn query_fragment(f: Fragment) -> Result[List[Row], Error] <Sql, Alloc> {
+    rows = try query(.fragment(clone_fragment(f)))
+    decode_rows(rows)
+  }
+}
+
+pub fn exec_fragment(f: Fragment) -> Result[Nat, Error] <Sql, Alloc> {
+  execute(.fragment(clone_fragment(f)))
+}
+
+// --- Compile-time lowering targets (called by compiler expansion of `where`/`order_by`) ---
+
+pub fn __where_ast[Row](q: Query[Row], check: fn(Row) -> bool, expr: Expr) -> Query[Row] <Alloc> {
+  mut filters = clone_exprs(q.filters)
+  push(mut filters, expr)
+  Query(
+    table: q.table,
+    filters: filters,
+    orders: clone_orders(q.orders),
+    limit: q.limit,
+    marker: .none,
+  )
+}
+
+pub fn __order_by_ast[Row, K](
+  q: Query[Row],
+  direction: Direction,
+  key: fn(Row) -> K,
+  column: str,
+) -> Query[Row] <Alloc> {
+  mut orders = clone_orders(q.orders)
+  push(mut orders, OrderBy(column: column, direction: direction))
+  Query(
+    table: q.table,
+    filters: clone_exprs(q.filters),
+    orders: orders,
+    limit: q.limit,
+    marker: .none,
+  )
+}
+
+pub fn col_expr(name: str) -> Expr {
+  .column(name)
+}
+
+pub fn lit_bool(v: bool) -> Expr {
+  .literal(.boolean(v))
+}
+
+pub fn lit_int(v: Int) -> Expr {
+  .literal(.integer(v))
+}
+
+pub fn lit_uint(v: u64) -> Expr {
+  .literal(.unsigned(v))
+}
+
+pub fn lit_text(v: str) -> Expr {
+  .literal(.text(v))
+}
+
+pub fn lit_null() -> Expr {
+  .literal(.null)
+}
+
+pub fn param_expr[T: Serialize](v: T) -> Expr <Alloc> {
+  .param(to_value(v))
+}
+
+pub fn cmp_expr(op: CompareOp, left: Expr, right: Expr) -> Expr {
+  .compare(CompareExpr(op: op, left: left, right: right))
+}
+
+pub fn and_expr(left: Expr, right: Expr) -> Expr {
+  .both(PairExpr(left: left, right: right))
+}
+
+pub fn or_expr(left: Expr, right: Expr) -> Expr {
+  .either(PairExpr(left: left, right: right))
+}
+
+pub fn not_expr(inner: Expr) -> Expr {
+  .negate(inner)
+}
+
+// --- Value conversion & row serialization / deserialization ---
+
+struct ScalarWriter {
+  value: Value
+}
+
+impl Writer[ScalarWriter] {
+  fn boolean(w: mut ScalarWriter, value: bool) <Alloc> {
+    w.value = .boolean(value)
+  }
+  fn signed(w: mut ScalarWriter, value: Int) <Alloc> {
+    w.value = .integer(value)
+  }
+  fn unsigned(w: mut ScalarWriter, value: u64) <Alloc> {
+    w.value = .unsigned(value)
+  }
+  fn text(w: mut ScalarWriter, value: str) <Alloc> {
+    w.value = .text(value)
+  }
+  fn nothing(w: mut ScalarWriter) <Alloc> {
+    w.value = .null
+  }
+  fn absent(w: mut ScalarWriter) <Alloc> {
+    w.value = .null
+  }
+  fn present(w: mut ScalarWriter) <Alloc> {}
+  fn sequence(w: mut ScalarWriter, size: Nat) <Alloc> {}
+  fn end_sequence(w: mut ScalarWriter) <Alloc> {}
+  fn tuple(w: mut ScalarWriter, size: Nat) <Alloc> {}
+  fn end_tuple(w: mut ScalarWriter) <Alloc> {}
+  fn structure(w: mut ScalarWriter, name: str, fields: Nat) <Alloc> {}
+  fn field(w: mut ScalarWriter, name: str) <Alloc> {}
+  fn end_structure(w: mut ScalarWriter) <Alloc> {}
+  fn case(w: mut ScalarWriter, of: str, name: str, holds: bool) <Alloc> {
+    w.value = .text(name)
+  }
+  fn map(w: mut ScalarWriter, size: Nat) <Alloc> {}
+  fn end_map(w: mut ScalarWriter) <Alloc> {}
+  fn raw(w: mut ScalarWriter, of: str, bytes: Slice[Byte]) <Alloc> {}
+}
+
+pub fn to_value[T: Serialize](v: T) -> Value <Alloc> {
+  mut w = ScalarWriter(value: .null)
+  write(v, mut w)
+  w.value
+}
+
+struct RowWriter {
+  columns: List[ColumnValue]
+  current: str
+  in_field: bool
+}
+
+fn push_col(w: mut RowWriter, v: Value) <Alloc> {
+  if w.in_field {
+    push(mut w.columns, ColumnValue(name: w.current, value: v))
+    w.in_field = false
+  }
+}
+
+impl Writer[RowWriter] {
+  fn boolean(w: mut RowWriter, value: bool) <Alloc> {
+    push_col(mut w, .boolean(value))
+  }
+  fn signed(w: mut RowWriter, value: Int) <Alloc> {
+    push_col(mut w, .integer(value))
+  }
+  fn unsigned(w: mut RowWriter, value: u64) <Alloc> {
+    push_col(mut w, .unsigned(value))
+  }
+  fn text(w: mut RowWriter, value: str) <Alloc> {
+    push_col(mut w, .text(value))
+  }
+  fn nothing(w: mut RowWriter) <Alloc> {
+    push_col(mut w, .null)
+  }
+  fn absent(w: mut RowWriter) <Alloc> {
+    push_col(mut w, .null)
+  }
+  fn present(w: mut RowWriter) <Alloc> {}
+  fn sequence(w: mut RowWriter, size: Nat) <Alloc> {}
+  fn end_sequence(w: mut RowWriter) <Alloc> {}
+  fn tuple(w: mut RowWriter, size: Nat) <Alloc> {}
+  fn end_tuple(w: mut RowWriter) <Alloc> {}
+  fn structure(w: mut RowWriter, name: str, fields: Nat) <Alloc> {}
+  fn field(w: mut RowWriter, name: str) <Alloc> {
+    w.current = name
+    w.in_field = true
+  }
+  fn end_structure(w: mut RowWriter) <Alloc> {}
+  fn case(w: mut RowWriter, of: str, name: str, holds: bool) <Alloc> {
+    if not holds {
+      push_col(mut w, .text(name))
+    }
+  }
+  fn map(w: mut RowWriter, size: Nat) <Alloc> {}
+  fn end_map(w: mut RowWriter) <Alloc> {}
+  fn raw(w: mut RowWriter, of: str, bytes: Slice[Byte]) <Alloc> {}
+}
+
+pub fn encode_row[Row: Serialize](row: Row) -> RowData <Alloc> {
+  mut w = RowWriter(columns: [], current: "", in_field: false)
+  write(row, mut w)
+  RowData(columns: w.columns)
+}
+
+struct RowReader {
+  columns: List[ColumnValue]
+  next: Nat
+  current: Nat
+  has_current: bool
+}
+
+fn reader_err(path: str, problem: Problem) -> ReadError {
+  ReadError(path: path, problem: problem, line: 0, column: 0)
+}
+
+fn current_col(r: RowReader) -> Option[ColumnValue] {
+  if r.has_current and r.current < r.columns.size {
+    .some(r.columns[r.current])
+  } else {
+    .none
+  }
+}
+
+fn value_kind(v: Value) -> str {
+  match v {
+    .null { "null" }
+    .boolean(_) { "bool" }
+    .integer(_) { "Int" }
+    .unsigned(_) { "u64" }
+    .text(_) { "str" }
+  }
+}
+
+impl Reader[RowReader] {
+  fn boolean(r: mut RowReader) -> Result[bool, ReadError] <Alloc> {
+    match current_col(r) {
+      .some(c) {
+        r.has_current = false
+        match c.value {
+          .boolean(b) { .ok(b) }
+          other { .err(reader_err(c.name, .shape(("bool", value_kind(other))))) }
+        }
+      }
+      .none { .err(reader_err("", .malformed)) }
+    }
+  }
+  fn signed(r: mut RowReader) -> Result[Int, ReadError] <Alloc> {
+    match current_col(r) {
+      .some(c) {
+        r.has_current = false
+        match c.value {
+          .integer(n) { .ok(n) }
+          .unsigned(u) {
+            if u <= 9223372036854775807 {
+              .ok(u)
+            } else {
+              .err(reader_err(c.name, .range("Int")))
+            }
+          }
+          other { .err(reader_err(c.name, .shape(("Int", value_kind(other))))) }
+        }
+      }
+      .none { .err(reader_err("", .malformed)) }
+    }
+  }
+  fn unsigned(r: mut RowReader) -> Result[u64, ReadError] <Alloc> {
+    match current_col(r) {
+      .some(c) {
+        r.has_current = false
+        match c.value {
+          .unsigned(u) { .ok(u) }
+          .integer(n) {
+            if n >= 0 {
+              .ok(n)
+            } else {
+              .err(reader_err(c.name, .range("u64")))
+            }
+          }
+          other { .err(reader_err(c.name, .shape(("u64", value_kind(other))))) }
+        }
+      }
+      .none { .err(reader_err("", .malformed)) }
+    }
+  }
+  fn text(r: mut RowReader) -> Result[str, ReadError] <Alloc> {
+    match current_col(r) {
+      .some(c) {
+        r.has_current = false
+        match c.value {
+          .text(s) { .ok(s) }
+          other { .err(reader_err(c.name, .shape(("str", value_kind(other))))) }
+        }
+      }
+      .none { .err(reader_err("", .malformed)) }
+    }
+  }
+  fn nothing(r: mut RowReader) -> Result[(), ReadError] <Alloc> {
+    r.has_current = false
+    .ok(())
+  }
+  fn present(r: mut RowReader) -> Result[bool, ReadError] <Alloc> {
+    match current_col(r) {
+      .some(c) {
+        match c.value {
+          .null {
+            r.has_current = false
+            .ok(false)
+          }
+          _ { .ok(true) }
+        }
+      }
+      .none { .ok(false) }
+    }
+  }
+  fn sequence(r: mut RowReader) -> Result[(), ReadError] <Alloc> {
+    .err(reader_err("", .malformed))
+  }
+  fn more(r: mut RowReader) -> Result[bool, ReadError] <Alloc> {
+    .ok(false)
+  }
+  fn tuple(r: mut RowReader, size: Nat) -> Result[(), ReadError] <Alloc> {
+    .err(reader_err("", .malformed))
+  }
+  fn end_tuple(r: mut RowReader) -> Result[(), ReadError] <Alloc> {
+    .ok(())
+  }
+  fn structure(r: mut RowReader, name: str) -> Result[(), ReadError] <Alloc> {
+    r.next = 0
+    r.has_current = false
+    .ok(())
+  }
+  fn field(r: mut RowReader) -> Result[Option[str], ReadError] <Alloc> {
+    if r.next < r.columns.size {
+      idx = r.next
+      col_name = r.columns[idx].name
+      r.current = idx
+      r.has_current = true
+      r.next = idx + 1
+      .ok(.some(col_name))
+    } else {
+      r.has_current = false
+      .ok(.none)
+    }
+  }
+  fn unknown(r: mut RowReader, name: str) -> Result[(), ReadError] <Alloc> {
+    r.has_current = false
+    .ok(())
+  }
+  fn case(r: mut RowReader, of: str) -> Result[str, ReadError] <Alloc> {
+    match current_col(r) {
+      .some(c) {
+        r.has_current = false
+        match c.value {
+          .text(s) { .ok(s) }
+          other { .err(reader_err(c.name, .shape((of, value_kind(other))))) }
+        }
+      }
+      .none { .err(reader_err("", .malformed)) }
+    }
+  }
+  fn end_case(r: mut RowReader) -> Result[(), ReadError] <Alloc> {
+    .ok(())
+  }
+  fn raw(r: mut RowReader, of: str) -> Result[Slice[Byte], ReadError] <Alloc> {
+    .err(reader_err("", .malformed))
+  }
+  fn fail(r: mut RowReader, problem: Problem) -> ReadError <Alloc> {
+    path = match current_col(r) {
+      .some(c) { c.name }
+      .none { "" }
+    }
+    reader_err(path, problem)
+  }
+}
+
+pub trait DecodeRow[Row] {
+  fn decode_row(row: RowData) -> Result[Row, Error] <Alloc>
+  fn decode_rows(rows: List[RowData]) -> Result[List[Row], Error] <Alloc>
+}
+
+impl[Row] DecodeRow[Row]
+  requires Deserialize[Row]
+  requires Discard[Row]
+{
+  fn decode_row(row: RowData) -> Result[Row, Error] <Alloc> {
+    mut r = RowReader(columns: clone_columns(row.columns), next: 0, current: 0, has_current: false)
+    res: Result[Row, ReadError] = read(mut r)
+    match res {
+      .ok(v) { .ok(take v) }
+      .err(e) { .err(.decode(e.path)) }
+    }
+  }
+
+  fn decode_rows(rows: List[RowData]) -> Result[List[Row], Error] <Alloc> {
+    mut buf: List[Row] = []
+    loop i in 0..rows.size {
+      item: Result[Row, Error] = decode_row(rows[i])
+      v = try item
+      push(mut buf, take v)
+    }
+    .ok(buf)
+  }
+}
+
+// --- Dialect SQL rendering (SQLite `?`, PostgreSQL `$1, $2, ...`) ---
+
+struct Renderer {
+  dialect: Dialect
+  buf: Text
+  params: List[Value]
+}
+
+fn push_placeholder(r: mut Renderer, value: Value) <Alloc> {
+  push(mut r.params, value)
+  match r.dialect {
+    .sqlite { append(mut r.buf, "?") }
+    .postgres {
+      idx = r.params.size
+      append(mut r.buf, "${idx}")
+    }
+  }
+}
+
+fn append_ident(r: mut Renderer, name: str) <Alloc> {
+  append(mut r.buf, "\"")
+  bytes = name.bytes
+  loop i in 0..bytes.size {
+    b = bytes[i]
+    if b == '"' {
+      append(mut r.buf, "\"\"")
+    } else if b < 128 {
+      append_ascii(mut r.buf, b)
+    } else {
+      append(mut r.buf, "?")
+    }
+  }
+  append(mut r.buf, "\"")
+}
+
+fn append_literal_text(r: mut Renderer, s: str) <Alloc> {
+  append(mut r.buf, "'")
+  bytes = s.bytes
+  loop i in 0..bytes.size {
+    b = bytes[i]
+    if b == '\'' {
+      append(mut r.buf, "''")
+    } else if b < 128 {
+      append_ascii(mut r.buf, b)
+    } else {
+      append(mut r.buf, "?")
+    }
+  }
+  append(mut r.buf, "'")
+}
+
+fn render_literal(r: mut Renderer, v: Value) <Alloc> {
+  match v {
+    .null { append(mut r.buf, "NULL") }
+    .boolean(b) {
+      if b { append(mut r.buf, "TRUE") } else { append(mut r.buf, "FALSE") }
+    }
+    .integer(n) { append(mut r.buf, "{n}") }
+    .unsigned(u) { append(mut r.buf, "{u}") }
+    .text(s) { append_literal_text(mut r, s) }
+  }
+}
+
+fn render_op(op: CompareOp) -> str {
+  match op {
+    .eq { "=" }
+    .ne { "<>" }
+    .lt { "<" }
+    .lte { "<=" }
+    .gt { ">" }
+    .gte { ">=" }
+  }
+}
+
+fn is_null_literal(e: Expr) -> bool {
+  match e {
+    .literal(.null) { true }
+    _ { false }
+  }
+}
+
+fn render_expr(r: mut Renderer, e: Expr) <Alloc> {
+  match e {
+    .column(name) { append_ident(mut r, name) }
+    .literal(v) { render_literal(mut r, v) }
+    .param(v) { push_placeholder(mut r, v) }
+    .compare(c) {
+      if is_null_literal(c.right) {
+        match c.op {
+          .eq {
+            render_expr(mut r, c.left)
+            append(mut r.buf, " IS NULL")
+          }
+          .ne {
+            render_expr(mut r, c.left)
+            append(mut r.buf, " IS NOT NULL")
+          }
+          _ {
+            render_expr(mut r, c.left)
+            append(mut r.buf, " ")
+            append(mut r.buf, render_op(c.op))
+            append(mut r.buf, " ")
+            render_expr(mut r, c.right)
+          }
+        }
+      } else {
+        render_expr(mut r, c.left)
+        append(mut r.buf, " ")
+        append(mut r.buf, render_op(c.op))
+        append(mut r.buf, " ")
+        render_expr(mut r, c.right)
+      }
+    }
+    .both(p) {
+      append(mut r.buf, "(")
+      render_expr(mut r, p.left)
+      append(mut r.buf, " AND ")
+      render_expr(mut r, p.right)
+      append(mut r.buf, ")")
+    }
+    .either(p) {
+      append(mut r.buf, "(")
+      render_expr(mut r, p.left)
+      append(mut r.buf, " OR ")
+      render_expr(mut r, p.right)
+      append(mut r.buf, ")")
+    }
+    .negate(inner) {
+      append(mut r.buf, "NOT (")
+      render_expr(mut r, inner)
+      append(mut r.buf, ")")
+    }
+  }
+}
+
+fn render_filters(r: mut Renderer, filters: List[Expr]) <Alloc> {
+  if filters.size > 0 {
+    append(mut r.buf, " WHERE ")
+    loop i in 0..filters.size {
+      if i > 0 {
+        append(mut r.buf, " AND ")
+      }
+      render_expr(mut r, filters[i])
+    }
+  }
+}
+
+pub fn render_statement(dialect: Dialect, stmt: Statement) -> Rendered <Alloc> {
+  mut r = Renderer(dialect: dialect, buf: new_text(), params: [])
+  match stmt {
+    .select(plan) {
+      append(mut r.buf, "SELECT * FROM ")
+      append_ident(mut r, plan.table)
+      render_filters(mut r, plan.filters)
+      if plan.orders.size > 0 {
+        append(mut r.buf, " ORDER BY ")
+        loop i in 0..plan.orders.size {
+          if i > 0 {
+            append(mut r.buf, ", ")
+          }
+          append_ident(mut r, plan.orders[i].column)
+          match plan.orders[i].direction {
+            .asc { append(mut r.buf, " ASC") }
+            .desc { append(mut r.buf, " DESC") }
+          }
+        }
+      }
+      match plan.limit {
+        .some(n) { append(mut r.buf, " LIMIT {n}") }
+        .none {}
+      }
+    }
+    .insert(plan) {
+      append(mut r.buf, "INSERT INTO ")
+      append_ident(mut r, plan.table)
+      append(mut r.buf, " (")
+      loop i in 0..plan.row.columns.size {
+        if i > 0 {
+          append(mut r.buf, ", ")
+        }
+        append_ident(mut r, plan.row.columns[i].name)
+      }
+      append(mut r.buf, ") VALUES (")
+      loop i in 0..plan.row.columns.size {
+        if i > 0 {
+          append(mut r.buf, ", ")
+        }
+        push_placeholder(mut r, plan.row.columns[i].value)
+      }
+      append(mut r.buf, ")")
+    }
+    .delete(plan) {
+      append(mut r.buf, "DELETE FROM ")
+      append_ident(mut r, plan.table)
+      render_filters(mut r, plan.filters)
+    }
+    .fragment(frag) {
+      loop i in 0..frag.parts.size {
+        match frag.parts[i] {
+          .sql(chunk) { append(mut r.buf, chunk) }
+          .bound(v) { push_placeholder(mut r, v) }
+        }
+      }
+    }
+  }
+  Rendered(sql: finish(take r.buf), params: r.params)
+}
+
+pub fn render_sqlite(stmt: Statement) -> Rendered <Alloc> {
+  render_statement(.sqlite, stmt)
+}
+
+pub fn render_postgres(stmt: Statement) -> Rendered <Alloc> {
+  render_statement(.postgres, stmt)
+}
+
+pub fn render_query_sqlite[Row](q: Query[Row]) -> Rendered <Alloc> {
+  render_sqlite(to_statement(q))
+}
+
+pub fn render_query_postgres[Row](q: Query[Row]) -> Rendered <Alloc> {
+  render_postgres(to_statement(q))
+}
+
+pub fn render_fragment_sqlite(f: Fragment) -> Rendered <Alloc> {
+  render_sqlite(.fragment(clone_fragment(f)))
+}
+
+pub fn render_fragment_postgres(f: Fragment) -> Rendered <Alloc> {
+  render_postgres(.fragment(clone_fragment(f)))
+}
+
+// --- In-memory `Sql` handler (for tests and local execution) ---
+
+struct MemTable {
+  name: str
+  rows: List[RowData]
+}
+
+struct MemoryDb {
+  tables: List[MemTable]
+  snapshots: List[List[MemTable]]
+  next_tx: Nat
+}
+
+fn lookup_column(row: RowData, name: str) -> Value {
+  loop i in 0..row.columns.size {
+    if row.columns[i].name == name {
+      return row.columns[i].value
+    }
+  }
+  .null
+}
+
+fn compare_values(a: Value, b: Value) -> Order {
+  match (a, b) {
+    (.null, .null) { .equal }
+    (.null, _) { .less }
+    (_, .null) { .greater }
+    (.boolean(x), .boolean(y)) { Ord.compare(x, y) }
+    (.integer(x), .integer(y)) { Ord.compare(x, y) }
+    (.unsigned(x), .unsigned(y)) { Ord.compare(x, y) }
+    (.integer(x), .unsigned(y)) {
+      if x < 0 {
+        .less
+      } else {
+        xu: u64 = x
+        Ord.compare(xu, y)
+      }
+    }
+    (.unsigned(x), .integer(y)) {
+      if y < 0 {
+        .greater
+      } else {
+        yu: u64 = y
+        Ord.compare(x, yu)
+      }
+    }
+    (.text(x), .text(y)) { Ord.compare(x, y) }
+    _ { .equal }
+  }
+}
+
+fn eval_value(e: Expr, row: RowData) -> Value {
+  match e {
+    .column(name) { lookup_column(row, name) }
+    .literal(v) { v }
+    .param(v) { v }
+    _ { .null }
+  }
+}
+
+fn eval_bool(e: Expr, row: RowData) -> bool <Alloc> {
+  match e {
+    .column(name) {
+      match lookup_column(row, name) {
+        .boolean(b) { b }
+        _ { false }
+      }
+    }
+    .literal(.boolean(b)) { b }
+    .param(.boolean(b)) { b }
+    .compare(c) {
+      lv = eval_value(c.left, row)
+      rv = eval_value(c.right, row)
+      ord = compare_values(lv, rv)
+      match c.op {
+        .eq { ord == .equal }
+        .ne { ord != .equal }
+        .lt { ord == .less }
+        .lte { ord == .less or ord == .equal }
+        .gt { ord == .greater }
+        .gte { ord == .greater or ord == .equal }
+      }
+    }
+    .both(p) { eval_bool(p.left, row) and eval_bool(p.right, row) }
+    .either(p) { eval_bool(p.left, row) or eval_bool(p.right, row) }
+    .negate(inner) { not eval_bool(inner, row) }
+    _ { false }
+  }
+}
+
+fn matches_all(row: RowData, filters: List[Expr]) -> bool <Alloc> {
+  loop i in 0..filters.size {
+    if not eval_bool(filters[i], row) {
+      return false
+    }
+  }
+  true
+}
+
+fn compare_rows(a: RowData, b: RowData, orders: List[OrderBy]) -> Order {
+  loop i in 0..orders.size {
+    col = orders[i].column
+    ord = compare_values(lookup_column(a, col), lookup_column(b, col))
+    if ord != .equal {
+      return match orders[i].direction {
+        .asc { ord }
+        .desc {
+          match ord {
+            .less { .greater }
+            .greater { .less }
+            .equal { .equal }
+          }
+        }
+      }
+    }
+  }
+  .equal
+}
+
+fn sort_rows(rows: List[RowData], orders: List[OrderBy]) -> List[RowData] <Alloc> {
+  if orders.size == 0 {
+    return clone_rows(rows)
+  }
+  mut sorted: List[RowData] = []
+  loop i in 0..rows.size {
+    item = clone_row(rows[i])
+    mut inserted = false
+    mut next_sorted: List[RowData] = []
+    loop j in 0..sorted.size {
+      if not inserted and compare_rows(item, sorted[j], orders) == .less {
+        push(mut next_sorted, clone_row(item))
+        inserted = true
+      }
+      push(mut next_sorted, clone_row(sorted[j]))
+    }
+    if not inserted {
+      push(mut next_sorted, clone_row(item))
+    }
+    sorted = next_sorted
+  }
+  sorted
+}
+
+fn find_table(tables: List[MemTable], name: str) -> Option[Nat] {
+  loop i in 0..tables.size {
+    if tables[i].name == name {
+      return .some(i)
+    }
+  }
+  .none
+}
+
+fn mem_query(state: MemoryDb, stmt: Statement) -> Result[List[RowData], Error] <Alloc> {
+  match stmt {
+    .select(plan) {
+      match find_table(state.tables, plan.table) {
+        .none { .ok([]) }
+        .some(idx) {
+          if idx >= state.tables.size {
+            return .ok([])
+          }
+          mut matched: List[RowData] = []
+          source = state.tables[idx].rows
+          loop i in 0..source.size {
+            if matches_all(source[i], plan.filters) {
+              push(mut matched, clone_row(source[i]))
+            }
+          }
+          ordered = sort_rows(matched, plan.orders)
+          match plan.limit {
+            .none { .ok(ordered) }
+            .some(n) {
+              mut limited: List[RowData] = []
+              loop i in 0..ordered.size {
+                if i >= n { break }
+                push(mut limited, clone_row(ordered[i]))
+              }
+              .ok(limited)
+            }
+          }
+        }
+      }
+    }
+    .fragment(_) { .err(.query("in-memory handler does not execute raw SQL fragments")) }
+    _ { .err(.query("expected a SELECT statement in query")) }
+  }
+}
+
+fn mem_execute(state: MemoryDb, stmt: Statement) -> (MemoryDb, Result[Nat, Error]) <Alloc> {
+  mut tables = clone_tables(state.tables)
+  snapshots = clone_snapshots(state.snapshots)
+  match stmt {
+    .insert(plan) {
+      match find_table(tables, plan.table) {
+        .some(idx) {
+          if idx < tables.size {
+            mut rows = clone_rows(tables[idx].rows)
+            push(mut rows, clone_row(plan.row))
+            tables[idx] = MemTable(name: tables[idx].name, rows: rows)
+          }
+        }
+        .none {
+          mut rows: List[RowData] = []
+          push(mut rows, clone_row(plan.row))
+          push(mut tables, MemTable(name: plan.table, rows: rows))
+        }
+      }
+      (MemoryDb(tables: tables, snapshots: snapshots, next_tx: state.next_tx), .ok(1))
+    }
+    .delete(plan) {
+      match find_table(tables, plan.table) {
+        .none {
+          (MemoryDb(tables: tables, snapshots: snapshots, next_tx: state.next_tx), .ok(0))
+        }
+        .some(idx) {
+          if idx >= tables.size {
+            return (MemoryDb(tables: tables, snapshots: snapshots, next_tx: state.next_tx), .ok(0))
+          }
+          mut kept: List[RowData] = []
+          mut removed: Nat = 0
+          source = tables[idx].rows
+          loop i in 0..source.size {
+            if matches_all(source[i], plan.filters) {
+              if removed < 1000000000 {
+                removed = removed + 1
+              }
+            } else {
+              push(mut kept, clone_row(source[i]))
+            }
+          }
+          tables[idx] = MemTable(name: tables[idx].name, rows: kept)
+          (MemoryDb(tables: tables, snapshots: snapshots, next_tx: state.next_tx), .ok(removed))
+        }
+      }
+    }
+    .fragment(_) {
+      (
+        MemoryDb(tables: tables, snapshots: snapshots, next_tx: state.next_tx),
+        .err(.query("in-memory handler does not execute raw SQL fragments"))
+      )
+    }
+    _ {
+      (
+        MemoryDb(tables: tables, snapshots: snapshots, next_tx: state.next_tx),
+        .err(.query("expected an INSERT or DELETE statement in execute"))
+      )
+    }
+  }
+}
+
+fn mem_begin(state: MemoryDb) -> (MemoryDb, Result[Tx, Error]) <Alloc> {
+  mut snapshots = clone_snapshots(state.snapshots)
+  push(mut snapshots, clone_tables(state.tables))
+  id = state.next_tx
+  next_id = if state.next_tx < 1000000000 { state.next_tx + 1 } else { state.next_tx }
+  (MemoryDb(tables: clone_tables(state.tables), snapshots: snapshots, next_tx: next_id), .ok(make_tx(id)))
+}
+
+fn pop_snapshot(snapshots: List[List[MemTable]]) -> Option[(List[List[MemTable]], List[MemTable])] <Alloc> {
+  if snapshots.size == 0 {
+    return .none
+  }
+  last_idx = snapshots.size - 1
+  mut rest: List[List[MemTable]] = []
+  loop i in 0..last_idx {
+    push(mut rest, clone_tables(snapshots[i]))
+  }
+  .some((rest, clone_tables(snapshots[last_idx])))
+}
+
+fn mem_commit(state: MemoryDb, tx: take Tx) -> (MemoryDb, Result[(), Error]) <Alloc> {
+  _ = release_tx(take tx)
+  match pop_snapshot(state.snapshots) {
+    .none {
+      (
+        MemoryDb(tables: clone_tables(state.tables), snapshots: clone_snapshots(state.snapshots), next_tx: state.next_tx),
+        .err(.transaction("no active transaction to commit"))
+      )
+    }
+    .some((rest, _)) {
+      (MemoryDb(tables: clone_tables(state.tables), snapshots: rest, next_tx: state.next_tx), .ok(()))
+    }
+  }
+}
+
+fn mem_rollback(state: MemoryDb, tx: take Tx) -> (MemoryDb, Result[(), Error]) <Alloc> {
+  _ = release_tx(take tx)
+  match pop_snapshot(state.snapshots) {
+    .none {
+      (
+        MemoryDb(tables: clone_tables(state.tables), snapshots: clone_snapshots(state.snapshots), next_tx: state.next_tx),
+        .err(.transaction("no active transaction to roll back"))
+      )
+    }
+    .some((rest, saved)) {
+      (MemoryDb(tables: saved, snapshots: rest, next_tx: state.next_tx), .ok(()))
+    }
+  }
+}
+
+fn clone_snapshots(xs: List[List[MemTable]]) -> List[List[MemTable]] <Alloc> {
+  mut acc: List[List[MemTable]] = []
+  loop i in 0..xs.size {
+    push(mut acc, clone_tables(xs[i]))
+  }
+  acc
+}
+
+// Run `body` against an in-memory SQL store with full transaction commit/rollback.
+pub fn memory[T](body: fn() -> T <Sql>) -> T <Alloc> {
+  mut state = MemoryDb(tables: [], snapshots: [], next_tx: 1)
+  Sql(
+    query: fn(stmt) { mem_query(state, stmt) },
+    execute: fn(stmt) {
+      (next, res) = mem_execute(state, stmt)
+      state = next
+      res
+    },
+    begin: {
+      (next, res) = mem_begin(state)
+      state = next
+      res
+    },
+    commit: fn(tx) {
+      (next, res) = mem_commit(state, take tx)
+      state = next
+      res
+    },
+    rollback: fn(tx) {
+      (next, res) = mem_rollback(state, take tx)
+      state = next
+      res
+    },
+    body: body,
+  )
+}
+
+// --- Cloning helpers (for lending `Query`, `Expr`, `RowData`, `MemTable`) ---
+
+fn clone_expr(e: Expr) -> Expr <Alloc> {
+  match e {
+    .column(name) { .column(name) }
+    .literal(v) { .literal(v) }
+    .param(v) { .param(v) }
+    .compare(c) { .compare(CompareExpr(op: c.op, left: clone_expr(c.left), right: clone_expr(c.right))) }
+    .both(p) { .both(PairExpr(left: clone_expr(p.left), right: clone_expr(p.right))) }
+    .either(p) { .either(PairExpr(left: clone_expr(p.left), right: clone_expr(p.right))) }
+    .negate(inner) { .negate(clone_expr(inner)) }
+  }
+}
+
+fn clone_exprs(xs: List[Expr]) -> List[Expr] <Alloc> {
+  mut acc: List[Expr] = []
+  loop i in 0..xs.size {
+    push(mut acc, clone_expr(xs[i]))
+  }
+  acc
+}
+
+fn clone_orders(xs: List[OrderBy]) -> List[OrderBy] <Alloc> {
+  mut acc: List[OrderBy] = []
+  loop i in 0..xs.size {
+    push(mut acc, xs[i])
+  }
+  acc
+}
+
+fn clone_query[Row](q: Query[Row]) -> Query[Row] <Alloc> {
+  Query(
+    table: q.table,
+    filters: clone_exprs(q.filters),
+    orders: clone_orders(q.orders),
+    limit: q.limit,
+    marker: .none,
+  )
+}
+
+fn clone_parts(xs: List[FragmentPart]) -> List[FragmentPart] <Alloc> {
+  mut acc: List[FragmentPart] = []
+  loop i in 0..xs.size {
+    push(mut acc, xs[i])
+  }
+  acc
+}
+
+fn clone_fragment(f: Fragment) -> Fragment <Alloc> {
+  Fragment(parts: clone_parts(f.parts))
+}
+
+fn clone_columns(xs: List[ColumnValue]) -> List[ColumnValue] <Alloc> {
+  mut acc: List[ColumnValue] = []
+  loop i in 0..xs.size {
+    push(mut acc, xs[i])
+  }
+  acc
+}
+
+fn clone_row(r: RowData) -> RowData <Alloc> {
+  RowData(columns: clone_columns(r.columns))
+}
+
+fn clone_rows(xs: List[RowData]) -> List[RowData] <Alloc> {
+  mut acc: List[RowData] = []
+  loop i in 0..xs.size {
+    push(mut acc, clone_row(xs[i]))
+  }
+  acc
+}
+
+fn clone_tables(xs: List[MemTable]) -> List[MemTable] <Alloc> {
+  mut acc: List[MemTable] = []
+  loop i in 0..xs.size {
+    push(mut acc, MemTable(name: xs[i].name, rows: clone_rows(xs[i].rows)))
+  }
+  acc
+}
