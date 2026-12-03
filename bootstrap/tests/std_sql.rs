@@ -1,13 +1,16 @@
 //! `std.sql`: typed `|>` query builder with compile-time predicate/projection
 //! lowering, linear `Tx` transactions, parameterized fragments, and swappable
-//! `<Sql>` handlers (in-memory execution, SQLite `?` and PostgreSQL `$1`
-//! dialect rendering).
+//! `<Sql>` handlers (pure-Smith `<Fs>` engine with `sql.open` and scoped
+//! `sql.memory`, plus SQLite `?` and PostgreSQL `$1` dialect rendering).
 
 use smith::scalar;
+use smith::target::Target;
 use smith::{check, lower};
 
 use crate::Test;
+use crate::arguments::output_of;
 use crate::generate::{self, Gen};
+use crate::targets;
 
 pub const ONCE: &[Test] = &[
     (
@@ -38,7 +41,28 @@ pub const ONCE: &[Test] = &[
         "null_comparisons_utf8_quoting_dml_rendering_and_edge_cases",
         null_comparisons_utf8_quoting_dml_rendering_and_edge_cases,
     ),
+    (
+        "open_persists_across_sessions_commits_rolls_back_and_deletes_under_fs_memory",
+        open_persists_across_sessions_commits_rolls_back_and_deletes_under_fs_memory,
+    ),
+    (
+        "open_rejects_corrupted_and_truncated_database_files_cleanly",
+        open_rejects_corrupted_and_truncated_database_files_cleanly,
+    ),
+    (
+        "memory_isolates_private_fs_from_callers_outer_fs",
+        memory_isolates_private_fs_from_callers_outer_fs,
+    ),
+    (
+        "property_open_and_memory_match_reference_model_across_sessions",
+        property_open_and_memory_match_reference_model_across_sessions,
+    ),
 ];
+
+pub const MACHINE: &[Test] = &[(
+    "open_persists_across_sessions_on_real_disk",
+    open_persists_across_sessions_on_real_disk,
+)];
 
 fn run_eval(source: &str) -> String {
     let program = lower(source.as_bytes())
@@ -1040,3 +1064,629 @@ fn main() <Console, Alloc> {
     assert_eq!(lines[15], "forged:rejected");
     assert_eq!(lines[16], "after_rb:2");
 }
+
+fn open_persists_across_sessions_commits_rolls_back_and_deletes_under_fs_memory() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs (memory as fs_memory)
+use std.sql
+
+struct Item {
+  id: Int
+  score: Int
+  label: str
+  active: bool
+  note: Option[str]
+}
+
+fn main() <Console, Alloc> {
+  items: sql.Table[Item] = sql.table("items")
+  with fs_memory([])
+
+  // Session 1: opening non-existent path initializes empty cleanly;
+  // standalone inserts, committed transaction, and rolled-back transactions.
+  s1 = sql.open("app.smdb") {
+    match sql.from(items) |> sql.all() {
+      .ok(rows) { print("s1_init:{rows.size}") }
+      .err(e) { print("s1_init_err:{e}") }
+    }
+
+    _ = sql.insert(items, Item(id: 1, score: -42, label: "café", active: true, note: .some("ok")))
+    _ = sql.insert(items, Item(id: 2, score: 0, label: "drop_me", active: false, note: .none))
+
+    // Committed transaction persists
+    tx_ok: Result[(), sql.Error] = sql.transaction {
+      _ = try sql.insert(items, Item(id: 3, score: 100, label: "tx_kept", active: true, note: .some("tx")))
+      .ok(())
+    }
+    _ = tx_ok
+
+    // Rolled-back transaction via .err(...) neither stays visible nor persists
+    tx_err: Result[(), sql.Error] = sql.transaction {
+      _ = try sql.insert(items, Item(id: 4, score: 999, label: "tx_aborted", active: true, note: .none))
+      .err(.query("abort"))
+    }
+    _ = tx_err
+
+    // Explicit begin + rollback neither stays visible nor persists
+    match sql.begin() {
+      .ok(tx) {
+        _ = sql.insert(items, Item(id: 5, score: 555, label: "explicit_rb", active: true, note: .none))
+        _ = sql.rollback(take tx)
+      }
+      .err(e) { print("s1_begin_err:{e}") }
+    }
+
+    match sql.from(items) |> sql.all() {
+      .ok(rows) { print("s1_end:{rows.size}") }
+      .err(e) { print("s1_end_err:{e}") }
+    }
+  }
+  match s1 {
+    .ok(_) { print("s1:ok") }
+    .err(e) { print("s1:err:{e}") }
+  }
+
+  // Session 2: reopen same path, verify persisted rows via where/order_by/limit/all/one,
+  // then delete inactive rows.
+  s2 = sql.open("app.smdb") {
+    q = sql.from(items)
+      |> sql.where { i -> i.active }
+      |> sql.order_by(.desc) { i -> i.score }
+      |> sql.limit(10)
+    match sql.all(q) {
+      .ok(rows) {
+        print("s2_active:{rows.size}")
+        loop idx in 0..rows.size {
+          print("s2_row:{rows[idx].id}:{rows[idx].score}:{rows[idx].label}")
+        }
+      }
+      .err(e) { print("s2_all_err:{e}") }
+    }
+
+    q_one = sql.from(items) |> sql.where { i -> i.note == .none }
+    match sql.one(q_one) {
+      .ok(row) { print("s2_one:{row.id}:{row.label}") }
+      .err(e) { print("s2_one_err:{e}") }
+    }
+
+    q_del = sql.from(items) |> sql.where { i -> not i.active }
+    match sql.delete(q_del) {
+      .ok(n) { print("s2_del:{n}") }
+      .err(e) { print("s2_del_err:{e}") }
+    }
+  }
+  match s2 {
+    .ok(_) { print("s2:ok") }
+    .err(e) { print("s2:err:{e}") }
+  }
+
+  // Session 3: reopen and verify delete persisted across sessions.
+  s3 = sql.open("app.smdb") {
+    q_all = sql.from(items) |> sql.order_by(.asc) { i -> i.id }
+    match sql.all(q_all) {
+      .ok(rows) {
+        print("s3_count:{rows.size}")
+        loop idx in 0..rows.size {
+          print("s3_row:{rows[idx].id}:{rows[idx].score}:{rows[idx].label}")
+        }
+      }
+      .err(e) { print("s3_err:{e}") }
+    }
+  }
+  match s3 {
+    .ok(_) { print("s3:ok") }
+    .err(e) { print("s3:err:{e}") }
+  }
+}
+"#;
+    let out = run_eval(source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "s1_init:0");
+    assert_eq!(lines[1], "s1_end:3");
+    assert_eq!(lines[2], "s1:ok");
+    assert_eq!(lines[3], "s2_active:2");
+    assert_eq!(lines[4], "s2_row:3:100:tx_kept");
+    assert_eq!(lines[5], "s2_row:1:-42:café");
+    assert_eq!(lines[6], "s2_one:2:drop_me");
+    assert_eq!(lines[7], "s2_del:1");
+    assert_eq!(lines[8], "s2:ok");
+    assert_eq!(lines[9], "s3_count:2");
+    assert_eq!(lines[10], "s3_row:1:-42:café");
+    assert_eq!(lines[11], "s3_row:3:100:tx_kept");
+    assert_eq!(lines[12], "s3:ok");
+}
+
+fn open_rejects_corrupted_and_truncated_database_files_cleanly() {
+    let source = r#"
+use std.bits (bit_xor)
+use std.console (Console, print)
+use std.fs (MemoryFile, memory as fs_memory, read_all, write_all)
+use std.list (push)
+use std.sql
+
+struct Row {
+  id: Int
+  name: str
+}
+
+fn check_err(label: str, res: Result[Nat, sql.Error]) <Console, Alloc> {
+  match res {
+    .ok(_) { print("{label}:unexpected_ok") }
+    .err(.storage(_)) { print("{label}:storage_err") }
+    .err(_) { print("{label}:other_err") }
+  }
+}
+
+fn main() <Console, Alloc> {
+  rows: sql.Table[Row] = sql.table("rows")
+
+  with fs_memory([
+    MemoryFile(path: "empty.smdb", bytes: []),
+    MemoryFile(path: "short.smdb", bytes: [83, 77]),
+    MemoryFile(path: "bad_magic.smdb", bytes: [78, 79, 80, 69, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+    MemoryFile(path: "bad_ver.smdb", bytes: [83, 77, 68, 66, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+  ])
+
+  check_err("empty", sql.open("empty.smdb") { 0 })
+  check_err("short", sql.open("short.smdb") { 0 })
+  check_err("bad_magic", sql.open("bad_magic.smdb") { 0 })
+  check_err("bad_ver", sql.open("bad_ver.smdb") { 0 })
+
+  // Create a valid DB file, then derive truncated, bit-flipped, and trailing-byte variants
+  _ = sql.open("good.smdb") {
+    _ = sql.insert(rows, Row(id: 1, name: "hello"))
+  }
+
+  match read_all("good.smdb") {
+    .ok(valid) {
+      // Truncated mid-payload
+      mut trunc: List[Byte] = []
+      if valid.size > 5 {
+        loop i in 0..(valid.size - 5) {
+          push(mut trunc, valid[i])
+        }
+      }
+      _ = write_all("trunc.smdb", trunc)
+
+      // Single bit flipped in payload -> checksum mismatch
+      mut flipped: List[Byte] = []
+      loop i in 0..valid.size {
+        if i == 12 {
+          push(mut flipped, bit_xor(valid[i], 1))
+        } else {
+          push(mut flipped, valid[i])
+        }
+      }
+      _ = write_all("flipped.smdb", flipped)
+
+      // Trailing extra byte
+      mut extra: List[Byte] = []
+      loop i in 0..valid.size {
+        push(mut extra, valid[i])
+      }
+      push(mut extra, 0)
+      _ = write_all("extra.smdb", extra)
+    }
+    .err(_) { print("read_good:err") }
+  }
+
+  check_err("trunc", sql.open("trunc.smdb") { 0 })
+  check_err("flipped", sql.open("flipped.smdb") { 0 })
+  check_err("extra", sql.open("extra.smdb") { 0 })
+}
+"#;
+    let out = run_eval(source);
+    assert_eq!(
+        out,
+        "empty:storage_err\nshort:storage_err\nbad_magic:storage_err\nbad_ver:storage_err\ntrunc:storage_err\nflipped:storage_err\nextra:storage_err\n"
+    );
+}
+
+fn memory_isolates_private_fs_from_callers_outer_fs() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs (MemoryFile, memory as fs_memory, read_all, write_all)
+use std.sql
+
+struct Note {
+  id: Int
+  text: str
+}
+
+fn main() <Console, Alloc> {
+  notes: sql.Table[Note] = sql.table("notes")
+
+  // Install an outer Fs with a known file
+  with fs_memory([MemoryFile(path: "outer.txt", bytes: [79, 75])])
+
+  sql.memory {
+    _ = sql.insert(notes, Note(id: 1, text: "in_sql"))
+
+    // Calling fs.read_all inside sql.memory MUST hit the outer Fs!
+    match read_all("outer.txt") {
+      .ok(bs) {
+        if bs.size == 2 {
+          print("outer_read:{bs.size}:{bs[0]}:{bs[1]}")
+        } else {
+          print("outer_read_bad_size:{bs.size}")
+        }
+      }
+      .err(e) { print("outer_read_err:{e}") }
+    }
+
+    // Calling fs.write_all inside sql.memory MUST write to the outer Fs!
+    match write_all("from_inside.txt", [65, 66, 67]) {
+      .ok(_) { print("outer_write:ok") }
+      .err(e) { print("outer_write_err:{e}") }
+    }
+
+    // sql.memory's private DB file must NOT leak into the outer Fs!
+    match read_all("__sql_memory__") {
+      .err(.missing(_)) { print("private_hidden:ok") }
+      _ { print("private_hidden:leaked") }
+    }
+
+    // And SQL itself still works inside sql.memory
+    match sql.from(notes) |> sql.one() {
+      .ok(n) { print("sql_row:{n.id}:{n.text}") }
+      .err(e) { print("sql_err:{e}") }
+    }
+  }
+
+  // Verify the file written inside sql.memory persisted in the outer Fs
+  match read_all("from_inside.txt") {
+    .ok(bs) {
+      if bs.size == 3 {
+        print("after_read:{bs.size}:{bs[0]}:{bs[1]}:{bs[2]}")
+      } else {
+        print("after_read_bad_size:{bs.size}")
+      }
+    }
+    .err(e) { print("after_read_err:{e}") }
+  }
+}
+"#;
+    let out = run_eval(source);
+    assert_eq!(
+        out,
+        "outer_read:2:79:75\nouter_write:ok\nprivate_hidden:ok\nsql_row:1:in_sql\nafter_read:3:65:66:67\n"
+    );
+}
+
+#[derive(Clone, Debug)]
+struct PropRow {
+    id: i64,
+    score: i64,
+    name: String,
+    active: bool,
+    tag: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+enum PropOp {
+    Insert(PropRow),
+    DeleteBelow(i64),
+    CommitTxInsert(PropRow),
+    RollbackTxErr(PropRow),
+    RollbackTxExplicit(PropRow),
+}
+
+fn gen_prop_row(g: &mut Gen, id: i64) -> PropRow {
+    let names = ["ada", "bob", "café", "dan", "eve"];
+    let score = (g.below(41) as i64) - 20;
+    let name = names[g.below(names.len())].to_string();
+    let active = g.one_in(2);
+    let tag = if g.one_in(2) {
+        Some(g.pick(&["a", "b", "c"]).to_string())
+    } else {
+        None
+    };
+    PropRow {
+        id,
+        score,
+        name,
+        active,
+        tag,
+    }
+}
+
+fn format_smith_row(r: &PropRow) -> String {
+    let tag = match &r.tag {
+        Some(s) => format!(".some({s:?})"),
+        None => ".none".to_string(),
+    };
+    format!(
+        "Rec(id: {}, score: {}, name: {:?}, active: {}, tag: {})",
+        r.id, r.score, r.name, r.active, tag
+    )
+}
+
+fn property_open_and_memory_match_reference_model_across_sessions() {
+    generate::check(
+        1421,
+        2,
+        |g| {
+            let mut next_id: i64 = 1;
+            let mut sessions: Vec<Vec<PropOp>> = Vec::new();
+            for _ in 0..3 {
+                let n = 2 + g.below(2);
+                let mut ops = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let kind = g.below(5);
+                    let op = match kind {
+                        0 => {
+                            let r = gen_prop_row(g, next_id);
+                            next_id += 1;
+                            PropOp::Insert(r)
+                        }
+                        1 => {
+                            let thresh = (g.below(31) as i64) - 15;
+                            PropOp::DeleteBelow(thresh)
+                        }
+                        2 => {
+                            let r = gen_prop_row(g, next_id);
+                            next_id += 1;
+                            PropOp::CommitTxInsert(r)
+                        }
+                        3 => {
+                            let r = gen_prop_row(g, next_id);
+                            next_id += 1;
+                            PropOp::RollbackTxErr(r)
+                        }
+                        _ => {
+                            let r = gen_prop_row(g, next_id);
+                            next_id += 1;
+                            PropOp::RollbackTxExplicit(r)
+                        }
+                    };
+                    ops.push(op);
+                }
+                sessions.push(ops);
+            }
+            sessions
+        },
+        |sessions| {
+            let mut model: Vec<PropRow> = Vec::new();
+            let mut expected_snapshots: Vec<Vec<PropRow>> = Vec::new();
+            let mut open_sessions_code = String::new();
+            let mut mem_body_code = String::new();
+
+            for (s_idx, ops) in sessions.iter().enumerate() {
+                let mut session_ops = String::new();
+                for (o_idx, op) in ops.iter().enumerate() {
+                    match op {
+                        PropOp::Insert(r) => {
+                            model.push(r.clone());
+                            session_ops.push_str(&format!(
+                                "      _ = sql.insert(recs, {})\n",
+                                format_smith_row(r)
+                            ));
+                        }
+                        PropOp::DeleteBelow(thresh) => {
+                            model.retain(|r| !(r.score < *thresh));
+                            session_ops.push_str(&format!(
+                                "      th_{s_idx}_{o_idx}: Int = {thresh}\n      _ = sql.from(recs) |> sql.where {{ r -> r.score < th_{s_idx}_{o_idx} }} |> sql.delete()\n"
+                            ));
+                        }
+                        PropOp::CommitTxInsert(r) => {
+                            model.push(r.clone());
+                            session_ops.push_str(&format!(
+                                "      tx_c_{s_idx}_{o_idx}: Result[(), sql.Error] = sql.transaction {{\n        _ = try sql.insert(recs, {})\n        .ok(())\n      }}\n      _ = tx_c_{s_idx}_{o_idx}\n",
+                                format_smith_row(r)
+                            ));
+                        }
+                        PropOp::RollbackTxErr(r) => {
+                            session_ops.push_str(&format!(
+                                "      tx_r_{s_idx}_{o_idx}: Result[(), sql.Error] = sql.transaction {{\n        _ = try sql.insert(recs, {})\n        .err(.query(\"rb\"))\n      }}\n      _ = tx_r_{s_idx}_{o_idx}\n",
+                                format_smith_row(r)
+                            ));
+                        }
+                        PropOp::RollbackTxExplicit(r) => {
+                            session_ops.push_str(&format!(
+                                "      match sql.begin() {{\n        .ok(tx) {{\n          _ = sql.insert(recs, {})\n          _ = sql.rollback(take tx)\n        }}\n        .err(_) {{}}\n      }}\n",
+                                format_smith_row(r)
+                            ));
+                        }
+                    }
+                }
+
+                let mut snap = model.clone();
+                snap.sort_by_key(|r| r.id);
+                expected_snapshots.push(snap);
+
+                open_sessions_code.push_str(&format!(
+                    "  _ = sql.open(\"prop.smdb\") {{\n{session_ops}    dump(\"OPEN:{s_idx}\", recs)\n  }}\n"
+                ));
+                mem_body_code.push_str(&format!(
+                    "{session_ops}    dump(\"MEM:{s_idx}\", recs)\n"
+                ));
+            }
+
+            // Final reopen-only check for sql.open to prove close-and-reopen preserves final state
+            open_sessions_code.push_str(
+                "  _ = sql.open(\"prop.smdb\") {\n    dump(\"REOPEN\", recs)\n  }\n",
+            );
+
+            let source = format!(
+                r#"
+use std.console (Console, print)
+use std.fs (memory as fs_memory)
+use std.sql
+use std.sql (Sql)
+
+struct Rec {{
+  id: Int
+  score: Int
+  name: str
+  active: bool
+  tag: Option[str]
+}}
+
+fn dump(prefix: str, recs: sql.Table[Rec]) <Sql, Console, Alloc> {{
+  q = sql.from(recs) |> sql.order_by(.asc) {{ r -> r.id }}
+  match sql.all(q) {{
+    .ok(rows) {{
+      print("{{prefix}}:{{rows.size}}")
+      loop i in 0..rows.size {{
+        t = match rows[i].tag {{
+          .some(s) {{ s }}
+          .none {{ "-" }}
+        }}
+        print("{{prefix}}:{{rows[i].id}}:{{rows[i].score}}:{{rows[i].name}}:{{rows[i].active}}:{{t}}")
+      }}
+    }}
+    .err(e) {{ print("{{prefix}}:ERR:{{e}}") }}
+  }}
+}}
+
+fn main() <Console, Alloc> {{
+  recs: sql.Table[Rec] = sql.table("recs")
+  with fs_memory([])
+{open_sessions_code}
+  sql.memory {{
+{mem_body_code}  }}
+}}
+"#
+            );
+
+            let out = run_eval(&source);
+            let lines: Vec<&str> = out.lines().collect();
+            let mut cursor = 0;
+
+            let mut check_dump = |prefix: &str, expected: &[PropRow]| {
+                assert_eq!(lines[cursor], format!("{prefix}:{}", expected.len()));
+                cursor += 1;
+                for r in expected {
+                    let tag = r.tag.as_deref().unwrap_or("-");
+                    assert_eq!(
+                        lines[cursor],
+                        format!("{prefix}:{}:{}:{}:{}:{}", r.id, r.score, r.name, r.active, tag)
+                    );
+                    cursor += 1;
+                }
+            };
+
+            for (s_idx, snap) in expected_snapshots.iter().enumerate() {
+                check_dump(&format!("OPEN:{s_idx}"), snap);
+            }
+            check_dump("REOPEN", expected_snapshots.last().unwrap());
+            for (s_idx, snap) in expected_snapshots.iter().enumerate() {
+                check_dump(&format!("MEM:{s_idx}"), snap);
+            }
+            assert_eq!(cursor, lines.len());
+        },
+    );
+}
+
+fn builds_files(target: Target) -> bool {
+    let source = r#"
+use std.fs (Fs, read_all)
+fn main() <Alloc, Fs> {
+  match read_all("a") {
+    .ok(_) {}
+    .err(_) {}
+  }
+}
+"#;
+    let lowered = lower(source.as_bytes()).unwrap();
+    std::panic::catch_unwind(|| target.emit(&lowered)).is_ok()
+}
+
+fn open_persists_across_sessions_on_real_disk() {
+    let dir = crate::scratch::path("sql");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("persist.smdb");
+    let _ = std::fs::remove_file(&db_path);
+    let db_path_str = db_path.to_string_lossy().replace('\\', "/");
+
+    let source = format!(
+        r#"
+use std.console (Console, print)
+use std.fs (Fs)
+use std.sql
+
+struct User {{
+  id: Int
+  name: str
+  age: Int
+}}
+
+fn main() <Console, Alloc, Fs> {{
+  users: sql.Table[User] = sql.table("users")
+  path = "{db_path_str}"
+
+  // Session 1: write standalone row + committed tx + rolled-back tx
+  _ = sql.open(path) {{
+    _ = sql.insert(users, User(id: 1, name: "Ada", age: 30))
+    tx1: Result[(), sql.Error] = sql.transaction {{
+      _ = try sql.insert(users, User(id: 2, name: "Bob", age: 25))
+      .ok(())
+    }}
+    _ = tx1
+    tx2: Result[(), sql.Error] = sql.transaction {{
+      _ = try sql.insert(users, User(id: 3, name: "Ghost", age: 99))
+      .err(.query("rollback"))
+    }}
+    _ = tx2
+  }}
+
+  // Session 2: reopen from disk, query, and delete id == 2
+  _ = sql.open(path) {{
+    q = sql.from(users) |> sql.order_by(.asc) {{ u -> u.id }}
+    match sql.all(q) {{
+      .ok(rows) {{
+        print("s2:{{rows.size}}")
+        loop i in 0..rows.size {{
+          print("s2_row:{{rows[i].id}}:{{rows[i].name}}:{{rows[i].age}}")
+        }}
+      }}
+      .err(e) {{ print("s2_err:{{e}}") }}
+    }}
+    _ = sql.from(users) |> sql.where {{ u -> u.id == 2 }} |> sql.delete()
+  }}
+
+  // Session 3: reopen from disk and verify only Ada remains
+  _ = sql.open(path) {{
+    match sql.from(users) |> sql.one() {{
+      .ok(u) {{ print("s3_one:{{u.id}}:{{u.name}}:{{u.age}}") }}
+      .err(e) {{ print("s3_err:{{e}}") }}
+    }}
+  }}
+}}
+"#
+    );
+
+    let runnable: Vec<Target> = targets::runnable()
+        .into_iter()
+        .filter(|t| builds_files(*t))
+        .collect();
+    for target in runnable {
+        let _ = std::fs::remove_file(&db_path);
+        let bytes = targets::build(source.as_bytes(), target)
+            .unwrap_or_else(|e| panic!("{e:?} for {source}"));
+        targets::record(target, &[&bytes]);
+        if targets::fingerprinting() {
+            continue;
+        }
+        let out = output_of(&bytes, &[]);
+        assert!(
+            out.status.success(),
+            "{} ended with {} and said {:?}",
+            target.name(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            stdout,
+            "s2:2\ns2_row:1:Ada:30\ns2_row:2:Bob:25\ns3_one:1:Ada:30\n"
+        );
+        let disk_bytes = std::fs::read(&db_path).expect("database file should exist on disk");
+        assert!(
+            disk_bytes.starts_with(b"SMDB"),
+            "database file on disk should have SMDB header"
+        );
+    }
+}
+
