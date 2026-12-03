@@ -1752,7 +1752,7 @@ fn effects(b: &mut Builder, func: &Func, no_console: bool, main: bool) {
                 Some((name, NOT_BUILT.to_string()))
             }
             Some(Kind::UnknownEffect) => {
-                let name = *b.g.pick(&["consol", "io", "stdout", "Console"]);
+                let name = *b.g.pick(&["consol", "io", "stdout", "console"]);
                 Some((name, format!("`{name}`")))
             }
             _ => None,
