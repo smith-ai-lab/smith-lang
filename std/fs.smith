@@ -24,15 +24,15 @@ pub struct WriteFile {
 without Copy for WriteFile
 without Discard for WriteFile
 
-pub enum FsError {
+pub enum Error {
   missing: str
   denied: str
   failed: (str, str)
 }
 
 // What a person reads: the path, and then what went wrong.
-impl Fmt[FsError] {
-  fn fmt(value: FsError) -> str <Alloc> {
+impl Fmt[Error] {
+  fn fmt(value: Error) -> str <Alloc> {
     match value {
       .missing(path) { "{path}: no such file" }
       .denied(path) { "{path}: permission denied" }
@@ -48,36 +48,36 @@ pub enum Mode {
 }
 
 pub effect Fs {
-  pub fn open_file(path: str) -> Result[ReadFile, FsError]
-  pub fn create_file(path: str; mode: Mode = .plain) -> Result[WriteFile, FsError]
+  pub fn open_file(path: str) -> Result[ReadFile, Error]
+  pub fn create_file(path: str; mode: Mode = .plain) -> Result[WriteFile, Error]
   pub fn close_read(f: take ReadFile)
   pub fn close_write(f: take WriteFile)
-  pub fn size(f: ReadFile) -> Result[Nat, FsError]
-  pub fn read(f: ReadFile, range: Range) -> Result[List[Byte], FsError] <Alloc>
-  pub fn write(f: WriteFile, at: Nat, bytes: List[Byte]) -> Result[(), FsError]
+  pub fn size(f: ReadFile) -> Result[Nat, Error]
+  pub fn read(f: ReadFile, range: Range) -> Result[List[Byte], Error] <Alloc>
+  pub fn write(f: WriteFile, at: Nat, bytes: List[Byte]) -> Result[(), Error]
 }
 
-pub fn open[T](path: str, body: fn(ReadFile) -> Result[T, FsError]) -> Result[T, FsError] <Fs> {
+pub fn open[T](path: str, body: fn(ReadFile) -> Result[T, Error]) -> Result[T, Error] <Fs> {
   f = try open_file(path)
   result = body(f)
   close_read(take f)
   result
 }
 
-pub fn create[T](path: str, body: fn(WriteFile) -> Result[T, FsError]; mode: Mode = .plain) -> Result[T, FsError] <Fs> {
+pub fn create[T](path: str, body: fn(WriteFile) -> Result[T, Error]; mode: Mode = .plain) -> Result[T, Error] <Fs> {
   f = try create_file(path, mode: mode)
   result = body(f)
   close_write(take f)
   result
 }
 
-pub fn read_all(path: str) -> Result[List[Byte], FsError] <Fs, Alloc> {
+pub fn read_all(path: str) -> Result[List[Byte], Error] <Fs, Alloc> {
   with f = open(path)
   n = try size(f)
   read(f, 0..n)
 }
 
-pub fn write_all(path: str, bytes: List[Byte]; mode: Mode = .plain) -> Result[(), FsError] <Fs> {
+pub fn write_all(path: str, bytes: List[Byte]; mode: Mode = .plain) -> Result[(), Error] <Fs> {
   with f = create(path, mode: mode)
   write(f, 0, bytes)
 }
@@ -169,7 +169,7 @@ fn count(given: i64) -> Nat {
 // What the kernel gave, when it refused: minus its error number. A file that is
 // not there is a name or a directory of the path that does not exist, and one the
 // program may not read is a permission it lacks.
-fn failure(path: str, call: str, given: i64) -> FsError <Alloc> {
+fn failure(path: str, call: str, given: i64) -> Error <Alloc> {
   code = 0 - given
   // Windows says a file or a folder of the path is not there with 2 and 3, and
   // that the program may not use it with 5.
@@ -187,13 +187,13 @@ fn failure(path: str, call: str, given: i64) -> FsError <Alloc> {
   }
 }
 
-fn not_opened(path: str, handle: Descriptor, call: str) -> FsError <Alloc> {
+fn not_opened(path: str, handle: Descriptor, call: str) -> Error <Alloc> {
   .failed((path, "{call}: handle {handle} is not one the system opened"))
 }
 
 // The path as the kernel reads it, ended by a zero byte, when no byte of it is
 // zero.
-fn name(path: str) -> Result[List[Byte], FsError] <Alloc> {
+fn name(path: str) -> Result[List[Byte], Error] <Alloc> {
   mut made: List[Byte] = []
   loop i in 0..path.size {
     if path[i] == 0 { return .err(.failed((path, "a path holds a zero byte"))) }
@@ -224,7 +224,7 @@ fn put_point(made: mut List[Byte], point: 0..2097152) <Alloc> {
 
 // The path as Windows reads it: UTF-16, the low byte of a unit first, and ended
 // by a unit of zero, when no unit of it is zero.
-fn wide_name(path: str) -> Result[List[Byte], FsError] <Alloc> {
+fn wide_name(path: str) -> Result[List[Byte], Error] <Alloc> {
   mut made: List[Byte] = []
   mut need: 0..4 = 0
   mut point: 0..2097152 = 0
@@ -254,7 +254,7 @@ fn wide_name(path: str) -> Result[List[Byte], FsError] <Alloc> {
 }
 
 // The path as the system reads it.
-fn system_name(path: str) -> Result[List[Byte], FsError] <Alloc> {
+fn system_name(path: str) -> Result[List[Byte], Error] <Alloc> {
   if on_windows() { wide_name(path) } else { name(path) }
 }
 
@@ -270,7 +270,7 @@ fn wait_to_write(fd: Descriptor) <Tasks> {
 // exists, do not wait, and close at an exec, as Linux writes them or macOS does.
 // A task that a scheduler runs opens a file as one that does not wait, so that a
 // read that has to wait gives the task back to the scheduler.
-fn system_open_file(path: str) -> Result[ReadFile, FsError] <Alloc, Tasks> {
+fn system_open_file(path: str) -> Result[ReadFile, Error] <Alloc, Tasks> {
   where = try system_name(path)
   // Windows is given the access, read, and the disposition, an existing file.
   if on_windows() {
@@ -286,7 +286,7 @@ fn system_open_file(path: str) -> Result[ReadFile, FsError] <Alloc, Tasks> {
   .ok(ReadFile(handle: fd, opened: true, path: path))
 }
 
-fn system_create_file(path: str, mode: Mode) -> Result[WriteFile, FsError] <Alloc, Tasks> {
+fn system_create_file(path: str, mode: Mode) -> Result[WriteFile, Error] <Alloc, Tasks> {
   where = try system_name(path)
   // Windows is given the access, write, and the disposition, a new file that
   // empties one that exists, and a file there has no mode.
@@ -350,7 +350,7 @@ fn probe(fd: i64) -> i64 <Alloc> {
   __system(23, fd, nothing, 0, 0, 0, 0)
 }
 
-fn system_size(f: ReadFile) -> Result[Nat, FsError] <Alloc> {
+fn system_size(f: ReadFile) -> Result[Nat, Error] <Alloc> {
   if not f.opened { return .err(not_opened(f.path, f.handle, "size")) }
   asked = probe(f.handle)
   if asked == 0 - 21 { return .err(failure(f.path, "size", asked)) }
@@ -369,7 +369,7 @@ fn would_block() -> i64 {
   if on_macos() { 0 - 35 } else { 0 - 11 }
 }
 
-fn system_read(f: ReadFile, range: Range) -> Result[List[Byte], FsError] <Alloc, Tasks> {
+fn system_read(f: ReadFile, range: Range) -> Result[List[Byte], Error] <Alloc, Tasks> {
   if not f.opened { return .err(not_opened(f.path, f.handle, "read")) }
   mut last: Nat = range.end
   asked = probe(f.handle)
@@ -426,7 +426,7 @@ fn tail(xs: List[Byte], from: Nat) -> List[Byte] <Alloc> {
   made
 }
 
-fn system_write(f: WriteFile, at: Nat, bytes: List[Byte]) -> Result[(), FsError] <Alloc, Tasks> {
+fn system_write(f: WriteFile, at: Nat, bytes: List[Byte]) -> Result[(), Error] <Alloc, Tasks> {
   if not f.opened { return .err(not_opened(f.path, f.handle, "write")) }
   mut done: Nat = 0
   mut stream = false
@@ -465,7 +465,7 @@ fn system_write(f: WriteFile, at: Nat, bytes: List[Byte]) -> Result[(), FsError]
   .ok(())
 }
 
-// A file of `memory_fs`: the path it is found by and the bytes it holds.
+// A file of `memory`: the path it is found by and the bytes it holds.
 pub struct MemoryFile {
   pub path: str
   pub bytes: List[Byte]
@@ -525,7 +525,7 @@ fn put(old: List[Byte], at: Nat, bytes: List[Byte], total: Nat) -> List[Byte] <A
 // the files there are when the body begins, a file that is created is added, and
 // a file is found by its path. A file is open by the number of its place in the
 // list, and nothing in memory is refused or fails.
-pub fn memory_fs[T](files: take Files, body: fn() -> T <Fs>) -> T <Alloc> {
+pub fn memory[T](files: take Files, body: fn() -> T <Fs>) -> T <Alloc> {
   mut held = files
   Fs(
     open_file: fn(path) {

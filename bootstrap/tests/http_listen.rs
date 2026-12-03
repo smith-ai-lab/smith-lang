@@ -662,9 +662,8 @@ fn a_thousand_connections_open_at_once_are_each_answered() {
 /// listener, as `listen_on` of `std.net` sizes it.
 const NEVER_ACCEPTS: &str = "use std.deserialize (ReadError)
 use std.text (from_text)
-use std.instant (ms)
 use std.net (Net, listen_on, stop)
-use std.time (Time, sleep)
+use std.time (Time, ms, sleep)
 
 fn main(args: List[str]) <Net, Time, Alloc> {
   if args.size == 0 { return }

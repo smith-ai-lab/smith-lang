@@ -33,7 +33,7 @@ If the system refuses a `print` of `log_all`, the task that runs it ends there, 
 In each case the task's arena is dropped whole, the `Fs` and `net` handlers close the handles it left open, and the code it was running sees nothing and runs no further. No other task shares its memory, so none is left in a broken state.
 
 ```
-fn header(path: str) -> Result[List[Byte], FsError] <Fs, Alloc> {
+fn header(path: str) -> Result[List[Byte], Error] <Fs, Alloc> {
   with f = open(path)
   read(f, 0..64)
 }
@@ -47,8 +47,7 @@ A task that is cancelled while it waits is ended by the handlers: each handle of
 
 ```
 use std.net (Connection)
-use std.instant (ms)
-use std.time (Time, sleep)
+use std.time (Time, ms, sleep)
 
 fn relay(c: take Connection) -> Connection <Time> {
   sleep(ms(10))

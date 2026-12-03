@@ -1,10 +1,9 @@
 use std.console (Console, print)
 use std.deserialize (ReadError)
 use std.text (from_text)
-use std.instant (ms)
 use std.net (Connection, Listener, NetError, accept, close, listen, Net)
 use std.task (spawn, tasks)
-use std.time (sleep, Time)
+use std.time (Time, ms, sleep)
 
 // Says a line, which the system refuses once the reader of standard output has
 // gone, and that ends the task. It is small, so that its call is replaced.

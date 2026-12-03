@@ -307,6 +307,33 @@ impl<'a> Lowering<'a> {
                 self.set_state(out, &state, after);
                 (Ty::Nothing, Vec::new())
             }
+            Kind::WaitTime => {
+                let (_, ms) = self.expr(out, &call.args[0].value, env);
+                let wait_enum =
+                    self.typed.defs.wait.expect(
+                        "`__wait_time` runs only when a scheduler from `std.task` is in force",
+                    );
+                let tag = self.typed.defs.file.enums[wait_enum]
+                    .cases
+                    .iter()
+                    .position(|c| c.name == "time")
+                    .expect("`Wait` has a `time` case") as u64;
+                let kind = out.emit(form::Op::Constant(form::Constant::Int(tag)), vec![WORD])[0];
+                let state = self.scheduler_state(out);
+                let mut args = vec![kind, ms[0]];
+                args.extend(self.state_values(out, &state));
+                let types: Vec<form::Type> =
+                    state.iter().flat_map(|s| s.types.iter().copied()).collect();
+                let after = out.emit(
+                    form::Op::System {
+                        call: form::System::Suspend,
+                        args,
+                    },
+                    types,
+                );
+                self.set_state(out, &state, after);
+                (Ty::Nothing, Vec::new())
+            }
             Kind::Poll => {
                 let (_, frame) = self.expr(out, &call.args[0].value, env);
                 let function = self.place(Body::PollAny);

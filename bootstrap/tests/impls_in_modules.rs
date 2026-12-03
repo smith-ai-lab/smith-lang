@@ -165,7 +165,6 @@ fn main() <Console, Alloc> {
         "console",
         "deserialize",
         "dns",
-        "instant",
         "int",
         "list",
         "net",

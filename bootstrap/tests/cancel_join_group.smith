@@ -1,12 +1,11 @@
 // The chain of `cancel_join.smith`, run by the group of the program: the fourth task sleeps for ten
 // minutes, and the second, which sleeps 100 milliseconds, then runs out of memory.
 use std.console (Console, print)
-use std.instant (ms)
 use std.int (wrapping_add)
 use std.list (push)
 use std.net (Connection, close, connection, handle, Net, release)
 use std.task (Descriptor, join, outcome, spawn, Tasks, tasks)
-use std.time (sleep, Time)
+use std.time (Time, ms, sleep)
 
 fn eat() -> u64 <Alloc> {
   mut xs: List[u64] = []

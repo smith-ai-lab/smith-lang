@@ -1,8 +1,52 @@
 use std.bits (bit_and, shift_right)
-use std.instant (Duration, Instant, instant, milliseconds as span_ms)
 use std.int (clamp, wrapping_add, wrapping_mul)
 use std.list (push)
-use std.task (Tasks, wait_for_time)
+
+// A point in time and a span of time, which are two types and not two numbers.
+// Both hold milliseconds, from 0 to one below 2^62, so that a point and a span
+// added always fit a `u64`. The field of each is private: nothing outside this
+// module reads or writes a number where a time is meant.
+
+pub struct Instant {
+  ms: 0..4611686018427387904
+}
+
+pub struct Duration {
+  ms: 0..4611686018427387904
+}
+
+// The span of `n` milliseconds.
+pub fn ms(n: 0..4611686018427387904) -> Duration { Duration(ms: n) }
+
+// The span of `n` seconds.
+pub fn seconds(n: 0..4611686018427387) -> Duration { Duration(ms: n * 1000) }
+
+// The point `n` milliseconds after the start of 1970.
+pub fn instant(n: 0..4611686018427387904) -> Instant { Instant(ms: n) }
+
+// The milliseconds of a span, for what writes one down or hands one to the system.
+pub fn milliseconds(d: Duration) -> 0..4611686018427387904 { d.ms }
+
+// The milliseconds from the start of 1970 to a point, for what writes one down or
+// hands one to the system.
+pub fn since_1970(i: Instant) -> 0..4611686018427387904 { i.ms }
+
+// The point a span after a point, and none when that is past what an `Instant`
+// holds.
+pub fn after(at: Instant, span: Duration) -> Option[Instant] {
+  if at.ms + span.ms < 4611686018427387904 { .some(Instant(ms: at.ms + span.ms)) } else { .none }
+}
+
+// The span from a point to one after it, and none when the second is before the
+// first.
+pub fn between(earlier: Instant, later: Instant) -> Option[Duration] {
+  if later.ms >= earlier.ms { .some(Duration(ms: later.ms - earlier.ms)) } else { .none }
+}
+
+// The span from `now` to `deadline`, and none once the deadline has passed.
+pub fn until(deadline: Instant, now: Instant) -> Duration {
+  if deadline.ms > now.ms { Duration(ms: deadline.ms - now.ms) } else { Duration(ms: 0) }
+}
 
 pub effect Time {
   pub fn now() -> Instant
@@ -30,7 +74,7 @@ fn word(bytes: List[Byte], at: Nat) -> u64 {
   n
 }
 
-fn milliseconds(seconds: u64, nanoseconds: u64) -> u64 {
+fn clock_milliseconds(seconds: u64, nanoseconds: u64) -> u64 {
   part: u64 = nanoseconds / 1000000
   wrapping_add(wrapping_mul(seconds, 1000), part)
 }
@@ -42,19 +86,19 @@ fn system_now() -> Instant <Alloc> {
   put(mut stamp, 0)
   put(mut stamp, 0)
   _ = __system(10, 0, stamp)
-  reading: 0..4611686018427387904 = clamp(milliseconds(word(stamp, 0), word(stamp, 8)))
+  reading: 0..4611686018427387904 = clamp(clock_milliseconds(word(stamp, 0), word(stamp, 8)))
   instant(reading)
 }
 
-fn system_sleep(span: Duration) <Alloc, Tasks> {
-  ms: u64 = span_ms(span)
+fn system_sleep(span: Duration) <Alloc> {
+  span_ms: u64 = milliseconds(span)
   // A task that a scheduler runs waits for the time and lets the others run, and
   // any other call waits on the thread.
   if __scheduled() {
-    wait_for_time(span)
+    __wait_time(span_ms)
     return
   }
-  mut left = ms
+  mut left = span_ms
   loop attempt in 0..64 {
     seconds: u64 = left / 1000
     nanoseconds: u64 = (left % 1000) * 1000000
@@ -66,6 +110,6 @@ fn system_sleep(span: Duration) <Alloc, Tasks> {
     put(mut rest, 0)
     result = __system(11, wait, rest)
     if result != -4 { break }
-    left = milliseconds(word(rest, 0), word(rest, 8))
+    left = clock_milliseconds(word(rest, 0), word(rest, 8))
   }
 }

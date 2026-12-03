@@ -1,8 +1,7 @@
 use std.console (Console, print)
-use std.instant (ms)
 use std.list (push)
 use std.task (join, spawn, tasks)
-use std.time (sleep, Time)
+use std.time (Time, ms, sleep)
 
 // Asks for more memory, a list of numbers that grows without end, until the
 // system refuses, which ends the task and no more.

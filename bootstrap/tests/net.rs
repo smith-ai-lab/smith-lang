@@ -698,10 +698,9 @@ fn main() <Console, Alloc> {
 /// A handler answers `net` and `time`, and the code under it is what a
 /// program with no handler would have.
 const HANDLED: &str = "use std.console (Console, print)
-use std.instant (instant, since_1970)
 use std.list (freeze)
 use std.net (Chunk, Connection, Got, Net, NetError, close, connect, read, release, write)
-use std.time (Time, now)
+use std.time (Time, instant, now, since_1970)
 
 fn ask(question: str) -> Result[Got, NetError] <Net, Alloc> {
   with c = connect(\"example.test\", 7)

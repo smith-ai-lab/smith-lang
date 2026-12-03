@@ -148,7 +148,7 @@ fn a_case(g: &mut Gen, k: usize) -> Case {
 
 fn test_file(cases: &[Case], module: &str) -> String {
     let mut text = format!(
-        "use {module} (double)\nuse std.console (Console, input, print)\nuse std.instant (ms)\nuse std.test (Failed, expect)\nuse std.time (Time, sleep)\n\n\
+        "use {module} (double)\nuse std.console (Console, input, print)\nuse std.test (Failed, expect)\nuse std.time (Time, ms, sleep)\n\n\
          fn silent[T](body: fn() -> T <Console>) -> T {{\n  Console(\n    print: fn(text, end, to) {{ }},\n    input: fn(prompt) {{ .none }},\n    body: body,\n  )\n}}\n"
     );
     for case in cases {

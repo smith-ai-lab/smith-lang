@@ -44,7 +44,7 @@ pub const ONCE: &[Test] = &[
 fn program(functions: &str, tasks: &str) -> String {
     format!(
         "use std.console (Console, print)
-use std.instant (ms)
+use std.time (ms)
 use std.int (wrapping_add)
 use std.net (close, connection, handle, Net, release, write, Connection)
 use std.list (freeze, push)
@@ -176,8 +176,7 @@ fn a_connection_given_to_a_parent_by_join_is_closed_once_by_the_parent_and_not_b
 
 fn a_function_that_holds_a_connection_while_it_may_wait_and_does_not_carry_net_is_refused() {
     let source = "use std.net (Connection, Net, close, connection)
-use std.instant (ms)
-use std.time (Time, sleep)
+use std.time (Time, ms, sleep)
 
 fn relay(c: take Connection) -> Connection <Time> {
   sleep(ms(10))

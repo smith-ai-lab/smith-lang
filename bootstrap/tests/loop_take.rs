@@ -597,9 +597,8 @@ fn main() <Console, Alloc> {
 /// and a function holding `loop c in take cs` across a wait without `net` is
 /// refused.
 fn loop_in_take_cancel_exit_closes_remaining_handles_once_each() {
-    let missing_net = r#"use std.instant (ms)
-use std.net (Connection, connection, release)
-use std.time (Time, sleep)
+    let missing_net = r#"use std.net (Connection, connection, release)
+use std.time (Time, ms, sleep)
 
 fn wait_each(cs: take List[Connection]) <Time> {
   loop c in take cs {
@@ -639,7 +638,7 @@ fn main() <Time, Alloc> {
         };
         let source = format!(
             r#"use std.console (Console, print)
-use std.instant (ms)
+use std.time (ms)
 use std.list (push)
 use std.net (close, connection, handle, Net, release, Connection)
 use std.task (Descriptor, Tasks, spawn, test_ready, test_ready_by, test_scheduler_with_io)

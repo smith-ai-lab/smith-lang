@@ -1,5 +1,5 @@
 use std.bits (bit_and, bit_xor, shift_right)
-use std.instant (Duration, Instant, milliseconds, until)
+use std.time (Duration, Instant, milliseconds, until)
 use std.int (saturating_add, wrapping_add, wrapping_mul, wrapping_sub)
 use std.list (push)
 

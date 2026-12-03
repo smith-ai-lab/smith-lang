@@ -2,10 +2,9 @@ use std.console (Console, print)
 use std.fetch (client, get)
 use std.deserialize (ReadError)
 use std.text (from_text)
-use std.instant (ms)
 use std.net (Net)
 use std.task (join, spawn, Tasks, tasks)
-use std.time (sleep, Time)
+use std.time (Time, ms, sleep)
 
 fn address(port: 1..65536, path: str) -> str <Alloc> {
   "http://127.0.0.1:{port}{path}"

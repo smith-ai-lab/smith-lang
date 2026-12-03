@@ -35,15 +35,15 @@ fn reading() -> u64 {
 
 ## What a handler takes off a signature
 
-A function that runs under a handler does not carry the effect the handler handles. `read_all` is shown by its signature alone, and `memory_fs` handles `Fs` with an in-memory file system, so `fixture_config` does not carry `Fs`.
+A function that runs under a handler does not carry the effect the handler handles. `read_all` is shown by its signature alone, and `memory` handles `Fs` with an in-memory file system, so `fixture_config` does not carry `Fs`.
 
 ```
-fn read_all(path: str) -> Result[List[Byte], FsError] <Fs, Alloc>
+fn read_all(path: str) -> Result[List[Byte], Error] <Fs, Alloc>
 
-fn memory_fs[T](files: Files, body: fn() -> T <Fs>) -> T
+fn memory[T](files: Files, body: fn() -> T <Fs>) -> T
 
-fn fixture_config() -> Result[Config, FsError] <Alloc> {
-  with memory_fs(fixtures)
+fn fixture_config() -> Result[Config, Error] <Alloc> {
+  with memory(fixtures)
   bytes = try read_all("model.toml")
   parse_config(bytes)
 }

@@ -28,6 +28,10 @@ pub const ONCE: &[Test] = &[
         "a_point_is_compared_with_a_point_and_a_span_with_a_span_and_a_second_is_a_thousand_milliseconds",
         a_point_is_compared_with_a_point_and_a_span_with_a_span_and_a_second_is_a_thousand_milliseconds,
     ),
+    (
+        "module_qualified_time_and_fs_work_and_std_instant_is_refused",
+        module_qualified_time_and_fs_work_and_std_instant_is_refused,
+    ),
 ];
 
 fn errors(source: &str) -> Vec<Error> {
@@ -51,7 +55,7 @@ fn place(source: &str, from: &str, needle: &str) -> Pos {
 /// A program whose `main` holds `line`, with the time of the library in reach.
 fn program(line: &str) -> String {
     format!(
-        "use std.instant (after, between, ms, until)\nuse std.time (Time, now, sleep)\n\n\
+        "use std.time (Time, after, between, ms, now, sleep, until)\n\n\
          fn main() <Time, Alloc> {{\n  a = now()\n  d = ms(5)\n  {line}\n}}\n"
     )
 }
@@ -107,7 +111,7 @@ fn a_point_and_a_span_give_a_point_or_none_and_two_points_give_a_span_or_none() 
         let left = if y > x { y - x } else { 0 };
         let between = if late > early { format!(".some(ms({}))", late - early) } else { ".some(ms(0))".to_string() };
         let source = format!(
-            "use std.console (Console, print)\nuse std.instant (after, between, instant, ms, until)\n\n\
+            "use std.console (Console, print)\nuse std.time (after, between, instant, ms, until)\n\n\
              fn main() <Console, Alloc> {{\n  a = instant({early})\n  b = instant({late})\n  \
              print(\"{{between(a, b) == {between}}} {{between(b, a) == .none}} {{after(a, ms({late})) == .some(instant({sum}))}} {{until(instant({y}), instant({x})) == ms({left})}}\")\n}}\n",
             sum = early + late,
@@ -120,9 +124,42 @@ fn a_point_and_a_span_give_a_point_or_none_and_two_points_give_a_span_or_none() 
 }
 
 fn a_point_is_compared_with_a_point_and_a_span_with_a_span_and_a_second_is_a_thousand_milliseconds() {
-    let source = "use std.console (Console, print)\nuse std.instant (instant, ms, seconds)\n\n\
+    let source = "use std.console (Console, print)\nuse std.time (instant, ms, seconds)\n\n\
                   fn main() <Console, Alloc> {\n  \
                   print(\"{instant(1) < instant(2)} {instant(2) <= instant(2)} {ms(1000) == seconds(1)} {ms(999) < seconds(1)}\")\n}\n";
     let said = String::from_utf8(outcome(source).stdout).unwrap();
     assert_eq!(said, "true true true true\n");
+}
+
+fn module_qualified_time_and_fs_work_and_std_instant_is_refused() {
+    let source = r#"use std.console (Console, print)
+use std (fs, time)
+
+fn check_time(a: time.Instant, span: time.Duration) -> Nat {
+  end = match time.after(a, span) {
+    .some(p) { time.since_1970(p) }
+    .none { 0 }
+  }
+  end + time.milliseconds(time.until(time.instant(50), a))
+}
+
+fn read_missing() -> Result[List[Byte], fs.Error] <Alloc> {
+  with fs.memory([fs.MemoryFile(path: "a.txt", bytes: [65])])
+  fs.read_all("missing.txt")
+}
+
+fn main() <Console, Alloc> {
+  total = check_time(time.instant(10), time.ms(5))
+  err = match read_missing() {
+    .ok(_) { "ok" }
+    .err(e) { "{e}" }
+  }
+  print("{total} {err}")
+}
+"#;
+    let said = String::from_utf8(outcome(source).stdout).unwrap();
+    assert_eq!(said, "55 missing.txt: no such file\n");
+
+    let refused = errors("use std.instant (ms)\n\nfn main() {\n  _ = ms(1)\n}\n");
+    assert!(refused.iter().any(|e| e.message.contains("std.instant")), "{refused:?}");
 }

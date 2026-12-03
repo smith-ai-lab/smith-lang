@@ -58,11 +58,11 @@ fn test_reads_the_cases() -> Result[(), Failed] <Fs, Alloc> {
 }
 ```
 
-Nothing is put in an effect's place without being written. A test that must not touch the machine handles the effect itself, as [Handlers](handlers.md) describes for `memory_fs`, and then it does not list the effect.
+Nothing is put in an effect's place without being written. A test that must not touch the machine handles the effect itself, as [Handlers](handlers.md) describes for `memory`, and then it does not list the effect.
 
 ```
 fn test_config() -> Result[(), Failed] <Alloc> {
-  with memory_fs(fixtures)
+  with memory(fixtures)
   cfg = try load("model.toml")
   expect { cfg.layers == 12 }
 }
@@ -79,6 +79,6 @@ So the signature says which kind a test is: one that lists `Fs`, `net`, or `time
 | `smith test --name <text>` | Runs the tests whose name matches |
 | `smith test --seed <n>` | Replays a run with that seed |
 | `fn test_x() <e>` | A test with the effects `e`, which are the real ones |
-| `with memory_fs(files)` in a test | The test handles `Fs` itself, and does not list it |
+| `with memory(files)` in a test | The test handles `Fs` itself, and does not list it |
 
 Next: [A transformer](transformer.md)

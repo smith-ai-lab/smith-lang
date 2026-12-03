@@ -421,7 +421,7 @@ fn program(c: &Case) -> String {
     let ready: Vec<String> = c.ready.iter().map(u64::to_string).collect();
     format!(
         "use std.console (Console, print)
-use std.instant (ms)
+use std.time (ms)
 use std.int (wrapping_add)
 use std.net (Connection, Net, close, connection, handle, release)
 use std.list (push)
