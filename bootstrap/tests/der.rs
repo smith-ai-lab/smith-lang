@@ -166,7 +166,11 @@ fn every_way_that_der_is_not_written_right_is_an_error_in_a_value_that_is_right_
                     let kind = i % 6;
                     let n = 1 + g.below(3);
                     let mut parts: Vec<Node> = (0..n).map(|_| leaf(g)).collect();
-                    let at = g.below(parts.len());
+                    let at = if kind == 3 {
+                        parts.len() - 1
+                    } else {
+                        g.below(parts.len())
+                    };
                     if kind == 2 && i / 6 == 1 {
                         parts[at] = Node::Leaf(4, vec![9; 128 + g.below(100)]);
                     }
