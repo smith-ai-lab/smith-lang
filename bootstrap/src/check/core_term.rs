@@ -1048,26 +1048,25 @@ impl<'a> Typed<'a> {
     /// Checks every proof function of the file with the kernel, and gives the
     /// errors of those that do not prove their statement.
     pub(super) fn prove_proofs(&self) -> Vec<Error> {
-        let proofs: Vec<(usize, &Arc<Function>)> = self
+        let proofs: Vec<(usize, &Arc<Function>, bool)> = self
             .defs
             .file
             .functions
             .iter()
             .enumerate()
             .filter(|(i, f)| {
-                is_proof(f)
-                    && !of_prelude(f.pos)
-                    && !self.defs.skip_proofs(f.pos)
-                    && !self.defs.is_compound_proof_fn(*i)
+                is_proof(f) && !of_prelude(f.pos) && !self.defs.is_compound_proof_fn(*i)
             })
+            .map(|(i, f)| (i, f, self.defs.skip_proofs(f.pos)))
             .collect();
-        if proofs.is_empty() {
+        if proofs.iter().all(|(_, _, skipped)| *skipped) {
             return Vec::new();
         }
         let all = self.core_terms();
         let mut errors = Vec::new();
         let mut built: Vec<core::Proof> = Vec::new();
-        for (place, f) in proofs {
+        let mut to_check: Vec<usize> = Vec::new();
+        for (place, f, skipped) in proofs {
             let Some(statement_expr) = f.result.as_ref().and_then(|t| t.statement.as_deref())
             else {
                 continue;
@@ -1078,32 +1077,54 @@ impl<'a> Typed<'a> {
                 .iter()
                 .map(|(n, t)| Some((n.clone(), self.core_type(t)?)))
                 .collect();
-            let requires: Option<Vec<Term>> =
-                f.requires.iter().map(|r| self.core_expr(r)).collect();
-            let given: Option<Vec<(String, Term)>> = (0..f.params.len())
-                .filter_map(|k| owed_by(f, k).map(|e| (f.params[k].name.clone(), e)))
-                .map(|(n, e)| Some((n, self.core_expr(e)?)))
-                .collect();
+            let (requires, given, body) = if skipped {
+                (
+                    Some(Vec::new()),
+                    Some(Vec::new()),
+                    Some(Term {
+                        kind: Kind::Call {
+                            callee: Callee::Step(core::Step::Hole),
+                            args: Vec::new(),
+                        },
+                        ty: core::Type::Nothing,
+                        pos: f.pos,
+                    }),
+                )
+            } else {
+                (
+                    f.requires.iter().map(|r| self.core_expr(r)).collect(),
+                    (0..f.params.len())
+                        .filter_map(|k| owed_by(f, k).map(|e| (f.params[k].name.clone(), e)))
+                        .map(|(n, e)| Some((n, self.core_expr(e)?)))
+                        .collect(),
+                    self.core_proof(&f.body),
+                )
+            };
             let (Some(params), Some(requires), Some(given), Some(statement), Some(body)) = (
                 params,
                 requires,
                 given,
                 self.core_expr(statement_expr),
-                self.core_proof(&f.body),
+                body,
             ) else {
-                errors.push(Error::new(
-                    f.pos,
-                    format!(
-                        "the kernel does not read the statement or the steps of `{}`",
-                        f.name
-                    ),
-                ));
+                if !skipped {
+                    errors.push(Error::new(
+                        f.pos,
+                        format!(
+                            "the kernel does not read the statement or the steps of `{}`",
+                            f.name
+                        ),
+                    ));
+                }
                 continue;
             };
             let at = f.body.first().map_or(f.pos, |s| match s {
                 Stmt::Expr(e) => e.pos(),
                 _ => f.pos,
             });
+            if !skipped {
+                to_check.push(built.len());
+            }
             built.push(core::Proof {
                 name: f.name.clone(),
                 place,
@@ -1116,7 +1137,8 @@ impl<'a> Typed<'a> {
                 body,
             });
         }
-        for proof in &built {
+        for i in to_check {
+            let proof = &built[i];
             if let Err(message) = crate::kernel::check_proof(&all, &built, proof, STEPS) {
                 errors.push(Error::new(proof.pos, message));
             }
