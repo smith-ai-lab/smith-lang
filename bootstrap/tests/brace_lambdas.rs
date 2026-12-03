@@ -18,6 +18,14 @@ pub const ONCE: &[Test] = &[
         brace_lambdas_with_discard_mut_take_tuple_and_multiline_bodies,
     ),
     (
+        "brace_lambda_diagnostics_hide_pattern_name_and_refuse_mismatched_take",
+        brace_lambda_diagnostics_hide_pattern_name_and_refuse_mismatched_take,
+    ),
+    (
+        "lifted_lambda_with_take_parameter_owns_its_argument",
+        lifted_lambda_with_take_parameter_owns_its_argument,
+    ),
+    (
         "zero_arg_blocks_with_arrows_inside_are_not_mistaken_for_brace_lambdas",
         zero_arg_blocks_with_arrows_inside_are_not_mistaken_for_brace_lambdas,
     ),
@@ -37,60 +45,60 @@ struct Pair {
     fn_form: String,
 }
 
-/// Generates pairs of pure programs using `{ params -> body }` vs
-/// `fn(params) { body }` across single-arg, multi-arg, typed, discard,
-/// multi-line, trailing-after-parens, no-parens, and captured-variable forms.
+/// Generates a pair of pure programs exercising all six lambda shapes
+/// (single-arg, typed single-arg, multi-arg, typed multi-arg, multi-line
+/// no-parens with capture, and `_` discard) in `{ params -> body }` vs
+/// `fn(params) { body }` form.
 fn lambda_pair(g: &mut Gen) -> Pair {
-    let a = g.below(20) as i64;
-    let b = g.below(20) as i64;
-    let k = 1 + g.below(5) as i64;
+    let a = g.below(10) as i64;
+    let b = g.below(10) as i64;
+    let k = 1 + g.below(4) as i64;
 
-    let (brace_call, fn_call) = match g.below(6) {
-        0 => (
-            format!("apply({a}) {{ x -> wrapping_add(x, {k}) }}"),
-            format!("apply({a}) fn(x) {{ wrapping_add(x, {k}) }}"),
-        ),
-        1 => (
-            format!("apply({a}) {{ x: i64 -> wrapping_add(x, {k}) }}"),
-            format!("apply({a}) fn(x: i64) {{ wrapping_add(x, {k}) }}"),
-        ),
-        2 => (
-            format!("combine({a}, {b}) {{ x, y -> wrapping_add(x, y) }}"),
-            format!("combine({a}, {b}) fn(x, y) {{ wrapping_add(x, y) }}"),
-        ),
-        3 => (
-            format!("combine({a}, {b}) {{ x: i64, y: i64 -> wrapping_add(wrapping_mul(x, {k}), y) }}"),
-            format!("combine({a}, {b}) fn(x: i64, y: i64) {{ wrapping_add(wrapping_mul(x, {k}), y) }}"),
-        ),
-        4 => (
-            format!("at_five {{ v ->\n    t = wrapping_mul(v, {k})\n    wrapping_add(t, base)\n  }}"),
-            format!("at_five fn(v) {{\n    t = wrapping_mul(v, {k})\n    wrapping_add(t, base)\n  }}"),
-        ),
-        _ => (
-            format!("apply({a}) {{ _ -> {k} }}"),
-            format!("apply({a}) fn(_) {{ {k} }}"),
-        ),
-    };
+    let brace_body = format!(
+        "\
+  r1 = apply({a}) {{ x -> x + {k} }}
+  r2 = apply({a}) {{ x: 0..20 -> x + {k} }}
+  r3 = combine(r1, r2) {{ x, y -> x + y }}
+  r4 = combine({a}, {b}) {{ x: 0..30, y: 0..30 -> x * {k} + y }}
+  r5 = at_five {{ v ->
+    t = v * {k}
+    t + base
+  }}
+  r6 = apply({a}) {{ _ -> {k} }}
+  r3 + r4 + r5 + r6"
+    );
 
-    let wrap = |call: String| {
+    let fn_body = format!(
+        "\
+  r1 = apply({a}) fn(x) {{ x + {k} }}
+  r2 = apply({a}) fn(x: 0..20) {{ x + {k} }}
+  r3 = combine(r1, r2) fn(x, y) {{ x + y }}
+  r4 = combine({a}, {b}) fn(x: 0..30, y: 0..30) {{ x * {k} + y }}
+  r5 = at_five fn(v) {{
+    t = v * {k}
+    t + base
+  }}
+  r6 = apply({a}) fn(_) {{ {k} }}
+  r3 + r4 + r5 + r6"
+    );
+
+    let wrap = |body: String| {
         format!(
             "\
-use std.int (wrapping_add, wrapping_mul)
-
-fn apply(x: i64, f: fn(i64) -> i64) -> i64 {{
+fn apply(x: 0..20, f: fn(0..20) -> 0..30) -> 0..30 {{
   f(x)
 }}
 
-fn combine(a: i64, b: i64, f: fn(i64, i64) -> i64) -> i64 {{
+fn combine(a: 0..30, b: 0..30, f: fn(0..30, 0..30) -> 0..200) -> 0..200 {{
   f(a, b)
 }}
 
-fn at_five(f: fn(i64) -> i64) -> i64 {{
+fn at_five(f: fn(0..10) -> 0..100) -> 0..100 {{
   f(5)
 }}
 
-fn compute(base: i64) -> i64 {{
-  {call}
+fn compute(base: 0..10) -> 0..600 {{
+{body}
 }}
 
 fn main() {{
@@ -101,8 +109,8 @@ fn main() {{
     };
 
     Pair {
-        brace: wrap(brace_call),
-        fn_form: wrap(fn_call),
+        brace: wrap(brace_body),
+        fn_form: wrap(fn_body),
     }
 }
 
@@ -110,7 +118,7 @@ fn main() {{
 /// identical to the `fn(...) { ... }` form.
 fn every_pure_brace_lambda_compiles_to_the_same_bytes_as_fn_lambda() {
     let target = any();
-    generate::check(10, 1412, lambda_pair, |p| {
+    generate::check(1412, 10, lambda_pair, |p| {
         let brace_bytes = compile(p.brace.as_bytes(), target)
             .unwrap_or_else(|e| panic!("brace lambda failed: {e:?}\n{}", p.brace));
         let fn_bytes = compile(p.fn_form.as_bytes(), target)
@@ -183,6 +191,109 @@ fn main() <Console, Alloc> {
 }
 "#;
     assert_eq!(eval_stdout(src), "7 3 30 99\n");
+}
+
+/// Diagnostics on `_` lambda parameters never leak the synthetic `pattern@`
+/// name, and marking a lambda parameter `take` where the expected function
+/// type lends it is refused.
+fn brace_lambda_diagnostics_hide_pattern_name_and_refuse_mismatched_take() {
+    let unexpected_mut = r#"
+struct Count {
+  n: u8
+}
+
+fn read(c: Count, f: fn(Count) -> u8) -> u8 {
+  f(c)
+}
+
+fn main() {
+  c = Count(n: 1)
+  _ = read(c) { _: mut Count -> 0 }
+}
+"#;
+    let errs = check(unexpected_mut.as_bytes()).expect_err("unexpected mut on _ must fail");
+    assert!(
+        errs.iter().any(|e| e.message.contains("`_`") && e.message.contains("mut")),
+        "expected `_` mut error, got: {errs:?}"
+    );
+    assert!(
+        errs.iter().all(|e| !e.message.contains("pattern@")
+            && e.fix.as_deref().is_none_or(|f| !f.contains("pattern@"))),
+        "diagnostic leaked synthetic pattern@ name: {errs:?}"
+    );
+
+    let missing_mut = r#"
+struct Count {
+  n: u8
+}
+
+fn update(c: mut Count, f: fn(mut Count)) {
+  f(mut c)
+}
+
+fn main() {
+  mut c = Count(n: 1)
+  update(mut c) { _ -> () }
+}
+"#;
+    let errs = check(missing_mut.as_bytes()).expect_err("missing mut on _ must fail");
+    assert!(
+        errs.iter().any(|e| e.message.contains("`_`") && e.message.contains("mut")),
+        "expected `_` missing mut error, got: {errs:?}"
+    );
+    assert!(
+        errs.iter().all(|e| !e.message.contains("pattern@")
+            && e.fix.as_deref().is_none_or(|f| !f.contains("pattern@"))),
+        "diagnostic leaked synthetic pattern@ name: {errs:?}"
+    );
+
+    let mismatched_take = r#"
+struct Boxed {
+  xs: List[Byte]
+}
+
+fn borrow_box(b: Boxed, f: fn(Boxed) -> Nat) -> Nat {
+  f(b)
+}
+
+fn main() <Alloc> {
+  b = Boxed(xs: [1, 2])
+  _ = borrow_box(b) { bx: take Boxed -> bx.xs.size }
+}
+"#;
+    let errs = check(mismatched_take.as_bytes()).expect_err("mismatched take must fail");
+    assert!(
+        errs.iter().any(|e| e.message.contains("`bx`") && e.message.contains("take")),
+        "expected mismatched take error, got: {errs:?}"
+    );
+}
+
+/// A lifted lambda (bound to a name) whose parameter is marked `take` owns
+/// that parameter and can give it away to a `take` callee.
+fn lifted_lambda_with_take_parameter_owns_its_argument() {
+    let src = r#"
+use std.console (Console, print)
+
+struct Boxed {
+  xs: List[Byte]
+}
+
+fn measure_and_drop(b: take Boxed) -> Nat {
+  b.xs.size
+}
+
+fn apply(f: fn(take Boxed) -> Nat, b: take Boxed) -> Nat {
+  f(take b)
+}
+
+fn main() <Console, Alloc> {
+  consume = fn(bx: take Boxed) -> Nat { measure_and_drop(take bx) }
+  b = Boxed(xs: [1, 2, 3, 4])
+  n = apply(consume, take b)
+  print("{n}")
+}
+"#;
+    assert_eq!(eval_stdout(src), "4\n");
 }
 
 /// Zero-argument `{ ... }` lambdas continue to work unchanged, even when

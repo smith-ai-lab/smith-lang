@@ -83,11 +83,12 @@ enum Target {
 }
 
 /// How a lambda passed where a function is needed marks its parameters:
-/// whether the function changes each, whether it gives a result besides
-/// them, and how the type of each is written.
+/// whether the function changes each, whether it takes each, whether it gives
+/// a result besides them, and how the type of each is written.
 #[derive(Clone)]
 struct LambdaMarks {
     muts: Vec<bool>,
+    takes: Vec<bool>,
     own: bool,
     types: Vec<String>,
 }
@@ -110,6 +111,9 @@ fn lambda_marks(p: &Param) -> Option<LambdaMarks> {
         muts: (0..args.len())
             .map(|i| p.muts.get(i) == Some(&true))
             .collect(),
+        takes: (0..args.len())
+            .map(|i| p.takes.get(i) == Some(&true))
+            .collect(),
         own,
         types: args.iter().map(written_type).collect(),
     })
@@ -119,6 +123,7 @@ fn lambda_marks(p: &Param) -> Option<LambdaMarks> {
 fn operation_marks(f: &Function) -> LambdaMarks {
     LambdaMarks {
         muts: f.params.iter().map(|p| p.mutable).collect(),
+        takes: f.params.iter().map(|p| p.take).collect(),
         own: own_result(f).is_some(),
         types: f.params.iter().map(|p| written_type(&p.ty)).collect(),
     }
@@ -402,18 +407,30 @@ impl<'a> Checker<'a> {
             else {
                 continue;
             };
-            let LambdaMarks { muts, own, types } = marks;
+            let LambdaMarks {
+                muts,
+                takes,
+                own,
+                types,
+            } = marks;
             if l.params.len() != muts.len() {
                 continue;
             }
             for (i, ((name, pos), &needed)) in l.params.iter().zip(muts).enumerate() {
+                let shown = if name.starts_with("pattern@") {
+                    "_"
+                } else {
+                    name.as_str()
+                };
                 let marked = l.mutable.get(i) == Some(&true);
+                let marked_take = l.takes.get(i) == Some(&true);
+                let needed_take = takes.get(i) == Some(&true);
                 if marked && !needed {
                     self.errors.push(
                         Error::new(
                             *pos,
                             format!(
-                                "`{name}` is marked `mut`, where the function this lambda is passed as does not change it"
+                                "`{shown}` is marked `mut`, where the function this lambda is passed as does not change it"
                             ),
                         )
                         .with_fix("take away `mut`"),
@@ -423,10 +440,20 @@ impl<'a> Checker<'a> {
                         Error::new(
                             *pos,
                             format!(
-                                "the function this lambda is passed as changes `{name}` for its caller, so the lambda marks it `mut`"
+                                "the function this lambda is passed as changes `{shown}` for its caller, so the lambda marks it `mut`"
                             ),
                         )
-                        .with_fix(format!("write `{name}: mut {}`", types[i])),
+                        .with_fix(format!("write `{shown}: mut {}`", types[i])),
+                    );
+                } else if marked_take && !needed_take {
+                    self.errors.push(
+                        Error::new(
+                            *pos,
+                            format!(
+                                "`{shown}` is marked `take`, where the function this lambda is passed as lends it"
+                            ),
+                        )
+                        .with_fix("take away `take`"),
                     );
                 }
             }
