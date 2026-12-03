@@ -1,13 +1,13 @@
 ---
 type: specification
 title: The foreign effect
-description: Why foreign cannot be handled away, how a foreign call is kept in one place behind an effect, and how the start of an executable carries it so that print carries console alone.
+description: Why Foreign cannot be handled away, how a foreign call is kept in one place behind an effect, and how the start of an executable carries it so that print carries Console alone.
 status: planned
 ---
 
-# The foreign effect
+# The Foreign effect
 
-The compiler cannot see what foreign code does, so `foreign` cannot be handled away. A function that makes a foreign call carries `Foreign`, and so does every caller, up to `main`. A dependency cannot make one unseen.
+The compiler cannot see what foreign code does, so `Foreign` cannot be handled away. A function that makes a foreign call carries `Foreign`, and so does every caller, up to `main`. A dependency cannot make one unseen.
 
 ```
 fn write_bytes(buf: Ptr[Byte], len: usize) -> isize <Foreign> {
@@ -28,15 +28,15 @@ A foreign call is kept in one place by putting it behind an [effect](effect-decl
 A program that wraps a system library declares an effect for it and installs its handler once, near `main`.
 
 ```
-effect beep {
+effect Beep {
   fn ring() -> isize
 }
 
-fn bell[T](buf: Ptr[Byte], body: fn() -> T <beep>) -> T <Foreign> {
-  beep(ring: { write(1, buf, 1) }, body: body)
+fn bell[T](buf: Ptr[Byte], body: fn() -> T <Beep>) -> T <Foreign> {
+  Beep(ring: { write(1, buf, 1) }, body: body)
 }
 
-fn ding() -> isize <beep> { ring() }
+fn ding() -> isize <Beep> { ring() }
 
 fn rung(buf: Ptr[Byte]) -> isize <Foreign> {
   with bell(buf)
@@ -44,9 +44,9 @@ fn rung(buf: Ptr[Byte]) -> isize <Foreign> {
 }
 ```
 
-`ding` carries `beep` and not `foreign`: it runs under the handler. `bell` installs the handler and calls `write`, so it carries `Foreign`, and so does `rung`, which calls `bell`.
+`ding` carries `Beep` and not `Foreign`: it runs under the handler. `bell` installs the handler and calls `write`, so it carries `Foreign`, and so does `rung`, which calls `bell`.
 
-## How print carries console alone
+## How print carries Console alone
 
 This is how `print` carries `Console` alone. An executable starts in a short piece of the standard library that the operating system calls. It holds every effect, installs the real handlers for the effects `main` lists, and then calls `main`.
 
@@ -58,11 +58,11 @@ fn main() <Console> {
 }
 ```
 
-`main` lists `Console` and not `foreign`. The piece that calls `main` installs the real handler for `Console`, so `main` does not carry `Foreign`.
+`main` lists `Console` and not `Foreign`. The piece that calls `main` installs the real handler for `Console`, so `main` does not carry `Foreign`.
 
 ## The forms
 
-| What | Carries `foreign` |
+| What | Carries `Foreign` |
 | --- | --- |
 | A function that makes a foreign call | Yes |
 | Every caller of it, up to `main` | Yes |

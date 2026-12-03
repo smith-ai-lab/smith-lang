@@ -14,20 +14,20 @@ smith="$root/bootstrap/target/release/smith"
 
 # The program of the page's deployment, as bootstrap/tests/http_listen.rs builds it.
 mkdir "$work/project"
-sed -e 's/use std.http (get, http, listen, post, routes)/use std.http (get, http, post, routes)/' \
-    -e '/^use std.net (net)$/d' \
+sed -e 's/use std.http (Http, get, listen, post, routes)/use std.http (Http, get, post, routes)/' \
+    -e '/^use std.net (Net)$/d' \
     -e '/^use std.deserialize (ReadError)$/d' -e '/^use std.fromtext (from_text)$/d' \
     -e 's/^fn app()/pub fn main()/' \
     "$root/bootstrap/tests/http_listen.smith" | sed '/^\/\/ What `serve`/,$d' > "$work/project/main.smith"
 cat > "$work/project/project.smith" <<'SMITH'
 use main (main)
 use std.http (listen)
-use std.net (net)
+use std.net (Net)
 use std.project (Package)
 
 package = Package(name: "users")
 
-pub fn serve(; port: 1..65536 = 8080) <net, alloc, diverge> {
+pub fn serve(; port: 1..65536 = 8080) <Net, Alloc, Diverge> {
   with listen(port: port)
   main()
 }
