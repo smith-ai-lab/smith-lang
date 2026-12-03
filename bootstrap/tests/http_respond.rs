@@ -41,10 +41,10 @@ fn printed(source: &str) -> String {
 }
 
 /// Prints each response as its status, its headers, and its body.
-const SHOW: &str = "fn lines(headers: List[(HeaderName, HeaderValue)]) <Console, Alloc> {\n  loop i in 0..headers.size {\n    (name, value) = headers[i]\n    print(\"{name}: {value}\")\n  }\n}\n\nfn show(r: Response) <Console, Alloc> {\n  print(\"{status_of(r)}\")\n  match r {\n    .headers_only(h) {\n      lines(h.headers)\n      print(\"\")\n    }\n    .with_body(w) {\n      lines(w.headers)\n      print(\"content-type: {content_type(w.body)}\")\n      match utf8(freeze(content(w.body))) {\n        .ok(t) { print(t) }\n        .err(e) { print(\"not text\") }\n      }\n    }\n  }\n}\n\n";
+const SHOW: &str = "fn lines(headers: List[(HeaderName, HeaderValue)]) <Console, Alloc> {\n  loop i in 0..headers.size {\n    (name, value) = headers[i]\n    print(\"{name}: {value}\")\n  }\n}\n\nfn show(r: Response) <Console, Alloc> {\n  print(\"{status_of(r)}\")\n  match r {\n    .headers_only(h) {\n      lines(h.headers)\n      print(\"\")\n    }\n    .with_body(w) {\n      lines(w.headers)\n      print(\"content-type: {content_type(w.body)}\")\n      match from_utf8(freeze(content(w.body))) {\n        .ok(t) { print(t) }\n        .err(e) { print(\"not text\") }\n      }\n    }\n  }\n}\n\n";
 
 /// What a program that shows a response imports to do it.
-const SHOWN: &str = "use std.list (freeze)\nuse std.message (HeaderName, HeaderValue, content, content_type)\nuse std.utf8 (utf8)\n";
+const SHOWN: &str = "use std.list (freeze)\nuse std.message (HeaderName, HeaderValue, content, content_type)\nuse std.text (from_utf8)\n";
 
 const NAMES: &[&str] = &["Ana", "a\\\"b", "x y", "", "caf\u{e9}", "back\\\\slash"];
 
@@ -113,7 +113,7 @@ c: Result[User, Unauthorized] = Result.err(Unauthorized(message: \"who\"))\n  sh
 
 fn a_type_that_writes_its_own_respond_is_answered_as_it_says_and_not_as_json() {
     let source = format!(
-        "use std.console (Console, print)\nuse std.http (Respond, Response, Status, WithBody, status_of)\nuse std.list (append, freeze)\nuse std.message (HeaderName, HeaderValue, bytes, content, content_type, header_value)\nuse std.utf8 (utf8)\n\nstruct Taken {{\n  name: str\n}}\n\nimpl Status[Taken] {{\n  fn status(e: Taken) -> 100..600 {{ 409 }}\n}}\n\n\
+        "use std.console (Console, print)\nuse std.http (Respond, Response, Status, WithBody, status_of)\nuse std.list (append, freeze)\nuse std.message (HeaderName, HeaderValue, bytes, content, content_type, header_value)\nuse std.text (from_utf8)\n\nstruct Taken {{\n  name: str\n}}\n\nimpl Status[Taken] {{\n  fn status(e: Taken) -> 100..600 {{ 409 }}\n}}\n\n\
 struct Picture {{\n  name: str\n}}\n\nimpl Respond[Picture] {{\n  fn respond(value: Picture) -> Response <Alloc> {{\n    mut made: List[Byte] = []\n    append(mut made, value.name.bytes)\n    Response.with_body(WithBody(status: 200, headers: [], body: bytes(made, header_value(\"image/png\"))))\n  }}\n}}\n\n{SHOW}\
 fn send[T](x: T) -> Response <Alloc>\n  requires Respond[T]\n{{\n  Respond[T].respond(x)\n}}\n\n\
 fn main() <Console, Alloc> {{\n  show(send(Picture(name: \"cat\")))\n  \
@@ -126,7 +126,7 @@ t: Result[Picture, Taken] = Result.err(Taken(name: \"ana\"))\n  show(send(t))\n}
     );
 }
 
-const EACH: &str = "use std.console (Console, print)\nuse std.html (render, text)\nuse std.http (NotFound, Redirect, Respond, Response, Text, status_of)\nuse std.list (freeze)\nuse std.message (HeaderName, HeaderValue, content, content_type)\nuse std.utf8 (utf8)\n\nstruct User {\n  id: u64\n}\n\n";
+const EACH: &str = "use std.console (Console, print)\nuse std.html (render, text)\nuse std.http (NotFound, Redirect, Respond, Response, Text, status_of)\nuse std.list (freeze)\nuse std.message (HeaderName, HeaderValue, content, content_type)\nuse std.text (from_utf8)\n\nstruct User {\n  id: u64\n}\n\n";
 
 fn every_executable_answers_each_kind_of_value_as_the_evaluator_does() {
     let source = format!(

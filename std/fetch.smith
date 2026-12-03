@@ -3,9 +3,8 @@ use std.list (append, copy, freeze, push)
 use std.message (HeaderName, HeaderValue, Method, Payload, content, content_type, size)
 use std.net (Connection, Net, NetError, connect, read, write)
 use std.deserialize (ReadError)
-use std.fromtext (from_text)
 use std.int (narrow, saturating_add, saturating_sub)
-use std.utf8 (utf8)
+use std.text (from_text, from_utf8)
 
 // The address of a request, the most bytes of body it will read, and the headers
 // it adds to those the library writes.
@@ -102,7 +101,7 @@ struct Place {
 // The text between two places of another, or the empty text.
 fn piece(s: str, a: Nat, b: Nat) -> str {
   if a <= b and b <= s.size {
-    match utf8(s.bytes[a..b]) {
+    match from_utf8(s.bytes[a..b]) {
       .ok(t) { t }
       .err(e) { "" }
     }

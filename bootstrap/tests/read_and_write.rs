@@ -240,7 +240,7 @@ fn a_program_that_defines_the_names_of_the_library_beside_the_library_listed_as_
         let source = format!(
             "use std.console (Console, print)
 {deserialize}use std.json (from_json, to_json)
-{serialize}use std.utf8 (utf8)
+{serialize}use std.text (from_utf8)
 
 struct P {{
   x: Int

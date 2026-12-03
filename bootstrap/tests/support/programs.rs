@@ -2222,17 +2222,12 @@ pub fn shared_and_copied(g: &mut Gen) -> (String, String) {
 const STD_NAMES: &[(&str, &[&str])] = &[
     ("std.alloc", &["arena"]),
     (
-        "std.ascii",
-        &["is_digit", "is_hex_digit", "is_letter", "is_space"],
-    ),
-    (
         "std.bits",
         &[
             "Bits", "bit_and", "bit_not", "bit_or", "bit_xor", "shift_left", "shift_right",
         ],
     ),
     ("std.console", &["Console", "print"]),
-    ("std.fmt", &["binary", "hex"]),
     (
         "std.int",
         &[
@@ -2243,7 +2238,19 @@ const STD_NAMES: &[(&str, &[&str])] = &[
         ],
     ),
     ("std.list", &["copy", "freeze", "push"]),
-    ("std.utf8", &["Utf8Error", "utf8"]),
+    (
+        "std.text",
+        &[
+            "Utf8Error",
+            "binary",
+            "from_utf8",
+            "hex",
+            "is_digit",
+            "is_hex_digit",
+            "is_letter",
+            "is_space",
+        ],
+    ),
 ];
 
 /// The start and end of each identifier of Smith text that is written as

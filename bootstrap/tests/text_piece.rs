@@ -103,7 +103,7 @@ fn program(c: &Cuts, piece: &str, show: &str) -> String {
         .map(|(a, b)| format!("      cut(t, {a}, {b})\n"))
         .collect();
     format!(
-        "use std.console (Console, print)\nuse std.list (freeze)\nuse std.utf8 (utf8)\n\nfn cut(t: str, a: Nat, b: Nat) <Console, Alloc> {{\n  if a <= b and b <= t.size and {} and {} {{\n    u = {piece}\n    print(\"{{u.size}}\")\n    {show}\n  }} else {{\n    print(\"no\")\n  }}\n}}\n\nfn main() <Console, Alloc> {{\n  match utf8(freeze({})) {{\n    .ok(t) {{\n{calls}    }}\n    .err(e) {{ print(\"bad\") }}\n  }}\n}}\n",
+        "use std.console (Console, print)\nuse std.list (freeze)\nuse std.text (from_utf8)\n\nfn cut(t: str, a: Nat, b: Nat) <Console, Alloc> {{\n  if a <= b and b <= t.size and {} and {} {{\n    u = {piece}\n    print(\"{{u.size}}\")\n    {show}\n  }} else {{\n    print(\"no\")\n  }}\n}}\n\nfn main() <Console, Alloc> {{\n  match from_utf8(freeze({})) {{\n    .ok(t) {{\n{calls}    }}\n    .err(e) {{ print(\"bad\") }}\n  }}\n}}\n",
         shows("a"),
         shows("b"),
         written(&c.bytes)
@@ -197,7 +197,7 @@ fn a_piece_of_a_text_at_a_place_nothing_shows_between_characters_is_refused_nami
     let inside = (0..c.bytes.len()).find(|&at| !shown(&c.bytes, at));
     if let Some(at) = inside {
         let source = format!(
-            "use std.console (Console, print)\nuse std.list (freeze)\nuse std.utf8 (utf8)\n\nfn main() <Console, Alloc> {{\n  match utf8(freeze({})) {{\n    .ok(t) {{\n      at: Nat = {at}\n      if at <= t.size {{ print(t[..at]) }}\n    }}\n    .err(e) {{ }}\n  }}\n}}\n",
+            "use std.console (Console, print)\nuse std.list (freeze)\nuse std.text (from_utf8)\n\nfn main() <Console, Alloc> {{\n  match from_utf8(freeze({})) {{\n    .ok(t) {{\n      at: Nat = {at}\n      if at <= t.size {{ print(t[..at]) }}\n    }}\n    .err(e) {{ }}\n  }}\n}}\n",
             written(&c.bytes)
         );
         let errors = refused(&source);
@@ -231,7 +231,7 @@ fn spaced(g: &mut Gen) -> Vec<u8> {
 fn a_place_that_an_ensures_promises_and_an_invariant_keeps_cuts_a_text_there() {
     generate::check(77804, 3, spaced, |bytes| {
         let source = format!(
-            "use std.console (Console, print)\nuse std.list (freeze)\nuse std.utf8 (utf8)\n\nfn space(s: str) -> at: Nat\n  ensures at <= s.size\n  ensures boundary(s, at)\n{{\n  mut found = s.size\n  loop i in 0..s.size\n    invariant found <= s.size\n    invariant boundary(s, found)\n  {{\n    if found == s.size and s[i] == 32 {{\n      found = i\n    }}\n  }}\n  found\n}}\n\nfn main() <Console, Alloc> {{\n  match utf8(freeze({})) {{\n    .ok(t) {{\n      at = space(t)\n      print(t[..at])\n      print(t[at..])\n    }}\n    .err(e) {{ print(\"bad\") }}\n  }}\n}}\n",
+            "use std.console (Console, print)\nuse std.list (freeze)\nuse std.text (from_utf8)\n\nfn space(s: str) -> at: Nat\n  ensures at <= s.size\n  ensures boundary(s, at)\n{{\n  mut found = s.size\n  loop i in 0..s.size\n    invariant found <= s.size\n    invariant boundary(s, found)\n  {{\n    if found == s.size and s[i] == 32 {{\n      found = i\n    }}\n  }}\n  found\n}}\n\nfn main() <Console, Alloc> {{\n  match from_utf8(freeze({})) {{\n    .ok(t) {{\n      at = space(t)\n      print(t[..at])\n      print(t[at..])\n    }}\n    .err(e) {{ print(\"bad\") }}\n  }}\n}}\n",
             written(bytes)
         );
         let at = bytes.iter().position(|b| *b == b' ').unwrap_or(bytes.len());
@@ -285,7 +285,7 @@ fn cut_where(bytes: &[u8], places: &[usize], test: &str) -> String {
         })
         .collect();
     format!(
-        "use std.console (Console, print)\nuse std.list (freeze)\nuse std.utf8 (utf8)\n\nfn main() <Console, Alloc> {{\n  match utf8(freeze({})) {{\n    .ok(t) {{\n{cuts}    }}\n    .err(e) {{ print(\"bad\") }}\n  }}\n}}\n",
+        "use std.console (Console, print)\nuse std.list (freeze)\nuse std.text (from_utf8)\n\nfn main() <Console, Alloc> {{\n  match from_utf8(freeze({})) {{\n    .ok(t) {{\n{cuts}    }}\n    .err(e) {{ print(\"bad\") }}\n  }}\n}}\n",
         written(bytes)
     )
 }

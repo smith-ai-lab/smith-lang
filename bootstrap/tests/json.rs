@@ -83,7 +83,7 @@ const SHOW: &str = "fn show(r: Result[str, Clash]) <Console, Alloc> {\n  match r
 /// where it calls them.
 fn with_import(rest: String) -> String {
     let push: &[&str] = if rest.contains("push(") { &["push"] } else { &[] };
-    let utf8: &[&str] = if rest.contains("utf8(") { &["utf8"] } else { &[] };
+    let utf8: &[&str] = if rest.contains("from_utf8(") { &["from_utf8"] } else { &[] };
     let json: Vec<&str> = ["Clash", "Json", "to_json", "to_json_as"]
         .into_iter()
         .filter(|name| rest.contains(name) || SHOW.contains(name))
@@ -93,7 +93,7 @@ fn with_import(rest: String) -> String {
             ("std.console", &["Console", "print"]),
             ("std.json", &json[..]),
             ("std.list", push),
-            ("std.utf8", utf8),
+            ("std.text", utf8),
         ],
         &rest,
     );
@@ -103,7 +103,7 @@ fn with_import(rest: String) -> String {
 /// Source that turns bytes into a text, which a literal cannot do for a byte
 /// below a space other than a line break and a tab.
 const TEXT: &str = "fn s(bytes: Slice[Byte]) -> str {
-  match utf8(bytes) {
+  match from_utf8(bytes) {
     .ok(t) { t }
     .err(e) { \"\" }
   }
@@ -1061,7 +1061,7 @@ fn a_rawjson_is_written_as_the_bytes_it_holds_and_under_value_when_a_case_holds_
         "\"a\\u00e9\\/b\"",
     ];
     let mut source = String::from(
-        "use std.console (Console, print)\nuse std.json (Clash, Json, RawJson, raw_json, to_json, to_json_as)\nuse std.utf8 (utf8)\n\n\
+        "use std.console (Console, print)\nuse std.json (Clash, Json, RawJson, raw_json, to_json, to_json_as)\nuse std.text (from_utf8)\n\n\
          struct Call {\n  args: RawJson\n}\n\n\
          enum Reply {\n  result: RawJson\n  nothing\n}\n\n",
     );

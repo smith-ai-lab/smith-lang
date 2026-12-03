@@ -66,10 +66,6 @@ impl Int {
 /// The names of the standard library, by the module that exports each.
 const STD: &[(&str, &[&str])] = &[
     (
-        "std.ascii",
-        &["is_digit", "is_hex_digit", "is_letter", "is_space"],
-    ),
-    (
         "std.bits",
         &[
             "bit_and",
@@ -81,7 +77,6 @@ const STD: &[(&str, &[&str])] = &[
         ],
     ),
     ("std.console", &["Console", "print"]),
-    ("std.fmt", &["binary", "hex"]),
     (
         "std.int",
         &[
@@ -97,7 +92,19 @@ const STD: &[(&str, &[&str])] = &[
         ],
     ),
     ("std.list", &["copy", "freeze", "push"]),
-    ("std.utf8", &["Utf8Error", "utf8"]),
+    (
+        "std.text",
+        &[
+            "Utf8Error",
+            "binary",
+            "from_utf8",
+            "hex",
+            "is_digit",
+            "is_hex_digit",
+            "is_letter",
+            "is_space",
+        ],
+    ),
 ];
 
 /// The names a program of Smith writes as code, a string's braces included,

@@ -1,6 +1,6 @@
 use std.console (Console, print)
 use std.entropy (Entropy, fill)
-use std.fmt (hex)
+use std.text (hex)
 use std.list (push)
 
 fn fixed[T](body: fn() -> T <Entropy>) -> T <Alloc> {

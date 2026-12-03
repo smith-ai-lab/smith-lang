@@ -60,8 +60,8 @@ const BOTH: &str = "fn both(f: fn(str)) {\n  f(\"a\")\n  f(\"b\")\n}\n\n";
 /// assigns what it gives back, so `page` is whole after the call.
 fn a_lambda_that_appends_to_a_var_it_gives_away_is_accepted_and_the_var_is_whole_after_the_call() {
     let source = format!(
-        "use std.console (Console, print)\nuse std.text (text, append, finish)\n\n{BOTH}\
-         fn gather() -> str <Alloc> {{\n  mut page = text()\n  both() fn(part) {{ append(mut page, part) }}\n  finish(take page)\n}}\n\n\
+        "use std.console (Console, print)\nuse std.text (new, append, finish)\n\n{BOTH}\
+         fn gather() -> str <Alloc> {{\n  mut page = new()\n  both() fn(part) {{ append(mut page, part) }}\n  finish(take page)\n}}\n\n\
          fn main() <Console, Alloc> {{\n  print(gather())\n}}\n"
     );
     assert_eq!(outcome(&source).stdout, b"ab\n");
@@ -131,7 +131,7 @@ impl Lambda {
     fn statement(branch: Branch, leaves: bool) -> String {
         let mut text = match branch {
             Branch::Appends => "append(mut page, part)\n".to_string(),
-            Branch::Restarts => "append(mut page, part)\ns = finish(take page)\npage = text()\n".to_string(),
+            Branch::Restarts => "append(mut page, part)\ns = finish(take page)\npage = new()\n".to_string(),
             Branch::Spends => "append(mut page, part)\ns = finish(take page)\n".to_string(),
         };
         if leaves {
@@ -207,8 +207,8 @@ impl Lambda {
 
     fn source(&self, c: bool) -> String {
         format!(
-            "use std.console (Console, print)\nuse std.text (text, append, finish)\n\n{BOTH}\
-             fn gather(c: bool) -> str <Alloc> {{\n  mut page = text()\n  both() fn(part) {{\n{}  }}\n  finish(take page)\n}}\n\n\
+            "use std.console (Console, print)\nuse std.text (new, append, finish)\n\n{BOTH}\
+             fn gather(c: bool) -> str <Alloc> {{\n  mut page = new()\n  both() fn(part) {{\n{}  }}\n  finish(take page)\n}}\n\n\
              fn main() <Console, Alloc> {{\n  print(gather({c}))\n}}\n",
             self.body()
         )
@@ -248,10 +248,10 @@ fn a_lambda_that_gives_away_a_var_is_accepted_exactly_when_every_path_out_of_it_
 fn a_try_between_the_give_away_and_the_assignment_is_a_path_that_leaves_with_the_name_given_away() {
     let program = |lines: &str| {
         format!(
-            "use std.console (Console, print)\nuse std.text (text, append, finish)\n\n\
+            "use std.console (Console, print)\nuse std.text (new, append, finish)\n\n\
              fn both(f: fn(str) -> Result[(), str]) -> Result[(), str] {{\n  try f(\"a\")\n  f(\"b\")\n}}\n\n\
              fn ok(s: str) -> Result[(), str] {{ .ok(()) }}\n\n\
-             fn gather() -> Result[str, str] <Alloc> {{\n  mut page = text()\n  r = both() fn(part) {{\n{lines}    .ok(())\n  }}\n  try r\n  .ok(finish(take page))\n}}\n\n\
+             fn gather() -> Result[str, str] <Alloc> {{\n  mut page = new()\n  r = both() fn(part) {{\n{lines}    .ok(())\n  }}\n  try r\n  .ok(finish(take page))\n}}\n\n\
              fn main() <Console, Alloc> {{\n  r = gather()\n  print(\"x\")\n}}\n"
         )
     };
@@ -304,7 +304,7 @@ impl Puts {
                 "str",
                 "part: str",
                 "part",
-                "text()",
+                "new()",
                 "append(mut held, part)",
                 "finish(take held)",
             ),
@@ -312,7 +312,7 @@ impl Puts {
         };
         let result = if self.text { "str" } else { "List[Byte]" };
         let uses = if self.text {
-            "use std.text (text, append, finish)"
+            "use std.text (new, append, finish)"
         } else {
             "use std.list (push)"
         };
@@ -320,7 +320,7 @@ impl Puts {
         if in_place {
             // Everything written where it is asked, with no handler.
             let mut all = String::new();
-            let var = if self.text { "mut held = text()" } else { "mut held: List[Byte] = []" };
+            let var = if self.text { "mut held = new()" } else { "mut held: List[Byte] = []" };
             all += &format!("fn run() -> {result} <Alloc> {{\n  {var}\n");
             for part in &self.parts {
                 for b in part {

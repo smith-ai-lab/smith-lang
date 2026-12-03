@@ -2465,9 +2465,27 @@ impl Parser<'_> {
         };
         while matches!(self.tok(), Tok::Punct("." | "["))
             || (self.tok() == &Tok::Punct("(")
-                && matches!(expr, Expr::Call(_) | Expr::Field { .. }))
+                && (matches!(expr, Expr::Call(_) | Expr::Field { .. })
+                    || matches!(&expr, Expr::Index { of, .. } if matches!(&**of, Expr::Name { .. }))))
         {
             if self.tok() == &Tok::Punct("(") {
+                if let Expr::Index {
+                    of,
+                    index,
+                    pos: bracket,
+                } = expr
+                {
+                    let Expr::Name { name, pos: at } = *of else {
+                        unreachable!("checked")
+                    };
+                    let mut call = self.call_rest(None, name, at)?;
+                    call.type_args = match *index {
+                        Expr::Tuple { items, pos } if pos == bracket => items,
+                        one => vec![one],
+                    };
+                    expr = Expr::Call(call);
+                    continue;
+                }
                 let at = expr.pos();
                 // A field is called by its name, and a call by what it gives.
                 let (name, name_pos) = match &expr {

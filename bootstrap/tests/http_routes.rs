@@ -48,7 +48,7 @@ const PROGRAM: &str = "use std.console (Console, print)
 use std.http (Http, NotFound, Request, Response, Routing, delete, get, post, routes, status_of)
 use std.list (freeze)
 use std.message (Method, content)
-use std.utf8 (utf8)
+use std.text (from_utf8)
 
 struct User {
   id: u64
@@ -97,7 +97,7 @@ fn said(r: Response) -> str <Alloc> {
   match r {
     .headers_only(h) { \"\" }
     .with_body(w) {
-      match utf8(freeze(content(w.body))) {
+      match from_utf8(freeze(content(w.body))) {
         .ok(t) { t }
         .err(e) { \"\" }
       }

@@ -16,7 +16,7 @@ smith="$root/bootstrap/target/release/smith"
 mkdir "$work/project"
 sed -e 's/use std.http (Http, get, listen, post, routes)/use std.http (Http, get, post, routes)/' \
     -e '/^use std.net (Net)$/d' \
-    -e '/^use std.deserialize (ReadError)$/d' -e '/^use std.fromtext (from_text)$/d' \
+    -e '/^use std.deserialize (ReadError)$/d' -e '/^use std.text (from_text)$/d' \
     -e 's/^fn app()/pub fn main()/' \
     "$root/bootstrap/tests/http_listen.smith" | sed '/^\/\/ What `serve`/,$d' > "$work/project/main.smith"
 cat > "$work/project/project.smith" <<'SMITH'

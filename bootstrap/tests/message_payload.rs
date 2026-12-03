@@ -33,9 +33,9 @@ fn outcome(source: &str) -> Outcome {
 const WORDS: &[&str] = &["Ana", "a b", "x=y", "a&b", "caf\u{e9}", "100%", "~*-._", "", "+", "/?#"];
 
 /// What the program prints for a payload: its type, its length, and its bytes as text.
-const SHOW: &str = "fn show(p: Payload) <Console, Alloc> {\n  print(\"{content_type(p)}|{size(p)}\")\n  match utf8(freeze(content(p))) {\n    .ok(t) { print(t) }\n    .err(e) { print(\"not text\") }\n  }\n}\n\n";
+const SHOW: &str = "fn show(p: Payload) <Console, Alloc> {\n  print(\"{content_type(p)}|{size(p)}\")\n  match from_utf8(freeze(content(p))) {\n    .ok(t) { print(t) }\n    .err(e) { print(\"not text\") }\n  }\n}\n\n";
 
-const USES: &str = "use std.console (Console, print)\nuse std.list (freeze)\nuse std.utf8 (utf8)\n";
+const USES: &str = "use std.console (Console, print)\nuse std.list (freeze)\nuse std.text (from_utf8)\n";
 
 fn each_maker_of_a_payload_gives_its_content_type_and_the_length_of_its_bytes() {
     let words = |g: &mut Gen| (0..2).map(|_| *g.pick(WORDS)).collect::<Vec<&str>>().concat();

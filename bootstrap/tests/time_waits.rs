@@ -249,7 +249,7 @@ fn main() <Console, Alloc, Time> {{
 /// came first, once it has said that its socket is open.
 const BY: &str = "use std.console (Console, print)
 use std.deserialize (ReadError)
-use std.fromtext (from_text)
+use std.text (from_text)
 use std.net (Net, NetError, bind, handle)
 use std.instant (ms)
 use std.task (Tasks, join, spawn, tasks, wait_to_read_by)
@@ -452,7 +452,7 @@ fn under_the_scheduler_of_a_test_a_thousand_sleeps_wake_in_the_order_of_their_ti
 /// bit, and which one is ready is given by the words the program is started with.
 const HANDLES: &str = "use std.console (Console, print)
 use std.deserialize (ReadError)
-use std.fromtext (from_text)
+use std.text (from_text)
 use std.instant (ms)
 use std.task (Descriptor, Tasks, join, spawn, test_ready_by, test_scheduler_with_io)
 

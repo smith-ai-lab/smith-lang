@@ -1,7 +1,7 @@
 ---
 type: specification
 title: Text functions
-description: The functions of std.text that cut a text in two, take a prefix off it, or split it into words, which give back pieces that share its memory, and Text, a text that grows and becomes a str with nothing read again.
+description: The std.text module: building a Text, splitting and walking words, UTF-8 conversion and character encoding/decoding, number bases, ASCII predicates, and reading values from text with FromText, ReadText, and parse.
 status: built
 ---
 
@@ -9,7 +9,7 @@ status: built
 
 The `size` of a [`str`](../language/text.md) is below 2 to the 48, as that of a [`List`](list.md) is, so a `loop` over one has fewer than 2 to the 48 passes, and a sum of its bytes is below 2 to the 56.
 
-The module `std.text` holds the functions that give text back. A search or a comparison of text is a [list function](list-functions.md), since a [`str`](../language/text.md) is used as its bytes. What is here cuts a text, and gives each piece as a text.
+The module `std.text` holds the functions and types for working with text: building a `Text`, cutting a text into pieces or words, UTF-8 conversion and character encoding/decoding, formatting whole numbers in base 16 or base 2, ASCII byte predicates, and reading values from text. A search or a comparison of text is a [list function](list-functions.md), since a [`str`](../language/text.md) is used as its bytes.
 
 ```
 fn split_once(s: str, at: str) -> Option[(str, str)]
@@ -51,7 +51,7 @@ An empty `at` is at the start of every text, as it is for [`find`](list-function
 
 `next_word`, `words`, and `split_whitespace` split a text on ASCII whitespace: space (`' '`), tab (`'\t'`), line feed (`'\n'`), and carriage return (byte 13).
 
-`next_word` skips leading ASCII whitespace and gives `.some((word, rest))`, where `word` is non-empty and holds no ASCII whitespace and `rest` is the text after it, or `.none` when `s` holds no non-whitespace byte. It carries no `alloc`.
+`next_word` skips leading ASCII whitespace and gives `.some((word, rest))`, where `word` is non-empty and holds no ASCII whitespace and `rest` is the text after it, or `.none` when `s` holds no non-whitespace byte. It carries no `Alloc`.
 
 `words` gives a `Words` over `s` that implements [`Iterate`](../language/iterate.md) with elements of type `str`, so `loop w in words(s)` walks every word in order with no `Alloc`, sharing the memory of `s`.
 
@@ -88,7 +88,7 @@ struct Text {
   bytes: List[Byte]
 }
 
-fn text() -> Text
+fn new() -> Text
 fn append(t: mut Text, s: str) <Alloc>
 fn append_ascii(t: mut Text, b: 0..128) <Alloc>
 fn finish(t: take Text) -> str
@@ -96,17 +96,17 @@ fn finish(t: take Text) -> str
 
 Its field is not `pub`, so nothing is put in it but through these functions, and each keeps it valid.
 
-- `text()` is an empty `Text`, and asks for no memory.
+- `new()` is an empty `Text`, and asks for no memory.
 - `append` adds the bytes of a text at the end, with one test for room and one copy. A text is valid, and two valid texts one after the other are valid.
 - `append_ascii` adds one byte below 128. Every such byte is a whole character, so its range is all that is asked and nothing is tested when the program runs.
 - `finish` takes the `Text` and gives its bytes as a `str`, which shares their memory. Nothing is copied or checked.
 
 ```
 use std.console (Console, print)
-use std.text (append, append_ascii, finish, text)
+use std.text (append, append_ascii, finish, new)
 
 fn pair(name: str, value: str) -> str <Alloc> {
-  mut t = text()
+  mut t = new()
   append(mut t, name)
   append_ascii(mut t, '=')
   append(mut t, value)
@@ -120,13 +120,13 @@ fn main() <Console, Alloc> {
 
 This prints `depth=3`.
 
-Bytes that are not known to be valid become a text first, through [`utf8`](../language/text.md), and are then added: `append(mut t, try utf8(bytes))`. There is no function that adds bytes as they are.
+Bytes that are not known to be valid become a text first, through `from_utf8`, and are then added: `append(mut t, try from_utf8(bytes))`. There is no function that adds bytes as they are.
 
 ```
-use std.text (append_ascii, text)
+use std.text (append_ascii, new)
 
 fn wrong(b: Byte) -> Text <Alloc> {
-  mut t = text()
+  mut t = new()
   append_ascii(mut t, b)
   t
 }
@@ -136,16 +136,124 @@ fn wrong(b: Byte) -> Text <Alloc> {
 
 `std.list` has an `append` too, which joins two lists. A file that uses both writes one with its module, as [Importing a module](../language/qualified-names.md#a-name-that-two-modules-share) says.
 
+## UTF-8
+
+`from_utf8` turns a `Slice[Byte]` into a `str`, reading its bytes once and copying nothing, as [Text and bytes](../language/text.md) describes. `decode` and `encode` turn between one character's number (`u32`) and its bytes.
+
+```
+pub struct Utf8Error {
+  pub at: Nat
+}
+
+fn from_utf8(bytes: Slice[Byte]) -> Result[str, Utf8Error]
+fn decode(bytes: List[Byte], at: Nat) -> Option[(u32, Nat)]
+fn encode(code: u32) -> Option[str] <Alloc>
+```
+
+`decode` gives the number of the character that begins at `at`, and how many bytes it takes. A `str` is passed as the bytes, and so is any `List[u8]`, which need not be valid text.
+
+```
+use std.text (decode, encode)
+
+fn demo() -> (Option[(u32, Nat)], Option[(u32, Nat)], Option[str]) <Alloc> {
+  (decode("abc", 1), decode("é", 0), encode(233))
+}
+```
+
+`decode("abc", 1)` is `.some((98, 1))`, `decode("é", 0)` is `.some((233, 2))`, and `decode("a€", 1)` is `.some((8364, 3))`. `decode` gives `.none` when `at` is past the end, no valid character begins at `at`, or `at` falls inside a character.
+
+`encode` gives the text of one character, and `.none` for a number that is no character (55296 to 57343, or above 1114111). `encode(97)` is `.some("a")`, `encode(233)` is `.some("é")`, and `encode(55296)` is `.none`.
+
+## Number bases
+
+`hex` and `binary` write a whole number as the text of its digits in base 16 or base 2, with no prefix. They are ordinary functions: a string's braces hold an expression and no format code, as [Strings that hold expressions](../language/interpolation.md) says.
+
+```
+enum Letters {
+  upper
+  lower
+}
+
+fn hex(n: u64; width: Byte = 0, letters: Letters = .upper) -> str <Alloc>
+fn binary(n: u64; width: Byte = 0) -> str <Alloc>
+```
+
+```
+use std.text (binary, hex)
+
+fn demo() -> (str, str, str, str) <Alloc> {
+  (hex(255), hex(233, width: 4), hex(255, letters: .lower), binary(5, width: 8))
+}
+```
+
+`hex(255)` is `"FF"`, `hex(233, width: 4)` is `"00E9"`, `hex(255, letters: .lower)` is `"ff"`, and `binary(5, width: 8)` is `"00000101"`. `width` is the least number of digits, padded with leading zeros; `width: 0` adds none. `hex(0)` and `binary(0)` are `"0"`. A narrower whole number is passed as it is.
+
+## ASCII predicates
+
+Four functions each take one byte and say whether it is a certain kind of ASCII character. A byte of 128 or above is none of the four (`false`).
+
+```
+fn is_digit(b: Byte) -> bool
+fn is_hex_digit(b: Byte) -> bool
+fn is_letter(b: Byte) -> bool
+fn is_space(b: Byte) -> bool
+```
+
+| Function | True of |
+| --- | --- |
+| `is_digit` | `'0'` to `'9'` |
+| `is_hex_digit` | `'0'` to `'9'`, `'a'` to `'f'`, and `'A'` to `'F'` |
+| `is_letter` | `'a'` to `'z'` and `'A'` to `'Z'` |
+| `is_space` | a space, a tab, a line feed, and a carriage return |
+
+## Reading a value from a text
+
+A part of a path, a part of a query, and a blank of a prompt each arrive as one text, and are read as the type of the parameter that takes them. `FromText` is the trait of a type that has a reading from one text.
+
+```
+trait FromText[T] {
+  fn parse(text: str) -> Option[T]
+  fn expects() -> str
+}
+
+fn parse[T](s: str) -> Option[T]
+  requires FromText[T]
+
+trait ReadText[T] {
+  fn from_text(name: str, text: str) -> Result[T, ReadError]
+}
+```
+
+`FromText` is given to every whole number range (decimal digits, with a leading `-` where the range holds numbers below 0, and nothing else), `bool` (`true` or `false`), and `str` (any text as it is). Any other type may write its own `impl FromText[T]`.
+
+`parse[T](s)` calls `FromText[T].parse(s)` and gives `.some` of the value or `.none`. `from_text(name, text)` reads a value of any type that has `FromText`, or gives a [`ReadError`](deserialize.md) whose `path` is `name`, whose `line` and `column` are 0, and whose problem is `range` with what the type `expects` when the text is whole number digits that the type does not take, and `shape` with what it `expects` and `"a text"` otherwise.
+
+```
+use std.text
+
+fn id_of(part: str) -> Option[u64] {
+  text.parse[u64](part)
+}
+```
+
 ## The forms
 
 | Written | Gives |
 | --- | --- |
-| `strip_prefix(s, prefix)` | `.some` of the text after `prefix`, or `.none` when `s` does not begin with it |
-| `text()` | An empty `Text` |
+| `new()` | An empty `Text` |
 | `append(mut t, s)` | `t` with the text `s` at its end |
 | `append_ascii(mut t, b)` | `t` with the byte `b`, which is below 128, at its end |
 | `finish(take t)` | The `str` of what `t` holds, with nothing read again |
+| `strip_prefix(s, prefix)` | `.some` of the text after `prefix`, or `.none` when `s` does not begin with it |
 | `split_once(s, at)` | `.some` of the text before the first `at` and the text after it, or `.none`; an empty `at` is at the start |
 | `next_word(s)` | `.some` of the next non-empty word and the text after it, skipping leading ASCII whitespace, or `.none` |
 | `words(s)` | A `Words` over `s` implementing `Iterate` for `str`, walking each ASCII-whitespace-separated word with no `Alloc` |
 | `split_whitespace(s)` | The `List[str]` of all ASCII-whitespace-separated words of `s` in order, with `Alloc` |
+| `from_utf8(bytes)` | `.ok(text)` of the same bytes, or `.err(Utf8Error(at: ...))` |
+| `decode(bytes, at)` | `.some` of the number of the character that begins at `at` and the bytes it takes, or `.none` |
+| `encode(code)` | `.some` of the text of the character numbered `code`, with `Alloc`, or `.none` |
+| `hex(n; width, letters)` | The digits of `n` in base 16, padded with leading zeros to `width`, with `Alloc` |
+| `binary(n; width)` | The digits of `n` in base 2, padded with leading zeros to `width`, with `Alloc` |
+| `is_digit(b)`, `is_hex_digit(b)`, `is_letter(b)`, `is_space(b)` | Whether `b` is that kind of ASCII byte |
+| `parse[T](s)` | `.some` of the value of type `T` read from `s` via `FromText[T]`, or `.none` |
+| `from_text(name, s)` | `.ok` of the value read from `s`, or `.err` of a `ReadError` at `name` |

@@ -4,7 +4,7 @@ use std.instant (ms as span)
 use std.int (clamp, narrow, saturating_add, saturating_sub, wrapping_add, wrapping_mul, wrapping_sub)
 use std.list (append, copy, freeze, push)
 use std.task (Descriptor, Handle, Tasks, wait_to_read_by)
-use std.text (Text, append_ascii, finish, text)
+use std.text (Text, append_ascii, finish, new)
 
 pub struct Listener {
   handle: Descriptor
@@ -367,7 +367,7 @@ fn host_text(bytes: List[Byte]) -> str <Alloc> {
       run = 0
     }
   }
-  mut t = text()
+  mut t = new()
   mut skip: Nat = 0
   mut gap = false
   loop k in 0..groups.size {

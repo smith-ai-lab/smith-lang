@@ -2,13 +2,11 @@
 // tests of bootstrap hold it to the Rust lexer: the same tokens, each at the
 // same line and column, and the same message for each mistake.
 
-use std.ascii (is_digit, is_hex_digit, is_letter)
 use std.bits (bit_and)
 use std.console (Console, print)
-use std.fmt (hex)
 use std.int (saturating_add, saturating_mul, saturating_sub, wrapping_add, wrapping_mul)
 use std.list (freeze, index_of, push, starts_with)
-use std.utf8 (utf8)
+use std.text (from_utf8, hex, is_digit, is_hex_digit, is_letter)
 
 struct Pos {
   line: Nat
@@ -144,7 +142,7 @@ fn byte_after(src: List[Byte], i: Nat) -> Option[Byte] {
   }
 }
 
-// A byte that starts a name: std.ascii's letters are a-z and A-Z only.
+// A byte that starts a name: std.text's letters are a-z and A-Z only.
 fn is_name_start(b: Byte) -> bool { b == '_' or is_letter(b) }
 
 fn is_word_byte(b: Byte) -> bool { is_name_start(b) or is_digit(b) }
@@ -161,14 +159,14 @@ fn part(bytes: Slice[Byte], from: Nat, to: Nat) -> Slice[Byte] {
 // `src`. Bytes that are not text give no text, which the lexer never asks for,
 // as it has read the whole file as text already.
 fn text_of(src: Slice[Byte], from: Nat, to: Nat) -> str {
-  match utf8(part(src, from, to)) {
+  match from_utf8(part(src, from, to)) {
     .ok(s) { s }
     .err(e) { "" }
   }
 }
 
 fn text_from(bytes: take List[Byte]) -> str {
-  match utf8(freeze(take bytes)) {
+  match from_utf8(freeze(take bytes)) {
     .ok(s) { s }
     .err(e) { "" }
   }

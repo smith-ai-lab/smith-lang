@@ -87,7 +87,7 @@ This is refused at the lambda: "this lambda gives away `acc`, and the function i
 A lambda that gives away a `mut` and assigns it again before it ends has given nothing away. The name holds a value when the lambda returns, as it did when the lambda began, so the function may be called any number of times.
 
 ```
-use std.text (text, append, finish)
+use std.text (new, append, finish)
 
 fn both(f: fn(str)) {
   f("a")
@@ -96,11 +96,11 @@ fn both(f: fn(str)) {
 
 fn gather() -> str <Alloc> {
   mut last = ""
-  mut page = text()
+  mut page = new()
   both() fn(part) {
     append(mut page, part)
     last = finish(take page)
-    page = text()
+    page = new()
   }
   last
 }

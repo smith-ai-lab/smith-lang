@@ -181,63 +181,63 @@ fn a_mistake_in_a_library_module_given_to_lower_project_is_reported_at_its_place
         |c| {
             let pad = "\n".repeat(c.pad);
             let (short, broken, main, at) = match c.kind {
-                // Lazy item in `std.ascii`: lexical error (`$`).
+                // Lazy item in `std.text`: lexical error (`$`).
                 0 => {
-                    let orig = library_text("ascii");
+                    let orig = library_text("text");
                     let needle = "pub fn is_letter(b: Byte) -> bool {\n";
                     let idx = orig.find(needle).unwrap() + needle.len();
                     let before = format!("{}{pad}  ", &orig[..idx]);
                     let broken = format!("{before}$\n{}", &orig[idx..]);
-                    let main = "use std.ascii (is_letter)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
-                    ("ascii", broken, main, pos_after(&before))
+                    let main = "use std.text (is_letter)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
+                    ("text", broken, main, pos_after(&before))
                 }
-                // Lazy item in `std.ascii`: lexical error (`\r`).
+                // Lazy item in `std.text`: lexical error (`\r`).
                 1 => {
-                    let orig = library_text("ascii");
+                    let orig = library_text("text");
                     let needle = "pub fn is_letter(b: Byte) -> bool {\n";
                     let idx = orig.find(needle).unwrap() + needle.len();
                     let before = format!("{}{pad}  ", &orig[..idx]);
                     let broken = format!("{before}\r\n{}", &orig[idx..]);
-                    let main = "use std.ascii (is_letter)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
-                    ("ascii", broken, main, pos_after(&before))
+                    let main = "use std.text (is_letter)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
+                    ("text", broken, main, pos_after(&before))
                 }
-                // Whole-file fallback in `std.ascii`: unclosed string breaks `outline`.
+                // Whole-file fallback in `std.text`: unclosed string breaks `outline`.
                 2 => {
-                    let orig = library_text("ascii");
+                    let orig = library_text("text");
                     let needle = "pub fn is_letter(b: Byte) -> bool {\n";
                     let idx = orig.find(needle).unwrap() + needle.len();
                     let before = format!("{}{pad}  s = ", &orig[..idx]);
                     let broken = format!("{before}\"oops\n{}", &orig[idx..]);
-                    let main = "use std.ascii (is_letter)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
-                    ("ascii", broken, main, pos_after(&before))
+                    let main = "use std.text (is_letter)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
+                    ("text", broken, main, pos_after(&before))
                 }
-                // Lazy item in `std.ascii`: grammar error (`x = 1 + )`).
+                // Lazy item in `std.text`: grammar error (`x = 1 + )`).
                 3 => {
-                    let orig = library_text("ascii");
+                    let orig = library_text("text");
                     let needle = "pub fn is_letter(b: Byte) -> bool {\n";
                     let idx = orig.find(needle).unwrap() + needle.len();
                     let before = format!("{}{pad}  x = 1 + ", &orig[..idx]);
                     let broken = format!("{before})\n{}", &orig[idx..]);
-                    let main = "use std.ascii (is_letter)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
-                    ("ascii", broken, main, pos_after(&before))
+                    let main = "use std.text (is_letter)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
+                    ("text", broken, main, pos_after(&before))
                 }
-                // Whole-file fallback in `std.ascii`: top-level `x = 1 +` breaks `outline`.
+                // Whole-file fallback in `std.text`: top-level `x = 1 +` breaks `outline`.
                 4 => {
-                    let orig = library_text("ascii");
+                    let orig = library_text("text");
                     let before = format!("{orig}{pad}x = 1 +");
                     let at = pos_after(&before);
-                    let main = "use std.ascii (is_letter)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
-                    ("ascii", before, main, at)
+                    let main = "use std.text (is_letter)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
+                    ("text", before, main, at)
                 }
-                // Lazy item in `std.ascii`: checker error (unknown function).
+                // Lazy item in `std.text`: checker error (unknown function).
                 5 => {
-                    let orig = library_text("ascii");
+                    let orig = library_text("text");
                     let needle = "pub fn is_letter(b: Byte) -> bool {\n";
                     let idx = orig.find(needle).unwrap() + needle.len();
                     let before = format!("{}{pad}  ", &orig[..idx]);
                     let broken = format!("{before}nonesuch(b)\n  {}", &orig[idx..]);
-                    let main = "use std.ascii (is_letter)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
-                    ("ascii", broken, main, pos_after(&before))
+                    let main = "use std.text (is_letter)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  print(\"{is_letter('a')}\")\n}\n";
+                    ("text", broken, main, pos_after(&before))
                 }
                 // Wrapper item in `std.int` read by `read_divided`: lexical error (`$`).
                 6 => {

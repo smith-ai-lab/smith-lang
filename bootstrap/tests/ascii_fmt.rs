@@ -1,4 +1,4 @@
-//! `std.ascii` and `std.fmt`, which are Smith source in `std/`. Each expectation
+//! ASCII predicates and number formatting in `std.text`, which are Smith source in `std/`. Each expectation
 //! is written here from what the pages say or what Rust's formatting gives, so
 //! it shares nothing with the library.
 
@@ -47,7 +47,7 @@ fn kinds(b: u8) -> [bool; 4] {
 }
 
 fn the_four_kinds_of_ascii_are_what_a_table_of_every_byte_says() {
-    let source = "use std.ascii (is_digit, is_hex_digit, is_letter, is_space)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  loop i in 0..256 {\n    b: Byte = i\n    print(\"{is_digit(b)} {is_hex_digit(b)} {is_letter(b)} {is_space(b)}\")\n  }\n}\n";
+    let source = "use std.text (is_digit, is_hex_digit, is_letter, is_space)\nuse std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  loop i in 0..256 {\n    b: Byte = i\n    print(\"{is_digit(b)} {is_hex_digit(b)} {is_letter(b)} {is_space(b)}\")\n  }\n}\n";
     let lines = (0..=255u8)
         .map(|b| kinds(b).map(|k| k.to_string()).join(" "))
         .collect();
@@ -75,7 +75,7 @@ fn call(g: &mut Gen) -> Call {
 
 fn hex_and_binary_give_what_rust_formats_padded_and_never_cut() {
     generate::check(311, 20, |g| (0..12).map(|_| call(g)).collect::<Vec<_>>(), |calls| {
-        let mut source = String::from("use std.console (Console, print)\nuse std.fmt (binary, hex)\n\nfn main() <Console, Alloc> {\n");
+        let mut source = String::from("use std.console (Console, print)\nuse std.text (binary, hex)\n\nfn main() <Console, Alloc> {\n");
         let mut lines = Vec::new();
         for Call { n, width, upper } in calls {
             let w = *width as usize;
@@ -91,7 +91,7 @@ fn hex_and_binary_give_what_rust_formats_padded_and_never_cut() {
 }
 
 fn the_examples_of_the_pages_on_ascii_and_fmt_hold() {
-    let source = "use std.ascii (is_digit)\nuse std.console (Console, print)\nuse std.fmt (binary, hex)\nuse std.int (saturating_add)\n\nfn digits(s: str) -> Nat {\n  mut n: Nat = 0\n  loop i in 0..s.size {\n    if is_digit(s[i]) { n = saturating_add(n, 1) }\n  }\n  n\n}\n\nfn byte(b: Byte) -> str <Alloc> { hex(b, width: 2) }\n\nfn main() <Console, Alloc> {\n  print(\"{digits(\"a1b22\")}\")\n  print(\"U+{hex(233, width: 4)}\")\n  print(byte(10))\n  print(hex(255))\n  print(hex(255, letters: .lower))\n  print(hex(255, width: 1))\n  print(hex(0))\n  print(hex(0, width: 4))\n  print(binary(5))\n  print(binary(5, width: 8))\n  print(binary(5, width: 2))\n  print(binary(0))\n  print(hex(18446744073709551615, width: 20))\n  print(binary(18446744073709551615))\n}\n";
+    let source = "use std.text (binary, hex, is_digit)\nuse std.console (Console, print)\n\nuse std.int (saturating_add)\n\nfn digits(s: str) -> Nat {\n  mut n: Nat = 0\n  loop i in 0..s.size {\n    if is_digit(s[i]) { n = saturating_add(n, 1) }\n  }\n  n\n}\n\nfn byte(b: Byte) -> str <Alloc> { hex(b, width: 2) }\n\nfn main() <Console, Alloc> {\n  print(\"{digits(\"a1b22\")}\")\n  print(\"U+{hex(233, width: 4)}\")\n  print(byte(10))\n  print(hex(255))\n  print(hex(255, letters: .lower))\n  print(hex(255, width: 1))\n  print(hex(0))\n  print(hex(0, width: 4))\n  print(binary(5))\n  print(binary(5, width: 8))\n  print(binary(5, width: 2))\n  print(binary(0))\n  print(hex(18446744073709551615, width: 20))\n  print(binary(18446744073709551615))\n}\n";
     let lines = [
         "3",
         "U+00E9",

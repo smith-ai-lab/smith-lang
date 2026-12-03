@@ -113,7 +113,7 @@ fn main() <Console, Alloc> {\n  print(told(a.go))\n  print(told(b.go))\n}\n";
 /// A function of a module of the standard library that is read when it is
 /// reached.
 fn a_function_of_the_standard_library_is_given_its_name_by_function() {
-    let source = "use std.console (Console, print)\nuse std.ascii (is_digit)\n\n\
+    let source = "use std.console (Console, print)\nuse std.text (is_digit)\n\n\
 fn told[F: Function](f: F) -> str <Alloc> {\n  Function.name(f)\n}\n\n\
 fn main() <Console, Alloc> {\n  print(told(is_digit))\n}\n";
     assert_eq!(said(source, &[]), "is_digit\n");

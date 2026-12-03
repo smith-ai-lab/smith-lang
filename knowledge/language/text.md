@@ -1,13 +1,13 @@
 ---
 type: specification
 title: Text and bytes
-description: A str as bytes known to be valid UTF-8, which are used as bytes with no call, made from bytes through utf8, and cut into pieces that share its memory where both ends are known to fall between characters.
+description: A str as bytes known to be valid UTF-8, which are used as bytes with no call, made from bytes through from_utf8, and cut into pieces that share its memory where both ends are known to fall between characters.
 status: partial
 built:
   - "`s.size` and `s[i]` of a `str`, with `arith` proving the index as it does for a `List`"
   - "`loop b in s` over a `str`, which gives each of its bytes, once each, in order"
   - "a `str` passed where a `List[u8]` is a parameter's type, with no call and no copy, and where a generic function lends a `List[T]`, which makes `T` a `u8`, and is refused with one error when `T` is already another type"
-  - "`utf8`, which takes a `Slice[u8]` or a text, copies nothing, and gives `.ok` of the text of the same bytes, or `.err` with the place where the first character that is not valid begins, the slice still the caller's; `Utf8Error` holds `at` as a `Nat`; a `List` is frozen first, as `utf8(freeze(take out))`"
+  - "`from_utf8`, which takes a `Slice[u8]`, copies nothing, and gives `.ok` of the text of the same bytes, or `.err` with the place where the first character that is not valid begins, the slice still the caller's; `Utf8Error` holds `at` as a `Nat`; a `List` is frozen first, as `from_utf8(freeze(take out))`"
   - "`s.bytes` of a `str`, its `Slice[u8]`, with no call and no copy, read only like any slice"
   - "building a `str` by hand is refused"
   - "`s[a..b]`, `s[..k]`, and `s[k..]` of a `str`, a `str` that shares the memory of `s` and has the instructions of `s.bytes[a..b]`, which compiles when `arith` proves `a <= b`, `b <= s.size`, `boundary(s, a)`, and `boundary(s, b)`, and is refused naming the fact it cannot prove"
@@ -38,19 +38,19 @@ fn count_spaces(s: str) -> Nat {
 }
 ```
 
-Bytes become text through `utf8`, which reads them once. It gives the text, which is the same bytes and no copy of them, or the place of the first byte that is not valid. It takes a `Slice`, so the bytes are the caller's still when they are not valid, and bytes a program built in a `List` are frozen first, as `utf8(freeze(take out))`.
+Bytes become text through `from_utf8`, which reads them once. It gives the text, which is the same bytes and no copy of them, or the place of the first byte that is not valid. It takes a `Slice`, so the bytes are the caller's still when they are not valid, and bytes a program built in a `List` are frozen first, as `from_utf8(freeze(take out))`.
 
 ```
 pub struct Utf8Error {
   pub at: Nat
 }
 
-fn utf8(bytes: Slice[Byte]) -> Result[str, Utf8Error]
+fn from_utf8(bytes: Slice[Byte]) -> Result[str, Utf8Error]
 ```
 
-The bytes of a text are its `bytes` field, a `Slice[u8]` that is read like any slice and cannot be assigned to. So a piece of a text is made a text again by `utf8(s.bytes[a..b])`, which copies nothing. The size of `s.bytes` is the size of `s` to `arith`, so a fact about one proves an index or a piece of the other, also through a name given `s.bytes`.
+The bytes of a text are its `bytes` field, a `Slice[u8]` that is read like any slice and cannot be assigned to. So a piece of a text is made a text again by `from_utf8(s.bytes[a..b])`, which copies nothing. The size of `s.bytes` is the size of `s` to `arith`, so a fact about one proves an index or a piece of the other, also through a name given `s.bytes`.
 
-`utf8` of the bytes of `"hi"` is `.ok("hi")`. `utf8` of bytes whose first is 255, which no UTF-8 text holds, is `.err(Utf8Error(at: 0))`.
+`from_utf8` of the bytes of `"hi"` is `.ok("hi")`. `from_utf8` of bytes whose first is 255, which no UTF-8 text holds, is `.err(Utf8Error(at: 0))`.
 
 ## A piece of a text
 
@@ -82,7 +82,7 @@ fn word(s: str, from: Nat, to: Nat) -> str
 
 A piece whose end is not known to fall between characters is refused with the error of an index, which names the fact: "cannot prove that `boundary(s, i)`, which a piece of `s` needs", with the fix "check that the byte is ASCII, or take the position from a function that promises a boundary".
 
-- Nothing else makes a `str` from bytes that are not known to be valid, and no bytes are replaced to make them valid. So `utf8` is the only way in for such bytes, and a list with an invalid byte gives the `.err` above, never a text with the byte changed. A text built from texts is made with [`Text`](../library/text.md#building-a-text), which takes only what is valid and so checks nothing again.
+- Nothing else makes a `str` from bytes that are not known to be valid, and no bytes are replaced to make them valid. So `from_utf8` is the only way in for such bytes, and a list with an invalid byte gives the `.err` above, never a text with the byte changed. A text built from texts is made with [`Text`](../library/text.md#building-a-text), which takes only what is valid and so checks nothing again.
 - A range of a text's bytes, as bytes, is taken from its bytes and not from the text.
 - Text is not counted or indexed in characters. A character may be several bytes, so `"é".size` is 2, and a program that needs the characters reads the bytes.
 
@@ -93,10 +93,10 @@ A piece whose end is not known to fall between characters is refused with the er
 | `s.size` | How many bytes `s` has |
 | `s[i]` | The byte at `i` |
 | `s.bytes` | The `Slice[u8]` of the bytes of `s` |
-| `utf8(bytes)` | `.ok(text)` of the same bytes, or `.err` with the place of the first byte that is not valid |
+| `from_utf8(bytes)` | `.ok(text)` of the same bytes, or `.err` with the place of the first byte that is not valid |
 | `s[a..b]` | The bytes from `a` up to `b` as a `str`, sharing the memory of `s`, where both ends are known to fall between characters |
 | `boundary(s, i)` | That the place `i` falls between two characters of `s`, a fact that is proven and never computed |
 
-The functions that cut a text and read a character are in [Text functions](../library/text.md) and [UTF-8](../library/utf8.md).
+The functions that cut a text, convert UTF-8, and read a character are in [Text functions](../library/text.md).
 
 Next: [Ownership](ownership.md)

@@ -47,10 +47,10 @@ fn program(depth: usize) -> String {
 use std.deserialize (ReadError)
 use std.json (Json, from_json_as, to_json_as)
 use std.list (freeze)
-use std.utf8 (utf8)
+use std.text (from_utf8)
 
 fn s(bytes: take List[Byte]) -> str {{
-  match utf8(freeze(take bytes)) {{
+  match from_utf8(freeze(take bytes)) {{
     .ok(t) {{ t }}
     .err(e) {{ \"\" }}
   }}

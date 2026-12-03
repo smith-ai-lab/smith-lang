@@ -1,7 +1,7 @@
 use std.bits (bit_and, bit_or, shift_right)
 use std.int (wrapping_shift_left)
 use std.list (push)
-use std.text (Text, append, append_ascii, finish, text)
+use std.text (Text, append, append_ascii, finish, new)
 
 fn character(v: Byte, url: bool) -> 0..128
   requires v < 64
@@ -26,7 +26,7 @@ fn put(t: mut Text, v: Byte, url: bool) <Alloc>
 }
 
 fn spell(bytes: Slice[Byte], url: bool) -> str <Alloc> {
-  mut built = text()
+  mut built = new()
   mut state: Byte = 0
   mut rest: Byte = 0
   loop b in bytes {

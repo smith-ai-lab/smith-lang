@@ -83,7 +83,7 @@ const KNOWN: &[(&str, &str)] = &[
     ("std.serialize", "Serialize"),
     ("std.serialize", "Writer"),
     ("std.serialize", "write"),
-    ("std.utf8", "utf8"),
+    ("std.text", "from_utf8"),
 ];
 
 /// The program of `rest`, opened with the `use` lines it needs: `imports`,
@@ -155,7 +155,7 @@ pub fn log() -> String {
         if function == "raw" {
             // The log is of a format that is not the one that `of` names, so
             // the bytes are a text.
-            return "match utf8(bytes) {\n      .ok(t) { w = Log(lines: \"{w.lines}text {t}\\n\") }\n      .err(e) { }\n    }".to_string();
+            return "match from_utf8(bytes) {\n      .ok(t) { w = Log(lines: \"{w.lines}text {t}\\n\") }\n      .err(e) { }\n    }".to_string();
         }
         let args: String = names.iter().map(|n| format!(" {{{n}}}")).collect();
         format!("w = Log(lines: \"{{w.lines}}{function}{args}\\n\")")

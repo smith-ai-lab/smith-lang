@@ -2,7 +2,7 @@ use std.describe (Describer)
 use std.int (saturating_add)
 use std.json (Json, Unknown, json_string, written_member)
 use std.list (push)
-use std.text (Text, append, finish, text)
+use std.text (Text, append, finish, new)
 
 // The schema of a type, written as it is told what the type is made of.
 //
@@ -54,7 +54,7 @@ pub struct JsonSchema {
 // `from_json_as` reads with the settings, which is told what a type is made
 // of by `Describe[T].describe` and gives the schema with `schema_text`.
 pub fn json_schema(json: Json; unknown: Unknown = .ignore) -> JsonSchema {
-  JsonSchema(settings: json, unknown: unknown, buffer: text(), scope: .alts, count: 0, tail: "", required: "", case: "", merge: false, about: "", saved: [], top: 0)
+  JsonSchema(settings: json, unknown: unknown, buffer: new(), scope: .alts, count: 0, tail: "", required: "", case: "", merge: false, about: "", saved: [], top: 0)
 }
 
 pub fn schema_text(to: take JsonSchema) -> str {

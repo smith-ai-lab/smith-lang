@@ -1080,7 +1080,7 @@ struct Defs<'a> {
     /// that module.
     describe: Option<usize>,
     describer: Option<usize>,
-    /// The standard library's `FromText`, which `std.fromtext` defines, by its
+    /// The standard library's `FromText`, which `std.text` defines, by its
     /// place in the file's traits, when the program has that module.
     from_text: Option<usize>,
     /// The standard library's `FromRequest`, which `std.http` defines, by its
@@ -1287,12 +1287,17 @@ impl<'a> Defs<'a> {
         pos: Pos,
         name: &'n str,
     ) -> impl Iterator<Item = (usize, usize)> + 'n {
+        let qualified = self.resolution.qualified(name);
+        let key = qualified.map_or(name, |(_, member)| member);
         self.trait_fns
-            .get(name)
+            .get(key)
             .into_iter()
             .flatten()
             .copied()
-            .filter(move |&(k, _)| trait_fn_visible(self.file, &self.resolution, pos, name, k))
+            .filter(move |&(k, _)| match qualified {
+                Some((home, _)) => module_of(self.file.traits[k].pos) == home,
+                None => trait_fn_visible(self.file, &self.resolution, pos, name, k),
+            })
     }
 
     /// The single function of a trait that the module that wrote `name` at
@@ -3264,7 +3269,7 @@ fn check_file(
         reader: library_item(&file, &items, "std.deserialize", Kind::Trait, "Reader"),
         describe: library_item(&file, &items, "std.describe", Kind::Trait, "Describe"),
         describer: library_item(&file, &items, "std.describe", Kind::Trait, "Describer"),
-        from_text: library_item(&file, &items, "std.fromtext", Kind::Trait, "FromText"),
+        from_text: library_item(&file, &items, "std.text", Kind::Trait, "FromText"),
         from_request: library_item(&file, &items, "std.http", Kind::Trait, "FromRequest"),
         random: library_item(&file, &items, "std.random", Kind::Trait, "Random"),
         key: library_item(&file, &items, "std.random", Kind::Struct, "Key"),
@@ -3744,12 +3749,17 @@ impl<'a> Names<'a> {
         pos: Pos,
         name: &'n str,
     ) -> impl Iterator<Item = (usize, usize)> + 'n {
+        let qualified = resolution.qualified(name);
+        let key = qualified.map_or(name, |(_, member)| member);
         self.trait_fns
-            .get(name)
+            .get(key)
             .into_iter()
             .flatten()
             .copied()
-            .filter(move |&(k, _)| trait_fn_visible(file, resolution, pos, name, k))
+            .filter(move |&(k, _)| match qualified {
+                Some((home, _)) => module_of(file.traits[k].pos) == home,
+                None => trait_fn_visible(file, resolution, pos, name, k),
+            })
     }
 
     /// The names of the items of the file, with no mistake reported.
@@ -5542,9 +5552,7 @@ impl<'l, 'a> Resolver<'l, 'a> {
     /// module only wraps.
     fn fixed(&self, slot: usize, name: &str) -> bool {
         let module = &self.read[slot];
-        module.name.starts_with("std.")
-            && ((module.file.traits.iter()).any(|t| t.functions.iter().any(|f| f.name == name))
-                || module.held.contains(name))
+        module.name.starts_with("std.") && module.held.contains(name)
     }
 
     /// Whether a name of a module is a function of one of its traits.
@@ -5588,6 +5596,7 @@ fn is_wrapper(f: &Arc<Function>) -> bool {
     let wraps = |c: &Call| {
         c.qualifier.is_none()
             && c.callee.starts_with("__")
+            && c.callee != "__utf8"
             && c.args.len() == f.params.len()
             && c.args.iter().zip(&f.params).all(|(a, p)| {
                 a.name.is_none()
@@ -7524,7 +7533,14 @@ impl<'a> Typed<'a> {
         }
         let run = |f: usize| {
             let sig = &defs.signatures[f];
-            let args = solve(&sig.params, sig.by_position(), sig.scope.names.len());
+            let mut args = solve(&sig.params, sig.by_position(), sig.scope.names.len());
+            if let Some(written) = self.type_args.get(&addr(call)) {
+                for (t, w) in args.iter_mut().zip(written) {
+                    if *t == Ty::Unknown {
+                        *t = w.subst(env);
+                    }
+                }
+            }
             let args = defaulted(args, sig.param_defaults.clone());
             // What only a requirement names is what its implementation says.
             let args = if sig.scope.requires.is_empty() {
@@ -7608,7 +7624,7 @@ impl<'a> Typed<'a> {
                 if is_freeze(defs, call) {
                     return Callee::Freeze;
                 }
-                if is_utf8(defs, call) {
+                if is_utf8(call) {
                     return Callee::Utf8;
                 }
                 if lists_and_text::is_boundary(defs, call) {

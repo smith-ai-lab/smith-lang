@@ -3,8 +3,7 @@ use std.deserialize (Deserialize, Problem, ReadError, Reader, fail, read)
 use std.int (saturating_add, saturating_sub, wrapping_add, wrapping_mul, wrapping_shift_left, wrapping_sub)
 use std.list (freeze, push)
 use std.serialize (Serialize, Writer, write)
-use std.text (Text, append, append_ascii, finish, text)
-use std.utf8 (utf8)
+use std.text (Text, append, append_ascii, finish, from_utf8, new)
 
 pub enum Cases {
   key
@@ -72,7 +71,7 @@ fn run(to: mut Out, s: str, from: Nat, end: Nat) <Alloc> {
   if from == 0 and end == s.size {
     put_text(mut to, s)
   } else if from < end and end <= s.size {
-    match utf8(s.bytes[from..end]) {
+    match from_utf8(s.bytes[from..end]) {
       .ok(t) { put_text(mut to, t) }
       .err(e) { }
     }
@@ -200,7 +199,7 @@ fn close(to: mut Out, b: 0..128) <Alloc> {
 // The bytes as the bytes of a text: each byte that does not begin a character
 // of UTF-8 is U+FFFD.
 fn text_of(bytes: Slice[Byte]) -> str <Alloc> {
-  mut acc = text()
+  mut acc = new()
   mut i: Nat = 0
   loop k in 0..bytes.size {
     if i >= bytes.size { break }
@@ -213,7 +212,7 @@ fn text_of(bytes: Slice[Byte]) -> str <Alloc> {
       end = saturating_add(i, n)
       mut whole = false
       if n > 0 and i <= end and end <= bytes.size {
-        match utf8(bytes[i..end]) {
+        match from_utf8(bytes[i..end]) {
           .ok(t) {
             append(mut acc, t)
             whole = true
@@ -305,7 +304,7 @@ impl Writer[Out] {
   fn raw(w: mut Out, of: str, bytes: Slice[Byte]) <Alloc> {
     start(mut w)
     if of == "json" {
-      match utf8(bytes) {
+      match from_utf8(bytes) {
         .ok(t) { put_text(mut w, t) }
         .err(e) { }
       }
@@ -384,7 +383,7 @@ fn same_bytes(bytes: List[Byte], t: str) -> bool {
 
 // The name of a field as `Out` writes it.
 fn written_name(name: str, camel: bool) -> str <Alloc> {
-  mut w = Out(settings: Json(cases: .key, names: .camel), bytes: text(), depth: 0, comma: false, tagged: false, opens: [], top: 0)
+  mut w = Out(settings: Json(cases: .key, names: .camel), bytes: new(), depth: 0, comma: false, tagged: false, opens: [], top: 0)
   if camel {
     camel_case(mut w, name)
   } else {
@@ -462,7 +461,7 @@ fn clash_in[T: Serialize](value: T, json: Json) -> Option[Clash] <Alloc> {
 }
 
 fn render[T: Serialize](value: T, json: Json) -> str <Alloc> {
-  mut w = Out(settings: json, bytes: text(), depth: 0, comma: false, tagged: false, opens: [], top: 0)
+  mut w = Out(settings: json, bytes: new(), depth: 0, comma: false, tagged: false, opens: [], top: 0)
   write(value, mut w)
   finish(take w.bytes)
 }
@@ -480,7 +479,7 @@ pub fn to_json[T: Serialize](value: T) -> str <Alloc> {
 
 // A text as a string of JSON, between its quotes.
 pub fn json_string(s: str) -> str <Alloc> {
-  mut w = Out(settings: Json(cases: .key, names: .written), bytes: text(), depth: 0, comma: false, tagged: false, opens: [], top: 0)
+  mut w = Out(settings: Json(cases: .key, names: .written), bytes: new(), depth: 0, comma: false, tagged: false, opens: [], top: 0)
   quote(mut w, s)
   finish(take w.bytes)
 }
@@ -959,12 +958,12 @@ fn text_at(b: Slice[Byte], q: Quoted, at: Nat) -> str <Alloc> {
   lo = saturating_add(at, 1)
   hi = saturating_sub(q.end, 1)
   if not q.escaped and lo <= hi and hi <= b.size {
-    match utf8(b[lo..hi]) {
+    match from_utf8(b[lo..hi]) {
       .ok(t) { return t }
       .err(e) { return "" }
     }
   }
-  match utf8(freeze(unescape(b, at, q.end))) {
+  match from_utf8(freeze(unescape(b, at, q.end))) {
     .ok(t) { t }
     .err(e) { "" }
   }
@@ -1020,7 +1019,7 @@ fn field_name(b: Slice[Byte], q: Quoted, at: Nat) -> str <Alloc> {
       push(mut acc, c)
     }
   }
-  match utf8(freeze(take acc)) {
+  match from_utf8(freeze(take acc)) {
     .ok(t) { t }
     .err(e) { "" }
   }
@@ -1072,7 +1071,7 @@ fn render_path(b: Slice[Byte], w: Walk) -> str <Alloc> {
   if w.top != 0 and w.top <= w.frames.size and not w.inside {
     put_member(b, mut acc, frame_at(w.frames, w.top).kind, w.key, w.index)
   }
-  match utf8(freeze(take acc)) {
+  match from_utf8(freeze(take acc)) {
     .ok(text) { text }
     .err(e) { "" }
   }
@@ -2049,7 +2048,7 @@ fn whole_value(bytes: Slice[Byte]) -> Result[str, Bad] <Alloc> {
       if z < bytes.size {
         Result.err(malformed(z))
       } else if a <= e and e <= bytes.size {
-        match utf8(bytes[a..e]) {
+        match from_utf8(bytes[a..e]) {
           .ok(t) { Result.ok(t) }
           .err(u) { Result.err(malformed(a)) }
         }

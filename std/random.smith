@@ -3,7 +3,7 @@ use std.entropy (Entropy, fill)
 use std.float (cos, ln, sqrt)
 use std.int (wrapping_add, wrapping_shift_left, wrapping_sub)
 use std.list (freeze, push)
-use std.utf8 (utf8)
+use std.text (from_utf8)
 
 pub struct Key {
   a: u64
@@ -276,7 +276,7 @@ impl Random[str] {
         next = later
       }
     }
-    match utf8(freeze(take bytes)) {
+    match from_utf8(freeze(take bytes)) {
       .ok(text) { text }
       .err(problem) { "" }
     }

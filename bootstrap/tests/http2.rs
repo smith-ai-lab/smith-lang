@@ -1052,8 +1052,8 @@ fn the_short_code_of_rfc_7541_appendix_b_is_read_and_written_for_every_byte() {
     let unreachable: Vec<u8> = (0..=255u8).filter(|b| !seen.contains(b)).collect();
     // Only the bytes that no text of UTF-8 holds are not in the text.
     assert_eq!(unreachable, vec![0xc0, 0xc1, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff]);
-    let mut source = HEADERS.replace("use std.list (freeze, push)\n", "use std.list (freeze, push)\nuse std.utf8 (utf8)\n");
-    source += "fn empty() -> List[Byte] { [] }\n\nfn text(b: take List[Byte]) -> str {\n  match utf8(freeze(take b)) {\n    .ok(t) { t }\n    .err(e) { \"\" }\n  }\n}\n\nfn dump(w: List[Byte]) <Console, Alloc> {\n  loop b in w { print(\"{b}\") }\n  print(\"end\")\n}\n\n";
+    let mut source = HEADERS.replace("use std.list (freeze, push)\n", "use std.list (freeze, push)\nuse std.text (from_utf8)\n");
+    source += "fn empty() -> List[Byte] { [] }\n\nfn text(b: take List[Byte]) -> str {\n  match from_utf8(freeze(take b)) {\n    .ok(t) { t }\n    .err(e) { \"\" }\n  }\n}\n\nfn dump(w: List[Byte]) <Console, Alloc> {\n  loop b in w { print(\"{b}\") }\n  print(\"end\")\n}\n\n";
     source += &format!("fn value() -> str <Alloc> {{ text({}) }}\n\n", list(&text));
     source += "fn main() <Console, Alloc> {\n  mut e = encoder()\n  mut w = empty()\n  encode(mut e, mut w, [(\"x\", value())])\n  dump(w)\n";
     let block = [vec![0x00], string(b"x", false), string(&text, true)].concat();

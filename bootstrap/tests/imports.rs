@@ -253,7 +253,7 @@ fn supplied() -> Vec<(&'static str, Vec<String>)> {
     vec![
         ("console", words(&["Console", "input", "print"])),
         ("list", words(&["push"])),
-        ("utf8", words(&["utf8", "Utf8Error"])),
+        ("text", words(&["from_utf8", "Utf8Error"])),
         ("int", int),
         (
             "bits",
@@ -756,9 +756,9 @@ fn the_names_a_module_does_not_export_are_its_own_and_clash_with_nothing() {
 
 /// The example of the issue: `is_digit`, written in Smith, called from a program.
 fn a_function_of_a_module_written_in_smith_is_called_from_a_program() {
-    let ascii = "pub fn is_digit(b: Byte) -> bool { b >= '0' and b <= '9' }\n";
-    let source = numbers::with_header("use std.ascii (is_digit)\n\nfn main() <Console, Alloc> {\n  print(\"{is_digit('7')} {is_digit('x')}\")\n}\n".to_string());
-    assert_eq!(printed(&built_with(&source, &[("ascii", ascii)])), b"true false\n");
+    let module = "pub fn is_digit(b: Byte) -> bool { b >= '0' and b <= '9' }\n";
+    let source = "use std.console (Console, print)\nuse std.gen (is_digit)\n\nfn main() <Console, Alloc> {\n  print(\"{is_digit('7')} {is_digit('x')}\")\n}\n";
+    assert_eq!(printed(&built_with(source, &[("gen", module)])), b"true false\n");
 }
 
 /// A name of a module that is not `pub` cannot be listed, and its name is not
@@ -829,13 +829,16 @@ fn an_error_in_a_function_a_program_reaches_is_at_its_place_in_the_module() {
 /// A call of a function of a module is a compare or two in the scalar form,
 /// as the same function written in the program's file is.
 fn a_function_of_a_module_is_inlined_and_folded_as_one_of_the_file_is() {
-    let ascii = "pub fn is_digit(b: Byte) -> bool { b >= '0' and b <= '9' }\n";
+    let module = "pub fn is_digit(b: Byte) -> bool { b >= '0' and b <= '9' }\n";
     let main = "fn main() <Console, Alloc> {\n  print(\"{is_digit('7')} {is_digit('x')}\")\n}\n";
     let imported = built_with(
-        &numbers::with_header(format!("use std.ascii (is_digit)\n\n{main}")),
-        &[("ascii", ascii)],
+        &format!("use std.console (Console, print)\nuse std.gen (is_digit)\n\n{main}"),
+        &[("gen", module)],
     );
-    let own = built_with(&numbers::with_header(format!("{}\n{main}", ascii.replace("pub ", ""))), &[]);
+    let own = built_with(
+        &format!("use std.console (Console, print)\n\n{}\n{main}", module.replace("pub ", "")),
+        &[],
+    );
     let build = |p: &smith::scalar::Program| {
         smith::scalar::remove(smith::scalar::common(smith::scalar::fold(smith::scalar::inline(p.clone()))))
     };

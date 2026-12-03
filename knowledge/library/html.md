@@ -93,7 +93,7 @@ The value is escaped, as every text is. The name cannot be escaped, since a name
 A link is made in one of two ways, and `Link` has no other, as its field is private.
 
 - **`link`**, from a link written out. It is checked where the program is built, and a text that is no link is refused where the call is written, with the text and what is wrong in the message.
-- **`check_link`**, from a text known when the program runs, as one the user typed or a store gave. It gives a `Result` whose error is a `LinkError`: `not_plain` or `scheme`, each holding the text, with a [`Fmt`](fmt.md) that writes the text and what is wrong.
+- **`check_link`**, from a text known when the program runs, as one the user typed or a store gave. It gives a `Result` whose error is a `LinkError`: `not_plain` or `scheme`, each holding the text, with a [`Fmt`](../language/interpolation.md) that writes the text and what is wrong.
 
 ```
 use std.html (Html, a, check_link, link, p, render, text)
@@ -222,7 +222,7 @@ So a page is whole or is not made: no call inside `render` leaves it half writte
 
 An `Html` is given to whatever wants a page. A route of an [HTTP server](http.md#what-a-function-gives) that gives one answers with it as a page.
 
-An `Html` has [`Fmt`](fmt.md), which writes the page as its text. So a program prints a page, writes it to a file, or compares it in a test, as it does any value that has `Fmt`.
+An `Html` has [`Fmt`](../language/interpolation.md), which writes the page as its text. So a program prints a page, writes it to a file, or compares it in a test, as it does any value that has `Fmt`.
 
 ```
 use std.console (Console, print)

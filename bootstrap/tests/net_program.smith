@@ -1,9 +1,9 @@
 use std.console (Console, print)
 use std.deserialize (ReadError)
-use std.fromtext (from_text)
+use std.text (from_text, from_utf8)
 use std.list (append, freeze, push)
 use std.net (Address, Connection, NetError, accept, bind, close, connect, listen, Net, read, receive, write)
-use std.utf8 (utf8)
+
 
 fn name(e: NetError) -> str {
   match e {
@@ -27,7 +27,7 @@ fn said(e: NetError) -> str {
 }
 
 fn text(bytes: take List[Byte]) -> str {
-  match utf8(freeze(take bytes)) {
+  match from_utf8(freeze(take bytes)) {
     .ok(s) { s }
     .err(e) { "not text" }
   }
