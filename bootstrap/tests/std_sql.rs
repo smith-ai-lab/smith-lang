@@ -30,6 +30,14 @@ pub const ONCE: &[Test] = &[
         "property_where_matches_smith_filter_and_never_interpolates_params",
         property_where_matches_smith_filter_and_never_interpolates_params,
     ),
+    (
+        "trait_impl_lowering_and_first_class_function_value_refusal",
+        trait_impl_lowering_and_first_class_function_value_refusal,
+    ),
+    (
+        "null_comparisons_utf8_quoting_dml_rendering_and_edge_cases",
+        null_comparisons_utf8_quoting_dml_rendering_and_edge_cases,
+    ),
 ];
 
 fn run_eval(source: &str) -> String {
@@ -710,4 +718,325 @@ fn main() <Console, Alloc> {{
             }
         },
     );
+}
+
+fn trait_impl_lowering_and_first_class_function_value_refusal() {
+    // 1. Valid `sql.where`, `sql.order_by`, `sql.fragment`, and named-arg `sql.sql_text` inside a trait `impl`
+    let impl_ok = r#"
+use std.console (Console, print)
+use std.sql
+
+struct User {
+  id: Int
+  name: str
+  age: Int
+}
+
+trait UserRepo[T] {
+  fn adults(repo: T, min_age: Int) -> sql.Query[User] <Alloc>
+  fn frag(repo: T, min_age: Int) -> sql.Fragment <Alloc>
+}
+
+struct Repo {
+  users: sql.Table[User]
+}
+
+impl UserRepo[Repo] {
+  fn adults(repo: Repo, min_age: Int) -> sql.Query[User] <Alloc> {
+    sql.from(repo.users)
+      |> sql.where { u -> u.age >= min_age }
+      |> sql.order_by(.asc) { u -> u.name }
+  }
+
+  fn frag(repo: Repo, min_age: Int) -> sql.Fragment <Alloc> {
+    base = sql.fragment("SELECT * FROM users WHERE age >= ") |> sql.param(min_age)
+    sql.sql_text(text: " AND 1 = 1", f: base)
+  }
+}
+
+fn main() <Console, Alloc> {
+  users: sql.Table[User] = sql.table("users")
+  repo = Repo(users: users)
+
+  rf = sql.render_fragment_postgres(UserRepo.frag(repo, 21))
+  print("frag:{rf.params.size}:{rf.sql}")
+
+  sql.memory {
+    _ = sql.insert(users, User(id: 1, name: "Zoe", age: 30))
+    _ = sql.insert(users, User(id: 2, name: "Ada", age: 18))
+    _ = sql.insert(users, User(id: 3, name: "Cal", age: 25))
+    match sql.all(UserRepo.adults(repo, 21)) {
+      .ok(rows) {
+        print("count:{rows.size}")
+        loop i in 0..rows.size {
+          print("row:{rows[i].name}")
+        }
+      }
+      .err(e) { print("err:{e}") }
+    }
+  }
+}
+"#;
+    let out = run_eval(impl_ok);
+    assert_eq!(
+        out,
+        "frag:1:SELECT * FROM users WHERE age >= $1 AND 1 = 1\ncount:2\nrow:Cal\nrow:Zoe\n"
+    );
+
+    // 2. Dynamic `sql.fragment(raw)` inside a trait `impl` is refused at compile time
+    let impl_bad_frag = r#"
+use std.sql
+
+trait Bad[T] {
+  fn make(x: T, raw: str) -> sql.Fragment <Alloc>
+}
+
+struct S {
+  n: Int
+}
+
+impl Bad[S] {
+  fn make(x: S, raw: str) -> sql.Fragment <Alloc> {
+    sql.fragment(raw)
+  }
+}
+
+fn main() <Alloc> {
+  _ = Bad.make(S(n: 1), "SELECT 1")
+}
+"#;
+    check_refused(impl_bad_frag, &["fragment", "literal"]);
+
+    // 3. Named-arg dynamic `sql.sql_text(text: ..., f: ...)` is refused at compile time
+    let named_bad_text = r#"
+use std.sql
+
+fn bad(name: str) -> sql.Fragment <Alloc> {
+  base = sql.fragment("SELECT * FROM users")
+  sql.sql_text(text: " WHERE name = '{name}'", f: base)
+}
+
+fn main() <Alloc> {
+  _ = bad("alice")
+}
+"#;
+    check_refused(named_bad_text, &["sql_text", "literal"]);
+
+    // 4. First-class function value bypasses are refused at compile time
+    let first_class_fragment = r#"
+use std.sql
+
+fn apply(f: fn(str) -> sql.Fragment <Alloc>, s: str) -> sql.Fragment <Alloc> {
+  f(s)
+}
+
+fn main() <Alloc> {
+  _ = apply(sql.fragment, "SELECT 1")
+}
+"#;
+    check_refused(first_class_fragment, &["fragment", "compile time"]);
+
+    let first_class_sql_text = r#"
+use std.sql
+
+fn apply(f: fn(sql.Fragment, str) -> sql.Fragment <Alloc>, base: sql.Fragment, s: str) -> sql.Fragment <Alloc> {
+  f(base, s)
+}
+
+fn main() <Alloc> {
+  _ = apply(sql.sql_text, sql.fragment("SELECT 1"), " WHERE 1=1")
+}
+"#;
+    check_refused(first_class_sql_text, &["sql_text", "compile time"]);
+
+    let first_class_where = r#"
+use std.sql
+
+struct User {
+  age: Int
+}
+
+fn main() <Alloc> {
+  f = sql.where
+  _ = f
+}
+"#;
+    check_refused(first_class_where, &["where", "compile time"]);
+
+    let first_class_order_by = r#"
+use std.sql
+
+struct User {
+  age: Int
+}
+
+fn main() <Alloc> {
+  f = sql.order_by
+  _ = f
+}
+"#;
+    check_refused(first_class_order_by, &["order_by", "compile time"]);
+}
+
+fn null_comparisons_utf8_quoting_dml_rendering_and_edge_cases() {
+    let source = r#"
+use std.console (Console, print)
+use std.sql
+
+struct Note {
+  id: Int
+  label: str
+  bio: Option[str]
+}
+
+fn main() <Console, Alloc> {
+  notes: sql.Table[Note] = sql.table("notes")
+  quoted_tbl: sql.Table[Note] = sql.table("tâble\"name")
+  missing_bio: Option[str] = .none
+
+  // 1. Right-hand, left-hand, and Option(.none) parameter NULL comparisons
+  q_is_null = sql.from(notes) |> sql.where { n -> n.bio == .none }
+  q_not_null = sql.from(notes) |> sql.where { n -> n.bio != .none }
+  q_left_null = sql.from(notes) |> sql.where { n -> missing_bio == n.bio }
+  q_left_not_null = sql.from(notes) |> sql.where { n -> missing_bio != n.bio }
+  q_param_null = sql.from(notes) |> sql.where { n -> n.bio == missing_bio }
+
+  print("rnull:{sql.render_query_sqlite(q_is_null).sql}")
+  print("rnnull:{sql.render_query_sqlite(q_not_null).sql}")
+  print("lnull:{sql.render_query_postgres(q_left_null).sql}")
+  print("lnnull:{sql.render_query_postgres(q_left_not_null).sql}")
+  rp_null = sql.render_query_postgres(q_param_null)
+  print("pnull:{rp_null.params.size}:{rp_null.sql}")
+
+  // 2. Non-ASCII UTF-8 string literal + identifier + `"` escaping
+  q_utf8 = sql.from(quoted_tbl) |> sql.where { n -> n.label == "café" }
+  print("utf8_s:{sql.render_query_sqlite(q_utf8).sql}")
+  print("utf8_p:{sql.render_query_postgres(q_utf8).sql}")
+
+  // 3. INSERT and DELETE rendering for SQLite and PostgreSQL
+  ins_stmt = sql.Statement.insert(sql.InsertPlan(
+    table: "tâble\"name",
+    row: sql.encode_row(Note(id: 1, label: "café", bio: .none)),
+  ))
+  ins_s = sql.render_sqlite(ins_stmt)
+  ins_p = sql.render_postgres(ins_stmt)
+  print("ins_s:{ins_s.params.size}:{ins_s.sql}")
+  print("ins_p:{ins_p.params.size}:{ins_p.sql}")
+
+  q_del = sql.from(notes) |> sql.where { n -> n.bio == missing_bio }
+  del_stmt = sql.Statement.delete(sql.DeletePlan(
+    table: "notes",
+    filters: q_del.filters,
+  ))
+  del_s = sql.render_sqlite(del_stmt)
+  del_p = sql.render_postgres(del_stmt)
+  print("del_s:{del_s.params.size}:{del_s.sql}")
+  print("del_p:{del_p.params.size}:{del_p.sql}")
+
+  // 4. Runtime checks in sql.memory: NULL matching, one() errors, limit(0), tx_id mismatch
+  sql.memory {
+    // one() on 0 rows -> not_found
+    match sql.from(notes) |> sql.one() {
+      .err(.not_found(_)) { print("one0:not_found") }
+      _ { print("one0:unexpected") }
+    }
+
+    _ = sql.insert(notes, Note(id: 1, label: "café", bio: .none))
+    _ = sql.insert(notes, Note(id: 2, label: "tea", bio: .some("green")))
+
+    // one() on >1 rows -> multiple_rows
+    match sql.from(notes) |> sql.one() {
+      .err(.multiple_rows(_)) { print("one2:multiple_rows") }
+      _ { print("one2:unexpected") }
+    }
+
+    // NULL param query matches in memory
+    match sql.all(q_param_null) {
+      .ok(rows) {
+        if rows.size > 0 {
+          print("null_mem:{rows.size}:{rows[0].id}")
+        }
+      }
+      .err(e) { print("null_mem_err:{e}") }
+    }
+
+    // limit(0) returns 0 rows
+    match sql.from(notes) |> sql.limit(0) |> sql.all() {
+      .ok(rows) { print("lim0:{rows.size}") }
+      .err(e) { print("lim0_err:{e}") }
+    }
+
+    // Forged tx_id is rejected and does NOT pop active transaction snapshot
+    match sql.begin() {
+      .ok(real_tx) {
+        _ = sql.insert(notes, Note(id: 3, label: "temp", bio: .none))
+        forged = sql.make_tx(999)
+        match sql.commit(take forged) {
+          .err(.transaction(_)) { print("forged:rejected") }
+          _ { print("forged:unexpected") }
+        }
+        // Active transaction is still intact and rolls back id=3
+        _ = sql.rollback(take real_tx)
+      }
+      .err(e) { print("begin_err:{e}") }
+    }
+    match sql.from(notes) |> sql.all() {
+      .ok(rows) { print("after_rb:{rows.size}") }
+      .err(e) { print("after_rb_err:{e}") }
+    }
+  }
+}
+"#;
+    let out = run_eval(source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines[0],
+        "rnull:SELECT * FROM \"notes\" WHERE \"bio\" IS NULL"
+    );
+    assert_eq!(
+        lines[1],
+        "rnnull:SELECT * FROM \"notes\" WHERE \"bio\" IS NOT NULL"
+    );
+    assert_eq!(
+        lines[2],
+        "lnull:SELECT * FROM \"notes\" WHERE \"bio\" IS NULL"
+    );
+    assert_eq!(
+        lines[3],
+        "lnnull:SELECT * FROM \"notes\" WHERE \"bio\" IS NOT NULL"
+    );
+    assert_eq!(
+        lines[4],
+        "pnull:0:SELECT * FROM \"notes\" WHERE \"bio\" IS NULL"
+    );
+    assert_eq!(
+        lines[5],
+        "utf8_s:SELECT * FROM \"tâble\"\"name\" WHERE \"label\" = 'café'"
+    );
+    assert_eq!(
+        lines[6],
+        "utf8_p:SELECT * FROM \"tâble\"\"name\" WHERE \"label\" = 'café'"
+    );
+    assert_eq!(
+        lines[7],
+        "ins_s:3:INSERT INTO \"tâble\"\"name\" (\"id\", \"label\", \"bio\") VALUES (?, ?, ?)"
+    );
+    assert_eq!(
+        lines[8],
+        "ins_p:3:INSERT INTO \"tâble\"\"name\" (\"id\", \"label\", \"bio\") VALUES ($1, $2, $3)"
+    );
+    assert_eq!(
+        lines[9],
+        "del_s:0:DELETE FROM \"notes\" WHERE \"bio\" IS NULL"
+    );
+    assert_eq!(
+        lines[10],
+        "del_p:0:DELETE FROM \"notes\" WHERE \"bio\" IS NULL"
+    );
+    assert_eq!(lines[11], "one0:not_found");
+    assert_eq!(lines[12], "one2:multiple_rows");
+    assert_eq!(lines[13], "null_mem:1:1");
+    assert_eq!(lines[14], "lim0:0");
+    assert_eq!(lines[15], "forged:rejected");
+    assert_eq!(lines[16], "after_rb:2");
 }
