@@ -2,8 +2,10 @@
 //! checks, and changing any single step in a proof causes the kernel to refuse
 //! it.
 
+use std::collections::BTreeMap;
+
 use smith::arith_proofs;
-use smith::kernel::arith::{self, End, Formula, Refutation, Step};
+use smith::kernel::arith::{self, End, Formula, Lin, Refutation, Step};
 
 use crate::Test;
 use crate::arith::{Condition, condition, linear};
@@ -22,6 +24,10 @@ pub const ONCE: &[Test] = &[
     (
         "every_proof_arith_gives_on_the_lexer_is_checked_and_rejects_any_changed_step",
         every_proof_arith_gives_on_the_lexer_is_checked_and_rejects_any_changed_step,
+    ),
+    (
+        "the_kernel_refuses_fresh_variable_id_overflow_in_define_and_split",
+        the_kernel_refuses_fresh_variable_id_overflow_in_define_and_split,
     ),
 ];
 
@@ -340,4 +346,95 @@ fn every_proof_arith_gives_on_the_lexer_is_checked_and_rejects_any_changed_step(
     for (facts, goal, proof) in &proofs {
         check_and_tamper(facts, goal, proof);
     }
+}
+
+/// Regression tests for `usize::MAX` variable ID overflow in `Step::Define`
+/// and `End::Split`, ensuring `next_fresh` never wraps around to `0` and
+/// allows redefining an existing variable.
+fn the_kernel_refuses_fresh_variable_id_overflow_in_define_and_split() {
+    // Satisfiable fact: v0 - 1 >= 0 (i.e. v0 >= 1), goal: false (`Or([])`).
+    let v0_ge_1 = Formula::Ge(Lin {
+        terms: BTreeMap::from([(0, 1)]),
+        constant: -1,
+    });
+    let zero = Lin::default();
+    let false_goal = Formula::Or(Vec::new());
+
+    // 1. Direct Define wraparound PoC: Define(usize::MAX, 0) then Define(0, 0)
+    //    then Combine(v0 - 1 >= 0, -v0 >= 0) => -1 >= 0.
+    let define_poc = Refutation {
+        steps: vec![
+            Step::Define {
+                var: usize::MAX,
+                expr: zero.clone(),
+            },
+            Step::Define {
+                var: 0,
+                expr: zero.clone(),
+            },
+            Step::Combine {
+                a: 0,
+                wa: 1,
+                b: 4,
+                wb: 1,
+            },
+        ],
+        end: End::False(5),
+    };
+    assert!(
+        arith::check(std::slice::from_ref(&v0_ge_1), &false_goal, &define_poc).is_err(),
+        "kernel must refuse Define(usize::MAX) wraparound forgery"
+    );
+
+    // 2. End::Split mentioning usize::MAX followed by Step::Define (both before
+    //    and after `next_fresh` is initialized).
+    let split_max_lin = Lin {
+        terms: BTreeMap::from([(usize::MAX, 1)]),
+        constant: 0,
+    };
+    let branch_redefine = Box::new(Refutation {
+        steps: vec![
+            Step::Define {
+                var: 0,
+                expr: zero.clone(),
+            },
+            Step::Combine {
+                a: 0,
+                wa: 1,
+                b: 3,
+                wb: 1,
+            },
+        ],
+        end: End::False(4),
+    });
+    let split_uninit_poc = Refutation {
+        steps: Vec::new(),
+        end: End::Split {
+            lin: split_max_lin.clone(),
+            pos: branch_redefine.clone(),
+            neg: branch_redefine.clone(),
+        },
+    };
+    assert!(
+        arith::check(
+            std::slice::from_ref(&v0_ge_1),
+            &false_goal,
+            &split_uninit_poc
+        )
+        .is_err(),
+        "kernel must refuse Split(usize::MAX) followed by Define when next_fresh is uninitialized"
+    );
+
+    let split_init_poc = Refutation {
+        steps: vec![Step::Define { var: 1, expr: zero }],
+        end: End::Split {
+            lin: split_max_lin,
+            pos: branch_redefine.clone(),
+            neg: branch_redefine,
+        },
+    };
+    assert!(
+        arith::check(std::slice::from_ref(&v0_ge_1), &false_goal, &split_init_poc).is_err(),
+        "kernel must refuse Split(usize::MAX) when next_fresh is already initialized"
+    );
 }
