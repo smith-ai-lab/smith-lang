@@ -1,7 +1,8 @@
 use std.bits (bit_and, bit_or, shift_left, shift_right)
 use std.int (narrow)
-use std.list (append, copy, push)
+use std.list (append, copy, freeze, push)
 use std.task (Descriptor, Handle, Tasks)
+use std.text (from_utf8)
 
 // A file open to read, which `open_file` gives, and one open to write, which
 // `create_file` gives. Each is its own type, so `write` of a file opened to read,
@@ -75,6 +76,14 @@ pub fn read_all(path: str) -> Result[List[Byte], Error] <Fs, Alloc> {
   with f = open(path)
   n = try size(f)
   read(f, 0..n)
+}
+
+pub fn read_text(path: str) -> Result[str, Error] <Fs, Alloc> {
+  bytes = try read_all(path)
+  match from_utf8(freeze(take bytes)) {
+    .ok(text) { .ok(text) }
+    .err(e) { .err(.failed((path, "invalid UTF-8 at byte {e.at}"))) }
+  }
 }
 
 pub fn write_all(path: str, bytes: List[Byte]; mode: Mode = .plain) -> Result[(), Error] <Fs> {

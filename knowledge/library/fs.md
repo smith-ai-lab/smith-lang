@@ -13,6 +13,7 @@ built:
   - "on macOS, on x86-64 and arm64, the system answers with the wrappers of `libSystem` of the same names, `openat`, `pread`, `pwrite`, `lseek`, `fchmod`, `read`, `write`, and `close`, with the flags and the error numbers of that kernel, and on Windows, on x86-64 and arm64, with `CreateFileW`, which the path is given to in UTF-16, the functions `ReadFile` and `WriteFile` of `KERNEL32.dll`, which a place is given to by an `OVERLAPPED`, `GetFileSizeEx`, and `CloseHandle`, with each refusal read as the same `missing`, `denied`, or `failed` as on Linux; a program that does not carry `Fs` imports none of them, and a file written as `mode: .executable` is one that macOS runs, and one that Windows runs by its name, which has no mode"
   - "a `ReadFile` or a `WriteFile` that a task holds, directly, in a struct, a list, or a lambda that never ran, is closed by the `close_read` or `close_write` of the handler in force, once, when the task is cancelled or fails, as a handle of `Net` is"
   - "`Error` has a `Fmt` that writes the message of [Errors of the library](errors.md), so a `main` that returns a `Result` of it and uses `try` writes `photo.jpg: no such file` to standard error and ends with status 1 on each target `fs` is built for"
+  - "`read_text(path)`, which reads every byte of the file with `read_all` and validates it as UTF-8 with `from_utf8`, returning `.ok(text)` or `.err(.failed((path, \"invalid UTF-8 at byte ...\")))` when the bytes are not valid UTF-8"
   - "not built: WebAssembly, where a program that carries `Fs` is refused naming the target, and the wait of a task for a file that has no places on Windows"
 ---
 
@@ -34,9 +35,10 @@ fn copy(from: str, to: str) -> Result[(), Error] <Fs, Alloc> {
 | Function | Does |
 | --- | --- |
 | `read_all(path)` | Gives every byte of the file |
+| `read_text(path)` | Gives the file's contents as a UTF-8 `str`, or `.err(.failed((path, "invalid UTF-8 at byte ...")))` when its bytes are not valid UTF-8 |
 | `write_all(path, bytes, mode: .plain)` | Makes the file, or replaces it, with these bytes. `mode: .executable` makes it one the system will run |
 
-Both are written in Smith with the operations below, and a program that needs less than a whole file uses those. `open` is written for [`with`](../language/with.md): it lends the file to the rest of the block and closes it afterwards, on every path. `create` is written the same way for a file that is made.
+These are written in Smith with the operations below, and a program that needs less than a whole file uses those. `open` is written for [`with`](../language/with.md): it lends the file to the rest of the block and closes it afterwards, on every path. `create` is written the same way for a file that is made.
 
 ```
 use std.fs (Fs, open, read, size, Error)
