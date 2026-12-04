@@ -39,8 +39,12 @@ pub const ONCE: &[Test] = &[
         diverge_or_io_alongside_alloc_never_evaluates_at_compile_time,
     ),
     (
-        "step_budget_exceeded_falls_back_cleanly_with_alloc_and_refuses_without",
-        step_budget_exceeded_falls_back_cleanly_with_alloc_and_refuses_without,
+        "step_budget_exceeded_refuses_pure_caller_and_runs_when_alloc_declared",
+        step_budget_exceeded_refuses_pure_caller_and_runs_when_alloc_declared,
+    ),
+    (
+        "comptime_subexpr_in_pure_wrapper_and_struct_binding_does_not_leak",
+        comptime_subexpr_in_pure_wrapper_and_struct_binding_does_not_leak,
     ),
 ];
 
@@ -337,10 +341,10 @@ fn diverge_or_io_alongside_alloc_never_evaluates_at_compile_time() {
 }
 
 /// When a valid `<Alloc>`-only computation exceeds the compile-time step
-/// budget, it falls back cleanly to runtime `<Alloc>` when the caller declares
-/// `<Alloc>` (with no unused-`<Alloc>` warning), and is refused naming `Alloc`
-/// when the caller does not declare `<Alloc>`.
-fn step_budget_exceeded_falls_back_cleanly_with_alloc_and_refuses_without() {
+/// budget in a pure caller, it is refused naming `Alloc` with the fix to add
+/// `<Alloc>`; when the caller declares `<Alloc>`, it compiles with no unused-
+/// `<Alloc>` warning and runs at runtime.
+fn step_budget_exceeded_refuses_pure_caller_and_runs_when_alloc_declared() {
     let helper = "use std.console (Console, print)
 use std.int (wrapping_add)
 
@@ -362,7 +366,7 @@ fn main() <Console, Alloc> {{
     let warnings = check(with_alloc.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{with_alloc}"));
     assert!(
         warnings.is_empty(),
-        "fallback to runtime Alloc must not trigger unused-Alloc warning: {warnings:?}"
+        "runtime Alloc must not trigger unused-Alloc warning: {warnings:?}"
     );
     let program = lower(with_alloc.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{with_alloc}"));
     let outcome = scalar::run(&program);
@@ -388,6 +392,61 @@ fn main() <Console> {{
     assert!(
         found.iter().any(|e| e.message.contains("Alloc")),
         "exceeding compile-time budget without <Alloc> must be refused naming Alloc: {found:?}"
+    );
+}
+
+/// Regression test: a compile-time-evaluated `<Alloc>` sub-expression inside a
+/// pure call or struct/tuple binding must not leak its cached `Fixed` value
+/// onto the enclosing `Stmt::Define` binding.
+fn comptime_subexpr_in_pure_wrapper_and_struct_binding_does_not_leak() {
+    let source = "use std.console (Console, print)
+
+struct Pair {
+  label: str
+  num: i64
+}
+
+fn greet(name: str) -> str <Alloc> {
+  \"Hello {name}\"
+}
+
+fn replace_with(_s: str) -> str {
+  \"REPLACED\"
+}
+
+fn wrapped() -> str {
+  x = replace_with(greet(\"Joe\"))
+  \"Result: {x}\"
+}
+
+fn in_struct() -> str {
+  pair = Pair(label: greet(\"Joe\"), num: 42)
+  \"{pair.label} {pair.num}\"
+}
+
+fn in_tuple() -> str {
+  t = (greet(\"Ana\"), 7)
+  \"{t}\"
+}
+
+fn main() <Console> {
+  print(wrapped())
+  print(in_struct())
+  print(in_tuple())
+}
+";
+    let warnings = check(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}\n{source}");
+    let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
+    let (outcome, taken) = scalar::run_taking(&program, usize::MAX);
+    assert_eq!(outcome.status, 0);
+    assert_eq!(
+        String::from_utf8(outcome.stdout).unwrap(),
+        "Result: REPLACED\nHello Joe 42\n(\"Hello Ana\", 7)\n"
+    );
+    assert!(
+        taken.is_empty(),
+        "expected zero runtime heap allocations, got {taken:?}"
     );
 }
 

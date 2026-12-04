@@ -54,28 +54,15 @@ fn spaceless(name: String) -> String {
     name.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// The program that `start` runs, in the scalar form, together with the
-/// positions of any enclosing functions whose compile-time `<Alloc>` site
-/// exceeded the budget and fell back to runtime `<Alloc>`.
-pub(super) fn lower(
-    typed: &Typed,
-    start: Instance,
-) -> Result<(form::Program, Set<Pos>), Vec<Error>> {
-    lower_with_state(typed, start, true)
+/// The program that `start` runs, in the scalar form.
+pub(super) fn lower(typed: &Typed, start: Instance) -> Result<form::Program, Vec<Error>> {
+    lower_with(typed, start, true)
 }
 
 /// The program that `start` runs, in the scalar form, with the stacks of tasks
 /// and of `alloc` passed when `tasks` says so. A program without them is one
 /// the evaluator runs from `start`, which then gives what it gives.
 fn lower_with(typed: &Typed, start: Instance, tasks: bool) -> Result<form::Program, Vec<Error>> {
-    lower_with_state(typed, start, tasks).map(|(p, _)| p)
-}
-
-fn lower_with_state(
-    typed: &Typed,
-    start: Instance,
-    tasks: bool,
-) -> Result<(form::Program, Set<Pos>), Vec<Error>> {
     // A `main` that takes the words it was started with is called by the
     // runtime's `Start`, which the system's start-up code calls.
     let takes = !typed.defs.view(start.template).params.is_empty();
@@ -107,7 +94,6 @@ fn lower_with_state(
     if !lowering.errors.is_empty() {
         return Err(lowering.errors);
     }
-    let fell_back = lowering.comptime_fell_back;
     // A function that calls itself as the last thing it does is a loop, and one
     // that calls itself otherwise has a stack of its own, before the stacks of
     // `alloc` are passed, so that the stack is asked for as any memory is.
@@ -134,15 +120,12 @@ fn lower_with_state(
     // whether it waits or not, once the functions that call themselves have a
     // stack of their own.
     match form::suspend_frames(form::recur(program), &frames) {
-        Ok(suspended) if !tasks => Ok((suspended.program, fell_back)),
+        Ok(suspended) if !tasks => Ok(suspended.program),
         Ok(suspended) => {
             let roots: Vec<(usize, u64)> = (suspended.tasks.iter())
                 .filter_map(|t| t.stack_at.map(|at| (t.poll, at)))
                 .collect();
-            Ok((
-                form::handler::install_tasks(suspended.program, &roots),
-                fell_back,
-            ))
+            Ok(form::handler::install_tasks(suspended.program, &roots))
         }
         Err(message) => Err(vec![Error::new(Pos { line: 1, col: 1 }, message)]),
     }
@@ -238,12 +221,10 @@ struct Lowering<'a> {
     files: Map<usize, u32>,
     /// True while building a mini-program for compile-time evaluation.
     in_comptime: bool,
-    /// Enclosing function positions where a compile-time `<Alloc>` site fell
-    /// back to runtime `<Alloc>` after exhausting its budget.
-    comptime_fell_back: Set<Pos>,
     /// The baked constants produced by the most recent compile-time evaluation,
-    /// so `Stmt::Define` can cache them on the resulting immutable binding.
-    last_comptime_fixed: Option<top_values::Fixed>,
+    /// tagged with `addr(expr)` so `Stmt::Define` only caches them when the
+    /// initializer expression itself (and not a sub-expression) was evaluated.
+    last_comptime_fixed: Option<(usize, top_values::Fixed)>,
 }
 
 impl<'a> Lowering<'a> {
@@ -276,7 +257,6 @@ impl<'a> Lowering<'a> {
             errors: Vec::new(),
             worked: Map::default(),
             in_comptime,
-            comptime_fell_back: Set::default(),
             last_comptime_fixed: None,
         }
     }
@@ -1801,7 +1781,11 @@ impl<'a> Lowering<'a> {
                         let adjusted = self.typed.widened.contains_key(&addr(written))
                             || self.typed.wrapped.contains_key(&addr(written));
                         out.names_mut()[at].comptime = Some(match comptime_fixed {
-                            Some(fixed) if !adjusted => comptime::Binding::Fixed(fixed),
+                            Some((fixed_addr, fixed))
+                                if fixed_addr == addr(written) && !adjusted =>
+                            {
+                                comptime::Binding::Fixed(fixed)
+                            }
                             _ => comptime::Binding::Expr(written, env.to_vec()),
                         });
                     }
@@ -2099,11 +2083,10 @@ impl<'a> Lowering<'a> {
                 Expr::Call(call) => addr(call),
                 _ => addr(expr),
             };
-            if let Some(site) = self.typed.comptime_alloc.get(&key)
-                && let Some((ty, fixed)) = self.eval_comptime(out, expr, env, site)
-            {
+            if let Some(site) = self.typed.comptime_alloc.get(&key) {
+                let (ty, fixed) = self.eval_comptime(out, expr, env, site);
                 let values = fixed.iter().map(|&(c, t)| out.constant(c, t)).collect();
-                self.last_comptime_fixed = Some(fixed);
+                self.last_comptime_fixed = Some((addr(expr), fixed));
                 return (ty, values);
             }
         }

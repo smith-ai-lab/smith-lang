@@ -126,7 +126,7 @@ An expression qualifies when all three hold:
 - Its only effect is `Alloc`. A function that also carries `Diverge`, `Console`, or any other effect is never evaluated at compile time and still requires its effects.
 - Its result type is immutable: `str`, `Slice[T]`, numbers, `bool`, arrays, or non-recursive structs, enums, and tuples thereof. Mutable `List[T]` results are not evaluated at compile time.
 
-Compile-time evaluation runs under a fixed step and memory budget. If an expression exceeds the budget, the compiler falls back to run-time `Alloc` when the caller declares `Alloc`, and refuses the call naming `Alloc` when the caller does not.
+Compile-time evaluation runs in functions that do not declare `Alloc`, under a fixed step and memory budget. If an expression exceeds the budget, the compiler refuses the call naming `Alloc` with the fix to declare `Alloc` so that it runs at run time.
 
 ## Who writes the list
 
