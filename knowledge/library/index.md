@@ -32,6 +32,7 @@ The modules of the standard library, one file each, named for the module. A modu
 - [sha2.md](sha2.md): `std.sha2`, with `sha256` and `hmac_sha256`, which signs bytes with a key that is a secret.
 - [p256.md](p256.md): `std.p256`, with `public_key` and `verify`, which verify ECDSA P-256 signatures over SHA-256.
 - [ed25519.md](ed25519.md): `std.ed25519`, with `public_key` and `verify`, which verify Ed25519 signatures.
+- [passkey.md](passkey.md): `std.passkey`, with `challenge`, `verify_registration`, and `verify_authentication`, which register passkeys and check sign-ins under WebAuthn Level 3.
 - [jwt.md](jwt.md): `std.jwt`, with `verify`, which gives the claims of a token only when its signature, time, issuer, and audience are right.
 - [oauth.md](oauth.md): `std.oauth`, with which a server is an OAuth resource server: it says which authorization server to use and lets in only a request with a token from it.
 - [random.md](random.md): random bits from a key, distributions as ordinary structs with the `Sample` and `LogProb` traits, and how a program adds its own.

@@ -167,6 +167,16 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
 }
 ",
         ),
+        ("passkey", "Challenge") => (
+            "Challenge, challenge_from_bytes",
+            "fn main() {
+  match challenge_from_bytes(\"\".bytes) {
+    .ok(x) { f(x) }
+    .err(e) { }
+  }
+}
+",
+        ),
         (_, "RawJson") => (
             "RawJson, raw_json",
             "fn main() <Alloc> {
