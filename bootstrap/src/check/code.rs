@@ -919,11 +919,11 @@ impl<'a> Evaluator<'a> {
         }
         self.depth += 1;
         let func = &self.defs.file.functions[callee];
-        let mut env: Vec<(String, Val)> = func
+        let mut env: Vec<(String, Val, bool)> = func
             .params
             .iter()
             .zip(args)
-            .map(|(p, v)| (p.name.clone(), v))
+            .map(|(p, v)| (p.name.clone(), v, p.mutable))
             .collect();
         let res = match self.eval_block(&func.body, &mut env) {
             Ok(v) => Ok(v),
@@ -935,19 +935,29 @@ impl<'a> Evaluator<'a> {
         res
     }
 
-    fn eval_block(&mut self, stmts: &[Stmt], env: &mut Vec<(String, Val)>) -> Result<Val, Control> {
+    fn eval_block(
+        &mut self,
+        stmts: &[Stmt],
+        env: &mut Vec<(String, Val, bool)>,
+    ) -> Result<Val, Control> {
         let mark = env.len();
         let mut last = Val::Unit;
         for stmt in stmts {
             self.tick(self.call_pos)?;
             match stmt {
-                Stmt::Define { name, value, .. } => {
+                Stmt::Define {
+                    name, var, value, ..
+                } => {
                     let v = self.eval_expr(value, env)?;
                     if name != "_" {
-                        if let Some((_, slot)) = env.iter_mut().rev().find(|(n, _)| n == name) {
+                        if !*var
+                            && let Some((_, slot, is_mut)) =
+                                env.iter_mut().rev().find(|(n, _, _)| n == name)
+                            && *is_mut
+                        {
                             *slot = v;
                         } else {
-                            env.push((name.clone(), v));
+                            env.push((name.clone(), v, *var));
                         }
                     }
                     last = Val::Unit;
@@ -962,10 +972,14 @@ impl<'a> Evaluator<'a> {
                         )));
                     }
                     for (bname, bval) in binds {
-                        if let Some((_, slot)) = env.iter_mut().rev().find(|(n, _)| n == &bname) {
+                        if is_mut_writeback_name(value, &bname)
+                            && let Some((_, slot, is_mut)) =
+                                env.iter_mut().rev().find(|(n, _, _)| n == &bname)
+                            && *is_mut
+                        {
                             *slot = bval;
                         } else {
-                            env.push((bname, bval));
+                            env.push((bname, bval, false));
                         }
                     }
                     last = Val::Unit;
@@ -982,7 +996,7 @@ impl<'a> Evaluator<'a> {
                         Some(pair) => Some(self.eval_expr(&pair.1, env)?),
                         None => None,
                     };
-                    if let Some((_, slot)) = env.iter_mut().rev().find(|(n, _)| n == name) {
+                    if let Some((_, slot, _)) = env.iter_mut().rev().find(|(n, _, _)| n == name) {
                         assign_target(slot, fields, idx_val, v, *pos)?;
                     } else {
                         return Err(Control::Error(Error::new(
@@ -1001,7 +1015,11 @@ impl<'a> Evaluator<'a> {
         Ok(last)
     }
 
-    fn eval_expr(&mut self, expr: &Expr, env: &mut Vec<(String, Val)>) -> Result<Val, Control> {
+    fn eval_expr(
+        &mut self,
+        expr: &Expr,
+        env: &mut Vec<(String, Val, bool)>,
+    ) -> Result<Val, Control> {
         self.tick(expr.pos())?;
         match expr {
             Expr::Number {
@@ -1041,7 +1059,7 @@ impl<'a> Evaluator<'a> {
                 if name == "false" {
                     return Ok(Val::Bool(false));
                 }
-                if let Some((_, v)) = env.iter().rev().find(|(n, _)| n == name) {
+                if let Some((_, v, _)) = env.iter().rev().find(|(n, _, _)| n == name) {
                     return Ok(v.clone());
                 }
                 Err(Control::Error(Error::new(
@@ -1167,7 +1185,7 @@ impl<'a> Evaluator<'a> {
                     let mut binds = Vec::new();
                     if self.match_pattern(&arm.pattern, &val, &mut binds)? {
                         let mark = env.len();
-                        env.extend(binds);
+                        env.extend(binds.into_iter().map(|(n, v)| (n, v, false)));
                         let res = self.eval_block(&arm.body, env);
                         env.truncate(mark);
                         return res;
@@ -1195,7 +1213,7 @@ impl<'a> Evaluator<'a> {
                     for i in from..to {
                         let mark = env.len();
                         if r.name != "_" {
-                            env.push((r.name.clone(), Val::Int(i)));
+                            env.push((r.name.clone(), Val::Int(i), false));
                         }
                         let res = self.eval_block(&l.body, env);
                         env.truncate(mark);
@@ -1217,7 +1235,7 @@ impl<'a> Evaluator<'a> {
                     for item in items {
                         let mark = env.len();
                         if o.name != "_" {
-                            env.push((o.name.clone(), item));
+                            env.push((o.name.clone(), item, false));
                         }
                         let res = self.eval_block(&l.body, env);
                         env.truncate(mark);
@@ -1256,11 +1274,11 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn eval_call(&mut self, c: &Call, env: &mut Vec<(String, Val)>) -> Result<Val, Control> {
+    fn eval_call(&mut self, c: &Call, env: &mut Vec<(String, Val, bool)>) -> Result<Val, Control> {
         // `code { ... }` quotation: splice `run(...)` and apply hygiene.
         if is_code_expr(c)
             && self.defs.function(c.name_pos, "code").is_none()
-            && !env.iter().any(|(n, _)| n == "code")
+            && !env.iter().any(|(n, _, _)| n == "code")
         {
             let Expr::Lambda(l) = &c.args[0].value else {
                 unreachable!("is_code_expr");
@@ -1436,7 +1454,7 @@ impl<'a> Evaluator<'a> {
     fn quote_stmt(
         &mut self,
         stmt: &Stmt,
-        env: &mut Vec<(String, Val)>,
+        env: &mut Vec<(String, Val, bool)>,
         renames: &HashMap<String, String>,
     ) -> Result<Stmt, Control> {
         match stmt {
@@ -1497,7 +1515,7 @@ impl<'a> Evaluator<'a> {
     fn quote_expr(
         &mut self,
         expr: &Expr,
-        env: &mut Vec<(String, Val)>,
+        env: &mut Vec<(String, Val, bool)>,
         renames: &HashMap<String, String>,
     ) -> Result<Expr, Control> {
         // `run(c)` splice inside `code { ... }`:
@@ -1683,7 +1701,7 @@ impl<'a> Evaluator<'a> {
     fn quote_loop(
         &mut self,
         l: &Loop,
-        env: &mut Vec<(String, Val)>,
+        env: &mut Vec<(String, Val, bool)>,
         renames: &HashMap<String, String>,
     ) -> Result<Loop, Control> {
         let mut new_l = l.clone();
@@ -2905,6 +2923,15 @@ fn assign_target(
     Ok(())
 }
 
+fn is_mut_writeback_name(expr: &Expr, name: &str) -> bool {
+    let Expr::Call(c) = expr else {
+        return false;
+    };
+    c.args
+        .iter()
+        .any(|a| a.given_back && matches!(&a.value, Expr::Name { name: an, .. } if an == name))
+}
+
 type FnInfo = (Vec<(String, Ty)>, Ty, Vec<Stmt>);
 
 impl<'a> Evaluator<'a> {
@@ -3071,7 +3098,7 @@ impl<'a> Evaluator<'a> {
     fn expect_code(
         &mut self,
         expr: &Expr,
-        env: &mut Vec<(String, Val)>,
+        env: &mut Vec<(String, Val, bool)>,
     ) -> Result<CodeVal, Control> {
         match self.eval_expr(expr, env)? {
             Val::Code(cv) => Ok(cv),
@@ -3082,7 +3109,11 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn expect_str(&mut self, expr: &Expr, env: &mut Vec<(String, Val)>) -> Result<String, Control> {
+    fn expect_str(
+        &mut self,
+        expr: &Expr,
+        env: &mut Vec<(String, Val, bool)>,
+    ) -> Result<String, Control> {
         match self.eval_expr(expr, env)? {
             Val::Str(s) => Ok(s),
             _ => Err(Control::Error(Error::new(
@@ -3095,7 +3126,7 @@ impl<'a> Evaluator<'a> {
     fn eval_code_intrinsic(
         &mut self,
         c: &Call,
-        env: &mut Vec<(String, Val)>,
+        env: &mut Vec<(String, Val, bool)>,
     ) -> Option<Result<Val, Control>> {
         let name = c.callee.as_str();
         if !name.starts_with("__code_") {
@@ -3107,7 +3138,7 @@ impl<'a> Evaluator<'a> {
     fn eval_code_intrinsic_inner(
         &mut self,
         c: &Call,
-        env: &mut Vec<(String, Val)>,
+        env: &mut Vec<(String, Val, bool)>,
     ) -> Result<Val, Control> {
         let pos = self.call_pos;
         match c.callee.as_str() {
@@ -3199,6 +3230,18 @@ impl<'a> Evaluator<'a> {
                     [Stmt::Destructure { value, .. }, rest @ ..] => {
                         out.push(Val::Code(CodeVal::from_expr(
                             value.clone(),
+                            self.defs,
+                            self.value_calls,
+                        )));
+                        out.push(Val::Code(CodeVal::from_stmts(
+                            rest.to_vec(),
+                            self.defs,
+                            self.value_calls,
+                        )));
+                    }
+                    [Stmt::Expr(e), rest @ ..] if !rest.is_empty() => {
+                        out.push(Val::Code(CodeVal::from_expr(
+                            e.clone(),
                             self.defs,
                             self.value_calls,
                         )));

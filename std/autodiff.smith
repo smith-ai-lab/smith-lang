@@ -74,7 +74,7 @@ fn build_grad(f: Code[()]) -> Code[()] {
     push(mut env, (pn, csym))
   }
   out_sym = diff_expr(body, env, num_leaves, mut tape, 256)
-  grad_code = finish_reverse(out_sym, p0_ty, num_leaves, false, tape)
+  grad_code = finish_reverse(out_sym, p0_ty, ret_ty, num_leaves, false, tape)
   typed_grad = __code_bind_typed("__ad_one", ret_ty, __code_lit_float("1.0"), grad_code)
   __code_fn(params, p0_ty, typed_grad)
 }
@@ -102,7 +102,7 @@ fn build_value_and_grad(x: Code[()], f: Code[()]) -> Code[()] {
   mut env: List[(str, SymVal)] = []
   push(mut env, (p0_name, p0_sym))
   out_sym = diff_expr(body, env, num_leaves, mut tape, 256)
-  res_code = finish_reverse(out_sym, p0_ty, num_leaves, true, tape)
+  res_code = finish_reverse(out_sym, p0_ty, ret_ty, num_leaves, true, tape)
   __code_bind_typed("__ad_one", ret_ty, __code_lit_float("1.0"), res_code)
 }
 
@@ -122,11 +122,46 @@ fn alloc_slot(tape: mut Tape, _ctx: Code[()]) -> Nat {
   id
 }
 
+fn sym_has_active_slot(sym: SymVal, _ctx: Code[()], fuel: Nat) -> bool
+  decreases fuel
+{
+  if fuel == 0 {
+    _ = __code_error("differentiation exceeded maximum recursion depth")
+    return false
+  }
+  match sym {
+    .scalar((slot, _)) {
+      match slot {
+        .some(_) { true }
+        .none { false }
+      }
+    }
+    .const_val(_) { false }
+    .struct_val((_, fields)) {
+      loop i in 0..fields.size {
+        (_, fval) = fields[i]
+        if sym_has_active_slot(fval, _ctx, fuel - 1) {
+          return true
+        }
+      }
+      false
+    }
+    .tuple_val(items) {
+      loop i in 0..items.size {
+        if sym_has_active_slot(items[i], _ctx, fuel - 1) {
+          return true
+        }
+      }
+      false
+    }
+  }
+}
+
 fn clone_sym(sym: SymVal, _ctx: Code[()], fuel: Nat) -> SymVal
   decreases fuel
 {
   if fuel == 0 {
-    return .const_val(_ctx)
+    return .const_val(__code_error("differentiation exceeded maximum recursion depth"))
   }
   match sym {
     .scalar((slot, c)) { .scalar((slot, c)) }
@@ -172,7 +207,7 @@ fn make_param_sym(expr: Code[()], ty: str, tape: mut Tape, fuel: Nat) -> SymVal
   decreases fuel
 {
   if fuel == 0 {
-    return .const_val(expr)
+    return .const_val(__code_error("differentiation exceeded maximum recursion depth"))
   }
   kind = __code_type_kind(ty)
   if kind == "f32" or kind == "f64" {
@@ -221,7 +256,7 @@ fn make_const_sym(expr: Code[()], ty: str, tape: mut Tape, fuel: Nat) -> SymVal
   decreases fuel
 {
   if fuel == 0 {
-    return .const_val(expr)
+    return .const_val(__code_error("differentiation exceeded maximum recursion depth"))
   }
   kind = __code_type_kind(ty)
   if kind == "f32" or kind == "f64" {
@@ -268,7 +303,7 @@ fn sym_to_code(sym: SymVal, fuel: Nat) -> Code[()]
   decreases fuel
 {
   if fuel == 0 {
-    return __code_lit_float("0.0")
+    return __code_error("differentiation exceeded maximum recursion depth")
   }
   match sym {
     .scalar((_, c)) { c }
@@ -289,6 +324,116 @@ fn sym_to_code(sym: SymVal, fuel: Nat) -> Code[()]
       __code_tuple(codes)
     }
   }
+}
+
+// Flattens a scalar, struct, or tuple `SymVal` into its leaf `(slot, code)` pairs.
+fn flatten_sym_scalars(
+  sym: SymVal,
+  leaves: mut List[(Option[Nat], Code[()])],
+  ctx: Code[()],
+  fuel: Nat,
+)
+  decreases fuel
+{
+  if fuel == 0 {
+    _ = __code_error("differentiation exceeded maximum recursion depth")
+    return
+  }
+  match sym {
+    .scalar((slot, c)) {
+      push(mut leaves, (slot, c))
+    }
+    .const_val(c) {
+      push(mut leaves, (.none, c))
+    }
+    .struct_val((_, fields)) {
+      loop i in 0..fields.size {
+        (_, fval) = fields[i]
+        flatten_sym_scalars(fval, mut leaves, ctx, fuel - 1)
+      }
+    }
+    .tuple_val(items) {
+      loop i in 0..items.size {
+        flatten_sym_scalars(items[i], mut leaves, ctx, fuel - 1)
+      }
+    }
+  }
+}
+
+// Reconstructs a `SymVal` of type `ty` from flattened `(slot, var_code)` leaves.
+fn unflatten_sym_scalars(
+  ty: str,
+  slots: List[(Nat, Code[()])],
+  offset: Nat,
+  ctx: Code[()],
+  fuel: Nat,
+) -> (SymVal, Nat)
+  decreases fuel
+{
+  if fuel == 0 {
+    return (.const_val(__code_error("differentiation exceeded maximum recursion depth")), offset)
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" or kind == "f64" {
+    next_off = if offset < 1000000000 { offset + 1 } else { offset }
+    if offset < slots.size {
+      (slot, vcode) = slots[offset]
+      return (.scalar((.some(slot), vcode)), next_off)
+    }
+    return (.scalar((.none, __code_lit_float("0.0"))), next_off)
+  }
+  if kind == "struct" {
+    sname = __code_type_name(ty)
+    fields = __code_type_fields(ty)
+    mut cur = offset
+    mut entries: List[(str, SymVal)] = []
+    loop i in 0..fields.size {
+      (fname, fty) = fields[i]
+      (fsym, next_cur) = unflatten_sym_scalars(fty, slots, cur, ctx, fuel - 1)
+      cur = next_cur
+      push(mut entries, (fname, fsym))
+    }
+    return (.struct_val((sname, entries)), cur)
+  }
+  if kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut cur = offset
+    mut items: List[SymVal] = []
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      (fsym, next_cur) = unflatten_sym_scalars(fty, slots, cur, ctx, fuel - 1)
+      cur = next_cur
+      push(mut items, take fsym)
+    }
+    return (.tuple_val(items), cur)
+  }
+  (.const_val(ctx), offset)
+}
+
+fn count_type_scalars(ty: str, ctx: Code[()], fuel: Nat) -> Nat
+  decreases fuel
+{
+  if fuel == 0 {
+    _ = __code_error("differentiation exceeded maximum recursion depth")
+    return 0
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" or kind == "f64" {
+    return 1
+  }
+  if kind == "struct" or kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut total: Nat = 0
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      c = count_type_scalars(fty, ctx, fuel - 1)
+      if total < 1000000000 and c < 1000000000 {
+        total = total + c
+      }
+    }
+    return total
+  }
+  0
 }
 
 fn env_to_subst(env: List[(str, SymVal)], _ctx: Code[()]) -> List[(str, Code[()])] {
@@ -368,13 +513,18 @@ fn read_sym_field(sym: SymVal, field: str, ctx: Code[()]) -> SymVal {
 }
 
 // Normalizes the parser's integer `0` in `0 - x` (from unary `-x`) into `0.0`
-// so float operators never mix an integer literal with `f32`/`f64`.
+// when used inside a float operator so float operators never mix an integer
+// literal with `f32`/`f64`.
 fn normalize_float_zero(c: Code[()]) -> Code[()] {
   if __code_kind(c) == "literal" and __code_label(c) == "0" {
     __code_lit_float("0.0")
   } else {
     c
   }
+}
+
+fn is_comparison_op(label: str) -> bool {
+  label == "==" or label == "!=" or label == "<" or label == "<=" or label == ">" or label == ">="
 }
 
 // Forward-pass symbolic evaluation of a checked core term, recording
@@ -389,7 +539,7 @@ fn diff_expr(
   decreases fuel
 {
   if fuel == 0 {
-    return .const_val(expr)
+    return .const_val(__code_error("differentiation exceeded maximum recursion depth"))
   }
   kind = __code_kind(expr)
   label = __code_label(expr)
@@ -403,6 +553,18 @@ fn diff_expr(
       .some(v) { return clone_sym(v, expr, 64) }
       .none { return .const_val(expr) }
     }
+  }
+
+  if kind == "loop" {
+    return .const_val(__code_error("`grad` does not support `loop`"))
+  }
+
+  if kind == "for" {
+    return .const_val(__code_error("`grad` does not support `for`"))
+  }
+
+  if kind == "apply" {
+    return .const_val(__code_error("`grad` does not support calling a function value"))
   }
 
   if kind == "bind" {
@@ -429,7 +591,7 @@ fn diff_expr(
       res = diff_expr(args[1], next_env, num_leaves, mut tape, fuel - 1)
       return res
     }
-    return .const_val(expr)
+    return .const_val(__code_error("`grad` does not support mutable assignment or this statement"))
   }
 
   if kind == "field" {
@@ -465,9 +627,18 @@ fn diff_expr(
   }
 
   if kind == "call" {
+    if label == "return" {
+      return .const_val(__code_error("`grad` does not support early `return`"))
+    }
+
     if label == "+" or label == "-" or label == "*" or label == "/" {
       args = __code_args(expr)
       if args.size == 2 {
+        expr_ty_kind = __code_type_kind(__code_type(expr))
+        is_float_op = expr_ty_kind == "f32" or expr_ty_kind == "f64"
+        if not is_float_op {
+          return .const_val(__code_subst(expr, env_to_subst(env, expr)))
+        }
         lhs_sym = diff_expr(args[0], env, num_leaves, mut tape, fuel - 1)
         rhs_sym = diff_expr(args[1], env, num_leaves, mut tape, fuel - 1)
         (sa, ca_raw) = as_scalar(lhs_sym, expr)
@@ -515,6 +686,16 @@ fn diff_expr(
       return res
     }
 
+    if not is_comparison_op(label) {
+      call_args = __code_args(expr)
+      loop i in 0..call_args.size {
+        arg_sym = diff_expr(call_args[i], env, num_leaves, mut tape, fuel - 1)
+        if sym_has_active_slot(arg_sym, expr, 64) {
+          return .const_val(__code_error("`grad` cannot differentiate call to `{label}`"))
+        }
+      }
+    }
+
     return .const_val(__code_subst(expr, env_to_subst(env, expr)))
   }
 
@@ -523,61 +704,102 @@ fn diff_expr(
     arm_bodies = __code_match_bodies(expr)
     if args.size == 1 and arm_bodies.size > 0 {
       scrut = __code_subst(args[0], env_to_subst(env, expr))
-      mut new_bodies: List[Code[()]] = []
-      mut max_tmp = tape.next_tmp
+      match_ty = __code_type(expr)
+      out_scalars = count_type_scalars(match_ty, expr, 64)
+      if out_scalars > 0 {
+        mut new_bodies: List[Code[()]] = []
+        mut max_tmp = tape.next_tmp
+        loop i in 0..arm_bodies.size {
+          copied_ops = copy_ops(tape.ops, expr)
+          mut branch_tape = Tape(
+            next_slot: tape.next_slot,
+            next_tmp: max_tmp,
+            bindings: [],
+            ops: copied_ops,
+          )
+          branch_out = diff_expr(arm_bodies[i], env, num_leaves, mut branch_tape, fuel - 1)
+          branch_code = build_branch_result(branch_out, out_scalars, num_leaves, branch_tape, expr)
+          if branch_tape.next_tmp > max_tmp {
+            max_tmp = branch_tape.next_tmp
+          }
+          push(mut new_bodies, branch_code)
+        }
+        tape.next_tmp = max_tmp
+        match_code = __code_with_match_bodies(expr, scrut, new_bodies)
+        mut tup_names: List[str] = []
+        mut result_slots: List[(Nat, Code[()])] = []
+        loop _ in 0..out_scalars {
+          val_name = fresh_tmp(mut tape, expr)
+          push(mut tup_names, val_name)
+          mut partials: List[Code[()]] = []
+          loop _ in 0..num_leaves {
+            pname = fresh_tmp(mut tape, expr)
+            push(mut tup_names, pname)
+            push(mut partials, __code_var(pname))
+          }
+          slot = alloc_slot(mut tape, expr)
+          push(mut tape.ops, .linear((slot, partials)))
+          push(mut result_slots, (slot, __code_var(val_name)))
+        }
+        push(mut tape.bindings, .tuple((tup_names, match_code)))
+        (rebuilt, _) = unflatten_sym_scalars(match_ty, result_slots, 0, expr, 64)
+        return rebuilt
+      }
+      // Non-float `if`/`match` (e.g. `if x > 0.0 { return x }` or `if k > 0 { 1 } else { 2 }`):
+      // still inspect every arm so unsupported control flow or active dependencies are caught.
       loop i in 0..arm_bodies.size {
         copied_ops = copy_ops(tape.ops, expr)
-        mut branch_tape = Tape(
+        mut check_tape = Tape(
           next_slot: tape.next_slot,
-          next_tmp: max_tmp,
+          next_tmp: tape.next_tmp,
           bindings: [],
           ops: copied_ops,
         )
-        branch_out = diff_expr(arm_bodies[i], env, num_leaves, mut branch_tape, fuel - 1)
-        branch_code = build_branch_result(branch_out, num_leaves, branch_tape, expr)
-        if branch_tape.next_tmp > max_tmp {
-          max_tmp = branch_tape.next_tmp
+        arm_out = diff_expr(arm_bodies[i], env, num_leaves, mut check_tape, fuel - 1)
+        if sym_has_active_slot(arm_out, expr, 64) {
+          return .const_val(__code_error("`grad` cannot differentiate `if`/`match` returning this type"))
         }
-        push(mut new_bodies, branch_code)
       }
-      tape.next_tmp = max_tmp
-      match_code = __code_with_match_bodies(expr, scrut, new_bodies)
-      val_name = fresh_tmp(mut tape, expr)
-      mut tup_names: List[str] = []
-      push(mut tup_names, val_name)
-      mut partials: List[Code[()]] = []
-      loop _ in 0..num_leaves {
-        pname = fresh_tmp(mut tape, expr)
-        push(mut tup_names, pname)
-        push(mut partials, __code_var(pname))
-      }
-      push(mut tape.bindings, .tuple((tup_names, match_code)))
-      slot = alloc_slot(mut tape, expr)
-      push(mut tape.ops, .linear((slot, partials)))
-      return .scalar((.some(slot), __code_var(val_name)))
+      return .const_val(__code_subst(expr, env_to_subst(env, expr)))
     }
-    return .const_val(expr)
+    return .const_val(__code_subst(expr, env_to_subst(env, expr)))
   }
 
   .const_val(__code_subst(expr, env_to_subst(env, expr)))
 }
 
-// Emits `(branch_val, d_leaf_0, ..., d_leaf_{k-1})` for a single `if`/`match` arm.
+// Emits `(val_0, d0_0, ..., d0_{k-1}, val_1, ...)` for a single `if`/`match` arm
+// returning a scalar, struct, or tuple with `out_scalars` float leaves.
 fn build_branch_result(
   out_sym: SymVal,
+  out_scalars: Nat,
   num_leaves: Nat,
   tape: Tape,
   ctx: Code[()],
 ) -> Code[()] {
-  (out_slot, out_code) = as_scalar(out_sym, ctx)
-  (rev_bindings, leaf_adjs) = run_reverse_sweep(out_slot, num_leaves, tape, ctx)
+  mut flat: List[(Option[Nat], Code[()])] = []
+  flatten_sym_scalars(out_sym, mut flat, ctx, 64)
   mut items: List[Code[()]] = []
-  push(mut items, out_code)
-  loop j in 0..leaf_adjs.size {
-    push(mut items, leaf_adjs[j])
+  mut all_rev: List[(str, Code[()])] = []
+  mut adj_id: Nat = 0
+  loop m in 0..out_scalars {
+    (out_slot, out_code) = if m < flat.size {
+      flat[m]
+    } else {
+      (.none, __code_lit_float("0.0"))
+    }
+    sweep = run_reverse_sweep(out_slot, num_leaves, tape, mut adj_id, ctx)
+    (rev_bindings, leaf_adjs) = sweep
+    loop r in 0..rev_bindings.size {
+      push(mut all_rev, rev_bindings[r])
+    }
+    push(mut items, out_code)
+    loop j in 0..leaf_adjs.size {
+      push(mut items, leaf_adjs[j])
+    }
   }
   mut result = __code_tuple(items)
-  result = wrap_simple_bindings(rev_bindings, result)
+  result = wrap_simple_bindings(all_rev, result)
   wrap_bindings(tape.bindings, result)
 }
 
@@ -586,19 +808,24 @@ fn build_branch_result(
 fn finish_reverse(
   out_sym: SymVal,
   param_ty: str,
+  ret_ty: str,
   num_leaves: Nat,
   want_value: bool,
   tape: Tape,
 ) -> Code[()] {
   ctx = sym_to_code(out_sym, 64)
   (out_slot, out_code) = as_scalar(out_sym, ctx)
-  (rev_bindings, leaf_adjs) = run_reverse_sweep(out_slot, num_leaves, tape, ctx)
+  mut adj_id: Nat = 0
+  sweep = run_reverse_sweep(out_slot, num_leaves, tape, mut adj_id, ctx)
+  (rev_bindings, leaf_adjs) = sweep
   (grad_expr, _) = rebuild_grad(param_ty, leaf_adjs, 0, ctx, 64)
   mut body = if want_value {
     mut pair: List[Code[()]] = []
-    push(mut pair, out_code)
-    push(mut pair, grad_expr)
-    __code_tuple(pair)
+    push(mut pair, __code_var("__ad_val"))
+    push(mut pair, __code_var("__ad_grad"))
+    tup = __code_tuple(pair)
+    with_grad = __code_bind_typed("__ad_grad", param_ty, grad_expr, tup)
+    __code_bind_typed("__ad_val", ret_ty, out_code, with_grad)
   } else {
     grad_expr
   }
@@ -612,6 +839,7 @@ fn run_reverse_sweep(
   out_slot: Option[Nat],
   num_leaves: Nat,
   tape: Tape,
+  adj_id: mut Nat,
   ctx: Code[()],
 ) -> (List[(str, Code[()])], List[Code[()]]) {
   mut adjs: List[Option[Code[()]]] = []
@@ -627,7 +855,6 @@ fn run_reverse_sweep(
     .none { }
   }
   mut rev_bindings: List[(str, Code[()])] = []
-  mut adj_id: Nat = 0
   loop k in 0..tape.ops.size {
     idx = tape.ops.size - 1 - k
     op = clone_op(tape.ops[idx], ctx)
@@ -765,7 +992,7 @@ fn rebuild_grad(
   decreases fuel
 {
   if fuel == 0 {
-    return (__code_lit_float("0.0"), offset)
+    return (__code_error("differentiation exceeded maximum recursion depth"), offset)
   }
   kind = __code_type_kind(ty)
   if kind == "f32" or kind == "f64" {
