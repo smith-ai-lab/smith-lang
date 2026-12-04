@@ -4,7 +4,7 @@
 
 use super::alloc::{self, Home, Kinds, Registers};
 use super::frame::{self, PAGE, Passed, call_area, round_up, size};
-use super::indexed::Folded;
+use super::indexed::{self, Address, Folded, Support};
 use super::moves::{self, Move, Step};
 use crate::scalar::{
     Binary, Compare, Constant, End, FloatBinary, FloatCompare, Function, Fused, Op,
@@ -116,8 +116,15 @@ pub enum Place {
     Frame(u32),
     /// `[reg]`.
     At(Reg),
-    /// `[base + index * scale]`, with a scale of 1, 2, 4, or 8.
-    Indexed { base: Reg, index: Reg, scale: u8 },
+    /// `[base + disp]`.
+    Displaced { base: Reg, disp: i32 },
+    /// `[base + index * scale + disp]`, with a scale of 1, 2, 4, or 8.
+    Indexed {
+        base: Reg,
+        index: Reg,
+        scale: u8,
+        disp: i32,
+    },
 }
 
 /// Machine code with labels, each resolved once the code and its data are
@@ -584,18 +591,47 @@ impl Asm {
                 self.bytes(&[0x84 | reg, 0x24]);
                 self.bytes(&disp.to_le_bytes());
             }
-            // rsp and r12 take a SIB byte, and rbp and r13 a displacement.
-            Place::At(base) => match base.0 & 7 {
-                4 => self.bytes(&[reg | 4, 0x24]),
-                5 => self.bytes(&[0x40 | reg | 5, 0]),
-                n => self.bytes(&[reg | n]),
-            },
-            // rbp and r13 as a base take a displacement of 0.
-            Place::Indexed { base, index, scale } => {
+            Place::At(base) => self.place(Reg(reg >> 3), Place::Displaced { base, disp: 0 }),
+            // rsp and r12 take a SIB byte, and rbp and r13 need a displacement
+            // even when it is 0.
+            Place::Displaced { base, disp } => {
+                let b = base.0 & 7;
+                if disp == 0 && b != 5 {
+                    self.bytes(&[reg | b]);
+                    if b == 4 {
+                        self.bytes(&[0x24]);
+                    }
+                } else if let Ok(d) = i8::try_from(disp) {
+                    self.bytes(&[0x40 | reg | b]);
+                    if b == 4 {
+                        self.bytes(&[0x24]);
+                    }
+                    self.bytes(&[d as u8]);
+                } else {
+                    self.bytes(&[0x80 | reg | b]);
+                    if b == 4 {
+                        self.bytes(&[0x24]);
+                    }
+                    self.bytes(&disp.to_le_bytes());
+                }
+            }
+            // rsp cannot be a SIB index (r12 can, via REX.X), and rbp and r13
+            // as a base need a displacement even when it is 0.
+            Place::Indexed {
+                base,
+                index,
+                scale,
+                disp,
+            } => {
+                debug_assert!(index.0 != 4, "rsp cannot be a SIB index");
                 let sib = (scale.trailing_zeros() as u8) << 6 | (index.0 & 7) << 3 | (base.0 & 7);
-                match base.0 & 7 {
-                    5 => self.bytes(&[0x44 | reg, sib, 0]),
-                    _ => self.bytes(&[0x04 | reg, sib]),
+                if disp == 0 && base.0 & 7 != 5 {
+                    self.bytes(&[0x04 | reg, sib]);
+                } else if let Ok(d) = i8::try_from(disp) {
+                    self.bytes(&[0x44 | reg, sib, d as u8]);
+                } else {
+                    self.bytes(&[0x84 | reg, sib]);
+                    self.bytes(&disp.to_le_bytes());
                 }
             }
         }
@@ -606,7 +642,7 @@ impl Asm {
     fn rex_xb(place: Place) -> u8 {
         match place {
             Place::Frame(_) => 0,
-            Place::At(base) => base.0 >> 3,
+            Place::At(base) | Place::Displaced { base, .. } => base.0 >> 3,
             Place::Indexed { base, index, .. } => (base.0 >> 3) | ((index.0 >> 3) << 1),
         }
     }
@@ -1413,7 +1449,18 @@ fn function<S: System>(
 ) -> (u32, Vec<(usize, usize)>) {
     let f = &crate::scalar::rematerialized(f);
     let constants = super::branch::constants(f);
-    let held = held(f, &constants);
+    let held_before = held(f, &constants, None);
+    let folded = indexed::memory(
+        f,
+        &constants,
+        &held_before,
+        Support {
+            displaced: |n, _| i32::try_from(n as i64).ok(),
+            indexed: |scale, _| matches!(scale, 1 | 2 | 4 | 8),
+            indexed_displaced: true,
+        },
+    );
+    let held = held(f, &constants, Some(&folded));
     let allocation = alloc::allocate_kinds(f, KINDS, &held);
     let passed = [REGISTERS.passed, FLOAT_REGISTERS.passed];
     let below = S::RESERVED + frame::outgoing(program, f, passed);
@@ -1494,7 +1541,6 @@ fn function<S: System>(
     let labels = f.blocks.iter().map(|_| asm.label()).collect();
     let branches_on_compare = super::branch::on_compare(f);
     let before_choice = super::branch::before_choice(f);
-    let folded = super::indexed::stores(f, &constants, &held, |_, _| true);
     let w = Writer::<S> {
         program,
         f,
@@ -1584,8 +1630,14 @@ fn function<S: System>(
             }
             match w.folded[b][i] {
                 Folded::Skipped => continue,
-                Folded::Store { base, index, scale } => {
-                    w.indexed_store(asm, instruction, base, index, scale);
+                Folded::Load(address) => {
+                    asm.note_place(instruction.at);
+                    w.folded_load(asm, instruction, address);
+                    continue;
+                }
+                Folded::Store(address) => {
+                    asm.note_place(instruction.at);
+                    w.folded_store(asm, instruction, address);
                     continue;
                 }
                 Folded::No => {}
@@ -1771,6 +1823,7 @@ fn unwinder(
             base: RDI,
             index: R9,
             scale: 8,
+            disp: 0,
         },
     );
     asm.add(R8, RDI);
@@ -1788,6 +1841,7 @@ fn unwinder(
             base: RSI,
             index: R9,
             scale: 8,
+            disp: 0,
         },
     );
     asm.add(R8, RDI);
@@ -1808,6 +1862,7 @@ fn unwinder(
             base: RDI,
             index: R10,
             scale: 1,
+            disp: 0,
         },
     );
     asm.add(R8, RDI);
@@ -1822,6 +1877,7 @@ fn unwinder(
             base: RSI,
             index: R10,
             scale: 1,
+            disp: 0,
         },
     );
     asm.add(R8, RDI);
@@ -1836,6 +1892,7 @@ fn unwinder(
             base: RSI,
             index: R10,
             scale: 1,
+            disp: 0,
         },
     );
     asm.add(R8, RDI);
@@ -1848,6 +1905,7 @@ fn unwinder(
             base: RSI,
             index: R10,
             scale: 1,
+            disp: 0,
         },
     );
     asm.add(R9, RDI);
@@ -1905,10 +1963,14 @@ fn immediate(f: &Function, constants: &[Option<u64>], op: &Op) -> Option<i32> {
 /// a call, or a return gives, which is moved there with the number. A value
 /// that anything else reads, such as an address or the place a choice is
 /// made on, has a home as any other.
-fn held(f: &Function, constants: &[Option<u64>]) -> Vec<bool> {
+fn held(f: &Function, constants: &[Option<u64>], folded: Option<&[Vec<Folded>]>) -> Vec<bool> {
     let mut needs_a_home = vec![false; f.types.len()];
-    for block in &f.blocks {
-        for i in &block.instructions {
+    for (b, block) in f.blocks.iter().enumerate() {
+        for (n, i) in block.instructions.iter().enumerate() {
+            // An instruction that is not made reads nothing.
+            if folded.is_some_and(|folded| folded[b][n] == Folded::Skipped) {
+                continue;
+            }
             let embedded = immediate(f, constants, &i.op).is_some();
             for (k, v) in i.op.operands().enumerate() {
                 needs_a_home[v.0] |= !match &i.op {
@@ -2555,22 +2617,59 @@ impl<S: System> Writer<'_, S> {
         self.finish(asm, choose.results[0], t, true);
     }
 
-    /// A store whose address is a base and an index times a scale, as one
-    /// instruction. The two instructions that made the address are not made.
-    fn indexed_store(
-        &self,
-        asm: &mut Asm,
-        store: &crate::scalar::Instruction,
-        base: Value,
-        index: Value,
-        scale: u8,
-    ) {
-        let Op::Store { ty, value, .. } = &store.op else {
-            unreachable!("a folded instruction is a store");
+    /// Resolves a folded address into a `Place`, loading any spilled base or
+    /// index into `rax` and `rdx`.
+    fn address_place(&self, asm: &mut Asm, address: Address) -> Place {
+        match address {
+            Address::Displaced { base, disp } => {
+                let base = self.read(asm, RAX, base);
+                Place::Displaced { base, disp }
+            }
+            Address::Indexed {
+                base,
+                index,
+                scale,
+                disp,
+            } => {
+                let base = self.read(asm, RAX, base);
+                let index = self.read(asm, RDX, index);
+                Place::Indexed {
+                    base,
+                    index,
+                    scale,
+                    disp,
+                }
+            }
+        }
+    }
+
+    /// A load whose address arithmetic is folded into its memory operand.
+    fn folded_load(&self, asm: &mut Asm, load: &crate::scalar::Instruction, address: Address) {
+        let Op::Load { ty, .. } = &load.op else {
+            unreachable!("a folded load is a load");
         };
-        let base = self.read(asm, RAX, base);
-        let index = self.read(asm, RDX, index);
-        let place = Place::Indexed { base, index, scale };
+        let result = load.results[0];
+        let place = self.address_place(asm, address);
+        if matches!(ty, Type::Float(_)) {
+            let t = self.float_target(result, &[]);
+            asm.float_load(t, self.width(result), place);
+            self.float_finish(asm, result, t);
+            return;
+        }
+        if matches!(ty, Type::Vector(_)) {
+            return self.vector_load(asm, result, place);
+        }
+        let t = self.target(result, &[]);
+        asm.load(t, size(*ty), false, place);
+        self.finish(asm, result, t, true);
+    }
+
+    /// A store whose address arithmetic is folded into its memory operand.
+    fn folded_store(&self, asm: &mut Asm, store: &crate::scalar::Instruction, address: Address) {
+        let Op::Store { ty, value, .. } = &store.op else {
+            unreachable!("a folded store is a store");
+        };
+        let place = self.address_place(asm, address);
         if matches!(ty, Type::Float(_)) {
             return self.float_store(asm, place, *value);
         }
@@ -2673,7 +2772,7 @@ impl<S: System> Writer<'_, S> {
                 address,
             } => {
                 let address = self.read(asm, RAX, *address);
-                self.vector_load(asm, results[0], address);
+                self.vector_load(asm, results[0], Place::At(address));
             }
             Op::Store {
                 ty: Type::Vector(_),

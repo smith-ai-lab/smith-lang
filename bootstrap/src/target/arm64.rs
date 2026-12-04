@@ -4,7 +4,7 @@
 
 use super::alloc::{self, Home, Kinds, Registers};
 use super::frame::{self, PAGE, Passed, call_area, round_up, size};
-use super::indexed::{self, Folded};
+use super::indexed::{self, Address, Folded, Support};
 use super::moves::{self, Move, Step};
 use crate::scalar::{
     Binary, Compare, Constant, End, FloatBinary, FloatCompare, Function, Fused, Jump, Op,
@@ -575,27 +575,54 @@ pub enum Place {
     Frame(u32),
     /// `[xn]`.
     At(u32),
-    /// `[xn, xm, lsl #log2(scale)]`, for a scale that is the number of bytes
-    /// written, which is 2, 4, or 8.
+    /// `[xn, #disp]`, either an unsigned multiple of the access width below
+    /// `4096 * width`, or an unscaled signed 9-bit byte offset `-256..=255`.
+    Displaced { base: u32, disp: i32 },
+    /// `[xn, xm]` when `scale == 1`, or `[xn, xm, lsl #log2(scale)]` when
+    /// `scale` equals the width of the access.
     Indexed { base: u32, index: u32, scale: u8 },
 }
 
 impl Asm {
-    /// The register that holds the address of a place, and the number of
-    /// `width` bytes from it that the instruction takes. A place in the frame
-    /// too far for the instruction is reached through x17.
-    fn reach(&mut self, place: Place, width: u32) -> (u32, u32) {
+    /// Emits a load or store instruction whose unsigned-offset base encoding
+    /// (with bit 24 set) is `unsigned_op`, for an access of `width` bytes.
+    pub(super) fn memory(&mut self, unsigned_op: u32, rt: u32, width: u32, place: Place) {
         match place {
-            Place::At(r) => (r, 0),
-            Place::Indexed { .. } => unreachable!("a place with an index is only written to"),
+            Place::At(base) => self.word(unsigned_op | base << 5 | rt),
             Place::Frame(offset) => {
-                assert!(offset.is_multiple_of(width));
-                if offset / width < 1 << 12 {
-                    (SP, offset / width)
+                if offset.is_multiple_of(width) && offset / width < 1 << 12 {
+                    self.word(unsigned_op | (offset / width) << 10 | SP << 5 | rt);
                 } else {
                     self.add_immediate(0x9100_0000, X15, SP, offset);
-                    (X15, 0)
+                    self.word(unsigned_op | X15 << 5 | rt);
                 }
+            }
+            Place::Displaced { base, disp } => {
+                if disp >= 0
+                    && (disp as u32).is_multiple_of(width)
+                    && (disp as u32) / width < 1 << 12
+                {
+                    let imm12 = (disp as u32) / width;
+                    self.word(unsigned_op | imm12 << 10 | base << 5 | rt);
+                } else {
+                    assert!(
+                        (-256..=255).contains(&disp),
+                        "arm64 unscaled offset {disp} out of range"
+                    );
+                    let unscaled_op = unsigned_op & !0x0100_0000;
+                    let imm9 = (disp as u32) & 0x1ff;
+                    self.word(unscaled_op | imm9 << 12 | base << 5 | rt);
+                }
+            }
+            Place::Indexed { base, index, scale } => {
+                debug_assert!(index != SP, "arm64 indexed offset cannot use sp/xzr");
+                assert!(
+                    scale == 1 || u32::from(scale) == width,
+                    "arm64 scale {scale} does not match width {width}"
+                );
+                let s = u32::from(scale > 1);
+                let reg_op = (unsigned_op & !0x0100_0000) | 0x0020_6800 | (s << 12);
+                self.word(reg_op | index << 16 | base << 5 | rt);
             }
         }
     }
@@ -603,7 +630,6 @@ impl Asm {
     /// Reads an integer of `width` bytes into the whole of `rt`, extended to
     /// 64 bits as its sign says when `signed` and with zeros when not.
     pub fn load(&mut self, rt: u32, width: u32, signed: bool, from: Place) {
-        let (base, at) = self.reach(from, width);
         let op = match (width, signed) {
             (1, false) => 0x3940_0000,
             (2, false) => 0x7940_0000,
@@ -614,26 +640,11 @@ impl Asm {
             (4, true) => 0xb980_0000,
             _ => unreachable!("an integer of {width} bytes"),
         };
-        self.word(op | at << 10 | base << 5 | rt);
+        self.memory(op, rt, width, from);
     }
 
     /// Writes the low `width` bytes of `rt`.
     pub fn store(&mut self, to: Place, rt: u32, width: u32) {
-        if let Place::Indexed { base, index, scale } = to {
-            assert!(
-                u32::from(scale) == width,
-                "the index is scaled by the width"
-            );
-            let op = match width {
-                2 => 0x7820_7800,
-                4 => 0xb820_7800,
-                8 => 0xf820_7800,
-                _ => unreachable!("an integer of {width} bytes"),
-            };
-            self.word(op | index << 16 | base << 5 | rt);
-            return;
-        }
-        let (base, at) = self.reach(to, width);
         let op = match width {
             1 => 0x3900_0000,
             2 => 0x7900_0000,
@@ -641,7 +652,7 @@ impl Asm {
             8 => 0xf900_0000,
             _ => unreachable!("an integer of {width} bytes"),
         };
-        self.word(op | at << 10 | base << 5 | rt);
+        self.memory(op, rt, width, to);
     }
 
     /// `cmp xn, #value`, for a value below 2^12.
@@ -690,25 +701,14 @@ impl Asm {
 
     /// `ldr sd` or `ldr dd`: a float of `width` bytes into the register.
     pub fn float_load(&mut self, rt: u32, width: u32, from: Place) {
-        let (base, at) = self.reach(from, width);
         let op = if width == 8 { 0xfd40_0000 } else { 0xbd40_0000 };
-        self.word(op | at << 10 | base << 5 | rt);
+        self.memory(op, rt, width, from);
     }
 
     /// `str sd` or `str dd`: the float in the register, `width` bytes of it.
     pub fn float_store(&mut self, to: Place, rt: u32, width: u32) {
-        if let Place::Indexed { base, index, scale } = to {
-            assert!(
-                u32::from(scale) == width,
-                "the index is scaled by the width"
-            );
-            let op = if width == 8 { 0xfc20_7800 } else { 0xbc20_7800 };
-            self.word(op | index << 16 | base << 5 | rt);
-            return;
-        }
-        let (base, at) = self.reach(to, width);
         let op = if width == 8 { 0xfd00_0000 } else { 0xbd00_0000 };
-        self.word(op | at << 10 | base << 5 | rt);
+        self.memory(op, rt, width, to);
     }
 
     /// `fadd`, `fsub`, `fmul`, or `fdiv fd, fn, fm`, by the bits that choose it.
@@ -1198,12 +1198,27 @@ fn function<S: System>(
 ) -> (u32, Vec<(usize, usize)>) {
     let f = &crate::scalar::rematerialized(f);
     let constants = super::branch::constants(f);
-    // The multiplication that a store takes into itself is not made, so the
+    // Address arithmetic folded into a load or store is not made, so any
     // constant it reads is not read.
     let held_before = held(f, &constants, None);
-    let folded = indexed::stores(f, &constants, &held_before, |scale, width| {
-        u32::from(scale) == width
-    });
+    let folded = indexed::memory(
+        f,
+        &constants,
+        &held_before,
+        Support {
+            displaced: |n, width| {
+                let w = u64::from(width);
+                if n.is_multiple_of(w) && n / w < 1 << 12 {
+                    Some(n as i32)
+                } else {
+                    let s = n as i64;
+                    (-256..=255).contains(&s).then_some(s as i32)
+                }
+            },
+            indexed: |scale, width| scale == 1 || u32::from(scale) == width,
+            indexed_displaced: false,
+        },
+    );
     let held = held(f, &constants, Some(&folded));
     let allocation = alloc::allocate_kinds(f, KINDS, &held);
     let passed = [REGISTERS.passed, FLOAT_REGISTERS.passed];
@@ -1384,8 +1399,14 @@ fn function<S: System>(
             for (i, instruction) in block.instructions[..made].iter().enumerate() {
                 match w.folded[b][i] {
                     Folded::Skipped => continue,
-                    Folded::Store { base, index, scale } => {
-                        w.indexed_store(asm, instruction, base, index, scale);
+                    Folded::Load(address) => {
+                        asm.note_place(instruction.at);
+                        w.folded_load(asm, instruction, address);
+                        continue;
+                    }
+                    Folded::Store(address) => {
+                        asm.note_place(instruction.at);
+                        w.folded_store(asm, instruction, address);
                         continue;
                     }
                     Folded::No => {}
@@ -1664,24 +1685,60 @@ impl<S: System> Writer<'_, S> {
         }
     }
 
-    /// A store whose address is a base and an index times a scale, as one
-    /// instruction. The two instructions that made the address are not made.
-    fn indexed_store(
-        &self,
-        asm: &mut Asm,
-        store: &crate::scalar::Instruction,
-        base: Value,
-        index: Value,
-        scale: u8,
-    ) {
-        let Op::Store { ty, value, .. } = &store.op else {
-            unreachable!("a folded instruction is a store");
+    /// Resolves a folded address into a `Place`, loading any spilled base or
+    /// index into `x16` and `x17`.
+    fn address_place(&self, asm: &mut Asm, address: Address) -> Place {
+        match address {
+            Address::Displaced { base, disp } => {
+                let base = self.read(asm, X16, base);
+                Place::Displaced { base, disp }
+            }
+            Address::Indexed {
+                base,
+                index,
+                scale,
+                disp,
+            } => {
+                debug_assert_eq!(disp, 0, "arm64 has no displaced indexed addressing");
+                let base = self.read(asm, X16, base);
+                let index = self.read(asm, X17, index);
+                Place::Indexed { base, index, scale }
+            }
+        }
+    }
+
+    /// A load whose address arithmetic is folded into its memory operand.
+    fn folded_load(&self, asm: &mut Asm, load: &crate::scalar::Instruction, address: Address) {
+        let Op::Load { ty, .. } = &load.op else {
+            unreachable!("a folded load is a load");
         };
-        let base = self.read(asm, X16, base);
-        let index = self.read(asm, X17, index);
-        let place = Place::Indexed { base, index, scale };
+        let result = load.results[0];
+        let place = self.address_place(asm, address);
+        if matches!(ty, Type::Float(_)) {
+            let t = self.float_target(result);
+            asm.float_load(t, self.width(result), place);
+            self.float_finish(asm, result, t);
+            return;
+        }
+        if matches!(ty, Type::Vector(_)) {
+            return self.vector_from_memory(asm, result, place);
+        }
+        let t = self.target(result);
+        asm.load(t, size(*ty), false, place);
+        self.finish(asm, result, t, true);
+    }
+
+    /// A store whose address arithmetic is folded into its memory operand.
+    fn folded_store(&self, asm: &mut Asm, store: &crate::scalar::Instruction, address: Address) {
+        let Op::Store { ty, value, .. } = &store.op else {
+            unreachable!("a folded store is a store");
+        };
+        let place = self.address_place(asm, address);
         if matches!(ty, Type::Float(_)) {
             return self.float_store(asm, place, *value);
+        }
+        if matches!(ty, Type::Vector(_)) {
+            return self.vector_write(asm, place, *value);
         }
         match self.at[value.0] {
             Loc::Imm(n) => self.store_imm(asm, place, n, size(*ty), X15),
@@ -2046,7 +2103,7 @@ impl<S: System> Writer<'_, S> {
                 address,
             } => {
                 let address = self.read(asm, X16, *address);
-                self.vector_from_memory(asm, results[0], address);
+                self.vector_from_memory(asm, results[0], Place::At(address));
             }
             Op::Store {
                 ty: Type::Vector(_),

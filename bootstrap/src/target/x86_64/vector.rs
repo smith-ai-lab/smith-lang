@@ -238,10 +238,10 @@ impl<S: System> Writer<'_, S> {
         asm.vector_store(to, r);
     }
 
-    /// `movups` of the vector at the address, into the home of the result.
-    pub(super) fn vector_load(&self, asm: &mut Asm, result: Value, address: Reg) {
+    /// `movups` of the vector at the place, into the home of the result.
+    pub(super) fn vector_load(&self, asm: &mut Asm, result: Value, from: Place) {
         let t = self.vector_target(result, XMM15);
-        asm.vector_load(t, Place::At(address));
+        asm.vector_load(t, from);
         self.vector_finish(asm, result, t);
     }
 
