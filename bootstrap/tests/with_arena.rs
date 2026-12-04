@@ -264,12 +264,12 @@ fn a_function_that_allocates_only_in_an_arena_needs_no_alloc_and_removing_the_li
  {
     generate::check(315, 20, |g| (1 + g.below(30), g.below(3)), |&(n, depth)| {
         let mut source = format!(
-            "{SQUARES}fn f0() -> u64 {{\n  with arena()\n  sum_of_squares({n})\n}}\n\n"
+            "{SQUARES}fn f0(n: u64) -> u64 {{\n  with arena()\n  sum_of_squares(n)\n}}\n\n"
         );
         for k in 1..=depth {
-            source += &format!("fn f{k}() -> u64 {{ f{}() }}\n\n", k - 1);
+            source += &format!("fn f{k}(n: u64) -> u64 {{ f{}(n) }}\n\n", k - 1);
         }
-        source += &format!("fn main() <Console, Alloc> {{\n  print(\"{{f{depth}()}}\")\n}}\n");
+        source += &format!("fn main() <Console, Alloc> {{\n  print(\"{{f{depth}({n})}}\")\n}}\n");
         let program = lower(with_imports(&source).as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
         let expected: u64 = (0..n as u64).map(|i| i * i).sum();
         assert_eq!(

@@ -1202,3 +1202,323 @@ fn flatten_group(
     }
     open.pop();
 }
+
+/// An expression (`Expr::Interp` or `<Alloc>`-only `Expr::Call`) whose inputs
+/// are all known at compile time and whose result type is immutable, so
+/// lowering evaluates it at compile time and discharges `<Alloc>` at this site.
+#[derive(Clone, Debug)]
+pub(super) struct ComptimeSite {
+    pub(super) pos: Pos,
+    pub(super) what: String,
+    pub(super) owner_pos: Pos,
+    pub(super) owner_name: String,
+    pub(super) caller_has_alloc: bool,
+    pub(super) fix: Option<String>,
+}
+
+/// Whether a type is immutable and can be baked into static read-only data:
+/// `str`, `Slice[T]`, numbers, `bool`, arrays/matrices, proofs, `()`, and
+/// non-recursive structs/enums/tuples thereof — never mutable `List[T]`,
+/// functions, or unresolved type parameters.
+pub(super) fn is_comptime_immutable(defs: &Defs, ty: &Ty) -> bool {
+    fn check(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
+        if defs.is_proof_ty(ty) {
+            return true;
+        }
+        match ty {
+            Ty::Text | Ty::Int(_) | Ty::Float(_) => true,
+            Ty::Slice(args) | Ty::Array(args, _) | Ty::Matrix(args, _) => {
+                args.iter().all(|t| check(defs, t, seen))
+            }
+            Ty::Tuple(items) => items.iter().all(|t| check(defs, t, seen)),
+            Ty::Struct(s, args) => {
+                if seen.contains(ty) {
+                    return false;
+                }
+                seen.push(ty.clone());
+                let ok = defs.fields[*s]
+                    .iter()
+                    .all(|f| check(defs, &f.subst(args), seen));
+                seen.pop();
+                ok
+            }
+            Ty::Enum(e, args) => {
+                if seen.contains(ty) {
+                    return false;
+                }
+                seen.push(ty.clone());
+                let ok = defs.cases[*e]
+                    .iter()
+                    .all(|c| c.as_ref().is_none_or(|p| check(defs, &p.subst(args), seen)));
+                seen.pop();
+                ok
+            }
+            Ty::Nothing
+            | Ty::List(_)
+            | Ty::Fn(_)
+            | Ty::Named(_)
+            | Ty::Param(_)
+            | Ty::Proof
+            | Ty::Flex(_)
+            | Ty::Unknown => false,
+        }
+    }
+    check(defs, ty, &mut Vec::new())
+}
+
+/// Whether a function's body (and any direct free-function callees it reaches)
+/// contains no `hole`, kernel calls, async frame intrinsics, effect operations,
+/// or handler installations, so it is safe to evaluate at compile time.
+pub(super) fn fn_is_comptime_safe(defs: &Defs, f: &Function) -> bool {
+    let mut visited = Set::default();
+    body_is_comptime_safe(defs, &f.body, &mut visited)
+}
+
+fn body_is_comptime_safe(defs: &Defs, stmts: &[Stmt], visited: &mut Set<usize>) -> bool {
+    stmts
+        .iter()
+        .all(|s| stmt_is_comptime_safe(defs, s, visited))
+}
+
+fn stmt_is_comptime_safe(defs: &Defs, stmt: &Stmt, visited: &mut Set<usize>) -> bool {
+    match stmt {
+        Stmt::Define { value, .. } | Stmt::Destructure { value, .. } | Stmt::Expr(value) => {
+            expr_is_comptime_safe(defs, value, visited)
+        }
+        Stmt::Assign { at, value, .. } => {
+            at.as_deref().is_none_or(|(arr, idx)| {
+                expr_is_comptime_safe(defs, arr, visited)
+                    && expr_is_comptime_safe(defs, idx, visited)
+            }) && expr_is_comptime_safe(defs, value, visited)
+        }
+    }
+}
+
+fn expr_is_comptime_safe(defs: &Defs, expr: &Expr, visited: &mut Set<usize>) -> bool {
+    match expr {
+        Expr::Hole { .. } | Expr::Unbuilt { .. } => false,
+        Expr::Text { .. }
+        | Expr::Number { .. }
+        | Expr::Float { .. }
+        | Expr::Name { .. }
+        | Expr::Break { .. } => true,
+        Expr::Interp { parts, .. } => parts.iter().all(|p| match p {
+            Part::Text(_) => true,
+            Part::Expr(e) => expr_is_comptime_safe(defs, e, visited),
+        }),
+        Expr::Call(call) => {
+            if is_kernel(call)
+                || super::frames::kind(call).is_some()
+                || is_ending_call(call, "__eprint")
+                || is_ending_call(call, "__end")
+                || is_arena_call(defs, call)
+            {
+                return false;
+            }
+            if call.qualifier.is_none()
+                && defs.effect_def_at(call.name_pos, &call.callee).is_some()
+                && defs.function(call.name_pos, &call.callee).is_none()
+            {
+                return false;
+            }
+            if call.qualifier.is_none()
+                && let Some(callee) = defs.function(call.name_pos, &call.callee)
+            {
+                if defs.is_operation(callee) {
+                    return false;
+                }
+                if visited.insert(callee)
+                    && !body_is_comptime_safe(defs, &defs.file.functions[callee].body, visited)
+                {
+                    return false;
+                }
+            }
+            call.through
+                .as_deref()
+                .is_none_or(|t| expr_is_comptime_safe(defs, t, visited))
+                && call
+                    .args
+                    .iter()
+                    .all(|a| expr_is_comptime_safe(defs, &a.value, visited))
+        }
+        Expr::Field { of, .. } => expr_is_comptime_safe(defs, of, visited),
+        Expr::Case { payload, .. } => payload
+            .as_deref()
+            .is_none_or(|p| expr_is_comptime_safe(defs, p, visited)),
+        Expr::Arith { left, right, .. } => {
+            expr_is_comptime_safe(defs, left, visited)
+                && expr_is_comptime_safe(defs, right, visited)
+        }
+        Expr::Tuple { items, .. } | Expr::List { items, .. } => items
+            .iter()
+            .all(|it| expr_is_comptime_safe(defs, it, visited)),
+        Expr::Index { of, index, .. } => {
+            expr_is_comptime_safe(defs, of, visited) && expr_is_comptime_safe(defs, index, visited)
+        }
+        Expr::Slice { of, from, to, .. } => {
+            expr_is_comptime_safe(defs, of, visited)
+                && from
+                    .as_deref()
+                    .is_none_or(|e| expr_is_comptime_safe(defs, e, visited))
+                && to
+                    .as_deref()
+                    .is_none_or(|e| expr_is_comptime_safe(defs, e, visited))
+        }
+        Expr::Match(m) => {
+            expr_is_comptime_safe(defs, &m.of, visited)
+                && m.arms
+                    .iter()
+                    .all(|arm| body_is_comptime_safe(defs, &arm.body, visited))
+        }
+        Expr::Lambda(l) => body_is_comptime_safe(defs, &l.body, visited),
+        Expr::Loop(l) => {
+            let range_ok = l.range.as_ref().is_none_or(|r| {
+                expr_is_comptime_safe(defs, &r.from, visited)
+                    && expr_is_comptime_safe(defs, &r.to, visited)
+            });
+            let over_ok = l
+                .over
+                .as_ref()
+                .is_none_or(|v| expr_is_comptime_safe(defs, &v.value, visited));
+            range_ok && over_ok && body_is_comptime_safe(defs, &l.body, visited)
+        }
+        Expr::For(f) => body_is_comptime_safe(defs, &f.round.body, visited),
+        Expr::Return { value, .. } => value
+            .as_deref()
+            .is_none_or(|v| expr_is_comptime_safe(defs, v, visited)),
+    }
+}
+
+impl<'a> Checker<'a> {
+    /// Whether `body` already permits `<Alloc>` (either declared on the
+    /// enclosing function, allowed by an enclosing `Alloc` handler/extra, or
+    /// masked by an unresolved effect name).
+    pub(super) fn body_has_alloc(&self, body: &Body<'a>) -> bool {
+        let is_top_value = body
+            .f
+            .is_some_and(|f| crate::parser::value_name(&f.name).is_some());
+        !is_top_value
+            && (body.listed.iter().any(Effect::is_alloc)
+                || body.extra.iter().any(Effect::is_alloc)
+                || body.unknown_effect)
+    }
+
+    /// Builds the `ComptimeSite` metadata for an expression in `body` whose
+    /// `<Alloc>` effect is being discharged by compile-time evaluation.
+    pub(super) fn comptime_site(&self, body: &Body<'a>, pos: Pos, what: String) -> ComptimeSite {
+        let is_top_value = body
+            .f
+            .is_some_and(|f| crate::parser::value_name(&f.name).is_some());
+        let caller_has_alloc = self.body_has_alloc(body);
+        let owner = body.owner();
+        let fix = if caller_has_alloc
+            || is_top_value
+            || body.default.is_some()
+            || body.kept > 0
+            || owner.name.starts_with("lambda@")
+        {
+            None
+        } else {
+            let alloc = Effect::Named("Alloc".to_string());
+            let effects = self.defs.fix_effects(owner, &body.listed, &[alloc]);
+            let effects: Vec<&str> = effects.iter().map(|e| e.as_str()).collect();
+            Some(format!("write `{}`", written(owner, &effects)))
+        };
+        ComptimeSite {
+            pos,
+            what,
+            owner_pos: owner.pos,
+            owner_name: owner.name.clone(),
+            caller_has_alloc,
+            fix,
+        }
+    }
+
+    /// Whether a call's arguments, receiver, signature, and result type make
+    /// it eligible for compile-time evaluation.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn can_comptime_call(
+        &self,
+        body: &Body<'a>,
+        call: &Call,
+        sig: &Signature,
+        callee: Option<&Function>,
+        gives: &Ty,
+        type_args: &[Ty],
+        errors_before: usize,
+    ) -> bool {
+        if self.errors.len() != errors_before
+            || body.default.is_some()
+            || body.contract
+            || sig.mutable.iter().any(|&m| m)
+            || !is_comptime_immutable(self.defs, gives)
+            || type_args.iter().any(Ty::has_param)
+        {
+            return false;
+        }
+        if let Some(f) = callee
+            && !fn_is_comptime_safe(self.defs, f)
+        {
+            return false;
+        }
+        if let Some(through) = call.through.as_deref()
+            && !body.comptime_known.contains(&addr(through))
+        {
+            return false;
+        }
+        call.args.iter().all(|a| {
+            !matches!(a.value, Expr::Lambda(_))
+                && !a.given_back
+                && body.comptime_known.contains(&addr(&a.value))
+        })
+    }
+
+    /// Finishes checking a call whose signature has only `<Alloc>` (discharging
+    /// `<Alloc>` if compile-time-evaluable and the caller lacks `<Alloc>`,
+    /// otherwise requiring `<Alloc>`), or marks a pure call as `comptime_known`
+    /// when its inputs are known.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_call_comptime(
+        &mut self,
+        body: &mut Body<'a>,
+        call: &Call,
+        sig: &Signature,
+        callee: Option<&Function>,
+        gives: &Ty,
+        type_args: &[Ty],
+        errors_before: usize,
+    ) {
+        let is_pure = sig.effects.is_empty();
+        let is_alloc_only = !is_pure && sig.effects.iter().all(Effect::is_alloc);
+        if !is_pure && !is_alloc_only {
+            return;
+        }
+        let eligible =
+            self.can_comptime_call(body, call, sig, callee, gives, type_args, errors_before);
+        if is_pure {
+            if eligible {
+                body.comptime_known.insert(addr(call));
+                if !matches!(body.numbers, Numbers::Finding(_)) && self.solve.is_none() {
+                    self.comptime_known.insert(addr(call));
+                }
+            }
+            return;
+        }
+        if eligible && !self.body_has_alloc(body) {
+            body.comptime_known.insert(addr(call));
+            if !matches!(body.numbers, Numbers::Finding(_)) && self.solve.is_none() {
+                self.comptime_known.insert(addr(call));
+                let site =
+                    self.comptime_site(body, call.pos, format!("`{}`", written_name(&call.callee)));
+                self.comptime_alloc.insert(addr(call), site);
+            }
+            return;
+        }
+        self.needs(
+            body,
+            &Effect::Named("Alloc".to_string()),
+            call.pos,
+            &format!("`{}`", written_name(&call.callee)),
+        );
+    }
+}

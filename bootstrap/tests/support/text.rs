@@ -528,68 +528,12 @@ fn needs_alloc(m: &Model, f: &Func) -> bool {
         .any(|e| allocates(m, e))
 }
 
-/// The functions each expression calls, directly.
-fn called(e: &Expr, out: &mut Vec<usize>) {
-    match e {
-        Expr::Call(k, args) => {
-            out.push(*k);
-            for a in args {
-                called(a, out);
-            }
-        }
-        Expr::Interp(parts) => {
-            for part in parts {
-                if let Part::Expr(e) = part {
-                    called(e, out);
-                }
-            }
-        }
-        Expr::Lit(_) | Expr::Name(_) | Expr::PetNone => {}
-        Expr::Cat(e)
-        | Expr::CatName(e)
-        | Expr::PetCat(e)
-        | Expr::Double(e)
-        | Expr::Show(e)
-        | Expr::Fmt(e) => called(e, out),
-        Expr::Pair(a, b) | Expr::Apply(a, _, b) => {
-            called(a, out);
-            called(b, out);
-        }
-    }
-}
-
-/// The functions `main` reaches, which are the ones checked.
-fn reached(m: &Model) -> Vec<usize> {
-    let mut out = Vec::new();
-    for e in m.main.iter().flat_map(stmt_exprs) {
-        called(e, &mut out);
-    }
-    let mut i = 0;
-    while i < out.len() {
-        let f = &m.funcs[out[i]];
-        let mut more = Vec::new();
-        for e in f.body.iter().flat_map(stmt_exprs).chain([&f.value]) {
-            called(e, &mut more);
-        }
-        for k in more {
-            if !out.contains(&k) {
-                out.push(k);
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
 /// The mistake to place, if any.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mistake {
     /// A value of a struct whose `Fmt` is taken away in a string of `main`,
     /// before its statement at the place, or given to `show`.
     NoFmt { at: usize, shown: bool },
-    /// The function, or `main` when there is none, written without
-    /// `alloc`, which it needs.
-    NoAlloc(Option<usize>),
     /// A function without `alloc` that calls one with it, called from
     /// `main` before its statement at the place.
     CallWithoutAlloc { at: usize },
@@ -771,7 +715,7 @@ fn write(m: &Model, mistake: Option<Mistake>) -> (String, Option<Expected>) {
             params.join(", "),
             f.result.written()
         ));
-        if needs_alloc(m, f) && mistake != Some(Mistake::NoAlloc(Some(k))) {
+        if needs_alloc(m, f) {
             w.push(" <Alloc>");
         }
         w.push(" {\n");
@@ -784,16 +728,12 @@ fn write(m: &Model, mistake: Option<Mistake>) -> (String, Option<Expected>) {
     }
     if let Some(Mistake::CallWithoutAlloc { .. }) = mistake {
         w.at = Some(relay);
-        w.push("fn relay() -> str { ");
+        w.push("fn relay(s: str) -> str { ");
         w.site();
-        w.push("double(\"a\") }\n\n");
+        w.push("double(s) }\n\n");
     }
     w.at = Some(main);
-    w.push("fn main() <Console");
-    if mistake != Some(Mistake::NoAlloc(None)) {
-        w.push(", Alloc");
-    }
-    w.push("> {\n");
+    w.push("fn main() <Console, Alloc> {\n");
     let mut placed = None;
     for i in 0..=m.main.len() {
         match mistake {
@@ -809,7 +749,7 @@ fn write(m: &Model, mistake: Option<Mistake>) -> (String, Option<Expected>) {
                 }
             }
             Some(Mistake::CallWithoutAlloc { at }) if at == i => {
-                w.push("  print(relay())\n");
+                w.push("  print(relay(\"a\"))\n");
             }
             _ => {}
         }
@@ -825,15 +765,10 @@ fn write(m: &Model, mistake: Option<Mistake>) -> (String, Option<Expected>) {
             mentions: "no implementation of `Fmt` for `Dog`".to_string(),
             fix: None,
         }),
-        Some(Mistake::NoAlloc(f)) => Some(Expected {
-            at: w.sites[f.unwrap_or(main)][0],
-            mentions: "needs the `Alloc` effect".to_string(),
-            fix: Some("Alloc".to_string()),
-        }),
         Some(Mistake::CallWithoutAlloc { .. }) => Some(Expected {
             at: w.sites[relay][0],
             mentions: "`double` needs the `Alloc` effect".to_string(),
-            fix: Some("fn relay() -> str <Alloc>".to_string()),
+            fix: Some("fn relay(s: str) -> str <Alloc>".to_string()),
         }),
     };
     // The `use` line is as many lines as it was written as, and names
@@ -882,20 +817,9 @@ pub fn program(g: &mut Gen) -> TextCase {
 /// A program whose strings hold expressions, with one mistake.
 pub fn program_with_mistake(g: &mut Gen) -> TextCase {
     let m = small_model(g);
-    let needing: Vec<usize> = (reached(&m).into_iter())
-        .filter(|&k| needs_alloc(&m, &m.funcs[k]))
-        .collect();
-    let main_needs = m.main.iter().flat_map(stmt_exprs).any(|e| allocates(&m, e));
     let at = g.below(m.main.len() + 1);
-    let mistake = match g.below(3) {
-        0 if !needing.is_empty() || main_needs => {
-            if main_needs && (needing.is_empty() || g.one_in(3)) {
-                Mistake::NoAlloc(None)
-            } else {
-                Mistake::NoAlloc(Some(*g.pick(&needing)))
-            }
-        }
-        1 => Mistake::CallWithoutAlloc { at },
+    let mistake = match g.below(2) {
+        0 => Mistake::CallWithoutAlloc { at },
         _ => Mistake::NoFmt {
             at,
             shown: g.one_in(2),

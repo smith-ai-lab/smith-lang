@@ -7,6 +7,7 @@ built:
   - "strings that hold expressions of any type that implements `Fmt`, an `impl` of `Fmt`, and every escape"
   - "an array in the braces, written as a list is"
   - "a `List` or a `Slice` in the braces, written as [Repr](repr.md) says"
+  - "a string whose interpolated expressions are all known at compile time, evaluated at compile time into static read-only data with no `Alloc`"
 ---
 
 # Strings that hold expressions
@@ -26,7 +27,7 @@ fn greet(name: str, age: i32) <Console, Alloc> {
 - The braces hold any expression of a type that has `Fmt`, as `{2 + 3}` does.
 - Nothing is special-cased. A `str` in braces goes through its own `Fmt` implementation, like a value of any other type.
 - `print` never formats anything: it only ever receives a `str`.
-- A string with an expression in it has a size known only at run time, so it carries `Alloc`. A plain string literal does not.
+- A string with an expression in it carries `Alloc` when an expression depends on a run-time value. When every expression in braces is known at compile time (such as `name = "Joe"; "Hello {name}"`), the compiler evaluates it at compile time into static read-only data and discharges `Alloc`, as [Compile-time evaluation of `Alloc`](effects.md#compile-time-evaluation-of-alloc) says. A plain string literal never carries `Alloc`.
 - Empty braces are refused: "expected an expression, found `}`". So is a name that is not defined: "there is no name `missing` defined before this in `main`".
 
 ## `Fmt`

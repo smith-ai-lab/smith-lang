@@ -1927,6 +1927,8 @@ impl<'a> Checker<'a> {
             parts: Vec::new(),
             has_hole: false,
             skip_proofs: false,
+            comptime_names: Vec::new(),
+            comptime_known: Set::default(),
         };
         for (i, field) in def.fields.iter().enumerate() {
             if field.ty.statement.is_none()

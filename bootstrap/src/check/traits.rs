@@ -2325,9 +2325,12 @@ impl<'a> Checker<'a> {
         if k == defs.bits
             && let Some(op) =
                 numbers_and_operators::BitFn::named(&defs.file.traits[k].functions[fi].name)
-            && let Some(ty) = self.bits_exact(body, call, (op, k, fi))
         {
-            return ty;
+            let errors_before = self.errors.len();
+            if let Some(ty) = self.bits_exact(body, call, (op, k, fi)) {
+                self.mark_pure_call_comptime(body, call, &ty, errors_before);
+                return ty;
+            }
         }
         let outer = std::mem::replace(&mut self.no_impl, false);
         let refused = self.refusals;
@@ -2336,9 +2339,10 @@ impl<'a> Checker<'a> {
         // passed, which its arguments settle, and what its function gives,
         // which its place settles too.
         let gives_back = call.args.iter().any(|a| a.given_back);
-        let mut sol = self.arguments(body, call, sig, false, Some((k, want)), None);
+        let mut sol = self.arguments_defer_alloc(body, call, sig, false, Some((k, want)), None);
         let reported = std::mem::replace(&mut self.no_impl, outer);
         if gives_back && self.errors.len() > mistakes {
+            self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], mistakes);
             return Ty::Unknown;
         }
         if gives_back
@@ -2349,6 +2353,7 @@ impl<'a> Checker<'a> {
                 &sig.gives.solved(&sol),
             )
         {
+            self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], mistakes);
             return Ty::Unknown;
         }
         self.call_type_args(body, call, k, &mut sol);
@@ -2359,6 +2364,7 @@ impl<'a> Checker<'a> {
             }
         }
         if reported || self.refusals != refused || self.function_for_parameter(&sol, call.pos) {
+            self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], mistakes);
             return Ty::Unknown;
         }
         // A type that only the result names is the one that is expected.
@@ -2406,6 +2412,7 @@ impl<'a> Checker<'a> {
                     defs.file.traits[k].name, call.callee
                 )),
             );
+            self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], mistakes);
             return Ty::Unknown;
         }
         if matches!(want, Want::Any | Want::Unused)
@@ -2423,15 +2430,18 @@ impl<'a> Checker<'a> {
                 )
                 .with_fix("write the type, as in `y: u32 = Convert.convert(x)`"),
             );
+            self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], mistakes);
             return Ty::Unknown;
         }
         if (sol.iter().zip(outs)).any(|(t, out)| !out && t.is_none()) {
+            self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], mistakes);
             return Ty::Unknown;
         }
         // The function's own type parameters follow the trait's, and the
         // arguments settle them.
         let n = outs.len();
         if sol[n..].iter().any(Option::is_none) {
+            self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], mistakes);
             return Ty::Unknown;
         }
         let before_widen = sol.clone();
@@ -2444,7 +2454,7 @@ impl<'a> Checker<'a> {
             .collect();
         self.own_bounds(body, call, sig, n, &sol);
         match defs.find(k, &types, body.scope, &mut Vec::new()) {
-            Found::Yes(all, _) => {
+            Found::Yes(all, impl_idx) => {
                 let differs = (sol.iter().zip(&all).zip(outs))
                     .any(|((t, a), out)| *out && t.as_ref().is_some_and(|t| !agrees(t, a)));
                 if differs {
@@ -2457,6 +2467,7 @@ impl<'a> Checker<'a> {
                             defs.types_of(k, &types, body.scope)
                         ),
                     ));
+                    self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], mistakes);
                     return Ty::Unknown;
                 }
                 let mut resolved = all.clone();
@@ -2501,18 +2512,32 @@ impl<'a> Checker<'a> {
                     self.contract_call(body, call, &defs.file.traits[k].functions[fi], sig);
                     body.facts.sibling = None;
                 }
-                sig.gives.subst(&resolved)
+                let gives = sig.gives.subst(&resolved);
+                let impl_fn = match impl_idx {
+                    By::Impl(i, _) => defs.impls[i]
+                        .as_ref()
+                        .and_then(|info| info.fns[fi])
+                        .map(|m| &defs.file.impls[i].functions[m]),
+                    By::Bound | By::Given => None,
+                };
+                self.finish_call_comptime(body, call, sig, impl_fn, &gives, &resolved, mistakes);
+                gives
             }
             Found::No => {
                 self.errors
                     .push(self.no_implementation(body, call, k, &types));
+                self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], mistakes);
                 Ty::Unknown
             }
             Found::Two(a, b) => {
                 self.errors.push(defs.ambiguous(call.pos, a, b));
+                self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], mistakes);
                 Ty::Unknown
             }
-            Found::Unknown => Ty::Unknown,
+            Found::Unknown => {
+                self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], mistakes);
+                Ty::Unknown
+            }
         }
     }
 

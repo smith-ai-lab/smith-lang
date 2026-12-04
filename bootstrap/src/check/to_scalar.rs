@@ -27,6 +27,7 @@ use super::*;
 use crate::scalar as form;
 use crate::scalar::runtime::{self, Runtime};
 
+mod comptime;
 mod for_arrays;
 mod frames;
 mod functions_calls_and_lambdas;
@@ -53,46 +54,32 @@ fn spaceless(name: String) -> String {
     name.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// The program that `start` runs, in the scalar form.
-pub(super) fn lower(typed: &Typed, start: Instance) -> Result<form::Program, Vec<Error>> {
-    lower_with(typed, start, true)
+/// The program that `start` runs, in the scalar form, together with the
+/// positions of any enclosing functions whose compile-time `<Alloc>` site
+/// exceeded the budget and fell back to runtime `<Alloc>`.
+pub(super) fn lower(
+    typed: &Typed,
+    start: Instance,
+) -> Result<(form::Program, Set<Pos>), Vec<Error>> {
+    lower_with_state(typed, start, true)
 }
 
 /// The program that `start` runs, in the scalar form, with the stacks of tasks
 /// and of `alloc` passed when `tasks` says so. A program without them is one
 /// the evaluator runs from `start`, which then gives what it gives.
 fn lower_with(typed: &Typed, start: Instance, tasks: bool) -> Result<form::Program, Vec<Error>> {
+    lower_with_state(typed, start, tasks).map(|(p, _)| p)
+}
+
+fn lower_with_state(
+    typed: &Typed,
+    start: Instance,
+    tasks: bool,
+) -> Result<(form::Program, Set<Pos>), Vec<Error>> {
     // A `main` that takes the words it was started with is called by the
     // runtime's `Start`, which the system's start-up code calls.
     let takes = !typed.defs.view(start.template).params.is_empty();
-    let mut lowering = Lowering {
-        typed,
-        bodies: Vec::new(),
-        copies: Map::default(),
-        runtimes: Vec::new(),
-        float_tables: None,
-        exp_table: None,
-        data: Vec::new(),
-        files: Map::default(),
-        unders: Map::default(),
-        handler_ids: Map::default(),
-        contexts: Map::default(),
-        lambdas: Vec::new(),
-        starters: Vec::new(),
-        poll_any: None,
-        polling: HashMap::new(),
-        detaches: Vec::new(),
-        drawn_ats: Vec::new(),
-        asking: false,
-        closing: false,
-        defining_frame: false,
-        through_values: None,
-        made_frame: None,
-        through: None,
-        through_scheduled: false,
-        errors: Vec::new(),
-        worked: Map::default(),
-    };
+    let mut lowering = Lowering::new(typed, false);
     lowering.add(Body::Copy(start));
     if takes {
         lowering.add(Body::Runtime(Runtime::Start { main: 0 }));
@@ -101,6 +88,7 @@ fn lower_with(typed: &Typed, start: Instance, tasks: bool) -> Result<form::Progr
     while functions.len() < lowering.bodies.len() {
         let body = lowering.bodies[functions.len()].clone();
         functions.push(match body {
+            Body::ComptimeRoot => unreachable!("only used in comptime mini-programs"),
             Body::Copy(instance) => lowering.function(&instance),
             Body::Under(instance, ids) => lowering.function_under(&instance, &ids),
             Body::Runtime(kind) => runtime::build(kind, &mut |k| lowering.place(Body::Runtime(k))),
@@ -119,6 +107,7 @@ fn lower_with(typed: &Typed, start: Instance, tasks: bool) -> Result<form::Progr
     if !lowering.errors.is_empty() {
         return Err(lowering.errors);
     }
+    let fell_back = lowering.comptime_fell_back;
     // A function that calls itself as the last thing it does is a loop, and one
     // that calls itself otherwise has a stack of its own, before the stacks of
     // `alloc` are passed, so that the stack is asked for as any memory is.
@@ -145,12 +134,15 @@ fn lower_with(typed: &Typed, start: Instance, tasks: bool) -> Result<form::Progr
     // whether it waits or not, once the functions that call themselves have a
     // stack of their own.
     match form::suspend_frames(form::recur(program), &frames) {
-        Ok(suspended) if !tasks => Ok(suspended.program),
+        Ok(suspended) if !tasks => Ok((suspended.program, fell_back)),
         Ok(suspended) => {
             let roots: Vec<(usize, u64)> = (suspended.tasks.iter())
                 .filter_map(|t| t.stack_at.map(|at| (t.poll, at)))
                 .collect();
-            Ok(form::handler::install_tasks(suspended.program, &roots))
+            Ok((
+                form::handler::install_tasks(suspended.program, &roots),
+                fell_back,
+            ))
         }
         Err(message) => Err(vec![Error::new(Pos { line: 1, col: 1 }, message)]),
     }
@@ -160,6 +152,7 @@ fn lower_with(typed: &Typed, start: Instance, tasks: bool) -> Result<form::Progr
 /// program needs at run time, which the scalar form holds once.
 #[derive(Clone, PartialEq)]
 enum Body {
+    ComptimeRoot,
     Copy(Instance),
     /// A copy of a function that carries an effect a handler answers, for the
     /// handlers it runs under.
@@ -243,6 +236,50 @@ struct Lowering<'a> {
     exp_table: Option<usize>,
     /// The number of the name of the file of each module, once it is asked for.
     files: Map<usize, u32>,
+    /// True while building a mini-program for compile-time evaluation.
+    in_comptime: bool,
+    /// Enclosing function positions where a compile-time `<Alloc>` site fell
+    /// back to runtime `<Alloc>` after exhausting its budget.
+    comptime_fell_back: Set<Pos>,
+    /// The baked constants produced by the most recent compile-time evaluation,
+    /// so `Stmt::Define` can cache them on the resulting immutable binding.
+    last_comptime_fixed: Option<top_values::Fixed>,
+}
+
+impl<'a> Lowering<'a> {
+    fn new(typed: &'a Typed<'a>, in_comptime: bool) -> Self {
+        Lowering {
+            typed,
+            bodies: Vec::new(),
+            copies: Map::default(),
+            runtimes: Vec::new(),
+            float_tables: None,
+            exp_table: None,
+            data: Vec::new(),
+            files: Map::default(),
+            unders: Map::default(),
+            handler_ids: Map::default(),
+            contexts: Map::default(),
+            lambdas: Vec::new(),
+            starters: Vec::new(),
+            poll_any: None,
+            polling: HashMap::new(),
+            detaches: Vec::new(),
+            drawn_ats: Vec::new(),
+            asking: false,
+            closing: false,
+            defining_frame: false,
+            through_values: None,
+            made_frame: None,
+            through: None,
+            through_scheduled: false,
+            errors: Vec::new(),
+            worked: Map::default(),
+            in_comptime,
+            comptime_fell_back: Set::default(),
+            last_comptime_fixed: None,
+        }
+    }
 }
 
 /// A function being lowered.
@@ -476,6 +513,8 @@ struct Bound<'a> {
     /// when the program is built is kept, in bytes of the function's frame. The
     /// name then stands for no values.
     home: Option<Home>,
+    /// Compile-time value or initializer expression for immutable local bindings.
+    comptime: Option<comptime::Binding<'a>>,
 }
 
 /// What a `loop` that builds the array of a `for` keeps of each round: the
@@ -666,6 +705,7 @@ impl<'a> Out<'a> {
             values,
             func: None,
             home,
+            comptime: None,
         });
     }
 
@@ -1113,7 +1153,7 @@ impl<'a> Lowering<'a> {
             Body::DrawnAt(ty) => (self.drawn_ats.iter())
                 .find(|(t, _)| t == ty)
                 .map(|&(_, at)| at),
-            Body::Lambda(_) | Body::Starter(_) => None,
+            Body::ComptimeRoot | Body::Lambda(_) | Body::Starter(_) => None,
         };
         found.unwrap_or_else(|| self.add(body))
     }
@@ -1132,7 +1172,7 @@ impl<'a> Lowering<'a> {
             Body::PollAny => self.poll_any = Some(at),
             Body::Detach(ty, asked) => self.detaches.push((ty.clone(), *asked, at)),
             Body::DrawnAt(ty) => self.drawn_ats.push((ty.clone(), at)),
-            Body::Lambda(_) | Body::Starter(_) => {}
+            Body::ComptimeRoot | Body::Lambda(_) | Body::Starter(_) => {}
         }
         self.bodies.push(body);
         at
@@ -1725,7 +1765,9 @@ impl<'a> Lowering<'a> {
                     self.defining_frame =
                         matches!(value, Expr::Call(c) if crate::check::frames::is_frame_call(c));
                     let written = value;
+                    self.last_comptime_fixed = None;
                     let (ty, value) = self.expr(out, value, env);
+                    let comptime_fixed = self.last_comptime_fixed.take();
                     // What gives a function with a name is that function, whatever
                     // the call that gives it is lowered to.
                     let ty = match self.typed.types.get(&addr(written)).map(|t| t.subst(env)) {
@@ -1753,6 +1795,15 @@ impl<'a> Lowering<'a> {
                     if func.is_some() {
                         let at = out.find(&key).expect("defined");
                         out.names_mut()[at].func = func;
+                    }
+                    if !*var && self.typed.comptime_known.contains(&addr(written)) {
+                        let at = out.find(&key).expect("defined");
+                        let adjusted = self.typed.widened.contains_key(&addr(written))
+                            || self.typed.wrapped.contains_key(&addr(written));
+                        out.names_mut()[at].comptime = Some(match comptime_fixed {
+                            Some(fixed) if !adjusted => comptime::Binding::Fixed(fixed),
+                            _ => comptime::Binding::Expr(written, env.to_vec()),
+                        });
                     }
                     if let Some(k) = made {
                         out.roots.push((key.into_owned(), k));
@@ -2042,6 +2093,19 @@ impl<'a> Lowering<'a> {
             && defs.is_proof_ty(&of_ty.subst(env))
         {
             return (Ty::Nothing, Vec::new());
+        }
+        if !self.in_comptime {
+            let key = match expr {
+                Expr::Call(call) => addr(call),
+                _ => addr(expr),
+            };
+            if let Some(site) = self.typed.comptime_alloc.get(&key)
+                && let Some((ty, fixed)) = self.eval_comptime(out, expr, env, site)
+            {
+                let values = fixed.iter().map(|&(c, t)| out.constant(c, t)).collect();
+                self.last_comptime_fixed = Some(fixed);
+                return (ty, values);
+            }
         }
         match expr {
             Expr::Unbuilt { .. } => unreachable!("what is not built is an error"),
