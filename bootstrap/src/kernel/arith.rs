@@ -167,9 +167,9 @@ impl<'a> State<'a> {
         }
     }
 
-    fn fresh_floor(&mut self) -> usize {
+    fn fresh_floor(&mut self) -> Result<usize, String> {
         if let Some(floor) = self.next_fresh {
-            return floor;
+            return Ok(floor);
         }
         let mut max_var: Option<usize> = None;
         for f in self.facts {
@@ -179,9 +179,14 @@ impl<'a> State<'a> {
         for c in &self.constraints {
             max_var_lin(c.as_lin(), &mut max_var);
         }
-        let floor = max_var.map_or(0, |v| v + 1);
+        let floor = match max_var {
+            None => 0,
+            Some(v) => v
+                .checked_add(1)
+                .ok_or_else(|| "no fresh variable id available".to_string())?,
+        };
         self.next_fresh = Some(floor);
-        floor
+        Ok(floor)
     }
 
     fn check_refutation(&mut self, r: &Refutation) -> Result<(), String> {
@@ -248,7 +253,10 @@ impl<'a> State<'a> {
                     let mut max_v = None;
                     max_var_lin(lin, &mut max_v);
                     if let Some(v) = max_v {
-                        *floor = (*floor).max(v + 1);
+                        let next = v
+                            .checked_add(1)
+                            .ok_or_else(|| "overflow in split variable id".to_string())?;
+                        *floor = (*floor).max(next);
                     }
                 }
                 self.constraints.push(Entry::Owned(lin.clone()));
@@ -263,7 +271,10 @@ impl<'a> State<'a> {
                     let mut max_v = None;
                     max_var_lin(&neg_lin, &mut max_v);
                     if let Some(v) = max_v {
-                        *floor = (*floor).max(v + 1);
+                        let next = v
+                            .checked_add(1)
+                            .ok_or_else(|| "overflow in split variable id".to_string())?;
+                        *floor = (*floor).max(next);
                     }
                 }
                 self.constraints.push(Entry::Owned(neg_lin));
@@ -351,7 +362,7 @@ impl<'a> State<'a> {
                 Ok(())
             }
             Step::Define { var, expr } => {
-                let floor = self.fresh_floor();
+                let floor = self.fresh_floor()?;
                 if *var < floor {
                     return Err(format!(
                         "defined variable v{var} is not fresh (must be >= {floor})"
@@ -360,7 +371,10 @@ impl<'a> State<'a> {
                 if expr.terms.keys().any(|&v| v >= *var) {
                     return Err(format!("definition of v{var} mentions variable >= v{var}"));
                 }
-                self.next_fresh = Some(*var + 1);
+                let next = var
+                    .checked_add(1)
+                    .ok_or_else(|| "defined variable id overflow".to_string())?;
+                self.next_fresh = Some(next);
                 // `var - expr >= 0`
                 let mut pos = expr
                     .negated()
