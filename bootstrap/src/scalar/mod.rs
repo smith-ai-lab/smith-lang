@@ -25,6 +25,7 @@ pub mod handler;
 mod hoist;
 mod inline;
 mod ln;
+mod lookup;
 pub mod pool;
 mod recur;
 mod remat;
