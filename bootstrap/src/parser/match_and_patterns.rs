@@ -204,14 +204,28 @@ impl Parser<'_> {
             Tok::Ident(name) => {
                 let name = name.clone();
                 self.bump();
+                if name == "code" && self.tok() == &Tok::Punct("{") {
+                    let saved = self.at;
+                    let saved_qualified = self.qualified.len();
+                    let saved_unbuilt = self.unbuilt.len();
+                    self.bump();
+                    if let Ok((body, _)) = self.inner_block(Vec::new())
+                        && matches!(self.tok(), Tok::Punct("{" | ")" | "," | "]"))
+                    {
+                        return Ok(Pattern::Code { pos, body });
+                    }
+                    self.at = saved;
+                    self.qualified.truncate(saved_qualified);
+                    self.unbuilt.truncate(saved_unbuilt);
+                }
                 if self.tok() == &Tok::Punct(".") {
                     let dot = self.pos();
                     self.bump();
-                    let (second, second_pos) = self.ident("a case's name")?;
+                    let (second, second_pos) = self.case_name("a case's name")?;
                     if self.tok() == &Tok::Punct(".") {
                         let dot2 = self.pos();
                         self.bump();
-                        let (case, _) = self.ident("a case's name")?;
+                        let (case, _) = self.case_name("a case's name")?;
                         let enum_name = self.qualify_type(name, pos, second, second_pos);
                         let inner = self.case_pattern_inner()?;
                         return Ok(Pattern::Case {
@@ -246,7 +260,7 @@ impl Parser<'_> {
             }
             Tok::Punct(".") => {
                 self.bump();
-                let (name, _) = self.ident("a case's name")?;
+                let (name, _) = self.case_name("a case's name")?;
                 let inner = self.case_pattern_inner()?;
                 Ok(Pattern::Case {
                     qualifier: None,

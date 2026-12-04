@@ -86,6 +86,11 @@ fn patterns<'a>(pattern: &'a Pattern, into: &mut HashSet<&'a str>) {
                 patterns(item, into);
             }
         }
+        Pattern::Code { body, .. } => {
+            for (name, _) in super::code::pattern_run_names(body) {
+                into.insert(name);
+            }
+        }
         Pattern::Number { .. } | Pattern::Text { .. } => {}
     }
 }

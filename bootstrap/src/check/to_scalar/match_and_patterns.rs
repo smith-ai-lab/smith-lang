@@ -164,7 +164,8 @@ impl<'a> Lowering<'a> {
             Pattern::Case { .. }
             | Pattern::List { .. }
             | Pattern::Number { .. }
-            | Pattern::Text { .. } => {
+            | Pattern::Text { .. }
+            | Pattern::Code { .. } => {
                 unreachable!("checked")
             }
         }

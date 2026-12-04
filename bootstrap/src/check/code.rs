@@ -1,0 +1,2342 @@
+//! Functions over code: `Code[T]`, `code { ... }` expressions and patterns,
+//! `run(...)` splices, and compile-time evaluation and splicing.
+
+use std::collections::{HashMap, HashSet};
+
+use super::*;
+use crate::parser::{Arg, ArithOp, Arm, Call, Expr, File, Form, Loop, Match, Part, Pattern, Stmt};
+
+/// Maximum evaluation steps for a single compile-time code function call.
+const MAX_STEPS: usize = 100_000;
+
+/// Synthetic column base for spliced expressions, distinct from `expect` and `sql`.
+const MADE_CODE: usize = 1 << 26;
+
+/// Returns the inner type `T` if `ty` is `Code[T]`.
+pub(super) fn code_inner<'t>(defs: &Defs, ty: &'t Ty) -> Option<&'t Ty> {
+    match ty {
+        Ty::Enum(e, args) if *e == defs.code && args.len() == 1 => Some(&args[0]),
+        _ => None,
+    }
+}
+
+/// Whether `sig` is a function over code (takes any `Code[T]` parameter or
+/// returns `Code[R]`).
+pub(super) fn is_code_fn(defs: &Defs, sig: &Signature) -> bool {
+    sig.params
+        .iter()
+        .any(|(_, ty)| code_inner(defs, ty).is_some())
+        || code_inner(defs, &sig.gives).is_some()
+}
+
+/// Whether `call` is `code { ... }` (a call of `code` with a single zero-arg
+/// lambda argument and no qualifier or receiver).
+pub(super) fn is_code_expr(call: &Call) -> bool {
+    call.callee == "code"
+        && call.qualifier.is_none()
+        && call.through.is_none()
+        && matches!(
+            call.args.as_slice(),
+            [Arg {
+                value: Expr::Lambda(l),
+                name: None,
+                ..
+            }] if l.params.is_empty()
+        )
+}
+
+/// Whether `call` is `run(...)` (unqualified call of `run` with no receiver).
+pub(super) fn is_run_expr(call: &Call) -> bool {
+    call.callee == "run" && call.qualifier.is_none() && call.through.is_none()
+}
+
+/// Returns the single identifier bound by `run(name)` if `expr` is one.
+fn run_pattern_var(expr: &Expr) -> Option<(&str, Pos)> {
+    let Expr::Call(c) = expr else {
+        return None;
+    };
+    if !is_run_expr(c) {
+        return None;
+    }
+    match c.args.as_slice() {
+        [
+            Arg {
+                value: Expr::Name { name, pos },
+                name: None,
+                ..
+            },
+        ] => Some((name.as_str(), *pos)),
+        _ => None,
+    }
+}
+
+/// Collects every `(name, pos)` bound by `run(name)` inside a `Pattern::Code`
+/// body, in left-to-right order, without duplicates.
+pub(super) fn pattern_run_names(stmts: &[Stmt]) -> Vec<(&str, Pos)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for s in stmts {
+        collect_run_names_stmt(s, &mut out, &mut seen);
+    }
+    out
+}
+
+fn collect_run_names_stmt<'a>(
+    stmt: &'a Stmt,
+    out: &mut Vec<(&'a str, Pos)>,
+    seen: &mut HashSet<&'a str>,
+) {
+    match stmt {
+        Stmt::Define { value, .. } | Stmt::Destructure { value, .. } => {
+            collect_run_names_expr(value, out, seen);
+        }
+        Stmt::Assign { at, value, .. } => {
+            if let Some(at) = at {
+                collect_run_names_expr(&at.0, out, seen);
+                collect_run_names_expr(&at.1, out, seen);
+            }
+            collect_run_names_expr(value, out, seen);
+        }
+        Stmt::Expr(e) => collect_run_names_expr(e, out, seen),
+    }
+}
+
+fn collect_run_names_expr<'a>(
+    expr: &'a Expr,
+    out: &mut Vec<(&'a str, Pos)>,
+    seen: &mut HashSet<&'a str>,
+) {
+    if let Some((name, pos)) = run_pattern_var(expr) {
+        if name != "_" && seen.insert(name) {
+            out.push((name, pos));
+        }
+        return;
+    }
+    match expr {
+        Expr::Unbuilt { .. }
+        | Expr::Hole { .. }
+        | Expr::Text { .. }
+        | Expr::Number { .. }
+        | Expr::Float { .. }
+        | Expr::Name { .. }
+        | Expr::Break { .. } => {}
+        Expr::Interp { parts, .. } => {
+            for p in parts {
+                if let Part::Expr(e) = p {
+                    collect_run_names_expr(e, out, seen);
+                }
+            }
+        }
+        Expr::Call(c) => {
+            if let Some(t) = &c.through {
+                collect_run_names_expr(t, out, seen);
+            }
+            for a in &c.args {
+                collect_run_names_expr(&a.value, out, seen);
+            }
+        }
+        Expr::Field { of, .. } => collect_run_names_expr(of, out, seen),
+        Expr::Case { payload, .. } => {
+            if let Some(p) = payload {
+                collect_run_names_expr(p, out, seen);
+            }
+        }
+        Expr::Match(m) => {
+            collect_run_names_expr(&m.of, out, seen);
+            for arm in &m.arms {
+                for s in &arm.body {
+                    collect_run_names_stmt(s, out, seen);
+                }
+            }
+        }
+        Expr::Arith { left, right, .. } => {
+            collect_run_names_expr(left, out, seen);
+            collect_run_names_expr(right, out, seen);
+        }
+        Expr::Tuple { items, .. } | Expr::List { items, .. } => {
+            for i in items {
+                collect_run_names_expr(i, out, seen);
+            }
+        }
+        Expr::Lambda(l) => {
+            for s in &l.body {
+                collect_run_names_stmt(s, out, seen);
+            }
+        }
+        Expr::Index { of, index, .. } => {
+            collect_run_names_expr(of, out, seen);
+            collect_run_names_expr(index, out, seen);
+        }
+        Expr::Slice { of, from, to, .. } => {
+            collect_run_names_expr(of, out, seen);
+            if let Some(f) = from {
+                collect_run_names_expr(f, out, seen);
+            }
+            if let Some(t) = to {
+                collect_run_names_expr(t, out, seen);
+            }
+        }
+        Expr::Loop(l) => {
+            if let Some(r) = &l.range {
+                collect_run_names_expr(&r.from, out, seen);
+                collect_run_names_expr(&r.to, out, seen);
+            }
+            if let Some(o) = &l.over {
+                collect_run_names_expr(&o.value, out, seen);
+            }
+            for s in &l.body {
+                collect_run_names_stmt(s, out, seen);
+            }
+        }
+        Expr::For(f) => {
+            if let Some(r) = &f.round.range {
+                collect_run_names_expr(&r.from, out, seen);
+                collect_run_names_expr(&r.to, out, seen);
+            }
+            for s in &f.round.body {
+                collect_run_names_stmt(s, out, seen);
+            }
+        }
+        Expr::Return { value, .. } => {
+            if let Some(v) = value {
+                collect_run_names_expr(v, out, seen);
+            }
+        }
+    }
+}
+
+/// Infers the inner type `T` for each `run(name)` binding inside a `code { ... }`
+/// pattern matched against `Code[outer_ty]`.
+pub(super) fn infer_pattern_run_types(
+    defs: &Defs,
+    stmts: &[Stmt],
+    outer_ty: &Ty,
+) -> HashMap<String, Ty> {
+    let mut map = HashMap::new();
+    if let [Stmt::Expr(e)] = stmts {
+        infer_expr_run_types(defs, e, outer_ty, &mut map);
+    }
+    map
+}
+
+fn infer_expr_run_types(defs: &Defs, expr: &Expr, expected: &Ty, out: &mut HashMap<String, Ty>) {
+    if let Some((name, _)) = run_pattern_var(expr) {
+        if name != "_" {
+            out.entry(name.to_string())
+                .or_insert_with(|| expected.clone());
+        }
+        return;
+    }
+    match expr {
+        Expr::Arith { left, right, .. } => {
+            infer_expr_run_types(defs, left, expected, out);
+            infer_expr_run_types(defs, right, expected, out);
+        }
+        Expr::Match(m) if matches!(m.form, Form::And | Form::Or) => {
+            let b = defs.bool_ty();
+            infer_expr_run_types(defs, &m.of, &b, out);
+            for arm in &m.arms {
+                if let [Stmt::Expr(e)] = arm.body.as_slice() {
+                    infer_expr_run_types(defs, e, &b, out);
+                }
+            }
+        }
+        Expr::Match(m) => {
+            // Comparison desugaring (`a < b`, `a != b`, etc.):
+            if let Expr::Call(c) = &m.of
+                && matches!(
+                    (
+                        c.qualifier.as_ref().map(|(q, _)| q.as_str()),
+                        c.callee.as_str()
+                    ),
+                    (Some("Eq"), "eq") | (Some("Ord"), "compare")
+                )
+            {
+                for a in &c.args {
+                    infer_expr_run_types(defs, &a.value, &Ty::Unknown, out);
+                }
+            } else {
+                infer_expr_run_types(defs, &m.of, &Ty::Unknown, out);
+                for arm in &m.arms {
+                    if let [Stmt::Expr(e)] = arm.body.as_slice() {
+                        infer_expr_run_types(defs, e, expected, out);
+                    }
+                }
+            }
+        }
+        Expr::Call(c) => {
+            for a in &c.args {
+                infer_expr_run_types(defs, &a.value, &Ty::Unknown, out);
+            }
+        }
+        Expr::Lambda(l) => {
+            if let Ty::Fn(items) = expected
+                && let Some(ret) = items.last()
+                && let [Stmt::Expr(e)] = l.body.as_slice()
+            {
+                infer_expr_run_types(defs, e, ret, out);
+            }
+        }
+        Expr::Tuple { items, .. } => {
+            if let Ty::Tuple(tys) = expected {
+                for (it, t) in items.iter().zip(tys) {
+                    infer_expr_run_types(defs, it, t, out);
+                }
+            }
+        }
+        Expr::List { items, .. } => {
+            if let Ty::List(elem) = expected
+                && let Some(et) = elem.first()
+            {
+                for it in items {
+                    infer_expr_run_types(defs, it, et, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Builds an unwrapped signature for a splice call to a code function:
+/// every `Code[P]` parameter becomes `P`, and a `Code[R]` return type becomes `R`.
+pub(super) fn unwrapped_signature(defs: &Defs, sig: &Signature) -> Signature {
+    let mut unwrapped = sig.clone();
+    for (_, ty) in &mut unwrapped.params {
+        if let Some(inner) = code_inner(defs, ty) {
+            *ty = inner.clone();
+        }
+    }
+    if let Some(inner) = code_inner(defs, &unwrapped.gives) {
+        unwrapped.gives = inner.clone();
+    }
+    unwrapped
+}
+
+/// A recorded splice call site in a checked function or impl method.
+#[derive(Clone, Debug)]
+pub(super) struct CodeCallSite {
+    pub(super) owner: Template,
+    pub(super) call_pos: Pos,
+    pub(super) callee: usize,
+}
+
+/// A planned splice replacement: replace the `Expr::Call` at `call_pos` inside
+/// `owner` with `replacement`.
+pub(super) struct Splice {
+    pub(super) owner: Template,
+    pub(super) call_pos: Pos,
+    pub(super) replacement: Expr,
+}
+
+/// A checked code fragment represented at compile time.
+#[derive(Clone, Debug)]
+struct CodeVal {
+    stmts: Vec<Stmt>,
+    kind: (&'static str, String),
+}
+
+impl CodeVal {
+    fn from_expr(expr: Expr, defs: &Defs, value_calls: &Set<usize>) -> Self {
+        let kind = classify_expr(&expr, defs, value_calls);
+        CodeVal {
+            stmts: vec![Stmt::Expr(expr)],
+            kind,
+        }
+    }
+
+    fn from_stmts(stmts: Vec<Stmt>, defs: &Defs, value_calls: &Set<usize>) -> Self {
+        let kind = classify_stmts(&stmts, defs, value_calls);
+        CodeVal { stmts, kind }
+    }
+
+    fn into_expr(self, pos: Pos) -> Expr {
+        stmts_to_expr(self.stmts, pos)
+    }
+}
+
+/// Converts a block of statements into a single expression, turning leading
+/// `Stmt::Define` bindings into nested `match value { name { rest } }`
+/// expressions so they work in any expression position.
+fn stmts_to_expr(mut stmts: Vec<Stmt>, pos: Pos) -> Expr {
+    if stmts.len() == 1
+        && let Stmt::Expr(e) = stmts.pop().expect("one")
+    {
+        return e;
+    }
+    if stmts.is_empty() {
+        return Expr::Tuple {
+            pos,
+            items: Vec::new(),
+        };
+    }
+    let first = stmts.remove(0);
+    match first {
+        Stmt::Define {
+            name,
+            pos: def_pos,
+            var,
+            value,
+            ..
+        } => {
+            let rest = stmts_to_expr(stmts, pos);
+            Expr::Match(Box::new(Match {
+                pos: def_pos,
+                of: value,
+                arms: vec![Arm {
+                    pattern: Pattern::Bind {
+                        name,
+                        pos: def_pos,
+                        var: var.then_some(def_pos),
+                    },
+                    body: vec![Stmt::Expr(rest)],
+                    end: pos,
+                }],
+                form: Form::Match,
+                checked: None,
+            }))
+        }
+        Stmt::Destructure { pattern, value, .. } => {
+            let pat_pos = pattern.pos();
+            let rest = stmts_to_expr(stmts, pos);
+            Expr::Match(Box::new(Match {
+                pos: pat_pos,
+                of: value,
+                arms: vec![Arm {
+                    pattern,
+                    body: vec![Stmt::Expr(rest)],
+                    end: pos,
+                }],
+                form: Form::Match,
+                checked: None,
+            }))
+        }
+        Stmt::Expr(e) => {
+            let rest = stmts_to_expr(stmts, pos);
+            Expr::Match(Box::new(Match {
+                pos,
+                of: e,
+                arms: vec![Arm {
+                    pattern: Pattern::Bind {
+                        name: "_".to_string(),
+                        pos,
+                        var: None,
+                    },
+                    body: vec![Stmt::Expr(rest)],
+                    end: pos,
+                }],
+                form: Form::Match,
+                checked: None,
+            }))
+        }
+        Stmt::Assign { .. } => {
+            let mut all = vec![first];
+            all.extend(stmts);
+            Expr::Match(Box::new(Match {
+                pos,
+                of: Expr::Tuple {
+                    pos,
+                    items: Vec::new(),
+                },
+                arms: vec![Arm {
+                    pattern: Pattern::Bind {
+                        name: "_".to_string(),
+                        pos,
+                        var: None,
+                    },
+                    body: all,
+                    end: pos,
+                }],
+                form: Form::Match,
+                checked: None,
+            }))
+        }
+    }
+}
+
+/// Classifies a block of statements into its `Code[T]` core-term enum case and
+/// descriptive string payload.
+fn classify_stmts(stmts: &[Stmt], defs: &Defs, value_calls: &Set<usize>) -> (&'static str, String) {
+    match stmts {
+        [Stmt::Expr(e)] => classify_expr(e, defs, value_calls),
+        [Stmt::Define { name, .. }, ..] => ("bind", name.clone()),
+        [Stmt::Destructure { .. }, ..] => ("bind", "_".to_string()),
+        [Stmt::Expr(Expr::Loop(l)), ..] => ("loop", loop_label(l)),
+        _ => ("bind", String::new()),
+    }
+}
+
+fn loop_label(l: &Loop) -> String {
+    if let Some(r) = &l.range {
+        r.name.clone()
+    } else if let Some(o) = &l.over {
+        o.name.clone()
+    } else {
+        "open".to_string()
+    }
+}
+
+/// Classifies a checked `Expr` into its `Code[T]` core-term enum case
+/// (`literal`, `name`, `call`, `apply`, `fn`, `bind`, `make`, `field`,
+/// `match`, `for`, `loop`) and descriptive string payload.
+fn classify_expr(expr: &Expr, defs: &Defs, value_calls: &Set<usize>) -> (&'static str, String) {
+    match expr {
+        Expr::Number { text, negative, .. } | Expr::Float { text, negative, .. } => (
+            "literal",
+            if *negative {
+                format!("-{text}")
+            } else {
+                text.clone()
+            },
+        ),
+        Expr::Text { text, .. } => ("literal", String::from_utf8_lossy(text).into_owned()),
+        Expr::Interp { .. } => ("call", "interp".to_string()),
+        Expr::Name { name, .. } => {
+            if name == "true" || name == "false" {
+                ("make", name.clone())
+            } else {
+                ("name", name.clone())
+            }
+        }
+        Expr::Arith { op, .. } => ("call", op.symbol().to_string()),
+        Expr::Index { .. } => ("call", "[]".to_string()),
+        Expr::Slice { .. } => ("call", "slice".to_string()),
+        Expr::Field { name, .. } => ("field", name.clone()),
+        Expr::Case { name, .. } => ("make", format!(".{name}")),
+        Expr::Tuple { .. } => ("make", "tuple".to_string()),
+        Expr::List { .. } => ("make", "list".to_string()),
+        Expr::Lambda(l) => {
+            let params = l
+                .params
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            ("fn", params)
+        }
+        Expr::For(f) => (
+            "for",
+            f.indices
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        Expr::Loop(l) => ("loop", loop_label(l)),
+        Expr::Call(c) => {
+            if c.through.is_some() || value_calls.contains(&addr(c)) {
+                return ("apply", c.callee.clone());
+            }
+            if let Some((q, at)) = &c.qualifier {
+                if q == "Eq" && c.callee == "eq" {
+                    return ("call", "==".to_string());
+                }
+                if defs.enum_with_args_at(*at, q).is_some() {
+                    return ("make", format!(".{}", c.callee));
+                }
+                return ("call", format!("{q}.{}", c.callee));
+            }
+            if defs.struct_with_args_at(c.name_pos, &c.callee).is_some() {
+                return ("make", c.callee.clone());
+            }
+            ("call", c.callee.clone())
+        }
+        Expr::Match(m) => {
+            if let Some(op) = comparison_op(m) {
+                return ("call", op.to_string());
+            }
+            let label = match m.form {
+                Form::If { .. } => "if",
+                Form::And => "and",
+                Form::Or => "or",
+                Form::Not => "not",
+                Form::Match => "match",
+                Form::Try => return ("call", "try".to_string()),
+            };
+            ("match", label.to_string())
+        }
+        Expr::Break { .. } => ("loop", "break".to_string()),
+        Expr::Return { .. } => ("call", "return".to_string()),
+        Expr::Hole { name, .. } => ("name", name.clone()),
+        Expr::Unbuilt { .. } => ("literal", String::new()),
+    }
+}
+
+/// If `m` is the parser's desugaring of `!=`, `<`, `<=`, `>`, or `>=`, returns
+/// the operator symbol.
+fn comparison_op(m: &Match) -> Option<&'static str> {
+    let Expr::Call(c) = &m.of else {
+        return None;
+    };
+    let q = c.qualifier.as_ref().map(|(q, _)| q.as_str());
+    if m.form == Form::Not && q == Some("Eq") && c.callee == "eq" && m.arms.len() == 2 {
+        return Some("!=");
+    }
+    if m.form == Form::Match && q == Some("Ord") && c.callee == "compare" && m.arms.len() == 3 {
+        let holds = |idx: usize| {
+            matches!(
+                m.arms[idx].body.as_slice(),
+                [Stmt::Expr(Expr::Name { name, .. })] if name == "true"
+            )
+        };
+        return match (holds(0), holds(1), holds(2)) {
+            (true, false, false) => Some("<"),
+            (true, true, false) => Some("<="),
+            (false, false, true) => Some(">"),
+            (false, true, true) => Some(">="),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Compile-time value produced while evaluating a pure code function.
+#[derive(Clone, Debug)]
+enum Val {
+    Int(i128),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    Unit,
+    Tuple(Vec<Val>),
+    List(Vec<Val>),
+    Struct {
+        fields: Vec<(String, Val)>,
+    },
+    Enum {
+        case: String,
+        payload: Option<Box<Val>>,
+    },
+    Code(CodeVal),
+}
+
+enum Control {
+    Return(Val),
+    Break,
+    Error(Error),
+}
+
+impl From<Error> for Control {
+    fn from(e: Error) -> Self {
+        Control::Error(e)
+    }
+}
+
+/// Evaluates all recorded code-function splice calls and returns the list of
+/// AST replacements to apply.
+pub(super) fn evaluate_calls(defs: &Defs, checker: &Checker) -> Result<Vec<Splice>, Vec<Error>> {
+    let mut splices = Vec::new();
+    let mut errors = Vec::new();
+    let mut hygiene = 0usize;
+    let mut pos_counter = 0usize;
+
+    for site in &checker.code_calls {
+        let owner_body = match site.owner {
+            Template::Free(i) => &defs.file.functions[i].body,
+            Template::Impl(i, fi) => &defs.file.impls[i].functions[fi].body,
+            Template::Given(_, _) => continue,
+        };
+        let Some(call) = find_call_in_stmts(owner_body, site.call_pos) else {
+            continue;
+        };
+        let mut eval = Evaluator {
+            defs,
+            value_calls: &checker.value_calls,
+            steps: 0,
+            hygiene: &mut hygiene,
+            call_pos: site.call_pos,
+        };
+        match eval.eval_splice_call(site.callee, call) {
+            Ok(mut replacement) => {
+                freshen_positions(&mut replacement, site.call_pos.line, &mut pos_counter);
+                splices.push(Splice {
+                    owner: site.owner,
+                    call_pos: site.call_pos,
+                    replacement,
+                });
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(splices)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Applies the planned splices to `file` in place.
+pub(super) fn apply_splices(file: &mut File, splices: Vec<Splice>) {
+    for splice in splices {
+        match splice.owner {
+            Template::Free(i) => {
+                if let Some(f) = std::sync::Arc::get_mut(&mut file.functions[i]) {
+                    replace_call_in_stmts(&mut f.body, splice.call_pos, &splice.replacement);
+                }
+            }
+            Template::Impl(i, fi) => {
+                if let Some(imp) = std::sync::Arc::get_mut(&mut file.impls[i]) {
+                    replace_call_in_stmts(
+                        &mut imp.functions[fi].body,
+                        splice.call_pos,
+                        &splice.replacement,
+                    );
+                }
+            }
+            Template::Given(_, _) => {}
+        }
+    }
+}
+
+struct Evaluator<'a> {
+    defs: &'a Defs<'a>,
+    value_calls: &'a Set<usize>,
+    steps: usize,
+    hygiene: &'a mut usize,
+    call_pos: Pos,
+}
+
+impl<'a> Evaluator<'a> {
+    fn tick(&mut self, pos: Pos) -> Result<(), Control> {
+        self.steps += 1;
+        if self.steps > MAX_STEPS {
+            return Err(Control::Error(Error::new(
+                pos,
+                "function over code exceeded the compile-time evaluation step limit",
+            )));
+        }
+        Ok(())
+    }
+
+    fn eval_splice_call(&mut self, callee: usize, call: &Call) -> Result<Expr, Error> {
+        let sig = &self.defs.signatures[callee];
+        let func = &self.defs.file.functions[callee];
+        let places = params_of(&sig.params, sig.by_position(), &call.args).ok_or_else(|| {
+            Error::new(
+                call.pos,
+                format!(
+                    "could not match arguments for code function `{}`",
+                    func.name
+                ),
+            )
+        })?;
+        let mut arg_vals: Vec<Option<Val>> = vec![None; sig.params.len()];
+        for (arg, at) in call.args.iter().zip(places) {
+            let (_, param_ty) = &sig.params[at];
+            let val = if code_inner(self.defs, param_ty).is_some() {
+                Val::Code(CodeVal::from_expr(
+                    arg.value.clone(),
+                    self.defs,
+                    self.value_calls,
+                ))
+            } else {
+                self.eval_expr(&arg.value, &mut Vec::new())
+                    .map_err(|c| match c {
+                        Control::Error(e) => e,
+                        _ => {
+                            Error::new(arg.value.pos(), "unexpected control flow in code argument")
+                        }
+                    })?
+            };
+            arg_vals[at] = Some(val);
+        }
+        // Fill in defaults for omitted parameters.
+        for (i, slot) in arg_vals.iter_mut().enumerate() {
+            if slot.is_none()
+                && let Some(default_expr) = &func.params[i].default
+            {
+                let v = self
+                    .eval_expr(default_expr, &mut Vec::new())
+                    .map_err(|c| match c {
+                        Control::Error(e) => e,
+                        _ => Error::new(call.pos, "unexpected control flow in default argument"),
+                    })?;
+                *slot = Some(v);
+            }
+        }
+        let args: Vec<Val> = arg_vals
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                v.ok_or_else(|| {
+                    Error::new(
+                        call.pos,
+                        format!("missing argument for parameter `{}`", sig.params[i].0),
+                    )
+                })
+            })
+            .collect::<Result<_, _>>()?;
+
+        let result = self.call_function(callee, args, call.pos)?;
+        match result {
+            Val::Code(cv) => Ok(cv.into_expr(call.pos)),
+            other => val_to_expr(other, call.pos).ok_or_else(|| {
+                Error::new(
+                    call.pos,
+                    format!(
+                        "code function `{}` returned a value that cannot be spliced",
+                        func.name
+                    ),
+                )
+            }),
+        }
+    }
+
+    fn call_function(&mut self, callee: usize, args: Vec<Val>, at: Pos) -> Result<Val, Error> {
+        let func = &self.defs.file.functions[callee];
+        let mut env: Vec<(String, Val)> = func
+            .params
+            .iter()
+            .zip(args)
+            .map(|(p, v)| (p.name.clone(), v))
+            .collect();
+        match self.eval_block(&func.body, &mut env) {
+            Ok(v) => Ok(v),
+            Err(Control::Return(v)) => Ok(v),
+            Err(Control::Break) => Err(Error::new(at, "`break` outside of a loop")),
+            Err(Control::Error(e)) => Err(e),
+        }
+    }
+
+    fn eval_block(&mut self, stmts: &[Stmt], env: &mut Vec<(String, Val)>) -> Result<Val, Control> {
+        let mark = env.len();
+        let mut last = Val::Unit;
+        for stmt in stmts {
+            self.tick(self.call_pos)?;
+            match stmt {
+                Stmt::Define { name, value, .. } => {
+                    let v = self.eval_expr(value, env)?;
+                    if name != "_" {
+                        env.push((name.clone(), v));
+                    }
+                    last = Val::Unit;
+                }
+                Stmt::Destructure { pattern, value, .. } => {
+                    let v = self.eval_expr(value, env)?;
+                    let mut binds = Vec::new();
+                    if !self.match_pattern(pattern, &v, &mut binds)? {
+                        return Err(Control::Error(Error::new(
+                            pattern.pos(),
+                            "pattern did not match during compile-time evaluation",
+                        )));
+                    }
+                    env.extend(binds);
+                    last = Val::Unit;
+                }
+                Stmt::Assign {
+                    name, value, pos, ..
+                } => {
+                    let v = self.eval_expr(value, env)?;
+                    if let Some((_, slot)) = env.iter_mut().rev().find(|(n, _)| n == name) {
+                        *slot = v;
+                    } else {
+                        return Err(Control::Error(Error::new(
+                            *pos,
+                            format!("unknown variable `{name}` during compile-time evaluation"),
+                        )));
+                    }
+                    last = Val::Unit;
+                }
+                Stmt::Expr(e) => {
+                    last = self.eval_expr(e, env)?;
+                }
+            }
+        }
+        env.truncate(mark);
+        Ok(last)
+    }
+
+    fn eval_expr(&mut self, expr: &Expr, env: &mut Vec<(String, Val)>) -> Result<Val, Control> {
+        self.tick(expr.pos())?;
+        match expr {
+            Expr::Number {
+                magnitude,
+                negative,
+                ..
+            } => {
+                let n = if *negative {
+                    -(*magnitude as i128)
+                } else {
+                    *magnitude as i128
+                };
+                Ok(Val::Int(n))
+            }
+            Expr::Float { text, negative, .. } => {
+                let f: f64 = text.replace('_', "").parse().unwrap_or(0.0);
+                Ok(Val::Float(if *negative { -f } else { f }))
+            }
+            Expr::Text { text, .. } => Ok(Val::Str(String::from_utf8_lossy(text).into_owned())),
+            Expr::Interp { parts, .. } => {
+                let mut out = String::new();
+                for part in parts {
+                    match part {
+                        Part::Text(bytes) => out.push_str(&String::from_utf8_lossy(bytes)),
+                        Part::Expr(e) => {
+                            let v = self.eval_expr(e, env)?;
+                            out.push_str(&val_to_string(&v));
+                        }
+                    }
+                }
+                Ok(Val::Str(out))
+            }
+            Expr::Name { name, pos } => {
+                if name == "true" {
+                    return Ok(Val::Bool(true));
+                }
+                if name == "false" {
+                    return Ok(Val::Bool(false));
+                }
+                if let Some((_, v)) = env.iter().rev().find(|(n, _)| n == name) {
+                    return Ok(v.clone());
+                }
+                Err(Control::Error(Error::new(
+                    *pos,
+                    format!("name `{name}` is not bound during compile-time evaluation"),
+                )))
+            }
+            Expr::Tuple { items, .. } => {
+                if items.is_empty() {
+                    return Ok(Val::Unit);
+                }
+                let mut vals = Vec::with_capacity(items.len());
+                for it in items {
+                    vals.push(self.eval_expr(it, env)?);
+                }
+                Ok(Val::Tuple(vals))
+            }
+            Expr::List { items, .. } => {
+                let mut vals = Vec::with_capacity(items.len());
+                for it in items {
+                    vals.push(self.eval_expr(it, env)?);
+                }
+                Ok(Val::List(vals))
+            }
+            Expr::Case { name, payload, .. } => {
+                if name == "true" && payload.is_none() {
+                    return Ok(Val::Bool(true));
+                }
+                if name == "false" && payload.is_none() {
+                    return Ok(Val::Bool(false));
+                }
+                let p = match payload {
+                    Some(e) => Some(Box::new(self.eval_expr(e, env)?)),
+                    None => None,
+                };
+                Ok(Val::Enum {
+                    case: name.clone(),
+                    payload: p,
+                })
+            }
+            Expr::Field { of, name, pos } => {
+                let target = self.eval_expr(of, env)?;
+                match target {
+                    Val::Struct { fields, .. } => fields
+                        .into_iter()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, v)| v)
+                        .ok_or_else(|| {
+                            Control::Error(Error::new(*pos, format!("no field named `{name}`")))
+                        }),
+                    Val::Tuple(items) => {
+                        let idx: usize = name.parse().map_err(|_| {
+                            Control::Error(Error::new(*pos, format!("no tuple field `{name}`")))
+                        })?;
+                        items.into_iter().nth(idx).ok_or_else(|| {
+                            Control::Error(Error::new(
+                                *pos,
+                                format!("tuple field `{name}` out of bounds"),
+                            ))
+                        })
+                    }
+                    Val::List(items) if name == "size" => Ok(Val::Int(items.len() as i128)),
+                    Val::Str(s) if name == "size" => Ok(Val::Int(s.len() as i128)),
+                    _ => Err(Control::Error(Error::new(
+                        *pos,
+                        format!("cannot read field `{name}` during compile-time evaluation"),
+                    ))),
+                }
+            }
+            Expr::Index { of, index, pos } => {
+                let target = self.eval_expr(of, env)?;
+                let idx = self.eval_expr(index, env)?;
+                match (target, idx) {
+                    (Val::List(items), Val::Int(i)) if i >= 0 && (i as usize) < items.len() => {
+                        Ok(items[i as usize].clone())
+                    }
+                    _ => Err(Control::Error(Error::new(
+                        *pos,
+                        "index out of bounds during compile-time evaluation",
+                    ))),
+                }
+            }
+            Expr::Arith {
+                op,
+                left,
+                right,
+                op_pos,
+            } => {
+                let l = self.eval_expr(left, env)?;
+                let r = self.eval_expr(right, env)?;
+                match (l, r) {
+                    (Val::Int(a), Val::Int(b)) => {
+                        let res = match op {
+                            ArithOp::Add => a.checked_add(b),
+                            ArithOp::Sub => a.checked_sub(b),
+                            ArithOp::Mul => a.checked_mul(b),
+                            ArithOp::Div => a.checked_div(b),
+                            ArithOp::Rem => a.checked_rem(b),
+                        };
+                        res.map(Val::Int).ok_or_else(|| {
+                            Control::Error(Error::new(
+                                *op_pos,
+                                "arithmetic overflow during compile-time evaluation",
+                            ))
+                        })
+                    }
+                    (Val::Float(a), Val::Float(b)) => Ok(Val::Float(match op {
+                        ArithOp::Add => a + b,
+                        ArithOp::Sub => a - b,
+                        ArithOp::Mul => a * b,
+                        ArithOp::Div => a / b,
+                        ArithOp::Rem => a % b,
+                    })),
+                    _ => Err(Control::Error(Error::new(
+                        *op_pos,
+                        "unsupported operands for arithmetic during compile-time evaluation",
+                    ))),
+                }
+            }
+            Expr::Match(m) => {
+                let val = self.eval_expr(&m.of, env)?;
+                for arm in &m.arms {
+                    let mut binds = Vec::new();
+                    if self.match_pattern(&arm.pattern, &val, &mut binds)? {
+                        let mark = env.len();
+                        env.extend(binds);
+                        let res = self.eval_block(&arm.body, env);
+                        env.truncate(mark);
+                        return res;
+                    }
+                }
+                Err(Control::Error(Error::new(
+                    m.pos,
+                    "no match arm matched during compile-time evaluation",
+                )))
+            }
+            Expr::Loop(l) => {
+                if let Some(r) = &l.range {
+                    let Val::Int(from) = self.eval_expr(&r.from, env)? else {
+                        return Err(Control::Error(Error::new(
+                            l.pos,
+                            "loop range start must be an integer",
+                        )));
+                    };
+                    let Val::Int(to) = self.eval_expr(&r.to, env)? else {
+                        return Err(Control::Error(Error::new(
+                            l.pos,
+                            "loop range end must be an integer",
+                        )));
+                    };
+                    for i in from..to {
+                        let mark = env.len();
+                        if r.name != "_" {
+                            env.push((r.name.clone(), Val::Int(i)));
+                        }
+                        let res = self.eval_block(&l.body, env);
+                        env.truncate(mark);
+                        match res {
+                            Ok(_) => {}
+                            Err(Control::Break) => break,
+                            Err(other) => return Err(other),
+                        }
+                    }
+                    Ok(Val::Unit)
+                } else if let Some(o) = &l.over {
+                    let over = self.eval_expr(&o.value, env)?;
+                    let Val::List(items) = over else {
+                        return Err(Control::Error(Error::new(
+                            l.pos,
+                            "loop over must iterate a list",
+                        )));
+                    };
+                    for item in items {
+                        let mark = env.len();
+                        if o.name != "_" {
+                            env.push((o.name.clone(), item));
+                        }
+                        let res = self.eval_block(&l.body, env);
+                        env.truncate(mark);
+                        match res {
+                            Ok(_) => {}
+                            Err(Control::Break) => break,
+                            Err(other) => return Err(other),
+                        }
+                    }
+                    Ok(Val::Unit)
+                } else {
+                    loop {
+                        self.tick(l.pos)?;
+                        match self.eval_block(&l.body, env) {
+                            Ok(_) => {}
+                            Err(Control::Break) => break,
+                            Err(other) => return Err(other),
+                        }
+                    }
+                    Ok(Val::Unit)
+                }
+            }
+            Expr::Break { .. } => Err(Control::Break),
+            Expr::Return { value, .. } => {
+                let v = match value {
+                    Some(e) => self.eval_expr(e, env)?,
+                    None => Val::Unit,
+                };
+                Err(Control::Return(v))
+            }
+            Expr::Call(c) => self.eval_call(c, env),
+            other => Err(Control::Error(Error::new(
+                other.pos(),
+                "expression is not supported during compile-time code evaluation",
+            ))),
+        }
+    }
+
+    fn eval_call(&mut self, c: &Call, env: &mut Vec<(String, Val)>) -> Result<Val, Control> {
+        // `code { ... }` quotation: splice `run(...)` and apply hygiene.
+        if is_code_expr(c)
+            && self.defs.function(c.name_pos, "code").is_none()
+            && !env.iter().any(|(n, _)| n == "code")
+        {
+            let Expr::Lambda(l) = &c.args[0].value else {
+                unreachable!("is_code_expr");
+            };
+            *self.hygiene += 1;
+            let hid = *self.hygiene;
+            let mut local_renames = HashMap::new();
+            collect_local_bindings(&l.body, hid, &mut local_renames);
+            let mut quoted_stmts = Vec::with_capacity(l.body.len());
+            for stmt in &l.body {
+                quoted_stmts.push(self.quote_stmt(stmt, env, &local_renames)?);
+            }
+            return Ok(Val::Code(CodeVal::from_stmts(
+                quoted_stmts,
+                self.defs,
+                self.value_calls,
+            )));
+        }
+
+        // Built-in trait calls `Eq.eq` and `Ord.compare`.
+        if let Some((q, _)) = &c.qualifier {
+            if q == "Eq" && c.callee == "eq" && c.args.len() == 2 {
+                let a = self.eval_expr(&c.args[0].value, env)?;
+                let b = self.eval_expr(&c.args[1].value, env)?;
+                return Ok(Val::Bool(vals_equal(&a, &b)));
+            }
+            if q == "Ord" && c.callee == "compare" && c.args.len() == 2 {
+                let a = self.eval_expr(&c.args[0].value, env)?;
+                let b = self.eval_expr(&c.args[1].value, env)?;
+                let case = match vals_cmp(&a, &b) {
+                    Some(std::cmp::Ordering::Less) => "less",
+                    Some(std::cmp::Ordering::Equal) => "equal",
+                    Some(std::cmp::Ordering::Greater) => "greater",
+                    None => {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "cannot compare values during compile-time evaluation",
+                        )));
+                    }
+                };
+                return Ok(Val::Enum {
+                    case: case.to_string(),
+                    payload: None,
+                });
+            }
+            // Qualified enum case constructor `Enum.case(...)`.
+            if let Some((_, at)) = &c.qualifier
+                && self.defs.enum_with_args_at(*at, q).is_some()
+            {
+                let payload = if let Some(a) = c.args.first() {
+                    Some(Box::new(self.eval_expr(&a.value, env)?))
+                } else {
+                    None
+                };
+                return Ok(Val::Enum {
+                    case: c.callee.clone(),
+                    payload,
+                });
+            }
+        }
+
+        // Struct construction.
+        if c.qualifier.is_none()
+            && c.through.is_none()
+            && let Some((s, _)) = self.defs.struct_with_args_at(c.name_pos, &c.callee)
+        {
+            let def = &self.defs.file.structs[s];
+            let mut fields = Vec::with_capacity(def.fields.len());
+            for (idx, field) in def.fields.iter().enumerate() {
+                let val = if let Some(arg) = c
+                    .args
+                    .iter()
+                    .find(|a| a.name.as_ref().is_some_and(|(n, _)| n == &field.name))
+                    .or_else(|| c.args.get(idx).filter(|a| a.name.is_none()))
+                {
+                    self.eval_expr(&arg.value, env)?
+                } else if let Some(default) = &field.default {
+                    self.eval_expr(default, env)?
+                } else {
+                    Val::Unit
+                };
+                fields.push((field.name.clone(), val));
+            }
+            return Ok(Val::Struct { fields });
+        }
+
+        // User-defined pure function call.
+        if c.qualifier.is_none()
+            && c.through.is_none()
+            && let Some(f) = self.defs.function(c.name_pos, &c.callee)
+        {
+            let sig = &self.defs.signatures[f];
+            let func = &self.defs.file.functions[f];
+            let places = params_of(&sig.params, sig.by_position(), &c.args).ok_or_else(|| {
+                Control::Error(Error::new(
+                    c.pos,
+                    format!("could not match arguments for `{}`", func.name),
+                ))
+            })?;
+            let mut arg_vals: Vec<Option<Val>> = vec![None; sig.params.len()];
+            for (arg, at) in c.args.iter().zip(places) {
+                arg_vals[at] = Some(self.eval_expr(&arg.value, env)?);
+            }
+            for (i, slot) in arg_vals.iter_mut().enumerate() {
+                if slot.is_none()
+                    && let Some(default_expr) = &func.params[i].default
+                {
+                    *slot = Some(self.eval_expr(default_expr, &mut Vec::new())?);
+                }
+            }
+            let args: Vec<Val> = arg_vals
+                .into_iter()
+                .map(|v| v.unwrap_or(Val::Unit))
+                .collect();
+            return self.call_function(f, args, c.pos).map_err(Control::Error);
+        }
+
+        Err(Control::Error(Error::new(
+            c.pos,
+            format!(
+                "call to `{}` is not supported during compile-time code evaluation",
+                c.callee
+            ),
+        )))
+    }
+
+    /// Quotes a statement inside `code { ... }`, evaluating `run(...)` splices
+    /// and hygienically renaming locally bound names.
+    fn quote_stmt(
+        &mut self,
+        stmt: &Stmt,
+        env: &mut Vec<(String, Val)>,
+        renames: &HashMap<String, String>,
+    ) -> Result<Stmt, Control> {
+        match stmt {
+            Stmt::Define {
+                name,
+                pos,
+                var,
+                ty,
+                value,
+            } => {
+                let new_name = renames.get(name).cloned().unwrap_or_else(|| name.clone());
+                let value = self.quote_expr(value, env, renames)?;
+                Ok(Stmt::Define {
+                    name: new_name,
+                    pos: *pos,
+                    var: *var,
+                    ty: ty.clone(),
+                    value,
+                })
+            }
+            Stmt::Destructure { pattern, ty, value } => {
+                let pattern = rename_pattern(pattern, renames);
+                let value = self.quote_expr(value, env, renames)?;
+                Ok(Stmt::Destructure {
+                    pattern,
+                    ty: ty.clone(),
+                    value,
+                })
+            }
+            Stmt::Assign {
+                name,
+                pos,
+                fields,
+                at,
+                value,
+            } => {
+                let new_name = renames.get(name).cloned().unwrap_or_else(|| name.clone());
+                let at = match at {
+                    Some(pair) => Some(Box::new((
+                        self.quote_expr(&pair.0, env, renames)?,
+                        self.quote_expr(&pair.1, env, renames)?,
+                    ))),
+                    None => None,
+                };
+                let value = self.quote_expr(value, env, renames)?;
+                Ok(Stmt::Assign {
+                    name: new_name,
+                    pos: *pos,
+                    fields: fields.clone(),
+                    at,
+                    value,
+                })
+            }
+            Stmt::Expr(e) => Ok(Stmt::Expr(self.quote_expr(e, env, renames)?)),
+        }
+    }
+
+    fn quote_expr(
+        &mut self,
+        expr: &Expr,
+        env: &mut Vec<(String, Val)>,
+        renames: &HashMap<String, String>,
+    ) -> Result<Expr, Control> {
+        // `run(c)` splice inside `code { ... }`:
+        if let Expr::Call(c) = expr
+            && is_run_expr(c)
+            && c.args.len() == 1
+        {
+            let v = self.eval_expr(&c.args[0].value, env)?;
+            return match v {
+                Val::Code(cv) => Ok(cv.into_expr(c.pos)),
+                other => val_to_expr(other, c.pos).ok_or_else(|| {
+                    Control::Error(Error::new(c.pos, "`run(...)` requires a `Code[...]` value"))
+                }),
+            };
+        }
+
+        match expr {
+            Expr::Name { name, pos } => {
+                let new_name = renames.get(name).cloned().unwrap_or_else(|| name.clone());
+                Ok(Expr::Name {
+                    name: new_name,
+                    pos: *pos,
+                })
+            }
+            Expr::Call(c) => {
+                let through = match &c.through {
+                    Some(t) => Some(Box::new(self.quote_expr(t, env, renames)?)),
+                    None => None,
+                };
+                let mut args = Vec::with_capacity(c.args.len());
+                for a in &c.args {
+                    let mut a = a.clone();
+                    a.value = self.quote_expr(&a.value, env, renames)?;
+                    args.push(a);
+                }
+                // Beta-reduce immediately-invoked zero-arg lambda `({ e })()`
+                // produced by `run(first)()` into `e` directly.
+                if let Some(t) = &through
+                    && let Expr::Lambda(l) = &**t
+                    && l.params.is_empty()
+                    && args.is_empty()
+                {
+                    return Ok(stmts_to_expr(l.body.clone(), c.pos));
+                }
+                let mut new_c = c.clone();
+                new_c.through = through;
+                new_c.args = args;
+                Ok(Expr::Call(new_c))
+            }
+            Expr::Arith {
+                op,
+                left,
+                right,
+                op_pos,
+            } => Ok(Expr::Arith {
+                op: *op,
+                left: Box::new(self.quote_expr(left, env, renames)?),
+                right: Box::new(self.quote_expr(right, env, renames)?),
+                op_pos: *op_pos,
+            }),
+            Expr::Field { of, name, pos } => Ok(Expr::Field {
+                of: Box::new(self.quote_expr(of, env, renames)?),
+                name: name.clone(),
+                pos: *pos,
+            }),
+            Expr::Case { name, pos, payload } => Ok(Expr::Case {
+                name: name.clone(),
+                pos: *pos,
+                payload: match payload {
+                    Some(p) => Some(Box::new(self.quote_expr(p, env, renames)?)),
+                    None => None,
+                },
+            }),
+            Expr::Tuple { pos, items } => {
+                let mut out = Vec::with_capacity(items.len());
+                for it in items {
+                    out.push(self.quote_expr(it, env, renames)?);
+                }
+                Ok(Expr::Tuple {
+                    pos: *pos,
+                    items: out,
+                })
+            }
+            Expr::List { pos, items } => {
+                let mut out = Vec::with_capacity(items.len());
+                for it in items {
+                    out.push(self.quote_expr(it, env, renames)?);
+                }
+                Ok(Expr::List {
+                    pos: *pos,
+                    items: out,
+                })
+            }
+            Expr::Match(m) => {
+                let of = self.quote_expr(&m.of, env, renames)?;
+                let mut arms = Vec::with_capacity(m.arms.len());
+                for arm in &m.arms {
+                    let pattern = rename_pattern(&arm.pattern, renames);
+                    let mut body = Vec::with_capacity(arm.body.len());
+                    for s in &arm.body {
+                        body.push(self.quote_stmt(s, env, renames)?);
+                    }
+                    arms.push(Arm {
+                        pattern,
+                        body,
+                        end: arm.end,
+                    });
+                }
+                Ok(Expr::Match(Box::new(Match {
+                    pos: m.pos,
+                    of,
+                    arms,
+                    form: m.form,
+                    checked: m.checked.clone(),
+                })))
+            }
+            Expr::Lambda(l) => {
+                let mut body = Vec::with_capacity(l.body.len());
+                for s in &l.body {
+                    body.push(self.quote_stmt(s, env, renames)?);
+                }
+                let mut new_l = (**l).clone();
+                new_l.body = body;
+                Ok(Expr::Lambda(Box::new(new_l)))
+            }
+            Expr::Index { of, index, pos } => Ok(Expr::Index {
+                of: Box::new(self.quote_expr(of, env, renames)?),
+                index: Box::new(self.quote_expr(index, env, renames)?),
+                pos: *pos,
+            }),
+            Expr::Slice { of, from, to, pos } => Ok(Expr::Slice {
+                of: Box::new(self.quote_expr(of, env, renames)?),
+                from: match from {
+                    Some(f) => Some(Box::new(self.quote_expr(f, env, renames)?)),
+                    None => None,
+                },
+                to: match to {
+                    Some(t) => Some(Box::new(self.quote_expr(t, env, renames)?)),
+                    None => None,
+                },
+                pos: *pos,
+            }),
+            Expr::Interp { pos, parts } => {
+                let mut out = Vec::with_capacity(parts.len());
+                for part in parts {
+                    match part {
+                        Part::Text(b) => out.push(Part::Text(b.clone())),
+                        Part::Expr(e) => out.push(Part::Expr(self.quote_expr(e, env, renames)?)),
+                    }
+                }
+                Ok(Expr::Interp {
+                    pos: *pos,
+                    parts: out,
+                })
+            }
+            Expr::Return { pos, value } => Ok(Expr::Return {
+                pos: *pos,
+                value: match value {
+                    Some(v) => Some(Box::new(self.quote_expr(v, env, renames)?)),
+                    None => None,
+                },
+            }),
+            other => Ok(other.clone()),
+        }
+    }
+
+    fn match_pattern(
+        &self,
+        pattern: &Pattern,
+        val: &Val,
+        binds: &mut Vec<(String, Val)>,
+    ) -> Result<bool, Control> {
+        match pattern {
+            Pattern::Bind { name, .. } => {
+                if name != "_" {
+                    binds.push((name.clone(), val.clone()));
+                }
+                Ok(true)
+            }
+            Pattern::Number {
+                magnitude,
+                negative,
+                ..
+            } => {
+                let n = if *negative {
+                    -(*magnitude as i128)
+                } else {
+                    *magnitude as i128
+                };
+                Ok(matches!(val, Val::Int(v) if *v == n))
+            }
+            Pattern::Text { text, .. } => {
+                let s = String::from_utf8_lossy(text);
+                Ok(matches!(val, Val::Str(v) if v == s.as_ref()))
+            }
+            Pattern::Tuple { items, .. } => {
+                let Val::Tuple(vs) = val else {
+                    return Ok(false);
+                };
+                if items.len() != vs.len() {
+                    return Ok(false);
+                }
+                for (p, v) in items.iter().zip(vs) {
+                    if !self.match_pattern(p, v, binds)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Pattern::List { items, .. } => {
+                let Val::List(vs) = val else {
+                    return Ok(false);
+                };
+                if items.len() != vs.len() {
+                    return Ok(false);
+                }
+                for (p, v) in items.iter().zip(vs) {
+                    if !self.match_pattern(p, v, binds)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Pattern::Case { name, inner, .. } => match val {
+                Val::Bool(b) => Ok((*b && name == "true") || (!*b && name == "false")),
+                Val::Enum { case, payload } => {
+                    if case != name {
+                        return Ok(false);
+                    }
+                    match (inner, payload) {
+                        (None, _) => Ok(true),
+                        (Some(p), Some(v)) => self.match_pattern(p, v, binds),
+                        (Some(_), None) => Ok(false),
+                    }
+                }
+                Val::Code(cv) => {
+                    if cv.kind.0 != name {
+                        return Ok(false);
+                    }
+                    match inner {
+                        None => Ok(true),
+                        Some(p) => self.match_pattern(p, &Val::Str(cv.kind.1.clone()), binds),
+                    }
+                }
+                _ => Ok(false),
+            },
+            Pattern::Code { body, .. } => {
+                let Val::Code(cv) = val else {
+                    return Ok(false);
+                };
+                let mut code_binds: Vec<(String, CodeVal)> = Vec::new();
+                if self.match_code_stmts(body, &cv.stmts, &mut code_binds) {
+                    for (name, cv) in code_binds {
+                        binds.push((name, Val::Code(cv)));
+                    }
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+    }
+
+    fn match_code_stmts(
+        &self,
+        pat: &[Stmt],
+        target: &[Stmt],
+        binds: &mut Vec<(String, CodeVal)>,
+    ) -> bool {
+        if pat.len() != target.len() {
+            return false;
+        }
+        for (p, t) in pat.iter().zip(target) {
+            match (p, t) {
+                (Stmt::Expr(pe), Stmt::Expr(te)) => {
+                    if !self.match_code_expr(pe, te, binds) {
+                        return false;
+                    }
+                }
+                (
+                    Stmt::Define {
+                        name: pn,
+                        var: pv,
+                        value: pval,
+                        ..
+                    },
+                    Stmt::Define {
+                        name: tn,
+                        var: tv,
+                        value: tval,
+                        ..
+                    },
+                ) => {
+                    if pn != tn || pv != tv || !self.match_code_expr(pval, tval, binds) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn match_code_expr(
+        &self,
+        pat: &Expr,
+        target: &Expr,
+        binds: &mut Vec<(String, CodeVal)>,
+    ) -> bool {
+        if let Some((name, _)) = run_pattern_var(pat) {
+            if name != "_" {
+                binds.push((
+                    name.to_string(),
+                    CodeVal::from_expr(target.clone(), self.defs, self.value_calls),
+                ));
+            }
+            return true;
+        }
+        match (pat, target) {
+            (
+                Expr::Number {
+                    magnitude: pm,
+                    negative: pn,
+                    ..
+                },
+                Expr::Number {
+                    magnitude: tm,
+                    negative: tn,
+                    ..
+                },
+            ) => pm == tm && pn == tn,
+            (
+                Expr::Float {
+                    text: pt,
+                    negative: pn,
+                    ..
+                },
+                Expr::Float {
+                    text: tt,
+                    negative: tn,
+                    ..
+                },
+            ) => pt == tt && pn == tn,
+            (Expr::Text { text: pt, .. }, Expr::Text { text: tt, .. }) => pt == tt,
+            (Expr::Name { name: pn, .. }, Expr::Name { name: tn, .. }) => pn == tn,
+            (
+                Expr::Arith {
+                    op: po,
+                    left: pl,
+                    right: pr,
+                    ..
+                },
+                Expr::Arith {
+                    op: to,
+                    left: tl,
+                    right: tr,
+                    ..
+                },
+            ) => {
+                po == to
+                    && self.match_code_expr(pl, tl, binds)
+                    && self.match_code_expr(pr, tr, binds)
+            }
+            (
+                Expr::Field {
+                    of: po, name: pn, ..
+                },
+                Expr::Field {
+                    of: to, name: tn, ..
+                },
+            ) => pn == tn && self.match_code_expr(po, to, binds),
+            (
+                Expr::Case {
+                    name: pn,
+                    payload: pp,
+                    ..
+                },
+                Expr::Case {
+                    name: tn,
+                    payload: tp,
+                    ..
+                },
+            ) => {
+                pn == tn
+                    && match (pp, tp) {
+                        (None, None) => true,
+                        (Some(p), Some(t)) => self.match_code_expr(p, t, binds),
+                        _ => false,
+                    }
+            }
+            (Expr::Tuple { items: pi, .. }, Expr::Tuple { items: ti, .. })
+            | (Expr::List { items: pi, .. }, Expr::List { items: ti, .. }) => {
+                pi.len() == ti.len()
+                    && pi
+                        .iter()
+                        .zip(ti)
+                        .all(|(p, t)| self.match_code_expr(p, t, binds))
+            }
+            (
+                Expr::Index {
+                    of: po, index: pi, ..
+                },
+                Expr::Index {
+                    of: to, index: ti, ..
+                },
+            ) => self.match_code_expr(po, to, binds) && self.match_code_expr(pi, ti, binds),
+            (Expr::Call(pc), Expr::Call(tc)) => {
+                let q_eq =
+                    pc.qualifier.as_ref().map(|(q, _)| q) == tc.qualifier.as_ref().map(|(q, _)| q);
+                let through_eq = match (&pc.through, &tc.through) {
+                    (None, None) => true,
+                    (Some(p), Some(t)) => self.match_code_expr(p, t, binds),
+                    _ => false,
+                };
+                q_eq && through_eq
+                    && pc.callee == tc.callee
+                    && pc.args.len() == tc.args.len()
+                    && pc
+                        .args
+                        .iter()
+                        .zip(&tc.args)
+                        .all(|(pa, ta)| self.match_code_expr(&pa.value, &ta.value, binds))
+            }
+            (Expr::Match(pm), Expr::Match(tm)) => {
+                pm.form == tm.form
+                    && pm.arms.len() == tm.arms.len()
+                    && self.match_code_expr(&pm.of, &tm.of, binds)
+                    && pm.arms.iter().zip(&tm.arms).all(|(pa, ta)| {
+                        patterns_same_shape(&pa.pattern, &ta.pattern)
+                            && self.match_code_stmts(&pa.body, &ta.body, binds)
+                    })
+            }
+            (Expr::Lambda(pl), Expr::Lambda(tl)) => {
+                pl.params.len() == tl.params.len()
+                    && self.match_code_stmts(&pl.body, &tl.body, binds)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn patterns_same_shape(a: &Pattern, b: &Pattern) -> bool {
+    match (a, b) {
+        (Pattern::Bind { name: an, .. }, Pattern::Bind { name: bn, .. }) => an == bn,
+        (
+            Pattern::Case {
+                name: an,
+                inner: ai,
+                ..
+            },
+            Pattern::Case {
+                name: bn,
+                inner: bi,
+                ..
+            },
+        ) => {
+            an == bn
+                && match (ai, bi) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => patterns_same_shape(x, y),
+                    _ => false,
+                }
+        }
+        (
+            Pattern::Number {
+                magnitude: am,
+                negative: an,
+                ..
+            },
+            Pattern::Number {
+                magnitude: bm,
+                negative: bn,
+                ..
+            },
+        ) => am == bm && an == bn,
+        (Pattern::Text { text: at, .. }, Pattern::Text { text: bt, .. }) => at == bt,
+        (Pattern::Tuple { items: ai, .. }, Pattern::Tuple { items: bi, .. })
+        | (Pattern::List { items: ai, .. }, Pattern::List { items: bi, .. }) => {
+            ai.len() == bi.len() && ai.iter().zip(bi).all(|(x, y)| patterns_same_shape(x, y))
+        }
+        _ => false,
+    }
+}
+
+fn vals_equal(a: &Val, b: &Val) -> bool {
+    match (a, b) {
+        (Val::Int(x), Val::Int(y)) => x == y,
+        (Val::Float(x), Val::Float(y)) => x == y,
+        (Val::Bool(x), Val::Bool(y)) => x == y,
+        (Val::Str(x), Val::Str(y)) => x == y,
+        (Val::Unit, Val::Unit) => true,
+        (Val::Tuple(xs), Val::Tuple(ys)) | (Val::List(xs), Val::List(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| vals_equal(x, y))
+        }
+        (
+            Val::Enum {
+                case: ca,
+                payload: pa,
+            },
+            Val::Enum {
+                case: cb,
+                payload: pb,
+            },
+        ) => {
+            ca == cb
+                && match (pa, pb) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => vals_equal(x, y),
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
+fn vals_cmp(a: &Val, b: &Val) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (Val::Int(x), Val::Int(y)) => Some(x.cmp(y)),
+        (Val::Float(x), Val::Float(y)) => x.partial_cmp(y),
+        (Val::Str(x), Val::Str(y)) => Some(x.cmp(y)),
+        _ => None,
+    }
+}
+
+fn val_to_string(v: &Val) -> String {
+    match v {
+        Val::Int(n) => n.to_string(),
+        Val::Float(f) => f.to_string(),
+        Val::Bool(b) => b.to_string(),
+        Val::Str(s) => s.clone(),
+        Val::Unit => "()".to_string(),
+        Val::Code(cv) => cv.kind.1.clone(),
+        _ => String::new(),
+    }
+}
+
+fn val_to_expr(v: Val, pos: Pos) -> Option<Expr> {
+    Some(match v {
+        Val::Int(n) => Expr::Number {
+            text: n.unsigned_abs().to_string(),
+            magnitude: n.unsigned_abs(),
+            negative: n < 0,
+            pos,
+        },
+        Val::Bool(b) => Expr::Name {
+            name: if b { "true" } else { "false" }.to_string(),
+            pos,
+        },
+        Val::Str(s) => Expr::Text {
+            text: s.into_bytes(),
+            pos,
+        },
+        Val::Unit => Expr::Tuple {
+            pos,
+            items: Vec::new(),
+        },
+        Val::Tuple(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for it in items {
+                out.push(val_to_expr(it, pos)?);
+            }
+            Expr::Tuple { pos, items: out }
+        }
+        Val::Code(cv) => cv.into_expr(pos),
+        _ => return None,
+    })
+}
+
+/// Collects all local variable names bound inside `stmts` (outside `run(...)`)
+/// and assigns each a fresh hygienic name `name@code@<hid>`.
+fn collect_local_bindings(stmts: &[Stmt], hid: usize, renames: &mut HashMap<String, String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Define { name, .. } => {
+                if name != "_" {
+                    renames
+                        .entry(name.clone())
+                        .or_insert_with(|| format!("{name}@code@{hid}"));
+                }
+            }
+            Stmt::Destructure { pattern, .. } => {
+                collect_pattern_bindings(pattern, hid, renames);
+            }
+            Stmt::Expr(e) => collect_expr_bindings(e, hid, renames),
+            Stmt::Assign { .. } => {}
+        }
+    }
+}
+
+fn collect_pattern_bindings(pattern: &Pattern, hid: usize, renames: &mut HashMap<String, String>) {
+    match pattern {
+        Pattern::Bind { name, .. } => {
+            if name != "_" {
+                renames
+                    .entry(name.clone())
+                    .or_insert_with(|| format!("{name}@code@{hid}"));
+            }
+        }
+        Pattern::Case { inner: Some(p), .. } => collect_pattern_bindings(p, hid, renames),
+        Pattern::Tuple { items, .. } | Pattern::List { items, .. } => {
+            for p in items {
+                collect_pattern_bindings(p, hid, renames);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_expr_bindings(expr: &Expr, hid: usize, renames: &mut HashMap<String, String>) {
+    if let Expr::Call(c) = expr
+        && is_run_expr(c)
+    {
+        return;
+    }
+    match expr {
+        Expr::Match(m) => {
+            collect_expr_bindings(&m.of, hid, renames);
+            for arm in &m.arms {
+                collect_pattern_bindings(&arm.pattern, hid, renames);
+                collect_local_bindings(&arm.body, hid, renames);
+            }
+        }
+        Expr::Lambda(l) => {
+            for (p_name, _) in &l.params {
+                if p_name != "_" {
+                    renames
+                        .entry(p_name.clone())
+                        .or_insert_with(|| format!("{p_name}@code@{hid}"));
+                }
+            }
+            collect_local_bindings(&l.body, hid, renames);
+        }
+        _ => {}
+    }
+}
+
+fn rename_pattern(pattern: &Pattern, renames: &HashMap<String, String>) -> Pattern {
+    match pattern {
+        Pattern::Bind { name, pos, var } => Pattern::Bind {
+            name: renames.get(name).cloned().unwrap_or_else(|| name.clone()),
+            pos: *pos,
+            var: *var,
+        },
+        Pattern::Case {
+            qualifier,
+            name,
+            pos,
+            inner,
+        } => Pattern::Case {
+            qualifier: qualifier.clone(),
+            name: name.clone(),
+            pos: *pos,
+            inner: inner.as_ref().map(|p| Box::new(rename_pattern(p, renames))),
+        },
+        Pattern::Tuple { pos, items } => Pattern::Tuple {
+            pos: *pos,
+            items: items.iter().map(|p| rename_pattern(p, renames)).collect(),
+        },
+        Pattern::List { pos, items } => Pattern::List {
+            pos: *pos,
+            items: items.iter().map(|p| rename_pattern(p, renames)).collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Finds the `Call` at `target_pos` inside `stmts`.
+fn find_call_in_stmts(stmts: &[Stmt], target_pos: Pos) -> Option<&Call> {
+    for stmt in stmts {
+        let found = match stmt {
+            Stmt::Define { value, .. } | Stmt::Destructure { value, .. } => {
+                find_call_in_expr(value, target_pos)
+            }
+            Stmt::Assign { at, value, .. } => at
+                .as_deref()
+                .and_then(|(a, b)| {
+                    find_call_in_expr(a, target_pos).or_else(|| find_call_in_expr(b, target_pos))
+                })
+                .or_else(|| find_call_in_expr(value, target_pos)),
+            Stmt::Expr(e) => find_call_in_expr(e, target_pos),
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+fn find_call_in_expr(expr: &Expr, target_pos: Pos) -> Option<&Call> {
+    match expr {
+        Expr::Call(c) => {
+            if c.pos == target_pos {
+                return Some(c);
+            }
+            if let Some(t) = &c.through
+                && let Some(found) = find_call_in_expr(t, target_pos)
+            {
+                return Some(found);
+            }
+            for a in &c.args {
+                if let Some(found) = find_call_in_expr(&a.value, target_pos) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Expr::Arith { left, right, .. } => {
+            find_call_in_expr(left, target_pos).or_else(|| find_call_in_expr(right, target_pos))
+        }
+        Expr::Field { of, .. } => find_call_in_expr(of, target_pos),
+        Expr::Case { payload, .. } => payload
+            .as_deref()
+            .and_then(|p| find_call_in_expr(p, target_pos)),
+        Expr::Tuple { items, .. } | Expr::List { items, .. } => {
+            items.iter().find_map(|i| find_call_in_expr(i, target_pos))
+        }
+        Expr::Match(m) => find_call_in_expr(&m.of, target_pos).or_else(|| {
+            m.arms
+                .iter()
+                .find_map(|a| find_call_in_stmts(&a.body, target_pos))
+        }),
+        Expr::Lambda(l) => find_call_in_stmts(&l.body, target_pos),
+        Expr::Index { of, index, .. } => {
+            find_call_in_expr(of, target_pos).or_else(|| find_call_in_expr(index, target_pos))
+        }
+        Expr::Slice { of, from, to, .. } => find_call_in_expr(of, target_pos)
+            .or_else(|| {
+                from.as_deref()
+                    .and_then(|e| find_call_in_expr(e, target_pos))
+            })
+            .or_else(|| to.as_deref().and_then(|e| find_call_in_expr(e, target_pos))),
+        Expr::Loop(l) => l
+            .range
+            .as_ref()
+            .and_then(|r| {
+                find_call_in_expr(&r.from, target_pos)
+                    .or_else(|| find_call_in_expr(&r.to, target_pos))
+            })
+            .or_else(|| {
+                l.over
+                    .as_ref()
+                    .and_then(|o| find_call_in_expr(&o.value, target_pos))
+            })
+            .or_else(|| find_call_in_stmts(&l.body, target_pos)),
+        Expr::For(f) => find_call_in_stmts(&f.round.body, target_pos),
+        Expr::Interp { parts, .. } => parts.iter().find_map(|p| match p {
+            Part::Expr(e) => find_call_in_expr(e, target_pos),
+            Part::Text(_) => None,
+        }),
+        Expr::Return { value, .. } => value
+            .as_deref()
+            .and_then(|v| find_call_in_expr(v, target_pos)),
+        _ => None,
+    }
+}
+
+/// Replaces the `Expr::Call` at `target_pos` inside `stmts` with `replacement`.
+fn replace_call_in_stmts(stmts: &mut [Stmt], target_pos: Pos, replacement: &Expr) -> bool {
+    for stmt in stmts {
+        let done = match stmt {
+            Stmt::Define { value, .. } | Stmt::Destructure { value, .. } => {
+                replace_call_in_expr(value, target_pos, replacement)
+            }
+            Stmt::Assign { at, value, .. } => {
+                let mut hit = false;
+                if let Some(at) = at {
+                    hit |= replace_call_in_expr(&mut at.0, target_pos, replacement);
+                    hit |= replace_call_in_expr(&mut at.1, target_pos, replacement);
+                }
+                hit || replace_call_in_expr(value, target_pos, replacement)
+            }
+            Stmt::Expr(e) => replace_call_in_expr(e, target_pos, replacement),
+        };
+        if done {
+            return true;
+        }
+    }
+    false
+}
+
+fn replace_call_in_expr(expr: &mut Expr, target_pos: Pos, replacement: &Expr) -> bool {
+    if let Expr::Call(c) = expr
+        && c.pos == target_pos
+    {
+        *expr = replacement.clone();
+        return true;
+    }
+    match expr {
+        Expr::Call(c) => {
+            if let Some(t) = &mut c.through
+                && replace_call_in_expr(t, target_pos, replacement)
+            {
+                return true;
+            }
+            for a in &mut c.args {
+                if replace_call_in_expr(&mut a.value, target_pos, replacement) {
+                    return true;
+                }
+            }
+            false
+        }
+        Expr::Arith { left, right, .. } => {
+            replace_call_in_expr(left, target_pos, replacement)
+                || replace_call_in_expr(right, target_pos, replacement)
+        }
+        Expr::Field { of, .. } => replace_call_in_expr(of, target_pos, replacement),
+        Expr::Case { payload, .. } => payload
+            .as_deref_mut()
+            .is_some_and(|p| replace_call_in_expr(p, target_pos, replacement)),
+        Expr::Tuple { items, .. } | Expr::List { items, .. } => items
+            .iter_mut()
+            .any(|i| replace_call_in_expr(i, target_pos, replacement)),
+        Expr::Match(m) => {
+            replace_call_in_expr(&mut m.of, target_pos, replacement)
+                || m.arms
+                    .iter_mut()
+                    .any(|a| replace_call_in_stmts(&mut a.body, target_pos, replacement))
+        }
+        Expr::Lambda(l) => replace_call_in_stmts(&mut l.body, target_pos, replacement),
+        Expr::Index { of, index, .. } => {
+            replace_call_in_expr(of, target_pos, replacement)
+                || replace_call_in_expr(index, target_pos, replacement)
+        }
+        Expr::Slice { of, from, to, .. } => {
+            replace_call_in_expr(of, target_pos, replacement)
+                || from
+                    .as_deref_mut()
+                    .is_some_and(|e| replace_call_in_expr(e, target_pos, replacement))
+                || to
+                    .as_deref_mut()
+                    .is_some_and(|e| replace_call_in_expr(e, target_pos, replacement))
+        }
+        Expr::Loop(l) => {
+            l.range.as_mut().is_some_and(|r| {
+                replace_call_in_expr(&mut r.from, target_pos, replacement)
+                    || replace_call_in_expr(&mut r.to, target_pos, replacement)
+            }) || l
+                .over
+                .as_mut()
+                .is_some_and(|o| replace_call_in_expr(&mut o.value, target_pos, replacement))
+                || replace_call_in_stmts(&mut l.body, target_pos, replacement)
+        }
+        Expr::For(f) => replace_call_in_stmts(&mut f.round.body, target_pos, replacement),
+        Expr::Interp { parts, .. } => parts.iter_mut().any(|p| match p {
+            Part::Expr(e) => replace_call_in_expr(e, target_pos, replacement),
+            Part::Text(_) => false,
+        }),
+        Expr::Return { value, .. } => value
+            .as_deref_mut()
+            .is_some_and(|v| replace_call_in_expr(v, target_pos, replacement)),
+        _ => false,
+    }
+}
+
+fn next_pos(line: usize, counter: &mut usize) -> Pos {
+    *counter += 1;
+    Pos {
+        line,
+        col: MADE_CODE + *counter,
+    }
+}
+
+/// Assigns fresh unique synthetic positions on `line` (preserving the caller's
+/// module number) to every node in a spliced expression.
+fn freshen_positions(expr: &mut Expr, line: usize, counter: &mut usize) {
+    match expr {
+        Expr::Text { pos, .. }
+        | Expr::Number { pos, .. }
+        | Expr::Float { pos, .. }
+        | Expr::Name { pos, .. }
+        | Expr::Break { pos }
+        | Expr::Hole { pos, .. }
+        | Expr::Unbuilt { pos } => *pos = next_pos(line, counter),
+        Expr::Interp { pos, parts } => {
+            *pos = next_pos(line, counter);
+            for p in parts {
+                if let Part::Expr(e) = p {
+                    freshen_positions(e, line, counter);
+                }
+            }
+        }
+        Expr::Call(c) => {
+            c.pos = next_pos(line, counter);
+            c.name_pos = next_pos(line, counter);
+            if let Some(q) = &mut c.qualifier {
+                q.1 = next_pos(line, counter);
+            }
+            if let Some(t) = &mut c.through {
+                freshen_positions(t, line, counter);
+            }
+            for a in &mut c.args {
+                freshen_positions(&mut a.value, line, counter);
+            }
+            c.end = next_pos(line, counter);
+        }
+        Expr::Arith {
+            left,
+            right,
+            op_pos,
+            ..
+        } => {
+            freshen_positions(left, line, counter);
+            *op_pos = next_pos(line, counter);
+            freshen_positions(right, line, counter);
+        }
+        Expr::Field { of, pos, .. } => {
+            freshen_positions(of, line, counter);
+            *pos = next_pos(line, counter);
+        }
+        Expr::Case { pos, payload, .. } => {
+            *pos = next_pos(line, counter);
+            if let Some(p) = payload {
+                freshen_positions(p, line, counter);
+            }
+        }
+        Expr::Tuple { pos, items } | Expr::List { pos, items } => {
+            *pos = next_pos(line, counter);
+            for it in items {
+                freshen_positions(it, line, counter);
+            }
+        }
+        Expr::Match(m) => {
+            m.pos = next_pos(line, counter);
+            freshen_positions(&mut m.of, line, counter);
+            for arm in &mut m.arms {
+                freshen_pattern(&mut arm.pattern, line, counter);
+                for s in &mut arm.body {
+                    freshen_stmt(s, line, counter);
+                }
+                arm.end = next_pos(line, counter);
+            }
+        }
+        Expr::Lambda(l) => {
+            l.pos = next_pos(line, counter);
+            for s in &mut l.body {
+                freshen_stmt(s, line, counter);
+            }
+            l.end = next_pos(line, counter);
+        }
+        Expr::Index { of, index, pos } => {
+            *pos = next_pos(line, counter);
+            freshen_positions(of, line, counter);
+            freshen_positions(index, line, counter);
+        }
+        Expr::Slice { of, from, to, pos } => {
+            *pos = next_pos(line, counter);
+            freshen_positions(of, line, counter);
+            if let Some(f) = from {
+                freshen_positions(f, line, counter);
+            }
+            if let Some(t) = to {
+                freshen_positions(t, line, counter);
+            }
+        }
+        Expr::Loop(l) => {
+            l.pos = next_pos(line, counter);
+            if let Some(r) = &mut l.range {
+                freshen_positions(&mut r.from, line, counter);
+                freshen_positions(&mut r.to, line, counter);
+            }
+            if let Some(o) = &mut l.over {
+                freshen_positions(&mut o.value, line, counter);
+            }
+            for s in &mut l.body {
+                freshen_stmt(s, line, counter);
+            }
+        }
+        Expr::For(f) => {
+            f.round.pos = next_pos(line, counter);
+            for s in &mut f.round.body {
+                freshen_stmt(s, line, counter);
+            }
+        }
+        Expr::Return { pos, value } => {
+            *pos = next_pos(line, counter);
+            if let Some(v) = value {
+                freshen_positions(v, line, counter);
+            }
+        }
+    }
+}
+
+fn freshen_stmt(stmt: &mut Stmt, line: usize, counter: &mut usize) {
+    match stmt {
+        Stmt::Define { pos, value, .. } => {
+            *pos = next_pos(line, counter);
+            freshen_positions(value, line, counter);
+        }
+        Stmt::Destructure { pattern, value, .. } => {
+            freshen_pattern(pattern, line, counter);
+            freshen_positions(value, line, counter);
+        }
+        Stmt::Assign { pos, at, value, .. } => {
+            *pos = next_pos(line, counter);
+            if let Some(at) = at {
+                freshen_positions(&mut at.0, line, counter);
+                freshen_positions(&mut at.1, line, counter);
+            }
+            freshen_positions(value, line, counter);
+        }
+        Stmt::Expr(e) => freshen_positions(e, line, counter),
+    }
+}
+
+fn freshen_pattern(pattern: &mut Pattern, line: usize, counter: &mut usize) {
+    match pattern {
+        Pattern::Bind { pos, var, .. } => {
+            *pos = next_pos(line, counter);
+            if let Some(v) = var {
+                *v = next_pos(line, counter);
+            }
+        }
+        Pattern::Case {
+            qualifier,
+            pos,
+            inner,
+            ..
+        } => {
+            *pos = next_pos(line, counter);
+            if let Some(q) = qualifier {
+                q.1 = next_pos(line, counter);
+            }
+            if let Some(p) = inner {
+                freshen_pattern(p, line, counter);
+            }
+        }
+        Pattern::Tuple { pos, items } | Pattern::List { pos, items } => {
+            *pos = next_pos(line, counter);
+            for p in items {
+                freshen_pattern(p, line, counter);
+            }
+        }
+        Pattern::Number { pos, .. } | Pattern::Text { pos, .. } => *pos = next_pos(line, counter),
+        Pattern::Code { pos, body } => {
+            *pos = next_pos(line, counter);
+            for s in body {
+                freshen_stmt(s, line, counter);
+            }
+        }
+    }
+}

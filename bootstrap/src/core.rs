@@ -254,6 +254,24 @@ pub enum Kind {
     Done(Vec<Term>),
 }
 
+impl Kind {
+    /// The case name of this node in the prelude's `Code[T]` enum.
+    pub fn case_name(&self) -> &'static str {
+        match self {
+            Kind::Lit(_) => "literal",
+            Kind::Name(_) => "name",
+            Kind::Call { .. } => "call",
+            Kind::Apply { .. } => "apply",
+            Kind::Lambda { .. } => "fn",
+            Kind::Bind { .. } => "bind",
+            Kind::Make(..) => "make",
+            Kind::Field { .. } => "field",
+            Kind::Choose { .. } => "match",
+            Kind::Loop { .. } | Kind::Next(_) | Kind::Done(_) => "loop",
+        }
+    }
+}
+
 /// What a `loop` takes a value from in each round.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
