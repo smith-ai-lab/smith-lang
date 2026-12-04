@@ -1,11 +1,11 @@
 //! Tests for `std.autodiff` (`grad` and `value_and_grad`) implemented in pure
 //! Smith over `Code[T]`.
 
-use smith::lower;
 use smith::scalar::{self, Outcome};
+use smith::{check, lower};
 
 use crate::Test;
-use crate::generate::{Gen, check};
+use crate::generate::{Gen, check as prop_check};
 
 pub const ONCE: &[Test] = &[
     ("grad_named_scalar_f32_and_f64", grad_named_scalar_f32_and_f64),
@@ -29,6 +29,26 @@ pub const ONCE: &[Test] = &[
     (
         "grad_helper_calls_bindings_and_branches",
         grad_helper_calls_bindings_and_branches,
+    ),
+    (
+        "grad_rejects_non_differentiable_calls_early_return_and_loop",
+        grad_rejects_non_differentiable_calls_early_return_and_loop,
+    ),
+    (
+        "grad_struct_and_tuple_if_branches",
+        grad_struct_and_tuple_if_branches,
+    ),
+    (
+        "value_and_grad_preserves_f32_on_constant_fn",
+        value_and_grad_preserves_f32_on_constant_fn,
+    ),
+    (
+        "grad_preserves_integer_zero_arithmetic",
+        grad_preserves_integer_zero_arithmetic,
+    ),
+    (
+        "grad_code_eval_block_lexical_scoping",
+        grad_code_eval_block_lexical_scoping,
     ),
     (
         "property_grad_and_value_and_grad_match_finite_differences",
@@ -393,7 +413,7 @@ fn gen_case(g: &mut Gen) -> DiffCase {
 }
 
 fn property_grad_and_value_and_grad_match_finite_differences() {
-    check(0xAD1F_F001, 12, gen_case, |case| {
+    prop_check(0xAD1F_F001, 12, gen_case, |case| {
         let body = case.expr.to_smith();
         let x = case.x;
         let source = format!(
@@ -429,4 +449,176 @@ fn main() <Console, Alloc> {{
         assert_close(gx, fd, grad_tol, "grad(f)(x) vs finite diff");
         assert_close(vg, gx, 1e-9 * (1.0 + gx.abs()), "value_and_grad grad vs grad");
     });
+}
+
+fn grad_rejects_non_differentiable_calls_early_return_and_loop() {
+    let sin_call = r#"use std.autodiff (grad)
+use std.float (sin)
+
+fn f(x: f64) -> f64 { sin(x) }
+
+fn main() {
+  g = grad(f)
+  _ = g(1.0)
+}
+"#;
+    let errs = check(sin_call.as_bytes()).expect_err("non-differentiable call sin(x) must fail");
+    assert!(
+        errs.iter().any(|e| e.message.contains("sin")),
+        "expected error mentioning `sin`, got: {errs:?}"
+    );
+
+    let early_return = r#"use std.autodiff (grad)
+
+fn f(x: f64) -> f64 {
+  if x > 0.0 { return x * x }
+  x
+}
+
+fn main() {
+  g = grad(f)
+  _ = g(2.0)
+}
+"#;
+    let errs = check(early_return.as_bytes()).expect_err("early return in grad must fail");
+    assert!(
+        errs.iter().any(|e| e.message.contains("return")),
+        "expected error mentioning `return`, got: {errs:?}"
+    );
+
+    let with_loop = r#"use std.autodiff (grad)
+
+fn f(x: f64) -> f64 {
+  mut acc: f64 = 0.0
+  loop _ in 0..3 {
+    acc = acc + x
+  }
+  acc
+}
+
+fn main() {
+  g = grad(f)
+  _ = g(2.0)
+}
+"#;
+    let errs = check(with_loop.as_bytes()).expect_err("loop in grad must fail");
+    assert!(
+        errs.iter().any(|e| e.message.contains("loop")),
+        "expected error mentioning `loop`, got: {errs:?}"
+    );
+}
+
+fn grad_struct_and_tuple_if_branches() {
+    let source = r#"use std.autodiff (grad)
+use std.console (Console, print)
+
+struct Point {
+  x: f64
+  y: f64
+}
+
+fn branch_point(x: f64) -> f64 {
+  p = if x > 0.0 { Point(x: x, y: 2.0 * x) } else { Point(x: 0.0, y: x) }
+  p.x + p.y
+}
+
+fn branch_tuple(x: f64) -> f64 {
+  (a, b) = if x > 0.0 {
+    r = (x * x, 2.0 * x)
+    r
+  } else {
+    r = (x, 3.0 * x)
+    r
+  }
+  a + b
+}
+
+fn main() <Console, Alloc> {
+  gp = grad(branch_point)
+  gt = grad(branch_tuple)
+  print("{gp(1.0)}")
+  print("{gp(-1.0)}")
+  print("{gt(2.0)}")
+  print("{gt(-2.0)}")
+}
+"#;
+    let vals = parse_floats(&eval_output(source));
+    assert_eq!(vals.len(), 4);
+    assert_close(vals[0], 3.0, 1e-12, "branch_point'(1.0)");
+    assert_close(vals[1], 1.0, 1e-12, "branch_point'(-1.0)");
+    assert_close(vals[2], 6.0, 1e-12, "branch_tuple'(2.0)");
+    assert_close(vals[3], 4.0, 1e-12, "branch_tuple'(-2.0)");
+}
+
+fn value_and_grad_preserves_f32_on_constant_fn() {
+    let source = r#"use std.autodiff (value_and_grad)
+use std.console (Console, print)
+
+fn c(p: f32) -> f32 { 5.0 }
+
+fn check_f32(a: f32, b: f32) -> f32 { a + b }
+
+fn main() <Console, Alloc> {
+  x: f32 = 3.0
+  (v, g) = value_and_grad(x, c)
+  print("{check_f32(v, g)}")
+  print("{v}")
+  print("{g}")
+}
+"#;
+    let vals = parse_floats(&eval_output(source));
+    assert_eq!(vals.len(), 3);
+    assert_close(vals[0], 5.0, 1e-5, "check_f32(v, g)");
+    assert_close(vals[1], 5.0, 1e-5, "v");
+    assert_close(vals[2], 0.0, 1e-5, "g");
+}
+
+fn grad_preserves_integer_zero_arithmetic() {
+    let source = r#"use std.autodiff (grad)
+use std.console (Console, print)
+
+fn f(x: f64, n: i32) -> f64 {
+  k = 0 + n
+  if k > 0 { x * x } else { x }
+}
+
+fn main() <Console, Alloc> {
+  g = grad(f)
+  print("{g(3.0, 1)}")
+  print("{g(3.0, 0)}")
+}
+"#;
+    let vals = parse_floats(&eval_output(source));
+    assert_eq!(vals.len(), 2);
+    assert_close(vals[0], 6.0, 1e-12, "g(3.0, 1)");
+    assert_close(vals[1], 1.0, 1e-12, "g(3.0, 0)");
+}
+
+fn grad_code_eval_block_lexical_scoping() {
+    let source = r#"use std.console (Console, print)
+
+fn pick(c: Code[i32]) -> Code[i32] {
+  x: i32 = 10
+  _ = if true {
+    y: i32 = 99
+    y
+  } else {
+    0
+  }
+  _ = match 1 {
+    1 {
+      z: i32 = 42
+      z
+    }
+    _ { 0 }
+  }
+  if x == 10 { c } else { code { 0 } }
+}
+
+fn main() <Console, Alloc> {
+  v: i32 = 7
+  print("{pick(v)}")
+}
+"#;
+    assert_eq!(eval_output(source).trim(), "7");
 }
