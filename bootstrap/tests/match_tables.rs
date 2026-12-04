@@ -33,6 +33,10 @@ pub const ONCE: &[Test] = &[
         "generated_integer_matches_agree_with_sequential_model_on_evaluator_and_arm64",
         generated_integer_matches_agree_with_sequential_model_on_evaluator_and_arm64,
     ),
+    (
+        "chained_constant_switches_preserve_ssa_dominance",
+        chained_constant_switches_preserve_ssa_dominance,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -618,4 +622,203 @@ fn generated_integer_matches_agree_with_sequential_model_on_runnable_targets() {
             crate::webassembly::agree(&passed);
         }
     });
+}
+
+/// Regression test for stale `consts` tracking in `scalar::lookup`: when an
+/// earlier block `b1` lowers a same-constant switch by emitting a fresh
+/// `Op::Constant`, a later block `b2 > b1` whose switch targets `b1` must not
+/// reuse `b1`'s newly emitted constant SSA value across non-dominating blocks.
+fn chained_constant_switches_preserve_ssa_dominance() {
+    use smith::scalar::{Bits, Block, Function, Instruction, Jump, Place, Program, System, Type, Value};
+
+    // Helper function:
+    //   block 0 (x: u8, y: u8) -> jump block 2
+    //   block 1: switch x [3, 3, 3, 3]
+    //   block 2: switch y [1, 1, 1, 1]
+    //   block 3: %c = const 42 : u8; return %c
+    let helper = Function {
+        types: vec![Type::Int(Bits::B8), Type::Int(Bits::B8), Type::Int(Bits::B8)],
+        results: vec![Type::Int(Bits::B8)],
+        blocks: vec![
+            Block {
+                params: vec![Value(0), Value(1)],
+                instructions: vec![],
+                end: End::Jump(Jump {
+                    block: 2,
+                    args: vec![],
+                }),
+            },
+            Block {
+                params: vec![],
+                instructions: vec![],
+                end: End::Switch {
+                    on: Value(0),
+                    jumps: vec![
+                        Jump { block: 3, args: vec![] },
+                        Jump { block: 3, args: vec![] },
+                        Jump { block: 3, args: vec![] },
+                        Jump { block: 3, args: vec![] },
+                    ],
+                },
+            },
+            Block {
+                params: vec![],
+                instructions: vec![],
+                end: End::Switch {
+                    on: Value(1),
+                    jumps: vec![
+                        Jump { block: 1, args: vec![] },
+                        Jump { block: 1, args: vec![] },
+                        Jump { block: 1, args: vec![] },
+                        Jump { block: 1, args: vec![] },
+                    ],
+                },
+            },
+            Block {
+                params: vec![],
+                instructions: vec![Instruction {
+                    results: vec![Value(2)],
+                    op: Op::Constant(Constant::Int(42)),
+                    at: Place::NONE,
+                }],
+                end: End::Return(vec![Value(2)]),
+            },
+        ],
+        cold: false,
+        name: "chained".to_string(),
+    };
+
+    let main = Function {
+        types: vec![Type::Int(Bits::B8), Type::Int(Bits::B8), Type::Int(Bits::B8)],
+        results: vec![],
+        blocks: vec![Block {
+            params: vec![],
+            instructions: vec![
+                Instruction {
+                    results: vec![Value(0)],
+                    op: Op::Constant(Constant::Int(0)),
+                    at: Place::NONE,
+                },
+                Instruction {
+                    results: vec![Value(1)],
+                    op: Op::Constant(Constant::Int(0)),
+                    at: Place::NONE,
+                },
+                Instruction {
+                    results: vec![Value(2)],
+                    op: Op::Call {
+                        function: 0,
+                        args: vec![Value(0), Value(1)],
+                    },
+                    at: Place::NONE,
+                },
+                Instruction {
+                    results: vec![],
+                    op: Op::System {
+                        call: System::Exit,
+                        args: vec![Value(2)],
+                    },
+                    at: Place::NONE,
+                },
+            ],
+            end: End::Return(vec![]),
+        }],
+        cold: false,
+        name: "main".to_string(),
+    };
+
+    let program = Program {
+        data: vec![],
+        functions: vec![helper, main],
+        main: 1,
+    };
+    assert_eq!(scalar::check(&program), Ok(()));
+    assert_eq!(scalar::run(&program).status, 42);
+
+    let removed = scalar::remove(program.clone());
+    assert_eq!(scalar::check(&removed), Ok(()));
+    assert_eq!(scalar::run(&removed).status, 42);
+
+    let passed = scalar::passes(&program);
+    assert_eq!(scalar::check(&passed), Ok(()));
+    assert_eq!(scalar::run(&passed).status, 42);
+
+    // Non-collapsible variant where block 1 (`switch x [3, 4, 3, 4]`) and
+    // block 2 (`switch y [1, 3, 4, 1]`) both survive `collapse` and reach
+    // `lookup::transform` in the same pass.
+    let chained = Function {
+        types: vec![
+            Type::Int(Bits::B8),
+            Type::Int(Bits::B8),
+            Type::Int(Bits::B8),
+            Type::Int(Bits::B8),
+        ],
+        results: vec![Type::Int(Bits::B8)],
+        blocks: vec![
+            Block {
+                params: vec![Value(0), Value(1)],
+                instructions: vec![],
+                end: End::Jump(Jump {
+                    block: 2,
+                    args: vec![],
+                }),
+            },
+            Block {
+                params: vec![],
+                instructions: vec![],
+                end: End::Switch {
+                    on: Value(0),
+                    jumps: vec![
+                        Jump { block: 3, args: vec![] },
+                        Jump { block: 4, args: vec![] },
+                        Jump { block: 3, args: vec![] },
+                        Jump { block: 4, args: vec![] },
+                    ],
+                },
+            },
+            Block {
+                params: vec![],
+                instructions: vec![],
+                end: End::Switch {
+                    on: Value(1),
+                    jumps: vec![
+                        Jump { block: 1, args: vec![] },
+                        Jump { block: 3, args: vec![] },
+                        Jump { block: 4, args: vec![] },
+                        Jump { block: 1, args: vec![] },
+                    ],
+                },
+            },
+            Block {
+                params: vec![],
+                instructions: vec![Instruction {
+                    results: vec![Value(2)],
+                    op: Op::Constant(Constant::Int(42)),
+                    at: Place::NONE,
+                }],
+                end: End::Return(vec![Value(2)]),
+            },
+            Block {
+                params: vec![],
+                instructions: vec![Instruction {
+                    results: vec![Value(3)],
+                    op: Op::Constant(Constant::Int(42)),
+                    at: Place::NONE,
+                }],
+                end: End::Return(vec![Value(3)]),
+            },
+        ],
+        cold: false,
+        name: "chained_distinct".to_string(),
+    };
+    let program2 = Program {
+        data: vec![],
+        functions: vec![chained, program.functions[1].clone()],
+        main: 1,
+    };
+    assert_eq!(scalar::check(&program2), Ok(()));
+    let removed2 = scalar::remove(program2.clone());
+    assert_eq!(scalar::check(&removed2), Ok(()));
+    assert_eq!(max_switch_arms(&removed2), 0);
+    assert_eq!(scalar::run(&removed2).status, 42);
 }
