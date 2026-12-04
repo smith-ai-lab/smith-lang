@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use smith::diag::Error;
 use smith::scalar::{self, Bits, Builder, Constant, Op, Outcome, Type, Value};
 use smith::target::Target;
+use smith::target::alloc::{self, Kinds, Registers};
+use smith::work::alloc_steps;
 use smith::{compile, lower};
 
 use crate::Test;
@@ -30,6 +32,10 @@ use crate::tries;
 use crate::tuples;
 
 pub const ONCE: &[Test] = &[
+    (
+        "the_register_allocator_takes_steps_in_proportion_to_the_values_alive_together",
+        the_register_allocator_takes_steps_in_proportion_to_the_values_alive_together,
+    ),
     (
         "a_test_that_does_not_depend_on_the_machine_may_not_run_an_executable_the_fingerprint_would_not_hold",
         a_test_that_does_not_depend_on_the_machine_may_not_run_an_executable_the_fingerprint_would_not_hold,
@@ -232,16 +238,16 @@ pub const MACHINE: &[Test] = &[
         a_jump_gives_a_block_its_parameters_as_if_all_were_copied_at_once,
     ),
     (
-        "a_function_with_a_frame_of_6_pages_does_what_the_evaluator_says",
-        a_function_with_a_frame_of_6_pages_does_what_the_evaluator_says,
+        "a_function_with_a_frame_of_12_pages_does_what_the_evaluator_says",
+        a_function_with_a_frame_of_12_pages_does_what_the_evaluator_says,
     ),
     (
-        "a_function_with_a_frame_of_any_size_up_to_6_pages_does_what_the_evaluator_says_part_1_of_2",
-        || a_function_with_a_frame_of_any_size_up_to_6_pages_does_what_the_evaluator_says(0),
+        "a_function_with_a_frame_of_any_size_up_to_12_pages_does_what_the_evaluator_says_part_1_of_2",
+        || a_function_with_a_frame_of_any_size_up_to_12_pages_does_what_the_evaluator_says(0),
     ),
     (
-        "a_function_with_a_frame_of_any_size_up_to_6_pages_does_what_the_evaluator_says_part_2_of_2",
-        || a_function_with_a_frame_of_any_size_up_to_6_pages_does_what_the_evaluator_says(1),
+        "a_function_with_a_frame_of_any_size_up_to_12_pages_does_what_the_evaluator_says_part_2_of_2",
+        || a_function_with_a_frame_of_any_size_up_to_12_pages_does_what_the_evaluator_says(1),
     ),
     (
         "a_call_gives_its_arguments_and_takes_its_results_as_if_all_were_copied_at_once",
@@ -860,12 +866,8 @@ fn a_jump_gives_a_block_its_parameters_as_if_all_were_copied_at_once() {
 /// A function holds as many values at once as it takes to need a frame of
 /// some pages, and writes them. A system that gives a program its stack one
 /// page at a time must have the frame reserved a page at a time, so that no
-/// page is passed over. The frame is 6 pages in the first test, and any size
-/// up to that in the other two. A probe that skipped a page
-/// is caught by any frame of two pages or more, and 6 keeps the test well
-/// under the limit, because the allocator takes time that grows faster than
-/// the number of values the function holds: 12 pages took about 230 ms to
-/// build, and 6 take a small part of that.
+/// page is passed over. The frame is 12 pages in the first test, and any size
+/// up to that in the other two.
 fn a_frame_of_pages_does_what_the_evaluator_says(pages: &usize) {
     let targets = runnable();
     // The registers hold some values, and each other value takes 8 bytes
@@ -883,18 +885,84 @@ fn a_frame_of_pages_does_what_the_evaluator_says(pages: &usize) {
     }
 }
 
-/// The frame is 6 pages in the test that always runs.
-const MOST: usize = 6;
+/// The frame is 12 pages in the test that always runs.
+const MOST: usize = 12;
 
-fn a_function_with_a_frame_of_6_pages_does_what_the_evaluator_says() {
+fn a_function_with_a_frame_of_12_pages_does_what_the_evaluator_says() {
     a_frame_of_pages_does_what_the_evaluator_says(&MOST);
 }
 
-/// A frame of any size up to 6 pages, one of the sizes that the seed draws in
+/// A frame of any size up to 12 pages, one of the sizes that the seed draws in
 /// each of two tests, so that the sizes of the frames are the ones the two
 /// cases of the seed draw.
-fn a_function_with_a_frame_of_any_size_up_to_6_pages_does_what_the_evaluator_says(part: u64) {
+fn a_function_with_a_frame_of_any_size_up_to_12_pages_does_what_the_evaluator_says(part: u64) {
     generate::check_cases(82, part, 1, |g: &mut Gen| 1 + g.below(MOST), a_frame_of_pages_does_what_the_evaluator_says);
+}
+
+/// For functions with 1,000, 2,000, 4,000, and 8,000 values alive across each
+/// other (across a loop and across calls), doubling the number of values at
+/// most doubles the register allocator's basic steps within a small factor.
+fn the_register_allocator_takes_steps_in_proportion_to_the_values_alive_together() {
+    const SIZES: [usize; 4] = [1_000, 2_000, 4_000, 8_000];
+    // Doubling the values must at most increase basic steps by 2.5x.
+    const MAX_PERCENT: u64 = 250;
+    let kinds = Kinds {
+        ints: Registers {
+            changed: 6,
+            preserved: 5,
+            passed: 5,
+        },
+        floats: Registers {
+            changed: 13,
+            preserved: 0,
+            passed: 6,
+        },
+    };
+    let build = |g: &mut Gen, count: usize| {
+        let mut by_type: Vec<Vec<usize>> = vec![Vec::new(); TYPES.len()];
+        let mut types = Vec::with_capacity(count);
+        for i in 0..count {
+            let t = g.below(TYPES.len());
+            by_type[t].push(i);
+            types.push(TYPES[t]);
+        }
+        let starts: Vec<u64> = (0..count)
+            .map(|i| (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .collect();
+        let mut sources = vec![0usize; count];
+        for group in &by_type {
+            let len = group.len();
+            if len == 0 {
+                continue;
+            }
+            let shift = 1 + g.below(len);
+            for (pos, &idx) in group.iter().enumerate() {
+                sources[idx] = group[(pos + shift) % len];
+            }
+        }
+        rotating(&types, &starts, &sources, 1)
+    };
+    generate::check(83, 2, |g: &mut Gen| {
+        SIZES.map(|n| build(g, n))
+    }, |programs| {
+        let counts: Vec<u64> = programs
+            .iter()
+            .map(|program| {
+                let f = &program.functions[0];
+                let homeless = vec![false; f.types.len()];
+                let before = alloc_steps();
+                let _ = alloc::allocate_kinds(f, kinds, &homeless);
+                alloc_steps() - before
+            })
+            .collect();
+        for pair in SIZES.iter().zip(&counts).collect::<Vec<_>>().windows(2) {
+            let ((n_prev, &s_prev), (n_next, &s_next)) = (pair[0], pair[1]);
+            assert!(
+                s_next * 100 <= MAX_PERCENT * s_prev,
+                "allocator steps grew from {s_prev} at {n_prev} values to {s_next} at {n_next} values (all: {counts:?})"
+            );
+        }
+    });
 }
 
 fn a_jump_that_swaps_two_values_swaps_them() {
