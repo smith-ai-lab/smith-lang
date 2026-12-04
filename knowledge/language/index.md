@@ -51,7 +51,7 @@ The files are a tour. Read them in the order below: each one uses only what the 
 - [effects.md](effects.md): an effect as something a function does outside itself, how a signature lists the effects a function may perform, and what a caller must have.
 - [effect-declarations.md](effect-declarations.md): how an effect is declared by listing its operations, what a declaration gives, and how a program defines and imports effects of its own.
 - [handlers.md](handlers.md): a handler, a function that runs a lambda with an effect handled, what it keeps, and what it may do.
-- [provided-effects.md](provided-effects.md): the five effects the standard library declares, the six the compiler gives, and where an effect that nothing handles ends.
+- [provided-effects.md](provided-effects.md): the seven effects the standard library declares, the four the compiler gives, and where an effect that nothing handles ends.
 
 ## Text, and where a program starts
 
@@ -128,12 +128,6 @@ The files are a tour. Read them in the order below: each one uses only what the 
 - [abandon.md](abandon.md): the `Abandon` trait, which the scheduler calls on a use-exactly-once value a task still owns when it ends, and which a function that holds one across a wait needs its type to have.
 - [task-failures.md](task-failures.md): what `join` gives for a child that failed, `outcome`, which lets a task recover, and a child that is never joined.
 - [events.md](events.md): a native application as a task that waits for the next event, with no callbacks, and a window that lives as long as `main`.
-
-## The system outside
-
-- [foreign.md](foreign.md): a foreign declaration with a C signature, called directly in the C calling convention, reaching the operating system and its libraries only.
-- [foreign-effect.md](foreign-effect.md): why `foreign` cannot be handled away, how a foreign call is kept behind an effect, and how `print` carries `Console` alone.
-- [system-frameworks.md](system-frameworks.md): how AppKit and UIKit are reached through the Objective-C runtime's C functions, and how the OS calls back in.
 
 ## Modules and projects
 

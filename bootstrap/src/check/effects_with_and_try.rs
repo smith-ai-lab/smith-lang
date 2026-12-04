@@ -11,7 +11,7 @@ pub(super) const LIBRARY_EFFECTS: &[&str] = &["Fs", "Net", "Tasks", "Time", "Ui"
 pub(super) const BUILT: &[&str] = &["Console", "Alloc", "Diverge"];
 
 /// The effects built into the compiler.
-pub(super) const BUILT_IN_EFFECTS: &[&str] = &["Alloc", "Gpu", "Diverge", "Foreign", "Exec"];
+pub(super) const BUILT_IN_EFFECTS: &[&str] = &["Alloc", "Gpu", "Diverge", "Exec"];
 
 /// An operation of an effect that the target answers when the effect reaches
 /// `main` with no handler: the effect and the operation as the library's

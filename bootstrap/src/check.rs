@@ -139,7 +139,6 @@ const PRELUDE_LISTED: &[&str] = &[
     "Alloc",
     "Gpu",
     "Diverge",
-    "Foreign",
     "Exec",
 ];
 
@@ -148,7 +147,7 @@ const TEXT: &str = "str";
 
 /// The types the language and its library define that the compiler does
 /// not build yet.
-const TYPES_NOT_BUILT: &[&str] = &["usize", "f16", "bf16", "Pos", "Ptr"];
+const TYPES_NOT_BUILT: &[&str] = &["f16", "bf16", "Pos"];
 
 /// The trait `Random` of `std.random`, by its place in the file's traits, when
 /// what the program reaches holds it.

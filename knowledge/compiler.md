@@ -209,7 +209,7 @@ hello.smith:1:13: `print` needs the `Console` effect, which `main` does not decl
 - The line of source is shown as written, except that a tab is shown as a space and any other control character as `�`. The mark is placed for a terminal, where a wide character takes two places. Advice is only ever on the `fix:` line, and an error with none has no such line. An error whose message is the author's own words, as the comment above a `requires` is, shows what was to be proven on a `goal:` line under the message, and every other error has no such line.
 - Every error in a file is reported, each once, in the order of their places, so one round of changes can fix them all.
 - A file is read in stages: its text, which must be UTF-8 with no carriage return, then its tokens, its syntax, and the check. Only the errors of the earliest stage that finds any are reported, because each later stage reads what the earlier ones produced.
-- What is not built yet is no mistake of the file, so it does not stop the stages. The syntax stage reads past an expression, a statement, or a type that is not built, such as a float, an array type, `+=`, or a function type with effects, and keeps its place with a value of no type. The check reports it with the file's other errors, each once at its place, and says nothing of what that value gives: a binding of it, a call that takes it, and an operation on it are not checked, and a name that a statement not built would have bound is still bound. A definition that is not built, such as `effect`, `foreign`, `derive`, or a contract in a trait, is not read past, as the names it defines are not known, and it is reported with the errors of the syntax.
+- What is not built yet is no mistake of the file, so it does not stop the stages. The syntax stage reads past an expression, a statement, or a type that is not built, such as a float, an array type, `+=`, or a function type with effects, and keeps its place with a value of no type. The check reports it with the file's other errors, each once at its place, and says nothing of what that value gives: a binding of it, a call that takes it, and an operation on it are not checked, and a name that a statement not built would have bound is still bound. A definition that is not built, such as `effect`, `derive`, or a contract in a trait, is not read past, as the names it defines are not known, and it is reported with the errors of the syntax.
 - An error that another error explains is not reported. A mistake in the syntax hides the rest of its statement, or of its signature, and a listed effect with no such name hides a missing effect, which it may be a misspelling of. A listed effect that the file does not import is the one error of the missing import, and no error says the effect is undeclared. A function that lacks an effect is told so once, at the first call that needs it, and nothing is reported about what a call of a function that does not exist gives.
 
 - Dead code, meaning a definition no root reaches, whether a function, a struct, a trait, or an implementation, is a warning at its name.
@@ -264,7 +264,7 @@ A whole number is a range, and how it is kept is the compiler's choice, which no
 | `0..340282366920938463463374607431768211456` | 16 bytes | Itself, in two words |
 | `-9223372036854775808..9223372036854775808`, the `Int` | 8 bytes | Itself, signed |
 
-Kept as a distance, copying, comparing, matching, and adding cost nothing, and subtracting, multiplying, dividing, and passing to a range with another base cost one addition of a constant. A range that fills a size exactly is always kept as itself, so a foreign declaration, which is written with those ranges, passes its values as they are.
+Kept as a distance, copying, comparing, matching, and adding cost nothing, and subtracting, multiplying, dividing, and passing to a range with another base cost one addition of a constant. A range that fills a size exactly is always kept as itself.
 
 ## Hashing
 
@@ -367,7 +367,7 @@ A Smith executable carries everything it runs. All of its code is compiled from 
 
 ## Platform layer
 
-Each platform needs a small set of foreign bindings for a window, a GPU surface, input, and audio, all through the C calling convention. Bindings are generated and validated with Clang at development time, so Clang never ships with the compiler.
+Each platform needs a small set of compiler-owned OS hooks for a window, a GPU surface, input, and audio.
 
 | Platform | Window and input | GPU | Linking |
 | --- | --- | --- | --- |

@@ -52,6 +52,10 @@ pub const ONCE: &[Test] = &[
         "a_handler_lambda_that_treats_a_type_parameter_of_its_operation_as_a_type_is_refused",
         a_handler_lambda_that_treats_a_type_parameter_of_its_operation_as_a_type_is_refused,
     ),
+    (
+        "foreign_is_not_a_built_in_effect",
+        foreign_is_not_a_built_in_effect,
+    ),
 ];
 
 /// A parameter of an operation: its type, and whether it has a default.
@@ -508,5 +512,24 @@ fn lowercase_built_in_and_library_effect_names_are_refused_as_unknown() {
     }
     let ok = "use std.console (Console, print)\nuse std.task (Tasks, join, spawn, tasks)\n\nfn spin() <Diverge> { loop { } }\n\nfn work() -> str <Tasks, Alloc> {\n  t = spawn { \"ok\" }\n  join(take t)\n}\n\nfn main() <Console, Alloc> {\n  with tasks()\n  print(work())\n}\n";
     let found = errors(ok);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+/// `Foreign` is not a built-in effect: declaring `<Foreign>` without defining a
+/// user effect of that name is rejected as an unknown effect, and a program may
+/// define its own `effect Foreign`.
+fn foreign_is_not_a_built_in_effect() {
+    for source in [
+        "fn main() <Foreign> { }\n",
+        "fn helper() <Foreign> { }\nfn main() <Foreign> { helper() }\n",
+    ] {
+        let found = errors(source);
+        assert!(
+            found.iter().any(|e| !e.unbuilt && e.message.contains("Foreign")),
+            "expected unknown effect error mentioning `Foreign` for:\n{source}\ngot: {found:?}"
+        );
+    }
+    let user_defined = "use std.console (Console, print)\n\neffect Foreign {\n  fn ping() -> str\n}\n\nfn call_ping() -> str <Foreign> {\n  ping()\n}\n\nfn main() <Console> {\n  r = Foreign(ping: { \"ok\" }, body: { call_ping() })\n  print(r)\n}\n";
+    let found = errors(user_defined);
     assert!(found.is_empty(), "{found:?}");
 }

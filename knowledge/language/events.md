@@ -37,4 +37,4 @@ fn main() <Ui, Diverge> {
 | `next_event(win)` | Waits for the next event of the window |
 | `match e { .close ... .key(k) ... .frame(t) ... }` | What to do for each event |
 
-Next: [Foreign calls](foreign.md)
+Next: [Modules](modules.md)

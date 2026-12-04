@@ -1559,7 +1559,6 @@ impl Parser<'_> {
             Tok::Keyword("pub") => "`pub`",
             Tok::Keyword("effect") => "declaring an effect",
             Tok::Keyword("derive") => "`derive`",
-            Tok::Keyword("foreign") => "a foreign function",
             Tok::Ident(_) => "a definition other than a function",
             tok => return self.expected("a definition", tok),
         };

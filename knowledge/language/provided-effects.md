@@ -1,7 +1,7 @@
 ---
 type: specification
 title: The effects Smith provides
-description: The seven effects the standard library declares, the five the compiler gives, and where an effect that nothing handles ends.
+description: The seven effects the standard library declares, the four the compiler gives, and where an effect that nothing handles ends.
 status: partial
 built:
   - "`Entropy` in a signature, required by `fill`, which the system answers on every target, and a handler answers on any"
@@ -14,7 +14,7 @@ built:
 
 # The effects Smith provides
 
-Smith provides twelve effects, which a signature lists by name like any other. Seven are declared by the standard library, and a program can handle them. Five are given by the compiler.
+Smith provides eleven effects, which a signature lists by name like any other. Seven are declared by the standard library, and a program can handle them. Four are given by the compiler.
 
 ```
 use std.console (Console, print)
@@ -42,14 +42,13 @@ The standard library declares seven effects. Each has operations, and a program 
 
 ## Built in
 
-Five more are built in, because the compiler itself gives them their meaning. They have no operations to replace.
+Four more are built in, because the compiler itself gives them their meaning. They have no operations to replace.
 
 | Effect | Allows | Ends at |
 | --- | --- | --- |
 | `Alloc` | Memory whose size is known only at run time | An [arena](arenas.md) |
 | `Gpu` | Opening a [device](devices.md) to run on a GPU | Nothing |
 | `Diverge` | Not terminating | Nothing |
-| `Foreign` | Calling a [foreign function](foreign.md) | Nothing |
 | `Exec` | Running another program | Nothing |
 
 A string that holds an expression needs `Alloc`, so the function that writes it lists it.
