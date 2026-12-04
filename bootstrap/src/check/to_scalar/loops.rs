@@ -685,21 +685,21 @@ fn direct_each_body(body: &[Stmt], param: &str, drops: &crate::check::ownership:
                     && to.as_ref().is_none_or(|t| expr(t, param, drops))
             }
             Expr::Loop(l) => {
-                l.range
-                    .iter()
-                    .flat_map(|r| [&r.from, &r.to])
-                    .chain(l.over.iter().map(|o| &o.value))
-                    .chain(l.decreases.iter())
-                    .all(|e| expr(e, param, drops))
+                l.over.is_none()
+                    && l.range
+                        .iter()
+                        .flat_map(|r| [&r.from, &r.to])
+                        .chain(l.decreases.iter())
+                        .all(|e| expr(e, param, drops))
                     && stmts(&l.body, param, drops)
             }
             Expr::For(f) => {
-                f.round
-                    .range
-                    .iter()
-                    .flat_map(|r| [&r.from, &r.to])
-                    .chain(f.round.over.iter().map(|o| &o.value))
-                    .all(|e| expr(e, param, drops))
+                f.round.over.is_none()
+                    && f.round
+                        .range
+                        .iter()
+                        .flat_map(|r| [&r.from, &r.to])
+                        .all(|e| expr(e, param, drops))
                     && stmts(&f.round.body, param, drops)
             }
             Expr::Lambda(_) => false,
