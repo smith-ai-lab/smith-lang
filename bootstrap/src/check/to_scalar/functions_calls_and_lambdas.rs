@@ -475,6 +475,8 @@ impl<'a> Lowering<'a> {
             for at in 0..n {
                 if ends.iter().any(|e| e.names[f][at] != ends[0].names[f][at]) {
                     changed.push((f, at));
+                } else {
+                    out.frames[f][at].values = ends[0].names[f][at].clone();
                 }
             }
         }

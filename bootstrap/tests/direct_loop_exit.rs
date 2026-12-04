@@ -9,10 +9,16 @@ use crate::Test;
 use crate::generate::{self, Gen};
 use crate::targets::{runnable, runs_as};
 
-pub const ONCE: &[Test] = &[(
-    "byte_loop_with_match_early_return_has_no_exit_flag_on_every_target",
-    byte_loop_with_match_early_return_has_no_exit_flag_on_every_target,
-)];
+pub const ONCE: &[Test] = &[
+    (
+        "byte_loop_with_match_early_return_has_no_exit_flag_on_every_target",
+        byte_loop_with_match_early_return_has_no_exit_flag_on_every_target,
+    ),
+    (
+        "direct_exit_single_break_and_wrapped_iterate_regression",
+        direct_exit_single_break_and_wrapped_iterate_regression,
+    ),
+];
 
 pub const MACHINE: &[Test] = &[(
     "direct_exit_in_single_and_nested_loops_with_owned_values_matches_reference",
@@ -491,3 +497,114 @@ fn main() <Console, Alloc> {
         runs_as(edge_source.as_bytes(), target, &expected);
     }
 }
+
+/// Regression tests for:
+/// 1. `join_returns` updating non-diverging frame slots when a direct-exit loop
+///    has an unreachable natural exit (`reached == false`) and exits only via a
+///    single `break` (both wrong-value and non-dominating SSA ICE variants).
+/// 2. A wrapper `Iterate` whose `each` loops over an inner non-direct `Iterate`:
+///    the wrapper must not be marked direct-exit, so the inner `.stop` arm runs
+///    on both `break` and `return`.
+fn direct_exit_single_break_and_wrapped_iterate_regression() {
+    let source = r#"use std.console (Console, print)
+use std.int (saturating_add)
+
+struct One { v: Nat }
+
+impl Iterate[One, Nat] {
+  fn each(c: One, body: fn(Nat) -> Flow) -> Flow {
+    try body(c.v)
+    .go
+  }
+}
+
+fn bug_single_break_after_return(flag: bool) -> Nat {
+  mut total: Nat = 0
+  loop _ in One(v: 1) {
+    if flag {
+      total = 42
+      break
+    }
+    total = 99
+    return 0
+  }
+  total
+}
+
+fn bug_non_dominating_ssa(flag: bool) -> Nat {
+  mut total: Nat = 0
+  loop x in One(v: 7) {
+    if flag {
+      total = 42
+      break
+    }
+    total = saturating_add(total, x)
+    return 0
+  }
+  total
+}
+
+struct WithSentinel { n: Nat }
+
+impl Iterate[WithSentinel, Nat] {
+  fn each(c: WithSentinel, body: fn(Nat) -> Flow) -> Flow {
+    loop i in 0..c.n {
+      match body(i) {
+        .stop {
+          _ = body(99)
+          return .stop
+        }
+        .go { }
+      }
+    }
+    .go
+  }
+}
+
+struct Wrapper { inner: WithSentinel }
+
+impl Iterate[Wrapper, Nat] {
+  fn each(c: Wrapper, body: fn(Nat) -> Flow) -> Flow {
+    loop x in c.inner {
+      match body(x) {
+        .stop { return .stop }
+        .go { }
+      }
+    }
+    .go
+  }
+}
+
+fn wrapped_break() <Console, Alloc> {
+  loop x in Wrapper(inner: WithSentinel(n: 5)) {
+    print("wb:{x}")
+    if x == 1 { break }
+  }
+}
+
+fn wrapped_return() -> Nat <Console, Alloc> {
+  loop x in Wrapper(inner: WithSentinel(n: 5)) {
+    print("wr:{x}")
+    if x == 1 { return 77 }
+  }
+  0
+}
+
+fn main() <Console, Alloc> {
+  a = bug_single_break_after_return(true)
+  b = bug_single_break_after_return(false)
+  c = bug_non_dominating_ssa(true)
+  d = bug_non_dominating_ssa(false)
+  print("{a} {b} {c} {d}")
+  wrapped_break()
+  r = wrapped_return()
+  print("ret:{r}")
+}
+"#;
+    let expected = Outcome {
+        stdout: b"42 0 42 0\nwb:0\nwb:1\nwb:99\nwr:0\nwr:1\nwr:99\nret:77\n".to_vec(),
+        status: 0,
+    };
+    assert_eq!(eval(source), expected);
+}
+
