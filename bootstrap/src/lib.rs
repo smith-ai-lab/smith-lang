@@ -350,6 +350,7 @@ fn emit(
     let program = timings.stage("thread", || scalar::thread(program));
     let program = timings.stage("fold", || scalar::fold(program));
     let program = timings.stage("common", || scalar::common(program));
+    let program = timings.stage("hoist", || scalar::hoist(program));
     let program = timings.stage("remove", || scalar::remove(program));
     Ok(timings.stage("emit", || {
         let (executable, parts) = target.emit_parts(&program);

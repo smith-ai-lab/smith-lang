@@ -356,7 +356,8 @@ fn no_pass_runs_a_division_where_the_source_would_not_have_run_it() {
         let threaded = scalar::thread(trimmed.clone());
         let folded = scalar::fold(threaded.clone());
         let shared = scalar::common(folded.clone());
-        let removed = scalar::remove(shared.clone());
+        let hoisted = scalar::hoist(shared.clone());
+        let removed = scalar::remove(hoisted.clone());
         // Each pass on its own, on the program as inlining makes it, where the
         // numbers a call gave are known inside the function and the block of a
         // division that the guard excludes is still there; and in a row.
@@ -365,6 +366,7 @@ fn no_pass_runs_a_division_where_the_source_would_not_have_run_it() {
             ("thread", scalar::thread(inlined.clone())),
             ("fold", scalar::fold(inlined.clone())),
             ("common", scalar::common(inlined.clone())),
+            ("hoist", scalar::hoist(inlined.clone())),
             ("remove", scalar::remove(inlined.clone())),
         ];
         let row = [
@@ -373,7 +375,8 @@ fn no_pass_runs_a_division_where_the_source_would_not_have_run_it() {
             ("thread after trim", threaded),
             ("fold after thread", folded),
             ("common after fold", shared),
-            ("remove after common", removed),
+            ("hoist after common", hoisted),
+            ("remove after hoist", removed),
             ("passes", scalar::passes(&program)),
         ];
         for (name, after) in alone.iter().chain(&row) {

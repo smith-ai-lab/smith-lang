@@ -114,6 +114,7 @@ fn passes(source: &str) -> Vec<(&'static str, u64, u64, Allocated, Looked)> {
     pass!("thread", scalar::thread);
     pass!("fold", scalar::fold);
     pass!("common", scalar::common);
+    pass!("hoist", scalar::hoist);
     pass!("remove", scalar::remove);
     seen
 }

@@ -1708,24 +1708,25 @@ fn inlining_replaces_a_call_of_a_function_that_holds_a_call_only_up_to_the_bound
 
 /// The program after each pass, in order, so that each is checked on what
 /// the one before it gave.
-fn after_each_pass(p: &scalar::Program) -> [scalar::Program; 6] {
+fn after_each_pass(p: &scalar::Program) -> [scalar::Program; 7] {
     let inlined = scalar::inline(p.clone());
     let trimmed = scalar::trim(inlined.clone());
     let threaded = scalar::thread(trimmed.clone());
     let folded = scalar::fold(threaded.clone());
     let shared = scalar::common(folded.clone());
-    let removed = scalar::remove(shared.clone());
-    [inlined, trimmed, threaded, folded, shared, removed]
+    let hoisted = scalar::hoist(shared.clone());
+    let removed = scalar::remove(hoisted.clone());
+    [inlined, trimmed, threaded, folded, shared, hoisted, removed]
 }
 
 fn the_passes_give_a_well_formed_program_that_does_what_it_did(part: usize) {
     let limits = [0, 1, 7, 40, 200, 4096, usize::MAX];
     for (l, s) in taken_part(part, 4) {
-        let [inlined, trimmed, threaded, folded, shared, removed] = after_each_pass(s);
+        let [inlined, trimmed, threaded, folded, shared, hoisted, removed] = after_each_pass(s);
         if let Err(malformed) = scalar::check(&threaded) {
             panic!("{malformed:?} in {threaded:?}");
         }
-        for after in [&trimmed, &folded, &shared, &removed] {
+        for after in [&trimmed, &folded, &shared, &hoisted, &removed] {
             if let Err(malformed) = scalar::check(after) {
                 panic!("{malformed:?} in {after:?}");
             }
@@ -1898,14 +1899,15 @@ fn removal_leaves_nothing_that_nothing_uses() {
 fn the_passes_give_the_same_program_every_time_and_never_a_larger_one() {
     let size = |p: &scalar::Program| -> usize { p.functions.iter().map(scalar::size).sum() };
     for (_, s) in taken() {
-        let [inlined, trimmed, threaded, folded, shared, removed] = after_each_pass(s);
+        let [inlined, trimmed, threaded, folded, shared, hoisted, removed] = after_each_pass(s);
         assert_eq!(trimmed, scalar::trim(inlined.clone()));
         assert_eq!(threaded, scalar::thread(trimmed.clone()));
         assert_eq!(folded, scalar::fold(threaded.clone()));
         assert_eq!(shared, scalar::common(folded.clone()));
-        assert_eq!(removed, scalar::remove(shared.clone()));
+        assert_eq!(hoisted, scalar::hoist(shared.clone()));
+        assert_eq!(removed, scalar::remove(hoisted.clone()));
         assert!(size(&shared) <= size(&folded), "{shared:?}");
-        assert!(size(&removed) <= size(&shared), "{removed:?}");
+        assert!(size(&removed) <= size(&hoisted), "{removed:?}");
         assert_eq!(scalar::remove(removed.clone()), removed);
     }
 }

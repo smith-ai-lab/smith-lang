@@ -92,6 +92,7 @@ fn stages(source: &str) -> (Vec<(&'static str, Allocated)>, Compared) {
     let (program, trim) = allocated(|| scalar::trim(program));
     let (program, fold) = allocated(|| scalar::fold(program));
     let (program, common) = allocated(|| scalar::common(program));
+    let (program, hoist) = allocated(|| scalar::hoist(program));
     let (program, remove) = allocated(|| scalar::remove(program));
     let (_, emit) = allocated(|| Target::ALL[0].emit(&program));
     let comparisons = Compared {
@@ -104,6 +105,7 @@ fn stages(source: &str) -> (Vec<(&'static str, Allocated)>, Compared) {
         ("trim", trim),
         ("fold", fold),
         ("common", common),
+        ("hoist", hoist),
         ("remove", remove),
         ("emit", emit),
     ];
