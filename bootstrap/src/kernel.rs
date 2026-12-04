@@ -4,6 +4,7 @@
 //! failure to end within the steps it was given, or in a term that is not a
 //! value it can work out.
 
+pub mod arith;
 mod proof;
 
 pub use proof::check_proof;

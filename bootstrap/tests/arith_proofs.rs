@@ -1,0 +1,343 @@
+//! Every fact `arith` decides produces a refutation proof that the kernel
+//! checks, and changing any single step in a proof causes the kernel to refuse
+//! it.
+
+use smith::arith_proofs;
+use smith::kernel::arith::{self, End, Formula, Refutation, Step};
+
+use crate::Test;
+use crate::arith::{Condition, condition, linear};
+use crate::generate::{self, Gen};
+use crate::numbers::{INTS, Int, with_header};
+
+pub const ONCE: &[Test] = &[
+    (
+        "every_proof_arith_gives_on_generated_programs_is_checked_and_rejects_any_changed_step",
+        every_proof_arith_gives_on_generated_programs_is_checked_and_rejects_any_changed_step,
+    ),
+    (
+        "every_kernel_arith_rule_is_exercised_and_rejects_any_changed_step",
+        every_kernel_arith_rule_is_exercised_and_rejects_any_changed_step,
+    ),
+    (
+        "every_proof_arith_gives_on_the_lexer_is_checked_and_rejects_any_changed_step",
+        every_proof_arith_gives_on_the_lexer_is_checked_and_rejects_any_changed_step,
+    ),
+];
+
+/// Verifies that `proof` is accepted by the kernel for `facts => goal` and
+/// that every single-step mutation of `proof` is refused by the kernel.
+fn check_and_tamper(facts: &[Formula], goal: &Formula, proof: &Refutation) {
+    arith::check(facts, goal, proof)
+        .unwrap_or_else(|e| panic!("kernel refused valid proof: {e}\nproof: {proof:?}"));
+    for (desc, mutated) in single_step_mutations(proof) {
+        assert!(
+            arith::check(facts, goal, &mutated).is_err(),
+            "kernel accepted tampered proof ({desc}):\noriginal: {proof:?}\ntampered: {mutated:?}"
+        );
+    }
+}
+
+/// Produces single-step mutations of `proof`, changing one field of one step
+/// or closing rule at a time.
+fn single_step_mutations(proof: &Refutation) -> Vec<(&'static str, Refutation)> {
+    let mut out = Vec::new();
+    for (i, step) in proof.steps.iter().enumerate() {
+        let mut with_step = |desc: &'static str, s: Step| {
+            let mut copy = proof.clone();
+            copy.steps[i] = s;
+            out.push((desc, copy));
+        };
+        match step {
+            Step::Combine { a, wa, b, wb } => {
+                with_step(
+                    "combine zero weight a",
+                    Step::Combine {
+                        a: *a,
+                        wa: 0,
+                        b: *b,
+                        wb: *wb,
+                    },
+                );
+                with_step(
+                    "combine negative weight b",
+                    Step::Combine {
+                        a: *a,
+                        wa: *wa,
+                        b: *b,
+                        wb: -*wb,
+                    },
+                );
+                if let Some(wa1) = wa.checked_add(1) {
+                    with_step(
+                        "combine weight a + 1",
+                        Step::Combine {
+                            a: *a,
+                            wa: wa1,
+                            b: *b,
+                            wb: *wb,
+                        },
+                    );
+                }
+                if let Some(wb1) = wb.checked_add(1) {
+                    with_step(
+                        "combine weight b + 1",
+                        Step::Combine {
+                            a: *a,
+                            wa: *wa,
+                            b: *b,
+                            wb: wb1,
+                        },
+                    );
+                }
+                with_step(
+                    "combine out-of-range index a",
+                    Step::Combine {
+                        a: usize::MAX,
+                        wa: *wa,
+                        b: *b,
+                        wb: *wb,
+                    },
+                );
+            }
+            Step::Divide { from, by } => {
+                with_step("divide by 1", Step::Divide { from: *from, by: 1 });
+                with_step("divide by negative", Step::Divide { from: *from, by: -*by });
+                if let Some(by1) = by.checked_add(1) {
+                    with_step(
+                        "divide by + 1",
+                        Step::Divide {
+                            from: *from,
+                            by: by1,
+                        },
+                    );
+                }
+                with_step(
+                    "divide out-of-range index",
+                    Step::Divide {
+                        from: usize::MAX,
+                        by: *by,
+                    },
+                );
+            }
+            Step::Define { var, expr } => {
+                with_step(
+                    "define non-fresh var 0",
+                    Step::Define {
+                        var: 0,
+                        expr: expr.clone(),
+                    },
+                );
+                let mut self_ref = expr.clone();
+                self_ref.terms.insert(*var, 1);
+                with_step(
+                    "define self-referential expr",
+                    Step::Define {
+                        var: *var,
+                        expr: self_ref,
+                    },
+                );
+            }
+        }
+    }
+    match &proof.end {
+        End::False(id) => {
+            let mut copy = proof.clone();
+            copy.end = End::False(id.saturating_add(1));
+            out.push(("false index + 1", copy));
+        }
+        End::Or { index, branches } => {
+            let mut bad_idx = proof.clone();
+            bad_idx.end = End::Or {
+                index: usize::MAX,
+                branches: branches.clone(),
+            };
+            out.push(("or out-of-range index", bad_idx));
+            if !branches.is_empty() {
+                let mut dropped = proof.clone();
+                dropped.end = End::Or {
+                    index: *index,
+                    branches: branches[..branches.len() - 1].to_vec(),
+                };
+                out.push(("or dropped branch", dropped));
+            }
+            for (bi, branch) in branches.iter().enumerate() {
+                for (desc, mutated_branch) in single_step_mutations(branch) {
+                    let mut copy = proof.clone();
+                    if let End::Or { branches, .. } = &mut copy.end {
+                        branches[bi] = mutated_branch;
+                    }
+                    out.push((desc, copy));
+                }
+            }
+        }
+        End::Split { lin, pos, neg } => {
+            if let Some(c1) = lin.constant.checked_add(1) {
+                let mut bad_lin = lin.clone();
+                bad_lin.constant = c1;
+                let mut copy = proof.clone();
+                copy.end = End::Split {
+                    lin: bad_lin,
+                    pos: pos.clone(),
+                    neg: neg.clone(),
+                };
+                out.push(("split constant + 1", copy));
+            }
+            for (desc, mutated_pos) in single_step_mutations(pos) {
+                let mut copy = proof.clone();
+                if let End::Split { pos, .. } = &mut copy.end {
+                    **pos = mutated_pos;
+                }
+                out.push((desc, copy));
+            }
+            for (desc, mutated_neg) in single_step_mutations(neg) {
+                let mut copy = proof.clone();
+                if let End::Split { neg, .. } = &mut copy.end {
+                    **neg = mutated_neg;
+                }
+                out.push((desc, copy));
+            }
+        }
+    }
+    out
+}
+
+/// Counts how many times each proof rule appears in `r`.
+#[derive(Default)]
+struct Rules {
+    combine: usize,
+    divide: usize,
+    define: usize,
+    or_elim: usize,
+    split: usize,
+    false_end: usize,
+}
+
+fn count_rules(r: &Refutation, rules: &mut Rules) {
+    for step in &r.steps {
+        match step {
+            Step::Combine { .. } => rules.combine += 1,
+            Step::Divide { .. } => rules.divide += 1,
+            Step::Define { .. } => rules.define += 1,
+        }
+    }
+    match &r.end {
+        End::False(_) => rules.false_end += 1,
+        End::Or { branches, .. } => {
+            rules.or_elim += 1;
+            for b in branches {
+                count_rules(b, rules);
+            }
+        }
+        End::Split { pos, neg, .. } => {
+            rules.split += 1;
+            count_rules(pos, rules);
+            count_rules(neg, rules);
+        }
+    }
+}
+
+fn generated_case(g: &mut Gen) -> String {
+    let signed: Vec<Int> = INTS.iter().filter(|t| t.signed && t.bits >= 16).copied().collect();
+    let ty = *g.pick(&signed);
+    let scale = (ty.max() / 16).max(1);
+    let (a, b) = (
+        (g.below(7) as i128 - 3) * scale,
+        (g.below(7) as i128 - 3) * scale,
+    );
+    let k = *g.pick(&[0, 1, -1, ty.max() / 2, -(ty.max() / 2)]);
+    let mut conds: Vec<(Condition, bool)> = Vec::new();
+    for _ in 0..1 + g.below(2) {
+        conds.push((condition(g, 1, true), g.one_in(2)));
+    }
+    let sum = linear(a, b, k);
+    let mut body = String::from("  if x >= -8 and x <= 8 and y >= -8 and y <= 8 {\n");
+    for (c, then) in &conds {
+        body.push_str(&format!("if {} {{\n", c.0));
+        if !*then {
+            body.push_str("0\n} else {\n");
+        }
+    }
+    body.push_str(&format!("{sum}\n"));
+    for (_, then) in conds.iter().rev() {
+        if *then {
+            body.push_str("} else {\n0\n");
+        }
+        body.push_str("}\n");
+    }
+    body.push_str("  } else {\n    0\n  }\n");
+    let t = ty.name;
+    with_header(format!(
+        "fn f(x: {t}, y: {t}) -> {t} {{\n{body}}}\n\nfn main() <Console, Alloc> {{\n  print(\"{{f(1, 2)}}\")\n}}\n"
+    ))
+}
+
+fn every_proof_arith_gives_on_generated_programs_is_checked_and_rejects_any_changed_step() {
+    generate::check(564, 25, generated_case, |source| {
+        if let Ok(proofs) = arith_proofs(source.as_bytes()) {
+            for (facts, goal, proof) in &proofs {
+                check_and_tamper(facts, goal, proof);
+            }
+        }
+    });
+}
+
+/// Programs crafted to exercise every kernel arithmetic rule: `Combine`,
+/// `Divide`, `Define` (Pugh's non-unit equation elimination), `End::Or`, and
+/// `End::Split` (dark/gray shadow splinters).
+fn every_kernel_arith_rule_is_exercised_and_rejects_any_changed_step() {
+    let source = with_header(
+        "\
+fn divide_rule(x: i32) -> i32 {
+  if 2 * x >= 1 and x <= 100 { x - 1 } else { 0 }
+}
+
+fn or_rule(x: i32) -> i32 {
+  if (x >= 10 and x <= 20) or (x >= 30 and x <= 40) { x - 10 } else { 0 }
+}
+
+fn define_rule(x: i32, y: i32) -> i32 {
+  if x >= 0 and x <= 10 and y >= 0 and y <= 10 and 2 * x + 3 * y == 1 {
+    x + 2147483640
+  } else {
+    0
+  }
+}
+
+fn pure_splinter_rule(y: i32, x: i32) -> i32 {
+  if y >= 0 and y <= 10 and x >= 1 and x <= 10 and 3 * y >= 7 * x - 6 and 2 * y <= 3 * x - 2 {
+    x + 2147483647
+  } else {
+    0
+  }
+}
+
+fn main() <Console, Alloc> {
+  print(\"{divide_rule(5)} {or_rule(15)} {define_rule(1, 1)} {pure_splinter_rule(1, 1)}\")
+}
+"
+        .to_string(),
+    );
+    let proofs = arith_proofs(source.as_bytes()).expect("program checks");
+    assert!(!proofs.is_empty(), "expected arith proofs");
+    let mut rules = Rules::default();
+    for (facts, goal, proof) in &proofs {
+        count_rules(proof, &mut rules);
+        check_and_tamper(facts, goal, proof);
+    }
+    assert!(rules.combine > 0, "expected Combine rule to be exercised");
+    assert!(rules.divide > 0, "expected Divide rule to be exercised");
+    assert!(rules.define > 0, "expected Define rule to be exercised");
+    assert!(rules.or_elim > 0, "expected Or rule to be exercised");
+    assert!(rules.split > 0, "expected Split rule to be exercised");
+    assert!(rules.false_end > 0, "expected False end to be exercised");
+}
+
+fn every_proof_arith_gives_on_the_lexer_is_checked_and_rejects_any_changed_step() {
+    let source = std::fs::read("../compiler/lexer.smith").expect("compiler/lexer.smith");
+    let proofs = arith_proofs(&source).expect("compiler/lexer.smith checks");
+    assert!(!proofs.is_empty(), "expected arith proofs in lexer.smith");
+    for (facts, goal, proof) in &proofs {
+        check_and_tamper(facts, goal, proof);
+    }
+}

@@ -7,131 +7,298 @@
 //! It never looks at the size of a variable's range, so the time it takes
 //! depends on the formulas alone.
 //!
+//! For every fact it decides, `arith` produces a [`Refutation`] in the kernel's
+//! steps and has [`crate::kernel::arith::check`] verify it before accepting.
+//!
 //! When a number grows beyond what 128 bits hold, the goal is not proven.
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
-/// A sum of variables, each times a whole number, plus a whole number.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Lin {
-    pub terms: BTreeMap<usize, i128>,
-    pub constant: i128,
+use crate::kernel::arith::{self as kernel, End, Refutation, Step};
+pub use crate::kernel::arith::{Formula, Lin};
+
+/// A recorded proof: the facts, the goal, and the kernel-checked refutation.
+pub type Recorded = (Vec<Formula>, Formula, Refutation);
+
+type Choice<'a> = (usize, &'a [Formula]);
+type WayPart<'a> = (Vec<Con>, Vec<Choice<'a>>);
+
+thread_local! {
+    static RECORDING: Cell<bool> = const { Cell::new(false) };
+    static RECORDED: RefCell<Vec<Recorded>> = const { RefCell::new(Vec::new()) };
 }
 
-/// What a fact or a goal says.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Formula {
-    /// The sum is at least zero.
-    Ge(Lin),
-    /// Every one holds. `And(vec![])` is true.
-    And(Vec<Formula>),
-    /// One holds at least. `Or(vec![])` is false.
-    Or(Vec<Formula>),
-}
-
-impl Formula {
-    /// What a formula says is not so, or none when a number is too large.
-    pub fn not(&self) -> Option<Formula> {
-        Some(match self {
-            Formula::Ge(l) => {
-                let mut l = l.negated()?;
-                l.constant = l.constant.checked_sub(1)?;
-                Formula::Ge(l)
-            }
-            Formula::And(items) => {
-                Formula::Or(items.iter().map(Formula::not).collect::<Option<_>>()?)
-            }
-            Formula::Or(items) => {
-                Formula::And(items.iter().map(Formula::not).collect::<Option<_>>()?)
-            }
-        })
-    }
-}
-
-impl Lin {
-    /// A sum with every part negated, or none when a number is too large.
-    pub fn negated(&self) -> Option<Lin> {
-        let mut out = Lin {
-            terms: BTreeMap::new(),
-            constant: self.constant.checked_neg()?,
-        };
-        for (v, k) in &self.terms {
-            out.terms.insert(*v, k.checked_neg()?);
+/// Runs `f` while recording every `(facts, goal, proof)` that `arith` decides.
+pub(crate) fn record_proofs<T>(f: impl FnOnce() -> T) -> (T, Vec<Recorded>) {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            RECORDING.set(self.0);
         }
-        Some(out)
     }
+    let prev = RECORDING.replace(true);
+    let _guard = Guard(prev);
+    let saved = RECORDED.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    let out = f();
+    let collected = RECORDED.with(|r| std::mem::replace(&mut *r.borrow_mut(), saved));
+    (out, collected)
 }
 
 /// Whether the goal follows from the facts: no values of the variables make
-/// every fact true and the goal false.
+/// every fact true and the goal false, witnessed by a proof the kernel checks.
 pub fn proves(facts: &[Formula], goal: &Formula) -> bool {
     crate::work::proof();
-    let Some(denied) = goal.not() else {
+    let Some(proof) = prove(facts, goal) else {
         return false;
     };
-    let mut all: Vec<&Formula> = facts.iter().collect();
-    all.push(&denied);
-    matches!(satisfiable(Vec::new(), all), Ok(false))
+    if kernel::check(facts, goal, &proof).is_err() {
+        return false;
+    }
+    if RECORDING.get() {
+        RECORDED.with(|r| r.borrow_mut().push((facts.to_vec(), goal.clone(), proof)));
+    }
+    true
+}
+
+/// Produces a kernel-checkable refutation of `facts ∧ ¬goal`, or `None` if
+/// satisfiable or on `i128` overflow.
+pub fn prove(facts: &[Formula], goal: &Formula) -> Option<Refutation> {
+    let denied = goal.not()?;
+    let mut atoms = Vec::new();
+    let mut choices = Vec::new();
+    let mut c_len = 0;
+    let mut d_len = 0;
+    for f in facts {
+        assume(f, &mut c_len, &mut atoms, &mut d_len, &mut choices);
+    }
+    assume(&denied, &mut c_len, &mut atoms, &mut d_len, &mut choices);
+    let mut fresh = Fresh::new(facts, goal);
+    refute(atoms, &choices, c_len, d_len, &mut fresh).ok()?
 }
 
 /// Whether, in each case the facts leave once every `or` among them is
-/// decided, one of `ways` follows from that case alone. It asks more than
-/// `proves` of `or` of the ways, and is quicker for it, as the ways are tried
-/// one at a time where the facts are only constraints.
+/// decided, one of `ways` follows from that case alone, witnessed by a proof
+/// of `facts => Or(ways)` that the kernel checks.
 pub fn proves_one_of(facts: &[Formula], ways: &[Formula]) -> bool {
     crate::work::proof();
-    let denied: Option<Vec<Formula>> = ways.iter().map(Formula::not).collect();
-    let Some(denied) = denied else {
+    let goal = Formula::Or(ways.to_vec());
+    let Some(denied) = goal.not() else {
         return false;
     };
-    let each = |atoms: &[Con]| -> Res<bool> {
-        for way in &denied {
-            if !satisfiable(atoms.to_vec(), vec![way])? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    let Formula::And(denied_ways) = &denied else {
+        unreachable!("not of Or is And");
     };
-    matches!(
-        every_case(Vec::new(), facts.iter().collect(), &each),
-        Ok(true)
-    )
+    let mut fact_atoms = Vec::new();
+    let mut fact_choices = Vec::new();
+    let mut c_len = 0;
+    let mut d_len = 0;
+    for f in facts {
+        assume(
+            f,
+            &mut c_len,
+            &mut fact_atoms,
+            &mut d_len,
+            &mut fact_choices,
+        );
+    }
+    let mut way_parts: Vec<WayPart<'_>> = Vec::with_capacity(denied_ways.len());
+    for dw in denied_ways {
+        let mut w_atoms = Vec::new();
+        let mut w_choices = Vec::new();
+        assume(dw, &mut c_len, &mut w_atoms, &mut d_len, &mut w_choices);
+        way_parts.push((w_atoms, w_choices));
+    }
+    let mut fresh = Fresh::new(facts, &goal);
+    let Ok(Some(proof)) = refute_one_of(
+        fact_atoms,
+        &fact_choices,
+        c_len,
+        d_len,
+        &way_parts,
+        &mut fresh,
+    ) else {
+        return false;
+    };
+    if kernel::check(facts, &goal, &proof).is_err() {
+        return false;
+    }
+    if RECORDING.get() {
+        RECORDED.with(|r| r.borrow_mut().push((facts.to_vec(), goal, proof)));
+    }
+    true
 }
 
-/// Whether `holds` is true of every case of the formulas: the constraints
-/// that are left once each `or` is decided, where they have values.
-fn every_case(
-    mut atoms: Vec<Con>,
-    pending: Vec<&Formula>,
-    holds: &dyn Fn(&[Con]) -> Res<bool>,
-) -> Res<bool> {
-    let mut choices: Vec<&[Formula]> = Vec::new();
-    let mut stack = pending;
-    while let Some(f) = stack.pop() {
-        match f {
-            Formula::Ge(l) => atoms.push(Con {
+/// Lazily computes a fresh variable ID strictly greater than all variables in
+/// `facts` and `goal`, only when Pugh's non-unit equation elimination needs one.
+struct Fresh<'a> {
+    facts: &'a [Formula],
+    goal: &'a Formula,
+    next: Option<usize>,
+}
+
+impl<'a> Fresh<'a> {
+    fn new(facts: &'a [Formula], goal: &'a Formula) -> Self {
+        Fresh {
+            facts,
+            goal,
+            next: None,
+        }
+    }
+
+    fn alloc(&mut self) -> usize {
+        let next = match self.next {
+            Some(n) => n,
+            None => {
+                let mut max_v: Option<usize> = None;
+                for f in self.facts {
+                    max_var_formula(f, &mut max_v);
+                }
+                max_var_formula(self.goal, &mut max_v);
+                max_v.map_or(0, |v| v + 1)
+            }
+        };
+        self.next = Some(next + 1);
+        next
+    }
+}
+
+fn max_var_formula(f: &Formula, out: &mut Option<usize>) {
+    match f {
+        Formula::Ge(l) => {
+            if let Some(&v) = l.terms.keys().next_back() {
+                *out = Some(out.map_or(v, |cur| cur.max(v)));
+            }
+        }
+        Formula::And(items) | Formula::Or(items) => {
+            for item in items {
+                max_var_formula(item, out);
+            }
+        }
+    }
+}
+
+/// Flattens `f` in the exact same left-to-right order as `kernel::arith::State::assume`.
+fn assume<'a>(
+    f: &'a Formula,
+    c_len: &mut usize,
+    atoms: &mut Vec<Con>,
+    d_len: &mut usize,
+    choices: &mut Vec<(usize, &'a [Formula])>,
+) {
+    match f {
+        Formula::Ge(l) => {
+            let id = *c_len;
+            *c_len += 1;
+            atoms.push(Con {
                 co: l.terms.clone(),
                 c: l.constant,
-            }),
-            Formula::And(items) => stack.extend(items),
-            Formula::Or(items) => choices.push(items),
+                id,
+            });
+        }
+        Formula::And(items) => {
+            for item in items {
+                assume(item, c_len, atoms, d_len, choices);
+            }
+        }
+        Formula::Or(items) => {
+            let idx = *d_len;
+            *d_len += 1;
+            choices.push((idx, items));
         }
     }
-    if !feasible(atoms.clone())? {
-        return Ok(true);
-    }
-    let Some((first, rest)) = choices.split_first() else {
-        return holds(&atoms);
+}
+
+/// Refutes `atoms` together with `choices`, returning `Ok(None)` if satisfiable.
+fn refute(
+    atoms: Vec<Con>,
+    choices: &[(usize, &[Formula])],
+    c_len: usize,
+    d_len: usize,
+    fresh: &mut Fresh,
+) -> Res<Option<Refutation>> {
+    let Some((&(disj_idx, first), rest)) = choices.split_first() else {
+        return feasible_prove(atoms, c_len, fresh);
     };
-    let lefts: Vec<Formula> = rest.iter().map(|c| Formula::Or(c.to_vec())).collect();
-    for side in first.iter() {
-        let mut more: Vec<&Formula> = vec![side];
-        more.extend(lefts.iter());
-        if !every_case(atoms.clone(), more, holds)? {
-            return Ok(false);
-        }
+    if let Some(r) = feasible_prove(atoms.clone(), c_len, fresh)? {
+        return Ok(Some(r));
     }
-    Ok(true)
+    let mut branches = Vec::with_capacity(first.len());
+    for side in first {
+        let mut b_atoms = atoms.clone();
+        let mut b_choices = rest.to_vec();
+        let mut b_c_len = c_len;
+        let mut b_d_len = d_len;
+        assume(
+            side,
+            &mut b_c_len,
+            &mut b_atoms,
+            &mut b_d_len,
+            &mut b_choices,
+        );
+        let Some(branch) = refute(b_atoms, &b_choices, b_c_len, b_d_len, fresh)? else {
+            return Ok(None);
+        };
+        branches.push(branch);
+    }
+    Ok(Some(Refutation {
+        steps: Vec::new(),
+        end: End::Or {
+            index: disj_idx,
+            branches,
+        },
+    }))
+}
+
+/// Splits `fact_choices` and at each leaf refutes either `fact_atoms` alone or
+/// `fact_atoms` together with one of `way_parts`.
+fn refute_one_of(
+    fact_atoms: Vec<Con>,
+    fact_choices: &[Choice<'_>],
+    c_len: usize,
+    d_len: usize,
+    way_parts: &[WayPart<'_>],
+    fresh: &mut Fresh,
+) -> Res<Option<Refutation>> {
+    if let Some(r) = feasible_prove(fact_atoms.clone(), c_len, fresh)? {
+        return Ok(Some(r));
+    }
+    let Some((&(disj_idx, first), rest)) = fact_choices.split_first() else {
+        for (w_atoms, w_choices) in way_parts {
+            let mut combined = fact_atoms.clone();
+            combined.extend(w_atoms.iter().cloned());
+            if let Some(r) = refute(combined, w_choices, c_len, d_len, fresh)? {
+                return Ok(Some(r));
+            }
+        }
+        return Ok(None);
+    };
+    let mut branches = Vec::with_capacity(first.len());
+    for side in first {
+        let mut b_atoms = fact_atoms.clone();
+        let mut b_choices = rest.to_vec();
+        let mut b_c_len = c_len;
+        let mut b_d_len = d_len;
+        assume(
+            side,
+            &mut b_c_len,
+            &mut b_atoms,
+            &mut b_d_len,
+            &mut b_choices,
+        );
+        let Some(branch) = refute_one_of(b_atoms, &b_choices, b_c_len, b_d_len, way_parts, fresh)?
+        else {
+            return Ok(None);
+        };
+        branches.push(branch);
+    }
+    Ok(Some(Refutation {
+        steps: Vec::new(),
+        end: End::Or {
+            index: disj_idx,
+            branches,
+        },
+    }))
 }
 
 /// A number grew past 128 bits.
@@ -151,6 +318,10 @@ fn mul(a: i128, b: i128) -> Res<i128> {
     a.checked_mul(b).ok_or(Overflow)
 }
 
+fn neg(a: i128) -> Res<i128> {
+    a.checked_neg().ok_or(Overflow)
+}
+
 fn gcd(a: i128, b: i128) -> i128 {
     let (mut a, mut b) = (a.unsigned_abs(), b.unsigned_abs());
     while b != 0 {
@@ -160,67 +331,161 @@ fn gcd(a: i128, b: i128) -> i128 {
 }
 
 /// A constraint: the sum of each variable times its number, plus `c`, is at
-/// least zero.
+/// least zero, together with its derivation ID.
 #[derive(Clone, Debug)]
 struct Con {
     co: BTreeMap<usize, i128>,
     c: i128,
+    id: usize,
 }
 
-/// Whether some values make every formula true. `atoms` holds the
-/// constraints already taken from the formulas that are settled, and each
-/// `or` met is decided by trying its sides in turn.
-fn satisfiable(mut atoms: Vec<Con>, pending: Vec<&Formula>) -> Res<bool> {
-    let mut choices: Vec<&[Formula]> = Vec::new();
-    let mut stack = pending;
-    while let Some(f) = stack.pop() {
-        match f {
-            Formula::Ge(l) => atoms.push(Con {
-                co: l.terms.clone(),
-                c: l.constant,
-            }),
-            Formula::And(items) => stack.extend(items),
-            Formula::Or(items) => choices.push(items),
+/// A derivation node in the arena during a `feasible_prove` call.
+#[derive(Clone, Debug)]
+enum Node {
+    Combine {
+        a: usize,
+        wa: i128,
+        b: usize,
+        wb: i128,
+    },
+    Divide {
+        from: usize,
+        by: i128,
+    },
+    DefinePos {
+        var: usize,
+        expr: Lin,
+    },
+    DefineNeg {
+        def_pos: usize,
+    },
+}
+
+fn push_node(nodes: &mut Vec<Node>, base_len: usize, node: Node) -> usize {
+    let id = base_len + nodes.len();
+    nodes.push(node);
+    id
+}
+
+/// Traces backwards from `targets` through `nodes` (which start at `base_len`)
+/// and emits only the needed steps in topological order, returning the steps,
+/// the remapped target IDs, and the new kernel constraint count.
+fn emit_needed(
+    base_len: usize,
+    nodes: &[Node],
+    targets: &[usize],
+) -> (Vec<Step>, Vec<usize>, usize) {
+    if targets.iter().all(|&t| t < base_len) {
+        return (Vec::new(), targets.to_vec(), base_len);
+    }
+    let mut visited = vec![false; nodes.len()];
+    let mut stack: Vec<usize> = targets.to_vec();
+    while let Some(id) = stack.pop() {
+        if id < base_len {
+            continue;
+        }
+        let idx = id - base_len;
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        match &nodes[idx] {
+            Node::Combine { a, b, .. } => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Node::Divide { from, .. } => {
+                stack.push(*from);
+            }
+            Node::DefinePos { .. } => {}
+            Node::DefineNeg { def_pos } => {
+                stack.push(*def_pos);
+            }
         }
     }
-    if !feasible(atoms.clone())? {
-        return Ok(false);
-    }
-    let Some((first, rest)) = choices.split_first() else {
-        return Ok(true);
+    let mut remap = vec![0usize; nodes.len()];
+    let mut steps = Vec::new();
+    let mut out_id = base_len;
+    let map = |id: usize, remap: &[usize]| -> usize {
+        if id < base_len {
+            id
+        } else {
+            remap[id - base_len]
+        }
     };
-    for side in first.iter() {
-        // The choices left are decided in turn, each as a formula of its own.
-        let mut more: Vec<&Formula> = vec![side];
-        let lefts: Vec<Formula> = rest.iter().map(|c| Formula::Or(c.to_vec())).collect();
-        more.extend(lefts.iter());
-        if satisfiable(atoms.clone(), more)? {
-            return Ok(true);
+    for (idx, node) in nodes.iter().enumerate() {
+        if !visited[idx] {
+            continue;
+        }
+        match node {
+            Node::Combine { a, wa, b, wb } => {
+                steps.push(Step::Combine {
+                    a: map(*a, &remap),
+                    wa: *wa,
+                    b: map(*b, &remap),
+                    wb: *wb,
+                });
+                remap[idx] = out_id;
+                out_id += 1;
+            }
+            Node::Divide { from, by } => {
+                steps.push(Step::Divide {
+                    from: map(*from, &remap),
+                    by: *by,
+                });
+                remap[idx] = out_id;
+                out_id += 1;
+            }
+            Node::DefinePos { var, expr } => {
+                steps.push(Step::Define {
+                    var: *var,
+                    expr: expr.clone(),
+                });
+                remap[idx] = out_id;
+                if idx + 1 < nodes.len() {
+                    remap[idx + 1] = out_id + 1;
+                }
+                out_id += 2;
+            }
+            Node::DefineNeg { .. } => {
+                // Emitted and remapped by the immediately preceding `DefinePos`.
+            }
         }
     }
-    Ok(false)
+    let mapped_targets = targets.iter().map(|&t| map(t, &remap)).collect();
+    (steps, mapped_targets, out_id)
+}
+
+/// Emits a `Refutation` ending in `End::False(contra_id)` with only the live
+/// steps contributing to `contra_id`.
+fn finish_false(base_len: usize, nodes: &[Node], contra_id: usize) -> Refutation {
+    let (steps, mapped, _) = emit_needed(base_len, nodes, &[contra_id]);
+    Refutation {
+        steps,
+        end: End::False(mapped[0]),
+    }
 }
 
 /// What normalizing a constraint finds.
 enum Norm {
     /// It holds whatever the values are.
     Always,
-    /// It holds for no values.
-    Never,
+    /// It holds for no values, with the ID of the contradicting constraint.
+    Never(usize),
     Keep(Con),
 }
 
 /// Divides a constraint by what its numbers have in common, which for
 /// whole numbers rounds the constant down, so that `2x + 1 >= 0` is
 /// `x >= 0`.
-fn normalize(mut con: Con) -> Norm {
+fn normalize(mut con: Con, base_len: usize, nodes: &mut Vec<Node>) -> Norm {
     con.co.retain(|_, k| *k != 0);
     let g = con.co.values().fold(0, |g, k| gcd(g, *k));
     if g == 0 {
         return if con.c >= 0 {
             Norm::Always
         } else {
-            Norm::Never
+            Norm::Never(con.id)
         };
     }
     if g > 1 {
@@ -228,17 +493,36 @@ fn normalize(mut con: Con) -> Norm {
             *k /= g;
         }
         con.c = con.c.div_euclid(g);
+        con.id = push_node(
+            nodes,
+            base_len,
+            Node::Divide {
+                from: con.id,
+                by: g,
+            },
+        );
     }
     Norm::Keep(con)
 }
 
-/// Whether some whole numbers make every constraint hold, by the Omega test.
-fn feasible(mut cs: Vec<Con>) -> Res<bool> {
+/// Decides whether `cs` is infeasible over the integers by the Omega test,
+/// returning `Ok(Some(refutation))` when UNSAT and `Ok(None)` when SAT.
+fn feasible_prove(cs: Vec<Con>, base_len: usize, fresh: &mut Fresh) -> Res<Option<Refutation>> {
+    let mut nodes = Vec::new();
+    feasible_with_arena(cs, base_len, &mut nodes, fresh)
+}
+
+fn feasible_with_arena(
+    mut cs: Vec<Con>,
+    base_len: usize,
+    nodes: &mut Vec<Node>,
+    fresh: &mut Fresh,
+) -> Res<Option<Refutation>> {
     loop {
         let mut kept: BTreeMap<Vec<(usize, i128)>, Con> = BTreeMap::new();
         for con in cs {
-            match normalize(con) {
-                Norm::Never => return Ok(false),
+            match normalize(con, base_len, nodes) {
+                Norm::Never(id) => return Ok(Some(finish_false(base_len, nodes, id))),
                 Norm::Always => {}
                 Norm::Keep(con) => {
                     let key: Vec<(usize, i128)> = con.co.iter().map(|(v, k)| (*v, *k)).collect();
@@ -253,21 +537,33 @@ fn feasible(mut cs: Vec<Con>) -> Res<bool> {
         }
         // Two constraints that bound a sum from both sides at once are an
         // equation, which is solved for a variable.
-        let mut equation = None;
+        let mut equation: Option<(Con, Con)> = None;
         for (key, con) in &kept {
             let opposite: Vec<(usize, i128)> = key.iter().map(|(v, k)| (*v, -k)).collect();
             if let Some(other) = kept.get(&opposite) {
                 match add(con.c, other.c)? {
-                    s if s < 0 => return Ok(false),
+                    s if s < 0 => {
+                        let contra = push_node(
+                            nodes,
+                            base_len,
+                            Node::Combine {
+                                a: con.id,
+                                wa: 1,
+                                b: other.id,
+                                wb: 1,
+                            },
+                        );
+                        return Ok(Some(finish_false(base_len, nodes, contra)));
+                    }
                     0 => {
                         // The equation whose smallest number is the smallest
                         // is solved first, so that one with a number 1 is.
                         let smallest = |c: &Con| c.co.values().map(|k| k.abs()).min();
                         if equation
                             .as_ref()
-                            .is_none_or(|e| smallest(con) < smallest(e))
+                            .is_none_or(|(e, _)| smallest(con) < smallest(e))
                         {
-                            equation = Some(con.clone());
+                            equation = Some((con.clone(), other.clone()));
                         }
                     }
                     _ => {}
@@ -275,15 +571,15 @@ fn feasible(mut cs: Vec<Con>) -> Res<bool> {
             }
         }
         cs = kept.into_values().collect();
-        if let Some(eq) = equation {
-            cs = solve_equation(cs, &eq)?;
+        if let Some((eq_pos, eq_neg)) = equation {
+            cs = solve_equation(cs, &eq_pos, &eq_neg, base_len, nodes, fresh)?;
             continue;
         }
         let mut vars: Vec<usize> = cs.iter().flat_map(|c| c.co.keys().copied()).collect();
         vars.sort_unstable();
         vars.dedup();
         if vars.is_empty() {
-            return Ok(true);
+            return Ok(None);
         }
         // A variable with bounds on one side only can always be satisfied,
         // so what mentions it is left out.
@@ -328,45 +624,492 @@ fn feasible(mut cs: Vec<Con>) -> Res<bool> {
         }
         let (inexact, _, v) = best.expect("a variable");
         let (lowers, uppers, others) = split(&cs, v);
-        let real = pairs(&lowers, &uppers, v, false)?;
+        let mark = nodes.len();
+        let real = pairs(&lowers, &uppers, v, base_len, nodes)?;
         if !inexact {
             cs = [others, real].concat();
             continue;
         }
-        if !feasible([others.clone(), real].concat())? {
-            return Ok(false);
+        if let Some(r) =
+            feasible_with_arena([others.clone(), real].concat(), base_len, nodes, fresh)?
+        {
+            return Ok(Some(r));
         }
-        let dark = pairs(&lowers, &uppers, v, true)?;
-        if feasible([others, dark].concat())? {
-            return Ok(true);
+        // Real shadow was SAT; discard nodes added only for the real-shadow attempt.
+        nodes.truncate(mark);
+
+        // Quick satisfiability check on the dark shadow: if dark shadow is SAT,
+        // the system is SAT and no proof is needed.
+        let dark_plain = dark_pairs_plain(&lowers, &uppers, v)?;
+        if feasible_bool([others.clone(), dark_plain].concat())? {
+            return Ok(None);
         }
-        // Whole numbers that fit between the bounds of the real shadow but
-        // not of the dark one are near a lower bound.
-        let widest = uppers.iter().map(|u| -u.co[&v]).max().expect("an upper");
-        for lower in &lowers {
+
+        // Dark shadow is UNSAT. Emit the pre-split steps for `others`, `lowers`,
+        // and `uppers`, then build the integer case-split proof over gray-shadow
+        // splinters and the dark shadow.
+        let mut roots: Vec<usize> = Vec::with_capacity(others.len() + lowers.len() + uppers.len());
+        roots.extend(others.iter().map(|c| c.id));
+        roots.extend(lowers.iter().map(|c| c.id));
+        roots.extend(uppers.iter().map(|c| c.id));
+        let (pre_steps, mapped, next_base) = emit_needed(base_len, nodes, &roots);
+        let mut cursor = 0;
+        let mut m_others = others;
+        for c in &mut m_others {
+            c.id = mapped[cursor];
+            cursor += 1;
+        }
+        let mut m_lowers = lowers;
+        for c in &mut m_lowers {
+            c.id = mapped[cursor];
+            cursor += 1;
+        }
+        let mut m_uppers = uppers;
+        for c in &mut m_uppers {
+            c.id = mapped[cursor];
+            cursor += 1;
+        }
+        let m_all: Vec<Con> = m_others
+            .iter()
+            .chain(&m_lowers)
+            .chain(&m_uppers)
+            .cloned()
+            .collect();
+        let widest = m_uppers.iter().map(|u| -u.co[&v]).max().expect("an upper");
+        let Some(split_ref) = refute_dark_and_splinters(
+            &m_all,
+            &m_others,
+            &m_lowers,
+            &m_uppers,
+            v,
+            widest,
+            0,
+            Vec::new(),
+            next_base,
+            fresh,
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut out = if pre_steps.is_empty() {
+            split_ref
+        } else {
+            Refutation {
+                steps: pre_steps,
+                end: match split_ref {
+                    Refutation { steps, end } if steps.is_empty() => end,
+                    other => {
+                        // Should not happen since `refute_dark_and_splinters` starts with a Split
+                        // (or if no lower has a >= 2, `inexact` was false).
+                        let mut combined_steps = Vec::new();
+                        combined_steps.extend(other.steps);
+                        return Ok(Some(prune_pre_steps(
+                            Refutation {
+                                steps: combined_steps,
+                                end: other.end,
+                            },
+                            base_len,
+                        )));
+                    }
+                },
+            }
+        };
+        if !out.steps.is_empty() {
+            out = prune_pre_steps(out, base_len);
+        }
+        return Ok(Some(out));
+    }
+}
+
+/// Builds the nested `Split` proof for inexact elimination:
+/// for each lower bound `L` with coefficient `a >= 2`, splits on `L >= most + 1`
+/// vs `L <= most`:
+/// - under `L <= most`, splits into exact splinters `L = 0, 1, ..., most`;
+/// - under `L >= most + 1` for all such lowers, combines `b * (L - (most + 1)) + a * U`
+///   (which is at least as strong as the dark shadow) and refutes `[others, dark]`.
+#[allow(clippy::too_many_arguments)]
+fn refute_dark_and_splinters(
+    all_cs: &[Con],
+    others: &[Con],
+    lowers: &[Con],
+    uppers: &[Con],
+    v: usize,
+    widest: i128,
+    idx: usize,
+    mut boosted: Vec<(usize, Con)>,
+    base_len: usize,
+    fresh: &mut Fresh,
+) -> Res<Option<Refutation>> {
+    if idx == lowers.len() {
+        // Every lower with `a >= 2` now has a boosted constraint `L - (most + 1) >= 0`.
+        // Combine each (lower, upper) pair to obtain constraints <= dark shadow.
+        let mut nodes = Vec::new();
+        let mut dark_cs = others.to_vec();
+        for (l_idx, lower) in lowers.iter().enumerate() {
             let a = lower.co[&v];
-            let most = sub(sub(mul(a, widest)?, a)?, widest)? / widest;
-            let mut i = 0;
-            while i <= most {
-                let mut up = lower.clone();
-                up.c = sub(up.c, i)?;
-                let mut down = Con {
+            let src = boosted
+                .iter()
+                .find(|(i, _)| *i == l_idx)
+                .map_or(lower, |(_, b)| b);
+            for upper in uppers {
+                let b = -upper.co[&v];
+                let use_lower = if a >= 2 && b >= 2 { src } else { lower };
+                let mut con = Con {
                     co: BTreeMap::new(),
-                    c: add(-up.c, 0)?,
+                    c: add(mul(b, use_lower.c)?, mul(a, upper.c)?)?,
+                    id: push_node(
+                        &mut nodes,
+                        base_len,
+                        Node::Combine {
+                            a: use_lower.id,
+                            wa: b,
+                            b: upper.id,
+                            wb: a,
+                        },
+                    ),
                 };
-                for (w, k) in &up.co {
-                    down.co.insert(*w, -k);
+                for (w, k) in &use_lower.co {
+                    if *w != v {
+                        let entry = con.co.entry(*w).or_insert(0);
+                        *entry = add(*entry, mul(b, *k)?)?;
+                    }
                 }
-                let mut all = cs.clone();
-                all.push(up);
-                all.push(down);
-                if feasible(all)? {
-                    return Ok(true);
+                for (w, k) in &upper.co {
+                    if *w != v {
+                        let entry = con.co.entry(*w).or_insert(0);
+                        *entry = add(*entry, mul(a, *k)?)?;
+                    }
                 }
-                i += 1;
+                dark_cs.push(con);
             }
         }
-        return Ok(false);
+        return feasible_with_arena(dark_cs, base_len, &mut nodes, fresh);
+    }
+
+    let lower = &lowers[idx];
+    let a = lower.co[&v];
+    if a < 2 {
+        return refute_dark_and_splinters(
+            all_cs,
+            others,
+            lowers,
+            uppers,
+            v,
+            widest,
+            idx + 1,
+            boosted,
+            base_len,
+            fresh,
+        );
+    }
+    let most = sub(sub(mul(a, widest)?, a)?, widest)? / widest;
+    let split_lin = Lin {
+        terms: lower.co.clone(),
+        constant: sub(lower.c, add(most, 1)?)?,
+    };
+
+    // Neg branch: `-(L - (most + 1)) - 1 >= 0`, i.e., `-L + most >= 0` (`L <= most`).
+    let neg_id = base_len;
+    let Some(neg_ref) = refute_splinters(
+        all_cs,
+        lower,
+        lower.id,
+        neg_id,
+        0,
+        most,
+        base_len + 1,
+        fresh,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    // Pos branch: `L - (most + 1) >= 0` at index `base_len`.
+    let pos_con = Con {
+        co: split_lin.terms.clone(),
+        c: split_lin.constant,
+        id: base_len,
+    };
+    boosted.push((idx, pos_con));
+    let Some(pos_ref) = refute_dark_and_splinters(
+        all_cs,
+        others,
+        lowers,
+        uppers,
+        v,
+        widest,
+        idx + 1,
+        boosted,
+        base_len + 1,
+        fresh,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    Ok(Some(Refutation {
+        steps: Vec::new(),
+        end: End::Split {
+            lin: split_lin,
+            pos: Box::new(pos_ref),
+            neg: Box::new(neg_ref),
+        },
+    }))
+}
+
+/// Splits `i <= L <= most` into exact splinters `L = i, i + 1, ..., most`.
+#[allow(clippy::too_many_arguments)]
+fn refute_splinters(
+    all_cs: &[Con],
+    lower: &Con,
+    ge_id: usize,
+    le_id: usize,
+    i: i128,
+    most: i128,
+    base_len: usize,
+    fresh: &mut Fresh,
+) -> Res<Option<Refutation>> {
+    if i == most {
+        let up = Con {
+            co: lower.co.clone(),
+            c: sub(lower.c, i)?,
+            id: ge_id,
+        };
+        let mut down = Con {
+            co: BTreeMap::new(),
+            c: neg(up.c)?,
+            id: le_id,
+        };
+        for (w, k) in &up.co {
+            down.co.insert(*w, neg(*k)?);
+        }
+        let mut cs = all_cs.to_vec();
+        cs.push(up);
+        cs.push(down);
+        return feasible_prove(cs, base_len, fresh);
+    }
+    // Split on `L - (i + 1) >= 0` vs `-L + i >= 0`.
+    let split_lin = Lin {
+        terms: lower.co.clone(),
+        constant: sub(lower.c, add(i, 1)?)?,
+    };
+    // Neg branch: `-L + i >= 0` at `base_len`, paired with `ge_id` (`L - i >= 0`).
+    let up = Con {
+        co: lower.co.clone(),
+        c: sub(lower.c, i)?,
+        id: ge_id,
+    };
+    let mut down = Con {
+        co: BTreeMap::new(),
+        c: neg(up.c)?,
+        id: base_len,
+    };
+    for (w, k) in &up.co {
+        down.co.insert(*w, neg(*k)?);
+    }
+    let mut cs = all_cs.to_vec();
+    cs.push(up);
+    cs.push(down);
+    let Some(neg_ref) = feasible_prove(cs, base_len + 1, fresh)? else {
+        return Ok(None);
+    };
+    // Pos branch: `L - (i + 1) >= 0` at `base_len`.
+    let Some(pos_ref) = refute_splinters(
+        all_cs,
+        lower,
+        base_len,
+        le_id,
+        add(i, 1)?,
+        most,
+        base_len + 1,
+        fresh,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Refutation {
+        steps: Vec::new(),
+        end: End::Split {
+            lin: split_lin,
+            pos: Box::new(pos_ref),
+            neg: Box::new(neg_ref),
+        },
+    }))
+}
+
+/// Drops any step in `r.steps` whose derived constraint(s) are never referenced
+/// anywhere in `r.steps` or `r.end`, renumbering all constraint indices >= `base_len`.
+fn prune_pre_steps(r: Refutation, base_len: usize) -> Refutation {
+    if r.steps.is_empty() {
+        return r;
+    }
+    // Map each step to the range of constraint IDs it produces.
+    let mut step_ranges: Vec<(usize, usize)> = Vec::with_capacity(r.steps.len());
+    let mut cur = base_len;
+    for s in &r.steps {
+        let count = if matches!(s, Step::Define { .. }) {
+            2
+        } else {
+            1
+        };
+        step_ranges.push((cur, cur + count));
+        cur += count;
+    }
+    let after_steps = cur;
+
+    // Collect all constraint IDs in `[base_len, after_steps)` referenced in `r.end`.
+    let mut used_ids = vec![false; after_steps - base_len];
+    mark_end_refs(&r.end, base_len, after_steps, &mut used_ids);
+
+    // Propagate backwards through `r.steps`.
+    let mut keep_step = vec![false; r.steps.len()];
+    for i in (0..r.steps.len()).rev() {
+        let (lo, hi) = step_ranges[i];
+        if (lo..hi).any(|id| used_ids[id - base_len]) {
+            keep_step[i] = true;
+            match &r.steps[i] {
+                Step::Combine { a, b, .. } => {
+                    if *a >= base_len && *a < after_steps {
+                        used_ids[*a - base_len] = true;
+                    }
+                    if *b >= base_len && *b < after_steps {
+                        used_ids[*b - base_len] = true;
+                    }
+                }
+                Step::Divide { from, .. } => {
+                    if *from >= base_len && *from < after_steps {
+                        used_ids[*from - base_len] = true;
+                    }
+                }
+                Step::Define { .. } => {}
+            }
+        }
+    }
+    if keep_step.iter().all(|&k| k) {
+        return r;
+    }
+
+    // Build remapping for `[base_len, after_steps)` and shift for `>= after_steps`.
+    let mut remap = vec![0usize; after_steps - base_len];
+    let mut new_cur = base_len;
+    let mut new_steps = Vec::new();
+    for (i, step) in r.steps.into_iter().enumerate() {
+        if !keep_step[i] {
+            continue;
+        }
+        let (lo, hi) = step_ranges[i];
+        let map = |id: usize| -> usize {
+            if id < base_len {
+                id
+            } else {
+                remap[id - base_len]
+            }
+        };
+        let mapped_step = match step {
+            Step::Combine { a, wa, b, wb } => Step::Combine {
+                a: map(a),
+                wa,
+                b: map(b),
+                wb,
+            },
+            Step::Divide { from, by } => Step::Divide {
+                from: map(from),
+                by,
+            },
+            Step::Define { var, expr } => Step::Define { var, expr },
+        };
+        new_steps.push(mapped_step);
+        for id in lo..hi {
+            remap[id - base_len] = new_cur;
+            new_cur += 1;
+        }
+    }
+    let removed = after_steps - new_cur;
+    let mut end = r.end;
+    remap_end(&mut end, base_len, after_steps, &remap, removed);
+    Refutation {
+        steps: new_steps,
+        end,
+    }
+}
+
+fn mark_refutation_refs(r: &Refutation, lo: usize, hi: usize, used: &mut [bool]) {
+    for s in &r.steps {
+        match s {
+            Step::Combine { a, b, .. } => {
+                if *a >= lo && *a < hi {
+                    used[*a - lo] = true;
+                }
+                if *b >= lo && *b < hi {
+                    used[*b - lo] = true;
+                }
+            }
+            Step::Divide { from, .. } => {
+                if *from >= lo && *from < hi {
+                    used[*from - lo] = true;
+                }
+            }
+            Step::Define { .. } => {}
+        }
+    }
+    mark_end_refs(&r.end, lo, hi, used);
+}
+
+fn mark_end_refs(end: &End, lo: usize, hi: usize, used: &mut [bool]) {
+    match end {
+        End::False(id) => {
+            if *id >= lo && *id < hi {
+                used[*id - lo] = true;
+            }
+        }
+        End::Or { branches, .. } => {
+            for b in branches {
+                mark_refutation_refs(b, lo, hi, used);
+            }
+        }
+        End::Split { pos, neg, .. } => {
+            mark_refutation_refs(pos, lo, hi, used);
+            mark_refutation_refs(neg, lo, hi, used);
+        }
+    }
+}
+
+fn remap_id(id: &mut usize, lo: usize, hi: usize, remap: &[usize], removed: usize) {
+    if *id >= hi {
+        *id -= removed;
+    } else if *id >= lo {
+        *id = remap[*id - lo];
+    }
+}
+
+fn remap_refutation(r: &mut Refutation, lo: usize, hi: usize, remap: &[usize], removed: usize) {
+    for s in &mut r.steps {
+        match s {
+            Step::Combine { a, b, .. } => {
+                remap_id(a, lo, hi, remap, removed);
+                remap_id(b, lo, hi, remap, removed);
+            }
+            Step::Divide { from, .. } => {
+                remap_id(from, lo, hi, remap, removed);
+            }
+            Step::Define { .. } => {}
+        }
+    }
+    remap_end(&mut r.end, lo, hi, remap, removed);
+}
+
+fn remap_end(end: &mut End, lo: usize, hi: usize, remap: &[usize], removed: usize) {
+    match end {
+        End::False(id) => remap_id(id, lo, hi, remap, removed),
+        End::Or { branches, .. } => {
+            for b in branches {
+                remap_refutation(b, lo, hi, remap, removed);
+            }
+        }
+        End::Split { pos, neg, .. } => {
+            remap_refutation(pos, lo, hi, remap, removed);
+            remap_refutation(neg, lo, hi, remap, removed);
+        }
     }
 }
 
@@ -385,16 +1128,32 @@ fn split(cs: &[Con], v: usize) -> (Vec<Con>, Vec<Con>, Vec<Con>) {
 }
 
 /// What each lower bound and each upper bound of `v` say of the rest, once
-/// `v` is left out. With `dark`, the constraints are those that make a whole
-/// number between them certain.
-fn pairs(lowers: &[Con], uppers: &[Con], v: usize, dark: bool) -> Res<Vec<Con>> {
+/// `v` is left out (real shadow), recording each `Combine` node.
+fn pairs(
+    lowers: &[Con],
+    uppers: &[Con],
+    v: usize,
+    base_len: usize,
+    nodes: &mut Vec<Node>,
+) -> Res<Vec<Con>> {
     let mut out = Vec::new();
     for lower in lowers {
         for upper in uppers {
             let (a, b) = (lower.co[&v], -upper.co[&v]);
+            let id = push_node(
+                nodes,
+                base_len,
+                Node::Combine {
+                    a: lower.id,
+                    wa: b,
+                    b: upper.id,
+                    wb: a,
+                },
+            );
             let mut con = Con {
                 co: BTreeMap::new(),
                 c: add(mul(b, lower.c)?, mul(a, upper.c)?)?,
+                id,
             };
             for (w, k) in &lower.co {
                 if *w != v {
@@ -408,8 +1167,35 @@ fn pairs(lowers: &[Con], uppers: &[Con], v: usize, dark: bool) -> Res<Vec<Con>> 
                     *entry = add(*entry, mul(a, *k)?)?;
                 }
             }
-            if dark {
-                con.c = sub(con.c, mul(a - 1, b - 1)?)?;
+            out.push(con);
+        }
+    }
+    Ok(out)
+}
+
+/// Dark shadow pairs without proof nodes, used only for the fast SAT check
+/// before building a split proof.
+fn dark_pairs_plain(lowers: &[Con], uppers: &[Con], v: usize) -> Res<Vec<Con>> {
+    let mut out = Vec::new();
+    for lower in lowers {
+        for upper in uppers {
+            let (a, b) = (lower.co[&v], -upper.co[&v]);
+            let mut con = Con {
+                co: BTreeMap::new(),
+                c: sub(add(mul(b, lower.c)?, mul(a, upper.c)?)?, mul(a - 1, b - 1)?)?,
+                id: 0,
+            };
+            for (w, k) in &lower.co {
+                if *w != v {
+                    let entry = con.co.entry(*w).or_insert(0);
+                    *entry = add(*entry, mul(b, *k)?)?;
+                }
+            }
+            for (w, k) in &upper.co {
+                if *w != v {
+                    let entry = con.co.entry(*w).or_insert(0);
+                    *entry = add(*entry, mul(a, *k)?)?;
+                }
             }
             out.push(con);
         }
@@ -417,66 +1203,347 @@ fn pairs(lowers: &[Con], uppers: &[Con], v: usize, dark: bool) -> Res<Vec<Con>> 
     Ok(out)
 }
 
-/// The constraints with a variable replaced by a sum.
-fn replace(cs: Vec<Con>, v: usize, by: &Con) -> Res<Vec<Con>> {
-    let mut out = Vec::new();
-    for mut con in cs {
-        if let Some(k) = con.co.remove(&v) {
-            for (w, n) in &by.co {
-                let entry = con.co.entry(*w).or_insert(0);
-                *entry = add(*entry, mul(k, *n)?)?;
+/// Fast satisfiability-only Omega check used solely to short-circuit when the
+/// dark shadow is satisfiable (so no proof exists).
+fn feasible_bool(mut cs: Vec<Con>) -> Res<bool> {
+    let mut dummy_nodes = Vec::new();
+    loop {
+        let mut kept: BTreeMap<Vec<(usize, i128)>, Con> = BTreeMap::new();
+        for mut con in cs {
+            con.co.retain(|_, k| *k != 0);
+            let g = con.co.values().fold(0, |g, k| gcd(g, *k));
+            if g == 0 {
+                if con.c < 0 {
+                    return Ok(false);
+                }
+                continue;
             }
-            con.c = add(con.c, mul(k, by.c)?)?;
+            if g > 1 {
+                for k in con.co.values_mut() {
+                    *k /= g;
+                }
+                con.c = con.c.div_euclid(g);
+            }
+            let key: Vec<(usize, i128)> = con.co.iter().map(|(v, k)| (*v, *k)).collect();
+            match kept.get_mut(&key) {
+                Some(old) if old.c <= con.c => {}
+                _ => {
+                    kept.insert(key, con);
+                }
+            }
         }
-        out.push(con);
+        let mut equation: Option<(Con, Con)> = None;
+        for (key, con) in &kept {
+            let opposite: Vec<(usize, i128)> = key.iter().map(|(v, k)| (*v, -k)).collect();
+            if let Some(other) = kept.get(&opposite) {
+                match add(con.c, other.c)? {
+                    s if s < 0 => return Ok(false),
+                    0 => {
+                        let smallest = |c: &Con| c.co.values().map(|k| k.abs()).min();
+                        if equation
+                            .as_ref()
+                            .is_none_or(|(e, _)| smallest(con) < smallest(e))
+                        {
+                            equation = Some((con.clone(), other.clone()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        cs = kept.into_values().collect();
+        if let Some((eq_pos, eq_neg)) = equation {
+            let mut max_v = cs
+                .iter()
+                .chain([&eq_pos])
+                .flat_map(|c| c.co.keys().copied())
+                .max()
+                .map_or(0, |v| v + 1);
+            let dummy_goal = Formula::And(Vec::new());
+            let mut f = Fresh {
+                facts: &[],
+                goal: &dummy_goal,
+                next: Some(max_v),
+            };
+            cs = solve_equation(cs, &eq_pos, &eq_neg, 0, &mut dummy_nodes, &mut f)?;
+            max_v = f.next.unwrap_or(max_v);
+            let _ = max_v;
+            continue;
+        }
+        let mut vars: Vec<usize> = cs.iter().flat_map(|c| c.co.keys().copied()).collect();
+        vars.sort_unstable();
+        vars.dedup();
+        if vars.is_empty() {
+            return Ok(true);
+        }
+        let one_sided = vars.iter().copied().find(|v| {
+            let (mut below, mut above) = (false, false);
+            for con in &cs {
+                match con.co.get(v) {
+                    Some(k) if *k > 0 => below = true,
+                    Some(_) => above = true,
+                    None => {}
+                }
+            }
+            !(below && above)
+        });
+        if let Some(v) = one_sided {
+            cs.retain(|c| !c.co.contains_key(&v));
+            continue;
+        }
+        let mut best: Option<(bool, usize, usize)> = None;
+        for v in &vars {
+            let (mut lowers, mut uppers) = (0usize, 0usize);
+            let (mut lower_unit, mut upper_unit) = (true, true);
+            for con in &cs {
+                match con.co.get(v) {
+                    Some(k) if *k > 0 => {
+                        lowers += 1;
+                        lower_unit &= *k == 1;
+                    }
+                    Some(k) => {
+                        uppers += 1;
+                        upper_unit &= *k == -1;
+                    }
+                    None => {}
+                }
+            }
+            let candidate = (!(lower_unit || upper_unit), lowers * uppers, *v);
+            if best.is_none_or(|b| candidate < b) {
+                best = Some(candidate);
+            }
+        }
+        let (inexact, _, v) = best.expect("a variable");
+        let (lowers, uppers, others) = split(&cs, v);
+        let real = pairs(&lowers, &uppers, v, 0, &mut dummy_nodes)?;
+        if !inexact {
+            cs = [others, real].concat();
+            continue;
+        }
+        if !feasible_bool([others.clone(), real].concat())? {
+            return Ok(false);
+        }
+        let dark = dark_pairs_plain(&lowers, &uppers, v)?;
+        if feasible_bool([others, dark].concat())? {
+            return Ok(true);
+        }
+        let widest = uppers.iter().map(|u| -u.co[&v]).max().expect("an upper");
+        for lower in &lowers {
+            let a = lower.co[&v];
+            let most = sub(sub(mul(a, widest)?, a)?, widest)? / widest;
+            let mut i = 0;
+            while i <= most {
+                let mut up = lower.clone();
+                up.c = sub(up.c, i)?;
+                let mut down = Con {
+                    co: BTreeMap::new(),
+                    c: neg(up.c)?,
+                    id: 0,
+                };
+                for (w, k) in &up.co {
+                    down.co.insert(*w, neg(*k)?);
+                }
+                let mut all = cs.clone();
+                all.push(up);
+                all.push(down);
+                if feasible_bool(all)? {
+                    return Ok(true);
+                }
+                i += 1;
+            }
+        }
+        return Ok(false);
     }
-    Ok(out)
 }
 
-/// The constraints with the equation `eq = 0` used to leave a variable out.
-fn solve_equation(cs: Vec<Con>, eq: &Con) -> Res<Vec<Con>> {
+/// The constraints with the equation `eq_pos = 0` (`eq_pos >= 0` and `eq_neg = -eq_pos >= 0`)
+/// used to leave a variable out, recording every derivation node.
+fn solve_equation(
+    cs: Vec<Con>,
+    eq_pos: &Con,
+    eq_neg: &Con,
+    base_len: usize,
+    nodes: &mut Vec<Node>,
+    fresh: &mut Fresh,
+) -> Res<Vec<Con>> {
     // A variable whose number is 1 or -1 is the sum of the others.
-    if let Some((v, a)) = eq.co.iter().find(|(_, k)| k.abs() == 1) {
-        let (v, a) = (*v, *a);
-        let mut by = Con {
-            co: BTreeMap::new(),
-            c: mul(-a, eq.c)?,
-        };
-        for (w, k) in &eq.co {
-            if *w != v {
-                by.co.insert(*w, mul(-a, *k)?);
+    if let Some((&v, &a)) = eq_pos.co.iter().find(|(_, k)| k.abs() == 1) {
+        let mut by_co = BTreeMap::new();
+        let by_c = mul(-a, eq_pos.c)?;
+        for (&w, &k) in &eq_pos.co {
+            if w != v {
+                by_co.insert(w, mul(-a, k)?);
             }
         }
-        return replace(cs, v, &by);
+        let mut out = Vec::with_capacity(cs.len());
+        for mut con in cs {
+            if let Some(k) = con.co.remove(&v) {
+                for (&w, &n) in &by_co {
+                    let entry = con.co.entry(w).or_insert(0);
+                    *entry = add(*entry, mul(k, n)?)?;
+                }
+                con.c = add(con.c, mul(k, by_c)?)?;
+                // `con' = con + (-k * a) * eq_pos`.
+                let w = mul(neg(k)?, a)?;
+                con.id = if w > 0 {
+                    push_node(
+                        nodes,
+                        base_len,
+                        Node::Combine {
+                            a: con.id,
+                            wa: 1,
+                            b: eq_pos.id,
+                            wb: w,
+                        },
+                    )
+                } else {
+                    push_node(
+                        nodes,
+                        base_len,
+                        Node::Combine {
+                            a: con.id,
+                            wa: 1,
+                            b: eq_neg.id,
+                            wb: neg(w)?,
+                        },
+                    )
+                };
+            }
+            out.push(con);
+        }
+        return Ok(out);
     }
-    // Otherwise a new variable is chosen so that the numbers of the equation
-    // get smaller, as Pugh describes.
-    let (&k, &a) = eq
+    // Otherwise a fresh variable `sigma` is introduced so that the numbers of
+    // the equation get smaller, as Pugh describes.
+    let (&k, &a) = eq_pos
         .co
         .iter()
         .min_by_key(|(v, a)| (a.abs(), **v))
         .expect("a variable");
-    let m = a.abs() + 1;
-    let sigma = cs
-        .iter()
-        .chain([eq])
-        .flat_map(|c| c.co.keys().copied())
-        .max()
-        .map_or(0, |v| v + 1);
+    let m = add(a.checked_abs().ok_or(Overflow)?, 1)?;
+    let sigma = fresh.alloc();
     let s = a.signum();
-    let hat = |n: i128| -> Res<i128> {
-        let twice = add(mul(2, n)?, m)?;
-        sub(n, mul(m, twice.div_euclid(mul(2, m)?))?)
-    };
-    let mut by = Con {
-        co: BTreeMap::new(),
-        c: mul(s, hat(eq.c)?)?,
-    };
-    by.co.insert(sigma, mul(-s, m)?);
-    for (w, n) in &eq.co {
-        if *w != k {
-            by.co.insert(*w, mul(s, hat(*n)?)?);
+    let two_m = mul(2, m)?;
+    let quot = |n: i128| -> Res<i128> { Ok(add(mul(2, n)?, m)?.div_euclid(two_m)) };
+    let hat = |n: i128| -> Res<i128> { sub(n, mul(m, quot(n)?)?) };
+
+    // Define `sigma = -s * k - sum_{w != k} quot(n_w) * w - quot(c)`.
+    let mut def_terms = BTreeMap::new();
+    def_terms.insert(k, -s);
+    for (&w, &n) in &eq_pos.co {
+        if w != k {
+            let q = neg(quot(n)?)?;
+            if q != 0 {
+                def_terms.insert(w, q);
+            }
         }
     }
-    replace(cs, k, &by)
+    let def_expr = Lin {
+        terms: def_terms,
+        constant: neg(quot(eq_pos.c)?)?,
+    };
+    let def_pos = push_node(
+        nodes,
+        base_len,
+        Node::DefinePos {
+            var: sigma,
+            expr: def_expr,
+        },
+    );
+    let def_neg = push_node(nodes, base_len, Node::DefineNeg { def_pos });
+
+    // `by - k = m * def_neg + eq_pos` (when s == 1) or `m * def_pos + eq_neg` (when s == -1),
+    // and `k - by` is the opposite combination.
+    let (by_minus_k, k_minus_by) = if s == 1 {
+        (
+            push_node(
+                nodes,
+                base_len,
+                Node::Combine {
+                    a: def_neg,
+                    wa: m,
+                    b: eq_pos.id,
+                    wb: 1,
+                },
+            ),
+            push_node(
+                nodes,
+                base_len,
+                Node::Combine {
+                    a: def_pos,
+                    wa: m,
+                    b: eq_neg.id,
+                    wb: 1,
+                },
+            ),
+        )
+    } else {
+        (
+            push_node(
+                nodes,
+                base_len,
+                Node::Combine {
+                    a: def_pos,
+                    wa: m,
+                    b: eq_neg.id,
+                    wb: 1,
+                },
+            ),
+            push_node(
+                nodes,
+                base_len,
+                Node::Combine {
+                    a: def_neg,
+                    wa: m,
+                    b: eq_pos.id,
+                    wb: 1,
+                },
+            ),
+        )
+    };
+
+    let mut by_co = BTreeMap::new();
+    let by_c = mul(s, hat(eq_pos.c)?)?;
+    by_co.insert(sigma, mul(-s, m)?);
+    for (&w, &n) in &eq_pos.co {
+        if w != k {
+            by_co.insert(w, mul(s, hat(n)?)?);
+        }
+    }
+
+    let mut out = Vec::with_capacity(cs.len());
+    for mut con in cs {
+        if let Some(ck) = con.co.remove(&k) {
+            for (&w, &n) in &by_co {
+                let entry = con.co.entry(w).or_insert(0);
+                *entry = add(*entry, mul(ck, n)?)?;
+            }
+            con.c = add(con.c, mul(ck, by_c)?)?;
+            con.id = if ck > 0 {
+                push_node(
+                    nodes,
+                    base_len,
+                    Node::Combine {
+                        a: con.id,
+                        wa: 1,
+                        b: by_minus_k,
+                        wb: ck,
+                    },
+                )
+            } else {
+                push_node(
+                    nodes,
+                    base_len,
+                    Node::Combine {
+                        a: con.id,
+                        wa: 1,
+                        b: k_minus_by,
+                        wb: neg(ck)?,
+                    },
+                )
+            };
+        }
+        out.push(con);
+    }
+    Ok(out)
 }

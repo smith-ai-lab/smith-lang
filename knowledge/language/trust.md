@@ -5,6 +5,7 @@ description: The rule that Smith trusts nothing but a small kernel that checks p
 status: partial
 built:
   - "the kernel, in `bootstrap/src/kernel.rs`, which works a core term out one step at a time with no compiled code and depends on the core term alone: numbers, the comparisons, `+`, `-`, `*`, structs, tuples, lists, enums, `match`, bindings, calls of functions of the file, lambdas, loops, a round at a time with the `mut`s handed on; a run is given a number of steps and fails naming it when it takes more; and a `bool` carries the comparison that decided it, with where it is written and the numbers it compared; it proves a `requires` of a predicate whose arguments are written out, as [Contracts](contracts.md#a-requirement-that-is-worked-out) says, checks the steps of a proof function against the statement it owes, of which `same`, `unfold`, `replace`, `arith`, a call of a proof function, and the name of a proof the function was given are read, `arith` by the kernel's own solution of the sums of equalities, with no checker's `arith` in it, taking a handed proof of `x == y` between two lists as `x.size == y.size` and the equalities and inequalities of whole numbers that the cases of an `if` say hold as facts, and works out `xs.size`, `xs[i]`, `t.bytes`, a loop over a text, `push(xs, x)`, and `xs[a..b]` of a slice, of which a proof may use the size, as the next section says of what is added"
+  - "the kernel's linear arithmetic proof checker, in `bootstrap/src/kernel/arith.rs`, which checks every refutation `arith` produces by replaying positive linear combinations, integer division rounding, fresh variable definitions, disjunction splits, and integer case splits to a contradiction, with checked 128-bit arithmetic and no search"
 ---
 
 # What is trusted
@@ -62,7 +63,6 @@ These are promises that nothing checks today. Each is a debt, and the list is he
 
 | Trusted | Where it is said | What would end it |
 | --- | --- | --- |
-| `arith`, which decides what it decides with no proof to show | [What arith proves](arith.md) | `arith` gives a proof that the kernel checks |
 | The compiler, from the core term to the executable | [The compiler](../compiler.md) | Not planned. A compiler written in the language it proves things in is where it would start |
 | The laws of an `Ord` that a program writes: that `compare` is `equal` when `==` is true, and that the order agrees with itself. `Eq` has no law to trust, as a program does not write it, and `Hash` has none, as any function gives the same answer for the same value | [Comparisons](comparisons.md) | Each law is a function of the trait, and an `impl Ord` supplies it |
 | That a `backward` equals the derivative | [Differentiable](differentiable.md) | Not planned for floats |

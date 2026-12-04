@@ -141,6 +141,21 @@ pub fn check_timed(
     checked_only_in(source, &check::Library::standard(), timings).map(check_reports)
 }
 
+/// One fact decided by `arith`: its assumed facts, its goal, and the
+/// kernel-checked refutation.
+pub type ArithProofRecord = (
+    Vec<kernel::arith::Formula>,
+    kernel::arith::Formula,
+    kernel::arith::Refutation,
+);
+
+/// Checks a source file and returns every `(facts, goal, proof)` that `arith`
+/// decided, each already verified by [`kernel::arith::check`].
+pub fn arith_proofs(source: &[u8]) -> Result<Vec<ArithProofRecord>, Vec<diag::Error>> {
+    let (res, proofs) = check::record_proofs(|| check(source));
+    res.map(|_| proofs)
+}
+
 /// The `hole(name)` reports of a source file, in the order they are written,
 /// or the errors `compile` reports before a target is involved.
 pub fn holes(source: &[u8]) -> Result<Vec<diag::Error>, Vec<diag::Error>> {
