@@ -1725,81 +1725,45 @@ impl Reader[In] {
     if not r.pending and at0 > 0 and at0 < t.size {
       prev = t[at0 - 1]
       if prev == ':' or prev == ',' or prev == '[' {
-        c = t[at0]
-        if c == '-' {
-          start = at0 + 1
-          if start < t.size {
-            d0 = t[start]
-            if d0 >= '1' and d0 <= '9' {
-              mut n: u64 = d0 - '0'
-              mut stop: Nat = t.size
-              mut ok = true
-              loop j in start + 1..t.size {
-                d = t[j]
-                if d >= '0' and d <= '9' {
-                  digit: u64 = d - '0'
-                  n = wrapping_add(wrapping_mul(n, 10), digit)
-                } else {
-                  if d == '.' or d == 'e' or d == 'E' { ok = false }
-                  stop = j
-                  break
-                }
-              }
-              val = n
-              if ok and stop - start <= 19 and val <= 9223372036854775807 {
-                v: 0..9223372036854775808 = val
-                r.at = stop
-                r.mark = at0
-                return Result.ok(0 - v)
-              }
-            } else if d0 == '0' {
-              next_at = start + 1
-              if next_at == t.size {
-                r.at = next_at
-                r.mark = at0
-                return Result.ok(0)
-              }
-              nx = t[next_at]
-              if nx != '.' and nx != 'e' and nx != 'E' and (nx < '0' or nx > '9') {
-                r.at = next_at
-                r.mark = at0
-                return Result.ok(0)
+        neg = t[at0] == '-'
+        start = if neg { at0 + 1 } else { at0 }
+        if start < t.size {
+          d0 = t[start]
+          if d0 >= '1' and d0 <= '9' {
+            mut n: u64 = d0 - '0'
+            mut stop: Nat = t.size
+            mut ok = true
+            loop j in start + 1..t.size {
+              d = t[j]
+              if d >= '0' and d <= '9' {
+                digit: u64 = d - '0'
+                n = wrapping_add(wrapping_mul(n, 10), digit)
+              } else {
+                if d == '.' or d == 'e' or d == 'E' { ok = false }
+                stop = j
+                break
               }
             }
-          }
-        } else if c >= '1' and c <= '9' {
-          mut n: u64 = c - '0'
-          mut stop: Nat = t.size
-          mut ok = true
-          loop j in at0 + 1..t.size {
-            d = t[j]
-            if d >= '0' and d <= '9' {
-              digit: u64 = d - '0'
-              n = wrapping_add(wrapping_mul(n, 10), digit)
-            } else {
-              if d == '.' or d == 'e' or d == 'E' { ok = false }
-              stop = j
-              break
+            val = n
+            if ok and stop - start <= 19 and val <= 9223372036854775807 {
+              v: 0..9223372036854775808 = val
+              r.at = stop
+              r.mark = at0
+              return Result.ok(if neg { 0 - v } else { v })
             }
-          }
-          val = n
-          if ok and stop - at0 <= 19 and val <= 9223372036854775807 {
-            r.at = stop
-            r.mark = at0
-            return Result.ok(val)
-          }
-        } else if c == '0' {
-          next_at = at0 + 1
-          if next_at == t.size {
-            r.at = next_at
-            r.mark = at0
-            return Result.ok(0)
-          }
-          nx = t[next_at]
-          if nx != '.' and nx != 'e' and nx != 'E' and (nx < '0' or nx > '9') {
-            r.at = next_at
-            r.mark = at0
-            return Result.ok(0)
+          } else if d0 == '0' {
+            next_at = start + 1
+            if next_at == t.size {
+              r.at = next_at
+              r.mark = at0
+              return Result.ok(0)
+            }
+            nx = t[next_at]
+            if nx != '.' and nx != 'e' and nx != 'E' and (nx < '0' or nx > '9') {
+              r.at = next_at
+              r.mark = at0
+              return Result.ok(0)
+            }
           }
         }
       }
