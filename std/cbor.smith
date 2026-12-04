@@ -1,0 +1,220 @@
+use std.bits (bit_and, bit_or, shift_left, shift_right)
+use std.list (push)
+use std.text (from_utf8)
+
+// A CBOR data item (RFC 8949), without floats or semantic tags.
+// Nothing in this module holds a secret.
+pub enum Value {
+  unsigned: Nat
+  negative: -18446744073709551616..0
+  bytes: Slice[Byte]
+  text: str
+  array: List[Value]
+  map: List[(Value, Value)]
+  boolean: bool
+  null
+  undefined
+  simple: Byte
+}
+
+// An error returned when bytes are not a valid CBOR item, with the byte offset
+// in the input where reading failed.
+pub struct CborError {
+  pub offset: Nat
+  pub message: str
+}
+
+impl Fmt[CborError] {
+  fn fmt(value: CborError) -> str <Alloc> {
+    "{value.message} at byte {value.offset}"
+  }
+}
+
+fn read_u16(bytes: Slice[Byte], at: Nat) -> u16
+  requires at + 1 < bytes.size
+{
+  bit_or(shift_left(bytes[at], 8), bytes[at + 1])
+}
+
+fn read_u32(bytes: Slice[Byte], at: Nat) -> u32
+  requires at + 3 < bytes.size
+{
+  bit_or(
+    bit_or(shift_left(bytes[at], 24), shift_left(bytes[at + 1], 16)),
+    bit_or(shift_left(bytes[at + 2], 8), bytes[at + 3]),
+  )
+}
+
+fn read_u64(bytes: Slice[Byte], at: Nat) -> Nat
+  requires at + 7 < bytes.size
+{
+  hi = read_u32(bytes, at)
+  lo = read_u32(bytes, at + 4)
+  bit_or(shift_left(hi, 32), lo)
+}
+
+fn read_arg(bytes: Slice[Byte], at: Nat, ai: 0..32) -> Result[(Nat, Nat), CborError]
+  requires at < bytes.size
+{
+  if ai < 24 {
+    n: Nat = ai
+    .ok((n, at + 1))
+  } else if ai == 24 {
+    if at + 1 >= bytes.size {
+      return .err(CborError(offset: at, message: "unexpected end of input"))
+    }
+    n: Nat = bytes[at + 1]
+    .ok((n, at + 2))
+  } else if ai == 25 {
+    if at + 2 >= bytes.size {
+      return .err(CborError(offset: at, message: "unexpected end of input"))
+    }
+    n: Nat = read_u16(bytes, at + 1)
+    .ok((n, at + 3))
+  } else if ai == 26 {
+    if at + 4 >= bytes.size {
+      return .err(CborError(offset: at, message: "unexpected end of input"))
+    }
+    n: Nat = read_u32(bytes, at + 1)
+    .ok((n, at + 5))
+  } else if ai == 27 {
+    if at + 8 >= bytes.size {
+      return .err(CborError(offset: at, message: "unexpected end of input"))
+    }
+    .ok((read_u64(bytes, at + 1), at + 9))
+  } else if ai == 31 {
+    .err(CborError(offset: at, message: "indefinite length is not supported"))
+  } else {
+    .err(CborError(offset: at, message: "reserved additional information"))
+  }
+}
+
+fn parse(bytes: Slice[Byte], at: Nat, depth: 0..17) -> Result[(Value, Nat), CborError] <Alloc>
+  decreases 16 - depth
+{
+  if at >= bytes.size {
+    return .err(CborError(offset: at, message: "unexpected end of input"))
+  }
+  first = bytes[at]
+  major = shift_right(first, 5)
+  ai = bit_and(first, 31)
+  if major == 0 {
+    (arg, next) = try read_arg(bytes, at, ai)
+    .ok((.unsigned(arg), next))
+  } else if major == 1 {
+    (arg, next) = try read_arg(bytes, at, ai)
+    one: -1..0 = -1
+    .ok((.negative(one - arg), next))
+  } else if major == 2 {
+    (len, start) = try read_arg(bytes, at, ai)
+    if start > bytes.size {
+      return .err(CborError(offset: at, message: "length past end of input"))
+    }
+    if len > bytes.size - start {
+      return .err(CborError(offset: at, message: "length past end of input"))
+    }
+    end = start + len
+    .ok((.bytes(bytes[start..end]), end))
+  } else if major == 3 {
+    (len, start) = try read_arg(bytes, at, ai)
+    if start > bytes.size {
+      return .err(CborError(offset: at, message: "length past end of input"))
+    }
+    if len > bytes.size - start {
+      return .err(CborError(offset: at, message: "length past end of input"))
+    }
+    end = start + len
+    match from_utf8(bytes[start..end]) {
+      .ok(t) { .ok((.text(t), end)) }
+      .err(e) { .err(CborError(offset: start, message: "text string is not valid UTF-8")) }
+    }
+  } else if major == 4 {
+    if depth >= 16 {
+      return .err(CborError(offset: at, message: "nesting deeper than 16"))
+    }
+    (count, start) = try read_arg(bytes, at, ai)
+    if start > bytes.size {
+      return .err(CborError(offset: at, message: "length past end of input"))
+    }
+    if count > bytes.size - start {
+      return .err(CborError(offset: at, message: "length past end of input"))
+    }
+    mut items: List[Value] = []
+    mut pos = start
+    loop i in 0..count {
+      (item, next) = try parse(bytes, pos, depth + 1)
+      push(mut items, take item)
+      pos = next
+    }
+    .ok((.array(items), pos))
+  } else if major == 5 {
+    if depth >= 16 {
+      return .err(CborError(offset: at, message: "nesting deeper than 16"))
+    }
+    (count, start) = try read_arg(bytes, at, ai)
+    if start > bytes.size {
+      return .err(CborError(offset: at, message: "length past end of input"))
+    }
+    if count > (bytes.size - start) / 2 {
+      return .err(CborError(offset: at, message: "length past end of input"))
+    }
+    mut entries: List[(Value, Value)] = []
+    mut pos = start
+    loop i in 0..count {
+      (k, after_k) = try parse(bytes, pos, depth + 1)
+      (v, after_v) = try parse(bytes, after_k, depth + 1)
+      pair = (k, v)
+      push(mut entries, take pair)
+      pos = after_v
+    }
+    .ok((.map(entries), pos))
+  } else if major == 6 {
+    .err(CborError(offset: at, message: "tags are not supported"))
+  } else {
+    if ai == 20 {
+      .ok((.boolean(false), at + 1))
+    } else if ai == 21 {
+      .ok((.boolean(true), at + 1))
+    } else if ai == 22 {
+      .ok((.null, at + 1))
+    } else if ai == 23 {
+      .ok((.undefined, at + 1))
+    } else if ai < 20 {
+      .ok((.simple(ai), at + 1))
+    } else if ai == 24 {
+      if at + 1 >= bytes.size {
+        return .err(CborError(offset: at, message: "unexpected end of input"))
+      }
+      v = bytes[at + 1]
+      if v < 32 {
+        return .err(CborError(offset: at, message: "invalid simple value"))
+      }
+      .ok((.simple(v), at + 2))
+    } else if ai == 25 or ai == 26 or ai == 27 {
+      .err(CborError(offset: at, message: "floats are not supported"))
+    } else if ai == 31 {
+      .err(CborError(offset: at, message: "unexpected break code"))
+    } else {
+      .err(CborError(offset: at, message: "reserved simple value"))
+    }
+  }
+}
+
+// Reads one CBOR value from the front of `bytes` and gives it with the bytes
+// after it.
+pub fn value(bytes: Slice[Byte]) -> Result[(Value, Slice[Byte]), CborError] <Alloc> {
+  (v, end) = try parse(bytes, 0, 0)
+  if end > bytes.size {
+    return .err(CborError(offset: bytes.size, message: "length past end of input"))
+  }
+  .ok((v, bytes[end..]))
+}
+
+// Reads a single CBOR value that fills all of `bytes`.
+pub fn read(bytes: Slice[Byte]) -> Result[Value, CborError] <Alloc> {
+  (v, end) = try parse(bytes, 0, 0)
+  if end < bytes.size {
+    return .err(CborError(offset: end, message: "trailing bytes after value"))
+  }
+  .ok(v)
+}

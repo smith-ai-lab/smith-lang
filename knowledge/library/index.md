@@ -13,6 +13,7 @@ The modules of the standard library, one file each, named for the module. A modu
 - [http1.md](http1.md): `std.http1`, which reads and writes the messages of HTTP/1.1 as bytes, with nothing read that the standard says to refuse.
 - [http2.md](http2.md): `std.http2`, which reads and writes the frames of HTTP/2 and the compressed headers of HPACK as bytes.
 - [der.md](der.md): `std.der` and `std.x509`, which read the tagged values of DER and the parts of a certificate, and check nothing.
+- [cbor.md](cbor.md): `std.cbor`, which reads CBOR data items without floats or tags into values or an error with the byte offset.
 - [serialize.md](serialize.md): `Serialize`, by which a value describes its shape to a writer that knows a format, and `Writer`, which a format has.
 - [deserialize.md](deserialize.md): `Deserialize`, by which a value is built from a reader that knows a format, `Reader`, which a format has, and what is done with a missing field.
 - [jsonschema.md](jsonschema.md): `std.jsonschema`, a `Describer` that gives the JSON Schema of a type for the JSON that `std.json` writes and reads.
@@ -29,6 +30,8 @@ The modules of the standard library, one file each, named for the module. A modu
 - [secret.md](secret.md): `Secret[T]`, a value the time a program takes must not depend on, which cannot steer a branch or be an index.
 - [base64.md](base64.md): `std.base64`, which writes bytes as text in the base64 alphabet and reads them back, in the standard form and in the form for an address.
 - [sha2.md](sha2.md): `std.sha2`, with `sha256` and `hmac_sha256`, which signs bytes with a key that is a secret.
+- [p256.md](p256.md): `std.p256`, with `public_key` and `verify`, which verify ECDSA P-256 signatures over SHA-256.
+- [ed25519.md](ed25519.md): `std.ed25519`, with `public_key` and `verify`, which verify Ed25519 signatures.
 - [jwt.md](jwt.md): `std.jwt`, with `verify`, which gives the claims of a token only when its signature, time, issuer, and audience are right.
 - [oauth.md](oauth.md): `std.oauth`, with which a server is an OAuth resource server: it says which authorization server to use and lets in only a request with a token from it.
 - [random.md](random.md): random bits from a key, distributions as ordinary structs with the `Sample` and `LogProb` traits, and how a program adds its own.
