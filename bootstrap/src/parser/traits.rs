@@ -5,7 +5,7 @@ use super::*;
 
 /// `without Trait for Type`, which takes away a trait the type would be
 /// given automatically.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Without {
     pub pos: Pos,
     /// The trait, and where its name is.

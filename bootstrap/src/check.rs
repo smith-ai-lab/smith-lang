@@ -293,6 +293,216 @@ const PRELUDE: Prelude<'static> = Prelude {
     parsed: Some(&PARSED),
 };
 
+/// A parsed piece of a built-in embedded `std/` module, shared across
+/// compilations in the same process.
+struct CachedStdPiece {
+    functions: Vec<Arc<Function>>,
+    structs: Vec<Arc<Struct>>,
+    enums: Vec<Arc<Enum>>,
+    traits: Vec<Arc<Trait>>,
+    effects: Vec<crate::parser::EffectDef>,
+    impls: Vec<Arc<Impl>>,
+    withouts: Vec<crate::parser::Without>,
+    uses: Vec<crate::parser::Use>,
+    exports: Vec<String>,
+    floats: bool,
+    unbuilt: Vec<Error>,
+}
+
+impl CachedStdPiece {
+    fn from_file(file: File) -> Self {
+        Self {
+            functions: file.functions,
+            structs: file.structs,
+            enums: file.enums,
+            traits: file.traits,
+            effects: file.effects,
+            impls: file.impls,
+            withouts: file.withouts,
+            uses: file.uses,
+            exports: file.exports,
+            floats: file.floats,
+            unbuilt: file.unbuilt,
+        }
+    }
+
+    fn to_file(&self) -> File {
+        File {
+            functions: self.functions.clone(),
+            structs: self.structs.clone(),
+            enums: self.enums.clone(),
+            traits: self.traits.clone(),
+            effects: self.effects.clone(),
+            impls: self.impls.clone(),
+            withouts: self.withouts.clone(),
+            uses: self.uses.clone(),
+            exports: self.exports.clone(),
+            floats: self.floats,
+            unbuilt: self.unbuilt.clone(),
+            ..File::default()
+        }
+    }
+}
+
+/// The outline and parsed items of a built-in embedded `std/` module, each
+/// piece lexed and parsed at most once per process and shared by `Arc`.
+struct CachedStdModule {
+    source: &'static str,
+    number: usize,
+    pieces: Vec<Piece>,
+    aliases: Vec<(String, String)>,
+    traits: Vec<String>,
+    items: Vec<OnceLock<Option<CachedStdPiece>>>,
+    parses: Vec<std::sync::atomic::AtomicUsize>,
+}
+
+static STD_CACHE: [OnceLock<Option<CachedStdModule>>; LIBRARY_MODULES.len()] =
+    [const { OnceLock::new() }; LIBRARY_MODULES.len()];
+
+/// The names of the traits declared in `std/prelude.smith`, collected from its
+/// source without parsing unused numeric traits.
+fn prelude_trait_names() -> Vec<String> {
+    let mut names: Vec<String> = PRELUDE_DECLARATIONS
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("trait ")?;
+            let end = rest
+                .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            Some(rest[..end].to_string())
+        })
+        .collect();
+    for n in PRELUDE_NUMERIC {
+        if let Some(first) = n.names.first() {
+            names.push((*first).to_string());
+        }
+    }
+    names
+}
+
+/// The per-process cache entry for the built-in embedded `std/` module at
+/// `std_idx` in `LIBRARY_MODULES`.
+fn cached_std_module(std_idx: usize) -> Option<&'static CachedStdModule> {
+    STD_CACHE[std_idx]
+        .get_or_init(|| {
+            let short = LIBRARY_MODULES[std_idx];
+            let source = library_source(short)?;
+            let pieces = outline(source)?;
+            let number = std_idx + 1;
+            let mut aliases = Vec::new();
+            let mut traits = prelude_trait_names();
+            let items: Vec<OnceLock<Option<CachedStdPiece>>> =
+                (0..pieces.len()).map(|_| OnceLock::new()).collect();
+            let parses: Vec<std::sync::atomic::AtomicUsize> = (0..pieces.len())
+                .map(|_| std::sync::atomic::AtomicUsize::new(0))
+                .collect();
+            for p in &pieces {
+                if p.kind == PieceKind::Trait {
+                    traits.push(source[p.name.0..p.name.1].to_string());
+                }
+            }
+            for (at, p) in pieces.iter().enumerate() {
+                if p.kind != PieceKind::Use {
+                    continue;
+                }
+                let text = &source[p.text.0..p.text.1];
+                let Ok(tokens) = crate::lexer::lex(text.as_bytes()) else {
+                    continue;
+                };
+                let tokens = shifted(&tokens, number * STEP + p.line);
+                let Ok(found) = crate::parser::parse_library(&tokens) else {
+                    continue;
+                };
+                for u in &found.uses {
+                    let mod_name: String = u
+                        .module
+                        .iter()
+                        .map(|(s, _)| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    if u.names.is_empty() {
+                        let alias = u.alias.as_ref().map_or_else(
+                            || u.module.last().map(|(s, _)| s.clone()).unwrap_or_default(),
+                            |(a, _)| a.clone(),
+                        );
+                        aliases.push((alias, mod_name));
+                    } else if let Some(target_short) = mod_name.strip_prefix("std.")
+                        && let Some(target_src) = library_source(target_short)
+                    {
+                        for listed in &u.names {
+                            let is_trait = target_src.lines().any(|line| {
+                                line.strip_prefix("pub trait ").is_some_and(|rest| {
+                                    let end = rest
+                                        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                                        .unwrap_or(rest.len());
+                                    rest[..end] == listed.name
+                                })
+                            });
+                            if is_trait {
+                                let written = listed
+                                    .alias
+                                    .as_ref()
+                                    .map_or(listed.name.as_str(), |(a, _)| a.as_str());
+                                traits.push(written.to_string());
+                            }
+                        }
+                    }
+                }
+                parses[at].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _ = items[at].set(Some(CachedStdPiece::from_file(found)));
+            }
+            Some(CachedStdModule {
+                source,
+                number,
+                pieces,
+                aliases,
+                traits,
+                items,
+                parses,
+            })
+        })
+        .as_ref()
+}
+
+impl CachedStdModule {
+    /// Returns the parsed piece at `at`, lexing and parsing it on the first
+    /// request in the process and sharing the result thereafter.
+    fn item(&self, at: usize) -> Option<&CachedStdPiece> {
+        self.items[at]
+            .get_or_init(|| {
+                self.parses[at].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let piece = self.pieces[at];
+                let text = &self.source[piece.text.0..piece.text.1];
+                let tokens = crate::lexer::lex(text.as_bytes()).ok()?;
+                let tokens = shifted(&tokens, self.number * STEP + piece.line);
+                let mut found = crate::parser::parse_library_with(&tokens, &self.aliases).ok()?;
+                traits::split_functions_needs(&mut found.functions, &self.traits);
+                Some(CachedStdPiece::from_file(found))
+            })
+            .as_ref()
+    }
+}
+
+/// How many times the named item of an embedded `std/` module (given as
+/// `"std.text"` or `"text"`) has been lexed and parsed into the per-process
+/// cache so far.
+pub fn std_item_parse_count(module: &str, item: &str) -> usize {
+    let short = module.strip_prefix("std.").unwrap_or(module);
+    let Some(std_idx) = LIBRARY_MODULES.iter().position(|&m| m == short) else {
+        return 0;
+    };
+    let Some(Some(cached)) = STD_CACHE[std_idx].get() else {
+        return 0;
+    };
+    cached
+        .pieces
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| &cached.source[p.name.0..p.name.1] == item)
+        .map(|(i, _)| cached.parses[i].load(std::sync::atomic::Ordering::Relaxed))
+        .sum()
+}
+
 impl Prelude<'_> {
     /// The prelude's types and traits, which every program reads, and the
     /// traits of numbers that `wanted` says the program calls for.
@@ -4312,6 +4522,21 @@ impl<'a> Library<'a> {
             .is_some_and(|short| self.modules.iter().any(|(m, _, e)| *m == short && *e))
     }
 
+    /// The index into `LIBRARY_MODULES` when `module` is an unmodified
+    /// built-in standard library module (same source as `library_source`),
+    /// so its parsed items may be shared in the per-process cache.
+    fn builtin_std_index(&self, module: &str) -> Option<usize> {
+        let short = module.strip_prefix("std.")?;
+        let (_, source, embedded) = self.modules.iter().find(|(m, _, _)| *m == short)?;
+        if !*embedded {
+            return None;
+        }
+        let idx = LIBRARY_MODULES.iter().position(|&m| m == short)?;
+        let builtin = library_source(short)?;
+        (std::ptr::eq(source.as_ptr(), builtin.as_ptr()) && source.len() == builtin.len())
+            .then_some(idx)
+    }
+
     /// The source of the module with a name written as in a `use`.
     pub(crate) fn source(&self, module: &str) -> Option<std::borrow::Cow<'a, str>> {
         match module.split_once('.') {
@@ -4810,6 +5035,9 @@ struct Module<'a> {
     entry_aliased: Vec<(String, String)>,
     /// The number the module's places are at, as `STEP` says.
     number: usize,
+    /// Per-process cache for this module when it is an unmodified built-in
+    /// embedded `std/` module.
+    cached: Option<&'static CachedStdModule>,
 }
 
 impl Module<'_> {
@@ -4936,7 +5164,7 @@ impl<'l, 'a> Resolver<'l, 'a> {
             warnings: Vec::new(),
             refused: Vec::new(),
             unimported: Vec::new(),
-            next_std: 1,
+            next_std: LIBRARY_MODULES.len() + 1,
             next_project: FIRST_PROJECT,
             homes: std::cell::OnceCell::new(),
         }
@@ -4989,7 +5217,10 @@ impl<'l, 'a> Resolver<'l, 'a> {
     fn read(&mut self, name: &str) -> Option<usize> {
         let source = self.library.source(name)?;
         let standard = name.starts_with("std.");
-        let (label, number) = if standard {
+        let builtin_std = self.library.builtin_std_index(name);
+        let (label, number) = if let Some(std_idx) = builtin_std {
+            (name[4..].to_string(), std_idx + 1)
+        } else if standard {
             self.next_std += 1;
             (name[4..].to_string(), self.next_std - 1)
         } else {
@@ -5013,13 +5244,21 @@ impl<'l, 'a> Resolver<'l, 'a> {
             items = names;
             made = Some((tokens, errors));
         }
-        let divided = if standard && !self.whole && made.is_none() {
-            outline(&source)
-        } else {
-            None
-        };
-        if let Some(list) = divided {
-            return self.read_divided(name, source, list, label, number);
+        if standard && !self.whole && made.is_none() {
+            if let Some(std_idx) = builtin_std {
+                if let Some(cached) = cached_std_module(std_idx) {
+                    return self.read_divided(
+                        name,
+                        source,
+                        cached.pieces.clone(),
+                        label,
+                        number,
+                        Some(cached),
+                    );
+                }
+            } else if let Some(list) = outline(&source) {
+                return self.read_divided(name, source, list, label, number, None);
+            }
         }
         let tokens = match made {
             Some((tokens, errors)) => {
@@ -5074,6 +5313,7 @@ impl<'l, 'a> Resolver<'l, 'a> {
             entry_imported: Vec::new(),
             entry_aliased: Vec::new(),
             number,
+            cached: None,
         };
         self.open_module(module)
     }
@@ -5088,10 +5328,11 @@ impl<'l, 'a> Resolver<'l, 'a> {
         list: Vec<Piece>,
         label: String,
         number: usize,
+        cached: Option<&'static CachedStdModule>,
     ) -> Option<usize> {
         let mut file = File::default();
         let mut held: HashSet<String> = HashSet::new();
-        for p in &list {
+        for (at, p) in list.iter().enumerate() {
             let text = &source[p.text.0..p.text.1];
             let word = &source[p.name.0..p.name.1];
             let read_now = match p.kind {
@@ -5112,23 +5353,29 @@ impl<'l, 'a> Resolver<'l, 'a> {
             if !read_now && !wrapper {
                 continue;
             }
-            let tokens = match crate::lexer::lex(text.as_bytes()) {
-                Ok(tokens) => shifted(&tokens, number * STEP + p.line),
-                Err(errors) => {
-                    self.errors.extend(errors.into_iter().map(|mut e| {
-                        e.pos.line += p.line;
-                        e.in_module(&label)
-                    }));
-                    self.by_name.insert(name.to_string(), None);
-                    return None;
-                }
-            };
-            let mut found = match crate::parser::parse_library(&tokens) {
-                Ok(found) => found,
-                Err(errors) => {
-                    self.errors.extend(errors);
-                    self.by_name.insert(name.to_string(), None);
-                    return None;
+            let mut found = if let Some(cached) = cached
+                && let Some(piece) = cached.item(at)
+            {
+                piece.to_file()
+            } else {
+                let tokens = match crate::lexer::lex(text.as_bytes()) {
+                    Ok(tokens) => shifted(&tokens, number * STEP + p.line),
+                    Err(errors) => {
+                        self.errors.extend(errors.into_iter().map(|mut e| {
+                            e.pos.line += p.line;
+                            e.in_module(&label)
+                        }));
+                        self.by_name.insert(name.to_string(), None);
+                        return None;
+                    }
+                };
+                match crate::parser::parse_library(&tokens) {
+                    Ok(found) => found,
+                    Err(errors) => {
+                        self.errors.extend(errors);
+                        self.by_name.insert(name.to_string(), None);
+                        return None;
+                    }
                 }
             };
             if wrapper {
@@ -5177,6 +5424,7 @@ impl<'l, 'a> Resolver<'l, 'a> {
             entry_imported: Vec::new(),
             entry_aliased: Vec::new(),
             number,
+            cached,
         };
         self.open_module(module)
     }
@@ -5904,6 +6152,7 @@ fn splice<'a>(
             parsed: Vec::new(),
             asks_function,
             failed: false,
+            cached: module.cached,
         };
         lazy.parsed = (0..lazy.pieces.list.len()).map(|_| None).collect();
         // The traits, and what the compiler leans on, are read at once.
@@ -6342,12 +6591,26 @@ struct LazyModule<'a> {
     asks_function: bool,
     /// Whether any item of this module failed to lex or parse.
     failed: bool,
+    /// Per-process cache for this module when it is an unmodified built-in
+    /// embedded `std/` module.
+    cached: Option<&'static CachedStdModule>,
 }
 
 impl LazyModule<'_> {
     /// Reads the item at the place among the module's.
     fn read(&mut self, at: usize, errors: &mut Vec<Error>) -> Option<File> {
         self.pieces.loaded[at] = true;
+        if let Some(cached) = self.cached {
+            debug_assert_eq!(self.number, cached.number);
+            debug_assert_eq!(self.aliases, cached.aliases);
+            if let Some(piece) = cached.item(at) {
+                let mut found = piece.to_file();
+                if self.asks_function {
+                    crate::function_args::add(&mut found, &self.source, self.number);
+                }
+                return Some(found);
+            }
+        }
         let piece = self.pieces.list[at];
         let text = &self.source[piece.text.0..piece.text.1];
         let tokens = match crate::lexer::lex(text.as_bytes()) {
