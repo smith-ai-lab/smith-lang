@@ -6,7 +6,7 @@ status: partial
 built:
   - "a plain `+`, `-`, or `*` of two whole numbers, a literal included, which gives the exact range of the result with nothing proven, in two words when it needs 65 to 128 bits, so the product of two `Nat`s is the whole product, printed and compared exactly, which is the type of its operands where `arith` shows that it fits, and which is refused where more than 128 bits are needed, until it is narrowed"
   - "a value of a range of 65 to 128 bits that enters a range of 64 bits where a condition or a `requires` shows that it fits"
-  - "`wrapping_` of `add`, `sub`, and `mul`, and `wrapping_div` and `wrapping_rem`, of the trait `Wrapping` and of `std.int`, the last two compiling only where `arith` proves the divisor is not zero, and `saturating_add`, `saturating_sub`, and `saturating_mul` of `std.int`, each lowered at the call, and each taking two values of one range, so an argument of a narrower range is refused whether it is a name, an `if`, a `match`, or a call"
+  - "`wrapping_` of `add`, `sub`, and `mul`, and `wrapping_div` and `wrapping_rem`, of the trait `Wrapping` and of `std.int`, the last two compiling only where `arith` proves the divisor is not zero, and `saturating_add`, `saturating_sub`, and `saturating_mul` of `std.int`, each lowered at the call, widening a narrower range argument to the wider range of the other and refusing ranges where neither holds the other"
   - "a sum or a difference that may not fit its type, checked with an `if` on the exact result, and a product by a number written out, checked with an `if` on its operands"
   - "`/` and `%` of two whole numbers, which round toward zero, give the exact range of the quotient and of what is left over, bind as `*` does, and compile when `arith` proves that the divisor is not zero and, for a signed number, that the least number is not divided by -1 where the result would not fit"
   - "a value that enters a narrower range, at a binding, a `mut`, an argument, and a result, which compiles when a condition or a `requires` shows that it fits, and an error that says what could not be proven"
@@ -286,15 +286,15 @@ use std.int (wrapping_add)
 fn next(i: 0..101) -> 0..101 { wrapping_add(i, 1) }
 ```
 
-This is refused, as `0..101` does not fill a size, so it has no wrapping function. A wrapping function takes two values of one range, written the same, and a wider range is not accepted for a narrower one here, as it is elsewhere, since widening one would change where a sum wraps.
+This is refused, as `0..101` does not fill a size, so it has no wrapping function. Where one argument's range fits inside the other's, the narrower widens to the wider range; where neither range holds the other, the call is refused.
 
 ```
 use std.int (wrapping_add)
 
-fn bump(a: Byte, b: 0..65536) -> 0..65536 { wrapping_add(a, b) }
+fn bump(a: -1..5, b: Nat) -> Nat { wrapping_add(a, b) }
 ```
 
-This is refused, as `a` and `b` are of two ranges. The fix is to bind the narrower with the type of the other, as `wide: 0..65536 = a`.
+This is refused, as `-1..5` does not fit in `Nat` and `Nat` does not fit in `-1..5`.
 
 ## Saturating
 

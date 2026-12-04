@@ -1,19 +1,23 @@
-//! An argument of a wrapping function, beside another of a wider size, is
-//! checked by the range it gives, whatever its form: a name, an `if`, a
-//! `match`, or a call is refused exactly as the same value bound to a name
-//! first is, and where the other settled the type first, at the argument with
-//! the error the name gets. A number written out takes the size the other
+//! An argument of a wrapping function, beside another of a wider size, widens
+//! to that wider size in either argument order, whatever its form: a name, an
+//! `if`, a `match`, or a call gives the same result as binding it to the wider
+//! size first. An incompatible size (where neither holds the other) is still
+//! refused as its name is, and a number written out takes the size the other
 //! settled.
 
-use smith::check;
+use smith::{check, lower, scalar};
 
 use crate::Test;
 use crate::generate::{self, Gen};
 
 pub const ONCE: &[Test] = &[
     (
-        "an_argument_of_a_wrapping_function_of_any_form_is_refused_beside_a_wider_size_as_its_name_is",
-        an_argument_of_a_wrapping_function_of_any_form_is_refused_beside_a_wider_size_as_its_name_is,
+        "a_narrower_argument_of_a_wrapping_function_of_any_form_widens_to_the_wider_size",
+        a_narrower_argument_of_a_wrapping_function_of_any_form_widens_to_the_wider_size,
+    ),
+    (
+        "an_incompatible_argument_of_a_wrapping_function_of_any_form_is_refused_as_its_name_is",
+        an_incompatible_argument_of_a_wrapping_function_of_any_form_is_refused_as_its_name_is,
     ),
     (
         "a_number_written_out_takes_the_size_the_other_argument_of_a_wrapping_function_settled",
@@ -74,6 +78,21 @@ fn case(g: &mut Gen) -> Case {
     }
 }
 
+fn incompatible_case(g: &mut Gen) -> Case {
+    let pairs: Vec<(usize, usize)> = (0..SIZES.len())
+        .flat_map(|a| (0..SIZES.len()).map(move |b| (a, b)))
+        .filter(|&(a, b)| a != b && !inside(a, b) && !inside(b, a))
+        .collect();
+    let (narrow, wide) = *g.pick(&pairs);
+    Case {
+        narrow,
+        wide,
+        function: g.below(FUNCTIONS.len()),
+        form: g.below(FORMS.len()),
+        first: g.one_in(2),
+    }
+}
+
 /// The program with `argument` beside `s`, after `before`, and the line and
 /// column where the argument starts.
 fn program(c: &Case, before: &str, argument: &str) -> (String, usize, usize) {
@@ -94,27 +113,39 @@ fn program(c: &Case, before: &str, argument: &str) -> (String, usize, usize) {
     let column = call.len() + 1 + if c.first { 0 } else { "s, ".len() };
     let source = format!(
         "{head}{call}{args})\n}}\n\n\
-         fn main() <Console, Alloc> {{\n  print(\"{{f(true, id(1))}}\")\n}}\n"
+         fn main() <Console, Alloc> {{\n  print(\"{{f(false, id(3))}}\")\n}}\n"
     );
     (source, line, column)
 }
 
-fn an_argument_of_a_wrapping_function_of_any_form_is_refused_beside_a_wider_size_as_its_name_is()
-{
-    generate::check(1319, 40, case, |c| {
+fn a_narrower_argument_of_a_wrapping_function_of_any_form_widens_to_the_wider_size() {
+    generate::check(1319, 20, case, |c| {
+        let form = FORMS[c.form];
+        let wide = SIZES[c.wide].0;
+        let (written, ..) = program(c, "", form);
+        let (bound, ..) = program(c, &format!("  x: {wide} = {form}\n"), "x");
+        let w = lower(written.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for\n{written}"));
+        let b = lower(bound.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for\n{bound}"));
+        assert_eq!(scalar::run(&w).stdout, scalar::run(&b).stdout, "{written}");
+    });
+}
+
+fn an_incompatible_argument_of_a_wrapping_function_of_any_form_is_refused_as_its_name_is() {
+    generate::check(13191, 20, incompatible_case, |c| {
         let form = FORMS[c.form];
         let (written, line, column) = program(c, "", form);
         let (bound, ..) = program(c, &format!("  x = {form}\n"), "x");
         let written_errors = check(written.as_bytes()).expect_err(&written);
         let bound_errors = check(bound.as_bytes()).expect_err(&bound);
-        // Where `s` comes first and settles the type, the argument gets the
-        // error its name gets, at its place. Where it comes first, both are
-        // refused, as a call waits for the other argument to be checked.
         if !c.first {
             let messages = |errors: &[smith::diag::Error]| -> Vec<String> {
                 errors.iter().map(|e| e.message.clone()).collect()
             };
-            assert_eq!(messages(&written_errors), messages(&bound_errors), "{written}\n{bound}");
+            assert_eq!(
+                messages(&written_errors),
+                messages(&bound_errors),
+                "{written}\n{bound}"
+            );
             let at = &written_errors[0].pos;
             assert_eq!((at.line, at.col), (line, column), "{written}");
         }

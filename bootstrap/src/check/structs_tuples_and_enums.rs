@@ -1114,6 +1114,7 @@ pub(super) fn construction_as_call(defs: &Defs, s: usize) -> (Function, Signatur
             .iter()
             .map(|f| f.ty.statement.is_some())
             .collect(),
+        mutable: Vec::new(),
         param_defaults: Vec::new(),
         named_from: None,
         gives: Ty::Nothing,

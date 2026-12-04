@@ -921,6 +921,8 @@ struct Signature {
     defaults: Vec<bool>,
     /// Whether each parameter's type is a statement, which takes a proof.
     proofs: Vec<bool>,
+    /// Whether each parameter is `mut`.
+    mutable: Vec<bool>,
     /// The type each type parameter takes when the arguments of a call do
     /// not settle it, among the type parameters, for those that have a
     /// default.
@@ -961,6 +963,7 @@ impl Signature {
             written: Vec::new(),
             defaults: vec![false],
             proofs: Vec::new(),
+            mutable: Vec::new(),
             param_defaults: Vec::new(),
             named_from: Some(1),
             gives: Ty::Nothing,
@@ -978,6 +981,7 @@ impl Signature {
             written: Vec::new(),
             defaults: vec![false],
             proofs: Vec::new(),
+            mutable: Vec::new(),
             param_defaults: Vec::new(),
             named_from: Some(1),
             gives: Ty::Nothing,
@@ -1860,6 +1864,7 @@ impl<'a> Defs<'a> {
                 .collect(),
             defaults: f.params.iter().map(|p| p.default.is_some()).collect(),
             proofs: f.params.iter().map(|p| p.ty.statement.is_some()).collect(),
+            mutable: f.params.iter().map(|p| p.mutable).collect(),
             named_from: Some(
                 (f.params.iter())
                     .position(|p| p.by_name)
