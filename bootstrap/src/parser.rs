@@ -159,7 +159,7 @@ impl Function {
 }
 
 /// A function definition.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Function {
     pub name: String,
     pub pos: Pos,
@@ -232,7 +232,7 @@ type BodySignature = (
 );
 
 /// A parameter, its type, and its default, if it has one.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Param {
     pub name: String,
     pub pos: Pos,

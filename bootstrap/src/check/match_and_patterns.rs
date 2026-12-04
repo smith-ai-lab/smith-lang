@@ -512,7 +512,7 @@ impl<'a> Checker<'a> {
     /// and goes in `assigned`, and a case is not built yet.
     pub(super) fn pattern(
         &mut self,
-        body: &Body,
+        body: &mut Body<'a>,
         pattern: &Pattern,
         ty: &Ty,
         binds: &mut Vec<(String, Ty, bool)>,
@@ -520,6 +520,7 @@ impl<'a> Checker<'a> {
     ) -> Option<Pat> {
         let defs = self.defs;
         let quietly = |checker: &mut Self,
+                       body: &mut Body<'a>,
                        binds: &mut Vec<(String, Ty, bool)>,
                        assigned: Option<&mut Vec<String>>,
                        inner: &[&Pattern]| {
@@ -583,7 +584,7 @@ impl<'a> Checker<'a> {
                 let inner: Vec<&Pattern> = items.iter().collect();
                 let of = match ty {
                     Ty::Tuple(of) if of.len() == items.len() => of,
-                    Ty::Unknown => return quietly(self, binds, assigned, &inner),
+                    Ty::Unknown => return quietly(self, body, binds, assigned, &inner),
                     other => {
                         self.errors.push(Error::new(
                             *pos,
@@ -593,7 +594,7 @@ impl<'a> Checker<'a> {
                                 defs.describe(other, body.scope)
                             ),
                         ));
-                        return quietly(self, binds, assigned, &inner);
+                        return quietly(self, body, binds, assigned, &inner);
                     }
                 };
                 let mut out = Some(Vec::new());
@@ -611,11 +612,11 @@ impl<'a> Checker<'a> {
                 if assigned.is_some() {
                     self.errors
                         .push(Error::unsupported(*pos, "a list in a binding's pattern"));
-                    return quietly(self, binds, assigned, &inner);
+                    return quietly(self, body, binds, assigned, &inner);
                 }
                 let element = match ty {
                     Ty::List(of) => &of[0],
-                    Ty::Unknown => return quietly(self, binds, assigned, &inner),
+                    Ty::Unknown => return quietly(self, body, binds, assigned, &inner),
                     other => {
                         self.errors.push(Error::new(
                             *pos,
@@ -624,7 +625,7 @@ impl<'a> Checker<'a> {
                                 defs.describe(other, body.scope)
                             ),
                         ));
-                        return quietly(self, binds, assigned, &inner);
+                        return quietly(self, body, binds, assigned, &inner);
                     }
                 };
                 let mut out = Some(Vec::new());
@@ -726,6 +727,13 @@ impl<'a> Checker<'a> {
                 pos,
                 body: pat_body,
             } => {
+                if !body.is_code_fn {
+                    self.errors.push(Error::new(
+                        *pos,
+                        "`code { ... }` patterns can only be used inside a function over code",
+                    ));
+                    return None;
+                }
                 if assigned.is_some() {
                     self.errors.push(Error::unsupported(
                         *pos,
@@ -746,6 +754,7 @@ impl<'a> Checker<'a> {
                     return None;
                 };
                 let inferred = code::infer_pattern_run_types(defs, pat_body, inner_ty);
+                let mut pat_binds: Vec<(String, Ty)> = Vec::new();
                 for (name, at) in code::pattern_run_names(pat_body) {
                     let var_inner = inferred.get(name).cloned().unwrap_or(Ty::Unknown);
                     let var_ty = Ty::Enum(defs.code, vec![var_inner]);
@@ -754,8 +763,30 @@ impl<'a> Checker<'a> {
                     {
                         self.errors
                             .push(Error::new(at, format!("`{name}` is already defined")));
+                    } else {
+                        pat_binds.push((name.to_string(), var_ty.clone()));
                     }
                     binds.push((name.to_string(), var_ty, false));
+                }
+                // Type-check the pattern body itself against `inner_ty` with
+                // the `run(...)` bindings temporarily in scope.
+                let mark = body.names.len();
+                body.names.extend(pat_binds);
+                body.in_code += 1;
+                let pat_want = if inner_ty.unknown() {
+                    Want::Any
+                } else {
+                    Want::Ty(inner_ty.clone())
+                };
+                let pat_end = self.block(body, pat_body, &pat_want);
+                body.in_code -= 1;
+                body.truncate_names(mark);
+                if let End::Value(pat_ty, tail) = pat_end
+                    && !pat_ty.unknown()
+                    && !inner_ty.unknown()
+                    && !(matches!(pat_ty, Ty::Int(_)) && matches!(inner_ty, Ty::Int(_)))
+                {
+                    self.expect(body, tail, &pat_ty, inner_ty);
                 }
                 Some(Pat::Code)
             }
@@ -769,11 +800,11 @@ impl<'a> Checker<'a> {
                 if assigned.is_some() {
                     self.errors
                         .push(Error::unsupported(*pos, "a case in a binding's pattern"));
-                    return quietly(self, binds, assigned, &inner_list);
+                    return quietly(self, body, binds, assigned, &inner_list);
                 }
                 let expected = if let Some((q_name, q_pos)) = qualifier.as_deref() {
                     if q_name.contains('@') && defs.refused_qualified.contains(q_pos) {
-                        return quietly(self, binds, assigned, &inner_list);
+                        return quietly(self, body, binds, assigned, &inner_list);
                     }
                     if !q_name.contains('@')
                         && let Some((module, _)) = q_name.split_once('.')
@@ -784,7 +815,7 @@ impl<'a> Checker<'a> {
                                     "to write a name after a module, import the module with `use`",
                                 ),
                         );
-                        return quietly(self, binds, assigned, &inner_list);
+                        return quietly(self, body, binds, assigned, &inner_list);
                     }
                     let Some((qe, q_args)) = defs.enum_with_args_at(*q_pos, q_name) else {
                         let shown = written_name(q_name);
@@ -798,7 +829,7 @@ impl<'a> Checker<'a> {
                                 Error::new(*q_pos, format!("there is no enum named `{shown}`"))
                             },
                         );
-                        return quietly(self, binds, assigned, &inner_list);
+                        return quietly(self, body, binds, assigned, &inner_list);
                     };
                     Some((qe, q_args, *q_pos, q_name))
                 } else {
@@ -806,7 +837,7 @@ impl<'a> Checker<'a> {
                 };
                 let (e, args) = match ty {
                     Ty::Enum(e, args) => (*e, args),
-                    Ty::Unknown => return quietly(self, binds, assigned, &inner_list),
+                    Ty::Unknown => return quietly(self, body, binds, assigned, &inner_list),
                     other => {
                         self.errors.push(Error::new(
                             *pos,
@@ -815,7 +846,7 @@ impl<'a> Checker<'a> {
                                 defs.describe(other, body.scope)
                             ),
                         ));
-                        return quietly(self, binds, assigned, &inner_list);
+                        return quietly(self, body, binds, assigned, &inner_list);
                     }
                 };
                 if let Some((qe, q_args, q_pos, q_name)) = expected {
@@ -841,7 +872,7 @@ impl<'a> Checker<'a> {
                                 defs.describe(ty, body.scope)
                             ),
                         ));
-                        return quietly(self, binds, assigned, &inner_list);
+                        return quietly(self, body, binds, assigned, &inner_list);
                     }
                 }
                 let Some(k) = defs.case_of(e, name) else {
@@ -856,7 +887,7 @@ impl<'a> Checker<'a> {
                             written_name(&defs.file.enums[e].name)
                         ),
                     ));
-                    return quietly(self, binds, assigned, &inner_list);
+                    return quietly(self, body, binds, assigned, &inner_list);
                 };
                 match (&defs.cases[e][k], inner) {
                     (Some(holds), Some(inner)) => {

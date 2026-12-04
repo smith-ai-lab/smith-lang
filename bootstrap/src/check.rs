@@ -3491,13 +3491,12 @@ fn check_file(
         })
         .collect();
 
-    let has_code_fns = file.functions.iter().any(|f| {
-        f.params.iter().any(|p| p.ty.name == "Code")
-            || f.result.as_ref().is_some_and(|r| r.name == "Code")
-    });
+    let has_code_fns = code::has_code_functions(&file);
     let mut resolution = resolution;
     if has_code_fns && !whole {
         drop(names);
+        let mut hit_limit = true;
+        let mut last_pos = Pos::START;
         for _ in 0..16 {
             let (splices, back_res) = {
                 let n = rebuild_names(&file);
@@ -3534,9 +3533,19 @@ fn check_file(
             };
             resolution = back_res;
             if splices.is_empty() {
+                hit_limit = false;
                 break;
             }
+            if let Some(first) = splices.first() {
+                last_pos = first.call_pos;
+            }
             code::apply_splices(&mut file, splices);
+        }
+        if hit_limit {
+            return Err(vec![Error::new(
+                last_pos,
+                "compile-time code splicing exceeded the maximum nesting depth of 16",
+            )]);
         }
         let n = rebuild_names(&file);
         let defs = build_defs(
@@ -9032,7 +9041,7 @@ impl<'a> Checker<'a> {
     /// Reports the first function type in a type, which only a parameter's
     /// type (or the inner type of `Code[...]`) may be.
     fn no_function(&mut self, t: &Type) -> bool {
-        if t.name == "Code" && t.args.len() == 1 {
+        if code::is_code_type_name(self.defs.file, &t.name) && t.args.len() == 1 {
             self.passed(&t.args[0]);
             return true;
         }
@@ -9054,7 +9063,7 @@ impl<'a> Checker<'a> {
     }
 
     fn passed(&mut self, t: &Type) {
-        if t.name == "Code" && t.args.len() == 1 {
+        if code::is_code_type_name(self.defs.file, &t.name) && t.args.len() == 1 {
             self.passed(&t.args[0]);
             return;
         }

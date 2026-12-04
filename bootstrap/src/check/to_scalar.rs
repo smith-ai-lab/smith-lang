@@ -2200,7 +2200,23 @@ impl<'a> Lowering<'a> {
                 Callee::Value => self.call_value(out, call, env),
                 Callee::Handle(effect) => self.handle(out, expr, call, effect, env),
                 Callee::Arena => self.arena(out, expr, call, env),
-                Callee::Unknown => unreachable!("checked"),
+                Callee::Unknown => {
+                    if code::is_code_expr(call) || code::is_run_expr(call) {
+                        self.errors.push(Error::new(
+                            call.pos,
+                            "`code { ... }` and `run(...)` can only be evaluated at compile time inside a function over code",
+                        ));
+                        let ty = self.typed.type_of(expr, env);
+                        let vals = self
+                            .scalars(&ty)
+                            .into_iter()
+                            .map(|t| out.constant(top_values::zero(t), t))
+                            .collect();
+                        (ty, vals)
+                    } else {
+                        unreachable!("checked")
+                    }
+                }
                 Callee::Intrinsic => self.intrinsic_call(out, expr, call, env),
                 Callee::Kernel => self.kernel_call(out, expr, call, env),
                 Callee::Frames(kind) => self.frames_call(out, expr, call, kind, env),
