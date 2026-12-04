@@ -89,7 +89,6 @@ fn keyword_text(k: Keyword) -> str {
     .kw_enum { "enum" }
     .kw_fn { "fn" }
     .kw_for { "for" }
-    .kw_foreign { "foreign" }
     .kw_if { "if" }
     .kw_impl { "impl" }
     .kw_in { "in" }

@@ -27,7 +27,6 @@ enum Keyword {
   kw_enum
   kw_fn
   kw_for
-  kw_foreign
   kw_if
   kw_impl
   kw_in
@@ -414,8 +413,6 @@ fn keyword_of(word: str) -> Option[Keyword] {
     .some(.kw_fn)
   } else if word == "for" {
     .some(.kw_for)
-  } else if word == "foreign" {
-    .some(.kw_foreign)
   } else if word == "if" {
     .some(.kw_if)
   } else if word == "impl" {

@@ -434,8 +434,7 @@ fn fail_with(message: &str) -> String {
 
 /// The effects a system answers, as `provided-effects.md` lists them.
 const PROVIDED: &[&str] = &[
-    "Console", "Fs", "Net", "Time", "Entropy", "Ui", "Alloc", "Tasks", "Gpu", "Diverge", "Foreign",
-    "Exec",
+    "Console", "Fs", "Net", "Time", "Entropy", "Ui", "Alloc", "Tasks", "Gpu", "Diverge", "Exec",
 ];
 
 /// Says of an error in `project.smith` that the task does not list an effect,
