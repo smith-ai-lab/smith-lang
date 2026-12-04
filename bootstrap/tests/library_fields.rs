@@ -146,8 +146,28 @@ fn case(g: &mut generate::Gen) -> Case {
 /// function `f`, which takes the struct or makes it, so that the checker reads
 /// `f`. A struct that no function of its module gives needs a line here.
 fn around(h: &Hidden, takes: bool) -> (String, String) {
-    let (names, takes_main) = match h.name.as_str() {
-        "RawJson" => (
+    let (names, takes_main) = match (h.module.as_str(), h.name.as_str()) {
+        ("p256", "PublicKey") => (
+            "PublicKey, public_key",
+            "fn main() {
+  match public_key(\"\".bytes) {
+    .ok(x) { f(x) }
+    .err(e) { }
+  }
+}
+",
+        ),
+        ("ed25519", "PublicKey") => (
+            "PublicKey, public_key",
+            "fn main() {
+  match public_key(\"\".bytes) {
+    .ok(x) { f(x) }
+    .err(e) { }
+  }
+}
+",
+        ),
+        (_, "RawJson") => (
             "RawJson, raw_json",
             "fn main() <Alloc> {
   match raw_json(\"[]\") {
@@ -157,111 +177,111 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
 }
 ",
         ),
-        "JsonSchema" => (
+        (_, "JsonSchema") => (
             "JsonSchema, json_schema",
             "fn main() <Alloc> {
   f(json_schema(Json(cases: .key, names: .written)))
 }
 ",
         ),
-        "Fragment" => (
+        (_, "Fragment") => (
             "Fragment, fragment",
             "fn main() <Alloc> {
   f(fragment(\"SELECT 1\"))
 }
 ",
         ),
-        "Html" => ("Html, render", "fn main() <Alloc> {
+        (_, "Html") => ("Html, render", "fn main() <Alloc> {
   f(render() { })
 }
 "),
-        "Text" => ("Text, new", "fn main() {
+        (_, "Text") => ("Text, new", "fn main() {
   f(new())
 }
 "),
-        "Words" => ("Words, words", "fn main() {
+        (_, "Words") => ("Words, words", "fn main() {
   f(words(\"a\"))
 }
 "),
-        "Decoder" => ("Decoder, decoder", "fn main() <Alloc> {
+        (_, "Decoder") => ("Decoder, decoder", "fn main() <Alloc> {
   f(decoder())
 }
 "),
-        "Encoder" => ("Encoder, encoder", "fn main() <Alloc> {
+        (_, "Encoder") => ("Encoder, encoder", "fn main() <Alloc> {
   f(encoder())
 }
 "),
-        "Params" => (
+        (_, "Params") => (
             "Params, no_params",
             "fn main() {
   f(no_params())
 }
 ",
         ),
-        "Reading" => (
+        (_, "Reading") => (
             "Reading, reading",
             "fn main() {
   f(reading([], [], [], \"\"))
 }
 ",
         ),
-        "In" => (
+        (_, "In") => (
             "In, json_in",
             "fn main() {
   f(json_in(\"\"))
 }
 ",
         ),
-        "Key" => (
+        (_, "Key") => (
             "Key, seeded",
             "fn main() {
   f(seeded(1))
 }
 ",
         ),
-        "HeaderName" => (
+        (_, "HeaderName") => (
             "HeaderName, header_name",
             "fn main() <Alloc> {
   f(header_name(\"a\"))
 }
 ",
         ),
-        "HeaderValue" => (
+        (_, "HeaderValue") => (
             "HeaderValue, header_value",
             "fn main() {
   f(header_value(\"a\"))
 }
 ",
         ),
-        "Payload" => (
+        (_, "Payload") => (
             "Payload, text",
             "fn main() <Alloc> {
   f(text(\"a\"))
 }
 ",
         ),
-        "Link" => (
+        (_, "Link") => (
             "Link, link",
             "fn main() {
   f(link(\"/\"))
 }
 ",
         ),
-        "Instant" => (
+        (_, "Instant") => (
             "Instant, instant",
             "fn main() {
   f(instant(0))
 }
 ",
         ),
-        "Duration" => (
+        (_, "Duration") => (
             "Duration, ms",
             "fn main() {
   f(ms(0))
 }
 ",
         ),
-        "Object" => (
+        (_, "Object") => (
             "Object, read",
             "fn main() <Alloc> {
   match read(\"\\{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"method\\\":\\\"m\\\",\\\"params\\\":\\{\\}\\}\") {
@@ -276,7 +296,7 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
 }
 ",
         ),
-        "Array" => (
+        (_, "Array") => (
             "Array, read",
             "fn main() <Alloc> {
   match read(\"\\{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"method\\\":\\\"m\\\",\\\"params\\\":[]\\}\") {
@@ -291,7 +311,7 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
 }
 ",
         ),
-        other => panic!("the test makes no `{other}`, so it needs a way to"),
+        (_, other) => panic!("the test makes no `{other}`, so it needs a way to"),
     };
     let main = if takes {
         takes_main.to_string()

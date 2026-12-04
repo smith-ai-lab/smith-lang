@@ -1,0 +1,496 @@
+use std.bits (bit_and, bit_or, shift_left, shift_right)
+use std.der (value, whole)
+use std.int (wrapping_mul)
+use std.sha2 (sha256)
+
+// A validated P-256 public key (an affine point on secp256r1, never the point
+// at infinity). Its coordinates are kept in Montgomery form modulo p.
+// Nothing in this module holds a secret.
+pub struct PublicKey {
+  x: [4]Nat
+  y: [4]Nat
+}
+
+struct Point {
+  x: [4]Nat
+  y: [4]Nat
+  z: [4]Nat
+}
+
+fn p_mod() -> [4]Nat {
+  [0xffffffffffffffff, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001]
+}
+
+fn r_mod_p() -> [4]Nat {
+  [0x0000000000000001, 0xffffffff00000000, 0xffffffffffffffff, 0x00000000fffffffe]
+}
+
+fn r2_mod_p() -> [4]Nat {
+  [0x0000000000000003, 0xfffffffbffffffff, 0xfffffffffffffffe, 0x00000004fffffffd]
+}
+
+fn b_mont() -> [4]Nat {
+  [0xd89cdf6229c4bddf, 0xacf005cd78843090, 0xe5a220abf7212ed6, 0xdc30061d04874834]
+}
+
+fn gx_mont() -> [4]Nat {
+  [0x79e730d418a9143c, 0x75ba95fc5fedb601, 0x79fb732b77622510, 0x18905f76a53755c6]
+}
+
+fn gy_mont() -> [4]Nat {
+  [0xddf25357ce95560a, 0x8b4ab8e4ba19e45c, 0xd2e88688dd21f325, 0x8571ff1825885d85]
+}
+
+fn p_minus_2() -> [4]Nat {
+  [0xfffffffffffffffd, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001]
+}
+
+fn p_plus_1_div_4() -> [4]Nat {
+  [0x0000000000000000, 0x0000000040000000, 0x4000000000000000, 0x3fffffffc0000000]
+}
+
+fn n_mod() -> [4]Nat {
+  [0xf3b9cac2fc632551, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000]
+}
+
+fn r_mod_n() -> [4]Nat {
+  [0x0c46353d039cdaaf, 0x4319055258e8617b, 0x0000000000000000, 0x00000000ffffffff]
+}
+
+fn r2_mod_n() -> [4]Nat {
+  [0x83244c95be79eea2, 0x4699799c49bd6fa6, 0x2845b2392b6bec59, 0x66e12d94f3d95620]
+}
+
+fn n_minus_2() -> [4]Nat {
+  [0xf3b9cac2fc63254f, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000]
+}
+
+fn is_zero4(a: [4]Nat) -> bool {
+  a[0] == 0 and a[1] == 0 and a[2] == 0 and a[3] == 0
+}
+
+fn eq4(a: [4]Nat, b: [4]Nat) -> bool {
+  a[0] == b[0] and a[1] == b[1] and a[2] == b[2] and a[3] == b[3]
+}
+
+fn ge4(a: [4]Nat, b: [4]Nat) -> bool {
+  if a[3] != b[3] { return a[3] > b[3] }
+  if a[2] != b[2] { return a[2] > b[2] }
+  if a[1] != b[1] { return a[1] > b[1] }
+  a[0] >= b[0]
+}
+
+fn add_raw(a: [4]Nat, b: [4]Nat) -> ([4]Nat, 0..2) {
+  mut res: [4]Nat = [0, 0, 0, 0]
+  mut carry: 0..2 = 0
+  loop i in 0..4 {
+    s = a[i] + b[i] + carry
+    res[i] = s % 18446744073709551616
+    carry = s / 18446744073709551616
+  }
+  (res, carry)
+}
+
+fn sub_raw(a: [4]Nat, b: [4]Nat) -> ([4]Nat, 0..2) {
+  mut res: [4]Nat = [0, 0, 0, 0]
+  mut borrow: 0..2 = 0
+  loop i in 0..4 {
+    need = b[i] + borrow
+    if a[i] >= need {
+      res[i] = a[i] - need
+      borrow = 0
+    } else {
+      d = a[i] + 18446744073709551615 + 1 - need
+      res[i] = d
+      borrow = 1
+    }
+  }
+  (res, borrow)
+}
+
+fn mod_add(a: [4]Nat, b: [4]Nat, m: [4]Nat) -> [4]Nat {
+  (s, c) = add_raw(a, b)
+  if c != 0 or ge4(s, m) {
+    (r, borrow) = sub_raw(s, m)
+    r
+  } else {
+    s
+  }
+}
+
+fn mod_sub(a: [4]Nat, b: [4]Nat, m: [4]Nat) -> [4]Nat {
+  (d, borrow) = sub_raw(a, b)
+  if borrow != 0 {
+    (r, carry) = add_raw(d, m)
+    r
+  } else {
+    d
+  }
+}
+
+fn mont_mul(a: [4]Nat, b: [4]Nat, m: [4]Nat, m0_inv: Nat) -> [4]Nat {
+  mut t: [5]Nat = [0, 0, 0, 0, 0]
+  loop i in 0..4 {
+    mut carry: Nat = 0
+    loop j in 0..4 {
+      prod = a[i] * b[j] + t[j] + carry
+      t[j] = prod % 18446744073709551616
+      carry = prod / 18446744073709551616
+    }
+    s1 = t[4] + carry
+    t[4] = s1 % 18446744073709551616
+    t5 = s1 / 18446744073709551616
+    q = wrapping_mul(t[0], m0_inv)
+    p0 = q * m[0] + t[0]
+    mut c2: Nat = p0 / 18446744073709551616
+    loop j in 1..4 {
+      pj = q * m[j] + t[j] + c2
+      t[j - 1] = pj % 18446744073709551616
+      c2 = pj / 18446744073709551616
+    }
+    s2 = t[4] + c2
+    t[3] = s2 % 18446744073709551616
+    c3 = s2 / 18446744073709551616
+    t[4] = t5 + c3
+  }
+  res: [4]Nat = [t[0], t[1], t[2], t[3]]
+  if t[4] != 0 or ge4(res, m) {
+    (r, borrow) = sub_raw(res, m)
+    r
+  } else {
+    res
+  }
+}
+
+fn fp_add(a: [4]Nat, b: [4]Nat) -> [4]Nat { mod_add(a, b, p_mod()) }
+
+fn fp_sub(a: [4]Nat, b: [4]Nat) -> [4]Nat { mod_sub(a, b, p_mod()) }
+
+fn fp_mul(a: [4]Nat, b: [4]Nat) -> [4]Nat { mont_mul(a, b, p_mod(), 1) }
+
+fn fp_sqr(a: [4]Nat) -> [4]Nat { fp_mul(a, a) }
+
+fn to_mont_p(a: [4]Nat) -> [4]Nat { fp_mul(a, r2_mod_p()) }
+
+fn from_mont_p(a: [4]Nat) -> [4]Nat { fp_mul(a, [1, 0, 0, 0]) }
+
+fn bit_at(a: [4]Nat, bit: 0..256) -> 0..2 {
+  limb = bit / 64
+  pos = bit % 64
+  bit_and(shift_right(a[limb], pos), 1)
+}
+
+fn fp_pow(base: [4]Nat, exp: [4]Nat) -> [4]Nat {
+  mut acc = r_mod_p()
+  mut b = base
+  loop i in 0..256 {
+    if bit_at(exp, i) == 1 {
+      acc = fp_mul(acc, b)
+    }
+    b = fp_sqr(b)
+  }
+  acc
+}
+
+fn fp_inv(a: [4]Nat) -> [4]Nat { fp_pow(a, p_minus_2()) }
+
+fn fp_sqrt(a: [4]Nat) -> [4]Nat { fp_pow(a, p_plus_1_div_4()) }
+
+fn fn_mul(a: [4]Nat, b: [4]Nat) -> [4]Nat {
+  mont_mul(a, b, n_mod(), 0xccd1c8aaee00bc4f)
+}
+
+fn to_mont_n(a: [4]Nat) -> [4]Nat { fn_mul(a, r2_mod_n()) }
+
+fn from_mont_n(a: [4]Nat) -> [4]Nat { fn_mul(a, [1, 0, 0, 0]) }
+
+fn fn_pow(base: [4]Nat, exp: [4]Nat) -> [4]Nat {
+  mut acc = r_mod_n()
+  mut b = base
+  loop i in 0..256 {
+    if bit_at(exp, i) == 1 {
+      acc = fn_mul(acc, b)
+    }
+    b = fn_mul(b, b)
+  }
+  acc
+}
+
+fn fn_inv(a: [4]Nat) -> [4]Nat { fn_pow(a, n_minus_2()) }
+
+fn pt_inf() -> Point {
+  Point(x: [0, 0, 0, 0], y: r_mod_p(), z: [0, 0, 0, 0])
+}
+
+fn pt_double(pt: Point) -> Point {
+  if is_zero4(pt.z) or is_zero4(pt.y) {
+    return pt_inf()
+  }
+  delta = fp_sqr(pt.z)
+  gamma = fp_sqr(pt.y)
+  beta = fp_mul(pt.x, gamma)
+  t1 = fp_sub(pt.x, delta)
+  t2 = fp_add(pt.x, delta)
+  p1 = fp_mul(t1, t2)
+  alpha = fp_add(fp_add(p1, p1), p1)
+  beta2 = fp_add(beta, beta)
+  beta4 = fp_add(beta2, beta2)
+  beta8 = fp_add(beta4, beta4)
+  x3 = fp_sub(fp_sqr(alpha), beta8)
+  yz = fp_add(pt.y, pt.z)
+  z3 = fp_sub(fp_sub(fp_sqr(yz), gamma), delta)
+  g2 = fp_sqr(gamma)
+  g4 = fp_add(g2, g2)
+  g8 = fp_add(g4, g4)
+  g16 = fp_add(g8, g8)
+  y3 = fp_sub(fp_mul(alpha, fp_sub(beta4, x3)), g16)
+  Point(x: x3, y: y3, z: z3)
+}
+
+fn pt_add(a: Point, b: Point) -> Point {
+  if is_zero4(a.z) { return b }
+  if is_zero4(b.z) { return a }
+  z1z1 = fp_sqr(a.z)
+  z2z2 = fp_sqr(b.z)
+  u1 = fp_mul(a.x, z2z2)
+  u2 = fp_mul(b.x, z1z1)
+  s1 = fp_mul(a.y, fp_mul(b.z, z2z2))
+  s2 = fp_mul(b.y, fp_mul(a.z, z1z1))
+  h = fp_sub(u2, u1)
+  r = fp_sub(s2, s1)
+  if is_zero4(h) {
+    if is_zero4(r) {
+      return pt_double(a)
+    } else {
+      return pt_inf()
+    }
+  }
+  hh = fp_sqr(h)
+  hhh = fp_mul(h, hh)
+  v = fp_mul(u1, hh)
+  v2 = fp_add(v, v)
+  x3 = fp_sub(fp_sub(fp_sqr(r), hhh), v2)
+  y3 = fp_sub(fp_mul(r, fp_sub(v, x3)), fp_mul(s1, hhh))
+  z3 = fp_mul(h, fp_mul(a.z, b.z))
+  Point(x: x3, y: y3, z: z3)
+}
+
+fn be_word(bytes: Slice[Byte], at: Nat) -> Nat
+  requires at + 7 < bytes.size
+{
+  hi = bit_or(
+    bit_or(shift_left(bytes[at], 24), shift_left(bytes[at + 1], 16)),
+    bit_or(shift_left(bytes[at + 2], 8), bytes[at + 3]),
+  )
+  lo = bit_or(
+    bit_or(shift_left(bytes[at + 4], 24), shift_left(bytes[at + 5], 16)),
+    bit_or(shift_left(bytes[at + 6], 8), bytes[at + 7]),
+  )
+  bit_or(shift_left(hi, 32), lo)
+}
+
+fn be_word_arr(bytes: [32]Byte, at: Nat) -> Nat
+  requires at + 7 < 32
+{
+  hi = bit_or(
+    bit_or(shift_left(bytes[at], 24), shift_left(bytes[at + 1], 16)),
+    bit_or(shift_left(bytes[at + 2], 8), bytes[at + 3]),
+  )
+  lo = bit_or(
+    bit_or(shift_left(bytes[at + 4], 24), shift_left(bytes[at + 5], 16)),
+    bit_or(shift_left(bytes[at + 6], 8), bytes[at + 7]),
+  )
+  bit_or(shift_left(hi, 32), lo)
+}
+
+fn from_be32(bytes: Slice[Byte], at: Nat) -> [4]Nat
+  requires at + 32 <= bytes.size
+{
+  [
+    be_word(bytes, at + 24),
+    be_word(bytes, at + 16),
+    be_word(bytes, at + 8),
+    be_word(bytes, at),
+  ]
+}
+
+fn from_be32_arr(bytes: [32]Byte) -> [4]Nat {
+  [
+    be_word_arr(bytes, 24),
+    be_word_arr(bytes, 16),
+    be_word_arr(bytes, 8),
+    be_word_arr(bytes, 0),
+  ]
+}
+
+fn from_be_var(bytes: Slice[Byte]) -> Option[[4]Nat] {
+  if bytes.size == 0 or bytes.size > 32 {
+    return .none
+  }
+  mut buf: [32]Byte = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  ]
+  pad = 32 - bytes.size
+  loop i in 0..bytes.size {
+    buf[pad + i] = bytes[i]
+  }
+  .some(from_be32_arr(buf))
+}
+
+fn rhs_mont(xm: [4]Nat) -> [4]Nat {
+  x2 = fp_sqr(xm)
+  x3 = fp_mul(x2, xm)
+  x3m = fp_add(fp_add(xm, xm), xm)
+  fp_add(fp_sub(x3, x3m), b_mont())
+}
+
+// Validates and constructs a P-256 public key from its SEC 1 encoding:
+// either 65-byte uncompressed (0x04 || x || y) or 33-byte compressed
+// (0x02/0x03 || x). Refuses wrong lengths, out-of-range coordinates,
+// the point at infinity, and points not on the curve.
+pub fn public_key(bytes: Slice[Byte]) -> Result[PublicKey, str] {
+  if bytes.size == 65 {
+    if bytes[0] != 4 {
+      return .err("invalid uncompressed public key prefix")
+    }
+    x = from_be32(bytes, 1)
+    y = from_be32(bytes, 33)
+    if ge4(x, p_mod()) or ge4(y, p_mod()) {
+      return .err("public key coordinate out of range")
+    }
+    xm = to_mont_p(x)
+    ym = to_mont_p(y)
+    if not eq4(fp_sqr(ym), rhs_mont(xm)) {
+      return .err("public key is not on P-256")
+    }
+    .ok(PublicKey(x: xm, y: ym))
+  } else if bytes.size == 33 {
+    prefix = bytes[0]
+    if prefix != 2 and prefix != 3 {
+      return .err("invalid compressed public key prefix")
+    }
+    x = from_be32(bytes, 1)
+    if ge4(x, p_mod()) {
+      return .err("public key coordinate out of range")
+    }
+    xm = to_mont_p(x)
+    rhs = rhs_mont(xm)
+    ym0 = fp_sqrt(rhs)
+    if not eq4(fp_sqr(ym0), rhs) {
+      return .err("public key is not on P-256")
+    }
+    y0 = from_mont_p(ym0)
+    odd = bit_and(y0[0], 1)
+    want_odd: 0..2 = if prefix == 3 { 1 } else { 0 }
+    ym = if odd == want_odd { ym0 } else { fp_sub(p_mod(), ym0) }
+    .ok(PublicKey(x: xm, y: ym))
+  } else {
+    .err("invalid P-256 public key length")
+  }
+}
+
+fn parse_der_sig(sig: Slice[Byte]) -> Option[([4]Nat, [4]Nat)] {
+  match value(sig) {
+    .ok((.sequence(parts), rest)) {
+      if rest.size != 0 { return .none }
+      match value(parts.bytes) {
+        .ok((.integer(ri), after_r)) {
+          match value(after_r) {
+            .ok((.integer(si), after_s)) {
+              if after_s.size != 0 { return .none }
+              match whole(ri) {
+                .ok(rb) {
+                  match whole(si) {
+                    .ok(sb) {
+                      match from_be_var(rb) {
+                        .some(r) {
+                          match from_be_var(sb) {
+                            .some(s) { .some((r, s)) }
+                            .none { .none }
+                          }
+                        }
+                        .none { .none }
+                      }
+                    }
+                    .err(e) { .none }
+                  }
+                }
+                .err(e) { .none }
+              }
+            }
+            _ { .none }
+          }
+        }
+        _ { .none }
+      }
+    }
+    _ { .none }
+  }
+}
+
+fn verify_rs(key: PublicKey, message: Slice[Byte], r: [4]Nat, s: [4]Nat) -> bool {
+  n = n_mod()
+  if is_zero4(r) or ge4(r, n) { return false }
+  if is_zero4(s) or ge4(s, n) { return false }
+  digest = sha256(message)
+  z0 = from_be32_arr(digest)
+  z = if ge4(z0, n) {
+    (zr, borrow) = sub_raw(z0, n)
+    zr
+  } else {
+    z0
+  }
+  sm = to_mont_n(s)
+  w = fn_inv(sm)
+  u1 = from_mont_n(fn_mul(to_mont_n(z), w))
+  u2 = from_mont_n(fn_mul(to_mont_n(r), w))
+  g_pt = Point(x: gx_mont(), y: gy_mont(), z: r_mod_p())
+  q_pt = Point(x: key.x, y: key.y, z: r_mod_p())
+  gq_pt = pt_add(g_pt, q_pt)
+  mut acc = pt_inf()
+  loop i in 0..256 {
+    bit = 255 - i
+    acc = pt_double(acc)
+    b1 = bit_at(u1, bit)
+    b2 = bit_at(u2, bit)
+    if b1 == 1 and b2 == 1 {
+      acc = pt_add(acc, gq_pt)
+    } else if b1 == 1 {
+      acc = pt_add(acc, g_pt)
+    } else if b2 == 1 {
+      acc = pt_add(acc, q_pt)
+    }
+  }
+  if is_zero4(acc.z) { return false }
+  z_inv = fp_inv(acc.z)
+  z_inv2 = fp_sqr(z_inv)
+  x_aff = from_mont_p(fp_mul(acc.x, z_inv2))
+  v = if ge4(x_aff, n) {
+    (vr, borrow) = sub_raw(x_aff, n)
+    vr
+  } else {
+    x_aff
+  }
+  eq4(v, r)
+}
+
+// Verifies an ECDSA P-256 signature over SHA-256(message).
+// Accepts signatures in ASN.1 DER form or raw 64-byte (r || s) form,
+// with high-S accepted as NIST allows.
+pub fn verify(key: PublicKey, message: Slice[Byte], signature: Slice[Byte]) -> bool {
+  match parse_der_sig(signature) {
+    .some((r, s)) {
+      if verify_rs(key, message, r, s) {
+        return true
+      }
+    }
+    .none { }
+  }
+  if signature.size == 64 {
+    r = from_be32(signature, 0)
+    s = from_be32(signature, 32)
+    return verify_rs(key, message, r, s)
+  }
+  false
+}
