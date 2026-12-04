@@ -637,7 +637,7 @@ impl<'a> Defs<'a> {
             };
         } else if let Some(k) = self.trait_at(t.pos, name) {
             return Bound::Trait(k);
-        } else if name == "Nat" {
+        } else if name == "Nat" || name == "Pos" {
             Error::unsupported(t.pos, "a size parameter")
         } else if TRAITS_NOT_BUILT.contains(&name) {
             Error::unsupported(t.pos, &format!("the trait `{name}`"))

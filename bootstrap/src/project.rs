@@ -186,10 +186,12 @@ fn written(t: &Type) -> Option<String> {
             _ => None,
         };
     }
-    let plain = matches!(t.name.as_str(), "str" | "bool" | "Nat" | "Int" | "Byte")
-        || (t.name.len() > 1
-            && matches!(t.name.as_bytes()[0], b'u' | b'i')
-            && t.name[1..].bytes().all(|b| b.is_ascii_digit()));
+    let plain = matches!(
+        t.name.as_str(),
+        "str" | "bool" | "Nat" | "Pos" | "Int" | "Byte"
+    ) || (t.name.len() > 1
+        && matches!(t.name.as_bytes()[0], b'u' | b'i')
+        && t.name[1..].bytes().all(|b| b.is_ascii_digit()));
     (plain && t.args.is_empty()).then(|| t.name.clone())
 }
 

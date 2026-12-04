@@ -93,6 +93,11 @@ impl Int {
     pub(super) const U32: Int = Int::sized(false, 32);
     pub(super) const U64: Int = Int::sized(false, 64);
     pub(super) const U128: Int = Int::sized(false, 128);
+    pub(super) const POS: Int = Int {
+        min: 1,
+        max: (1i128 << 64) - 1,
+        above: 0,
+    };
 
     /// The single-word sizes the compiler keeps a range at, which each has a name.
     pub(super) const ALL: [Int; 8] = [
@@ -240,12 +245,13 @@ impl Int {
     }
 
     /// The type a name written in a file stands for: `Int` is `i64`, `Nat`
-    /// is `u64`, and `Byte` is `u8`.
+    /// is `u64`, `Pos` is `1..18446744073709551616`, and `Byte` is `u8`.
     pub(super) fn named(name: &str) -> Option<Int> {
         match name {
             "Int" | "i64" => Some(Int::I64),
             "Byte" | "u8" => Some(Int::U8),
             "Nat" | "u64" => Some(Int::U64),
+            "Pos" => Some(Int::POS),
             "i8" => Some(Int::I8),
             "i16" => Some(Int::I16),
             "i32" => Some(Int::I32),
