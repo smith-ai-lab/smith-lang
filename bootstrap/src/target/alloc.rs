@@ -13,8 +13,9 @@
 //! 2. **Spilling.** One pass over the blocks keeps, at every point, the
 //!    values alive there that are held in registers to no more than the
 //!    registers offered, and the values alive across a call to no more than
-//!    the registers a call does not change. Where there are more, the one
-//!    whose last use is furthest away goes to the frame instead.
+//!    the registers a call does not change. Where there are more, the value
+//!    with the lowest loop depth (then lowest loop-weighted access count,
+//!    breaking ties by furthest last use) goes to the frame instead.
 //! 3. **Colouring.** The blocks are taken in reverse postorder, so a value is
 //!    defined after everything its block is reached through, and each
 //!    value takes a register that no value alive at its definition holds.
@@ -203,8 +204,9 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
     let mut defined_in = vec![NONE; values];
     let mut uses: Vec<Vec<(usize, usize)>> = vec![Vec::new(); values];
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); blocks];
-    // The first parameter each value is given to by a jump.
+    // The parameter each value is given to by a jump, preferring the deepest loop.
     let mut fed_to = vec![NONE; values];
+    let mut fed_depth = vec![0u32; values];
     let mut operands: Vec<Value> = Vec::new();
     // The number of the register a call passes a value in, or takes it from, or
     // a function gives it back in, for the first it is found in.
@@ -243,6 +245,30 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
         if let End::Return(values) = &block.end {
             note_passed(f, Offer::new(kinds), values, &mut passed_in);
         }
+    }
+
+    let (order, reachable, has_back_edge) = reverse_postorder(&f.blocks);
+    let loop_depth = loop_depths(f, &order[..reachable], &preds, has_back_edge);
+    let mut max_depth = vec![0u32; values];
+    let mut weight = vec![0u64; values];
+    let mut add_access = |v: usize, d: u32| {
+        if d > max_depth[v] {
+            max_depth[v] = d;
+        }
+        weight[v] = weight[v].saturating_add(depth_weight(d));
+    };
+    for (b, block) in f.blocks.iter().enumerate() {
+        let d = loop_depth[b];
+        for p in &block.params {
+            add_access(p.0, d);
+        }
+        for instruction in &block.instructions {
+            for r in &instruction.results {
+                if !homeless[r.0] {
+                    add_access(r.0, d);
+                }
+            }
+        }
         let jumps: &[Jump] = match &block.end {
             End::Jump(jump) => std::slice::from_ref(jump),
             End::Switch { jumps, .. } => jumps,
@@ -250,10 +276,17 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
         };
         for jump in jumps {
             for (arg, param) in jump.args.iter().zip(&f.blocks[jump.block].params) {
-                if !homeless[arg.0] && fed_to[arg.0] == NONE {
+                add_access(param.0, d);
+                if !homeless[arg.0] && (fed_to[arg.0] == NONE || d > fed_depth[arg.0]) {
                     fed_to[arg.0] = param.0;
+                    fed_depth[arg.0] = d;
                 }
             }
+        }
+    }
+    for (v, v_uses) in uses.iter().enumerate() {
+        for &(b, _) in v_uses {
+            add_access(v, loop_depth[b]);
         }
     }
 
@@ -347,6 +380,8 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
         dying: &dying,
         dead: &dead,
         last_use: &last_use,
+        max_depth: &max_depth,
+        weight: &weight,
     };
     // A function with no value alive across a call has no use for a register
     // a call does not change, which it would have to save, so it is offered
@@ -393,7 +428,7 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
     // Colouring.
     let mut register = vec![NONE; values];
     let mut holder = vec![NONE; count];
-    for b in reverse_postorder(&f.blocks) {
+    for b in order {
         holder.fill(NONE);
         for v in &live_in[b] {
             if spilled[v.0] {
@@ -512,6 +547,8 @@ struct Facts<'a> {
     dying: &'a [Vec<Value>],
     dead: &'a [Vec<Value>],
     last_use: &'a [usize],
+    max_depth: &'a [u32],
+    weight: &'a [u64],
 }
 
 /// The values held in registers that are alive at one point.
@@ -651,16 +688,44 @@ fn spill(
     let mut held = Held::new(kinds_of, values);
     // Whether a value is read last at the place being looked at.
     let mut last_here = vec![NONE; values];
-    // The one whose last use is furthest away, of the values.
-    let furthest = |values: &[Value]| -> usize {
-        let mut best = 0;
-        for (i, v) in values.iter().enumerate() {
-            if facts.last_use[v.0] > facts.last_use[values[best].0] {
-                best = i;
-            }
-        }
-        best
+    let mut candidates: Vec<Value> = Vec::new();
+    // Smaller key is spilled first: lowest loop depth, then lowest
+    // loop-weighted access count, then furthest last use, then value index.
+    let spill_key = |v: Value| {
+        (
+            facts.max_depth[v.0],
+            facts.weight[v.0],
+            std::cmp::Reverse(facts.last_use[v.0]),
+            v.0,
+        )
     };
+    let spill_excess =
+        |candidates: &mut [Value], limit: usize, spilled: &mut [bool], held: &mut Held| {
+            if candidates.len() <= limit {
+                return;
+            }
+            let excess = candidates.len() - limit;
+            if excess == 1 {
+                let mut best = 0;
+                let mut best_key = spill_key(candidates[0]);
+                for (i, &v) in candidates.iter().enumerate().skip(1) {
+                    let k = spill_key(v);
+                    if k < best_key {
+                        best = i;
+                        best_key = k;
+                    }
+                }
+                let v = candidates[best];
+                spilled[v.0] = true;
+                held.remove(v);
+            } else {
+                candidates.select_nth_unstable_by_key(excess - 1, |&v| spill_key(v));
+                for &v in &candidates[..excess] {
+                    spilled[v.0] = true;
+                    held.remove(v);
+                }
+            }
+        };
     for (b, block) in f.blocks.iter().enumerate() {
         held.clear();
         for v in &facts.live_in[b] {
@@ -668,25 +733,20 @@ fn spill(
                 held.add(*v);
             }
         }
-        let squeeze = |held: &mut Held, spilled: &mut [bool]| {
+        let mut squeeze = |held: &mut Held, spilled: &mut [bool]| {
             for kind_of in 0..2 {
-                if held.counts[kind_of] <= kinds.of(kind_of).count() {
+                let limit = kinds.of(kind_of).count();
+                if held.counts[kind_of] <= limit {
                     continue;
                 }
-                let of_kind = |held: &Held| -> Vec<Value> {
-                    (held.values.iter().copied())
-                        .filter(|v| kind(f.types[v.0]) == kind_of)
-                        .collect()
-                };
-                loop {
-                    let values = of_kind(held);
-                    if values.len() <= kinds.of(kind_of).count() {
-                        break;
-                    }
-                    let v = values[furthest(&values)];
-                    spilled[v.0] = true;
-                    held.remove(v);
-                }
+                candidates.clear();
+                candidates.extend(
+                    held.values
+                        .iter()
+                        .copied()
+                        .filter(|v| usize::from(kinds_of[v.0]) == kind_of),
+                );
+                spill_excess(&mut candidates, limit, spilled, held);
             }
         };
         for p in &block.params {
@@ -717,14 +777,11 @@ fn spill(
                 }
                 across.retain(|v| !spilled[v.0]);
                 for kind_of in 0..2 {
+                    let limit = kinds.of(kind_of).preserved;
                     let mut of_kind: Vec<Value> = (across.iter().copied())
                         .filter(|v| usize::from(kinds_of[v.0]) == kind_of)
                         .collect();
-                    while of_kind.len() > kinds.of(kind_of).preserved {
-                        let v = of_kind.swap_remove(furthest(&of_kind));
-                        spilled[v.0] = true;
-                        held.remove(v);
-                    }
+                    spill_excess(&mut of_kind, limit, spilled, &mut held);
                 }
             }
             for v in &facts.dying[at] {
@@ -877,35 +934,157 @@ fn has_a_loop(blocks: &[crate::scalar::Block]) -> bool {
     false
 }
 
+/// Weight of a single definition or use at the given loop nesting depth.
+fn depth_weight(depth: u32) -> u64 {
+    1u64 << (4 * depth.min(12))
+}
+
 /// The blocks in reverse postorder of a walk from the first, so each comes
 /// after every block that it can only be reached through, then the blocks
-/// that nothing reaches, in order.
-fn reverse_postorder(blocks: &[crate::scalar::Block]) -> Vec<usize> {
-    let mut seen = vec![false; blocks.len()];
+/// that nothing reaches, in order. Also returns how many blocks are reachable
+/// from block 0 and whether the reachable part contains any back-edge.
+fn reverse_postorder(blocks: &[crate::scalar::Block]) -> (Vec<usize>, usize, bool) {
+    // 0 not yet reached, 1 on the walk stack, 2 finished.
+    let mut state = vec![0u8; blocks.len()];
     let mut post = Vec::with_capacity(blocks.len());
-    let mut roots = vec![0];
-    roots.extend(1..blocks.len());
-    let mut order = Vec::new();
-    for root in roots {
-        if seen[root] {
+    let mut order = Vec::with_capacity(blocks.len());
+    let mut reachable = 0;
+    let mut has_back_edge = false;
+    for root in 0..blocks.len() {
+        if state[root] != 0 {
             continue;
         }
         let from = post.len();
-        seen[root] = true;
+        state[root] = 1;
         let mut stack = vec![(root, 0)];
         while let Some((b, i)) = stack.last_mut() {
             if let Some(s) = blocks[*b].end.jumps().get(*i).map(|j| j.block) {
                 *i += 1;
-                if !seen[s] {
-                    seen[s] = true;
-                    stack.push((s, 0));
+                match state[s] {
+                    0 => {
+                        state[s] = 1;
+                        stack.push((s, 0));
+                    }
+                    1 if root == 0 => {
+                        has_back_edge = true;
+                    }
+                    _ => {}
                 }
             } else {
+                state[*b] = 2;
                 post.push(*b);
                 stack.pop();
             }
         }
         order.extend(post[from..].iter().rev());
+        if root == 0 {
+            reachable = order.len();
+        }
     }
-    order
+    (order, reachable, has_back_edge)
+}
+
+/// Natural loop nesting depth of each block. Returns all zeros immediately
+/// when the function has no back-edge.
+fn loop_depths(f: &Function, rpo: &[usize], preds: &[Vec<usize>], has_back_edge: bool) -> Vec<u32> {
+    let blocks = f.blocks.len();
+    let mut depth = vec![0u32; blocks];
+    if !has_back_edge || rpo.is_empty() {
+        return depth;
+    }
+
+    let mut rpo_pos = vec![NONE; blocks];
+    for (pos, &b) in rpo.iter().enumerate() {
+        rpo_pos[b] = pos;
+    }
+
+    // Immediate dominators via Cooper, Harvey, and Kennedy.
+    let mut idom = vec![NONE; blocks];
+    idom[rpo[0]] = rpo[0];
+    let meet = |idom: &[usize], mut a: usize, mut b: usize| {
+        while a != b {
+            while rpo_pos[a] > rpo_pos[b] {
+                a = idom[a];
+            }
+            while rpo_pos[b] > rpo_pos[a] {
+                b = idom[b];
+            }
+        }
+        a
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &rpo[1..] {
+            let mut done = preds[b].iter().copied().filter(|&p| idom[p] != NONE);
+            let first = done.next().expect("reachable block has a predecessor");
+            let new = done.fold(first, |a, p| meet(&idom, a, p));
+            if idom[b] != new {
+                idom[b] = new;
+                changed = true;
+            }
+        }
+    }
+
+    // Dominator tree entry/exit times for O(1) dominance checks.
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); blocks];
+    for &b in &rpo[1..] {
+        children[idom[b]].push(b);
+    }
+    let mut dom_in = vec![0usize; blocks];
+    let mut dom_out = vec![0usize; blocks];
+    let mut clock = 0usize;
+    let mut walk = vec![(rpo[0], 0usize)];
+    while let Some((b, next)) = walk.last_mut() {
+        let b = *b;
+        if let Some(&c) = children[b].get(*next) {
+            *next += 1;
+            clock += 1;
+            dom_in[c] = clock;
+            walk.push((c, 0));
+        } else {
+            dom_out[b] = clock;
+            walk.pop();
+        }
+    }
+    let dominates = |a: usize, b: usize| dom_in[a] <= dom_in[b] && dom_in[b] <= dom_out[a];
+
+    // Group natural loop latches by header.
+    let mut latches: Vec<Vec<usize>> = vec![Vec::new(); blocks];
+    for &u in rpo {
+        for h in f.blocks[u].end.successors() {
+            if rpo_pos[h] != NONE && dominates(h, u) {
+                latches[h].push(u);
+            }
+        }
+    }
+
+    // Mark each natural loop body using a reusable timestamp array.
+    let mut seen_loop = vec![NONE; blocks];
+    let mut work = Vec::new();
+    for &h in rpo {
+        if latches[h].is_empty() {
+            continue;
+        }
+        seen_loop[h] = h;
+        depth[h] += 1;
+        work.clear();
+        for &u in &latches[h] {
+            if seen_loop[u] != h {
+                seen_loop[u] = h;
+                depth[u] += 1;
+                work.push(u);
+            }
+        }
+        while let Some(b) = work.pop() {
+            for &p in &preds[b] {
+                if rpo_pos[p] != NONE && seen_loop[p] != h {
+                    seen_loop[p] = h;
+                    depth[p] += 1;
+                    work.push(p);
+                }
+            }
+        }
+    }
+    depth
 }
