@@ -98,6 +98,27 @@ fn comparisons(program: &scalar::Program) -> (usize, usize) {
                 .iter()
                 .filter(|i| matches!(i.op, Op::Compare { .. }))
                 .count();
+            for pair in block.instructions.windows(2) {
+                if let (
+                    [cmp_res],
+                    Op::Compare { .. },
+                    Op::Choose { on, .. },
+                    [chosen],
+                ) = (
+                    &pair[0].results[..],
+                    &pair[0].op,
+                    &pair[1].op,
+                    &pair[1].results[..],
+                ) && *cmp_res == *on
+                    && reads[on.0] == 1
+                    && !matches!(
+                        f.types[chosen.0],
+                        scalar::Type::Float(_) | scalar::Type::Vector(_)
+                    )
+                {
+                    branched += 1;
+                }
+            }
             if let (End::Switch { on, jumps }, Some(last)) = (&block.end, block.instructions.last())
                 && jumps.len() == 2
                 && reads[on.0] == 1

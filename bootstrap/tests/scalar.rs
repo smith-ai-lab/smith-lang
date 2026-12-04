@@ -2093,6 +2093,13 @@ fn a_function_that_joins_two_values_for_a_loop() -> scalar::Program {
     let is_zero = f.compare(scalar::Compare::Equal, n, zero);
     f.switch(is_zero, vec![(first, Vec::new()), (second, Vec::new())]);
     f.at(first);
+    f.emit(
+        Op::System {
+            call: System::Write(Stream::Stdout),
+            args: vec![text, zero],
+        },
+        &[],
+    );
     f.jump(join, vec![one]);
     f.at(second);
     f.jump(join, vec![two]);

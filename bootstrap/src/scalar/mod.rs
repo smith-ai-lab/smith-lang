@@ -23,6 +23,7 @@ mod fuse;
 mod graph;
 pub mod handler;
 mod hoist;
+mod ifconvert;
 mod inline;
 mod ln;
 mod lookup;
