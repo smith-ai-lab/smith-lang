@@ -1,10 +1,11 @@
 use std.base64 (encode_url)
 use std.bits (bit_and, bit_or, shift_left)
 use std.cbor (Value, read as cbor_read, value as cbor_value)
+use std.der (value as der_value, whole as der_whole)
 use std.deserialize (ReadError)
 use std.ed25519 (PublicKey as Ed25519PublicKey, public_key as ed25519_public_key, verify as ed25519_verify)
 use std.entropy (Entropy, fill)
-use std.json (from_json)
+use std.json (Json, from_json_as)
 use std.list (freeze, push)
 use std.p256 (PublicKey as P256PublicKey, public_key as p256_public_key, verify as p256_verify)
 use std.sha2 (sha256)
@@ -73,6 +74,7 @@ struct ClientData {
   type: str
   challenge: str
   origin: str
+  cross_origin: Option[bool] = .none
 }
 
 // Generates a fresh 32-byte challenge from `Entropy`.
@@ -153,7 +155,7 @@ fn check_client_data(
     .ok(t) { t }
     .err(_) { return .err(.malformed("clientDataJSON is not valid UTF-8")) }
   }
-  parsed: Result[ClientData, ReadError] = from_json(text)
+  parsed: Result[ClientData, ReadError] = from_json_as(text, Json(cases: .key, names: .camel))
   data = match parsed {
     .ok(d) { d }
     .err(_) { return .err(.malformed("clientDataJSON is not valid JSON")) }
@@ -166,6 +168,10 @@ fn check_client_data(
   }
   if data.origin != expected_origin {
     return .err(.origin(data.origin))
+  }
+  match data.cross_origin {
+    .some(true) { return .err(.origin(data.origin)) }
+    _ { }
   }
   .ok(())
 }
@@ -246,16 +252,51 @@ fn parse_cose_key(val: Value) -> Result[PublicKey, PasskeyError] <Alloc> {
   loop pair in entries {
     (k, v) = pair
     match cbor_as_int(k) {
-      .some(1) { kty = cbor_as_int(v) }
-      .some(3) { alg = cbor_as_int(v) }
-      .some(-1) { crv = cbor_as_int(v) }
+      .some(1) {
+        match kty {
+          .some(_) { return .err(.malformed("duplicate COSE key kty")) }
+          .none { }
+        }
+        match cbor_as_int(v) {
+          .some(n) { kty = .some(n) }
+          .none { return .err(.malformed("COSE key kty is not an integer")) }
+        }
+      }
+      .some(3) {
+        match alg {
+          .some(_) { return .err(.malformed("duplicate COSE key alg")) }
+          .none { }
+        }
+        match cbor_as_int(v) {
+          .some(n) { alg = .some(n) }
+          .none { return .err(.malformed("COSE key alg is not an integer")) }
+        }
+      }
+      .some(-1) {
+        match crv {
+          .some(_) { return .err(.malformed("duplicate COSE key crv")) }
+          .none { }
+        }
+        match cbor_as_int(v) {
+          .some(n) { crv = .some(n) }
+          .none { return .err(.malformed("COSE key crv is not an integer")) }
+        }
+      }
       .some(-2) {
+        match x_bytes {
+          .some(_) { return .err(.malformed("duplicate COSE key x")) }
+          .none { }
+        }
         match v {
           .bytes(bs) { x_bytes = .some(bs) }
           _ { return .err(.malformed("COSE key x is not a byte string")) }
         }
       }
       .some(-3) {
+        match y_bytes {
+          .some(_) { return .err(.malformed("duplicate COSE key y")) }
+          .none { }
+        }
         match v {
           .bytes(bs) { y_bytes = .some(bs) }
           _ { return .err(.malformed("COSE key y is not a byte string")) }
@@ -275,7 +316,7 @@ fn parse_cose_key(val: Value) -> Result[PublicKey, PasskeyError] <Alloc> {
     }
     match crv {
       .some(1) { }
-      _ { return .err(.algorithm(chosen_alg)) }
+      _ { return .err(.malformed("ES256 key must have crv 1")) }
     }
     xb = match x_bytes {
       .some(bs) { bs }
@@ -302,7 +343,11 @@ fn parse_cose_key(val: Value) -> Result[PublicKey, PasskeyError] <Alloc> {
     }
     match crv {
       .some(6) { }
-      _ { return .err(.algorithm(chosen_alg)) }
+      _ { return .err(.malformed("EdDSA key must have crv 6")) }
+    }
+    match y_bytes {
+      .some(_) { return .err(.malformed("EdDSA key must not have y")) }
+      .none { }
     }
     xb = match x_bytes {
       .some(bs) { bs }
@@ -362,18 +407,29 @@ pub fn verify_registration(
     (k, v) = pair
     match k {
       .text("fmt") {
+        match fmt_val {
+          .some(_) { return .err(.malformed("duplicate attestationObject fmt")) }
+          .none { }
+        }
         match v {
           .text(s) { fmt_val = .some(s) }
           _ { return .err(.malformed("attestationObject fmt is not a text string")) }
         }
       }
       .text("authData") {
+        match auth_data_val {
+          .some(_) { return .err(.malformed("duplicate attestationObject authData")) }
+          .none { }
+        }
         match v {
           .bytes(bs) { auth_data_val = .some(bs) }
           _ { return .err(.malformed("attestationObject authData is not a byte string")) }
         }
       }
       .text("attStmt") {
+        if has_att_stmt {
+          return .err(.malformed("duplicate attestationObject attStmt"))
+        }
         has_att_stmt = true
         match v {
           .map(ms) { att_stmt_empty = ms.size == 0 }
@@ -391,7 +447,7 @@ pub fn verify_registration(
     return .err(.attestation(fmt_str))
   }
   if not has_att_stmt or not att_stmt_empty {
-    return .err(.attestation("none attestation requires an empty attStmt"))
+    return .err(.malformed("none attestation requires an empty attStmt"))
   }
   auth_data = match auth_data_val {
     .some(bs) { bs }
@@ -426,6 +482,35 @@ pub fn verify_registration(
   ))
 }
 
+fn is_der_ecdsa_sig(sig: Slice[Byte]) -> bool {
+  match der_value(sig) {
+    .ok((.sequence(parts), rest)) {
+      if rest.size != 0 { return false }
+      match der_value(parts.bytes) {
+        .ok((.integer(ri), after_r)) {
+          match der_value(after_r) {
+            .ok((.integer(si), after_s)) {
+              if after_s.size != 0 { return false }
+              match der_whole(ri) {
+                .ok(rb) {
+                  match der_whole(si) {
+                    .ok(sb) { rb.size <= 32 and sb.size <= 32 }
+                    .err(_) { false }
+                  }
+                }
+                .err(_) { false }
+              }
+            }
+            _ { false }
+          }
+        }
+        _ { false }
+      }
+    }
+    _ { false }
+  }
+}
+
 // Verifies a WebAuthn Level 3 sign-in (authentication) ceremony, consuming the
 // single-use `challenge`.
 pub fn verify_authentication(
@@ -445,9 +530,10 @@ pub fn verify_authentication(
     return .err(.malformed("authData shorter than 37 bytes"))
   }
   header = try check_auth_header(authenticator_data, rp_id, require_user_verification)
-  if not header.attested {
-    try check_trailing_extensions(authenticator_data[37..authenticator_data.size], header.extensions)
+  if header.attested {
+    return .err(.malformed("authentication authData must not set attested credential data flag"))
   }
+  try check_trailing_extensions(authenticator_data[37..authenticator_data.size], header.extensions)
 
   client_hash = sha256(client_data_json)
   mut signed_data: List[Byte] = []
@@ -456,7 +542,7 @@ pub fn verify_authentication(
   signed = freeze(take signed_data)
 
   valid = match public_key {
-    .es256(pk) { p256_verify(pk, signed, signature) }
+    .es256(pk) { is_der_ecdsa_sig(signature) and p256_verify(pk, signed, signature) }
     .eddsa(pk) { ed25519_verify(pk, signed, signature) }
   }
   if not valid {

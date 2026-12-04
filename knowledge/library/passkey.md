@@ -12,7 +12,7 @@ built:
 
 # Passkeys
 
-The module `std.passkey` implements the relying-party side of WebAuthn Level 3: creating single-use challenges, verifying passkey registration ceremonies, and verifying passkey sign-in ceremonies. It is written in Smith on top of [`std.cbor`](cbor.md), [`std.p256`](p256.md), [`std.ed25519`](ed25519.md), [`std.sha2`](sha2.md), [`std.base64`](base64.md), [`std.json`](json.md), and [`std.entropy`](entropy.md).
+The module `std.passkey` implements the relying-party side of WebAuthn Level 3: creating single-use challenges, verifying passkey registration ceremonies, and verifying passkey sign-in ceremonies. It is written in Smith on top of [`std.cbor`](cbor.md), [`std.der`](der.md), [`std.p256`](p256.md), [`std.ed25519`](ed25519.md), [`std.sha2`](sha2.md), [`std.base64`](base64.md), [`std.json`](json.md), and [`std.entropy`](entropy.md).
 
 Nothing in this module holds a long-term [`Secret`](secret.md): challenges are public one-time nonces sent to the browser, and public keys, authenticator data, client data, and signatures are all public.
 
@@ -84,11 +84,11 @@ fn verify_registration(
 
 `verify_registration` checks:
 
-- `client_data_json` is valid UTF-8 JSON with `type` equal to `"webauthn.create"`, `challenge` equal to the unpadded base64url encoding of `challenge`, and `origin` equal to `origin`.
-- `attestation_object` is a CBOR map whose `fmt` is `"none"`, whose `attStmt` is an empty map, and whose `authData` is a byte string of at least 55 bytes.
+- `client_data_json` is valid UTF-8 JSON with `type` equal to `"webauthn.create"`, `challenge` equal to the unpadded base64url encoding of `challenge`, `origin` equal to `origin`, and `crossOrigin` omitted or `false`.
+- `attestation_object` is a CBOR map with no duplicate keys whose `fmt` is `"none"`, whose `attStmt` is an empty map, and whose `authData` is a byte string of at least 55 bytes.
 - `rpIdHash` (bytes `0..32` of `authData`) equals `sha256(rp_id.bytes)`.
 - The user presence (`UP`) flag is set, and when `require_user_verification` is `true`, the user verification (`UV`) flag is set. If the backup state (`BS`) flag is set, the backup eligibility (`BE`) flag must also be set.
-- The attested credential data (`AT`) flag is set, `credential_id` is non-empty, and the COSE public key is either ES256 (`alg = -7`, `kty = 2`, `crv = 1`, validated by `std.p256.public_key`) or EdDSA (`alg = -8`, `kty = 1`, `crv = 6`, validated by `std.ed25519.public_key`). Any other COSE algorithm is refused with `.algorithm`.
+- The attested credential data (`AT`) flag is set, `credential_id` is non-empty, and the COSE public key is a CBOR map with no duplicate keys for either ES256 (`alg = -7`, `kty = 2`, `crv = 1`, validated by `std.p256.public_key`) or EdDSA (`alg = -8`, `kty = 1`, `crv = 6`, no `y`, validated by `std.ed25519.public_key`). Any other COSE algorithm is refused with `.algorithm`.
 
 **Why only `none` attestation.** Attestation statements other than `none` bind a credential to a hardware manufacturer's certificate chain, which requires maintaining a changing FIDO Metadata Service root list, raises user-tracking concerns, and is omitted or stripped by browsers and synced passkey managers anyway. Relying parties for passkeys do not need hardware attestation: possession of the credential's private key is proven on every subsequent sign-in.
 
@@ -114,11 +114,11 @@ fn verify_authentication(
 
 `verify_authentication` checks:
 
-- `client_data_json` is valid UTF-8 JSON with `type` equal to `"webauthn.get"`, `challenge` equal to the unpadded base64url encoding of `challenge`, and `origin` equal to `origin`.
-- `authenticator_data` is at least 37 bytes, its `rpIdHash` equals `sha256(rp_id.bytes)`, the `UP` flag is set, the `UV` flag is set when `require_user_verification` is `true`, and `BS` is not set without `BE`.
-- `signature` is a valid ES256 or EdDSA signature under `public_key` over `authenticator_data || sha256(client_data_json)`.
+- `client_data_json` is valid UTF-8 JSON with `type` equal to `"webauthn.get"`, `challenge` equal to the unpadded base64url encoding of `challenge`, `origin` equal to `origin`, and `crossOrigin` omitted or `false`.
+- `authenticator_data` is at least 37 bytes, its `rpIdHash` equals `sha256(rp_id.bytes)`, the `UP` flag is set, the `UV` flag is set when `require_user_verification` is `true`, `BS` is not set without `BE`, and the `AT` flag is not set.
+- `signature` is a valid ES256 (ASN.1 DER) or EdDSA signature under `public_key` over `authenticator_data || sha256(client_data_json)`.
 
-Storing credentials and comparing `sign_count` against the previously stored counter (when either counter is non-zero) are left to the caller.
+Storing credentials and checking `sign_count` are left to the caller. Per WebAuthn Level 3 §7.2 step 21, if either the stored `sign_count` or the new `sign_count` is greater than `0`, the new `sign_count` must be strictly greater than the stored `sign_count` (both `0` is allowed; an equal non-zero value or rollback signals a possible cloned authenticator).
 
 ## Errors
 
@@ -140,15 +140,15 @@ pub enum PasskeyError {
 | Case | Meaning |
 | --- | --- |
 | `.challenge` | `clientDataJSON.challenge` does not match the expected challenge |
-| `.origin(got)` | `clientDataJSON.origin` does not match the expected origin |
+| `.origin(got)` | `clientDataJSON.origin` does not match the expected origin or `crossOrigin` is `true` |
 | `.rp_id_hash` | `authData` relying party id hash does not match `sha256(rp_id)` |
 | `.ceremony_type(got)` | `clientDataJSON.type` is not `"webauthn.create"` or `"webauthn.get"` |
 | `.user_presence` | The `UP` flag in `authData` is not set |
 | `.user_verification` | `require_user_verification` is `true` and the `UV` flag is not set |
-| `.signature` | The ES256 or EdDSA assertion signature is invalid |
+| `.signature` | The ES256 (ASN.1 DER) or EdDSA assertion signature is invalid |
 | `.algorithm(alg)` | The COSE public key uses an algorithm other than ES256 (`-7`) or EdDSA (`-8`) |
-| `.attestation(fmt)` | The attestation format is not `"none"` or `attStmt` is not empty |
-| `.malformed(reason)` | Malformed JSON, UTF-8, CBOR, `authData`, key encoding, or challenge length |
+| `.attestation(fmt)` | The attestation format is not `"none"` |
+| `.malformed(reason)` | Malformed JSON, UTF-8, CBOR, `authData`, key encoding, `attStmt`, or challenge length |
 
 ## The forms
 
