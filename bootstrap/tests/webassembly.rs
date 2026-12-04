@@ -198,7 +198,7 @@ fn modules() -> Vec<Target> {
 
 /// Whether `node` is installed. A test that needs it says so and is skipped
 /// where it is not.
-fn node() -> bool {
+pub fn node() -> bool {
     static FOUND: crate::shared::Once<bool> = crate::shared::Once::new();
     let found = *FOUND.get(|| {
         crate::clock::output_within(Command::new("node").arg("--version"), false)
@@ -252,7 +252,7 @@ fn after_the_pass(source: &[u8]) -> Program {
 }
 
 /// What `node` and the evaluator each say of the program in the scalar form.
-fn agree(program: &Program) {
+pub fn agree(program: &Program) {
     let said = scalar::run(program);
     for target in modules() {
         assert_eq!(run_module(target, program), said, "{}", target.name());

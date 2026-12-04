@@ -24,7 +24,7 @@
 //! no value that a pass took away.
 
 use super::graph::{self, jumps, jumps_mut};
-use super::sink;
+use super::{lookup, sink};
 
 use super::{Block, End, Function, Jump, Op, Program, Value};
 
@@ -43,16 +43,21 @@ pub fn remove(program: Program) -> Program {
 /// `remove`, and how many walks it made over the function it made most over.
 pub fn remove_counting(program: Program) -> (Program, usize) {
     let mut most = 0;
+    let mut data = program.data;
     let functions = (program.functions.into_iter())
         .map(|f| {
-            let (f, walks) = removed(f);
+            let (mut f, walks) = removed(f);
             most = most.max(walks);
+            while lookup::transform(&mut f, &mut data) {
+                let (next, _) = removed(f);
+                f = next;
+            }
             f
         })
         .collect();
     (
         Program {
-            data: program.data,
+            data,
             functions,
             main: program.main,
         },

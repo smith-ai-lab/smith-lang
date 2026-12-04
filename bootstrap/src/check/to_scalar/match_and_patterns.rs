@@ -53,6 +53,7 @@ impl Out<'_> {
         bits: form::Bits,
         literals: &[(i128, usize)],
         miss: usize,
+        max_table_span: u128,
     ) {
         let count = literals.len();
         let Some(&(least, _)) = literals.first() else {
@@ -76,7 +77,7 @@ impl Out<'_> {
             let mut blocks: Vec<usize> = literals.iter().map(|(_, b)| *b).collect();
             blocks.push(miss);
             self.switch_to(place, blocks);
-        } else if span <= 4 * count as u128 {
+        } else if span <= (4 * count as u128).max(max_table_span) {
             // The distance from the least, which is the place when it is
             // below the number of places, and the place after them when not.
             let all = span == 1 << bits.count();
@@ -126,9 +127,9 @@ impl Out<'_> {
             let (low, high) = (self.new_block(), self.new_block());
             self.switch_to(below, vec![high, low]);
             self.current = low;
-            self.pick(value, signed, bits, &literals[..at], miss);
+            self.pick(value, signed, bits, &literals[..at], miss, max_table_span);
             self.current = high;
-            self.pick(value, signed, bits, &literals[at..], miss);
+            self.pick(value, signed, bits, &literals[at..], miss, max_table_span);
         }
     }
 }
@@ -446,7 +447,15 @@ impl<'a> Lowering<'a> {
                     .zip(blocks.iter().copied())
                     .collect();
                 sorted.sort();
-                out.pick(value[0], t.signed(), bits_of(*t), &sorted, blocks[count]);
+                let max_span = constant_table_span(arms, &rows, c);
+                out.pick(
+                    value[0],
+                    t.signed(),
+                    bits_of(*t),
+                    &sorted,
+                    blocks[count],
+                    max_span,
+                );
                 for (j, block) in blocks.iter().enumerate() {
                     let (rows, cols) = around(Vec::new(), &|p| match p {
                         None => Some(Vec::new()),
@@ -478,7 +487,7 @@ impl<'a> Lowering<'a> {
                     .zip(blocks.iter().copied())
                     .collect();
                 sorted.sort();
-                out.pick(value[1], false, form::Bits::B64, &sorted, blocks[count]);
+                out.pick(value[1], false, form::Bits::B64, &sorted, blocks[count], 0);
                 let scalars = self.element(ty);
                 let (places, stride) = form::element(&scalars);
                 let places: Vec<(form::Type, u64)> = scalars.into_iter().zip(places).collect();
@@ -598,4 +607,48 @@ fn distinct<T: PartialEq>(items: impl Iterator<Item = T>) -> Vec<T> {
         }
     }
     out
+}
+
+/// The widest table span allowed when every surviving row matches only this
+/// column and yields a syntactic constant, so that ASCII and small-integer
+/// classification tables become a single `Switch` that `scalar::lookup` lowers
+/// to a static data table (capped at 512 bytes and 256 entries).
+fn constant_table_span(arms: &Arms<'_, '_>, rows: &[Row<'_>], col: usize) -> u128 {
+    if arms.types.is_empty()
+        || arms
+            .types
+            .iter()
+            .any(|t| matches!(t, form::Type::Vector(_)))
+    {
+        return 0;
+    }
+    let all_constant = rows.iter().all(|row| {
+        let only_this_col = row
+            .patterns
+            .iter()
+            .enumerate()
+            .all(|(i, p)| i == col || p.is_none());
+        if !only_this_col {
+            return false;
+        }
+        matches!(&arms.arms[row.arm].body[..], [Stmt::Expr(e)] if is_constant_expr(e))
+    });
+    if !all_constant {
+        return 0;
+    }
+    let (_, stride) = form::element(&arms.types);
+    if stride == 0 {
+        return 0;
+    }
+    (512 / u128::from(stride)).min(256)
+}
+
+fn is_constant_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Number { .. } | Expr::Float { .. } | Expr::Text { .. } => true,
+        Expr::Name { name, .. } => name == "true" || name == "false",
+        Expr::Case { payload, .. } => payload.as_deref().is_none_or(is_constant_expr),
+        Expr::Tuple { items, .. } => items.iter().all(is_constant_expr),
+        _ => false,
+    }
 }
