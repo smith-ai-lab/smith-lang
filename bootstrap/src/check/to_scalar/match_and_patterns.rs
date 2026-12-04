@@ -257,17 +257,29 @@ impl<'a> Lowering<'a> {
         params[..types.len()].to_vec()
     }
 
-    /// Lowers a `match` on what the block of a `loop` over a value gives,
-    /// when the block cannot answer `.stop`: it answers `.go`, which the
-    /// compiler knows, so no `Flow` is built or tested, and only the block
-    /// of `.go` is lowered, after the block of the loop.
+    /// Lowers a `match` or `try` on what the block of a `loop` over a value
+    /// gives, when the loop exits directly (or its block cannot answer `.stop`):
+    /// no `Flow` is built or tested, a `break` or `return` inside the block
+    /// jumps straight to the loop exit or enclosing return, and only the `.go`
+    /// path is lowered after the block.
     fn after_block(
         &mut self,
         out: &mut Out<'a>,
         m: &'a Match,
         env: &[Ty],
     ) -> Option<Vec<form::Value>> {
-        let Expr::Call(call) = &m.of else {
+        let (call, go) = if matches!(m.form, Form::Try)
+            && let Expr::Call(split) = &m.of
+            && split.args.len() == 1
+            && let Expr::Call(call) = &split.args[0].value
+        {
+            (call, None)
+        } else if let Expr::Call(call) = &m.of {
+            let go = (m.arms.iter()).find(
+                |arm| matches!(&arm.pattern, Pattern::Case { name, inner: None, .. } if name == "go"),
+            )?;
+            (call, Some(go))
+        } else {
             return None;
         };
         if !self.typed.value_calls.contains(&addr(call)) {
@@ -279,11 +291,14 @@ impl<'a> Lowering<'a> {
         else {
             return None;
         };
-        let go = (m.arms.iter()).find(
-            |arm| matches!(&arm.pattern, Pattern::Case { name, inner: None, .. } if name == "go"),
-        );
-        let go = go.filter(|_| !can_stop(&each.body) && !self.may_suspend(&each.body))?;
+        let direct = out.direct_each.iter().any(|d| d.loop_addr == addr(each));
+        if !direct && (can_stop(&each.body) || self.may_suspend(&each.body)) {
+            return None;
+        }
         self.call_value_as(out, call, env, true);
+        let Some(go) = go else {
+            return Some(Vec::new());
+        };
         // A name the block defines is not there after it.
         let before: Vec<usize> = out.frames.iter().map(Vec::len).collect();
         let values = self.block(out, &go.body, env);

@@ -387,6 +387,7 @@ impl<'a> Lowering<'a> {
                     carried: Vec::new(),
                     leaving: Vec::new(),
                     body: true,
+                    direct_each: None,
                 });
                 self.block(out, &l.body, env);
                 out.loops.pop();
@@ -641,8 +642,6 @@ impl<'a> Lowering<'a> {
             Func::Each(each, frame, each_env) => {
                 let caller = std::mem::replace(&mut out.at, frame);
                 let before = out.names().len();
-                let mut limits: Vec<usize> = out.frames.iter().map(Vec::len).collect();
-                limits[frame] = before;
                 let over = each.over.as_ref().expect("a loop over a value");
                 if over.name != "_" {
                     for mut arg in args {
@@ -650,8 +649,32 @@ impl<'a> Lowering<'a> {
                         out.names_mut().push(arg);
                     }
                 }
-                let code = Code::Each(each, !quiet);
-                let result = self.leaving(out, code, &each_env, (gives, false), limits);
+                let result = if quiet
+                    && let Some(idx) = out
+                        .direct_each
+                        .iter()
+                        .rposition(|d| d.loop_addr == addr(each))
+                {
+                    let return_target = out.direct_each[idx].return_target;
+                    let hidden_returns = out.returns.split_off(return_target + 1);
+                    out.direct_each[idx].in_body = true;
+                    out.loops.push(Round {
+                        carried: Vec::new(),
+                        leaving: Vec::new(),
+                        body: false,
+                        direct_each: Some(idx),
+                    });
+                    self.block(out, &each.body, &each_env);
+                    out.loops.pop();
+                    out.direct_each[idx].in_body = false;
+                    out.returns.extend(hidden_returns);
+                    Vec::new()
+                } else {
+                    let mut limits: Vec<usize> = out.frames.iter().map(Vec::len).collect();
+                    limits[frame] = before;
+                    let code = Code::Each(each, !quiet);
+                    self.leaving(out, code, &each_env, (gives, false), limits)
+                };
                 out.names_mut().truncate(before);
                 out.at = caller;
                 result
