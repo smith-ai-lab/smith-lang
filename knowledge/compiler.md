@@ -314,6 +314,8 @@ Targets share what they have in common: the arm64 instructions are written once 
 
 Both x86-64 and arm64 fold single-use address arithmetic that immediately precedes a load or store (apart from held constants) into the memory operand itself, emitting no separate `lea`, `add`, `mul`, or shift instruction and freeing constants used only as offsets or scales from register allocation. On x86-64, loads and stores fold displaced addressing `[base + disp]` (for any signed 32-bit displacement), indexed addressing `[base + index * scale]` (for scales 1, 2, 4, and 8), and combined `[base + index * scale + disp]`, across integers, addresses, floats, and vectors. On arm64, loads and stores fold displaced addressing `[base, #disp]` (unsigned scaled offsets that are multiples of the access width below `4096 * width`, and signed unscaled 9-bit byte offsets `-256..=255` via `ldur`/`stur`) and register-indexed addressing `[base, index]` (scale 1) or `[base, index, lsl #s]` (scale equal to the access width), across integers, addresses, floats, and vectors.
 
+On x86-64, after all code is emitted, branch relaxation iterates to a fixed point and shrinks every `jmp` and `jcc` whose target lies within `-128..=127` bytes to its 2-byte `rel8` encoding (`jmp rel8` / `jcc rel8`), updating bound labels, remaining fixups, and `--map` source-place marks to match the compacted code.
+
 Everything runs as native code, including compile-time code such as literal conversion. The checker contains a small symbolic evaluator that simplifies expressions with unknowns, such as `n + 0`, to compare types. It defines what core terms mean, so it is also the test oracle.
 
 ### The instructions a chip must have
