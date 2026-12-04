@@ -12,6 +12,9 @@
 pub enum Kind {
     /// Gives a value that is 1 or 0 by what the last comparison found.
     SetCondition,
+    /// Copies one of two values by what the last comparison found (`cmov` on
+    /// x86-64, `csel` on arm64).
+    ConditionalMove,
     Call,
     Return,
     /// Goes to a place that a number in a register says.
@@ -140,8 +143,9 @@ fn x86_64_instruction(file: &[u8], start: usize) -> Option<Instruction> {
                         immediate: None,
                     });
                 }
+                0x40..=0x4f => (true, 0, Kind::ConditionalMove),
                 0x90..=0x9f => (true, 0, Kind::SetCondition),
-                0x40..=0x4f | 0xaf | 0xb6 | 0xb7 | 0xbe | 0xbf => (true, 0, Kind::Other),
+                0xaf | 0xb6 | 0xb7 | 0xbe | 0xbf => (true, 0, Kind::Other),
                 _ => return None,
             }
         }
@@ -218,6 +222,8 @@ fn arm64(file: &[u8], start: usize) -> Vec<Instruction> {
                 Kind::Indirect
             } else if w & 0xffff_0fe0 == 0x9a9f_07e0 {
                 Kind::SetCondition
+            } else if w & 0xffe0_0c00 == 0x9a80_0000 {
+                Kind::ConditionalMove
             } else {
                 Kind::Other
             };

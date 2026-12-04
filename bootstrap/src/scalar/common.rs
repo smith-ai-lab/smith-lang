@@ -68,7 +68,9 @@ fn pure(op: &Op) -> bool {
     )
 }
 
-fn shared(mut f: Function) -> Function {
+/// Replaces instructions in `f` that compute the same pure value as a
+/// dominating instruction.
+pub(super) fn shared(mut f: Function) -> Function {
     let children = dominated(&f);
     let mut sub: Vec<Value> = (0..f.types.len()).map(Value).collect();
     let mut first: HashMap<(Op, Type), Value> = HashMap::new();

@@ -26,9 +26,9 @@ pub fn hoist(program: Program) -> Program {
 }
 
 /// Whether `op` is pure and total (cannot trap or perform side effects on any
-/// input), so it may be hoisted out of any block in a loop even when the loop
-/// may execute zero times or the block is conditional.
-fn safe_pure(op: &Op) -> bool {
+/// input), so it may be hoisted out of any block in a loop or speculated in an
+/// if-converted arm even when the block is conditional.
+pub(super) fn safe_pure(op: &Op) -> bool {
     match op {
         Op::Binary {
             op: Binary::DivU | Binary::DivS | Binary::RemU | Binary::RemS,

@@ -24,7 +24,7 @@
 //! no value that a pass took away.
 
 use super::graph::{self, jumps, jumps_mut};
-use super::{lookup, sink};
+use super::{common, ifconvert, lookup, sink};
 
 use super::{Block, End, Function, Jump, Op, Program, Value};
 
@@ -49,6 +49,14 @@ pub fn remove_counting(program: Program) -> (Program, usize) {
             let (mut f, walks) = removed(f);
             most = most.max(walks);
             while lookup::transform(&mut f, &mut data) {
+                let (next, _) = removed(f);
+                f = next;
+            }
+            for _ in 0..ifconvert::PASSES {
+                if !ifconvert::transform(&mut f) {
+                    break;
+                }
+                f = common::shared(f);
                 let (next, _) = removed(f);
                 f = next;
             }
@@ -116,20 +124,42 @@ pub(super) fn drop_unreached(f: &mut Function) {
     keep_blocks(f, &reached);
 }
 
-/// Moves each comparison that only the choice ending its block reads to the
-/// end of the block, so that a target finds it where it is used and may make
-/// the two one compare and one branch. A comparison reads values and writes
-/// none, and the values it reads are defined before it, so it may be last.
+/// Moves each comparison that only the choice ending its block, or an
+/// `Op::Choose` in the same block, reads immediately before that use, so that
+/// a target finds it where it is used and may make the two one compare and one
+/// branch or conditional move. A comparison reads values and writes none, and
+/// the values it reads are defined before it, so moving it down is always valid.
 fn sink_compares(f: &mut Function) {
     let mut reads = vec![0usize; f.types.len()];
-    for block in &f.blocks {
-        for v in
-            (block.instructions.iter().flat_map(|i| i.op.operands())).chain(block.end.operands())
-        {
+    let mut compare_block = vec![usize::MAX; f.types.len()];
+    for (b, block) in f.blocks.iter().enumerate() {
+        for i in &block.instructions {
+            if let (Op::Compare { .. }, [r]) = (&i.op, &i.results[..]) {
+                compare_block[r.0] = b;
+            }
+            for v in i.op.operands() {
+                reads[v.0] += 1;
+            }
+        }
+        for v in block.end.operands() {
             reads[v.0] += 1;
         }
     }
-    for block in &mut f.blocks {
+    for (b, block) in f.blocks.iter_mut().enumerate() {
+        let mut q = 0;
+        while q < block.instructions.len() {
+            if let Op::Choose { on, .. } = block.instructions[q].op
+                && reads[on.0] == 1
+                && compare_block[on.0] == b
+                && let Some(p) = block.instructions[..q]
+                    .iter()
+                    .rposition(|i| i.results == [on] && matches!(i.op, Op::Compare { .. }))
+                && p + 1 < q
+            {
+                block.instructions[p..q].rotate_left(1);
+            }
+            q += 1;
+        }
         let End::Switch { on, jumps } = &block.end else {
             continue;
         };
