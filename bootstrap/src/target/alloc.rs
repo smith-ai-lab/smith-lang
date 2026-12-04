@@ -193,6 +193,7 @@ pub fn allocate_kinds(f: &Function, kinds: Kinds, homeless: &[bool]) -> Allocati
 fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool) -> Allocation {
     let blocks = f.blocks.len();
     let values = f.types.len();
+    let mut steps = 0u64;
     // Where each block starts, counting a place for its parameters, one for
     // each instruction, and one for how it ends.
     let mut base = Vec::with_capacity(blocks);
@@ -212,14 +213,17 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
     // a function gives it back in, for the first it is found in.
     let mut passed_in = vec![NONE; values];
     for (b, block) in f.blocks.iter().enumerate() {
+        steps += block.params.len() as u64 + 1;
         for p in &block.params {
             defined_in[p.0] = b;
         }
         for (i, instruction) in block.instructions.iter().enumerate() {
+            steps += 1;
             for r in &instruction.results {
                 defined_in[r.0] = b;
             }
             instruction.op.operands_into(&mut operands);
+            steps += operands.len() as u64;
             for v in &operands {
                 if !homeless[v.0] {
                     uses[v.0].push((b, i + 1));
@@ -228,6 +232,7 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
         }
         let last = block.instructions.len() + 1;
         block.end.operands_into(&mut operands);
+        steps += operands.len() as u64;
         for v in &operands {
             if !homeless[v.0] {
                 uses[v.0].push((b, last));
@@ -235,6 +240,7 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
         }
         for s in block.end.successors() {
             preds[s].push(b);
+            steps += 1;
         }
         for instruction in &block.instructions {
             if let Op::Call { args, .. } = &instruction.op {
@@ -275,6 +281,7 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
             End::Return(_) => &[],
         };
         for jump in jumps {
+            steps += jump.args.len() as u64;
             for (arg, param) in jump.args.iter().zip(&f.blocks[jump.block].params) {
                 add_access(param.0, d);
                 if !homeless[arg.0] && (fed_to[arg.0] == NONE || d > fed_depth[arg.0]) {
@@ -285,6 +292,7 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
         }
     }
     for (v, v_uses) in uses.iter().enumerate() {
+        steps += v_uses.len() as u64;
         for &(b, _) in v_uses {
             add_access(v, loop_depth[b]);
         }
@@ -301,7 +309,9 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
     let mut last_use = vec![0; values];
     let mut stack = Vec::new();
     for v in 0..values {
+        steps += 1;
         for &(b, i) in &uses[v] {
+            steps += 1;
             last_use[v] = last_use[v].max(base[b] + i);
             if defined_in[v] != b && seen_in[b] != v {
                 seen_in[b] = v;
@@ -311,6 +321,7 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
         }
         while let Some(b) = stack.pop() {
             for &p in &preds[b] {
+                steps += 1;
                 if seen_out[p] != v {
                     seen_out[p] = v;
                     live_out[p].push(Value(v));
@@ -331,11 +342,13 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
     let mut dead: Vec<Vec<Value>> = vec![Vec::new(); total];
     let mut alive = vec![false; values];
     for (b, block) in f.blocks.iter().enumerate() {
+        steps += live_out[b].len() as u64;
         for v in &live_out[b] {
             alive[v.0] = true;
         }
         let last = block.instructions.len() + 1;
         block.end.operands_into(&mut operands);
+        steps += operands.len() as u64;
         for &v in &operands {
             if !alive[v.0] && !homeless[v.0] {
                 alive[v.0] = true;
@@ -343,6 +356,7 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
             }
         }
         for (i, instruction) in block.instructions.iter().enumerate().rev() {
+            steps += 1;
             for r in &instruction.results {
                 if homeless[r.0] {
                     continue;
@@ -354,6 +368,7 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
                 }
             }
             instruction.op.operands_into(&mut operands);
+            steps += operands.len() as u64;
             for &v in &operands {
                 if !alive[v.0] && !homeless[v.0] {
                     alive[v.0] = true;
@@ -361,6 +376,7 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
                 }
             }
         }
+        steps += block.params.len() as u64;
         for p in &block.params {
             if alive[p.0] {
                 alive[p.0] = false;
@@ -368,6 +384,7 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
                 dead[base[b]].push(*p);
             }
         }
+        steps += (live_in[b].len() + live_out[b].len()) as u64;
         for v in live_in[b].iter().chain(&live_out[b]) {
             alive[v.0] = false;
         }
@@ -390,7 +407,7 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
     // the frame costs a store and a load every round.
     let has_a_call = (f.blocks.iter()).any(|b| b.instructions.iter().any(|i| i.op.is_call()));
     let across = if has_a_call {
-        across_a_call(f, &kinds_of, &facts, homeless)
+        across_a_call(f, &kinds_of, &facts, homeless, &mut steps)
     } else if every {
         [true; 2]
     } else {
@@ -423,6 +440,7 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
         &mut spilled,
         &mut crosses,
         homeless,
+        &mut steps,
     );
 
     // Colouring.
@@ -430,6 +448,7 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
     let mut holder = vec![NONE; count];
     for b in order {
         holder.fill(NONE);
+        steps += live_in[b].len() as u64;
         for v in &live_in[b] {
             if spilled[v.0] {
                 continue;
@@ -452,6 +471,10 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
             Vec::new()
         };
         for (i, p) in block.params.iter().enumerate() {
+            steps += 1;
+            if spilled[p.0] {
+                continue;
+            }
             // Only the function's own parameters arrive in registers.
             let arrives = if b == 0 { arrival[i] } else { None };
             let near = if arrives.is_some() {
@@ -469,7 +492,7 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
                         .filter(|j| j.block == b)
                         .map(move |j| j.args[i])
                 });
-                Near::of(given, &register, &spilled, passed_in[p.0])
+                Near::of(given, &register, &spilled, passed_in[p.0], &mut steps)
             };
             colour(
                 kinds,
@@ -480,19 +503,30 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
                 (*p, kind(f.types[p.0])),
                 arrives,
                 near.registers(),
+                &mut steps,
             );
         }
-        release(&mut holder, &register, &dead[base[b]]);
+        release(&mut holder, &register, &dead[base[b]], &mut steps);
         for (i, instruction) in block.instructions.iter().enumerate() {
             let at = base[b] + i + 1;
-            release(&mut holder, &register, &dying[at]);
+            steps += 1;
+            release(&mut holder, &register, &dying[at], &mut steps);
             for r in instruction.results.iter().filter(|r| !homeless[r.0]) {
+                if spilled[r.0] {
+                    continue;
+                }
                 // The parameter a jump gives the result to.
                 let near = if fed_to[r.0] == NONE && passed_in[r.0] == NONE {
                     Near::none()
                 } else {
                     let fed = (fed_to[r.0] != NONE).then(|| Value(fed_to[r.0]));
-                    Near::of(fed.into_iter(), &register, &spilled, passed_in[r.0])
+                    Near::of(
+                        fed.into_iter(),
+                        &register,
+                        &spilled,
+                        passed_in[r.0],
+                        &mut steps,
+                    )
                 };
                 colour(
                     kinds,
@@ -503,15 +537,17 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
                     (*r, kind(f.types[r.0])),
                     None,
                     near.registers(),
+                    &mut steps,
                 );
             }
-            release(&mut holder, &register, &dead[at]);
+            release(&mut holder, &register, &dead[at], &mut steps);
         }
     }
 
     let frame_values: Vec<usize> = (0..values)
         .filter(|&v| !homeless[v] && (register[v] == NONE || spilled[v]))
         .collect();
+    steps += (values + frame_values.len()) as u64;
     let (places, frame) = lay_out(frame_values.iter().map(|&v| f.types[v]));
     let mut homes = vec![Home::Frame(0); values];
     for (v, home) in homes.iter_mut().enumerate() {
@@ -533,6 +569,7 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
         .collect();
     saved.sort_unstable();
     saved.dedup();
+    crate::work::alloc_step(steps);
     Allocation {
         homes,
         frame,
@@ -601,40 +638,82 @@ impl<'a> Held<'a> {
 
 /// For each kind of register, whether any value held in one is alive across a
 /// call: alive before it and after it, and not read last by it.
-fn across_a_call(f: &Function, kinds_of: &[u8], facts: &Facts, homeless: &[bool]) -> [bool; 2] {
+fn across_a_call(
+    f: &Function,
+    kinds_of: &[u8],
+    facts: &Facts,
+    homeless: &[bool],
+    steps: &mut u64,
+) -> [bool; 2] {
     let values = f.types.len();
     let mut crosses = [false; 2];
-    let mut alive = Held::new(kinds_of, values);
-    // Whether a value is read last at the place being looked at.
-    let mut last_here = vec![NONE; values];
-    for (b, block) in f.blocks.iter().enumerate() {
-        alive.clear();
-        for v in facts.live_in[b].iter().chain(&block.params) {
-            alive.add(*v);
+    let mut in_alive = vec![false; values];
+    let mut present: Vec<usize> = Vec::new();
+    let add =
+        |v: Value, in_alive: &mut [bool], present: &mut Vec<usize>, eligible: &mut [usize; 2]| {
+            if !in_alive[v.0] {
+                in_alive[v.0] = true;
+                present.push(v.0);
+                if !is_lost_by_calls(f.types[v.0]) {
+                    eligible[usize::from(kinds_of[v.0])] += 1;
+                }
+            }
+        };
+    let remove = |v: Value, in_alive: &mut [bool], eligible: &mut [usize; 2]| {
+        if in_alive[v.0] {
+            in_alive[v.0] = false;
+            if !is_lost_by_calls(f.types[v.0]) {
+                eligible[usize::from(kinds_of[v.0])] -= 1;
+            }
         }
+    };
+    for (b, block) in f.blocks.iter().enumerate() {
+        *steps += present.len() as u64;
+        for v in present.drain(..) {
+            in_alive[v] = false;
+        }
+        // How many alive values of each kind may be kept in a register across a
+        // call (all values except vectors).
+        let mut eligible = [0usize; 2];
+        *steps += (facts.live_in[b].len() + block.params.len()) as u64;
+        for v in facts.live_in[b].iter().chain(&block.params) {
+            add(*v, &mut in_alive, &mut present, &mut eligible);
+        }
+        *steps += facts.dead[facts.base[b]].len() as u64;
         for v in &facts.dead[facts.base[b]] {
-            alive.remove(*v);
+            remove(*v, &mut in_alive, &mut eligible);
         }
         for (i, instruction) in block.instructions.iter().enumerate() {
             let at = facts.base[b] + i + 1;
+            *steps += 1;
             if instruction.op.is_call() {
+                let mut dying_eligible = [0usize; 2];
+                *steps += facts.dying[at].len() as u64;
                 for v in &facts.dying[at] {
-                    last_here[v.0] = at;
-                }
-                for v in alive.values.iter().filter(|v| last_here[v.0] != at) {
-                    if !is_lost_by_calls(f.types[v.0]) {
-                        crosses[usize::from(kinds_of[v.0])] = true;
+                    if in_alive[v.0] && !is_lost_by_calls(f.types[v.0]) {
+                        dying_eligible[usize::from(kinds_of[v.0])] += 1;
                     }
                 }
+                for k in 0..2 {
+                    if eligible[k] > dying_eligible[k] {
+                        crosses[k] = true;
+                    }
+                }
+                if crosses == [true, true] {
+                    return crosses;
+                }
             }
+            *steps += facts.dying[at].len() as u64;
             for v in &facts.dying[at] {
-                alive.remove(*v);
+                remove(*v, &mut in_alive, &mut eligible);
             }
             for r in instruction.results.iter().filter(|r| !homeless[r.0]) {
-                alive.add(*r);
+                *steps += 1;
+                add(*r, &mut in_alive, &mut present, &mut eligible);
             }
+            *steps += facts.dead[at].len() as u64;
             for v in &facts.dead[at] {
-                alive.remove(*v);
+                remove(*v, &mut in_alive, &mut eligible);
             }
         }
     }
@@ -675,6 +754,7 @@ fn arrivals(f: &Function, kinds: Offer, block: &crate::scalar::Block) -> Vec<Opt
 /// Sends values to the frame until, at every point, no more are held in
 /// registers than the chip offers, and no more are held across a call in
 /// registers than a call leaves alone.
+#[allow(clippy::too_many_arguments)]
 fn spill(
     f: &Function,
     kinds: Offer,
@@ -683,6 +763,7 @@ fn spill(
     spilled: &mut [bool],
     crosses: &mut [bool],
     homeless: &[bool],
+    steps: &mut u64,
 ) {
     let values = f.types.len();
     let mut held = Held::new(kinds_of, values);
@@ -699,46 +780,57 @@ fn spill(
             v.0,
         )
     };
-    let spill_excess =
-        |candidates: &mut [Value], limit: usize, spilled: &mut [bool], held: &mut Held| {
-            if candidates.len() <= limit {
-                return;
-            }
-            let excess = candidates.len() - limit;
-            if excess == 1 {
-                let mut best = 0;
-                let mut best_key = spill_key(candidates[0]);
-                for (i, &v) in candidates.iter().enumerate().skip(1) {
-                    let k = spill_key(v);
-                    if k < best_key {
-                        best = i;
-                        best_key = k;
-                    }
+    let spill_excess = |candidates: &mut [Value],
+                        limit: usize,
+                        spilled: &mut [bool],
+                        held: &mut Held,
+                        steps: &mut u64| {
+        if candidates.len() <= limit {
+            return;
+        }
+        let excess = candidates.len() - limit;
+        if excess == 1 {
+            *steps += candidates.len() as u64;
+            let mut best = 0;
+            let mut best_key = spill_key(candidates[0]);
+            for (i, &v) in candidates.iter().enumerate().skip(1) {
+                let k = spill_key(v);
+                if k < best_key {
+                    best = i;
+                    best_key = k;
                 }
-                let v = candidates[best];
+            }
+            let v = candidates[best];
+            spilled[v.0] = true;
+            held.remove(v);
+        } else {
+            candidates.select_nth_unstable_by(excess - 1, |&a, &b| {
+                *steps += 1;
+                spill_key(a).cmp(&spill_key(b))
+            });
+            *steps += excess as u64;
+            for &v in &candidates[..excess] {
                 spilled[v.0] = true;
                 held.remove(v);
-            } else {
-                candidates.select_nth_unstable_by_key(excess - 1, |&v| spill_key(v));
-                for &v in &candidates[..excess] {
-                    spilled[v.0] = true;
-                    held.remove(v);
-                }
             }
-        };
+        }
+    };
     for (b, block) in f.blocks.iter().enumerate() {
+        *steps += held.values.len() as u64;
         held.clear();
+        *steps += facts.live_in[b].len() as u64;
         for v in &facts.live_in[b] {
             if !spilled[v.0] {
                 held.add(*v);
             }
         }
-        let mut squeeze = |held: &mut Held, spilled: &mut [bool]| {
+        let mut squeeze = |held: &mut Held, spilled: &mut [bool], steps: &mut u64| {
             for kind_of in 0..2 {
                 let limit = kinds.of(kind_of).count();
                 if held.counts[kind_of] <= limit {
                     continue;
                 }
+                *steps += held.values.len() as u64;
                 candidates.clear();
                 candidates.extend(
                     held.values
@@ -746,21 +838,25 @@ fn spill(
                         .copied()
                         .filter(|v| usize::from(kinds_of[v.0]) == kind_of),
                 );
-                spill_excess(&mut candidates, limit, spilled, held);
+                spill_excess(&mut candidates, limit, spilled, held, steps);
             }
         };
+        *steps += block.params.len() as u64;
         for p in &block.params {
             if !spilled[p.0] {
                 held.add(*p);
             }
         }
-        squeeze(&mut held, spilled);
+        squeeze(&mut held, spilled, steps);
+        *steps += facts.dead[facts.base[b]].len() as u64;
         for v in &facts.dead[facts.base[b]] {
             held.remove(*v);
         }
         for (i, instruction) in block.instructions.iter().enumerate() {
             let at = facts.base[b] + i + 1;
+            *steps += 1;
             if instruction.op.is_call() {
+                *steps += (facts.dying[at].len() + held.values.len()) as u64;
                 for v in &facts.dying[at] {
                     last_here[v.0] = at;
                 }
@@ -781,9 +877,10 @@ fn spill(
                     let mut of_kind: Vec<Value> = (across.iter().copied())
                         .filter(|v| usize::from(kinds_of[v.0]) == kind_of)
                         .collect();
-                    spill_excess(&mut of_kind, limit, spilled, &mut held);
+                    spill_excess(&mut of_kind, limit, spilled, &mut held, steps);
                 }
             }
+            *steps += facts.dying[at].len() as u64;
             for v in &facts.dying[at] {
                 held.remove(*v);
             }
@@ -792,7 +889,8 @@ fn spill(
                     held.add(*r);
                 }
             }
-            squeeze(&mut held, spilled);
+            squeeze(&mut held, spilled, steps);
+            *steps += facts.dead[at].len() as u64;
             for v in &facts.dead[at] {
                 held.remove(*v);
             }
@@ -818,10 +916,12 @@ impl Near {
         register: &[usize],
         spilled: &[bool],
         passed: usize,
+        steps: &mut u64,
     ) -> Near {
         let mut found = [(NONE, 0usize); Near::MOST];
         let mut kinds = 0;
         for v in others {
+            *steps += 1;
             let r = register[v.0];
             if r == NONE || spilled[v.0] {
                 continue;
@@ -878,6 +978,7 @@ fn colour(
     (v, of_kind): (Value, usize),
     arrives: Option<usize>,
     near: &[usize],
+    steps: &mut u64,
 ) {
     if spilled[v.0] {
         return;
@@ -890,7 +991,14 @@ fn colour(
     let wanted = arrives
         .filter(|&r| free(r))
         .or_else(|| near.iter().copied().find(|&r| free(r)));
-    match wanted.or_else(|| (from..to).find(|&r| holder[r] == NONE)) {
+    *steps += 1;
+    let chosen = wanted.or_else(|| {
+        (from..to).find(|&r| {
+            *steps += 1;
+            holder[r] == NONE
+        })
+    });
+    match chosen {
         Some(r) => {
             holder[r] = v.0;
             register[v.0] = r;
@@ -899,7 +1007,8 @@ fn colour(
     }
 }
 
-fn release(holder: &mut [usize], register: &[usize], values: &[Value]) {
+fn release(holder: &mut [usize], register: &[usize], values: &[Value], steps: &mut u64) {
+    *steps += values.len() as u64;
     for v in values {
         let r = register[v.0];
         if r != NONE && holder[r] == v.0 {

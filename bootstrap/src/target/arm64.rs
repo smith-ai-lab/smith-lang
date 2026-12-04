@@ -1063,7 +1063,7 @@ fn unwinder(
 }
 
 /// Where a value is held, in the code.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Loc {
     Register(u32),
     /// A register that holds a float, by its number among the 32.
@@ -2579,8 +2579,7 @@ impl<S: System> Writer<'_, S> {
     fn branch(&self, asm: &mut Asm, cond: u32, jumps: &[Jump], next: usize) {
         let [no, yes] = jumps else { unreachable!() };
         let (moves_no, moves_yes) = (self.jump_moves(no), self.jump_moves(yes));
-        let free = |m: &[Move<Loc>]| moves::sequence(m).is_empty();
-        let (free_no, free_yes) = (free(&moves_no), free(&moves_yes));
+        let (free_no, free_yes) = (moves::is_empty(&moves_no), moves::is_empty(&moves_yes));
         if free_no && (!free_yes || yes.block == next) {
             self.go_if(asm, cond ^ 1, self.labels[no.block]);
             self.jump(asm, yes, next);
@@ -2619,8 +2618,7 @@ impl<S: System> Writer<'_, S> {
                 let on = self.read(asm, X16, *on);
                 let table = asm.label();
                 asm.jump_through(on, table);
-                let moves_nothing =
-                    |jump: &Jump| moves::sequence(&self.jump_moves(jump)).is_empty();
+                let moves_nothing = |jump: &Jump| moves::is_empty(&self.jump_moves(jump));
                 let entries: Vec<usize> = (jumps.iter())
                     .map(|jump| {
                         if moves_nothing(jump) {

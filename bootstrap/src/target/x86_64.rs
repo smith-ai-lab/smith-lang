@@ -15,7 +15,7 @@ mod level;
 mod vector;
 
 /// A register, by its number in the instruction encoding.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Reg(u8);
 
 pub const RAX: Reg = Reg(0);
@@ -1279,7 +1279,7 @@ pub fn code<S: System>(program: &Program) -> super::Laid<Asm> {
 }
 
 /// Where a value is held, in the code.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Loc {
     Register(Reg),
     /// A register that holds a float, by its number among the 16.
@@ -3332,8 +3332,7 @@ impl<S: System> Writer<'_, S> {
     fn branch(&self, asm: &mut Asm, cond: u8, jumps: &[crate::scalar::Jump], next: usize) {
         let [no, yes] = jumps else { unreachable!() };
         let (moves_no, moves_yes) = (self.jump_moves(no), self.jump_moves(yes));
-        let free = |m: &[Move<Loc>]| moves::sequence(m).is_empty();
-        let (free_no, free_yes) = (free(&moves_no), free(&moves_yes));
+        let (free_no, free_yes) = (moves::is_empty(&moves_no), moves::is_empty(&moves_yes));
         if free_no && (!free_yes || yes.block == next) {
             asm.jcc(cond ^ 1, self.labels[no.block]);
             self.jump(asm, yes, next);
@@ -3373,7 +3372,7 @@ impl<S: System> Writer<'_, S> {
                 let table = asm.label();
                 asm.jump_through(on, table);
                 let moves_nothing =
-                    |jump: &crate::scalar::Jump| moves::sequence(&self.jump_moves(jump)).is_empty();
+                    |jump: &crate::scalar::Jump| moves::is_empty(&self.jump_moves(jump));
                 let entries: Vec<usize> = (jumps.iter())
                     .map(|jump| {
                         if moves_nothing(jump) {

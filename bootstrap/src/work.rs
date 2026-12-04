@@ -28,6 +28,7 @@ thread_local! {
     static GONE_THROUGH: Cell<u64> = const { Cell::new(0) };
     static STEPS: Cell<u64> = const { Cell::new(0) };
     static PROOFS: Cell<u64> = const { Cell::new(0) };
+    static ALLOC_STEPS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// A part of the compiler took this many steps.
@@ -38,6 +39,17 @@ pub(crate) fn step(steps: u64) {
 /// The steps taken so far, in the thread that asks.
 pub fn steps() -> u64 {
     STEPS.get()
+}
+
+/// The register allocator took this many basic steps.
+pub(crate) fn alloc_step(steps: u64) {
+    ALLOC_STEPS.set(ALLOC_STEPS.get() + steps);
+}
+
+/// How many basic steps the register allocator has taken so far, in the thread
+/// that asks.
+pub fn alloc_steps() -> u64 {
+    ALLOC_STEPS.get()
 }
 
 /// `arith` was asked to prove a goal.
