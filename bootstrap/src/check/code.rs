@@ -9,8 +9,49 @@ use crate::parser::{Arg, ArithOp, Arm, Call, Expr, File, Form, Loop, Match, Part
 /// Maximum evaluation steps for a single compile-time code function call.
 const MAX_STEPS: usize = 100_000;
 
+/// Maximum call recursion depth for compile-time code function evaluation.
+const MAX_DEPTH: usize = 256;
+
 /// Synthetic column base for spliced expressions, distinct from `expect` and `sql`.
 const MADE_CODE: usize = 1 << 26;
+
+/// Collects `"Code"` and every `type` alias in `file` that transitively resolves
+/// to `"Code"`.
+fn code_type_names(file: &File) -> HashSet<&str> {
+    let mut names: HashSet<&str> = HashSet::new();
+    names.insert("Code");
+    loop {
+        let before = names.len();
+        for s in &file.structs {
+            if let Some(alias) = &s.alias
+                && names.contains(alias.name.as_str())
+            {
+                names.insert(s.name.as_str());
+            }
+        }
+        if names.len() == before {
+            break;
+        }
+    }
+    names
+}
+
+/// Whether `name` is `"Code"` or a type alias resolving to `"Code"` in `file`.
+pub(super) fn is_code_type_name(file: &File, name: &str) -> bool {
+    name == "Code" || code_type_names(file).contains(name)
+}
+
+/// Whether any function in `file` takes or returns `Code[...]` (directly or
+/// through a `type` alias).
+pub(super) fn has_code_functions(file: &File) -> bool {
+    let names = code_type_names(file);
+    file.functions.iter().any(|f| {
+        f.params.iter().any(|p| names.contains(p.ty.name.as_str()))
+            || f.result
+                .as_ref()
+                .is_some_and(|r| names.contains(r.name.as_str()))
+    })
+}
 
 /// Returns the inner type `T` if `ty` is `Code[T]`.
 pub(super) fn code_inner<'t>(defs: &Defs, ty: &'t Ty) -> Option<&'t Ty> {
@@ -71,43 +112,35 @@ fn run_pattern_var(expr: &Expr) -> Option<(&str, Pos)> {
 }
 
 /// Collects every `(name, pos)` bound by `run(name)` inside a `Pattern::Code`
-/// body, in left-to-right order, without duplicates.
+/// body, in left-to-right order (preserving duplicates so the pattern checker
+/// rejects duplicate bindings).
 pub(super) fn pattern_run_names(stmts: &[Stmt]) -> Vec<(&str, Pos)> {
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
     for s in stmts {
-        collect_run_names_stmt(s, &mut out, &mut seen);
+        collect_run_names_stmt(s, &mut out);
     }
     out
 }
 
-fn collect_run_names_stmt<'a>(
-    stmt: &'a Stmt,
-    out: &mut Vec<(&'a str, Pos)>,
-    seen: &mut HashSet<&'a str>,
-) {
+fn collect_run_names_stmt<'a>(stmt: &'a Stmt, out: &mut Vec<(&'a str, Pos)>) {
     match stmt {
         Stmt::Define { value, .. } | Stmt::Destructure { value, .. } => {
-            collect_run_names_expr(value, out, seen);
+            collect_run_names_expr(value, out);
         }
         Stmt::Assign { at, value, .. } => {
             if let Some(at) = at {
-                collect_run_names_expr(&at.0, out, seen);
-                collect_run_names_expr(&at.1, out, seen);
+                collect_run_names_expr(&at.0, out);
+                collect_run_names_expr(&at.1, out);
             }
-            collect_run_names_expr(value, out, seen);
+            collect_run_names_expr(value, out);
         }
-        Stmt::Expr(e) => collect_run_names_expr(e, out, seen),
+        Stmt::Expr(e) => collect_run_names_expr(e, out),
     }
 }
 
-fn collect_run_names_expr<'a>(
-    expr: &'a Expr,
-    out: &mut Vec<(&'a str, Pos)>,
-    seen: &mut HashSet<&'a str>,
-) {
+fn collect_run_names_expr<'a>(expr: &'a Expr, out: &mut Vec<(&'a str, Pos)>) {
     if let Some((name, pos)) = run_pattern_var(expr) {
-        if name != "_" && seen.insert(name) {
+        if name != "_" {
             out.push((name, pos));
         }
         return;
@@ -123,83 +156,83 @@ fn collect_run_names_expr<'a>(
         Expr::Interp { parts, .. } => {
             for p in parts {
                 if let Part::Expr(e) = p {
-                    collect_run_names_expr(e, out, seen);
+                    collect_run_names_expr(e, out);
                 }
             }
         }
         Expr::Call(c) => {
             if let Some(t) = &c.through {
-                collect_run_names_expr(t, out, seen);
+                collect_run_names_expr(t, out);
             }
             for a in &c.args {
-                collect_run_names_expr(&a.value, out, seen);
+                collect_run_names_expr(&a.value, out);
             }
         }
-        Expr::Field { of, .. } => collect_run_names_expr(of, out, seen),
+        Expr::Field { of, .. } => collect_run_names_expr(of, out),
         Expr::Case { payload, .. } => {
             if let Some(p) = payload {
-                collect_run_names_expr(p, out, seen);
+                collect_run_names_expr(p, out);
             }
         }
         Expr::Match(m) => {
-            collect_run_names_expr(&m.of, out, seen);
+            collect_run_names_expr(&m.of, out);
             for arm in &m.arms {
                 for s in &arm.body {
-                    collect_run_names_stmt(s, out, seen);
+                    collect_run_names_stmt(s, out);
                 }
             }
         }
         Expr::Arith { left, right, .. } => {
-            collect_run_names_expr(left, out, seen);
-            collect_run_names_expr(right, out, seen);
+            collect_run_names_expr(left, out);
+            collect_run_names_expr(right, out);
         }
         Expr::Tuple { items, .. } | Expr::List { items, .. } => {
             for i in items {
-                collect_run_names_expr(i, out, seen);
+                collect_run_names_expr(i, out);
             }
         }
         Expr::Lambda(l) => {
             for s in &l.body {
-                collect_run_names_stmt(s, out, seen);
+                collect_run_names_stmt(s, out);
             }
         }
         Expr::Index { of, index, .. } => {
-            collect_run_names_expr(of, out, seen);
-            collect_run_names_expr(index, out, seen);
+            collect_run_names_expr(of, out);
+            collect_run_names_expr(index, out);
         }
         Expr::Slice { of, from, to, .. } => {
-            collect_run_names_expr(of, out, seen);
+            collect_run_names_expr(of, out);
             if let Some(f) = from {
-                collect_run_names_expr(f, out, seen);
+                collect_run_names_expr(f, out);
             }
             if let Some(t) = to {
-                collect_run_names_expr(t, out, seen);
+                collect_run_names_expr(t, out);
             }
         }
         Expr::Loop(l) => {
             if let Some(r) = &l.range {
-                collect_run_names_expr(&r.from, out, seen);
-                collect_run_names_expr(&r.to, out, seen);
+                collect_run_names_expr(&r.from, out);
+                collect_run_names_expr(&r.to, out);
             }
             if let Some(o) = &l.over {
-                collect_run_names_expr(&o.value, out, seen);
+                collect_run_names_expr(&o.value, out);
             }
             for s in &l.body {
-                collect_run_names_stmt(s, out, seen);
+                collect_run_names_stmt(s, out);
             }
         }
         Expr::For(f) => {
             if let Some(r) = &f.round.range {
-                collect_run_names_expr(&r.from, out, seen);
-                collect_run_names_expr(&r.to, out, seen);
+                collect_run_names_expr(&r.from, out);
+                collect_run_names_expr(&r.to, out);
             }
             for s in &f.round.body {
-                collect_run_names_stmt(s, out, seen);
+                collect_run_names_stmt(s, out);
             }
         }
         Expr::Return { value, .. } => {
             if let Some(v) = value {
-                collect_run_names_expr(v, out, seen);
+                collect_run_names_expr(v, out);
             }
         }
     }
@@ -642,6 +675,7 @@ pub(super) fn evaluate_calls(defs: &Defs, checker: &Checker) -> Result<Vec<Splic
             defs,
             value_calls: &checker.value_calls,
             steps: 0,
+            depth: 0,
             hygiene: &mut hygiene,
             call_pos: site.call_pos,
         };
@@ -670,18 +704,16 @@ pub(super) fn apply_splices(file: &mut File, splices: Vec<Splice>) {
     for splice in splices {
         match splice.owner {
             Template::Free(i) => {
-                if let Some(f) = std::sync::Arc::get_mut(&mut file.functions[i]) {
-                    replace_call_in_stmts(&mut f.body, splice.call_pos, &splice.replacement);
-                }
+                let f = std::sync::Arc::make_mut(&mut file.functions[i]);
+                replace_call_in_stmts(&mut f.body, splice.call_pos, &splice.replacement);
             }
             Template::Impl(i, fi) => {
-                if let Some(imp) = std::sync::Arc::get_mut(&mut file.impls[i]) {
-                    replace_call_in_stmts(
-                        &mut imp.functions[fi].body,
-                        splice.call_pos,
-                        &splice.replacement,
-                    );
-                }
+                let imp = std::sync::Arc::make_mut(&mut file.impls[i]);
+                replace_call_in_stmts(
+                    &mut imp.functions[fi].body,
+                    splice.call_pos,
+                    &splice.replacement,
+                );
             }
             Template::Given(_, _) => {}
         }
@@ -692,6 +724,7 @@ struct Evaluator<'a> {
     defs: &'a Defs<'a>,
     value_calls: &'a Set<usize>,
     steps: usize,
+    depth: usize,
     hygiene: &'a mut usize,
     call_pos: Pos,
 }
@@ -783,6 +816,13 @@ impl<'a> Evaluator<'a> {
     }
 
     fn call_function(&mut self, callee: usize, args: Vec<Val>, at: Pos) -> Result<Val, Error> {
+        if self.depth >= MAX_DEPTH {
+            return Err(Error::new(
+                at,
+                "function over code exceeded the compile-time recursion depth limit",
+            ));
+        }
+        self.depth += 1;
         let func = &self.defs.file.functions[callee];
         let mut env: Vec<(String, Val)> = func
             .params
@@ -790,12 +830,14 @@ impl<'a> Evaluator<'a> {
             .zip(args)
             .map(|(p, v)| (p.name.clone(), v))
             .collect();
-        match self.eval_block(&func.body, &mut env) {
+        let res = match self.eval_block(&func.body, &mut env) {
             Ok(v) => Ok(v),
             Err(Control::Return(v)) => Ok(v),
             Err(Control::Break) => Err(Error::new(at, "`break` outside of a loop")),
             Err(Control::Error(e)) => Err(e),
-        }
+        };
+        self.depth -= 1;
+        res
     }
 
     fn eval_block(&mut self, stmts: &[Stmt], env: &mut Vec<(String, Val)>) -> Result<Val, Control> {
@@ -1421,8 +1463,24 @@ impl<'a> Evaluator<'a> {
                     body.push(self.quote_stmt(s, env, renames)?);
                 }
                 let mut new_l = (**l).clone();
+                new_l.params = new_l
+                    .params
+                    .into_iter()
+                    .map(|(n, p)| (renames.get(&n).cloned().unwrap_or(n), p))
+                    .collect();
                 new_l.body = body;
                 Ok(Expr::Lambda(Box::new(new_l)))
+            }
+            Expr::Loop(l) => Ok(Expr::Loop(Box::new(self.quote_loop(l, env, renames)?))),
+            Expr::For(f) => {
+                let mut new_f = (**f).clone();
+                new_f.indices = new_f
+                    .indices
+                    .into_iter()
+                    .map(|(n, p)| (renames.get(&n).cloned().unwrap_or(n), p))
+                    .collect();
+                new_f.round = self.quote_loop(&f.round, env, renames)?;
+                Ok(Expr::For(Box::new(new_f)))
             }
             Expr::Index { of, index, pos } => Ok(Expr::Index {
                 of: Box::new(self.quote_expr(of, env, renames)?),
@@ -1463,6 +1521,40 @@ impl<'a> Evaluator<'a> {
             }),
             other => Ok(other.clone()),
         }
+    }
+
+    fn quote_loop(
+        &mut self,
+        l: &Loop,
+        env: &mut Vec<(String, Val)>,
+        renames: &HashMap<String, String>,
+    ) -> Result<Loop, Control> {
+        let mut new_l = l.clone();
+        if let Some(r) = &mut new_l.range {
+            if let Some(renamed) = renames.get(&r.name) {
+                r.name = renamed.clone();
+            }
+            r.from = self.quote_expr(&r.from, env, renames)?;
+            r.to = self.quote_expr(&r.to, env, renames)?;
+        }
+        if let Some(o) = &mut new_l.over {
+            if let Some(renamed) = renames.get(&o.name) {
+                o.name = renamed.clone();
+            }
+            o.value = self.quote_expr(&o.value, env, renames)?;
+        }
+        if let Some(d) = &mut new_l.decreases {
+            *d = self.quote_expr(d, env, renames)?;
+        }
+        for inv in &mut new_l.invariants {
+            *inv = self.quote_expr(inv, env, renames)?;
+        }
+        let mut body = Vec::with_capacity(l.body.len());
+        for s in &l.body {
+            body.push(self.quote_stmt(s, env, renames)?);
+        }
+        new_l.body = body;
+        Ok(new_l)
     }
 
     fn match_pattern(
@@ -1872,18 +1964,26 @@ fn val_to_expr(v: Val, pos: Pos) -> Option<Expr> {
 fn collect_local_bindings(stmts: &[Stmt], hid: usize, renames: &mut HashMap<String, String>) {
     for stmt in stmts {
         match stmt {
-            Stmt::Define { name, .. } => {
+            Stmt::Define { name, value, .. } => {
                 if name != "_" {
                     renames
                         .entry(name.clone())
                         .or_insert_with(|| format!("{name}@code@{hid}"));
                 }
+                collect_expr_bindings(value, hid, renames);
             }
-            Stmt::Destructure { pattern, .. } => {
+            Stmt::Destructure { pattern, value, .. } => {
                 collect_pattern_bindings(pattern, hid, renames);
+                collect_expr_bindings(value, hid, renames);
             }
             Stmt::Expr(e) => collect_expr_bindings(e, hid, renames),
-            Stmt::Assign { .. } => {}
+            Stmt::Assign { at, value, .. } => {
+                if let Some(pair) = at {
+                    collect_expr_bindings(&pair.0, hid, renames);
+                    collect_expr_bindings(&pair.1, hid, renames);
+                }
+                collect_expr_bindings(value, hid, renames);
+            }
         }
     }
 }
@@ -1907,6 +2007,33 @@ fn collect_pattern_bindings(pattern: &Pattern, hid: usize, renames: &mut HashMap
     }
 }
 
+fn collect_loop_bindings(l: &Loop, hid: usize, renames: &mut HashMap<String, String>) {
+    if let Some(r) = &l.range {
+        if r.name != "_" {
+            renames
+                .entry(r.name.clone())
+                .or_insert_with(|| format!("{}@code@{hid}", r.name));
+        }
+        collect_expr_bindings(&r.from, hid, renames);
+        collect_expr_bindings(&r.to, hid, renames);
+    }
+    if let Some(o) = &l.over {
+        if o.name != "_" {
+            renames
+                .entry(o.name.clone())
+                .or_insert_with(|| format!("{}@code@{hid}", o.name));
+        }
+        collect_expr_bindings(&o.value, hid, renames);
+    }
+    if let Some(d) = &l.decreases {
+        collect_expr_bindings(d, hid, renames);
+    }
+    for inv in &l.invariants {
+        collect_expr_bindings(inv, hid, renames);
+    }
+    collect_local_bindings(&l.body, hid, renames);
+}
+
 fn collect_expr_bindings(expr: &Expr, hid: usize, renames: &mut HashMap<String, String>) {
     if let Expr::Call(c) = expr
         && is_run_expr(c)
@@ -1914,6 +2041,54 @@ fn collect_expr_bindings(expr: &Expr, hid: usize, renames: &mut HashMap<String, 
         return;
     }
     match expr {
+        Expr::Call(c) => {
+            if let Some(t) = &c.through {
+                collect_expr_bindings(t, hid, renames);
+            }
+            for a in &c.args {
+                collect_expr_bindings(&a.value, hid, renames);
+            }
+        }
+        Expr::Arith { left, right, .. } => {
+            collect_expr_bindings(left, hid, renames);
+            collect_expr_bindings(right, hid, renames);
+        }
+        Expr::Field { of, .. } => collect_expr_bindings(of, hid, renames),
+        Expr::Case { payload, .. } => {
+            if let Some(p) = payload {
+                collect_expr_bindings(p, hid, renames);
+            }
+        }
+        Expr::Tuple { items, .. } | Expr::List { items, .. } => {
+            for it in items {
+                collect_expr_bindings(it, hid, renames);
+            }
+        }
+        Expr::Index { of, index, .. } => {
+            collect_expr_bindings(of, hid, renames);
+            collect_expr_bindings(index, hid, renames);
+        }
+        Expr::Slice { of, from, to, .. } => {
+            collect_expr_bindings(of, hid, renames);
+            if let Some(f) = from {
+                collect_expr_bindings(f, hid, renames);
+            }
+            if let Some(t) = to {
+                collect_expr_bindings(t, hid, renames);
+            }
+        }
+        Expr::Interp { parts, .. } => {
+            for p in parts {
+                if let Part::Expr(e) = p {
+                    collect_expr_bindings(e, hid, renames);
+                }
+            }
+        }
+        Expr::Return { value, .. } => {
+            if let Some(v) = value {
+                collect_expr_bindings(v, hid, renames);
+            }
+        }
         Expr::Match(m) => {
             collect_expr_bindings(&m.of, hid, renames);
             for arm in &m.arms {
@@ -1931,7 +2106,24 @@ fn collect_expr_bindings(expr: &Expr, hid: usize, renames: &mut HashMap<String, 
             }
             collect_local_bindings(&l.body, hid, renames);
         }
-        _ => {}
+        Expr::Loop(l) => collect_loop_bindings(l, hid, renames),
+        Expr::For(f) => {
+            for (idx, _) in &f.indices {
+                if idx != "_" {
+                    renames
+                        .entry(idx.clone())
+                        .or_insert_with(|| format!("{idx}@code@{hid}"));
+                }
+            }
+            collect_loop_bindings(&f.round, hid, renames);
+        }
+        Expr::Unbuilt { .. }
+        | Expr::Hole { .. }
+        | Expr::Text { .. }
+        | Expr::Number { .. }
+        | Expr::Float { .. }
+        | Expr::Name { .. }
+        | Expr::Break { .. } => {}
     }
 }
 

@@ -1186,6 +1186,13 @@ impl<'a> Checker<'a> {
             && defs.function(call.name_pos, "code").is_none()
             && !body.names.iter().any(|(n, _)| n == "code")
         {
+            if !body.is_code_fn && body.in_code == 0 {
+                self.errors.push(Error::new(
+                    call.pos,
+                    "`code { ... }` can only be used inside a function over code",
+                ));
+                return Ty::Unknown;
+            }
             let Expr::Lambda(l) = &call.args[0].value else {
                 unreachable!("is_code_expr");
             };

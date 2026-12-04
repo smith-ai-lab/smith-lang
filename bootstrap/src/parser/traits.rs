@@ -27,7 +27,7 @@ pub struct Trait {
 }
 
 /// An implementation of a trait for the types in its brackets.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Impl {
     /// Its own type parameters, written after `impl`.
     pub generics: Vec<Generic>,
