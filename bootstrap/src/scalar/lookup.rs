@@ -72,6 +72,11 @@ pub(super) fn transform(f: &mut Function, data: &mut Vec<Datum>) -> bool {
         if did {
             changed = true;
             consts.resize(f.types.len(), None);
+            for i in &f.blocks[b].instructions {
+                if let (Op::Constant(c), [r]) = (&i.op, &i.results[..]) {
+                    consts[r.0] = Some(*c);
+                }
+            }
         }
     }
     changed
