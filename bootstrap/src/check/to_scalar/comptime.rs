@@ -26,21 +26,21 @@ pub(super) enum Binding<'a> {
 
 impl<'a> Lowering<'a> {
     /// Evaluates `expr` (which `Checker` verified to be an `<Alloc>`-only
-    /// compile-time-known expression with an immutable result type) in a fresh
-    /// scalar mini-program with a step and memory budget.
+    /// compile-time-known expression with an immutable result type in a caller
+    /// that does not declare `<Alloc>`) in a fresh scalar mini-program with a
+    /// step and memory budget.
     ///
-    /// Returns `Some((ty, fixed))` when evaluation succeeds (or when an error
-    /// was reported because the caller lacks `<Alloc>`, returning zero
-    /// constants). Returns `None` when the budget was exceeded or evaluation
-    /// ended and the caller declares `<Alloc>`, signaling a clean fallback to
-    /// runtime lowering.
+    /// On success, bakes the result into `self.data` and returns its constants.
+    /// If the step or memory budget is exceeded or evaluation ends, reports an
+    /// error naming `Alloc` and returns zero constants so lowering finishes
+    /// cleanly.
     pub(super) fn eval_comptime(
         &mut self,
         out: &Out<'a>,
         expr: &'a Expr,
         env: &[Ty],
         site: &ComptimeSite,
-    ) -> Option<(Ty, top_values::Fixed)> {
+    ) -> (Ty, top_values::Fixed) {
         let mut mini = Lowering::new(self.typed, true);
         mini.bodies.push(Body::ComptimeRoot);
 
@@ -53,8 +53,7 @@ impl<'a> Lowering<'a> {
         for i in (0..names.len()).rev() {
             if needed.contains(&names[i].name) {
                 let Some(binding) = &names[i].comptime else {
-                    // Referenced a non-comptime local; fall back cleanly.
-                    return self.comptime_fallback(site, expr, env, false);
+                    return self.comptime_error(site, expr, env, false);
                 };
                 used_indices.push(i);
                 if let Binding::Expr(b_expr, _) = binding {
@@ -124,7 +123,7 @@ impl<'a> Lowering<'a> {
         if !mini.errors.is_empty() {
             self.errors.extend(mini.errors);
             let zeros = self.zeros_for(&ty);
-            return Some((ty, zeros));
+            return (ty, zeros);
         }
 
         let program = form::Program {
@@ -146,7 +145,7 @@ impl<'a> Lowering<'a> {
         });
         let program = match form::suspend_frames(form::recur(program), &frames) {
             Ok(suspended) => suspended.program,
-            Err(_) => return self.comptime_fallback(site, expr, env, false),
+            Err(_) => return self.comptime_error(site, expr, env, false),
         };
 
         match form::work_out_limited(&program, 0, COMPTIME_BLOCKS, COMPTIME_MEMORY) {
@@ -154,12 +153,12 @@ impl<'a> Lowering<'a> {
                 let mut fixed = Vec::new();
                 let mut scalars = worked.scalars.iter().copied();
                 match self.fixed(&ty, &mut scalars, &worked, &mut fixed) {
-                    Ok(()) => Some((ty, fixed)),
-                    Err(_) => self.comptime_fallback(site, expr, env, false),
+                    Ok(()) => (ty, fixed),
+                    Err(_) => self.comptime_error(site, expr, env, false),
                 }
             }
-            ComptimeOutcome::BudgetExceeded => self.comptime_fallback(site, expr, env, true),
-            ComptimeOutcome::Ended => self.comptime_fallback(site, expr, env, false),
+            ComptimeOutcome::BudgetExceeded => self.comptime_error(site, expr, env, true),
+            ComptimeOutcome::Ended => self.comptime_error(site, expr, env, false),
         }
     }
 
@@ -170,17 +169,13 @@ impl<'a> Lowering<'a> {
             .collect()
     }
 
-    fn comptime_fallback(
+    fn comptime_error(
         &mut self,
         site: &ComptimeSite,
         expr: &'a Expr,
         env: &[Ty],
         budget_exceeded: bool,
-    ) -> Option<(Ty, top_values::Fixed)> {
-        if site.caller_has_alloc {
-            self.comptime_fell_back.insert(site.owner_pos);
-            return None;
-        }
+    ) -> (Ty, top_values::Fixed) {
         let reason = if budget_exceeded {
             "exceeded the compile-time evaluation limit"
         } else {
@@ -199,7 +194,7 @@ impl<'a> Lowering<'a> {
         self.errors.push(err);
         let ty = self.typed.type_of(expr, env);
         let zeros = self.zeros_for(&ty);
-        Some((ty, zeros))
+        (ty, zeros)
     }
 }
 

@@ -3829,17 +3829,14 @@ fn check_file(
             })
             .collect());
     }
-    let (program, fell_back) = if holes.is_empty() {
+    let program = if holes.is_empty() {
         to_scalar::lower(&typed, start)?
     } else {
-        (
-            crate::scalar::Program {
-                data: Vec::new(),
-                functions: Vec::new(),
-                main: 0,
-            },
-            Set::default(),
-        )
+        crate::scalar::Program {
+            data: Vec::new(),
+            functions: Vec::new(),
+            main: 0,
+        }
     };
     let core = if want_core {
         typed.core_terms()
@@ -3851,12 +3848,6 @@ fn check_file(
         Item::Impl(k) if of_prelude(file.impls[k].pos) => (f, i + 1),
         _ => (f, i),
     });
-    let unused_effects: Vec<_> = unused_effects
-        .into_iter()
-        .filter(|(pos, _, effect, _, _, _)| {
-            !(fell_back.contains(pos) && written_name(effect) == "Alloc")
-        })
-        .collect();
     Ok(Checked {
         program,
         holes,

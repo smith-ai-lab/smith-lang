@@ -1210,9 +1210,7 @@ fn flatten_group(
 pub(super) struct ComptimeSite {
     pub(super) pos: Pos,
     pub(super) what: String,
-    pub(super) owner_pos: Pos,
     pub(super) owner_name: String,
-    pub(super) caller_has_alloc: bool,
     pub(super) fix: Option<String>,
 }
 
@@ -1409,10 +1407,8 @@ impl<'a> Checker<'a> {
         let is_top_value = body
             .f
             .is_some_and(|f| crate::parser::value_name(&f.name).is_some());
-        let caller_has_alloc = self.body_has_alloc(body);
         let owner = body.owner();
-        let fix = if caller_has_alloc
-            || is_top_value
+        let fix = if is_top_value
             || body.default.is_some()
             || body.kept > 0
             || owner.name.starts_with("lambda@")
@@ -1427,9 +1423,7 @@ impl<'a> Checker<'a> {
         ComptimeSite {
             pos,
             what,
-            owner_pos: owner.pos,
             owner_name: owner.name.clone(),
-            caller_has_alloc,
             fix,
         }
     }
