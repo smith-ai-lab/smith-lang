@@ -72,6 +72,25 @@ fn ordered(a: i32, b: i32, c: i32) -> bool {
 
 `ordered` means `a < b and b < c`. The first check is passed inside the parentheses and the last after the call, as [Lambdas](lambdas.md) says of a call with two lambdas.
 
+## Hygiene
+
+A binding introduced inside `code { ... }` belongs to that block and never collides with a variable of the same name at the call site.
+
+```
+fn both_checked(first: Code[fn() -> bool], second: Code[fn() -> bool]) -> Code[bool] {
+  code {
+    r = run(first)()
+    r and run(second)()
+  }
+}
+
+fn ordered(r: i32, b: i32, c: i32) -> bool {
+  both_checked({ r < b }) { b < c }
+}
+```
+
+`both_checked` defines a `bool` local named `r`, while `ordered` has an `i32` parameter named `r`. Inside `{ r < b }`, `r` still means the `i32` parameter of `ordered`, so `ordered(1, 2, 3)` is `true` and `ordered(5, 2, 3)` is `false`.
+
 ## Matching code by shape
 
 A `match` on a `Code[T]` can also match concrete typed Smith shapes with `code { ... }` patterns, where `run(name)` binds the matching sub-expression as a `Code[...]` value.
@@ -107,11 +126,88 @@ The core term is what a program is once it has been checked. It is small: everyt
 | `.for` | An array described by its indices | `for i { ... }`, `x + y` of two arrays, `a @ b` |
 | `.loop` | Rounds in order, each handing values to the next | `loop`, and a `mut` that one assigns |
 
+An exhaustive `match` over all eleven cases handles every kind of core term.
+
+```
+fn kind[T](expr: Code[T]) -> Code[str] {
+  match expr {
+    .literal(_) { code { "literal" } }
+    .name(_) { code { "name" } }
+    .call(_) { code { "call" } }
+    .apply(_) { code { "apply" } }
+    .fn(_) { code { "fn" } }
+    .bind(_) { code { "bind" } }
+    .make(_) { code { "make" } }
+    .field(_) { code { "field" } }
+    .match(_) { code { "match" } }
+    .for(_) { code { "for" } }
+    .loop(_) { code { "loop" } }
+  }
+}
+```
+
+With `n: i32 = 5`, `kind(42)` is `"literal"`, `kind(n)` is `"name"`, `kind(n + 1)` is `"call"`, and `kind(if n == 5 { 1 } else { 2 })` is `"match"`. Leaving out a case, such as `.loop(_)`, is refused: "this `match` does not cover `.loop(_)`".
+
+Use a `code { ... }` pattern when looking for a few concrete expression shapes such as `run(a) == run(b)` and passing everything else through a fallback arm. Use an exhaustive `match` over the eleven `Code[T]` cases when the function must account for every core term, such as walking or transforming an arbitrary expression.
+
 Each node holds its type and the place in the source it came from. There is no node for an assignment: a `mut` that a loop assigns is a value the loop hands from one round to the next.
 
 A `loop` holds what it runs over (a range, a list, or nothing when it is open-ended), the name each round gives the next of it, the `mut`s it assigns each with what it held when the loop began, and the body of a round. The body gives the values of those `mut`s for the next round, or, where it ends in `break`, the values the loop ends with. The loop is the tuple of the values it ended with. A `mut` that the loop assigns is, after the loop, bound again to its part of that tuple.
 
 A name in a `call` holds what it names: the signature of the function, and its body as a core term where the source of it is there. A type holds its fields or its cases. So a function over code sees only what it is passed, and what it is passed is enough to follow a call into the function that is called, and to read the fields of a struct. That is how [`grad`](differentiation.md) differentiates through the functions `f` calls, and how `derive` writes an `impl` field by field.
+
+## What is refused
+
+An argument to a `Code[T]` parameter is type-checked as a `T` before the function over code runs.
+
+```
+fn bad(a: i32, b: i32) -> bool {
+  both({ 3 }) { a < b }
+}
+```
+
+This gives "this is a number, where a `bool` is needed".
+
+A function over code runs when the program is built and carries no effect.
+
+```
+use std.console (Console, print)
+
+fn log_code(x: Code[i32]) -> Code[i32] <Console> {
+  print("compiling")
+  x
+}
+```
+
+This gives "`log_code` is a function over code, which carries no effect".
+
+`code { ... }` builds code only inside a function over code, never at run time.
+
+```
+fn main() {
+  c = code { 1 + 2 }
+  _ = c
+}
+```
+
+This gives "`code { ... }` can only be used inside a function over code".
+
+Each `run(name)` inside a `code { ... }` pattern introduces a distinct binding, so repeating a name is refused.
+
+```
+fn same_sides(expr: Code[bool]) -> Code[bool] {
+  match expr {
+    code { run(a) == run(a) } { code { true } }
+    _ { expr }
+  }
+}
+```
+
+This gives "`a` is already defined".
+
+## When not to use `Code[T]`
+
+Most functions do not need `Code[T]`. If a function only needs a value, write an ordinary [function](functions.md). If it works over any type, use a [type parameter](type-parameters.md). If it needs to delay or repeat a computation, take a [lambda](lambdas.md). Reach for `Code[T]` only when the function genuinely needs to inspect or rewrite expression structure, as `expect`, `grad`, and `derive` do.
 
 ## Other functions over code
 
