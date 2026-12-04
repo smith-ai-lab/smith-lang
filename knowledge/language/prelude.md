@@ -4,10 +4,9 @@ title: The prelude
 description: The names that are in scope in every file without a use, and what a file imports for everything else.
 status: partial
 built:
-  - "every name below, `Int`, `Nat`, `Byte`, `u8` to `u128`, and `i8` to `i128` among them, in scope in every file with no import"
+  - "every name below, `Int`, `Nat`, `Pos`, `Byte`, `u8` to `u128`, and `i8` to `i128` among them, in scope in every file with no import"
   - "no function in the prelude: a function of a prelude trait is called with its trait, as `Add.add(a, b)`, `Ord.compare(a, b)`, and `Convert.convert(x)`, a bare call of one with no such function in scope is refused naming the trait form, and a file may define or import functions of those names beside the operators and syntax"
   - "`Range`, a struct with `start` and `end`, both `Nat`, which `a..b` written as a value builds"
-  - "not `Pos`"
   - "`check`, which is built in and needs no `use`, in `match check(e) { .some(p) { ... } .none { ... } }`, as [check](check.md) says"
   - "`boundary`, which is built in and needs no `use`, as [A piece of a text](text.md#a-piece-of-a-text) says"
   - "a name of the standard library outside the table, such as `print`, `Console`, `push`, `narrow`, a `wrapping_` function, or a function of `Bits`, is refused where a file uses it with no `use`, and the error names the module to import it from"

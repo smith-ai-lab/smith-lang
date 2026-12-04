@@ -108,6 +108,7 @@ const PRELUDE_LISTED: &[&str] = &[
     "bool",
     "str",
     "Nat",
+    "Pos",
     "List",
     "Slice",
     "Option",
@@ -148,7 +149,7 @@ const TEXT: &str = "str";
 
 /// The types the language and its library define that the compiler does
 /// not build yet.
-const TYPES_NOT_BUILT: &[&str] = &["f16", "bf16", "Pos"];
+const TYPES_NOT_BUILT: &[&str] = &["f16", "bf16"];
 
 /// The trait `Random` of `std.random`, by its place in the file's traits, when
 /// what the program reaches holds it.
@@ -1398,6 +1399,7 @@ struct Spelled {
     int: Option<bool>,
     byte: Option<bool>,
     nat: Option<bool>,
+    pos: Option<bool>,
 }
 
 impl<'a> Defs<'a> {
@@ -1940,6 +1942,7 @@ impl<'a> Defs<'a> {
             "Int" | "i64" => spelled.int.get_or_insert(name == "Int"),
             "Byte" | "u8" => spelled.byte.get_or_insert(name == "Byte"),
             "Nat" | "u64" => spelled.nat.get_or_insert(name == "Nat"),
+            "Pos" => spelled.pos.get_or_insert(true),
             _ => return,
         };
         self.spelled.set(spelled);
@@ -1954,6 +1957,7 @@ impl<'a> Defs<'a> {
             Int::I64 if spelled.int == Some(true) => "Int".to_string(),
             Int::U8 if spelled.byte == Some(true) => "Byte".to_string(),
             Int::U64 if spelled.nat == Some(true) => "Nat".to_string(),
+            Int::POS if spelled.pos == Some(true) => "Pos".to_string(),
             _ => int.name(),
         }
     }
