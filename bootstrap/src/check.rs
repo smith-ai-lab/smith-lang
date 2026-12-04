@@ -33,6 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 mod arith;
+pub(crate) use arith::record_proofs;
 mod core_term;
 mod effects_with_and_try;
 mod expect;

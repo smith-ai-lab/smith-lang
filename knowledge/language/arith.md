@@ -13,6 +13,7 @@ built:
   - "and, from the `invariant` of a `loop`, what it says, in the block and, where no `break` ends the loop, after it, the invariant itself being proven before the first pass and at the end of each pass, with the counter one more, from the facts of the start of the pass"
   - "and `+`, `-`, and `*` on a `Nat`, proven as on any whole number, with the fix \"check the operands first\", as a `Nat` has no wrapping or saturating function"
   - "and the `size` of a text written out, and of its `bytes`, which is how many bytes it is, an escape and a character of several bytes counted by their bytes, known through a binding and an argument as the size of a list written out is"
+  - "and a refutation proof for every fact `arith` decides, checked by the kernel in `bootstrap/src/kernel/arith.rs` by replaying positive linear combinations, integer division rounding, fresh variable definitions, disjunction splits, and integer case splits to a contradiction"
   - "not the facts of a `match` block, or a proof held in a value"
 ---
 
@@ -272,6 +273,20 @@ fn double_plus(i: Byte, n: Byte) -> Byte
 This is refused, as `2 * i` may be above 255, which the result does not hold, with the fix to check the operands first. Nothing says `n` is small, so `i` may be 254.
 
 The author supplies the missing fact in one of three ways: with a [`requires`](contracts.md), with a [`check`](check.md), or with [a type that carries the proof](proof-fields.md). Adding `n <= 100` to the `requires` above makes the function compile.
+
+## How its proofs are checked
+
+For every fact `arith` decides, it produces a refutation that the [kernel](trust.md) checks before the fact is accepted. The kernel assumes the facts in scope together with the negation of the goal (for a whole-number inequality `e >= 0`, its negation is `-e - 1 >= 0`) and replays the refutation with checked integer arithmetic and no search, accepting only when every branch ends in a contradiction (`c >= 0` with `c < 0`).
+
+Each step of a refutation is one of five rules:
+
+- **Combine.** A positive integer linear combination of two known inequalities.
+- **Divide.** Dividing every coefficient of a known inequality by a common divisor greater than 1 and rounding the constant down.
+- **Define.** Introducing a fresh whole-number variable equal to a linear combination of existing variables.
+- **Split on `or`.** Refuting each branch of a known disjunction in turn.
+- **Split on an expression.** Refuting both `e >= 0` and `-e - 1 >= 0` for a linear expression `e`.
+
+If any step fails its check or overflows, the kernel refuses the proof and the goal is not accepted.
 
 ## The forms
 
