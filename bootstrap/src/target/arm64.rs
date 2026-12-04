@@ -1196,31 +1196,59 @@ fn function<S: System>(
     fail: usize,
     unwinding: Option<Unwinding>,
 ) -> (u32, Vec<(usize, usize)>) {
-    let f = &crate::scalar::rematerialized(f);
-    let constants = super::branch::constants(f);
-    // Address arithmetic folded into a load or store is not made, so any
-    // constant it reads is not read.
-    let held_before = held(f, &constants, None);
-    let folded = indexed::memory(
-        f,
-        &constants,
-        &held_before,
-        Support {
-            displaced: |n, width| {
-                let w = u64::from(width);
-                if n.is_multiple_of(w) && n / w < 1 << 12 {
-                    Some(n as i32)
-                } else {
-                    let s = n as i64;
-                    (-256..=255).contains(&s).then_some(s as i32)
+    let orig_f = f;
+    let (f_owned, constants, folded, allocation) = {
+        let mut excluded: std::collections::HashSet<(Constant, Type)> =
+            std::collections::HashSet::new();
+        loop {
+            let remat = crate::scalar::rematerialized(orig_f);
+            let (cand, hoisted) = crate::scalar::hoist_constants(remat, |f, b, v, c| {
+                !excluded.contains(&(*c, f.types[v.0])) && should_hoist_constant(f, b, v, c)
+            });
+            let constants = super::branch::constants(&cand);
+            // Address arithmetic folded into a load or store is not made, so any
+            // constant it reads is not read.
+            let held_before = held(&cand, &constants, None, &hoisted);
+            let folded = indexed::memory(
+                &cand,
+                &constants,
+                &held_before,
+                Support {
+                    displaced: |n, width| {
+                        let w = u64::from(width);
+                        if n.is_multiple_of(w) && n / w < 1 << 12 {
+                            Some(n as i32)
+                        } else {
+                            let s = n as i64;
+                            (-256..=255).contains(&s).then_some(s as i32)
+                        }
+                    },
+                    indexed: |scale, width| scale == 1 || u32::from(scale) == width,
+                    indexed_displaced: false,
+                },
+            );
+            let held = held(&cand, &constants, Some(&folded), &hoisted);
+            let allocation = alloc::allocate_kinds(&cand, KINDS, &held);
+            let mut spilled_any = false;
+            if excluded.is_empty() {
+                for block in &cand.blocks {
+                    for inst in &block.instructions {
+                        if let (Op::Constant(c), [r]) = (&inst.op, &inst.results[..])
+                            && hoisted[r.0]
+                            && matches!(allocation.homes[r.0], Home::Frame(_))
+                        {
+                            excluded.insert((*c, cand.types[r.0]));
+                            spilled_any = true;
+                        }
+                    }
                 }
-            },
-            indexed: |scale, width| scale == 1 || u32::from(scale) == width,
-            indexed_displaced: false,
-        },
-    );
-    let held = held(f, &constants, Some(&folded));
-    let allocation = alloc::allocate_kinds(f, KINDS, &held);
+            }
+            if !spilled_any {
+                break (cand, constants, folded, allocation);
+            }
+        }
+    };
+    let f = &f_owned;
     let passed = [REGISTERS.passed, FLOAT_REGISTERS.passed];
     let below = S::RESERVED + frame::outgoing(program, f, passed);
     // A vector in the frame is at a multiple of 16, which its place and the start
@@ -1559,12 +1587,74 @@ fn immediate(constants: &[Option<u64>], op: &Op) -> Option<u32> {
     }
 }
 
+/// Whether materializing `value` in a register requires more than one arm64
+/// instruction (`movz`/`movn` followed by one or more `movk`s).
+fn is_wide_immediate(value: u64) -> bool {
+    if u16::try_from(value).is_ok() {
+        return false;
+    }
+    if value >> 32 == 0 && value >> 16 != 0 && !(value as u32) >> 16 == 0 {
+        return false;
+    }
+    let part = |hw: u32| ((value >> (16 * hw)) & 0xffff) as u32;
+    let zeros = (0..4).filter(|&hw| part(hw) == 0).count();
+    let ones = (0..4).filter(|&hw| part(hw) == 0xffff).count();
+    if ones > zeros {
+        ones < 3
+    } else {
+        (1..4).any(|hw| part(hw) != 0)
+    }
+}
+
+/// Whether `Op::Constant(c)` producing `v` in loop block `b` would emit an
+/// `adrp`/`add` pair or a multi-instruction `movz`/`movk` sequence on every
+/// iteration and should be hoisted into the loop preheader.
+fn should_hoist_constant(f: &Function, b: usize, v: Value, c: &Constant) -> bool {
+    match c {
+        Constant::Data(_) => {
+            let block = &f.blocks[b];
+            block.instructions.iter().any(|i| {
+                !matches!(i.op, Op::Call { .. } | Op::System { .. })
+                    && i.op.operands().any(|u| u == v)
+            }) || matches!(&block.end, End::Switch { on, .. } if *on == v)
+        }
+        Constant::Int(n) => {
+            let width = size(f.types[v.0]);
+            let n = if width == 8 {
+                *n
+            } else {
+                n & ((1 << (8 * width)) - 1)
+            };
+            if !is_wide_immediate(n) {
+                return false;
+            }
+            let block = &f.blocks[b];
+            for i in &block.instructions {
+                if matches!(i.op, Op::Call { .. } | Op::System { .. }) {
+                    continue;
+                }
+                if i.op.operands().any(|u| u == v) {
+                    return true;
+                }
+            }
+            matches!(&block.end, End::Switch { on, .. } if *on == v)
+        }
+        Constant::Null | Constant::Float(_) | Constant::Vector(..) => false,
+    }
+}
+
 /// Which values that a constant gives need no register or place in the frame,
 /// as each instruction that reads one holds it: as the second operand of an
 /// `add` or a `sub`, as the value stored or chosen, or as what a jump, a
 /// call, or a return gives, which is moved there with the number. A value
-/// that anything else reads has a home as any other.
-fn held(f: &Function, constants: &[Option<u64>], folded: Option<&[Vec<Folded>]>) -> Vec<bool> {
+/// that anything else reads, or a constant hoisted to a loop preheader, has a
+/// home as any other.
+fn held(
+    f: &Function,
+    constants: &[Option<u64>],
+    folded: Option<&[Vec<Folded>]>,
+    hoisted: &[bool],
+) -> Vec<bool> {
     let mut needs_a_home = vec![false; f.types.len()];
     for (b, block) in f.blocks.iter().enumerate() {
         for (n, i) in block.instructions.iter().enumerate() {
@@ -1588,7 +1678,7 @@ fn held(f: &Function, constants: &[Option<u64>], folded: Option<&[Vec<Folded>]>)
         }
     }
     (0..needs_a_home.len())
-        .map(|v| constants[v].is_some() && !needs_a_home[v])
+        .map(|v| constants[v].is_some() && !needs_a_home[v] && !hoisted[v])
         .collect()
 }
 
