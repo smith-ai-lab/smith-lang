@@ -285,8 +285,18 @@ impl<'a> Checker<'a> {
                 if let Some(Ty::Named(g)) = self.defs.returned_function(f, scope) {
                     self.returned_effects(t.pos, g);
                 }
+                let returns_code_call = matches!(
+                    f.body.last(),
+                    Some(Stmt::Expr(Expr::Call(c)))
+                        if c.qualifier.is_none()
+                            && c.through.is_none()
+                            && self.defs.function(c.name_pos, &c.callee).is_some_and(|callee| {
+                                code::is_code_fn(self.defs, &self.defs.signatures[callee])
+                            })
+                );
                 if self.defs.returned_function(f, scope).is_none()
                     && self.defs.returned_parameter(f).is_none()
+                    && !returns_code_call
                 {
                     self.errors.extend(self.which_function(f, scope, t.pos));
                 }
@@ -402,7 +412,7 @@ impl<'a> Checker<'a> {
                 let named = (def.params.iter())
                     .any(|p| type_names(&p.ty).iter().any(|(n, _)| *n == g.name))
                     || defs.named_by_out(def, &g.name);
-                if !named {
+                if !named && !code::is_code_fn(defs, &defs.signatures[f]) {
                     self.errors.push(Error::unsupported(
                         g.pos,
                         "a type parameter that no parameter's type names",
@@ -1240,6 +1250,15 @@ impl<'a> Checker<'a> {
             ));
             return Ty::Unknown;
         }
+        // Compile-time core-term inspection & construction intrinsics inside functions over code.
+        if body.is_code_fn
+            && body.in_code == 0
+            && call.qualifier.is_none()
+            && call.through.is_none()
+            && let Some(ty) = code::check_intrinsic(self, body, call, want)
+        {
+            return ty;
+        }
         // A field that holds a function with a name is called as that function.
         // The call that gives the function, as in `chosen()(x)`.
         let through = match call.through.as_deref() {
@@ -1572,7 +1591,10 @@ impl<'a> Checker<'a> {
                 _ => None,
             };
             let is_print = defs.provided(f).is_some_and(|p| p.through.is_none());
+            let saved_splice = self.in_splice_call;
+            self.in_splice_call = is_splice_call;
             let mut sol = self.arguments_defer_alloc(body, call, sig, is_print, None, placed);
+            self.in_splice_call = saved_splice;
             if !call.type_args.is_empty() {
                 let arity = sig.scope.names.len();
                 if call.type_args.len() != arity {
@@ -1655,7 +1677,9 @@ impl<'a> Checker<'a> {
                     sol[i] = (!ty.unknown()).then_some(ty);
                 }
             }
-            if self.refusals != refused || self.function_for_parameter(&sol, call.pos) {
+            if self.refusals != refused
+                || (!is_splice_call && self.function_for_parameter(&sol, call.pos))
+            {
                 self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], refused_errors);
                 return Ty::Unknown;
             }
@@ -1746,6 +1770,7 @@ impl<'a> Checker<'a> {
                 self.code_calls.push(code::CodeCallSite {
                     owner,
                     call_pos: call.pos,
+                    call_end: call.end,
                     callee: f,
                 });
             }
@@ -2002,9 +2027,13 @@ impl<'a> Checker<'a> {
         // them a block after the call leaves to arguments written in the
         // parentheses.
         let by_position = signature.named_from.unwrap_or(signature.params.len());
+        let in_splice = self.in_splice_call;
+        let takes_fn = |t: &Ty| {
+            matches!(t, Ty::Fn(_) | Ty::Unknown) || (in_splice && matches!(t, Ty::Param(_)))
+        };
         let block = by_position > 0
             && call.args.iter().any(|a| a.after)
-            && matches!(signature.params[by_position - 1].1, Ty::Fn(_) | Ty::Unknown);
+            && takes_fn(&signature.params[by_position - 1].1);
         let positional = by_position - usize::from(block);
         let mut named = false;
         // Whether an argument named a parameter there is not. The mistake is
@@ -2029,7 +2058,7 @@ impl<'a> Checker<'a> {
                     None => Some(format!(
                         "no lambda goes after a call of `{callee}`, as every parameter of it is given by name"
                     )),
-                    Some(i) if !matches!(signature.params[i].1, Ty::Fn(_) | Ty::Unknown) => {
+                    Some(i) if !takes_fn(&signature.params[i].1) => {
                         // The parameter is not then reported missing.
                         given[i] = true;
                         let last = if by_position < signature.params.len() {
@@ -2153,7 +2182,7 @@ impl<'a> Checker<'a> {
             }
             if let (Some(i), Expr::Lambda(l)) = (param, &arg.value) {
                 let pattern = &signature.params[i].1;
-                if !matches!(pattern, Ty::Fn(_) | Ty::Unknown) {
+                if !takes_fn(pattern) {
                     let needed = self.defs.describe_pattern(pattern, &sol, vars, body.scope);
                     // A lambda has no name, so it has no `Function`.
                     let named = matches!(pattern, Ty::Param(p) if vars.requires.iter().any(
@@ -2194,6 +2223,15 @@ impl<'a> Checker<'a> {
                     t => Want::Ty(t),
                 },
                 None => Want::Ty(Ty::Unknown),
+            };
+            let wanted = if self.in_splice_call
+                && let (Some(i), Expr::Lambda(l)) = (param, &arg.value)
+                && matches!(signature.params[i].1, Ty::Param(_))
+                && matches!(wanted, Want::Any | Want::Ty(Ty::Unknown))
+            {
+                Want::Ty(Ty::Fn(vec![Ty::Unknown; l.params.len() + 1]))
+            } else {
+                wanted
             };
             // A block whose type nothing else settles is of the type the place
             // of the call needs, as the value of a function is.

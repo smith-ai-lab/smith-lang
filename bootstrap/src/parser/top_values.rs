@@ -214,6 +214,23 @@ fn rewrite(e: &mut Expr, names: &HashSet<&str>, errors: &mut Vec<Error>) {
         });
         return;
     }
+    if let Expr::Call(c) = e
+        && c.through.is_none()
+        && c.qualifier.is_none()
+        && names.contains(c.callee.as_str())
+    {
+        let pos = c.name_pos;
+        c.through = Some(Box::new(Expr::Call(Call {
+            through: None,
+            qualifier: None,
+            type_args: Vec::new(),
+            callee: function_name(&c.callee),
+            pos,
+            name_pos: pos,
+            args: Vec::new(),
+            end: pos,
+        })));
+    }
     // The names an expression binds for its blocks.
     match e {
         Expr::Match(m) => {

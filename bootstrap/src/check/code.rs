@@ -70,6 +70,98 @@ pub(super) fn is_code_fn(defs: &Defs, sig: &Signature) -> bool {
         || code_inner(defs, &sig.gives).is_some()
 }
 
+/// Type-checks a general-purpose `__code_*` compile-time core-term intrinsic
+/// inside a function over code. Returns `None` if `call` is not one of them.
+pub(super) fn check_intrinsic<'a>(
+    checker: &mut Checker<'a>,
+    body: &mut Body<'a>,
+    call: &Call,
+    want: &Want,
+) -> Option<Ty> {
+    let defs = checker.defs;
+    let code_unit = || Ty::Enum(defs.code, vec![Ty::Nothing]);
+    let code_wanted = || match want {
+        Want::Ty(t) if code_inner(defs, t).is_some() => t.clone(),
+        _ => code_unit(),
+    };
+    let str_pair_list = || Ty::List(vec![Ty::Tuple(vec![Ty::Text, Ty::Text])]);
+    let code_list = || Ty::List(vec![code_unit()]);
+    let named_code_list = || Ty::List(vec![Ty::Tuple(vec![Ty::Text, code_unit()])]);
+
+    let arity: usize = match call.callee.as_str() {
+        "__code_kind"
+        | "__code_label"
+        | "__code_type"
+        | "__code_type_kind"
+        | "__code_type_name"
+        | "__code_type_fields"
+        | "__code_args"
+        | "__code_make_fields"
+        | "__code_fn_params"
+        | "__code_fn_return"
+        | "__code_fn_body"
+        | "__code_has_fn_body"
+        | "__code_match_bodies"
+        | "__code_lit_float"
+        | "__code_var"
+        | "__code_tuple"
+        | "__code_destructure_names"
+        | "__code_cast"
+        | "__code_error" => 1,
+        "__code_field" | "__code_struct" | "__code_subst" => 2,
+        "__code_binop"
+        | "__code_bind"
+        | "__code_bind_tuple"
+        | "__code_fn"
+        | "__code_with_match_bodies" => 3,
+        "__code_bind_typed" => 4,
+        _ => return None,
+    };
+
+    if call.args.len() != arity {
+        checker.errors.push(Error::new(
+            call.pos,
+            format!(
+                "`{}` takes {}, and this gives {}",
+                call.callee,
+                count(arity, "argument"),
+                call.args.len()
+            ),
+        ));
+    }
+
+    for (idx, arg) in call.args.iter().enumerate() {
+        let arg_want = match (call.callee.as_str(), idx) {
+            ("__code_type_kind" | "__code_type_name" | "__code_type_fields", 0)
+            | ("__code_lit_float" | "__code_var" | "__code_error", 0)
+            | ("__code_field", 1)
+            | ("__code_struct", 0)
+            | ("__code_binop", 0)
+            | ("__code_bind", 0)
+            | ("__code_bind_typed", 0 | 1)
+            | ("__code_fn", 1) => Want::Ty(Ty::Text),
+            ("__code_bind_tuple", 0) => Want::Ty(Ty::List(vec![Ty::Text])),
+            ("__code_tuple", 0) | ("__code_with_match_bodies", 2) => Want::Ty(code_list()),
+            ("__code_struct" | "__code_subst", 1) => Want::Ty(named_code_list()),
+            ("__code_fn", 0) => Want::Ty(str_pair_list()),
+            _ => Want::Any,
+        };
+        let _ = checker.expr(body, &arg.value, &arg_want);
+    }
+
+    let ret = match call.callee.as_str() {
+        "__code_kind" | "__code_label" | "__code_type" | "__code_type_kind"
+        | "__code_type_name" | "__code_fn_return" => Ty::Text,
+        "__code_has_fn_body" => defs.bool_ty(),
+        "__code_destructure_names" => Ty::List(vec![Ty::Text]),
+        "__code_type_fields" | "__code_fn_params" => str_pair_list(),
+        "__code_args" | "__code_match_bodies" => code_list(),
+        "__code_make_fields" => named_code_list(),
+        _ => code_wanted(),
+    };
+    Some(ret)
+}
+
 /// Whether `call` is `code { ... }` (a call of `code` with a single zero-arg
 /// lambda argument and no qualifier or receiver).
 pub(super) fn is_code_expr(call: &Call) -> bool {
@@ -350,14 +442,16 @@ pub(super) fn unwrapped_signature(defs: &Defs, sig: &Signature) -> Signature {
 pub(super) struct CodeCallSite {
     pub(super) owner: Template,
     pub(super) call_pos: Pos,
+    pub(super) call_end: Pos,
     pub(super) callee: usize,
 }
 
-/// A planned splice replacement: replace the `Expr::Call` at `call_pos` inside
-/// `owner` with `replacement`.
+/// A planned splice replacement: replace the `Expr::Call` at `(call_pos, call_end)`
+/// inside `owner` with `replacement`.
 pub(super) struct Splice {
     pub(super) owner: Template,
     pub(super) call_pos: Pos,
+    pub(super) call_end: Pos,
     pub(super) replacement: Expr,
 }
 
@@ -387,9 +481,10 @@ impl CodeVal {
     }
 }
 
-/// Converts a block of statements into a single expression, turning leading
-/// `Stmt::Define` bindings into nested `match value { name { rest } }`
-/// expressions so they work in any expression position.
+/// Converts a block of statements into a single expression, wrapping
+/// multi-statement blocks in `match () { _ { stmts... } }` so every
+/// `Stmt::Define` (including its optional type annotation) works in any
+/// expression position.
 fn stmts_to_expr(mut stmts: Vec<Stmt>, pos: Pos) -> Expr {
     if stmts.len() == 1
         && let Stmt::Expr(e) = stmts.pop().expect("one")
@@ -402,88 +497,24 @@ fn stmts_to_expr(mut stmts: Vec<Stmt>, pos: Pos) -> Expr {
             items: Vec::new(),
         };
     }
-    let first = stmts.remove(0);
-    match first {
-        Stmt::Define {
-            name,
-            pos: def_pos,
-            var,
-            value,
-            ..
-        } => {
-            let rest = stmts_to_expr(stmts, pos);
-            Expr::Match(Box::new(Match {
-                pos: def_pos,
-                of: value,
-                arms: vec![Arm {
-                    pattern: Pattern::Bind {
-                        name,
-                        pos: def_pos,
-                        var: var.then_some(def_pos),
-                    },
-                    body: vec![Stmt::Expr(rest)],
-                    end: pos,
-                }],
-                form: Form::Match,
-                checked: None,
-            }))
-        }
-        Stmt::Destructure { pattern, value, .. } => {
-            let pat_pos = pattern.pos();
-            let rest = stmts_to_expr(stmts, pos);
-            Expr::Match(Box::new(Match {
-                pos: pat_pos,
-                of: value,
-                arms: vec![Arm {
-                    pattern,
-                    body: vec![Stmt::Expr(rest)],
-                    end: pos,
-                }],
-                form: Form::Match,
-                checked: None,
-            }))
-        }
-        Stmt::Expr(e) => {
-            let rest = stmts_to_expr(stmts, pos);
-            Expr::Match(Box::new(Match {
+    Expr::Match(Box::new(Match {
+        pos,
+        of: Expr::Tuple {
+            pos,
+            items: Vec::new(),
+        },
+        arms: vec![Arm {
+            pattern: Pattern::Bind {
+                name: "_".to_string(),
                 pos,
-                of: e,
-                arms: vec![Arm {
-                    pattern: Pattern::Bind {
-                        name: "_".to_string(),
-                        pos,
-                        var: None,
-                    },
-                    body: vec![Stmt::Expr(rest)],
-                    end: pos,
-                }],
-                form: Form::Match,
-                checked: None,
-            }))
-        }
-        Stmt::Assign { .. } => {
-            let mut all = vec![first];
-            all.extend(stmts);
-            Expr::Match(Box::new(Match {
-                pos,
-                of: Expr::Tuple {
-                    pos,
-                    items: Vec::new(),
-                },
-                arms: vec![Arm {
-                    pattern: Pattern::Bind {
-                        name: "_".to_string(),
-                        pos,
-                        var: None,
-                    },
-                    body: all,
-                    end: pos,
-                }],
-                form: Form::Match,
-                checked: None,
-            }))
-        }
-    }
+                var: None,
+            },
+            body: stmts,
+            end: pos,
+        }],
+        form: Form::Match,
+        checked: None,
+    }))
 }
 
 /// Classifies a block of statements into its `Code[T]` core-term enum case and
@@ -661,6 +692,7 @@ pub(super) fn evaluate_calls(defs: &Defs, checker: &Checker) -> Result<Vec<Splic
     let mut errors = Vec::new();
     let mut hygiene = 0usize;
     let mut pos_counter = 0usize;
+    let pos_types = collect_pos_types(defs.file, &checker.types);
 
     for site in &checker.code_calls {
         let owner_body = match site.owner {
@@ -668,12 +700,14 @@ pub(super) fn evaluate_calls(defs: &Defs, checker: &Checker) -> Result<Vec<Splic
             Template::Impl(i, fi) => &defs.file.impls[i].functions[fi].body,
             Template::Given(_, _) => continue,
         };
-        let Some(call) = find_call_in_stmts(owner_body, site.call_pos) else {
+        let Some(call) = find_call_in_stmts(owner_body, site.call_pos, site.call_end) else {
             continue;
         };
         let mut eval = Evaluator {
             defs,
             value_calls: &checker.value_calls,
+            pos_types: &pos_types,
+            type_table: HashMap::new(),
             steps: 0,
             depth: 0,
             hygiene: &mut hygiene,
@@ -685,6 +719,7 @@ pub(super) fn evaluate_calls(defs: &Defs, checker: &Checker) -> Result<Vec<Splic
                 splices.push(Splice {
                     owner: site.owner,
                     call_pos: site.call_pos,
+                    call_end: site.call_end,
                     replacement,
                 });
             }
@@ -699,19 +734,77 @@ pub(super) fn evaluate_calls(defs: &Defs, checker: &Checker) -> Result<Vec<Splic
     }
 }
 
-/// Applies the planned splices to `file` in place.
-pub(super) fn apply_splices(file: &mut File, splices: Vec<Splice>) {
-    for splice in splices {
+/// Applies the planned splices to `file` in place, lifting any spliced typed
+/// non-capturing lambda into a named function so it can be bound, stored,
+/// returned, or called directly.
+pub(super) fn apply_splices(file: &mut File, splices: Vec<Splice>, reached: &mut Vec<Item>) {
+    for mut splice in splices {
+        if let Expr::Lambda(l) = splice.replacement {
+            if l.types.len() == l.params.len()
+                && l.types.iter().all(Option::is_some)
+                && l.result.is_some()
+            {
+                let lifted_name = format!("lambda@{}:{}", l.pos.line, l.pos.col);
+                let params = l
+                    .params
+                    .into_iter()
+                    .zip(l.types)
+                    .map(|((name, pos), ty)| crate::parser::Param {
+                        name,
+                        pos,
+                        ty: ty.expect("checked"),
+                        default: None,
+                        take: false,
+                        mutable: false,
+                        takes: Vec::new(),
+                        muts: Vec::new(),
+                        effects: Vec::new(),
+                        by_name: false,
+                    })
+                    .collect();
+                let func = crate::parser::Function {
+                    name: lifted_name.clone(),
+                    pos: l.pos,
+                    generics: l.generics,
+                    params,
+                    result: l.result,
+                    result_name: None,
+                    effects: Vec::new(),
+                    requires: Vec::new(),
+                    needs: Vec::new(),
+                    notes: Vec::new(),
+                    ensures: Vec::new(),
+                    decreases: Vec::new(),
+                    body: l.body,
+                    end: l.end,
+                };
+                let new_idx = file.functions.len();
+                file.functions.push(std::sync::Arc::new(func));
+                reached.push(Item::Fn(new_idx));
+                splice.replacement = Expr::Name {
+                    name: lifted_name,
+                    pos: l.pos,
+                };
+            } else {
+                splice.replacement = Expr::Lambda(l);
+            }
+        }
         match splice.owner {
             Template::Free(i) => {
                 let f = std::sync::Arc::make_mut(&mut file.functions[i]);
-                replace_call_in_stmts(&mut f.body, splice.call_pos, &splice.replacement);
+                replace_call_in_stmts(
+                    &mut f.body,
+                    splice.call_pos,
+                    splice.call_end,
+                    &splice.replacement,
+                );
             }
             Template::Impl(i, fi) => {
                 let imp = std::sync::Arc::make_mut(&mut file.impls[i]);
                 replace_call_in_stmts(
                     &mut imp.functions[fi].body,
                     splice.call_pos,
+                    splice.call_end,
                     &splice.replacement,
                 );
             }
@@ -723,6 +816,8 @@ pub(super) fn apply_splices(file: &mut File, splices: Vec<Splice>) {
 struct Evaluator<'a> {
     defs: &'a Defs<'a>,
     value_calls: &'a Set<usize>,
+    pos_types: &'a HashMap<Pos, Ty>,
+    type_table: HashMap<String, Ty>,
     steps: usize,
     depth: usize,
     hygiene: &'a mut usize,
@@ -849,7 +944,11 @@ impl<'a> Evaluator<'a> {
                 Stmt::Define { name, value, .. } => {
                     let v = self.eval_expr(value, env)?;
                     if name != "_" {
-                        env.push((name.clone(), v));
+                        if let Some((_, slot)) = env.iter_mut().rev().find(|(n, _)| n == name) {
+                            *slot = v;
+                        } else {
+                            env.push((name.clone(), v));
+                        }
                     }
                     last = Val::Unit;
                 }
@@ -862,15 +961,29 @@ impl<'a> Evaluator<'a> {
                             "pattern did not match during compile-time evaluation",
                         )));
                     }
-                    env.extend(binds);
+                    for (bname, bval) in binds {
+                        if let Some((_, slot)) = env.iter_mut().rev().find(|(n, _)| n == &bname) {
+                            *slot = bval;
+                        } else {
+                            env.push((bname, bval));
+                        }
+                    }
                     last = Val::Unit;
                 }
                 Stmt::Assign {
-                    name, value, pos, ..
+                    name,
+                    fields,
+                    at,
+                    value,
+                    pos,
                 } => {
                     let v = self.eval_expr(value, env)?;
+                    let idx_val = match at {
+                        Some(pair) => Some(self.eval_expr(&pair.1, env)?),
+                        None => None,
+                    };
                     if let Some((_, slot)) = env.iter_mut().rev().find(|(n, _)| n == name) {
-                        *slot = v;
+                        assign_target(slot, fields, idx_val, v, *pos)?;
                     } else {
                         return Err(Control::Error(Error::new(
                             *pos,
@@ -1167,8 +1280,52 @@ impl<'a> Evaluator<'a> {
             )));
         }
 
-        // Built-in trait calls `Eq.eq` and `Ord.compare`.
+        // General-purpose compile-time core-term inspection & construction intrinsics.
+        if c.qualifier.is_none() && c.through.is_none() {
+            if (c.callee == "__push" || c.callee == "push") && c.args.len() == 2 {
+                let mut list = match self.eval_expr(&c.args[0].value, env)? {
+                    Val::List(items) => items,
+                    _ => {
+                        return Err(Control::Error(Error::new(c.pos, "`push` requires a list")));
+                    }
+                };
+                let item = self.eval_expr(&c.args[1].value, env)?;
+                list.push(item);
+                return Ok(Val::List(list));
+            }
+            if (c.callee == "__append" || c.callee == "append") && c.args.len() == 2 {
+                let mut a = match self.eval_expr(&c.args[0].value, env)? {
+                    Val::List(items) => items,
+                    _ => {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`append` requires a list",
+                        )));
+                    }
+                };
+                let b = match self.eval_expr(&c.args[1].value, env)? {
+                    Val::List(items) => items,
+                    _ => {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`append` requires a list",
+                        )));
+                    }
+                };
+                a.extend(b);
+                return Ok(Val::List(a));
+            }
+            if let Some(res) = self.eval_code_intrinsic(c, env) {
+                return res;
+            }
+        }
+
+        // Built-in trait calls `Eq.eq`, `Ord.compare`, and `Fmt.fmt`.
         if let Some((q, _)) = &c.qualifier {
+            if q == "Fmt" && c.callee == "fmt" && c.args.len() == 1 {
+                let v = self.eval_expr(&c.args[0].value, env)?;
+                return Ok(Val::Str(val_to_string(&v)));
+            }
             if q == "Eq" && c.callee == "eq" && c.args.len() == 2 {
                 let a = self.eval_expr(&c.args[0].value, env)?;
                 let b = self.eval_expr(&c.args[1].value, env)?;
@@ -2157,20 +2314,21 @@ fn rename_pattern(pattern: &Pattern, renames: &HashMap<String, String>) -> Patte
     }
 }
 
-/// Finds the `Call` at `target_pos` inside `stmts`.
-fn find_call_in_stmts(stmts: &[Stmt], target_pos: Pos) -> Option<&Call> {
+/// Finds the `Call` at `(target_pos, target_end)` inside `stmts`.
+fn find_call_in_stmts(stmts: &[Stmt], target_pos: Pos, target_end: Pos) -> Option<&Call> {
     for stmt in stmts {
         let found = match stmt {
             Stmt::Define { value, .. } | Stmt::Destructure { value, .. } => {
-                find_call_in_expr(value, target_pos)
+                find_call_in_expr(value, target_pos, target_end)
             }
             Stmt::Assign { at, value, .. } => at
                 .as_deref()
                 .and_then(|(a, b)| {
-                    find_call_in_expr(a, target_pos).or_else(|| find_call_in_expr(b, target_pos))
+                    find_call_in_expr(a, target_pos, target_end)
+                        .or_else(|| find_call_in_expr(b, target_pos, target_end))
                 })
-                .or_else(|| find_call_in_expr(value, target_pos)),
-            Stmt::Expr(e) => find_call_in_expr(e, target_pos),
+                .or_else(|| find_call_in_expr(value, target_pos, target_end)),
+            Stmt::Expr(e) => find_call_in_expr(e, target_pos, target_end),
         };
         if found.is_some() {
             return found;
@@ -2179,90 +2337,96 @@ fn find_call_in_stmts(stmts: &[Stmt], target_pos: Pos) -> Option<&Call> {
     None
 }
 
-fn find_call_in_expr(expr: &Expr, target_pos: Pos) -> Option<&Call> {
+fn find_call_in_expr(expr: &Expr, target_pos: Pos, target_end: Pos) -> Option<&Call> {
     match expr {
         Expr::Call(c) => {
-            if c.pos == target_pos {
+            if c.pos == target_pos && c.end == target_end {
                 return Some(c);
             }
             if let Some(t) = &c.through
-                && let Some(found) = find_call_in_expr(t, target_pos)
+                && let Some(found) = find_call_in_expr(t, target_pos, target_end)
             {
                 return Some(found);
             }
             for a in &c.args {
-                if let Some(found) = find_call_in_expr(&a.value, target_pos) {
+                if let Some(found) = find_call_in_expr(&a.value, target_pos, target_end) {
                     return Some(found);
                 }
             }
             None
         }
-        Expr::Arith { left, right, .. } => {
-            find_call_in_expr(left, target_pos).or_else(|| find_call_in_expr(right, target_pos))
-        }
-        Expr::Field { of, .. } => find_call_in_expr(of, target_pos),
+        Expr::Arith { left, right, .. } => find_call_in_expr(left, target_pos, target_end)
+            .or_else(|| find_call_in_expr(right, target_pos, target_end)),
+        Expr::Field { of, .. } => find_call_in_expr(of, target_pos, target_end),
         Expr::Case { payload, .. } => payload
             .as_deref()
-            .and_then(|p| find_call_in_expr(p, target_pos)),
-        Expr::Tuple { items, .. } | Expr::List { items, .. } => {
-            items.iter().find_map(|i| find_call_in_expr(i, target_pos))
-        }
-        Expr::Match(m) => find_call_in_expr(&m.of, target_pos).or_else(|| {
+            .and_then(|p| find_call_in_expr(p, target_pos, target_end)),
+        Expr::Tuple { items, .. } | Expr::List { items, .. } => items
+            .iter()
+            .find_map(|i| find_call_in_expr(i, target_pos, target_end)),
+        Expr::Match(m) => find_call_in_expr(&m.of, target_pos, target_end).or_else(|| {
             m.arms
                 .iter()
-                .find_map(|a| find_call_in_stmts(&a.body, target_pos))
+                .find_map(|a| find_call_in_stmts(&a.body, target_pos, target_end))
         }),
-        Expr::Lambda(l) => find_call_in_stmts(&l.body, target_pos),
-        Expr::Index { of, index, .. } => {
-            find_call_in_expr(of, target_pos).or_else(|| find_call_in_expr(index, target_pos))
-        }
-        Expr::Slice { of, from, to, .. } => find_call_in_expr(of, target_pos)
+        Expr::Lambda(l) => find_call_in_stmts(&l.body, target_pos, target_end),
+        Expr::Index { of, index, .. } => find_call_in_expr(of, target_pos, target_end)
+            .or_else(|| find_call_in_expr(index, target_pos, target_end)),
+        Expr::Slice { of, from, to, .. } => find_call_in_expr(of, target_pos, target_end)
             .or_else(|| {
                 from.as_deref()
-                    .and_then(|e| find_call_in_expr(e, target_pos))
+                    .and_then(|e| find_call_in_expr(e, target_pos, target_end))
             })
-            .or_else(|| to.as_deref().and_then(|e| find_call_in_expr(e, target_pos))),
+            .or_else(|| {
+                to.as_deref()
+                    .and_then(|e| find_call_in_expr(e, target_pos, target_end))
+            }),
         Expr::Loop(l) => l
             .range
             .as_ref()
             .and_then(|r| {
-                find_call_in_expr(&r.from, target_pos)
-                    .or_else(|| find_call_in_expr(&r.to, target_pos))
+                find_call_in_expr(&r.from, target_pos, target_end)
+                    .or_else(|| find_call_in_expr(&r.to, target_pos, target_end))
             })
             .or_else(|| {
                 l.over
                     .as_ref()
-                    .and_then(|o| find_call_in_expr(&o.value, target_pos))
+                    .and_then(|o| find_call_in_expr(&o.value, target_pos, target_end))
             })
-            .or_else(|| find_call_in_stmts(&l.body, target_pos)),
-        Expr::For(f) => find_call_in_stmts(&f.round.body, target_pos),
+            .or_else(|| find_call_in_stmts(&l.body, target_pos, target_end)),
+        Expr::For(f) => find_call_in_stmts(&f.round.body, target_pos, target_end),
         Expr::Interp { parts, .. } => parts.iter().find_map(|p| match p {
-            Part::Expr(e) => find_call_in_expr(e, target_pos),
+            Part::Expr(e) => find_call_in_expr(e, target_pos, target_end),
             Part::Text(_) => None,
         }),
         Expr::Return { value, .. } => value
             .as_deref()
-            .and_then(|v| find_call_in_expr(v, target_pos)),
+            .and_then(|v| find_call_in_expr(v, target_pos, target_end)),
         _ => None,
     }
 }
 
-/// Replaces the `Expr::Call` at `target_pos` inside `stmts` with `replacement`.
-fn replace_call_in_stmts(stmts: &mut [Stmt], target_pos: Pos, replacement: &Expr) -> bool {
+/// Replaces the `Expr::Call` at `(target_pos, target_end)` inside `stmts` with `replacement`.
+fn replace_call_in_stmts(
+    stmts: &mut [Stmt],
+    target_pos: Pos,
+    target_end: Pos,
+    replacement: &Expr,
+) -> bool {
     for stmt in stmts {
         let done = match stmt {
             Stmt::Define { value, .. } | Stmt::Destructure { value, .. } => {
-                replace_call_in_expr(value, target_pos, replacement)
+                replace_call_in_expr(value, target_pos, target_end, replacement)
             }
             Stmt::Assign { at, value, .. } => {
                 let mut hit = false;
                 if let Some(at) = at {
-                    hit |= replace_call_in_expr(&mut at.0, target_pos, replacement);
-                    hit |= replace_call_in_expr(&mut at.1, target_pos, replacement);
+                    hit |= replace_call_in_expr(&mut at.0, target_pos, target_end, replacement);
+                    hit |= replace_call_in_expr(&mut at.1, target_pos, target_end, replacement);
                 }
-                hit || replace_call_in_expr(value, target_pos, replacement)
+                hit || replace_call_in_expr(value, target_pos, target_end, replacement)
             }
-            Stmt::Expr(e) => replace_call_in_expr(e, target_pos, replacement),
+            Stmt::Expr(e) => replace_call_in_expr(e, target_pos, target_end, replacement),
         };
         if done {
             return true;
@@ -2271,9 +2435,15 @@ fn replace_call_in_stmts(stmts: &mut [Stmt], target_pos: Pos, replacement: &Expr
     false
 }
 
-fn replace_call_in_expr(expr: &mut Expr, target_pos: Pos, replacement: &Expr) -> bool {
+fn replace_call_in_expr(
+    expr: &mut Expr,
+    target_pos: Pos,
+    target_end: Pos,
+    replacement: &Expr,
+) -> bool {
     if let Expr::Call(c) = expr
         && c.pos == target_pos
+        && c.end == target_end
     {
         *expr = replacement.clone();
         return true;
@@ -2281,66 +2451,66 @@ fn replace_call_in_expr(expr: &mut Expr, target_pos: Pos, replacement: &Expr) ->
     match expr {
         Expr::Call(c) => {
             if let Some(t) = &mut c.through
-                && replace_call_in_expr(t, target_pos, replacement)
+                && replace_call_in_expr(t, target_pos, target_end, replacement)
             {
                 return true;
             }
             for a in &mut c.args {
-                if replace_call_in_expr(&mut a.value, target_pos, replacement) {
+                if replace_call_in_expr(&mut a.value, target_pos, target_end, replacement) {
                     return true;
                 }
             }
             false
         }
         Expr::Arith { left, right, .. } => {
-            replace_call_in_expr(left, target_pos, replacement)
-                || replace_call_in_expr(right, target_pos, replacement)
+            replace_call_in_expr(left, target_pos, target_end, replacement)
+                || replace_call_in_expr(right, target_pos, target_end, replacement)
         }
-        Expr::Field { of, .. } => replace_call_in_expr(of, target_pos, replacement),
+        Expr::Field { of, .. } => replace_call_in_expr(of, target_pos, target_end, replacement),
         Expr::Case { payload, .. } => payload
             .as_deref_mut()
-            .is_some_and(|p| replace_call_in_expr(p, target_pos, replacement)),
+            .is_some_and(|p| replace_call_in_expr(p, target_pos, target_end, replacement)),
         Expr::Tuple { items, .. } | Expr::List { items, .. } => items
             .iter_mut()
-            .any(|i| replace_call_in_expr(i, target_pos, replacement)),
+            .any(|i| replace_call_in_expr(i, target_pos, target_end, replacement)),
         Expr::Match(m) => {
-            replace_call_in_expr(&mut m.of, target_pos, replacement)
-                || m.arms
-                    .iter_mut()
-                    .any(|a| replace_call_in_stmts(&mut a.body, target_pos, replacement))
+            replace_call_in_expr(&mut m.of, target_pos, target_end, replacement)
+                || m.arms.iter_mut().any(|a| {
+                    replace_call_in_stmts(&mut a.body, target_pos, target_end, replacement)
+                })
         }
-        Expr::Lambda(l) => replace_call_in_stmts(&mut l.body, target_pos, replacement),
+        Expr::Lambda(l) => replace_call_in_stmts(&mut l.body, target_pos, target_end, replacement),
         Expr::Index { of, index, .. } => {
-            replace_call_in_expr(of, target_pos, replacement)
-                || replace_call_in_expr(index, target_pos, replacement)
+            replace_call_in_expr(of, target_pos, target_end, replacement)
+                || replace_call_in_expr(index, target_pos, target_end, replacement)
         }
         Expr::Slice { of, from, to, .. } => {
-            replace_call_in_expr(of, target_pos, replacement)
+            replace_call_in_expr(of, target_pos, target_end, replacement)
                 || from
                     .as_deref_mut()
-                    .is_some_and(|e| replace_call_in_expr(e, target_pos, replacement))
+                    .is_some_and(|e| replace_call_in_expr(e, target_pos, target_end, replacement))
                 || to
                     .as_deref_mut()
-                    .is_some_and(|e| replace_call_in_expr(e, target_pos, replacement))
+                    .is_some_and(|e| replace_call_in_expr(e, target_pos, target_end, replacement))
         }
         Expr::Loop(l) => {
             l.range.as_mut().is_some_and(|r| {
-                replace_call_in_expr(&mut r.from, target_pos, replacement)
-                    || replace_call_in_expr(&mut r.to, target_pos, replacement)
-            }) || l
-                .over
-                .as_mut()
-                .is_some_and(|o| replace_call_in_expr(&mut o.value, target_pos, replacement))
-                || replace_call_in_stmts(&mut l.body, target_pos, replacement)
+                replace_call_in_expr(&mut r.from, target_pos, target_end, replacement)
+                    || replace_call_in_expr(&mut r.to, target_pos, target_end, replacement)
+            }) || l.over.as_mut().is_some_and(|o| {
+                replace_call_in_expr(&mut o.value, target_pos, target_end, replacement)
+            }) || replace_call_in_stmts(&mut l.body, target_pos, target_end, replacement)
         }
-        Expr::For(f) => replace_call_in_stmts(&mut f.round.body, target_pos, replacement),
+        Expr::For(f) => {
+            replace_call_in_stmts(&mut f.round.body, target_pos, target_end, replacement)
+        }
         Expr::Interp { parts, .. } => parts.iter_mut().any(|p| match p {
-            Part::Expr(e) => replace_call_in_expr(e, target_pos, replacement),
+            Part::Expr(e) => replace_call_in_expr(e, target_pos, target_end, replacement),
             Part::Text(_) => false,
         }),
         Expr::Return { value, .. } => value
             .as_deref_mut()
-            .is_some_and(|v| replace_call_in_expr(v, target_pos, replacement)),
+            .is_some_and(|v| replace_call_in_expr(v, target_pos, target_end, replacement)),
         _ => false,
     }
 }
@@ -2382,6 +2552,9 @@ fn freshen_positions(expr: &mut Expr, line: usize, counter: &mut usize) {
                 freshen_positions(t, line, counter);
             }
             for a in &mut c.args {
+                if let Some(n) = &mut a.name {
+                    n.1 = next_pos(line, counter);
+                }
                 freshen_positions(&mut a.value, line, counter);
             }
             c.end = next_pos(line, counter);
@@ -2425,6 +2598,15 @@ fn freshen_positions(expr: &mut Expr, line: usize, counter: &mut usize) {
         }
         Expr::Lambda(l) => {
             l.pos = next_pos(line, counter);
+            for (_, p) in &mut l.params {
+                *p = next_pos(line, counter);
+            }
+            for ty in l.types.iter_mut().flatten() {
+                freshen_type(ty, line, counter);
+            }
+            if let Some(res) = &mut l.result {
+                freshen_type(res, line, counter);
+            }
             for s in &mut l.body {
                 freshen_stmt(s, line, counter);
             }
@@ -2475,8 +2657,11 @@ fn freshen_positions(expr: &mut Expr, line: usize, counter: &mut usize) {
 
 fn freshen_stmt(stmt: &mut Stmt, line: usize, counter: &mut usize) {
     match stmt {
-        Stmt::Define { pos, value, .. } => {
+        Stmt::Define { pos, ty, value, .. } => {
             *pos = next_pos(line, counter);
+            if let Some(t) = ty {
+                freshen_type(t, line, counter);
+            }
             freshen_positions(value, line, counter);
         }
         Stmt::Destructure { pattern, value, .. } => {
@@ -2530,5 +2715,1293 @@ fn freshen_pattern(pattern: &mut Pattern, line: usize, counter: &mut usize) {
                 freshen_stmt(s, line, counter);
             }
         }
+    }
+}
+
+fn freshen_type(ty: &mut crate::parser::Type, line: usize, counter: &mut usize) {
+    ty.pos = next_pos(line, counter);
+    for a in &mut ty.args {
+        freshen_type(a, line, counter);
+    }
+}
+
+/// Walks all functions and impl methods in `file` and records the checked type
+/// of every `Expr` keyed by its `Pos`, so cloned AST nodes in `CodeVal` retain
+/// their checked types.
+fn collect_pos_types(file: &File, types: &HashMap<usize, Ty>) -> HashMap<Pos, Ty> {
+    let mut out = HashMap::new();
+    for f in &file.functions {
+        collect_pos_types_stmts(&f.body, types, &mut out);
+    }
+    for imp in &file.impls {
+        for f in &imp.functions {
+            collect_pos_types_stmts(&f.body, types, &mut out);
+        }
+    }
+    out
+}
+
+fn collect_pos_types_stmts(stmts: &[Stmt], types: &HashMap<usize, Ty>, out: &mut HashMap<Pos, Ty>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Define { value, .. } | Stmt::Destructure { value, .. } => {
+                collect_pos_types_expr(value, types, out);
+            }
+            Stmt::Assign { at, value, .. } => {
+                if let Some(pair) = at {
+                    collect_pos_types_expr(&pair.0, types, out);
+                    collect_pos_types_expr(&pair.1, types, out);
+                }
+                collect_pos_types_expr(value, types, out);
+            }
+            Stmt::Expr(e) => collect_pos_types_expr(e, types, out),
+        }
+    }
+}
+
+fn collect_pos_types_expr(expr: &Expr, types: &HashMap<usize, Ty>, out: &mut HashMap<Pos, Ty>) {
+    if let Some(ty) = types.get(&addr(expr)) {
+        out.entry(expr.pos()).or_insert_with(|| ty.clone());
+    }
+    match expr {
+        Expr::Call(c) => {
+            if let Some(t) = &c.through {
+                collect_pos_types_expr(t, types, out);
+            }
+            for a in &c.args {
+                collect_pos_types_expr(&a.value, types, out);
+            }
+        }
+        Expr::Arith { left, right, .. } => {
+            collect_pos_types_expr(left, types, out);
+            collect_pos_types_expr(right, types, out);
+        }
+        Expr::Field { of, .. } => collect_pos_types_expr(of, types, out),
+        Expr::Case { payload, .. } => {
+            if let Some(p) = payload {
+                collect_pos_types_expr(p, types, out);
+            }
+        }
+        Expr::Tuple { items, .. } | Expr::List { items, .. } => {
+            for it in items {
+                collect_pos_types_expr(it, types, out);
+            }
+        }
+        Expr::Index { of, index, .. } => {
+            collect_pos_types_expr(of, types, out);
+            collect_pos_types_expr(index, types, out);
+        }
+        Expr::Slice { of, from, to, .. } => {
+            collect_pos_types_expr(of, types, out);
+            if let Some(f) = from {
+                collect_pos_types_expr(f, types, out);
+            }
+            if let Some(t) = to {
+                collect_pos_types_expr(t, types, out);
+            }
+        }
+        Expr::Match(m) => {
+            collect_pos_types_expr(&m.of, types, out);
+            for arm in &m.arms {
+                collect_pos_types_stmts(&arm.body, types, out);
+            }
+        }
+        Expr::Lambda(l) => collect_pos_types_stmts(&l.body, types, out),
+        Expr::Loop(l) => {
+            if let Some(r) = &l.range {
+                collect_pos_types_expr(&r.from, types, out);
+                collect_pos_types_expr(&r.to, types, out);
+            }
+            if let Some(o) = &l.over {
+                collect_pos_types_expr(&o.value, types, out);
+            }
+            collect_pos_types_stmts(&l.body, types, out);
+        }
+        Expr::For(f) => collect_pos_types_stmts(&f.round.body, types, out),
+        Expr::Interp { parts, .. } => {
+            for p in parts {
+                if let Part::Expr(e) = p {
+                    collect_pos_types_expr(e, types, out);
+                }
+            }
+        }
+        Expr::Return { value, .. } => {
+            if let Some(v) = value {
+                collect_pos_types_expr(v, types, out);
+            }
+        }
+        Expr::Unbuilt { .. }
+        | Expr::Hole { .. }
+        | Expr::Text { .. }
+        | Expr::Number { .. }
+        | Expr::Float { .. }
+        | Expr::Name { .. }
+        | Expr::Break { .. } => {}
+    }
+}
+
+fn assign_target(
+    slot: &mut Val,
+    fields: &[(String, Pos)],
+    idx_val: Option<Val>,
+    value: Val,
+    pos: Pos,
+) -> Result<(), Control> {
+    let mut cur = slot;
+    for (fname, fpos) in fields {
+        match cur {
+            Val::Struct { fields: sfields } => {
+                let Some((_, next)) = sfields.iter_mut().find(|(n, _)| n == fname) else {
+                    return Err(Control::Error(Error::new(
+                        *fpos,
+                        format!("no field named `{fname}`"),
+                    )));
+                };
+                cur = next;
+            }
+            Val::Tuple(items) => {
+                let idx: usize = fname.parse().map_err(|_| {
+                    Control::Error(Error::new(*fpos, format!("no tuple field `{fname}`")))
+                })?;
+                let Some(next) = items.get_mut(idx) else {
+                    return Err(Control::Error(Error::new(
+                        *fpos,
+                        format!("tuple field `{fname}` out of bounds"),
+                    )));
+                };
+                cur = next;
+            }
+            _ => {
+                return Err(Control::Error(Error::new(
+                    *fpos,
+                    format!("cannot assign field `{fname}` during compile-time evaluation"),
+                )));
+            }
+        }
+    }
+    if let Some(idx_v) = idx_val {
+        let Val::Int(i) = idx_v else {
+            return Err(Control::Error(Error::new(
+                pos,
+                "list index must be an integer",
+            )));
+        };
+        let Val::List(items) = cur else {
+            return Err(Control::Error(Error::new(
+                pos,
+                "cannot index non-list during compile-time evaluation",
+            )));
+        };
+        if i < 0 || (i as usize) >= items.len() {
+            return Err(Control::Error(Error::new(
+                pos,
+                "list index out of bounds during compile-time evaluation",
+            )));
+        }
+        items[i as usize] = value;
+    } else {
+        *cur = value;
+    }
+    Ok(())
+}
+
+type FnInfo = (Vec<(String, Ty)>, Ty, Vec<Stmt>);
+
+impl<'a> Evaluator<'a> {
+    fn register_type(&mut self, ty: &Ty) -> String {
+        let key = match ty {
+            Ty::Float(Float::F32) => "f32".to_string(),
+            Ty::Float(Float::F64) => "f64".to_string(),
+            Ty::Text => "str".to_string(),
+            Ty::Nothing => "()".to_string(),
+            Ty::Int(int) => format!("{int:?}"),
+            Ty::Struct(s, args) => {
+                let name = self.defs.file.structs[*s].name.clone();
+                if args.is_empty() {
+                    name
+                } else {
+                    let parts: Vec<String> = args.iter().map(|a| self.register_type(a)).collect();
+                    format!("{name}[{}]", parts.join(", "))
+                }
+            }
+            Ty::Enum(e, args) => {
+                let name = self.defs.file.enums[*e].name.clone();
+                if args.is_empty() {
+                    name
+                } else {
+                    let parts: Vec<String> = args.iter().map(|a| self.register_type(a)).collect();
+                    format!("{name}[{}]", parts.join(", "))
+                }
+            }
+            Ty::Tuple(items) => {
+                let parts: Vec<String> = items.iter().map(|a| self.register_type(a)).collect();
+                format!("({})", parts.join(", "))
+            }
+            Ty::Fn(items) => {
+                let parts: Vec<String> = items.iter().map(|a| self.register_type(a)).collect();
+                if let Some((ret, params)) = parts.split_last() {
+                    format!("fn({}) -> {ret}", params.join(", "))
+                } else {
+                    "fn()".to_string()
+                }
+            }
+            Ty::Named(f) => {
+                let items = self.defs.function_items(*f);
+                return self.register_type(&Ty::Fn(items));
+            }
+            other => format!("{other:?}"),
+        };
+        self.type_table
+            .entry(key.clone())
+            .or_insert_with(|| ty.clone());
+        key
+    }
+
+    fn ty_to_parser_type(&self, ty: &Ty, pos: Pos) -> Option<crate::parser::Type> {
+        let mk =
+            |name: String, args: Vec<crate::parser::Type>, function: bool| crate::parser::Type {
+                name,
+                pos,
+                args,
+                function,
+                range: None,
+                statement: None,
+                sizes: Vec::new(),
+                param_names: Vec::new(),
+            };
+        match ty {
+            Ty::Float(Float::F32) => Some(mk("f32".to_string(), Vec::new(), false)),
+            Ty::Float(Float::F64) => Some(mk("f64".to_string(), Vec::new(), false)),
+            Ty::Text => Some(mk("str".to_string(), Vec::new(), false)),
+            Ty::Nothing => Some(mk(String::new(), Vec::new(), false)),
+            Ty::Int(int) => {
+                let name = match *int {
+                    Int::I8 => "i8",
+                    Int::I16 => "i16",
+                    Int::I32 => "i32",
+                    Int::I64 => "i64",
+                    Int::U8 => "u8",
+                    Int::U16 => "u16",
+                    Int::U32 => "u32",
+                    Int::U64 => "u64",
+                    _ => return None,
+                };
+                Some(mk(name.to_string(), Vec::new(), false))
+            }
+            Ty::Struct(s, args) => {
+                let name = self.defs.file.structs[*s].name.clone();
+                let mut pargs = Vec::with_capacity(args.len());
+                for a in args {
+                    pargs.push(self.ty_to_parser_type(a, pos)?);
+                }
+                Some(mk(name, pargs, false))
+            }
+            Ty::Enum(e, args) => {
+                let name = self.defs.file.enums[*e].name.clone();
+                let mut pargs = Vec::with_capacity(args.len());
+                for a in args {
+                    pargs.push(self.ty_to_parser_type(a, pos)?);
+                }
+                Some(mk(name, pargs, false))
+            }
+            Ty::Tuple(items) => {
+                let mut pargs = Vec::with_capacity(items.len());
+                for it in items {
+                    pargs.push(self.ty_to_parser_type(it, pos)?);
+                }
+                Some(mk(String::new(), pargs, false))
+            }
+            Ty::Fn(items) => {
+                let mut pargs = Vec::with_capacity(items.len());
+                for it in items {
+                    pargs.push(self.ty_to_parser_type(it, pos)?);
+                }
+                Some(mk(String::new(), pargs, true))
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_fn_info(&self, cv: &CodeVal) -> Option<FnInfo> {
+        let [Stmt::Expr(expr)] = cv.stmts.as_slice() else {
+            return None;
+        };
+        match expr {
+            Expr::Lambda(l) => {
+                let ty = self.pos_types.get(&l.pos)?;
+                let Ty::Fn(items) = ty else {
+                    return None;
+                };
+                let (ret, param_tys) = items.split_last()?;
+                let params: Vec<(String, Ty)> = l
+                    .params
+                    .iter()
+                    .zip(param_tys.iter())
+                    .map(|((n, _), t)| (n.clone(), t.clone()))
+                    .collect();
+                Some((params, ret.clone(), l.body.clone()))
+            }
+            Expr::Name { name, pos } => {
+                let f = self.defs.function(*pos, name)?;
+                let sig = &self.defs.signatures[f];
+                let func = &self.defs.file.functions[f];
+                let params: Vec<(String, Ty)> = sig.params.clone();
+                Some((params, sig.gives.clone(), func.body.clone()))
+            }
+            Expr::Call(c) => {
+                if c.qualifier.is_some()
+                    || c.through.is_some()
+                    || self
+                        .defs
+                        .struct_with_args_at(c.name_pos, &c.callee)
+                        .is_some()
+                {
+                    return None;
+                }
+                let f = self.defs.function(c.name_pos, &c.callee)?;
+                let sig = &self.defs.signatures[f];
+                let func = &self.defs.file.functions[f];
+                let params: Vec<(String, Ty)> = sig.params.clone();
+                Some((params, sig.gives.clone(), func.body.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    fn expect_code(
+        &mut self,
+        expr: &Expr,
+        env: &mut Vec<(String, Val)>,
+    ) -> Result<CodeVal, Control> {
+        match self.eval_expr(expr, env)? {
+            Val::Code(cv) => Ok(cv),
+            _ => Err(Control::Error(Error::new(
+                expr.pos(),
+                "expected a `Code[...]` value",
+            ))),
+        }
+    }
+
+    fn expect_str(&mut self, expr: &Expr, env: &mut Vec<(String, Val)>) -> Result<String, Control> {
+        match self.eval_expr(expr, env)? {
+            Val::Str(s) => Ok(s),
+            _ => Err(Control::Error(Error::new(
+                expr.pos(),
+                "expected a `str` value",
+            ))),
+        }
+    }
+
+    fn eval_code_intrinsic(
+        &mut self,
+        c: &Call,
+        env: &mut Vec<(String, Val)>,
+    ) -> Option<Result<Val, Control>> {
+        let name = c.callee.as_str();
+        if !name.starts_with("__code_") {
+            return None;
+        }
+        Some(self.eval_code_intrinsic_inner(c, env))
+    }
+
+    fn eval_code_intrinsic_inner(
+        &mut self,
+        c: &Call,
+        env: &mut Vec<(String, Val)>,
+    ) -> Result<Val, Control> {
+        let pos = self.call_pos;
+        match c.callee.as_str() {
+            "__code_kind" => {
+                let cv = self.expect_code(&c.args[0].value, env)?;
+                Ok(Val::Str(cv.kind.0.to_string()))
+            }
+            "__code_label" => {
+                let cv = self.expect_code(&c.args[0].value, env)?;
+                Ok(Val::Str(cv.kind.1))
+            }
+            "__code_type" => {
+                let cv = self.expect_code(&c.args[0].value, env)?;
+                let ty = match cv.stmts.last() {
+                    Some(Stmt::Expr(e)) => self.pos_types.get(&e.pos()).cloned(),
+                    _ => None,
+                };
+                match ty {
+                    Some(t) => Ok(Val::Str(self.register_type(&t))),
+                    None => Ok(Val::Str(String::new())),
+                }
+            }
+            "__code_type_kind" => {
+                let key = self.expect_str(&c.args[0].value, env)?;
+                let kind = match self.type_table.get(&key) {
+                    Some(Ty::Float(Float::F32)) => "f32",
+                    Some(Ty::Float(Float::F64)) => "f64",
+                    Some(Ty::Struct(_, _)) => "struct",
+                    Some(Ty::Tuple(_)) => "tuple",
+                    Some(Ty::Fn(_)) | Some(Ty::Named(_)) => "fn",
+                    _ if key == "f32" => "f32",
+                    _ if key == "f64" => "f64",
+                    _ => "other",
+                };
+                Ok(Val::Str(kind.to_string()))
+            }
+            "__code_type_name" => {
+                let key = self.expect_str(&c.args[0].value, env)?;
+                let name = match self.type_table.get(&key) {
+                    Some(Ty::Struct(s, _)) => self.defs.file.structs[*s].name.clone(),
+                    _ => key,
+                };
+                Ok(Val::Str(name))
+            }
+            "__code_type_fields" => {
+                let key = self.expect_str(&c.args[0].value, env)?;
+                let ty = self.type_table.get(&key).cloned();
+                let mut out = Vec::new();
+                match ty {
+                    Some(Ty::Struct(s, args)) => {
+                        let def = &self.defs.file.structs[s];
+                        let field_tys: Vec<(String, Ty)> = def
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .map(|(i, f)| (f.name.clone(), self.defs.fields[s][i].subst(&args)))
+                            .collect();
+                        for (fname, fty) in field_tys {
+                            let fkey = self.register_type(&fty);
+                            out.push(Val::Tuple(vec![Val::Str(fname), Val::Str(fkey)]));
+                        }
+                    }
+                    Some(Ty::Tuple(items)) => {
+                        for (i, it) in items.iter().enumerate() {
+                            let fkey = self.register_type(it);
+                            out.push(Val::Tuple(vec![Val::Str(i.to_string()), Val::Str(fkey)]));
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(Val::List(out))
+            }
+            "__code_args" => {
+                let cv = self.expect_code(&c.args[0].value, env)?;
+                let mut out = Vec::new();
+                match cv.stmts.as_slice() {
+                    [Stmt::Define { value, .. }, rest @ ..] => {
+                        out.push(Val::Code(CodeVal::from_expr(
+                            value.clone(),
+                            self.defs,
+                            self.value_calls,
+                        )));
+                        out.push(Val::Code(CodeVal::from_stmts(
+                            rest.to_vec(),
+                            self.defs,
+                            self.value_calls,
+                        )));
+                    }
+                    [Stmt::Destructure { value, .. }, rest @ ..] => {
+                        out.push(Val::Code(CodeVal::from_expr(
+                            value.clone(),
+                            self.defs,
+                            self.value_calls,
+                        )));
+                        out.push(Val::Code(CodeVal::from_stmts(
+                            rest.to_vec(),
+                            self.defs,
+                            self.value_calls,
+                        )));
+                    }
+                    [Stmt::Expr(expr)] => match expr {
+                        Expr::Arith { left, right, .. } => {
+                            out.push(Val::Code(CodeVal::from_expr(
+                                (**left).clone(),
+                                self.defs,
+                                self.value_calls,
+                            )));
+                            out.push(Val::Code(CodeVal::from_expr(
+                                (**right).clone(),
+                                self.defs,
+                                self.value_calls,
+                            )));
+                        }
+                        Expr::Call(call) => {
+                            if call.qualifier.is_none()
+                                && call.through.is_none()
+                                && let Some(f) = self.defs.function(call.name_pos, &call.callee)
+                            {
+                                let sig = &self.defs.signatures[f];
+                                let func = &self.defs.file.functions[f];
+                                if let Some(places) =
+                                    params_of(&sig.params, sig.by_position(), &call.args)
+                                {
+                                    let mut ordered: Vec<Option<Expr>> =
+                                        vec![None; sig.params.len()];
+                                    for (arg, at) in call.args.iter().zip(places) {
+                                        ordered[at] = Some(arg.value.clone());
+                                    }
+                                    for (i, slot) in ordered.iter_mut().enumerate() {
+                                        if slot.is_none()
+                                            && let Some(def) = &func.params[i].default
+                                        {
+                                            *slot = Some(def.clone());
+                                        }
+                                    }
+                                    for e in ordered.into_iter().flatten() {
+                                        out.push(Val::Code(CodeVal::from_expr(
+                                            e,
+                                            self.defs,
+                                            self.value_calls,
+                                        )));
+                                    }
+                                } else {
+                                    for a in &call.args {
+                                        out.push(Val::Code(CodeVal::from_expr(
+                                            a.value.clone(),
+                                            self.defs,
+                                            self.value_calls,
+                                        )));
+                                    }
+                                }
+                            } else {
+                                for a in &call.args {
+                                    out.push(Val::Code(CodeVal::from_expr(
+                                        a.value.clone(),
+                                        self.defs,
+                                        self.value_calls,
+                                    )));
+                                }
+                            }
+                        }
+                        Expr::Field { of, .. } => {
+                            out.push(Val::Code(CodeVal::from_expr(
+                                (**of).clone(),
+                                self.defs,
+                                self.value_calls,
+                            )));
+                        }
+                        Expr::Tuple { items, .. } | Expr::List { items, .. } => {
+                            for it in items {
+                                out.push(Val::Code(CodeVal::from_expr(
+                                    it.clone(),
+                                    self.defs,
+                                    self.value_calls,
+                                )));
+                            }
+                        }
+                        Expr::Match(m) => {
+                            out.push(Val::Code(CodeVal::from_expr(
+                                m.of.clone(),
+                                self.defs,
+                                self.value_calls,
+                            )));
+                        }
+                        Expr::Lambda(l) => {
+                            out.push(Val::Code(CodeVal::from_stmts(
+                                l.body.clone(),
+                                self.defs,
+                                self.value_calls,
+                            )));
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+                Ok(Val::List(out))
+            }
+            "__code_make_fields" => {
+                let cv = self.expect_code(&c.args[0].value, env)?;
+                let mut out = Vec::new();
+                if let [Stmt::Expr(expr)] = cv.stmts.as_slice() {
+                    match expr {
+                        Expr::Call(call) if call.qualifier.is_none() && call.through.is_none() => {
+                            if let Some((s, _)) =
+                                self.defs.struct_with_args_at(call.name_pos, &call.callee)
+                            {
+                                let def = &self.defs.file.structs[s];
+                                for (idx, field) in def.fields.iter().enumerate() {
+                                    let val_expr = call
+                                        .args
+                                        .iter()
+                                        .find(|a| {
+                                            a.name.as_ref().is_some_and(|(n, _)| n == &field.name)
+                                        })
+                                        .or_else(|| call.args.get(idx).filter(|a| a.name.is_none()))
+                                        .map(|a| a.value.clone())
+                                        .or_else(|| field.default.clone());
+                                    if let Some(ve) = val_expr {
+                                        out.push(Val::Tuple(vec![
+                                            Val::Str(field.name.clone()),
+                                            Val::Code(CodeVal::from_expr(
+                                                ve,
+                                                self.defs,
+                                                self.value_calls,
+                                            )),
+                                        ]));
+                                    }
+                                }
+                            }
+                        }
+                        Expr::Tuple { items, .. } => {
+                            for (i, it) in items.iter().enumerate() {
+                                out.push(Val::Tuple(vec![
+                                    Val::Str(i.to_string()),
+                                    Val::Code(CodeVal::from_expr(
+                                        it.clone(),
+                                        self.defs,
+                                        self.value_calls,
+                                    )),
+                                ]));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Val::List(out))
+            }
+            "__code_has_fn_body" => {
+                let cv = self.expect_code(&c.args[0].value, env)?;
+                Ok(Val::Bool(self.resolve_fn_info(&cv).is_some()))
+            }
+            "__code_fn_params" => {
+                let cv = self.expect_code(&c.args[0].value, env)?;
+                let mut out = Vec::new();
+                if let Some((params, _, _)) = self.resolve_fn_info(&cv) {
+                    for (pname, pty) in params {
+                        let key = self.register_type(&pty);
+                        out.push(Val::Tuple(vec![Val::Str(pname), Val::Str(key)]));
+                    }
+                }
+                Ok(Val::List(out))
+            }
+            "__code_fn_return" => {
+                let cv = self.expect_code(&c.args[0].value, env)?;
+                if let Some((_, ret, _)) = self.resolve_fn_info(&cv) {
+                    Ok(Val::Str(self.register_type(&ret)))
+                } else {
+                    Ok(Val::Str(String::new()))
+                }
+            }
+            "__code_fn_body" => {
+                let cv = self.expect_code(&c.args[0].value, env)?;
+                if let Some((_, _, body)) = self.resolve_fn_info(&cv) {
+                    Ok(Val::Code(CodeVal::from_stmts(
+                        body,
+                        self.defs,
+                        self.value_calls,
+                    )))
+                } else {
+                    Err(Control::Error(Error::new(
+                        c.pos,
+                        "code value has no function body",
+                    )))
+                }
+            }
+            "__code_match_bodies" => {
+                let cv = self.expect_code(&c.args[0].value, env)?;
+                let mut out = Vec::new();
+                if let [Stmt::Expr(Expr::Match(m))] = cv.stmts.as_slice() {
+                    for arm in &m.arms {
+                        out.push(Val::Code(CodeVal::from_stmts(
+                            arm.body.clone(),
+                            self.defs,
+                            self.value_calls,
+                        )));
+                    }
+                }
+                Ok(Val::List(out))
+            }
+            "__code_lit_float" => {
+                let text = self.expect_str(&c.args[0].value, env)?;
+                let (negative, unsigned) = if let Some(rest) = text.strip_prefix('-') {
+                    (true, rest.to_string())
+                } else {
+                    (false, text)
+                };
+                Ok(Val::Code(CodeVal::from_expr(
+                    Expr::Float {
+                        text: unsigned,
+                        negative,
+                        pos,
+                    },
+                    self.defs,
+                    self.value_calls,
+                )))
+            }
+            "__code_var" => {
+                let vname = self.expect_str(&c.args[0].value, env)?;
+                Ok(Val::Code(CodeVal::from_expr(
+                    Expr::Name { name: vname, pos },
+                    self.defs,
+                    self.value_calls,
+                )))
+            }
+            "__code_binop" => {
+                let op_str = self.expect_str(&c.args[0].value, env)?;
+                let left = self.expect_code(&c.args[1].value, env)?.into_expr(pos);
+                let right = self.expect_code(&c.args[2].value, env)?.into_expr(pos);
+                let op = match op_str.as_str() {
+                    "+" => ArithOp::Add,
+                    "-" => ArithOp::Sub,
+                    "*" => ArithOp::Mul,
+                    "/" => ArithOp::Div,
+                    "%" => ArithOp::Rem,
+                    _ => {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            format!("unsupported binary operator `{op_str}`"),
+                        )));
+                    }
+                };
+                Ok(Val::Code(CodeVal::from_expr(
+                    Expr::Arith {
+                        op,
+                        left: Box::new(left),
+                        right: Box::new(right),
+                        op_pos: pos,
+                    },
+                    self.defs,
+                    self.value_calls,
+                )))
+            }
+            "__code_field" => {
+                let target = self.expect_code(&c.args[0].value, env)?.into_expr(pos);
+                let fname = self.expect_str(&c.args[1].value, env)?;
+                Ok(Val::Code(CodeVal::from_expr(
+                    Expr::Field {
+                        of: Box::new(target),
+                        name: fname,
+                        pos,
+                    },
+                    self.defs,
+                    self.value_calls,
+                )))
+            }
+            "__code_tuple" => {
+                let Val::List(items) = self.eval_expr(&c.args[0].value, env)? else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_tuple` requires a list of `Code[...]`",
+                    )));
+                };
+                let mut exprs = Vec::with_capacity(items.len());
+                for it in items {
+                    let Val::Code(cv) = it else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_tuple` elements must be `Code[...]`",
+                        )));
+                    };
+                    exprs.push(cv.into_expr(pos));
+                }
+                Ok(Val::Code(CodeVal::from_expr(
+                    Expr::Tuple { pos, items: exprs },
+                    self.defs,
+                    self.value_calls,
+                )))
+            }
+            "__code_struct" => {
+                let sname = self.expect_str(&c.args[0].value, env)?;
+                let Val::List(fields) = self.eval_expr(&c.args[1].value, env)? else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_struct` requires a list of `(str, Code[...])`",
+                    )));
+                };
+                let mut args = Vec::with_capacity(fields.len());
+                for item in fields {
+                    let Val::Tuple(mut pair) = item else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_struct` field must be `(str, Code[...])`",
+                        )));
+                    };
+                    if pair.len() != 2 {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_struct` field must be `(str, Code[...])`",
+                        )));
+                    }
+                    let Val::Code(fval) = pair.pop().expect("2") else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_struct` field value must be `Code[...]`",
+                        )));
+                    };
+                    let Val::Str(fname) = pair.pop().expect("1") else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_struct` field name must be `str`",
+                        )));
+                    };
+                    args.push(Arg {
+                        name: Some((fname, pos)),
+                        value: fval.into_expr(pos),
+                        after: false,
+                        mutable: None,
+                        given_back: false,
+                        keeps: false,
+                        take: None,
+                        written: false,
+                        piped: None,
+                    });
+                }
+                Ok(Val::Code(CodeVal::from_expr(
+                    Expr::Call(Call {
+                        through: None,
+                        type_args: Vec::new(),
+                        qualifier: None,
+                        callee: sname,
+                        name_pos: pos,
+                        args,
+                        pos,
+                        end: pos,
+                    }),
+                    self.defs,
+                    self.value_calls,
+                )))
+            }
+            "__code_bind" => {
+                let bname = self.expect_str(&c.args[0].value, env)?;
+                let val = self.expect_code(&c.args[1].value, env)?.into_expr(pos);
+                let rest = self.expect_code(&c.args[2].value, env)?;
+                let mut stmts = Vec::with_capacity(1 + rest.stmts.len());
+                stmts.push(Stmt::Define {
+                    name: bname,
+                    pos,
+                    var: false,
+                    ty: None,
+                    value: val,
+                });
+                stmts.extend(rest.stmts);
+                Ok(Val::Code(CodeVal::from_stmts(
+                    stmts,
+                    self.defs,
+                    self.value_calls,
+                )))
+            }
+            "__code_destructure_names" => {
+                let cv = self.expect_code(&c.args[0].value, env)?;
+                let mut out = Vec::new();
+                if let [
+                    Stmt::Destructure {
+                        pattern: Pattern::Tuple { items, .. },
+                        ..
+                    },
+                    ..,
+                ] = cv.stmts.as_slice()
+                {
+                    for pat in items {
+                        if let Pattern::Bind { name, .. } = pat {
+                            out.push(Val::Str(name.clone()));
+                        } else {
+                            out.push(Val::Str("_".to_string()));
+                        }
+                    }
+                }
+                Ok(Val::List(out))
+            }
+            "__code_bind_tuple" => {
+                let Val::List(name_vals) = self.eval_expr(&c.args[0].value, env)? else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_bind_tuple` requires a list of names",
+                    )));
+                };
+                let val = self.expect_code(&c.args[1].value, env)?.into_expr(pos);
+                let rest = self.expect_code(&c.args[2].value, env)?;
+                let mut pat_items = Vec::with_capacity(name_vals.len());
+                for nv in name_vals {
+                    let Val::Str(bname) = nv else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_bind_tuple` names must be `str`",
+                        )));
+                    };
+                    pat_items.push(Pattern::Bind {
+                        name: bname,
+                        pos,
+                        var: None,
+                    });
+                }
+                let mut stmts = Vec::with_capacity(1 + rest.stmts.len());
+                stmts.push(Stmt::Destructure {
+                    pattern: Pattern::Tuple {
+                        pos,
+                        items: pat_items,
+                    },
+                    ty: None,
+                    value: val,
+                });
+                stmts.extend(rest.stmts);
+                Ok(Val::Code(CodeVal::from_stmts(
+                    stmts,
+                    self.defs,
+                    self.value_calls,
+                )))
+            }
+            "__code_bind_typed" => {
+                let bname = self.expect_str(&c.args[0].value, env)?;
+                let tkey = self.expect_str(&c.args[1].value, env)?;
+                let val = self.expect_code(&c.args[2].value, env)?.into_expr(pos);
+                let rest = self.expect_code(&c.args[3].value, env)?;
+                let bty = self
+                    .type_table
+                    .get(&tkey)
+                    .and_then(|t| self.ty_to_parser_type(t, pos))
+                    .ok_or_else(|| {
+                        Control::Error(Error::new(
+                            c.pos,
+                            format!("cannot construct binding type `{tkey}`"),
+                        ))
+                    })?;
+                let mut stmts = Vec::with_capacity(1 + rest.stmts.len());
+                stmts.push(Stmt::Define {
+                    name: bname,
+                    pos,
+                    var: false,
+                    ty: Some(bty),
+                    value: val,
+                });
+                stmts.extend(rest.stmts);
+                Ok(Val::Code(CodeVal::from_stmts(
+                    stmts,
+                    self.defs,
+                    self.value_calls,
+                )))
+            }
+            "__code_fn" => {
+                let Val::List(param_list) = self.eval_expr(&c.args[0].value, env)? else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_fn` requires a list of `(str, str)` parameters",
+                    )));
+                };
+                let ret_key = self.expect_str(&c.args[1].value, env)?;
+                let body = self.expect_code(&c.args[2].value, env)?;
+                let mut params = Vec::with_capacity(param_list.len());
+                let mut types = Vec::with_capacity(param_list.len());
+                let mut mutable = Vec::with_capacity(param_list.len());
+                let mut takes = Vec::with_capacity(param_list.len());
+                for item in param_list {
+                    let Val::Tuple(mut pair) = item else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_fn` parameter must be `(str, str)`",
+                        )));
+                    };
+                    if pair.len() != 2 {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_fn` parameter must be `(str, str)`",
+                        )));
+                    }
+                    let Val::Str(tkey) = pair.pop().expect("2") else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_fn` parameter type must be `str`",
+                        )));
+                    };
+                    let Val::Str(pname) = pair.pop().expect("1") else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_fn` parameter name must be `str`",
+                        )));
+                    };
+                    let pty = self
+                        .type_table
+                        .get(&tkey)
+                        .and_then(|t| self.ty_to_parser_type(t, pos))
+                        .ok_or_else(|| {
+                            Control::Error(Error::new(
+                                c.pos,
+                                format!("cannot construct parameter type `{tkey}`"),
+                            ))
+                        })?;
+                    params.push((pname, pos));
+                    types.push(Some(pty));
+                    mutable.push(false);
+                    takes.push(false);
+                }
+                let result = self
+                    .type_table
+                    .get(&ret_key)
+                    .and_then(|t| self.ty_to_parser_type(t, pos))
+                    .ok_or_else(|| {
+                        Control::Error(Error::new(
+                            c.pos,
+                            format!("cannot construct return type `{ret_key}`"),
+                        ))
+                    })?;
+                Ok(Val::Code(CodeVal::from_expr(
+                    Expr::Lambda(Box::new(crate::parser::Lambda {
+                        pos,
+                        generics: Vec::new(),
+                        params,
+                        types,
+                        mutable,
+                        takes,
+                        result: Some(result),
+                        body: body.stmts,
+                        end: pos,
+                    })),
+                    self.defs,
+                    self.value_calls,
+                )))
+            }
+            "__code_with_match_bodies" => {
+                let orig = self.expect_code(&c.args[0].value, env)?;
+                let scrutinee = self.expect_code(&c.args[1].value, env)?.into_expr(pos);
+                let Val::List(new_bodies) = self.eval_expr(&c.args[2].value, env)? else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_with_match_bodies` requires a list of arm bodies",
+                    )));
+                };
+                let [Stmt::Expr(Expr::Match(m))] = orig.stmts.as_slice() else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_with_match_bodies` requires a `match` or `if` code node",
+                    )));
+                };
+                if m.arms.len() != new_bodies.len() {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "arm count mismatch in `__code_with_match_bodies`",
+                    )));
+                }
+                let mut arms = Vec::with_capacity(m.arms.len());
+                for (arm, body_val) in m.arms.iter().zip(new_bodies) {
+                    let Val::Code(bcv) = body_val else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "arm body must be `Code[...]`",
+                        )));
+                    };
+                    arms.push(Arm {
+                        pattern: arm.pattern.clone(),
+                        body: bcv.stmts,
+                        end: pos,
+                    });
+                }
+                Ok(Val::Code(CodeVal::from_expr(
+                    Expr::Match(Box::new(Match {
+                        pos,
+                        of: scrutinee,
+                        arms,
+                        form: m.form,
+                        checked: None,
+                    })),
+                    self.defs,
+                    self.value_calls,
+                )))
+            }
+            "__code_subst" => {
+                let cv = self.expect_code(&c.args[0].value, env)?;
+                let Val::List(pairs) = self.eval_expr(&c.args[1].value, env)? else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_subst` requires a list of `(str, Code[...])`",
+                    )));
+                };
+                let mut map = HashMap::new();
+                for item in pairs {
+                    let Val::Tuple(mut pair) = item else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_subst` entry must be `(str, Code[...])`",
+                        )));
+                    };
+                    if pair.len() != 2 {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_subst` entry must be `(str, Code[...])`",
+                        )));
+                    }
+                    let Val::Code(repl) = pair.pop().expect("2") else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_subst` replacement must be `Code[...]`",
+                        )));
+                    };
+                    let Val::Str(var) = pair.pop().expect("1") else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_subst` variable name must be `str`",
+                        )));
+                    };
+                    map.insert(var, repl.into_expr(pos));
+                }
+                let stmts = subst_stmts(&cv.stmts, &map);
+                Ok(Val::Code(CodeVal::from_stmts(
+                    stmts,
+                    self.defs,
+                    self.value_calls,
+                )))
+            }
+            "__code_cast" => self.eval_expr(&c.args[0].value, env),
+            "__code_error" => {
+                let msg = self.expect_str(&c.args[0].value, env)?;
+                Err(Control::Error(Error::new(self.call_pos, msg)))
+            }
+            _ => Err(Control::Error(Error::new(
+                c.pos,
+                format!("unknown code intrinsic `{}`", c.callee),
+            ))),
+        }
+    }
+}
+
+fn subst_stmts(stmts: &[Stmt], map: &HashMap<String, Expr>) -> Vec<Stmt> {
+    if map.is_empty() {
+        return stmts.to_vec();
+    }
+    let mut cur = map.clone();
+    let mut out = Vec::with_capacity(stmts.len());
+    for stmt in stmts {
+        match stmt {
+            Stmt::Define {
+                name,
+                pos,
+                var,
+                ty,
+                value,
+            } => {
+                let value = subst_expr(value, &cur);
+                cur.remove(name);
+                out.push(Stmt::Define {
+                    name: name.clone(),
+                    pos: *pos,
+                    var: *var,
+                    ty: ty.clone(),
+                    value,
+                });
+            }
+            Stmt::Destructure { pattern, ty, value } => {
+                let value = subst_expr(value, &cur);
+                remove_pattern_names(pattern, &mut cur);
+                out.push(Stmt::Destructure {
+                    pattern: pattern.clone(),
+                    ty: ty.clone(),
+                    value,
+                });
+            }
+            Stmt::Assign {
+                name,
+                pos,
+                fields,
+                at,
+                value,
+            } => {
+                let at = at
+                    .as_ref()
+                    .map(|p| Box::new((subst_expr(&p.0, &cur), subst_expr(&p.1, &cur))));
+                let value = subst_expr(value, &cur);
+                out.push(Stmt::Assign {
+                    name: name.clone(),
+                    pos: *pos,
+                    fields: fields.clone(),
+                    at,
+                    value,
+                });
+            }
+            Stmt::Expr(e) => out.push(Stmt::Expr(subst_expr(e, &cur))),
+        }
+    }
+    out
+}
+
+fn remove_pattern_names(pattern: &Pattern, map: &mut HashMap<String, Expr>) {
+    match pattern {
+        Pattern::Bind { name, .. } => {
+            map.remove(name);
+        }
+        Pattern::Case { inner: Some(p), .. } => remove_pattern_names(p, map),
+        Pattern::Tuple { items, .. } | Pattern::List { items, .. } => {
+            for p in items {
+                remove_pattern_names(p, map);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn subst_expr(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
+    if map.is_empty() {
+        return expr.clone();
+    }
+    match expr {
+        Expr::Name { name, .. } => map.get(name).cloned().unwrap_or_else(|| expr.clone()),
+        Expr::Arith {
+            op,
+            left,
+            right,
+            op_pos,
+        } => Expr::Arith {
+            op: *op,
+            left: Box::new(subst_expr(left, map)),
+            right: Box::new(subst_expr(right, map)),
+            op_pos: *op_pos,
+        },
+        Expr::Field { of, name, pos } => Expr::Field {
+            of: Box::new(subst_expr(of, map)),
+            name: name.clone(),
+            pos: *pos,
+        },
+        Expr::Call(c) => {
+            let mut new_c = c.clone();
+            new_c.through = c.through.as_deref().map(|t| Box::new(subst_expr(t, map)));
+            for a in &mut new_c.args {
+                a.value = subst_expr(&a.value, map);
+            }
+            Expr::Call(new_c)
+        }
+        Expr::Tuple { pos, items } => Expr::Tuple {
+            pos: *pos,
+            items: items.iter().map(|i| subst_expr(i, map)).collect(),
+        },
+        Expr::List { pos, items } => Expr::List {
+            pos: *pos,
+            items: items.iter().map(|i| subst_expr(i, map)).collect(),
+        },
+        Expr::Case { name, pos, payload } => Expr::Case {
+            name: name.clone(),
+            pos: *pos,
+            payload: payload.as_deref().map(|p| Box::new(subst_expr(p, map))),
+        },
+        Expr::Match(m) => {
+            let of = subst_expr(&m.of, map);
+            let arms = m
+                .arms
+                .iter()
+                .map(|arm| {
+                    let mut inner = map.clone();
+                    remove_pattern_names(&arm.pattern, &mut inner);
+                    Arm {
+                        pattern: arm.pattern.clone(),
+                        body: subst_stmts(&arm.body, &inner),
+                        end: arm.end,
+                    }
+                })
+                .collect();
+            Expr::Match(Box::new(Match {
+                pos: m.pos,
+                of,
+                arms,
+                form: m.form,
+                checked: m.checked.clone(),
+            }))
+        }
+        Expr::Lambda(l) => {
+            let mut inner = map.clone();
+            for (p, _) in &l.params {
+                inner.remove(p);
+            }
+            let mut new_l = (**l).clone();
+            new_l.body = subst_stmts(&l.body, &inner);
+            Expr::Lambda(Box::new(new_l))
+        }
+        Expr::Index { of, index, pos } => Expr::Index {
+            of: Box::new(subst_expr(of, map)),
+            index: Box::new(subst_expr(index, map)),
+            pos: *pos,
+        },
+        other => other.clone(),
     }
 }

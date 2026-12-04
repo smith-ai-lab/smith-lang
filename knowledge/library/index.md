@@ -8,6 +8,7 @@ The modules of the standard library, one file each, named for the module. A modu
 - [text.md](text.md): `std.text`: `Text` builder (`new`, `append`, `append_ascii`, `finish`), splitting and words (`strip_prefix`, `split_once`, `next_word`, `words`, `split_whitespace`), UTF-8 (`from_utf8`, `decode`, `encode`, `Utf8Error`), number bases (`hex`, `binary`, `Letters`), ASCII predicates, and `FromText`, `ReadText`, and `parse`.
 - [int.md](int.md): `std.int`, `narrow` and `clamp`, which take a value into the range expected, and arithmetic that wraps, for the ranges that fill a size.
 - [float.md](float.md): `std.float`, `sqrt`, `exp`, `ln`, `sin`, and `cos`, each rounded once, and `floor`, `ceil`, `trunc`, and `round`, which round a float to a whole number that is still a float.
+- [autodiff.md](autodiff.md): `std.autodiff`, with `grad` and `value_and_grad` for scalar reverse-mode automatic differentiation over `Code[T]`.
 - [bits.md](bits.md): `std.bits`, the `Bits` trait, and its functions on the bits of a range that fills a size.
 - [map.md](map.md): `Map`, which finds a value by its key, kept in the order its entries were added, and the `Hash` trait a key needs.
 - [http1.md](http1.md): `std.http1`, which reads and writes the messages of HTTP/1.1 as bytes, with nothing read that the standard says to refuse.
