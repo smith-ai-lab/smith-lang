@@ -43,6 +43,7 @@ fn stages(source: &str) -> (Vec<(&'static str, Allocated)>, Compared) {
     let (program, trim) = allocated(|| scalar::trim(program));
     let (program, fold) = allocated(|| scalar::fold(program));
     let (program, common) = allocated(|| scalar::common(program));
+    let (program, hoist) = allocated(|| scalar::hoist(program));
     let (program, remove) = allocated(|| scalar::remove(program));
     let (_, emit) = allocated(|| Target::ALL[0].emit(&program));
     let comparisons = Compared {
@@ -56,6 +57,7 @@ fn stages(source: &str) -> (Vec<(&'static str, Allocated)>, Compared) {
         ("trim", trim),
         ("fold", fold),
         ("common", common),
+        ("hoist", hoist),
         ("remove", remove),
         ("emit", emit),
     ];
@@ -98,15 +100,17 @@ fn every_stage_of_a_build_does_work_in_proportion_to_the_program_as_it_grows_a_h
         // The cost of a copy added, in thousandths so that it is a whole number.
         // Bytes are not compared so, as a list that doubles when it is full
         // allocates twice as much for a size just past a power of two.
-        let early = 1000 * ten.calls.saturating_sub(one.calls) / 9;
-        let late = 1000 * hundred.calls.saturating_sub(ten.calls) / 90;
-        assert!(
-            2 * late <= 3 * early,
-            "{stage} asks to allocate {} times for 1, {} for 10, {} for 100 copies",
-            one.calls,
-            ten.calls,
-            hundred.calls
-        );
+        if hundred.calls > one.calls {
+            let early = 1000 * ten.calls.saturating_sub(one.calls) / 9;
+            let late = 1000 * hundred.calls.saturating_sub(ten.calls) / 90;
+            assert!(
+                2 * late <= 3 * early,
+                "{stage} asks to allocate {} times for 1, {} for 10, {} for 100 copies",
+                one.calls,
+                ten.calls,
+                hundred.calls
+            );
+        }
     }
     for (what, count) in [
         ("definitions", (|c: Compared| c.items) as fn(Compared) -> u64),

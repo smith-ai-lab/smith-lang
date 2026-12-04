@@ -22,6 +22,7 @@ mod fold;
 mod fuse;
 mod graph;
 pub mod handler;
+mod hoist;
 mod inline;
 mod ln;
 pub mod pool;
@@ -54,6 +55,7 @@ pub use eval::{
 pub use exp_fast::table as exp_table;
 pub use fold::fold;
 pub use fuse::fuse;
+pub use hoist::hoist;
 pub use inline::{BOUND, LEAF_BOUND, inline, size};
 pub use recur::recur;
 pub use remat::rematerialized;
@@ -74,12 +76,14 @@ pub use wellformed::{Malformed, Why, check};
 /// inlining, the taking away of what a function is passed and gives back and
 /// does not need, the sending of a jump past a block
 /// that only chooses, folding of constants, the replacing of what is worked out
-/// twice, and the removal of what nothing uses. None of them makes a fused
+/// twice, the hoisting of loop-invariant instructions out of loops, and the
+/// removal of what nothing uses. None of them makes a fused
 /// instruction or takes one apart: `fuse` does that, once, to a form as it is
 /// made. Each pass takes a step for each instruction of the program it is
 /// given, the end of each block included.
 pub fn passes(program: &Program) -> Program {
-    let passes: [fn(Program) -> Program; 7] = [tail, inline, trim, thread, fold, common, remove];
+    let passes: [fn(Program) -> Program; 8] =
+        [tail, inline, trim, thread, fold, common, hoist, remove];
     passes.iter().fold(program.clone(), |program, pass| {
         crate::work::step(program.functions.iter().map(|f| size(f) as u64).sum());
         pass(program)

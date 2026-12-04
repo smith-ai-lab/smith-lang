@@ -524,12 +524,13 @@ fn every_pass_keeps_what_a_generated_function_of_vectors_gives() {
         assert_eq!(scalar::check(program), Ok(()));
         let want = scalar::run(program);
         let mut p = program.clone();
-        let stages: [(&str, Pass); 6] = [
+        let stages: [(&str, Pass); 7] = [
             ("inline", |p| scalar::inline(p.clone())),
             ("trim", |p| scalar::trim(p.clone())),
             ("thread", |p| scalar::thread(p.clone())),
             ("fold", |p| scalar::fold(p.clone())),
             ("common", |p| scalar::common(p.clone())),
+            ("hoist", |p| scalar::hoist(p.clone())),
             ("remove", |p| scalar::remove(p.clone())),
         ];
         for (name, stage) in stages {
