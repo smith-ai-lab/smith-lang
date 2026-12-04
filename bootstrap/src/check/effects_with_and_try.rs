@@ -949,6 +949,11 @@ impl<'a> Checker<'a> {
     /// none, so each thing in it that needs one is reported.
     pub(super) fn needs(&mut self, body: &mut Body, effect: &Effect, pos: Pos, what: &str) {
         let effect_name = effect.written(self.defs.file);
+        // A function over code runs when the program is built, by the compiler,
+        // which gives the memory it uses while building code (outside `code { ... }`).
+        if body.is_code_fn && body.in_code == 0 && effect_name == "Alloc" {
+            return;
+        }
         // A value at the top level is worked out when the program is built, by
         // the compiler, which gives the memory of what it writes itself.
         if let Some(f) = body.f

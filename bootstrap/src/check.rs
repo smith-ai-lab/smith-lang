@@ -3483,7 +3483,7 @@ fn check_file(
         found = reach(&file, (&names, &resolution), &roots, true);
     }
     let Reached {
-        items: reached,
+        items: mut reached,
         unbuilt,
         ..
     } = found;
@@ -3543,7 +3543,7 @@ fn check_file(
             if let Some(first) = splices.first() {
                 last_pos = first.call_pos;
             }
-            code::apply_splices(&mut file, splices);
+            code::apply_splices(&mut file, splices, &mut reached);
         }
         if hit_limit {
             return Err(vec![Error::new(
@@ -8207,13 +8207,19 @@ impl<'a> Typed<'a> {
                     return Callee::Unknown;
                 }
                 Expr::Field { .. } => {}
-                _ => match self.type_of(inner, env) {
-                    Ty::Unknown => return Callee::Unknown,
-                    Ty::Struct(e, held) if defs.env_lambda(e).is_some() => {
-                        return Callee::Env(e, held);
+                _ => {
+                    if let Some(&g) = self.fn_values.get(&addr(inner)) {
+                        return run(g);
                     }
-                    _ => {}
-                },
+                    match self.type_of(inner, env) {
+                        Ty::Unknown => return Callee::Unknown,
+                        Ty::Named(g) => return run(g),
+                        Ty::Struct(e, held) if defs.env_lambda(e).is_some() => {
+                            return Callee::Env(e, held);
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         if let Some(&f) = self.named_calls.get(&addr(call))
@@ -8583,6 +8589,7 @@ impl<'a> Checker<'a> {
             comptime_known: Set::default(),
             comptime_alloc: Map::default(),
             code_calls: Vec::new(),
+            in_splice_call: false,
             frame_gives: Map::default(),
             seeded: None,
             extended: Map::default(),
@@ -8725,6 +8732,8 @@ struct Checker<'a> {
     comptime_alloc: Map<usize, ComptimeSite>,
     /// Calls to functions over code to evaluate and splice at compile time.
     code_calls: Vec<code::CodeCallSite>,
+    /// Whether the checker is currently checking arguments of a splice call to a function over code.
+    in_splice_call: bool,
     /// Whether the call of a trait's function being checked has types no
     /// implementation is for, which is already reported.
     no_impl: bool,

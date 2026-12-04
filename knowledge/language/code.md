@@ -9,6 +9,7 @@ built:
   - "`expect` of `std.test`, whose call with its check in braces after it the compiler writes out as the code this page describes, as [Test](../library/test.md) says"
   - "`Code[T]` in the prelude with the eleven core-term cases (`literal`, `name`, `call`, `apply`, `fn`, `bind`, `make`, `field`, `match`, `for`, `loop`), accepting `.fn`, `.match`, `.for`, and `.loop` as enum case names after `.`"
   - "`code { ... }` expressions with hygienic `run(...)` splices, `code { ... }` patterns in `match` arms binding sub-terms as `Code[...]` values, and compile-time evaluation and splicing of pure functions taking `Code[T]` and returning `Code[R]` (checking arguments as `T` before running)"
+  - "compile-time core-term inspection and construction inside functions over code: reading a node's kind, label, type, struct/tuple fields, arguments, `match`/`if` arm bodies, and a named function's or lambda's parameters, return type, and body, plus constructing typed core-term nodes, capture-avoiding substitution, and lifting spliced typed lambdas"
 ---
 
 # Functions over code

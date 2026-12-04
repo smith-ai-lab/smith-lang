@@ -1,0 +1,832 @@
+use std.list (push)
+
+// Compile-time symbolic value tracked during the forward pass of reverse-mode AD.
+enum SymVal {
+  scalar: (Option[Nat], Code[()])
+  struct_val: (str, List[(str, SymVal)])
+  tuple_val: List[SymVal]
+  const_val: Code[()]
+}
+
+// A single elementary operation recorded on the forward Wengert tape.
+enum TapeOp {
+  add: (Nat, Option[Nat], Option[Nat])
+  sub: (Nat, Option[Nat], Option[Nat])
+  mul: (Nat, Option[Nat], Option[Nat], Code[()], Code[()])
+  div: (Nat, Option[Nat], Option[Nat], Code[()], Code[()])
+  linear: (Nat, List[Code[()]])
+}
+
+// A forward or reverse binding emitted into the generated code.
+enum Binding {
+  single: (str, Code[()])
+  tuple: (List[str], Code[()])
+}
+
+// Forward-pass state: allocated tape slots, fresh temp counter, emitted
+// forward bindings, and recorded elementary operations.
+struct Tape {
+  next_slot: Nat
+  next_tmp: Nat
+  bindings: List[Binding]
+  ops: List[TapeOp]
+}
+
+// Returns a function computing the reverse-mode gradient of `f` with respect
+// to its first parameter. Extra parameters after the first are passed through
+// untouched.
+pub fn grad[F, G](f: Code[F]) -> Code[G] {
+  fc = __code_cast(f)
+  __code_cast(build_grad(fc))
+}
+
+// Evaluates `f(x)` and its reverse-mode gradient with respect to `x` at `x`,
+// returning `(value, grad)`.
+pub fn value_and_grad[X, R](x: Code[X], f: Code[fn(X) -> R]) -> Code[(R, X)] {
+  xc = __code_cast(x)
+  fc = __code_cast(f)
+  __code_cast(build_value_and_grad(xc, fc))
+}
+
+fn build_grad(f: Code[()]) -> Code[()] {
+  if not __code_has_fn_body(f) {
+    return __code_error("`grad` requires a named function or lambda")
+  }
+  params = __code_fn_params(f)
+  if params.size == 0 {
+    return __code_error("`grad` requires a function with at least one parameter")
+  }
+  ret_ty = __code_fn_return(f)
+  ret_kind = __code_type_kind(ret_ty)
+  if ret_kind != "f32" and ret_kind != "f64" {
+    return __code_error("`grad` requires a function returning `f32` or `f64`")
+  }
+  body = __code_fn_body(f)
+  (p0_name, p0_ty) = params[0]
+  mut tape = Tape(next_slot: 0, next_tmp: 0, bindings: [], ops: [])
+  p0_sym = make_param_sym(__code_var(p0_name), p0_ty, mut tape, 64)
+  num_leaves = tape.next_slot
+  mut env: List[(str, SymVal)] = []
+  push(mut env, (p0_name, p0_sym))
+  loop i in 1..params.size {
+    (pn, pt) = params[i]
+    csym = make_const_sym(__code_var(pn), pt, mut tape, 64)
+    push(mut env, (pn, csym))
+  }
+  out_sym = diff_expr(body, env, num_leaves, mut tape, 256)
+  grad_code = finish_reverse(out_sym, p0_ty, num_leaves, false, tape)
+  typed_grad = __code_bind_typed("__ad_one", ret_ty, __code_lit_float("1.0"), grad_code)
+  __code_fn(params, p0_ty, typed_grad)
+}
+
+fn build_value_and_grad(x: Code[()], f: Code[()]) -> Code[()] {
+  if not __code_has_fn_body(f) {
+    return __code_error("`value_and_grad` requires a named function or lambda")
+  }
+  params = __code_fn_params(f)
+  if params.size != 1 {
+    return __code_error("`value_and_grad` requires a function of one parameter")
+  }
+  ret_ty = __code_fn_return(f)
+  ret_kind = __code_type_kind(ret_ty)
+  if ret_kind != "f32" and ret_kind != "f64" {
+    return __code_error("`value_and_grad` requires a function returning `f32` or `f64`")
+  }
+  body = __code_fn_body(f)
+  (p0_name, p0_ty) = params[0]
+  mut tape = Tape(next_slot: 0, next_tmp: 0, bindings: [], ops: [])
+  p0_var = fresh_tmp(mut tape, x)
+  push(mut tape.bindings, .single((p0_var, x)))
+  p0_sym = make_param_sym(__code_var(p0_var), p0_ty, mut tape, 64)
+  num_leaves = tape.next_slot
+  mut env: List[(str, SymVal)] = []
+  push(mut env, (p0_name, p0_sym))
+  out_sym = diff_expr(body, env, num_leaves, mut tape, 256)
+  res_code = finish_reverse(out_sym, p0_ty, num_leaves, true, tape)
+  __code_bind_typed("__ad_one", ret_ty, __code_lit_float("1.0"), res_code)
+}
+
+fn fresh_tmp(tape: mut Tape, _ctx: Code[()]) -> str {
+  id = tape.next_tmp
+  if id < 1000000000 {
+    tape.next_tmp = id + 1
+  }
+  "__ad_t{id}"
+}
+
+fn alloc_slot(tape: mut Tape, _ctx: Code[()]) -> Nat {
+  id = tape.next_slot
+  if id < 1000000000 {
+    tape.next_slot = id + 1
+  }
+  id
+}
+
+fn clone_sym(sym: SymVal, _ctx: Code[()], fuel: Nat) -> SymVal
+  decreases fuel
+{
+  if fuel == 0 {
+    return .const_val(_ctx)
+  }
+  match sym {
+    .scalar((slot, c)) { .scalar((slot, c)) }
+    .const_val(c) { .const_val(c) }
+    .struct_val((sname, fields)) {
+      mut entries: List[(str, SymVal)] = []
+      loop i in 0..fields.size {
+        (fn_name, fval) = fields[i]
+        cloned = clone_sym(fval, _ctx, fuel - 1)
+        push(mut entries, (fn_name, cloned))
+      }
+      .struct_val((sname, entries))
+    }
+    .tuple_val(items) {
+      mut copied: List[SymVal] = []
+      loop i in 0..items.size {
+        cloned = clone_sym(items[i], _ctx, fuel - 1)
+        push(mut copied, take cloned)
+      }
+      .tuple_val(copied)
+    }
+  }
+}
+
+fn clone_op(op: TapeOp, _ctx: Code[()]) -> TapeOp {
+  match op {
+    .add((slot, sa, sb)) { .add((slot, sa, sb)) }
+    .sub((slot, sa, sb)) { .sub((slot, sa, sb)) }
+    .mul((slot, sa, sb, ca, cb)) { .mul((slot, sa, sb, ca, cb)) }
+    .div((slot, sa, sb, ca, cb)) { .div((slot, sa, sb, ca, cb)) }
+    .linear((slot, partials)) {
+      mut copied: List[Code[()]] = []
+      loop i in 0..partials.size {
+        push(mut copied, partials[i])
+      }
+      .linear((slot, copied))
+    }
+  }
+}
+
+// Flattens the differentiated parameter into scalar leaf slots on the tape.
+fn make_param_sym(expr: Code[()], ty: str, tape: mut Tape, fuel: Nat) -> SymVal
+  decreases fuel
+{
+  if fuel == 0 {
+    return .const_val(expr)
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" or kind == "f64" {
+    slot = alloc_slot(mut tape, expr)
+    return .scalar((.some(slot), expr))
+  }
+  if kind == "struct" {
+    sname = __code_type_name(ty)
+    fields = __code_type_fields(ty)
+    mut entries: List[(str, SymVal)] = []
+    loop i in 0..fields.size {
+      (fname, fty) = fields[i]
+      fexpr = __code_field(expr, fname)
+      fsym = make_param_sym(fexpr, fty, mut tape, fuel - 1)
+      push(mut entries, (fname, fsym))
+    }
+    return .struct_val((sname, entries))
+  }
+  if kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut elem_names: List[str] = []
+    loop _ in 0..fields.size {
+      ename = fresh_tmp(mut tape, expr)
+      push(mut elem_names, ename)
+    }
+    mut bind_names: List[str] = []
+    loop i in 0..elem_names.size {
+      push(mut bind_names, elem_names[i])
+    }
+    push(mut tape.bindings, .tuple((bind_names, expr)))
+    mut items: List[SymVal] = []
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      if i < elem_names.size {
+        fsym = make_param_sym(__code_var(elem_names[i]), fty, mut tape, fuel - 1)
+        push(mut items, take fsym)
+      }
+    }
+    return .tuple_val(items)
+  }
+  .const_val(expr)
+}
+
+// Wraps a non-differentiated parameter (or struct/tuple of constants) with no tape slots.
+fn make_const_sym(expr: Code[()], ty: str, tape: mut Tape, fuel: Nat) -> SymVal
+  decreases fuel
+{
+  if fuel == 0 {
+    return .const_val(expr)
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" or kind == "f64" {
+    return .scalar((.none, expr))
+  }
+  if kind == "struct" {
+    sname = __code_type_name(ty)
+    fields = __code_type_fields(ty)
+    mut entries: List[(str, SymVal)] = []
+    loop i in 0..fields.size {
+      (fname, fty) = fields[i]
+      fexpr = __code_field(expr, fname)
+      fsym = make_const_sym(fexpr, fty, mut tape, fuel - 1)
+      push(mut entries, (fname, fsym))
+    }
+    return .struct_val((sname, entries))
+  }
+  if kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut elem_names: List[str] = []
+    loop _ in 0..fields.size {
+      ename = fresh_tmp(mut tape, expr)
+      push(mut elem_names, ename)
+    }
+    mut bind_names: List[str] = []
+    loop i in 0..elem_names.size {
+      push(mut bind_names, elem_names[i])
+    }
+    push(mut tape.bindings, .tuple((bind_names, expr)))
+    mut items: List[SymVal] = []
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      if i < elem_names.size {
+        fsym = make_const_sym(__code_var(elem_names[i]), fty, mut tape, fuel - 1)
+        push(mut items, take fsym)
+      }
+    }
+    return .tuple_val(items)
+  }
+  .const_val(expr)
+}
+
+fn sym_to_code(sym: SymVal, fuel: Nat) -> Code[()]
+  decreases fuel
+{
+  if fuel == 0 {
+    return __code_lit_float("0.0")
+  }
+  match sym {
+    .scalar((_, c)) { c }
+    .const_val(c) { c }
+    .struct_val((sname, fields)) {
+      mut pairs: List[(str, Code[()])] = []
+      loop i in 0..fields.size {
+        (fn_name, fval) = fields[i]
+        push(mut pairs, (fn_name, sym_to_code(fval, fuel - 1)))
+      }
+      __code_struct(sname, pairs)
+    }
+    .tuple_val(items) {
+      mut codes: List[Code[()]] = []
+      loop i in 0..items.size {
+        push(mut codes, sym_to_code(items[i], fuel - 1))
+      }
+      __code_tuple(codes)
+    }
+  }
+}
+
+fn env_to_subst(env: List[(str, SymVal)], _ctx: Code[()]) -> List[(str, Code[()])] {
+  mut pairs: List[(str, Code[()])] = []
+  loop i in 0..env.size {
+    (name, sym) = env[i]
+    push(mut pairs, (name, sym_to_code(sym, 64)))
+  }
+  pairs
+}
+
+fn lookup_env(env: List[(str, SymVal)], name: str, ctx: Code[()]) -> Option[SymVal] {
+  loop k in 0..env.size {
+    idx = env.size - 1 - k
+    (n, v) = env[idx]
+    if n == name {
+      cloned = clone_sym(v, ctx, 64)
+      return .some(cloned)
+    }
+  }
+  .none
+}
+
+fn copy_env(env: List[(str, SymVal)], ctx: Code[()]) -> List[(str, SymVal)] {
+  mut copied: List[(str, SymVal)] = []
+  loop i in 0..env.size {
+    (n, v) = env[i]
+    cloned = clone_sym(v, ctx, 64)
+    push(mut copied, (n, cloned))
+  }
+  copied
+}
+
+fn copy_ops(ops: List[TapeOp], ctx: Code[()]) -> List[TapeOp] {
+  mut copied: List[TapeOp] = []
+  loop i in 0..ops.size {
+    op = clone_op(ops[i], ctx)
+    push(mut copied, take op)
+  }
+  copied
+}
+
+fn as_scalar(sym: SymVal, _ctx: Code[()]) -> (Option[Nat], Code[()]) {
+  match sym {
+    .scalar((slot, c)) { (slot, c) }
+    .const_val(c) { (.none, c) }
+    _ { (.none, sym_to_code(sym, 64)) }
+  }
+}
+
+fn read_sym_field(sym: SymVal, field: str, ctx: Code[()]) -> SymVal {
+  match sym {
+    .struct_val((_, fields)) {
+      loop i in 0..fields.size {
+        (fn_name, fval) = fields[i]
+        if fn_name == field {
+          return clone_sym(fval, ctx, 64)
+        }
+      }
+      .const_val(__code_field(sym_to_code(sym, 64), field))
+    }
+    .tuple_val(items) {
+      loop i in 0..items.size {
+        if "{i}" == field {
+          return clone_sym(items[i], ctx, 64)
+        }
+      }
+      .const_val(__code_field(sym_to_code(sym, 64), field))
+    }
+    .const_val(c) {
+      .const_val(__code_field(c, field))
+    }
+    .scalar((_, c)) {
+      .const_val(__code_field(c, field))
+    }
+  }
+}
+
+// Normalizes the parser's integer `0` in `0 - x` (from unary `-x`) into `0.0`
+// so float operators never mix an integer literal with `f32`/`f64`.
+fn normalize_float_zero(c: Code[()]) -> Code[()] {
+  if __code_kind(c) == "literal" and __code_label(c) == "0" {
+    __code_lit_float("0.0")
+  } else {
+    c
+  }
+}
+
+// Forward-pass symbolic evaluation of a checked core term, recording
+// differentiable scalar operations onto `tape`.
+fn diff_expr(
+  expr: Code[()],
+  env: List[(str, SymVal)],
+  num_leaves: Nat,
+  tape: mut Tape,
+  fuel: Nat,
+) -> SymVal
+  decreases fuel
+{
+  if fuel == 0 {
+    return .const_val(expr)
+  }
+  kind = __code_kind(expr)
+  label = __code_label(expr)
+
+  if kind == "literal" {
+    return .scalar((.none, expr))
+  }
+
+  if kind == "name" {
+    match lookup_env(env, label, expr) {
+      .some(v) { return clone_sym(v, expr, 64) }
+      .none { return .const_val(expr) }
+    }
+  }
+
+  if kind == "bind" {
+    args = __code_args(expr)
+    if args.size == 2 {
+      rhs_sym = diff_expr(args[0], env, num_leaves, mut tape, fuel - 1)
+      mut next_env = copy_env(env, expr)
+      dnames = __code_destructure_names(expr)
+      if dnames.size > 0 {
+        match rhs_sym {
+          .tuple_val(items) {
+            loop i in 0..dnames.size {
+              if dnames[i] != "_" and i < items.size {
+                cloned = clone_sym(items[i], expr, 64)
+                push(mut next_env, (dnames[i], cloned))
+              }
+            }
+          }
+          _ { }
+        }
+      } else if label != "_" and label != "" {
+        push(mut next_env, (label, rhs_sym))
+      }
+      res = diff_expr(args[1], next_env, num_leaves, mut tape, fuel - 1)
+      return res
+    }
+    return .const_val(expr)
+  }
+
+  if kind == "field" {
+    args = __code_args(expr)
+    if args.size == 1 {
+      target_sym = diff_expr(args[0], env, num_leaves, mut tape, fuel - 1)
+      return read_sym_field(target_sym, label, expr)
+    }
+    return .const_val(expr)
+  }
+
+  if kind == "make" {
+    if label == "tuple" {
+      args = __code_args(expr)
+      mut items: List[SymVal] = []
+      loop i in 0..args.size {
+        item = diff_expr(args[i], env, num_leaves, mut tape, fuel - 1)
+        push(mut items, take item)
+      }
+      return .tuple_val(items)
+    }
+    fields = __code_make_fields(expr)
+    if fields.size > 0 {
+      mut entries: List[(str, SymVal)] = []
+      loop i in 0..fields.size {
+        (fname, fexpr) = fields[i]
+        fsym = diff_expr(fexpr, env, num_leaves, mut tape, fuel - 1)
+        push(mut entries, (fname, fsym))
+      }
+      return .struct_val((label, entries))
+    }
+    return .const_val(expr)
+  }
+
+  if kind == "call" {
+    if label == "+" or label == "-" or label == "*" or label == "/" {
+      args = __code_args(expr)
+      if args.size == 2 {
+        lhs_sym = diff_expr(args[0], env, num_leaves, mut tape, fuel - 1)
+        rhs_sym = diff_expr(args[1], env, num_leaves, mut tape, fuel - 1)
+        (sa, ca_raw) = as_scalar(lhs_sym, expr)
+        (sb, cb_raw) = as_scalar(rhs_sym, expr)
+        ca = normalize_float_zero(ca_raw)
+        cb = normalize_float_zero(cb_raw)
+        val_expr = __code_binop(label, ca, cb)
+        both_const = match (sa, sb) {
+          (.none, .none) { true }
+          _ { false }
+        }
+        if both_const {
+          return .scalar((.none, val_expr))
+        }
+        slot = alloc_slot(mut tape, expr)
+        vname = fresh_tmp(mut tape, expr)
+        push(mut tape.bindings, .single((vname, val_expr)))
+        vref = __code_var(vname)
+        if label == "+" {
+          push(mut tape.ops, .add((slot, sa, sb)))
+        } else if label == "-" {
+          push(mut tape.ops, .sub((slot, sa, sb)))
+        } else if label == "*" {
+          push(mut tape.ops, .mul((slot, sa, sb, ca, cb)))
+        } else {
+          push(mut tape.ops, .div((slot, sa, sb, ca, cb)))
+        }
+        return .scalar((.some(slot), vref))
+      }
+    }
+
+    if __code_has_fn_body(expr) {
+      fn_params = __code_fn_params(expr)
+      fn_body = __code_fn_body(expr)
+      call_args = __code_args(expr)
+      mut callee_env: List[(str, SymVal)] = []
+      loop i in 0..fn_params.size {
+        (pname, _) = fn_params[i]
+        if i < call_args.size {
+          arg_sym = diff_expr(call_args[i], env, num_leaves, mut tape, fuel - 1)
+          push(mut callee_env, (pname, arg_sym))
+        }
+      }
+      res = diff_expr(fn_body, callee_env, num_leaves, mut tape, fuel - 1)
+      return res
+    }
+
+    return .const_val(__code_subst(expr, env_to_subst(env, expr)))
+  }
+
+  if kind == "match" {
+    args = __code_args(expr)
+    arm_bodies = __code_match_bodies(expr)
+    if args.size == 1 and arm_bodies.size > 0 {
+      scrut = __code_subst(args[0], env_to_subst(env, expr))
+      mut new_bodies: List[Code[()]] = []
+      mut max_tmp = tape.next_tmp
+      loop i in 0..arm_bodies.size {
+        copied_ops = copy_ops(tape.ops, expr)
+        mut branch_tape = Tape(
+          next_slot: tape.next_slot,
+          next_tmp: max_tmp,
+          bindings: [],
+          ops: copied_ops,
+        )
+        branch_out = diff_expr(arm_bodies[i], env, num_leaves, mut branch_tape, fuel - 1)
+        branch_code = build_branch_result(branch_out, num_leaves, branch_tape, expr)
+        if branch_tape.next_tmp > max_tmp {
+          max_tmp = branch_tape.next_tmp
+        }
+        push(mut new_bodies, branch_code)
+      }
+      tape.next_tmp = max_tmp
+      match_code = __code_with_match_bodies(expr, scrut, new_bodies)
+      val_name = fresh_tmp(mut tape, expr)
+      mut tup_names: List[str] = []
+      push(mut tup_names, val_name)
+      mut partials: List[Code[()]] = []
+      loop _ in 0..num_leaves {
+        pname = fresh_tmp(mut tape, expr)
+        push(mut tup_names, pname)
+        push(mut partials, __code_var(pname))
+      }
+      push(mut tape.bindings, .tuple((tup_names, match_code)))
+      slot = alloc_slot(mut tape, expr)
+      push(mut tape.ops, .linear((slot, partials)))
+      return .scalar((.some(slot), __code_var(val_name)))
+    }
+    return .const_val(expr)
+  }
+
+  .const_val(__code_subst(expr, env_to_subst(env, expr)))
+}
+
+// Emits `(branch_val, d_leaf_0, ..., d_leaf_{k-1})` for a single `if`/`match` arm.
+fn build_branch_result(
+  out_sym: SymVal,
+  num_leaves: Nat,
+  tape: Tape,
+  ctx: Code[()],
+) -> Code[()] {
+  (out_slot, out_code) = as_scalar(out_sym, ctx)
+  (rev_bindings, leaf_adjs) = run_reverse_sweep(out_slot, num_leaves, tape, ctx)
+  mut items: List[Code[()]] = []
+  push(mut items, out_code)
+  loop j in 0..leaf_adjs.size {
+    push(mut items, leaf_adjs[j])
+  }
+  mut result = __code_tuple(items)
+  result = wrap_simple_bindings(rev_bindings, result)
+  wrap_bindings(tape.bindings, result)
+}
+
+// Runs the reverse sweep and wraps all forward and backward bindings around
+// either `grad` (when `want_value == false`) or `(value, grad)` (when true).
+fn finish_reverse(
+  out_sym: SymVal,
+  param_ty: str,
+  num_leaves: Nat,
+  want_value: bool,
+  tape: Tape,
+) -> Code[()] {
+  ctx = sym_to_code(out_sym, 64)
+  (out_slot, out_code) = as_scalar(out_sym, ctx)
+  (rev_bindings, leaf_adjs) = run_reverse_sweep(out_slot, num_leaves, tape, ctx)
+  (grad_expr, _) = rebuild_grad(param_ty, leaf_adjs, 0, ctx, 64)
+  mut body = if want_value {
+    mut pair: List[Code[()]] = []
+    push(mut pair, out_code)
+    push(mut pair, grad_expr)
+    __code_tuple(pair)
+  } else {
+    grad_expr
+  }
+  body = wrap_simple_bindings(rev_bindings, body)
+  wrap_bindings(tape.bindings, body)
+}
+
+// Sweeps the tape backward from `out_slot` with seed adjoint `__ad_one`, returning
+// `(backward_bindings, leaf_adjs)` where `leaf_adjs[j]` is `d(out)/d(leaf_j)`.
+fn run_reverse_sweep(
+  out_slot: Option[Nat],
+  num_leaves: Nat,
+  tape: Tape,
+  ctx: Code[()],
+) -> (List[(str, Code[()])], List[Code[()]]) {
+  mut adjs: List[Option[Code[()]]] = []
+  loop _ in 0..tape.next_slot {
+    push(mut adjs, .none)
+  }
+  match out_slot {
+    .some(s) {
+      if s < adjs.size {
+        adjs[s] = .some(__code_var("__ad_one"))
+      }
+    }
+    .none { }
+  }
+  mut rev_bindings: List[(str, Code[()])] = []
+  mut adj_id: Nat = 0
+  loop k in 0..tape.ops.size {
+    idx = tape.ops.size - 1 - k
+    op = clone_op(tape.ops[idx], ctx)
+    match op {
+      .add((slot, sa, sb)) {
+        match get_adj(adjs, slot, ctx) {
+          .some(g) {
+            d = bind_adj(g, mut adj_id, mut rev_bindings)
+            add_to_adj(mut adjs, sa, d)
+            add_to_adj(mut adjs, sb, d)
+          }
+          .none { }
+        }
+      }
+      .sub((slot, sa, sb)) {
+        match get_adj(adjs, slot, ctx) {
+          .some(g) {
+            d = bind_adj(g, mut adj_id, mut rev_bindings)
+            add_to_adj(mut adjs, sa, d)
+            sub_from_adj(mut adjs, sb, d)
+          }
+          .none { }
+        }
+      }
+      .mul((slot, sa, sb, ca, cb)) {
+        match get_adj(adjs, slot, ctx) {
+          .some(g) {
+            d = bind_adj(g, mut adj_id, mut rev_bindings)
+            add_to_adj(mut adjs, sa, __code_binop("*", d, cb))
+            add_to_adj(mut adjs, sb, __code_binop("*", d, ca))
+          }
+          .none { }
+        }
+      }
+      .div((slot, sa, sb, ca, cb)) {
+        match get_adj(adjs, slot, ctx) {
+          .some(g) {
+            d = bind_adj(g, mut adj_id, mut rev_bindings)
+            add_to_adj(mut adjs, sa, __code_binop("/", d, cb))
+            denom = __code_binop("*", cb, cb)
+            numer = __code_binop("*", d, ca)
+            sub_from_adj(mut adjs, sb, __code_binop("/", numer, denom))
+          }
+          .none { }
+        }
+      }
+      .linear((slot, partials)) {
+        match get_adj(adjs, slot, ctx) {
+          .some(g) {
+            d = bind_adj(g, mut adj_id, mut rev_bindings)
+            loop j in 0..partials.size {
+              add_to_adj(mut adjs, .some(j), __code_binop("*", d, partials[j]))
+            }
+          }
+          .none { }
+        }
+      }
+    }
+  }
+  mut leaves: List[Code[()]] = []
+  loop j in 0..num_leaves {
+    leaf = match get_adj(adjs, j, ctx) {
+      .some(c) { c }
+      .none { __code_lit_float("0.0") }
+    }
+    push(mut leaves, leaf)
+  }
+  (rev_bindings, leaves)
+}
+
+fn get_adj(adjs: List[Option[Code[()]]], slot: Nat, _ctx: Code[()]) -> Option[Code[()]] {
+  if slot < adjs.size {
+    adjs[slot]
+  } else {
+    .none
+  }
+}
+
+// Binds non-trivial adjoint expressions to a fresh local variable to avoid
+// duplicating work on shared nodes, while keeping bare literals/vars inline.
+fn bind_adj(
+  g: Code[()],
+  adj_id: mut Nat,
+  rev_bindings: mut List[(str, Code[()])],
+) -> Code[()] {
+  k = __code_kind(g)
+  if k == "literal" or k == "name" {
+    return g
+  }
+  id = adj_id
+  if id < 1000000000 {
+    adj_id = id + 1
+  }
+  dname = "__ad_d{id}"
+  push(mut rev_bindings, (dname, g))
+  __code_var(dname)
+}
+
+fn add_to_adj(adjs: mut List[Option[Code[()]]], slot: Option[Nat], delta: Code[()]) {
+  match slot {
+    .some(s) {
+      if s < adjs.size {
+        adjs[s] = match adjs[s] {
+          .some(prev) { .some(__code_binop("+", prev, delta)) }
+          .none { .some(delta) }
+        }
+      }
+    }
+    .none { }
+  }
+}
+
+fn sub_from_adj(adjs: mut List[Option[Code[()]]], slot: Option[Nat], delta: Code[()]) {
+  match slot {
+    .some(s) {
+      if s < adjs.size {
+        adjs[s] = match adjs[s] {
+          .some(prev) { .some(__code_binop("-", prev, delta)) }
+          .none { .some(__code_binop("-", __code_lit_float("0.0"), delta)) }
+        }
+      }
+    }
+    .none { }
+  }
+}
+
+// Reconstructs a gradient value of type `ty` from flattened leaf adjoints.
+fn rebuild_grad(
+  ty: str,
+  leaves: List[Code[()]],
+  offset: Nat,
+  ctx: Code[()],
+  fuel: Nat,
+) -> (Code[()], Nat)
+  decreases fuel
+{
+  if fuel == 0 {
+    return (__code_lit_float("0.0"), offset)
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" or kind == "f64" {
+    val = if offset < leaves.size {
+      leaves[offset]
+    } else {
+      __code_lit_float("0.0")
+    }
+    next_off = if offset < 1000000000 { offset + 1 } else { offset }
+    return (val, next_off)
+  }
+  if kind == "struct" {
+    sname = __code_type_name(ty)
+    fields = __code_type_fields(ty)
+    mut cur = offset
+    mut pairs: List[(str, Code[()])] = []
+    loop i in 0..fields.size {
+      (fname, fty) = fields[i]
+      (fcode, next_cur) = rebuild_grad(fty, leaves, cur, ctx, fuel - 1)
+      cur = next_cur
+      push(mut pairs, (fname, fcode))
+    }
+    return (__code_struct(sname, pairs), cur)
+  }
+  if kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut cur = offset
+    mut items: List[Code[()]] = []
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      (fcode, next_cur) = rebuild_grad(fty, leaves, cur, ctx, fuel - 1)
+      cur = next_cur
+      push(mut items, fcode)
+    }
+    return (__code_tuple(items), cur)
+  }
+  (__code_lit_float("0.0"), offset)
+}
+
+fn wrap_simple_bindings(bindings: List[(str, Code[()])], body: Code[()]) -> Code[()] {
+  mut cur = body
+  loop k in 0..bindings.size {
+    idx = bindings.size - 1 - k
+    (name, val) = bindings[idx]
+    cur = __code_bind(name, val, cur)
+  }
+  cur
+}
+
+fn wrap_bindings(bindings: List[Binding], body: Code[()]) -> Code[()] {
+  mut cur = body
+  loop k in 0..bindings.size {
+    idx = bindings.size - 1 - k
+    match bindings[idx] {
+      .single((name, val)) {
+        cur = __code_bind(name, val, cur)
+      }
+      .tuple((names, val)) {
+        cur = __code_bind_tuple(names, val, cur)
+      }
+    }
+  }
+  cur
+}
