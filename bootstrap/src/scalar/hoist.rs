@@ -11,9 +11,11 @@
 //! may execute zero times or only guard a division on a condition inside the
 //! loop.
 
+use std::collections::HashMap;
+
 use super::common::dominated;
 use super::graph::{self, jumps, jumps_mut};
-use super::{Binary, Block, End, Function, Instruction, Jump, Op, Program, Value};
+use super::{Binary, Block, Constant, End, Function, Instruction, Jump, Op, Program, Type, Value};
 
 /// The program with provably pure, non-trapping loop-invariant instructions
 /// hoisted before each natural loop's header.
@@ -91,12 +93,25 @@ struct NaturalLoop {
     body: Vec<usize>,
 }
 
-fn hoisted(mut f: Function) -> Function {
+struct LoopInfo {
+    loops: Vec<NaturalLoop>,
+    parent_loop: Vec<Option<usize>>,
+    all_preds: Vec<Vec<usize>>,
+    dom_in: Vec<usize>,
+    rpo_pos: Vec<usize>,
+    loop_stamp: Vec<u32>,
+    stamp: u32,
+}
+
+/// Discovers all reducible natural loops in `f`, sorted outermost-first so
+/// iterating in reverse visits loops innermost-first. Returns `None` if `f`
+/// has no reducible natural loops.
+fn find_loops(f: &Function) -> Option<LoopInfo> {
     let n = f.blocks.len();
     if n <= 1 {
-        return f;
+        return None;
     }
-    let order = graph::reverse_postorder(&f);
+    let order = graph::reverse_postorder(f);
     let mut rpo_pos = vec![usize::MAX; n];
     for (pos, &b) in order.iter().enumerate() {
         rpo_pos[b] = pos;
@@ -108,10 +123,10 @@ fn hoisted(mut f: Function) -> Function {
             .any(|j| rpo_pos[j.block] <= rpo_pos[b])
     });
     if !has_backedge {
-        return f;
+        return None;
     }
 
-    let children = dominated(&f);
+    let children = dominated(f);
     let mut dom_in = vec![0usize; n];
     let mut dom_out = vec![0usize; n];
     let mut dom_depth = vec![0usize; n];
@@ -154,7 +169,7 @@ fn hoisted(mut f: Function) -> Function {
         }
     }
     if headers.is_empty() {
-        return f;
+        return None;
     }
 
     // Build deduplicated predecessor lists: reachable predecessors for loop
@@ -211,11 +226,11 @@ fn hoisted(mut f: Function) -> Function {
         }
     }
     if loops.is_empty() {
-        return f;
+        return None;
     }
 
-    // Sort outermost-first to build the loop nesting tree, then process in
-    // reverse (innermost-first).
+    // Sort outermost-first to build the loop nesting tree, then callers
+    // process in reverse (innermost-first).
     loops.sort_by_key(|l| (dom_depth[l.header], rpo_pos[l.header]));
     let mut block_loop: Vec<Option<usize>> = vec![None; n];
     let mut parent_loop: Vec<Option<usize>> = vec![None; loops.len()];
@@ -225,6 +240,121 @@ fn hoisted(mut f: Function) -> Function {
             block_loop[b] = Some(i);
         }
     }
+
+    Some(LoopInfo {
+        loops,
+        parent_loop,
+        all_preds,
+        dom_in,
+        rpo_pos,
+        loop_stamp,
+        stamp,
+    })
+}
+
+/// Whether the unique outside predecessor of a loop header can be reused as
+/// its preheader directly without creating a new block.
+fn can_reuse_preheader(f: &Function, dom_in: &[usize], outside_preds: &[usize]) -> bool {
+    outside_preds.len() == 1
+        && dom_in[outside_preds[0]] != 0
+        && matches!(f.blocks[outside_preds[0]].end, End::Jump(_))
+}
+
+/// Places `hoisted_insts` into the loop's preheader (reusing the unique
+/// outside predecessor if possible, otherwise creating a new preheader block).
+/// Returns `(preheader_block, added_param_count)`.
+fn place_in_preheader(
+    f: &mut Function,
+    info: &mut LoopInfo,
+    loop_idx: usize,
+    outside_preds: &[usize],
+    hoisted_insts: Vec<Instruction>,
+    rpo_key: &mut Vec<(usize, usize)>,
+    next_sub: &mut usize,
+) -> (usize, usize) {
+    let header = info.loops[loop_idx].header;
+    if can_reuse_preheader(f, &info.dom_in, outside_preds) {
+        let preheader = outside_preds[0];
+        f.blocks[preheader].instructions.extend(hoisted_insts);
+        return (preheader, 0);
+    }
+
+    let preheader = f.blocks.len();
+    let outside_jumps: usize = outside_preds
+        .iter()
+        .map(|&p| {
+            jumps(&f.blocks[p].end)
+                .iter()
+                .filter(|j| j.block == header)
+                .count()
+        })
+        .sum();
+    let (block, added_params) = if outside_jumps == 1 {
+        let mut forwarded_args = Vec::new();
+        for j in jumps_mut(&mut f.blocks[outside_preds[0]].end) {
+            if j.block == header {
+                j.block = preheader;
+                forwarded_args = std::mem::take(&mut j.args);
+                break;
+            }
+        }
+        (
+            Block {
+                params: Vec::new(),
+                instructions: hoisted_insts,
+                end: End::Jump(Jump {
+                    block: header,
+                    args: forwarded_args,
+                }),
+            },
+            0,
+        )
+    } else {
+        let mut p_params = Vec::with_capacity(f.blocks[header].params.len());
+        for &hp in &f.blocks[header].params {
+            let v = Value(f.types.len());
+            f.types.push(f.types[hp.0]);
+            p_params.push(v);
+        }
+        let added = p_params.len();
+        for &p in outside_preds {
+            for j in jumps_mut(&mut f.blocks[p].end) {
+                if j.block == header {
+                    j.block = preheader;
+                }
+            }
+        }
+        (
+            Block {
+                params: p_params.clone(),
+                instructions: hoisted_insts,
+                end: End::Jump(Jump {
+                    block: header,
+                    args: p_params,
+                }),
+            },
+            added,
+        )
+    };
+    f.blocks.push(block);
+    info.dom_in.push(1);
+    info.loop_stamp.push(0);
+    rpo_key.push((info.rpo_pos[header], *next_sub));
+    *next_sub += 1;
+
+    // The new preheader lives inside every enclosing outer loop.
+    let mut cur = info.parent_loop[loop_idx];
+    while let Some(outer) = cur {
+        info.loops[outer].body.push(preheader);
+        cur = info.parent_loop[outer];
+    }
+    (preheader, added_params)
+}
+
+fn hoisted(mut f: Function) -> Function {
+    let Some(mut info) = find_loops(&f) else {
+        return f;
+    };
 
     // Map each SSA value to the block that defines it.
     let mut def_block = vec![0usize; f.types.len()];
@@ -242,22 +372,23 @@ fn hoisted(mut f: Function) -> Function {
     // Topological sort key for blocks in a loop body: original blocks get
     // `(rpo_pos[b], usize::MAX)`, while newly created preheaders for `header`
     // get `(rpo_pos[header], sub)` so they sort right before `header`.
-    let mut rpo_key: Vec<(usize, usize)> = rpo_pos.iter().map(|&p| (p, usize::MAX)).collect();
+    let mut rpo_key: Vec<(usize, usize)> = info.rpo_pos.iter().map(|&p| (p, usize::MAX)).collect();
     let mut next_sub = 0usize;
     let mut hoist_stamp = vec![0u32; f.types.len()];
 
-    for i in (0..loops.len()).rev() {
-        let header = loops[i].header;
-        stamp += 1;
-        for &b in &loops[i].body {
-            loop_stamp[b] = stamp;
+    for i in (0..info.loops.len()).rev() {
+        let header = info.loops[i].header;
+        info.stamp += 1;
+        let stamp = info.stamp;
+        for &b in &info.loops[i].body {
+            info.loop_stamp[b] = stamp;
         }
 
         // Collect all outside predecessors of `header`.
-        let outside_preds: Vec<usize> = all_preds[header]
+        let outside_preds: Vec<usize> = info.all_preds[header]
             .iter()
             .copied()
-            .filter(|&p| loop_stamp[p] != stamp)
+            .filter(|&p| info.loop_stamp[p] != stamp)
             .collect();
         if outside_preds.is_empty() {
             continue;
@@ -265,9 +396,9 @@ fn hoisted(mut f: Function) -> Function {
 
         // Sort body blocks in topological (RPO) order so one forward pass
         // finds all transitively invariant instructions in dependency order.
-        loops[i].body.sort_by_key(|&b| rpo_key[b]);
+        info.loops[i].body.sort_by_key(|&b| rpo_key[b]);
 
-        let has_writes = loops[i].body.iter().any(|&b| {
+        let has_writes = info.loops[i].body.iter().any(|&b| {
             f.blocks[b].instructions.iter().any(|inst| {
                 matches!(
                     inst.op,
@@ -278,7 +409,7 @@ fn hoisted(mut f: Function) -> Function {
 
         let mut to_hoist: Vec<(usize, usize)> = Vec::new();
         let mut has_non_constant = false;
-        for &b in &loops[i].body {
+        for &b in &info.loops[i].body {
             let mut seen_trapping = false;
             for (idx, inst) in f.blocks[b].instructions.iter().enumerate() {
                 let hoistable = if safe_pure(&inst.op) {
@@ -291,7 +422,7 @@ fn hoisted(mut f: Function) -> Function {
                 let invariant = hoistable
                     && inst.op.operands().all(|v| {
                         let def = def_block[v.0];
-                        loop_stamp[def] != stamp || hoist_stamp[v.0] == stamp
+                        info.loop_stamp[def] != stamp || hoist_stamp[v.0] == stamp
                     });
                 if invariant {
                     if !matches!(inst.op, Op::Constant(_)) {
@@ -334,91 +465,163 @@ fn hoisted(mut f: Function) -> Function {
             f.blocks[b].instructions = kept;
         }
 
-        // Reuse the unique outside predecessor if it is reachable and jumps
-        // unconditionally to `header`; otherwise create a dedicated preheader.
-        let can_reuse = outside_preds.len() == 1
-            && dom_in[outside_preds[0]] != 0
-            && matches!(f.blocks[outside_preds[0]].end, End::Jump(_));
-
-        if can_reuse {
-            let preheader = outside_preds[0];
-            for inst in &hoisted_insts {
-                for &r in &inst.results {
-                    def_block[r.0] = preheader;
-                }
-            }
-            f.blocks[preheader].instructions.extend(hoisted_insts);
-        } else {
-            let preheader = f.blocks.len();
-            for inst in &hoisted_insts {
-                for &r in &inst.results {
-                    def_block[r.0] = preheader;
-                }
-            }
-            let outside_jumps: usize = outside_preds
-                .iter()
-                .map(|&p| {
-                    jumps(&f.blocks[p].end)
-                        .iter()
-                        .filter(|j| j.block == header)
-                        .count()
-                })
-                .sum();
-            let block = if outside_jumps == 1 {
-                let mut forwarded_args = Vec::new();
-                for j in jumps_mut(&mut f.blocks[outside_preds[0]].end) {
-                    if j.block == header {
-                        j.block = preheader;
-                        forwarded_args = std::mem::take(&mut j.args);
-                        break;
-                    }
-                }
-                Block {
-                    params: Vec::new(),
-                    instructions: hoisted_insts,
-                    end: End::Jump(Jump {
-                        block: header,
-                        args: forwarded_args,
-                    }),
-                }
-            } else {
-                let mut p_params = Vec::with_capacity(f.blocks[header].params.len());
-                for &hp in &f.blocks[header].params {
-                    let v = Value(f.types.len());
-                    f.types.push(f.types[hp.0]);
-                    def_block.push(preheader);
-                    hoist_stamp.push(0);
-                    p_params.push(v);
-                }
-                for &p in &outside_preds {
-                    for j in jumps_mut(&mut f.blocks[p].end) {
-                        if j.block == header {
-                            j.block = preheader;
-                        }
-                    }
-                }
-                Block {
-                    params: p_params.clone(),
-                    instructions: hoisted_insts,
-                    end: End::Jump(Jump {
-                        block: header,
-                        args: p_params,
-                    }),
-                }
-            };
-            f.blocks.push(block);
-            loop_stamp.push(0);
-            rpo_key.push((rpo_pos[header], next_sub));
-            next_sub += 1;
-
-            // The new preheader lives inside every enclosing outer loop.
-            let mut cur = parent_loop[i];
-            while let Some(outer) = cur {
-                loops[outer].body.push(preheader);
-                cur = parent_loop[outer];
-            }
+        let results: Vec<Value> = hoisted_insts
+            .iter()
+            .flat_map(|inst| inst.results.iter().copied())
+            .collect();
+        let (preheader, added_params) = place_in_preheader(
+            &mut f,
+            &mut info,
+            i,
+            &outside_preds,
+            hoisted_insts,
+            &mut rpo_key,
+            &mut next_sub,
+        );
+        for r in results {
+            def_block[r.0] = preheader;
+        }
+        for _ in 0..added_params {
+            def_block.push(preheader);
+            hoist_stamp.push(0);
         }
     }
 
     f
+}
+
+/// Hoists target-selected `Op::Constant` instructions (such as static data
+/// addresses and large immediates that cannot be embedded in instructions) out
+/// of natural loops into their preheaders, deduplicating identical
+/// `(Constant, Type)` pairs within each loop.
+///
+/// Intended to run in a backend after `rematerialized`, before register
+/// allocation. Returns the updated function and a per-value mask indicating
+/// which constant values are pinned in loop preheaders (so the backend gives
+/// them homes rather than re-materializing them inside the loop).
+pub fn hoist_constants(
+    mut f: Function,
+    should_hoist: impl Fn(&Function, usize, Value, &Constant) -> bool,
+) -> (Function, Vec<bool>) {
+    let Some(mut info) = find_loops(&f) else {
+        let n = f.types.len();
+        return (f, vec![false; n]);
+    };
+
+    let mut rpo_key: Vec<(usize, usize)> = info.rpo_pos.iter().map(|&p| (p, usize::MAX)).collect();
+    let mut next_sub = 0usize;
+    let mut hoisted = vec![false; f.types.len()];
+
+    for i in (0..info.loops.len()).rev() {
+        let header = info.loops[i].header;
+        info.stamp += 1;
+        let stamp = info.stamp;
+        for &b in &info.loops[i].body {
+            info.loop_stamp[b] = stamp;
+        }
+
+        let outside_preds: Vec<usize> = info.all_preds[header]
+            .iter()
+            .copied()
+            .filter(|&p| info.loop_stamp[p] != stamp)
+            .collect();
+        if outside_preds.is_empty() {
+            continue;
+        }
+
+        info.loops[i].body.sort_by_key(|&b| rpo_key[b]);
+
+        // Seed deduplication from the unique reused preheader so a constant
+        // already materialized there is not emitted twice.
+        let mut seen: HashMap<(Constant, Type), Value> = HashMap::new();
+        if can_reuse_preheader(&f, &info.dom_in, &outside_preds) {
+            let preheader = outside_preds[0];
+            for inst in &f.blocks[preheader].instructions {
+                if let (Op::Constant(c), [r]) = (&inst.op, &inst.results[..]) {
+                    seen.entry((*c, f.types[r.0])).or_insert(*r);
+                }
+            }
+        }
+
+        // `(block_idx, inst_idx, keep_in_preheader)` sorted by `(block_idx, inst_idx)`.
+        let mut selected: Vec<(usize, usize, bool)> = Vec::new();
+        let mut renames: HashMap<Value, Value> = HashMap::new();
+        let mut need_preheader = false;
+        for &b in &info.loops[i].body {
+            for (idx, inst) in f.blocks[b].instructions.iter().enumerate() {
+                let (Op::Constant(c), [r]) = (&inst.op, &inst.results[..]) else {
+                    continue;
+                };
+                if !hoisted[r.0] && !should_hoist(&f, b, *r, c) {
+                    continue;
+                }
+                let key = (*c, f.types[r.0]);
+                if let Some(&canonical) = seen.get(&key) {
+                    hoisted[canonical.0] = true;
+                    renames.insert(*r, canonical);
+                    selected.push((b, idx, false));
+                } else {
+                    seen.insert(key, *r);
+                    hoisted[r.0] = true;
+                    need_preheader = true;
+                    selected.push((b, idx, true));
+                }
+            }
+        }
+        if selected.is_empty() {
+            continue;
+        }
+
+        // Remove selected instructions from loop blocks, collecting those that
+        // move into the preheader.
+        let mut hoisted_insts: Vec<Instruction> = Vec::new();
+        let mut cursor = 0;
+        while cursor < selected.len() {
+            let b = selected[cursor].0;
+            let start = cursor;
+            while cursor < selected.len() && selected[cursor].0 == b {
+                cursor += 1;
+            }
+            let slice = &selected[start..cursor];
+            let mut next = 0;
+            let old = std::mem::take(&mut f.blocks[b].instructions);
+            let mut kept = Vec::with_capacity(old.len() - slice.len());
+            for (idx, inst) in old.into_iter().enumerate() {
+                if next < slice.len() && slice[next].1 == idx {
+                    if slice[next].2 {
+                        hoisted_insts.push(inst);
+                    }
+                    next += 1;
+                } else {
+                    kept.push(inst);
+                }
+            }
+            f.blocks[b].instructions = kept;
+        }
+
+        if !renames.is_empty() {
+            let by = |v: Value| renames.get(&v).copied().unwrap_or(v);
+            for &b in &info.loops[i].body {
+                for inst in &mut f.blocks[b].instructions {
+                    inst.op.rename(&by);
+                }
+                graph::rename_end(&mut f.blocks[b].end, &by);
+            }
+        }
+
+        if need_preheader {
+            let (_, added_params) = place_in_preheader(
+                &mut f,
+                &mut info,
+                i,
+                &outside_preds,
+                hoisted_insts,
+                &mut rpo_key,
+                &mut next_sub,
+            );
+            hoisted.resize(hoisted.len() + added_params, false);
+        }
+    }
+
+    (f, hoisted)
 }

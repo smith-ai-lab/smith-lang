@@ -1447,21 +1447,49 @@ fn function<S: System>(
     fail: usize,
     unwinding: Option<Unwinding>,
 ) -> (u32, Vec<(usize, usize)>) {
-    let f = &crate::scalar::rematerialized(f);
-    let constants = super::branch::constants(f);
-    let held_before = held(f, &constants, None);
-    let folded = indexed::memory(
-        f,
-        &constants,
-        &held_before,
-        Support {
-            displaced: |n, _| i32::try_from(n as i64).ok(),
-            indexed: |scale, _| matches!(scale, 1 | 2 | 4 | 8),
-            indexed_displaced: true,
-        },
-    );
-    let held = held(f, &constants, Some(&folded));
-    let allocation = alloc::allocate_kinds(f, KINDS, &held);
+    let orig_f = f;
+    let (f_owned, constants, folded, allocation) = {
+        let mut excluded: std::collections::HashSet<(Constant, Type)> =
+            std::collections::HashSet::new();
+        loop {
+            let remat = crate::scalar::rematerialized(orig_f);
+            let (cand, hoisted) = crate::scalar::hoist_constants(remat, |f, b, v, c| {
+                !excluded.contains(&(*c, f.types[v.0])) && should_hoist_constant(f, b, v, c)
+            });
+            let constants = super::branch::constants(&cand);
+            let held_before = held(&cand, &constants, None, &hoisted);
+            let folded = indexed::memory(
+                &cand,
+                &constants,
+                &held_before,
+                Support {
+                    displaced: |n, _| i32::try_from(n as i64).ok(),
+                    indexed: |scale, _| matches!(scale, 1 | 2 | 4 | 8),
+                    indexed_displaced: true,
+                },
+            );
+            let held = held(&cand, &constants, Some(&folded), &hoisted);
+            let allocation = alloc::allocate_kinds(&cand, KINDS, &held);
+            let mut spilled_any = false;
+            if excluded.is_empty() {
+                for block in &cand.blocks {
+                    for inst in &block.instructions {
+                        if let (Op::Constant(c), [r]) = (&inst.op, &inst.results[..])
+                            && hoisted[r.0]
+                            && matches!(allocation.homes[r.0], Home::Frame(_))
+                        {
+                            excluded.insert((*c, cand.types[r.0]));
+                            spilled_any = true;
+                        }
+                    }
+                }
+            }
+            if !spilled_any {
+                break (cand, constants, folded, allocation);
+            }
+        }
+    };
+    let f = &f_owned;
     let passed = [REGISTERS.passed, FLOAT_REGISTERS.passed];
     let below = S::RESERVED + frame::outgoing(program, f, passed);
     // The bytes of each `Frame` come after the places of the values that are
@@ -1957,13 +1985,69 @@ fn immediate(f: &Function, constants: &[Option<u64>], op: &Op) -> Option<i32> {
     }
 }
 
+/// Whether `Op::Constant(c)` producing `v` in loop block `b` would emit a
+/// `rip`-relative `lea` or a 10-byte `movabs` on every iteration and should be
+/// hoisted into the loop preheader.
+fn should_hoist_constant(f: &Function, b: usize, v: Value, c: &Constant) -> bool {
+    match c {
+        Constant::Data(_) => {
+            let block = &f.blocks[b];
+            block.instructions.iter().any(|i| {
+                !matches!(i.op, Op::Call { .. } | Op::System { .. })
+                    && i.op.operands().any(|u| u == v)
+            }) || matches!(&block.end, End::Switch { on, .. } if *on == v)
+        }
+        Constant::Int(n) => {
+            if size(f.types[v.0]) < 8 || u32::try_from(*n).is_ok() {
+                return false;
+            }
+            let fits_i32 = i32::try_from(*n as i64).is_ok();
+            let block = &f.blocks[b];
+            for i in &block.instructions {
+                for (k, u) in i.op.operands().enumerate() {
+                    if u != v {
+                        continue;
+                    }
+                    let embedded_or_call = match &i.op {
+                        Op::Binary {
+                            op:
+                                Binary::Add
+                                | Binary::Sub
+                                | Binary::And
+                                | Binary::Or
+                                | Binary::Xor
+                                | Binary::Mul,
+                            a,
+                            ..
+                        } => k == 1 && size(f.types[a.0]) == 8 && fits_i32,
+                        Op::Compare { a, .. } => k == 1 && size(f.types[a.0]) == 8 && fits_i32,
+                        Op::Store { ty, .. } => k == 1 && (size(*ty) < 8 || fits_i32),
+                        Op::Call { .. } | Op::System { .. } => true,
+                        _ => false,
+                    };
+                    if !embedded_or_call {
+                        return true;
+                    }
+                }
+            }
+            matches!(&block.end, End::Switch { on, .. } if *on == v)
+        }
+        Constant::Null | Constant::Float(_) | Constant::Vector(..) => false,
+    }
+}
+
 /// Which values that a constant gives need no register or place in the frame,
 /// as each instruction that reads one holds it: as the second operand of an
 /// instruction that can, as the value stored or chosen, or as what a jump,
 /// a call, or a return gives, which is moved there with the number. A value
 /// that anything else reads, such as an address or the place a choice is
-/// made on, has a home as any other.
-fn held(f: &Function, constants: &[Option<u64>], folded: Option<&[Vec<Folded>]>) -> Vec<bool> {
+/// made on, or a constant hoisted to a loop preheader, has a home as any other.
+fn held(
+    f: &Function,
+    constants: &[Option<u64>],
+    folded: Option<&[Vec<Folded>]>,
+    hoisted: &[bool],
+) -> Vec<bool> {
     let mut needs_a_home = vec![false; f.types.len()];
     for (b, block) in f.blocks.iter().enumerate() {
         for (n, i) in block.instructions.iter().enumerate() {
@@ -1987,7 +2071,7 @@ fn held(f: &Function, constants: &[Option<u64>], folded: Option<&[Vec<Folded>]>)
         }
     }
     (0..needs_a_home.len())
-        .map(|v| constants[v].is_some() && !needs_a_home[v])
+        .map(|v| constants[v].is_some() && !needs_a_home[v] && !hoisted[v])
         .collect()
 }
 
