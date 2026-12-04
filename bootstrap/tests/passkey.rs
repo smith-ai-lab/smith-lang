@@ -20,6 +20,10 @@ pub const ONCE: &[Test] = &[
         "passkey_challenge_uses_entropy_and_is_single_use",
         passkey_challenge_uses_entropy_and_is_single_use,
     ),
+    (
+        "passkey_enforces_security_review_invariants",
+        passkey_enforces_security_review_invariants,
+    ),
 ];
 
 // Synthetic recorded WebAuthn Level 3 ceremonies (made up for tests; no
@@ -598,6 +602,262 @@ fn main() <Entropy, Alloc> {
             "b0:3:b31:220",
             "reg_ok:7",
             "short:malformed",
+        ]
+    );
+}
+
+fn passkey_enforces_security_review_invariants() {
+    let es_att = from_hex(ES256_ATT_OBJ);
+    let ed_att = from_hex(EDDSA_ATT_OBJ);
+    let es_ad = from_hex(ES256_AUTH_DATA);
+
+    // 1. crossOrigin: true (and non-boolean) rejected in both registration and authentication.
+    let reg_cd_cross_origin = ES256_REG_CD.replace(r#""crossOrigin":false"#, r#""crossOrigin":true"#);
+    let auth_cd_cross_origin =
+        ES256_AUTH_CD.replace(r#""crossOrigin":false"#, r#""crossOrigin":true"#);
+    let reg_cd_bad_cross_origin =
+        ES256_REG_CD.replace(r#""crossOrigin":false"#, r#""crossOrigin":"false""#);
+
+    // 2. AT flag (0x40) rejected in verify_authentication (both 37-byte and with trailing bytes).
+    let mut es_ad_at_37 = es_ad.clone();
+    es_ad_at_37[32] |= 0x40;
+    let mut es_ad_at_trailing = es_ad_at_37.clone();
+    es_ad_at_trailing.extend_from_slice(&[0x00, 0x01, 0x02, 0x03]);
+
+    // 3. Valid raw 64-byte (r || s) ES256 signature rejected (ASN.1 DER required).
+    let es_sig_raw = from_hex(
+        "9d1aa8c48fd012d5dd9e6342d023638c88cb33b721cf37952deb2f23add1a9bc\
+         2713088e848c999a1877660416ca389589ddacdcce2f14cfab6a7e16c0a13f6c",
+    );
+    assert_eq!(es_sig_raw.len(), 64);
+
+    // 4a. Duplicate "fmt" key in attestationObject ("packed" then "none").
+    assert_eq!(es_att[0], 0xa3);
+    let mut att_dup_fmt = vec![0xa4];
+    // "fmt": "packed"
+    att_dup_fmt.extend_from_slice(&[0x63, b'f', b'm', b't', 0x66]);
+    att_dup_fmt.extend_from_slice(b"packed");
+    att_dup_fmt.extend_from_slice(&es_att[1..]);
+
+    // 4b. Duplicate key 3 (alg) in COSE public key map (alg = -16 then alg = -7).
+    let auth_len_idx = es_att
+        .windows(2)
+        .position(|w| w == [0x58, 0x94])
+        .unwrap()
+        + 1;
+    let cose_idx = es_att
+        .windows(5)
+        .position(|w| w == [0xa5, 0x01, 0x02, 0x03, 0x26])
+        .unwrap();
+    let mut att_dup_cose_alg = es_att.clone();
+    att_dup_cose_alg[auth_len_idx] = 0x96;
+    att_dup_cose_alg[cose_idx] = 0xa6;
+    att_dup_cose_alg.splice(cose_idx + 3..cose_idx + 3, [0x03, 0x2f]);
+
+    // 4c. Duplicate key -2 (x) in COSE public key map.
+    let x_idx = es_att
+        .windows(3)
+        .position(|w| w == [0x21, 0x58, 0x20])
+        .unwrap();
+    let mut att_dup_cose_x = es_att.clone();
+    att_dup_cose_x[auth_len_idx] = 0x94 + 35;
+    att_dup_cose_x[cose_idx] = 0xa6;
+    let mut dup_x = vec![0x21, 0x58, 0x20];
+    dup_x.extend_from_slice(&[0u8; 32]);
+    att_dup_cose_x.splice(x_idx..x_idx, dup_x);
+
+    // 5. Polish: mismatched crv for ES256 returns malformed (not algorithm).
+    let crv_idx = es_att
+        .windows(3)
+        .position(|w| w == [0x26, 0x20, 0x01])
+        .unwrap()
+        + 2;
+    let mut att_bad_crv = es_att.clone();
+    att_bad_crv[crv_idx] = 0x02;
+
+    // 6. Polish: unexpected -3 (y) on EdDSA OKP key returns malformed.
+    let ed_auth_len_idx = ed_att
+        .windows(2)
+        .position(|w| w == [0x58, 0x71])
+        .unwrap()
+        + 1;
+    let ed_cose_idx = ed_att
+        .windows(5)
+        .position(|w| w == [0xa4, 0x01, 0x01, 0x03, 0x27])
+        .unwrap();
+    let mut ed_att_with_y = ed_att.clone();
+    ed_att_with_y[ed_auth_len_idx] = 0x71 + 3;
+    ed_att_with_y[ed_cose_idx] = 0xa5;
+    // Append -3: h'00' (0x22, 0x41, 0x00) at end of COSE map.
+    ed_att_with_y.extend_from_slice(&[0x22, 0x41, 0x00]);
+
+    // 7. Polish: non-empty attStmt for "none" returns malformed (not attestation).
+    let att_stmt_idx = es_att
+        .windows(8)
+        .position(|w| w == [0x67, b'a', b't', b't', b'S', b't', b'm', b't'])
+        .unwrap()
+        + 8;
+    assert_eq!(es_att[att_stmt_idx], 0xa0);
+    let mut att_non_empty_stmt = es_att.clone();
+    att_non_empty_stmt.splice(att_stmt_idx..att_stmt_idx + 1, [0xa1, 0x61, b'x', 0x01]);
+
+    let body = format!(
+        r#"
+  es_ch0 = match challenge_from_bytes({es_reg_ch}) {{
+    .ok(c) {{ c }}
+    .err(_) {{ return }}
+  }}
+  es_pk = match verify_registration(take es_ch0, {es_reg_cd}, {es_att_obj}, rp_id: "example.com", origin: "https://example.com") {{
+    .ok(r) {{ r.public_key }}
+    .err(_) {{ return }}
+  }}
+
+  c1 = match challenge_from_bytes({es_reg_ch}) {{
+    .ok(c) {{ c }}
+    .err(_) {{ return }}
+  }}
+  match verify_registration(take c1, {reg_cd_cross_origin}, {es_att_obj}, rp_id: "example.com", origin: "https://example.com") {{
+    .ok(_) {{ print("FAIL:reg_cross_origin") }}
+    .err(e) {{ print("reg_cross_origin:{{err_tag(e)}}") }}
+  }}
+
+  c2 = match challenge_from_bytes({es_reg_ch}) {{
+    .ok(c) {{ c }}
+    .err(_) {{ return }}
+  }}
+  match verify_registration(take c2, {reg_cd_bad_cross_origin}, {es_att_obj}, rp_id: "example.com", origin: "https://example.com") {{
+    .ok(_) {{ print("FAIL:reg_bad_cross_origin") }}
+    .err(e) {{ print("reg_bad_cross_origin:{{err_tag(e)}}") }}
+  }}
+
+  a1 = match challenge_from_bytes({es_auth_ch}) {{
+    .ok(c) {{ c }}
+    .err(_) {{ return }}
+  }}
+  match verify_authentication(take a1, es_pk, {auth_cd_cross_origin}, {es_auth_data}, {es_sig}, rp_id: "example.com", origin: "https://example.com") {{
+    .ok(_) {{ print("FAIL:auth_cross_origin") }}
+    .err(e) {{ print("auth_cross_origin:{{err_tag(e)}}") }}
+  }}
+
+  a2 = match challenge_from_bytes({es_auth_ch}) {{
+    .ok(c) {{ c }}
+    .err(_) {{ return }}
+  }}
+  match verify_authentication(take a2, es_pk, {es_auth_cd}, {es_ad_at_37}, {es_sig}, rp_id: "example.com", origin: "https://example.com") {{
+    .ok(_) {{ print("FAIL:auth_at_37") }}
+    .err(e) {{ print("auth_at_37:{{err_tag(e)}}") }}
+  }}
+
+  a3 = match challenge_from_bytes({es_auth_ch}) {{
+    .ok(c) {{ c }}
+    .err(_) {{ return }}
+  }}
+  match verify_authentication(take a3, es_pk, {es_auth_cd}, {es_ad_at_trailing}, {es_sig}, rp_id: "example.com", origin: "https://example.com") {{
+    .ok(_) {{ print("FAIL:auth_at_trailing") }}
+    .err(e) {{ print("auth_at_trailing:{{err_tag(e)}}") }}
+  }}
+
+  a4 = match challenge_from_bytes({es_auth_ch}) {{
+    .ok(c) {{ c }}
+    .err(_) {{ return }}
+  }}
+  match verify_authentication(take a4, es_pk, {es_auth_cd}, {es_auth_data}, {es_sig_raw}, rp_id: "example.com", origin: "https://example.com") {{
+    .ok(_) {{ print("FAIL:auth_es_raw_sig") }}
+    .err(e) {{ print("auth_es_raw_sig:{{err_tag(e)}}") }}
+  }}
+
+  c3 = match challenge_from_bytes({es_reg_ch}) {{
+    .ok(c) {{ c }}
+    .err(_) {{ return }}
+  }}
+  match verify_registration(take c3, {es_reg_cd}, {att_dup_fmt}, rp_id: "example.com", origin: "https://example.com") {{
+    .ok(_) {{ print("FAIL:reg_dup_fmt") }}
+    .err(e) {{ print("reg_dup_fmt:{{err_tag(e)}}") }}
+  }}
+
+  c4 = match challenge_from_bytes({es_reg_ch}) {{
+    .ok(c) {{ c }}
+    .err(_) {{ return }}
+  }}
+  match verify_registration(take c4, {es_reg_cd}, {att_dup_cose_alg}, rp_id: "example.com", origin: "https://example.com") {{
+    .ok(_) {{ print("FAIL:reg_dup_cose_alg") }}
+    .err(e) {{ print("reg_dup_cose_alg:{{err_tag(e)}}") }}
+  }}
+
+  c5 = match challenge_from_bytes({es_reg_ch}) {{
+    .ok(c) {{ c }}
+    .err(_) {{ return }}
+  }}
+  match verify_registration(take c5, {es_reg_cd}, {att_dup_cose_x}, rp_id: "example.com", origin: "https://example.com") {{
+    .ok(_) {{ print("FAIL:reg_dup_cose_x") }}
+    .err(e) {{ print("reg_dup_cose_x:{{err_tag(e)}}") }}
+  }}
+
+  c6 = match challenge_from_bytes({es_reg_ch}) {{
+    .ok(c) {{ c }}
+    .err(_) {{ return }}
+  }}
+  match verify_registration(take c6, {es_reg_cd}, {att_bad_crv}, rp_id: "example.com", origin: "https://example.com") {{
+    .ok(_) {{ print("FAIL:reg_bad_crv") }}
+    .err(e) {{ print("reg_bad_crv:{{err_tag(e)}}") }}
+  }}
+
+  c7 = match challenge_from_bytes({ed_reg_ch}) {{
+    .ok(c) {{ c }}
+    .err(_) {{ return }}
+  }}
+  match verify_registration(take c7, {ed_reg_cd}, {ed_att_with_y}, rp_id: "example.com", origin: "https://example.com") {{
+    .ok(_) {{ print("FAIL:reg_ed_with_y") }}
+    .err(e) {{ print("reg_ed_with_y:{{err_tag(e)}}") }}
+  }}
+
+  c8 = match challenge_from_bytes({es_reg_ch}) {{
+    .ok(c) {{ c }}
+    .err(_) {{ return }}
+  }}
+  match verify_registration(take c8, {es_reg_cd}, {att_non_empty_stmt}, rp_id: "example.com", origin: "https://example.com") {{
+    .ok(_) {{ print("FAIL:reg_non_empty_stmt") }}
+    .err(e) {{ print("reg_non_empty_stmt:{{err_tag(e)}}") }}
+  }}
+"#,
+        es_reg_ch = slice_literal(&from_hex(ES256_REG_CH)),
+        es_reg_cd = slice_literal(ES256_REG_CD.as_bytes()),
+        es_att_obj = slice_literal(&es_att),
+        ed_reg_ch = slice_literal(&from_hex(EDDSA_REG_CH)),
+        ed_reg_cd = slice_literal(EDDSA_REG_CD.as_bytes()),
+        es_auth_ch = slice_literal(&from_hex(ES256_AUTH_CH)),
+        es_auth_cd = slice_literal(ES256_AUTH_CD.as_bytes()),
+        es_auth_data = slice_literal(&es_ad),
+        es_sig = slice_literal(&from_hex(ES256_SIG)),
+        reg_cd_cross_origin = slice_literal(reg_cd_cross_origin.as_bytes()),
+        reg_cd_bad_cross_origin = slice_literal(reg_cd_bad_cross_origin.as_bytes()),
+        auth_cd_cross_origin = slice_literal(auth_cd_cross_origin.as_bytes()),
+        es_ad_at_37 = slice_literal(&es_ad_at_37),
+        es_ad_at_trailing = slice_literal(&es_ad_at_trailing),
+        es_sig_raw = slice_literal(&es_sig_raw),
+        att_dup_fmt = slice_literal(&att_dup_fmt),
+        att_dup_cose_alg = slice_literal(&att_dup_cose_alg),
+        att_dup_cose_x = slice_literal(&att_dup_cose_x),
+        att_bad_crv = slice_literal(&att_bad_crv),
+        ed_att_with_y = slice_literal(&ed_att_with_y),
+        att_non_empty_stmt = slice_literal(&att_non_empty_stmt),
+    );
+    let lines = run_passkey_program(&body);
+    assert_eq!(
+        lines,
+        vec![
+            "reg_cross_origin:origin",
+            "reg_bad_cross_origin:malformed",
+            "auth_cross_origin:origin",
+            "auth_at_37:malformed",
+            "auth_at_trailing:malformed",
+            "auth_es_raw_sig:signature",
+            "reg_dup_fmt:malformed",
+            "reg_dup_cose_alg:malformed",
+            "reg_dup_cose_x:malformed",
+            "reg_bad_crv:malformed",
+            "reg_ed_with_y:malformed",
+            "reg_non_empty_stmt:malformed",
         ]
     );
 }
