@@ -27,14 +27,28 @@ impl<'a> Lowering<'a> {
         })
     }
 
-    /// Lowers `break`, either answering `.stop` from the block of a `loop` over
-    /// a value or recording an exit from the current `round`.
+    /// Lowers `break`, either jumping directly to the exit of a direct-exit
+    /// `loop` over a value, answering `.stop` from a general `Iterate` block,
+    /// or recording an exit from the current `round`.
     pub(super) fn break_expr(
         &mut self,
         out: &mut Out<'a>,
         expr: &'a Expr,
     ) -> (Ty, Vec<form::Value>) {
         self.drop_at(out, Site::Leave(addr(expr)));
+        if let Some(idx) = out.loops.last().expect("checked").direct_each {
+            let limits = out.direct_each[idx].limits.clone();
+            let names = self.names_now(out, &limits);
+            let block = out.current;
+            out.direct_each[idx].breaks.push(Leaving {
+                block,
+                args: Vec::new(),
+                names,
+            });
+            out.current = out.new_block();
+            out.dead.push(out.current);
+            return (Ty::Nothing, Vec::new());
+        }
         if out.loops.last().expect("checked").body {
             let stop = self.flow(out, true);
             self.leave(out, vec![stop]);
@@ -54,6 +68,7 @@ impl<'a> Lowering<'a> {
             .push((from, values));
         // What follows a `break` is reached by nothing.
         out.current = out.new_block();
+        out.dead.push(out.current);
         (Ty::Nothing, Vec::new())
     }
 
@@ -91,11 +106,17 @@ impl<'a> Lowering<'a> {
                 // in the block that is being lowered does not carry for it,
                 // as the block is not called in itself.
                 Some(Func::Each(each, frame, _)) => {
-                    let lowering = out.returns.iter().any(|r| r.of == Some(addr(*each)));
+                    let lowering = out.returns.iter().any(|r| r.of == Some(addr(*each)))
+                        || out
+                            .direct_each
+                            .iter()
+                            .any(|d| d.loop_addr == addr(*each) && d.in_body);
                     if !lowering {
                         assigned.extend(names_of(&each.body).into_iter().map(|n| (*frame, n)));
                     }
-                    if has_return(&each.body) {
+                    if has_return(&each.body)
+                        && !out.direct_each.iter().any(|d| d.loop_addr == addr(*each))
+                    {
                         assigned.push((*frame, KEPT_RAN));
                         assigned.push((*frame, KEPT_VALUE));
                     }
@@ -199,6 +220,7 @@ impl<'a> Lowering<'a> {
             carried: carried.clone(),
             leaving: Vec::new(),
             body: false,
+            direct_each: None,
         };
         let names = out.names().len();
         if let Some((name, t, _, to)) = &range {
@@ -314,6 +336,7 @@ impl<'a> Lowering<'a> {
             carried: carried.clone(),
             leaving: Vec::new(),
             body: false,
+            direct_each: None,
         };
         let names = out.names().len();
         let i = params[0];
@@ -388,8 +411,10 @@ impl<'a> Lowering<'a> {
             .map(|(n, t)| (n.clone(), t.subst(&instance.args)))
             .collect();
         let flow = Ty::Enum(defs.flow, vec![Ty::Nothing, Ty::Nothing]);
+        let direct = !self.may_suspend(&l.body)
+            && direct_each_body(&view.f.body, &params[1].0, &self.typed.drops);
         let outer = out.names().len();
-        if has_return(&l.body) {
+        if !direct && has_return(&l.body) {
             let gives = match out.returns.last().expect("checked") {
                 Returns {
                     kept: Some(kept), ..
@@ -426,6 +451,16 @@ impl<'a> Lowering<'a> {
         let hidden = (self.typed.drops.held.contains(&addr(l)))
             .then(|| (walked.ty.clone(), walked.values.clone()));
         let limits: Vec<usize> = out.frames.iter().map(Vec::len).collect();
+        if direct {
+            let return_target = out.returns.len() - 1;
+            out.direct_each.push(DirectEach {
+                loop_addr: addr(l),
+                limits: limits.clone(),
+                breaks: Vec::new(),
+                return_target,
+                in_body: false,
+            });
+        }
         out.frames.push(vec![walked, body]);
         let caller = std::mem::replace(&mut out.at, out.frames.len() - 1);
         let written = out.written;
@@ -437,77 +472,247 @@ impl<'a> Lowering<'a> {
         out.written = written;
         out.frames.pop();
         out.at = caller;
-        // What a path that leaves the loop by a `break` handed on, and the path
-        // that runs it to its end did not, is dropped where `each` is over, which
-        // it tells by the `Flow` it gives.
         let done = self.typed.drops.at.contains_key(&Site::Done(addr(l)));
-        if let (true, [flow]) = (done, &result[..]) {
-            let on = defs.case_of(defs.flow, "go").expect("a case");
-            let arms = out.switch(*flow, 2);
-            let mut ends = Vec::new();
-            for (k, &block) in arms.iter().enumerate() {
-                out.current = block;
-                if k == on {
-                    self.drop_at(out, Site::Done(addr(l)));
+        if direct {
+            // A direct-exit loop never reads the `Flow` that `each` gives, so a
+            // constant that was only built to give it is not kept.
+            if let [value] = &result[..] {
+                let value = *value;
+                let last = out.blocks[out.current].instructions.last();
+                let built = last
+                    .is_some_and(|i| i.results == [value] && matches!(i.op, form::Op::Constant(_)));
+                if built && value.0 + 1 == out.types.len() {
+                    out.blocks[out.current].instructions.pop();
+                    out.types.pop();
                 }
-                ends.push((out.current, Vec::new()));
             }
-            out.join(&[], ends);
-        }
-        // A loop reads nothing of the `Flow` that `each` gives, so a constant
-        // that was only built to give it is not kept.
-        if let ([value], false) = (&result[..], done) {
-            let value = *value;
-            let last = out.blocks[out.current].instructions.last();
-            let built =
-                last.is_some_and(|i| i.results == [value] && matches!(i.op, form::Op::Constant(_)));
-            if built && value.0 + 1 == out.types.len() {
-                out.blocks[out.current].instructions.pop();
-                out.types.pop();
+            let direct_each = out.direct_each.pop().expect("pushed");
+            let reached = !out.dead.contains(&out.current);
+            if done && reached {
+                self.drop_at(out, Site::Done(addr(l)));
             }
-        }
-        if out.names().len() > outer {
-            // The function gives what a `return` in the block kept, when
-            // one ran; when this loop is inside another `loop` over a value,
-            // it hands the kept value on to the enclosing loop and answers
-            // `.stop` to stop it as well.
-            let ran = out.names()[outer].values[0];
-            let kept = out.names()[outer + 1].values.clone();
-            let [no, yes] = out.switch(ran, 2)[..] else {
-                unreachable!("two cases")
-            };
-            let limits = out.returns.last().expect("checked").limits.clone();
-            out.current = yes;
-            let (args, names) = match out.returns.last().and_then(|r| r.kept) {
-                Some(outer_kept) => {
-                    let ran = self.truth(out, true);
-                    let stop = self.flow(out, true);
-                    let saved_ran = std::mem::replace(
-                        &mut out.frames[outer_kept.frame][outer_kept.ran].values,
-                        vec![ran],
-                    );
-                    let saved_value = std::mem::replace(
-                        &mut out.frames[outer_kept.frame][outer_kept.value].values,
-                        kept,
-                    );
-                    let names = self.names_now(out, &limits);
-                    out.frames[outer_kept.frame][outer_kept.ran].values = saved_ran;
-                    out.frames[outer_kept.frame][outer_kept.value].values = saved_value;
-                    (vec![stop], names)
+            let mut ends = direct_each.breaks;
+            if !ends.is_empty() {
+                if reached {
+                    ends.push(Leaving {
+                        block: out.current,
+                        args: Vec::new(),
+                        names: self.names_now(out, &direct_each.limits),
+                    });
                 }
-                None => (kept, self.names_now(out, &limits)),
-            };
-            let returns = out.returns.last_mut().expect("checked");
-            returns.ends.push(Leaving {
-                block: yes,
-                args,
-                names,
-            });
-            out.current = no;
-            out.names_mut().truncate(outer);
+                self.join_returns(out, &[], ends, &direct_each.limits);
+            }
+        } else {
+            // What a path that leaves the loop by a `break` handed on, and the path
+            // that runs it to its end did not, is dropped where `each` is over, which
+            // it tells by the `Flow` it gives.
+            if let (true, [flow]) = (done, &result[..]) {
+                let on = defs.case_of(defs.flow, "go").expect("a case");
+                let arms = out.switch(*flow, 2);
+                let mut ends = Vec::new();
+                for (k, &block) in arms.iter().enumerate() {
+                    out.current = block;
+                    if k == on {
+                        self.drop_at(out, Site::Done(addr(l)));
+                    }
+                    ends.push((out.current, Vec::new()));
+                }
+                out.join(&[], ends);
+            }
+            // A loop reads nothing of the `Flow` that `each` gives, so a constant
+            // that was only built to give it is not kept.
+            if let ([value], false) = (&result[..], done) {
+                let value = *value;
+                let last = out.blocks[out.current].instructions.last();
+                let built = last
+                    .is_some_and(|i| i.results == [value] && matches!(i.op, form::Op::Constant(_)));
+                if built && value.0 + 1 == out.types.len() {
+                    out.blocks[out.current].instructions.pop();
+                    out.types.pop();
+                }
+            }
+            if out.names().len() > outer {
+                // The function gives what a `return` in the block kept, when
+                // one ran; when this loop is inside another `loop` over a value,
+                // it hands the kept value on to the enclosing loop and answers
+                // `.stop` to stop it as well.
+                let ran = out.names()[outer].values[0];
+                let kept = out.names()[outer + 1].values.clone();
+                let [no, yes] = out.switch(ran, 2)[..] else {
+                    unreachable!("two cases")
+                };
+                let limits = out.returns.last().expect("checked").limits.clone();
+                out.current = yes;
+                let (args, names) = match out.returns.last().and_then(|r| r.kept) {
+                    Some(outer_kept) => {
+                        let ran = self.truth(out, true);
+                        let stop = self.flow(out, true);
+                        let saved_ran = std::mem::replace(
+                            &mut out.frames[outer_kept.frame][outer_kept.ran].values,
+                            vec![ran],
+                        );
+                        let saved_value = std::mem::replace(
+                            &mut out.frames[outer_kept.frame][outer_kept.value].values,
+                            kept,
+                        );
+                        let names = self.names_now(out, &limits);
+                        out.frames[outer_kept.frame][outer_kept.ran].values = saved_ran;
+                        out.frames[outer_kept.frame][outer_kept.value].values = saved_value;
+                        (vec![stop], names)
+                    }
+                    None => (kept, self.names_now(out, &limits)),
+                };
+                let returns = out.returns.last_mut().expect("checked");
+                returns.ends.push(Leaving {
+                    block: yes,
+                    args,
+                    names,
+                });
+                out.current = no;
+                out.names_mut().truncate(outer);
+            }
         }
         if let Some((ty, values)) = hidden {
             out.define(&held_name(l), ty, values);
         }
     }
+}
+
+/// Whether `body` of an `Iterate::each(c, param)` propagates `.stop` directly
+/// with no local cleanup of its own: every use of `param` is either
+/// `match param(arg) { .stop { return .stop } .go { ... } }` or `try param(arg)`
+/// with no drops on the `.stop` arm or its `return`, and `body` has no other
+/// `return`.
+fn direct_each_body(body: &[Stmt], param: &str, drops: &crate::check::ownership::Drops) -> bool {
+    fn has_drops(drops: &crate::check::ownership::Drops, site: Site) -> bool {
+        drops.at.get(&site).is_some_and(|v| !v.is_empty())
+    }
+    fn is_param_call<'a>(e: &'a Expr, param: &str) -> Option<&'a Call> {
+        let Expr::Call(c) = e else { return None };
+        (c.callee == param && c.through.is_none() && c.qualifier.is_none()).then_some(c)
+    }
+    fn stmts(body: &[Stmt], param: &str, drops: &crate::check::ownership::Drops) -> bool {
+        body.iter().all(|s| match s {
+            Stmt::Define { value, .. }
+            | Stmt::Destructure { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::Expr(value) => expr(value, param, drops),
+        })
+    }
+    fn expr(e: &Expr, param: &str, drops: &crate::check::ownership::Drops) -> bool {
+        match e {
+            Expr::Match(m) => {
+                // `try param(arg)` desugars to `match Try::split(param(arg)) { .go(v) { v } .stop(s) { return s } }`.
+                if matches!(m.form, Form::Try)
+                    && let Expr::Call(split) = &m.of
+                    && split.args.len() == 1
+                    && let Some(call) = is_param_call(&split.args[0].value, param)
+                {
+                    let stop_arm = m.arms.iter().find(
+                        |a| matches!(&a.pattern, Pattern::Case { name, .. } if name == "stop"),
+                    );
+                    let Some(stop_arm) = stop_arm else {
+                        return false;
+                    };
+                    let [Stmt::Expr(ret @ Expr::Return { .. })] = stop_arm.body.as_slice() else {
+                        return false;
+                    };
+                    if has_drops(drops, Site::Arm(addr(stop_arm)))
+                        || has_drops(drops, Site::Leave(addr(ret)))
+                    {
+                        return false;
+                    }
+                    return call.args.iter().all(|a| expr(&a.value, param, drops));
+                }
+                // `match param(arg) { .stop { return .stop } .go { ... } }`.
+                if let Some(call) = is_param_call(&m.of, param) {
+                    if m.arms.len() != 2 {
+                        return false;
+                    }
+                    let go_arm = m.arms.iter().find(|a| {
+                        matches!(&a.pattern, Pattern::Case { name, inner: None, .. } if name == "go")
+                    });
+                    let stop_arm = m.arms.iter().find(|a| {
+                        matches!(&a.pattern, Pattern::Case { name, inner: None, .. } if name == "stop")
+                    });
+                    let (Some(go_arm), Some(stop_arm)) = (go_arm, stop_arm) else {
+                        return false;
+                    };
+                    let [
+                        Stmt::Expr(
+                            ret @ Expr::Return {
+                                value: Some(val), ..
+                            },
+                        ),
+                    ] = stop_arm.body.as_slice()
+                    else {
+                        return false;
+                    };
+                    if !matches!(val.as_ref(), Expr::Case { name, payload: None, .. } if name == "stop")
+                    {
+                        return false;
+                    }
+                    if has_drops(drops, Site::Arm(addr(stop_arm)))
+                        || has_drops(drops, Site::Leave(addr(ret)))
+                    {
+                        return false;
+                    }
+                    return call.args.iter().all(|a| expr(&a.value, param, drops))
+                        && stmts(&go_arm.body, param, drops);
+                }
+                expr(&m.of, param, drops) && m.arms.iter().all(|a| stmts(&a.body, param, drops))
+            }
+            Expr::Return { .. } => false,
+            Expr::Name { name, .. } => name != param,
+            Expr::Call(call) => {
+                if call.callee == param && call.through.is_none() && call.qualifier.is_none() {
+                    return false;
+                }
+                call.args.iter().all(|a| expr(&a.value, param, drops))
+            }
+            Expr::Field { of, .. } => expr(of, param, drops),
+            Expr::Arith { left, right, .. } => {
+                expr(left, param, drops) && expr(right, param, drops)
+            }
+            Expr::Case { payload, .. } => payload.as_ref().is_none_or(|p| expr(p, param, drops)),
+            Expr::Tuple { items, .. } | Expr::List { items, .. } => {
+                items.iter().all(|item| expr(item, param, drops))
+            }
+            Expr::Index { of, index, .. } => expr(of, param, drops) && expr(index, param, drops),
+            Expr::Slice { of, from, to, .. } => {
+                expr(of, param, drops)
+                    && from.as_ref().is_none_or(|f| expr(f, param, drops))
+                    && to.as_ref().is_none_or(|t| expr(t, param, drops))
+            }
+            Expr::Loop(l) => {
+                l.range
+                    .iter()
+                    .flat_map(|r| [&r.from, &r.to])
+                    .chain(l.over.iter().map(|o| &o.value))
+                    .chain(l.decreases.iter())
+                    .all(|e| expr(e, param, drops))
+                    && stmts(&l.body, param, drops)
+            }
+            Expr::For(f) => {
+                f.round
+                    .range
+                    .iter()
+                    .flat_map(|r| [&r.from, &r.to])
+                    .chain(f.round.over.iter().map(|o| &o.value))
+                    .all(|e| expr(e, param, drops))
+                    && stmts(&f.round.body, param, drops)
+            }
+            Expr::Lambda(_) => false,
+            Expr::Interp { parts, .. } => parts
+                .iter()
+                .all(|p| !matches!(p, Part::Expr(e) if !expr(e, param, drops))),
+            Expr::Break { .. }
+            | Expr::Text { .. }
+            | Expr::Number { .. }
+            | Expr::Float { .. }
+            | Expr::Unbuilt { .. }
+            | Expr::Hole { .. } => true,
+        }
+    }
+    stmts(body, param, drops)
 }

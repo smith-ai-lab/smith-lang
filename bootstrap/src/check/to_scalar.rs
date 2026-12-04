@@ -287,6 +287,10 @@ struct Out<'a> {
     current: usize,
     /// The `loop`s being lowered, the innermost last.
     loops: Vec<Round>,
+    /// Active `loop x in xs` loops whose `Iterate::each` propagates `.stop`
+    /// directly without local cleanup, so `break` jumps straight to loop exit
+    /// and `return` jumps straight to the enclosing `Returns`.
+    direct_each: Vec<DirectEach>,
     /// Active `loop x in take xs` loops whose remaining elements may need to
     /// be dropped or closed on `break`, `return`, or cancellation.
     take_rest: Vec<TakeRest>,
@@ -438,6 +442,19 @@ struct Round {
     carried: Vec<(usize, usize)>,
     leaving: Vec<(usize, Vec<form::Value>)>,
     body: bool,
+    /// When set, index into `Out::direct_each` for a direct-exit `loop x in xs`.
+    direct_each: Option<usize>,
+}
+
+/// A `loop` over a value whose `Iterate::each` propagates `.stop` directly
+/// with no cleanup of its own: `break` jumps straight to `breaks`, and
+/// `return` jumps straight to `out.returns[return_target]`.
+struct DirectEach {
+    loop_addr: usize,
+    limits: Vec<usize>,
+    breaks: Vec<Leaving>,
+    return_target: usize,
+    in_body: bool,
 }
 
 /// A function or a lambda being lowered, with the type it gives, how many
@@ -621,6 +638,7 @@ impl<'a> Out<'a> {
             blocks: Vec::new(),
             current: 0,
             loops: Vec::new(),
+            direct_each: Vec::new(),
             take_rest: Vec::new(),
             returns: Vec::new(),
             sites: Vec::new(),
