@@ -316,6 +316,8 @@ Both x86-64 and arm64 fold single-use address arithmetic that immediately preced
 
 After rematerializing constants per block and before register allocation, both x86-64 and arm64 run `scalar::hoist_constants` to hoist loop-invariant static data addresses (`Constant::Data`, i.e., `lea reg, [rip + ...]` on x86-64 and `adrp`/`add` on arm64) and wide non-embedded integer immediates (`movabs` on x86-64 when an 8-byte constant exceeds 32 bits and is not embedded as a signed 32-bit immediate, and multi-instruction `movz`/`movk` sequences on arm64) out of natural loops into their preheaders, deduplicating identical `(Constant, Type)` pairs per loop and giving hoisted constants register homes so they are not re-materialized inside loop bodies. Constants used only as call or system-call arguments are left unhoisted, and if register allocation spills any hoisted constant to the frame, the backend retries once with those spilled constants excluded so hoisting never adds stack-reload traffic.
 
+On x86-64, after all code is emitted, branch relaxation iterates to a fixed point and shrinks every `jmp` and `jcc` whose target lies within `-128..=127` bytes to its 2-byte `rel8` encoding (`jmp rel8` / `jcc rel8`), updating bound labels, remaining fixups, and `--map` source-place marks to match the compacted code.
+
 Everything runs as native code, including compile-time code such as literal conversion. The checker contains a small symbolic evaluator that simplifies expressions with unknowns, such as `n + 0`, to compare types. It defines what core terms mean, so it is also the test oracle.
 
 ### The instructions a chip must have

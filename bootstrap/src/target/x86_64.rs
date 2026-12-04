@@ -127,6 +127,31 @@ pub enum Place {
     },
 }
 
+/// A branch emitted in its long (`rel32`) form that may shrink to `rel8`.
+#[derive(Clone, Copy)]
+struct Branch {
+    /// Byte offset of the instruction's first byte in `code`.
+    at: usize,
+    /// Index of its `Ref::Label` entry in `fixups`.
+    fixup: usize,
+    /// Target label.
+    label: usize,
+    /// Condition code for `jcc`, or `None` for `jmp`.
+    cond: Option<u8>,
+}
+
+impl Branch {
+    /// Length in bytes of the long (`rel32`) encoding.
+    fn long_len(self) -> usize {
+        if self.cond.is_some() { 6 } else { 5 }
+    }
+
+    /// Bytes saved by relaxing to the 2-byte `rel8` encoding.
+    fn saving(self) -> usize {
+        self.long_len() - 2
+    }
+}
+
 /// Machine code with labels, each resolved once the code and its data are
 /// laid out.
 #[derive(Default)]
@@ -136,6 +161,10 @@ pub struct Asm {
     /// Places holding a 32-bit offset, from the end of those four bytes, to
     /// what they refer to.
     fixups: Vec<(usize, Ref)>,
+    /// Branches emitted in their long (`rel32`) form, in emission order, which
+    /// `relax` shrinks to 2-byte `rel8` form when their target is within
+    /// `-128..=127` bytes.
+    branches: Vec<Branch>,
     /// The tables, each a label and the labels whose distances from it are its
     /// entries, which are placed after the code, with the data.
     tables: Vec<(usize, Vec<usize>)>,
@@ -760,16 +789,33 @@ impl Asm {
     /// `jmp label`.
     pub fn jmp(&mut self, label: usize) {
         self.writing(None, |a| {
+            let at = a.code.len();
             a.bytes(&[0xe9]);
+            let fixup = a.fixups.len();
             a.offset_to(Ref::Label(label));
+            a.branches.push(Branch {
+                at,
+                fixup,
+                label,
+                cond: None,
+            });
         });
     }
 
     /// `jcc label`, for a condition code such as `Z`.
     pub fn jcc(&mut self, cond: u8, label: usize) {
+        debug_assert!(cond < 16);
         self.writing(None, |a| {
+            let at = a.code.len();
             a.bytes(&[0x0f, 0x80 | cond]);
+            let fixup = a.fixups.len();
             a.offset_to(Ref::Label(label));
+            a.branches.push(Branch {
+                at,
+                fixup,
+                label,
+                cond: Some(cond),
+            });
         });
     }
 
@@ -1080,6 +1126,100 @@ impl Asm {
         });
     }
 
+    /// Shrinks every `jmp` and `jcc` whose target is a bound code label within
+    /// `-128..=127` bytes to its 2-byte `rel8` encoding, iterating to a fixed
+    /// point and updating all bound labels, remaining fixups, and source-place
+    /// marks to match the compacted code.
+    pub fn relax(&mut self) {
+        let n = self.branches.len();
+        if n == 0 {
+            return;
+        }
+        let mut short = vec![false; n];
+        let mut saved = vec![0usize; n + 1];
+        loop {
+            for i in 0..n {
+                saved[i + 1] = saved[i]
+                    + if short[i] {
+                        self.branches[i].saving()
+                    } else {
+                        0
+                    };
+            }
+            let mut changed = false;
+            for i in 0..n {
+                if short[i] {
+                    continue;
+                }
+                let b = self.branches[i];
+                let Some(target) = self.labels[b.label] else {
+                    continue;
+                };
+                let start = b.at - saved[i];
+                let target_idx = self.branches.partition_point(|br| br.at < target);
+                let target_pos = target - saved[target_idx];
+                let disp = if target <= b.at {
+                    target_pos as i64 - (start + 2) as i64
+                } else {
+                    target_pos as i64 - (start + b.long_len()) as i64
+                };
+                if i8::try_from(disp).is_ok() {
+                    short[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if saved[n] == 0 {
+            self.branches.clear();
+            return;
+        }
+        let remap = |old: usize| -> usize {
+            let k = self.branches.partition_point(|b| b.at < old);
+            old - saved[k]
+        };
+        for pos in self.labels.iter_mut().flatten() {
+            *pos = remap(*pos);
+        }
+        for (at, _) in &mut self.places {
+            *at = remap(*at);
+        }
+        let mut next_short = 0;
+        let mut new_fixups = Vec::with_capacity(self.fixups.len());
+        for (idx, (at, to)) in self.fixups.drain(..).enumerate() {
+            while next_short < n && (!short[next_short] || self.branches[next_short].fixup < idx) {
+                next_short += 1;
+            }
+            if next_short < n && self.branches[next_short].fixup == idx {
+                continue;
+            }
+            new_fixups.push((remap(at), to));
+        }
+        self.fixups = new_fixups;
+        let mut new_code = Vec::with_capacity(self.code.len() - saved[n]);
+        let mut cursor = 0;
+        for (i, b) in self.branches.iter().enumerate() {
+            if !short[i] {
+                continue;
+            }
+            new_code.extend_from_slice(&self.code[cursor..b.at]);
+            let target = self.labels[b.label].expect("shortened branch targets bound label");
+            let end = new_code.len() + 2;
+            let disp = i8::try_from(target as i64 - end as i64).expect("rel8 in range");
+            match b.cond {
+                None => new_code.extend_from_slice(&[0xeb, disp as u8]),
+                Some(cond) => new_code.extend_from_slice(&[0x70 | cond, disp as u8]),
+            }
+            cursor = b.at + b.long_len();
+        }
+        new_code.extend_from_slice(&self.code[cursor..]);
+        debug_assert_eq!(new_code.len(), self.code.len() - saved[n]);
+        self.code = new_code;
+        self.branches.clear();
+    }
+
     /// The code with each piece of data placed after it under its label.
     /// The code is at `code_address`, and the 8-byte slot `i` is at
     /// `slots_address + 8 * i`.
@@ -1297,6 +1437,7 @@ pub fn code<S: System>(program: &Program) -> super::Laid<Asm> {
     if unwinds {
         unwinder(&mut asm, routine, next, fail, &known, &sites);
     }
+    asm.relax();
     let offsets: Vec<usize> = functions.iter().map(|&l| asm.label_offset(l)).collect();
     let pieces: Vec<Written> = (program.functions.iter())
         .map(|f| Written::of(&f.name))

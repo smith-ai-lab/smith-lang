@@ -149,8 +149,32 @@ fn x86_64_instruction(file: &[u8], start: usize) -> Option<Instruction> {
                 _ => return None,
             }
         }
+        0x70..=0x7f => {
+            if at >= file.len() {
+                return None;
+            }
+            let to = (at + 1) as i64 + i64::from(file[at] as i8);
+            return Some(Instruction {
+                at: start,
+                len: at + 1 - start,
+                kind: Kind::Branch(to as usize),
+                immediate: None,
+            });
+        }
         0xb8..=0xbf => (false, if wide { 8 } else { 4 }, Kind::Other),
         0xc3 => (false, 0, Kind::Return),
+        0xeb => {
+            if at >= file.len() {
+                return None;
+            }
+            let to = (at + 1) as i64 + i64::from(file[at] as i8);
+            return Some(Instruction {
+                at: start,
+                len: at + 1 - start,
+                kind: Kind::Jump(to as usize),
+                immediate: None,
+            });
+        }
         0xe8 | 0xe9 => {
             let to = ((at + 4) as i64 + i32_at(file, at)) as usize;
             let kind = if opcode == 0xe8 {
