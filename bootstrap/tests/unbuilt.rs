@@ -368,7 +368,7 @@ fn a_value_that_is_not_built_is_said_nothing_of_where_it_is_used() {
 /// without that function.
 fn a_signature_that_is_not_built_does_not_change_how_a_later_error_names_a_type() {
     let head = "use std.console (Console, print)\nuse std.int (wrapping_mul)\n\nfn u0(n: Nat, a: ";
-    let main = "[n]Int) -> Int { 1 }\n\nfn main() <Console, Alloc> {\n  one: u64 = 1\n  two: Byte = 2\n  print(\"{wrapping_mul(one, ";
+    let main = "[n]Int) -> Int { 1 }\n\nfn main() <Console, Alloc> {\n  one: u64 = 1\n  two: i8 = 2\n  print(\"{wrapping_mul(one, ";
     let source = format!("{head}{main}two)}}\")\n}}\n");
     let mistake = Expected {
         at: pos_after(&format!("{head}{main}")),

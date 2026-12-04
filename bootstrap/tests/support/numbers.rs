@@ -742,7 +742,7 @@ pub fn program_with_mistake(g: &mut Gen) -> NumberCase {
     let ty = *g.pick(INTS);
     let other = *g.pick(
         INTS.iter()
-            .filter(|t| **t != ty)
+            .filter(|t| !ty.holds_all(**t) && !t.holds_all(ty))
             .collect::<Vec<_>>()
             .as_slice(),
     );

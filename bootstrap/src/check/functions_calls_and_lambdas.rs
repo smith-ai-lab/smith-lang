@@ -1774,11 +1774,36 @@ impl<'a> Checker<'a> {
                 &format!("`{}`", written_name(&call.callee)),
             );
         }
+        // A type parameter may be widened to a wider range given by a later
+        // argument only when it is not an `out` trait parameter and every
+        // parameter mentioning it is a non-`mut` bare type parameter.
+        let mut can_widen_param = vec![true; vars.names.len()];
+        if let Some((k, _)) = via {
+            for (p, &out) in self.defs.outs[k].iter().enumerate() {
+                if out && p < can_widen_param.len() {
+                    can_widen_param[p] = false;
+                }
+            }
+        }
+        for (i, (_, ty)) in signature.params.iter().enumerate() {
+            let is_mut = signature.mutable.get(i).copied().unwrap_or(false);
+            if is_mut || !matches!(ty, Ty::Param(_)) {
+                for (p, allow) in can_widen_param.iter_mut().enumerate() {
+                    if ty.mentions(p) {
+                        *allow = false;
+                    }
+                }
+            }
+        }
+        // Matched non-`mut` arguments for direct generic parameters, so that
+        // earlier narrower arguments can be recorded in `self.widened` if a
+        // later argument widens `sol[p]`.
+        let mut matched_int_params: Vec<(usize, &Expr)> = Vec::new();
         let mut given: Vec<bool> = vec![false; signature.params.len()];
         // The whole number literals whose type is not known when they are
         // reached, which are checked after the other arguments, with the
         // place of the parameter each is for.
-        let mut deferred: Vec<(usize, &Expr)> = Vec::new();
+        let mut deferred: Vec<(usize, &Expr, bool)> = Vec::new();
         let errors_before = self.errors.len();
         let mut lambdas: Vec<(usize, &Lambda)> = Vec::new();
         // An argument that needs the type the others say is checked after them,
@@ -2007,12 +2032,14 @@ impl<'a> Checker<'a> {
                 }
                 _ => wanted,
             };
+            let arg_is_mut = arg.mutable.is_some()
+                || param.is_some_and(|i| signature.mutable.get(i).copied().unwrap_or(false));
             if let (Some(i), Want::Any) = (param, &wanted)
                 && (matches!(arg.value, Expr::Number { .. })
                     || float_written(&arg.value)
                     || matches!(&arg.value, Expr::Match(m) if literal_blocks(m)))
             {
-                deferred.push((i, &arg.value));
+                deferred.push((i, &arg.value, arg_is_mut));
                 continue;
             }
             // A call whose result a literal in it may decide, for a parameter
@@ -2021,7 +2048,7 @@ impl<'a> Checker<'a> {
             if let (Some(i), Expr::Call(_), Want::Any) = (param, &arg.value, &wanted)
                 && !needs_others
             {
-                deferred.push((i, &arg.value));
+                deferred.push((i, &arg.value, arg_is_mut));
                 continue;
             }
             // A list written out whose element type is not settled yet.
@@ -2029,7 +2056,7 @@ impl<'a> Checker<'a> {
                 && *t != Ty::Unknown
                 && t.unknown()
             {
-                deferred.push((i, &arg.value));
+                deferred.push((i, &arg.value, arg_is_mut));
                 continue;
             }
             if let (Some(i), Expr::Lambda(l), Want::Ty(Ty::Fn(_))) = (param, &arg.value, &wanted) {
@@ -2037,8 +2064,8 @@ impl<'a> Checker<'a> {
             }
             // An `if` or a `match` given for a type parameter that another
             // argument settled to a whole number is checked by the range it
-            // gives, as a name is, and not widened to the one settled. One
-            // whose every block is a literal takes it, as a literal does.
+            // gives, as a name is, and widened to the settled range if it fits.
+            // One whose every block is a literal takes it, as a literal does.
             let settled = param.is_some_and(|i| {
                 matches!(signature.params[i].1, Ty::Param(p) if matches!(sol[p], Some(Ty::Int(_))))
             });
@@ -2079,11 +2106,34 @@ impl<'a> Checker<'a> {
                     {
                         continue;
                     }
-                    self.comparing = comparing;
-                    defs.writing(&here, written, || {
-                        self.fit(body, &arg.value, &gives, pattern, &mut sol, vars)
-                    });
-                    self.comparing = false;
+                    if !arg_is_mut && matches!(pattern, Ty::Param(_)) {
+                        matched_int_params.push((i, &arg.value));
+                    }
+                    let widened_generic = if !comparing
+                        && !arg_is_mut
+                        && let (Ty::Int(g), Ty::Param(p)) = (&gives, pattern)
+                        && let Some(Ty::Int(x)) = sol.get(*p).and_then(|t| t.as_ref())
+                        && *g != *x
+                    {
+                        if x.holds(*g) {
+                            self.widened.insert(addr(&arg.value), *x);
+                            true
+                        } else if g.holds(*x) && can_widen_param[*p] {
+                            sol[*p] = Some(Ty::Int(*g));
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !widened_generic {
+                        self.comparing = comparing;
+                        defs.writing(&here, written, || {
+                            self.fit(body, &arg.value, &gives, pattern, &mut sol, vars)
+                        });
+                        self.comparing = false;
+                    }
                 }
                 None if gives == Ty::Nothing => {
                     self.errors.push(self.nothing_where(&arg.value, "text"));
@@ -2095,8 +2145,8 @@ impl<'a> Checker<'a> {
         // not, only the first of them is reported.
         let mut reported = false;
         let (calls, numbers): (Vec<_>, Vec<_>) =
-            (deferred.into_iter()).partition(|(_, value)| matches!(value, Expr::Call(_)));
-        for (i, value) in calls.into_iter().chain(numbers) {
+            (deferred.into_iter()).partition(|(_, value, _)| matches!(value, Expr::Call(_)));
+        for (i, value, arg_is_mut) in calls.into_iter().chain(numbers) {
             let pattern = &signature.params[i].1;
             let wanted = match pattern.partial(&sol) {
                 // A list written out for a parameter that nothing else settles
@@ -2138,11 +2188,48 @@ impl<'a> Checker<'a> {
             let here = signature.params[i].1.clone();
             let wanted = own_range(value, wanted, comparing);
             let gives = defs.writing(&here, written.clone(), || self.expr(body, value, &wanted));
-            self.comparing = comparing;
-            defs.writing(&here, written, || {
-                self.fit(body, value, &gives, pattern, &mut sol, vars)
-            });
-            self.comparing = false;
+            if !arg_is_mut && matches!(pattern, Ty::Param(_)) {
+                matched_int_params.push((i, value));
+            }
+            let widened_generic = if !comparing
+                && !arg_is_mut
+                && let (Ty::Int(g), Ty::Param(p)) = (&gives, pattern)
+                && let Some(Ty::Int(x)) = sol.get(*p).and_then(|t| t.as_ref())
+                && *g != *x
+            {
+                if x.holds(*g) {
+                    self.widened.insert(addr(value), *x);
+                    true
+                } else if g.holds(*x) && can_widen_param[*p] {
+                    sol[*p] = Some(Ty::Int(*g));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !widened_generic {
+                self.comparing = comparing;
+                defs.writing(&here, written, || {
+                    self.fit(body, value, &gives, pattern, &mut sol, vars)
+                });
+                self.comparing = false;
+            }
+        }
+        // Record widening for any earlier non-`mut` generic integer argument
+        // whose type parameter was widened by a later argument.
+        if !comparing {
+            for (i, value) in matched_int_params {
+                if let Ty::Param(p) = &signature.params[i].1
+                    && let Some(Ty::Int(wide)) = sol.get(*p).and_then(|t| t.as_ref())
+                    && let Some(Ty::Int(from)) = self.types.get(&addr(value))
+                    && *from != *wide
+                    && wide.holds(*from)
+                {
+                    self.widened.insert(addr(value), *wide);
+                }
+            }
         }
         // The two sides of a comparison that are two ranges are taken as the
         // smallest range that holds both.
