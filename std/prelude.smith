@@ -24,6 +24,20 @@ enum Flow[T = (), R = ()] {
   stop: R
 }
 
+enum Code[T] {
+  literal: str
+  name: str
+  call: str
+  apply: str
+  fn: str
+  bind: str
+  make: str
+  field: str
+  match: str
+  for: str
+  loop: str
+}
+
 struct Utf8Error {
   pub at: Nat
 }

@@ -416,6 +416,15 @@ impl<'a> Checker<'a> {
         self.contracts(def, &defs.signatures[f]);
         self.effects(&def.effects);
         self.parameter_effects(def);
+        if code::is_code_fn(defs, &defs.signatures[f]) && !def.effects.is_empty() {
+            self.errors.push(Error::new(
+                def.effects[0].1,
+                format!(
+                    "`{}` is a function over code, which carries no effect",
+                    def.name
+                ),
+            ));
+        }
     }
 
     /// Checks a default: it uses no name, carries no effect, and gives
@@ -463,6 +472,9 @@ impl<'a> Checker<'a> {
             skip_proofs: self.defs.skip_proofs(value.pos()),
             comptime_names: Vec::new(),
             comptime_known: Set::default(),
+            in_code: 0,
+            is_code_fn: false,
+            owner: None,
         };
         let gives = self.expr(&mut body, value, &Want::Ty(needed.clone()));
         self.expect(&mut body, value, &gives, needed);
@@ -1169,6 +1181,58 @@ impl<'a> Checker<'a> {
             return self.unknown_call(body, call);
         }
         let name = call.callee.as_str();
+        // `code { ... }` quotation expression.
+        if code::is_code_expr(call)
+            && defs.function(call.name_pos, "code").is_none()
+            && !body.names.iter().any(|(n, _)| n == "code")
+        {
+            let Expr::Lambda(l) = &call.args[0].value else {
+                unreachable!("is_code_expr");
+            };
+            let inner_want = match want {
+                Want::Ty(t) => code::code_inner(defs, t)
+                    .map(|inner| Want::Ty(inner.clone()))
+                    .unwrap_or(Want::Any),
+                _ => Want::Any,
+            };
+            body.in_code += 1;
+            let mark = body.names.len();
+            let inner_ty = match self.block(body, &l.body, &inner_want) {
+                End::Value(ty, _) => ty,
+                End::Empty | End::Binding(_) => Ty::Nothing,
+            };
+            body.truncate_names(mark);
+            body.in_code -= 1;
+            return Ty::Enum(defs.code, vec![inner_ty]);
+        }
+        // `run(c)` splice inside `code { ... }`.
+        if body.in_code > 0 && code::is_run_expr(call) {
+            if call.args.len() != 1 || call.args[0].name.is_some() {
+                self.errors.push(Error::new(
+                    call.pos,
+                    "`run` takes one `Code[...]` expression",
+                ));
+                return Ty::Unknown;
+            }
+            let saved_in_code = body.in_code;
+            body.in_code = 0;
+            let arg_ty = self.expr(body, &call.args[0].value, &Want::Any);
+            body.in_code = saved_in_code;
+            if arg_ty.unknown() {
+                return Ty::Unknown;
+            }
+            if let Some(inner) = code::code_inner(defs, &arg_ty) {
+                return inner.clone();
+            }
+            self.errors.push(Error::new(
+                call.args[0].value.pos(),
+                format!(
+                    "`run` needs a `Code[...]` value, and this gives {}",
+                    defs.describe(&arg_ty, body.scope)
+                ),
+            ));
+            return Ty::Unknown;
+        }
         // A field that holds a function with a name is called as that function.
         // The call that gives the function, as in `chosen()(x)`.
         let through = match call.through.as_deref() {
@@ -1178,6 +1242,11 @@ impl<'a> Checker<'a> {
                 Ty::Unknown => return self.unknown_call(body, call),
                 Ty::Struct(e, held) if defs.env_lambda(e).is_some() => {
                     let items = defs.env_items(e, &held).expect("checked");
+                    let given = self.value_call(body, call, &items);
+                    self.value_calls.remove(&addr(call));
+                    return given;
+                }
+                Ty::Fn(items) => {
                     let given = self.value_call(body, call, &items);
                     self.value_calls.remove(&addr(call));
                     return given;
@@ -1449,6 +1518,10 @@ impl<'a> Checker<'a> {
                 return self.unknown_call(body, call);
             }
             let sig = &defs.signatures[f];
+            let is_splice_call =
+                code::is_code_fn(defs, sig) && (!body.is_code_fn || body.in_code > 0);
+            let unwrapped_sig = is_splice_call.then(|| code::unwrapped_signature(defs, sig));
+            let sig = unwrapped_sig.as_ref().unwrap_or(sig);
             // `quiet` waits for tasks that no handle names, which the language
             // does not give a program: it is for the servers of the library.
             if matches!(name, "quiet" | "timed_out" | "limit")
@@ -1658,6 +1731,17 @@ impl<'a> Checker<'a> {
                 &type_args,
                 refused_errors,
             );
+            if is_splice_call
+                && body.in_code == 0
+                && self.errors.len() == refused_errors
+                && let Some(owner) = body.owner
+            {
+                self.code_calls.push(code::CodeCallSite {
+                    owner,
+                    call_pos: call.pos,
+                    callee: f,
+                });
+            }
             return gives;
         }
         let mut of: Vec<(usize, usize)> = defs.trait_fns_at(call.name_pos, name).collect();

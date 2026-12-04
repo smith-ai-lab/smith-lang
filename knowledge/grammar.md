@@ -10,6 +10,7 @@ built:
   - "`value_def`: a value at the top level states its type, `IDENT \":\" type \"=\" expr`, and one that does not is refused at its name; not with `pub`"
   - "`|>`: left-associative pipe operator at lowest binary precedence, continuing across line breaks before or after `|>`, with a call on its right (including a call with a trailing lambda)"
   - "`lambda`: brace lambdas `{ lambda_arg { \",\" lambda_arg } \"->\" { stmt } }` alongside `fn(...) [-> type] { ... }` and zero-arg `{ ... }`, with `_` and `take` or `mut` parameter annotations"
+  - "`case_name` and `code` patterns: `.fn`, `.match`, `.for`, and `.loop` accepted as enum case names, and `code { ... }` patterns in `match` arms"
 ---
 
 # Smith grammar
@@ -80,7 +81,8 @@ contract   = ( "requires" | "ensures" ) expr | "decreases" expr { "," expr } ;
 
 struct_def = "struct" IDENT [ generics ] "{" { [ "pub" ] IDENT ":" type [ "=" expr ] } "}" ;   (* a field whose type is a statement holds a proof of it *)
 alias_def  = "type" IDENT [ generics ] "=" type ;
-enum_def   = "enum" IDENT [ generics ] "{" { IDENT [ ":" type ] } "}" ;
+enum_def   = "enum" IDENT [ generics ] "{" { case_name [ ":" type ] } "}" ;
+case_name  = IDENT | "fn" | "match" | "for" | "loop" ;
 trait_def  = "trait" IDENT generics "{" { fn_sig } "}" ;
 effect_def = "effect" IDENT "{" { fn_sig } "}" ;
 group_def  = "effects" IDENT "=" effects ;
@@ -99,14 +101,15 @@ mut_def    = "mut" IDENT [ ":" type ] "=" expr ;
 assign     = place ( "=" | "+=" | "-=" | "*=" | "/=" ) expr ;
 place      = IDENT { "." IDENT | "[" index { "," index } "]" } ;
 with       = "with" [ bind_pat "=" ] expr ;
-pattern    = IDENT | "mut" IDENT | [ [ IDENT "." ] IDENT ] "." IDENT [ "(" pattern ")" ]
+pattern    = IDENT | "mut" IDENT | [ [ IDENT "." ] IDENT ] "." case_name [ "(" pattern ")" ]
+           | "code" block
            | "(" pattern { "," pattern } ")"
            | LITERAL | string | "[" [ pattern { "," pattern } ] "]" ;
 
 expr       = operand { BINOP operand } ;
 operand    = { "not" } unary ;
 unary      = [ "-" | "try" ] postfix ;
-postfix    = primary { call | "[" index { "," index } "]" | "." IDENT } ;
+postfix    = primary { call | "[" index { "," index } "]" | "." case_name } ;
 call       = "(" [ args ] ")" [ lambda ] | lambda ;
 args       = arg { "," arg } [ "," ] ;
 arg        = [ IDENT ":" ] [ "mut" | "take" ] expr ;   (* `mut` before a place a function changes, `take` before a name or a place it is given *)
@@ -116,7 +119,7 @@ primary    = IDENT | LITERAL | string | "(" [ expr { "," expr } ] ")" | array
 array      = "[" [ expr { "," expr } [ "," ] ] "]" ;
 
 string     = '"' { TEXT | ESCAPE | "{" expr "}" } '"' ;
-case       = "." IDENT [ "(" [ args ] ")" ] ;
+case       = "." case_name [ "(" [ args ] ")" ] ;
 if         = "if" expr block [ "else" ( block | if ) ] ;
 match      = "match" expr "{" { pattern block } "}" ;
 for        = "for" IDENT { "," IDENT } block ;

@@ -2392,6 +2392,13 @@ impl<'a> Checker<'a> {
         // already reported, so only one that the result alone names is
         // reported here.
         let only_result = |r: usize| !sig.params.iter().any(|(_, p)| p.mentions(r));
+        if body.in_code > 0
+            && (k == defs.eq || k == defs.ord)
+            && sol.iter().any(Option::is_none)
+            && self.errors.len() == mistakes
+        {
+            return sig.gives.solved(&sol);
+        }
         // A type that nothing but the brackets of the call can name.
         if call.type_args.is_empty()
             && (sol.iter().zip(outs).enumerate()).any(|(i, (t, out))| {

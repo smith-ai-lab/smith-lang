@@ -400,7 +400,7 @@ impl<'a> Checker<'a> {
             let named = (def.cases.iter())
                 .filter_map(|c| c.ty.as_ref())
                 .any(|t| type_names(t).iter().any(|(n, _)| *n == g.name));
-            if !named {
+            if !named && e != defs.code {
                 self.errors.push(Error::unsupported(
                     g.pos,
                     "a type parameter that no case's type names",

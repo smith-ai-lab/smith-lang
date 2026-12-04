@@ -164,7 +164,12 @@ impl Parser<'_> {
             if self.tok() == &Tok::Punct("}") {
                 break;
             }
-            let (name, pos) = self.defined("a case or `}`")?;
+            let (name, pos) = if let Tok::Ident(n) = self.tok() {
+                truth_named(n, self.pos())?;
+                self.case_name("a case or `}`")?
+            } else {
+                self.case_name("a case or `}`")?
+            };
             let mut ty = None;
             if self.tok() == &Tok::Punct(":") {
                 self.bump();
@@ -266,7 +271,7 @@ impl Parser<'_> {
     /// Parses an enum case expression `.name` or `.name(payload)`.
     pub(super) fn case_expr(&mut self, pos: Pos) -> Result<Expr, Error> {
         self.bump();
-        let (name, _) = self.ident("a case's name")?;
+        let (name, _) = self.case_name("a case's name")?;
         let mut payload = None;
         if self.tok() == &Tok::Punct("(") {
             // A case takes no lambda after it.

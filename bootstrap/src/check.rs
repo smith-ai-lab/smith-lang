@@ -34,6 +34,7 @@ use std::sync::{Arc, OnceLock};
 
 mod arith;
 pub(crate) use arith::record_proofs;
+mod code;
 mod core_term;
 mod effects_with_and_try;
 mod expect;
@@ -126,6 +127,7 @@ const PRELUDE_LISTED: &[&str] = &[
     "Index",
     "Iterate",
     "Flow",
+    "Code",
     "Exit",
     "Fmt",
     "Repr",
@@ -1127,6 +1129,7 @@ fn has_flex(t: &Ty) -> bool {
 }
 
 /// What a caller needs to know of a function.
+#[derive(Clone)]
 struct Signature {
     /// The type parameters its types are written among.
     scope: Scope,
@@ -1356,12 +1359,13 @@ struct Defs<'a> {
     files: Vec<(usize, &'static str)>,
     poll: Option<usize>,
     wait: Option<usize>,
-    /// The prelude's `bool`, `Order`, `Option`, `Flow`, and `Result`, by their
+    /// The prelude's `bool`, `Order`, `Option`, `Flow`, `Code`, and `Result`, by their
     /// places in the file's enums.
     boolean: usize,
     order: usize,
     option: usize,
     flow: usize,
+    code: usize,
     result: usize,
     /// The prelude's `Range`, which `a..b` written as a value builds.
     range: usize,
@@ -3487,266 +3491,130 @@ fn check_file(
         })
         .collect();
 
-    let (function_names, trait_fns, types, effect_names) =
-        (names.functions, names.trait_fns, names.types, names.effects);
-    let mut defs = Defs {
-        file: &file,
+    let has_code_fns = file.functions.iter().any(|f| {
+        f.params.iter().any(|p| p.ty.name == "Code")
+            || f.result.as_ref().is_some_and(|r| r.name == "Code")
+    });
+    let mut resolution = resolution;
+    if has_code_fns && !whole {
+        drop(names);
+        for _ in 0..16 {
+            let (splices, back_res) = {
+                let n = rebuild_names(&file);
+                let mut pass_errors = errors.clone();
+                let defs = build_defs(
+                    &file,
+                    whole,
+                    skip_std_proofs.clone(),
+                    resolution,
+                    n.functions,
+                    n.trait_fns,
+                    n.types,
+                    n.effects,
+                    &items,
+                    &reached_types,
+                    refused_qualified,
+                    &mut pass_errors,
+                );
+                let mut checker =
+                    run_checker(&defs, pass_errors, main, start_at, &reached, &unbuilt);
+                if !checker.errors.is_empty() {
+                    if checker.errors.iter().any(|e| !of_prelude(e.pos)) {
+                        checker.errors.retain(|e| !of_prelude(e.pos));
+                    }
+                    return Err(checker.errors);
+                }
+                let splices = if checker.code_calls.is_empty() {
+                    Vec::new()
+                } else {
+                    code::evaluate_calls(&defs, &checker)?
+                };
+                drop(checker);
+                (splices, defs.resolution)
+            };
+            resolution = back_res;
+            if splices.is_empty() {
+                break;
+            }
+            code::apply_splices(&mut file, splices);
+        }
+        let n = rebuild_names(&file);
+        let defs = build_defs(
+            &file,
+            whole,
+            skip_std_proofs,
+            resolution,
+            n.functions,
+            n.trait_fns,
+            n.types,
+            n.effects,
+            &items,
+            &reached_types,
+            refused_qualified,
+            &mut errors,
+        );
+        return finish_check_file(
+            &file,
+            &defs,
+            errors,
+            import_warnings,
+            main,
+            start_at,
+            &reached,
+            &unbuilt,
+            &loaded,
+            prelude,
+            numeric,
+            (whole, want_core, build),
+        );
+    }
+
+    let defs = build_defs(
+        &file,
         whole,
         skip_std_proofs,
         resolution,
-        function_names,
-        types,
-        effect_names,
-        trait_fns,
-        cyclic: vec![false; file.structs.len()],
-        cyclic_enums: vec![false; file.enums.len()],
-        boxed: vec![false; file.structs.len()],
-        boxed_enums: vec![false; file.enums.len()],
-        implicit: vec![0; file.structs.len()],
-        constructions: Vec::new(),
-        field_items: Vec::new(),
-        env_lambdas: Vec::new(),
-        env_at: Map::default(),
-        env_owner: Vec::new(),
-        env_types: Map::default(),
-        env_calls: Map::default(),
-        env_unsettled: Set::default(),
-        struct_scopes: Vec::new(),
-        fields: Vec::new(),
-        enum_scopes: Vec::new(),
-        cases: Vec::new(),
-        signatures: Vec::new(),
-        trait_sigs: Vec::new(),
-        outs: (file.traits.iter())
-            .map(|t| t.generics.iter().map(|g| g.out.is_some()).collect())
-            .collect(),
-        impls: Vec::new(),
-        impls_of: vec![Vec::new(); file.traits.len()],
-        fmt: prelude_item(&file, Kind::Trait, "Fmt"),
-        repr: prelude_item(&file, Kind::Trait, "Repr"),
-        eq: prelude_item(&file, Kind::Trait, "Eq"),
-        exit: prelude_item(&file, Kind::Trait, "Exit"),
-        iterate: prelude_item(&file, Kind::Trait, "Iterate"),
-        ord: prelude_item(&file, Kind::Trait, "Ord"),
-        operators: ["Add", "Sub", "Mul", "Div", "Rem"].map(|n| prelude_item(&file, Kind::Trait, n)),
-        hash: prelude_item(&file, Kind::Trait, "Hash"),
-        index: prelude_item(&file, Kind::Trait, "Index"),
-        convert: prelude_item(&file, Kind::Trait, "Convert"),
-        bits: try_prelude_trait(&file, "Bits").unwrap_or(usize::MAX),
-        wrapping: try_prelude_trait(&file, "Wrapping").unwrap_or(usize::MAX),
-        function: prelude_item(&file, Kind::Trait, "Function"),
-        serialize: library_item(&file, &items, "std.serialize", Kind::Trait, "Serialize"),
-        writer: library_item(&file, &items, "std.serialize", Kind::Trait, "Writer"),
-        deserialize: library_item(&file, &items, "std.deserialize", Kind::Trait, "Deserialize"),
-        reader: library_item(&file, &items, "std.deserialize", Kind::Trait, "Reader"),
-        describe: library_item(&file, &items, "std.describe", Kind::Trait, "Describe"),
-        describer: library_item(&file, &items, "std.describe", Kind::Trait, "Describer"),
-        from_text: library_item(&file, &items, "std.text", Kind::Trait, "FromText"),
-        from_request: library_item(&file, &items, "std.http", Kind::Trait, "FromRequest"),
-        random: library_item(&file, &items, "std.random", Kind::Trait, "Random"),
-        key: library_item(&file, &items, "std.random", Kind::Struct, "Key"),
-        map: library_item(&file, &items, "std.map", Kind::Struct, "Map"),
-        read_error: library_item(&file, &items, "std.deserialize", Kind::Struct, "ReadError"),
-        problem: library_item(&file, &items, "std.deserialize", Kind::Enum, "Problem"),
-        frame: library_item(&file, &items, "std.task", Kind::Struct, "Frame"),
-        task: library_item(&file, &items, "std.task", Kind::Struct, "Task"),
-        handles: [
-            ("Listener", "stop"),
-            ("Connection", "close"),
-            ("Socket", "unbind"),
-        ]
-        .into_iter()
-        .filter_map(|(name, end)| {
-            library_item(&file, &items, "std.net", Kind::Struct, name).map(|s| (s, end))
-        })
-        .collect(),
-        files: [("ReadFile", "close_read"), ("WriteFile", "close_write")]
-            .into_iter()
-            .filter_map(|(name, end)| {
-                library_item(&file, &items, "std.fs", Kind::Struct, name).map(|s| (s, end))
-            })
-            .collect(),
-        poll: library_item(&file, &items, "std.task", Kind::Enum, "Poll"),
-        wait: library_item(&file, &items, "std.task", Kind::Enum, "Wait"),
-        boolean: prelude_item(&file, Kind::Enum, "bool"),
-        order: prelude_item(&file, Kind::Enum, "Order"),
-        option: prelude_item(&file, Kind::Enum, "Option"),
-        flow: prelude_item(&file, Kind::Enum, "Flow"),
-        result: prelude_item(&file, Kind::Enum, "Result"),
-        range: prelude_item(&file, Kind::Struct, "Range"),
-        withouts: Vec::new(),
-        default_depth: Cell::new(0),
-        has_alias: file.structs.iter().any(|s| s.alias.is_some()),
-        written_here: RefCell::new(None),
-        spelled: Cell::new(Spelled::default()),
-        refused: (file.functions.iter())
-            .filter(|f| {
-                (f.params.iter().map(|p| &p.ty))
-                    .chain(&f.result)
-                    .any(writes_unbuilt)
-            })
-            .map(|f| (f.pos, f.end))
-            .collect(),
+        names.functions,
+        names.trait_fns,
+        names.types,
+        names.effects,
+        &items,
+        &reached_types,
         refused_qualified,
-        bound_params: RefCell::new(Vec::new()),
-    };
-    alias_cycles(&mut defs, &mut errors);
-    cycles(&mut defs, &reached_types, &mut errors);
-    defs.implicit = (0..file.structs.len())
-        .map(|s| defs.implicit_arity(s, &mut Vec::new()))
-        .collect();
-    defs.struct_scopes = file
-        .structs
-        .iter()
-        .map(|s| {
-            let mut scope = defs.scope(&s.generics, &[]);
-            defs.add_implicit(&mut scope, s.fields.iter().map(|f| &f.ty));
-            scope
-        })
-        .collect();
-    defs.fields = (file.structs.iter().enumerate())
-        .map(|(i, s)| {
-            (s.fields.iter())
-                .map(|f| defs.quietly(&f.ty, &defs.struct_scopes[i]))
-                .collect()
-        })
-        .collect();
-    defs.constructions = (0..file.structs.len())
-        .map(|s| {
-            (file.structs[s]
-                .fields
-                .iter()
-                .any(|f| f.ty.statement.is_some()))
-            .then(|| construction_as_call(&defs, s))
-        })
-        .collect();
-    defs.field_items = (file.structs.iter().enumerate())
-        .map(|(i, s)| {
-            (s.fields.iter())
-                .map(|f| {
-                    let written = f.function.as_ref()?;
-                    match defs.quietly(written, &defs.struct_scopes[i]) {
-                        Ty::Fn(items) => Some(items),
-                        _ => None,
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    (defs.env_lambdas, defs.env_owner) = env_lambdas(&defs);
-    defs.env_at = (defs.env_lambdas.iter().enumerate())
-        .filter_map(|(s, l)| Some((l.as_ref()?.0.pos, s)))
-        .collect();
-    defs.enum_scopes = file
-        .enums
-        .iter()
-        .map(|e| defs.scope(&e.generics, &[]))
-        .collect();
-    defs.cases = (file.enums.iter().enumerate())
-        .map(|(i, e)| {
-            (e.cases.iter())
-                .map(|c| c.ty.as_ref().map(|t| defs.quietly(t, &defs.enum_scopes[i])))
-                .collect()
-        })
-        .collect();
-    defs.signatures = (file.functions.iter())
-        .map(|f| defs.signature_of(f))
-        .collect();
-    defs.trait_sigs = (file.traits.iter())
-        .map(|t| {
-            (t.functions.iter())
-                .map(|f| {
-                    // A function's own type parameters come after the trait's.
-                    let generics: Vec<Generic> =
-                        t.generics.iter().chain(&f.generics).cloned().collect();
-                    let mut sig = defs.signature(f, defs.scope(&generics, &[]));
-                    sig.param_defaults = Vec::new();
-                    // A comparison has the two sides of one type, so a
-                    // parameter that defaults to the first is the first.
-                    if matches!(t.name.as_str(), "Eq" | "Ord") {
-                        for (_, ty) in &mut sig.params {
-                            if *ty == Ty::Param(1) {
-                                *ty = Ty::Param(0);
-                            }
-                        }
-                    }
-                    sig
-                })
-                .collect()
-        })
-        .collect();
-    for (i, im) in file.impls.iter().enumerate() {
-        let info = impl_info(&defs, im);
-        if let Some(info) = &info {
-            defs.impls_of[info.of].push(i);
-        }
-        defs.impls.push(info);
-    }
-    // An implementation for types an earlier one covers is not chosen.
-    for k in 0..file.traits.len() {
-        for (at, &j) in defs.impls_of[k].iter().enumerate() {
-            let covered = defs.impls_of[k][..at].iter().copied().find(|&i| {
-                let a = defs.impls[i].as_ref().expect("listed");
-                let b = defs.impls[j].as_ref().expect("listed");
-                // An implementation that requires something stands for fewer
-                // types than it is written for, so a use decides.
-                a.chosen
-                    && a.scope.requires.is_empty()
-                    && b.scope.requires.is_empty()
-                    && overlaps(&defs.outs[k], a, b)
-                    // Of two that overlap, the one for fewer types is used
-                    // where both fit.
-                    && !defs.more_specific(i, j)
-                    && !defs.more_specific(j, i)
-            });
-            if let (Some(earlier), Some(info)) = (covered, &mut defs.impls[j]) {
-                info.chosen = false;
-                info.covered_by = Some(earlier);
-            }
-        }
-    }
+        &mut errors,
+    );
+    finish_check_file(
+        &file,
+        &defs,
+        errors,
+        import_warnings,
+        main,
+        start_at,
+        &reached,
+        &unbuilt,
+        &loaded,
+        prelude,
+        numeric,
+        (whole, want_core, build),
+    )
+}
 
-    defs.withouts = withouts(&defs, &mut errors);
-
-    settle_env_types(&mut defs);
-    let mut checker = Checker::new(&defs, errors);
-    checker.main(main);
-    for &item in &reached {
-        match item {
-            Item::Fn(f) => checker.signature(f),
-            Item::Struct(s) => checker.structure(s),
-            Item::Enum(e) => checker.enumeration(e),
-            Item::Trait(k) => checker.declared_trait(k),
-            Item::Impl(i) => checker.implementation(i),
-        }
-    }
-    for &item in &reached {
-        match item {
-            Item::Fn(f) if defs.is_operation(f) => {}
-            Item::Fn(f) => {
-                if check_property_params(&defs, f, &mut checker.errors) {
-                    checker.body(Template::Free(f));
-                }
-            }
-            Item::Impl(i) if !unbuilt.contains(&i) => {
-                if let Some(info) = &defs.impls[i] {
-                    for (fi, at) in info.fns.iter().enumerate() {
-                        if at.is_some() {
-                            checker.body(Template::Impl(i, fi));
-                        }
-                    }
-                }
-            }
-            Item::Impl(_) | Item::Struct(_) | Item::Enum(_) | Item::Trait(_) => {}
-        }
-    }
-    checker.recursion(start_at, &mut Set::default(), &mut Set::default());
-    // A proof function is called by no code, so it is where its own walk starts.
-    for (k, f) in file.functions.iter().enumerate() {
-        if (is_proof(f) || defs.is_proof_fn_def(k)) && !of_prelude(f.pos) {
-            checker.recursion(k, &mut Set::default(), &mut Set::default());
-        }
-    }
+#[allow(clippy::too_many_arguments)]
+fn finish_check_file(
+    file: &File,
+    defs: &Defs<'_>,
+    errors: Vec<Error>,
+    import_warnings: Vec<Error>,
+    main: usize,
+    start_at: usize,
+    reached: &[Item],
+    unbuilt: &Set<usize>,
+    loaded: &[usize],
+    prelude: &Prelude<'_>,
+    numeric: &[bool],
+    (whole, want_core, build): (bool, bool, bool),
+) -> Result<Checked, Vec<Error>> {
+    let mut checker = run_checker(defs, errors, main, start_at, reached, unbuilt);
     if whole {
         // What a function of the library lists and does not need is as much a
         // mistake there as in a program, and is read as one.
@@ -3769,7 +3637,7 @@ fn check_file(
         template: Template::Free(start_at),
         args: Vec::new(),
     };
-    let proved = proved_properties(&defs, &reached, &mut checker);
+    let proved = proved_properties(defs, reached, &mut checker);
     let kernel_calls = std::mem::take(&mut checker.kernel_calls);
     let unused_effects = std::mem::take(&mut checker.unused_effects);
     let holes = std::mem::take(&mut checker.holes);
@@ -3777,7 +3645,7 @@ fn check_file(
         .map(|&i| file.functions[i].pos)
         .collect();
     let typed = Typed {
-        defs: &defs,
+        defs,
         types: checker.types,
         drops: checker.drops,
         widened: checker.widened,
@@ -3864,7 +3732,7 @@ fn check_file(
             let built: Vec<Item> = (reached.iter().copied())
                 .filter(|item| !matches!(item, Item::Impl(i) if unbuilt.contains(i)))
                 .collect();
-            let mut all = warnings(&file, &built);
+            let mut all = warnings(file, &built);
             all.extend(unused_effect_warnings(&unused_effects, &as_value, |at| {
                 !of_std(at)
             }));
@@ -3872,6 +3740,317 @@ fn check_file(
             all
         },
     })
+}
+
+fn rebuild_names(file: &File) -> Names<'_> {
+    let mut functions: ScopeTable<usize> = ScopeTable::default();
+    let mut types: ScopeTable<Item> = ScopeTable::default();
+    let mut trait_fns: Map<&str, Vec<(usize, usize)>> = Map::default();
+    let mut effects: ScopeTable<usize> = ScopeTable::default();
+    for (i, f) in file.functions.iter().enumerate() {
+        functions.insert(f.pos, &f.name, i);
+    }
+    for (i, s) in file.structs.iter().enumerate() {
+        types.insert(s.pos, &s.name, Item::Struct(i));
+    }
+    for (i, e) in file.enums.iter().enumerate() {
+        types.insert(e.pos, &e.name, Item::Enum(i));
+    }
+    for (k, t) in file.traits.iter().enumerate() {
+        types.insert(t.pos, &t.name, Item::Trait(k));
+        for (i, f) in t.functions.iter().enumerate() {
+            let list = trait_fns.entry(f.name.as_str()).or_default();
+            if !list.iter().any(|(tr, _)| *tr == k) {
+                list.push((k, i));
+            }
+        }
+    }
+    for (i, e) in file.effects.iter().enumerate() {
+        effects.insert(e.pos, &e.name, i);
+    }
+    Names {
+        functions,
+        types,
+        effects,
+        trait_fns,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_defs<'a>(
+    file: &'a File,
+    whole: bool,
+    skip_std_proofs: Set<usize>,
+    resolution: Resolution,
+    function_names: ScopeTable<'a, usize>,
+    trait_fns: Map<&'a str, Vec<(usize, usize)>>,
+    types: ScopeTable<'a, Item>,
+    effect_names: ScopeTable<'a, usize>,
+    items: &Items,
+    reached_types: &[Def],
+    refused_qualified: &'a [Pos],
+    errors: &mut Vec<Error>,
+) -> Defs<'a> {
+    let mut defs = Defs {
+        file,
+        whole,
+        skip_std_proofs,
+        resolution,
+        function_names,
+        types,
+        effect_names,
+        trait_fns,
+        cyclic: vec![false; file.structs.len()],
+        cyclic_enums: vec![false; file.enums.len()],
+        boxed: vec![false; file.structs.len()],
+        boxed_enums: vec![false; file.enums.len()],
+        implicit: vec![0; file.structs.len()],
+        constructions: Vec::new(),
+        field_items: Vec::new(),
+        env_lambdas: Vec::new(),
+        env_at: Map::default(),
+        env_owner: Vec::new(),
+        env_types: Map::default(),
+        env_calls: Map::default(),
+        env_unsettled: Set::default(),
+        struct_scopes: Vec::new(),
+        fields: Vec::new(),
+        enum_scopes: Vec::new(),
+        cases: Vec::new(),
+        signatures: Vec::new(),
+        trait_sigs: Vec::new(),
+        outs: (file.traits.iter())
+            .map(|t| t.generics.iter().map(|g| g.out.is_some()).collect())
+            .collect(),
+        impls: Vec::new(),
+        impls_of: vec![Vec::new(); file.traits.len()],
+        fmt: prelude_item(file, Kind::Trait, "Fmt"),
+        repr: prelude_item(file, Kind::Trait, "Repr"),
+        eq: prelude_item(file, Kind::Trait, "Eq"),
+        exit: prelude_item(file, Kind::Trait, "Exit"),
+        iterate: prelude_item(file, Kind::Trait, "Iterate"),
+        ord: prelude_item(file, Kind::Trait, "Ord"),
+        operators: ["Add", "Sub", "Mul", "Div", "Rem"].map(|n| prelude_item(file, Kind::Trait, n)),
+        hash: prelude_item(file, Kind::Trait, "Hash"),
+        index: prelude_item(file, Kind::Trait, "Index"),
+        convert: prelude_item(file, Kind::Trait, "Convert"),
+        bits: try_prelude_trait(file, "Bits").unwrap_or(usize::MAX),
+        wrapping: try_prelude_trait(file, "Wrapping").unwrap_or(usize::MAX),
+        function: prelude_item(file, Kind::Trait, "Function"),
+        serialize: library_item(file, items, "std.serialize", Kind::Trait, "Serialize"),
+        writer: library_item(file, items, "std.serialize", Kind::Trait, "Writer"),
+        deserialize: library_item(file, items, "std.deserialize", Kind::Trait, "Deserialize"),
+        reader: library_item(file, items, "std.deserialize", Kind::Trait, "Reader"),
+        describe: library_item(file, items, "std.describe", Kind::Trait, "Describe"),
+        describer: library_item(file, items, "std.describe", Kind::Trait, "Describer"),
+        from_text: library_item(file, items, "std.text", Kind::Trait, "FromText"),
+        from_request: library_item(file, items, "std.http", Kind::Trait, "FromRequest"),
+        random: library_item(file, items, "std.random", Kind::Trait, "Random"),
+        key: library_item(file, items, "std.random", Kind::Struct, "Key"),
+        map: library_item(file, items, "std.map", Kind::Struct, "Map"),
+        read_error: library_item(file, items, "std.deserialize", Kind::Struct, "ReadError"),
+        problem: library_item(file, items, "std.deserialize", Kind::Enum, "Problem"),
+        frame: library_item(file, items, "std.task", Kind::Struct, "Frame"),
+        task: library_item(file, items, "std.task", Kind::Struct, "Task"),
+        handles: [
+            ("Listener", "stop"),
+            ("Connection", "close"),
+            ("Socket", "unbind"),
+        ]
+        .into_iter()
+        .filter_map(|(name, end)| {
+            library_item(file, items, "std.net", Kind::Struct, name).map(|s| (s, end))
+        })
+        .collect(),
+        files: [("ReadFile", "close_read"), ("WriteFile", "close_write")]
+            .into_iter()
+            .filter_map(|(name, end)| {
+                library_item(file, items, "std.fs", Kind::Struct, name).map(|s| (s, end))
+            })
+            .collect(),
+        poll: library_item(file, items, "std.task", Kind::Enum, "Poll"),
+        wait: library_item(file, items, "std.task", Kind::Enum, "Wait"),
+        boolean: prelude_item(file, Kind::Enum, "bool"),
+        order: prelude_item(file, Kind::Enum, "Order"),
+        option: prelude_item(file, Kind::Enum, "Option"),
+        flow: prelude_item(file, Kind::Enum, "Flow"),
+        code: prelude_item(file, Kind::Enum, "Code"),
+        result: prelude_item(file, Kind::Enum, "Result"),
+        range: prelude_item(file, Kind::Struct, "Range"),
+        withouts: Vec::new(),
+        default_depth: Cell::new(0),
+        has_alias: file.structs.iter().any(|s| s.alias.is_some()),
+        written_here: RefCell::new(None),
+        spelled: Cell::new(Spelled::default()),
+        refused: (file.functions.iter())
+            .filter(|f| {
+                (f.params.iter().map(|p| &p.ty))
+                    .chain(&f.result)
+                    .any(writes_unbuilt)
+            })
+            .map(|f| (f.pos, f.end))
+            .collect(),
+        refused_qualified,
+        bound_params: RefCell::new(Vec::new()),
+    };
+    alias_cycles(&mut defs, errors);
+    cycles(&mut defs, reached_types, errors);
+    defs.implicit = (0..file.structs.len())
+        .map(|s| defs.implicit_arity(s, &mut Vec::new()))
+        .collect();
+    defs.struct_scopes = file
+        .structs
+        .iter()
+        .map(|s| {
+            let mut scope = defs.scope(&s.generics, &[]);
+            defs.add_implicit(&mut scope, s.fields.iter().map(|f| &f.ty));
+            scope
+        })
+        .collect();
+    defs.fields = (file.structs.iter().enumerate())
+        .map(|(i, s)| {
+            (s.fields.iter())
+                .map(|f| defs.quietly(&f.ty, &defs.struct_scopes[i]))
+                .collect()
+        })
+        .collect();
+    defs.constructions = (0..file.structs.len())
+        .map(|s| {
+            (file.structs[s]
+                .fields
+                .iter()
+                .any(|f| f.ty.statement.is_some()))
+            .then(|| construction_as_call(&defs, s))
+        })
+        .collect();
+    defs.field_items = (file.structs.iter().enumerate())
+        .map(|(i, s)| {
+            (s.fields.iter())
+                .map(|f| {
+                    let written = f.function.as_ref()?;
+                    match defs.quietly(written, &defs.struct_scopes[i]) {
+                        Ty::Fn(items) => Some(items),
+                        _ => None,
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    (defs.env_lambdas, defs.env_owner) = env_lambdas(&defs);
+    defs.env_at = (defs.env_lambdas.iter().enumerate())
+        .filter_map(|(s, l)| Some((l.as_ref()?.0.pos, s)))
+        .collect();
+    defs.enum_scopes = file
+        .enums
+        .iter()
+        .map(|e| defs.scope(&e.generics, &[]))
+        .collect();
+    defs.cases = (file.enums.iter().enumerate())
+        .map(|(i, e)| {
+            (e.cases.iter())
+                .map(|c| c.ty.as_ref().map(|t| defs.quietly(t, &defs.enum_scopes[i])))
+                .collect()
+        })
+        .collect();
+    defs.signatures = (file.functions.iter())
+        .map(|f| defs.signature_of(f))
+        .collect();
+    defs.trait_sigs = (file.traits.iter())
+        .map(|t| {
+            (t.functions.iter())
+                .map(|f| {
+                    let generics: Vec<Generic> =
+                        t.generics.iter().chain(&f.generics).cloned().collect();
+                    let mut sig = defs.signature(f, defs.scope(&generics, &[]));
+                    sig.param_defaults = Vec::new();
+                    if matches!(t.name.as_str(), "Eq" | "Ord") {
+                        for (_, ty) in &mut sig.params {
+                            if *ty == Ty::Param(1) {
+                                *ty = Ty::Param(0);
+                            }
+                        }
+                    }
+                    sig
+                })
+                .collect()
+        })
+        .collect();
+    for (i, im) in file.impls.iter().enumerate() {
+        let info = impl_info(&defs, im);
+        if let Some(info) = &info {
+            defs.impls_of[info.of].push(i);
+        }
+        defs.impls.push(info);
+    }
+    for k in 0..file.traits.len() {
+        for (at, &j) in defs.impls_of[k].iter().enumerate() {
+            let covered = defs.impls_of[k][..at].iter().copied().find(|&i| {
+                let a = defs.impls[i].as_ref().expect("listed");
+                let b = defs.impls[j].as_ref().expect("listed");
+                a.chosen
+                    && a.scope.requires.is_empty()
+                    && b.scope.requires.is_empty()
+                    && overlaps(&defs.outs[k], a, b)
+                    && !defs.more_specific(i, j)
+                    && !defs.more_specific(j, i)
+            });
+            if let (Some(earlier), Some(info)) = (covered, &mut defs.impls[j]) {
+                info.chosen = false;
+                info.covered_by = Some(earlier);
+            }
+        }
+    }
+    defs.withouts = withouts(&defs, errors);
+    settle_env_types(&mut defs);
+    defs
+}
+
+fn run_checker<'a>(
+    defs: &'a Defs<'a>,
+    errors: Vec<Error>,
+    main: usize,
+    start_at: usize,
+    reached: &[Item],
+    unbuilt: &Set<usize>,
+) -> Checker<'a> {
+    let mut checker = Checker::new(defs, errors);
+    checker.main(main);
+    for &item in reached {
+        match item {
+            Item::Fn(f) => checker.signature(f),
+            Item::Struct(s) => checker.structure(s),
+            Item::Enum(e) => checker.enumeration(e),
+            Item::Trait(k) => checker.declared_trait(k),
+            Item::Impl(i) => checker.implementation(i),
+        }
+    }
+    for &item in reached {
+        match item {
+            Item::Fn(f) if defs.is_operation(f) => {}
+            Item::Fn(f) => {
+                if check_property_params(defs, f, &mut checker.errors) {
+                    checker.body(Template::Free(f));
+                }
+            }
+            Item::Impl(i) if !unbuilt.contains(&i) => {
+                if let Some(info) = &defs.impls[i] {
+                    for (fi, at) in info.fns.iter().enumerate() {
+                        if at.is_some() {
+                            checker.body(Template::Impl(i, fi));
+                        }
+                    }
+                }
+            }
+            Item::Impl(_) | Item::Struct(_) | Item::Enum(_) | Item::Trait(_) => {}
+        }
+    }
+    checker.recursion(start_at, &mut Set::default(), &mut Set::default());
+    for (k, f) in defs.file.functions.iter().enumerate() {
+        if (is_proof(f) || defs.is_proof_fn_def(k)) && !of_prelude(f.pos) {
+            checker.recursion(k, &mut Set::default(), &mut Set::default());
+        }
+    }
+    checker
 }
 
 /// The warnings for the effects functions list and nothing in them needs, at
@@ -8390,6 +8569,7 @@ impl<'a> Checker<'a> {
             type_args: Map::default(),
             comptime_known: Set::default(),
             comptime_alloc: Map::default(),
+            code_calls: Vec::new(),
             frame_gives: Map::default(),
             seeded: None,
             extended: Map::default(),
@@ -8530,6 +8710,8 @@ struct Checker<'a> {
     comptime_known: Set<usize>,
     /// Expressions (`Interp` or `<Alloc>`-only `Call`) evaluated at compile time.
     comptime_alloc: Map<usize, ComptimeSite>,
+    /// Calls to functions over code to evaluate and splice at compile time.
+    code_calls: Vec<code::CodeCallSite>,
     /// Whether the call of a trait's function being checked has types no
     /// implementation is for, which is already reported.
     no_impl: bool,
@@ -8688,6 +8870,12 @@ struct Body<'a> {
     comptime_names: Vec<usize>,
     /// Expression addresses in this body known to be compile-time-evaluable.
     comptime_known: Set<usize>,
+    /// Nesting depth inside `code { ... }` expressions.
+    in_code: usize,
+    /// Whether the enclosing function is a function over code.
+    is_code_fn: bool,
+    /// The template of the enclosing function, if any.
+    owner: Option<Template>,
 }
 
 impl<'a> Checker<'a> {
@@ -8842,8 +9030,12 @@ impl<'a> Checker<'a> {
     }
 
     /// Reports the first function type in a type, which only a parameter's
-    /// type may be.
+    /// type (or the inner type of `Code[...]`) may be.
     fn no_function(&mut self, t: &Type) -> bool {
+        if t.name == "Code" && t.args.len() == 1 {
+            self.passed(&t.args[0]);
+            return true;
+        }
         if t.function && !t.is_proof_fn() {
             self.errors.push(Error::unsupported(
                 t.pos,
@@ -8862,6 +9054,10 @@ impl<'a> Checker<'a> {
     }
 
     fn passed(&mut self, t: &Type) {
+        if t.name == "Code" && t.args.len() == 1 {
+            self.passed(&t.args[0]);
+            return;
+        }
         match t.args.split_last() {
             Some((gives, params)) if t.function => {
                 for p in params {
@@ -9607,6 +9803,12 @@ impl<'a> Checker<'a> {
             skip_proofs: self.defs.skip_proofs(f.pos),
             comptime_names: Vec::new(),
             comptime_known: Set::default(),
+            in_code: 0,
+            is_code_fn: match template {
+                Template::Free(i) => code::is_code_fn(self.defs, &self.defs.signatures[i]),
+                Template::Impl(_, _) | Template::Given(_, _) => false,
+            },
+            owner: Some(template),
         };
         body.facts.solving = self.solve.is_some();
         body.facts.reads_bytes = !body.skip_proofs && self.needs_boundaries(f);

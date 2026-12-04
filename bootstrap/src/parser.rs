@@ -685,6 +685,10 @@ pub enum Pattern {
     },
     /// A text, which matches a text equal to it.
     Text { text: Vec<u8>, pos: Pos },
+    /// A `code { ... }` pattern that matches a `Code[T]` value against a
+    /// typed Smith expression shape, with `run(name)` binding sub-terms as
+    /// `Code[...]` values.
+    Code { pos: Pos, body: Vec<Stmt> },
 }
 
 impl Pattern {
@@ -698,7 +702,8 @@ impl Pattern {
             Pattern::Tuple { pos, .. }
             | Pattern::List { pos, .. }
             | Pattern::Number { pos, .. }
-            | Pattern::Text { pos, .. } => *pos,
+            | Pattern::Text { pos, .. }
+            | Pattern::Code { pos, .. } => *pos,
         }
     }
 }
@@ -1410,6 +1415,26 @@ impl Parser<'_> {
         match self.tok() {
             Tok::Ident(name) => {
                 let name = name.clone();
+                self.bump();
+                Ok((name, pos))
+            }
+            tok => Err(self.expected(what, tok)),
+        }
+    }
+
+    /// Parses an enum case name: an identifier, or one of `fn`, `match`,
+    /// `for`, `loop` when written as a case name (in an enum definition or
+    /// after `.`).
+    pub(super) fn case_name(&mut self, what: &str) -> Result<(String, Pos), Error> {
+        let pos = self.pos();
+        match self.tok() {
+            Tok::Ident(name) => {
+                let name = name.clone();
+                self.bump();
+                Ok((name, pos))
+            }
+            Tok::Keyword(w @ ("fn" | "match" | "for" | "loop")) => {
+                let name = (*w).to_string();
                 self.bump();
                 Ok((name, pos))
             }
@@ -2546,7 +2571,7 @@ impl Parser<'_> {
                 continue;
             }
             self.bump();
-            let (name, pos) = self.ident("a field's name")?;
+            let (name, pos) = self.case_name("a field's name")?;
             expr = match expr {
                 Expr::Name {
                     name: qualifier,

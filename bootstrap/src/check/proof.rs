@@ -3132,6 +3132,9 @@ impl<'a> Checker<'a> {
             skip_proofs: self.defs.skip_proofs(f.pos),
             comptime_names: Vec::new(),
             comptime_known: crate::hash::Set::default(),
+            in_code: 0,
+            is_code_fn: false,
+            owner: None,
         };
         let proof_param = |e: &Expr| {
             (0..f.params.len()).any(|k| {
@@ -4660,7 +4663,7 @@ fn contains_mutation(stmts: &[Stmt]) -> bool {
             Pattern::Bind { var, .. } => var.is_some(),
             Pattern::Case { inner, .. } => inner.as_deref().is_some_and(pat_mut),
             Pattern::Tuple { items, .. } | Pattern::List { items, .. } => items.iter().any(pat_mut),
-            Pattern::Number { .. } | Pattern::Text { .. } => false,
+            Pattern::Number { .. } | Pattern::Text { .. } | Pattern::Code { .. } => false,
         }
     }
     fn loop_mut(l: &Loop) -> bool {
@@ -4776,6 +4779,9 @@ impl<'a> Checker<'a> {
             skip_proofs: false,
             comptime_names: Vec::new(),
             comptime_known: crate::hash::Set::default(),
+            in_code: 0,
+            is_code_fn: false,
+            owner: None,
         };
         let mut ok_names = Vec::new();
         self.prove_property_block(&mut body, &def.body, &mut ok_names)

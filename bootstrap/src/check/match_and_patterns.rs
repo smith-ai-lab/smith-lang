@@ -21,7 +21,10 @@ pub(super) fn pattern_types_in(pattern: &Pattern, out: &mut dyn FnMut(&str, Pos)
                 pattern_types_in(item, out);
             }
         }
-        Pattern::Bind { .. } | Pattern::Number { .. } | Pattern::Text { .. } => {}
+        Pattern::Bind { .. }
+        | Pattern::Number { .. }
+        | Pattern::Text { .. }
+        | Pattern::Code { .. } => {}
     }
 }
 
@@ -33,6 +36,7 @@ pub(super) fn pattern_names(pattern: &Pattern) -> Vec<(&str, Pos)> {
         Pattern::Tuple { items, .. } | Pattern::List { items, .. } => {
             items.iter().flat_map(pattern_names).collect()
         }
+        Pattern::Code { body, .. } => code::pattern_run_names(body),
         Pattern::Number { .. } | Pattern::Text { .. } => Vec::new(),
     }
 }
@@ -52,6 +56,7 @@ pub(super) enum Pat {
     List(Vec<Pat>),
     Int(i128),
     Text(Vec<u8>),
+    Code,
 }
 
 const ANY: Pat = Pat::Any;
@@ -68,7 +73,12 @@ fn specialize<'p>(rows: &[Vec<&'p Pat>], k: usize, holds: bool) -> Rows<'p> {
             let inner = match r[0] {
                 Pat::Any => &ANY,
                 Pat::Case(j, inner) if *j == k => inner.as_deref().unwrap_or(&ANY),
-                Pat::Case(..) | Pat::Tuple(_) | Pat::List(_) | Pat::Int(_) | Pat::Text(_) => {
+                Pat::Case(..)
+                | Pat::Tuple(_)
+                | Pat::List(_)
+                | Pat::Int(_)
+                | Pat::Text(_)
+                | Pat::Code => {
                     return None;
                 }
             };
@@ -168,8 +178,21 @@ fn missing_rows(defs: &Defs, rows: &[Vec<&Pat>], tys: &[Ty]) -> Vec<Vec<String>>
             }
             out
         }
-        // No list of literals covers every number or every text.
+        // No list of literals or code patterns covers every value without `_`.
         Ty::Int(_) | Ty::Flex(_) | Ty::Text | Ty::List(_) => {
+            let rows: Rows = (rows.iter())
+                .filter(|r| matches!(r[0], Pat::Any))
+                .map(|r| r[1..].to_vec())
+                .collect();
+            (missing_rows(defs, &rows, rest).into_iter())
+                .map(|left| {
+                    let mut row = vec!["_".to_string()];
+                    row.extend(left);
+                    row
+                })
+                .collect()
+        }
+        _ if rows.iter().any(|r| matches!(r[0], Pat::Code)) => {
             let rows: Rows = (rows.iter())
                 .filter(|r| matches!(r[0], Pat::Any))
                 .map(|r| r[1..].to_vec())
@@ -253,6 +276,20 @@ fn useful_row(defs: &Defs, rows: &[Vec<&Pat>], row: &[&Pat], tys: &[Ty]) -> bool
             };
             let rows: Rows = (rows.iter())
                 .filter(|r| same(r[0]))
+                .map(|r| r[1..].to_vec())
+                .collect();
+            useful_row(defs, &rows, &row[1..], rest)
+        }
+        (Pat::Code, _) => {
+            let rows: Rows = (rows.iter())
+                .filter(|r| matches!(r[0], Pat::Any))
+                .map(|r| r[1..].to_vec())
+                .collect();
+            useful_row(defs, &rows, &row[1..], rest)
+        }
+        _ if rows.iter().any(|r| matches!(r[0], Pat::Code)) => {
+            let rows: Rows = (rows.iter())
+                .filter(|r| matches!(r[0], Pat::Any))
                 .map(|r| r[1..].to_vec())
                 .collect();
             useful_row(defs, &rows, &row[1..], rest)
@@ -684,6 +721,43 @@ impl<'a> Checker<'a> {
                         None
                     }
                 }
+            }
+            Pattern::Code {
+                pos,
+                body: pat_body,
+            } => {
+                if assigned.is_some() {
+                    self.errors.push(Error::unsupported(
+                        *pos,
+                        "a `code` pattern in a binding's pattern",
+                    ));
+                    return None;
+                }
+                let Some(inner_ty) = code::code_inner(defs, ty) else {
+                    if !ty.unknown() {
+                        self.errors.push(Error::new(
+                            *pos,
+                            format!(
+                                "a `code` pattern matches a `Code[...]` value, and this matches {}",
+                                defs.describe(ty, body.scope)
+                            ),
+                        ));
+                    }
+                    return None;
+                };
+                let inferred = code::infer_pattern_run_types(defs, pat_body, inner_ty);
+                for (name, at) in code::pattern_run_names(pat_body) {
+                    let var_inner = inferred.get(name).cloned().unwrap_or(Ty::Unknown);
+                    let var_ty = Ty::Enum(defs.code, vec![var_inner]);
+                    if body.names.iter().any(|(n, _)| n == name)
+                        || binds.iter().any(|(n, _, _)| n == name)
+                    {
+                        self.errors
+                            .push(Error::new(at, format!("`{name}` is already defined")));
+                    }
+                    binds.push((name.to_string(), var_ty, false));
+                }
+                Some(Pat::Code)
             }
             Pattern::Case {
                 qualifier,

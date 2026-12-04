@@ -290,6 +290,7 @@ fn binds_name(pattern: &Pattern) -> bool {
         Pattern::Bind { .. } => true,
         Pattern::Case { inner, .. } => inner.as_deref().is_some_and(binds_name),
         Pattern::Tuple { items, .. } | Pattern::List { items, .. } => items.iter().any(binds_name),
+        Pattern::Code { body, .. } => !code::pattern_run_names(body).is_empty(),
         Pattern::Number { .. } | Pattern::Text { .. } => false,
     }
 }
@@ -1741,7 +1742,7 @@ impl<'a> Walk<'a> {
                     self.bind_pattern(st, item, lent);
                 }
             }
-            Pattern::Number { .. } | Pattern::Text { .. } => {}
+            Pattern::Number { .. } | Pattern::Text { .. } | Pattern::Code { .. } => {}
         }
     }
 
