@@ -280,6 +280,24 @@ impl Machine {
                 self.write(address, 8, value as u64);
                 self.write(address + 8, 8, (value >> 64) as u64);
             }
+        } else if w & 0xffa0_0c00 == 0x3c80_0000 || w & 0xffa0_ec00 == 0x3ca0_6800 {
+            // ldur/stur q or register-indexed ldr/str q (16 bytes).
+            let address = if w >> 21 & 1 == 1 {
+                let by = if w >> 12 & 1 == 1 { 4 } else { 0 };
+                self.get_sp(rn).wrapping_add(self.get(rm) << by)
+            } else {
+                self.get_sp(rn)
+                    .wrapping_add(signed((w >> 12) & 0x1ff, 9) as u64)
+            };
+            if w >> 22 & 1 == 1 {
+                let low = self.read(address, 8);
+                let high = self.read(address + 8, 8);
+                self.f[rd as usize] = u128::from(low) | (u128::from(high) << 64);
+            } else {
+                let value = self.f[rd as usize];
+                self.write(address, 8, value as u64);
+                self.write(address + 8, 8, (value >> 64) as u64);
+            }
         } else if w & 0x3f00_0000 == 0x3d00_0000 {
             // ldr or str of a float, with an offset that is a multiple of its size.
             let size = 1u64 << (w >> 30);
@@ -291,14 +309,27 @@ impl Machine {
                 let value = self.f[rd as usize] as u64;
                 self.write(address, size, value);
             }
-        } else if w & 0x3fe0_ec00 == 0x3c20_6800 {
-            // str of a float, at an address that is a register and another,
-            // shifted left by log2 of its size or not.
+        } else if w & 0x3f20_ec00 == 0x3c20_6800 || w & 0x3f20_0c00 == 0x3c00_0000 {
+            // ldr/str of a float with register offset or unscaled signed 9-bit offset.
             let size = 1u64 << (w >> 30);
-            let by = if w >> 12 & 1 == 1 { size.trailing_zeros() } else { 0 };
-            let address = self.get_sp(rn) + (self.get(rm) << by);
-            let value = self.f[rd as usize] as u64;
-            self.write(address, size, value);
+            let address = if w >> 21 & 1 == 1 {
+                let by = if w >> 12 & 1 == 1 {
+                    size.trailing_zeros()
+                } else {
+                    0
+                };
+                self.get_sp(rn).wrapping_add(self.get(rm) << by)
+            } else {
+                self.get_sp(rn)
+                    .wrapping_add(signed((w >> 12) & 0x1ff, 9) as u64)
+            };
+            if w >> 22 & 3 == 1 {
+                self.f[rd as usize] = u128::from(self.read(address, size));
+            } else {
+                assert!(w >> 22 & 3 == 0, "unknown instruction {w:#010x}");
+                let value = self.f[rd as usize] as u64;
+                self.write(address, size, value);
+            }
         } else if w == 0xd400_0001 {
             return self.system_call();
         } else if w & 0x7c00_0000 == 0x1400_0000 {
@@ -449,13 +480,36 @@ impl Machine {
         } else if w & 0xffe0_fc00 == 0x9b40_7c00 {
             let product = self.get(rn) as i64 as i128 * self.get(rm) as i64 as i128;
             self.set(rd, (product >> 64) as u64);
-        } else if w & 0x3fe0_ec00 == 0x3820_6800 {
-            // str xt, [xn, xm, lsl #log2(size)], or with no shift.
+        } else if w & 0x3f20_ec00 == 0x3820_6800 || w & 0x3f20_0c00 == 0x3800_0000 {
+            // ldr/str with register offset or unscaled signed 9-bit offset (ldur/stur).
             let size = 1u64 << (w >> 30);
-            let by = if w >> 12 & 1 == 1 { size.trailing_zeros() } else { 0 };
-            let address = self.get_sp(rn) + (self.get(rm) << by);
-            let value = self.get(rd);
-            self.write(address, size, value);
+            let address = if w >> 21 & 1 == 1 {
+                let by = if w >> 12 & 1 == 1 {
+                    size.trailing_zeros()
+                } else {
+                    0
+                };
+                self.get_sp(rn).wrapping_add(self.get(rm) << by)
+            } else {
+                self.get_sp(rn)
+                    .wrapping_add(signed((w >> 12) & 0x1ff, 9) as u64)
+            };
+            match w >> 22 & 3 {
+                0 => {
+                    let value = self.get(rd);
+                    self.write(address, size, value);
+                }
+                1 => {
+                    let value = self.read(address, size);
+                    self.set(rd, value);
+                }
+                2 => {
+                    let value = self.read(address, size);
+                    let shift = 64 - 8 * size;
+                    self.set(rd, ((value << shift) as i64 >> shift) as u64);
+                }
+                _ => panic!("unknown instruction {w:#010x}"),
+            }
         } else if w & 0x3f00_0000 == 0x3900_0000 {
             let size = 1u64 << (w >> 30);
             let address = self.get_sp(rn) + (((w >> 10) & 0xfff) as u64) * size;

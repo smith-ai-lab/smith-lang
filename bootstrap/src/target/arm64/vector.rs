@@ -11,7 +11,7 @@
 //! no instruction that says where the first lane of a mask that is set is, which
 //! is made from `shrn`, `rbit`, and `clz`.
 
-use super::{Asm, Loc, NE, Place, SP, System, V29, V30, V31, Writer, X15, X16, X17};
+use super::{Asm, Loc, NE, Place, System, V29, V30, V31, Writer, X15, X16, X17};
 use crate::scalar::{
     Binary, FloatBinary, FloatBits, FloatCompare, Fused, Lane, Relation, Type, Value,
 };
@@ -50,34 +50,14 @@ impl Asm {
         self.vector_three(0x4ea0_1c00, rd, rn, rn);
     }
 
-    /// The register that holds the address of a place, and the number of 16
-    /// bytes from it that the instruction takes. A place in the frame that is not a
-    /// multiple of 16, or is too far for the instruction, is reached through x15.
-    fn reach_vector(&mut self, place: Place) -> (u32, u32) {
-        match place {
-            Place::At(r) => (r, 0),
-            Place::Indexed { .. } => unreachable!("a vector is not written at an index"),
-            Place::Frame(offset) => {
-                if offset.is_multiple_of(16) && offset / 16 < 1 << 12 {
-                    (SP, offset / 16)
-                } else {
-                    self.add_immediate(0x9100_0000, X15, SP, offset);
-                    (X15, 0)
-                }
-            }
-        }
-    }
-
     /// `ldr qt, [place]`.
     pub fn vector_load(&mut self, rt: u32, from: Place) {
-        let (base, at) = self.reach_vector(from);
-        self.word(0x3dc0_0000 | at << 10 | base << 5 | rt);
+        self.memory(0x3dc0_0000, rt, 16, from);
     }
 
     /// `str qt, [place]`.
     pub fn vector_store(&mut self, to: Place, rt: u32) {
-        let (base, at) = self.reach_vector(to);
-        self.word(0x3d80_0000 | at << 10 | base << 5 | rt);
+        self.memory(0x3d80_0000, rt, 16, to);
     }
 
     /// `movi vd.2d, #0` or `movi vd.2d, #0xffffffffffffffff`.
@@ -180,10 +160,10 @@ impl<S: System> Writer<'_, S> {
         asm.vector_store(to, r);
     }
 
-    /// `ldr q` of the vector at the address, into the home of the result.
-    pub(super) fn vector_from_memory(&self, asm: &mut Asm, result: Value, address: u32) {
+    /// `ldr q` of the vector at the place, into the home of the result.
+    pub(super) fn vector_from_memory(&self, asm: &mut Asm, result: Value, from: Place) {
         let t = self.vector_target(result);
-        asm.vector_load(t, Place::At(address));
+        asm.vector_load(t, from);
         self.vector_finish(asm, result, t);
     }
 

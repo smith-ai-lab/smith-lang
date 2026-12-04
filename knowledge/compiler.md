@@ -311,6 +311,8 @@ The program's data, its texts, its values at the top level, and its compile-time
 
 Targets share what they have in common: the arm64 instructions are written once for every arm64 target, the x86-64 instructions once for every x86-64 target, the ELF writer once for both Linux targets, the Mach-O writer once for both macOS targets, and the PE writer once for both Windows targets.
 
+Both x86-64 and arm64 fold single-use address arithmetic that immediately precedes a load or store (apart from held constants) into the memory operand itself, emitting no separate `lea`, `add`, `mul`, or shift instruction and freeing constants used only as offsets or scales from register allocation. On x86-64, loads and stores fold displaced addressing `[base + disp]` (for any signed 32-bit displacement), indexed addressing `[base + index * scale]` (for scales 1, 2, 4, and 8), and combined `[base + index * scale + disp]`, across integers, addresses, floats, and vectors. On arm64, loads and stores fold displaced addressing `[base, #disp]` (unsigned scaled offsets that are multiples of the access width below `4096 * width`, and signed unscaled 9-bit byte offsets `-256..=255` via `ldur`/`stur`) and register-indexed addressing `[base, index]` (scale 1) or `[base, index, lsl #s]` (scale equal to the access width), across integers, addresses, floats, and vectors.
+
 Everything runs as native code, including compile-time code such as literal conversion. The checker contains a small symbolic evaluator that simplifies expressions with unknowns, such as `n + 0`, to compare types. It defines what core terms mean, so it is also the test oracle.
 
 ### The instructions a chip must have
