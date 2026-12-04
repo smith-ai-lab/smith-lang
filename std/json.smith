@@ -48,20 +48,12 @@ struct Out {
   top: Nat
 }
 
-fn put(to: mut Out, b: 0..128) <Alloc> {
-  append_ascii(mut to.bytes, b)
-}
-
-fn put_text(to: mut Out, s: str) <Alloc> {
-  append(mut to.bytes, s)
-}
-
 // A hexadecimal digit, in lower case, of a number below 16.
 fn put_hex(to: mut Out, d: Byte) <Alloc> {
   if d < 10 {
-    put(mut to, d + 48)
+    append_ascii(mut to.bytes, d + 48)
   } else if d < 16 {
-    put(mut to, d + 87)
+    append_ascii(mut to.bytes, d + 87)
   }
 }
 
@@ -69,10 +61,10 @@ fn put_hex(to: mut Out, d: Byte) <Alloc> {
 // they are.
 fn run(to: mut Out, s: str, from: Nat, end: Nat) <Alloc> {
   if from == 0 and end == s.size {
-    put_text(mut to, s)
+    append(mut to.bytes, s)
   } else if from < end and end <= s.size {
     match from_utf8(s.bytes[from..end]) {
-      .ok(t) { put_text(mut to, t) }
+      .ok(t) { append(mut to.bytes, t) }
       .err(e) { }
     }
   }
@@ -81,21 +73,21 @@ fn run(to: mut Out, s: str, from: Nat, end: Nat) <Alloc> {
 // How a byte that a string cannot hold as it is is written.
 fn escape(to: mut Out, b: Byte) <Alloc> {
   if b == '"' {
-    put_text(mut to, "\\\"")
+    append(mut to.bytes, "\\\"")
   } else if b == '\\' {
-    put_text(mut to, "\\\\")
+    append(mut to.bytes, "\\\\")
   } else if b == '\n' {
-    put_text(mut to, "\\n")
+    append(mut to.bytes, "\\n")
   } else if b == '\t' {
-    put_text(mut to, "\\t")
+    append(mut to.bytes, "\\t")
   } else if b == 13 {
-    put_text(mut to, "\\r")
+    append(mut to.bytes, "\\r")
   } else if b == 8 {
-    put_text(mut to, "\\b")
+    append(mut to.bytes, "\\b")
   } else if b == 12 {
-    put_text(mut to, "\\f")
+    append(mut to.bytes, "\\f")
   } else {
-    put_text(mut to, "\\u00")
+    append(mut to.bytes, "\\u00")
     put_hex(mut to, shift_right(b, 4))
     put_hex(mut to, bit_and(b, 15))
   }
@@ -106,22 +98,28 @@ fn escape(to: mut Out, b: Byte) <Alloc> {
 // between two that are escaped are written together.
 fn body(to: mut Out, s: str) <Alloc> {
   mut from: Nat = 0
-  loop i in 0..s.size {
+  loop i in 0..s.size
+    invariant from <= i
+    invariant boundary(s, from)
+  {
     b = s[i]
-    if b >= 32 and b != '"' and b != '\\' {
-    } else {
-      run(mut to, s, from, i)
+    if b < 32 or b == '"' or b == '\\' {
+      if from < i { append(mut to.bytes, s[from..i]) }
       escape(mut to, b)
       from = i + 1
     }
   }
-  run(mut to, s, from, s.size)
+  if from == 0 {
+    append(mut to.bytes, s)
+  } else if from < s.size {
+    append(mut to.bytes, s[from..s.size])
+  }
 }
 
 fn quote(to: mut Out, s: str) <Alloc> {
-  put_text(mut to, "\"")
+  append_ascii(mut to.bytes, '"')
   body(mut to, s)
-  put_text(mut to, "\"")
+  append_ascii(mut to.bytes, '"')
 }
 
 // A name with each `_` that is followed by a lower case letter taken out, and
@@ -136,7 +134,7 @@ fn camel_case(to: mut Out, name: str) <Alloc> {
     next: Byte = if i + 1 < name.size { name[i + 1] } else { 0 }
     if i >= after and name[i] == '_' and before != '_' and next >= 'a' and next <= 'z' {
       run(mut to, name, from, i)
-      put(mut to, next - 32)
+      append_ascii(mut to.bytes, next - 32)
       from = saturating_add(i, 2)
       after = saturating_add(i, 2)
     }
@@ -145,29 +143,22 @@ fn camel_case(to: mut Out, name: str) <Alloc> {
   run(mut to, name, from, name.size)
 }
 
-// Starts a value: a `,` where the value follows another, or what a case
-// that holds a value gives before it.
-fn start(to: mut Out) <Alloc> {
-  if to.tagged {
-    put_text(mut to, ",\"value\":")
-    push(mut to.opens, Open(depth: to.depth, below: to.top))
-    to.top = to.opens.size
-    to.tagged = false
-  } else if to.comma {
-    put(mut to, ',')
-  }
-  to.comma = false
+// Writes the `"value":` wrapper for a tagged case holding a non-struct value.
+fn start_tagged(to: mut Out) <Alloc> {
+  append(mut to.bytes, ",\"value\":")
+  push(mut to.opens, Open(depth: to.depth, below: to.top))
+  to.top = to.opens.size
+  to.tagged = false
 }
 
-// Ends a value, and closes each case whose value it is.
-fn ended(to: mut Out) <Alloc> {
-  to.comma = true
+// Closes any open case wrappers that end at the current depth.
+fn close_opens(to: mut Out) <Alloc> {
   loop j in 0..to.top {
     t = to.top
     if t > 0 and t <= to.opens.size {
       frame = to.opens[t - 1]
       if frame.depth == to.depth {
-        put(mut to, '}')
+        append_ascii(mut to.bytes, '}')
         to.top = frame.below
       } else {
         break
@@ -176,24 +167,6 @@ fn ended(to: mut Out) <Alloc> {
       break
     }
   }
-}
-
-fn scalar(to: mut Out, s: str) <Alloc> {
-  start(mut to)
-  put_text(mut to, s)
-  ended(mut to)
-}
-
-fn open(to: mut Out, b: 0..128) <Alloc> {
-  start(mut to)
-  put(mut to, b)
-  to.depth = saturating_add(to.depth, 1)
-}
-
-fn close(to: mut Out, b: 0..128) <Alloc> {
-  put(mut to, b)
-  to.depth = saturating_sub(to.depth, 1)
-  ended(mut to)
 }
 
 // The bytes as the bytes of a text: each byte that does not begin a character
@@ -233,86 +206,236 @@ fn text_of(bytes: Slice[Byte]) -> str <Alloc> {
 
 impl Writer[Out] {
   fn boolean(w: mut Out, value: bool) <Alloc> {
-    if value { scalar(mut w, "true") } else { scalar(mut w, "false") }
+    if w.tagged {
+      start_tagged(mut w)
+    } else if w.comma {
+      append_ascii(mut w.bytes, ',')
+    }
+    if value { append(mut w.bytes, "true") } else { append(mut w.bytes, "false") }
+    w.comma = true
+    if w.top > 0 { close_opens(mut w) }
   }
-  fn signed(w: mut Out, value: Int) <Alloc> { scalar(mut w, Fmt.fmt(value)) }
-  fn unsigned(w: mut Out, value: u64) <Alloc> { scalar(mut w, Fmt.fmt(value)) }
+  fn signed(w: mut Out, value: Int) <Alloc> {
+    if w.tagged {
+      start_tagged(mut w)
+    } else if w.comma {
+      append_ascii(mut w.bytes, ',')
+    }
+    if value >= 0 and value < 10 {
+      append_ascii(mut w.bytes, value + '0')
+    } else if value < 0 and value > -10 {
+      append_ascii(mut w.bytes, '-')
+      append_ascii(mut w.bytes, (0 - value) + '0')
+    } else {
+      append(mut w.bytes, Fmt.fmt(value))
+    }
+    w.comma = true
+    if w.top > 0 { close_opens(mut w) }
+  }
+  fn unsigned(w: mut Out, value: u64) <Alloc> {
+    if w.tagged {
+      start_tagged(mut w)
+    } else if w.comma {
+      append_ascii(mut w.bytes, ',')
+    }
+    if value < 10 {
+      append_ascii(mut w.bytes, value + '0')
+    } else {
+      append(mut w.bytes, Fmt.fmt(value))
+    }
+    w.comma = true
+    if w.top > 0 { close_opens(mut w) }
+  }
   fn text(w: mut Out, value: str) <Alloc> {
-    start(mut w)
+    if w.tagged {
+      start_tagged(mut w)
+    } else if w.comma {
+      append_ascii(mut w.bytes, ',')
+    }
     quote(mut w, value)
-    ended(mut w)
+    w.comma = true
+    if w.top > 0 { close_opens(mut w) }
   }
-  fn nothing(w: mut Out) <Alloc> { scalar(mut w, "null") }
-  fn absent(w: mut Out) <Alloc> { scalar(mut w, "null") }
-  fn present(w: mut Out) <Alloc> { if w.tagged { start(mut w) } }
-  fn sequence(w: mut Out, size: Nat) <Alloc> { open(mut w, '[') }
-  fn end_sequence(w: mut Out) <Alloc> { close(mut w, ']') }
-  fn tuple(w: mut Out, size: Nat) <Alloc> { open(mut w, '[') }
-  fn end_tuple(w: mut Out) <Alloc> { close(mut w, ']') }
+  fn nothing(w: mut Out) <Alloc> {
+    if w.tagged {
+      start_tagged(mut w)
+    } else if w.comma {
+      append_ascii(mut w.bytes, ',')
+    }
+    append(mut w.bytes, "null")
+    w.comma = true
+    if w.top > 0 { close_opens(mut w) }
+  }
+  fn absent(w: mut Out) <Alloc> {
+    if w.tagged {
+      start_tagged(mut w)
+    } else if w.comma {
+      append_ascii(mut w.bytes, ',')
+    }
+    append(mut w.bytes, "null")
+    w.comma = true
+    if w.top > 0 { close_opens(mut w) }
+  }
+  fn present(w: mut Out) <Alloc> {
+    if w.tagged {
+      start_tagged(mut w)
+      w.comma = false
+    }
+  }
+  fn sequence(w: mut Out, size: Nat) <Alloc> {
+    if w.tagged {
+      start_tagged(mut w)
+    } else if w.comma {
+      append_ascii(mut w.bytes, ',')
+    }
+    w.comma = false
+    append_ascii(mut w.bytes, '[')
+    w.depth = saturating_add(w.depth, 1)
+  }
+  fn end_sequence(w: mut Out) <Alloc> {
+    append_ascii(mut w.bytes, ']')
+    w.depth = saturating_sub(w.depth, 1)
+    w.comma = true
+    if w.top > 0 { close_opens(mut w) }
+  }
+  fn tuple(w: mut Out, size: Nat) <Alloc> {
+    if w.tagged {
+      start_tagged(mut w)
+    } else if w.comma {
+      append_ascii(mut w.bytes, ',')
+    }
+    w.comma = false
+    append_ascii(mut w.bytes, '[')
+    w.depth = saturating_add(w.depth, 1)
+  }
+  fn end_tuple(w: mut Out) <Alloc> {
+    append_ascii(mut w.bytes, ']')
+    w.depth = saturating_sub(w.depth, 1)
+    w.comma = true
+    if w.top > 0 { close_opens(mut w) }
+  }
   fn structure(w: mut Out, name: str, fields: Nat) <Alloc> {
     if w.tagged {
       w.tagged = false
       w.depth = saturating_add(w.depth, 1)
     } else {
-      open(mut w, '{')
+      if w.comma { append_ascii(mut w.bytes, ',') }
+      w.comma = false
+      append_ascii(mut w.bytes, '{')
+      w.depth = saturating_add(w.depth, 1)
     }
   }
   fn field(w: mut Out, name: str) <Alloc> {
-    lead = if w.comma { ",\"" } else { "\"" }
-    put_text(mut w, lead)
+    if w.comma {
+      append_ascii(mut w.bytes, ',')
+    }
+    append_ascii(mut w.bytes, '"')
     match w.settings.names {
-      .written { body(mut w, name) }
+      .written {
+        mut clean = true
+        loop i in 0..name.size {
+          b = name[i]
+          if b > '\\' {
+          } else if b < 32 or b == '"' or b == '\\' {
+            clean = false
+            break
+          }
+        }
+        if clean {
+          append(mut w.bytes, name)
+        } else {
+          body(mut w, name)
+        }
+      }
       .camel { camel_case(mut w, name) }
     }
     w.comma = false
-    put_text(mut w, "\":")
+    append_ascii(mut w.bytes, '"')
+    append_ascii(mut w.bytes, ':')
   }
-  fn end_structure(w: mut Out) <Alloc> { close(mut w, '}') }
+  fn end_structure(w: mut Out) <Alloc> {
+    append_ascii(mut w.bytes, '}')
+    w.depth = saturating_sub(w.depth, 1)
+    w.comma = true
+    if w.top > 0 { close_opens(mut w) }
+  }
   fn case(w: mut Out, of: str, name: str, holds: bool) <Alloc> {
     match w.settings.cases {
       .key {
-        start(mut w)
+        if w.tagged {
+          start_tagged(mut w)
+        } else if w.comma {
+          append_ascii(mut w.bytes, ',')
+        }
+        w.comma = false
         if holds {
-          put(mut w, '{')
+          append_ascii(mut w.bytes, '{')
           quote(mut w, name)
-          put(mut w, ':')
+          append_ascii(mut w.bytes, ':')
           push(mut w.opens, Open(depth: w.depth, below: w.top))
           w.top = w.opens.size
         } else {
           quote(mut w, name)
-          ended(mut w)
+          w.comma = true
+          if w.top > 0 { close_opens(mut w) }
         }
       }
       .tag(t) {
-        start(mut w)
-        put(mut w, '{')
+        if w.tagged {
+          start_tagged(mut w)
+        } else if w.comma {
+          append_ascii(mut w.bytes, ',')
+        }
+        w.comma = false
+        append_ascii(mut w.bytes, '{')
         quote(mut w, t)
-        put(mut w, ':')
+        append_ascii(mut w.bytes, ':')
         quote(mut w, name)
         if holds {
           w.tagged = true
           w.comma = true
         } else {
-          put(mut w, '}')
-          ended(mut w)
+          append_ascii(mut w.bytes, '}')
+          w.comma = true
+          if w.top > 0 { close_opens(mut w) }
         }
       }
     }
   }
-  fn map(w: mut Out, size: Nat) <Alloc> { open(mut w, '[') }
-  fn end_map(w: mut Out) <Alloc> { close(mut w, ']') }
+  fn map(w: mut Out, size: Nat) <Alloc> {
+    if w.tagged {
+      start_tagged(mut w)
+    } else if w.comma {
+      append_ascii(mut w.bytes, ',')
+    }
+    w.comma = false
+    append_ascii(mut w.bytes, '[')
+    w.depth = saturating_add(w.depth, 1)
+  }
+  fn end_map(w: mut Out) <Alloc> {
+    append_ascii(mut w.bytes, ']')
+    w.depth = saturating_sub(w.depth, 1)
+    w.comma = true
+    if w.top > 0 { close_opens(mut w) }
+  }
   fn raw(w: mut Out, of: str, bytes: Slice[Byte]) <Alloc> {
-    start(mut w)
+    if w.tagged {
+      start_tagged(mut w)
+    } else if w.comma {
+      append_ascii(mut w.bytes, ',')
+    }
+    w.comma = false
     if of == "json" {
       match from_utf8(bytes) {
-        .ok(t) { put_text(mut w, t) }
+        .ok(t) { append(mut w.bytes, t) }
         .err(e) { }
       }
     } else {
       // Bytes of another format are a text.
       quote(mut w, text_of(bytes))
     }
-    ended(mut w)
+    w.comma = true
+    if w.top > 0 { close_opens(mut w) }
   }
 }
 
@@ -387,7 +510,7 @@ fn written_name(name: str, camel: bool) -> str <Alloc> {
   if camel {
     camel_case(mut w, name)
   } else {
-    put_text(mut w, name)
+    append(mut w.bytes, name)
   }
   finish(take w.bytes)
 }
@@ -668,21 +791,18 @@ struct Quoted {
   escaped: bool
 }
 
-fn quoted(b: Slice[Byte], at: Nat) -> Result[Quoted, Bad] {
-  mut i = saturating_add(at, 1)
-  mut escaped = false
+fn quoted_escaped(b: Slice[Byte], start: Nat) -> Result[Quoted, Bad] {
+  mut i = start
   loop k in 0..b.size {
     if i >= b.size { return Result.err(malformed(i)) }
     c = b[i]
-    // Most bytes of a string are above the backslash, and none of those is special.
     if c > '\\' {
       i = saturating_add(i, 1)
     } else if c == '"' {
-      return Result.ok(Quoted(end: saturating_add(i, 1), escaped: escaped))
+      return Result.ok(Quoted(end: saturating_add(i, 1), escaped: true))
     } else if c < 32 {
       return Result.err(malformed(i))
     } else if c == '\\' {
-      escaped = true
       e = byte(b, saturating_add(i, 1))
       if e == 'u' {
         match hex4(b, saturating_add(i, 2)) {
@@ -716,6 +836,25 @@ fn quoted(b: Slice[Byte], at: Nat) -> Result[Quoted, Bad] {
     }
   }
   Result.err(malformed(i))
+}
+
+fn quoted(b: Slice[Byte], at: Nat) -> Result[Quoted, Bad] {
+  if at < b.size {
+    loop i in at + 1..b.size {
+      c = b[i]
+      // Most bytes of a string are above the backslash, and none of those is special.
+      if c > '\\' {
+      } else if c == '"' {
+        return Result.ok(Quoted(end: i + 1, escaped: false))
+      } else if c < 32 {
+        return Result.err(malformed(i))
+      } else if c == '\\' {
+        return quoted_escaped(b, i)
+      }
+    }
+    return Result.err(malformed(b.size))
+  }
+  Result.err(malformed(saturating_add(at, 1)))
 }
 
 // A container that is open: the byte that opened it, the container below it,
@@ -1205,7 +1344,7 @@ fn left_case(r: mut In) {
 // `tags`. A case written with a tag is `pending` from its name until what it
 // holds is begun.
 pub struct In {
-  bytes: Slice[Byte]
+  text: str
   at: Nat
   mark: Nat
   json: Json
@@ -1218,31 +1357,31 @@ pub struct In {
 }
 
 fn failed_bool(r: In, bad: Bad) -> Result[bool, ReadError] <Alloc> {
-  Result.err(read_error(r.bytes, bad))
+  Result.err(read_error(r.text.bytes, bad))
 }
 
 fn failed_i64(r: In, bad: Bad) -> Result[Int, ReadError] <Alloc> {
-  Result.err(read_error(r.bytes, bad))
+  Result.err(read_error(r.text.bytes, bad))
 }
 
 fn failed_u64(r: In, bad: Bad) -> Result[u64, ReadError] <Alloc> {
-  Result.err(read_error(r.bytes, bad))
+  Result.err(read_error(r.text.bytes, bad))
 }
 
 fn failed_str(r: In, bad: Bad) -> Result[str, ReadError] <Alloc> {
-  Result.err(read_error(r.bytes, bad))
+  Result.err(read_error(r.text.bytes, bad))
 }
 
 fn failed_bytes(r: In, bad: Bad) -> Result[Slice[Byte], ReadError] <Alloc> {
-  Result.err(read_error(r.bytes, bad))
+  Result.err(read_error(r.text.bytes, bad))
 }
 
 fn failed_unit(r: In, bad: Bad) -> Result[(), ReadError] <Alloc> {
-  Result.err(read_error(r.bytes, bad))
+  Result.err(read_error(r.text.bytes, bad))
 }
 
 fn failed_name(r: In, bad: Bad) -> Result[Option[str], ReadError] <Alloc> {
-  Result.err(read_error(r.bytes, bad))
+  Result.err(read_error(r.text.bytes, bad))
 }
 
 
@@ -1254,7 +1393,7 @@ fn ends_value(c: Byte) -> bool {
 // `,` between two elements of a tuple, and the `"value":` of a case that holds
 // a value and is written with a tag.
 fn value_start(r: In) -> Result[Nat, Bad] <Alloc> {
-  b = r.bytes
+  b = r.text.bytes
   a = skip_space(b, r.at)
   c = byte(b, a)
   if r.pending {
@@ -1344,14 +1483,14 @@ fn whole(b: Slice[Byte], a: Nat, of: str) -> Result[Whole, Bad] {
 }
 
 fn literal(r: mut In, a: Nat, w: str, wanted: str) -> Result[(), ReadError] <Alloc> {
-  match word(r.bytes, a, w) {
+  match word(r.text.bytes, a, w) {
     .ok(e) {
       moved(mut r, e, a)
       Result.ok(())
     }
     .err(e) {
       moved(mut r, r.at, a)
-      failed_unit(r, wrong(r.bytes, a, wanted))
+      failed_unit(r, wrong(r.text.bytes, a, wanted))
     }
   }
 }
@@ -1415,14 +1554,144 @@ fn find_tag(b: Slice[Byte], open: Nat, tag: str) -> Result[Found, Bad] <Alloc> {
   Result.err(malformed(at))
 }
 
+fn signed_slow(r: mut In) -> Result[Int, ReadError] <Alloc> {
+  b = r.text.bytes
+  match value_start(r) {
+    .err(e) { failed_i64(r, e) }
+    .ok(a) {
+      match whole(b, a, "i64") {
+        .err(e) {
+          moved(mut r, r.at, a)
+          failed_i64(r, e)
+        }
+        .ok(n) {
+          moved(mut r, n.end, a)
+          if n.negative {
+            if n.size <= 9223372036854775807 {
+              v: Int = n.size
+              Result.ok(0 - v)
+            } else if n.size == 9223372036854775808 {
+              Result.ok(wrapping_sub(0 - 9223372036854775807, 1))
+            } else {
+              failed_i64(r, range_of(a, "i64"))
+            }
+          } else if n.size <= 9223372036854775807 {
+            Result.ok(n.size)
+          } else {
+            failed_i64(r, range_of(a, "i64"))
+          }
+        }
+      }
+    }
+  }
+}
+
+fn unsigned_slow(r: mut In) -> Result[u64, ReadError] <Alloc> {
+  b = r.text.bytes
+  match value_start(r) {
+    .err(e) { failed_u64(r, e) }
+    .ok(a) {
+      match whole(b, a, "u64") {
+        .err(e) {
+          moved(mut r, r.at, a)
+          failed_u64(r, e)
+        }
+        .ok(n) {
+          moved(mut r, n.end, a)
+          if n.negative and n.size != 0 {
+            failed_u64(r, range_of(a, "u64"))
+          } else {
+            Result.ok(n.size)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn field_slow(r: mut In) -> Result[Option[str], ReadError] <Alloc> {
+  b = r.text.bytes
+  tag = tag_at(r)
+  mut at = r.at
+  loop k in 0..saturating_add(b.size, 1) {
+    mut a = skip_space(b, at)
+    c = byte(b, a)
+    if c == '}' {
+      moved(mut r, saturating_add(a, 1), a)
+      return Result.ok(Option.none)
+    }
+    if last_before(b, a) != '{' {
+      if c != ',' {
+        moved(mut r, r.at, a)
+        return failed_name(r, malformed(a))
+      }
+      a = skip_space(b, saturating_add(a, 1))
+    }
+    if byte(b, a) != '"' {
+      moved(mut r, r.at, a)
+      return failed_name(r, malformed(a))
+    }
+    match quoted(b, a) {
+      .err(e) {
+        moved(mut r, r.at, a)
+        return failed_name(r, e)
+      }
+      .ok(q) {
+        colon = skip_space(b, q.end)
+        if byte(b, colon) != ':' {
+          moved(mut r, r.at, a)
+          return failed_name(r, malformed(colon))
+        }
+        if a == tag {
+          // The tag of the case is not a field of what the case holds.
+          match scan(b, skip_space(b, saturating_add(colon, 1))) {
+            .err(e) {
+              moved(mut r, r.at, a)
+              return failed_name(r, e)
+            }
+            .ok(e) { at = e }
+          }
+        } else {
+          name = match r.json.names {
+            .written { text_at(b, q, a) }
+            .camel { field_name(b, q, a) }
+          }
+          moved(mut r, saturating_add(colon, 1), a)
+          return Result.ok(Option.some(name))
+        }
+      }
+    }
+  }
+  moved(mut r, r.at, at)
+  failed_name(r, malformed(at))
+}
+
 impl Reader[In] {
   fn boolean(r: mut In) -> Result[bool, ReadError] <Alloc> {
+    t = r.text
+    at0 = r.at
+    if not r.pending and at0 > 0 and at0 < t.size {
+      prev = t[at0 - 1]
+      if prev == ':' or prev == ',' or prev == '[' {
+        c = t[at0]
+        if c == 't' and at0 + 4 <= t.size and t[at0 + 1] == 'r' and t[at0 + 2] == 'u' and t[at0 + 3] == 'e' {
+          r.at = at0 + 4
+          r.mark = at0
+          return Result.ok(true)
+        }
+        if c == 'f' and at0 + 5 <= t.size and t[at0 + 1] == 'a' and t[at0 + 2] == 'l' and t[at0 + 3] == 's' and t[at0 + 4] == 'e' {
+          r.at = at0 + 5
+          r.mark = at0
+          return Result.ok(false)
+        }
+      }
+    }
     match value_start(r) {
       .err(e) { failed_bool(r, e) }
       .ok(a) {
-        c = byte(r.bytes, a)
+        c = byte(t.bytes, a)
         if c == 't' {
-          match word(r.bytes, a, "true") {
+          match word(t.bytes, a, "true") {
             .ok(e) {
               moved(mut r, e, a)
               Result.ok(true)
@@ -1433,7 +1702,7 @@ impl Reader[In] {
             }
           }
         } else if c == 'f' {
-          match word(r.bytes, a, "false") {
+          match word(t.bytes, a, "false") {
             .ok(e) {
               moved(mut r, e, a)
               Result.ok(false)
@@ -1445,80 +1714,179 @@ impl Reader[In] {
           }
         } else {
           moved(mut r, r.at, a)
-          failed_bool(r, wrong(r.bytes, a, "a boolean"))
+          failed_bool(r, wrong(t.bytes, a, "a boolean"))
         }
       }
     }
   }
   fn signed(r: mut In) -> Result[Int, ReadError] <Alloc> {
-    match value_start(r) {
-      .err(e) { failed_i64(r, e) }
-      .ok(a) {
-        match whole(r.bytes, a, "i64") {
-          .err(e) {
-            moved(mut r, r.at, a)
-            failed_i64(r, e)
-          }
-          .ok(n) {
-            moved(mut r, n.end, a)
-            if n.negative {
-              if n.size <= 9223372036854775807 {
-                v: Int = n.size
-                Result.ok(0 - v)
-              } else if n.size == 9223372036854775808 {
-                Result.ok(wrapping_sub(0 - 9223372036854775807, 1))
-              } else {
-                failed_i64(r, range_of(a, "i64"))
+    t = r.text
+    at0 = r.at
+    if not r.pending and at0 > 0 and at0 < t.size {
+      prev = t[at0 - 1]
+      if prev == ':' or prev == ',' or prev == '[' {
+        c = t[at0]
+        if c == '-' {
+          start = at0 + 1
+          if start < t.size {
+            d0 = t[start]
+            if d0 >= '1' and d0 <= '9' {
+              mut n: u64 = d0 - '0'
+              mut stop: Nat = t.size
+              mut ok = true
+              loop j in start + 1..t.size {
+                d = t[j]
+                if d >= '0' and d <= '9' {
+                  digit: u64 = d - '0'
+                  n = wrapping_add(wrapping_mul(n, 10), digit)
+                } else {
+                  if d == '.' or d == 'e' or d == 'E' { ok = false }
+                  stop = j
+                  break
+                }
               }
-            } else if n.size <= 9223372036854775807 {
-              Result.ok(n.size)
-            } else {
-              failed_i64(r, range_of(a, "i64"))
+              val = n
+              if ok and stop - start <= 19 and val <= 9223372036854775807 {
+                v: 0..9223372036854775808 = val
+                r.at = stop
+                r.mark = at0
+                return Result.ok(0 - v)
+              }
+            } else if d0 == '0' {
+              next_at = start + 1
+              if next_at == t.size {
+                r.at = next_at
+                r.mark = at0
+                return Result.ok(0)
+              }
+              nx = t[next_at]
+              if nx != '.' and nx != 'e' and nx != 'E' and (nx < '0' or nx > '9') {
+                r.at = next_at
+                r.mark = at0
+                return Result.ok(0)
+              }
             }
+          }
+        } else if c >= '1' and c <= '9' {
+          mut n: u64 = c - '0'
+          mut stop: Nat = t.size
+          mut ok = true
+          loop j in at0 + 1..t.size {
+            d = t[j]
+            if d >= '0' and d <= '9' {
+              digit: u64 = d - '0'
+              n = wrapping_add(wrapping_mul(n, 10), digit)
+            } else {
+              if d == '.' or d == 'e' or d == 'E' { ok = false }
+              stop = j
+              break
+            }
+          }
+          val = n
+          if ok and stop - at0 <= 19 and val <= 9223372036854775807 {
+            r.at = stop
+            r.mark = at0
+            return Result.ok(val)
+          }
+        } else if c == '0' {
+          next_at = at0 + 1
+          if next_at == t.size {
+            r.at = next_at
+            r.mark = at0
+            return Result.ok(0)
+          }
+          nx = t[next_at]
+          if nx != '.' and nx != 'e' and nx != 'E' and (nx < '0' or nx > '9') {
+            r.at = next_at
+            r.mark = at0
+            return Result.ok(0)
           }
         }
       }
     }
+    signed_slow(mut r)
   }
   fn unsigned(r: mut In) -> Result[u64, ReadError] <Alloc> {
-    match value_start(r) {
-      .err(e) { failed_u64(r, e) }
-      .ok(a) {
-        match whole(r.bytes, a, "u64") {
-          .err(e) {
-            moved(mut r, r.at, a)
-            failed_u64(r, e)
-          }
-          .ok(n) {
-            moved(mut r, n.end, a)
-            if n.negative and n.size != 0 {
-              failed_u64(r, range_of(a, "u64"))
+    t = r.text
+    at0 = r.at
+    if not r.pending and at0 > 0 and at0 < t.size {
+      prev = t[at0 - 1]
+      if prev == ':' or prev == ',' or prev == '[' {
+        c = t[at0]
+        if c >= '1' and c <= '9' {
+          mut n: u64 = c - '0'
+          mut stop: Nat = t.size
+          mut ok = true
+          loop j in at0 + 1..t.size {
+            d = t[j]
+            if d >= '0' and d <= '9' {
+              digit: u64 = d - '0'
+              n = wrapping_add(wrapping_mul(n, 10), digit)
             } else {
-              Result.ok(n.size)
+              if d == '.' or d == 'e' or d == 'E' { ok = false }
+              stop = j
+              break
             }
+          }
+          if ok and stop - at0 <= 19 {
+            r.at = stop
+            r.mark = at0
+            return Result.ok(n)
+          }
+        } else if c == '0' {
+          next_at = at0 + 1
+          if next_at == t.size {
+            r.at = next_at
+            r.mark = at0
+            return Result.ok(0)
+          }
+          nx = t[next_at]
+          if nx != '.' and nx != 'e' and nx != 'E' and (nx < '0' or nx > '9') {
+            r.at = next_at
+            r.mark = at0
+            return Result.ok(0)
           }
         }
       }
     }
+    unsigned_slow(mut r)
   }
   fn text(r: mut In) -> Result[str, ReadError] <Alloc> {
+    t = r.text
     match value_start(r) {
       .err(e) { failed_str(r, e) }
       .ok(a) {
-        if byte(r.bytes, a) != '"' {
+        if a >= t.size or t[a] != '"' {
           moved(mut r, r.at, a)
-          failed_str(r, wrong(r.bytes, a, "a text"))
+          failed_str(r, wrong(t.bytes, a, "a text"))
         } else {
-          match quoted(r.bytes, a) {
-            .ok(q) {
-              moved(mut r, q.end, a)
-              Result.ok(text_at(r.bytes, q, a))
-            }
-            .err(e) {
+          start = a + 1
+          loop i in start..t.size {
+            c = t[i]
+            if c > '\\' {
+            } else if c == '"' {
+              r.at = i + 1
+              r.mark = a
+              r.pending = false
+              return Result.ok(t[start..i])
+            } else if c < 32 {
               moved(mut r, r.at, a)
-              failed_str(r, e)
+              return failed_str(r, malformed(i))
+            } else if c == '\\' {
+              match quoted_escaped(t.bytes, i) {
+                .ok(q) {
+                  moved(mut r, q.end, a)
+                  return Result.ok(text_at(t.bytes, q, a))
+                }
+                .err(e) {
+                  moved(mut r, r.at, a)
+                  return failed_str(r, e)
+                }
+              }
             }
           }
+          moved(mut r, r.at, a)
+          failed_str(r, malformed(t.size))
         }
       }
     }
@@ -1536,8 +1904,8 @@ impl Reader[In] {
     match value_start(r) {
       .err(e) { failed_bool(r, e) }
       .ok(a) {
-        if byte(r.bytes, a) == 'n' {
-          match word(r.bytes, a, "null") {
+        if byte(r.text.bytes, a) == 'n' {
+          match word(r.text.bytes, a, "null") {
             .ok(e) {
               moved(mut r, e, a)
               Result.ok(false)
@@ -1558,19 +1926,49 @@ impl Reader[In] {
     match value_start(r) {
       .err(e) { failed_unit(r, e) }
       .ok(a) {
-        if byte(r.bytes, a) == '[' {
+        if byte(r.text.bytes, a) == '[' {
           moved(mut r, saturating_add(a, 1), a)
           Result.ok(())
         } else {
           moved(mut r, r.at, a)
-          failed_unit(r, wrong(r.bytes, a, "a list"))
+          failed_unit(r, wrong(r.text.bytes, a, "a list"))
         }
       }
     }
   }
   fn more(r: mut In) -> Result[bool, ReadError] <Alloc> {
-    b = r.bytes
-    a = skip_space(b, r.at)
+    t = r.text
+    at0 = r.at
+    if at0 > 0 and at0 < t.size {
+      c = t[at0]
+      prev = t[at0 - 1]
+      if prev == '[' {
+        if c == ']' {
+          r.at = at0 + 1
+          r.mark = at0
+          r.pending = false
+          return Result.ok(false)
+        } else if c > ' ' {
+          r.mark = at0
+          r.pending = false
+          return Result.ok(true)
+        }
+      } else if prev > ' ' {
+        if c == ',' {
+          r.at = at0 + 1
+          r.mark = at0
+          r.pending = false
+          return Result.ok(true)
+        } else if c == ']' {
+          r.at = at0 + 1
+          r.mark = at0
+          r.pending = false
+          return Result.ok(false)
+        }
+      }
+    }
+    b = t.bytes
+    a = skip_space(b, at0)
     c = byte(b, a)
     if last_before(b, a) == '[' {
       if c == ']' {
@@ -1595,19 +1993,19 @@ impl Reader[In] {
     match value_start(r) {
       .err(e) { failed_unit(r, e) }
       .ok(a) {
-        if byte(r.bytes, a) == '[' {
+        if byte(r.text.bytes, a) == '[' {
           moved(mut r, saturating_add(a, 1), a)
           Result.ok(())
         } else {
           moved(mut r, r.at, a)
-          failed_unit(r, wrong(r.bytes, a, "a list"))
+          failed_unit(r, wrong(r.text.bytes, a, "a list"))
         }
       }
     }
   }
   fn end_tuple(r: mut In) -> Result[(), ReadError] <Alloc> {
-    a = skip_space(r.bytes, r.at)
-    c = byte(r.bytes, a)
+    a = skip_space(r.text.bytes, r.at)
+    c = byte(r.text.bytes, a)
     if c == ']' {
       moved(mut r, saturating_add(a, 1), a)
       Result.ok(())
@@ -1625,94 +2023,97 @@ impl Reader[In] {
       top_not_closing(mut r)
       Result.ok(())
     } else {
+      t = r.text
+      at0 = r.at
+      if at0 > 0 and at0 < t.size {
+        prev = t[at0 - 1]
+        if (prev == ':' or prev == ',' or prev == '[') and t[at0] == '{' {
+          r.mark = at0
+          r.at = at0 + 1
+          return Result.ok(())
+        }
+      }
       match value_start(r) {
         .err(e) { failed_unit(r, e) }
         .ok(a) {
-          if byte(r.bytes, a) == '{' {
+          if byte(t.bytes, a) == '{' {
             moved(mut r, saturating_add(a, 1), a)
             Result.ok(())
           } else {
             moved(mut r, r.at, a)
-            failed_unit(r, wrong(r.bytes, a, "an object"))
+            failed_unit(r, wrong(t.bytes, a, "an object"))
           }
         }
       }
     }
   }
   fn field(r: mut In) -> Result[Option[str], ReadError] <Alloc> {
-    b = r.bytes
-    tag = tag_at(r)
-    mut at = r.at
-    loop k in 0..saturating_add(b.size, 1) {
-      mut a = skip_space(b, at)
-      c = byte(b, a)
-      if c == '}' {
-        moved(mut r, saturating_add(a, 1), a)
-        return Result.ok(Option.none)
-      }
-      if last_before(b, a) != '{' {
-        if c != ',' {
-          moved(mut r, r.at, a)
-          return failed_name(r, malformed(a))
+    if r.tags.size == 0 {
+      t = r.text
+      at0 = r.at
+      if at0 > 0 and at0 < t.size {
+        c = t[at0]
+        if c == '}' {
+          r.at = at0 + 1
+          r.mark = at0
+          r.pending = false
+          return Result.ok(Option.none)
         }
-        a = skip_space(b, saturating_add(a, 1))
-      }
-      if byte(b, a) != '"' {
-        moved(mut r, r.at, a)
-        return failed_name(r, malformed(a))
-      }
-      match quoted(b, a) {
-        .err(e) {
-          moved(mut r, r.at, a)
-          return failed_name(r, e)
+        mut a = at0
+        prev = t[at0 - 1]
+        mut ok_sep = false
+        if prev == '{' {
+          ok_sep = true
+        } else if prev > ' ' and c == ',' {
+          a = at0 + 1
+          ok_sep = true
         }
-        .ok(q) {
-          colon = skip_space(b, q.end)
-          if byte(b, colon) != ':' {
-            moved(mut r, r.at, a)
-            return failed_name(r, malformed(colon))
-          }
-          if a == tag {
-            // The tag of the case is not a field of what the case holds.
-            match scan(b, skip_space(b, saturating_add(colon, 1))) {
-              .err(e) {
-                moved(mut r, r.at, a)
-                return failed_name(r, e)
+        if ok_sep and a < t.size and t[a] == '"' {
+          start = a + 1
+          loop i in start..t.size {
+            ch = t[i]
+            if ch > '\\' {
+            } else if ch == '"' {
+              colon = i + 1
+              if colon < t.size and t[colon] == ':' {
+                match r.json.names {
+                  .written {
+                    r.at = colon + 1
+                    r.mark = a
+                    r.pending = false
+                    return Result.ok(Option.some(t[start..i]))
+                  }
+                  .camel { break }
+                }
               }
-              .ok(e) { at = e }
+              break
+            } else {
+              break
             }
-          } else {
-            name = match r.json.names {
-              .written { text_at(b, q, a) }
-              .camel { field_name(b, q, a) }
-            }
-            moved(mut r, saturating_add(colon, 1), a)
-            return Result.ok(Option.some(name))
           }
         }
       }
     }
-    moved(mut r, r.at, at)
-    failed_name(r, malformed(at))
+    field_slow(mut r)
   }
   fn unknown(r: mut In, name: str) -> Result[(), ReadError] <Alloc> {
     // The member as the text has it, which is not `name` when that was made
     // from it.
-    given = match quoted(r.bytes, r.mark) {
-      .ok(q) { text_at(r.bytes, q, r.mark) }
+    given = match quoted(r.text.bytes, r.mark) {
+      .ok(q) { text_at(r.text.bytes, q, r.mark) }
       .err(e) { name }
     }
     match r.unknown {
       .refuse { failed_unit(r, Bad(at: r.mark, problem: .unknown(given))) }
       .ignore {
-        a = skip_space(r.bytes, r.at)
-        match scan(r.bytes, a) {
+        a = skip_space(r.text.bytes, r.at)
+        match scan(r.text.bytes, a) {
           .err(e) {
             moved(mut r, r.at, a)
             failed_unit(r, e)
           }
           .ok(e) {
-            match again(r.bytes, e, given) {
+            match again(r.text.bytes, e, given) {
               .some(bad) {
                 moved(mut r, e, r.mark)
                 failed_unit(r, bad)
@@ -1731,7 +2132,7 @@ impl Reader[In] {
     match value_start(r) {
       .err(e) { failed_str(r, e) }
       .ok(a) {
-        b = r.bytes
+        b = r.text.bytes
         c = byte(b, a)
         match r.json.cases {
           .key {
@@ -1837,7 +2238,7 @@ impl Reader[In] {
     tag = tag_at(r)
     left_case(mut r)
     r.pending = false
-    mut at = skip_space(r.bytes, r.at)
+    mut at = skip_space(r.text.bytes, r.at)
     match r.json.cases {
       .key { }
       .tag(t) { r.tags = without_last_nat(r.tags) }
@@ -1851,46 +2252,46 @@ impl Reader[In] {
         // What is left of the object: the tag, when it is not before the
         // value, and the end.
         if empty and at == tag {
-          match member(r.bytes, at) {
+          match member(r.text.bytes, at) {
             .err(e) {
               moved(mut r, r.at, at)
               return failed_unit(r, e)
             }
             .ok(v) {
-              match scan(r.bytes, skip_space(r.bytes, v)) {
+              match scan(r.text.bytes, skip_space(r.text.bytes, v)) {
                 .err(e) {
                   moved(mut r, r.at, at)
                   return failed_unit(r, e)
                 }
-                .ok(e) { at = skip_space(r.bytes, e) }
+                .ok(e) { at = skip_space(r.text.bytes, e) }
               }
             }
           }
-        } else if not empty and byte(r.bytes, at) == ',' {
-          at = skip_space(r.bytes, saturating_add(at, 1))
+        } else if not empty and byte(r.text.bytes, at) == ',' {
+          at = skip_space(r.text.bytes, saturating_add(at, 1))
           if at != tag {
             moved(mut r, r.at, at)
             return failed_unit(r, malformed(at))
           }
-          match member(r.bytes, at) {
+          match member(r.text.bytes, at) {
             .err(e) {
               moved(mut r, r.at, at)
               return failed_unit(r, e)
             }
             .ok(v) {
-              match scan(r.bytes, skip_space(r.bytes, v)) {
+              match scan(r.text.bytes, skip_space(r.text.bytes, v)) {
                 .err(e) {
                   moved(mut r, r.at, at)
                   return failed_unit(r, e)
                 }
-                .ok(e) { at = skip_space(r.bytes, e) }
+                .ok(e) { at = skip_space(r.text.bytes, e) }
               }
             }
           }
         }
       }
     }
-    if byte(r.bytes, at) == '}' {
+    if byte(r.text.bytes, at) == '}' {
       r.at = saturating_add(at, 1)
       r.mark = at
       Result.ok(())
@@ -1904,14 +2305,14 @@ impl Reader[In] {
       .err(e) { failed_bytes(r, e) }
       .ok(a) {
         if of == "json" {
-          match scan(r.bytes, a) {
+          match scan(r.text.bytes, a) {
             .err(e) {
               moved(mut r, r.at, a)
               failed_bytes(r, e)
             }
             .ok(e) {
-              if a <= e and e <= r.bytes.size {
-                piece = r.bytes[a..e]
+              if a <= e and e <= r.text.bytes.size {
+                piece = r.text.bytes[a..e]
                 moved(mut r, e, a)
                 Result.ok(piece)
               } else {
@@ -1920,12 +2321,12 @@ impl Reader[In] {
               }
             }
           }
-        } else if byte(r.bytes, a) != '"' {
+        } else if byte(r.text.bytes, a) != '"' {
           // Bytes of another format are a text.
           moved(mut r, r.at, a)
-          failed_bytes(r, wrong(r.bytes, a, "a text"))
+          failed_bytes(r, wrong(r.text.bytes, a, "a text"))
         } else {
-          match quoted(r.bytes, a) {
+          match quoted(r.text.bytes, a) {
             .err(e) {
               moved(mut r, r.at, a)
               failed_bytes(r, e)
@@ -1933,13 +2334,13 @@ impl Reader[In] {
             .ok(q) {
               lo = saturating_add(a, 1)
               hi = saturating_sub(q.end, 1)
-              if not q.escaped and lo <= hi and hi <= r.bytes.size {
-                piece = r.bytes[lo..hi]
+              if not q.escaped and lo <= hi and hi <= r.text.bytes.size {
+                piece = r.text.bytes[lo..hi]
                 moved(mut r, q.end, a)
                 Result.ok(piece)
               } else {
                 moved(mut r, q.end, a)
-                Result.ok(freeze(unescape(r.bytes, a, q.end)))
+                Result.ok(freeze(unescape(r.text.bytes, a, q.end)))
               }
             }
           }
@@ -1948,7 +2349,7 @@ impl Reader[In] {
     }
   }
   fn fail(r: mut In, problem: Problem) -> ReadError <Alloc> {
-    read_error(r.bytes, Bad(at: r.mark, problem: problem))
+    read_error(r.text.bytes, Bad(at: r.mark, problem: problem))
   }
 }
 
@@ -1984,15 +2385,15 @@ fn again(b: Slice[Byte], from: Nat, name: str) -> Option[Bad] <Alloc> {
 // The reader of the text, from its start, for a type that reads a part of
 // what it is given as JSON.
 pub fn json_in(text: str) -> In {
-  In(bytes: text.bytes, at: 0, mark: 0, json: Json(cases: .key, names: .written), unknown: .ignore, forms: 0, deep: [], cases: 0, pending: false, tags: [])
+  In(text: text, at: 0, mark: 0, json: Json(cases: .key, names: .written), unknown: .ignore, forms: 0, deep: [], cases: 0, pending: false, tags: [])
 }
 
 // Whether the reader is at the end of its text, as one value is read from
 // it, with nothing but space after.
 pub fn json_ended(r: In) -> Result[(), ReadError] <Alloc> {
-  a = skip_space(r.bytes, r.at)
-  if a < r.bytes.size {
-    Result.err(read_error(r.bytes, malformed(a)))
+  a = skip_space(r.text.bytes, r.at)
+  if a < r.text.bytes.size {
+    Result.err(read_error(r.text.bytes, malformed(a)))
   } else {
     Result.ok(())
   }
@@ -2009,7 +2410,7 @@ impl[T] FromJson[T]
 {
   fn from_json_as(text: str, json: Json; unknown: Unknown) -> Result[T, ReadError] <Alloc> {
     bytes = text.bytes
-    mut r = In(bytes: bytes, at: 0, mark: 0, json: json, unknown: unknown, forms: 0, deep: [], cases: 0, pending: false, tags: [])
+    mut r = In(text: text, at: 0, mark: 0, json: json, unknown: unknown, forms: 0, deep: [], cases: 0, pending: false, tags: [])
     result: Result[T, ReadError] = read(mut r)
     match result {
       .err(e) { Result.err(e) }
