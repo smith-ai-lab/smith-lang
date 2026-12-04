@@ -10,6 +10,7 @@ built:
   - "an effect the program declares, in a signature, and required of every caller of its operations, as `Console` is"
   - "a warning at an effect a function lists and nothing in it needs, with the signature without it as the fix, not given for a function of an `impl`, one passed by its name as a value, or one whose body holds a `hole`"
   - "a group, `effects NAME = <e1, e2>`, which `pub` exports and `use` imports as any name, which may name other groups, which stands wherever effects are listed, and which is refused when it names itself; the warning at a group nothing in it uses; the fix that writes a group's name"
+  - "evaluating an expression whose inputs are all known at compile time, whose only effect is `Alloc`, and whose result is immutable at compile time, placing its value in static read-only data and discharging `Alloc` at that site"
 ---
 
 # Effects
@@ -102,6 +103,30 @@ fn main() <Console> {
 This gives "`shout` needs the `Alloc` effect, which `main` does not declare", with the fix "write `fn main() <Console, Alloc>`".
 
 A call states no effect. `shout("Ana")` is written as it would be for a pure function, because an effect is a parameter that the compiler passes for you, and it costs nothing at run time. So a signature says everything a function may do, while the code that calls it stays plain.
+
+## Compile-time evaluation of `Alloc`
+
+An expression whose inputs are all known at compile time, whose only effect is `Alloc`, and whose result has an immutable type is evaluated at compile time, placed in static read-only data, and discharges `Alloc` at that site.
+
+```
+fn greet(name: str) -> str <Alloc> {
+  "Hello {name}"
+}
+
+fn banner() -> str {
+  greet("Joe")
+}
+```
+
+`banner` declares no effects and performs no heap allocation at run time: `"Hello Joe"` is baked into the program's static read-only data. The same holds for an `Alloc`-only helper that builds a lookup table and returns a `Slice[u8]`, or a string interpolation whose expressions are all known at compile time.
+
+An expression qualifies when all three hold:
+
+- Every input is known at compile time: literals, top-level values, immutable local bindings initialized from compile-time-known expressions, and pure or compile-time-evaluated expressions over them.
+- Its only effect is `Alloc`. A function that also carries `Diverge`, `Console`, or any other effect is never evaluated at compile time and still requires its effects.
+- Its result type is immutable: `str`, `Slice[T]`, numbers, `bool`, arrays, or non-recursive structs, enums, and tuples thereof. Mutable `List[T]` results are not evaluated at compile time.
+
+Compile-time evaluation runs under a fixed step and memory budget. If an expression exceeds the budget, the compiler falls back to run-time `Alloc` when the caller declares `Alloc`, and refuses the call naming `Alloc` when the caller does not.
 
 ## Who writes the list
 

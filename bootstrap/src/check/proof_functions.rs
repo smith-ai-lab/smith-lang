@@ -50,6 +50,8 @@ impl<'a> Checker<'a> {
             parts: Vec::new(),
             has_hole: false,
             skip_proofs: self.defs.skip_proofs(def.pos),
+            comptime_names: Vec::new(),
+            comptime_known: Set::default(),
         };
         // What the proof's caller owes is what it knows.
         for requirement in &def.requires {
@@ -120,6 +122,8 @@ impl<'a> Checker<'a> {
             parts: Vec::new(),
             has_hole: false,
             skip_proofs: false,
+            comptime_names: Vec::new(),
+            comptime_known: Set::default(),
         };
         for requirement in &def.requires {
             self.assume(&mut body, requirement, true);

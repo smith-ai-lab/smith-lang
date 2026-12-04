@@ -3130,6 +3130,8 @@ impl<'a> Checker<'a> {
             parts: Vec::new(),
             has_hole: false,
             skip_proofs: self.defs.skip_proofs(f.pos),
+            comptime_names: Vec::new(),
+            comptime_known: crate::hash::Set::default(),
         };
         let proof_param = |e: &Expr| {
             (0..f.params.len()).any(|k| {
@@ -4772,6 +4774,8 @@ impl<'a> Checker<'a> {
             parts: Vec::new(),
             has_hole: false,
             skip_proofs: false,
+            comptime_names: Vec::new(),
+            comptime_known: crate::hash::Set::default(),
         };
         let mut ok_names = Vec::new();
         self.prove_property_block(&mut body, &def.body, &mut ok_names)

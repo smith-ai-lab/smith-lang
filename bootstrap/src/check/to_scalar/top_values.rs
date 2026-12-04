@@ -68,7 +68,7 @@ impl<'a> Lowering<'a> {
 
     /// Adds the constants of a value of the type, whose scalars are the next
     /// of `scalars`, or says what is not built of it.
-    fn fixed(
+    pub(super) fn fixed(
         &mut self,
         ty: &Ty,
         scalars: &mut dyn Iterator<Item = Scalar>,
@@ -236,7 +236,7 @@ fn read(bytes: &[u8], t: form::Type) -> Scalar {
 }
 
 /// The zero of a scalar type, which a place that holds nothing holds.
-fn zero(t: form::Type) -> form::Constant {
+pub(super) fn zero(t: form::Type) -> form::Constant {
     match t {
         form::Type::Int(_) => form::Constant::Int(0),
         form::Type::Float(_) => form::Constant::Float(0),

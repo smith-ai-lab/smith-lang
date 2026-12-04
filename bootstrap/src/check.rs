@@ -66,8 +66,8 @@ use crate::parser::{
     Match, Over, Param, Part, Pattern, Qualified, Range, Stmt, Struct, Trait, Type, Use,
 };
 use effects_with_and_try::{
-    BUILT, BUILT_IN_EFFECTS, Effect, LIBRARY_EFFECTS, check_groups, declarations, is_arena_call,
-    provided_by, resolve_effect_index,
+    BUILT, BUILT_IN_EFFECTS, ComptimeSite, Effect, LIBRARY_EFFECTS, check_groups, declarations,
+    is_arena_call, is_comptime_immutable, provided_by, resolve_effect_index,
 };
 use lists_and_text::{as_read, is_freeze, is_push, is_utf8};
 use match_and_patterns::{pattern_names, pattern_types_in};
@@ -736,6 +736,13 @@ impl Ty {
         match self {
             Ty::Param(i) => *i == p,
             t => t.args().iter().any(|t| t.mentions(p)),
+        }
+    }
+
+    fn has_param(&self) -> bool {
+        match self {
+            Ty::Param(_) => true,
+            t => t.args().iter().any(Ty::has_param),
         }
     }
 
@@ -3579,6 +3586,8 @@ fn check_file(
             .collect(),
         lambda_base: checker.lambda_base,
         proved_tests: proved.clone(),
+        comptime_known: checker.comptime_known,
+        comptime_alloc: checker.comptime_alloc,
     };
     let mut errors = Vec::new();
     typed.copies(
@@ -3609,14 +3618,17 @@ fn check_file(
             })
             .collect());
     }
-    let program = if holes.is_empty() {
+    let (program, fell_back) = if holes.is_empty() {
         to_scalar::lower(&typed, start)?
     } else {
-        crate::scalar::Program {
-            data: Vec::new(),
-            functions: Vec::new(),
-            main: 0,
-        }
+        (
+            crate::scalar::Program {
+                data: Vec::new(),
+                functions: Vec::new(),
+                main: 0,
+            },
+            Set::default(),
+        )
     };
     let core = if want_core {
         typed.core_terms()
@@ -3628,6 +3640,12 @@ fn check_file(
         Item::Impl(k) if of_prelude(file.impls[k].pos) => (f, i + 1),
         _ => (f, i),
     });
+    let unused_effects: Vec<_> = unused_effects
+        .into_iter()
+        .filter(|(pos, _, effect, _, _, _)| {
+            !(fell_back.contains(pos) && written_name(effect) == "Alloc")
+        })
+        .collect();
     Ok(Checked {
         program,
         holes,
@@ -7581,6 +7599,13 @@ struct Typed<'a> {
     /// The numbers of the properties (`smith_test_<k>`) that the checker
     /// proved, so lowering skips spawning and reporting them.
     proved_tests: std::collections::BTreeSet<usize>,
+    /// Expressions whose inputs are all known at compile time and whose result
+    /// is immutable (by expression address).
+    comptime_known: Set<usize>,
+    /// Expressions (`Expr::Interp` or `<Alloc>`-only `Expr::Call`) evaluated
+    /// at compile time to discharge `<Alloc>` (by `addr(expr)` for `Interp`,
+    /// `addr(call)` for `Call`).
+    comptime_alloc: Map<usize, ComptimeSite>,
 }
 
 impl<'a> Typed<'a> {
@@ -8108,6 +8133,8 @@ impl<'a> Checker<'a> {
             proof_names: Set::default(),
             field_receivers: Map::default(),
             type_args: Map::default(),
+            comptime_known: Set::default(),
+            comptime_alloc: Map::default(),
             frame_gives: Map::default(),
             seeded: None,
             extended: Map::default(),
@@ -8244,6 +8271,10 @@ struct Checker<'a> {
     field_receivers: Map<usize, Ty>,
     /// The types a call writes in brackets after its trait.
     type_args: Map<usize, Vec<Ty>>,
+    /// Expressions whose inputs are all known at compile time (final pass).
+    comptime_known: Set<usize>,
+    /// Expressions (`Interp` or `<Alloc>`-only `Call`) evaluated at compile time.
+    comptime_alloc: Map<usize, ComptimeSite>,
     /// Whether the call of a trait's function being checked has types no
     /// implementation is for, which is already reported.
     no_impl: bool,
@@ -8397,6 +8428,11 @@ struct Body<'a> {
     /// Whether proof verification (`arith` / kernel) inside this body is
     /// skipped because it belongs to an embedded `std/` module on a user build.
     skip_proofs: bool,
+    /// Indices into `names` for immutable bindings whose initializers are
+    /// known at compile time.
+    comptime_names: Vec<usize>,
+    /// Expression addresses in this body known to be compile-time-evaluable.
+    comptime_known: Set<usize>,
 }
 
 impl<'a> Checker<'a> {
@@ -8450,6 +8486,7 @@ impl<'a> Body<'a> {
         self.names.truncate(n);
         self.parts.retain(|&(at, _)| at < n);
         self.props.retain(|(at, _, _)| *at < n);
+        self.comptime_names.retain(|&at| at < n);
     }
 
     /// Records a compound statement `prop` for the most recently bound `name`.
@@ -9313,6 +9350,8 @@ impl<'a> Checker<'a> {
             parts: Vec::new(),
             has_hole: false,
             skip_proofs: self.defs.skip_proofs(f.pos),
+            comptime_names: Vec::new(),
+            comptime_known: Set::default(),
         };
         body.facts.solving = self.solve.is_some();
         body.facts.reads_bytes = !body.skip_proofs && self.needs_boundaries(f);
@@ -9743,6 +9782,9 @@ impl<'a> Checker<'a> {
                                         }
                                     }
                                 } else {
+                                    if body.comptime_known.contains(&addr(value)) {
+                                        body.comptime_names.push(body.names.len() - 1);
+                                    }
                                     self.assume_binding(body, value);
                                     self.note_bounds(body, &named);
                                     self.hold_called_proof(body, name, value);
@@ -9911,11 +9953,89 @@ impl<'a> Checker<'a> {
         if let Expr::Call(call) = expr {
             self.types.insert(addr(call), ty.clone());
         }
+        if !body.contract && self.expr_is_comptime_known(body, expr, &ty) {
+            body.comptime_known.insert(addr(expr));
+            if !matches!(body.numbers, Numbers::Finding(_)) && self.solve.is_none() {
+                self.comptime_known.insert(addr(expr));
+            }
+        }
         self.refuse_decided_comparison(expr);
         if body.tails.contains(&addr(expr)) {
             self.ensure(body, expr);
         }
         ty
+    }
+
+    fn expr_is_comptime_known(&self, body: &Body<'a>, expr: &Expr, ty: &Ty) -> bool {
+        if !is_comptime_immutable(self.defs, ty) {
+            return false;
+        }
+        match expr {
+            Expr::Text { .. } | Expr::Number { .. } | Expr::Float { .. } => true,
+            Expr::Interp { .. } => body.comptime_known.contains(&addr(expr)),
+            Expr::Call(call) => body.comptime_known.contains(&addr(call)),
+            Expr::Name { name, .. } => {
+                if let Some(at) = body.names.iter().rposition(|(n, _)| n == name) {
+                    body.comptime_names.contains(&at) && !body.vars.contains(name)
+                } else {
+                    (name == "true" || name == "false") && !self.fn_values.contains_key(&addr(expr))
+                }
+            }
+            Expr::Arith { left, right, .. } => {
+                body.comptime_known.contains(&addr(&**left))
+                    && body.comptime_known.contains(&addr(&**right))
+            }
+            Expr::Field { of, .. } => {
+                body.comptime_known.contains(&addr(&**of))
+                    || matches!(
+                        &**of,
+                        Expr::Name { name, pos }
+                            if !body.names.iter().any(|(n, _)| n == name)
+                                && self.defs.enum_with_args_at(*pos, name).is_some()
+                    )
+            }
+            Expr::Case { payload, .. } => payload
+                .as_deref()
+                .is_none_or(|p| body.comptime_known.contains(&addr(p))),
+            Expr::Tuple { items, .. } => items
+                .iter()
+                .all(|it| body.comptime_known.contains(&addr(it))),
+            Expr::List { items, .. } => {
+                matches!(ty, Ty::Array(..) | Ty::Matrix(..) | Ty::Slice(_))
+                    && items
+                        .iter()
+                        .all(|it| body.comptime_known.contains(&addr(it)))
+            }
+            Expr::Index { of, index, .. } => {
+                body.comptime_known.contains(&addr(&**of))
+                    && body.comptime_known.contains(&addr(&**index))
+            }
+            Expr::Slice { of, from, to, .. } => {
+                body.comptime_known.contains(&addr(&**of))
+                    && from
+                        .as_deref()
+                        .is_none_or(|e| body.comptime_known.contains(&addr(e)))
+                    && to
+                        .as_deref()
+                        .is_none_or(|e| body.comptime_known.contains(&addr(e)))
+            }
+            Expr::Match(m) => {
+                body.comptime_known.contains(&addr(&m.of))
+                    && m.arms.iter().all(|arm| {
+                        matches!(
+                            arm.body.as_slice(),
+                            [Stmt::Expr(tail)] if body.comptime_known.contains(&addr(tail))
+                        )
+                    })
+            }
+            Expr::Unbuilt { .. }
+            | Expr::Hole { .. }
+            | Expr::Lambda(_)
+            | Expr::Loop(_)
+            | Expr::For(_)
+            | Expr::Break { .. }
+            | Expr::Return { .. } => false,
+        }
     }
 
     fn expr_of(&mut self, body: &mut Body<'a>, expr: &Expr, want: &Want) -> Ty {
@@ -9949,7 +10069,7 @@ impl<'a> Checker<'a> {
                 negative,
                 pos,
             } => self.float_literal(body, expr, (text, *negative), *pos, want),
-            Expr::Interp { pos, parts } => self.interpolation(body, *pos, parts),
+            Expr::Interp { pos, parts } => self.interpolation(body, addr(expr), *pos, parts),
             Expr::Name { name, pos } => {
                 if name == "arith"
                     && (matches!(want, Want::Proof)

@@ -411,6 +411,7 @@ impl<'a> Lowering<'a> {
             values: self.passed(out, &o.value, &params[0].1, env),
             func: None,
             home: None,
+            comptime: None,
         };
         let body = Bound {
             name: params[1].0.clone(),
@@ -418,6 +419,7 @@ impl<'a> Lowering<'a> {
             values: Vec::new(),
             func: Some(Func::Each(l, out.at, env.to_vec())),
             home: None,
+            comptime: None,
         };
         // A value that the loop is made over where it is written is a name of
         // the block around the loop, until it is dropped there.

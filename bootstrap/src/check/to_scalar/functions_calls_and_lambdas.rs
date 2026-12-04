@@ -299,6 +299,7 @@ impl<'a> Lowering<'a> {
                     values,
                     func,
                     home: None,
+                    comptime: None,
                 });
             }
         }
@@ -515,6 +516,7 @@ impl<'a> Lowering<'a> {
                 ty: ty.clone(),
                 values: Vec::new(),
                 home: None,
+                comptime: None,
             };
         }
         // A lambda that holds the values of the names it read is given as the
@@ -536,6 +538,7 @@ impl<'a> Lowering<'a> {
                     ty: held,
                     values,
                     home: None,
+                    comptime: None,
                 };
             }
         }
@@ -592,6 +595,7 @@ impl<'a> Lowering<'a> {
             values,
             func,
             home: None,
+            comptime: None,
         }
     }
 
@@ -692,6 +696,7 @@ impl<'a> Lowering<'a> {
                 values: values[from..from + size].to_vec(),
                 func: None,
                 home: None,
+                comptime: None,
             });
             from += size;
         }
@@ -901,6 +906,7 @@ impl<'a> Lowering<'a> {
             values: vec![address],
             func: None,
             home: None,
+            comptime: None,
         });
         def.frames[at].1.push(Captured {
             name: REGION.to_string(),
@@ -1142,6 +1148,7 @@ impl<'a> Lowering<'a> {
             values: values.to_vec(),
             func: None,
             home: None,
+            comptime: None,
         };
         match out.handlers.iter().rposition(|h| h.effect == effect) {
             Some(handler) => {

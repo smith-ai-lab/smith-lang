@@ -461,6 +461,8 @@ impl<'a> Checker<'a> {
             parts: Vec::new(),
             has_hole: false,
             skip_proofs: self.defs.skip_proofs(value.pos()),
+            comptime_names: Vec::new(),
+            comptime_known: Set::default(),
         };
         let gives = self.expr(&mut body, value, &Want::Ty(needed.clone()));
         self.expect(&mut body, value, &gives, needed);
@@ -1307,7 +1309,10 @@ impl<'a> Checker<'a> {
                 && !body.names.iter().any(|(n, _)| n == q)
             {
                 let merged = Defs::merge_enum_want(e, alias_args, want);
-                return self.qualified_case(body, call, e, merged.as_ref().unwrap_or(want));
+                let errors_before = self.errors.len();
+                let ty = self.qualified_case(body, call, e, merged.as_ref().unwrap_or(want));
+                self.mark_pure_call_comptime(body, call, &ty, errors_before);
+                return ty;
             }
             let Some(k) = defs.trait_at(*at, q) else {
                 self.errors.push(if body.names.iter().any(|(n, _)| n == q) {
@@ -1353,7 +1358,10 @@ impl<'a> Checker<'a> {
         }
         if let Some((s, alias_args)) = defs.struct_with_args_at(call.name_pos, name) {
             let merged = Defs::merge_struct_want(s, alias_args, want);
-            return self.construction(body, call, s, merged.as_ref().unwrap_or(want));
+            let errors_before = self.errors.len();
+            let ty = self.construction(body, call, s, merged.as_ref().unwrap_or(want));
+            self.mark_pure_call_comptime(body, call, &ty, errors_before);
+            return ty;
         }
         if is_ending_call(call, "__eprint") {
             let mut print = Signature::print();
@@ -1378,7 +1386,10 @@ impl<'a> Checker<'a> {
             return self.frames(body, call, kind, want);
         }
         if is_intrinsic(call) {
-            return self.intrinsic(body, call);
+            let errors_before = self.errors.len();
+            let ty = self.intrinsic(body, call);
+            self.mark_pure_call_comptime(body, call, &ty, errors_before);
+            return ty;
         }
         if is_push(defs, call) {
             return self.push(body, call, want);
@@ -1387,7 +1398,10 @@ impl<'a> Checker<'a> {
             return self.freeze(body, call, want);
         }
         if is_utf8(call) {
-            return self.utf8(body, call);
+            let errors_before = self.errors.len();
+            let ty = self.utf8(body, call);
+            self.mark_pure_call_comptime(body, call, &ty, errors_before);
+            return ty;
         }
         if lists_and_text::is_boundary(defs, call) {
             return self.boundary(body, call);
@@ -1396,10 +1410,16 @@ impl<'a> Checker<'a> {
             return self.old(body, call);
         }
         if let Some(narrowing) = narrowing(defs, call) {
-            return self.narrow(body, call, narrowing, want);
+            let errors_before = self.errors.len();
+            let ty = self.narrow(body, call, narrowing, want);
+            self.mark_pure_call_comptime(body, call, &ty, errors_before);
+            return ty;
         }
         if is_float_call(defs, call) {
-            return self.float_of(body, call, want);
+            let errors_before = self.errors.len();
+            let ty = self.float_of(body, call, want);
+            self.mark_pure_call_comptime(body, call, &ty, errors_before);
+            return ty;
         }
         if let (Some(effect), false) = (
             defs.effect_def_at(call.name_pos, name),
@@ -1472,7 +1492,7 @@ impl<'a> Checker<'a> {
                 _ => None,
             };
             let is_print = defs.provided(f).is_some_and(|p| p.through.is_none());
-            let mut sol = self.arguments(body, call, sig, is_print, None, placed);
+            let mut sol = self.arguments_defer_alloc(body, call, sig, is_print, None, placed);
             if !call.type_args.is_empty() {
                 let arity = sig.scope.names.len();
                 if call.type_args.len() != arity {
@@ -1516,6 +1536,7 @@ impl<'a> Checker<'a> {
                 }
             }
             if gives_back && self.errors.len() > refused_errors {
+                self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], refused_errors);
                 return Ty::Unknown;
             }
             if name == "spawn" && of_std(defs.file.functions[f].pos) {
@@ -1555,6 +1576,7 @@ impl<'a> Checker<'a> {
                 }
             }
             if self.refusals != refused || self.function_for_parameter(&sol, call.pos) {
+                self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], refused_errors);
                 return Ty::Unknown;
             }
             for r in &sig.scope.requires {
@@ -1591,9 +1613,11 @@ impl<'a> Checker<'a> {
             }
             let gives = sig.gives.solved(&sol);
             if gives_back && self.kept_mistake(body, call, &defs.file.functions[f], &gives) {
+                self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], refused_errors);
                 return Ty::Unknown;
             }
             if let Some(i) = sig.gives_param {
+                self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], refused_errors);
                 return self.argument_function(body, call, sig, i);
             }
             if let (false, Ty::Struct(u, mut held)) = (sig.gives_held.is_empty(), gives.clone()) {
@@ -1608,12 +1632,32 @@ impl<'a> Checker<'a> {
                         }
                         _ => {
                             self.errors.push(Error::new(value.pos(), WHICH_FUNCTION));
+                            self.finish_call_comptime(
+                                body,
+                                call,
+                                sig,
+                                None,
+                                &Ty::Unknown,
+                                &[],
+                                refused_errors,
+                            );
                             return Ty::Unknown;
                         }
                     }
                 }
+                self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], refused_errors);
                 return Ty::structure(u, held);
             }
+            let type_args: Vec<Ty> = sol.iter().flatten().cloned().collect();
+            self.finish_call_comptime(
+                body,
+                call,
+                sig,
+                Some(&defs.file.functions[f]),
+                &gives,
+                &type_args,
+                refused_errors,
+            );
             return gives;
         }
         let mut of: Vec<(usize, usize)> = defs.trait_fns_at(call.name_pos, name).collect();
@@ -1725,6 +1769,31 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Marks a pure constructor, enum case, or built-in call as compile-time-known
+    /// when all its arguments are compile-time-known and its result is immutable.
+    pub(super) fn mark_pure_call_comptime(
+        &mut self,
+        body: &mut Body<'a>,
+        call: &Call,
+        gives: &Ty,
+        errors_before: usize,
+    ) {
+        if self.errors.len() == errors_before
+            && !body.contract
+            && is_comptime_immutable(self.defs, gives)
+            && call.args.iter().all(|a| {
+                !matches!(a.value, Expr::Lambda(_))
+                    && !a.given_back
+                    && body.comptime_known.contains(&addr(&a.value))
+            })
+        {
+            body.comptime_known.insert(addr(call));
+            if !matches!(body.numbers, Numbers::Finding(_)) && self.solve.is_none() {
+                self.comptime_known.insert(addr(call));
+            }
+        }
+    }
+
     /// Checks the effects and the arguments of a call of a function with
     /// this signature, and gives the type each of its type parameters
     /// stands for, where the arguments say.
@@ -1738,11 +1807,30 @@ impl<'a> Checker<'a> {
         placed: Option<&Ty>,
     ) -> Vec<Option<Ty>> {
         let outer = self.using.replace(call.callee.clone());
-        let given = self.arguments_of(body, call, signature, is_print, via, placed);
+        let given = self.arguments_of(body, call, signature, is_print, via, placed, false);
         self.using = outer;
         given
     }
 
+    /// Like `arguments`, but defers checking `<Alloc>` when `<Alloc>` is the
+    /// signature's only effect so the caller can discharge it if all inputs
+    /// are compile-time-known and the result is immutable.
+    pub(super) fn arguments_defer_alloc(
+        &mut self,
+        body: &mut Body<'a>,
+        call: &Call,
+        signature: &Signature,
+        is_print: bool,
+        via: Option<(usize, &Want)>,
+        placed: Option<&Ty>,
+    ) -> Vec<Option<Ty>> {
+        let outer = self.using.replace(call.callee.clone());
+        let given = self.arguments_of(body, call, signature, is_print, via, placed, true);
+        self.using = outer;
+        given
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn arguments_of(
         &mut self,
         body: &mut Body<'a>,
@@ -1751,6 +1839,7 @@ impl<'a> Checker<'a> {
         is_print: bool,
         via: Option<(usize, &Want)>,
         placed: Option<&Ty>,
+        defer_alloc: bool,
     ) -> Vec<Option<Ty>> {
         let vars = &signature.scope;
         // What the place of the call's result says the type parameters are,
@@ -1766,13 +1855,17 @@ impl<'a> Checker<'a> {
         let comparing = call.args.len() == 2
             && matches!(&call.qualifier, Some((q, _)) if q == "Ord" || q == "Eq")
             && matches!(call.callee.as_str(), "compare" | "eq");
-        for effect in &signature.effects {
-            self.needs(
-                body,
-                effect,
-                call.pos,
-                &format!("`{}`", written_name(&call.callee)),
-            );
+        let is_alloc_only =
+            !signature.effects.is_empty() && signature.effects.iter().all(Effect::is_alloc);
+        if !(defer_alloc && is_alloc_only) {
+            for effect in &signature.effects {
+                self.needs(
+                    body,
+                    effect,
+                    call.pos,
+                    &format!("`{}`", written_name(&call.callee)),
+                );
+            }
         }
         // A type parameter may be widened to a wider range given by a later
         // argument only when it is not an `out` trait parameter and every

@@ -707,9 +707,15 @@ impl<'a> Checker<'a> {
         at
     }
 
-    /// Checks a string that holds expressions, which asks the system for
-    /// memory, and checks each expression in it as the text it is written as.
-    pub(super) fn interpolation(&mut self, body: &mut Body<'a>, pos: Pos, parts: &[Part]) -> Ty {
+    /// Checks a string that holds expressions, discharging `<Alloc>` when
+    /// every interpolated expression is known at compile time.
+    pub(super) fn interpolation(
+        &mut self,
+        body: &mut Body<'a>,
+        expr_addr: usize,
+        pos: Pos,
+        parts: &[Part],
+    ) -> Ty {
         let needs = "a string that holds an expression";
         if body.default.is_some() {
             self.needs_named(body, "Alloc", pos, needs);
@@ -720,11 +726,35 @@ impl<'a> Checker<'a> {
             }
             return Ty::Unknown;
         }
-        self.needs_named(body, "Alloc", pos, needs);
+        let had_missing_alloc = body.missing.iter().any(Effect::is_alloc);
+        let missing_at_len = body.missing_at.len();
+        let errors_before = self.errors.len();
+        let mut all_comptime = !body.contract;
         for part in parts {
             if let Part::Expr(e) = part {
                 self.expr(body, e, &Want::Ty(Ty::Text));
+                if !body.comptime_known.contains(&addr(e)) {
+                    all_comptime = false;
+                }
             }
+        }
+        if all_comptime && self.errors.len() == errors_before && !self.body_has_alloc(body) {
+            body.comptime_known.insert(expr_addr);
+            if !matches!(body.numbers, Numbers::Finding(_)) && self.solve.is_none() {
+                self.comptime_known.insert(expr_addr);
+                let site = self.comptime_site(body, pos, needs.to_string());
+                self.comptime_alloc.insert(expr_addr, site);
+            }
+        } else {
+            if !had_missing_alloc
+                && let Some(&err_idx) = body.missing_at.get(missing_at_len)
+                && let Some(err) = self.errors.get_mut(err_idx)
+                && err.message.starts_with("`fmt` needs the `Alloc` effect")
+            {
+                err.pos = pos;
+                err.message = err.message.replacen("`fmt`", needs, 1);
+            }
+            self.needs_named(body, "Alloc", pos, needs);
         }
         Ty::Text
     }

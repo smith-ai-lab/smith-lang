@@ -70,6 +70,10 @@ struct Machine<'a> {
     copied: Vec<usize>,
     /// How many blocks the program may still enter.
     blocks: u64,
+    /// When true, running out of `blocks` or `left` ends cleanly with
+    /// `budget_exceeded` instead of panicking, for compile-time evaluation.
+    soft_limit: bool,
+    budget_exceeded: bool,
     /// How many calls are open.
     depth: usize,
     /// What says whether a wait is over at once, and each wait so far.
@@ -245,6 +249,8 @@ fn start_with(program: &Program, limit: usize, given: Given, input: &[u8]) -> Ru
         copying: (program.functions.iter()).position(|f| *f == super::runtime::copy()),
         copied: Vec::new(),
         blocks: BLOCKS,
+        soft_limit: false,
+        budget_exceeded: false,
         depth: 0,
         ready: None,
         waited: Vec::new(),
@@ -326,6 +332,8 @@ pub fn call(program: &Program, function: usize, args: &[u64]) -> Vec<u64> {
         copying: None,
         copied: Vec::new(),
         blocks: BLOCKS,
+        soft_limit: false,
+        budget_exceeded: false,
         depth: 0,
         ready: None,
         waited: Vec::new(),
@@ -364,10 +372,42 @@ impl Worked {
     }
 }
 
+/// Result of compile-time evaluation with a bounded block and memory budget.
+pub enum ComptimeOutcome {
+    Ok(Worked),
+    BudgetExceeded,
+    Ended,
+}
+
 /// Runs the function of the program that takes nothing, as a value at the top
 /// level is worked out when the program is built, and gives what it gave, or
 /// `None` when it ended the run.
 pub fn work_out(program: &Program, function: usize) -> Option<Worked> {
+    match work_out_with(program, function, BLOCKS, usize::MAX, false) {
+        ComptimeOutcome::Ok(worked) => Some(worked),
+        ComptimeOutcome::BudgetExceeded | ComptimeOutcome::Ended => None,
+    }
+}
+
+/// Runs the 0-argument function with a bounded block and memory budget,
+/// returning `BudgetExceeded` cleanly instead of panicking if either budget
+/// is exhausted.
+pub fn work_out_limited(
+    program: &Program,
+    function: usize,
+    blocks: u64,
+    memory_limit: usize,
+) -> ComptimeOutcome {
+    work_out_with(program, function, blocks, memory_limit, true)
+}
+
+fn work_out_with(
+    program: &Program,
+    function: usize,
+    blocks: u64,
+    memory_limit: usize,
+    soft_limit: bool,
+) -> ComptimeOutcome {
     let (memory, starts) = loaded(program);
     let mut machine = Machine {
         program,
@@ -377,13 +417,15 @@ pub fn work_out(program: &Program, function: usize) -> Option<Worked> {
         stderr: Vec::new(),
         stdin: Vec::new(),
         read: 0,
-        left: usize::MAX,
+        left: memory_limit,
         requests: Vec::new(),
         taking: None,
         taken: Vec::new(),
         copying: None,
         copied: Vec::new(),
-        blocks: BLOCKS,
+        blocks,
+        soft_limit,
+        budget_exceeded: false,
         depth: 0,
         ready: None,
         waited: Vec::new(),
@@ -394,7 +436,11 @@ pub fn work_out(program: &Program, function: usize) -> Option<Worked> {
         frames: HashMap::new(),
         freed: BTreeMap::new(),
     };
-    let words = machine.call(function, Vec::new()).ok()?;
+    let words = match machine.call(function, Vec::new()) {
+        Ok(words) => words,
+        Err(_) if machine.budget_exceeded => return ComptimeOutcome::BudgetExceeded,
+        Err(_) => return ComptimeOutcome::Ended,
+    };
     let scalars = words
         .into_iter()
         .map(|w| match w {
@@ -403,7 +449,7 @@ pub fn work_out(program: &Program, function: usize) -> Option<Worked> {
             Word::Vector(v) => Scalar::Vector(v),
         })
         .collect();
-    Some(Worked {
+    ComptimeOutcome::Ok(Worked {
         scalars,
         memory: machine.memory,
     })
@@ -453,6 +499,8 @@ fn alone<'a>(
         copying: None,
         copied: Vec::new(),
         blocks: BLOCKS,
+        soft_limit: false,
+        budget_exceeded: false,
         depth: 0,
         ready: Some(ready),
         waited: Vec::new(),
@@ -1222,9 +1270,16 @@ impl Machine<'_> {
         loop {
             let b = &f.blocks[*block];
             if !*entered {
-                self.blocks = self.blocks.checked_sub(1).expect(
-                    "the program never ends: it entered more blocks than any test gives it time for",
-                );
+                match self.blocks.checked_sub(1) {
+                    Some(left) => self.blocks = left,
+                    None if self.soft_limit => {
+                        self.budget_exceeded = true;
+                        return Err(Ended(1));
+                    }
+                    None => panic!(
+                        "the program never ends: it entered more blocks than any test gives it time for"
+                    ),
+                }
                 crate::work::step(b.instructions.len() as u64 + 1);
                 for (param, word) in b.params.iter().zip(std::mem::take(args)) {
                     values[param.0] = Some(word);
@@ -1560,6 +1615,10 @@ impl Machine<'_> {
                         // A request that the system refuses is the failure 0, which the
                         // poll of a task catches.
                         if count > self.left as u64 {
+                            if self.soft_limit {
+                                self.budget_exceeded = true;
+                                return Err(Ended(1));
+                            }
                             self.failed = Some(0);
                             // The frame goes on from the request, if a landing follows it.
                             *at = k + 1;

@@ -1,4 +1,4 @@
-fmt_after_a_mistake.smith:17:31: `fmt` needs the `Alloc` effect, which `main` does not declare
-  17 |   t = match Pet.cat(Cat(name: Fmt.fmt(Cat(name: "")))) {
-     |                               ^
+fmt_after_a_mistake.smith:18:15: `fmt` needs the `Alloc` effect, which `main` does not declare
+  18 |     .cat(c) { Fmt.fmt(c) }
+     |               ^
   fix: write `fn main() <Console, Alloc>`
