@@ -126,6 +126,12 @@ pub fn prelude_read_with(prelude: &str, source: &[u8]) -> Result<usize, Vec<diag
         .map_err(in_order)
 }
 
+/// How many times the named item of an embedded `std/` module has been lexed
+/// and parsed into the per-process cache so far.
+pub fn std_item_parse_count(module: &str, item: &str) -> usize {
+    check::std_item_parse_count(module, item)
+}
+
 /// The warnings `smith check` reports about a source file, in the order of
 /// their places, or the errors `compile` reports before a target is
 /// involved. No code is generated for a target.

@@ -6,7 +6,7 @@ use super::*;
 /// An effect: a name, and the operations it lists. Each operation is also one
 /// of the file's functions, a function with no body that carries the effect,
 /// so it is imported and called as any function is.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectDef {
     pub name: String,
     pub pos: Pos,
