@@ -1,0 +1,470 @@
+use std.base64 (encode_url)
+use std.bits (bit_and, bit_or, shift_left)
+use std.cbor (Value, read as cbor_read, value as cbor_value)
+use std.deserialize (ReadError)
+use std.ed25519 (PublicKey as Ed25519PublicKey, public_key as ed25519_public_key, verify as ed25519_verify)
+use std.entropy (Entropy, fill)
+use std.json (from_json)
+use std.list (freeze, push)
+use std.p256 (PublicKey as P256PublicKey, public_key as p256_public_key, verify as p256_verify)
+use std.sha2 (sha256)
+use std.text (from_utf8)
+
+// A 32-byte WebAuthn challenge drawn from `Entropy`, usable at most once.
+// Nothing in this module holds a long-term secret.
+pub struct Challenge {
+  bytes: [32]Byte
+}
+
+without Copy for Challenge
+
+// A validated credential public key: ES256 (P-256) or EdDSA (Ed25519).
+pub enum PublicKey {
+  es256: P256PublicKey
+  eddsa: Ed25519PublicKey
+}
+
+// The verified result of a WebAuthn Level 3 registration ceremony.
+pub struct Registration {
+  pub credential_id: Slice[Byte]
+  pub public_key: PublicKey
+  pub backed_up: bool
+  pub sign_count: u32
+}
+
+// The verified result of a WebAuthn Level 3 sign-in ceremony.
+pub struct Authentication {
+  pub backed_up: bool
+  pub sign_count: u32
+}
+
+// Why a passkey registration or sign-in check was refused.
+pub enum PasskeyError {
+  challenge
+  origin: str
+  rp_id_hash
+  ceremony_type: str
+  user_presence
+  user_verification
+  signature
+  algorithm: Int
+  attestation: str
+  malformed: str
+}
+
+impl Fmt[PasskeyError] {
+  fn fmt(value: PasskeyError) -> str <Alloc> {
+    match value {
+      .challenge { "passkey: challenge mismatch" }
+      .origin(got) { "passkey: unexpected origin {got}" }
+      .rp_id_hash { "passkey: relying party id hash mismatch" }
+      .ceremony_type(got) { "passkey: unexpected clientData type {got}" }
+      .user_presence { "passkey: user presence flag not set" }
+      .user_verification { "passkey: user verification flag not set" }
+      .signature { "passkey: invalid signature" }
+      .algorithm(alg) { "passkey: unsupported COSE algorithm {alg}" }
+      .attestation(fmt) { "passkey: unsupported attestation format {fmt}" }
+      .malformed(reason) { "passkey: malformed data: {reason}" }
+    }
+  }
+}
+
+struct ClientData {
+  type: str
+  challenge: str
+  origin: str
+}
+
+// Generates a fresh 32-byte challenge from `Entropy`.
+pub fn challenge() -> Challenge <Entropy, Alloc> {
+  mut buf: List[Byte] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  ]
+  fill(mut buf)
+  mut result: [32]Byte = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  ]
+  loop i in 0..32 {
+    if i < buf.size {
+      result[i] = buf[i]
+    }
+  }
+  Challenge(bytes: result)
+}
+
+// Returns the 32 raw bytes of a challenge without consuming it.
+pub fn challenge_bytes(c: Challenge) -> [32]Byte {
+  c.bytes
+}
+
+fn encode_challenge_bytes(bytes: [32]Byte) -> str <Alloc> {
+  mut list: List[Byte] = []
+  loop i in 0..32 {
+    push(mut list, bytes[i])
+  }
+  encode_url(freeze(take list))
+}
+
+// Returns the unpadded base64url text of a challenge for the browser without
+// consuming it.
+pub fn challenge_text(c: Challenge) -> str <Alloc> {
+  encode_challenge_bytes(c.bytes)
+}
+
+// Restores a single-use challenge from 32 previously stored bytes.
+pub fn challenge_from_bytes(bytes: Slice[Byte]) -> Result[Challenge, PasskeyError] {
+  if bytes.size != 32 {
+    return .err(.malformed("challenge must be 32 bytes"))
+  }
+  mut result: [32]Byte = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  ]
+  loop i in 0..32 {
+    result[i] = bytes[i]
+  }
+  .ok(Challenge(bytes: result))
+}
+
+fn read_u16_be(bytes: Slice[Byte], at: Nat) -> u16
+  requires at + 1 < bytes.size
+{
+  bit_or(shift_left(bytes[at], 8), bytes[at + 1])
+}
+
+fn read_u32_be(bytes: Slice[Byte], at: Nat) -> u32
+  requires at + 3 < bytes.size
+{
+  bit_or(
+    bit_or(shift_left(bytes[at], 24), shift_left(bytes[at + 1], 16)),
+    bit_or(shift_left(bytes[at + 2], 8), bytes[at + 3]),
+  )
+}
+
+fn check_client_data(
+  client_data_json: Slice[Byte],
+  expected_type: str,
+  expected_challenge: str,
+  expected_origin: str,
+) -> Result[(), PasskeyError] <Alloc> {
+  text = match from_utf8(client_data_json) {
+    .ok(t) { t }
+    .err(_) { return .err(.malformed("clientDataJSON is not valid UTF-8")) }
+  }
+  parsed: Result[ClientData, ReadError] = from_json(text)
+  data = match parsed {
+    .ok(d) { d }
+    .err(_) { return .err(.malformed("clientDataJSON is not valid JSON")) }
+  }
+  if data.type != expected_type {
+    return .err(.ceremony_type(data.type))
+  }
+  if data.challenge != expected_challenge {
+    return .err(.challenge)
+  }
+  if data.origin != expected_origin {
+    return .err(.origin(data.origin))
+  }
+  .ok(())
+}
+
+struct AuthHeader {
+  backed_up: bool
+  attested: bool
+  extensions: bool
+  sign_count: u32
+}
+
+fn check_auth_header(
+  auth_data: Slice[Byte],
+  rp_id: str,
+  require_user_verification: bool,
+) -> Result[AuthHeader, PasskeyError] {
+  if auth_data.size < 37 {
+    return .err(.malformed("authData shorter than 37 bytes"))
+  }
+  expected_hash = sha256(rp_id.bytes)
+  loop i in 0..32 {
+    if auth_data[i] != expected_hash[i] {
+      return .err(.rp_id_hash)
+    }
+  }
+  flags = auth_data[32]
+  up = bit_and(flags, 0x01) != 0
+  uv = bit_and(flags, 0x04) != 0
+  be = bit_and(flags, 0x08) != 0
+  bs = bit_and(flags, 0x10) != 0
+  at = bit_and(flags, 0x40) != 0
+  ed = bit_and(flags, 0x80) != 0
+  if not up {
+    return .err(.user_presence)
+  }
+  if require_user_verification and not uv {
+    return .err(.user_verification)
+  }
+  if bs and not be {
+    return .err(.malformed("authData has backup state set without backup eligibility"))
+  }
+  count = read_u32_be(auth_data, 33)
+  .ok(AuthHeader(backed_up: bs, attested: at, extensions: ed, sign_count: count))
+}
+
+fn cbor_as_int(v: Value) -> Option[Int] {
+  match v {
+    .unsigned(n) {
+      if n <= 9223372036854775807 {
+        i: Int = n
+        .some(i)
+      } else {
+        .none
+      }
+    }
+    .negative(n) {
+      if n >= -9223372036854775808 {
+        i: Int = n
+        .some(i)
+      } else {
+        .none
+      }
+    }
+    _ { .none }
+  }
+}
+
+fn parse_cose_key(val: Value) -> Result[PublicKey, PasskeyError] <Alloc> {
+  entries = match val {
+    .map(es) { es }
+    _ { return .err(.malformed("COSE public key is not a CBOR map")) }
+  }
+  mut kty: Option[Int] = .none
+  mut alg: Option[Int] = .none
+  mut crv: Option[Int] = .none
+  mut x_bytes: Option[Slice[Byte]] = .none
+  mut y_bytes: Option[Slice[Byte]] = .none
+  loop pair in entries {
+    (k, v) = pair
+    match cbor_as_int(k) {
+      .some(1) { kty = cbor_as_int(v) }
+      .some(3) { alg = cbor_as_int(v) }
+      .some(-1) { crv = cbor_as_int(v) }
+      .some(-2) {
+        match v {
+          .bytes(bs) { x_bytes = .some(bs) }
+          _ { return .err(.malformed("COSE key x is not a byte string")) }
+        }
+      }
+      .some(-3) {
+        match v {
+          .bytes(bs) { y_bytes = .some(bs) }
+          _ { return .err(.malformed("COSE key y is not a byte string")) }
+        }
+      }
+      _ { }
+    }
+  }
+  chosen_alg = match alg {
+    .some(a) { a }
+    .none { return .err(.malformed("COSE public key missing alg")) }
+  }
+  if chosen_alg == -7 {
+    match kty {
+      .some(2) { }
+      _ { return .err(.malformed("ES256 key must have kty 2")) }
+    }
+    match crv {
+      .some(1) { }
+      _ { return .err(.algorithm(chosen_alg)) }
+    }
+    xb = match x_bytes {
+      .some(bs) { bs }
+      .none { return .err(.malformed("ES256 key missing x")) }
+    }
+    yb = match y_bytes {
+      .some(bs) { bs }
+      .none { return .err(.malformed("ES256 key missing y")) }
+    }
+    if xb.size != 32 or yb.size != 32 {
+      return .err(.malformed("ES256 key coordinates must be 32 bytes"))
+    }
+    mut uncompressed: List[Byte] = [0x04]
+    loop b in xb { push(mut uncompressed, b) }
+    loop b in yb { push(mut uncompressed, b) }
+    match p256_public_key(freeze(take uncompressed)) {
+      .ok(pk) { .ok(.es256(pk)) }
+      .err(_) { .err(.malformed("invalid P-256 public key")) }
+    }
+  } else if chosen_alg == -8 {
+    match kty {
+      .some(1) { }
+      _ { return .err(.malformed("EdDSA key must have kty 1")) }
+    }
+    match crv {
+      .some(6) { }
+      _ { return .err(.algorithm(chosen_alg)) }
+    }
+    xb = match x_bytes {
+      .some(bs) { bs }
+      .none { return .err(.malformed("EdDSA key missing x")) }
+    }
+    if xb.size != 32 {
+      return .err(.malformed("EdDSA key x must be 32 bytes"))
+    }
+    match ed25519_public_key(xb) {
+      .ok(pk) { .ok(.eddsa(pk)) }
+      .err(_) { .err(.malformed("invalid Ed25519 public key")) }
+    }
+  } else {
+    .err(.algorithm(chosen_alg))
+  }
+}
+
+fn check_trailing_extensions(trailing: Slice[Byte], has_extensions: bool) -> Result[(), PasskeyError] <Alloc> {
+  if has_extensions {
+    match cbor_read(trailing) {
+      .ok(.map(_)) { .ok(()) }
+      _ { .err(.malformed("invalid authData extensions")) }
+    }
+  } else if trailing.size == 0 {
+    .ok(())
+  } else {
+    .err(.malformed("unexpected trailing bytes in authData"))
+  }
+}
+
+// Verifies a WebAuthn Level 3 registration ceremony with `none` attestation,
+// consuming the single-use `challenge`.
+pub fn verify_registration(
+  challenge: take Challenge,
+  client_data_json: Slice[Byte],
+  attestation_object: Slice[Byte];
+  rp_id: str,
+  origin: str,
+  require_user_verification: bool = false,
+) -> Result[Registration, PasskeyError] <Alloc> {
+  expected_challenge = encode_challenge_bytes(challenge.bytes)
+  try check_client_data(client_data_json, "webauthn.create", expected_challenge, origin)
+
+  att_val = match cbor_read(attestation_object) {
+    .ok(v) { v }
+    .err(_) { return .err(.malformed("attestationObject is not valid CBOR")) }
+  }
+  entries = match att_val {
+    .map(es) { es }
+    _ { return .err(.malformed("attestationObject is not a CBOR map")) }
+  }
+  mut fmt_val: Option[str] = .none
+  mut auth_data_val: Option[Slice[Byte]] = .none
+  mut has_att_stmt = false
+  mut att_stmt_empty = false
+  loop pair in entries {
+    (k, v) = pair
+    match k {
+      .text("fmt") {
+        match v {
+          .text(s) { fmt_val = .some(s) }
+          _ { return .err(.malformed("attestationObject fmt is not a text string")) }
+        }
+      }
+      .text("authData") {
+        match v {
+          .bytes(bs) { auth_data_val = .some(bs) }
+          _ { return .err(.malformed("attestationObject authData is not a byte string")) }
+        }
+      }
+      .text("attStmt") {
+        has_att_stmt = true
+        match v {
+          .map(ms) { att_stmt_empty = ms.size == 0 }
+          _ { return .err(.malformed("attestationObject attStmt is not a CBOR map")) }
+        }
+      }
+      _ { }
+    }
+  }
+  fmt_str = match fmt_val {
+    .some(s) { s }
+    .none { return .err(.malformed("attestationObject missing fmt")) }
+  }
+  if fmt_str != "none" {
+    return .err(.attestation(fmt_str))
+  }
+  if not has_att_stmt or not att_stmt_empty {
+    return .err(.attestation("none attestation requires an empty attStmt"))
+  }
+  auth_data = match auth_data_val {
+    .some(bs) { bs }
+    .none { return .err(.malformed("attestationObject missing authData")) }
+  }
+
+  header = try check_auth_header(auth_data, rp_id, require_user_verification)
+  if not header.attested {
+    return .err(.malformed("registration authData missing attested credential data"))
+  }
+  if auth_data.size < 55 {
+    return .err(.malformed("registration authData truncated"))
+  }
+  cred_id_len: Nat = read_u16_be(auth_data, 53)
+  if cred_id_len == 0 or cred_id_len > auth_data.size - 55 {
+    return .err(.malformed("invalid credential id length"))
+  }
+  cred_end = 55 + cred_id_len
+  cred_id = auth_data[55..cred_end]
+  (cose_val, trailing) = match cbor_value(auth_data[cred_end..auth_data.size]) {
+    .ok(p) { p }
+    .err(_) { return .err(.malformed("invalid COSE public key CBOR")) }
+  }
+  try check_trailing_extensions(trailing, header.extensions)
+  pub_key = try parse_cose_key(cose_val)
+
+  .ok(Registration(
+    credential_id: cred_id,
+    public_key: pub_key,
+    backed_up: header.backed_up,
+    sign_count: header.sign_count,
+  ))
+}
+
+// Verifies a WebAuthn Level 3 sign-in (authentication) ceremony, consuming the
+// single-use `challenge`.
+pub fn verify_authentication(
+  challenge: take Challenge,
+  public_key: PublicKey,
+  client_data_json: Slice[Byte],
+  authenticator_data: Slice[Byte],
+  signature: Slice[Byte];
+  rp_id: str,
+  origin: str,
+  require_user_verification: bool = false,
+) -> Result[Authentication, PasskeyError] <Alloc> {
+  expected_challenge = encode_challenge_bytes(challenge.bytes)
+  try check_client_data(client_data_json, "webauthn.get", expected_challenge, origin)
+
+  if authenticator_data.size < 37 {
+    return .err(.malformed("authData shorter than 37 bytes"))
+  }
+  header = try check_auth_header(authenticator_data, rp_id, require_user_verification)
+  if not header.attested {
+    try check_trailing_extensions(authenticator_data[37..authenticator_data.size], header.extensions)
+  }
+
+  client_hash = sha256(client_data_json)
+  mut signed_data: List[Byte] = []
+  loop b in authenticator_data { push(mut signed_data, b) }
+  loop i in 0..32 { push(mut signed_data, client_hash[i]) }
+  signed = freeze(take signed_data)
+
+  valid = match public_key {
+    .es256(pk) { p256_verify(pk, signed, signature) }
+    .eddsa(pk) { ed25519_verify(pk, signed, signature) }
+  }
+  if not valid {
+    return .err(.signature)
+  }
+
+  .ok(Authentication(
+    backed_up: header.backed_up,
+    sign_count: header.sign_count,
+  ))
+}
