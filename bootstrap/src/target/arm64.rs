@@ -2935,7 +2935,11 @@ impl<S: System> Writer<'_, S> {
         let free_no = moves::is_empty(&moves_no) && !self.plan.edge_has_transition(from, no.block);
         let free_yes =
             moves::is_empty(&moves_yes) && !self.plan.edge_has_transition(from, yes.block);
-        if free_no && (!free_yes || yes.block == next) {
+        if free_no
+            && (!free_yes
+                || yes.block == next
+                || (no.block != next && no.block <= from && yes.block > from))
+        {
             self.go_if(asm, cond ^ 1, self.labels[no.block]);
             self.jump(asm, from, yes, next);
         } else if free_yes {

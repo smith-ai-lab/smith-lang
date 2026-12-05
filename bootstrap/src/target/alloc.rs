@@ -568,6 +568,7 @@ fn allocate_offering(
             }
             // Only the function's own parameters arrive in registers.
             let arrives = if b == 0 { arrival[i] } else { None };
+            let mut prefer_preserved = false;
             let near = if arrives.is_some() {
                 Near::none()
             } else {
@@ -583,7 +584,17 @@ fn allocate_offering(
                         .filter(|j| j.block == b)
                         .map(move |j| j.args[i])
                 });
-                Near::of(given, &register, &spilled, passed_in[p.0], &mut steps)
+                Near::of(
+                    given.inspect(|v| {
+                        if crosses[v.0] && !spilled[v.0] {
+                            prefer_preserved = true;
+                        }
+                    }),
+                    &register,
+                    &spilled,
+                    passed_in[p.0],
+                    &mut steps,
+                )
             };
             colour(
                 kinds,
@@ -594,6 +605,7 @@ fn allocate_offering(
                 (*p, kind(f.types[p.0])),
                 arrives,
                 near.registers(),
+                prefer_preserved,
                 &mut steps,
             );
         }
@@ -628,6 +640,7 @@ fn allocate_offering(
                     (*r, kind(f.types[r.0])),
                     None,
                     near.registers(),
+                    false,
                     &mut steps,
                 );
             }
@@ -1185,6 +1198,7 @@ fn colour(
     (v, of_kind): (Value, usize),
     arrives: Option<usize>,
     near: &[usize],
+    prefer_preserved: bool,
     steps: &mut u64,
 ) {
     if spilled[v.0] {
@@ -1192,7 +1206,8 @@ fn colour(
     }
     let offered = kinds.of(of_kind);
     let first = kinds.first(of_kind);
-    let from = first + if crosses[v.0] { offered.changed } else { 0 };
+    let preserved_from = first + offered.changed;
+    let from = if crosses[v.0] { preserved_from } else { first };
     let to = first + offered.count();
     let free = |r: usize| r >= from && r < to && holder[r] == NONE;
     let wanted = arrives
@@ -1200,10 +1215,24 @@ fn colour(
         .or_else(|| near.iter().copied().find(|&r| free(r)));
     *steps += 1;
     let chosen = wanted.or_else(|| {
-        (from..to).find(|&r| {
-            *steps += 1;
-            holder[r] == NONE
-        })
+        if prefer_preserved && !crosses[v.0] {
+            (preserved_from..to)
+                .find(|&r| {
+                    *steps += 1;
+                    holder[r] == NONE
+                })
+                .or_else(|| {
+                    (from..preserved_from).find(|&r| {
+                        *steps += 1;
+                        holder[r] == NONE
+                    })
+                })
+        } else {
+            (from..to).find(|&r| {
+                *steps += 1;
+                holder[r] == NONE
+            })
+        }
     });
     match chosen {
         Some(r) => {

@@ -36,7 +36,7 @@ pub fn fold(program: Program) -> Program {
     }
 }
 
-fn folded(mut f: Function) -> Function {
+pub(super) fn folded(mut f: Function) -> Function {
     // A value that a parameter only copies is the value it copies.
     let copy = graph::copies(&f);
     graph::rename(&mut f, &|v| copy[v.0]);

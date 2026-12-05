@@ -32,6 +32,7 @@ pub mod pool;
 mod recur;
 mod remat;
 mod remove;
+mod rotate;
 pub mod runtime;
 mod ryu;
 mod sink;
@@ -64,6 +65,7 @@ pub use narrow::{NarrowInfo, narrow_info};
 pub use recur::recur;
 pub use remat::rematerialized;
 pub use remove::{WALKS, remove, remove_counting};
+pub use rotate::rotate;
 pub use ryu::tables as ryu_tables;
 pub use suspend::{
     CANCEL, CANCEL_AT, Frames, SCHEDULER_AT, Starter, Suspended, Task, result_places, suspend,
