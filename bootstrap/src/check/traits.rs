@@ -352,22 +352,38 @@ pub(super) fn infer_function_outs(
     if args.len() != non_out || t.requires.is_empty() {
         return None;
     }
+    if t.generics.len() != 3
+        || t.generics[0].out.is_some()
+        || t.generics[1].out.is_none()
+        || t.generics[2].out.is_none()
+    {
+        return None;
+    }
     let fn_ty = args.first()?;
     let Found::Yes(fn_types, _) = defs.function_given(std::slice::from_ref(fn_ty)) else {
         return None;
     };
-    // Check that the trait requires `Function[F, Args, R]` with `t`'s type params.
-    let mut has_fn_req = false;
-    for req in &t.requires {
-        if let Expr::Index { of, .. } = req
-            && let Expr::Name { name, .. } = &**of
-            && written_name(name) == "Function"
-        {
-            has_fn_req = true;
-            break;
+    // Check that the trait requires `Function[F, Args, R]` matching `t`'s type params.
+    let has_fn_req = t.requires.iter().any(|req| {
+        let Expr::Index { of, index, .. } = req else {
+            return false;
+        };
+        let Expr::Name { name, .. } = &**of else {
+            return false;
+        };
+        if written_name(name) != "Function" {
+            return false;
         }
-    }
-    if !has_fn_req || t.generics.len() != 3 || fn_types.len() != 3 {
+        let Expr::Tuple { items, .. } = &**index else {
+            return false;
+        };
+        items.len() == 3
+            && items
+                .iter()
+                .zip(&t.generics)
+                .all(|(item, g)| matches!(item, Expr::Name { name: n, .. } if n == &g.name))
+    });
+    if !has_fn_req || fn_types.len() != 3 {
         return None;
     }
     let args_ty = fn_types[1].clone();
@@ -2013,6 +2029,10 @@ impl<'a> Checker<'a> {
         let defs = self.defs;
         let t = &defs.file.traits[k];
         self.generics(&t.generics, &format!("`{}`", t.name), Owner::Trait);
+        if !t.requires.is_empty() {
+            let tscope = defs.scope(&t.generics, &[]);
+            defs.requirements(&t.requires, &tscope, &mut self.errors);
+        }
         for (i, f) in t.functions.iter().enumerate() {
             if t.functions[..i].iter().any(|g| g.name == f.name) {
                 self.errors.push(Error::new(
@@ -2140,6 +2160,48 @@ impl<'a> Checker<'a> {
         let Some(info) = &defs.impls[i] else {
             return;
         };
+        if !t.requires.is_empty() {
+            let tscope = defs.scope(&t.generics, &[]);
+            let reqs = defs.requirements(&t.requires, &tscope, &mut Vec::new());
+            for req in reqs.into_iter().flatten() {
+                let concrete: Vec<Ty> = req.types.iter().map(|ty| ty.subst(&info.args)).collect();
+                let mut stack = Vec::new();
+                match defs.find(req.of, &concrete, &info.scope, &mut stack) {
+                    Found::Yes(found_types, _) => {
+                        for ((c, f), is_out) in
+                            concrete.iter().zip(&found_types).zip(&defs.outs[req.of])
+                        {
+                            if *is_out && *c != Ty::Unknown && c != f {
+                                let req_name = written_name(&defs.file.traits[req.of].name);
+                                self.errors.push(Error::new(
+                                    im.pos,
+                                    format!(
+                                        "`{req_name}` for {} has `{}` where this implementation writes `{}`",
+                                        defs.types_of(req.of, &concrete, &info.scope),
+                                        defs.text(f, &info.scope),
+                                        defs.text(c, &info.scope),
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    Found::No => {
+                        let req_name = written_name(&defs.file.traits[req.of].name);
+                        self.errors.push(Error::new(
+                            im.pos,
+                            format!(
+                                "`{name}` requires `{req_name}`, and {} does not implement `{req_name}`",
+                                defs.types_of(req.of, &concrete, &info.scope),
+                            ),
+                        ));
+                    }
+                    Found::Two(a, b) => {
+                        self.errors.push(defs.ambiguous(im.pos, a, b));
+                    }
+                    Found::Unknown => {}
+                }
+            }
+        }
         let mut chosen = true;
         for g in &im.generics {
             let named = (im.args.iter().zip(&t.generics))

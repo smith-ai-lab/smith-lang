@@ -4581,10 +4581,41 @@ impl<'a> Evaluator<'a> {
                 let module = self
                     .resolve_fn_index(&cv)
                     .and_then(|f| {
-                        self.defs.file.functions[f]
-                            .name
-                            .split_once('@')
-                            .map(|(_, m)| m.to_string())
+                        let m = module_of(self.defs.file.functions[f].pos);
+                        self.defs
+                            .resolution
+                            .modules
+                            .get(&m)
+                            .map(|md| md.name.clone())
+                    })
+                    .or_else(|| {
+                        let [Stmt::Expr(Expr::Call(call))] = cv.stmts.as_slice() else {
+                            return None;
+                        };
+                        if let Some((q, _)) = &call.qualifier
+                            && let Some(m) = prelude_trait_module(written_name(q))
+                        {
+                            return Some(m.to_string());
+                        }
+                        if let Some((home, _)) = self.defs.resolution.qualified(&call.callee) {
+                            return self
+                                .defs
+                                .resolution
+                                .modules
+                                .get(&home)
+                                .map(|md| md.name.clone());
+                        }
+                        let here = module_of(call.name_pos);
+                        if let Some((home, _)) = self.defs.resolution.import_of(here, &call.callee)
+                        {
+                            return self
+                                .defs
+                                .resolution
+                                .modules
+                                .get(&home)
+                                .map(|md| md.name.clone());
+                        }
+                        None
                     })
                     .unwrap_or_default();
                 Ok(Val::Str(module))

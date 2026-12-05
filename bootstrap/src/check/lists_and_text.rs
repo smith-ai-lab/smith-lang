@@ -419,6 +419,28 @@ impl<'a> Checker<'a> {
                 }
                 Ty::Array(of.clone(), *n)
             }
+            Want::Ty(Ty::Matrix(of, sizes)) if sizes.len() >= 2 => {
+                let row_ty = if sizes.len() == 2 {
+                    Ty::Array(of.clone(), sizes[1])
+                } else {
+                    Ty::Matrix(of.clone(), sizes[1..].to_vec())
+                };
+                for item in items {
+                    let given = self.expr(body, item, &Want::Ty(row_ty.clone()));
+                    self.expect(body, item, &given, &row_ty);
+                }
+                if items.len() as u64 != sizes[0] {
+                    self.errors.push(Error::new(
+                        pos,
+                        format!(
+                            "this array is written with {} elements, and its type has {}",
+                            items.len(),
+                            sizes[0]
+                        ),
+                    ));
+                }
+                Ty::Matrix(of.clone(), sizes.clone())
+            }
             Want::Ty(slice @ Ty::Slice(of)) => {
                 if !matches!(of[0], Ty::Int(_)) {
                     for item in items {
@@ -575,13 +597,14 @@ impl<'a> Checker<'a> {
     /// only when `arith` proves that the index is below the list's size.
     pub(super) fn index(&mut self, body: &mut Body<'a>, of: &Expr, index: &Expr, pos: Pos) -> Ty {
         let list = self.expr(body, of, &Want::Any);
+        if list.unknown() {
+            self.expr(body, index, &Want::Any);
+            return Ty::Unknown;
+        }
         if let Ty::Matrix(element, sizes) = &list {
             return self.matrix_index(body, of, index, (&element[0], sizes), pos);
         }
-        if !matches!(
-            list,
-            Ty::List(_) | Ty::Slice(_) | Ty::Array(..) | Ty::Text | Ty::Unknown
-        ) {
+        if !matches!(list, Ty::List(_) | Ty::Slice(_) | Ty::Array(..) | Ty::Text) {
             return self.indexed(body, (of, index, pos), &list);
         }
         let at = self.index_type(body, index);

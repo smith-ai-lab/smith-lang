@@ -504,12 +504,34 @@ fn sym_to_code(sym: SymVal, fuel: Nat) -> Code[()]
       }
       __code_tuple(codes)
     }
-    .array_val((_, elems)) {
-      mut codes: List[Code[()]] = []
-      loop i in 0..elems.size {
-        push(mut codes, sym_to_code(elems[i], fuel - 1))
+    .array_val((dims, elems)) {
+      if dims.size == 2 {
+        rows = dims[0]
+        cols = dims[1]
+        mut row_codes: List[Code[()]] = []
+        loop r in 0..rows {
+          mut col_codes: List[Code[()]] = []
+          loop c in 0..cols {
+            if r < 10000 and cols < 10000 and c < cols {
+              base = bounded_mul(r, cols)
+              if base < 10000000000 {
+                flat: Nat = base + c
+                if flat < elems.size {
+                  push(mut col_codes, sym_to_code(elems[flat], fuel - 1))
+                }
+              }
+            }
+          }
+          push(mut row_codes, __code_array(col_codes))
+        }
+        __code_array(row_codes)
+      } else {
+        mut codes: List[Code[()]] = []
+        loop i in 0..elems.size {
+          push(mut codes, sym_to_code(elems[i], fuel - 1))
+        }
+        __code_array(codes)
       }
-      __code_array(codes)
     }
   }
 }
@@ -592,6 +614,27 @@ fn unflatten_sym_scalars(
       return (.array_val((dlist, elems)), cur)
     }
   }
+  if kind == "matrix" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 2 {
+      rows = dims[0]
+      cols = dims[1]
+      mut cur = offset
+      mut elems: List[SymVal] = []
+      loop _ in 0..rows {
+        loop _ in 0..cols {
+          (esym, next_cur) = unflatten_sym_scalars(elem_ty, slots, cur, ctx, fuel - 1)
+          cur = next_cur
+          push(mut elems, take esym)
+        }
+      }
+      mut dlist: List[Nat] = []
+      push(mut dlist, rows)
+      push(mut dlist, cols)
+      return (.array_val((dlist, elems)), cur)
+    }
+  }
   if kind == "struct" {
     sname = __code_type_name(ty)
     fields = __code_type_fields(ty)
@@ -650,6 +693,20 @@ fn count_type_scalars(ty: str, ctx: Code[()], fuel: Nat) -> Nat
       per = count_type_scalars(elem_ty, ctx, fuel - 1)
       if dims[0] < 10000 and per < 100000 {
         return bounded_mul(dims[0], per)
+      }
+    }
+    return 0
+  }
+  if kind == "matrix" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 2 {
+      per = count_type_scalars(elem_ty, ctx, fuel - 1)
+      rows = dims[0]
+      cols = dims[1]
+      if rows < 10000 and cols < 10000 and per < 100000 {
+        cells = bounded_mul(rows, cols)
+        return bounded_mul(cells, per)
       }
     }
     return 0
@@ -820,6 +877,9 @@ fn eval_const_nat(expr: Code[()], env: List[(str, SymVal)], fuel: Nat) -> Option
 // Resolves a `std.float` primitive call to its concrete `Differentiable` helper.
 fn resolve_float_primitive_rule(expr: Code[()], label: str, ty_kind: str) -> Option[Code[()]] {
   if __code_has_fn_body(expr) {
+    return .none
+  }
+  if __code_fn_module(expr) != "std.float" {
     return .none
   }
   if ty_kind == "f32" {
@@ -1049,6 +1109,7 @@ fn diff_expr(
           }
         }
         arr_code = sym_to_code(arr_sym, 64)
+        arr_active = sym_has_active_slot(arr_sym, expr, 64)
         if all_const {
           match arr_sym {
             .array_val((dims, elems)) {
@@ -1076,6 +1137,9 @@ fn diff_expr(
             _ { }
           }
         }
+        if arr_active {
+          return .const_val(__code_error("`grad` requires compile-time constant indices when indexing a differentiated array"))
+        }
         indexed = __code_index(arr_code, idx_codes)
         return make_const_sym(indexed, __code_type(expr), mut tape, 64)
       }
@@ -1085,6 +1149,7 @@ fn diff_expr(
       args = __code_args(expr)
       if args.size == 1 {
         arr_sym = diff_expr(args[0], env, num_leaves, mut tape, fuel - 1)
+        arr_active = sym_has_active_slot(arr_sym, expr, 64)
         match arr_sym {
           .array_val((_, elems)) {
             if elems.size == 0 {
@@ -1115,6 +1180,9 @@ fn diff_expr(
             return acc
           }
           _ {
+            if arr_active {
+              return .const_val(__code_error("`grad` cannot differentiate `{label}` on this expression"))
+            }
             return .scalar((.none, __code_subst(expr, env_to_subst(env, expr))))
           }
         }
@@ -1148,6 +1216,19 @@ fn diff_expr(
             }
           }
           .none {
+            rhs_ty_kind = __code_type_kind(__code_type(args[1]))
+            rhs_is_float = rhs_ty_kind == "f32" or rhs_ty_kind == "f64"
+            if not rhs_is_float {
+              return match sa {
+                .some(_) {
+                  .const_val(__code_error("`grad` requires a compile-time integer or float exponent for `^`"))
+                }
+                .none {
+                  rhs_code = __code_subst(args[1], env_to_subst(env, expr))
+                  .scalar((.none, __code_binop("^", ca, rhs_code)))
+                }
+              }
+            }
             rhs_sym = diff_expr(args[1], env, num_leaves, mut tape, fuel - 1)
             (sb, cb_raw) = as_scalar(rhs_sym, expr)
             cb = normalize_float_zero(cb_raw)
@@ -1722,6 +1803,26 @@ fn rebuild_grad(
         push(mut items, ecode)
       }
       return (__code_array(items), cur)
+    }
+  }
+  if kind == "matrix" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 2 {
+      rows = dims[0]
+      cols = dims[1]
+      mut cur = offset
+      mut row_items: List[Code[()]] = []
+      loop _ in 0..rows {
+        mut col_items: List[Code[()]] = []
+        loop _ in 0..cols {
+          (ecode, next_cur) = rebuild_grad(elem_ty, leaves, cur, ctx, fuel - 1)
+          cur = next_cur
+          push(mut col_items, ecode)
+        }
+        push(mut row_items, __code_array(col_items))
+      }
+      return (__code_array(row_items), cur)
     }
   }
   if kind == "struct" {

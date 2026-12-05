@@ -83,7 +83,7 @@ struct_def = "struct" IDENT [ generics ] "{" { [ "pub" ] IDENT ":" type [ "=" ex
 alias_def  = "type" IDENT [ generics ] "=" type ;
 enum_def   = "enum" IDENT [ generics ] "{" { case_name [ ":" type ] } "}" ;
 case_name  = IDENT | "fn" | "match" | "for" | "loop" ;
-trait_def  = "trait" IDENT generics "{" { fn_sig } "}" ;
+trait_def  = "trait" IDENT generics { "requires" expr } "{" { fn_sig } "}" ;
 effect_def = "effect" IDENT "{" { fn_sig } "}" ;
 group_def  = "effects" IDENT "=" effects ;
 impl_def   = "impl" [ generics ] IDENT "[" type { "," type } "]" { "requires" expr }

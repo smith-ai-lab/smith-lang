@@ -1107,7 +1107,11 @@ impl<'a> Checker<'a> {
                 return Ty::Int(exact);
             }
             (Ty::Float(a), Ty::Float(b)) if a == b && op != ArithOp::Rem => return l.clone(),
-            (Ty::Float(_), Ty::Int(b)) if op == ArithOp::Pow && b.min() >= 0 => return l.clone(),
+            (Ty::Float(_), Ty::Int(b))
+                if op == ArithOp::Pow && b.min() >= 0 && b.max() <= u64::MAX as i128 =>
+            {
+                return l.clone();
+            }
             (Ty::Float(_), Ty::Float(_)) if op == ArithOp::Rem => {
                 self.errors
                     .push(Error::unsupported(op_pos, "`%` of floats"));

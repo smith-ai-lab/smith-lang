@@ -104,7 +104,7 @@ impl Parser<'_> {
     }
 
     /// Whether the `-` at `pos`, the current token, is directly before a
-    /// number.
+    /// number (and not followed by `^`, which binds tighter than unary `-`).
     pub(super) fn negative_number_follows(&self, pos: Pos) -> bool {
         matches!(self.next_tok(), Tok::Number(_))
             && self.tokens[self.at + 1].pos
@@ -112,6 +112,10 @@ impl Parser<'_> {
                     line: pos.line,
                     col: pos.col + 1,
                 })
+            && !matches!(
+                self.tokens.get(self.at + 2).map(|t| &t.tok),
+                Some(Tok::Punct("^"))
+            )
     }
 
     /// A number with a `-` directly before it, from the `-` at `pos`.
