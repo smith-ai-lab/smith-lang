@@ -2,8 +2,9 @@
 //! field calls, multi-argument tuple calls, `std.autodiff` integration, effect and
 //! ownership checking, and refusal on non-`Call` types.
 
+use smith::core::{Callee, Kind, Operator};
 use smith::scalar::{self, Outcome};
-use smith::{check, lower};
+use smith::{check, core_terms, lower};
 
 use crate::Test;
 
@@ -27,6 +28,10 @@ pub const ONCE: &[Test] = &[
     (
         "calling_non_call_struct_refused_naming_type",
         calling_non_call_struct_refused_naming_type,
+    ),
+    (
+        "call_trait_lowers_to_core_terms",
+        call_trait_lowers_to_core_terms,
     ),
 ];
 
@@ -379,3 +384,64 @@ fn main() {
         );
     }
 }
+
+fn call_trait_lowers_to_core_terms() {
+    let source = r#"struct Layer {
+  bias: 0..1000
+}
+
+impl Call[Layer, 0..1000, 0..2000] {
+  fn call(f: Layer, arg: 0..1000) -> 0..2000 {
+    f.bias + arg
+  }
+}
+
+struct Net {
+  layer: Layer
+}
+
+struct Outer {
+  net: Net
+}
+
+fn call_local(layer: Layer, x: 0..1000) -> 0..2000 {
+  layer(x)
+}
+
+fn call_field(net: Net, x: 0..1000) -> 0..2000 {
+  net.layer(x)
+}
+
+fn call_nested_field(outer: Outer, x: 0..1000) -> 0..2000 {
+  outer.net.layer(x)
+}
+
+fn main() {
+  l = Layer(bias: 5)
+  n = Net(layer: l)
+  o = Outer(net: n)
+  _ = call_local(l, 1)
+  _ = call_field(n, 2)
+  _ = call_nested_field(o, 3)
+}
+"#;
+    let terms = core_terms(source.as_bytes()).expect("core_terms should succeed");
+    for fn_name in ["call_local", "call_field", "call_nested_field"] {
+        let f = terms
+            .iter()
+            .find(|f| f.name == fn_name)
+            .unwrap_or_else(|| panic!("expected core term for `{fn_name}`"));
+        assert!(
+            matches!(
+                &f.body.kind,
+                Kind::Call {
+                    callee: Callee::Operator(Operator::Call),
+                    args,
+                } if args.len() == 2
+            ),
+            "expected `{fn_name}` body to lower to Operator::Call, got: {:?}",
+            f.body.kind
+        );
+    }
+}
+

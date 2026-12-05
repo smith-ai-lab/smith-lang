@@ -1483,7 +1483,7 @@ impl<'a> Checker<'a> {
         // The field of a name or of what an expression gives, as in
         // `sale.discount(x)` and `shop.pricing.discount(x)`.
         let field = match call.through.as_deref() {
-            Some(Expr::Field { of, .. }) => match self.expr(body, of, &Want::Any) {
+            Some(through_expr @ Expr::Field { of, .. }) => match self.expr(body, of, &Want::Any) {
                 Ty::Unknown => return self.unknown_call(body, call),
                 receiver => {
                     if let Ty::Struct(s, _) = &receiver {
@@ -1514,6 +1514,7 @@ impl<'a> Checker<'a> {
                     let held = self.held_in(&receiver, &call.callee);
                     if held.is_none() {
                         if let Some(field_ty) = self.field_type_in(&receiver, &call.callee) {
+                            self.types.insert(addr(through_expr), field_ty.clone());
                             return self.call_trait(body, call, field_ty, call.name_pos);
                         }
                         self.errors.push(Error::unsupported(
@@ -1553,6 +1554,7 @@ impl<'a> Checker<'a> {
             let Some(k) = defs.trait_at(*at, q) else {
                 if let Some((_, receiver)) = body.names.iter().rfind(|(n, _)| n == q) {
                     if let Some(field_ty) = self.field_type_in(receiver, &call.callee) {
+                        self.field_receivers.insert(addr(call), receiver.clone());
                         return self.call_trait(body, call, field_ty, call.name_pos);
                     }
                     self.errors.push(Error::unsupported(
