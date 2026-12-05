@@ -405,6 +405,40 @@ fn fallback_refuses_non_try_lhs_and_incompatible_rhs() {
             "expected type error for:\n{source}\ngot: {errs:?}"
         );
     }
+
+    // Regression: an untyped `.err(payload) ?? rhs` where `payload` mutates a
+    // local must check `rhs` against post-LHS facts (not stale pre-LHS facts),
+    // so out-of-bounds indexing and violated `requires` are refused.
+    let stale_fact_cases = [
+        "\
+fn main() {
+  xs: List[u64] = [10]
+  mut i: u64 = 0
+  v = .err(if true { i = 5\n    0 } else { 0 }) ?? xs[i]
+  _ = v
+}
+",
+        "\
+fn need_zero(x: u64) -> u64
+  requires x == 0
+{
+  x
+}
+
+fn main() {
+  mut x: u64 = 0
+  v = .err(if true { x = 1\n    0 } else { 0 }) ?? need_zero(x)
+  _ = v
+}
+",
+    ];
+    for source in stale_fact_cases {
+        let errs = check(source.as_bytes()).expect_err(source);
+        assert!(
+            !errs.is_empty() && errs.iter().all(|e| !e.message.contains("dead code")),
+            "expected arith/bounds refusal for:\n{source}\ngot: {errs:?}"
+        );
+    }
 }
 
 /// Runs `??` across `Option`, `Result`, `Flow`, custom `Try`, chaining,
