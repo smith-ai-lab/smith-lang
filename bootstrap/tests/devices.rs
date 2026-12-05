@@ -61,6 +61,14 @@ pub const ONCE: &[Test] = &[
         "assign_lhs_index_expression_inside_device_gpu_is_checked",
         assign_lhs_index_expression_inside_device_gpu_is_checked,
     ),
+    (
+        "ill_typed_bound_trait_call_in_device_gpu_gives_error_without_panic",
+        ill_typed_bound_trait_call_in_device_gpu_gives_error_without_panic,
+    ),
+    (
+        "bound_trait_impl_resolved_at_instantiation_is_checked_in_device_gpu",
+        bound_trait_impl_resolved_at_instantiation_is_checked_in_device_gpu,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -779,4 +787,92 @@ fn main() <Gpu, Alloc> {
 "#;
     refused_with(lhs_index_non_tail, &["List", "tail recursion", "bad_index"]);
 }
+
+fn ill_typed_bound_trait_call_in_device_gpu_gives_error_without_panic() {
+    let missing_impl = r#"trait Compute[T] {
+  fn compute(x: T) -> f32
+}
+
+fn gpu_generic[T](x: T) -> f32 <Gpu>
+  requires Compute[T]
+{
+  with device(gpu)
+  compute(x)
+}
+
+fn main() <Gpu> {
+  _ = gpu_generic(1.0)
+}
+"#;
+    refused_with(missing_impl, &["Compute"]);
+}
+
+fn bound_trait_impl_resolved_at_instantiation_is_checked_in_device_gpu() {
+    // Bound-trait impl using `with arena()` + `List` resolved during generic instantiation.
+    let bound_arena = r#"use std.alloc (arena)
+use std.list (push)
+
+trait Compute[T] {
+  fn compute(x: T) -> f32
+}
+
+impl Compute[f32] {
+  fn compute(x: f32) -> f32 {
+    with arena()
+    mut xs: List[f32] = []
+    push(mut xs, x)
+    xs[0]
+  }
+}
+
+fn gpu_generic[T](x: T) -> f32 <Gpu>
+  requires Compute[T]
+{
+  with device(gpu)
+  compute(x)
+}
+
+fn main() <Gpu> {
+  x: f32 = 1.0
+  _ = gpu_generic(x)
+}
+"#;
+    refused_with(bound_arena, &["arena", "List"]);
+
+    // Bound-trait impl with non-tail recursion (wrapped in `with arena()`)
+    // resolved during generic instantiation.
+    let bound_non_tail = r#"use std.alloc (arena)
+
+fn power_slow(x: f32, n: Nat) -> f32 <Alloc>
+  decreases n
+{
+  if n == 0 { 1.0 } else { x * power_slow(x, n - 1) }
+}
+
+trait Compute[T] {
+  fn compute(x: T) -> f32
+}
+
+impl Compute[f32] {
+  fn compute(x: f32) -> f32 {
+    with arena()
+    power_slow(x, 3)
+  }
+}
+
+fn gpu_generic[T](x: T) -> f32 <Gpu>
+  requires Compute[T]
+{
+  with device(gpu)
+  compute(x)
+}
+
+fn main() <Gpu> {
+  x: f32 = 2.0
+  _ = gpu_generic(x)
+}
+"#;
+    refused_with(bound_non_tail, &["tail recursion", "arena"]);
+}
+
 
