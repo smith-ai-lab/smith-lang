@@ -284,11 +284,16 @@ The `Hash` a type is given is built from one function over 64 bits and a rule fo
 | Target | Output |
 | --- | --- |
 | CPU | arm64 and x86-64 machine code, written to Mach-O, ELF, and PE directly |
-| Apple GPU | Metal shading language source, compiled by the OS at load time |
-| Vulkan GPU | SPIR-V binary |
+| Apple GPU | Metal shading language source (MSL), compiled by the OS at load time |
+| Vulkan GPU | SPIR-V binary (Linux and Windows across NVIDIA, AMD, and Intel) |
 | WebAssembly | A module, and a file of JavaScript that loads it |
 
 Everything up to the kernel form is the same for every target. Each CPU target supplies its instruction selection, its calling convention, and its executable writer, and that seam exists from the first program. The compiler writes executables itself and runs no linker or assembler.
+
+The GPU backends are planned alongside [`std.gpu`](library/gpu.md) and [`std.window`](library/window.md). They lower both compute kernels (from `with device(gpu)` and `gpu.run`) and typed graphics shaders (from `gpu.pipeline`) directly from Smith, with no external shader compiler and no LLVM:
+
+- **SPIR-V (Vulkan)** targets Linux and Windows across NVIDIA, AMD, and Intel GPUs by emitting SPIR-V binaries directly for compute, vertex, and fragment stages, paired with Vulkan runtime dispatch and Wayland/Win32 swapchain presentation.
+- **MSL (Metal)** targets macOS and Apple silicon by emitting Metal Shading Language source compiled by the OS at load time, sharing unified memory with the CPU on Apple silicon and presenting through Cocoa `CAMetalLayer`.
 
 A target is one case of an enum, and adding a case is what adds a target: the compiler then requires every place that depends on the target to handle it. A target has one name, which is its case in the `Target` enum that `build` takes in `project.smith`, and the same word selects it on the command line, as in `--target linux_x64`.
 

@@ -1,7 +1,7 @@
 ---
 type: specification
 title: Devices
-description: Running the same source on a GPU with with device(gpu), what the scope may hold, and where the data lives.
+description: Running the same source on a GPU with with device(gpu), persistent gpu.Buffer[T] handles, what the scope may hold, and where the data lives.
 status: planned
 ---
 
@@ -69,11 +69,57 @@ Code inside the scope must have no `Alloc` or I/O effects, no recursion other th
 
 On Apple silicon the CPU and the GPU share memory, so entering the scope copies nothing. Elsewhere, values are moved to the device on entry and the results are moved back on exit. For `doubled`, `xs` is moved on entry and the array it gives on exit, except on Apple silicon, where nothing is copied.
 
+## Persistent device buffers
+
+On a discrete GPU, entering and leaving `with device(gpu)` on every step of a host loop would copy large arrays back and forth across PCIe. When data such as model weights must stay in VRAM across host-side logging or checkpointing, [`std.gpu`](../library/gpu.md) holds it in a `gpu.Buffer[T]`.
+
+`gpu.Buffer[T]` is declared `without Copy`, so a device allocation is never duplicated implicitly. `gpu.upload` places a fixed-size value in GPU memory, `gpu.run` executes a device computation directly over buffers in VRAM without copying them back to the host, and `gpu.download` reads a buffer back to CPU memory when the host needs it.
+
+```
+use std.console (Console, print)
+use std.gpu
+
+fn train_logged[n: Nat](
+  init: [n]f32,
+  steps: Nat,
+) -> [n]f32 <Gpu, Console, Alloc> {
+  mut weights: gpu.Buffer[[n]f32] = gpu.upload(init)
+  loop step in 0..steps {
+    loss = gpu.run(mut weights) { w ->
+      // runs on the GPU; weights stays in VRAM
+      next = for i { w[i] * 0.99 }
+      (next, sum(for i { next[i] * next[i] }))
+    }
+    if step % 100 == 0 {
+      print("step {step}: loss {loss}")
+    }
+  }
+  gpu.download(take weights)
+}
+```
+
+Here `weights` stays in VRAM across every iteration while `print` runs on the CPU with only the scalar `loss` returned to the host. On Apple silicon, `gpu.upload` and `gpu.download` share unified memory without copying.
+
+Duplicating a `gpu.Buffer[T]` is refused because `Buffer[T]` has [`without Copy`](without.md).
+
+```
+use std.gpu
+
+fn duplicate(xs: [4]f32) -> (gpu.Buffer[[4]f32], gpu.Buffer[[4]f32]) <Gpu> {
+  buf = gpu.upload(xs)
+  (buf, buf)
+}
+```
+
 ## The forms
 
 | Written | Is |
 | --- | --- |
 | `with device(gpu)` | The rest of the block runs on the GPU |
-| `<Gpu>` | The signature of a function that opens a device |
+| `<Gpu>` | The signature of a function that opens a device or uses GPU buffers |
+| `gpu.Buffer[T]` | A `without Copy` handle to fixed-size data residing in GPU memory |
+| `gpu.upload(x)` | Places a fixed-size value in a `gpu.Buffer[T]` |
+| `gpu.run(...) { ... }` | Runs a GPU kernel over persistent buffers without copying them to the host |
+| `gpu.download(take buf)` | Reads a `gpu.Buffer[T]` back to host memory |
 
 Next: [Tasks](tasks.md)
