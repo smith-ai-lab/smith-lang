@@ -601,13 +601,7 @@ impl<'a> Defs<'a> {
     /// module-qualified effect, or `name` itself otherwise. Never leaks
     /// internal `@module` suffixes.
     pub(super) fn effect_source_name(&self, name: &str, pos: Pos) -> String {
-        if name.contains('@') {
-            if let Some(q) = self.file.qualified.iter().find(|q| q.written.1 == pos) {
-                return format!("{}.{}", q.written.0, q.name.0);
-            }
-            return written_name(name).to_string();
-        }
-        name.to_string()
+        effect_source_name(self.file, name, pos)
     }
 
     /// The effects a signature lists as it writes them, and the group in scope
@@ -1148,8 +1142,21 @@ pub(super) fn check_groups(
                 ),
             ));
         }
-        direct_twice(members, errors);
+        direct_twice(file, resolution, effect_names, members, errors);
     }
+}
+
+/// The effect name as written in source at `pos`: `mod.Effect` for a
+/// module-qualified effect, or `name` itself otherwise. Never leaks
+/// internal `@module` suffixes.
+fn effect_source_name(file: &File, name: &str, pos: Pos) -> String {
+    if name.contains('@') {
+        if let Some(q) = file.qualified.iter().find(|q| q.written.1 == pos) {
+            return format!("{}.{}", q.written.0, q.name.0);
+        }
+        return written_name(name).to_string();
+    }
+    name.to_string()
 }
 
 /// Whether the chain, which ends in a group, reaches the group it starts at
@@ -1189,23 +1196,44 @@ fn circle(
 }
 
 /// An effect or a group named twice in one list.
-fn direct_twice(list: &[(String, Pos)], errors: &mut Vec<Error>) {
-    for (i, (effect, pos)) in list.iter().enumerate() {
-        if list[..i].iter().any(|(e, _)| e == effect) {
-            let mut once: Vec<&str> = Vec::new();
-            for (e, _) in list {
-                if !once.contains(&written_name(e)) {
-                    once.push(written_name(e));
+fn direct_twice(
+    file: &File,
+    resolution: &Resolution,
+    effect_names: &ScopeTable<'_, usize>,
+    list: &[(String, Pos)],
+    errors: &mut Vec<Error>,
+) {
+    let mut listed: Vec<(Option<usize>, &str)> = Vec::new();
+    for (effect, pos) in list {
+        let resolved = resolve_effect_index(resolution, effect_names, *pos, effect);
+        let duplicate = listed
+            .iter()
+            .any(|(prev_id, prev_name)| match (prev_id, resolved) {
+                (Some(a), Some(b)) => *a == b,
+                _ => *prev_name == effect.as_str(),
+            });
+        if duplicate {
+            let mut seen: Vec<(Option<usize>, &str)> = Vec::new();
+            let mut once: Vec<String> = Vec::new();
+            for (e, p) in list {
+                let id = resolve_effect_index(resolution, effect_names, *p, e);
+                let already = seen.iter().any(|(prev_id, prev_name)| match (prev_id, id) {
+                    (Some(a), Some(b)) => *a == b,
+                    _ => *prev_name == e.as_str(),
+                });
+                if !already {
+                    seen.push((id, e.as_str()));
+                    once.push(effect_source_name(file, e, *p));
                 }
             }
+            let shown = effect_source_name(file, effect, *pos);
             errors.push(
-                Error::new(
-                    *pos,
-                    format!("the `{}` effect is already listed", written_name(effect)),
-                )
-                .with_fix(format!("write `<{}>`", once.join(", "))),
+                Error::new(*pos, format!("the `{shown}` effect is already listed"))
+                    .with_fix(format!("write `<{}>`", once.join(", "))),
             );
+            continue;
         }
+        listed.push((resolved, effect.as_str()));
     }
 }
 
