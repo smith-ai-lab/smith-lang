@@ -410,7 +410,7 @@ fn a_lambda_that_is_returned_reads_any_name_of_its_function() {
 fn a_lambda_that_reads_a_value_without_copy_that_its_function_owns_takes_it() {
     let head = "use std.console (Console, print)\n\nstruct P {\n  d: fn(f32) -> f32\n}\n\n";
     let main = "fn main() <Console, Alloc> {\n  ys: List[f32] = [1.0, 2.0, 3.0]\n  \
-                print(\"{made(1.0).d(2.0)} {ret(ys)(2.0)}\")\n}\n";
+                print(\"{made(1.0).d(2.0)} {ret(take ys)(2.0)}\")\n}\n";
     let owned = "fn made(k: f32) -> P <Alloc> {\n  xs: List[f32] = [k, 2.0]\n  \
                  P(d: fn(x: f32) -> f32 { x + float(xs.size) })\n}\n\n\
                  fn ret(xs: take List[f32]) -> fn(f32) -> f32 {\n  fn(x: f32) -> f32 { x + float(xs.size) }\n}\n\n";
@@ -434,6 +434,8 @@ fn a_lambda_that_reads_a_value_without_copy_that_its_function_owns_takes_it() {
     // A value that is lent is not taken.
     let lent = "fn made(k: f32) -> P { P(d: fn(x: f32) -> f32 { x }) }\n\n\
                 fn ret(xs: List[f32]) -> fn(f32) -> f32 {\n  fn(x: f32) -> f32 { x + float(xs.size) }\n}\n\n";
-    let found = check(format!("{head}{lent}{main}").as_bytes()).expect_err("refused");
+    let lent_main = "fn main() <Console, Alloc> {\n  ys: List[f32] = [1.0, 2.0, 3.0]\n  \
+                     print(\"{made(1.0).d(2.0)} {ret(ys)(2.0)}\")\n}\n";
+    let found = check(format!("{head}{lent}{lent_main}").as_bytes()).expect_err("refused");
     assert!(found.iter().any(|e| e.message.contains("lent")), "{found:?}");
 }
