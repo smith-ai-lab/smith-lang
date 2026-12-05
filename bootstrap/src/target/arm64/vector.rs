@@ -110,7 +110,7 @@ impl<S: System> Writer<'_, S> {
     /// Puts the vector the value is in the register, from its register or from
     /// the frame.
     fn vector_into(&self, asm: &mut Asm, to: u32, v: Value) {
-        match self.at[v.0] {
+        match self.loc(v) {
             Loc::Float(r) => {
                 if r != to {
                     asm.vector_mov(to, r);
@@ -124,7 +124,7 @@ impl<S: System> Writer<'_, S> {
     /// A register that holds the vector: its own, or `tmp`, with the vector read
     /// into it.
     fn vector_read(&self, asm: &mut Asm, tmp: u32, v: Value) -> u32 {
-        match self.at[v.0] {
+        match self.loc(v) {
             Loc::Float(r) => r,
             _ => {
                 self.vector_into(asm, tmp, v);
@@ -135,7 +135,7 @@ impl<S: System> Writer<'_, S> {
 
     /// The register to work a result out in: its own, or v30.
     fn vector_target(&self, v: Value) -> u32 {
-        match self.at[v.0] {
+        match self.loc(v) {
             Loc::Float(r) => r,
             _ => V30,
         }
@@ -143,7 +143,7 @@ impl<S: System> Writer<'_, S> {
 
     /// Puts the vector, which is in `r`, in the home of the value.
     fn vector_finish(&self, asm: &mut Asm, v: Value, r: u32) {
-        match self.at[v.0] {
+        match self.loc(v) {
             Loc::Float(h) => {
                 if h != r {
                     asm.vector_mov(h, r);
@@ -249,7 +249,7 @@ impl<S: System> Writer<'_, S> {
     /// Reads the lane at the place of a vector of lanes of 64 bits into the
     /// register of integers, from the frame as it is.
     fn lane_into(&self, asm: &mut Asm, rd: u32, v: Value, at: u32) {
-        match self.at[v.0] {
+        match self.loc(v) {
             Loc::Float(r) => asm.vector_umov(Lane::Int(crate::scalar::Bits::B64), rd, r, at),
             Loc::Frame(place) => asm.load(rd, 8, false, Place::Frame(place + 8 * at)),
             _ => unreachable!("a vector is in a register of floats or in the frame"),
@@ -295,7 +295,7 @@ impl<S: System> Writer<'_, S> {
         let lane = self.lane_of(result);
         let double = u32::from(lane.bits() == 64) << 22;
         let (ra, rb) = (self.vector_read(asm, V31, a), self.vector_read(asm, V29, b));
-        let t = match self.at[result.0] {
+        let t = match self.loc(result) {
             Loc::Float(r) if r != ra && r != rb => r,
             _ => V30,
         };
@@ -472,7 +472,7 @@ impl<S: System> Writer<'_, S> {
         let at = u32::from(at);
         // The register the vector is worked out in is not the one the value is in.
         let own = self.vector_target(result);
-        let t = match (lane, self.at[value.0]) {
+        let t = match (lane, self.loc(value)) {
             (Lane::Float(_), Loc::Float(r)) if r == own => V30,
             _ => own,
         };

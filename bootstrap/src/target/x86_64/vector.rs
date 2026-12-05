@@ -187,7 +187,7 @@ impl<S: System> Writer<'_, S> {
     /// Puts the vector the value is in the register, from its register or from
     /// the frame.
     fn vector_into(&self, asm: &mut Asm, to: Reg, v: Value) {
-        match self.at[v.0] {
+        match self.loc(v) {
             Loc::Xmm(r) => {
                 if r != to {
                     asm.movaps(to, r);
@@ -201,7 +201,7 @@ impl<S: System> Writer<'_, S> {
     /// A register that holds the vector: its own, or `tmp`, with the vector read
     /// into it.
     fn vector_read(&self, asm: &mut Asm, tmp: Reg, v: Value) -> Reg {
-        match self.at[v.0] {
+        match self.loc(v) {
             Loc::Xmm(r) => r,
             _ => {
                 self.vector_into(asm, tmp, v);
@@ -212,7 +212,7 @@ impl<S: System> Writer<'_, S> {
 
     /// Puts the vector, which is in `r`, in the home of the value.
     fn vector_finish(&self, asm: &mut Asm, v: Value, r: Reg) {
-        match self.at[v.0] {
+        match self.loc(v) {
             Loc::Xmm(h) => {
                 if h != r {
                     asm.movaps(h, r);
@@ -226,7 +226,7 @@ impl<S: System> Writer<'_, S> {
     /// The register to work a result in: its own, unless that is `avoid`, and then
     /// xmm15.
     fn vector_target(&self, v: Value, avoid: Reg) -> Reg {
-        match self.at[v.0] {
+        match self.loc(v) {
             Loc::Xmm(r) if r != avoid => r,
             _ => XMM15,
         }
@@ -270,7 +270,7 @@ impl<S: System> Writer<'_, S> {
         let (mut first, mut second) = (a, b);
         let mut rb = self.vector_read(asm, XMM13, second);
         let mut t = self.vector_target(result, rb);
-        if t == XMM15 && commutative && matches!(self.at[result.0], Loc::Xmm(h) if h == rb) {
+        if t == XMM15 && commutative && matches!(self.loc(result), Loc::Xmm(h) if h == rb) {
             // The result is where the second is: the operation is the same the
             // other way round.
             std::mem::swap(&mut first, &mut second);
@@ -378,7 +378,7 @@ impl<S: System> Writer<'_, S> {
     /// register of integers, from the frame as it is, and from a register of
     /// floats through xmm15.
     fn lane_into(&self, asm: &mut Asm, rd: Reg, v: Value, lane: u8) {
-        match self.at[v.0] {
+        match self.loc(v) {
             Loc::Frame(at) => self.load_frame(asm, rd, 8, at + 8 * u32::from(lane)),
             Loc::Xmm(r) if lane == 0 => asm.bits_from_float(rd, 8, r),
             Loc::Xmm(r) => {
@@ -426,7 +426,7 @@ impl<S: System> Writer<'_, S> {
         let lane = self.lane_of(result);
         let ra = self.vector_read(asm, XMM13, a);
         let rb = self.vector_read(asm, XMM14, b);
-        let t = match self.at[result.0] {
+        let t = match self.loc(result) {
             Loc::Xmm(r) if r != ra && r != rb => r,
             _ => XMM15,
         };
