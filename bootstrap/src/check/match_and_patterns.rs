@@ -407,10 +407,6 @@ impl<'a> Checker<'a> {
             Form::Try => Want::Ty(Ty::Enum(defs.flow, vec![Ty::Unknown, body.returns.clone()])),
             _ => Want::Any,
         };
-        let outer_pre = body.names.len();
-        let vars_pre = body.vars.len();
-        let known_pre = body.facts.mark();
-        let mut prechecked_rhs = None;
         let mut fallback_hint = None;
         if matches!(m.form, Form::Fallback)
             && let Expr::Call(split_call) = &m.of
@@ -424,27 +420,7 @@ impl<'a> Checker<'a> {
             let t_hint = if let Some(t) = want_ty {
                 t
             } else if needs_t {
-                let blocks: Vec<&[Stmt]> = m.arms.iter().map(|a| a.body.as_slice()).collect();
-                let assigned = self.assigned_vars(body, &blocks);
-                let mut rhs_first = None;
-                let mut rhs_later = Vec::new();
-                let mut rhs_ends = Vec::new();
-                self.arm(
-                    body,
-                    &m.arms[1],
-                    want,
-                    (&mut rhs_first, &mut rhs_later, &mut rhs_ends),
-                    "a `??`",
-                );
-                self.settle(body, rhs_later, &mut rhs_first);
-                let rhs_exits = proof::ends_in_exit(&m.arms[1].body);
-                let rhs_path = (!rhs_exits).then(|| self.leave_arm(body, &known_pre, &assigned));
-                body.truncate_names(outer_pre);
-                body.vars.truncate(vars_pre);
-                body.facts.reset(&known_pre);
-                let inferred = rhs_first.clone().unwrap_or(Ty::Unknown);
-                prechecked_rhs = Some((rhs_first, rhs_ends, rhs_path, rhs_exits));
-                inferred
+                self.probe_fallback_rhs_ty(body, &m.arms[1], want)
             } else {
                 Ty::Unknown
             };
@@ -524,7 +500,7 @@ impl<'a> Checker<'a> {
         } else {
             "a `match`"
         };
-        for (arm_idx, arm) in m.arms.iter().enumerate() {
+        for arm in &m.arms {
             let mut binds = Vec::new();
             let pattern = self.pattern(body, &arm.pattern, &of, &mut binds, None);
             if let Some(p) = &pattern
@@ -550,25 +526,11 @@ impl<'a> Checker<'a> {
                 body.parts
                     .extend((outer..body.names.len()).map(|at| (at, k)));
             }
-            if arm_idx == 1
-                && let Some((rhs_first, rhs_ends, rhs_path, rhs_exits)) = prechecked_rhs.take()
-            {
-                if first.is_none() {
-                    first = rhs_first;
-                }
-                ends.extend(rhs_ends);
-                if rhs_exits {
-                    excluded = true;
-                } else if let Some(path) = rhs_path {
-                    paths.push(path);
-                }
+            self.arm(body, arm, want, (&mut first, &mut later, &mut ends), what);
+            if proof::ends_in_exit(&arm.body) {
+                excluded = true;
             } else {
-                self.arm(body, arm, want, (&mut first, &mut later, &mut ends), what);
-                if proof::ends_in_exit(&arm.body) {
-                    excluded = true;
-                } else {
-                    paths.push(self.leave_arm(body, &known, &assigned));
-                }
+                paths.push(self.leave_arm(body, &known, &assigned));
             }
             body.truncate_names(outer);
             body.vars.truncate(vars);
@@ -602,6 +564,65 @@ impl<'a> Checker<'a> {
             Want::Ty(t) if !t.unknown() => t.clone(),
             _ => first.unwrap_or(Ty::Nothing),
         }
+    }
+
+    /// Probes the type of the right-hand arm of `??` in an isolated checker so
+    /// untyped `.none`, `.err(...)`, or `.stop(...)` left-hand sides can infer
+    /// their `Go` type without reusing stale pre-LHS facts or mutating `self`
+    /// or `body`.
+    fn probe_fallback_rhs_ty(&self, body: &Body<'a>, arm: &Arm, want: &Want) -> Ty {
+        let mut probe = Checker::new(self.defs, Vec::new());
+        probe.probing = true;
+        let mut probe_body = Body {
+            f: body.f,
+            default: body.default.clone(),
+            scope: body.scope,
+            listed: body.listed.clone(),
+            extra: body.extra.clone(),
+            unknown_effect: true,
+            missing: Vec::new(),
+            missing_at: Vec::new(),
+            used: Vec::new(),
+            names: body.names.clone(),
+            params: body.params,
+            vars: body.vars.clone(),
+            numbers: Numbers::Off,
+            decided: body.decided.clone(),
+            facts: proof::Facts::default(),
+            tails: Vec::new(),
+            gives: body.gives.clone(),
+            contract: body.contract,
+            loops: body.loops,
+            outer_loops: body.outer_loops,
+            returns: body.returns.clone(),
+            returned: None,
+            lambdas: body.lambdas,
+            kept: body.kept,
+            proofs: Vec::new(),
+            call_proofs: HashMap::new(),
+            props: Vec::new(),
+            expr_props: HashMap::new(),
+            parts: Vec::new(),
+            has_hole: false,
+            skip_proofs: true,
+            comptime_names: Vec::new(),
+            comptime_known: Set::default(),
+            in_code: body.in_code,
+            is_code_fn: body.is_code_fn,
+            owner: body.owner,
+        };
+        let mut first = None;
+        let mut later = Vec::new();
+        let mut ends = Vec::new();
+        probe.arm(
+            &mut probe_body,
+            arm,
+            want,
+            (&mut first, &mut later, &mut ends),
+            "a `??`",
+        );
+        probe.settle(&mut probe_body, later, &mut first);
+        first.unwrap_or(Ty::Unknown)
     }
 
     /// Checks a pattern against the type of what it matches, and gives it
