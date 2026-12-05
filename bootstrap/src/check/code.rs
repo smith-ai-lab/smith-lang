@@ -12,7 +12,7 @@ const MAX_STEPS: usize = 100_000;
 /// Maximum call recursion depth for compile-time code function evaluation.
 const MAX_DEPTH: usize = 256;
 
-/// Synthetic column base for spliced expressions, distinct from `expect` and `sql`.
+/// Synthetic column base for spliced expressions.
 const MADE_CODE: usize = 1 << 26;
 
 /// Collects `"Code"` and every `type` alias in `file` that transitively resolves
@@ -531,7 +531,6 @@ fn classify_stmts(stmts: &[Stmt], defs: &Defs, value_calls: &Set<usize>) -> (&'s
         [Stmt::Expr(e)] => classify_expr(e, defs, value_calls),
         [Stmt::Define { name, .. }, ..] => ("bind", name.clone()),
         [Stmt::Destructure { .. }, ..] => ("bind", "_".to_string()),
-        [Stmt::Expr(Expr::Loop(l)), ..] => ("loop", loop_label(l)),
         _ => ("bind", String::new()),
     }
 }
@@ -3661,9 +3660,27 @@ impl<'a> Evaluator<'a> {
                                     }
                                 }
                             } else {
+                                if let Some(through) = &call.through {
+                                    out.push(Val::Code(CodeVal::from_expr(
+                                        (**through).clone(),
+                                        self.defs,
+                                        self.value_calls,
+                                    )));
+                                }
                                 for a in &call.args {
                                     out.push(Val::Code(CodeVal::from_expr(
                                         a.value.clone(),
+                                        self.defs,
+                                        self.value_calls,
+                                    )));
+                                }
+                            }
+                        }
+                        Expr::Interp { parts, .. } => {
+                            for part in parts {
+                                if let Part::Expr(e) = part {
+                                    out.push(Val::Code(CodeVal::from_expr(
+                                        e.clone(),
                                         self.defs,
                                         self.value_calls,
                                     )));
