@@ -6945,7 +6945,7 @@ fn names_in_items(file: &File, impls: &[Arc<Impl>], out: &mut dyn FnMut(&str, Po
     for im in impls.iter().filter(|im| of_library(im.pos)) {
         out(&im.name, im.pos, Ask::Type);
         for t in &im.args {
-            type_names_in(t, &mut |n, pos| out(n, pos, Ask::Type));
+            type_names_in(t, &mut |n, pos| out(n, pos, Ask::Any));
         }
         bounds_named(&im.generics, &mut |n, pos| out(n, pos, Ask::Type));
         needs_named(&im.requires, &mut |n, pos| out(n, pos, Ask::Type));
