@@ -339,6 +339,20 @@ fn main() <Alloc> {
 }
 "#;
     check_refused(interp_append, &["sql_text", "literal"]);
+
+    // Internal fragment lowering helper is private and cannot be called from user code
+    let private_helper = r#"
+use std.sql
+
+fn bad(raw: str) -> sql.Fragment <Alloc> {
+  sql.make_fragment(raw)
+}
+
+fn main() <Alloc> {
+  _ = bad("SELECT 1")
+}
+"#;
+    check_refused(private_helper, &["make_fragment"]);
 }
 
 fn compile_time_refusal_of_invalid_predicates_and_projections() {

@@ -340,13 +340,13 @@ pub fn sql_text(f: Code[Fragment], text: Code[str]) -> Code[Fragment] {
   code { append_sql_text(run(f), run(text)) }
 }
 
-pub fn make_fragment(text: str) -> Fragment <Alloc> {
+fn make_fragment(text: str) -> Fragment <Alloc> {
   mut parts: List[FragmentPart] = []
   push(mut parts, .sql(text))
   Fragment(parts: parts)
 }
 
-pub fn append_sql_text(f: Fragment, text: str) -> Fragment <Alloc> {
+fn append_sql_text(f: Fragment, text: str) -> Fragment <Alloc> {
   mut parts = clone_parts(f.parts)
   push(mut parts, .sql(text))
   Fragment(parts: parts)
@@ -523,7 +523,7 @@ fn references_param(expr: Code[()], param: str, fuel: Nat) -> bool
   decreases fuel
 {
   if fuel == 0 {
-    return false
+    return true
   }
   kind = __code_kind(expr)
   if kind == "name" {
@@ -548,7 +548,7 @@ fn references_param(expr: Code[()], param: str, fuel: Nat) -> bool
 
 // --- Lowering targets called by spliced `where` / `order_by` ---
 
-pub fn where_ast[Row](q: Query[Row], expr: Expr) -> Query[Row] <Alloc> {
+fn where_ast[Row](q: Query[Row], expr: Expr) -> Query[Row] <Alloc> {
   mut filters = clone_exprs(q.filters)
   push(mut filters, expr)
   Query(
@@ -560,7 +560,7 @@ pub fn where_ast[Row](q: Query[Row], expr: Expr) -> Query[Row] <Alloc> {
   )
 }
 
-pub fn order_by_ast[Row](q: Query[Row], direction: Direction, column: str) -> Query[Row] <Alloc> {
+fn order_by_ast[Row](q: Query[Row], direction: Direction, column: str) -> Query[Row] <Alloc> {
   mut orders = clone_orders(q.orders)
   push(mut orders, OrderBy(column: column, direction: direction))
   Query(
@@ -572,47 +572,47 @@ pub fn order_by_ast[Row](q: Query[Row], direction: Direction, column: str) -> Qu
   )
 }
 
-pub fn col_expr(name: str) -> Expr {
+fn col_expr(name: str) -> Expr {
   .column(name)
 }
 
-pub fn lit_bool(v: bool) -> Expr {
+fn lit_bool(v: bool) -> Expr {
   .literal(.boolean(v))
 }
 
-pub fn lit_int(v: Int) -> Expr {
+fn lit_int(v: Int) -> Expr {
   .literal(.integer(v))
 }
 
-pub fn lit_uint(v: u64) -> Expr {
+fn lit_uint(v: u64) -> Expr {
   .literal(.unsigned(v))
 }
 
-pub fn lit_text(v: str) -> Expr {
+fn lit_text(v: str) -> Expr {
   .literal(.text(v))
 }
 
-pub fn lit_null() -> Expr {
+fn lit_null() -> Expr {
   .literal(.null)
 }
 
-pub fn param_expr[T: Serialize](v: T) -> Expr <Alloc> {
+fn param_expr[T: Serialize](v: T) -> Expr <Alloc> {
   .param(to_value(v))
 }
 
-pub fn cmp_expr(op: CompareOp, left: Expr, right: Expr) -> Expr {
+fn cmp_expr(op: CompareOp, left: Expr, right: Expr) -> Expr {
   .compare(CompareExpr(op: op, left: left, right: right))
 }
 
-pub fn and_expr(left: Expr, right: Expr) -> Expr {
+fn and_expr(left: Expr, right: Expr) -> Expr {
   .both(PairExpr(left: left, right: right))
 }
 
-pub fn or_expr(left: Expr, right: Expr) -> Expr {
+fn or_expr(left: Expr, right: Expr) -> Expr {
   .either(PairExpr(left: left, right: right))
 }
 
-pub fn not_expr(inner: Expr) -> Expr {
+fn not_expr(inner: Expr) -> Expr {
   .negate(inner)
 }
 

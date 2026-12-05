@@ -228,4 +228,12 @@ fn a_check_given_as_a_value_and_not_written_in_braces_is_refused_at_the_call() {
         }),
         "{errors:?}"
     );
+
+    // Multi-statement expect body starting with a loop is also refused.
+    let multi_loop = "use std.test (Failed, expect)\n\nfn check() -> Result[(), Failed] {\n  expect {\n    loop i in 0..1 {\n      _ = i\n    }\n    true\n  }\n}\n\nfn main() {\n  _ = check()\n}\n";
+    let errors = smith::check(multi_loop.as_bytes()).expect_err(multi_loop);
+    assert!(
+        errors.iter().any(|e| e.message.contains("`expect`")),
+        "{errors:?}"
+    );
 }
