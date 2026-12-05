@@ -330,7 +330,7 @@ impl Parser<'_> {
                 negative,
                 pos,
             }),
-            _ => unreachable!("a number"),
+            _ => Err(Error::new(pos, "a float cannot be a pattern")),
         }
     }
 }

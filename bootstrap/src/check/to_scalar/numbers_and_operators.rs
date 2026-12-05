@@ -123,6 +123,7 @@ impl<'a> Lowering<'a> {
                 }
                 return self.division(out, (op, right), (ty, taken, a[0], b));
             }
+            crate::parser::ArithOp::Pow => unreachable!("integer pow is refused"),
         };
         (ty, vec![out.binary(word, a[0], b)])
     }
@@ -149,9 +150,9 @@ impl<'a> Lowering<'a> {
         (gives, results)
     }
 
-    /// Lowers `left + right`, `left - right`, `left * right`, or
-    /// `left / right` of two floats, which is one instruction that rounds
-    /// once, and `-right`, which the parser writes as `0 - right`.
+    /// Lowers `left + right`, `left - right`, `left * right`, `left / right`,
+    /// or `left ^ right` of floats, and `-right`, which the parser writes as
+    /// `0 - right`.
     fn float_operation(
         &mut self,
         out: &mut Out<'a>,
@@ -164,13 +165,142 @@ impl<'a> Lowering<'a> {
             return (ty, vec![out.float_negate(value)]);
         }
         let a = self.expr(out, left, env).1[0];
+        if op == ArithOp::Pow {
+            let Ty::Float(size) = ty else {
+                unreachable!("checked")
+            };
+            let fbits = float_bits(size);
+            let fty = form::Type::Float(fbits);
+            let one = |out: &mut Out<'a>| match fbits {
+                form::FloatBits::F32 => {
+                    out.constant(form::Constant::Float(1.0f32.to_bits() as u64), fty)
+                }
+                form::FloatBits::F64 => out.constant(form::Constant::Float(1.0f64.to_bits()), fty),
+            };
+            if let Expr::Number {
+                magnitude,
+                negative: false,
+                ..
+            } = right
+            {
+                let mut exp = *magnitude;
+                if exp == 0 {
+                    return (ty, vec![one(out)]);
+                }
+                let mut base = a;
+                let mut acc: Option<form::Value> = None;
+                while exp > 0 {
+                    if exp & 1 == 1 {
+                        acc = Some(match acc {
+                            Some(prev) => out.float_binary(form::FloatBinary::Mul, prev, base),
+                            None => base,
+                        });
+                    }
+                    exp >>= 1;
+                    if exp > 0 {
+                        base = out.float_binary(form::FloatBinary::Mul, base, base);
+                    }
+                }
+                return (ty, vec![acc.expect("exp > 0")]);
+            }
+            let (rty, rvals) = self.expr(out, right, env);
+            let b = rvals[0];
+            if let Ty::Int(int) = rty {
+                let b64 = if bits_of(int) == form::Bits::B64 {
+                    b
+                } else {
+                    out.resize(false, b, form::Bits::B64)
+                };
+                let head = out.new_block();
+                let body_block = out.new_block();
+                let mul_block = out.new_block();
+                let step_block = out.new_block();
+                let done = out.new_block();
+                let acc_init = one(out);
+                out.blocks[out.current].end = form::End::Jump(form::Jump {
+                    block: head,
+                    args: vec![acc_init, a, b64],
+                });
+                out.current = head;
+                let acc = out.fresh(fty);
+                let base = out.fresh(fty);
+                let rem = out.fresh(form::Type::Int(form::Bits::B64));
+                out.blocks[head].params = vec![acc, base, rem];
+                let zero = out.constant(form::Constant::Int(0), form::Type::Int(form::Bits::B64));
+                let is_zero = out.compare(form::Compare::Equal, rem, zero);
+                out.blocks[head].end = form::End::Switch {
+                    on: is_zero,
+                    jumps: vec![
+                        form::Jump {
+                            block: body_block,
+                            args: vec![],
+                        },
+                        form::Jump {
+                            block: done,
+                            args: vec![acc],
+                        },
+                    ],
+                };
+                out.current = body_block;
+                let one_i = out.constant(form::Constant::Int(1), form::Type::Int(form::Bits::B64));
+                let odd = out.binary(form::Binary::And, rem, one_i);
+                let is_even = out.compare(form::Compare::Equal, odd, zero);
+                out.blocks[body_block].end = form::End::Switch {
+                    on: is_even,
+                    jumps: vec![
+                        form::Jump {
+                            block: mul_block,
+                            args: vec![],
+                        },
+                        form::Jump {
+                            block: step_block,
+                            args: vec![acc],
+                        },
+                    ],
+                };
+                out.current = mul_block;
+                let next_acc = out.float_binary(form::FloatBinary::Mul, acc, base);
+                out.blocks[mul_block].end = form::End::Jump(form::Jump {
+                    block: step_block,
+                    args: vec![next_acc],
+                });
+                out.current = step_block;
+                let cur_acc = out.fresh(fty);
+                out.blocks[step_block].params = vec![cur_acc];
+                let next_base = out.float_binary(form::FloatBinary::Mul, base, base);
+                let next_rem = out.binary(form::Binary::ShiftRightU, rem, one_i);
+                out.blocks[step_block].end = form::End::Jump(form::Jump {
+                    block: head,
+                    args: vec![cur_acc, next_base, next_rem],
+                });
+                out.current = done;
+                let result = out.fresh(fty);
+                out.blocks[done].params = vec![result];
+                return (ty, vec![result]);
+            }
+            let double = fbits == form::FloatBits::F64;
+            let ln_a = self.call_runtime(out, Runtime::Ln { double }, vec![a], vec![fty])[0];
+            let prod = out.float_binary(form::FloatBinary::Mul, b, ln_a);
+            let at = match self.exp_table {
+                Some(at) => at,
+                None => {
+                    self.data.push(form::exp_table().into());
+                    let at = self.data.len() - 1;
+                    self.exp_table = Some(at);
+                    at
+                }
+            };
+            let table = out.constant(form::Constant::Data(at), form::Type::Address);
+            let res = self.call_runtime(out, Runtime::Exp { double }, vec![prod, table], vec![fty]);
+            return (ty, res);
+        }
         let b = self.expr(out, right, env).1[0];
         let word = match op {
             ArithOp::Add => form::FloatBinary::Add,
             ArithOp::Sub => form::FloatBinary::Sub,
             ArithOp::Mul => form::FloatBinary::Mul,
             ArithOp::Div => form::FloatBinary::Div,
-            ArithOp::Rem => unreachable!("refused"),
+            ArithOp::Rem | ArithOp::Pow => unreachable!("handled above or refused"),
         };
         (ty, vec![out.float_binary(word, a, b)])
     }
@@ -1679,6 +1809,7 @@ impl<'a> Lowering<'a> {
                 let sum = out.binary(form::Binary::Add, carried, first);
                 vec![low, out.binary(form::Binary::Add, sum, second)]
             }
+            ArithOp::Pow => unreachable!("integer pow is refused"),
             ArithOp::Div | ArithOp::Rem => {
                 let Ty::Int(at) = &taken else {
                     unreachable!("checked")

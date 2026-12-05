@@ -1089,6 +1089,10 @@ struct Scope {
     /// as `Pricing` is: the place of the first of the type parameters, which no
     /// source writes, that stand for the functions it holds.
     implicit_at: Map<Pos, usize>,
+    /// Concrete type aliases in scope inside an implementation whose trait
+    /// determines `out` parameters from a `requires` (e.g. `Args` and `R` from
+    /// `requires Function[F, Args, R]`).
+    aliases: Vec<(String, Ty)>,
 }
 
 /// Whether `expr` is a whole number literal that an `i64` holds.
@@ -1713,6 +1717,14 @@ impl<'a> Defs<'a> {
             no_args("the type parameter", errors);
             return if t.args.is_empty() {
                 Ty::Param(p)
+            } else {
+                Ty::Unknown
+            };
+        }
+        if let Some((_, ty)) = scope.aliases.iter().find(|(n, _)| n == name) {
+            no_args("the type", errors);
+            return if t.args.is_empty() {
+                ty.clone()
             } else {
                 Ty::Unknown
             };
@@ -3689,6 +3701,7 @@ fn finish_check_file(
         wrapped: checker.wrapped,
         value_calls: checker.value_calls,
         call_trait_calls: checker.call_trait_calls,
+        alias_constructs: checker.alias_constructs,
         fn_values: checker.fn_values,
         named: checker.named,
         named_calls: checker.named_calls,
@@ -4356,6 +4369,12 @@ fn reach(
     // The structs and enums each `impl` is for.
     let mut for_types: Vec<Vec<Item>> = Vec::with_capacity(file.impls.len());
     let mut seen: Set<Item> = roots.iter().copied().collect();
+    for (k, t) in file.traits.iter().enumerate() {
+        if !t.requires.is_empty() && seen.insert(Item::Trait(k)) {
+            reached.push(Item::Trait(k));
+            queue.push(Item::Trait(k));
+        }
+    }
     // The `impl`s that name a type in their arguments, and those of a trait,
     // each in order, so that an item finds its own without a walk of all.
     // A struct is told from an enum by the `bool`.
@@ -7082,6 +7101,22 @@ impl<'a> Lazy<'a> {
             };
             traits.push((0, "Call", outs));
         }
+        for t in &file.traits {
+            if !t.requires.is_empty() {
+                let m = if of_prelude(t.pos) {
+                    0
+                } else {
+                    module_of(t.pos)
+                };
+                if !traits
+                    .iter()
+                    .any(|(tm, tn, _)| *tm == m && *tn == t.name.as_str())
+                {
+                    let outs = t.generics.iter().map(|g| g.out.is_some()).collect();
+                    traits.push((m, t.name.as_str(), outs));
+                }
+            }
+        }
         let loaded_type = |m: usize, n: &str| {
             let item = if m == 0 {
                 names
@@ -7736,6 +7771,8 @@ enum Callee {
     Narrow(Narrowing),
     /// `float`, which gives the float of the value of a whole number.
     Float,
+    /// `sum(a)` or `mean(a)` on a float array.
+    Reduction,
     /// The name of an effect, called with a lambda for each operation and the
     /// body to run with them in force: the effect, by its place among the
     /// file's.
@@ -8013,6 +8050,8 @@ struct Typed<'a> {
     /// The calls of a callable value that desugar to `Call.call`, by their
     /// addresses, with the receiver's type in the defining function's scope.
     call_trait_calls: Map<usize, Ty>,
+    /// Calls that construct a struct through a scope type alias (such as `Args(...)`).
+    alias_constructs: HashSet<usize>,
     /// The names of functions passed as values, by their addresses, with
     /// the function each names.
     fn_values: Map<usize, usize>,
@@ -8083,6 +8122,7 @@ impl<'a> Typed<'a> {
             ArithOp::Mul => (defs.operators[2], "mul"),
             ArithOp::Div => (defs.operators[3], "div"),
             ArithOp::Rem => (defs.operators[4], "rem"),
+            ArithOp::Pow => return None,
         };
         let fi = traits::trait_function(&defs.file.traits[k], name)?;
         let types = vec![
@@ -8250,7 +8290,9 @@ impl<'a> Typed<'a> {
         let (k, fi) = match &call.qualifier {
             None => {
                 let name = call.callee.as_str();
-                if defs.struct_at(call.name_pos, name).is_some() {
+                if defs.struct_at(call.name_pos, name).is_some()
+                    || self.alias_constructs.contains(&addr(call))
+                {
                     return match self.types[&addr(call)].subst(env) {
                         Ty::Struct(s, args) => Callee::Construct(s, args),
                         _ => Callee::Unknown,
@@ -8288,6 +8330,9 @@ impl<'a> Typed<'a> {
                 }
                 if is_float_call(defs, call) {
                     return Callee::Float;
+                }
+                if for_arrays::is_reduction_call(defs, call) {
+                    return Callee::Reduction;
                 }
                 let by_type = self.named_calls.get(&addr(call)).copied();
                 if let Some(f) = by_type.or_else(|| defs.function(call.name_pos, name)) {
@@ -8376,6 +8421,7 @@ impl<'a> Typed<'a> {
             | Callee::Arena
             | Callee::Unknown
             | Callee::Float
+            | Callee::Reduction
             | Callee::Narrow(_) => Vec::new(),
         }
     }
@@ -8606,6 +8652,7 @@ impl<'a> Checker<'a> {
             settled: false,
             value_calls: Set::default(),
             call_trait_calls: Map::default(),
+            alias_constructs: HashSet::new(),
             fn_values: Map::default(),
             named: Set::default(),
             named_calls: Map::default(),
@@ -8739,6 +8786,7 @@ struct Checker<'a> {
     /// Calls `value(args...)` desugared to `Call.call`, by call address, with
     /// the receiver's type in the defining function's scope.
     call_trait_calls: Map<usize, Ty>,
+    alias_constructs: HashSet<usize>,
     /// The names of functions passed as values, by their addresses, with
     /// the function each names.
     fn_values: Map<usize, usize>,

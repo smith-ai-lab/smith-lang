@@ -54,6 +54,22 @@ pub const ONCE: &[Test] = &[
         "property_grad_and_value_and_grad_match_finite_differences",
         property_grad_and_value_and_grad_match_finite_differences,
     ),
+    (
+        "grad_differentiable_custom_backward_and_primitives",
+        grad_differentiable_custom_backward_and_primitives,
+    ),
+    (
+        "grad_sum_squares_and_for_array_differentiation",
+        grad_sum_squares_and_for_array_differentiation,
+    ),
+    (
+        "value_and_grad_call_trait_mean_over_for",
+        value_and_grad_call_trait_mean_over_for,
+    ),
+    (
+        "property_grad_for_sum_and_primitives_match_finite_differences",
+        property_grad_for_sum_and_primitives_match_finite_differences,
+    ),
 ];
 
 fn eval_output(source: &str) -> String {
@@ -452,20 +468,21 @@ fn main() <Console, Alloc> {{
 }
 
 fn grad_rejects_non_differentiable_calls_early_return_and_loop() {
-    let sin_call = r#"use std.autodiff (grad)
-use std.float (sin)
+    let floor_call = r#"use std.autodiff (grad)
+use std.float (floor)
 
-fn f(x: f64) -> f64 { sin(x) }
+fn f(x: f64) -> f64 { floor(x) }
 
 fn main() {
   g = grad(f)
   _ = g(1.0)
 }
 "#;
-    let errs = check(sin_call.as_bytes()).expect_err("non-differentiable call sin(x) must fail");
+    let errs =
+        check(floor_call.as_bytes()).expect_err("non-differentiable call floor(x) must fail");
     assert!(
-        errs.iter().any(|e| e.message.contains("sin")),
-        "expected error mentioning `sin`, got: {errs:?}"
+        errs.iter().any(|e| e.message.contains("floor")),
+        "expected error mentioning `floor`, got: {errs:?}"
     );
 
     let early_return = r#"use std.autodiff (grad)
@@ -622,3 +639,324 @@ fn main() <Console, Alloc> {
 "#;
     assert_eq!(eval_output(source).trim(), "7");
 }
+
+fn grad_differentiable_custom_backward_and_primitives() {
+    let source = r#"use std.autodiff (Differentiable, grad, value_and_grad)
+use std.console (Console, print)
+use std.float (cos, exp, ln, sin, sqrt)
+
+// User function with a custom Differentiable backward pass (deliberately
+// distinct from its body's derivative to prove `grad` and `value_and_grad`
+// invoke `backward` directly rather than differentiating the body).
+fn custom_scale(x: f64) -> f64 { x * x }
+
+impl Differentiable[custom_scale] {
+  fn backward(args: Args, d: f64) -> Args { Args(x: d * 42.0) }
+}
+
+// Multi-argument user function with custom backward pass.
+fn weighted(a: f64, b: f64) -> f64 { a * b }
+
+impl Differentiable[weighted] {
+  fn backward(args: Args, d: f64) -> Args {
+    Args(a: d * args.b, b: d * args.a)
+  }
+}
+
+fn use_custom(x: f64) -> f64 { custom_scale(x) + 3.0 * x }
+
+fn use_weighted(p: (f64, f64)) -> f64 {
+  (a, b) = p
+  weighted(a, b) + sin(a)
+}
+
+fn all_primitives(x: f64) -> f64 {
+  sin(x) + cos(x) + exp(x * 0.5) + ln(x + 2.0) + sqrt(x + 3.0)
+}
+
+fn main() <Console, Alloc> {
+  gc = grad(use_custom)
+  print("{gc(2.0)}")
+
+  x0: f64 = 2.0
+  (vc, gvc) = value_and_grad(x0) { x -> custom_scale(x) }
+  print("{vc}")
+  print("{gvc}")
+
+  gw = grad(use_weighted)
+  (da, db) = gw((1.0, 5.0))
+  print("{da}")
+  print("{db}")
+
+  gp = grad(all_primitives)
+  print("{gp(1.2)}")
+}
+"#;
+    let vals = parse_floats(&eval_output(source));
+    assert_eq!(vals.len(), 6);
+    // custom_scale backward gives 42.0, + 3.0 = 45.0
+    assert_close(vals[0], 45.0, 1e-12, "use_custom'(2.0)");
+    assert_close(vals[1], 4.0, 1e-12, "custom_scale(2.0)");
+    assert_close(vals[2], 42.0, 1e-12, "value_and_grad custom_scale'(2.0)");
+    // da = b + cos(a) = 5 + cos(1), db = a = 1
+    assert_close(vals[3], 5.0 + 1.0f64.cos(), 1e-12, "weighted da");
+    assert_close(vals[4], 1.0, 1e-12, "weighted db");
+    let x = 1.2f64;
+    let expected = x.cos() - x.sin() + 0.5 * (0.5 * x).exp() + 1.0 / (x + 2.0)
+        + 0.5 / (x + 3.0).sqrt();
+    assert_close(vals[5], expected, 1e-12, "all_primitives'(1.2)");
+}
+
+fn grad_sum_squares_and_for_array_differentiation() {
+    let source = r#"use std.autodiff (grad)
+use std.console (Console, print)
+
+fn sum_squares(v: [3]f32) -> f32 { sum(for k { v[k] ^ 2 }) }
+
+fn composed_for(v: [3]f64) -> f64 {
+  doubled = for k { v[k] * 2.0 + 1.0 }
+  sum(for k { doubled[k] ^ 2 })
+}
+
+fn mean_cubes(v: [4]f64) -> f64 {
+  mean(for k { v[k] ^ 3 })
+}
+
+struct LinearVec {
+  w: [3]f32
+  b: f32
+}
+
+fn dot_sq(m: LinearVec, x: [3]f32) -> f32 {
+  y = sum(for k { m.w[k] * x[k] }) + m.b
+  y ^ 2
+}
+
+fn main() <Console, Alloc> {
+  g1 = grad(sum_squares)([1.0, 2.0, 3.0])
+  print("{g1[0]}")
+  print("{g1[1]}")
+  print("{g1[2]}")
+
+  g2 = grad(composed_for)([1.0, 2.0, 3.0])
+  print("{g2[0]}")
+  print("{g2[1]}")
+  print("{g2[2]}")
+
+  g3 = grad(mean_cubes)([1.0, 2.0, 3.0, 4.0])
+  print("{g3[0]}")
+  print("{g3[1]}")
+  print("{g3[2]}")
+  print("{g3[3]}")
+
+  m = LinearVec(w: [1.0, 2.0, 3.0], b: 0.5)
+  x: [3]f32 = [2.0, -1.0, 4.0]
+  // y = 1*2 + 2*(-1) + 3*4 + 0.5 = 12.5; dy^2/dy = 25.0
+  // dw = [50.0, -25.0, 100.0], db = 25.0
+  gm = grad(dot_sq)(m, x)
+  print("{gm.w[0]}")
+  print("{gm.w[1]}")
+  print("{gm.w[2]}")
+  print("{gm.b}")
+}
+"#;
+    let vals = parse_floats(&eval_output(source));
+    assert_eq!(vals.len(), 14);
+    assert_close(vals[0], 2.0, 1e-5, "sum_squares[0]");
+    assert_close(vals[1], 4.0, 1e-5, "sum_squares[1]");
+    assert_close(vals[2], 6.0, 1e-5, "sum_squares[2]");
+    // d/dv_k (2 v_k + 1)^2 = 4 (2 v_k + 1) -> [12, 20, 28]
+    assert_close(vals[3], 12.0, 1e-12, "composed_for[0]");
+    assert_close(vals[4], 20.0, 1e-12, "composed_for[1]");
+    assert_close(vals[5], 28.0, 1e-12, "composed_for[2]");
+    // d/dv_k (v_k^3 / 4) = 3/4 v_k^2 -> [0.75, 3.0, 6.75, 12.0]
+    assert_close(vals[6], 0.75, 1e-12, "mean_cubes[0]");
+    assert_close(vals[7], 3.0, 1e-12, "mean_cubes[1]");
+    assert_close(vals[8], 6.75, 1e-12, "mean_cubes[2]");
+    assert_close(vals[9], 12.0, 1e-12, "mean_cubes[3]");
+    assert_close(vals[10], 50.0, 1e-4, "dot_sq.w[0]");
+    assert_close(vals[11], -25.0, 1e-4, "dot_sq.w[1]");
+    assert_close(vals[12], 100.0, 1e-4, "dot_sq.w[2]");
+    assert_close(vals[13], 25.0, 1e-4, "dot_sq.b");
+}
+
+fn value_and_grad_call_trait_mean_over_for() {
+    let source = r#"use std.autodiff (value_and_grad)
+use std.console (Console, print)
+
+struct Linear {
+  w: f64
+  b: f64
+}
+
+impl Call[Linear, f64, f64] {
+  fn call(f: Linear, arg: f64) -> f64 {
+    f.w * arg + f.b
+  }
+}
+
+fn mse(pred: f64, target: f64) -> f64 {
+  err = pred - target
+  err ^ 2
+}
+
+fn main() <Console, Alloc> {
+  model = Linear(w: 2.0, b: 1.0)
+  xs: [4]f64 = [1.0, 2.0, 3.0, 4.0]
+  ys: [4]f64 = [2.0, 4.0, 6.0, 8.0]
+  (loss, grads) = value_and_grad(model) { m -> mean(for n { mse(m(xs[n]), ys[n]) }) }
+  // pred = [3, 5, 7, 9], ys = [2, 4, 6, 8], err = [1, 1, 1, 1]
+  // loss = mean([1, 1, 1, 1]) = 1.0
+  // d(loss)/dw = mean([2*1*1, 2*1*2, 2*1*3, 2*1*4]) = (2+4+6+8)/4 = 5.0
+  // d(loss)/db = mean([2*1, 2*1, 2*1, 2*1]) = 2.0
+  print("{loss}")
+  print("{grads.w}")
+  print("{grads.b}")
+}
+"#;
+    let vals = parse_floats(&eval_output(source));
+    assert_eq!(vals.len(), 3);
+    assert_close(vals[0], 1.0, 1e-12, "loss");
+    assert_close(vals[1], 5.0, 1e-12, "grads.w");
+    assert_close(vals[2], 2.0, 1e-12, "grads.b");
+}
+
+#[derive(Clone, Debug)]
+enum ArrElemExpr {
+    Elem,
+    Const(f64),
+    Pow2(Box<ArrElemExpr>),
+    Sin(Box<ArrElemExpr>),
+    Cos(Box<ArrElemExpr>),
+    Exp(Box<ArrElemExpr>),
+    LnShift(Box<ArrElemExpr>),
+    SqrtShift(Box<ArrElemExpr>),
+    Add(Box<ArrElemExpr>, Box<ArrElemExpr>),
+    Mul(Box<ArrElemExpr>, Box<ArrElemExpr>),
+}
+
+impl ArrElemExpr {
+    fn eval(&self, x: f64) -> f64 {
+        match self {
+            ArrElemExpr::Elem => x,
+            ArrElemExpr::Const(c) => *c,
+            ArrElemExpr::Pow2(a) => a.eval(x).powi(2),
+            ArrElemExpr::Sin(a) => a.eval(x).sin(),
+            ArrElemExpr::Cos(a) => a.eval(x).cos(),
+            ArrElemExpr::Exp(a) => (0.25 * a.eval(x)).exp(),
+            ArrElemExpr::LnShift(a) => (a.eval(x).powi(2) + 1.5).ln(),
+            ArrElemExpr::SqrtShift(a) => (a.eval(x).powi(2) + 1.5).sqrt(),
+            ArrElemExpr::Add(a, b) => a.eval(x) + b.eval(x),
+            ArrElemExpr::Mul(a, b) => a.eval(x) * b.eval(x),
+        }
+    }
+
+    fn format(&self) -> String {
+        match self {
+            ArrElemExpr::Elem => "v[k]".to_string(),
+            ArrElemExpr::Const(c) => format!("{c:.2}"),
+            ArrElemExpr::Pow2(a) => format!("(({}) ^ 2)", a.format()),
+            ArrElemExpr::Sin(a) => format!("sin({})", a.format()),
+            ArrElemExpr::Cos(a) => format!("cos({})", a.format()),
+            ArrElemExpr::Exp(a) => format!("exp(0.25 * ({}))", a.format()),
+            ArrElemExpr::LnShift(a) => format!("ln((({}) ^ 2) + 1.5)", a.format()),
+            ArrElemExpr::SqrtShift(a) => format!("sqrt((({}) ^ 2) + 1.5)", a.format()),
+            ArrElemExpr::Add(a, b) => format!("({} + {})", a.format(), b.format()),
+            ArrElemExpr::Mul(a, b) => format!("({} * {})", a.format(), b.format()),
+        }
+    }
+    fn uses_elem(&self) -> bool {
+        match self {
+            ArrElemExpr::Elem => true,
+            ArrElemExpr::Const(_) => false,
+            ArrElemExpr::Pow2(a)
+            | ArrElemExpr::Sin(a)
+            | ArrElemExpr::Cos(a)
+            | ArrElemExpr::Exp(a)
+            | ArrElemExpr::LnShift(a)
+            | ArrElemExpr::SqrtShift(a) => a.uses_elem(),
+            ArrElemExpr::Add(a, b) | ArrElemExpr::Mul(a, b) => a.uses_elem() || b.uses_elem(),
+        }
+    }
+}
+
+fn gen_arr_elem_expr(g: &mut Gen, depth: usize) -> ArrElemExpr {
+    if depth == 0 {
+        return match g.below(3) {
+            0 | 1 => ArrElemExpr::Elem,
+            _ => {
+                let c = (g.below(7) as f64 - 3.0) * 0.5;
+                ArrElemExpr::Const(c)
+            }
+        };
+    }
+    match g.below(8) {
+        0 => ArrElemExpr::Pow2(Box::new(gen_arr_elem_expr(g, depth - 1))),
+        1 => ArrElemExpr::Sin(Box::new(gen_arr_elem_expr(g, depth - 1))),
+        2 => ArrElemExpr::Cos(Box::new(gen_arr_elem_expr(g, depth - 1))),
+        3 => ArrElemExpr::Exp(Box::new(gen_arr_elem_expr(g, depth - 1))),
+        4 => ArrElemExpr::LnShift(Box::new(gen_arr_elem_expr(g, depth - 1))),
+        5 => ArrElemExpr::SqrtShift(Box::new(gen_arr_elem_expr(g, depth - 1))),
+        6 => ArrElemExpr::Add(
+            Box::new(gen_arr_elem_expr(g, depth - 1)),
+            Box::new(gen_arr_elem_expr(g, depth - 1)),
+        ),
+        _ => ArrElemExpr::Mul(
+            Box::new(gen_arr_elem_expr(g, depth - 1)),
+            Box::new(gen_arr_elem_expr(g, depth - 1)),
+        ),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ArrayDiffCase {
+    expr: ArrElemExpr,
+    use_mean: bool,
+    xs: [f64; 3],
+}
+
+fn gen_array_diff_case(g: &mut Gen) -> ArrayDiffCase {
+    let raw = gen_arr_elem_expr(g, 2);
+    let expr = if raw.uses_elem() {
+        raw
+    } else {
+        ArrElemExpr::Add(Box::new(ArrElemExpr::Elem), Box::new(raw))
+    };
+    let use_mean = g.below(2) == 1;
+    let mut xs = [0.0; 3];
+    for x in &mut xs {
+        *x = (g.below(17) as f64 - 8.0) * 0.25;
+    }
+    ArrayDiffCase { expr, use_mean, xs }
+}
+
+fn property_grad_for_sum_and_primitives_match_finite_differences() {
+    prop_check(1472, 10, gen_array_diff_case, |case| {
+        let reducer = if case.use_mean { "mean" } else { "sum" };
+        let body = case.expr.format();
+        let [x0, x1, x2] = case.xs;
+        let source = format!(
+            "use std.autodiff (grad)\n\
+             use std.console (Console, print)\n\
+             use std.float (cos, exp, ln, sin, sqrt)\n\n\
+             fn f(v: [3]f64) -> f64 {{ {reducer}(for k {{ {body} }}) }}\n\n\
+             fn main() <Console, Alloc> {{\n\
+               v: [3]f64 = [{x0:.6}, {x1:.6}, {x2:.6}]\n\
+               g = grad(f)(v)\n\
+               print(\"{{g[0]}}\")\n\
+               print(\"{{g[1]}}\")\n\
+               print(\"{{g[2]}}\")\n\
+             }}\n"
+        );
+        let vals = parse_floats(&eval_output(&source));
+        assert_eq!(vals.len(), 3);
+        let h = 1e-6;
+        let scale = if case.use_mean { 1.0 / 3.0 } else { 1.0 };
+        for (i, (&actual, x)) in vals.iter().zip(case.xs).enumerate() {
+            let fd = scale * (case.expr.eval(x + h) - case.expr.eval(x - h)) / (2.0 * h);
+            let tol = 1e-4 * (1.0 + fd.abs() + case.expr.eval(x).abs());
+            assert_close(actual, fd, tol, &format!("grad[{i}] vs finite diff"));
+        }
+    });
+}
+

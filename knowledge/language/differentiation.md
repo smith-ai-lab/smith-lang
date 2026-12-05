@@ -4,8 +4,7 @@ title: Differentiation
 description: grad, a function over code that returns the gradient of a function with respect to its first parameter.
 status: partial
 built:
-  - "`std.autodiff` (`grad` and `value_and_grad`) implemented in pure Smith over `Code[T]` for scalar reverse-mode differentiation of `f32` and `f64`, structs and tuples of floats, `+`, `-`, `*`, `/`, unary `-`, local bindings, `if`/`match` branches, helper function calls, inline trailing lambdas, and extra non-differentiated parameters after the first"
-  - "not array/`for` differentiation or custom `Differentiable` backward rules yet"
+  - "`std.autodiff` (`grad`, `value_and_grad`, and `Differentiable`) implemented in pure Smith over `Code[T]` for reverse-mode differentiation of `f32` and `f64`, structs, tuples, and fixed-size arrays of floats, `+`, `-`, `*`, `/`, `^`, unary `-`, local bindings, `if`/`match` branches, `for` array comprehensions, `sum`/`mean` reductions, helper function calls, `Call` trait invocations, custom `Differentiable` backward rules (including `std.float` primitives `sin`, `cos`, `exp`, `ln`, `sqrt`), inline trailing lambdas, and extra non-differentiated parameters after the first"
 ---
 
 # Differentiation

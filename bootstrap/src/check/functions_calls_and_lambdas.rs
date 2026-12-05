@@ -1619,6 +1619,17 @@ impl<'a> Checker<'a> {
             self.mark_pure_call_comptime(body, call, &ty, errors_before);
             return ty;
         }
+        if let Some((_, Ty::Struct(s, alias_args))) =
+            body.scope.aliases.iter().find(|(n, _)| n == name)
+        {
+            let (s, alias_args) = (*s, alias_args.clone());
+            self.alias_constructs.insert(addr(call));
+            let merged = Defs::merge_struct_want(s, Some(alias_args), want);
+            let errors_before = self.errors.len();
+            let ty = self.construction(body, call, s, merged.as_ref().unwrap_or(want));
+            self.mark_pure_call_comptime(body, call, &ty, errors_before);
+            return ty;
+        }
         if is_ending_call(call, "__eprint") {
             let mut print = Signature::print();
             // A server of the library that cannot listen says why to standard
@@ -1674,6 +1685,12 @@ impl<'a> Checker<'a> {
         if is_float_call(defs, call) {
             let errors_before = self.errors.len();
             let ty = self.float_of(body, call, want);
+            self.mark_pure_call_comptime(body, call, &ty, errors_before);
+            return ty;
+        }
+        if for_arrays::is_reduction_call(defs, call) {
+            let errors_before = self.errors.len();
+            let ty = self.reduction_of(body, call);
             self.mark_pure_call_comptime(body, call, &ty, errors_before);
             return ty;
         }

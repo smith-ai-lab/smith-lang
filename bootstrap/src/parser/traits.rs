@@ -23,6 +23,8 @@ pub struct Trait {
     pub name: String,
     pub pos: Pos,
     pub generics: Vec<Generic>,
+    /// What the trait's types must meet, one expression for each `requires`.
+    pub requires: Vec<Expr>,
     pub functions: Vec<Function>,
 }
 
@@ -72,6 +74,28 @@ impl Parser<'_> {
             return Err(self.expected("`[` and the trait's types", self.tok()));
         }
         let generics = self.generics()?;
+        let mut trait_requires = Vec::new();
+        loop {
+            if self.tok() == &Tok::Newline
+                && self.tokens.get(self.at + 1).map(|t| &t.tok) == Some(&Tok::Keyword("requires"))
+            {
+                self.bump();
+            }
+            if self.tok() != &Tok::Keyword("requires") {
+                break;
+            }
+            self.bump();
+            let no_lambda = std::mem::replace(&mut self.no_lambda, true);
+            let statement = self.expr();
+            self.no_lambda = no_lambda;
+            trait_requires.push(statement?);
+        }
+        if !trait_requires.is_empty()
+            && self.tok() == &Tok::Newline
+            && self.tokens.get(self.at + 1).map(|t| &t.tok) == Some(&Tok::Punct("{"))
+        {
+            self.bump();
+        }
         self.expect_punct("{", "`{` to open the trait's functions")?;
         let mut functions = Vec::new();
         loop {
@@ -129,6 +153,7 @@ impl Parser<'_> {
                 name,
                 pos,
                 generics,
+                requires: trait_requires,
                 functions,
             }),
             tok => Err(self.expected("a line break", tok)),

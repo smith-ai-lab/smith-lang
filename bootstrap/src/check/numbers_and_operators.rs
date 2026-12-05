@@ -479,6 +479,7 @@ fn exact(op: ArithOp, left: Int, right: Int) -> Option<Int> {
             }
             remainders(left, right)
         }
+        ArithOp::Pow => return None,
     };
     let result = Int::between_bounds(low, high)?;
     // A quotient and a remainder of numbers of 64 bits or fewer are of the type
@@ -1106,6 +1107,7 @@ impl<'a> Checker<'a> {
                 return Ty::Int(exact);
             }
             (Ty::Float(a), Ty::Float(b)) if a == b && op != ArithOp::Rem => return l.clone(),
+            (Ty::Float(_), Ty::Int(b)) if op == ArithOp::Pow && b.min() >= 0 => return l.clone(),
             (Ty::Float(_), Ty::Float(_)) if op == ArithOp::Rem => {
                 self.errors
                     .push(Error::unsupported(op_pos, "`%` of floats"));
@@ -1205,6 +1207,11 @@ impl<'a> Checker<'a> {
             ArithOp::Mul => (defs.operators[2], "mul"),
             ArithOp::Div => (defs.operators[3], "div"),
             ArithOp::Rem => (defs.operators[4], "rem"),
+            ArithOp::Pow => {
+                self.errors
+                    .push(Error::unsupported(op_pos, "`^` on these types"));
+                return Ty::Unknown;
+            }
         };
         let fi = traits::trait_function(&defs.file.traits[k], name).expect("a function");
         let types = vec![l.clone(), r.clone(), Ty::Unknown];
@@ -1397,6 +1404,9 @@ impl<'a> Checker<'a> {
     /// the type of the other operand, which is on the left when `other_left`.
     fn literal_want(&self, op: ArithOp, side: (&Expr, &Ty), other_left: bool) -> Want {
         let (literal, other) = side;
+        if op == ArithOp::Pow && other_left && matches!(other, Ty::Float(_)) {
+            return Want::Ty(Ty::Int(Int::U64));
+        }
         if let (
             Expr::Number {
                 magnitude,

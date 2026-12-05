@@ -2649,6 +2649,9 @@ impl Parser<'_> {
                 },
             };
         }
+        if self.tok() == &Tok::Punct("^") {
+            return self.arith(ArithOp::Pow, expr, Self::operand);
+        }
         Ok(expr)
     }
 

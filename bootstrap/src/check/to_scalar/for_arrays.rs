@@ -115,4 +115,44 @@ impl<'a> Lowering<'a> {
             );
         }
     }
+
+    /// Lowers `sum(a)` or `mean(a)` over a float array or matrix.
+    pub(super) fn reduction_call(
+        &mut self,
+        out: &mut Out<'a>,
+        call: &'a Call,
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let (arg_ty, vals) = self.expr(out, &call.args[0].value, env);
+        let (elem_ty, total) = arg_ty.elements().expect("checked");
+        let Ty::Float(size) = *elem_ty else {
+            unreachable!("checked")
+        };
+        let fbits = float_bits(size);
+        let fty = form::Type::Float(fbits);
+        let mut acc = match vals.first() {
+            Some(&first) => first,
+            None => match fbits {
+                form::FloatBits::F32 => {
+                    out.constant(form::Constant::Float(0.0f32.to_bits() as u64), fty)
+                }
+                form::FloatBits::F64 => out.constant(form::Constant::Float(0.0f64.to_bits()), fty),
+            },
+        };
+        for &v in vals.iter().skip(1) {
+            acc = out.float_binary(form::FloatBinary::Add, acc, v);
+        }
+        if call.callee == "mean" {
+            let denom = match fbits {
+                form::FloatBits::F32 => {
+                    out.constant(form::Constant::Float((total as f32).to_bits() as u64), fty)
+                }
+                form::FloatBits::F64 => {
+                    out.constant(form::Constant::Float((total as f64).to_bits()), fty)
+                }
+            };
+            acc = out.float_binary(form::FloatBinary::Div, acc, denom);
+        }
+        (elem_ty.clone(), vec![acc])
+    }
 }
