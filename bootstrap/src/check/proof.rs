@@ -1835,6 +1835,33 @@ impl<'a> Checker<'a> {
                 if let Some(same) = self.equal(body, &mut facts, id, &given) {
                     facts.known.push(same);
                 }
+                if let Some((lo, hi)) = known_bounds(&facts, &given) {
+                    if lo > t.min() {
+                        facts.known.push(Formula::Ge(Lin {
+                            terms: BTreeMap::from([(id, 1)]),
+                            constant: -lo,
+                        }));
+                    }
+                    if hi < t.max() {
+                        facts.known.push(Formula::Ge(Lin {
+                            terms: BTreeMap::from([(id, -1)]),
+                            constant: hi,
+                        }));
+                    }
+                }
+            }
+        } else if !overflow
+            && t.ends().is_some()
+            && let Expr::Field { of, name, .. } = value
+            && name == "size"
+        {
+            let hi = builder.size_most(of);
+            if hi < t.max() {
+                let id = facts.id(Key::Name(at, t.min(), t.max()));
+                facts.known.push(Formula::Ge(Lin {
+                    terms: BTreeMap::from([(id, -1)]),
+                    constant: hi,
+                }));
             }
         }
         body.facts = facts;
@@ -4453,7 +4480,7 @@ impl<'a> Checker<'a> {
         for (name, arg) in args {
             let list = matches!(
                 self.types.get(&addr(*arg)),
-                Some(Ty::List(_) | Ty::Slice(_))
+                Some(Ty::List(_) | Ty::Slice(_) | Ty::Text)
             );
             let mut builder = self.builder(body, &mut facts, true);
             let sum = if list {

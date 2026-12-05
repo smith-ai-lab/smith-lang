@@ -13,6 +13,7 @@ built:
   - "`s[a..b]`, `s[..k]`, and `s[k..]` of a `str`, a `str` that shares the memory of `s` and has the instructions of `s.bytes[a..b]`, which compiles when `arith` proves `a <= b`, `b <= s.size`, `boundary(s, a)`, and `boundary(s, b)`, and is refused naming the fact it cannot prove"
   - "`boundary(s, i)` in a `requires`, an `ensures`, and an `invariant`, and refused anywhere else, a `check` among them, which `arith` knows at `0` and at `s.size`, at `i` and `i + 1` where `s[i]` or `s.bytes[i]` is known to be below 128, and where a `requires` or an `ensures` says it, of a place it proves equal"
   - "`boundary(s, i)` of a text written out, at each place between its characters and at no other"
+  - "`arith` knows that `s.size` is below 2 to the 48 (`0..2^48`) wherever `s` is read from, matching `List.size` and `Slice.size`, so a `loop` over a `str` has fewer than 2 to the 48 passes and counts or bounded sums over its bytes are proven without overflow"
 ---
 
 # Text and bytes
@@ -26,13 +27,13 @@ struct str {
 }
 ```
 
-So everything a `Slice` is, a text is: it has `Copy`, any number of names share it, and a piece of it shares its memory. And a `str` is used wherever bytes are read, with no call and no copy: its `size` is how many bytes it has, `s[i]` is a byte, and a function that takes a `List[u8]` to read is given a text as it is given a slice.
+So everything a `Slice` is, a text is: it has `Copy`, any number of names share it, and a piece of it shares its memory. And a `str` is used wherever bytes are read, with no call and no copy: its `size` is how many bytes it has, a `Nat` below 2 to the 48 (`0..2^48`) as a [`List`](../library/list.md)'s is — so `arith` knows that a `loop` over a `str` has fewer than 2 to the 48 passes and proves counts and bounded sums over its bytes — `s[i]` is a byte, and a function that takes a `List[u8]` to read is given a text as it is given a slice.
 
 ```
 fn count_spaces(s: str) -> Nat {
-  mut n: Nat = 0
+  mut n = 0
   loop i in 0..s.size {
-    if s[i] == ' ' { n = clamp(n + 1) }
+    if s[i] == ' ' { n = n + 1 }
   }
   n
 }
