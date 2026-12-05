@@ -16,6 +16,7 @@ built:
   - "of two `impl`s that fit a call, the one for fewer types, chosen at the concrete type and not inside a generic function; two that fit with neither for fewer types, or for the same types, are refused"
   - "a range of whole numbers finds an implementation for a range that holds it (among sizes, the one it is kept at, except `Wrapping`, which is exact), a bounded type parameter becomes the range of the implementation it meets the bound through, and two implementations for overlapping ranges other than two different named sizes are refused at the second"
   - "`Call`, declared by the prelude as `trait Call[F, A, out R] { fn call(f: F, arg: A) -> R }`, so any struct or other type implementing `Call` can be invoked as `value(arg)`, desugaring statically to `Call.call(value, arg)`, as [Operators](operators.md#calling-a-value) says"
+  - "parameterized trait bounds in generic function, trait function, and `impl` headers, such as `I: Iterate[I, T]`, including nested generic `impl` resolution and `out` parameter solving"
 ---
 
 # Traits

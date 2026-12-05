@@ -209,6 +209,18 @@ impl[T] Iterate[List[T], T] {
   }
 }
 
+impl Iterate[str, Byte] {
+  fn each(c: str, body: fn(Byte) -> Flow) -> Flow {
+    loop i in 0..c.size {
+      match body(c[i]) {
+        .stop { return .stop }
+        .go { }
+      }
+    }
+    .go
+  }
+}
+
 trait Wrapping[T] {
   fn wrapping_add(a: T, b: T) -> T
   fn wrapping_sub(a: T, b: T) -> T
