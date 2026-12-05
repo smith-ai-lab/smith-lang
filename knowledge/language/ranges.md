@@ -9,7 +9,8 @@ built:
   - "`a..b` written as a value, which is a `Range` of the prelude with `start` and `end`, both `Nat`, and whose ends `arith` knows as the ends that were written"
   - "`loop i in a..b` written only where `arith` proves `a <= b`, refused with \"cannot prove that `a <= b`, which the range `a..b` needs\" where it does not"
   - "a `Range` that holds the proof `ordered: start <= end`, which `arith` builds where the range is written as a value, so that `3..1` is refused and so is `from..to` where `arith` cannot prove `from <= to`"
-  - "not a range as a type, or a piece of an array or a list"
+  - "`x[a..b]`, `x[..k]`, `x[k..]`, and `x[..]` on a [`List`](../library/list.md), a borrowed [`Slice`](../library/slice.md) that shares the memory of `x` without consuming it, compiled when `arith` proves `a <= b` and `b <= x.size`, refusing mutation or moving of `x` while a derived slice is still live and refusing returning a slice of a lent or `mut` list"
+  - "not a range as a type, or a piece of an array"
   - "`x[a..b]`, `x[..k]`, and `x[k..]` on a `str`, as [A piece of a text](text.md#a-piece-of-a-text) says"
   - "a number of any range as an end of a piece, of a `loop`, and of a range written as a value, taken as a `Nat` where `arith` shows it is not below 0, with the bounds of its type known; in a `loop`, an end beside a `Nat`, two ends of different ranges from 0, or a number written out that the range of the other end does not hold, each taken as a `Nat`, and the counter a `Nat`"
 ---
@@ -136,7 +137,7 @@ An end is a `Nat`, and a number of any range is taken as one where it is shown n
 
 ## A slice of a list
 
-A [`List`](../library/list.md) is owned and may still grow, so a piece of it is lent, as the list itself is when it is passed: it is given to a function that reads, or looped over, and it is not given a name or stored. Nothing is copied.
+A [`List`](../library/list.md) is owned and may still grow, so `xs[a..b]` gives a borrowed [`Slice`](../library/slice.md) that shares the memory of `xs` without consuming it. Nothing is copied, and `xs` remains usable for reading afterward.
 
 ```
 fn first_two_total(xs: List[u32]) -> u32
@@ -146,13 +147,13 @@ fn first_two_total(xs: List[u32]) -> u32
 }
 ```
 
-`total` is a function that takes a `List[u32]` and adds its elements, so `first_two_total([4, 9, 6])` is `13`. A piece that is kept is a copy, written `copy(xs[..2])`.
+`total` is a function that takes a `List[u32]` and adds its elements, so `first_two_total([4, 9, 6])` is `13`. While a slice derived from `xs` is still live, `xs` cannot be mutated or moved; once the slice is no longer used, `xs` may be mutated or moved again. A slice derived from a lent or `mut` list cannot be returned. A piece that is kept independently is a copy, written `copy(xs[..2])`.
 
 A [`Slice`](../library/slice.md) cannot change, so a piece of it is a `Slice` that shares its memory and is kept like any value, as a piece of a text is.
 
 ## Leaving an end out
 
-Where the range begins at the start, the first end is left out, and where it ends at the end, the second is. `x[..k]` is `x[0..k]`, and `x[k..]` is `x[k..x.size]`. The short form is the one that is written: the formatter rewrites `x[0..k]` as `x[..k]` and `x[k..x.size]` as `x[k..]`.
+Where the range begins at the start, the first end is left out, and where it ends at the end, the second is. `x[..k]` is `x[0..k]`, `x[k..]` is `x[k..x.size]`, and `x[..]` is `x[0..x.size]`. The short form is the one that is written: the formatter rewrites `x[0..k]` as `x[..k]` and `x[k..x.size]` as `x[k..]`.
 
 ```
 fn drop_one(a: [4]Byte) -> [3]Byte { a[1..] }
@@ -169,9 +170,10 @@ fn take_two(a: [4]Byte) -> [2]Byte { a[..2] }
 | `a..b` | The numbers from `a` up to `b`, excluding `b`, and the type that holds them, written where `a <= b` is proven |
 | `a..b` as a value | A `Range` with `start` `a`, `end` `b`, and the proof that `a <= b` |
 | `x[a..b]` | The elements of `x` from `a` up to `b`, of size `b - a`, compiled when `a <= b` and `b <= x.size` are proven |
-| `xs[a..b]` on a `List` | A lent piece of `xs`, for a function that reads |
+| `xs[a..b]` on a `List` | A borrowed `Slice` of `xs` that shares its memory while `xs` is not mutated or moved |
 | `s[a..b]` on a `Slice` | A `Slice` that shares the memory of `s` |
 | `x[..k]` | `x[0..k]`, which the formatter writes this way |
 | `x[k..]` | `x[k..x.size]`, which the formatter writes this way |
+| `x[..]` | `x[0..x.size]`, the whole sequence as a slice |
 
 Next: [Patterns in brackets](array-patterns.md)

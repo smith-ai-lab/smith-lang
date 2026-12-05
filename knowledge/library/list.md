@@ -11,7 +11,8 @@ built:
   - "`==` of two lists of one type, and `Fmt` and `Repr` of a list, each as its element has them, alone and inside a struct, a tuple, an `Option`, or another list; the same for a `Slice`"
   - "a pattern in brackets in a `match` on a `List`, which matches a list of exactly that many elements, each part being any pattern, a bare name at the end taking the whole list"
   - "an element of a `mut` list assigned as `xs[i] = e`, as [Indexing](../language/indexing.md#assigning-an-element) says"
-  - "not `items`, slicing, summing, or a name for an element that cannot be copied in a pattern in brackets"
+  - "`xs[..]`, `xs[a..]`, `xs[..b]`, and `xs[a..b]` on a `List`, producing a borrowed [`Slice`](slice.md) without consuming `xs`, as [A slice of a list](../language/ranges.md#a-slice-of-a-list) says"
+  - "not `items`, summing, or a name for an element that cannot be copied in a pattern in brackets"
 ---
 
 # List
