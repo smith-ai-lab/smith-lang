@@ -224,16 +224,50 @@ pub fn from[Row](t: Table[Row]) -> Query[Row] {
   Query(table: t.name, filters: [], orders: [], limit: .none, marker: .none)
 }
 
-// Filter rows with a predicate lambda. The compiler typechecks `predicate`
-// against `Row` and lowers it into a structured `Expr` at compile time.
-pub fn where[Row](q: Query[Row], predicate: fn(Row) -> bool) -> Query[Row] <Alloc> {
-  clone_query(q)
+// Filter rows with a predicate lambda. Typechecks `predicate` against `Row`
+// and lowers it into a structured `Expr` at compile time.
+pub fn where[Row: Discard](q: Code[Query[Row]], predicate: Code[fn(Row) -> bool]) -> Code[Query[Row]] {
+  if __code_kind(predicate) != "fn" {
+    return __code_error("`sql.where` requires a predicate lambda written inline as `\{ u -> ... \}`")
+  }
+  params = __code_fn_params(predicate)
+  if params.size != 1 {
+    return __code_error("`sql.where` predicate lambda must take exactly one row parameter")
+  }
+  (param_name, _) = params[0]
+  body: Code[bool] = __code_cast(__code_fn_body(predicate))
+  if __code_kind(body) == "bind" {
+    return __code_error("`sql.where` predicate must be a single SQL expression with no local bindings or mutations")
+  }
+  expr = lower_predicate(body, param_name, 256)
+  code { where_ast(run(q), run(expr)) }
 }
 
-// Order rows by a column projection lambda. The compiler typechecks `key`
-// against `Row` and lowers it to a column name at compile time.
-pub fn order_by[Row, K](q: Query[Row], direction: Direction, key: fn(Row) -> K) -> Query[Row] <Alloc> {
-  clone_query(q)
+// Order rows by a column projection lambda. Typechecks `key` against `Row`
+// and lowers it to a column name at compile time.
+pub fn order_by[Row: Discard, K](
+  q: Code[Query[Row]],
+  direction: Code[Direction],
+  key: Code[fn(Row) -> K],
+) -> Code[Query[Row]] {
+  if __code_kind(key) != "fn" {
+    return __code_error("`sql.order_by` requires a column projection lambda written inline as `\{ u -> u.field \}`")
+  }
+  params = __code_fn_params(key)
+  if params.size != 1 {
+    return __code_error("`sql.order_by` projection lambda must take exactly one row parameter")
+  }
+  (param_name, _) = params[0]
+  body = __code_fn_body(key)
+  if __code_kind(body) != "field" {
+    return __code_error("`sql.order_by` requires a single column projection `\{ u -> u.field \}`")
+  }
+  args = __code_args(body)
+  if args.size != 1 or __code_kind(args[0]) != "name" or __code_label(args[0]) != param_name {
+    return __code_error("`sql.order_by` requires a single column projection `\{ u -> u.field \}`")
+  }
+  col_name: Code[str] = __code_cast(__code_label(body))
+  code { order_by_ast(run(q), run(direction), run(col_name)) }
 }
 
 pub fn limit[Row](q: Query[Row], count: Nat) -> Query[Row] <Alloc> {
@@ -289,16 +323,30 @@ pub fn delete[Row](q: Query[Row]) -> Result[Nat, Error] <Sql, Alloc> {
 // --- Parameterized fragment escape hatch ---
 
 // Start a SQL fragment from a compile-time literal SQL string.
-// The compiler refuses dynamic or interpolated strings.
-pub fn fragment(text: str) -> Fragment <Alloc> {
+// Refuses dynamic or interpolated strings at compile time.
+pub fn fragment(text: Code[str]) -> Code[Fragment] {
+  if __code_kind(text) != "literal" {
+    return __code_error("`fragment` requires a plain SQL string literal, not a dynamic or interpolated string")
+  }
+  code { make_fragment(run(text)) }
+}
+
+// Append a compile-time literal SQL string to a fragment.
+// Refuses dynamic or interpolated strings at compile time.
+pub fn sql_text(f: Code[Fragment], text: Code[str]) -> Code[Fragment] {
+  if __code_kind(text) != "literal" {
+    return __code_error("`sql_text` requires a plain SQL string literal, not a dynamic or interpolated string")
+  }
+  code { append_sql_text(run(f), run(text)) }
+}
+
+pub fn make_fragment(text: str) -> Fragment <Alloc> {
   mut parts: List[FragmentPart] = []
   push(mut parts, .sql(text))
   Fragment(parts: parts)
 }
 
-// Append a compile-time literal SQL string to a fragment.
-// The compiler refuses dynamic or interpolated strings.
-pub fn sql_text(f: Fragment, text: str) -> Fragment <Alloc> {
+pub fn append_sql_text(f: Fragment, text: str) -> Fragment <Alloc> {
   mut parts = clone_parts(f.parts)
   push(mut parts, .sql(text))
   Fragment(parts: parts)
@@ -337,9 +385,170 @@ pub fn exec_fragment(f: Fragment) -> Result[Nat, Error] <Sql, Alloc> {
   execute(.fragment(clone_fragment(f)))
 }
 
-// --- Compile-time lowering targets (called by compiler expansion of `where`/`order_by`) ---
+// --- Compile-time predicate lowering over `Code[T]` ---
 
-pub fn __where_ast[Row](q: Query[Row], check: fn(Row) -> bool, expr: Expr) -> Query[Row] <Alloc> {
+fn lower_predicate(body: Code[bool], param: str, fuel: Nat) -> Code[Expr]
+  decreases fuel
+{
+  if fuel == 0 {
+    return __code_error("`sql.where` predicate exceeded maximum nesting depth")
+  }
+  match body {
+    code { run(a) == run(b) } {
+      lhs = lower_operand(__code_cast(a), param, fuel - 1)
+      rhs = lower_operand(__code_cast(b), param, fuel - 1)
+      code { cmp_expr(.eq, run(lhs), run(rhs)) }
+    }
+    code { run(a) != run(b) } {
+      lhs = lower_operand(__code_cast(a), param, fuel - 1)
+      rhs = lower_operand(__code_cast(b), param, fuel - 1)
+      code { cmp_expr(.ne, run(lhs), run(rhs)) }
+    }
+    code { run(a) < run(b) } {
+      lhs = lower_operand(__code_cast(a), param, fuel - 1)
+      rhs = lower_operand(__code_cast(b), param, fuel - 1)
+      code { cmp_expr(.lt, run(lhs), run(rhs)) }
+    }
+    code { run(a) <= run(b) } {
+      lhs = lower_operand(__code_cast(a), param, fuel - 1)
+      rhs = lower_operand(__code_cast(b), param, fuel - 1)
+      code { cmp_expr(.lte, run(lhs), run(rhs)) }
+    }
+    code { run(a) > run(b) } {
+      lhs = lower_operand(__code_cast(a), param, fuel - 1)
+      rhs = lower_operand(__code_cast(b), param, fuel - 1)
+      code { cmp_expr(.gt, run(lhs), run(rhs)) }
+    }
+    code { run(a) >= run(b) } {
+      lhs = lower_operand(__code_cast(a), param, fuel - 1)
+      rhs = lower_operand(__code_cast(b), param, fuel - 1)
+      code { cmp_expr(.gte, run(lhs), run(rhs)) }
+    }
+    code { run(a) and run(b) } {
+      lhs = lower_predicate(__code_cast(a), param, fuel - 1)
+      rhs = lower_predicate(__code_cast(b), param, fuel - 1)
+      code { and_expr(run(lhs), run(rhs)) }
+    }
+    code { run(a) or run(b) } {
+      lhs = lower_predicate(__code_cast(a), param, fuel - 1)
+      rhs = lower_predicate(__code_cast(b), param, fuel - 1)
+      code { or_expr(run(lhs), run(rhs)) }
+    }
+    code { not run(inner) } {
+      sub = lower_predicate(__code_cast(inner), param, fuel - 1)
+      code { not_expr(run(sub)) }
+    }
+    _ {
+      if __code_kind(body) == "match" {
+        return __code_error("`if` and `match` expressions cannot be lowered to SQL inside `sql.where`")
+      }
+      lower_operand(__code_cast(body), param, fuel - 1)
+    }
+  }
+}
+
+fn lower_operand(expr: Code[()], param: str, fuel: Nat) -> Code[Expr]
+  decreases fuel
+{
+  if fuel == 0 {
+    return __code_error("`sql.where` predicate exceeded maximum nesting depth")
+  }
+  kind = __code_kind(expr)
+  label = __code_label(expr)
+  if kind == "field" {
+    args = __code_args(expr)
+    if args.size == 1 and __code_kind(args[0]) == "name" and __code_label(args[0]) == param {
+      col: Code[str] = __code_cast(label)
+      return code { col_expr(run(col)) }
+    }
+    if args.size == 1 and references_param(args[0], param, fuel - 1) {
+      return __code_error("nested field access on the row parameter cannot be lowered to SQL inside `sql.where`")
+    }
+    v: Code[Int] = __code_cast(expr)
+    return code { param_expr(run(v)) }
+  }
+  if kind == "name" {
+    if label == param {
+      return __code_error("row parameter `{param}` must access a column, such as `{param}.id`")
+    }
+    v: Code[Int] = __code_cast(expr)
+    return code { param_expr(run(v)) }
+  }
+  if kind == "make" {
+    if label == "true" or label == "false" {
+      b: Code[bool] = __code_cast(expr)
+      return code { lit_bool(run(b)) }
+    }
+    if label == ".none" {
+      return code { lit_null() }
+    }
+    if label == ".some" {
+      args = __code_args(expr)
+      if args.size == 1 and not references_param(args[0], param, fuel - 1) {
+        v: Code[Int] = __code_cast(expr)
+        return code { param_expr(run(v)) }
+      }
+    }
+    return __code_error("this enum value cannot be lowered to SQL inside `sql.where`")
+  }
+  if kind == "literal" {
+    tk = __code_type_kind(__code_type(expr))
+    if tk == "str" {
+      s: Code[str] = __code_cast(expr)
+      return code { lit_text(run(s)) }
+    }
+    if tk == "int" {
+      n: Code[Int] = __code_cast(expr)
+      return code { lit_int(run(n)) }
+    }
+    if tk == "uint" {
+      u: Code[u64] = __code_cast(expr)
+      return code { lit_uint(run(u)) }
+    }
+    return __code_error("this expression cannot be lowered to SQL inside `sql.where`")
+  }
+  if kind == "call" {
+    if label == "[]" or label == "slice" {
+      return __code_error("indexing cannot be lowered to SQL inside `sql.where`")
+    }
+    if label == "interp" {
+      return __code_error("interpolated strings cannot be lowered to SQL inside `sql.where`; bind values as parameters instead")
+    }
+    return __code_error("function call `{label}` cannot be lowered to SQL inside `sql.where`")
+  }
+  __code_error("this expression cannot be lowered to SQL inside `sql.where`")
+}
+
+fn references_param(expr: Code[()], param: str, fuel: Nat) -> bool
+  decreases fuel
+{
+  if fuel == 0 {
+    return false
+  }
+  kind = __code_kind(expr)
+  if kind == "name" {
+    return __code_label(expr) == param
+  }
+  args = __code_args(expr)
+  loop i in 0..args.size {
+    if references_param(args[i], param, fuel - 1) {
+      return true
+    }
+  }
+  if kind == "match" {
+    bodies = __code_match_bodies(expr)
+    loop i in 0..bodies.size {
+      if references_param(bodies[i], param, fuel - 1) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+// --- Lowering targets called by spliced `where` / `order_by` ---
+
+pub fn where_ast[Row](q: Query[Row], expr: Expr) -> Query[Row] <Alloc> {
   mut filters = clone_exprs(q.filters)
   push(mut filters, expr)
   Query(
@@ -351,12 +560,7 @@ pub fn __where_ast[Row](q: Query[Row], check: fn(Row) -> bool, expr: Expr) -> Qu
   )
 }
 
-pub fn __order_by_ast[Row, K](
-  q: Query[Row],
-  direction: Direction,
-  key: fn(Row) -> K,
-  column: str,
-) -> Query[Row] <Alloc> {
+pub fn order_by_ast[Row](q: Query[Row], direction: Direction, column: str) -> Query[Row] <Alloc> {
   mut orders = clone_orders(q.orders)
   push(mut orders, OrderBy(column: column, direction: direction))
   Query(

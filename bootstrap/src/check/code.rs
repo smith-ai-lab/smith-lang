@@ -89,8 +89,10 @@ pub(super) fn check_intrinsic<'a>(
     let named_code_list = || Ty::List(vec![Ty::Tuple(vec![Ty::Text, code_unit()])]);
 
     let arity: usize = match call.callee.as_str() {
+        "__code_call_path" | "__code_call_line" | "__code_call_column" => 0,
         "__code_kind"
         | "__code_label"
+        | "__code_source"
         | "__code_type"
         | "__code_type_kind"
         | "__code_type_name"
@@ -150,8 +152,9 @@ pub(super) fn check_intrinsic<'a>(
     }
 
     let ret = match call.callee.as_str() {
-        "__code_kind" | "__code_label" | "__code_type" | "__code_type_kind"
-        | "__code_type_name" | "__code_fn_return" => Ty::Text,
+        "__code_kind" | "__code_label" | "__code_source" | "__code_call_path" | "__code_type"
+        | "__code_type_kind" | "__code_type_name" | "__code_fn_return" => Ty::Text,
+        "__code_call_line" | "__code_call_column" => Ty::Int(Int::U64),
         "__code_has_fn_body" => defs.bool_ty(),
         "__code_destructure_names" => Ty::List(vec![Ty::Text]),
         "__code_type_fields" | "__code_fn_params" => str_pair_list(),
@@ -376,10 +379,14 @@ fn infer_expr_run_types(defs: &Defs, expr: &Expr, expected: &Ty, out: &mut HashM
                     ),
                     (Some("Eq"), "eq") | (Some("Ord"), "compare")
                 )
+                && (m.form != Form::Not || m.pos == c.pos)
             {
                 for a in &c.args {
                     infer_expr_run_types(defs, &a.value, &Ty::Unknown, out);
                 }
+            } else if m.form == Form::Not {
+                let b = defs.bool_ty();
+                infer_expr_run_types(defs, &m.of, &b, out);
             } else {
                 infer_expr_run_types(defs, &m.of, &Ty::Unknown, out);
                 for arm in &m.arms {
@@ -632,7 +639,12 @@ fn comparison_op(m: &Match) -> Option<&'static str> {
         return None;
     };
     let q = c.qualifier.as_ref().map(|(q, _)| q.as_str());
-    if m.form == Form::Not && q == Some("Eq") && c.callee == "eq" && m.arms.len() == 2 {
+    if m.form == Form::Not
+        && m.pos == c.pos
+        && q == Some("Eq")
+        && c.callee == "eq"
+        && m.arms.len() == 2
+    {
         return Some("!=");
     }
     if m.form == Form::Match && q == Some("Ord") && c.callee == "compare" && m.arms.len() == 3 {
@@ -1461,6 +1473,42 @@ impl<'a> Evaluator<'a> {
         )))
     }
 
+    /// Qualifies a free name written inside `code { ... }` in a non-entry module
+    /// so it continues to resolve to the defining module's item after splicing
+    /// into any caller module.
+    fn qualify_name(&self, name: &str, pos: Pos) -> String {
+        if name.contains('@') || of_prelude(pos) {
+            return name.to_string();
+        }
+        let m = module_of(pos);
+        if m == 0 {
+            return name.to_string();
+        }
+        if let Some((home, orig)) = self.defs.resolution.import_of(m, name)
+            && let Some(home_mod) = self.defs.resolution.modules.get(&home)
+        {
+            return format!("{orig}@{}", home_mod.name);
+        }
+        if let Some(cur_mod) = self.defs.resolution.modules.get(&m) {
+            let defined_here = self.defs.function_names.get_in(m, name).is_some()
+                || self.defs.types.get_in(m, name).is_some()
+                || self.defs.effect_names.get_in(m, name).is_some();
+            if defined_here {
+                return format!("{name}@{}", cur_mod.name);
+            }
+        }
+        name.to_string()
+    }
+
+    fn qualify_type(&self, ty: &crate::parser::Type) -> crate::parser::Type {
+        let mut out = ty.clone();
+        if !out.name.is_empty() {
+            out.name = self.qualify_name(&out.name, out.pos);
+        }
+        out.args = out.args.iter().map(|a| self.qualify_type(a)).collect();
+        out
+    }
+
     /// Quotes a statement inside `code { ... }`, evaluating `run(...)` splices
     /// and hygienically renaming locally bound names.
     fn quote_stmt(
@@ -1483,7 +1531,7 @@ impl<'a> Evaluator<'a> {
                     name: new_name,
                     pos: *pos,
                     var: *var,
-                    ty: ty.clone(),
+                    ty: ty.as_ref().map(|t| self.qualify_type(t)),
                     value,
                 })
             }
@@ -1492,7 +1540,7 @@ impl<'a> Evaluator<'a> {
                 let value = self.quote_expr(value, env, renames)?;
                 Ok(Stmt::Destructure {
                     pattern,
-                    ty: ty.clone(),
+                    ty: ty.as_ref().map(|t| self.qualify_type(t)),
                     value,
                 })
             }
@@ -1546,7 +1594,10 @@ impl<'a> Evaluator<'a> {
 
         match expr {
             Expr::Name { name, pos } => {
-                let new_name = renames.get(name).cloned().unwrap_or_else(|| name.clone());
+                let new_name = renames
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| self.qualify_name(name, *pos));
                 Ok(Expr::Name {
                     name: new_name,
                     pos: *pos,
@@ -1573,6 +1624,16 @@ impl<'a> Evaluator<'a> {
                     return Ok(stmts_to_expr(l.body.clone(), c.pos));
                 }
                 let mut new_c = c.clone();
+                if through.is_none() {
+                    if let Some((q, qpos)) = &new_c.qualifier {
+                        new_c.qualifier = Some((self.qualify_name(q, *qpos), *qpos));
+                    } else {
+                        new_c.callee = renames
+                            .get(&new_c.callee)
+                            .cloned()
+                            .unwrap_or_else(|| self.qualify_name(&new_c.callee, new_c.name_pos));
+                    }
+                }
                 new_c.through = through;
                 new_c.args = args;
                 Ok(Expr::Call(new_c))
@@ -2003,6 +2064,17 @@ impl<'a> Evaluator<'a> {
                         .all(|(pa, ta)| self.match_code_expr(&pa.value, &ta.value, binds))
             }
             (Expr::Match(pm), Expr::Match(tm)) => {
+                if pm.form == Form::Not
+                    && tm.form == Form::Not
+                    && let (Expr::Call(pc), Expr::Call(tc)) = (&pm.of, &tm.of)
+                    && pc.qualifier.as_ref().map(|(q, _)| q.as_str()) == Some("Eq")
+                    && pc.callee == "eq"
+                    && tc.qualifier.as_ref().map(|(q, _)| q.as_str()) == Some("Eq")
+                    && tc.callee == "eq"
+                    && (pm.pos == pc.pos) != (tm.pos == tc.pos)
+                {
+                    return false;
+                }
                 pm.form == tm.form
                     && pm.arms.len() == tm.arms.len()
                     && self.match_code_expr(&pm.of, &tm.of, binds)
@@ -3325,6 +3397,59 @@ impl<'a> Evaluator<'a> {
     ) -> Result<Val, Control> {
         let pos = self.call_pos;
         match c.callee.as_str() {
+            "__code_call_path" => {
+                let m = module_of(pos);
+                let path = self
+                    .defs
+                    .resolution
+                    .sources
+                    .get(&m)
+                    .map(|(p, _)| p.clone())
+                    .unwrap_or_default();
+                Ok(Val::Str(path))
+            }
+            "__code_call_line" => Ok(Val::Int((pos.line % super::STEP) as i128)),
+            "__code_call_column" => Ok(Val::Int(pos.col as i128)),
+            "__code_source" => {
+                let cv = self.expect_code(&c.args[0].value, env)?;
+                let text = match cv.stmts.as_slice() {
+                    [Stmt::Expr(Expr::Lambda(l))] => {
+                        let m = module_of(l.pos);
+                        let src = self
+                            .defs
+                            .resolution
+                            .sources
+                            .get(&m)
+                            .and_then(|(_, s)| s.as_deref())
+                            .or(self.defs.file.text.as_deref())
+                            .unwrap_or("");
+                        let first = l.pos.line % super::STEP;
+                        let last = l.end.line % super::STEP;
+                        let mut parts = Vec::new();
+                        for (n, line_text) in src.split('\n').enumerate() {
+                            let n = n + 1;
+                            if n < first || n > last {
+                                continue;
+                            }
+                            let chars: Vec<char> = line_text.chars().collect();
+                            let start = if n == first { l.pos.col } else { 0 };
+                            let end = if n == last {
+                                l.end.col.saturating_sub(1).min(chars.len())
+                            } else {
+                                chars.len()
+                            };
+                            let part: String = chars[start.min(end)..end].iter().collect();
+                            let part = part.trim();
+                            if !part.is_empty() {
+                                parts.push(part.to_string());
+                            }
+                        }
+                        parts.join(" ")
+                    }
+                    _ => cv.kind.1.clone(),
+                };
+                Ok(Val::Str(text))
+            }
             "__code_kind" => {
                 let cv = self.expect_code(&c.args[0].value, env)?;
                 Ok(Val::Str(self.code_kind(&cv).0.to_string()))
@@ -3349,11 +3474,22 @@ impl<'a> Evaluator<'a> {
                 let kind = match self.type_table.get(&key) {
                     Some(Ty::Float(Float::F32)) => "f32",
                     Some(Ty::Float(Float::F64)) => "f64",
+                    Some(Ty::Text) => "str",
+                    Some(Ty::Int(i)) => {
+                        if i.min() < 0 || i.max() <= i64::MAX as i128 {
+                            "int"
+                        } else {
+                            "uint"
+                        }
+                    }
+                    Some(ty) if *ty == self.defs.bool_ty() => "bool",
                     Some(Ty::Struct(_, _)) => "struct",
                     Some(Ty::Tuple(_)) => "tuple",
                     Some(Ty::Fn(_)) | Some(Ty::Named(_)) => "fn",
                     _ if key == "f32" => "f32",
                     _ if key == "f64" => "f64",
+                    _ if key == "str" => "str",
+                    _ if key == "bool" => "bool",
                     _ => "other",
                 };
                 Ok(Val::Str(kind.to_string()))
@@ -3556,6 +3692,48 @@ impl<'a> Evaluator<'a> {
                                 self.defs,
                                 self.value_calls,
                             )));
+                        }
+                        Expr::Case {
+                            payload: Some(p), ..
+                        } => {
+                            out.push(Val::Code(CodeVal::from_expr(
+                                (**p).clone(),
+                                self.defs,
+                                self.value_calls,
+                            )));
+                        }
+                        Expr::Index { of, index, .. } => {
+                            out.push(Val::Code(CodeVal::from_expr(
+                                (**of).clone(),
+                                self.defs,
+                                self.value_calls,
+                            )));
+                            out.push(Val::Code(CodeVal::from_expr(
+                                (**index).clone(),
+                                self.defs,
+                                self.value_calls,
+                            )));
+                        }
+                        Expr::Slice { of, from, to, .. } => {
+                            out.push(Val::Code(CodeVal::from_expr(
+                                (**of).clone(),
+                                self.defs,
+                                self.value_calls,
+                            )));
+                            if let Some(f) = from {
+                                out.push(Val::Code(CodeVal::from_expr(
+                                    (**f).clone(),
+                                    self.defs,
+                                    self.value_calls,
+                                )));
+                            }
+                            if let Some(t) = to {
+                                out.push(Val::Code(CodeVal::from_expr(
+                                    (**t).clone(),
+                                    self.defs,
+                                    self.value_calls,
+                                )));
+                            }
                         }
                         Expr::Lambda(l) => {
                             out.push(Val::Code(CodeVal::from_stmts(

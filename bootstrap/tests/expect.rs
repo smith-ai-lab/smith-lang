@@ -218,7 +218,7 @@ fn a_comparison_that_fails_shows_both_sides_as_repr_writes_them() {
 /// writes the failure from, so a check passed as a value is refused, at the
 /// call, saying `expect`.
 fn a_check_given_as_a_value_and_not_written_in_braces_is_refused_at_the_call() {
-    let source = "use std.test (Failed, expect)\n\nfn check(holds: fn() -> bool) -> Result[(), Failed] {\n  expect(holds)\n}\n\nfn main() {\n}\n";
+    let source = "use std.test (Failed, expect)\n\nfn check(holds: fn() -> bool) -> Result[(), Failed] {\n  expect(holds)\n}\n\nfn main() {\n  _ = check({ true })\n}\n";
     let errors = smith::check(source.as_bytes()).expect_err(source);
     let line = source.lines().position(|l| l.contains("expect(")).unwrap() + 1;
     let col = source.lines().nth(line - 1).unwrap().find("expect").unwrap() + 1;
