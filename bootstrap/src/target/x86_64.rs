@@ -2479,6 +2479,10 @@ impl<S: System> Writer<'_, S> {
 
     /// Puts the result, which is in the low bytes of `r`, in its home. The
     /// bits above it are zeros when `extended`, and anything when not.
+    /// Spilled values pass the true hardware `extended` flag to `store_frame`;
+    /// when an op such as `Or`/`Xor` passes `extended = true` on dirty inputs,
+    /// `narrow_info` guarantees no consumer of `v` observes its upper bits, so
+    /// any scratch-cache hit on `v`'s frame slot also ignores upper bits.
     fn finish(&self, asm: &mut Asm, v: Value, r: Reg, extended: bool) {
         let width = self.width(v);
         match self.at[v.0] {

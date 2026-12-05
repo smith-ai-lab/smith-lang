@@ -31,6 +31,10 @@ pub const MACHINE: &[Test] = &[
         "random_narrow_scalar_programs_match_evaluator_on_all_targets",
         random_narrow_scalar_programs_match_evaluator_on_all_targets,
     ),
+    (
+        "dead_less_u_zero_sub_branch_does_not_panic",
+        dead_less_u_zero_sub_branch_does_not_panic,
+    ),
 ];
 
 const DAY2_PROVEN_RANGE_SOURCE: &str = r#"
@@ -669,4 +673,45 @@ fn random_narrow_scalar_programs_match_evaluator_on_all_targets() {
         let program = generate::sample(seed, case, gen_narrow_scalar_program);
         check_all_targets(&program);
     }
+}
+
+/// Regression test: a statically-dead `if b < 0u8 { x = 0u8 - b; y = x - 1u8 }`
+/// branch must never produce an inverted interval `(1, 0)` or panic in
+/// `scalar::narrow_info` when emitting code for any target.
+fn dead_less_u_zero_sub_branch_does_not_panic() {
+    let mut b = Builder::new();
+    let frame = b.emit(Op::Frame { bytes: 8 }, &[Type::Address])[0];
+    let init = b.int(Bits::B8, 5);
+    b.store(frame, init);
+    let val = b.load(Type::Int(Bits::B8), frame);
+    let zero = b.int(Bits::B8, 0);
+    let cond = b.compare(Compare::LessU, val, zero);
+
+    let (else_blk, _) = b.block(&[]);
+    let (then_blk, _) = b.block(&[]);
+    let (join_blk, join_params) = b.block(&[Type::Int(Bits::B8)]);
+
+    b.switch(cond, vec![(else_blk, vec![]), (then_blk, vec![])]);
+
+    b.at(then_blk);
+    let x = b.binary(Binary::Sub, zero, val);
+    let one = b.int(Bits::B8, 1);
+    let y = b.binary(Binary::Sub, x, one);
+    b.jump(join_blk, vec![y]);
+
+    b.at(else_blk);
+    let ok = b.int(Bits::B8, 42);
+    b.jump(join_blk, vec![ok]);
+
+    b.at(join_blk);
+    b.exit(join_params[0]);
+    b.ret(vec![]);
+
+    let f = b.finish(&[]);
+    let program = scalar::Program {
+        functions: vec![f],
+        main: 0,
+        data: vec![],
+    };
+    check_all_targets(&program);
 }
