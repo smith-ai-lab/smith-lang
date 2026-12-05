@@ -608,8 +608,8 @@ fn the_size_of_a_list_a_text_and_a_slice_is_below_two_to_the_48_wherever_it_is_r
     });
 }
 
-/// A field named `size` that holds a `Nat` is not the size of a list: nothing
-/// shows that it is below 2^48.
+/// A field named `size` that holds a `Nat` or a wider range is not the size of
+/// a list: nothing shows that it is below 2^48 or fits in `u64`.
 fn a_field_named_size_that_is_not_the_size_of_a_list_is_not_below_two_to_the_48() {
     let source = with_header(
         "struct Sized {\n  size: Nat\n}\n\nfn f(s: Sized) -> 0..281474976710656 { s.size }\n\n\
@@ -617,6 +617,41 @@ fn a_field_named_size_that_is_not_the_size_of_a_list_is_not_below_two_to_the_48(
             .to_string(),
     );
     assert!(check(source.as_bytes()).is_err(), "accepted\n{source}");
+
+    let wide_from_call = "\
+struct Big {
+  size: 0..100000000000000000000
+}
+
+fn make_big() -> Big { Big(size: 20000000000000000000) }
+
+fn narrow_call() -> u64 {
+  n = make_big().size
+  n
+}
+";
+    assert!(
+        check(wide_from_call.as_bytes()).is_err(),
+        "accepted\n{wide_from_call}"
+    );
+
+    let wide_from_binding = "\
+struct Big {
+  size: 0..100000000000000000000
+}
+
+fn make_big() -> Big { Big(size: 20000000000000000000) }
+
+fn narrow_binding() -> u64 {
+  b = make_big()
+  n = b.size
+  n
+}
+";
+    assert!(
+        check(wide_from_binding.as_bytes()).is_err(),
+        "accepted\n{wide_from_binding}"
+    );
 }
 
 /// `loops` loops, each over an array and each adding to a `mut` of its own,
