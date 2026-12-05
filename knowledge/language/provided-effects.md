@@ -10,6 +10,7 @@ built:
   - "`Tasks` in a signature, required by `spawn` and `join` of `std.task`, which `with tasks()` handles and which the system answers for a program that reaches `main` with no group, by running the child to its end"
   - "`Console`, `Alloc`, and `Diverge` in a signature, `Console` required by `print`, `Alloc` by a string that holds an expression, and `Diverge` by an open-ended `loop` with no `decreases`"
   - "an operation that the target answers, `print` of `Console` and `fill` of `Entropy`, is called as any operation of an effect is, and is answered by a handler where one is in force and by the target where none is"
+  - "`Gpu` in a signature, required by `with device(gpu)`"
 ---
 
 # The effects Smith provides
