@@ -129,7 +129,8 @@ fn work_out(all: &[Function], t: &Term, env: &mut Vec<(String, Value)>) -> Value
                 | Operator::Size
                 | Operator::Bytes
                 | Operator::Slice
-                | Operator::Push => panic!("no list here"),
+                | Operator::Push
+                | Operator::Call => panic!("no list or Call here"),
             }
         }
         Kind::Call {

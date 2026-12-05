@@ -10,6 +10,7 @@ built:
   - "a whole number's `+`, `-`, `*`, `/`, and `%`, where both sides are whole numbers, as [Integer arithmetic](arithmetic.md) says, which is not a call; `/` and `%` of a type of a program's own, `^`, `-a`, floats, and `derive` are not built"
   - "`x |> f(a, b)` as `f(x, a, b)` (and `x |> f()` as `f(x)`), grouping to the left at lowest binary precedence and continuing across line breaks before or after `|>`, refusing a non-call right side and refusing any callee whose first parameter is `mut` or `take`"
   - "`x |> f { u -> ... }` as `f(x) { u -> ... }` and `x |> f(a) { u -> ... }` as `f(x, a) { u -> ... }`, continuing across line breaks and refusing any callee whose first parameter is `mut` or `take`"
+  - "`Call`, declared by the prelude as `trait Call[F, A, out R] { fn call(f: F, arg: A) -> R }`: invoking a non-function value `f(x)` (including a field `b.layer(x)` or multi-argument tuple `f(x, y)` / `f((x, y))`) desugars statically to `Call.call(f, x)` with zero runtime overhead, steps into `Call.call` in `Code[T]` functions such as `std.autodiff.value_and_grad`, and refuses a non-`Call` type naming the type"
 ---
 
 # Operators
@@ -161,6 +162,33 @@ Here `xs |> filter { x -> x > 0 }` means `filter(xs) { x -> x > 0 }`, and `xs |>
 
 `|>` never hides `mut` or `take`. Piping into a function whose first parameter is marked [`mut`](mut-parameters.md) or [`take`](take.md), such as `xs |> push(3)`, `xs |> freeze()`, or `xs |> update_in_place { x -> x + 1 }`, is refused: "`|>` cannot pass `xs` to `push`, because `list` is `mut` and `mut` must be written explicitly", with the call to write instead (`push(mut xs, 3)` or `freeze(take xs)`).
 
+## Calling a value
+
+Calling a non-function value is a trait function, as an operator or an index is. `f(x)` means `Call.call(f, x)` from the `Call` trait, so any struct or other type may be invoked directly with parentheses, with zero runtime overhead.
+
+```
+trait Call[F, A, out R] {
+  fn call(f: F, arg: A) -> R
+}
+```
+
+A struct that implements `Call` can be called as a local binding (`layer(x)`), as a struct field (`net.layer(x)`), or as the result of an expression. Multiple arguments are passed as a tuple, so an `impl Call[Adder, (i64, i64), i64]` can be invoked as `adder((a, b))` or `adder(a, b)`, and a zero-argument call `counter()` passes `()`.
+
+```
+struct Linear {
+  w: f64
+  b: f64
+}
+
+impl Call[Linear, f64, f64] {
+  fn call(f: Linear, arg: f64) -> f64 {
+    f.w * arg + f.b
+  }
+}
+```
+
+Now `layer(3.0)` means `Call.call(layer, 3.0)`, with the same type, effect, and ownership checking. In a [function over code](code.md) such as `std.autodiff.value_and_grad`, `m(x)` lowers through `Call.call` and steps into the implementation automatically. Calling a non-function value whose type does not implement `Call` is refused with an error naming the type.
+
 ## The forms
 
 | Written | Is |
@@ -173,5 +201,6 @@ Here `xs |> filter { x -> x > 0 }` means `filter(xs) { x -> x > 0 }`, and `xs |>
 | `derive Add for Circle` | An `Add` that works field by field |
 | `x |> f(a, b)` | `f(x, a, b)`, where `f`'s first parameter is neither `mut` nor `take` |
 | `x |> f { u -> e }` | `f(x) { u -> e }`, a piped call with a trailing lambda |
+| `f(x)` on a value | `Call.call(f, x)`, for a type that implements `Call` |
 
 Next: [Comparisons](comparisons.md)

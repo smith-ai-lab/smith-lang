@@ -488,7 +488,7 @@ fn request_route(server: Server, incoming: Incoming, id: str, method: str, param
 
 // What a message asks of the lines of the server: the request, and for a call
 // the name of the tool and the text of its arguments.
-struct Call {
+struct ToolCall {
   id: str
   method: str
   name: Option[str]
@@ -497,10 +497,10 @@ struct Call {
 
 enum Routed {
   done: Reply
-  lines: Call
+  lines: ToolCall
 }
 
-fn call_of(id: str, method: str, params: Option[RawJson]) -> Call <Alloc> {
+fn call_of(id: str, method: str, params: Option[RawJson]) -> ToolCall <Alloc> {
   mut name: Option[str] = .none
   mut arguments = "\{\}"
   match params {
@@ -519,7 +519,7 @@ fn call_of(id: str, method: str, params: Option[RawJson]) -> Call <Alloc> {
       }
     }
   }
-  Call(id: id, method: method, name: name, arguments: arguments)
+  ToolCall(id: id, method: method, name: name, arguments: arguments)
 }
 
 fn meta_text(server: Server) -> str <Alloc> {
@@ -559,7 +559,7 @@ fn call_text(server: Server, failed: bool, value: str) -> str <Alloc> {
 // What the server answers to a message of its lines, from what the lines gave:
 // whether any line asked, the entries of the tools, the result of the one tool
 // that was called, and the failure of reading its arguments.
-fn conclude(server: Server, call: Call, asked: bool, entries: List[str], result: Option[str], fault: Option[(Int, str)]) -> Reply <Alloc> {
+fn conclude(server: Server, call: ToolCall, asked: bool, entries: List[str], result: Option[str], fault: Option[(Int, str)]) -> Reply <Alloc> {
   if call.method == "server/discover" {
     return Reply.answer(success_text(call.id, discovered(server, asked)))
   }
@@ -601,7 +601,7 @@ pub fn reply_to(server: Server, incoming: Incoming) -> Reply <Alloc> {
 // What the lines of a server ask of the message they are run for, and what they
 // say of it.
 effect Lines {
-  fn asked() -> Call
+  fn asked() -> ToolCall
   fn listed(entry: str)
   fn answered(failed: bool, value: str)
   fn refused(code: Int, message: str)

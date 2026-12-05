@@ -2308,6 +2308,46 @@ impl<'a> Lowering<'a> {
                     let results = self.finish_call(out, prepared, args.concat(), &gives);
                     (gives, results)
                 }
+                Callee::CallTrait(instance, gives) => {
+                    let params = defs.params(instance.template);
+                    let prepared = self.copy_for(out, &instance);
+                    let receiver_values = match (self.through_values.take(), &call.qualifier) {
+                        (Some((_, values)), _) => values,
+                        (None, Some((q, _))) => {
+                            let at = out.find(q).expect("checked");
+                            let ty = out.names()[at].ty.clone();
+                            let values = out.read(at);
+                            let values = self.open(out, &ty, &values);
+                            let (start, size) =
+                                self.offset(&ty, &[(call.callee.clone(), call.name_pos)]);
+                            values[start..start + size].to_vec()
+                        }
+                        (None, None) => {
+                            let at = out.find(&call.callee).expect("checked");
+                            out.read(at)
+                        }
+                    };
+                    let param_arg = params[1].1.subst(&instance.args);
+                    let mut arg_values = Vec::new();
+                    match call.args.as_slice() {
+                        [] => {}
+                        [one] => {
+                            arg_values = self.passed(out, &one.value, &param_arg, env);
+                        }
+                        many => {
+                            let Ty::Tuple(item_tys) = &param_arg else {
+                                unreachable!("checked");
+                            };
+                            for (arg, item_ty) in many.iter().zip(item_tys) {
+                                arg_values.extend(self.passed(out, &arg.value, item_ty, env));
+                            }
+                        }
+                    }
+                    let mut all_args = receiver_values;
+                    all_args.extend(arg_values);
+                    let results = self.finish_call(out, prepared, all_args, &gives);
+                    (gives, results)
+                }
             },
             Expr::Field { of, name, .. } => self.field_expr(out, expr, of, name, env),
             Expr::Case { name, payload, .. } => {

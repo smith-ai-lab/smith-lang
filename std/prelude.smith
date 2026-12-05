@@ -92,6 +92,10 @@ trait Index[C, I, out T] {
     requires valid(c, i)
 }
 
+trait Call[F, A, out R] {
+  fn call(f: F, arg: A) -> R
+}
+
 trait Hash[T] {
   fn hash(value: T) -> u64
 }

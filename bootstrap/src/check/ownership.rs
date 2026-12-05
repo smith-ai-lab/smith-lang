@@ -538,6 +538,7 @@ struct Walk<'a> {
     defs: &'a Defs<'a>,
     types: &'a HashMap<usize, Ty>,
     wrapped: &'a HashMap<usize, (Ty, usize)>,
+    call_trait_calls: &'a Map<usize, Ty>,
     f: &'a Function,
     scope: &'a Scope,
     errors: &'a mut Vec<Error>,
@@ -639,6 +640,7 @@ pub(super) fn check(
     defs: &Defs,
     types: &HashMap<usize, Ty>,
     wrapped: &HashMap<usize, (Ty, usize)>,
+    call_trait_calls: &Map<usize, Ty>,
     (f, scope, params): (&Function, &Scope, &[(String, Ty)]),
     errors: &mut Vec<Error>,
     drops: &mut Drops,
@@ -647,6 +649,7 @@ pub(super) fn check(
         defs,
         types,
         wrapped,
+        call_trait_calls,
         f,
         scope,
         errors,
@@ -2234,6 +2237,59 @@ impl<'a> Walk<'a> {
     /// marked `take`, and lent otherwise, and a struct takes what it holds.
     fn call(&mut self, st: &mut State, call: &Call) {
         let defs = self.defs;
+        if let Some(receiver_ty) = self.call_trait_calls.get(&addr(call)) {
+            if let Some(through) = &call.through {
+                self.eval(st, through, Flow::Lend);
+            } else if let Some((q, qpos)) = &call.qualifier {
+                let recv = Expr::Name {
+                    name: q.clone(),
+                    pos: *qpos,
+                };
+                self.read(
+                    st,
+                    &recv,
+                    (q.clone(), vec![call.callee.clone()]),
+                    Flow::Lend,
+                );
+            } else {
+                let recv = Expr::Name {
+                    name: call.callee.clone(),
+                    pos: call.name_pos,
+                };
+                self.read(st, &recv, (call.callee.clone(), Vec::new()), Flow::Lend);
+            }
+            for arg in &call.args {
+                self.eval(st, &arg.value, Flow::Lend);
+            }
+            let arg_ty = match call.args.as_slice() {
+                [] => Some(Ty::Nothing),
+                [one] => self.types.get(&addr(&one.value)).cloned(),
+                many => many
+                    .iter()
+                    .map(|a| self.types.get(&addr(&a.value)).cloned())
+                    .collect::<Option<Vec<_>>>()
+                    .map(Ty::Tuple),
+            };
+            if let Some(arg_ty) = arg_ty
+                && !arg_ty.unknown()
+            {
+                let k = defs.call;
+                let types = vec![receiver_ty.clone(), arg_ty, Ty::Unknown];
+                if let Found::Yes(_, traits::By::Impl(im, chosen)) =
+                    defs.find(k, &types, self.scope, &mut Vec::new())
+                    && let Some(info) = &defs.impls[im]
+                    && let Some(fi) = traits::trait_function(&defs.file.traits[k], "call")
+                {
+                    let sol: Vec<Option<Ty>> = chosen.into_iter().map(Some).collect();
+                    let what = format!(
+                        "the implementation of `{}` chosen here",
+                        defs.file.traits[k].name
+                    );
+                    self.check_bounds(call.pos, &info.fn_scopes[fi], &sol, &what);
+                }
+            }
+            return;
+        }
         let name = call.callee.as_str();
         // What each parameter is: marked `take`, and for a function, what
         // marks its own parameters.

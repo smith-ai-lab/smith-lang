@@ -2052,7 +2052,7 @@ fn a_rawjson_built_by_hand_from_text_that_is_not_json_is_refused() {
     // written as it is.
     let text = "] not json \", \"admin\": true";
     let source = format!(
-        "{TEXT}struct Call {{\n  name: str\n  arguments: RawJson\n}}\n\nfn main() <Console, Alloc> {{\n  bad = RawJson(text: {})\n  print(to_json(Call(name: \"f\", arguments: bad)))\n}}\n",
+        "{TEXT}struct Invocation {{\n  name: str\n  arguments: RawJson\n}}\n\nfn main() <Console, Alloc> {{\n  bad = RawJson(text: {})\n  print(to_json(Invocation(name: \"f\", arguments: bad)))\n}}\n",
         text_source(text.as_bytes())
     );
     let source = with_import(&["RawJson", "to_json"], source);
