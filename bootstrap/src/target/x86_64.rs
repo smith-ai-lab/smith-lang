@@ -1555,13 +1555,23 @@ struct Writer<'a, S> {
     frames: Vec<Option<u32>>,
     /// Where each value is.
     at: Vec<Loc>,
+    /// For spilled block-0 parameters that stay in the caller's frame: their
+    /// offset from `rsp` when no local frame is active.
+    caller_frame: Vec<Option<u32>>,
     /// Where each parameter of the function arrives, and where each result
-    /// is left.
+    /// is left (with and without an active local frame).
     arrive: Vec<Loc>,
     leave: Vec<Loc>,
+    leave_no_frame: Vec<Loc>,
     /// The registers a call does not change that the function uses, and
     /// where it keeps what they held.
     saved: Vec<(Reg, u32)>,
+    /// Base offset in the frame for caller-saved call spill slots.
+    call_save_base: u32,
+    /// Shrink-wrapping plan for frame and callee-saved register placement.
+    plan: super::shrink_wrap::Plan,
+    /// Whether the local frame is currently active at the emission point.
+    frame_active: std::cell::Cell<bool>,
     labels: Vec<usize>,
     /// Which instructions are folded into the store that reads them.
     folded: Vec<Vec<Folded>>,
@@ -1591,6 +1601,22 @@ fn function<S: System>(
     unwinding: Option<Unwinding>,
 ) -> (u32, Vec<(usize, usize)>) {
     let orig_f = f;
+    let allow_caller_save = unwinding.is_none()
+        || !orig_f.blocks.iter().any(|b| {
+            b.instructions.iter().any(|i| {
+                matches!(
+                    i.op,
+                    Op::System {
+                        call: Call::Unwinding,
+                        ..
+                    }
+                )
+            })
+        });
+    let is_cold = |op: &Op| match op {
+        Op::Call { function, .. } => program.functions[*function].cold,
+        _ => false,
+    };
     let (f_owned, constants, folded, allocation) = {
         let mut excluded: std::collections::HashSet<(Constant, Type)> =
             std::collections::HashSet::new();
@@ -1612,7 +1638,8 @@ fn function<S: System>(
                 },
             );
             let held = held(&cand, &constants, Some(&folded), &hoisted);
-            let allocation = alloc::allocate_kinds(&cand, KINDS, &held);
+            let allocation =
+                alloc::allocate_kinds_splitting(&cand, KINDS, &held, allow_caller_save, is_cold);
             let mut spilled_any = false;
             if excluded.is_empty() {
                 for block in &cand.blocks {
@@ -1639,6 +1666,22 @@ fn function<S: System>(
     // kept in the frame.
     let mut frames: Vec<Option<u32>> = vec![None; f.types.len()];
     let mut spilled_to = below + allocation.frame;
+    let call_save_base = if allocation.call_save_frame > 0 {
+        let align = if allocation.call_saves.iter().any(|cs| {
+            cs.regs
+                .iter()
+                .any(|(_, ty, _)| matches!(ty, Type::Vector(_)))
+        }) {
+            16
+        } else {
+            8
+        };
+        let at = round_up(spilled_to, align);
+        spilled_to = at + allocation.call_save_frame;
+        at
+    } else {
+        0
+    };
     for block in &f.blocks {
         for i in &block.instructions {
             if let Op::Frame { bytes } = i.op {
@@ -1692,12 +1735,38 @@ fn function<S: System>(
     // than a multiple of 16.
     let total = round_up(saved_from + 8 * allocation.saved.len() as u32, 16) + 8;
     let area = call_area(f, passed);
-    let in_caller = |places: &[Passed], types: &[Type]| -> Vec<Loc> {
-        passing(places, types, total + 8 + S::RESERVED)
+    let entry_has_preds = f.blocks.iter().any(|b| b.end.successors().any(|s| s == 0));
+    let mut caller_frame: Vec<Option<u32>> = vec![None; f.types.len()];
+    let mut caller_frame_param = vec![false; f.types.len()];
+    if !entry_has_preds {
+        for (p, placed) in f.blocks[0].params.iter().zip(&area.params) {
+            if let Passed::Frame(at) = *placed
+                && matches!(allocation.homes[p.0], Home::Frame(_))
+            {
+                caller_frame[p.0] = Some(8 + S::RESERVED + at);
+                caller_frame_param[p.0] = true;
+            }
+        }
+    }
+    let landing_blocks: Vec<usize> = landing_of_call.values().map(|j| j.block).collect();
+    let plan = super::shrink_wrap::plan(
+        f,
+        &allocation,
+        &caller_frame_param,
+        false,
+        through_at.is_some(),
+        unwinding.is_some(),
+        &landing_blocks,
+        &is_cold,
+    );
+    let in_caller = |places: &[Passed], types: &[Type], with_frame: bool| -> Vec<Loc> {
+        let offset = if with_frame { total } else { 0 } + 8 + S::RESERVED;
+        passing(places, types, offset)
     };
     let params: Vec<Type> = f.blocks[0].params.iter().map(|v| f.types[v.0]).collect();
-    let arrive = in_caller(&area.params, &params);
-    let leave = in_caller(&area.results, &f.results);
+    let arrive = in_caller(&area.params, &params, plan.frame[0]);
+    let leave = in_caller(&area.results, &f.results, true);
+    let leave_no_frame = in_caller(&area.results, &f.results, false);
     let at = (allocation.homes.iter().enumerate())
         .map(|(v, home)| match home {
             Home::Register(r) if *r < HOMES.len() => Loc::Register(HOMES[*r]),
@@ -1742,9 +1811,14 @@ fn function<S: System>(
         frame: total,
         frames,
         at,
+        caller_frame,
         arrive,
         leave,
+        leave_no_frame,
         saved,
+        call_save_base,
+        plan,
+        frame_active: std::cell::Cell::new(false),
         labels,
         folded,
         branches_on_compare,
@@ -1754,13 +1828,13 @@ fn function<S: System>(
         scratch: std::cell::RefCell::new([None; 3]),
         system: std::marker::PhantomData,
     };
-    if S::STACK_BY_PAGE && total > PAGE {
-        asm.reserve_stack_by_page(total);
-    } else {
-        asm.reserve_stack(total);
+    if w.plan.frame[0] {
+        w.take_frame(asm);
     }
-    for (r, at) in &w.saved {
-        asm.store(Place::Frame(*at), *r, 8);
+    for (k, (r, at)) in w.saved.iter().enumerate() {
+        if w.plan.regs[k][0] {
+            asm.store(Place::Frame(*at), *r, 8);
+        }
     }
     if let Some(at) = through_at {
         let given = f.blocks[0].params.iter().zip(&w.arrive).skip(1);
@@ -1783,7 +1857,7 @@ fn function<S: System>(
     // frame when there are more than registers.
     let moves: Vec<Move<Loc>> = (f.blocks[0].params.iter().zip(&w.arrive))
         .map(|(p, from)| Move {
-            to: w.at[p.0],
+            to: w.loc(*p),
             from: *from,
             width: w.width(*p),
         })
@@ -1791,8 +1865,11 @@ fn function<S: System>(
     w.run(asm, &moves);
     let mut entries: Vec<WayIn> = Vec::new();
     let mut sites: Vec<(usize, usize)> = Vec::new();
+    let mut cs_idx = 0usize;
     for (b, block) in f.blocks.iter().enumerate() {
         asm.bind(w.labels[b]);
+        w.frame_active.set(w.plan.frame[b]);
+        w.scratch.borrow_mut().fill(None);
         let made = block.instructions.len() - usize::from(w.branches_on_compare[b]);
         let mut fused = false;
         for (i, instruction) in block.instructions[..made].iter().enumerate() {
@@ -1847,9 +1924,20 @@ fn function<S: System>(
                 ))
             .then(|| (asm.label(), asm.label()));
             w.site.set(op_site);
+            let cs = allocation
+                .call_saves
+                .get(cs_idx)
+                .filter(|cs| cs.block == b && cs.instruction == i);
+            if let Some(cs) = cs {
+                cs_idx += 1;
+                w.save_call_regs(asm, cs);
+            }
             match i.checked_sub(1).filter(|j| w.before_choice[b][*j]) {
                 Some(j) => w.choice(asm, &block.instructions[j], instruction),
                 None => w.instruction(asm, &instruction.results, &instruction.op),
+            }
+            if let Some(cs) = cs {
+                w.restore_call_regs(asm, cs);
             }
             // The return address of a call that a landing follows is where the
             // unwinder finds the landing from.
@@ -1891,13 +1979,14 @@ fn function<S: System>(
             asm.mov_imm(R11, kind);
         }
         asm.bind(entry);
+        w.frame_active.set(true);
         asm.store(
             Place::Frame(fail_at.expect("a frame has room for it")),
             R11,
             8,
         );
         // The landing is given what the jump of the choice gives it.
-        w.jump(asm, &landing, usize::MAX);
+        w.jump(asm, landing.block, &landing, usize::MAX);
         if let Some(after) = after {
             sites.push((after, entry));
         }
@@ -1937,7 +2026,7 @@ fn function<S: System>(
         asm.mov32(RCX, total);
         asm.ret();
     }
-    (total, sites)
+    (if w.plan.uses_frame { total } else { 0 }, sites)
 }
 
 /// The routine a failure calls, with the failure in r11. It goes up the frames
@@ -2415,10 +2504,67 @@ impl<S: System> Writer<'_, S> {
         }
     }
 
+    fn loc(&self, v: impl std::borrow::Borrow<Value>) -> Loc {
+        let v = v.borrow().0;
+        if let Some(off) = self.caller_frame[v] {
+            Loc::Frame(
+                off + if self.frame_active.get() {
+                    self.frame
+                } else {
+                    0
+                },
+            )
+        } else {
+            self.at[v]
+        }
+    }
+
+    fn take_frame(&self, asm: &mut Asm) {
+        if S::STACK_BY_PAGE && self.frame > PAGE {
+            asm.reserve_stack_by_page(self.frame);
+        } else {
+            asm.reserve_stack(self.frame);
+        }
+        self.frame_active.set(true);
+        self.scratch.borrow_mut().fill(None);
+    }
+
+    fn release_frame(&self, asm: &mut Asm) {
+        asm.release_stack(self.frame);
+        self.frame_active.set(false);
+        self.scratch.borrow_mut().fill(None);
+    }
+
+    fn save_call_regs(&self, asm: &mut Asm, cs: &alloc::CallSave) {
+        for &(r, ty, off) in &cs.regs {
+            let place = Place::Frame(self.call_save_base + off);
+            if r < HOMES.len() {
+                asm.store(place, HOMES[r], 8);
+            } else if matches!(ty, Type::Vector(_)) {
+                asm.vector_store(place, FLOATS[r - HOMES.len()]);
+            } else {
+                asm.float_store(place, FLOATS[r - HOMES.len()], frame::size(ty));
+            }
+        }
+    }
+
+    fn restore_call_regs(&self, asm: &mut Asm, cs: &alloc::CallSave) {
+        for &(r, ty, off) in &cs.regs {
+            let place = Place::Frame(self.call_save_base + off);
+            if r < HOMES.len() {
+                asm.load(HOMES[r], 8, false, place);
+            } else if matches!(ty, Type::Vector(_)) {
+                asm.vector_load(FLOATS[r - HOMES.len()], place);
+            } else {
+                asm.float_load(FLOATS[r - HOMES.len()], frame::size(ty), place);
+            }
+        }
+    }
+
     /// A register that holds the value, with zeros above it: its own, or rax,
     /// rcx, or rdx, the one `tmp` says, with the value read into it.
     fn read(&self, asm: &mut Asm, tmp: Reg, v: Value) -> Reg {
-        match self.at[v.0] {
+        match self.loc(v) {
             Loc::Register(r) => r,
             Loc::Frame(at) => {
                 self.load_frame(asm, tmp, self.width(v), at);
@@ -2434,13 +2580,13 @@ impl<S: System> Writer<'_, S> {
 
     /// Reads the value into the register, with zeros above it.
     fn read_into(&self, asm: &mut Asm, rd: Reg, v: Value) {
-        self.copy(asm, Loc::Register(rd), self.at[v.0], self.width(v));
+        self.copy(asm, Loc::Register(rd), self.loc(v), self.width(v));
     }
 
     /// Reads the value into the register, extended as a signed number.
     fn read_signed_into(&self, asm: &mut Asm, rd: Reg, v: Value) {
         let width = self.width(v);
-        match self.at[v.0] {
+        match self.loc(v) {
             Loc::Register(r) if width == 8 => {
                 if r != rd {
                     asm.mov(rd, r);
@@ -2459,7 +2605,7 @@ impl<S: System> Writer<'_, S> {
     /// A register that holds the value extended as a signed number: its own
     /// when it takes 64 bits, and otherwise `tmp`.
     fn read_signed(&self, asm: &mut Asm, tmp: Reg, v: Value) -> Reg {
-        match self.at[v.0] {
+        match self.loc(v) {
             Loc::Register(r) if self.width(v) == 8 => r,
             _ => {
                 self.read_signed_into(asm, tmp, v);
@@ -2471,7 +2617,7 @@ impl<S: System> Writer<'_, S> {
     /// The register to work out a result in: its own, unless that is one of
     /// the registers `avoid` that the work still reads, and then rax.
     fn target(&self, v: Value, avoid: &[Reg]) -> Reg {
-        match self.at[v.0] {
+        match self.loc(v) {
             Loc::Register(r) if !avoid.contains(&r) => r,
             _ => RAX,
         }
@@ -2485,7 +2631,7 @@ impl<S: System> Writer<'_, S> {
     /// any scratch-cache hit on `v`'s frame slot also ignores upper bits.
     fn finish(&self, asm: &mut Asm, v: Value, r: Reg, extended: bool) {
         let width = self.width(v);
-        match self.at[v.0] {
+        match self.loc(v) {
             Loc::Frame(at) => self.store_frame(asm, at, r, width, extended),
             Loc::Register(h) if extended || width == 8 || !self.narrow.needs_zext[v.0] => {
                 if h != r {
@@ -2516,7 +2662,7 @@ impl<S: System> Writer<'_, S> {
     /// The operand an instruction of floats reads for the value: its register,
     /// or its place in the frame.
     fn float_operand(&self, v: Value) -> Rm {
-        match self.at[v.0] {
+        match self.loc(v) {
             Loc::Xmm(r) => Rm::Reg(r),
             Loc::Frame(at) => Rm::Place(Place::Frame(at)),
             _ => unreachable!("a float is in a register of floats or in the frame"),
@@ -2538,7 +2684,7 @@ impl<S: System> Writer<'_, S> {
     /// The register of floats to work a result out in: its own, unless that is
     /// one of those `avoid`, and then xmm15.
     fn float_target(&self, v: Value, avoid: &[Reg]) -> Reg {
-        match self.at[v.0] {
+        match self.loc(v) {
             Loc::Xmm(r) if !avoid.contains(&r) => r,
             _ => XMM15,
         }
@@ -2546,7 +2692,7 @@ impl<S: System> Writer<'_, S> {
 
     /// Puts the float, which is in `r`, in the home of the value.
     fn float_finish(&self, asm: &mut Asm, v: Value, r: Reg) {
-        match self.at[v.0] {
+        match self.loc(v) {
             Loc::Xmm(h) => {
                 if h != r {
                     asm.movaps(h, r);
@@ -2559,7 +2705,7 @@ impl<S: System> Writer<'_, S> {
 
     /// Reads the bits of the float into `rd`, with zeros above them.
     fn float_bits_into(&self, asm: &mut Asm, rd: Reg, v: Value) {
-        match self.at[v.0] {
+        match self.loc(v) {
             Loc::Xmm(r) => asm.bits_from_float(rd, self.width(v), r),
             Loc::Frame(at) => self.load_frame(asm, rd, self.width(v), at),
             _ => unreachable!("a float is in a register of floats or in the frame"),
@@ -2569,7 +2715,7 @@ impl<S: System> Writer<'_, S> {
     /// Puts the bits of a float, which are in `r` with zeros above, in the home
     /// of the value.
     fn float_finish_bits(&self, asm: &mut Asm, v: Value, r: Reg) {
-        match self.at[v.0] {
+        match self.loc(v) {
             Loc::Xmm(h) => asm.float_from_bits(h, self.width(v), r),
             Loc::Frame(at) => self.store_frame(asm, at, r, self.width(v), true),
             _ => unreachable!("a float is in a register of floats or in the frame"),
@@ -2579,7 +2725,7 @@ impl<S: System> Writer<'_, S> {
     /// Writes the float to the place, through rcx when it is in the frame.
     fn float_store(&self, asm: &mut Asm, to: Place, value: Value) {
         let width = self.width(value);
-        match self.at[value.0] {
+        match self.loc(value) {
             Loc::Xmm(r) => asm.float_store(to, r, width),
             Loc::Frame(at) => {
                 self.load_frame(asm, RCX, width, at);
@@ -2600,7 +2746,7 @@ impl<S: System> Writer<'_, S> {
         };
         // A sum and a product give the same bits whichever way round, so the
         // one that is in the register of the result is the first.
-        let (a, b) = match (op, self.at[a.0], self.at[b.0], self.at[result.0]) {
+        let (a, b) = match (op, self.loc(a), self.loc(b), self.loc(result)) {
             (FloatBinary::Add | FloatBinary::Mul, from, Loc::Xmm(x), Loc::Xmm(h))
                 if x == h && from != Loc::Xmm(h) =>
             {
@@ -2610,7 +2756,7 @@ impl<S: System> Writer<'_, S> {
         };
         let second = self.float_operand(b);
         let avoid = match second {
-            Rm::Reg(r) if self.at[a.0] != Loc::Xmm(r) => vec![r],
+            Rm::Reg(r) if self.loc(a) != Loc::Xmm(r) => vec![r],
             _ => Vec::new(),
         };
         let t = self.float_target(result, &avoid);
@@ -2833,8 +2979,8 @@ impl<S: System> Writer<'_, S> {
         };
         let cond = self.flags(asm, compare);
         let extended = !self.narrow.choose_needs_zext[choose.results[0].0];
-        if let (Loc::Imm(n), Loc::Register(other)) = (self.at[then.0], self.at[otherwise.0])
-            && self.at[choose.results[0].0] != Loc::Register(other)
+        if let (Loc::Imm(n), Loc::Register(other)) = (self.loc(then), self.loc(otherwise))
+            && self.loc(choose.results[0]) != Loc::Register(other)
         {
             // The number goes to the result, and the other value is taken
             // when the condition does not hold.
@@ -2909,7 +3055,7 @@ impl<S: System> Writer<'_, S> {
         if matches!(ty, Type::Vector(_)) {
             return self.vector_write(asm, place, *value);
         }
-        match self.at[value.0] {
+        match self.loc(value) {
             Loc::Imm(n) => self.store_imm(asm, place, n, size(*ty), RCX),
             _ => {
                 let value = self.read(asm, RCX, *value);
@@ -2960,7 +3106,7 @@ impl<S: System> Writer<'_, S> {
                 let result = results[0];
                 let width = self.width(result);
                 let n = if width == 8 { *n } else { n & 0xffff_ffff };
-                match self.at[result.0] {
+                match self.loc(result) {
                     Loc::Xmm(h) if n == 0 => asm.float_zero(h),
                     Loc::Xmm(h) => {
                         asm.mov_imm(RAX, n);
@@ -3060,7 +3206,7 @@ impl<S: System> Writer<'_, S> {
                 asm.lea_displaced(t, Reg(4), at as i32);
                 self.finish(asm, results[0], t, true);
             }
-            Op::Constant(_) if matches!(self.at[results[0].0], Loc::Imm(_)) => {}
+            Op::Constant(_) if matches!(self.loc(results[0]), Loc::Imm(_)) => {}
             Op::Constant(c) => {
                 let result = results[0];
                 let t = self.target(result, &[]);
@@ -3136,7 +3282,7 @@ impl<S: System> Writer<'_, S> {
             }
             Op::Store { ty, address, value } => {
                 let address = self.read(asm, RAX, *address);
-                match self.at[value.0] {
+                match self.loc(value) {
                     Loc::Imm(n) => self.store_imm(asm, Place::At(address), n, size(*ty), RCX),
                     _ => {
                         let value = self.read(asm, RCX, *value);
@@ -3157,7 +3303,7 @@ impl<S: System> Writer<'_, S> {
                 let moves: Vec<Move<Loc>> = (args.iter().zip(&params))
                     .map(|(arg, to)| Move {
                         to: *to,
-                        from: self.at[arg.0],
+                        from: self.loc(arg),
                         width: self.width(*arg),
                     })
                     .collect();
@@ -3172,7 +3318,7 @@ impl<S: System> Writer<'_, S> {
                     .iter()
                     .zip(at_bottom(&area.results, &callee.results)))
                 .map(|(result, from)| Move {
-                    to: self.at[result.0],
+                    to: self.loc(result),
                     from,
                     width: self.width(*result),
                 })
@@ -3237,7 +3383,7 @@ impl<S: System> Writer<'_, S> {
                 let moves: Vec<Move<Loc>> = (args.iter().zip(text))
                     .map(|(arg, to)| Move {
                         to: Loc::Register(to),
-                        from: self.at[arg.0],
+                        from: self.loc(arg),
                         width: self.width(*arg),
                     })
                     .collect();
@@ -3258,7 +3404,7 @@ impl<S: System> Writer<'_, S> {
                 let moves: Vec<Move<Loc>> = (args.iter().zip(place))
                     .map(|(arg, to)| Move {
                         to: Loc::Register(to),
-                        from: self.at[arg.0],
+                        from: self.loc(arg),
                         width: self.width(*arg),
                     })
                     .collect();
@@ -3273,7 +3419,7 @@ impl<S: System> Writer<'_, S> {
                 let moves: Vec<Move<Loc>> = (args.iter().zip([RDI, RSI]))
                     .map(|(arg, to)| Move {
                         to: Loc::Register(to),
-                        from: self.at[arg.0],
+                        from: self.loc(arg),
                         width: self.width(*arg),
                     })
                     .collect();
@@ -3289,7 +3435,7 @@ impl<S: System> Writer<'_, S> {
                 let moves: Vec<Move<Loc>> = (args.iter().zip(words))
                     .map(|(arg, to)| Move {
                         to: Loc::Register(to),
-                        from: self.at[arg.0],
+                        from: self.loc(arg),
                         width: self.width(*arg),
                     })
                     .collect();
@@ -3361,8 +3507,8 @@ impl<S: System> Writer<'_, S> {
             // An operation that gives the same either way round takes the
             // register the result is in as its first value.
             let swap = op != Binary::Sub
-                && matches!(self.at[b.0], Loc::Register(_))
-                && self.at[b.0] == self.at[result.0];
+                && matches!(self.loc(b), Loc::Register(_))
+                && self.loc(b) == self.loc(result);
             let (a, b) = if swap { (b, a) } else { (a, b) };
             let b = self.read(asm, RCX, b);
             let t = self.target(result, &[b]);
@@ -3494,7 +3640,7 @@ impl<S: System> Writer<'_, S> {
             }
             Binary::Mul if immediate.is_some() => {
                 let t = self.target(result, &[]);
-                match self.at[a.0] {
+                match self.loc(a) {
                     Loc::Frame(at) if wide => {
                         asm.imul_memory_imm(t, Place::Frame(at), immediate.unwrap());
                     }
@@ -3558,8 +3704,8 @@ impl<S: System> Writer<'_, S> {
                 // the register the result is in as its first value, so that
                 // the result needs no move.
                 let swap = !matches!(op, Binary::Sub)
-                    && matches!(self.at[b.0], Loc::Register(_))
-                    && self.at[b.0] == self.at[result.0];
+                    && matches!(self.loc(b), Loc::Register(_))
+                    && self.loc(b) == self.loc(result);
                 let (a, b) = if swap { (b, a) } else { (a, b) };
                 let b = self.read(asm, RCX, b);
                 let t = self.target(result, &[b]);
@@ -3602,20 +3748,20 @@ impl<S: System> Writer<'_, S> {
         };
         let held = self.immediate(&Op::Compare { op: *op, a, b });
         // An integer of 8 bytes in the frame is compared where it is.
-        let in_frame = |v: Value| match self.at[v.0] {
+        let in_frame = |v: Value| match self.loc(v) {
             Loc::Frame(at) if self.width(v) == 8 => Some(Place::Frame(at)),
             _ => None,
         };
         match (in_frame(a), held, in_frame(b)) {
             (Some(at), Some(n), _) => asm.cmp_memory_imm(at, n),
-            (Some(at), None, _) if matches!(self.at[b.0], Loc::Register(_)) => {
-                let Loc::Register(rb) = self.at[b.0] else {
+            (Some(at), None, _) if matches!(self.loc(b), Loc::Register(_)) => {
+                let Loc::Register(rb) = self.loc(b) else {
                     unreachable!()
                 };
                 asm.with_memory(0x39, rb, at);
             }
-            (None, None, Some(at)) if matches!(self.at[a.0], Loc::Register(_)) => {
-                let Loc::Register(ra) = self.at[a.0] else {
+            (None, None, Some(at)) if matches!(self.loc(a), Loc::Register(_)) => {
+                let Loc::Register(ra) = self.loc(a) else {
                     unreachable!()
                 };
                 asm.with_memory(0x3b, ra, at);
@@ -3647,58 +3793,101 @@ impl<S: System> Writer<'_, S> {
         let target = &self.f.blocks[jump.block];
         (jump.args.iter().zip(&target.params))
             .map(|(from, to)| Move {
-                to: self.at[to.0],
-                from: self.at[from.0],
+                to: self.loc(to),
+                from: self.loc(from),
                 width: self.width(*to),
             })
             .collect()
     }
 
-    /// Makes the jump: gives the block its parameters as if all were copied
-    /// at once, and goes there, unless it is the next block.
-    fn jump(&self, asm: &mut Asm, jump: &crate::scalar::Jump, next: usize) {
+    /// Makes the jump: transitions frame/saved registers, gives the block its
+    /// parameters as if all were copied at once, and goes there, unless it is
+    /// the next block.
+    fn jump(&self, asm: &mut Asm, from: usize, jump: &crate::scalar::Jump, next: usize) {
+        let to = jump.block;
+        self.frame_active.set(self.plan.frame[from]);
+        self.scratch.borrow_mut().fill(None);
+        let entering_frame = !self.plan.frame[from] && self.plan.frame[to];
+        let leaving_frame = self.plan.frame[from] && !self.plan.frame[to];
+        let any_save =
+            (0..self.saved.len()).any(|k| !self.plan.regs[k][from] && self.plan.regs[k][to]);
+        if entering_frame || any_save {
+            asm.note_place(self.exit);
+        }
+        if entering_frame {
+            self.take_frame(asm);
+        }
+        for (k, (r, at)) in self.saved.iter().enumerate() {
+            if !self.plan.regs[k][from] && self.plan.regs[k][to] {
+                asm.store(Place::Frame(*at), *r, 8);
+            }
+        }
         self.run(asm, &self.jump_moves(jump));
+        let any_restore =
+            (0..self.saved.len()).any(|k| self.plan.regs[k][from] && !self.plan.regs[k][to]);
+        if any_restore || leaving_frame {
+            asm.note_place(self.exit);
+        }
+        for (k, (r, at)) in self.saved.iter().enumerate() {
+            if self.plan.regs[k][from] && !self.plan.regs[k][to] {
+                asm.load(*r, 8, false, Place::Frame(*at));
+            }
+        }
+        if leaving_frame {
+            self.release_frame(asm);
+        }
         if jump.block != next {
             asm.jmp(self.labels[jump.block]);
         }
     }
 
     /// Makes the first jump, or the second when the flags say the condition
-    /// holds. A jump that gives its block nothing to move is the branch
-    /// itself, so the code is one branch and the code of the other jump.
-    fn branch(&self, asm: &mut Asm, cond: u8, jumps: &[crate::scalar::Jump], next: usize) {
+    /// holds. A jump that gives its block nothing to move and has no
+    /// shrink-wrap transition is the branch itself, so the code is one branch
+    /// and the code of the other jump.
+    fn branch(
+        &self,
+        asm: &mut Asm,
+        from: usize,
+        cond: u8,
+        jumps: &[crate::scalar::Jump],
+        next: usize,
+    ) {
         let [no, yes] = jumps else { unreachable!() };
+        self.frame_active.set(self.plan.frame[from]);
         let (moves_no, moves_yes) = (self.jump_moves(no), self.jump_moves(yes));
-        let (free_no, free_yes) = (moves::is_empty(&moves_no), moves::is_empty(&moves_yes));
+        let free_no = moves::is_empty(&moves_no) && !self.plan.edge_has_transition(from, no.block);
+        let free_yes =
+            moves::is_empty(&moves_yes) && !self.plan.edge_has_transition(from, yes.block);
         if free_no && (!free_yes || yes.block == next) {
             asm.jcc(cond ^ 1, self.labels[no.block]);
-            self.jump(asm, yes, next);
+            self.jump(asm, from, yes, next);
         } else if free_yes {
             asm.jcc(cond, self.labels[yes.block]);
-            self.jump(asm, no, next);
+            self.jump(asm, from, no, next);
         } else {
             let skip = asm.label();
             asm.jcc(cond, skip);
-            self.jump(asm, no, usize::MAX);
+            self.jump(asm, from, no, usize::MAX);
             asm.bind(skip);
-            self.jump(asm, yes, next);
+            self.jump(asm, from, yes, next);
         }
     }
 
     fn end(&self, asm: &mut Asm, block: usize) {
         let next = block + 1;
         match &self.f.blocks[block].end {
-            End::Jump(jump) => self.jump(asm, jump, next),
+            End::Jump(jump) => self.jump(asm, block, jump, next),
             End::Switch { on, jumps } if self.branches_on_compare[block] => {
                 let compare = self.f.blocks[block].instructions.last().unwrap();
                 debug_assert_eq!(compare.results.last(), Some(on));
                 let cond = self.flags(asm, compare);
-                self.branch(asm, cond, jumps, next);
+                self.branch(asm, block, cond, jumps, next);
             }
             End::Switch { on, jumps } if jumps.len() == 2 => {
                 let on = self.read(asm, RAX, *on);
                 asm.cmp_imm8(on, 0);
-                self.branch(asm, NE, jumps, next);
+                self.branch(asm, block, NE, jumps, next);
             }
             End::Switch { on, jumps } if jumps.len() >= super::branch::TABLE => {
                 // The number is the place of an entry of a table, which
@@ -3708,8 +3897,10 @@ impl<S: System> Writer<'_, S> {
                 let on = self.read(asm, RAX, *on);
                 let table = asm.label();
                 asm.jump_through(on, table);
-                let moves_nothing =
-                    |jump: &crate::scalar::Jump| moves::is_empty(&self.jump_moves(jump));
+                let moves_nothing = |jump: &crate::scalar::Jump| {
+                    moves::is_empty(&self.jump_moves(jump))
+                        && !self.plan.edge_has_transition(block, jump.block)
+                };
                 let entries: Vec<usize> = (jumps.iter())
                     .map(|jump| {
                         if moves_nothing(jump) {
@@ -3725,7 +3916,7 @@ impl<S: System> Writer<'_, S> {
                     if !moves_nothing(jump) {
                         asm.bind(entries[i]);
                         let falls = if Some(i) == last { next } else { usize::MAX };
-                        self.jump(asm, jump, falls);
+                        self.jump(asm, block, jump, falls);
                     }
                 }
             }
@@ -3749,24 +3940,34 @@ impl<S: System> Writer<'_, S> {
                     } else {
                         usize::MAX
                     };
-                    self.jump(asm, jump, falls);
+                    self.jump(asm, block, jump, falls);
                     asm.bind(skip);
                 }
             }
             End::Return(values) => {
                 asm.note_place(self.exit);
-                let moves: Vec<Move<Loc>> = (values.iter().zip(&self.leave))
+                self.frame_active.set(self.plan.frame[block]);
+                let leave = if self.plan.frame[block] {
+                    &self.leave
+                } else {
+                    &self.leave_no_frame
+                };
+                let moves: Vec<Move<Loc>> = (values.iter().zip(leave))
                     .map(|(value, to)| Move {
                         to: *to,
-                        from: self.at[value.0],
+                        from: self.loc(*value),
                         width: self.width(*value),
                     })
                     .collect();
                 self.run(asm, &moves);
-                for (r, at) in &self.saved {
-                    asm.load(*r, 8, false, Place::Frame(*at));
+                for (k, (r, at)) in self.saved.iter().enumerate() {
+                    if self.plan.regs[k][block] {
+                        asm.load(*r, 8, false, Place::Frame(*at));
+                    }
                 }
-                asm.release_stack(self.frame);
+                if self.plan.frame[block] {
+                    self.release_frame(asm);
+                }
                 asm.ret();
             }
         }
