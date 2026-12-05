@@ -15,14 +15,160 @@ pub struct Sides {
   pub right: str
 }
 
-// The check of a test, which gives `.ok(())` when `check` gives `true`. The
-// compiler writes each call in its place, with the check written in braces
-// after it, as code that says where the call is and what each side of a
-// comparison was, so this body is never what a call runs.
-pub fn expect(check: fn() -> bool) -> Result[(), Failed] {
-  if check() {
-    .ok(())
-  } else {
-    .err(Failed(path: "", line: 0, column: 0, check: "", sides: .none))
+// The check of a test, which gives `.ok(())` when `check` gives `true`, and
+// otherwise a `Failed` reporting the call site, check text, and (for the six
+// comparison operators) both sides via `Repr`.
+pub fn expect(check: Code[fn() -> bool]) -> Code[Result[(), Failed]] {
+  if __code_kind(check) != "fn" {
+    return __code_error("`expect` is given its check in braces after it, as one expression")
+  }
+  body: Code[bool] = __code_cast(__code_fn_body(check))
+  if __code_kind(body) == "bind" {
+    return __code_error("`expect` is given its check in braces after it, as one expression")
+  }
+  path: Code[str] = __code_cast(__code_call_path())
+  line: Code[Nat] = __code_cast(__code_call_line())
+  column: Code[Nat] = __code_cast(__code_call_column())
+  text: Code[str] = __code_cast(__code_source(check))
+  match body {
+    code { run(a) == run(b) } {
+      code {
+        left = run(a)
+        right = run(b)
+        res: Result[(), Failed] = if left == right {
+          .ok(())
+        } else {
+          .err(Alloc {
+            Failed(
+              path: run(path),
+              line: run(line),
+              column: run(column),
+              check: run(text),
+              sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(right))),
+            )
+          })
+        }
+        res
+      }
+    }
+    code { run(a) != run(b) } {
+      code {
+        left = run(a)
+        right = run(b)
+        res: Result[(), Failed] = if left != right {
+          .ok(())
+        } else {
+          .err(Alloc {
+            Failed(
+              path: run(path),
+              line: run(line),
+              column: run(column),
+              check: run(text),
+              sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(right))),
+            )
+          })
+        }
+        res
+      }
+    }
+    code { run(a) < run(b) } {
+      code {
+        left = run(a)
+        right = run(b)
+        res: Result[(), Failed] = if left < right {
+          .ok(())
+        } else {
+          .err(Alloc {
+            Failed(
+              path: run(path),
+              line: run(line),
+              column: run(column),
+              check: run(text),
+              sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(right))),
+            )
+          })
+        }
+        res
+      }
+    }
+    code { run(a) <= run(b) } {
+      code {
+        left = run(a)
+        right = run(b)
+        res: Result[(), Failed] = if left <= right {
+          .ok(())
+        } else {
+          .err(Alloc {
+            Failed(
+              path: run(path),
+              line: run(line),
+              column: run(column),
+              check: run(text),
+              sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(right))),
+            )
+          })
+        }
+        res
+      }
+    }
+    code { run(a) > run(b) } {
+      code {
+        left = run(a)
+        right = run(b)
+        res: Result[(), Failed] = if left > right {
+          .ok(())
+        } else {
+          .err(Alloc {
+            Failed(
+              path: run(path),
+              line: run(line),
+              column: run(column),
+              check: run(text),
+              sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(right))),
+            )
+          })
+        }
+        res
+      }
+    }
+    code { run(a) >= run(b) } {
+      code {
+        left = run(a)
+        right = run(b)
+        res: Result[(), Failed] = if left >= right {
+          .ok(())
+        } else {
+          .err(Alloc {
+            Failed(
+              path: run(path),
+              line: run(line),
+              column: run(column),
+              check: run(text),
+              sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(right))),
+            )
+          })
+        }
+        res
+      }
+    }
+    _ {
+      code {
+        holds = run(body)
+        res: Result[(), Failed] = if holds {
+          .ok(())
+        } else {
+          .err(Alloc {
+            Failed(
+              path: run(path),
+              line: run(line),
+              column: run(column),
+              check: run(text),
+              sides: .none,
+            )
+          })
+        }
+        res
+      }
+    }
   }
 }

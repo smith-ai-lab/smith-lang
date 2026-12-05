@@ -960,7 +960,16 @@ impl<'a> Checker<'a> {
         let defs = self.defs;
         let sig = &defs.signatures[f];
         let name = &defs.file.functions[f].name;
-        let error = if !sig.scope.names.is_empty() && !name.starts_with("lambda@") {
+        let error = if code::is_code_fn(defs, sig) && !body.is_code_fn {
+            let short = name.split('@').next().unwrap_or(name);
+            Error::new(
+                pos,
+                format!(
+                    "`{short}` is a function over code checked at compile time and must be called directly, not passed as a function value"
+                ),
+            )
+            .with_fix(format!("call `{short}(...)` directly"))
+        } else if !sig.scope.names.is_empty() && !name.starts_with("lambda@") {
             Error::unsupported(pos, "passing a function with type parameters as a value")
         } else if sig.params.iter().any(|(_, t)| t.holds_fn()) {
             Error::unsupported(pos, "passing a function that takes a function as a value")

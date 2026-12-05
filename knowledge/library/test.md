@@ -2,10 +2,7 @@
 type: specification
 title: Test
 description: std.test, with expect, the check of a test, and Failed and Sides, which say where a check failed and what each side of a comparison was.
-status: partial
-built:
-  - "`std.test` with `expect`, `Failed`, and `Sides`, as this page says"
-  - "not `expect` declared as a function over code: it is declared `fn expect(check: fn() -> bool) -> Result[(), Failed]`, and the compiler writes out each call with its check in braces after it, which is the only call it accepts"
+status: built
 ---
 
 # Test

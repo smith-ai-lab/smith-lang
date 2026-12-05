@@ -6,8 +6,8 @@ status: partial
 built:
   - "`std.sql` with `pub effect Sql` (`query`, `execute`, `begin`, `commit`, `rollback`), linear `Tx` (`without Copy` and `without Discard`), `make_tx`, `tx_id`, `release_tx`, and `transaction`"
   - "typed `|>` query builder (`table`, `from`, `where`, `order_by`, `limit`, `all`, `one`, `insert`, `delete`) over plain row structs using `Serialize` and `Deserialize`"
-  - "compile-time typechecking and lowering of `sql.where` predicates (`u.field`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `and`, `or`, `not`, literals, `.none`, and outer-scope captured variables bound as `Value` parameters) and `sql.order_by` projections (`{ u -> u.field }`), with compile-time refusal of unsupported expressions"
-  - "parameterized `Fragment` escape hatch (`fragment`, `sql_text`, `param`, `append_fragment`, `query_fragment`, `exec_fragment`) refusing dynamic or interpolated SQL strings at compile time"
+  - "pure-Smith `Code[T]` compile-time predicate and projection lowering in `sql.where` (`u.field`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `and`, `or`, `not`, literals, `.none`, and outer-scope captured variables bound as `Value` parameters) and `sql.order_by` (`{ u -> u.field }`), with compile-time refusal of unsupported expressions"
+  - "parameterized `Fragment` escape hatch (`fragment`, `sql_text` as pure-Smith `Code[T]` functions refusing dynamic or interpolated SQL strings at compile time, plus `param`, `append_fragment`, `query_fragment`, `exec_fragment`)"
   - "single pure-Smith `<Fs>`-backed storage and query engine: `open(path)` persists to `path` over `<Fs, Alloc>` (initializing empty if missing, persisting standalone writes and outermost transaction commits, rejecting corrupted or truncated files cleanly), and `memory` runs the same `<Fs>`-backed engine in a private `fs.memory` scoped inside its `<Sql>` handler operations without intercepting the caller's `<Fs>`; plus `render_sqlite` (`?`) and `render_postgres` (`$1, $2, ...`) dialect renderers"
 ---
 
@@ -80,7 +80,7 @@ A custom handler creates a `Tx` with `make_tx(id)`, inspects it with `tx_id(tx)`
 
 ## Compile-time predicate and projection lowering
 
-Predicates passed to `sql.where` and column projections passed to `sql.order_by` are checked and lowered at **compile time**:
+`sql.where` and `sql.order_by` are ordinary [functions over code](../language/code.md) over `Code[T]`, so predicates and column projections are checked and lowered at **compile time**:
 
 - Smith's normal typechecker checks the lambda against `Row`: unknown columns (`u.missing`), mismatched operand types (`u.age >= "oops"`), and non-boolean predicates are refused as ordinary type errors.
 - Supported predicate expressions are lowered into structured `sql.Expr` values at compile time:

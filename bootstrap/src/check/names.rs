@@ -29,6 +29,9 @@ pub(super) struct Resolution {
     /// What the entry file (module 0) lists from other modules:
     /// `written_in_entry -> (home_module_number, original_name)`.
     pub(super) entry_imports: super::Map<String, (usize, String)>,
+    /// File label and optional source text for each module number (entry module 0
+    /// stores `None` for the text, using `File::text`).
+    pub(super) sources: super::Map<usize, (String, Option<String>)>,
 }
 
 /// What each module imports, by the module's number.
