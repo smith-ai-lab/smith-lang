@@ -150,15 +150,15 @@ fn overlap(a: &Ty, b: &Ty, sol: &mut Vec<Option<Ty>>) -> bool {
 }
 
 /// What a type parameter must implement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Bound {
     None,
-    /// A trait, by its place in the file's traits.
-    Trait(usize),
-    /// `Copy`, which every value of the type parameter may be given.
-    Copy,
+    /// A trait requirement, parameterized or plain.
+    Trait(Requirement),
+    /// `Copy`, which every value of the given type parameter may be given.
+    Copy(usize),
     /// `Discard`, in the same way.
-    Discard,
+    Discard(usize),
     /// A bound already reported as a mistake.
     Invalid,
 }
@@ -169,6 +169,10 @@ pub(super) enum Bound {
 pub(super) struct Requirement {
     pub(super) of: usize,
     pub(super) types: Vec<Ty>,
+    /// Whether `out` positions in `types` were written (or filled by trait
+    /// defaults) rather than duplicated from a one-type shorthand such as
+    /// `F: Function` or `requires Function[F]`.
+    pub(super) check_outs: bool,
 }
 
 /// An implementation that can be used: its trait, its type parameters,
@@ -423,9 +427,13 @@ pub(super) fn impl_info(defs: &Defs, im: &crate::parser::Impl) -> Option<ImplInf
     if args.contains(&Ty::Unknown) {
         return None;
     }
-    // Each type parameter must be chosen by the types that are not `out`.
-    let chosen = (0..scope.names.len())
-        .all(|p| (args.iter().zip(&defs.outs[of])).any(|(a, out)| !out && a.mentions(p)));
+    // Each type parameter must be chosen by the types that are not `out`, or
+    // determined through an `out` position of a bound or `requires` line.
+    let mut known: Vec<bool> = (0..scope.names.len())
+        .map(|p| (args.iter().zip(&defs.outs[of])).any(|(a, out)| !out && a.mentions(p)))
+        .collect();
+    defs.determine_by_outs(&scope.requires, &mut known);
+    let chosen = known.iter().all(|&k| k);
     let fns = (t.functions.iter())
         .map(|f| {
             im.functions
@@ -514,6 +522,22 @@ fn collect_params(ty: &Ty, out: &mut [bool]) {
             }
         }
         _ => {}
+    }
+}
+
+/// Whether every type parameter occurring inside `ty` is already marked in `known`.
+fn all_params_known(ty: &Ty, known: &[bool]) -> bool {
+    match ty {
+        Ty::Param(p) => *p >= known.len() || known[*p],
+        Ty::Struct(_, args)
+        | Ty::Enum(_, args)
+        | Ty::Tuple(args)
+        | Ty::List(args)
+        | Ty::Slice(args)
+        | Ty::Array(args, _)
+        | Ty::Matrix(args, _)
+        | Ty::Fn(args) => args.iter().all(|a| all_params_known(a, known)),
+        _ => true,
     }
 }
 
@@ -635,7 +659,7 @@ fn generics_written(generics: &[Generic]) -> String {
     }
     let each: Vec<String> = (generics.iter())
         .map(|g| match &g.bound {
-            Some(b) => format!("{}: {}", g.name, b.name),
+            Some(b) => format!("{}: {}", g.name, b.written()),
             None => g.name.clone(),
         })
         .collect();
@@ -697,23 +721,121 @@ impl<'a> Defs<'a> {
             .collect()
     }
 
-    /// What a bound requires. Mistakes go in `errors`.
-    pub(super) fn bound(&self, bound: &Option<Type>, errors: &mut Vec<Error>) -> Bound {
+    /// What a bound on type parameter `param` requires, among the type
+    /// parameters of `scope`. Mistakes go in `errors`.
+    pub(super) fn bound(
+        &self,
+        param: usize,
+        bound: &Option<Type>,
+        scope: &Scope,
+        errors: &mut Vec<Error>,
+    ) -> Bound {
         let Some(t) = bound else {
             return Bound::None;
         };
         let name = t.name.as_str();
-        let error = if !t.args.is_empty() {
-            Error::unsupported(t.args[0].pos, "a bound with type arguments")
-        } else if name == "Copy" || name == "Discard" {
-            return if name == "Copy" {
-                Bound::Copy
+        if name.is_empty() {
+            errors.push(Error::new(t.pos, "this is not a trait"));
+            return Bound::Invalid;
+        }
+        if name == "Copy" || name == "Discard" {
+            let target = if t.args.is_empty() {
+                param
+            } else if t.args.len() != 1 {
+                errors.push(Error::new(
+                    t.pos,
+                    format!("`{name}` takes 1 type, and this gives {}", t.args.len()),
+                ));
+                return Bound::Invalid;
             } else {
-                Bound::Discard
+                let arg = &t.args[0];
+                if !arg.name.is_empty() && arg.args.is_empty() && arg.written() == arg.name {
+                    match scope.names.iter().position(|n| n == &arg.name) {
+                        Some(p) => p,
+                        None => {
+                            errors.push(Error::new(
+                                arg.pos,
+                                format!(
+                                    "`{name}` is asked of a type parameter, and `{}` is not one",
+                                    arg.name
+                                ),
+                            ));
+                            return Bound::Invalid;
+                        }
+                    }
+                } else {
+                    errors.push(Error::unsupported(
+                        arg.pos,
+                        &format!("`{name}` asked of anything but a type parameter"),
+                    ));
+                    return Bound::Invalid;
+                }
             };
-        } else if let Some(k) = self.trait_at(t.pos, name) {
-            return Bound::Trait(k);
-        } else if name == "Nat" || name == "Pos" {
+            return if name == "Copy" {
+                Bound::Copy(target)
+            } else {
+                Bound::Discard(target)
+            };
+        }
+        if let Some(of) = self.trait_at(t.pos, name) {
+            let tr = &self.file.traits[of];
+            let arity = self.outs[of].len();
+            let needed = tr.generics.iter().filter(|g| g.default.is_none()).count();
+            if t.args.is_empty() {
+                let mut types = vec![Ty::Param(param)];
+                if arity > 1 {
+                    if needed == 1 {
+                        self.fill_defaults(&tr.generics, &mut types);
+                    } else {
+                        types.resize(arity, Ty::Param(param));
+                    }
+                }
+                let check_outs = arity == 1 || needed == 1;
+                return Bound::Trait(Requirement {
+                    of,
+                    types,
+                    check_outs,
+                });
+            }
+            let valid_arity =
+                (t.args.len() >= needed && t.args.len() <= arity) || t.args.len() == 1;
+            if !valid_arity {
+                let takes = if needed == arity {
+                    count(arity, "type")
+                } else {
+                    format!("{needed} to {}", count(arity, "type"))
+                };
+                errors.push(Error::new(
+                    t.pos,
+                    format!("`{name}` takes {takes}, and this gives {}", t.args.len()),
+                ));
+                return Bound::Invalid;
+            }
+            let before = errors.len();
+            let mut types: Vec<Ty> = t
+                .args
+                .iter()
+                .map(|a| self.resolve(a, scope, errors))
+                .collect();
+            if errors.len() > before {
+                return Bound::Invalid;
+            }
+            let check_outs = if types.len() == arity {
+                true
+            } else if types.len() >= needed {
+                self.fill_defaults(&tr.generics, &mut types);
+                true
+            } else {
+                types = vec![types[0].clone(); arity];
+                false
+            };
+            return Bound::Trait(Requirement {
+                of,
+                types,
+                check_outs,
+            });
+        }
+        let error = if name == "Nat" || name == "Pos" {
             Error::unsupported(t.pos, "a size parameter")
         } else if TRAITS_NOT_BUILT.contains(&name) {
             Error::unsupported(t.pos, &format!("the trait `{name}`"))
@@ -809,14 +931,11 @@ impl<'a> Defs<'a> {
             aliases: Vec::new(),
         };
         for (p, g) in generics.iter().enumerate() {
-            match self.bound(&g.bound, &mut Vec::new()) {
+            match self.bound(p, &g.bound, &scope, &mut Vec::new()) {
                 Bound::None => {}
-                Bound::Copy => scope.copy[p] = true,
-                Bound::Discard => scope.discard[p] = true,
-                Bound::Trait(of) => scope.requires.push(Requirement {
-                    of,
-                    types: vec![Ty::Param(p); self.outs[of].len()],
-                }),
+                Bound::Copy(q) => scope.copy[q] = true,
+                Bound::Discard(q) => scope.discard[q] = true,
+                Bound::Trait(req) => scope.requires.push(req),
                 Bound::Invalid => scope.invalid[p] = true,
             }
         }
@@ -914,15 +1033,19 @@ impl<'a> Defs<'a> {
                     Expr::Tuple { items, .. } => items.iter().collect(),
                     one => vec![one],
                 };
+                let tr = &self.file.traits[of];
                 let arity = self.outs[of].len();
-                if given.len() != arity && given.len() != 1 {
+                let needed = tr.generics.iter().filter(|g| g.default.is_none()).count();
+                let valid_arity = (given.len() >= needed && given.len() <= arity) || given.len() == 1;
+                if !valid_arity {
+                    let takes = if needed == arity {
+                        count(arity, "type")
+                    } else {
+                        format!("{needed} to {}", count(arity, "type"))
+                    };
                     errors.push(Error::new(
                         *pos,
-                        format!(
-                            "`{name}` takes {}, and this gives {}",
-                            count(arity, "type"),
-                            given.len()
-                        ),
+                        format!("`{name}` takes {takes}, and this gives {}", given.len()),
                     ));
                     return None;
                 }
@@ -938,10 +1061,20 @@ impl<'a> Defs<'a> {
                 if errors.len() > before {
                     return None;
                 }
-                if types.len() == 1 {
+                let check_outs = if types.len() == arity {
+                    true
+                } else if types.len() >= needed {
+                    self.fill_defaults(&tr.generics, &mut types);
+                    true
+                } else {
                     types = vec![types[0].clone(); arity];
-                }
-                Some(Requirement { of, types })
+                    false
+                };
+                Some(Requirement {
+                    of,
+                    types,
+                    check_outs,
+                })
             })
             .collect()
     }
@@ -990,13 +1123,26 @@ impl<'a> Defs<'a> {
             if !fits {
                 continue;
             }
-            let Some(sol) = sol.into_iter().collect::<Option<Vec<Ty>>>() else {
-                continue;
-            };
+            if !info.scope.requires.is_empty() {
+                self.complete_outs_with(
+                    &info.scope.requires,
+                    &mut sol,
+                    scope,
+                    &mut Vec::new(),
+                    false,
+                );
+            }
             for r in &info.scope.requires {
-                let needed: Vec<Ty> = r.types.iter().map(|t| t.subst(&sol)).collect();
+                let needed: Vec<Ty> = r.types.iter().map(|t| t.solved(&sol)).collect();
+                if needed
+                    .iter()
+                    .zip(&self.outs[r.of])
+                    .any(|(t, out)| !out && t.unknown())
+                {
+                    continue;
+                }
                 if matches!(
-                    self.meets_types(r.of, &needed, scope, &mut Vec::new()),
+                    self.meets_requirement(r, &needed, scope, &mut Vec::new()),
                     Found::No
                 ) {
                     let because = self.blame(r.of, &needed, scope);
@@ -1088,19 +1234,28 @@ impl<'a> Defs<'a> {
             if !fits {
                 continue;
             }
-            if sol.iter().any(Option::is_none) {
-                return Found::Unknown;
-            }
             if info.scope.invalid.contains(&true) {
                 return Found::Unknown;
             }
             if !info.scope.requires.is_empty() {
                 self.widen_bounds_with(&info.scope.requires, &mut sol, scope, &[], stack);
+                if let Some(early) =
+                    self.complete_outs_with(&info.scope.requires, &mut sol, scope, stack, true)
+                {
+                    match early {
+                        Found::No => continue 'impls,
+                        other => return other,
+                    }
+                }
+                self.widen_bounds_with(&info.scope.requires, &mut sol, scope, &[], stack);
+            }
+            if sol.iter().any(Option::is_none) {
+                continue 'impls;
             }
             let sol: Vec<Ty> = sol.into_iter().map(|t| t.expect("solved")).collect();
             for r in &info.scope.requires {
                 let needed: Vec<Ty> = r.types.iter().map(|t| t.subst(&sol)).collect();
-                match self.meets_types(r.of, &needed, scope, stack) {
+                match self.meets_requirement(r, &needed, scope, stack) {
                     Found::Yes(..) => {}
                     Found::No => continue 'impls,
                     other => return other,
@@ -1840,9 +1995,8 @@ impl<'a> Defs<'a> {
         self.meets_types(k, &vec![t.clone(); self.outs[k].len()], scope, stack)
     }
 
-    /// Whether `types` meet the requirement `requires Trait[types]`, which
-    /// asks for an implementation whose types, `out` ones included, are
-    /// these.
+    /// Whether `types` meet the requirement `requires Trait[types]`, checking
+    /// only non-`out` positions.
     pub(super) fn meets_types(
         &self,
         k: usize,
@@ -1862,6 +2016,75 @@ impl<'a> Defs<'a> {
             }
             other => other,
         }
+    }
+
+    /// Whether `types` meet requirement `r`, checking `out` positions as well
+    /// when `r.check_outs` is set.
+    pub(super) fn meets_requirement(
+        &self,
+        r: &Requirement,
+        types: &[Ty],
+        scope: &Scope,
+        stack: &mut Vec<(usize, Vec<Ty>)>,
+    ) -> Found {
+        let allow_hold = r.of != self.wrapping;
+        match self.find(r.of, types, scope, stack) {
+            Found::Yes(all, by) => {
+                let same = (all.iter().zip(types).zip(&self.outs[r.of])).all(|((a, b), out)| {
+                    if *out {
+                        !r.check_outs || agrees(a, b)
+                    } else {
+                        type_holds(a, b, allow_hold)
+                    }
+                });
+                if same { Found::Yes(all, by) } else { Found::No }
+            }
+            other => other,
+        }
+    }
+
+    /// The error when `types` fail to meet requirement `r` for `who`.
+    pub(super) fn requirement_error(
+        &self,
+        pos: Pos,
+        r: &Requirement,
+        types: &[Ty],
+        scope: &Scope,
+        who: &str,
+    ) -> Error {
+        if r.check_outs
+            && let Found::Yes(all, _) = self.find(r.of, types, scope, &mut Vec::new())
+            && let Some(((found, expected), _)) = all
+                .iter()
+                .zip(types)
+                .zip(&self.outs[r.of])
+                .find(|((a, b), out)| **out && !agrees(a, b))
+        {
+            return Error::new(
+                pos,
+                format!(
+                    "`{}` for {} has `{}`, where `{who}` needs `{}`",
+                    self.file.traits[r.of].name,
+                    self.types_of(r.of, types, scope),
+                    self.text(found, scope),
+                    self.text(expected, scope),
+                ),
+            );
+        }
+        let because = self.blame(r.of, types, scope);
+        let unmet = if because.is_empty() {
+            self.unmet_impl_bound(r.of, types, scope)
+        } else {
+            String::new()
+        };
+        Error::new(
+            pos,
+            format!(
+                "there is no implementation of `{}` for {}, which `{who}` needs{because}{unmet}",
+                self.file.traits[r.of].name,
+                self.types_of(r.of, types, scope)
+            ),
+        )
     }
 
     /// Whether any function of trait `k` can produce a value involving trait
@@ -1945,59 +2168,88 @@ impl<'a> Defs<'a> {
     /// Fills in `sol`, for each requirement whose types that are not `out` are
     /// known, the `out` types the implementation it finds has, so that a type
     /// parameter that only a requirement names, as `A` and `R` of
-    /// `Function[F, A, R]`, is the type the implementation says. A type that
-    /// is settled already is left as it is.
+    /// `Function[F, A, R]` or `T` of `Iterate[I, T]`, is the type the
+    /// implementation says. A type that is settled already is left as it is.
     pub(super) fn complete_outs(
         &self,
         requires: &[Requirement],
         sol: &mut [Option<Ty>],
         scope: &Scope,
     ) {
-        for r in requires {
-            let outs = &self.outs[r.of];
-            if !outs.contains(&true) {
-                continue;
-            }
-            let types: Vec<Ty> = (r.types.iter().zip(outs))
-                .map(|(t, out)| if *out { Ty::Unknown } else { t.solved(sol) })
-                .collect();
-            if (types.iter().zip(outs)).any(|(t, out)| !out && t.unknown()) {
-                continue;
-            }
-            let Found::Yes(all, _) = self.find(r.of, &types, scope, &mut Vec::new()) else {
-                continue;
-            };
-            for ((pattern, found), out) in r.types.iter().zip(&all).zip(outs) {
-                if let (true, Ty::Param(p)) = (*out, pattern)
-                    && *p < sol.len()
-                    && sol[*p].is_none()
-                {
-                    sol[*p] = Some(found.clone());
-                }
-            }
-        }
+        self.complete_outs_with(requires, sol, scope, &mut Vec::new(), false);
     }
 
-    /// Whether a `requires` line of `def` writes `name` where a trait has an
-    /// `out` type, which the implementation the other types choose settles.
-    pub(super) fn named_by_out(&self, def: &Function, name: &str) -> bool {
-        def.needs.iter().any(|e| {
-            let Expr::Index { of, index, .. } = e else {
-                return false;
-            };
-            let Expr::Name { name: tr, pos } = &**of else {
-                return false;
-            };
-            let Some(k) = self.trait_at(*pos, tr) else {
-                return false;
-            };
-            let items: Vec<&Expr> = match &**index {
-                Expr::Tuple { items, .. } => items.iter().collect(),
-                one => vec![one],
-            };
-            (items.iter().zip(&self.outs[k]))
-                .any(|(item, out)| *out && matches!(item, Expr::Name { name: n, .. } if n == name))
-        })
+    fn complete_outs_with(
+        &self,
+        requires: &[Requirement],
+        sol: &mut [Option<Ty>],
+        scope: &Scope,
+        stack: &mut Vec<(usize, Vec<Ty>)>,
+        stop_on_fail: bool,
+    ) -> Option<Found> {
+        for _ in 0..=sol.len() {
+            let mut changed = false;
+            for r in requires {
+                let outs = &self.outs[r.of];
+                if !outs.contains(&true) {
+                    continue;
+                }
+                let types: Vec<Ty> = (r.types.iter().zip(outs))
+                    .map(|(t, out)| if *out { Ty::Unknown } else { t.solved(sol) })
+                    .collect();
+                if (types.iter().zip(outs)).any(|(t, out)| !out && t.unknown()) {
+                    continue;
+                }
+                match self.find(r.of, &types, scope, stack) {
+                    Found::Yes(all, _) => {
+                        for ((pattern, found), out) in r.types.iter().zip(&all).zip(outs) {
+                            if *out {
+                                let before = sol.to_vec();
+                                unify(pattern, found, sol);
+                                if *sol != before {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    other if stop_on_fail => return Some(other),
+                    _ => {}
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Marks every type parameter in `known` that is determined by `out`
+    /// positions of `requires` whose non-`out` positions are all already known.
+    pub(super) fn determine_by_outs(&self, requires: &[Requirement], known: &mut [bool]) {
+        loop {
+            let mut changed = false;
+            for r in requires {
+                let outs = &self.outs[r.of];
+                let non_out_known = (r.types.iter().zip(outs))
+                    .filter(|(_, out)| !**out)
+                    .all(|(ty, _)| all_params_known(ty, known));
+                if !non_out_known {
+                    continue;
+                }
+                for (ty, out) in r.types.iter().zip(outs) {
+                    if *out {
+                        let before = known.to_vec();
+                        collect_params(ty, known);
+                        if *known != before {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     /// The error for a use at `pos` that implementations `a` and `b` both
@@ -2041,8 +2293,20 @@ impl<'a> Checker<'a> {
                 ));
                 continue;
             }
-            self.generics(&f.generics, &format!("`{}`", f.name), Owner::Function);
-            for g in &f.generics {
+            self.generics_in(
+                &f.generics,
+                &t.generics,
+                &format!("`{}`", f.name),
+                Owner::Function,
+            );
+            let mut known: Vec<bool> = vec![true; t.generics.len()];
+            known.extend(f.generics.iter().map(|g| {
+                f.params
+                    .iter()
+                    .any(|p| type_names(&p.ty).iter().any(|(n, _)| *n == g.name))
+            }));
+            defs.determine_by_outs(&defs.trait_sigs[k][i].scope.requires, &mut known);
+            for (g, &named) in f.generics.iter().zip(&known[t.generics.len()..]) {
                 if t.generics.iter().any(|h| h.name == g.name) {
                     self.errors.push(Error::new(
                         g.pos,
@@ -2055,8 +2319,6 @@ impl<'a> Checker<'a> {
                         "a default for a type parameter of a trait's function",
                     ));
                 }
-                let named =
-                    (f.params.iter()).any(|p| type_names(&p.ty).iter().any(|(n, _)| *n == g.name));
                 if !named {
                     self.errors.push(Error::unsupported(
                         g.pos,
@@ -2202,11 +2464,18 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        let mut known: Vec<bool> = im
+            .generics
+            .iter()
+            .map(|g| {
+                (im.args.iter().zip(&t.generics))
+                    .filter(|(_, tg)| tg.out.is_none())
+                    .any(|(a, _)| type_names(a).iter().any(|(n, _)| *n == g.name))
+            })
+            .collect();
+        defs.determine_by_outs(&scope.requires, &mut known);
         let mut chosen = true;
-        for g in &im.generics {
-            let named = (im.args.iter().zip(&t.generics))
-                .filter(|(_, tg)| tg.out.is_none())
-                .any(|(a, _)| type_names(a).iter().any(|(n, _)| *n == g.name));
+        for (g, &named) in im.generics.iter().zip(&known) {
             if !named {
                 chosen = false;
                 self.errors.push(Error::unsupported(
@@ -2305,7 +2574,7 @@ impl<'a> Checker<'a> {
             && (f.generics.iter().zip(&trait_fn.generics)).all(|(a, b)| {
                 a.name == b.name
                     && a.default.is_none()
-                    && a.bound.as_ref().map(|t| &t.name) == b.bound.as_ref().map(|t| &t.name)
+                    && a.bound.as_ref().map(Type::written) == b.bound.as_ref().map(Type::written)
             });
         if !same_generics {
             self.errors.push(
@@ -2617,21 +2886,22 @@ impl<'a> Checker<'a> {
             return Ty::Unknown;
         }
         // The function's own type parameters follow the trait's, and the
-        // arguments settle them.
+        // arguments (plus `out` positions of bounds) settle them.
         let n = outs.len();
-        if sol[n..].iter().any(Option::is_none) {
-            self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], mistakes);
-            return Ty::Unknown;
-        }
         let before_widen = sol.clone();
         let preserve = mut_type_params(&defs.file.traits[k].functions[fi], sig);
         defs.widen_bounds(&sig.scope.requires, &mut sol, body.scope, &preserve);
+        defs.complete_outs(&sig.scope.requires, &mut sol, body.scope);
         let own: Vec<Ty> = sol[n..].iter().flatten().map(Ty::concrete).collect();
         let types: Vec<Ty> = sol[..n]
             .iter()
             .map(|t| t.as_ref().map_or(Ty::Unknown, Ty::concrete))
             .collect();
         self.own_bounds(body, call, sig, n, &sol);
+        if sol[n..].iter().any(Option::is_none) {
+            self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], mistakes);
+            return Ty::Unknown;
+        }
         match defs.find(k, &types, body.scope, &mut Vec::new()) {
             Found::Yes(all, impl_idx) => {
                 let differs = (sol.iter().zip(&all).zip(outs))
@@ -2792,20 +3062,21 @@ impl<'a> Checker<'a> {
                 .any(|t| (n..sol.len()).any(|p| t.mentions(p)))
         }) {
             let types: Vec<Ty> = r.types.iter().map(|t| t.solved(sol)).collect();
-            if types.contains(&Ty::Unknown) {
+            if types
+                .iter()
+                .zip(&defs.outs[r.of])
+                .any(|(t, out)| !out && *t == Ty::Unknown)
+            {
                 continue;
             }
-            match defs.meets_types(r.of, &types, body.scope, &mut Vec::new()) {
+            match defs.meets_requirement(r, &types, body.scope, &mut Vec::new()) {
                 Found::No => {
-                    let because = defs.blame(r.of, &types, body.scope);
-                    self.errors.push(Error::new(
+                    self.errors.push(defs.requirement_error(
                         call.pos,
-                        format!(
-                            "there is no implementation of `{}` for {}, which `{}` needs{because}",
-                            defs.file.traits[r.of].name,
-                            defs.types_of(r.of, &types, body.scope),
-                            call.callee
-                        ),
+                        r,
+                        &types,
+                        body.scope,
+                        &call.callee,
                     ));
                 }
                 Found::Two(a, b) => self.errors.push(defs.ambiguous(call.pos, a, b)),

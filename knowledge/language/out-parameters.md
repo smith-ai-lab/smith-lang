@@ -5,6 +5,7 @@ description: A trait parameter marked out is determined by the others, so a call
 status: partial
 built:
   - "traits with `out` parameters"
+  - "parameterized trait bounds over `out` parameters in generic functions and `impl` headers, such as `fn count_items[I: Iterate[I, T], T](items: I) -> Nat` and `impl[I: Iterate[I, T], T] Iterate[Wrapper[I], T]`, resolving the `out` parameter from the non-`out` types and refusing mismatched `out` types"
 ---
 
 # out parameters

@@ -8406,6 +8406,7 @@ impl<'a> Typed<'a> {
                 .collect();
             let preserve = traits::mut_type_params(&defs.file.traits[k].functions[fi], sig);
             defs.widen_bounds(&sig.scope.requires, &mut some, &Scope::default(), &preserve);
+            defs.complete_outs(&sig.scope.requires, &mut some, &Scope::default());
             types = some.into_iter().map(|t| t.unwrap_or(Ty::Unknown)).collect();
         }
         // The function's own type parameters follow the trait's.
@@ -9205,7 +9206,26 @@ impl<'a> Checker<'a> {
     /// Checks a list of type parameters: each named once, with a name no
     /// type has, `out` only in a trait, and each bound a trait.
     fn generics(&mut self, generics: &[Generic], owner: &str, kind: Owner) {
+        self.generics_in(generics, &[], owner, kind);
+    }
+
+    /// Checks a list of type parameters with `outer` type parameters also in
+    /// scope (for a trait function's own type parameters).
+    fn generics_in(&mut self, generics: &[Generic], outer: &[Generic], owner: &str, kind: Owner) {
         let defs = self.defs;
+        let bound_scope = Scope {
+            names: outer
+                .iter()
+                .chain(generics)
+                .map(|g| g.name.clone())
+                .collect(),
+            requires: Vec::new(),
+            invalid: vec![false; outer.len() + generics.len()],
+            copy: vec![false; outer.len() + generics.len()],
+            discard: vec![false; outer.len() + generics.len()],
+            implicit_at: Map::default(),
+            aliases: Vec::new(),
+        };
         for (i, g) in generics.iter().enumerate() {
             let name = g.name.as_str();
             if generics[..i].iter().any(|h| h.name == g.name) {
@@ -9269,7 +9289,7 @@ impl<'a> Checker<'a> {
                     .errors
                     .push(Error::unsupported(b.pos, "a bound on a type of a trait")),
                 (bound, _) => {
-                    defs.bound(bound, &mut self.errors);
+                    defs.bound(outer.len() + i, bound, &bound_scope, &mut self.errors);
                 }
             }
         }

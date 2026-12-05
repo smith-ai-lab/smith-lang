@@ -3145,7 +3145,10 @@ impl<'a> Walk<'a> {
             }
         } else if let Some(f) = defs.function(call.name_pos, name) {
             let sig = &defs.signatures[f];
-            let sol = solve(&sig.params, &sig.gives, sig.scope.names.len());
+            let mut sol = solve(&sig.params, &sig.gives, sig.scope.names.len());
+            if !sig.scope.requires.is_empty() {
+                defs.complete_outs(&sig.scope.requires, &mut sol, self.scope);
+            }
             (&sig.scope, sol, format!("`{name}`"))
         } else {
             return;

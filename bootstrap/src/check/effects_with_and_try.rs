@@ -479,6 +479,7 @@ impl<'a> Defs<'a> {
                 own.requires.push(Requirement {
                     of: r.of,
                     types: r.types.iter().map(|t| t.shifted(by)).collect(),
+                    check_outs: r.check_outs,
                 });
             }
         }

@@ -408,11 +408,19 @@ impl<'a> Checker<'a> {
         let def = &defs.file.functions[f];
         if defs.function_names.get_in(0, "main") != Some(f) {
             self.generics(&def.generics, &format!("`{}`", def.name), Owner::Function);
-            for g in &def.generics {
-                let named = (def.params.iter())
-                    .any(|p| type_names(&p.ty).iter().any(|(n, _)| *n == g.name))
-                    || defs.named_by_out(def, &g.name);
-                if !named && !code::is_code_fn(defs, &defs.signatures[f]) {
+            let sig = &defs.signatures[f];
+            let mut known: Vec<bool> = def
+                .generics
+                .iter()
+                .map(|g| {
+                    def.params
+                        .iter()
+                        .any(|p| type_names(&p.ty).iter().any(|(n, _)| *n == g.name))
+                })
+                .collect();
+            defs.determine_by_outs(&sig.scope.requires, &mut known);
+            for (g, &named) in def.generics.iter().zip(&known) {
+                if !named && !code::is_code_fn(defs, sig) {
                     self.errors.push(Error::unsupported(
                         g.pos,
                         "a type parameter that no parameter's type names",
@@ -1866,21 +1874,17 @@ impl<'a> Checker<'a> {
             }
             for r in &sig.scope.requires {
                 let types: Vec<Ty> = r.types.iter().map(|t| t.solved(&sol)).collect();
-                if types.contains(&Ty::Unknown) {
+                if types
+                    .iter()
+                    .zip(&defs.outs[r.of])
+                    .any(|(t, out)| !out && *t == Ty::Unknown)
+                {
                     continue;
                 }
-                match defs.meets_types(r.of, &types, body.scope, &mut Vec::new()) {
+                match defs.meets_requirement(r, &types, body.scope, &mut Vec::new()) {
                     Found::No => {
-                        let because = defs.blame(r.of, &types, body.scope);
-                        self.errors.push(Error::new(
-                            call.pos,
-                            format!(
-                                "there is no implementation of `{}` for {}, which `{name}` \
-                                 needs{because}",
-                                defs.file.traits[r.of].name,
-                                defs.types_of(r.of, &types, body.scope)
-                            ),
-                        ));
+                        self.errors
+                            .push(defs.requirement_error(call.pos, r, &types, body.scope, name));
                     }
                     Found::Two(a, b) => self.errors.push(defs.ambiguous(call.pos, a, b)),
                     Found::Yes(..) | Found::Unknown => {}

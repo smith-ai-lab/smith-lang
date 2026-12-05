@@ -6,6 +6,7 @@ status: partial
 built:
   - "bounds such as `T: Plus`, `requires Trait[...]` on a function or an `impl`"
   - "`T: Copy` and `T: Discard`, or `requires Copy[T]` and `requires Discard[T]`, on a function or an `impl`"
+  - "parameterized trait bounds on type parameters of a function, a trait's function, or an `impl`, such as `I: Iterate[I, T]`, resolving `out` type parameters and refusing missing implementations or mismatched `out` types"
 ---
 
 # Bounds and requires
@@ -47,7 +48,7 @@ fn show[T](x: T) -> str
 }
 ```
 
-This is the same function as the one above, and the shorter form is the one that is written when there is one type. A `requires` line may name several types, which a bound cannot. This function needs a `Pair` of its two types.
+This is the same function as the one above, and the shorter form is the one that is written when there is one type. A bound or a `requires` line may also write the trait's type arguments in brackets when a trait takes several types. This function needs a `Pair` of its two types.
 
 ```
 trait Pair[A, B] {
@@ -65,7 +66,7 @@ fn show_both[A, B](a: A, b: B) -> str
 }
 ```
 
-`show_both(true, "pair")` is `"pair"`. With the two types the other way, `show_both("a", true)` is refused: "there is no implementation of `Pair` for `str` and `bool`, which `show_both` needs".
+Written as a parameterized bound on `A`, the same signature is `fn show_both[A: Pair[A, B], B](a: A, b: B) -> str`. `show_both(true, "pair")` is `"pair"`. With the two types the other way, `show_both("a", true)` is refused: "there is no implementation of `Pair` for `str` and `bool`, which `show_both` needs".
 
 A function may have several `requires` lines. The functions of each are called inside it.
 
@@ -172,6 +173,7 @@ A call with a type that lacks one is refused at the call, which names the type a
 | Written | Is |
 | --- | --- |
 | `fn f[T: Named](x: T)` | `T` must have an implementation of `Named` |
+| `fn f[I: Iterate[I, T], T](xs: I)` | `I` must have an implementation of `Iterate[I, T]`, settling `T` from its `out` parameter |
 | `requires Named[T]` | The same, as a line after the signature |
 | `fn f[T: Copy]`, `requires Discard[T]` | `T` may be used again, or dropped unused |
 | `requires Pair[A, B]` | An implementation over several types must exist |
