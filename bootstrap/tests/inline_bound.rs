@@ -10,7 +10,9 @@ use smith::scalar::{self, Constant, Function, Op, Program};
 use smith::lower;
 
 use crate::Test;
+use crate::cli::{folder, smith, stderr};
 use crate::generate;
+use crate::targets::buildable;
 
 pub const ONCE: &[Test] = &[
     (
@@ -20,6 +22,10 @@ pub const ONCE: &[Test] = &[
     (
         "a_program_with_a_function_of_any_size_prints_what_it_printed_before_inlining",
         a_program_with_a_function_of_any_size_prints_what_it_printed_before_inlining,
+    ),
+    (
+        "a_runtime_wrapper_called_from_multiple_places_is_inlined_and_keeps_its_name_in_the_map",
+        a_runtime_wrapper_called_from_multiple_places_is_inlined_and_keeps_its_name_in_the_map,
     ),
 ];
 
@@ -102,4 +108,68 @@ fn a_program_with_a_function_of_any_size_prints_what_it_printed_before_inlining(
             assert_eq!(scalar::run(&scalar::passes(&program)), said, "for {}", source(*lines));
         },
     );
+}
+
+fn a_runtime_wrapper_called_from_multiple_places_is_inlined_and_keeps_its_name_in_the_map() {
+    let src = "\
+use std.console (Console, print)
+use std.list (push)
+
+fn put_byte(xs: mut List[Byte], b: 0..128) <Alloc> {
+  push(mut xs, b + 1)
+}
+
+fn main() <Console, Alloc> {
+  mut xs: List[Byte] = []
+  loop i in 0..4 {
+    put_byte(mut xs, i)
+    put_byte(mut xs, i + 1)
+    put_byte(mut xs, i + 2)
+  }
+  print(\"{xs.size}\")
+}
+";
+    let program = lower(src.as_bytes()).unwrap();
+    let before = scalar::run(&program);
+    let inlined = scalar::inline(program.clone());
+    scalar::check(&inlined).unwrap();
+    assert_eq!(scalar::run(&inlined), before);
+    // `put_byte` only calls `<push>` (whose only call is the cold `<grow>`),
+    // so it is inlined into `main` at all three sites and leaves no function of its own.
+    assert!(
+        !inlined.functions.iter().any(|f| f.name.ends_with(".put_byte")),
+        "put_byte was not inlined: {:?}",
+        inlined.functions.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
+
+    // Building with `--map` has no `fn` line for `put_byte`, and `at` lines
+    // still name both `put_byte` and `<push>` where their instructions live.
+    let dir = folder("inline_wrapper_map");
+    std::fs::write(dir.join("wrap.smith"), src).unwrap();
+    for target in buildable() {
+        let built = smith(&dir, &["build", "--map", "--target", target.name(), "wrap.smith"]);
+        assert!(built.status.success(), "{}: {}", target.name(), stderr(&built));
+        let map = std::fs::read_to_string(dir.join("wrap.map")).unwrap();
+        let fn_names: Vec<&str> = map
+            .lines()
+            .filter_map(|l| l.strip_prefix("fn "))
+            .filter_map(|l| l.split(' ').nth(3))
+            .collect();
+        assert!(
+            !fn_names.iter().any(|n| n.ends_with(".put_byte")),
+            "{}: put_byte still has fn line: {fn_names:?}",
+            target.name()
+        );
+        let at_lines: Vec<&str> = map.lines().filter(|l| l.starts_with("at ")).collect();
+        assert!(
+            at_lines.iter().any(|l| l.contains(".put_byte")),
+            "{}: map lost put_byte at line:\n{map}",
+            target.name()
+        );
+        assert!(
+            at_lines.iter().any(|l| l.contains("<push>")),
+            "{}: map lost <push> at line:\n{map}",
+            target.name()
+        );
+    }
 }

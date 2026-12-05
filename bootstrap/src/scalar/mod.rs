@@ -58,7 +58,7 @@ pub use exp_fast::table as exp_table;
 pub use fold::fold;
 pub use fuse::fuse;
 pub use hoist::{hoist, hoist_constants};
-pub use inline::{BOUND, LEAF_BOUND, inline, size};
+pub use inline::{BOUND, COLD_BOUND, LEAF_BOUND, inline, size};
 pub use recur::recur;
 pub use remat::rematerialized;
 pub use remove::{WALKS, remove, remove_counting};

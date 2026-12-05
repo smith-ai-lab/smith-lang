@@ -194,6 +194,14 @@ pub const ONCE: &[Test] = &[
         inlining_replaces_a_call_of_a_function_that_holds_a_call_only_up_to_the_bound,
     ),
     (
+        "inlining_replaces_a_function_whose_only_calls_are_cold_up_to_cold_bound",
+        inlining_replaces_a_function_whose_only_calls_are_cold_up_to_cold_bound,
+    ),
+    (
+        "inlining_leaves_a_ring_of_calls_as_it_is",
+        inlining_leaves_a_ring_of_calls_as_it_is,
+    ),
+    (
         "the_passes_give_a_well_formed_program_that_does_what_it_did_part_1_of_4",
         || the_passes_give_a_well_formed_program_that_does_what_it_did(0),
     ),
@@ -1577,11 +1585,23 @@ fn inlining_leaves_no_call_the_rule_replaces_and_no_function_nothing_calls() {
         let after = scalar::inline(s.clone());
         let calls = calls_of(&after);
         for &(_, callee) in &calls {
+            if after.functions[callee].cold || callee == after.main {
+                continue;
+            }
             let sites = calls.iter().filter(|(_, c)| *c == callee).count();
             let size = scalar::size(&after.functions[callee]);
-            let leaf = !calls.iter().any(|(holder, _)| *holder == callee);
+            let callee_calls: Vec<usize> = calls
+                .iter()
+                .filter(|(holder, _)| *holder == callee)
+                .map(|(_, target)| *target)
+                .collect();
+            let leaf = callee_calls.is_empty();
+            let cold_only = !leaf && callee_calls.iter().all(|&t| after.functions[t].cold);
             assert!(
-                sites > 1 && size > scalar::BOUND && (size > scalar::LEAF_BOUND || !leaf),
+                sites > 1
+                    && size > scalar::BOUND
+                    && (size > scalar::LEAF_BOUND || !leaf)
+                    && (size > scalar::COLD_BOUND || !cold_only),
                 "a call of a function with {sites} calls and a size of {size} is left"
             );
         }
@@ -1704,6 +1724,141 @@ fn inlining_replaces_a_call_of_a_function_that_holds_a_call_only_up_to_the_bound
         let want = if size <= scalar::BOUND { 6 } else { 3 };
         assert_eq!(from_main, want, "with a size of {size}");
     }
+}
+
+/// A function whose only calls are to cold functions is replaced up to
+/// `COLD_BOUND`, while the cold callee itself stays out of line.
+fn inlining_replaces_a_function_whose_only_calls_are_cold_up_to_cold_bound() {
+    let int = Type::Int(Bits::B64);
+    let mut cold = Builder::new();
+    cold.cold();
+    let [p] = cold.params(&[int])[..] else { panic!() };
+    let one = cold.int(Bits::B64, 1);
+    let out = cold.binary(scalar::Binary::Add, p, one);
+    cold.ret(vec![out]);
+    let cold_fn = cold.finish(&[int]);
+
+    let make = |wrapper_size: usize| -> scalar::Program {
+        let mut w = Builder::new();
+        let [p] = w.params(&[int])[..] else { panic!() };
+        let mut last = w.call(2, vec![p], &[int])[0];
+        // One call + one return = 2; add arithmetic instructions to reach `wrapper_size`.
+        for _ in 2..wrapper_size {
+            last = w.binary(scalar::Binary::Add, last, p);
+        }
+        w.ret(vec![last]);
+        let wrapper = w.finish(&[int]);
+        assert_eq!(scalar::size(&wrapper), wrapper_size);
+
+        let mut m = Builder::new();
+        let start = m.int(Bits::B64, 3);
+        let mut acc = start;
+        for _ in 0..3 {
+            acc = m.call(1, vec![acc], &[int])[0];
+        }
+        m.ret(Vec::new());
+        scalar::Program {
+            data: Vec::new(),
+            functions: vec![m.finish(&[]), wrapper, cold_fn.clone()],
+            main: 0,
+        }
+    };
+
+    // At `COLD_BOUND`, the wrapper is inlined into all three sites, leaving
+    // only `main` and the cold callee.
+    let fits = make(scalar::COLD_BOUND);
+    scalar::check(&fits).unwrap();
+    let after_fits = scalar::inline(fits.clone());
+    scalar::check(&after_fits).unwrap();
+    assert_eq!(scalar::run(&after_fits), scalar::run(&fits));
+    assert_eq!(after_fits.functions.len(), 2);
+    assert_eq!(calls_of(&after_fits).len(), 3);
+    assert!(after_fits.functions.iter().any(|f| f.cold));
+
+    // One instruction larger than `COLD_BOUND`, the wrapper is kept.
+    let too_big = make(scalar::COLD_BOUND + 1);
+    scalar::check(&too_big).unwrap();
+    let after_big = scalar::inline(too_big.clone());
+    scalar::check(&after_big).unwrap();
+    assert_eq!(scalar::run(&after_big), scalar::run(&too_big));
+    assert_eq!(after_big.functions.len(), 3);
+}
+
+/// A function in a ring of calls (a self-call or a mutual cycle, even when
+/// called from a single site) is left as it is by inlining.
+fn inlining_leaves_a_ring_of_calls_as_it_is() {
+    let int = Type::Int(Bits::B64);
+    // 1. Direct self-call: `countdown(n)` calls itself when `n != 0`.
+    let mut f = Builder::new();
+    let [n] = f.params(&[int])[..] else { panic!() };
+    let zero = f.int(Bits::B64, 0);
+    let done = f.compare(scalar::Compare::Equal, n, zero);
+    let (step, _) = f.block(&[]);
+    let (finish, _) = f.block(&[]);
+    f.switch(done, vec![(step, vec![]), (finish, vec![])]);
+    f.at(step);
+    let one = f.int(Bits::B64, 1);
+    let next = f.binary(scalar::Binary::Sub, n, one);
+    let res = f.call(1, vec![next], &[int])[0];
+    f.ret(vec![res]);
+    f.at(finish);
+    f.ret(vec![n]);
+    let self_rec = f.finish(&[int]);
+
+    let mut m = Builder::new();
+    let three = m.int(Bits::B64, 3);
+    let _ = m.call(1, vec![three], &[int]);
+    m.ret(Vec::new());
+    let self_program = scalar::Program {
+        data: Vec::new(),
+        functions: vec![m.finish(&[]), self_rec],
+        main: 0,
+    };
+    scalar::check(&self_program).unwrap();
+    let self_after = scalar::inline(self_program.clone());
+    scalar::check(&self_after).unwrap();
+    assert_eq!(scalar::run(&self_after), scalar::run(&self_program));
+    assert_eq!(self_after.functions.len(), 2);
+
+    // 2. Mutual ring of two tiny functions: `main -> a -> b -> a`, where
+    //    `b` has only one call site and size <= BOUND.
+    let mut a = Builder::new();
+    let [n] = a.params(&[int])[..] else { panic!() };
+    let zero = a.int(Bits::B64, 0);
+    let done = a.compare(scalar::Compare::Equal, n, zero);
+    let (step, _) = a.block(&[]);
+    let (finish, _) = a.block(&[]);
+    a.switch(done, vec![(step, vec![]), (finish, vec![])]);
+    a.at(step);
+    let one = a.int(Bits::B64, 1);
+    let next = a.binary(scalar::Binary::Sub, n, one);
+    let res = a.call(2, vec![next], &[int])[0];
+    a.ret(vec![res]);
+    a.at(finish);
+    a.ret(vec![n]);
+    let fn_a = a.finish(&[int]);
+
+    let mut b = Builder::new();
+    let [n] = b.params(&[int])[..] else { panic!() };
+    let res = b.call(1, vec![n], &[int])[0];
+    b.ret(vec![res]);
+    let fn_b = b.finish(&[int]);
+    assert!(scalar::size(&fn_b) <= scalar::BOUND);
+
+    let mut m = Builder::new();
+    let three = m.int(Bits::B64, 3);
+    let _ = m.call(1, vec![three], &[int]);
+    m.ret(Vec::new());
+    let ring_program = scalar::Program {
+        data: Vec::new(),
+        functions: vec![m.finish(&[]), fn_a, fn_b],
+        main: 0,
+    };
+    scalar::check(&ring_program).unwrap();
+    let ring_after = scalar::inline(ring_program.clone());
+    scalar::check(&ring_after).unwrap();
+    assert_eq!(scalar::run(&ring_after), scalar::run(&ring_program));
+    assert_eq!(ring_after.functions.len(), 3);
 }
 
 /// The program after each pass, in order, so that each is checked on what
