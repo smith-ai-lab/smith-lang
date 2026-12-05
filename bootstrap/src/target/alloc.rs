@@ -139,6 +139,17 @@ pub enum Home {
     Held,
 }
 
+/// Caller-saved registers that must be saved to the frame before a call at
+/// `(block, instruction)` and reloaded after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallSave {
+    pub block: usize,
+    pub instruction: usize,
+    /// `(register, type, offset_from_call_save_base)` for each live caller-saved
+    /// register across the call.
+    pub regs: Vec<(usize, Type, u32)>,
+}
+
 /// The homes of the values of a function.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Allocation {
@@ -149,6 +160,11 @@ pub struct Allocation {
     /// The registers a call does not change that some value is in, in order.
     /// The function must put each back as it found it.
     pub saved: Vec<usize>,
+    /// Live caller-saved registers to save/restore around caller-saved cold calls.
+    pub call_saves: Vec<CallSave>,
+    /// How many bytes the shared call-save area takes (maximum across all
+    /// `call_saves`).
+    pub call_save_frame: u32,
 }
 
 const NONE: usize = usize::MAX;
@@ -176,21 +192,77 @@ pub fn allocate(f: &Function, registers: Registers, homeless: &[bool]) -> Alloca
 /// passed, so the k-th float passed is in the k-th register of floats that
 /// carries one.
 pub fn allocate_kinds(f: &Function, kinds: Kinds, homeless: &[bool]) -> Allocation {
-    let a = allocate_offering(f, kinds, homeless, false);
-    // Only a function that calls nothing and spilled can gain from every
-    // register, so only it is looked at for a loop.
+    allocate_kinds_splitting(f, kinds, homeless, false, |_| false)
+}
+
+/// Like `allocate_kinds`, and when `allow_caller_save` is true, allows cold
+/// calls (and non-loop calls when the function has a call-free path from entry
+/// to return) to be caller-saved rather than forcing values live across them
+/// into callee-saved registers or frame spills across the whole function.
+pub fn allocate_kinds_splitting(
+    f: &Function,
+    kinds: Kinds,
+    homeless: &[bool],
+    allow_caller_save: bool,
+    is_cold: impl Fn(&Op) -> bool,
+) -> Allocation {
+    let a = allocate_offering(f, kinds, homeless, false, allow_caller_save, &is_cold);
     let spilled = a.homes.iter().any(|h| matches!(h, Home::Frame(_)));
-    let calls = (f.blocks.iter()).any(|b| b.instructions.iter().any(|i| i.op.is_call()));
-    if spilled && !calls && has_a_loop(&f.blocks) {
-        return allocate_offering(f, kinds, homeless, true);
+    if spilled {
+        let calls = (f.blocks.iter()).any(|b| b.instructions.iter().any(|i| i.op.is_call()));
+        if !calls {
+            if has_a_loop(&f.blocks) {
+                return allocate_offering(f, kinds, homeless, true, allow_caller_save, &is_cold);
+            }
+        } else if allow_caller_save && a.saved.is_empty() {
+            let spilled_non_param = a.homes.iter().enumerate().any(|(v, h)| {
+                matches!(h, Home::Frame(_)) && !f.blocks[0].params.iter().any(|p| p.0 == v)
+            });
+            if has_a_loop(&f.blocks) || spilled_non_param {
+                return allocate_offering(f, kinds, homeless, true, allow_caller_save, &is_cold);
+            }
+        }
     }
     a
+}
+
+/// Whether `f` has a path from block 0 to an `End::Return` that executes no
+/// call or system call.
+fn has_call_free_path(f: &Function) -> bool {
+    let n = f.blocks.len();
+    let mut visited = vec![false; n];
+    let mut stack = Vec::new();
+    let block_calls = |b: usize| f.blocks[b].instructions.iter().any(|i| i.op.is_call());
+    if block_calls(0) {
+        return false;
+    }
+    visited[0] = true;
+    stack.push(0);
+    while let Some(b) = stack.pop() {
+        if matches!(f.blocks[b].end, End::Return(_)) {
+            return true;
+        }
+        for s in f.blocks[b].end.successors() {
+            if !visited[s] && !block_calls(s) {
+                visited[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+    false
 }
 
 /// Gives each value a home, offering every register when `every` says so, and
 /// otherwise only those a function with no value alive across a call is
 /// offered.
-fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool) -> Allocation {
+fn allocate_offering(
+    f: &Function,
+    kinds: Kinds,
+    homeless: &[bool],
+    every: bool,
+    allow_caller_save: bool,
+    is_cold: &impl Fn(&Op) -> bool,
+) -> Allocation {
     let blocks = f.blocks.len();
     let values = f.types.len();
     let mut steps = 0u64;
@@ -406,10 +478,28 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
     // the same once however many times the loop goes round, and a value in
     // the frame costs a store and a load every round.
     let has_a_call = (f.blocks.iter()).any(|b| b.instructions.iter().any(|i| i.op.is_call()));
-    let across = if has_a_call {
-        across_a_call(f, &kinds_of, &facts, homeless, &mut steps)
-    } else if every {
+    let mut caller_saved: Vec<bool> = Vec::new();
+    let mut any_caller_saved = false;
+    if allow_caller_save && has_a_call {
+        let call_free = has_call_free_path(f);
+        caller_saved.resize(total, false);
+        for (b, block) in f.blocks.iter().enumerate() {
+            let outside_loop = loop_depth[b] == 0;
+            for (i, inst) in block.instructions.iter().enumerate() {
+                if inst.op.is_call() && ((call_free && outside_loop) || is_cold(&inst.op)) {
+                    caller_saved[base[b] + i + 1] = true;
+                    any_caller_saved = true;
+                }
+            }
+        }
+        if !any_caller_saved {
+            caller_saved.clear();
+        }
+    }
+    let across = if every {
         [true; 2]
+    } else if has_a_call {
+        across_a_call(f, &kinds_of, &facts, homeless, &caller_saved, &mut steps)
     } else {
         [false; 2]
     };
@@ -440,6 +530,7 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
         &mut spilled,
         &mut crosses,
         homeless,
+        &caller_saved,
         &mut steps,
     );
 
@@ -569,12 +660,119 @@ fn allocate_offering(f: &Function, kinds: Kinds, homeless: &[bool], every: bool)
         .collect();
     saved.sort_unstable();
     saved.dedup();
+    let (call_saves, call_save_frame) = if any_caller_saved {
+        compute_call_saves(
+            f,
+            offer,
+            &facts,
+            &homes,
+            homeless,
+            &caller_saved,
+            &mut steps,
+        )
+    } else {
+        (Vec::new(), 0)
+    };
     crate::work::alloc_step(steps);
     Allocation {
         homes,
         frame,
         saved,
+        call_saves,
+        call_save_frame,
     }
+}
+
+/// Collects, for each caller-saved call, the live caller-saved registers that
+/// must be saved before the call and reloaded after it, with their offsets in
+/// the shared call-save area.
+fn compute_call_saves(
+    f: &Function,
+    offer: Offer,
+    facts: &Facts,
+    homes: &[Home],
+    homeless: &[bool],
+    caller_saved: &[bool],
+    steps: &mut u64,
+) -> (Vec<CallSave>, u32) {
+    let values = f.types.len();
+    let mut in_alive = vec![false; values];
+    let mut present: Vec<usize> = Vec::new();
+    let mut last_here = vec![NONE; values];
+    let mut call_saves = Vec::new();
+    let mut max_frame = 0u32;
+
+    for (b, block) in f.blocks.iter().enumerate() {
+        let block_has_cs = block
+            .instructions
+            .iter()
+            .enumerate()
+            .any(|(i, _)| caller_saved[facts.base[b] + i + 1]);
+        if !block_has_cs {
+            continue;
+        }
+        *steps += present.len() as u64;
+        for v in present.drain(..) {
+            in_alive[v] = false;
+        }
+        let add = |v: Value, in_alive: &mut [bool], present: &mut Vec<usize>| {
+            if !in_alive[v.0] {
+                in_alive[v.0] = true;
+                present.push(v.0);
+            }
+        };
+        for v in facts.live_in[b].iter().chain(&block.params) {
+            add(*v, &mut in_alive, &mut present);
+        }
+        for v in &facts.dead[facts.base[b]] {
+            in_alive[v.0] = false;
+        }
+        for (i, instruction) in block.instructions.iter().enumerate() {
+            let at = facts.base[b] + i + 1;
+            *steps += 1;
+            if caller_saved[at] {
+                for v in &facts.dying[at] {
+                    last_here[v.0] = at;
+                }
+                let mut regs: Vec<(usize, Type)> = Vec::new();
+                for &v in &present {
+                    if in_alive[v]
+                        && last_here[v] != at
+                        && let Home::Register(r) = homes[v]
+                        && !offer.is_preserved(r)
+                    {
+                        regs.push((r, f.types[v]));
+                    }
+                }
+                if !regs.is_empty() {
+                    regs.sort_unstable_by_key(|&(r, _)| r);
+                    regs.dedup_by_key(|&mut (r, _)| r);
+                    let (places, size) = lay_out(regs.iter().map(|&(_, ty)| ty));
+                    max_frame = max_frame.max(size);
+                    let with_places: Vec<(usize, Type, u32)> = regs
+                        .into_iter()
+                        .zip(places)
+                        .map(|((r, ty), place)| (r, ty, place))
+                        .collect();
+                    call_saves.push(CallSave {
+                        block: b,
+                        instruction: i,
+                        regs: with_places,
+                    });
+                }
+            }
+            for v in &facts.dying[at] {
+                in_alive[v.0] = false;
+            }
+            for r in instruction.results.iter().filter(|r| !homeless[r.0]) {
+                add(*r, &mut in_alive, &mut present);
+            }
+            for v in &facts.dead[at] {
+                in_alive[v.0] = false;
+            }
+        }
+    }
+    (call_saves, max_frame)
 }
 
 /// What liveness found, by place.
@@ -643,6 +841,7 @@ fn across_a_call(
     kinds_of: &[u8],
     facts: &Facts,
     homeless: &[bool],
+    caller_saved: &[bool],
     steps: &mut u64,
 ) -> [bool; 2] {
     let values = f.types.len();
@@ -686,7 +885,7 @@ fn across_a_call(
         for (i, instruction) in block.instructions.iter().enumerate() {
             let at = facts.base[b] + i + 1;
             *steps += 1;
-            if instruction.op.is_call() {
+            if instruction.op.is_call() && !caller_saved.get(at).copied().unwrap_or(false) {
                 let mut dying_eligible = [0usize; 2];
                 *steps += facts.dying[at].len() as u64;
                 for v in &facts.dying[at] {
@@ -763,6 +962,7 @@ fn spill(
     spilled: &mut [bool],
     crosses: &mut [bool],
     homeless: &[bool],
+    caller_saved: &[bool],
     steps: &mut u64,
 ) {
     let values = f.types.len();
@@ -855,7 +1055,7 @@ fn spill(
         for (i, instruction) in block.instructions.iter().enumerate() {
             let at = facts.base[b] + i + 1;
             *steps += 1;
-            if instruction.op.is_call() {
+            if instruction.op.is_call() && !caller_saved.get(at).copied().unwrap_or(false) {
                 *steps += (facts.dying[at].len() + held.values.len()) as u64;
                 for v in &facts.dying[at] {
                     last_here[v.0] = at;

@@ -14,6 +14,7 @@ mod macos_arm64;
 mod macos_x64;
 pub mod moves;
 mod pe;
+mod shrink_wrap;
 mod wasm;
 pub use wasm::check_modules_with;
 mod wasm_code;
