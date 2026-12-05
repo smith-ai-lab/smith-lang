@@ -599,6 +599,14 @@ impl<'a> Lowering<'a> {
             }
             return (ty, values);
         }
+        if matches!(ty, Ty::Matrix(..)) {
+            let mut values = Vec::new();
+            for item in items {
+                let (_, held) = self.expr(out, item, env);
+                values.extend(held);
+            }
+            return (ty, values);
+        }
         if matches!(ty, Ty::Struct(s, _) if self.typed.defs.map == Some(s)) {
             let values = self.zeros(out, &ty);
             return (ty, values);

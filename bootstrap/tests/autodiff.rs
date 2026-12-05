@@ -70,6 +70,18 @@ pub const ONCE: &[Test] = &[
         "property_grad_for_sum_and_primitives_match_finite_differences",
         property_grad_for_sum_and_primitives_match_finite_differences,
     ),
+    (
+        "grad_rejects_runtime_array_index_and_runtime_int_pow",
+        grad_rejects_runtime_array_index_and_runtime_int_pow,
+    ),
+    (
+        "differentiable_rejects_non_function_explicit_impl",
+        differentiable_rejects_non_function_explicit_impl,
+    ),
+    (
+        "grad_2d_matrix_matches_finite_differences",
+        grad_2d_matrix_matches_finite_differences,
+    ),
 ];
 
 fn eval_output(source: &str) -> String {
@@ -959,4 +971,110 @@ fn property_grad_for_sum_and_primitives_match_finite_differences() {
         }
     });
 }
+
+fn grad_rejects_runtime_array_index_and_runtime_int_pow() {
+    let runtime_index = r#"use std.autodiff (grad)
+
+fn pick(v: [3]f64, i: 0..2) -> f64 { v[i] }
+
+fn main() {
+  _ = grad(pick)([1.0, 2.0, 3.0], 1)
+}
+"#;
+    let errs = check(runtime_index.as_bytes()).expect_err("expected runtime indexing to fail");
+    assert!(
+        errs.iter().any(|e| e.message.contains("constant")),
+        "expected compile-time constant index error, got: {errs:?}"
+    );
+
+    let runtime_int_pow = r#"use std.autodiff (grad)
+
+fn power(x: f64, n: u64) -> f64 { x ^ n }
+
+fn main() {
+  _ = grad(power)(2.0, 3)
+}
+"#;
+    let errs =
+        check(runtime_int_pow.as_bytes()).expect_err("expected runtime integer exponent to fail");
+    assert!(
+        errs.iter().any(|e| e.message.contains("^")),
+        "expected exponent error mentioning `^`, got: {errs:?}"
+    );
+}
+
+fn differentiable_rejects_non_function_explicit_impl() {
+    let non_fn = r#"use std.autodiff (Differentiable)
+
+struct NotAFn {
+  x: f64
+}
+
+impl Differentiable[NotAFn, NotAFn, f64] {
+  fn backward(args: NotAFn, d_out: f64) -> NotAFn {
+    NotAFn(x: args.x * d_out)
+  }
+}
+
+fn main() {}
+"#;
+    let errs = check(non_fn.as_bytes())
+        .expect_err("expected explicit Differentiable impl on non-function to fail");
+    assert!(
+        errs.iter().any(|e| e.message.contains("Function")),
+        "expected Function requirement error, got: {errs:?}"
+    );
+
+    let wrong_out = r#"use std.autodiff (Differentiable)
+
+fn square(x: f32) -> f32 { x * x }
+
+impl Differentiable[square, f64, f64] {
+  fn backward(args: f64, d_out: f64) -> f64 {
+    args * d_out
+  }
+}
+
+fn main() {}
+"#;
+    let errs = check(wrong_out.as_bytes())
+        .expect_err("expected explicit Differentiable impl with mismatched out types to fail");
+    assert!(
+        errs.iter().any(|e| e.message.contains("Function")),
+        "expected Function out-type mismatch error, got: {errs:?}"
+    );
+}
+
+fn grad_2d_matrix_matches_finite_differences() {
+    let source = r#"use std.autodiff (grad)
+use std.console (Console, print)
+
+fn mat_sq(m: [2, 3]f32) -> f32 {
+  sum(for i, j { m[i, j] ^ 2 })
+}
+
+fn main() <Console, Alloc> {
+  m: [2, 3]f32 = [[1.0, -2.0, 3.0], [0.5, 4.0, -1.5]]
+  g = grad(mat_sq)(m)
+  print("{g[0, 0]}")
+  print("{g[0, 1]}")
+  print("{g[0, 2]}")
+  print("{g[1, 0]}")
+  print("{g[1, 1]}")
+  print("{g[1, 2]}")
+  neg_pow: f64 = -2.0 ^ 2
+  print("{neg_pow}")
+}
+"#;
+    let vals = parse_floats(&eval_output(source));
+    assert_eq!(vals.len(), 7);
+    let inputs = [1.0, -2.0, 3.0, 0.5, 4.0, -1.5];
+    let h = 1e-4;
+    for (i, (&actual, x)) in vals[..6].iter().zip(inputs).enumerate() {
+        let fd = ((x + h) * (x + h) - (x - h) * (x - h)) / (2.0 * h);
+        assert_close(actual, fd, 1e-3, &format!("matrix grad[{i}] vs finite diff"));
+    }
+    assert_close(vals[6], -4.0, 1e-9, "-2.0 ^ 2 == -(2.0 ^ 2)");
+}
+
 

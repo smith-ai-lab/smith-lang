@@ -2,7 +2,9 @@
 type: specification
 title: Reductions
 description: sum, max, and mean reduce a view to one value, and a reduction inside a for gives each element of an array.
-status: planned
+status: partial
+built:
+  - "`sum(v)` and `mean(v)` on float (`f32`/`f64`) arrays, matrices, and `for` views, including differentiation through `std.autodiff.grad` and `value_and_grad`"
 ---
 
 # Reductions
