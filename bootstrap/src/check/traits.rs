@@ -2477,6 +2477,25 @@ impl<'a> Checker<'a> {
                     self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], mistakes);
                     return Ty::Unknown;
                 }
+                if !matches!(body.numbers, Numbers::Finding(_)) && self.solve.is_none() {
+                    match &impl_idx {
+                        By::Impl(i, args) => {
+                            let mut full = args.clone();
+                            full.extend(own.clone());
+                            self.resolved_calls.insert(
+                                addr(call),
+                                ResolvedCall::Direct(Template::Impl(*i, fi), full),
+                            );
+                        }
+                        By::Bound => {
+                            self.resolved_calls.insert(
+                                addr(call),
+                                ResolvedCall::BoundTrait(k, fi, types.clone(), own.clone()),
+                            );
+                        }
+                        By::Given => {}
+                    }
+                }
                 let mut resolved = all.clone();
                 resolved.extend(own.clone());
                 if let Some(places) = params_of(&sig.params, sig.by_position(), &call.args) {

@@ -1298,7 +1298,7 @@ impl<'a> Checker<'a> {
         };
         let types = vec![receiver_ty.clone(), arg_ty.clone(), Ty::Unknown];
         match defs.find(k, &types, body.scope, &mut Vec::new()) {
-            Found::Yes(all, _) => {
+            Found::Yes(all, by) => {
                 if call.args.len() == 1
                     && let (Ty::Int(_), Ty::Int(wide)) = (&arg_ty, &all[1])
                     && arg_ty != all[1]
@@ -1313,6 +1313,23 @@ impl<'a> Checker<'a> {
                         {
                             self.widened.insert(addr(&arg.value), *wide);
                         }
+                    }
+                }
+                if !matches!(body.numbers, Numbers::Finding(_)) && self.solve.is_none() {
+                    match by {
+                        traits::By::Impl(i, args) => {
+                            self.resolved_calls.insert(
+                                addr(call),
+                                ResolvedCall::Direct(Template::Impl(i, 0), args),
+                            );
+                        }
+                        traits::By::Bound => {
+                            self.resolved_calls.insert(
+                                addr(call),
+                                ResolvedCall::BoundTrait(k, 0, types.clone(), Vec::new()),
+                            );
+                        }
+                        traits::By::Given => {}
                     }
                 }
                 self.call_trait_calls.insert(addr(call), receiver_ty);
@@ -1686,9 +1703,6 @@ impl<'a> Checker<'a> {
         if is_arena_call(defs, call) {
             return self.arena_call(body, call);
         }
-        if is_device_call(defs, call) {
-            return self.device_call(body, call, want);
-        }
         // A name that holds the function `g` by the type `g` is called as `g` is.
         let name = match through {
             Some(g) => written_name(&defs.file.functions[g].name),
@@ -1920,6 +1934,16 @@ impl<'a> Checker<'a> {
                 return Ty::structure(u, held);
             }
             let type_args: Vec<Ty> = sol.iter().flatten().cloned().collect();
+            if !matches!(body.numbers, Numbers::Finding(_)) && self.solve.is_none() {
+                let full_args: Vec<Ty> = sol
+                    .iter()
+                    .map(|t| t.clone().unwrap_or(Ty::Unknown))
+                    .collect();
+                self.resolved_calls.insert(
+                    addr(call),
+                    ResolvedCall::Direct(Template::Free(f), full_args),
+                );
+            }
             self.finish_call_comptime(
                 body,
                 call,
@@ -1974,6 +1998,9 @@ impl<'a> Checker<'a> {
                 {
                     let receiver_ty = ty.clone();
                     return self.call_trait(body, call, receiver_ty, call.name_pos);
+                }
+                if is_device_call(defs, call) && body.names.iter().all(|(n, _)| n != name) {
+                    return self.device_call(body, call, want);
                 }
                 // What is not known was reported where it was bound.
                 if !matches!(

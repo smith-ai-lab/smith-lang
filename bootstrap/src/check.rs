@@ -66,8 +66,9 @@ use crate::parser::{
     Match, Over, Param, Part, Pattern, Qualified, Range, Stmt, Struct, Trait, Type, Use,
 };
 use effects_with_and_try::{
-    BUILT, BUILT_IN_EFFECTS, ComptimeSite, Effect, LIBRARY_EFFECTS, check_groups, declarations,
-    is_arena_call, is_comptime_immutable, is_device_call, provided_by, resolve_effect_index,
+    BUILT, BUILT_IN_EFFECTS, ComptimeSite, Effect, LIBRARY_EFFECTS, ResolvedCall, check_groups,
+    declarations, is_arena_call, is_comptime_immutable, is_device_call, provided_by,
+    resolve_effect_index,
 };
 use lists_and_text::{as_read, is_freeze, is_push, is_utf8};
 use match_and_patterns::{pattern_names, pattern_types_in};
@@ -3689,6 +3690,7 @@ fn finish_check_file(
         wrapped: checker.wrapped,
         value_calls: checker.value_calls,
         call_trait_calls: checker.call_trait_calls,
+        device_calls: checker.device_calls,
         fn_values: checker.fn_values,
         named: checker.named,
         named_calls: checker.named_calls,
@@ -4089,7 +4091,7 @@ fn run_checker<'a>(
             checker.recursion(k, &mut Set::default(), &mut Set::default());
         }
     }
-    checker.check_gpu_scopes(reached);
+    checker.check_gpu_scopes(reached, unbuilt, start_at);
     checker
 }
 
@@ -8016,6 +8018,8 @@ struct Typed<'a> {
     /// The calls of a callable value that desugar to `Call.call`, by their
     /// addresses, with the receiver's type in the defining function's scope.
     call_trait_calls: Map<usize, Ty>,
+    /// Confirmed `with device(gpu)` calls, by their addresses.
+    device_calls: Set<usize>,
     /// The names of functions passed as values, by their addresses, with
     /// the function each names.
     fn_values: Map<usize, usize>,
@@ -8302,7 +8306,7 @@ impl<'a> Typed<'a> {
                 if is_arena_call(defs, call) {
                     return Callee::Arena;
                 }
-                if is_device_call(defs, call) {
+                if self.device_calls.contains(&addr(call)) {
                     return Callee::Device;
                 }
                 let Some(found) = defs.trait_fns_at(call.name_pos, name).next() else {
@@ -8613,6 +8617,8 @@ impl<'a> Checker<'a> {
             settled: false,
             value_calls: Set::default(),
             call_trait_calls: Map::default(),
+            device_calls: Set::default(),
+            resolved_calls: Map::default(),
             fn_values: Map::default(),
             named: Set::default(),
             named_calls: Map::default(),
@@ -8747,6 +8753,11 @@ struct Checker<'a> {
     /// Calls `value(args...)` desugared to `Call.call`, by call address, with
     /// the receiver's type in the defining function's scope.
     call_trait_calls: Map<usize, Ty>,
+    /// Confirmed `with device(gpu)` calls, by their addresses.
+    device_calls: Set<usize>,
+    /// Resolved call targets (free functions, trait impls, `Call` impls) and
+    /// their type arguments in the caller's scope, by call address.
+    resolved_calls: Map<usize, ResolvedCall>,
     /// The names of functions passed as values, by their addresses, with
     /// the function each names.
     fn_values: Map<usize, usize>,
@@ -9660,6 +9671,7 @@ impl<'a> Checker<'a> {
                 &self.types,
                 &self.wrapped,
                 &self.call_trait_calls,
+                &self.device_calls,
                 (view.f, scope, &view.params),
                 &mut self.errors,
                 &mut self.drops,
