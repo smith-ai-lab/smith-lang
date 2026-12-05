@@ -223,7 +223,35 @@ pub fn narrow_info(f: &Function) -> NarrowInfo {
                     let mut max_hi = 0u64;
                     for &(pred_b, ji) in &preds[b] {
                         let arg = jump_of(&f.blocks[pred_b].end, ji).args[pi];
-                        let (lo, hi) = eff_range(pred_b, arg, &range);
+                        let (mut lo, mut hi) = eff_range(pred_b, arg, &range);
+                        if let End::Switch { on, jumps } = &f.blocks[pred_b].end
+                            && jumps.len() == 2
+                            && jumps[0].block != jumps[1].block
+                            && let Some(Def::Inst(cb, ci, _)) = defs[on.0]
+                            && let Op::Compare {
+                                op: Compare::LessU,
+                                a,
+                                b: rhs,
+                            } = f.blocks[cb].instructions[ci].op
+                        {
+                            let (orig_lo, orig_hi) = (lo, hi);
+                            if ji == 1 {
+                                if arg == a && range[rhs.0].1 > 0 {
+                                    hi = hi.min(range[rhs.0].1 - 1);
+                                } else if arg == rhs {
+                                    lo = lo.max(range[a.0].0.saturating_add(1));
+                                }
+                            } else if ji == 0 {
+                                if arg == a {
+                                    lo = lo.max(range[rhs.0].0);
+                                } else if arg == rhs {
+                                    hi = hi.min(range[a.0].1);
+                                }
+                            }
+                            if lo > hi {
+                                (lo, hi) = (orig_lo, orig_hi);
+                            }
+                        }
                         min_lo = min_lo.min(lo);
                         max_hi = max_hi.max(hi);
                     }

@@ -24,7 +24,7 @@
 //! no value that a pass took away.
 
 use super::graph::{self, jumps, jumps_mut};
-use super::{common, ifconvert, lookup, sink};
+use super::{common, fold, ifconvert, lookup, rotate, sink};
 
 use super::{Block, End, Function, Jump, Op, Program, Value};
 
@@ -57,6 +57,11 @@ pub fn remove_counting(program: Program) -> (Program, usize) {
                     break;
                 }
                 f = common::shared(f);
+                let (next, _) = removed(f);
+                f = next;
+            }
+            if rotate::transform(&mut f) {
+                f = fold::folded(f);
                 let (next, _) = removed(f);
                 f = next;
             }
