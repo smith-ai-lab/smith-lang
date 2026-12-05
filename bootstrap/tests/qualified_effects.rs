@@ -392,4 +392,45 @@ fn main() <console.Console, Console> {
             .any(|e| e.message.contains("already listed") && !e.message.contains('@')),
         "expected clean mixed duplicate error, got: {errs:?}"
     );
+
+    // 6. Duplicate qualified effects inside an `effects` group.
+    let dup_group_qualified = "\
+use std (console)
+
+effects Io = <console.Console, console.Console>
+
+fn main() <Io> {
+  console.print(\"hi\")
+}
+";
+    let errs = check(dup_group_qualified.as_bytes())
+        .expect_err("duplicate qualified effect in group must be refused");
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("already listed") && !e.message.contains('@')),
+        "expected clean group duplicate error, got: {errs:?}"
+    );
+    assert!(
+        errs.iter()
+            .any(|e| e.fix.as_deref() == Some("write `<console.Console>`")),
+        "expected valid qualified group fix, got: {errs:?}"
+    );
+
+    let dup_group_mixed = "\
+use std (console)
+use std.console (Console)
+
+effects Io = <console.Console, Console>
+
+fn main() <Io> {
+  console.print(\"hi\")
+}
+";
+    let errs = check(dup_group_mixed.as_bytes())
+        .expect_err("mixed qualified and unqualified duplicate effect in group must be refused");
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("already listed") && !e.message.contains('@')),
+        "expected clean mixed group duplicate error, got: {errs:?}"
+    );
 }
