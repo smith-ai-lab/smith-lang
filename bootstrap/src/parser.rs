@@ -904,7 +904,8 @@ fn parse_file(
                         let prefix: Vec<&str> = u.module.iter().map(|(n, _)| n.as_str()).collect();
                         let prefix = prefix.join(".");
                         let names: Vec<&str> = u.names.iter().map(|n| n.name.as_str()).collect();
-                        if is_group(&prefix, &names) {
+                        if is_group(&prefix, &names) && !p.modules.iter().any(|(n, _)| n == &prefix)
+                        {
                             for item in &u.names {
                                 let called = item
                                     .alias

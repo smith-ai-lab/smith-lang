@@ -77,7 +77,7 @@ pub fn read(source: &str) -> Result<Tests, Vec<Error>> {
         });
     };
     let failed = failed_name(&file);
-    let key = listed(&file, &["std", "random"], "Key").or_else(|| {
+    let key = listed(&file, "std.random", "Key").or_else(|| {
         let local = file.structs.iter().any(|s| s.name == "Key")
             || file.enums.iter().any(|e| e.name == "Key")
             || file.uses.iter().any(|u| {
@@ -137,11 +137,8 @@ pub fn read(source: &str) -> Result<Tests, Vec<Error>> {
     }
     let listed: Vec<&String> = tests.iter().flat_map(|t| &t.effects).collect();
     let mut imports = Vec::new();
-    for u in &file.uses {
-        if !u.listed || (u.module.len() == 1 && u.module[0].0 == "std") {
-            continue;
-        }
-        let names: Vec<(String, String)> = (u.names.iter())
+    for (module, use_names) in resolved_uses(&file) {
+        let names: Vec<(String, String)> = (use_names.iter())
             .map(|n| {
                 let alias = n.alias.as_ref().map_or(&n.name, |(a, _)| a);
                 (n.name.clone(), alias.clone())
@@ -149,8 +146,7 @@ pub fn read(source: &str) -> Result<Tests, Vec<Error>> {
             .filter(|(_, alias)| listed.contains(&alias))
             .collect();
         if !names.is_empty() {
-            let module: Vec<&str> = u.module.iter().map(|(n, _)| n.as_str()).collect();
-            imports.push((module.join("."), names));
+            imports.push((module, names));
         }
     }
     if errors.is_empty() {
@@ -164,23 +160,57 @@ pub fn read(source: &str) -> Result<Tests, Vec<Error>> {
     }
 }
 
+/// The name-list `use` lines of a file, with any single-segment qualifier
+/// imported by an earlier `use` line resolved to its full module path.
+fn resolved_uses(file: &parser::File) -> Vec<(String, &[parser::Listed])> {
+    let mut qualifiers: Vec<(String, String)> = Vec::new();
+    let mut out = Vec::new();
+    for u in &file.uses {
+        let module = u
+            .module
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+        if !u.listed {
+            let (called, _) = u.called();
+            qualifiers.push((called.to_string(), module));
+        } else if u.module.len() == 1 && u.module[0].0 == "std" {
+            for item in &u.names {
+                let called = item
+                    .alias
+                    .as_ref()
+                    .map_or(item.name.as_str(), |(a, _)| a.as_str());
+                qualifiers.push((called.to_string(), format!("std.{}", item.name)));
+            }
+        } else {
+            let resolved = if u.module.len() == 1 {
+                qualifiers
+                    .iter()
+                    .find(|(q, _)| q == &module)
+                    .map_or(module, |(_, target)| target.clone())
+            } else {
+                module
+            };
+            out.push((resolved, u.names.as_slice()));
+        }
+    }
+    out
+}
+
 /// The name the file gives `Failed` of `std.test`, which is `Failed` when it
 /// does not list it, as the checker then says.
 fn failed_name(file: &parser::File) -> String {
-    listed(file, &["std", "test"], "Failed").unwrap_or_else(|| "Failed".to_string())
+    listed(file, "std.test", "Failed").unwrap_or_else(|| "Failed".to_string())
 }
 
 /// The name the file gives `name` of the module, when a `use` lists it.
-fn listed(file: &parser::File, of: &[&str], name: &str) -> Option<String> {
-    file.uses.iter().find_map(|u| {
-        if !u.listed {
-            return None;
-        }
-        let module: Vec<&str> = u.module.iter().map(|(n, _)| n.as_str()).collect();
+fn listed(file: &parser::File, of: &str, name: &str) -> Option<String> {
+    resolved_uses(file).into_iter().find_map(|(module, names)| {
         if module != of {
             return None;
         }
-        let listed = u.names.iter().find(|n| n.name == name)?;
+        let listed = names.iter().find(|n| n.name == name)?;
         Some(
             listed
                 .alias
