@@ -620,6 +620,18 @@ fn unflatten_sym_scalars(
   (.const_val(ctx), offset)
 }
 
+fn bounded_mul(a: Nat, b: Nat) -> Nat {
+  mut acc: Nat = 0
+  if a < 100000 and b < 100000 {
+    loop _ in 0..a {
+      if acc < 10000000000 {
+        acc = acc + b
+      }
+    }
+  }
+  acc
+}
+
 fn count_type_scalars(ty: str, ctx: Code[()], fuel: Nat) -> Nat
   decreases fuel
 {
@@ -637,7 +649,7 @@ fn count_type_scalars(ty: str, ctx: Code[()], fuel: Nat) -> Nat
     if dims.size == 1 {
       per = count_type_scalars(elem_ty, ctx, fuel - 1)
       if dims[0] < 10000 and per < 100000 {
-        return dims[0] * per
+        return bounded_mul(dims[0], per)
       }
     }
     return 0
@@ -795,7 +807,7 @@ fn eval_const_nat(expr: Code[()], env: List[(str, SymVal)], fuel: Nat) -> Option
           } else if label == "-" {
             if a >= b { .some(a - b) } else { .none }
           } else {
-            if a < 100000 and b < 100000 { .some(a * b) } else { .none }
+            if a < 100000 and b < 100000 { .some(bounded_mul(a, b)) } else { .none }
           }
         }
         _ { .none }
@@ -1051,9 +1063,12 @@ fn diff_expr(
                 c = const_idxs[1]
                 cols = dims[1]
                 if r < 10000 and cols < 10000 and c < cols {
-                  flat: Nat = r * cols + c
-                  if flat < elems.size {
-                    return clone_sym(elems[flat], expr, 64)
+                  base = bounded_mul(r, cols)
+                  if base < 10000000000 {
+                    flat: Nat = base + c
+                    if flat < elems.size {
+                      return clone_sym(elems[flat], expr, 64)
+                    }
                   }
                 }
               }
@@ -1440,12 +1455,15 @@ fn add_sym_adj(
         loop r in 0..rows {
           loop c in 0..cols {
             if r < 10000 and cols < 10000 and c < 10000 {
-              flat: Nat = r * cols + c
-              if flat < elems.size {
-                mut idxs: List[Code[()]] = []
-                push(mut idxs, __code_lit_int(r))
-                push(mut idxs, __code_lit_int(c))
-                add_sym_adj(mut adjs, elems[flat], __code_index(grad_expr, idxs), fuel - 1)
+              base = bounded_mul(r, cols)
+              if base < 10000000000 {
+                flat: Nat = base + c
+                if flat < elems.size {
+                  mut idxs: List[Code[()]] = []
+                  push(mut idxs, __code_lit_int(r))
+                  push(mut idxs, __code_lit_int(c))
+                  add_sym_adj(mut adjs, elems[flat], __code_index(grad_expr, idxs), fuel - 1)
+                }
               }
             }
           }
