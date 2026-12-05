@@ -2275,13 +2275,14 @@ impl<'a> Walk<'a> {
         if let Some(f) = value_fn.filter(|f| f.take) {
             self.spend(st, &f.name, call.pos);
         }
+        let written = super::written_name(&call.callee);
         let handler_body = call.qualifier.is_none()
             && (super::effects_with_and_try::is_arena_call(defs, call)
                 || defs.effect_def_at(call.name_pos, &call.callee).is_some()
                 || super::frames::is_frame_call(call)
                 // The work of a child runs once, after the call has moved on,
                 // and the body of a group runs once, in its scheduler.
-                || (matches!(call.callee.as_str(), "spawn" | "tasks")
+                || (matches!(written, "spawn" | "tasks")
                     && defs
                         .function(call.name_pos, &call.callee)
                         .is_some_and(|f| super::of_std(defs.file.functions[f].pos))));
@@ -2314,8 +2315,7 @@ impl<'a> Walk<'a> {
                 && let Some(error) = self.error(
                     arg.value.pos(),
                     format!(
-                        "`{}` takes a list, which it may grow, and this is a slice, which cannot change",
-                        call.callee
+                        "`{written}` takes a list, which it may grow, and this is a slice, which cannot change",
                     ),
                 )
             {
@@ -2332,11 +2332,11 @@ impl<'a> Walk<'a> {
                     && matches!(&arg.value, Expr::Name { name: n, .. }
                         if self.f.params.iter().any(|p| p.name == *n && p.ty.function && p.take)) =>
                 {
-                    Flow::Taken(name)
+                    Flow::Taken(written)
                 }
                 // `push` takes its list and its item, `append` its list.
-                _ if super::lists_and_text::gives_away(defs, call, arg) => Flow::Taken(name),
-                (Some(p), _) if p.take => Flow::Taken(name),
+                _ if super::lists_and_text::gives_away(defs, call, arg) => Flow::Taken(written),
+                (Some(p), _) if p.take => Flow::Taken(written),
                 (None, Some(f)) => {
                     let at = if arg.name.is_none() && !arg.after {
                         position += 1;
@@ -2345,7 +2345,7 @@ impl<'a> Walk<'a> {
                         usize::MAX
                     };
                     if f.takes.get(at).copied().unwrap_or(false) {
-                        Flow::Taken(name)
+                        Flow::Taken(written)
                     } else {
                         Flow::Lend
                     }
@@ -2389,7 +2389,7 @@ impl<'a> Walk<'a> {
                         Kept::Lent
                     };
                     let spawned = call.qualifier.is_none()
-                        && call.callee == "spawn"
+                        && written == "spawn"
                         && defs
                             .function(call.name_pos, &call.callee)
                             .is_some_and(|f| super::of_std(defs.file.functions[f].pos));

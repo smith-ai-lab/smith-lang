@@ -10,7 +10,7 @@ pub(super) fn is_push(defs: &Defs, call: &Call) -> bool {
     let name = call.callee.as_str();
     call.qualifier.is_none()
         && match name {
-            "push" | "append" => {
+            "push" | "append" | "push@std.list" | "append@std.list" => {
                 defs.function(call.name_pos, name).is_none()
                     && defs.struct_at(call.name_pos, name).is_none()
             }
@@ -38,7 +38,10 @@ pub(super) fn is_library_call(call: &Call) -> bool {
 
 /// Whether a call is of `append`, as `push` is of `push`.
 fn is_append(call: &Call) -> bool {
-    call.callee == "append" || call.callee == "__append"
+    matches!(
+        call.callee.as_str(),
+        "append" | "append@std.list" | "__append"
+    )
 }
 
 /// Whether a call lets go of the argument `arg`: both of `push` and the
@@ -110,9 +113,9 @@ pub(super) fn as_read(given: &Ty, pattern: &Ty) -> Ty {
 /// of the program takes the name of.
 pub(super) fn is_freeze(defs: &Defs, call: &Call) -> bool {
     call.qualifier.is_none()
-        && call.callee == "freeze"
-        && defs.function(call.name_pos, "freeze").is_none()
-        && defs.struct_at(call.name_pos, "freeze").is_none()
+        && matches!(call.callee.as_str(), "freeze" | "freeze@std.list")
+        && defs.function(call.name_pos, &call.callee).is_none()
+        && defs.struct_at(call.name_pos, &call.callee).is_none()
         || is_library_finish(call)
 }
 
@@ -230,7 +233,7 @@ impl<'a> Checker<'a> {
                     call.args[0].value.pos(),
                     format!(
                         "`{}` takes a list, and this is {given}",
-                        call.callee.trim_start_matches("__")
+                        written_name(&call.callee).trim_start_matches("__")
                     ),
                 ));
                 Ty::Unknown
@@ -301,7 +304,7 @@ impl<'a> Checker<'a> {
     pub(super) fn push(&mut self, body: &mut Body<'a>, call: &Call, want: &Want) -> Ty {
         let defs = self.defs;
         let appends = is_append(call);
-        let name = &call.callee;
+        let name = written_name(&call.callee);
         self.needs_named(body, "Alloc", call.pos, &format!("`{name}`"));
         let plain = call.args.iter().all(|a| a.name.is_none() && !a.after);
         if call.args.len() != 2 || !plain {

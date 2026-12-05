@@ -487,7 +487,7 @@ impl<'a> Typed<'a> {
         // `push` is the compiler's own, as long as no function of the file
         // takes the name.
         if call.args.len() == 2
-            && call.callee == "push"
+            && written_name(&call.callee) == "push"
             && super::lists_and_text::is_push(self.defs, call)
         {
             return self.core_call(

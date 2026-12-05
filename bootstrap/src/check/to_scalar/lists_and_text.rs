@@ -268,7 +268,7 @@ impl<'a> Lowering<'a> {
         let (ty, mut args) = self.expr(out, &call.args[0].value, env);
         let more = self.expr(out, &call.args[1].value, env).1;
         let results = self.scalars(&ty);
-        let kind = match call.callee.ends_with("append") {
+        let kind = match super::super::written_name(&call.callee).ends_with("append") {
             true => {
                 args.extend(&more[..2]);
                 Runtime::Append(self.element(&ty))
