@@ -566,9 +566,13 @@ fn main() <Console, Alloc> {
         .blocks
         .iter()
         .enumerate()
-        .find_map(|(b, block)| match &block.end {
-            scalar::End::Jump(j) if j.block <= b => Some((j.block, b)),
-            _ => None,
+        .find_map(|(b, block)| {
+            block
+                .end
+                .jumps()
+                .iter()
+                .find(|j| j.block <= b)
+                .map(|j| (j.block, b))
         })
         .expect("a loop back-edge");
     let loop_blocks: Vec<&scalar::Block> = (header..=body).map(|b| &f.blocks[b]).collect();
