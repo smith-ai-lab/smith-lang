@@ -14,9 +14,10 @@ built:
   - "a range whose bound is the name of a parameter, `0..n` or `m..256`, as the type of a parameter: the body knows that the parameter is below `n` or at least `m`, as a `requires` says, and a call compiles when its argument is shown to be, and is the empty type where `n` is not above the first bound"
   - "a name for a bound in the type of a result, as `0..n` or `m..256`, which the function is shown to give and a caller knows, and in the type of a binding made with `=`, which is shown where it is written and known wherever the name is used, and a name in the type of a field, of a `mut`, or inside another type refused with the reason, and a `mut` or an unbound name refused as a bound"
   - "the `size` of a name as a bound, `0..xs.size` or `xs.size..256`, wherever a name is a bound, where `xs` is a `List` or a `Slice` that is a parameter or an `=` binding, and no other field and no bound that is worked out, such as `0..n + 1` or `0..g.rows`, which is refused with \"a bound is a whole number, a name, or the `size` of a name\""
-  - "not the `size` of a `str` or of an array as a bound, as no fact is known of the size of a text"
+  - "not the `size` of a `str` or of an array as a bound"
   - "a `mut` with no stated type given the smallest range that holds every value it is given"
   - "a range has every trait implemented for a range that holds it, among sizes the one it is kept at, with overlapping range implementations refused at the second (except two different named sizes), and a bounded type parameter widened to the range of the implementation it meets the bound through, except a type parameter held by a `mut` parameter whose bounds never produce that type and whose implementations keep the same size and signedness; `Wrapping` stays only for a range that fills a size"
+  - "the `size` of a `List`, a `Slice`, or a `str` is a `Nat` that `arith` knows is below 2 to the 48 (`0..281474976710656`), widening implicitly to `0..281474976710656`"
 ---
 
 # Number types
@@ -191,6 +192,8 @@ fn longer(a: List[Byte], b: List[Byte]) -> Nat {
   if a.size > b.size { a.size } else { b.size }
 }
 ```
+
+The `size` of a `List`, a `Slice`, or a `str` is a `Nat` that `arith` knows is below 2 to the 48 (`0..281474976710656`), as [List](../library/list.md) and [Text and bytes](text.md) say.
 
 The prelude also holds the names of machine sizes, which need no import.
 

@@ -65,6 +65,10 @@ pub const ONCE: &[Test] = &[
         "the_time_to_check_loops_grows_with_their_number_and_no_faster",
         the_time_to_check_loops_grows_with_their_number_and_no_faster,
     ),
+    (
+        "a_str_size_bound_proves_byte_loops_and_refuses_overflow",
+        a_str_size_bound_proves_byte_loops_and_refuses_overflow,
+    ),
 ];
 
 fn run(source: &str) -> Outcome {
@@ -646,5 +650,106 @@ fn the_time_to_check_loops_grows_with_their_number_and_no_faster() {
     assert!(
         large < small * 14.0,
         "60 loops took {small}s and 300 took {large}s, which is more than linear"
+    );
+}
+
+/// `str.size` widens implicitly to `0..2^48` directly and through `=`
+/// bindings, so byte loops (`loop b in s`, `loop b in text.trim(input)`,
+/// `loop i in 0..s.size`, and `loop i in 0..n`) prove bounded sums with plain
+/// `+` and return `u64`, while a per-byte summand whose product with `2^48`
+/// exceeds `u64.max` is refused.
+fn a_str_size_bound_proves_byte_loops_and_refuses_overflow() {
+    let accepted = "\
+use std.console (Console, print)
+use std.text as text
+
+fn direct_size(s: str) -> 0..281474976710656 { s.size }
+
+fn bound_size(s: str) -> 0..281474976710656 {
+  n = text.trim(s).size
+  n
+}
+
+fn trimmed_steps(input: str) -> u64 {
+  mut total = 0
+  loop b in text.trim(input) {
+    step: 1..7 = if b == 'A' { 1 } else { 6 }
+    total = total + step
+  }
+  total
+}
+
+fn count_bytes(s: str) -> u64 {
+  mut total = 0
+  loop b in s { total = total + 1 }
+  total
+}
+
+fn range_steps(s: str) -> u64 {
+  mut total = 0
+  loop i in 0..s.size {
+    step: 1..7 = if s[i] == 'A' { 1 } else { 6 }
+    total = total + step
+  }
+  total
+}
+
+fn bound_range_steps(input: str) -> u64 {
+  n = text.trim(input).size
+  mut total = 0
+  loop i in 0..n {
+    step: 1..7 = 3
+    total = total + step
+  }
+  total
+}
+
+fn main() <Console, Alloc> {
+  print(\"{direct_size(\"hi\")} {bound_size(\" hi \")} {trimmed_steps(\" AB \")} {count_bytes(\"abc\")} {range_steps(\"AB\")} {bound_range_steps(\" hi \")}\")
+}
+";
+    assert_eq!(
+        run(accepted),
+        Outcome {
+            stdout: b"2 2 7 3 7 6\n".to_vec(),
+            status: 0,
+        }
+    );
+
+    // One below 2^48 is refused for `s.size` and `n = text.trim(s).size`.
+    let too_tight = "\
+use std.console (Console, print)
+use std.text as text
+
+fn bound_size(s: str) -> 0..281474976710655 {
+  n = text.trim(s).size
+  n
+}
+
+fn main() <Console, Alloc> {
+  print(\"{bound_size(\"hi\")}\")
+}
+";
+    assert!(!refused(too_tight).is_empty());
+
+    // Adding a `u32` per byte can reach 2^32 * 2^48 = 2^80 > 2^64, so it is refused.
+    let overflow = "\
+use std.console (Console, print)
+
+fn sum_u32(s: str, step: u32) -> u64 {
+  mut total = 0
+  loop b in s { total = total + step }
+  total
+}
+
+fn main() <Console, Alloc> {
+  print(\"{sum_u32(\"ab\", 10)}\")
+}
+";
+    let said = refused(overflow);
+    assert!(
+        said.iter()
+            .any(|m| m.contains("`total`") && m.contains("64 bits")),
+        "{said:?}"
     );
 }
