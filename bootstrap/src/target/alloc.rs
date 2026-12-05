@@ -739,7 +739,7 @@ fn compute_call_saves(
                     if in_alive[v]
                         && last_here[v] != at
                         && let Home::Register(r) = homes[v]
-                        && !offer.is_preserved(r)
+                        && (!offer.is_preserved(r) || is_lost_by_calls(f.types[v]))
                     {
                         regs.push((r, f.types[v]));
                     }

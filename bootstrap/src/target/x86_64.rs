@@ -3897,25 +3897,30 @@ impl<S: System> Writer<'_, S> {
                 let on = self.read(asm, RAX, *on);
                 let table = asm.label();
                 asm.jump_through(on, table);
+                self.frame_active.set(self.plan.frame[block]);
                 let moves_nothing = |jump: &crate::scalar::Jump| {
                     moves::is_empty(&self.jump_moves(jump))
                         && !self.plan.edge_has_transition(block, jump.block)
                 };
-                let entries: Vec<usize> = (jumps.iter())
-                    .map(|jump| {
-                        if moves_nothing(jump) {
-                            self.labels[jump.block]
-                        } else {
+                let needs_stub: Vec<bool> = jumps.iter().map(|j| !moves_nothing(j)).collect();
+                let entries: Vec<usize> = jumps
+                    .iter()
+                    .enumerate()
+                    .map(|(i, jump)| {
+                        if needs_stub[i] {
                             asm.label()
+                        } else {
+                            self.labels[jump.block]
                         }
                     })
                     .collect();
                 asm.table_entries(table, entries.clone());
-                let last = jumps.iter().rposition(|j| !moves_nothing(j));
+                let last = needs_stub.iter().rposition(|&b| b);
                 for (i, jump) in jumps.iter().enumerate() {
-                    if !moves_nothing(jump) {
+                    if needs_stub[i] {
                         asm.bind(entries[i]);
                         let falls = if Some(i) == last { next } else { usize::MAX };
+                        self.frame_active.set(self.plan.frame[block]);
                         self.jump(asm, block, jump, falls);
                     }
                 }
