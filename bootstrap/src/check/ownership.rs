@@ -471,7 +471,7 @@ fn merge_borrows(into: &mut Vec<Path>, from: Vec<Path>) {
 /// into a `List`'s buffer.
 fn may_hold_borrow(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
     let parts: Vec<Ty> = match ty {
-        Ty::Slice(_) | Ty::Text | Ty::Param(_) => return true,
+        Ty::Slice(_) | Ty::Text | Ty::Param(_) | Ty::Fn(_) => return true,
         Ty::Struct(s, args) => defs.fields[*s].iter().map(|t| t.subst(args)).collect(),
         Ty::Enum(e, args) => (defs.cases[*e].iter().flatten())
             .map(|t| t.subst(args))
@@ -807,6 +807,38 @@ impl<'a> Walk<'a> {
             }
             _ => None,
         }
+    }
+
+    /// The root place borrowed when slicing `e`. Walks through field accesses
+    /// and indexing (`xss[0]`, `boxes[0].xs`), dropping projections below any
+    /// index so the borrow attaches to the indexed container place, and clears
+    /// projections when `path.0` is an aliased loop element.
+    fn borrow_place(&self, e: &Expr) -> Option<Path> {
+        fn go(walk: &Walk<'_>, e: &Expr) -> Option<(Path, bool)> {
+            match e {
+                Expr::Name { name, .. } => walk
+                    .types
+                    .contains_key(&addr(e))
+                    .then(|| ((name.clone(), Vec::new()), false)),
+                Expr::Field { of, name, .. } => {
+                    let (mut path, indexed) = go(walk, of)?;
+                    if !indexed {
+                        path.1.push(name.clone());
+                    }
+                    Some((path, indexed))
+                }
+                Expr::Index { of, .. } => {
+                    let (path, _) = go(walk, of)?;
+                    Some((path, true))
+                }
+                _ => None,
+            }
+        }
+        let (mut path, _) = go(self, e)?;
+        if let Some(root) = self.alias.get(&path.0) {
+            path = (root.clone(), Vec::new());
+        }
+        Some(path)
     }
 
     /// Whether an expression is a name that holds a value, or a field or an
@@ -1673,11 +1705,8 @@ impl<'a> Walk<'a> {
                     self.eval(st, end, Flow::Lend);
                 }
                 if matches!(self.types.get(&addr(&**of)), Some(Ty::List(_)))
-                    && let Some(mut path) = self.place(of)
+                    && let Some(path) = self.borrow_place(of)
                 {
-                    if let Some(root) = self.alias.get(&path.0) {
-                        path.0 = root.clone();
-                    }
                     merge_borrows(&mut inner.borrows, vec![path]);
                 }
                 Eval {
@@ -1690,23 +1719,39 @@ impl<'a> Walk<'a> {
                 // A lambda that is stored or returned takes the values of what it
                 // reads, as a value that is stored or returned does, so a value
                 // without `Copy` is given away and one that is lent is refused.
-                if let Some(s) = self.defs.env_of(l)
-                    && !matches!(flow, Flow::Bind)
-                {
-                    let mut all = Vec::new();
-                    for value in values(&l.body) {
-                        super::walk(value, &mut all);
-                    }
-                    for field in &self.defs.file.structs[s].fields {
-                        let read = all
-                            .iter()
-                            .find(|e| matches!(e, Expr::Name { name, .. } if *name == field.name));
-                        if let Some(read) = read {
-                            self.read(st, read, (field.name.clone(), Vec::new()), flow);
+                let mut borrows = Vec::new();
+                if let Some(s) = self.defs.env_of(l) {
+                    if !matches!(flow, Flow::Bind) {
+                        let mut all = Vec::new();
+                        for value in values(&l.body) {
+                            super::walk(value, &mut all);
+                        }
+                        for field in &self.defs.file.structs[s].fields {
+                            let read = all.iter().find(
+                                |e| matches!(e, Expr::Name { name, .. } if *name == field.name),
+                            );
+                            if let Some(read) = read {
+                                let res =
+                                    self.read(st, read, (field.name.clone(), Vec::new()), flow);
+                                merge_borrows(&mut borrows, res.borrows);
+                            }
+                        }
+                    } else if let Some(moved) = st.as_ref() {
+                        for field in &self.defs.file.structs[s].fields {
+                            let field_borrows: Vec<Path> = moved
+                                .borrows
+                                .iter()
+                                .filter(|(holder, _)| *holder == field.name)
+                                .map(|(_, p)| p.clone())
+                                .collect();
+                            merge_borrows(&mut borrows, field_borrows);
                         }
                     }
                 }
-                Eval::none()
+                Eval {
+                    lent: None,
+                    borrows,
+                }
             }
             Expr::Loop(l) => {
                 self.looping(st, l);
@@ -2719,6 +2764,46 @@ impl<'a> Walk<'a> {
         let mut position = 0;
         let mut given: Vec<(usize, &Expr)> = Vec::new();
         let mut arg_borrows: Vec<Path> = Vec::new();
+        let call_holder = format!("<call@{}>", addr(call));
+        if let Some(through) = &call.through {
+            let res = self.eval(st, through, Flow::Lend);
+            merge_borrows(&mut arg_borrows, res.borrows);
+        } else {
+            let callee_holder = match &call.qualifier {
+                Some((q, _)) if self.visible.iter().any(|(n, _)| n == q) => Some(q.as_str()),
+                None if self.visible.iter().any(|(n, _)| n == name) => Some(name),
+                _ => None,
+            };
+            if let Some(holder) = callee_holder
+                && let Some(moved) = st.as_ref()
+            {
+                if let Some((_, borrowed, at)) = moved
+                    .invalidated
+                    .iter()
+                    .find(|(h, _, _)| h == holder)
+                    .cloned()
+                {
+                    let via = (self.via.as_ref())
+                        .map(|f| format!(", and `{f}` holds it"))
+                        .unwrap_or_default();
+                    let message = format!(
+                        "`{holder}` is used here, after `{}` that it borrows was changed or given away at {}:{}{via}",
+                        self::written(&borrowed),
+                        at.line,
+                        at.col
+                    );
+                    self.error(call.pos, message);
+                }
+                let callee_borrows: Vec<Path> = moved
+                    .borrows
+                    .iter()
+                    .filter(|(h, _)| h == holder)
+                    .map(|(_, p)| p.clone())
+                    .collect();
+                merge_borrows(&mut arg_borrows, callee_borrows);
+            }
+        }
+        Self::record_borrows(st, &call_holder, &arg_borrows);
         for arg in &call.args {
             let ix = match (&arg.name, params) {
                 (Some((n, _)), Some(ps)) => ps.iter().position(|p| p.name == *n),
@@ -2784,10 +2869,10 @@ impl<'a> Walk<'a> {
                 _ => Flow::Lend,
             };
             self.marked(call, arg, flow, constructs);
-            match &arg.value {
+            let new_borrows = match &arg.value {
                 // A lambda that holds names, stored in a field, takes the values.
                 Expr::Lambda(l) if defs.env_of(l).is_some() => {
-                    self.eval(st, &arg.value, Flow::Stored);
+                    self.eval(st, &arg.value, Flow::Stored).borrows
                 }
                 Expr::Lambda(l) => {
                     // A handler's lambda for an operation owns what the
@@ -2825,25 +2910,34 @@ impl<'a> Walk<'a> {
                             .function(call.name_pos, &call.callee)
                             .is_some_and(|f| super::of_std(defs.file.functions[f].pos));
                     self.lambda(st, l, takes, (kept, spawned));
+                    Vec::new()
                 }
-                value => {
-                    if !matches!(flow, Flow::Lend)
-                        && let Some(place) = self.place(value)
-                        && !self.copies(value)
-                        && arg_borrows.iter().any(|p| overlap(p, &place))
-                    {
-                        self.error(
-                            value.pos(),
-                            format!(
-                                "`{}` cannot be changed or given away here while a slice of it is passed to `{written}`",
-                                self::written(&place)
-                            ),
-                        );
-                    }
-                    let res = self.eval(st, value, flow);
-                    merge_borrows(&mut arg_borrows, res.borrows);
+                value => self.eval(st, value, flow).borrows,
+            };
+            if let Some(moved) = st.as_mut() {
+                let bad: Vec<(Path, Pos)> = moved
+                    .invalidated
+                    .iter()
+                    .filter(|(h, _, _)| *h == call_holder)
+                    .map(|(_, p, at)| (p.clone(), *at))
+                    .collect();
+                moved.invalidated.retain(|(h, _, _)| *h != call_holder);
+                for (borrowed, at) in bad {
+                    self.error(
+                        at,
+                        format!(
+                            "`{}` cannot be changed or given away here while a slice of it is passed to `{written}`",
+                            self::written(&borrowed)
+                        ),
+                    );
                 }
             }
+            Self::record_borrows(st, &call_holder, &new_borrows);
+            merge_borrows(&mut arg_borrows, new_borrows);
+        }
+        if let Some(moved) = st.as_mut() {
+            moved.borrows.retain(|(h, _)| *h != call_holder);
+            moved.invalidated.retain(|(h, _, _)| *h != call_holder);
         }
         if !constructs && value_fn.is_none() && params.is_some() {
             self.generic(call, &given);
