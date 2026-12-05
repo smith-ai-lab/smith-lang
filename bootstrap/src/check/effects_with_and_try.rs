@@ -1732,13 +1732,22 @@ impl<'a> Checker<'a> {
     ) {
         let defs = self.defs;
         let mut gpu_templates: Set<Template> = Set::default();
+        let mut checked_by_scope: Map<usize, Set<Template>> = Map::default();
         for &item in reached {
             match item {
                 Item::Fn(f) if !defs.is_operation(f) => {
                     let t = Template::Free(f);
                     let body = &defs.file.functions[f].body;
                     let scope = &defs.signatures[f].scope;
-                    if self.scan_gpu_scopes(body, t, scope, &[], None, unbuilt) {
+                    if self.scan_gpu_scopes(
+                        body,
+                        t,
+                        scope,
+                        &[],
+                        None,
+                        unbuilt,
+                        &mut checked_by_scope,
+                    ) {
                         gpu_templates.insert(t);
                     }
                 }
@@ -1755,6 +1764,7 @@ impl<'a> Checker<'a> {
                                     &[],
                                     None,
                                     unbuilt,
+                                    &mut checked_by_scope,
                                 ) {
                                     gpu_templates.insert(t);
                                 }
@@ -1770,7 +1780,8 @@ impl<'a> Checker<'a> {
         }
         // Check concrete instantiations of generic functions/impls containing
         // `with device(gpu)` (reachable from non-generic roots) so that
-        // `gpu_id(take list)` / `gpu_id("hi")` are refused with concrete types.
+        // `gpu_id(take list)` / `gpu_id("hi")` and bound-trait impls are checked
+        // with concrete types.
         let mut roots: Vec<Template> = vec![Template::Free(start_at)];
         for &item in reached {
             if let Item::Fn(f) = item
@@ -1791,7 +1802,15 @@ impl<'a> Checker<'a> {
             }
             if !env.is_empty() && gpu_templates.contains(&template) {
                 let view = defs.view(template);
-                self.scan_gpu_scopes(&view.f.body, template, view.scope, &env, inst_pos, unbuilt);
+                self.scan_gpu_scopes(
+                    &view.f.body,
+                    template,
+                    view.scope,
+                    &env,
+                    inst_pos,
+                    unbuilt,
+                    &mut checked_by_scope,
+                );
             }
             let view = defs.view(template);
             let mut expr_list = Vec::new();
@@ -1819,6 +1838,7 @@ impl<'a> Checker<'a> {
 
     /// Finds confirmed `with device(gpu)` calls in `stmts` and checks each
     /// scope's body. Returns whether any `with device(gpu)` scope was found.
+    #[allow(clippy::too_many_arguments)]
     fn scan_gpu_scopes(
         &mut self,
         stmts: &[Stmt],
@@ -1827,6 +1847,7 @@ impl<'a> Checker<'a> {
         env: &[Ty],
         inst_pos: Option<Pos>,
         unbuilt: &Set<usize>,
+        checked_by_scope: &mut Map<usize, Set<Template>>,
     ) -> bool {
         let mut found = false;
         let mut expr_list = Vec::new();
@@ -1845,7 +1866,8 @@ impl<'a> Checker<'a> {
                 continue;
             }
             found = true;
-            self.check_gpu_body(&l.body, owner, scope, env, inst_pos, unbuilt);
+            let checked = checked_by_scope.entry(addr(call)).or_default();
+            self.check_gpu_body(&l.body, owner, scope, env, inst_pos, unbuilt, checked);
         }
         found
     }
@@ -1890,11 +1912,20 @@ impl<'a> Checker<'a> {
                     {
                         return None;
                     }
-                    let (inst, _) = self.defs.try_chosen(*k, *fi, s_types, s_own)?;
-                    if self.gpu_template_walkable(inst.template, unbuilt) {
-                        Some((inst.template, inst.args))
-                    } else {
-                        None
+                    match self
+                        .defs
+                        .find(*k, &s_types, &Scope::default(), &mut Vec::new())
+                    {
+                        Found::Yes(_, traits::By::Impl(i, mut args)) => {
+                            let template = Template::Impl(i, *fi);
+                            if self.gpu_template_walkable(template, unbuilt) {
+                                args.extend(s_own);
+                                Some((template, args))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
                     }
                 }
             };
@@ -1912,6 +1943,7 @@ impl<'a> Checker<'a> {
 
     /// Checks the direct body of a `with device(gpu)` scope and all templates
     /// (free functions and trait impl methods) transitively called from it.
+    #[allow(clippy::too_many_arguments)]
     fn check_gpu_body(
         &mut self,
         stmts: &[Stmt],
@@ -1920,6 +1952,7 @@ impl<'a> Checker<'a> {
         env: &[Ty],
         inst_pos: Option<Pos>,
         unbuilt: &Set<usize>,
+        checked_in_scope: &mut Set<Template>,
     ) {
         let defs = self.defs;
         let instantiating = !env.is_empty();
@@ -2013,6 +2046,7 @@ impl<'a> Checker<'a> {
 
         while let Some((call_pos, root, t, t_env)) = queue.pop() {
             let report_pos = inst_pos.unwrap_or(call_pos);
+            let check_structural = !instantiating || !checked_in_scope.contains(&t);
             let reported = reported_per_root.entry((call_pos, root)).or_default();
             let view = defs.view(t);
             let func = view.f;
@@ -2052,7 +2086,7 @@ impl<'a> Checker<'a> {
                         raw_ty.subst(&t_env)
                     };
                     let newly_dynamic =
-                        !instantiating || dynamic_type_reason(defs, raw_ty).is_none();
+                        check_structural || dynamic_type_reason(defs, raw_ty).is_none();
                     if newly_dynamic && let Some(reason) = dynamic_type_reason(defs, &ty) {
                         reported.dynamic = true;
                         let desc = defs.describe(&ty, view.scope);
@@ -2084,7 +2118,7 @@ impl<'a> Checker<'a> {
                         raw_ty.subst(&t_env)
                     };
                     let newly_dynamic =
-                        !instantiating || dynamic_type_reason(defs, raw_ty).is_none();
+                        check_structural || dynamic_type_reason(defs, raw_ty).is_none();
                     if newly_dynamic && let Some(reason) = dynamic_type_reason(defs, &ty) {
                         reported.dynamic = true;
                         let desc = defs.describe(&ty, view.scope);
@@ -2113,7 +2147,7 @@ impl<'a> Checker<'a> {
                     continue;
                 };
                 if is_arena_call(defs, call) {
-                    if !instantiating && !reported.arena {
+                    if check_structural && !reported.arena {
                         reported.arena = true;
                         let subj = via(t);
                         self.errors.push(Error::new(
@@ -2129,7 +2163,7 @@ impl<'a> Checker<'a> {
                     && defs.effect_def_at(call.name_pos, &call.callee).is_some()
                     && defs.function(call.name_pos, &call.callee).is_none()
                 {
-                    if !instantiating && !reported.handler {
+                    if check_structural && !reported.handler {
                         reported.handler = true;
                         let subj = via(t);
                         self.errors.push(Error::new(
@@ -2147,7 +2181,7 @@ impl<'a> Checker<'a> {
                     || is_ending_call(call, "__eprint")
                     || is_ending_call(call, "__end")
                 {
-                    if !instantiating && !reported.system {
+                    if check_structural && !reported.system {
                         reported.system = true;
                         let subj = via(t);
                         self.errors.push(Error::new(
@@ -2161,7 +2195,7 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 if self.value_calls.contains(&addr(call)) {
-                    if !instantiating && !reported.value_call {
+                    if check_structural && !reported.value_call {
                         reported.value_call = true;
                         let subj = via(t);
                         self.errors.push(Error::new(
@@ -2212,8 +2246,9 @@ impl<'a> Checker<'a> {
 
         // 3. Tarjan's SCC over `graph_edges`: refuse ANY intra-SCC edge that is
         // not in tail position (catches direct and mutual non-tail recursion
-        // even when a function has both a tail call and a non-tail call to a peer).
-        if !instantiating && !graph_edges.is_empty() {
+        // even when a function has both a tail call and a non-tail call to a peer,
+        // and also catches newly-resolved bound-trait impls during instantiation).
+        if !graph_edges.is_empty() {
             let scc_id = tarjan_scc(&graph_edges);
             let mut sorted_nodes: Vec<Template> = graph_edges.keys().copied().collect();
             sorted_nodes.sort_by_key(|t| match *t {
@@ -2228,6 +2263,12 @@ impl<'a> Checker<'a> {
                 };
                 for &(edge_pos, v) in edges {
                     if scc_id.get(&u) == scc_id.get(&v) && !tails.contains(&edge_pos) {
+                        let newly_discovered = !instantiating
+                            || !checked_in_scope.contains(&u)
+                            || !checked_in_scope.contains(&v);
+                        if !newly_discovered {
+                            continue;
+                        }
                         let &(call_pos, root) = origin.get(&u).expect("origin recorded");
                         let reported = reported_per_root.entry((call_pos, root)).or_default();
                         if !reported.recursion {
@@ -2245,7 +2286,7 @@ impl<'a> Checker<'a> {
                                 "has non-tail mutual recursion"
                             };
                             self.errors.push(Error::new(
-                                call_pos,
+                                inst_pos.unwrap_or(call_pos),
                                 format!(
                                     "`with device(gpu)` allows only tail recursion, and {subj} {kind}"
                                 ),
@@ -2255,6 +2296,7 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+            checked_in_scope.extend(graph_edges.keys().copied());
         }
     }
 }
