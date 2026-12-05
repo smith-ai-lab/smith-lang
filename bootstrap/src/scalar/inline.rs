@@ -2,8 +2,10 @@
 //! the function's own instructions.
 //!
 //! A call is replaced when the function is called from one place only, or
-//! when the function is no larger than `BOUND`, or when it calls nothing and
-//! is no larger than `LEAF_BOUND`, and never when the function is cold.
+//! when the function is no larger than `BOUND`, or when every function it
+//! calls is cold and it is no larger than `COLD_BOUND`, or when it calls
+//! nothing and is no larger than `LEAF_BOUND`, and never when the function is
+//! cold, is `main`, or belongs to a ring of calls.
 //! Nothing measured from a run is used. Functions are taken callees first, so each is already as small
 //! as it will be when a call of it is looked at, and a copy of it is never
 //! looked at again. The pass is one walk over the program it gives, and
@@ -14,6 +16,12 @@ use super::{Block, End, Function, Instruction, Jump, Op, Program, System, Value}
 /// The most a function may hold, as `size` counts, for a call of it to be
 /// replaced when it is called from more than one place.
 pub const BOUND: usize = 4;
+
+/// The most a function whose only calls are to cold functions may hold, as
+/// `size` counts, for a call of it to be replaced. A cold function is never
+/// inlined and is only reached on a slow path, so the hot path holds no call,
+/// while the cold call still adds a slow-path branch and argument moves.
+pub const COLD_BOUND: usize = 20;
 
 /// The most a function that calls nothing may hold, as `size` counts, for a
 /// call of it to be replaced. A copy of it holds no call, so what the later
@@ -30,7 +38,8 @@ pub fn size(f: &Function) -> usize {
 /// function that nothing calls left out. A function with no call that is
 /// replaced is the one it was, not a copy.
 pub fn inline(program: Program) -> Program {
-    let order = callees_first(&program);
+    let (order, in_ring) = callees_first(&program);
+    let cold: Vec<bool> = program.functions.iter().map(|f| f.cold).collect();
     let mut sites = vec![0usize; program.functions.len()];
     for &f in &order {
         for callee in calls(&program.functions[f]) {
@@ -49,7 +58,7 @@ pub fn inline(program: Program) -> Program {
     for &f in &order {
         let func = pending[f].as_ref().unwrap();
         min_size[f] = min_inlined_size(func, &replaced, &min_size);
-        if func.cold {
+        if func.cold || in_ring[f] || f == main {
             continue;
         }
         if sites[f] == 1 {
@@ -62,7 +71,7 @@ pub fn inline(program: Program) -> Program {
                 replaced: &replaced,
             };
             let materialized = inliner.materialize(f);
-            replaced[f] = is_small(&materialized);
+            replaced[f] = is_small(&materialized, &cold);
             done[f] = Some(materialized);
         }
     }
@@ -115,33 +124,74 @@ pub fn inline(program: Program) -> Program {
     }
 }
 
-/// The functions `main` reaches, each after the functions it calls.
-fn callees_first(program: &Program) -> Vec<usize> {
-    let mut seen = vec![false; program.functions.len()];
+/// The functions `main` reaches, each after the functions it calls (when not
+/// in the same ring), and which functions belong to a ring of calls.
+fn callees_first(program: &Program) -> (Vec<usize>, Vec<bool>) {
+    let n = program.functions.len();
+    let mut index = vec![usize::MAX; n];
+    let mut low = vec![0; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
     let mut order = Vec::new();
-    seen[program.main] = true;
-    let mut stack = vec![(program.main, 0, calls(&program.functions[program.main]))];
-    while let Some((f, next, callees)) = stack.last_mut() {
-        if let Some(&callee) = callees.get(*next) {
-            *next += 1;
-            if !seen[callee] {
-                seen[callee] = true;
-                let inner = calls(&program.functions[callee]);
-                stack.push((callee, 0, inner));
+    let mut in_ring = vec![false; n];
+    let mut next = 0;
+    let root = program.main;
+    index[root] = next;
+    low[root] = next;
+    next += 1;
+    stack.push(root);
+    on_stack[root] = true;
+    let mut work = vec![(root, 0usize, calls(&program.functions[root]))];
+    while let Some((f, at, callees)) = work.last_mut() {
+        if let Some(&g) = callees.get(*at) {
+            *at += 1;
+            if index[g] == usize::MAX {
+                index[g] = next;
+                low[g] = next;
+                next += 1;
+                stack.push(g);
+                on_stack[g] = true;
+                let inner = calls(&program.functions[g]);
+                work.push((g, 0, inner));
+            } else if on_stack[g] {
+                low[*f] = low[*f].min(index[g]);
             }
         } else {
-            order.push(*f);
-            stack.pop();
+            let f = *f;
+            let self_call = callees.contains(&f);
+            work.pop();
+            if let Some((parent, _, _)) = work.last() {
+                low[*parent] = low[*parent].min(low[f]);
+            }
+            if low[f] == index[f] {
+                let mut group = Vec::new();
+                loop {
+                    let g = stack.pop().unwrap();
+                    on_stack[g] = false;
+                    group.push(g);
+                    if g == f {
+                        break;
+                    }
+                }
+                let ring = group.len() > 1 || self_call;
+                for g in group {
+                    in_ring[g] = ring;
+                    order.push(g);
+                }
+            }
         }
     }
-    order
+    (order, in_ring)
 }
 
 /// Whether a call of the function is replaced when it is called from more
 /// than one place.
-fn is_small(f: &Function) -> bool {
+fn is_small(f: &Function, cold: &[bool]) -> bool {
     let size = size(f);
-    size <= BOUND || (size <= LEAF_BOUND && calls(f).is_empty())
+    let callees = calls(f);
+    size <= BOUND
+        || (size <= LEAF_BOUND && callees.is_empty())
+        || (size <= COLD_BOUND && callees.iter().all(|&c| cold[c]))
 }
 
 /// A lower bound on `size(f)` after every replaced call in `f` is inlined.
