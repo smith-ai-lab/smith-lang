@@ -269,7 +269,8 @@ pub fn narrow_info(f: &Function) -> NarrowInfo {
                             Binary::Sub => {
                                 if lo_a >= hi_b {
                                     (lo_a - hi_b, hi_a - lo_b)
-                                } else if matches!(branch_fact[b], Some(BranchFact::LessU(x, y)) if x == *rhs && y == *a)
+                                } else if hi_a >= 1
+                                    && matches!(branch_fact[b], Some(BranchFact::LessU(x, y)) if x == *rhs && y == *a)
                                 {
                                     (1, hi_a.min(max))
                                 } else if matches!(branch_fact[b], Some(BranchFact::GreaterEqU(x, y)) if x == *a && y == *rhs)
