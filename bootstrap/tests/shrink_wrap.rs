@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use smith::lower;
-use smith::scalar;
+use smith::scalar::{self, Binary, Bits, Builder, Compare, Function, Lane, Type};
 use smith::target::{Named, Part, Target};
 
 use crate::Test;
@@ -13,16 +13,27 @@ use crate::generate;
 use crate::machine_code::{self, Kind, Machine};
 use crate::programs;
 use crate::targets::{runnable, scalar_runs_as};
+use crate::vector_form as vf;
 
 pub const ONCE: &[Test] = &[(
     "every_generated_function_balances_frame_and_saves_only_when_needed",
     every_generated_function_balances_frame_and_saves_only_when_needed,
 )];
 
-pub const MACHINE: &[Test] = &[(
-    "cold_call_hot_path_takes_no_frame_and_saves_no_registers",
-    cold_call_hot_path_takes_no_frame_and_saves_no_registers,
-)];
+pub const MACHINE: &[Test] = &[
+    (
+        "cold_call_hot_path_takes_no_frame_and_saves_no_registers",
+        cold_call_hot_path_takes_no_frame_and_saves_no_registers,
+    ),
+    (
+        "arm64_vector_live_across_caller_saved_call_preserves_all_lanes",
+        arm64_vector_live_across_caller_saved_call_preserves_all_lanes,
+    ),
+    (
+        "jump_table_match_with_frame_transition_and_caller_frame_params",
+        jump_table_match_with_frame_transition_and_caller_frame_params,
+    ),
+];
 
 fn elf_loaded_address(elf: &[u8]) -> u64 {
     let headers = u64::from_le_bytes(elf[0x20..0x28].try_into().unwrap()) as usize;
@@ -471,3 +482,191 @@ fn cold_call_hot_path_takes_no_frame_and_saves_no_registers() {
     }
     assert!(checked > 0, "no ELF target in Target::ALL");
 }
+
+/// Builds a function with 28 live 128-bit integer vectors (exceeding arm64's
+/// caller-saved float register bank so `v8`..`v15` are allocated).
+fn build_clobber_vectors() -> Function {
+    let i64x2 = Lane::Int(Bits::B64);
+    let i64_ty = Type::Int(Bits::B64);
+    let mut b = Builder::new();
+    let params = b.params(&[i64_ty]);
+    let seed = params[0];
+    let mut vecs = Vec::with_capacity(28);
+    for k in 0..28u64 {
+        let lo_k = b.int(Bits::B64, 0x1010_0000_0000_0001u64.wrapping_mul(k + 1));
+        let hi_k = b.int(Bits::B64, 0x2020_0000_0000_0003u64.wrapping_mul(k + 1));
+        let lo = b.binary(Binary::Add, seed, lo_k);
+        let hi = b.binary(Binary::Xor, seed, hi_k);
+        let z = b.vector(i64x2, 0);
+        let v = b.vector_insert(z, 0, lo);
+        let v = b.vector_insert(v, 1, hi);
+        vecs.push(v);
+    }
+    let mut acc = vecs[0];
+    for &v in &vecs[1..] {
+        acc = b.vector_binary(Binary::Xor, acc, v);
+    }
+    let out = b.vector_extract(acc, 0);
+    b.ret(vec![out]);
+    b.finish(&[i64_ty])
+}
+
+/// On arm64, `v8`..`v15` only preserve their low 64 bits (`d8`..`d15`) across
+/// calls. A 128-bit `Type::Vector(_)` allocated to `v8`..`v15` and live across
+/// a caller-saved call must be saved/restored in the call-save area so its
+/// upper 64 bits are not clobbered.
+fn arm64_vector_live_across_caller_saved_call_preserves_all_lanes() {
+    let i64x2 = Lane::Int(Bits::B64);
+    let i64_ty = Type::Int(Bits::B64);
+    let vec_ty = Type::Vector(i64x2);
+
+    let clobber = build_clobber_vectors();
+
+    // `worker(flag, seed) -> vector<i64x2>`:
+    // - Fast path (`flag == 0`) makes no calls, so the call to `clobber` on the
+    //   slow path is caller-saved.
+    // - Slow path holds 28 live 128-bit vectors across `clobber(seed)`, forcing
+    //   arm64 to allocate `v8`..`v15` to some of them.
+    let mut b = Builder::new();
+    let params = b.params(&[i64_ty, i64_ty]);
+    let flag = params[0];
+    let seed = params[1];
+
+    let zero = b.int(Bits::B64, 0);
+    let is_zero = b.compare(Compare::Equal, flag, zero);
+    let (slow, _) = b.block(&[]);
+    let (fast, _) = b.block(&[]);
+    b.switch(is_zero, vec![(slow, vec![]), (fast, vec![])]);
+
+    b.at(fast);
+    let z = b.vector(i64x2, 0);
+    b.ret(vec![z]);
+
+    b.at(slow);
+    let mut vecs = Vec::with_capacity(28);
+    for k in 0..28u64 {
+        let lo_k = b.int(Bits::B64, 0x0102_0304_0506_0708u64.wrapping_mul(k + 1));
+        let hi_k = b.int(Bits::B64, 0xa1a2_a3a4_a5a6_a7a8u64.wrapping_mul(k + 1));
+        let lo = b.binary(Binary::Add, seed, lo_k);
+        let hi = b.binary(Binary::Add, seed, hi_k);
+        let base = b.vector(i64x2, 0);
+        let v = b.vector_insert(base, 0, lo);
+        let v = b.vector_insert(v, 1, hi);
+        vecs.push(v);
+    }
+    let from_call = b.call(0, vec![seed], &[i64_ty])[0];
+    let mut acc = vecs[0];
+    for &v in &vecs[1..] {
+        acc = b.vector_binary(Binary::Add, acc, v);
+    }
+    let base = b.vector(i64x2, 0);
+    let call_v = b.vector_insert(base, 0, from_call);
+    acc = b.vector_binary(Binary::Xor, acc, call_v);
+    b.ret(vec![acc]);
+    let worker = b.finish(&[vec_ty]);
+
+    let program = vf::observed(
+        vec![clobber, worker],
+        1,
+        &[(i64_ty, 1), (i64_ty, 0x1234_5678_9abc_def0)],
+        true,
+    );
+    assert_eq!(scalar::check(&program), Ok(()));
+    let said = scalar::run(&program);
+
+    let mut ran_arm64 = 0usize;
+    for target in Target::ALL.iter().filter(|t| t.builds_vectors()) {
+        let bytes = target.emit(&program);
+        if aarch64::is_executable(&bytes) {
+            let got = aarch64::run(&bytes);
+            assert_eq!(
+                (got.stdout, got.status),
+                (said.stdout.clone(), said.status),
+                "aarch64 mismatch on {}",
+                target.name()
+            );
+            ran_arm64 += 1;
+        }
+    }
+    assert!(ran_arm64 > 0, "no arm64 target builds vectors");
+    for target in runnable().into_iter().filter(|t| t.builds_vectors()) {
+        scalar_runs_as(&program, target, &said);
+    }
+}
+
+/// A jump-table `match` (>= 5 arms) where one arm enters/leaves the frame and
+/// other arms pass caller-frame parameters must keep `frame_active` consistent
+/// across all arms so every stub label is bound once and stack offsets match.
+const JUMP_TABLE_SOURCE: &str = "\
+use std.console (Console, print)
+use std.int (wrapping_add)
+
+enum Pick {
+  a
+  b
+  c
+  d
+  e
+  f
+}
+
+fn slow_arm(x: u64, y: u64) -> u64 <Console, Alloc> {
+  print(\"{x}\")
+  wrapping_add(x, y)
+}
+
+fn dispatch(
+  pick: Pick,
+  a0: u64,
+  a1: u64,
+  a2: u64,
+  a3: u64,
+  a4: u64,
+  a5: u64,
+  a6: u64,
+  a7: u64,
+  a8: u64,
+  a9: u64,
+) -> u64 <Console, Alloc> {
+  r = match pick {
+    .a { slow_arm(a0, a9) }
+    .b { a9 }
+    .c { a8 }
+    .d { wrapping_add(a7, a9) }
+    .e { wrapping_add(a6, a8) }
+    .f { wrapping_add(a1, wrapping_add(a2, wrapping_add(a3, wrapping_add(a4, a5)))) }
+  }
+  wrapping_add(r, a9)
+}
+
+fn main() <Console, Alloc> {
+  r0 = dispatch(.a, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+  r1 = dispatch(.b, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+  r2 = dispatch(.c, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+  r3 = dispatch(.d, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+  r4 = dispatch(.e, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+  r5 = dispatch(.f, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+  print(\"{r0} {r1} {r2} {r3} {r4} {r5}\")
+}
+";
+
+fn jump_table_match_with_frame_transition_and_caller_frame_params() {
+    let program = scalar::passes(&lower(JUMP_TABLE_SOURCE.as_bytes()).expect("program lowers"));
+    let said = scalar::run(&program);
+    for target in Target::ALL {
+        let bytes = target.emit(&program);
+        if aarch64::is_executable(&bytes) {
+            let got = aarch64::run(&bytes);
+            assert_eq!(
+                (got.stdout, got.status),
+                (said.stdout.clone(), said.status),
+                "aarch64 mismatch on {}",
+                target.name()
+            );
+        }
+    }
+    for target in runnable() {
+        scalar_runs_as(&program, target, &said);
+    }
+}
+

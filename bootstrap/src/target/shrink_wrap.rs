@@ -185,7 +185,12 @@ pub fn plan(
                     if needs_lr && !matches!(call, Call::Unwinding) {
                         need_lr[b] = true;
                     }
-                    if unwinding && matches!(call, Call::Allocate | Call::Write(_) | Call::Fail) {
+                    if unwinding
+                        && matches!(
+                            call,
+                            Call::Allocate | Call::Write(_) | Call::Fail | Call::Resume
+                        )
+                    {
                         can_unwind_here = true;
                     }
                 }
