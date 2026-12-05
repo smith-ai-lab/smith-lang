@@ -1531,7 +1531,7 @@ impl<'a> Checker<'a> {
             let sig = unwrapped_sig.as_ref().unwrap_or(sig);
             // `quiet` waits for tasks that no handle names, which the language
             // does not give a program: it is for the servers of the library.
-            if matches!(name, "quiet" | "timed_out" | "limit")
+            if matches!(written_name(name), "quiet" | "timed_out" | "limit")
                 && defs.is_operation(f)
                 && of_std(defs.file.functions[f].pos)
                 && !of_std(call.pos)
@@ -1539,7 +1539,10 @@ impl<'a> Checker<'a> {
                 self.errors.push(
                     Error::new(
                         call.name_pos,
-                        format!("`{name}` is for the library, since a program waits for a task by its handle"),
+                        format!(
+                            "`{}` is for the library, since a program waits for a task by its handle",
+                            written_name(name)
+                        ),
                     )
                     .with_fix("`join` the handle of each task that is waited for"),
                 );
@@ -1685,7 +1688,7 @@ impl<'a> Checker<'a> {
             self.check_compound_proof_args(body, call, &defs.file.functions[f], sig);
             self.call_decreases(body, call, f, sig);
             // A division that wraps is of a divisor that is not zero.
-            if matches!(name, "wrapping_div" | "wrapping_rem")
+            if matches!(written_name(name), "wrapping_div" | "wrapping_rem")
                 && of_std(defs.file.functions[f].pos)
                 && self.errors.len() == refused_errors
             {

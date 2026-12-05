@@ -1552,7 +1552,19 @@ impl<'a> Defs<'a> {
             .flatten()
             .copied()
             .filter(move |&(k, _)| match qualified {
-                Some((home, _)) => module_of(self.file.traits[k].pos) == home,
+                Some((home, _)) => {
+                    let t = &self.file.traits[k];
+                    if of_prelude(t.pos) {
+                        prelude_trait_module(&t.name).is_some_and(|module| {
+                            self.resolution
+                                .modules
+                                .get(&home)
+                                .is_some_and(|m| m.name == module)
+                        })
+                    } else {
+                        module_of(t.pos) == home
+                    }
+                }
                 None => trait_fn_visible(self.file, &self.resolution, pos, name, k),
             })
     }
@@ -3046,7 +3058,12 @@ fn check_reading(
     for module in &resolver.read {
         calls_for_numbers(prelude, (&module.name, &module.source), &mut numeric);
     }
-    for (name, _) in &file.idents {
+    for name in file
+        .idents
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .chain(file.qualified.iter().map(|q| q.name.0.as_str()))
+    {
         if numeric.iter().all(|w| *w) {
             break;
         }
@@ -4149,6 +4166,17 @@ struct Names<'a> {
     trait_fns: Map<&'a str, Vec<(usize, usize)>>,
 }
 
+/// The standard library module that exports the functions of a numeric prelude
+/// trait.
+fn prelude_trait_module(name: &str) -> Option<&'static str> {
+    match name {
+        "Wrapping" => Some("std.int"),
+        "Bits" => Some("std.bits"),
+        "Float" => Some("std.float"),
+        _ => None,
+    }
+}
+
 /// Whether the module that wrote `name` at `pos` can call the function of
 /// trait `k` without writing the trait before it: a trait the module defines,
 /// a function the module lists from the trait's module, or a numeric function
@@ -4158,11 +4186,8 @@ fn trait_fn_visible(file: &File, resolution: &Resolution, pos: Pos, name: &str, 
     let t = &file.traits[k];
     let here = module_of(pos);
     if of_prelude(t.pos) {
-        let module = match t.name.as_str() {
-            "Wrapping" => "std.int",
-            "Bits" => "std.bits",
-            "Float" => "std.float",
-            _ => return false,
+        let Some(module) = prelude_trait_module(&t.name) else {
+            return false;
         };
         return resolution
             .modules
@@ -4224,7 +4249,19 @@ impl<'a> Names<'a> {
             .flatten()
             .copied()
             .filter(move |&(k, _)| match qualified {
-                Some((home, _)) => module_of(file.traits[k].pos) == home,
+                Some((home, _)) => {
+                    let t = &file.traits[k];
+                    if of_prelude(t.pos) {
+                        prelude_trait_module(&t.name).is_some_and(|module| {
+                            resolution
+                                .modules
+                                .get(&home)
+                                .is_some_and(|m| m.name == module)
+                        })
+                    } else {
+                        module_of(t.pos) == home
+                    }
+                }
                 None => trait_fn_visible(file, resolution, pos, name, k),
             })
     }
@@ -5979,12 +6016,6 @@ impl<'l, 'a> Resolver<'l, 'a> {
                 let error = self.missing(module, *slot, name, pos);
                 self.errors.push(error);
                 self.refused.push(q.written.1);
-            } else if self.fixed(*slot, name) {
-                self.errors.push(Error::unsupported(
-                    pos,
-                    "calling a name the compiler builds through its module",
-                ));
-                self.refused.push(q.written.1);
             }
         }
     }
@@ -6203,9 +6234,13 @@ fn splice<'a>(
             sides: "Sides@std.test".to_string(),
         };
         let test = &modules[t];
-        let entry = (test.entry_imported.iter())
-            .filter(|n| *n == "expect")
-            .cloned()
+        let entry = std::iter::once("expect@std.test".to_string())
+            .chain(
+                test.entry_imported
+                    .iter()
+                    .filter(|n| *n == "expect")
+                    .cloned(),
+            )
             .chain(
                 (test.entry_aliased.iter())
                     .filter(|(n, _)| n == "expect")
@@ -6217,9 +6252,12 @@ fn splice<'a>(
             (modules.iter())
                 .filter(|m| !m.name.starts_with("std."))
                 .map(|m| {
-                    let expect = (m.imports.iter())
-                        .filter(|i| i.from == t && i.name == "expect")
-                        .map(|i| i.written.clone())
+                    let expect = std::iter::once("expect@std.test".to_string())
+                        .chain(
+                            (m.imports.iter())
+                                .filter(|i| i.from == t && i.name == "expect")
+                                .map(|i| i.written.clone()),
+                        )
                         .collect();
                     (
                         m.number,

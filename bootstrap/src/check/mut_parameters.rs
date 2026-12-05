@@ -342,7 +342,7 @@ impl<'a> Checker<'a> {
         // they are given first, as their signatures in `std.list` say. In a
         // statement, which is never run, each is the list it would give.
         if is_push(defs, call) && !body.contract {
-            let first = match call.callee.trim_start_matches("__") {
+            let first = match written_name(&call.callee).trim_start_matches("__") {
                 "append" => "a",
                 _ => "list",
             };

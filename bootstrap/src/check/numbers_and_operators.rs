@@ -593,7 +593,7 @@ impl BitFn {
 /// Which function of `Bits` a call of two numbers is, where it is written by
 /// the name the trait gives it and no function of the program takes that name.
 pub(super) fn bits_function(defs: &Defs, call: &Call) -> Option<BitFn> {
-    let op = BitFn::named(&call.callee)?;
+    let op = BitFn::named(written_name(&call.callee))?;
     let plain = call.args.len() == 2 && call.args.iter().all(|a| a.name.is_none() && !a.after);
     let of_bits = match &call.qualifier {
         None => {
@@ -841,13 +841,18 @@ impl Narrowing {
 /// Which narrowing a call is of, if it is of one the compiler builds, which
 /// no function of the program takes the name of.
 pub(super) fn narrowing(defs: &Defs, call: &Call) -> Option<Narrowing> {
+    let (at, raw) = (call.name_pos, call.callee.as_str());
+    let name = match raw.split_once('@') {
+        Some((member, "std.int")) => member,
+        Some(_) => return None,
+        None => raw,
+    };
     let named = [Narrowing::Clamp, Narrowing::Narrow]
         .into_iter()
-        .find(|n| n.name() == call.callee)?;
-    let (at, name) = (call.name_pos, call.callee.as_str());
-    let taken = defs.function(at, name).is_some()
-        || defs.struct_at(at, name).is_some()
-        || defs.trait_fns_at(at, name).next().is_some();
+        .find(|n| n.name() == name)?;
+    let taken = defs.function(at, raw).is_some()
+        || defs.struct_at(at, raw).is_some()
+        || defs.trait_fns_at(at, raw).next().is_some();
     (call.qualifier.is_none() && !taken).then_some(named)
 }
 
@@ -1704,14 +1709,15 @@ impl<'a> Checker<'a> {
             .flatten())
         .position(|p| p == 1)
         .map(|i| &call.args[i].value);
-        let op = if call.callee == "wrapping_div" {
+        let callee = written_name(&call.callee);
+        let op = if callee == "wrapping_div" {
             ArithOp::Div
         } else {
             ArithOp::Rem
         };
         let given: Vec<String> = call.args.iter().map(|a| written_expr(&a.value)).collect();
         if let Some(by) = by {
-            let whole = format!("{}({})", call.callee, given.join(", "));
+            let whole = format!("{callee}({})", given.join(", "));
             self.not_zero(body, by, (whole, op), call.pos);
         }
     }
@@ -1750,7 +1756,7 @@ impl<'a> Checker<'a> {
         if call.args.len() != 2 || call.args.iter().any(|a| a.name.is_some() || a.after) {
             return None;
         }
-        let name = call.callee.as_str();
+        let name = written_name(&call.callee);
         let shifts = matches!(op, BitFn::Left | BitFn::Right);
         let (first, second) = (&call.args[0].value, &call.args[1].value);
         // A literal beside a number that is not negative is the range that
@@ -2008,7 +2014,7 @@ impl<'a> Checker<'a> {
         want: &Want,
     ) -> Ty {
         let defs = self.defs;
-        let name = call.callee.as_str();
+        let name = written_name(&call.callee);
         let plain = call.args.iter().all(|a| a.name.is_none() && !a.after);
         if call.args.len() != 1 || !plain {
             self.errors.push(Error::new(

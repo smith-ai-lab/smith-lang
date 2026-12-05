@@ -6,10 +6,11 @@ status: partial
 built:
   - "`use a.b`, which brings in the module of a project or of the library itself under its last segment, and `use a.b as c`, which brings it in as `c`, so that `b.name(x)` or `c.name(x)` calls a name of the module that the module writes with `pub`, a function or the construction of a struct, with the module's own names, as in the file that defines them, and an `impl` where it was; nothing is added to the executable by writing the module"
   - "an error at its place for a module whose last segment is the last segment of another imported without `as`, for a name of a module that the file defines, lists, or the prelude holds, for a name written with a module that is not imported, and for a name the module keeps private or does not have; and a warning from `smith check` for a module imported and never written before a name"
-  - "not a name the compiler builds written with its module, as in `list.push(mut xs, 1)`; nor `as` after a module together with a list"
+  - "not `as` after a module together with a list"
   - "a `pub` type of a module written with the module, as in `transaction.Transaction` or `anim.Frame`, wherever a type is written and in a `match` pattern of an enum's case (`b.T.case`), with the same errors at their places"
   - "grouped module imports `use parent (a, b)` (and `use parent (a as c, b)`) for `std` and for project folders whose prefix is not itself a module, identical to writing `use parent.a` and `use parent.b` on separate lines, with errors for a missing submodule, a module listed twice in a group, or a second qualifier import of the same module, and a warning from `smith check` at an unused module in the group"
   - "a module qualifier import (`use a.b` or `use a (b)`) alongside a name-list import (`use a.b (name)`) of the same module in one file, allowing both `b.other` and `name`"
+  - "calling compiler-built functions and naming compiler-built items of a standard library module through its module qualifier, as in `list.push(mut xs, 1)`, `list.freeze(take xs)`, or `int.wrapping_add(a, b)`, identical to importing them directly"
 ---
 
 # Importing a module

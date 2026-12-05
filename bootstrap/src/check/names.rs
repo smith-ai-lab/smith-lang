@@ -189,10 +189,18 @@ impl<'a, V: Copy> ScopeTable<'a, V> {
         {
             return Some(v);
         }
-        if let Some((home, member)) = resolution.qualified(name)
-            && let Some(v) = self.get_in(home, member)
-        {
-            return Some(v);
+        if let Some((home, member)) = resolution.qualified(name) {
+            if let Some(v) = self.get_in(home, member) {
+                return Some(v);
+            }
+            if resolution.modules.get(&home).is_some_and(|m| {
+                matches!(
+                    (m.name.as_str(), member),
+                    ("std.text", "Utf8Error") | ("std.bits", "Bits")
+                )
+            }) {
+                return self.get_prelude(member);
+            }
         }
         self.get_prelude(name)
     }
