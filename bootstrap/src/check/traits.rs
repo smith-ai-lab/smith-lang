@@ -2032,7 +2032,7 @@ impl<'a> Defs<'a> {
             Found::Yes(all, by) => {
                 let same = (all.iter().zip(types).zip(&self.outs[r.of])).all(|((a, b), out)| {
                     if *out {
-                        !r.check_outs || agrees(a, b)
+                        !r.check_outs || r.of == self.function || agrees(a, b)
                     } else {
                         type_holds(a, b, allow_hold)
                     }

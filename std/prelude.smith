@@ -209,8 +209,8 @@ impl[T] Iterate[List[T], T] {
   }
 }
 
-impl Iterate[str, Byte] {
-  fn each(c: str, body: fn(Byte) -> Flow) -> Flow {
+impl Iterate[str, u8] {
+  fn each(c: str, body: fn(u8) -> Flow) -> Flow {
     loop i in 0..c.size {
       match body(c[i]) {
         .stop { return .stop }
