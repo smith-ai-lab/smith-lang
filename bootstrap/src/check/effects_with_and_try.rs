@@ -8,7 +8,7 @@ use crate::parser::{EffectDef, is_operation};
 pub(super) const LIBRARY_EFFECTS: &[&str] = &["Fs", "Net", "Tasks", "Time", "Ui"];
 
 /// The effects the compiler builds.
-pub(super) const BUILT: &[&str] = &["Console", "Alloc", "Diverge"];
+pub(super) const BUILT: &[&str] = &["Console", "Alloc", "Diverge", "Gpu"];
 
 /// The effects built into the compiler.
 pub(super) const BUILT_IN_EFFECTS: &[&str] = &["Alloc", "Gpu", "Diverge", "Exec"];
@@ -252,6 +252,21 @@ pub(super) fn is_arena_call(defs: &Defs, call: &Call) -> bool {
     written_name(&call.callee) == "Alloc"
         && defs.effect_at(call.name_pos, &call.callee).is_none()
         && defs.function(call.name_pos, &call.callee).is_none()
+}
+
+/// Whether a call is `device(gpu)` (from `with device(gpu)`), built into the
+/// compiler when no function, struct, effect, or trait method in scope shadows `device`.
+pub(super) fn is_device_call(defs: &Defs, call: &Call) -> bool {
+    call.qualifier.is_none()
+        && call.through.is_none()
+        && written_name(&call.callee) == "device"
+        && defs.effect_at(call.name_pos, &call.callee).is_none()
+        && defs.function(call.name_pos, &call.callee).is_none()
+        && defs.struct_at(call.name_pos, &call.callee).is_none()
+        && defs
+            .trait_fns_at(call.name_pos, &call.callee)
+            .next()
+            .is_none()
 }
 
 /// The signature of a call of `Alloc`: the body to run, which may carry
@@ -754,6 +769,17 @@ impl<'a> Checker<'a> {
     /// Checks a call of the name of an effect, which handles it: the lambdas
     /// for the operations and the body, which gives what the call gives.
     pub(super) fn handler_call(&mut self, body: &mut Body<'a>, call: &Call, effect: usize) -> Ty {
+        if self.in_gpu > 0 {
+            self.errors.push(Error::new(
+                call.pos,
+                format!(
+                    "`with device(gpu)` allows no effects or handlers, and `{}` handles an effect",
+                    written_name(&call.callee)
+                ),
+            ));
+            self.refusals += 1;
+            return self.unknown_call(body, call);
+        }
         // A handler of `Tasks` is written in `std/`: one that a program writes
         // could give `finish` a number that no `start` gave, drop a frame, or
         // give one child's frame for another's number.
@@ -846,9 +872,93 @@ impl<'a> Checker<'a> {
     /// Checks a call of `alloc`, which handles it with a fresh arena for the
     /// body.
     pub(super) fn arena_call(&mut self, body: &mut Body<'a>, call: &Call) -> Ty {
+        if self.in_gpu > 0 {
+            self.errors.push(Error::new(
+                call.pos,
+                "`with device(gpu)` allows no `Alloc` or arena",
+            ));
+            self.refusals += 1;
+            return self.unknown_call(body, call);
+        }
         let signature = arena_signature();
         let sol = self.arguments(body, call, &signature, false, None, None);
         signature.gives.solved(&sol)
+    }
+
+    /// Checks `with device(gpu)`: requires the `Gpu` effect on the enclosing
+    /// function, validates `gpu` and the body block, and checks the body under
+    /// `self.in_gpu > 0` so no effects are permitted inside.
+    pub(super) fn device_call(&mut self, body: &mut Body<'a>, call: &Call, want: &Want) -> Ty {
+        self.device_calls.insert(addr(call));
+        self.needs_named(body, "Gpu", call.pos, "`device(gpu)`");
+        let Some(first) = call.args.first() else {
+            self.errors.push(
+                Error::new(call.pos, "`device` takes `gpu`").with_fix("write `with device(gpu)`"),
+            );
+            return Ty::Unknown;
+        };
+        let is_gpu_name = first.name.is_none()
+            && first.mutable.is_none()
+            && first.take.is_none()
+            && matches!(&first.value, Expr::Name { name, .. } if name == "gpu");
+        if !is_gpu_name {
+            self.errors.push(
+                Error::new(first.value.pos(), "`device` takes `gpu`")
+                    .with_fix("write `with device(gpu)`"),
+            );
+            return Ty::Unknown;
+        }
+        if call.args.len() < 2 {
+            self.errors.push(
+                Error::new(
+                    call.pos,
+                    "`device(gpu)` takes a block, as `with device(gpu)`",
+                )
+                .with_fix("write `with device(gpu)`"),
+            );
+            return Ty::Unknown;
+        }
+        if call.args.len() > 2 {
+            self.errors.push(
+                Error::new(
+                    call.args[2].value.pos(),
+                    "`device(gpu)` takes no extra arguments",
+                )
+                .with_fix("write `with device(gpu)`"),
+            );
+            return Ty::Unknown;
+        }
+        let Expr::Lambda(l) = &call.args[1].value else {
+            self.errors.push(
+                Error::new(
+                    call.args[1].value.pos(),
+                    "`device(gpu)` takes a block with no parameters",
+                )
+                .with_fix("write `with device(gpu)`"),
+            );
+            return Ty::Unknown;
+        };
+        if !l.params.is_empty() {
+            self.errors.push(
+                Error::new(l.pos, "`device(gpu)` takes a block with no parameters")
+                    .with_fix("write `with device(gpu)`"),
+            );
+            return Ty::Unknown;
+        }
+        let result_want = match want {
+            Want::Ty(t) => t.clone(),
+            Want::Unused => Ty::Nothing,
+            Want::Proof => Ty::Proof,
+            Want::Any => Ty::Unknown,
+        };
+        self.in_gpu += 1;
+        let fn_ty = self.lambda(body, l, &[result_want], false);
+        self.in_gpu -= 1;
+        self.types.insert(addr(&call.args[1].value), fn_ty.clone());
+        match fn_ty {
+            Ty::Fn(mut items) => items.pop().unwrap_or(Ty::Unknown),
+            _ => Ty::Unknown,
+        }
     }
 
     /// Refuses a child that assigns a `mut` of the function it is written in:
@@ -1012,6 +1122,17 @@ impl<'a> Checker<'a> {
                 )
                 .with_fix("do it in `main`, which lists its effects"),
             );
+            return;
+        }
+        // Code inside `with device(gpu)` may carry no effects (no `Alloc` or I/O).
+        if self.in_gpu > 0 {
+            let written = self.defs.effect_written_in(pos, effect);
+            self.errors.push(Error::new(
+                pos,
+                format!(
+                    "`with device(gpu)` allows no effects, and {what} needs the `{written}` effect"
+                ),
+            ));
             return;
         }
         // The rounds of a `for` have no order, and an effect has one.
@@ -1386,6 +1507,7 @@ fn expr_is_comptime_safe(defs: &Defs, expr: &Expr, visited: &mut Set<usize>) -> 
                 || is_ending_call(call, "__eprint")
                 || is_ending_call(call, "__end")
                 || is_arena_call(defs, call)
+                || is_device_call(defs, call)
             {
                 return false;
             }
@@ -1517,7 +1639,8 @@ impl<'a> Checker<'a> {
         type_args: &[Ty],
         errors_before: usize,
     ) -> bool {
-        if self.errors.len() != errors_before
+        if self.in_gpu > 0
+            || self.errors.len() != errors_before
             || body.default.is_some()
             || body.contract
             || sig.mutable.iter().any(|&m| m)
@@ -1591,4 +1714,782 @@ impl<'a> Checker<'a> {
             &format!("`{}`", written_name(&call.callee)),
         );
     }
+
+    /// Checks every `with device(gpu)` scope in `reached` for GPU-eligibility:
+    /// - only fixed-size data (no `List`, `Slice`, `str`, or recursive types),
+    ///   directly, transitively in called functions/trait impls, and at concrete
+    ///   generic instantiations;
+    /// - no indirect runtime function value calls (`value_calls`);
+    /// - no non-tail recursion (direct or mutual, via SCC analysis), directly
+    ///   or transitively;
+    /// - no hidden arenas, effect handlers, or system calls in called functions
+    ///   or trait impls.
+    pub(super) fn check_gpu_scopes(
+        &mut self,
+        reached: &[Item],
+        unbuilt: &Set<usize>,
+        start_at: usize,
+    ) {
+        let defs = self.defs;
+        let mut gpu_templates: Set<Template> = Set::default();
+        for &item in reached {
+            match item {
+                Item::Fn(f) if !defs.is_operation(f) => {
+                    let t = Template::Free(f);
+                    let body = &defs.file.functions[f].body;
+                    let scope = &defs.signatures[f].scope;
+                    if self.scan_gpu_scopes(body, t, scope, &[], None, unbuilt) {
+                        gpu_templates.insert(t);
+                    }
+                }
+                Item::Impl(i) if !unbuilt.contains(&i) => {
+                    if let Some(info) = &defs.impls[i] {
+                        for (fi, at) in info.fns.iter().enumerate() {
+                            if at.is_some() {
+                                let t = Template::Impl(i, fi);
+                                let view = defs.view(t);
+                                if self.scan_gpu_scopes(
+                                    &view.f.body,
+                                    t,
+                                    view.scope,
+                                    &[],
+                                    None,
+                                    unbuilt,
+                                ) {
+                                    gpu_templates.insert(t);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if gpu_templates.is_empty() {
+            return;
+        }
+        // Check concrete instantiations of generic functions/impls containing
+        // `with device(gpu)` (reachable from non-generic roots) so that
+        // `gpu_id(take list)` / `gpu_id("hi")` are refused with concrete types.
+        let mut roots: Vec<Template> = vec![Template::Free(start_at)];
+        for &item in reached {
+            if let Item::Fn(f) = item
+                && f != start_at
+                && !defs.is_operation(f)
+                && !of_prelude(defs.file.functions[f].pos)
+                && defs.file.functions[f].generics.is_empty()
+            {
+                roots.push(Template::Free(f));
+            }
+        }
+        let mut seen_inst: Set<(Template, Vec<Ty>)> = Set::default();
+        let mut work: Vec<(Template, Vec<Ty>, Option<Pos>)> =
+            roots.into_iter().map(|t| (t, Vec::new(), None)).collect();
+        while let Some((template, env, inst_pos)) = work.pop() {
+            if !seen_inst.insert((template, env.clone())) {
+                continue;
+            }
+            if !env.is_empty() && gpu_templates.contains(&template) {
+                let view = defs.view(template);
+                self.scan_gpu_scopes(&view.f.body, template, view.scope, &env, inst_pos, unbuilt);
+            }
+            let view = defs.view(template);
+            let mut expr_list = Vec::new();
+            gpu_stmts_exprs(&view.f.body, &mut expr_list);
+            for e in expr_list {
+                let Expr::Call(call) = e else {
+                    continue;
+                };
+                if let Some((next_t, next_env)) = self.resolve_gpu_call(call, &env, unbuilt) {
+                    if !self.gpu_template_walkable(next_t, unbuilt) {
+                        continue;
+                    }
+                    let next_pos = if next_env.is_empty() {
+                        inst_pos
+                    } else {
+                        Some(inst_pos.unwrap_or(call.pos))
+                    };
+                    if !seen_inst.contains(&(next_t, next_env.clone())) {
+                        work.push((next_t, next_env, next_pos));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Finds confirmed `with device(gpu)` calls in `stmts` and checks each
+    /// scope's body. Returns whether any `with device(gpu)` scope was found.
+    fn scan_gpu_scopes(
+        &mut self,
+        stmts: &[Stmt],
+        owner: Template,
+        scope: &Scope,
+        env: &[Ty],
+        inst_pos: Option<Pos>,
+        unbuilt: &Set<usize>,
+    ) -> bool {
+        let mut found = false;
+        let mut expr_list = Vec::new();
+        gpu_stmts_exprs(stmts, &mut expr_list);
+        for e in expr_list {
+            let Expr::Call(call) = e else {
+                continue;
+            };
+            if !self.device_calls.contains(&addr(call)) || call.args.len() != 2 {
+                continue;
+            }
+            let Expr::Lambda(l) = &call.args[1].value else {
+                continue;
+            };
+            if !l.params.is_empty() {
+                continue;
+            }
+            found = true;
+            self.check_gpu_body(&l.body, owner, scope, env, inst_pos, unbuilt);
+        }
+        found
+    }
+
+    fn gpu_template_walkable(&self, t: Template, unbuilt: &Set<usize>) -> bool {
+        match t {
+            Template::Free(f) => {
+                !self.defs.is_operation(f) && !of_prelude(self.defs.file.functions[f].pos)
+            }
+            Template::Impl(i, fi) => {
+                !unbuilt.contains(&i)
+                    && !of_prelude(self.defs.file.impls[i].pos)
+                    && self.defs.impls[i]
+                        .as_ref()
+                        .is_some_and(|info| info.fns.get(fi).and_then(|x| *x).is_some())
+            }
+            Template::Given(..) => false,
+        }
+    }
+
+    fn resolve_gpu_call(
+        &self,
+        call: &Call,
+        env: &[Ty],
+        unbuilt: &Set<usize>,
+    ) -> Option<(Template, Vec<Ty>)> {
+        let subst_vec = |args: &[Ty]| -> Vec<Ty> {
+            if env.is_empty() {
+                args.to_vec()
+            } else {
+                args.iter().map(|t| t.subst(env)).collect()
+            }
+        };
+        if let Some(resolved) = self.resolved_calls.get(&addr(call)) {
+            return match resolved {
+                ResolvedCall::Direct(t, args) => Some((*t, subst_vec(args))),
+                ResolvedCall::BoundTrait(k, fi, types, own) => {
+                    let s_types = subst_vec(types);
+                    let s_own = subst_vec(own);
+                    if s_types.iter().any(|t| t.has_param() || t.unknown())
+                        || s_own.iter().any(|t| t.has_param() || t.unknown())
+                    {
+                        return None;
+                    }
+                    let (inst, _) = self.defs.try_chosen(*k, *fi, s_types, s_own)?;
+                    if self.gpu_template_walkable(inst.template, unbuilt) {
+                        Some((inst.template, inst.args))
+                    } else {
+                        None
+                    }
+                }
+            };
+        }
+        if let Some(&f) = self.named_calls.get(&addr(call)) {
+            return Some((Template::Free(f), Vec::new()));
+        }
+        if call.qualifier.is_none()
+            && let Some(f) = self.defs.function(call.name_pos, &call.callee)
+        {
+            return Some((Template::Free(f), Vec::new()));
+        }
+        None
+    }
+
+    /// Checks the direct body of a `with device(gpu)` scope and all templates
+    /// (free functions and trait impl methods) transitively called from it.
+    fn check_gpu_body(
+        &mut self,
+        stmts: &[Stmt],
+        owner: Template,
+        scope: &Scope,
+        env: &[Ty],
+        inst_pos: Option<Pos>,
+        unbuilt: &Set<usize>,
+    ) {
+        let defs = self.defs;
+        let instantiating = !env.is_empty();
+        let mut reported_dynamic = false;
+        let mut reported_value_call = false;
+        let mut direct_callees: Vec<(Pos, Template, Vec<Ty>)> = Vec::new();
+        let mut expr_list = Vec::new();
+        gpu_stmts_exprs(stmts, &mut expr_list);
+        for e in expr_list {
+            if !reported_dynamic && let Some(raw_ty) = self.types.get(&addr(e)) {
+                let ty = if instantiating {
+                    raw_ty.subst(env)
+                } else {
+                    raw_ty.clone()
+                };
+                // When checking a concrete instantiation, only report dynamic
+                // types that were previously hidden behind a type parameter.
+                let newly_dynamic = !instantiating || dynamic_type_reason(defs, raw_ty).is_none();
+                if newly_dynamic && let Some(reason) = dynamic_type_reason(defs, &ty) {
+                    reported_dynamic = true;
+                    let desc = defs.describe(&ty, scope);
+                    self.errors.push(Error::new(
+                        inst_pos.unwrap_or_else(|| e.pos()),
+                        format!(
+                            "`with device(gpu)` allows only fixed-size data, and `{desc}` is not fixed-size ({reason})"
+                        ),
+                    ));
+                }
+            }
+            if let Some(&g) = self.fn_values.get(&addr(e)) {
+                direct_callees.push((e.pos(), Template::Free(g), Vec::new()));
+            }
+            let Expr::Call(call) = e else {
+                continue;
+            };
+            if self.device_calls.contains(&addr(call)) || is_arena_call(defs, call) {
+                continue;
+            }
+            if self.value_calls.contains(&addr(call)) {
+                if !instantiating && !reported_value_call {
+                    reported_value_call = true;
+                    self.errors.push(Error::new(
+                        call.pos,
+                        "`with device(gpu)` cannot call a runtime function value",
+                    ));
+                }
+                continue;
+            }
+            if let Some((callee_t, callee_env)) = self.resolve_gpu_call(call, env, unbuilt) {
+                direct_callees.push((call.pos, callee_t, callee_env));
+                let mut default_calls = Vec::new();
+                defs.defaults_called(call, &mut Vec::new(), &mut default_calls, &mut Vec::new());
+                for dc in default_calls {
+                    if let Some((dt, denv)) = self.resolve_gpu_call(dc, env, unbuilt) {
+                        direct_callees.push((call.pos, dt, denv));
+                    }
+                }
+            }
+        }
+
+        // Build the complete reachable Template call graph from `direct_callees`
+        // for SCC-based recursion checking and check every reachable template
+        // for dynamic types, value calls, arenas, handlers, and system calls.
+        let mut graph_edges: Map<Template, Vec<(Pos, Template)>> = Map::default();
+        let mut origin: Map<Template, (Pos, Template)> = Map::default();
+        let mut seen_pairs: Set<(Template, Vec<Ty>)> = Set::default();
+        let mut queue: Vec<(Pos, Template, Template, Vec<Ty>)> = Vec::new();
+        let mut reported_per_root: Map<(Pos, Template), GpuCalleeReported> = Map::default();
+
+        for (call_pos, callee_t, callee_env) in direct_callees {
+            if callee_t == owner {
+                if !instantiating {
+                    let name = written_name(&defs.view(callee_t).f.name);
+                    self.errors.push(Error::new(
+                        call_pos,
+                        format!(
+                            "`with device(gpu)` allows only tail recursion, and `{name}` calls itself non-tail-recursively"
+                        ),
+                    ));
+                }
+                continue;
+            }
+            if !self.gpu_template_walkable(callee_t, unbuilt) {
+                continue;
+            }
+            origin.entry(callee_t).or_insert((call_pos, callee_t));
+            if seen_pairs.insert((callee_t, callee_env.clone())) {
+                queue.push((call_pos, callee_t, callee_t, callee_env));
+            }
+        }
+
+        while let Some((call_pos, root, t, t_env)) = queue.pop() {
+            let report_pos = inst_pos.unwrap_or(call_pos);
+            let reported = reported_per_root.entry((call_pos, root)).or_default();
+            let view = defs.view(t);
+            let func = view.f;
+            let via = |target: Template| -> String {
+                let root_name = written_name(&defs.view(root).f.name);
+                let target_name = written_name(&defs.view(target).f.name);
+                if target == root {
+                    format!("`{root_name}`")
+                } else {
+                    format!("`{root_name}` calls `{target_name}`, which")
+                }
+            };
+
+            // 1. Check parameter and return types of `t` for dynamic data.
+            if !reported.dynamic {
+                let sig_types: Vec<Ty> = match t {
+                    Template::Free(f) => {
+                        let sig = &defs.signatures[f];
+                        sig.params
+                            .iter()
+                            .map(|(_, ty)| ty.clone())
+                            .chain(std::iter::once(sig.gives.clone()))
+                            .collect()
+                    }
+                    Template::Impl(..) => view
+                        .params
+                        .iter()
+                        .map(|(_, ty)| ty.clone())
+                        .chain(std::iter::once(view.gives.clone()))
+                        .collect(),
+                    Template::Given(..) => Vec::new(),
+                };
+                for raw_ty in &sig_types {
+                    let ty = if t_env.is_empty() {
+                        raw_ty.clone()
+                    } else {
+                        raw_ty.subst(&t_env)
+                    };
+                    let newly_dynamic =
+                        !instantiating || dynamic_type_reason(defs, raw_ty).is_none();
+                    if newly_dynamic && let Some(reason) = dynamic_type_reason(defs, &ty) {
+                        reported.dynamic = true;
+                        let desc = defs.describe(&ty, view.scope);
+                        let subj = via(t);
+                        self.errors.push(Error::new(
+                            report_pos,
+                            format!(
+                                "`with device(gpu)` allows only fixed-size data, and {subj} uses `{desc}` ({reason})"
+                            ),
+                        ));
+                        break;
+                    }
+                }
+            }
+
+            // 2. Walk `t`'s body for dynamic types, value calls, arenas,
+            // handlers, system calls, and outgoing edges.
+            let mut body_exprs = Vec::new();
+            gpu_stmts_exprs(&func.body, &mut body_exprs);
+            let record_edges = !graph_edges.contains_key(&t);
+            let mut edges_for_t: Vec<(Pos, Template)> = Vec::new();
+            for e in body_exprs {
+                if !reported.dynamic
+                    && let Some(raw_ty) = self.types.get(&addr(e))
+                {
+                    let ty = if t_env.is_empty() {
+                        raw_ty.clone()
+                    } else {
+                        raw_ty.subst(&t_env)
+                    };
+                    let newly_dynamic =
+                        !instantiating || dynamic_type_reason(defs, raw_ty).is_none();
+                    if newly_dynamic && let Some(reason) = dynamic_type_reason(defs, &ty) {
+                        reported.dynamic = true;
+                        let desc = defs.describe(&ty, view.scope);
+                        let subj = via(t);
+                        self.errors.push(Error::new(
+                            report_pos,
+                            format!(
+                                "`with device(gpu)` allows only fixed-size data, and {subj} uses `{desc}` ({reason})"
+                            ),
+                        ));
+                    }
+                }
+                if let Some(&g) = self.fn_values.get(&addr(e)) {
+                    let next_t = Template::Free(g);
+                    if self.gpu_template_walkable(next_t, unbuilt) {
+                        if record_edges {
+                            edges_for_t.push((e.pos(), next_t));
+                        }
+                        origin.entry(next_t).or_insert((call_pos, root));
+                        if seen_pairs.insert((next_t, Vec::new())) {
+                            queue.push((call_pos, root, next_t, Vec::new()));
+                        }
+                    }
+                }
+                let Expr::Call(call) = e else {
+                    continue;
+                };
+                if is_arena_call(defs, call) {
+                    if !instantiating && !reported.arena {
+                        reported.arena = true;
+                        let subj = via(t);
+                        self.errors.push(Error::new(
+                            report_pos,
+                            format!(
+                                "`with device(gpu)` allows no `Alloc` or arena, and {subj} opens an arena"
+                            ),
+                        ));
+                    }
+                    continue;
+                }
+                if call.qualifier.is_none()
+                    && defs.effect_def_at(call.name_pos, &call.callee).is_some()
+                    && defs.function(call.name_pos, &call.callee).is_none()
+                {
+                    if !instantiating && !reported.handler {
+                        reported.handler = true;
+                        let subj = via(t);
+                        self.errors.push(Error::new(
+                            report_pos,
+                            format!(
+                                "`with device(gpu)` allows no effects or handlers, and {subj} handles `{}`",
+                                written_name(&call.callee)
+                            ),
+                        ));
+                    }
+                    continue;
+                }
+                if is_kernel(call)
+                    || super::frames::kind(call).is_some()
+                    || is_ending_call(call, "__eprint")
+                    || is_ending_call(call, "__end")
+                {
+                    if !instantiating && !reported.system {
+                        reported.system = true;
+                        let subj = via(t);
+                        self.errors.push(Error::new(
+                            report_pos,
+                            format!(
+                                "`with device(gpu)` allows no I/O or system calls, and {subj} calls `{}`",
+                                written_name(&call.callee)
+                            ),
+                        ));
+                    }
+                    continue;
+                }
+                if self.value_calls.contains(&addr(call)) {
+                    if !instantiating && !reported.value_call {
+                        reported.value_call = true;
+                        let subj = via(t);
+                        self.errors.push(Error::new(
+                            report_pos,
+                            format!(
+                                "`with device(gpu)` cannot call a runtime function value, and {subj} calls one"
+                            ),
+                        ));
+                    }
+                    continue;
+                }
+                if let Some((next_t, next_env)) = self.resolve_gpu_call(call, &t_env, unbuilt)
+                    && self.gpu_template_walkable(next_t, unbuilt)
+                {
+                    if record_edges {
+                        edges_for_t.push((call.pos, next_t));
+                    }
+                    origin.entry(next_t).or_insert((call_pos, root));
+                    if seen_pairs.insert((next_t, next_env.clone())) {
+                        queue.push((call_pos, root, next_t, next_env));
+                    }
+                    let mut default_calls = Vec::new();
+                    defs.defaults_called(
+                        call,
+                        &mut Vec::new(),
+                        &mut default_calls,
+                        &mut Vec::new(),
+                    );
+                    for dc in default_calls {
+                        if let Some((dt, denv)) = self.resolve_gpu_call(dc, &t_env, unbuilt)
+                            && self.gpu_template_walkable(dt, unbuilt)
+                        {
+                            if record_edges {
+                                edges_for_t.push((call.pos, dt));
+                            }
+                            origin.entry(dt).or_insert((call_pos, root));
+                            if seen_pairs.insert((dt, denv.clone())) {
+                                queue.push((call_pos, root, dt, denv));
+                            }
+                        }
+                    }
+                }
+            }
+            if record_edges {
+                graph_edges.insert(t, edges_for_t);
+            }
+        }
+
+        // 3. Tarjan's SCC over `graph_edges`: refuse ANY intra-SCC edge that is
+        // not in tail position (catches direct and mutual non-tail recursion
+        // even when a function has both a tail call and a non-tail call to a peer).
+        if !instantiating && !graph_edges.is_empty() {
+            let scc_id = tarjan_scc(&graph_edges);
+            let mut sorted_nodes: Vec<Template> = graph_edges.keys().copied().collect();
+            sorted_nodes.sort_by_key(|t| match *t {
+                Template::Free(f) => (0usize, f, 0usize),
+                Template::Impl(i, fi) => (1, i, fi),
+                Template::Given(k, fi) => (2, k, fi),
+            });
+            for u in sorted_nodes {
+                let tails = super::functions_calls_and_lambdas::tail_positions(defs.view(u).f);
+                let Some(edges) = graph_edges.get(&u) else {
+                    continue;
+                };
+                for &(edge_pos, v) in edges {
+                    if scc_id.get(&u) == scc_id.get(&v) && !tails.contains(&edge_pos) {
+                        let &(call_pos, root) = origin.get(&u).expect("origin recorded");
+                        let reported = reported_per_root.entry((call_pos, root)).or_default();
+                        if !reported.recursion {
+                            reported.recursion = true;
+                            let root_name = written_name(&defs.view(root).f.name);
+                            let u_name = written_name(&defs.view(u).f.name);
+                            let subj = if u == root {
+                                format!("`{root_name}`")
+                            } else {
+                                format!("`{root_name}` calls `{u_name}`, which")
+                            };
+                            let kind = if u == v {
+                                "has a non-tail recursive call"
+                            } else {
+                                "has non-tail mutual recursion"
+                            };
+                            self.errors.push(Error::new(
+                                call_pos,
+                                format!(
+                                    "`with device(gpu)` allows only tail recursion, and {subj} {kind}"
+                                ),
+                            ));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Resolved target of a checked call (in the caller's generic scope), used by
+/// `check_gpu_scopes` to walk free functions, trait impls, `Call` impls, and
+/// concrete generic instantiations.
+#[derive(Clone, Debug)]
+pub(super) enum ResolvedCall {
+    Direct(Template, Vec<Ty>),
+    BoundTrait(usize, usize, Vec<Ty>, Vec<Ty>),
+}
+
+#[derive(Default)]
+struct GpuCalleeReported {
+    dynamic: bool,
+    recursion: bool,
+    arena: bool,
+    handler: bool,
+    system: bool,
+    value_call: bool,
+}
+
+/// Collects every expression in `stmts`, including the LHS array and index of
+/// `Stmt::Assign { at, .. }`, recursing into nested blocks.
+fn gpu_stmts_exprs<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a Expr>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Define { value, .. } | Stmt::Destructure { value, .. } | Stmt::Expr(value) => {
+                gpu_expr_walk(value, out)
+            }
+            Stmt::Assign { at, value, .. } => {
+                if let Some((arr, idx)) = at.as_deref() {
+                    gpu_expr_walk(arr, out);
+                    gpu_expr_walk(idx, out);
+                }
+                gpu_expr_walk(value, out);
+            }
+        }
+    }
+}
+
+fn gpu_expr_walk<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    out.push(expr);
+    match expr {
+        Expr::Call(call) => {
+            if let Some(inner) = &call.through {
+                gpu_expr_walk(inner, out);
+            }
+            for arg in &call.args {
+                gpu_expr_walk(&arg.value, out);
+            }
+        }
+        Expr::Field { of, .. } => gpu_expr_walk(of, out),
+        Expr::Arith { left, right, .. } => {
+            gpu_expr_walk(left, out);
+            gpu_expr_walk(right, out);
+        }
+        Expr::Case { payload, .. } => {
+            if let Some(p) = payload {
+                gpu_expr_walk(p, out);
+            }
+        }
+        Expr::Match(m) => {
+            gpu_expr_walk(&m.of, out);
+            for arm in &m.arms {
+                gpu_stmts_exprs(&arm.body, out);
+            }
+        }
+        Expr::Tuple { items, .. } | Expr::List { items, .. } => {
+            for item in items {
+                gpu_expr_walk(item, out);
+            }
+        }
+        Expr::Index { of, index, .. } => {
+            gpu_expr_walk(of, out);
+            gpu_expr_walk(index, out);
+        }
+        Expr::Slice { of, from, to, .. } => {
+            gpu_expr_walk(of, out);
+            for end in [from, to].into_iter().flatten() {
+                gpu_expr_walk(end, out);
+            }
+        }
+        Expr::Lambda(l) => gpu_stmts_exprs(&l.body, out),
+        Expr::Loop(l) => {
+            if let Some(r) = &l.range {
+                gpu_expr_walk(&r.from, out);
+                gpu_expr_walk(&r.to, out);
+            }
+            if let Some(o) = &l.over {
+                gpu_expr_walk(&o.value, out);
+            }
+            gpu_stmts_exprs(&l.body, out);
+        }
+        Expr::For(f) => gpu_stmts_exprs(&f.round.body, out),
+        Expr::Interp { parts, .. } => {
+            for part in parts {
+                if let Part::Expr(e) = part {
+                    gpu_expr_walk(e, out);
+                }
+            }
+        }
+        Expr::Return { value, .. } => {
+            if let Some(v) = value {
+                gpu_expr_walk(v, out);
+            }
+        }
+        Expr::Text { .. }
+        | Expr::Number { .. }
+        | Expr::Float { .. }
+        | Expr::Name { .. }
+        | Expr::Break { .. }
+        | Expr::Hole { .. }
+        | Expr::Unbuilt { .. } => {}
+    }
+}
+
+/// Computes strongly connected component IDs for all nodes in `edges` using
+/// Tarjan's algorithm.
+fn tarjan_scc(edges: &Map<Template, Vec<(Pos, Template)>>) -> Map<Template, usize> {
+    struct State<'a> {
+        edges: &'a Map<Template, Vec<(Pos, Template)>>,
+        next_index: usize,
+        next_scc: usize,
+        index: Map<Template, usize>,
+        lowlink: Map<Template, usize>,
+        on_stack: Set<Template>,
+        stack: Vec<Template>,
+        scc: Map<Template, usize>,
+    }
+    fn strongconnect(v: Template, st: &mut State<'_>) {
+        let idx = st.next_index;
+        st.next_index += 1;
+        st.index.insert(v, idx);
+        st.lowlink.insert(v, idx);
+        st.stack.push(v);
+        st.on_stack.insert(v);
+        if let Some(outs) = st.edges.get(&v) {
+            for &(_, w) in outs {
+                if !st.edges.contains_key(&w) {
+                    continue;
+                }
+                if !st.index.contains_key(&w) {
+                    strongconnect(w, st);
+                    let lw = st.lowlink[&w];
+                    let lv = st.lowlink.get_mut(&v).expect("inserted");
+                    if lw < *lv {
+                        *lv = lw;
+                    }
+                } else if st.on_stack.contains(&w) {
+                    let iw = st.index[&w];
+                    let lv = st.lowlink.get_mut(&v).expect("inserted");
+                    if iw < *lv {
+                        *lv = iw;
+                    }
+                }
+            }
+        }
+        if st.lowlink[&v] == st.index[&v] {
+            let id = st.next_scc;
+            st.next_scc += 1;
+            while let Some(w) = st.stack.pop() {
+                st.on_stack.remove(&w);
+                st.scc.insert(w, id);
+                if w == v {
+                    break;
+                }
+            }
+        }
+    }
+    let mut st = State {
+        edges,
+        next_index: 0,
+        next_scc: 0,
+        index: Map::default(),
+        lowlink: Map::default(),
+        on_stack: Set::default(),
+        stack: Vec::new(),
+        scc: Map::default(),
+    };
+    for &v in edges.keys() {
+        if !st.index.contains_key(&v) {
+            strongconnect(v, &mut st);
+        }
+    }
+    st.scc
+}
+
+/// If `ty` is not fixed-size (holds `List`, `Slice`, `str`, or a recursive
+/// struct/enum), returns a short description of why.
+fn dynamic_type_reason(defs: &Defs, ty: &Ty) -> Option<&'static str> {
+    fn check(defs: &Defs, ty: &Ty, seen: &mut Vec<(usize, bool)>) -> Option<&'static str> {
+        if defs.is_proof_ty(ty) {
+            return None;
+        }
+        match ty {
+            Ty::List(_) => Some("`List` has a dynamic size"),
+            Ty::Slice(_) => Some("`Slice` has a dynamic size"),
+            Ty::Text => Some("`str` has a dynamic size"),
+            Ty::Int(_)
+            | Ty::Float(_)
+            | Ty::Nothing
+            | Ty::Proof
+            | Ty::Param(_)
+            | Ty::Fn(_)
+            | Ty::Named(_)
+            | Ty::Flex(_)
+            | Ty::Unknown => None,
+            Ty::Array(args, _) | Ty::Matrix(args, _) | Ty::Tuple(args) => {
+                args.iter().find_map(|t| check(defs, t, seen))
+            }
+            Ty::Struct(s, args) => {
+                if seen.contains(&(*s, true)) {
+                    return Some("a recursive type has a dynamic size");
+                }
+                seen.push((*s, true));
+                let found = defs.fields[*s]
+                    .iter()
+                    .find_map(|f| check(defs, &f.subst(args), seen));
+                seen.pop();
+                found
+            }
+            Ty::Enum(e, args) => {
+                if seen.contains(&(*e, false)) {
+                    return Some("a recursive type has a dynamic size");
+                }
+                seen.push((*e, false));
+                let found = defs.cases[*e]
+                    .iter()
+                    .find_map(|c| c.as_ref().and_then(|p| check(defs, &p.subst(args), seen)));
+                seen.pop();
+                found
+            }
+        }
+    }
+    check(defs, ty, &mut Vec::new())
 }

@@ -619,6 +619,7 @@ struct Walk<'a> {
     types: &'a HashMap<usize, Ty>,
     wrapped: &'a HashMap<usize, (Ty, usize)>,
     call_trait_calls: &'a Map<usize, Ty>,
+    device_calls: &'a Set<usize>,
     f: &'a Function,
     scope: &'a Scope,
     errors: &'a mut Vec<Error>,
@@ -716,11 +717,13 @@ fn given_back(f: &Function) -> HashSet<usize> {
 /// Checks the body of `f`. Mistakes go in `errors`, but for the calls that
 /// give away an argument not written `take`, which it gives, each with where
 /// each such argument is.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check(
     defs: &Defs,
     types: &HashMap<usize, Ty>,
     wrapped: &HashMap<usize, (Ty, usize)>,
     call_trait_calls: &Map<usize, Ty>,
+    device_calls: &Set<usize>,
     (f, scope, params): (&Function, &Scope, &[(String, Ty)]),
     errors: &mut Vec<Error>,
     drops: &mut Drops,
@@ -730,6 +733,7 @@ pub(super) fn check(
         types,
         wrapped,
         call_trait_calls,
+        device_calls,
         f,
         scope,
         errors,
@@ -2751,8 +2755,10 @@ impl<'a> Walk<'a> {
             self.spend(st, &f.name, call.pos);
         }
         let written = super::written_name(&call.callee);
+        let is_device = self.device_calls.contains(&addr(call));
         let handler_body = call.qualifier.is_none()
             && (super::effects_with_and_try::is_arena_call(defs, call)
+                || is_device
                 || defs.effect_def_at(call.name_pos, &call.callee).is_some()
                 || super::frames::is_frame_call(call)
                 // The work of a child runs once, after the call has moved on,
@@ -2804,7 +2810,10 @@ impl<'a> Walk<'a> {
             }
         }
         Self::record_borrows(st, &call_holder, &arg_borrows);
-        for arg in &call.args {
+        for (arg_ix, arg) in call.args.iter().enumerate() {
+            if is_device && arg_ix == 0 {
+                continue;
+            }
             let ix = match (&arg.name, params) {
                 (Some((n, _)), Some(ps)) => ps.iter().position(|p| p.name == *n),
                 (None, Some(ps)) if arg.after => {

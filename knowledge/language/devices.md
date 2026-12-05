@@ -2,7 +2,10 @@
 type: specification
 title: Devices
 description: Running the same source on a GPU with with device(gpu), persistent gpu.Buffer[T] handles, what the scope may hold, and where the data lives.
-status: planned
+status: partial
+built:
+  - "`Gpu` in a signature, required by `with device(gpu)` and propagated to callers up to `main`"
+  - "`with device(gpu)`, which checks at compile time that the rest of the block and what it calls carry no effects, use only fixed-size data (no `List`, `Slice`, `str`, or recursive types), and have no recursion other than a tail call, and runs the block on the CPU until the SPIR-V and Metal emitters land"
 ---
 
 # Devices
@@ -35,9 +38,9 @@ fn train_on_gpu[n: Nat](
 
 ## What the scope may hold
 
-Code inside the scope must have no `Alloc` or I/O effects, no recursion other than a [tail call](recursion.md), and only fixed-size data. Anything else is a compile error that names the reason. None of these refusals is built, so no words are quoted.
+Code inside the scope must have no `Alloc` or I/O effects, no recursion other than a [tail call](recursion.md), and only fixed-size data. Anything else is a compile error that names the reason.
 
-- An `Alloc` or I/O effect is refused: the scope may have none. `print` carries `Console`, which is I/O.
+- An `Alloc` or I/O effect is refused: "`with device(gpu)` allows no effects, and `print` needs the `Console` effect". `print` carries `Console`, which is I/O.
 
   ```
   fn noisy(xs: [3]f32) -> [3]f32 <Gpu, Console> {
@@ -46,7 +49,7 @@ Code inside the scope must have no `Alloc` or I/O effects, no recursion other th
     for i { xs[i] * 2.0 }
   }
   ```
-- Recursion that is not a tail call is refused. `power` of [Recursion](recursion.md) may run in the scope, and `power_slow` may not. `power_slow` also carries `Alloc`.
+- Recursion that is not a tail call is refused: "`with device(gpu)` allows only tail recursion, and `power_slow` has a non-tail recursive call". `power` of [Recursion](recursion.md) may run in the scope, and `power_slow` may not. `power_slow` also carries `Alloc`.
 
   ```
   fn cubed(x: f32) -> f32 <Gpu, Alloc> {
@@ -54,7 +57,7 @@ Code inside the scope must have no `Alloc` or I/O effects, no recursion other th
     power_slow(x, 3)
   }
   ```
-- Data of a size known only at run time is refused: only fixed-size data may be in the scope. A `List` is such data.
+- Data of a size known only at run time is refused: "`with device(gpu)` allows only fixed-size data, and `List[f32]` is not fixed-size (`List` has a dynamic size)". A `List` is such data.
 
   ```
   fn collected(xs: [3]f32) -> List[f32] <Gpu, Alloc> {

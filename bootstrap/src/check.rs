@@ -66,8 +66,9 @@ use crate::parser::{
     Match, Over, Param, Part, Pattern, Qualified, Range, Stmt, Struct, Trait, Type, Use,
 };
 use effects_with_and_try::{
-    BUILT, BUILT_IN_EFFECTS, ComptimeSite, Effect, LIBRARY_EFFECTS, check_groups, declarations,
-    is_arena_call, is_comptime_immutable, provided_by, resolve_effect_index,
+    BUILT, BUILT_IN_EFFECTS, ComptimeSite, Effect, LIBRARY_EFFECTS, ResolvedCall, check_groups,
+    declarations, is_arena_call, is_comptime_immutable, is_device_call, provided_by,
+    resolve_effect_index,
 };
 use lists_and_text::{as_read, is_freeze, is_push, is_utf8};
 use match_and_patterns::{pattern_names, pattern_types_in};
@@ -3712,6 +3713,7 @@ fn finish_check_file(
         value_calls: checker.value_calls,
         call_trait_calls: checker.call_trait_calls,
         alias_constructs: checker.alias_constructs,
+        device_calls: checker.device_calls,
         fn_values: checker.fn_values,
         named: checker.named,
         named_calls: checker.named_calls,
@@ -4112,6 +4114,7 @@ fn run_checker<'a>(
             checker.recursion(k, &mut Set::default(), &mut Set::default());
         }
     }
+    checker.check_gpu_scopes(reached, unbuilt, start_at);
     checker
 }
 
@@ -7805,6 +7808,8 @@ enum Callee {
     /// `alloc`, called with the body to run, which gives the body a fresh
     /// arena that is freed whole when it ends.
     Arena,
+    /// `device(gpu)`, called with the body to run on a GPU device.
+    Device,
     /// A call whose target is unsettled because a `hole(name)` left a type
     /// unknown.
     Unknown,
@@ -8077,6 +8082,8 @@ struct Typed<'a> {
     call_trait_calls: Map<usize, Ty>,
     /// Calls that construct a struct through a scope type alias (such as `Args(...)`).
     alias_constructs: HashSet<usize>,
+    /// Confirmed `with device(gpu)` calls, by their addresses.
+    device_calls: Set<usize>,
     /// The names of functions passed as values, by their addresses, with
     /// the function each names.
     fn_values: Map<usize, usize>,
@@ -8369,6 +8376,9 @@ impl<'a> Typed<'a> {
                 if is_arena_call(defs, call) {
                     return Callee::Arena;
                 }
+                if self.device_calls.contains(&addr(call)) {
+                    return Callee::Device;
+                }
                 let Some(found) = defs.trait_fns_at(call.name_pos, name).next() else {
                     return Callee::Unknown;
                 };
@@ -8444,6 +8454,7 @@ impl<'a> Typed<'a> {
             | Callee::Boundary
             | Callee::Handle(_)
             | Callee::Arena
+            | Callee::Device
             | Callee::Unknown
             | Callee::Float
             | Callee::Reduction
@@ -8678,6 +8689,8 @@ impl<'a> Checker<'a> {
             value_calls: Set::default(),
             call_trait_calls: Map::default(),
             alias_constructs: HashSet::new(),
+            device_calls: Set::default(),
+            resolved_calls: Map::default(),
             fn_values: Map::default(),
             named: Set::default(),
             named_calls: Map::default(),
@@ -8706,6 +8719,7 @@ impl<'a> Checker<'a> {
             kernel_calls: Vec::new(),
             invariant: false,
             fors: 0,
+            in_gpu: 0,
             ensuring: false,
             unused_effects: Vec::new(),
             holes: Vec::new(),
@@ -8819,6 +8833,11 @@ struct Checker<'a> {
     /// the receiver's type in the defining function's scope.
     call_trait_calls: Map<usize, Ty>,
     alias_constructs: HashSet<usize>,
+    /// Confirmed `with device(gpu)` calls, by their addresses.
+    device_calls: Set<usize>,
+    /// Resolved call targets (free functions, trait impls, `Call` impls) and
+    /// their type arguments in the caller's scope, by call address.
+    resolved_calls: Map<usize, ResolvedCall>,
     /// The names of functions passed as values, by their addresses, with
     /// the function each names.
     fn_values: Map<usize, usize>,
@@ -8880,6 +8899,9 @@ struct Checker<'a> {
     /// How many `for`s the expression being checked is in, whose blocks may
     /// need no effect but `alloc`.
     fors: usize,
+    /// How many `with device(gpu)` scopes the expression being checked is in,
+    /// whose bodies may carry no effects.
+    in_gpu: usize,
     /// Whether an `ensures` is being checked, where `old` may be written.
     ensuring: bool,
     /// The effects a function lists that nothing in its body needs: the place
@@ -9729,6 +9751,7 @@ impl<'a> Checker<'a> {
                 &self.types,
                 &self.wrapped,
                 &self.call_trait_calls,
+                &self.device_calls,
                 (view.f, scope, &view.params),
                 &mut self.errors,
                 &mut self.drops,
