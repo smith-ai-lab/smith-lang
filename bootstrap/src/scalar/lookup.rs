@@ -12,8 +12,8 @@
 
 use super::graph::jumps;
 use super::{
-    Binary, Bits, Constant, Datum, End, FloatBits, Function, Instruction, Jump, Op, Place, Type,
-    Value, element,
+    Binary, Bits, Compare, Constant, Datum, End, FloatBits, Function, Instruction, Jump, Op, Place,
+    Type, Value, element,
 };
 
 /// The fewest `Switch` entries a lookup table replaces. Two-way switches are
@@ -187,8 +187,33 @@ fn lower_single(
             _ => unreachable!(),
         })
         .collect();
-    let Some(loaded) = emit_table_loads(f, data, b, on, outcomes.len(), &columns) else {
-        return false;
+    let loaded = if columns.len() == 2
+        && columns[0].0 == Type::Int(Bits::B8)
+        && columns[1].0 == Type::Int(Bits::B8)
+    {
+        if let Some(pair) = find_sentinel_pair(&columns[0].1, &columns[1].1) {
+            let Some((tag, payload)) = emit_sentinel_single(f, data, b, on, outcomes.len(), pair)
+            else {
+                return false;
+            };
+            vec![tag, payload]
+        } else if let Some(pair) = find_sentinel_pair(&columns[1].1, &columns[0].1) {
+            let Some((tag, payload)) = emit_sentinel_single(f, data, b, on, outcomes.len(), pair)
+            else {
+                return false;
+            };
+            vec![payload, tag]
+        } else {
+            let Some(loaded) = emit_table_loads(f, data, b, on, outcomes.len(), &columns) else {
+                return false;
+            };
+            loaded
+        }
+    } else {
+        let Some(loaded) = emit_table_loads(f, data, b, on, outcomes.len(), &columns) else {
+            return false;
+        };
+        loaded
     };
 
     let mut loaded_iter = loaded.into_iter();
@@ -246,6 +271,100 @@ fn lower_two(
     let Some(slots1) = classify_slots(f, consts, &rows1, arity1) else {
         return false;
     };
+
+    let table0: Vec<usize> = slots0
+        .iter()
+        .enumerate()
+        .filter_map(|(s, slot)| matches!(slot, Slot::Table(..)).then_some(s))
+        .collect();
+    let table1: Vec<usize> = slots1
+        .iter()
+        .enumerate()
+        .filter_map(|(s, slot)| matches!(slot, Slot::Table(..)).then_some(s))
+        .collect();
+
+    // When one destination takes a single `B8` table column and the other takes
+    // none, pack the branch tag and payload into a 1-byte sentinel table if an
+    // unused byte value exists in `0..=255`.
+    if (table0.len() == 1 && table1.is_empty()) || (table0.is_empty() && table1.len() == 1) {
+        let payload_block = if table0.len() == 1 { b0 } else { b1 };
+        let payload_slot = if table0.len() == 1 {
+            &slots0[table0[0]]
+        } else {
+            &slots1[table1[0]]
+        };
+        if let Slot::Table(Type::Int(Bits::B8), vals) = payload_slot
+            && let Some(sentinel) = find_sentinel(vals)
+        {
+            let mut entries = Vec::with_capacity(outcomes.len());
+            let mut it = vals.iter();
+            for o in outcomes {
+                if matches!(o, Outcome::Jump { block, .. } if *block == payload_block) {
+                    entries.push(*it.next().unwrap());
+                } else {
+                    entries.push(Constant::Int(u64::from(sentinel)));
+                }
+            }
+            let Some(loaded) = emit_table_loads(
+                f,
+                data,
+                b,
+                on,
+                outcomes.len(),
+                &[(Type::Int(Bits::B8), entries)],
+            ) else {
+                return false;
+            };
+            let entry = loaded[0];
+            let sent_const = emit(
+                f,
+                b,
+                Op::Constant(Constant::Int(u64::from(sentinel))),
+                Type::Int(Bits::B8),
+            );
+            let is_sent = emit(
+                f,
+                b,
+                Op::Compare {
+                    op: Compare::Equal,
+                    a: entry,
+                    b: sent_const,
+                },
+                Type::Int(Bits::B8),
+            );
+            let args0: Vec<Value> = slots0
+                .into_iter()
+                .map(|slot| match slot {
+                    Slot::SameValue(v) => v,
+                    Slot::SameConst(c, ty) => emit(f, b, Op::Constant(c), ty),
+                    Slot::Table(..) => entry,
+                })
+                .collect();
+            let args1: Vec<Value> = slots1
+                .into_iter()
+                .map(|slot| match slot {
+                    Slot::SameValue(v) => v,
+                    Slot::SameConst(c, ty) => emit(f, b, Op::Constant(c), ty),
+                    Slot::Table(..) => entry,
+                })
+                .collect();
+            let jump0 = Jump {
+                block: b0,
+                args: args0,
+            };
+            let jump1 = Jump {
+                block: b1,
+                args: args1,
+            };
+            let jumps = if payload_block == b0 {
+                vec![jump0, jump1]
+            } else {
+                vec![jump1, jump0]
+            };
+            f.blocks[b].end = End::Switch { on: is_sent, jumps };
+            return true;
+        }
+    }
 
     let mut columns: Vec<(Type, Vec<Constant>)> = vec![(Type::Int(Bits::B8), tags)];
     let mut col_for_0 = vec![None; arity0];
@@ -319,6 +438,199 @@ fn lower_two(
         ],
     };
     true
+}
+
+struct SentinelSingle {
+    t_payload: u8,
+    t_sent: u8,
+    c_sent: u8,
+    sentinel: u8,
+    entries: Vec<Constant>,
+}
+
+/// Finds an unused byte value in `0..=255` not present in `used_vals`,
+/// preferring `255` (`0xff`) downward so `Option[0..N]` (`N <= 255`) uses
+/// `0xff` as its `.none` sentinel.
+fn find_sentinel(used_vals: &[Constant]) -> Option<u8> {
+    let mut used = [false; 256];
+    for &c in used_vals {
+        let Constant::Int(v) = c else {
+            return None;
+        };
+        used[(v & 0xff) as usize] = true;
+    }
+    (0u8..=255).rev().find(|&b| !used[b as usize])
+}
+
+/// Checks whether a `(tag_vals, payload_vals)` pair of `B8` columns can be
+/// packed into a single 1-byte sentinel table: `tag_vals` must take exactly
+/// two distinct byte values, one of which always pairs with a single constant
+/// payload while the other leaves at least one unused byte in `0..=255`.
+fn find_sentinel_pair(tag_vals: &[Constant], payload_vals: &[Constant]) -> Option<SentinelSingle> {
+    let mut tags = [0u8; 2];
+    let mut n_tags = 0usize;
+    for &c in tag_vals {
+        let Constant::Int(v) = c else {
+            return None;
+        };
+        let b = (v & 0xff) as u8;
+        if !tags[..n_tags].contains(&b) {
+            if n_tags == 2 {
+                return None;
+            }
+            tags[n_tags] = b;
+            n_tags += 1;
+        }
+    }
+    if n_tags != 2 {
+        return None;
+    }
+
+    // Prefer `(t_sent = 1, t_payload = 0)` matching `Option` (`.some` = 0,
+    // `.none` = 1) so `tag` is directly `Compare::Equal(entry, sentinel)`.
+    let candidates = if (tags[0] == 0 && tags[1] == 1) || (tags[0] == 1 && tags[1] == 0) {
+        [(1u8, 0u8), (0u8, 1u8)]
+    } else {
+        [(tags[1], tags[0]), (tags[0], tags[1])]
+    };
+
+    for (t_sent, t_payload) in candidates {
+        let mut c_sent: Option<u8> = None;
+        let mut same_sent_payload = true;
+        let mut used = [false; 256];
+        for (&tc, &pc) in tag_vals.iter().zip(payload_vals) {
+            let (Constant::Int(tv), Constant::Int(pv)) = (tc, pc) else {
+                return None;
+            };
+            let tb = (tv & 0xff) as u8;
+            let pb = (pv & 0xff) as u8;
+            if tb == t_sent {
+                match c_sent {
+                    None => c_sent = Some(pb),
+                    Some(prev) if prev != pb => {
+                        same_sent_payload = false;
+                        break;
+                    }
+                    Some(_) => {}
+                }
+            } else {
+                used[pb as usize] = true;
+            }
+        }
+        if !same_sent_payload {
+            continue;
+        }
+        let Some(c_sent) = c_sent else {
+            continue;
+        };
+        let Some(sentinel) = (0u8..=255).rev().find(|&b| !used[b as usize]) else {
+            continue;
+        };
+        let entries = tag_vals
+            .iter()
+            .zip(payload_vals)
+            .map(|(&tc, &pc)| {
+                let Constant::Int(tv) = tc else {
+                    unreachable!()
+                };
+                if (tv & 0xff) as u8 == t_sent {
+                    Constant::Int(u64::from(sentinel))
+                } else {
+                    pc
+                }
+            })
+            .collect();
+        return Some(SentinelSingle {
+            t_payload,
+            t_sent,
+            c_sent,
+            sentinel,
+            entries,
+        });
+    }
+    None
+}
+
+fn emit_sentinel_single(
+    f: &mut Function,
+    data: &mut Vec<Datum>,
+    b: usize,
+    on: Value,
+    count: usize,
+    pair: SentinelSingle,
+) -> Option<(Value, Value)> {
+    let loaded = emit_table_loads(
+        f,
+        data,
+        b,
+        on,
+        count,
+        &[(Type::Int(Bits::B8), pair.entries)],
+    )?;
+    let entry = loaded[0];
+    let sent_const = emit(
+        f,
+        b,
+        Op::Constant(Constant::Int(u64::from(pair.sentinel))),
+        Type::Int(Bits::B8),
+    );
+    let is_sent = emit(
+        f,
+        b,
+        Op::Compare {
+            op: Compare::Equal,
+            a: entry,
+            b: sent_const,
+        },
+        Type::Int(Bits::B8),
+    );
+    let tag = if pair.t_payload == 0 && pair.t_sent == 1 {
+        is_sent
+    } else {
+        let then = emit(
+            f,
+            b,
+            Op::Constant(Constant::Int(u64::from(pair.t_sent))),
+            Type::Int(Bits::B8),
+        );
+        let otherwise = emit(
+            f,
+            b,
+            Op::Constant(Constant::Int(u64::from(pair.t_payload))),
+            Type::Int(Bits::B8),
+        );
+        emit(
+            f,
+            b,
+            Op::Choose {
+                on: is_sent,
+                then,
+                otherwise,
+            },
+            Type::Int(Bits::B8),
+        )
+    };
+    let payload = if pair.c_sent == pair.sentinel {
+        entry
+    } else {
+        let then = emit(
+            f,
+            b,
+            Op::Constant(Constant::Int(u64::from(pair.c_sent))),
+            Type::Int(Bits::B8),
+        );
+        emit(
+            f,
+            b,
+            Op::Choose {
+                on: is_sent,
+                then,
+                otherwise: entry,
+            },
+            Type::Int(Bits::B8),
+        )
+    };
+    Some((tag, payload))
 }
 
 fn zero_const(ty: Type) -> Constant {
