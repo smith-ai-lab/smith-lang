@@ -1,0 +1,146 @@
+---
+type: specification
+title: GPU
+description: std.gpu, with persistent device buffers, vector types, typed vertex and fragment shaders, graphics pipelines, and offscreen rendering.
+status: planned
+---
+
+# GPU
+
+The module `std.gpu` provides persistent GPU memory buffers for compute and a typed graphics pipeline built on the [`Gpu` effect](../language/provided-effects.md). Compute kernels and graphics shaders are ordinary Smith functions compiled directly to SPIR-V (Vulkan on Linux and Windows) or MSL (Metal on macOS), with no GLSL, HLSL, or WGSL.
+
+## Vectors and buffers
+
+`Vec2` and `Vec4` are fixed-size float vector structs used by shaders and render targets.
+
+```
+struct Vec2 {
+  x: f32
+  y: f32
+}
+
+struct Vec4 {
+  x: f32
+  y: f32
+  z: f32
+  w: f32
+}
+```
+
+`Buffer[T]` holds a fixed-size value of type `T` in device memory. It has [`without Copy`](../language/without.md), so device allocations are never duplicated implicitly. `upload` moves a value into GPU memory, `run` executes a device kernel over buffers in place, and `download` reads a buffer back to host memory, as [Persistent device buffers](../language/devices.md#persistent-device-buffers) describes.
+
+## Meshes and pipelines
+
+A `Mesh[V]` is a GPU vertex buffer whose elements have user-defined struct type `V`, and a `Pipeline[V, U]` is a compiled graphics pipeline parameterized by its vertex type `V` and uniform type `U`. Both have `without Copy`.
+
+`pipeline` takes two pure Smith functions by name, `vertex` and `fragment`:
+
+- `vertex: fn(V, U) -> (Vec4, I)` transforms each vertex `V` and uniform `U` into a clip-space position `Vec4` and an interpolant `I`.
+- `fragment: fn(I, U) -> Vec4` turns the rasterizer-interpolated `I` and uniform `U` into an RGBA color `Vec4`.
+
+Both shader functions follow the rules of [device code](../language/devices.md#what-the-scope-may-hold): no `Alloc` or I/O effects, no recursion other than a tail call, and only fixed-size data.
+
+```
+use std.gpu (Vec2, Vec4, Mesh, Pipeline)
+use std.gpu
+
+struct Vertex {
+  pos: Vec2
+  color: Vec4
+}
+
+struct Uniforms {
+  scale: f32
+}
+
+struct Inter {
+  color: Vec4
+}
+
+fn make_scene() -> (Mesh[Vertex], Pipeline[Vertex, Uniforms]) <Gpu> {
+  tri = gpu.mesh([
+    Vertex(pos: Vec2(x: 0.0, y: 0.5), color: Vec4(x: 1.0, y: 0.0, z: 0.0, w: 1.0)),
+    Vertex(pos: Vec2(x: -0.5, y: -0.5), color: Vec4(x: 0.0, y: 1.0, z: 0.0, w: 1.0)),
+    Vertex(pos: Vec2(x: 0.5, y: -0.5), color: Vec4(x: 0.0, y: 0.0, z: 1.0, w: 1.0)),
+  ])
+  pipe = gpu.pipeline(
+    vertex: fn(v: Vertex, u: Uniforms) -> (Vec4, Inter) {
+      clip = Vec4(x: v.pos.x * u.scale, y: v.pos.y * u.scale, z: 0.0, w: 1.0)
+      (clip, Inter(color: v.color))
+    },
+    fragment: fn(inter: Inter, _u: Uniforms) -> Vec4 {
+      inter.color
+    },
+  )
+  (tri, pipe)
+}
+```
+
+## Compile-time shader interface checking
+
+The interpolant type `I` is shared between `vertex` and `fragment` in the signature of `gpu.pipeline`, and `V` and `U` are carried in the type `Pipeline[V, U]`. The compiler checks every shader boundary before emitting SPIR-V or MSL:
+
+- If `vertex` produces an interpolant type that differs from what `fragment` expects, the `gpu.pipeline` call is refused at compile time.
+- If `gpu.draw` is given a `Mesh` whose vertex type does not match `V`, or uniforms whose type does not match `U`, the call is refused at compile time.
+- Vertex attribute layouts, uniform layouts, and interpolant locations are derived from the Smith struct types themselves, so there are no manual binding indices or layout strings to keep in sync.
+
+```
+use std.gpu (Vec2, Vec4)
+use std.gpu
+
+struct Vertex { pos: Vec2 }
+struct Uniforms { time: f32 }
+struct OutA { uv: Vec2 }
+struct OutB { color: Vec4 }
+
+fn bad_pipeline() <Gpu> {
+  _ = gpu.pipeline(
+    vertex: fn(v: Vertex, _u: Uniforms) -> (Vec4, OutA) {
+      (Vec4(x: v.pos.x, y: v.pos.y, z: 0.0, w: 1.0), OutA(uv: v.pos))
+    },
+    fragment: fn(inter: OutB, _u: Uniforms) -> Vec4 {
+      inter.color
+    },
+  )
+}
+```
+
+This is refused at compile time because `vertex` returns `OutA` where `fragment` expects `OutB`.
+
+## Drawing and offscreen rendering
+
+A `Frame` (`without Copy`) represents a render target for one frame. `gpu.clear` clears it to a solid color, and `gpu.draw` draws a `Mesh[V]` through a `Pipeline[V, U]` with uniforms `U`.
+
+For interactive applications, [`window.open`](window.md) acquires and presents a `Frame` for each iteration of the window loop. For headless rendering and deterministic tests, `gpu.offscreen` renders into an offscreen target of fixed dimensions and returns the resulting pixels as a host array.
+
+```
+use std.gpu (Vec4)
+use std.gpu
+
+fn render_thumbnail() -> [64, 64]Vec4 <Gpu> {
+  (tri, pipe) = make_scene()
+  gpu.offscreen(64, 64) { frame ->
+    gpu.clear(mut frame, Vec4(x: 0.0, y: 0.0, z: 0.0, w: 1.0))
+    gpu.draw(mut frame, pipe, tri, Uniforms(scale: 1.0))
+  }
+}
+```
+
+## What it holds
+
+| Name | Signature | Does |
+| --- | --- | --- |
+| `Vec2` | `struct Vec2 { x: f32, y: f32 }` | Two-component `f32` vector |
+| `Vec4` | `struct Vec4 { x: f32, y: f32, z: f32, w: f32 }` | Four-component `f32` vector (clip position or RGBA color) |
+| `Buffer[T]` | `struct Buffer[T]` (`without Copy`) | Persistent fixed-size value in GPU memory |
+| `Mesh[V]` | `struct Mesh[V]` (`without Copy`) | Vertex buffer on the GPU holding vertices of type `V` |
+| `Pipeline[V, U]` | `struct Pipeline[V, U]` (`without Copy`) | Compiled vertex/fragment pipeline for vertex `V` and uniform `U` |
+| `Frame` | `struct Frame` (`without Copy`) | Scoped render target for a single frame |
+| `upload` | `fn upload[T](value: T) -> Buffer[T] <Gpu>` | Places a fixed-size value in GPU memory |
+| `download` | `fn download[T](buf: take Buffer[T]) -> T <Gpu>` | Reads a GPU buffer back to host memory |
+| `run` | `fn run[T, R](buf: mut Buffer[T], body: fn(T) -> (T, R)) -> R <Gpu>` | Runs a GPU kernel over a persistent buffer in place |
+| `mesh` | `fn mesh[n: Nat, V](vertices: [n]V) -> Mesh[V] <Gpu>` | Uploads a fixed-size array of vertices as a GPU mesh |
+| `pipeline` | `fn pipeline[V, U, I](; vertex: fn(V, U) -> (Vec4, I), fragment: fn(I, U) -> Vec4) -> Pipeline[V, U] <Gpu>` | Compiles typed vertex and fragment shaders into a pipeline |
+| `clear` | `fn clear(frame: mut Frame, color: Vec4) <Gpu>` | Clears a frame to `color` |
+| `draw` | `fn draw[V, U](frame: mut Frame, pipeline: Pipeline[V, U], mesh: Mesh[V], uniforms: U) <Gpu>` | Draws `mesh` into `frame` using `pipeline` and `uniforms` |
+| `offscreen` | `fn offscreen(w: Nat, h: Nat, body: fn(mut Frame) <Gpu>) -> [h, w]Vec4 <Gpu>` | Renders into an offscreen frame and returns the pixels |
