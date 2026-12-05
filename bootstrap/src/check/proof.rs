@@ -679,8 +679,10 @@ impl Builder<'_, '_> {
             }
             Expr::Field { of, name, .. } => {
                 let (lo, mut hi) = self.range_of(e);
-                if name == "size" {
-                    hi = hi.min(self.size_most(of));
+                if name == "size"
+                    && let Some(most) = self.size_most(of)
+                {
+                    hi = hi.min(most);
                 }
                 self.hold_along(e);
                 match self.path(e) {
@@ -1031,7 +1033,7 @@ impl Builder<'_, '_> {
             };
             return Some(self.combine(&end, -1, &start));
         }
-        let range = (0, self.size_most(of));
+        let range = (0, self.size_most(of).unwrap_or(u64::MAX as i128));
         if self.facts.subst.is_some() {
             return None;
         }
@@ -1046,33 +1048,30 @@ impl Builder<'_, '_> {
         }
     }
 
-    /// Whether `e` is a name that holds a text.
     /// The greatest the size of `of` can be: below 2 to the 48 for a list, a
-    /// slice, or a text that a name holds, as each element has at least a byte
-    /// and no address has more than 48 bits, and the greatest of its type for
-    /// any other. The one variable that a size is has this one range wherever
-    /// it is made.
-    fn size_most(&self, of: &Expr) -> i128 {
-        let full = u64::MAX as i128;
+    /// slice, or a text, as each element has at least a byte and no address
+    /// has more than 48 bits, and `None` for any other type (such as a user
+    /// struct with a wide `size` field).
+    fn size_most(&self, of: &Expr) -> Option<i128> {
         // The type of what the size is read from is known where it was checked.
         if matches!(
             self.types.get(&addr(of)),
             Some(Ty::List(_) | Ty::Slice(_) | Ty::Text)
         ) {
-            return MAX_SIZE;
+            return Some(MAX_SIZE);
         }
         match of {
             Expr::Name { name, .. } => {
                 let sized = (self.body.names.iter().rev())
                     .find(|(n, _)| n == name)
                     .is_some_and(|(_, t)| matches!(t, Ty::List(_) | Ty::Slice(_) | Ty::Text));
-                if sized { MAX_SIZE } else { full }
+                sized.then_some(MAX_SIZE)
             }
             // The bytes of a text are the text.
             Expr::Field { of, name, .. } if name == "bytes" && self.is_text(of) => {
                 self.size_most(of)
             }
-            _ => full,
+            _ => None,
         }
     }
 
@@ -1854,15 +1853,14 @@ impl<'a> Checker<'a> {
             && t.ends().is_some()
             && let Expr::Field { of, name, .. } = value
             && name == "size"
+            && let Some(hi) = builder.size_most(of)
+            && hi < t.max()
         {
-            let hi = builder.size_most(of);
-            if hi < t.max() {
-                let id = facts.id(Key::Name(at, t.min(), t.max()));
-                facts.known.push(Formula::Ge(Lin {
-                    terms: BTreeMap::from([(id, -1)]),
-                    constant: hi,
-                }));
-            }
+            let id = facts.id(Key::Name(at, t.min(), t.max()));
+            facts.known.push(Formula::Ge(Lin {
+                terms: BTreeMap::from([(id, -1)]),
+                constant: hi,
+            }));
         }
         body.facts = facts;
     }
