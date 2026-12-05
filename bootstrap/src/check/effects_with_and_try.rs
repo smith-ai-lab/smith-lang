@@ -597,6 +597,19 @@ impl<'a> Defs<'a> {
         provided_by(&self.file.functions[f])
     }
 
+    /// The effect name as written in source at `pos`: `mod.Effect` for a
+    /// module-qualified effect, or `name` itself otherwise. Never leaks
+    /// internal `@module` suffixes.
+    pub(super) fn effect_source_name(&self, name: &str, pos: Pos) -> String {
+        if name.contains('@') {
+            if let Some(q) = self.file.qualified.iter().find(|q| q.written.1 == pos) {
+                return format!("{}.{}", q.written.0, q.name.0);
+            }
+            return written_name(name).to_string();
+        }
+        name.to_string()
+    }
+
     /// The effects a signature lists as it writes them, and the group in scope
     /// of the function that holds exactly `missing` beyond what the function
     /// lists, if one does, so that the fix may write its name. `listed` is the
@@ -610,7 +623,7 @@ impl<'a> Defs<'a> {
         let mut out: Vec<String> = f
             .effects
             .iter()
-            .map(|(e, _)| written_name(e).to_string())
+            .map(|(e, pos)| self.effect_source_name(e, *pos))
             .collect();
         let named = |effects: &[Effect], held: &[Effect]| {
             held.iter().all(|h| effects.contains(h)) && effects.iter().all(|e| held.contains(e))
@@ -880,33 +893,59 @@ impl<'a> Checker<'a> {
 
     /// Checks a list of effects: each named once, each one there is.
     pub(super) fn effects(&mut self, effects: &[(String, Pos)]) {
-        let mut listed: Vec<&str> = Vec::new();
+        let mut listed: Vec<(Option<usize>, &str)> = Vec::new();
         for (effect, pos) in effects {
             let effect = effect.as_str();
-            if listed.contains(&effect) {
-                let mut once: Vec<&str> = Vec::new();
-                for (e, _) in effects {
-                    if !once.contains(&e.as_str()) {
-                        once.push(e);
+            if effect.contains('@') && self.defs.refused_qualified.contains(pos) {
+                continue;
+            }
+            let resolved = self.defs.effect_at(*pos, effect);
+            let duplicate = listed
+                .iter()
+                .any(|(prev_id, prev_name)| match (prev_id, resolved) {
+                    (Some(a), Some(b)) => *a == b,
+                    _ => *prev_name == effect,
+                });
+            if duplicate {
+                let mut seen: Vec<(Option<usize>, &str)> = Vec::new();
+                let mut once: Vec<String> = Vec::new();
+                for (e, p) in effects {
+                    let id = self.defs.effect_at(*p, e);
+                    let already = seen.iter().any(|(prev_id, prev_name)| match (prev_id, id) {
+                        (Some(a), Some(b)) => *a == b,
+                        _ => *prev_name == e.as_str(),
+                    });
+                    if !already {
+                        seen.push((id, e.as_str()));
+                        once.push(self.defs.effect_source_name(e, *p));
                     }
                 }
+                let shown = self.defs.effect_source_name(effect, *pos);
                 self.errors.push(
-                    Error::new(*pos, format!("the `{effect}` effect is already listed"))
+                    Error::new(*pos, format!("the `{shown}` effect is already listed"))
                         .with_fix(format!("write `<{}>`", once.join(", "))),
                 );
                 continue;
             }
-            listed.push(effect);
-            if BUILT.contains(&effect) || self.defs.effect_at(*pos, effect).is_some() {
+            listed.push((resolved, effect));
+            if BUILT.contains(&effect) || resolved.is_some() {
                 continue;
             }
-            if LIBRARY_EFFECTS.contains(&effect) || BUILT_IN_EFFECTS.contains(&effect) {
+            if !effect.contains('@')
+                && let Some((module, _)) = effect.split_once('.')
+            {
+                self.errors.push(
+                    Error::new(*pos, format!("`{module}` is not an imported module"))
+                        .with_fix("to write a name after a module, import the module with `use`"),
+                );
+            } else if LIBRARY_EFFECTS.contains(&effect) || BUILT_IN_EFFECTS.contains(&effect) {
                 self.errors
                     .push(Error::unsupported(*pos, &format!("the `{effect}` effect")));
             } else {
+                let shown = self.defs.effect_source_name(effect, *pos);
                 self.errors.push(Error::new(
                     *pos,
-                    format!("there is no effect named `{effect}`"),
+                    format!("there is no effect named `{shown}`"),
                 ));
             }
         }

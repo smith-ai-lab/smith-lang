@@ -11,6 +11,7 @@ built:
   - "a warning at an effect a function lists and nothing in it needs, with the signature without it as the fix, not given for a function of an `impl`, one passed by its name as a value, or one whose body holds a `hole`"
   - "a group, `effects NAME = <e1, e2>`, which `pub` exports and `use` imports as any name, which may name other groups, which stands wherever effects are listed, and which is refused when it names itself; the warning at a group nothing in it uses; the fix that writes a group's name"
   - "evaluating an expression whose inputs are all known at compile time, whose only effect is `Alloc`, and whose result is immutable at compile time, placing its value in static read-only data and discharging `Alloc` at that site"
+  - "a `pub` effect or effect group of an imported module written with its module qualifier, as in `<console.Console>`, `fn() -> T <console.Console>`, or `with console.Console(...)`, identical to importing the effect directly"
 ---
 
 # Effects
@@ -25,7 +26,7 @@ fn main() <Console> {
 }
 ```
 
-`<Console>` says that `main` may use the console, and `print` does. This prints `hello`.
+`<Console>` says that `main` may use the console, and `print` does. This prints `hello`. An effect exported by an imported module may also be written with its module qualifier, as `<console.Console>`, as [Importing a module](qualified-names.md#an-effect-of-a-module) describes.
 
 ## A function with no effect
 
