@@ -1027,6 +1027,25 @@ impl<'a> Lowering<'a> {
         (gives, result)
     }
 
+    /// Lowers `with device(gpu)`: runs the body in place on CPU until the
+    /// SPIR-V and Metal kernel emitters land.
+    pub(super) fn device(
+        &mut self,
+        out: &mut Out<'a>,
+        expr: &'a Expr,
+        call: &'a Call,
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let param = (String::new(), Ty::Fn(Vec::new()));
+        let body = (self.argument(out, &call.args[1].value, &param, env).func).expect("a function");
+        let gives = self.typed.type_of(expr, env);
+        let mut result = self.run_func(out, body, Vec::new(), &gives, false);
+        if gives == Ty::Nothing {
+            result.clear();
+        }
+        (gives, result)
+    }
+
     /// Lowers a call of an operation of an effect: the function the handler in
     /// force gives for it, run in place with the call's arguments, under the
     /// handlers that were in force outside that handler.

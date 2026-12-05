@@ -91,7 +91,7 @@ const UNBUILT: &[Unbuilt] = &[
         parsed: true,
     },
     Unbuilt {
-        declares: "fn u{i}() -> Int <@Gpu> { 1 }\n",
+        declares: "fn u{i}() -> Int <@Exec> { 1 }\n",
         call: "u{i}()",
         parsed: false,
     },
