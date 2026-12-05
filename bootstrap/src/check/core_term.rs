@@ -470,11 +470,9 @@ impl<'a> Typed<'a> {
             let receiver = if let Some(through) = &call.through {
                 self.core_expr(through)?
             } else if let Some((q, qpos)) = &call.qualifier {
-                let base_expr = Expr::Name {
-                    name: q.clone(),
-                    pos: *qpos,
-                };
-                let base = self.core_expr(&base_expr)?;
+                let base_ty = self.field_receivers.get(&addr(call))?;
+                let base_core_ty = self.core_type(base_ty)?;
+                let base = Term::new(Kind::Name(q.clone()), base_core_ty, *qpos);
                 let index = match &base.ty {
                     core::Type::Struct(s, _) => self.defs.file.structs[*s]
                         .fields
