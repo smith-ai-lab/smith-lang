@@ -38,6 +38,18 @@ pub const ONCE: &[Test] = &[
         "grouped_use_warns_at_unused_module",
         grouped_use_warns_at_unused_module,
     ),
+    (
+        "use_from_already_imported_std_qualifier_matches_full_path",
+        use_from_already_imported_std_qualifier_matches_full_path,
+    ),
+    (
+        "use_from_already_imported_project_qualifier_matches_full_path",
+        use_from_already_imported_project_qualifier_matches_full_path,
+    ),
+    (
+        "use_from_qualifier_refuses_ambiguity_and_mistakes",
+        use_from_qualifier_refuses_ambiguity_and_mistakes,
+    ),
 ];
 
 fn printed(program: &smith::scalar::Program) -> Vec<u8> {
@@ -534,4 +546,410 @@ fn main() {
             .any(|w| w.pos == at && w.message.contains("db.orders")),
         "expected unused warning at `orders` mentioning `db.orders`, got {warnings:?}"
     );
+}
+
+/// Importing names from an already-imported stdlib module qualifier
+/// (`use std (console)` + `use console (Console)`, `use std.console` +
+/// `use console (Console)`, or `use std.console as c` + `use c (Console, print)`)
+/// produces the exact same executable bytes and output as repeating the full
+/// module path, with no spurious warnings.
+fn use_from_already_imported_std_qualifier_matches_full_path() {
+    let target = any();
+
+    // 1. `use std (console)` + `use console (Console)` + `console.print(...)`.
+    let grouped_short = "\
+use std (console)
+use console (Console)
+
+fn main() <Console> {
+  console.print(\"hello\")
+}
+";
+    let grouped_full = "\
+use std (console)
+use std.console (Console)
+
+fn main() <Console> {
+  console.print(\"hello\")
+}
+";
+    assert_eq!(
+        check(grouped_short.as_bytes()).unwrap_or_else(|e| panic!("{e:?}")),
+        Vec::new(),
+        "expected no warnings for `use std (console)` + `use console (Console)`"
+    );
+    let p = lower(grouped_short.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(printed(&p), b"hello\n");
+    assert_eq!(
+        compile(grouped_short.as_bytes(), target).unwrap_or_else(|e| panic!("{e:?}")),
+        compile(grouped_full.as_bytes(), target).unwrap_or_else(|e| panic!("{e:?}")),
+        "`use std (console)` + `use console (Console)` changed executable bytes"
+    );
+
+    // 2. `use std.console` + `use console (Console)` + `console.print(...)`.
+    let direct_short = "\
+use std.console
+use console (Console)
+
+fn main() <Console> {
+  console.print(\"direct\")
+}
+";
+    let direct_full = "\
+use std.console
+use std.console (Console)
+
+fn main() <Console> {
+  console.print(\"direct\")
+}
+";
+    assert_eq!(
+        check(direct_short.as_bytes()).unwrap_or_else(|e| panic!("{e:?}")),
+        Vec::new(),
+        "expected no warnings for `use std.console` + `use console (Console)`"
+    );
+    let p = lower(direct_short.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(printed(&p), b"direct\n");
+    assert_eq!(
+        compile(direct_short.as_bytes(), target).unwrap_or_else(|e| panic!("{e:?}")),
+        compile(direct_full.as_bytes(), target).unwrap_or_else(|e| panic!("{e:?}")),
+        "`use std.console` + `use console (Console)` changed executable bytes"
+    );
+
+    // 3. `use std.console as c` + `use c (Console, print)` matches
+    //    `use std.console (Console, print)` with no unused-qualifier warning.
+    let aliased_short = "\
+use std.console as c
+use c (Console, print)
+
+fn main() <Console> {
+  print(\"aliased\")
+}
+";
+    let aliased_full = "\
+use std.console (Console, print)
+
+fn main() <Console> {
+  print(\"aliased\")
+}
+";
+    assert_eq!(
+        check(aliased_short.as_bytes()).unwrap_or_else(|e| panic!("{e:?}")),
+        Vec::new(),
+        "expected no warnings for `use std.console as c` + `use c (Console, print)`"
+    );
+    let p = lower(aliased_short.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(printed(&p), b"aliased\n");
+    assert_eq!(
+        compile(aliased_short.as_bytes(), target).unwrap_or_else(|e| panic!("{e:?}")),
+        compile(aliased_full.as_bytes(), target).unwrap_or_else(|e| panic!("{e:?}")),
+        "`use std.console as c` + `use c (Console, print)` changed executable bytes"
+    );
+
+    // 4. Multiple qualifiers in a group + name-list from each qualifier.
+    let multi = "\
+use std (console as con, map)
+use con (Console)
+use map (Map)
+
+fn main() <Console, Alloc> {
+  mut m: Map[str, i32] = []
+  map.insert(mut m, \"k\", 9)
+  con.print(\"{m.size}\")
+}
+";
+    assert_eq!(
+        check(multi.as_bytes()).unwrap_or_else(|e| panic!("{e:?}")),
+        Vec::new()
+    );
+    let p = lower(multi.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(printed(&p), b"1\n");
+}
+
+/// Importing names from an already-imported project module qualifier
+/// (`use db.transaction` + `use transaction (Transaction)`, grouped
+/// `use db (transaction)`, aliased `use db.transaction as tx`, and inside
+/// another project module) works identically to writing the full path.
+fn use_from_already_imported_project_qualifier_matches_full_path() {
+    let target = any();
+    let tx_src = "\
+pub struct Transaction {
+  pub id: i32
+}
+
+pub fn begin(id: i32) -> Transaction {
+  Transaction(id: id)
+}
+";
+    let helper_src = "\
+use db.transaction
+use transaction (Transaction)
+
+pub fn start(id: i32) -> Transaction {
+  transaction.begin(id)
+}
+";
+    let top_src = "pub fn value() -> i32 { 7 }\n";
+    let lookup = |name: &str| match name {
+        "db.transaction" => Some(tx_src.to_string()),
+        "helper" => Some(helper_src.to_string()),
+        "top" => Some(top_src.to_string()),
+        _ => None,
+    };
+    let files = Project {
+        files: &lookup,
+        entry: None,
+    };
+
+    // 1. `use db.transaction` + `use transaction (Transaction)`.
+    let proj_short = "\
+use std (console)
+use console (Console)
+use db.transaction
+use transaction (Transaction)
+use helper (start)
+
+fn main() <Console, Alloc> {
+  t: Transaction = transaction.begin(4)
+  u: Transaction = start(5)
+  console.print(\"{t.id}:{u.id}\")
+}
+";
+    let proj_full = "\
+use std (console)
+use std.console (Console)
+use db.transaction
+use db.transaction (Transaction)
+use helper (start)
+
+fn main() <Console, Alloc> {
+  t: Transaction = transaction.begin(4)
+  u: Transaction = start(5)
+  console.print(\"{t.id}:{u.id}\")
+}
+";
+    assert_eq!(
+        check_project_timed(proj_short.as_bytes(), &files, &mut Timings::new())
+            .unwrap_or_else(|e| panic!("{e:?}")),
+        Vec::new()
+    );
+    let b_short = compile_project_timed(proj_short.as_bytes(), &files, target, &mut Timings::new())
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let b_full = compile_project_timed(proj_full.as_bytes(), &files, target, &mut Timings::new())
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(b_short, b_full);
+    let p = lower_project(
+        proj_short.as_bytes(),
+        &[("db.transaction", tx_src), ("helper", helper_src)],
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(printed(&p), b"4:5\n");
+
+    // 2. Aliased project qualifier + top-level module `use top` + `use top (value)`
+    //    (not ambiguous because both name the same module `top`).
+    let proj_aliased = "\
+use std.console as c
+use c (Console, print)
+use db.transaction as tx
+use tx (Transaction, begin)
+use top
+use top (value)
+
+fn main() <Console, Alloc> {
+  t: Transaction = begin(value())
+  print(\"{t.id}:{top.value()}\")
+}
+";
+    assert_eq!(
+        check_project_timed(proj_aliased.as_bytes(), &files, &mut Timings::new())
+            .unwrap_or_else(|e| panic!("{e:?}")),
+        Vec::new()
+    );
+    let p = lower_project(
+        proj_aliased.as_bytes(),
+        &[("db.transaction", tx_src), ("top", top_src)],
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(printed(&p), b"7:7\n");
+}
+
+/// Ambiguity with a local project file or folder, duplicate name-list imports,
+/// missing or private names, duplicate names across modules, and unused-import
+/// / unused-qualifier warnings are all enforced identically when importing from
+/// an already-imported qualifier.
+fn use_from_qualifier_refuses_ambiguity_and_mistakes() {
+    // 1. Ambiguity: local `console.smith` alongside `use std (console)` + `use console (Console)`.
+    let local_console = |name: &str| match name {
+        "console" => Some("pub fn greet() -> i32 { 1 }\n".to_string()),
+        _ => None,
+    };
+    let proj_console = Project {
+        files: &local_console,
+        entry: None,
+    };
+    let ambig_file = "\
+use std (console)
+use console (Console)
+
+fn main() <Console> {
+  console.print(\"hi\")
+}
+";
+    let at = pos_after(&ambig_file[..ambig_file.find("use console").unwrap() + 4]);
+    let errors = check_project_timed(ambig_file.as_bytes(), &proj_console, &mut Timings::new())
+        .expect_err("ambiguity between imported qualifier `console` and local `console.smith` must be refused");
+    assert!(
+        errors.iter().any(|e| e.pos == at
+            && e.message.contains("console")
+            && e.message.contains("std.console")),
+        "expected ambiguity error at {at:?} naming `console` and `std.console`, got {errors:?}"
+    );
+
+    // 2. Ambiguity: local folder `console/sub.smith` alongside `use std (console)` + `use console (sub)`.
+    let local_folder = |name: &str| match name {
+        "console.sub" => Some("pub fn id() -> i32 { 1 }\n".to_string()),
+        _ => None,
+    };
+    let proj_folder = Project {
+        files: &local_folder,
+        entry: None,
+    };
+    let ambig_folder = "\
+use std (console)
+use console (sub)
+
+fn main() {
+  _ = sub.id()
+}
+";
+    let at = pos_after(&ambig_folder[..ambig_folder.find("use console").unwrap() + 4]);
+    let errors = check_project_timed(ambig_folder.as_bytes(), &proj_folder, &mut Timings::new())
+        .expect_err("ambiguity between imported qualifier `console` and folder `console/` must be refused");
+    assert!(
+        errors.iter().any(|e| e.pos == at
+            && e.message.contains("console")
+            && e.message.contains("std.console")),
+        "expected folder ambiguity error at {at:?} naming `console` and `std.console`, got {errors:?}"
+    );
+
+    // 3. Duplicate name-list refusal: `use std.console (Console)` + `use std.console` + `use console (print)`.
+    let dup_list_1 = "\
+use std.console (Console)
+use std.console
+use console (print)
+
+fn main() <Console> {
+  print(\"hi\")
+}
+";
+    let at = pos_after(&dup_list_1[..dup_list_1.find("use console").unwrap() + 4]);
+    let errors = check(dup_list_1.as_bytes()).expect_err("duplicate name-list must be refused");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.pos == at && e.message.contains("std.console")),
+        "expected duplicate name-list error at {at:?} naming `std.console`, got {errors:?}"
+    );
+
+    // 4. Duplicate name-list refusal: `use std (console)` + `use console (Console)` + `use console (print)`.
+    let dup_list_2 = "\
+use std (console)
+use console (Console)
+use console (print)
+
+fn main() <Console> {
+  print(\"hi\")
+}
+";
+    let at = pos_after(&dup_list_2[..dup_list_2.rfind("use console").unwrap() + 4]);
+    let errors = check(dup_list_2.as_bytes()).expect_err("second `use console (...)` must be refused");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.pos == at && e.message.contains("std.console")),
+        "expected duplicate name-list error at {at:?} naming `std.console`, got {errors:?}"
+    );
+
+    // 5. Missing name refusal from qualifier.
+    let missing_name = "\
+use std (console)
+use console (does_not_exist)
+
+fn main() {}
+";
+    let at = pos_after(&missing_name[..missing_name.find("does_not_exist").unwrap()]);
+    let errors = check(missing_name.as_bytes()).expect_err("missing name must be refused");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.pos == at && e.message.contains("std.console")),
+        "expected missing name error at {at:?} naming `std.console`, got {errors:?}"
+    );
+
+    // 6. Private name refusal from project qualifier.
+    let priv_lookup = |name: &str| match name {
+        "db.transaction" => Some("fn secret() -> i32 { 1 }\npub fn begin() -> i32 { 2 }\n".to_string()),
+        _ => None,
+    };
+    let priv_files = Project {
+        files: &priv_lookup,
+        entry: None,
+    };
+    let priv_src = "\
+use db.transaction
+use transaction (secret)
+
+fn main() {
+  _ = secret()
+}
+";
+    let at = pos_after(&priv_src[..priv_src.find("secret").unwrap()]);
+    let errors = check_project_timed(priv_src.as_bytes(), &priv_files, &mut Timings::new())
+        .expect_err("private name must be refused");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.pos == at && e.message.contains("secret")),
+        "expected private name error at {at:?} naming `secret`, got {errors:?}"
+    );
+
+    // 7. Unused-import warning on a listed name, and no warning on the qualifier itself.
+    let unused_name = "\
+use std.console as c
+use c (Console, print)
+
+fn main() <Console> {}
+";
+    let warnings = check(unused_name.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let c_at = pos_after(&unused_name[..unused_name.find("as c").unwrap() + 3]);
+    let print_at = pos_after(&unused_name[..unused_name.find("print").unwrap()]);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.pos == print_at && w.message.contains("print")),
+        "expected unused-import warning at `print`, got {warnings:?}"
+    );
+    assert!(
+        !warnings.iter().any(|w| w.pos == c_at),
+        "did not expect an unused-qualifier warning at `c`, got {warnings:?}"
+    );
+
+    // 8. Unused-qualifier warning for another module in the same group.
+    let unused_qual = "\
+use std (console, map)
+use console (Console)
+
+fn main() <Console> {
+  console.print(\"ok\")
+}
+";
+    let warnings = check(unused_qual.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let map_at = pos_after(&unused_qual[..unused_qual.find("map").unwrap()]);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.pos == map_at && w.message.contains("std.map")),
+        "expected unused-qualifier warning at `map` mentioning `std.map`, got {warnings:?}"
+    );
+    assert_eq!(warnings.len(), 1, "expected only `std.map` warning, got {warnings:?}");
 }

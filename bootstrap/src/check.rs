@@ -430,24 +430,42 @@ fn cached_std_module(std_idx: usize) -> Option<&'static CachedStdModule> {
                             |(a, _)| a.clone(),
                         );
                         aliases.push((alias, mod_name));
-                    } else if let Some(target_short) = mod_name.strip_prefix("std.")
-                        && let Some(target_src) = library_source(target_short)
-                    {
+                    } else if mod_name == "std" {
                         for listed in &u.names {
-                            let is_trait = target_src.lines().any(|line| {
-                                line.strip_prefix("pub trait ").is_some_and(|rest| {
-                                    let end = rest
-                                        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-                                        .unwrap_or(rest.len());
-                                    rest[..end] == listed.name
-                                })
-                            });
-                            if is_trait {
-                                let written = listed
-                                    .alias
-                                    .as_ref()
-                                    .map_or(listed.name.as_str(), |(a, _)| a.as_str());
-                                traits.push(written.to_string());
+                            let alias = listed
+                                .alias
+                                .as_ref()
+                                .map_or_else(|| listed.name.clone(), |(a, _)| a.clone());
+                            aliases.push((alias, format!("std.{}", listed.name)));
+                        }
+                    } else {
+                        let resolved = if u.module.len() == 1 {
+                            aliases
+                                .iter()
+                                .find(|(a, _)| a == &mod_name)
+                                .map_or(mod_name.as_str(), |(_, target)| target.as_str())
+                        } else {
+                            mod_name.as_str()
+                        };
+                        if let Some(target_short) = resolved.strip_prefix("std.")
+                            && let Some(target_src) = library_source(target_short)
+                        {
+                            for listed in &u.names {
+                                let is_trait = target_src.lines().any(|line| {
+                                    line.strip_prefix("pub trait ").is_some_and(|rest| {
+                                        let end = rest
+                                            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                                            .unwrap_or(rest.len());
+                                        rest[..end] == listed.name
+                                    })
+                                });
+                                if is_trait {
+                                    let written = listed
+                                        .alias
+                                        .as_ref()
+                                        .map_or(listed.name.as_str(), |(a, _)| a.as_str());
+                                    traits.push(written.to_string());
+                                }
                             }
                         }
                     }
@@ -5806,21 +5824,60 @@ impl<'l, 'a> Resolver<'l, 'a> {
         // The modules imported themselves: the name each is written as, the
         // module, and its place among those read.
         let mut named: Vec<(String, String, usize)> = Vec::new();
+        // Qualifiers whose unused-import warning is deferred until all `use`
+        // lines are resolved, so `use qual (...)` counts as a use of `qual`.
+        let mut pending_qualifier_warnings: Vec<(String, String, Pos, String)> = Vec::new();
+        let mut used_as_qualifier_source: HashSet<String> = HashSet::new();
         for u in uses {
             let parts: Vec<&str> = u.module.iter().map(|(n, _)| n.as_str()).collect();
-            let module = parts.join(".");
+            let raw_module = parts.join(".");
             let at = u.module[0].1;
             let qualifier_imports = if !u.listed {
                 let (called, pos) = u.called();
-                Some(vec![(module.clone(), at, called, pos, None)])
+                Some(vec![(raw_module.clone(), at, called, pos, None)])
             } else {
                 let item_names: Vec<&str> = u.names.iter().map(|n| n.name.as_str()).collect();
-                if self.library.is_module_group(&module, &item_names) {
+                let imported_qual = (u.module.len() == 1)
+                    .then(|| {
+                        named
+                            .iter()
+                            .find(|(n, ..)| n == &raw_module)
+                            .map(|(_, target, slot)| (target.clone(), *slot))
+                    })
+                    .flatten();
+                if let Some((target, _)) = &imported_qual
+                    && target != &raw_module
+                {
+                    let has_local_mod = self.library.has_module(&raw_module);
+                    let has_local_group = self.library.is_module_group(&raw_module, &item_names);
+                    if has_local_mod || has_local_group {
+                        let other = if has_local_mod {
+                            format!("the project module `{raw_module}`")
+                        } else if raw_module == "std" {
+                            "`std`".to_string()
+                        } else {
+                            format!("the folder `{raw_module}`")
+                        };
+                        self.errors.push(
+                            Error::new(
+                                at,
+                                format!(
+                                    "`{raw_module}` is ambiguous: it names both the imported module `{target}` and {other}"
+                                ),
+                            )
+                            .with_fix(format!(
+                                "write `use {target} (...)`, or give `{target}` another name with `as`"
+                            )),
+                        );
+                        continue;
+                    }
+                    None
+                } else if self.library.is_module_group(&raw_module, &item_names) {
                     Some(
                         u.names
                             .iter()
                             .map(|item| {
-                                let sub = format!("{module}.{}", item.name);
+                                let sub = format!("{raw_module}.{}", item.name);
                                 let called = item
                                     .alias
                                     .as_ref()
@@ -5893,18 +5950,29 @@ impl<'l, 'a> Resolver<'l, 'a> {
                                     Some(short) => format!("delete `{short}` from the `use`"),
                                     None => "delete the `use`".to_string(),
                                 };
-                                self.warnings.push(
-                                    Error::new(pos, format!("`{sub}` is imported and never used"))
-                                        .with_fix(fix),
-                                );
+                                pending_qualifier_warnings.push((
+                                    called.to_string(),
+                                    sub.clone(),
+                                    pos,
+                                    fix,
+                                ));
                             }
                         }
                     }
                 }
                 continue;
             }
-            let Some(slot) = self.module(&module, at) else {
-                continue;
+            let (module, slot) = if u.module.len() == 1
+                && let Some((_, target, slot)) = named.iter().find(|(n, ..)| n == &raw_module)
+                && target != &raw_module
+            {
+                used_as_qualifier_source.insert(raw_module);
+                (target.clone(), *slot)
+            } else {
+                let Some(slot) = self.module(&raw_module, at) else {
+                    continue;
+                };
+                (raw_module, slot)
             };
             if listed_modules.contains(&module) {
                 self.errors.push(
@@ -6015,6 +6083,13 @@ impl<'l, 'a> Resolver<'l, 'a> {
                         }
                     }
                 }
+            }
+        }
+        for (called, sub, pos, fix) in pending_qualifier_warnings {
+            if !used_as_qualifier_source.contains(&called) {
+                self.warnings.push(
+                    Error::new(pos, format!("`{sub}` is imported and never used")).with_fix(fix),
+                );
             }
         }
         self.unimported(reader, &listed_names, defined, &named, used);

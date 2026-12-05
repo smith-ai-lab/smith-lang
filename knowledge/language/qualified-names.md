@@ -12,6 +12,7 @@ built:
   - "a module qualifier import (`use a.b` or `use a (b)`) alongside a name-list import (`use a.b (name)`) of the same module in one file, allowing both `b.other` and `name`"
   - "calling compiler-built functions and naming compiler-built items of a standard library module through its module qualifier, as in `list.push(mut xs, 1)`, `list.freeze(take xs)`, or `int.wrapping_add(a, b)`, identical to importing them directly"
   - "a `pub` effect or effect group of a module written with the module, as in `<console.Console>`, `<c.Console>`, `fn(str) <console.Console>`, or `with console.Console(...)`, identical to importing the effect directly, with the same errors at their places for a private, missing, or unimported module qualifier"
+  - "importing names from an already-imported module qualifier (`use std (console)` or `use std.console` followed by `use console (Console)`, or `use std.console as c` followed by `use c (Console, print)`, and the same for project modules), identical to writing the full module path, with ambiguity refused at the `use` line when a top-level project module or folder shares the qualifier's name"
 ---
 
 # Importing a module
@@ -107,14 +108,14 @@ Listing the same submodule twice in a group, as `use std (map, map)`, or importi
 
 ## A module and its names together
 
-A file may import a module as a qualifier and also list specific names from that same module on a second `use` line.
+A file may import a module as a qualifier and also list specific names from that same module on a second `use` line, writing either the full module path or the qualifier already imported above it.
 
 ```
 use std (map, text)
-use std.map (Map)
+use map (Map)
 ```
 
-Then `Map` is written unqualified while other names of `std.map` are written as `map.insert` or `map.update`. A listed name still cannot clash with the module's qualifier name in the same file, and two name-list `use` lines for the same module are refused.
+Then `Map` is written unqualified while other names of `std.map` are written as `map.insert` or `map.update`. The same holds after `use db.transaction` followed by `use transaction (Transaction)`, or after `use std.console as c` followed by `use c (Console, print)`. If a top-level project file or folder shares the qualifier's name (such as a local `console.smith` alongside `use std (console)`), `use console (...)` is refused as ambiguous rather than picking one silently. A listed name still cannot clash with the module's qualifier name in the same file, and two name-list `use` lines for the same module are refused.
 
 ## The same rules as a list
 
@@ -131,5 +132,7 @@ All `use` lines sit at the top of the file, at most one qualifier import and one
 | `use p (a, b)` | The submodules `p.a` and `p.b`, as `a` and `b` |
 | `use p (a as c, b)` | The submodule `p.a` as `c` and `p.b` as `b` |
 | `use a.b` and `use a.b (name)` | Both `b.other` and `name` are in this file |
+| `use a.b` and `use b (name)` | Same as `use a.b` and `use a.b (name)`, using the imported qualifier |
+| `use a.b as c` and `use c (name)` | Same as `use a.b as c` and `use a.b (name)` |
 
 Next: [Where an impl lives](impl-placement.md)

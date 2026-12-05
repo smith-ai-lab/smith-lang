@@ -131,10 +131,37 @@ pub fn read(source: &str) -> Result<Read, Vec<Error>> {
         }
         let effects: Vec<String> = f.effects.iter().map(|(e, _)| e.clone()).collect();
         let mut imports = Vec::new();
+        let mut qualifiers: Vec<(String, String)> = Vec::new();
         for u in &file.uses {
-            if !u.listed || (u.module.len() == 1 && u.module[0].0 == "std") {
+            let module = u
+                .module
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(".");
+            if !u.listed {
+                let (called, _) = u.called();
+                qualifiers.push((called.to_string(), module));
                 continue;
             }
+            if u.module.len() == 1 && u.module[0].0 == "std" {
+                for item in &u.names {
+                    let called = item
+                        .alias
+                        .as_ref()
+                        .map_or(item.name.as_str(), |(a, _)| a.as_str());
+                    qualifiers.push((called.to_string(), format!("std.{}", item.name)));
+                }
+                continue;
+            }
+            let resolved = if u.module.len() == 1 {
+                qualifiers
+                    .iter()
+                    .find(|(q, _)| q == &module)
+                    .map_or(module, |(_, target)| target.clone())
+            } else {
+                module
+            };
             let listed: Vec<String> = u
                 .names
                 .iter()
@@ -147,12 +174,7 @@ pub fn read(source: &str) -> Result<Read, Vec<Error>> {
                 })
                 .collect();
             if !listed.is_empty() {
-                let module: Vec<&str> = u.module.iter().map(|(n, _)| n.as_str()).collect();
-                imports.push(format!(
-                    "use {} ({})\n",
-                    module.join("."),
-                    listed.join(", ")
-                ));
+                imports.push(format!("use {resolved} ({})\n", listed.join(", ")));
             }
         }
         tasks.push(Task {
