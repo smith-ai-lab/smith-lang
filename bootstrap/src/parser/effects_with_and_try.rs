@@ -81,6 +81,66 @@ pub(super) fn split(pos: Pos, operand: Expr) -> Expr {
     }))
 }
 
+/// `left ?? right`, with `??` at `pos`: what `left` splits into goes on with
+/// the value of `.go`, and evaluates `right` lazily when it produces `.stop`.
+pub(super) fn fallback(pos: Pos, left: Expr, right: Expr) -> Expr {
+    let go = format!("fallback@{}:{}", pos.line, pos.col);
+    let go_arm = Arm {
+        pattern: Pattern::Case {
+            qualifier: None,
+            name: "go".to_string(),
+            pos,
+            inner: Some(Box::new(Pattern::Bind {
+                name: go.clone(),
+                pos,
+                var: None,
+            })),
+        },
+        body: vec![Stmt::Expr(Expr::Name { name: go, pos })],
+        end: pos,
+    };
+    let stop_arm = Arm {
+        pattern: Pattern::Case {
+            qualifier: None,
+            name: "stop".to_string(),
+            pos,
+            inner: Some(Box::new(Pattern::Bind {
+                name: "_".to_string(),
+                pos,
+                var: None,
+            })),
+        },
+        body: vec![Stmt::Expr(right)],
+        end: pos,
+    };
+    Expr::Match(Box::new(Match {
+        pos,
+        of: Expr::Call(Call {
+            through: None,
+            type_args: Vec::new(),
+            qualifier: Some(("Try".to_string(), pos)),
+            callee: "split".to_string(),
+            pos,
+            name_pos: pos,
+            args: vec![Arg {
+                name: None,
+                value: left,
+                after: false,
+                mutable: None,
+                given_back: false,
+                keeps: false,
+                take: None,
+                written: false,
+                piped: None,
+            }],
+            end: pos,
+        }),
+        arms: vec![go_arm, stop_arm],
+        form: Form::Fallback,
+        checked: None,
+    }))
+}
+
 /// A line of a block: a statement, or a `with`.
 pub(super) enum Line {
     Stmt(Box<Stmt>),

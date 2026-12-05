@@ -2419,6 +2419,10 @@ impl<'a> Checker<'a> {
                 && matches!(wanted, Want::Any | Want::Ty(Ty::Unknown))
             {
                 Want::Ty(Ty::Fn(vec![Ty::Unknown; l.params.len() + 1]))
+            } else if matches!(wanted, Want::Any)
+                && let Some(hint) = self.fallback_lhs_want.take()
+            {
+                Want::Ty(hint)
             } else {
                 wanted
             };

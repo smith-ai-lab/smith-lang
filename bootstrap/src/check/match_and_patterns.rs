@@ -3,6 +3,38 @@
 
 use super::*;
 
+/// If `lhs` of `??` is a direct prelude `Try` case literal (`.some`, `.none`,
+/// `.ok`, `.err`, `.go`, `.stop`, unqualified or qualified with `Option`,
+/// `Result`, or `Flow`), returns its case name and whether its `Go` type `T`
+/// must be inferred from the right-hand side when no outer type is expected.
+fn fallback_lhs_kind(lhs: &Expr) -> Option<(&str, bool)> {
+    let name = match lhs {
+        Expr::Case { name, .. } => name.as_str(),
+        Expr::Field { of, name, .. }
+            if matches!(
+                of.as_ref(),
+                Expr::Name { name, .. } if matches!(name.as_str(), "Option" | "Result" | "Flow")
+            ) =>
+        {
+            name.as_str()
+        }
+        Expr::Call(c)
+            if matches!(
+                c.qualifier.as_ref().map(|(q, _)| q.as_str()),
+                Some("Option" | "Result" | "Flow")
+            ) =>
+        {
+            c.callee.as_str()
+        }
+        _ => return None,
+    };
+    match name {
+        "some" | "ok" | "go" => Some((name, false)),
+        "none" | "err" | "stop" => Some((name, true)),
+        _ => None,
+    }
+}
+
 /// Every enum named in a pattern, as in `b.T.case` or `T.case`.
 pub(super) fn pattern_types_in(pattern: &Pattern, out: &mut dyn FnMut(&str, Pos)) {
     match pattern {
@@ -365,7 +397,7 @@ impl<'a> Checker<'a> {
             }
         }
         match m.form {
-            Form::Match | Form::Try => {}
+            Form::Match | Form::Try | Form::Fallback => {}
             Form::If { otherwise } => return self.if_expr(body, m, otherwise, want),
             Form::Not | Form::And | Form::Or => return self.logic(body, m),
         }
@@ -375,8 +407,65 @@ impl<'a> Checker<'a> {
             Form::Try => Want::Ty(Ty::Enum(defs.flow, vec![Ty::Unknown, body.returns.clone()])),
             _ => Want::Any,
         };
+        let outer_pre = body.names.len();
+        let vars_pre = body.vars.len();
+        let known_pre = body.facts.mark();
+        let mut prechecked_rhs = None;
+        let mut fallback_hint = None;
+        if matches!(m.form, Form::Fallback)
+            && let Expr::Call(split_call) = &m.of
+            && let Some(arg) = split_call.args.first()
+            && let Some((case_name, needs_t)) = fallback_lhs_kind(&arg.value)
+        {
+            let want_ty = match want {
+                Want::Ty(t) if !t.unknown() => Some(t.clone()),
+                _ => None,
+            };
+            let t_hint = if let Some(t) = want_ty {
+                t
+            } else if needs_t {
+                let blocks: Vec<&[Stmt]> = m.arms.iter().map(|a| a.body.as_slice()).collect();
+                let assigned = self.assigned_vars(body, &blocks);
+                let mut rhs_first = None;
+                let mut rhs_later = Vec::new();
+                let mut rhs_ends = Vec::new();
+                self.arm(
+                    body,
+                    &m.arms[1],
+                    want,
+                    (&mut rhs_first, &mut rhs_later, &mut rhs_ends),
+                    "a `??`",
+                );
+                self.settle(body, rhs_later, &mut rhs_first);
+                let rhs_exits = proof::ends_in_exit(&m.arms[1].body);
+                let rhs_path = (!rhs_exits).then(|| self.leave_arm(body, &known_pre, &assigned));
+                body.truncate_names(outer_pre);
+                body.vars.truncate(vars_pre);
+                body.facts.reset(&known_pre);
+                let inferred = rhs_first.clone().unwrap_or(Ty::Unknown);
+                prechecked_rhs = Some((rhs_first, rhs_ends, rhs_path, rhs_exits));
+                inferred
+            } else {
+                Ty::Unknown
+            };
+            fallback_hint = Some(match case_name {
+                "some" | "none" => Ty::Enum(defs.option, vec![t_hint]),
+                "ok" => Ty::Enum(defs.result, vec![t_hint, Ty::Nothing]),
+                "err" => Ty::Enum(defs.result, vec![t_hint, Ty::Unknown]),
+                "go" => Ty::Enum(defs.flow, vec![t_hint, Ty::Nothing]),
+                "stop" => Ty::Enum(defs.flow, vec![t_hint, Ty::Unknown]),
+                _ => unreachable!(),
+            });
+        }
         let errors = self.errors.len();
+        let prev_fallback = std::mem::replace(
+            &mut self.in_fallback_split,
+            matches!(m.form, Form::Fallback),
+        );
+        let prev_hint = std::mem::replace(&mut self.fallback_lhs_want, fallback_hint);
         let mut of = self.expr(body, &m.of, &split);
+        self.in_fallback_split = prev_fallback;
+        self.fallback_lhs_want = prev_hint;
         if defs.is_proof_ty(&of) {
             if matches!(m.form, Form::Match) && matches!(of, Ty::Enum(..)) {
                 if let Want::Ty(t) = want
@@ -430,7 +519,12 @@ impl<'a> Checker<'a> {
         let mut first: Option<Ty> = None;
         let mut later = Vec::new();
         let mut ends = Vec::new();
-        for arm in &m.arms {
+        let what = if matches!(m.form, Form::Fallback) {
+            "a `??`"
+        } else {
+            "a `match`"
+        };
+        for (arm_idx, arm) in m.arms.iter().enumerate() {
             let mut binds = Vec::new();
             let pattern = self.pattern(body, &arm.pattern, &of, &mut binds, None);
             if let Some(p) = &pattern
@@ -456,17 +550,25 @@ impl<'a> Checker<'a> {
                 body.parts
                     .extend((outer..body.names.len()).map(|at| (at, k)));
             }
-            self.arm(
-                body,
-                arm,
-                want,
-                (&mut first, &mut later, &mut ends),
-                "a `match`",
-            );
-            if proof::ends_in_exit(&arm.body) {
-                excluded = true;
+            if arm_idx == 1
+                && let Some((rhs_first, rhs_ends, rhs_path, rhs_exits)) = prechecked_rhs.take()
+            {
+                if first.is_none() {
+                    first = rhs_first;
+                }
+                ends.extend(rhs_ends);
+                if rhs_exits {
+                    excluded = true;
+                } else if let Some(path) = rhs_path {
+                    paths.push(path);
+                }
             } else {
-                paths.push(self.leave_arm(body, &known, &assigned));
+                self.arm(body, arm, want, (&mut first, &mut later, &mut ends), what);
+                if proof::ends_in_exit(&arm.body) {
+                    excluded = true;
+                } else {
+                    paths.push(self.leave_arm(body, &known, &assigned));
+                }
             }
             body.truncate_names(outer);
             body.vars.truncate(vars);

@@ -632,6 +632,9 @@ pub enum Form {
     /// gives the value it holds, and that of `.stop` returns the one it
     /// holds.
     Try,
+    /// `a ?? b`, which matches what `Try.split(a)` gives: the block of `.go`
+    /// gives the value it holds, and that of `.stop` evaluates `b`.
+    Fallback,
 }
 
 /// A pattern of a `match` and the block that runs when it matches.
@@ -2300,13 +2303,13 @@ impl Parser<'_> {
     /// Parses operands joined by `|>`, which groups to the left and pipes the
     /// left side as the first positional argument of the call on the right.
     pub(super) fn pipe(&mut self) -> Result<Expr, Error> {
-        let mut left = self.either()?;
+        let mut left = self.fallback()?;
         while self.pipe_follows() {
             self.skip_newlines();
             let op_pos = self.pos();
             self.bump();
             self.skip_newlines();
-            let right = self.either()?;
+            let right = self.fallback()?;
             let Expr::Call(mut call) = right else {
                 return Err(Error::new(
                     right.pos(),
@@ -2331,6 +2334,36 @@ impl Parser<'_> {
             left = Expr::Call(call);
         }
         Ok(left)
+    }
+
+    /// Parses operands joined by `??`, which groups to the right and evaluates
+    /// its right side lazily when `Try.split` of its left side stops.
+    fn fallback(&mut self) -> Result<Expr, Error> {
+        let left = self.either()?;
+        if self.tok() != &Tok::Punct("??") {
+            return Ok(left);
+        }
+        let op_pos = self.pos();
+        self.bump();
+        self.skip_newlines();
+        let right = match self.tok() {
+            Tok::Keyword("break") => {
+                let pos = self.pos();
+                self.bump();
+                Expr::Break { pos }
+            }
+            Tok::Keyword("return") => {
+                let pos = self.pos();
+                self.bump();
+                let value = match self.tok() {
+                    Tok::Newline | Tok::Punct("}" | ")" | "]" | ",") | Tok::Eof => None,
+                    _ => Some(Box::new(self.expr()?)),
+                };
+                Expr::Return { value, pos }
+            }
+            _ => self.fallback()?,
+        };
+        Ok(effects_with_and_try::fallback(op_pos, left, right))
     }
 
     /// Whether `|>` follows, on this line or after line breaks.

@@ -81,6 +81,7 @@ enum Punct {
   percent
   semicolon
   pipe
+  fallback
 }
 
 // A number is kept in its source spelling, and a string has its escapes
@@ -729,6 +730,8 @@ fn punct_at(src: Slice[Byte], at: Nat) -> Option[(Punct, Nat)] {
     .some((.semicolon, 1))
   } else if starts_with(rest, "|>") {
     .some((.pipe, 2))
+  } else if starts_with(rest, "??") {
+    .some((.fallback, 2))
   } else {
     .none
   }

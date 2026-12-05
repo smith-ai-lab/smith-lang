@@ -1322,7 +1322,7 @@ impl<'a> Checker<'a> {
                             Formula::And(vec![cf, fh]),
                         ]))
                     }
-                    Form::If { .. } | Form::Try => None,
+                    Form::If { .. } | Form::Try | Form::Fallback => None,
                 }
             }
             Expr::Call(call)
@@ -3102,7 +3102,7 @@ pub(super) fn written_contract(s: &dyn Fn(&str) -> Option<String>, e: &Expr) -> 
                 };
                 format!("{} {op} {}", side(&c.args[0].value), side(&c.args[1].value))
             }
-            Form::If { .. } | Form::Try => written_with(s, e),
+            Form::If { .. } | Form::Try | Form::Fallback => written_with(s, e),
         },
         Expr::Call(c)
             if c.qualifier.as_ref().is_some_and(|(q, _)| q == "Eq")
@@ -3262,7 +3262,7 @@ impl<'a> Checker<'a> {
                     let mut facts = Facts::default();
                     self.said(body, &mut facts, e, true).is_some()
                 }
-                Form::If { .. } | Form::Try => false,
+                Form::If { .. } | Form::Try | Form::Fallback => false,
             },
             Expr::Name { name, .. } => name == "true" || name == "false",
             _ => {
@@ -3836,7 +3836,7 @@ pub(super) fn ends_in_exit(stmts: &[Stmt]) -> bool {
         Some(Stmt::Expr(Expr::Break { .. } | Expr::Return { .. })) => true,
         Some(Stmt::Expr(Expr::Match(m))) => match m.form {
             Form::If { otherwise } => otherwise && m.arms.iter().all(|a| ends_in_exit(&a.body)),
-            Form::Match => m.arms.iter().all(|a| ends_in_exit(&a.body)),
+            Form::Match | Form::Fallback => m.arms.iter().all(|a| ends_in_exit(&a.body)),
             _ => false,
         },
         _ => false,

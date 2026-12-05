@@ -2839,6 +2839,16 @@ fn written_with(s: &dyn Fn(&str) -> Option<String>, e: &Expr) -> String {
                     Expr::Call(split) => format!("try {}", written_with(s, &split.args[0].value)),
                     of => format!("try {}", written_with(s, of)),
                 },
+                Form::Fallback => match &m.of {
+                    Expr::Call(split) => {
+                        format!(
+                            "({}) ?? ({})",
+                            written_with(s, &split.args[0].value),
+                            side(1)
+                        )
+                    }
+                    of => format!("({}) ?? ({})", written_with(s, of), side(1)),
+                },
             }
         }
         Expr::Tuple { items, .. } => {
@@ -4406,16 +4416,19 @@ fn reach(
         }
         // The types the `impl` is chosen by, which are those of the arguments
         // the trait does not write `out` for: an `out` type is the answer of
-        // a call that chooses the `impl`, so it is reached with it.
-        let outs = match names.type_item(resolution, im.pos, &im.name) {
+        // a call that chooses the `impl`, so it is reached with it. For
+        // `Try[C, R, out T]`, `??` chooses an `impl` by `C` alone because `R`
+        // is discarded, so `R` is reached with the `impl`.
+        let trait_item = names.type_item(resolution, im.pos, &im.name);
+        let is_try = names.types.get_prelude("Try") == trait_item;
+        let outs = match trait_item {
             Some(Item::Trait(k)) => Some(&file.traits[k].generics),
             _ => None,
         };
-        let by = im
-            .args
-            .iter()
-            .enumerate()
-            .filter(|(j, _)| !outs.is_some_and(|g| g.get(*j).is_some_and(|g| g.out.is_some())));
+        let by = im.args.iter().enumerate().filter(|(j, _)| {
+            !(is_try && *j == 1)
+                && !outs.is_some_and(|g| g.get(*j).is_some_and(|g| g.out.is_some()))
+        });
         let mut types = Vec::new();
         for (_, t) in by {
             nominal_types(
@@ -4482,6 +4495,18 @@ fn reach(
                     found.push(Item::Trait(k));
                 }
                 if let Expr::Match(m) = e {
+                    if matches!(m.form, Form::Fallback)
+                        && let Expr::Call(split) = &m.of
+                        && let Some(arg) = split.args.first()
+                        && let Expr::Case { name, pos, .. } = &arg.value
+                    {
+                        match name.as_str() {
+                            "some" | "none" => type_name("Option", *pos, found),
+                            "ok" | "err" => type_name("Result", *pos, found),
+                            "go" | "stop" => type_name("Flow", *pos, found),
+                            _ => {}
+                        }
+                    }
                     for arm in &m.arms {
                         pattern_types_in(&arm.pattern, &mut |name, pos| {
                             type_name(name, pos, found);
@@ -8663,6 +8688,8 @@ impl<'a> Checker<'a> {
             comptime_alloc: Map::default(),
             code_calls: Vec::new(),
             in_splice_call: false,
+            in_fallback_split: false,
+            fallback_lhs_want: None,
             frame_gives: Map::default(),
             seeded: None,
             extended: Map::default(),
@@ -8764,6 +8791,11 @@ struct Checker<'a> {
     /// Whether the type a part of a case is fitted to was settled by the type
     /// that was asked for, which a range that is narrower is taken to.
     settled: bool,
+    /// Whether the `Try.split` call currently being checked is from `??`.
+    in_fallback_split: bool,
+    /// Optional expected type for the left-hand side of `??` when it is an
+    /// enum case literal such as `.some(3)`, `.none`, `.ok(3)`, or `.err("x")`.
+    fallback_lhs_want: Option<Ty>,
     /// What the lambda of each call of `__frame` gives, by the address of the
     /// call, which `__result` reads a frame at.
     frame_gives: Map<usize, Ty>,
