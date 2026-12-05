@@ -278,21 +278,22 @@ impl<'a> Checker<'a> {
                 self.in_piece(body, of, ends, pos, false);
                 slice
             }
+            Ty::List(of_ty) => {
+                self.in_piece(body, of, ends, pos, false);
+                Ty::Slice(of_ty)
+            }
             Ty::Text => {
                 self.in_piece(body, of, ends, pos, true);
                 slice
-            }
-            Ty::List(_) => {
-                self.errors
-                    .push(Error::unsupported(pos, "a piece of a list"));
-                Ty::Unknown
             }
             Ty::Unknown => Ty::Unknown,
             other => {
                 let given = defs.describe(&other, body.scope);
                 self.errors.push(Error::new(
                     pos,
-                    format!("a piece is taken from a slice, and this is {given}"),
+                    format!(
+                        "a piece is taken from a list, a slice, or a text, and this is {given}"
+                    ),
                 ));
                 Ty::Unknown
             }

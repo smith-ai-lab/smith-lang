@@ -10,7 +10,8 @@ built:
   - "a slice given to a parameter of type `List[T]` that is not `take`, as a list and a text are, with no call and no copy, and refused where the parameter takes a list, with the fix `copy`; `copy(s)` gives a new `List`, carrying `Alloc`"
   - "a slice written out of whole numbers where a `Slice` is expected, which is data in the executable with no `Alloc` and no request for memory"
   - "no `push` on a slice, and no assignment to an element, which no list has yet either"
-  - "not a piece of a `List`, a slice written out of anything but whole numbers written out, `Eq`, `Fmt`, `Hash`, `Repr`, or `Serialize` of a slice, or a `str` made of one"
+  - "`xs[a..b]`, `xs[..k]`, `xs[k..]`, and `xs[..]` on a `List`, giving a borrowed `Slice` that shares the memory of `xs` without consuming it, as [A slice of a list](../language/ranges.md#a-slice-of-a-list) says"
+  - "not a slice written out of anything but whole numbers written out, `Eq`, `Fmt`, `Hash`, `Repr`, or `Serialize` of a slice, or a `str` made of one"
 ---
 
 # Slice
@@ -98,7 +99,7 @@ A lent value is not kept, stored, returned, or grown, as [Lending and take](../l
 | `Slice[T]` | `List[T]` | `copy(s)` | A copy of the elements, and `Alloc` |
 | A piece of a `List[T]` | `List[T]` | `copy(xs[a..b])` | A copy of the elements, and `Alloc` |
 
-A piece of a `List` is lent like the list itself: it is passed, looped over, and read, and it is not given a name or stored. A program that keeps a piece of a list either copies it or freezes the list first.
+A piece of a `List` is a borrowed `Slice` that shares the list's memory without consuming it: `xs` remains readable afterward, and cannot be mutated or moved while the slice is still live. A program that keeps a piece independently either copies it or freezes the list first.
 
 ## The forms
 
@@ -108,5 +109,5 @@ A piece of a `List` is lent like the list itself: it is passed, looped over, and
 | `freeze(take xs)` | The memory of the list `xs` as a `Slice`, with nothing copied |
 | `s: Slice[u8] = [2, 3]` | A slice whose elements are data in the executable, with no `Alloc` |
 | `s[a..b]` on a `Slice` | A `Slice` that shares the memory of `s` |
-| `xs[a..b]` on a `List` | A lent piece of `xs`, for a function that reads |
+| `xs[a..b]` on a `List` | A borrowed `Slice` of `xs` while `xs` is not mutated or moved |
 | `copy(s)` | A new `List` with the elements of `s` |
