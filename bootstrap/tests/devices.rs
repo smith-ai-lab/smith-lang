@@ -37,6 +37,30 @@ pub const ONCE: &[Test] = &[
         "invalid_device_calls_are_refused",
         invalid_device_calls_are_refused,
     ),
+    (
+        "device_parameter_and_local_and_trait_shadowing_are_not_hijacked",
+        device_parameter_and_local_and_trait_shadowing_are_not_hijacked,
+    ),
+    (
+        "trait_methods_and_call_trait_impls_inside_device_gpu_are_checked",
+        trait_methods_and_call_trait_impls_inside_device_gpu_are_checked,
+    ),
+    (
+        "runtime_function_values_inside_device_gpu_are_refused",
+        runtime_function_values_inside_device_gpu_are_refused,
+    ),
+    (
+        "generic_device_gpu_functions_instantiated_with_dynamic_types_are_refused",
+        generic_device_gpu_functions_instantiated_with_dynamic_types_are_refused,
+    ),
+    (
+        "mixed_tail_and_non_tail_mutual_recursion_inside_device_gpu_is_refused",
+        mixed_tail_and_non_tail_mutual_recursion_inside_device_gpu_is_refused,
+    ),
+    (
+        "assign_lhs_index_expression_inside_device_gpu_is_checked",
+        assign_lhs_index_expression_inside_device_gpu_is_checked,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -454,3 +478,305 @@ fn main() <Gpu, Console, Alloc> {
         runs_as(source.as_bytes(), target, &expected);
     }
 }
+
+fn device_parameter_and_local_and_trait_shadowing_are_not_hijacked() {
+    // (a) Parameter named `device` taking a non-Copy value must still enforce move checking.
+    let use_after_move = r#"struct Boxed {
+  v: i32
+}
+
+without Copy for Boxed
+
+fn consume(b: take Boxed) -> i32 {
+  b.v
+}
+
+fn bad(device: fn(take Boxed) -> i32, b: take Boxed) -> i32 {
+  _ = device(take b)
+  consume(take b)
+}
+
+fn main() {
+  _ = bad(consume, Boxed(v: 1))
+}
+"#;
+    refused_with(use_after_move, &["given away"]);
+
+    // (b) Local `Ty::Named` binding named `device` works normally.
+    let local_named = r#"use std.console (Console, print)
+
+fn helper(x: 0..100) -> 0..101 {
+  x + 1
+}
+
+fn main() <Console, Alloc> {
+  device = helper
+  print("{device(41)}")
+}
+"#;
+    assert_eq!(eval_stdout(local_named), "42\n");
+
+    // (c) Trait method named `device` works normally.
+    let trait_method = r#"use std.console (Console, print)
+
+trait HasDevice[T] {
+  fn device(x: T) -> i32
+}
+
+struct Sensor {
+  id: i32
+}
+
+impl HasDevice[Sensor] {
+  fn device(x: Sensor) -> i32 {
+    x.id
+  }
+}
+
+fn main() <Console, Alloc> {
+  print("{device(Sensor(id: 7))}")
+}
+"#;
+    assert_eq!(eval_stdout(trait_method), "7\n");
+}
+
+fn trait_methods_and_call_trait_impls_inside_device_gpu_are_checked() {
+    // Trait method using `with arena()` + `List` inside `with device(gpu)`.
+    let trait_method_arena = r#"use std.alloc (arena)
+use std.list (push)
+
+trait Compute[T] {
+  fn work(x: T) -> f32
+}
+
+struct Tag {}
+
+impl Compute[Tag] {
+  fn work(x: Tag) -> f32 {
+    with arena()
+    mut xs: List[f32] = []
+    push(mut xs, 1.0)
+    xs[0]
+  }
+}
+
+fn bad() -> f32 <Gpu> {
+  with device(gpu)
+  work(Tag())
+}
+
+fn main() <Gpu> {
+  _ = bad()
+}
+"#;
+    refused_with(trait_method_arena, &["List", "arena"]);
+
+    // `impl Call` using `with arena()` + `List` inside `with device(gpu)`.
+    let call_trait_arena = r#"use std.alloc (arena)
+use std.list (push)
+
+struct Runner {}
+
+impl Call[Runner, f32, f32] {
+  fn call(r: Runner, x: f32) -> f32 {
+    with arena()
+    mut xs: List[f32] = []
+    push(mut xs, x)
+    xs[0]
+  }
+}
+
+fn bad(x: f32) -> f32 <Gpu> {
+  with device(gpu)
+  r = Runner()
+  r(x)
+}
+
+fn main() <Gpu> {
+  _ = bad(1.0)
+}
+"#;
+    refused_with(call_trait_arena, &["List", "arena"]);
+
+    // Trait method with non-tail recursion inside `with device(gpu)`.
+    let trait_non_tail = r#"use std.alloc (arena)
+
+fn power_slow(x: f32, n: Nat) -> f32 <Alloc>
+  decreases n
+{
+  if n == 0 { 1.0 } else { x * power_slow(x, n - 1) }
+}
+
+trait Eval[T] {
+  fn eval(t: T, x: f32) -> f32
+}
+
+struct Slow {}
+
+impl Eval[Slow] {
+  fn eval(t: Slow, x: f32) -> f32 {
+    with arena()
+    power_slow(x, 3)
+  }
+}
+
+fn bad(x: f32) -> f32 <Gpu> {
+  with device(gpu)
+  eval(Slow(), x)
+}
+
+fn main() <Gpu> {
+  _ = bad(2.0)
+}
+"#;
+    refused_with(trait_non_tail, &["tail recursion"]);
+}
+
+fn runtime_function_values_inside_device_gpu_are_refused() {
+    let direct_value_call = r#"fn run_it(f: fn(i32) -> i32) -> i32 <Gpu> {
+  with device(gpu)
+  f(1)
+}
+
+fn inc(x: i32) -> i32 {
+  x + 1
+}
+
+fn main() <Gpu> {
+  _ = run_it(inc)
+}
+"#;
+    refused_with(direct_value_call, &["runtime function value"]);
+
+    let transitive_value_call = r#"fn apply(f: fn(i32) -> i32, x: i32) -> i32 {
+  f(x)
+}
+
+fn run_it(f: fn(i32) -> i32) -> i32 <Gpu> {
+  with device(gpu)
+  apply(f, 1)
+}
+
+fn inc(x: i32) -> i32 {
+  x + 1
+}
+
+fn main() <Gpu> {
+  _ = run_it(inc)
+}
+"#;
+    refused_with(transitive_value_call, &["runtime function value"]);
+}
+
+fn generic_device_gpu_functions_instantiated_with_dynamic_types_are_refused() {
+    let with_list = r#"fn gpu_id[T](x: take T) -> T <Gpu> {
+  with device(gpu)
+  x
+}
+
+fn main() <Gpu> {
+  xs: List[f32] = []
+  _ = gpu_id(take xs)
+}
+"#;
+    refused_with(with_list, &["List"]);
+
+    let with_str = r#"fn gpu_id[T](x: take T) -> T <Gpu> {
+  with device(gpu)
+  x
+}
+
+fn main() <Gpu> {
+  _ = gpu_id("hello")
+}
+"#;
+    refused_with(with_str, &["str"]);
+
+    // Fixed-size instantiations still compile and run cleanly.
+    let fixed_size_ok = r#"use std.console (Console, print)
+
+fn gpu_id[T](x: take T) -> T <Gpu> {
+  with device(gpu)
+  x
+}
+
+fn main() <Gpu, Console, Alloc> {
+  a: i32 = gpu_id(42)
+  b: [2]f64 = gpu_id([1.0, 2.0])
+  print("{a} {b[0]} {b[1]}")
+}
+"#;
+    assert_eq!(eval_stdout(fixed_size_ok), "42 1.0 2.0\n");
+}
+
+fn mixed_tail_and_non_tail_mutual_recursion_inside_device_gpu_is_refused() {
+    // `a` tail-calls `b` in one branch and non-tail-calls `b` in another,
+    // wrapped in `with arena()` so `wrap` carries no `<Alloc>`.
+    let mixed_mutual = r#"use std.alloc (arena)
+
+fn a(n: Nat, flag: bool) -> f64 <Alloc>
+  decreases n
+{
+  if n == 0 {
+    0.0
+  } else if flag {
+    b(n - 1, false)
+  } else {
+    1.0 + b(n - 1, true)
+  }
+}
+
+fn b(n: Nat, flag: bool) -> f64 <Alloc>
+  decreases n
+{
+  if n == 0 { 0.0 } else { a(n - 1, flag) }
+}
+
+fn wrap(n: Nat) -> f64 {
+  with arena()
+  a(n, true)
+}
+
+fn bad(n: Nat) -> f64 <Gpu> {
+  with device(gpu)
+  wrap(n)
+}
+
+fn main() <Gpu> {
+  _ = bad(4)
+}
+"#;
+    refused_with(mixed_mutual, &["tail recursion"]);
+}
+
+fn assign_lhs_index_expression_inside_device_gpu_is_checked() {
+    let lhs_index_non_tail = r#"use std.alloc (arena)
+
+fn slow(n: Nat) -> f64 <Alloc>
+  decreases n
+{
+  if n == 0 { 0.0 } else { 1.0 + slow(n - 1) }
+}
+
+fn bad_index() -> 0..1 {
+  with arena()
+  _ = slow(2)
+  0
+}
+
+fn bad(xs: take List[f32]) -> List[f32] <Gpu>
+  requires xs.size == 1
+{
+  mut ys = xs
+  with device(gpu)
+  ys[bad_index()] = 9.0
+  ys
+}
+
+fn main() <Gpu, Alloc> {
+  _ = bad([1.0])
+}
+"#;
+    refused_with(lhs_index_non_tail, &["List", "tail recursion", "bad_index"]);
+}
+
