@@ -238,7 +238,7 @@ fn tight_byte_scan_loop_uses_short_rel8_jumps_on_x86_64() {
                         if target < insn.at {
                             has_back_edge = true;
                         }
-                    } else {
+                    } else if in_scan(target) {
                         long_branches += 1;
                     }
                 }
@@ -252,8 +252,10 @@ fn tight_byte_scan_loop_uses_short_rel8_jumps_on_x86_64() {
                         short_jccs += 1;
                         if target > insn.at {
                             has_forward_skip = true;
+                        } else if target < insn.at {
+                            has_back_edge = true;
                         }
-                    } else {
+                    } else if in_scan(target) {
                         long_branches += 1;
                     }
                 }

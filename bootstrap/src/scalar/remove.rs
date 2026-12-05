@@ -62,6 +62,7 @@ pub fn remove_counting(program: Program) -> (Program, usize) {
             }
             if rotate::transform(&mut f) {
                 f = fold::folded(f);
+                f = common::shared(f);
                 let (next, _) = removed(f);
                 f = next;
             }
