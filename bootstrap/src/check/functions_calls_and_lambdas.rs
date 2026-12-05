@@ -1185,6 +1185,149 @@ impl<'a> Checker<'a> {
         })
     }
 
+    /// The type of field `name` on a struct of type `receiver`, if any.
+    fn field_type_in(&self, receiver: &Ty, name: &str) -> Option<Ty> {
+        let Ty::Struct(s, args) = receiver else {
+            return None;
+        };
+        let defs = self.defs;
+        let i = defs.file.structs[*s]
+            .fields
+            .iter()
+            .position(|f| f.name == name)?;
+        Some(defs.fields[*s][i].subst(args))
+    }
+
+    /// Checks `value(args...)` where `value` is not a function, desugaring
+    /// statically to `Call.call(value, arg)`.
+    fn call_trait(
+        &mut self,
+        body: &mut Body<'a>,
+        call: &Call,
+        receiver_ty: Ty,
+        receiver_pos: Pos,
+    ) -> Ty {
+        if receiver_ty.unknown() {
+            return self.unknown_call(body, call);
+        }
+        for arg in &call.args {
+            if let Some((_, pos)) = &arg.name {
+                self.errors.push(Error::new(
+                    *pos,
+                    "calling a `Call` value takes positional arguments, not named ones",
+                ));
+                return self.unknown_call(body, call);
+            }
+        }
+        let defs = self.defs;
+        let k = defs.call;
+        // A literal is of the argument type of the one `impl` (or bound) the callable has.
+        let mut arg_types = defs.impls_of[k]
+            .iter()
+            .filter_map(|&n| defs.impls[n].as_ref())
+            .filter_map(|info| {
+                let mut sol = vec![None; info.scope.names.len()];
+                if !unify(&info.args[0], &receiver_ty, &mut sol) {
+                    return None;
+                }
+                let sol: Vec<Ty> = sol.into_iter().map(|t| t.unwrap_or(Ty::Unknown)).collect();
+                Some(info.args[1].subst(&sol))
+            });
+        let unique_arg_ty = match (arg_types.next(), arg_types.next()) {
+            (Some(one), None) if !one.unknown() => Some(one),
+            _ => None,
+        }
+        .or_else(|| {
+            let mut from_bounds = body.scope.requires.iter().filter_map(|r| {
+                if r.of == k && r.types.len() >= 2 && agrees(&r.types[0], &receiver_ty) {
+                    Some(r.types[1].clone())
+                } else {
+                    None
+                }
+            });
+            match (from_bounds.next(), from_bounds.next()) {
+                (Some(one), None) if !one.unknown() => Some(one),
+                _ => None,
+            }
+        });
+        let arg_ty = match call.args.as_slice() {
+            [] => Ty::Nothing,
+            [one] => {
+                let want = match &unique_arg_ty {
+                    Some(t) => Want::Ty(t.clone()),
+                    None => Want::Any,
+                };
+                let t = self.expr(body, &one.value, &want);
+                if t.unknown() {
+                    return Ty::Unknown;
+                }
+                t
+            }
+            many => {
+                let item_wants: Option<&[Ty]> = match &unique_arg_ty {
+                    Some(Ty::Tuple(items)) if items.len() == many.len() => Some(items.as_slice()),
+                    _ => None,
+                };
+                let mut items = Vec::with_capacity(many.len());
+                let mut any_unknown = false;
+                for (i, arg) in many.iter().enumerate() {
+                    let want = match item_wants {
+                        Some(ws) => Want::Ty(ws[i].clone()),
+                        None => Want::Any,
+                    };
+                    let t = self.expr(body, &arg.value, &want);
+                    if t.unknown() {
+                        any_unknown = true;
+                    }
+                    items.push(t);
+                }
+                if any_unknown {
+                    return Ty::Unknown;
+                }
+                Ty::Tuple(items)
+            }
+        };
+        let types = vec![receiver_ty.clone(), arg_ty.clone(), Ty::Unknown];
+        match defs.find(k, &types, body.scope, &mut Vec::new()) {
+            Found::Yes(all, _) => {
+                if call.args.len() == 1
+                    && let (Ty::Int(_), Ty::Int(wide)) = (&arg_ty, &all[1])
+                    && arg_ty != all[1]
+                {
+                    self.widened.insert(addr(&call.args[0].value), *wide);
+                } else if call.args.len() >= 2
+                    && let (Ty::Tuple(from_items), Ty::Tuple(to_items)) = (&arg_ty, &all[1])
+                {
+                    for ((arg, from), to) in call.args.iter().zip(from_items).zip(to_items) {
+                        if let (Ty::Int(_), Ty::Int(wide)) = (from, to)
+                            && from != to
+                        {
+                            self.widened.insert(addr(&arg.value), *wide);
+                        }
+                    }
+                }
+                self.call_trait_calls.insert(addr(call), receiver_ty);
+                all[2].clone()
+            }
+            Found::No => {
+                let because = defs.unmet_impl_bound(k, &types, body.scope);
+                self.errors.push(Error::new(
+                    receiver_pos,
+                    format!(
+                        "there is no implementation of `Call` for {}{because}",
+                        defs.types_of(k, &types, body.scope)
+                    ),
+                ));
+                Ty::Unknown
+            }
+            Found::Two(a, b) => {
+                self.errors.push(defs.ambiguous(call.pos, a, b));
+                Ty::Unknown
+            }
+            Found::Unknown => Ty::Unknown,
+        }
+    }
+
     pub(super) fn call(&mut self, body: &mut Body<'a>, call: &Call, want: &Want) -> Ty {
         let defs = self.defs;
         if self.passed_mut(body, call) {
@@ -1278,12 +1421,7 @@ impl<'a> Checker<'a> {
                     return given;
                 }
                 other => {
-                    let given = defs.describe(&other, body.scope);
-                    self.errors.push(Error::new(
-                        inner.pos(),
-                        format!("this gives {given}, which is not a function that can be called"),
-                    ));
-                    return self.unknown_call(body, call);
+                    return self.call_trait(body, call, other, inner.pos());
                 }
             },
         };
@@ -1375,6 +1513,9 @@ impl<'a> Checker<'a> {
                     }
                     let held = self.held_in(&receiver, &call.callee);
                     if held.is_none() {
+                        if let Some(field_ty) = self.field_type_in(&receiver, &call.callee) {
+                            return self.call_trait(body, call, field_ty, call.name_pos);
+                        }
                         self.errors.push(Error::unsupported(
                             call.name_pos,
                             "calling what a field gives",
@@ -1410,12 +1551,21 @@ impl<'a> Checker<'a> {
                 return ty;
             }
             let Some(k) = defs.trait_at(*at, q) else {
-                self.errors.push(if body.names.iter().any(|(n, _)| n == q) {
-                    Error::unsupported(call.name_pos, "calling what a field gives")
+                if let Some((_, receiver)) = body.names.iter().rfind(|(n, _)| n == q) {
+                    if let Some(field_ty) = self.field_type_in(receiver, &call.callee) {
+                        return self.call_trait(body, call, field_ty, call.name_pos);
+                    }
+                    self.errors.push(Error::unsupported(
+                        call.name_pos,
+                        "calling what a field gives",
+                    ));
                 } else {
-                    Error::new(*at, format!("there is no trait named `{q}`"))
-                        .with_fix("to write a name after a module, import the module with `use`")
-                });
+                    self.errors.push(
+                        Error::new(*at, format!("there is no trait named `{q}`")).with_fix(
+                            "to write a name after a module, import the module with `use`",
+                        ),
+                    );
+                }
                 return self.unknown_call(body, call);
             };
             let t = &defs.file.traits[k];
@@ -1802,6 +1952,14 @@ impl<'a> Checker<'a> {
             _ => {
                 if let Some(given) = self.left_out_numbers(body, call, want) {
                     return given;
+                }
+                if call.qualifier.is_none()
+                    && call.through.is_none()
+                    && let Some((_, ty)) = body.names.iter().rfind(|(n, _)| n == name)
+                    && !matches!(ty, Ty::Fn(_) | Ty::Named(_) | Ty::Unknown | Ty::Proof)
+                {
+                    let receiver_ty = ty.clone();
+                    return self.call_trait(body, call, receiver_ty, call.name_pos);
                 }
                 // What is not known was reported where it was bound.
                 if !matches!(
@@ -2650,7 +2808,9 @@ impl<'a> Checker<'a> {
             let Expr::Call(call) = e else {
                 continue;
             };
-            if self.value_calls.contains(&addr(call)) {
+            if self.value_calls.contains(&addr(call))
+                || self.call_trait_calls.contains_key(&addr(call))
+            {
                 continue;
             }
             all.push(call);

@@ -15,6 +15,7 @@ built:
   - "an `impl` that marks [`mut`](mut-parameters.md#in-a-trait-a-function-type-and-an-effect) exactly the parameters its trait's function marks, and one that marks another, or leaves one out, refused at the parameter, naming the trait"
   - "of two `impl`s that fit a call, the one for fewer types, chosen at the concrete type and not inside a generic function; two that fit with neither for fewer types, or for the same types, are refused"
   - "a range of whole numbers finds an implementation for a range that holds it (among sizes, the one it is kept at, except `Wrapping`, which is exact), a bounded type parameter becomes the range of the implementation it meets the bound through, and two implementations for overlapping ranges other than two different named sizes are refused at the second"
+  - "`Call`, declared by the prelude as `trait Call[F, A, out R] { fn call(f: F, arg: A) -> R }`, so any struct or other type implementing `Call` can be invoked as `value(arg)`, desugaring statically to `Call.call(value, arg)`, as [Operators](operators.md#calling-a-value) says"
 ---
 
 # Traits
@@ -237,7 +238,7 @@ fn told[F: Function](f: F) -> str <Alloc> { "{Function.name(f)}: {Function.about
 
 What a function does outside itself is still its own: the effects of a function are required of the function that names it, as a value or as a type, as [the effects of a function that is passed](effects.md#a-lambdas-effects) are, and `call` adds none.
 
-This is the half of a function that a trait can say: what it is called, what it takes, and what it gives. The other half, what it does, is its code, which only a [function over code](code.md) reads.
+This is the half of a function that a trait can say: what it is called, what it takes, and what it gives. The other half, what it does, is its code, which only a [function over code](code.md) reads. To make a struct or other value callable with `value(arg)` syntax, implement [`Call`](operators.md#calling-a-value) instead.
 
 ## Defaults of a trait's functions
 

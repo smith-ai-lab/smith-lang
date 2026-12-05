@@ -400,6 +400,7 @@ impl Check<'_> {
                     | Operator::Bytes
                     | Operator::Push
                     | Operator::Slice
+                    | Operator::Call
             ) =>
             {
                 format!("({})", self.render(part))
@@ -418,6 +419,16 @@ impl Check<'_> {
                 args,
             } if args.len() == 2 => {
                 format!("push({}, {})", self.render(&args[0]), self.render(&args[1]))
+            }
+            Kind::Call {
+                callee: Callee::Operator(Operator::Call),
+                args,
+            } if args.len() == 2 => {
+                format!(
+                    "Call.call({}, {})",
+                    self.render(&args[0]),
+                    self.render(&args[1])
+                )
             }
             Kind::Call {
                 callee: Callee::Operator(Operator::Slice),

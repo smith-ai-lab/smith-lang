@@ -126,6 +126,7 @@ const PRELUDE_LISTED: &[&str] = &[
     "Pow",
     "Neg",
     "Index",
+    "Call",
     "Iterate",
     "Flow",
     "Code",
@@ -1321,6 +1322,8 @@ struct Defs<'a> {
     hash: usize,
     /// The prelude's `Index`, which `x[i]` calls on a type of a program's own.
     index: usize,
+    /// The prelude's `Call`, which `x(a)` calls on a callable value.
+    call: usize,
     convert: usize,
     bits: usize,
     wrapping: usize,
@@ -3692,6 +3695,7 @@ fn finish_check_file(
         widened: checker.widened,
         wrapped: checker.wrapped,
         value_calls: checker.value_calls,
+        call_trait_calls: checker.call_trait_calls,
         fn_values: checker.fn_values,
         named: checker.named,
         named_calls: checker.named_calls,
@@ -3874,6 +3878,7 @@ fn build_defs<'a>(
         operators: ["Add", "Sub", "Mul", "Div", "Rem"].map(|n| prelude_item(file, Kind::Trait, n)),
         hash: prelude_item(file, Kind::Trait, "Hash"),
         index: prelude_item(file, Kind::Trait, "Index"),
+        call: prelude_item(file, Kind::Trait, "Call"),
         convert: prelude_item(file, Kind::Trait, "Convert"),
         bits: try_prelude_trait(file, "Bits").unwrap_or(usize::MAX),
         wrapping: try_prelude_trait(file, "Wrapping").unwrap_or(usize::MAX),
@@ -4453,6 +4458,13 @@ fn reach(
                 // Indexing a value runs the `at` of its `Index`.
                 if matches!(e, Expr::Index { .. })
                     && let Some(Item::Trait(k)) = names.types.get_prelude("Index")
+                    && of_trait.contains_key(&k)
+                {
+                    found.push(Item::Trait(k));
+                }
+                // Calling a value runs the `call` of its `Call`.
+                if matches!(e, Expr::Call(_))
+                    && let Some(Item::Trait(k)) = names.types.get_prelude("Call")
                     && of_trait.contains_key(&k)
                 {
                     found.push(Item::Trait(k));
@@ -7138,6 +7150,17 @@ impl<'a> Lazy<'a> {
             };
             traits.push((0, "Index", outs));
         }
+        if !types.is_empty() && !traits.iter().any(|(m, n, _)| *m == 0 && *n == "Call") {
+            let outs = match names.types.get_prelude("Call") {
+                Some(Item::Trait(k)) => file.traits[k]
+                    .generics
+                    .iter()
+                    .map(|g| g.out.is_some())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            traits.push((0, "Call", outs));
+        }
         let loaded_type = |m: usize, n: &str| {
             let item = if m == 0 {
                 names
@@ -7762,6 +7785,8 @@ enum Callee {
     Case(usize),
     /// A copy of a function to run, and what it gives.
     Run(Instance, Ty),
+    /// A call of a callable value desugared to `Call.call(f, arg)`, and what it gives.
+    CallTrait(Instance, Ty),
     /// The function a name holds, which a parameter or a lambda's parameter
     /// was given.
     Value,
@@ -8064,6 +8089,9 @@ struct Typed<'a> {
     wrapped: HashMap<usize, (Ty, usize)>,
     /// The calls of a name that holds a function, by their addresses.
     value_calls: Set<usize>,
+    /// The calls of a callable value that desugar to `Call.call`, by their
+    /// addresses, with the receiver's type in the defining function's scope.
+    call_trait_calls: Map<usize, Ty>,
     /// The names of functions passed as values, by their addresses, with
     /// the function each names.
     fn_values: Map<usize, usize>,
@@ -8203,6 +8231,28 @@ impl<'a> Typed<'a> {
         };
         if self.value_calls.contains(&addr(call)) {
             return Callee::Value;
+        }
+        if let Some(receiver_ty) = self.call_trait_calls.get(&addr(call)) {
+            let receiver = receiver_ty.subst(env);
+            let arg_ty = match call.args.len() {
+                0 => Ty::Nothing,
+                1 => given(0),
+                n => Ty::Tuple((0..n).map(given).collect()),
+            };
+            let res_ty = self
+                .types
+                .get(&addr(call))
+                .map_or(Ty::Unknown, |t| t.subst(env));
+            let k = defs.call;
+            let Some(fi) = traits::trait_function(&defs.file.traits[k], "call") else {
+                return Callee::Unknown;
+            };
+            let Some((instance, all)) =
+                defs.try_chosen(k, fi, vec![receiver, arg_ty, res_ty], Vec::new())
+            else {
+                return Callee::Unknown;
+            };
+            return Callee::CallTrait(instance, defs.trait_sigs[k][fi].gives.subst(&all));
         }
         if numbers_and_operators::bits_function(defs, call).is_some() {
             return Callee::Intrinsic;
@@ -8381,7 +8431,7 @@ impl<'a> Typed<'a> {
     /// they are written in.
     fn env_of(&self, callee: &Callee) -> Vec<Ty> {
         match callee {
-            Callee::Run(instance, _) => match instance.template {
+            Callee::Run(instance, _) | Callee::CallTrait(instance, _) => match instance.template {
                 Template::Free(_) | Template::Given(..) => instance.args.clone(),
                 Template::Impl(i, _) => {
                     let info = self.defs.impls[i].as_ref().expect("known");
@@ -8424,7 +8474,10 @@ impl<'a> Typed<'a> {
         cycles: &mut Vec<Pos>,
     ) {
         let left_out = self.defs.left_out(call);
-        if left_out.is_empty() || self.value_calls.contains(&addr(call)) {
+        if left_out.is_empty()
+            || self.value_calls.contains(&addr(call))
+            || self.call_trait_calls.contains_key(&addr(call))
+        {
             return;
         }
         let inner_env = self.env_of(&self.callee(call, env));
@@ -8504,7 +8557,9 @@ impl<'a> Typed<'a> {
             let mut all = vec![(call, instance.args.clone())];
             self.filled(call, &instance.args, &mut Vec::new(), &mut all, &mut cycles);
             for (call, env) in all {
-                if let Callee::Run(callee, _) = self.callee(call, &env) {
+                if let Callee::Run(callee, _) | Callee::CallTrait(callee, _) =
+                    self.callee(call, &env)
+                {
                     out.push((call.pos, callee));
                 }
             }
@@ -8629,6 +8684,7 @@ impl<'a> Checker<'a> {
             found: HashMap::new(),
             settled: false,
             value_calls: Set::default(),
+            call_trait_calls: Map::default(),
             fn_values: Map::default(),
             named: Set::default(),
             named_calls: Map::default(),
@@ -8759,6 +8815,9 @@ struct Checker<'a> {
     lambda_base: Map<usize, usize>,
     /// The calls of a name that holds a function, by their addresses.
     value_calls: Set<usize>,
+    /// Calls `value(args...)` desugared to `Call.call`, by call address, with
+    /// the receiver's type in the defining function's scope.
+    call_trait_calls: Map<usize, Ty>,
     /// The names of functions passed as values, by their addresses, with
     /// the function each names.
     fn_values: Map<usize, usize>,
@@ -9668,6 +9727,7 @@ impl<'a> Checker<'a> {
                 self.defs,
                 &self.types,
                 &self.wrapped,
+                &self.call_trait_calls,
                 (view.f, scope, &view.params),
                 &mut self.errors,
                 &mut self.drops,

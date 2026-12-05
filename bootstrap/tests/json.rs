@@ -1062,7 +1062,7 @@ fn a_rawjson_is_written_as_the_bytes_it_holds_and_under_value_when_a_case_holds_
     ];
     let mut source = String::from(
         "use std.console (Console, print)\nuse std.json (Clash, Json, RawJson, raw_json, to_json, to_json_as)\nuse std.text (from_utf8)\n\n\
-         struct Call {\n  args: RawJson\n}\n\n\
+         struct Invocation {\n  args: RawJson\n}\n\n\
          enum Reply {\n  result: RawJson\n  nothing\n}\n\n",
     );
     source.push_str(TEXT);
@@ -1071,7 +1071,7 @@ fn a_rawjson_is_written_as_the_bytes_it_holds_and_under_value_when_a_case_holds_
     );
     for text in texts {
         source.push_str(&format!(
-            "  match raw_json({}) {{\n    .ok(r) {{ print(to_json(Call(args: r))) }}\n    .err(e) {{ print(\"err\") }}\n  }}\n",
+            "  match raw_json({}) {{\n    .ok(r) {{ print(to_json(Invocation(args: r))) }}\n    .err(e) {{ print(\"err\") }}\n  }}\n",
             text_source(text.as_bytes())
         ));
     }

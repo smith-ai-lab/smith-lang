@@ -453,6 +453,80 @@ impl<'a> Typed<'a> {
                 call.pos,
             );
         }
+        if call.qualifier.as_ref().is_some_and(|(q, _)| q == "Call")
+            && call.callee == "call"
+            && call.args.len() == 2
+        {
+            return self.core_call(
+                Operator::Call,
+                &call.args[0].value,
+                &call.args[1].value,
+                ty,
+                call.pos,
+            );
+        }
+        if let Some(receiver_ty) = self.call_trait_calls.get(&addr(call)) {
+            let receiver_core_ty = self.core_type(receiver_ty)?;
+            let receiver = if let Some(through) = &call.through {
+                self.core_expr(through)?
+            } else if let Some((q, qpos)) = &call.qualifier {
+                let base_expr = Expr::Name {
+                    name: q.clone(),
+                    pos: *qpos,
+                };
+                let base = self.core_expr(&base_expr)?;
+                let index = match &base.ty {
+                    core::Type::Struct(s, _) => self.defs.file.structs[*s]
+                        .fields
+                        .iter()
+                        .position(|f| f.name == call.callee)?,
+                    _ => return None,
+                };
+                Term::new(
+                    Kind::Field {
+                        of: Box::new(base),
+                        name: call.callee.clone(),
+                        index,
+                    },
+                    receiver_core_ty,
+                    call.name_pos,
+                )
+            } else {
+                Term::new(
+                    Kind::Name(call.callee.clone()),
+                    receiver_core_ty,
+                    call.name_pos,
+                )
+            };
+            let arg = match call.args.as_slice() {
+                [] => Term::new(
+                    Kind::Make(Make::Tuple, Vec::new()),
+                    core::Type::Tuple(Vec::new()),
+                    call.pos,
+                ),
+                [one] => self.core_expr(&one.value)?,
+                many => {
+                    let items: Vec<Term> = many
+                        .iter()
+                        .map(|a| self.core_expr(&a.value))
+                        .collect::<Option<_>>()?;
+                    let item_tys = items.iter().map(|t| t.ty.clone()).collect();
+                    Term::new(
+                        Kind::Make(Make::Tuple, items),
+                        core::Type::Tuple(item_tys),
+                        call.pos,
+                    )
+                }
+            };
+            return Some(Term::new(
+                Kind::Call {
+                    callee: Callee::Operator(Operator::Call),
+                    args: vec![receiver, arg],
+                },
+                ty,
+                call.pos,
+            ));
+        }
         if let Some(s) = (call.qualifier.is_none())
             .then(|| self.defs.struct_at(call.name_pos, &call.callee))
             .flatten()

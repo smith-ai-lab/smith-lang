@@ -38,6 +38,7 @@ The prelude is not a module that a file imports, since its names are in scope al
 | `Order`, `Eq`, and `Ord` | `==`, `!=`, `<`, `<=`, `>`, and `>=` |
 | `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Pow`, and `Neg` | The arithmetic operators |
 | `Index` | `x[i]` |
+| `Call` | `f(x)` on a value that is not a function |
 | `boundary` | The piece of a text written `s[a..b]`, which needs it of both ends |
 | `Iterate`, and `Flow` | `loop v in x`, `break`, and `return` in one |
 | `Range` | A range written as a value, `a..b`, as [Ranges and slices](ranges.md#a-range-as-a-value) says |

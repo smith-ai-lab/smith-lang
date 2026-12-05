@@ -149,6 +149,8 @@ pub enum Operator {
     Slice,
     /// `push(xs, x)`, the list with `x` after the elements of `xs`.
     Push,
+    /// `f(arg)`, a call of a value through `Call.call`.
+    Call,
 }
 
 impl Operator {
@@ -168,6 +170,7 @@ impl Operator {
             Operator::Bytes => "bytes",
             Operator::Slice => "slice",
             Operator::Push => "push",
+            Operator::Call => "Call.call",
         }
     }
 }

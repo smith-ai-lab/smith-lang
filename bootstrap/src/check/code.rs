@@ -693,6 +693,8 @@ pub(super) fn evaluate_calls(defs: &Defs, checker: &Checker) -> Result<Vec<Splic
     let mut hygiene = 0usize;
     let mut pos_counter = 0usize;
     let pos_types = collect_pos_types(defs.file, &checker.types);
+    let call_trait_pos =
+        collect_call_trait_pos(defs.file, &checker.call_trait_calls, &checker.types);
 
     for site in &checker.code_calls {
         let owner_body = match site.owner {
@@ -707,6 +709,7 @@ pub(super) fn evaluate_calls(defs: &Defs, checker: &Checker) -> Result<Vec<Splic
             defs,
             value_calls: &checker.value_calls,
             pos_types: &pos_types,
+            call_trait_pos: &call_trait_pos,
             type_table: HashMap::new(),
             steps: 0,
             depth: 0,
@@ -817,6 +820,7 @@ struct Evaluator<'a> {
     defs: &'a Defs<'a>,
     value_calls: &'a Set<usize>,
     pos_types: &'a HashMap<Pos, Ty>,
+    call_trait_pos: &'a HashMap<Pos, (Ty, Ty)>,
     type_table: HashMap<String, Ty>,
     steps: usize,
     depth: usize,
@@ -825,6 +829,14 @@ struct Evaluator<'a> {
 }
 
 impl<'a> Evaluator<'a> {
+    fn code_kind(&self, cv: &CodeVal) -> (&'static str, String) {
+        if let [Stmt::Expr(Expr::Call(call))] = cv.stmts.as_slice()
+            && self.call_trait_pos.contains_key(&call.pos)
+        {
+            return ("call", "Call.call".to_string());
+        }
+        cv.kind.clone()
+    }
     fn tick(&mut self, pos: Pos) -> Result<(), Control> {
         self.steps += 1;
         if self.steps > MAX_STEPS {
@@ -1802,12 +1814,13 @@ impl<'a> Evaluator<'a> {
                     }
                 }
                 Val::Code(cv) => {
-                    if cv.kind.0 != name {
+                    let (kind, label) = self.code_kind(cv);
+                    if kind != name {
                         return Ok(false);
                     }
                     match inner {
                         None => Ok(true),
-                        Some(p) => self.match_pattern(p, &Val::Str(cv.kind.1.clone()), binds),
+                        Some(p) => self.match_pattern(p, &Val::Str(label), binds),
                     }
                 }
                 _ => Ok(false),
@@ -2759,6 +2772,136 @@ fn collect_pos_types(file: &File, types: &HashMap<usize, Ty>) -> HashMap<Pos, Ty
     out
 }
 
+/// Walks all functions and impl methods in `file` and records the receiver and
+/// argument types of every `Call` trait invocation keyed by its `Pos`.
+fn collect_call_trait_pos(
+    file: &File,
+    call_trait_calls: &Map<usize, Ty>,
+    types: &HashMap<usize, Ty>,
+) -> HashMap<Pos, (Ty, Ty)> {
+    let mut out = HashMap::new();
+    for f in &file.functions {
+        collect_call_trait_stmts(&f.body, call_trait_calls, types, &mut out);
+    }
+    for imp in &file.impls {
+        for f in &imp.functions {
+            collect_call_trait_stmts(&f.body, call_trait_calls, types, &mut out);
+        }
+    }
+    out
+}
+
+fn collect_call_trait_stmts(
+    stmts: &[Stmt],
+    call_trait_calls: &Map<usize, Ty>,
+    types: &HashMap<usize, Ty>,
+    out: &mut HashMap<Pos, (Ty, Ty)>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Define { value, .. } | Stmt::Destructure { value, .. } => {
+                collect_call_trait_expr(value, call_trait_calls, types, out);
+            }
+            Stmt::Assign { at, value, .. } => {
+                if let Some(pair) = at {
+                    collect_call_trait_expr(&pair.0, call_trait_calls, types, out);
+                    collect_call_trait_expr(&pair.1, call_trait_calls, types, out);
+                }
+                collect_call_trait_expr(value, call_trait_calls, types, out);
+            }
+            Stmt::Expr(e) => collect_call_trait_expr(e, call_trait_calls, types, out),
+        }
+    }
+}
+
+fn collect_call_trait_expr(
+    expr: &Expr,
+    call_trait_calls: &Map<usize, Ty>,
+    types: &HashMap<usize, Ty>,
+    out: &mut HashMap<Pos, (Ty, Ty)>,
+) {
+    match expr {
+        Expr::Call(c) => {
+            if let Some(recv_ty) = call_trait_calls.get(&addr(c)) {
+                let arg_ty = match c.args.as_slice() {
+                    [] => Some(Ty::Nothing),
+                    [one] => types.get(&addr(&one.value)).cloned(),
+                    many => many
+                        .iter()
+                        .map(|a| types.get(&addr(&a.value)).cloned())
+                        .collect::<Option<Vec<_>>>()
+                        .map(Ty::Tuple),
+                };
+                if let Some(arg_ty) = arg_ty {
+                    out.entry(c.pos)
+                        .or_insert_with(|| (recv_ty.clone(), arg_ty));
+                }
+            }
+            if let Some(t) = &c.through {
+                collect_call_trait_expr(t, call_trait_calls, types, out);
+            }
+            for a in &c.args {
+                collect_call_trait_expr(&a.value, call_trait_calls, types, out);
+            }
+        }
+        Expr::Arith { left, right, .. } => {
+            collect_call_trait_expr(left, call_trait_calls, types, out);
+            collect_call_trait_expr(right, call_trait_calls, types, out);
+        }
+        Expr::Field { of, .. } => collect_call_trait_expr(of, call_trait_calls, types, out),
+        Expr::Case {
+            payload: Some(p), ..
+        } => collect_call_trait_expr(p, call_trait_calls, types, out),
+        Expr::Tuple { items, .. } | Expr::List { items, .. } => {
+            for it in items {
+                collect_call_trait_expr(it, call_trait_calls, types, out);
+            }
+        }
+        Expr::Index { of, index, .. } => {
+            collect_call_trait_expr(of, call_trait_calls, types, out);
+            collect_call_trait_expr(index, call_trait_calls, types, out);
+        }
+        Expr::Slice { of, from, to, .. } => {
+            collect_call_trait_expr(of, call_trait_calls, types, out);
+            if let Some(f) = from {
+                collect_call_trait_expr(f, call_trait_calls, types, out);
+            }
+            if let Some(t) = to {
+                collect_call_trait_expr(t, call_trait_calls, types, out);
+            }
+        }
+        Expr::Match(m) => {
+            collect_call_trait_expr(&m.of, call_trait_calls, types, out);
+            for arm in &m.arms {
+                collect_call_trait_stmts(&arm.body, call_trait_calls, types, out);
+            }
+        }
+        Expr::Lambda(l) => collect_call_trait_stmts(&l.body, call_trait_calls, types, out),
+        Expr::Loop(l) => {
+            if let Some(r) = &l.range {
+                collect_call_trait_expr(&r.from, call_trait_calls, types, out);
+                collect_call_trait_expr(&r.to, call_trait_calls, types, out);
+            }
+            if let Some(o) = &l.over {
+                collect_call_trait_expr(&o.value, call_trait_calls, types, out);
+            }
+            collect_call_trait_stmts(&l.body, call_trait_calls, types, out);
+        }
+        Expr::For(f) => collect_call_trait_stmts(&f.round.body, call_trait_calls, types, out),
+        Expr::Return { value: Some(v), .. } => {
+            collect_call_trait_expr(v, call_trait_calls, types, out);
+        }
+        Expr::Interp { parts, .. } => {
+            for p in parts {
+                if let crate::parser::Part::Expr(e) = p {
+                    collect_call_trait_expr(e, call_trait_calls, types, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_pos_types_stmts(stmts: &[Stmt], types: &HashMap<usize, Ty>, out: &mut HashMap<Pos, Ty>) {
     for stmt in stmts {
         match stmt {
@@ -3076,6 +3219,17 @@ impl<'a> Evaluator<'a> {
                 Some((params, sig.gives.clone(), func.body.clone()))
             }
             Expr::Call(c) => {
+                if let Some((recv_ty, arg_ty)) = self.call_trait_pos.get(&c.pos) {
+                    return self.resolve_call_trait_impl(recv_ty, arg_ty);
+                }
+                if c.qualifier.as_ref().is_some_and(|(q, _)| q == "Call")
+                    && c.callee == "call"
+                    && c.args.len() == 2
+                {
+                    let recv_ty = self.pos_types.get(&c.args[0].value.pos())?;
+                    let arg_ty = self.pos_types.get(&c.args[1].value.pos())?;
+                    return self.resolve_call_trait_impl(recv_ty, arg_ty);
+                }
                 if c.qualifier.is_some()
                     || c.through.is_some()
                     || self
@@ -3093,6 +3247,35 @@ impl<'a> Evaluator<'a> {
             }
             _ => None,
         }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn resolve_call_trait_impl(
+        &self,
+        recv_ty: &Ty,
+        arg_ty: &Ty,
+    ) -> Option<(Vec<(String, Ty)>, Ty, Vec<Stmt>)> {
+        let k = self.defs.call;
+        let types = vec![recv_ty.clone(), arg_ty.clone(), Ty::Unknown];
+        let Found::Yes(all, traits::By::Impl(im, _)) =
+            self.defs
+                .find(k, &types, &Scope::default(), &mut Vec::new())
+        else {
+            return None;
+        };
+        let info = self.defs.impls[im].as_ref()?;
+        let fi = traits::trait_function(&self.defs.file.traits[k], "call")?;
+        let m = info.fns[fi]?;
+        let func = &self.defs.file.impls[im].functions[m];
+        let sig = &self.defs.trait_sigs[k][fi];
+        let params: Vec<(String, Ty)> = func
+            .params
+            .iter()
+            .zip(sig.params.iter())
+            .map(|(p, (_, t))| (p.name.clone(), t.subst(&all)))
+            .collect();
+        let ret = all[2].clone();
+        Some((params, ret, func.body.clone()))
     }
 
     fn expect_code(
@@ -3144,11 +3327,11 @@ impl<'a> Evaluator<'a> {
         match c.callee.as_str() {
             "__code_kind" => {
                 let cv = self.expect_code(&c.args[0].value, env)?;
-                Ok(Val::Str(cv.kind.0.to_string()))
+                Ok(Val::Str(self.code_kind(&cv).0.to_string()))
             }
             "__code_label" => {
                 let cv = self.expect_code(&c.args[0].value, env)?;
-                Ok(Val::Str(cv.kind.1))
+                Ok(Val::Str(self.code_kind(&cv).1))
             }
             "__code_type" => {
                 let cv = self.expect_code(&c.args[0].value, env)?;
@@ -3265,7 +3448,46 @@ impl<'a> Evaluator<'a> {
                             )));
                         }
                         Expr::Call(call) => {
-                            if call.qualifier.is_none()
+                            if self.call_trait_pos.contains_key(&call.pos) {
+                                let recv = if let Some(through) = &call.through {
+                                    (**through).clone()
+                                } else if let Some((q, qpos)) = &call.qualifier {
+                                    Expr::Field {
+                                        of: Box::new(Expr::Name {
+                                            name: q.clone(),
+                                            pos: *qpos,
+                                        }),
+                                        name: call.callee.clone(),
+                                        pos: call.name_pos,
+                                    }
+                                } else {
+                                    Expr::Name {
+                                        name: call.callee.clone(),
+                                        pos: call.name_pos,
+                                    }
+                                };
+                                let arg = match call.args.as_slice() {
+                                    [] => Expr::Tuple {
+                                        pos: call.pos,
+                                        items: Vec::new(),
+                                    },
+                                    [one] => one.value.clone(),
+                                    many => Expr::Tuple {
+                                        pos: call.pos,
+                                        items: many.iter().map(|a| a.value.clone()).collect(),
+                                    },
+                                };
+                                out.push(Val::Code(CodeVal::from_expr(
+                                    recv,
+                                    self.defs,
+                                    self.value_calls,
+                                )));
+                                out.push(Val::Code(CodeVal::from_expr(
+                                    arg,
+                                    self.defs,
+                                    self.value_calls,
+                                )));
+                            } else if call.qualifier.is_none()
                                 && call.through.is_none()
                                 && let Some(f) = self.defs.function(call.name_pos, &call.callee)
                             {

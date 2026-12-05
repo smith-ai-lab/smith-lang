@@ -227,6 +227,7 @@ impl<'a> Machine<'a> {
                     Operator::Greater => truth(x > y),
                     Operator::GreaterEqual => truth(x >= y),
                     Operator::Equal => truth(x == y),
+                    Operator::Call => Err(Failure::Stuck("a call of Call.call".to_string())),
                     Operator::Index
                     | Operator::Size
                     | Operator::Bytes
