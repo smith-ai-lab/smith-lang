@@ -2751,8 +2751,11 @@ impl<'a> Walk<'a> {
             self.spend(st, &f.name, call.pos);
         }
         let written = super::written_name(&call.callee);
+        let is_device =
+            call.qualifier.is_none() && super::effects_with_and_try::is_device_call(defs, call);
         let handler_body = call.qualifier.is_none()
             && (super::effects_with_and_try::is_arena_call(defs, call)
+                || is_device
                 || defs.effect_def_at(call.name_pos, &call.callee).is_some()
                 || super::frames::is_frame_call(call)
                 // The work of a child runs once, after the call has moved on,
@@ -2804,7 +2807,10 @@ impl<'a> Walk<'a> {
             }
         }
         Self::record_borrows(st, &call_holder, &arg_borrows);
-        for arg in &call.args {
+        for (arg_ix, arg) in call.args.iter().enumerate() {
+            if is_device && arg_ix == 0 {
+                continue;
+            }
             let ix = match (&arg.name, params) {
                 (Some((n, _)), Some(ps)) => ps.iter().position(|p| p.name == *n),
                 (None, Some(ps)) if arg.after => {

@@ -2218,6 +2218,7 @@ impl<'a> Lowering<'a> {
                 Callee::Value => self.call_value(out, call, env),
                 Callee::Handle(effect) => self.handle(out, expr, call, effect, env),
                 Callee::Arena => self.arena(out, expr, call, env),
+                Callee::Device => self.device(out, expr, call, env),
                 Callee::Unknown => {
                     if code::is_code_expr(call) || code::is_run_expr(call) {
                         self.errors.push(Error::new(

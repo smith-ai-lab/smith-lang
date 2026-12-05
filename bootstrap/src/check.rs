@@ -67,7 +67,7 @@ use crate::parser::{
 };
 use effects_with_and_try::{
     BUILT, BUILT_IN_EFFECTS, ComptimeSite, Effect, LIBRARY_EFFECTS, check_groups, declarations,
-    is_arena_call, is_comptime_immutable, provided_by, resolve_effect_index,
+    is_arena_call, is_comptime_immutable, is_device_call, provided_by, resolve_effect_index,
 };
 use lists_and_text::{as_read, is_freeze, is_push, is_utf8};
 use match_and_patterns::{pattern_names, pattern_types_in};
@@ -4089,6 +4089,7 @@ fn run_checker<'a>(
             checker.recursion(k, &mut Set::default(), &mut Set::default());
         }
     }
+    checker.check_gpu_scopes(reached);
     checker
 }
 
@@ -7743,6 +7744,8 @@ enum Callee {
     /// `alloc`, called with the body to run, which gives the body a fresh
     /// arena that is freed whole when it ends.
     Arena,
+    /// `device(gpu)`, called with the body to run on a GPU device.
+    Device,
     /// A call whose target is unsettled because a `hole(name)` left a type
     /// unknown.
     Unknown,
@@ -8299,6 +8302,9 @@ impl<'a> Typed<'a> {
                 if is_arena_call(defs, call) {
                     return Callee::Arena;
                 }
+                if is_device_call(defs, call) {
+                    return Callee::Device;
+                }
                 let Some(found) = defs.trait_fns_at(call.name_pos, name).next() else {
                     return Callee::Unknown;
                 };
@@ -8374,6 +8380,7 @@ impl<'a> Typed<'a> {
             | Callee::Boundary
             | Callee::Handle(_)
             | Callee::Arena
+            | Callee::Device
             | Callee::Unknown
             | Callee::Float
             | Callee::Narrow(_) => Vec::new(),
@@ -8632,6 +8639,7 @@ impl<'a> Checker<'a> {
             kernel_calls: Vec::new(),
             invariant: false,
             fors: 0,
+            in_gpu: 0,
             ensuring: false,
             unused_effects: Vec::new(),
             holes: Vec::new(),
@@ -8800,6 +8808,9 @@ struct Checker<'a> {
     /// How many `for`s the expression being checked is in, whose blocks may
     /// need no effect but `alloc`.
     fors: usize,
+    /// How many `with device(gpu)` scopes the expression being checked is in,
+    /// whose bodies may carry no effects.
+    in_gpu: usize,
     /// Whether an `ensures` is being checked, where `old` may be written.
     ensuring: bool,
     /// The effects a function lists that nothing in its body needs: the place

@@ -211,7 +211,7 @@ fn calls_of_functions_with_effects(g: &mut Gen) -> File {
             let effect = match g.below(4) {
                 0 | 1 if built != "none" => built,
                 0 => "consol",
-                1 => "Gpu",
+                1 => "Exec",
                 2 => "Ui",
                 _ => "consol",
             };
@@ -219,7 +219,7 @@ fn calls_of_functions_with_effects(g: &mut Gen) -> File {
                 file.mistake(effect, format!("`{effect}` effect is already listed"));
             } else if effect == "consol" {
                 file.mistake(effect, "no effect named `consol`");
-            } else if effect == "Gpu" || effect == "Ui" {
+            } else if effect == "Exec" || effect == "Ui" {
                 file.mistake(effect, format!("the `{effect}` effect is not supported yet"));
             } else {
                 file.push(effect);

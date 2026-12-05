@@ -8,7 +8,7 @@ use crate::parser::{EffectDef, is_operation};
 pub(super) const LIBRARY_EFFECTS: &[&str] = &["Fs", "Net", "Tasks", "Time", "Ui"];
 
 /// The effects the compiler builds.
-pub(super) const BUILT: &[&str] = &["Console", "Alloc", "Diverge"];
+pub(super) const BUILT: &[&str] = &["Console", "Alloc", "Diverge", "Gpu"];
 
 /// The effects built into the compiler.
 pub(super) const BUILT_IN_EFFECTS: &[&str] = &["Alloc", "Gpu", "Diverge", "Exec"];
@@ -252,6 +252,17 @@ pub(super) fn is_arena_call(defs: &Defs, call: &Call) -> bool {
     written_name(&call.callee) == "Alloc"
         && defs.effect_at(call.name_pos, &call.callee).is_none()
         && defs.function(call.name_pos, &call.callee).is_none()
+}
+
+/// Whether a call is `device(gpu)` (from `with device(gpu)`), built into the
+/// compiler when no function, struct, or effect in scope shadows `device`.
+pub(super) fn is_device_call(defs: &Defs, call: &Call) -> bool {
+    call.qualifier.is_none()
+        && call.through.is_none()
+        && written_name(&call.callee) == "device"
+        && defs.effect_at(call.name_pos, &call.callee).is_none()
+        && defs.function(call.name_pos, &call.callee).is_none()
+        && defs.struct_at(call.name_pos, &call.callee).is_none()
 }
 
 /// The signature of a call of `Alloc`: the body to run, which may carry
@@ -754,6 +765,17 @@ impl<'a> Checker<'a> {
     /// Checks a call of the name of an effect, which handles it: the lambdas
     /// for the operations and the body, which gives what the call gives.
     pub(super) fn handler_call(&mut self, body: &mut Body<'a>, call: &Call, effect: usize) -> Ty {
+        if self.in_gpu > 0 {
+            self.errors.push(Error::new(
+                call.pos,
+                format!(
+                    "`with device(gpu)` allows no effects or handlers, and `{}` handles an effect",
+                    written_name(&call.callee)
+                ),
+            ));
+            self.refusals += 1;
+            return self.unknown_call(body, call);
+        }
         // A handler of `Tasks` is written in `std/`: one that a program writes
         // could give `finish` a number that no `start` gave, drop a frame, or
         // give one child's frame for another's number.
@@ -846,9 +868,92 @@ impl<'a> Checker<'a> {
     /// Checks a call of `alloc`, which handles it with a fresh arena for the
     /// body.
     pub(super) fn arena_call(&mut self, body: &mut Body<'a>, call: &Call) -> Ty {
+        if self.in_gpu > 0 {
+            self.errors.push(Error::new(
+                call.pos,
+                "`with device(gpu)` allows no `Alloc` or arena",
+            ));
+            self.refusals += 1;
+            return self.unknown_call(body, call);
+        }
         let signature = arena_signature();
         let sol = self.arguments(body, call, &signature, false, None, None);
         signature.gives.solved(&sol)
+    }
+
+    /// Checks `with device(gpu)`: requires the `Gpu` effect on the enclosing
+    /// function, validates `gpu` and the body block, and checks the body under
+    /// `self.in_gpu > 0` so no effects are permitted inside.
+    pub(super) fn device_call(&mut self, body: &mut Body<'a>, call: &Call, want: &Want) -> Ty {
+        self.needs_named(body, "Gpu", call.pos, "`device(gpu)`");
+        let Some(first) = call.args.first() else {
+            self.errors.push(
+                Error::new(call.pos, "`device` takes `gpu`").with_fix("write `with device(gpu)`"),
+            );
+            return Ty::Unknown;
+        };
+        let is_gpu_name = first.name.is_none()
+            && first.mutable.is_none()
+            && first.take.is_none()
+            && matches!(&first.value, Expr::Name { name, .. } if name == "gpu");
+        if !is_gpu_name {
+            self.errors.push(
+                Error::new(first.value.pos(), "`device` takes `gpu`")
+                    .with_fix("write `with device(gpu)`"),
+            );
+            return Ty::Unknown;
+        }
+        if call.args.len() < 2 {
+            self.errors.push(
+                Error::new(
+                    call.pos,
+                    "`device(gpu)` takes a block, as `with device(gpu)`",
+                )
+                .with_fix("write `with device(gpu)`"),
+            );
+            return Ty::Unknown;
+        }
+        if call.args.len() > 2 {
+            self.errors.push(
+                Error::new(
+                    call.args[2].value.pos(),
+                    "`device(gpu)` takes no extra arguments",
+                )
+                .with_fix("write `with device(gpu)`"),
+            );
+            return Ty::Unknown;
+        }
+        let Expr::Lambda(l) = &call.args[1].value else {
+            self.errors.push(
+                Error::new(
+                    call.args[1].value.pos(),
+                    "`device(gpu)` takes a block with no parameters",
+                )
+                .with_fix("write `with device(gpu)`"),
+            );
+            return Ty::Unknown;
+        };
+        if !l.params.is_empty() {
+            self.errors.push(
+                Error::new(l.pos, "`device(gpu)` takes a block with no parameters")
+                    .with_fix("write `with device(gpu)`"),
+            );
+            return Ty::Unknown;
+        }
+        let result_want = match want {
+            Want::Ty(t) => t.clone(),
+            Want::Unused => Ty::Nothing,
+            Want::Proof => Ty::Proof,
+            Want::Any => Ty::Unknown,
+        };
+        self.in_gpu += 1;
+        let fn_ty = self.lambda(body, l, &[result_want], false);
+        self.in_gpu -= 1;
+        self.types.insert(addr(&call.args[1].value), fn_ty.clone());
+        match fn_ty {
+            Ty::Fn(mut items) => items.pop().unwrap_or(Ty::Unknown),
+            _ => Ty::Unknown,
+        }
     }
 
     /// Refuses a child that assigns a `mut` of the function it is written in:
@@ -1012,6 +1117,17 @@ impl<'a> Checker<'a> {
                 )
                 .with_fix("do it in `main`, which lists its effects"),
             );
+            return;
+        }
+        // Code inside `with device(gpu)` may carry no effects (no `Alloc` or I/O).
+        if self.in_gpu > 0 {
+            let written = self.defs.effect_written_in(pos, effect);
+            self.errors.push(Error::new(
+                pos,
+                format!(
+                    "`with device(gpu)` allows no effects, and {what} needs the `{written}` effect"
+                ),
+            ));
             return;
         }
         // The rounds of a `for` have no order, and an effect has one.
@@ -1386,6 +1502,7 @@ fn expr_is_comptime_safe(defs: &Defs, expr: &Expr, visited: &mut Set<usize>) -> 
                 || is_ending_call(call, "__eprint")
                 || is_ending_call(call, "__end")
                 || is_arena_call(defs, call)
+                || is_device_call(defs, call)
             {
                 return false;
             }
@@ -1517,7 +1634,8 @@ impl<'a> Checker<'a> {
         type_args: &[Ty],
         errors_before: usize,
     ) -> bool {
-        if self.errors.len() != errors_before
+        if self.in_gpu > 0
+            || self.errors.len() != errors_before
             || body.default.is_some()
             || body.contract
             || sig.mutable.iter().any(|&m| m)
@@ -1591,4 +1709,383 @@ impl<'a> Checker<'a> {
             &format!("`{}`", written_name(&call.callee)),
         );
     }
+
+    /// Checks every `with device(gpu)` scope in `reached` for GPU-eligibility:
+    /// - only fixed-size data (no `List`, `Slice`, `str`, or recursive types),
+    ///   directly or transitively in called functions;
+    /// - no non-tail recursion (direct or mutual), directly or transitively;
+    /// - no hidden arenas, effect handlers, or system calls in called functions.
+    pub(super) fn check_gpu_scopes(&mut self, reached: &[Item]) {
+        let defs = self.defs;
+        for &item in reached {
+            match item {
+                Item::Fn(f) if !defs.is_operation(f) => {
+                    let body = &defs.file.functions[f].body;
+                    let scope = &defs.signatures[f].scope;
+                    self.scan_gpu_scopes(body, Some(f), scope);
+                }
+                Item::Impl(i) => {
+                    if let Some(info) = &defs.impls[i] {
+                        for (fi, at) in info.fns.iter().enumerate() {
+                            if at.is_some() {
+                                let view = defs.view(Template::Impl(i, fi));
+                                self.scan_gpu_scopes(&view.f.body, None, view.scope);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Finds `with device(gpu)` calls in `stmts` and checks each scope's body.
+    fn scan_gpu_scopes(&mut self, stmts: &[Stmt], owner: Option<usize>, scope: &Scope) {
+        let defs = self.defs;
+        for e in exprs(values(stmts)) {
+            let Expr::Call(call) = e else {
+                continue;
+            };
+            if !is_device_call(defs, call) || call.args.len() != 2 {
+                continue;
+            }
+            let Expr::Lambda(l) = &call.args[1].value else {
+                continue;
+            };
+            if !l.params.is_empty() {
+                continue;
+            }
+            self.check_gpu_body(&l.body, owner, scope);
+        }
+    }
+
+    /// Checks the direct body of a `with device(gpu)` scope and all functions
+    /// transitively called from it.
+    fn check_gpu_body(&mut self, stmts: &[Stmt], owner: Option<usize>, scope: &Scope) {
+        let defs = self.defs;
+        let mut reported_dynamic = false;
+        let mut checked_callees: Vec<(Pos, usize)> = Vec::new();
+        for e in exprs(values(stmts)) {
+            if !reported_dynamic
+                && let Some(ty) = self.types.get(&addr(e))
+                && let Some(reason) = dynamic_type_reason(defs, ty)
+            {
+                reported_dynamic = true;
+                let desc = defs.describe(ty, scope);
+                self.errors.push(Error::new(
+                    e.pos(),
+                    format!(
+                        "`with device(gpu)` allows only fixed-size data, and `{desc}` is not fixed-size ({reason})"
+                    ),
+                ));
+            }
+            if let Some(&g) = self.fn_values.get(&addr(e)) {
+                checked_callees.push((e.pos(), g));
+            }
+            let Expr::Call(call) = e else {
+                continue;
+            };
+            if is_device_call(defs, call)
+                || is_arena_call(defs, call)
+                || self.value_calls.contains(&addr(call))
+                || self.call_trait_calls.contains_key(&addr(call))
+            {
+                continue;
+            }
+            let callee = self.named_calls.get(&addr(call)).copied().or_else(|| {
+                call.qualifier
+                    .is_none()
+                    .then(|| defs.function(call.name_pos, &call.callee))
+                    .flatten()
+            });
+            if let Some(f) = callee {
+                checked_callees.push((call.pos, f));
+                let mut default_calls = Vec::new();
+                defs.defaults_called(call, &mut Vec::new(), &mut default_calls, &mut Vec::new());
+                for dc in default_calls {
+                    if dc.qualifier.is_none()
+                        && let Some(df) = defs.function(dc.name_pos, &dc.callee)
+                    {
+                        checked_callees.push((call.pos, df));
+                    }
+                }
+            }
+        }
+        let mut seen_at_scope: Set<usize> = Set::default();
+        for (call_pos, callee) in checked_callees {
+            if Some(callee) == owner {
+                let name = written_name(&defs.file.functions[callee].name);
+                self.errors.push(Error::new(
+                    call_pos,
+                    format!(
+                        "`with device(gpu)` allows only tail recursion, and `{name}` calls itself non-tail-recursively"
+                    ),
+                ));
+                continue;
+            }
+            if defs.is_operation(callee)
+                || of_prelude(defs.file.functions[callee].pos)
+                || !seen_at_scope.insert(callee)
+            {
+                continue;
+            }
+            self.check_gpu_callee(call_pos, callee);
+        }
+    }
+
+    /// Transitively checks a function `root` called from inside `with device(gpu)`
+    /// for dynamic types, non-tail recursion (direct or mutual), and hidden
+    /// arenas, handlers, or system calls.
+    fn check_gpu_callee(&mut self, call_pos: Pos, root: usize) {
+        let mut visited: Set<usize> = Set::default();
+        let mut path: Vec<(usize, Pos)> = Vec::new();
+        let mut reported = GpuCalleeReported::default();
+        self.walk_gpu_callee(call_pos, root, root, &mut visited, &mut path, &mut reported);
+    }
+
+    fn walk_gpu_callee(
+        &mut self,
+        call_pos: Pos,
+        root: usize,
+        f: usize,
+        visited: &mut Set<usize>,
+        path: &mut Vec<(usize, Pos)>,
+        reported: &mut GpuCalleeReported,
+    ) {
+        let defs = self.defs;
+        if defs.is_operation(f) || of_prelude(defs.file.functions[f].pos) {
+            return;
+        }
+        visited.insert(f);
+        let func = &defs.file.functions[f];
+        let sig = &defs.signatures[f];
+        let via = |target: usize| -> String {
+            let root_name = written_name(&defs.file.functions[root].name);
+            let target_name = written_name(&defs.file.functions[target].name);
+            if target == root {
+                format!("`{root_name}`")
+            } else {
+                format!("`{root_name}` calls `{target_name}`, which")
+            }
+        };
+
+        // 1. Check parameter and return types of `f` for dynamic data.
+        if !reported.dynamic {
+            let sig_types = sig
+                .params
+                .iter()
+                .map(|(_, t)| t)
+                .chain(std::iter::once(&sig.gives));
+            for ty in sig_types {
+                if let Some(reason) = dynamic_type_reason(defs, ty) {
+                    reported.dynamic = true;
+                    let desc = defs.describe(ty, &sig.scope);
+                    let subj = via(f);
+                    self.errors.push(Error::new(
+                        call_pos,
+                        format!(
+                            "`with device(gpu)` allows only fixed-size data, and {subj} uses `{desc}` ({reason})"
+                        ),
+                    ));
+                    break;
+                }
+            }
+        }
+
+        // 2. Walk `f`'s body for dynamic types, arenas/handlers/system calls,
+        // and outgoing calls for recursion and transitive checks.
+        let tails = super::functions_calls_and_lambdas::tail_positions(func);
+        let mut outgoing: Vec<(Pos, usize)> = Vec::new();
+        for e in exprs(values(&func.body)) {
+            if !reported.dynamic
+                && let Some(ty) = self.types.get(&addr(e))
+                && let Some(reason) = dynamic_type_reason(defs, ty)
+            {
+                reported.dynamic = true;
+                let desc = defs.describe(ty, &sig.scope);
+                let subj = via(f);
+                self.errors.push(Error::new(
+                    call_pos,
+                    format!(
+                        "`with device(gpu)` allows only fixed-size data, and {subj} uses `{desc}` ({reason})"
+                    ),
+                ));
+            }
+            if let Some(&g) = self.fn_values.get(&addr(e)) {
+                outgoing.push((e.pos(), g));
+            }
+            let Expr::Call(call) = e else {
+                continue;
+            };
+            if is_arena_call(defs, call) {
+                if !reported.arena {
+                    reported.arena = true;
+                    let subj = via(f);
+                    self.errors.push(Error::new(
+                        call_pos,
+                        format!(
+                            "`with device(gpu)` allows no `Alloc` or arena, and {subj} opens an arena"
+                        ),
+                    ));
+                }
+                continue;
+            }
+            if call.qualifier.is_none()
+                && defs.effect_def_at(call.name_pos, &call.callee).is_some()
+                && defs.function(call.name_pos, &call.callee).is_none()
+            {
+                if !reported.handler {
+                    reported.handler = true;
+                    let subj = via(f);
+                    self.errors.push(Error::new(
+                        call_pos,
+                        format!(
+                            "`with device(gpu)` allows no effects or handlers, and {subj} handles `{}`",
+                            written_name(&call.callee)
+                        ),
+                    ));
+                }
+                continue;
+            }
+            if is_kernel(call)
+                || super::frames::kind(call).is_some()
+                || is_ending_call(call, "__eprint")
+                || is_ending_call(call, "__end")
+            {
+                if !reported.system {
+                    reported.system = true;
+                    let subj = via(f);
+                    self.errors.push(Error::new(
+                        call_pos,
+                        format!(
+                            "`with device(gpu)` allows no I/O or system calls, and {subj} calls `{}`",
+                            written_name(&call.callee)
+                        ),
+                    ));
+                }
+                continue;
+            }
+            if self.value_calls.contains(&addr(call))
+                || self.call_trait_calls.contains_key(&addr(call))
+            {
+                continue;
+            }
+            let callee = self.named_calls.get(&addr(call)).copied().or_else(|| {
+                call.qualifier
+                    .is_none()
+                    .then(|| defs.function(call.name_pos, &call.callee))
+                    .flatten()
+            });
+            if let Some(next) = callee {
+                outgoing.push((call.pos, next));
+                let mut default_calls = Vec::new();
+                defs.defaults_called(call, &mut Vec::new(), &mut default_calls, &mut Vec::new());
+                for dc in default_calls {
+                    if dc.qualifier.is_none()
+                        && let Some(df) = defs.function(dc.name_pos, &dc.callee)
+                    {
+                        outgoing.push((call.pos, df));
+                    }
+                }
+            }
+        }
+
+        for (edge_pos, next) in outgoing {
+            if next == f {
+                if !reported.recursion && !tails.contains(&edge_pos) {
+                    reported.recursion = true;
+                    let subj = via(f);
+                    self.errors.push(Error::new(
+                        call_pos,
+                        format!(
+                            "`with device(gpu)` allows only tail recursion, and {subj} has a non-tail recursive call"
+                        ),
+                    ));
+                }
+            } else if let Some(start) = path.iter().position(|(m, _)| *m == next) {
+                if !reported.recursion {
+                    let non_tail = !tails.contains(&edge_pos)
+                        || path[start..].iter().any(|&(m, p)| {
+                            !super::functions_calls_and_lambdas::tail_positions(
+                                &defs.file.functions[m],
+                            )
+                            .contains(&p)
+                        });
+                    if non_tail {
+                        reported.recursion = true;
+                        let subj = via(f);
+                        self.errors.push(Error::new(
+                            call_pos,
+                            format!(
+                                "`with device(gpu)` allows only tail recursion, and {subj} has non-tail mutual recursion"
+                            ),
+                        ));
+                    }
+                }
+            } else if !visited.contains(&next) {
+                path.push((f, edge_pos));
+                self.walk_gpu_callee(call_pos, root, next, visited, path, reported);
+                path.pop();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct GpuCalleeReported {
+    dynamic: bool,
+    recursion: bool,
+    arena: bool,
+    handler: bool,
+    system: bool,
+}
+
+/// If `ty` is not fixed-size (holds `List`, `Slice`, `str`, or a recursive
+/// struct/enum), returns a short description of why.
+fn dynamic_type_reason(defs: &Defs, ty: &Ty) -> Option<&'static str> {
+    fn check(defs: &Defs, ty: &Ty, seen: &mut Vec<(usize, bool)>) -> Option<&'static str> {
+        if defs.is_proof_ty(ty) {
+            return None;
+        }
+        match ty {
+            Ty::List(_) => Some("`List` has a dynamic size"),
+            Ty::Slice(_) => Some("`Slice` has a dynamic size"),
+            Ty::Text => Some("`str` has a dynamic size"),
+            Ty::Int(_)
+            | Ty::Float(_)
+            | Ty::Nothing
+            | Ty::Proof
+            | Ty::Param(_)
+            | Ty::Fn(_)
+            | Ty::Named(_)
+            | Ty::Flex(_)
+            | Ty::Unknown => None,
+            Ty::Array(args, _) | Ty::Matrix(args, _) | Ty::Tuple(args) => {
+                args.iter().find_map(|t| check(defs, t, seen))
+            }
+            Ty::Struct(s, args) => {
+                if seen.contains(&(*s, true)) {
+                    return Some("a recursive type has a dynamic size");
+                }
+                seen.push((*s, true));
+                let found = defs.fields[*s]
+                    .iter()
+                    .find_map(|f| check(defs, &f.subst(args), seen));
+                seen.pop();
+                found
+            }
+            Ty::Enum(e, args) => {
+                if seen.contains(&(*e, false)) {
+                    return Some("a recursive type has a dynamic size");
+                }
+                seen.push((*e, false));
+                let found = defs.cases[*e]
+                    .iter()
+                    .find_map(|c| c.as_ref().and_then(|p| check(defs, &p.subst(args), seen)));
+                seen.pop();
+                found
+            }
+        }
+    }
+    check(defs, ty, &mut Vec::new())
 }

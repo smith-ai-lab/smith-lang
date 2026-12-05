@@ -742,7 +742,11 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        if all_comptime && self.errors.len() == errors_before && !self.body_has_alloc(body) {
+        if all_comptime
+            && self.in_gpu == 0
+            && self.errors.len() == errors_before
+            && !self.body_has_alloc(body)
+        {
             body.comptime_known.insert(expr_addr);
             if !matches!(body.numbers, Numbers::Finding(_)) && self.solve.is_none() {
                 self.comptime_known.insert(expr_addr);

@@ -1516,7 +1516,7 @@ fn file_with_check_errors(g: &mut Gen) -> (String, Vec<(Pos, String)>) {
         let mut unknown = false;
         for i in 0..g.below(4) {
             source.push_str(if i == 0 { " <" } else { ", " });
-            let effect = *g.pick(&["Console", "Gpu", "Alloc", "consol", "Ui"]);
+            let effect = *g.pick(&["Console", "Exec", "Alloc", "consol", "Ui"]);
             let at = pos_after(&source);
             source.push_str(effect);
             if listed.contains(&effect) {

@@ -1686,6 +1686,9 @@ impl<'a> Checker<'a> {
         if is_arena_call(defs, call) {
             return self.arena_call(body, call);
         }
+        if is_device_call(defs, call) {
+            return self.device_call(body, call, want);
+        }
         // A name that holds the function `g` by the type `g` is called as `g` is.
         let name = match through {
             Some(g) => written_name(&defs.file.functions[g].name),
@@ -2873,7 +2876,7 @@ impl<'a> Checker<'a> {
 /// Where the calls are in the body of `f` that are the last thing it does: the
 /// call it ends with, the calls the blocks of its last `if` or `match` end
 /// with, and the call a `return` gives.
-fn tail_positions(f: &Function) -> Vec<Pos> {
+pub(super) fn tail_positions(f: &Function) -> Vec<Pos> {
     let mut out = Vec::new();
     tail_calls(&f.body, &mut out);
     for e in exprs(values(&f.body)) {
