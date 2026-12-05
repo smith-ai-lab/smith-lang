@@ -11,6 +11,7 @@ built:
   - "`|>`: left-associative pipe operator at lowest binary precedence, continuing across line breaks before or after `|>`, with a call on its right (including a call with a trailing lambda)"
   - "`lambda`: brace lambdas `{ lambda_arg { \",\" lambda_arg } \"->\" { stmt } }` alongside `fn(...) [-> type] { ... }` and zero-arg `{ ... }`, with `_` and `take` or `mut` parameter annotations"
   - "`case_name` and `code` patterns: `.fn`, `.match`, `.for`, and `.loop` accepted as enum case names, and `code { ... }` patterns in `match` arms"
+  - "`??`: right-associative fallback operator over `Try` sitting below `or` and above `|>`, allowing `return [ expr ]` or `break` as its right side"
 ---
 
 # Smith grammar
@@ -39,6 +40,7 @@ Operators bind more tightly further down the table.
 | Operators | Associativity |
 | --- | --- |
 | `|>` | left |
+| `??` | right |
 | `or` | left |
 | `and` | left |
 | `not` | prefix |
@@ -50,7 +52,7 @@ Operators bind more tightly further down the table.
 | `^` | right |
 | call, index, `.` | left |
 
-`not` covers the whole comparison that follows it, so `not a < b` means `not (a < b)`. `|>` requires a call on its right and passes its left side as that call's first positional argument, as [Operators](language/operators.md#the-pipe-operator) says. The EBNF below gives the forms an expression can take, and this table alone says how its operators group.
+`not` covers the whole comparison that follows it, so `not a < b` means `not (a < b)`. `|>` requires a call on its right and passes its left side as that call's first positional argument, as [Operators](language/operators.md#the-pipe-operator) says. `??` groups to the right below `or`, evaluates its right side lazily only when `Try.split` of its left side stops, and also accepts `return [ expr ]` or `break` as its right side, as [`try`](language/try.md#a-fallback-value) says. The EBNF below gives the forms an expression can take, and this table alone says how its operators group.
 
 ## EBNF
 

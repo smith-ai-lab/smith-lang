@@ -1118,7 +1118,7 @@ fn is_statement(e: &Expr) -> bool {
             Form::Not | Form::And | Form::Or => true,
             Form::Match => matches!(&m.of, Expr::Call(c)
                 if c.qualifier.as_ref().is_some_and(|(q, _)| q == "Ord") && c.callee == "compare"),
-            Form::If { .. } | Form::Try => false,
+            Form::If { .. } | Form::Try | Form::Fallback => false,
         },
         Expr::Call(c) => c.qualifier.as_ref().is_some_and(|(q, _)| q == "Eq") && c.callee == "eq",
         _ => false,

@@ -2332,6 +2332,7 @@ impl<'a> Checker<'a> {
                 return ty;
             }
         }
+        let in_fallback_split = std::mem::replace(&mut self.in_fallback_split, false);
         let outer = std::mem::replace(&mut self.no_impl, false);
         let refused = self.refusals;
         let mistakes = self.errors.len();
@@ -2386,6 +2387,52 @@ impl<'a> Checker<'a> {
                 if t.is_none() && !out {
                     *t = w;
                 }
+            }
+        }
+        // For `a ?? b`, `Try.split(a)` discards the `.stop` value, so `R` is
+        // not constrained by the enclosing function's return type. Pick `R = C`
+        // when `Try[C, C, _]` exists (covering `Option`, `Result`, `Flow`, and
+        // same-type custom `Try` impls), or any `R` from an in-scope bound or
+        // matching `Try` impl.
+        if in_fallback_split
+            && sol.len() >= 2
+            && sol[1].is_none()
+            && let Some(c_ty) = sol[0].clone()
+        {
+            let c_conc = c_ty.concrete();
+            if matches!(
+                defs.find(
+                    k,
+                    &[c_conc.clone(), c_conc.clone(), Ty::Unknown],
+                    body.scope,
+                    &mut Vec::new()
+                ),
+                Found::Yes(..)
+            ) {
+                sol[1] = Some(c_ty);
+            } else if let Some(req) = body
+                .scope
+                .requires
+                .iter()
+                .find(|r| r.of == k && r.types.len() >= 2 && agrees(&r.types[0], &c_conc))
+            {
+                sol[1] = Some(req.types[1].clone());
+            } else if let Some(fitted) =
+                defs.fitting(k, &[c_conc.clone(), Ty::Unknown, Ty::Unknown])
+                && fitted.len() >= 2
+                && !fitted[1].unknown()
+            {
+                sol[1] = Some(fitted[1].clone());
+            } else {
+                self.errors.push(Error::new(
+                    call.pos,
+                    format!(
+                        "there is no implementation of `Try` for `{}`",
+                        defs.text(&c_conc, body.scope)
+                    ),
+                ));
+                self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], mistakes);
+                return Ty::Unknown;
             }
         }
         // A type an argument names that is not known is that of a mistake

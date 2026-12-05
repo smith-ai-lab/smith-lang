@@ -9,6 +9,7 @@ built:
   - "`try` of a step whose failure converts to the failure of the function: the `impl` of `Try` for two `Result`s whose failures differ, with `requires Convert[E, F]`, in the prelude, so that a function gathers the failures of its steps into one enum, and a step whose failure has no `Convert` is refused with the words above"
   - "`Try` with the one function `split`, which gives a `Flow`, and `Flow` with its two type parameters"
   - "a `Result` that a statement gives and nothing uses is refused, with the fix that writes `try`, matches on it, or writes `_ =` before it"
+  - "`a ?? b`: right-associative fallback over any `Try` type (`Option`, `Result`, `Flow`, and custom `Try` types), desugaring to `match Try.split(a) { .go(v) { v } .stop(_) { b } }` with lazy right-hand evaluation and diverging `return` or `break` right sides"
 ---
 
 # `try`
@@ -262,6 +263,53 @@ Without a `Convert` from the step's failure to the function's, there is no such 
 
 Only `try` converts. A function's own result is written out, as `.ok(p)` is.
 
+## A fallback value
+
+`a ?? b` gives the value inside `a` when `a` succeeded, or evaluates `b` lazily when `a` stopped.
+
+```
+x = .some(3) ?? 9
+y = .none ?? 9
+z = .ok(3) ?? 9
+w = .err("bad") ?? 9
+```
+
+Here `x` and `z` are `3`, and `y` and `w` are `9`.
+
+`a ?? b` means the same `match` over `Try.split(a)` as `try`, keeping `.go(v)` and evaluating `b` only on `.stop(_)`:
+
+```
+match Try.split(a) {
+  .go(v) { v }
+  .stop(_) { b }
+}
+```
+
+So `??` works on `Option`, `Result`, `Flow`, and any type of a program's own that implements `Try`, and on `a ?? side_effect()`, `side_effect()` runs if and only if `a` stops.
+
+`??` groups to the right, so `first ?? second ?? default` means `first ?? (second ?? default)` and chains `Try` values cleanly down to a final fallback. It sits below `or` (and above `|>`) in [precedence](../grammar.md#precedence), so a comparison on its result is parenthesized, as `(x ?? 0) == 0`.
+
+A right side that leaves the function or loop works naturally:
+
+```
+fn unwrap_or_zero(opt: Option[u64]) -> u64 {
+  x = opt ?? return 0
+  x
+}
+```
+
+Inside a `loop`, `x = opt ?? break` leaves the loop when `opt` is `.none`.
+
+Using `??` on a left-hand type that does not implement `Try` is refused:
+
+```
+fn bad(x: u64) -> u64 {
+  x ?? 9
+}
+```
+
+This is refused: "there is no implementation of `Try` for `u64`". A non-diverging right side whose type does not match the `.go` type of the left side (such as `opt ?? "wrong"` when `opt` is `Option[u64]`) is refused as a type mismatch.
+
 ## The forms
 
 | Written | Means |
@@ -270,6 +318,7 @@ Only `try` converts. A function's own result is written out, as `.ok(p)` is.
 | `try e` | The same, for a step with no value to keep |
 | `.ok((try a, try b))` | `try` inside an expression, left to right |
 | `x = try e` | `match Try.split(e)`, going on with `.go(v)` and doing `return r` for `.stop(r)` |
+| `a ?? b` | `match Try.split(a) { .go(v) { v } .stop(_) { b } }`, right-associative, lazy in `b` |
 | `impl Try[C, R, T]` | How a type joins, with its own `split` |
 | `Result[T, E]` into `Result[U, F]` | Allowed when `Convert[E, F]` exists |
 

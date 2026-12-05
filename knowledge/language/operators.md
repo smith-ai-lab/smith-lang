@@ -11,6 +11,7 @@ built:
   - "`x |> f(a, b)` as `f(x, a, b)` (and `x |> f()` as `f(x)`), grouping to the left at lowest binary precedence and continuing across line breaks before or after `|>`, refusing a non-call right side and refusing any callee whose first parameter is `mut` or `take`"
   - "`x |> f { u -> ... }` as `f(x) { u -> ... }` and `x |> f(a) { u -> ... }` as `f(x, a) { u -> ... }`, continuing across line breaks and refusing any callee whose first parameter is `mut` or `take`"
   - "`Call`, declared by the prelude as `trait Call[F, A, out R] { fn call(f: F, arg: A) -> R }`: invoking a non-function value `f(x)` (including a field `b.layer(x)` or multi-argument tuple `f(x, y)` / `f((x, y))`) desugars statically to `Call.call(f, x)` with zero runtime overhead, steps into `Call.call` in `Code[T]` functions such as `std.autodiff.value_and_grad`, and refuses a non-`Call` type naming the type"
+  - "`a ?? b`: right-associative fallback operator over `Try`, sitting below `or` and above `|>` in precedence, evaluating `b` lazily only when `Try.split(a)` stops"
 ---
 
 # Operators
@@ -189,6 +190,10 @@ impl Call[Linear, f64, f64] {
 
 Now `layer(3.0)` means `Call.call(layer, 3.0)`, with the same type, effect, and ownership checking. In a [function over code](code.md) such as `std.autodiff.value_and_grad`, `m(x)` lowers through `Call.call` and steps into the implementation automatically. Calling a non-function value whose type does not implement `Call` is refused with an error naming the type.
 
+## The fallback operator
+
+`a ?? b` unwraps any `Try` value on its left (`Option`, `Result`, `Flow`, or a custom `Try` type) and evaluates `b` lazily only when `Try.split(a)` stops, as [`try`](try.md#a-fallback-value) specifies. It groups to the right and sits below `or` and above `|>` in [precedence](../grammar.md#precedence), so `first ?? second ?? default` means `first ?? (second ?? default)` and `(x ?? 0) == 0` parenthesizes the fallback when comparing its result.
+
 ## The forms
 
 | Written | Is |
@@ -201,6 +206,7 @@ Now `layer(3.0)` means `Call.call(layer, 3.0)`, with the same type, effect, and 
 | `derive Add for Circle` | An `Add` that works field by field |
 | `x |> f(a, b)` | `f(x, a, b)`, where `f`'s first parameter is neither `mut` nor `take` |
 | `x |> f { u -> e }` | `f(x) { u -> e }`, a piped call with a trailing lambda |
+| `a ?? b` | `match Try.split(a) { .go(v) { v } .stop(_) { b } }`, right-associative below `or` |
 | `f(x)` on a value | `Call.call(f, x)`, for a type that implements `Call` |
 
 Next: [Comparisons](comparisons.md)

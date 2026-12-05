@@ -647,6 +647,7 @@ impl<'a> Typed<'a> {
                 };
                 self.core_call(op, &c.args[0].value, &c.args[1].value, ty, m.pos)
             }
+            Form::Fallback => self.core_choose(m, ty),
             _ => None,
         }
     }
