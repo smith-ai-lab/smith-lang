@@ -1184,6 +1184,8 @@ struct Writer<'a, S> {
     far: bool,
     /// The number each value that a constant integer gives is.
     constants: Vec<Option<u64>>,
+    /// Per-value zero-extension requirements for narrow integers.
+    narrow: &'a crate::scalar::NarrowInfo,
     system: std::marker::PhantomData<S>,
 }
 
@@ -1344,6 +1346,7 @@ fn function<S: System>(
     // function is written again with the branch over an unconditional one.
     let refused = unwinding.map_or(fail, |_| asm.label());
     let refused_write = unwinding.map_or(fail, |_| asm.label());
+    let narrow = crate::scalar::narrow_info(f);
     let mark = asm.mark();
     let mut final_entries: Vec<(usize, usize)> = Vec::new();
     for far in [false, true] {
@@ -1379,6 +1382,7 @@ fn function<S: System>(
             before_choice: before_choice.clone(),
             far,
             constants: constants.clone(),
+            narrow: &narrow,
             system: std::marker::PhantomData,
         };
         if S::STACK_BY_PAGE && total > PAGE {
@@ -1939,7 +1943,7 @@ impl<S: System> Writer<'_, S> {
         let width = self.width(v);
         match self.at[v.0] {
             Loc::Frame(at) => asm.store(Place::Frame(at), r, width),
-            Loc::Register(h) if extended || width == 8 => {
+            Loc::Register(h) if extended || width == 8 || !self.narrow.needs_zext[v.0] => {
                 if h != r {
                     asm.mov(h, r);
                 }
@@ -2044,7 +2048,12 @@ impl<S: System> Writer<'_, S> {
         let otherwise = self.read(asm, X17, *otherwise);
         let t = self.target(choose.results[0]);
         asm.csel(t, then, otherwise, cond);
-        self.finish(asm, choose.results[0], t, true);
+        self.finish(
+            asm,
+            choose.results[0],
+            t,
+            !self.narrow.choose_needs_zext[choose.results[0].0],
+        );
     }
 
     fn instruction(&self, asm: &mut Asm, results: &[Value], op: &Op) {
@@ -2296,7 +2305,12 @@ impl<S: System> Writer<'_, S> {
                 let otherwise = self.read(asm, X17, *otherwise);
                 let t = self.target(results[0]);
                 asm.csel(t, then, otherwise, NE);
-                self.finish(asm, results[0], t, true);
+                self.finish(
+                    asm,
+                    results[0],
+                    t,
+                    !self.narrow.choose_needs_zext[results[0].0],
+                );
             }
             Op::Load { ty, address } => {
                 let address = self.read(asm, X16, *address);

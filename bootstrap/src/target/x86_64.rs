@@ -1572,6 +1572,8 @@ struct Writer<'a, S> {
     before_choice: Vec<Vec<bool>>,
     /// The number each value that a constant integer gives is.
     constants: Vec<Option<u64>>,
+    /// Per-value zero-extension requirements for narrow integers.
+    narrow: crate::scalar::NarrowInfo,
     /// What rax, rcx, and rdx hold of the frame: the place, the bytes of it,
     /// and `Asm::version` of the register when it was put there. A register
     /// is still holding it while the version is the same.
@@ -1748,6 +1750,7 @@ fn function<S: System>(
         branches_on_compare,
         before_choice,
         constants,
+        narrow: crate::scalar::narrow_info(f),
         scratch: std::cell::RefCell::new([None; 3]),
         system: std::marker::PhantomData,
     };
@@ -2480,7 +2483,7 @@ impl<S: System> Writer<'_, S> {
         let width = self.width(v);
         match self.at[v.0] {
             Loc::Frame(at) => self.store_frame(asm, at, r, width, extended),
-            Loc::Register(h) if extended || width == 8 => {
+            Loc::Register(h) if extended || width == 8 || !self.narrow.needs_zext[v.0] => {
                 if h != r {
                     asm.mov(h, r);
                 }
@@ -2825,6 +2828,7 @@ impl<S: System> Writer<'_, S> {
             unreachable!()
         };
         let cond = self.flags(asm, compare);
+        let extended = !self.narrow.choose_needs_zext[choose.results[0].0];
         if let (Loc::Imm(n), Loc::Register(other)) = (self.at[then.0], self.at[otherwise.0])
             && self.at[choose.results[0].0] != Loc::Register(other)
         {
@@ -2833,13 +2837,13 @@ impl<S: System> Writer<'_, S> {
             let t = self.target(choose.results[0], &[other]);
             asm.mov_imm(t, n);
             asm.cmov(cond ^ 1, t, other);
-            return self.finish(asm, choose.results[0], t, true);
+            return self.finish(asm, choose.results[0], t, extended);
         }
         let then = self.read(asm, RCX, *then);
         let t = self.target(choose.results[0], &[then]);
         self.read_into(asm, t, *otherwise);
         asm.cmov(cond, t, then);
-        self.finish(asm, choose.results[0], t, true);
+        self.finish(asm, choose.results[0], t, extended);
     }
 
     /// Resolves a folded address into a `Place`, loading any spilled base or
@@ -3113,7 +3117,12 @@ impl<S: System> Writer<'_, S> {
                 asm.test32(on);
                 self.read_into(asm, t, *otherwise);
                 asm.cmov(NE, t, then);
-                self.finish(asm, results[0], t, true);
+                self.finish(
+                    asm,
+                    results[0],
+                    t,
+                    !self.narrow.choose_needs_zext[results[0].0],
+                );
             }
             Op::Load { ty, address } => {
                 let address = self.read(asm, RAX, *address);
