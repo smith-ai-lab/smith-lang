@@ -1,5 +1,5 @@
 use std.bits (bit_and, bit_or, bit_xor, bit_not, shift_right)
-use std.int (wrapping_mul, wrapping_shift_left)
+use std.int (wrapping_add, wrapping_mul, wrapping_shift_left, wrapping_sub)
 use std.list (push)
 
 pub struct Map[K, V] {
@@ -20,41 +20,37 @@ struct Table {
 
 fn mix(h: u64) -> u64 {
   factor: u64 = 0x9e37_79b9_7f4a_7c15
-  wrapping_mul(bit_xor(h, shift_right(h, 32)), factor)
+  wrapping_mul(h, factor)
 }
 
 fn tag_of(mixed: u64) -> u64 {
-  bit_or(bit_and(mixed, 0x7f), 0x80)
-}
-
-fn zero_bytes(x: u64) -> u64 {
-  low_mask: u64 = 0x7f7f_7f7f_7f7f_7f7f
-  high_mask: u64 = 0x8080_8080_8080_8080
-  low: u64 = bit_and(x, low_mask) + low_mask
-  bit_and(bit_not(bit_or(low, x)), high_mask)
+  bit_or(shift_right(mixed, 57), 0x80)
 }
 
 fn first_set_lane(mask: u64) -> 0..8 {
-  mut left = mask
-  loop lane in 0..8 {
-    if bit_and(left, 0x80) != 0 { return lane }
-    left = shift_right(left, 8)
-  }
-  0
+  shifted: u64 = shift_right(mask, 7)
+  lsb = bit_and(shifted, wrapping_sub(0, shifted))
+  magic: u64 = 0x0001_0203_0405_0607
+  bit_and(shift_right(wrapping_mul(lsb, magic), 56), 7)
 }
 
 fn find_empty(t: Table, mixed: u64) -> (0..1000000000000000000, u64, 0..8) {
   if t.groups == 0 { return (0, 0, 0) }
   mask: 0..1000000000000000000 = t.groups - 1
-  start = bit_and(shift_right(mixed, 7), mask)
-  loop step in 0..t.groups {
-    g = bit_and(start + step, mask)
+  high_mask: u64 = 0x8080_8080_8080_8080
+  mut cur: u64 = shift_right(mixed, 31)
+  mut rem = t.groups
+  loop decreases rem {
+    g = bit_and(cur, mask)
     base = g * 9
     tags = t.slots[base]
-    empties = zero_bytes(tags)
+    empties = bit_and(bit_not(tags), high_mask)
     if empties != 0 {
       return (g, tags, first_set_lane(empties))
     }
+    if rem <= 1 { break }
+    rem = rem - 1
+    cur = wrapping_add(cur, 1)
   }
   (t.groups, 0, 0)
 }
@@ -78,30 +74,35 @@ fn find_slot[K, V](m: Map[K, V], key: K, mixed: u64) -> Nat
 {
   if m.groups == 0 { return m.keys.size }
   mask: 0..1000000000000000000 = m.groups - 1
-  tag = tag_of(mixed)
   spread: u64 = 0x0101_0101_0101_0101
-  needle = wrapping_mul(tag, spread)
-  start = bit_and(shift_right(mixed, 7), mask)
-  loop step in 0..m.groups {
-    g = bit_and(start + step, mask)
+  high_mask: u64 = 0x8080_8080_8080_8080
+  needle = wrapping_mul(tag_of(mixed), spread)
+  mut cur: u64 = shift_right(mixed, 31)
+  mut rem = m.groups
+  loop decreases rem {
+    g = bit_and(cur, mask)
     base = g * 9
     tags = m.table[base]
-    matches = zero_bytes(bit_xor(tags, needle))
+    x = bit_xor(tags, needle)
+    matches = bit_and(wrapping_sub(x, spread), bit_and(bit_not(x), high_mask))
     if matches != 0 {
-      mut left = matches
-      loop lane in 0..8 {
-        if bit_and(left, 0x80) != 0 {
-          slot_at = base + lane + 1
-          idx = m.table[slot_at]
-          if idx < m.keys.size and m.keys[idx] == key {
-            return idx
-          }
+      mut left: u64 = shift_right(matches, 7)
+      magic: u64 = 0x0001_0203_0405_0607
+      loop decreases left {
+        lsb = bit_and(left, wrapping_sub(0, left))
+        lane = bit_and(shift_right(wrapping_mul(lsb, magic), 56), 7)
+        idx = m.table[base + lane + 1]
+        if idx < m.keys.size and m.keys[idx] == key {
+          return idx
         }
-        left = shift_right(left, 8)
-        if left == 0 { break }
+        if lsb == 0 or lsb >= left { break }
+        left = left - lsb
       }
     }
-    if zero_bytes(tags) != 0 { return m.keys.size }
+    if bit_and(tags, high_mask) != high_mask { return m.keys.size }
+    if rem <= 1 { break }
+    rem = rem - 1
+    cur = wrapping_add(cur, 1)
   }
   m.keys.size
 }
@@ -111,7 +112,7 @@ fn build_table[K](keys: List[K], new_groups: 0..1000000000000000000) -> Table <A
 {
   total = new_groups * 9
   mut slots: List[u64] = []
-  loop j in 0..total {
+  loop _ in 0..total {
     push(mut slots, 0)
   }
   final_slots = slots
