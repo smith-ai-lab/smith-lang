@@ -76,7 +76,7 @@ named      = param { "," param } [ "," ] ;   (* given by name only, as those bef
 param      = ( IDENT | tuple_pat ) ":" [ "take" | "mut" ] type [ "=" expr ] ;   (* the one default of a statement is `arith` *)
 tuple_pat  = "(" bind_pat { "," bind_pat } ")" ;
 bind_pat   = IDENT | "_" | "mut" IDENT | tuple_pat ;
-effects    = "<" IDENT { "," IDENT } [ "," ] ">" ;
+effects    = "<" [ IDENT "." ] IDENT { "," [ IDENT "." ] IDENT } [ "," ] ">" ;
 contract   = ( "requires" | "ensures" ) expr | "decreases" expr { "," expr } ;
 
 struct_def = "struct" IDENT [ generics ] "{" { [ "pub" ] IDENT ":" type [ "=" expr ] } "}" ;   (* a field whose type is a statement holds a proof of it *)

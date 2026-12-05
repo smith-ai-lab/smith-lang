@@ -617,7 +617,27 @@ fn prelude_file(source: &str) -> File {
 /// `impl`s of the prelude at the places `loaded` gives.
 fn with_prelude(mut file: File, prelude: &Prelude, loaded: &[usize], wanted: &[bool]) -> File {
     let declared = prelude.declared(wanted);
-    let start = prelude_file(&start_function(&file));
+    let mut start = prelude_file(&start_function(&file));
+    if let Some(wrapper) = start.functions.first_mut()
+        && let Some(main) = file
+            .functions
+            .iter()
+            .find(|f| f.name == "main" && f.result.is_some())
+    {
+        let wrapper = std::sync::Arc::make_mut(wrapper);
+        for (name, _) in &main.effects {
+            if name == "Console"
+                || name == "Alloc"
+                || name == "Console@std.console"
+                || wrapper.effects.iter().any(|(e, _)| e == name)
+            {
+                continue;
+            }
+            wrapper
+                .effects
+                .push((name.clone(), Pos { line: 0, col: 0 }));
+        }
+    }
     file.enums.splice(0..0, declared.enums);
     file.structs.splice(0..0, declared.structs);
     file.traits.splice(0..0, declared.traits);
@@ -643,21 +663,12 @@ fn start_function(file: &File) -> String {
     else {
         return String::new();
     };
-    let mut effects: Vec<&str> = vec!["Console", "Alloc"];
-    for (name, _) in &main.effects {
-        if !effects.contains(&name.as_str()) {
-            effects.push(name);
-        }
-    }
     let (params, args) = if main.params.is_empty() {
         ("", "")
     } else {
         ("args: List[str]", "args")
     };
-    format!(
-        "\nfn {START}({params}) <{}> {{\n  __end(Exit.exit(main({args})))\n}}\n",
-        effects.join(", ")
-    )
+    format!("\nfn {START}({params}) <Console, Alloc> {{\n  __end(Exit.exit(main({args})))\n}}\n")
 }
 
 /// What an expression gives.
@@ -2642,7 +2653,7 @@ fn written(f: &Function, effects: &[&str]) -> String {
             let mutable = if p.mutable { "mut " } else { "" };
             let mut text = format!("{}: {mutable}{}", p.name, written_type(&p.ty));
             if !p.effects.is_empty() {
-                let effects: Vec<&str> = p.effects.iter().map(|(e, _)| e.as_str()).collect();
+                let effects: Vec<&str> = p.effects.iter().map(|(e, _)| written_name(e)).collect();
                 text.push_str(&format!(" <{}>", effects.join(", ")));
             }
             if let Some(value) = &p.default {
@@ -10000,11 +10011,12 @@ impl<'a> Checker<'a> {
                 .filter(|(e, pos)| !entry_used(e, *pos))
                 .collect();
             if !unused.is_empty() {
-                let kept: Vec<&str> = (entries.iter())
+                let kept: Vec<String> = (entries.iter())
                     .filter(|(e, pos)| entry_used(e, *pos))
-                    .map(|(e, _)| written_name(e))
+                    .map(|(e, pos)| defs.effect_source_name(e, *pos))
                     .collect();
-                let fix = written(f, &kept);
+                let kept_refs: Vec<&str> = kept.iter().map(|e| e.as_str()).collect();
+                let fix = written(f, &kept_refs);
                 for (effect, at) in unused {
                     // A function of the library lists `Tasks` to be built for the
                     // scheduler it runs under, though it asks nothing of it.

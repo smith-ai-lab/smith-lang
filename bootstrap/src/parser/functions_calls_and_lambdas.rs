@@ -455,6 +455,13 @@ impl Parser<'_> {
                 Some(Tok::Ident(_)) => i += 1,
                 _ => return false,
             }
+            if self.tokens.get(i).map(|t| &t.tok) == Some(&Tok::Punct(".")) {
+                i += 1;
+                match self.tokens.get(i).map(|t| &t.tok) {
+                    Some(Tok::Ident(_)) => i += 1,
+                    _ => return false,
+                }
+            }
             match self.tokens.get(i).map(|t| &t.tok) {
                 Some(Tok::Punct(">")) => return true,
                 Some(Tok::Punct(",")) => {

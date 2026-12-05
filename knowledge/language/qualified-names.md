@@ -11,6 +11,7 @@ built:
   - "grouped module imports `use parent (a, b)` (and `use parent (a as c, b)`) for `std` and for project folders whose prefix is not itself a module, identical to writing `use parent.a` and `use parent.b` on separate lines, with errors for a missing submodule, a module listed twice in a group, or a second qualifier import of the same module, and a warning from `smith check` at an unused module in the group"
   - "a module qualifier import (`use a.b` or `use a (b)`) alongside a name-list import (`use a.b (name)`) of the same module in one file, allowing both `b.other` and `name`"
   - "calling compiler-built functions and naming compiler-built items of a standard library module through its module qualifier, as in `list.push(mut xs, 1)`, `list.freeze(take xs)`, or `int.wrapping_add(a, b)`, identical to importing them directly"
+  - "a `pub` effect or effect group of a module written with the module, as in `<console.Console>`, `<c.Console>`, `fn(str) <console.Console>`, or `with console.Console(...)`, identical to importing the effect directly, with the same errors at their places for a private, missing, or unimported module qualifier"
 ---
 
 # Importing a module
@@ -42,6 +43,20 @@ fn finish(t: transaction.Transaction) -> transaction.State {
   }
 }
 ```
+
+## An effect of a module
+
+A `pub` effect or effect group of an imported module is written with the module's name wherever an effect goes: a signature, a function type, an effect group, or a handler.
+
+```
+use std (console)
+
+fn main() <console.Console> {
+  console.print("hi")
+}
+```
+
+Naming an effect through its module means the same as listing the effect with `use` and writing its name alone.
 
 ## A name that two modules share
 

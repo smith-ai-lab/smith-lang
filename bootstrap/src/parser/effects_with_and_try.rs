@@ -163,7 +163,13 @@ impl Parser<'_> {
                 );
             }
             loop {
-                effects.push(self.ident("an effect")?);
+                let (mut name, pos) = self.ident("an effect")?;
+                if self.tok() == &Tok::Punct(".") {
+                    self.bump();
+                    let (member, member_pos) = self.ident("an effect")?;
+                    name = self.qualify_type(name, pos, member, member_pos);
+                }
+                effects.push((name, pos));
                 match self.tok() {
                     Tok::Punct(",") => {
                         self.bump();
