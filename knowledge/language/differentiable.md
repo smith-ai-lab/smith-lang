@@ -2,7 +2,11 @@
 type: specification
 title: Differentiable
 description: The Differentiable trait, through which each primitive supplies its derivative rule and a function may supply its own backward pass.
-status: planned
+status: partial
+built:
+  - "`Differentiable[F, out Args, out R]` with `requires Function[F, Args, R]` in `std.autodiff`, supporting `impl Differentiable[f]` with `Args` and `R` resolved from `Function[f, Args, R]` and `Args(...)` construction inside `backward`"
+  - "automatic discovery of `Differentiable` implementations by `grad` and `value_and_grad` without modifying `std.autodiff`, plus built-in `Differentiable` rules for `std.float` primitives (`sin`, `cos`, `exp`, `ln`, `sqrt`)"
+  - "non-float arguments inside `Args` are not yet handled specially"
 ---
 
 # Differentiable

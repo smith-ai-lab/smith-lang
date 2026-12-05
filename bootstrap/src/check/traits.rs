@@ -334,17 +334,75 @@ pub(super) fn withouts(defs: &Defs, errors: &mut Vec<Error>) -> Vec<(usize, Def)
     out
 }
 
+/// When a trait `t` has `requires Function[F, Args, R]` (naming `out`
+/// parameters of `t` after the function parameter `F`), and an `impl` writes
+/// only the non-`out` type argument `[f]` (where `f` is a function name),
+/// resolves `Function` for `f` and fills in the `out` parameters plus scope
+/// aliases `(param_name, concrete_ty)`.
+pub(super) fn infer_function_outs(
+    defs: &Defs,
+    t: &crate::parser::Trait,
+    args: &mut Vec<Ty>,
+) -> Option<Vec<(String, Ty)>> {
+    let non_out = t
+        .generics
+        .iter()
+        .filter(|g| g.out.is_none() && g.default.is_none())
+        .count();
+    if args.len() != non_out || t.requires.is_empty() {
+        return None;
+    }
+    let fn_ty = args.first()?;
+    let Found::Yes(fn_types, _) = defs.function_given(std::slice::from_ref(fn_ty)) else {
+        return None;
+    };
+    // Check that the trait requires `Function[F, Args, R]` with `t`'s type params.
+    let mut has_fn_req = false;
+    for req in &t.requires {
+        if let Expr::Index { of, .. } = req
+            && let Expr::Name { name, .. } = &**of
+            && written_name(name) == "Function"
+        {
+            has_fn_req = true;
+            break;
+        }
+    }
+    if !has_fn_req || t.generics.len() != 3 || fn_types.len() != 3 {
+        return None;
+    }
+    let args_ty = fn_types[1].clone();
+    let ret_ty = fn_types[2].clone();
+    args.push(args_ty.clone());
+    args.push(ret_ty.clone());
+    Some(vec![
+        (t.generics[1].name.clone(), args_ty),
+        (t.generics[2].name.clone(), ret_ty),
+    ])
+}
+
 /// What is known of an implementation before it is checked, if its trait
 /// and its types are known.
 pub(super) fn impl_info(defs: &Defs, im: &crate::parser::Impl) -> Option<ImplInfo> {
     let of = defs.trait_at(im.pos, im.name.as_str())?;
     let t = &defs.file.traits[of];
     let needed = t.generics.iter().filter(|g| g.default.is_none()).count();
-    if im.args.len() < needed || im.args.len() > t.generics.len() {
+    let non_out_needed = t
+        .generics
+        .iter()
+        .filter(|g| g.out.is_none() && g.default.is_none())
+        .count();
+    let may_infer_outs = !t.requires.is_empty() && im.args.len() == non_out_needed;
+    if (!may_infer_outs && im.args.len() < needed) || im.args.len() > t.generics.len() {
         return None;
     }
-    let scope = defs.scope(&im.generics, &im.requires);
+    let mut scope = defs.scope(&im.generics, &im.requires);
     let mut args: Vec<Ty> = im.args.iter().map(|a| defs.quietly(a, &scope)).collect();
+    let aliases = if args.len() < needed {
+        infer_function_outs(defs, t, &mut args)?
+    } else {
+        Vec::new()
+    };
+    scope.aliases.extend(aliases.iter().cloned());
     defs.fill_defaults(&t.generics, &mut args);
     if args.contains(&Ty::Unknown) {
         return None;
@@ -364,7 +422,9 @@ pub(super) fn impl_info(defs: &Defs, im: &crate::parser::Impl) -> Option<ImplInf
     let fn_scopes = (t.functions.iter())
         .map(|f| {
             let generics: Vec<Generic> = (im.generics.iter()).chain(&f.generics).cloned().collect();
-            defs.scope(&generics, &im.requires)
+            let mut fscope = defs.scope(&generics, &im.requires);
+            fscope.aliases.extend(aliases.iter().cloned());
+            fscope
         })
         .collect();
     Some(ImplInfo {
@@ -730,6 +790,7 @@ impl<'a> Defs<'a> {
             copy: vec![false; generics.len()],
             discard: vec![false; generics.len()],
             implicit_at: Map::default(),
+            aliases: Vec::new(),
         };
         for (p, g) in generics.iter().enumerate() {
             match self.bound(&g.bound, &mut Vec::new()) {
@@ -1143,6 +1204,7 @@ impl<'a> Defs<'a> {
         let defined_here = |t: &Ty| match t {
             Ty::Struct(s, _) => module_of(self.file.structs[*s].pos) == here,
             Ty::Enum(e, _) => module_of(self.file.enums[*e].pos) == here,
+            Ty::Named(f) => module_of(self.file.functions[*f].pos) == here,
             _ => false,
         };
         fn any_part(t: &Ty, f: &dyn Fn(&Ty) -> bool) -> bool {
@@ -2062,7 +2124,8 @@ impl<'a> Checker<'a> {
         }
         defs.requirements(&im.requires, &scope, &mut self.errors);
         let needed = t.generics.iter().filter(|g| g.default.is_none()).count();
-        if im.args.len() < needed || im.args.len() > t.generics.len() {
+        let inferred_outs = !t.requires.is_empty() && defs.impls[i].is_some();
+        if (!inferred_outs && im.args.len() < needed) || im.args.len() > t.generics.len() {
             let takes = if needed == t.generics.len() {
                 count(t.generics.len(), "type")
             } else {

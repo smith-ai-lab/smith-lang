@@ -10,7 +10,55 @@
 use super::*;
 use crate::parser::For;
 
+/// Whether the call is `sum(...)` or `mean(...)` on a view/array, and no user
+/// function, struct, or trait function shadows that name in scope.
+pub(crate) fn is_reduction_call(defs: &Defs, call: &Call) -> bool {
+    let (at, name) = (call.name_pos, call.callee.as_str());
+    matches!(name, "sum" | "mean")
+        && call.qualifier.is_none()
+        && call.through.is_none()
+        && call.args.len() == 1
+        && defs.function(at, name).is_none()
+        && defs.struct_at(at, name).is_none()
+        && defs.trait_fns_at(at, name).next().is_none()
+}
+
 impl<'a> Checker<'a> {
+    pub(super) fn reduction_of(&mut self, body: &mut Body<'a>, call: &Call) -> Ty {
+        let arg = &call.args[0].value;
+        let ty = self.expr(body, arg, &Want::Any);
+        if ty.unknown() {
+            return Ty::Unknown;
+        }
+        let Some((elem, size)) = ty.elements() else {
+            let got = self.defs.describe(&ty, body.scope);
+            self.errors.push(Error::new(
+                arg.pos(),
+                format!("`{}` needs an array, and this is {got}", call.callee),
+            ));
+            return Ty::Unknown;
+        };
+        if !matches!(elem, Ty::Float(_)) {
+            let got = self.defs.describe(elem, body.scope);
+            self.errors.push(Error::new(
+                arg.pos(),
+                format!(
+                    "`{}` needs an array of floats, and its elements are {got}",
+                    call.callee
+                ),
+            ));
+            return Ty::Unknown;
+        }
+        if call.callee == "mean" && size == 0 {
+            self.errors.push(Error::new(
+                arg.pos(),
+                "`mean` needs a view of at least 1 element",
+            ));
+            return Ty::Unknown;
+        }
+        elem.clone()
+    }
+
     pub(super) fn for_expr(&mut self, body: &mut Body<'a>, f: &For, want: &Want) -> Ty {
         let indices = &f.indices;
         let (element, stated) = match want {

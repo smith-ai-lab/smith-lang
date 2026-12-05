@@ -2215,6 +2215,7 @@ impl<'a> Lowering<'a> {
                 Callee::Boundary => unreachable!("a fact is never computed"),
                 Callee::Narrow(narrowing) => self.narrow_call(out, expr, call, narrowing, env),
                 Callee::Float => self.float_call(out, expr, call, env),
+                Callee::Reduction => self.reduction_call(out, call, env),
                 Callee::Value => self.call_value(out, call, env),
                 Callee::Handle(effect) => self.handle(out, expr, call, effect, env),
                 Callee::Arena => self.arena(out, expr, call, env),

@@ -720,6 +720,7 @@ impl Builder<'_, '_> {
                 let (l, r) = (l?, r?);
                 Some(match op {
                     ArithOp::Div | ArithOp::Rem => unreachable!("one value"),
+                    ArithOp::Pow => return None,
                     ArithOp::Add => self.combine(&l, 1, &r),
                     ArithOp::Sub => self.combine(&l, -1, &r),
                     ArithOp::Mul => {
@@ -3805,6 +3806,7 @@ fn named(kind: &str, op: ArithOp) -> String {
         ArithOp::Mul => "mul",
         ArithOp::Div => "div",
         ArithOp::Rem => "rem",
+        ArithOp::Pow => "pow",
     };
     format!("{kind}_{op}")
 }

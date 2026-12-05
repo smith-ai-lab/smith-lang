@@ -85,6 +85,8 @@ pub(super) fn check_intrinsic<'a>(
         _ => code_unit(),
     };
     let str_pair_list = || Ty::List(vec![Ty::Tuple(vec![Ty::Text, Ty::Text])]);
+    let str_nat_pair_list = || Ty::List(vec![Ty::Tuple(vec![Ty::Text, Ty::Int(Int::U64)])]);
+    let nat_list = || Ty::List(vec![Ty::Int(Int::U64)]);
     let code_list = || Ty::List(vec![code_unit()]);
     let named_code_list = || Ty::List(vec![Ty::Tuple(vec![Ty::Text, code_unit()])]);
 
@@ -97,6 +99,11 @@ pub(super) fn check_intrinsic<'a>(
         | "__code_type_kind"
         | "__code_type_name"
         | "__code_type_fields"
+        | "__code_type_dims"
+        | "__code_type_elem"
+        | "__code_for_indices"
+        | "__code_for_body"
+        | "__code_fn_module"
         | "__code_args"
         | "__code_make_fields"
         | "__code_fn_params"
@@ -105,18 +112,26 @@ pub(super) fn check_intrinsic<'a>(
         | "__code_has_fn_body"
         | "__code_match_bodies"
         | "__code_lit_float"
+        | "__code_lit_int"
         | "__code_var"
         | "__code_tuple"
+        | "__code_array"
         | "__code_destructure_names"
         | "__code_cast"
         | "__code_error" => 1,
-        "__code_field" | "__code_struct" | "__code_subst" => 2,
+        "__code_field"
+        | "__code_struct"
+        | "__code_subst"
+        | "__code_index"
+        | "__code_call"
+        | "__code_has_trait_impl"
+        | "__code_fn_args_struct" => 2,
         "__code_binop"
         | "__code_bind"
         | "__code_bind_tuple"
         | "__code_fn"
         | "__code_with_match_bodies" => 3,
-        "__code_bind_typed" => 4,
+        "__code_bind_typed" | "__code_trait_call" => 4,
         _ => return None,
     };
 
@@ -134,17 +149,29 @@ pub(super) fn check_intrinsic<'a>(
 
     for (idx, arg) in call.args.iter().enumerate() {
         let arg_want = match (call.callee.as_str(), idx) {
-            ("__code_type_kind" | "__code_type_name" | "__code_type_fields", 0)
+            (
+                "__code_type_kind" | "__code_type_name" | "__code_type_fields" | "__code_type_dims"
+                | "__code_type_elem",
+                0,
+            )
             | ("__code_lit_float" | "__code_var" | "__code_error", 0)
             | ("__code_field", 1)
             | ("__code_struct", 0)
+            | ("__code_has_trait_impl", 0)
             | ("__code_binop", 0)
             | ("__code_bind", 0)
             | ("__code_bind_typed", 0 | 1)
+            | ("__code_trait_call", 0 | 1)
             | ("__code_fn", 1) => Want::Ty(Ty::Text),
+            ("__code_lit_int", 0) => Want::Ty(Ty::Int(Int::U64)),
             ("__code_bind_tuple", 0) => Want::Ty(Ty::List(vec![Ty::Text])),
-            ("__code_tuple", 0) | ("__code_with_match_bodies", 2) => Want::Ty(code_list()),
-            ("__code_struct" | "__code_subst", 1) => Want::Ty(named_code_list()),
+            ("__code_tuple" | "__code_array", 0)
+            | ("__code_index" | "__code_call", 1)
+            | ("__code_with_match_bodies", 2)
+            | ("__code_trait_call", 3) => Want::Ty(code_list()),
+            ("__code_struct" | "__code_subst" | "__code_fn_args_struct", 1) => {
+                Want::Ty(named_code_list())
+            }
             ("__code_fn", 0) => Want::Ty(str_pair_list()),
             _ => Want::Any,
         };
@@ -153,10 +180,13 @@ pub(super) fn check_intrinsic<'a>(
 
     let ret = match call.callee.as_str() {
         "__code_kind" | "__code_label" | "__code_source" | "__code_call_path" | "__code_type"
-        | "__code_type_kind" | "__code_type_name" | "__code_fn_return" => Ty::Text,
+        | "__code_type_kind" | "__code_type_name" | "__code_type_elem" | "__code_fn_return"
+        | "__code_fn_module" => Ty::Text,
         "__code_call_line" | "__code_call_column" => Ty::Int(Int::U64),
-        "__code_has_fn_body" => defs.bool_ty(),
+        "__code_has_fn_body" | "__code_has_trait_impl" => defs.bool_ty(),
         "__code_destructure_names" => Ty::List(vec![Ty::Text]),
+        "__code_type_dims" => nat_list(),
+        "__code_for_indices" => str_nat_pair_list(),
         "__code_type_fields" | "__code_fn_params" => str_pair_list(),
         "__code_args" | "__code_match_bodies" => code_list(),
         "__code_make_fields" => named_code_list(),
@@ -995,9 +1025,8 @@ impl<'a> Evaluator<'a> {
                         )));
                     }
                     for (bname, bval) in binds {
-                        if is_mut_writeback_name(value, &bname)
-                            && let Some((_, slot, is_mut)) =
-                                env.iter_mut().rev().find(|(n, _, _)| n == &bname)
+                        if let Some((_, slot, is_mut)) =
+                            env.iter_mut().rev().find(|(n, _, _)| n == &bname)
                             && *is_mut
                         {
                             *slot = bval;
@@ -1146,6 +1175,9 @@ impl<'a> Evaluator<'a> {
                     }
                     Val::List(items) if name == "size" => Ok(Val::Int(items.len() as i128)),
                     Val::Str(s) if name == "size" => Ok(Val::Int(s.len() as i128)),
+                    Val::Str(s) if name == "bytes" => Ok(Val::List(
+                        s.as_bytes().iter().map(|&b| Val::Int(b as i128)).collect(),
+                    )),
                     _ => Err(Control::Error(Error::new(
                         *pos,
                         format!("cannot read field `{name}` during compile-time evaluation"),
@@ -1181,6 +1213,7 @@ impl<'a> Evaluator<'a> {
                             ArithOp::Mul => a.checked_mul(b),
                             ArithOp::Div => a.checked_div(b),
                             ArithOp::Rem => a.checked_rem(b),
+                            ArithOp::Pow => u32::try_from(b).ok().and_then(|e| a.checked_pow(e)),
                         };
                         res.map(Val::Int).ok_or_else(|| {
                             Control::Error(Error::new(
@@ -1195,7 +1228,11 @@ impl<'a> Evaluator<'a> {
                         ArithOp::Mul => a * b,
                         ArithOp::Div => a / b,
                         ArithOp::Rem => a % b,
+                        ArithOp::Pow => a.powf(b),
                     })),
+                    (Val::Float(a), Val::Int(b)) if matches!(op, ArithOp::Pow) => {
+                        Ok(Val::Float(a.powf(b as f64)))
+                    }
                     _ => Err(Control::Error(Error::new(
                         *op_pos,
                         "unsupported operands for arithmetic during compile-time evaluation",
@@ -2646,9 +2683,15 @@ fn freshen_positions(expr: &mut Expr, line: usize, counter: &mut usize) {
         }
         Expr::Call(c) => {
             c.pos = next_pos(line, counter);
-            c.name_pos = next_pos(line, counter);
+            let name_line = if module_of(c.name_pos) > 0 {
+                c.name_pos.line
+            } else {
+                line
+            };
+            c.name_pos = next_pos(name_line, counter);
             if let Some(q) = &mut c.qualifier {
-                q.1 = next_pos(line, counter);
+                let qline = if module_of(q.1) > 0 { q.1.line } else { line };
+                q.1 = next_pos(qline, counter);
             }
             if let Some(t) = &mut c.through {
                 freshen_positions(t, line, counter);
@@ -3137,15 +3180,6 @@ fn assign_target(
     Ok(())
 }
 
-fn is_mut_writeback_name(expr: &Expr, name: &str) -> bool {
-    let Expr::Call(c) = expr else {
-        return false;
-    };
-    c.args
-        .iter()
-        .any(|a| a.given_back && matches!(&a.value, Expr::Name { name: an, .. } if an == name))
-}
-
 type FnInfo = (Vec<(String, Ty)>, Ty, Vec<Stmt>);
 
 impl<'a> Evaluator<'a> {
@@ -3252,12 +3286,47 @@ impl<'a> Evaluator<'a> {
                 }
                 Some(mk(String::new(), pargs, false))
             }
+            Ty::Array(of, n) => {
+                let inner = self.ty_to_parser_type(&of[0], pos)?;
+                let mut t = mk(String::new(), vec![inner], false);
+                t.sizes.push(*n);
+                Some(t)
+            }
+            Ty::Matrix(of, dims) => {
+                let inner = self.ty_to_parser_type(&of[0], pos)?;
+                let mut t = mk(String::new(), vec![inner], false);
+                t.sizes.extend(dims.iter().copied());
+                Some(t)
+            }
             Ty::Fn(items) => {
                 let mut pargs = Vec::with_capacity(items.len());
                 for it in items {
                     pargs.push(self.ty_to_parser_type(it, pos)?);
                 }
                 Some(mk(String::new(), pargs, true))
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_fn_index(&self, cv: &CodeVal) -> Option<usize> {
+        let [Stmt::Expr(expr)] = cv.stmts.as_slice() else {
+            return None;
+        };
+        match expr {
+            Expr::Name { name, pos } => self.defs.function(*pos, name),
+            Expr::Call(c) => {
+                if self.call_trait_pos.contains_key(&c.pos)
+                    || c.qualifier.is_some()
+                    || c.through.is_some()
+                    || self
+                        .defs
+                        .struct_with_args_at(c.name_pos, &c.callee)
+                        .is_some()
+                {
+                    return None;
+                }
+                self.defs.function(c.name_pos, &c.callee)
             }
             _ => None,
         }
@@ -3484,6 +3553,8 @@ impl<'a> Evaluator<'a> {
                     Some(ty) if *ty == self.defs.bool_ty() => "bool",
                     Some(Ty::Struct(_, _)) => "struct",
                     Some(Ty::Tuple(_)) => "tuple",
+                    Some(Ty::Array(_, _)) => "array",
+                    Some(Ty::Matrix(_, _)) => "matrix",
                     Some(Ty::Fn(_)) | Some(Ty::Named(_)) => "fn",
                     _ if key == "f32" => "f32",
                     _ if key == "f64" => "f64",
@@ -3492,6 +3563,23 @@ impl<'a> Evaluator<'a> {
                     _ => "other",
                 };
                 Ok(Val::Str(kind.to_string()))
+            }
+            "__code_type_dims" => {
+                let key = self.expect_str(&c.args[0].value, env)?;
+                let dims = match self.type_table.get(&key) {
+                    Some(Ty::Array(_, n)) => vec![Val::Int(*n as i128)],
+                    Some(Ty::Matrix(_, ds)) => ds.iter().map(|&d| Val::Int(d as i128)).collect(),
+                    _ => Vec::new(),
+                };
+                Ok(Val::List(dims))
+            }
+            "__code_type_elem" => {
+                let key = self.expect_str(&c.args[0].value, env)?;
+                let elem = match self.type_table.get(&key).cloned() {
+                    Some(Ty::Array(of, _)) | Some(Ty::Matrix(of, _)) => self.register_type(&of[0]),
+                    _ => String::new(),
+                };
+                Ok(Val::Str(elem))
             }
             "__code_type_name" => {
                 let key = self.expect_str(&c.args[0].value, env)?;
@@ -3694,6 +3782,35 @@ impl<'a> Evaluator<'a> {
                                 self.value_calls,
                             )));
                         }
+                        Expr::Index {
+                            of,
+                            index,
+                            pos: bracket,
+                        } => {
+                            out.push(Val::Code(CodeVal::from_expr(
+                                (**of).clone(),
+                                self.defs,
+                                self.value_calls,
+                            )));
+                            match &**index {
+                                Expr::Tuple { items, pos } if pos == bracket => {
+                                    for it in items {
+                                        out.push(Val::Code(CodeVal::from_expr(
+                                            it.clone(),
+                                            self.defs,
+                                            self.value_calls,
+                                        )));
+                                    }
+                                }
+                                other => {
+                                    out.push(Val::Code(CodeVal::from_expr(
+                                        other.clone(),
+                                        self.defs,
+                                        self.value_calls,
+                                    )));
+                                }
+                            }
+                        }
                         Expr::Tuple { items, .. } | Expr::List { items, .. } => {
                             for it in items {
                                 out.push(Val::Code(CodeVal::from_expr(
@@ -3715,18 +3832,6 @@ impl<'a> Evaluator<'a> {
                         } => {
                             out.push(Val::Code(CodeVal::from_expr(
                                 (**p).clone(),
-                                self.defs,
-                                self.value_calls,
-                            )));
-                        }
-                        Expr::Index { of, index, .. } => {
-                            out.push(Val::Code(CodeVal::from_expr(
-                                (**of).clone(),
-                                self.defs,
-                                self.value_calls,
-                            )));
-                            out.push(Val::Code(CodeVal::from_expr(
-                                (**index).clone(),
                                 self.defs,
                                 self.value_calls,
                             )));
@@ -3902,6 +4007,7 @@ impl<'a> Evaluator<'a> {
                     "*" => ArithOp::Mul,
                     "/" => ArithOp::Div,
                     "%" => ArithOp::Rem,
+                    "^" => ArithOp::Pow,
                     _ => {
                         return Err(Control::Error(Error::new(
                             c.pos,
@@ -4291,6 +4397,363 @@ impl<'a> Evaluator<'a> {
                 let stmts = subst_stmts(&cv.stmts, &map);
                 Ok(Val::Code(CodeVal::from_stmts(
                     stmts,
+                    self.defs,
+                    self.value_calls,
+                )))
+            }
+            "__code_for_indices" => {
+                let cv = self.expect_code(&c.args[0].value, env)?;
+                let mut out = Vec::new();
+                if let [Stmt::Expr(Expr::For(f))] = cv.stmts.as_slice()
+                    && let Some(ty) = self.pos_types.get(&f.pos)
+                {
+                    let dims: Vec<u64> = match ty {
+                        Ty::Array(_, n) => vec![*n],
+                        Ty::Matrix(_, ds) => ds.clone(),
+                        _ => Vec::new(),
+                    };
+                    for ((name, _), size) in f.indices.iter().zip(dims) {
+                        out.push(Val::Tuple(vec![
+                            Val::Str(name.clone()),
+                            Val::Int(size as i128),
+                        ]));
+                    }
+                }
+                Ok(Val::List(out))
+            }
+            "__code_for_body" => {
+                let cv = self.expect_code(&c.args[0].value, env)?;
+                if let [Stmt::Expr(Expr::For(f))] = cv.stmts.as_slice() {
+                    Ok(Val::Code(CodeVal::from_stmts(
+                        f.round.body.clone(),
+                        self.defs,
+                        self.value_calls,
+                    )))
+                } else {
+                    Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_for_body` requires a `for` code node",
+                    )))
+                }
+            }
+            "__code_lit_int" => {
+                let Val::Int(n) = self.eval_expr(&c.args[0].value, env)? else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_lit_int` requires an integer",
+                    )));
+                };
+                let negative = n < 0;
+                let magnitude = n.unsigned_abs();
+                Ok(Val::Code(CodeVal::from_expr(
+                    Expr::Number {
+                        text: magnitude.to_string(),
+                        magnitude,
+                        negative,
+                        pos,
+                    },
+                    self.defs,
+                    self.value_calls,
+                )))
+            }
+            "__code_index" => {
+                let arr = self.expect_code(&c.args[0].value, env)?.into_expr(pos);
+                let Val::List(items) = self.eval_expr(&c.args[1].value, env)? else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_index` requires a list of index `Code[...]`",
+                    )));
+                };
+                let mut idxs = Vec::with_capacity(items.len());
+                for it in items {
+                    let Val::Code(cv) = it else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_index` indices must be `Code[...]`",
+                        )));
+                    };
+                    idxs.push(cv.into_expr(pos));
+                }
+                let index_expr = if idxs.len() == 1 {
+                    idxs.pop().expect("len 1")
+                } else {
+                    Expr::Tuple { pos, items: idxs }
+                };
+                Ok(Val::Code(CodeVal::from_expr(
+                    Expr::Index {
+                        of: Box::new(arr),
+                        index: Box::new(index_expr),
+                        pos,
+                    },
+                    self.defs,
+                    self.value_calls,
+                )))
+            }
+            "__code_array" => {
+                let Val::List(items) = self.eval_expr(&c.args[0].value, env)? else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_array` requires a list of `Code[...]`",
+                    )));
+                };
+                let mut exprs = Vec::with_capacity(items.len());
+                for it in items {
+                    let Val::Code(cv) = it else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_array` elements must be `Code[...]`",
+                        )));
+                    };
+                    exprs.push(cv.into_expr(pos));
+                }
+                Ok(Val::Code(CodeVal::from_expr(
+                    Expr::List { pos, items: exprs },
+                    self.defs,
+                    self.value_calls,
+                )))
+            }
+            "__code_call" => {
+                let target = self.expect_code(&c.args[0].value, env)?;
+                let Val::List(items) = self.eval_expr(&c.args[1].value, env)? else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_call` requires a list of `Code[...]` arguments",
+                    )));
+                };
+                let mut args = Vec::with_capacity(items.len());
+                for it in items {
+                    let Val::Code(cv) = it else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_call` arguments must be `Code[...]`",
+                        )));
+                    };
+                    args.push(Arg {
+                        name: None,
+                        value: cv.into_expr(pos),
+                        after: false,
+                        mutable: None,
+                        given_back: false,
+                        keeps: false,
+                        take: None,
+                        written: true,
+                        piped: None,
+                    });
+                }
+                let call = match target.stmts.as_slice() {
+                    [Stmt::Expr(Expr::Call(orig))] => {
+                        let mut cloned = orig.clone();
+                        cloned.args = args;
+                        cloned
+                    }
+                    [Stmt::Expr(Expr::Name { name, pos: npos })] => {
+                        let callee = self
+                            .defs
+                            .function(*npos, name)
+                            .map(|f| self.defs.file.functions[f].name.clone())
+                            .unwrap_or_else(|| name.clone());
+                        Call {
+                            through: None,
+                            type_args: Vec::new(),
+                            qualifier: None,
+                            callee,
+                            pos,
+                            name_pos: *npos,
+                            args,
+                            end: pos,
+                        }
+                    }
+                    _ => {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_call` requires a call or function name",
+                        )));
+                    }
+                };
+                Ok(Val::Code(CodeVal::from_expr(
+                    Expr::Call(call),
+                    self.defs,
+                    self.value_calls,
+                )))
+            }
+            "__code_fn_module" => {
+                let cv = self.expect_code(&c.args[0].value, env)?;
+                let module = self
+                    .resolve_fn_index(&cv)
+                    .and_then(|f| {
+                        self.defs.file.functions[f]
+                            .name
+                            .split_once('@')
+                            .map(|(_, m)| m.to_string())
+                    })
+                    .unwrap_or_default();
+                Ok(Val::Str(module))
+            }
+            "__code_has_trait_impl" => {
+                let trait_name = self.expect_str(&c.args[0].value, env)?;
+                let cv = self.expect_code(&c.args[1].value, env)?;
+                let found = self
+                    .resolve_fn_index(&cv)
+                    .filter(|&f| self.defs.file.functions[f].generics.is_empty())
+                    .and_then(|f| {
+                        let k = self
+                            .defs
+                            .file
+                            .traits
+                            .iter()
+                            .position(|t| written_name(&t.name) == trait_name)?;
+                        let arity = self.defs.file.traits[k].generics.len();
+                        let mut types = vec![Ty::Unknown; arity];
+                        if !types.is_empty() {
+                            types[0] = Ty::Named(f);
+                        }
+                        Some(matches!(
+                            self.defs
+                                .find(k, &types, &Scope::default(), &mut Vec::new()),
+                            Found::Yes(_, traits::By::Impl(_, _))
+                        ))
+                    })
+                    .unwrap_or(false);
+                Ok(Val::Bool(found))
+            }
+            "__code_fn_args_struct" => {
+                let target = self.expect_code(&c.args[0].value, env)?;
+                let Val::List(entries) = self.eval_expr(&c.args[1].value, env)? else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_fn_args_struct` requires a list of `(str, Code[...])`",
+                    )));
+                };
+                let Some(f) = self.resolve_fn_index(&target) else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_fn_args_struct` requires a function call or name",
+                    )));
+                };
+                let Some(s) = self.defs.args_of(f) else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "function has no `Args` struct",
+                    )));
+                };
+                let sdef = &self.defs.file.structs[s];
+                let mut args = Vec::with_capacity(entries.len());
+                for item in entries {
+                    let Val::Tuple(mut pair) = item else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_fn_args_struct` entry must be `(str, Code[...])`",
+                        )));
+                    };
+                    if pair.len() != 2 {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_fn_args_struct` entry must be `(str, Code[...])`",
+                        )));
+                    }
+                    let Val::Code(val_cv) = pair.pop().expect("len 2") else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_fn_args_struct` field value must be `Code[...]`",
+                        )));
+                    };
+                    let Val::Str(fname) = pair.pop().expect("len 1") else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_fn_args_struct` field name must be `str`",
+                        )));
+                    };
+                    args.push(Arg {
+                        name: Some((fname, pos)),
+                        value: val_cv.into_expr(pos),
+                        after: false,
+                        mutable: None,
+                        given_back: false,
+                        keeps: false,
+                        take: None,
+                        written: true,
+                        piped: None,
+                    });
+                }
+                Ok(Val::Code(CodeVal::from_expr(
+                    Expr::Call(Call {
+                        through: None,
+                        type_args: Vec::new(),
+                        qualifier: None,
+                        callee: written_name(&sdef.name).to_string(),
+                        pos,
+                        name_pos: sdef.pos,
+                        args,
+                        end: pos,
+                    }),
+                    self.defs,
+                    self.value_calls,
+                )))
+            }
+            "__code_trait_call" => {
+                let trait_name = self.expect_str(&c.args[0].value, env)?;
+                let method_name = self.expect_str(&c.args[1].value, env)?;
+                let target = self.expect_code(&c.args[2].value, env)?;
+                let Val::List(items) = self.eval_expr(&c.args[3].value, env)? else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_trait_call` requires a list of `Code[...]` arguments",
+                    )));
+                };
+                let Some(f) = self.resolve_fn_index(&target) else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_trait_call` requires a function call or name",
+                    )));
+                };
+                let Some(k) = self
+                    .defs
+                    .file
+                    .traits
+                    .iter()
+                    .position(|t| written_name(&t.name) == trait_name)
+                else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        format!("unknown trait `{trait_name}`"),
+                    )));
+                };
+                let tdef = &self.defs.file.traits[k];
+                let fdef = &self.defs.file.functions[f];
+                let mut args = Vec::with_capacity(items.len());
+                for it in items {
+                    let Val::Code(cv) = it else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_trait_call` arguments must be `Code[...]`",
+                        )));
+                    };
+                    args.push(Arg {
+                        name: None,
+                        value: cv.into_expr(pos),
+                        after: false,
+                        mutable: None,
+                        given_back: false,
+                        keeps: false,
+                        take: None,
+                        written: true,
+                        piped: None,
+                    });
+                }
+                Ok(Val::Code(CodeVal::from_expr(
+                    Expr::Call(Call {
+                        through: None,
+                        type_args: vec![Expr::Name {
+                            name: written_name(&fdef.name).to_string(),
+                            pos: fdef.pos,
+                        }],
+                        qualifier: Some((written_name(&tdef.name).to_string(), tdef.pos)),
+                        callee: method_name,
+                        pos,
+                        name_pos: tdef.pos,
+                        args,
+                        end: pos,
+                    }),
                     self.defs,
                     self.value_calls,
                 )))

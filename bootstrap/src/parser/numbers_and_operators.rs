@@ -11,6 +11,7 @@ pub enum ArithOp {
     Mul,
     Div,
     Rem,
+    Pow,
 }
 
 impl ArithOp {
@@ -22,6 +23,7 @@ impl ArithOp {
             ArithOp::Mul => "*",
             ArithOp::Div => "/",
             ArithOp::Rem => "%",
+            ArithOp::Pow => "^",
         }
     }
 }
