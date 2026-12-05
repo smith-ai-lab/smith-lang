@@ -694,24 +694,11 @@ fn feasible_with_arena(
         let mut out = if pre_steps.is_empty() {
             split_ref
         } else {
+            let mut steps = pre_steps;
+            steps.extend(split_ref.steps);
             Refutation {
-                steps: pre_steps,
-                end: match split_ref {
-                    Refutation { steps, end } if steps.is_empty() => end,
-                    other => {
-                        // Should not happen since `refute_dark_and_splinters` starts with a Split
-                        // (or if no lower has a >= 2, `inexact` was false).
-                        let mut combined_steps = Vec::new();
-                        combined_steps.extend(other.steps);
-                        return Ok(Some(prune_pre_steps(
-                            Refutation {
-                                steps: combined_steps,
-                                end: other.end,
-                            },
-                            base_len,
-                        )));
-                    }
-                },
+                steps,
+                end: split_ref.end,
             }
         };
         if !out.steps.is_empty() {
@@ -808,22 +795,6 @@ fn refute_dark_and_splinters(
         constant: sub(lower.c, add(most, 1)?)?,
     };
 
-    // Neg branch: `-(L - (most + 1)) - 1 >= 0`, i.e., `-L + most >= 0` (`L <= most`).
-    let neg_id = base_len;
-    let Some(neg_ref) = refute_splinters(
-        all_cs,
-        lower,
-        lower.id,
-        neg_id,
-        0,
-        most,
-        base_len + 1,
-        fresh,
-    )?
-    else {
-        return Ok(None);
-    };
-
     // Pos branch: `L - (most + 1) >= 0` at index `base_len`.
     let pos_con = Con {
         co: split_lin.terms.clone(),
@@ -846,6 +817,30 @@ fn refute_dark_and_splinters(
     else {
         return Ok(None);
     };
+    let pos_ref = match elide_unused_split(pos_ref, base_len) {
+        Ok(elided) => return Ok(Some(elided)),
+        Err(r) => r,
+    };
+
+    // Neg branch: `-(L - (most + 1)) - 1 >= 0`, i.e., `-L + most >= 0` (`L <= most`).
+    let neg_id = base_len;
+    let Some(neg_ref) = refute_splinters(
+        all_cs,
+        lower,
+        lower.id,
+        neg_id,
+        0,
+        most,
+        base_len + 1,
+        fresh,
+    )?
+    else {
+        return Ok(None);
+    };
+    let neg_ref = match elide_unused_split(neg_ref, base_len) {
+        Ok(elided) => return Ok(Some(elided)),
+        Err(r) => r,
+    };
 
     Ok(Some(Refutation {
         steps: Vec::new(),
@@ -855,6 +850,20 @@ fn refute_dark_and_splinters(
             neg: Box::new(neg_ref),
         },
     }))
+}
+
+/// If `r` never references constraint `pushed_id`, shifts all constraint IDs
+/// above `pushed_id` down by 1 and returns `Ok(r)` so the enclosing `Split`
+/// can be elided.
+fn elide_unused_split(mut r: Refutation, pushed_id: usize) -> Result<Refutation, Refutation> {
+    let mut used = [false];
+    mark_refutation_refs(&r, pushed_id, pushed_id + 1, &mut used);
+    if !used[0] {
+        remap_refutation(&mut r, pushed_id, pushed_id + 1, &[0], 1);
+        Ok(r)
+    } else {
+        Err(r)
+    }
 }
 
 /// Splits `i <= L <= most` into exact splinters `L = i, i + 1, ..., most`.
@@ -913,6 +922,10 @@ fn refute_splinters(
     let Some(neg_ref) = feasible_prove(cs, base_len + 1, fresh)? else {
         return Ok(None);
     };
+    let neg_ref = match elide_unused_split(neg_ref, base_len) {
+        Ok(elided) => return Ok(Some(elided)),
+        Err(r) => r,
+    };
     // Pos branch: `L - (i + 1) >= 0` at `base_len`.
     let Some(pos_ref) = refute_splinters(
         all_cs,
@@ -926,6 +939,10 @@ fn refute_splinters(
     )?
     else {
         return Ok(None);
+    };
+    let pos_ref = match elide_unused_split(pos_ref, base_len) {
+        Ok(elided) => return Ok(Some(elided)),
+        Err(r) => r,
     };
     Ok(Some(Refutation {
         steps: Vec::new(),

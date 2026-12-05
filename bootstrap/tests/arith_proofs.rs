@@ -29,6 +29,10 @@ pub const ONCE: &[Test] = &[
         "the_kernel_refuses_fresh_variable_id_overflow_in_define_and_split",
         the_kernel_refuses_fresh_variable_id_overflow_in_define_and_split,
     ),
+    (
+        "arith_split_proof_elides_unused_split_and_rejects_any_changed_step",
+        arith_split_proof_elides_unused_split_and_rejects_any_changed_step,
+    ),
 ];
 
 /// Verifies that `proof` is accepted by the kernel for `facts => goal` and
@@ -178,17 +182,34 @@ fn single_step_mutations(proof: &Refutation) -> Vec<(&'static str, Refutation)> 
             }
         }
         End::Split { lin, pos, neg } => {
-            if let Some(c1) = lin.constant.checked_add(1) {
-                let mut bad_lin = lin.clone();
-                bad_lin.constant = c1;
+            // Shifting `lin.constant` by +1 can still yield a mathematically
+            // valid excluded-middle proof whenever `pos` has slack or `Divide`
+            // absorbs the +1. Changing a variable coefficient or swapping the
+            // branches breaks variable cancellation in the kernel.
+            let mut bad_lin = lin.clone();
+            if let Some((&v, &k)) = bad_lin.terms.iter().next()
+                && let Some(k1) = k.checked_add(1)
+            {
+                if k1 == 0 {
+                    bad_lin.terms.remove(&v);
+                } else {
+                    bad_lin.terms.insert(v, k1);
+                }
                 let mut copy = proof.clone();
                 copy.end = End::Split {
                     lin: bad_lin,
                     pos: pos.clone(),
                     neg: neg.clone(),
                 };
-                out.push(("split constant + 1", copy));
+                out.push(("split coeff + 1", copy));
             }
+            let mut swapped = proof.clone();
+            swapped.end = End::Split {
+                lin: lin.clone(),
+                pos: neg.clone(),
+                neg: pos.clone(),
+            };
+            out.push(("split swapped branches", swapped));
             for (desc, mutated_pos) in single_step_mutations(pos) {
                 let mut copy = proof.clone();
                 if let End::Split { pos, .. } = &mut copy.end {
@@ -437,4 +458,39 @@ fn the_kernel_refuses_fresh_variable_id_overflow_in_define_and_split() {
         arith::check(std::slice::from_ref(&v0_ge_1), &false_goal, &split_init_poc).is_err(),
         "kernel must refuse Split(usize::MAX) when next_fresh is already initialized"
     );
+}
+
+/// Regression test pinning the minimized counterexample from
+/// `SMITH_SEED=12558008828182573292` (issue #1504): inexact elimination with
+/// two non-unit lower bounds where the first split is unused and elided, and
+/// the remaining split has slack in its dark-shadow contradiction.
+fn arith_split_proof_elides_unused_split_and_rejects_any_changed_step() {
+    let source = with_header(
+        "\
+fn f(x: i32, y: i32) -> i32 {
+  if x >= -8 and x <= 8 and y >= -8 and y <= 8 {
+    if ((0 <= -7 * x + -13 * y) and (-7 * x + -13 * y <= 28)) and (-9 * x + -7 * y + -4 < -1 * x + 6 * y + -10) {
+      402653181 * x + 1
+    } else {
+      0
+    }
+  } else {
+    0
+  }
+}
+
+fn main() <Console, Alloc> {
+  print(\"{f(1, 2)}\")
+}
+"
+        .to_string(),
+    );
+    let proofs = arith_proofs(source.as_bytes()).expect("program checks");
+    assert!(!proofs.is_empty(), "expected arith proofs");
+    let mut rules = Rules::default();
+    for (facts, goal, proof) in &proofs {
+        count_rules(proof, &mut rules);
+        check_and_tamper(facts, goal, proof);
+    }
+    assert!(rules.split > 0, "expected Split rule to be exercised");
 }
