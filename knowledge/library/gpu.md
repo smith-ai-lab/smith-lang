@@ -41,7 +41,7 @@ A `Mesh[V]` is a GPU vertex buffer whose elements have user-defined struct type 
 Both shader functions follow the rules of [device code](../language/devices.md#what-the-scope-may-hold): no `Alloc` or I/O effects, no recursion other than a tail call, and only fixed-size data.
 
 ```
-use std.gpu (Vec2, Vec4, Mesh, Pipeline)
+use std.gpu (Mesh, Pipeline, Vec2, Vec4)
 use std.gpu
 
 struct Vertex {
@@ -119,7 +119,7 @@ use std.gpu
 
 fn render_thumbnail() -> [64, 64]Vec4 <Gpu> {
   (tri, pipe) = make_scene()
-  gpu.offscreen(64, 64) { frame ->
+  gpu.offscreen(64, 64) { frame: mut gpu.Frame ->
     gpu.clear(mut frame, Vec4(x: 0.0, y: 0.0, z: 0.0, w: 1.0))
     gpu.draw(mut frame, pipe, tri, Uniforms(scale: 1.0))
   }

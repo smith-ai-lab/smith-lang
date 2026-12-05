@@ -11,7 +11,7 @@ The module `std.window` declares the `Window` [effect](../language/effect-declar
 
 ## Opening a window
 
-`window.open(title, width, height) { frame -> ... }` creates a native window with a GPU surface, runs the lambda once for each frame, and closes the window when the user dismisses it.
+`window.open(title, width, height) { frame: mut gpu.Frame -> ... }` creates a native window with a GPU surface, runs the lambda once for each frame, and closes the window when the user dismisses it.
 
 ```
 use std.gpu (Vec4)
@@ -21,7 +21,7 @@ use std.window
 
 fn main() <Window, Gpu, Diverge> {
   (tri, pipe) = make_scene()
-  window.open("Triangle", 800, 600) { frame ->
+  window.open("Triangle", 800, 600) { frame: mut gpu.Frame ->
     gpu.clear(mut frame, Vec4(x: 0.05, y: 0.05, z: 0.08, w: 1.0))
     gpu.draw(mut frame, pipe, tri, Uniforms(scale: 1.0))
   }
