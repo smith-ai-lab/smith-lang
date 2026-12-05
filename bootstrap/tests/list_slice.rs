@@ -387,6 +387,76 @@ fn main() <Alloc> {
 }
 ",
         ),
+        (
+            "returning closure capturing slice of lent list",
+            "fn bad(xs: List[u64]) -> fn(u64) -> u64
+  requires xs.size >= 2
+{
+  s = xs[..2]
+  fn(_: u64) -> u64 { s.size }
+}
+fn main() <Alloc> {
+  xs: List[u64] = [1, 2, 3]
+  _ = bad(xs)
+}
+",
+        ),
+        (
+            "closure capturing slice stored in struct invalidated by push",
+            "use std.list (push)
+struct Holder {
+  f: fn(u64) -> u64
+}
+fn main() <Alloc> {
+  mut xs: List[u64] = [1, 2, 3, 4]
+  s = xs[1..3]
+  h = Holder(f: fn(_: u64) -> u64 { s.size })
+  push(mut xs, 5)
+  g = h.f
+  _ = g(0)
+}
+",
+        ),
+        (
+            "closure capturing slice bound to name invalidated by push",
+            "use std.list (push)
+fn main() <Alloc> {
+  mut xs: List[u64] = [1, 2, 3, 4]
+  s = xs[1..3]
+  g = fn(_: u64) -> u64 { s.size }
+  push(mut xs, 5)
+  _ = g(0)
+}
+",
+        ),
+        (
+            "same-call aliasing with list moved into struct",
+            "struct Box {
+  list: List[u64]
+}
+fn mix(s: Slice[u64], b: take Box) -> u64 {
+  _ = b.list.size
+  s.size
+}
+fn main() <Alloc> {
+  xs: List[u64] = [1, 2, 3, 4]
+  _ = mix(xs[1..3], Box(list: xs))
+}
+",
+        ),
+        (
+            "same-call aliasing with list moved into tuple",
+            "fn mix(s: Slice[u64], p: take (List[u64], u64)) -> u64 {
+  (l, _) = p
+  _ = l.size
+  s.size
+}
+fn main() <Alloc> {
+  xs: List[u64] = [1, 2, 3, 4]
+  _ = mix(xs[1..3], (xs, 1))
+}
+",
+        ),
     ];
 
     for (label, source) in refused_cases {
@@ -394,6 +464,75 @@ fn main() <Alloc> {
         assert!(
             !errors.is_empty() && errors.iter().any(|e| e.message.contains("xs")),
             "expected borrow error mentioning `xs` for {label}, got {errors:?}"
+        );
+    }
+
+    let container_refused_cases: &[(&str, &str, &str)] = &[
+        (
+            "push to outer list while slice of indexed inner list is live",
+            "xss",
+            "use std.list (push)
+fn main() <Alloc> {
+  mut xss: List[List[u64]] = [[1, 2, 3]]
+  s = xss[0][..]
+  push(mut xss, [4, 5])
+  _ = s.size
+}
+",
+        ),
+        (
+            "assign outer list element while slice of indexed inner list is live",
+            "xss",
+            "fn main() <Alloc> {
+  mut xss: List[List[u64]] = [[1, 2, 3]]
+  s = xss[0][..]
+  xss[0] = [4, 5]
+  _ = s.size
+}
+",
+        ),
+        (
+            "returning slice of indexed inner list of lent parameter",
+            "xss",
+            "fn bad(xss: List[List[u64]]) -> Slice[u64]
+  requires xss.size >= 1
+{
+  xss[0][..]
+}
+fn main() <Alloc> {
+  xss: List[List[u64]] = [[1, 2, 3]]
+  _ = bad(xss)
+}
+",
+        ),
+        (
+            "aliased loop element field slice invalidated by pushing to container field",
+            "a",
+            "use std.list (push)
+struct Box {
+  xs: List[u64]
+}
+struct Arena {
+  boxes: List[Box]
+}
+fn main() <Alloc> {
+  mut a = Arena(boxes: [Box(xs: [1, 2, 3])])
+  mut escaped: Slice[u64] = []
+  loop b in a.boxes {
+    escaped = b.xs[..]
+  }
+  push(mut a.boxes, Box(xs: [4, 5]))
+  _ = escaped.size
+}
+",
+        ),
+    ];
+
+    for (label, expected_name, source) in container_refused_cases {
+        let errors = check(source.as_bytes()).err().unwrap_or_default();
+        assert!(
+            !errors.is_empty() && errors.iter().any(|e| e.message.contains(expected_name)),
+            "expected borrow error mentioning `{expected_name}` for {label}, got {errors:?}"
         );
     }
 
