@@ -747,7 +747,14 @@ fn compute_call_saves(
                 if !regs.is_empty() {
                     regs.sort_unstable_by_key(|&(r, _)| r);
                     regs.dedup_by_key(|&mut (r, _)| r);
-                    let (places, size) = lay_out(regs.iter().map(|&(_, ty)| ty));
+                    let slot_ty = |r: usize, ty: Type| {
+                        if r < offer.float_base {
+                            Type::Int(crate::scalar::Bits::B64)
+                        } else {
+                            ty
+                        }
+                    };
+                    let (places, size) = lay_out(regs.iter().map(|&(r, ty)| slot_ty(r, ty)));
                     max_frame = max_frame.max(size);
                     let with_places: Vec<(usize, Type, u32)> = regs
                         .into_iter()

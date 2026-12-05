@@ -1,5 +1,5 @@
-//! Shrink-wrapping properties on emitted machine code for ELF targets
-//! (`linux_x64` and `linux_arm64`), using the `machine_code` reader.
+//! Shrink-wrapping properties on emitted machine code for ELF targets,
+//! using the `machine_code` reader.
 
 use std::collections::{HashMap, HashSet};
 
@@ -362,10 +362,13 @@ fn every_generated_function_balances_frame_and_saves_only_when_needed() {
             return;
         }
         let program = scalar::passes(&lower(&case.source).expect("generated program lowers"));
-        for target in [Target::LinuxX64, Target::LinuxArm64] {
+        let mut checked = 0usize;
+        for target in Target::ALL {
             let (elf, parts) = target.emit_parts(&program);
-            let (machine, insns) =
-                machine_code::instructions(&elf).expect("ELF target decodes with machine_code");
+            let Some((machine, insns)) = machine_code::instructions(&elf) else {
+                continue;
+            };
+            checked += 1;
             let loaded = elf_loaded_address(&elf);
             for part in &parts {
                 if let Named::Function(id) = part.named {
@@ -374,6 +377,7 @@ fn every_generated_function_balances_frame_and_saves_only_when_needed() {
                 }
             }
         }
+        assert!(checked > 0, "no ELF target in Target::ALL");
     });
 }
 
@@ -430,9 +434,13 @@ fn cold_call_hot_path_takes_no_frame_and_saves_no_registers() {
     }
     // Verify shrink-wrapping on ELF targets: `fast_or_slow` has a return path
     // with zero stack frame adjustment.
-    for target in [Target::LinuxX64, Target::LinuxArm64] {
+    let mut checked = 0usize;
+    for target in Target::ALL {
         let (elf, parts) = target.emit_parts(&program);
-        let (machine, insns) = machine_code::instructions(&elf).expect("ELF decodes");
+        let Some((machine, insns)) = machine_code::instructions(&elf) else {
+            continue;
+        };
+        checked += 1;
         let loaded = elf_loaded_address(&elf);
         let part = parts
             .iter()
@@ -461,4 +469,5 @@ fn cold_call_hot_path_takes_no_frame_and_saves_no_registers() {
             "fast_or_slow ({machine:?}) should not allocate a frame at entry"
         );
     }
+    assert!(checked > 0, "no ELF target in Target::ALL");
 }
