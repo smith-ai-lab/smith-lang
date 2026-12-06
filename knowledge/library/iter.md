@@ -1,0 +1,104 @@
+---
+type: specification
+title: Lazy iterators
+description: The std.iter module: zero-allocation Iterate adapters (filter, map, limit, skip, step) and terminal consumers (sum, count, any, all, find, fold, collect) composed with |>.
+status: built
+---
+
+# Lazy iterators
+
+The module `std.iter` provides lazy, zero-allocation [`Iterate`](../language/iterate.md) adapters and terminal consumers written in pure Smith and composed with the [pipe operator](../language/operators.md#the-pipe-operator) `|>`.
+
+```
+fn filter[I: Iterate[I, T], T](inner: I, pred: fn(T) -> bool) -> Filter[I, T]
+  requires Copy[I]
+fn map[I: Iterate[I, T], T, U](inner: I, f: fn(T) -> U) -> Map[I, T, U]
+  requires Copy[I]
+fn limit[I: Iterate[I, T], T](inner: I, count: Nat) -> Limit[I]
+  requires Copy[I]
+fn skip[I: Iterate[I, T], T](inner: I, count: Nat) -> Skip[I]
+  requires Copy[I]
+fn step[I: Iterate[I, T], T](inner: I, stride: Nat) -> Step[I]
+  requires Copy[I]
+
+fn sum[I: Iterate[I, T], T: Sum](items: I) -> T
+  requires Discard[T]
+fn count[I: Iterate[I, T], T](items: I) -> Nat
+fn any[I: Iterate[I, T], T](items: I, pred: fn(T) -> bool) -> bool
+fn all[I: Iterate[I, T], T](items: I, pred: fn(T) -> bool) -> bool
+fn find[I: Iterate[I, T], T: Copy](items: I, pred: fn(T) -> bool) -> Option[T]
+fn fold[I: Iterate[I, T], T, A](items: I, init: take A, f: fn(take A, T) -> A) -> A
+  requires Discard[A]
+fn collect[I: Iterate[I, T], T: Copy](items: I) -> List[T] <Alloc>
+```
+
+Only `collect` carries `Alloc`, for the final `List` it builds. Every adapter and every other consumer allocates nothing and inlines into a single pass.
+
+## Adapters
+
+Each adapter wraps an `Iterate` value with `Copy` — such as [`words(s)`](text.md#words), a `str`, a [`Slice`](slice.md) (including a borrowed slice `xs[..]` of a [`List`](list.md)), or another adapter — and implements `Iterate` itself.
+
+- `filter(inner, pred)` yields only the elements of `inner` for which `pred` gives `true`.
+- `map(inner, f)` yields `f(v)` for each element `v` of `inner`.
+- `limit(inner, count)` yields at most `count` elements and stops `inner` with `Flow.stop` once `count` elements have been yielded (or immediately when `count == 0`). Because `take` is a reserved keyword in Smith, this adapter is named `limit`, matching [`std.sql.limit`](sql.md).
+- `skip(inner, count)` discards the first `count` elements of `inner` and yields the rest.
+- `step(inner, stride)` yields every `stride`-th element starting with the first, and yields nothing when `stride == 0`.
+
+```
+use std.iter
+use std.text
+
+fn total_word_bytes(input: str) -> Nat {
+  text.words(input)
+    |> iter.filter { s -> s.size > 0 }
+    |> iter.map { s -> s.size }
+    |> iter.sum()
+}
+```
+
+`total_word_bytes` carries no `Alloc`, builds no intermediate list, and runs in a single inlined loop.
+
+To pipe a `List` through adapters without copying or consuming it, slice it with `xs[..]`:
+
+```
+use std.int (wrapping_mul)
+use std.iter
+
+fn scaled_above_two(xs: List[i64]) -> List[i64] <Alloc> {
+  xs[..]
+    |> iter.filter { x -> x > 2 }
+    |> iter.map { x -> wrapping_mul(x, 10) }
+    |> iter.collect()
+}
+```
+
+Here only the final `List` returned by `collect` is allocated.
+
+## Consumers
+
+Consumers lend their `Iterate` argument, so they work on any `Iterate` value, including a `List` directly (`xs |> iter.sum()`).
+
+- `sum(items)` adds every element using the `Sum` trait, starting from `Sum[T].sum_zero()`. `Sum` is implemented for `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64` (using `wrapping_add`) and for `f32` and `f64` (using `+`).
+- `count(items)` gives the number of elements as a `Nat`.
+- `any(items, pred)` gives `true` as soon as `pred` gives `true` for an element, short-circuiting the remaining elements via `Flow.stop`, and `false` otherwise.
+- `all(items, pred)` gives `false` as soon as `pred` gives `false` for an element, short-circuiting the remaining elements via `Flow.stop`, and `true` otherwise.
+- `find(items, pred)` gives `.some(v)` for the first element where `pred(v)` is `true`, short-circuiting the remaining elements via `Flow.stop`, and `.none` otherwise.
+- `fold(items, init, f)` threads an accumulator starting from `init` through `f(acc, v)` for each element `v` and gives the final accumulator.
+- `collect(items)` pushes each element into a new `List` and gives it.
+
+## The forms
+
+| Written | Is |
+| --- | --- |
+| `xs \|> iter.filter { x -> p }` | `Filter`, keeping elements where `p` is `true` |
+| `xs \|> iter.map { x -> e }` | `Map`, transforming each element with `e` |
+| `xs \|> iter.limit(n)` | `Limit`, yielding at most `n` elements and short-circuiting |
+| `xs \|> iter.skip(n)` | `Skip`, dropping the first `n` elements |
+| `xs \|> iter.step(k)` | `Step`, yielding every `k`-th element starting at the first |
+| `xs \|> iter.sum()` | Sum of all elements via `Sum` |
+| `xs \|> iter.count()` | Number of elements as `Nat` |
+| `xs \|> iter.any { x -> p }` | `true` if any element satisfies `p` (short-circuits) |
+| `xs \|> iter.all { x -> p }` | `true` if every element satisfies `p` (short-circuits) |
+| `xs \|> iter.find { x -> p }` | First element satisfying `p` as `Option` (short-circuits) |
+| `xs \|> iter.fold(init) { acc, x -> e }` | Left fold over all elements |
+| `xs \|> iter.collect()` | Collects all elements into a `List` (`<Alloc>`) |
