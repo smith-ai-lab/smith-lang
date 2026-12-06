@@ -1,0 +1,42 @@
+// Two-component 32-bit float vector.
+pub struct Vec2 {
+  pub x: f32
+  pub y: f32
+}
+
+// Four-component 32-bit float vector (clip position or RGBA color).
+pub struct Vec4 {
+  pub x: f32
+  pub y: f32
+  pub z: f32
+  pub w: f32
+}
+
+// Persistent fixed-size value residing in GPU memory.
+pub struct Buffer[T] {
+  value: T
+}
+
+without Copy for Buffer
+
+// Places a fixed-size value in GPU memory.
+pub fn upload[T](value: take T) -> Buffer[T] <Gpu> {
+  with device(gpu)
+  Buffer(value: value)
+}
+
+// Reads a GPU buffer back to host memory.
+pub fn download[T](buf: take Buffer[T]) -> T <Gpu> {
+  with device(gpu)
+  buf.value
+}
+
+// Runs a GPU kernel over a persistent buffer in place without copying it
+// back to the host.
+pub fn run[T: Copy, R](buf: mut Buffer[T], body: fn(T) -> (T, R)) -> R <Gpu>
+  requires Discard[T]
+{
+  (next, result) = body(buf.value)
+  buf = upload(next)
+  result
+}

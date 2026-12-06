@@ -2983,11 +2983,19 @@ pub struct Checked {
     /// The numbers of the properties (`smith_test_<k>`) that the checker
     /// proved for every value of their parameter types, and which are not run.
     pub proved: std::collections::BTreeSet<usize>,
+    /// Extracted GPU compute kernels when requested via [`check_gpu_kernels`].
+    pub gpu_kernels: Vec<crate::target::spirv::KernelSpec>,
 }
 
 /// `check`, and the core term of the functions of the file that have one.
 pub fn check_core(file: File, library: &Library) -> Result<Checked, Vec<Error>> {
-    check_reading(file, library, &PRELUDE, None, true, true)
+    check_reading(file, library, &PRELUDE, None, true, false, true)
+}
+
+/// `check`, and extracts GPU compute kernel specifications for every `for`
+/// comprehension and reduction inside `with device(gpu)` or `std.gpu.run`.
+pub fn check_gpu_kernels(file: File, library: &Library) -> Result<Checked, Vec<Error>> {
+    check_reading(file, library, &PRELUDE, None, false, true, true)
 }
 
 /// Checks the file, and lowers what `main` reaches to the scalar form. Every
@@ -3039,7 +3047,7 @@ fn check_with(
     prelude: &Prelude,
     build: bool,
 ) -> Result<Checked, Vec<Error>> {
-    check_reading(file, library, prelude, None, false, build)
+    check_reading(file, library, prelude, None, false, false, build)
 }
 
 /// Which of the prelude's traits of numbers the module writes a name of: a
@@ -3065,6 +3073,7 @@ fn check_reading(
     prelude: &Prelude,
     whole: Option<&str>,
     want_core: bool,
+    want_gpu: bool,
     build: bool,
 ) -> Result<Checked, Vec<Error>> {
     // Whether a function of a module is given a struct of arguments, which the
@@ -3170,7 +3179,7 @@ fn check_reading(
         lazy,
         (errors, warnings, &refused),
         (prelude, &numeric),
-        (whole, want_core, build),
+        (whole, want_core, want_gpu, build),
         skip_std_proofs,
     );
     if unimported.is_empty() {
@@ -3224,6 +3233,7 @@ fn check_library_part(library: &Library, part: usize, parts: usize) -> Vec<Error
             library,
             &PRELUDE,
             Some(&format!("std.{name}")),
+            false,
             false,
             true,
         ) {
@@ -3285,7 +3295,7 @@ fn check_file(
     mut lazy: Lazy,
     (mut errors, import_warnings, refused_qualified): (Vec<Error>, Vec<Error>, &[Pos]),
     (prelude, numeric): (&Prelude, &[bool]),
-    (whole, want_core, build): (bool, bool, bool),
+    (whole, want_core, want_gpu, build): (bool, bool, bool, bool),
     skip_std_proofs: Set<usize>,
 ) -> Result<Checked, Vec<Error>> {
     let mut loaded: Vec<usize> = Vec::new();
@@ -3625,7 +3635,7 @@ fn check_file(
             &loaded,
             prelude,
             numeric,
-            (whole, want_core, build),
+            (whole, want_core, want_gpu, build),
         );
     }
 
@@ -3655,7 +3665,7 @@ fn check_file(
         &loaded,
         prelude,
         numeric,
-        (whole, want_core, build),
+        (whole, want_core, want_gpu, build),
     )
 }
 
@@ -3672,7 +3682,7 @@ fn finish_check_file(
     loaded: &[usize],
     prelude: &Prelude<'_>,
     numeric: &[bool],
-    (whole, want_core, build): (bool, bool, bool),
+    (whole, want_core, want_gpu, build): (bool, bool, bool, bool),
 ) -> Result<Checked, Vec<Error>> {
     let mut checker = run_checker(defs, errors, main, start_at, reached, unbuilt);
     if whole {
@@ -3760,6 +3770,11 @@ fn finish_check_file(
             })
             .collect());
     }
+    let gpu_kernels = if want_gpu && holes.is_empty() {
+        to_scalar::lower_gpu_kernels(&typed, start.clone())?
+    } else {
+        Vec::new()
+    };
     let program = if holes.is_empty() {
         to_scalar::lower(&typed, start)?
     } else {
@@ -3786,6 +3801,7 @@ fn finish_check_file(
         prelude_loaded: loaded.len(),
         core,
         proved,
+        gpu_kernels,
         prelude_numeric: (prelude.numeric.iter().zip(numeric))
             .filter(|(_, wanted)| **wanted)
             .map(|(n, _)| n.names[0].to_string())
@@ -5142,7 +5158,7 @@ fn not_defined(module: &str, kind: Kind, name: &str) -> ! {
 /// the prelude does not hold is imported from: the module that exports it or
 /// the one that holds an effect the compiler builds.
 fn std_home(name: &str) -> Option<&'static str> {
-    if PRELUDE_LISTED.contains(&name) {
+    if PRELUDE_LISTED.contains(&name) || matches!(name, "code" | "run") {
         return None;
     }
     STD_EXPORTS
