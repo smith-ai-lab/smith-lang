@@ -25,6 +25,7 @@ mod wasm_code;
 mod wasm_host;
 mod wasm_module;
 mod wasm_structure;
+pub mod window;
 mod windows_arm64;
 mod windows_x64;
 mod x86_64;

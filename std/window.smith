@@ -1,0 +1,31 @@
+use std.gpu (Frame)
+
+// Permission to open a native operating-system window and present GPU frames.
+pub effect Window {
+  pub fn open(
+    title: str,
+    width: u32,
+    height: u32,
+    body: fn(mut Frame) <Gpu>,
+  ) <Gpu, Diverge>
+}
+
+fn touch_gpu() <Gpu> {
+  with device(gpu)
+  ()
+}
+
+// Default target-provided implementation when `Window` reaches `main` with no
+// handler. Native windowing and GPU presentation are provided by the runtime
+// layer in `bootstrap/src/target/window.rs`.
+fn system_open(
+  title: str,
+  width: u32,
+  height: u32,
+  body: fn(mut Frame) <Gpu>,
+) <Gpu, Diverge> {
+  touch_gpu()
+  loop {
+    break
+  }
+}
