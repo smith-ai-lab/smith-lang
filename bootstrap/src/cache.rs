@@ -11,10 +11,11 @@
 //! Caching is strictly best-effort: I/O failures, corrupted files, or
 //! concurrent evictions are treated as cache misses and never fail a build.
 
+use std::cell::Cell;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use crate::check::Checked;
@@ -70,43 +71,45 @@ pub struct Stats {
     pub proof_skips: usize,
 }
 
-static ENTRY_HITS: AtomicUsize = AtomicUsize::new(0);
-static ENTRY_MISSES: AtomicUsize = AtomicUsize::new(0);
-static USER_MODULE_HITS: AtomicUsize = AtomicUsize::new(0);
-static USER_MODULE_MISSES: AtomicUsize = AtomicUsize::new(0);
-static USER_MODULE_PARSES: AtomicUsize = AtomicUsize::new(0);
-static STD_MODULE_HITS: AtomicUsize = AtomicUsize::new(0);
-static STD_MODULE_MISSES: AtomicUsize = AtomicUsize::new(0);
-static PRELUDE_HITS: AtomicUsize = AtomicUsize::new(0);
-static PRELUDE_MISSES: AtomicUsize = AtomicUsize::new(0);
-static PROOF_SKIPS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static ENTRY_HITS: Cell<usize> = const { Cell::new(0) };
+    static ENTRY_MISSES: Cell<usize> = const { Cell::new(0) };
+    static USER_MODULE_HITS: Cell<usize> = const { Cell::new(0) };
+    static USER_MODULE_MISSES: Cell<usize> = const { Cell::new(0) };
+    static USER_MODULE_PARSES: Cell<usize> = const { Cell::new(0) };
+    static STD_MODULE_HITS: Cell<usize> = const { Cell::new(0) };
+    static STD_MODULE_MISSES: Cell<usize> = const { Cell::new(0) };
+    static PRELUDE_HITS: Cell<usize> = const { Cell::new(0) };
+    static PRELUDE_MISSES: Cell<usize> = const { Cell::new(0) };
+    static PROOF_SKIPS: Cell<usize> = const { Cell::new(0) };
+}
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static FIRST_TRIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static WRITTEN_SINCE_TRIM: AtomicU64 = AtomicU64::new(0);
 
-/// Returns a snapshot of the process-wide module cache counters.
+/// Returns a snapshot of the current thread's module cache counters.
 pub fn stats() -> Stats {
     Stats {
-        entry_hits: ENTRY_HITS.load(Ordering::Relaxed),
-        entry_misses: ENTRY_MISSES.load(Ordering::Relaxed),
-        user_module_hits: USER_MODULE_HITS.load(Ordering::Relaxed),
-        user_module_misses: USER_MODULE_MISSES.load(Ordering::Relaxed),
-        user_module_parses: USER_MODULE_PARSES.load(Ordering::Relaxed),
-        std_module_hits: STD_MODULE_HITS.load(Ordering::Relaxed),
-        std_module_misses: STD_MODULE_MISSES.load(Ordering::Relaxed),
-        prelude_hits: PRELUDE_HITS.load(Ordering::Relaxed),
-        prelude_misses: PRELUDE_MISSES.load(Ordering::Relaxed),
-        proof_skips: PROOF_SKIPS.load(Ordering::Relaxed),
+        entry_hits: ENTRY_HITS.get(),
+        entry_misses: ENTRY_MISSES.get(),
+        user_module_hits: USER_MODULE_HITS.get(),
+        user_module_misses: USER_MODULE_MISSES.get(),
+        user_module_parses: USER_MODULE_PARSES.get(),
+        std_module_hits: STD_MODULE_HITS.get(),
+        std_module_misses: STD_MODULE_MISSES.get(),
+        prelude_hits: PRELUDE_HITS.get(),
+        prelude_misses: PRELUDE_MISSES.get(),
+        proof_skips: PROOF_SKIPS.get(),
     }
 }
 
 pub(crate) fn record_user_module_parse() {
-    USER_MODULE_PARSES.fetch_add(1, Ordering::Relaxed);
+    USER_MODULE_PARSES.set(USER_MODULE_PARSES.get() + 1);
 }
 
 pub(crate) fn record_proof_skip() {
-    PROOF_SKIPS.fetch_add(1, Ordering::Relaxed);
+    PROOF_SKIPS.set(PROOF_SKIPS.get() + 1);
 }
 
 thread_local! {
@@ -364,10 +367,10 @@ pub(crate) fn load_checked(key: &[u8; 32]) -> Option<Checked> {
     if let Some(bytes) = raw
         && let Some(checked) = scalar_codec::decode_checked(&bytes)
     {
-        ENTRY_HITS.fetch_add(1, Ordering::Relaxed);
+        ENTRY_HITS.set(ENTRY_HITS.get() + 1);
         return Some(checked);
     }
-    ENTRY_MISSES.fetch_add(1, Ordering::Relaxed);
+    ENTRY_MISSES.set(ENTRY_MISSES.get() + 1);
     None
 }
 
@@ -383,7 +386,7 @@ pub(crate) fn store_checked(key: &[u8; 32], checked: &Checked) {
 pub(crate) fn load_errors(key: &[u8; 32]) -> Option<Vec<Error>> {
     let bytes = read_raw('e', key)?;
     let errors = scalar_codec::decode_errors(&bytes)?;
-    ENTRY_HITS.fetch_add(1, Ordering::Relaxed);
+    ENTRY_HITS.set(ENTRY_HITS.get() + 1);
     Some(errors)
 }
 
@@ -401,10 +404,10 @@ pub(crate) fn load_user_module(key: &[u8; 32], line_add: usize) -> Option<Cached
     if let Some(bytes) = read_raw('m', key)
         && let Some(module) = ast_codec::decode_user_module(&bytes, line_add)
     {
-        USER_MODULE_HITS.fetch_add(1, Ordering::Relaxed);
+        USER_MODULE_HITS.set(USER_MODULE_HITS.get() + 1);
         return Some(module);
     }
-    USER_MODULE_MISSES.fetch_add(1, Ordering::Relaxed);
+    USER_MODULE_MISSES.set(USER_MODULE_MISSES.get() + 1);
     None
 }
 
@@ -425,10 +428,10 @@ pub(crate) fn load_std_disk(key: &[u8; 32]) -> Option<CachedStdDisk> {
     if let Some(bytes) = read_raw('s', key)
         && let Some(data) = ast_codec::decode_std_disk(&bytes)
     {
-        STD_MODULE_HITS.fetch_add(1, Ordering::Relaxed);
+        STD_MODULE_HITS.set(STD_MODULE_HITS.get() + 1);
         return Some(data);
     }
-    STD_MODULE_MISSES.fetch_add(1, Ordering::Relaxed);
+    STD_MODULE_MISSES.set(STD_MODULE_MISSES.get() + 1);
     None
 }
 
@@ -443,10 +446,10 @@ pub(crate) fn load_prelude_disk(key: &[u8; 32]) -> Option<CachedPreludeDisk> {
     if let Some(bytes) = read_raw('p', key)
         && let Some(data) = ast_codec::decode_prelude_disk(&bytes)
     {
-        PRELUDE_HITS.fetch_add(1, Ordering::Relaxed);
+        PRELUDE_HITS.set(PRELUDE_HITS.get() + 1);
         return Some(data);
     }
-    PRELUDE_MISSES.fetch_add(1, Ordering::Relaxed);
+    PRELUDE_MISSES.set(PRELUDE_MISSES.get() + 1);
     None
 }
 
