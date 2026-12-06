@@ -12,6 +12,10 @@ pub fn copy[T: Copy](list: List[T]) -> List[T] <Alloc> {
   made
 }
 
+pub fn with_capacity[T](cap: Nat) -> List[T] <Alloc> {
+  __with_capacity(cap)
+}
+
 pub fn freeze[T](list: take List[T]) -> Slice[T] {
   __freeze(list)
 }

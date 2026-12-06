@@ -222,6 +222,63 @@ impl<'a> Lowering<'a> {
         (self.typed.type_of(expr, env), values[..2].to_vec())
     }
 
+    /// Lowers `__with_capacity(cap)`: returns an empty list `[start, 0, cap]`
+    /// with pre-allocated backing storage for `cap` elements. When `cap == 0`
+    /// or the element has zero size, no memory is requested. If `cap * stride`
+    /// would overflow or exceed the allocator's limit, requests a huge size so
+    /// the allocator cleanly refuses it.
+    pub(super) fn with_capacity(
+        &mut self,
+        out: &mut Out<'a>,
+        expr: &'a Expr,
+        call: &'a Call,
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let ty = self.typed.type_of(expr, env);
+        let scalars = self.element(&ty);
+        let (_, stride) = form::element(&scalars);
+        let cap = self.expr(out, &call.args[0].value, env).1[0];
+        let zero = out.int(form::Bits::B64, 0);
+        let none = out.constant(form::Constant::Null, form::Type::Address);
+        if stride == 0 {
+            return (ty, vec![none, zero, cap]);
+        }
+        let is_zero = out.compare(form::Compare::Equal, cap, zero);
+        let blocks = out.switch(is_zero, 2);
+        let (alloc_block, empty_block) = (blocks[0], blocks[1]);
+        out.current = alloc_block;
+        let max_cap = ((1u64 << 62) - 1) / stride;
+        let limit = out.int(form::Bits::B64, i128::from(max_cap));
+        let overflows = out.compare(form::Compare::LessU, limit, cap);
+        let width = out.int(form::Bits::B64, i128::from(stride));
+        let product = out.binary(form::Binary::Mul, cap, width);
+        let huge = out.int(form::Bits::B64, i128::from((1u64 << 62) + 1));
+        let bytes = out.choose(overflows, huge, product);
+        let start = out.emit(
+            form::Op::System {
+                call: form::System::Allocate,
+                args: vec![bytes],
+            },
+            vec![form::Type::Address],
+        )[0];
+        let alloc_end = out.current;
+        out.current = empty_block;
+        let empty_end = out.current;
+        let list_types = [
+            form::Type::Address,
+            form::Type::Int(form::Bits::B64),
+            form::Type::Int(form::Bits::B64),
+        ];
+        let values = out.join(
+            &list_types,
+            vec![
+                (alloc_end, vec![start, zero, cap]),
+                (empty_end, vec![none, zero, zero]),
+            ],
+        );
+        (ty, values)
+    }
+
     /// Lowers `of[a..b]`, `of[..b]`, or `of[a..]`: the address of element `a`
     /// and `b - a` elements, with nothing copied.
     pub(super) fn piece(

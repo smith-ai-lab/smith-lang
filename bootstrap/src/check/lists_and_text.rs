@@ -33,7 +33,13 @@ fn is_library_finish(call: &Call) -> bool {
 /// Whether a call is of a function that only the library calls, and that a
 /// function of this file builds, rather than an intrinsic of numbers.
 pub(super) fn is_library_call(call: &Call) -> bool {
-    is_library_append(call) || is_library_finish(call) || is_utf8(call)
+    is_library_append(call) || is_library_finish(call) || is_utf8(call) || is_with_capacity(call)
+}
+
+/// Whether a call is of `__with_capacity`, which `with_capacity` of `std.list`
+/// calls to allocate an empty list with room for `cap` elements.
+pub(super) fn is_with_capacity(call: &Call) -> bool {
+    call.qualifier.is_none() && call.callee == "__with_capacity" && of_std(call.pos)
 }
 
 /// Whether a call is of `append`, as `push` is of `push`.
@@ -238,6 +244,28 @@ impl<'a> Checker<'a> {
                 ));
                 Ty::Unknown
             }
+        }
+    }
+
+    /// Checks `__with_capacity(cap)`, which gives an empty list with room for
+    /// `cap` elements.
+    pub(super) fn with_capacity(&mut self, body: &mut Body<'a>, call: &Call, want: &Want) -> Ty {
+        let plain = call.args.iter().all(|a| a.name.is_none() && !a.after);
+        if call.args.len() != 1 || !plain {
+            self.errors.push(Error::new(
+                call.pos,
+                "`with_capacity` takes the one capacity to allocate",
+            ));
+            return self.unknown_call(body, call);
+        }
+        self.needs_named(body, "Alloc", call.pos, "`__with_capacity`");
+        let nat = Ty::Int(Int::U64);
+        let value = &call.args[0].value;
+        let given = self.expr(body, value, &Want::Ty(nat.clone()));
+        self.expect(body, value, &given, &nat);
+        match want {
+            Want::Ty(Ty::List(of)) => Ty::List(of.clone()),
+            _ => Ty::Unknown,
         }
     }
 

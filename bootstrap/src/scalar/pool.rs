@@ -59,10 +59,11 @@ pub fn take_sized() -> Function {
     let mut f = Builder::new();
     let p = f.params(&[NEXT, LEFT]);
     let (pool, bytes) = (p[0], p[1]);
+    let (small, _) = f.block(&[]);
     let (search, s) = f.block(&[LEFT, LEFT]);
     let (found, c) = f.block(&[LEFT, LEFT]);
     let (more, m) = f.block(&[LEFT, LEFT]);
-    let (reuse, r) = f.block(&[NEXT, NEXT]);
+    let (reuse, r) = f.block(&[NEXT, NEXT, LEFT]);
     let (carve, k) = f.block(&[LEFT, LEFT]);
     let (refill, i) = f.block(&[LEFT, LEFT]);
     let (have, h) = f.block(&[LEFT, LEFT]);
@@ -75,11 +76,39 @@ pub fn take_sized() -> Function {
     let (fresh, _) = f.block(&[]);
     let zero = runtime::int(&mut f, 0);
     let one = runtime::int(&mut f, 1);
+    let three = runtime::int(&mut f, 3);
     let eight = runtime::int(&mut f, 8);
     let header = runtime::int(&mut f, HEADER);
     let total = f.binary(Binary::Add, bytes, header);
-    let first = runtime::int(&mut f, FIRST);
-    f.jump(search, vec![zero, first]);
+    // Small-object fast path: requests whose piece fits in the first four
+    // size classes (64, 128, 256, 512 bytes — covering all payloads <= 496
+    // bytes, including every <= 256-byte allocation) compute their class and
+    // size branchlessly in O(1) without entering the search loop.
+    let small_max = runtime::int(&mut f, FIRST << 3);
+    let is_big = f.compare(Compare::LessU, small_max, total);
+    let big_start_class = runtime::int(&mut f, 4);
+    let big_start_size = runtime::int(&mut f, FIRST << 4);
+    f.switch(
+        is_big,
+        vec![
+            (small, vec![]),
+            (search, vec![big_start_class, big_start_size]),
+        ],
+    );
+    f.at(small);
+    let c64 = runtime::int(&mut f, FIRST);
+    let c128 = runtime::int(&mut f, FIRST << 1);
+    let c256 = runtime::int(&mut f, FIRST << 2);
+    let gt64 = f.compare(Compare::LessU, c64, total);
+    let gt128 = f.compare(Compare::LessU, c128, total);
+    let gt256 = f.compare(Compare::LessU, c256, total);
+    let w0 = f.widen(false, gt64, Bits::B64);
+    let w1 = f.widen(false, gt128, Bits::B64);
+    let w2 = f.widen(false, gt256, Bits::B64);
+    let c01 = f.binary(Binary::Add, w0, w1);
+    let small_class = f.binary(Binary::Add, c01, w2);
+    let small_size = f.binary(Binary::ShiftLeft, c64, small_class);
+    f.jump(found, vec![small_class, small_size]);
     // The smallest class whose piece holds the request and its header.
     f.at(search);
     let (class, size) = (s[0], s[1]);
@@ -101,7 +130,7 @@ pub fn take_sized() -> Function {
     f.at(found);
     let (class, size) = (c[0], c[1]);
     let sixteen = runtime::int(&mut f, 16);
-    let by = f.binary(Binary::Mul, class, eight);
+    let by = f.binary(Binary::ShiftLeft, class, three);
     let skip = f.binary(Binary::Add, by, sixteen);
     let slot = f.binary(Binary::Add, pool, skip);
     let head = f.load(NEXT, slot);
@@ -109,17 +138,14 @@ pub fn take_sized() -> Function {
     let empty = f.compare(Compare::Equal, head_word, zero);
     f.switch(
         empty,
-        vec![(reuse, vec![head, slot]), (carve, vec![class, size])],
+        vec![(reuse, vec![head, slot, size]), (carve, vec![class, size])],
     );
     f.at(reuse);
-    let (piece, slot) = (r[0], r[1]);
+    let (piece, slot, size) = (r[0], r[1], r[2]);
     let after_at = f.binary(Binary::Add, piece, eight);
     let after = f.load(NEXT, after_at);
     f.store(slot, after);
     let given = f.binary(Binary::Add, piece, header);
-    let class = f.load(LEFT, piece);
-    let first_size = runtime::int(&mut f, FIRST);
-    let size = f.binary(Binary::ShiftLeft, first_size, class);
     let capacity = f.binary(Binary::Sub, size, header);
     f.ret(vec![given, capacity]);
     // The chunk being carved gives the piece when it has the room, and a new
@@ -237,7 +263,8 @@ pub fn give() -> Function {
     f.switch(is_large, vec![(keep, vec![]), (large, vec![])]);
     f.at(keep);
     let sixteen = runtime::int(&mut f, 16);
-    let by = f.binary(Binary::Mul, class, eight);
+    let three = runtime::int(&mut f, 3);
+    let by = f.binary(Binary::ShiftLeft, class, three);
     let skip = f.binary(Binary::Add, by, sixteen);
     let slot = f.binary(Binary::Add, pool, skip);
     let head = f.load(NEXT, slot);
