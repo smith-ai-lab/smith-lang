@@ -197,10 +197,19 @@ fn find_innermost_loops(f: &Function) -> Vec<InnerLoop> {
     innermost
 }
 
-fn splice_before_header(f: &mut Function, header: usize, old_len: usize) {
+fn splice_before_header(f: &mut Function, header: usize, old_len: usize, loop_at: Place) {
     let k = f.blocks.len() - old_len;
     if k == 0 {
         return;
+    }
+    if !loop_at.is_none() {
+        for block in &mut f.blocks[old_len..] {
+            for inst in &mut block.instructions {
+                if inst.at.is_none() {
+                    inst.at = loop_at;
+                }
+            }
+        }
     }
     f.blocks[header..].rotate_right(k);
     let remap = |b: usize| -> usize {
@@ -229,22 +238,30 @@ fn transform(f: &mut Function) -> bool {
     for i in 0..loops.len() {
         let header = loops[i].header;
         let old_len = f.blocks.len();
-        let did = if loops[i].body.len() == 1 {
-            try_vectorize_or_unroll_single_block(f, header)
+        let (did, loop_at) = if loops[i].body.len() == 1 {
+            let at = f.blocks[header]
+                .instructions
+                .last()
+                .map_or(Place::NONE, |inst| inst.at);
+            (try_vectorize_or_unroll_single_block(f, header), at)
         } else if loops[i].body.len() == 2 {
             let latch = if loops[i].body[0] == header {
                 loops[i].body[1]
             } else {
                 loops[i].body[0]
             };
-            try_unroll_two_block_early_exit(f, header, latch)
+            let at = f.blocks[latch]
+                .instructions
+                .last()
+                .map_or(Place::NONE, |inst| inst.at);
+            (try_unroll_two_block_early_exit(f, header, latch), at)
         } else {
-            false
+            (false, Place::NONE)
         };
         if did {
             changed = true;
             let k = f.blocks.len() - old_len;
-            splice_before_header(f, header, old_len);
+            splice_before_header(f, header, old_len, loop_at);
             let remap = |b: usize| -> usize {
                 if b >= old_len {
                     header + (b - old_len)
