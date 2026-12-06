@@ -5,8 +5,8 @@
 //! crate dependencies:
 //!
 //! - **Linux**: Pure-Rust Wayland wire protocol over Unix domain sockets
-//!   (`WAYLAND_DISPLAY` / `XDG_RUNTIME_DIR`) + Vulkan `VK_KHR_wayland_surface` /
-//!   `VK_KHR_swapchain`.
+//!   (`WAYLAND_DISPLAY` / `XDG_RUNTIME_DIR`) + Vulkan offscreen rendering
+//!   presented via Wayland `wl_shm` shared-memory buffers.
 //! - **Windows**: Win32 `user32.dll` / `kernel32.dll` + Vulkan
 //!   `VK_KHR_win32_surface` / `VK_KHR_swapchain`.
 //! - **macOS**: Cocoa `NSWindow` + `CAMetalLayer` via `libobjc.A.dylib` + Metal
@@ -125,7 +125,19 @@ pub mod wayland {
     pub const WL_COMPOSITOR_CREATE_SURFACE: u16 = 0;
 
     pub const WL_SURFACE_DESTROY: u16 = 0;
+    pub const WL_SURFACE_ATTACH: u16 = 1;
+    pub const WL_SURFACE_DAMAGE: u16 = 2;
     pub const WL_SURFACE_COMMIT: u16 = 6;
+    pub const WL_SURFACE_DAMAGE_BUFFER: u16 = 9;
+
+    pub const WL_SHM_CREATE_POOL: u16 = 0;
+    pub const WL_SHM_FORMAT_ARGB8888: u32 = 0;
+    pub const WL_SHM_FORMAT_XRGB8888: u32 = 1;
+
+    pub const WL_SHM_POOL_CREATE_BUFFER: u16 = 0;
+    pub const WL_SHM_POOL_DESTROY: u16 = 1;
+
+    pub const WL_BUFFER_DESTROY: u16 = 0;
 
     pub const XDG_WM_BASE_DESTROY: u16 = 0;
     pub const XDG_WM_BASE_GET_XDG_SURFACE: u16 = 2;
@@ -374,6 +386,56 @@ pub mod wayland {
         }
     }
 
+    pub fn wl_surface_attach(surface_id: u32, buffer_id: u32, x: i32, y: i32) -> WaylandMessage {
+        let mut w = WireWriter::new();
+        w.put_u32(buffer_id);
+        w.put_i32(x);
+        w.put_i32(y);
+        WaylandMessage {
+            object_id: surface_id,
+            opcode: WL_SURFACE_ATTACH,
+            payload: w.finish(),
+        }
+    }
+
+    pub fn wl_surface_damage(
+        surface_id: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> WaylandMessage {
+        let mut w = WireWriter::new();
+        w.put_i32(x);
+        w.put_i32(y);
+        w.put_i32(width);
+        w.put_i32(height);
+        WaylandMessage {
+            object_id: surface_id,
+            opcode: WL_SURFACE_DAMAGE,
+            payload: w.finish(),
+        }
+    }
+
+    pub fn wl_surface_damage_buffer(
+        surface_id: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> WaylandMessage {
+        let mut w = WireWriter::new();
+        w.put_i32(x);
+        w.put_i32(y);
+        w.put_i32(width);
+        w.put_i32(height);
+        WaylandMessage {
+            object_id: surface_id,
+            opcode: WL_SURFACE_DAMAGE_BUFFER,
+            payload: w.finish(),
+        }
+    }
+
     pub fn wl_surface_commit(surface_id: u32) -> WaylandMessage {
         WaylandMessage {
             object_id: surface_id,
@@ -386,6 +448,58 @@ pub mod wayland {
         WaylandMessage {
             object_id: surface_id,
             opcode: WL_SURFACE_DESTROY,
+            payload: Vec::new(),
+        }
+    }
+
+    /// Encodes `wl_shm.create_pool(id, fd, size)`. The file descriptor `fd` is
+    /// transmitted out-of-band as `SCM_RIGHTS` ancillary data on the socket.
+    pub fn wl_shm_create_pool(shm_id: u32, pool_id: u32, size: i32) -> WaylandMessage {
+        let mut w = WireWriter::new();
+        w.put_u32(pool_id);
+        w.put_i32(size);
+        WaylandMessage {
+            object_id: shm_id,
+            opcode: WL_SHM_CREATE_POOL,
+            payload: w.finish(),
+        }
+    }
+
+    pub fn wl_shm_pool_create_buffer(
+        pool_id: u32,
+        buffer_id: u32,
+        offset: i32,
+        width: i32,
+        height: i32,
+        stride: i32,
+        format: u32,
+    ) -> WaylandMessage {
+        let mut w = WireWriter::new();
+        w.put_u32(buffer_id);
+        w.put_i32(offset);
+        w.put_i32(width);
+        w.put_i32(height);
+        w.put_i32(stride);
+        w.put_u32(format);
+        WaylandMessage {
+            object_id: pool_id,
+            opcode: WL_SHM_POOL_CREATE_BUFFER,
+            payload: w.finish(),
+        }
+    }
+
+    pub fn wl_shm_pool_destroy(pool_id: u32) -> WaylandMessage {
+        WaylandMessage {
+            object_id: pool_id,
+            opcode: WL_SHM_POOL_DESTROY,
+            payload: Vec::new(),
+        }
+    }
+
+    pub fn wl_buffer_destroy(buffer_id: u32) -> WaylandMessage {
+        WaylandMessage {
+            object_id: buffer_id,
+            opcode: WL_BUFFER_DESTROY,
             payload: Vec::new(),
         }
     }
@@ -607,6 +721,329 @@ pub mod wayland {
         })
     }
 
+    #[cfg(unix)]
+    mod unix_sys {
+        use std::ffi::{c_char, c_int, c_void};
+        use std::io::ErrorKind;
+        use std::ptr;
+
+        const POLLOUT: i16 = 0x0004;
+        const PROT_READ: c_int = 0x1;
+        const PROT_WRITE: c_int = 0x2;
+        const MAP_SHARED: c_int = 0x1;
+
+        #[cfg(target_os = "linux")]
+        const SOL_SOCKET: c_int = 1;
+        #[cfg(target_os = "macos")]
+        const SOL_SOCKET: c_int = 0xffff;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        const SOL_SOCKET: c_int = 1;
+
+        const SCM_RIGHTS: c_int = 1;
+
+        #[cfg(target_os = "linux")]
+        const MSG_NOSIGNAL: c_int = 0x4000;
+        #[cfg(not(target_os = "linux"))]
+        const MSG_NOSIGNAL: c_int = 0;
+
+        #[repr(C)]
+        struct PollFd {
+            fd: c_int,
+            events: i16,
+            revents: i16,
+        }
+
+        #[repr(C)]
+        struct IoVec {
+            iov_base: *mut c_void,
+            iov_len: usize,
+        }
+
+        #[cfg(target_os = "linux")]
+        #[repr(C)]
+        struct MsgHdr {
+            msg_name: *mut c_void,
+            msg_namelen: u32,
+            msg_iov: *mut IoVec,
+            msg_iovlen: usize,
+            msg_control: *mut c_void,
+            msg_controllen: usize,
+            msg_flags: c_int,
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        #[repr(C)]
+        struct MsgHdr {
+            msg_name: *mut c_void,
+            msg_namelen: u32,
+            msg_iov: *mut IoVec,
+            msg_iovlen: c_int,
+            msg_control: *mut c_void,
+            msg_controllen: u32,
+            msg_flags: c_int,
+        }
+
+        #[cfg(target_os = "linux")]
+        #[repr(C)]
+        struct CMsgHdr {
+            cmsg_len: usize,
+            cmsg_level: c_int,
+            cmsg_type: c_int,
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        #[repr(C)]
+        struct CMsgHdr {
+            cmsg_len: u32,
+            cmsg_level: c_int,
+            cmsg_type: c_int,
+        }
+
+        #[cfg(target_os = "linux")]
+        const fn cmsg_align(len: usize) -> usize {
+            let align = std::mem::size_of::<usize>();
+            (len + align - 1) & !(align - 1)
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        const fn cmsg_align(len: usize) -> usize {
+            let align = std::mem::size_of::<u32>();
+            (len + align - 1) & !(align - 1)
+        }
+
+        unsafe extern "C" {
+            fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
+            fn sendmsg(socket: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
+            fn ftruncate(fd: c_int, length: i64) -> c_int;
+            fn mmap(
+                addr: *mut c_void,
+                len: usize,
+                prot: c_int,
+                flags: c_int,
+                fd: c_int,
+                offset: i64,
+            ) -> *mut c_void;
+            fn munmap(addr: *mut c_void, len: usize) -> c_int;
+            fn close(fd: c_int) -> c_int;
+            #[cfg(target_os = "linux")]
+            fn memfd_create(name: *const c_char, flags: u32) -> c_int;
+            #[cfg(not(target_os = "linux"))]
+            fn shm_open(name: *const c_char, oflag: c_int, mode: u32) -> c_int;
+            #[cfg(not(target_os = "linux"))]
+            fn shm_unlink(name: *const c_char) -> c_int;
+        }
+
+        pub fn wait_writable(fd: c_int) -> Result<(), String> {
+            loop {
+                let mut pfd = PollFd {
+                    fd,
+                    events: POLLOUT,
+                    revents: 0,
+                };
+                let rc = unsafe { poll(&mut pfd, 1, 5000) };
+                if rc > 0 {
+                    return Ok(());
+                }
+                if rc == 0 {
+                    return Err("Wayland socket write timed out".to_string());
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("Wayland poll failed: {err}"));
+            }
+        }
+
+        pub fn send_with_fd(sock_fd: c_int, bytes: &[u8], pass_fd: c_int) -> Result<usize, String> {
+            let mut iov = IoVec {
+                iov_base: bytes.as_ptr() as *mut c_void,
+                iov_len: bytes.len(),
+            };
+            let cmsg_hdr_aligned = cmsg_align(std::mem::size_of::<CMsgHdr>());
+            let cmsg_len = cmsg_hdr_aligned + std::mem::size_of::<c_int>();
+            let cmsg_space = cmsg_hdr_aligned + cmsg_align(std::mem::size_of::<c_int>());
+            let mut ctrl = [0usize; 8];
+            debug_assert!(cmsg_space <= std::mem::size_of_val(&ctrl));
+
+            unsafe {
+                let ctrl_ptr = ctrl.as_mut_ptr().cast::<u8>();
+                #[cfg(target_os = "linux")]
+                let hdr = CMsgHdr {
+                    cmsg_len,
+                    cmsg_level: SOL_SOCKET,
+                    cmsg_type: SCM_RIGHTS,
+                };
+                #[cfg(not(target_os = "linux"))]
+                let hdr = CMsgHdr {
+                    cmsg_len: cmsg_len as u32,
+                    cmsg_level: SOL_SOCKET,
+                    cmsg_type: SCM_RIGHTS,
+                };
+                ptr::write(ctrl_ptr.cast::<CMsgHdr>(), hdr);
+                ptr::write_unaligned(ctrl_ptr.add(cmsg_hdr_aligned).cast::<c_int>(), pass_fd);
+            }
+
+            #[cfg(target_os = "linux")]
+            let msg = MsgHdr {
+                msg_name: ptr::null_mut(),
+                msg_namelen: 0,
+                msg_iov: &mut iov,
+                msg_iovlen: 1,
+                msg_control: ctrl.as_mut_ptr().cast::<c_void>(),
+                msg_controllen: cmsg_space,
+                msg_flags: 0,
+            };
+            #[cfg(not(target_os = "linux"))]
+            let msg = MsgHdr {
+                msg_name: ptr::null_mut(),
+                msg_namelen: 0,
+                msg_iov: &mut iov,
+                msg_iovlen: 1,
+                msg_control: ctrl.as_mut_ptr().cast::<c_void>(),
+                msg_controllen: cmsg_space as u32,
+                msg_flags: 0,
+            };
+
+            loop {
+                let n = unsafe { sendmsg(sock_fd, &msg, MSG_NOSIGNAL) };
+                if n > 0 {
+                    return Ok(n as usize);
+                }
+                if n == 0 {
+                    return Err("Wayland socket closed during sendmsg".to_string());
+                }
+                let err = std::io::Error::last_os_error();
+                match err.kind() {
+                    ErrorKind::Interrupted => continue,
+                    ErrorKind::WouldBlock => {
+                        wait_writable(sock_fd)?;
+                    }
+                    _ => return Err(format!("Wayland sendmsg failed: {err}")),
+                }
+            }
+        }
+
+        pub struct ShmFrameBuffer {
+            fd: c_int,
+            ptr: *mut u8,
+            byte_len: usize,
+            pub width: u32,
+            pub height: u32,
+            pub pool_id: u32,
+            pub buffer_id: u32,
+        }
+
+        impl ShmFrameBuffer {
+            pub fn create(
+                width: u32,
+                height: u32,
+                pool_id: u32,
+                buffer_id: u32,
+            ) -> Result<Self, String> {
+                let byte_len = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| "Wayland shm buffer size overflow".to_string())?;
+                if byte_len == 0 || byte_len > i32::MAX as usize {
+                    return Err(format!("invalid Wayland shm buffer size {byte_len}"));
+                }
+
+                #[cfg(target_os = "linux")]
+                let fd = {
+                    const MFD_CLOEXEC: u32 = 0x0001;
+                    unsafe { memfd_create(c"smith-wl-shm".as_ptr(), MFD_CLOEXEC) }
+                };
+                #[cfg(not(target_os = "linux"))]
+                let fd = {
+                    use std::ffi::CString;
+                    use std::sync::atomic::{AtomicU64, Ordering};
+                    static SHM_SEQ: AtomicU64 = AtomicU64::new(1);
+                    const O_RDWR: c_int = 0x0002;
+                    const O_CREAT: c_int = 0x0200;
+                    const O_EXCL: c_int = 0x0800;
+                    let seq = SHM_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let name = CString::new(format!("/smith_wl_{}_{seq}", std::process::id()))
+                        .map_err(|_| "invalid shm name".to_string())?;
+                    let fd = unsafe { shm_open(name.as_ptr(), O_RDWR | O_CREAT | O_EXCL, 0o600) };
+                    if fd >= 0 {
+                        unsafe { shm_unlink(name.as_ptr()) };
+                    }
+                    fd
+                };
+
+                if fd < 0 {
+                    return Err(format!(
+                        "failed to create Wayland shm fd: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+
+                if unsafe { ftruncate(fd, byte_len as i64) } != 0 {
+                    let err = std::io::Error::last_os_error();
+                    unsafe { close(fd) };
+                    return Err(format!("ftruncate on Wayland shm fd failed: {err}"));
+                }
+
+                let mapped = unsafe {
+                    mmap(
+                        ptr::null_mut(),
+                        byte_len,
+                        PROT_READ | PROT_WRITE,
+                        MAP_SHARED,
+                        fd,
+                        0,
+                    )
+                };
+                if mapped == (!0usize as *mut c_void) || mapped.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    unsafe { close(fd) };
+                    return Err(format!("mmap on Wayland shm fd failed: {err}"));
+                }
+
+                Ok(Self {
+                    fd,
+                    ptr: mapped.cast::<u8>(),
+                    byte_len,
+                    width,
+                    height,
+                    pool_id,
+                    buffer_id,
+                })
+            }
+
+            pub fn fd(&self) -> c_int {
+                self.fd
+            }
+
+            pub fn byte_len(&self) -> usize {
+                self.byte_len
+            }
+
+            /// Copies RGBA8 pixels into the mapped shared-memory buffer as
+            /// `WL_SHM_FORMAT_ARGB8888`.
+            pub fn write_rgba(&mut self, rgba: &[u8]) {
+                let dst = unsafe { std::slice::from_raw_parts_mut(self.ptr, self.byte_len) };
+                for (src_px, dst_px) in rgba.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                    let argb = (u32::from(src_px[3]) << 24)
+                        | (u32::from(src_px[0]) << 16)
+                        | (u32::from(src_px[1]) << 8)
+                        | u32::from(src_px[2]);
+                    dst_px.copy_from_slice(&argb.to_ne_bytes());
+                }
+            }
+        }
+
+        impl Drop for ShmFrameBuffer {
+            fn drop(&mut self) {
+                unsafe {
+                    munmap(self.ptr.cast::<c_void>(), self.byte_len);
+                    close(self.fd);
+                }
+            }
+        }
+    }
+
     /// Live Wayland client connection over a Unix domain socket with zero
     /// `libwayland-client` C dependency.
     #[cfg(unix)]
@@ -615,7 +1052,11 @@ pub mod wayland {
         read_buf: Vec<u8>,
         ids: ObjectIds,
         compositor_id: u32,
+        compositor_version: u32,
+        shm_id: u32,
         surface_id: u32,
+        next_id: u32,
+        shm_buf: Option<unix_sys::ShmFrameBuffer>,
         width: u32,
         height: u32,
         configured: bool,
@@ -640,8 +1081,10 @@ pub mod wayland {
             Self::from_stream(stream, title, width, height)
         }
 
-        /// Performs the Wayland registry roundtrip and creates `wl_surface`,
-        /// `xdg_surface`, and `xdg_toplevel` over an established Unix stream.
+        /// Performs the Wayland registry roundtrip, creates `wl_surface`,
+        /// `xdg_surface`, and `xdg_toplevel`, and waits for and acknowledges
+        /// the initial `xdg_surface.configure` event per the `xdg_shell`
+        /// protocol before switching the socket to non-blocking mode.
         pub fn from_stream(
             stream: std::os::unix::net::UnixStream,
             title: &str,
@@ -661,7 +1104,11 @@ pub mod wayland {
                     xdg_toplevel: 0,
                 },
                 compositor_id: 0,
+                compositor_version: 0,
+                shm_id: 0,
                 surface_id: 0,
+                next_id: 10,
+                shm_buf: None,
                 width,
                 height,
                 configured: false,
@@ -677,6 +1124,7 @@ pub mod wayland {
 
             let mut compositor_global: Option<(u32, u32)> = None;
             let mut wm_base_global: Option<(u32, u32)> = None;
+            let mut shm_global: Option<(u32, u32)> = None;
             let mut synced = false;
 
             while !synced {
@@ -700,6 +1148,8 @@ pub mod wayland {
                             compositor_global = Some((name, version.min(4)));
                         } else if interface == "xdg_wm_base" {
                             wm_base_global = Some((name, version.min(2)));
+                        } else if interface == "wl_shm" {
+                            shm_global = Some((name, version.min(1)));
                         }
                     }
                     WaylandEvent::CallbackDone { callback_id, .. }
@@ -717,6 +1167,7 @@ pub mod wayland {
                 .ok_or_else(|| "Wayland compositor did not advertise xdg_wm_base".to_string())?;
 
             conn.compositor_id = 4;
+            conn.compositor_version = comp_ver;
             conn.ids.xdg_wm_base = 5;
             conn.surface_id = 6;
             conn.ids.xdg_surface = 7;
@@ -736,6 +1187,16 @@ pub mod wayland {
                 wm_ver,
                 conn.ids.xdg_wm_base,
             ))?;
+            if let Some((shm_name, shm_ver)) = shm_global {
+                conn.shm_id = 9;
+                conn.send(&wl_registry_bind(
+                    conn.ids.registry,
+                    shm_name,
+                    "wl_shm",
+                    shm_ver,
+                    conn.shm_id,
+                ))?;
+            }
             conn.send(&wl_compositor_create_surface(
                 conn.compositor_id,
                 conn.surface_id,
@@ -755,6 +1216,16 @@ pub mod wayland {
                 .flush()
                 .map_err(|e| format!("Wayland flush failed: {e}"))?;
 
+            // Per `xdg_shell`, a client must wait for and acknowledge the
+            // initial `xdg_surface.configure` before attaching any buffer.
+            while !conn.configured && !conn.closed {
+                let msg = conn.read_message_blocking()?;
+                conn.handle_event(&msg)?;
+            }
+            conn.stream
+                .flush()
+                .map_err(|e| format!("Wayland flush failed: {e}"))?;
+
             conn.stream
                 .set_nonblocking(true)
                 .map_err(|e| format!("Wayland set_nonblocking failed: {e}"))?;
@@ -762,30 +1233,106 @@ pub mod wayland {
             Ok(conn)
         }
 
+        fn alloc_id(&mut self) -> u32 {
+            let id = self.next_id;
+            self.next_id += 1;
+            id
+        }
+
+        fn send_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+            use std::io::{ErrorKind, Write as _};
+            use std::os::fd::AsRawFd as _;
+
+            let sock_fd = self.stream.as_raw_fd();
+            let mut written = 0usize;
+            while written < bytes.len() {
+                match self.stream.write(&bytes[written..]) {
+                    Ok(0) => return Err("Wayland socket closed during write".to_string()),
+                    Ok(n) => written += n,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        unix_sys::wait_writable(sock_fd)?;
+                    }
+                    Err(e) => return Err(format!("Wayland write failed: {e}")),
+                }
+            }
+            Ok(())
+        }
+
         fn send(&mut self, msg: &WaylandMessage) -> Result<(), String> {
-            use std::io::Write as _;
             let bytes = msg.encode()?;
-            self.stream
-                .write_all(&bytes)
-                .map_err(|e| format!("Wayland write failed: {e}"))
+            self.send_bytes(&bytes)
+        }
+
+        fn send_with_fd(
+            &mut self,
+            msg: &WaylandMessage,
+            fd: std::ffi::c_int,
+        ) -> Result<(), String> {
+            use std::os::fd::AsRawFd as _;
+
+            let bytes = msg.encode()?;
+            let sock_fd = self.stream.as_raw_fd();
+            let n = unix_sys::send_with_fd(sock_fd, &bytes, fd)?;
+            if n < bytes.len() {
+                self.send_bytes(&bytes[n..])?;
+            }
+            Ok(())
         }
 
         fn read_message_blocking(&mut self) -> Result<WaylandMessage, String> {
-            use std::io::Read as _;
+            use std::io::{ErrorKind, Read as _};
             loop {
                 if let Some((msg, consumed)) = WaylandMessage::decode(&self.read_buf)? {
                     self.read_buf.drain(..consumed);
                     return Ok(msg);
                 }
                 let mut tmp = [0u8; 4096];
-                let n = self
-                    .stream
-                    .read(&mut tmp)
-                    .map_err(|e| format!("Wayland read failed: {e}"))?;
+                let n = match self.stream.read(&mut tmp) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(format!("Wayland read failed: {e}")),
+                };
                 if n == 0 {
                     return Err("Wayland compositor closed the connection".to_string());
                 }
                 self.read_buf.extend_from_slice(&tmp[..n]);
+            }
+        }
+
+        fn handle_event(&mut self, msg: &WaylandMessage) -> Result<bool, String> {
+            match decode_event(msg, self.ids)? {
+                WaylandEvent::DisplayError {
+                    object_id,
+                    code,
+                    message,
+                } => Err(format!(
+                    "Wayland display error on object {object_id} (code {code}): {message}"
+                )),
+                WaylandEvent::XdgWmBasePing { serial } => {
+                    self.send(&xdg_wm_base_pong(self.ids.xdg_wm_base, serial))?;
+                    Ok(true)
+                }
+                WaylandEvent::XdgToplevelConfigure { width, height, .. } => {
+                    if width > 0 {
+                        self.width = width as u32;
+                    }
+                    if height > 0 {
+                        self.height = height as u32;
+                    }
+                    Ok(false)
+                }
+                WaylandEvent::XdgSurfaceConfigure { serial } => {
+                    self.configured = true;
+                    self.send(&xdg_surface_ack_configure(self.ids.xdg_surface, serial))?;
+                    self.send(&wl_surface_commit(self.surface_id))?;
+                    Ok(true)
+                }
+                WaylandEvent::XdgToplevelClose => {
+                    self.closed = true;
+                    Ok(false)
+                }
+                _ => Ok(false),
             }
         }
 
@@ -810,6 +1357,7 @@ pub mod wayland {
                         break;
                     }
                     Ok(n) => self.read_buf.extend_from_slice(&tmp[..n]),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     Err(e) => return Err(format!("Wayland event read failed: {e}")),
                 }
@@ -818,38 +1366,8 @@ pub mod wayland {
             let mut need_flush = false;
             while let Some((msg, consumed)) = WaylandMessage::decode(&self.read_buf)? {
                 self.read_buf.drain(..consumed);
-                match decode_event(&msg, self.ids)? {
-                    WaylandEvent::DisplayError {
-                        object_id,
-                        code,
-                        message,
-                    } => {
-                        return Err(format!(
-                            "Wayland display error on object {object_id} (code {code}): {message}"
-                        ));
-                    }
-                    WaylandEvent::XdgWmBasePing { serial } => {
-                        self.send(&xdg_wm_base_pong(self.ids.xdg_wm_base, serial))?;
-                        need_flush = true;
-                    }
-                    WaylandEvent::XdgToplevelConfigure { width, height, .. } => {
-                        if width > 0 {
-                            self.width = width as u32;
-                        }
-                        if height > 0 {
-                            self.height = height as u32;
-                        }
-                    }
-                    WaylandEvent::XdgSurfaceConfigure { serial } => {
-                        self.configured = true;
-                        self.send(&xdg_surface_ack_configure(self.ids.xdg_surface, serial))?;
-                        self.send(&wl_surface_commit(self.surface_id))?;
-                        need_flush = true;
-                    }
-                    WaylandEvent::XdgToplevelClose => {
-                        self.closed = true;
-                    }
-                    _ => {}
+                if self.handle_event(&msg)? {
+                    need_flush = true;
                 }
             }
 
@@ -858,6 +1376,85 @@ pub mod wayland {
             }
 
             Ok(!self.closed)
+        }
+
+        /// Presents an RGBA8 framebuffer (`width * height * 4` bytes) to the
+        /// Wayland surface over `wl_shm` (`wl_shm.create_pool`,
+        /// `wl_shm_pool.create_buffer`, `wl_surface.attach`,
+        /// `wl_surface.damage_buffer`/`damage`, `wl_surface.commit`).
+        pub fn present_rgba(&mut self, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+            use std::io::Write as _;
+
+            if self.shm_id == 0 {
+                return Err("Wayland compositor did not advertise wl_shm".to_string());
+            }
+            let expected = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| "Wayland frame dimensions overflow".to_string())?;
+            if expected == 0 || rgba.len() != expected {
+                return Err(format!(
+                    "Wayland frame pixel buffer size mismatch: got {}, expected {} ({width}x{height}x4)",
+                    rgba.len(),
+                    expected
+                ));
+            }
+
+            let need_realloc = match self.shm_buf.as_ref() {
+                Some(buf) => buf.width != width || buf.height != height,
+                None => true,
+            };
+            if need_realloc {
+                if let Some(old) = self.shm_buf.take() {
+                    self.send(&wl_buffer_destroy(old.buffer_id))?;
+                    self.send(&wl_shm_pool_destroy(old.pool_id))?;
+                }
+                let pool_id = self.alloc_id();
+                let buffer_id = self.alloc_id();
+                let buf = unix_sys::ShmFrameBuffer::create(width, height, pool_id, buffer_id)?;
+                self.send_with_fd(
+                    &wl_shm_create_pool(self.shm_id, pool_id, buf.byte_len() as i32),
+                    buf.fd(),
+                )?;
+                self.send(&wl_shm_pool_create_buffer(
+                    pool_id,
+                    buffer_id,
+                    0,
+                    width as i32,
+                    height as i32,
+                    (width * 4) as i32,
+                    WL_SHM_FORMAT_ARGB8888,
+                ))?;
+                self.shm_buf = Some(buf);
+            }
+
+            let buffer_id = {
+                let buf = self.shm_buf.as_mut().expect("shm_buf initialized above");
+                buf.write_rgba(rgba);
+                buf.buffer_id
+            };
+
+            self.send(&wl_surface_attach(self.surface_id, buffer_id, 0, 0))?;
+            if self.compositor_version >= 4 {
+                self.send(&wl_surface_damage_buffer(
+                    self.surface_id,
+                    0,
+                    0,
+                    width as i32,
+                    height as i32,
+                ))?;
+            } else {
+                self.send(&wl_surface_damage(
+                    self.surface_id,
+                    0,
+                    0,
+                    width as i32,
+                    height as i32,
+                ))?;
+            }
+            self.send(&wl_surface_commit(self.surface_id))?;
+            let _ = self.stream.flush();
+            Ok(())
         }
 
         pub fn width(&self) -> u32 {
@@ -892,6 +1489,10 @@ pub mod wayland {
             }
             self.destroyed = true;
             self.closed = true;
+            if let Some(buf) = self.shm_buf.take() {
+                let _ = self.send(&wl_buffer_destroy(buf.buffer_id));
+                let _ = self.send(&wl_shm_pool_destroy(buf.pool_id));
+            }
             if self.ids.xdg_toplevel != 0 {
                 let _ = self.send(&xdg_toplevel_destroy(self.ids.xdg_toplevel));
             }
@@ -924,24 +1525,21 @@ pub mod wayland {
 mod platform {
     use super::wayland::WaylandConnection;
     use super::{WindowConfig, WindowFrame};
-    use crate::target::vulkan::{OffscreenDraw, VulkanContext, VulkanSwapchain};
+    use crate::target::vulkan::{OffscreenDraw, VulkanContext};
 
     pub struct NativeWindow {
         wayland: WaylandConnection,
-        vulkan: Option<VulkanContext>,
-        swapchain: Option<VulkanSwapchain>,
+        vulkan: VulkanContext,
     }
 
     impl NativeWindow {
         pub fn open(config: &WindowConfig) -> Result<Self, String> {
             let wayland =
                 WaylandConnection::connect_env(&config.title, config.width, config.height)?;
-            let vulkan = VulkanContext::new_for_presentation();
-            Ok(Self {
-                wayland,
-                vulkan,
-                swapchain: None,
-            })
+            let vulkan = VulkanContext::new().ok_or_else(|| {
+                "Vulkan graphics device is not available for Linux window presentation".to_string()
+            })?;
+            Ok(Self { wayland, vulkan })
         }
 
         pub fn width(&self) -> u32 {
@@ -957,30 +1555,27 @@ mod platform {
         }
 
         pub fn present_frame(&mut self, frame: &WindowFrame<'_>) -> Result<(), String> {
-            if let (Some(vk), Some(sc)) = (self.vulkan.as_mut(), self.swapchain.as_ref()) {
-                let draws: Vec<OffscreenDraw<'_>> = frame
-                    .vulkan_draws
-                    .iter()
-                    .map(|d| OffscreenDraw {
-                        pipeline: d.pipeline,
-                        vertex_bytes: d.vertex_bytes,
-                        vertex_count: d.vertex_count,
-                        uniform_bytes: d.uniform_bytes,
-                    })
-                    .collect();
-                vk.present_frame(sc, frame.clear_color, &draws)?;
-            }
-            Ok(())
+            let draws: Vec<OffscreenDraw<'_>> = frame
+                .vulkan_draws
+                .iter()
+                .map(|d| OffscreenDraw {
+                    pipeline: d.pipeline,
+                    vertex_bytes: d.vertex_bytes,
+                    vertex_count: d.vertex_count,
+                    uniform_bytes: d.uniform_bytes,
+                })
+                .collect();
+            let width = frame.width.max(1);
+            let height = frame.height.max(1);
+            let rgba = self
+                .vulkan
+                .render_offscreen(width, height, frame.clear_color, &draws)?;
+            self.wayland.present_rgba(width, height, &rgba)
         }
     }
 
     impl Drop for NativeWindow {
         fn drop(&mut self) {
-            // Destroy Vulkan swapchain before releasing the Wayland surface.
-            if let (Some(vk), Some(sc)) = (self.vulkan.as_ref(), self.swapchain.take()) {
-                vk.destroy_swapchain(sc);
-            }
-            self.vulkan = None;
             self.wayland.destroy();
         }
     }
@@ -990,7 +1585,8 @@ mod platform {
 mod platform {
     use std::ffi::{c_char, c_int, c_void};
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use super::{WindowConfig, WindowFrame};
     use crate::target::vulkan::{OffscreenDraw, VulkanContext, VulkanSwapchain};
@@ -1155,10 +1751,18 @@ mod platform {
         }
     }
 
-    struct WindowState {
-        closed: AtomicBool,
+    struct WndProcFns {
         def_window_proc: FnDefWindowProcW,
         get_window_long_ptr: FnGetWindowLongPtrW,
+    }
+
+    /// Cached `user32.dll` callbacks initialized once before creating any
+    /// window so `wnd_proc` never calls `LoadLibraryA`/`FreeLibrary`.
+    static WND_PROC_FNS: OnceLock<WndProcFns> = OnceLock::new();
+    static NEXT_CLASS_ID: AtomicU64 = AtomicU64::new(1);
+
+    struct WindowState {
+        closed: AtomicBool,
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -1167,33 +1771,22 @@ mod platform {
         w_param: WParam,
         l_param: LParam,
     ) -> LResult {
-        // Retrieve per-window state if installed.
-        let user32 = unsafe { LoadLibraryA(c"user32.dll".as_ptr()) };
-        if user32.is_null() {
+        let Some(fns) = WND_PROC_FNS.get() else {
             return 0;
-        }
-        let get_ptr_raw = unsafe { GetProcAddress(user32, c"GetWindowLongPtrW".as_ptr()) };
-        let def_raw = unsafe { GetProcAddress(user32, c"DefWindowProcW".as_ptr()) };
-        let res = if !get_ptr_raw.is_null() && !def_raw.is_null() {
-            let get_ptr: FnGetWindowLongPtrW = unsafe { std::mem::transmute(get_ptr_raw) };
-            let def_proc: FnDefWindowProcW = unsafe { std::mem::transmute(def_raw) };
-            let state_ptr = unsafe { get_ptr(hwnd, GWLP_USERDATA) } as *const WindowState;
-            match msg {
-                WM_CLOSE | WM_DESTROY => {
-                    if !state_ptr.is_null() {
-                        unsafe {
-                            (*state_ptr).closed.store(true, Ordering::SeqCst);
-                        }
-                    }
-                    0
-                }
-                _ => unsafe { def_proc(hwnd, msg, w_param, l_param) },
-            }
-        } else {
-            0
         };
-        unsafe { FreeLibrary(user32) };
-        res
+        let state_ptr =
+            unsafe { (fns.get_window_long_ptr)(hwnd, GWLP_USERDATA) } as *const WindowState;
+        match msg {
+            WM_CLOSE | WM_DESTROY => {
+                if !state_ptr.is_null() {
+                    unsafe {
+                        (*state_ptr).closed.store(true, Ordering::SeqCst);
+                    }
+                }
+                0
+            }
+            _ => unsafe { (fns.def_window_proc)(hwnd, msg, w_param, l_param) },
+        }
     }
 
     fn to_utf16(s: &str) -> Vec<u16> {
@@ -1208,15 +1801,20 @@ mod platform {
         state: Box<WindowState>,
         width: u32,
         height: u32,
-        vulkan: Option<VulkanContext>,
+        vulkan: VulkanContext,
         swapchain: Option<VulkanSwapchain>,
     }
 
     impl NativeWindow {
         pub fn open(config: &WindowConfig) -> Result<Self, String> {
             let user32 = User32::load()?;
+            let _ = WND_PROC_FNS.get_or_init(|| WndProcFns {
+                def_window_proc: user32.def_window_proc,
+                get_window_long_ptr: user32.get_window_long_ptr,
+            });
             let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
-            let class_name = to_utf16("SmithNativeWindowClass");
+            let class_id = NEXT_CLASS_ID.fetch_add(1, Ordering::Relaxed);
+            let class_name = to_utf16(&format!("SmithNativeWindowClass_{class_id}"));
             let title_w = to_utf16(&config.title);
 
             let wc = WndClassExW {
@@ -1233,7 +1831,9 @@ mod platform {
                 lpsz_class_name: class_name.as_ptr(),
                 h_icon_sm: ptr::null_mut(),
             };
-            let _ = unsafe { (user32.register_class)(&wc) };
+            if unsafe { (user32.register_class)(&wc) } == 0 {
+                return Err("Win32 RegisterClassExW failed".to_string());
+            }
 
             let mut rect = Rect {
                 left: 0,
@@ -1272,10 +1872,7 @@ mod platform {
 
             let state = Box::new(WindowState {
                 closed: AtomicBool::new(false),
-                def_window_proc: user32.def_window_proc,
-                get_window_long_ptr: user32.get_window_long_ptr,
             });
-            let _ = (state.def_window_proc, state.get_window_long_ptr);
             unsafe {
                 (user32.set_window_long_ptr)(
                     hwnd,
@@ -1285,12 +1882,27 @@ mod platform {
                 (user32.show_window)(hwnd, SW_SHOW);
             }
 
-            let vulkan = VulkanContext::new_for_presentation();
-            let swapchain = if let Some(ref vk) = vulkan {
-                unsafe { vk.create_win32_swapchain(hinstance, hwnd, config.width, config.height) }
-                    .ok()
-            } else {
-                None
+            let cleanup_window = || unsafe {
+                (user32.set_window_long_ptr)(hwnd, GWLP_USERDATA, 0);
+                (user32.destroy_window)(hwnd);
+                (user32.unregister_class)(class_name.as_ptr(), hinstance);
+            };
+
+            let Some(vulkan) = VulkanContext::new_for_presentation() else {
+                cleanup_window();
+                return Err(
+                    "Vulkan WSI presentation context is not available on Windows".to_string(),
+                );
+            };
+            let swapchain = match unsafe {
+                vulkan.create_win32_swapchain(hinstance, hwnd, config.width, config.height)
+            } {
+                Ok(sc) => sc,
+                Err(e) => {
+                    drop(vulkan);
+                    cleanup_window();
+                    return Err(e);
+                }
             };
 
             Ok(Self {
@@ -1302,7 +1914,7 @@ mod platform {
                 width: config.width,
                 height: config.height,
                 vulkan,
-                swapchain,
+                swapchain: Some(swapchain),
             })
         }
 
@@ -1324,7 +1936,10 @@ mod platform {
                 pt: Point { x: 0, y: 0 },
                 l_private: 0,
             };
-            while unsafe { (self.user32.peek_message)(&mut msg, self.hwnd, 0, 0, PM_REMOVE) } != 0 {
+            // Pass NULL hwnd so thread messages such as `WM_QUIT` are retrieved.
+            while unsafe { (self.user32.peek_message)(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) }
+                != 0
+            {
                 if msg.message == WM_QUIT {
                     self.state.closed.store(true, Ordering::SeqCst);
                     break;
@@ -1338,30 +1953,29 @@ mod platform {
         }
 
         pub fn present_frame(&mut self, frame: &WindowFrame<'_>) -> Result<(), String> {
-            if let (Some(vk), Some(sc)) = (self.vulkan.as_mut(), self.swapchain.as_ref()) {
-                let draws: Vec<OffscreenDraw<'_>> = frame
-                    .vulkan_draws
-                    .iter()
-                    .map(|d| OffscreenDraw {
-                        pipeline: d.pipeline,
-                        vertex_bytes: d.vertex_bytes,
-                        vertex_count: d.vertex_count,
-                        uniform_bytes: d.uniform_bytes,
-                    })
-                    .collect();
-                vk.present_frame(sc, frame.clear_color, &draws)?;
-            }
-            Ok(())
+            let Some(sc) = self.swapchain.as_ref() else {
+                return Err("Win32 Vulkan swapchain is not initialized".to_string());
+            };
+            let draws: Vec<OffscreenDraw<'_>> = frame
+                .vulkan_draws
+                .iter()
+                .map(|d| OffscreenDraw {
+                    pipeline: d.pipeline,
+                    vertex_bytes: d.vertex_bytes,
+                    vertex_count: d.vertex_count,
+                    uniform_bytes: d.uniform_bytes,
+                })
+                .collect();
+            self.vulkan.present_frame(sc, frame.clear_color, &draws)
         }
     }
 
     impl Drop for NativeWindow {
         fn drop(&mut self) {
             // Release Vulkan swapchain before destroying the Win32 HWND.
-            if let (Some(vk), Some(sc)) = (self.vulkan.as_ref(), self.swapchain.take()) {
-                vk.destroy_swapchain(sc);
+            if let Some(sc) = self.swapchain.take() {
+                self.vulkan.destroy_swapchain(sc);
             }
-            self.vulkan = None;
             if !self.hwnd.is_null() {
                 unsafe {
                     (self.user32.set_window_long_ptr)(self.hwnd, GWLP_USERDATA, 0);
@@ -1603,6 +2217,24 @@ mod platform {
         }
     }
 
+    struct AutoreleasePool<'a> {
+        libs: &'a CocoaLibs,
+        token: *mut c_void,
+    }
+
+    impl<'a> AutoreleasePool<'a> {
+        fn new(libs: &'a CocoaLibs) -> Self {
+            let token = unsafe { (libs.autorelease_push)() };
+            Self { libs, token }
+        }
+    }
+
+    impl Drop for AutoreleasePool<'_> {
+        fn drop(&mut self) {
+            unsafe { (self.libs.autorelease_pop)(self.token) };
+        }
+    }
+
     pub struct NativeWindow {
         libs: CocoaLibs,
         app: Id,
@@ -1617,89 +2249,99 @@ mod platform {
     impl NativeWindow {
         pub fn open(config: &WindowConfig) -> Result<Self, String> {
             let libs = CocoaLibs::load()?;
-            let pool = unsafe { (libs.autorelease_push)() };
+            let (app, window, metal_layer, metal) = {
+                let _pool = AutoreleasePool::new(&libs);
 
-            let app_cls = libs.cls(c"NSApplication");
-            if app_cls.is_null() {
-                unsafe { (libs.autorelease_pop)(pool) };
-                return Err("NSApplication class not found".to_string());
-            }
-            let app = unsafe { libs.msg_id(app_cls, libs.sel(c"sharedApplication")) };
-            unsafe {
-                // NSApplicationActivationPolicyRegular = 0
-                libs.msg_void_usize(app, libs.sel(c"setActivationPolicy:"), 0);
-            }
+                let app_cls = libs.cls(c"NSApplication");
+                if app_cls.is_null() {
+                    return Err("NSApplication class not found".to_string());
+                }
+                let app = unsafe { libs.msg_id(app_cls, libs.sel(c"sharedApplication")) };
+                unsafe {
+                    // NSApplicationActivationPolicyRegular = 0
+                    libs.msg_void_usize(app, libs.sel(c"setActivationPolicy:"), 0);
+                    libs.msg_void(app, libs.sel(c"finishLaunching"));
+                }
 
-            let win_cls = libs.cls(c"NSWindow");
-            let win_alloc = unsafe { libs.msg_id(win_cls, libs.sel(c"alloc")) };
-            let rect = CGRect {
-                origin: CGPoint { x: 0.0, y: 0.0 },
-                size: CGSize {
-                    width: f64::from(config.width),
-                    height: f64::from(config.height),
-                },
-            };
-            let window = unsafe {
-                libs.msg_init_window(
-                    win_alloc,
-                    libs.sel(c"initWithContentRect:styleMask:backing:defer:"),
-                    rect,
-                    NS_WINDOW_STYLE_MASK,
-                    NS_BACKING_STORE_BUFFERED,
-                    0,
-                )
-            };
-            if window.is_null() {
-                unsafe { (libs.autorelease_pop)(pool) };
-                return Err("NSWindow creation returned nil".to_string());
-            }
+                let win_cls = libs.cls(c"NSWindow");
+                let win_alloc = unsafe { libs.msg_id(win_cls, libs.sel(c"alloc")) };
+                let rect = CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: CGSize {
+                        width: f64::from(config.width),
+                        height: f64::from(config.height),
+                    },
+                };
+                let window = unsafe {
+                    libs.msg_init_window(
+                        win_alloc,
+                        libs.sel(c"initWithContentRect:styleMask:backing:defer:"),
+                        rect,
+                        NS_WINDOW_STYLE_MASK,
+                        NS_BACKING_STORE_BUFFERED,
+                        0,
+                    )
+                };
+                if window.is_null() {
+                    return Err("NSWindow creation returned nil".to_string());
+                }
 
-            let title_ns = libs.ns_string(&config.title)?;
-            unsafe {
-                libs.msg_void_id(window, libs.sel(c"setTitle:"), title_ns);
-                libs.msg_void_bool(window, libs.sel(c"setReleasedWhenClosed:"), 0);
-            }
-
-            let metal = MetalContext::new();
-            let layer_cls = libs.cls(c"CAMetalLayer");
-            let metal_layer = if !layer_cls.is_null() {
-                let layer = unsafe { libs.msg_id(layer_cls, libs.sel(c"layer")) };
-                if !layer.is_null() {
-                    unsafe {
-                        let _ = libs.msg_id(layer, libs.sel(c"retain"));
-                        if let Some(ref mtl) = metal {
-                            libs.msg_void_id(layer, libs.sel(c"setDevice:"), mtl.device_raw());
+                let title_ns = match libs.ns_string(&config.title) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        unsafe {
+                            libs.msg_void(window, libs.sel(c"release"));
                         }
-                        libs.msg_void_usize(
-                            layer,
-                            libs.sel(c"setPixelFormat:"),
-                            MTL_PIXEL_FORMAT_BGRA8_UNORM,
-                        );
-                        libs.msg_void_bool(layer, libs.sel(c"setFramebufferOnly:"), 1);
-                        libs.msg_void_size(
-                            layer,
-                            libs.sel(c"setDrawableSize:"),
-                            CGSize {
-                                width: f64::from(config.width),
-                                height: f64::from(config.height),
-                            },
-                        );
-                        let view = libs.msg_id(window, libs.sel(c"contentView"));
-                        if !view.is_null() {
-                            libs.msg_void_bool(view, libs.sel(c"setWantsLayer:"), 1);
-                            libs.msg_void_id(view, libs.sel(c"setLayer:"), layer);
+                        return Err(e);
+                    }
+                };
+                unsafe {
+                    libs.msg_void_id(window, libs.sel(c"setTitle:"), title_ns);
+                    libs.msg_void_bool(window, libs.sel(c"setReleasedWhenClosed:"), 0);
+                }
+
+                let metal = MetalContext::new();
+                let layer_cls = libs.cls(c"CAMetalLayer");
+                let metal_layer = if !layer_cls.is_null() {
+                    let layer = unsafe { libs.msg_id(layer_cls, libs.sel(c"layer")) };
+                    if !layer.is_null() {
+                        unsafe {
+                            let _ = libs.msg_id(layer, libs.sel(c"retain"));
+                            if let Some(ref mtl) = metal {
+                                libs.msg_void_id(layer, libs.sel(c"setDevice:"), mtl.device_raw());
+                            }
+                            libs.msg_void_usize(
+                                layer,
+                                libs.sel(c"setPixelFormat:"),
+                                MTL_PIXEL_FORMAT_BGRA8_UNORM,
+                            );
+                            libs.msg_void_bool(layer, libs.sel(c"setFramebufferOnly:"), 1);
+                            libs.msg_void_size(
+                                layer,
+                                libs.sel(c"setDrawableSize:"),
+                                CGSize {
+                                    width: f64::from(config.width),
+                                    height: f64::from(config.height),
+                                },
+                            );
+                            let view = libs.msg_id(window, libs.sel(c"contentView"));
+                            if !view.is_null() {
+                                libs.msg_void_bool(view, libs.sel(c"setWantsLayer:"), 1);
+                                libs.msg_void_id(view, libs.sel(c"setLayer:"), layer);
+                            }
                         }
                     }
-                }
-                layer
-            } else {
-                ptr::null_mut()
-            };
+                    layer
+                } else {
+                    ptr::null_mut()
+                };
 
-            unsafe {
-                libs.msg_void_id(window, libs.sel(c"makeKeyAndOrderFront:"), ptr::null_mut());
-                (libs.autorelease_pop)(pool);
-            }
+                unsafe {
+                    libs.msg_void_id(window, libs.sel(c"makeKeyAndOrderFront:"), ptr::null_mut());
+                }
+
+                (app, window, metal_layer, metal)
+            };
 
             Ok(Self {
                 libs,
@@ -1725,32 +2367,33 @@ mod platform {
             if self.closed {
                 return Ok(false);
             }
-            let pool = unsafe { (self.libs.autorelease_push)() };
-            let mode = self.libs.ns_string("kCFRunLoopDefaultMode")?;
-            let sel_next = self
-                .libs
-                .sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:");
-            let sel_send = self.libs.sel(c"sendEvent:");
-            loop {
-                let ev = unsafe {
-                    self.libs.msg_next_event(
-                        self.app,
-                        sel_next,
-                        NS_EVENT_MASK_ANY,
-                        ptr::null_mut(),
-                        mode,
-                        1,
-                    )
-                };
-                if ev.is_null() {
-                    break;
+            let visible = {
+                let _pool = AutoreleasePool::new(&self.libs);
+                let mode = self.libs.ns_string("kCFRunLoopDefaultMode")?;
+                let sel_next = self
+                    .libs
+                    .sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:");
+                let sel_send = self.libs.sel(c"sendEvent:");
+                loop {
+                    let ev = unsafe {
+                        self.libs.msg_next_event(
+                            self.app,
+                            sel_next,
+                            NS_EVENT_MASK_ANY,
+                            ptr::null_mut(),
+                            mode,
+                            1,
+                        )
+                    };
+                    if ev.is_null() {
+                        break;
+                    }
+                    unsafe {
+                        self.libs.msg_void_id(self.app, sel_send, ev);
+                    }
                 }
-                unsafe {
-                    self.libs.msg_void_id(self.app, sel_send, ev);
-                }
-            }
-            let visible = unsafe { self.libs.msg_bool(self.window, self.libs.sel(c"isVisible")) };
-            unsafe { (self.libs.autorelease_pop)(pool) };
+                unsafe { self.libs.msg_bool(self.window, self.libs.sel(c"isVisible")) }
+            };
             if !visible {
                 self.closed = true;
             }
@@ -1781,7 +2424,7 @@ mod platform {
 
     impl Drop for NativeWindow {
         fn drop(&mut self) {
-            let pool = unsafe { (self.libs.autorelease_push)() };
+            let _pool = AutoreleasePool::new(&self.libs);
             self.metal = None;
             if !self.metal_layer.is_null() {
                 unsafe {
@@ -1797,7 +2440,6 @@ mod platform {
                 }
                 self.window = ptr::null_mut();
             }
-            unsafe { (self.libs.autorelease_pop)(pool) };
         }
     }
 }
