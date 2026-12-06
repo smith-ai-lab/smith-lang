@@ -1270,12 +1270,15 @@ fn only_smith_run_starts_another_program() {
     for (file, text) in sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src")) {
         if !file.ends_with("src/main.rs") {
             assert!(
-                // `GetCommandLineW` is a Windows API function and Vulkan `CommandBuffer`/
-                // `CommandPool` types are GPU command queues; none of them starts a program.
+                // `GetCommandLineW` is a Windows API function and Vulkan/Metal `CommandBuffer`/
+                // `CommandPool`/`CommandQueue`/`CommandEncoder` types are GPU command queues;
+                // none of them starts a program.
                 !text
                     .replace("GetCommandLineW", "")
                     .replace("CommandBuffer", "")
                     .replace("CommandPool", "")
+                    .replace("CommandQueue", "")
+                    .replace("CommandEncoder", "")
                     .contains("Command"),
                 "{} starts a program",
                 file.display()
