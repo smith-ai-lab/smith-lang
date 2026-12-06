@@ -2111,7 +2111,23 @@ fn try_unroll_single_block(
     _consts: &[Option<u64>],
 ) -> bool {
     let header = info.header;
+    let cond_val = f.blocks[header].instructions[info.cond_inst].results[0];
     let external = find_external_uses(f, &[header]);
+    let cond_used_elsewhere = f.blocks[header]
+        .instructions
+        .iter()
+        .any(|inst| inst.op.operands().any(|u| u == cond_val))
+        || match &f.blocks[header].end {
+            End::Switch { jumps, .. } => {
+                jumps[info.back_idx].args.contains(&cond_val)
+                    || jumps[info.exit_idx].args.contains(&cond_val)
+            }
+            _ => unreachable!(),
+        }
+        || external.contains(&cond_val);
+    if cond_used_elsewhere {
+        return false;
+    }
     if !promote_external_uses(
         f,
         &[header],
@@ -2644,6 +2660,21 @@ fn try_unroll_two_block_early_exit(f: &mut Function, header: usize, latch: usize
         ),
         _ => unreachable!(),
     };
+
+    let cont_cond = *cont_cond;
+    let cond_used_elsewhere = h_insts_orig
+        .iter()
+        .any(|i| i.op.operands().any(|u| u == cont_cond))
+        || l_insts_orig
+            .iter()
+            .any(|i| i.op.operands().any(|u| u == cont_cond))
+        || to_latch_args_orig.contains(&cont_cond)
+        || early_exit_args_orig.contains(&cont_cond)
+        || back_args_orig.contains(&cont_cond)
+        || normal_exit_args_orig.contains(&cont_cond);
+    if cond_used_elsewhere {
+        return false;
+    }
 
     let iv_next_used_elsewhere = h_insts_orig
         .iter()
