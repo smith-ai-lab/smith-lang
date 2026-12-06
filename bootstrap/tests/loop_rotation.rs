@@ -19,6 +19,10 @@ pub const ONCE: &[Test] = &[
         "counted_and_conditional_loops_emit_bottom_tested_back_edge_without_unconditional_jump",
         counted_and_conditional_loops_emit_bottom_tested_back_edge_without_unconditional_jump,
     ),
+    (
+        "rotated_loops_and_exposed_diamonds_are_idempotent_under_remove",
+        rotated_loops_and_exposed_diamonds_are_idempotent_under_remove,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -376,5 +380,51 @@ fn check_case(case: &LoopCase, targets: &[Target]) {
             assert_eq!(ran.status, expected.status, "arm64 status mismatch for {case:?}");
             assert_eq!(ran.stdout, expected.stdout, "arm64 stdout mismatch for {case:?}");
         }
+    }
+}
+
+/// A branch whose arm holds a zero-trip loop (such as comparing two empty
+/// strings) cannot be if-converted until loop rotation splits the header,
+/// folds the entry guard, and drops the dead loop body. `scalar::remove` must
+/// resolve the newly exposed diamond in the same pass so a second removal
+/// makes a single walk and returns the exact same program without growing it.
+fn rotated_loops_and_exposed_diamonds_are_idempotent_under_remove() {
+    const EXPOSED_DIAMOND_SOURCE: &str = r#"use std.console (Console, print)
+use std.list (push)
+
+fn check(flag: bool) -> bool <Console> {
+  res = if flag { "" == "" } else { false }
+  if res { print("t") } else { print("f") }
+  res
+}
+
+fn main() <Console, Alloc> {
+  mut xs: List[u8] = []
+  loop i in 0..3 {
+    push(mut xs, i)
+  }
+  loop i in 0..xs.size {
+    if check(xs[i] == 0) { print("z") }
+  }
+}
+"#;
+    for source in [
+        EXPOSED_DIAMOND_SOURCE,
+        COUNTED_SUM_SOURCE,
+        CONDITIONAL_SCAN_SOURCE,
+    ] {
+        let lowered = lower(source.as_bytes()).expect("source lowers");
+        let expected = scalar::run(&lowered);
+        let once = scalar::passes(&lowered);
+        scalar::check(&once).expect("rotated program is well-formed");
+        let (twice, walks) = scalar::remove_counting(once.clone());
+        assert_eq!(walks, 1, "second scalar::remove took {walks} walks");
+        assert_eq!(twice, once, "scalar::remove is not idempotent");
+        let size_once: usize = once.functions.iter().map(scalar::size).sum();
+        let size_twice: usize = twice.functions.iter().map(scalar::size).sum();
+        assert!(size_twice <= size_once);
+        let ran = scalar::run(&once);
+        assert_eq!(ran.status, expected.status);
+        assert_eq!(ran.stdout, expected.stdout);
     }
 }
