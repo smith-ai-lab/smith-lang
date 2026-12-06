@@ -35,6 +35,10 @@ pub const ONCE: &[Test] = &[
         "parallel_smith_processes_never_corrupt_shared_cache",
         parallel_smith_processes_never_corrupt_shared_cache,
     ),
+    (
+        "value_param_templates_preserve_warnings_and_errors_across_cache",
+        value_param_templates_preserve_warnings_and_errors_across_cache,
+    ),
 ];
 
 const FIFTY_LINE_PROGRAM: &str = "\
@@ -586,4 +590,128 @@ fn main() <Console, Alloc> { print(\"{wrapping_add(20, 22)}\") }
             "leftover temp file in shared cache: {name}"
         );
     }
+}
+
+fn value_param_templates_preserve_warnings_and_errors_across_cache() {
+    let dir = scratch::path("mod_cache_values");
+    let cache = scratch::path("mod_cache_values_dir");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    let cache_str = cache.to_str().unwrap();
+
+    // 1. Valid inferred `[n: Nat]` template: must produce zero spurious dead-code
+    //    warnings on `smith check` and byte-identical binaries across uncached, cold,
+    //    and warm builds.
+    let valid = "\
+use std.console (Console, print)
+
+struct Box[n: Nat] { at: 0..n }
+
+fn size[n: Nat](b: Box[n]) -> Nat { n }
+
+fn main() <Console, Alloc> {
+  b: Box[8] = Box(at: 3)
+  print(\"{size(b)}\")
+}
+";
+    fs::write(dir.join("valid_val.smith"), valid).unwrap();
+
+    let chk_uncached = run_smith(
+        &dir,
+        &["check", "valid_val.smith"],
+        &[("SMITH_NO_CACHE", "1")],
+    );
+    let chk_cold = run_smith(
+        &dir,
+        &["check", "valid_val.smith"],
+        &[("SMITH_CACHE_DIR", cache_str)],
+    );
+    let chk_warm = run_smith(
+        &dir,
+        &["check", "valid_val.smith"],
+        &[("SMITH_CACHE_DIR", cache_str)],
+    );
+    assert!(
+        chk_uncached.status.success(),
+        "uncached check failed: {}",
+        String::from_utf8_lossy(&chk_uncached.stderr)
+    );
+    assert!(
+        chk_cold.status.success(),
+        "cold check failed: {}",
+        String::from_utf8_lossy(&chk_cold.stderr)
+    );
+    assert!(
+        chk_warm.status.success(),
+        "warm check must not emit spurious unused warnings: {}",
+        String::from_utf8_lossy(&chk_warm.stderr)
+    );
+    assert_eq!(chk_cold.stderr, chk_uncached.stderr);
+    assert_eq!(chk_warm.stderr, chk_uncached.stderr);
+
+    let bld_uncached = run_smith(
+        &dir,
+        &["build", "valid_val.smith"],
+        &[("SMITH_NO_CACHE", "1")],
+    );
+    assert!(bld_uncached.status.success());
+    let expected_bytes = fs::read(dir.join("valid_val")).unwrap();
+    let _ = fs::remove_file(dir.join("valid_val"));
+
+    let bld_cold = run_smith(
+        &dir,
+        &["build", "valid_val.smith"],
+        &[("SMITH_CACHE_DIR", cache_str)],
+    );
+    assert!(bld_cold.status.success());
+    assert_eq!(fs::read(dir.join("valid_val")).unwrap(), expected_bytes);
+    let _ = fs::remove_file(dir.join("valid_val"));
+
+    let bld_warm = run_smith(
+        &dir,
+        &["build", "valid_val.smith"],
+        &[("SMITH_CACHE_DIR", cache_str)],
+    );
+    assert!(bld_warm.status.success());
+    assert_eq!(fs::read(dir.join("valid_val")).unwrap(), expected_bytes);
+
+    // 2. Invalid inferred `[n: Nat]` template: must preserve `, with \`n\` as 8`
+    //    and exact diagnostics across uncached, cold, and warm runs.
+    let invalid = "\
+struct Box[n: Nat] { at: 0..n }
+
+fn under[n: Nat](b: Box[n]) -> 0..5 { n }
+
+fn main() {
+  b: Box[8] = Box(at: 0)
+  _ = under(b)
+}
+";
+    fs::write(dir.join("bad_val.smith"), invalid).unwrap();
+
+    let err_uncached = run_smith(
+        &dir,
+        &["check", "bad_val.smith"],
+        &[("SMITH_NO_CACHE", "1")],
+    );
+    let err_cold = run_smith(
+        &dir,
+        &["check", "bad_val.smith"],
+        &[("SMITH_CACHE_DIR", cache_str)],
+    );
+    let err_warm = run_smith(
+        &dir,
+        &["check", "bad_val.smith"],
+        &[("SMITH_CACHE_DIR", cache_str)],
+    );
+    assert!(!err_uncached.status.success());
+    assert!(!err_cold.status.success());
+    assert!(!err_warm.status.success());
+    let warm_stderr = String::from_utf8_lossy(&err_warm.stderr);
+    assert!(
+        warm_stderr.contains("with `n` as 8"),
+        "expected value-parameter instantiation note in warm stderr: {warm_stderr}"
+    );
+    assert_eq!(err_cold.stderr, err_uncached.stderr);
+    assert_eq!(err_warm.stderr, err_uncached.stderr);
 }

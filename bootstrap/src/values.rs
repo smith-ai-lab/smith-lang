@@ -164,10 +164,10 @@ pub(crate) fn say(at: Pos, template: &Template, numbers: Vec<u64>) {
     });
 }
 
-/// Whether the current `values::run` iteration discovered new value-parameter
-/// instantiations and will re-run `check` with the expanded copies.
-pub(crate) fn grew() -> bool {
-    STATE.with(|s| s.borrow().grew)
+/// Whether `values::run` is actively expanding value-parameterized templates
+/// (`[n: Nat]` / `[n: Pos]`) on this thread.
+pub(crate) fn active() -> bool {
+    STATE.with(|s| !s.borrow().files.is_empty())
 }
 
 /// The name of the copy of an item for these numbers.

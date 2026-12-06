@@ -3425,8 +3425,12 @@ fn check_reading(
         && whole.is_none()
         && prelude.parsed.is_some()
         && !arith::is_recording_proofs();
-    let use_entry_cache =
-        use_cache && !want_core && !want_gpu && file.unbuilt.is_empty() && file.text.is_some();
+    let use_entry_cache = use_cache
+        && !want_core
+        && !want_gpu
+        && file.unbuilt.is_empty()
+        && file.text.is_some()
+        && !crate::values::active();
     let mut merkle = module_cache::MerkleGraph::new();
     let entry_key = if use_entry_cache {
         merkle.entry_key(
@@ -3617,9 +3621,7 @@ fn check_reading(
                 }
             }
             Err(errors) => {
-                if let Some(key) = entry_key
-                    && !crate::values::grew()
-                {
+                if let Some(key) = entry_key {
                     crate::cache::store_errors(&key, errors);
                 }
             }
