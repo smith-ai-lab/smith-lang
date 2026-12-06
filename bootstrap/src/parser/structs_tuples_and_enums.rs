@@ -275,9 +275,10 @@ impl Parser<'_> {
         let mut payload = None;
         if self.tok() == &Tok::Punct("(") {
             // A case takes no lambda after it.
-            let no_lambda = std::mem::replace(&mut self.no_lambda, true);
+            let trailing_lambda =
+                std::mem::replace(&mut self.trailing_lambda, TrailingLambda::Deny);
             let call = self.call_rest(None, name.clone(), pos);
-            self.no_lambda = no_lambda;
+            self.trailing_lambda = trailing_lambda;
             let call = call?;
             let mut args = call.args.into_iter();
             payload = args.next().map(|arg| match arg.name {

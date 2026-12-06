@@ -45,6 +45,10 @@ pub const ONCE: &[Test] = &[
         "sentinel_option_ranges_and_256_value_fallback",
         sentinel_option_ranges_and_256_value_fallback,
     ),
+    (
+        "negative_constant_arms_lower_to_static_lookup_table",
+        negative_constant_arms_lower_to_static_lookup_table,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -1628,4 +1632,88 @@ fn sentinel_option_runs_identically_on_runnable_targets() {
             crate::webassembly::agree(&removed);
         }
     }
+}
+
+/// Dense `match` arms returning negative integer constants (which parse as
+/// `0 - n`) across a compact ASCII span lower to a static lookup table rather
+/// than a binary-search branch chain, and agree with the evaluator on x86-64
+/// and arm64 for all 256 byte values.
+fn negative_constant_arms_lower_to_static_lookup_table() {
+    let source = "\
+use std.console (Console, print)
+use std.int (wrapping_add, wrapping_mul)
+
+fn delta(b: Byte) -> i32 {
+  match b {
+    'L' { -1 }
+    'R' { 1 }
+    'U' { -10 }
+    'D' { 10 }
+    _ { 0 }
+  }
+}
+
+fn main() <Console, Alloc> {
+  mut acc: i64 = 0
+  loop i in 0..256 {
+    b: Byte = i
+    acc = wrapping_add(wrapping_mul(acc, 31), delta(b))
+  }
+  print(\"{acc}\")
+}
+";
+    let mut expected_acc: i64 = 0;
+    for b in 0u8..=255 {
+        let d: i64 = match b {
+            b'L' => -1,
+            b'R' => 1,
+            b'U' => -10,
+            b'D' => 10,
+            _ => 0,
+        };
+        expected_acc = expected_acc.wrapping_mul(31).wrapping_add(d);
+    }
+    let expected = format!("{expected_acc}\n");
+
+    let lowered = lower(source.as_bytes()).unwrap();
+    let passed = scalar::passes(&lowered);
+    assert_eq!(scalar::check(&passed), Ok(()));
+    assert!(
+        has_static_table_load(&passed),
+        "negative-constant match should load from a static lookup table"
+    );
+    assert!(
+        max_switch_arms(&passed) <= 2,
+        "negative-constant match should have no multi-way switch after lookup lowering, got {}",
+        max_switch_arms(&passed)
+    );
+
+    let before = scalar::run(&lowered);
+    let after = scalar::run(&passed);
+    assert_eq!(before.status, 0);
+    assert_eq!(after, before);
+    assert_eq!(String::from_utf8(after.stdout.clone()).unwrap(), expected);
+
+    let mut saw_x86 = false;
+    let mut saw_arm64 = false;
+    for target in Target::ALL {
+        let bytes = compile(source.as_bytes(), *target).unwrap();
+        if aarch64::is_executable(&bytes) {
+            let ran = aarch64::run(&bytes);
+            assert_eq!(ran.status, 0);
+            assert_eq!(String::from_utf8(ran.stdout).unwrap(), expected);
+        }
+        if let Some((machine, insns)) = machine_code::instructions(&bytes) {
+            let indirect = insns.iter().filter(|i| i.kind == Kind::Indirect).count();
+            assert_eq!(
+                indirect, 0,
+                "negative-constant match on {machine:?} should not use a jump table"
+            );
+            match machine {
+                Machine::X86_64 => saw_x86 = true,
+                Machine::Arm64 => saw_arm64 = true,
+            }
+        }
+    }
+    assert!(saw_x86 && saw_arm64, "checked both x86-64 and arm64 ELF");
 }

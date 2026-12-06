@@ -29,7 +29,7 @@ fn interpolated(
         at: 0,
         errors: Vec::new(),
         unbuilt: Vec::new(),
-        no_lambda: false,
+        trailing_lambda: TrailingLambda::Allow,
         in_index: false,
         binds: Vec::new(),
         modules: modules.to_vec(),

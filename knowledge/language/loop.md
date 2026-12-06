@@ -14,6 +14,7 @@ built:
   - "an `invariant` after the head of a `loop` over a range, a `List`, or a `str`, which `arith` proves holds before the first pass, with the counter as the first end, and holds at the end of each pass, with the counter one more, from its holding at the start of the pass, and which it uses in the block and, where no `break` ends the loop, after it, with the counter as the greater of the two ends"
   - "not an `invariant` that is not a comparison of whole numbers or a [`boundary`](text.md#a-piece-of-a-text), joined with `and`, `or`, and `not`, which is refused as one `arith` cannot prove"
   - "a `mut` that a loop gives a value that does not depend on it, given the range that holds every value it is given, one that adds to itself or takes from itself given the range its templates over the count of passes bound, and one that gives itself a value in any other way refused when it starts as a number written out, with the range to state"
+  - "an unparenthesized `|>` pipeline in the head of a `loop`, such as `loop ch in s |> iter.skip(r) |> iter.step(k) { ... }` or `loop v in xs |> iter.filter { x -> x > 0 } { ... }`, with the loop's `{ ... }` body not taken as a trailing lambda"
 ---
 
 # `loop`

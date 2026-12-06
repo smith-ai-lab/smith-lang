@@ -35,6 +35,10 @@ pub const ONCE: &[Test] = &[
         "pipe_into_a_take_first_parameter_is_refused",
         pipe_into_a_take_first_parameter_is_refused,
     ),
+    (
+        "unparenthesized_pipe_in_loop_headers",
+        unparenthesized_pipe_in_loop_headers,
+    ),
 ];
 
 #[derive(Debug)]
@@ -578,5 +582,140 @@ fn main() <Alloc> {
     assert!(
         fix.contains("get_fn()(take b)"),
         "unexpected fix for call-through-expression pipe: {err:?}"
+    );
+}
+
+/// Unparenthesized `|>` pipelines in `loop` headers — including trailing
+/// lambdas on intermediate or final stages and calls followed directly by the
+/// loop body — compile to the exact same bytes and run identically to their
+/// parenthesized forms.
+fn unparenthesized_pipe_in_loop_headers() {
+    let target = any();
+
+    let unparenthesized = "\
+use std.console (Console, print)
+use std.int (wrapping_add)
+use std.iter
+
+fn is_pos(x: i32) -> bool {
+  x > 0
+}
+
+fn main() <Console, Alloc> {
+  s = \"abcdefghi\"
+  mut sum1: u64 = 0
+  loop ch in s |> iter.skip(1) |> iter.step(2) {
+    sum1 = wrapping_add(sum1, ch)
+  }
+
+  xs: List[i32] = [-3, 1, -2, 4, 5, 6]
+  mut sum2: i64 = 0
+  loop x in xs[..] |> iter.map { x -> x + 1 } |> iter.limit(3) {
+    sum2 = wrapping_add(sum2, x)
+  }
+
+  mut sum3: i64 = 0
+  loop v in xs[..] |> iter.filter { x -> x > 0 } {
+    sum3 = wrapping_add(sum3, v)
+  }
+
+  mut sum4: i64 = 0
+  loop x in xs[..] |> iter.filter(is_pos) {
+    sum4 = wrapping_add(sum4, x)
+  }
+
+  mut sum5: u64 = 0
+  loop ch in s
+    |> iter.skip(2)
+    |> iter.step(3) {
+    sum5 = wrapping_add(sum5, ch)
+  }
+
+  print(\"{sum1} {sum2} {sum3} {sum4} {sum5}\")
+}
+";
+
+    let parenthesized = "\
+use std.console (Console, print)
+use std.int (wrapping_add)
+use std.iter
+
+fn is_pos(x: i32) -> bool {
+  x > 0
+}
+
+fn main() <Console, Alloc> {
+  s = \"abcdefghi\"
+  mut sum1: u64 = 0
+  loop ch in (s |> iter.skip(1) |> iter.step(2)) {
+    sum1 = wrapping_add(sum1, ch)
+  }
+
+  xs: List[i32] = [-3, 1, -2, 4, 5, 6]
+  mut sum2: i64 = 0
+  loop x in (xs[..] |> iter.map { x -> x + 1 } |> iter.limit(3)) {
+    sum2 = wrapping_add(sum2, x)
+  }
+
+  mut sum3: i64 = 0
+  loop v in (xs[..] |> iter.filter { x -> x > 0 }) {
+    sum3 = wrapping_add(sum3, v)
+  }
+
+  mut sum4: i64 = 0
+  loop x in (xs[..] |> iter.filter(is_pos)) {
+    sum4 = wrapping_add(sum4, x)
+  }
+
+  mut sum5: u64 = 0
+  loop ch in (s
+    |> iter.skip(2)
+    |> iter.step(3)) {
+    sum5 = wrapping_add(sum5, ch)
+  }
+
+  print(\"{sum1} {sum2} {sum3} {sum4} {sum5}\")
+}
+";
+
+    let unparen_lowered =
+        lower(unparenthesized.as_bytes()).unwrap_or_else(|e| panic!("unparenthesized: {e:?}"));
+    let paren_lowered =
+        lower(parenthesized.as_bytes()).unwrap_or_else(|e| panic!("parenthesized: {e:?}"));
+
+    let unparen_out = scalar::run(&scalar::passes(&unparen_lowered));
+    let paren_out = scalar::run(&scalar::passes(&paren_lowered));
+    assert_eq!(unparen_out.status, 0);
+    assert_eq!(unparen_out, paren_out);
+    // sum1 = 'b'(98)+'d'(100)+'f'(102)+'h'(104) = 404
+    // sum2 = (-2) + 2 + (-1) = -1
+    // sum3 = 1 + 4 + 5 + 6 = 16
+    // sum4 = 1 + 4 + 5 + 6 = 16
+    // sum5 = 'c'(99)+'f'(102)+'i'(105) = 306
+    assert_eq!(
+        String::from_utf8(unparen_out.stdout).unwrap(),
+        "404 -1 16 16 306\n"
+    );
+
+    let unparen_bytes = compile(unparenthesized.as_bytes(), target).unwrap();
+    let paren_bytes = compile(parenthesized.as_bytes(), target).unwrap();
+    assert_eq!(
+        unparen_bytes, paren_bytes,
+        "unparenthesized loop-header pipe must compile identically to parenthesized form"
+    );
+
+    // A non-call right side in a loop header pipe is still refused.
+    let bad = "\
+fn main() {
+  xs: List[i32] = [1, 2]
+  loop x in xs |> 5 {
+    _ = x
+  }
+}
+";
+    let errors = check(bad.as_bytes()).expect_err("non-call pipe in loop header should fail");
+    assert!(
+        errors.iter().any(|e| e.message.contains("|>")),
+        "expected pipe error, got: {errors:?}"
     );
 }

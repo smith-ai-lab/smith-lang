@@ -131,9 +131,9 @@ impl Parser<'_> {
     pub(super) fn match_expr(&mut self) -> Result<Match, Error> {
         let pos = self.pos();
         self.bump();
-        let no_lambda = std::mem::replace(&mut self.no_lambda, true);
+        let trailing_lambda = std::mem::replace(&mut self.trailing_lambda, TrailingLambda::Deny);
         let of = self.expr();
-        self.no_lambda = no_lambda;
+        self.trailing_lambda = trailing_lambda;
         let of = of?;
         self.expect_punct("{", "`{` to open the blocks of the `match`")?;
         let mut arms = Vec::new();
