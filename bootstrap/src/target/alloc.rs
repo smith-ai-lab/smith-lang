@@ -16,18 +16,23 @@
 //!    the registers a call does not change. Where there are more, the value
 //!    with the lowest loop depth (then lowest loop-weighted access count,
 //!    breaking ties by furthest last use) goes to the frame instead.
-//! 3. **Colouring.** The blocks are taken in reverse postorder, so a value is
-//!    defined after everything its block is reached through, and each
-//!    value takes a register that no value alive at its definition holds.
-//!    Interference between values of a function in this form is chordal, so
-//!    this finds a register whenever there are enough. A value alive across a
-//!    call takes a register the call does not change. Any other takes one a
-//!    call may change first, and a function with no value alive across a call
-//!    is offered no other, so it uses no register it must save, unless it
-//!    calls nothing and has a loop, when it is offered every register. A parameter
-//!    of a block, a result, and a value passed or given back take the register
-//!    of the value they are given to or from, or that a call passes them in,
-//!    when it is free and the value may have it.
+//! 3. **Colouring and move coalescing.** The blocks are taken in reverse
+//!    postorder, so a value is defined after everything its block is reached
+//!    through, and each value takes a register that no value alive at its
+//!    definition holds. Interference between values of a function in this form
+//!    is chordal, so this finds a register whenever there are enough. A value
+//!    alive across a call takes a register the call does not change. Any other
+//!    takes one a call may change first, and a function with no value alive
+//!    across a call is offered no other, so it uses no register it must save,
+//!    unless it calls nothing and has a loop, when it is offered every
+//!    register. A parameter of a block, a result, and a value passed or given
+//!    back take the loop-weighted register of the value they are given to or
+//!    from, or that a call passes them in, when it is free and the value may
+//!    have it; inside loops, unrelated temporaries avoid registers reserved by
+//!    upcoming jump targets in the block so they do not steal coalescing
+//!    targets or induce swap cycles. After colouring, an exact
+//!    interference-checked coalescing pass recolours any remaining
+//!    non-interfering register-to-register jump copies, innermost loops first.
 //! 4. **The frame.** Each value that has no register has a place of its own,
 //!    at its size.
 //!
@@ -537,6 +542,7 @@ fn allocate_offering(
     // Colouring.
     let mut register = vec![NONE; values];
     let mut holder = vec![NONE; count];
+    let mut wanted_count = [0u32; 64];
     for b in order {
         holder.fill(NONE);
         steps += live_in[b].len() as u64;
@@ -556,6 +562,7 @@ fn allocate_offering(
             }
         }
         let block = &f.blocks[b];
+        let in_loop = loop_depth[b] > 0;
         let arrival = if b == 0 {
             arrivals(f, kinds, block)
         } else {
@@ -569,11 +576,15 @@ fn allocate_offering(
             // Only the function's own parameters arrive in registers.
             let arrives = if b == 0 { arrival[i] } else { None };
             let mut prefer_preserved = false;
+            let mut preserved_weight = 0u64;
+            let mut caller_weight = 0u64;
             let near = if arrives.is_some() {
                 Near::none()
             } else {
-                // The values the jumps into the block give this parameter.
+                // The values the jumps into the block give this parameter,
+                // weighted by the predecessor block's loop nesting depth.
                 let given = preds[b].iter().flat_map(|&pred| {
+                    let w = depth_weight(loop_depth[pred]);
                     let jumps: &[Jump] = match &f.blocks[pred].end {
                         End::Jump(jump) => std::slice::from_ref(jump),
                         End::Switch { jumps, .. } => jumps,
@@ -582,12 +593,19 @@ fn allocate_offering(
                     jumps
                         .iter()
                         .filter(|j| j.block == b)
-                        .map(move |j| j.args[i])
+                        .map(move |j| (j.args[i], w))
                 });
-                Near::of(
-                    given.inspect(|v| {
-                        if crosses[v.0] && !spilled[v.0] {
-                            prefer_preserved = true;
+                Near::of_weighted(
+                    given.inspect(|&(v, w)| {
+                        if !spilled[v.0] {
+                            if crosses[v.0] {
+                                prefer_preserved = true;
+                                preserved_weight = preserved_weight.saturating_add(w);
+                            }
+                            let r = register[v.0];
+                            if r != NONE && !kinds.is_preserved(r) {
+                                caller_weight = caller_weight.max(w);
+                            }
                         }
                     }),
                     &register,
@@ -596,6 +614,7 @@ fn allocate_offering(
                     &mut steps,
                 )
             };
+            let prefer_preserved_over_caller = prefer_preserved && preserved_weight > caller_weight;
             colour(
                 kinds,
                 &mut holder,
@@ -605,11 +624,57 @@ fn allocate_offering(
                 (*p, kind(f.types[p.0])),
                 arrives,
                 near.registers(),
+                0,
                 prefer_preserved,
+                prefer_preserved_over_caller,
                 &mut steps,
             );
         }
         release(&mut holder, &register, &dead[base[b]], &mut steps);
+        let mut jump_avoid = 0u64;
+        let mut block_avoid = 0u64;
+        if in_loop {
+            // Avoid registers targeted by already-coloured mismatched jump args
+            // (prevents creating swap cycles on sliding-window back-edges).
+            for jump in block.end.jumps() {
+                for (arg, param) in jump.args.iter().zip(&f.blocks[jump.block].params) {
+                    let target_r = register[param.0];
+                    if !homeless[arg.0]
+                        && !spilled[arg.0]
+                        && !spilled[param.0]
+                        && target_r != NONE
+                        && target_r < 64
+                        && register[arg.0] != NONE
+                        && register[arg.0] != target_r
+                    {
+                        jump_avoid |= 1u64 << target_r;
+                    }
+                }
+            }
+            if block.instructions.len() > 1 {
+                for instruction in &block.instructions {
+                    for r in instruction.results.iter().filter(|r| !homeless[r.0]) {
+                        if spilled[r.0] {
+                            continue;
+                        }
+                        let target_r = if fed_to[r.0] != NONE && !spilled[fed_to[r.0]] {
+                            register[fed_to[r.0]]
+                        } else {
+                            NONE
+                        };
+                        let wanted_r = if target_r != NONE {
+                            target_r
+                        } else {
+                            passed_in[r.0]
+                        };
+                        if wanted_r != NONE && wanted_r < 64 {
+                            wanted_count[wanted_r] += 1;
+                            block_avoid |= 1u64 << wanted_r;
+                        }
+                    }
+                }
+            }
+        }
         for (i, instruction) in block.instructions.iter().enumerate() {
             let at = base[b] + i + 1;
             steps += 1;
@@ -618,12 +683,30 @@ fn allocate_offering(
                 if spilled[r.0] {
                     continue;
                 }
+                if block_avoid != 0 {
+                    let target_r = if fed_to[r.0] != NONE && !spilled[fed_to[r.0]] {
+                        register[fed_to[r.0]]
+                    } else {
+                        NONE
+                    };
+                    let wanted_r = if target_r != NONE {
+                        target_r
+                    } else {
+                        passed_in[r.0]
+                    };
+                    if wanted_r != NONE && wanted_r < 64 && wanted_count[wanted_r] > 0 {
+                        wanted_count[wanted_r] -= 1;
+                        if wanted_count[wanted_r] == 0 {
+                            block_avoid &= !(1u64 << wanted_r);
+                        }
+                    }
+                }
                 // The parameter a jump gives the result to.
                 let near = if fed_to[r.0] == NONE && passed_in[r.0] == NONE {
                     Near::none()
                 } else {
-                    let fed = (fed_to[r.0] != NONE).then(|| Value(fed_to[r.0]));
-                    Near::of(
+                    let fed = (fed_to[r.0] != NONE).then(|| (Value(fed_to[r.0]), 1u64));
+                    Near::of_weighted(
                         fed.into_iter(),
                         &register,
                         &spilled,
@@ -631,6 +714,7 @@ fn allocate_offering(
                         &mut steps,
                     )
                 };
+                let avoid = block_avoid | jump_avoid;
                 colour(
                     kinds,
                     &mut holder,
@@ -640,12 +724,38 @@ fn allocate_offering(
                     (*r, kind(f.types[r.0])),
                     None,
                     near.registers(),
+                    avoid,
+                    false,
                     false,
                     &mut steps,
                 );
             }
             release(&mut holder, &register, &dead[at], &mut steps);
         }
+        while block_avoid != 0 {
+            let r = block_avoid.trailing_zeros() as usize;
+            wanted_count[r] = 0;
+            block_avoid &= block_avoid - 1;
+        }
+    }
+
+    if (has_back_edge && f.blocks.len() <= 128) || f.blocks.len() <= 32 {
+        coalesce_moves(
+            f,
+            kinds,
+            &kinds_of,
+            &facts,
+            &defined_in,
+            &uses,
+            &preds,
+            &loop_depth,
+            &passed_in,
+            &spilled,
+            &crosses,
+            homeless,
+            &mut register,
+            &mut steps,
+        );
     }
 
     let frame_values: Vec<usize> = (0..values)
@@ -1119,7 +1229,7 @@ fn spill(
 }
 
 /// The registers that the values given to a parameter, or the parameters a
-/// value is given to, are in so far, the one most of them are in first, and
+/// value is given to, are in so far, ordered by loop-weighted affinity, and
 /// then the one a call passes the value in or takes it from, if it has one.
 /// A value that moves in or out of the register of the one it is given to or
 /// takes is not moved at the jump.
@@ -1131,32 +1241,32 @@ struct Near {
 impl Near {
     const MOST: usize = 5;
 
-    fn of(
-        others: impl Iterator<Item = Value>,
+    fn of_weighted(
+        others: impl Iterator<Item = (Value, u64)>,
         register: &[usize],
         spilled: &[bool],
         passed: usize,
         steps: &mut u64,
     ) -> Near {
-        let mut found = [(NONE, 0usize); Near::MOST];
+        let mut found = [(NONE, 0u64); Near::MOST];
         let mut kinds = 0;
-        for v in others {
+        for (v, w) in others {
             *steps += 1;
             let r = register[v.0];
             if r == NONE || spilled[v.0] {
                 continue;
             }
             match found[..kinds].iter_mut().find(|(seen, _)| *seen == r) {
-                Some((_, n)) => *n += 1,
+                Some((_, total)) => *total = total.saturating_add(w),
                 None if kinds < Near::MOST - 1 => {
-                    found[kinds] = (r, 1);
+                    found[kinds] = (r, w);
                     kinds += 1;
                 }
                 None => {}
             }
         }
         // The sort keeps the order they were found in among those that tie.
-        found[..kinds].sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        found[..kinds].sort_by_key(|&(_, w)| std::cmp::Reverse(w));
         let mut near = Near {
             registers: [NONE; Near::MOST],
             count: kinds,
@@ -1164,7 +1274,7 @@ impl Near {
         for (slot, (r, _)) in near.registers.iter_mut().zip(&found[..kinds]) {
             *slot = *r;
         }
-        if passed != NONE {
+        if passed != NONE && !near.registers[..near.count].contains(&passed) {
             near.registers[near.count] = passed;
             near.count += 1;
         }
@@ -1185,8 +1295,10 @@ impl Near {
 
 /// Gives the value the register it arrives in, if it has one and may have it
 /// and no value alive holds it, and otherwise the first of the registers
-/// `near` that it may have and no value alive holds, and otherwise the first
-/// register that no value alive holds, from those it may have, or sends it to
+/// `near` that it may have and no value alive holds (respecting
+/// `prefer_preserved_over_caller` when a higher-weight loop back-edge needs a
+/// preserved register), and otherwise a free register outside `avoid_mask`,
+/// falling back to any free register from those it may have, or sending it to
 /// the frame when there is none.
 #[allow(clippy::too_many_arguments)]
 fn colour(
@@ -1198,7 +1310,9 @@ fn colour(
     (v, of_kind): (Value, usize),
     arrives: Option<usize>,
     near: &[usize],
+    avoid_mask: u64,
     prefer_preserved: bool,
+    prefer_preserved_over_caller: bool,
     steps: &mut u64,
 ) {
     if spilled[v.0] {
@@ -1210,30 +1324,45 @@ fn colour(
     let from = if crosses[v.0] { preserved_from } else { first };
     let to = first + offered.count();
     let free = |r: usize| r >= from && r < to && holder[r] == NONE;
-    let wanted = arrives
-        .filter(|&r| free(r))
-        .or_else(|| near.iter().copied().find(|&r| free(r)));
-    *steps += 1;
-    let chosen = wanted.or_else(|| {
-        if prefer_preserved && !crosses[v.0] {
-            (preserved_from..to)
-                .find(|&r| {
+    let avoided = |r: usize| r < 64 && (avoid_mask & (1u64 << r)) != 0;
+    let pick_range = |lo: usize, hi: usize, steps: &mut u64| {
+        (lo..hi)
+            .find(|&r| {
+                *steps += 1;
+                holder[r] == NONE && !avoided(r)
+            })
+            .or_else(|| {
+                (lo..hi).find(|&r| {
                     *steps += 1;
                     holder[r] == NONE
                 })
-                .or_else(|| {
-                    (from..preserved_from).find(|&r| {
-                        *steps += 1;
-                        holder[r] == NONE
-                    })
-                })
-        } else {
-            (from..to).find(|&r| {
-                *steps += 1;
-                holder[r] == NONE
             })
-        }
-    });
+    };
+    *steps += 1;
+    let chosen = arrives
+        .filter(|&r| free(r))
+        .or_else(|| {
+            if prefer_preserved_over_caller && !crosses[v.0] && preserved_from < to {
+                near.iter()
+                    .copied()
+                    .find(|&r| free(r) && r >= preserved_from)
+                    .or_else(|| pick_range(preserved_from, to, steps))
+                    .or_else(|| near.iter().copied().find(|&r| free(r)))
+            } else {
+                near.iter().copied().find(|&r| free(r))
+            }
+        })
+        .or_else(|| {
+            if crosses[v.0] {
+                pick_range(from, to, steps)
+            } else if prefer_preserved {
+                pick_range(preserved_from, to, steps)
+                    .or_else(|| pick_range(from, preserved_from, steps))
+            } else {
+                pick_range(from, preserved_from, steps)
+                    .or_else(|| pick_range(preserved_from, to, steps))
+            }
+        });
     match chosen {
         Some(r) => {
             holder[r] = v.0;
@@ -1241,6 +1370,314 @@ fn colour(
         }
         None => spilled[v.0] = true,
     }
+}
+
+/// Post-colouring move coalescing: for any remaining register-to-register jump
+/// copy `(arg -> param)` with `register[arg] != register[param]`, tries to
+/// recolour `arg` to `register[param]` or `param` to `register[arg]` when the
+/// target register is legal, completely interference-free across the value's
+/// live range, and strictly reduces total loop-weighted move cost.
+#[allow(clippy::too_many_arguments)]
+fn coalesce_moves(
+    f: &Function,
+    kinds: Offer,
+    kinds_of: &[u8],
+    facts: &Facts,
+    defined_in: &[usize],
+    uses: &[Vec<(usize, usize)>],
+    preds: &[Vec<usize>],
+    loop_depth: &[u32],
+    passed_in: &[usize],
+    spilled: &[bool],
+    crosses: &[bool],
+    homeless: &[bool],
+    register: &mut [usize],
+    steps: &mut u64,
+) {
+    let small_fn = f.blocks.len() <= 32;
+    let mut uncoalesced: Vec<(usize, usize, u64)> = Vec::new();
+    for (b, block) in f.blocks.iter().enumerate() {
+        let d = loop_depth[b];
+        if d == 0 && !small_fn {
+            continue;
+        }
+        let w = depth_weight(d);
+        for jump in block.end.jumps() {
+            for (arg, param) in jump.args.iter().zip(&f.blocks[jump.block].params) {
+                let a = arg.0;
+                let p = param.0;
+                if a == p || homeless[a] || spilled[a] || spilled[p] {
+                    continue;
+                }
+                let ra = register[a];
+                let rp = register[p];
+                if ra != NONE && rp != NONE && ra != rp && kinds_of[a] == kinds_of[p] {
+                    uncoalesced.push((a, p, w));
+                }
+            }
+        }
+    }
+    if uncoalesced.is_empty() {
+        return;
+    }
+
+    // Map only values participating in uncoalesced edges to compact slots.
+    let values = f.types.len();
+    let mut slot = vec![NONE; values];
+    let mut slot_count = 0usize;
+    for &(a, p, _) in &uncoalesced {
+        if slot[a] == NONE {
+            slot[a] = slot_count;
+            slot_count += 1;
+        }
+        if slot[p] == NONE {
+            slot[p] = slot_count;
+            slot_count += 1;
+        }
+    }
+    let mut adj: Vec<Vec<(usize, u64)>> = vec![Vec::new(); slot_count];
+    for (b, block) in f.blocks.iter().enumerate() {
+        let w = depth_weight(loop_depth[b]);
+        for jump in block.end.jumps() {
+            *steps += jump.args.len() as u64;
+            for (arg, param) in jump.args.iter().zip(&f.blocks[jump.block].params) {
+                let a = arg.0;
+                let p = param.0;
+                if a == p || homeless[a] || spilled[a] || spilled[p] || kinds_of[a] != kinds_of[p] {
+                    continue;
+                }
+                if register[a] != NONE && register[p] != NONE {
+                    if slot[a] != NONE {
+                        adj[slot[a]].push((p, w));
+                    }
+                    if slot[p] != NONE {
+                        adj[slot[p]].push((a, w));
+                    }
+                }
+            }
+        }
+    }
+
+    // Prioritize innermost-loop moves first (deterministic tie-break).
+    uncoalesced.sort_unstable_by(|&(a1, p1, w1), &(a2, p2, w2)| {
+        w2.cmp(&w1)
+            .then_with(|| a1.cmp(&a2))
+            .then_with(|| p1.cmp(&p2))
+    });
+
+    let arrival = arrivals(f, kinds, &f.blocks[0]);
+    let is_pinned = |v: usize, cur_r: usize| -> bool {
+        if defined_in[v] != 0 {
+            return false;
+        }
+        f.blocks[0]
+            .params
+            .iter()
+            .zip(&arrival)
+            .any(|(p, a)| p.0 == v && *a == Some(cur_r))
+    };
+
+    let mut seen = vec![0usize; f.blocks.len()];
+    let mut mark = 0usize;
+    let mut stack = Vec::new();
+    let mut live_blocks = Vec::new();
+    let mut block_budget = 2 * f.blocks.len().clamp(16, 64);
+
+    let is_legal = |v: usize, new_r: usize| -> bool {
+        let of_kind = usize::from(kinds_of[v]);
+        let offered = kinds.of(of_kind);
+        let first = kinds.first(of_kind);
+        let from = if crosses[v] {
+            first + offered.changed
+        } else {
+            first
+        };
+        let to = first + offered.count();
+        new_r >= from && new_r < to
+    };
+
+    let profitable = |v: usize, old_r: usize, new_r: usize, register: &[usize]| -> bool {
+        let mut gain = 0u64;
+        let mut loss = 0u64;
+        for &(other, w) in &adj[slot[v]] {
+            let ro = register[other];
+            if ro == new_r {
+                gain = gain.saturating_add(w);
+            } else if ro == old_r {
+                loss = loss.saturating_add(w);
+            }
+        }
+        if passed_in[v] != NONE {
+            let pw = if defined_in[v] != NONE {
+                depth_weight(loop_depth[defined_in[v]])
+            } else {
+                1
+            };
+            if passed_in[v] == new_r {
+                gain = gain.saturating_add(pw);
+            } else if passed_in[v] == old_r {
+                loss = loss.saturating_add(pw);
+            }
+        }
+        gain > loss
+    };
+
+    for (a, p, _) in uncoalesced {
+        if block_budget == 0 {
+            break;
+        }
+        let ra = register[a];
+        let rp = register[p];
+        if ra == rp {
+            continue;
+        }
+        // Try recolouring `a` -> `rp` first, then `p` -> `ra`.
+        for (v, old_r, new_r) in [(a, ra, rp), (p, rp, ra)] {
+            if block_budget == 0 {
+                break;
+            }
+            if is_pinned(v, old_r) || !is_legal(v, new_r) || !profitable(v, old_r, new_r, register)
+            {
+                continue;
+            }
+            mark += 1;
+            if can_recolour(
+                f,
+                facts,
+                defined_in,
+                uses,
+                preds,
+                spilled,
+                homeless,
+                register,
+                v,
+                new_r,
+                &mut seen,
+                mark,
+                &mut stack,
+                &mut live_blocks,
+                &mut block_budget,
+                steps,
+            ) {
+                register[v] = new_r;
+                break;
+            }
+        }
+    }
+}
+
+/// Checks whether value `v` does not interfere with any other value currently
+/// assigned to `new_r` across every block where `v` is live.
+#[allow(clippy::too_many_arguments)]
+fn can_recolour(
+    f: &Function,
+    facts: &Facts,
+    defined_in: &[usize],
+    uses: &[Vec<(usize, usize)>],
+    preds: &[Vec<usize>],
+    spilled: &[bool],
+    homeless: &[bool],
+    register: &[usize],
+    v: usize,
+    new_r: usize,
+    seen: &mut [usize],
+    mark: usize,
+    stack: &mut Vec<usize>,
+    live_blocks: &mut Vec<usize>,
+    block_budget: &mut usize,
+    steps: &mut u64,
+) -> bool {
+    let def_b = defined_in[v];
+    if def_b == NONE {
+        return false;
+    }
+    stack.clear();
+    live_blocks.clear();
+    seen[def_b] = mark;
+    live_blocks.push(def_b);
+    for &(b, _) in &uses[v] {
+        *steps += 1;
+        if seen[b] != mark {
+            seen[b] = mark;
+            live_blocks.push(b);
+            if b != def_b {
+                stack.push(b);
+            }
+        }
+    }
+    while let Some(b) = stack.pop() {
+        for &p in &preds[b] {
+            *steps += 1;
+            if seen[p] != mark {
+                seen[p] = mark;
+                live_blocks.push(p);
+                if p != def_b {
+                    stack.push(p);
+                }
+            }
+        }
+    }
+    if live_blocks.len() > *block_budget {
+        *block_budget = 0;
+        return false;
+    }
+    *block_budget -= live_blocks.len();
+
+    for &b in live_blocks.iter() {
+        let block = &f.blocks[b];
+        let mut v_live = false;
+        let mut r_holder = NONE;
+        *steps += (facts.live_in[b].len() + block.params.len()) as u64;
+        for u in facts.live_in[b].iter().chain(&block.params) {
+            if u.0 == v {
+                v_live = true;
+            } else if !spilled[u.0] && register[u.0] == new_r {
+                r_holder = u.0;
+            }
+        }
+        if v_live && r_holder != NONE {
+            return false;
+        }
+        for u in &facts.dead[facts.base[b]] {
+            if u.0 == v {
+                v_live = false;
+            } else if u.0 == r_holder {
+                r_holder = NONE;
+            }
+        }
+        for (i, instruction) in block.instructions.iter().enumerate() {
+            let at = facts.base[b] + i + 1;
+            *steps += 1;
+            for u in &facts.dying[at] {
+                if u.0 == v {
+                    v_live = false;
+                } else if u.0 == r_holder {
+                    r_holder = NONE;
+                }
+            }
+            for res in instruction.results.iter().filter(|r| !homeless[r.0]) {
+                if spilled[res.0] {
+                    continue;
+                }
+                if res.0 == v {
+                    v_live = true;
+                } else if register[res.0] == new_r {
+                    r_holder = res.0;
+                }
+            }
+            if v_live && r_holder != NONE {
+                return false;
+            }
+            for u in &facts.dead[at] {
+                if u.0 == v {
+                    v_live = false;
+                } else if u.0 == r_holder {
+                    r_holder = NONE;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn release(holder: &mut [usize], register: &[usize], values: &[Value], steps: &mut u64) {
