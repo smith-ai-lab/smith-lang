@@ -5201,7 +5201,7 @@ fn not_defined(module: &str, kind: Kind, name: &str) -> ! {
 /// the prelude does not hold is imported from: the module that exports it or
 /// the one that holds an effect the compiler builds.
 fn std_home(name: &str) -> Option<&'static str> {
-    if PRELUDE_LISTED.contains(&name) {
+    if PRELUDE_LISTED.contains(&name) || for_arrays::is_reduction_name(name) {
         return None;
     }
     STD_EXPORTS

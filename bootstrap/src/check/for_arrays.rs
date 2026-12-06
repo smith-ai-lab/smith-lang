@@ -10,11 +10,16 @@
 use super::*;
 use crate::parser::For;
 
+/// Whether `name` is a built-in array reduction (`sum` or `mean`).
+pub(crate) fn is_reduction_name(name: &str) -> bool {
+    matches!(name, "sum" | "mean")
+}
+
 /// Whether the call is `sum(...)` or `mean(...)` on a view/array, and no user
 /// function, struct, or trait function shadows that name in scope.
 pub(crate) fn is_reduction_call(defs: &Defs, call: &Call) -> bool {
     let (at, name) = (call.name_pos, call.callee.as_str());
-    matches!(name, "sum" | "mean")
+    is_reduction_name(name)
         && call.qualifier.is_none()
         && call.through.is_none()
         && call.args.len() == 1
