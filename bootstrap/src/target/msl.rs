@@ -412,7 +412,7 @@ pub fn emit_graphics_pipeline(
 
     // Vertex output / Fragment input struct (`[[position]]` + interpolants).
     src.push_str("struct VertexOut {\n");
-    src.push_str("    float4 position [[position]];\n");
+    src.push_str("    float4 _smith_position [[position]];\n");
     for field in &spec.interpolant_fields {
         let ty = shader_type_msl(field.ty);
         let fname = sanitize_ident(&field.name);
@@ -476,7 +476,7 @@ pub fn emit_graphics_pipeline(
     )?;
     src.push_str("    VertexOut out;\n");
     let pos_expr = pack_msl_shader_expr(&vs_ret_vars[0..4], ShaderType::Vec4);
-    let _ = writeln!(src, "    out.position = {pos_expr};");
+    let _ = writeln!(src, "    out._smith_position = {pos_expr};");
     let mut cursor = 4usize;
     for field in &spec.interpolant_fields {
         let n = field.ty.scalar_count();

@@ -31,6 +31,10 @@ pub const ONCE: &[Test] = &[
         "msl_vertex_and_fragment_shaders_validate_structurally",
         msl_vertex_and_fragment_shaders_validate_structurally,
     ),
+    (
+        "interpolant_named_position_does_not_collide_in_msl_or_spirv",
+        interpolant_named_position_does_not_collide_in_msl_or_spirv,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -388,6 +392,75 @@ fn msl_vertex_and_fragment_shaders_validate_structurally() {
     assert_eq!(summary.vertex_attributes, vec![0, 1]);
     assert!(summary.has_uniforms);
     assert!(summary.has_position);
+}
+
+fn interpolant_named_position_does_not_collide_in_msl_or_spirv() {
+    let source = r#"use std.gpu (Vec2, Vec4)
+use std.gpu
+
+struct Vertex {
+  pos: Vec2
+}
+
+struct Varying {
+  position: Vec2
+}
+
+struct Empty {
+  pad: f32
+}
+
+fn vs(v: Vertex, _u: Empty) -> (Vec4, Varying) {
+  clip = Vec4(x: v.pos.x, y: v.pos.y, z: 0.0, w: 1.0)
+  (clip, Varying(position: v.pos))
+}
+
+fn fs(inter: Varying, _u: Empty) -> Vec4 {
+  Vec4(x: inter.position.x, y: inter.position.y, z: 0.0, w: 1.0)
+}
+
+fn main() <Gpu> {
+  _ = gpu.pipeline(vertex: vs, fragment: fs)
+}
+"#;
+
+    // SPIR-V validation (structural + spirv-val if installed).
+    let spv_pipes = emit_gpu_graphics_pipelines(source.as_bytes())
+        .unwrap_or_else(|e| panic!("SPIR-V emission failed: {e:?}"));
+    assert_eq!(spv_pipes.len(), 1);
+    let vs_summary = spirv::validate_spirv(&spv_pipes[0].vertex_words)
+        .unwrap_or_else(|e| panic!("vertex SPIR-V invalid: {e}"));
+    assert_eq!(vs_summary.execution_model, ExecutionModel::Vertex);
+    let fs_summary = spirv::validate_spirv(&spv_pipes[0].fragment_words)
+        .unwrap_or_else(|e| panic!("fragment SPIR-V invalid: {e}"));
+    assert_eq!(fs_summary.execution_model, ExecutionModel::Fragment);
+    run_external_spirv_val(&spv_pipes[0].vertex_words, "position_interpolant_vs");
+    run_external_spirv_val(&spv_pipes[0].fragment_words, "position_interpolant_fs");
+
+    // MSL validation: built-in `[[position]]` uses `_smith_position`, leaving `position` free for the interpolant.
+    let msl_pipes = emit_gpu_msl_graphics_pipelines(source.as_bytes())
+        .unwrap_or_else(|e| panic!("MSL emission failed: {e:?}"));
+    assert_eq!(msl_pipes.len(), 1);
+    let src = msl_pipes[0].source();
+    let summary = msl::validate_msl_graphics(src)
+        .unwrap_or_else(|e| panic!("MSL graphics validation failed: {e}\n{src}"));
+    assert!(summary.has_position);
+    assert!(
+        src.contains("float4 _smith_position [[position]];"),
+        "expected built-in `_smith_position [[position]]` in VertexOut:\n{src}"
+    );
+    assert!(
+        src.contains("float2 smith_position;"),
+        "expected user interpolant `float2 smith_position;` in VertexOut:\n{src}"
+    );
+    assert!(
+        src.contains("out._smith_position ="),
+        "expected vertex shader to assign `out._smith_position`:\n{src}"
+    );
+    assert!(
+        src.contains("out.smith_position ="),
+        "expected vertex shader to assign user interpolant `out.smith_position`:\n{src}"
+    );
 }
 
 fn rgb_triangle_vertex_bytes() -> Vec<u8> {

@@ -918,8 +918,9 @@ mod imp {
         }
 
         /// Executes a headless offscreen `MTLRenderPassDescriptor` into an
-        /// `MTLPixelFormatRGBA8Unorm` shared texture of size `width x height`,
-        /// clears to `clear_color`, executes all `draws`, and reads back
+        /// `MTLPixelFormatRGBA8Unorm` `MTLStorageModePrivate` render target
+        /// texture of size `width x height`, clears to `clear_color`, executes
+        /// all `draws`, blits into a shared `MetalBuffer`, and reads back
         /// `width * height * 4` RGBA8 bytes (top-to-bottom row order, clip-space
         /// +Y pointing up).
         pub fn render_offscreen(
@@ -935,7 +936,7 @@ mod imp {
             let pool_libs = Arc::clone(&self.libs);
             let _pool = AutoreleasePool::new(&pool_libs);
 
-            // 1. Create offscreen RGBA8Unorm shared texture.
+            // 1. Create offscreen RGBA8Unorm private render-target texture.
             let tex_desc_cls = self.libs.class(c"MTLTextureDescriptor");
             if tex_desc_cls.is_null() {
                 return Err("MTLTextureDescriptor class not found".to_string());
@@ -1045,7 +1046,7 @@ mod imp {
                     let spec = &draw.pipeline.spec;
                     let src_ns = self.libs.ns_string(&draw.pipeline.source)?;
                     let mut err: Id = ptr::null_mut();
-                    let library = unsafe {
+                    let library_raw = unsafe {
                         self.libs.msg_new_library(
                             self.device,
                             sel_new_lib,
@@ -1054,34 +1055,35 @@ mod imp {
                             &mut err,
                         )
                     };
-                    if library.is_null() {
+                    if library_raw.is_null() {
                         return Err(format!(
                             "Metal graphics shader compilation failed: {}",
                             self.libs.error_description(err)
                         ));
                     }
+                    let library = OwnedObjc::new(Arc::clone(&self.libs), library_raw);
 
                     let vs_ns = self.libs.ns_string(&draw.pipeline.vertex_entry)?;
-                    let vs_fn = unsafe { self.libs.msg_id_id(library, sel_new_fn, vs_ns) };
-                    if vs_fn.is_null() {
-                        unsafe { self.libs.release(library) };
+                    let vs_fn_raw =
+                        unsafe { self.libs.msg_id_id(library.raw(), sel_new_fn, vs_ns) };
+                    if vs_fn_raw.is_null() {
                         return Err(format!(
                             "Metal vertex function `{}` not found",
                             draw.pipeline.vertex_entry
                         ));
                     }
+                    let vs_fn = OwnedObjc::new(Arc::clone(&self.libs), vs_fn_raw);
+
                     let fs_ns = self.libs.ns_string(&draw.pipeline.fragment_entry)?;
-                    let fs_fn = unsafe { self.libs.msg_id_id(library, sel_new_fn, fs_ns) };
-                    if fs_fn.is_null() {
-                        unsafe {
-                            self.libs.release(vs_fn);
-                            self.libs.release(library);
-                        }
+                    let fs_fn_raw =
+                        unsafe { self.libs.msg_id_id(library.raw(), sel_new_fn, fs_ns) };
+                    if fs_fn_raw.is_null() {
                         return Err(format!(
                             "Metal fragment function `{}` not found",
                             draw.pipeline.fragment_entry
                         ));
                     }
+                    let fs_fn = OwnedObjc::new(Arc::clone(&self.libs), fs_fn_raw);
 
                     // Build MTLVertexDescriptor matching `spec.vertex_fields` and `spec.vertex_stride`.
                     let vd_cls = self.libs.class(c"MTLVertexDescriptor");
@@ -1121,20 +1123,28 @@ mod imp {
                     // Build MTLRenderPipelineDescriptor.
                     let rp_cls = self.libs.class(c"MTLRenderPipelineDescriptor");
                     let rp_alloc = unsafe { self.libs.msg_id(rp_cls, sel_alloc) };
-                    let rp_desc = unsafe { self.libs.msg_id(rp_alloc, sel_init) };
+                    let rp_desc = OwnedObjc::new(Arc::clone(&self.libs), unsafe {
+                        self.libs.msg_id(rp_alloc, sel_init)
+                    });
                     unsafe {
-                        self.libs
-                            .msg_void_id(rp_desc, self.libs.sel(c"setVertexFunction:"), vs_fn);
                         self.libs.msg_void_id(
-                            rp_desc,
-                            self.libs.sel(c"setFragmentFunction:"),
-                            fs_fn,
+                            rp_desc.raw(),
+                            self.libs.sel(c"setVertexFunction:"),
+                            vs_fn.raw(),
                         );
-                        self.libs
-                            .msg_void_id(rp_desc, self.libs.sel(c"setVertexDescriptor:"), vd);
+                        self.libs.msg_void_id(
+                            rp_desc.raw(),
+                            self.libs.sel(c"setFragmentFunction:"),
+                            fs_fn.raw(),
+                        );
+                        self.libs.msg_void_id(
+                            rp_desc.raw(),
+                            self.libs.sel(c"setVertexDescriptor:"),
+                            vd,
+                        );
                         let rp_colors = self
                             .libs
-                            .msg_id(rp_desc, self.libs.sel(c"colorAttachments"));
+                            .msg_id(rp_desc.raw(), self.libs.sel(c"colorAttachments"));
                         let rp_c0 = self.libs.msg_id_usize(rp_colors, sel_sub, 0);
                         self.libs.msg_void_usize(
                             rp_c0,
@@ -1145,15 +1155,17 @@ mod imp {
 
                     let mut pipe_err: Id = ptr::null_mut();
                     let state = unsafe {
-                        self.libs
-                            .msg_new_pipeline(self.device, sel_new_rps, rp_desc, &mut pipe_err)
+                        self.libs.msg_new_pipeline(
+                            self.device,
+                            sel_new_rps,
+                            rp_desc.raw(),
+                            &mut pipe_err,
+                        )
                     };
-                    unsafe {
-                        self.libs.release(rp_desc);
-                        self.libs.release(fs_fn);
-                        self.libs.release(vs_fn);
-                        self.libs.release(library);
-                    }
+                    drop(rp_desc);
+                    drop(fs_fn);
+                    drop(vs_fn);
+                    drop(library);
                     if state.is_null() {
                         return Err(format!(
                             "Metal render pipeline creation failed: {}",
