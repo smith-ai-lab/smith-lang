@@ -23,6 +23,10 @@ pub const ONCE: &[Test] = &[
         "msl_validator_and_error_paths",
         msl_validator_and_error_paths,
     ),
+    (
+        "msl_switch_same_target_different_phi_args_and_narrow_mask",
+        msl_switch_same_target_different_phi_args_and_narrow_mask,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -467,6 +471,213 @@ fn msl_validator_and_error_paths() {
     assert!(MetalContext::new().is_none());
 }
 
+fn msl_switch_same_target_different_phi_args_and_narrow_mask() {
+    use scalar::{
+        Binary, Bits, Block, Constant, End, FloatBits, Function, Instruction, Jump, Op, Place,
+        Type, Value,
+    };
+
+    // 1. End::Switch where both arms jump to the same merge block (block 1)
+    //    with different phi arguments (1.0f vs 2.0f). Must emit `if (...)` and
+    //    assign both arguments rather than collapsing to an unconditional jump.
+    let one_bits = 1.0f32.to_bits();
+    let two_bits = 2.0f32.to_bits();
+    let switch_fn = Function {
+        name: "same_target_diff_args".to_string(),
+        types: vec![
+            Type::Int(Bits::B32),        // v0: gid
+            Type::Address,               // v1: in0
+            Type::Float(FloatBits::F32), // v2: const 1.0
+            Type::Float(FloatBits::F32), // v3: const 2.0
+            Type::Float(FloatBits::F32), // v4: block 1 phi param
+        ],
+        results: vec![Type::Float(FloatBits::F32)],
+        blocks: vec![
+            Block {
+                params: vec![Value(0), Value(1)],
+                instructions: vec![
+                    Instruction {
+                        op: Op::Constant(Constant::Float(one_bits as u64)),
+                        results: vec![Value(2)],
+                        at: Place::NONE,
+                    },
+                    Instruction {
+                        op: Op::Constant(Constant::Float(two_bits as u64)),
+                        results: vec![Value(3)],
+                        at: Place::NONE,
+                    },
+                ],
+                end: End::Switch {
+                    on: Value(0),
+                    jumps: vec![
+                        Jump {
+                            block: 1,
+                            args: vec![Value(2)],
+                        },
+                        Jump {
+                            block: 1,
+                            args: vec![Value(3)],
+                        },
+                    ],
+                },
+            },
+            Block {
+                params: vec![Value(4)],
+                instructions: Vec::new(),
+                end: End::Return(vec![Value(4)]),
+            },
+        ],
+        cold: false,
+    };
+    let switch_spec = KernelSpec {
+        name: "same_target_diff_args".to_string(),
+        shape: vec![4],
+        total_elements: 4,
+        local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
+        inputs: vec![BufferBinding {
+            binding: 0,
+            name: "in0".to_string(),
+            element: ElementType::F32,
+            len: 4,
+            shape: vec![4],
+            writable: false,
+        }],
+        output: BufferBinding {
+            binding: 1,
+            name: "out".to_string(),
+            element: ElementType::F32,
+            len: 4,
+            shape: vec![4],
+            writable: true,
+        },
+        reduction: ReductionKind::None,
+        body: switch_fn,
+    };
+    let compiled = msl::emit_kernel(&switch_spec).expect("emit same_target_diff_args MSL");
+    msl::validate_msl(compiled.source()).expect("validate same_target_diff_args MSL");
+    assert!(
+        compiled.source().contains("if ("),
+        "expected `if (` selection for same-target switch with different phi args:\n{}",
+        compiled.source()
+    );
+    assert!(
+        compiled
+            .source()
+            .contains(&format!("v4 = as_type<float>(0x{one_bits:08x}u);")),
+        "expected false-arm phi assignment in MSL:\n{}",
+        compiled.source()
+    );
+    assert!(
+        compiled
+            .source()
+            .contains(&format!("v4 = as_type<float>(0x{two_bits:08x}u);")),
+        "expected true-arm phi assignment in MSL:\n{}",
+        compiled.source()
+    );
+
+    // 2. Narrow B8 Binary::Add must mask to 0xffu and B64 constant must use `ul` (not `ull`).
+    let mask_fn = Function {
+        name: "narrow_mask_and_ul".to_string(),
+        types: vec![
+            Type::Int(Bits::B32), // v0: gid
+            Type::Address,        // v1: in0
+            Type::Int(Bits::B8),  // v2: const 200
+            Type::Int(Bits::B8),  // v3: const 100
+            Type::Int(Bits::B8),  // v4: v2 + v3 (must wrap/mask to 0xffu)
+            Type::Int(Bits::B64), // v5: const 0x123456789u64
+            Type::Int(Bits::B32), // v6: Narrow(v5)
+            Type::Int(Bits::B32), // v7: v4 + v6
+        ],
+        results: vec![Type::Int(Bits::B32)],
+        blocks: vec![Block {
+            params: vec![Value(0), Value(1)],
+            instructions: vec![
+                Instruction {
+                    op: Op::Constant(Constant::Int(200)),
+                    results: vec![Value(2)],
+                    at: Place::NONE,
+                },
+                Instruction {
+                    op: Op::Constant(Constant::Int(100)),
+                    results: vec![Value(3)],
+                    at: Place::NONE,
+                },
+                Instruction {
+                    op: Op::Binary {
+                        op: Binary::Add,
+                        a: Value(2),
+                        b: Value(3),
+                    },
+                    results: vec![Value(4)],
+                    at: Place::NONE,
+                },
+                Instruction {
+                    op: Op::Constant(Constant::Int(0x1_2345_6789)),
+                    results: vec![Value(5)],
+                    at: Place::NONE,
+                },
+                Instruction {
+                    op: Op::Narrow(Value(5)),
+                    results: vec![Value(6)],
+                    at: Place::NONE,
+                },
+                Instruction {
+                    op: Op::Binary {
+                        op: Binary::Add,
+                        a: Value(4),
+                        b: Value(6),
+                    },
+                    results: vec![Value(7)],
+                    at: Place::NONE,
+                },
+            ],
+            end: End::Return(vec![Value(7)]),
+        }],
+        cold: false,
+    };
+    let mask_spec = KernelSpec {
+        name: "narrow_mask_and_ul".to_string(),
+        shape: vec![4],
+        total_elements: 4,
+        local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
+        inputs: vec![BufferBinding {
+            binding: 0,
+            name: "in0".to_string(),
+            element: ElementType::U32,
+            len: 4,
+            shape: vec![4],
+            writable: false,
+        }],
+        output: BufferBinding {
+            binding: 1,
+            name: "out".to_string(),
+            element: ElementType::U32,
+            len: 4,
+            shape: vec![4],
+            writable: true,
+        },
+        reduction: ReductionKind::None,
+        body: mask_fn,
+    };
+    let compiled = msl::emit_kernel(&mask_spec).expect("emit narrow_mask_and_ul MSL");
+    msl::validate_msl(compiled.source()).expect("validate narrow_mask_and_ul MSL");
+    assert!(
+        compiled.source().contains("& 0xffu)"),
+        "expected 0xffu mask on B8 Binary::Add:\n{}",
+        compiled.source()
+    );
+    assert!(
+        compiled.source().contains("ulong(0x123456789ul)"),
+        "expected `ul` suffix on B64 constant:\n{}",
+        compiled.source()
+    );
+    assert!(
+        !compiled.source().contains("ull"),
+        "must not emit non-standard `ull` suffix:\n{}",
+        compiled.source()
+    );
+}
+
 fn metal_elementwise_and_reduction_match_cpu() {
     let source = r#"fn elem_1d(xs: [80]f32) -> [80]f32 <Gpu> {
   with device(gpu)
@@ -703,25 +914,37 @@ fn main() <Gpu> {
     let init_bytes = f32_slice_to_bytes(&init);
     let mut buf_cur = ctx.upload(&init_bytes).expect("upload init");
     let mut buf_next = ctx.alloc_buffer(64 * 4).expect("alloc next");
-    let buf_loss = ctx.alloc_buffer(4).expect("alloc loss");
+    let mut buf_loss = ctx.alloc_buffer(4).expect("alloc loss");
 
     // Shared unified memory is directly readable by CPU with zero copies.
     assert_eq!(buf_cur.as_slice(), init_bytes.as_slice());
     assert_eq!(ctx.stats().uploads, 1);
     assert_eq!(ctx.stats().downloads, 0);
 
+    // Zero dispatch dimensions must be rejected cleanly.
+    assert!(
+        ctx.dispatch(&step_pipe, &[&buf_cur], &mut buf_next, (0, 1, 1), (64, 1, 1))
+            .is_err()
+    );
+    assert!(
+        ctx.dispatch(&step_pipe, &[&buf_cur], &mut buf_next, (1, 1, 1), (0, 1, 1))
+            .is_err()
+    );
+
     let steps = 5;
     for _ in 0..steps {
         ctx.dispatch(
             &step_pipe,
-            &[&buf_cur, &buf_next],
+            &[&buf_cur],
+            &mut buf_next,
             kernels[0].dispatch_groups(),
             kernels[0].threads_per_threadgroup(),
         )
         .expect("Metal dispatch step");
         ctx.dispatch(
             &loss_pipe,
-            &[&buf_next, &buf_loss],
+            &[&buf_next],
+            &mut buf_loss,
             kernels[1].dispatch_groups(),
             kernels[1].threads_per_threadgroup(),
         )
