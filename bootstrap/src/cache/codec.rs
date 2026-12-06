@@ -166,6 +166,10 @@ impl<'a> Decoder<'a> {
         self.at == self.bytes.len()
     }
 
+    pub(super) fn position(&self) -> usize {
+        self.at
+    }
+
     #[inline]
     pub(super) fn u8(&mut self) -> Option<u8> {
         let &b = self.bytes.get(self.at)?;
