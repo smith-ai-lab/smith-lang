@@ -410,9 +410,15 @@ pub fn emit_graphics_pipeline(
     if has_uniforms {
         src.push_str("struct Uniforms {\n");
         for field in &spec.uniform_fields {
-            let ty = shader_type_msl(field.ty);
             let fname = sanitize_ident(&field.name);
-            let _ = writeln!(src, "    {ty} {fname};");
+            if field.ty == ShaderType::Vec3 {
+                // `float3` has sizeof == 16 in MSL, whereas std140 gives `Vec3`
+                // alignment 16 and size 12 so a trailing `f32` packs at offset +12.
+                let _ = writeln!(src, "    alignas(16) packed_float3 {fname};");
+            } else {
+                let ty = shader_type_msl(field.ty);
+                let _ = writeln!(src, "    {ty} {fname};");
+            }
         }
         src.push_str("};\n\n");
     }
