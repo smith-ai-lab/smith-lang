@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 #[path = "src/divide.rs"]
 mod divide;
+#[path = "src/cache/sha256.rs"]
+mod sha256;
 
 /// The groups, as the constant a file declares and the function that gives
 /// every test of the group.
@@ -24,6 +26,7 @@ fn main() {
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let numeric = prelude(&root);
     standard_library(&root, &numeric);
+    emit_build_id(&root);
     let tests = root.join("tests");
     println!("cargo:rerun-if-changed=tests");
     println!("cargo:rerun-if-changed=build.rs");
@@ -293,4 +296,70 @@ fn prelude(root: &Path) -> Vec<Vec<String>> {
     (divided.numeric.iter())
         .map(|n| n.names.iter().map(|n| n.to_string()).collect())
         .collect()
+}
+
+/// Computes a deterministic SHA-256 fingerprint of the compiler sources,
+/// `Cargo.toml`, `build.rs`, `SMITH_VERSION`, and `std/` sources, exposing it
+/// as `SMITH_BUILD_ID` so any compiler rebuild automatically misses stale
+/// on-disk module cache entries.
+fn emit_build_id(root: &Path) {
+    let mut hasher = sha256::Sha256::new();
+    hasher.update(b"smith-build-id-v1");
+    if let Ok(ver) = std::env::var("SMITH_VERSION") {
+        hasher.update(b"ver:");
+        hasher.update(ver.as_bytes());
+    }
+    println!("cargo:rerun-if-env-changed=SMITH_VERSION");
+
+    let mut files = Vec::new();
+    for top in ["Cargo.toml", "build.rs"] {
+        let p = root.join(top);
+        if p.is_file() {
+            println!("cargo:rerun-if-changed={top}");
+            files.push((top.to_string(), p));
+        }
+    }
+    collect_files(&root.join("src"), "src", &["rs", "smith"], &mut files);
+    collect_files(
+        &root.join("..").join("std"),
+        "../std",
+        &["smith"],
+        &mut files,
+    );
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (rel, path) in &files {
+        println!("cargo:rerun-if-changed={rel}");
+        hasher.update(&(rel.len() as u64).to_le_bytes());
+        hasher.update(rel.as_bytes());
+        let bytes = std::fs::read(path).unwrap();
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    let id = sha256::hex(&hasher.finalize());
+    println!("cargo:rustc-env=SMITH_BUILD_ID={id}");
+}
+
+fn collect_files(dir: &Path, prefix: &str, exts: &[&str], out: &mut Vec<(String, PathBuf)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    children.sort();
+    for path in children {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let rel = format!("{prefix}/{name}");
+        if path.is_dir() {
+            println!("cargo:rerun-if-changed={rel}");
+            collect_files(&path, &rel, exts, out);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| exts.contains(&e))
+        {
+            out.push((rel, path));
+        }
+    }
 }

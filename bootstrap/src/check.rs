@@ -44,6 +44,7 @@ mod infer;
 mod lists_and_text;
 mod loops;
 mod match_and_patterns;
+mod module_cache;
 mod mut_parameters;
 mod names;
 mod numbers_and_operators;
@@ -274,6 +275,86 @@ static PARSED: Parsed = Parsed {
     impls: [const { OnceLock::new() }; PRELUDE_IMPLS.len()],
 };
 
+static PRELUDE_DISK_LOADED: OnceLock<()> = OnceLock::new();
+static PRELUDE_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn ensure_prelude_disk_loaded() {
+    if crate::cache::is_disabled() {
+        return;
+    }
+    PRELUDE_DISK_LOADED.get_or_init(|| {
+        let key = module_cache::prelude_disk_key();
+        if let Some(disk) = crate::cache::load_prelude_disk(&key) {
+            if let Some(decl) = disk.declarations {
+                let _ = PARSED.declarations.set(decl);
+            }
+            for (i, file) in disk.numeric {
+                if let Some(slot) = PARSED.numeric.get(i) {
+                    let _ = slot.set(file);
+                }
+            }
+            for (i, im) in disk.impls {
+                if let Some(slot) = PARSED.impls.get(i) {
+                    let _ = slot.set(im);
+                }
+            }
+        }
+    });
+}
+
+fn flush_prelude_disk() -> bool {
+    if crate::cache::is_disabled()
+        || !PRELUDE_DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed)
+    {
+        return false;
+    }
+    let declarations = PARSED.declarations.get().map(clone_file_shallow);
+    let numeric: Vec<(usize, File)> = PARSED
+        .numeric
+        .iter()
+        .enumerate()
+        .filter_map(|(i, slot)| slot.get().map(|f| (i, clone_file_shallow(f))))
+        .collect();
+    let impls: Vec<(usize, Arc<Impl>)> = PARSED
+        .impls
+        .iter()
+        .enumerate()
+        .filter_map(|(i, slot)| slot.get().map(|im| (i, im.clone())))
+        .collect();
+    let key = module_cache::prelude_disk_key();
+    crate::cache::store_prelude_disk(
+        &key,
+        &crate::cache::CachedPreludeDisk {
+            declarations,
+            numeric,
+            impls,
+        },
+    )
+}
+
+fn clone_file_shallow(file: &File) -> File {
+    File {
+        modules: file.modules.clone(),
+        functions: file.functions.clone(),
+        structs: file.structs.clone(),
+        enums: file.enums.clone(),
+        traits: file.traits.clone(),
+        effects: file.effects.clone(),
+        impls: file.impls.clone(),
+        withouts: file.withouts.clone(),
+        uses: file.uses.clone(),
+        exports: file.exports.clone(),
+        written: file.written.clone(),
+        idents: file.idents.clone(),
+        floats: file.floats,
+        qualified: file.qualified.clone(),
+        unbuilt: file.unbuilt.clone(),
+        args: file.args.clone(),
+        abouts: file.abouts.clone(),
+        text: file.text.clone(),
+    }
+}
+
 /// The prelude the compiler holds.
 const PRELUDE: Prelude<'static> = Prelude {
     declarations: PRELUDE_DECLARATIONS,
@@ -336,6 +417,7 @@ impl CachedStdPiece {
 /// The outline and parsed items of a built-in embedded `std/` module, each
 /// piece lexed and parsed at most once per process and shared by `Arc`.
 struct CachedStdModule {
+    std_idx: usize,
     source: &'static str,
     number: usize,
     pieces: Vec<Piece>,
@@ -343,6 +425,7 @@ struct CachedStdModule {
     traits: Vec<String>,
     items: Vec<OnceLock<Option<CachedStdPiece>>>,
     parses: Vec<std::sync::atomic::AtomicUsize>,
+    dirty: std::sync::atomic::AtomicBool,
 }
 
 static STD_CACHE: [OnceLock<Option<CachedStdModule>>; LIBRARY_MODULES.len()] =
@@ -376,8 +459,34 @@ fn cached_std_module(std_idx: usize) -> Option<&'static CachedStdModule> {
         .get_or_init(|| {
             let short = LIBRARY_MODULES[std_idx];
             let source = library_source(short)?;
-            let pieces = outline(source)?;
             let number = std_idx + 1;
+            if !crate::cache::is_disabled() {
+                let key = module_cache::builtin_std_disk_key(std_idx);
+                if let Some(disk) = crate::cache::load_std_disk(&key) {
+                    let items: Vec<OnceLock<Option<CachedStdPiece>>> =
+                        (0..disk.pieces.len()).map(|_| OnceLock::new()).collect();
+                    let parses: Vec<std::sync::atomic::AtomicUsize> = (0..disk.pieces.len())
+                        .map(|_| std::sync::atomic::AtomicUsize::new(0))
+                        .collect();
+                    for (at, file) in disk.parsed {
+                        if let Some(slot) = items.get(at) {
+                            let _ = slot.set(Some(CachedStdPiece::from_file(file)));
+                        }
+                    }
+                    return Some(CachedStdModule {
+                        std_idx,
+                        source,
+                        number,
+                        pieces: disk.pieces,
+                        aliases: disk.aliases,
+                        traits: disk.traits,
+                        items,
+                        parses,
+                        dirty: std::sync::atomic::AtomicBool::new(false),
+                    });
+                }
+            }
+            let pieces = outline(source)?;
             let mut aliases = Vec::new();
             let mut traits = prelude_trait_names();
             let items: Vec<OnceLock<Option<CachedStdPiece>>> =
@@ -459,6 +568,7 @@ fn cached_std_module(std_idx: usize) -> Option<&'static CachedStdModule> {
                 let _ = items[at].set(Some(CachedStdPiece::from_file(found)));
             }
             Some(CachedStdModule {
+                std_idx,
                 source,
                 number,
                 pieces,
@@ -466,6 +576,7 @@ fn cached_std_module(std_idx: usize) -> Option<&'static CachedStdModule> {
                 traits,
                 items,
                 parses,
+                dirty: std::sync::atomic::AtomicBool::new(true),
             })
         })
         .as_ref()
@@ -484,10 +595,52 @@ impl CachedStdModule {
                 let tokens = shifted(&tokens, self.number * STEP + piece.line);
                 let mut found = crate::parser::parse_library_with(&tokens, &self.aliases).ok()?;
                 traits::split_functions_needs(&mut found.functions, &self.traits);
+                self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
                 Some(CachedStdPiece::from_file(found))
             })
             .as_ref()
     }
+
+    fn flush_disk(&self) -> bool {
+        if crate::cache::is_disabled()
+            || !self.dirty.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return false;
+        }
+        let parsed: Vec<(usize, File)> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(at, slot)| {
+                slot.get()
+                    .and_then(|opt| opt.as_ref())
+                    .map(|p| (at, p.to_file()))
+            })
+            .collect();
+        let key = module_cache::builtin_std_disk_key(self.std_idx);
+        crate::cache::store_std_disk(
+            &key,
+            &crate::cache::CachedStdDisk {
+                pieces: self.pieces.clone(),
+                aliases: self.aliases.clone(),
+                traits: self.traits.clone(),
+                parsed,
+            },
+        )
+    }
+}
+
+fn flush_dirty_std_modules() -> bool {
+    if crate::cache::is_disabled() {
+        return false;
+    }
+    let mut wrote = false;
+    for slot in &STD_CACHE {
+        if let Some(Some(cached)) = slot.get() {
+            wrote |= cached.flush_disk();
+        }
+    }
+    wrote
 }
 
 /// How many times the named item of an embedded `std/` module (given as
@@ -527,12 +680,22 @@ impl Prelude<'_> {
         let parse = |text: &str| split_needs(prelude_file(text));
         match self.parsed {
             Some(parsed) => {
+                ensure_prelude_disk_loaded();
                 of(
-                    parsed.declarations.get_or_init(|| parse(self.declarations)),
+                    parsed.declarations.get_or_init(|| {
+                        PRELUDE_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+                        parse(self.declarations)
+                    }),
                     &mut out,
                 );
                 for (i, n) in self.numeric.iter().enumerate().filter(|(i, _)| wanted[*i]) {
-                    of(parsed.numeric[i].get_or_init(|| parse(n.source)), &mut out);
+                    of(
+                        parsed.numeric[i].get_or_init(|| {
+                            PRELUDE_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+                            parse(n.source)
+                        }),
+                        &mut out,
+                    );
                 }
             }
             None => {
@@ -568,7 +731,15 @@ impl Prelude<'_> {
             file.impls.pop().expect("the prelude holds an impl here")
         };
         match self.parsed {
-            Some(parsed) => parsed.impls[i].get_or_init(parse).clone(),
+            Some(parsed) => {
+                ensure_prelude_disk_loaded();
+                parsed.impls[i]
+                    .get_or_init(|| {
+                        PRELUDE_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+                        parse()
+                    })
+                    .clone()
+            }
             None => parse(),
         }
     }
@@ -1262,6 +1433,9 @@ struct Defs<'a> {
     /// already verified when the library was checked, so proof checking inside
     /// their bodies is skipped on user builds. Empty when `whole` is true.
     skip_std_proofs: Set<usize>,
+    /// Shifted `(start, end)` spans of functions and `impl`s in cache-hit user
+    /// modules whose bodies were already verified with zero errors.
+    verified_spans: Map<usize, Vec<(Pos, Pos)>>,
     /// How each module wrote its names, and what each calls what.
     resolution: Resolution,
     function_names: ScopeTable<'a, usize>,
@@ -1556,10 +1730,20 @@ pub(super) fn parse_vec_swizzle(vec_len: usize, field: &str) -> SwizzleParse {
 
 impl<'a> Defs<'a> {
     /// Whether proof verification (`arith` / kernel) inside bodies at `pos` is
-    /// skipped because `pos` is in an embedded `std/` module on a user build.
+    /// skipped because `pos` is in an embedded `std/` module or in an already
+    /// verified body of a cache-hit user module.
     #[inline]
     pub(super) fn skip_proofs(&self, pos: Pos) -> bool {
-        of_std(pos) && self.skip_std_proofs.contains(&module_of(pos))
+        if of_std(pos) && self.skip_std_proofs.contains(&module_of(pos)) {
+            return true;
+        }
+        if let Some(spans) = self.verified_spans.get(&module_of(pos))
+            && spans.iter().any(|&(s, e)| pos >= s && pos <= e)
+        {
+            crate::cache::record_proof_skip();
+            return true;
+        }
+        false
     }
 
     /// The function the name written at `pos` is: what the module that wrote
@@ -3233,6 +3417,37 @@ fn check_reading(
     want_gpu: bool,
     build: bool,
 ) -> Result<Checked, Vec<Error>> {
+    let entry_path = library.project.as_ref().and_then(|p| p.entry).map_or_else(
+        || "main.smith".to_string(),
+        |e| format!("{}.smith", e.replace('.', "/")),
+    );
+    let use_cache = !crate::cache::is_disabled()
+        && whole.is_none()
+        && prelude.parsed.is_some()
+        && !arith::is_recording_proofs();
+    let use_entry_cache =
+        use_cache && !want_core && !want_gpu && file.unbuilt.is_empty() && file.text.is_some();
+    let mut merkle = module_cache::MerkleGraph::new();
+    let entry_key = if use_entry_cache {
+        merkle.entry_key(
+            file.text.as_deref().unwrap_or_default(),
+            &file.uses,
+            &entry_path,
+            build,
+            library,
+        )
+    } else {
+        None
+    };
+    if let Some(key) = entry_key {
+        if let Some(cached) = crate::cache::load_checked(&key) {
+            return Ok(cached);
+        }
+        if let Some(errors) = crate::cache::load_errors(&key) {
+            return Err(errors);
+        }
+    }
+
     // Whether a function of a module is given a struct of arguments, which the
     // file that is built asks for by writing `Function`.
     let file_asks = crate::function_args::asks(&file);
@@ -3240,6 +3455,9 @@ fn check_reading(
     let asks_notes = crate::item_notes::asks(&file);
     let mut resolver = Resolver::new(library);
     resolver.whole = whole.is_some();
+    if use_cache {
+        resolver.merkle = Some(&mut merkle);
+    }
     let defined: HashSet<String> = defined_names(&file).into_iter().map(String::from).collect();
     resolver.resolve(
         Reader::Entry,
@@ -3278,6 +3496,8 @@ fn check_reading(
         refused,
         unimported,
         by_name,
+        verified_spans,
+        user_cache_records,
         ..
     } = resolver;
     if by_name.values().any(Option::is_none) {
@@ -3312,10 +3532,6 @@ fn check_reading(
         }
     }
     file.floats |= read.iter().any(|m| m.file.floats);
-    let entry_path = library.project.as_ref().and_then(|p| p.entry).map_or_else(
-        || "main.smith".to_string(),
-        |e| format!("{}.smith", e.replace('.', "/")),
-    );
     let (mut file, items, mut lazy) = splice(file, read, &mut errors, asks_function, &entry_path);
     lazy.written = written;
     file.modules = module_names(&labels, library);
@@ -3330,6 +3546,7 @@ fn check_reading(
             .map(|(number, _)| *number)
             .collect()
     };
+    let mut newly_verified: Map<usize, Vec<(Pos, Pos)>> = Map::default();
     let checked = check_file(
         file,
         items,
@@ -3338,9 +3555,11 @@ fn check_reading(
         (prelude, &numeric),
         (whole, want_core, want_gpu, build),
         skip_std_proofs,
+        verified_spans,
+        &mut newly_verified,
     );
-    if unimported.is_empty() {
-        return checked
+    let result = if unimported.is_empty() {
+        checked
             .map(|mut checked| {
                 checked.warnings = localize(checked.warnings, &labels);
                 for hole in &mut checked.holes {
@@ -3354,14 +3573,65 @@ fn check_reading(
             .map_err(|errors| {
                 let errors = errors.into_iter().filter(|e| !refused.contains(&e.pos));
                 localize(errors.collect(), &labels)
-            });
+            })
+    } else {
+        let mut errors: Vec<Error> = (checked.err().into_iter().flatten())
+            .filter(|e| !refused.contains(&e.pos))
+            .chain(unimported)
+            .collect();
+        errors.sort_by_key(|e| e.pos);
+        Err(localize(errors, &labels))
+    };
+
+    if use_cache {
+        let mut wrote_disk = false;
+        let clean_ok = matches!(&result, Ok(checked) if checked.holes.is_empty());
+        for rec in &user_cache_records {
+            let offset = rec.number * STEP;
+            let mut merged = rec.prior_unshifted_spans.clone();
+            if clean_ok && let Some(spans) = newly_verified.get(&rec.number) {
+                for &(s, e) in spans {
+                    let unshifted = (
+                        Pos {
+                            line: s.line.saturating_sub(offset),
+                            col: s.col,
+                        },
+                        Pos {
+                            line: e.line.saturating_sub(offset),
+                            col: e.col,
+                        },
+                    );
+                    if !merged.contains(&unshifted) {
+                        merged.push(unshifted);
+                    }
+                }
+            }
+            if !rec.from_cache || merged.len() > rec.prior_unshifted_spans.len() {
+                wrote_disk |= crate::cache::store_user_module(&rec.key, &rec.file, offset, &merged);
+            }
+        }
+        match &result {
+            Ok(checked) => {
+                if let Some(key) = entry_key {
+                    crate::cache::store_checked(&key, checked);
+                }
+            }
+            Err(errors) => {
+                if let Some(key) = entry_key
+                    && !crate::values::grew()
+                {
+                    crate::cache::store_errors(&key, errors);
+                }
+            }
+        }
+        wrote_disk |= flush_dirty_std_modules();
+        wrote_disk |= flush_prelude_disk();
+        if wrote_disk {
+            crate::cache::trim_if_needed();
+        }
     }
-    let mut errors: Vec<Error> = (checked.err().into_iter().flatten())
-        .filter(|e| !refused.contains(&e.pos))
-        .chain(unimported)
-        .collect();
-    errors.sort_by_key(|e| e.pos);
-    Err(localize(errors, &labels))
+
+    result
 }
 
 /// The errors in the part `part` of `parts` of the modules of the standard
@@ -3446,6 +3716,7 @@ pub fn check_module(name: &str, library: &Library) -> Result<Vec<Error>, Vec<Err
 }
 
 /// Checks the file, with the items of the modules it imports among its own.
+#[allow(clippy::too_many_arguments)]
 fn check_file(
     file: File,
     items: Items,
@@ -3454,6 +3725,8 @@ fn check_file(
     (prelude, numeric): (&Prelude, &[bool]),
     (whole, want_core, want_gpu, build): (bool, bool, bool, bool),
     skip_std_proofs: Set<usize>,
+    verified_spans: Map<usize, Vec<(Pos, Pos)>>,
+    newly_verified: &mut Map<usize, Vec<(Pos, Pos)>>,
 ) -> Result<Checked, Vec<Error>> {
     let mut loaded: Vec<usize> = Vec::new();
     let mut file = split_needs(with_prelude(file, prelude, &loaded, numeric));
@@ -3723,6 +3996,7 @@ fn check_file(
                     &file,
                     whole,
                     skip_std_proofs.clone(),
+                    verified_spans.clone(),
                     resolution,
                     n.functions,
                     n.trait_fns,
@@ -3770,6 +4044,7 @@ fn check_file(
             &file,
             whole,
             skip_std_proofs,
+            verified_spans,
             resolution,
             n.functions,
             n.trait_fns,
@@ -3793,6 +4068,7 @@ fn check_file(
             prelude,
             numeric,
             (whole, want_core, want_gpu, build),
+            newly_verified,
         );
     }
 
@@ -3800,6 +4076,7 @@ fn check_file(
         &file,
         whole,
         skip_std_proofs,
+        verified_spans,
         resolution,
         names.functions,
         names.trait_fns,
@@ -3823,6 +4100,7 @@ fn check_file(
         prelude,
         numeric,
         (whole, want_core, want_gpu, build),
+        newly_verified,
     )
 }
 
@@ -3840,6 +4118,7 @@ fn finish_check_file(
     prelude: &Prelude<'_>,
     numeric: &[bool],
     (whole, want_core, want_gpu, build): (bool, bool, bool, bool),
+    newly_verified: &mut Map<usize, Vec<(Pos, Pos)>>,
 ) -> Result<Checked, Vec<Error>> {
     let mut checker = run_checker(defs, errors, main, start_at, reached, unbuilt);
     if whole {
@@ -3913,6 +4192,34 @@ fn finish_check_file(
     errors.extend(typed.prove_proofs());
     if !errors.is_empty() {
         return Err(errors);
+    }
+    if holes.is_empty() {
+        for &item in reached {
+            match item {
+                Item::Fn(f) => {
+                    let func = &file.functions[f];
+                    let m = module_of(func.pos);
+                    if m >= FIRST_PROJECT {
+                        newly_verified
+                            .entry(m)
+                            .or_default()
+                            .push((func.pos, func.end));
+                    }
+                }
+                Item::Impl(i) if !unbuilt.contains(&i) => {
+                    for func in &file.impls[i].functions {
+                        let m = module_of(func.pos);
+                        if m >= FIRST_PROJECT {
+                            newly_verified
+                                .entry(m)
+                                .or_default()
+                                .push((func.pos, func.end));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     if !holes.is_empty() && build {
@@ -4018,6 +4325,7 @@ fn build_defs<'a>(
     file: &'a File,
     whole: bool,
     skip_std_proofs: Set<usize>,
+    verified_spans: Map<usize, Vec<(Pos, Pos)>>,
     resolution: Resolution,
     function_names: ScopeTable<'a, usize>,
     trait_fns: Map<&'a str, Vec<(usize, usize)>>,
@@ -4032,6 +4340,7 @@ fn build_defs<'a>(
         file,
         whole,
         skip_std_proofs,
+        verified_spans,
         resolution,
         function_names,
         types,
@@ -5607,9 +5916,19 @@ fn defined_names(file: &File) -> HashSet<&str> {
         .collect()
 }
 
+/// Bookkeeping for a user `.smith` module read during resolution so its parsed
+/// AST and verified proof spans can be persisted to the on-disk cache.
+struct UserModuleCacheRecord {
+    key: [u8; 32],
+    number: usize,
+    file: File,
+    prior_unshifted_spans: Vec<(Pos, Pos)>,
+    from_cache: bool,
+}
+
 /// The modules a file imports, read once each, and what each file lists from
 /// them.
-struct Resolver<'l, 'a> {
+struct Resolver<'l, 'a, 'm> {
     library: &'l Library<'a>,
     /// Whether every module is read whole, as a check of the library does.
     whole: bool,
@@ -5634,6 +5953,12 @@ struct Resolver<'l, 'a> {
     /// The module of the standard library that exports each name, the first of
     /// them where two do, which is worked out when an error first needs it.
     homes: std::cell::OnceCell<HashMap<String, &'a str>>,
+    /// Merkle key graph for on-disk user module caching, when enabled.
+    merkle: Option<&'m mut module_cache::MerkleGraph>,
+    /// Shifted verified spans loaded from cache-hit user modules.
+    verified_spans: Map<usize, Vec<(Pos, Pos)>>,
+    /// User modules eligible to be written or updated in the on-disk cache.
+    user_cache_records: Vec<UserModuleCacheRecord>,
 }
 
 /// Whose `use` lines are being read.
@@ -5645,7 +5970,7 @@ enum Reader {
     Module(usize),
 }
 
-impl<'l, 'a> Resolver<'l, 'a> {
+impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
     fn new(library: &'l Library<'a>) -> Self {
         Resolver {
             library,
@@ -5661,6 +5986,9 @@ impl<'l, 'a> Resolver<'l, 'a> {
             next_std: LIBRARY_MODULES.len() + 1,
             next_project: FIRST_PROJECT,
             homes: std::cell::OnceCell::new(),
+            merkle: None,
+            verified_spans: Map::default(),
+            user_cache_records: Vec::new(),
         }
     }
 
@@ -5754,31 +6082,88 @@ impl<'l, 'a> Resolver<'l, 'a> {
                 return self.read_divided(name, source, list, label, number, None);
             }
         }
-        let tokens = match made {
-            Some((tokens, errors)) => {
-                self.errors
-                    .extend(errors.into_iter().map(|e| e.in_module(&label)));
-                tokens
+        let user_cache_key = if !standard && made.is_none() {
+            self.merkle
+                .as_deref_mut()
+                .and_then(|m| m.module_key(name, self.library))
+        } else {
+            None
+        };
+        let mut file = if let Some(key) = user_cache_key
+            && let Some(cached) = crate::cache::load_user_module(&key, number * STEP)
+        {
+            let offset = number * STEP;
+            let prior_unshifted_spans: Vec<(Pos, Pos)> = cached
+                .verified_spans
+                .iter()
+                .map(|&(s, e)| {
+                    (
+                        Pos {
+                            line: s.line.saturating_sub(offset),
+                            col: s.col,
+                        },
+                        Pos {
+                            line: e.line.saturating_sub(offset),
+                            col: e.col,
+                        },
+                    )
+                })
+                .collect();
+            if !cached.verified_spans.is_empty() {
+                self.verified_spans.insert(number, cached.verified_spans);
             }
-            None => match crate::lexer::lex(source.as_bytes()) {
-                Ok(tokens) => shifted(&tokens, number * STEP),
-                Err(errors) => {
+            if cached.file.unbuilt.is_empty() {
+                self.user_cache_records.push(UserModuleCacheRecord {
+                    key,
+                    number,
+                    file: clone_file_shallow(&cached.file),
+                    prior_unshifted_spans,
+                    from_cache: true,
+                });
+            }
+            cached.file
+        } else {
+            if !standard {
+                crate::cache::record_user_module_parse();
+            }
+            let tokens = match made {
+                Some((tokens, errors)) => {
                     self.errors
                         .extend(errors.into_iter().map(|e| e.in_module(&label)));
+                    tokens
+                }
+                None => match crate::lexer::lex(source.as_bytes()) {
+                    Ok(tokens) => shifted(&tokens, number * STEP),
+                    Err(errors) => {
+                        self.errors
+                            .extend(errors.into_iter().map(|e| e.in_module(&label)));
+                        self.by_name.insert(name.to_string(), None);
+                        return None;
+                    }
+                },
+            };
+            let file = match crate::parser::parse_library_with_groups(&tokens, &|p, n| {
+                self.library.is_module_group(p, n)
+            }) {
+                Ok(file) => file,
+                Err(errors) => {
+                    self.errors.extend(errors);
                     self.by_name.insert(name.to_string(), None);
                     return None;
                 }
-            },
-        };
-        let mut file = match crate::parser::parse_library_with_groups(&tokens, &|p, n| {
-            self.library.is_module_group(p, n)
-        }) {
-            Ok(file) => file,
-            Err(errors) => {
-                self.errors.extend(errors);
-                self.by_name.insert(name.to_string(), None);
-                return None;
+            };
+            if let Some(key) = user_cache_key
+                && file.unbuilt.is_empty()
+            {
+                self.user_cache_records.push(UserModuleCacheRecord {
+                    key,
+                    number,
+                    file: clone_file_shallow(&file),
+                    prior_unshifted_spans: Vec::new(),
+                    from_cache: false,
+                });
             }
+            file
         };
         self.errors.append(&mut file.unbuilt);
         let defined: HashSet<String> = defined_names(&file).into_iter().map(String::from).collect();

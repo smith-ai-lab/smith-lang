@@ -45,6 +45,11 @@ pub(crate) fn record_proofs<T>(f: impl FnOnce() -> T) -> (T, Vec<Recorded>) {
     (out, collected)
 }
 
+/// Whether `record_proofs` is currently active on this thread.
+pub(super) fn is_recording_proofs() -> bool {
+    RECORDING.get()
+}
+
 /// Whether the goal follows from the facts: no values of the variables make
 /// every fact true and the goal false, witnessed by a proof the kernel checks.
 pub fn proves(facts: &[Formula], goal: &Formula) -> bool {

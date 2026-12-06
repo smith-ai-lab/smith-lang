@@ -24,7 +24,7 @@ mod match_and_patterns;
 mod numbers_and_operators;
 pub mod outline;
 mod structs_tuples_and_enums;
-pub use structs_tuples_and_enums::{Enum, Field, Struct};
+pub use structs_tuples_and_enums::{CaseDef, Enum, Field, Struct};
 mod top_values;
 pub(crate) use top_values::value_name;
 mod traits;

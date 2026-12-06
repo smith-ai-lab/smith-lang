@@ -164,6 +164,12 @@ pub(crate) fn say(at: Pos, template: &Template, numbers: Vec<u64>) {
     });
 }
 
+/// Whether the current `values::run` iteration discovered new value-parameter
+/// instantiations and will re-run `check` with the expanded copies.
+pub(crate) fn grew() -> bool {
+    STATE.with(|s| s.borrow().grew)
+}
+
 /// The name of the copy of an item for these numbers.
 fn copy_name(template: &str, numbers: &[u64]) -> String {
     let numbers: Vec<String> = numbers.iter().map(u64::to_string).collect();
