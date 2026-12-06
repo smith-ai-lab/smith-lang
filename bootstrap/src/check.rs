@@ -3611,7 +3611,7 @@ fn check_reading(
                 }
             }
             if !rec.from_cache || merged.len() > rec.prior_unshifted_spans.len() {
-                wrote_disk |= crate::cache::store_user_module(&rec.key, &rec.file, offset, &merged);
+                wrote_disk |= crate::cache::store_user_module(&rec.key, &rec.encoded_file, &merged);
             }
         }
         match &result {
@@ -5926,7 +5926,7 @@ fn defined_names(file: &File) -> HashSet<&str> {
 struct UserModuleCacheRecord {
     key: [u8; 32],
     number: usize,
-    file: File,
+    encoded_file: Vec<u8>,
     prior_unshifted_spans: Vec<(Pos, Pos)>,
     from_cache: bool,
 }
@@ -6121,7 +6121,7 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
                 self.user_cache_records.push(UserModuleCacheRecord {
                     key,
                     number,
-                    file: clone_file_shallow(&cached.file),
+                    encoded_file: cached.encoded_file,
                     prior_unshifted_spans,
                     from_cache: true,
                 });
@@ -6160,10 +6160,12 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
             if let Some(key) = user_cache_key
                 && file.unbuilt.is_empty()
             {
+                let encoded_file =
+                    crate::cache::ast_codec::encode_file_normalized(&file, number * STEP);
                 self.user_cache_records.push(UserModuleCacheRecord {
                     key,
                     number,
-                    file: clone_file_shallow(&file),
+                    encoded_file,
                     prior_unshifted_spans: Vec::new(),
                     from_cache: false,
                 });

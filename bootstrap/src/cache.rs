@@ -19,7 +19,6 @@ use std::time::{Duration, SystemTime};
 
 use crate::check::Checked;
 use crate::diag::{Error, Pos};
-use crate::parser;
 
 pub(crate) mod ast_codec;
 mod codec;
@@ -83,6 +82,8 @@ static PRELUDE_MISSES: AtomicUsize = AtomicUsize::new(0);
 static PROOF_SKIPS: AtomicUsize = AtomicUsize::new(0);
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static FIRST_TRIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WRITTEN_SINCE_TRIM: AtomicU64 = AtomicU64::new(0);
 
 /// Returns a snapshot of the process-wide module cache counters.
 pub fn stats() -> Stats {
@@ -231,6 +232,7 @@ fn write_raw(kind: char, key: &[u8; 32], payload: &[u8]) -> bool {
         let _ = fs::remove_file(&tmp);
         return false;
     }
+    WRITTEN_SINCE_TRIM.fetch_add(payload.len() as u64 + 44, Ordering::Relaxed);
     true
 }
 
@@ -242,6 +244,12 @@ pub(crate) fn trim_if_needed() {
         return;
     };
     let cap = max_bytes();
+    let threshold = (cap / 8).max(64 * 1024);
+    let is_first = !FIRST_TRIM.swap(true, Ordering::Relaxed);
+    if !is_first && WRITTEN_SINCE_TRIM.load(Ordering::Relaxed) < threshold {
+        return;
+    }
+    WRITTEN_SINCE_TRIM.store(0, Ordering::Relaxed);
     let Ok(entries) = fs::read_dir(&dir) else {
         return;
     };
@@ -376,16 +384,15 @@ pub(crate) fn load_user_module(key: &[u8; 32], line_add: usize) -> Option<Cached
     None
 }
 
-/// Stores a parsed user `.smith` module (normalized by subtracting `line_subtract`)
-/// along with the unshifted `(start, end)` spans of functions/`impl`s already
-/// verified with zero errors.
+/// Stores a pre-encoded normalized user `.smith` module along with the
+/// unshifted `(start, end)` spans of functions/`impl`s already verified with
+/// zero errors.
 pub(crate) fn store_user_module(
     key: &[u8; 32],
-    file: &parser::File,
-    line_subtract: usize,
+    encoded_file: &[u8],
     verified_spans: &[(Pos, Pos)],
 ) -> bool {
-    let payload = ast_codec::encode_user_module(file, line_subtract, verified_spans);
+    let payload = ast_codec::encode_user_module_from_encoded(encoded_file, verified_spans);
     write_raw('m', key, &payload)
 }
 

@@ -18,10 +18,13 @@ use crate::parser::{
 
 use super::codec::{Decoder, Encoder};
 
-/// Cached user `.smith` module: parsed AST plus unshifted `(start, end)` spans
-/// of functions and `impl`s whose bodies were already verified with zero errors.
+/// Cached user `.smith` module: parsed AST, its pre-encoded normalized AST
+/// bytes (so callers never need to retain `Arc` clones across `check_file`),
+/// plus shifted `(start, end)` spans of functions and `impl`s whose bodies
+/// were already verified with zero errors.
 pub(crate) struct CachedUserModule {
     pub(crate) file: File,
+    pub(crate) encoded_file: Vec<u8>,
     pub(crate) verified_spans: Vec<(Pos, Pos)>,
 }
 
@@ -42,27 +45,33 @@ pub(crate) struct CachedPreludeDisk {
     pub(crate) impls: Vec<(usize, Arc<Impl>)>,
 }
 
-pub(crate) fn encode_user_module(
-    file: &File,
-    line_subtract: usize,
-    verified_spans: &[(Pos, Pos)],
-) -> Vec<u8> {
+/// Encodes a parsed user module `File` normalized by subtracting `line_subtract`.
+pub(crate) fn encode_file_normalized(file: &File, line_subtract: usize) -> Vec<u8> {
     let mut w = Encoder::with_line_subtract(line_subtract);
     encode_file(&mut w, file);
-    // Verified spans are already unshifted (normalized) before being passed in.
-    let saved = w.line_subtract;
-    w.line_subtract = 0;
+    w.buf
+}
+
+/// Appends unshifted `verified_spans` to pre-encoded normalized `File` bytes.
+pub(crate) fn encode_user_module_from_encoded(
+    encoded_file: &[u8],
+    verified_spans: &[(Pos, Pos)],
+) -> Vec<u8> {
+    let mut w = Encoder::new();
+    w.buf
+        .reserve(encoded_file.len() + verified_spans.len() * 8 + 8);
+    w.buf.extend_from_slice(encoded_file);
     w.slice(verified_spans, |w, &(s, e)| {
         w.pos(s);
         w.pos(e);
     });
-    w.line_subtract = saved;
     w.buf
 }
 
 pub(crate) fn decode_user_module(bytes: &[u8], line_add: usize) -> Option<CachedUserModule> {
     let mut r = Decoder::with_line_add(bytes, line_add);
     let file = decode_file(&mut r)?;
+    let file_end = r.position();
     // Shift verified spans into this compilation's module slot too.
     let verified_spans = r.vec(|r| Some((r.pos()?, r.pos()?)))?;
     if !r.is_finished() {
@@ -70,6 +79,7 @@ pub(crate) fn decode_user_module(bytes: &[u8], line_add: usize) -> Option<Cached
     }
     Some(CachedUserModule {
         file,
+        encoded_file: bytes[..file_end].to_vec(),
         verified_spans,
     })
 }
