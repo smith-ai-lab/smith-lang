@@ -95,6 +95,28 @@ pub fn lower(source: &[u8]) -> Result<scalar::Program, Vec<diag::Error>> {
     lower_timed(source, &mut Timings::new())
 }
 
+/// Compiles every GPU compute kernel (`for` comprehension and reduction inside
+/// `with device(gpu)` or `std.gpu.run`) reachable from `main` into SPIR-V 1.3
+/// compute shader binaries.
+pub fn emit_gpu_kernels(
+    source: &[u8],
+) -> Result<Vec<target::spirv::CompiledKernel>, Vec<diag::Error>> {
+    let tokens = lexer::lex(source).map_err(in_order)?;
+    let file = parser::parse(&tokens).map_err(in_order)?;
+    let checked = check::check_gpu_kernels(file, &check::Library::standard()).map_err(in_order)?;
+    let mut compiled = Vec::with_capacity(checked.gpu_kernels.len());
+    for spec in &checked.gpu_kernels {
+        let kernel = target::spirv::emit_kernel(spec).map_err(|msg| {
+            vec![diag::Error::new(
+                diag::Pos { line: 1, col: 1 },
+                format!("SPIR-V emission failed for `{}`: {msg}", spec.name),
+            )]
+        })?;
+        compiled.push(kernel);
+    }
+    Ok(compiled)
+}
+
 /// How many functions and implementations of the prelude a source file reaches,
 /// which are the ones the checker checks, or the errors `compile` reports
 /// before a target is involved.

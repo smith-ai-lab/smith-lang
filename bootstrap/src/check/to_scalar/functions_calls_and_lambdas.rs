@@ -1027,8 +1027,8 @@ impl<'a> Lowering<'a> {
         (gives, result)
     }
 
-    /// Lowers `with device(gpu)`: runs the body in place on CPU until the
-    /// SPIR-V and Metal kernel emitters land.
+    /// Lowers `with device(gpu)`: tracks device scope depth for SPIR-V kernel
+    /// extraction and emits the scalar fallback body in place.
     pub(super) fn device(
         &mut self,
         out: &mut Out<'a>,
@@ -1039,7 +1039,9 @@ impl<'a> Lowering<'a> {
         let param = (String::new(), Ty::Fn(Vec::new()));
         let body = (self.argument(out, &call.args[1].value, &param, env).func).expect("a function");
         let gives = self.typed.type_of(expr, env);
+        self.in_device += 1;
         let mut result = self.run_func(out, body, Vec::new(), &gives, false);
+        self.in_device -= 1;
         if gives == Ty::Nothing {
             result.clear();
         }

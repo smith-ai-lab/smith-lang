@@ -4,8 +4,10 @@ title: Devices
 description: Running the same source on a GPU with with device(gpu), persistent gpu.Buffer[T] handles, what the scope may hold, and where the data lives.
 status: partial
 built:
-  - "`Gpu` in a signature, required by `with device(gpu)` and propagated to callers up to `main`"
-  - "`with device(gpu)`, which checks at compile time that the rest of the block and what it calls carry no effects, use only fixed-size data (no `List`, `Slice`, `str`, or recursive types), and have no recursion other than a tail call, and runs the block on the CPU until the SPIR-V and Metal emitters land"
+  - "`Gpu` in a signature, required by `with device(gpu)` and `std.gpu` operations and propagated to callers up to `main`"
+  - "`with device(gpu)`, which checks at compile time that the rest of the block and what it calls carry no effects, use only fixed-size data (no `List`, `Slice`, `str`, or recursive types), and have no recursion other than a tail call"
+  - "SPIR-V 1.3 compute shader emission (`bootstrap/src/target/spirv.rs`) for elementwise and reduction (`sum`, `mean`) `for` comprehensions over fixed-size arrays and matrices inside `with device(gpu)` and `std.gpu.run`, executed via Vulkan (`bootstrap/src/target/vulkan.rs`, loading `libvulkan.so.1` on Linux or `vulkan-1.dll` on Windows) with CPU fallback when no Vulkan loader or ICD is present"
+  - "`std.gpu` persistent device buffers: `gpu.Buffer[T]` (`without Copy`), `gpu.upload`, `gpu.run`, and `gpu.download`"
 ---
 
 # Devices

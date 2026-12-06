@@ -2,7 +2,10 @@
 type: specification
 title: GPU
 description: std.gpu, with persistent device buffers, vector types, typed vertex and fragment shaders, graphics pipelines, and offscreen rendering.
-status: planned
+status: partial
+built:
+  - "`Vec2` and `Vec4` float vector structs"
+  - "`Buffer[T]` (`without Copy`), `upload`, `run`, and `download` for persistent fixed-size GPU compute buffers"
 ---
 
 # GPU

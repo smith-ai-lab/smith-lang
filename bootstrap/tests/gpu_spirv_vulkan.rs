@@ -1,0 +1,465 @@
+//! SPIR-V 1.3 compute shader emission, structural validation, `std.gpu`
+//! persistent device buffers, and live Vulkan execution (including Mesa
+//! Lavapipe software Vulkan in CI, with clean skip when no Vulkan ICD is
+//! available).
+
+use smith::target::spirv::{self, ReductionKind, SPIRV_MAGIC, SPIRV_VERSION_1_3};
+use smith::target::vulkan::VulkanContext;
+use smith::{check, emit_gpu_kernels, lower, scalar};
+
+use crate::Test;
+
+pub const ONCE: &[Test] = &[
+    (
+        "spirv_elementwise_and_reduction_kernels_validate_structurally",
+        spirv_elementwise_and_reduction_kernels_validate_structurally,
+    ),
+    (
+        "spirv_validator_rejects_malformed_binaries",
+        spirv_validator_rejects_malformed_binaries,
+    ),
+    (
+        "std_gpu_buffer_upload_run_download_and_non_copy",
+        std_gpu_buffer_upload_run_download_and_non_copy,
+    ),
+];
+
+pub const MACHINE: &[Test] = &[
+    (
+        "vulkan_elementwise_and_reduction_match_cpu",
+        vulkan_elementwise_and_reduction_match_cpu,
+    ),
+    (
+        "vulkan_resident_buffer_multi_kernel_no_redundant_copies",
+        vulkan_resident_buffer_multi_kernel_no_redundant_copies,
+    ),
+];
+
+fn f32_slice_to_bytes(xs: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(xs.len() * 4);
+    for &x in xs {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+fn bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
+    assert_eq!(bytes.len() % 4, 0, "expected f32 byte multiple");
+    bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn assert_close(got: &[f32], expected: &[f32], tol: f32, label: &str) {
+    assert_eq!(got.len(), expected.len(), "{label}: length mismatch");
+    for (i, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+        assert!(
+            (g - e).abs() <= tol,
+            "{label}[{i}]: got {g}, expected {e} (diff {} > {tol})",
+            (g - e).abs()
+        );
+    }
+}
+
+fn spirv_elementwise_and_reduction_kernels_validate_structurally() {
+    let source = r#"fn scale(x: f32, factor: f32) -> f32 {
+  x * factor
+}
+
+fn helper_double(xs: [5]f32) -> [5]f32 {
+  for i { xs[i] * 2.0 + 1.0 }
+}
+
+fn elem_1d(xs: [5]f32) -> [5]f32 <Gpu> {
+  with device(gpu)
+  helper_double(xs)
+}
+
+fn elem_2d(a: [2, 3]f32, b: [2, 3]f32) -> [2, 3]f32 <Gpu> {
+  with device(gpu)
+  for i, j { a[i, j] + b[i, j] * 3.0 }
+}
+
+fn relu_1d(xs: [5]f32) -> [5]f32 <Gpu> {
+  with device(gpu)
+  for i { if xs[i] > 0.0 { xs[i] } else { 0.0 } }
+}
+
+fn helper_call_1d(xs: [5]f32) -> [5]f32 <Gpu> {
+  with device(gpu)
+  for i { scale(xs[i], 2.5) }
+}
+
+fn red_sum_1d(xs: [5]f32) -> f32 <Gpu> {
+  with device(gpu)
+  sum(for i { xs[i] * xs[i] })
+}
+
+fn red_mean_2d(a: [2, 3]f32) -> f32 <Gpu> {
+  with device(gpu)
+  mean(for i, j { a[i, j] + 1.0 })
+}
+
+fn red_direct(xs: [5]f32) -> f32 <Gpu> {
+  with device(gpu)
+  sum(xs)
+}
+
+fn main() <Gpu> {
+  xs: [5]f32 = [1.0, -2.0, 3.0, -4.0, 5.0]
+  a: [2, 3]f32 = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+  b: [2, 3]f32 = [[0.5, 1.0, 1.5], [2.0, 2.5, 3.0]]
+  _ = elem_1d(xs)
+  _ = elem_2d(a, b)
+  _ = relu_1d(xs)
+  _ = helper_call_1d(xs)
+  _ = red_sum_1d(xs)
+  _ = red_mean_2d(a)
+  _ = red_direct(xs)
+}
+"#;
+    let kernels = emit_gpu_kernels(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        kernels.len(),
+        7,
+        "expected 7 GPU compute kernels, got {}",
+        kernels.len()
+    );
+
+    let mut saw_elementwise = 0usize;
+    let mut saw_sum = 0usize;
+    let mut saw_mean = 0usize;
+    for k in &kernels {
+        assert_eq!(k.words[0], SPIRV_MAGIC);
+        assert_eq!(k.words[1], SPIRV_VERSION_1_3);
+        assert_eq!(k.words[4], 0);
+        let summary = spirv::validate_spirv(&k.words)
+            .unwrap_or_else(|err| panic!("SPIR-V validation failed for {}: {err}", k.spec.name));
+        assert_eq!(summary.version, SPIRV_VERSION_1_3);
+        assert_eq!(summary.entry_point, "main");
+        assert!(summary.capabilities.contains(&1)); // Shader
+        assert_eq!(
+            summary.storage_bindings.len(),
+            k.binding_count() as usize,
+            "binding count mismatch for {}",
+            k.spec.name
+        );
+        for (idx, &(set, binding)) in summary.storage_bindings.iter().enumerate() {
+            assert_eq!(set, 0);
+            assert_eq!(binding, idx as u32);
+        }
+        match k.spec.reduction {
+            ReductionKind::None => saw_elementwise += 1,
+            ReductionKind::Sum => saw_sum += 1,
+            ReductionKind::Mean => saw_mean += 1,
+        }
+    }
+    assert_eq!(saw_elementwise, 4);
+    assert_eq!(saw_sum, 2);
+    assert_eq!(saw_mean, 1);
+}
+
+fn spirv_validator_rejects_malformed_binaries() {
+    assert!(spirv::validate_spirv(&[]).is_err());
+    assert!(spirv::validate_spirv(&[0x1234_5678, SPIRV_VERSION_1_3, 0, 10, 0]).is_err());
+    assert!(spirv::validate_spirv(&[SPIRV_MAGIC, 0x0001_0000, 0, 10, 0]).is_err());
+    // Valid header, but missing Shader capability / memory model / entry point.
+    assert!(spirv::validate_spirv(&[SPIRV_MAGIC, SPIRV_VERSION_1_3, 0, 10, 0]).is_err());
+}
+
+fn std_gpu_buffer_upload_run_download_and_non_copy() {
+    let source = r#"use std.console (Console, print)
+use std.gpu
+
+fn train_logged(init: [4]f32, steps: Nat) -> [4]f32 <Gpu, Console, Alloc> {
+  mut weights: gpu.Buffer[[4]f32] = gpu.upload(init)
+  loop step in 0..steps {
+    loss = gpu.run(mut weights) { w ->
+      next = for i { w[i] * 0.5 }
+      (next, sum(for i { next[i] * next[i] }))
+    }
+    if step == 0 {
+      print("step 0 loss={loss}")
+    }
+  }
+  gpu.download(take weights)
+}
+
+fn main() <Gpu, Console, Alloc> {
+  res = train_logged([4.0, 8.0, 12.0, 16.0], 2)
+  print("{res[0]} {res[1]} {res[2]} {res[3]}")
+}
+"#;
+    // Evaluates cleanly on CPU fallback.
+    let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let outcome = scalar::run(&program);
+    assert_eq!(outcome.status, 0);
+    let stdout = String::from_utf8(outcome.stdout).expect("utf8");
+    assert_eq!(stdout, "step 0 loss=120.0\n1.0 2.0 3.0 4.0\n");
+
+    // Extracts both the elementwise update kernel and the reduction loss kernel from `gpu.run`.
+    let kernels = emit_gpu_kernels(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(kernels.len(), 2, "expected 2 kernels inside gpu.run");
+    assert_eq!(kernels[0].spec.reduction, ReductionKind::None);
+    assert_eq!(kernels[1].spec.reduction, ReductionKind::Sum);
+    for k in &kernels {
+        spirv::validate_spirv(&k.words)
+            .unwrap_or_else(|err| panic!("invalid SPIR-V for {}: {err}", k.spec.name));
+    }
+
+    // Duplicating a `gpu.Buffer[T]` is refused (`without Copy`).
+    let dup = r#"use std.gpu
+
+fn duplicate(xs: [4]f32) -> (gpu.Buffer[[4]f32], gpu.Buffer[[4]f32]) <Gpu> {
+  buf = gpu.upload(xs)
+  (buf, buf)
+}
+
+fn main() <Gpu> {
+  _ = duplicate([1.0, 2.0, 3.0, 4.0])
+}
+"#;
+    let errs = check(dup.as_bytes()).expect_err("duplicating gpu.Buffer must fail");
+    let joined: String = errs
+        .iter()
+        .map(|e| e.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains("given away"),
+        "expected move error for gpu.Buffer, got:\n{joined}"
+    );
+
+    // Uploading dynamic data (`List[f32]`) is refused at compile time.
+    let dynamic_upload = r#"use std.gpu
+
+fn bad() <Gpu> {
+  xs: List[f32] = []
+  _ = gpu.upload(take xs)
+}
+
+fn main() <Gpu> {
+  bad()
+}
+"#;
+    let errs = check(dynamic_upload.as_bytes()).expect_err("uploading List must fail");
+    let joined: String = errs
+        .iter()
+        .map(|e| e.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains("List"),
+        "expected fixed-size error mentioning List, got:\n{joined}"
+    );
+}
+
+fn maybe_run_spirv_val(words: &[u32], label: &str) {
+    let Ok(mut child) = std::process::Command::new("spirv-val")
+        .arg("--target-env")
+        .arg("vulkan1.1")
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    else {
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let _ = stdin.write_all(&bytes);
+    }
+    let output = child.wait_with_output().expect("wait spirv-val");
+    assert!(
+        output.status.success(),
+        "spirv-val failed for {label}:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn vulkan_elementwise_and_reduction_match_cpu() {
+    let source = r#"fn elem_1d(xs: [80]f32) -> [80]f32 <Gpu> {
+  with device(gpu)
+  for i { xs[i] * 2.5 - 1.25 }
+}
+
+fn elem_2d(a: [4, 5]f32, b: [4, 5]f32) -> [4, 5]f32 <Gpu> {
+  with device(gpu)
+  for i, j { a[i, j] * 2.0 + b[i, j] }
+}
+
+fn relu_1d(xs: [16]f32) -> [16]f32 <Gpu> {
+  with device(gpu)
+  for i { if xs[i] > 0.0 { xs[i] } else { 0.0 } }
+}
+
+fn sum_1d(xs: [80]f32) -> f32 <Gpu> {
+  with device(gpu)
+  sum(for i { xs[i] * xs[i] })
+}
+
+fn mean_2d(a: [4, 5]f32) -> f32 <Gpu> {
+  with device(gpu)
+  mean(for i, j { a[i, j] + 1.0 })
+}
+
+fn main() <Gpu> {
+  xs80: [80]f32 = for i { float(i) }
+  xs16: [16]f32 = for i { float(i) - 8.0 }
+  a: [4, 5]f32 = for i, j { float(i * 5 + j) }
+  b: [4, 5]f32 = for i, j { float(j) * 0.5 }
+  _ = elem_1d(xs80)
+  _ = elem_2d(a, b)
+  _ = relu_1d(xs16)
+  _ = sum_1d(xs80)
+  _ = mean_2d(a)
+}
+"#;
+    let kernels = emit_gpu_kernels(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(kernels.len(), 5);
+    for k in &kernels {
+        spirv::validate_spirv(&k.words)
+            .unwrap_or_else(|err| panic!("validate_spirv failed for {}: {err}", k.spec.name));
+        maybe_run_spirv_val(&k.words, &k.spec.name);
+    }
+
+    let Some(mut ctx) = VulkanContext::new() else {
+        // No Vulkan loader/ICD on this machine (e.g., macOS or headless runner without Lavapipe).
+        return;
+    };
+
+    // 1. 1D elementwise over [80]f32 (> 1 workgroup of 64).
+    let xs80: Vec<f32> = (0..80).map(|i| i as f32 * 0.25 - 5.0).collect();
+    let expected_1d: Vec<f32> = xs80.iter().map(|&x| x * 2.5 - 1.25).collect();
+    let got_1d = bytes_to_f32_vec(
+        &ctx.run_kernel(&kernels[0], &[&f32_slice_to_bytes(&xs80)])
+            .expect("run elem_1d"),
+    );
+    assert_close(&got_1d, &expected_1d, 1e-5, "elem_1d");
+
+    // 2. 2D elementwise over [4, 5]f32.
+    let a2d: Vec<f32> = (0..20).map(|i| i as f32 * 0.5).collect();
+    let b2d: Vec<f32> = (0..20).map(|i| (i % 5) as f32 - 2.0).collect();
+    let expected_2d: Vec<f32> = a2d
+        .iter()
+        .zip(&b2d)
+        .map(|(&a, &b)| a * 2.0 + b)
+        .collect();
+    let got_2d = bytes_to_f32_vec(
+        &ctx.run_kernel(
+            &kernels[1],
+            &[&f32_slice_to_bytes(&a2d), &f32_slice_to_bytes(&b2d)],
+        )
+        .expect("run elem_2d"),
+    );
+    assert_close(&got_2d, &expected_2d, 1e-5, "elem_2d");
+
+    // 3. Conditional if/else ReLU kernel over [16]f32.
+    let xs16: Vec<f32> = (0..16).map(|i| i as f32 - 7.5).collect();
+    let expected_relu: Vec<f32> = xs16.iter().map(|&x| if x > 0.0 { x } else { 0.0 }).collect();
+    let got_relu = bytes_to_f32_vec(
+        &ctx.run_kernel(&kernels[2], &[&f32_slice_to_bytes(&xs16)])
+            .expect("run relu_1d"),
+    );
+    assert_close(&got_relu, &expected_relu, 1e-5, "relu_1d");
+
+    // 4. 1D reduction sum(for i { xs[i] * xs[i] }) over [80]f32.
+    let expected_sum: f32 = xs80.iter().map(|&x| x * x).sum();
+    let got_sum = bytes_to_f32_vec(
+        &ctx.run_kernel(&kernels[3], &[&f32_slice_to_bytes(&xs80)])
+            .expect("run sum_1d"),
+    );
+    assert_close(&got_sum, &[expected_sum], 1e-2, "sum_1d");
+
+    // 5. 2D reduction mean(for i, j { a[i, j] + 1.0 }) over [4, 5]f32.
+    let expected_mean: f32 = a2d.iter().map(|&x| x + 1.0).sum::<f32>() / (a2d.len() as f32);
+    let got_mean = bytes_to_f32_vec(
+        &ctx.run_kernel(&kernels[4], &[&f32_slice_to_bytes(&a2d)])
+            .expect("run mean_2d"),
+    );
+    assert_close(&got_mean, &[expected_mean], 1e-4, "mean_2d");
+}
+
+fn vulkan_resident_buffer_multi_kernel_no_redundant_copies() {
+    let source = r#"use std.gpu
+
+fn train_step(weights: mut gpu.Buffer[[64]f32]) -> f32 <Gpu> {
+  gpu.run(mut weights) { w ->
+    next = for i { w[i] * 0.9 }
+    (next, sum(for i { next[i] * next[i] }))
+  }
+}
+
+fn main() <Gpu> {
+  init: [64]f32 = for i { float(i) + 1.0 }
+  mut w = gpu.upload(init)
+  _ = train_step(mut w)
+  _ = gpu.download(take w)
+}
+"#;
+    let kernels = emit_gpu_kernels(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(kernels.len(), 2);
+    for k in &kernels {
+        spirv::validate_spirv(&k.words)
+            .unwrap_or_else(|err| panic!("validate_spirv failed for {}: {err}", k.spec.name));
+        maybe_run_spirv_val(&k.words, &k.spec.name);
+    }
+
+    let Some(mut ctx) = VulkanContext::new() else {
+        return;
+    };
+
+    let step_pipe = ctx.compile_pipeline(&kernels[0]).expect("compile step");
+    let loss_pipe = ctx.compile_pipeline(&kernels[1]).expect("compile loss");
+
+    let init: Vec<f32> = (0..64).map(|i| (i + 1) as f32).collect();
+    // Upload initial weights ONCE into resident device memory.
+    let mut buf_cur = ctx.upload(&f32_slice_to_bytes(&init)).expect("upload init");
+    let mut buf_next = ctx.alloc_buffer(64 * 4).expect("alloc next");
+    let buf_loss = ctx.alloc_buffer(4).expect("alloc loss");
+
+    assert_eq!(ctx.stats().uploads, 1);
+    assert_eq!(ctx.stats().downloads, 0);
+
+    // Run 5 iterations (10 kernel dispatches) with weights kept resident on device.
+    let steps = 5;
+    for _ in 0..steps {
+        ctx.dispatch(&step_pipe, &[&buf_cur, &buf_next], kernels[0].dispatch_groups())
+            .expect("dispatch step");
+        ctx.dispatch(&loss_pipe, &[&buf_next, &buf_loss], kernels[1].dispatch_groups())
+            .expect("dispatch loss");
+        std::mem::swap(&mut buf_cur, &mut buf_next);
+    }
+
+    // Zero redundant uploads or downloads occurred during the 5-step loop.
+    assert_eq!(ctx.stats().uploads, 1, "expected exactly 1 host-to-device upload");
+    assert_eq!(
+        ctx.stats().downloads,
+        0,
+        "expected 0 downloads before final readback"
+    );
+    assert_eq!(ctx.stats().dispatches, steps * 2);
+
+    // Download final weights and final loss once at the end.
+    let final_weights = bytes_to_f32_vec(&ctx.download(&buf_cur).expect("download weights"));
+    let final_loss = bytes_to_f32_vec(&ctx.download(&buf_loss).expect("download loss"));
+    assert_eq!(ctx.stats().downloads, 2);
+
+    let decay = 0.9f32.powi(steps as i32);
+    let expected_weights: Vec<f32> = init.iter().map(|&x| x * decay).collect();
+    let expected_loss: f32 = expected_weights.iter().map(|&x| x * x).sum();
+    assert_close(&final_weights, &expected_weights, 1e-3, "resident weights");
+    assert_close(&final_loss, &[expected_loss], 1e-1, "resident loss");
+
+    ctx.destroy_buffer(buf_cur);
+    ctx.destroy_buffer(buf_next);
+    ctx.destroy_buffer(buf_loss);
+    ctx.destroy_pipeline(step_pipe);
+    ctx.destroy_pipeline(loss_pipe);
+}

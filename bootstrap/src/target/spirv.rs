@@ -1,0 +1,2349 @@
+//! SPIR-V 1.3 compute shader emitter and structural validator.
+//!
+//! Translates Smith's scalar SSA IR for `for` comprehensions and reductions
+//! inside `with device(gpu)` directly into SPIR-V 1.3 binary modules with zero
+//! external dependencies or compiler tools.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::scalar::{
+    self, Binary, Bits, Compare, Constant, End, FloatBinary, FloatBits, FloatCompare, Function,
+    Fused, Op, Rounding, Type, Value,
+};
+
+/// SPIR-V binary magic number.
+pub const SPIRV_MAGIC: u32 = 0x0723_0203;
+/// SPIR-V version 1.3 (`(1 << 16) | (3 << 8)`).
+pub const SPIRV_VERSION_1_3: u32 = 0x0001_0300;
+/// Unregistered generator magic.
+const GENERATOR_MAGIC: u32 = 0x0000_0000;
+
+// SPIR-V 1.3 opcodes.
+const OP_NAME: u16 = 5;
+const OP_EXT_INST_IMPORT: u16 = 11;
+const OP_EXT_INST: u16 = 12;
+const OP_MEMORY_MODEL: u16 = 14;
+const OP_ENTRY_POINT: u16 = 15;
+const OP_EXECUTION_MODE: u16 = 16;
+const OP_CAPABILITY: u16 = 17;
+const OP_TYPE_VOID: u16 = 19;
+const OP_TYPE_BOOL: u16 = 20;
+const OP_TYPE_INT: u16 = 21;
+const OP_TYPE_FLOAT: u16 = 22;
+const OP_TYPE_VECTOR: u16 = 23;
+const OP_TYPE_ARRAY: u16 = 28;
+const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
+const OP_TYPE_STRUCT: u16 = 30;
+const OP_TYPE_POINTER: u16 = 32;
+const OP_TYPE_FUNCTION: u16 = 33;
+const OP_CONSTANT_TRUE: u16 = 41;
+const OP_CONSTANT_FALSE: u16 = 42;
+const OP_CONSTANT: u16 = 43;
+const OP_FUNCTION: u16 = 54;
+const OP_FUNCTION_END: u16 = 56;
+const OP_VARIABLE: u16 = 59;
+const OP_LOAD: u16 = 61;
+const OP_STORE: u16 = 62;
+const OP_ACCESS_CHAIN: u16 = 65;
+const OP_DECORATE: u16 = 71;
+const OP_MEMBER_DECORATE: u16 = 72;
+const OP_CONVERT_F_TO_U: u16 = 109;
+const OP_CONVERT_F_TO_S: u16 = 110;
+const OP_CONVERT_S_TO_F: u16 = 111;
+const OP_CONVERT_U_TO_F: u16 = 112;
+const OP_U_CONVERT: u16 = 113;
+const OP_S_CONVERT: u16 = 114;
+const OP_F_CONVERT: u16 = 115;
+const OP_BITCAST: u16 = 124;
+const OP_F_NEGATE: u16 = 127;
+const OP_I_ADD: u16 = 128;
+const OP_F_ADD: u16 = 129;
+const OP_I_SUB: u16 = 130;
+const OP_F_SUB: u16 = 131;
+const OP_I_MUL: u16 = 132;
+const OP_F_MUL: u16 = 133;
+const OP_U_DIV: u16 = 134;
+const OP_S_DIV: u16 = 135;
+const OP_F_DIV: u16 = 136;
+const OP_U_MOD: u16 = 137;
+const OP_S_REM: u16 = 138;
+const OP_SELECT: u16 = 169;
+const OP_I_EQUAL: u16 = 170;
+const OP_I_NOT_EQUAL: u16 = 171;
+const OP_U_GREATER_THAN: u16 = 172;
+const OP_S_GREATER_THAN: u16 = 173;
+const OP_U_GREATER_THAN_EQUAL: u16 = 174;
+const OP_S_GREATER_THAN_EQUAL: u16 = 175;
+const OP_U_LESS_THAN: u16 = 176;
+const OP_S_LESS_THAN: u16 = 177;
+const OP_U_LESS_THAN_EQUAL: u16 = 178;
+const OP_S_LESS_THAN_EQUAL: u16 = 179;
+const OP_F_ORD_EQUAL: u16 = 180;
+const OP_F_UNORD_NOT_EQUAL: u16 = 183;
+const OP_F_ORD_LESS_THAN: u16 = 184;
+const OP_F_ORD_GREATER_THAN: u16 = 186;
+const OP_F_ORD_LESS_THAN_EQUAL: u16 = 188;
+const OP_F_ORD_GREATER_THAN_EQUAL: u16 = 190;
+const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
+const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
+const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
+const OP_BITWISE_OR: u16 = 197;
+const OP_BITWISE_XOR: u16 = 198;
+const OP_BITWISE_AND: u16 = 199;
+const OP_CONTROL_BARRIER: u16 = 224;
+const OP_PHI: u16 = 245;
+const OP_LOOP_MERGE: u16 = 246;
+const OP_SELECTION_MERGE: u16 = 247;
+const OP_LABEL: u16 = 248;
+const OP_BRANCH: u16 = 249;
+const OP_BRANCH_CONDITIONAL: u16 = 250;
+const OP_SWITCH: u16 = 251;
+const OP_RETURN: u16 = 253;
+
+// SPIR-V 1.3 enum constants.
+const CAP_SHADER: u32 = 1;
+const CAP_FLOAT64: u32 = 10;
+const CAP_INT64: u32 = 11;
+
+const ADDR_MODEL_LOGICAL: u32 = 0;
+const MEM_MODEL_GLSL450: u32 = 1;
+
+const EXEC_MODEL_GL_COMPUTE: u32 = 5;
+const EXEC_MODE_LOCAL_SIZE: u32 = 17;
+
+const STORAGE_INPUT: u32 = 1;
+const STORAGE_WORKGROUP: u32 = 4;
+const STORAGE_STORAGE_BUFFER: u32 = 12;
+
+const DEC_BLOCK: u32 = 2;
+const DEC_ARRAY_STRIDE: u32 = 6;
+const DEC_BUILT_IN: u32 = 11;
+const DEC_NON_WRITABLE: u32 = 24;
+const DEC_BINDING: u32 = 33;
+const DEC_DESCRIPTOR_SET: u32 = 34;
+const DEC_OFFSET: u32 = 35;
+
+const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
+const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
+
+const SCOPE_WORKGROUP: u32 = 2;
+const MEM_SEM_ACQUIRE_RELEASE_WORKGROUP: u32 = 0x8 | 0x100;
+
+// GLSL.std.450 instruction numbers.
+const GLSL_ROUND_EVEN: u32 = 2;
+const GLSL_TRUNC: u32 = 3;
+const GLSL_FLOOR: u32 = 8;
+const GLSL_CEIL: u32 = 9;
+const GLSL_SQRT: u32 = 31;
+const GLSL_FMA: u32 = 50;
+
+/// Default compute workgroup size along X.
+pub const DEFAULT_LOCAL_SIZE: u32 = 64;
+
+/// Element type of a GPU storage buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ElementType {
+    F32,
+    F64,
+    I32,
+    U32,
+}
+
+impl ElementType {
+    /// Byte stride between adjacent elements in a storage buffer.
+    pub fn byte_stride(self) -> u32 {
+        match self {
+            ElementType::F32 | ElementType::I32 | ElementType::U32 => 4,
+            ElementType::F64 => 8,
+        }
+    }
+
+    /// Corresponding Smith scalar IR type.
+    pub fn scalar_type(self) -> Type {
+        match self {
+            ElementType::F32 => Type::Float(FloatBits::F32),
+            ElementType::F64 => Type::Float(FloatBits::F64),
+            ElementType::I32 | ElementType::U32 => Type::Int(Bits::B32),
+        }
+    }
+
+    /// Whether this element type is floating-point.
+    pub fn is_float(self) -> bool {
+        matches!(self, ElementType::F32 | ElementType::F64)
+    }
+
+    /// Whether this element type requires `OpCapability Float64`.
+    pub fn needs_f64(self) -> bool {
+        matches!(self, ElementType::F64)
+    }
+}
+
+/// A storage buffer binding in descriptor set 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BufferBinding {
+    pub binding: u32,
+    pub name: String,
+    pub element: ElementType,
+    pub len: u32,
+    pub shape: Vec<u32>,
+    pub writable: bool,
+}
+
+/// Whether a compute kernel writes an elementwise array or reduces to a scalar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReductionKind {
+    None,
+    Sum,
+    Mean,
+}
+
+/// A GPU compute kernel extracted from a `for` comprehension (or reduction)
+/// inside `with device(gpu)`.
+///
+/// Calling convention of `body`:
+/// - `params[0]`: linear element index (`Type::Int(Bits::B32)`), `0..total_elements`.
+/// - `params[1..=inputs.len()]`: `Type::Address` for each input `BufferBinding`.
+/// - Returns 1 scalar value of `output.element.scalar_type()`.
+#[derive(Clone, Debug)]
+pub struct KernelSpec {
+    pub name: String,
+    pub shape: Vec<u32>,
+    pub total_elements: u32,
+    pub local_size: [u32; 3],
+    pub inputs: Vec<BufferBinding>,
+    pub output: BufferBinding,
+    pub reduction: ReductionKind,
+    pub body: Function,
+}
+
+/// A compiled SPIR-V 1.3 compute shader binary paired with its kernel metadata.
+#[derive(Clone, Debug)]
+pub struct CompiledKernel {
+    pub spec: KernelSpec,
+    pub words: Vec<u32>,
+}
+
+impl CompiledKernel {
+    /// Little-endian bytes of the SPIR-V binary.
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.words.len() * 4);
+        for &w in &self.words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    /// Workgroup dispatch counts `(x, y, z)` for `vkCmdDispatch`.
+    pub fn dispatch_groups(&self) -> (u32, u32, u32) {
+        match self.spec.reduction {
+            ReductionKind::None => {
+                let lx = self.spec.local_size[0].max(1);
+                let groups = self.spec.total_elements.max(1).div_ceil(lx);
+                (groups, 1, 1)
+            }
+            ReductionKind::Sum | ReductionKind::Mean => (1, 1, 1),
+        }
+    }
+
+    /// Total number of storage buffer bindings (inputs + 1 output).
+    pub fn binding_count(&self) -> u32 {
+        self.spec.inputs.len() as u32 + 1
+    }
+
+    /// Whether the shader requires `shaderFloat64`.
+    pub fn uses_f64(&self) -> bool {
+        self.words_have_capability(CAP_FLOAT64)
+    }
+
+    /// Whether the shader requires `shaderInt64`.
+    pub fn uses_i64(&self) -> bool {
+        self.words_have_capability(CAP_INT64)
+    }
+
+    fn words_have_capability(&self, cap: u32) -> bool {
+        let mut i = 5;
+        while i < self.words.len() {
+            let word = self.words[i];
+            let wc = (word >> 16) as usize;
+            let op = (word & 0xFFFF) as u16;
+            if wc == 0 || i + wc > self.words.len() {
+                break;
+            }
+            if op == OP_CAPABILITY && wc == 2 && self.words[i + 1] == cap {
+                return true;
+            }
+            if op != OP_CAPABILITY {
+                break;
+            }
+            i += wc;
+        }
+        false
+    }
+}
+
+/// Summary returned by [`validate_spirv`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpirvSummary {
+    pub version: u32,
+    pub bound: u32,
+    pub capabilities: Vec<u32>,
+    pub entry_point: String,
+    pub local_size: [u32; 3],
+    pub storage_bindings: Vec<(u32, u32)>,
+    pub instruction_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SpirvTy {
+    Void,
+    Bool,
+    U32,
+    I32,
+    U64,
+    F32,
+    F64,
+    UVec3,
+    RuntimeArray(ElementType),
+    BufferStruct(ElementType),
+    WorkgroupArray(ElementType, u32),
+    PtrInputUVec3,
+    PtrInputU32,
+    PtrStorageStruct(ElementType),
+    PtrStorageElem(ElementType),
+    PtrWorkgroupArray(ElementType, u32),
+    PtrWorkgroupElem(ElementType),
+    FnVoid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ConstKey {
+    U32(u32),
+    I32(u32),
+    U64(u64),
+    F32(u32),
+    F64(u64),
+}
+
+/// Tracks what a Smith `scalar::Value` maps to in SPIR-V.
+#[derive(Clone, Copy, Debug)]
+enum MappedVal {
+    /// A normal SPIR-V SSA ID with its SPIR-V type.
+    Ssa(u32, SpirvTy),
+    /// A storage buffer base pointer (`binding` index into `all_buffers`).
+    BufferBase(usize),
+    /// A storage buffer pointer offset by `byte_offset` (or `elem_index`).
+    BufferAddr {
+        buf_idx: usize,
+        /// SPIR-V `u32` ID of the byte offset from buffer base.
+        byte_offset: u32,
+        /// Optional known element index `u32` ID (avoids dividing by stride).
+        elem_index: Option<u32>,
+    },
+}
+
+struct Emitter {
+    next_id: u32,
+    capabilities: Vec<u32>,
+    ext_inst_imports: Vec<u32>,
+    memory_model: Vec<u32>,
+    entry_points: Vec<u32>,
+    execution_modes: Vec<u32>,
+    debug: Vec<u32>,
+    annotations: Vec<u32>,
+    types_consts_globals: Vec<u32>,
+    functions: Vec<u32>,
+
+    types: HashMap<SpirvTy, u32>,
+    consts: HashMap<ConstKey, u32>,
+    glsl_ext: Option<u32>,
+    cap_f64: bool,
+    cap_i64: bool,
+}
+
+impl Emitter {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            capabilities: Vec::new(),
+            ext_inst_imports: Vec::new(),
+            memory_model: Vec::new(),
+            entry_points: Vec::new(),
+            execution_modes: Vec::new(),
+            debug: Vec::new(),
+            annotations: Vec::new(),
+            types_consts_globals: Vec::new(),
+            functions: Vec::new(),
+            types: HashMap::new(),
+            consts: HashMap::new(),
+            glsl_ext: None,
+            cap_f64: false,
+            cap_i64: false,
+        }
+    }
+
+    fn fresh(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn emit_inst(buf: &mut Vec<u32>, op: u16, words: &[u32]) {
+        let wc = (words.len() + 1) as u32;
+        buf.push((wc << 16) | u32::from(op));
+        buf.extend_from_slice(words);
+    }
+
+    fn encode_string(s: &str) -> Vec<u32> {
+        let bytes = s.as_bytes();
+        let word_len = (bytes.len() + 1).div_ceil(4);
+        let mut out = vec![0u32; word_len];
+        for (i, &b) in bytes.iter().enumerate() {
+            out[i / 4] |= u32::from(b) << ((i % 4) * 8);
+        }
+        out
+    }
+
+    fn ensure_glsl(&mut self) -> u32 {
+        if let Some(id) = self.glsl_ext {
+            return id;
+        }
+        let id = self.fresh();
+        let mut words = vec![id];
+        words.extend(Self::encode_string("GLSL.std.450"));
+        Self::emit_inst(&mut self.ext_inst_imports, OP_EXT_INST_IMPORT, &words);
+        self.glsl_ext = Some(id);
+        id
+    }
+
+    fn ensure_f64(&mut self) {
+        if !self.cap_f64 {
+            self.cap_f64 = true;
+            Self::emit_inst(&mut self.capabilities, OP_CAPABILITY, &[CAP_FLOAT64]);
+        }
+    }
+
+    fn ensure_i64(&mut self) {
+        if !self.cap_i64 {
+            self.cap_i64 = true;
+            Self::emit_inst(&mut self.capabilities, OP_CAPABILITY, &[CAP_INT64]);
+        }
+    }
+
+    fn ty(&mut self, t: SpirvTy) -> u32 {
+        if let Some(&id) = self.types.get(&t) {
+            return id;
+        }
+        let id = match t {
+            SpirvTy::Void => {
+                let id = self.fresh();
+                Self::emit_inst(&mut self.types_consts_globals, OP_TYPE_VOID, &[id]);
+                id
+            }
+            SpirvTy::Bool => {
+                let id = self.fresh();
+                Self::emit_inst(&mut self.types_consts_globals, OP_TYPE_BOOL, &[id]);
+                id
+            }
+            SpirvTy::U32 => {
+                let id = self.fresh();
+                Self::emit_inst(&mut self.types_consts_globals, OP_TYPE_INT, &[id, 32, 0]);
+                id
+            }
+            SpirvTy::I32 => {
+                let id = self.fresh();
+                Self::emit_inst(&mut self.types_consts_globals, OP_TYPE_INT, &[id, 32, 1]);
+                id
+            }
+            SpirvTy::U64 => {
+                self.ensure_i64();
+                let id = self.fresh();
+                Self::emit_inst(&mut self.types_consts_globals, OP_TYPE_INT, &[id, 64, 0]);
+                id
+            }
+            SpirvTy::F32 => {
+                let id = self.fresh();
+                Self::emit_inst(&mut self.types_consts_globals, OP_TYPE_FLOAT, &[id, 32]);
+                id
+            }
+            SpirvTy::F64 => {
+                self.ensure_f64();
+                let id = self.fresh();
+                Self::emit_inst(&mut self.types_consts_globals, OP_TYPE_FLOAT, &[id, 64]);
+                id
+            }
+            SpirvTy::UVec3 => {
+                let u32_id = self.ty(SpirvTy::U32);
+                let id = self.fresh();
+                Self::emit_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_VECTOR,
+                    &[id, u32_id, 3],
+                );
+                id
+            }
+            SpirvTy::RuntimeArray(et) => {
+                let elem_id = self.ty(elem_spirv_ty(et));
+                let id = self.fresh();
+                Self::emit_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_RUNTIME_ARRAY,
+                    &[id, elem_id],
+                );
+                Self::emit_inst(
+                    &mut self.annotations,
+                    OP_DECORATE,
+                    &[id, DEC_ARRAY_STRIDE, et.byte_stride()],
+                );
+                id
+            }
+            SpirvTy::BufferStruct(et) => {
+                let arr_id = self.ty(SpirvTy::RuntimeArray(et));
+                let id = self.fresh();
+                Self::emit_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_STRUCT,
+                    &[id, arr_id],
+                );
+                Self::emit_inst(&mut self.annotations, OP_DECORATE, &[id, DEC_BLOCK]);
+                Self::emit_inst(
+                    &mut self.annotations,
+                    OP_MEMBER_DECORATE,
+                    &[id, 0, DEC_OFFSET, 0],
+                );
+                id
+            }
+            SpirvTy::WorkgroupArray(et, len) => {
+                let elem_id = self.ty(elem_spirv_ty(et));
+                let len_id = self.const_u32(len);
+                let id = self.fresh();
+                Self::emit_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_ARRAY,
+                    &[id, elem_id, len_id],
+                );
+                id
+            }
+            SpirvTy::PtrInputUVec3 => {
+                let base = self.ty(SpirvTy::UVec3);
+                let id = self.fresh();
+                Self::emit_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_POINTER,
+                    &[id, STORAGE_INPUT, base],
+                );
+                id
+            }
+            SpirvTy::PtrInputU32 => {
+                let base = self.ty(SpirvTy::U32);
+                let id = self.fresh();
+                Self::emit_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_POINTER,
+                    &[id, STORAGE_INPUT, base],
+                );
+                id
+            }
+            SpirvTy::PtrStorageStruct(et) => {
+                let base = self.ty(SpirvTy::BufferStruct(et));
+                let id = self.fresh();
+                Self::emit_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_POINTER,
+                    &[id, STORAGE_STORAGE_BUFFER, base],
+                );
+                id
+            }
+            SpirvTy::PtrStorageElem(et) => {
+                let base = self.ty(elem_spirv_ty(et));
+                let id = self.fresh();
+                Self::emit_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_POINTER,
+                    &[id, STORAGE_STORAGE_BUFFER, base],
+                );
+                id
+            }
+            SpirvTy::PtrWorkgroupArray(et, len) => {
+                let base = self.ty(SpirvTy::WorkgroupArray(et, len));
+                let id = self.fresh();
+                Self::emit_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_POINTER,
+                    &[id, STORAGE_WORKGROUP, base],
+                );
+                id
+            }
+            SpirvTy::PtrWorkgroupElem(et) => {
+                let base = self.ty(elem_spirv_ty(et));
+                let id = self.fresh();
+                Self::emit_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_POINTER,
+                    &[id, STORAGE_WORKGROUP, base],
+                );
+                id
+            }
+            SpirvTy::FnVoid => {
+                let void_id = self.ty(SpirvTy::Void);
+                let id = self.fresh();
+                Self::emit_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_FUNCTION,
+                    &[id, void_id],
+                );
+                id
+            }
+        };
+        self.types.insert(t, id);
+        id
+    }
+
+    fn const_u32(&mut self, v: u32) -> u32 {
+        let key = ConstKey::U32(v);
+        if let Some(&id) = self.consts.get(&key) {
+            return id;
+        }
+        let ty = self.ty(SpirvTy::U32);
+        let id = self.fresh();
+        Self::emit_inst(&mut self.types_consts_globals, OP_CONSTANT, &[ty, id, v]);
+        self.consts.insert(key, id);
+        id
+    }
+
+    fn const_i32(&mut self, v: i32) -> u32 {
+        let bits = v as u32;
+        let key = ConstKey::I32(bits);
+        if let Some(&id) = self.consts.get(&key) {
+            return id;
+        }
+        let ty = self.ty(SpirvTy::I32);
+        let id = self.fresh();
+        Self::emit_inst(&mut self.types_consts_globals, OP_CONSTANT, &[ty, id, bits]);
+        self.consts.insert(key, id);
+        id
+    }
+
+    fn const_u64(&mut self, v: u64) -> u32 {
+        let key = ConstKey::U64(v);
+        if let Some(&id) = self.consts.get(&key) {
+            return id;
+        }
+        let ty = self.ty(SpirvTy::U64);
+        let id = self.fresh();
+        let lo = v as u32;
+        let hi = (v >> 32) as u32;
+        Self::emit_inst(
+            &mut self.types_consts_globals,
+            OP_CONSTANT,
+            &[ty, id, lo, hi],
+        );
+        self.consts.insert(key, id);
+        id
+    }
+
+    fn const_f32(&mut self, bits: u32) -> u32 {
+        let key = ConstKey::F32(bits);
+        if let Some(&id) = self.consts.get(&key) {
+            return id;
+        }
+        let ty = self.ty(SpirvTy::F32);
+        let id = self.fresh();
+        Self::emit_inst(&mut self.types_consts_globals, OP_CONSTANT, &[ty, id, bits]);
+        self.consts.insert(key, id);
+        id
+    }
+
+    fn const_f64(&mut self, bits: u64) -> u32 {
+        let key = ConstKey::F64(bits);
+        if let Some(&id) = self.consts.get(&key) {
+            return id;
+        }
+        let ty = self.ty(SpirvTy::F64);
+        let id = self.fresh();
+        let lo = bits as u32;
+        let hi = (bits >> 32) as u32;
+        Self::emit_inst(
+            &mut self.types_consts_globals,
+            OP_CONSTANT,
+            &[ty, id, lo, hi],
+        );
+        self.consts.insert(key, id);
+        id
+    }
+
+    fn zero_const(&mut self, et: ElementType) -> u32 {
+        match et {
+            ElementType::F32 => self.const_f32(0.0f32.to_bits()),
+            ElementType::F64 => self.const_f64(0.0f64.to_bits()),
+            ElementType::I32 => self.const_i32(0),
+            ElementType::U32 => self.const_u32(0),
+        }
+    }
+
+    fn name(&mut self, target: u32, name: &str) {
+        let mut words = vec![target];
+        words.extend(Self::encode_string(name));
+        Self::emit_inst(&mut self.debug, OP_NAME, &words);
+    }
+
+    fn finish(self) -> Vec<u32> {
+        let mut words = Vec::with_capacity(
+            5 + self.capabilities.len()
+                + self.ext_inst_imports.len()
+                + self.memory_model.len()
+                + self.entry_points.len()
+                + self.execution_modes.len()
+                + self.debug.len()
+                + self.annotations.len()
+                + self.types_consts_globals.len()
+                + self.functions.len(),
+        );
+        // Header.
+        words.push(SPIRV_MAGIC);
+        words.push(SPIRV_VERSION_1_3);
+        words.push(GENERATOR_MAGIC);
+        words.push(self.next_id);
+        words.push(0); // Schema.
+        // Sections in strict SPIR-V 1.3 logical order.
+        words.extend_from_slice(&self.capabilities);
+        words.extend_from_slice(&self.ext_inst_imports);
+        words.extend_from_slice(&self.memory_model);
+        words.extend_from_slice(&self.entry_points);
+        words.extend_from_slice(&self.execution_modes);
+        words.extend_from_slice(&self.debug);
+        words.extend_from_slice(&self.annotations);
+        words.extend_from_slice(&self.types_consts_globals);
+        words.extend_from_slice(&self.functions);
+        words
+    }
+}
+
+fn elem_spirv_ty(et: ElementType) -> SpirvTy {
+    match et {
+        ElementType::F32 => SpirvTy::F32,
+        ElementType::F64 => SpirvTy::F64,
+        ElementType::I32 => SpirvTy::I32,
+        ElementType::U32 => SpirvTy::U32,
+    }
+}
+
+fn scalar_to_spirv_ty(ty: Type) -> Result<SpirvTy, String> {
+    match ty {
+        Type::Int(Bits::B8 | Bits::B16 | Bits::B32) => Ok(SpirvTy::U32),
+        Type::Int(Bits::B64) => Ok(SpirvTy::U64),
+        Type::Float(FloatBits::F32) => Ok(SpirvTy::F32),
+        Type::Float(FloatBits::F64) => Ok(SpirvTy::F64),
+        Type::Address => Err("unexpected address type as SPIR-V scalar".to_string()),
+        Type::Vector(_) => {
+            Err("SIMD vectors in SPIR-V compute kernels are not supported yet".to_string())
+        }
+    }
+}
+
+/// Emits a valid SPIR-V 1.3 compute shader binary for `spec`.
+pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledKernel, String> {
+    let mut e = Emitter::new();
+
+    // Base capability and memory model.
+    Emitter::emit_inst(&mut e.capabilities, OP_CAPABILITY, &[CAP_SHADER]);
+    Emitter::emit_inst(
+        &mut e.memory_model,
+        OP_MEMORY_MODEL,
+        &[ADDR_MODEL_LOGICAL, MEM_MODEL_GLSL450],
+    );
+
+    let main_id = e.fresh();
+    e.name(main_id, "main");
+
+    let is_reduction = spec.reduction != ReductionKind::None;
+    let builtin_id = e.fresh();
+    let ptr_in_uvec3 = e.ty(SpirvTy::PtrInputUVec3);
+    Emitter::emit_inst(
+        &mut e.types_consts_globals,
+        OP_VARIABLE,
+        &[ptr_in_uvec3, builtin_id, STORAGE_INPUT],
+    );
+    let builtin_enum = if is_reduction {
+        BUILTIN_LOCAL_INVOCATION_ID
+    } else {
+        BUILTIN_GLOBAL_INVOCATION_ID
+    };
+    Emitter::emit_inst(
+        &mut e.annotations,
+        OP_DECORATE,
+        &[builtin_id, DEC_BUILT_IN, builtin_enum],
+    );
+
+    // Entry point (SPIR-V 1.3: only Input/Output interface variables).
+    let mut ep_words = vec![EXEC_MODEL_GL_COMPUTE, main_id];
+    ep_words.extend(Emitter::encode_string("main"));
+    ep_words.push(builtin_id);
+    Emitter::emit_inst(&mut e.entry_points, OP_ENTRY_POINT, &ep_words);
+
+    // LocalSize execution mode.
+    let local_x = if is_reduction {
+        DEFAULT_LOCAL_SIZE
+    } else {
+        spec.local_size[0].max(1)
+    };
+    let local_y = if is_reduction {
+        1
+    } else {
+        spec.local_size[1].max(1)
+    };
+    let local_z = if is_reduction {
+        1
+    } else {
+        spec.local_size[2].max(1)
+    };
+    Emitter::emit_inst(
+        &mut e.execution_modes,
+        OP_EXECUTION_MODE,
+        &[main_id, EXEC_MODE_LOCAL_SIZE, local_x, local_y, local_z],
+    );
+
+    // Storage buffer global variables: inputs at 0..inputs.len(), output at inputs.len().
+    let mut all_buffers: Vec<&BufferBinding> = spec.inputs.iter().collect();
+    all_buffers.push(&spec.output);
+
+    let mut buffer_vars: Vec<u32> = Vec::with_capacity(all_buffers.len());
+    for buf in &all_buffers {
+        let ptr_struct = e.ty(SpirvTy::PtrStorageStruct(buf.element));
+        let var_id = e.fresh();
+        Emitter::emit_inst(
+            &mut e.types_consts_globals,
+            OP_VARIABLE,
+            &[ptr_struct, var_id, STORAGE_STORAGE_BUFFER],
+        );
+        Emitter::emit_inst(
+            &mut e.annotations,
+            OP_DECORATE,
+            &[var_id, DEC_DESCRIPTOR_SET, 0],
+        );
+        Emitter::emit_inst(
+            &mut e.annotations,
+            OP_DECORATE,
+            &[var_id, DEC_BINDING, buf.binding],
+        );
+        if !buf.writable {
+            Emitter::emit_inst(&mut e.annotations, OP_DECORATE, &[var_id, DEC_NON_WRITABLE]);
+        }
+        e.name(var_id, &buf.name);
+        buffer_vars.push(var_id);
+    }
+
+    // Optional workgroup shared memory for tree reduction.
+    let shared_var = if is_reduction {
+        let ptr_wg = e.ty(SpirvTy::PtrWorkgroupArray(spec.output.element, local_x));
+        let id = e.fresh();
+        Emitter::emit_inst(
+            &mut e.types_consts_globals,
+            OP_VARIABLE,
+            &[ptr_wg, id, STORAGE_WORKGROUP],
+        );
+        e.name(id, "shared_acc");
+        Some(id)
+    } else {
+        None
+    };
+
+    // Emit `main` function.
+    let void_ty = e.ty(SpirvTy::Void);
+    let fn_void_ty = e.ty(SpirvTy::FnVoid);
+    let u32_ty = e.ty(SpirvTy::U32);
+    let bool_ty = e.ty(SpirvTy::Bool);
+    let ptr_in_u32 = e.ty(SpirvTy::PtrInputU32);
+    let c0 = e.const_u32(0);
+    let c_total = e.const_u32(spec.total_elements);
+
+    let mut fn_body = Vec::new();
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_FUNCTION,
+        &[void_ty, main_id, 0, fn_void_ty],
+    );
+    let entry_label = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_LABEL, &[entry_label]);
+
+    // Load GlobalInvocationID.x (or LocalInvocationID.x for reduction).
+    let id_ptr = e.fresh();
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_ACCESS_CHAIN,
+        &[ptr_in_u32, id_ptr, builtin_id, c0],
+    );
+    let inv_x = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_LOAD, &[u32_ty, inv_x, id_ptr]);
+
+    let out_buf_var = *buffer_vars.last().expect("output buffer");
+    let out_elem = spec.output.element;
+    let out_elem_ty = e.ty(elem_spirv_ty(out_elem));
+    let ptr_out_elem = e.ty(SpirvTy::PtrStorageElem(out_elem));
+
+    if !is_reduction {
+        // Elementwise kernel:
+        // if (gid < total_elements) { out[gid] = body(gid, in0, ...); }
+        let in_bounds = e.fresh();
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_U_LESS_THAN,
+            &[bool_ty, in_bounds, inv_x, c_total],
+        );
+        let body_label = e.fresh();
+        let merge_label = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_SELECTION_MERGE, &[merge_label, 0]);
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_BRANCH_CONDITIONAL,
+            &[in_bounds, body_label, merge_label],
+        );
+        Emitter::emit_inst(&mut fn_body, OP_LABEL, &[body_label]);
+
+        let result_id = emit_scalar_body(
+            &mut e,
+            &mut fn_body,
+            &spec.body,
+            inv_x,
+            &all_buffers,
+            &buffer_vars,
+            out_elem,
+        )?;
+
+        let out_ptr = e.fresh();
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_ACCESS_CHAIN,
+            &[ptr_out_elem, out_ptr, out_buf_var, c0, inv_x],
+        );
+        Emitter::emit_inst(&mut fn_body, OP_STORE, &[out_ptr, result_id]);
+        Emitter::emit_inst(&mut fn_body, OP_BRANCH, &[merge_label]);
+
+        Emitter::emit_inst(&mut fn_body, OP_LABEL, &[merge_label]);
+        Emitter::emit_inst(&mut fn_body, OP_RETURN, &[]);
+    } else {
+        // Parallel workgroup tree reduction kernel:
+        // 1. Stride loop: acc = 0; for (idx = tid; idx < total; idx += local_x) acc += body(idx);
+        // 2. shared[tid] = acc; barrier();
+        // 3. Binary tree reduction: for (stride = local_x/2; stride > 0; stride >>= 1) {
+        //        if (tid < stride) shared[tid] += shared[tid + stride];
+        //        barrier();
+        //    }
+        // 4. if (tid == 0) out[0] = (Mean ? shared[0] / total : shared[0]);
+        let shared = shared_var.expect("shared memory");
+        let ptr_wg_elem = e.ty(SpirvTy::PtrWorkgroupElem(out_elem));
+        let zero_acc = e.zero_const(out_elem);
+        let c_local_x = e.const_u32(local_x);
+
+        let loop_header = e.fresh();
+        let loop_body = e.fresh();
+        let loop_continue = e.fresh();
+        let loop_merge = e.fresh();
+
+        Emitter::emit_inst(&mut fn_body, OP_BRANCH, &[loop_header]);
+        Emitter::emit_inst(&mut fn_body, OP_LABEL, &[loop_header]);
+
+        let phi_idx = e.fresh();
+        let phi_acc = e.fresh();
+        let next_idx = e.fresh();
+        let next_acc = e.fresh();
+
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_PHI,
+            &[u32_ty, phi_idx, inv_x, entry_label, next_idx, loop_continue],
+        );
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_PHI,
+            &[
+                out_elem_ty,
+                phi_acc,
+                zero_acc,
+                entry_label,
+                next_acc,
+                loop_continue,
+            ],
+        );
+
+        let cond = e.fresh();
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_U_LESS_THAN,
+            &[bool_ty, cond, phi_idx, c_total],
+        );
+        Emitter::emit_inst(&mut fn_body, OP_LOOP_MERGE, &[loop_merge, loop_continue, 0]);
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_BRANCH_CONDITIONAL,
+            &[cond, loop_body, loop_merge],
+        );
+
+        Emitter::emit_inst(&mut fn_body, OP_LABEL, &[loop_body]);
+        let elem_val = emit_scalar_body(
+            &mut e,
+            &mut fn_body,
+            &spec.body,
+            phi_idx,
+            &all_buffers,
+            &buffer_vars,
+            out_elem,
+        )?;
+        let add_op = if out_elem.is_float() {
+            OP_F_ADD
+        } else {
+            OP_I_ADD
+        };
+        Emitter::emit_inst(
+            &mut fn_body,
+            add_op,
+            &[out_elem_ty, next_acc, phi_acc, elem_val],
+        );
+        Emitter::emit_inst(&mut fn_body, OP_BRANCH, &[loop_continue]);
+
+        Emitter::emit_inst(&mut fn_body, OP_LABEL, &[loop_continue]);
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_I_ADD,
+            &[u32_ty, next_idx, phi_idx, c_local_x],
+        );
+        Emitter::emit_inst(&mut fn_body, OP_BRANCH, &[loop_header]);
+
+        // After stride loop: store thread partial sum to shared[tid] and sync.
+        Emitter::emit_inst(&mut fn_body, OP_LABEL, &[loop_merge]);
+        let wg_ptr_tid = e.fresh();
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_ACCESS_CHAIN,
+            &[ptr_wg_elem, wg_ptr_tid, shared, inv_x],
+        );
+        Emitter::emit_inst(&mut fn_body, OP_STORE, &[wg_ptr_tid, phi_acc]);
+
+        let c_scope_wg = e.const_u32(SCOPE_WORKGROUP);
+        let c_mem_sem = e.const_u32(MEM_SEM_ACQUIRE_RELEASE_WORKGROUP);
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_CONTROL_BARRIER,
+            &[c_scope_wg, c_scope_wg, c_mem_sem],
+        );
+
+        // Tree reduction loop over stride = local_x/2, local_x/4, ..., 1.
+        let c_half = e.const_u32(local_x / 2);
+        let c_one = e.const_u32(1);
+        let red_header = e.fresh();
+        let red_body = e.fresh();
+        let red_do_add = e.fresh();
+        let red_after_if = e.fresh();
+        let red_continue = e.fresh();
+        let red_merge = e.fresh();
+
+        Emitter::emit_inst(&mut fn_body, OP_BRANCH, &[red_header]);
+        Emitter::emit_inst(&mut fn_body, OP_LABEL, &[red_header]);
+        let phi_stride = e.fresh();
+        let next_stride = e.fresh();
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_PHI,
+            &[
+                u32_ty,
+                phi_stride,
+                c_half,
+                loop_merge,
+                next_stride,
+                red_continue,
+            ],
+        );
+        let stride_pos = e.fresh();
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_U_GREATER_THAN,
+            &[bool_ty, stride_pos, phi_stride, c0],
+        );
+        Emitter::emit_inst(&mut fn_body, OP_LOOP_MERGE, &[red_merge, red_continue, 0]);
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_BRANCH_CONDITIONAL,
+            &[stride_pos, red_body, red_merge],
+        );
+
+        Emitter::emit_inst(&mut fn_body, OP_LABEL, &[red_body]);
+        let active = e.fresh();
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_U_LESS_THAN,
+            &[bool_ty, active, inv_x, phi_stride],
+        );
+        Emitter::emit_inst(&mut fn_body, OP_SELECTION_MERGE, &[red_after_if, 0]);
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_BRANCH_CONDITIONAL,
+            &[active, red_do_add, red_after_if],
+        );
+
+        Emitter::emit_inst(&mut fn_body, OP_LABEL, &[red_do_add]);
+        let partner_idx = e.fresh();
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_I_ADD,
+            &[u32_ty, partner_idx, inv_x, phi_stride],
+        );
+        let partner_ptr = e.fresh();
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_ACCESS_CHAIN,
+            &[ptr_wg_elem, partner_ptr, shared, partner_idx],
+        );
+        let lhs = e.fresh();
+        let rhs = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_LOAD, &[out_elem_ty, lhs, wg_ptr_tid]);
+        Emitter::emit_inst(&mut fn_body, OP_LOAD, &[out_elem_ty, rhs, partner_ptr]);
+        let combined = e.fresh();
+        Emitter::emit_inst(&mut fn_body, add_op, &[out_elem_ty, combined, lhs, rhs]);
+        Emitter::emit_inst(&mut fn_body, OP_STORE, &[wg_ptr_tid, combined]);
+        Emitter::emit_inst(&mut fn_body, OP_BRANCH, &[red_after_if]);
+
+        Emitter::emit_inst(&mut fn_body, OP_LABEL, &[red_after_if]);
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_CONTROL_BARRIER,
+            &[c_scope_wg, c_scope_wg, c_mem_sem],
+        );
+        Emitter::emit_inst(&mut fn_body, OP_BRANCH, &[red_continue]);
+
+        Emitter::emit_inst(&mut fn_body, OP_LABEL, &[red_continue]);
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_SHIFT_RIGHT_LOGICAL,
+            &[u32_ty, next_stride, phi_stride, c_one],
+        );
+        Emitter::emit_inst(&mut fn_body, OP_BRANCH, &[red_header]);
+
+        // Thread 0 writes final reduced scalar to out[0].
+        Emitter::emit_inst(&mut fn_body, OP_LABEL, &[red_merge]);
+        let is_zero = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_I_EQUAL, &[bool_ty, is_zero, inv_x, c0]);
+        let write_label = e.fresh();
+        let done_label = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_SELECTION_MERGE, &[done_label, 0]);
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_BRANCH_CONDITIONAL,
+            &[is_zero, write_label, done_label],
+        );
+
+        Emitter::emit_inst(&mut fn_body, OP_LABEL, &[write_label]);
+        let wg_ptr_0 = e.fresh();
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_ACCESS_CHAIN,
+            &[ptr_wg_elem, wg_ptr_0, shared, c0],
+        );
+        let mut final_val = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_LOAD, &[out_elem_ty, final_val, wg_ptr_0]);
+        if spec.reduction == ReductionKind::Mean && spec.total_elements > 0 {
+            let denom = match out_elem {
+                ElementType::F32 => e.const_f32((spec.total_elements as f32).to_bits()),
+                ElementType::F64 => e.const_f64((spec.total_elements as f64).to_bits()),
+                ElementType::I32 => e.const_i32(spec.total_elements as i32),
+                ElementType::U32 => e.const_u32(spec.total_elements),
+            };
+            let div_op = match out_elem {
+                ElementType::F32 | ElementType::F64 => OP_F_DIV,
+                ElementType::I32 => OP_S_DIV,
+                ElementType::U32 => OP_U_DIV,
+            };
+            let divided = e.fresh();
+            Emitter::emit_inst(
+                &mut fn_body,
+                div_op,
+                &[out_elem_ty, divided, final_val, denom],
+            );
+            final_val = divided;
+        }
+        let out_ptr = e.fresh();
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_ACCESS_CHAIN,
+            &[ptr_out_elem, out_ptr, out_buf_var, c0, c0],
+        );
+        Emitter::emit_inst(&mut fn_body, OP_STORE, &[out_ptr, final_val]);
+        Emitter::emit_inst(&mut fn_body, OP_BRANCH, &[done_label]);
+
+        Emitter::emit_inst(&mut fn_body, OP_LABEL, &[done_label]);
+        Emitter::emit_inst(&mut fn_body, OP_RETURN, &[]);
+    }
+
+    Emitter::emit_inst(&mut fn_body, OP_FUNCTION_END, &[]);
+    e.functions.extend_from_slice(&fn_body);
+
+    let words = e.finish();
+    Ok(CompiledKernel {
+        spec: spec.clone(),
+        words,
+    })
+}
+
+/// Emits the instructions of a Smith `scalar::Function` inside the current
+/// SPIR-V basic block (or structured CFG if multi-block) and returns the
+/// SPIR-V SSA ID of its single return value (cast to `out_elem`).
+fn emit_scalar_body(
+    e: &mut Emitter,
+    out: &mut Vec<u32>,
+    func: &Function,
+    gid_id: u32,
+    all_buffers: &[&BufferBinding],
+    buffer_vars: &[u32],
+    out_elem: ElementType,
+) -> Result<u32, String> {
+    if func.blocks.is_empty() {
+        return Err("kernel body has no blocks".to_string());
+    }
+    let mut vals: HashMap<Value, MappedVal> = HashMap::new();
+    let entry_params = &func.blocks[0].params;
+    if entry_params.is_empty() {
+        return Err("kernel body missing invocation index parameter".to_string());
+    }
+    vals.insert(entry_params[0], MappedVal::Ssa(gid_id, SpirvTy::U32));
+    for (idx, &p) in entry_params.iter().skip(1).enumerate() {
+        vals.insert(p, MappedVal::BufferBase(idx));
+    }
+
+    if func.blocks.len() == 1 {
+        let block = &func.blocks[0];
+        for inst in &block.instructions {
+            emit_scalar_inst(e, out, func, inst, &mut vals, all_buffers, buffer_vars)?;
+        }
+        return match &block.end {
+            End::Return(ret_vals) if ret_vals.len() == 1 => {
+                let (id, sty) = expect_ssa(&vals, ret_vals[0])?;
+                cast_to_elem(e, out, id, sty, out_elem)
+            }
+            _ => Err("kernel body must return a single scalar value".to_string()),
+        };
+    }
+
+    // Multi-block structured CFG lowering (e.g. `if`/`else` diamonds inside `for`).
+    // Pre-allocate a SPIR-V label for each block and an exit merge block for returns.
+    let block_labels: Vec<u32> = (0..func.blocks.len()).map(|_| e.fresh()).collect();
+    let exit_label = e.fresh();
+    let mut return_incomings: Vec<(u32, u32)> = Vec::new();
+
+    // Pre-allocate SPIR-V IDs for all block parameters (for OpPhi).
+    let mut phi_ids: HashMap<(usize, usize), (u32, SpirvTy)> = HashMap::new();
+    for (bi, blk) in func.blocks.iter().enumerate().skip(1) {
+        for (pi, &pval) in blk.params.iter().enumerate() {
+            let sty = scalar_to_spirv_ty(func.types[pval.0])?;
+            let id = e.fresh();
+            phi_ids.insert((bi, pi), (id, sty));
+            vals.insert(pval, MappedVal::Ssa(id, sty));
+        }
+    }
+
+    // Collect incoming edges per target block for OpPhi and merge-block detection.
+    let mut preds: Vec<Vec<(usize, Vec<Value>)>> = vec![Vec::new(); func.blocks.len()];
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        match &blk.end {
+            End::Jump(j) => preds[j.block].push((bi, j.args.clone())),
+            End::Switch { jumps, .. } => {
+                for j in jumps {
+                    preds[j.block].push((bi, j.args.clone()));
+                }
+            }
+            End::Return(_) => {}
+        }
+    }
+
+    // Branch from caller block into block 0.
+    Emitter::emit_inst(out, OP_BRANCH, &[block_labels[0]]);
+
+    // Emit blocks in RPO / index order, recording deferred OpPhi patches.
+    let mut block_streams: Vec<Vec<u32>> = vec![Vec::new(); func.blocks.len()];
+    let mut emitted_edge_vals: HashMap<(usize, usize), Vec<(u32, SpirvTy)>> = HashMap::new();
+
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        let stream = &mut block_streams[bi];
+        for inst in &blk.instructions {
+            emit_scalar_inst(e, stream, func, inst, &mut vals, all_buffers, buffer_vars)?;
+        }
+        match &blk.end {
+            End::Jump(j) => {
+                let mut arg_ids = Vec::with_capacity(j.args.len());
+                for &a in &j.args {
+                    arg_ids.push(expect_ssa(&vals, a)?);
+                }
+                emitted_edge_vals.insert((bi, j.block), arg_ids);
+                Emitter::emit_inst(stream, OP_BRANCH, &[block_labels[j.block]]);
+            }
+            End::Switch { on, jumps } => {
+                if jumps.is_empty() {
+                    return Err("empty switch in SPIR-V kernel".to_string());
+                }
+                for j in jumps {
+                    let mut args = Vec::with_capacity(j.args.len());
+                    for &a in &j.args {
+                        args.push(expect_ssa(&vals, a)?);
+                    }
+                    emitted_edge_vals.insert((bi, j.block), args);
+                }
+                if jumps.len() == 1 {
+                    Emitter::emit_inst(stream, OP_BRANCH, &[block_labels[jumps[0].block]]);
+                } else if jumps.len() == 2 {
+                    let (cond_id, cond_ty) = expect_ssa(&vals, *on)?;
+                    let cond_bool = ensure_bool(e, stream, cond_id, cond_ty);
+                    // In Smith's scalar IR, Switch jumps[0] is taken when on == 0 (false)
+                    // and jumps[1] when on == 1 (true).
+                    let targets = [jumps[1].block, jumps[0].block];
+                    let merge_block = find_selection_merge(func, &targets);
+                    let merge_lbl = merge_block.map_or(exit_label, |m| block_labels[m]);
+                    Emitter::emit_inst(stream, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                    Emitter::emit_inst(
+                        stream,
+                        OP_BRANCH_CONDITIONAL,
+                        &[
+                            cond_bool,
+                            block_labels[jumps[1].block],
+                            block_labels[jumps[0].block],
+                        ],
+                    );
+                } else {
+                    let (sel_id, sel_ty) = expect_ssa(&vals, *on)?;
+                    let sel_u32 = ensure_u32(e, stream, sel_id, sel_ty);
+                    let targets: Vec<usize> = jumps.iter().map(|j| j.block).collect();
+                    let merge_block = find_selection_merge(func, &targets);
+                    let merge_lbl = merge_block.map_or(exit_label, |m| block_labels[m]);
+                    Emitter::emit_inst(stream, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                    let mut switch_words = vec![sel_u32, block_labels[jumps[0].block]];
+                    for (k, j) in jumps.iter().enumerate().skip(1) {
+                        switch_words.push(k as u32);
+                        switch_words.push(block_labels[j.block]);
+                    }
+                    Emitter::emit_inst(stream, OP_SWITCH, &switch_words);
+                }
+            }
+            End::Return(ret_vals) if ret_vals.len() == 1 => {
+                let (id, sty) = expect_ssa(&vals, ret_vals[0])?;
+                let casted = cast_to_elem(e, stream, id, sty, out_elem)?;
+                return_incomings.push((casted, block_labels[bi]));
+                Emitter::emit_inst(stream, OP_BRANCH, &[exit_label]);
+            }
+            End::Return(_) => {
+                return Err("kernel body must return a single scalar value".to_string());
+            }
+        }
+    }
+
+    // Stitch blocks together with OpLabel + OpPhi + body.
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        Emitter::emit_inst(out, OP_LABEL, &[block_labels[bi]]);
+        if bi > 0 {
+            for (pi, _) in blk.params.iter().enumerate() {
+                let (pid, pty) = phi_ids[&(bi, pi)];
+                let pty_id = e.ty(pty);
+                let mut phi_words = vec![pty_id, pid];
+                for &(pred_bi, _) in &preds[bi] {
+                    let (val_id, _) = emitted_edge_vals[&(pred_bi, bi)][pi];
+                    phi_words.push(val_id);
+                    phi_words.push(block_labels[pred_bi]);
+                }
+                Emitter::emit_inst(out, OP_PHI, &phi_words);
+            }
+        }
+        out.extend_from_slice(&block_streams[bi]);
+    }
+
+    Emitter::emit_inst(out, OP_LABEL, &[exit_label]);
+    if return_incomings.len() == 1 {
+        Ok(return_incomings[0].0)
+    } else {
+        let out_ty_id = e.ty(elem_spirv_ty(out_elem));
+        let res_id = e.fresh();
+        let mut phi_words = vec![out_ty_id, res_id];
+        for (val_id, pred_lbl) in return_incomings {
+            phi_words.push(val_id);
+            phi_words.push(pred_lbl);
+        }
+        Emitter::emit_inst(out, OP_PHI, &phi_words);
+        Ok(res_id)
+    }
+}
+
+/// Finds the immediate common successor of all `targets` for
+/// `OpSelectionMerge`, or `None` if branches return directly.
+fn find_selection_merge(func: &Function, targets: &[usize]) -> Option<usize> {
+    fn reachable(func: &Function, start: usize) -> Vec<usize> {
+        let mut seen = HashSet::new();
+        let mut order = Vec::new();
+        let mut stack = vec![start];
+        while let Some(b) = stack.pop() {
+            if !seen.insert(b) {
+                continue;
+            }
+            order.push(b);
+            match &func.blocks[b].end {
+                End::Jump(j) => stack.push(j.block),
+                End::Switch { jumps, .. } => {
+                    for j in jumps.iter().rev() {
+                        stack.push(j.block);
+                    }
+                }
+                End::Return(_) => {}
+            }
+        }
+        order
+    }
+    let first = reachable(func, *targets.first()?);
+    let others: Vec<HashSet<usize>> = targets
+        .iter()
+        .skip(1)
+        .map(|&t| reachable(func, t).into_iter().collect())
+        .collect();
+    first
+        .into_iter()
+        .find(|b| others.iter().all(|set| set.contains(b)))
+}
+
+fn expect_ssa(vals: &HashMap<Value, MappedVal>, v: Value) -> Result<(u32, SpirvTy), String> {
+    match vals.get(&v) {
+        Some(&MappedVal::Ssa(id, ty)) => Ok((id, ty)),
+        Some(_) => Err(format!("expected scalar SSA value for v{}", v.0)),
+        None => Err(format!("undefined SSA value v{}", v.0)),
+    }
+}
+
+fn ensure_bool(e: &mut Emitter, out: &mut Vec<u32>, id: u32, ty: SpirvTy) -> u32 {
+    if ty == SpirvTy::Bool {
+        return id;
+    }
+    let bool_ty = e.ty(SpirvTy::Bool);
+    let zero = match ty {
+        SpirvTy::U64 => e.const_u64(0),
+        SpirvTy::I32 => e.const_i32(0),
+        _ => e.const_u32(0),
+    };
+    let res = e.fresh();
+    Emitter::emit_inst(out, OP_I_NOT_EQUAL, &[bool_ty, res, id, zero]);
+    res
+}
+
+fn ensure_u32(e: &mut Emitter, out: &mut Vec<u32>, id: u32, ty: SpirvTy) -> u32 {
+    match ty {
+        SpirvTy::U32 => id,
+        SpirvTy::I32 => {
+            let u32_ty = e.ty(SpirvTy::U32);
+            let res = e.fresh();
+            Emitter::emit_inst(out, OP_BITCAST, &[u32_ty, res, id]);
+            res
+        }
+        SpirvTy::U64 => {
+            let u32_ty = e.ty(SpirvTy::U32);
+            let res = e.fresh();
+            Emitter::emit_inst(out, OP_U_CONVERT, &[u32_ty, res, id]);
+            res
+        }
+        SpirvTy::Bool => {
+            let u32_ty = e.ty(SpirvTy::U32);
+            let c1 = e.const_u32(1);
+            let c0 = e.const_u32(0);
+            let res = e.fresh();
+            Emitter::emit_inst(out, OP_SELECT, &[u32_ty, res, id, c1, c0]);
+            res
+        }
+        _ => id,
+    }
+}
+
+fn ensure_int_matching(
+    e: &mut Emitter,
+    out: &mut Vec<u32>,
+    id: u32,
+    ty: SpirvTy,
+    want: SpirvTy,
+) -> u32 {
+    if ty == want {
+        return id;
+    }
+    match want {
+        SpirvTy::U32 => ensure_u32(e, out, id, ty),
+        SpirvTy::U64 => {
+            let u64_ty = e.ty(SpirvTy::U64);
+            let src = ensure_u32(e, out, id, ty);
+            let res = e.fresh();
+            Emitter::emit_inst(out, OP_U_CONVERT, &[u64_ty, res, src]);
+            res
+        }
+        _ => id,
+    }
+}
+
+fn cast_to_elem(
+    e: &mut Emitter,
+    out: &mut Vec<u32>,
+    id: u32,
+    ty: SpirvTy,
+    elem: ElementType,
+) -> Result<u32, String> {
+    let want = elem_spirv_ty(elem);
+    if ty == want {
+        return Ok(id);
+    }
+    match (ty, want) {
+        (SpirvTy::U32, SpirvTy::I32) | (SpirvTy::I32, SpirvTy::U32) => {
+            let dst_ty = e.ty(want);
+            let res = e.fresh();
+            Emitter::emit_inst(out, OP_BITCAST, &[dst_ty, res, id]);
+            Ok(res)
+        }
+        (SpirvTy::Bool, SpirvTy::U32) => Ok(ensure_u32(e, out, id, ty)),
+        (SpirvTy::Bool, SpirvTy::I32) => {
+            let u = ensure_u32(e, out, id, ty);
+            let dst_ty = e.ty(SpirvTy::I32);
+            let res = e.fresh();
+            Emitter::emit_inst(out, OP_BITCAST, &[dst_ty, res, u]);
+            Ok(res)
+        }
+        _ => Err(format!("cannot convert SPIR-V value {ty:?} to {want:?}")),
+    }
+}
+
+fn emit_scalar_inst(
+    e: &mut Emitter,
+    out: &mut Vec<u32>,
+    func: &Function,
+    inst: &scalar::Instruction,
+    vals: &mut HashMap<Value, MappedVal>,
+    all_buffers: &[&BufferBinding],
+    buffer_vars: &[u32],
+) -> Result<(), String> {
+    match &inst.op {
+        Op::Constant(c) => {
+            let r = inst.results[0];
+            let ty = func.types[r.0];
+            match (c, ty) {
+                (Constant::Int(v), Type::Int(Bits::B8 | Bits::B16 | Bits::B32)) => {
+                    let id = e.const_u32(*v as u32);
+                    vals.insert(r, MappedVal::Ssa(id, SpirvTy::U32));
+                }
+                (Constant::Int(v), Type::Int(Bits::B64)) => {
+                    let id = e.const_u64(*v);
+                    vals.insert(r, MappedVal::Ssa(id, SpirvTy::U64));
+                }
+                (Constant::Float(bits), Type::Float(FloatBits::F32)) => {
+                    let id = e.const_f32(*bits as u32);
+                    vals.insert(r, MappedVal::Ssa(id, SpirvTy::F32));
+                }
+                (Constant::Float(bits), Type::Float(FloatBits::F64)) => {
+                    let id = e.const_f64(*bits);
+                    vals.insert(r, MappedVal::Ssa(id, SpirvTy::F64));
+                }
+                _ => return Err(format!("unsupported constant in SPIR-V kernel: {c:?}")),
+            }
+        }
+        Op::Binary { op, a, b } => {
+            let r = inst.results[0];
+            let r_ty = func.types[r.0];
+            // Address arithmetic on a storage buffer pointer: `base + byte_offset`.
+            if r_ty == Type::Address && *op == Binary::Add {
+                match (vals.get(a).copied(), vals.get(b).copied()) {
+                    (
+                        Some(MappedVal::BufferBase(buf_idx)),
+                        Some(MappedVal::Ssa(off_id, off_ty)),
+                    )
+                    | (
+                        Some(MappedVal::Ssa(off_id, off_ty)),
+                        Some(MappedVal::BufferBase(buf_idx)),
+                    ) => {
+                        let off_u32 = ensure_u32(e, out, off_id, off_ty);
+                        vals.insert(
+                            r,
+                            MappedVal::BufferAddr {
+                                buf_idx,
+                                byte_offset: off_u32,
+                                elem_index: None,
+                            },
+                        );
+                        return Ok(());
+                    }
+                    (
+                        Some(MappedVal::BufferAddr {
+                            buf_idx,
+                            byte_offset,
+                            ..
+                        }),
+                        Some(MappedVal::Ssa(off_id, off_ty)),
+                    ) => {
+                        let off_u32 = ensure_u32(e, out, off_id, off_ty);
+                        let u32_ty = e.ty(SpirvTy::U32);
+                        let sum = e.fresh();
+                        Emitter::emit_inst(out, OP_I_ADD, &[u32_ty, sum, byte_offset, off_u32]);
+                        vals.insert(
+                            r,
+                            MappedVal::BufferAddr {
+                                buf_idx,
+                                byte_offset: sum,
+                                elem_index: None,
+                            },
+                        );
+                        return Ok(());
+                    }
+                    _ => return Err("unsupported address arithmetic in SPIR-V kernel".to_string()),
+                }
+            }
+
+            let dst_sty = scalar_to_spirv_ty(r_ty)?;
+            let (aid, aty) = expect_ssa(vals, *a)?;
+            let (bid, bty) = expect_ssa(vals, *b)?;
+            let lhs = ensure_int_matching(e, out, aid, aty, dst_sty);
+            let rhs = ensure_int_matching(e, out, bid, bty, dst_sty);
+            let ty_id = e.ty(dst_sty);
+            let res = e.fresh();
+            let spirv_op = match op {
+                Binary::Add => OP_I_ADD,
+                Binary::Sub => OP_I_SUB,
+                Binary::Mul => OP_I_MUL,
+                Binary::DivU => OP_U_DIV,
+                Binary::DivS => OP_S_DIV,
+                Binary::RemU => OP_U_MOD,
+                Binary::RemS => OP_S_REM,
+                Binary::And => OP_BITWISE_AND,
+                Binary::Or => OP_BITWISE_OR,
+                Binary::Xor => OP_BITWISE_XOR,
+                Binary::ShiftLeft => OP_SHIFT_LEFT_LOGICAL,
+                Binary::ShiftRightU => OP_SHIFT_RIGHT_LOGICAL,
+                Binary::ShiftRightS => OP_SHIFT_RIGHT_ARITHMETIC,
+                Binary::MulHighU | Binary::MulHighS => {
+                    return Err(format!("unsupported integer op {op:?} in SPIR-V kernel"));
+                }
+            };
+            Emitter::emit_inst(out, spirv_op, &[ty_id, res, lhs, rhs]);
+            vals.insert(r, MappedVal::Ssa(res, dst_sty));
+        }
+        Op::Compare { op, a, b } => {
+            let r = inst.results[0];
+            let (aid, aty) = expect_ssa(vals, *a)?;
+            let (bid, bty) = expect_ssa(vals, *b)?;
+            let common_ty = if aty == SpirvTy::U64 || bty == SpirvTy::U64 {
+                SpirvTy::U64
+            } else {
+                SpirvTy::U32
+            };
+            let mut lhs = ensure_int_matching(e, out, aid, aty, common_ty);
+            let mut rhs = ensure_int_matching(e, out, bid, bty, common_ty);
+            // Sign-extend narrow signed integers (8/16-bit) held in u32 for LessS.
+            if *op == Compare::LessS
+                && common_ty == SpirvTy::U32
+                && let Type::Int(sb) = func.types[a.0]
+                && sb.count() < 32
+            {
+                let shift = e.const_u32(32 - sb.count());
+                let u32_ty = e.ty(SpirvTy::U32);
+                let l_shl = e.fresh();
+                Emitter::emit_inst(out, OP_SHIFT_LEFT_LOGICAL, &[u32_ty, l_shl, lhs, shift]);
+                let l_sar = e.fresh();
+                Emitter::emit_inst(
+                    out,
+                    OP_SHIFT_RIGHT_ARITHMETIC,
+                    &[u32_ty, l_sar, l_shl, shift],
+                );
+                lhs = l_sar;
+                let r_shl = e.fresh();
+                Emitter::emit_inst(out, OP_SHIFT_LEFT_LOGICAL, &[u32_ty, r_shl, rhs, shift]);
+                let r_sar = e.fresh();
+                Emitter::emit_inst(
+                    out,
+                    OP_SHIFT_RIGHT_ARITHMETIC,
+                    &[u32_ty, r_sar, r_shl, shift],
+                );
+                rhs = r_sar;
+            }
+            let bool_ty = e.ty(SpirvTy::Bool);
+            let res = e.fresh();
+            let spirv_op = match op {
+                Compare::Equal => OP_I_EQUAL,
+                Compare::LessU => OP_U_LESS_THAN,
+                Compare::LessS => OP_S_LESS_THAN,
+            };
+            Emitter::emit_inst(out, spirv_op, &[bool_ty, res, lhs, rhs]);
+            vals.insert(r, MappedVal::Ssa(res, SpirvTy::Bool));
+        }
+        Op::FloatBinary { op, a, b } => {
+            let r = inst.results[0];
+            let dst_sty = scalar_to_spirv_ty(func.types[r.0])?;
+            let (aid, _) = expect_ssa(vals, *a)?;
+            let (bid, _) = expect_ssa(vals, *b)?;
+            let ty_id = e.ty(dst_sty);
+            let res = e.fresh();
+            let spirv_op = match op {
+                FloatBinary::Add => OP_F_ADD,
+                FloatBinary::Sub => OP_F_SUB,
+                FloatBinary::Mul => OP_F_MUL,
+                FloatBinary::Div => OP_F_DIV,
+            };
+            Emitter::emit_inst(out, spirv_op, &[ty_id, res, aid, bid]);
+            vals.insert(r, MappedVal::Ssa(res, dst_sty));
+        }
+        Op::FloatFused { op, a, b, c } => {
+            let r = inst.results[0];
+            let dst_sty = scalar_to_spirv_ty(func.types[r.0])?;
+            let ty_id = e.ty(dst_sty);
+            let glsl = e.ensure_glsl();
+            let (aid, _) = expect_ssa(vals, *a)?;
+            let (bid, _) = expect_ssa(vals, *b)?;
+            let (cid, _) = expect_ssa(vals, *c)?;
+            let (fa, fb, fc) = match op {
+                Fused::MulAdd => (aid, bid, cid),
+                Fused::MulSub => {
+                    let neg_c = e.fresh();
+                    Emitter::emit_inst(out, OP_F_NEGATE, &[ty_id, neg_c, cid]);
+                    (aid, bid, neg_c)
+                }
+                Fused::NegMulAdd => {
+                    let neg_a = e.fresh();
+                    Emitter::emit_inst(out, OP_F_NEGATE, &[ty_id, neg_a, aid]);
+                    (neg_a, bid, cid)
+                }
+            };
+            let res = e.fresh();
+            Emitter::emit_inst(out, OP_EXT_INST, &[ty_id, res, glsl, GLSL_FMA, fa, fb, fc]);
+            vals.insert(r, MappedVal::Ssa(res, dst_sty));
+        }
+        Op::FloatNegate(v) => {
+            let r = inst.results[0];
+            let dst_sty = scalar_to_spirv_ty(func.types[r.0])?;
+            let ty_id = e.ty(dst_sty);
+            let (vid, _) = expect_ssa(vals, *v)?;
+            let res = e.fresh();
+            Emitter::emit_inst(out, OP_F_NEGATE, &[ty_id, res, vid]);
+            vals.insert(r, MappedVal::Ssa(res, dst_sty));
+        }
+        Op::FloatSqrt(v) => {
+            let r = inst.results[0];
+            let dst_sty = scalar_to_spirv_ty(func.types[r.0])?;
+            let ty_id = e.ty(dst_sty);
+            let glsl = e.ensure_glsl();
+            let (vid, _) = expect_ssa(vals, *v)?;
+            let res = e.fresh();
+            Emitter::emit_inst(out, OP_EXT_INST, &[ty_id, res, glsl, GLSL_SQRT, vid]);
+            vals.insert(r, MappedVal::Ssa(res, dst_sty));
+        }
+        Op::FloatRound { mode, value } => {
+            let r = inst.results[0];
+            let dst_sty = scalar_to_spirv_ty(func.types[r.0])?;
+            let ty_id = e.ty(dst_sty);
+            let glsl = e.ensure_glsl();
+            let (vid, _) = expect_ssa(vals, *value)?;
+            let ext_op = match mode {
+                Rounding::Floor => GLSL_FLOOR,
+                Rounding::Ceil => GLSL_CEIL,
+                Rounding::Trunc => GLSL_TRUNC,
+                Rounding::Nearest => GLSL_ROUND_EVEN,
+            };
+            let res = e.fresh();
+            Emitter::emit_inst(out, OP_EXT_INST, &[ty_id, res, glsl, ext_op, vid]);
+            vals.insert(r, MappedVal::Ssa(res, dst_sty));
+        }
+        Op::FloatBits(v) | Op::FloatFromBits(v) => {
+            let r = inst.results[0];
+            let dst_sty = scalar_to_spirv_ty(func.types[r.0])?;
+            let ty_id = e.ty(dst_sty);
+            let (vid, _) = expect_ssa(vals, *v)?;
+            let res = e.fresh();
+            Emitter::emit_inst(out, OP_BITCAST, &[ty_id, res, vid]);
+            vals.insert(r, MappedVal::Ssa(res, dst_sty));
+        }
+        Op::FloatCompare { op, a, b } => {
+            let r = inst.results[0];
+            let (aid, _) = expect_ssa(vals, *a)?;
+            let (bid, _) = expect_ssa(vals, *b)?;
+            let bool_ty = e.ty(SpirvTy::Bool);
+            let res = e.fresh();
+            let spirv_op = match op {
+                FloatCompare::Equal => OP_F_ORD_EQUAL,
+                FloatCompare::NotEqual => OP_F_UNORD_NOT_EQUAL,
+                FloatCompare::Less => OP_F_ORD_LESS_THAN,
+                FloatCompare::LessEqual => OP_F_ORD_LESS_THAN_EQUAL,
+                FloatCompare::Greater => OP_F_ORD_GREATER_THAN,
+                FloatCompare::GreaterEqual => OP_F_ORD_GREATER_THAN_EQUAL,
+            };
+            Emitter::emit_inst(out, spirv_op, &[bool_ty, res, aid, bid]);
+            vals.insert(r, MappedVal::Ssa(res, SpirvTy::Bool));
+        }
+        Op::FloatFromInt { signed, value } => {
+            let r = inst.results[0];
+            let dst_sty = scalar_to_spirv_ty(func.types[r.0])?;
+            let ty_id = e.ty(dst_sty);
+            let (vid, vty) = expect_ssa(vals, *value)?;
+            let src = if vty == SpirvTy::Bool {
+                ensure_u32(e, out, vid, vty)
+            } else {
+                vid
+            };
+            let res = e.fresh();
+            let spirv_op = if *signed {
+                OP_CONVERT_S_TO_F
+            } else {
+                OP_CONVERT_U_TO_F
+            };
+            Emitter::emit_inst(out, spirv_op, &[ty_id, res, src]);
+            vals.insert(r, MappedVal::Ssa(res, dst_sty));
+        }
+        Op::IntFromFloat { signed, value } => {
+            let r = inst.results[0];
+            let dst_sty = scalar_to_spirv_ty(func.types[r.0])?;
+            let ty_id = e.ty(dst_sty);
+            let (vid, _) = expect_ssa(vals, *value)?;
+            let res = e.fresh();
+            let spirv_op = if *signed {
+                OP_CONVERT_F_TO_S
+            } else {
+                OP_CONVERT_F_TO_U
+            };
+            Emitter::emit_inst(out, spirv_op, &[ty_id, res, vid]);
+            vals.insert(r, MappedVal::Ssa(res, dst_sty));
+        }
+        Op::FloatResize(v) => {
+            let r = inst.results[0];
+            let dst_sty = scalar_to_spirv_ty(func.types[r.0])?;
+            let ty_id = e.ty(dst_sty);
+            let (vid, _) = expect_ssa(vals, *v)?;
+            let res = e.fresh();
+            Emitter::emit_inst(out, OP_F_CONVERT, &[ty_id, res, vid]);
+            vals.insert(r, MappedVal::Ssa(res, dst_sty));
+        }
+        Op::Widen { signed, value } => {
+            let r = inst.results[0];
+            let src_ir = func.types[value.0];
+            let dst_ir = func.types[r.0];
+            let dst_sty = scalar_to_spirv_ty(dst_ir)?;
+            let (vid, vty) = expect_ssa(vals, *value)?;
+            let res = match (vty, dst_sty) {
+                (SpirvTy::Bool, SpirvTy::U32) => ensure_u32(e, out, vid, vty),
+                (SpirvTy::Bool, SpirvTy::U64) => {
+                    let u32_v = ensure_u32(e, out, vid, vty);
+                    let u64_ty = e.ty(SpirvTy::U64);
+                    let id = e.fresh();
+                    Emitter::emit_inst(out, OP_U_CONVERT, &[u64_ty, id, u32_v]);
+                    id
+                }
+                (SpirvTy::U32, SpirvTy::U64) => {
+                    let mut src = vid;
+                    if *signed
+                        && let Type::Int(sb) = src_ir
+                        && sb.count() < 32
+                    {
+                        let shift = e.const_u32(32 - sb.count());
+                        let u32_ty = e.ty(SpirvTy::U32);
+                        let shl = e.fresh();
+                        Emitter::emit_inst(out, OP_SHIFT_LEFT_LOGICAL, &[u32_ty, shl, src, shift]);
+                        let sar = e.fresh();
+                        Emitter::emit_inst(
+                            out,
+                            OP_SHIFT_RIGHT_ARITHMETIC,
+                            &[u32_ty, sar, shl, shift],
+                        );
+                        src = sar;
+                    }
+                    let u64_ty = e.ty(SpirvTy::U64);
+                    let id = e.fresh();
+                    let op = if *signed { OP_S_CONVERT } else { OP_U_CONVERT };
+                    Emitter::emit_inst(out, op, &[u64_ty, id, src]);
+                    id
+                }
+                (SpirvTy::U32, SpirvTy::U32) => {
+                    if *signed
+                        && let (Type::Int(sb), Type::Int(db)) = (src_ir, dst_ir)
+                        && sb.count() < 32
+                        && db.count() > sb.count()
+                    {
+                        let shift = e.const_u32(32 - sb.count());
+                        let u32_ty = e.ty(SpirvTy::U32);
+                        let shl = e.fresh();
+                        Emitter::emit_inst(out, OP_SHIFT_LEFT_LOGICAL, &[u32_ty, shl, vid, shift]);
+                        let sar = e.fresh();
+                        Emitter::emit_inst(
+                            out,
+                            OP_SHIFT_RIGHT_ARITHMETIC,
+                            &[u32_ty, sar, shl, shift],
+                        );
+                        if db.count() < 32 {
+                            let mask = e.const_u32((1u32 << db.count()) - 1);
+                            let masked = e.fresh();
+                            Emitter::emit_inst(out, OP_BITWISE_AND, &[u32_ty, masked, sar, mask]);
+                            masked
+                        } else {
+                            sar
+                        }
+                    } else {
+                        vid
+                    }
+                }
+                _ => vid,
+            };
+            vals.insert(r, MappedVal::Ssa(res, dst_sty));
+        }
+        Op::Narrow(value) => {
+            let r = inst.results[0];
+            let dst_ir = func.types[r.0];
+            let dst_sty = scalar_to_spirv_ty(dst_ir)?;
+            let (vid, vty) = expect_ssa(vals, *value)?;
+            let mut res = match (vty, dst_sty) {
+                (SpirvTy::U64, SpirvTy::U32) => {
+                    let u32_ty = e.ty(SpirvTy::U32);
+                    let id = e.fresh();
+                    Emitter::emit_inst(out, OP_U_CONVERT, &[u32_ty, id, vid]);
+                    id
+                }
+                (SpirvTy::Bool, SpirvTy::U32) => ensure_u32(e, out, vid, vty),
+                _ => vid,
+            };
+            if dst_sty == SpirvTy::U32
+                && let Type::Int(db) = dst_ir
+                && db.count() < 32
+            {
+                let mask = e.const_u32((1u32 << db.count()) - 1);
+                let u32_ty = e.ty(SpirvTy::U32);
+                let masked = e.fresh();
+                Emitter::emit_inst(out, OP_BITWISE_AND, &[u32_ty, masked, res, mask]);
+                res = masked;
+            }
+            vals.insert(r, MappedVal::Ssa(res, dst_sty));
+        }
+        Op::Choose {
+            on,
+            then,
+            otherwise,
+        } => {
+            let r = inst.results[0];
+            let dst_sty = scalar_to_spirv_ty(func.types[r.0])?;
+            let ty_id = e.ty(dst_sty);
+            let (cid, cty) = expect_ssa(vals, *on)?;
+            let cond_bool = ensure_bool(e, out, cid, cty);
+            let (tid, tty) = expect_ssa(vals, *then)?;
+            let (oid, oty) = expect_ssa(vals, *otherwise)?;
+            let t_val = ensure_int_matching(e, out, tid, tty, dst_sty);
+            let o_val = ensure_int_matching(e, out, oid, oty, dst_sty);
+            let res = e.fresh();
+            Emitter::emit_inst(out, OP_SELECT, &[ty_id, res, cond_bool, t_val, o_val]);
+            vals.insert(r, MappedVal::Ssa(res, dst_sty));
+        }
+        Op::Load { address, .. } => {
+            let r = inst.results[0];
+            let (buf_idx, elem_idx_id) = match vals.get(address).copied() {
+                Some(MappedVal::BufferBase(buf_idx)) => (buf_idx, e.const_u32(0)),
+                Some(MappedVal::BufferAddr {
+                    buf_idx,
+                    byte_offset,
+                    elem_index,
+                }) => {
+                    let idx_id = if let Some(eid) = elem_index {
+                        eid
+                    } else {
+                        let stride = all_buffers[buf_idx].element.byte_stride();
+                        if stride == 1 {
+                            byte_offset
+                        } else {
+                            let u32_ty = e.ty(SpirvTy::U32);
+                            let c_stride = e.const_u32(stride);
+                            let div = e.fresh();
+                            Emitter::emit_inst(
+                                out,
+                                OP_U_DIV,
+                                &[u32_ty, div, byte_offset, c_stride],
+                            );
+                            div
+                        }
+                    };
+                    (buf_idx, idx_id)
+                }
+                _ => return Err("load from non-buffer address in SPIR-V kernel".to_string()),
+            };
+            let buf = all_buffers[buf_idx];
+            let buf_var = buffer_vars[buf_idx];
+            let ptr_elem_ty = e.ty(SpirvTy::PtrStorageElem(buf.element));
+            let elem_ty_id = e.ty(elem_spirv_ty(buf.element));
+            let c0 = e.const_u32(0);
+            let ptr = e.fresh();
+            Emitter::emit_inst(
+                out,
+                OP_ACCESS_CHAIN,
+                &[ptr_elem_ty, ptr, buf_var, c0, elem_idx_id],
+            );
+            let loaded = e.fresh();
+            Emitter::emit_inst(out, OP_LOAD, &[elem_ty_id, loaded, ptr]);
+            let loaded_sty = elem_spirv_ty(buf.element);
+            // Normalize i32 buffer loads to internal U32 representation so integer ops match.
+            let mapped = if loaded_sty == SpirvTy::I32 {
+                let u32_ty = e.ty(SpirvTy::U32);
+                let cast = e.fresh();
+                Emitter::emit_inst(out, OP_BITCAST, &[u32_ty, cast, loaded]);
+                MappedVal::Ssa(cast, SpirvTy::U32)
+            } else {
+                MappedVal::Ssa(loaded, loaded_sty)
+            };
+            vals.insert(r, mapped);
+        }
+        other => {
+            return Err(format!(
+                "unsupported scalar IR instruction in SPIR-V kernel: {other:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a SPIR-V 1.3 binary module structurally according to the SPIR-V 1.3
+/// specification: header, logical section ordering, required capability/memory
+/// model/entry point/execution mode, SSA ID uniqueness and bounds, basic block
+/// termination, structured merge instructions, and storage buffer decorations.
+pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, String> {
+    if words.len() < 5 {
+        return Err(format!("SPIR-V binary too short: {} words", words.len()));
+    }
+    if words[0] != SPIRV_MAGIC {
+        return Err(format!(
+            "invalid SPIR-V magic: expected 0x{SPIRV_MAGIC:08x}, got 0x{:08x}",
+            words[0]
+        ));
+    }
+    let version = words[1];
+    if version != SPIRV_VERSION_1_3 {
+        return Err(format!(
+            "expected SPIR-V 1.3 (0x{SPIRV_VERSION_1_3:08x}), got 0x{version:08x}"
+        ));
+    }
+    let bound = words[3];
+    if bound < 2 {
+        return Err(format!("invalid SPIR-V ID bound: {bound}"));
+    }
+    if words[4] != 0 {
+        return Err(format!(
+            "reserved SPIR-V schema word must be 0, got {}",
+            words[4]
+        ));
+    }
+
+    // Section ordering state per SPIR-V 1.3 §2.4.
+    let mut section: u8 = 0;
+    let mut capabilities = Vec::new();
+    let mut has_memory_model = false;
+    let mut entry_point_id: Option<u32> = None;
+    let mut entry_point_name = String::new();
+    let mut local_size: Option<[u32; 3]> = None;
+
+    let mut defined_ids: HashSet<u32> = HashSet::new();
+    let mut descriptor_sets: HashMap<u32, u32> = HashMap::new();
+    let mut bindings: HashMap<u32, u32> = HashMap::new();
+    let mut block_structs: HashSet<u32> = HashSet::new();
+    let mut offset_structs: HashSet<u32> = HashSet::new();
+    let mut array_strides: HashSet<u32> = HashSet::new();
+    let mut storage_vars: Vec<(u32, u32)> = Vec::new(); // (var_id, ptr_ty_id)
+    let mut ptr_to_pointee: HashMap<u32, (u32, u32)> = HashMap::new(); // ptr_ty -> (storage_class, pointee)
+    let mut struct_member0: HashMap<u32, u32> = HashMap::new();
+
+    let mut in_function = false;
+    let mut in_block = false;
+    let mut instruction_count = 0usize;
+
+    let mut i = 5;
+    while i < words.len() {
+        let header = words[i];
+        let wc = (header >> 16) as usize;
+        let op = (header & 0xFFFF) as u16;
+        if wc == 0 || i + wc > words.len() {
+            return Err(format!(
+                "truncated instruction at word {i}: word_count={wc}, len={}",
+                words.len()
+            ));
+        }
+        let ops = &words[i + 1..i + wc];
+        instruction_count += 1;
+
+        let inst_section = match op {
+            OP_CAPABILITY => 1,
+            OP_EXT_INST_IMPORT => 3,
+            OP_MEMORY_MODEL => 4,
+            OP_ENTRY_POINT => 5,
+            OP_EXECUTION_MODE => 6,
+            OP_NAME => 7,
+            OP_DECORATE | OP_MEMBER_DECORATE => 8,
+            OP_TYPE_VOID
+            | OP_TYPE_BOOL
+            | OP_TYPE_INT
+            | OP_TYPE_FLOAT
+            | OP_TYPE_VECTOR
+            | OP_TYPE_ARRAY
+            | OP_TYPE_RUNTIME_ARRAY
+            | OP_TYPE_STRUCT
+            | OP_TYPE_POINTER
+            | OP_TYPE_FUNCTION
+            | OP_CONSTANT_TRUE
+            | OP_CONSTANT_FALSE
+            | OP_CONSTANT => 9,
+            OP_VARIABLE if !in_function => 9,
+            _ => 10,
+        };
+        if inst_section < section {
+            return Err(format!(
+                "SPIR-V section order violation at word {i}: op {op} (section {inst_section}) after section {section}"
+            ));
+        }
+        section = inst_section;
+
+        // Check result IDs for SSA uniqueness and `< bound`.
+        let result_id = match op {
+            OP_EXT_INST_IMPORT
+            | OP_TYPE_VOID
+            | OP_TYPE_BOOL
+            | OP_TYPE_INT
+            | OP_TYPE_FLOAT
+            | OP_TYPE_VECTOR
+            | OP_TYPE_ARRAY
+            | OP_TYPE_RUNTIME_ARRAY
+            | OP_TYPE_STRUCT
+            | OP_TYPE_POINTER
+            | OP_TYPE_FUNCTION
+            | OP_LABEL => ops.first().copied(),
+            OP_CONSTANT_TRUE
+            | OP_CONSTANT_FALSE
+            | OP_CONSTANT
+            | OP_FUNCTION
+            | OP_VARIABLE
+            | OP_LOAD
+            | OP_ACCESS_CHAIN
+            | OP_EXT_INST
+            | OP_PHI
+            | OP_SELECT
+            | OP_BITCAST
+            | OP_F_NEGATE
+            | OP_I_ADD
+            | OP_F_ADD
+            | OP_I_SUB
+            | OP_F_SUB
+            | OP_I_MUL
+            | OP_F_MUL
+            | OP_U_DIV
+            | OP_S_DIV
+            | OP_F_DIV
+            | OP_U_MOD
+            | OP_S_REM
+            | OP_I_EQUAL
+            | OP_I_NOT_EQUAL
+            | OP_U_GREATER_THAN
+            | OP_S_GREATER_THAN
+            | OP_U_GREATER_THAN_EQUAL
+            | OP_S_GREATER_THAN_EQUAL
+            | OP_U_LESS_THAN
+            | OP_S_LESS_THAN
+            | OP_U_LESS_THAN_EQUAL
+            | OP_S_LESS_THAN_EQUAL
+            | OP_F_ORD_EQUAL
+            | OP_F_UNORD_NOT_EQUAL
+            | OP_F_ORD_LESS_THAN
+            | OP_F_ORD_GREATER_THAN
+            | OP_F_ORD_LESS_THAN_EQUAL
+            | OP_F_ORD_GREATER_THAN_EQUAL
+            | OP_SHIFT_RIGHT_LOGICAL
+            | OP_SHIFT_RIGHT_ARITHMETIC
+            | OP_SHIFT_LEFT_LOGICAL
+            | OP_BITWISE_OR
+            | OP_BITWISE_XOR
+            | OP_BITWISE_AND
+            | OP_CONVERT_F_TO_U
+            | OP_CONVERT_F_TO_S
+            | OP_CONVERT_S_TO_F
+            | OP_CONVERT_U_TO_F
+            | OP_U_CONVERT
+            | OP_S_CONVERT
+            | OP_F_CONVERT => ops.get(1).copied(),
+            _ => None,
+        };
+        if let Some(rid) = result_id {
+            if rid == 0 || rid >= bound {
+                return Err(format!(
+                    "result ID {rid} out of bounds (bound={bound}) at word {i}"
+                ));
+            }
+            if !defined_ids.insert(rid) {
+                return Err(format!("duplicate SSA definition of ID %{rid} at word {i}"));
+            }
+        }
+
+        match op {
+            OP_CAPABILITY => {
+                if ops.len() != 1 {
+                    return Err("OpCapability must have 1 operand".to_string());
+                }
+                capabilities.push(ops[0]);
+            }
+            OP_MEMORY_MODEL => {
+                if ops != [ADDR_MODEL_LOGICAL, MEM_MODEL_GLSL450] {
+                    return Err(format!(
+                        "expected Logical GLSL450 memory model, got {ops:?}"
+                    ));
+                }
+                has_memory_model = true;
+            }
+            OP_ENTRY_POINT => {
+                if ops.len() < 3 || ops[0] != EXEC_MODEL_GL_COMPUTE {
+                    return Err("expected OpEntryPoint GLCompute".to_string());
+                }
+                entry_point_id = Some(ops[1]);
+                entry_point_name = decode_string(&ops[2..]);
+            }
+            OP_EXECUTION_MODE => {
+                if ops.len() == 5 && ops[1] == EXEC_MODE_LOCAL_SIZE {
+                    local_size = Some([ops[2], ops[3], ops[4]]);
+                }
+            }
+            OP_DECORATE => {
+                if ops.len() >= 2 {
+                    match ops[1] {
+                        DEC_BLOCK => {
+                            block_structs.insert(ops[0]);
+                        }
+                        DEC_ARRAY_STRIDE => {
+                            array_strides.insert(ops[0]);
+                        }
+                        DEC_DESCRIPTOR_SET if ops.len() >= 3 => {
+                            descriptor_sets.insert(ops[0], ops[2]);
+                        }
+                        DEC_BINDING if ops.len() >= 3 => {
+                            bindings.insert(ops[0], ops[2]);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            OP_MEMBER_DECORATE => {
+                if ops.len() >= 4 && ops[1] == 0 && ops[2] == DEC_OFFSET {
+                    offset_structs.insert(ops[0]);
+                }
+            }
+            OP_TYPE_POINTER => {
+                if ops.len() == 3 {
+                    ptr_to_pointee.insert(ops[0], (ops[1], ops[2]));
+                }
+            }
+            OP_TYPE_STRUCT => {
+                if ops.len() >= 2 {
+                    struct_member0.insert(ops[0], ops[1]);
+                }
+            }
+            OP_VARIABLE if !in_function => {
+                if ops.len() >= 3 && ops[2] == STORAGE_STORAGE_BUFFER {
+                    storage_vars.push((ops[1], ops[0]));
+                }
+            }
+            OP_FUNCTION => {
+                if in_function {
+                    return Err("nested OpFunction".to_string());
+                }
+                in_function = true;
+                in_block = false;
+            }
+            OP_FUNCTION_END => {
+                if !in_function {
+                    return Err("OpFunctionEnd outside function".to_string());
+                }
+                if in_block {
+                    return Err("unterminated basic block before OpFunctionEnd".to_string());
+                }
+                in_function = false;
+            }
+            OP_LABEL => {
+                if !in_function {
+                    return Err("OpLabel outside function".to_string());
+                }
+                if in_block {
+                    return Err("unterminated basic block before OpLabel".to_string());
+                }
+                in_block = true;
+            }
+            OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_SWITCH | OP_RETURN => {
+                if !in_block {
+                    return Err(format!("terminator op {op} outside basic block"));
+                }
+                in_block = false;
+            }
+            _ => {}
+        }
+
+        i += wc;
+    }
+
+    if in_function {
+        return Err("missing OpFunctionEnd".to_string());
+    }
+    if !capabilities.contains(&CAP_SHADER) {
+        return Err("missing OpCapability Shader".to_string());
+    }
+    if !has_memory_model {
+        return Err("missing OpMemoryModel Logical GLSL450".to_string());
+    }
+    let Some(ep_id) = entry_point_id else {
+        return Err("missing OpEntryPoint GLCompute".to_string());
+    };
+    if !defined_ids.contains(&ep_id) {
+        return Err(format!("entry point function %{ep_id} is not defined"));
+    }
+    let Some(ls) = local_size else {
+        return Err("missing OpExecutionMode LocalSize".to_string());
+    };
+
+    // Validate every StorageBuffer variable has DescriptorSet, Binding, Block, Offset, ArrayStride.
+    let mut storage_bindings = Vec::new();
+    for (var_id, ptr_ty) in storage_vars {
+        let Some(&set) = descriptor_sets.get(&var_id) else {
+            return Err(format!(
+                "StorageBuffer %{var_id} missing DescriptorSet decoration"
+            ));
+        };
+        let Some(&binding) = bindings.get(&var_id) else {
+            return Err(format!(
+                "StorageBuffer %{var_id} missing Binding decoration"
+            ));
+        };
+        if let Some(&(_, struct_ty)) = ptr_to_pointee.get(&ptr_ty) {
+            if !block_structs.contains(&struct_ty) {
+                return Err(format!(
+                    "StorageBuffer struct %{struct_ty} missing Block decoration"
+                ));
+            }
+            if !offset_structs.contains(&struct_ty) {
+                return Err(format!(
+                    "StorageBuffer struct %{struct_ty} missing member 0 Offset decoration"
+                ));
+            }
+            if let Some(&arr_ty) = struct_member0.get(&struct_ty)
+                && !array_strides.contains(&arr_ty)
+            {
+                return Err(format!(
+                    "StorageBuffer runtime array %{arr_ty} missing ArrayStride decoration"
+                ));
+            }
+        }
+        storage_bindings.push((set, binding));
+    }
+
+    Ok(SpirvSummary {
+        version,
+        bound,
+        capabilities,
+        entry_point: entry_point_name,
+        local_size: ls,
+        storage_bindings,
+        instruction_count,
+    })
+}
+
+fn decode_string(words: &[u32]) -> String {
+    let mut bytes = Vec::new();
+    for &w in words {
+        for shift in [0, 8, 16, 24] {
+            let b = ((w >> shift) & 0xFF) as u8;
+            if b == 0 {
+                return String::from_utf8_lossy(&bytes).into_owned();
+            }
+            bytes.push(b);
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}

@@ -59,6 +59,72 @@ pub(super) fn lower(typed: &Typed, start: Instance) -> Result<form::Program, Vec
     lower_with(typed, start, true)
 }
 
+/// Extracts GPU compute kernels for every `for` comprehension and reduction
+/// inside `with device(gpu)` (and `std.gpu.run`) reachable from `start`.
+pub(super) fn lower_gpu_kernels(
+    typed: &Typed,
+    start: Instance,
+) -> Result<Vec<crate::target::spirv::KernelSpec>, Vec<Error>> {
+    let mut lowering = Lowering::new(typed, false);
+    lowering.gpu_kernels = Some(Vec::new());
+    lowering.add(Body::Copy(start));
+    let mut functions = Vec::new();
+    while functions.len() < lowering.bodies.len() {
+        let body = lowering.bodies[functions.len()].clone();
+        functions.push(match body {
+            Body::ComptimeRoot => unreachable!("only used in comptime mini-programs"),
+            Body::Copy(instance) => {
+                let in_dev = lowering.device_instances.contains(&instance);
+                if in_dev {
+                    lowering.in_device += 1;
+                }
+                let f = lowering.function(&instance);
+                if in_dev {
+                    lowering.in_device -= 1;
+                }
+                f
+            }
+            Body::Under(instance, ids) => lowering.function_under(&instance, &ids),
+            Body::Runtime(kind) => runtime::build(kind, &mut |k| lowering.place(Body::Runtime(k))),
+            Body::Lambda(k) => lowering.lambda_function(k),
+            Body::Starter(k) => lowering.starter_function(k),
+            Body::PollAny => frames::poll_any_stub(&[]),
+            Body::Detach(ty, asked) => lowering.detach_function(&ty, asked),
+            Body::DrawnAt(ty) => lowering.drawn_at(&ty),
+        });
+    }
+    if !lowering.errors.is_empty() {
+        return Err(lowering.errors);
+    }
+    let mut kernels = lowering.gpu_kernels.unwrap_or_default();
+    for spec in &mut kernels {
+        let has_call = spec.body.blocks.iter().any(|b| {
+            b.instructions
+                .iter()
+                .any(|inst| matches!(inst.op, form::Op::Call { .. }))
+        });
+        if has_call {
+            let mut all_fns = functions.clone();
+            let main_idx = all_fns.len();
+            all_fns.push(spec.body.clone());
+            let mini = form::Program {
+                data: Vec::new(),
+                functions: all_fns,
+                main: main_idx,
+            };
+            let inlined = crate::scalar::inline(mini);
+            spec.body = inlined.functions[inlined.main].clone();
+        }
+        let fused = crate::scalar::fuse(&form::Program {
+            data: Vec::new(),
+            functions: vec![spec.body.clone()],
+            main: 0,
+        });
+        spec.body = fused.functions.into_iter().next().expect("kernel body");
+    }
+    Ok(kernels)
+}
+
 /// The program that `start` runs, in the scalar form, with the stacks of tasks
 /// and of `alloc` passed when `tasks` says so. A program without them is one
 /// the evaluator runs from `start`, which then gives what it gives.
@@ -225,6 +291,14 @@ struct Lowering<'a> {
     /// tagged with `addr(expr)` so `Stmt::Define` only caches them when the
     /// initializer expression itself (and not a sub-expression) was evaluated.
     last_comptime_fixed: Option<(usize, top_values::Fixed)>,
+    /// Nesting depth inside `with device(gpu)` (or `std.gpu.run`).
+    in_device: usize,
+    /// Function instances called from inside a GPU device scope.
+    device_instances: HashSet<Instance>,
+    /// When `Some`, collects extracted GPU compute kernel specifications.
+    gpu_kernels: Option<Vec<crate::target::spirv::KernelSpec>>,
+    /// Address of a `for` expression already captured by an enclosing reduction.
+    skip_for_addr: Option<usize>,
 }
 
 impl<'a> Lowering<'a> {
@@ -258,6 +332,10 @@ impl<'a> Lowering<'a> {
             worked: Map::default(),
             in_comptime,
             last_comptime_fixed: None,
+            in_device: 0,
+            device_instances: HashSet::new(),
+            gpu_kernels: None,
+            skip_for_addr: None,
         }
     }
 }
@@ -1136,6 +1214,11 @@ impl<'a> Lowering<'a> {
 
     /// The place of a copy in the program, which it takes if it has none.
     fn place(&mut self, body: Body) -> usize {
+        if self.in_device > 0
+            && let Body::Copy(instance) = &body
+        {
+            self.device_instances.insert(instance.clone());
+        }
         let found = match &body {
             Body::Copy(instance) => self.copies.get(instance).copied(),
             Body::Under(instance, ids) => {
@@ -2272,7 +2355,23 @@ impl<'a> Lowering<'a> {
                         t.holds_fn() && !defs.is_proof_ty(&t)
                     }) =>
                 {
-                    self.in_place(out, call, instance, gives, env)
+                    let is_gpu_run = matches!(instance.template, Template::Free(f) if {
+                        let func = &defs.file.functions[f];
+                        func.name == "run"
+                            && defs
+                                .file
+                                .modules
+                                .iter()
+                                .any(|(n, label)| *n == module_of(func.pos) && label == "std.gpu")
+                    });
+                    if is_gpu_run {
+                        self.in_device += 1;
+                    }
+                    let res = self.in_place(out, call, instance, gives, env);
+                    if is_gpu_run {
+                        self.in_device -= 1;
+                    }
+                    res
                 }
                 Callee::Run(instance, gives) => {
                     let inner = typed.env_of(&Callee::Run(instance.clone(), gives.clone()));

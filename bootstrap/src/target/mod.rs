@@ -15,6 +15,8 @@ mod macos_x64;
 pub mod moves;
 mod pe;
 mod shrink_wrap;
+pub mod spirv;
+pub mod vulkan;
 mod wasm;
 pub use wasm::check_modules_with;
 mod wasm_code;
