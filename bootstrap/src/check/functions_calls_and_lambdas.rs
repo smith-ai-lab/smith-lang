@@ -301,8 +301,12 @@ impl<'a> Checker<'a> {
                     self.errors.extend(self.which_function(f, scope, t.pos));
                 }
             }
-            // A struct that holds functions is the one the body builds.
-            Some(t) if self.defs.implicit_result(t, scope).is_some() => {
+            // A struct that holds functions is the one the body builds, unless
+            // its implicit type parameters are already bound by an enclosing `impl`.
+            Some(t)
+                if !scope.implicit_at.contains_key(&t.pos)
+                    && self.defs.implicit_result(t, scope).is_some() =>
+            {
                 for a in &t.args {
                     self.ty(a, scope);
                 }
@@ -2571,9 +2575,13 @@ impl<'a> Checker<'a> {
             {
                 self.no_impl = self.completed(body, call, via, signature, &mut sol);
             }
-            // A lambda's parameters take the default of a type that nothing
-            // before it settled.
+            // A lambda's parameters take any `out` type determined by earlier
+            // arguments, and then the default of a type that nothing settled.
             if let (Some(i), Expr::Lambda(_)) = (param, &arg.value) {
+                if !signature.scope.requires.is_empty() {
+                    self.defs
+                        .complete_outs(&signature.scope.requires, &mut sol, body.scope);
+                }
                 for (p, d) in signature.param_defaults.iter().enumerate() {
                     if let (None, Some(d), true) = (&sol[p], d, signature.params[i].1.mentions(p)) {
                         let ty = d.solved(&sol);

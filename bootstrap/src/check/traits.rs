@@ -416,6 +416,15 @@ pub(super) fn impl_info(defs: &Defs, im: &crate::parser::Impl) -> Option<ImplInf
         return None;
     }
     let mut scope = defs.scope(&im.generics, &im.requires);
+    defs.add_implicit(
+        &mut scope,
+        im.args
+            .iter()
+            .zip(&t.generics)
+            .filter(|(_, tg)| tg.out.is_none())
+            .map(|(a, _)| a),
+        None,
+    );
     let mut args: Vec<Ty> = im.args.iter().map(|a| defs.quietly(a, &scope)).collect();
     let aliases = if args.len() < needed {
         infer_function_outs(defs, t, &mut args)?
@@ -441,13 +450,42 @@ pub(super) fn impl_info(defs: &Defs, im: &crate::parser::Impl) -> Option<ImplInf
                 .position(|g| written_name(&g.name) == written_name(&f.name))
         })
         .collect::<Vec<Option<usize>>>();
-    // A function has the type parameters of the trait's, as `implemented`
-    // checks.
-    let fn_scopes = (t.functions.iter())
-        .map(|f| {
-            let generics: Vec<Generic> = (im.generics.iter()).chain(&f.generics).cloned().collect();
-            let mut fscope = defs.scope(&generics, &im.requires);
-            fscope.aliases.extend(aliases.iter().cloned());
+    // A function has the impl's type parameters (including any implicit
+    // function-field parameters) followed by the trait function's own, as
+    // `implemented` checks.
+    let fn_scopes = (t.functions.iter().enumerate())
+        .map(|(fi, f)| {
+            let mut fscope = scope.clone();
+            let base = fscope.names.len();
+            for g in &f.generics {
+                fscope.names.push(g.name.clone());
+                fscope.invalid.push(false);
+                fscope.copy.push(false);
+                fscope.discard.push(false);
+            }
+            for (m, g) in f.generics.iter().enumerate() {
+                match defs.bound(base + m, &g.bound, &fscope, &mut Vec::new()) {
+                    Bound::None => {}
+                    Bound::Copy(q) => fscope.copy[q] = true,
+                    Bound::Discard(q) => fscope.discard[q] = true,
+                    Bound::Trait(req) => fscope.requires.push(req),
+                    Bound::Invalid => fscope.invalid[base + m] = true,
+                }
+            }
+            if let Some(impl_fn_idx) = fns[fi] {
+                let impl_fn = &im.functions[impl_fn_idx];
+                let sig = &defs.trait_sigs[of][fi];
+                let mut env = args.clone();
+                env.extend((0..f.generics.len()).map(|m| Ty::Param(base + m)));
+                for (p, (_, trait_ty)) in impl_fn.params.iter().zip(&sig.params) {
+                    let wanted = trait_ty.subst(&env);
+                    defs.bind_implicit(&p.ty, &wanted, &mut fscope);
+                }
+                if let Some(res) = &impl_fn.result {
+                    let wanted = sig.gives.subst(&env);
+                    defs.bind_implicit(res, &wanted, &mut fscope);
+                }
+            }
             fscope
         })
         .collect();
@@ -955,6 +993,50 @@ impl<'a> Defs<'a> {
         }
         for t in types {
             visit(self, t, scope, copy_struct);
+        }
+    }
+
+    /// Maps each struct holding a function written in `written` to the implicit
+    /// type parameters it occupies in `expected`, so an `impl` method signature
+    /// resolves to the same type parameters as the `impl` header.
+    pub(super) fn bind_implicit(&self, written: &Type, expected: &Ty, scope: &mut Scope) {
+        match expected {
+            Ty::Struct(u, args) => {
+                if let Some(Item::Struct(w)) = self.type_at(written.pos, &written.name)
+                    && !written.name.is_empty()
+                    && !scope.names.contains(&written.name)
+                    && w == *u
+                {
+                    let held = self.implicit[*u];
+                    if held > 0 && args.len() >= held {
+                        let tail = &args[args.len() - held..];
+                        if let Some(Ty::Param(first)) = tail.first()
+                            && tail
+                                .iter()
+                                .enumerate()
+                                .all(|(k, t)| *t == Ty::Param(first + k))
+                        {
+                            scope.implicit_at.insert(written.pos, *first);
+                        }
+                    }
+                    let explicit = args.len().saturating_sub(held);
+                    for (wa, ea) in written.args.iter().zip(&args[..explicit]) {
+                        self.bind_implicit(wa, ea, scope);
+                    }
+                }
+            }
+            Ty::Enum(_, args)
+            | Ty::Tuple(args)
+            | Ty::List(args)
+            | Ty::Slice(args)
+            | Ty::Array(args, _)
+            | Ty::Matrix(args, _)
+            | Ty::Fn(args) => {
+                for (wa, ea) in written.args.iter().zip(args) {
+                    self.bind_implicit(wa, ea, scope);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2526,7 +2608,16 @@ impl<'a> Checker<'a> {
         }
         let t = &defs.file.traits[k];
         self.generics(&im.generics, "this implementation", Owner::Impl);
-        let scope = defs.scope(&im.generics, &im.requires);
+        let mut scope = defs.scope(&im.generics, &im.requires);
+        defs.add_implicit(
+            &mut scope,
+            im.args
+                .iter()
+                .zip(&t.generics)
+                .filter(|(_, tg)| tg.out.is_none())
+                .map(|(a, _)| a),
+            None,
+        );
         for a in &im.args {
             self.ty(a, &scope);
         }
