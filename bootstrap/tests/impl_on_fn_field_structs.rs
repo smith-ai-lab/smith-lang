@@ -507,6 +507,30 @@ fn main() {{
 "#
     );
 
+    // 8. Use-after-move of a `take` parameter's fn field inside an `impl` method.
+    let use_after_take_param_in_impl = format!(
+        r#"{head}
+trait BadUse[C] {{
+  fn bad(c: take C, x: i64) -> bool
+}}
+
+fn eat[I, T](c: take Filter[I, T]) -> I {{ c.inner }}
+
+impl BadUse[Filter[i64, i64]] {{
+  fn bad(c: take Filter[i64, i64], x: i64) -> bool {{
+    _ = eat(take c)
+    c.pred(x)
+  }}
+}}
+
+fn main() <Alloc> {{
+  owned: List[i64] = [1, 2]
+  f = filter(5) {{ x: i64 -> x > owned.size }}
+  _ = bad(take f, 3)
+}}
+"#
+    );
+
     let cases: &[(&str, String, &str)] = &[
         ("non_copy_in_copy_bound", non_copy_in_copy_bound, "Copy"),
         ("use_after_take", use_after_take, "after it was given away"),
@@ -518,6 +542,11 @@ fn main() {{
             "out_only_fn_struct",
             out_only_fn_struct,
             "which holds a function",
+        ),
+        (
+            "use_after_take_param_in_impl",
+            use_after_take_param_in_impl,
+            "after it was given away",
         ),
     ];
 
