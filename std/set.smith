@@ -46,8 +46,10 @@ fn find_empty(t: Table, mixed: u64) -> 0..1000000000000000000 {
 
 fn place_entry(t: mut Table, mixed: u64, idx: Nat) {
   pos = find_empty(t, mixed)
-  if pos < t.cap {
+  if pos < t.ctrl.size {
     t.ctrl[pos] = tag_of(mixed)
+  }
+  if pos < t.slots.size {
     t.slots[pos] = idx
   }
 }
@@ -139,13 +141,14 @@ fn insert_at[T](
     }
     build_table(items, new_cap)
   } else {
-    mut ctrl = s.ctrl
-    mut slots = s.slots
-    if empty_pos < s.cap {
-      ctrl[empty_pos] = tag_of(mixed)
-      slots[empty_pos] = idx
+    mut t = Table(ctrl: s.ctrl, slots: s.slots, cap: s.cap)
+    if empty_pos < t.ctrl.size {
+      t.ctrl[empty_pos] = tag_of(mixed)
     }
-    Table(ctrl: ctrl, slots: slots, cap: s.cap)
+    if empty_pos < t.slots.size {
+      t.slots[empty_pos] = idx
+    }
+    t
   }
   Set(
     size: items.size,
