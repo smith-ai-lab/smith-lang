@@ -2775,9 +2775,13 @@ impl<'a> Walk<'a> {
             let res = self.eval(st, through, Flow::Lend);
             merge_borrows(&mut arg_borrows, res.borrows);
         } else {
+            let is_value = |n: &str| {
+                self.visible.iter().any(|(v, _)| v == n)
+                    || self.f.params.iter().any(|p| p.name == n)
+            };
             let callee_holder = match &call.qualifier {
-                Some((q, _)) if self.visible.iter().any(|(n, _)| n == q) => Some(q.as_str()),
-                None if self.visible.iter().any(|(n, _)| n == name) => Some(name),
+                Some((q, _)) if is_value(q) => Some(q.as_str()),
+                None if is_value(name) => Some(name),
                 _ => None,
             };
             if let Some(holder) = callee_holder
