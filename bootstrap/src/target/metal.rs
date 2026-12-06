@@ -907,7 +907,8 @@ mod imp {
             if width == 0 || height == 0 {
                 return Err(format!("invalid offscreen dimensions {width}x{height}"));
             }
-            let _pool = AutoreleasePool::new(&self.libs);
+            let pool_libs = Arc::clone(&self.libs);
+            let _pool = AutoreleasePool::new(&pool_libs);
 
             // 1. Create offscreen RGBA8Unorm shared texture.
             let tex_desc_cls = self.libs.class(c"MTLTextureDescriptor");
