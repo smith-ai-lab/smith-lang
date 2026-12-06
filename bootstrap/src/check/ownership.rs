@@ -2885,12 +2885,16 @@ impl<'a> Walk<'a> {
                     defs.function(call.name_pos, &call.callee)
                         .is_some_and(|fi| defs.signatures[fi].keeps_param(i))
                 });
-            let generic_lambda = param.is_some_and(|p| !p.ty.function);
+            let materialized_env = matches!(
+                self.types.get(&addr(&arg.value)),
+                Some(Ty::Struct(e, _)) if defs.env_lambda(*e).is_some()
+            );
             let new_borrows = match &arg.value {
-                // A lambda that holds names, stored in a field or passed to a
-                // function that stores or returns it, takes the values.
+                // A lambda that holds names, stored in a field, materialized as
+                // a closure value, or passed to a function that stores or
+                // returns it, takes the values.
                 Expr::Lambda(l)
-                    if defs.env_of(l).is_some() && (constructs || keeps_fn || generic_lambda) =>
+                    if defs.env_of(l).is_some() && (constructs || keeps_fn || materialized_env) =>
                 {
                     self.eval(st, &arg.value, Flow::Stored).borrows
                 }
