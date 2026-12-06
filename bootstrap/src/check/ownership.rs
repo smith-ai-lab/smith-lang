@@ -2885,13 +2885,12 @@ impl<'a> Walk<'a> {
                     defs.function(call.name_pos, &call.callee)
                         .is_some_and(|fi| defs.signatures[fi].keeps_param(i))
                 });
-            let takes_generic_lambda = param.is_some_and(|p| p.take && !p.ty.function);
+            let generic_lambda = param.is_some_and(|p| !p.ty.function);
             let new_borrows = match &arg.value {
                 // A lambda that holds names, stored in a field or passed to a
                 // function that stores or returns it, takes the values.
                 Expr::Lambda(l)
-                    if defs.env_of(l).is_some()
-                        && (constructs || keeps_fn || takes_generic_lambda) =>
+                    if defs.env_of(l).is_some() && (constructs || keeps_fn || generic_lambda) =>
                 {
                     self.eval(st, &arg.value, Flow::Stored).borrows
                 }
