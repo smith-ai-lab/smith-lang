@@ -662,6 +662,12 @@ fn constant_table_span(arms: &Arms<'_, '_>, rows: &[Row<'_>], col: usize) -> u12
 fn is_constant_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Number { .. } | Expr::Float { .. } | Expr::Text { .. } => true,
+        Expr::Arith {
+            op: ArithOp::Sub,
+            left,
+            right,
+            ..
+        } if matches!(&**left, Expr::Number { magnitude: 0, .. }) => is_constant_expr(right),
         Expr::Name { name, .. } => name == "true" || name == "false",
         Expr::Case { payload, .. } => payload.as_deref().is_none_or(is_constant_expr),
         Expr::Tuple { items, .. } => items.iter().all(is_constant_expr),

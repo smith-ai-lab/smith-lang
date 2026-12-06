@@ -56,9 +56,10 @@ impl Parser<'_> {
             Tok::Punct("{") => None,
             Tok::Ident(name) if name == "decreases" => {
                 self.bump();
-                let no_lambda = std::mem::replace(&mut self.no_lambda, true);
+                let trailing_lambda =
+                    std::mem::replace(&mut self.trailing_lambda, TrailingLambda::Deny);
                 let measure = self.expr();
-                self.no_lambda = no_lambda;
+                self.trailing_lambda = trailing_lambda;
                 decreases = Some(measure?);
                 None
             }
@@ -87,9 +88,10 @@ impl Parser<'_> {
                 } else {
                     None
                 };
-                let no_lambda = std::mem::replace(&mut self.no_lambda, true);
+                let trailing_lambda =
+                    std::mem::replace(&mut self.trailing_lambda, TrailingLambda::LoopHeader);
                 let head = self.range_head();
-                self.no_lambda = no_lambda;
+                self.trailing_lambda = trailing_lambda;
                 let head = head?;
                 invariants = self.invariants()?;
                 match (take, head) {
@@ -146,19 +148,21 @@ impl Parser<'_> {
                 return Ok(found);
             }
             self.bump();
-            let no_lambda = std::mem::replace(&mut self.no_lambda, true);
+            let trailing_lambda =
+                std::mem::replace(&mut self.trailing_lambda, TrailingLambda::Deny);
             let statement = self.expr();
-            self.no_lambda = no_lambda;
+            self.trailing_lambda = trailing_lambda;
             found.push(statement?);
         }
     }
 
-    /// Parses what a `loop` runs over: `a..b`, or a value alone, whose
-    /// elements it runs over.
+    /// Parses what a `loop` runs over: `a..b`, or a value alone (including an
+    /// unparenthesized `|>` pipeline), whose elements it runs over.
     fn range_head(&mut self) -> Result<(Expr, Option<Expr>), Error> {
         let from = self.sum()?;
         if self.tok() != &Tok::Punct("..") {
-            return Ok((from, None));
+            let value = self.pipe_rest(from)?;
+            return Ok((value, None));
         }
         self.bump();
         self.skip_newlines();

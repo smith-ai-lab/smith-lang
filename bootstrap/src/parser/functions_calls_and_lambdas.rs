@@ -138,9 +138,10 @@ impl Parser<'_> {
             let at = self.pos();
             let note = self.note();
             self.bump();
-            let no_lambda = std::mem::replace(&mut self.no_lambda, true);
+            let trailing_lambda =
+                std::mem::replace(&mut self.trailing_lambda, TrailingLambda::Deny);
             let statement = self.expr();
-            self.no_lambda = no_lambda;
+            self.trailing_lambda = trailing_lambda;
             match keyword {
                 "requires" => {
                     let statement = statement?;
@@ -161,9 +162,10 @@ impl Parser<'_> {
                     while self.tok() == &Tok::Punct(",") {
                         self.bump();
                         self.skip_newlines();
-                        let no_lambda = std::mem::replace(&mut self.no_lambda, true);
+                        let trailing_lambda =
+                            std::mem::replace(&mut self.trailing_lambda, TrailingLambda::Deny);
                         let part = self.expr();
-                        self.no_lambda = no_lambda;
+                        self.trailing_lambda = trailing_lambda;
                         decreases.push(part?);
                     }
                 }
@@ -373,9 +375,9 @@ impl Parser<'_> {
         );
         let pos = self.pos();
         // The `{` after it opens the body, so no block follows a name in it.
-        let no_lambda = std::mem::replace(&mut self.no_lambda, true);
+        let trailing_lambda = std::mem::replace(&mut self.trailing_lambda, TrailingLambda::Deny);
         let read = self.expr();
-        self.no_lambda = no_lambda;
+        self.trailing_lambda = trailing_lambda;
         let statement = match read {
             Ok(e) if is_statement(&e) => Some(e),
             _ => None,
@@ -718,7 +720,7 @@ impl Parser<'_> {
     /// Parses a lambda written after a call, if one is, as the call's last
     /// argument.
     pub(super) fn lambda_after(&mut self) -> Result<Option<Arg>, Error> {
-        if self.no_lambda || !matches!(self.tok(), Tok::Punct("{") | Tok::Keyword("fn")) {
+        if !self.trailing_lambda_follows() {
             return Ok(None);
         }
         Ok(Some(Arg {
@@ -808,9 +810,9 @@ impl Parser<'_> {
                 }
             }
         }
-        let no_lambda = std::mem::replace(&mut self.no_lambda, false);
+        let trailing_lambda = std::mem::replace(&mut self.trailing_lambda, TrailingLambda::Allow);
         let body = self.block_rest(binds);
-        self.no_lambda = no_lambda;
+        self.trailing_lambda = trailing_lambda;
         let (body, end) = body?;
         Ok(Lambda {
             pos,
@@ -1037,9 +1039,9 @@ impl Parser<'_> {
         self.bump();
         let mut args = Vec::new();
         self.skip_newlines();
-        let no_lambda = std::mem::replace(&mut self.no_lambda, false);
+        let trailing_lambda = std::mem::replace(&mut self.trailing_lambda, TrailingLambda::Allow);
         let inside = self.args(&mut args);
-        self.no_lambda = no_lambda;
+        self.trailing_lambda = trailing_lambda;
         inside?;
         let end = self.pos();
         self.bump();
