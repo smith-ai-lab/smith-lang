@@ -393,6 +393,158 @@ fn main() <Alloc> {
         err.contains("Copy") && err.contains("List[i64]"),
         "expected Copy + List[i64] error, got: {err}"
     );
+
+    // 8. 1-type shorthand (`I: Iterate` and `I: Iterate[I]`) refused for multi-param `out` traits.
+    let shorthand_bare = r#"fn bad[I: Iterate](items: I) -> Nat {
+  mut n: Nat = 0
+  loop x in items { n = 1 }
+  n
+}
+
+fn main() {
+  _ = bad("hi")
+}
+"#;
+    let err = errors_of(shorthand_bare);
+    assert!(
+        err.contains("Iterate"),
+        "expected Iterate arity error for `I: Iterate`, got: {err}"
+    );
+
+    let shorthand_one_arg = r#"fn bad[I: Iterate[I]](items: I) -> Nat {
+  mut n: Nat = 0
+  loop x in items { n = 1 }
+  n
+}
+
+fn main() {
+  _ = bad("hi")
+}
+"#;
+    let err = errors_of(shorthand_one_arg);
+    assert!(
+        err.contains("Iterate"),
+        "expected Iterate arity error for `I: Iterate[I]`, got: {err}"
+    );
+
+    // 9. `Copy` bound on an `out`-determined own type parameter of a trait method refused.
+    let trait_method_copy_on_out = r#"trait Collector[C] {
+  fn dup[I: Iterate[I, T], T: Copy](c: C, items: I) -> Nat
+}
+
+struct Counter {
+  base: Nat
+}
+
+impl Collector[Counter] {
+  fn dup[I: Iterate[I, T], T: Copy](c: Counter, items: I) -> Nat {
+    loop x in items {
+      _ = (x, x)
+      return c.base
+    }
+    0
+  }
+}
+
+fn main() <Alloc> {
+  inner: List[i64] = [1, 2]
+  xs: List[List[i64]] = [inner]
+  _ = dup(Counter(base: 1), xs)
+}
+"#;
+    let err = errors_of(trait_method_copy_on_out);
+    assert!(
+        err.contains("Copy") && err.contains("List[i64]"),
+        "expected Copy + List[i64] error on trait method, got: {err}"
+    );
+
+    // 10. Compound `out` pattern mismatch (`Option[T]` vs `i64`) refused.
+    let compound_out_mismatch = r#"fn bad[I: Iterate[I, Option[T]], T](items: I) -> Nat {
+  0
+}
+
+fn main() <Alloc> {
+  xs: List[i64] = [1, 2, 3]
+  _ = bad(xs)
+}
+"#;
+    let err = errors_of(compound_out_mismatch);
+    assert!(
+        err.contains("Iterate") && err.contains("List[i64]"),
+        "expected Iterate + List[i64] error for compound out mismatch, got: {err}"
+    );
+
+    // 11. `Function[F, A, str]` refuses a function returning `i64`.
+    let function_wrong_return = r#"fn give_int(x: i64) -> i64 { x }
+
+fn want_str[F: Function[F, A, str], A](f: F) -> str {
+  Function.name(f)
+}
+
+fn main() {
+  _ = want_str(give_int)
+}
+"#;
+    let err = errors_of(function_wrong_return);
+    assert!(
+        err.contains("Function") && err.contains("i64") && err.contains("str"),
+        "expected Function + i64 + str error, got: {err}"
+    );
+
+    // 12. Growing cyclic generic impl terminates cleanly instead of hanging.
+    let cyclic_growing_impl = r#"struct Wrapper[I] {
+  inner: I
+}
+
+impl[I: Iterate[Wrapper[Wrapper[I]], T], T] Iterate[Wrapper[I], T] {
+  fn each(c: Wrapper[I], body: fn(T) -> Flow) -> Flow {
+    .go
+  }
+}
+
+fn count_items[I: Iterate[I, T], T](items: I) -> Nat {
+  0
+}
+
+fn main() {
+  x: i64 = 1
+  _ = count_items(Wrapper(inner: x))
+}
+"#;
+    let err = errors_of(cyclic_growing_impl);
+    assert!(
+        err.contains("Iterate") && err.contains("Wrapper"),
+        "expected Iterate + Wrapper error for cyclic impl, got: {err}"
+    );
+
+    // 13. Nested `impl` bound failing on an `out`-type mismatch reports the `out` mismatch.
+    let nested_out_mismatch = r#"trait Tag[X] {
+  fn tag(x: X) -> Nat
+}
+
+struct Wrapper[I] {
+  inner: I
+}
+
+impl[I: Iterate[I, i64]] Tag[Wrapper[I]] {
+  fn tag(x: Wrapper[I]) -> Nat { 1 }
+}
+
+fn use_tag[X: Tag](x: X) -> Nat {
+  tag(x)
+}
+
+fn main() {
+  _ = use_tag(Wrapper(inner: "hi"))
+}
+"#;
+    let err = errors_of(nested_out_mismatch);
+    assert!(
+        err.contains("u8")
+            && err.contains("i64")
+            && !err.contains("has no implementation of `Iterate`"),
+        "expected out-type mismatch (u8 vs i64) in nested impl error, got: {err}"
+    );
 }
 
 fn parameterized_trait_bounds_match_evaluator_on_every_runnable_target() {

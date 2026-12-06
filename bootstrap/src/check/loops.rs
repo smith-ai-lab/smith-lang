@@ -188,6 +188,16 @@ impl<'a> Checker<'a> {
             body.scope,
             &mut Vec::new(),
         ) {
+            Found::Yes(all, _) if all[1] == Ty::Unknown => {
+                self.errors.push(Error::new(
+                    o.value.pos(),
+                    format!(
+                        "the bound on {} does not name the element type of `Iterate`",
+                        defs.describe(&given, body.scope)
+                    ),
+                ));
+                Ty::Unknown
+            }
             Found::Yes(all, _) => all[1].clone(),
             Found::Unknown => Ty::Unknown,
             Found::Two(a, b) => {

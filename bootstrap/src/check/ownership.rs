@@ -3120,32 +3120,60 @@ impl<'a> Walk<'a> {
         {
             let sig = &defs.trait_sigs[k][fi];
             let mut sol = solve(&sig.params, &sig.gives, sig.scope.names.len());
+            if !sig.scope.requires.is_empty() {
+                defs.complete_outs(&sig.scope.requires, &mut sol, self.scope);
+            }
             // The function's own type parameters follow the trait's types.
-            let own = sol.split_off(defs.file.traits[k].generics.len());
+            let n = defs.file.traits[k].generics.len();
             let outs = &defs.outs[k];
-            if sol.iter().zip(outs).any(|(t, out)| t.is_none() && !out) {
+            if sol[..n]
+                .iter()
+                .zip(outs)
+                .any(|(t, out)| t.is_none() && !out)
+            {
                 return;
             }
-            let n = sol.len();
-            let types: Vec<Ty> = (sol.into_iter())
-                .map(|t| t.unwrap_or(Ty::Unknown))
+            let types: Vec<Ty> = sol[..n]
+                .iter()
+                .map(|t| t.clone().unwrap_or(Ty::Unknown))
                 .collect();
             let what = format!(
                 "the implementation of `{}` chosen here",
                 defs.file.traits[k].name
             );
             match defs.find(k, &types, self.scope, &mut Vec::new()) {
-                Found::Yes(_, traits::By::Impl(i, chosen)) => {
+                Found::Yes(all, traits::By::Impl(i, chosen)) => {
                     let Some(info) = &defs.impls[i] else {
                         return;
                     };
+                    for (slot, ty) in sol[..n].iter_mut().zip(&all) {
+                        if slot.is_none() {
+                            *slot = Some(ty.clone());
+                        }
+                    }
+                    if !sig.scope.requires.is_empty() {
+                        defs.complete_outs(&sig.scope.requires, &mut sol, self.scope);
+                    }
+                    let own = sol.split_off(n);
                     let mut sol: Vec<Option<Ty>> = chosen.into_iter().map(Some).collect();
                     sol.extend(own);
+                    if !info.fn_scopes[fi].requires.is_empty() {
+                        defs.complete_outs(&info.fn_scopes[fi].requires, &mut sol, self.scope);
+                    }
                     (&info.fn_scopes[fi], sol, what)
                 }
                 // A bound promises the implementation, and the function's own
                 // type parameters are bounded as the trait says.
-                Found::Yes(..) if !own.is_empty() => {
+                Found::Yes(all, _) if sol.len() > n => {
+                    for (slot, ty) in sol[..n].iter_mut().zip(&all) {
+                        if slot.is_none() {
+                            *slot = Some(ty.clone());
+                        }
+                    }
+                    if !sig.scope.requires.is_empty() {
+                        defs.complete_outs(&sig.scope.requires, &mut sol, self.scope);
+                    }
+                    let own = sol.split_off(n);
                     let mut sol: Vec<Option<Ty>> = vec![None; n];
                     sol.extend(own);
                     (&sig.scope, sol, what)

@@ -947,6 +947,10 @@ impl Ty {
             Ty::Tuple(of) => Ty::Tuple(of.iter().map(|t| t.partial(args)).collect()),
             Ty::List(of) => Ty::List(of.iter().map(|t| t.partial(args)).collect()),
             Ty::Slice(of) => Ty::Slice(of.iter().map(|t| t.partial(args)).collect()),
+            Ty::Array(of, n) => Ty::Array(of.iter().map(|t| t.partial(args)).collect(), *n),
+            Ty::Matrix(of, sizes) => {
+                Ty::Matrix(of.iter().map(|t| t.partial(args)).collect(), sizes.clone())
+            }
             Ty::Fn(of) => Ty::Fn(of.iter().map(|t| t.partial(args)).collect()),
             t => t.clone(),
         }

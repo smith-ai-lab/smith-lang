@@ -1380,6 +1380,7 @@ fn generics_text(m: &Model, generics: &[Generic]) -> String {
     }
     let each: Vec<String> = (generics.iter())
         .map(|(name, bound)| match bound {
+            Some(k) if m.traits[*k].out => format!("{name}: {}[{name}, {name}]", m.traits[*k].name),
             Some(k) => format!("{name}: {}", m.traits[*k].name),
             None => name.to_string(),
         })
@@ -1770,6 +1771,9 @@ fn function(b: &mut Builder, m: &Model, f: usize, reached: bool, sites: &Sites) 
         bad_bound(b, m);
         for (n, bound) in rest {
             match bound {
+                Some(k) if m.traits[k].out => {
+                    b.push(&format!(", {n}: {}[{n}, {n}]", m.traits[k].name))
+                }
                 Some(k) => b.push(&format!(", {n}: {}", m.traits[k].name)),
                 None => b.push(&format!(", {n}")),
             }
@@ -2214,7 +2218,21 @@ pub fn requires_for_bounds(source: &str) -> String {
             out.push('\n');
             continue;
         };
-        let close = line[open..].find(']').expect("generics end") + open;
+        let mut depth = 0usize;
+        let close = line[open..]
+            .char_indices()
+            .find_map(|(i, c)| match c {
+                '[' => {
+                    depth += 1;
+                    None
+                }
+                ']' => {
+                    depth -= 1;
+                    (depth == 0).then_some(open + i)
+                }
+                _ => None,
+            })
+            .expect("generics end");
         if !line[open..close].contains(": ") {
             out.push_str(line);
             out.push('\n');
@@ -2222,11 +2240,30 @@ pub fn requires_for_bounds(source: &str) -> String {
         }
         let mut plain = Vec::new();
         let mut needs = Vec::new();
-        for each in line[open + 1..close].split(", ") {
+        let mut parts = Vec::new();
+        let mut start = open + 1;
+        let mut d = 0usize;
+        for (i, c) in line[open + 1..close].char_indices() {
+            match c {
+                '[' => d += 1,
+                ']' => d -= 1,
+                ',' if d == 0 => {
+                    parts.push(line[start..open + 1 + i].trim());
+                    start = open + 1 + i + 1;
+                }
+                _ => {}
+            }
+        }
+        parts.push(line[start..close].trim());
+        for each in parts {
             match each.split_once(": ") {
                 Some((name, bound)) => {
                     plain.push(name.to_string());
-                    needs.push(format!("  requires {bound}[{name}]\n"));
+                    if bound.contains('[') {
+                        needs.push(format!("  requires {bound}\n"));
+                    } else {
+                        needs.push(format!("  requires {bound}[{name}]\n"));
+                    }
                 }
                 None => plain.push(each.to_string()),
             }
