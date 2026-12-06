@@ -43,8 +43,8 @@ mod imp {
     const MTL_PIXEL_FORMAT_RGBA8_UNORM: usize = 70;
     /// `MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget`.
     const MTL_TEXTURE_USAGE_RENDER_AND_READ: usize = 0x0001 | 0x0004;
-    /// `MTLStorageModeShared`.
-    const MTL_STORAGE_MODE_SHARED: usize = 0;
+    /// `MTLStorageModePrivate` (valid for render targets on both Apple Silicon and Intel macOS).
+    const MTL_STORAGE_MODE_PRIVATE: usize = 2;
     /// `MTLLoadActionClear`.
     const MTL_LOAD_ACTION_CLEAR: usize = 2;
     /// `MTLStoreActionStore`.
@@ -72,13 +72,6 @@ mod imp {
         width: usize,
         height: usize,
         depth: usize,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug)]
-    struct MtlRegion {
-        origin: MtlOrigin,
-        size: MtlSize,
     }
 
     #[repr(C)]
@@ -409,22 +402,54 @@ mod imp {
             unsafe { f(encoder, sel, prim_type, vertex_start, vertex_count) };
         }
 
-        unsafe fn msg_tex_get_bytes(
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn msg_blit_copy_tex_to_buf(
             &self,
-            tex: Id,
+            blit: Id,
             sel: Sel,
-            pixel_bytes: *mut c_void,
-            bytes_per_row: usize,
-            region: MtlRegion,
-            mipmap_level: usize,
+            src_tex: Id,
+            src_slice: usize,
+            src_level: usize,
+            src_origin: MtlOrigin,
+            src_size: MtlSize,
+            dst_buf: Id,
+            dst_offset: usize,
+            dst_bytes_per_row: usize,
+            dst_bytes_per_image: usize,
         ) {
             let f = unsafe {
                 std::mem::transmute::<
                     *const c_void,
-                    unsafe extern "C" fn(Id, Sel, *mut c_void, usize, MtlRegion, usize),
+                    unsafe extern "C" fn(
+                        Id,
+                        Sel,
+                        Id,
+                        usize,
+                        usize,
+                        MtlOrigin,
+                        MtlSize,
+                        Id,
+                        usize,
+                        usize,
+                        usize,
+                    ),
                 >(self.objc_msg_send)
             };
-            unsafe { f(tex, sel, pixel_bytes, bytes_per_row, region, mipmap_level) };
+            unsafe {
+                f(
+                    blit,
+                    sel,
+                    src_tex,
+                    src_slice,
+                    src_level,
+                    src_origin,
+                    src_size,
+                    dst_buf,
+                    dst_offset,
+                    dst_bytes_per_row,
+                    dst_bytes_per_image,
+                )
+            };
         }
 
         fn ns_string(&self, s: &str) -> Result<Id, String> {
@@ -940,7 +965,7 @@ mod imp {
                 self.libs.msg_void_usize(
                     tex_desc,
                     self.libs.sel(c"setStorageMode:"),
-                    MTL_STORAGE_MODE_SHARED,
+                    MTL_STORAGE_MODE_PRIVATE,
                 );
             }
             let texture = unsafe {
@@ -1213,6 +1238,42 @@ mod imp {
                         );
                     }
                     self.libs.msg_void(encoder, self.libs.sel(c"endEncoding"));
+                }
+
+                // 5. Blit private render target texture into a shared MetalBuffer for CPU readback
+                // (works identically on Apple Silicon unified memory and Intel macOS GPUs).
+                let bytes_per_row = (width as usize) * 4;
+                let total_bytes = bytes_per_row * (height as usize);
+                let readback = self.alloc_buffer(total_bytes)?;
+                let blit = unsafe {
+                    self.libs
+                        .msg_id(cmd_buf, self.libs.sel(c"blitCommandEncoder"))
+                };
+                if blit.is_null() {
+                    return Err("MTLCommandBuffer blitCommandEncoder returned nil".to_string());
+                }
+                let sel_copy = self.libs.sel(
+                    c"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:",
+                );
+                unsafe {
+                    self.libs.msg_blit_copy_tex_to_buf(
+                        blit,
+                        sel_copy,
+                        texture,
+                        0,
+                        0,
+                        MtlOrigin { x: 0, y: 0, z: 0 },
+                        MtlSize {
+                            width: width as usize,
+                            height: height as usize,
+                            depth: 1,
+                        },
+                        readback.buffer,
+                        0,
+                        bytes_per_row,
+                        total_bytes,
+                    );
+                    self.libs.msg_void(blit, self.libs.sel(c"endEncoding"));
                     self.libs.msg_void(cmd_buf, self.libs.sel(c"commit"));
                     self.libs
                         .msg_void(cmd_buf, self.libs.sel(c"waitUntilCompleted"));
@@ -1227,29 +1288,7 @@ mod imp {
                     ));
                 }
 
-                // 5. Read back RGBA8 pixels from shared texture.
-                let bytes_per_row = (width as usize) * 4;
-                let mut pixels = vec![0u8; bytes_per_row * (height as usize)];
-                let region = MtlRegion {
-                    origin: MtlOrigin { x: 0, y: 0, z: 0 },
-                    size: MtlSize {
-                        width: width as usize,
-                        height: height as usize,
-                        depth: 1,
-                    },
-                };
-                unsafe {
-                    self.libs.msg_tex_get_bytes(
-                        texture,
-                        self.libs
-                            .sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
-                        pixels.as_mut_ptr().cast::<c_void>(),
-                        bytes_per_row,
-                        region,
-                        0,
-                    );
-                }
-                Ok(pixels)
+                self.download(&readback)
             })();
 
             for d in prepared {
