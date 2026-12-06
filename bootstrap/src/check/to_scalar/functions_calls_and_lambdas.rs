@@ -528,7 +528,12 @@ impl<'a> Lowering<'a> {
             let defs = self.typed.defs;
             let held = match value {
                 Expr::Name { name, .. } => out.find(name).map(|at| out.names()[at].ty.clone()),
-                Expr::Lambda(_) => None,
+                Expr::Lambda(_) => self
+                    .typed
+                    .types
+                    .get(&addr(value))
+                    .filter(|t| matches!(t, Ty::Struct(e, _) if defs.env_lambda(*e).is_some()))
+                    .map(|t| t.subst(env)),
                 _ => Some(self.typed.type_of(value, env)),
             };
             if let Some(held @ Ty::Struct(e, _)) = held

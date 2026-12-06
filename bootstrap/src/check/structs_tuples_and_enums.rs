@@ -356,7 +356,12 @@ impl<'a> Checker<'a> {
         let scope = &defs.struct_scopes[s];
         self.generics(&def.generics, &format!("`{}`", def.name), Owner::Struct);
         for g in &def.generics {
-            let named = (def.fields.iter().map(|f| &f.ty).chain(&def.alias))
+            let named = def
+                .fields
+                .iter()
+                .map(|f| &f.ty)
+                .chain(def.fields.iter().filter_map(|f| f.function.as_ref()))
+                .chain(&def.alias)
                 .any(|t| type_names(t).iter().any(|(n, _)| *n == g.name));
             if !named {
                 self.errors.push(Error::unsupported(
@@ -945,24 +950,28 @@ impl<'a> Checker<'a> {
                             self.fit(body, &arg.value, &gives, pattern, &mut sol, vars)
                         });
                         self.settled = false;
-                        // A lambda that reads names is of the function type the
-                        // field is written with.
-                        if let (Ty::Struct(e, held), Some(declared)) =
-                            (&gives, &defs.field_items[s][i])
-                            && let Some(items) = defs.env_items(*e, held)
-                        {
-                            let wanted: Vec<Ty> = (declared.iter())
-                                .map(|t| t.subst(&sol_types(&sol)))
-                                .collect();
-                            if !wanted.iter().any(Ty::unknown) && wanted != items {
-                                let (given, needed) = (Ty::func(items), Ty::func(wanted));
-                                let message = self.mismatch(
-                                    body,
-                                    &arg.value,
-                                    defs.describe(&given, body.scope),
-                                    defs.describe(&needed, body.scope),
-                                );
-                                self.errors.push(Error::new(arg.value.pos(), message));
+                        // A lambda that reads names or a function parameter is of
+                        // the function type the field is written with.
+                        if let Some(declared) = &defs.field_items[s][i] {
+                            let given_items = match &gives {
+                                Ty::Struct(e, held) => defs.env_items(*e, held),
+                                Ty::Fn(items) => Some(items.clone()),
+                                _ => None,
+                            };
+                            if let Some(items) = given_items {
+                                let wanted: Vec<Ty> = (declared.iter())
+                                    .map(|t| t.subst(&sol_types(&sol)))
+                                    .collect();
+                                if !wanted.iter().any(Ty::unknown) && wanted != items {
+                                    let (given, needed) = (Ty::func(items), Ty::func(wanted));
+                                    let message = self.mismatch(
+                                        body,
+                                        &arg.value,
+                                        defs.describe(&given, body.scope),
+                                        defs.describe(&needed, body.scope),
+                                    );
+                                    self.errors.push(Error::new(arg.value.pos(), message));
+                                }
                             }
                         }
                     }

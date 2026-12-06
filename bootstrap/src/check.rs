@@ -1195,6 +1195,11 @@ impl Signature {
         self.named_from.unwrap_or(self.params.len())
     }
 
+    /// Whether parameter `i` is returned directly or stored in the returned struct.
+    pub(super) fn keeps_param(&self, i: usize) -> bool {
+        self.gives_param == Some(i) || self.gives_held.iter().any(|&(_, p)| p == i)
+    }
+
     /// What `__end` takes: the status, a byte.
     fn end() -> Signature {
         Signature {
@@ -1299,6 +1304,9 @@ struct Defs<'a> {
     /// The lambdas that leave types out whose calls pass what the lambda gives,
     /// so that the types of its parameters do not settle.
     env_unsettled: Set<usize>,
+    /// Parameter and result types inferred at the call site for `env@call@`
+    /// lambdas that omit their types, among the enclosing function's type parameters.
+    call_env_items: RefCell<Map<usize, Vec<Ty>>>,
     enum_scopes: Vec<Scope>,
     /// The type each case of each enum holds, if it holds one, among the
     /// enum's type parameters.
@@ -1446,7 +1454,11 @@ impl<'a> Defs<'a> {
     /// that it defines, once they are found.
     fn signature_of(&self, f: &Function) -> Signature {
         let mut scope = self.scope(&f.generics, &f.needs);
-        self.add_implicit(&mut scope, f.params.iter().map(|p| &p.ty));
+        let copy_struct = f
+            .result
+            .as_ref()
+            .and_then(|r| self.implicit_result(r, &scope));
+        self.add_implicit(&mut scope, f.params.iter().map(|p| &p.ty), copy_struct);
         self.signature(f, scope)
     }
 
@@ -1463,6 +1475,15 @@ impl<'a> Defs<'a> {
         self.env_lambdas.get(s)?.as_ref()
     }
 
+    /// Whether struct `s` is an `env@call@` struct created for a lambda passed
+    /// as a call argument.
+    pub(crate) fn is_call_env(&self, s: usize) -> bool {
+        self.file
+            .structs
+            .get(s)
+            .is_some_and(|def| def.name.starts_with("env@call@"))
+    }
+
     /// The types of the parameters and of the result of the lambda that a value
     /// of struct `s`, with the type arguments `args`, holds, if `s` is one that
     /// holds what a lambda reads.
@@ -1470,6 +1491,11 @@ impl<'a> Defs<'a> {
         let (_, items) = self.env_lambda(s)?;
         let def = &self.file.structs[s];
         let own = def.generics.len() - def.fields.len();
+        if items.iter().any(Ty::unknown)
+            && let Some(resolved) = self.call_env_items.borrow().get(&s)
+        {
+            return Some(resolved.iter().map(|t| t.subst(&args[..own])).collect());
+        }
         Some(items.iter().map(|t| t.subst(&args[..own])).collect())
     }
 
@@ -2143,26 +2169,26 @@ impl<'a> Defs<'a> {
                 Some(t) if t.function => match self.returned_function(f, &scope) {
                     Some(held) => held,
                     // A function that is a parameter gives the function it is given.
-                    None if self.returned_parameter(f).is_some() => self.quietly(t, &scope),
+                    None if self.returned_parameter(f, &scope).is_some() => self.quietly(t, &scope),
                     None => Ty::Unknown,
                 },
                 Some(t) if self.implicit_result(t, &scope).is_some() => {
                     let u = self.implicit_result(t, &scope).expect("checked");
-                    (self.returned_struct(f, u, &scope).map(|(t, _)| t)).unwrap_or(Ty::Unknown)
+                    (self.returned_struct(f, t, u, &scope).map(|(t, _)| t)).unwrap_or(Ty::Unknown)
                 }
                 Some(t) => self.quietly(t, &scope),
                 None => Ty::Nothing,
             },
             gives_param: match &f.result {
                 Some(t) if t.function && self.returned_function(f, &scope).is_none() => {
-                    self.returned_parameter(f)
+                    self.returned_parameter(f, &scope)
                 }
                 _ => None,
             },
             gives_held: match &f.result {
                 Some(t) => match self.implicit_result(t, &scope) {
                     Some(u) => self
-                        .returned_struct(f, u, &scope)
+                        .returned_struct(f, t, u, &scope)
                         .map(|(_, from)| from)
                         .unwrap_or_default(),
                     None => Vec::new(),
@@ -2209,18 +2235,17 @@ impl<'a> Defs<'a> {
     }
 
     /// The parameter of a function type that `f` gives, when each end of its
-    /// body is that parameter.
-    pub(crate) fn returned_parameter(&self, f: &Function) -> Option<usize> {
-        let at = |e: &Expr| match e {
-            Expr::Name { name, .. } => f
-                .params
-                .iter()
-                .position(|p| &p.name == name && p.ty.function),
+    /// body is that parameter (directly, via a local binding, or through a call
+    /// to another function that returns its function parameter).
+    pub(crate) fn returned_parameter(&self, f: &Function, scope: &Scope) -> Option<usize> {
+        match self.ends_of(f, scope)?.as_slice() {
+            [Holds::Func(t), rest @ ..]
+                if slot_param(t).is_some() && rest.iter().all(|h| *h == Holds::Func(t.clone())) =>
+            {
+                slot_param(t)
+            }
             _ => None,
-        };
-        let ends = tails(&f.body);
-        let first = at(ends.first()?)?;
-        ends.iter().all(|e| at(e) == Some(first)).then_some(first)
+        }
     }
 
     /// What each end of the body of `f` gives, among what is known of the
@@ -2377,9 +2402,6 @@ impl<'a> Defs<'a> {
         depth: usize,
     ) -> Option<Holds> {
         let def = &self.file.structs[u];
-        if def.generics.iter().any(|g| !g.name.contains('@')) {
-            return None;
-        }
         let places = params_of(
             &def.fields
                 .iter()
@@ -2393,7 +2415,11 @@ impl<'a> Defs<'a> {
             self.holds(&call.args[a].value, known, own, depth)
         };
         let mut tail = Vec::new();
-        for g in &def.generics {
+        for g in def
+            .generics
+            .iter()
+            .filter(|g| g.name.ends_with("@function"))
+        {
             let field = def
                 .fields
                 .iter()
@@ -2407,7 +2433,8 @@ impl<'a> Defs<'a> {
             if d.function.is_some() {
                 continue;
             }
-            if matches!(self.type_at(d.ty.pos, &d.ty.name), Some(Item::Struct(v)) if self.implicit[v] > 0)
+            if !def.generics.iter().any(|g| g.name == d.ty.name)
+                && matches!(self.type_at(d.ty.pos, &d.ty.name), Some(Item::Struct(v)) if self.implicit[v] > 0)
                 && !d.ty.name.is_empty()
             {
                 match value_of(field)? {
@@ -2436,19 +2463,27 @@ impl<'a> Defs<'a> {
         }
     }
 
-    /// The type of struct `u` that `f` gives, when its result is written as `u`,
-    /// which holds functions: the functions that each end of the body holds,
-    /// the same at each end.
+    /// The type of struct `u` that `f` gives, when its result is written as `t`
+    /// naming `u`, which holds functions: the explicit type arguments of `t`
+    /// followed by the functions that each end of the body holds, the same at
+    /// each end.
     pub(crate) fn returned_struct(
         &self,
         f: &Function,
+        t: &Type,
         u: usize,
         scope: &Scope,
     ) -> Option<(Ty, Vec<(usize, usize)>)> {
         let def = &self.file.structs[u];
-        if def.generics.iter().any(|g| !g.name.contains('@')) {
+        let explicit = def
+            .generics
+            .iter()
+            .filter(|g| !g.name.contains('@'))
+            .count();
+        if t.args.len() != explicit {
             return None;
         }
+        let mut full_args: Vec<Ty> = t.args.iter().map(|a| self.quietly(a, scope)).collect();
         match self.ends_of(f, scope)?.as_slice() {
             [Holds::Struct(v, tail), rest @ ..]
                 if *v == u && rest.iter().all(|h| *h == Holds::Struct(u, tail.clone())) =>
@@ -2457,17 +2492,14 @@ impl<'a> Defs<'a> {
                 let from: Vec<(usize, usize)> = (tail.iter().enumerate())
                     .filter_map(|(at, t)| slot_param(t).map(|i| (at, i)))
                     .collect();
-                let tail = tail
-                    .iter()
-                    .map(|t| {
-                        if slot_param(t).is_some() {
-                            Ty::Nothing
-                        } else {
-                            t.clone()
-                        }
-                    })
-                    .collect();
-                Some((Ty::structure(u, tail), from))
+                for t in tail {
+                    if slot_param(t).is_some() {
+                        full_args.push(Ty::Nothing);
+                    } else {
+                        full_args.push(t.clone());
+                    }
+                }
+                Some((Ty::structure(u, full_args), from))
             }
             _ => None,
         }
@@ -3896,6 +3928,7 @@ fn build_defs<'a>(
         env_types: Map::default(),
         env_calls: Map::default(),
         env_unsettled: Set::default(),
+        call_env_items: RefCell::new(Map::default()),
         struct_scopes: Vec::new(),
         fields: Vec::new(),
         enum_scopes: Vec::new(),
@@ -3987,7 +4020,7 @@ fn build_defs<'a>(
         .iter()
         .map(|s| {
             let mut scope = defs.scope(&s.generics, &[]);
-            defs.add_implicit(&mut scope, s.fields.iter().map(|f| &f.ty));
+            defs.add_implicit(&mut scope, s.fields.iter().map(|f| &f.ty), None);
             scope
         })
         .collect();
@@ -7361,7 +7394,9 @@ fn warnings(file: &File, reached: &[Item]) -> Vec<Error> {
     }
     // The struct of the arguments of a function is made for `Function`, and is
     // not written, so it is nothing for the program to delete.
-    for (i, s) in (file.structs.iter().enumerate()).filter(|(_, s)| !s.name.contains('.')) {
+    for (i, s) in (file.structs.iter().enumerate())
+        .filter(|(_, s)| !s.name.contains('.') && !s.name.starts_with("env@"))
+    {
         dead(Item::Struct(i), s.pos, &|| {
             format!(
                 "the {} `{}`",
@@ -8227,7 +8262,21 @@ impl<'a> Typed<'a> {
             let mut sol = vec![None; vars];
             let places = params_of(params, by_position, &call.args).expect("checked");
             for (i, p) in places.into_iter().enumerate() {
-                unify(&params[p].1, &as_read(&given(i), &params[p].1), &mut sol);
+                let mut g = given(i);
+                if matches!(params[p].1, Ty::Fn(_)) {
+                    match &g {
+                        Ty::Struct(e, held) => {
+                            if let Some(items) = defs.env_items(*e, held) {
+                                g = Ty::func(items);
+                            }
+                        }
+                        Ty::Named(fn_idx) => {
+                            g = Ty::func(defs.function_items(*fn_idx));
+                        }
+                        _ => {}
+                    }
+                }
+                unify(&params[p].1, &as_read(&g, &params[p].1), &mut sol);
             }
             sol.into_iter()
                 .map(|t| t.unwrap_or(Ty::Unknown))
@@ -8294,7 +8343,15 @@ impl<'a> Typed<'a> {
                 defs.complete_outs(&sig.scope.requires, &mut some, &Scope::default());
                 some.into_iter().map(|t| t.unwrap_or(Ty::Unknown)).collect()
             };
-            let gives = sig.gives.subst(&args);
+            let gives = if sig.gives_param.is_some() || !sig.gives_held.is_empty() {
+                self.types
+                    .get(&addr(call))
+                    .map(|t| t.subst(env))
+                    .filter(|t| !t.unknown())
+                    .unwrap_or_else(|| sig.gives.subst(&args))
+            } else {
+                sig.gives.subst(&args)
+            };
             let template = Template::Free(f);
             Callee::Run(Instance { template, args }, gives)
         };
@@ -10814,7 +10871,7 @@ impl<'a> Checker<'a> {
             }
             Expr::Match(m) => self.match_expr(body, m, want),
             // A lambda that reads names, stored in a field.
-            Expr::Lambda(l) if defs.env_of(l).is_some() => {
+            Expr::Lambda(l) if defs.env_of(l).is_some_and(|s| !defs.is_call_env(s)) => {
                 self.held_lambda(body, l, "stored in a field", true)
             }
             Expr::Lambda(l) => match want {
@@ -11265,6 +11322,24 @@ fn settle_env_types(defs: &mut Defs) {
     let mut owners: Vec<usize> = Vec::new();
     for (s, owner) in defs.env_owner.iter().enumerate() {
         let Some(f) = *owner else { continue };
+        if defs.is_call_env(s) {
+            let func = &defs.file.functions[f];
+            let scope = &defs.signatures[f].scope;
+            let returns_fn_or_implicit = func
+                .result
+                .as_ref()
+                .is_some_and(|t| t.function || defs.implicit_result(t, scope).is_some());
+            if !returns_fn_or_implicit {
+                continue;
+            }
+            let params = &func.params;
+            let defined = (defs.file.structs[s].fields.iter())
+                .any(|field| !params.iter().any(|p| p.name == field.name));
+            if defined && !owners.contains(&f) {
+                owners.push(f);
+            }
+            continue;
+        }
         let params = &defs.file.functions[f].params;
         let defined = (defs.file.structs[s].fields.iter())
             .any(|field| !params.iter().any(|p| p.name == field.name));
@@ -11328,7 +11403,7 @@ fn env_lambdas<'a>(defs: &Defs<'a>) -> (Vec<EnvLambda<'a>>, Vec<Option<usize>>) 
     if !file
         .structs
         .iter()
-        .any(|s| s.name.starts_with("env@lambda@"))
+        .any(|s| s.name.starts_with("env@lambda@") || s.name.starts_with("env@call@"))
     {
         return (
             vec![None; file.structs.len()],
@@ -11347,6 +11422,7 @@ fn env_lambdas<'a>(defs: &Defs<'a>) -> (Vec<EnvLambda<'a>>, Vec<Option<usize>>) 
             for e in all {
                 if let Expr::Lambda(l) = e {
                     found.insert(crate::parser::env_name(l.pos), (l, at));
+                    found.insert(crate::parser::call_env_name(l.pos), (l, at));
                 }
             }
         }

@@ -18,6 +18,7 @@ fn lifted_name(l: &Lambda) -> String {
 /// that holds nothing lent, by the name of a new function, which it adds.
 pub(super) fn lift(functions: &mut Vec<Function>, structs: &mut Vec<Struct>) {
     let envs = RefCell::new(Vec::new());
+    let seen = RefCell::new(HashSet::new());
     let named: HashMap<&str, &Struct> = structs
         .iter()
         .filter(|s| s.alias.is_none())
@@ -41,6 +42,7 @@ pub(super) fn lift(functions: &mut Vec<Function>, structs: &mut Vec<Struct>) {
             generics: &generics,
             generic_list: &f.generics,
             envs: &envs,
+            seen: &seen,
         };
         let last = f.body.len().checked_sub(1);
         let result = f.result.as_ref().filter(|t| t.function);
@@ -60,6 +62,16 @@ struct Cx<'a> {
     generic_list: &'a [Generic],
     /// The structs that hold what the lambdas bound to a name read.
     envs: &'a RefCell<Vec<Struct>>,
+    /// Positions of lambdas that already have an env struct.
+    seen: &'a RefCell<HashSet<super::Pos>>,
+}
+
+impl Cx<'_> {
+    fn push_env(&self, env: Struct) {
+        if self.seen.borrow_mut().insert(env.pos) {
+            self.envs.borrow_mut().push(env);
+        }
+    }
 }
 
 /// What a lambda is kept as, where it is written: not kept, kept with nothing to
@@ -98,7 +110,9 @@ fn block(
                 };
                 value_of(cx, value, kept, out);
             }
-            Stmt::Assign { .. } | Stmt::Destructure { .. } => {}
+            Stmt::Assign { value, .. } | Stmt::Destructure { value, .. } => {
+                call_lambdas(cx, value);
+            }
         }
         if let Stmt::Define { value, .. } | Stmt::Expr(value) = stmt {
             nested(cx, value, out);
@@ -132,13 +146,13 @@ fn value_of(cx: &Cx, value: &mut Expr, kept: Kept, out: &mut Vec<Function>) {
                 out.push(f);
                 *value = Expr::Name { name, pos };
             } else if let Some(env) = env_lambda(cx, l, kept) {
-                cx.envs.borrow_mut().push(env);
+                cx.push_env(env);
             } else if matches!(kept, Kept::Bound)
                 && !l.params.is_empty()
                 && (l.types.iter().any(Option::is_none) || l.result.is_none())
                 && let Some(env) = env_struct(cx, l, true)
             {
-                cx.envs.borrow_mut().push(env);
+                cx.push_env(env);
             }
         }
         Expr::Call(call) if is_struct(cx, call) => {
@@ -161,7 +175,28 @@ fn value_of(cx: &Cx, value: &mut Expr, kept: Kept, out: &mut Vec<Function>) {
                 value_of(cx, &mut arg.value, kept, out);
             }
         }
-        _ => {}
+        other => call_lambdas(cx, other),
+    }
+}
+
+/// Creates `env@call@` structs for any lambdas passed as arguments to function
+/// calls inside `expr`, so a function that stores or returns a `fn` parameter
+/// can monomorphize over the concrete closure type at each call site.
+fn call_lambdas(cx: &Cx, expr: &Expr) {
+    let mut all = Vec::new();
+    crate::check::walk(expr, &mut all);
+    for e in all {
+        if let Expr::Call(call) = e
+            && !is_struct(cx, call)
+        {
+            for arg in &call.args {
+                if let Expr::Lambda(l) = &arg.value
+                    && let Some(env) = call_env_struct(cx, l)
+                {
+                    cx.push_env(env);
+                }
+            }
+        }
     }
 }
 
@@ -333,6 +368,11 @@ pub(crate) fn env_name(pos: super::Pos) -> String {
     format!("env@lambda@{}:{}", pos.line, pos.col)
 }
 
+/// The name of the struct that holds what a lambda passed to a call reads.
+pub(crate) fn call_env_name(pos: super::Pos) -> String {
+    format!("env@call@{}:{}", pos.line, pos.col)
+}
+
 /// The struct that holds what a lambda that is bound, stored, or returned reads,
 /// with the types it leaves out written as the function type that decides them
 /// has them. None as `env_struct` says, and when a type is left out that nothing
@@ -350,6 +390,12 @@ fn env_lambda(cx: &Cx, l: &mut Lambda, kept: Kept) -> Option<Struct> {
     Some(env)
 }
 
+/// The generic struct for a lambda passed as an argument to a call, if it can
+/// be stored or returned (no `mut` parameters, no outer assignments).
+fn call_env_struct(cx: &Cx, l: &Lambda) -> Option<Struct> {
+    env_struct_named(cx, l, true, call_env_name(l.pos))
+}
+
 /// The generic struct that holds what a lambda that is bound, stored, or
 /// returned reads of the function it is written in: the type parameters of the function, then one for
 /// each name it reads, and a field for each name. No source writes it, and
@@ -358,8 +404,12 @@ fn env_lambda(cx: &Cx, l: &mut Lambda, kept: Kept) -> Option<Struct> {
 /// `inferred` may leave types out, which the calls of it give, and may read
 /// nothing.
 fn env_struct(cx: &Cx, l: &Lambda, inferred: bool) -> Option<Struct> {
+    env_struct_named(cx, l, inferred, env_name(l.pos))
+}
+
+fn env_struct_named(cx: &Cx, l: &Lambda, inferred: bool, name: String) -> Option<Struct> {
     let written = l.result.is_some() && l.types.iter().all(Option::is_some);
-    if !l.generics.is_empty() || (!inferred && !written) {
+    if !l.generics.is_empty() || l.mutable.contains(&true) || (!inferred && !written) {
         return None;
     }
     let mut mine: HashSet<&str> = l.params.iter().map(|(n, _)| n.as_str()).collect();
@@ -439,7 +489,7 @@ fn env_struct(cx: &Cx, l: &Lambda, inferred: bool) -> Option<Struct> {
         });
     }
     Some(Struct {
-        name: env_name(l.pos),
+        name,
         pos: l.pos,
         generics,
         fields,
