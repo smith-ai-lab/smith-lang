@@ -2,7 +2,11 @@
 type: specification
 title: Window
 description: std.window, with the Window effect, scoped frame rendering via window.open, and zero-FFI native windowing over Wayland, Win32, and Cocoa.
-status: planned
+status: partial
+built:
+  - "`Window` effect and `window.open(title, width, height, body)` in `std/window.smith`, registered as a target-provided effect (`Window` in `project.smith` and `main`)"
+  - "Compile-time checking, lowering, SPIR-V/MSL shader emission, and standalone native binary compilation (Linux, Windows, macOS) of programs using `std.window` and `std.gpu` with zero external dependencies and zero user FFI, plus custom `with Window` handler support"
+  - "Zero-FFI native windowing and GPU presentation runtime in `bootstrap/src/target/window.rs`, `bootstrap/src/target/vulkan.rs`, and `bootstrap/src/target/metal.rs`: pure-Rust Wayland wire protocol over Unix sockets + `VK_KHR_wayland_surface`/`VK_KHR_swapchain` on Linux, Win32 `user32.dll`/`kernel32.dll` + `VK_KHR_win32_surface`/`VK_KHR_swapchain` on Windows, and Cocoa `NSWindow` + `CAMetalLayer` via `libobjc.A.dylib` + Metal drawable presentation on macOS, with clean resource teardown on close (`smith run` and `smith build` execute the default `system_open` stub until native executable codegen wires runtime GPU/window dispatch)"
 ---
 
 # Window

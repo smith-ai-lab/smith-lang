@@ -168,6 +168,11 @@ pub(super) const PROVIDED: &[Provided] = &[
         operation: "sleep",
         through: Some("system_sleep"),
     },
+    Provided {
+        effect: "Window",
+        operation: "open",
+        through: Some("system_open"),
+    },
 ];
 
 /// What the target provides for a function, when it is the operation of an
