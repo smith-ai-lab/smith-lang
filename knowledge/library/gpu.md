@@ -6,7 +6,7 @@ status: partial
 built:
   - "`Vec2` and `Vec4` float vector structs"
   - "`Buffer[T]` (`without Copy`), `upload`, `run`, and `download` for persistent fixed-size GPU compute buffers"
-  - "`Mesh[V]`, `Pipeline[V, U]`, `Frame` (all `without Copy`), `mesh`, `pipeline`, `clear`, `draw`, and `offscreen` with compile-time vertex/uniform/interpolant interface checking and GPU device-rule checking on shader functions"
+  - "`Mesh[V]`, `Pipeline[V, U]`, `Frame` (all `without Copy`), `mesh` (currently accepting `List[V]`), `pipeline`, `clear`, `draw`, and `offscreen` (currently returning `List[Vec4] <Gpu, Alloc>`) with compile-time vertex/uniform/interpolant interface checking and GPU device-rule checking on shader functions"
   - "SPIR-V 1.3 vertex and fragment shader emission (`smith::emit_gpu_graphics_pipelines` / `bootstrap/src/target/spirv.rs`) and headless Vulkan offscreen rendering (`VulkanContext::render_offscreen` in `bootstrap/src/target/vulkan.rs`) into `VK_FORMAT_R8G8B8A8_UNORM`"
   - "MSL compute kernel and vertex/fragment shader emission (`smith::emit_gpu_msl_kernels`, `smith::emit_gpu_msl_graphics_pipelines` / `bootstrap/src/target/msl.rs`) and Metal runtime (`MetalContext`, `MetalBuffer`, `MetalContext::render_offscreen` in `bootstrap/src/target/metal.rs`) with `MTLResourceStorageModeShared` unified memory on macOS (`smith run` and `smith build` still run on CPU until native executable codegen wires GPU dispatch)"
 ---

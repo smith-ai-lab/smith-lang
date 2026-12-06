@@ -676,6 +676,17 @@ struct VkSubpassDescription {
 }
 
 #[repr(C)]
+struct VkSubpassDependency {
+    src_subpass: u32,
+    dst_subpass: u32,
+    src_stage_mask: u32,
+    dst_stage_mask: u32,
+    src_access_mask: u32,
+    dst_access_mask: u32,
+    dependency_flags: u32,
+}
+
+#[repr(C)]
 struct VkRenderPassCreateInfo {
     s_type: u32,
     p_next: *const c_void,
@@ -685,7 +696,7 @@ struct VkRenderPassCreateInfo {
     subpass_count: u32,
     p_subpasses: *const VkSubpassDescription,
     dependency_count: u32,
-    p_dependencies: *const c_void,
+    p_dependencies: *const VkSubpassDependency,
 }
 
 #[repr(C)]
@@ -2417,6 +2428,19 @@ impl VulkanContext {
                 preserve_attachment_count: 0,
                 p_preserve_attachments: ptr::null(),
             };
+            const VK_SUBPASS_EXTERNAL: u32 = u32::MAX;
+            const VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT: u32 = 0x0000_0400;
+            const VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT: u32 = 0x0000_0100;
+            const VK_ACCESS_TRANSFER_READ_BIT: u32 = 0x0000_0800;
+            let dependency = VkSubpassDependency {
+                src_subpass: 0,
+                dst_subpass: VK_SUBPASS_EXTERNAL,
+                src_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                dst_stage_mask: VK_PIPELINE_STAGE_TRANSFER_BIT,
+                src_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_TRANSFER_READ_BIT,
+                dependency_flags: 0,
+            };
             let rp_info = VkRenderPassCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
                 p_next: ptr::null(),
@@ -2425,8 +2449,8 @@ impl VulkanContext {
                 p_attachments: &attachment,
                 subpass_count: 1,
                 p_subpasses: &subpass,
-                dependency_count: 0,
-                p_dependencies: ptr::null(),
+                dependency_count: 1,
+                p_dependencies: &dependency,
             };
             let res =
                 unsafe { create_render_pass(self.device, &rp_info, ptr::null(), &mut render_pass) };
@@ -2587,8 +2611,24 @@ impl VulkanContext {
                     if ubo_data.len() < min_len {
                         ubo_data.resize(min_len, 0);
                     }
-                    let ubo =
-                        self.upload_with_usage(&ubo_data, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)?;
+                    let ubo = match self
+                        .upload_with_usage(&ubo_data, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+                    {
+                        Ok(b) => b,
+                        Err(e) => {
+                            unsafe {
+                                (self.destroy_descriptor_pool)(self.device, desc_pool, ptr::null());
+                                (self.destroy_descriptor_set_layout)(
+                                    self.device,
+                                    desc_layout,
+                                    ptr::null(),
+                                );
+                                (self.destroy_shader_module)(self.device, fs_mod, ptr::null());
+                                (self.destroy_shader_module)(self.device, vs_mod, ptr::null());
+                            }
+                            return Err(e);
+                        }
+                    };
                     let buf_info = VkDescriptorBufferInfo {
                         buffer: ubo.buffer,
                         offset: 0,
@@ -2834,8 +2874,33 @@ impl VulkanContext {
                     return Err(format!("vkCreateGraphicsPipelines failed: {res}"));
                 }
 
-                let vertex_buf =
-                    self.upload_with_usage(draw.vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)?;
+                let vertex_buf = match self
+                    .upload_with_usage(draw.vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if let Some(ubo) = uniform_buf {
+                            self.destroy_buffer(ubo);
+                        }
+                        unsafe {
+                            (self.destroy_pipeline)(self.device, pipeline, ptr::null());
+                            (self.destroy_pipeline_layout)(self.device, pipe_layout, ptr::null());
+                            if desc_pool != 0 {
+                                (self.destroy_descriptor_pool)(self.device, desc_pool, ptr::null());
+                            }
+                            if desc_layout != 0 {
+                                (self.destroy_descriptor_set_layout)(
+                                    self.device,
+                                    desc_layout,
+                                    ptr::null(),
+                                );
+                            }
+                            (self.destroy_shader_module)(self.device, fs_mod, ptr::null());
+                            (self.destroy_shader_module)(self.device, vs_mod, ptr::null());
+                        }
+                        return Err(e);
+                    }
+                };
                 prepared.push(PreparedDraw {
                     vs_mod,
                     fs_mod,
@@ -3026,8 +3091,8 @@ impl VulkanContext {
             if image_view != 0 {
                 destroy_image_view(self.device, image_view, ptr::null());
             }
-            (self.free_memory)(self.device, img_mem, ptr::null());
             destroy_image(self.device, image, ptr::null());
+            (self.free_memory)(self.device, img_mem, ptr::null());
         }
 
         result
