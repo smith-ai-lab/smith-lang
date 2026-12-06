@@ -1908,10 +1908,19 @@ impl<'a> Checker<'a> {
                 }
             }
             if self.errors.len() == refused_errors {
-                for (p, g) in defs.file.functions[f].generics.iter().enumerate() {
+                let generics = &defs.file.functions[f].generics;
+                for (p, g) in generics.iter().enumerate() {
                     if sol[p].is_none()
+                        && !sig.scope.invalid[p]
                         && !sig.gives.mentions(p)
                         && !sig.params.iter().any(|(_, t)| t.mentions(p))
+                        && !generics[..p].iter().any(|h| h.name == g.name)
+                        && sig.scope.requires.iter().any(|r| {
+                            r.types
+                                .iter()
+                                .zip(&defs.outs[r.of])
+                                .any(|(t, out)| *out && t.mentions(p))
+                        })
                     {
                         self.errors.push(Error::new(
                             call.pos,
