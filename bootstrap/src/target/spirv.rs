@@ -1395,7 +1395,7 @@ fn coerce_edge_args(
 
 /// Returns reachable blocks in topological order from block 0, or an error if the
 /// CFG contains any cycle (loop).
-fn topo_order(func: &Function) -> Result<Vec<usize>, String> {
+pub(super) fn topo_order(func: &Function) -> Result<Vec<usize>, String> {
     // 0 = unvisited, 1 = visiting (on stack), 2 = visited.
     let mut state = vec![0u8; func.blocks.len()];
     let mut post = Vec::with_capacity(func.blocks.len());
@@ -1410,8 +1410,7 @@ fn topo_order(func: &Function) -> Result<Vec<usize>, String> {
             End::Jump(j) => {
                 if state[j.block] == 1 {
                     return Err(
-                        "loops inside SPIR-V compute kernel bodies are not supported yet"
-                            .to_string(),
+                        "loops inside GPU compute kernel bodies are not supported yet".to_string(),
                     );
                 }
                 if state[j.block] == 0 {
@@ -1422,7 +1421,7 @@ fn topo_order(func: &Function) -> Result<Vec<usize>, String> {
                 for j in jumps {
                     if state[j.block] == 1 {
                         return Err(
-                            "loops inside SPIR-V compute kernel bodies are not supported yet"
+                            "loops inside GPU compute kernel bodies are not supported yet"
                                 .to_string(),
                         );
                     }
@@ -1447,7 +1446,7 @@ fn topo_order(func: &Function) -> Result<Vec<usize>, String> {
 /// 2. No two `End::Switch` selection headers share the same merge block
 ///    (inserting unique trampoline merge blocks where nested `if/else` would
 ///    otherwise share an outer merge block, per SPIR-V 1.3 §2.11.1).
-fn normalize_selection_cfg(func: &Function) -> Result<Function, String> {
+pub(super) fn normalize_selection_cfg(func: &Function) -> Result<Function, String> {
     // Reject cycles up front.
     let _ = topo_order(func)?;
     let mut f = func.clone();
@@ -1570,7 +1569,7 @@ fn normalize_selection_cfg(func: &Function) -> Result<Function, String> {
 
 /// Finds the immediate common successor of all `targets` for
 /// `OpSelectionMerge`, or `None` if branches have no common successor.
-fn find_selection_merge(func: &Function, targets: &[usize]) -> Option<usize> {
+pub(super) fn find_selection_merge(func: &Function, targets: &[usize]) -> Option<usize> {
     fn reachable(func: &Function, start: usize) -> Vec<usize> {
         let mut seen = HashSet::new();
         let mut order = Vec::new();

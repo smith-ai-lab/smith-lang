@@ -117,6 +117,28 @@ pub fn emit_gpu_kernels(
     Ok(compiled)
 }
 
+/// Compiles every GPU compute kernel (`for` comprehension and reduction inside
+/// `with device(gpu)` or `std.gpu.run`) reachable from `main` into Metal
+/// Shading Language (MSL) compute shaders.
+pub fn emit_gpu_msl_kernels(
+    source: &[u8],
+) -> Result<Vec<target::msl::CompiledMslKernel>, Vec<diag::Error>> {
+    let tokens = lexer::lex(source).map_err(in_order)?;
+    let file = parser::parse(&tokens).map_err(in_order)?;
+    let checked = check::check_gpu_kernels(file, &check::Library::standard()).map_err(in_order)?;
+    let mut compiled = Vec::with_capacity(checked.gpu_kernels.len());
+    for spec in &checked.gpu_kernels {
+        let kernel = target::msl::emit_kernel(spec).map_err(|msg| {
+            vec![diag::Error::new(
+                diag::Pos { line: 1, col: 1 },
+                format!("MSL emission failed for `{}`: {msg}", spec.name),
+            )]
+        })?;
+        compiled.push(kernel);
+    }
+    Ok(compiled)
+}
+
 /// How many functions and implementations of the prelude a source file reaches,
 /// which are the ones the checker checks, or the errors `compile` reports
 /// before a target is involved.
