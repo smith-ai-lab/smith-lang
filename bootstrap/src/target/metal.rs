@@ -626,20 +626,35 @@ mod imp {
             drop(p);
         }
 
-        /// Dispatches `pipeline` over resident unified-memory `buffers` with zero
-        /// host-device copies.
+        /// Dispatches `pipeline` over read-only `inputs` (bound at `0..inputs.len()`)
+        /// and writable `output` (bound at `inputs.len()`) in resident unified memory
+        /// with zero host-device copies.
+        ///
+        /// Taking `output` as `&mut MetalBuffer` enforces Rust's aliasing rules so no
+        /// CPU slice view of `output` can remain alive while the GPU writes to it.
         pub fn dispatch(
             &mut self,
             pipeline: &MetalPipeline,
-            buffers: &[&MetalBuffer],
+            inputs: &[&MetalBuffer],
+            output: &mut MetalBuffer,
             groups: (u32, u32, u32),
             threads_per_group: (u32, u32, u32),
         ) -> Result<(), String> {
-            if buffers.len() as u32 != pipeline.binding_count {
+            let total_bindings = inputs.len() as u32 + 1;
+            if total_bindings != pipeline.binding_count {
                 return Err(format!(
                     "pipeline expects {} buffer bindings, got {}",
-                    pipeline.binding_count,
-                    buffers.len()
+                    pipeline.binding_count, total_bindings
+                ));
+            }
+            if groups.0 == 0 || groups.1 == 0 || groups.2 == 0 {
+                return Err(format!(
+                    "Metal dispatch groups must all be > 0, got {groups:?}"
+                ));
+            }
+            if threads_per_group.0 == 0 || threads_per_group.1 == 0 || threads_per_group.2 == 0 {
+                return Err(format!(
+                    "Metal threads_per_group must all be > 0, got {threads_per_group:?}"
                 ));
             }
             let _pool = AutoreleasePool::new(&self.libs);
@@ -669,10 +684,12 @@ mod imp {
 
             unsafe {
                 self.libs.msg_void_id(encoder, sel_set_pipe, pipeline.state);
-                for (i, buf) in buffers.iter().enumerate() {
+                for (i, buf) in inputs.iter().enumerate() {
                     self.libs
                         .msg_set_buffer(encoder, sel_set_buf, buf.buffer, 0, i);
                 }
+                self.libs
+                    .msg_set_buffer(encoder, sel_set_buf, output.buffer, 0, inputs.len());
                 self.libs.msg_dispatch_threadgroups(
                     encoder,
                     sel_dispatch,
@@ -720,13 +737,13 @@ mod imp {
             }
             let out_bytes = (kernel.spec.output.len as usize)
                 * (kernel.spec.output.element.byte_stride() as usize);
-            let dev_out = self.alloc_buffer(out_bytes)?;
+            let mut dev_out = self.alloc_buffer(out_bytes)?;
 
-            let mut refs: Vec<&MetalBuffer> = dev_inputs.iter().collect();
-            refs.push(&dev_out);
+            let refs: Vec<&MetalBuffer> = dev_inputs.iter().collect();
             self.dispatch(
                 &pipeline,
                 &refs,
+                &mut dev_out,
                 kernel.dispatch_groups(),
                 kernel.threads_per_threadgroup(),
             )?;
@@ -827,7 +844,8 @@ mod imp {
         pub fn dispatch(
             &mut self,
             _pipeline: &MetalPipeline,
-            _buffers: &[&MetalBuffer],
+            _inputs: &[&MetalBuffer],
+            _output: &mut MetalBuffer,
             _groups: (u32, u32, u32),
             _threads_per_group: (u32, u32, u32),
         ) -> Result<(), String> {

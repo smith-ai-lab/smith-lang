@@ -425,7 +425,9 @@ fn emit_region(
                 if jumps.is_empty() {
                     return Err("empty switch in MSL kernel".to_string());
                 }
-                let all_same = jumps.iter().all(|j| j.block == jumps[0].block);
+                let all_same = jumps
+                    .iter()
+                    .all(|j| j.block == jumps[0].block && j.args == jumps[0].args);
                 if jumps.len() == 1 || all_same {
                     emit_phi_assigns(out, vals, phi_tys, jumps[0].block, &jumps[0].args, indent)?;
                     curr = jumps[0].block;
@@ -665,7 +667,7 @@ fn emit_scalar_inst(
                     vals.insert(r, MslVal::Ssa(format!("{}u", *v as u32), MslTy::U32));
                 }
                 (Constant::Int(v), Type::Int(Bits::B64)) => {
-                    vals.insert(r, MslVal::Ssa(format!("ulong(0x{:x}ull)", *v), MslTy::U64));
+                    vals.insert(r, MslVal::Ssa(format!("ulong(0x{:x}ul)", *v), MslTy::U64));
                 }
                 (Constant::Float(bits), Type::Float(FloatBits::F32)) => {
                     vals.insert(
@@ -772,6 +774,15 @@ fn emit_scalar_inst(
                 Binary::MulHighU | Binary::MulHighS => {
                     return Err(format!("unsupported integer op {op:?} in MSL kernel"));
                 }
+            };
+            let expr = if dst_ty == MslTy::U32
+                && let Type::Int(db) = r_ty
+                && db.count() < 32
+            {
+                let mask = (1u32 << db.count()) - 1;
+                format!("(({expr}) & 0x{mask:x}u)")
+            } else {
+                expr
             };
             let var = format!("v{}", r.0);
             push_indent(out, indent);
