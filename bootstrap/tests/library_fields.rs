@@ -321,6 +321,15 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
 }
 ",
         ),
+        ("gpu", "Frame") => (
+            "Frame, offscreen",
+            "fn main() <Gpu, Alloc> {
+  _ = offscreen(1, 1) { frame: mut Frame ->
+    f(frame)
+  }
+}
+",
+        ),
         (_, other) => panic!("the test makes no `{other}`, so it needs a way to"),
     };
     let main = if takes {
