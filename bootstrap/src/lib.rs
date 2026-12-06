@@ -1,6 +1,7 @@
 //! The bootstrap compiler for Smith. It is written in Rust with no
 //! dependencies, and is retired once Smith compiles itself.
 
+pub mod cache;
 mod check;
 mod comments;
 pub mod core;
