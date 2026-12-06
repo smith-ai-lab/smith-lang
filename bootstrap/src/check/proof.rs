@@ -1920,7 +1920,7 @@ impl<'a> Checker<'a> {
             Expr::Call(call)
                 if call.args.len() == 1
                     && (super::lists_and_text::is_with_capacity(call)
-                        || (call.callee == "with_capacity"
+                        || (super::written_name(&call.callee) == "with_capacity"
                             && self
                                 .named_calls
                                 .get(&addr(call))
