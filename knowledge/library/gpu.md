@@ -6,6 +6,7 @@ status: partial
 built:
   - "`Vec2` and `Vec4` float vector structs"
   - "`Buffer[T]` (`without Copy`), `upload`, `run`, and `download` for persistent fixed-size GPU compute buffers"
+  - "MSL compute kernel emission (`smith::emit_gpu_msl_kernels` / `bootstrap/src/target/msl.rs`) and Metal runtime (`MetalContext` / `MetalBuffer` in `bootstrap/src/target/metal.rs`) with `MTLResourceStorageModeShared` unified memory on macOS (`smith run` and `smith build` still run on CPU until native executable codegen wires GPU dispatch)"
 ---
 
 # GPU
