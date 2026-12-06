@@ -49,6 +49,7 @@ pub(super) fn safe_pure(op: &Op) -> bool {
         | Op::FloatFused { .. }
         | Op::VectorFloatFused { .. }
         | Op::FloatNegate(_)
+        | Op::Swizzle { .. }
         | Op::FloatSqrt(_)
         | Op::FloatRound { .. }
         | Op::FloatBits(_)

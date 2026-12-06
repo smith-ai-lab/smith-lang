@@ -454,7 +454,9 @@ fn each_read(op: &Op, mut f: impl FnMut(Value)) {
             f(*address);
             f(*value);
         }
-        Op::Call { args, .. } | Op::System { args, .. } => args.iter().for_each(|&v| f(v)),
+        Op::Call { args, .. } | Op::System { args, .. } | Op::Swizzle { values: args, .. } => {
+            args.iter().for_each(|&v| f(v))
+        }
     }
 }
 

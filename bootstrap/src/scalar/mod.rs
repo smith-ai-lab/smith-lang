@@ -866,6 +866,13 @@ pub enum Op {
         call: System,
         args: Vec<Value>,
     },
+    /// Reorders or repeats components of a 2-, 3-, or 4-component `f32` vector
+    /// (`std.gpu.Vec2`, `Vec3`, or `Vec4`), producing 2 to 4 `f32` results.
+    /// Lowered to `OpVectorShuffle` in SPIR-V and native swizzles in MSL.
+    Swizzle {
+        values: Vec<Value>,
+        indices: Vec<u8>,
+    },
 }
 
 /// The values an instruction reads: up to three held in it, or the arguments
@@ -941,12 +948,14 @@ impl Op {
             Op::VectorInsert { vector, value, .. } => some([*vector, *value, *vector], 2),
             Op::Load { address, .. } => some([*address; 3], 1),
             Op::Store { address, value, .. } => some([*address, *value, *address], 2),
-            Op::Call { args, .. } | Op::System { args, .. } => Operands {
-                fixed: [Value(0); 3],
-                at: 0,
-                len: 0,
-                args: args.iter(),
-            },
+            Op::Call { args, .. } | Op::System { args, .. } | Op::Swizzle { values: args, .. } => {
+                Operands {
+                    fixed: [Value(0); 3],
+                    at: 0,
+                    len: 0,
+                    args: args.iter(),
+                }
+            }
         }
     }
 
@@ -1017,7 +1026,9 @@ impl Op {
                 one(address);
                 one(value);
             }
-            Op::Call { args, .. } | Op::System { args, .. } => args.iter_mut().for_each(one),
+            Op::Call { args, .. } | Op::System { args, .. } | Op::Swizzle { values: args, .. } => {
+                args.iter_mut().for_each(one)
+            }
         }
     }
 

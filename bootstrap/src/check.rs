@@ -173,6 +173,9 @@ const RANDOM_DRAWS: &[&str] = &["split", "bits", "random_offset", "random_float_
 const LEANED_ON: &[(&str, &str)] = &[
     ("std.deserialize", "ReadError"),
     ("std.deserialize", "Problem"),
+    ("std.gpu", "Vec2"),
+    ("std.gpu", "Vec3"),
+    ("std.gpu", "Vec4"),
     ("std.map", "Map"),
     ("std.task", "Frame"),
     ("std.task", "Task"),
@@ -1439,6 +1442,116 @@ struct Spelled {
     byte: Option<bool>,
     nat: Option<bool>,
     pos: Option<bool>,
+}
+
+impl<'a> Defs<'a> {
+    /// Whether `s` is `std.gpu.Vec2`, `std.gpu.Vec3`, or `std.gpu.Vec4`, returning
+    /// its component count (2, 3, or 4).
+    pub(super) fn gpu_vec_len(&self, s: usize) -> Option<usize> {
+        let def = &self.file.structs[s];
+        let len = match def.name.as_str() {
+            "Vec2" => 2,
+            "Vec3" => 3,
+            "Vec4" => 4,
+            _ => return None,
+        };
+        let is_std_gpu = self
+            .file
+            .modules
+            .iter()
+            .any(|(n, label)| *n == module_of(def.pos) && label == "std.gpu");
+        is_std_gpu.then_some(len)
+    }
+
+    /// Returns the struct index for `std.gpu.Vec2`, `Vec3`, or `Vec4` by length.
+    pub(super) fn gpu_vec_struct(&self, len: usize) -> Option<usize> {
+        let target = match len {
+            2 => "Vec2",
+            3 => "Vec3",
+            4 => "Vec4",
+            _ => return None,
+        };
+        self.file.structs.iter().position(|s| {
+            s.name == target
+                && self
+                    .file
+                    .modules
+                    .iter()
+                    .any(|(n, label)| *n == module_of(s.pos) && label == "std.gpu")
+        })
+    }
+}
+
+/// Outcome of parsing a field name as a GLSL/MSL-style vector swizzle on
+/// `std.gpu.Vec2`, `Vec3`, or `Vec4`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SwizzleParse {
+    /// Valid swizzle of length 2..=4 with component indices in `0..vec_len`.
+    Valid(Vec<u8>),
+    /// Mixes `{x, y, z, w}` and `{r, g, b, a}` component sets.
+    Mixed,
+    /// Accesses a component index `>= vec_len` (e.g., `z` on `Vec2` or `w` on `Vec3`).
+    OutOfBounds(char),
+    /// Uses only valid swizzle letters from one set, but has more than 4 components.
+    TooLong,
+    /// Not a swizzle identifier.
+    NotSwizzle,
+}
+
+/// Parses `field` as a read-only vector swizzle on a `vec_len`-component `std.gpu` vector.
+/// Single-component accesses that are real struct fields (`x`, `y`, `z`, `w`) are matched
+/// before calling this function; a single out-of-bounds `xyzw` letter (such as `z` on `Vec2`
+/// or `w` on `Vec3`) reports `OutOfBounds`.
+pub(super) fn parse_vec_swizzle(vec_len: usize, field: &str) -> SwizzleParse {
+    if field.is_empty() {
+        return SwizzleParse::NotSwizzle;
+    }
+    let mut has_xyzw = false;
+    let mut has_rgba = false;
+    for ch in field.chars() {
+        match ch {
+            'x' | 'y' | 'z' | 'w' => has_xyzw = true,
+            'r' | 'g' | 'b' | 'a' => has_rgba = true,
+            _ => return SwizzleParse::NotSwizzle,
+        }
+    }
+    if field.len() == 1 {
+        let ch = field.chars().next().expect("non-empty");
+        if has_xyzw {
+            let idx = match ch {
+                'x' => 0,
+                'y' => 1,
+                'z' => 2,
+                'w' => 3,
+                _ => unreachable!(),
+            };
+            if idx >= vec_len {
+                return SwizzleParse::OutOfBounds(ch);
+            }
+        }
+        return SwizzleParse::NotSwizzle;
+    }
+    if has_xyzw && has_rgba {
+        return SwizzleParse::Mixed;
+    }
+    if field.len() > 4 {
+        return SwizzleParse::TooLong;
+    }
+    let mut indices = Vec::with_capacity(field.len());
+    for ch in field.chars() {
+        let idx: u8 = match ch {
+            'x' | 'r' => 0,
+            'y' | 'g' => 1,
+            'z' | 'b' => 2,
+            'w' | 'a' => 3,
+            _ => unreachable!(),
+        };
+        if usize::from(idx) >= vec_len {
+            return SwizzleParse::OutOfBounds(ch);
+        }
+        indices.push(idx);
+    }
+    SwizzleParse::Valid(indices)
 }
 
 impl<'a> Defs<'a> {
@@ -4559,6 +4672,23 @@ fn reach(
                 {
                     found.push(Item::Trait(k));
                 }
+                // Arithmetic operators may dispatch to their prelude traits.
+                if let Expr::Arith { op, .. } = e {
+                    let trait_name = match op {
+                        ArithOp::Add => Some("Add"),
+                        ArithOp::Sub => Some("Sub"),
+                        ArithOp::Mul => Some("Mul"),
+                        ArithOp::Div => Some("Div"),
+                        ArithOp::Rem => Some("Rem"),
+                        ArithOp::Pow => None,
+                    };
+                    if let Some(name) = trait_name
+                        && let Some(Item::Trait(k)) = names.types.get_prelude(name)
+                        && of_trait.contains_key(&k)
+                    {
+                        found.push(Item::Trait(k));
+                    }
+                }
                 if let Expr::Match(m) = e {
                     if matches!(m.form, Form::Fallback)
                         && let Expr::Call(split) = &m.of
@@ -7085,6 +7215,19 @@ fn names_in_expressions(values: Vec<&Expr>, out: &mut dyn FnMut(&str, Pos, Ask))
                 out("Iterate", Pos::START, Ask::Any)
             }
             Expr::Index { .. } => out("Index", Pos::START, Ask::Any),
+            Expr::Arith { op, .. } => {
+                let trait_name = match op {
+                    ArithOp::Add => Some("Add"),
+                    ArithOp::Sub => Some("Sub"),
+                    ArithOp::Mul => Some("Mul"),
+                    ArithOp::Div => Some("Div"),
+                    ArithOp::Rem => Some("Rem"),
+                    ArithOp::Pow => None,
+                };
+                if let Some(name) = trait_name {
+                    out(name, Pos::START, Ask::Any);
+                }
+            }
             Expr::Match(m) => {
                 for arm in &m.arms {
                     pattern_types_in(&arm.pattern, &mut |name, pos| out(name, pos, Ask::Type));
@@ -7169,27 +7312,20 @@ impl<'a> Lazy<'a> {
                 Item::Fn(_) | Item::Impl(_) => {}
             }
         }
-        if !types.is_empty() && !traits.iter().any(|(m, n, _)| *m == 0 && *n == "Index") {
-            let outs = match names.types.get_prelude("Index") {
-                Some(Item::Trait(k)) => file.traits[k]
-                    .generics
-                    .iter()
-                    .map(|g| g.out.is_some())
-                    .collect(),
-                _ => Vec::new(),
-            };
-            traits.push((0, "Index", outs));
-        }
-        if !types.is_empty() && !traits.iter().any(|(m, n, _)| *m == 0 && *n == "Call") {
-            let outs = match names.types.get_prelude("Call") {
-                Some(Item::Trait(k)) => file.traits[k]
-                    .generics
-                    .iter()
-                    .map(|g| g.out.is_some())
-                    .collect(),
-                _ => Vec::new(),
-            };
-            traits.push((0, "Call", outs));
+        if !types.is_empty() {
+            for op_trait in ["Index", "Call", "Add", "Sub", "Mul", "Div", "Rem"] {
+                if !traits.iter().any(|(m, n, _)| *m == 0 && *n == op_trait) {
+                    let outs = match names.types.get_prelude(op_trait) {
+                        Some(Item::Trait(k)) => file.traits[k]
+                            .generics
+                            .iter()
+                            .map(|g| g.out.is_some())
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    traits.push((0, op_trait, outs));
+                }
+            }
         }
         for t in &file.traits {
             if !t.requires.is_empty() {

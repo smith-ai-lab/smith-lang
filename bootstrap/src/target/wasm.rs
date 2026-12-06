@@ -1280,6 +1280,7 @@ impl Lowering<'_> {
                 self.code.op(if double { F64_NEG } else { F32_NEG });
                 self.set(results[0]);
             }
+            Op::Swizzle { .. } => unreachable!("Op::Swizzle is only emitted for GPU targets"),
             Op::FloatSqrt(value) => {
                 let double = self.double(*value);
                 self.get(*value);

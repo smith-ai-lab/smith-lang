@@ -3073,6 +3073,7 @@ impl<S: System> Writer<'_, S> {
                 self.vector_float_fused(asm, results[0], *op, *a, *b, *c)
             }
             Op::FloatNegate(value) => self.float_negate(asm, results[0], *value),
+            Op::Swizzle { .. } => unreachable!("Op::Swizzle is only emitted for GPU targets"),
             Op::FloatSqrt(value) => {
                 let t = self.float_target(results[0], &[]);
                 asm.float_arithmetic(0x51, self.width(results[0]), t, self.float_operand(*value));

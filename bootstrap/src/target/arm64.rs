@@ -2239,6 +2239,7 @@ impl<S: System> Writer<'_, S> {
                 asm.float_negate(self.width(results[0]), t, r);
                 self.float_finish(asm, results[0], t);
             }
+            Op::Swizzle { .. } => unreachable!("Op::Swizzle is only emitted for GPU targets"),
             Op::FloatSqrt(value) => {
                 let r = self.float_read(asm, V30, *value);
                 let t = self.float_target(results[0]);

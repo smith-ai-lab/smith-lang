@@ -90,6 +90,7 @@ const VK_FORMAT_R32_UINT: u32 = 98;
 const VK_FORMAT_R32_SINT: u32 = 99;
 const VK_FORMAT_R32_SFLOAT: u32 = 100;
 const VK_FORMAT_R32G32_SFLOAT: u32 = 103;
+const VK_FORMAT_R32G32B32_SFLOAT: u32 = 106;
 const VK_FORMAT_R32G32B32A32_SFLOAT: u32 = 109;
 const VK_IMAGE_TYPE_2D: u32 = 1;
 const VK_IMAGE_TILING_OPTIMAL: u32 = 0;
@@ -4513,6 +4514,7 @@ fn shader_type_vk_format(st: ShaderType) -> u32 {
     match st {
         ShaderType::F32 => VK_FORMAT_R32_SFLOAT,
         ShaderType::Vec2 => VK_FORMAT_R32G32_SFLOAT,
+        ShaderType::Vec3 => VK_FORMAT_R32G32B32_SFLOAT,
         ShaderType::Vec4 => VK_FORMAT_R32G32B32A32_SFLOAT,
         ShaderType::I32 => VK_FORMAT_R32_SINT,
         ShaderType::U32 => VK_FORMAT_R32_UINT,

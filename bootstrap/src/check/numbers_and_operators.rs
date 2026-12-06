@@ -1164,10 +1164,13 @@ impl<'a> Checker<'a> {
                     l.clone()
                 }
             }
-            // `/` and `%` are trait calls where a side is a type parameter.
+            // `%` is a trait call where a side is a type parameter; `+`, `-`, `*`, and `/`
+            // dispatch through their traits for any non-numeric pair.
             _ if !unary
-                && (matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Mul)
-                    || matches!(l, Ty::Param(_))
+                && (matches!(
+                    op,
+                    ArithOp::Add | ArithOp::Sub | ArithOp::Mul | ArithOp::Div
+                ) || matches!(l, Ty::Param(_))
                     || matches!(r, Ty::Param(_)))
                 && !(matches!(l, Ty::Int(_) | Ty::Flex(_))
                     && matches!(r, Ty::Int(_) | Ty::Flex(_))) =>

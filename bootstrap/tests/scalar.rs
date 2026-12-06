@@ -332,7 +332,9 @@ fn operands(op: &mut Op) -> Vec<&mut Value> {
         Op::VectorInsert { vector, value, .. } => vec![vector, value],
         Op::Load { address, .. } => vec![address],
         Op::Store { address, value, .. } => vec![address, value],
-        Op::Call { args, .. } | Op::System { args, .. } => args.iter_mut().collect(),
+        Op::Call { args, .. } | Op::System { args, .. } | Op::Swizzle { values: args, .. } => {
+            args.iter_mut().collect()
+        }
     }
 }
 

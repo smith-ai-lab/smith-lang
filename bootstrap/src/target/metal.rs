@@ -56,6 +56,7 @@ mod imp {
     /// Metal vertex formats.
     const MTL_VERTEX_FORMAT_FLOAT: usize = 28;
     const MTL_VERTEX_FORMAT_FLOAT2: usize = 29;
+    const MTL_VERTEX_FORMAT_FLOAT3: usize = 30;
     const MTL_VERTEX_FORMAT_FLOAT4: usize = 31;
     const MTL_VERTEX_FORMAT_INT: usize = 32;
     const MTL_VERTEX_FORMAT_UINT: usize = 36;
@@ -89,6 +90,7 @@ mod imp {
         match st {
             ShaderType::F32 => MTL_VERTEX_FORMAT_FLOAT,
             ShaderType::Vec2 => MTL_VERTEX_FORMAT_FLOAT2,
+            ShaderType::Vec3 => MTL_VERTEX_FORMAT_FLOAT3,
             ShaderType::Vec4 => MTL_VERTEX_FORMAT_FLOAT4,
             ShaderType::I32 => MTL_VERTEX_FORMAT_INT,
             ShaderType::U32 => MTL_VERTEX_FORMAT_UINT,

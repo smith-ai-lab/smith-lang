@@ -6,12 +6,159 @@ pub struct Vec2 {
   pub y: f32
 }
 
+// Three-component 32-bit float vector (3D position, normal, or RGB color).
+pub struct Vec3 {
+  pub x: f32
+  pub y: f32
+  pub z: f32
+}
+
 // Four-component 32-bit float vector (clip position or RGBA color).
 pub struct Vec4 {
   pub x: f32
   pub y: f32
   pub z: f32
   pub w: f32
+}
+
+// Constructs a `Vec2` from positional components.
+pub fn vec2(x: f32, y: f32) -> Vec2 {
+  Vec2(x: x, y: y)
+}
+
+// Constructs a `Vec3` from positional components.
+pub fn vec3(x: f32, y: f32, z: f32) -> Vec3 {
+  Vec3(x: x, y: y, z: z)
+}
+
+// Constructs a `Vec4` from positional components.
+pub fn vec4(x: f32, y: f32, z: f32, w: f32) -> Vec4 {
+  Vec4(x: x, y: y, z: z, w: w)
+}
+
+impl Add[Vec2] {
+  fn valid(a: Vec2, b: Vec2) -> bool { true }
+  fn add(a: Vec2, b: Vec2) -> Vec2 { Vec2(x: a.x + b.x, y: a.y + b.y) }
+}
+
+impl Sub[Vec2] {
+  fn valid(a: Vec2, b: Vec2) -> bool { true }
+  fn sub(a: Vec2, b: Vec2) -> Vec2 { Vec2(x: a.x - b.x, y: a.y - b.y) }
+}
+
+impl Mul[Vec2] {
+  fn valid(a: Vec2, b: Vec2) -> bool { true }
+  fn mul(a: Vec2, b: Vec2) -> Vec2 { Vec2(x: a.x * b.x, y: a.y * b.y) }
+}
+
+impl Div[Vec2] {
+  fn valid(a: Vec2, b: Vec2) -> bool { true }
+  fn div(a: Vec2, b: Vec2) -> Vec2 { Vec2(x: a.x / b.x, y: a.y / b.y) }
+}
+
+impl Mul[Vec2, f32, Vec2] {
+  fn valid(a: Vec2, b: f32) -> bool { true }
+  fn mul(a: Vec2, b: f32) -> Vec2 { Vec2(x: a.x * b, y: a.y * b) }
+}
+
+impl Mul[f32, Vec2, Vec2] {
+  fn valid(a: f32, b: Vec2) -> bool { true }
+  fn mul(a: f32, b: Vec2) -> Vec2 { Vec2(x: a * b.x, y: a * b.y) }
+}
+
+impl Div[Vec2, f32, Vec2] {
+  fn valid(a: Vec2, b: f32) -> bool { true }
+  fn div(a: Vec2, b: f32) -> Vec2 { Vec2(x: a.x / b, y: a.y / b) }
+}
+
+impl Add[Vec3] {
+  fn valid(a: Vec3, b: Vec3) -> bool { true }
+  fn add(a: Vec3, b: Vec3) -> Vec3 { Vec3(x: a.x + b.x, y: a.y + b.y, z: a.z + b.z) }
+}
+
+impl Sub[Vec3] {
+  fn valid(a: Vec3, b: Vec3) -> bool { true }
+  fn sub(a: Vec3, b: Vec3) -> Vec3 { Vec3(x: a.x - b.x, y: a.y - b.y, z: a.z - b.z) }
+}
+
+impl Mul[Vec3] {
+  fn valid(a: Vec3, b: Vec3) -> bool { true }
+  fn mul(a: Vec3, b: Vec3) -> Vec3 { Vec3(x: a.x * b.x, y: a.y * b.y, z: a.z * b.z) }
+}
+
+impl Div[Vec3] {
+  fn valid(a: Vec3, b: Vec3) -> bool { true }
+  fn div(a: Vec3, b: Vec3) -> Vec3 { Vec3(x: a.x / b.x, y: a.y / b.y, z: a.z / b.z) }
+}
+
+impl Mul[Vec3, f32, Vec3] {
+  fn valid(a: Vec3, b: f32) -> bool { true }
+  fn mul(a: Vec3, b: f32) -> Vec3 { Vec3(x: a.x * b, y: a.y * b, z: a.z * b) }
+}
+
+impl Mul[f32, Vec3, Vec3] {
+  fn valid(a: f32, b: Vec3) -> bool { true }
+  fn mul(a: f32, b: Vec3) -> Vec3 { Vec3(x: a * b.x, y: a * b.y, z: a * b.z) }
+}
+
+impl Div[Vec3, f32, Vec3] {
+  fn valid(a: Vec3, b: f32) -> bool { true }
+  fn div(a: Vec3, b: f32) -> Vec3 { Vec3(x: a.x / b, y: a.y / b, z: a.z / b) }
+}
+
+impl Add[Vec4] {
+  fn valid(a: Vec4, b: Vec4) -> bool { true }
+  fn add(a: Vec4, b: Vec4) -> Vec4 { Vec4(x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w) }
+}
+
+impl Sub[Vec4] {
+  fn valid(a: Vec4, b: Vec4) -> bool { true }
+  fn sub(a: Vec4, b: Vec4) -> Vec4 { Vec4(x: a.x - b.x, y: a.y - b.y, z: a.z - b.z, w: a.w - b.w) }
+}
+
+impl Mul[Vec4] {
+  fn valid(a: Vec4, b: Vec4) -> bool { true }
+  fn mul(a: Vec4, b: Vec4) -> Vec4 { Vec4(x: a.x * b.x, y: a.y * b.y, z: a.z * b.z, w: a.w * b.w) }
+}
+
+impl Div[Vec4] {
+  fn valid(a: Vec4, b: Vec4) -> bool { true }
+  fn div(a: Vec4, b: Vec4) -> Vec4 { Vec4(x: a.x / b.x, y: a.y / b.y, z: a.z / b.z, w: a.w / b.w) }
+}
+
+impl Mul[Vec4, f32, Vec4] {
+  fn valid(a: Vec4, b: f32) -> bool { true }
+  fn mul(a: Vec4, b: f32) -> Vec4 { Vec4(x: a.x * b, y: a.y * b, z: a.z * b, w: a.w * b) }
+}
+
+impl Mul[f32, Vec4, Vec4] {
+  fn valid(a: f32, b: Vec4) -> bool { true }
+  fn mul(a: f32, b: Vec4) -> Vec4 { Vec4(x: a * b.x, y: a * b.y, z: a * b.z, w: a * b.w) }
+}
+
+impl Div[Vec4, f32, Vec4] {
+  fn valid(a: Vec4, b: f32) -> bool { true }
+  fn div(a: Vec4, b: f32) -> Vec4 { Vec4(x: a.x / b, y: a.y / b, z: a.z / b, w: a.w / b) }
+}
+
+impl Convert[Vec2, Vec4] {
+  fn convert(a: take Vec2) -> Vec4 {
+    Vec4(x: a.x, y: a.y, z: 0.0, w: 1.0)
+  }
+}
+
+impl Convert[(Vec2, f32, f32), Vec4] {
+  fn convert(a: take (Vec2, f32, f32)) -> Vec4 {
+    (v, z, w) = a
+    Vec4(x: v.x, y: v.y, z: z, w: w)
+  }
+}
+
+impl Convert[(Vec3, f32), Vec4] {
+  fn convert(a: take (Vec3, f32)) -> Vec4 {
+    (v, w) = a
+    Vec4(x: v.x, y: v.y, z: v.z, w: w)
+  }
 }
 
 // Persistent fixed-size value residing in GPU memory.

@@ -1334,6 +1334,10 @@ impl Machine<'_> {
                         };
                         vec![Word::Int(float_negate(bits, x))]
                     }
+                    Op::Swizzle { values, indices } => indices
+                        .iter()
+                        .map(|&idx| get(&values[usize::from(idx)]))
+                        .collect(),
                     Op::FloatSqrt(value) => {
                         let bits = float_bits_of(f.types[value.0]);
                         let Word::Int(x) = get(value) else {
