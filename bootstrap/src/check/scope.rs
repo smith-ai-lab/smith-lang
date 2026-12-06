@@ -33,6 +33,7 @@ pub(super) fn used_names(file: &File) -> Vec<(String, Pos)> {
         names_of(&e.generics, &mut bound);
         bound.extend(e.cases.iter().map(|c| c.name.as_str()));
     }
+    let mut splice_runs: HashSet<Pos> = HashSet::new();
     for f in &functions {
         names_of(&f.generics, &mut bound);
         bound.extend(f.params.iter().map(|p| p.name.as_str()));
@@ -42,16 +43,23 @@ pub(super) fn used_names(file: &File) -> Vec<(String, Pos)> {
                 Stmt::Define { name, .. } => {
                     bound.insert(name.as_str());
                 }
-                Stmt::Destructure { pattern, .. } => patterns(pattern, &mut bound),
+                Stmt::Destructure { pattern, .. } => {
+                    patterns(pattern, &mut bound, &mut splice_runs)
+                }
                 Stmt::Assign { .. } | Stmt::Expr(_) => {}
             }
         }
         for e in exprs(values(&f.body)) {
             match e {
+                Expr::Call(c) if super::code::is_code_expr(c) => {
+                    if let Some(arg) = c.args.first() {
+                        collect_splice_runs_expr(&arg.value, &mut splice_runs);
+                    }
+                }
                 Expr::Match(m) => {
                     bound.extend(m.checked.iter().map(|(n, _)| n.as_str()));
                     for arm in &m.arms {
-                        patterns(&arm.pattern, &mut bound);
+                        patterns(&arm.pattern, &mut bound, &mut splice_runs);
                     }
                 }
                 Expr::Lambda(l) => bound.extend(l.params.iter().map(|(n, _)| n.as_str())),
@@ -65,28 +73,50 @@ pub(super) fn used_names(file: &File) -> Vec<(String, Pos)> {
         }
     }
     (file.idents.iter())
-        .filter(|(name, _)| !bound.contains(name.as_str()))
+        .filter(|(name, pos)| !bound.contains(name.as_str()) && !splice_runs.contains(pos))
         .cloned()
         .collect()
 }
 
+/// Records positions of built-in `run(...)` splices inside a `code { ... }` body.
+fn collect_splice_runs_stmts(body: &[Stmt], into: &mut HashSet<Pos>) {
+    for e in exprs(values(body)) {
+        if let Expr::Call(c) = e
+            && super::code::is_run_expr(c)
+        {
+            into.insert(c.name_pos);
+        }
+    }
+}
+
+fn collect_splice_runs_expr(expr: &Expr, into: &mut HashSet<Pos>) {
+    for e in exprs(std::iter::once(expr)) {
+        if let Expr::Call(c) = e
+            && super::code::is_run_expr(c)
+        {
+            into.insert(c.name_pos);
+        }
+    }
+}
+
 /// The names a pattern binds.
-fn patterns<'a>(pattern: &'a Pattern, into: &mut HashSet<&'a str>) {
+fn patterns<'a>(pattern: &'a Pattern, into: &mut HashSet<&'a str>, splice_runs: &mut HashSet<Pos>) {
     match pattern {
         Pattern::Bind { name, .. } => {
             into.insert(name.as_str());
         }
         Pattern::Case { inner, .. } => {
             if let Some(inner) = inner {
-                patterns(inner, into);
+                patterns(inner, into, splice_runs);
             }
         }
         Pattern::Tuple { items, .. } | Pattern::List { items, .. } => {
             for item in items {
-                patterns(item, into);
+                patterns(item, into, splice_runs);
             }
         }
         Pattern::Code { body, .. } => {
+            collect_splice_runs_stmts(body, splice_runs);
             for (name, _) in super::code::pattern_run_names(body) {
                 into.insert(name);
             }
