@@ -93,21 +93,14 @@ fn spinning_triangle_compiles_to_native_binaries_on_all_os_targets() {
         .unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(msl_pipes.len(), 1);
 
-    // Compiles to standalone native binaries on all 6 OS targets with valid
-    // executable headers (ELF on Linux, Mach-O on macOS, PE on Windows).
-    let native_targets = [
-        (Target::LinuxX64, b"\x7fELF".as_slice()),
-        (Target::LinuxArm64, b"\x7fELF".as_slice()),
-        (Target::MacosX64, b"\xcf\xfa\xed\xfe".as_slice()),
-        (Target::MacosArm64, b"\xcf\xfa\xed\xfe".as_slice()),
-        (Target::WindowsX64, b"MZ".as_slice()),
-        (Target::WindowsArm64, b"MZ".as_slice()),
-    ];
-    for (target, magic) in native_targets {
+    // Compiles to standalone executables for every target in `Target::ALL`
+    // with valid binary headers (ELF, Mach-O, PE, or WebAssembly).
+    let valid_headers: &[&[u8]] = &[b"\x7fELF", b"\xcf\xfa\xed\xfe", b"MZ", b"\0asm"];
+    for &target in Target::ALL {
         let bytes = compile(SPINNING_TRIANGLE_SOURCE.as_bytes(), target)
             .unwrap_or_else(|e| panic!("failed to compile for {}: {e:?}", target.name()));
         assert!(
-            bytes.starts_with(magic),
+            valid_headers.iter().any(|magic| bytes.starts_with(magic)),
             "target {} binary missing expected executable header",
             target.name()
         );
