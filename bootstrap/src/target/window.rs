@@ -828,7 +828,7 @@ pub mod wayland {
             #[cfg(target_os = "linux")]
             fn memfd_create(name: *const c_char, flags: u32) -> c_int;
             #[cfg(not(target_os = "linux"))]
-            fn shm_open(name: *const c_char, oflag: c_int, mode: u32) -> c_int;
+            fn shm_open(name: *const c_char, oflag: c_int, ...) -> c_int;
             #[cfg(not(target_os = "linux"))]
             fn shm_unlink(name: *const c_char) -> c_int;
         }
@@ -965,7 +965,13 @@ pub mod wayland {
                     let seq = SHM_SEQ.fetch_add(1, Ordering::Relaxed);
                     let name = CString::new(format!("/smith_wl_{}_{seq}", std::process::id()))
                         .map_err(|_| "invalid shm name".to_string())?;
-                    let fd = unsafe { shm_open(name.as_ptr(), O_RDWR | O_CREAT | O_EXCL, 0o600) };
+                    let fd = unsafe {
+                        shm_open(
+                            name.as_ptr(),
+                            O_RDWR | O_CREAT | O_EXCL,
+                            0o600 as std::ffi::c_uint,
+                        )
+                    };
                     if fd >= 0 {
                         unsafe { shm_unlink(name.as_ptr()) };
                     }
