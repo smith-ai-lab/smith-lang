@@ -39,6 +39,14 @@ pub const ONCE: &[Test] = &[
         "with_capacity_in_arena_does_not_leak_across_rounds",
         with_capacity_in_arena_does_not_leak_across_rounds,
     ),
+    (
+        "with_capacity_without_type_is_refused_cleanly",
+        with_capacity_without_type_is_refused_cleanly,
+    ),
+    (
+        "with_capacity_proves_empty_size_for_unqualified_and_qualified_calls",
+        with_capacity_proves_empty_size_for_unqualified_and_qualified_calls,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -358,4 +366,57 @@ fn main() <Console, Alloc> {
     for target in runnable() {
         runs_as(source.as_bytes(), target, &eval);
     }
+}
+
+fn with_capacity_without_type_is_refused_cleanly() {
+    let unqualified = "\
+use std.list (with_capacity)
+
+fn main() <Alloc> {
+  xs = with_capacity(10)
+  _ = xs.size
+}
+";
+    let qualified = "\
+use std.list
+
+fn main() <Alloc> {
+  xs = list.with_capacity(10)
+  _ = xs.size
+}
+";
+    for (label, source) in [("unqualified", unqualified), ("qualified", qualified)] {
+        let Err(errors) = lower(source.as_bytes()) else {
+            panic!("{label} with_capacity(10) without type annotation must be refused");
+        };
+        assert!(
+            errors.iter().any(|e| e.message.contains("with_capacity")),
+            "expected error naming `with_capacity` for {label}, got: {errors:?}"
+        );
+    }
+}
+
+fn with_capacity_proves_empty_size_for_unqualified_and_qualified_calls() {
+    let source = "\
+use std.console (Console, print)
+use std.list
+use std.list (with_capacity)
+
+fn require_empty(xs: List[u64]) -> Nat
+  requires xs.size == 0
+{
+  xs.size
+}
+
+fn main() <Console, Alloc> {
+  a: List[u64] = with_capacity(4)
+  b: List[u64] = list.with_capacity(8)
+  x = require_empty(a)
+  y = require_empty(b)
+  print(\"{x} {y}\")
+}
+";
+    let (out, _) = run_eval(source);
+    assert_eq!(out.status, 0);
+    assert_eq!(out.stdout, b"0 0\n");
 }

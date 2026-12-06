@@ -1981,24 +1981,45 @@ impl<'a> Checker<'a> {
             }
             if self.errors.len() == refused_errors {
                 let generics = &defs.file.functions[f].generics;
+                let mut missing = false;
                 for (p, g) in generics.iter().enumerate() {
-                    if sol[p].is_none()
-                        && !sig.scope.invalid[p]
-                        && !sig.gives.mentions(p)
-                        && !sig.params.iter().any(|(_, t)| t.mentions(p))
-                        && !generics[..p].iter().any(|h| h.name == g.name)
+                    let only_in_out_requires = !sig.gives.mentions(p)
                         && sig.scope.requires.iter().any(|r| {
                             r.types
                                 .iter()
                                 .zip(&defs.outs[r.of])
                                 .any(|(t, out)| *out && t.mentions(p))
-                        })
+                        });
+                    let std_return_only =
+                        of_std(defs.file.functions[f].pos) && sig.gives.mentions(p);
+                    if sol[p].is_none()
+                        && !sig.scope.invalid[p]
+                        && !sig.params.iter().any(|(_, t)| t.mentions(p))
+                        && !generics[..p].iter().any(|h| h.name == g.name)
+                        && (only_in_out_requires || std_return_only)
                     {
                         self.errors.push(Error::new(
                             call.pos,
-                            format!("cannot tell what `{}` is for `{name}`", g.name),
+                            format!(
+                                "cannot tell what `{}` is for `{}`",
+                                g.name,
+                                written_name(name)
+                            ),
                         ));
+                        missing = true;
                     }
+                }
+                if missing {
+                    self.finish_call_comptime(
+                        body,
+                        call,
+                        sig,
+                        None,
+                        &Ty::Unknown,
+                        &[],
+                        refused_errors,
+                    );
+                    return Ty::Unknown;
                 }
             }
             self.contract_call(body, call, &defs.file.functions[f], sig);
