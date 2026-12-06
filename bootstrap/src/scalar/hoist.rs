@@ -1520,7 +1520,7 @@ fn strength_reduce(f: &mut Function) {
         let new_n = f.types.len();
         def_block.resize(new_n, preheader);
         def_inst.resize(new_n, None);
-        use_count.resize(new_n, 1);
+        use_count.resize(new_n, 0);
         sole_user.resize(new_n, None);
         affine_stamp.resize(new_n, 0);
         affine_data.resize(new_n, affine_data[0]);
@@ -1543,6 +1543,26 @@ fn strength_reduce(f: &mut Function) {
                 }
                 if let [r] = inst.results[..] {
                     def_inst[r.0] = Some((b, idx));
+                }
+            }
+        }
+        if i > 0 {
+            use_count.fill(0);
+            sole_user.fill(None);
+            for (b, block) in f.blocks.iter().enumerate() {
+                for (idx, inst) in block.instructions.iter().enumerate() {
+                    for v in inst.op.operands() {
+                        use_count[v.0] += 1;
+                        sole_user[v.0] = if use_count[v.0] == 1 {
+                            Some((b, idx))
+                        } else {
+                            None
+                        };
+                    }
+                }
+                for v in block.end.operands() {
+                    use_count[v.0] += 1;
+                    sole_user[v.0] = None;
                 }
             }
         }
