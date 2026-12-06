@@ -32,10 +32,32 @@ type VkImage = u64;
 type VkImageView = u64;
 type VkRenderPass = u64;
 type VkFramebuffer = u64;
+type VkSurfaceKHR = u64;
+type VkSwapchainKHR = u64;
+type VkSemaphore = u64;
+type VkFence = u64;
 
 // Vulkan constants.
 const VK_SUCCESS: VkResult = 0;
+const VK_SUBOPTIMAL_KHR: VkResult = 1_000_001_003;
 const VK_API_VERSION_1_1: u32 = (1 << 22) | (1 << 12);
+const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44;
+const VK_COLOR_SPACE_SRGB_NONLINEAR_KHR: u32 = 0;
+const VK_PRESENT_MODE_FIFO_KHR: u32 = 2;
+const VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR: u32 = 0x1;
+const VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR: u32 = 0x2;
+const VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR: u32 = 0x4;
+const VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR: u32 = 0x8;
+const VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR: u32 = 0x1;
+const VK_IMAGE_LAYOUT_PRESENT_SRC_KHR: u32 = 1_000_001_002;
+const VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT: u32 = 0x0000_0400;
+const VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT: u32 = 0x0000_0100;
+const VK_FENCE_CREATE_SIGNALED_BIT: u32 = 0x1;
+const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: u32 = 8;
+const VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: u32 = 9;
+const VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR: u32 = 1_000_001_000;
+const VK_STRUCTURE_TYPE_PRESENT_INFO_KHR: u32 = 1_000_001_001;
+const VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR: u32 = 1_000_009_000;
 const VK_QUEUE_GRAPHICS_BIT: u32 = 0x1;
 const VK_QUEUE_COMPUTE_BIT: u32 = 0x2;
 const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x2;
@@ -553,7 +575,7 @@ struct VkExtent3D {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct VkExtent2D {
     width: u32,
     height: u32,
@@ -612,7 +634,7 @@ struct VkImageCreateInfo {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct VkComponentMapping {
     r: u32,
     g: u32,
@@ -1075,10 +1097,196 @@ pub struct TransferStats {
     pub dispatches: usize,
 }
 
+#[repr(C)]
+struct VkWin32SurfaceCreateInfoKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    hinstance: *mut c_void,
+    hwnd: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VkSurfaceCapabilitiesKHR {
+    min_image_count: u32,
+    max_image_count: u32,
+    current_extent: VkExtent2D,
+    min_image_extent: VkExtent2D,
+    max_image_extent: VkExtent2D,
+    max_image_array_layers: u32,
+    supported_transforms: u32,
+    current_transform: u32,
+    supported_composite_alpha: u32,
+    supported_usage_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VkSurfaceFormatKHR {
+    format: u32,
+    color_space: u32,
+}
+
+#[repr(C)]
+struct VkSwapchainCreateInfoKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    surface: VkSurfaceKHR,
+    min_image_count: u32,
+    image_format: u32,
+    image_color_space: u32,
+    image_extent: VkExtent2D,
+    image_array_layers: u32,
+    image_usage: u32,
+    image_sharing_mode: u32,
+    queue_family_index_count: u32,
+    p_queue_family_indices: *const u32,
+    pre_transform: u32,
+    composite_alpha: u32,
+    present_mode: u32,
+    clipped: VkBool32,
+    old_swapchain: VkSwapchainKHR,
+}
+
+#[repr(C)]
+struct VkPresentInfoKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    wait_semaphore_count: u32,
+    p_wait_semaphores: *const VkSemaphore,
+    swapchain_count: u32,
+    p_swapchains: *const VkSwapchainKHR,
+    p_image_indices: *const u32,
+    p_results: *mut VkResult,
+}
+
+#[repr(C)]
+struct VkSemaphoreCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+}
+
+#[repr(C)]
+struct VkFenceCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+}
+
+type PfnCreateWin32SurfaceKHR = unsafe extern "system" fn(
+    VkInstance,
+    *const VkWin32SurfaceCreateInfoKHR,
+    *const c_void,
+    *mut VkSurfaceKHR,
+) -> VkResult;
+type PfnDestroySurfaceKHR = unsafe extern "system" fn(VkInstance, VkSurfaceKHR, *const c_void);
+type PfnGetPhysicalDeviceSurfaceSupportKHR =
+    unsafe extern "system" fn(VkPhysicalDevice, u32, VkSurfaceKHR, *mut VkBool32) -> VkResult;
+type PfnGetPhysicalDeviceSurfaceCapabilitiesKHR = unsafe extern "system" fn(
+    VkPhysicalDevice,
+    VkSurfaceKHR,
+    *mut VkSurfaceCapabilitiesKHR,
+) -> VkResult;
+type PfnGetPhysicalDeviceSurfaceFormatsKHR = unsafe extern "system" fn(
+    VkPhysicalDevice,
+    VkSurfaceKHR,
+    *mut u32,
+    *mut VkSurfaceFormatKHR,
+) -> VkResult;
+type PfnCreateSwapchainKHR = unsafe extern "system" fn(
+    VkDevice,
+    *const VkSwapchainCreateInfoKHR,
+    *const c_void,
+    *mut VkSwapchainKHR,
+) -> VkResult;
+type PfnDestroySwapchainKHR = unsafe extern "system" fn(VkDevice, VkSwapchainKHR, *const c_void);
+type PfnGetSwapchainImagesKHR =
+    unsafe extern "system" fn(VkDevice, VkSwapchainKHR, *mut u32, *mut VkImage) -> VkResult;
+type PfnAcquireNextImageKHR = unsafe extern "system" fn(
+    VkDevice,
+    VkSwapchainKHR,
+    u64,
+    VkSemaphore,
+    VkFence,
+    *mut u32,
+) -> VkResult;
+type PfnQueuePresentKHR = unsafe extern "system" fn(VkQueue, *const VkPresentInfoKHR) -> VkResult;
+type PfnCreateSemaphore = unsafe extern "system" fn(
+    VkDevice,
+    *const VkSemaphoreCreateInfo,
+    *const c_void,
+    *mut VkSemaphore,
+) -> VkResult;
+type PfnDestroySemaphore = unsafe extern "system" fn(VkDevice, VkSemaphore, *const c_void);
+type PfnCreateFence = unsafe extern "system" fn(
+    VkDevice,
+    *const VkFenceCreateInfo,
+    *const c_void,
+    *mut VkFence,
+) -> VkResult;
+type PfnDestroyFence = unsafe extern "system" fn(VkDevice, VkFence, *const c_void);
+type PfnWaitForFences =
+    unsafe extern "system" fn(VkDevice, u32, *const VkFence, VkBool32, u64) -> VkResult;
+type PfnResetFences = unsafe extern "system" fn(VkDevice, u32, *const VkFence) -> VkResult;
+type PfnDeviceWaitIdle = unsafe extern "system" fn(VkDevice) -> VkResult;
+
+struct WsiFns {
+    create_win32_surface: Option<PfnCreateWin32SurfaceKHR>,
+    destroy_surface: PfnDestroySurfaceKHR,
+    get_surface_support: PfnGetPhysicalDeviceSurfaceSupportKHR,
+    get_surface_capabilities: PfnGetPhysicalDeviceSurfaceCapabilitiesKHR,
+    get_surface_formats: PfnGetPhysicalDeviceSurfaceFormatsKHR,
+    create_swapchain: PfnCreateSwapchainKHR,
+    destroy_swapchain: PfnDestroySwapchainKHR,
+    get_swapchain_images: PfnGetSwapchainImagesKHR,
+    acquire_next_image: PfnAcquireNextImageKHR,
+    queue_present: PfnQueuePresentKHR,
+    create_semaphore: PfnCreateSemaphore,
+    destroy_semaphore: PfnDestroySemaphore,
+    create_fence: PfnCreateFence,
+    destroy_fence: PfnDestroyFence,
+    wait_for_fences: PfnWaitForFences,
+    reset_fences: PfnResetFences,
+    device_wait_idle: PfnDeviceWaitIdle,
+}
+
+/// A live Vulkan WSI swapchain bound to a native OS window surface.
+/// Destroyed cleanly via [`VulkanContext::destroy_swapchain`] before closing
+/// the owning native window.
+pub struct VulkanSwapchain {
+    surface: VkSurfaceKHR,
+    swapchain: VkSwapchainKHR,
+    width: u32,
+    height: u32,
+    render_pass: VkRenderPass,
+    image_views: Vec<VkImageView>,
+    framebuffers: Vec<VkFramebuffer>,
+    image_available: VkSemaphore,
+    render_finished: VkSemaphore,
+    in_flight_fence: VkFence,
+}
+
+impl VulkanSwapchain {
+    /// Width of the swapchain images in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height of the swapchain images in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+}
+
 /// Live Vulkan 1.1+ compute context.
 pub struct VulkanContext {
     _lib: loader::Lib,
     instance: VkInstance,
+    physical_device: VkPhysicalDevice,
+    queue_family_index: u32,
     device: VkDevice,
     queue: VkQueue,
     command_pool: VkCommandPool,
@@ -1121,6 +1329,7 @@ pub struct VulkanContext {
     queue_submit: PfnQueueSubmit,
     queue_wait_idle: PfnQueueWaitIdle,
     graphics: Option<GraphicsFns>,
+    wsi: Option<WsiFns>,
 }
 
 struct InstanceGuard(Option<(VkInstance, PfnDestroyInstance)>);
@@ -1157,6 +1366,17 @@ impl VulkanContext {
     /// Attempts to initialize a Vulkan 1.1 compute device.
     /// Returns `None` on platforms without Vulkan or when no ICD is present.
     pub fn new() -> Option<Self> {
+        Self::new_with_wsi(false)
+    }
+
+    /// Attempts to initialize a Vulkan 1.1 device with WSI surface and
+    /// `VK_KHR_swapchain` presentation extensions enabled (`VK_KHR_surface` +
+    /// `VK_KHR_win32_surface` on Windows).
+    pub fn new_for_presentation() -> Option<Self> {
+        Self::new_with_wsi(true)
+    }
+
+    fn new_with_wsi(enable_wsi: bool) -> Option<Self> {
         let lib = loader::Lib::open()?;
         let get_inst_raw = lib.symbol(c"vkGetInstanceProcAddr");
         if get_inst_raw.is_null() {
@@ -1180,6 +1400,8 @@ impl VulkanContext {
             engine_version: 1,
             api_version: VK_API_VERSION_1_1,
         };
+        let wsi_exts: [*const c_char; 2] =
+            [c"VK_KHR_surface".as_ptr(), c"VK_KHR_win32_surface".as_ptr()];
         let inst_info = VkInstanceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
             p_next: ptr::null(),
@@ -1187,8 +1409,12 @@ impl VulkanContext {
             p_application_info: &app_info,
             enabled_layer_count: 0,
             pp_enabled_layer_names: ptr::null(),
-            enabled_extension_count: 0,
-            pp_enabled_extension_names: ptr::null(),
+            enabled_extension_count: if enable_wsi { wsi_exts.len() as u32 } else { 0 },
+            pp_enabled_extension_names: if enable_wsi {
+                wsi_exts.as_ptr()
+            } else {
+                ptr::null()
+            },
         };
 
         let mut instance: VkInstance = ptr::null_mut();
@@ -1207,7 +1433,7 @@ impl VulkanContext {
 
         // `lib` is moved into `init_device` and lives longer than `InstanceGuard`,
         // ensuring `vkDestroyInstance` never runs after `dlclose`/`FreeLibrary`.
-        Self::init_device(lib, instance, get_inst_proc, destroy_instance)
+        Self::init_device(lib, instance, get_inst_proc, destroy_instance, enable_wsi)
     }
 
     fn init_device(
@@ -1215,6 +1441,7 @@ impl VulkanContext {
         instance: VkInstance,
         get_inst_proc: PfnGetInstanceProcAddr,
         destroy_instance: PfnDestroyInstance,
+        enable_wsi: bool,
     ) -> Option<Self> {
         let mut inst_guard = InstanceGuard(Some((instance, destroy_instance)));
         let enum_phys = load_inst_fn!(
@@ -1311,6 +1538,7 @@ impl VulkanContext {
             queue_count: 1,
             p_queue_priorities: &priority,
         };
+        let swapchain_ext = [c"VK_KHR_swapchain".as_ptr()];
         let dev_info = VkDeviceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             p_next: ptr::null(),
@@ -1319,8 +1547,12 @@ impl VulkanContext {
             p_queue_create_infos: &queue_info,
             enabled_layer_count: 0,
             pp_enabled_layer_names: ptr::null(),
-            enabled_extension_count: 0,
-            pp_enabled_extension_names: ptr::null(),
+            enabled_extension_count: if enable_wsi { 1 } else { 0 },
+            pp_enabled_extension_names: if enable_wsi {
+                swapchain_ext.as_ptr()
+            } else {
+                ptr::null()
+            },
             p_enabled_features: &enabled_features,
         };
         let mut device: VkDevice = ptr::null_mut();
@@ -1608,6 +1840,116 @@ impl VulkanContext {
             None
         };
 
+        let wsi = if enable_wsi && graphics.is_some() {
+            (|| -> Option<WsiFns> {
+                let create_win32_surface = unsafe {
+                    get_inst_proc(instance, c"vkCreateWin32SurfaceKHR".as_ptr())
+                        .map(|f| std::mem::transmute::<PfnVoid, PfnCreateWin32SurfaceKHR>(f))
+                };
+                Some(WsiFns {
+                    create_win32_surface,
+                    destroy_surface: load_inst_fn!(
+                        get_inst_proc,
+                        instance,
+                        c"vkDestroySurfaceKHR",
+                        PfnDestroySurfaceKHR
+                    ),
+                    get_surface_support: load_inst_fn!(
+                        get_inst_proc,
+                        instance,
+                        c"vkGetPhysicalDeviceSurfaceSupportKHR",
+                        PfnGetPhysicalDeviceSurfaceSupportKHR
+                    ),
+                    get_surface_capabilities: load_inst_fn!(
+                        get_inst_proc,
+                        instance,
+                        c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
+                        PfnGetPhysicalDeviceSurfaceCapabilitiesKHR
+                    ),
+                    get_surface_formats: load_inst_fn!(
+                        get_inst_proc,
+                        instance,
+                        c"vkGetPhysicalDeviceSurfaceFormatsKHR",
+                        PfnGetPhysicalDeviceSurfaceFormatsKHR
+                    ),
+                    create_swapchain: load_dev_fn!(
+                        get_dev_proc,
+                        device,
+                        c"vkCreateSwapchainKHR",
+                        PfnCreateSwapchainKHR
+                    ),
+                    destroy_swapchain: load_dev_fn!(
+                        get_dev_proc,
+                        device,
+                        c"vkDestroySwapchainKHR",
+                        PfnDestroySwapchainKHR
+                    ),
+                    get_swapchain_images: load_dev_fn!(
+                        get_dev_proc,
+                        device,
+                        c"vkGetSwapchainImagesKHR",
+                        PfnGetSwapchainImagesKHR
+                    ),
+                    acquire_next_image: load_dev_fn!(
+                        get_dev_proc,
+                        device,
+                        c"vkAcquireNextImageKHR",
+                        PfnAcquireNextImageKHR
+                    ),
+                    queue_present: load_dev_fn!(
+                        get_dev_proc,
+                        device,
+                        c"vkQueuePresentKHR",
+                        PfnQueuePresentKHR
+                    ),
+                    create_semaphore: load_dev_fn!(
+                        get_dev_proc,
+                        device,
+                        c"vkCreateSemaphore",
+                        PfnCreateSemaphore
+                    ),
+                    destroy_semaphore: load_dev_fn!(
+                        get_dev_proc,
+                        device,
+                        c"vkDestroySemaphore",
+                        PfnDestroySemaphore
+                    ),
+                    create_fence: load_dev_fn!(
+                        get_dev_proc,
+                        device,
+                        c"vkCreateFence",
+                        PfnCreateFence
+                    ),
+                    destroy_fence: load_dev_fn!(
+                        get_dev_proc,
+                        device,
+                        c"vkDestroyFence",
+                        PfnDestroyFence
+                    ),
+                    wait_for_fences: load_dev_fn!(
+                        get_dev_proc,
+                        device,
+                        c"vkWaitForFences",
+                        PfnWaitForFences
+                    ),
+                    reset_fences: load_dev_fn!(
+                        get_dev_proc,
+                        device,
+                        c"vkResetFences",
+                        PfnResetFences
+                    ),
+                    device_wait_idle: load_dev_fn!(
+                        get_dev_proc,
+                        device,
+                        c"vkDeviceWaitIdle",
+                        PfnDeviceWaitIdle
+                    ),
+                })
+            })()
+        } else {
+            None
+        };
+
         // All handles and function pointers are initialized; disarm cleanup guards.
         pool_guard.0 = None;
         dev_guard.0 = None;
@@ -1616,6 +1958,8 @@ impl VulkanContext {
         Some(Self {
             _lib: lib,
             instance,
+            physical_device: phys_dev,
+            queue_family_index,
             device,
             queue,
             command_pool,
@@ -1657,7 +2001,13 @@ impl VulkanContext {
             queue_submit,
             queue_wait_idle,
             graphics,
+            wsi,
         })
+    }
+
+    /// Whether the Vulkan device supports WSI swapchain presentation.
+    pub fn supports_presentation(&self) -> bool {
+        self.wsi.is_some()
     }
 
     /// Whether the Vulkan device supports headless graphics rendering.
@@ -3096,6 +3446,1058 @@ impl VulkanContext {
         }
 
         result
+    }
+
+    /// Creates a `VK_KHR_win32_surface` and `VK_KHR_swapchain` bound to a
+    /// Win32 `HINSTANCE` and `HWND`.
+    ///
+    /// # Safety
+    /// `hinstance` and `hwnd` must be valid Win32 handles that outlive the
+    /// returned [`VulkanSwapchain`].
+    pub unsafe fn create_win32_swapchain(
+        &self,
+        hinstance: *mut c_void,
+        hwnd: *mut c_void,
+        width: u32,
+        height: u32,
+    ) -> Result<VulkanSwapchain, String> {
+        let wsi = self
+            .wsi
+            .as_ref()
+            .ok_or_else(|| "Vulkan context was not created with WSI presentation".to_string())?;
+        let create_w32 = wsi
+            .create_win32_surface
+            .ok_or_else(|| "VK_KHR_win32_surface is not available".to_string())?;
+        let info = VkWin32SurfaceCreateInfoKHR {
+            s_type: VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
+            p_next: ptr::null(),
+            flags: 0,
+            hinstance,
+            hwnd,
+        };
+        let mut vk_surface: VkSurfaceKHR = 0;
+        let res = unsafe { create_w32(self.instance, &info, ptr::null(), &mut vk_surface) };
+        if res != VK_SUCCESS || vk_surface == 0 {
+            return Err(format!("vkCreateWin32SurfaceKHR failed: {res}"));
+        }
+        self.create_swapchain_for_surface(vk_surface, width, height)
+    }
+
+    fn create_swapchain_for_surface(
+        &self,
+        surface: VkSurfaceKHR,
+        requested_width: u32,
+        requested_height: u32,
+    ) -> Result<VulkanSwapchain, String> {
+        let wsi = self
+            .wsi
+            .as_ref()
+            .ok_or_else(|| "Vulkan WSI not initialized".to_string())?;
+        let gfx = self
+            .graphics
+            .as_ref()
+            .ok_or_else(|| "Vulkan graphics not initialized".to_string())?;
+
+        let destroy_surf = || unsafe {
+            (wsi.destroy_surface)(self.instance, surface, ptr::null());
+        };
+
+        let mut supported: VkBool32 = 0;
+        let res = unsafe {
+            (wsi.get_surface_support)(
+                self.physical_device,
+                self.queue_family_index,
+                surface,
+                &mut supported,
+            )
+        };
+        if res != VK_SUCCESS || supported == 0 {
+            destroy_surf();
+            return Err("Vulkan queue family does not support surface presentation".to_string());
+        }
+
+        let mut caps = VkSurfaceCapabilitiesKHR::default();
+        let res =
+            unsafe { (wsi.get_surface_capabilities)(self.physical_device, surface, &mut caps) };
+        if res != VK_SUCCESS {
+            destroy_surf();
+            return Err(format!(
+                "vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed: {res}"
+            ));
+        }
+
+        let mut fmt_count: u32 = 0;
+        let _ = unsafe {
+            (wsi.get_surface_formats)(
+                self.physical_device,
+                surface,
+                &mut fmt_count,
+                ptr::null_mut(),
+            )
+        };
+        let mut formats = vec![VkSurfaceFormatKHR::default(); fmt_count as usize];
+        if fmt_count > 0 {
+            let _ = unsafe {
+                (wsi.get_surface_formats)(
+                    self.physical_device,
+                    surface,
+                    &mut fmt_count,
+                    formats.as_mut_ptr(),
+                )
+            };
+        }
+        let chosen_fmt = formats
+            .iter()
+            .copied()
+            .find(|f| {
+                (f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM)
+                    && f.color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
+            })
+            .or_else(|| formats.first().copied())
+            .unwrap_or(VkSurfaceFormatKHR {
+                format: VK_FORMAT_B8G8R8A8_UNORM,
+                color_space: VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+            });
+
+        let width = if caps.current_extent.width != u32::MAX && caps.current_extent.width > 0 {
+            caps.current_extent.width
+        } else {
+            requested_width
+                .max(caps.min_image_extent.width.max(1))
+                .min(caps.max_image_extent.width.max(1))
+        };
+        let height = if caps.current_extent.height != u32::MAX && caps.current_extent.height > 0 {
+            caps.current_extent.height
+        } else {
+            requested_height
+                .max(caps.min_image_extent.height.max(1))
+                .min(caps.max_image_extent.height.max(1))
+        };
+
+        let mut image_count = caps.min_image_count.saturating_add(1).max(2);
+        if caps.max_image_count > 0 && image_count > caps.max_image_count {
+            image_count = caps.max_image_count;
+        }
+        let pre_transform = if caps.current_transform != 0 {
+            caps.current_transform
+        } else {
+            VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+        };
+
+        let composite_alpha = [
+            VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+            VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+            VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
+            VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+        ]
+        .into_iter()
+        .find(|&bit| (caps.supported_composite_alpha & bit) != 0)
+        .unwrap_or(VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
+
+        let sc_info = VkSwapchainCreateInfoKHR {
+            s_type: VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+            p_next: ptr::null(),
+            flags: 0,
+            surface,
+            min_image_count: image_count,
+            image_format: chosen_fmt.format,
+            image_color_space: chosen_fmt.color_space,
+            image_extent: VkExtent2D { width, height },
+            image_array_layers: 1,
+            image_usage: VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            image_sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            p_queue_family_indices: ptr::null(),
+            pre_transform,
+            composite_alpha,
+            present_mode: VK_PRESENT_MODE_FIFO_KHR,
+            clipped: 1,
+            old_swapchain: 0,
+        };
+        let mut swapchain: VkSwapchainKHR = 0;
+        let res =
+            unsafe { (wsi.create_swapchain)(self.device, &sc_info, ptr::null(), &mut swapchain) };
+        if res != VK_SUCCESS || swapchain == 0 {
+            destroy_surf();
+            return Err(format!("vkCreateSwapchainKHR failed: {res}"));
+        }
+
+        let mut sc = VulkanSwapchain {
+            surface,
+            swapchain,
+            width,
+            height,
+            render_pass: 0,
+            image_views: Vec::new(),
+            framebuffers: Vec::new(),
+            image_available: 0,
+            render_finished: 0,
+            in_flight_fence: 0,
+        };
+
+        let init_res: Result<(), String> = (|| {
+            let mut sc_img_count: u32 = 0;
+            let res = unsafe {
+                (wsi.get_swapchain_images)(
+                    self.device,
+                    swapchain,
+                    &mut sc_img_count,
+                    ptr::null_mut(),
+                )
+            };
+            if res != VK_SUCCESS || sc_img_count == 0 {
+                return Err(format!("vkGetSwapchainImagesKHR count failed: {res}"));
+            }
+            let mut images = vec![0u64; sc_img_count as usize];
+            let res = unsafe {
+                (wsi.get_swapchain_images)(
+                    self.device,
+                    swapchain,
+                    &mut sc_img_count,
+                    images.as_mut_ptr(),
+                )
+            };
+            if res != VK_SUCCESS {
+                return Err(format!("vkGetSwapchainImagesKHR failed: {res}"));
+            }
+
+            let attachment = VkAttachmentDescription {
+                flags: 0,
+                format: chosen_fmt.format,
+                samples: VK_SAMPLE_COUNT_1_BIT,
+                load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+                store_op: VK_ATTACHMENT_STORE_OP_STORE,
+                stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+                final_layout: VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            };
+            let color_ref = VkAttachmentReference {
+                attachment: 0,
+                layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            };
+            let subpass = VkSubpassDescription {
+                flags: 0,
+                pipeline_bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
+                input_attachment_count: 0,
+                p_input_attachments: ptr::null(),
+                color_attachment_count: 1,
+                p_color_attachments: &color_ref,
+                p_resolve_attachments: ptr::null(),
+                p_depth_stencil_attachment: ptr::null(),
+                preserve_attachment_count: 0,
+                p_preserve_attachments: ptr::null(),
+            };
+            let dependency = VkSubpassDependency {
+                src_subpass: u32::MAX,
+                dst_subpass: 0,
+                src_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                dst_stage_mask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                src_access_mask: 0,
+                dst_access_mask: VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                dependency_flags: 0,
+            };
+            let rp_info = VkRenderPassCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                attachment_count: 1,
+                p_attachments: &attachment,
+                subpass_count: 1,
+                p_subpasses: &subpass,
+                dependency_count: 1,
+                p_dependencies: &dependency,
+            };
+            let res = unsafe {
+                (gfx.create_render_pass)(self.device, &rp_info, ptr::null(), &mut sc.render_pass)
+            };
+            if res != VK_SUCCESS {
+                return Err(format!("vkCreateRenderPass (swapchain) failed: {res}"));
+            }
+
+            for img in images {
+                let view_info = VkImageViewCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    image: img,
+                    view_type: VK_IMAGE_VIEW_TYPE_2D,
+                    format: chosen_fmt.format,
+                    components: VkComponentMapping::default(),
+                    subresource_range: VkImageSubresourceRange {
+                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                };
+                let mut view: VkImageView = 0;
+                let res = unsafe {
+                    (gfx.create_image_view)(self.device, &view_info, ptr::null(), &mut view)
+                };
+                if res != VK_SUCCESS {
+                    return Err(format!("vkCreateImageView (swapchain) failed: {res}"));
+                }
+                sc.image_views.push(view);
+
+                let fb_info = VkFramebufferCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    render_pass: sc.render_pass,
+                    attachment_count: 1,
+                    p_attachments: &view,
+                    width,
+                    height,
+                    layers: 1,
+                };
+                let mut fb: VkFramebuffer = 0;
+                let res = unsafe {
+                    (gfx.create_framebuffer)(self.device, &fb_info, ptr::null(), &mut fb)
+                };
+                if res != VK_SUCCESS {
+                    return Err(format!("vkCreateFramebuffer (swapchain) failed: {res}"));
+                }
+                sc.framebuffers.push(fb);
+            }
+
+            let sem_info = VkSemaphoreCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+            };
+            let res = unsafe {
+                (wsi.create_semaphore)(self.device, &sem_info, ptr::null(), &mut sc.image_available)
+            };
+            if res != VK_SUCCESS {
+                return Err(format!("vkCreateSemaphore (image_available) failed: {res}"));
+            }
+            let res = unsafe {
+                (wsi.create_semaphore)(self.device, &sem_info, ptr::null(), &mut sc.render_finished)
+            };
+            if res != VK_SUCCESS {
+                return Err(format!("vkCreateSemaphore (render_finished) failed: {res}"));
+            }
+            let fence_info = VkFenceCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: VK_FENCE_CREATE_SIGNALED_BIT,
+            };
+            let res = unsafe {
+                (wsi.create_fence)(
+                    self.device,
+                    &fence_info,
+                    ptr::null(),
+                    &mut sc.in_flight_fence,
+                )
+            };
+            if res != VK_SUCCESS {
+                return Err(format!("vkCreateFence failed: {res}"));
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = init_res {
+            self.destroy_swapchain(sc);
+            return Err(e);
+        }
+        Ok(sc)
+    }
+
+    /// Acquires the next image from `swapchain`, clears it to `clear_color`,
+    /// executes `draws`, submits to the graphics queue, and presents the image.
+    pub fn present_frame(
+        &mut self,
+        swapchain: &VulkanSwapchain,
+        clear_color: [f32; 4],
+        draws: &[OffscreenDraw<'_>],
+    ) -> Result<(), String> {
+        let wsi = self
+            .wsi
+            .as_ref()
+            .ok_or_else(|| "Vulkan WSI not initialized".to_string())?;
+        let gfx = self
+            .graphics
+            .as_ref()
+            .ok_or_else(|| "Vulkan graphics not initialized".to_string())?;
+
+        let wait_for_fences = wsi.wait_for_fences;
+        let reset_fences = wsi.reset_fences;
+        let acquire_next_image = wsi.acquire_next_image;
+        let queue_present = wsi.queue_present;
+        let create_graphics_pipelines = gfx.create_graphics_pipelines;
+        let cmd_begin_render_pass = gfx.cmd_begin_render_pass;
+        let cmd_end_render_pass = gfx.cmd_end_render_pass;
+        let cmd_bind_vertex_buffers = gfx.cmd_bind_vertex_buffers;
+        let cmd_draw = gfx.cmd_draw;
+
+        let res =
+            unsafe { wait_for_fences(self.device, 1, &swapchain.in_flight_fence, 1, u64::MAX) };
+        if res != VK_SUCCESS {
+            return Err(format!("vkWaitForFences failed: {res}"));
+        }
+
+        let mut image_index: u32 = 0;
+        let res = unsafe {
+            acquire_next_image(
+                self.device,
+                swapchain.swapchain,
+                u64::MAX,
+                swapchain.image_available,
+                0,
+                &mut image_index,
+            )
+        };
+        if res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR {
+            return Err(format!("vkAcquireNextImageKHR failed: {res}"));
+        }
+        let fb = *swapchain
+            .framebuffers
+            .get(image_index as usize)
+            .ok_or_else(|| format!("swapchain image index {image_index} out of bounds"))?;
+
+        struct PreparedDraw {
+            vs_mod: VkShaderModule,
+            fs_mod: VkShaderModule,
+            desc_layout: VkDescriptorSetLayout,
+            desc_pool: VkDescriptorPool,
+            desc_set: VkDescriptorSet,
+            pipe_layout: VkPipelineLayout,
+            pipeline: VkPipeline,
+            vertex_buf: VulkanBuffer,
+            uniform_buf: Option<VulkanBuffer>,
+            vertex_count: u32,
+        }
+
+        let mut prepared: Vec<PreparedDraw> = Vec::with_capacity(draws.len());
+        let mut cmd_buf: VkCommandBuffer = ptr::null_mut();
+        let mut submitted = false;
+
+        let result: Result<(), String> = (|| {
+            for draw in draws {
+                let spec = &draw.pipeline.spec;
+                let vs_info = VkShaderModuleCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    code_size: draw.pipeline.vertex_words.len() * 4,
+                    p_code: draw.pipeline.vertex_words.as_ptr(),
+                };
+                let mut vs_mod: VkShaderModule = 0;
+                let res = unsafe {
+                    (self.create_shader_module)(self.device, &vs_info, ptr::null(), &mut vs_mod)
+                };
+                if res != VK_SUCCESS {
+                    return Err(format!("vkCreateShaderModule (vertex) failed: {res}"));
+                }
+
+                let fs_info = VkShaderModuleCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    code_size: draw.pipeline.fragment_words.len() * 4,
+                    p_code: draw.pipeline.fragment_words.as_ptr(),
+                };
+                let mut fs_mod: VkShaderModule = 0;
+                let res = unsafe {
+                    (self.create_shader_module)(self.device, &fs_info, ptr::null(), &mut fs_mod)
+                };
+                if res != VK_SUCCESS {
+                    unsafe { (self.destroy_shader_module)(self.device, vs_mod, ptr::null()) };
+                    return Err(format!("vkCreateShaderModule (fragment) failed: {res}"));
+                }
+
+                let has_uniforms = !spec.uniform_fields.is_empty();
+                let mut desc_layout: VkDescriptorSetLayout = 0;
+                let mut desc_pool: VkDescriptorPool = 0;
+                let mut desc_set: VkDescriptorSet = 0;
+                let mut uniform_buf: Option<VulkanBuffer> = None;
+
+                if has_uniforms {
+                    let binding = VkDescriptorSetLayoutBinding {
+                        binding: 0,
+                        descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                        descriptor_count: 1,
+                        stage_flags: VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                        p_immutable_samplers: ptr::null(),
+                    };
+                    let dsl_info = VkDescriptorSetLayoutCreateInfo {
+                        s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                        p_next: ptr::null(),
+                        flags: 0,
+                        binding_count: 1,
+                        p_bindings: &binding,
+                    };
+                    let res = unsafe {
+                        (self.create_descriptor_set_layout)(
+                            self.device,
+                            &dsl_info,
+                            ptr::null(),
+                            &mut desc_layout,
+                        )
+                    };
+                    if res != VK_SUCCESS {
+                        unsafe {
+                            (self.destroy_shader_module)(self.device, fs_mod, ptr::null());
+                            (self.destroy_shader_module)(self.device, vs_mod, ptr::null());
+                        }
+                        return Err(format!("vkCreateDescriptorSetLayout failed: {res}"));
+                    }
+
+                    let pool_size = VkDescriptorPoolSize {
+                        ty: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                        descriptor_count: 1,
+                    };
+                    let dp_info = VkDescriptorPoolCreateInfo {
+                        s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                        p_next: ptr::null(),
+                        flags: 0,
+                        max_sets: 1,
+                        pool_size_count: 1,
+                        p_pool_sizes: &pool_size,
+                    };
+                    let res = unsafe {
+                        (self.create_descriptor_pool)(
+                            self.device,
+                            &dp_info,
+                            ptr::null(),
+                            &mut desc_pool,
+                        )
+                    };
+                    if res != VK_SUCCESS {
+                        unsafe {
+                            (self.destroy_descriptor_set_layout)(
+                                self.device,
+                                desc_layout,
+                                ptr::null(),
+                            );
+                            (self.destroy_shader_module)(self.device, fs_mod, ptr::null());
+                            (self.destroy_shader_module)(self.device, vs_mod, ptr::null());
+                        }
+                        return Err(format!("vkCreateDescriptorPool failed: {res}"));
+                    }
+
+                    let ds_alloc = VkDescriptorSetAllocateInfo {
+                        s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                        p_next: ptr::null(),
+                        descriptor_pool: desc_pool,
+                        descriptor_set_count: 1,
+                        p_set_layouts: &desc_layout,
+                    };
+                    let res = unsafe {
+                        (self.allocate_descriptor_sets)(self.device, &ds_alloc, &mut desc_set)
+                    };
+                    if res != VK_SUCCESS {
+                        unsafe {
+                            (self.destroy_descriptor_pool)(self.device, desc_pool, ptr::null());
+                            (self.destroy_descriptor_set_layout)(
+                                self.device,
+                                desc_layout,
+                                ptr::null(),
+                            );
+                            (self.destroy_shader_module)(self.device, fs_mod, ptr::null());
+                            (self.destroy_shader_module)(self.device, vs_mod, ptr::null());
+                        }
+                        return Err(format!("vkAllocateDescriptorSets failed: {res}"));
+                    }
+
+                    let mut ubo_data = draw.uniform_bytes.to_vec();
+                    let min_len = (spec.uniform_size as usize).max(16);
+                    if ubo_data.len() < min_len {
+                        ubo_data.resize(min_len, 0);
+                    }
+                    let ubo = match self
+                        .upload_with_usage(&ubo_data, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+                    {
+                        Ok(b) => b,
+                        Err(e) => {
+                            unsafe {
+                                (self.destroy_descriptor_pool)(self.device, desc_pool, ptr::null());
+                                (self.destroy_descriptor_set_layout)(
+                                    self.device,
+                                    desc_layout,
+                                    ptr::null(),
+                                );
+                                (self.destroy_shader_module)(self.device, fs_mod, ptr::null());
+                                (self.destroy_shader_module)(self.device, vs_mod, ptr::null());
+                            }
+                            return Err(e);
+                        }
+                    };
+                    let buf_info = VkDescriptorBufferInfo {
+                        buffer: ubo.buffer,
+                        offset: 0,
+                        range: VK_WHOLE_SIZE,
+                    };
+                    let write = VkWriteDescriptorSet {
+                        s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                        p_next: ptr::null(),
+                        dst_set: desc_set,
+                        dst_binding: 0,
+                        dst_array_element: 0,
+                        descriptor_count: 1,
+                        descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                        p_image_info: ptr::null(),
+                        p_buffer_info: &buf_info,
+                        p_texel_buffer_view: ptr::null(),
+                    };
+                    unsafe {
+                        (self.update_descriptor_sets)(self.device, 1, &write, 0, ptr::null());
+                    }
+                    uniform_buf = Some(ubo);
+                }
+
+                let pl_info = VkPipelineLayoutCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    set_layout_count: u32::from(has_uniforms),
+                    p_set_layouts: if has_uniforms {
+                        &desc_layout
+                    } else {
+                        ptr::null()
+                    },
+                    push_constant_range_count: 0,
+                    p_push_constant_ranges: ptr::null(),
+                };
+                let mut pipe_layout: VkPipelineLayout = 0;
+                let res = unsafe {
+                    (self.create_pipeline_layout)(
+                        self.device,
+                        &pl_info,
+                        ptr::null(),
+                        &mut pipe_layout,
+                    )
+                };
+                if res != VK_SUCCESS {
+                    if let Some(ubo) = uniform_buf {
+                        self.destroy_buffer(ubo);
+                    }
+                    unsafe {
+                        if desc_pool != 0 {
+                            (self.destroy_descriptor_pool)(self.device, desc_pool, ptr::null());
+                        }
+                        if desc_layout != 0 {
+                            (self.destroy_descriptor_set_layout)(
+                                self.device,
+                                desc_layout,
+                                ptr::null(),
+                            );
+                        }
+                        (self.destroy_shader_module)(self.device, fs_mod, ptr::null());
+                        (self.destroy_shader_module)(self.device, vs_mod, ptr::null());
+                    }
+                    return Err(format!("vkCreatePipelineLayout failed: {res}"));
+                }
+
+                let stages = [
+                    VkPipelineShaderStageCreateInfo {
+                        s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                        p_next: ptr::null(),
+                        flags: 0,
+                        stage: VK_SHADER_STAGE_VERTEX_BIT,
+                        module: vs_mod,
+                        p_name: c"main".as_ptr(),
+                        p_specialization_info: ptr::null(),
+                    },
+                    VkPipelineShaderStageCreateInfo {
+                        s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                        p_next: ptr::null(),
+                        flags: 0,
+                        stage: VK_SHADER_STAGE_FRAGMENT_BIT,
+                        module: fs_mod,
+                        p_name: c"main".as_ptr(),
+                        p_specialization_info: ptr::null(),
+                    },
+                ];
+                let binding_desc = VkVertexInputBindingDescription {
+                    binding: 0,
+                    stride: spec.vertex_stride,
+                    input_rate: VK_VERTEX_INPUT_RATE_VERTEX,
+                };
+                let attr_descs: Vec<VkVertexInputAttributeDescription> = spec
+                    .vertex_fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| VkVertexInputAttributeDescription {
+                        location: i as u32,
+                        binding: 0,
+                        format: shader_type_vk_format(f.ty),
+                        offset: f.offset,
+                    })
+                    .collect();
+                let vertex_input = VkPipelineVertexInputStateCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    vertex_binding_description_count: u32::from(!attr_descs.is_empty()),
+                    p_vertex_binding_descriptions: if attr_descs.is_empty() {
+                        ptr::null()
+                    } else {
+                        &binding_desc
+                    },
+                    vertex_attribute_description_count: attr_descs.len() as u32,
+                    p_vertex_attribute_descriptions: if attr_descs.is_empty() {
+                        ptr::null()
+                    } else {
+                        attr_descs.as_ptr()
+                    },
+                };
+                let input_assembly = VkPipelineInputAssemblyStateCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    topology: VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+                    primitive_restart_enable: 0,
+                };
+                let viewport = VkViewport {
+                    x: 0.0,
+                    y: swapchain.height as f32,
+                    width: swapchain.width as f32,
+                    height: -(swapchain.height as f32),
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                };
+                let scissor = VkRect2D {
+                    offset: VkOffset2D { x: 0, y: 0 },
+                    extent: VkExtent2D {
+                        width: swapchain.width,
+                        height: swapchain.height,
+                    },
+                };
+                let viewport_state = VkPipelineViewportStateCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    viewport_count: 1,
+                    p_viewports: &viewport,
+                    scissor_count: 1,
+                    p_scissors: &scissor,
+                };
+                let rasterizer = VkPipelineRasterizationStateCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    depth_clamp_enable: 0,
+                    rasterizer_discard_enable: 0,
+                    polygon_mode: VK_POLYGON_MODE_FILL,
+                    cull_mode: VK_CULL_MODE_NONE,
+                    front_face: VK_FRONT_FACE_COUNTER_CLOCKWISE,
+                    depth_bias_enable: 0,
+                    depth_bias_constant_factor: 0.0,
+                    depth_bias_clamp: 0.0,
+                    depth_bias_slope_factor: 0.0,
+                    line_width: 1.0,
+                };
+                let multisample = VkPipelineMultisampleStateCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    rasterization_samples: VK_SAMPLE_COUNT_1_BIT,
+                    sample_shading_enable: 0,
+                    min_sample_shading: 1.0,
+                    p_sample_mask: ptr::null(),
+                    alpha_to_coverage_enable: 0,
+                    alpha_to_one_enable: 0,
+                };
+                let blend_attach = VkPipelineColorBlendAttachmentState {
+                    blend_enable: 0,
+                    src_color_blend_factor: 1,
+                    dst_color_blend_factor: 0,
+                    color_blend_op: 0,
+                    src_alpha_blend_factor: 1,
+                    dst_alpha_blend_factor: 0,
+                    alpha_blend_op: 0,
+                    color_write_mask: VK_COLOR_COMPONENT_RGBA_BITS,
+                };
+                let color_blend = VkPipelineColorBlendStateCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    logic_op_enable: 0,
+                    logic_op: 0,
+                    attachment_count: 1,
+                    p_attachments: &blend_attach,
+                    blend_constants: [0.0; 4],
+                };
+                let gp_info = VkGraphicsPipelineCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    stage_count: 2,
+                    p_stages: stages.as_ptr(),
+                    p_vertex_input_state: &vertex_input,
+                    p_input_assembly_state: &input_assembly,
+                    p_tessellation_state: ptr::null(),
+                    p_viewport_state: &viewport_state,
+                    p_rasterization_state: &rasterizer,
+                    p_multisample_state: &multisample,
+                    p_depth_stencil_state: ptr::null(),
+                    p_color_blend_state: &color_blend,
+                    p_dynamic_state: ptr::null(),
+                    layout: pipe_layout,
+                    render_pass: swapchain.render_pass,
+                    subpass: 0,
+                    base_pipeline_handle: 0,
+                    base_pipeline_index: -1,
+                };
+                let mut pipeline: VkPipeline = 0;
+                let res = unsafe {
+                    create_graphics_pipelines(
+                        self.device,
+                        0,
+                        1,
+                        &gp_info,
+                        ptr::null(),
+                        &mut pipeline,
+                    )
+                };
+                if res != VK_SUCCESS {
+                    if let Some(ubo) = uniform_buf {
+                        self.destroy_buffer(ubo);
+                    }
+                    unsafe {
+                        (self.destroy_pipeline_layout)(self.device, pipe_layout, ptr::null());
+                        if desc_pool != 0 {
+                            (self.destroy_descriptor_pool)(self.device, desc_pool, ptr::null());
+                        }
+                        if desc_layout != 0 {
+                            (self.destroy_descriptor_set_layout)(
+                                self.device,
+                                desc_layout,
+                                ptr::null(),
+                            );
+                        }
+                        (self.destroy_shader_module)(self.device, fs_mod, ptr::null());
+                        (self.destroy_shader_module)(self.device, vs_mod, ptr::null());
+                    }
+                    return Err(format!("vkCreateGraphicsPipelines failed: {res}"));
+                }
+
+                let vertex_buf = match self
+                    .upload_with_usage(draw.vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if let Some(ubo) = uniform_buf {
+                            self.destroy_buffer(ubo);
+                        }
+                        unsafe {
+                            (self.destroy_pipeline)(self.device, pipeline, ptr::null());
+                            (self.destroy_pipeline_layout)(self.device, pipe_layout, ptr::null());
+                            if desc_pool != 0 {
+                                (self.destroy_descriptor_pool)(self.device, desc_pool, ptr::null());
+                            }
+                            if desc_layout != 0 {
+                                (self.destroy_descriptor_set_layout)(
+                                    self.device,
+                                    desc_layout,
+                                    ptr::null(),
+                                );
+                            }
+                            (self.destroy_shader_module)(self.device, fs_mod, ptr::null());
+                            (self.destroy_shader_module)(self.device, vs_mod, ptr::null());
+                        }
+                        return Err(e);
+                    }
+                };
+                prepared.push(PreparedDraw {
+                    vs_mod,
+                    fs_mod,
+                    desc_layout,
+                    desc_pool,
+                    desc_set,
+                    pipe_layout,
+                    pipeline,
+                    vertex_buf,
+                    uniform_buf,
+                    vertex_count: draw.vertex_count,
+                });
+            }
+
+            let cb_alloc = VkCommandBufferAllocateInfo {
+                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                p_next: ptr::null(),
+                command_pool: self.command_pool,
+                level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                command_buffer_count: 1,
+            };
+            let res =
+                unsafe { (self.allocate_command_buffers)(self.device, &cb_alloc, &mut cmd_buf) };
+            if res != VK_SUCCESS {
+                return Err(format!("vkAllocateCommandBuffers failed: {res}"));
+            }
+
+            let begin_info = VkCommandBufferBeginInfo {
+                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                p_next: ptr::null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                p_inheritance_info: ptr::null(),
+            };
+            let res = unsafe { (self.begin_command_buffer)(cmd_buf, &begin_info) };
+            if res != VK_SUCCESS {
+                return Err(format!("vkBeginCommandBuffer failed: {res}"));
+            }
+
+            let clear_val = VkClearValue {
+                color_float32: clear_color,
+            };
+            let rp_begin = VkRenderPassBeginInfo {
+                s_type: VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                p_next: ptr::null(),
+                render_pass: swapchain.render_pass,
+                framebuffer: fb,
+                render_area: VkRect2D {
+                    offset: VkOffset2D { x: 0, y: 0 },
+                    extent: VkExtent2D {
+                        width: swapchain.width,
+                        height: swapchain.height,
+                    },
+                },
+                clear_value_count: 1,
+                p_clear_values: &clear_val,
+            };
+            unsafe {
+                cmd_begin_render_pass(cmd_buf, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+                for pd in &prepared {
+                    (self.cmd_bind_pipeline)(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pd.pipeline);
+                    if pd.desc_set != 0 {
+                        (self.cmd_bind_descriptor_sets)(
+                            cmd_buf,
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            pd.pipe_layout,
+                            0,
+                            1,
+                            &pd.desc_set,
+                            0,
+                            ptr::null(),
+                        );
+                    }
+                    let offset: VkDeviceSize = 0;
+                    cmd_bind_vertex_buffers(cmd_buf, 0, 1, &pd.vertex_buf.buffer, &offset);
+                    cmd_draw(cmd_buf, pd.vertex_count, 1, 0, 0);
+                }
+                cmd_end_render_pass(cmd_buf);
+            }
+
+            let res = unsafe { (self.end_command_buffer)(cmd_buf) };
+            if res != VK_SUCCESS {
+                return Err(format!("vkEndCommandBuffer failed: {res}"));
+            }
+
+            let wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            let submit = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: ptr::null(),
+                wait_semaphore_count: 1,
+                p_wait_semaphores: &swapchain.image_available,
+                p_wait_dst_stage_mask: &wait_stage,
+                command_buffer_count: 1,
+                p_command_buffers: &cmd_buf,
+                signal_semaphore_count: 1,
+                p_signal_semaphores: &swapchain.render_finished,
+            };
+            let res = unsafe { reset_fences(self.device, 1, &swapchain.in_flight_fence) };
+            if res != VK_SUCCESS {
+                return Err(format!("vkResetFences failed: {res}"));
+            }
+            let res =
+                unsafe { (self.queue_submit)(self.queue, 1, &submit, swapchain.in_flight_fence) };
+            if res != VK_SUCCESS {
+                return Err(format!("vkQueueSubmit failed: {res}"));
+            }
+            submitted = true;
+
+            let present_info = VkPresentInfoKHR {
+                s_type: VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+                p_next: ptr::null(),
+                wait_semaphore_count: 1,
+                p_wait_semaphores: &swapchain.render_finished,
+                swapchain_count: 1,
+                p_swapchains: &swapchain.swapchain,
+                p_image_indices: &image_index,
+                p_results: ptr::null_mut(),
+            };
+            let res = unsafe { queue_present(self.queue, &present_info) };
+            if res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR {
+                return Err(format!("vkQueuePresentKHR failed: {res}"));
+            }
+            self.stats.dispatches += 1;
+            Ok(())
+        })();
+
+        // If `vkQueueSubmit` succeeded, wait for the GPU queue to finish before
+        // destroying transient command buffers, pipelines, descriptors, and
+        // vertex/uniform buffers — even if `vkQueuePresentKHR` returned an error.
+        if submitted {
+            let _ = unsafe { (self.queue_wait_idle)(self.queue) };
+        }
+
+        // Release all transient frame resources in reverse order (zero leaks).
+        if !cmd_buf.is_null() {
+            unsafe {
+                (self.free_command_buffers)(self.device, self.command_pool, 1, &cmd_buf);
+            }
+        }
+        for pd in prepared {
+            self.destroy_buffer(pd.vertex_buf);
+            if let Some(ubo) = pd.uniform_buf {
+                self.destroy_buffer(ubo);
+            }
+            unsafe {
+                (self.destroy_pipeline)(self.device, pd.pipeline, ptr::null());
+                (self.destroy_pipeline_layout)(self.device, pd.pipe_layout, ptr::null());
+                if pd.desc_pool != 0 {
+                    (self.destroy_descriptor_pool)(self.device, pd.desc_pool, ptr::null());
+                }
+                if pd.desc_layout != 0 {
+                    (self.destroy_descriptor_set_layout)(self.device, pd.desc_layout, ptr::null());
+                }
+                (self.destroy_shader_module)(self.device, pd.fs_mod, ptr::null());
+                (self.destroy_shader_module)(self.device, pd.vs_mod, ptr::null());
+            }
+        }
+
+        result
+    }
+
+    /// Waits for device idle and releases every swapchain, framebuffer, image
+    /// view, render pass, synchronization object, and surface handle in reverse
+    /// creation order (zero leaks).
+    pub fn destroy_swapchain(&self, swapchain: VulkanSwapchain) {
+        let Some(wsi) = self.wsi.as_ref() else {
+            return;
+        };
+        unsafe {
+            let _ = (wsi.device_wait_idle)(self.device);
+            if swapchain.in_flight_fence != 0 {
+                (wsi.destroy_fence)(self.device, swapchain.in_flight_fence, ptr::null());
+            }
+            if swapchain.render_finished != 0 {
+                (wsi.destroy_semaphore)(self.device, swapchain.render_finished, ptr::null());
+            }
+            if swapchain.image_available != 0 {
+                (wsi.destroy_semaphore)(self.device, swapchain.image_available, ptr::null());
+            }
+            if let Some(gfx) = self.graphics.as_ref() {
+                for fb in swapchain.framebuffers {
+                    (gfx.destroy_framebuffer)(self.device, fb, ptr::null());
+                }
+                for view in swapchain.image_views {
+                    (gfx.destroy_image_view)(self.device, view, ptr::null());
+                }
+                if swapchain.render_pass != 0 {
+                    (gfx.destroy_render_pass)(self.device, swapchain.render_pass, ptr::null());
+                }
+            }
+            if swapchain.swapchain != 0 {
+                (wsi.destroy_swapchain)(self.device, swapchain.swapchain, ptr::null());
+            }
+            if swapchain.surface != 0 {
+                (wsi.destroy_surface)(self.instance, swapchain.surface, ptr::null());
+            }
+        }
     }
 }
 
