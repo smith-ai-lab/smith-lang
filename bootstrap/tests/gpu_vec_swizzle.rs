@@ -30,6 +30,10 @@ pub const ONCE: &[Test] = &[
         "gpu_shader_with_vec3_constructors_operators_convert_and_swizzles",
         gpu_shader_with_vec3_constructors_operators_convert_and_swizzles,
     ),
+    (
+        "vec3_uniform_followed_by_f32_matches_std140_in_spirv_and_msl",
+        vec3_uniform_followed_by_f32_matches_std140_in_spirv_and_msl,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -212,6 +216,12 @@ fn invalid_swizzles_and_swizzle_assignment_refused_at_compile_time() {
             "assign_rgb",
             "use std.gpu (vec3)\nfn f() { mut v = vec3(1.0, 2.0, 3.0)\n  v.rgb = vec3(4.0, 5.0, 6.0) }\nfn main() { f() }\n",
             "read-only",
+        ),
+        // Swizzling on arbitrary user-defined structs is not allowed
+        (
+            "user_struct_swizzle",
+            "struct MyVec {\n  x: f32\n  y: f32\n}\nfn f() { v = MyVec(x: 1.0, y: 2.0)\n  _ = v.xy }\nfn main() { f() }\n",
+            "has no field named `xy`",
         ),
     ];
 
@@ -398,5 +408,81 @@ fn main() <Gpu, Alloc> {
     let msl_src = &msl_pipes[0].source;
     msl::validate_msl_graphics(msl_src)
         .unwrap_or_else(|e| panic!("invalid MSL: {e}\n{msl_src}"));
-    assert!(msl_src.contains("float3"), "expected float3 in MSL:\n{msl_src}");
+    assert!(
+        msl_src.contains("float3"),
+        "expected float3 in MSL:\n{msl_src}"
+    );
+}
+
+fn vec3_uniform_followed_by_f32_matches_std140_in_spirv_and_msl() {
+    let source = r#"use std.gpu (Vec2, Vec3, Vec4, vec2, vec3, vec4)
+use std.gpu
+
+struct Vertex {
+  pos: Vec2
+}
+
+struct Uniforms {
+  tint: Vec3
+  scale: f32
+}
+
+struct Inter {
+  color: Vec3
+}
+
+fn main() <Gpu, Alloc> {
+  verts: [3]Vertex = [
+    Vertex(pos: vec2(0.0, 0.5)),
+    Vertex(pos: vec2(-0.5, -0.5)),
+    Vertex(pos: vec2(0.5, -0.5)),
+  ]
+  tri = gpu.mesh(verts)
+  pipe = gpu.pipeline(
+    vertex: fn(v: Vertex, u: Uniforms) -> (Vec4, Inter) {
+      scaled = v.pos * u.scale
+      clip: Vec4 = Convert.convert(scaled)
+      (clip, Inter(color: u.tint * u.scale))
+    },
+    fragment: fn(inter: Inter, u: Uniforms) -> Vec4 {
+      Convert.convert((inter.color, u.scale))
+    },
+  )
+  _px = gpu.offscreen(8, 8) { frame: mut gpu.Frame ->
+    gpu.clear(mut frame, vec4(0.0, 0.0, 0.0, 1.0))
+    gpu.draw(mut frame, pipe, tri, Uniforms(tint: vec3(0.25, 0.5, 0.75), scale: 1.0))
+  }
+}
+"#;
+
+    let spirv_pipes =
+        emit_gpu_graphics_pipelines(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(spirv_pipes.len(), 1);
+    let pipe = &spirv_pipes[0];
+    assert_eq!(pipe.spec.uniform_fields.len(), 2);
+    assert_eq!(pipe.spec.uniform_fields[0].ty, ShaderType::Vec3);
+    assert_eq!(pipe.spec.uniform_fields[0].offset, 0);
+    assert_eq!(pipe.spec.uniform_fields[1].ty, ShaderType::F32);
+    assert_eq!(pipe.spec.uniform_fields[1].offset, 12);
+    assert_eq!(pipe.spec.uniform_size, 16);
+
+    let vs_summary = spirv::validate_spirv(&pipe.vertex_words)
+        .unwrap_or_else(|e| panic!("invalid vertex SPIR-V: {e}"));
+    assert_eq!(vs_summary.execution_model, ExecutionModel::Vertex);
+    let fs_summary = spirv::validate_spirv(&pipe.fragment_words)
+        .unwrap_or_else(|e| panic!("invalid fragment SPIR-V: {e}"));
+    assert_eq!(fs_summary.execution_model, ExecutionModel::Fragment);
+    validate_with_spirv_val(&pipe.vertex_words, "vec3+f32 uniform vertex");
+    validate_with_spirv_val(&pipe.fragment_words, "vec3+f32 uniform fragment");
+
+    let msl_pipes =
+        emit_gpu_msl_graphics_pipelines(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(msl_pipes.len(), 1);
+    let msl_src = &msl_pipes[0].source;
+    msl::validate_msl_graphics(msl_src)
+        .unwrap_or_else(|e| panic!("invalid MSL: {e}\n{msl_src}"));
+    assert!(
+        msl_src.contains("alignas(16) packed_float3 smith_tint;\n    float smith_scale;"),
+        "expected std140-compatible `alignas(16) packed_float3 smith_tint;` followed by `float smith_scale;` in MSL:\n{msl_src}"
+    );
 }
