@@ -850,7 +850,7 @@ fn parse_file(
         bound_names_allowed: false,
         no_names: None,
         name_bound_ok: false,
-        no_lambda: false,
+        trailing_lambda: TrailingLambda::Allow,
         in_index: false,
         binds: Vec::new(),
         modules: initial_modules.to_vec(),
@@ -1347,8 +1347,10 @@ struct Parser<'a> {
     unbuilt: Vec<Error>,
     /// Whether a `{` after a call opens the body of a construct, as it does
     /// after the value of a `match`, rather than a lambda. Inside
-    /// parentheses and braces it opens a lambda again.
-    no_lambda: bool,
+    /// parentheses and braces it opens a lambda again; in a `loop` header, a
+    /// `{ ... }` is a trailing lambda only when followed by another `{`, `|>`,
+    /// or `invariant`.
+    trailing_lambda: TrailingLambda,
     /// Whether the expression read next is the first part of an index, where
     /// `..` begins a piece and is not a range written as a value.
     in_index: bool,
@@ -1361,6 +1363,19 @@ struct Parser<'a> {
     modules: Vec<(String, String)>,
     /// The names written with the name of one of those before them.
     qualified: Vec<Qualified>,
+}
+
+/// Whether `{` or `fn` after a call begins a trailing lambda argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TrailingLambda {
+    /// A `{` or `fn` after a call opens a trailing lambda.
+    Allow,
+    /// A `{` opens the body of an enclosing construct (`if`, `match`, contract).
+    Deny,
+    /// Inside `loop x in <head> { body }`: `fn` always opens a trailing lambda,
+    /// and `{ ... }` opens a trailing lambda only when followed by another `{`
+    /// on the same line, or by `|>` or `invariant` (possibly across newlines).
+    LoopHeader,
 }
 
 impl Parser<'_> {
@@ -2093,9 +2108,9 @@ impl Parser<'_> {
         close: &'static str,
         item: fn(&mut Self) -> Result<T, Error>,
     ) -> Result<Vec<T>, Error> {
-        let no_lambda = std::mem::replace(&mut self.no_lambda, false);
+        let trailing_lambda = std::mem::replace(&mut self.trailing_lambda, TrailingLambda::Allow);
         let items = self.list_items(close, item);
-        self.no_lambda = no_lambda;
+        self.trailing_lambda = trailing_lambda;
         items
     }
 
@@ -2303,7 +2318,12 @@ impl Parser<'_> {
     /// Parses operands joined by `|>`, which groups to the left and pipes the
     /// left side as the first positional argument of the call on the right.
     pub(super) fn pipe(&mut self) -> Result<Expr, Error> {
-        let mut left = self.fallback()?;
+        let left = self.fallback()?;
+        self.pipe_rest(left)
+    }
+
+    /// Parses any `|> call` stages continuing from `left`.
+    pub(super) fn pipe_rest(&mut self, mut left: Expr) -> Result<Expr, Error> {
         while self.pipe_follows() {
             self.skip_newlines();
             let op_pos = self.pos();
@@ -2334,6 +2354,59 @@ impl Parser<'_> {
             left = Expr::Call(call);
         }
         Ok(left)
+    }
+
+    /// Whether `{` or `fn` at the current position begins a trailing lambda
+    /// argument rather than the body of an enclosing construct.
+    pub(super) fn trailing_lambda_follows(&self) -> bool {
+        match self.trailing_lambda {
+            TrailingLambda::Allow => matches!(self.tok(), Tok::Punct("{") | Tok::Keyword("fn")),
+            TrailingLambda::Deny => false,
+            TrailingLambda::LoopHeader => match self.tok() {
+                Tok::Keyword("fn") => true,
+                Tok::Punct("{") => self.loop_header_brace_is_lambda(),
+                _ => false,
+            },
+        }
+    }
+
+    /// In a `loop x in <head> { body }` header, a `{ ... }` after a call is a
+    /// trailing lambda only when another `{` immediately follows its matching
+    /// `}`, or `|>` / `invariant` follows (possibly across line breaks).
+    fn loop_header_brace_is_lambda(&self) -> bool {
+        let mut depth = 0usize;
+        let mut i = self.at;
+        let after = loop {
+            match self.tokens.get(i).map(|t| &t.tok) {
+                Some(Tok::Punct("{")) => depth += 1,
+                Some(Tok::Punct("}")) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break i + 1;
+                    }
+                }
+                None | Some(Tok::Eof) => return false,
+                _ => {}
+            }
+            i += 1;
+        };
+        if matches!(
+            self.tokens.get(after).map(|t| &t.tok),
+            Some(Tok::Punct("{"))
+        ) {
+            return true;
+        }
+        let mut next = after;
+        while matches!(self.tokens.get(next).map(|t| &t.tok), Some(Tok::Newline)) {
+            next += 1;
+        }
+        matches!(
+            self.tokens.get(next).map(|t| &t.tok),
+            Some(Tok::Punct("|>"))
+        ) || matches!(
+            self.tokens.get(next).map(|t| &t.tok),
+            Some(Tok::Ident(name)) if name == "invariant"
+        )
     }
 
     /// Parses operands joined by `??`, which groups to the right and evaluates
@@ -2415,9 +2488,9 @@ impl Parser<'_> {
     fn if_expr(&mut self) -> Result<Match, Error> {
         let pos = self.pos();
         self.bump();
-        let no_lambda = std::mem::replace(&mut self.no_lambda, true);
+        let trailing_lambda = std::mem::replace(&mut self.trailing_lambda, TrailingLambda::Deny);
         let of = self.expr();
-        self.no_lambda = no_lambda;
+        self.trailing_lambda = trailing_lambda;
         let of = of?;
         self.expect_punct("{", "`{` to open the block of the `if`")?;
         let (then, then_end) = self.inner_block(Vec::new())?;
@@ -2452,9 +2525,9 @@ impl Parser<'_> {
     /// Parses the statements of a block after its `{`, where a `{` after a
     /// call opens a lambda again, through the `}` that closes it.
     fn inner_block(&mut self, lead: Vec<Stmt>) -> Result<(Vec<Stmt>, Pos), Error> {
-        let no_lambda = std::mem::replace(&mut self.no_lambda, false);
+        let trailing_lambda = std::mem::replace(&mut self.trailing_lambda, TrailingLambda::Allow);
         let block = self.block_rest(lead);
-        self.no_lambda = no_lambda;
+        self.trailing_lambda = trailing_lambda;
         block
     }
 
@@ -2532,14 +2605,11 @@ impl Parser<'_> {
             || (self.tok() == &Tok::Punct("(")
                 && (matches!(expr, Expr::Call(_) | Expr::Field { .. })
                     || matches!(&expr, Expr::Index { of, .. } if matches!(&**of, Expr::Name { .. }))))
-            || (!self.no_lambda
-                && matches!(self.tok(), Tok::Punct("{") | Tok::Keyword("fn"))
+            || (self.trailing_lambda_follows()
                 && (matches!(expr, Expr::Field { .. })
                     || matches!(&expr, Expr::Index { of, .. } if matches!(&**of, Expr::Name { .. }))))
         {
-            if self.tok() == &Tok::Punct("(")
-                || (!self.no_lambda && matches!(self.tok(), Tok::Punct("{") | Tok::Keyword("fn")))
-            {
+            if self.tok() == &Tok::Punct("(") || self.trailing_lambda_follows() {
                 let has_parens = self.tok() == &Tok::Punct("(");
                 if let Expr::Index {
                     of,
@@ -2639,9 +2709,7 @@ impl Parser<'_> {
                     index,
                     pos: bracket,
                 } if matches!(&*of, Expr::Name { .. })
-                    && (self.tok() == &Tok::Punct("(")
-                        || (!self.no_lambda
-                            && matches!(self.tok(), Tok::Punct("{") | Tok::Keyword("fn")))) =>
+                    && (self.tok() == &Tok::Punct("(") || self.trailing_lambda_follows()) =>
                 {
                     let Expr::Name {
                         name: qualifier,

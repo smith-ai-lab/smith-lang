@@ -85,9 +85,10 @@ impl Parser<'_> {
                 break;
             }
             self.bump();
-            let no_lambda = std::mem::replace(&mut self.no_lambda, true);
+            let trailing_lambda =
+                std::mem::replace(&mut self.trailing_lambda, TrailingLambda::Deny);
             let statement = self.expr();
-            self.no_lambda = no_lambda;
+            self.trailing_lambda = trailing_lambda;
             trait_requires.push(statement?);
         }
         if !trait_requires.is_empty()
@@ -114,9 +115,10 @@ impl Parser<'_> {
                     Tok::Keyword("requires") => {
                         let note = self.note();
                         self.bump();
-                        let no_lambda = std::mem::replace(&mut self.no_lambda, true);
+                        let trailing_lambda =
+                            std::mem::replace(&mut self.trailing_lambda, TrailingLambda::Deny);
                         let statement = self.expr();
-                        self.no_lambda = no_lambda;
+                        self.trailing_lambda = trailing_lambda;
                         let statement = statement?;
                         if let Some(note) = note {
                             notes.push((statement.pos(), note));
@@ -184,9 +186,10 @@ impl Parser<'_> {
                 break;
             }
             self.bump();
-            let no_lambda = std::mem::replace(&mut self.no_lambda, true);
+            let trailing_lambda =
+                std::mem::replace(&mut self.trailing_lambda, TrailingLambda::Deny);
             let statement = self.expr();
-            self.no_lambda = no_lambda;
+            self.trailing_lambda = trailing_lambda;
             requires.push(statement?);
         }
         if !requires.is_empty()
