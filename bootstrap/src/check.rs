@@ -3027,6 +3027,8 @@ pub struct Checked {
     pub proved: std::collections::BTreeSet<usize>,
     /// Extracted GPU compute kernels when requested via [`check_gpu_kernels`].
     pub gpu_kernels: Vec<crate::target::spirv::KernelSpec>,
+    /// Extracted GPU graphics pipelines (`std.gpu.pipeline`) when requested via [`check_gpu_kernels`].
+    pub gpu_graphics_pipelines: Vec<crate::target::spirv::GraphicsPipelineSpec>,
 }
 
 /// `check`, and the core term of the functions of the file that have one.
@@ -3812,10 +3814,10 @@ fn finish_check_file(
             })
             .collect());
     }
-    let gpu_kernels = if want_gpu && holes.is_empty() {
+    let (gpu_kernels, gpu_graphics_pipelines) = if want_gpu && holes.is_empty() {
         to_scalar::lower_gpu_kernels(&typed, start.clone())?
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     let program = if holes.is_empty() {
         to_scalar::lower(&typed, start)?
@@ -3844,6 +3846,7 @@ fn finish_check_file(
         core,
         proved,
         gpu_kernels,
+        gpu_graphics_pipelines,
         prelude_numeric: (prelude.numeric.iter().zip(numeric))
             .filter(|(_, wanted)| **wanted)
             .map(|(n, _)| n.names[0].to_string())

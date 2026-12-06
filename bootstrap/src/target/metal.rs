@@ -10,7 +10,16 @@
 //! Intel VMs), [`MetalContext::new`] returns `None` so callers fall back cleanly
 //! to CPU execution.
 
+use super::msl::CompiledMslGraphicsPipeline;
 pub use super::vulkan::TransferStats;
+
+/// One draw call submitted to [`MetalContext::render_offscreen`].
+pub struct MslOffscreenDraw<'a> {
+    pub pipeline: &'a CompiledMslGraphicsPipeline,
+    pub vertex_bytes: &'a [u8],
+    pub vertex_count: u32,
+    pub uniform_bytes: &'a [u8],
+}
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -19,7 +28,8 @@ mod imp {
     use std::sync::Arc;
 
     use super::super::msl::CompiledMslKernel;
-    use super::TransferStats;
+    use super::super::spirv::ShaderType;
+    use super::{MslOffscreenDraw, TransferStats};
 
     type Id = *mut c_void;
     type Sel = *mut c_void;
@@ -29,6 +39,32 @@ mod imp {
     const MTL_RESOURCE_STORAGE_MODE_SHARED: usize = 0;
     /// `MTLCommandBufferStatusError`.
     const MTL_COMMAND_BUFFER_STATUS_ERROR: usize = 5;
+    /// `MTLPixelFormatRGBA8Unorm`.
+    const MTL_PIXEL_FORMAT_RGBA8_UNORM: usize = 70;
+    /// `MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget`.
+    const MTL_TEXTURE_USAGE_RENDER_AND_READ: usize = 0x0001 | 0x0004;
+    /// `MTLStorageModeShared`.
+    const MTL_STORAGE_MODE_SHARED: usize = 0;
+    /// `MTLLoadActionClear`.
+    const MTL_LOAD_ACTION_CLEAR: usize = 2;
+    /// `MTLStoreActionStore`.
+    const MTL_STORE_ACTION_STORE: usize = 1;
+    /// `MTLPrimitiveTypeTriangle`.
+    const MTL_PRIMITIVE_TYPE_TRIANGLE: usize = 3;
+    /// Metal vertex formats.
+    const MTL_VERTEX_FORMAT_FLOAT: usize = 28;
+    const MTL_VERTEX_FORMAT_FLOAT2: usize = 29;
+    const MTL_VERTEX_FORMAT_FLOAT4: usize = 31;
+    const MTL_VERTEX_FORMAT_INT: usize = 32;
+    const MTL_VERTEX_FORMAT_UINT: usize = 36;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    struct MtlOrigin {
+        x: usize,
+        y: usize,
+        z: usize,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug)]
@@ -36,6 +72,32 @@ mod imp {
         width: usize,
         height: usize,
         depth: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    struct MtlRegion {
+        origin: MtlOrigin,
+        size: MtlSize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    struct MtlClearColor {
+        red: f64,
+        green: f64,
+        blue: f64,
+        alpha: f64,
+    }
+
+    fn shader_type_mtl_vertex_format(st: ShaderType) -> usize {
+        match st {
+            ShaderType::F32 => MTL_VERTEX_FORMAT_FLOAT,
+            ShaderType::Vec2 => MTL_VERTEX_FORMAT_FLOAT2,
+            ShaderType::Vec4 => MTL_VERTEX_FORMAT_FLOAT4,
+            ShaderType::I32 => MTL_VERTEX_FORMAT_INT,
+            ShaderType::U32 => MTL_VERTEX_FORMAT_UINT,
+        }
     }
 
     unsafe extern "C" {
@@ -283,6 +345,86 @@ mod imp {
                 )
             };
             unsafe { f(encoder, sel, grid, tg) };
+        }
+
+        unsafe fn msg_void_usize(&self, obj: Id, sel: Sel, arg: usize) {
+            let f = unsafe {
+                std::mem::transmute::<*const c_void, unsafe extern "C" fn(Id, Sel, usize)>(
+                    self.objc_msg_send,
+                )
+            };
+            unsafe { f(obj, sel, arg) };
+        }
+
+        unsafe fn msg_id_usize(&self, obj: Id, sel: Sel, arg: usize) -> Id {
+            let f = unsafe {
+                std::mem::transmute::<*const c_void, unsafe extern "C" fn(Id, Sel, usize) -> Id>(
+                    self.objc_msg_send,
+                )
+            };
+            unsafe { f(obj, sel, arg) }
+        }
+
+        unsafe fn msg_tex2d_desc(
+            &self,
+            cls: Id,
+            sel: Sel,
+            pixel_format: usize,
+            width: usize,
+            height: usize,
+            mipmapped: i8,
+        ) -> Id {
+            let f = unsafe {
+                std::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "C" fn(Id, Sel, usize, usize, usize, i8) -> Id,
+                >(self.objc_msg_send)
+            };
+            unsafe { f(cls, sel, pixel_format, width, height, mipmapped) }
+        }
+
+        unsafe fn msg_set_clear_color(&self, obj: Id, sel: Sel, color: MtlClearColor) {
+            let f = unsafe {
+                std::mem::transmute::<*const c_void, unsafe extern "C" fn(Id, Sel, MtlClearColor)>(
+                    self.objc_msg_send,
+                )
+            };
+            unsafe { f(obj, sel, color) };
+        }
+
+        unsafe fn msg_draw_primitives(
+            &self,
+            encoder: Id,
+            sel: Sel,
+            prim_type: usize,
+            vertex_start: usize,
+            vertex_count: usize,
+        ) {
+            let f = unsafe {
+                std::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "C" fn(Id, Sel, usize, usize, usize),
+                >(self.objc_msg_send)
+            };
+            unsafe { f(encoder, sel, prim_type, vertex_start, vertex_count) };
+        }
+
+        unsafe fn msg_tex_get_bytes(
+            &self,
+            tex: Id,
+            sel: Sel,
+            pixel_bytes: *mut c_void,
+            bytes_per_row: usize,
+            region: MtlRegion,
+            mipmap_level: usize,
+        ) {
+            let f = unsafe {
+                std::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "C" fn(Id, Sel, *mut c_void, usize, MtlRegion, usize),
+                >(self.objc_msg_send)
+            };
+            unsafe { f(tex, sel, pixel_bytes, bytes_per_row, region, mipmap_level) };
         }
 
         fn ns_string(&self, s: &str) -> Result<Id, String> {
@@ -749,6 +891,375 @@ mod imp {
             )?;
             self.download(&dev_out)
         }
+
+        /// Executes a headless offscreen `MTLRenderPassDescriptor` into an
+        /// `MTLPixelFormatRGBA8Unorm` shared texture of size `width x height`,
+        /// clears to `clear_color`, executes all `draws`, and reads back
+        /// `width * height * 4` RGBA8 bytes (top-to-bottom row order, clip-space
+        /// +Y pointing up).
+        pub fn render_offscreen(
+            &mut self,
+            width: u32,
+            height: u32,
+            clear_color: [f32; 4],
+            draws: &[MslOffscreenDraw<'_>],
+        ) -> Result<Vec<u8>, String> {
+            if width == 0 || height == 0 {
+                return Err(format!("invalid offscreen dimensions {width}x{height}"));
+            }
+            let _pool = AutoreleasePool::new(&self.libs);
+
+            // 1. Create offscreen RGBA8Unorm shared texture.
+            let tex_desc_cls = self.libs.class(c"MTLTextureDescriptor");
+            if tex_desc_cls.is_null() {
+                return Err("MTLTextureDescriptor class not found".to_string());
+            }
+            let sel_tex2d = self
+                .libs
+                .sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:");
+            let tex_desc = unsafe {
+                self.libs.msg_tex2d_desc(
+                    tex_desc_cls,
+                    sel_tex2d,
+                    MTL_PIXEL_FORMAT_RGBA8_UNORM,
+                    width as usize,
+                    height as usize,
+                    0,
+                )
+            };
+            if tex_desc.is_null() {
+                return Err("MTLTextureDescriptor creation returned nil".to_string());
+            }
+            unsafe {
+                self.libs.msg_void_usize(
+                    tex_desc,
+                    self.libs.sel(c"setUsage:"),
+                    MTL_TEXTURE_USAGE_RENDER_AND_READ,
+                );
+                self.libs.msg_void_usize(
+                    tex_desc,
+                    self.libs.sel(c"setStorageMode:"),
+                    MTL_STORAGE_MODE_SHARED,
+                );
+            }
+            let texture = unsafe {
+                self.libs.msg_id_id(
+                    self.device,
+                    self.libs.sel(c"newTextureWithDescriptor:"),
+                    tex_desc,
+                )
+            };
+            if texture.is_null() {
+                return Err("MTLDevice newTextureWithDescriptor: returned nil".to_string());
+            }
+
+            // 2. Configure render pass descriptor.
+            let rpd_cls = self.libs.class(c"MTLRenderPassDescriptor");
+            let rpd = unsafe {
+                self.libs
+                    .msg_id(rpd_cls, self.libs.sel(c"renderPassDescriptor"))
+            };
+            if rpd.is_null() {
+                unsafe { self.libs.release(texture) };
+                return Err("MTLRenderPassDescriptor renderPassDescriptor returned nil".to_string());
+            }
+            let color_attachments =
+                unsafe { self.libs.msg_id(rpd, self.libs.sel(c"colorAttachments")) };
+            let attach0 = unsafe {
+                self.libs.msg_id_usize(
+                    color_attachments,
+                    self.libs.sel(c"objectAtIndexedSubscript:"),
+                    0,
+                )
+            };
+            unsafe {
+                self.libs
+                    .msg_void_id(attach0, self.libs.sel(c"setTexture:"), texture);
+                self.libs.msg_void_usize(
+                    attach0,
+                    self.libs.sel(c"setLoadAction:"),
+                    MTL_LOAD_ACTION_CLEAR,
+                );
+                self.libs.msg_void_usize(
+                    attach0,
+                    self.libs.sel(c"setStoreAction:"),
+                    MTL_STORE_ACTION_STORE,
+                );
+                self.libs.msg_set_clear_color(
+                    attach0,
+                    self.libs.sel(c"setClearColor:"),
+                    MtlClearColor {
+                        red: f64::from(clear_color[0]),
+                        green: f64::from(clear_color[1]),
+                        blue: f64::from(clear_color[2]),
+                        alpha: f64::from(clear_color[3]),
+                    },
+                );
+            }
+
+            // 3. Compile render pipeline states and upload vertex/uniform buffers.
+            struct PreparedMslDraw {
+                state: Id,
+                vertex_buf: MetalBuffer,
+                uniform_buf: Option<MetalBuffer>,
+                vertex_count: usize,
+            }
+            let mut prepared: Vec<PreparedMslDraw> = Vec::with_capacity(draws.len());
+
+            let render_res: Result<Vec<u8>, String> = (|| {
+                let sel_new_lib = self.libs.sel(c"newLibraryWithSource:options:error:");
+                let sel_new_fn = self.libs.sel(c"newFunctionWithName:");
+                let sel_alloc = self.libs.sel(c"alloc");
+                let sel_init = self.libs.sel(c"init");
+                let sel_new_rps = self
+                    .libs
+                    .sel(c"newRenderPipelineStateWithDescriptor:error:");
+
+                for draw in draws {
+                    let spec = &draw.pipeline.spec;
+                    let src_ns = self.libs.ns_string(&draw.pipeline.source)?;
+                    let mut err: Id = ptr::null_mut();
+                    let library = unsafe {
+                        self.libs.msg_new_library(
+                            self.device,
+                            sel_new_lib,
+                            src_ns,
+                            ptr::null_mut(),
+                            &mut err,
+                        )
+                    };
+                    if library.is_null() {
+                        return Err(format!(
+                            "Metal graphics shader compilation failed: {}",
+                            self.libs.error_description(err)
+                        ));
+                    }
+
+                    let vs_ns = self.libs.ns_string(&draw.pipeline.vertex_entry)?;
+                    let vs_fn = unsafe { self.libs.msg_id_id(library, sel_new_fn, vs_ns) };
+                    if vs_fn.is_null() {
+                        unsafe { self.libs.release(library) };
+                        return Err(format!(
+                            "Metal vertex function `{}` not found",
+                            draw.pipeline.vertex_entry
+                        ));
+                    }
+                    let fs_ns = self.libs.ns_string(&draw.pipeline.fragment_entry)?;
+                    let fs_fn = unsafe { self.libs.msg_id_id(library, sel_new_fn, fs_ns) };
+                    if fs_fn.is_null() {
+                        unsafe {
+                            self.libs.release(vs_fn);
+                            self.libs.release(library);
+                        }
+                        return Err(format!(
+                            "Metal fragment function `{}` not found",
+                            draw.pipeline.fragment_entry
+                        ));
+                    }
+
+                    // Build MTLVertexDescriptor matching `spec.vertex_fields` and `spec.vertex_stride`.
+                    let vd_cls = self.libs.class(c"MTLVertexDescriptor");
+                    let vd =
+                        unsafe { self.libs.msg_id(vd_cls, self.libs.sel(c"vertexDescriptor")) };
+                    let vd_attrs = unsafe { self.libs.msg_id(vd, self.libs.sel(c"attributes")) };
+                    let sel_sub = self.libs.sel(c"objectAtIndexedSubscript:");
+                    let sel_set_fmt = self.libs.sel(c"setFormat:");
+                    let sel_set_off = self.libs.sel(c"setOffset:");
+                    let sel_set_buf_idx = self.libs.sel(c"setBufferIndex:");
+                    for field in &spec.vertex_fields {
+                        let attr = unsafe {
+                            self.libs
+                                .msg_id_usize(vd_attrs, sel_sub, field.location as usize)
+                        };
+                        unsafe {
+                            self.libs.msg_void_usize(
+                                attr,
+                                sel_set_fmt,
+                                shader_type_mtl_vertex_format(field.ty),
+                            );
+                            self.libs
+                                .msg_void_usize(attr, sel_set_off, field.offset as usize);
+                            self.libs.msg_void_usize(attr, sel_set_buf_idx, 0);
+                        }
+                    }
+                    let vd_layouts = unsafe { self.libs.msg_id(vd, self.libs.sel(c"layouts")) };
+                    let layout0 = unsafe { self.libs.msg_id_usize(vd_layouts, sel_sub, 0) };
+                    unsafe {
+                        self.libs.msg_void_usize(
+                            layout0,
+                            self.libs.sel(c"setStride:"),
+                            spec.vertex_stride as usize,
+                        );
+                    }
+
+                    // Build MTLRenderPipelineDescriptor.
+                    let rp_cls = self.libs.class(c"MTLRenderPipelineDescriptor");
+                    let rp_alloc = unsafe { self.libs.msg_id(rp_cls, sel_alloc) };
+                    let rp_desc = unsafe { self.libs.msg_id(rp_alloc, sel_init) };
+                    unsafe {
+                        self.libs
+                            .msg_void_id(rp_desc, self.libs.sel(c"setVertexFunction:"), vs_fn);
+                        self.libs.msg_void_id(
+                            rp_desc,
+                            self.libs.sel(c"setFragmentFunction:"),
+                            fs_fn,
+                        );
+                        self.libs
+                            .msg_void_id(rp_desc, self.libs.sel(c"setVertexDescriptor:"), vd);
+                        let rp_colors = self
+                            .libs
+                            .msg_id(rp_desc, self.libs.sel(c"colorAttachments"));
+                        let rp_c0 = self.libs.msg_id_usize(rp_colors, sel_sub, 0);
+                        self.libs.msg_void_usize(
+                            rp_c0,
+                            self.libs.sel(c"setPixelFormat:"),
+                            MTL_PIXEL_FORMAT_RGBA8_UNORM,
+                        );
+                    }
+
+                    let mut pipe_err: Id = ptr::null_mut();
+                    let state = unsafe {
+                        self.libs
+                            .msg_new_pipeline(self.device, sel_new_rps, rp_desc, &mut pipe_err)
+                    };
+                    unsafe {
+                        self.libs.release(rp_desc);
+                        self.libs.release(fs_fn);
+                        self.libs.release(vs_fn);
+                        self.libs.release(library);
+                    }
+                    if state.is_null() {
+                        return Err(format!(
+                            "Metal render pipeline creation failed: {}",
+                            self.libs.error_description(pipe_err)
+                        ));
+                    }
+
+                    let vertex_buf = match self.upload(draw.vertex_bytes) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            unsafe { self.libs.release(state) };
+                            return Err(e);
+                        }
+                    };
+                    let uniform_buf = if !spec.uniform_fields.is_empty() {
+                        let mut ubo = draw.uniform_bytes.to_vec();
+                        let min_len = (spec.uniform_size as usize).max(16);
+                        if ubo.len() < min_len {
+                            ubo.resize(min_len, 0);
+                        }
+                        match self.upload(&ubo) {
+                            Ok(b) => Some(b),
+                            Err(e) => {
+                                unsafe { self.libs.release(state) };
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    prepared.push(PreparedMslDraw {
+                        state,
+                        vertex_buf,
+                        uniform_buf,
+                        vertex_count: draw.vertex_count as usize,
+                    });
+                }
+
+                // 4. Encode render pass and submit.
+                let cmd_buf = unsafe {
+                    self.libs
+                        .msg_id(self.command_queue, self.libs.sel(c"commandBuffer"))
+                };
+                if cmd_buf.is_null() {
+                    return Err("MTLCommandQueue commandBuffer returned nil".to_string());
+                }
+                let encoder = unsafe {
+                    self.libs.msg_id_id(
+                        cmd_buf,
+                        self.libs.sel(c"renderCommandEncoderWithDescriptor:"),
+                        rpd,
+                    )
+                };
+                if encoder.is_null() {
+                    return Err(
+                        "MTLCommandBuffer renderCommandEncoderWithDescriptor: returned nil"
+                            .to_string(),
+                    );
+                }
+
+                let sel_set_rps = self.libs.sel(c"setRenderPipelineState:");
+                let sel_set_vb = self.libs.sel(c"setVertexBuffer:offset:atIndex:");
+                let sel_set_fb = self.libs.sel(c"setFragmentBuffer:offset:atIndex:");
+                let sel_draw = self.libs.sel(c"drawPrimitives:vertexStart:vertexCount:");
+                unsafe {
+                    for d in &prepared {
+                        self.libs.msg_void_id(encoder, sel_set_rps, d.state);
+                        self.libs
+                            .msg_set_buffer(encoder, sel_set_vb, d.vertex_buf.buffer, 0, 0);
+                        if let Some(ref ubo) = d.uniform_buf {
+                            self.libs
+                                .msg_set_buffer(encoder, sel_set_vb, ubo.buffer, 0, 1);
+                            self.libs
+                                .msg_set_buffer(encoder, sel_set_fb, ubo.buffer, 0, 1);
+                        }
+                        self.libs.msg_draw_primitives(
+                            encoder,
+                            sel_draw,
+                            MTL_PRIMITIVE_TYPE_TRIANGLE,
+                            0,
+                            d.vertex_count,
+                        );
+                    }
+                    self.libs.msg_void(encoder, self.libs.sel(c"endEncoding"));
+                    self.libs.msg_void(cmd_buf, self.libs.sel(c"commit"));
+                    self.libs
+                        .msg_void(cmd_buf, self.libs.sel(c"waitUntilCompleted"));
+                }
+
+                let status = unsafe { self.libs.msg_usize(cmd_buf, self.libs.sel(c"status")) };
+                if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
+                    let err = unsafe { self.libs.msg_id(cmd_buf, self.libs.sel(c"error")) };
+                    return Err(format!(
+                        "Metal render command buffer failed: {}",
+                        self.libs.error_description(err)
+                    ));
+                }
+
+                // 5. Read back RGBA8 pixels from shared texture.
+                let bytes_per_row = (width as usize) * 4;
+                let mut pixels = vec![0u8; bytes_per_row * (height as usize)];
+                let region = MtlRegion {
+                    origin: MtlOrigin { x: 0, y: 0, z: 0 },
+                    size: MtlSize {
+                        width: width as usize,
+                        height: height as usize,
+                        depth: 1,
+                    },
+                };
+                unsafe {
+                    self.libs.msg_tex_get_bytes(
+                        texture,
+                        self.libs
+                            .sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+                        pixels.as_mut_ptr().cast::<c_void>(),
+                        bytes_per_row,
+                        region,
+                        0,
+                    );
+                }
+                Ok(pixels)
+            })();
+
+            for d in prepared {
+                unsafe { self.libs.release(d.state) };
+                drop(d.vertex_buf);
+                drop(d.uniform_buf);
+            }
+            unsafe { self.libs.release(texture) };
+
+            render_res
+        }
     }
 
     impl Drop for MetalContext {
@@ -768,7 +1279,7 @@ mod imp {
 #[cfg(not(target_os = "macos"))]
 mod imp {
     use super::super::msl::CompiledMslKernel;
-    use super::TransferStats;
+    use super::{MslOffscreenDraw, TransferStats};
 
     /// A buffer residing in Metal shared unified memory (`MTLResourceStorageModeShared`).
     pub struct MetalBuffer {
@@ -856,6 +1367,16 @@ mod imp {
             &mut self,
             _kernel: &CompiledMslKernel,
             _inputs: &[&[u8]],
+        ) -> Result<Vec<u8>, String> {
+            Err("Metal is only available on macOS".to_string())
+        }
+
+        pub fn render_offscreen(
+            &mut self,
+            _width: u32,
+            _height: u32,
+            _clear_color: [f32; 4],
+            _draws: &[MslOffscreenDraw<'_>],
         ) -> Result<Vec<u8>, String> {
             Err("Metal is only available on macOS".to_string())
         }

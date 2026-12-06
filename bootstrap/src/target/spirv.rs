@@ -47,6 +47,8 @@ const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
+const OP_COMPOSITE_CONSTRUCT: u16 = 80;
+const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_CONVERT_F_TO_U: u16 = 109;
 const OP_CONVERT_F_TO_S: u16 = 110;
 const OP_CONVERT_S_TO_F: u16 = 111;
@@ -108,21 +110,30 @@ const CAP_INT64: u32 = 11;
 const ADDR_MODEL_LOGICAL: u32 = 0;
 const MEM_MODEL_GLSL450: u32 = 1;
 
+const EXEC_MODEL_VERTEX: u32 = 0;
+const EXEC_MODEL_FRAGMENT: u32 = 4;
 const EXEC_MODEL_GL_COMPUTE: u32 = 5;
+
+const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 
 const STORAGE_INPUT: u32 = 1;
+const STORAGE_UNIFORM: u32 = 2;
+const STORAGE_OUTPUT: u32 = 3;
 const STORAGE_WORKGROUP: u32 = 4;
 const STORAGE_STORAGE_BUFFER: u32 = 12;
 
 const DEC_BLOCK: u32 = 2;
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_BUILT_IN: u32 = 11;
+const DEC_FLAT: u32 = 14;
 const DEC_NON_WRITABLE: u32 = 24;
+const DEC_LOCATION: u32 = 30;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
 
+const BUILTIN_POSITION: u32 = 0;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 
@@ -281,15 +292,130 @@ impl CompiledKernel {
     }
 }
 
+/// A fixed-size scalar or vector type usable at a graphics shader interface
+/// boundary (vertex input, uniform buffer field, or vertex-to-fragment interpolant).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShaderType {
+    F32,
+    Vec2,
+    Vec4,
+    I32,
+    U32,
+}
+
+impl ShaderType {
+    /// Number of scalar IR values representing this shader type.
+    pub fn scalar_count(self) -> usize {
+        match self {
+            ShaderType::F32 | ShaderType::I32 | ShaderType::U32 => 1,
+            ShaderType::Vec2 => 2,
+            ShaderType::Vec4 => 4,
+        }
+    }
+
+    /// Byte size in a packed vertex buffer or uniform struct.
+    pub fn byte_size(self) -> u32 {
+        match self {
+            ShaderType::F32 | ShaderType::I32 | ShaderType::U32 => 4,
+            ShaderType::Vec2 => 8,
+            ShaderType::Vec4 => 16,
+        }
+    }
+
+    /// Alignment in bytes under std140 (Vulkan UBO) and MSL `constant` structs.
+    pub fn std140_align(self) -> u32 {
+        match self {
+            ShaderType::F32 | ShaderType::I32 | ShaderType::U32 => 4,
+            ShaderType::Vec2 => 8,
+            ShaderType::Vec4 => 16,
+        }
+    }
+
+    /// Whether this shader type is an integer type (requires `Flat` interpolation).
+    pub fn is_integer(self) -> bool {
+        matches!(self, ShaderType::I32 | ShaderType::U32)
+    }
+}
+
+/// One field in a vertex input struct, uniform struct, or vertex-to-fragment interpolant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShaderField {
+    pub name: String,
+    pub ty: ShaderType,
+    pub location: u32,
+    pub offset: u32,
+}
+
+/// A typed graphics pipeline extracted from `std.gpu.pipeline(vertex: ..., fragment: ...)`.
+///
+/// Calling conventions:
+/// - `vertex_body`: parameters are `[vertex_scalars..., uniform_scalars...]`;
+///   returns `[clip_x, clip_y, clip_z, clip_w, interpolant_scalars...]`.
+/// - `fragment_body`: parameters are `[interpolant_scalars..., uniform_scalars...]`;
+///   returns `[r, g, b, a]`.
+#[derive(Clone, Debug)]
+pub struct GraphicsPipelineSpec {
+    pub name: String,
+    pub vertex_fields: Vec<ShaderField>,
+    pub vertex_stride: u32,
+    pub uniform_fields: Vec<ShaderField>,
+    pub uniform_size: u32,
+    pub interpolant_fields: Vec<ShaderField>,
+    pub vertex_body: Function,
+    pub fragment_body: Function,
+}
+
+/// A compiled SPIR-V 1.3 vertex + fragment shader pair with its interface metadata.
+#[derive(Clone, Debug)]
+pub struct CompiledGraphicsPipeline {
+    pub spec: GraphicsPipelineSpec,
+    pub vertex_words: Vec<u32>,
+    pub fragment_words: Vec<u32>,
+}
+
+impl CompiledGraphicsPipeline {
+    /// Little-endian bytes of the vertex SPIR-V binary.
+    pub fn vertex_bytes(&self) -> Vec<u8> {
+        words_to_bytes(&self.vertex_words)
+    }
+
+    /// Little-endian bytes of the fragment SPIR-V binary.
+    pub fn fragment_bytes(&self) -> Vec<u8> {
+        words_to_bytes(&self.fragment_words)
+    }
+}
+
+fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+/// SPIR-V entry point execution model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionModel {
+    Vertex,
+    Fragment,
+    GLCompute,
+}
+
 /// Summary returned by [`validate_spirv`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpirvSummary {
     pub version: u32,
     pub bound: u32,
     pub capabilities: Vec<u32>,
+    pub execution_model: ExecutionModel,
     pub entry_point: String,
     pub local_size: [u32; 3],
     pub storage_bindings: Vec<(u32, u32)>,
+    pub uniform_bindings: Vec<(u32, u32)>,
+    pub input_locations: Vec<u32>,
+    pub output_locations: Vec<u32>,
+    pub has_origin_upper_left: bool,
+    pub has_position_builtin: bool,
     pub instruction_count: usize,
 }
 
@@ -302,12 +428,17 @@ enum SpirvTy {
     U64,
     F32,
     F64,
+    Vec2,
+    Vec4,
     UVec3,
     RuntimeArray(ElementType),
     BufferStruct(ElementType),
     WorkgroupArray(ElementType, u32),
     PtrInputUVec3,
     PtrInputU32,
+    PtrInputShader(ShaderType),
+    PtrOutputShader(ShaderType),
+    PtrUniformShader(ShaderType),
     PtrStorageStruct(ElementType),
     PtrStorageElem(ElementType),
     PtrWorkgroupArray(ElementType, u32),
@@ -471,6 +602,26 @@ impl Emitter {
                 Self::emit_inst(&mut self.types_consts_globals, OP_TYPE_FLOAT, &[id, 64]);
                 id
             }
+            SpirvTy::Vec2 => {
+                let f32_id = self.ty(SpirvTy::F32);
+                let id = self.fresh();
+                Self::emit_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_VECTOR,
+                    &[id, f32_id, 2],
+                );
+                id
+            }
+            SpirvTy::Vec4 => {
+                let f32_id = self.ty(SpirvTy::F32);
+                let id = self.fresh();
+                Self::emit_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_VECTOR,
+                    &[id, f32_id, 4],
+                );
+                id
+            }
             SpirvTy::UVec3 => {
                 let u32_id = self.ty(SpirvTy::U32);
                 let id = self.fresh();
@@ -530,6 +681,36 @@ impl Emitter {
                     &mut self.types_consts_globals,
                     OP_TYPE_POINTER,
                     &[id, STORAGE_INPUT, base],
+                );
+                id
+            }
+            SpirvTy::PtrInputShader(st) => {
+                let base = self.ty(shader_spirv_ty(st));
+                let id = self.fresh();
+                Self::emit_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_POINTER,
+                    &[id, STORAGE_INPUT, base],
+                );
+                id
+            }
+            SpirvTy::PtrOutputShader(st) => {
+                let base = self.ty(shader_spirv_ty(st));
+                let id = self.fresh();
+                Self::emit_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_POINTER,
+                    &[id, STORAGE_OUTPUT, base],
+                );
+                id
+            }
+            SpirvTy::PtrUniformShader(st) => {
+                let base = self.ty(shader_spirv_ty(st));
+                let id = self.fresh();
+                Self::emit_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_POINTER,
+                    &[id, STORAGE_UNIFORM, base],
                 );
                 id
             }
@@ -1182,6 +1363,466 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledKernel, String> {
     })
 }
 
+fn shader_spirv_ty(st: ShaderType) -> SpirvTy {
+    match st {
+        ShaderType::F32 => SpirvTy::F32,
+        ShaderType::Vec2 => SpirvTy::Vec2,
+        ShaderType::Vec4 => SpirvTy::Vec4,
+        ShaderType::I32 => SpirvTy::I32,
+        ShaderType::U32 => SpirvTy::U32,
+    }
+}
+
+/// Emits valid SPIR-V 1.3 vertex and fragment shader binaries for `spec`.
+pub fn emit_graphics_pipeline(
+    spec: &GraphicsPipelineSpec,
+) -> Result<CompiledGraphicsPipeline, String> {
+    let vertex_words = emit_vertex_shader(spec)?;
+    let fragment_words = emit_fragment_shader(spec)?;
+    Ok(CompiledGraphicsPipeline {
+        spec: spec.clone(),
+        vertex_words,
+        fragment_words,
+    })
+}
+
+fn unpack_shader_value(
+    e: &mut Emitter,
+    out: &mut Vec<u32>,
+    val_id: u32,
+    st: ShaderType,
+    dst: &mut Vec<MappedVal>,
+) {
+    match st {
+        ShaderType::F32 => dst.push(MappedVal::Ssa(val_id, SpirvTy::F32)),
+        ShaderType::U32 => dst.push(MappedVal::Ssa(val_id, SpirvTy::U32)),
+        ShaderType::I32 => {
+            let u32_ty = e.ty(SpirvTy::U32);
+            let cast = e.fresh();
+            Emitter::emit_inst(out, OP_BITCAST, &[u32_ty, cast, val_id]);
+            dst.push(MappedVal::Ssa(cast, SpirvTy::U32));
+        }
+        ShaderType::Vec2 => {
+            let f32_ty = e.ty(SpirvTy::F32);
+            for comp in 0..2u32 {
+                let c = e.fresh();
+                Emitter::emit_inst(out, OP_COMPOSITE_EXTRACT, &[f32_ty, c, val_id, comp]);
+                dst.push(MappedVal::Ssa(c, SpirvTy::F32));
+            }
+        }
+        ShaderType::Vec4 => {
+            let f32_ty = e.ty(SpirvTy::F32);
+            for comp in 0..4u32 {
+                let c = e.fresh();
+                Emitter::emit_inst(out, OP_COMPOSITE_EXTRACT, &[f32_ty, c, val_id, comp]);
+                dst.push(MappedVal::Ssa(c, SpirvTy::F32));
+            }
+        }
+    }
+}
+
+fn pack_shader_value(
+    e: &mut Emitter,
+    out: &mut Vec<u32>,
+    scalars: &[(u32, SpirvTy)],
+    st: ShaderType,
+) -> Result<u32, String> {
+    match st {
+        ShaderType::F32 => {
+            let (id, ty) = scalars[0];
+            if ty != SpirvTy::F32 {
+                return Err(format!("expected f32 shader output, got {ty:?}"));
+            }
+            Ok(id)
+        }
+        ShaderType::U32 => {
+            let (id, ty) = scalars[0];
+            Ok(ensure_u32(e, out, id, ty))
+        }
+        ShaderType::I32 => {
+            let (id, ty) = scalars[0];
+            let u = ensure_u32(e, out, id, ty);
+            let i32_ty = e.ty(SpirvTy::I32);
+            let cast = e.fresh();
+            Emitter::emit_inst(out, OP_BITCAST, &[i32_ty, cast, u]);
+            Ok(cast)
+        }
+        ShaderType::Vec2 => {
+            let vec2_ty = e.ty(SpirvTy::Vec2);
+            let id = e.fresh();
+            Emitter::emit_inst(
+                out,
+                OP_COMPOSITE_CONSTRUCT,
+                &[vec2_ty, id, scalars[0].0, scalars[1].0],
+            );
+            Ok(id)
+        }
+        ShaderType::Vec4 => {
+            let vec4_ty = e.ty(SpirvTy::Vec4);
+            let id = e.fresh();
+            Emitter::emit_inst(
+                out,
+                OP_COMPOSITE_CONSTRUCT,
+                &[
+                    vec4_ty,
+                    id,
+                    scalars[0].0,
+                    scalars[1].0,
+                    scalars[2].0,
+                    scalars[3].0,
+                ],
+            );
+            Ok(id)
+        }
+    }
+}
+
+fn emit_uniform_buffer(e: &mut Emitter, fields: &[ShaderField]) -> Option<u32> {
+    if fields.is_empty() {
+        return None;
+    }
+    let member_tys: Vec<u32> = fields.iter().map(|f| e.ty(shader_spirv_ty(f.ty))).collect();
+    let struct_ty = e.fresh();
+    let mut struct_words = vec![struct_ty];
+    struct_words.extend_from_slice(&member_tys);
+    Emitter::emit_inst(&mut e.types_consts_globals, OP_TYPE_STRUCT, &struct_words);
+    Emitter::emit_inst(&mut e.annotations, OP_DECORATE, &[struct_ty, DEC_BLOCK]);
+    for (idx, field) in fields.iter().enumerate() {
+        Emitter::emit_inst(
+            &mut e.annotations,
+            OP_MEMBER_DECORATE,
+            &[struct_ty, idx as u32, DEC_OFFSET, field.offset],
+        );
+    }
+    let ptr_ubo = e.fresh();
+    Emitter::emit_inst(
+        &mut e.types_consts_globals,
+        OP_TYPE_POINTER,
+        &[ptr_ubo, STORAGE_UNIFORM, struct_ty],
+    );
+    let ubo_var = e.fresh();
+    Emitter::emit_inst(
+        &mut e.types_consts_globals,
+        OP_VARIABLE,
+        &[ptr_ubo, ubo_var, STORAGE_UNIFORM],
+    );
+    Emitter::emit_inst(
+        &mut e.annotations,
+        OP_DECORATE,
+        &[ubo_var, DEC_DESCRIPTOR_SET, 0],
+    );
+    Emitter::emit_inst(&mut e.annotations, OP_DECORATE, &[ubo_var, DEC_BINDING, 0]);
+    Some(ubo_var)
+}
+
+fn load_uniform_params(
+    e: &mut Emitter,
+    out: &mut Vec<u32>,
+    ubo_var: Option<u32>,
+    fields: &[ShaderField],
+    dst: &mut Vec<MappedVal>,
+) {
+    let Some(ubo) = ubo_var else {
+        return;
+    };
+    for (idx, field) in fields.iter().enumerate() {
+        let ptr_ty = e.ty(SpirvTy::PtrUniformShader(field.ty));
+        let val_ty = e.ty(shader_spirv_ty(field.ty));
+        let c_idx = e.const_u32(idx as u32);
+        let ptr = e.fresh();
+        Emitter::emit_inst(out, OP_ACCESS_CHAIN, &[ptr_ty, ptr, ubo, c_idx]);
+        let loaded = e.fresh();
+        Emitter::emit_inst(out, OP_LOAD, &[val_ty, loaded, ptr]);
+        unpack_shader_value(e, out, loaded, field.ty, dst);
+    }
+}
+
+fn emit_vertex_shader(spec: &GraphicsPipelineSpec) -> Result<Vec<u32>, String> {
+    let mut e = Emitter::new();
+    Emitter::emit_inst(&mut e.capabilities, OP_CAPABILITY, &[CAP_SHADER]);
+    Emitter::emit_inst(
+        &mut e.memory_model,
+        OP_MEMORY_MODEL,
+        &[ADDR_MODEL_LOGICAL, MEM_MODEL_GLSL450],
+    );
+
+    let void_ty = e.ty(SpirvTy::Void);
+    let fn_void_ty = e.ty(SpirvTy::FnVoid);
+    let vec4_ty = e.ty(SpirvTy::Vec4);
+    let ptr_out_vec4 = e.ty(SpirvTy::PtrOutputShader(ShaderType::Vec4));
+
+    // Built-in gl_PerVertex { vec4 gl_Position; } output block.
+    let per_vertex_ty = e.fresh();
+    Emitter::emit_inst(
+        &mut e.types_consts_globals,
+        OP_TYPE_STRUCT,
+        &[per_vertex_ty, vec4_ty],
+    );
+    Emitter::emit_inst(&mut e.annotations, OP_DECORATE, &[per_vertex_ty, DEC_BLOCK]);
+    Emitter::emit_inst(
+        &mut e.annotations,
+        OP_MEMBER_DECORATE,
+        &[per_vertex_ty, 0, DEC_BUILT_IN, BUILTIN_POSITION],
+    );
+    let ptr_out_per_vertex = e.fresh();
+    Emitter::emit_inst(
+        &mut e.types_consts_globals,
+        OP_TYPE_POINTER,
+        &[ptr_out_per_vertex, STORAGE_OUTPUT, per_vertex_ty],
+    );
+    let per_vertex_var = e.fresh();
+    Emitter::emit_inst(
+        &mut e.types_consts_globals,
+        OP_VARIABLE,
+        &[ptr_out_per_vertex, per_vertex_var, STORAGE_OUTPUT],
+    );
+
+    let mut interface_vars = vec![per_vertex_var];
+
+    // Vertex input variables (Location 0, 1, ...).
+    let mut in_vars = Vec::with_capacity(spec.vertex_fields.len());
+    for field in &spec.vertex_fields {
+        let ptr_ty = e.ty(SpirvTy::PtrInputShader(field.ty));
+        let var_id = e.fresh();
+        Emitter::emit_inst(
+            &mut e.types_consts_globals,
+            OP_VARIABLE,
+            &[ptr_ty, var_id, STORAGE_INPUT],
+        );
+        Emitter::emit_inst(
+            &mut e.annotations,
+            OP_DECORATE,
+            &[var_id, DEC_LOCATION, field.location],
+        );
+        interface_vars.push(var_id);
+        in_vars.push(var_id);
+    }
+
+    // Interpolant output variables (Location 0, 1, ...).
+    let mut out_vars = Vec::with_capacity(spec.interpolant_fields.len());
+    for field in &spec.interpolant_fields {
+        let ptr_ty = e.ty(SpirvTy::PtrOutputShader(field.ty));
+        let var_id = e.fresh();
+        Emitter::emit_inst(
+            &mut e.types_consts_globals,
+            OP_VARIABLE,
+            &[ptr_ty, var_id, STORAGE_OUTPUT],
+        );
+        Emitter::emit_inst(
+            &mut e.annotations,
+            OP_DECORATE,
+            &[var_id, DEC_LOCATION, field.location],
+        );
+        if field.ty.is_integer() {
+            Emitter::emit_inst(&mut e.annotations, OP_DECORATE, &[var_id, DEC_FLAT]);
+        }
+        interface_vars.push(var_id);
+        out_vars.push(var_id);
+    }
+
+    // Uniform buffer (DescriptorSet 0, Binding 0) if uniforms are non-empty.
+    let ubo_var = emit_uniform_buffer(&mut e, &spec.uniform_fields);
+
+    let main_fn = e.fresh();
+    let mut ep_words = vec![EXEC_MODEL_VERTEX, main_fn];
+    ep_words.extend(Emitter::encode_string("main"));
+    ep_words.extend_from_slice(&interface_vars);
+    Emitter::emit_inst(&mut e.entry_points, OP_ENTRY_POINT, &ep_words);
+
+    let mut fn_body = Vec::new();
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_FUNCTION,
+        &[void_ty, main_fn, 0, fn_void_ty],
+    );
+    let entry_label = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_LABEL, &[entry_label]);
+
+    // Load vertex attributes + uniforms into scalar IR parameters.
+    let mut param_vals = Vec::new();
+    for (field, &var_id) in spec.vertex_fields.iter().zip(&in_vars) {
+        let val_ty = e.ty(shader_spirv_ty(field.ty));
+        let loaded = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_LOAD, &[val_ty, loaded, var_id]);
+        unpack_shader_value(&mut e, &mut fn_body, loaded, field.ty, &mut param_vals);
+    }
+    load_uniform_params(
+        &mut e,
+        &mut fn_body,
+        ubo_var,
+        &spec.uniform_fields,
+        &mut param_vals,
+    );
+
+    let ret_vals = emit_scalar_body_multi(
+        &mut e,
+        &mut fn_body,
+        &spec.vertex_body,
+        &param_vals,
+        &[],
+        &[],
+    )?;
+    let expected_inter: usize = spec
+        .interpolant_fields
+        .iter()
+        .map(|f| f.ty.scalar_count())
+        .sum();
+    if ret_vals.len() != 4 + expected_inter {
+        return Err(format!(
+            "vertex shader `{}` returned {} scalars, expected {} (4 position + {} interpolant)",
+            spec.name,
+            ret_vals.len(),
+            4 + expected_inter,
+            expected_inter
+        ));
+    }
+
+    // Store clip-space position to gl_PerVertex.gl_Position.
+    let pos_vec = pack_shader_value(&mut e, &mut fn_body, &ret_vals[0..4], ShaderType::Vec4)?;
+    let c0 = e.const_u32(0);
+    let pos_ptr = e.fresh();
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_ACCESS_CHAIN,
+        &[ptr_out_vec4, pos_ptr, per_vertex_var, c0],
+    );
+    Emitter::emit_inst(&mut fn_body, OP_STORE, &[pos_ptr, pos_vec]);
+
+    // Store interpolant outputs.
+    let mut cursor = 4usize;
+    for (field, &var_id) in spec.interpolant_fields.iter().zip(&out_vars) {
+        let n = field.ty.scalar_count();
+        let packed = pack_shader_value(
+            &mut e,
+            &mut fn_body,
+            &ret_vals[cursor..cursor + n],
+            field.ty,
+        )?;
+        Emitter::emit_inst(&mut fn_body, OP_STORE, &[var_id, packed]);
+        cursor += n;
+    }
+
+    Emitter::emit_inst(&mut fn_body, OP_RETURN, &[]);
+    Emitter::emit_inst(&mut fn_body, OP_FUNCTION_END, &[]);
+    e.functions.extend_from_slice(&fn_body);
+    Ok(e.finish())
+}
+
+fn emit_fragment_shader(spec: &GraphicsPipelineSpec) -> Result<Vec<u32>, String> {
+    let mut e = Emitter::new();
+    Emitter::emit_inst(&mut e.capabilities, OP_CAPABILITY, &[CAP_SHADER]);
+    Emitter::emit_inst(
+        &mut e.memory_model,
+        OP_MEMORY_MODEL,
+        &[ADDR_MODEL_LOGICAL, MEM_MODEL_GLSL450],
+    );
+
+    let void_ty = e.ty(SpirvTy::Void);
+    let fn_void_ty = e.ty(SpirvTy::FnVoid);
+    let ptr_out_vec4 = e.ty(SpirvTy::PtrOutputShader(ShaderType::Vec4));
+
+    let mut interface_vars = Vec::new();
+
+    // Interpolant input variables (matching vertex shader Location 0, 1, ...).
+    let mut in_vars = Vec::with_capacity(spec.interpolant_fields.len());
+    for field in &spec.interpolant_fields {
+        let ptr_ty = e.ty(SpirvTy::PtrInputShader(field.ty));
+        let var_id = e.fresh();
+        Emitter::emit_inst(
+            &mut e.types_consts_globals,
+            OP_VARIABLE,
+            &[ptr_ty, var_id, STORAGE_INPUT],
+        );
+        Emitter::emit_inst(
+            &mut e.annotations,
+            OP_DECORATE,
+            &[var_id, DEC_LOCATION, field.location],
+        );
+        if field.ty.is_integer() {
+            Emitter::emit_inst(&mut e.annotations, OP_DECORATE, &[var_id, DEC_FLAT]);
+        }
+        interface_vars.push(var_id);
+        in_vars.push(var_id);
+    }
+
+    // Fragment color output (Location 0, Vec4).
+    let out_color = e.fresh();
+    Emitter::emit_inst(
+        &mut e.types_consts_globals,
+        OP_VARIABLE,
+        &[ptr_out_vec4, out_color, STORAGE_OUTPUT],
+    );
+    Emitter::emit_inst(
+        &mut e.annotations,
+        OP_DECORATE,
+        &[out_color, DEC_LOCATION, 0],
+    );
+    interface_vars.push(out_color);
+
+    // Uniform buffer (DescriptorSet 0, Binding 0) if uniforms are non-empty.
+    let ubo_var = emit_uniform_buffer(&mut e, &spec.uniform_fields);
+
+    let main_fn = e.fresh();
+    let mut ep_words = vec![EXEC_MODEL_FRAGMENT, main_fn];
+    ep_words.extend(Emitter::encode_string("main"));
+    ep_words.extend_from_slice(&interface_vars);
+    Emitter::emit_inst(&mut e.entry_points, OP_ENTRY_POINT, &ep_words);
+    Emitter::emit_inst(
+        &mut e.execution_modes,
+        OP_EXECUTION_MODE,
+        &[main_fn, EXEC_MODE_ORIGIN_UPPER_LEFT],
+    );
+
+    let mut fn_body = Vec::new();
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_FUNCTION,
+        &[void_ty, main_fn, 0, fn_void_ty],
+    );
+    let entry_label = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_LABEL, &[entry_label]);
+
+    // Load interpolants + uniforms into scalar IR parameters.
+    let mut param_vals = Vec::new();
+    for (field, &var_id) in spec.interpolant_fields.iter().zip(&in_vars) {
+        let val_ty = e.ty(shader_spirv_ty(field.ty));
+        let loaded = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_LOAD, &[val_ty, loaded, var_id]);
+        unpack_shader_value(&mut e, &mut fn_body, loaded, field.ty, &mut param_vals);
+    }
+    load_uniform_params(
+        &mut e,
+        &mut fn_body,
+        ubo_var,
+        &spec.uniform_fields,
+        &mut param_vals,
+    );
+
+    let ret_vals = emit_scalar_body_multi(
+        &mut e,
+        &mut fn_body,
+        &spec.fragment_body,
+        &param_vals,
+        &[],
+        &[],
+    )?;
+    if ret_vals.len() != 4 {
+        return Err(format!(
+            "fragment shader `{}` returned {} scalars, expected 4 (Vec4 color)",
+            spec.name,
+            ret_vals.len()
+        ));
+    }
+
+    let color_vec = pack_shader_value(&mut e, &mut fn_body, &ret_vals[0..4], ShaderType::Vec4)?;
+    Emitter::emit_inst(&mut fn_body, OP_STORE, &[out_color, color_vec]);
+
+    Emitter::emit_inst(&mut fn_body, OP_RETURN, &[]);
+    Emitter::emit_inst(&mut fn_body, OP_FUNCTION_END, &[]);
+    e.functions.extend_from_slice(&fn_body);
+    Ok(e.finish())
+}
+
 /// Emits the instructions of a Smith `scalar::Function` inside the current
 /// SPIR-V basic block (or structured CFG if multi-block) and returns the
 /// SPIR-V SSA ID of its single return value (cast to `out_elem`).
@@ -1197,14 +1838,46 @@ fn emit_scalar_body(
     if func.blocks.is_empty() {
         return Err("kernel body has no blocks".to_string());
     }
-    let mut vals: HashMap<Value, MappedVal> = HashMap::new();
     let entry_params = &func.blocks[0].params;
     if entry_params.is_empty() {
         return Err("kernel body missing invocation index parameter".to_string());
     }
-    vals.insert(entry_params[0], MappedVal::Ssa(gid_id, SpirvTy::U32));
-    for (idx, &p) in entry_params.iter().skip(1).enumerate() {
-        vals.insert(p, MappedVal::BufferBase(idx));
+    let mut init_params = Vec::with_capacity(entry_params.len());
+    init_params.push(MappedVal::Ssa(gid_id, SpirvTy::U32));
+    for idx in 0..entry_params.len().saturating_sub(1) {
+        init_params.push(MappedVal::BufferBase(idx));
+    }
+    let rets = emit_scalar_body_multi(e, out, func, &init_params, all_buffers, buffer_vars)?;
+    if rets.len() != 1 {
+        return Err("kernel body must return a single scalar value".to_string());
+    }
+    cast_to_elem(e, out, rets[0].0, rets[0].1, out_elem)
+}
+
+/// Emits a Smith `scalar::Function` with arbitrary entry parameter bindings
+/// and returns all SPIR-V SSA return values `(id, SpirvTy)`.
+fn emit_scalar_body_multi(
+    e: &mut Emitter,
+    out: &mut Vec<u32>,
+    func: &Function,
+    init_params: &[MappedVal],
+    all_buffers: &[&BufferBinding],
+    buffer_vars: &[u32],
+) -> Result<Vec<(u32, SpirvTy)>, String> {
+    if func.blocks.is_empty() {
+        return Err("shader body has no blocks".to_string());
+    }
+    let mut vals: HashMap<Value, MappedVal> = HashMap::new();
+    let entry_params = &func.blocks[0].params;
+    if entry_params.len() != init_params.len() {
+        return Err(format!(
+            "shader body expects {} parameters, got {}",
+            entry_params.len(),
+            init_params.len()
+        ));
+    }
+    for (&p, &mv) in entry_params.iter().zip(init_params.iter()) {
+        vals.insert(p, mv);
     }
 
     if func.blocks.len() == 1 {
@@ -1213,15 +1886,15 @@ fn emit_scalar_body(
             emit_scalar_inst(e, out, func, inst, &mut vals, all_buffers, buffer_vars)?;
         }
         return match &block.end {
-            End::Return(ret_vals) if ret_vals.len() == 1 => {
-                let (id, sty) = expect_ssa(&vals, ret_vals[0])?;
-                cast_to_elem(e, out, id, sty, out_elem)
-            }
-            _ => Err("kernel body must return a single scalar value".to_string()),
+            End::Return(ret_vals) => ret_vals
+                .iter()
+                .map(|&v| expect_ssa(&vals, v))
+                .collect::<Result<Vec<_>, _>>(),
+            _ => Err("single-block shader body must end with Return".to_string()),
         };
     }
 
-    // Multi-block structured CFG lowering (e.g. `if`/`else` diamonds inside `for`).
+    // Multi-block structured CFG lowering (e.g. `if`/`else` diamonds).
     // Normalize the CFG so it is acyclic, has a single return block, and every
     // selection header has a unique merge block (SPIR-V 1.3 §2.11.1).
     let norm = normalize_selection_cfg(func)?;
@@ -1233,9 +1906,8 @@ fn emit_scalar_body(
     // Map entry parameters of `norm` (same indices as `func`).
     vals.clear();
     let norm_entry_params = &norm.blocks[0].params;
-    vals.insert(norm_entry_params[0], MappedVal::Ssa(gid_id, SpirvTy::U32));
-    for (idx, &p) in norm_entry_params.iter().skip(1).enumerate() {
-        vals.insert(p, MappedVal::BufferBase(idx));
+    for (&p, &mv) in norm_entry_params.iter().zip(init_params.iter()) {
+        vals.insert(p, mv);
     }
 
     // Pre-allocate SPIR-V IDs for all block parameters (for OpPhi).
@@ -1276,7 +1948,7 @@ fn emit_scalar_body(
     // Emit blocks in topological order, coercing edge arguments to each target's OpPhi type.
     let mut block_streams: Vec<Vec<u32>> = vec![Vec::new(); norm.blocks.len()];
     let mut emitted_edge_vals: HashMap<(usize, usize), Vec<u32>> = HashMap::new();
-    let mut final_ret: Option<u32> = None;
+    let mut final_ret: Option<Vec<(u32, SpirvTy)>> = None;
 
     for &bi in &order {
         let blk = &norm.blocks[bi];
@@ -1292,7 +1964,7 @@ fn emit_scalar_body(
             }
             End::Switch { on, jumps } => {
                 if jumps.is_empty() {
-                    return Err("empty switch in SPIR-V kernel".to_string());
+                    return Err("empty switch in SPIR-V shader".to_string());
                 }
                 for j in jumps {
                     let coerced = coerce_edge_args(e, stream, &vals, &phi_ids, j.block, &j.args)?;
@@ -1334,13 +2006,12 @@ fn emit_scalar_body(
                     Emitter::emit_inst(stream, OP_SWITCH, &switch_words);
                 }
             }
-            End::Return(ret_vals) if ret_vals.len() == 1 => {
-                let (id, sty) = expect_ssa(&vals, ret_vals[0])?;
-                let casted = cast_to_elem(e, stream, id, sty, out_elem)?;
-                final_ret = Some(casted);
-            }
-            End::Return(_) => {
-                return Err("kernel body must return a single scalar value".to_string());
+            End::Return(ret_vals) => {
+                let mut rets = Vec::with_capacity(ret_vals.len());
+                for &v in ret_vals {
+                    rets.push(expect_ssa(&vals, v)?);
+                }
+                final_ret = Some(rets);
             }
         }
     }
@@ -1365,7 +2036,7 @@ fn emit_scalar_body(
         out.extend_from_slice(&block_streams[bi]);
     }
 
-    final_ret.ok_or_else(|| "kernel body has no return block".to_string())
+    final_ret.ok_or_else(|| "shader body has no return block".to_string())
 }
 
 /// Coerces each outgoing edge argument to match the target block's `OpPhi` SPIR-V type.
@@ -1460,25 +2131,29 @@ pub(super) fn normalize_selection_cfg(func: &Function) -> Result<Function, Strin
         .filter_map(|(i, b)| matches!(b.end, End::Return(_)).then_some(i))
         .collect();
     if ret_blocks.len() > 1 {
-        let ret_ty = *f
-            .results
-            .first()
-            .ok_or_else(|| "kernel body must return a single scalar value".to_string())?;
-        let ret_param = Value(f.types.len());
-        f.types.push(ret_ty);
+        let ret_count = f.results.len();
+        let mut ret_params = Vec::with_capacity(ret_count);
+        for &ret_ty in &f.results {
+            let p = Value(f.types.len());
+            f.types.push(ret_ty);
+            ret_params.push(p);
+        }
         let exit_idx = f.blocks.len();
         f.blocks.push(scalar::Block {
-            params: vec![ret_param],
+            params: ret_params.clone(),
             instructions: Vec::new(),
-            end: End::Return(vec![ret_param]),
+            end: End::Return(ret_params),
         });
         for bi in ret_blocks {
             let End::Return(vals) = std::mem::replace(&mut f.blocks[bi].end, End::Return(vec![]))
             else {
                 unreachable!()
             };
-            if vals.len() != 1 {
-                return Err("kernel body must return a single scalar value".to_string());
+            if vals.len() != ret_count {
+                return Err(format!(
+                    "shader body returned {} values, expected {ret_count}",
+                    vals.len()
+                ));
             }
             f.blocks[bi].end = End::Jump(scalar::Jump {
                 block: exit_idx,
@@ -2252,6 +2927,13 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, String> {
     let mut ptr_to_pointee: HashMap<u32, (u32, u32)> = HashMap::new(); // ptr_ty -> (storage_class, pointee)
     let mut struct_member0: HashMap<u32, u32> = HashMap::new();
     let mut merge_targets: HashSet<u32> = HashSet::new();
+    let mut execution_model: Option<ExecutionModel> = None;
+    let mut has_origin_upper_left = false;
+    let mut has_position_builtin = false;
+    let mut locations: HashMap<u32, u32> = HashMap::new();
+    let mut input_vars: Vec<u32> = Vec::new();
+    let mut output_vars: Vec<u32> = Vec::new();
+    let mut uniform_vars: Vec<(u32, u32)> = Vec::new();
 
     let mut in_function = false;
     let mut in_block = false;
@@ -2323,6 +3005,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, String> {
             | OP_VARIABLE
             | OP_LOAD
             | OP_ACCESS_CHAIN
+            | OP_COMPOSITE_CONSTRUCT
+            | OP_COMPOSITE_EXTRACT
             | OP_EXT_INST
             | OP_PHI
             | OP_SELECT
@@ -2397,15 +3081,26 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, String> {
                 has_memory_model = true;
             }
             OP_ENTRY_POINT => {
-                if ops.len() < 3 || ops[0] != EXEC_MODEL_GL_COMPUTE {
-                    return Err("expected OpEntryPoint GLCompute".to_string());
+                if ops.len() < 3 {
+                    return Err("OpEntryPoint too short".to_string());
                 }
+                let model = match ops[0] {
+                    EXEC_MODEL_VERTEX => ExecutionModel::Vertex,
+                    EXEC_MODEL_FRAGMENT => ExecutionModel::Fragment,
+                    EXEC_MODEL_GL_COMPUTE => ExecutionModel::GLCompute,
+                    other => {
+                        return Err(format!("unsupported OpEntryPoint execution model {other}"));
+                    }
+                };
+                execution_model = Some(model);
                 entry_point_id = Some(ops[1]);
                 entry_point_name = decode_string(&ops[2..]);
             }
             OP_EXECUTION_MODE => {
                 if ops.len() == 5 && ops[1] == EXEC_MODE_LOCAL_SIZE {
                     local_size = Some([ops[2], ops[3], ops[4]]);
+                } else if ops.len() >= 2 && ops[1] == EXEC_MODE_ORIGIN_UPPER_LEFT {
+                    has_origin_upper_left = true;
                 }
             }
             OP_DECORATE => {
@@ -2423,6 +3118,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, String> {
                         DEC_BINDING if ops.len() >= 3 => {
                             bindings.insert(ops[0], ops[2]);
                         }
+                        DEC_LOCATION if ops.len() >= 3 => {
+                            locations.insert(ops[0], ops[2]);
+                        }
+                        DEC_BUILT_IN if ops.len() >= 3 && ops[2] == BUILTIN_POSITION => {
+                            has_position_builtin = true;
+                        }
                         _ => {}
                     }
                 }
@@ -2430,6 +3131,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, String> {
             OP_MEMBER_DECORATE => {
                 if ops.len() >= 4 && ops[1] == 0 && ops[2] == DEC_OFFSET {
                     offset_structs.insert(ops[0]);
+                } else if ops.len() >= 4 && ops[2] == DEC_BUILT_IN && ops[3] == BUILTIN_POSITION {
+                    has_position_builtin = true;
                 }
             }
             OP_TYPE_POINTER => {
@@ -2443,8 +3146,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, String> {
                 }
             }
             OP_VARIABLE if !in_function => {
-                if ops.len() >= 3 && ops[2] == STORAGE_STORAGE_BUFFER {
-                    storage_vars.push((ops[1], ops[0]));
+                if ops.len() >= 3 {
+                    match ops[2] {
+                        STORAGE_STORAGE_BUFFER => storage_vars.push((ops[1], ops[0])),
+                        STORAGE_UNIFORM => uniform_vars.push((ops[1], ops[0])),
+                        STORAGE_INPUT => input_vars.push(ops[1]),
+                        STORAGE_OUTPUT => output_vars.push(ops[1]),
+                        _ => {}
+                    }
                 }
             }
             OP_FUNCTION => {
@@ -2503,13 +3212,34 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, String> {
         return Err("missing OpMemoryModel Logical GLSL450".to_string());
     }
     let Some(ep_id) = entry_point_id else {
-        return Err("missing OpEntryPoint GLCompute".to_string());
+        return Err("missing OpEntryPoint".to_string());
+    };
+    let Some(exec_model) = execution_model else {
+        return Err("missing OpEntryPoint execution model".to_string());
     };
     if !defined_ids.contains(&ep_id) {
         return Err(format!("entry point function %{ep_id} is not defined"));
     }
-    let Some(ls) = local_size else {
-        return Err("missing OpExecutionMode LocalSize".to_string());
+
+    let ls = match exec_model {
+        ExecutionModel::GLCompute => {
+            let Some(ls) = local_size else {
+                return Err("missing OpExecutionMode LocalSize".to_string());
+            };
+            ls
+        }
+        ExecutionModel::Vertex => {
+            if !has_position_builtin {
+                return Err("vertex shader missing BuiltIn Position decoration".to_string());
+            }
+            [0, 0, 0]
+        }
+        ExecutionModel::Fragment => {
+            if !has_origin_upper_left {
+                return Err("fragment shader missing OpExecutionMode OriginUpperLeft".to_string());
+            }
+            [0, 0, 0]
+        }
     };
 
     // Validate every StorageBuffer variable has DescriptorSet, Binding, Block, Offset, ArrayStride.
@@ -2547,13 +3277,56 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, String> {
         storage_bindings.push((set, binding));
     }
 
+    // Validate every Uniform buffer variable has DescriptorSet, Binding, Block, and Offset.
+    let mut uniform_bindings = Vec::new();
+    for (var_id, ptr_ty) in uniform_vars {
+        let Some(&set) = descriptor_sets.get(&var_id) else {
+            return Err(format!(
+                "Uniform %{var_id} missing DescriptorSet decoration"
+            ));
+        };
+        let Some(&binding) = bindings.get(&var_id) else {
+            return Err(format!("Uniform %{var_id} missing Binding decoration"));
+        };
+        if let Some(&(_, struct_ty)) = ptr_to_pointee.get(&ptr_ty) {
+            if !block_structs.contains(&struct_ty) {
+                return Err(format!(
+                    "Uniform struct %{struct_ty} missing Block decoration"
+                ));
+            }
+            if !offset_structs.contains(&struct_ty) {
+                return Err(format!(
+                    "Uniform struct %{struct_ty} missing member 0 Offset decoration"
+                ));
+            }
+        }
+        uniform_bindings.push((set, binding));
+    }
+
+    let mut input_locations: Vec<u32> = input_vars
+        .iter()
+        .filter_map(|id| locations.get(id).copied())
+        .collect();
+    input_locations.sort_unstable();
+    let mut output_locations: Vec<u32> = output_vars
+        .iter()
+        .filter_map(|id| locations.get(id).copied())
+        .collect();
+    output_locations.sort_unstable();
+
     Ok(SpirvSummary {
         version,
         bound,
         capabilities,
+        execution_model: exec_model,
         entry_point: entry_point_name,
         local_size: ls,
         storage_bindings,
+        uniform_bindings,
+        input_locations,
+        output_locations,
+        has_origin_upper_left,
+        has_position_builtin,
         instruction_count,
     })
 }

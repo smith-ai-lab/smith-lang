@@ -13,8 +13,9 @@ use crate::scalar::{
 };
 
 use super::spirv::{
-    BufferBinding, DEFAULT_LOCAL_SIZE, ElementType, KernelSpec, ReductionKind,
-    find_selection_merge, normalize_selection_cfg, topo_order,
+    BufferBinding, DEFAULT_LOCAL_SIZE, ElementType, GraphicsPipelineSpec, KernelSpec,
+    ReductionKind, ShaderField, ShaderType, find_selection_merge, normalize_selection_cfg,
+    topo_order,
 };
 
 /// A compiled MSL compute kernel paired with its kernel metadata.
@@ -23,6 +24,41 @@ pub struct CompiledMslKernel {
     pub spec: KernelSpec,
     pub entry_point: String,
     pub source: String,
+}
+
+/// A compiled MSL graphics pipeline (vertex + fragment functions in one MSL
+/// library source) paired with its interface metadata.
+#[derive(Clone, Debug)]
+pub struct CompiledMslGraphicsPipeline {
+    pub spec: GraphicsPipelineSpec,
+    pub vertex_entry: String,
+    pub fragment_entry: String,
+    pub source: String,
+}
+
+impl CompiledMslGraphicsPipeline {
+    pub fn vertex_entry(&self) -> &str {
+        &self.vertex_entry
+    }
+
+    pub fn fragment_entry(&self) -> &str {
+        &self.fragment_entry
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+}
+
+/// Summary returned by [`validate_msl_graphics`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MslGraphicsSummary {
+    pub vertex_entry: String,
+    pub fragment_entry: String,
+    pub vertex_attributes: Vec<u32>,
+    pub has_uniforms: bool,
+    pub has_position: bool,
+    pub line_count: usize,
 }
 
 impl CompiledMslKernel {
@@ -300,9 +336,259 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
     })
 }
 
+fn shader_type_msl(st: ShaderType) -> &'static str {
+    match st {
+        ShaderType::F32 => "float",
+        ShaderType::Vec2 => "float2",
+        ShaderType::Vec4 => "float4",
+        ShaderType::I32 => "int",
+        ShaderType::U32 => "uint",
+    }
+}
+
+fn unpack_msl_shader_field(base_expr: &str, field: &ShaderField, dst: &mut Vec<MslVal>) {
+    match field.ty {
+        ShaderType::F32 => dst.push(MslVal::Ssa(base_expr.to_string(), MslTy::F32)),
+        ShaderType::U32 => dst.push(MslVal::Ssa(base_expr.to_string(), MslTy::U32)),
+        ShaderType::I32 => dst.push(MslVal::Ssa(format!("uint({base_expr})"), MslTy::U32)),
+        ShaderType::Vec2 => {
+            dst.push(MslVal::Ssa(format!("{base_expr}.x"), MslTy::F32));
+            dst.push(MslVal::Ssa(format!("{base_expr}.y"), MslTy::F32));
+        }
+        ShaderType::Vec4 => {
+            dst.push(MslVal::Ssa(format!("{base_expr}.x"), MslTy::F32));
+            dst.push(MslVal::Ssa(format!("{base_expr}.y"), MslTy::F32));
+            dst.push(MslVal::Ssa(format!("{base_expr}.z"), MslTy::F32));
+            dst.push(MslVal::Ssa(format!("{base_expr}.w"), MslTy::F32));
+        }
+    }
+}
+
+fn pack_msl_shader_expr(vars: &[(String, MslTy)], st: ShaderType) -> String {
+    match st {
+        ShaderType::F32 | ShaderType::U32 => vars[0].0.clone(),
+        ShaderType::I32 => format!("int({})", vars[0].0),
+        ShaderType::Vec2 => format!("float2({}, {})", vars[0].0, vars[1].0),
+        ShaderType::Vec4 => format!(
+            "float4({}, {}, {}, {})",
+            vars[0].0, vars[1].0, vars[2].0, vars[3].0
+        ),
+    }
+}
+
+/// Emits a valid Metal Shading Language graphics pipeline (vertex + fragment
+/// shader pair in one MSL library) for `spec`.
+pub fn emit_graphics_pipeline(
+    spec: &GraphicsPipelineSpec,
+) -> Result<CompiledMslGraphicsPipeline, String> {
+    let base = sanitize_ident(&spec.name);
+    let vertex_entry = format!("{base}_vs");
+    let fragment_entry = format!("{base}_fs");
+
+    let mut src = String::with_capacity(2048);
+    src.push_str("#include <metal_stdlib>\n");
+    src.push_str("using namespace metal;\n\n");
+
+    // Vertex input struct (`[[stage_in]]`).
+    src.push_str("struct VertexIn {\n");
+    for field in &spec.vertex_fields {
+        let ty = shader_type_msl(field.ty);
+        let fname = sanitize_ident(&field.name);
+        let _ = writeln!(src, "    {ty} {fname} [[attribute({})]];", field.location);
+    }
+    src.push_str("};\n\n");
+
+    // Uniform struct (`[[buffer(1)]]`) if non-empty.
+    let has_uniforms = !spec.uniform_fields.is_empty();
+    if has_uniforms {
+        src.push_str("struct Uniforms {\n");
+        for field in &spec.uniform_fields {
+            let ty = shader_type_msl(field.ty);
+            let fname = sanitize_ident(&field.name);
+            let _ = writeln!(src, "    {ty} {fname};");
+        }
+        src.push_str("};\n\n");
+    }
+
+    // Vertex output / Fragment input struct (`[[position]]` + interpolants).
+    src.push_str("struct VertexOut {\n");
+    src.push_str("    float4 position [[position]];\n");
+    for field in &spec.interpolant_fields {
+        let ty = shader_type_msl(field.ty);
+        let fname = sanitize_ident(&field.name);
+        let flat = if field.ty.is_integer() {
+            " [[flat]]"
+        } else {
+            ""
+        };
+        let _ = writeln!(src, "    {ty} {fname}{flat};");
+    }
+    src.push_str("};\n\n");
+
+    // Vertex shader function.
+    let _ = writeln!(src, "vertex VertexOut {vertex_entry}(");
+    if has_uniforms {
+        src.push_str("    VertexIn v_in [[stage_in]],\n");
+        src.push_str("    constant Uniforms& u_in [[buffer(1)]]\n");
+    } else {
+        src.push_str("    VertexIn v_in [[stage_in]]\n");
+    }
+    src.push_str(") {\n");
+
+    let mut vs_params = Vec::new();
+    for field in &spec.vertex_fields {
+        let fname = sanitize_ident(&field.name);
+        unpack_msl_shader_field(&format!("v_in.{fname}"), field, &mut vs_params);
+    }
+    for field in &spec.uniform_fields {
+        let fname = sanitize_ident(&field.name);
+        unpack_msl_shader_field(&format!("u_in.{fname}"), field, &mut vs_params);
+    }
+
+    let expected_inter: usize = spec
+        .interpolant_fields
+        .iter()
+        .map(|f| f.ty.scalar_count())
+        .sum();
+    let vs_ret_count = 4 + expected_inter;
+    let mut vs_ret_vars: Vec<(String, MslTy)> = Vec::with_capacity(vs_ret_count);
+    for (idx, &rty) in spec.vertex_body.results.iter().enumerate() {
+        let mty = scalar_to_msl_ty(rty)?;
+        let rname = format!("vs_ret_{idx}");
+        let _ = writeln!(src, "    {} {rname};", mty.msl_name());
+        vs_ret_vars.push((rname, mty));
+    }
+    if vs_ret_vars.len() != vs_ret_count {
+        return Err(format!(
+            "vertex shader `{}` returns {} scalars, expected {vs_ret_count}",
+            spec.name,
+            vs_ret_vars.len()
+        ));
+    }
+    emit_scalar_body_multi(
+        &mut src,
+        &spec.vertex_body,
+        &vs_params,
+        &[],
+        &[],
+        ReturnSink::Multi { vars: &vs_ret_vars },
+        1,
+    )?;
+    src.push_str("    VertexOut out;\n");
+    let pos_expr = pack_msl_shader_expr(&vs_ret_vars[0..4], ShaderType::Vec4);
+    let _ = writeln!(src, "    out.position = {pos_expr};");
+    let mut cursor = 4usize;
+    for field in &spec.interpolant_fields {
+        let n = field.ty.scalar_count();
+        let fname = sanitize_ident(&field.name);
+        let expr = pack_msl_shader_expr(&vs_ret_vars[cursor..cursor + n], field.ty);
+        let _ = writeln!(src, "    out.{fname} = {expr};");
+        cursor += n;
+    }
+    src.push_str("    return out;\n");
+    src.push_str("}\n\n");
+
+    // Fragment shader function.
+    let _ = writeln!(src, "fragment float4 {fragment_entry}(");
+    if has_uniforms {
+        src.push_str("    VertexOut v_out [[stage_in]],\n");
+        src.push_str("    constant Uniforms& u_in [[buffer(1)]]\n");
+    } else {
+        src.push_str("    VertexOut v_out [[stage_in]]\n");
+    }
+    src.push_str(") {\n");
+
+    let mut fs_params = Vec::new();
+    for field in &spec.interpolant_fields {
+        let fname = sanitize_ident(&field.name);
+        unpack_msl_shader_field(&format!("v_out.{fname}"), field, &mut fs_params);
+    }
+    for field in &spec.uniform_fields {
+        let fname = sanitize_ident(&field.name);
+        unpack_msl_shader_field(&format!("u_in.{fname}"), field, &mut fs_params);
+    }
+
+    let mut fs_ret_vars: Vec<(String, MslTy)> = Vec::with_capacity(4);
+    for (idx, &rty) in spec.fragment_body.results.iter().enumerate() {
+        let mty = scalar_to_msl_ty(rty)?;
+        let rname = format!("fs_ret_{idx}");
+        let _ = writeln!(src, "    {} {rname};", mty.msl_name());
+        fs_ret_vars.push((rname, mty));
+    }
+    if fs_ret_vars.len() != 4 {
+        return Err(format!(
+            "fragment shader `{}` returns {} scalars, expected 4 (Vec4 color)",
+            spec.name,
+            fs_ret_vars.len()
+        ));
+    }
+    emit_scalar_body_multi(
+        &mut src,
+        &spec.fragment_body,
+        &fs_params,
+        &[],
+        &[],
+        ReturnSink::Multi { vars: &fs_ret_vars },
+        1,
+    )?;
+    let color_expr = pack_msl_shader_expr(&fs_ret_vars[0..4], ShaderType::Vec4);
+    let _ = writeln!(src, "    return {color_expr};");
+    src.push_str("}\n");
+
+    Ok(CompiledMslGraphicsPipeline {
+        spec: spec.clone(),
+        vertex_entry,
+        fragment_entry,
+        source: src,
+    })
+}
+
 fn push_indent(out: &mut String, level: usize) {
     for _ in 0..level {
         out.push_str("    ");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReturnSink<'a> {
+    Single { elem: ElementType, var: &'a str },
+    Multi { vars: &'a [(String, MslTy)] },
+}
+
+fn emit_return_assign(
+    out: &mut String,
+    vals: &HashMap<Value, MslVal>,
+    ret_vals: &[Value],
+    sink: ReturnSink<'_>,
+    indent: usize,
+) -> Result<(), String> {
+    match sink {
+        ReturnSink::Single { elem, var } => {
+            if ret_vals.len() != 1 {
+                return Err("kernel body must return a single scalar value".to_string());
+            }
+            let (expr, mty) = expect_ssa(vals, ret_vals[0])?;
+            let casted = cast_to_elem(expr, mty, elem)?;
+            push_indent(out, indent);
+            let _ = writeln!(out, "{var} = {casted};");
+            Ok(())
+        }
+        ReturnSink::Multi { vars } => {
+            if ret_vals.len() != vars.len() {
+                return Err(format!(
+                    "shader body returned {} values, expected {}",
+                    ret_vals.len(),
+                    vars.len()
+                ));
+            }
+            for (&rv, (vname, want_ty)) in ret_vals.iter().zip(vars.iter()) {
+                let (expr, mty) = expect_ssa(vals, rv)?;
+                let coerced = ensure_matching(expr, mty, *want_ty);
+                push_indent(out, indent);
+                let _ = writeln!(out, "{vname} = {coerced};");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -324,29 +610,59 @@ fn emit_scalar_body(
     if entry_params.is_empty() {
         return Err("kernel body missing invocation index parameter".to_string());
     }
+    let mut init_params = Vec::with_capacity(entry_params.len());
+    init_params.push(MslVal::Ssa(gid_expr.to_string(), MslTy::U32));
+    for idx in 0..entry_params.len().saturating_sub(1) {
+        init_params.push(MslVal::BufferBase(idx));
+    }
+    emit_scalar_body_multi(
+        out,
+        func,
+        &init_params,
+        all_buffers,
+        buf_names,
+        ReturnSink::Single {
+            elem: out_elem,
+            var: out_var,
+        },
+        indent,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_scalar_body_multi(
+    out: &mut String,
+    func: &Function,
+    init_params: &[MslVal],
+    all_buffers: &[&BufferBinding],
+    buf_names: &[String],
+    sink: ReturnSink<'_>,
+    indent: usize,
+) -> Result<(), String> {
+    if func.blocks.is_empty() {
+        return Err("shader body has no blocks".to_string());
+    }
+    let entry_params = &func.blocks[0].params;
+    if entry_params.len() != init_params.len() {
+        return Err(format!(
+            "shader body expects {} parameters, got {}",
+            entry_params.len(),
+            init_params.len()
+        ));
+    }
 
     if func.blocks.len() == 1 {
         let mut vals: HashMap<Value, MslVal> = HashMap::new();
-        vals.insert(
-            entry_params[0],
-            MslVal::Ssa(gid_expr.to_string(), MslTy::U32),
-        );
-        for (idx, &p) in entry_params.iter().skip(1).enumerate() {
-            vals.insert(p, MslVal::BufferBase(idx));
+        for (&p, mv) in entry_params.iter().zip(init_params.iter()) {
+            vals.insert(p, mv.clone());
         }
         let block = &func.blocks[0];
         for inst in &block.instructions {
             emit_scalar_inst(out, func, inst, &mut vals, all_buffers, buf_names, indent)?;
         }
         return match &block.end {
-            End::Return(ret_vals) if ret_vals.len() == 1 => {
-                let (expr, mty) = expect_ssa(&vals, ret_vals[0])?;
-                let casted = cast_to_elem(expr, mty, out_elem)?;
-                push_indent(out, indent);
-                let _ = writeln!(out, "{out_var} = {casted};");
-                Ok(())
-            }
-            _ => Err("kernel body must return a single scalar value".to_string()),
+            End::Return(ret_vals) => emit_return_assign(out, &vals, ret_vals, sink, indent),
+            _ => Err("single-block shader body must end with Return".to_string()),
         };
     }
 
@@ -356,12 +672,8 @@ fn emit_scalar_body(
 
     let mut vals: HashMap<Value, MslVal> = HashMap::new();
     let norm_entry_params = &norm.blocks[0].params;
-    vals.insert(
-        norm_entry_params[0],
-        MslVal::Ssa(gid_expr.to_string(), MslTy::U32),
-    );
-    for (idx, &p) in norm_entry_params.iter().skip(1).enumerate() {
-        vals.insert(p, MslVal::BufferBase(idx));
+    for (&p, mv) in norm_entry_params.iter().zip(init_params.iter()) {
+        vals.insert(p, mv.clone());
     }
 
     // Pre-declare all block parameters (phis) in the enclosing scope so branches
@@ -390,8 +702,7 @@ fn emit_scalar_body(
         &phi_tys,
         all_buffers,
         buf_names,
-        out_elem,
-        out_var,
+        sink,
         indent,
     )
 }
@@ -406,8 +717,7 @@ fn emit_region(
     phi_tys: &HashMap<(usize, usize), (String, MslTy)>,
     all_buffers: &[&BufferBinding],
     buf_names: &[String],
-    out_elem: ElementType,
-    out_var: &str,
+    sink: ReturnSink<'_>,
     indent: usize,
 ) -> Result<(), String> {
     let mut curr = start;
@@ -423,7 +733,7 @@ fn emit_region(
             }
             End::Switch { on, jumps } => {
                 if jumps.is_empty() {
-                    return Err("empty switch in MSL kernel".to_string());
+                    return Err("empty switch in MSL shader".to_string());
                 }
                 let all_same = jumps
                     .iter()
@@ -459,8 +769,7 @@ fn emit_region(
                         phi_tys,
                         all_buffers,
                         buf_names,
-                        out_elem,
-                        out_var,
+                        sink,
                         indent + 1,
                     )?;
                     push_indent(out, indent);
@@ -482,8 +791,7 @@ fn emit_region(
                         phi_tys,
                         all_buffers,
                         buf_names,
-                        out_elem,
-                        out_var,
+                        sink,
                         indent + 1,
                     )?;
                     push_indent(out, indent);
@@ -511,8 +819,7 @@ fn emit_region(
                             phi_tys,
                             all_buffers,
                             buf_names,
-                            out_elem,
-                            out_var,
+                            sink,
                             indent + 2,
                         )?;
                         push_indent(out, indent + 2);
@@ -539,8 +846,7 @@ fn emit_region(
                         phi_tys,
                         all_buffers,
                         buf_names,
-                        out_elem,
-                        out_var,
+                        sink,
                         indent + 2,
                     )?;
                     push_indent(out, indent + 2);
@@ -552,15 +858,9 @@ fn emit_region(
                     curr = merge;
                 }
             }
-            End::Return(ret_vals) if ret_vals.len() == 1 => {
-                let (expr, mty) = expect_ssa(vals, ret_vals[0])?;
-                let casted = cast_to_elem(expr, mty, out_elem)?;
-                push_indent(out, indent);
-                let _ = writeln!(out, "{out_var} = {casted};");
+            End::Return(ret_vals) => {
+                emit_return_assign(out, vals, ret_vals, sink, indent)?;
                 break;
-            }
-            End::Return(_) => {
-                return Err("kernel body must return a single scalar value".to_string());
             }
         }
     }
@@ -1228,6 +1528,111 @@ pub fn validate_msl(source: &str) -> Result<MslSummary, String> {
         entry_point,
         buffer_bindings,
         is_reduction,
+        line_count: source.lines().count(),
+    })
+}
+
+/// Structurally validates a generated MSL graphics pipeline source string
+/// (containing both a `vertex` and a `fragment` function) on any platform.
+pub fn validate_msl_graphics(source: &str) -> Result<MslGraphicsSummary, String> {
+    if !source.contains("#include <metal_stdlib>") {
+        return Err("MSL graphics shader missing `#include <metal_stdlib>`".to_string());
+    }
+    if !source.contains("using namespace metal;") {
+        return Err("MSL graphics shader missing `using namespace metal;`".to_string());
+    }
+
+    // Balanced braces check.
+    let mut brace_depth = 0i32;
+    let mut paren_depth = 0i32;
+    for ch in source.chars() {
+        match ch {
+            '{' => brace_depth += 1,
+            '}' => {
+                brace_depth -= 1;
+                if brace_depth < 0 {
+                    return Err("unmatched `}` in MSL graphics shader".to_string());
+                }
+            }
+            '(' => paren_depth += 1,
+            ')' => {
+                paren_depth -= 1;
+                if paren_depth < 0 {
+                    return Err("unmatched `)` in MSL graphics shader".to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if brace_depth != 0 {
+        return Err(format!(
+            "unbalanced braces in MSL graphics shader (depth={brace_depth})"
+        ));
+    }
+    if paren_depth != 0 {
+        return Err(format!(
+            "unbalanced parentheses in MSL graphics shader (depth={paren_depth})"
+        ));
+    }
+
+    // Extract vertex entry point (`vertex VertexOut <name>(`).
+    let vertex_entry = source
+        .find("vertex VertexOut ")
+        .and_then(|pos| {
+            let after = &source[pos + "vertex VertexOut ".len()..];
+            after.find('(').map(|end| after[..end].trim().to_string())
+        })
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "MSL graphics shader missing `vertex VertexOut <name>(`".to_string())?;
+
+    // Extract fragment entry point (`fragment float4 <name>(`).
+    let fragment_entry = source
+        .find("fragment float4 ")
+        .and_then(|pos| {
+            let after = &source[pos + "fragment float4 ".len()..];
+            after.find('(').map(|end| after[..end].trim().to_string())
+        })
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "MSL graphics shader missing `fragment float4 <name>(`".to_string())?;
+
+    let has_position = source.contains("[[position]]");
+    if !has_position {
+        return Err("MSL graphics shader missing `[[position]]` output".to_string());
+    }
+    if !source.contains("[[stage_in]]") {
+        return Err("MSL graphics shader missing `[[stage_in]]`".to_string());
+    }
+
+    // Parse `[[attribute(N)]]` indices.
+    let mut vertex_attributes = Vec::new();
+    let mut rest = source;
+    while let Some(pos) = rest.find("[[attribute(") {
+        let tail = &rest[pos + "[[attribute(".len()..];
+        let end = tail
+            .find(")]]")
+            .ok_or_else(|| "unterminated `[[attribute(...)]]`".to_string())?;
+        let idx: u32 = tail[..end]
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid attribute index `{}`", &tail[..end]))?;
+        vertex_attributes.push(idx);
+        rest = &tail[end + ")]]".len()..];
+    }
+
+    let has_uniforms = source.contains("struct Uniforms");
+
+    for token in source.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if token == "double" {
+            return Err("MSL graphics shader contains unsupported `double` type".to_string());
+        }
+    }
+
+    Ok(MslGraphicsSummary {
+        vertex_entry,
+        fragment_entry,
+        vertex_attributes,
+        has_uniforms,
+        has_position,
         line_count: source.lines().count(),
     })
 }

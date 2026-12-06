@@ -1857,20 +1857,83 @@ impl<'a> Checker<'a> {
             let Expr::Call(call) = e else {
                 continue;
             };
-            if !self.device_calls.contains(&addr(call)) || call.args.len() != 2 {
+            if self.device_calls.contains(&addr(call)) && call.args.len() == 2 {
+                let Expr::Lambda(l) = &call.args[1].value else {
+                    continue;
+                };
+                if !l.params.is_empty() {
+                    continue;
+                }
+                found = true;
+                let checked = checked_by_scope.entry(addr(call)).or_default();
+                self.check_gpu_body(&l.body, owner, scope, env, inst_pos, unbuilt, checked);
                 continue;
             }
-            let Expr::Lambda(l) = &call.args[1].value else {
-                continue;
-            };
-            if !l.params.is_empty() {
-                continue;
+            if let Some((callee_t, type_args)) = self.resolve_gpu_call(call, env, unbuilt)
+                && self.is_std_gpu_pipeline(callee_t)
+            {
+                found = true;
+                let checked = checked_by_scope.entry(addr(call)).or_default();
+                // Check shader interface types V, U, I for fixed-size data.
+                for ty in &type_args {
+                    if !ty.has_param()
+                        && !ty.unknown()
+                        && let Some(reason) = dynamic_type_reason(self.defs, ty)
+                    {
+                        let desc = self.defs.describe(ty, scope);
+                        self.errors.push(Error::new(
+                            inst_pos.unwrap_or(call.pos),
+                            format!(
+                                "`gpu.pipeline` allows only fixed-size data, and `{desc}` is not fixed-size ({reason})"
+                            ),
+                        ));
+                    }
+                }
+                let mut direct_callees: Vec<(Pos, Template, Vec<Ty>)> = Vec::new();
+                for arg in &call.args {
+                    match &arg.value {
+                        Expr::Lambda(l) => {
+                            self.check_gpu_body(
+                                &l.body, owner, scope, env, inst_pos, unbuilt, checked,
+                            );
+                        }
+                        _ => {
+                            if let Some(&g) = self.fn_values.get(&addr(&arg.value)) {
+                                direct_callees.push((
+                                    arg.value.pos(),
+                                    Template::Free(g),
+                                    Vec::new(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if !direct_callees.is_empty() {
+                    self.check_gpu_callees(
+                        direct_callees,
+                        owner,
+                        !env.is_empty(),
+                        inst_pos,
+                        unbuilt,
+                        checked,
+                    );
+                }
             }
-            found = true;
-            let checked = checked_by_scope.entry(addr(call)).or_default();
-            self.check_gpu_body(&l.body, owner, scope, env, inst_pos, unbuilt, checked);
         }
         found
+    }
+
+    fn is_std_gpu_pipeline(&self, t: Template) -> bool {
+        matches!(t, Template::Free(f) if {
+            let func = &self.defs.file.functions[f];
+            func.name == "pipeline"
+                && self
+                    .defs
+                    .file
+                    .modules
+                    .iter()
+                    .any(|(n, label)| *n == module_of(func.pos) && label == "std.gpu")
+        })
     }
 
     fn gpu_template_walkable(&self, t: Template, unbuilt: &Set<usize>) -> bool {
@@ -2014,6 +2077,29 @@ impl<'a> Checker<'a> {
             }
         }
 
+        self.check_gpu_callees(
+            direct_callees,
+            owner,
+            instantiating,
+            inst_pos,
+            unbuilt,
+            checked_in_scope,
+        );
+    }
+
+    /// Walks all templates transitively reachable from `direct_callees` and
+    /// enforces GPU device rules (fixed-size data, no effects/I/O/handlers,
+    /// tail-recursion only).
+    fn check_gpu_callees(
+        &mut self,
+        direct_callees: Vec<(Pos, Template, Vec<Ty>)>,
+        owner: Template,
+        instantiating: bool,
+        inst_pos: Option<Pos>,
+        unbuilt: &Set<usize>,
+        checked_in_scope: &mut Set<Template>,
+    ) {
+        let defs = self.defs;
         // Build the complete reachable Template call graph from `direct_callees`
         // for SCC-based recursion checking and check every reachable template
         // for dynamic types, value calls, arenas, handlers, and system calls.
