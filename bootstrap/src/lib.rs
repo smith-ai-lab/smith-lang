@@ -139,6 +139,48 @@ pub fn emit_gpu_msl_kernels(
     Ok(compiled)
 }
 
+/// Compiles every GPU graphics pipeline (`std.gpu.pipeline`) reachable from
+/// `main` into SPIR-V 1.3 vertex and fragment shader binaries.
+pub fn emit_gpu_graphics_pipelines(
+    source: &[u8],
+) -> Result<Vec<target::spirv::CompiledGraphicsPipeline>, Vec<diag::Error>> {
+    let tokens = lexer::lex(source).map_err(in_order)?;
+    let file = parser::parse(&tokens).map_err(in_order)?;
+    let checked = check::check_gpu_kernels(file, &check::Library::standard()).map_err(in_order)?;
+    let mut compiled = Vec::with_capacity(checked.gpu_graphics_pipelines.len());
+    for spec in &checked.gpu_graphics_pipelines {
+        let pipe = target::spirv::emit_graphics_pipeline(spec).map_err(|msg| {
+            vec![diag::Error::new(
+                diag::Pos { line: 1, col: 1 },
+                format!("SPIR-V graphics emission failed for `{}`: {msg}", spec.name),
+            )]
+        })?;
+        compiled.push(pipe);
+    }
+    Ok(compiled)
+}
+
+/// Compiles every GPU graphics pipeline (`std.gpu.pipeline`) reachable from
+/// `main` into Metal Shading Language (MSL) vertex and fragment shaders.
+pub fn emit_gpu_msl_graphics_pipelines(
+    source: &[u8],
+) -> Result<Vec<target::msl::CompiledMslGraphicsPipeline>, Vec<diag::Error>> {
+    let tokens = lexer::lex(source).map_err(in_order)?;
+    let file = parser::parse(&tokens).map_err(in_order)?;
+    let checked = check::check_gpu_kernels(file, &check::Library::standard()).map_err(in_order)?;
+    let mut compiled = Vec::with_capacity(checked.gpu_graphics_pipelines.len());
+    for spec in &checked.gpu_graphics_pipelines {
+        let pipe = target::msl::emit_graphics_pipeline(spec).map_err(|msg| {
+            vec![diag::Error::new(
+                diag::Pos { line: 1, col: 1 },
+                format!("MSL graphics emission failed for `{}`: {msg}", spec.name),
+            )]
+        })?;
+        compiled.push(pipe);
+    }
+    Ok(compiled)
+}
+
 /// How many functions and implementations of the prelude a source file reaches,
 /// which are the ones the checker checks, or the errors `compile` reports
 /// before a target is involved.

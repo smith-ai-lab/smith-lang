@@ -59,14 +59,22 @@ pub(super) fn lower(typed: &Typed, start: Instance) -> Result<form::Program, Vec
     lower_with(typed, start, true)
 }
 
-/// Extracts GPU compute kernels for every `for` comprehension and reduction
-/// inside `with device(gpu)` (and `std.gpu.run`) reachable from `start`.
+/// Extracts GPU compute kernels (`for` comprehensions and reductions inside
+/// `with device(gpu)` or `std.gpu.run`) and GPU graphics pipelines
+/// (`std.gpu.pipeline`) reachable from `start`.
 pub(super) fn lower_gpu_kernels(
     typed: &Typed,
     start: Instance,
-) -> Result<Vec<crate::target::spirv::KernelSpec>, Vec<Error>> {
+) -> Result<
+    (
+        Vec<crate::target::spirv::KernelSpec>,
+        Vec<crate::target::spirv::GraphicsPipelineSpec>,
+    ),
+    Vec<Error>,
+> {
     let mut lowering = Lowering::new(typed, false);
     lowering.gpu_kernels = Some(Vec::new());
+    lowering.gpu_graphics_pipelines = Some(Vec::new());
     lowering.add(Body::Copy(start));
     let mut functions = Vec::new();
     let mut extracted_device: HashSet<Instance> = HashSet::new();
@@ -117,33 +125,41 @@ pub(super) fn lower_gpu_kernels(
     if !lowering.errors.is_empty() {
         return Err(lowering.errors);
     }
-    let mut kernels = lowering.gpu_kernels.unwrap_or_default();
-    for spec in &mut kernels {
-        let has_call = spec.body.blocks.iter().any(|b| {
+    let finalize_shader = |body: &mut form::Function, functions: &[form::Function]| {
+        let has_call = body.blocks.iter().any(|b| {
             b.instructions
                 .iter()
                 .any(|inst| matches!(inst.op, form::Op::Call { .. }))
         });
         if has_call {
-            let mut all_fns = functions.clone();
+            let mut all_fns = functions.to_vec();
             let main_idx = all_fns.len();
-            all_fns.push(spec.body.clone());
+            all_fns.push(body.clone());
             let mini = form::Program {
                 data: Vec::new(),
                 functions: all_fns,
                 main: main_idx,
             };
             let inlined = crate::scalar::inline(mini);
-            spec.body = inlined.functions[inlined.main].clone();
+            *body = inlined.functions[inlined.main].clone();
         }
         let fused = crate::scalar::fuse(&form::Program {
             data: Vec::new(),
-            functions: vec![spec.body.clone()],
+            functions: vec![body.clone()],
             main: 0,
         });
-        spec.body = fused.functions.into_iter().next().expect("kernel body");
+        *body = fused.functions.into_iter().next().expect("shader body");
+    };
+    let mut kernels = lowering.gpu_kernels.unwrap_or_default();
+    for spec in &mut kernels {
+        finalize_shader(&mut spec.body, &functions);
     }
-    Ok(kernels)
+    let mut pipelines = lowering.gpu_graphics_pipelines.unwrap_or_default();
+    for spec in &mut pipelines {
+        finalize_shader(&mut spec.vertex_body, &functions);
+        finalize_shader(&mut spec.fragment_body, &functions);
+    }
+    Ok((kernels, pipelines))
 }
 
 /// The program that `start` runs, in the scalar form, with the stacks of tasks
@@ -318,6 +334,8 @@ struct Lowering<'a> {
     device_instances: HashSet<Instance>,
     /// When `Some`, collects extracted GPU compute kernel specifications.
     gpu_kernels: Option<Vec<crate::target::spirv::KernelSpec>>,
+    /// When `Some`, collects extracted GPU graphics pipeline specifications.
+    gpu_graphics_pipelines: Option<Vec<crate::target::spirv::GraphicsPipelineSpec>>,
     /// Address of a `for` expression already captured by an enclosing reduction.
     skip_for_addr: Option<usize>,
 }
@@ -356,6 +374,7 @@ impl<'a> Lowering<'a> {
             in_device: 0,
             device_instances: HashSet::new(),
             gpu_kernels: None,
+            gpu_graphics_pipelines: None,
             skip_for_addr: None,
         }
     }
@@ -2376,15 +2395,29 @@ impl<'a> Lowering<'a> {
                         t.holds_fn() && !defs.is_proof_ty(&t)
                     }) =>
                 {
-                    let is_gpu_run = matches!(instance.template, Template::Free(f) if {
-                        let func = &defs.file.functions[f];
-                        func.name == "run"
-                            && defs
-                                .file
-                                .modules
-                                .iter()
-                                .any(|(n, label)| *n == module_of(func.pos) && label == "std.gpu")
-                    });
+                    let gpu_fn_name =
+                        match instance.template {
+                            Template::Free(f) => {
+                                let func = &defs.file.functions[f];
+                                if defs.file.modules.iter().any(|(n, label)| {
+                                    *n == module_of(func.pos) && label == "std.gpu"
+                                }) {
+                                    Some(func.name.as_str())
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                    let is_gpu_run = gpu_fn_name == Some("run");
+                    if gpu_fn_name == Some("pipeline")
+                        && self.gpu_graphics_pipelines.is_some()
+                        && let Some(spec) =
+                            self.extract_graphics_pipeline(out, call, &instance, env)
+                        && let Some(pipelines) = self.gpu_graphics_pipelines.as_mut()
+                    {
+                        pipelines.push(spec);
+                    }
                     if is_gpu_run {
                         self.in_device += 1;
                     }
@@ -2624,6 +2657,279 @@ impl<'a> Lowering<'a> {
         }
         let (start, size) = self.offset(&ty, &[(call.callee.clone(), call.name_pos)]);
         values[start..start + size].to_vec()
+    }
+
+    /// Extracts a [`crate::target::spirv::GraphicsPipelineSpec`] from a call to
+    /// `std.gpu.pipeline(vertex: ..., fragment: ...)`.
+    fn extract_graphics_pipeline(
+        &mut self,
+        out: &Out<'a>,
+        call: &'a Call,
+        instance: &Instance,
+        env: &[Ty],
+    ) -> Option<crate::target::spirv::GraphicsPipelineSpec> {
+        use crate::target::spirv::{GraphicsPipelineSpec, ShaderField};
+
+        if instance.args.len() < 3 {
+            return None;
+        }
+        let v_ty = instance.args[0].clone();
+        let u_ty = instance.args[1].clone();
+        let i_ty = instance.args[2].clone();
+
+        let defs = self.typed.defs;
+        let view = defs.view(instance.template);
+        let params: Vec<(String, Ty)> = view
+            .params
+            .iter()
+            .map(|(n, t)| (n.clone(), t.subst(&instance.args)))
+            .collect();
+        let order = params_of(&params, defs.by_position(instance.template), &call.args)?;
+        let mut ordered_args: Vec<Option<&'a Expr>> = vec![None; params.len()];
+        for (arg, at) in call.args.iter().zip(order) {
+            ordered_args[at] = Some(&arg.value);
+        }
+        let vs_expr = ordered_args.first().copied().flatten()?;
+        let fs_expr = ordered_args.get(1).copied().flatten()?;
+
+        let mut vertex_fields: Vec<ShaderField> = Vec::new();
+        let mut vertex_offset = 0u32;
+        if !self.flatten_shader_type(&v_ty, "", false, &mut vertex_fields, &mut vertex_offset) {
+            return None;
+        }
+        let vertex_stride = vertex_offset;
+
+        let mut uniform_fields: Vec<ShaderField> = Vec::new();
+        let mut uniform_offset = 0u32;
+        if !self.flatten_shader_type(&u_ty, "", true, &mut uniform_fields, &mut uniform_offset) {
+            return None;
+        }
+        let uniform_size = if uniform_fields.is_empty() {
+            0
+        } else {
+            uniform_offset.div_ceil(16) * 16
+        };
+
+        let mut interpolant_fields: Vec<ShaderField> = Vec::new();
+        let mut inter_offset = 0u32;
+        if !self.flatten_shader_type(&i_ty, "", false, &mut interpolant_fields, &mut inter_offset) {
+            return None;
+        }
+
+        let pipe_idx = self.gpu_graphics_pipelines.as_ref().map_or(0, Vec::len);
+        let name = format!("gpu_pipeline_{pipe_idx}");
+
+        // Find std.gpu.Vec4 struct index for expected return types.
+        let vec4_idx = defs.file.structs.iter().position(|s| {
+            s.name == "Vec4"
+                && defs
+                    .file
+                    .modules
+                    .iter()
+                    .any(|(n, label)| *n == module_of(s.pos) && label == "std.gpu")
+        })?;
+        let vec4_ty = Ty::Struct(vec4_idx, Vec::new());
+        let vs_ret_ty = Ty::Tuple(vec![vec4_ty.clone(), i_ty.clone()]);
+
+        let saved_pipes = self.gpu_graphics_pipelines.take();
+        let saved_kernels = self.gpu_kernels.take();
+        let vertex_body = self.lower_shader_fn(
+            out,
+            vs_expr,
+            &[v_ty, u_ty.clone()],
+            &vs_ret_ty,
+            &format!("{name}_vs"),
+            env,
+        );
+        let fragment_body = self.lower_shader_fn(
+            out,
+            fs_expr,
+            &[i_ty, u_ty],
+            &vec4_ty,
+            &format!("{name}_fs"),
+            env,
+        );
+        self.gpu_graphics_pipelines = saved_pipes;
+        self.gpu_kernels = saved_kernels;
+
+        Some(GraphicsPipelineSpec {
+            name,
+            vertex_fields,
+            vertex_stride,
+            uniform_fields,
+            uniform_size,
+            interpolant_fields,
+            vertex_body: vertex_body?,
+            fragment_body: fragment_body?,
+        })
+    }
+
+    fn flatten_shader_type(
+        &self,
+        ty: &Ty,
+        prefix: &str,
+        std140: bool,
+        out: &mut Vec<crate::target::spirv::ShaderField>,
+        offset: &mut u32,
+    ) -> bool {
+        use crate::target::spirv::{ShaderField, ShaderType};
+
+        let mut push_field = |st: ShaderType| {
+            let align = if std140 { st.std140_align() } else { 4 };
+            let aligned = (*offset).div_ceil(align) * align;
+            let loc = out.len() as u32;
+            let name = if prefix.is_empty() {
+                format!("f{loc}")
+            } else {
+                prefix.to_string()
+            };
+            out.push(ShaderField {
+                name,
+                ty: st,
+                location: loc,
+                offset: aligned,
+            });
+            *offset = aligned + st.byte_size();
+        };
+
+        match ty {
+            Ty::Nothing => true,
+            Ty::Float(Float::F32) => {
+                push_field(ShaderType::F32);
+                true
+            }
+            Ty::Int(int_ty) if bits_of(*int_ty).count() <= 32 => {
+                if int_ty.signed() {
+                    push_field(ShaderType::I32);
+                } else {
+                    push_field(ShaderType::U32);
+                }
+                true
+            }
+            Ty::Struct(s, args) => {
+                let defs = self.typed.defs;
+                let sdef = &defs.file.structs[*s];
+                let is_std_gpu = defs
+                    .file
+                    .modules
+                    .iter()
+                    .any(|(n, label)| *n == module_of(sdef.pos) && label == "std.gpu");
+                if is_std_gpu && sdef.name == "Vec2" {
+                    push_field(ShaderType::Vec2);
+                    return true;
+                }
+                if is_std_gpu && sdef.name == "Vec4" {
+                    push_field(ShaderType::Vec4);
+                    return true;
+                }
+                for (fdecl, fty) in sdef.fields.iter().zip(&defs.fields[*s]) {
+                    let sub_ty = fty.subst(args);
+                    let sub_name = if prefix.is_empty() {
+                        fdecl.name.clone()
+                    } else {
+                        format!("{prefix}_{}", fdecl.name)
+                    };
+                    if !self.flatten_shader_type(&sub_ty, &sub_name, std140, out, offset) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Ty::Tuple(parts) => {
+                for (i, part) in parts.iter().enumerate() {
+                    let sub_name = if prefix.is_empty() {
+                        format!("t{i}")
+                    } else {
+                        format!("{prefix}_{i}")
+                    };
+                    if !self.flatten_shader_type(part, &sub_name, std140, out, offset) {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn lower_shader_fn(
+        &mut self,
+        out: &Out<'a>,
+        expr: &'a Expr,
+        param_tys: &[Ty],
+        ret_ty: &Ty,
+        name: &str,
+        env: &[Ty],
+    ) -> Option<form::Function> {
+        let mut kout = Out::new();
+        kout.place = out.place;
+        kout.written = out.written;
+
+        let mut param_scalar_groups: Vec<Vec<form::Value>> = Vec::with_capacity(param_tys.len());
+        for pty in param_tys {
+            let kinds = self.scalars(pty);
+            let mut vals = Vec::with_capacity(kinds.len());
+            for k in kinds {
+                let id = form::Value(kout.types.len());
+                kout.types.push(k);
+                kout.blocks[0].params.push(id);
+                vals.push(id);
+            }
+            param_scalar_groups.push(vals);
+        }
+
+        let (body_stmts, body_env): (&'a [Stmt], &[Ty]) = match expr {
+            Expr::Lambda(l) => {
+                if l.params.len() != param_tys.len() {
+                    return None;
+                }
+                for ((param, pty), vals) in l
+                    .params
+                    .iter()
+                    .zip(param_tys.iter())
+                    .zip(param_scalar_groups)
+                {
+                    kout.define(&param.0, pty.clone(), vals);
+                }
+                (&l.body, env)
+            }
+            _ => {
+                let &f_idx = self.typed.fn_values.get(&addr(expr))?;
+                let func = &self.typed.defs.file.functions[f_idx];
+                if func.params.len() != param_tys.len() {
+                    return None;
+                }
+                for ((param, pty), vals) in func
+                    .params
+                    .iter()
+                    .zip(param_tys.iter())
+                    .zip(param_scalar_groups)
+                {
+                    kout.define(&param.name, pty.clone(), vals);
+                }
+                (&func.body, &[])
+            }
+        };
+
+        let gives = self.block(&mut kout, body_stmts, body_env);
+        let held = if let Some(Stmt::Expr(last_expr)) = body_stmts.last() {
+            let given = self.typed.type_of(last_expr, body_env);
+            self.held_as(&mut kout, &given, ret_ty, gives)
+        } else {
+            gives
+        };
+        let expected_results = self.scalars(ret_ty);
+        if held.len() != expected_results.len() {
+            return None;
+        }
+        kout.blocks[kout.current].end = form::End::Return(held);
+        Some(form::Function {
+            types: kout.types,
+            results: expected_results,
+            blocks: kout.blocks,
+            cold: false,
+            name: name.to_string(),
+        })
     }
 }
 

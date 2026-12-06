@@ -1,3 +1,5 @@
+use std.list (push)
+
 // Two-component 32-bit float vector.
 pub struct Vec2 {
   pub x: f32
@@ -39,4 +41,85 @@ pub fn run[T: Copy, R](buf: mut Buffer[T], body: fn(T) -> (T, R)) -> R <Gpu>
   (next, result) = body(buf.value)
   buf = upload(next)
   result
+}
+
+// Vertex buffer on the GPU holding vertices of type `V`.
+pub struct Mesh[V] {
+  id: u64
+  marker: Option[V]
+}
+
+without Copy for Mesh
+
+// Compiled vertex and fragment graphics pipeline for vertex `V` and uniform `U`.
+pub struct Pipeline[V, U] {
+  id: u64
+  vertex_marker: Option[V]
+  uniform_marker: Option[U]
+}
+
+without Copy for Pipeline
+
+// Scoped render target for a single frame.
+pub struct Frame {
+  width: Nat
+  height: Nat
+  clear_color: Vec4
+}
+
+without Copy for Frame
+
+fn touch_gpu() <Gpu> {
+  with device(gpu)
+  ()
+}
+
+// Uploads a fixed-size array or list of vertices as a GPU mesh.
+pub fn mesh[V](vertices: List[V]) -> Mesh[V] <Gpu> {
+  touch_gpu()
+  Mesh(id: 0, marker: .none)
+}
+
+// Compiles typed vertex and fragment shaders into a graphics pipeline.
+pub fn pipeline[V, U, I](
+  ;
+  vertex: fn(V, U) -> (Vec4, I),
+  fragment: fn(I, U) -> Vec4,
+) -> Pipeline[V, U] <Gpu> {
+  touch_gpu()
+  Pipeline(id: 0, vertex_marker: .none, uniform_marker: .none)
+}
+
+// Clears a frame to `color`.
+pub fn clear(frame: mut Frame, color: Vec4) <Gpu> {
+  touch_gpu()
+  frame.clear_color = color
+}
+
+// Draws `mesh` into `frame` using `pipeline` and `uniforms`.
+pub fn draw[V, U](frame: mut Frame, pipeline: Pipeline[V, U], mesh: Mesh[V], uniforms: U) <Gpu> {
+  touch_gpu()
+}
+
+// Renders into an offscreen frame and returns the rendered pixels in row-major order.
+pub fn offscreen(
+  w: Nat,
+  h: Nat,
+  body: fn(mut Frame) <Gpu>,
+) -> List[Vec4] <Gpu, Alloc> {
+  touch_gpu()
+  mut frame = Frame(
+    width: w,
+    height: h,
+    clear_color: Vec4(x: 0.0, y: 0.0, z: 0.0, w: 1.0),
+  )
+  body(mut frame)
+  color = frame.clear_color
+  mut pixels: List[Vec4] = []
+  loop _r in 0..h {
+    loop _c in 0..w {
+      push(mut pixels, color)
+    }
+  }
+  pixels
 }
