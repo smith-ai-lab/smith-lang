@@ -464,7 +464,9 @@ impl<'a> Checker<'a> {
                 }
                 slice.clone()
             }
-            Want::Ty(Ty::Struct(s, args)) if items.is_empty() && defs.map == Some(*s) => {
+            Want::Ty(Ty::Struct(s, args))
+                if items.is_empty() && (defs.map == Some(*s) || defs.set == Some(*s)) =>
+            {
                 Ty::Struct(*s, args.clone())
             }
             Want::Ty(Ty::Unknown) => {
@@ -483,7 +485,12 @@ impl<'a> Checker<'a> {
                         let t = held.as_ref()?.subst(args);
                         match &t {
                             Ty::List(_) | Ty::Array(..) | Ty::Slice(_) => Some(t),
-                            Ty::Struct(s, _) if items.is_empty() && defs.map == Some(*s) => Some(t),
+                            Ty::Struct(s, _)
+                                if items.is_empty()
+                                    && (defs.map == Some(*s) || defs.set == Some(*s)) =>
+                            {
+                                Some(t)
+                            }
                             _ => None,
                         }
                     })

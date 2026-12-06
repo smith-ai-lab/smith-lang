@@ -177,6 +177,7 @@ const LEANED_ON: &[(&str, &str)] = &[
     ("std.gpu", "Vec3"),
     ("std.gpu", "Vec4"),
     ("std.map", "Map"),
+    ("std.set", "Set"),
     ("std.task", "Frame"),
     ("std.task", "Task"),
     ("std.task", "Poll"),
@@ -1380,6 +1381,9 @@ struct Defs<'a> {
     /// The standard library's `Map`, which `std.map` defines, by its place in
     /// the file's structs, when the program has that module.
     map: Option<usize>,
+    /// The standard library's `Set`, which `std.set` defines, by its place in
+    /// the file's structs, when the program has that module.
+    set: Option<usize>,
     /// The `ReadError` and the `Problem` of `std.deserialize`, by their places
     /// in the file's structs and enums, when the program has that module.
     read_error: Option<usize>,
@@ -4087,6 +4091,7 @@ fn build_defs<'a>(
         random: library_item(file, items, "std.random", Kind::Trait, "Random"),
         key: library_item(file, items, "std.random", Kind::Struct, "Key"),
         map: library_item(file, items, "std.map", Kind::Struct, "Map"),
+        set: library_item(file, items, "std.set", Kind::Struct, "Set"),
         read_error: library_item(file, items, "std.deserialize", Kind::Struct, "ReadError"),
         problem: library_item(file, items, "std.deserialize", Kind::Enum, "Problem"),
         frame: library_item(file, items, "std.task", Kind::Struct, "Frame"),

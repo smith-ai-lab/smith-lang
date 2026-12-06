@@ -12,6 +12,7 @@ The modules of the standard library, one file each, named for the module. A modu
 - [autodiff.md](autodiff.md): `std.autodiff`, with `grad` and `value_and_grad` for scalar reverse-mode automatic differentiation over `Code[T]`.
 - [bits.md](bits.md): `std.bits`, the `Bits` trait, and its functions on the bits of a range that fills a size.
 - [map.md](map.md): `Map`, which finds a value by its key, kept in the order its entries were added, and the `Hash` trait a key needs.
+- [set.md](set.md): `Set`, which keeps distinct values in the order they were added and tests membership in constant time.
 - [http1.md](http1.md): `std.http1`, which reads and writes the messages of HTTP/1.1 as bytes, with nothing read that the standard says to refuse.
 - [http2.md](http2.md): `std.http2`, which reads and writes the frames of HTTP/2 and the compressed headers of HPACK as bytes.
 - [der.md](der.md): `std.der` and `std.x509`, which read the tagged values of DER and the parts of a certificate, and check nothing.

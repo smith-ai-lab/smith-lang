@@ -47,6 +47,10 @@ pub const ONCE: &[Test] = &[
         "map_probing_uses_proofs_with_fewer_branches_and_steps",
         map_probing_uses_proofs_with_fewer_branches_and_steps,
     ),
+    (
+        "insert_if_absent_and_get_or_insert_match_model_with_one_lookup_per_call",
+        insert_if_absent_and_get_or_insert_match_model_with_one_lookup_per_call,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -374,8 +378,9 @@ fn main() <Console, Alloc> {
 }
 "#;
     let program = lower(loop_over_keys.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
-    // The proof field has zero runtime cost: `Map` has 11 scalars (size: 1,
-    // keys: 3, values: 3, table: 3, groups: 1) and 0 for `same_size`.
+    // The proof fields have zero runtime cost: `Map` has 14 scalars (size: 1,
+    // keys: 3, values: 3, ctrl: 3, slots: 3, cap: 1) and 0 for `same_size`,
+    // `ctrl_size`, and `slots_size`.
     let sum_fn = program
         .functions
         .iter()
@@ -383,8 +388,8 @@ fn main() <Console, Alloc> {
         .expect("sum_values function");
     assert_eq!(
         sum_fn.blocks[0].params.len(),
-        11,
-        "Map[str, Byte] should carry 0 scalars for same_size, got {} params",
+        14,
+        "Map[str, Byte] should carry 0 scalars for proof fields, got {} params",
         sum_fn.blocks[0].params.len()
     );
     let outcome = scalar::run(&scalar::passes(&program));
@@ -843,6 +848,16 @@ fn every_executable_agrees_with_the_evaluator_on_maps() {
     }
     generate::check(0x4d41_5002, 1, gen_case, |case| {
         let (src, expected) = case_program_and_expected(case);
+        let case_outcome = scalar::Outcome {
+            stdout: expected.as_bytes().to_vec(),
+            status: 0,
+        };
+        for target in runnable() {
+            runs_as(src.as_bytes(), target, &case_outcome);
+        }
+    });
+    generate::check(0x4d41_5007, 1, gen_mixed_ops, |ops| {
+        let (src, expected) = mixed_ops_program_and_expected(ops);
         let case_outcome = scalar::Outcome {
             stdout: expected.as_bytes().to_vec(),
             status: 0,
@@ -1329,17 +1344,211 @@ fn main() <Console, Alloc> {
         "expected proof-checked map probing benchmark to run in < 30500 steps, got {steps}"
     );
 
-    // Constructing `Map` with a table whose size is not `groups * 9` is refused.
+    // Constructing `Map` with `ctrl`/`slots` whose size is not `cap` is refused.
     let bad_table = r#"use std.map (Map)
 
 fn main() <Alloc> {
-  _ = Map(size: 0, keys: [], values: [], table: [0], groups: 1)
+  _ = Map(size: 0, keys: [], values: [], ctrl: [0], slots: [], cap: 1)
 }
 "#;
     assert!(
         smith::check(bad_table.as_bytes()).is_err(),
-        "constructing Map with table.size != groups * 9 must be refused"
+        "constructing Map with ctrl.size != cap or slots.size != cap must be refused"
     );
 }
+
+#[derive(Debug, Clone, Copy)]
+enum MixedOp {
+    Insert(u64, u64),
+    InsertIfAbsent(u64, u64),
+    GetOrInsert(u64, u64),
+    UpdateAdd(u64, u64, u64),
+}
+
+fn gen_mixed_ops(g: &mut Gen) -> Vec<MixedOp> {
+    let n = 4 + g.below(18);
+    (0..n)
+        .map(|_| {
+            let k = g.below(12) as u64;
+            let v = g.below(500) as u64;
+            match g.below(4) {
+                0 => MixedOp::Insert(k, v),
+                1 => MixedOp::InsertIfAbsent(k, v),
+                2 => MixedOp::GetOrInsert(k, v),
+                _ => MixedOp::UpdateAdd(k, v, 1 + g.below(10) as u64),
+            }
+        })
+        .collect()
+}
+
+fn mixed_ops_program_and_expected(ops: &[MixedOp]) -> (String, String) {
+    let mut src = String::from(
+        "use std.console (Console, print)\n\
+         use std.int (saturating_add)\n\
+         use std.map (Map, get_or_insert, insert, insert_if_absent, update)\n\n\
+         fn show_u64(o: Option[u64]) -> str <Alloc> {\n  match o {\n    .some(v) { \"{v}\" }\n    .none { \"-\" }\n  }\n}\n\n\
+         fn main() <Console, Alloc> {\n  mut m: Map[u64, u64] = []\n",
+    );
+    let mut model: Vec<(u64, u64)> = Vec::new();
+    let mut expected = String::new();
+    for (i, op) in ops.iter().enumerate() {
+        match *op {
+            MixedOp::Insert(k, v) => {
+                src.push_str(&format!("  insert(mut m, {k}, {v})\n"));
+                if let Some(entry) = model.iter_mut().find(|(ek, _)| *ek == k) {
+                    entry.1 = v;
+                } else {
+                    model.push((k, v));
+                }
+            }
+            MixedOp::InsertIfAbsent(k, v) => {
+                src.push_str(&format!("  b{i} = insert_if_absent(mut m, {k}, {v})\n  print(\"{{b{i}}}\")\n"));
+                if model.iter().any(|(ek, _)| *ek == k) {
+                    expected.push_str("false\n");
+                } else {
+                    model.push((k, v));
+                    expected.push_str("true\n");
+                }
+            }
+            MixedOp::GetOrInsert(k, v) => {
+                src.push_str(&format!("  r{i} = get_or_insert(mut m, {k}, {v})\n  print(\"{{r{i}}}\")\n"));
+                if let Some(&(_, cur)) = model.iter().find(|(ek, _)| *ek == k) {
+                    expected.push_str(&format!("{cur}\n"));
+                } else {
+                    model.push((k, v));
+                    expected.push_str(&format!("{v}\n"));
+                }
+            }
+            MixedOp::UpdateAdd(k, init, delta) => {
+                src.push_str(&format!(
+                    "  update(mut m, {k}, {init}, fn(c) {{ saturating_add(c, {delta}) }})\n"
+                ));
+                if let Some(entry) = model.iter_mut().find(|(ek, _)| *ek == k) {
+                    entry.1 = entry.1.saturating_add(delta);
+                } else {
+                    model.push((k, init));
+                }
+            }
+        }
+    }
+    src.push_str("  print(\"{m.size} {m.keys} {m.values}\")\n");
+    src.push_str("  loop (k, v) in m { print(\"{k}={v}\") }\n");
+    for k in 0..13u64 {
+        src.push_str(&format!("  print(show_u64(m[{k}]))\n"));
+    }
+    src.push_str("}\n");
+
+    let keys: Vec<String> = model.iter().map(|(k, _)| k.to_string()).collect();
+    let vals: Vec<String> = model.iter().map(|(_, v)| v.to_string()).collect();
+    expected.push_str(&format!("{} [{}] [{}]\n", model.len(), keys.join(", "), vals.join(", ")));
+    for &(k, v) in &model {
+        expected.push_str(&format!("{k}={v}\n"));
+    }
+    for k in 0..13u64 {
+        match model.iter().find(|&&(ek, _)| ek == k) {
+            Some(&(_, v)) => expected.push_str(&format!("{v}\n")),
+            None => expected.push_str("-\n"),
+        }
+    }
+    (src, expected)
+}
+
+fn insert_if_absent_and_get_or_insert_match_model_with_one_lookup_per_call() {
+    // 1. Property: mixed insert, insert_if_absent, get_or_insert, update,
+    //    indexing, and iteration match the reference model.
+    generate::check(0x4d41_5006, 5, gen_mixed_ops, |ops| {
+        let (src, expected) = mixed_ops_program_and_expected(ops);
+        let program = lower(src.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+        let outcome = scalar::run(&scalar::passes(&program));
+        assert_eq!(outcome.status, 0, "status {}\n{src}", outcome.status);
+        let got = String::from_utf8_lossy(&outcome.stdout);
+        assert_eq!(got, expected, "expected:\n{expected}\ngot:\n{got}\n{src}");
+    });
+
+    // 2. Single hash per call for both insert_if_absent and get_or_insert
+    //    (both hit and miss without growth).
+    let hash_once = r#"use std.console (Console, print)
+use std.map (Map, get_or_insert, insert_if_absent)
+
+struct Key {
+  id: u64
+}
+
+impl Hash[Key] {
+  fn hash(value: Key) -> u64 {
+    value.id
+  }
+}
+
+fn main() <Console, Alloc> {
+  mut m: Map[Key, u64] = []
+  _ = insert_if_absent(mut m, Key(id: 1), 10)
+  print("H")
+  a = insert_if_absent(mut m, Key(id: 2), 20)
+  b = insert_if_absent(mut m, Key(id: 2), 99)
+  c = get_or_insert(mut m, Key(id: 3), 30)
+  d = get_or_insert(mut m, Key(id: 3), 88)
+  print("\nDONE {a} {b} {c} {d} {m.size} {m.values}")
+}
+"#;
+    let program = lower(hash_once.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let (instrumented, matched) = instrument_function_entries(
+        program,
+        |name| name.contains(".hash[") || name.ends_with(".hash") || name == "hash",
+        b'h',
+    );
+    assert!(matched > 0, "expected Key's Hash.hash in lowered program");
+    let outcome = scalar::run(&scalar::passes(&instrumented));
+    assert_eq!(outcome.status, 0);
+    let stdout = String::from_utf8_lossy(&outcome.stdout);
+    let after_h = stdout.split_once("H\n").expect("H marker").1;
+    let mut lines = after_h.lines();
+    assert_eq!(
+        lines.next(),
+        Some("hhhh"),
+        "expected exactly 4 Hash.hash calls for 4 single-lookup calls\n{stdout}"
+    );
+    assert_eq!(lines.next(), Some("DONE true false 30 30 3 [10, 20, 30]"));
+
+    // 3. insert_if_absent accepts non-Copy values; get_or_insert refuses them.
+    let non_copy_ok = r#"use std.console (Console, print)
+use std.map (Map, insert_if_absent)
+
+struct Token {
+  n: Byte
+}
+without Copy for Token
+
+fn main() <Console, Alloc> {
+  mut m: Map[str, Token] = []
+  a = insert_if_absent(mut m, "k", Token(n: 1))
+  b = insert_if_absent(mut m, "k", Token(n: 2))
+  print("{a} {b} {m.size}")
+}
+"#;
+    let program = lower(non_copy_ok.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let outcome = scalar::run(&scalar::passes(&program));
+    assert_eq!(outcome.status, 0);
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout), "true false 1\n");
+
+    let non_copy_bad = r#"use std.map (Map, get_or_insert)
+
+struct Token {
+  n: Byte
+}
+without Copy for Token
+
+fn main() <Alloc> {
+  mut m: Map[str, Token] = []
+  _ = get_or_insert(mut m, "k", Token(n: 1))
+}
+"#;
+    let errs = smith::check(non_copy_bad.as_bytes()).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.message.contains("`Copy`")),
+        "expected error naming Copy, got {errs:?}"
+    );
+}
+
 
 
