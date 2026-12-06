@@ -24,12 +24,7 @@ pub const ONCE: &[Test] = &[
 ];
 
 fn emit_scalar(program: scalar::Program, target: Target) -> Vec<u8> {
-    let program = scalar::inline(scalar::tail(program));
-    let program = scalar::trim(program);
-    let program = scalar::thread(program);
-    let program = scalar::fold(program);
-    let program = scalar::common(program);
-    let program = scalar::remove(program);
+    let program = scalar::passes(&program);
     target.emit_parts(&program).0
 }
 
