@@ -1208,7 +1208,8 @@ fn function<S: System>(
     fail: usize,
     unwinding: Option<Unwinding>,
 ) -> (u32, Vec<(usize, usize)>) {
-    let orig_f = f;
+    let unrolled = crate::scalar::unroll(f);
+    let orig_f = unrolled.as_ref().unwrap_or(f);
     let allow_caller_save = unwinding.is_none()
         || !orig_f.blocks.iter().any(|b| {
             b.instructions.iter().any(|i| {
@@ -1705,7 +1706,7 @@ fn is_wide_immediate(value: u64) -> bool {
 /// iteration and should be hoisted into the loop preheader.
 fn should_hoist_constant(f: &Function, b: usize, v: Value, c: &Constant) -> bool {
     match c {
-        Constant::Data(_) => {
+        Constant::Data(_) | Constant::Vector(..) => {
             let block = &f.blocks[b];
             block.instructions.iter().any(|i| {
                 !matches!(i.op, Op::Call { .. } | Op::System { .. })
@@ -1733,7 +1734,7 @@ fn should_hoist_constant(f: &Function, b: usize, v: Value, c: &Constant) -> bool
             }
             matches!(&block.end, End::Switch { on, .. } if *on == v)
         }
-        Constant::Null | Constant::Float(_) | Constant::Vector(..) => false,
+        Constant::Null | Constant::Float(_) => false,
     }
 }
 

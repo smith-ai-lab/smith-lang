@@ -497,7 +497,8 @@ fn day2_step_expression_elides_redundant_zero_extensions_on_x86_64_and_arm64() {
     });
 
     // Case B: `next` is loaded from `List[0..6]`; intermediate `6 + next` and
-    // guarded `next - cur` elide their extensions, leaving at most 1 extension.
+    // guarded `next - cur` elide their extensions, leaving at most 1 extension
+    // per iteration (up to 5 total across the 4x unrolled loop and scalar tail).
     let loaded = compile_source(DAY2_LOADED_LIST_SOURCE);
     check_all_targets(&loaded);
 
@@ -505,8 +506,8 @@ fn day2_step_expression_elides_redundant_zero_extensions_on_x86_64_and_arm64() {
         let x64_ranges = function_ranges(&loaded, x64_exe, x64_parts, ".sum_steps");
         let x64_movzx = count_x86_reg_movzx(x64_exe, x64_insns, &x64_ranges);
         assert!(
-            x64_movzx <= 1,
-            "expected at most 1 register-to-register movzx in loaded sum_steps on x86-64, got {x64_movzx}"
+            x64_movzx <= 5,
+            "expected at most 5 register-to-register movzx in loaded sum_steps on x86-64 (1 per unrolled lane + tail), got {x64_movzx}"
         );
     });
 
@@ -514,8 +515,8 @@ fn day2_step_expression_elides_redundant_zero_extensions_on_x86_64_and_arm64() {
         let arm_ranges = function_ranges(&loaded, arm_exe, arm_parts, ".sum_steps");
         let arm_zext = count_arm64_narrow_zext(arm_exe, &arm_ranges);
         assert!(
-            arm_zext <= 1,
-            "expected at most 1 uxtb/uxth/and-mask in loaded sum_steps on arm64, got {arm_zext}"
+            arm_zext <= 5,
+            "expected at most 5 uxtb/uxth/and-mask in loaded sum_steps on arm64 (1 per unrolled lane + tail), got {arm_zext}"
         );
     });
 }

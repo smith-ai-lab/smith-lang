@@ -1,0 +1,3069 @@
+//! Target-side loop unrolling and 16-byte SIMD byte-loop vectorization.
+//!
+//! Runs per function in machine-code backends (`x86_64` and `arm64`, which
+//! support 128-bit vectors) after all target-independent `scalar::passes`
+//! (including `lookup`, `ifconvert`, and `rotate`) and before constant
+//! rematerialization, constant hoisting, addressing-mode folding, and register
+//! allocation.
+//!
+//! For each innermost, reducible, pure, counted bottom-tested loop:
+//!
+//! 1. **16-byte SIMD vectorization**: when a single-block counted loop loads
+//!    bytes at `base + i` and reduces pure byte-comparison predicates into one
+//!    or more integer counters, emits a 16-byte vector loop (`Type::Vector(B8)`)
+//!    with a scalar tail loop.
+//! 2. **4x scalar unrolling**: when a small single-block counted loop (or a
+//!    small 2-block early-exit counted loop) is below a strict instruction
+//!    threshold, unrolls the loop body 4x with independent `i + 1`, `i + 2`,
+//!    `i + 3` offsets (which fold into displaced indexed loads on x86-64) and a
+//!    scalar tail loop.
+//!
+//! Overflow safety: every vectorized or unrolled loop is guarded by
+//! `limit >= K` and `i <= limit - K` (tested as `!(limit <u K)` and
+//! `!((limit - K) <u i)`), so `limit - K` never underflows and `i + K` never
+//! overflows even when `limit == u64::MAX` or `i >= limit`.
+
+use std::collections::{HashMap, HashSet};
+
+use super::common::dominated;
+use super::graph::{self, jumps, jumps_mut};
+use super::{
+    Binary, Bits, Block, Compare, Constant, End, Function, Instruction, Jump, Lane, Op, Place,
+    Program, Relation, Type, Value,
+};
+
+/// Unroll factor for scalar counted loops.
+const UNROLL_FACTOR: u64 = 4;
+
+/// Vector lane count for 128-bit byte loops.
+const SIMD_BYTES: u64 = 16;
+
+/// Maximum non-constant body instructions (excluding IV step and loop compare)
+/// eligible for 4x scalar unrolling.
+const MAX_UNROLL_NON_CONST: usize = 12;
+
+/// Maximum total instructions in a loop eligible for 4x scalar unrolling.
+const MAX_UNROLL_INSTS: usize = 20;
+
+/// Maximum non-constant body instructions eligible for 16-byte SIMD
+/// vectorization.
+const MAX_SIMD_NON_CONST: usize = 20;
+
+/// Maximum block parameters on the loop header.
+const MAX_LOOP_PARAMS: usize = 6;
+
+/// Unrolls and/or vectorizes eligible tight counted inner loops in `f`.
+/// Returns `Some(transformed)` if at least one loop was transformed, or `None`
+/// if `f` was left unchanged.
+pub fn unroll(f: &Function) -> Option<Function> {
+    if f.blocks.len() <= 1 {
+        return None;
+    }
+    let order = graph::reverse_postorder(f);
+    let mut rpo_pos = vec![usize::MAX; f.blocks.len()];
+    for (pos, &b) in order.iter().enumerate() {
+        rpo_pos[b] = pos;
+    }
+    let has_backedge = order.iter().any(|&b| {
+        jumps(&f.blocks[b].end)
+            .iter()
+            .any(|j| rpo_pos[j.block] <= rpo_pos[b])
+    });
+    if !has_backedge {
+        return None;
+    }
+
+    let mut out = f.clone();
+    if transform(&mut out) { Some(out) } else { None }
+}
+
+/// Applies [`unroll`] to every function in `program`.
+pub fn unroll_program(program: &Program) -> Program {
+    Program {
+        data: program.data.clone(),
+        functions: program
+            .functions
+            .iter()
+            .map(|f| unroll(f).unwrap_or_else(|| f.clone()))
+            .collect(),
+        main: program.main,
+    }
+}
+
+struct InnerLoop {
+    header: usize,
+    body: Vec<usize>,
+}
+
+/// Finds all innermost reducible natural loops in `f`.
+fn find_innermost_loops(f: &Function) -> Vec<InnerLoop> {
+    let n = f.blocks.len();
+    let order = graph::reverse_postorder(f);
+    let children = dominated(f);
+    let mut dom_in = vec![0usize; n];
+    let mut dom_out = vec![0usize; n];
+    {
+        let mut tick = 0usize;
+        let mut stack = vec![(0usize, 0usize)];
+        while let Some((b, next)) = stack.last_mut() {
+            let b = *b;
+            if *next == 0 {
+                tick += 1;
+                dom_in[b] = tick;
+            }
+            if let Some(&child) = children[b].get(*next) {
+                *next += 1;
+                stack.push((child, 0));
+            } else {
+                dom_out[b] = tick;
+                stack.pop();
+            }
+        }
+    }
+    let dominates = |a: usize, b: usize| {
+        dom_in[a] != 0 && dom_in[b] != 0 && dom_in[a] <= dom_in[b] && dom_out[b] <= dom_out[a]
+    };
+
+    let mut latches: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut headers: Vec<usize> = Vec::new();
+    for &b in &order {
+        for j in jumps(&f.blocks[b].end) {
+            let h = j.block;
+            if h != 0 && dominates(h, b) {
+                if latches[h].is_empty() {
+                    headers.push(h);
+                }
+                latches[h].push(b);
+            }
+        }
+    }
+    if headers.is_empty() {
+        return Vec::new();
+    }
+
+    let mut reach_preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &b in &order {
+        for j in jumps(&f.blocks[b].end) {
+            if reach_preds[j.block].last() != Some(&b) {
+                reach_preds[j.block].push(b);
+            }
+        }
+    }
+
+    let mut header_set = vec![false; n];
+    for &h in &headers {
+        header_set[h] = true;
+    }
+
+    let mut loop_stamp = vec![0u32; n];
+    let mut stamp = 0u32;
+    let mut innermost = Vec::new();
+
+    for h in headers {
+        stamp += 1;
+        loop_stamp[h] = stamp;
+        let mut body = vec![h];
+        let mut work = Vec::new();
+        for &latch in &latches[h] {
+            if loop_stamp[latch] != stamp {
+                loop_stamp[latch] = stamp;
+                body.push(latch);
+                work.push(latch);
+            }
+        }
+        let mut reducible = true;
+        let mut contains_inner = false;
+        while let Some(cur) = work.pop() {
+            if !dominates(h, cur) {
+                reducible = false;
+                break;
+            }
+            if cur != h && header_set[cur] {
+                contains_inner = true;
+            }
+            for &p in &reach_preds[cur] {
+                if loop_stamp[p] != stamp {
+                    loop_stamp[p] = stamp;
+                    body.push(p);
+                    work.push(p);
+                }
+            }
+        }
+        if reducible && !contains_inner {
+            innermost.push(InnerLoop { header: h, body });
+        }
+    }
+
+    innermost
+}
+
+fn splice_before_header(f: &mut Function, header: usize, old_len: usize) {
+    let k = f.blocks.len() - old_len;
+    if k == 0 {
+        return;
+    }
+    f.blocks[header..].rotate_right(k);
+    let remap = |b: usize| -> usize {
+        if b >= old_len {
+            header + (b - old_len)
+        } else if b >= header {
+            b + k
+        } else {
+            b
+        }
+    };
+    for block in &mut f.blocks {
+        for j in jumps_mut(&mut block.end) {
+            j.block = remap(j.block);
+        }
+    }
+}
+
+fn transform(f: &mut Function) -> bool {
+    let mut loops = find_innermost_loops(f);
+    if loops.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    for i in 0..loops.len() {
+        let header = loops[i].header;
+        let old_len = f.blocks.len();
+        let did = if loops[i].body.len() == 1 {
+            try_vectorize_or_unroll_single_block(f, header)
+        } else if loops[i].body.len() == 2 {
+            let latch = if loops[i].body[0] == header {
+                loops[i].body[1]
+            } else {
+                loops[i].body[0]
+            };
+            try_unroll_two_block_early_exit(f, header, latch)
+        } else {
+            false
+        };
+        if did {
+            changed = true;
+            let k = f.blocks.len() - old_len;
+            splice_before_header(f, header, old_len);
+            let remap = |b: usize| -> usize {
+                if b >= old_len {
+                    header + (b - old_len)
+                } else if b >= header {
+                    b + k
+                } else {
+                    b
+                }
+            };
+            for rest in &mut loops[i + 1..] {
+                rest.header = remap(rest.header);
+                for b in &mut rest.body {
+                    *b = remap(*b);
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Whether `op` is pure and non-trapping for unrolling / vectorization.
+fn is_pure_unrollable(op: &Op) -> bool {
+    !matches!(
+        op,
+        Op::Call { .. }
+            | Op::System { .. }
+            | Op::Frame { .. }
+            | Op::Store { .. }
+            | Op::Binary {
+                op: Binary::DivU | Binary::DivS | Binary::RemU | Binary::RemS,
+                ..
+            }
+            | Op::VectorBinary { .. }
+            | Op::VectorFloatBinary { .. }
+            | Op::VectorFloatFused { .. }
+            | Op::VectorCompare { .. }
+            | Op::VectorFloatCompare { .. }
+            | Op::VectorChoose { .. }
+            | Op::VectorSplat(_)
+            | Op::VectorExtract { .. }
+            | Op::VectorInsert { .. }
+            | Op::VectorSum(_)
+            | Op::VectorFirstSet(_)
+    )
+}
+
+/// Returns the integer constant value of `v` if `v` is defined by `Op::Constant(Constant::Int(n))`
+/// anywhere in `f`.
+fn build_const_table(f: &Function) -> Vec<Option<u64>> {
+    let mut table = vec![None; f.types.len()];
+    for block in &f.blocks {
+        for inst in &block.instructions {
+            if let (Op::Constant(Constant::Int(n)), [r]) = (&inst.op, &inst.results[..]) {
+                table[r.0] = Some(*n);
+            }
+        }
+    }
+    table
+}
+
+/// Returns a map from `Value` to `(block_index, inst_index)` for all instructions
+/// in `f`.
+fn build_def_table(f: &Function) -> Vec<Option<(usize, Option<usize>)>> {
+    let mut defs = vec![None; f.types.len()];
+    for (b, block) in f.blocks.iter().enumerate() {
+        for &p in &block.params {
+            defs[p.0] = Some((b, None));
+        }
+        for (i, inst) in block.instructions.iter().enumerate() {
+            for &r in &inst.results {
+                defs[r.0] = Some((b, Some(i)));
+            }
+        }
+    }
+    defs
+}
+
+/// Info about a matched single-block bottom-tested counted loop.
+struct CountedSingle {
+    header: usize,
+    iv_pos: usize,
+    iv_val: Value,
+    iv_next: Value,
+    iv_next_inst: usize,
+    cond_inst: usize,
+    limit: Value,
+    back_idx: usize,
+    exit_idx: usize,
+    exit_block: usize,
+    body_non_const: usize,
+}
+
+fn match_counted_single(
+    f: &Function,
+    header: usize,
+    consts: &[Option<u64>],
+    defs: &[Option<(usize, Option<usize>)>],
+) -> Option<CountedSingle> {
+    let block = &f.blocks[header];
+    if block.params.is_empty() || block.params.len() > MAX_LOOP_PARAMS {
+        return None;
+    }
+    let End::Switch { on: cond, jumps } = &block.end else {
+        return None;
+    };
+    if jumps.len() != 2 {
+        return None;
+    }
+    let (back_idx, exit_idx) = match (jumps[0].block == header, jumps[1].block == header) {
+        (true, false) => (0, 1),
+        (false, true) => (1, 0),
+        _ => return None,
+    };
+    let exit_block = jumps[exit_idx].block;
+    let back_jump = &jumps[back_idx];
+
+    // All instructions must be pure and non-trapping.
+    if !block.instructions.iter().all(|i| is_pure_unrollable(&i.op)) {
+        return None;
+    }
+
+    // Condition must be a Compare defined in `header`.
+    let (def_b, Some(cond_inst)) = defs[cond.0]? else {
+        return None;
+    };
+    if def_b != header {
+        return None;
+    }
+    let Op::Compare {
+        op: cmp_op,
+        a: cmp_a,
+        b: cmp_b,
+    } = block.instructions[cond_inst].op
+    else {
+        return None;
+    };
+
+    // Determine candidate (iv_next, limit) pairs from the loop condition.
+    let candidates: Vec<(Value, Value)> = match (cmp_op, back_idx) {
+        // Continue while `iv_next <u limit` (back_idx == 1).
+        (Compare::LessU, 1) => vec![(cmp_a, cmp_b)],
+        // Continue while `iv_next != limit` (back_idx == 0).
+        (Compare::Equal, 0) => vec![(cmp_a, cmp_b), (cmp_b, cmp_a)],
+        _ => return None,
+    };
+
+    let is_loop_invariant = |v: Value| -> bool {
+        match defs[v.0] {
+            Some((b, _)) if b != header => true,
+            Some((b, None)) if b == header => block
+                .params
+                .iter()
+                .position(|&p| p == v)
+                .is_some_and(|pos| back_jump.args[pos] == v),
+            _ => false,
+        }
+    };
+
+    for (iv_next, limit) in candidates {
+        if f.types[iv_next.0] != Type::Int(Bits::B64) || f.types[limit.0] != Type::Int(Bits::B64) {
+            continue;
+        }
+        if !is_loop_invariant(limit) {
+            continue;
+        }
+        let Some((iv_b, Some(iv_next_inst))) = defs[iv_next.0] else {
+            continue;
+        };
+        if iv_b != header {
+            continue;
+        }
+        let Op::Binary {
+            op: Binary::Add,
+            a: add_a,
+            b: add_b,
+        } = block.instructions[iv_next_inst].op
+        else {
+            continue;
+        };
+        let iv_val = if consts[add_b.0] == Some(1) {
+            add_a
+        } else if consts[add_a.0] == Some(1) {
+            add_b
+        } else {
+            continue;
+        };
+        let Some(iv_pos) = block.params.iter().position(|&p| p == iv_val) else {
+            continue;
+        };
+        if back_jump.args[iv_pos] != iv_next {
+            continue;
+        }
+
+        let body_non_const = block
+            .instructions
+            .iter()
+            .enumerate()
+            .filter(|&(idx, inst)| {
+                idx != iv_next_inst && idx != cond_inst && !matches!(inst.op, Op::Constant(_))
+            })
+            .count();
+
+        return Some(CountedSingle {
+            header,
+            iv_pos,
+            iv_val,
+            iv_next,
+            iv_next_inst,
+            cond_inst,
+            limit,
+            back_idx,
+            exit_idx,
+            exit_block,
+            body_non_const,
+        });
+    }
+
+    None
+}
+
+/// Allocates a fresh value of `ty` in `f`.
+fn fresh_value(f: &mut Function, ty: Type) -> Value {
+    let v = Value(f.types.len());
+    f.types.push(ty);
+    v
+}
+
+/// Emits a single-result instruction into `insts`.
+fn push_inst(f: &mut Function, insts: &mut Vec<Instruction>, ty: Type, op: Op) -> Value {
+    let r = fresh_value(f, ty);
+    insts.push(Instruction {
+        results: vec![r],
+        op,
+        at: Place::NONE,
+    });
+    r
+}
+
+/// Collects values defined inside `loop_blocks` that are directly read by any
+/// block outside `loop_blocks`.
+fn find_external_uses(f: &Function, loop_blocks: &[usize]) -> Vec<Value> {
+    let mut in_loop = vec![false; f.blocks.len()];
+    for &b in loop_blocks {
+        in_loop[b] = true;
+    }
+    let mut defined_in_loop = vec![false; f.types.len()];
+    for &b in loop_blocks {
+        for &p in &f.blocks[b].params {
+            defined_in_loop[p.0] = true;
+        }
+        for inst in &f.blocks[b].instructions {
+            for &r in &inst.results {
+                defined_in_loop[r.0] = true;
+            }
+        }
+    }
+    let mut seen = vec![false; f.types.len()];
+    let mut external = Vec::new();
+    for (b, block) in f.blocks.iter().enumerate() {
+        if in_loop[b] {
+            continue;
+        }
+        for v in block
+            .instructions
+            .iter()
+            .flat_map(|i| i.op.operands())
+            .chain(block.end.operands())
+        {
+            if defined_in_loop[v.0] && !seen[v.0] {
+                seen[v.0] = true;
+                external.push(v);
+            }
+        }
+    }
+    external
+}
+
+/// Counts distinct predecessors of `target` across all blocks in `f`.
+fn pred_count(f: &Function, target: usize) -> usize {
+    let mut count = 0;
+    for block in &f.blocks {
+        if jumps(&block.end).iter().any(|j| j.block == target) {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Promotes `external` uses of values defined in `loop_blocks` into block
+/// parameters of `exit_block` (which must have `source_block` as its sole
+/// predecessor). Updates `source_block`'s exit jump args and renames all
+/// external uses to the new parameters. Returns `false` if `external` is
+/// non-empty and `exit_block` has multiple predecessors.
+fn promote_external_uses(
+    f: &mut Function,
+    loop_blocks: &[usize],
+    source_block: usize,
+    exit_idx: usize,
+    exit_block: usize,
+    external: &[Value],
+) -> bool {
+    if external.is_empty() {
+        return true;
+    }
+    if pred_count(f, exit_block) != 1 {
+        return false;
+    }
+    let mut in_loop = vec![false; f.blocks.len()];
+    for &b in loop_blocks {
+        in_loop[b] = true;
+    }
+    let mut map: HashMap<Value, Value> = HashMap::with_capacity(external.len());
+    for &v in external {
+        let ty = f.types[v.0];
+        let p = fresh_value(f, ty);
+        f.blocks[exit_block].params.push(p);
+        if let End::Switch { jumps, .. } = &mut f.blocks[source_block].end {
+            jumps[exit_idx].args.push(v);
+        }
+        map.insert(v, p);
+    }
+    let by = |v: Value| map.get(&v).copied().unwrap_or(v);
+    for (b, block) in f.blocks.iter_mut().enumerate() {
+        if in_loop[b] {
+            continue;
+        }
+        for inst in &mut block.instructions {
+            inst.op.rename(&by);
+        }
+        graph::rename_end(&mut block.end, &by);
+    }
+    true
+}
+
+/// Redirects all outside predecessors of `header` (blocks not in `loop_blocks`)
+/// to jump to `new_target`.
+fn redirect_outside_preds(
+    f: &mut Function,
+    header: usize,
+    loop_blocks: &[usize],
+    new_target: usize,
+) {
+    let mut in_loop = vec![false; f.blocks.len()];
+    for &b in loop_blocks {
+        in_loop[b] = true;
+    }
+    for (b, block) in f.blocks.iter_mut().enumerate() {
+        if in_loop[b] {
+            continue;
+        }
+        for j in jumps_mut(&mut block.end) {
+            if j.block == header {
+                j.block = new_target;
+            }
+        }
+    }
+}
+
+fn try_vectorize_or_unroll_single_block(f: &mut Function, header: usize) -> bool {
+    let consts = build_const_table(f);
+    let defs = build_def_table(f);
+    let Some(info) = match_counted_single(f, header, &consts, &defs) else {
+        return false;
+    };
+
+    if info.body_non_const == 0 {
+        return false;
+    }
+
+    // First try 16-byte SIMD vectorization for pure byte-comparison reductions.
+    if info.body_non_const <= MAX_SIMD_NON_CONST
+        && try_vectorize_byte_loop(f, &info, &consts, &defs)
+    {
+        return true;
+    }
+
+    // Fall back to 4x scalar unrolling for small tight loops.
+    if info.body_non_const <= MAX_UNROLL_NON_CONST
+        && f.blocks[header].instructions.len() <= MAX_UNROLL_INSTS
+    {
+        return try_unroll_single_block(f, &info, &consts);
+    }
+
+    false
+}
+
+/// Describes one vectorized counting accumulator in a SIMD byte loop.
+struct SimdAccum {
+    param_pos: usize,
+    acc_bits: Bits,
+    is_sub: bool,
+    /// Conjunction of `(pred_val, invert)` conditions that must all hold to
+    /// update the accumulator.
+    preds: Vec<(Value, bool)>,
+    /// Optional loop-invariant multiplier when step != 1.
+    step_val: Option<Value>,
+}
+
+/// Checks if `header` is a pure byte-comparison-reduction loop and, if so,
+/// emits a 16-byte SIMD loop + scalar tail loop.
+fn try_vectorize_byte_loop(
+    f: &mut Function,
+    info: &CountedSingle,
+    consts: &[Option<u64>],
+    defs: &[Option<(usize, Option<usize>)>],
+) -> bool {
+    let header = info.header;
+    let block = &f.blocks[header];
+    let End::Switch { jumps, .. } = &block.end else {
+        return false;
+    };
+    let back_jump = &jumps[info.back_idx];
+    let exit_jump = &jumps[info.exit_idx];
+
+    let is_loop_invariant = |v: Value| -> bool {
+        if consts[v.0].is_some() {
+            return true;
+        }
+        match defs[v.0] {
+            Some((b, _)) if b != header => true,
+            Some((b, None)) if b == header => block
+                .params
+                .iter()
+                .position(|&p| p == v)
+                .is_some_and(|pos| back_jump.args[pos] == v),
+            _ => false,
+        }
+    };
+
+    // Every Load in `header` must be `Load(B8, Add(base, iv))` with loop-invariant `base`.
+    let mut byte_loads: HashMap<Value, Value> = HashMap::new();
+    for inst in &block.instructions {
+        if let Op::Load { ty, address } = inst.op {
+            if ty != Type::Int(Bits::B8) {
+                return false;
+            }
+            let Some((ab, Some(ai))) = defs[address.0] else {
+                return false;
+            };
+            if ab != header {
+                return false;
+            }
+            let Op::Binary {
+                op: Binary::Add,
+                a,
+                b,
+            } = block.instructions[ai].op
+            else {
+                return false;
+            };
+            let base = if a == info.iv_val && is_loop_invariant(b) {
+                b
+            } else if b == info.iv_val && is_loop_invariant(a) {
+                a
+            } else {
+                return false;
+            };
+            if f.types[base.0] != Type::Address {
+                return false;
+            }
+            byte_loads.insert(inst.results[0], base);
+        }
+    }
+    if byte_loads.is_empty() {
+        return false;
+    }
+
+    // Classify every non-IV, non-invariant loop-carried parameter as a counting accumulator.
+    let mut accums: Vec<SimdAccum> = Vec::new();
+    let mut accum_param_set: HashSet<Value> = HashSet::new();
+    let mut accum_back_map: HashMap<Value, usize> = HashMap::new();
+
+    for (pos, &param) in block.params.iter().enumerate() {
+        if pos == info.iv_pos {
+            continue;
+        }
+        let back_arg = back_jump.args[pos];
+        if back_arg == param {
+            // Loop-invariant parameter.
+            continue;
+        }
+        let Type::Int(acc_bits) = f.types[param.0] else {
+            return false;
+        };
+        let Some((bb, Some(bi))) = defs[back_arg.0] else {
+            return false;
+        };
+        if bb != header {
+            return false;
+        }
+
+        let accum = match block.instructions[bi].op {
+            // Pattern 1: nested `Choose { on: pred, then: t, otherwise: e }` chain where
+            // one arm is `param` and the leaf is `Add/Sub(param, k)`.
+            Op::Choose { .. } => {
+                let mut preds: Vec<(Value, bool)> = Vec::new();
+                let mut cur = back_arg;
+                let mut depth = 0usize;
+                loop {
+                    depth += 1;
+                    if depth > 8 {
+                        return false;
+                    }
+                    let Some((cb, Some(ci))) = defs[cur.0] else {
+                        return false;
+                    };
+                    if cb != header {
+                        return false;
+                    }
+                    match block.instructions[ci].op {
+                        Op::Choose {
+                            on: pred,
+                            then: t,
+                            otherwise: e,
+                        } => {
+                            if e == param {
+                                preds.push((pred, false));
+                                cur = t;
+                            } else if t == param {
+                                preds.push((pred, true));
+                                cur = e;
+                            } else {
+                                return false;
+                            }
+                        }
+                        Op::Binary {
+                            op: bop @ (Binary::Add | Binary::Sub),
+                            a,
+                            b,
+                        } => {
+                            let (is_sub, k) =
+                                if bop == Binary::Add && a == param && is_loop_invariant(b) {
+                                    (false, b)
+                                } else if bop == Binary::Add && b == param && is_loop_invariant(a) {
+                                    (false, a)
+                                } else if bop == Binary::Sub && a == param && is_loop_invariant(b) {
+                                    (true, b)
+                                } else {
+                                    return false;
+                                };
+                            let step_val = if consts[k.0] == Some(1) {
+                                None
+                            } else {
+                                Some(k)
+                            };
+                            break SimdAccum {
+                                param_pos: pos,
+                                acc_bits,
+                                is_sub,
+                                preds,
+                                step_val,
+                            };
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            // Pattern 2: `Add/Sub(param, Widen(pred))` or `Add/Sub(param, pred)`.
+            Op::Binary {
+                op: bop @ (Binary::Add | Binary::Sub),
+                a,
+                b,
+            } => {
+                let (is_sub, delta) = if bop == Binary::Add && a == param {
+                    (false, b)
+                } else if bop == Binary::Add && b == param {
+                    (false, a)
+                } else if bop == Binary::Sub && a == param {
+                    (true, b)
+                } else {
+                    return false;
+                };
+                let pred = if acc_bits == Bits::B8 {
+                    delta
+                } else {
+                    let Some((db, Some(di))) = defs[delta.0] else {
+                        return false;
+                    };
+                    if db != header {
+                        return false;
+                    }
+                    let Op::Widen {
+                        signed: false,
+                        value,
+                    } = block.instructions[di].op
+                    else {
+                        return false;
+                    };
+                    value
+                };
+                SimdAccum {
+                    param_pos: pos,
+                    acc_bits,
+                    is_sub,
+                    preds: vec![(pred, false)],
+                    step_val: None,
+                }
+            }
+            _ => return false,
+        };
+
+        accum_param_set.insert(param);
+        accum_back_map.insert(back_arg, pos);
+        accums.push(accum);
+    }
+
+    if accums.is_empty() {
+        return false;
+    }
+
+    // Verify no accumulator param is read anywhere except in its own update,
+    // and check that all exit values (including external uses) are known after
+    // the SIMD loop (loop-invariant, iv_next, or accumulator back_arg).
+    let external = find_external_uses(f, &[header]);
+    if !external.is_empty() && pred_count(f, info.exit_block) != 1 {
+        return false;
+    }
+    let exit_needed: Vec<Value> = exit_jump
+        .args
+        .iter()
+        .copied()
+        .chain(external.iter().copied())
+        .collect();
+    for &v in &exit_needed {
+        let ok = is_loop_invariant(v) || v == info.iv_next || accum_back_map.contains_key(&v);
+        if !ok {
+            return false;
+        }
+    }
+
+    // Verify every accumulator's predicate expression can be lowered to a
+    // `Vector(Lane::Int(Bits::B8))` mask (0xFF / 0x00 per lane).
+    let mut visited_mask = HashSet::new();
+    let mut visited_byte = HashSet::new();
+    for acc in &accums {
+        for &(pred_val, _) in &acc.preds {
+            if !can_lower_mask(
+                f,
+                header,
+                pred_val,
+                &byte_loads,
+                &is_loop_invariant,
+                consts,
+                defs,
+                &mut visited_mask,
+                &mut visited_byte,
+            ) {
+                return false;
+            }
+        }
+    }
+
+    // Verify no accumulator param is used inside any lowered predicate.
+    for &v in visited_mask.iter().chain(visited_byte.iter()) {
+        if accum_param_set.contains(&v) {
+            return false;
+        }
+    }
+
+    // --- All checks passed! Emit the 16-byte SIMD loop + scalar tail ---
+    if !promote_external_uses(
+        f,
+        &[header],
+        header,
+        info.exit_idx,
+        info.exit_block,
+        &external,
+    ) {
+        return false;
+    }
+
+    // Re-read header params and exit jump args after promotion.
+    let header_params = f.blocks[header].params.clone();
+    let header_param_types: Vec<Type> = header_params.iter().map(|v| f.types[v.0]).collect();
+    let exit_args_orig = match &f.blocks[header].end {
+        End::Switch { jumps, .. } => jumps[info.exit_idx].args.clone(),
+        _ => unreachable!(),
+    };
+
+    // Allocate new blocks:
+    //   pre_check -> range_check (limit >= 16) / header (limit < 16)
+    //   range_check -> vec_body (i <= limit - 16) / header (i > limit - 16)
+    //   vec_body -> vec_body / after_vec
+    //   after_vec -> header (i < limit) / exit_block (i == limit)
+    let pre_check_id = f.blocks.len();
+    let range_check_id = pre_check_id + 1;
+    let vec_body_id = pre_check_id + 2;
+    let after_vec_id = pre_check_id + 3;
+
+    // 1. Build `pre_check(pre_params...)`.
+    let pre_params: Vec<Value> = header_param_types
+        .iter()
+        .map(|&ty| fresh_value(f, ty))
+        .collect();
+    let resolve_inv = |v: Value| -> Value {
+        if let Some(pos) = header_params.iter().position(|&p| p == v) {
+            pre_params[pos]
+        } else {
+            v
+        }
+    };
+    let limit_val = resolve_inv(info.limit);
+    let iv_init = pre_params[info.iv_pos];
+
+    let mut pre_insts = Vec::new();
+    let c16_pre = push_inst(
+        f,
+        &mut pre_insts,
+        Type::Int(Bits::B64),
+        Op::Constant(Constant::Int(SIMD_BYTES)),
+    );
+    let too_small = push_inst(
+        f,
+        &mut pre_insts,
+        Type::Int(Bits::B8),
+        Op::Compare {
+            op: Compare::LessU,
+            a: limit_val,
+            b: c16_pre,
+        },
+    );
+    let pre_block = Block {
+        params: pre_params.clone(),
+        instructions: pre_insts,
+        end: End::Switch {
+            on: too_small,
+            jumps: vec![
+                Jump {
+                    block: range_check_id,
+                    args: Vec::new(),
+                },
+                Jump {
+                    block: header,
+                    args: pre_params.clone(),
+                },
+            ],
+        },
+    };
+
+    // 2. Build `range_check()` (also hoists splats and vector constants!).
+    let mut range_insts = Vec::new();
+    let c16_range = push_inst(
+        f,
+        &mut range_insts,
+        Type::Int(Bits::B64),
+        Op::Constant(Constant::Int(SIMD_BYTES)),
+    );
+    let vec_limit = push_inst(
+        f,
+        &mut range_insts,
+        Type::Int(Bits::B64),
+        Op::Binary {
+            op: Binary::Sub,
+            a: limit_val,
+            b: c16_range,
+        },
+    );
+
+    // Pre-create hoisted vector constants in `range_check` (which dominates `vec_body`).
+    let vec_b8_ty = Type::Vector(Lane::Int(Bits::B8));
+    let ones_bits: u128 = 0x0101_0101_0101_0101_0101_0101_0101_0101;
+    let vec_ones = push_inst(
+        f,
+        &mut range_insts,
+        vec_b8_ty,
+        Op::Constant(Constant::vector(ones_bits)),
+    );
+    let vec_all_ones = push_inst(
+        f,
+        &mut range_insts,
+        vec_b8_ty,
+        Op::Constant(Constant::vector(u128::MAX)),
+    );
+
+    // 3. Build `vec_body(vec_params...)`.
+    let vec_params: Vec<Value> = header_param_types
+        .iter()
+        .map(|&ty| fresh_value(f, ty))
+        .collect();
+    let vec_iv = vec_params[info.iv_pos];
+    let mut vec_insts = Vec::new();
+
+    // Clone the original header instructions for reference while mutating `f`.
+    let orig_insts = f.blocks[header].instructions.clone();
+
+    let mut splat_cache: HashMap<Value, Value> = HashMap::new();
+    let mut mask_cache: HashMap<Value, Value> = HashMap::new();
+    let mut byte_cache: HashMap<Value, Value> = HashMap::new();
+    let mut load_cache: HashMap<Value, Value> = HashMap::new();
+
+    let mut next_vec_args = vec_params.clone();
+
+    for acc in &accums {
+        let mut combined: Option<Value> = None;
+        for &(pred_val, invert_pred) in &acc.preds {
+            let mut vmask = emit_mask(
+                f,
+                header,
+                &orig_insts,
+                pred_val,
+                vec_iv,
+                vec_all_ones,
+                &byte_loads,
+                &resolve_inv,
+                consts,
+                defs,
+                &mut range_insts,
+                &mut vec_insts,
+                &mut splat_cache,
+                &mut mask_cache,
+                &mut byte_cache,
+                &mut load_cache,
+            );
+            if invert_pred {
+                vmask = push_inst(
+                    f,
+                    &mut vec_insts,
+                    vec_b8_ty,
+                    Op::VectorBinary {
+                        op: Binary::Xor,
+                        a: vmask,
+                        b: vec_all_ones,
+                    },
+                );
+            }
+            combined = Some(match combined {
+                None => vmask,
+                Some(prev) => push_inst(
+                    f,
+                    &mut vec_insts,
+                    vec_b8_ty,
+                    Op::VectorBinary {
+                        op: Binary::And,
+                        a: prev,
+                        b: vmask,
+                    },
+                ),
+            });
+        }
+        let vmask = combined.expect("acc.preds is non-empty");
+        let ones = push_inst(
+            f,
+            &mut vec_insts,
+            vec_b8_ty,
+            Op::VectorBinary {
+                op: Binary::And,
+                a: vmask,
+                b: vec_ones,
+            },
+        );
+        let sum_b8 = push_inst(f, &mut vec_insts, Type::Int(Bits::B8), Op::VectorSum(ones));
+        let mut delta = if acc.acc_bits == Bits::B8 {
+            sum_b8
+        } else {
+            push_inst(
+                f,
+                &mut vec_insts,
+                Type::Int(acc.acc_bits),
+                Op::Widen {
+                    signed: false,
+                    value: sum_b8,
+                },
+            )
+        };
+        if let Some(step) = acc.step_val {
+            let step_inv = if let Some(n) = consts[step.0] {
+                push_inst(
+                    f,
+                    &mut range_insts,
+                    Type::Int(acc.acc_bits),
+                    Op::Constant(Constant::Int(n)),
+                )
+            } else {
+                resolve_inv(step)
+            };
+            delta = push_inst(
+                f,
+                &mut vec_insts,
+                Type::Int(acc.acc_bits),
+                Op::Binary {
+                    op: Binary::Mul,
+                    a: delta,
+                    b: step_inv,
+                },
+            );
+        }
+        let cur_acc = vec_params[acc.param_pos];
+        let next_acc = push_inst(
+            f,
+            &mut vec_insts,
+            Type::Int(acc.acc_bits),
+            Op::Binary {
+                op: if acc.is_sub { Binary::Sub } else { Binary::Add },
+                a: cur_acc,
+                b: delta,
+            },
+        );
+        next_vec_args[acc.param_pos] = next_acc;
+    }
+
+    // Finish `range_check` with its compare as the last instruction!
+    let skip_vec = push_inst(
+        f,
+        &mut range_insts,
+        Type::Int(Bits::B8),
+        Op::Compare {
+            op: Compare::LessU,
+            a: vec_limit,
+            b: iv_init,
+        },
+    );
+    let range_block = Block {
+        params: Vec::new(),
+        instructions: range_insts,
+        end: End::Switch {
+            on: skip_vec,
+            jumps: vec![
+                Jump {
+                    block: vec_body_id,
+                    args: pre_params.clone(),
+                },
+                Jump {
+                    block: header,
+                    args: pre_params.clone(),
+                },
+            ],
+        },
+    };
+
+    // Finish `vec_body`: `iv_next = vec_iv + 16; done = vec_limit <u iv_next`.
+    let c16_step = push_inst(
+        f,
+        &mut vec_insts,
+        Type::Int(Bits::B64),
+        Op::Constant(Constant::Int(SIMD_BYTES)),
+    );
+    let vec_iv_next = push_inst(
+        f,
+        &mut vec_insts,
+        Type::Int(Bits::B64),
+        Op::Binary {
+            op: Binary::Add,
+            a: vec_iv,
+            b: c16_step,
+        },
+    );
+    next_vec_args[info.iv_pos] = vec_iv_next;
+
+    let vec_done = push_inst(
+        f,
+        &mut vec_insts,
+        Type::Int(Bits::B8),
+        Op::Compare {
+            op: Compare::LessU,
+            a: vec_limit,
+            b: vec_iv_next,
+        },
+    );
+    let vec_block = Block {
+        params: vec_params,
+        instructions: vec_insts,
+        end: End::Switch {
+            on: vec_done,
+            jumps: vec![
+                Jump {
+                    block: vec_body_id,
+                    args: next_vec_args.clone(),
+                },
+                Jump {
+                    block: after_vec_id,
+                    args: next_vec_args,
+                },
+            ],
+        },
+    };
+
+    // 4. Build `after_vec(after_params...)`.
+    let after_params: Vec<Value> = header_param_types
+        .iter()
+        .map(|&ty| fresh_value(f, ty))
+        .collect();
+    let after_iv = after_params[info.iv_pos];
+    let mut after_insts = Vec::new();
+    let after_exit_args: Vec<Value> = exit_args_orig
+        .iter()
+        .map(|&v| {
+            if v == info.iv_next {
+                after_iv
+            } else if let Some(&pos) = accum_back_map.get(&v) {
+                after_params[pos]
+            } else if let Some(n) = consts[v.0] {
+                push_inst(
+                    f,
+                    &mut after_insts,
+                    f.types[v.0],
+                    Op::Constant(Constant::Int(n)),
+                )
+            } else {
+                resolve_inv(v)
+            }
+        })
+        .collect();
+    let has_tail = push_inst(
+        f,
+        &mut after_insts,
+        Type::Int(Bits::B8),
+        Op::Compare {
+            op: Compare::LessU,
+            a: after_iv,
+            b: limit_val,
+        },
+    );
+    let after_block = Block {
+        params: after_params.clone(),
+        instructions: after_insts,
+        end: End::Switch {
+            on: has_tail,
+            jumps: vec![
+                Jump {
+                    block: info.exit_block,
+                    args: after_exit_args,
+                },
+                Jump {
+                    block: header,
+                    args: after_params,
+                },
+            ],
+        },
+    };
+
+    // Redirect outside predecessors of `header` to `pre_check_id`, then append the 4 blocks.
+    redirect_outside_preds(f, header, &[header], pre_check_id);
+    f.blocks.push(pre_block);
+    f.blocks.push(range_block);
+    f.blocks.push(vec_block);
+    f.blocks.push(after_block);
+
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn can_lower_mask(
+    f: &Function,
+    header: usize,
+    v: Value,
+    byte_loads: &HashMap<Value, Value>,
+    is_loop_invariant: &dyn Fn(Value) -> bool,
+    consts: &[Option<u64>],
+    defs: &[Option<(usize, Option<usize>)>],
+    visited_mask: &mut HashSet<Value>,
+    visited_byte: &mut HashSet<Value>,
+) -> bool {
+    if !visited_mask.insert(v) {
+        return true;
+    }
+    let Some((b, Some(i))) = defs[v.0] else {
+        return false;
+    };
+    if b != header {
+        return false;
+    }
+    match f.blocks[header].instructions[i].op {
+        Op::Compare { a, b, .. } => {
+            f.types[a.0] == Type::Int(Bits::B8)
+                && f.types[b.0] == Type::Int(Bits::B8)
+                && can_lower_byte(
+                    f,
+                    header,
+                    a,
+                    byte_loads,
+                    is_loop_invariant,
+                    consts,
+                    defs,
+                    visited_mask,
+                    visited_byte,
+                )
+                && can_lower_byte(
+                    f,
+                    header,
+                    b,
+                    byte_loads,
+                    is_loop_invariant,
+                    consts,
+                    defs,
+                    visited_mask,
+                    visited_byte,
+                )
+        }
+        Op::Binary {
+            op: Binary::Xor,
+            a,
+            b,
+        } => {
+            if consts[b.0] == Some(1) {
+                can_lower_mask(
+                    f,
+                    header,
+                    a,
+                    byte_loads,
+                    is_loop_invariant,
+                    consts,
+                    defs,
+                    visited_mask,
+                    visited_byte,
+                )
+            } else if consts[a.0] == Some(1) {
+                can_lower_mask(
+                    f,
+                    header,
+                    b,
+                    byte_loads,
+                    is_loop_invariant,
+                    consts,
+                    defs,
+                    visited_mask,
+                    visited_byte,
+                )
+            } else {
+                false
+            }
+        }
+        Op::Binary {
+            op: Binary::And | Binary::Or,
+            a,
+            b,
+        } => {
+            can_lower_mask(
+                f,
+                header,
+                a,
+                byte_loads,
+                is_loop_invariant,
+                consts,
+                defs,
+                visited_mask,
+                visited_byte,
+            ) && can_lower_mask(
+                f,
+                header,
+                b,
+                byte_loads,
+                is_loop_invariant,
+                consts,
+                defs,
+                visited_mask,
+                visited_byte,
+            )
+        }
+        Op::Choose {
+            on,
+            then: t,
+            otherwise: e,
+        } => {
+            if !can_lower_mask(
+                f,
+                header,
+                on,
+                byte_loads,
+                is_loop_invariant,
+                consts,
+                defs,
+                visited_mask,
+                visited_byte,
+            ) {
+                return false;
+            }
+            if consts[e.0] == Some(0) {
+                can_lower_mask(
+                    f,
+                    header,
+                    t,
+                    byte_loads,
+                    is_loop_invariant,
+                    consts,
+                    defs,
+                    visited_mask,
+                    visited_byte,
+                )
+            } else if consts[t.0] == Some(1) {
+                can_lower_mask(
+                    f,
+                    header,
+                    e,
+                    byte_loads,
+                    is_loop_invariant,
+                    consts,
+                    defs,
+                    visited_mask,
+                    visited_byte,
+                )
+            } else if consts[t.0] == Some(0) && consts[e.0] == Some(1) {
+                true
+            } else {
+                can_lower_mask(
+                    f,
+                    header,
+                    t,
+                    byte_loads,
+                    is_loop_invariant,
+                    consts,
+                    defs,
+                    visited_mask,
+                    visited_byte,
+                ) && can_lower_mask(
+                    f,
+                    header,
+                    e,
+                    byte_loads,
+                    is_loop_invariant,
+                    consts,
+                    defs,
+                    visited_mask,
+                    visited_byte,
+                )
+            }
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn can_lower_byte(
+    f: &Function,
+    header: usize,
+    v: Value,
+    byte_loads: &HashMap<Value, Value>,
+    is_loop_invariant: &dyn Fn(Value) -> bool,
+    consts: &[Option<u64>],
+    defs: &[Option<(usize, Option<usize>)>],
+    visited_mask: &mut HashSet<Value>,
+    visited_byte: &mut HashSet<Value>,
+) -> bool {
+    if f.types[v.0] != Type::Int(Bits::B8) {
+        return false;
+    }
+    if !visited_byte.insert(v) {
+        return true;
+    }
+    if byte_loads.contains_key(&v) || is_loop_invariant(v) || consts[v.0].is_some() {
+        return true;
+    }
+    let Some((b, Some(i))) = defs[v.0] else {
+        return false;
+    };
+    if b != header {
+        return false;
+    }
+    match f.blocks[header].instructions[i].op {
+        Op::Binary {
+            op: Binary::Add | Binary::Sub | Binary::And | Binary::Or | Binary::Xor,
+            a,
+            b,
+        } => {
+            can_lower_byte(
+                f,
+                header,
+                a,
+                byte_loads,
+                is_loop_invariant,
+                consts,
+                defs,
+                visited_mask,
+                visited_byte,
+            ) && can_lower_byte(
+                f,
+                header,
+                b,
+                byte_loads,
+                is_loop_invariant,
+                consts,
+                defs,
+                visited_mask,
+                visited_byte,
+            )
+        }
+        Op::Choose {
+            on,
+            then: t,
+            otherwise: e,
+        } => {
+            can_lower_mask(
+                f,
+                header,
+                on,
+                byte_loads,
+                is_loop_invariant,
+                consts,
+                defs,
+                visited_mask,
+                visited_byte,
+            ) && can_lower_byte(
+                f,
+                header,
+                t,
+                byte_loads,
+                is_loop_invariant,
+                consts,
+                defs,
+                visited_mask,
+                visited_byte,
+            ) && can_lower_byte(
+                f,
+                header,
+                e,
+                byte_loads,
+                is_loop_invariant,
+                consts,
+                defs,
+                visited_mask,
+                visited_byte,
+            )
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_mask(
+    f: &mut Function,
+    header: usize,
+    orig_insts: &[Instruction],
+    v: Value,
+    vec_iv: Value,
+    vec_all_ones: Value,
+    byte_loads: &HashMap<Value, Value>,
+    resolve_inv: &dyn Fn(Value) -> Value,
+    consts: &[Option<u64>],
+    defs: &[Option<(usize, Option<usize>)>],
+    range_insts: &mut Vec<Instruction>,
+    vec_insts: &mut Vec<Instruction>,
+    splat_cache: &mut HashMap<Value, Value>,
+    mask_cache: &mut HashMap<Value, Value>,
+    byte_cache: &mut HashMap<Value, Value>,
+    load_cache: &mut HashMap<Value, Value>,
+) -> Value {
+    if let Some(&cached) = mask_cache.get(&v) {
+        return cached;
+    }
+    let vec_b8_ty = Type::Vector(Lane::Int(Bits::B8));
+    let Some((_, Some(i))) = defs[v.0] else {
+        unreachable!("validated by can_lower_mask");
+    };
+    let res = match orig_insts[i].op {
+        Op::Compare { op, a, b } => {
+            let va = emit_byte(
+                f,
+                header,
+                orig_insts,
+                a,
+                vec_iv,
+                vec_all_ones,
+                byte_loads,
+                resolve_inv,
+                consts,
+                defs,
+                range_insts,
+                vec_insts,
+                splat_cache,
+                mask_cache,
+                byte_cache,
+                load_cache,
+            );
+            let vb = emit_byte(
+                f,
+                header,
+                orig_insts,
+                b,
+                vec_iv,
+                vec_all_ones,
+                byte_loads,
+                resolve_inv,
+                consts,
+                defs,
+                range_insts,
+                vec_insts,
+                splat_cache,
+                mask_cache,
+                byte_cache,
+                load_cache,
+            );
+            let (rel, signed) = match op {
+                Compare::Equal => (Relation::Equal, false),
+                Compare::LessU => (Relation::Less, false),
+                Compare::LessS => (Relation::Less, true),
+            };
+            push_inst(
+                f,
+                vec_insts,
+                vec_b8_ty,
+                Op::VectorCompare {
+                    op: rel,
+                    signed,
+                    a: va,
+                    b: vb,
+                },
+            )
+        }
+        Op::Binary {
+            op: Binary::Xor,
+            a,
+            b,
+        } => {
+            let inner = if consts[b.0] == Some(1) { a } else { b };
+            let vm = emit_mask(
+                f,
+                header,
+                orig_insts,
+                inner,
+                vec_iv,
+                vec_all_ones,
+                byte_loads,
+                resolve_inv,
+                consts,
+                defs,
+                range_insts,
+                vec_insts,
+                splat_cache,
+                mask_cache,
+                byte_cache,
+                load_cache,
+            );
+            push_inst(
+                f,
+                vec_insts,
+                vec_b8_ty,
+                Op::VectorBinary {
+                    op: Binary::Xor,
+                    a: vm,
+                    b: vec_all_ones,
+                },
+            )
+        }
+        Op::Binary {
+            op: bop @ (Binary::And | Binary::Or),
+            a,
+            b,
+        } => {
+            let va = emit_mask(
+                f,
+                header,
+                orig_insts,
+                a,
+                vec_iv,
+                vec_all_ones,
+                byte_loads,
+                resolve_inv,
+                consts,
+                defs,
+                range_insts,
+                vec_insts,
+                splat_cache,
+                mask_cache,
+                byte_cache,
+                load_cache,
+            );
+            let vb = emit_mask(
+                f,
+                header,
+                orig_insts,
+                b,
+                vec_iv,
+                vec_all_ones,
+                byte_loads,
+                resolve_inv,
+                consts,
+                defs,
+                range_insts,
+                vec_insts,
+                splat_cache,
+                mask_cache,
+                byte_cache,
+                load_cache,
+            );
+            push_inst(
+                f,
+                vec_insts,
+                vec_b8_ty,
+                Op::VectorBinary {
+                    op: bop,
+                    a: va,
+                    b: vb,
+                },
+            )
+        }
+        Op::Choose {
+            on,
+            then: t,
+            otherwise: e,
+        } => {
+            let vc = emit_mask(
+                f,
+                header,
+                orig_insts,
+                on,
+                vec_iv,
+                vec_all_ones,
+                byte_loads,
+                resolve_inv,
+                consts,
+                defs,
+                range_insts,
+                vec_insts,
+                splat_cache,
+                mask_cache,
+                byte_cache,
+                load_cache,
+            );
+            if consts[e.0] == Some(0) {
+                let vt = emit_mask(
+                    f,
+                    header,
+                    orig_insts,
+                    t,
+                    vec_iv,
+                    vec_all_ones,
+                    byte_loads,
+                    resolve_inv,
+                    consts,
+                    defs,
+                    range_insts,
+                    vec_insts,
+                    splat_cache,
+                    mask_cache,
+                    byte_cache,
+                    load_cache,
+                );
+                push_inst(
+                    f,
+                    vec_insts,
+                    vec_b8_ty,
+                    Op::VectorBinary {
+                        op: Binary::And,
+                        a: vc,
+                        b: vt,
+                    },
+                )
+            } else if consts[t.0] == Some(1) {
+                let ve = emit_mask(
+                    f,
+                    header,
+                    orig_insts,
+                    e,
+                    vec_iv,
+                    vec_all_ones,
+                    byte_loads,
+                    resolve_inv,
+                    consts,
+                    defs,
+                    range_insts,
+                    vec_insts,
+                    splat_cache,
+                    mask_cache,
+                    byte_cache,
+                    load_cache,
+                );
+                push_inst(
+                    f,
+                    vec_insts,
+                    vec_b8_ty,
+                    Op::VectorBinary {
+                        op: Binary::Or,
+                        a: vc,
+                        b: ve,
+                    },
+                )
+            } else if consts[t.0] == Some(0) && consts[e.0] == Some(1) {
+                push_inst(
+                    f,
+                    vec_insts,
+                    vec_b8_ty,
+                    Op::VectorBinary {
+                        op: Binary::Xor,
+                        a: vc,
+                        b: vec_all_ones,
+                    },
+                )
+            } else {
+                let vt = emit_mask(
+                    f,
+                    header,
+                    orig_insts,
+                    t,
+                    vec_iv,
+                    vec_all_ones,
+                    byte_loads,
+                    resolve_inv,
+                    consts,
+                    defs,
+                    range_insts,
+                    vec_insts,
+                    splat_cache,
+                    mask_cache,
+                    byte_cache,
+                    load_cache,
+                );
+                let ve = emit_mask(
+                    f,
+                    header,
+                    orig_insts,
+                    e,
+                    vec_iv,
+                    vec_all_ones,
+                    byte_loads,
+                    resolve_inv,
+                    consts,
+                    defs,
+                    range_insts,
+                    vec_insts,
+                    splat_cache,
+                    mask_cache,
+                    byte_cache,
+                    load_cache,
+                );
+                push_inst(
+                    f,
+                    vec_insts,
+                    vec_b8_ty,
+                    Op::VectorChoose {
+                        mask: vc,
+                        then: vt,
+                        otherwise: ve,
+                    },
+                )
+            }
+        }
+        _ => unreachable!("validated by can_lower_mask"),
+    };
+    mask_cache.insert(v, res);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_byte(
+    f: &mut Function,
+    header: usize,
+    orig_insts: &[Instruction],
+    v: Value,
+    vec_iv: Value,
+    vec_all_ones: Value,
+    byte_loads: &HashMap<Value, Value>,
+    resolve_inv: &dyn Fn(Value) -> Value,
+    consts: &[Option<u64>],
+    defs: &[Option<(usize, Option<usize>)>],
+    range_insts: &mut Vec<Instruction>,
+    vec_insts: &mut Vec<Instruction>,
+    splat_cache: &mut HashMap<Value, Value>,
+    mask_cache: &mut HashMap<Value, Value>,
+    byte_cache: &mut HashMap<Value, Value>,
+    load_cache: &mut HashMap<Value, Value>,
+) -> Value {
+    if let Some(&cached) = byte_cache.get(&v) {
+        return cached;
+    }
+    let vec_b8_ty = Type::Vector(Lane::Int(Bits::B8));
+    let res = if let Some(&base) = byte_loads.get(&v) {
+        let base_inv = resolve_inv(base);
+        if let Some(&loaded) = load_cache.get(&base_inv) {
+            loaded
+        } else {
+            let addr = push_inst(
+                f,
+                vec_insts,
+                Type::Address,
+                Op::Binary {
+                    op: Binary::Add,
+                    a: base_inv,
+                    b: vec_iv,
+                },
+            );
+            let loaded = push_inst(
+                f,
+                vec_insts,
+                vec_b8_ty,
+                Op::Load {
+                    ty: vec_b8_ty,
+                    address: addr,
+                },
+            );
+            load_cache.insert(base_inv, loaded);
+            loaded
+        }
+    } else if let Some(n) = consts[v.0] {
+        // Hoisted constant splat into `range_check`.
+        let byte = (n & 0xff) as u8;
+        let bits = u128::from_le_bytes([byte; 16]);
+        let key = v;
+        if let Some(&sp) = splat_cache.get(&key) {
+            sp
+        } else {
+            let sp = push_inst(
+                f,
+                range_insts,
+                vec_b8_ty,
+                Op::Constant(Constant::vector(bits)),
+            );
+            splat_cache.insert(key, sp);
+            sp
+        }
+    } else if defs[v.0].is_none_or(|(b, inst)| b != header || inst.is_none()) {
+        // Loop-invariant scalar byte -> hoist `VectorSplat` in `range_check`.
+        let inv = resolve_inv(v);
+        if let Some(&sp) = splat_cache.get(&inv) {
+            sp
+        } else {
+            let sp = push_inst(f, range_insts, vec_b8_ty, Op::VectorSplat(inv));
+            splat_cache.insert(inv, sp);
+            sp
+        }
+    } else {
+        let Some((_, Some(i))) = defs[v.0] else {
+            unreachable!("validated by can_lower_byte");
+        };
+        match orig_insts[i].op {
+            Op::Binary {
+                op: bop @ (Binary::Add | Binary::Sub | Binary::And | Binary::Or | Binary::Xor),
+                a,
+                b,
+            } => {
+                let va = emit_byte(
+                    f,
+                    header,
+                    orig_insts,
+                    a,
+                    vec_iv,
+                    vec_all_ones,
+                    byte_loads,
+                    resolve_inv,
+                    consts,
+                    defs,
+                    range_insts,
+                    vec_insts,
+                    splat_cache,
+                    mask_cache,
+                    byte_cache,
+                    load_cache,
+                );
+                let vb = emit_byte(
+                    f,
+                    header,
+                    orig_insts,
+                    b,
+                    vec_iv,
+                    vec_all_ones,
+                    byte_loads,
+                    resolve_inv,
+                    consts,
+                    defs,
+                    range_insts,
+                    vec_insts,
+                    splat_cache,
+                    mask_cache,
+                    byte_cache,
+                    load_cache,
+                );
+                push_inst(
+                    f,
+                    vec_insts,
+                    vec_b8_ty,
+                    Op::VectorBinary {
+                        op: bop,
+                        a: va,
+                        b: vb,
+                    },
+                )
+            }
+            Op::Choose {
+                on,
+                then: t,
+                otherwise: e,
+            } => {
+                let vc = emit_mask(
+                    f,
+                    header,
+                    orig_insts,
+                    on,
+                    vec_iv,
+                    vec_all_ones,
+                    byte_loads,
+                    resolve_inv,
+                    consts,
+                    defs,
+                    range_insts,
+                    vec_insts,
+                    splat_cache,
+                    mask_cache,
+                    byte_cache,
+                    load_cache,
+                );
+                let vt = emit_byte(
+                    f,
+                    header,
+                    orig_insts,
+                    t,
+                    vec_iv,
+                    vec_all_ones,
+                    byte_loads,
+                    resolve_inv,
+                    consts,
+                    defs,
+                    range_insts,
+                    vec_insts,
+                    splat_cache,
+                    mask_cache,
+                    byte_cache,
+                    load_cache,
+                );
+                let ve = emit_byte(
+                    f,
+                    header,
+                    orig_insts,
+                    e,
+                    vec_iv,
+                    vec_all_ones,
+                    byte_loads,
+                    resolve_inv,
+                    consts,
+                    defs,
+                    range_insts,
+                    vec_insts,
+                    splat_cache,
+                    mask_cache,
+                    byte_cache,
+                    load_cache,
+                );
+                push_inst(
+                    f,
+                    vec_insts,
+                    vec_b8_ty,
+                    Op::VectorChoose {
+                        mask: vc,
+                        then: vt,
+                        otherwise: ve,
+                    },
+                )
+            }
+            _ => unreachable!("validated by can_lower_byte"),
+        }
+    };
+    byte_cache.insert(v, res);
+    res
+}
+
+/// Unrolls a small pure single-block counted loop 4x with a scalar tail loop.
+fn try_unroll_single_block(
+    f: &mut Function,
+    info: &CountedSingle,
+    _consts: &[Option<u64>],
+) -> bool {
+    let header = info.header;
+    let external = find_external_uses(f, &[header]);
+    if !promote_external_uses(
+        f,
+        &[header],
+        header,
+        info.exit_idx,
+        info.exit_block,
+        &external,
+    ) {
+        return false;
+    }
+
+    let header_params = f.blocks[header].params.clone();
+    let header_param_types: Vec<Type> = header_params.iter().map(|v| f.types[v.0]).collect();
+    let orig_insts = f.blocks[header].instructions.clone();
+    let (back_args_orig, exit_args_orig) = match &f.blocks[header].end {
+        End::Switch { jumps, .. } => (
+            jumps[info.back_idx].args.clone(),
+            jumps[info.exit_idx].args.clone(),
+        ),
+        _ => unreachable!(),
+    };
+
+    // Check whether `iv_next` is read by any body instruction other than `cond_inst`,
+    // or by `back_args` (other than `iv_pos`), or by `exit_args` (other than as `iv_next`).
+    let iv_next_used_in_body =
+        orig_insts.iter().enumerate().any(|(idx, inst)| {
+            idx != info.cond_inst && inst.op.operands().any(|u| u == info.iv_next)
+        }) || back_args_orig
+            .iter()
+            .enumerate()
+            .any(|(pos, &u)| pos != info.iv_pos && u == info.iv_next);
+
+    let pre_check_id = f.blocks.len();
+    let range_check_id = pre_check_id + 1;
+    let unroll_body_id = pre_check_id + 2;
+    let after_unroll_id = pre_check_id + 3;
+
+    // 1. `pre_check(pre_params...)`.
+    let pre_params: Vec<Value> = header_param_types
+        .iter()
+        .map(|&ty| fresh_value(f, ty))
+        .collect();
+    let resolve_inv = |v: Value| -> Value {
+        if let Some(pos) = header_params.iter().position(|&p| p == v) {
+            pre_params[pos]
+        } else {
+            v
+        }
+    };
+    let limit_val = resolve_inv(info.limit);
+    let iv_init = pre_params[info.iv_pos];
+
+    let mut pre_insts = Vec::new();
+    let c4_pre = push_inst(
+        f,
+        &mut pre_insts,
+        Type::Int(Bits::B64),
+        Op::Constant(Constant::Int(UNROLL_FACTOR)),
+    );
+    let too_small = push_inst(
+        f,
+        &mut pre_insts,
+        Type::Int(Bits::B8),
+        Op::Compare {
+            op: Compare::LessU,
+            a: limit_val,
+            b: c4_pre,
+        },
+    );
+    let pre_block = Block {
+        params: pre_params.clone(),
+        instructions: pre_insts,
+        end: End::Switch {
+            on: too_small,
+            jumps: vec![
+                Jump {
+                    block: range_check_id,
+                    args: Vec::new(),
+                },
+                Jump {
+                    block: header,
+                    args: pre_params.clone(),
+                },
+            ],
+        },
+    };
+
+    // 2. `range_check()`.
+    let mut range_insts = Vec::new();
+    let c4_range = push_inst(
+        f,
+        &mut range_insts,
+        Type::Int(Bits::B64),
+        Op::Constant(Constant::Int(UNROLL_FACTOR)),
+    );
+    let unroll_limit = push_inst(
+        f,
+        &mut range_insts,
+        Type::Int(Bits::B64),
+        Op::Binary {
+            op: Binary::Sub,
+            a: limit_val,
+            b: c4_range,
+        },
+    );
+    let skip_unroll = push_inst(
+        f,
+        &mut range_insts,
+        Type::Int(Bits::B8),
+        Op::Compare {
+            op: Compare::LessU,
+            a: unroll_limit,
+            b: iv_init,
+        },
+    );
+    let range_block = Block {
+        params: Vec::new(),
+        instructions: range_insts,
+        end: End::Switch {
+            on: skip_unroll,
+            jumps: vec![
+                Jump {
+                    block: unroll_body_id,
+                    args: pre_params.clone(),
+                },
+                Jump {
+                    block: header,
+                    args: pre_params.clone(),
+                },
+            ],
+        },
+    };
+
+    // 3. `unroll_body(u_params...)`: 4 sequential copies of `header`'s body.
+    let u_params: Vec<Value> = header_param_types
+        .iter()
+        .map(|&ty| fresh_value(f, ty))
+        .collect();
+    let iv_base = u_params[info.iv_pos];
+    let mut u_insts = Vec::new();
+
+    let mut cur_params = u_params.clone();
+    let mut last_vmap: HashMap<Value, Value> = HashMap::new();
+
+    for lane in 0..UNROLL_FACTOR {
+        let mut vmap: HashMap<Value, Value> =
+            HashMap::with_capacity(header_params.len() + orig_insts.len());
+        for (pos, &hp) in header_params.iter().enumerate() {
+            vmap.insert(hp, cur_params[pos]);
+        }
+        let iv_lane = if lane == 0 {
+            iv_base
+        } else {
+            let c_lane = push_inst(
+                f,
+                &mut u_insts,
+                Type::Int(Bits::B64),
+                Op::Constant(Constant::Int(lane)),
+            );
+            push_inst(
+                f,
+                &mut u_insts,
+                Type::Int(Bits::B64),
+                Op::Binary {
+                    op: Binary::Add,
+                    a: iv_base,
+                    b: c_lane,
+                },
+            )
+        };
+        vmap.insert(info.iv_val, iv_lane);
+
+        for (idx, inst) in orig_insts.iter().enumerate() {
+            if idx == info.cond_inst {
+                continue;
+            }
+            if idx == info.iv_next_inst && !iv_next_used_in_body {
+                continue;
+            }
+            let mut op = inst.op.clone();
+            op.rename(&|v| vmap.get(&v).copied().unwrap_or(v));
+            let mut results = Vec::with_capacity(inst.results.len());
+            for &r in &inst.results {
+                let ty = f.types[r.0];
+                let fresh = fresh_value(f, ty);
+                vmap.insert(r, fresh);
+                results.push(fresh);
+            }
+            u_insts.push(Instruction {
+                results,
+                op,
+                at: inst.at,
+            });
+        }
+
+        // Advance loop-carried params (except `iv_pos`, which stays `iv_base + lane`).
+        for (pos, &barg) in back_args_orig.iter().enumerate() {
+            if pos != info.iv_pos {
+                cur_params[pos] = vmap.get(&barg).copied().unwrap_or(barg);
+            }
+        }
+        if lane == UNROLL_FACTOR - 1 {
+            last_vmap = vmap;
+        }
+    }
+
+    let c4_step = push_inst(
+        f,
+        &mut u_insts,
+        Type::Int(Bits::B64),
+        Op::Constant(Constant::Int(UNROLL_FACTOR)),
+    );
+    let iv_step = push_inst(
+        f,
+        &mut u_insts,
+        Type::Int(Bits::B64),
+        Op::Binary {
+            op: Binary::Add,
+            a: iv_base,
+            b: c4_step,
+        },
+    );
+    cur_params[info.iv_pos] = iv_step;
+    last_vmap.insert(info.iv_next, iv_step);
+
+    // Build `after_unroll` args: all `cur_params`, plus any extra exit values from lane 3.
+    let mut after_pass_args = cur_params.clone();
+    let mut after_param_types = header_param_types.clone();
+    let mut exit_arg_source: Vec<usize> = Vec::with_capacity(exit_args_orig.len());
+    for &ea in &exit_args_orig {
+        let mapped = last_vmap
+            .get(&ea)
+            .copied()
+            .unwrap_or_else(|| resolve_inv(ea));
+        if let Some(pos) = after_pass_args.iter().position(|&v| v == mapped) {
+            exit_arg_source.push(pos);
+        } else {
+            let pos = after_pass_args.len();
+            after_pass_args.push(mapped);
+            after_param_types.push(f.types[mapped.0]);
+            exit_arg_source.push(pos);
+        }
+    }
+
+    let u_done = push_inst(
+        f,
+        &mut u_insts,
+        Type::Int(Bits::B8),
+        Op::Compare {
+            op: Compare::LessU,
+            a: unroll_limit,
+            b: iv_step,
+        },
+    );
+    let unroll_block = Block {
+        params: u_params,
+        instructions: u_insts,
+        end: End::Switch {
+            on: u_done,
+            jumps: vec![
+                Jump {
+                    block: unroll_body_id,
+                    args: cur_params,
+                },
+                Jump {
+                    block: after_unroll_id,
+                    args: after_pass_args,
+                },
+            ],
+        },
+    };
+
+    // 4. `after_unroll(after_params...)`.
+    let after_params: Vec<Value> = after_param_types
+        .iter()
+        .map(|&ty| fresh_value(f, ty))
+        .collect();
+    let after_iv = after_params[info.iv_pos];
+    let after_loop_args: Vec<Value> = after_params[..header_params.len()].to_vec();
+    let after_exit_args: Vec<Value> = exit_arg_source
+        .iter()
+        .map(|&pos| after_params[pos])
+        .collect();
+
+    let mut after_insts = Vec::new();
+    let has_tail = push_inst(
+        f,
+        &mut after_insts,
+        Type::Int(Bits::B8),
+        Op::Compare {
+            op: Compare::LessU,
+            a: after_iv,
+            b: limit_val,
+        },
+    );
+    let after_block = Block {
+        params: after_params,
+        instructions: after_insts,
+        end: End::Switch {
+            on: has_tail,
+            jumps: vec![
+                Jump {
+                    block: info.exit_block,
+                    args: after_exit_args,
+                },
+                Jump {
+                    block: header,
+                    args: after_loop_args,
+                },
+            ],
+        },
+    };
+
+    redirect_outside_preds(f, header, &[header], pre_check_id);
+    f.blocks.push(pre_block);
+    f.blocks.push(range_block);
+    f.blocks.push(unroll_block);
+    f.blocks.push(after_block);
+
+    true
+}
+
+/// Unrolls a small pure 2-block early-exit counted loop (`header -> latch -> header`)
+/// 4x with per-lane early-exit checks and a scalar tail loop.
+fn try_unroll_two_block_early_exit(f: &mut Function, header: usize, latch: usize) -> bool {
+    let h_block = &f.blocks[header];
+    let l_block = &f.blocks[latch];
+
+    if h_block.params.is_empty()
+        || h_block.params.len() > MAX_LOOP_PARAMS
+        || l_block.params.len() > MAX_LOOP_PARAMS
+    {
+        return false;
+    }
+    if pred_count(f, latch) != 1 {
+        return false;
+    }
+
+    let End::Switch {
+        on: early_cond,
+        jumps: h_jumps,
+    } = &h_block.end
+    else {
+        return false;
+    };
+    if h_jumps.len() != 2 {
+        return false;
+    }
+    let (to_latch_idx, early_exit_idx) =
+        match (h_jumps[0].block == latch, h_jumps[1].block == latch) {
+            (true, false) => (0, 1),
+            (false, true) => (1, 0),
+            _ => return false,
+        };
+    let early_exit_block = h_jumps[early_exit_idx].block;
+    if early_exit_block == header || early_exit_block == latch {
+        return false;
+    }
+
+    let End::Switch {
+        on: cont_cond,
+        jumps: l_jumps,
+    } = &l_block.end
+    else {
+        return false;
+    };
+    if l_jumps.len() != 2 {
+        return false;
+    }
+    let (back_idx, normal_exit_idx) = match (l_jumps[0].block == header, l_jumps[1].block == header)
+    {
+        (true, false) => (0, 1),
+        (false, true) => (1, 0),
+        _ => return false,
+    };
+    let normal_exit_block = l_jumps[normal_exit_idx].block;
+    if normal_exit_block == header || normal_exit_block == latch {
+        return false;
+    }
+
+    if !h_block
+        .instructions
+        .iter()
+        .all(|i| is_pure_unrollable(&i.op))
+        || !l_block
+            .instructions
+            .iter()
+            .all(|i| is_pure_unrollable(&i.op))
+    {
+        return false;
+    }
+    let total_insts = h_block.instructions.len() + l_block.instructions.len();
+    if total_insts > MAX_UNROLL_INSTS {
+        return false;
+    }
+
+    let consts = build_const_table(f);
+    let defs = build_def_table(f);
+
+    let Some((cb, Some(cond_inst))) = defs[cont_cond.0] else {
+        return false;
+    };
+    if cb != latch {
+        return false;
+    }
+    let Op::Compare {
+        op: cmp_op,
+        a: cmp_a,
+        b: cmp_b,
+    } = l_block.instructions[cond_inst].op
+    else {
+        return false;
+    };
+    let candidates: Vec<(Value, Value)> = match (cmp_op, back_idx) {
+        (Compare::LessU, 1) => vec![(cmp_a, cmp_b)],
+        (Compare::Equal, 0) => vec![(cmp_a, cmp_b), (cmp_b, cmp_a)],
+        _ => return false,
+    };
+
+    let back_jump = &l_jumps[back_idx];
+    let is_loop_invariant = |v: Value| -> bool {
+        match defs[v.0] {
+            Some((b, _)) if b != header && b != latch => true,
+            Some((b, None)) if b == header => h_block
+                .params
+                .iter()
+                .position(|&p| p == v)
+                .is_some_and(|pos| back_jump.args[pos] == v),
+            _ => false,
+        }
+    };
+
+    let mut matched = None;
+    for (iv_next, limit) in candidates {
+        if f.types[iv_next.0] != Type::Int(Bits::B64) || f.types[limit.0] != Type::Int(Bits::B64) {
+            continue;
+        }
+        if !is_loop_invariant(limit) {
+            continue;
+        }
+        let Some((iv_b, Some(iv_next_inst))) = defs[iv_next.0] else {
+            continue;
+        };
+        if iv_b != header && iv_b != latch {
+            continue;
+        }
+        let Op::Binary {
+            op: Binary::Add,
+            a: add_a,
+            b: add_b,
+        } = f.blocks[iv_b].instructions[iv_next_inst].op
+        else {
+            continue;
+        };
+        let iv_val = if consts[add_b.0] == Some(1) {
+            add_a
+        } else if consts[add_a.0] == Some(1) {
+            add_b
+        } else {
+            continue;
+        };
+        let Some(iv_pos) = h_block.params.iter().position(|&p| p == iv_val) else {
+            continue;
+        };
+        if back_jump.args[iv_pos] != iv_next {
+            continue;
+        }
+        matched = Some((iv_pos, iv_val, iv_next, iv_b, iv_next_inst, limit));
+        break;
+    }
+    let Some((iv_pos, iv_val, iv_next, iv_b, iv_next_inst, limit)) = matched else {
+        return false;
+    };
+
+    let body_non_const = h_block
+        .instructions
+        .iter()
+        .enumerate()
+        .filter(|&(idx, i)| {
+            !(iv_b == header && idx == iv_next_inst) && !matches!(i.op, Op::Constant(_))
+        })
+        .count()
+        + l_block
+            .instructions
+            .iter()
+            .enumerate()
+            .filter(|&(idx, i)| {
+                idx != cond_inst
+                    && !(iv_b == latch && idx == iv_next_inst)
+                    && !matches!(i.op, Op::Constant(_))
+            })
+            .count();
+    if body_non_const == 0 || body_non_const > MAX_UNROLL_NON_CONST {
+        return false;
+    }
+
+    // Allow externally-used values defined in `header` or `latch` only if every
+    // such value is a pure `Op::Constant(_)` (which we hoist into `pre_check`,
+    // which dominates every block that `header` dominated).
+    let external = find_external_uses(f, &[header, latch]);
+    let mut external_consts: Vec<(Value, Type, Op)> = Vec::with_capacity(external.len());
+    for &v in &external {
+        let Some((b, Some(i))) = defs[v.0] else {
+            return false;
+        };
+        let op = &f.blocks[b].instructions[i].op;
+        if !matches!(op, Op::Constant(_)) {
+            return false;
+        }
+        external_consts.push((v, f.types[v.0], op.clone()));
+    }
+
+    let early_cond = *early_cond;
+    let header_params = f.blocks[header].params.clone();
+    let header_param_types: Vec<Type> = header_params.iter().map(|v| f.types[v.0]).collect();
+    let latch_params = f.blocks[latch].params.clone();
+    let h_insts_orig = f.blocks[header].instructions.clone();
+    let l_insts_orig = f.blocks[latch].instructions.clone();
+    let (to_latch_args_orig, early_exit_args_orig) = match &f.blocks[header].end {
+        End::Switch { jumps, .. } => (
+            jumps[to_latch_idx].args.clone(),
+            jumps[early_exit_idx].args.clone(),
+        ),
+        _ => unreachable!(),
+    };
+    let (back_args_orig, normal_exit_args_orig) = match &f.blocks[latch].end {
+        End::Switch { jumps, .. } => (
+            jumps[back_idx].args.clone(),
+            jumps[normal_exit_idx].args.clone(),
+        ),
+        _ => unreachable!(),
+    };
+
+    let iv_next_used_elsewhere = h_insts_orig
+        .iter()
+        .any(|i| i.op.operands().any(|u| u == iv_next))
+        || l_insts_orig
+            .iter()
+            .enumerate()
+            .any(|(idx, i)| idx != cond_inst && i.op.operands().any(|u| u == iv_next))
+        || to_latch_args_orig.contains(&iv_next)
+        || early_exit_args_orig.contains(&iv_next)
+        || back_args_orig
+            .iter()
+            .enumerate()
+            .any(|(pos, &u)| pos != iv_pos && u == iv_next);
+
+    // New blocks:
+    //   pre_check
+    //   range_check
+    //   u_blocks[0] (header_0 -> early / u_blocks[1])
+    //   u_blocks[1] (latch_0 + header_1 -> early / u_blocks[2])
+    //   u_blocks[2] (latch_1 + header_2 -> early / u_blocks[3])
+    //   u_blocks[3] (latch_2 + header_3 -> early / u_latch3)
+    //   u_latch3    (latch_3 + step 4 + done -> u_blocks[0] / after_unroll)
+    //   after_unroll (has_tail -> header / normal_exit)
+    let pre_check_id = f.blocks.len();
+    let range_check_id = pre_check_id + 1;
+    let u0_id = pre_check_id + 2;
+    let u1_id = pre_check_id + 3;
+    let u2_id = pre_check_id + 4;
+    let u3_id = pre_check_id + 5;
+    let u_latch3_id = pre_check_id + 6;
+    let after_unroll_id = pre_check_id + 7;
+    let lane_ids = [u0_id, u1_id, u2_id, u3_id];
+
+    // 1. `pre_check(pre_params...)`.
+    let pre_params: Vec<Value> = header_param_types
+        .iter()
+        .map(|&ty| fresh_value(f, ty))
+        .collect();
+    let resolve_inv = |v: Value| -> Value {
+        if let Some(pos) = header_params.iter().position(|&p| p == v) {
+            pre_params[pos]
+        } else {
+            v
+        }
+    };
+    let limit_val = resolve_inv(limit);
+    let iv_init = pre_params[iv_pos];
+
+    let mut pre_insts = Vec::new();
+    if !external_consts.is_empty() {
+        let mut ext_map: HashMap<Value, Value> = HashMap::with_capacity(external_consts.len());
+        for (old_v, ty, op) in external_consts {
+            let hoisted_c = push_inst(f, &mut pre_insts, ty, op);
+            ext_map.insert(old_v, hoisted_c);
+        }
+        let by = |v: Value| ext_map.get(&v).copied().unwrap_or(v);
+        for (b, block) in f.blocks.iter_mut().enumerate() {
+            if b == header || b == latch {
+                continue;
+            }
+            for inst in &mut block.instructions {
+                inst.op.rename(&by);
+            }
+            graph::rename_end(&mut block.end, &by);
+        }
+    }
+    let c4_pre = push_inst(
+        f,
+        &mut pre_insts,
+        Type::Int(Bits::B64),
+        Op::Constant(Constant::Int(UNROLL_FACTOR)),
+    );
+    let too_small = push_inst(
+        f,
+        &mut pre_insts,
+        Type::Int(Bits::B8),
+        Op::Compare {
+            op: Compare::LessU,
+            a: limit_val,
+            b: c4_pre,
+        },
+    );
+    let pre_block = Block {
+        params: pre_params.clone(),
+        instructions: pre_insts,
+        end: End::Switch {
+            on: too_small,
+            jumps: vec![
+                Jump {
+                    block: range_check_id,
+                    args: Vec::new(),
+                },
+                Jump {
+                    block: header,
+                    args: pre_params.clone(),
+                },
+            ],
+        },
+    };
+
+    // 2. `range_check()`.
+    let mut range_insts = Vec::new();
+    let c4_range = push_inst(
+        f,
+        &mut range_insts,
+        Type::Int(Bits::B64),
+        Op::Constant(Constant::Int(UNROLL_FACTOR)),
+    );
+    let unroll_limit = push_inst(
+        f,
+        &mut range_insts,
+        Type::Int(Bits::B64),
+        Op::Binary {
+            op: Binary::Sub,
+            a: limit_val,
+            b: c4_range,
+        },
+    );
+    let skip_unroll = push_inst(
+        f,
+        &mut range_insts,
+        Type::Int(Bits::B8),
+        Op::Compare {
+            op: Compare::LessU,
+            a: unroll_limit,
+            b: iv_init,
+        },
+    );
+    let range_block = Block {
+        params: Vec::new(),
+        instructions: range_insts,
+        end: End::Switch {
+            on: skip_unroll,
+            jumps: vec![
+                Jump {
+                    block: u0_id,
+                    args: pre_params.clone(),
+                },
+                Jump {
+                    block: header,
+                    args: pre_params.clone(),
+                },
+            ],
+        },
+    };
+
+    // 3. Emit `u0`, `u1`, `u2`, `u3`, `u_latch3`.
+    // Because `u0` dominates `u1` dominates `u2` dominates `u3` dominates `u_latch3`,
+    // all values computed in earlier lanes are directly in scope in later lanes
+    // without needing block parameters on `u1..u3` or `u_latch3`!
+    let u0_params: Vec<Value> = header_param_types
+        .iter()
+        .map(|&ty| fresh_value(f, ty))
+        .collect();
+    let iv_base = u0_params[iv_pos];
+    let mut cur_params = u0_params.clone();
+    let mut prev_vmap: HashMap<Value, Value> = HashMap::new();
+    let mut lane_blocks: Vec<Block> = Vec::with_capacity(4);
+
+    for lane in 0..UNROLL_FACTOR {
+        let mut insts = Vec::new();
+
+        // For lane > 0, first emit the previous lane's `latch` instructions.
+        if lane > 0 {
+            for (lp_i, &lp_val) in latch_params.iter().enumerate() {
+                let arg = to_latch_args_orig[lp_i];
+                let mapped = prev_vmap.get(&arg).copied().unwrap_or(arg);
+                prev_vmap.insert(lp_val, mapped);
+            }
+            for (idx, inst) in l_insts_orig.iter().enumerate() {
+                if idx == cond_inst {
+                    continue;
+                }
+                if iv_b == latch && idx == iv_next_inst && !iv_next_used_elsewhere {
+                    continue;
+                }
+                let mut op = inst.op.clone();
+                op.rename(&|v| prev_vmap.get(&v).copied().unwrap_or(v));
+                let mut results = Vec::with_capacity(inst.results.len());
+                for &r in &inst.results {
+                    let ty = f.types[r.0];
+                    let fresh = fresh_value(f, ty);
+                    prev_vmap.insert(r, fresh);
+                    results.push(fresh);
+                }
+                insts.push(Instruction {
+                    results,
+                    op,
+                    at: inst.at,
+                });
+            }
+            for (pos, &barg) in back_args_orig.iter().enumerate() {
+                if pos != iv_pos {
+                    cur_params[pos] = prev_vmap.get(&barg).copied().unwrap_or(barg);
+                }
+            }
+        }
+
+        // Now emit `header` for `lane`.
+        let mut vmap: HashMap<Value, Value> =
+            HashMap::with_capacity(header_params.len() + h_insts_orig.len());
+        for (pos, &hp) in header_params.iter().enumerate() {
+            vmap.insert(hp, cur_params[pos]);
+        }
+        let iv_lane = if lane == 0 {
+            iv_base
+        } else {
+            let c_lane = push_inst(
+                f,
+                &mut insts,
+                Type::Int(Bits::B64),
+                Op::Constant(Constant::Int(lane)),
+            );
+            push_inst(
+                f,
+                &mut insts,
+                Type::Int(Bits::B64),
+                Op::Binary {
+                    op: Binary::Add,
+                    a: iv_base,
+                    b: c_lane,
+                },
+            )
+        };
+        vmap.insert(iv_val, iv_lane);
+
+        for (idx, inst) in h_insts_orig.iter().enumerate() {
+            if iv_b == header && idx == iv_next_inst && !iv_next_used_elsewhere {
+                continue;
+            }
+            let mut op = inst.op.clone();
+            op.rename(&|v| vmap.get(&v).copied().unwrap_or(v));
+            let mut results = Vec::with_capacity(inst.results.len());
+            for &r in &inst.results {
+                let ty = f.types[r.0];
+                let fresh = fresh_value(f, ty);
+                vmap.insert(r, fresh);
+                results.push(fresh);
+            }
+            insts.push(Instruction {
+                results,
+                op,
+                at: inst.at,
+            });
+        }
+
+        let mapped_early_cond = vmap.get(&early_cond).copied().unwrap_or(early_cond);
+        let mapped_early_args: Vec<Value> = early_exit_args_orig
+            .iter()
+            .map(|&v| vmap.get(&v).copied().unwrap_or_else(|| resolve_inv(v)))
+            .collect();
+        let next_block = if lane + 1 < UNROLL_FACTOR {
+            lane_ids[(lane + 1) as usize]
+        } else {
+            u_latch3_id
+        };
+        let mut sw_jumps = vec![
+            Jump {
+                block: 0,
+                args: Vec::new(),
+            },
+            Jump {
+                block: 0,
+                args: Vec::new(),
+            },
+        ];
+        sw_jumps[to_latch_idx] = Jump {
+            block: next_block,
+            args: Vec::new(),
+        };
+        sw_jumps[early_exit_idx] = Jump {
+            block: early_exit_block,
+            args: mapped_early_args,
+        };
+
+        lane_blocks.push(Block {
+            params: if lane == 0 {
+                u0_params.clone()
+            } else {
+                Vec::new()
+            },
+            instructions: insts,
+            end: End::Switch {
+                on: mapped_early_cond,
+                jumps: sw_jumps,
+            },
+        });
+        prev_vmap = vmap;
+    }
+
+    // 4. Emit `u_latch3`: lane 3's latch + `iv_step = iv_base + 4` + loop test.
+    let mut l3_insts = Vec::new();
+    for (lp_i, &lp_val) in latch_params.iter().enumerate() {
+        let arg = to_latch_args_orig[lp_i];
+        let mapped = prev_vmap.get(&arg).copied().unwrap_or(arg);
+        prev_vmap.insert(lp_val, mapped);
+    }
+    for (idx, inst) in l_insts_orig.iter().enumerate() {
+        if idx == cond_inst {
+            continue;
+        }
+        if iv_b == latch && idx == iv_next_inst && !iv_next_used_elsewhere {
+            continue;
+        }
+        let mut op = inst.op.clone();
+        op.rename(&|v| prev_vmap.get(&v).copied().unwrap_or(v));
+        let mut results = Vec::with_capacity(inst.results.len());
+        for &r in &inst.results {
+            let ty = f.types[r.0];
+            let fresh = fresh_value(f, ty);
+            prev_vmap.insert(r, fresh);
+            results.push(fresh);
+        }
+        l3_insts.push(Instruction {
+            results,
+            op,
+            at: inst.at,
+        });
+    }
+    for (pos, &barg) in back_args_orig.iter().enumerate() {
+        if pos != iv_pos {
+            cur_params[pos] = prev_vmap.get(&barg).copied().unwrap_or(barg);
+        }
+    }
+    let c4_step = push_inst(
+        f,
+        &mut l3_insts,
+        Type::Int(Bits::B64),
+        Op::Constant(Constant::Int(UNROLL_FACTOR)),
+    );
+    let iv_step = push_inst(
+        f,
+        &mut l3_insts,
+        Type::Int(Bits::B64),
+        Op::Binary {
+            op: Binary::Add,
+            a: iv_base,
+            b: c4_step,
+        },
+    );
+    cur_params[iv_pos] = iv_step;
+    prev_vmap.insert(iv_next, iv_step);
+
+    let mut after_pass_args = cur_params.clone();
+    let mut after_param_types = header_param_types.clone();
+    let mut exit_arg_source: Vec<usize> = Vec::with_capacity(normal_exit_args_orig.len());
+    for &ea in &normal_exit_args_orig {
+        let mapped = prev_vmap
+            .get(&ea)
+            .copied()
+            .unwrap_or_else(|| resolve_inv(ea));
+        if let Some(pos) = after_pass_args.iter().position(|&v| v == mapped) {
+            exit_arg_source.push(pos);
+        } else {
+            let pos = after_pass_args.len();
+            after_pass_args.push(mapped);
+            after_param_types.push(f.types[mapped.0]);
+            exit_arg_source.push(pos);
+        }
+    }
+
+    let l3_done = push_inst(
+        f,
+        &mut l3_insts,
+        Type::Int(Bits::B8),
+        Op::Compare {
+            op: Compare::LessU,
+            a: unroll_limit,
+            b: iv_step,
+        },
+    );
+    let u_latch3_block = Block {
+        params: Vec::new(),
+        instructions: l3_insts,
+        end: End::Switch {
+            on: l3_done,
+            jumps: vec![
+                Jump {
+                    block: u0_id,
+                    args: cur_params,
+                },
+                Jump {
+                    block: after_unroll_id,
+                    args: after_pass_args,
+                },
+            ],
+        },
+    };
+
+    // 5. `after_unroll(after_params...)`.
+    let after_params: Vec<Value> = after_param_types
+        .iter()
+        .map(|&ty| fresh_value(f, ty))
+        .collect();
+    let after_iv = after_params[iv_pos];
+    let after_loop_args: Vec<Value> = after_params[..header_params.len()].to_vec();
+    let after_exit_args: Vec<Value> = exit_arg_source
+        .iter()
+        .map(|&pos| after_params[pos])
+        .collect();
+
+    let mut after_insts = Vec::new();
+    let has_tail = push_inst(
+        f,
+        &mut after_insts,
+        Type::Int(Bits::B8),
+        Op::Compare {
+            op: Compare::LessU,
+            a: after_iv,
+            b: limit_val,
+        },
+    );
+    let after_block = Block {
+        params: after_params,
+        instructions: after_insts,
+        end: End::Switch {
+            on: has_tail,
+            jumps: vec![
+                Jump {
+                    block: normal_exit_block,
+                    args: after_exit_args,
+                },
+                Jump {
+                    block: header,
+                    args: after_loop_args,
+                },
+            ],
+        },
+    };
+
+    redirect_outside_preds(f, header, &[header, latch], pre_check_id);
+    f.blocks.push(pre_block);
+    f.blocks.push(range_block);
+    f.blocks.extend(lane_blocks);
+    f.blocks.push(u_latch3_block);
+    f.blocks.push(after_block);
+
+    true
+}
