@@ -109,14 +109,38 @@ pub(crate) fn record_proof_skip() {
     PROOF_SKIPS.fetch_add(1, Ordering::Relaxed);
 }
 
+thread_local! {
+    static OVERRIDE_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` on the current thread with the on-disk cache enabled at `dir`,
+/// overriding `SMITH_NO_CACHE` and `SMITH_CACHE_DIR` for this thread only.
+pub fn with_dir<T>(dir: PathBuf, f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<PathBuf>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            OVERRIDE_DIR.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = OVERRIDE_DIR.with(|slot| slot.borrow_mut().replace(dir));
+    let _guard = Guard(prev);
+    f()
+}
+
 /// Whether caching is disabled via `SMITH_NO_CACHE=1`.
 pub(crate) fn is_disabled() -> bool {
+    if OVERRIDE_DIR.with(|slot| slot.borrow().is_some()) {
+        return false;
+    }
     std::env::var_os("SMITH_NO_CACHE").is_some_and(|v| v == "1")
 }
 
 /// Resolves the on-disk cache directory, respecting `SMITH_NO_CACHE=1` and
 /// `SMITH_CACHE_DIR`.
 pub(crate) fn cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = OVERRIDE_DIR.with(|slot| slot.borrow().clone()) {
+        return Some(dir);
+    }
     if is_disabled() {
         return None;
     }

@@ -317,25 +317,29 @@ pub fn base(x: 0..100) -> 0..110 {
     let entry_v1 = b"use cache_mid_u (mid)\nfn main() { _ = mid(10) }\n";
     let entry_v2 = b"use cache_mid_u (mid)\nfn main() { _ = mid(11) }\n";
 
-    smith::check_project_timed(entry_v1, &project, &mut smith::timings::Timings::new())
-        .expect("entry_v1 checks");
-    let before = smith::cache::stats();
-    smith::check_project_timed(entry_v2, &project, &mut smith::timings::Timings::new())
-        .expect("entry_v2 checks");
-    let after = smith::cache::stats();
+    let inproc_cache = scratch::path("mod_cache_multi_inproc");
+    fs::create_dir_all(&inproc_cache).unwrap();
+    smith::cache::with_dir(inproc_cache, || {
+        smith::check_project_timed(entry_v1, &project, &mut smith::timings::Timings::new())
+            .expect("entry_v1 checks");
+        let before = smith::cache::stats();
+        smith::check_project_timed(entry_v2, &project, &mut smith::timings::Timings::new())
+            .expect("entry_v2 checks");
+        let after = smith::cache::stats();
 
-    assert!(
-        after.user_module_hits >= before.user_module_hits + 2,
-        "editing only entry must hit user module cache for both cache_mid_u and cache_leaf_u: before={before:?}, after={after:?}"
-    );
-    assert_eq!(
-        after.user_module_parses, before.user_module_parses,
-        "unchanged user modules must not be re-parsed when only entry changes: before={before:?}, after={after:?}"
-    );
-    assert!(
-        after.proof_skips > before.proof_skips,
-        "verified spans in cache-hit user modules must skip proof re-checking: before={before:?}, after={after:?}"
-    );
+        assert!(
+            after.user_module_hits >= before.user_module_hits + 2,
+            "editing only entry must hit user module cache for both cache_mid_u and cache_leaf_u: before={before:?}, after={after:?}"
+        );
+        assert_eq!(
+            after.user_module_parses, before.user_module_parses,
+            "unchanged user modules must not be re-parsed when only entry changes: before={before:?}, after={after:?}"
+        );
+        assert!(
+            after.proof_skips > before.proof_skips,
+            "verified spans in cache-hit user modules must skip proof re-checking: before={before:?}, after={after:?}"
+        );
+    });
 }
 
 fn corrupted_cache_entry_falls_back_cleanly() {

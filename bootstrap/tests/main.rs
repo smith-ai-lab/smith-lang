@@ -83,10 +83,11 @@ fn slack() -> Duration {
 fn main() -> ExitCode {
     if std::env::var_os("SMITH_CACHE_DIR").is_none() && std::env::var_os("SMITH_NO_CACHE").is_none()
     {
-        let dir = scratch::path("cache");
         // Single-threaded at process startup before any worker threads spawn.
+        // Keeps in-process step and allocation counts deterministic across
+        // parallel tests; `module_cache` tests explicitly enable caching.
         unsafe {
-            std::env::set_var("SMITH_CACHE_DIR", &dir);
+            std::env::set_var("SMITH_NO_CACHE", "1");
         }
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
