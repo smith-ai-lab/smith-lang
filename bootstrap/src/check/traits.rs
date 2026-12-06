@@ -782,23 +782,61 @@ impl<'a> Defs<'a> {
             let arity = self.outs[of].len();
             let needed = tr.generics.iter().filter(|g| g.default.is_none()).count();
             if t.args.is_empty() {
-                let mut types = vec![Ty::Param(param)];
-                if arity > 1 {
-                    if needed == 1 {
+                if needed == 1 {
+                    let mut types = vec![Ty::Param(param)];
+                    if arity > 1 {
                         self.fill_defaults(&tr.generics, &mut types);
-                    } else {
-                        types.resize(arity, Ty::Param(param));
                     }
+                    return Bound::Trait(Requirement {
+                        of,
+                        types,
+                        check_outs: true,
+                    });
                 }
-                let check_outs = arity == 1 || needed == 1;
-                return Bound::Trait(Requirement {
-                    of,
-                    types,
-                    check_outs,
-                });
+                let required_inputs = tr
+                    .generics
+                    .iter()
+                    .zip(&self.outs[of])
+                    .filter(|(g, out)| !**out && g.default.is_none())
+                    .count();
+                if required_inputs == 1 {
+                    let mut types = vec![Ty::Param(param)];
+                    for (g, out) in tr.generics.iter().zip(&self.outs[of]).skip(1) {
+                        if *out {
+                            types.push(Ty::Unknown);
+                        } else if let Some(d) = &g.default {
+                            let resolved = self.resolve(
+                                d,
+                                &Scope {
+                                    names: tr.generics.iter().map(|g| g.name.clone()).collect(),
+                                    ..Scope::default()
+                                },
+                                &mut Vec::new(),
+                            );
+                            let filled = resolved.subst(&types);
+                            types.push(filled);
+                        } else {
+                            types.push(Ty::Unknown);
+                        }
+                    }
+                    return Bound::Trait(Requirement {
+                        of,
+                        types,
+                        check_outs: false,
+                    });
+                }
+                let takes = if needed == arity {
+                    count(arity, "type")
+                } else {
+                    format!("{needed} to {}", count(arity, "type"))
+                };
+                errors.push(Error::new(
+                    t.pos,
+                    format!("`{name}` takes {takes}, and this gives 1"),
+                ));
+                return Bound::Invalid;
             }
-            let valid_arity =
-                (t.args.len() >= needed && t.args.len() <= arity) || t.args.len() == 1;
+            let valid_arity = t.args.len() >= needed && t.args.len() <= arity;
             if !valid_arity {
                 let takes = if needed == arity {
                     count(arity, "type")
@@ -820,19 +858,13 @@ impl<'a> Defs<'a> {
             if errors.len() > before {
                 return Bound::Invalid;
             }
-            let check_outs = if types.len() == arity {
-                true
-            } else if types.len() >= needed {
+            if types.len() < arity {
                 self.fill_defaults(&tr.generics, &mut types);
-                true
-            } else {
-                types = vec![types[0].clone(); arity];
-                false
-            };
+            }
             return Bound::Trait(Requirement {
                 of,
                 types,
-                check_outs,
+                check_outs: true,
             });
         }
         let error = if name == "Nat" || name == "Pos" {
@@ -1036,7 +1068,7 @@ impl<'a> Defs<'a> {
                 let tr = &self.file.traits[of];
                 let arity = self.outs[of].len();
                 let needed = tr.generics.iter().filter(|g| g.default.is_none()).count();
-                let valid_arity = (given.len() >= needed && given.len() <= arity) || given.len() == 1;
+                let valid_arity = given.len() >= needed && given.len() <= arity;
                 if !valid_arity {
                     let takes = if needed == arity {
                         count(arity, "type")
@@ -1061,19 +1093,13 @@ impl<'a> Defs<'a> {
                 if errors.len() > before {
                     return None;
                 }
-                let check_outs = if types.len() == arity {
-                    true
-                } else if types.len() >= needed {
+                if types.len() < arity {
                     self.fill_defaults(&tr.generics, &mut types);
-                    true
-                } else {
-                    types = vec![types[0].clone(); arity];
-                    false
-                };
+                }
                 Some(Requirement {
                     of,
                     types,
-                    check_outs,
+                    check_outs: true,
                 })
             })
             .collect()
@@ -1133,7 +1159,7 @@ impl<'a> Defs<'a> {
                 );
             }
             for r in &info.scope.requires {
-                let needed: Vec<Ty> = r.types.iter().map(|t| t.solved(&sol)).collect();
+                let needed: Vec<Ty> = r.types.iter().map(|t| t.partial(&sol)).collect();
                 if needed
                     .iter()
                     .zip(&self.outs[r.of])
@@ -1145,6 +1171,27 @@ impl<'a> Defs<'a> {
                     self.meets_requirement(r, &needed, scope, &mut Vec::new()),
                     Found::No
                 ) {
+                    if r.check_outs
+                        && let Found::Yes(all, _) = self.find(r.of, &needed, scope, &mut Vec::new())
+                        && let Some(((found, expected), _)) = all
+                            .iter()
+                            .zip(&needed)
+                            .zip(&self.outs[r.of])
+                            .enumerate()
+                            .find(|(idx, ((a, b), out))| {
+                                **out && !self.out_matches(r.of, *idx, a, b)
+                            })
+                            .map(|(_, item)| item)
+                    {
+                        return format!(
+                            ", as `{}` for {} has `{}`, where `{}` needs `{}`",
+                            self.file.traits[r.of].name,
+                            self.types_of(r.of, &needed, scope),
+                            self.text(found, scope),
+                            self.file.traits[k].name,
+                            self.text(expected, scope),
+                        );
+                    }
                     let because = self.blame(r.of, &needed, scope);
                     return format!(
                         ", as {} has no implementation of `{}`{because}",
@@ -1205,6 +1252,9 @@ impl<'a> Defs<'a> {
                 None => Found::No,
             };
         }
+        if stack.len() >= 64 {
+            return Found::No;
+        }
         stack.push(key);
         let found = self.find_impl(k, types, scope, stack);
         stack.pop();
@@ -1238,16 +1288,52 @@ impl<'a> Defs<'a> {
                 return Found::Unknown;
             }
             if !info.scope.requires.is_empty() {
-                self.widen_bounds_with(&info.scope.requires, &mut sol, scope, &[], stack);
-                if let Some(early) =
-                    self.complete_outs_with(&info.scope.requires, &mut sol, scope, stack, true)
-                {
-                    match early {
-                        Found::No => continue 'impls,
-                        other => return other,
+                for _ in 0..=sol.len() * 4 {
+                    let mut changed = false;
+                    let mut failed: Option<Found> = None;
+                    for r in &info.scope.requires {
+                        let outs = &self.outs[r.of];
+                        let req_types: Vec<Ty> = (r.types.iter().zip(outs))
+                            .map(|(t, out)| if *out { Ty::Unknown } else { t.solved(&sol) })
+                            .collect();
+                        if (req_types.iter().zip(outs)).any(|(t, out)| !out && t.unknown()) {
+                            continue;
+                        }
+                        match self.find(r.of, &req_types, scope, stack) {
+                            Found::Yes(all, _) => {
+                                for (pattern, found_ty) in r.types.iter().zip(&all) {
+                                    if widen_pattern(pattern, found_ty, &mut sol, &[]) {
+                                        changed = true;
+                                    }
+                                }
+                                for ((pattern, found_ty), out) in r.types.iter().zip(&all).zip(outs)
+                                {
+                                    if *out {
+                                        let before = sol.clone();
+                                        unify(pattern, found_ty, &mut sol);
+                                        if sol != before {
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                            other => {
+                                if failed.is_none() {
+                                    failed = Some(other);
+                                }
+                            }
+                        }
+                    }
+                    if !changed {
+                        if let Some(early) = failed {
+                            match early {
+                                Found::No => continue 'impls,
+                                other => return other,
+                            }
+                        }
+                        break;
                     }
                 }
-                self.widen_bounds_with(&info.scope.requires, &mut sol, scope, &[], stack);
             }
             if sol.iter().any(Option::is_none) {
                 continue 'impls;
@@ -2018,6 +2104,34 @@ impl<'a> Defs<'a> {
         }
     }
 
+    /// Whether `found` in `out` position `idx` of trait `k` matches `expected`.
+    /// For `Function[F, out Args, out R]`, position 1 (`Args`) also allows a
+    /// user struct with the same field names and types as `F`'s generated `Args`.
+    fn out_matches(&self, k: usize, idx: usize, found: &Ty, expected: &Ty) -> bool {
+        if found.unknown() {
+            return false;
+        }
+        if agrees(found, expected) {
+            return true;
+        }
+        if k == self.function
+            && idx == 1
+            && let (Ty::Struct(sa, args_a), Ty::Struct(sb, args_b)) = (found, expected)
+            && args_a.is_empty()
+            && args_b.is_empty()
+        {
+            let da = &self.file.structs[*sa].fields;
+            let db = &self.file.structs[*sb].fields;
+            let fa = &self.fields[*sa];
+            let fb = &self.fields[*sb];
+            return da.len() == db.len()
+                && (da.iter().zip(fa)).zip(db.iter().zip(fb)).all(
+                    |((a_def, a_ty), (b_def, b_ty))| a_def.name == b_def.name && agrees(a_ty, b_ty),
+                );
+        }
+        false
+    }
+
     /// Whether `types` meet requirement `r`, checking `out` positions as well
     /// when `r.check_outs` is set.
     pub(super) fn meets_requirement(
@@ -2030,13 +2144,15 @@ impl<'a> Defs<'a> {
         let allow_hold = r.of != self.wrapping;
         match self.find(r.of, types, scope, stack) {
             Found::Yes(all, by) => {
-                let same = (all.iter().zip(types).zip(&self.outs[r.of])).all(|((a, b), out)| {
-                    if *out {
-                        !r.check_outs || r.of == self.function || agrees(a, b)
-                    } else {
-                        type_holds(a, b, allow_hold)
-                    }
-                });
+                let same = (all.iter().zip(types).zip(&self.outs[r.of]))
+                    .enumerate()
+                    .all(|(idx, ((a, b), out))| {
+                        if *out {
+                            !r.check_outs || self.out_matches(r.of, idx, a, b)
+                        } else {
+                            type_holds(a, b, allow_hold)
+                        }
+                    });
                 if same { Found::Yes(all, by) } else { Found::No }
             }
             other => other,
@@ -2058,7 +2174,9 @@ impl<'a> Defs<'a> {
                 .iter()
                 .zip(types)
                 .zip(&self.outs[r.of])
-                .find(|((a, b), out)| **out && !agrees(a, b))
+                .enumerate()
+                .find(|(idx, ((a, b), out))| **out && !self.out_matches(r.of, *idx, a, b))
+                .map(|(_, item)| item)
         {
             return Error::new(
                 pos,
@@ -2899,13 +3017,34 @@ impl<'a> Checker<'a> {
             .collect();
         self.own_bounds(body, call, sig, n, &sol);
         if sol[n..].iter().any(Option::is_none) {
+            if self.errors.len() == mistakes {
+                for (offset, g) in defs.file.traits[k].functions[fi]
+                    .generics
+                    .iter()
+                    .enumerate()
+                {
+                    if sol[n + offset].is_none() {
+                        self.errors.push(Error::new(
+                            call.pos,
+                            format!("cannot tell what `{}` is for `{}`", g.name, call.callee),
+                        ));
+                    }
+                }
+            }
             self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], mistakes);
             return Ty::Unknown;
         }
         match defs.find(k, &types, body.scope, &mut Vec::new()) {
             Found::Yes(all, impl_idx) => {
-                let differs = (sol.iter().zip(&all).zip(outs))
-                    .any(|((t, a), out)| *out && t.as_ref().is_some_and(|t| !agrees(t, a)));
+                let differs =
+                    (sol.iter().zip(&all).zip(outs))
+                        .enumerate()
+                        .any(|(p, ((t, a), out))| {
+                            *out && ((*a == Ty::Unknown
+                                && (sig.params.iter().any(|(_, ty)| ty.mentions(p))
+                                    || sig.gives.mentions(p)))
+                                || t.as_ref().is_some_and(|t| !defs.out_matches(k, p, a, t)))
+                        });
                 if differs {
                     self.errors.push(Error::new(
                         call.pos,
@@ -3080,11 +3219,11 @@ impl<'a> Checker<'a> {
                 .iter()
                 .any(|t| (n..sol.len()).any(|p| t.mentions(p)))
         }) {
-            let types: Vec<Ty> = r.types.iter().map(|t| t.solved(sol)).collect();
+            let types: Vec<Ty> = r.types.iter().map(|t| t.partial(sol)).collect();
             if types
                 .iter()
                 .zip(&defs.outs[r.of])
-                .any(|(t, out)| !out && *t == Ty::Unknown)
+                .any(|(t, out)| !out && t.unknown())
             {
                 continue;
             }
