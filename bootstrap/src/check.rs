@@ -1798,7 +1798,7 @@ impl<'a> Defs<'a> {
                     errors.push(Error::unsupported(
                         t.pos,
                         &format!(
-                            "`{}`, which holds a function, written anywhere but in a parameter's type or a field's type",
+                            "`{}`, which holds a function, written anywhere but in a parameter's type, a field's type, or an `impl`",
                             written_name(name)
                         ),
                     ));

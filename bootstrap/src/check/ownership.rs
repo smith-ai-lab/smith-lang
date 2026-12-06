@@ -2783,6 +2783,25 @@ impl<'a> Walk<'a> {
             if let Some(holder) = callee_holder
                 && let Some(moved) = st.as_ref()
             {
+                if value_fn.is_none_or(|f| !f.take) {
+                    let path = match &call.qualifier {
+                        Some((q, _)) if q == holder => (holder.to_string(), vec![name.to_string()]),
+                        _ => (holder.to_string(), Vec::new()),
+                    };
+                    if let Some((_, at)) = moved.gone.iter().find(|(p, _)| overlap(p, &path)) {
+                        let via = (self.via.as_ref())
+                            .map(|f| format!(", and `{f}` holds it"))
+                            .unwrap_or_default();
+                        let message = format!(
+                            "`{}` is used here, after it was given away at {}:{}{via}",
+                            self::written(&path),
+                            at.line,
+                            at.col
+                        );
+                        self.reused.insert(holder.to_string());
+                        self.error(call.pos, message);
+                    }
+                }
                 if let Some((_, borrowed, at)) = moved
                     .invalidated
                     .iter()
