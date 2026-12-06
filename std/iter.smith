@@ -1,0 +1,231 @@
+use std.int (wrapping_add)
+use std.list (push)
+
+pub trait Sum[T] {
+  fn sum_zero() -> T
+  fn sum_add(a: T, b: T) -> T
+}
+
+impl Sum[i8] {
+  fn sum_zero() -> i8 { 0 }
+  fn sum_add(a: i8, b: i8) -> i8 { wrapping_add(a, b) }
+}
+
+impl Sum[i16] {
+  fn sum_zero() -> i16 { 0 }
+  fn sum_add(a: i16, b: i16) -> i16 { wrapping_add(a, b) }
+}
+
+impl Sum[i32] {
+  fn sum_zero() -> i32 { 0 }
+  fn sum_add(a: i32, b: i32) -> i32 { wrapping_add(a, b) }
+}
+
+impl Sum[i64] {
+  fn sum_zero() -> i64 { 0 }
+  fn sum_add(a: i64, b: i64) -> i64 { wrapping_add(a, b) }
+}
+
+impl Sum[u8] {
+  fn sum_zero() -> u8 { 0 }
+  fn sum_add(a: u8, b: u8) -> u8 { wrapping_add(a, b) }
+}
+
+impl Sum[u16] {
+  fn sum_zero() -> u16 { 0 }
+  fn sum_add(a: u16, b: u16) -> u16 { wrapping_add(a, b) }
+}
+
+impl Sum[u32] {
+  fn sum_zero() -> u32 { 0 }
+  fn sum_add(a: u32, b: u32) -> u32 { wrapping_add(a, b) }
+}
+
+impl Sum[u64] {
+  fn sum_zero() -> u64 { 0 }
+  fn sum_add(a: u64, b: u64) -> u64 { wrapping_add(a, b) }
+}
+
+impl Sum[f32] {
+  fn sum_zero() -> f32 { 0.0 }
+  fn sum_add(a: f32, b: f32) -> f32 { a + b }
+}
+
+impl Sum[f64] {
+  fn sum_zero() -> f64 { 0.0 }
+  fn sum_add(a: f64, b: f64) -> f64 { a + b }
+}
+
+pub struct Filter[I, T] {
+  inner: I
+  pred: fn(T) -> bool
+}
+
+impl[I: Iterate[I, T], T] Iterate[Filter[I, T], T] {
+  fn each(c: Filter[I, T], body: fn(T) -> Flow) -> Flow {
+    loop v in c.inner {
+      if c.pred(v) {
+        try body(v)
+      }
+    }
+    .go
+  }
+}
+
+pub fn filter[I: Iterate[I, T], T](inner: I, pred: fn(T) -> bool) -> Filter[I, T]
+  requires Copy[I]
+{
+  Filter(inner: inner, pred: pred)
+}
+
+pub struct Map[I, T, U] {
+  inner: I
+  f: fn(T) -> U
+}
+
+impl[I: Iterate[I, T], T, U: Discard] Iterate[Map[I, T, U], U] {
+  fn each(c: Map[I, T, U], body: fn(U) -> Flow) -> Flow {
+    loop v in c.inner {
+      try body(c.f(v))
+    }
+    .go
+  }
+}
+
+pub fn map[I: Iterate[I, T], T, U](inner: I, f: fn(T) -> U) -> Map[I, T, U]
+  requires Copy[I]
+{
+  Map(inner: inner, f: f)
+}
+
+pub struct Limit[I] {
+  inner: I
+  count: Nat
+}
+
+impl[I: Iterate[I, T], T] Iterate[Limit[I], T] {
+  fn each(c: Limit[I], body: fn(T) -> Flow) -> Flow {
+    if c.count == 0 { return .go }
+    mut remaining = c.count
+    loop v in c.inner {
+      try body(v)
+      if remaining <= 1 { break }
+      remaining = remaining - 1
+    }
+    .go
+  }
+}
+
+pub fn limit[I: Iterate[I, T], T](inner: I, count: Nat) -> Limit[I]
+  requires Copy[I]
+{
+  Limit(inner: inner, count: count)
+}
+
+pub struct Skip[I] {
+  inner: I
+  count: Nat
+}
+
+impl[I: Iterate[I, T], T] Iterate[Skip[I], T] {
+  fn each(c: Skip[I], body: fn(T) -> Flow) -> Flow {
+    mut skipped: Nat = 0
+    loop v in c.inner {
+      if skipped < c.count {
+        skipped = skipped + 1
+      } else {
+        try body(v)
+      }
+    }
+    .go
+  }
+}
+
+pub fn skip[I: Iterate[I, T], T](inner: I, count: Nat) -> Skip[I]
+  requires Copy[I]
+{
+  Skip(inner: inner, count: count)
+}
+
+pub struct Step[I] {
+  inner: I
+  stride: Nat
+}
+
+impl[I: Iterate[I, T], T] Iterate[Step[I], T] {
+  fn each(c: Step[I], body: fn(T) -> Flow) -> Flow {
+    if c.stride == 0 { return .go }
+    mut index: Nat = 0
+    loop v in c.inner {
+      if index == 0 {
+        try body(v)
+      }
+      next = wrapping_add(index, 1)
+      index = if next == c.stride { 0 } else { next }
+    }
+    .go
+  }
+}
+
+pub fn step[I: Iterate[I, T], T](inner: I, stride: Nat) -> Step[I]
+  requires Copy[I]
+{
+  Step(inner: inner, stride: stride)
+}
+
+pub fn sum[I: Iterate[I, T], T: Sum](items: I) -> T
+  requires Discard[T]
+{
+  mut total = Sum[T].sum_zero()
+  loop v in items {
+    total = Sum[T].sum_add(total, v)
+  }
+  total
+}
+
+pub fn count[I: Iterate[I, T], T](items: I) -> Nat {
+  mut n: Nat = 0
+  loop _ in items {
+    n = wrapping_add(n, 1)
+  }
+  n
+}
+
+pub fn any[I: Iterate[I, T], T](items: I, pred: fn(T) -> bool) -> bool {
+  loop v in items {
+    if pred(v) { return true }
+  }
+  false
+}
+
+pub fn all[I: Iterate[I, T], T](items: I, pred: fn(T) -> bool) -> bool {
+  loop v in items {
+    if not pred(v) { return false }
+  }
+  true
+}
+
+pub fn find[I: Iterate[I, T], T: Copy](items: I, pred: fn(T) -> bool) -> Option[T] {
+  loop v in items {
+    if pred(v) { return .some(v) }
+  }
+  .none
+}
+
+pub fn fold[I: Iterate[I, T], T, A](items: I, init: take A, f: fn(take A, T) -> A) -> A
+  requires Discard[A]
+{
+  mut acc = init
+  loop v in items {
+    acc = f(take acc, v)
+  }
+  acc
+}
+
+pub fn collect[I: Iterate[I, T], T: Copy](items: I) -> List[T] <Alloc> {
+  mut made: List[T] = []
+  loop v in items {
+    push(mut made, v)
+  }
+  made
+}

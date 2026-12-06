@@ -209,6 +209,18 @@ impl[T] Iterate[List[T], T] {
   }
 }
 
+impl[T] Iterate[Slice[T], T] {
+  fn each(c: Slice[T], body: fn(T) -> Flow) -> Flow {
+    loop i in 0..c.size {
+      match body(c[i]) {
+        .stop { return .stop }
+        .go { }
+      }
+    }
+    .go
+  }
+}
+
 impl Iterate[str, u8] {
   fn each(c: str, body: fn(u8) -> Flow) -> Flow {
     loop i in 0..c.size {
