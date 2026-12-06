@@ -7,6 +7,7 @@ built:
   - "`Hash`, which a whole number, `bool`, `()`, `str`, and every struct, enum, tuple, or list is given unless a part lacks it, which `without Hash for T` takes away, and which a type's own `impl` replaces"
   - "`Map` and `insert` in `std.map`, written in Smith: `[]` as the empty map where a map is expected, `insert(mut m, k, v)` growing in place, `m[k]` through `Index` with `valid` `true`, `m.size`, `m.keys`, and `m.values` as `pub` fields in insertion order with `same_size: keys.size == values.size` as a proof field, and a key type without `Eq` or `Hash` refused"
   - "`update(mut m, k, initial, f)` in `std.map`, updating an existing value in place with `f` or inserting `initial` in one lookup"
+  - "`insert_if_absent(mut m, k, v)` and `get_or_insert(mut m, k, initial)` in `std.map`, probing once and keeping insertion order"
   - "`impl[K, V] Iterate[Map[K, V], (K, V)]` in `std.map` (with `Discard[K]` and `Discard[V]`), walking `(key, value)` pairs in insertion order with no allocation"
 ---
 
@@ -34,6 +35,8 @@ fn age_of(m: Map[str, Byte], name: str) -> Byte {
 
 - `[]` is the empty map where a map is expected.
 - `insert(mut m, k, v)` puts the value under the key, in place of any value the key had. A map is a value, as a [`List`](list.md) is: it has no `Copy`, and `insert` changes the `mut` map it is given in place.
+- `insert_if_absent(mut m, k, v)` inserts `v` under `k` and returns `true` when `k` is not in `m`, or leaves `m` unchanged and returns `false` when `k` is already present, in a single hash and probe.
+- `get_or_insert(mut m, k, initial)` returns the existing value under `k` when `k` is in `m`, or inserts `initial` under `k` and returns it when `k` is absent, in a single hash and probe (requiring `Copy[V]`).
 - `update(mut m, k, initial, f)` replaces the value under `k` with `f(v)` if `k` is in `m`, or inserts `initial` if it is not, looking up `k` once.
 - `m[key]` is `.some` of the value under the key, or `.none`. A map implements [`Index`](../language/indexing.md) with a `valid` that is `true`, since it answers for every key.
 - `m.size` is the number of entries.
@@ -73,7 +76,7 @@ trait Hash[T] {
 
 The hash of a value is the same in every run, so nothing about a map differs from one run to the next.
 
-A map is laid out for the processor's cache, in three runs of memory with no links between entries.
+A map is laid out for the processor's cache in flat arrays with no links between entries.
 
 - The keys lie one after another, and so do the values, apart from the keys. A search reads keys and never a value, and reads a value only once its key is found.
-- A table has one small entry for each place a key may be looked for: a few bits of the key's hash, and where in the lists the key is. A search starts at the place the hash names and goes along the table in a line, comparing those few bits several places at a time, and compares a key only where they match.
+- A flat array of 1-byte control tags (`0` for empty, `0x80 | h2` for occupied) sits alongside a parallel array of slot indices into `keys` and `values`. A search probes linearly through the compact control bytes and touches `slots` and `keys` only when a control byte matches.

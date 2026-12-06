@@ -607,7 +607,8 @@ impl<'a> Lowering<'a> {
             }
             return (ty, values);
         }
-        if matches!(ty, Ty::Struct(s, _) if self.typed.defs.map == Some(s)) {
+        if matches!(ty, Ty::Struct(s, _) if self.typed.defs.map == Some(s) || self.typed.defs.set == Some(s))
+        {
             let values = self.zeros(out, &ty);
             return (ty, values);
         }

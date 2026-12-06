@@ -1,0 +1,192 @@
+use std.bits (bit_and, shift_right)
+use std.int (wrapping_add, wrapping_mul)
+use std.list (push)
+
+pub struct Set[T] {
+  pub size: Nat
+  pub items: List[T]
+  ctrl: List[u8]
+  slots: List[u64]
+  cap: 0..1000000000000000000
+  ctrl_size: ctrl.size == cap
+  slots_size: slots.size == cap
+}
+
+struct Table {
+  ctrl: List[u8]
+  slots: List[u64]
+  cap: 0..1000000000000000000
+  ctrl_size: ctrl.size == cap
+  slots_size: slots.size == cap
+}
+
+fn mix(h: u64) -> u64 {
+  factor: u64 = 0x9e37_79b9_7f4a_7c15
+  wrapping_mul(h, factor)
+}
+
+fn tag_of(mixed: u64) -> u8 {
+  bit_and(shift_right(mixed, 57), 0x7f) + 128
+}
+
+fn find_empty(t: Table, mixed: u64) -> 0..1000000000000000000 {
+  if t.cap == 0 { return 0 }
+  mask: 0..1000000000000000000 = t.cap - 1
+  mut cur: u64 = shift_right(mixed, 31)
+  mut rem = t.cap
+  loop decreases rem {
+    pos = bit_and(cur, mask)
+    if t.ctrl[pos] == 0 { return pos }
+    if rem <= 1 { break }
+    rem = rem - 1
+    cur = wrapping_add(cur, 1)
+  }
+  t.cap
+}
+
+fn place_entry(t: mut Table, mixed: u64, idx: Nat) {
+  pos = find_empty(t, mixed)
+  if pos < t.cap {
+    t.ctrl[pos] = tag_of(mixed)
+    t.slots[pos] = idx
+  }
+}
+
+fn find_slot[T](s: Set[T], value: T, mixed: u64) -> (Nat, 0..1000000000000000000)
+  requires Eq[T]
+{
+  if s.cap == 0 { return (s.items.size, 0) }
+  mask: 0..1000000000000000000 = s.cap - 1
+  h2 = tag_of(mixed)
+  mut cur: u64 = shift_right(mixed, 31)
+  mut rem = s.cap
+  loop decreases rem {
+    pos = bit_and(cur, mask)
+    tag = s.ctrl[pos]
+    if tag == 0 { return (s.items.size, pos) }
+    if tag == h2 {
+      idx = s.slots[pos]
+      if idx < s.items.size and s.items[idx] == value {
+        return (idx, pos)
+      }
+    }
+    if rem <= 1 { break }
+    rem = rem - 1
+    cur = wrapping_add(cur, 1)
+  }
+  (s.items.size, 0)
+}
+
+fn build_table[T](items: List[T], new_cap: 0..1000000000000000000) -> Table <Alloc>
+  requires Hash[T]
+{
+  mut ctrl: List[u8] = []
+  mut slots: List[u64] = []
+  loop _ in 0..new_cap {
+    push(mut ctrl, 0)
+    push(mut slots, 0)
+  }
+  final_ctrl = ctrl
+  final_slots = slots
+  match check(final_ctrl.size == new_cap) {
+    .some(pc) {
+      match check(final_slots.size == new_cap) {
+        .some(ps) {
+          mut t = Table(
+            ctrl: final_ctrl,
+            slots: final_slots,
+            cap: new_cap,
+            ctrl_size: pc,
+            slots_size: ps
+          )
+          loop i in 0..items.size {
+            mixed = mix(Hash.hash(items[i]))
+            place_entry(mut t, mixed, i)
+          }
+          t
+        }
+        .none {
+          Table(ctrl: [], slots: [], cap: 0)
+        }
+      }
+    }
+    .none {
+      Table(ctrl: [], slots: [], cap: 0)
+    }
+  }
+}
+
+fn insert_at[T](
+  s: take Set[T],
+  value: take T,
+  mixed: u64,
+  empty_pos: 0..1000000000000000000
+) -> Set[T] <Alloc>
+  requires Hash[T]
+  requires Discard[T]
+{
+  mut items = s.items
+  need_grow = s.cap == 0 or s.size * 4 >= s.cap * 3
+  idx = items.size
+  push(mut items, take value)
+  t = if need_grow {
+    new_cap: 0..1000000000000000000 = if s.cap == 0 {
+      8
+    } else if s.cap < 500000000000000000 {
+      s.cap * 2
+    } else {
+      s.cap
+    }
+    build_table(items, new_cap)
+  } else {
+    mut ctrl = s.ctrl
+    mut slots = s.slots
+    if empty_pos < s.cap {
+      ctrl[empty_pos] = tag_of(mixed)
+      slots[empty_pos] = idx
+    }
+    Table(ctrl: ctrl, slots: slots, cap: s.cap)
+  }
+  Set(
+    size: items.size,
+    items: items,
+    ctrl: t.ctrl,
+    slots: t.slots,
+    cap: t.cap
+  )
+}
+
+pub fn insert[T](s: mut Set[T], value: take T) -> bool <Alloc>
+  requires Eq[T]
+  requires Hash[T]
+  requires Discard[T]
+{
+  mixed = mix(Hash.hash(value))
+  (idx, empty_pos) = find_slot(s, value, mixed)
+  if idx < s.items.size {
+    false
+  } else {
+    s = insert_at(take s, take value, mixed, empty_pos)
+    true
+  }
+}
+
+pub fn has[T](s: Set[T], value: T) -> bool
+  requires Eq[T]
+  requires Hash[T]
+{
+  mixed = mix(Hash.hash(value))
+  (idx, _) = find_slot(s, value, mixed)
+  idx < s.items.size
+}
+
+impl[T] Iterate[Set[T], T]
+  requires Discard[T]
+{
+  fn each(c: Set[T], body: fn(T) -> Flow) -> Flow {
+    loop i in 0..c.items.size {
+      try body(c.items[i])
+    }
+    .go
+  }
+}
