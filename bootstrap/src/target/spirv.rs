@@ -1222,55 +1222,72 @@ fn emit_scalar_body(
     }
 
     // Multi-block structured CFG lowering (e.g. `if`/`else` diamonds inside `for`).
-    // Pre-allocate a SPIR-V label for each block and an exit merge block for returns.
-    let block_labels: Vec<u32> = (0..func.blocks.len()).map(|_| e.fresh()).collect();
-    let exit_label = e.fresh();
-    let mut return_incomings: Vec<(u32, u32)> = Vec::new();
+    // Normalize the CFG so it is acyclic, has a single return block, and every
+    // selection header has a unique merge block (SPIR-V 1.3 §2.11.1).
+    let norm = normalize_selection_cfg(func)?;
+    let order = topo_order(&norm)?;
+
+    // Pre-allocate a SPIR-V label for each reachable block in `norm`.
+    let block_labels: Vec<u32> = (0..norm.blocks.len()).map(|_| e.fresh()).collect();
+
+    // Map entry parameters of `norm` (same indices as `func`).
+    vals.clear();
+    let norm_entry_params = &norm.blocks[0].params;
+    vals.insert(norm_entry_params[0], MappedVal::Ssa(gid_id, SpirvTy::U32));
+    for (idx, &p) in norm_entry_params.iter().skip(1).enumerate() {
+        vals.insert(p, MappedVal::BufferBase(idx));
+    }
 
     // Pre-allocate SPIR-V IDs for all block parameters (for OpPhi).
     let mut phi_ids: HashMap<(usize, usize), (u32, SpirvTy)> = HashMap::new();
-    for (bi, blk) in func.blocks.iter().enumerate().skip(1) {
-        for (pi, &pval) in blk.params.iter().enumerate() {
-            let sty = scalar_to_spirv_ty(func.types[pval.0])?;
+    for &bi in &order {
+        if bi == 0 {
+            continue;
+        }
+        for (pi, &pval) in norm.blocks[bi].params.iter().enumerate() {
+            let sty = scalar_to_spirv_ty(norm.types[pval.0])?;
             let id = e.fresh();
             phi_ids.insert((bi, pi), (id, sty));
             vals.insert(pval, MappedVal::Ssa(id, sty));
         }
     }
 
-    // Collect incoming edges per target block for OpPhi and merge-block detection.
-    let mut preds: Vec<Vec<(usize, Vec<Value>)>> = vec![Vec::new(); func.blocks.len()];
-    for (bi, blk) in func.blocks.iter().enumerate() {
-        match &blk.end {
-            End::Jump(j) => preds[j.block].push((bi, j.args.clone())),
+    // Collect incoming edges per reachable target block.
+    let reachable_set: HashSet<usize> = order.iter().copied().collect();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); norm.blocks.len()];
+    for &bi in &order {
+        match &norm.blocks[bi].end {
+            End::Jump(j) if reachable_set.contains(&j.block) => preds[j.block].push(bi),
             End::Switch { jumps, .. } => {
+                let mut seen_targets = HashSet::new();
                 for j in jumps {
-                    preds[j.block].push((bi, j.args.clone()));
+                    if reachable_set.contains(&j.block) && seen_targets.insert(j.block) {
+                        preds[j.block].push(bi);
+                    }
                 }
             }
-            End::Return(_) => {}
+            _ => {}
         }
     }
 
     // Branch from caller block into block 0.
     Emitter::emit_inst(out, OP_BRANCH, &[block_labels[0]]);
 
-    // Emit blocks in RPO / index order, recording deferred OpPhi patches.
-    let mut block_streams: Vec<Vec<u32>> = vec![Vec::new(); func.blocks.len()];
-    let mut emitted_edge_vals: HashMap<(usize, usize), Vec<(u32, SpirvTy)>> = HashMap::new();
+    // Emit blocks in topological order, coercing edge arguments to each target's OpPhi type.
+    let mut block_streams: Vec<Vec<u32>> = vec![Vec::new(); norm.blocks.len()];
+    let mut emitted_edge_vals: HashMap<(usize, usize), Vec<u32>> = HashMap::new();
+    let mut final_ret: Option<u32> = None;
 
-    for (bi, blk) in func.blocks.iter().enumerate() {
+    for &bi in &order {
+        let blk = &norm.blocks[bi];
         let stream = &mut block_streams[bi];
         for inst in &blk.instructions {
-            emit_scalar_inst(e, stream, func, inst, &mut vals, all_buffers, buffer_vars)?;
+            emit_scalar_inst(e, stream, &norm, inst, &mut vals, all_buffers, buffer_vars)?;
         }
         match &blk.end {
             End::Jump(j) => {
-                let mut arg_ids = Vec::with_capacity(j.args.len());
-                for &a in &j.args {
-                    arg_ids.push(expect_ssa(&vals, a)?);
-                }
-                emitted_edge_vals.insert((bi, j.block), arg_ids);
+                let coerced = coerce_edge_args(e, stream, &vals, &phi_ids, j.block, &j.args)?;
+                emitted_edge_vals.insert((bi, j.block), coerced);
                 Emitter::emit_inst(stream, OP_BRANCH, &[block_labels[j.block]]);
             }
             End::Switch { on, jumps } => {
@@ -1278,13 +1295,11 @@ fn emit_scalar_body(
                     return Err("empty switch in SPIR-V kernel".to_string());
                 }
                 for j in jumps {
-                    let mut args = Vec::with_capacity(j.args.len());
-                    for &a in &j.args {
-                        args.push(expect_ssa(&vals, a)?);
-                    }
-                    emitted_edge_vals.insert((bi, j.block), args);
+                    let coerced = coerce_edge_args(e, stream, &vals, &phi_ids, j.block, &j.args)?;
+                    emitted_edge_vals.insert((bi, j.block), coerced);
                 }
-                if jumps.len() == 1 {
+                let all_same = jumps.iter().all(|j| j.block == jumps[0].block);
+                if jumps.len() == 1 || all_same {
                     Emitter::emit_inst(stream, OP_BRANCH, &[block_labels[jumps[0].block]]);
                 } else if jumps.len() == 2 {
                     let (cond_id, cond_ty) = expect_ssa(&vals, *on)?;
@@ -1292,9 +1307,9 @@ fn emit_scalar_body(
                     // In Smith's scalar IR, Switch jumps[0] is taken when on == 0 (false)
                     // and jumps[1] when on == 1 (true).
                     let targets = [jumps[1].block, jumps[0].block];
-                    let merge_block = find_selection_merge(func, &targets);
-                    let merge_lbl = merge_block.map_or(exit_label, |m| block_labels[m]);
-                    Emitter::emit_inst(stream, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                    let merge_block = find_selection_merge(&norm, &targets)
+                        .ok_or_else(|| "cannot find selection merge block".to_string())?;
+                    Emitter::emit_inst(stream, OP_SELECTION_MERGE, &[block_labels[merge_block], 0]);
                     Emitter::emit_inst(
                         stream,
                         OP_BRANCH_CONDITIONAL,
@@ -1308,9 +1323,9 @@ fn emit_scalar_body(
                     let (sel_id, sel_ty) = expect_ssa(&vals, *on)?;
                     let sel_u32 = ensure_u32(e, stream, sel_id, sel_ty);
                     let targets: Vec<usize> = jumps.iter().map(|j| j.block).collect();
-                    let merge_block = find_selection_merge(func, &targets);
-                    let merge_lbl = merge_block.map_or(exit_label, |m| block_labels[m]);
-                    Emitter::emit_inst(stream, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                    let merge_block = find_selection_merge(&norm, &targets)
+                        .ok_or_else(|| "cannot find selection merge block".to_string())?;
+                    Emitter::emit_inst(stream, OP_SELECTION_MERGE, &[block_labels[merge_block], 0]);
                     let mut switch_words = vec![sel_u32, block_labels[jumps[0].block]];
                     for (k, j) in jumps.iter().enumerate().skip(1) {
                         switch_words.push(k as u32);
@@ -1322,8 +1337,7 @@ fn emit_scalar_body(
             End::Return(ret_vals) if ret_vals.len() == 1 => {
                 let (id, sty) = expect_ssa(&vals, ret_vals[0])?;
                 let casted = cast_to_elem(e, stream, id, sty, out_elem)?;
-                return_incomings.push((casted, block_labels[bi]));
-                Emitter::emit_inst(stream, OP_BRANCH, &[exit_label]);
+                final_ret = Some(casted);
             }
             End::Return(_) => {
                 return Err("kernel body must return a single scalar value".to_string());
@@ -1331,16 +1345,17 @@ fn emit_scalar_body(
         }
     }
 
-    // Stitch blocks together with OpLabel + OpPhi + body.
-    for (bi, blk) in func.blocks.iter().enumerate() {
+    // Stitch blocks together in topological order with OpLabel + OpPhi + body.
+    for &bi in &order {
+        let blk = &norm.blocks[bi];
         Emitter::emit_inst(out, OP_LABEL, &[block_labels[bi]]);
         if bi > 0 {
             for (pi, _) in blk.params.iter().enumerate() {
                 let (pid, pty) = phi_ids[&(bi, pi)];
                 let pty_id = e.ty(pty);
                 let mut phi_words = vec![pty_id, pid];
-                for &(pred_bi, _) in &preds[bi] {
-                    let (val_id, _) = emitted_edge_vals[&(pred_bi, bi)][pi];
+                for &pred_bi in &preds[bi] {
+                    let val_id = emitted_edge_vals[&(pred_bi, bi)][pi];
                     phi_words.push(val_id);
                     phi_words.push(block_labels[pred_bi]);
                 }
@@ -1350,24 +1365,211 @@ fn emit_scalar_body(
         out.extend_from_slice(&block_streams[bi]);
     }
 
-    Emitter::emit_inst(out, OP_LABEL, &[exit_label]);
-    if return_incomings.len() == 1 {
-        Ok(return_incomings[0].0)
-    } else {
-        let out_ty_id = e.ty(elem_spirv_ty(out_elem));
-        let res_id = e.fresh();
-        let mut phi_words = vec![out_ty_id, res_id];
-        for (val_id, pred_lbl) in return_incomings {
-            phi_words.push(val_id);
-            phi_words.push(pred_lbl);
-        }
-        Emitter::emit_inst(out, OP_PHI, &phi_words);
-        Ok(res_id)
+    final_ret.ok_or_else(|| "kernel body has no return block".to_string())
+}
+
+/// Coerces each outgoing edge argument to match the target block's `OpPhi` SPIR-V type.
+fn coerce_edge_args(
+    e: &mut Emitter,
+    stream: &mut Vec<u32>,
+    vals: &HashMap<Value, MappedVal>,
+    phi_ids: &HashMap<(usize, usize), (u32, SpirvTy)>,
+    target_block: usize,
+    args: &[Value],
+) -> Result<Vec<u32>, String> {
+    let mut out = Vec::with_capacity(args.len());
+    for (pi, &a) in args.iter().enumerate() {
+        let (aid, aty) = expect_ssa(vals, a)?;
+        let &(_, want_ty) = phi_ids
+            .get(&(target_block, pi))
+            .ok_or_else(|| format!("missing phi for block {target_block} param {pi}"))?;
+        let coerced = if aty == want_ty {
+            aid
+        } else {
+            ensure_int_matching(e, stream, aid, aty, want_ty)
+        };
+        out.push(coerced);
     }
+    Ok(out)
+}
+
+/// Returns reachable blocks in topological order from block 0, or an error if the
+/// CFG contains any cycle (loop).
+fn topo_order(func: &Function) -> Result<Vec<usize>, String> {
+    // 0 = unvisited, 1 = visiting (on stack), 2 = visited.
+    let mut state = vec![0u8; func.blocks.len()];
+    let mut post = Vec::with_capacity(func.blocks.len());
+    fn dfs(
+        func: &Function,
+        u: usize,
+        state: &mut [u8],
+        post: &mut Vec<usize>,
+    ) -> Result<(), String> {
+        state[u] = 1;
+        match &func.blocks[u].end {
+            End::Jump(j) => {
+                if state[j.block] == 1 {
+                    return Err(
+                        "loops inside SPIR-V compute kernel bodies are not supported yet"
+                            .to_string(),
+                    );
+                }
+                if state[j.block] == 0 {
+                    dfs(func, j.block, state, post)?;
+                }
+            }
+            End::Switch { jumps, .. } => {
+                for j in jumps {
+                    if state[j.block] == 1 {
+                        return Err(
+                            "loops inside SPIR-V compute kernel bodies are not supported yet"
+                                .to_string(),
+                        );
+                    }
+                    if state[j.block] == 0 {
+                        dfs(func, j.block, state, post)?;
+                    }
+                }
+            }
+            End::Return(_) => {}
+        }
+        state[u] = 2;
+        post.push(u);
+        Ok(())
+    }
+    dfs(func, 0, &mut state, &mut post)?;
+    post.reverse();
+    Ok(post)
+}
+
+/// Normalizes an acyclic multi-block scalar function so that:
+/// 1. It has a single `End::Return` block.
+/// 2. No two `End::Switch` selection headers share the same merge block
+///    (inserting unique trampoline merge blocks where nested `if/else` would
+///    otherwise share an outer merge block, per SPIR-V 1.3 §2.11.1).
+fn normalize_selection_cfg(func: &Function) -> Result<Function, String> {
+    // Reject cycles up front.
+    let _ = topo_order(func)?;
+    let mut f = func.clone();
+
+    // Unify multiple Return blocks into a single return block so every selection
+    // has a concrete merge block in `f.blocks`.
+    let ret_blocks: Vec<usize> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| matches!(b.end, End::Return(_)).then_some(i))
+        .collect();
+    if ret_blocks.len() > 1 {
+        let ret_ty = *f
+            .results
+            .first()
+            .ok_or_else(|| "kernel body must return a single scalar value".to_string())?;
+        let ret_param = Value(f.types.len());
+        f.types.push(ret_ty);
+        let exit_idx = f.blocks.len();
+        f.blocks.push(scalar::Block {
+            params: vec![ret_param],
+            instructions: Vec::new(),
+            end: End::Return(vec![ret_param]),
+        });
+        for bi in ret_blocks {
+            let End::Return(vals) = std::mem::replace(&mut f.blocks[bi].end, End::Return(vec![]))
+            else {
+                unreachable!()
+            };
+            if vals.len() != 1 {
+                return Err("kernel body must return a single scalar value".to_string());
+            }
+            f.blocks[bi].end = End::Jump(scalar::Jump {
+                block: exit_idx,
+                args: vals,
+            });
+        }
+    }
+
+    // Walk selection headers in topological order and insert a unique trampoline
+    // merge block whenever an inner selection would share an already-claimed merge block.
+    let mut claimed_merges: HashSet<usize> = HashSet::new();
+    let order = topo_order(&f)?;
+    for bi in order {
+        let targets: Vec<usize> = match &f.blocks[bi].end {
+            End::Switch { jumps, .. }
+                if jumps.len() >= 2 && !jumps.iter().all(|j| j.block == jumps[0].block) =>
+            {
+                jumps.iter().map(|j| j.block).collect()
+            }
+            _ => continue,
+        };
+        let Some(m) = find_selection_merge(&f, &targets) else {
+            return Err("cannot find selection merge block".to_string());
+        };
+        if claimed_merges.insert(m) {
+            continue;
+        }
+        // `m` is already claimed by an enclosing selection header. Insert a fresh
+        // trampoline block `tramp` -> `m` and redirect all edges to `m` within
+        // `bi`'s selection region to `tramp`.
+        let param_tys: Vec<Type> = f.blocks[m].params.iter().map(|p| f.types[p.0]).collect();
+        let mut tramp_params = Vec::with_capacity(param_tys.len());
+        for ty in param_tys {
+            let v = Value(f.types.len());
+            f.types.push(ty);
+            tramp_params.push(v);
+        }
+        let tramp = f.blocks.len();
+        f.blocks.push(scalar::Block {
+            params: tramp_params.clone(),
+            instructions: Vec::new(),
+            end: End::Jump(scalar::Jump {
+                block: m,
+                args: tramp_params,
+            }),
+        });
+        claimed_merges.insert(tramp);
+
+        // Collect all blocks in `bi`'s selection region (strictly before `m`), plus `bi`.
+        let mut region: HashSet<usize> = HashSet::new();
+        region.insert(bi);
+        let mut stack: Vec<usize> = targets.into_iter().filter(|&t| t != m).collect();
+        while let Some(u) = stack.pop() {
+            if !region.insert(u) {
+                continue;
+            }
+            match &f.blocks[u].end {
+                End::Jump(j) if j.block != m => stack.push(j.block),
+                End::Switch { jumps, .. } => {
+                    for j in jumps {
+                        if j.block != m {
+                            stack.push(j.block);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Redirect edges targeting `m` from within `region` to `tramp`.
+        for u in region {
+            match &mut f.blocks[u].end {
+                End::Jump(j) if j.block == m => j.block = tramp,
+                End::Switch { jumps, .. } => {
+                    for j in jumps {
+                        if j.block == m {
+                            j.block = tramp;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(f)
 }
 
 /// Finds the immediate common successor of all `targets` for
-/// `OpSelectionMerge`, or `None` if branches return directly.
+/// `OpSelectionMerge`, or `None` if branches have no common successor.
 fn find_selection_merge(func: &Function, targets: &[usize]) -> Option<usize> {
     fn reachable(func: &Function, start: usize) -> Vec<usize> {
         let mut seen = HashSet::new();
@@ -1771,11 +1973,24 @@ fn emit_scalar_inst(
             let dst_sty = scalar_to_spirv_ty(func.types[r.0])?;
             let ty_id = e.ty(dst_sty);
             let (vid, vty) = expect_ssa(vals, *value)?;
-            let src = if vty == SpirvTy::Bool {
+            let mut src = if vty == SpirvTy::Bool {
                 ensure_u32(e, out, vid, vty)
             } else {
                 vid
             };
+            if *signed
+                && vty == SpirvTy::U32
+                && let Type::Int(sb) = func.types[value.0]
+                && sb.count() < 32
+            {
+                let shift = e.const_u32(32 - sb.count());
+                let u32_ty = e.ty(SpirvTy::U32);
+                let shl = e.fresh();
+                Emitter::emit_inst(out, OP_SHIFT_LEFT_LOGICAL, &[u32_ty, shl, src, shift]);
+                let sar = e.fresh();
+                Emitter::emit_inst(out, OP_SHIFT_RIGHT_ARITHMETIC, &[u32_ty, sar, shl, shift]);
+                src = sar;
+            }
             let res = e.fresh();
             let spirv_op = if *signed {
                 OP_CONVERT_S_TO_F
@@ -2037,6 +2252,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, String> {
     let mut storage_vars: Vec<(u32, u32)> = Vec::new(); // (var_id, ptr_ty_id)
     let mut ptr_to_pointee: HashMap<u32, (u32, u32)> = HashMap::new(); // ptr_ty -> (storage_class, pointee)
     let mut struct_member0: HashMap<u32, u32> = HashMap::new();
+    let mut merge_targets: HashSet<u32> = HashSet::new();
 
     let mut in_function = false;
     let mut in_block = false;
@@ -2256,6 +2472,15 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, String> {
                     return Err("unterminated basic block before OpLabel".to_string());
                 }
                 in_block = true;
+            }
+            OP_SELECTION_MERGE | OP_LOOP_MERGE => {
+                if let Some(&merge_lbl) = ops.first()
+                    && !merge_targets.insert(merge_lbl)
+                {
+                    return Err(format!(
+                        "duplicate merge block target %{merge_lbl} violates SPIR-V 1.3 §2.11.1"
+                    ));
+                }
             }
             OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_SWITCH | OP_RETURN => {
                 if !in_block {

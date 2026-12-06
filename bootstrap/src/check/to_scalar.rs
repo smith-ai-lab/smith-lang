@@ -69,6 +69,7 @@ pub(super) fn lower_gpu_kernels(
     lowering.gpu_kernels = Some(Vec::new());
     lowering.add(Body::Copy(start));
     let mut functions = Vec::new();
+    let mut extracted_device: HashSet<Instance> = HashSet::new();
     while functions.len() < lowering.bodies.len() {
         let body = lowering.bodies[functions.len()].clone();
         functions.push(match body {
@@ -76,6 +77,7 @@ pub(super) fn lower_gpu_kernels(
             Body::Copy(instance) => {
                 let in_dev = lowering.device_instances.contains(&instance);
                 if in_dev {
+                    extracted_device.insert(instance.clone());
                     lowering.in_device += 1;
                 }
                 let f = lowering.function(&instance);
@@ -92,6 +94,25 @@ pub(super) fn lower_gpu_kernels(
             Body::Detach(ty, asked) => lowering.detach_function(&ty, asked),
             Body::DrawnAt(ty) => lowering.drawn_at(&ty),
         });
+    }
+    // Re-extract any helper that was first lowered on CPU before being reached
+    // inside `with device(gpu)` or `std.gpu.run`.
+    loop {
+        let pending: Vec<Instance> = lowering
+            .device_instances
+            .iter()
+            .filter(|inst| !extracted_device.contains(*inst))
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            break;
+        }
+        for inst in pending {
+            extracted_device.insert(inst.clone());
+            lowering.in_device += 1;
+            let _ = lowering.function(&inst);
+            lowering.in_device -= 1;
+        }
     }
     if !lowering.errors.is_empty() {
         return Err(lowering.errors);
