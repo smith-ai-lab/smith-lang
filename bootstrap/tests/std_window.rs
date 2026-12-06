@@ -4,12 +4,13 @@
 
 use smith::target::Target;
 use smith::target::window::wayland::{
-    self, ObjectIds, WL_COMPOSITOR_CREATE_SURFACE, WL_DISPLAY_GET_REGISTRY, WL_DISPLAY_ID,
-    WL_DISPLAY_SYNC, WL_REGISTRY_BIND, WL_SURFACE_COMMIT, WL_SURFACE_DESTROY, WaylandEvent,
-    WaylandMessage, WireWriter, XDG_SURFACE_ACK_CONFIGURE, XDG_SURFACE_DESTROY,
-    XDG_SURFACE_GET_TOPLEVEL, XDG_TOPLEVEL_CLOSE_EVENT, XDG_TOPLEVEL_CONFIGURE_EVENT,
-    XDG_TOPLEVEL_DESTROY, XDG_TOPLEVEL_SET_TITLE, XDG_WM_BASE_DESTROY, XDG_WM_BASE_GET_XDG_SURFACE,
-    XDG_WM_BASE_PING_EVENT, XDG_WM_BASE_PONG,
+    self, ObjectIds, WL_BUFFER_DESTROY, WL_COMPOSITOR_CREATE_SURFACE, WL_DISPLAY_GET_REGISTRY,
+    WL_DISPLAY_ID, WL_DISPLAY_SYNC, WL_REGISTRY_BIND, WL_SHM_CREATE_POOL, WL_SHM_POOL_CREATE_BUFFER,
+    WL_SHM_POOL_DESTROY, WL_SURFACE_ATTACH, WL_SURFACE_COMMIT, WL_SURFACE_DAMAGE_BUFFER,
+    WL_SURFACE_DESTROY, WaylandEvent, WaylandMessage, WireWriter, XDG_SURFACE_ACK_CONFIGURE,
+    XDG_SURFACE_DESTROY, XDG_SURFACE_GET_TOPLEVEL, XDG_TOPLEVEL_CLOSE_EVENT,
+    XDG_TOPLEVEL_CONFIGURE_EVENT, XDG_TOPLEVEL_DESTROY, XDG_TOPLEVEL_SET_TITLE,
+    XDG_WM_BASE_DESTROY, XDG_WM_BASE_GET_XDG_SURFACE, XDG_WM_BASE_PING_EVENT, XDG_WM_BASE_PONG,
 };
 use smith::{
     check, compile, emit_gpu_graphics_pipelines, emit_gpu_msl_graphics_pipelines, lower, scalar,
@@ -275,8 +276,9 @@ fn wayland_connection_lifecycle_and_clean_teardown() {
         srv.write_all(&bytes).unwrap();
     };
 
-    // Pre-queue compositor handshake responses (globals + sync callback done)
-    // so `from_stream` runs deterministically on the same thread with no sleep.
+    // Pre-queue compositor handshake responses (globals + sync callback done +
+    // initial xdg_surface.configure) so `from_stream` runs deterministically on
+    // the same thread with no sleep.
     let mut g1 = WireWriter::new();
     g1.put_u32(1);
     g1.put_str("wl_compositor");
@@ -289,11 +291,27 @@ fn wayland_connection_lifecycle_and_clean_teardown() {
     g2.put_u32(2);
     send_ev(&mut server, 2, wayland::WL_REGISTRY_GLOBAL_EVENT, g2.finish());
 
+    let mut g3 = WireWriter::new();
+    g3.put_u32(3);
+    g3.put_str("wl_shm");
+    g3.put_u32(1);
+    send_ev(&mut server, 2, wayland::WL_REGISTRY_GLOBAL_EVENT, g3.finish());
+
     let mut done = WireWriter::new();
     done.put_u32(1);
     send_ev(&mut server, 3, wayland::WL_CALLBACK_DONE_EVENT, done.finish());
 
+    let mut init_cfg = WireWriter::new();
+    init_cfg.put_u32(1);
+    send_ev(
+        &mut server,
+        7,
+        wayland::XDG_SURFACE_CONFIGURE_EVENT,
+        init_cfg.finish(),
+    );
+
     let mut conn = WaylandConnection::from_stream(client, "Triangle", 800, 600).unwrap();
+    assert!(conn.configured());
     assert_eq!(conn.width(), 800);
     assert_eq!(conn.height(), 600);
     assert!(!conn.is_closed());
@@ -329,10 +347,47 @@ fn wayland_connection_lifecycle_and_clean_teardown() {
             (WL_DISPLAY_ID, WL_DISPLAY_SYNC),
             (2, WL_REGISTRY_BIND),
             (2, WL_REGISTRY_BIND),
+            (2, WL_REGISTRY_BIND),
             (4, WL_COMPOSITOR_CREATE_SURFACE),
             (5, XDG_WM_BASE_GET_XDG_SURFACE),
             (7, XDG_SURFACE_GET_TOPLEVEL),
             (8, XDG_TOPLEVEL_SET_TITLE),
+            (6, WL_SURFACE_COMMIT),
+            (7, XDG_SURFACE_ACK_CONFIGURE),
+            (6, WL_SURFACE_COMMIT),
+        ]
+    );
+
+    // Present a 2x2 RGBA frame via wl_shm and verify the exact wire sequence.
+    let rgba = [
+        255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
+    conn.present_rgba(2, 2, &rgba).unwrap();
+    let present_msgs = drain_client_msgs(&mut server);
+    let present_ops: Vec<(u32, u16)> = present_msgs.iter().map(|m| (m.object_id, m.opcode)).collect();
+    assert_eq!(
+        present_ops,
+        vec![
+            (9, WL_SHM_CREATE_POOL),
+            (10, WL_SHM_POOL_CREATE_BUFFER),
+            (6, WL_SURFACE_ATTACH),
+            (6, WL_SURFACE_DAMAGE_BUFFER),
+            (6, WL_SURFACE_COMMIT),
+        ]
+    );
+
+    // Presenting a second frame of the same dimensions reuses the shm pool/buffer.
+    conn.present_rgba(2, 2, &rgba).unwrap();
+    let present2_msgs = drain_client_msgs(&mut server);
+    let present2_ops: Vec<(u32, u16)> = present2_msgs
+        .iter()
+        .map(|m| (m.object_id, m.opcode))
+        .collect();
+    assert_eq!(
+        present2_ops,
+        vec![
+            (6, WL_SURFACE_ATTACH),
+            (6, WL_SURFACE_DAMAGE_BUFFER),
             (6, WL_SURFACE_COMMIT),
         ]
     );
@@ -388,6 +443,8 @@ fn wayland_connection_lifecycle_and_clean_teardown() {
     assert_eq!(
         teardown_ops,
         vec![
+            (11, WL_BUFFER_DESTROY),
+            (10, WL_SHM_POOL_DESTROY),
             (8, XDG_TOPLEVEL_DESTROY),
             (7, XDG_SURFACE_DESTROY),
             (6, WL_SURFACE_DESTROY),

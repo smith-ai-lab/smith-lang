@@ -45,6 +45,9 @@ const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44;
 const VK_COLOR_SPACE_SRGB_NONLINEAR_KHR: u32 = 0;
 const VK_PRESENT_MODE_FIFO_KHR: u32 = 2;
 const VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR: u32 = 0x1;
+const VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR: u32 = 0x2;
+const VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR: u32 = 0x4;
+const VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR: u32 = 0x8;
 const VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR: u32 = 0x1;
 const VK_IMAGE_LAYOUT_PRESENT_SRC_KHR: u32 = 1_000_001_002;
 const VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT: u32 = 0x0000_0400;
@@ -54,7 +57,6 @@ const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: u32 = 8;
 const VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: u32 = 9;
 const VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR: u32 = 1_000_001_000;
 const VK_STRUCTURE_TYPE_PRESENT_INFO_KHR: u32 = 1_000_001_001;
-const VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR: u32 = 1_000_006_000;
 const VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR: u32 = 1_000_009_000;
 const VK_QUEUE_GRAPHICS_BIT: u32 = 0x1;
 const VK_QUEUE_COMPUTE_BIT: u32 = 0x2;
@@ -1096,15 +1098,6 @@ pub struct TransferStats {
 }
 
 #[repr(C)]
-struct VkWaylandSurfaceCreateInfoKHR {
-    s_type: u32,
-    p_next: *const c_void,
-    flags: u32,
-    display: *mut c_void,
-    surface: *mut c_void,
-}
-
-#[repr(C)]
 struct VkWin32SurfaceCreateInfoKHR {
     s_type: u32,
     p_next: *const c_void,
@@ -1183,12 +1176,6 @@ struct VkFenceCreateInfo {
     flags: u32,
 }
 
-type PfnCreateWaylandSurfaceKHR = unsafe extern "system" fn(
-    VkInstance,
-    *const VkWaylandSurfaceCreateInfoKHR,
-    *const c_void,
-    *mut VkSurfaceKHR,
-) -> VkResult;
 type PfnCreateWin32SurfaceKHR = unsafe extern "system" fn(
     VkInstance,
     *const VkWin32SurfaceCreateInfoKHR,
@@ -1247,7 +1234,6 @@ type PfnResetFences = unsafe extern "system" fn(VkDevice, u32, *const VkFence) -
 type PfnDeviceWaitIdle = unsafe extern "system" fn(VkDevice) -> VkResult;
 
 struct WsiFns {
-    create_wayland_surface: Option<PfnCreateWaylandSurfaceKHR>,
     create_win32_surface: Option<PfnCreateWin32SurfaceKHR>,
     destroy_surface: PfnDestroySurfaceKHR,
     get_surface_support: PfnGetPhysicalDeviceSurfaceSupportKHR,
@@ -1385,7 +1371,7 @@ impl VulkanContext {
 
     /// Attempts to initialize a Vulkan 1.1 device with WSI surface and
     /// `VK_KHR_swapchain` presentation extensions enabled (`VK_KHR_surface` +
-    /// `VK_KHR_wayland_surface` on Linux or `VK_KHR_win32_surface` on Windows).
+    /// `VK_KHR_win32_surface` on Windows).
     pub fn new_for_presentation() -> Option<Self> {
         Self::new_with_wsi(true)
     }
@@ -1414,14 +1400,8 @@ impl VulkanContext {
             engine_version: 1,
             api_version: VK_API_VERSION_1_1,
         };
-        let wsi_exts: [*const c_char; 2] = if cfg!(target_os = "windows") {
-            [c"VK_KHR_surface".as_ptr(), c"VK_KHR_win32_surface".as_ptr()]
-        } else {
-            [
-                c"VK_KHR_surface".as_ptr(),
-                c"VK_KHR_wayland_surface".as_ptr(),
-            ]
-        };
+        let wsi_exts: [*const c_char; 2] =
+            [c"VK_KHR_surface".as_ptr(), c"VK_KHR_win32_surface".as_ptr()];
         let inst_info = VkInstanceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
             p_next: ptr::null(),
@@ -1862,16 +1842,11 @@ impl VulkanContext {
 
         let wsi = if enable_wsi && graphics.is_some() {
             (|| -> Option<WsiFns> {
-                let create_wayland_surface = unsafe {
-                    get_inst_proc(instance, c"vkCreateWaylandSurfaceKHR".as_ptr())
-                        .map(|f| std::mem::transmute::<PfnVoid, PfnCreateWaylandSurfaceKHR>(f))
-                };
                 let create_win32_surface = unsafe {
                     get_inst_proc(instance, c"vkCreateWin32SurfaceKHR".as_ptr())
                         .map(|f| std::mem::transmute::<PfnVoid, PfnCreateWin32SurfaceKHR>(f))
                 };
                 Some(WsiFns {
-                    create_wayland_surface,
                     create_win32_surface,
                     destroy_surface: load_inst_fn!(
                         get_inst_proc,
@@ -3473,41 +3448,6 @@ impl VulkanContext {
         result
     }
 
-    /// Creates a `VK_KHR_wayland_surface` and `VK_KHR_swapchain` bound to a
-    /// Wayland display/surface pair.
-    ///
-    /// # Safety
-    /// `display` and `surface` must be valid Wayland handles that outlive the
-    /// returned [`VulkanSwapchain`].
-    pub unsafe fn create_wayland_swapchain(
-        &self,
-        display: *mut c_void,
-        surface: *mut c_void,
-        width: u32,
-        height: u32,
-    ) -> Result<VulkanSwapchain, String> {
-        let wsi = self
-            .wsi
-            .as_ref()
-            .ok_or_else(|| "Vulkan context was not created with WSI presentation".to_string())?;
-        let create_wl = wsi
-            .create_wayland_surface
-            .ok_or_else(|| "VK_KHR_wayland_surface is not available".to_string())?;
-        let info = VkWaylandSurfaceCreateInfoKHR {
-            s_type: VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
-            p_next: ptr::null(),
-            flags: 0,
-            display,
-            surface,
-        };
-        let mut vk_surface: VkSurfaceKHR = 0;
-        let res = unsafe { create_wl(self.instance, &info, ptr::null(), &mut vk_surface) };
-        if res != VK_SUCCESS || vk_surface == 0 {
-            return Err(format!("vkCreateWaylandSurfaceKHR failed: {res}"));
-        }
-        self.create_swapchain_for_surface(vk_surface, width, height)
-    }
-
     /// Creates a `VK_KHR_win32_surface` and `VK_KHR_swapchain` bound to a
     /// Win32 `HINSTANCE` and `HWND`.
     ///
@@ -3644,6 +3584,16 @@ impl VulkanContext {
             VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
         };
 
+        let composite_alpha = [
+            VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+            VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+            VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
+            VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+        ]
+        .into_iter()
+        .find(|&bit| (caps.supported_composite_alpha & bit) != 0)
+        .unwrap_or(VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
+
         let sc_info = VkSwapchainCreateInfoKHR {
             s_type: VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
             p_next: ptr::null(),
@@ -3659,7 +3609,7 @@ impl VulkanContext {
             queue_family_index_count: 0,
             p_queue_family_indices: ptr::null(),
             pre_transform,
-            composite_alpha: VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+            composite_alpha,
             present_mode: VK_PRESENT_MODE_FIFO_KHR,
             clipped: 1,
             old_swapchain: 0,
@@ -3887,10 +3837,6 @@ impl VulkanContext {
         if res != VK_SUCCESS {
             return Err(format!("vkWaitForFences failed: {res}"));
         }
-        let res = unsafe { reset_fences(self.device, 1, &swapchain.in_flight_fence) };
-        if res != VK_SUCCESS {
-            return Err(format!("vkResetFences failed: {res}"));
-        }
 
         let mut image_index: u32 = 0;
         let res = unsafe {
@@ -3926,6 +3872,7 @@ impl VulkanContext {
 
         let mut prepared: Vec<PreparedDraw> = Vec::with_capacity(draws.len());
         let mut cmd_buf: VkCommandBuffer = ptr::null_mut();
+        let mut submitted = false;
 
         let result: Result<(), String> = (|| {
             for draw in draws {
@@ -4451,11 +4398,16 @@ impl VulkanContext {
                 signal_semaphore_count: 1,
                 p_signal_semaphores: &swapchain.render_finished,
             };
+            let res = unsafe { reset_fences(self.device, 1, &swapchain.in_flight_fence) };
+            if res != VK_SUCCESS {
+                return Err(format!("vkResetFences failed: {res}"));
+            }
             let res =
                 unsafe { (self.queue_submit)(self.queue, 1, &submit, swapchain.in_flight_fence) };
             if res != VK_SUCCESS {
                 return Err(format!("vkQueueSubmit failed: {res}"));
             }
+            submitted = true;
 
             let present_info = VkPresentInfoKHR {
                 s_type: VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
@@ -4471,10 +4423,16 @@ impl VulkanContext {
             if res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR {
                 return Err(format!("vkQueuePresentKHR failed: {res}"));
             }
-            let _ = unsafe { (self.queue_wait_idle)(self.queue) };
             self.stats.dispatches += 1;
             Ok(())
         })();
+
+        // If `vkQueueSubmit` succeeded, wait for the GPU queue to finish before
+        // destroying transient command buffers, pipelines, descriptors, and
+        // vertex/uniform buffers — even if `vkQueuePresentKHR` returned an error.
+        if submitted {
+            let _ = unsafe { (self.queue_wait_idle)(self.queue) };
+        }
 
         // Release all transient frame resources in reverse order (zero leaks).
         if !cmd_buf.is_null() {
