@@ -765,34 +765,42 @@ impl<'a> Defs<'a> {
 
     /// Adds to `scope` the type parameters that stand for the functions held by
     /// the structs the `types` name, which are not written, and remembers where
-    /// each struct is written. A function is `Copy` and `Discard`, so these are.
+    /// each struct is written. A closure may hold owned non-`Copy` values, so
+    /// the implicit parameter requires `Copy` only when `copy_struct` names a
+    /// non-generic struct that is returned without `take`.
     pub(super) fn add_implicit<'t>(
         &self,
         scope: &mut Scope,
         types: impl Iterator<Item = &'t Type>,
+        copy_struct: Option<usize>,
     ) {
-        fn visit(defs: &Defs, t: &Type, scope: &mut Scope) {
+        fn visit(defs: &Defs, t: &Type, scope: &mut Scope, copy_struct: Option<usize>) {
             if let Some(Item::Struct(u)) = defs.type_at(t.pos, &t.name)
                 && !t.name.is_empty()
                 && !scope.names.contains(&t.name)
                 && defs.implicit[u] > 0
             {
+                let needs_copy = copy_struct == Some(u)
+                    && defs.file.structs[u]
+                        .generics
+                        .iter()
+                        .all(|g| g.name.contains('@'));
                 scope.implicit_at.insert(t.pos, scope.names.len());
                 for k in 0..defs.implicit[u] {
                     scope
                         .names
                         .push(format!("{}@{}", t.name, scope.names.len() + k));
                     scope.invalid.push(false);
-                    scope.copy.push(true);
+                    scope.copy.push(needs_copy);
                     scope.discard.push(true);
                 }
             }
             for a in &t.args {
-                visit(defs, a, scope);
+                visit(defs, a, scope, copy_struct);
             }
         }
         for t in types {
-            visit(self, t, scope);
+            visit(self, t, scope, copy_struct);
         }
     }
 

@@ -2878,9 +2878,21 @@ impl<'a> Walk<'a> {
                 _ => Flow::Lend,
             };
             self.marked(call, arg, flow, constructs);
+            let keeps_fn = !constructs
+                && call.qualifier.is_none()
+                && call.through.is_none()
+                && ix.is_some_and(|i| {
+                    defs.function(call.name_pos, &call.callee)
+                        .is_some_and(|fi| defs.signatures[fi].keeps_param(i))
+                });
+            let takes_generic_lambda = param.is_some_and(|p| p.take && !p.ty.function);
             let new_borrows = match &arg.value {
-                // A lambda that holds names, stored in a field, takes the values.
-                Expr::Lambda(l) if defs.env_of(l).is_some() => {
+                // A lambda that holds names, stored in a field or passed to a
+                // function that stores or returns it, takes the values.
+                Expr::Lambda(l)
+                    if defs.env_of(l).is_some()
+                        && (constructs || keeps_fn || takes_generic_lambda) =>
+                {
                     self.eval(st, &arg.value, Flow::Stored).borrows
                 }
                 Expr::Lambda(l) => {
@@ -2921,7 +2933,10 @@ impl<'a> Walk<'a> {
                     self.lambda(st, l, takes, (kept, spawned));
                     Vec::new()
                 }
-                value => self.eval(st, value, flow).borrows,
+                value => {
+                    let eval_flow = if keeps_fn { Flow::Stored } else { flow };
+                    self.eval(st, value, eval_flow).borrows
+                }
             };
             if let Some(moved) = st.as_mut() {
                 let bad: Vec<(Path, Pos)> = moved

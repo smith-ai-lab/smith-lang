@@ -295,7 +295,7 @@ impl<'a> Checker<'a> {
                             })
                 );
                 if self.defs.returned_function(f, scope).is_none()
-                    && self.defs.returned_parameter(f).is_none()
+                    && self.defs.returned_parameter(f, scope).is_none()
                     && !returns_code_call
                 {
                     self.errors.extend(self.which_function(f, scope, t.pos));
@@ -303,8 +303,11 @@ impl<'a> Checker<'a> {
             }
             // A struct that holds functions is the one the body builds.
             Some(t) if self.defs.implicit_result(t, scope).is_some() => {
+                for a in &t.args {
+                    self.ty(a, scope);
+                }
                 let u = self.defs.implicit_result(t, scope).expect("checked");
-                if self.defs.returned_struct(f, u, scope).is_none() {
+                if self.defs.returned_struct(f, t, u, scope).is_none() {
                     self.errors.extend(self.which_function(f, scope, t.pos));
                 }
             }
@@ -1118,40 +1121,94 @@ impl<'a> Checker<'a> {
     }
 
     /// The type of a call of a function that gives its parameter `i`, which is a
-    /// function: the type whose one value is the function the argument is.
-    fn argument_function(&mut self, body: &Body<'a>, call: &Call, sig: &Signature, i: usize) -> Ty {
-        match self.argument_named(body, call, sig, i) {
-            (Some(named), _) => named,
-            (None, value) => {
-                self.errors.push(Error::new(value.pos(), WHICH_FUNCTION));
+    /// function: the type whose one value is the function or closure the argument is.
+    fn argument_function(
+        &mut self,
+        body: &Body<'a>,
+        call: &Call,
+        sig: &Signature,
+        sol: &[Option<Ty>],
+        i: usize,
+    ) -> Ty {
+        match self.argument_named(body, call, sig, sol, i) {
+            (Ok(named), _) => named,
+            (Err(Some(msg)), value) => {
+                self.errors.push(Error::new(value.pos(), msg));
                 Ty::Unknown
             }
+            (Err(None), _) => Ty::Unknown,
         }
     }
 
-    /// The type whose one value is the function that the argument for parameter
-    /// `i` is, when it is one, and the argument.
+    /// The concrete function or closure type that the argument for parameter `i`
+    /// is, when it is known at compile time, and the argument expression.
     fn argument_named<'c>(
-        &self,
+        &mut self,
         body: &Body<'a>,
         call: &'c Call,
         sig: &Signature,
+        sol: &[Option<Ty>],
         i: usize,
-    ) -> (Option<Ty>, &'c Expr) {
+    ) -> (Result<Ty, Option<&'static str>>, &'c Expr) {
+        let defs = self.defs;
         let places = params_of(&sig.params, sig.by_position(), &call.args).unwrap_or_default();
         let a = places.iter().position(|&p| p == i).unwrap_or(0);
         let value = &call.args[a].value;
         let known = match value {
             _ if self.fn_values.contains_key(&addr(value)) => {
-                Some(Ty::Named(self.fn_values[&addr(value)]))
+                Ok(Ty::Named(self.fn_values[&addr(value)]))
             }
+            Expr::Lambda(l) => match defs.env_of(l) {
+                Some(s) => {
+                    let fields = &defs.file.structs[s].fields;
+                    let own = defs.file.structs[s].generics.len() - fields.len();
+                    let mut args: Vec<Ty> = (0..own).map(Ty::Param).collect();
+                    for field in fields {
+                        let ty = match body.names.iter().rfind(|(n, _)| *n == field.name) {
+                            Some((_, ty)) => ty.clone(),
+                            None => Ty::Unknown,
+                        };
+                        args.push(ty);
+                    }
+                    if !args[own..].iter().any(Ty::unknown) {
+                        self.probed.insert(s, args[own..].to_vec());
+                    }
+                    let items = match sig.params[i].1.solved(sol) {
+                        Ty::Fn(items) if !items.iter().any(Ty::unknown) => Some(items),
+                        _ => match self.types.get(&addr(value)) {
+                            Some(Ty::Fn(items)) if !items.iter().any(Ty::unknown) => {
+                                Some(items.clone())
+                            }
+                            _ => None,
+                        },
+                    };
+                    if let Some(items) = items {
+                        defs.call_env_items.borrow_mut().insert(s, items);
+                    }
+                    let ty = Ty::Struct(s, args);
+                    self.types.insert(addr(value), ty.clone());
+                    Ok(ty)
+                }
+                None => Err(Some(
+                    "a lambda cannot be stored or returned, as it holds something lent",
+                )),
+            },
             Expr::Name { name, .. } => match body.names.iter().rfind(|(n, _)| n == name) {
-                Some((_, t @ Ty::Named(_))) => Some(t.clone()),
-                _ => None,
+                Some((_, t @ Ty::Named(_))) => Ok(t.clone()),
+                Some((_, t @ Ty::Struct(e, _))) if defs.env_lambda(*e).is_some() => Ok(t.clone()),
+                Some((_, t @ Ty::Fn(_)))
+                    if body.f.is_some_and(|f| {
+                        f.params.iter().any(|p| p.name == *name && p.ty.function)
+                    }) =>
+                {
+                    Ok(t.clone())
+                }
+                _ => Err(Some(WHICH_FUNCTION)),
             },
             _ => match self.types.get(&addr(value)) {
-                Some(t @ Ty::Named(_)) => Some(t.clone()),
-                _ => None,
+                Some(t @ Ty::Named(_)) => Ok(t.clone()),
+                Some(t @ Ty::Struct(e, _)) if defs.env_lambda(*e).is_some() => Ok(t.clone()),
+                _ => Err(Some(WHICH_FUNCTION)),
             },
         };
         (known, value)
@@ -1920,19 +1977,40 @@ impl<'a> Checker<'a> {
             }
             if let Some(i) = sig.gives_param {
                 self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], refused_errors);
-                return self.argument_function(body, call, sig, i);
+                return self.argument_function(body, call, sig, &sol, i);
             }
             if let (false, Ty::Struct(u, mut held)) = (sig.gives_held.is_empty(), gives.clone()) {
                 // The functions of parameters are those of the arguments.
                 let first = held.len() - defs.implicit[u];
                 for &(at, i) in &sig.gives_held {
-                    let (named, value) = self.argument_named(body, call, sig, i);
+                    let (named, value) = self.argument_named(body, call, sig, &sol, i);
                     match named {
-                        Some(Ty::Named(g)) => {
+                        Ok(Ty::Named(g)) => {
                             self.stored_effects(value, g, "the type of the result it is stored in");
                             held[first + at] = Ty::Named(g);
                         }
-                        _ => {
+                        Ok(closure @ Ty::Struct(e, _)) if defs.env_lambda(e).is_some() => {
+                            held[first + at] = closure;
+                        }
+                        Ok(Ty::Fn(_)) => {
+                            held[first + at] = Ty::Nothing;
+                        }
+                        Err(msg) => {
+                            if let Some(msg) = msg {
+                                self.errors.push(Error::new(value.pos(), msg));
+                            }
+                            self.finish_call_comptime(
+                                body,
+                                call,
+                                sig,
+                                None,
+                                &Ty::Unknown,
+                                &[],
+                                refused_errors,
+                            );
+                            return Ty::Unknown;
+                        }
+                        Ok(_) => {
                             self.errors.push(Error::new(value.pos(), WHICH_FUNCTION));
                             self.finish_call_comptime(
                                 body,
@@ -2401,7 +2479,12 @@ impl<'a> Checker<'a> {
             }
             if let (Some(i), Expr::Lambda(l)) = (param, &arg.value) {
                 let pattern = &signature.params[i].1;
-                if !takes_fn(pattern) {
+                let generic_closure = matches!(pattern, Ty::Param(p)
+                    if !vars.requires.iter().any(|r| r.of == self.defs.function && r.types.contains(&Ty::Param(*p))))
+                    && self.defs.env_of(l).is_some()
+                    && !leaves_a_type_out(l)
+                    && !l.params.is_empty();
+                if !takes_fn(pattern) && !generic_closure {
                     let needed = self.defs.describe_pattern(pattern, &sol, vars, body.scope);
                     // A lambda has no name, so it has no `Function`.
                     let named = matches!(pattern, Ty::Param(p) if vars.requires.iter().any(
@@ -2532,14 +2615,42 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let mark = body.extra.len();
-            body.extra
-                .extend(self.lambda_effects(signature, param, &arg.value));
+            let kept_arg = param
+                .is_some_and(|i| signature.keeps_param(i) && matches!(arg.value, Expr::Lambda(_)));
+            let saved_listed = if kept_arg {
+                let fn_fx = param
+                    .and_then(|i| signature.fn_effects.get(i))
+                    .cloned()
+                    .unwrap_or_default();
+                body.kept += 1;
+                Some(std::mem::replace(&mut body.listed, fn_fx))
+            } else {
+                body.extra
+                    .extend(self.lambda_effects(signature, param, &arg.value));
+                None
+            };
             let defs = self.defs;
             let written = param.and_then(|i| signature.written.get(i).cloned().flatten());
             let here = param.map_or(Ty::Unknown, |i| signature.params[i].1.clone());
-            let gives = defs.writing(&here, written.clone(), || {
-                self.expr(body, &arg.value, &wanted)
-            });
+            let gives = if let (Some(i), Expr::Lambda(l)) = (param, &arg.value)
+                && matches!(wanted, Want::Any | Want::Ty(Ty::Param(_)))
+                && matches!(signature.params[i].1, Ty::Param(_))
+                && defs.env_of(l).is_some()
+                && !leaves_a_type_out(l)
+                && !l.params.is_empty()
+            {
+                let ty = self.held_lambda(body, l, "passed for a type parameter", true);
+                self.types.insert(addr(&arg.value), ty.clone());
+                ty
+            } else {
+                defs.writing(&here, written.clone(), || {
+                    self.expr(body, &arg.value, &wanted)
+                })
+            };
+            if let Some(listed) = saved_listed {
+                body.listed = listed;
+                body.kept -= 1;
+            }
             body.extra.truncate(mark);
             match param {
                 Some(i) => {

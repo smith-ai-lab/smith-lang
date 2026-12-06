@@ -16,7 +16,7 @@ mod functions_calls_and_lambdas;
 mod mut_parameters;
 pub(crate) use mut_parameters::{changed_place, gives_back, own_result};
 mod lift;
-pub(crate) use lift::env_name;
+pub(crate) use lift::{call_env_name, env_name};
 mod lists_and_text;
 mod loops;
 pub use loops::{Loop, Over, Range};
