@@ -28,6 +28,18 @@ pub const ONCE: &[Test] = &[
         "fn_param_runtime_choice_between_lambdas_is_still_refused",
         fn_param_runtime_choice_between_lambdas_is_still_refused,
     ),
+    (
+        "fn_param_duplicated_in_returned_struct_refuses_non_copy_and_accepts_copy",
+        fn_param_duplicated_in_returned_struct_refuses_non_copy_and_accepts_copy,
+    ),
+    (
+        "fn_param_generic_without_take_enforces_stored_ownership",
+        fn_param_generic_without_take_enforces_stored_ownership,
+    ),
+    (
+        "fn_param_local_wrap_and_branch_wrap_refuse_without_panic",
+        fn_param_local_wrap_and_branch_wrap_refuse_without_panic,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -407,4 +419,166 @@ fn main() <Console, Alloc> {
     let ran = run(&bytes);
     assert_eq!(ran.status, 0);
     assert_eq!(ran.stdout, expected);
+}
+
+/// Storing a `fn` parameter in more than one field of a returned struct
+/// requires `Copy` on the closure's captures (preventing double-free of owned
+/// non-`Copy` captures), while `Copy` captures continue to work.
+fn fn_param_duplicated_in_returned_struct_refuses_non_copy_and_accepts_copy() {
+    let head = "\
+use std.console (Console, print)
+
+struct Pair {
+  a: fn(Int) -> bool
+  b: fn(Int) -> bool
+}
+
+fn dup(f: fn(Int) -> bool) -> Pair {
+  Pair(a: f, b: f)
+}
+
+";
+    let bad = format!(
+        "{head}\
+fn main() <Console, Alloc> {{
+  owned: List[Int] = [1, 2, 3]
+  p = dup {{ x -> x > owned.size }}
+  print(\"{{p.a(4)}} {{p.b(2)}}\")
+}}
+"
+    );
+    let errors = check(bad.as_bytes()).expect_err("duplicating non-Copy capture must be refused");
+    assert!(
+        errors.iter().any(|e| e.message.contains("without `Copy`")),
+        "expected Copy error, got: {errors:?}"
+    );
+
+    let ok = format!(
+        "{head}\
+fn main() <Console, Alloc> {{
+  limit: Int = 3
+  p = dup {{ x -> x > limit }}
+  print(\"{{p.a(4)}} {{p.b(2)}}\")
+}}
+"
+    );
+    assert_eq!(eval_stdout(&ok), b"true false\n");
+}
+
+/// Passing a typed closure to a generic parameter `F` without `take` still
+/// enforces `Flow::Stored` ownership (preventing slice UAF, lent-list capture,
+/// and moving owned captures without marking them gone).
+fn fn_param_generic_without_take_enforces_stored_ownership() {
+    let leaky_slice = "\
+use std.list (push)
+
+fn leaky[F: Copy](f: F) -> F { f }
+
+fn main() <Alloc> {
+  mut xs: List[Int] = [1, 2, 3]
+  s = xs[0..2]
+  f = leaky(fn(x: Int) -> bool { x > s.size })
+  push(mut xs, 40)
+  _ = f(5)
+}
+";
+    let lent_list = "\
+fn use_fn[F](f: F) -> Int { 0 }
+
+fn bad(xs: List[Int]) -> Int {
+  use_fn(fn(x: Int) -> bool { x > xs.size })
+}
+
+fn main() <Alloc> {
+  ys: List[Int] = [1, 2]
+  _ = bad(ys)
+}
+";
+    let owned_list_use_after_move = "\
+use std.list (push)
+
+fn use_fn[F](f: F) -> Int { 0 }
+
+fn main() <Alloc> {
+  mut owned: List[Int] = [1, 2, 3]
+  _ = use_fn(fn(x: Int) -> bool { x > owned.size })
+  push(mut owned, 5)
+}
+";
+    for (label, source, fragment) in [
+        ("leaky_slice", leaky_slice, "borrows"),
+        ("lent_list", lent_list, "lent"),
+        (
+            "owned_list_use_after_move",
+            owned_list_use_after_move,
+            "after it was given away",
+        ),
+    ] {
+        let errors = check(source.as_bytes())
+            .expect_err(&format!("expected `{label}` to be refused:\n{source}"));
+        assert!(
+            errors.iter().any(|e| e.message.contains(fragment)),
+            "expected `{label}` to fail with `{fragment}`, got: {errors:?}\nfor:\n{source}"
+        );
+    }
+}
+
+/// Forwarding a `fn` parameter into a local `wrap(0, f)`, local `keep(f)`, or
+/// `if cond { wrap(0, f) } else { wrap(0, g) }` is refused cleanly with no
+/// compiler panic.
+fn fn_param_local_wrap_and_branch_wrap_refuse_without_panic() {
+    let head = "\
+struct Filter[I, T] {
+  inner: I
+  pred: fn(T) -> bool
+}
+
+fn wrap[I, T](inner: take I, pred: fn(T) -> bool) -> Filter[I, T] {
+  Filter(inner: inner, pred: pred)
+}
+
+fn keep(f: fn(Int) -> bool) -> fn(Int) -> bool { f }
+
+";
+    let local_wrap = format!(
+        "{head}\
+fn run(f: fn(Int) -> bool) -> bool {{
+  fl = wrap(0, f)
+  fl.pred(5)
+}}
+fn main() {{ _ = run {{ x -> x > 0 }} }}
+"
+    );
+    let branch_wrap = format!(
+        "{head}\
+fn run(cond: bool, f: fn(Int) -> bool, g: fn(Int) -> bool) -> bool {{
+  fl = if cond {{ wrap(0, f) }} else {{ wrap(0, g) }}
+  fl.pred(5)
+}}
+fn main() {{ _ = run(true, {{ x -> x > 0 }}) {{ x -> x < 10 }} }}
+"
+    );
+    let local_keep = format!(
+        "{head}\
+fn run(f: fn(Int) -> bool) -> bool {{
+  g = keep(f)
+  g(5)
+}}
+fn main() {{ _ = run {{ x -> x > 0 }} }}
+"
+    );
+    for (label, source) in [
+        ("local_wrap", local_wrap),
+        ("branch_wrap", branch_wrap),
+        ("local_keep", local_keep),
+    ] {
+        let errors = check(source.as_bytes())
+            .expect_err(&format!("expected `{label}` to be refused:\n{source}"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("must be known when the program is built")),
+            "expected `{label}` to fail with WHICH_FUNCTION, got: {errors:?}\nfor:\n{source}"
+        );
+    }
 }

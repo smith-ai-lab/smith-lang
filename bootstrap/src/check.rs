@@ -1200,6 +1200,12 @@ impl Signature {
         self.gives_param == Some(i) || self.gives_held.iter().any(|&(_, p)| p == i)
     }
 
+    /// Whether parameter `i` is stored in more than one slot of the returned struct,
+    /// which duplicates the closure value and therefore requires `Copy`.
+    pub(super) fn duplicates_param(&self, i: usize) -> bool {
+        self.gives_held.iter().filter(|&&(_, p)| p == i).count() > 1
+    }
+
     /// What `__end` takes: the status, a byte.
     fn end() -> Signature {
         Signature {

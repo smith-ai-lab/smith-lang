@@ -2003,11 +2003,23 @@ impl<'a> Checker<'a> {
             }
             if let Some(i) = sig.gives_param {
                 self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], refused_errors);
-                return self.argument_function(body, call, sig, &sol, i);
+                let res = self.argument_function(body, call, sig, &sol, i);
+                if matches!(res, Ty::Fn(_)) {
+                    let forwarding_return = matches!(want, Want::Ty(Ty::Fn(_)))
+                        && body.f.is_some_and(|owner| {
+                            defs.returned_parameter(owner, body.scope).is_some()
+                        });
+                    if !forwarding_return {
+                        self.errors.push(Error::new(call.pos, WHICH_FUNCTION));
+                        return Ty::Unknown;
+                    }
+                }
+                return res;
             }
             if let (false, Ty::Struct(u, mut held)) = (sig.gives_held.is_empty(), gives.clone()) {
                 // The functions of parameters are those of the arguments.
                 let first = held.len() - defs.implicit[u];
+                let mut refused_dup: Vec<usize> = Vec::new();
                 for &(at, i) in &sig.gives_held {
                     let (named, value) = self.argument_named(body, call, sig, &sol, i);
                     match named {
@@ -2016,9 +2028,38 @@ impl<'a> Checker<'a> {
                             held[first + at] = Ty::Named(g);
                         }
                         Ok(closure @ Ty::Struct(e, _)) if defs.env_lambda(e).is_some() => {
+                            if sig.duplicates_param(i)
+                                && !ownership::copies(defs, body.scope, &closure)
+                            {
+                                if !refused_dup.contains(&i) {
+                                    refused_dup.push(i);
+                                    self.errors.push(Error::new(
+                                        value.pos(),
+                                        format!(
+                                            "this lambda captures a value without `Copy`, and `{name}` stores it more than once"
+                                        ),
+                                    ));
+                                }
+                                self.finish_call_comptime(
+                                    body,
+                                    call,
+                                    sig,
+                                    None,
+                                    &Ty::Unknown,
+                                    &[],
+                                    refused_errors,
+                                );
+                                return Ty::Unknown;
+                            }
                             held[first + at] = closure;
                         }
-                        Ok(Ty::Fn(_)) => {
+                        Ok(Ty::Fn(_))
+                            if matches!(
+                                want,
+                                Want::Ty(Ty::Struct(w_u, w_args))
+                                    if *w_u == u && w_args.get(first + at) == Some(&Ty::Nothing)
+                            ) =>
+                        {
                             held[first + at] = Ty::Nothing;
                         }
                         Err(msg) => {
