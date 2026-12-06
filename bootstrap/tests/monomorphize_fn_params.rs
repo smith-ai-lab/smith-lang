@@ -9,7 +9,7 @@ use smith::target::Target;
 use smith::{check, compile, lower, scalar};
 
 use crate::Test;
-use crate::targets::{record, run, runnable};
+use crate::targets::{fingerprinting, record, run, runnable};
 
 pub const ONCE: &[Test] = &[
     (
@@ -401,6 +401,9 @@ fn main() <Console, Alloc> {
     };
     let bytes = compile(source.as_bytes(), host).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
     record(host, &[&bytes]);
+    if fingerprinting() {
+        return;
+    }
     let ran = run(&bytes);
     assert_eq!(ran.status, 0);
     assert_eq!(ran.stdout, expected);
