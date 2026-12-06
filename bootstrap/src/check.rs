@@ -70,7 +70,7 @@ use effects_with_and_try::{
     declarations, is_arena_call, is_comptime_immutable, is_device_call, provided_by,
     resolve_effect_index,
 };
-use lists_and_text::{as_read, is_freeze, is_push, is_utf8};
+use lists_and_text::{as_read, is_freeze, is_push, is_utf8, is_with_capacity};
 use match_and_patterns::{pattern_names, pattern_types_in};
 use names::{Naming, Resolution, ScopeTable};
 use numbers_and_operators::{
@@ -6333,6 +6333,7 @@ fn is_wrapper(f: &Arc<Function>) -> bool {
         c.qualifier.is_none()
             && c.callee.starts_with("__")
             && c.callee != "__utf8"
+            && c.callee != "__with_capacity"
             && c.args.len() == f.params.len()
             && c.args.iter().zip(&f.params).all(|(a, p)| {
                 a.name.is_none()
@@ -7853,6 +7854,8 @@ enum Callee {
     Push,
     /// `freeze`, which gives the memory of a list as a slice.
     Freeze,
+    /// `__with_capacity`, which allocates an empty list with room for `cap` elements.
+    WithCapacity,
     /// `utf8`, which gives a text of the bytes, or where they stop being valid.
     Utf8,
     /// `boundary`, a fact that is proven and never computed, which calls
@@ -8338,6 +8341,7 @@ impl<'a> Typed<'a> {
                     }
                 }
             }
+            let args = self.result_types(call, sig, env, args);
             let args = defaulted(args, sig.param_defaults.clone());
             // What only a requirement names is what its implementation says.
             let args = if sig.scope.requires.is_empty() {
@@ -8436,6 +8440,9 @@ impl<'a> Typed<'a> {
                 }
                 if is_freeze(defs, call) {
                     return Callee::Freeze;
+                }
+                if is_with_capacity(call) {
+                    return Callee::WithCapacity;
                 }
                 if is_utf8(call) {
                     return Callee::Utf8;
@@ -8537,6 +8544,7 @@ impl<'a> Typed<'a> {
             | Callee::Frames(_)
             | Callee::Push
             | Callee::Freeze
+            | Callee::WithCapacity
             | Callee::Utf8
             | Callee::Boundary
             | Callee::Handle(_)

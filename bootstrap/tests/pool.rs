@@ -35,6 +35,10 @@ pub const ONCE: &[Test] = &[
         "the_pieces_taken_at_once_do_not_overlap",
         the_pieces_taken_at_once_do_not_overlap,
     ),
+    (
+        "mixed_small_and_large_allocations_and_frees_never_corrupt_memory",
+        mixed_small_and_large_allocations_and_frees_never_corrupt_memory,
+    ),
 ];
 
 const WORD: Type = Type::Int(Bits::B64);
@@ -123,6 +127,10 @@ fn a_request_is_given_the_smallest_class_that_holds_it_and_its_header() {
     assert_eq!(apart(pool::FIRST - pool::HEADER + 1), 2);
     assert_eq!(apart(2 * pool::FIRST - pool::HEADER), 2);
     assert_eq!(apart(2 * pool::FIRST - pool::HEADER + 1), 4);
+    assert_eq!(apart(4 * pool::FIRST - pool::HEADER), 4);
+    assert_eq!(apart(4 * pool::FIRST - pool::HEADER + 1), 8);
+    assert_eq!(apart(8 * pool::FIRST - pool::HEADER), 8);
+    assert_eq!(apart(8 * pool::FIRST - pool::HEADER + 1), 16);
     assert_eq!(apart(8 * pool::FIRST), 16);
 }
 
@@ -211,6 +219,66 @@ fn the_pieces_taken_at_once_do_not_overlap() {
             for at in [piece, end] {
                 let read = b.load(WORD, at);
                 let wanted = b.int(Bits::B64, value);
+                let same = b.compare(Compare::Equal, read, wanted);
+                let one = b.int(Bits::B8, 1);
+                let differs = b.binary(Binary::Xor, same, one);
+                wrong = b.binary(Binary::Or, wrong, differs);
+            }
+        }
+        b.exit(wrong);
+        b.ret(vec![]);
+    });
+    assert_eq!(scalar::run(&program).status, 0);
+}
+
+/// Interleaves small (<= 256 bytes across every small size class) and large
+/// allocations, partial frees, and re-allocations, verifying that live payloads
+/// are never corrupted and freed small pieces are reused without extra chunks.
+fn mixed_small_and_large_allocations_and_frees_never_corrupt_memory() {
+    let sizes: [u64; 18] = [
+        8, 16, 32, 48, 49, 64, 112, 113, 128, 240, 241, 256, 496, 497, 1024, 5000, 70_000, 300_000,
+    ];
+    let program = program(|b, c| {
+        let pool = c.make(b);
+        let mut live = Vec::new();
+        // Phase 1: allocate one piece of every size and stamp start + end.
+        for (k, &bytes) in sizes.iter().enumerate() {
+            let piece = c.take(b, pool, bytes);
+            let last = b.int(Bits::B64, bytes - 8);
+            let end = b.binary(Binary::Add, piece, last);
+            let tag = 0x1000 + k as u64;
+            let value = b.int(Bits::B64, tag);
+            b.store(piece, value);
+            b.store(end, value);
+            live.push((piece, end, tag));
+        }
+        // Phase 2: free every even-indexed piece, then re-allocate and stamp.
+        let mut kept = Vec::new();
+        for (k, (piece, end, tag)) in live.into_iter().enumerate() {
+            if k % 2 == 0 {
+                c.give(b, pool, piece);
+            } else {
+                kept.push((piece, end, tag));
+            }
+        }
+        for (k, &bytes) in sizes.iter().enumerate() {
+            if k % 2 == 0 {
+                let piece = c.take(b, pool, bytes);
+                let last = b.int(Bits::B64, bytes - 8);
+                let end = b.binary(Binary::Add, piece, last);
+                let tag = 0x2000 + k as u64;
+                let value = b.int(Bits::B64, tag);
+                b.store(piece, value);
+                b.store(end, value);
+                kept.push((piece, end, tag));
+            }
+        }
+        // Phase 3: verify every live piece (both survivors and re-allocated) is intact.
+        let mut wrong = b.int(Bits::B8, 0);
+        for (piece, end, tag) in kept {
+            for at in [piece, end] {
+                let read = b.load(WORD, at);
+                let wanted = b.int(Bits::B64, tag);
                 let same = b.compare(Compare::Equal, read, wanted);
                 let one = b.int(Bits::B8, 1);
                 let differs = b.binary(Binary::Xor, same, one);

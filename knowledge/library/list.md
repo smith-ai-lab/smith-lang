@@ -12,6 +12,7 @@ built:
   - "a pattern in brackets in a `match` on a `List`, which matches a list of exactly that many elements, each part being any pattern, a bare name at the end taking the whole list"
   - "an element of a `mut` list assigned as `xs[i] = e`, as [Indexing](../language/indexing.md#assigning-an-element) says"
   - "`xs[..]`, `xs[a..]`, `xs[..b]`, and `xs[a..b]` on a `List`, producing a borrowed [`Slice`](slice.md) without consuming `xs`, as [A slice of a list](../language/ranges.md#a-slice-of-a-list) says"
+  - "`with_capacity` of `std.list`, which returns an empty list with pre-allocated storage for at least `cap` elements"
   - "not `items`, summing, or a name for an element that cannot be copied in a pattern in brackets"
 ---
 
@@ -61,7 +62,13 @@ struct List[T] {
 fn push[T](list: mut List[T], item: take T) <Alloc>
 ```
 
-A list is what a program builds, and [`freeze`](slice.md), a function of `std.list` as `push` and `copy` are, turns one that is done into a `Slice`, which is shared freely. A list is never copied unless `copy` is written: `push` changes the list it is given where it is, and a list used after it is given away is refused, as [Ownership](../language/ownership.md#a-list-is-never-copied-unasked) says.
+- `with_capacity` gives an empty list with room already allocated for at least `cap` elements, so the first `cap` calls to `push` write in place without reallocating. When `cap` is `0`, no memory is allocated.
+
+```
+fn with_capacity[T](cap: Nat) -> List[T] <Alloc>
+```
+
+A list is what a program builds, and [`freeze`](slice.md), a function of `std.list` as `push`, `with_capacity`, and `copy` are, turns one that is done into a `Slice`, which is shared freely. A list is never copied unless `copy` is written: `push` changes the list it is given where it is, and a list used after it is given away is refused, as [Ownership](../language/ownership.md#a-list-is-never-copied-unasked) says.
 
 ```
 fn copy[T: Copy](list: List[T]) -> List[T] <Alloc>

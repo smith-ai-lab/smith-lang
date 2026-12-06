@@ -1916,6 +1916,22 @@ impl<'a> Checker<'a> {
             {
                 builder.list_size(&call.args[0].value)
             }
+            // `with_capacity` gives an empty list (`size == 0`).
+            Expr::Call(call)
+                if call.args.len() == 1
+                    && (super::lists_and_text::is_with_capacity(call)
+                        || (call.callee == "with_capacity"
+                            && self
+                                .named_calls
+                                .get(&addr(call))
+                                .copied()
+                                .or_else(|| self.defs.function(call.name_pos, &call.callee))
+                                .is_some_and(|f| {
+                                    super::of_std(self.defs.file.functions[f].pos)
+                                }))) =>
+            {
+                Some(constant(0))
+            }
             // A piece is as long as its ends are apart.
             Expr::Slice { of, from, to, .. } => {
                 let size = match to {

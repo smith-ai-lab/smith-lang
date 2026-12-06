@@ -427,7 +427,12 @@ impl<'a> Checker<'a> {
                 .collect();
             defs.determine_by_outs(&sig.scope.requires, &mut known);
             for (g, &named) in def.generics.iter().zip(&known) {
-                if !named && !code::is_code_fn(defs, sig) {
+                let std_return_param = of_std(def.pos)
+                    && def
+                        .result
+                        .as_ref()
+                        .is_some_and(|t| type_names(t).iter().any(|(n, _)| *n == g.name));
+                if !named && !code::is_code_fn(defs, sig) && !std_return_param {
                     self.errors.push(Error::unsupported(
                         g.pos,
                         "a type parameter that no parameter's type names",
@@ -1750,6 +1755,9 @@ impl<'a> Checker<'a> {
         if is_freeze(defs, call) {
             return self.freeze(body, call, want);
         }
+        if is_with_capacity(call) {
+            return self.with_capacity(body, call, want);
+        }
         if is_utf8(call) {
             let errors_before = self.errors.len();
             let ty = self.utf8(body, call);
@@ -1903,6 +1911,9 @@ impl<'a> Checker<'a> {
                         self.type_args.insert(addr(call), types);
                     }
                 }
+            }
+            if let Some(t) = placed {
+                seed(&sig.gives, t, &mut sol);
             }
             if gives_back && self.errors.len() > refused_errors {
                 self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], refused_errors);
