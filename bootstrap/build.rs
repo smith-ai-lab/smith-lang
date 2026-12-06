@@ -319,6 +319,7 @@ fn emit_build_id(root: &Path) {
             files.push((top.to_string(), p));
         }
     }
+    println!("cargo:rerun-if-changed=src");
     collect_files(&root.join("src"), "src", &["rs", "smith"], &mut files);
     collect_files(
         &root.join("..").join("std"),
