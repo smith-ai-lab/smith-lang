@@ -1252,7 +1252,7 @@ impl<'a> Defs<'a> {
                 None => Found::No,
             };
         }
-        if stack.len() >= 64 {
+        if stack.len() >= 256 {
             return Found::No;
         }
         stack.push(key);
@@ -3018,12 +3018,21 @@ impl<'a> Checker<'a> {
         self.own_bounds(body, call, sig, n, &sol);
         if sol[n..].iter().any(Option::is_none) {
             if self.errors.len() == mistakes {
-                for (offset, g) in defs.file.traits[k].functions[fi]
-                    .generics
-                    .iter()
-                    .enumerate()
-                {
-                    if sol[n + offset].is_none() {
+                let t = &defs.file.traits[k];
+                let own_generics = &t.functions[fi].generics;
+                for (offset, g) in own_generics.iter().enumerate() {
+                    let p = n + offset;
+                    if sol[p].is_none()
+                        && !sig.scope.invalid[p]
+                        && !t.generics.iter().any(|h| h.name == g.name)
+                        && !own_generics[..offset].iter().any(|h| h.name == g.name)
+                        && sig.scope.requires.iter().any(|r| {
+                            r.types
+                                .iter()
+                                .zip(&defs.outs[r.of])
+                                .any(|(ty, out)| *out && ty.mentions(p))
+                        })
+                    {
                         self.errors.push(Error::new(
                             call.pos,
                             format!("cannot tell what `{}` is for `{}`", g.name, call.callee),
