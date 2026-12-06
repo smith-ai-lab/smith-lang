@@ -44,6 +44,11 @@ const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: u32 = 0x2;
 const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
 const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 0x1;
 const VK_WHOLE_SIZE: VkDeviceSize = u64::MAX;
+const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: u32 = 0x0000_0800;
+const VK_PIPELINE_STAGE_HOST_BIT: u32 = 0x0000_4000;
+const VK_ACCESS_SHADER_READ_BIT: u32 = 0x0000_0020;
+const VK_ACCESS_SHADER_WRITE_BIT: u32 = 0x0000_0040;
+const VK_ACCESS_HOST_READ_BIT: u32 = 0x0000_2000;
 
 // Structure type constants.
 const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
@@ -64,6 +69,7 @@ const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET: u32 = 35;
 const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
+const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
 
 const FEATURE_SHADER_FLOAT64: usize = 39;
 const FEATURE_SHADER_INT64: usize = 40;
@@ -331,6 +337,14 @@ struct VkSubmitInfo {
     p_signal_semaphores: *const u64,
 }
 
+#[repr(C)]
+struct VkMemoryBarrier {
+    s_type: u32,
+    p_next: *const c_void,
+    src_access_mask: u32,
+    dst_access_mask: u32,
+}
+
 // Vulkan function pointer types.
 type PfnVoid = unsafe extern "system" fn();
 type PfnGetInstanceProcAddr =
@@ -461,6 +475,18 @@ type PfnCmdBindDescriptorSets = unsafe extern "system" fn(
     *const u32,
 );
 type PfnCmdDispatch = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32);
+type PfnCmdPipelineBarrier = unsafe extern "system" fn(
+    VkCommandBuffer,
+    u32,
+    u32,
+    u32,
+    u32,
+    *const VkMemoryBarrier,
+    u32,
+    *const c_void,
+    u32,
+    *const c_void,
+);
 type PfnQueueSubmit = unsafe extern "system" fn(VkQueue, u32, *const VkSubmitInfo, u64) -> VkResult;
 type PfnQueueWaitIdle = unsafe extern "system" fn(VkQueue) -> VkResult;
 
@@ -636,8 +662,39 @@ pub struct VulkanContext {
     cmd_bind_pipeline: PfnCmdBindPipeline,
     cmd_bind_descriptor_sets: PfnCmdBindDescriptorSets,
     cmd_dispatch: PfnCmdDispatch,
+    cmd_pipeline_barrier: PfnCmdPipelineBarrier,
     queue_submit: PfnQueueSubmit,
     queue_wait_idle: PfnQueueWaitIdle,
+}
+
+struct InstanceGuard(Option<(VkInstance, PfnDestroyInstance)>);
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        if let Some((inst, destroy)) = self.0.take() {
+            unsafe { destroy(inst, ptr::null()) };
+        }
+    }
+}
+
+struct DeviceGuard(Option<(VkDevice, PfnDestroyDevice)>);
+
+impl Drop for DeviceGuard {
+    fn drop(&mut self) {
+        if let Some((dev, destroy)) = self.0.take() {
+            unsafe { destroy(dev, ptr::null()) };
+        }
+    }
+}
+
+struct CommandPoolGuard(Option<(VkDevice, VkCommandPool, PfnDestroyCommandPool)>);
+
+impl Drop for CommandPoolGuard {
+    fn drop(&mut self) {
+        if let Some((dev, pool, destroy)) = self.0.take() {
+            unsafe { destroy(dev, pool, ptr::null()) };
+        }
+    }
 }
 
 impl VulkanContext {
@@ -692,11 +749,9 @@ impl VulkanContext {
             PfnDestroyInstance
         );
 
-        let result = Self::init_device(lib, instance, get_inst_proc, destroy_instance);
-        if result.is_none() {
-            unsafe { destroy_instance(instance, ptr::null()) };
-        }
-        result
+        // `lib` is moved into `init_device` and lives longer than `InstanceGuard`,
+        // ensuring `vkDestroyInstance` never runs after `dlclose`/`FreeLibrary`.
+        Self::init_device(lib, instance, get_inst_proc, destroy_instance)
     }
 
     fn init_device(
@@ -705,6 +760,7 @@ impl VulkanContext {
         get_inst_proc: PfnGetInstanceProcAddr,
         destroy_instance: PfnDestroyInstance,
     ) -> Option<Self> {
+        let mut inst_guard = InstanceGuard(Some((instance, destroy_instance)));
         let enum_phys = load_inst_fn!(
             get_inst_proc,
             instance,
@@ -815,6 +871,8 @@ impl VulkanContext {
 
         let destroy_device =
             load_dev_fn!(get_dev_proc, device, c"vkDestroyDevice", PfnDestroyDevice);
+        let mut dev_guard = DeviceGuard(Some((device, destroy_device)));
+
         let get_device_queue =
             load_dev_fn!(get_dev_proc, device, c"vkGetDeviceQueue", PfnGetDeviceQueue);
         let create_command_pool = load_dev_fn!(
@@ -843,9 +901,153 @@ impl VulkanContext {
         if unsafe { create_command_pool(device, &cp_info, ptr::null(), &mut command_pool) }
             != VK_SUCCESS
         {
-            unsafe { destroy_device(device, ptr::null()) };
             return None;
         }
+        let mut pool_guard = CommandPoolGuard(Some((device, command_pool, destroy_command_pool)));
+
+        let create_buffer = load_dev_fn!(get_dev_proc, device, c"vkCreateBuffer", PfnCreateBuffer);
+        let destroy_buffer =
+            load_dev_fn!(get_dev_proc, device, c"vkDestroyBuffer", PfnDestroyBuffer);
+        let get_buffer_memory_requirements = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkGetBufferMemoryRequirements",
+            PfnGetBufferMemoryRequirements
+        );
+        let allocate_memory =
+            load_dev_fn!(get_dev_proc, device, c"vkAllocateMemory", PfnAllocateMemory);
+        let free_memory = load_dev_fn!(get_dev_proc, device, c"vkFreeMemory", PfnFreeMemory);
+        let bind_buffer_memory = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkBindBufferMemory",
+            PfnBindBufferMemory
+        );
+        let map_memory = load_dev_fn!(get_dev_proc, device, c"vkMapMemory", PfnMapMemory);
+        let unmap_memory = load_dev_fn!(get_dev_proc, device, c"vkUnmapMemory", PfnUnmapMemory);
+        let create_shader_module = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkCreateShaderModule",
+            PfnCreateShaderModule
+        );
+        let destroy_shader_module = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkDestroyShaderModule",
+            PfnDestroyShaderModule
+        );
+        let create_descriptor_set_layout = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkCreateDescriptorSetLayout",
+            PfnCreateDescriptorSetLayout
+        );
+        let destroy_descriptor_set_layout = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkDestroyDescriptorSetLayout",
+            PfnDestroyDescriptorSetLayout
+        );
+        let create_pipeline_layout = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkCreatePipelineLayout",
+            PfnCreatePipelineLayout
+        );
+        let destroy_pipeline_layout = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkDestroyPipelineLayout",
+            PfnDestroyPipelineLayout
+        );
+        let create_compute_pipelines = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkCreateComputePipelines",
+            PfnCreateComputePipelines
+        );
+        let destroy_pipeline = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkDestroyPipeline",
+            PfnDestroyPipeline
+        );
+        let create_descriptor_pool = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkCreateDescriptorPool",
+            PfnCreateDescriptorPool
+        );
+        let destroy_descriptor_pool = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkDestroyDescriptorPool",
+            PfnDestroyDescriptorPool
+        );
+        let allocate_descriptor_sets = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkAllocateDescriptorSets",
+            PfnAllocateDescriptorSets
+        );
+        let update_descriptor_sets = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkUpdateDescriptorSets",
+            PfnUpdateDescriptorSets
+        );
+        let allocate_command_buffers = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkAllocateCommandBuffers",
+            PfnAllocateCommandBuffers
+        );
+        let free_command_buffers = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkFreeCommandBuffers",
+            PfnFreeCommandBuffers
+        );
+        let begin_command_buffer = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkBeginCommandBuffer",
+            PfnBeginCommandBuffer
+        );
+        let end_command_buffer = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkEndCommandBuffer",
+            PfnEndCommandBuffer
+        );
+        let cmd_bind_pipeline = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkCmdBindPipeline",
+            PfnCmdBindPipeline
+        );
+        let cmd_bind_descriptor_sets = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkCmdBindDescriptorSets",
+            PfnCmdBindDescriptorSets
+        );
+        let cmd_dispatch = load_dev_fn!(get_dev_proc, device, c"vkCmdDispatch", PfnCmdDispatch);
+        let cmd_pipeline_barrier = load_dev_fn!(
+            get_dev_proc,
+            device,
+            c"vkCmdPipelineBarrier",
+            PfnCmdPipelineBarrier
+        );
+        let queue_submit = load_dev_fn!(get_dev_proc, device, c"vkQueueSubmit", PfnQueueSubmit);
+        let queue_wait_idle =
+            load_dev_fn!(get_dev_proc, device, c"vkQueueWaitIdle", PfnQueueWaitIdle);
+
+        // All handles and function pointers are initialized; disarm cleanup guards.
+        pool_guard.0 = None;
+        dev_guard.0 = None;
+        inst_guard.0 = None;
 
         Some(Self {
             _lib: lib,
@@ -859,151 +1061,37 @@ impl VulkanContext {
             stats: TransferStats::default(),
             destroy_instance,
             destroy_device,
-            create_buffer: load_dev_fn!(get_dev_proc, device, c"vkCreateBuffer", PfnCreateBuffer),
-            destroy_buffer: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkDestroyBuffer",
-                PfnDestroyBuffer
-            ),
-            get_buffer_memory_requirements: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkGetBufferMemoryRequirements",
-                PfnGetBufferMemoryRequirements
-            ),
-            allocate_memory: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkAllocateMemory",
-                PfnAllocateMemory
-            ),
-            free_memory: load_dev_fn!(get_dev_proc, device, c"vkFreeMemory", PfnFreeMemory),
-            bind_buffer_memory: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkBindBufferMemory",
-                PfnBindBufferMemory
-            ),
-            map_memory: load_dev_fn!(get_dev_proc, device, c"vkMapMemory", PfnMapMemory),
-            unmap_memory: load_dev_fn!(get_dev_proc, device, c"vkUnmapMemory", PfnUnmapMemory),
-            create_shader_module: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkCreateShaderModule",
-                PfnCreateShaderModule
-            ),
-            destroy_shader_module: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkDestroyShaderModule",
-                PfnDestroyShaderModule
-            ),
-            create_descriptor_set_layout: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkCreateDescriptorSetLayout",
-                PfnCreateDescriptorSetLayout
-            ),
-            destroy_descriptor_set_layout: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkDestroyDescriptorSetLayout",
-                PfnDestroyDescriptorSetLayout
-            ),
-            create_pipeline_layout: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkCreatePipelineLayout",
-                PfnCreatePipelineLayout
-            ),
-            destroy_pipeline_layout: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkDestroyPipelineLayout",
-                PfnDestroyPipelineLayout
-            ),
-            create_compute_pipelines: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkCreateComputePipelines",
-                PfnCreateComputePipelines
-            ),
-            destroy_pipeline: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkDestroyPipeline",
-                PfnDestroyPipeline
-            ),
-            create_descriptor_pool: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkCreateDescriptorPool",
-                PfnCreateDescriptorPool
-            ),
-            destroy_descriptor_pool: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkDestroyDescriptorPool",
-                PfnDestroyDescriptorPool
-            ),
-            allocate_descriptor_sets: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkAllocateDescriptorSets",
-                PfnAllocateDescriptorSets
-            ),
-            update_descriptor_sets: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkUpdateDescriptorSets",
-                PfnUpdateDescriptorSets
-            ),
+            create_buffer,
+            destroy_buffer,
+            get_buffer_memory_requirements,
+            allocate_memory,
+            free_memory,
+            bind_buffer_memory,
+            map_memory,
+            unmap_memory,
+            create_shader_module,
+            destroy_shader_module,
+            create_descriptor_set_layout,
+            destroy_descriptor_set_layout,
+            create_pipeline_layout,
+            destroy_pipeline_layout,
+            create_compute_pipelines,
+            destroy_pipeline,
+            create_descriptor_pool,
+            destroy_descriptor_pool,
+            allocate_descriptor_sets,
+            update_descriptor_sets,
             destroy_command_pool,
-            allocate_command_buffers: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkAllocateCommandBuffers",
-                PfnAllocateCommandBuffers
-            ),
-            free_command_buffers: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkFreeCommandBuffers",
-                PfnFreeCommandBuffers
-            ),
-            begin_command_buffer: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkBeginCommandBuffer",
-                PfnBeginCommandBuffer
-            ),
-            end_command_buffer: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkEndCommandBuffer",
-                PfnEndCommandBuffer
-            ),
-            cmd_bind_pipeline: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkCmdBindPipeline",
-                PfnCmdBindPipeline
-            ),
-            cmd_bind_descriptor_sets: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkCmdBindDescriptorSets",
-                PfnCmdBindDescriptorSets
-            ),
-            cmd_dispatch: load_dev_fn!(get_dev_proc, device, c"vkCmdDispatch", PfnCmdDispatch),
-            queue_submit: load_dev_fn!(get_dev_proc, device, c"vkQueueSubmit", PfnQueueSubmit),
-            queue_wait_idle: load_dev_fn!(
-                get_dev_proc,
-                device,
-                c"vkQueueWaitIdle",
-                PfnQueueWaitIdle
-            ),
+            allocate_command_buffers,
+            free_command_buffers,
+            begin_command_buffer,
+            end_command_buffer,
+            cmd_bind_pipeline,
+            cmd_bind_descriptor_sets,
+            cmd_dispatch,
+            cmd_pipeline_barrier,
+            queue_submit,
+            queue_wait_idle,
         })
     }
 
@@ -1410,6 +1498,24 @@ impl VulkanContext {
                 ptr::null(),
             );
             (self.cmd_dispatch)(cmd, groups.0, groups.1, groups.2);
+            let barrier = VkMemoryBarrier {
+                s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                p_next: ptr::null(),
+                src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_HOST_READ_BIT,
+            };
+            (self.cmd_pipeline_barrier)(
+                cmd,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                0,
+                1,
+                &barrier,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
         }
 
         let res = unsafe { (self.end_command_buffer)(cmd) };
@@ -1464,11 +1570,29 @@ impl VulkanContext {
         let pipeline = self.compile_pipeline(kernel)?;
         let mut dev_inputs = Vec::with_capacity(inputs.len());
         for bytes in inputs {
-            dev_inputs.push(self.upload(bytes)?);
+            match self.upload(bytes) {
+                Ok(buf) => dev_inputs.push(buf),
+                Err(e) => {
+                    for b in dev_inputs {
+                        self.destroy_buffer(b);
+                    }
+                    self.destroy_pipeline(pipeline);
+                    return Err(e);
+                }
+            }
         }
         let out_bytes =
             (kernel.spec.output.len as usize) * (kernel.spec.output.element.byte_stride() as usize);
-        let dev_out = self.alloc_buffer(out_bytes)?;
+        let dev_out = match self.alloc_buffer(out_bytes) {
+            Ok(buf) => buf,
+            Err(e) => {
+                for b in dev_inputs {
+                    self.destroy_buffer(b);
+                }
+                self.destroy_pipeline(pipeline);
+                return Err(e);
+            }
+        };
 
         let mut refs: Vec<&VulkanBuffer> = dev_inputs.iter().collect();
         refs.push(&dev_out);

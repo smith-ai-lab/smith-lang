@@ -22,12 +22,24 @@ pub const ONCE: &[Test] = &[
         "std_gpu_buffer_upload_run_download_and_non_copy",
         std_gpu_buffer_upload_run_download_and_non_copy,
     ),
+    (
+        "spirv_bool_phi_nested_if_unsupported_capture_and_cpu_before_gpu",
+        spirv_bool_phi_nested_if_unsupported_capture_and_cpu_before_gpu,
+    ),
+    (
+        "spirv_rejects_cyclic_kernel_body_cleanly",
+        spirv_rejects_cyclic_kernel_body_cleanly,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
     (
         "vulkan_elementwise_and_reduction_match_cpu",
         vulkan_elementwise_and_reduction_match_cpu,
+    ),
+    (
+        "vulkan_nested_if_and_bool_phi_match_cpu",
+        vulkan_nested_if_and_bool_phi_match_cpu,
     ),
     (
         "vulkan_resident_buffer_multi_kernel_no_redundant_copies",
@@ -463,3 +475,251 @@ fn main() <Gpu> {
     ctx.destroy_pipeline(step_pipe);
     ctx.destroy_pipeline(loss_pipe);
 }
+
+fn spirv_bool_phi_nested_if_unsupported_capture_and_cpu_before_gpu() {
+    // 1. Bool OpPhi + nested if/else + CPU-before-GPU helper extraction.
+    let source = r#"fn shared_double(xs: [4]f32) -> [4]f32 {
+  for i { xs[i] * 2.0 }
+}
+
+fn bool_phi_kernel(xs: [8]f32) -> [8]f32 <Gpu> {
+  with device(gpu)
+  for i {
+    ok = if xs[i] > 0.0 { xs[i] < 5.0 } else { xs[i] == -2.0 }
+    if ok { 1.0 } else { 0.0 }
+  }
+}
+
+fn nested_if_kernel(xs: [8]f32) -> [8]f32 <Gpu> {
+  with device(gpu)
+  for i {
+    if xs[i] > 0.0 {
+      if xs[i] > 3.0 {
+        xs[i] * 2.0
+      } else {
+        xs[i] + 1.0
+      }
+    } else {
+      if xs[i] < -3.0 {
+        -xs[i]
+      } else {
+        0.0
+      }
+    }
+  }
+}
+
+fn run_on_gpu(xs: [4]f32) -> [4]f32 <Gpu> {
+  with device(gpu)
+  shared_double(xs)
+}
+
+fn main() <Gpu> {
+  xs4: [4]f32 = [1.0, 2.0, 3.0, 4.0]
+  xs8: [8]f32 = [-4.0, -2.0, -1.0, 0.0, 1.0, 3.0, 4.0, 6.0]
+  // Call `shared_double` on CPU FIRST, then inside `with device(gpu)`.
+  _ = shared_double(xs4)
+  _ = run_on_gpu(xs4)
+  _ = bool_phi_kernel(xs8)
+  _ = nested_if_kernel(xs8)
+}
+"#;
+    let kernels = emit_gpu_kernels(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        kernels.len(),
+        3,
+        "expected 3 kernels (bool_phi, nested_if, shared_double), got {}",
+        kernels.len()
+    );
+    for k in &kernels {
+        spirv::validate_spirv(&k.words)
+            .unwrap_or_else(|err| panic!("validate_spirv failed for {}: {err}", k.spec.name));
+    }
+
+    // 2. `for` inside `with device(gpu)` capturing unsupported types (`bool`, struct)
+    // must skip extraction cleanly without panicking, and still evaluate on CPU.
+    let unsupported_capture = r#"struct Pair {
+  a: f32
+  b: f32
+}
+
+fn capture_bool_and_struct(xs: [4]f32, flag: bool) -> [4]f32 <Gpu> {
+  p = Pair(a: 1.0, b: 2.0)
+  with device(gpu)
+  for i { if flag { xs[i] + p.a } else { xs[i] + p.b } }
+}
+
+fn main() <Gpu> {
+  _ = capture_bool_and_struct([1.0, 2.0, 3.0, 4.0], true)
+}
+"#;
+    let skipped =
+        emit_gpu_kernels(unsupported_capture.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(skipped.len(), 0, "unsupported capture should skip cleanly");
+    let prog = lower(unsupported_capture.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(scalar::run(&prog).status, 0);
+}
+
+fn spirv_rejects_cyclic_kernel_body_cleanly() {
+    use scalar::{Bits, Block, End, FloatBits, Function, Jump, Op, Type, Value};
+    use spirv::{BufferBinding, DEFAULT_LOCAL_SIZE, ElementType, KernelSpec};
+
+    // Build a minimal cyclic scalar::Function (block 0 -> block 1 -> block 1 / block 2).
+    let func = Function {
+        name: "cyclic_test".to_string(),
+        types: vec![
+            Type::Int(Bits::B32),       // v0: gid
+            Type::Address,              // v1: in0
+            Type::Float(FloatBits::F32), // v2: const 0.0
+        ],
+        results: vec![Type::Float(FloatBits::F32)],
+        blocks: vec![
+            Block {
+                params: vec![Value(0), Value(1)],
+                instructions: vec![scalar::Instruction {
+                    op: Op::Constant(scalar::Constant::Float(0.0f32.to_bits() as u64)),
+                    results: vec![Value(2)],
+                    at: scalar::Place::NONE,
+                }],
+                end: End::Jump(Jump {
+                    block: 1,
+                    args: Vec::new(),
+                }),
+            },
+            Block {
+                params: Vec::new(),
+                instructions: Vec::new(),
+                end: End::Switch {
+                    on: Value(0),
+                    jumps: vec![
+                        Jump {
+                            block: 2,
+                            args: Vec::new(),
+                        },
+                        Jump {
+                            block: 1,
+                            args: Vec::new(),
+                        },
+                    ],
+                },
+            },
+            Block {
+                params: Vec::new(),
+                instructions: Vec::new(),
+                end: End::Return(vec![Value(2)]),
+            },
+        ],
+        cold: false,
+    };
+
+    let spec = KernelSpec {
+        name: "cyclic_test".to_string(),
+        shape: vec![4],
+        total_elements: 4,
+        local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
+        inputs: vec![BufferBinding {
+            binding: 0,
+            name: "in0".to_string(),
+            element: ElementType::F32,
+            len: 4,
+            shape: vec![4],
+            writable: false,
+        }],
+        output: BufferBinding {
+            binding: 1,
+            name: "out".to_string(),
+            element: ElementType::F32,
+            len: 4,
+            shape: vec![4],
+            writable: true,
+        },
+        reduction: ReductionKind::None,
+        body: func,
+    };
+
+    let err = spirv::emit_kernel(&spec).expect_err("cyclic kernel body must be rejected cleanly");
+    assert!(
+        err.contains("loop"),
+        "expected error mentioning loops, got: {err}"
+    );
+}
+
+fn vulkan_nested_if_and_bool_phi_match_cpu() {
+    let source = r#"fn bool_phi_kernel(xs: [8]f32) -> [8]f32 <Gpu> {
+  with device(gpu)
+  for i {
+    ok = if xs[i] > 0.0 { xs[i] < 5.0 } else { xs[i] == -2.0 }
+    if ok { 1.0 } else { 0.0 }
+  }
+}
+
+fn nested_if_kernel(xs: [8]f32) -> [8]f32 <Gpu> {
+  with device(gpu)
+  for i {
+    if xs[i] > 0.0 {
+      if xs[i] > 3.0 {
+        xs[i] * 2.0
+      } else {
+        xs[i] + 1.0
+      }
+    } else {
+      if xs[i] < -3.0 {
+        -xs[i]
+      } else {
+        0.0
+      }
+    }
+  }
+}
+
+fn main() <Gpu> {
+  xs: [8]f32 = [-4.0, -2.0, -1.0, 0.0, 1.0, 3.0, 4.0, 6.0]
+  _ = bool_phi_kernel(xs)
+  _ = nested_if_kernel(xs)
+}
+"#;
+    let kernels = emit_gpu_kernels(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(kernels.len(), 2);
+    for k in &kernels {
+        spirv::validate_spirv(&k.words)
+            .unwrap_or_else(|err| panic!("validate_spirv failed for {}: {err}", k.spec.name));
+        maybe_run_spirv_val(&k.words, &k.spec.name);
+    }
+
+    let Some(mut ctx) = VulkanContext::new() else {
+        return;
+    };
+
+    let xs = vec![-4.0f32, -2.0, -1.0, 0.0, 1.0, 3.0, 4.0, 6.0];
+    let expected_bool_phi: Vec<f32> = xs
+        .iter()
+        .map(|&x| {
+            let ok = if x > 0.0 { x < 5.0 } else { x == -2.0 };
+            if ok { 1.0 } else { 0.0 }
+        })
+        .collect();
+    let got_bool_phi = bytes_to_f32_vec(
+        &ctx.run_kernel(&kernels[0], &[&f32_slice_to_bytes(&xs)])
+            .expect("run bool_phi_kernel"),
+    );
+    assert_close(&got_bool_phi, &expected_bool_phi, 1e-5, "bool_phi_kernel");
+
+    let expected_nested: Vec<f32> = xs
+        .iter()
+        .map(|&x| {
+            if x > 0.0 {
+                if x > 3.0 { x * 2.0 } else { x + 1.0 }
+            } else if x < -3.0 {
+                -x
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let got_nested = bytes_to_f32_vec(
+        &ctx.run_kernel(&kernels[1], &[&f32_slice_to_bytes(&xs)])
+            .expect("run nested_if_kernel"),
+    );
+    assert_close(&got_nested, &expected_nested, 1e-5, "nested_if_kernel");
+}
+

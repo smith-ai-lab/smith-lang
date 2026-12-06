@@ -280,7 +280,10 @@ impl<'a> Lowering<'a> {
                     home: Some(home),
                     comptime: None,
                 });
-            } else if let Some(in_et) = element_type_of(&b.ty) {
+            } else {
+                // Captured variable has a type not supported as a GPU storage buffer
+                // (e.g., `bool`, `u64`, struct, or closure); skip kernel extraction cleanly.
+                let in_et = element_type_of(&b.ty)?;
                 let binding = inputs.len() as u32;
                 inputs.push(BufferBinding {
                     binding,
