@@ -73,6 +73,7 @@ pub(super) fn lower_gpu_kernels(
     Vec<Error>,
 > {
     let mut lowering = Lowering::new(typed, false);
+    lowering.emit_swizzle_op = true;
     lowering.gpu_kernels = Some(Vec::new());
     lowering.gpu_graphics_pipelines = Some(Vec::new());
     lowering.add(Body::Copy(start));
@@ -336,6 +337,9 @@ struct Lowering<'a> {
     gpu_kernels: Option<Vec<crate::target::spirv::KernelSpec>>,
     /// When `Some`, collects extracted GPU graphics pipeline specifications.
     gpu_graphics_pipelines: Option<Vec<crate::target::spirv::GraphicsPipelineSpec>>,
+    /// Whether vector swizzles emit `Op::Swizzle` (for GPU shaders/kernels) rather
+    /// than direct scalar component selection (for CPU).
+    emit_swizzle_op: bool,
     /// Address of a `for` expression already captured by an enclosing reduction.
     skip_for_addr: Option<usize>,
 }
@@ -375,6 +379,7 @@ impl<'a> Lowering<'a> {
             device_instances: HashSet::new(),
             gpu_kernels: None,
             gpu_graphics_pipelines: None,
+            emit_swizzle_op: false,
             skip_for_addr: None,
         }
     }
@@ -2816,6 +2821,10 @@ impl<'a> Lowering<'a> {
                     .any(|(n, label)| *n == module_of(sdef.pos) && label == "std.gpu");
                 if is_std_gpu && sdef.name == "Vec2" {
                     push_field(ShaderType::Vec2);
+                    return true;
+                }
+                if is_std_gpu && sdef.name == "Vec3" {
+                    push_field(ShaderType::Vec3);
                     return true;
                 }
                 if is_std_gpu && sdef.name == "Vec4" {

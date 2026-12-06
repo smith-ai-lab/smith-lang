@@ -47,6 +47,7 @@ const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
+const OP_VECTOR_SHUFFLE: u16 = 79;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_CONVERT_F_TO_U: u16 = 109;
@@ -298,6 +299,7 @@ impl CompiledKernel {
 pub enum ShaderType {
     F32,
     Vec2,
+    Vec3,
     Vec4,
     I32,
     U32,
@@ -309,6 +311,7 @@ impl ShaderType {
         match self {
             ShaderType::F32 | ShaderType::I32 | ShaderType::U32 => 1,
             ShaderType::Vec2 => 2,
+            ShaderType::Vec3 => 3,
             ShaderType::Vec4 => 4,
         }
     }
@@ -318,6 +321,7 @@ impl ShaderType {
         match self {
             ShaderType::F32 | ShaderType::I32 | ShaderType::U32 => 4,
             ShaderType::Vec2 => 8,
+            ShaderType::Vec3 => 12,
             ShaderType::Vec4 => 16,
         }
     }
@@ -327,6 +331,7 @@ impl ShaderType {
         match self {
             ShaderType::F32 | ShaderType::I32 | ShaderType::U32 => 4,
             ShaderType::Vec2 => 8,
+            ShaderType::Vec3 => 16,
             ShaderType::Vec4 => 16,
         }
     }
@@ -429,6 +434,7 @@ enum SpirvTy {
     F32,
     F64,
     Vec2,
+    Vec3,
     Vec4,
     UVec3,
     RuntimeArray(ElementType),
@@ -609,6 +615,16 @@ impl Emitter {
                     &mut self.types_consts_globals,
                     OP_TYPE_VECTOR,
                     &[id, f32_id, 2],
+                );
+                id
+            }
+            SpirvTy::Vec3 => {
+                let f32_id = self.ty(SpirvTy::F32);
+                let id = self.fresh();
+                Self::emit_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_VECTOR,
+                    &[id, f32_id, 3],
                 );
                 id
             }
@@ -1367,6 +1383,7 @@ fn shader_spirv_ty(st: ShaderType) -> SpirvTy {
     match st {
         ShaderType::F32 => SpirvTy::F32,
         ShaderType::Vec2 => SpirvTy::Vec2,
+        ShaderType::Vec3 => SpirvTy::Vec3,
         ShaderType::Vec4 => SpirvTy::Vec4,
         ShaderType::I32 => SpirvTy::I32,
         ShaderType::U32 => SpirvTy::U32,
@@ -1405,6 +1422,14 @@ fn unpack_shader_value(
         ShaderType::Vec2 => {
             let f32_ty = e.ty(SpirvTy::F32);
             for comp in 0..2u32 {
+                let c = e.fresh();
+                Emitter::emit_inst(out, OP_COMPOSITE_EXTRACT, &[f32_ty, c, val_id, comp]);
+                dst.push(MappedVal::Ssa(c, SpirvTy::F32));
+            }
+        }
+        ShaderType::Vec3 => {
+            let f32_ty = e.ty(SpirvTy::F32);
+            for comp in 0..3u32 {
                 let c = e.fresh();
                 Emitter::emit_inst(out, OP_COMPOSITE_EXTRACT, &[f32_ty, c, val_id, comp]);
                 dst.push(MappedVal::Ssa(c, SpirvTy::F32));
@@ -1454,6 +1479,16 @@ fn pack_shader_value(
                 out,
                 OP_COMPOSITE_CONSTRUCT,
                 &[vec2_ty, id, scalars[0].0, scalars[1].0],
+            );
+            Ok(id)
+        }
+        ShaderType::Vec3 => {
+            let vec3_ty = e.ty(SpirvTy::Vec3);
+            let id = e.fresh();
+            Emitter::emit_inst(
+                out,
+                OP_COMPOSITE_CONSTRUCT,
+                &[vec3_ty, id, scalars[0].0, scalars[1].0, scalars[2].0],
             );
             Ok(id)
         }
@@ -2590,6 +2625,54 @@ fn emit_scalar_inst(
             Emitter::emit_inst(out, OP_F_NEGATE, &[ty_id, res, vid]);
             vals.insert(r, MappedVal::Ssa(res, dst_sty));
         }
+        Op::Swizzle { values, indices } => {
+            let src_spirv_ty = match values.len() {
+                2 => SpirvTy::Vec2,
+                3 => SpirvTy::Vec3,
+                4 => SpirvTy::Vec4,
+                n => return Err(format!("unsupported swizzle source length {n} in SPIR-V")),
+            };
+            let dst_spirv_ty = match indices.len() {
+                2 => SpirvTy::Vec2,
+                3 => SpirvTy::Vec3,
+                4 => SpirvTy::Vec4,
+                n => return Err(format!("unsupported swizzle result length {n} in SPIR-V")),
+            };
+            let src_vec_ty = e.ty(src_spirv_ty);
+            let dst_vec_ty = e.ty(dst_spirv_ty);
+            let f32_ty = e.ty(SpirvTy::F32);
+
+            let src_vec = e.fresh();
+            let mut construct_ops = Vec::with_capacity(2 + values.len());
+            construct_ops.push(src_vec_ty);
+            construct_ops.push(src_vec);
+            for v in values {
+                let (vid, _) = expect_ssa(vals, *v)?;
+                construct_ops.push(vid);
+            }
+            Emitter::emit_inst(out, OP_COMPOSITE_CONSTRUCT, &construct_ops);
+
+            let shuffled = e.fresh();
+            let mut shuffle_ops = Vec::with_capacity(4 + indices.len());
+            shuffle_ops.push(dst_vec_ty);
+            shuffle_ops.push(shuffled);
+            shuffle_ops.push(src_vec);
+            shuffle_ops.push(src_vec);
+            for &idx in indices {
+                shuffle_ops.push(u32::from(idx));
+            }
+            Emitter::emit_inst(out, OP_VECTOR_SHUFFLE, &shuffle_ops);
+
+            for (k, &r) in inst.results.iter().enumerate() {
+                let comp = e.fresh();
+                Emitter::emit_inst(
+                    out,
+                    OP_COMPOSITE_EXTRACT,
+                    &[f32_ty, comp, shuffled, k as u32],
+                );
+                vals.insert(r, MappedVal::Ssa(comp, SpirvTy::F32));
+            }
+        }
         Op::FloatSqrt(v) => {
             let r = inst.results[0];
             let dst_sty = scalar_to_spirv_ty(func.types[r.0])?;
@@ -3005,6 +3088,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, String> {
             | OP_VARIABLE
             | OP_LOAD
             | OP_ACCESS_CHAIN
+            | OP_VECTOR_SHUFFLE
             | OP_COMPOSITE_CONSTRUCT
             | OP_COMPOSITE_EXTRACT
             | OP_EXT_INST

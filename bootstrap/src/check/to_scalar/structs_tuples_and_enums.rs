@@ -247,7 +247,11 @@ impl<'a> Lowering<'a> {
             let values = self.case(out, &ty, k, None, env);
             return (ty, values);
         }
-        if indexed(of) && !self.over_array(of, env) && !self.by_trait(of, env) {
+        if indexed(of)
+            && !self.over_array(of, env)
+            && !self.by_trait(of, env)
+            && !self.contains_swizzle(expr, env)
+        {
             let (ty, address, scalars) = self.element_at(out, expr, env);
             return (ty, self.load(out, address, &scalars));
         }
@@ -271,7 +275,47 @@ impl<'a> Lowering<'a> {
             }
             at += size;
         }
+        if let Some(vec_len) = defs.gpu_vec_len(s)
+            && let super::super::SwizzleParse::Valid(indices) =
+                super::super::parse_vec_swizzle(vec_len, name)
+            && let Some(target_struct) = defs.gpu_vec_struct(indices.len())
+        {
+            let target_ty = Ty::Struct(target_struct, Vec::new());
+            if self.emit_swizzle_op {
+                let result_tys = vec![form::Type::Float(form::FloatBits::F32); indices.len()];
+                let swizzled = out.emit(form::Op::Swizzle { values, indices }, result_tys);
+                return (target_ty, swizzled);
+            }
+            let swizzled = indices
+                .into_iter()
+                .map(|idx| values[usize::from(idx)])
+                .collect();
+            return (target_ty, swizzled);
+        }
         unreachable!("checked")
+    }
+
+    /// Whether `expr` or any nested `Expr::Field` chain inside it is a vector swizzle.
+    fn contains_swizzle(&self, expr: &Expr, env: &[Ty]) -> bool {
+        match expr {
+            Expr::Field { of, name, .. } => {
+                if let Ty::Struct(s, _) = self.typed.type_of(of, env)
+                    && let Some(vec_len) = self.typed.defs.gpu_vec_len(s)
+                    && !self.typed.defs.file.structs[s]
+                        .fields
+                        .iter()
+                        .any(|f| f.name == *name)
+                    && matches!(
+                        super::super::parse_vec_swizzle(vec_len, name),
+                        super::super::SwizzleParse::Valid(_)
+                    )
+                {
+                    return true;
+                }
+                self.contains_swizzle(of, env)
+            }
+            _ => false,
+        }
     }
 
     /// Lowers a tuple expression to the scalars of its elements in order.

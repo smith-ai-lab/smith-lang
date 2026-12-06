@@ -475,6 +475,50 @@ impl<'a> Checker<'a> {
                             defs.fields[s][at].subst(&args)
                         }
                         None => {
+                            if let Some(vec_len) = defs.gpu_vec_len(s) {
+                                match parse_vec_swizzle(vec_len, field) {
+                                    SwizzleParse::Valid(_) => {
+                                        self.errors.push(Error::new(
+                                            *pos,
+                                            format!(
+                                                "cannot assign to swizzle `{field}` on `{}`: vector swizzles are read-only",
+                                                def.name
+                                            ),
+                                        ));
+                                        return None;
+                                    }
+                                    SwizzleParse::Mixed => {
+                                        self.errors.push(Error::new(
+                                            *pos,
+                                            format!(
+                                                "cannot mix `xyzw` and `rgba` components in swizzle `{field}`"
+                                            ),
+                                        ));
+                                        return None;
+                                    }
+                                    SwizzleParse::OutOfBounds(ch) => {
+                                        self.errors.push(Error::new(
+                                            *pos,
+                                            format!(
+                                                "swizzle `{field}` accesses component `{ch}`, which is out of bounds for `{}`",
+                                                def.name
+                                            ),
+                                        ));
+                                        return None;
+                                    }
+                                    SwizzleParse::TooLong => {
+                                        self.errors.push(Error::new(
+                                            *pos,
+                                            format!(
+                                                "swizzle `{field}` has {} components; vector swizzles have 2 to 4 components",
+                                                field.len()
+                                            ),
+                                        ));
+                                        return None;
+                                    }
+                                    SwizzleParse::NotSwizzle => {}
+                                }
+                            }
                             self.errors.push(Error::new(
                                 *pos,
                                 format!("`{}` has no field named `{field}`", def.name),
@@ -603,6 +647,46 @@ impl<'a> Checker<'a> {
                         }
                     }
                     None => {
+                        if let Some(vec_len) = defs.gpu_vec_len(s) {
+                            match parse_vec_swizzle(vec_len, name) {
+                                SwizzleParse::Valid(indices) => {
+                                    if let Some(target_struct) = defs.gpu_vec_struct(indices.len())
+                                    {
+                                        return Ty::Struct(target_struct, Vec::new());
+                                    }
+                                }
+                                SwizzleParse::Mixed => {
+                                    self.errors.push(Error::new(
+                                        pos,
+                                        format!(
+                                            "cannot mix `xyzw` and `rgba` components in swizzle `{name}`"
+                                        ),
+                                    ));
+                                    return Ty::Unknown;
+                                }
+                                SwizzleParse::OutOfBounds(ch) => {
+                                    self.errors.push(Error::new(
+                                        pos,
+                                        format!(
+                                            "swizzle `{name}` accesses component `{ch}`, which is out of bounds for `{}`",
+                                            def.name
+                                        ),
+                                    ));
+                                    return Ty::Unknown;
+                                }
+                                SwizzleParse::TooLong => {
+                                    self.errors.push(Error::new(
+                                        pos,
+                                        format!(
+                                            "swizzle `{name}` has {} components; vector swizzles have 2 to 4 components",
+                                            name.len()
+                                        ),
+                                    ));
+                                    return Ty::Unknown;
+                                }
+                                SwizzleParse::NotSwizzle => {}
+                            }
+                        }
                         self.errors.push(Error::new(
                             pos,
                             format!("`{}` has no field named `{name}`", def.name),

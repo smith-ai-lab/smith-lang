@@ -340,6 +340,7 @@ fn shader_type_msl(st: ShaderType) -> &'static str {
     match st {
         ShaderType::F32 => "float",
         ShaderType::Vec2 => "float2",
+        ShaderType::Vec3 => "float3",
         ShaderType::Vec4 => "float4",
         ShaderType::I32 => "int",
         ShaderType::U32 => "uint",
@@ -355,6 +356,11 @@ fn unpack_msl_shader_field(base_expr: &str, field: &ShaderField, dst: &mut Vec<M
             dst.push(MslVal::Ssa(format!("{base_expr}.x"), MslTy::F32));
             dst.push(MslVal::Ssa(format!("{base_expr}.y"), MslTy::F32));
         }
+        ShaderType::Vec3 => {
+            dst.push(MslVal::Ssa(format!("{base_expr}.x"), MslTy::F32));
+            dst.push(MslVal::Ssa(format!("{base_expr}.y"), MslTy::F32));
+            dst.push(MslVal::Ssa(format!("{base_expr}.z"), MslTy::F32));
+        }
         ShaderType::Vec4 => {
             dst.push(MslVal::Ssa(format!("{base_expr}.x"), MslTy::F32));
             dst.push(MslVal::Ssa(format!("{base_expr}.y"), MslTy::F32));
@@ -369,6 +375,7 @@ fn pack_msl_shader_expr(vars: &[(String, MslTy)], st: ShaderType) -> String {
         ShaderType::F32 | ShaderType::U32 => vars[0].0.clone(),
         ShaderType::I32 => format!("int({})", vars[0].0),
         ShaderType::Vec2 => format!("float2({}, {})", vars[0].0, vars[1].0),
+        ShaderType::Vec3 => format!("float3({}, {}, {})", vars[0].0, vars[1].0, vars[2].0),
         ShaderType::Vec4 => format!(
             "float4({}, {}, {}, {})",
             vars[0].0, vars[1].0, vars[2].0, vars[3].0
@@ -1161,6 +1168,41 @@ fn emit_scalar_inst(
             push_indent(out, indent);
             let _ = writeln!(out, "const {} {var} = (-{v_expr});", dst_ty.msl_name());
             vals.insert(r, MslVal::Ssa(var, dst_ty));
+        }
+        Op::Swizzle { values, indices } => {
+            let src_ty = match values.len() {
+                2 => "float2",
+                3 => "float3",
+                4 => "float4",
+                n => return Err(format!("unsupported swizzle source length {n} in MSL")),
+            };
+            let dst_ty = match indices.len() {
+                2 => "float2",
+                3 => "float3",
+                4 => "float4",
+                n => return Err(format!("unsupported swizzle result length {n} in MSL")),
+            };
+            let mut src_exprs = Vec::with_capacity(values.len());
+            for v in values {
+                let (expr, _) = expect_ssa(vals, *v)?;
+                src_exprs.push(expr);
+            }
+            const COMPS: [char; 4] = ['x', 'y', 'z', 'w'];
+            let swiz: String = indices.iter().map(|&idx| COMPS[usize::from(idx)]).collect();
+            let swiz_var = format!("swiz_{}", inst.results[0].0);
+            push_indent(out, indent);
+            let _ = writeln!(
+                out,
+                "const {dst_ty} {swiz_var} = {src_ty}({}).{swiz};",
+                src_exprs.join(", ")
+            );
+            for (k, &r) in inst.results.iter().enumerate() {
+                let var = format!("v{}", r.0);
+                let comp = COMPS[k];
+                push_indent(out, indent);
+                let _ = writeln!(out, "const float {var} = {swiz_var}.{comp};");
+                vals.insert(r, MslVal::Ssa(var, MslTy::F32));
+            }
         }
         Op::FloatSqrt(v) => {
             let r = inst.results[0];

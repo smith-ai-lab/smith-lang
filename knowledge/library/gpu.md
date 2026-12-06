@@ -4,7 +4,7 @@ title: GPU
 description: std.gpu, with persistent device buffers, vector types, typed vertex and fragment shaders, graphics pipelines, and offscreen rendering.
 status: partial
 built:
-  - "`Vec2` and `Vec4` float vector structs"
+  - "`Vec2`, `Vec3`, and `Vec4` float vector structs, positional constructors (`vec2`, `vec3`, `vec4`), componentwise and scalar `Add`/`Sub`/`Mul`/`Div` impls, `Convert` impls into `Vec4`, and read-only 2- to 4-component `{x, y, z, w}` / `{r, g, b, a}` swizzling (lowering to SPIR-V `OpVectorShuffle` and native MSL swizzles)"
   - "`Buffer[T]` (`without Copy`), `upload`, `run`, and `download` for persistent fixed-size GPU compute buffers"
   - "`Mesh[V]`, `Pipeline[V, U]`, `Frame` (all `without Copy`), `mesh` (currently accepting `List[V]`), `pipeline`, `clear`, `draw`, and `offscreen` (currently returning `List[Vec4] <Gpu, Alloc>`) with compile-time vertex/uniform/interpolant interface checking and GPU device-rule checking on shader functions"
   - "SPIR-V 1.3 vertex and fragment shader emission (`smith::emit_gpu_graphics_pipelines` / `bootstrap/src/target/spirv.rs`) and headless Vulkan offscreen rendering (`VulkanContext::render_offscreen` in `bootstrap/src/target/vulkan.rs`) into `VK_FORMAT_R8G8B8A8_UNORM`"
@@ -17,12 +17,18 @@ The module `std.gpu` provides persistent GPU memory buffers for compute and a ty
 
 ## Vectors and buffers
 
-`Vec2` and `Vec4` are fixed-size float vector structs used by shaders and render targets.
+`Vec2`, `Vec3`, and `Vec4` are fixed-size 32-bit float vector structs used by shaders and render targets. Positional constructors `vec2`, `vec3`, and `vec4` build them without naming each field.
 
 ```
 struct Vec2 {
   x: f32
   y: f32
+}
+
+struct Vec3 {
+  x: f32
+  y: f32
+  z: f32
 }
 
 struct Vec4 {
@@ -32,6 +38,14 @@ struct Vec4 {
   w: f32
 }
 ```
+
+Vector arithmetic uses the standard [operator traits](../language/operators.md):
+
+- `Add`, `Sub`, `Mul`, and `Div` operate componentwise on pairs of `Vec2`, `Vec3`, or `Vec4`.
+- `Mul` scales a vector by `f32` on either side (`v * s` and `s * v`), and `Div` divides a vector by `f32` (`v / s`).
+- `Convert` lifts smaller vectors into `Vec4`: `Convert[Vec2, Vec4]` yields `(x, y, 0.0, 1.0)`, `Convert[(Vec2, f32, f32), Vec4]` appends `z` and `w`, and `Convert[(Vec3, f32), Vec4]` appends `w`.
+
+`Vec2`, `Vec3`, and `Vec4` support read-only GLSL/MSL-style swizzling of length 2 to 4 using either `{x, y, z, w}` or `{r, g, b, a}` (for example `v.xy`, `v.yx`, `v.xyz`, `c.rgb`, `v.xxxx`), producing `Vec2`, `Vec3`, or `Vec4` respectively. Mixing `{x, y, z, w}` and `{r, g, b, a}` (such as `v.xr`), accessing out-of-bounds components (such as `Vec2.z` or `Vec3.w`), or assigning to a swizzle (`v.xy = ...`) is refused at compile time. Swizzles lower directly to `OpVectorShuffle` in SPIR-V and native vector swizzles in MSL.
 
 `Buffer[T]` holds a fixed-size value of type `T` in device memory. It has [`without Copy`](../language/without.md), so device allocations are never duplicated implicitly. `upload` moves a value into GPU memory, `run` executes a device kernel over buffers in place, and `download` reads a buffer back to host memory, as [Persistent device buffers](../language/devices.md#persistent-device-buffers) describes.
 
@@ -137,7 +151,11 @@ fn render_thumbnail() -> [64, 64]Vec4 <Gpu> {
 | Name | Signature | Does |
 | --- | --- | --- |
 | `Vec2` | `struct Vec2 { x: f32, y: f32 }` | Two-component `f32` vector |
+| `Vec3` | `struct Vec3 { x: f32, y: f32, z: f32 }` | Three-component `f32` vector |
 | `Vec4` | `struct Vec4 { x: f32, y: f32, z: f32, w: f32 }` | Four-component `f32` vector (clip position or RGBA color) |
+| `vec2` | `fn vec2(x: f32, y: f32) -> Vec2` | Constructs a `Vec2` with positional arguments |
+| `vec3` | `fn vec3(x: f32, y: f32, z: f32) -> Vec3` | Constructs a `Vec3` with positional arguments |
+| `vec4` | `fn vec4(x: f32, y: f32, z: f32, w: f32) -> Vec4` | Constructs a `Vec4` with positional arguments |
 | `Buffer[T]` | `struct Buffer[T]` (`without Copy`) | Persistent fixed-size value in GPU memory |
 | `Mesh[V]` | `struct Mesh[V]` (`without Copy`) | Vertex buffer on the GPU holding vertices of type `V` |
 | `Pipeline[V, U]` | `struct Pipeline[V, U]` (`without Copy`) | Compiled vertex/fragment pipeline for vertex `V` and uniform `U` |

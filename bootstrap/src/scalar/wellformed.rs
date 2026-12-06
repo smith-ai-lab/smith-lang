@@ -216,6 +216,28 @@ fn function_of(program: &Program, f: &Function) -> Result<(), Why> {
                     }
                     used(value, i, ty)?;
                 }
+                Op::Swizzle { values, indices } => {
+                    if !(2..=4).contains(&values.len())
+                        || !(2..=4).contains(&indices.len())
+                        || instruction.results.len() != indices.len()
+                    {
+                        return Err(Why::WrongCount);
+                    }
+                    let f32_ty = Type::Float(FloatBits::F32);
+                    for &result in &instruction.results {
+                        if f.types[result.0] != f32_ty {
+                            return Err(Why::WrongType(result));
+                        }
+                    }
+                    for &idx in indices {
+                        if usize::from(idx) >= values.len() {
+                            return Err(Why::WrongCount);
+                        }
+                    }
+                    for value in values {
+                        used(value, i, f32_ty)?;
+                    }
+                }
                 Op::FloatSqrt(value) | Op::FloatRound { value, .. } => {
                     let [result] = instruction.results[..] else {
                         return Err(Why::WrongCount);
