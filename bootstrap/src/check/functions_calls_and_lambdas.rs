@@ -1873,11 +1873,11 @@ impl<'a> Checker<'a> {
                 return Ty::Unknown;
             }
             for r in &sig.scope.requires {
-                let types: Vec<Ty> = r.types.iter().map(|t| t.solved(&sol)).collect();
+                let types: Vec<Ty> = r.types.iter().map(|t| t.partial(&sol)).collect();
                 if types
                     .iter()
                     .zip(&defs.outs[r.of])
-                    .any(|(t, out)| !out && *t == Ty::Unknown)
+                    .any(|(t, out)| !out && t.unknown())
                 {
                     continue;
                 }
@@ -1888,6 +1888,19 @@ impl<'a> Checker<'a> {
                     }
                     Found::Two(a, b) => self.errors.push(defs.ambiguous(call.pos, a, b)),
                     Found::Yes(..) | Found::Unknown => {}
+                }
+            }
+            if self.errors.len() == refused_errors {
+                for (p, g) in defs.file.functions[f].generics.iter().enumerate() {
+                    if sol[p].is_none()
+                        && !sig.gives.mentions(p)
+                        && !sig.params.iter().any(|(_, t)| t.mentions(p))
+                    {
+                        self.errors.push(Error::new(
+                            call.pos,
+                            format!("cannot tell what `{}` is for `{name}`", g.name),
+                        ));
+                    }
                 }
             }
             self.contract_call(body, call, &defs.file.functions[f], sig);

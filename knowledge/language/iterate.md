@@ -4,7 +4,7 @@ title: Iterate
 description: A type becomes loopable by implementing Iterate, whose one function each walks the value and calls a lambda on every element until the lambda says stop, and which loop v in x calls.
 status: partial
 built:
-  - "`Flow`, `Iterate`, and the `Try` of `Flow` in the prelude, with `impl[T] Iterate[List[T], T]` and `impl Iterate[str, Byte]`, which `loop` and parameterized `Iterate` bounds use for `List` and `str`, and an `impl` of a type of a program's own, which `loop v in x` runs over as well, whose elements are of the type that `Iterate` gives for it"
+  - "`Flow`, `Iterate`, and the `Try` of `Flow` in the prelude, with `impl[T] Iterate[List[T], T]` and `impl Iterate[str, u8]`, which `loop` and parameterized `Iterate` bounds use for `List` and `str`, and an `impl` of a type of a program's own, which `loop v in x` runs over as well, whose elements are of the type that `Iterate` gives for it"
   - "`break` and `return` in a `loop` over a value: a `break` answers `.stop`, and a `return` keeps its value, answers `.stop`, and gives the function the value once `each` is over, from any `if`, `match`, or loop in the block"
   - "`Iterate.each(x) fn(v) { ... }` as a call of a function that takes a function, whose lambda gives a `Flow`"
   - "a `loop` whose block cannot answer `.stop` builds no `Flow` and tests none, and a `loop` over a type with no implementation of `Iterate` is one error that names the type"
