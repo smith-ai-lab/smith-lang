@@ -1990,8 +1990,10 @@ impl<'a> Checker<'a> {
                                 .zip(&defs.outs[r.of])
                                 .any(|(t, out)| *out && t.mentions(p))
                         });
-                    let std_return_only =
-                        of_std(defs.file.functions[f].pos) && sig.gives.mentions(p);
+                    let std_return_only = of_std(defs.file.functions[f].pos)
+                        && !is_splice_call
+                        && !code::is_code_fn(defs, &defs.signatures[f])
+                        && sig.gives.mentions(p);
                     if sol[p].is_none()
                         && !sig.scope.invalid[p]
                         && !sig.params.iter().any(|(_, t)| t.mentions(p))
