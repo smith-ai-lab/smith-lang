@@ -48,19 +48,22 @@ pub fn remove_counting(program: Program) -> (Program, usize) {
         .map(|f| {
             let (mut f, walks) = removed(f);
             most = most.max(walks);
-            while lookup::transform(&mut f, &mut data) {
-                let (next, _) = removed(f);
-                f = next;
-            }
-            for _ in 0..ifconvert::PASSES {
-                if !ifconvert::transform(&mut f) {
+            loop {
+                while lookup::transform(&mut f, &mut data) {
+                    let (next, _) = removed(f);
+                    f = next;
+                }
+                for _ in 0..ifconvert::PASSES {
+                    if !ifconvert::transform(&mut f) {
+                        break;
+                    }
+                    f = common::shared(f);
+                    let (next, _) = removed(f);
+                    f = next;
+                }
+                if !rotate::transform(&mut f) {
                     break;
                 }
-                f = common::shared(f);
-                let (next, _) = removed(f);
-                f = next;
-            }
-            if rotate::transform(&mut f) {
                 f = fold::folded(f);
                 f = common::shared(f);
                 let (next, _) = removed(f);
