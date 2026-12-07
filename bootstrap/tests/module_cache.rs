@@ -39,6 +39,10 @@ pub const ONCE: &[Test] = &[
         "value_param_templates_preserve_warnings_and_errors_across_cache",
         value_param_templates_preserve_warnings_and_errors_across_cache,
     ),
+    (
+        "inferred_top_level_values_round_trip_through_module_cache",
+        inferred_top_level_values_round_trip_through_module_cache,
+    ),
 ];
 
 const FIFTY_LINE_PROGRAM: &str = "\
@@ -714,4 +718,53 @@ fn main() {
     );
     assert_eq!(err_cold.stderr, err_uncached.stderr);
     assert_eq!(err_warm.stderr, err_uncached.stderr);
+}
+
+fn inferred_top_level_values_round_trip_through_module_cache() {
+    let dir = scratch::path("mod_cache_inferred_top_values");
+    let cache = scratch::path("mod_cache_inferred_top_values_dir");
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&cache);
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    let cache_str = cache.to_str().unwrap();
+
+    fs::write(
+        dir.join("project.smith"),
+        "use std.project (Package)\n\npackage = Package(name: \"calc\")\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("config.smith"),
+        "pub max_size = 1024\npub label = \"ok\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.smith"),
+        "\
+use config (max_size, label)
+use std.console (Console, print)
+
+fn main() <Console, Alloc> {
+  print(\"{label} {max_size}\")
+}
+",
+    )
+    .unwrap();
+
+    let run_cold = run_smith(&dir, &["run"], &[("SMITH_CACHE_DIR", cache_str)]);
+    assert!(
+        run_cold.status.success(),
+        "cold run failed: {}",
+        String::from_utf8_lossy(&run_cold.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_cold.stdout), "ok 1024\n");
+
+    let run_warm = run_smith(&dir, &["run"], &[("SMITH_CACHE_DIR", cache_str)]);
+    assert!(
+        run_warm.status.success(),
+        "warm run failed: {}",
+        String::from_utf8_lossy(&run_warm.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_warm.stdout), "ok 1024\n");
 }

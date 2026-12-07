@@ -630,6 +630,7 @@ struct Walk<'a> {
     wrapped: &'a HashMap<usize, (Ty, usize)>,
     call_trait_calls: &'a Map<usize, Ty>,
     device_calls: &'a Set<usize>,
+    top_value_names: &'a Map<usize, usize>,
     f: &'a Function,
     scope: &'a Scope,
     errors: &'a mut Vec<Error>,
@@ -734,6 +735,7 @@ pub(super) fn check(
     wrapped: &HashMap<usize, (Ty, usize)>,
     call_trait_calls: &Map<usize, Ty>,
     device_calls: &Set<usize>,
+    top_value_names: &Map<usize, usize>,
     (f, scope, params): (&Function, &Scope, &[(String, Ty)]),
     errors: &mut Vec<Error>,
     drops: &mut Drops,
@@ -744,6 +746,7 @@ pub(super) fn check(
         wrapped,
         call_trait_calls,
         device_calls,
+        top_value_names,
         f,
         scope,
         errors,
@@ -772,7 +775,7 @@ pub(super) fn check(
         unmarked: Vec::new(),
         marking: HashMap::new(),
     };
-    let flow = if f.result.is_some() {
+    let flow = if f.result.is_some() || crate::parser::value_name(&f.name).is_some() {
         Flow::Returned
     } else {
         Flow::Lend
@@ -810,10 +813,9 @@ impl<'a> Walk<'a> {
     /// that is no value, as the enum in `Pet.none` is not, is no place.
     fn place(&self, e: &Expr) -> Option<Path> {
         match e {
-            Expr::Name { name, .. } => self
-                .types
-                .contains_key(&addr(e))
-                .then(|| (name.clone(), Vec::new())),
+            Expr::Name { name, .. } => (self.types.contains_key(&addr(e))
+                && !self.top_value_names.contains_key(&addr(e)))
+            .then(|| (name.clone(), Vec::new())),
             Expr::Field { of, name, .. } => {
                 let (root, mut fields) = self.place(of)?;
                 fields.push(name.clone());
@@ -830,10 +832,9 @@ impl<'a> Walk<'a> {
     fn borrow_place(&self, e: &Expr) -> Option<Path> {
         fn go(walk: &Walk<'_>, e: &Expr) -> Option<(Path, bool)> {
             match e {
-                Expr::Name { name, .. } => walk
-                    .types
-                    .contains_key(&addr(e))
-                    .then(|| ((name.clone(), Vec::new()), false)),
+                Expr::Name { name, .. } => (walk.types.contains_key(&addr(e))
+                    && !walk.top_value_names.contains_key(&addr(e)))
+                .then(|| ((name.clone(), Vec::new()), false)),
                 Expr::Field { of, name, .. } => {
                     let (mut path, indexed) = go(walk, of)?;
                     if !indexed {
@@ -859,7 +860,9 @@ impl<'a> Walk<'a> {
     /// item of one, which a call gives away and does not make.
     fn written_place(&self, e: &Expr) -> bool {
         match e {
-            Expr::Name { .. } => self.types.contains_key(&addr(e)),
+            Expr::Name { .. } => {
+                self.types.contains_key(&addr(e)) && !self.top_value_names.contains_key(&addr(e))
+            }
             Expr::Field { of, .. } | Expr::Index { of, .. } => self.written_place(of),
             _ => false,
         }

@@ -7,8 +7,7 @@ built:
   - "structs with fields and defaults, reading a field, and assigning to a field of a `mut` with `=`"
   - "a struct that takes a whole number as a parameter, written `[n: Nat]` or `[n: Pos]`, which a type names with the number written out, as `Box[10]`, and whose name is a bound in the type of a field, as `0..n`, and a construction that leaves the number out, which takes it from the type it must give"
   - "a field whose type is a statement, which holds a proof, as [A struct that holds a proof](proof-fields.md) says"
-  - "a value at the top level of a file that states no type is refused, at its name, with the fix that writes the type its value has after the name"
-  - "a value at the top level of a file that states its type, worked out when the program is built from literals, structs, enums, tuples, lists, other top-level values, and calls of functions that carry no effect, and read by any function of the file with no call and no memory asked for; one that needs an effect or is defined by itself, an assignment to one, and a second definition of its name are refused at the name; not a value read by another module"
+  - "a value at the top level of a file, `x = e` or `x: T = e`, with optional `pub` for cross-module imports, inferring its type from `e` when `: T` is omitted (and refusing ambiguous initializers such as `xs = []`), worked out when the program is built from literals, structs, enums, tuples, lists, other top-level values, and calls of functions that carry no effect, and read with no call and no memory asked for; one that needs an effect or is defined by itself, an assignment to one, and a second definition of its name are refused at the name"
   - "a list or a slice at the top level whose elements hold a text or a list, as `keywords: List[str]`, on every target, read with no call and no memory asked for, and copied by a `push` to a list read from it"
 ---
 
@@ -171,13 +170,13 @@ A number that must not be zero is declared `[n: Pos]`. `Row[0]` is refused for `
 
 ## At the top level of a file
 
-A value may be defined at the top level of a file, outside every function, and it states its type, as every other definition at the top level does: a function states its parameters and result, a struct its fields. What is written at the top level is the contract, and what is inside a body is solved, so changing a value from `100` to `200` cannot change its type where it is read. Here `unit` is a `Rect` that any function of the file can read.
+A value may be defined at the top level of a file, outside every function. It may omit its type and infer it from its initializer, or state its type explicitly. Here `unit` is a `Rect` that any function of the file can read.
 
 ```
-unit: Rect = Rect(w: 1, h: 1)
+unit = Rect(w: 1, h: 1)
 ```
 
-A top-level value with no type is refused, at its name: `unit = Rect(w: 1, h: 1)` gives "a value at the top level states its type, and `unit` does not", with the fix that writes the type after the name, `unit: Rect = Rect(w: 1, h: 1)`. The fix names the type the value has.
+An initializer whose type is not known without an annotation, such as `xs = []`, is refused until its type is written (`xs: List[Nat] = []`). A top-level value may be marked `pub` so other modules can import it.
 
 A top-level value is fixed. It is worked out when the program is built and kept in the executable, so it costs nothing when the program starts, and it cannot be assigned, as no name that is not a `mut` can.
 
@@ -188,7 +187,7 @@ keywords: List[str] = ["fn", "if", "else", "loop", "match"]
 
 fn area(r: Rect) -> Int { r.w * r.h }
 
-unit_area: Int = area(unit)
+unit_area = area(unit)
 ```
 
 A top-level value that needs an effect is refused: one that prints, reads a file, or calls a function that carries `Diverge`. So is one that is defined by itself, directly or through another. What a program must do when it starts, it does in `main`, where its effects are in the signature. What a build must read from the project's files, a [build step](build-steps.md) reads.
@@ -204,6 +203,6 @@ A top-level value that needs an effect is refused: one that prints, reads a file
 | `s.a = e` | Replaces the field `a` of the `mut` `s` |
 | `struct S[n: Nat] { a: 0..n }` | A struct whose field has a bound that is a whole number the type names |
 | `S[10]` | The type of that struct for `n` as 10, which is no other type |
-| `x: T = e` at the top level | A fixed value, worked out when the program is built, from what carries no effect |
+| `x = e` or `x: T = e` at the top level | A fixed value, worked out when the program is built, from what carries no effect |
 
 Next: [Tuples](tuples.md)

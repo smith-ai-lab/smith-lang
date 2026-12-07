@@ -1,15 +1,15 @@
-//! A value at the top level of a file states its type, as every other
-//! definition there does, and one that does not is refused at its name, with
-//! the fix that writes the type its value has. One that states its type is
-//! worked out when the program is built: a function that reads it gets what
-//! the same expression written in its place gives, and a read asks the system
-//! for no memory and calls nothing. Assigning to one, a second definition of
-//! its name, one that needs an effect, and one that is defined by itself are
-//! each refused at the name.
+//! A value at the top level of a file may omit its type and infer it from its
+//! initializer, or state its type explicitly. It is worked out when the program
+//! is built: a function that reads it gets what the same expression written in
+//! its place gives, and a read asks the system for no memory and calls nothing.
+//! Ambiguous initializers (`xs = []`), assigning to a value, a second
+//! definition of its name, one that needs an effect, and one that is defined by
+//! itself are each refused.
 
 use smith::check;
 use smith::diag::{Error, Pos};
 use smith::lower;
+use smith::lower_project;
 use smith::scalar;
 
 use crate::Test;
@@ -19,12 +19,16 @@ use crate::targets;
 
 pub const ONCE: &[Test] = &[
     (
-        "a_value_at_the_top_level_that_states_no_type_is_refused_at_its_name_with_the_fix_that_writes_its_type",
-        a_value_at_the_top_level_that_states_no_type_is_refused_at_its_name_with_the_fix_that_writes_its_type,
+        "a_value_at_the_top_level_infers_its_type_when_omitted_and_accepts_explicit_type",
+        a_value_at_the_top_level_infers_its_type_when_omitted_and_accepts_explicit_type,
     ),
     (
-        "a_value_at_the_top_level_that_states_its_type_is_not_refused_for_stating_none",
-        a_value_at_the_top_level_that_states_its_type_is_not_refused_for_stating_none,
+        "inferred_top_level_values_cover_primitives_structs_tuples_enums_package_and_cross_module_pub",
+        inferred_top_level_values_cover_primitives_structs_tuples_enums_package_and_cross_module_pub,
+    ),
+    (
+        "ambiguous_or_cyclic_inferred_top_level_values_and_untyped_fn_are_refused",
+        ambiguous_or_cyclic_inferred_top_level_values_and_untyped_fn_are_refused,
     ),
     (
         "a_function_reads_a_value_at_the_top_level_that_another_value_and_a_function_make",
@@ -85,76 +89,171 @@ fn printed(source: &str) -> String {
     String::from_utf8(scalar::run(&program).stdout).unwrap()
 }
 
-/// What a top-level value may be given, the type it states, and the type the
-/// fix names where it states none.
-const VALUES: &[(&str, &str, &str)] = &[
-    ("100", "u64", "100..101"),
-    ("\"text\"", "str", "str"),
-    ("Rect(w: 1, h: 1)", "Rect", "Rect"),
-    ("[\"fn\", \"if\"]", "List[str]", "[2]str"),
-    ("area(Rect(w: 1, h: 1))", "u64", "u64"),
+/// What a top-level value may be given and an explicit type that holds it.
+const VALUES: &[(&str, &str)] = &[
+    ("100", "u64"),
+    ("\"text\"", "str"),
+    ("Rect(w: 1, h: 1)", "Rect"),
+    ("[\"fn\", \"if\"]", "List[str]"),
+    ("area(Rect(w: 1, h: 1))", "u64"),
 ];
 
-/// A file with one top-level value, written with or without its type, and a
-/// function that does not read it, and the place of its name.
-fn file(name: &str, value: &str, ty: Option<&str>, above: usize) -> (String, Pos) {
+/// A file with one top-level value, written with or without its type.
+fn file(name: &str, value: &str, ty: Option<&str>, above: usize) -> String {
     let mut out = String::from("\nstruct Rect {\n  w: u64\n  h: u64\n}\n\n");
     out += "fn area(r: Rect) -> u64 { r.w }\n\n";
     for i in 0..above {
         out += &format!("fn above{i}() -> u64 {{ {i} }}\n\n");
     }
-    let at = pos_after(&out);
     out += name;
     if let Some(ty) = ty {
         out += &format!(": {ty}");
     }
     out += &format!(" = {value}\n\nfn main() {{}}\n");
-    (out, at)
+    out
 }
 
-/// A value at the top level that states no type is one error, at its name, which
-/// says that a type is needed, names the value, and whose fix writes the type
-/// its value has after the name, whatever the value is and wherever it is in
-/// the file.
-fn a_value_at_the_top_level_that_states_no_type_is_refused_at_its_name_with_the_fix_that_writes_its_type()
- {
+/// A value at the top level parses and type-checks both when its type is
+/// omitted and when its type is stated explicitly.
+fn a_value_at_the_top_level_infers_its_type_when_omitted_and_accepts_explicit_type() {
     generate::check(
         7301,
         20,
         |g: &mut Gen| (g.below(VALUES.len()), g.below(3), g.below(2) == 0),
-        |(value, above, long)| {
-            let name = if *long { "unit_limit" } else { "limit" };
-            let (source, at) = file(name, VALUES[*value].0, None, *above);
+        |(value, above, explicit)| {
+            let ty = explicit.then_some(VALUES[*value].1);
+            let source = file("limit", VALUES[*value].0, ty, *above);
             let found = errors(&source);
-            let refused: Vec<&Error> = found.iter().filter(|e| e.message.contains("states its type")).collect();
-            assert_eq!(refused.len(), 1, "{found:?}\n{source}");
-            let e = refused[0];
-            assert_eq!(e.pos, at, "{e}\n{source}");
-            assert!(!e.unbuilt, "{e}");
-            assert!(e.message.contains(&format!("`{name}`")), "{e}");
-            let fix = e.fix.as_deref().expect("a fix");
-            assert!(fix.contains(&format!("{name}: {} = ", VALUES[*value].2)), "{fix}");
+            assert!(found.is_empty(), "{found:?}\n{source}");
         },
     );
 }
 
-/// A value at the top level that states its type is not refused for stating none.
-fn a_value_at_the_top_level_that_states_its_type_is_not_refused_for_stating_none() {
-    generate::check(
-        7302,
-        20,
-        |g: &mut Gen| (g.below(VALUES.len()), g.below(3)),
-        |(value, above)| {
-            let (source, _) = file("limit", VALUES[*value].0, Some(VALUES[*value].1), *above);
-            let found = errors(&source);
-            assert!(found.iter().all(|e| !e.message.contains("states its type")), "{found:?}\n{source}");
-        },
+/// Inferred top-level bindings work for str, ints, floats, structs, tuples,
+/// enums, `Package`, reverse-order dependencies, and `pub` cross-module imports
+/// (both listed, aliased, and qualified), while explicit annotations remain
+/// accepted.
+fn inferred_top_level_values_cover_primitives_structs_tuples_enums_package_and_cross_module_pub() {
+    let source = "\
+use std.console (Console, print)
+use std.project (Package)
+
+struct Vec2 {
+  x: f64
+  y: f64
+}
+
+enum Status {
+  ok
+  fail: u64
+}
+
+package = Package(name: \"calc\")
+explicit_pkg: Package = Package(name: \"calc\")
+max_size = 1024
+explicit_num: u64 = 10
+label = \"ok\"
+pi = 3.14
+origin = Vec2(x: 0.0, y: 0.0)
+pair = (7, \"hi\")
+status = Status.ok
+dep = base + 5
+base = 10
+
+fn main() <Console, Alloc> {
+  n: u64 = max_size
+  (p0, p1) = pair
+  print(\"{package.name} {explicit_pkg.name} {n} {explicit_num} {label} {pi} {origin.x} {p0} {p1} {dep}\")
+  match status {
+    .ok { print(\"status=ok\") }
+    .fail(code) { print(\"fail={code}\") }
+  }
+}
+";
+    assert_eq!(
+        printed(source),
+        "calc calc 1024 10 ok 3.14 0.0 7 hi 15\nstatus=ok\n"
+    );
+
+    let config = "\
+pub struct Vec2 {
+  pub x: f64
+  pub y: f64
+}
+
+pub max_size = 1024
+pub label = \"ok\"
+pub origin = Vec2(x: 1.5, y: 2.5)
+";
+    let main_src = "\
+use config
+use config (max_size as limit, label, origin)
+use std.console (Console, print)
+
+double_max = limit + config.max_size
+
+fn main() <Console, Alloc> {
+  print(\"{label} {limit} {config.max_size} {double_max} {origin.x} {origin.y} {config.label}\")
+}
+";
+    let program = lower_project(main_src.as_bytes(), &[("config", config)])
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let out = String::from_utf8(scalar::run(&program).stdout).unwrap();
+    assert_eq!(out, "ok 1024 1024 2048 1.5 2.5 ok\n");
+}
+
+/// Ambiguous initializers (`xs = []`, `opt = .none`), cyclic inferred bindings
+/// (`a = b; b = a`, `a = a`), and top-level `fn` declarations omitting
+/// parameter or return types are all refused cleanly.
+fn ambiguous_or_cyclic_inferred_top_level_values_and_untyped_fn_are_refused() {
+    let empty_list = "xs = []\n\nfn main() {}\n";
+    let found = errors(empty_list);
+    assert!(!found.is_empty(), "expected error for `xs = []`");
+    assert!(
+        found
+            .iter()
+            .any(|e| e.message.contains("type") || e.fix.as_deref().is_some_and(|f| f.contains("type"))),
+        "{found:?}"
+    );
+
+    let empty_opt = "opt = .none\n\nfn main() {}\n";
+    let found = errors(empty_opt);
+    assert!(!found.is_empty(), "expected error for `opt = .none`");
+
+    let cyclic_pair = "a = b\nb = a\n\nfn main() {}\n";
+    let found = errors(cyclic_pair);
+    assert!(!found.is_empty(), "expected error for cyclic `a = b; b = a`");
+    assert!(
+        found.iter().any(|e| e.message.contains("defined by itself")),
+        "{found:?}"
+    );
+
+    let cyclic_self = "a = a\n\nfn main() {}\n";
+    let found = errors(cyclic_self);
+    assert!(!found.is_empty(), "expected error for self-cyclic `a = a`");
+    assert!(
+        found.iter().any(|e| e.message.contains("defined by itself")),
+        "{found:?}"
+    );
+
+    // Top-level `fn` still requires explicit parameter and return types.
+    let untyped_param = "fn add(a, b: u64) -> u64 { a + b }\n\nfn main() {}\n";
+    assert!(
+        !errors(untyped_param).is_empty(),
+        "expected error for untyped fn parameter"
+    );
+
+    let untyped_return = "fn answer() { \"hi\" }\n\nfn main() { answer() }\n";
+    let found = errors(untyped_return);
+    assert!(
+        !found.is_empty(),
+        "expected error for fn omitting return type while returning a value"
     );
 }
 
 /// The program of the issue: a struct value, and a value a function makes of it.
 fn a_function_reads_a_value_at_the_top_level_that_another_value_and_a_function_make() {
-    let source = "use std.console (Console, print)\n\nstruct Rect {\n  w: 0..100\n  h: 0..100\n}\n\nunit: Rect = Rect(w: 1, h: 1)\n\nfn area(r: Rect) -> Int { r.w * r.h }\n\nunit_area: Int = area(unit)\n\nfn main() <Console, Alloc> {\n  print(\"{unit_area} {unit.w}\")\n}\n";
+    let source = "use std.console (Console, print)\n\nstruct Rect {\n  w: 0..100\n  h: 0..100\n}\n\nunit = Rect(w: 1, h: 1)\n\nfn area(r: Rect) -> Int { r.w * r.h }\n\nunit_area = area(unit)\n\nfn main() <Console, Alloc> {\n  print(\"{unit_area} {unit.w}\")\n}\n";
     assert_eq!(printed(source), "1 1\n");
 }
 
