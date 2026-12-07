@@ -163,6 +163,7 @@ impl Convert[(Vec3, f32), Vec4] {
 
 // Persistent fixed-size value residing in GPU memory.
 pub struct Buffer[T] {
+  handle: u64
   value: T
 }
 
@@ -171,7 +172,7 @@ without Copy for Buffer
 // Places a fixed-size value in GPU memory.
 pub fn upload[T](value: take T) -> Buffer[T] <Gpu> {
   with device(gpu)
-  Buffer(value: value)
+  Buffer(handle: 0, value: value)
 }
 
 // Reads a GPU buffer back to host memory.

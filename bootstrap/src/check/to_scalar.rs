@@ -342,6 +342,20 @@ struct Lowering<'a> {
     emit_swizzle_op: bool,
     /// Address of a `for` expression already captured by an enclosing reduction.
     skip_for_addr: Option<usize>,
+    /// True while lowering the body of an extracted GPU compute kernel, so
+    /// nested `sum(for k { ... })` / `mean(for k { ... })` contractions lower
+    /// directly to scalar accumulator loops without stack frames.
+    in_gpu_kernel: bool,
+    /// Monotonic kernel ID counter for embedded GPU compute kernels.
+    next_gpu_kernel_id: u32,
+    /// True while lowering the body of `std.gpu.run(mut buf) { ... }`, so
+    /// array-producing `for` kernels keep outputs resident in device memory.
+    in_gpu_run: bool,
+    /// Resident GPU buffer handle produced by the most recent `for` expression.
+    last_gpu_handle: Option<form::Value>,
+    /// Resident GPU buffer handles allocated inside the current `std.gpu.run`
+    /// scope that should be freed on exit if not retained as the new buffer.
+    gpu_run_temp_handles: Vec<form::Value>,
 }
 
 impl<'a> Lowering<'a> {
@@ -381,6 +395,11 @@ impl<'a> Lowering<'a> {
             gpu_graphics_pipelines: None,
             emit_swizzle_op: false,
             skip_for_addr: None,
+            in_gpu_kernel: false,
+            next_gpu_kernel_id: 0,
+            in_gpu_run: false,
+            last_gpu_handle: None,
+            gpu_run_temp_handles: Vec::new(),
         }
     }
 }
@@ -452,6 +471,8 @@ struct Out<'a> {
     /// The names of each function lowered in place whose array is read or
     /// assigned at an index, by the number of the function's name.
     homed: HashMap<u32, HashSet<String>>,
+    /// Resident GPU buffer handles (`u64`) for local array bindings inside `std.gpu.run`.
+    gpu_handles: HashMap<String, form::Value>,
 }
 
 /// A handler's number: one for each place a call of an effect's name is
@@ -775,6 +796,7 @@ impl<'a> Out<'a> {
             give_back: Vec::new(),
             roots: Vec::new(),
             homed: HashMap::new(),
+            gpu_handles: HashMap::new(),
         };
         out.new_block();
         out
@@ -1892,8 +1914,10 @@ impl<'a> Lowering<'a> {
                         matches!(value, Expr::Call(c) if crate::check::frames::is_frame_call(c));
                     let written = value;
                     self.last_comptime_fixed = None;
+                    self.last_gpu_handle = None;
                     let (ty, value) = self.expr(out, value, env);
                     let comptime_fixed = self.last_comptime_fixed.take();
+                    let gpu_handle = self.last_gpu_handle.take();
                     // What gives a function with a name is that function, whatever
                     // the call that gives it is lowered to.
                     let ty = match self.typed.types.get(&addr(written)).map(|t| t.subst(env)) {
@@ -1917,6 +1941,11 @@ impl<'a> Lowering<'a> {
                     match out.find(&key) {
                         Some(at) => out.assign(at, value),
                         None => out.define(&key, ty, value),
+                    }
+                    if let Some(h) = gpu_handle {
+                        out.gpu_handles.insert(key.to_string(), h);
+                    } else {
+                        out.gpu_handles.remove(key.as_ref());
                     }
                     if func.is_some() {
                         let at = out.find(&key).expect("defined");
@@ -2302,116 +2331,116 @@ impl<'a> Lowering<'a> {
             Expr::Call(call) if self.compares_mixed(call, env) => {
                 self.compare_mixed(out, call, env)
             }
-            Expr::Call(call) => match self.callee_after_through(out, call, env) {
-                Callee::Env(s, args) => {
-                    let values = self.held_values(out, call, s);
-                    self.call_env(out, call, (s, args), values, env)
-                }
-                Callee::Construct(s, args) => {
-                    let inner = args.clone();
-                    let values = self.construction(out, call, s, env, &inner);
-                    let ty = Ty::Struct(s, args);
-                    let values = self.close(out, &ty, values);
-                    (ty, values)
-                }
-                Callee::Case(k) => {
-                    let ty = typed.type_of(expr, env);
-                    let payload = call.args.first().map(|a| &a.value);
-                    let values = self.case(out, &ty, k, payload, env);
-                    (ty, values)
-                }
-                Callee::Eprint => {
-                    let stream = form::Stream::Stderr;
-                    let (_, text) = self.expr(out, &call.args[0].value, env);
-                    let newline = self.text(out, b"\n");
-                    for args in [text, newline] {
+            Expr::Call(call) => {
+                match self.callee_after_through(out, call, env) {
+                    Callee::Env(s, args) => {
+                        let values = self.held_values(out, call, s);
+                        self.call_env(out, call, (s, args), values, env)
+                    }
+                    Callee::Construct(s, args) => {
+                        let inner = args.clone();
+                        let values = self.construction(out, call, s, env, &inner);
+                        let ty = Ty::Struct(s, args);
+                        let values = self.close(out, &ty, values);
+                        (ty, values)
+                    }
+                    Callee::Case(k) => {
+                        let ty = typed.type_of(expr, env);
+                        let payload = call.args.first().map(|a| &a.value);
+                        let values = self.case(out, &ty, k, payload, env);
+                        (ty, values)
+                    }
+                    Callee::Eprint => {
+                        let stream = form::Stream::Stderr;
+                        let (_, text) = self.expr(out, &call.args[0].value, env);
+                        let newline = self.text(out, b"\n");
+                        for args in [text, newline] {
+                            out.emit(
+                                form::Op::System {
+                                    call: form::System::Write(stream),
+                                    args,
+                                },
+                                Vec::new(),
+                            );
+                        }
+                        (Ty::Nothing, Vec::new())
+                    }
+                    Callee::End => {
+                        let (_, status) = self.expr(out, &call.args[0].value, env);
                         out.emit(
                             form::Op::System {
-                                call: form::System::Write(stream),
-                                args,
+                                call: form::System::Exit,
+                                args: status,
                             },
                             Vec::new(),
                         );
+                        (Ty::Nothing, Vec::new())
                     }
-                    (Ty::Nothing, Vec::new())
-                }
-                Callee::End => {
-                    let (_, status) = self.expr(out, &call.args[0].value, env);
-                    out.emit(
-                        form::Op::System {
-                            call: form::System::Exit,
-                            args: status,
-                        },
-                        Vec::new(),
-                    );
-                    (Ty::Nothing, Vec::new())
-                }
-                Callee::Push => self.push(out, call, env),
-                Callee::Freeze => self.freeze(out, expr, call, env),
-                Callee::WithCapacity => self.with_capacity(out, expr, call, env),
-                Callee::Utf8 => self.utf8(out, expr, call, env),
-                Callee::Boundary => unreachable!("a fact is never computed"),
-                Callee::Narrow(narrowing) => self.narrow_call(out, expr, call, narrowing, env),
-                Callee::Float => self.float_call(out, expr, call, env),
-                Callee::Reduction => self.reduction_call(out, call, env),
-                Callee::Value => self.call_value(out, call, env),
-                Callee::Handle(effect) => self.handle(out, expr, call, effect, env),
-                Callee::Arena => self.arena(out, expr, call, env),
-                Callee::Device => self.device(out, expr, call, env),
-                Callee::Unknown => {
-                    if code::is_code_expr(call) || code::is_run_expr(call) {
-                        self.errors.push(Error::new(
+                    Callee::Push => self.push(out, call, env),
+                    Callee::Freeze => self.freeze(out, expr, call, env),
+                    Callee::WithCapacity => self.with_capacity(out, expr, call, env),
+                    Callee::Utf8 => self.utf8(out, expr, call, env),
+                    Callee::Boundary => unreachable!("a fact is never computed"),
+                    Callee::Narrow(narrowing) => self.narrow_call(out, expr, call, narrowing, env),
+                    Callee::Float => self.float_call(out, expr, call, env),
+                    Callee::Reduction => self.reduction_call(out, call, env),
+                    Callee::Value => self.call_value(out, call, env),
+                    Callee::Handle(effect) => self.handle(out, expr, call, effect, env),
+                    Callee::Arena => self.arena(out, expr, call, env),
+                    Callee::Device => self.device(out, expr, call, env),
+                    Callee::Unknown => {
+                        if code::is_code_expr(call) || code::is_run_expr(call) {
+                            self.errors.push(Error::new(
                             call.pos,
                             "`code { ... }` and `run(...)` can only be evaluated at compile time inside a function over code",
                         ));
-                        let ty = self.typed.type_of(expr, env);
-                        let vals = self
-                            .scalars(&ty)
-                            .into_iter()
-                            .map(|t| out.constant(top_values::zero(t), t))
-                            .collect();
-                        (ty, vals)
-                    } else {
-                        unreachable!("checked")
+                            let ty = self.typed.type_of(expr, env);
+                            let vals = self
+                                .scalars(&ty)
+                                .into_iter()
+                                .map(|t| out.constant(top_values::zero(t), t))
+                                .collect();
+                            (ty, vals)
+                        } else {
+                            unreachable!("checked")
+                        }
                     }
-                }
-                Callee::Intrinsic => self.intrinsic_call(out, expr, call, env),
-                Callee::Kernel => self.kernel_call(out, expr, call, env),
-                Callee::Frames(kind) => self.frames_call(out, expr, call, kind, env),
-                Callee::Run(instance, _)
-                    if !matches!(instance.template, Template::Given(..))
-                        && numbers_and_operators::number_function(
-                            defs.view(instance.template).f,
+                    Callee::Intrinsic => self.intrinsic_call(out, expr, call, env),
+                    Callee::Kernel => self.kernel_call(out, expr, call, env),
+                    Callee::Frames(kind) => self.frames_call(out, expr, call, kind, env),
+                    Callee::Run(instance, _)
+                        if !matches!(instance.template, Template::Given(..))
+                            && numbers_and_operators::number_function(
+                                defs.view(instance.template).f,
+                            )
+                            .is_some() =>
+                    {
+                        let f = defs.view(instance.template).f;
+                        let named = numbers_and_operators::number_function(f).expect("checked");
+                        let places = params_of(
+                            &defs.params(instance.template),
+                            defs.by_position(instance.template),
+                            &call.args,
                         )
-                        .is_some() =>
-                {
-                    let f = defs.view(instance.template).f;
-                    let named = numbers_and_operators::number_function(f).expect("checked");
-                    let places = params_of(
-                        &defs.params(instance.template),
-                        defs.by_position(instance.template),
-                        &call.args,
-                    )
-                    .expect("checked");
-                    self.number_call(out, expr, call, named, &places, env)
-                }
-                Callee::Run(instance, gives)
-                    if matches!(instance.template, Template::Free(f)
+                        .expect("checked");
+                        self.number_call(out, expr, call, named, &places, env)
+                    }
+                    Callee::Run(instance, gives)
+                        if matches!(instance.template, Template::Free(f)
                         if crate::parser::value_name(&defs.file.functions[f].name).is_some()) =>
-                {
-                    self.read_value(out, &instance, &gives)
-                }
-                Callee::Run(instance, gives) if defs.is_operation_of(&instance) => {
-                    self.operation_call(out, call, instance, gives, env)
-                }
-                Callee::Run(instance, gives)
-                    if (defs.params(instance.template).iter()).any(|(_, t)| {
-                        let t = t.subst(&instance.args);
-                        t.holds_fn() && !defs.is_proof_ty(&t)
-                    }) =>
-                {
-                    let gpu_fn_name =
-                        match instance.template {
+                    {
+                        self.read_value(out, &instance, &gives)
+                    }
+                    Callee::Run(instance, gives) if defs.is_operation_of(&instance) => {
+                        self.operation_call(out, call, instance, gives, env)
+                    }
+                    Callee::Run(instance, gives)
+                        if (defs.params(instance.template).iter()).any(|(_, t)| {
+                            let t = t.subst(&instance.args);
+                            t.holds_fn() && !defs.is_proof_ty(&t)
+                        }) =>
+                    {
+                        let gpu_fn_name = match instance.template {
                             Template::Free(f) => {
                                 let func = &defs.file.functions[f];
                                 if defs.file.modules.iter().any(|(n, label)| {
@@ -2424,101 +2453,135 @@ impl<'a> Lowering<'a> {
                             }
                             _ => None,
                         };
-                    let is_gpu_run = gpu_fn_name == Some("run");
-                    if gpu_fn_name == Some("pipeline")
-                        && self.gpu_graphics_pipelines.is_some()
-                        && let Some(spec) =
-                            self.extract_graphics_pipeline(out, call, &instance, env)
-                        && let Some(pipelines) = self.gpu_graphics_pipelines.as_mut()
-                    {
-                        pipelines.push(spec);
-                    }
-                    if is_gpu_run {
-                        self.in_device += 1;
-                    }
-                    let res = self.in_place(out, call, instance, gives, env);
-                    if is_gpu_run {
-                        self.in_device -= 1;
-                    }
-                    res
-                }
-                Callee::Run(instance, gives) => {
-                    let inner = typed.env_of(&Callee::Run(instance.clone(), gives.clone()));
-                    let params = defs.params(instance.template);
-                    // `Function.call` of a function that carries an effect a
-                    // handler answers calls the function here, under the
-                    // handlers in force, and not through a function of its
-                    // own that has none.
-                    let prepared = match self.handled_function_call(out, &instance) {
-                        Some(f) => self.copy_for(
-                            out,
-                            &Instance {
-                                template: Template::Free(f),
-                                args: Vec::new(),
-                            },
-                        ),
-                        None => self.copy_for(out, &instance),
-                    };
-                    // Arguments are worked out in the order they are
-                    // written, and then passed in the order of the
-                    // parameters.
-                    let mut args: Vec<Vec<form::Value>> = vec![Vec::new(); params.len()];
-                    for (arg, at) in call.args.iter().zip(
-                        params_of(&params, defs.by_position(instance.template), &call.args)
-                            .expect("checked"),
-                    ) {
-                        let param = params[at].1.subst(&instance.args);
-                        args[at] = self.passed(out, &arg.value, &param, env);
-                    }
-                    // Then the defaults it leaves out, in the order of the
-                    // parameters, as if they were written after the rest.
-                    for (at, default) in defs.left_out(call) {
-                        args[at] = self.expr(out, default, &inner).1;
-                    }
-                    let results = self.finish_call(out, prepared, args.concat(), &gives);
-                    (gives, results)
-                }
-                Callee::CallTrait(instance, gives) => {
-                    let params = defs.params(instance.template);
-                    let prepared = self.copy_for(out, &instance);
-                    let receiver_values = match (self.through_values.take(), &call.qualifier) {
-                        (Some((_, values)), _) => values,
-                        (None, Some((q, _))) => {
-                            let at = out.find(q).expect("checked");
-                            let ty = out.names()[at].ty.clone();
-                            let values = out.read(at);
-                            let values = self.open(out, &ty, &values);
-                            let (start, size) =
-                                self.offset(&ty, &[(call.callee.clone(), call.name_pos)]);
-                            values[start..start + size].to_vec()
+                        let is_gpu_run = gpu_fn_name == Some("run");
+                        if gpu_fn_name == Some("pipeline")
+                            && self.gpu_graphics_pipelines.is_some()
+                            && let Some(spec) =
+                                self.extract_graphics_pipeline(out, call, &instance, env)
+                            && let Some(pipelines) = self.gpu_graphics_pipelines.as_mut()
+                        {
+                            pipelines.push(spec);
                         }
-                        (None, None) => {
-                            let at = out.find(&call.callee).expect("checked");
-                            out.read(at)
+                        if is_gpu_run
+                            && !self.in_comptime
+                            && let Some(res) = self.gpu_run_call(out, call, &instance, &gives, env)
+                        {
+                            return res;
                         }
-                    };
-                    let param_arg = params[1].1.subst(&instance.args);
-                    let mut arg_values = Vec::new();
-                    match call.args.as_slice() {
-                        [] => {}
-                        [one] => {
-                            arg_values = self.passed(out, &one.value, &param_arg, env);
+                        if is_gpu_run {
+                            self.in_device += 1;
                         }
-                        many => {
-                            let Ty::Tuple(item_tys) = &param_arg else {
-                                unreachable!("checked");
-                            };
-                            for (arg, item_ty) in many.iter().zip(item_tys) {
-                                arg_values.extend(self.passed(out, &arg.value, item_ty, env));
+                        let res = self.in_place(out, call, instance, gives, env);
+                        if is_gpu_run {
+                            self.in_device -= 1;
+                        }
+                        res
+                    }
+                    Callee::Run(instance, gives) => {
+                        let gpu_fn_name = match instance.template {
+                            Template::Free(f) => {
+                                let func = &defs.file.functions[f];
+                                if defs.file.modules.iter().any(|(n, label)| {
+                                    *n == module_of(func.pos) && label == "std.gpu"
+                                }) {
+                                    Some(func.name.as_str())
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if !self.in_comptime {
+                            if gpu_fn_name == Some("upload")
+                                && let Some(res) =
+                                    self.gpu_upload_call(out, call, &instance, &gives, env)
+                            {
+                                return res;
+                            }
+                            if gpu_fn_name == Some("download")
+                                && let Some(res) =
+                                    self.gpu_download_call(out, call, &instance, &gives, env)
+                            {
+                                return res;
                             }
                         }
+                        let inner = typed.env_of(&Callee::Run(instance.clone(), gives.clone()));
+                        let params = defs.params(instance.template);
+                        // `Function.call` of a function that carries an effect a
+                        // handler answers calls the function here, under the
+                        // handlers in force, and not through a function of its
+                        // own that has none.
+                        let prepared = match self.handled_function_call(out, &instance) {
+                            Some(f) => self.copy_for(
+                                out,
+                                &Instance {
+                                    template: Template::Free(f),
+                                    args: Vec::new(),
+                                },
+                            ),
+                            None => self.copy_for(out, &instance),
+                        };
+                        // Arguments are worked out in the order they are
+                        // written, and then passed in the order of the
+                        // parameters.
+                        let mut args: Vec<Vec<form::Value>> = vec![Vec::new(); params.len()];
+                        for (arg, at) in call.args.iter().zip(
+                            params_of(&params, defs.by_position(instance.template), &call.args)
+                                .expect("checked"),
+                        ) {
+                            let param = params[at].1.subst(&instance.args);
+                            args[at] = self.passed(out, &arg.value, &param, env);
+                        }
+                        // Then the defaults it leaves out, in the order of the
+                        // parameters, as if they were written after the rest.
+                        for (at, default) in defs.left_out(call) {
+                            args[at] = self.expr(out, default, &inner).1;
+                        }
+                        let results = self.finish_call(out, prepared, args.concat(), &gives);
+                        (gives, results)
                     }
-                    let mut all_args = receiver_values;
-                    all_args.extend(arg_values);
-                    let results = self.finish_call(out, prepared, all_args, &gives);
-                    (gives, results)
+                    Callee::CallTrait(instance, gives) => {
+                        let params = defs.params(instance.template);
+                        let prepared = self.copy_for(out, &instance);
+                        let receiver_values = match (self.through_values.take(), &call.qualifier) {
+                            (Some((_, values)), _) => values,
+                            (None, Some((q, _))) => {
+                                let at = out.find(q).expect("checked");
+                                let ty = out.names()[at].ty.clone();
+                                let values = out.read(at);
+                                let values = self.open(out, &ty, &values);
+                                let (start, size) =
+                                    self.offset(&ty, &[(call.callee.clone(), call.name_pos)]);
+                                values[start..start + size].to_vec()
+                            }
+                            (None, None) => {
+                                let at = out.find(&call.callee).expect("checked");
+                                out.read(at)
+                            }
+                        };
+                        let param_arg = params[1].1.subst(&instance.args);
+                        let mut arg_values = Vec::new();
+                        match call.args.as_slice() {
+                            [] => {}
+                            [one] => {
+                                arg_values = self.passed(out, &one.value, &param_arg, env);
+                            }
+                            many => {
+                                let Ty::Tuple(item_tys) = &param_arg else {
+                                    unreachable!("checked");
+                                };
+                                for (arg, item_ty) in many.iter().zip(item_tys) {
+                                    arg_values.extend(self.passed(out, &arg.value, item_ty, env));
+                                }
+                            }
+                        }
+                        let mut all_args = receiver_values;
+                        all_args.extend(arg_values);
+                        let results = self.finish_call(out, prepared, all_args, &gives);
+                        (gives, results)
+                    }
                 }
-            },
+            }
             Expr::Field { of, name, .. } => self.field_expr(out, expr, of, name, env),
             Expr::Case { name, payload, .. } => {
                 let ty = typed.type_of(expr, env);

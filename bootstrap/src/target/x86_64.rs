@@ -1334,6 +1334,8 @@ pub trait System {
                     | Raw::CloseQueue
                     | Raw::FetchSend
                     | Raw::FetchTake
+                    | Raw::GpuRead
+                    | Raw::GpuWrite
             ),
             "a target that has no such call refuses the program before it is built"
         );

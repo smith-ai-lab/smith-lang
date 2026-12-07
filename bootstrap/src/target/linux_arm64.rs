@@ -191,6 +191,8 @@ impl System for Linux {
             Raw::ProcessRead => 63,
             Raw::ProcessWrite => 64,
             Raw::ProcessClose => 57,
+            Raw::GpuRead => 63,
+            Raw::GpuWrite => 64,
         };
         asm.mov_w(X8, number);
         asm.svc();

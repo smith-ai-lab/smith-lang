@@ -1929,11 +1929,10 @@ fn emit_scalar_body_multi(
         };
     }
 
-    // Multi-block structured CFG lowering (e.g. `if`/`else` diamonds).
-    // Normalize the CFG so it is acyclic, has a single return block, and every
-    // selection header has a unique merge block (SPIR-V 1.3 §2.11.1).
-    let norm = normalize_selection_cfg(func)?;
-    let order = topo_order(&norm)?;
+    // Multi-block structured CFG lowering (selection diamonds and natural loops).
+    let cfg = analyze_structured_cfg(func)?;
+    let norm = &cfg.func;
+    let order = &cfg.order;
 
     // Pre-allocate a SPIR-V label for each reachable block in `norm`.
     let block_labels: Vec<u32> = (0..norm.blocks.len()).map(|_| e.fresh()).collect();
@@ -1947,7 +1946,7 @@ fn emit_scalar_body_multi(
 
     // Pre-allocate SPIR-V IDs for all block parameters (for OpPhi).
     let mut phi_ids: HashMap<(usize, usize), (u32, SpirvTy)> = HashMap::new();
-    for &bi in &order {
+    for &bi in order {
         if bi == 0 {
             continue;
         }
@@ -1962,7 +1961,7 @@ fn emit_scalar_body_multi(
     // Collect incoming edges per reachable target block.
     let reachable_set: HashSet<usize> = order.iter().copied().collect();
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); norm.blocks.len()];
-    for &bi in &order {
+    for &bi in order {
         match &norm.blocks[bi].end {
             End::Jump(j) if reachable_set.contains(&j.block) => preds[j.block].push(bi),
             End::Switch { jumps, .. } => {
@@ -1980,16 +1979,16 @@ fn emit_scalar_body_multi(
     // Branch from caller block into block 0.
     Emitter::emit_inst(out, OP_BRANCH, &[block_labels[0]]);
 
-    // Emit blocks in topological order, coercing edge arguments to each target's OpPhi type.
+    // Emit blocks in RPO order, coercing edge arguments to each target's OpPhi type.
     let mut block_streams: Vec<Vec<u32>> = vec![Vec::new(); norm.blocks.len()];
     let mut emitted_edge_vals: HashMap<(usize, usize), Vec<u32>> = HashMap::new();
     let mut final_ret: Option<Vec<(u32, SpirvTy)>> = None;
 
-    for &bi in &order {
+    for &bi in order {
         let blk = &norm.blocks[bi];
         let stream = &mut block_streams[bi];
         for inst in &blk.instructions {
-            emit_scalar_inst(e, stream, &norm, inst, &mut vals, all_buffers, buffer_vars)?;
+            emit_scalar_inst(e, stream, norm, inst, &mut vals, all_buffers, buffer_vars)?;
         }
         match &blk.end {
             End::Jump(j) => {
@@ -2013,10 +2012,27 @@ fn emit_scalar_body_multi(
                     let cond_bool = ensure_bool(e, stream, cond_id, cond_ty);
                     // In Smith's scalar IR, Switch jumps[0] is taken when on == 0 (false)
                     // and jumps[1] when on == 1 (true).
-                    let targets = [jumps[1].block, jumps[0].block];
-                    let merge_block = find_selection_merge(&norm, &targets)
-                        .ok_or_else(|| "cannot find selection merge block".to_string())?;
-                    Emitter::emit_inst(stream, OP_SELECTION_MERGE, &[block_labels[merge_block], 0]);
+                    if let Some(loop_info) = cfg.loops.get(&bi) {
+                        Emitter::emit_inst(
+                            stream,
+                            OP_LOOP_MERGE,
+                            &[
+                                block_labels[loop_info.merge],
+                                block_labels[loop_info.latch],
+                                0,
+                            ],
+                        );
+                    } else {
+                        let targets = [jumps[1].block, jumps[0].block];
+                        let merge_block =
+                            find_selection_merge_acyclic(norm, &targets, &cfg.back_edges)
+                                .ok_or_else(|| "cannot find selection merge block".to_string())?;
+                        Emitter::emit_inst(
+                            stream,
+                            OP_SELECTION_MERGE,
+                            &[block_labels[merge_block], 0],
+                        );
+                    }
                     Emitter::emit_inst(
                         stream,
                         OP_BRANCH_CONDITIONAL,
@@ -2030,7 +2046,7 @@ fn emit_scalar_body_multi(
                     let (sel_id, sel_ty) = expect_ssa(&vals, *on)?;
                     let sel_u32 = ensure_u32(e, stream, sel_id, sel_ty);
                     let targets: Vec<usize> = jumps.iter().map(|j| j.block).collect();
-                    let merge_block = find_selection_merge(&norm, &targets)
+                    let merge_block = find_selection_merge_acyclic(norm, &targets, &cfg.back_edges)
                         .ok_or_else(|| "cannot find selection merge block".to_string())?;
                     Emitter::emit_inst(stream, OP_SELECTION_MERGE, &[block_labels[merge_block], 0]);
                     let mut switch_words = vec![sel_u32, block_labels[jumps[0].block]];
@@ -2051,8 +2067,8 @@ fn emit_scalar_body_multi(
         }
     }
 
-    // Stitch blocks together in topological order with OpLabel + OpPhi + body.
-    for &bi in &order {
+    // Stitch blocks together in RPO order with OpLabel + OpPhi + body.
+    for &bi in order {
         let blk = &norm.blocks[bi];
         Emitter::emit_inst(out, OP_LABEL, &[block_labels[bi]]);
         if bi > 0 {
@@ -2099,66 +2115,126 @@ fn coerce_edge_args(
     Ok(out)
 }
 
-/// Returns reachable blocks in topological order from block 0, or an error if the
-/// CFG contains any cycle (loop).
-pub(super) fn topo_order(func: &Function) -> Result<Vec<usize>, String> {
-    // 0 = unvisited, 1 = visiting (on stack), 2 = visited.
-    let mut state = vec![0u8; func.blocks.len()];
-    let mut post = Vec::with_capacity(func.blocks.len());
-    fn dfs(
-        func: &Function,
-        u: usize,
-        state: &mut [u8],
-        post: &mut Vec<usize>,
-    ) -> Result<(), String> {
-        state[u] = 1;
-        match &func.blocks[u].end {
-            End::Jump(j) => {
-                if state[j.block] == 1 {
-                    return Err(
-                        "loops inside GPU compute kernel bodies are not supported yet".to_string(),
-                    );
-                }
-                if state[j.block] == 0 {
-                    dfs(func, j.block, state, post)?;
-                }
-            }
-            End::Switch { jumps, .. } => {
-                for j in jumps {
-                    if state[j.block] == 1 {
-                        return Err(
-                            "loops inside GPU compute kernel bodies are not supported yet"
-                                .to_string(),
-                        );
-                    }
-                    if state[j.block] == 0 {
-                        dfs(func, j.block, state, post)?;
-                    }
-                }
-            }
-            End::Return(_) => {}
-        }
-        state[u] = 2;
-        post.push(u);
-        Ok(())
-    }
-    dfs(func, 0, &mut state, &mut post)?;
-    post.reverse();
-    Ok(post)
+/// Metadata for a natural structured loop in a GPU kernel/shader CFG.
+#[derive(Clone, Debug)]
+pub(super) struct LoopInfo {
+    /// Loop header block (dominates every block in the loop).
+    pub header: usize,
+    /// Single latch block whose back-edge returns to `header` (SPIR-V continue target).
+    pub latch: usize,
+    /// First block inside the loop body.
+    pub body_entry: usize,
+    /// Unique exit/merge block immediately after the loop.
+    pub merge: usize,
+    /// True if `header`'s `Switch` exits on case 0 (`on == 0`) and enters `body_entry` on case 1.
+    pub exit_on_zero: bool,
+    /// All blocks belonging to this loop (including `header` and `latch`, excluding `merge`).
+    pub body_blocks: HashSet<usize>,
 }
 
-/// Normalizes an acyclic multi-block scalar function so that:
-/// 1. It has a single `End::Return` block.
-/// 2. No two `End::Switch` selection headers share the same merge block
-///    (inserting unique trampoline merge blocks where nested `if/else` would
-///    otherwise share an outer merge block, per SPIR-V 1.3 §2.11.1).
-pub(super) fn normalize_selection_cfg(func: &Function) -> Result<Function, String> {
-    // Reject cycles up front.
-    let _ = topo_order(func)?;
+/// Normalized structured CFG supporting both selections (`if`/`else`/`switch`)
+/// and natural loops (`sum(for k { ... })`, `loop`), shared by SPIR-V and MSL.
+pub(super) struct StructuredCfg {
+    pub func: Function,
+    pub order: Vec<usize>,
+    pub loops: HashMap<usize, LoopInfo>,
+    pub back_edges: HashSet<(usize, usize)>,
+}
+
+fn block_successors(blk: &scalar::Block) -> Vec<usize> {
+    match &blk.end {
+        End::Jump(j) => vec![j.block],
+        End::Switch { jumps, .. } => {
+            let mut out = Vec::with_capacity(jumps.len());
+            for j in jumps {
+                if !out.contains(&j.block) {
+                    out.push(j.block);
+                }
+            }
+            out
+        }
+        End::Return(_) => Vec::new(),
+    }
+}
+
+fn compute_dominators(func: &Function, reachable: &[usize]) -> HashMap<usize, HashSet<usize>> {
+    let all: HashSet<usize> = reachable.iter().copied().collect();
+    let mut preds: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &b in reachable {
+        preds.entry(b).or_default();
+        for s in block_successors(&func.blocks[b]) {
+            if all.contains(&s) {
+                preds.entry(s).or_default().push(b);
+            }
+        }
+    }
+    let mut dom: HashMap<usize, HashSet<usize>> = HashMap::new();
+    for &b in reachable {
+        if b == 0 {
+            let mut s = HashSet::new();
+            s.insert(0);
+            dom.insert(0, s);
+        } else {
+            dom.insert(b, all.clone());
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in reachable {
+            if b == 0 {
+                continue;
+            }
+            let ps = &preds[&b];
+            if ps.is_empty() {
+                continue;
+            }
+            let mut new_set = dom[&ps[0]].clone();
+            for &p in &ps[1..] {
+                let dp = &dom[&p];
+                new_set.retain(|x| dp.contains(x));
+            }
+            new_set.insert(b);
+            if new_set != dom[&b] {
+                dom.insert(b, new_set);
+                changed = true;
+            }
+        }
+    }
+    dom
+}
+
+fn natural_loop_body(func: &Function, header: usize, latch: usize) -> HashSet<usize> {
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+    for (u, blk) in func.blocks.iter().enumerate() {
+        for s in block_successors(blk) {
+            preds[s].push(u);
+        }
+    }
+    let mut body = HashSet::new();
+    body.insert(header);
+    if latch != header {
+        body.insert(latch);
+        let mut stack = vec![latch];
+        while let Some(u) = stack.pop() {
+            for &p in &preds[u] {
+                if body.insert(p) {
+                    stack.push(p);
+                }
+            }
+        }
+    }
+    body
+}
+
+/// Analyzes and normalizes a multi-block scalar function into a structured CFG
+/// supporting both selections and natural reducible loops. Rejects irreducible
+/// cycles cleanly.
+pub(super) fn analyze_structured_cfg(func: &Function) -> Result<StructuredCfg, String> {
     let mut f = func.clone();
 
-    // Unify multiple Return blocks into a single return block so every selection
-    // has a concrete merge block in `f.blocks`.
+    // 1. Unify multiple Return blocks into a single return block so every
+    //    selection has a concrete merge block in `f.blocks`.
     let ret_blocks: Vec<usize> = f
         .blocks
         .iter()
@@ -2197,11 +2273,143 @@ pub(super) fn normalize_selection_cfg(func: &Function) -> Result<Function, Strin
         }
     }
 
-    // Walk selection headers in topological order and insert a unique trampoline
-    // merge block whenever an inner selection would share an already-claimed merge block.
-    let mut claimed_merges: HashSet<usize> = HashSet::new();
-    let order = topo_order(&f)?;
-    for bi in order {
+    // 2. Discover reachable blocks and cycle edges via DFS.
+    let mut state = vec![0u8; f.blocks.len()];
+    let mut reachable = Vec::new();
+    let mut cycle_edges: Vec<(usize, usize)> = Vec::new();
+    fn dfs_cycles(
+        f: &Function,
+        u: usize,
+        state: &mut [u8],
+        reachable: &mut Vec<usize>,
+        cycle_edges: &mut Vec<(usize, usize)>,
+    ) {
+        state[u] = 1;
+        reachable.push(u);
+        for s in block_successors(&f.blocks[u]) {
+            if state[s] == 1 {
+                cycle_edges.push((u, s));
+            } else if state[s] == 0 {
+                dfs_cycles(f, s, state, reachable, cycle_edges);
+            }
+        }
+        state[u] = 2;
+    }
+    dfs_cycles(&f, 0, &mut state, &mut reachable, &mut cycle_edges);
+
+    // 3. Classify cycle edges using dominators: natural back-edges vs irreducible.
+    let dom = compute_dominators(&f, &reachable);
+    let mut header_latches: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (u, h) in cycle_edges {
+        if dom.get(&u).is_some_and(|d| d.contains(&h)) {
+            header_latches.entry(h).or_default().push(u);
+        } else {
+            return Err(
+                "irreducible loop inside GPU compute kernel body is not supported".to_string(),
+            );
+        }
+    }
+
+    // 4. Normalize each natural loop to have a single latch block != header,
+    //    and identify its body_entry and unique merge/exit block.
+    let mut loops: HashMap<usize, LoopInfo> = HashMap::new();
+    let mut back_edges: HashSet<(usize, usize)> = HashSet::new();
+    let mut headers: Vec<usize> = header_latches.keys().copied().collect();
+    headers.sort_unstable();
+
+    for h in headers {
+        let latches = &header_latches[&h];
+        let latch = if latches.len() == 1 && latches[0] != h {
+            latches[0]
+        } else {
+            // Insert a dedicated latch block forwarding `h`'s block params to `h`.
+            let param_tys: Vec<Type> = f.blocks[h].params.iter().map(|p| f.types[p.0]).collect();
+            let mut latch_params = Vec::with_capacity(param_tys.len());
+            for ty in param_tys {
+                let v = Value(f.types.len());
+                f.types.push(ty);
+                latch_params.push(v);
+            }
+            let synth_latch = f.blocks.len();
+            f.blocks.push(scalar::Block {
+                params: latch_params.clone(),
+                instructions: Vec::new(),
+                end: End::Jump(scalar::Jump {
+                    block: h,
+                    args: latch_params,
+                }),
+            });
+            for &u in latches {
+                match &mut f.blocks[u].end {
+                    End::Jump(j) if j.block == h => j.block = synth_latch,
+                    End::Switch { jumps, .. } => {
+                        for j in jumps {
+                            if j.block == h {
+                                j.block = synth_latch;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            synth_latch
+        };
+
+        let body_blocks = natural_loop_body(&f, h, latch);
+        let End::Switch { jumps, .. } = &f.blocks[h].end else {
+            return Err("unstructured loop header in GPU compute kernel body".to_string());
+        };
+        if jumps.len() != 2 {
+            return Err("loop header must be a binary condition in GPU compute kernel".to_string());
+        }
+        let t0_in = body_blocks.contains(&jumps[0].block);
+        let t1_in = body_blocks.contains(&jumps[1].block);
+        let (body_entry, merge, exit_on_zero) = match (t0_in, t1_in) {
+            (false, true) => (jumps[1].block, jumps[0].block, true),
+            (true, false) => (jumps[0].block, jumps[1].block, false),
+            _ => {
+                return Err(
+                    "loop header must branch between loop body and loop exit in GPU compute kernel"
+                        .to_string(),
+                );
+            }
+        };
+
+        // Ensure no block inside the loop exits to a different block than `merge`.
+        for &b in &body_blocks {
+            for s in block_successors(&f.blocks[b]) {
+                if !body_blocks.contains(&s) && s != merge {
+                    return Err(
+                        "loop with multiple exit blocks inside GPU compute kernel is not supported"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+
+        back_edges.insert((latch, h));
+        loops.insert(
+            h,
+            LoopInfo {
+                header: h,
+                latch,
+                body_entry,
+                merge,
+                exit_on_zero,
+                body_blocks,
+            },
+        );
+    }
+
+    // 5. Compute initial RPO (ignoring back-edges, placing loop bodies before exits)
+    //    and normalize selection merges so no two selections (or loops) share a merge block.
+    let mut claimed_merges: HashSet<usize> = loops.values().map(|l| l.merge).collect();
+    let initial_order = rpo_order(&f, &loops, &back_edges)?;
+
+    for bi in initial_order {
+        if loops.contains_key(&bi) {
+            continue;
+        }
         let targets: Vec<usize> = match &f.blocks[bi].end {
             End::Switch { jumps, .. }
                 if jumps.len() >= 2 && !jumps.iter().all(|j| j.block == jumps[0].block) =>
@@ -2210,15 +2418,14 @@ pub(super) fn normalize_selection_cfg(func: &Function) -> Result<Function, Strin
             }
             _ => continue,
         };
-        let Some(m) = find_selection_merge(&f, &targets) else {
+        let Some(m) = find_selection_merge_acyclic(&f, &targets, &back_edges) else {
             return Err("cannot find selection merge block".to_string());
         };
         if claimed_merges.insert(m) {
             continue;
         }
-        // `m` is already claimed by an enclosing selection header. Insert a fresh
-        // trampoline block `tramp` -> `m` and redirect all edges to `m` within
-        // `bi`'s selection region to `tramp`.
+        // `m` is already claimed by an enclosing selection or loop. Insert a fresh
+        // trampoline block `tramp` -> `m` and redirect edges within `bi`'s region.
         let param_tys: Vec<Type> = f.blocks[m].params.iter().map(|p| f.types[p.0]).collect();
         let mut tramp_params = Vec::with_capacity(param_tys.len());
         for ty in param_tys {
@@ -2237,7 +2444,6 @@ pub(super) fn normalize_selection_cfg(func: &Function) -> Result<Function, Strin
         });
         claimed_merges.insert(tramp);
 
-        // Collect all blocks in `bi`'s selection region (strictly before `m`), plus `bi`.
         let mut region: HashSet<usize> = HashSet::new();
         region.insert(bi);
         let mut stack: Vec<usize> = targets.into_iter().filter(|&t| t != m).collect();
@@ -2246,10 +2452,12 @@ pub(super) fn normalize_selection_cfg(func: &Function) -> Result<Function, Strin
                 continue;
             }
             match &f.blocks[u].end {
-                End::Jump(j) if j.block != m => stack.push(j.block),
+                End::Jump(j) if j.block != m && !back_edges.contains(&(u, j.block)) => {
+                    stack.push(j.block);
+                }
                 End::Switch { jumps, .. } => {
                     for j in jumps {
-                        if j.block != m {
+                        if j.block != m && !back_edges.contains(&(u, j.block)) {
                             stack.push(j.block);
                         }
                     }
@@ -2258,7 +2466,6 @@ pub(super) fn normalize_selection_cfg(func: &Function) -> Result<Function, Strin
             }
         }
 
-        // Redirect edges targeting `m` from within `region` to `tramp`.
         for u in region {
             match &mut f.blocks[u].end {
                 End::Jump(j) if j.block == m => j.block = tramp,
@@ -2274,13 +2481,79 @@ pub(super) fn normalize_selection_cfg(func: &Function) -> Result<Function, Strin
         }
     }
 
-    Ok(f)
+    // Recompute loop body_blocks in case any trampoline was inserted inside a loop.
+    for info in loops.values_mut() {
+        info.body_blocks = natural_loop_body(&f, info.header, info.latch);
+    }
+
+    let order = rpo_order(&f, &loops, &back_edges)?;
+    Ok(StructuredCfg {
+        func: f,
+        order,
+        loops,
+        back_edges,
+    })
 }
 
-/// Finds the immediate common successor of all `targets` for
-/// `OpSelectionMerge`, or `None` if branches have no common successor.
-pub(super) fn find_selection_merge(func: &Function, targets: &[usize]) -> Option<usize> {
-    fn reachable(func: &Function, start: usize) -> Vec<usize> {
+/// Computes Reverse Post-Order over reachable blocks while ignoring `back_edges`,
+/// visiting loop exits before loop bodies in DFS so loop bodies appear before
+/// loop exits in the reversed result.
+fn rpo_order(
+    func: &Function,
+    loops: &HashMap<usize, LoopInfo>,
+    back_edges: &HashSet<(usize, usize)>,
+) -> Result<Vec<usize>, String> {
+    let mut state = vec![0u8; func.blocks.len()];
+    let mut post = Vec::with_capacity(func.blocks.len());
+    fn dfs(
+        func: &Function,
+        loops: &HashMap<usize, LoopInfo>,
+        back_edges: &HashSet<(usize, usize)>,
+        u: usize,
+        state: &mut [u8],
+        post: &mut Vec<usize>,
+    ) -> Result<(), String> {
+        state[u] = 1;
+        let succs: Vec<usize> = if let Some(info) = loops.get(&u) {
+            // Visit merge first so in reversed post-order, body precedes merge.
+            vec![info.merge, info.body_entry]
+        } else {
+            block_successors(&func.blocks[u])
+        };
+        for s in succs {
+            if back_edges.contains(&(u, s)) {
+                continue;
+            }
+            if state[s] == 1 {
+                return Err(
+                    "irreducible loop inside GPU compute kernel body is not supported".to_string(),
+                );
+            }
+            if state[s] == 0 {
+                dfs(func, loops, back_edges, s, state, post)?;
+            }
+        }
+        state[u] = 2;
+        post.push(u);
+        Ok(())
+    }
+    dfs(func, loops, back_edges, 0, &mut state, &mut post)?;
+    post.reverse();
+    Ok(post)
+}
+
+/// Finds the immediate common successor of all `targets` for `OpSelectionMerge`,
+/// ignoring loop back-edges, or `None` if branches have no common successor.
+pub(super) fn find_selection_merge_acyclic(
+    func: &Function,
+    targets: &[usize],
+    back_edges: &HashSet<(usize, usize)>,
+) -> Option<usize> {
+    fn reachable(
+        func: &Function,
+        start: usize,
+        back_edges: &HashSet<(usize, usize)>,
+    ) -> Vec<usize> {
         let mut seen = HashSet::new();
         let mut order = Vec::new();
         let mut stack = vec![start];
@@ -2290,10 +2563,16 @@ pub(super) fn find_selection_merge(func: &Function, targets: &[usize]) -> Option
             }
             order.push(b);
             match &func.blocks[b].end {
-                End::Jump(j) => stack.push(j.block),
+                End::Jump(j) => {
+                    if !back_edges.contains(&(b, j.block)) {
+                        stack.push(j.block);
+                    }
+                }
                 End::Switch { jumps, .. } => {
                     for j in jumps.iter().rev() {
-                        stack.push(j.block);
+                        if !back_edges.contains(&(b, j.block)) {
+                            stack.push(j.block);
+                        }
                     }
                 }
                 End::Return(_) => {}
@@ -2301,11 +2580,11 @@ pub(super) fn find_selection_merge(func: &Function, targets: &[usize]) -> Option
         }
         order
     }
-    let first = reachable(func, *targets.first()?);
+    let first = reachable(func, *targets.first()?, back_edges);
     let others: Vec<HashSet<usize>> = targets
         .iter()
         .skip(1)
-        .map(|&t| reachable(func, t).into_iter().collect())
+        .map(|&t| reachable(func, t, back_edges).into_iter().collect())
         .collect();
     first
         .into_iter()

@@ -2169,14 +2169,22 @@ impl VulkanContext {
         if kernel.uses_i64() && !self.supports_i64 {
             return Err("Vulkan device does not support shaderInt64".to_string());
         }
-        let binding_count = kernel.binding_count();
+        self.compile_pipeline_raw(&kernel.words, kernel.binding_count())
+    }
 
+    /// Compiles raw SPIR-V 1.3 compute shader words with `binding_count`
+    /// storage buffer bindings into a Vulkan compute pipeline.
+    pub fn compile_pipeline_raw(
+        &self,
+        words: &[u32],
+        binding_count: u32,
+    ) -> Result<VulkanPipeline, String> {
         let sm_info = VkShaderModuleCreateInfo {
             s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
             p_next: ptr::null(),
             flags: 0,
-            code_size: kernel.words.len() * 4,
-            p_code: kernel.words.as_ptr(),
+            code_size: words.len() * 4,
+            p_code: words.as_ptr(),
         };
         let mut shader_module: VkShaderModule = 0;
         let res = unsafe {
