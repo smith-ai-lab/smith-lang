@@ -113,6 +113,7 @@ fn smith_new_mcp_scaffolds_and_passes_check_build_local_test() {
     assert!(project.contains("pub fn local()"), "{project}");
 
     assert_ok(&smith(&app, &["check"]), "smith check (--mcp)");
+    assert_ok(&smith(&app, &["build"]), "smith build (--mcp)");
     assert_ok(&smith(&app, &["build", "local"]), "smith build local");
     assert_ok(&smith(&app, &["test"]), "smith test (--mcp)");
 }
@@ -249,6 +250,15 @@ fn smith_new_derives_package_name_and_handles_errors() {
     let res = smith(&base, &["new"]);
     assert!(!res.status.success(), "missing dir must fail");
     assert!(stderr(&res).contains("directory"), "{}", stderr(&res));
+
+    // Empty directory argument fails cleanly without overwriting files in CWD.
+    let res = smith(&existing, &["new", ""]);
+    assert!(!res.status.success(), "empty dir arg must fail");
+    assert!(stderr(&res).contains("directory"), "{}", stderr(&res));
+    assert_eq!(
+        std::fs::read_to_string(existing.join("main.smith")).unwrap(),
+        "keep me\n"
+    );
 
     // Unknown flag fails cleanly.
     let res = smith(&base, &["new", "badflag", "--bogus"]);
