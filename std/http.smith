@@ -6,7 +6,8 @@ use std.http1 (RequestHead, body_of, chunk, request_head)
 use std.int (saturating_add, saturating_sub)
 use std.json (In, json_ended, json_in)
 use std.list (append, copy, freeze, push)
-use std.message (HeaderName, HeaderValue, Method, Payload, bytes, check_value, content, content_type, header_name, html, json, size, text)
+use std.message (HeaderName, HeaderValue, Method, Payload, bytes, check_value, content, content_type, header_name, header_value, html, json, size, text)
+use std.mcp (Incoming, Messages, Reply)
 use std.net (Connection, Listener, Net, NetError, accept, close, listen_on, read, stop, write)
 use std.serialize (Serialize)
 use std.task (quiet, spawn, tasks)
@@ -633,6 +634,7 @@ pub effect Http {
 // request itself, and to note the response of the route that answers it.
 pub effect Routing {
   fn fits(method: Method, path: str) -> Option[List[Part]]
+  fn fits_path(path: str) -> bool
   fn asked_of() -> Request
   fn answered(response: Response)
 }
@@ -719,6 +721,61 @@ pub fn delete[F, A, R](path: str, f: F) <Routing, Alloc>
   add(.delete, path, f)
 }
 
+fn lower_text(t: str) -> str <Alloc> {
+  mut made: List[Byte] = []
+  loop i in 0..t.size {
+    push(mut made, lowered(t[i]))
+  }
+  match from_utf8(freeze(take made)) {
+    .ok(s) { s }
+    .err(e) { t }
+  }
+}
+
+fn lowered_headers(headers: List[(str, str)]) -> List[(str, str)] <Alloc> {
+  mut made: List[(str, str)] = []
+  loop i in 0..headers.size {
+    (name, value) = headers[i]
+    push(mut made, (lower_text(name), value))
+  }
+  made
+}
+
+fn json_payload(t: str) -> Payload <Alloc> {
+  mut data: List[Byte] = []
+  append(mut data, t.bytes)
+  bytes(data, header_value("application/json"))
+}
+
+fn reply_response(reply: Reply) -> Response <Alloc> {
+  match reply {
+    .answer(t) { answer(200, json_payload(t)) }
+    .nothing { bare(202) }
+    .refused((status, t)) { answer(status, json_payload(t)) }
+  }
+}
+
+// Puts what asks for messages at `path`, answering `Messages` from each POST
+// request to it: `message` is the body with its headers in small letters, and
+// `answer` is the response. A request to `path` that is not a POST is answered
+// 405.
+pub fn at(path: str, body: fn() <Messages>) <Routing, Alloc> {
+  if fits_path(path) {
+    asked = asked_of()
+    if asked.method != .post {
+      answered(bare(405))
+    } else {
+      mut response = bare(500)
+      Messages(
+        message: { Incoming(text: asked.body, headers: lowered_headers(asked.headers)) },
+        answer: fn(reply) { response = reply_response(reply) },
+        body: body,
+      )
+      answered(response)
+    }
+  }
+}
+
 // A server whose routes are what `body` writes: the request is asked of
 // `http`, the first route that fits its method and its path answers it, a
 // request that fits none is answered 404, and the response is given to `http`.
@@ -733,6 +790,9 @@ pub fn routes[T](body: fn() -> T <Routing>) -> T <Http, Alloc> {
       } else {
         route_match(path, asked.path)
       }
+    },
+    fits_path: fn(path) {
+      if done { false } else { asked.path == path }
     },
     asked_of: { copy_of(asked) },
     answered: fn(r) {
@@ -1014,6 +1074,8 @@ fn reason(status: 100..600) -> str {
     "OK"
   } else if status == 201 {
     "Created"
+  } else if status == 202 {
+    "Accepted"
   } else if status == 204 {
     "No Content"
   } else if status == 302 {
