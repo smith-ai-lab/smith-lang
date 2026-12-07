@@ -103,7 +103,7 @@ impl<'a> Checker<'a> {
             }
             sizes.push(self.index_size(indices, (name, *at), &found, unknown));
         }
-        if !self.assigned_vars(body, &[&f.round.body]).is_empty() {
+        if !self.mutated_vars(body, &[&f.round.body]).is_empty() {
             self.errors.push(Error::unsupported(
                 f.pos,
                 "a `for` that assigns a `mut` outside it",

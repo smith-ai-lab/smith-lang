@@ -11169,9 +11169,10 @@ impl<'a> Checker<'a> {
                     if let Some(needed) = &needed {
                         self.expect(body, value, &gives, needed);
                     }
-                    if let Some(place) = body.names.iter().position(|(n, _)| n == name) {
-                        let field = needed.as_ref().filter(|_| at.is_none());
-                        self.assign_field(body, place, fields, (field, value));
+                    if at.is_none()
+                        && let Some(place) = body.names.iter().position(|(n, _)| n == name)
+                    {
+                        self.assign_field(body, place, fields, (needed.as_ref(), value));
                     }
                     End::Binding(*pos)
                 }

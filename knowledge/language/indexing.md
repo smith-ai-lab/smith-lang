@@ -8,7 +8,7 @@ built:
   - "an array whose size is in its type, `a[i]` read and `a[i] = e` assigned of a `mut`, which compile when `arith` proves `i` below the size, from the type of the index, an `if`, or a `requires`, and are refused with `cannot prove that `3 < 3`` otherwise"
   - "a matrix read as `m[r, c]` and assigned as `m[r, c] = e` of a `mut`, with one index for each size, each of which compiles when `arith` proves it below its size, and refused when the number of indices is not the number of sizes"
   - "`Index` in the prelude, as a trait a program implements for a type of its own: `x[i]` of that type is a call of the `at` its `impl` gives, which compiles where `valid` is proven, at the index, from a `valid` that is `true`, for a generic `impl` too, or a comparison of the index, and a type with no `impl` is refused with an error that names `Index`; a literal index is of the index type of the one `impl` the type has"
-  - "an element of a `mut` list assigned as `xs[i] = e`, of a field as `v.f[i] = e`, or of a `mut` parameter, which compiles where `i < xs.size` is proven as a read is, and writes the list where it is; one that is lent, or whose elements have no `Discard`, is refused at the list, and the facts about the list are forgotten after it, so a second element is proven again"
+  - "an element of a `mut` list assigned as `xs[i] = e`, of a field as `v.f[i] = e`, or of a `mut` parameter, which compiles where `i < xs.size` is proven as a read is, writes the list where it is, and keeps what is known of `xs.size` and `v.f.size`; one that is lent, or whose elements have no `Discard`, is refused at the list"
   - "`x[i]` of a type parameter bounded by `Index[C, I, T]`, compiling where `Index.valid(x, i)` is proven (such as from `requires Index.valid(c, i)`), with `Index` implemented in the prelude for `List[T]`, `Slice[T]`, and `str`"
 ---
 
@@ -167,17 +167,17 @@ fn bump(a: [3]f32) -> [3]f32 {
 
 `bump` gives `a` with its first element `1.0`, and the `a` that was passed is unchanged.
 
-An element of a `mut` [`List`](../library/list.md) is assigned the same way, where its index is proven as for a read, and the list changes where it is.
+An element of a `mut` [`List`](../library/list.md) is assigned the same way, where its index is proven as for a read, and the list changes where it is. Assigning an element never changes the list's `size`, so what is known of `xs.size` (or `v.f.size`) still holds after `xs[i] = e` and across a `loop i in 0..xs.size`.
 
 ```
 fn zeroed(xs: take List[Byte]) -> List[Byte] {
   mut ys = xs
-  if 0 < ys.size { ys[0] = 0 }
+  loop i in 0..ys.size { ys[i] = 0 }
   ys
 }
 ```
 
-A list is held by one name, so no other name sees the change. A list that is lent is shared with what lent it, so an element of one is not assigned: `fn zeroed(xs: List[Byte])` is refused at `ys[0]`, with the fix to write `take` before its type. The element that is replaced is dropped, so the elements of the list need [`Discard`](ownership.md#discard).
+A list is held by one name, so no other name sees the change. A list that is lent is shared with what lent it, so an element of one is not assigned: `fn zeroed(xs: List[Byte])` is refused at `ys[i]`, with the fix to write `take` before its type. The element that is replaced is dropped, so the elements of the list need [`Discard`](ownership.md#discard).
 
 ## The forms
 

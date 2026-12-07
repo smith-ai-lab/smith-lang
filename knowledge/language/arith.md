@@ -6,9 +6,9 @@ status: partial
 built:
   - "`arith`, which decides linear arithmetic over the integers and proves that a plain `+`, `-`, or `*` fits, from the range of each value's type, the value of a literal, what a binding that is not a `mut` was given, the condition of each `if` the operation is inside, joined with `and`, `or`, and `not`, and the range of each `loop i in a..b` over whole numbers, and, inside one round of a loop, what that round last gave each `mut` of a whole number the loop assigns, stated against what it held when the round began, and what stays so after an `if` or a `match` some of whose blocks end in `break`"
   - "and the index of a `List` read as `xs[i]`, which `arith` proves below `xs.size`, and the `size` of a list as a value in a comparison, in a `requires`, an `if`, and the range of a `loop`, which a list has from the list it was given, whether bound to a name or to a `mut`"
-  - "and, for a `mut` of a list, a struct, or a tuple, and each of its fields, what is known of it, as of any value, until it or a field of it is assigned, at which a fact about it is forgotten, in a loop, a lambda, and an arm of an `if` or a `match` as it is outside one, and a `mut` the loop or lambda assigns is not known from before it"
+  - "and, for a `mut` of a list, a struct, or a tuple, and each of its fields, what is known of it, as of any value, until it or a field of it is assigned, at which a fact about it is forgotten, in a loop, a lambda, and an arm of an `if` or a `match` as it is outside one, and a `mut` the loop or lambda assigns is not known from before it; assigning an element in place (`xs[i] = e`, `v.f[i] = e`) leaves `xs.size` and `v.f.size` known, while reassigning the list or passing `mut xs` forgets them"
   - "and the range of what `bit_and`, `bit_or`, `bit_xor`, `shift_right`, and `shift_left` give, of an unsigned number or, for a shift left, of any whole number, from what is known of the numbers they are given"
-  - "and, for a `mut` of a whole number, outside a loop as inside one, what it was last given, where no assignment to it lies between that and the use on any path, an `if`, a `match`, a loop that may run no time, an earlier round of a loop, and a lambda each counting as one that may lie between"
+  - "and, for a `mut` of a whole number, outside a loop as inside one, what it was last given, where no assignment to it lies between that and the use on any path, an `if`, a `match`, a loop that may run no time, an earlier round of a loop, and a lambda each counting as one that may lie between, and the condition of an `if` on a `mut` (and its opposite in `else`) until the `mut` is reassigned or passed `mut`"
   - "and `/` and `%`, whose divisor `arith` must prove is not zero, and, for a signed number, that the least number is not divided by -1 where the result would not fit, and which it treats as one unknown quantity of the range of the result, or as the number itself when both sides are literals, with what is true of every pair said of it: for a divisor that is a literal above zero, the quotient times it is within less than the divisor of the dividend, and the remainder is the dividend less that; for an unsigned dividend, neither is above it, and the remainder is below the divisor"
   - "and, from the `invariant` of a `loop`, what it says, in the block and, where no `break` ends the loop, after it, the invariant itself being proven before the first pass and at the end of each pass, with the counter one more, from the facts of the start of the pass"
   - "and `+`, `-`, and `*` on a `Nat`, proven as on any whole number, with the fix \"check the operands first\", as a `Nat` has no wrapping or saturating function"
@@ -85,7 +85,7 @@ fn before(x: Byte) -> Byte {
 
 **The range of a `loop`.** Inside `loop i in 0..n`, `i` is below `n`, as [Loops](loop.md) says. So `i + 1` fits where `i + 2` does not.
 
-**The facts of a `mut`.** A `mut` has the facts its type states, and, where no loop assigns it, those of the value it was last given. Inside one round of a loop that assigns it, it also has those of the value that round last gave it, stated against what it held when the round began.
+**The facts of a `mut`.** A `mut` has the facts its type states, and, where no loop assigns it, those of the value it was last given. Inside one round of a loop that assigns it, it also has those of the value that round last gave it, stated against what it held when the round began. Inside an `if` (or `else`) branch, the condition on a `mut` holds until that `mut` is reassigned or passed `mut`.
 
 ```
 fn five() -> Byte {
@@ -142,7 +142,7 @@ fn at(xs: List[Byte], i: u64) -> Byte {
 
 A text written out has the size of its bytes, and so do its `bytes`: after `s = "héllo"`, `s.size` is 6, as `é` is two bytes, and `s.bytes[5]` needs no check.
 
-**A `mut` of a list, a struct, or a tuple.** What is known of it, and of each of its fields, is known as of any value, until it or a field of it is assigned. Then a fact about it is forgotten.
+**A `mut` of a list, a struct, or a tuple.** What is known of it, and of each of its fields, is known as of any value, until it or a field of it is assigned. Then a fact about it is forgotten. Assigning an element of a `mut` list in place (`xs[i] = e` or `v.f[i] = e`) never changes its `size`, so facts about `xs.size` (and `v.f.size`) stay known; reassigning the whole list (`xs = ...`) or passing `mut xs` to a function forgets them.
 
 ```
 struct Pair {
