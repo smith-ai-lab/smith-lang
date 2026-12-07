@@ -10,7 +10,8 @@ built:
   - "a parameter of a task written before or after the `;`, each one a flag"
   - "a name that is no command and no task, said as one of three errors: no `project.smith`, one that does not compile, or one with no task of that name"
   - "`smith --watch <Tasks>`, on Linux and macOS, which runs a task again after each change, as [Watching](command-line.md#watching) says, stops a task that carries `Diverge` when the next run is built, and keeps the socket that a task listens on from one run to the next, so that no connection is refused or reset while the program is built again, and the old run, which is told it is closed by `accept` giving `.closed`, answers the first request of every connection it accepted, and closes each kept connection at its next read, which gives `.closed` from then on, at once for a connection that waits for its next request, so that it ends without being killed"
-  - "not `build` of `std.project` called from a task, `exec`, a parameter of another type, a task with more than six parameters that have a default, or a project that has grown into several packages, or a task watched on Windows"
+  - "`build(package; target: Target = .host) -> Result[Built, BuildError] <Fs, Alloc>` of `std.project`, along with `Target`, `Built`, and `BuildError`"
+  - "not the `start` parameter of `build`, `exec`, a parameter of another type, a task with more than six parameters that have a default, or a project that has grown into several packages, or a task watched on Windows"
 ---
 
 # Project tasks
@@ -53,7 +54,7 @@ pub fn format_all() <Exec>
 `build` of `std.project` builds the package, as `smith build` does, and gives what it built.
 
 ```
-fn build(package: Package; target: Target, start: fn() = main) -> Result[Built, BuildError] <Fs, Alloc>
+fn build(package: Package; target: Target = .host, start: fn() = main) -> Result[Built, BuildError] <Fs, Alloc>
 
 struct Built {
   target: Target
@@ -66,7 +67,7 @@ struct BuildError {
 }
 ```
 
-- `target` is a case of `Target`, as `.linux_x64` or `.wasm`, and `start` is the function the executable starts at, which is `main` when none is given, as [Deployments](deployments.md) says.
+- `target` is a case of `Target`, as `.linux_x64`, `.wasm`, or `.aarch64_none`. When omitted or `.host`, it uses `package.target` (which resolves to the host target when `.host`); any other `Target` case overrides `package.target`. `start` is the function the executable starts at, which is `main` when none is given, as [Deployments](deployments.md) says.
 - A `Built` says where the executable was written, as `path`, and what was written with it, as `beside`: for `.wasm`, the file of JavaScript that loads the module. A task hands it on, as `upload(binary, to: env)` does above.
 - A `BuildError` holds what `smith build` would have printed, one text for each error, with its file, line, and column. A task that fails with one prints them and ends with a status that is not 0.
 - `build` carries `Fs` and `Alloc`, as it reads the sources and writes the executable, so a task that builds carries them.

@@ -1,5 +1,588 @@
+use std.bits (bit_and, bit_or, shift_left, shift_right)
+use std.fs (Fs, read_text)
+use std.int (narrow, wrapping_add, wrapping_shift_left, wrapping_sub)
+use std.list (append, freeze, push)
+use std.text (from_utf8, split, trim_end)
+
+// A target that `smith build` can build an executable for.
+pub enum Target {
+  host
+  linux_x64
+  macos_arm64
+  linux_arm64
+  macos_x64
+  windows_x64
+  windows_arm64
+  wasm
+  aarch64_none
+}
+
+impl Fmt[Target] {
+  fn fmt(value: Target) -> str <Alloc> {
+    target_cli_name(value)
+  }
+}
+
 // The package a project is: what `package` of `project.smith` holds.
 pub struct Package {
   pub name: str
-  pub target: str = ""
+  pub target: Target = .host
+}
+
+// What `build` produced: the resolved target, the executable path, and any
+// files written beside it (such as the JavaScript loader for `.wasm`).
+pub struct Built {
+  pub target: Target
+  pub path: str
+  pub beside: List[str]
+}
+
+// Why `build` failed: one text for each error the compiler reported.
+pub struct BuildError {
+  pub errors: List[str]
+}
+
+impl Fmt[BuildError] {
+  fn fmt(value: BuildError) -> str <Alloc> {
+    mut text = ""
+    loop i in 0..value.errors.size {
+      if i > 0 {
+        text = "{text}\n"
+      }
+      text = "{text}{value.errors[i]}"
+    }
+    text
+  }
+}
+
+fn target_cli_name(target: Target) -> str {
+  match target {
+    .host { "host" }
+    .linux_x64 { "linux_x64" }
+    .macos_arm64 { "macos_arm64" }
+    .linux_arm64 { "linux_arm64" }
+    .macos_x64 { "macos_x64" }
+    .windows_x64 { "windows_x64" }
+    .windows_arm64 { "windows_arm64" }
+    .wasm { "wasm" }
+    .aarch64_none { "aarch64-none" }
+  }
+}
+
+fn target_from_cli_name(name: str) -> Target {
+  if name == "linux_x64" {
+    .linux_x64
+  } else if name == "macos_arm64" {
+    .macos_arm64
+  } else if name == "linux_arm64" {
+    .linux_arm64
+  } else if name == "macos_x64" {
+    .macos_x64
+  } else if name == "windows_x64" {
+    .windows_x64
+  } else if name == "windows_arm64" {
+    .windows_arm64
+  } else if name == "wasm" {
+    .wasm
+  } else if name == "aarch64-none" {
+    .aarch64_none
+  } else {
+    .host
+  }
+}
+
+fn on_macos() -> bool {
+  __system(12) == 1
+}
+
+fn on_windows() -> bool {
+  __system(12) == 2
+}
+
+fn count(given: i64) -> Nat {
+  maybe: Option[Nat] = narrow(given)
+  match maybe {
+    .some(n) { n }
+    .none { 0 }
+  }
+}
+
+fn contains_slash(text: str) -> bool {
+  loop i in 0..text.size {
+    if text[i] == 47 { return true }
+  }
+  false
+}
+
+fn eight(n: u64) -> List[Byte] <Alloc> {
+  mut made: List[Byte] = []
+  push(mut made, bit_and(n, 255))
+  push(mut made, bit_and(shift_right(n, 8), 255))
+  push(mut made, bit_and(shift_right(n, 16), 255))
+  push(mut made, bit_and(shift_right(n, 24), 255))
+  push(mut made, bit_and(shift_right(n, 32), 255))
+  push(mut made, bit_and(shift_right(n, 40), 255))
+  push(mut made, bit_and(shift_right(n, 48), 255))
+  push(mut made, bit_and(shift_right(n, 56), 255))
+  made
+}
+
+fn four(n: u64) -> List[Byte] <Alloc> {
+  mut made: List[Byte] = []
+  push(mut made, bit_and(n, 255))
+  push(mut made, bit_and(shift_right(n, 8), 255))
+  push(mut made, bit_and(shift_right(n, 16), 255))
+  push(mut made, bit_and(shift_right(n, 24), 255))
+  made
+}
+
+fn read_u32_le(bytes: List[Byte], at: Nat) -> i64 {
+  if at + 4 > bytes.size { return 0 }
+  b0: i64 = bytes[at]
+  b1: i64 = bytes[at + 1]
+  b2: i64 = bytes[at + 2]
+  b3: i64 = bytes[at + 3]
+  bit_or(bit_or(b0, wrapping_shift_left(b1, 8)), bit_or(wrapping_shift_left(b2, 16), wrapping_shift_left(b3, 24)))
+}
+
+fn push_cstr(buf: mut List[Byte], text: str) <Alloc> {
+  loop i in 0..text.size {
+    push(mut buf, text[i])
+  }
+  push(mut buf, 0)
+}
+
+fn build_arg_buf_and_offsets(program: str, args: Slice[str]) -> (List[Byte], List[u64]) <Alloc> {
+  mut buf: List[Byte] = []
+  mut offsets: List[u64] = []
+  push(mut offsets, 0)
+  push_cstr(mut buf, program)
+  loop i in 0..args.size {
+    push(mut offsets, buf.size)
+    push_cstr(mut buf, args[i])
+  }
+  (buf, offsets)
+}
+
+fn build_ptr_array(base: u64, offsets: List[u64]) -> List[Byte] <Alloc> {
+  mut table: List[Byte] = []
+  loop i in 0..offsets.size {
+    append(mut table, eight(wrapping_add(base, offsets[i])))
+  }
+  append(mut table, eight(0))
+  table
+}
+
+fn put16(made: mut List[Byte], unit: 0..65536) <Alloc> {
+  push(mut made, bit_and(unit, 255))
+  push(mut made, shift_right(unit, 8))
+}
+
+fn put_point(made: mut List[Byte], point: 0..2097152) <Alloc> {
+  if point < 65536 {
+    put16(mut made, point)
+  } else {
+    put16(mut made, 55232 + shift_right(point, 10))
+    put16(mut made, 56320 + bit_and(point, 1023))
+  }
+}
+
+fn utf8_to_utf16le(bytes: List[Byte]) -> List[Byte] <Alloc> {
+  mut made: List[Byte] = []
+  mut need: 0..4 = 0
+  mut point: 0..2097152 = 0
+  loop i in 0..bytes.size {
+    b = bytes[i]
+    if need > 0 {
+      point = bit_and(bit_or(shift_left(point, 6), bit_and(b, 63)), 2097151)
+      need = need - 1
+      if need == 0 { put_point(mut made, point) }
+    } else if b < 128 {
+      put_point(mut made, b)
+    } else if b < 224 {
+      point = bit_and(b, 31)
+      need = 1
+    } else if b < 240 {
+      point = bit_and(b, 15)
+      need = 2
+    } else {
+      point = bit_and(b, 7)
+      need = 3
+    }
+  }
+  push(mut made, 0)
+  push(mut made, 0)
+  made
+}
+
+fn needs_win_quoting(arg: str) -> bool {
+  if arg.size == 0 { return true }
+  loop i in 0..arg.size {
+    b = arg[i]
+    if b == 32 or b == 9 or b == 34 { return true }
+  }
+  false
+}
+
+fn append_win_arg(buf: mut List[Byte], arg: str) <Alloc> {
+  if not needs_win_quoting(arg) {
+    loop i in 0..arg.size { push(mut buf, arg[i]) }
+    return
+  }
+  push(mut buf, 34)
+  mut backslashes: Nat = 0
+  loop i in 0..arg.size {
+    b = arg[i]
+    if b == 92 {
+      backslashes = wrapping_add(backslashes, 1)
+    } else if b == 34 {
+      loop k in 0..backslashes {
+        push(mut buf, 92)
+        push(mut buf, 92)
+      }
+      push(mut buf, 92)
+      push(mut buf, 34)
+      backslashes = 0
+    } else {
+      loop k in 0..backslashes { push(mut buf, 92) }
+      backslashes = 0
+      push(mut buf, b)
+    }
+  }
+  loop k in 0..backslashes {
+    push(mut buf, 92)
+    push(mut buf, 92)
+  }
+  push(mut buf, 34)
+}
+
+fn read_proc_environ() -> List[Byte] <Alloc> {
+  mut path: List[Byte] = []
+  push_cstr(mut path, "/proc/self/environ")
+  fd = __system(38, -100, path, 524288, 0, 0, 0)
+  if fd < 0 { return [] }
+  mut made: List[Byte] = []
+  loop attempt in 0..1024 {
+    chunk: List[Byte] = __reserve(4096)
+    got = __system(39, fd, chunk, 4096, 0, 0, 0)
+    if got == -4 {
+    } else if got <= 0 {
+      break
+    } else {
+      piece = __sized(take chunk, count(got))
+      append(mut made, piece)
+    }
+  }
+  _ = __system(41, fd, 0, 0, 0, 0, 0)
+  made
+}
+
+fn find_env_var(env_buf: List[Byte], prefix: str) -> Option[List[Byte]] <Alloc> {
+  mut start: Nat = 0
+  loop i in 0..env_buf.size {
+    if env_buf[i] == 0 {
+      if start + prefix.size <= i {
+        mut matches = true
+        loop j in 0..prefix.size {
+          if env_buf[start + j] != prefix[j] {
+            matches = false
+            break
+          }
+        }
+        if matches {
+          mut found: List[Byte] = []
+          loop k in (start + prefix.size)..i {
+            push(mut found, env_buf[k])
+          }
+          return .some(found)
+        }
+      }
+      start = i + 1
+    }
+  }
+  .none
+}
+
+fn find_path_bytes(env_buf: List[Byte]) -> List[Byte] <Alloc> {
+  match find_env_var(env_buf, "PATH=") {
+    .some(found) { found }
+    .none {
+      mut fallback: List[Byte] = []
+      default_path = "/usr/local/bin:/usr/bin:/bin"
+      loop i in 0..default_path.size {
+        push(mut fallback, default_path[i])
+      }
+      fallback
+    }
+  }
+}
+
+fn find_smith_bin(env_buf: List[Byte]) -> str <Alloc> {
+  match find_env_var(env_buf, "SMITH_BIN=") {
+    .some(found) {
+      if found.size == 0 {
+        "smith"
+      } else {
+        match from_utf8(freeze(take found)) {
+          .ok(text) { text }
+          .err(_e) { "smith" }
+        }
+      }
+    }
+    .none { "smith" }
+  }
+}
+
+fn build_env_offsets(env_buf: List[Byte]) -> List[u64] <Alloc> {
+  mut offsets: List[u64] = []
+  mut start: Nat = 0
+  loop i in 0..env_buf.size {
+    if env_buf[i] == 0 {
+      if i > start {
+        push(mut offsets, start)
+      }
+      start = i + 1
+    }
+  }
+  offsets
+}
+
+fn build_candidates(program: str, env_buf: List[Byte]) -> (List[Byte], List[u64]) <Alloc> {
+  mut cand_buf: List[Byte] = []
+  mut offsets: List[u64] = []
+  if contains_slash(program) {
+    push(mut offsets, 0)
+    push_cstr(mut cand_buf, program)
+    return (cand_buf, offsets)
+  }
+  path_bytes = find_path_bytes(env_buf)
+  mut seg_start: Nat = 0
+  loop i in 0..path_bytes.size {
+    if path_bytes[i] == 58 {
+      push(mut offsets, cand_buf.size)
+      if i > seg_start {
+        loop k in seg_start..i { push(mut cand_buf, path_bytes[k]) }
+        if path_bytes[i - 1] != 47 { push(mut cand_buf, 47) }
+      }
+      push_cstr(mut cand_buf, program)
+      seg_start = i + 1
+    }
+  }
+  push(mut offsets, cand_buf.size)
+  last_start = seg_start
+  total = path_bytes.size
+  if last_start < total {
+    loop k in last_start..total { push(mut cand_buf, path_bytes[k]) }
+    if total > 0 and path_bytes[total - 1] != 47 {
+      push(mut cand_buf, 47)
+    }
+  }
+  push_cstr(mut cand_buf, program)
+  (cand_buf, offsets)
+}
+
+fn spawn_smith_windows(args: Slice[str]) -> Result[i64, str] <Alloc> {
+  mut cmd: List[Byte] = []
+  append_win_arg(mut cmd, "smith")
+  loop i in 0..args.size {
+    push(mut cmd, 32)
+    append_win_arg(mut cmd, args[i])
+  }
+  wide = utf8_to_utf16le(cmd)
+  res = __system(32, wide, 0, 0, 0, 0, 0)
+  if res < 0 {
+    .err("failed to run smith (error {wrapping_sub(0, res)})")
+  } else {
+    .ok(res)
+  }
+}
+
+fn spawn_smith_macos(args: Slice[str]) -> Result[i64, str] <Alloc> {
+  (arg_buf, offsets) = build_arg_buf_and_offsets("smith", args)
+  base: u64 = __address_of(arg_buf)
+  argv = build_ptr_array(base, offsets)
+  res = __system(32, arg_buf, argv, 0, 0, 0, 0)
+  if arg_buf.size == 0 or argv.size == 0 {
+    return .err("internal argument buffer error")
+  }
+  if res < 0 {
+    .err("failed to run smith (error {wrapping_sub(0, res)})")
+  } else {
+    sig = bit_and(res, 127)
+    if sig == 0 {
+      .ok(bit_and(shift_right(res, 8), 255))
+    } else {
+      .ok(wrapping_add(128, sig))
+    }
+  }
+}
+
+fn spawn_smith_linux(args: Slice[str]) -> Result[i64, str] <Alloc> {
+  env_buf = read_proc_environ()
+  program = find_smith_bin(env_buf)
+  (arg_buf, arg_offsets) = build_arg_buf_and_offsets(program, args)
+  arg_base: u64 = __address_of(arg_buf)
+  argv = build_ptr_array(arg_base, arg_offsets)
+
+  env_base: u64 = __address_of(env_buf)
+  env_offsets = build_env_offsets(env_buf)
+  envp = build_ptr_array(env_base, env_offsets)
+
+  (cand_buf, cand_offsets) = build_candidates(program, env_buf)
+  cand_base: u64 = __address_of(cand_buf)
+
+  fds_raw: List[Byte] = __reserve(8)
+  pipe_res = __system(33, fds_raw, 524288, 0, 0, 0, 0)
+  if pipe_res < 0 {
+    return .err("failed to create pipe for smith")
+  }
+  fds = __sized(take fds_raw, 8)
+  read_fd = read_u32_le(fds, 0)
+  write_fd = read_u32_le(fds, 4)
+
+  pid = __system(34, 0, 0, 0, 0, 0, 0)
+  if pid < 0 {
+    _ = __system(41, read_fd, 0, 0, 0, 0, 0)
+    _ = __system(41, write_fd, 0, 0, 0, 0, 0)
+    return .err("failed to fork smith")
+  }
+
+  if pid == 0 {
+    _ = __system(41, read_fd, 0, 0, 0, 0, 0)
+    mut saved_err: i64 = 2
+    mut saw_eacces = false
+    loop i in 0..cand_offsets.size {
+      path_ptr = wrapping_add(cand_base, cand_offsets[i])
+      r = __system(35, path_ptr, argv, envp, 0, 0, 0)
+      err = wrapping_sub(0, r)
+      if err == 13 {
+        saw_eacces = true
+      } else if err != 2 and err != 20 {
+        saved_err = err
+        break
+      }
+    }
+    if saved_err == 2 and saw_eacces {
+      saved_err = 13
+    }
+    err_bytes = four(count(saved_err))
+    _ = __system(40, write_fd, err_bytes, 4, 0, 0, 0)
+    _ = __system(41, write_fd, 0, 0, 0, 0, 0)
+    _ = __system(37, 127, 0, 0, 0, 0, 0)
+    return .err("smith: program not found")
+  }
+
+  _ = __system(41, write_fd, 0, 0, 0, 0, 0)
+  mut err_buf: List[Byte] = __reserve(4)
+  mut err_got: i64 = 0
+  loop attempt in 0..64 {
+    got = __system(39, read_fd, err_buf, 4, 0, 0, 0)
+    if got != -4 {
+      err_got = got
+      break
+    }
+  }
+  _ = __system(41, read_fd, 0, 0, 0, 0, 0)
+
+  mut status_buf: List[Byte] = __reserve(4)
+  mut wait_res: i64 = -4
+  loop attempt in 0..1024 {
+    got = __system(36, pid, status_buf, 0, 0, 0, 0)
+    if got != -4 {
+      wait_res = got
+      break
+    }
+  }
+
+  if arg_buf.size == 0 or argv.size == 0 or envp.size == 0 or cand_buf.size == 0 {
+    return .err("internal process buffer error")
+  }
+
+  if err_got == 4 {
+    err_sized = __sized(take err_buf, 4)
+    errno = read_u32_le(err_sized, 0)
+    return .err("{program}: failed to start smith (error {errno})")
+  }
+  if wait_res < 0 {
+    return .err("{program}: wait failed (error {wrapping_sub(0, wait_res)})")
+  }
+  status_sized = __sized(take status_buf, 4)
+  status = read_u32_le(status_sized, 0)
+  sig = bit_and(status, 127)
+  if sig == 0 {
+    .ok(bit_and(shift_right(status, 8), 255))
+  } else {
+    .ok(wrapping_add(128, sig))
+  }
+}
+
+fn spawn_smith(args: Slice[str]) -> Result[i64, str] <Alloc> {
+  if on_windows() {
+    spawn_smith_windows(args)
+  } else if on_macos() {
+    spawn_smith_macos(args)
+  } else {
+    spawn_smith_linux(args)
+  }
+}
+
+// Builds `package` for `target` (defaulting to `package.target`, which in turn
+// defaults to the host target) and returns what was built or the errors of the
+// build.
+pub fn build(package: Package; target: Target = .host) -> Result[Built, BuildError] <Fs, Alloc> {
+  chosen = match target {
+    .host { package.target }
+    _ { target }
+  }
+  report_path = ".smith-build-report"
+  cli_target = target_cli_name(chosen)
+  code = match spawn_smith(["build", "--report", report_path, "--target", cli_target]) {
+    .ok(c) { c }
+    .err(msg) { return .err(BuildError(errors: [msg])) }
+  }
+  report = match read_text(report_path) {
+    .ok(text) { text }
+    .err(_e) {
+      return .err(BuildError(errors: ["smith build exited with {code} without writing a build report"]))
+    }
+  }
+  mut lines: List[str] = []
+  loop line in split(report, "\n") {
+    push(mut lines, trim_end(line))
+  }
+  if lines.size >= 3 and lines[0] == "ok" and code == 0 {
+    resolved = target_from_cli_name(lines[1])
+    path = lines[2]
+    mut beside: List[str] = []
+    loop i in 3..lines.size {
+      if lines[i].size > 0 {
+        push(mut beside, lines[i])
+      }
+    }
+    .ok(Built(target: resolved, path: path, beside: beside))
+  } else if lines.size >= 2 and lines[0] == "err" {
+    mut errors: List[str] = []
+    mut block = ""
+    loop i in 1..lines.size {
+      if lines[i].size == 0 {
+        if block.size > 0 {
+          push(mut errors, block)
+          block = ""
+        }
+      } else if block.size == 0 {
+        block = lines[i]
+      } else {
+        block = "{block}\n{lines[i]}"
+      }
+    }
+    if block.size > 0 {
+      push(mut errors, block)
+    }
+    if errors.size == 0 {
+      push(mut errors, "smith build failed with exit code {code}")
+    }
+    .err(BuildError(errors: errors))
+  } else {
+    .err(BuildError(errors: ["smith build failed with exit code {code}"]))
+  }
 }

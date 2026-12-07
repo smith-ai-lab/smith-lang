@@ -178,11 +178,12 @@ fn smith_new_os_scaffolds_and_passes_check_build_boot_test() {
     assert_three_files(&app);
     let project = std::fs::read_to_string(app.join("project.smith")).unwrap();
     let expected_pkg = format!(
-        r#"package = Package(name: "myos", target: "{}")"#,
-        freestanding.name()
+        r#"package = Package(name: "myos", target: .{})"#,
+        freestanding.case_name()
     );
     assert!(project.contains(&expected_pkg), "{project}");
     assert!(project.contains("pub fn boot()"), "{project}");
+    assert!(project.contains("build(package)"), "{project}");
 
     assert_ok(&smith(&app, &["check"]), "smith check (--os)");
     assert_ok(&smith(&app, &["build"]), "smith build (--os)");

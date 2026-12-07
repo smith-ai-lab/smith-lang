@@ -80,7 +80,7 @@ use std.project (Package)
 package = Package(name: "serving")
 ```
 
-`Package` also accepts an optional `target: str = ""` to set the default target for `smith build` (for example `Package(name: "os", target: "aarch64-none")`). When `target` is omitted or empty, the host target is used; an explicit `--target` flag on the command line always overrides it.
+`Package` also accepts an optional `target: Target = .host` to set the default target for `smith build` (for example `Package(name: "os", target: .aarch64_none)`). When `target` is omitted or `.host`, the host target is used; an explicit `--target` flag on the command line always overrides it.
 
 A loose file or folder needs no `project.smith`, which suits a small program written to try something, like `hello.smith` above. The file is needed once the project has a dependency, a build step, or a task, as [Dependencies](dependencies.md), [Build steps](build-steps.md), and [Project tasks](project-tasks.md) describe. `smith vendor add` creates it when it is missing.
 
@@ -131,7 +131,7 @@ A template flag chooses a starter project in place of the greeting, with the sam
 | `--native` | Windowed GPU triangle application |
 | `--cli` | Typed command-line tool using `std.cli` |
 | `--ml` | Linear regression with `std.autodiff` |
-| `--os` | Freestanding `aarch64-none` PL011 UART kernel, with `pub fn boot()` in `project.smith` invoking QEMU via `std.process` |
+| `--os` | Freestanding `aarch64-none` PL011 UART kernel (`target: .aarch64_none`), with `pub fn boot()` in `project.smith` calling `build(package)` and launching QEMU via `std.process` |
 
 `smith new` derives the package name from the directory's name. It refuses a non-empty directory, a path that is not a directory, or more than one template flag without overwriting existing files.
 

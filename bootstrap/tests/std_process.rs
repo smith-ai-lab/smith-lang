@@ -291,22 +291,31 @@ fn package_target_default_override_invalid_and_boot_task() {
         .copied()
         .find(|t| t.is_freestanding())
         .expect("freestanding target");
-    let freestanding_name = freestanding.name();
+    let freestanding_case = freestanding.case_name();
     let boot_cmd = if cfg!(windows) {
-        r#"run("cmd.exe", freeze(["/C", "exit", "0"]))"#
+        r#"run("cmd.exe", ["/C", "exit", "0"])"#
     } else {
-        r#"run("true", freeze([]))"#
+        r#"run("true", [])"#
     };
     let project_smith = format!(
-        r#"use std.list (freeze)
-use std.project (Package)
-use std.process (Process, ProcessError, run)
+        r#"use std.console (Console, print)
+use std.fs (Fs)
+use std.process (Process, run)
+use std.project (Package, build)
 
-package: Package = Package(name: "os", target: "{freestanding_name}")
+package = Package(name: "os", target: .{freestanding_case})
 
-pub fn boot() -> Result[(), ProcessError] <Process, Alloc> {{
-  code = try {boot_cmd}
-  if code == 0 {{ .ok(()) }} else {{ .err(.spawn_failed("nonzero")) }}
+pub fn boot() -> Result[(), str] <Console, Fs, Process, Alloc> {{
+  kernel = match build(package) {{
+    .ok(k) {{ k }}
+    .err(e) {{ return "{{e}}" }}
+  }}
+  print("built:{{kernel.target}}:{{kernel.path}}")
+  code = match {boot_cmd} {{
+    .ok(c) {{ c }}
+    .err(e) {{ return "{{e}}" }}
+  }}
+  if code == 0 {{ () }} else {{ "nonzero" }}
 }}
 "#
     );
@@ -337,7 +346,7 @@ fn main() <Console> {
     let built = smith(&dir, &["build"]);
     assert!(
         built.status.success(),
-        "plain smith build should target {freestanding_name}: {}",
+        "plain smith build should target .{freestanding_case}: {}",
         stderr(&built)
     );
     let elf = std::fs::read(dir.join("os-target")).expect("freestanding ELF output");
@@ -353,18 +362,107 @@ fn main() <Console> {
             "--target override failed: {}",
             stderr(&override_built)
         );
-        // 3. `smith boot` builds and runs the host task cleanly.
+        // 3. `smith boot` builds the kernel via std.project.build(package) and runs the task cleanly.
         let boot = smith(&dir, &["boot"]);
         assert!(boot.status.success(), "smith boot failed: {}", stderr(&boot));
+        let boot_out = String::from_utf8_lossy(&boot.stdout);
+        assert!(
+            boot_out.contains(&format!("built:{}:", freestanding.name())),
+            "expected built target in stdout, got: {boot_out}"
+        );
+        assert!(
+            !dir.join(".smith-build-report").exists(),
+            "temporary build report should be cleaned up after smith boot"
+        );
+
+        // 3b. `build(package, target: ...)` overrides `package.target`.
+        let host_case = host.case_name();
+        let override_dir = project(
+            "build-override",
+            &[
+                (
+                    "project.smith",
+                    &format!(
+                        r#"use std.console (Console, print)
+use std.fs (Fs)
+use std.project (Package, build)
+
+package = Package(name: "app", target: .{freestanding_case})
+
+pub fn build_host() -> Result[(), str] <Console, Fs, Alloc> {{
+  built = match build(package, target: .{host_case}) {{
+    .ok(b) {{ b }}
+    .err(e) {{ return "{{e}}" }}
+  }}
+  print("override:{{built.target}}:{{built.path}}")
+  ()
+}}
+"#
+                    ),
+                ),
+                ("main.smith", host_smith),
+            ],
+        );
+        let override_run = smith(&override_dir, &["build_host"]);
+        assert!(
+            override_run.status.success(),
+            "smith build_host failed: {}",
+            stderr(&override_run)
+        );
+        let out = String::from_utf8_lossy(&override_run.stdout);
+        assert!(
+            out.contains(&format!("override:{}:", host.name())),
+            "expected overridden target in stdout, got: {out}"
+        );
+
+        // 3c. `build(package)` returns `BuildError` with compiler diagnostics on build failure.
+        let broken_dir = project(
+            "build-broken",
+            &[
+                (
+                    "project.smith",
+                    r#"use std.console (Console, print)
+use std.fs (Fs)
+use std.project (Package, build)
+
+package = Package(name: "broken")
+
+pub fn try_build() -> Result[(), str] <Console, Fs, Alloc> {
+  match build(package) {
+    .ok(_b) { "unexpected success" }
+    .err(e) {
+      print("build-err:{e.errors.size}:{e}")
+      ()
+    }
+  }
+}
+"#,
+                ),
+                ("main.smith", "fn main() {\n  x: Nat = \"wrong\"\n}\n"),
+            ],
+        );
+        let broken_run = smith(&broken_dir, &["try_build"]);
+        assert!(
+            broken_run.status.success(),
+            "smith try_build failed: {}",
+            stderr(&broken_run)
+        );
+        let broken_out = String::from_utf8_lossy(&broken_run.stdout);
+        assert!(
+            broken_out.contains("build-err:")
+                && !broken_out.contains("build-err:0:")
+                && broken_out.contains("main.smith"),
+            "expected BuildError diagnostic in stdout, got: {broken_out}"
+        );
     }
 
-    // 4. Unknown target in project.smith fails with a clear error listing valid targets.
+    // 4. Unknown Target enum case in project.smith fails on both `smith build` and `smith build <task>`.
     let bad = project(
         "bad-target",
         &[
             (
                 "project.smith",
-                "use std.project (Package)\n\npackage: Package = Package(name: \"bad\", target: \"not-a-target\")\n",
+                "use std.project (Package)\n\npackage = Package(name: \"bad\", target: .not_a_target)\n\npub fn check_pkg() { }\n",
             ),
             ("main.smith", host_smith),
         ],
@@ -373,7 +471,30 @@ fn main() <Console> {
     assert!(!bad_built.status.success(), "unknown target must fail");
     let err = stderr(&bad_built);
     assert!(
-        err.contains("not-a-target") && err.contains(freestanding_name),
+        err.contains("not_a_target") && err.contains(freestanding_case),
         "expected unknown target error listing valid targets, got: {err}"
     );
+    let bad_task = smith(&bad, &["build", "check_pkg"]);
+    assert!(
+        !bad_task.status.success(),
+        "unknown Target enum case must be rejected at compile time"
+    );
+
+    // 5. Stringly-typed target in project.smith is rejected.
+    let str_bad = project(
+        "str-target",
+        &[
+            (
+                "project.smith",
+                format!(
+                    "use std.project (Package)\n\npackage = Package(name: \"bad\", target: \"{}\")\n",
+                    freestanding.name()
+                )
+                .as_str(),
+            ),
+            ("main.smith", host_smith),
+        ],
+    );
+    let str_built = smith(&str_bad, &["build"]);
+    assert!(!str_built.status.success(), "string target must be rejected");
 }

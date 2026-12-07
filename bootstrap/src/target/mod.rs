@@ -354,6 +354,19 @@ impl Target {
         Target::ALL.iter().copied().find(|t| t.name() == name)
     }
 
+    /// The case name of this target in `std.project.Target`.
+    pub fn case_name(self) -> &'static str {
+        match self {
+            Target::Aarch64None => "aarch64_none",
+            _ => self.name(),
+        }
+    }
+
+    /// Parses a `std.project.Target` case name (other than `host`).
+    pub fn from_case_name(case: &str) -> Option<Target> {
+        Target::ALL.iter().copied().find(|t| t.case_name() == case)
+    }
+
     /// The target of the machine the compiler is running on, if it is one.
     pub fn host() -> Option<Target> {
         if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
