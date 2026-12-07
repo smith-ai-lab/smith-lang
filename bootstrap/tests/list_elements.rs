@@ -33,6 +33,10 @@ pub const ONCE: &[Test] = &[
         "an_element_assigned_in_a_field_list_without_discard_gives_one_error",
         an_element_assigned_in_a_field_list_without_discard_gives_one_error,
     ),
+    (
+        "element_assignment_preserves_list_size_facts",
+        element_assignment_preserves_list_size_facts,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -388,3 +392,113 @@ fn main() <Console, Alloc> {{
         "no error at {at:?} naming dropped: {errors:?} for {source}"
     );
 }
+
+/// Assigning an element in place (`xs[i] = e` or `v.f[i] = e`) never changes
+/// the list's `size`, so facts about `xs.size` hold across loops and
+/// consecutive element writes, while whole-list reassignment and `push(mut xs, ...)`
+/// still invalidate `xs.size`.
+fn element_assignment_preserves_list_size_facts() {
+    let source = "use std.console (Console, print)
+
+struct Board {
+  flags: List[bool]
+  scores: List[Byte]
+}
+
+fn mark_all(visited: mut List[bool]) {
+  loop i in 0..visited.size {
+    visited[i] = true
+  }
+}
+
+fn main() <Console, Alloc> {
+  mut visited: List[bool] = [false, false, false]
+  loop i in 0..visited.size {
+    visited[i] = true
+  }
+  mut param: List[bool] = [false, false]
+  mark_all(mut param)
+
+  mut xs: List[Byte] = [0, 0, 0]
+  xs[0] = 1
+  xs[1] = 2
+  xs[2] = 3
+
+  mut b = Board(flags: [false, false], scores: [0, 0])
+  loop i in 0..b.flags.size {
+    b.flags[i] = true
+  }
+  if 1 < b.scores.size {
+    b.scores[0] = 10
+    b.scores[1] = 20
+  }
+
+  mut grid: List[List[Byte]] = [[1], [2, 3]]
+  loop i in 0..grid.size {
+    grid[i] = [9]
+  }
+
+  print(\"{visited} {param} {xs} {b.flags} {b.scores} {grid.size}\")
+}
+";
+    let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for {source}"));
+    let outcome = scalar::run(&scalar::passes(&program));
+    assert_eq!(
+        String::from_utf8_lossy(&outcome.stdout),
+        "[true, true, true] [true, true] [1, 2, 3] [true, true] [10, 20] 2\n"
+    );
+    assert_eq!(outcome.status, 0);
+
+    let refused_cases = [
+        // Whole-list reassignment invalidates `xs.size`.
+        "fn main() <Alloc> {
+  mut xs: List[Byte] = [1, 2, 3]
+  if 0 < xs.size {
+    xs = []
+    xs[0] = 9
+  }
+}
+",
+        // Passing `mut xs` to `push` invalidates `xs.size`.
+        "use std.list (push)
+fn main() <Alloc> {
+  mut xs: List[Byte] = [1, 2, 3]
+  k: Nat = 1
+  if k < xs.size {
+    push(mut xs, 4)
+    xs[k] = 9
+  }
+}
+",
+        // Whole-field list reassignment invalidates `b.scores.size`.
+        "struct Board { scores: List[Byte] }
+fn main() <Alloc> {
+  mut b = Board(scores: [1, 2])
+  if 0 < b.scores.size {
+    b.scores = []
+    b.scores[0] = 9
+  }
+}
+",
+        // Replacing a row in `grid` does not prove inner row size.
+        "use std.console (Console, print)
+fn main() <Console, Alloc> {
+  mut grid: List[List[Byte]] = [[1], [2]]
+  loop i in 0..grid.size {
+    grid[i] = []
+    print(\"{grid[i][0]}\")
+  }
+}
+",
+    ];
+    for bad in refused_cases {
+        let errors = smith::check(bad.as_bytes())
+            .err()
+            .unwrap_or_else(|| panic!("expected refusal for:\n{bad}"));
+        assert!(
+            errors.iter().any(|e| e.message.contains("cannot prove")),
+            "expected proof error, got {errors:?} for:\n{bad}"
+        );
+    }
+}
+

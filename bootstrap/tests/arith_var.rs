@@ -26,6 +26,10 @@ pub const ONCE: &[Test] = &[
         "a_var_has_the_condition_around_a_use_and_what_it_was_given_whether_a_loop_is_around_or_not_part_2_of_2",
         || a_var_has_the_condition_around_a_use_and_what_it_was_given_whether_a_loop_is_around_or_not(1),
     ),
+    (
+        "if_branch_facts_on_mut_locals_hold_until_reassigned_or_mutated",
+        if_branch_facts_on_mut_locals_hold_until_reassigned_or_mutated,
+    ),
 ];
 
 /// The values of the parameter `c` that every program is run for: each side
@@ -368,3 +372,133 @@ fn a_var_has_the_condition_around_a_use_and_what_it_was_given_whether_a_loop_is_
         assert_eq!(verdicts[0], verdicts[1]);
     });
 }
+
+/// Narrowed `if` and `else` branch facts on `mut` locals hold until the `mut`
+/// is actually reassigned, passed `mut` to a function, or modified in a loop.
+fn if_branch_facts_on_mut_locals_hold_until_reassigned_or_mutated() {
+    let source = "use std.console (Console, print)
+
+fn bump(x: mut Nat) {
+  if x < 100 { x = x + 1 }
+}
+
+fn after_loop(xs: List[Byte], n: Nat) -> Byte {
+  mut last: Nat = 0
+  loop i in 0..n {
+    last = i
+  }
+  if last < xs.size { xs[last] } else { 0 }
+}
+
+fn after_mut_call(xs: List[Byte]) -> Byte {
+  mut last: Nat = 0
+  bump(mut last)
+  if last < xs.size { xs[last] } else { 0 }
+}
+
+fn else_branch(n: Nat) -> Byte {
+  mut x: Byte = 0
+  loop i in 0..n {
+    if i < 50 { x = i }
+  }
+  if x >= 100 { 0 } else { x + 100 }
+}
+
+fn early_exit(xs: List[Byte], n: Nat) -> Byte {
+  mut last: Nat = 0
+  loop i in 0..n {
+    last = i
+  }
+  if last >= xs.size { return 0 }
+  xs[last]
+}
+
+fn main() <Console, Alloc> {
+  xs: List[Byte] = [10, 20, 30]
+  print(\"{after_loop(xs, 3)} {after_loop(xs, 5)} {after_mut_call(xs)} {else_branch(4)} {early_exit(xs, 2)}\")
+}
+";
+    assert_eq!(
+        run(source),
+        Outcome {
+            stdout: b"30 0 20 103 20\n".to_vec(),
+            status: 0,
+        },
+        "{source}"
+    );
+
+    let refused_cases = [
+        // Direct reassignment inside `if` invalidates the narrowed fact.
+        "fn f(xs: List[Byte], n: Nat) -> Byte {
+  mut last: Nat = 0
+  loop i in 0..n { last = i }
+  if last < xs.size {
+    if last < 100 { last = last + 1 }
+    xs[last]
+  } else { 0 }
+}
+fn main() <Alloc> {
+  xs: List[Byte] = [1]
+  _ = f(xs, 1)
+}
+",
+        // Passing `mut last` inside `if` invalidates the narrowed fact.
+        "fn bump(x: mut Nat) { if x < 100 { x = x + 1 } }
+fn f(xs: List[Byte], n: Nat) -> Byte {
+  mut last: Nat = 0
+  loop i in 0..n { last = i }
+  if last < xs.size {
+    bump(mut last)
+    xs[last]
+  } else { 0 }
+}
+fn main() <Alloc> {
+  xs: List[Byte] = [1]
+  _ = f(xs, 1)
+}
+",
+        // Loop mutating `last` inside `if` invalidates the narrowed fact.
+        "fn f(xs: List[Byte], n: Nat) -> Byte {
+  mut last: Nat = 0
+  loop i in 0..n { last = i }
+  if last < xs.size {
+    loop _ in 0..2 {
+      if last < 100 { last = last + 1 }
+    }
+    xs[last]
+  } else { 0 }
+}
+fn main() <Alloc> {
+  xs: List[Byte] = [1]
+  _ = f(xs, 1)
+}
+",
+        // Reassignment inside `else` invalidates the negated condition.
+        "fn f(n: Nat) -> Byte {
+  mut x: Byte = 0
+  loop i in 0..n {
+    if i < 50 { x = i }
+  }
+  if x >= 100 { 0 } else {
+    x = 200
+    x + 100
+  }
+}
+fn main() {
+  _ = f(1)
+}
+",
+    ];
+    for bad in refused_cases {
+        let errors = check(bad.as_bytes())
+            .err()
+            .unwrap_or_else(|| panic!("expected refusal for:\n{bad}"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("cannot prove") || e.message.contains("above")),
+            "expected proof/range error, got {errors:?} for:\n{bad}"
+        );
+    }
+}
+

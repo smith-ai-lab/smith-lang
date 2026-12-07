@@ -365,6 +365,24 @@ impl Facts {
         self.held.iter().rfind(|(k, _)| *k == at).map(|(_, v)| v)
     }
 
+    /// Allocates a fresh variable with the range of `t` for a `mut` whose
+    /// value is otherwise unknown, or none when `t` has no `i128` bounds.
+    fn fresh_int(&mut self, t: Int) -> Option<Lin> {
+        let (lo, hi) = t.ends()?;
+        self.fresh += 1;
+        let id = self.id(Key::Fresh(self.fresh, lo, hi));
+        Some(Lin {
+            terms: BTreeMap::from([(id, 1)]),
+            constant: 0,
+        })
+    }
+
+    /// Tracks the `mut` whole number at `at` with a fresh variable of `t`.
+    pub(super) fn track_fresh_int(&mut self, at: usize, t: Int) {
+        let held = self.fresh_int(t);
+        self.held.push((at, held));
+    }
+
     fn id(&mut self, key: Key) -> usize {
         if let Key::Field(path, lo, hi) = &key {
             if let Some(&id) = self.fields.get(path) {
@@ -4005,13 +4023,34 @@ fn is_local(keys: &[Key], id: usize, outer: usize) -> bool {
 
 impl<'a> Checker<'a> {
     /// The `mut`s, by their place among the names, that the blocks assign,
-    /// however deep.
+    /// however deep. Element assignments (`xs[i] = e` and `v.f[i] = e`) are
+    /// excluded because they write in place and never change a list's size or
+    /// any struct field.
     pub(super) fn assigned_vars(&self, body: &Body<'a>, blocks: &[&[Stmt]]) -> Vec<usize> {
+        self.written_vars(body, blocks, false)
+    }
+
+    /// The `mut`s, by their place among the names, that the blocks write to,
+    /// including element assignments (`xs[i] = e` and `v.f[i] = e`).
+    pub(super) fn mutated_vars(&self, body: &Body<'a>, blocks: &[&[Stmt]]) -> Vec<usize> {
+        self.written_vars(body, blocks, true)
+    }
+
+    fn written_vars(
+        &self,
+        body: &Body<'a>,
+        blocks: &[&[Stmt]],
+        include_elements: bool,
+    ) -> Vec<usize> {
         let mut names: Vec<&str> = Vec::new();
         for block in blocks {
             for stmt in statements(block) {
                 match stmt {
-                    Stmt::Define { name, .. } | Stmt::Assign { name, .. } => names.push(name),
+                    Stmt::Define { name, .. } => names.push(name),
+                    Stmt::Assign { name, at, .. } if include_elements || at.is_none() => {
+                        names.push(name);
+                    }
+                    Stmt::Assign { .. } => {}
                     Stmt::Destructure { pattern, .. } => {
                         names.extend(pattern_names(pattern).into_iter().map(|(n, _)| n));
                     }
@@ -4037,17 +4076,11 @@ impl<'a> Checker<'a> {
         }
         for &at in assigned {
             body.facts.bump(at);
-            let Ty::Int(t) = &body.names[at].1 else {
+            let Ty::Int(t) = body.names[at].1 else {
                 continue;
             };
-            body.facts.fresh += 1;
-            let key = Key::Fresh(body.facts.fresh, t.min(), t.max());
-            let id = body.facts.id(key);
-            let held = Lin {
-                terms: BTreeMap::from([(id, 1)]),
-                constant: 0,
-            };
-            body.facts.held.push((at, Some(held)));
+            let held = body.facts.fresh_int(t);
+            body.facts.held.push((at, held));
         }
     }
 
@@ -4327,10 +4360,17 @@ impl<'a> Checker<'a> {
     }
 
     /// The `mut`s that are tracked, among `assigned`, are no longer known.
+    /// A `mut` of a whole number is given a fresh variable of its type's range
+    /// so facts learned about it afterwards (such as an `if` condition) hold
+    /// until it is next assigned.
     pub(super) fn forget(&mut self, body: &mut Body<'a>, assigned: &[usize]) {
+        let decided = Self::decided(body);
         for &at in assigned {
             body.facts.bump(at);
-            if body.facts.holds(at).is_some() {
+            if decided && let Some((_, Ty::Int(t))) = body.names.get(at) {
+                let held = body.facts.fresh_int(*t);
+                body.facts.held.push((at, held));
+            } else if body.facts.holds(at).is_some() {
                 body.facts.held.push((at, None));
             }
         }
@@ -4365,11 +4405,12 @@ impl<'a> Checker<'a> {
             return;
         }
         match body.names[at].1 {
-            Ty::Int(_) if body.facts.holds(at).is_some() => {
-                let sum = self.value_of(body, value);
+            Ty::Int(t) => {
+                let sum = self
+                    .value_of(body, value)
+                    .or_else(|| body.facts.fresh_int(t));
                 body.facts.held.push((at, sum));
             }
-            Ty::Int(_) => {}
             Ty::List(_) | Ty::Slice(_) | Ty::Text => self.give_list(body, at, value),
             _ => body.facts.bump(at),
         }
@@ -4432,12 +4473,14 @@ impl<'a> Checker<'a> {
             return;
         }
         let at = body.names.len() - 1;
-        match body.names[at].1 {
-            Ty::Int(_) => {}
+        let t = match body.names[at].1 {
+            Ty::Int(t) => t,
             Ty::List(_) | Ty::Slice(_) | Ty::Text => return self.give_list(body, at, value),
             _ => return body.facts.bump(at),
-        }
-        let sum = self.value_of(body, value);
+        };
+        let sum = self
+            .value_of(body, value)
+            .or_else(|| body.facts.fresh_int(t));
         body.facts.held.push((at, sum));
     }
 
@@ -4478,12 +4521,10 @@ impl<'a> Checker<'a> {
         let mut ands: Vec<Vec<Formula>> = paths.iter().map(|p| p.facts.clone()).collect();
         let mut changed = excluded;
         for &at in assigned {
-            let Some(before) = facts.holds(at).cloned() else {
+            let Ty::Int(t) = body.names[at].1 else {
                 continue;
             };
-            let Ty::Int(t) = &body.names[at].1 else {
-                continue;
-            };
+            let before = facts.holds(at).cloned().unwrap_or(None);
             let values: Vec<Option<Lin>> = paths
                 .iter()
                 .map(
@@ -4498,7 +4539,8 @@ impl<'a> Checker<'a> {
             }
             changed = true;
             if values.iter().any(Option::is_none) {
-                facts.held.push((at, None));
+                let held = facts.fresh_int(t);
+                facts.held.push((at, held));
                 continue;
             }
             facts.fresh += 1;

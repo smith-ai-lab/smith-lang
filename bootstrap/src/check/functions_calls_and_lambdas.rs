@@ -827,6 +827,9 @@ impl<'a> Checker<'a> {
             // `mut` is.
             if l.mutable.get(i) == Some(&true) {
                 body.vars.push(name.clone());
+                if let Ty::Int(t) = &ty {
+                    body.facts.track_fresh_int(body.names.len() - 1, *t);
+                }
             }
         }
         // A block whose type is not settled by the call it is passed to is
