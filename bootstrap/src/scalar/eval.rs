@@ -1676,6 +1676,10 @@ impl Machine<'_> {
                         ..
                     } => vec![Word::Int(0)],
                     Op::System {
+                        call: System::Raw(super::Raw::GpuRead | super::Raw::GpuWrite),
+                        ..
+                    } => vec![Word::Int(-38i64 as u64)],
+                    Op::System {
                         call: System::Raw(_),
                         ..
                     } => panic!("the evaluator has no network and no clock of its own"),

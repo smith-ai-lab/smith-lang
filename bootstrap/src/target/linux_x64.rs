@@ -152,6 +152,8 @@ impl System for Linux {
             Raw::ProcessRead => 0,
             Raw::ProcessWrite => 1,
             Raw::ProcessClose => 3,
+            Raw::GpuRead => 0,
+            Raw::GpuWrite => 1,
         };
         asm.mov32(RAX, number);
         asm.syscall();

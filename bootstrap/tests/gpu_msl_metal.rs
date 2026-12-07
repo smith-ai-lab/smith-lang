@@ -27,6 +27,10 @@ pub const ONCE: &[Test] = &[
         "msl_switch_same_target_different_phi_args_and_narrow_mask",
         msl_switch_same_target_different_phi_args_and_narrow_mask,
     ),
+    (
+        "msl_matmul_matvec_and_contraction_kernels_validate",
+        msl_matmul_matvec_and_contraction_kernels_validate,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -41,6 +45,10 @@ pub const MACHINE: &[Test] = &[
     (
         "metal_resident_unified_buffer_multi_kernel_no_redundant_copies",
         metal_resident_unified_buffer_multi_kernel_no_redundant_copies,
+    ),
+    (
+        "metal_matmul_and_contraction_match_cpu",
+        metal_matmul_and_contraction_match_cpu,
     ),
 ];
 
@@ -403,10 +411,19 @@ fn msl_validator_and_error_paths() {
                     results: vec![Value(2)],
                     at: Place::NONE,
                 }],
-                end: End::Jump(Jump {
-                    block: 1,
-                    args: Vec::new(),
-                }),
+                end: End::Switch {
+                    on: Value(0),
+                    jumps: vec![
+                        Jump {
+                            block: 1,
+                            args: Vec::new(),
+                        },
+                        Jump {
+                            block: 2,
+                            args: Vec::new(),
+                        },
+                    ],
+                },
             },
             Block {
                 params: Vec::new(),
@@ -415,15 +432,23 @@ fn msl_validator_and_error_paths() {
                     on: Value(0),
                     jumps: vec![
                         Jump {
-                            block: 2,
+                            block: 3,
                             args: Vec::new(),
                         },
                         Jump {
-                            block: 1,
+                            block: 2,
                             args: Vec::new(),
                         },
                     ],
                 },
+            },
+            Block {
+                params: Vec::new(),
+                instructions: Vec::new(),
+                end: End::Jump(Jump {
+                    block: 1,
+                    args: Vec::new(),
+                }),
             },
             Block {
                 params: Vec::new(),
@@ -965,4 +990,115 @@ fn main() <Gpu> {
     let expected_loss: f32 = expected_weights.iter().map(|&x| x * x).sum();
     assert_close(&direct_weights, &expected_weights, 1e-3, "metal unified weights");
     assert_close(&direct_loss, &[expected_loss], 1e-1, "metal unified loss");
+}
+
+const MSL_MATMUL_SOURCE: &str = r#"fn dot_gpu(a: [4]f32, b: [4]f32) -> f32 <Gpu> {
+  with device(gpu)
+  sum(for k { a[k] * b[k] })
+}
+
+fn matvec_linear_gpu(w: [3, 4]f32, x: [4]f32, bias: [3]f32) -> [3]f32 <Gpu> {
+  with device(gpu)
+  for o { sum(for k { w[o, k] * x[k] }) + bias[o] }
+}
+
+fn matmul_gpu(a: [2, 3]f32, b: [3, 4]f32) -> [2, 4]f32 <Gpu> {
+  with device(gpu)
+  for i, j { sum(for k { a[i, k] * b[k, j] }) }
+}
+
+fn main() <Gpu> {
+  a4: [4]f32 = [1.0, 2.0, 3.0, 4.0]
+  b4: [4]f32 = [0.5, 1.5, 2.5, 3.5]
+  w34: [3, 4]f32 = [[1.0, 2.0, 3.0, 4.0], [-1.0, 0.5, 1.0, -0.5], [0.25, 0.25, 0.25, 0.25]]
+  bias3: [3]f32 = [0.5, -1.0, 2.0]
+  a23: [2, 3]f32 = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+  b34: [3, 4]f32 = [[1.0, 0.0, 2.0, -1.0], [0.5, 1.0, 0.0, 2.0], [-1.0, 0.5, 1.0, 0.0]]
+  _ = dot_gpu(a4, b4)
+  _ = matvec_linear_gpu(w34, a4, bias3)
+  _ = matmul_gpu(a23, b34)
+}
+"#;
+
+fn msl_matmul_matvec_and_contraction_kernels_validate() {
+    let kernels =
+        emit_gpu_msl_kernels(MSL_MATMUL_SOURCE.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(kernels.len(), 3, "expected 3 MSL contraction kernels");
+    for k in &kernels {
+        let summary = msl::validate_msl(k.source())
+            .unwrap_or_else(|err| panic!("MSL validation failed for {}: {err}", k.spec.name));
+        assert_eq!(summary.entry_point, k.entry_point());
+        assert_eq!(summary.buffer_bindings.len(), k.binding_count() as usize);
+    }
+    assert!(
+        kernels[1].source().contains("while (true)"),
+        "expected matvec MSL kernel to emit contraction loop:\n{}",
+        kernels[1].source()
+    );
+    assert!(
+        kernels[2].source().contains("while (true)"),
+        "expected matmul MSL kernel to emit contraction loop:\n{}",
+        kernels[2].source()
+    );
+}
+
+fn metal_matmul_and_contraction_match_cpu() {
+    let Some(mut ctx) = MetalContext::new() else {
+        eprintln!("skipping metal_matmul_and_contraction_match_cpu: no Metal device available");
+        return;
+    };
+    let kernels =
+        emit_gpu_msl_kernels(MSL_MATMUL_SOURCE.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(kernels.len(), 3);
+
+    let a4 = [1.0f32, 2.0, 3.0, 4.0];
+    let b4 = [0.5f32, 1.5, 2.5, 3.5];
+    let dot_out = bytes_to_f32_vec(
+        &ctx.run_kernel(
+            &kernels[0],
+            &[&f32_slice_to_bytes(&a4), &f32_slice_to_bytes(&b4)],
+        )
+        .expect("metal dot"),
+    );
+    assert_close(&dot_out, &[25.0], 1e-4, "metal dot");
+
+    let w34: [f32; 12] = [
+        1.0, 2.0, 3.0, 4.0, -1.0, 0.5, 1.0, -0.5, 0.25, 0.25, 0.25, 0.25,
+    ];
+    let bias3 = [0.5f32, -1.0, 2.0];
+    let mv_out = bytes_to_f32_vec(
+        &ctx.run_kernel(
+            &kernels[1],
+            &[
+                &f32_slice_to_bytes(&w34),
+                &f32_slice_to_bytes(&a4),
+                &f32_slice_to_bytes(&bias3),
+            ],
+        )
+        .expect("metal matvec"),
+    );
+    let mv_expected: Vec<f32> = (0..3)
+        .map(|o| (0..4).map(|k| w34[o * 4 + k] * a4[k]).sum::<f32>() + bias3[o])
+        .collect();
+    assert_close(&mv_out, &mv_expected, 1e-4, "metal matvec");
+
+    let a23: [f32; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let b34: [f32; 12] = [
+        1.0, 0.0, 2.0, -1.0, 0.5, 1.0, 0.0, 2.0, -1.0, 0.5, 1.0, 0.0,
+    ];
+    let mm_out = bytes_to_f32_vec(
+        &ctx.run_kernel(
+            &kernels[2],
+            &[&f32_slice_to_bytes(&a23), &f32_slice_to_bytes(&b34)],
+        )
+        .expect("metal matmul"),
+    );
+    let mut mm_expected = Vec::with_capacity(8);
+    for i in 0..2 {
+        for j in 0..4 {
+            let s: f32 = (0..3).map(|k| a23[i * 3 + k] * b34[k * 4 + j]).sum();
+            mm_expected.push(s);
+        }
+    }
+    assert_close(&mm_out, &mm_expected, 1e-4, "metal matmul");
 }

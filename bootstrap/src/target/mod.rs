@@ -7,6 +7,7 @@ mod arm64;
 mod branch;
 mod elf;
 mod frame;
+pub mod gpu_runtime;
 mod indexed;
 mod linux_arm64;
 mod linux_x64;

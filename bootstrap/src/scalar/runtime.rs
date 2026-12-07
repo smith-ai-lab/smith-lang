@@ -164,6 +164,18 @@ pub enum Runtime {
     /// one is not, it writes one line to standard error that says which, counted
     /// from 1, and ends the program with status 1.
     Check,
+    /// Writes bytes to the GPU compute runtime channel.
+    GpuWriteAll,
+    /// Reads bytes from the GPU compute runtime channel.
+    GpuReadAll,
+    /// Uploads host bytes to a persistent GPU device buffer.
+    GpuUpload,
+    /// Downloads bytes from a persistent GPU device buffer.
+    GpuDownload,
+    /// Frees a persistent GPU device buffer.
+    GpuFree,
+    /// Dispatches an embedded GPU compute kernel (SPIR-V or MSL).
+    GpuDispatch,
 }
 
 impl Runtime {
@@ -208,6 +220,12 @@ impl Runtime {
             Runtime::Check => "<check>",
             Runtime::Entropy => "<entropy>",
             Runtime::Input => "<input>",
+            Runtime::GpuWriteAll => "<gpu_write_all>",
+            Runtime::GpuReadAll => "<gpu_read_all>",
+            Runtime::GpuUpload => "<gpu_upload>",
+            Runtime::GpuDownload => "<gpu_download>",
+            Runtime::GpuFree => "<gpu_free>",
+            Runtime::GpuDispatch => "<gpu_dispatch>",
         }
     }
 }
@@ -294,6 +312,20 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
             }),
             place(Runtime::Join(3)),
         ),
+        Runtime::GpuWriteAll => super::gpu::write_all(),
+        Runtime::GpuReadAll => super::gpu::read_all(),
+        Runtime::GpuUpload => {
+            super::gpu::upload(place(Runtime::GpuWriteAll), place(Runtime::GpuReadAll))
+        }
+        Runtime::GpuDownload => {
+            super::gpu::download(place(Runtime::GpuWriteAll), place(Runtime::GpuReadAll))
+        }
+        Runtime::GpuFree => {
+            super::gpu::free(place(Runtime::GpuWriteAll), place(Runtime::GpuReadAll))
+        }
+        Runtime::GpuDispatch => {
+            super::gpu::dispatch(place(Runtime::GpuWriteAll), place(Runtime::GpuReadAll))
+        }
     }
 }
 

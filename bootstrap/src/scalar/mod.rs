@@ -20,6 +20,7 @@ mod exp;
 mod exp_fast;
 mod fold;
 mod fuse;
+mod gpu;
 mod graph;
 pub mod handler;
 mod hoist;
@@ -536,6 +537,12 @@ pub enum Raw {
     ProcessWrite,
     /// Linux `close(fd)` for `std.process`.
     ProcessClose,
+    /// `read(fd, buf, count)` on the GPU compute runtime channel (returns `-38`
+    /// where no GPU channel is available, triggering clean CPU fallback).
+    GpuRead,
+    /// `write(fd, buf, count)` on the GPU compute runtime channel (returns `-38`
+    /// where no GPU channel is available, triggering clean CPU fallback).
+    GpuWrite,
 }
 
 /// What an instruction does with two integers of the same size, except a
@@ -1537,6 +1544,21 @@ impl Program {
                             | Raw::ProcessWrite
                             | Raw::ProcessClose
                     ),
+                    ..
+                }
+            )
+        })
+    }
+
+    /// Whether the program dispatches GPU compute operations (`with device(gpu)`
+    /// or `std.gpu` device buffers).
+    pub fn uses_gpu(&self) -> bool {
+        let instructions = self.functions.iter().flat_map(|f| &f.blocks);
+        instructions.flat_map(|b| &b.instructions).any(|i| {
+            matches!(
+                i.op,
+                Op::System {
+                    call: System::Raw(Raw::GpuRead | Raw::GpuWrite),
                     ..
                 }
             )

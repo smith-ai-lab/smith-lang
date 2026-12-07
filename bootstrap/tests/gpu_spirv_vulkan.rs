@@ -30,6 +30,10 @@ pub const ONCE: &[Test] = &[
         "spirv_rejects_cyclic_kernel_body_cleanly",
         spirv_rejects_cyclic_kernel_body_cleanly,
     ),
+    (
+        "spirv_matmul_matvec_and_contraction_kernels_validate",
+        spirv_matmul_matvec_and_contraction_kernels_validate,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -44,6 +48,10 @@ pub const MACHINE: &[Test] = &[
     (
         "vulkan_resident_buffer_multi_kernel_no_redundant_copies",
         vulkan_resident_buffer_multi_kernel_no_redundant_copies,
+    ),
+    (
+        "vulkan_matmul_and_contraction_match_cpu",
+        vulkan_matmul_and_contraction_match_cpu,
     ),
 ];
 
@@ -564,12 +572,12 @@ fn spirv_rejects_cyclic_kernel_body_cleanly() {
     use scalar::{Bits, Block, End, FloatBits, Function, Jump, Op, Type, Value};
     use spirv::{BufferBinding, DEFAULT_LOCAL_SIZE, ElementType, KernelSpec};
 
-    // Build a minimal cyclic scalar::Function (block 0 -> block 1 -> block 1 / block 2).
+    // Build an irreducible CFG (two-entry loop: 0 -> {1, 2}, 1 -> {2, 3}, 2 -> 1).
     let func = Function {
-        name: "cyclic_test".to_string(),
+        name: "irreducible_test".to_string(),
         types: vec![
-            Type::Int(Bits::B32),       // v0: gid
-            Type::Address,              // v1: in0
+            Type::Int(Bits::B32),        // v0: gid
+            Type::Address,               // v1: in0
             Type::Float(FloatBits::F32), // v2: const 0.0
         ],
         results: vec![Type::Float(FloatBits::F32)],
@@ -581,10 +589,19 @@ fn spirv_rejects_cyclic_kernel_body_cleanly() {
                     results: vec![Value(2)],
                     at: scalar::Place::NONE,
                 }],
-                end: End::Jump(Jump {
-                    block: 1,
-                    args: Vec::new(),
-                }),
+                end: End::Switch {
+                    on: Value(0),
+                    jumps: vec![
+                        Jump {
+                            block: 1,
+                            args: Vec::new(),
+                        },
+                        Jump {
+                            block: 2,
+                            args: Vec::new(),
+                        },
+                    ],
+                },
             },
             Block {
                 params: Vec::new(),
@@ -593,15 +610,23 @@ fn spirv_rejects_cyclic_kernel_body_cleanly() {
                     on: Value(0),
                     jumps: vec![
                         Jump {
-                            block: 2,
+                            block: 3,
                             args: Vec::new(),
                         },
                         Jump {
-                            block: 1,
+                            block: 2,
                             args: Vec::new(),
                         },
                     ],
                 },
+            },
+            Block {
+                params: Vec::new(),
+                instructions: Vec::new(),
+                end: End::Jump(Jump {
+                    block: 1,
+                    args: Vec::new(),
+                }),
             },
             Block {
                 params: Vec::new(),
@@ -613,7 +638,7 @@ fn spirv_rejects_cyclic_kernel_body_cleanly() {
     };
 
     let spec = KernelSpec {
-        name: "cyclic_test".to_string(),
+        name: "irreducible_test".to_string(),
         shape: vec![4],
         total_elements: 4,
         local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
@@ -637,11 +662,160 @@ fn spirv_rejects_cyclic_kernel_body_cleanly() {
         body: func,
     };
 
-    let err = spirv::emit_kernel(&spec).expect_err("cyclic kernel body must be rejected cleanly");
+    let err = spirv::emit_kernel(&spec)
+        .expect_err("irreducible cyclic kernel body must be rejected cleanly");
     assert!(
         err.contains("loop"),
         "expected error mentioning loops, got: {err}"
     );
+}
+
+const MATMUL_CONTRACTION_SOURCE: &str = r#"fn dot_gpu(a: [4]f32, b: [4]f32) -> f32 <Gpu> {
+  with device(gpu)
+  sum(for k { a[k] * b[k] })
+}
+
+fn matvec_linear_gpu(w: [3, 4]f32, x: [4]f32, bias: [3]f32) -> [3]f32 <Gpu> {
+  with device(gpu)
+  for o { sum(for k { w[o, k] * x[k] }) + bias[o] }
+}
+
+fn matmul_gpu(a: [2, 3]f32, b: [3, 4]f32) -> [2, 4]f32 <Gpu> {
+  with device(gpu)
+  for i, j { sum(for k { a[i, k] * b[k, j] }) }
+}
+
+fn batched_relu_linear_gpu(w: [2, 3]f32, xs: [4, 3]f32, bias: [2]f32) -> [4, 2]f32 <Gpu> {
+  with device(gpu)
+  for b, o {
+    v = sum(for k { w[o, k] * xs[b, k] }) + bias[o]
+    if v > 0.0 { v } else { 0.0 }
+  }
+}
+
+fn main() <Gpu> {
+  a4: [4]f32 = [1.0, 2.0, 3.0, 4.0]
+  b4: [4]f32 = [0.5, 1.5, 2.5, 3.5]
+  w34: [3, 4]f32 = [[1.0, 2.0, 3.0, 4.0], [-1.0, 0.5, 1.0, -0.5], [0.25, 0.25, 0.25, 0.25]]
+  bias3: [3]f32 = [0.5, -1.0, 2.0]
+  a23: [2, 3]f32 = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+  b34: [3, 4]f32 = [[1.0, 0.0, 2.0, -1.0], [0.5, 1.0, 0.0, 2.0], [-1.0, 0.5, 1.0, 0.0]]
+  w23: [2, 3]f32 = [[1.0, -2.0, 0.5], [-0.5, 1.0, 2.0]]
+  xs43: [4, 3]f32 = [[1.0, 2.0, 3.0], [-1.0, 0.0, 1.0], [2.0, 1.0, -1.0], [0.0, -1.0, 2.0]]
+  bias2: [2]f32 = [0.5, -0.25]
+  _ = dot_gpu(a4, b4)
+  _ = matvec_linear_gpu(w34, a4, bias3)
+  _ = matmul_gpu(a23, b34)
+  _ = batched_relu_linear_gpu(w23, xs43, bias2)
+}
+"#;
+
+fn spirv_matmul_matvec_and_contraction_kernels_validate() {
+    let kernels =
+        emit_gpu_kernels(MATMUL_CONTRACTION_SOURCE.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(kernels.len(), 4, "expected 4 contraction kernels");
+    for k in &kernels {
+        assert_eq!(k.words[0], SPIRV_MAGIC);
+        assert_eq!(k.words[1], SPIRV_VERSION_1_3);
+        let summary = spirv::validate_spirv(&k.words)
+            .unwrap_or_else(|err| panic!("SPIR-V validation failed for {}: {err}", k.spec.name));
+        assert_eq!(summary.entry_point, "main");
+        assert_eq!(summary.storage_bindings.len(), k.binding_count() as usize);
+    }
+    assert_eq!(kernels[0].spec.reduction, ReductionKind::Sum);
+    assert_eq!(kernels[1].spec.shape, vec![3]);
+    assert_eq!(kernels[2].spec.shape, vec![2, 4]);
+    assert_eq!(kernels[3].spec.shape, vec![4, 2]);
+}
+
+fn vulkan_matmul_and_contraction_match_cpu() {
+    let Some(mut ctx) = VulkanContext::new() else {
+        eprintln!("skipping vulkan_matmul_and_contraction_match_cpu: no Vulkan ICD available");
+        return;
+    };
+    let kernels =
+        emit_gpu_kernels(MATMUL_CONTRACTION_SOURCE.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(kernels.len(), 4);
+
+    // 0: dot_gpu
+    let a4 = [1.0f32, 2.0, 3.0, 4.0];
+    let b4 = [0.5f32, 1.5, 2.5, 3.5];
+    let dot_out = bytes_to_f32_vec(
+        &ctx.run_kernel(
+            &kernels[0],
+            &[&f32_slice_to_bytes(&a4), &f32_slice_to_bytes(&b4)],
+        )
+        .expect("vulkan dot_gpu"),
+    );
+    assert_close(&dot_out, &[25.0], 1e-4, "vulkan dot");
+
+    // 1: matvec_linear_gpu: w[3,4] * x[4] + bias[3]
+    let w34: [f32; 12] = [
+        1.0, 2.0, 3.0, 4.0, -1.0, 0.5, 1.0, -0.5, 0.25, 0.25, 0.25, 0.25,
+    ];
+    let bias3 = [0.5f32, -1.0, 2.0];
+    let mv_out = bytes_to_f32_vec(
+        &ctx.run_kernel(
+            &kernels[1],
+            &[
+                &f32_slice_to_bytes(&w34),
+                &f32_slice_to_bytes(&a4),
+                &f32_slice_to_bytes(&bias3),
+            ],
+        )
+        .expect("vulkan matvec"),
+    );
+    let mv_expected: Vec<f32> = (0..3)
+        .map(|o| (0..4).map(|k| w34[o * 4 + k] * a4[k]).sum::<f32>() + bias3[o])
+        .collect();
+    assert_close(&mv_out, &mv_expected, 1e-4, "vulkan matvec");
+
+    // 2: matmul_gpu: a[2,3] * b[3,4] -> [2,4]
+    let a23: [f32; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let b34: [f32; 12] = [
+        1.0, 0.0, 2.0, -1.0, 0.5, 1.0, 0.0, 2.0, -1.0, 0.5, 1.0, 0.0,
+    ];
+    let mm_out = bytes_to_f32_vec(
+        &ctx.run_kernel(
+            &kernels[2],
+            &[&f32_slice_to_bytes(&a23), &f32_slice_to_bytes(&b34)],
+        )
+        .expect("vulkan matmul"),
+    );
+    let mut mm_expected = Vec::with_capacity(8);
+    for i in 0..2 {
+        for j in 0..4 {
+            let s: f32 = (0..3).map(|k| a23[i * 3 + k] * b34[k * 4 + j]).sum();
+            mm_expected.push(s);
+        }
+    }
+    assert_close(&mm_out, &mm_expected, 1e-4, "vulkan matmul");
+
+    // 3: batched_relu_linear_gpu
+    let w23: [f32; 6] = [1.0, -2.0, 0.5, -0.5, 1.0, 2.0];
+    let xs43: [f32; 12] = [
+        1.0, 2.0, 3.0, -1.0, 0.0, 1.0, 2.0, 1.0, -1.0, 0.0, -1.0, 2.0,
+    ];
+    let bias2 = [0.5f32, -0.25];
+    let br_out = bytes_to_f32_vec(
+        &ctx.run_kernel(
+            &kernels[3],
+            &[
+                &f32_slice_to_bytes(&w23),
+                &f32_slice_to_bytes(&xs43),
+                &f32_slice_to_bytes(&bias2),
+            ],
+        )
+        .expect("vulkan batched relu linear"),
+    );
+    let mut br_expected = Vec::with_capacity(8);
+    for b in 0..4 {
+        for o in 0..2 {
+            let s: f32 = (0..3).map(|k| w23[o * 3 + k] * xs43[b * 3 + k]).sum::<f32>() + bias2[o];
+            br_expected.push(s.max(0.0));
+        }
+    }
+    assert_close(&br_out, &br_expected, 1e-4, "vulkan batched relu linear");
 }
 
 fn vulkan_nested_if_and_bool_phi_match_cpu() {
