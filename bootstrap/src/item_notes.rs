@@ -29,13 +29,15 @@ pub(crate) fn asks(file: &File) -> bool {
 /// has one, by the item's name and, for a field or a case, the name of what
 /// it is part of before its own, as `Note.title`. A field or a case written
 /// on the line of what it belongs to has none of its own.
-pub(crate) fn add(file: &mut File, source: &str) {
+pub(crate) fn add(file: &mut File, source: &str, number: usize) {
+    let offset = number * crate::check::STEP;
     let mut found: Vec<(String, String)> = Vec::new();
     let mut note = |name: String, pos: crate::diag::Pos, part: bool| {
-        if part && !comments::starts_line(source, pos.line, pos.col) {
+        let line = pos.line.saturating_sub(offset);
+        if part && !comments::starts_line(source, line, pos.col) {
             return;
         }
-        let comment = comments::above(source, pos.line);
+        let comment = comments::above(source, line);
         if !comment.is_empty() {
             found.push((name, comment));
         }

@@ -135,9 +135,22 @@ impl<'a> Lowering<'a> {
         }
         // The state of a scheduler is given and taken by every wait and every
         // call of an operation, which the body may make, so it is carried too.
-        let kept: Vec<(usize, String)> = (self.scheduler_state(out).into_iter())
+        let mut kept: Vec<(usize, String)> = (self.scheduler_state(out).into_iter())
             .map(|slot| (slot.frame, slot.name))
             .collect();
+        // Handler state (including synthetic region bindings) is given back by
+        // calls under that handler inside the loop, even when not written in
+        // the handler's source body.
+        for handler in &out.handlers {
+            if let Some(def) = &handler.def {
+                for (i, (orig, names)) in def.frames.iter().enumerate() {
+                    let frame = handler.frames.get(i).copied().unwrap_or(*orig);
+                    for c in names.iter().filter(|c| c.assigned) {
+                        kept.push((frame, c.name.clone()));
+                    }
+                }
+            }
+        }
         let mut carried = Vec::new();
         for (f, frame) in out.frames.iter().enumerate() {
             for (at, bound) in frame.iter().enumerate() {

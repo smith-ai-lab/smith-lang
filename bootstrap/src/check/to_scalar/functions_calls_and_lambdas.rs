@@ -1543,7 +1543,11 @@ impl<'a> Lowering<'a> {
             Template::Free(f) if !defs.is_operation(f) => {
                 defs.signatures[f].effects.iter().collect()
             }
-            Template::Free(_) => return self.copy_without_handlers(instance),
+            // Operations and compiler-given trait functions (`Function.name`,
+            // `Function.about`, `Deserialize`, `Describe`, etc.) never take
+            // handler state in `function_with`. `Function.call` of a handled
+            // function is already redirected to `Template::Free(f)` above.
+            Template::Free(_) | Template::Given(..) => return self.copy_without_handlers(instance),
             _ => Vec::new(),
         };
         for g in &named {
@@ -1573,17 +1577,21 @@ impl<'a> Lowering<'a> {
             .collect();
         let polls = matches!(instance.template, Template::Free(f)
             if !defs.is_operation(f) && self.polls(f, &mut Vec::new()));
-        let scheduler = (out.handlers.iter().rev())
-            .find(|h| defs.is_scheduler(h.effect))
-            .map(|h| h.effect);
+        let sched_idx = out
+            .handlers
+            .iter()
+            .rposition(|h| defs.is_scheduler(h.effect));
+        let scheduler = sched_idx.map(|i| out.handlers[i].effect);
         if let (true, Some(scheduler)) = (suspends, scheduler) {
             handled.push(scheduler);
         }
         let may_suspend = scheduler.is_some() && (suspends || asks_the_scheduler) || polls;
         if polls || (suspends && scheduler.is_some()) {
             // A function that waits or polls is given the state of every handler
-            // that holds any, as it is given that of the scheduler it waits under.
-            for i in 0..out.handlers.len() {
+            // installed outside the scheduler that holds any, as it is given
+            // that of the scheduler it waits under.
+            let limit = sched_idx.unwrap_or(out.handlers.len());
+            for i in 0..limit {
                 if out.handlers[i].def.is_none() {
                     let (effect, operations) =
                         (out.handlers[i].effect, out.handlers[i].operations.clone());
@@ -1591,7 +1599,7 @@ impl<'a> Lowering<'a> {
                     out.handlers[i].def = Some(Rc::new(def));
                 }
             }
-            for h in &out.handlers {
+            for h in &out.handlers[..limit] {
                 if h.def.as_deref().is_some_and(holds_state) {
                     handled.push(h.effect);
                 }
