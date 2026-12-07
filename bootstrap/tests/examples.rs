@@ -154,12 +154,12 @@ fn example_os() {
         "unexpected test output:\n{test_out}"
     );
 
-    let kernel = dir.join(Target::Aarch64None.executable_name("os"));
+    let kernel = dir.join("os");
     let elf = std::fs::read(&kernel)
         .unwrap_or_else(|e| panic!("expected built kernel at {}: {e}", kernel.display()));
     assert!(
         elf.len() >= 20 && &elf[0..4] == b"\x7fELF",
-        "expected ELF binary for aarch64-none kernel"
+        "expected ELF binary for freestanding OS kernel"
     );
     let e_machine = u16::from_le_bytes([elf[18], elf[19]]);
     assert_eq!(e_machine, 183, "expected EM_AARCH64 (183), got {e_machine}");
