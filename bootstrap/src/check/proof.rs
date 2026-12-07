@@ -227,6 +227,19 @@ pub(super) struct Facts {
     /// and the version of it that what the call ensures is about, which the
     /// assignment of what the call gives back takes instead of a new one.
     given_back: Option<(usize, usize)>,
+    /// Postcondition argument snapshots for calls that return an enum whose
+    /// function has an `ensures match r { ... }`, keyed by `addr(call)`.
+    enum_calls: HashMap<usize, EnumEnsures>,
+    /// Local bindings (by index in `body.names`) that hold the result of an
+    /// enum-returning call with an `ensures match r { ... }`.
+    enum_names: Vec<(usize, EnumEnsures)>,
+}
+
+/// Snapshot of a call whose callee returns an enum with an `ensures match`.
+#[derive(Clone)]
+struct EnumEnsures {
+    callee: usize,
+    subst: HashMap<String, Lin>,
 }
 
 /// A `boundary(s, i)` that was read: the variable that is the place `i`, the
@@ -261,6 +274,7 @@ pub(super) struct Mark {
     held: usize,
     steps: usize,
     literals: usize,
+    enum_names: usize,
     versions: HashMap<usize, usize>,
 }
 
@@ -274,6 +288,7 @@ impl Facts {
             held: self.held.len(),
             steps: self.steps.len(),
             literals: self.literals.len(),
+            enum_names: self.enum_names.len(),
             versions: self.versions.clone(),
         }
     }
@@ -286,6 +301,7 @@ impl Facts {
         self.held.truncate(mark.held);
         self.steps.truncate(mark.steps);
         self.literals.truncate(mark.literals);
+        self.enum_names.truncate(mark.enum_names);
         self.versions.clone_from(&mark.versions);
     }
 
@@ -1915,6 +1931,18 @@ impl<'a> Checker<'a> {
             }
             return;
         }
+        if let Some((name, Ty::Enum(..))) = body.names.last()
+            && !body.vars.contains(name)
+        {
+            if Self::decided(body)
+                && let Expr::Call(call) = value
+                && let Some(info) = body.facts.enum_calls.get(&addr(call)).cloned()
+            {
+                let at = body.names.len() - 1;
+                body.facts.enum_names.push((at, info));
+            }
+            return;
+        }
         let Some((name, Ty::Int(t))) = body.names.last().cloned() else {
             return;
         };
@@ -3328,7 +3356,7 @@ impl<'a> Checker<'a> {
             ));
             return;
         }
-        if !matches!(sig.gives, Ty::Int(_)) {
+        if !matches!(sig.gives, Ty::Int(_) | Ty::Enum(..)) {
             if !sig.gives.unknown() {
                 self.errors.push(Error::new(
                     *pos,
@@ -3362,7 +3390,7 @@ impl<'a> Checker<'a> {
     }
 
     /// Whether `e` is made only of what `arith` knows.
-    fn stated(&self, body: &Body<'a>, e: &Expr) -> bool {
+    fn stated(&self, body: &mut Body<'a>, e: &Expr) -> bool {
         match e {
             Expr::Match(m) => match m.form {
                 Form::Not => self.stated(body, &m.of),
@@ -3375,6 +3403,28 @@ impl<'a> Checker<'a> {
                         && matches!(m.arms[1].body.as_slice(), [Stmt::Expr(r)] if self.stated(body, r))
                 }
                 Form::Match => {
+                    if self.ensuring
+                        && let Expr::Name { name, .. } = &m.of
+                        && body
+                            .f
+                            .and_then(|f| f.result_name.as_ref())
+                            .is_some_and(|(rn, _)| rn == name)
+                        && let Some((_, ty @ Ty::Enum(..))) =
+                            body.names.iter().rev().find(|(n, _)| n == name).cloned()
+                    {
+                        return m.arms.iter().all(|arm| {
+                            let [Stmt::Expr(arm_body)] = arm.body.as_slice() else {
+                                return false;
+                            };
+                            let outer = body.names.len();
+                            let mut binds = Vec::new();
+                            pattern_binds_ty(self.defs, &ty, &arm.pattern, &mut binds);
+                            body.names.extend(binds);
+                            let ok = self.stated(body, arm_body);
+                            body.names.truncate(outer);
+                            ok
+                        });
+                    }
                     let mut facts = Facts::default();
                     self.said(body, &mut facts, e, true).is_some()
                 }
@@ -3612,6 +3662,27 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        if callee.result_name.is_some()
+            && matches!(sig.gives, Ty::Enum(..))
+            && !callee.ensures.is_empty()
+            && call.is_some()
+            && let Some(callee_idx) = self.named_calls.get(&key).copied().or_else(|| {
+                self.defs
+                    .file
+                    .functions
+                    .iter()
+                    .position(|f| std::ptr::eq(f.as_ref(), callee))
+            })
+            && let Some(subst) = facts.subst.clone()
+        {
+            facts.enum_calls.insert(
+                key,
+                EnumEnsures {
+                    callee: callee_idx,
+                    subst,
+                },
+            );
+        }
         // What a proof function proves, it proves of the arguments it was
         // given, which the caller then has.
         if let Some(statement) = callee.result.as_ref().and_then(|t| t.statement.as_deref()) {
@@ -3838,6 +3909,11 @@ impl<'a> Checker<'a> {
         if f.result_name.is_none() && gives_back(f) {
             return self.ensure_changed(body, f, e);
         }
+        if let (Some((name, _)), Ty::Enum(enum_id, enum_args)) =
+            (&f.result_name, body.gives.clone())
+        {
+            return self.ensure_enum(body, f, e, name, enum_id, &enum_args);
+        }
         let (Some((name, _)), Ty::Int(t)) = (&f.result_name, body.gives.clone()) else {
             return;
         };
@@ -3913,6 +3989,328 @@ impl<'a> Checker<'a> {
         facts.reset(&mark);
         body.facts = facts;
     }
+
+    /// At the end of a body that returns an enum, proves every `ensures match`
+    /// about the result name against the returned case expression `e`.
+    fn ensure_enum(
+        &mut self,
+        body: &mut Body<'a>,
+        f: &'a Function,
+        e: &Expr,
+        res_name: &str,
+        enum_id: usize,
+        enum_args: &[Ty],
+    ) {
+        if body.skip_proofs || matches!(e, Expr::Hole { .. }) || !Self::decided(body) {
+            return;
+        }
+        // Trusted std builtins (such as `__utf8`) supply their own postcondition.
+        if super::of_std(f.pos) && matches!(e, Expr::Call(c) if c.callee.starts_with("__")) {
+            return;
+        }
+        let constructed: Option<(&str, Option<&Expr>)> = match e {
+            Expr::Case { name, payload, .. } => Some((name.as_str(), payload.as_deref())),
+            Expr::Call(c) if c.qualifier.is_some() => {
+                Some((c.callee.as_str(), c.args.first().map(|a| &a.value)))
+            }
+            Expr::Field { name, .. } => Some((name.as_str(), None)),
+            _ => None,
+        };
+        let mut facts = std::mem::take(&mut body.facts);
+        for ensured in &f.ensures {
+            let proved = if let Expr::Match(m) = ensured
+                && matches!(m.form, Form::Match)
+                && matches!(&m.of, Expr::Name { name, .. } if name == res_name)
+                && let Some((case_name, payload)) = constructed
+                && let Some((arm, case_ty)) = m.arms.iter().find_map(|arm| match &arm.pattern {
+                    Pattern::Case { name, .. } if name == case_name => {
+                        let k = self.defs.file.enums[enum_id]
+                            .cases
+                            .iter()
+                            .position(|c| c.name == case_name)?;
+                        let held = self.defs.cases[enum_id][k]
+                            .as_ref()
+                            .map(|t| t.subst(enum_args));
+                        Some((arm, held))
+                    }
+                    Pattern::Bind { .. } => Some((arm, None)),
+                    _ => None,
+                })
+                && let [Stmt::Expr(arm_body)] = arm.body.as_slice()
+            {
+                let mark = facts.mark();
+                let outer = body.names.len();
+                let mut pairs: Vec<(&str, &Expr, Ty)> = Vec::new();
+                if let Pattern::Case {
+                    inner: Some(inner), ..
+                } = &arm.pattern
+                    && let (Some(expr), Some(ty)) = (payload, case_ty)
+                {
+                    match_pattern_expr(inner, expr, &ty, &mut pairs);
+                }
+                for (pat_name, val_expr, ty) in pairs {
+                    if pat_name == "_" {
+                        continue;
+                    }
+                    let at = body.names.len();
+                    let val_lin = match &ty {
+                        Ty::Int(_) => {
+                            let mut builder = self.builder(body, &mut facts, true);
+                            builder.lin(val_expr).filter(|_| !builder.overflow)
+                        }
+                        Ty::Text | Ty::List(_) | Ty::Slice(_) => {
+                            let mut builder = self.builder(body, &mut facts, true);
+                            builder.list_size(val_expr).filter(|_| !builder.overflow)
+                        }
+                        _ => None,
+                    };
+                    body.names.push((pat_name.to_string(), ty.clone()));
+                    if let Some(val_lin) = val_lin {
+                        let id = match &ty {
+                            Ty::Int(t) => Some(facts.id(Key::Name(at, t.min(), t.max()))),
+                            Ty::Text | Ty::List(_) | Ty::Slice(_) => {
+                                Some(facts.id(Key::Field(format!("{at}.size"), 0, MAX_SIZE)))
+                            }
+                            _ => None,
+                        };
+                        if let Some(id) = id
+                            && let Some(same) = self.equal(body, &mut facts, id, &val_lin)
+                        {
+                            facts.known.push(same);
+                        }
+                    }
+                }
+                let said = self.said(body, &mut facts, arm_body, true);
+                let ok = said
+                    .as_ref()
+                    .is_some_and(|g| proves(&background(&facts, std::iter::once(g)), g));
+                body.names.truncate(outer);
+                facts.reset(&mark);
+                ok
+            } else {
+                false
+            };
+            if !proved {
+                let goal = written_contract(&|_| None, ensured);
+                self.errors.push(
+                    Error::new(
+                        e.pos(),
+                        format!(
+                            "cannot prove that `{goal}`, which `{}` ensures, where `{res_name}` is `{}`",
+                            f.name,
+                            written_expr(e)
+                        ),
+                    )
+                    .with_fix("state what is needed in a `requires`, or check it first with an `if`"),
+                );
+            }
+        }
+        body.facts = facts;
+    }
+
+    /// Inside a `match` arm whose scrutinee `of` is a call (or immutable local
+    /// holding a call) to a function with an `ensures match r { ... }`, adds
+    /// the matched arm's postcondition to `body.facts.known`.
+    pub(super) fn assume_match_ensures(
+        &mut self,
+        body: &mut Body<'a>,
+        of: &Expr,
+        arm_pat: &Pattern,
+        outer: usize,
+    ) {
+        if !Self::decided(body) || body.contract || body.skip_proofs {
+            return;
+        }
+        let info = match of {
+            Expr::Call(call) => body.facts.enum_calls.get(&addr(call)).cloned(),
+            Expr::Name { name, .. } => {
+                if body.vars.contains(name) {
+                    None
+                } else {
+                    body.names
+                        .iter()
+                        .rposition(|(n, _)| n == name)
+                        .and_then(|at| {
+                            body.facts
+                                .enum_names
+                                .iter()
+                                .rfind(|(k, _)| *k == at)
+                                .map(|(_, info)| info.clone())
+                        })
+                }
+            }
+            _ => None,
+        };
+        let Some(info) = info else {
+            return;
+        };
+        let callee = &self.defs.file.functions[info.callee];
+        let Some((res_name, _)) = &callee.result_name else {
+            return;
+        };
+        let Pattern::Case {
+            name: caller_case,
+            inner: caller_inner,
+            ..
+        } = arm_pat
+        else {
+            return;
+        };
+        let mut facts = std::mem::take(&mut body.facts);
+        for ensured in &callee.ensures {
+            let Expr::Match(em) = ensured else {
+                continue;
+            };
+            if !matches!(em.form, Form::Match)
+                || !matches!(&em.of, Expr::Name { name, .. } if name == res_name)
+            {
+                continue;
+            }
+            let Some(em_arm) = em.arms.iter().find(|a| match &a.pattern {
+                Pattern::Case { name, .. } => name == caller_case,
+                Pattern::Bind { .. } => true,
+                _ => false,
+            }) else {
+                continue;
+            };
+            let [Stmt::Expr(em_body)] = em_arm.body.as_slice() else {
+                continue;
+            };
+            let mut subst = info.subst.clone();
+            if let (
+                Pattern::Case {
+                    inner: Some(ens_inner),
+                    ..
+                },
+                Some(caller_inner),
+            ) = (&em_arm.pattern, caller_inner.as_deref())
+            {
+                let mut ens_tys = Vec::new();
+                pattern_binds_ty(
+                    self.defs,
+                    &self.defs.signatures[info.callee].gives,
+                    &em_arm.pattern,
+                    &mut ens_tys,
+                );
+                let mut pairs = Vec::new();
+                match_pattern_pattern(ens_inner, caller_inner, &mut pairs);
+                for (ens_name, caller_name) in pairs {
+                    if ens_name == "_" {
+                        continue;
+                    }
+                    if caller_name == "_" {
+                        if let Some((_, ty)) = ens_tys.iter().find(|(n, _)| n == ens_name) {
+                            match ty {
+                                Ty::Int(t) => {
+                                    facts.fresh += 1;
+                                    let id = facts.id(Key::Fresh(facts.fresh, t.min(), t.max()));
+                                    subst.insert(ens_name.to_string(), variable(id));
+                                }
+                                Ty::Text | Ty::List(_) | Ty::Slice(_) => {
+                                    facts.fresh += 1;
+                                    let id = facts.id(Key::Fresh(facts.fresh, 0, MAX_SIZE));
+                                    subst.insert(format!("{ens_name}.size"), variable(id));
+                                }
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+                    let Some(caller_at) =
+                        (outer..body.names.len()).find(|&at| body.names[at].0 == caller_name)
+                    else {
+                        continue;
+                    };
+                    match &body.names[caller_at].1 {
+                        Ty::Int(t) => {
+                            let id = facts.id(Key::Name(caller_at, t.min(), t.max()));
+                            subst.insert(ens_name.to_string(), variable(id));
+                        }
+                        Ty::Text | Ty::List(_) | Ty::Slice(_) => {
+                            let id = facts.id(Key::Field(format!("{caller_at}.size"), 0, MAX_SIZE));
+                            subst.insert(format!("{ens_name}.size"), variable(id));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            facts.subst = Some(subst);
+            if let Some(said) = self.said(body, &mut facts, em_body, true) {
+                facts.known.push(said);
+            }
+            facts.subst = None;
+        }
+        body.facts = facts;
+    }
+}
+
+/// Collects `(name, ty)` bindings introduced by `pat` when matching a value of `ty`.
+fn pattern_binds_ty(defs: &super::Defs, ty: &Ty, pat: &Pattern, out: &mut Vec<(String, Ty)>) {
+    match pat {
+        Pattern::Bind { name, .. } if name != "_" => out.push((name.clone(), ty.clone())),
+        Pattern::Case {
+            name,
+            inner: Some(inner),
+            ..
+        } => {
+            if let Ty::Enum(e, args) = ty
+                && let Some(k) = defs.file.enums[*e]
+                    .cases
+                    .iter()
+                    .position(|c| c.name == *name)
+                && let Some(held) = &defs.cases[*e][k]
+            {
+                pattern_binds_ty(defs, &held.subst(args), inner, out);
+            }
+        }
+        Pattern::Tuple { items, .. } => {
+            if let Ty::Tuple(tys) = ty {
+                for (p, t) in items.iter().zip(tys) {
+                    pattern_binds_ty(defs, t, p, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Pairs pattern bindings in `pat` against value expressions in `expr` with `ty`.
+fn match_pattern_expr<'p>(
+    pat: &'p Pattern,
+    expr: &'p Expr,
+    ty: &Ty,
+    out: &mut Vec<(&'p str, &'p Expr, Ty)>,
+) {
+    match pat {
+        Pattern::Bind { name, .. } => out.push((name.as_str(), expr, ty.clone())),
+        Pattern::Tuple { items, .. } => {
+            if let (Expr::Tuple { items: exprs, .. }, Ty::Tuple(tys)) = (expr, ty) {
+                for ((p, e), t) in items.iter().zip(exprs).zip(tys) {
+                    match_pattern_expr(p, e, t, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Pairs binding names in an `ensures` arm pattern with those in a caller's `match` arm pattern.
+fn match_pattern_pattern<'p>(
+    ens_pat: &'p Pattern,
+    caller_pat: &'p Pattern,
+    out: &mut Vec<(&'p str, &'p str)>,
+) {
+    match (ens_pat, caller_pat) {
+        (Pattern::Bind { name: a, .. }, Pattern::Bind { name: b, .. }) => {
+            out.push((a.as_str(), b.as_str()));
+        }
+        (Pattern::Tuple { items: a, .. }, Pattern::Tuple { items: b, .. }) => {
+            for (pa, pb) in a.iter().zip(b) {
+                match_pattern_pattern(pa, pb, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn named(kind: &str, op: ArithOp) -> String {
@@ -3942,6 +4340,8 @@ fn collect(f: &Formula, out: &mut Vec<usize>) {
 pub(super) struct Path {
     facts: Vec<Formula>,
     held: Vec<(usize, Option<Lin>)>,
+    /// Version at the end of the arm for each assigned `List`/`Slice`/`Text` `mut`.
+    versions: Vec<(usize, usize)>,
 }
 
 /// Whether a block never reaches its end, because it ends with a `break` or
@@ -4501,6 +4901,11 @@ impl<'a> Checker<'a> {
                 .iter()
                 .filter_map(|&at| body.facts.holds(at).map(|v| (at, v.clone())))
                 .collect(),
+            versions: assigned
+                .iter()
+                .filter(|&&at| matches!(body.names[at].1, Ty::List(_) | Ty::Slice(_) | Ty::Text))
+                .map(|&at| (at, body.facts.versions.get(&at).copied().unwrap_or(0)))
+                .collect(),
         }
     }
 
@@ -4528,6 +4933,26 @@ impl<'a> Checker<'a> {
         let mut ands: Vec<Vec<Formula>> = paths.iter().map(|p| p.facts.clone()).collect();
         let mut changed = excluded;
         for &at in assigned {
+            if matches!(body.names[at].1, Ty::List(_) | Ty::Slice(_) | Ty::Text) {
+                let after_v = facts.versions.get(&at).copied().unwrap_or(0);
+                let after_id = facts.id(Key::Field(format!("{at}@{after_v}.size"), 0, MAX_SIZE));
+                let mut linked = false;
+                for (and, path) in ands.iter_mut().zip(&paths) {
+                    if let Some(&(_, arm_v)) = path.versions.iter().find(|(k, _)| *k == at) {
+                        let arm_id =
+                            facts.id(Key::Field(format!("{at}@{arm_v}.size"), 0, MAX_SIZE));
+                        let arm_lin = variable(arm_id);
+                        if let Some(same) = self.equal(body, &mut facts, after_id, &arm_lin) {
+                            and.push(same);
+                            linked = true;
+                        }
+                    }
+                }
+                if linked {
+                    changed = true;
+                }
+                continue;
+            }
             let Ty::Int(t) = body.names[at].1 else {
                 continue;
             };

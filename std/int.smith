@@ -47,3 +47,40 @@ pub fn clamp[A, B](x: A) -> B {
 pub fn wrapping_shift_left[T](a: T, by: Byte) -> T {
   __shift_left(a, by)
 }
+
+pub struct Wrap[T] {
+  pub value: T
+}
+
+pub fn wrap[T](value: T) -> Wrap[T]
+  requires Copy[T]
+{
+  Wrap(value: value)
+}
+
+impl[T] Add[Wrap[T]]
+  requires Wrapping[T]
+{
+  fn valid(a: Wrap[T], b: Wrap[T]) -> bool { true }
+  fn add(a: Wrap[T], b: Wrap[T]) -> Wrap[T] {
+    Wrap(value: Wrapping.wrapping_add(a.value, b.value))
+  }
+}
+
+impl[T] Sub[Wrap[T]]
+  requires Wrapping[T]
+{
+  fn valid(a: Wrap[T], b: Wrap[T]) -> bool { true }
+  fn sub(a: Wrap[T], b: Wrap[T]) -> Wrap[T] {
+    Wrap(value: Wrapping.wrapping_sub(a.value, b.value))
+  }
+}
+
+impl[T] Mul[Wrap[T]]
+  requires Wrapping[T]
+{
+  fn valid(a: Wrap[T], b: Wrap[T]) -> bool { true }
+  fn mul(a: Wrap[T], b: Wrap[T]) -> Wrap[T] {
+    Wrap(value: Wrapping.wrapping_mul(a.value, b.value))
+  }
+}

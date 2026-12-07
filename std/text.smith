@@ -26,7 +26,12 @@ pub struct Utf8Error {
   pub at: Nat
 }
 
-pub fn from_utf8(bytes: Slice[Byte]) -> Result[str, Utf8Error] {
+pub fn from_utf8(bytes: Slice[Byte]) -> r: Result[str, Utf8Error]
+  ensures match r {
+    .ok(s) { s.size == bytes.size }
+    .err(_) { true }
+  }
+{
   __utf8(bytes)
 }
 
@@ -170,7 +175,12 @@ pub fn binary(n: u64; width: Byte = 0) -> str <Alloc> {
   digits_text(take digits)
 }
 
-pub fn strip_prefix(s: str, prefix: str) -> Option[str] {
+pub fn strip_prefix(s: str, prefix: str) -> r: Option[str]
+  ensures match r {
+    .some(rest) { rest.size + prefix.size == s.size }
+    .none { true }
+  }
+{
   if prefix.size > s.size { return .none }
   if not starts_with(s, prefix) { return .none }
   match from_utf8(s.bytes[prefix.size..]) {
@@ -179,7 +189,12 @@ pub fn strip_prefix(s: str, prefix: str) -> Option[str] {
   }
 }
 
-pub fn split_once(s: str, at: str) -> Option[(str, str)] {
+pub fn split_once(s: str, at: str) -> r: Option[(str, str)]
+  ensures match r {
+    .some((before, rest)) { before.size + at.size + rest.size == s.size }
+    .none { true }
+  }
+{
   match find(s, at) {
     .none { .none }
     .some(i) {
@@ -304,6 +319,38 @@ impl Iterate[Words, str] {
         .some((word, after)) {
           try body(word)
           rest = after
+        }
+      }
+    }
+    .go
+  }
+}
+
+pub struct Split {
+  text: str
+  sep: str
+}
+
+pub fn split(s: str, sep: str) -> Split {
+  Split(text: s, sep: sep)
+}
+
+impl Iterate[Split, str] {
+  fn each(c: Split, body: fn(str) -> Flow) -> Flow {
+    if c.sep.size == 0 {
+      try body(c.text)
+      return .go
+    }
+    mut rest = c.text
+    loop decreases rest.size {
+      match split_once(rest, c.sep) {
+        .some((part, tail)) {
+          try body(part)
+          rest = tail
+        }
+        .none {
+          try body(rest)
+          break
         }
       }
     }
