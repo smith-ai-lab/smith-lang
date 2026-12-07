@@ -282,7 +282,7 @@ struct Bag[T] {
   items: List[T]
 }
 
-impl[T] Index[Bag[T], Nat, T] {
+impl[T: Copy] Index[Bag[T], Nat, T] {
   fn valid(c: Bag[T], i: Nat) -> bool { i < c.items.size }
   fn at(c: Bag[T], i: Nat) -> T { c.items[i] }
 }
@@ -343,6 +343,24 @@ impl Index[Pair, Nat, Byte] {\n  fn valid(c: Pair, i: Nat) -> bool { i < 2 }\n  
 fn get_at[C: Index[C, Nat, T], T](c: C, i: Nat) -> T\n  requires Index.valid(c, i)\n{\n  c[i]\n}\n\n\
 fn main() {\n  _ = get_at(Pair(a: 1, b: 2), 2)\n}\n";
     assert!(lower(oob_pair.as_bytes()).is_err(), "oob pair should fail");
+
+    // Non-Copy element types (List[List[u64]] and without Copy struct) are refused.
+    let non_copy_list = "fn get_at[C: Index[C, Nat, T], T](c: C, i: Nat) -> T\n  requires Index.valid(c, i)\n{\n  c[i]\n}\n\n\
+fn main() <Alloc> {\n  xss: List[List[u64]] = [[1, 2]]\n  _ = get_at(xss, 0)\n}\n";
+    let errors = lower(non_copy_list.as_bytes()).expect_err("non-Copy List[List[u64]]");
+    assert!(
+        errors.iter().any(|e| e.message.contains("Copy")),
+        "{errors:?}"
+    );
+
+    let non_copy_struct = "struct Key { secret: u64 }\nwithout Copy for Key\n\n\
+fn get_at[C: Index[C, Nat, T], T](c: C, i: Nat) -> T\n  requires Index.valid(c, i)\n{\n  c[i]\n}\n\n\
+fn main() <Alloc> {\n  ks: List[Key] = [Key(secret: 7)]\n  _ = get_at(ks, 0)\n}\n";
+    let errors = lower(non_copy_struct.as_bytes()).expect_err("non-Copy List[Key]");
+    assert!(
+        errors.iter().any(|e| e.message.contains("Copy")),
+        "{errors:?}"
+    );
 }
 
 fn generic_index_matches_between_evaluator_and_native() {

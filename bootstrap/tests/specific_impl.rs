@@ -39,6 +39,10 @@ pub const ONCE: &[Test] = &[
         "duplicate_impl_with_same_type_shape_and_bounds_is_refused",
         duplicate_impl_with_same_type_shape_and_bounds_is_refused,
     ),
+    (
+        "bound_specialization_picks_copy_impl_for_copy_and_fallback_for_non_copy",
+        bound_specialization_picks_copy_impl_for_copy_and_fallback_for_non_copy,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -252,4 +256,16 @@ fn bound_specialization_matches_between_evaluator_and_native() {
     for target in runnable() {
         runs_as(source.as_bytes(), target, &outcome);
     }
+}
+
+fn bound_specialization_picks_copy_impl_for_copy_and_fallback_for_non_copy() {
+    let source = "use std.console (Console, print)\n\n\
+trait Work[T] {\n  fn run(x: T) -> str\n}\n\n\
+impl[T] Work[T] {\n  fn run(x: T) -> str { \"any\" }\n}\n\n\
+impl[T: Copy] Work[T] {\n  fn run(x: T) -> str { \"copy\" }\n}\n\n\
+struct Key {\n  secret: u64\n}\n\n\
+without Copy for Key\n\n\
+fn go[T](x: T) -> str {\n  Work.run(x)\n}\n\n\
+fn main() <Console, Alloc> {\n  n: u64 = 1\n  k = Key(secret: 7)\n  xs: List[u64] = [1, 2]\n  print(Work.run(n))\n  print(Work.run(k))\n  print(Work.run(xs))\n  print(go(n))\n  print(go(k))\n  print(go(xs))\n}\n";
+    assert_eq!(printed(source), "copy\nany\nany\ncopy\nany\nany\n");
 }

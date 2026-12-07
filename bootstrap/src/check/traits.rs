@@ -1295,6 +1295,30 @@ impl<'a> Defs<'a> {
                     );
                 }
             }
+            for (p, &need_copy) in info.scope.copy.iter().enumerate() {
+                if need_copy
+                    && let Some(ty) = &sol[p]
+                    && !ty.unknown()
+                    && !super::ownership::has_copy(self, scope, ty)
+                {
+                    return format!(
+                        ", as `{}` has no implementation of `Copy`",
+                        self.text(ty, scope)
+                    );
+                }
+            }
+            for (p, &need_discard) in info.scope.discard.iter().enumerate() {
+                if need_discard
+                    && let Some(ty) = &sol[p]
+                    && !ty.unknown()
+                    && !super::ownership::has_discard(self, scope, ty)
+                {
+                    return format!(
+                        ", as `{}` has no implementation of `Discard`",
+                        self.text(ty, scope)
+                    );
+                }
+            }
         }
         String::new()
     }
@@ -1441,6 +1465,16 @@ impl<'a> Defs<'a> {
                     Found::Yes(..) => {}
                     Found::No => continue 'impls,
                     other => return other,
+                }
+            }
+            for (p, &need_copy) in info.scope.copy.iter().enumerate() {
+                if need_copy && !super::ownership::has_copy(self, scope, &sol[p]) {
+                    continue 'impls;
+                }
+            }
+            for (p, &need_discard) in info.scope.discard.iter().enumerate() {
+                if need_discard && !super::ownership::has_discard(self, scope, &sol[p]) {
+                    continue 'impls;
                 }
             }
             let all = info.args.iter().map(|t| t.subst(&sol)).collect();
@@ -3308,7 +3342,7 @@ impl<'a> Checker<'a> {
                         By::Impl(..) | By::Bound => {
                             self.resolved_calls.insert(
                                 addr(call),
-                                ResolvedCall::BoundTrait(k, fi, types.clone(), own.clone()),
+                                ResolvedCall::BoundTrait(k, fi, all.clone(), own.clone()),
                             );
                         }
                         By::Given => {}
@@ -3534,6 +3568,11 @@ impl<'a> Checker<'a> {
                 }
             }
             _ => String::new(),
+        };
+        let because = if because.is_empty() {
+            defs.unmet_impl_bound(k, types, body.scope)
+        } else {
+            because
         };
         Error::new(
             call.pos,

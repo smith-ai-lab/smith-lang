@@ -101,7 +101,7 @@ fn main() <Console> {
 
 This prints `Tom` and then `something`. `Named[Cat]` is for fewer types than `Named[T]`, which is for every type, and `List[Cat]` is for fewer than `List[T]`.
 
-Bounds and `requires` clauses narrow the types an `impl` is for in the same way: when two `impl`s have the same type pattern (or one's pattern stands for the other's), the one whose bounds and `requires` constraints are strictly stronger is for fewer types and is chosen.
+Bounds and `requires` clauses narrow the types an `impl` is for in the same way: type-pattern specificity is checked first, and when two `impl`s have equally general type patterns, the one whose bounds and `requires` constraints are strictly stronger is for fewer types and is chosen.
 
 ```
 trait Base[T] {
