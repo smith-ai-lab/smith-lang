@@ -17,32 +17,36 @@ pub const ONCE: &[Test] = &[
         a_comparison_that_only_a_branch_reads_is_one_compare_and_one_branch,
     ),
     (
-        "a_choice_of_a_block_more_than_1_mb_away_goes_there_part_1_of_7",
+        "a_choice_of_a_block_more_than_1_mb_away_goes_there_part_1_of_8",
         || a_choice_of_a_block_more_than_1_mb_away_goes_there(Target::ALL[0]),
     ),
     (
-        "a_choice_of_a_block_more_than_1_mb_away_goes_there_part_2_of_7",
+        "a_choice_of_a_block_more_than_1_mb_away_goes_there_part_2_of_8",
         || a_choice_of_a_block_more_than_1_mb_away_goes_there(Target::ALL[1]),
     ),
     (
-        "a_choice_of_a_block_more_than_1_mb_away_goes_there_part_3_of_7",
+        "a_choice_of_a_block_more_than_1_mb_away_goes_there_part_3_of_8",
         || a_choice_of_a_block_more_than_1_mb_away_goes_there(Target::ALL[2]),
     ),
     (
-        "a_choice_of_a_block_more_than_1_mb_away_goes_there_part_4_of_7",
+        "a_choice_of_a_block_more_than_1_mb_away_goes_there_part_4_of_8",
         || a_choice_of_a_block_more_than_1_mb_away_goes_there(Target::ALL[3]),
     ),
     (
-        "a_choice_of_a_block_more_than_1_mb_away_goes_there_part_5_of_7",
+        "a_choice_of_a_block_more_than_1_mb_away_goes_there_part_5_of_8",
         || a_choice_of_a_block_more_than_1_mb_away_goes_there(Target::ALL[4]),
     ),
     (
-        "a_choice_of_a_block_more_than_1_mb_away_goes_there_part_6_of_7",
+        "a_choice_of_a_block_more_than_1_mb_away_goes_there_part_6_of_8",
         || a_choice_of_a_block_more_than_1_mb_away_goes_there(Target::ALL[5]),
     ),
     (
-        "a_choice_of_a_block_more_than_1_mb_away_goes_there_part_7_of_7",
+        "a_choice_of_a_block_more_than_1_mb_away_goes_there_part_7_of_8",
         || a_choice_of_a_block_more_than_1_mb_away_goes_there(Target::ALL[6]),
+    ),
+    (
+        "a_choice_of_a_block_more_than_1_mb_away_goes_there_part_8_of_8",
+        || a_choice_of_a_block_more_than_1_mb_away_goes_there(Target::ALL[7]),
     ),
     (
         "every_target_has_a_part_of_the_choice_more_than_1_mb_away",
@@ -235,7 +239,7 @@ fn a_choice_of_a_block_more_than_1_mb_away_goes_there(target: Target) {
 /// A target that is added has a part of the far choice of its own, as the
 /// parts are one for each target.
 fn every_target_has_a_part_of_the_choice_more_than_1_mb_away() {
-    assert_eq!(Target::ALL.len(), 7, "a target has no part, or a part has no target");
+    assert_eq!(Target::ALL.len(), 8, "a target has no part, or a part has no target");
     // One target is an executable for arm64 that can be run here, which is the
     // one whose part runs the far choice: a program that does nothing says what
     // a target writes as well as the far choice does, and builds at once.

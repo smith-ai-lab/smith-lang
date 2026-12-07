@@ -1288,6 +1288,69 @@ impl<'a> Lowering<'a> {
             self.call_runtime(out, Runtime::Entropy, vec![list[0], list[1]], Vec::new());
             return (gives, list);
         }
+        if let Some(provided) = defs.provided(f)
+            && provided.effect == "Hardware"
+        {
+            match provided.operation {
+                "mmio_write_u8" => {
+                    let addr = args[0].take().expect("given")[0];
+                    let val = args[1].take().expect("given")[0];
+                    out.emit(
+                        form::Op::System {
+                            call: form::System::MmioWriteU8,
+                            args: vec![addr, val],
+                        },
+                        Vec::new(),
+                    );
+                    return (gives, Vec::new());
+                }
+                "mmio_read_u8" => {
+                    let addr = args[0].take().expect("given")[0];
+                    let res = out.emit(
+                        form::Op::System {
+                            call: form::System::MmioReadU8,
+                            args: vec![addr],
+                        },
+                        vec![form::Type::Int(form::Bits::B8)],
+                    );
+                    return (gives, res);
+                }
+                "mmio_write_u32" => {
+                    let addr = args[0].take().expect("given")[0];
+                    let val = args[1].take().expect("given")[0];
+                    out.emit(
+                        form::Op::System {
+                            call: form::System::MmioWriteU32,
+                            args: vec![addr, val],
+                        },
+                        Vec::new(),
+                    );
+                    return (gives, Vec::new());
+                }
+                "mmio_read_u32" => {
+                    let addr = args[0].take().expect("given")[0];
+                    let res = out.emit(
+                        form::Op::System {
+                            call: form::System::MmioReadU32,
+                            args: vec![addr],
+                        },
+                        vec![form::Type::Int(form::Bits::B32)],
+                    );
+                    return (gives, res);
+                }
+                "halt" => {
+                    out.emit(
+                        form::Op::System {
+                            call: form::System::Halt,
+                            args: Vec::new(),
+                        },
+                        Vec::new(),
+                    );
+                    return (gives, Vec::new());
+                }
+                _ => unreachable!("unknown Hardware operation"),
+            }
+        }
         // What a default builds is the place of the call, as for the text.
         let place = out.place;
         for (at, default) in defs.left_out(call) {

@@ -52,3 +52,4 @@ The modules of the standard library, one file each, named for the module. A modu
 - [entropy.md](entropy.md): the `Entropy` effect, which gives a program bytes nobody can predict from the operating system or the WebAssembly host.
 - [gpu.md](gpu.md): `std.gpu`, with persistent `Buffer[T]` handles, `Vec2`/`Vec4`, typed vertex and fragment shaders compiled to SPIR-V (Vulkan) and MSL (Metal), `Mesh[V]`, `Pipeline[V, U]`, `draw`, and `offscreen`.
 - [window.md](window.md): `std.window`, with the `Window` effect, scoped frame rendering via `window.open`, and zero-FFI native windowing over Wayland, Win32, and Cocoa.
+- [hw.md](hw.md): `std.hw`, with the `Hardware` effect for volatile MMIO (`mmio_write_u8`, `mmio_read_u8`, `mmio_write_u32`, `mmio_read_u32`) and `halt` on freestanding bare-metal targets.

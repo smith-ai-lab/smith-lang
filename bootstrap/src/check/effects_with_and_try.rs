@@ -173,6 +173,31 @@ pub(super) const PROVIDED: &[Provided] = &[
         operation: "open",
         through: Some("system_open"),
     },
+    Provided {
+        effect: "Hardware",
+        operation: "mmio_write_u8",
+        through: None,
+    },
+    Provided {
+        effect: "Hardware",
+        operation: "mmio_read_u8",
+        through: None,
+    },
+    Provided {
+        effect: "Hardware",
+        operation: "mmio_write_u32",
+        through: None,
+    },
+    Provided {
+        effect: "Hardware",
+        operation: "mmio_read_u32",
+        through: None,
+    },
+    Provided {
+        effect: "Hardware",
+        operation: "halt",
+        through: None,
+    },
 ];
 
 /// What the target provides for a function, when it is the operation of an

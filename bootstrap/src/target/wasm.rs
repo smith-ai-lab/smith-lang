@@ -1606,6 +1606,13 @@ impl Lowering<'_> {
                 self.set(results[0]);
             }
             System::Read => unreachable!("a module that reads is refused before it is built"),
+            System::MmioWriteU8
+            | System::MmioReadU8
+            | System::MmioWriteU32
+            | System::MmioReadU32
+            | System::Halt => {
+                unreachable!("a module that asks for hardware is refused before it is built")
+            }
             System::Raw(crate::scalar::Raw::FetchSend) => {
                 let (send, _) = self.context.fetch.expect("a send is an import");
                 self.get_wrapped(args[0]);

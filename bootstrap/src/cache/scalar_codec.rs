@@ -643,6 +643,11 @@ fn encode_system(w: &mut Encoder, s: System) {
         System::Cancelled => w.u8(20),
         System::Unwinding => w.u8(21),
         System::Resume => w.u8(22),
+        System::MmioWriteU8 => w.u8(23),
+        System::MmioReadU8 => w.u8(24),
+        System::MmioWriteU32 => w.u8(25),
+        System::MmioReadU32 => w.u8(26),
+        System::Halt => w.u8(27),
     }
 }
 
@@ -671,6 +676,11 @@ fn decode_system(r: &mut Decoder<'_>) -> Option<System> {
         20 => Some(System::Cancelled),
         21 => Some(System::Unwinding),
         22 => Some(System::Resume),
+        23 => Some(System::MmioWriteU8),
+        24 => Some(System::MmioReadU8),
+        25 => Some(System::MmioWriteU32),
+        26 => Some(System::MmioReadU32),
+        27 => Some(System::Halt),
         _ => None,
     }
 }
