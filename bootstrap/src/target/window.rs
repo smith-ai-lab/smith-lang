@@ -2874,21 +2874,24 @@ mod platform {
         }
     }
 
-    struct AutoreleasePool<'a> {
-        libs: &'a CocoaLibs,
+    struct AutoreleasePool {
+        pop: FnAutoreleasePop,
         token: *mut c_void,
     }
 
-    impl<'a> AutoreleasePool<'a> {
-        fn new(libs: &'a CocoaLibs) -> Self {
+    impl AutoreleasePool {
+        fn new(libs: &CocoaLibs) -> Self {
             let token = unsafe { (libs.autorelease_push)() };
-            Self { libs, token }
+            Self {
+                pop: libs.autorelease_pop,
+                token,
+            }
         }
     }
 
-    impl Drop for AutoreleasePool<'_> {
+    impl Drop for AutoreleasePool {
         fn drop(&mut self) {
-            unsafe { (self.libs.autorelease_pop)(self.token) };
+            unsafe { (self.pop)(self.token) };
         }
     }
 
