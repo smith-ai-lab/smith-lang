@@ -49,6 +49,8 @@ fn main() -> ExitCode {
 struct Request {
     target: Target,
     entry: PathBuf,
+    /// Project root when `entry` was resolved relative to an enclosing `project.smith`.
+    root: Option<PathBuf>,
     /// The task of `project.smith` the executable starts at, when a name that is
     /// not a file's was given.
     task: Option<String>,
@@ -251,9 +253,23 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
             }
         }
     };
+    let (entry, root) = match entry {
+        Some(path) => (path, None),
+        None => {
+            let project_root = find_root().filter(|root| {
+                report.is_some()
+                    || (!Path::new("main.smith").is_file() && root.join("main.smith").is_file())
+            });
+            match project_root {
+                Some(root) => (root.join("main.smith"), Some(root)),
+                None => (PathBuf::from("main.smith"), None),
+            }
+        }
+    };
     Ok(Request {
         target,
-        entry: entry.unwrap_or_else(|| PathBuf::from("main.smith")),
+        entry,
+        root,
         task,
         timings,
         map,
@@ -825,6 +841,10 @@ struct Files {
 impl Files {
     fn in_current_folder(entry: &Path) -> Result<Files, String> {
         let root = std::env::current_dir().map_err(|e| format!("cannot find this folder: {e}"))?;
+        Ok(Self::in_folder(root, entry))
+    }
+
+    fn in_folder(root: PathBuf, entry: &Path) -> Files {
         let relative = entry.strip_prefix(&root).unwrap_or(entry);
         let mut parts: Vec<String> = Vec::new();
         for part in relative.with_extension("").components() {
@@ -838,12 +858,12 @@ impl Files {
             }
         }
         let entry = (!parts.is_empty()).then(|| parts.join("."));
-        Ok(Files {
+        Files {
             root,
             entry,
             read: RefCell::new(BTreeSet::new()),
             written: BTreeMap::new(),
-        })
+        }
     }
 
     /// The files of the project in the folder, built from no file of it.
@@ -996,7 +1016,10 @@ fn build_timed(
     let (stem, source, files) = timings.stage("read", || {
         read.push(absolute(entry));
         let (stem, source) = read_entry(entry)?;
-        let files = Files::in_current_folder(entry)?;
+        let files = match &request.root {
+            Some(root) => Files::in_folder(root.clone(), entry),
+            None => Files::in_current_folder(entry)?,
+        };
         Ok::<_, String>((stem, source, files))
     })?;
     let compiled = smith::compile_project_files_timed(
@@ -1239,6 +1262,7 @@ fn run_task(task: &str, flags: &[OsString], timings: bool) -> Result<ExitCode, S
     let request = Request {
         target,
         entry: PathBuf::from("main.smith"),
+        root: None,
         task: Some(task.to_string()),
         timings,
         map: false,
@@ -1341,6 +1365,7 @@ fn watch_command(name: &str, rest: &[OsString], timings: bool) -> Result<ExitCod
             let request = Request {
                 target,
                 entry: PathBuf::from("main.smith"),
+                root: None,
                 task: Some(task.to_string()),
                 timings,
                 map: false,

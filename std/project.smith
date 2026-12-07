@@ -1,5 +1,5 @@
 use std.bits (bit_and, bit_or, shift_left, shift_right)
-use std.fs (Fs, read_text)
+use std.fs (Fs, read_text, write_all)
 use std.int (narrow, wrapping_add, wrapping_shift_left, wrapping_sub)
 use std.list (append, freeze, push)
 use std.text (from_utf8, split, trim_end)
@@ -535,6 +535,13 @@ pub fn build(package: Package; target: Target = .host) -> Result[Built, BuildErr
     _ { target }
   }
   report_path = ".smith-build-report"
+  match read_text(report_path) {
+    .ok(_stale) {
+      empty: List[Byte] = []
+      _ = write_all(report_path, empty)
+    }
+    .err(_e) { () }
+  }
   cli_target = target_cli_name(chosen)
   code = match spawn_smith(["build", "--report", report_path, "--target", cli_target]) {
     .ok(c) { c }
