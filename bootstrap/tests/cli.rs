@@ -110,6 +110,10 @@ pub const ONCE: &[Test] = &[
         "a_failed_build_lists_the_stages_that_ran_after_its_errors",
         a_failed_build_lists_the_stages_that_ran_after_its_errors,
     ),
+    (
+        "timings_stages_sum_to_total_for_single_and_multi_file_programs",
+        timings_stages_sum_to_total_for_single_and_multi_file_programs,
+    ),
 ];
 
 /// The tests whose result depends on the kind of machine they run on.
@@ -338,7 +342,7 @@ pub fn timing_lines(text: &str) -> Vec<(String, f64)> {
     let lines: Vec<&str> = text.lines().collect();
     let first = lines
         .iter()
-        .position(|l| l.starts_with("lex "))
+        .position(|l| l.starts_with("read "))
         .unwrap_or_else(|| panic!("no timings in {text:?}"));
     lines[first..]
         .iter()
@@ -353,9 +357,9 @@ pub fn timing_lines(text: &str) -> Vec<(String, f64)> {
         .collect()
 }
 
-const STAGES: [&str; 12] = [
-    "lex", "parse", "check", "inline", "trim", "thread", "fold", "common", "hoist", "remove",
-    "emit", "write",
+const STAGES: [&str; 14] = [
+    "read", "lex", "prepare", "parse", "check", "inline", "trim", "thread", "fold", "common",
+    "hoist", "remove", "emit", "write",
 ];
 
 /// The cases with a file of this extension beside them.
@@ -447,4 +451,91 @@ fn run_prints_the_timings_before_the_program_runs() {
         .expect("the program ran last");
     let names: Vec<_> = timing_lines(output).into_iter().map(|(n, _)| n).collect();
     assert_eq!(names.last().map(String::as_str), Some("total"));
+}
+
+fn timings_stages_sum_to_total_for_single_and_multi_file_programs() {
+    let run_cached = |dir: &Path, cache: &Path, args: &[&str]| -> Output {
+        crate::clock::output_within(
+            Command::new(env!("CARGO_BIN_EXE_smith"))
+                .args(args)
+                .env("SMITH_CACHE_DIR", cache)
+                .current_dir(dir),
+            true,
+        )
+        .unwrap()
+    };
+    let assert_sum = |label: &str, out: &Output, expected_stages: &[&str]| {
+        assert!(out.status.success(), "{label}: {}", stderr(out));
+        let lines = timing_lines(&stderr(out));
+        let names: Vec<&str> = lines.iter().map(|(n, _)| n.as_str()).collect();
+        let mut expected = expected_stages.to_vec();
+        expected.push("total");
+        assert_eq!(names, expected, "{label}");
+        assert!(!names.contains(&"other"), "{label}: unexpected `other`");
+        let ((_, total), stages) = lines.split_last().unwrap();
+        let sum: f64 = stages.iter().map(|(_, t)| *t).sum();
+        let tolerance = (0.5_f64).max(*total * 0.05);
+        assert!(
+            (*total - sum).abs() <= tolerance,
+            "{label}: stages sum to {sum:.2} ms vs total {total:.2} ms (diff {:.2} ms, tol {tolerance:.2} ms): {lines:?}",
+            *total - sum
+        );
+    };
+
+    let target = any().name();
+    let check_stages = ["read", "lex", "prepare", "parse", "check"];
+
+    // Single-file program: cold build, warm build, warm check.
+    let single = folder("timings_sum_single");
+    let cache = folder("timings_sum_cache");
+    std::fs::write(single.join("hello.smith"), HELLO).unwrap();
+    assert_sum(
+        "single cold build",
+        &run_cached(&single, &cache, &["--timings", "build", "--target", target, "hello.smith"]),
+        &STAGES,
+    );
+    assert_sum(
+        "single warm build",
+        &run_cached(&single, &cache, &["--timings", "build", "--target", target, "hello.smith"]),
+        &STAGES,
+    );
+    assert_sum(
+        "single warm check",
+        &run_cached(&single, &cache, &["--timings", "check", "hello.smith"]),
+        &check_stages,
+    );
+
+    // Multi-file program (with an imported module and an unreached module):
+    // cold build, warm build, whole-project check.
+    let multi = folder("timings_sum_multi");
+    std::fs::write(
+        multi.join("helper.smith"),
+        "pub fn add(a: u8, b: u8) -> u16 { a + b }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        multi.join("unused_mod.smith"),
+        "pub fn keep(a: u8) -> u8 { a }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        multi.join("main.smith"),
+        "use std.console (Console, print)\nuse helper (add)\nfn main() <Console> { print(\"{add(1, 2)}\") }\n",
+    )
+    .unwrap();
+    assert_sum(
+        "multi cold build",
+        &run_cached(&multi, &cache, &["--timings", "build", "--target", target, "main.smith"]),
+        &STAGES,
+    );
+    assert_sum(
+        "multi warm build",
+        &run_cached(&multi, &cache, &["--timings", "build", "--target", target, "main.smith"]),
+        &STAGES,
+    );
+    assert_sum(
+        "multi warm check",
+        &run_cached(&multi, &cache, &["--timings", "check"]),
+        &check_stages,
+    );
 }

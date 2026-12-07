@@ -497,13 +497,19 @@ pub fn lower_in(
 ) -> Result<scalar::Program, Vec<diag::Error>> {
     let tokens = lexer::lex(source).map_err(in_order)?;
     let modules = check::Library::new(library);
-    values::run(tokens, &modules, |tokens, unbuilt| {
-        let mut file = parser::parse_with_groups(&tokens, &|p, n| modules.is_module_group(p, n))
-            .map_err(in_order)?;
-        file.unbuilt.extend(unbuilt);
-        with_function_args(&mut file, source);
-        check::check(file, &modules).map_err(in_order)
-    })
+    values::run(
+        tokens,
+        &modules,
+        &mut Timings::new(),
+        |tokens, unbuilt, _| {
+            let mut file =
+                parser::parse_with_groups(&tokens, &|p, n| modules.is_module_group(p, n))
+                    .map_err(in_order)?;
+            file.unbuilt.extend(unbuilt);
+            with_function_args(&mut file, source);
+            check::check(file, &modules).map_err(in_order)
+        },
+    )
     .map(|checked| checked.program)
     .map_err(in_order)
 }
@@ -551,13 +557,19 @@ pub fn check_in_embedded(
 pub fn core_terms(source: &[u8]) -> Result<Vec<core::Function>, Vec<diag::Error>> {
     let tokens = lexer::lex(source).map_err(in_order)?;
     let modules = check::Library::standard();
-    values::run(tokens, &modules, |tokens, unbuilt| {
-        let mut file = parser::parse_with_groups(&tokens, &|p, n| modules.is_module_group(p, n))
-            .map_err(in_order)?;
-        file.unbuilt.extend(unbuilt);
-        with_function_args(&mut file, source);
-        check::check_core(file, &modules).map_err(in_order)
-    })
+    values::run(
+        tokens,
+        &modules,
+        &mut Timings::new(),
+        |tokens, unbuilt, _| {
+            let mut file =
+                parser::parse_with_groups(&tokens, &|p, n| modules.is_module_group(p, n))
+                    .map_err(in_order)?;
+            file.unbuilt.extend(unbuilt);
+            with_function_args(&mut file, source);
+            check::check_core(file, &modules).map_err(in_order)
+        },
+    )
     .map(|checked| checked.core)
     .map_err(in_order)
 }
@@ -591,14 +603,16 @@ fn checked_in_mode(
     let tokens = timings
         .stage("lex", || lexer::lex(source))
         .map_err(in_order)?;
-    values::run(tokens, library, |tokens, unbuilt| {
+    values::run(tokens, library, timings, |tokens, unbuilt, timings| {
         let mut file = timings
             .stage("parse", || {
                 parser::parse_with_groups(&tokens, &|p, n| library.is_module_group(p, n))
             })
             .map_err(in_order)?;
-        file.unbuilt.extend(unbuilt);
-        with_function_args(&mut file, source);
+        timings.stage("prepare", || {
+            file.unbuilt.extend(unbuilt);
+            with_function_args(&mut file, source);
+        });
         timings
             .stage("check", || {
                 if build {

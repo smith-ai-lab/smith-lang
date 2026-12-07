@@ -259,11 +259,14 @@ fn check_reading(
     }
     let whole_project = entry.is_none();
     let entry = entry.unwrap_or_else(|| PathBuf::from("main.smith"));
-    read.push(absolute(&entry));
-    let (_, source) = read_entry(&entry)?;
-    let files = Files::in_current_folder(&entry)?;
-    let project = files.project();
     let mut stages = Timings::new();
+    let (source, files) = stages.stage("read", || {
+        read.push(absolute(&entry));
+        let (_, source) = read_entry(&entry)?;
+        let files = Files::in_current_folder(&entry)?;
+        Ok::<_, String>((source, files))
+    })?;
+    let project = files.project();
     let found = match smith::check_project_timed(&source, &project, &mut stages) {
         Ok(warnings) => warnings,
         Err(errors) => errors,
@@ -273,11 +276,12 @@ fn check_reading(
     // A file that no `use` reached is read too, and what is wrong in it said,
     // though no build reads it.
     if whole_project {
-        for name in files.unreached() {
+        let unreached = stages.stage("read", || files.unreached());
+        for name in unreached {
             if files.read.borrow().contains(&name) {
                 continue;
             }
-            let found = smith::check_module(&name, &project);
+            let found = stages.stage("check", || smith::check_module(&name, &project));
             failed |= !found.is_empty();
             report.push_str(&files.render(&entry.to_string_lossy(), &source, &found));
         }
@@ -312,10 +316,13 @@ fn hole(args: &[OsString], timings: bool) -> Result<ExitCode, String> {
         }
     }
     let entry = entry.unwrap_or_else(|| PathBuf::from("main.smith"));
-    let (_, source) = read_entry(&entry)?;
-    let files = Files::in_current_folder(&entry)?;
-    let project = files.project();
     let mut stages = Timings::new();
+    let (source, files) = stages.stage("read", || {
+        let (_, source) = read_entry(&entry)?;
+        let files = Files::in_current_folder(&entry)?;
+        Ok::<_, String>((source, files))
+    })?;
+    let project = files.project();
     match smith::holes_project_timed(&source, &project, &mut stages) {
         Ok(holes) => {
             let report = files.render(&entry.to_string_lossy(), &source, &holes);
@@ -504,38 +511,42 @@ fn test_in(
         failed: 0,
         times: Vec::new(),
     };
+    let mut stages = Timings::new();
     let mut files: Vec<TestFile> = Vec::new();
     let mut number = 0;
-    for path in found {
-        let (_, bytes) = read_entry(&root.join(path))?;
-        let source = String::from_utf8_lossy(&bytes).into_owned();
-        let tests = match smith::testing::read(&source) {
-            Ok(tests) => tests,
-            Err(errors) => {
-                eprint!("{}", Files::at(root).render(path, &bytes, &errors));
-                ran.failed += 1;
+    stages.stage("read", || -> Result<(), String> {
+        for path in found {
+            let (_, bytes) = read_entry(&root.join(path))?;
+            let source = String::from_utf8_lossy(&bytes).into_owned();
+            let tests = match smith::testing::read(&source) {
+                Ok(tests) => tests,
+                Err(errors) => {
+                    eprint!("{}", Files::at(root).render(path, &bytes, &errors));
+                    ran.failed += 1;
+                    continue;
+                }
+            };
+            let chosen: Vec<(usize, String)> = (tests.tests.iter())
+                .filter(|t| name.is_none_or(|n| t.name.contains(n)))
+                .map(|t| {
+                    number += 1;
+                    (number - 1, t.name.clone())
+                })
+                .collect();
+            if chosen.is_empty() && tests.parses {
                 continue;
             }
-        };
-        let chosen: Vec<(usize, String)> = (tests.tests.iter())
-            .filter(|t| name.is_none_or(|n| t.name.contains(n)))
-            .map(|t| {
-                number += 1;
-                (number - 1, t.name.clone())
-            })
-            .collect();
-        if chosen.is_empty() && tests.parses {
-            continue;
+            let module = path.trim_end_matches(".smith").replace('/', ".");
+            files.push(TestFile {
+                path: path.clone(),
+                module,
+                source,
+                tests,
+                chosen,
+            });
         }
-        let module = path.trim_end_matches(".smith").replace('/', ".");
-        files.push(TestFile {
-            path: path.clone(),
-            module,
-            source,
-            tests,
-            chosen,
-        });
-    }
+        Ok(())
+    })?;
     if files.is_empty() {
         return Ok(ran);
     }
@@ -546,25 +557,27 @@ fn test_in(
         )
     })?;
     let width = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    let mut stages = Timings::new();
     let built = loop {
-        let mut written = BTreeMap::new();
-        let chosen: Vec<Vec<(usize, &str)>> = (files.iter())
-            .map(|f| f.chosen.iter().map(|(k, n)| (*k, n.as_str())).collect())
-            .collect();
-        let shown: Vec<smith::testing::File> = (files.iter().zip(&chosen))
-            .map(|(f, chosen)| {
-                written.insert(f.module.clone(), f.tests.module(&f.source, chosen));
-                smith::testing::File {
-                    module: &f.module,
-                    tests: &f.tests,
-                    chosen,
-                }
-            })
-            .collect();
-        let program = smith::testing::program(&shown, width, seed);
-        let mut each = Files::at(root);
-        each.written = written;
+        let (program, each) = stages.stage("read", || {
+            let mut written = BTreeMap::new();
+            let chosen: Vec<Vec<(usize, &str)>> = (files.iter())
+                .map(|f| f.chosen.iter().map(|(k, n)| (*k, n.as_str())).collect())
+                .collect();
+            let shown: Vec<smith::testing::File> = (files.iter().zip(&chosen))
+                .map(|(f, chosen)| {
+                    written.insert(f.module.clone(), f.tests.module(&f.source, chosen));
+                    smith::testing::File {
+                        module: &f.module,
+                        tests: &f.tests,
+                        chosen,
+                    }
+                })
+                .collect();
+            let program = smith::testing::program(&shown, width, seed);
+            let mut each = Files::at(root);
+            each.written = written;
+            (program, each)
+        });
         let built =
             smith::compile_tests_timed(program.as_bytes(), &each.project(), target, &mut stages);
         let errors = match built {
@@ -940,9 +953,12 @@ fn build_timed(
         return build_task(task, request, timings, read);
     }
     let entry = &request.entry;
-    read.push(absolute(entry));
-    let (stem, source) = read_entry(entry)?;
-    let files = Files::in_current_folder(entry)?;
+    let (stem, source, files) = timings.stage("read", || {
+        read.push(absolute(entry));
+        let (stem, source) = read_entry(entry)?;
+        let files = Files::in_current_folder(entry)?;
+        Ok::<_, String>((stem, source, files))
+    })?;
     let compiled = smith::compile_project_files_timed(
         &source,
         &files.project(),
@@ -1104,18 +1120,22 @@ fn build_task(
     timings: &mut Timings,
     reading: &mut Vec<PathBuf>,
 ) -> Result<PathBuf, String> {
-    if let Some(root) = find_root() {
-        reading.push(root.join("project.smith"));
-    }
-    let (root, read) = project_with_task(task)?;
+    let (root, read, program, files) = timings.stage("read", || {
+        if let Some(root) = find_root() {
+            reading.push(root.join("project.smith"));
+        }
+        let (root, read) = project_with_task(task)?;
+        let found = read.task(task).expect("project_with_task found it");
+        let program = found.program();
+        let files = Files {
+            root: root.clone(),
+            entry: None,
+            read: RefCell::new(BTreeSet::new()),
+            written: BTreeMap::from([("project".to_string(), read.module.clone())]),
+        };
+        Ok::<_, String>((root, read, program, files))
+    })?;
     let found = read.task(task).expect("project_with_task found it");
-    let program = found.program();
-    let files = Files {
-        root: root.clone(),
-        entry: None,
-        read: RefCell::new(BTreeSet::new()),
-        written: BTreeMap::from([("project".to_string(), read.module.clone())]),
-    };
     let compiled = smith::compile_project_files_timed(
         program.as_bytes(),
         &files.project(),

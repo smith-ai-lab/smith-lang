@@ -22,10 +22,12 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 use crate::check::{Checked, Library, STEP};
 use crate::diag::{Error, Pos};
 use crate::lexer::{Piece, Tok, Token};
+use crate::timings::Timings;
 
 /// How many lines apart two copies are. A file has fewer lines than this.
 const LINES: usize = 1 << 24;
@@ -1348,8 +1350,10 @@ pub(crate) fn module_tokens(name: &str, at: usize) -> Option<(Vec<Token>, Vec<Er
 pub(crate) fn run(
     tokens: Vec<Token>,
     library: &Library,
-    mut attempt: impl FnMut(Vec<Token>, Vec<Error>) -> Result<Checked, Vec<Error>>,
+    timings: &mut Timings,
+    mut attempt: impl FnMut(Vec<Token>, Vec<Error>, &mut Timings) -> Result<Checked, Vec<Error>>,
 ) -> Result<Checked, Vec<Error>> {
+    let begin = Instant::now();
     let mut pre = Vec::new();
     let split = split(&tokens, 0, &mut pre);
     let mut state = State::default();
@@ -1363,7 +1367,8 @@ pub(crate) fn run(
     }
     if taken.is_empty() && state.modules.is_empty() {
         STATE.with(|s| *s.borrow_mut() = State::default());
-        return attempt(tokens, Vec::new());
+        timings.record("prepare", begin.elapsed());
+        return attempt(tokens, Vec::new(), timings);
     }
     drop(tokens);
     take_imports(&mut state, 0, &base);
@@ -1373,8 +1378,10 @@ pub(crate) fn run(
         .map(|t| (t.name.clone(), Rc::new(t)))
         .collect();
     STATE.with(|s| *s.borrow_mut() = state);
+    timings.record("prepare", begin.elapsed());
     let mut last = None;
     for _ in 0..ROUNDS {
+        let round_begin = Instant::now();
         let (tokens, found) = STATE.with(|s| {
             let mut s = s.borrow_mut();
             s.grew = false;
@@ -1386,13 +1393,15 @@ pub(crate) fn run(
             let tokens = s.file_tokens(0, 0, &mut errors);
             (tokens, errors)
         });
+        timings.record("prepare", round_begin.elapsed());
         if !found.is_empty() {
             last = Some(Err(found.into_iter().chain(pre.iter().cloned()).collect()));
             break;
         }
-        let result = attempt(tokens, pre.clone());
+        let result = attempt(tokens, pre.clone(), timings);
         // A module that was read before another asked it for a copy is read
         // again, with the copy.
+        let grew_begin = Instant::now();
         let grew = STATE.with(|s| {
             let s = s.borrow();
             s.grew
@@ -1401,14 +1410,17 @@ pub(crate) fn run(
                         .is_some_and(|had| s.copies.iter().filter(|c| c.0 == file).count() > had)
                 })
         });
+        timings.record("prepare", grew_begin.elapsed());
         last = Some(result);
         if !grew {
             break;
         }
     }
+    let post_begin = Instant::now();
     let result = last.expect("one round ran");
     let result = STATE.with(|s| put_back(&s.borrow(), result));
     STATE.with(|s| *s.borrow_mut() = State::default());
+    timings.record("prepare", post_begin.elapsed());
     result
 }
 

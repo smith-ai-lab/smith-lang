@@ -24,12 +24,22 @@ impl Timings {
     }
 
     /// Runs one stage and records how long it took, whether or not it
-    /// succeeded.
+    /// succeeded. When a stage of the same name runs more than once, its time
+    /// is added to the first entry so each stage appears once in order.
     pub fn stage<T>(&mut self, name: &'static str, run: impl FnOnce() -> T) -> T {
         let begin = Instant::now();
         let result = run();
-        self.stages.push((name, begin.elapsed()));
+        self.record(name, begin.elapsed());
         result
+    }
+
+    /// Adds `elapsed` to `name`, creating the stage entry on first use.
+    pub fn record(&mut self, name: &'static str, elapsed: Duration) {
+        if let Some((_, time)) = self.stages.iter_mut().find(|(n, _)| *n == name) {
+            *time += elapsed;
+        } else {
+            self.stages.push((name, elapsed));
+        }
     }
 
     /// One line for each stage that ran, and then one for the total.
