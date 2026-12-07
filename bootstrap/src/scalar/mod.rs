@@ -512,6 +512,30 @@ pub enum Raw {
     /// calls and its errors are the kernel's own. It gives 0 on Linux and 1 on
     /// macOS.
     Kind,
+    /// Runs an external program and waits for it to finish.
+    /// On macOS: `posix_spawnp` + `waitpid`, taking `(program_cstr, argv)` and
+    /// returning the non-negative `waitpid` status or `-errno`.
+    /// On Windows: `CreateProcessW` + `WaitForSingleObject` + `GetExitCodeProcess`,
+    /// taking `(cmd_line_utf16)` and returning the 32-bit exit code or `-GetLastError()`.
+    ProcessRun,
+    /// Linux `pipe2(fds, flags)` for `std.process`.
+    ProcessPipe,
+    /// Linux `fork()` (x86-64) or `clone(SIGCHLD, 0, 0, 0, 0)` (arm64) for `std.process`.
+    ProcessFork,
+    /// Linux `execve(path, argv, envp)` for `std.process`.
+    ProcessExecve,
+    /// Linux `wait4(pid, status, options, rusage)` for `std.process`.
+    ProcessWait4,
+    /// Linux `_exit(code)` for `std.process`.
+    ProcessExit,
+    /// Linux `openat(dirfd, path, flags, mode)` for `std.process`.
+    ProcessOpen,
+    /// Linux `read(fd, buf, count)` for `std.process`.
+    ProcessRead,
+    /// Linux `write(fd, buf, count)` for `std.process`.
+    ProcessWrite,
+    /// Linux `close(fd)` for `std.process`.
+    ProcessClose,
 }
 
 /// What an instruction does with two integers of the same size, except a
@@ -1488,6 +1512,31 @@ impl Program {
                 i.op,
                 Op::System {
                     call: System::Raw(Raw::Kqueue | Raw::Kevent | Raw::Now),
+                    ..
+                }
+            )
+        })
+    }
+
+    /// Whether the program asks the OS to spawn an external process.
+    pub fn asks_the_process(&self) -> bool {
+        let instructions = self.functions.iter().flat_map(|f| &f.blocks);
+        instructions.flat_map(|b| &b.instructions).any(|i| {
+            matches!(
+                i.op,
+                Op::System {
+                    call: System::Raw(
+                        Raw::ProcessRun
+                            | Raw::ProcessPipe
+                            | Raw::ProcessFork
+                            | Raw::ProcessExecve
+                            | Raw::ProcessWait4
+                            | Raw::ProcessExit
+                            | Raw::ProcessOpen
+                            | Raw::ProcessRead
+                            | Raw::ProcessWrite
+                            | Raw::ProcessClose
+                    ),
                     ..
                 }
             )

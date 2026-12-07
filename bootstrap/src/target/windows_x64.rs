@@ -4,11 +4,12 @@
 
 use super::Part;
 use super::pe::{
-    self, ACCEPT, BIND, CLOSE_HANDLE, CLOSE_SOCKET, CONNECT, CREATE_FILE, EXIT_PROCESS,
-    GET_COMMAND_LINE, GET_FILE_SIZE, GET_LAST_ERROR, GET_SOCK_NAME, GET_STD_HANDLE, LISTEN,
-    MEM_COMMIT_RESERVE, MOST_PER_WRITE, Machine, PAGE_READWRITE, READ_FILE, RECV_FROM, SEND_TO,
-    SET_SOCK_OPT, SOCKET, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, VIRTUAL_ALLOC,
-    WRITE_FILE, WSA_GET_LAST_ERROR, WSA_STARTUP, process_prng, socket_slot,
+    self, ACCEPT, BIND, CLOSE_HANDLE, CLOSE_SOCKET, CONNECT, CREATE_FILE, CREATE_PROCESS,
+    EXIT_PROCESS, GET_COMMAND_LINE, GET_EXIT_CODE_PROCESS, GET_FILE_SIZE, GET_LAST_ERROR,
+    GET_SOCK_NAME, GET_STD_HANDLE, LISTEN, MEM_COMMIT_RESERVE, MOST_PER_WRITE, Machine,
+    PAGE_READWRITE, READ_FILE, RECV_FROM, SEND_TO, SET_SOCK_OPT, SOCKET, STD_ERROR_HANDLE,
+    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, VIRTUAL_ALLOC, WAIT_FOR_SINGLE_OBJECT, WRITE_FILE,
+    WSA_GET_LAST_ERROR, WSA_STARTUP, process_prng, socket_slot,
 };
 use super::x86_64::{
     self, Asm, NE, Place, R8, R9, R10, RAX, RBX, RCX, RDI, RDX, RSI, Reg, System, Z,
@@ -38,13 +39,19 @@ const RBX_AT: u32 = 48;
 pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
     let net = program.asks_the_network();
     let files = program.asks_the_files();
-    let (asm, mut data, parts) = match (net, program.reads(), files) {
-        (true, _, true) => x86_64::code::<Windows<true, true, true>>(program),
-        (true, _, false) => x86_64::code::<Windows<true, true, false>>(program),
-        (false, true, true) => x86_64::code::<Windows<true, false, true>>(program),
-        (false, true, false) => x86_64::code::<Windows<true, false, false>>(program),
-        (false, false, true) => x86_64::code::<Windows<false, false, true>>(program),
-        (false, false, false) => x86_64::code::<Windows<false, false, false>>(program),
+    let process = program.asks_the_process();
+    let (asm, mut data, parts) = match (net, program.reads(), files, process) {
+        (true, _, _, true) => x86_64::code::<Windows<true, true, true, true>>(program),
+        (true, _, true, false) => x86_64::code::<Windows<true, true, true, false>>(program),
+        (true, _, false, false) => x86_64::code::<Windows<true, true, false, false>>(program),
+        (false, true, _, true) => x86_64::code::<Windows<true, false, true, true>>(program),
+        (false, true, true, false) => x86_64::code::<Windows<true, false, true, false>>(program),
+        (false, true, false, false) => x86_64::code::<Windows<true, false, false, false>>(program),
+        (false, false, _, true) => x86_64::code::<Windows<false, false, true, true>>(program),
+        (false, false, true, false) => x86_64::code::<Windows<false, false, true, false>>(program),
+        (false, false, false, false) => {
+            x86_64::code::<Windows<false, false, false, false>>(program)
+        }
     };
     let size = asm.len() + data.iter().map(|(_, d)| d.len()).sum::<usize>();
     let imports = pe::imports(
@@ -54,6 +61,7 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
         program.reads(),
         net,
         files,
+        process,
     );
     // The image has no relocations and is loaded where it asks to be, so an
     // address among the data is written as the build knows it.
@@ -69,11 +77,13 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
 
 /// Whether the program reads standard input, which moves the slot of
 /// `ProcessPrng`, whether it carries `net`, which asks for the sockets
-/// of `WS2_32.dll` and moves it again, and whether it asks for the files, which
-/// imports more of `KERNEL32.dll` and moves them both.
-struct Windows<const READS: bool, const NET: bool, const FILES: bool>;
+/// of `WS2_32.dll` and moves it again, and whether it asks for files or
+/// processes, which imports more of `KERNEL32.dll` and moves them both.
+struct Windows<const READS: bool, const NET: bool, const FILES: bool, const PROCESS: bool>;
 
-impl<const READS: bool, const NET: bool, const FILES: bool> System for Windows<READS, NET, FILES> {
+impl<const READS: bool, const NET: bool, const FILES: bool, const PROCESS: bool> System
+    for Windows<READS, NET, FILES, PROCESS>
+{
     const RESERVED: u32 = RESERVED;
     const STACK_BY_PAGE: bool = true;
     /// rsi and rdi, which calls preserve.
@@ -166,7 +176,7 @@ impl<const READS: bool, const NET: bool, const FILES: bool> System for Windows<R
         let end = asm.label();
         asm.mov(RCX, RDI);
         asm.mov(RDX, RSI);
-        asm.call_slot(process_prng(READS, NET, FILES));
+        asm.call_slot(process_prng(READS, NET, FILES, PROCESS));
         asm.test32(RAX);
         asm.jcc(Z, refused);
         asm.mov32(RAX, 0);
@@ -189,7 +199,7 @@ impl<const READS: bool, const NET: bool, const FILES: bool> System for Windows<R
             asm.reserve_stack(512);
             asm.mov32(RCX, 0x0202);
             asm.stack_address(RDX, 32);
-            asm.call_slot(socket_slot(WSA_STARTUP, FILES));
+            asm.call_slot(socket_slot(WSA_STARTUP, FILES, PROCESS));
             asm.release_stack(512);
         }
     }
@@ -203,7 +213,58 @@ impl<const READS: bool, const NET: bool, const FILES: bool> System for Windows<R
     /// 64-bit number first. Those that give a socket give 64 bits.
     fn raw(asm: &mut Asm, call: Raw) {
         if call == Raw::Kind {
-            asm.mov32(RAX, if NET || FILES { 2 } else { 0 });
+            asm.mov32(RAX, if NET || FILES || PROCESS { 2 } else { 0 });
+            return;
+        }
+        if PROCESS && call == Raw::ProcessRun {
+            // RDI = writable UTF-16LE command line buffer
+            let failed = asm.label();
+            let done = asm.label();
+            asm.reserve_stack(224);
+            // Zero STARTUPINFOW (104 bytes at +112..+216) and set cb = 104.
+            asm.mov32(RAX, 0);
+            for off in (112..216).step_by(8) {
+                asm.store(Place::Frame(off), RAX, 8);
+            }
+            asm.mov32(RAX, 104);
+            asm.store(Place::Frame(112), RAX, 4);
+            // CreateProcessW(NULL, cmdLine, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)
+            asm.mov32(RCX, 0);
+            asm.mov(RDX, RDI);
+            asm.mov32(R8, 0);
+            asm.mov32(R9, 0);
+            asm.mov32(RAX, 1);
+            asm.store(Place::Frame(32), RAX, 8);
+            asm.mov32(RAX, 0);
+            asm.store(Place::Frame(40), RAX, 8);
+            asm.store(Place::Frame(48), RAX, 8);
+            asm.store(Place::Frame(56), RAX, 8);
+            asm.stack_address(RAX, 112);
+            asm.store(Place::Frame(64), RAX, 8);
+            asm.stack_address(RAX, 88);
+            asm.store(Place::Frame(72), RAX, 8);
+            asm.call_slot(CREATE_PROCESS);
+            asm.test32(RAX);
+            asm.jcc(Z, failed);
+            // WaitForSingleObject(pi.hProcess, INFINITE)
+            asm.load(RCX, 8, false, Place::Frame(88));
+            asm.mov32(RDX, u32::MAX);
+            asm.call_slot(WAIT_FOR_SINGLE_OBJECT);
+            // GetExitCodeProcess(pi.hProcess, &exit_code)
+            asm.load(RCX, 8, false, Place::Frame(88));
+            asm.stack_address(RDX, 80);
+            asm.call_slot(GET_EXIT_CODE_PROCESS);
+            // CloseHandle(pi.hProcess) and CloseHandle(pi.hThread)
+            asm.load(RCX, 8, false, Place::Frame(88));
+            asm.call_slot(CLOSE_HANDLE);
+            asm.load(RCX, 8, false, Place::Frame(96));
+            asm.call_slot(CLOSE_HANDLE);
+            asm.load(RAX, 4, false, Place::Frame(80));
+            asm.jmp(done);
+            asm.bind(failed);
+            refused(asm, &[]);
+            asm.bind(done);
+            asm.release_stack(224);
             return;
         }
         if FILES && files_call(asm, call) {
@@ -238,14 +299,14 @@ impl<const READS: bool, const NET: bool, const FILES: bool> System for Windows<R
         asm.mov(R8, RDX);
         asm.mov(RDX, RSI);
         asm.mov(RCX, RDI);
-        asm.call_slot(socket_slot(function, FILES));
+        asm.call_slot(socket_slot(function, FILES, PROCESS));
         if int {
             asm.sign_extend32(RAX, RAX);
         }
         let given = asm.label();
         asm.cmp_imm8(RAX, -1);
         asm.jcc(NE, given);
-        asm.call_slot(socket_slot(WSA_GET_LAST_ERROR, FILES));
+        asm.call_slot(socket_slot(WSA_GET_LAST_ERROR, FILES, PROCESS));
         asm.sign_extend32(RCX, RAX);
         asm.mov32(RAX, 0);
         asm.sub(RAX, RCX);

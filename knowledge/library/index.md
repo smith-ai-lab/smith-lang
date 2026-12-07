@@ -54,3 +54,4 @@ The modules of the standard library, one file each, named for the module. A modu
 - [gpu.md](gpu.md): `std.gpu`, with persistent `Buffer[T]` handles, `Vec2`/`Vec4`, typed vertex and fragment shaders compiled to SPIR-V (Vulkan) and MSL (Metal), `Mesh[V]`, `Pipeline[V, U]`, `draw`, and `offscreen`.
 - [window.md](window.md): `std.window`, with the `Window` effect, scoped `Win` handles, pull-based `next_event`/`request_redraw`/`render`, and zero-FFI native windowing over Wayland, Win32, and Cocoa.
 - [hw.md](hw.md): `std.hw`, with the `Hardware` effect for volatile MMIO (`mmio_write_u8`, `mmio_read_u8`, `mmio_write_u32`, `mmio_read_u32`) and `halt` on freestanding bare-metal targets.
+- [process.md](process.md): `std.process`, with the `Process` effect (`run(program, args) -> Result[i32, ProcessError]`) for running external programs with inherited stdio and `PATH` lookup.

@@ -4,7 +4,8 @@
 
 use super::Part;
 use super::macho::{
-    self, EINTR, ERROR, EXIT, GETENTROPY, MMAP, MMAP_REQUEST, Machine, READ, WRITE,
+    self, EINTR, ERROR, EXIT, GETENTROPY, MMAP, MMAP_REQUEST, Machine, NS_GET_ENVIRON,
+    POSIX_SPAWNP, READ, WAITPID, WRITE,
 };
 use super::x86_64::{
     self, Asm, L, LE, NE, Place, R8, R9, R10, R12, RAX, RBX, RCX, RDI, RDX, RSI, Reg, S, System, Z,
@@ -21,10 +22,12 @@ const MACHINE: Machine = Machine {
 /// The executable for the program.
 pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
     let files = program.asks_the_files();
-    let (mut asm, data, parts) = if files {
-        x86_64::code::<Macos<true>>(program)
-    } else {
-        x86_64::code::<Macos<false>>(program)
+    let process = program.asks_the_process();
+    let (mut asm, data, parts) = match (files, process) {
+        (true, true) => x86_64::code::<Macos<true, true>>(program),
+        (true, false) => x86_64::code::<Macos<true, false>>(program),
+        (false, true) => x86_64::code::<Macos<false, true>>(program),
+        (false, false) => x86_64::code::<Macos<false, false>>(program),
     };
     // `__TEXT` cannot be written when the program is loaded at a place of the
     // system's choosing, so the data that hold an address are put in
@@ -41,6 +44,7 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
         program.asks_the_kernel() || program.waits_in_kqueue(),
         files,
         program.asks_for_descriptors(),
+        process,
     );
     let mut at = 0;
     let writable = apart.size;
@@ -64,9 +68,9 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
 
 /// `FILES` is whether the program asks for the files, which the calls of the
 /// files are built for, and which no other program is built with.
-struct Macos<const FILES: bool>;
+struct Macos<const FILES: bool, const PROCESS: bool>;
 
-impl<const FILES: bool> System for Macos<FILES> {
+impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
     /// Room for rbx and r12, which the write below keeps its place and its
     /// length in, and puts back.
     const RESERVED: u32 = 16;
@@ -191,6 +195,51 @@ impl<const FILES: bool> System for Macos<FILES> {
             asm.mov32(RAX, 1);
             return;
         }
+        if call == Raw::ProcessRun && PROCESS {
+            // RDI = program_cstr, RSI = argv
+            let spawned = asm.label();
+            let wait_again = asm.label();
+            let wait_failed = asm.label();
+            let done = asm.label();
+            asm.reserve_stack(32);
+            asm.store(Place::Frame(0), RDI, 8);
+            asm.store(Place::Frame(8), RSI, 8);
+            asm.call_slot(NS_GET_ENVIRON);
+            asm.load(R9, 8, false, Place::At(RAX));
+            asm.stack_address(RDI, 16);
+            asm.load(RSI, 8, false, Place::Frame(0));
+            asm.mov32(RDX, 0);
+            asm.mov32(RCX, 0);
+            asm.load(R8, 8, false, Place::Frame(8));
+            asm.call_slot(POSIX_SPAWNP);
+            asm.test32(RAX);
+            asm.jcc(Z, spawned);
+            asm.sign_extend32(RCX, RAX);
+            asm.mov32(RAX, 0);
+            asm.sub(RAX, RCX);
+            asm.jmp(done);
+            asm.bind(spawned);
+            asm.bind(wait_again);
+            asm.load(RDI, 4, false, Place::Frame(16));
+            asm.stack_address(RSI, 24);
+            asm.mov32(RDX, 0);
+            asm.call_slot(WAITPID);
+            asm.sign_extend32(RAX, RAX);
+            asm.test(RAX);
+            asm.jcc(S, wait_failed);
+            asm.load(RAX, 4, false, Place::Frame(24));
+            asm.jmp(done);
+            asm.bind(wait_failed);
+            asm.call_slot(ERROR);
+            asm.load(RCX, 4, false, Place::At(RAX));
+            asm.cmp_imm8(RCX, EINTR as i8);
+            asm.jcc(Z, wait_again);
+            asm.mov32(RAX, 0);
+            asm.sub(RAX, RCX);
+            asm.bind(done);
+            asm.release_stack(32);
+            return;
+        }
         // macOS has no `epoll`, and what is built for it is never run there.
         // The calls of the files are `read`, `write`, and the wrappers that
         // only a program that asks for the files imports, which gives minus 38
@@ -208,7 +257,20 @@ impl<const FILES: bool> System for Macos<FILES> {
         );
         if matches!(
             call,
-            Raw::EpollCreate1 | Raw::EpollCtl | Raw::EpollWait | Raw::GetRandom
+            Raw::EpollCreate1
+                | Raw::EpollCtl
+                | Raw::EpollWait
+                | Raw::GetRandom
+                | Raw::ProcessRun
+                | Raw::ProcessPipe
+                | Raw::ProcessFork
+                | Raw::ProcessExecve
+                | Raw::ProcessWait4
+                | Raw::ProcessExit
+                | Raw::ProcessOpen
+                | Raw::ProcessRead
+                | Raw::ProcessWrite
+                | Raw::ProcessClose
         ) || of_files && !FILES
         {
             asm.mov64(RAX, -38i64 as u64);

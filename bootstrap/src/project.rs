@@ -51,15 +51,33 @@ pub struct Task {
 pub struct Read {
     /// The name of the package, when `package` is written.
     pub package: Option<String>,
+    /// The default build target of the package, when `target:` is written and non-empty.
+    pub target: Option<String>,
     /// The text of the module `project`, which is the file with the lines the
     /// compiler reads no further left empty.
     pub module: String,
     pub tasks: Vec<Task>,
 }
 
+/// The `target` field of `package` in `project.smith`, when set to a non-empty string.
+pub fn package_target(source: &str) -> Option<String> {
+    for line in source.split('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("package") && trimmed.contains('=') {
+            return trimmed
+                .split_once("target:")
+                .and_then(|(_, rest)| rest.split('"').nth(1))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+    }
+    None
+}
+
 /// Reads `project.smith`, or gives the errors in it.
 pub fn read(source: &str) -> Result<Read, Vec<Error>> {
     let mut package = None;
+    let mut target = None;
     let mut module = String::new();
     for line in source.split('\n') {
         let trimmed = line.trim_start();
@@ -67,6 +85,11 @@ pub fn read(source: &str) -> Result<Read, Vec<Error>> {
             package = trimmed
                 .split_once("name:")
                 .and_then(|(_, rest)| rest.split('"').nth(1))
+                .map(str::to_string);
+            target = trimmed
+                .split_once("target:")
+                .and_then(|(_, rest)| rest.split('"').nth(1))
+                .filter(|s| !s.is_empty())
                 .map(str::to_string);
         } else if !trimmed.starts_with("use std.project") {
             module.push_str(line);
@@ -189,6 +212,7 @@ pub fn read(source: &str) -> Result<Read, Vec<Error>> {
     if errors.is_empty() {
         Ok(Read {
             package,
+            target,
             module,
             tasks,
         })
@@ -458,8 +482,8 @@ fn fail_with(message: &str) -> String {
 
 /// The effects a system answers, as `provided-effects.md` lists them.
 const PROVIDED: &[&str] = &[
-    "Console", "Fs", "Net", "Time", "Entropy", "Ui", "Window", "Hardware", "Alloc", "Tasks", "Gpu",
-    "Diverge", "Exec",
+    "Console", "Fs", "Net", "Time", "Entropy", "Ui", "Window", "Hardware", "Process", "Alloc",
+    "Tasks", "Gpu", "Diverge", "Exec",
 ];
 
 /// Says of an error in `project.smith` that the task does not list an effect,

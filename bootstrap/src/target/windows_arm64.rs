@@ -4,13 +4,16 @@
 //! file is written by the PE writer `windows_x64` uses.
 
 use super::Part;
-use super::arm64::{self, Asm, EQ, LS, NE, Place, System, X0, X1, X2, X3, X4, X5, X19, X20, X21};
+use super::arm64::{
+    self, Asm, EQ, LS, NE, Place, System, X0, X1, X2, X3, X4, X5, X6, X7, X16, X19, X20, X21,
+};
 use super::pe::{
-    self, ACCEPT, BIND, CLOSE_HANDLE, CLOSE_SOCKET, CONNECT, CREATE_FILE, EXIT_PROCESS,
-    GET_COMMAND_LINE, GET_FILE_SIZE, GET_LAST_ERROR, GET_SOCK_NAME, GET_STD_HANDLE, LISTEN,
-    MEM_COMMIT_RESERVE, MOST_PER_WRITE, Machine, PAGE_READWRITE, READ_FILE, RECV_FROM, SEND_TO,
-    SET_SOCK_OPT, SOCKET, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, VIRTUAL_ALLOC,
-    WRITE_FILE, WSA_GET_LAST_ERROR, WSA_STARTUP, process_prng, socket_slot,
+    self, ACCEPT, BIND, CLOSE_HANDLE, CLOSE_SOCKET, CONNECT, CREATE_FILE, CREATE_PROCESS,
+    EXIT_PROCESS, GET_COMMAND_LINE, GET_EXIT_CODE_PROCESS, GET_FILE_SIZE, GET_LAST_ERROR,
+    GET_SOCK_NAME, GET_STD_HANDLE, LISTEN, MEM_COMMIT_RESERVE, MOST_PER_WRITE, Machine,
+    PAGE_READWRITE, READ_FILE, RECV_FROM, SEND_TO, SET_SOCK_OPT, SOCKET, STD_ERROR_HANDLE,
+    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, VIRTUAL_ALLOC, WAIT_FOR_SINGLE_OBJECT, WRITE_FILE,
+    WSA_GET_LAST_ERROR, WSA_STARTUP, process_prng, socket_slot,
 };
 use crate::scalar::{Program, Raw, Stream};
 
@@ -38,13 +41,17 @@ const SAVED: u32 = 8;
 pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
     let net = program.asks_the_network();
     let files = program.asks_the_files();
-    let (asm, mut data, parts) = match (net, program.reads(), files) {
-        (true, _, true) => arm64::code::<Windows<true, true, true>>(program),
-        (true, _, false) => arm64::code::<Windows<true, true, false>>(program),
-        (false, true, true) => arm64::code::<Windows<true, false, true>>(program),
-        (false, true, false) => arm64::code::<Windows<true, false, false>>(program),
-        (false, false, true) => arm64::code::<Windows<false, false, true>>(program),
-        (false, false, false) => arm64::code::<Windows<false, false, false>>(program),
+    let process = program.asks_the_process();
+    let (asm, mut data, parts) = match (net, program.reads(), files, process) {
+        (true, _, _, true) => arm64::code::<Windows<true, true, true, true>>(program),
+        (true, _, true, false) => arm64::code::<Windows<true, true, true, false>>(program),
+        (true, _, false, false) => arm64::code::<Windows<true, true, false, false>>(program),
+        (false, true, _, true) => arm64::code::<Windows<true, false, true, true>>(program),
+        (false, true, true, false) => arm64::code::<Windows<true, false, true, false>>(program),
+        (false, true, false, false) => arm64::code::<Windows<true, false, false, false>>(program),
+        (false, false, _, true) => arm64::code::<Windows<false, false, true, true>>(program),
+        (false, false, true, false) => arm64::code::<Windows<false, false, true, false>>(program),
+        (false, false, false, false) => arm64::code::<Windows<false, false, false, false>>(program),
     };
     let size = asm.len() + data.iter().map(|(_, d)| d.len()).sum::<usize>();
     let imports = pe::imports(
@@ -54,6 +61,7 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
         program.reads(),
         net,
         files,
+        process,
     );
     // The image is loaded at a place of the system's choosing, so each address
     // among the data is written as if it were loaded where it asks to be, and
@@ -71,11 +79,13 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
 
 /// Whether the program reads standard input, which moves the slot of
 /// `ProcessPrng`, whether it carries `net`, which asks for the sockets
-/// of `WS2_32.dll` and moves it again, and whether it asks for the files, which
-/// imports more of `KERNEL32.dll` and moves them both.
-struct Windows<const READS: bool, const NET: bool, const FILES: bool>;
+/// of `WS2_32.dll` and moves it again, and whether it asks for files or
+/// processes, which imports more of `KERNEL32.dll` and moves them both.
+struct Windows<const READS: bool, const NET: bool, const FILES: bool, const PROCESS: bool>;
 
-impl<const READS: bool, const NET: bool, const FILES: bool> System for Windows<READS, NET, FILES> {
+impl<const READS: bool, const NET: bool, const FILES: bool, const PROCESS: bool> System
+    for Windows<READS, NET, FILES, PROCESS>
+{
     const RESERVED: u32 = RESERVED;
     const STACK_BY_PAGE: bool = true;
 
@@ -170,7 +180,7 @@ impl<const READS: bool, const NET: bool, const FILES: bool> System for Windows<R
         let end = asm.label();
         asm.mov(X0, X1);
         asm.mov(X1, X2);
-        asm.call(process_prng(READS, NET, FILES));
+        asm.call(process_prng(READS, NET, FILES, PROCESS));
         asm.cbz_w(X0, refused);
         asm.mov_w(X0, 0);
         asm.branch(end);
@@ -191,7 +201,7 @@ impl<const READS: bool, const NET: bool, const FILES: bool> System for Windows<R
             asm.reserve_stack(512);
             asm.mov_w(X0, 0x0202);
             asm.stack_address(X1, 0);
-            asm.call(socket_slot(WSA_STARTUP, FILES));
+            asm.call(socket_slot(WSA_STARTUP, FILES, PROCESS));
             asm.release_stack(512);
         }
     }
@@ -204,7 +214,55 @@ impl<const READS: bool, const NET: bool, const FILES: bool> System for Windows<R
     /// 64-bit number first. Those that give a socket give 64 bits.
     fn raw(asm: &mut Asm, call: Raw) {
         if call == Raw::Kind {
-            asm.mov_w(X0, if NET || FILES { 2 } else { 0 });
+            asm.mov_w(X0, if NET || FILES || PROCESS { 2 } else { 0 });
+            return;
+        }
+        if PROCESS && call == Raw::ProcessRun {
+            // X0 = writable UTF-16LE command line buffer
+            let failed = asm.label();
+            let done = asm.label();
+            asm.reserve_stack(160);
+            // Zero STARTUPINFOW (104 bytes at +48..+152) and set cb = 104.
+            asm.mov_w(X1, 0);
+            for off in (48..152).step_by(8) {
+                asm.store(Place::Frame(off), X1, 8);
+            }
+            asm.mov_w(X1, 104);
+            asm.store(Place::Frame(48), X1, 4);
+            // CreateProcessW(NULL, cmdLine, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)
+            asm.mov(X1, X0);
+            asm.mov_w(X0, 0);
+            asm.mov_w(X2, 0);
+            asm.mov_w(X3, 0);
+            asm.mov_w(X4, 1);
+            asm.mov_w(X5, 0);
+            asm.mov_w(X6, 0);
+            asm.mov_w(X7, 0);
+            asm.stack_address(X16, 48);
+            asm.store(Place::Frame(0), X16, 8);
+            asm.stack_address(X16, 24);
+            asm.store(Place::Frame(8), X16, 8);
+            asm.call(CREATE_PROCESS);
+            asm.cbz_w(X0, failed);
+            // WaitForSingleObject(pi.hProcess, INFINITE)
+            asm.load(X0, 8, false, Place::Frame(24));
+            asm.mov64(X1, u64::from(u32::MAX));
+            asm.call(WAIT_FOR_SINGLE_OBJECT);
+            // GetExitCodeProcess(pi.hProcess, &exit_code)
+            asm.load(X0, 8, false, Place::Frame(24));
+            asm.stack_address(X1, 16);
+            asm.call(GET_EXIT_CODE_PROCESS);
+            // CloseHandle(pi.hProcess) and CloseHandle(pi.hThread)
+            asm.load(X0, 8, false, Place::Frame(24));
+            asm.call(CLOSE_HANDLE);
+            asm.load(X0, 8, false, Place::Frame(32));
+            asm.call(CLOSE_HANDLE);
+            asm.load(X0, 4, false, Place::Frame(16));
+            asm.branch(done);
+            asm.bind(failed);
+            refused(asm, &[]);
+            asm.bind(done);
+            asm.release_stack(160);
             return;
         }
         if FILES && files_call(asm, call) {
@@ -232,7 +290,7 @@ impl<const READS: bool, const NET: bool, const FILES: bool> System for Windows<R
                 return;
             }
         };
-        asm.call(socket_slot(function, FILES));
+        asm.call(socket_slot(function, FILES, PROCESS));
         if int {
             // sxtw x0, w0
             asm.word(0x9340_7c00 | X0 << 5 | X0);
@@ -241,7 +299,7 @@ impl<const READS: bool, const NET: bool, const FILES: bool> System for Windows<R
         // cmn x0, #1; b.ne given
         asm.word(0xb100_041f);
         asm.cond(NE, given);
-        asm.call(socket_slot(WSA_GET_LAST_ERROR, FILES));
+        asm.call(socket_slot(WSA_GET_LAST_ERROR, FILES, PROCESS));
         // sxtw x0, w0; neg x0, x0
         asm.word(0x9340_7c00 | X0 << 5 | X0);
         asm.word(0xcb00_03e0 | X0 << 16);
@@ -275,8 +333,6 @@ fn handle(stream: Stream) -> u32 {
         Stream::Stderr => STD_ERROR_HANDLE,
     }
 }
-
-const X6: u32 = 6;
 
 /// `FILE_ATTRIBUTE_NORMAL` and `FILE_FLAG_BACKUP_SEMANTICS`, which opens a
 /// directory too, so that what is read of it is refused as the other systems do.

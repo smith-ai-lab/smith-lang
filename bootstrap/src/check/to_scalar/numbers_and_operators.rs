@@ -998,6 +998,16 @@ impl<'a> Lowering<'a> {
                     RecvMsg,
                     FetchSend,
                     FetchTake,
+                    ProcessRun,
+                    ProcessPipe,
+                    ProcessFork,
+                    ProcessExecve,
+                    ProcessWait4,
+                    ProcessExit,
+                    ProcessOpen,
+                    ProcessRead,
+                    ProcessWrite,
+                    ProcessClose,
                 ];
                 let raw = order[*magnitude as usize];
                 let call = form::System::Raw(raw);

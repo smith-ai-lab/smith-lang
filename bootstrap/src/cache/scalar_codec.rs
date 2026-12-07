@@ -574,6 +574,16 @@ fn encode_raw(w: &mut Encoder, raw: Raw) {
         Raw::FetchTake => 29,
         Raw::CloseFile => 30,
         Raw::Kind => 31,
+        Raw::ProcessRun => 32,
+        Raw::ProcessPipe => 33,
+        Raw::ProcessFork => 34,
+        Raw::ProcessExecve => 35,
+        Raw::ProcessWait4 => 36,
+        Raw::ProcessExit => 37,
+        Raw::ProcessOpen => 38,
+        Raw::ProcessRead => 39,
+        Raw::ProcessWrite => 40,
+        Raw::ProcessClose => 41,
     });
 }
 
@@ -611,6 +621,16 @@ fn decode_raw(r: &mut Decoder<'_>) -> Option<Raw> {
         29 => Some(Raw::FetchTake),
         30 => Some(Raw::CloseFile),
         31 => Some(Raw::Kind),
+        32 => Some(Raw::ProcessRun),
+        33 => Some(Raw::ProcessPipe),
+        34 => Some(Raw::ProcessFork),
+        35 => Some(Raw::ProcessExecve),
+        36 => Some(Raw::ProcessWait4),
+        37 => Some(Raw::ProcessExit),
+        38 => Some(Raw::ProcessOpen),
+        39 => Some(Raw::ProcessRead),
+        40 => Some(Raw::ProcessWrite),
+        41 => Some(Raw::ProcessClose),
         _ => None,
     }
 }

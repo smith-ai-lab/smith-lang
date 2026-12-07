@@ -218,6 +218,11 @@ pub(super) const PROVIDED: &[Provided] = &[
         operation: "halt",
         through: None,
     },
+    Provided {
+        effect: "Process",
+        operation: "run",
+        through: Some("system_run"),
+    },
 ];
 
 /// What the target provides for a function, when it is the operation of an

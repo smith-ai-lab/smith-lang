@@ -19,6 +19,8 @@ pub const X2: u32 = 2;
 pub const X3: u32 = 3;
 pub const X4: u32 = 4;
 pub const X5: u32 = 5;
+pub const X6: u32 = 6;
+pub const X7: u32 = 7;
 /// Holds the number of a Linux system call.
 pub const X8: u32 = 8;
 /// Kept across calls, so they hold the place and the length still to write.

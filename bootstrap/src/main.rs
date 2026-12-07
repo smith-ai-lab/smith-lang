@@ -142,6 +142,30 @@ fn command(args: &[OsString]) -> Result<ExitCode, String> {
     }
 }
 
+fn parse_target(name: &str) -> Result<Target, String> {
+    Target::from_name(name).ok_or_else(|| {
+        let names: Vec<_> = Target::ALL.iter().map(|t| t.name()).collect();
+        format!(
+            "unknown target `{name}`; the targets are {}",
+            names.join(", ")
+        )
+    })
+}
+
+/// The default target declared in the nearest `project.smith`, when set.
+fn package_target() -> Result<Option<Target>, String> {
+    let Some(root) = find_root() else {
+        return Ok(None);
+    };
+    let Ok(source) = std::fs::read_to_string(root.join("project.smith")) else {
+        return Ok(None);
+    };
+    match project::package_target(&source) {
+        Some(name) => Ok(Some(parse_target(&name)?)),
+        None => Ok(None),
+    }
+}
+
 /// What a command line asks for. When `with_words`, every word after the
 /// file's name is for the program and no flag is read among them.
 fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request, String> {
@@ -158,13 +182,7 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
                 return Err("--target needs a target name".to_string());
             };
             let name = text(name)?;
-            target = Some(Target::from_name(name).ok_or_else(|| {
-                let names: Vec<_> = Target::ALL.iter().map(|t| t.name()).collect();
-                format!(
-                    "unknown target `{name}`; the targets are {}",
-                    names.join(", ")
-                )
-            })?);
+            target = Some(parse_target(name)?);
         } else if arg == "--timings" || arg == "--watch" {
             let command = if with_words { "run" } else { "build" };
             return Err(flag_of_smith(arg, command));
@@ -185,12 +203,22 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
     }
     let target = match target {
         Some(target) => target,
-        None => Target::host().ok_or_else(|| {
-            format!(
-                "this machine, {}, is not a target; choose one with --target",
-                Target::host_description()
-            )
-        })?,
+        None => {
+            let from_project = if task.is_none() {
+                package_target()?
+            } else {
+                None
+            };
+            match from_project {
+                Some(target) => target,
+                None => Target::host().ok_or_else(|| {
+                    format!(
+                        "this machine, {}, is not a target; choose one with --target",
+                        Target::host_description()
+                    )
+                })?,
+            }
+        }
     };
     Ok(Request {
         target,
