@@ -1295,6 +1295,37 @@ impl<'a> Defs<'a> {
                     );
                 }
             }
+        }
+        self.unmet_ownership_bound(k, types, scope)
+    }
+
+    /// The `Copy` or `Discard` bound that kept a matching `impl` from being
+    /// chosen, if any.
+    pub(super) fn unmet_ownership_bound(&self, k: usize, types: &[Ty], scope: &Scope) -> String {
+        let allow_hold = k != self.wrapping;
+        for &i in &self.impls_of[k] {
+            let Some(info) = &self.impls[i] else {
+                continue;
+            };
+            if !info.chosen || info.scope.invalid.contains(&true) {
+                continue;
+            }
+            let mut sol = vec![None; info.scope.names.len()];
+            let fits = (info.args.iter().zip(types).zip(&self.outs[k]))
+                .filter(|(_, out)| !**out)
+                .all(|((pattern, given), _)| fit_impl_arg(pattern, given, &mut sol, allow_hold));
+            if !fits {
+                continue;
+            }
+            if !info.scope.requires.is_empty() {
+                self.complete_outs_with(
+                    &info.scope.requires,
+                    &mut sol,
+                    scope,
+                    &mut Vec::new(),
+                    false,
+                );
+            }
             for (p, &need_copy) in info.scope.copy.iter().enumerate() {
                 if need_copy
                     && let Some(ty) = &sol[p]
@@ -3570,7 +3601,7 @@ impl<'a> Checker<'a> {
             _ => String::new(),
         };
         let because = if because.is_empty() {
-            defs.unmet_impl_bound(k, types, body.scope)
+            defs.unmet_ownership_bound(k, types, body.scope)
         } else {
             because
         };
