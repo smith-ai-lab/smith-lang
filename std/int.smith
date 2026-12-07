@@ -84,3 +84,55 @@ impl[T] Mul[Wrap[T]]
     Wrap(value: Wrapping.wrapping_mul(a.value, b.value))
   }
 }
+
+pub trait Abs[T, out R] {
+  fn abs(x: T) -> R
+}
+
+impl Abs[i8, u8] {
+  fn abs(x: i8) -> u8 {
+    if x < 0 { -x } else { x }
+  }
+}
+
+impl Abs[i16, u16] {
+  fn abs(x: i16) -> u16 {
+    if x < 0 { -x } else { x }
+  }
+}
+
+impl Abs[i32, u32] {
+  fn abs(x: i32) -> u32 {
+    if x < 0 { -x } else { x }
+  }
+}
+
+impl Abs[i64, u64] {
+  fn abs(x: i64) -> u64 {
+    if x < 0 { -x } else { x }
+  }
+}
+
+impl Abs[f32, f32] {
+  fn abs(x: f32) -> f32 {
+    if x < 0.0 {
+      -x
+    } else if x == 0.0 {
+      0.0
+    } else {
+      x
+    }
+  }
+}
+
+impl Abs[f64, f64] {
+  fn abs(x: f64) -> f64 {
+    if x < 0.0 {
+      -x
+    } else if x == 0.0 {
+      0.0
+    } else {
+      x
+    }
+  }
+}

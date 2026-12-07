@@ -12,6 +12,9 @@ The `size` of a [`str`](../language/text.md) is below 2 to the 48, as that of a 
 The module `std.text` holds the functions and types for working with text: building a `Text`, trimming and cutting a text into pieces or words, UTF-8 conversion and character encoding/decoding, formatting whole numbers in base 16 or base 2, ASCII byte predicates, and reading values from text. A search or a comparison of text is a [list function](list-functions.md), since a [`str`](../language/text.md) is used as its bytes.
 
 ```
+fn contains(haystack: str, needle: str) -> bool
+fn starts_with(text: str, prefix: str) -> bool
+fn ends_with(text: str, suffix: str) -> bool
 fn split_once(s: str, at: str) -> Option[(str, str)]
 fn split(s: str, sep: str) -> Split
 fn strip_prefix(s: str, prefix: str) -> Option[str]
@@ -25,7 +28,17 @@ fn split_whitespace(s: str) -> List[str] <Alloc>
 
 Each piece shares the memory of `s`, so nothing is copied. Only `split_whitespace` carries `Alloc`, for the list of pieces it returns.
 
-## Taking a prefix off
+## Substrings, prefixes, and suffixes
+
+`contains`, `starts_with`, and `ends_with` check whether a text holds a substring, begins with a prefix, or ends with a suffix, with no `Alloc`.
+
+```
+use std.text (contains, ends_with, starts_with)
+
+fn is_flag(arg: str) -> bool { starts_with(arg, "--") }
+```
+
+An empty `needle`, `prefix`, or `suffix` matches every text (including `""`), and one longer than the text gives `false`. Because UTF-8 is self-synchronizing, matching on bytes handles multi-byte characters cleanly.
 
 `strip_prefix` gives the text after the prefix, or `.none` when `s` does not begin with it.
 
@@ -277,6 +290,9 @@ fn id_of(part: str) -> Option[u64] {
 | `append(mut t, s)` | `t` with the text `s` at its end |
 | `append_ascii(mut t, b)` | `t` with the byte `b`, which is below 128, at its end |
 | `finish(take t)` | The `str` of what `t` holds, with nothing read again |
+| `contains(haystack, needle)` | Whether `haystack` holds `needle` as a substring, with no `Alloc` |
+| `starts_with(text, prefix)` | Whether `text` begins with `prefix`, with no `Alloc` |
+| `ends_with(text, suffix)` | Whether `text` ends with `suffix`, with no `Alloc` |
 | `strip_prefix(s, prefix)` | `.some` of the text after `prefix`, or `.none` when `s` does not begin with it |
 | `split_once(s, at)` | `.some` of the text before the first `at` and the text after it, or `.none`; an empty `at` is at the start |
 | `split(s, sep)` | A `Split` over `s` and `sep` implementing `Iterate` for `str`, walking each piece with no `Alloc` |

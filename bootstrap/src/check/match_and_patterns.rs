@@ -404,10 +404,31 @@ impl<'a> Checker<'a> {
         // What `try` splits is what the function it is written in gives
         // when it leaves.
         let split = match m.form {
-            Form::Try => Want::Ty(Ty::Enum(defs.flow, vec![Ty::Unknown, body.returns.clone()])),
+            Form::Try => {
+                let go_want = match want {
+                    Want::Ty(t) if !t.unknown() => t.clone(),
+                    _ => Ty::Unknown,
+                };
+                Want::Ty(Ty::Enum(defs.flow, vec![go_want, body.returns.clone()]))
+            }
             _ => Want::Any,
         };
         let mut fallback_hint = None;
+        if matches!(m.form, Form::Try)
+            && let Want::Ty(t) = want
+            && !t.unknown()
+        {
+            fallback_hint = match &body.returns {
+                Ty::Enum(e, _) if *e == defs.result => {
+                    Some(Ty::Enum(defs.result, vec![t.clone(), Ty::Unknown]))
+                }
+                Ty::Enum(e, _) if *e == defs.option => Some(Ty::Enum(defs.option, vec![t.clone()])),
+                Ty::Enum(e, _) if *e == defs.flow => {
+                    Some(Ty::Enum(defs.flow, vec![t.clone(), Ty::Unknown]))
+                }
+                _ => None,
+            };
+        }
         if matches!(m.form, Form::Fallback)
             && let Expr::Call(split_call) = &m.of
             && let Some(arg) = split_call.args.first()

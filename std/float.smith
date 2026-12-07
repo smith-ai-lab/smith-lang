@@ -1,3 +1,11 @@
+use std.int (Abs)
+
+pub fn abs[T, R](x: T) -> R
+  requires Abs[T, R]
+{
+  Abs[T, R].abs(x)
+}
+
 pub fn sqrt[T](a: T) -> T {
   __sqrt(a)
 }

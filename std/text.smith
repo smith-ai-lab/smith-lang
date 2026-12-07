@@ -1,6 +1,6 @@
 use std.bits (bit_and, bit_or, shift_left, shift_right)
 use std.deserialize (Problem, ReadError)
-use std.list (find, freeze, push, starts_with)
+use std.list (find, freeze, push)
 
 pub struct Text {
   bytes: List[Byte]
@@ -173,6 +173,30 @@ pub fn binary(n: u64; width: Byte = 0) -> str <Alloc> {
     if started or pos < width or pos == 0 { push(mut digits, hex_digit(d, .upper)) }
   }
   digits_text(take digits)
+}
+
+pub fn contains(haystack: str, needle: str) -> bool {
+  match find(haystack, needle) {
+    .some(_) { true }
+    .none { false }
+  }
+}
+
+pub fn starts_with(text: str, prefix: str) -> bool {
+  if prefix.size > text.size { return false }
+  loop i in 0..prefix.size {
+    if text[i] != prefix[i] { return false }
+  }
+  true
+}
+
+pub fn ends_with(text: str, suffix: str) -> bool {
+  if suffix.size > text.size { return false }
+  offset = text.size - suffix.size
+  loop i in 0..suffix.size {
+    if text[offset + i] != suffix[i] { return false }
+  }
+  true
 }
 
 pub fn strip_prefix(s: str, prefix: str) -> r: Option[str]
