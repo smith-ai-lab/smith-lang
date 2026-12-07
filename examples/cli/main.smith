@@ -1,0 +1,8 @@
+use greet (run_cli)
+use std.console (Console, print)
+use std.list (freeze)
+
+fn main() <Console, Alloc> {
+  sample: List[str] = ["--name", "Smith", "--count=3", "--loud"]
+  print(run_cli(freeze(take sample)))
+}

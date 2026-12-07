@@ -1,0 +1,6 @@
+use scene (run_triangle)
+use std.window (Window)
+
+fn main() <Window, Gpu, Diverge> {
+  run_triangle()
+}

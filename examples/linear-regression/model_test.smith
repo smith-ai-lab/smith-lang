@@ -1,0 +1,15 @@
+use model (fit)
+use std.test (Failed, expect)
+
+fn abs_f64(x: f64) -> f64 {
+  if x < 0.0 { -x } else { x }
+}
+
+fn test_gradient_descent_converges() -> Result[(), Failed] {
+  xs: [5]f64 = [0.0, 1.0, 2.0, 3.0, 4.0]
+  ys: [5]f64 = [1.0, 3.5, 6.0, 8.5, 11.0]
+  (line, loss) = fit(xs, ys, 0.05, 500)
+  try expect { abs_f64(line.slope - 2.5) < 0.001 }
+  try expect { abs_f64(line.intercept - 1.0) < 0.001 }
+  expect { loss < 0.0001 }
+}

@@ -1,0 +1,3 @@
+use std.project (Package)
+
+package = Package(name: "triangle")

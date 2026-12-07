@@ -1,0 +1,6 @@
+use std.hw (Hardware)
+use uart (uart_write)
+
+fn main() <Hardware> {
+  uart_write("Hello from Smith OS!\n")
+}

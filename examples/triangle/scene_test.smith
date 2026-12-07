@@ -1,0 +1,40 @@
+use scene (run_triangle)
+use std.int (wrapping_add)
+use std.test (Failed, expect)
+use std.window (Event, Win, Window)
+use std.window
+
+fn test_redraw_renders_and_escape_closes() -> Result[(), Failed] <Gpu, Diverge> {
+  mut opened = false
+  mut closed = false
+  mut step: u64 = 0
+  mut rendered: u64 = 0
+
+  Window(
+    create: fn(_title, _w, _h) {
+      opened = true
+      window.handle(1)
+    },
+    close: fn(_win) {
+      closed = true
+    },
+    next_event: fn(_win: mut Win) -> Event {
+      s = step
+      step = wrapping_add(s, 1)
+      match s {
+        0 { Event.redraw }
+        1 { Event.redraw }
+        _ { Event.key_down(.escape) }
+      }
+    },
+    request_redraw: fn(_win: mut Win) { },
+    render: fn(_win: mut Win, _draw) {
+      rendered = wrapping_add(rendered, 1)
+    },
+    body: { run_triangle() },
+  )
+
+  try expect { opened }
+  try expect { rendered == 2 }
+  expect { closed }
+}

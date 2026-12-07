@@ -1,0 +1,12 @@
+use notes (app)
+use std.fs (Fs)
+use std.http (listen)
+use std.net (Net)
+use std.sql
+
+fn main() <Fs, Net, Alloc, Diverge> {
+  with listen(port: 8080)
+  _ = sql.open("notes.db") {
+    app()
+  }
+}
