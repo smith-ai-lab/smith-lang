@@ -794,10 +794,9 @@ fn with_prelude(mut file: File, prelude: &Prelude, loaded: &[usize], wanted: &[b
     let declared = prelude.declared(wanted);
     let mut start = prelude_file(&start_function(&file));
     if let Some(wrapper) = start.functions.first_mut()
-        && let Some(main) = file
-            .functions
-            .iter()
-            .find(|f| f.name == "main" && f.result.is_some())
+        && let Some(main) = file.functions.iter().find(|f| {
+            !of_library(f.pos) && !of_prelude(f.pos) && f.name == "main" && f.result.is_some()
+        })
     {
         let wrapper = std::sync::Arc::make_mut(wrapper);
         for (name, _) in &main.effects {
@@ -831,11 +830,9 @@ const START: &str = "__main";
 /// `main` returns gives. It lists the effects of `main`, and the two that
 /// `Exit` carries. A program whose `main` returns nothing starts at `main`.
 fn start_function(file: &File) -> String {
-    let Some(main) = file
-        .functions
-        .iter()
-        .find(|f| f.name == "main" && f.result.is_some())
-    else {
+    let Some(main) = file.functions.iter().find(|f| {
+        !of_library(f.pos) && !of_prelude(f.pos) && f.name == "main" && f.result.is_some()
+    }) else {
         return String::new();
     };
     let (params, args) = if main.params.is_empty() {
@@ -3742,6 +3739,7 @@ pub fn modules_whose_held_names_differ() -> Vec<String> {
 pub fn check_module(name: &str, library: &Library) -> Result<Vec<Error>, Vec<Error>> {
     let mut resolver = Resolver::new(library);
     resolver.whole = true;
+    resolver.checking_module = true;
     resolver.module(name, Pos::START);
     let Resolver {
         read,
@@ -5985,12 +5983,27 @@ struct UserModuleCacheRecord {
     from_cache: bool,
 }
 
+/// Whether a standalone module of this name may import `pub` items from the
+/// project's entry module (such as `main.smith`): test files (`*_test.smith`)
+/// and `project.smith`.
+fn may_import_entry(module: &str) -> bool {
+    module == "project"
+        || module
+            .rsplit('.')
+            .next()
+            .and_then(|s| s.strip_suffix("_test"))
+            .is_some_and(|stem| !stem.is_empty())
+}
+
 /// The modules a file imports, read once each, and what each file lists from
 /// them.
 struct Resolver<'l, 'a, 'm> {
     library: &'l Library<'a>,
     /// Whether every module is read whole, as a check of the library does.
     whole: bool,
+    /// Whether `Resolver` is checking a standalone module (such as an unreached
+    /// test file or `project.smith`) rather than building the entry file.
+    checking_module: bool,
     read: Vec<Module<'a>>,
     /// Every module a read was tried for, by number, with its label.
     labels: Vec<(usize, String)>,
@@ -6034,6 +6047,7 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
         Resolver {
             library,
             whole: false,
+            checking_module: false,
             read: Vec::new(),
             labels: Vec::new(),
             by_name: HashMap::new(),
@@ -6418,6 +6432,11 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
     fn module(&mut self, module: &str, at: Pos) -> Option<usize> {
         if let Some(project) = &self.library.project
             && project.entry == Some(module)
+            && !(self.checking_module
+                && self
+                    .open
+                    .last()
+                    .is_some_and(|caller| may_import_entry(caller)))
         {
             self.errors.push(
                 Error::new(
