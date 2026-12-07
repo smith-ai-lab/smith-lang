@@ -7,6 +7,7 @@ built:
   - "the entry, `main.smith` or a named file, and the name of the executable"
   - "the folder the command ran in as the root, whose files are the modules, named by their paths; not a `project.smith` above it, which only a task finds"
   - "`project.smith` with `package = Package(name: \"calc\")` (or `package: Package = Package(name: \"calc\")`), whose name the executable of a task takes, and whose public functions are the tasks"
+  - "`smith new [--web | --mcp | --native | --cli | --ml | --os] <dir>`, creating `project.smith`, `main.smith`, `main_test.smith`, and the template's module in a new or empty folder"
 ---
 
 # Projects
@@ -120,6 +121,19 @@ Only what `main.smith` marks `pub` can be listed, so `greeting` is `pub`.
 
 `project.smith` is the one above.
 
+A template flag chooses a starter project in place of the greeting, with the same three files (`project.smith`, `main.smith`, and `main_test.smith`):
+
+| Flag | Scaffolds |
+| --- | --- |
+| `--web` | Web server with HTML, JSON, SQL, and MCP, plus `pub fn serve(port: 1..65536 = 8080)` in `project.smith` |
+| `--mcp` | Standalone MCP server with documented tools and `pub fn local()` in `project.smith` |
+| `--native` | Windowed GPU triangle application |
+| `--cli` | Typed command-line tool using `std.cli` |
+| `--ml` | Linear regression with `std.autodiff` |
+| `--os` | Freestanding `aarch64-none` PL011 UART kernel, with `pub fn boot()` in `project.smith` invoking QEMU via `std.process` |
+
+`smith new` derives the package name from the directory's name. It refuses a non-empty directory, a path that is not a directory, or more than one template flag without overwriting existing files.
+
 ## The forms
 
 | Written | Means |
@@ -130,5 +144,6 @@ Only what `main.smith` marks `pub` can be listed, so `greeting` is `pub`.
 | `smith run hello.smith` | Builds and runs the `main` of that file |
 | `project.smith` | Marks the root and describes the package, and is needed for a dependency, a build step, or a task |
 | `smith new serving` | Creates `project.smith`, `main.smith`, and `main_test.smith` in `serving/` |
+| `smith new [--web \| --mcp \| --native \| --cli \| --ml \| --os] <dir>` | Scaffolds a starter project from a built-in template in `<dir>` |
 
 Next: [The command line](command-line.md)
