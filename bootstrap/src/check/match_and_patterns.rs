@@ -518,6 +518,7 @@ impl<'a> Checker<'a> {
             }
             patterns.push(pattern);
             body.define(binds);
+            self.assume_match_ensures(body, &m.of, &arm.pattern, outer);
             // What a case holds is a part of the value matched, and so is
             // each element of a tuple or a list.
             if let Some(k) = whole
