@@ -21,7 +21,7 @@ built:
 
 # Inference
 
-What is written at the top level is the contract, and what is inside a body is solved. The parameters, the result, and the effects of a function, a field, an operation of an effect, and a top-level value state their types. Inside a body, a binding, a `mut`, a lambda and its parameters, a literal, and a type argument are not written, and each takes the type that everything the body says about it needs. A call takes its type arguments from what it is given and from the type its place needs, and a call that changes a value with [`mut`](mut-parameters.md#giving-a-result) is no other.
+What is written at the top level is the contract, and what is inside a body is solved. The parameters, the result, and the effects of a function, a field, and an operation of an effect state their types. A top-level value binding may state its type or omit it to infer the type from its initializer. Inside a body, a binding, a `mut`, a lambda and its parameters, a literal, and a type argument are not written, and each takes the type that everything the body says about it needs. A call takes its type arguments from what it is given and from the type its place needs, and a call that changes a value with [`mut`](mut-parameters.md#giving-a-result) is no other.
 
 ```
 fn grow(start: 0..5) -> 0..11 {

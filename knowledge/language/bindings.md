@@ -5,6 +5,7 @@ description: How x = e defines an immutable name, which is never defined again w
 status: partial
 built:
   - "`x = e` and `x: str = e`, refused where the name can already be used, and a name defined again once the block that defined it has ended"
+  - "top-level value bindings `x = e` and `pub x = e`, inferring their type from `e` when `: Type` is omitted, and refusing ambiguous initializers such as `xs = []`"
   - "a value that nothing uses: a statement that is not the last of its block and gives other than `()` is refused unless it is `_ = e`, which defines no name, so any number may stand in a block, and the block of an `if` with no `else`, of a `match` written as a statement, and of a `loop` ends in `()`"
 ---
 
@@ -63,6 +64,8 @@ fn main() <Console> {
 ```
 
 This gives "this is a number, where text is needed".
+
+A binding at the top level of a file, as `label = "ok"` or `pub max_size = 1024`, may omit its type in the same way and infer it from its initializer, or state it explicitly as `max_size: u64 = 1024`. An initializer whose type is not known without an annotation, such as `xs = []`, is refused until its type is written. Top-level values are worked out when the program is built, as [Structs](structs.md#at-the-top-level-of-a-file) describes.
 
 ## A name never changes
 

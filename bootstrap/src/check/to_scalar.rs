@@ -2259,6 +2259,15 @@ impl<'a> Lowering<'a> {
                 None if typed.fn_values.contains_key(&addr(expr)) => {
                     (typed.type_of(expr, env), Vec::new())
                 }
+                // A top-level value imported from another module.
+                None if let Some(&f) = typed.top_value_names.get(&addr(expr)) => {
+                    let ty = typed.type_of(expr, env);
+                    let instance = Instance {
+                        template: Template::Free(f),
+                        args: Vec::new(),
+                    };
+                    self.read_value(out, &instance, &ty)
+                }
                 // A proof is erased: it has no value.
                 None if typed.proof_names.contains(&addr(expr)) => (Ty::Nothing, Vec::new()),
                 None => {

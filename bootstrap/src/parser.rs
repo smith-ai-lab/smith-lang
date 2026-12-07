@@ -26,7 +26,7 @@ pub mod outline;
 mod structs_tuples_and_enums;
 pub use structs_tuples_and_enums::{CaseDef, Enum, Field, Struct};
 mod top_values;
-pub(crate) use top_values::value_name;
+pub(crate) use top_values::{function_name as top_value_fn_name, value_name};
 mod traits;
 
 use effects_with_and_try::{Block, Line, split};
@@ -876,8 +876,10 @@ fn parse_file(
         // modules.
         let pub_type =
             matches!(p.peek(1), Tok::Ident(w) if w == "type") && matches!(p.peek(2), Tok::Ident(_));
+        let pub_value =
+            matches!(p.peek(1), Tok::Ident(_)) && matches!(p.peek(2), Tok::Punct(":" | "="));
         if p.tok() == &Tok::Keyword("pub")
-            && (library || p.peek(1) == &Tok::Keyword("fn") || pub_type)
+            && (library || p.peek(1) == &Tok::Keyword("fn") || pub_type || pub_value)
         {
             public = true;
             p.bump();
@@ -1010,7 +1012,11 @@ fn parse_file(
             // An operation of an effect is exported when it is written `pub`,
             // and not otherwise, whatever the effect is.
             if effects.len() == effects_before {
-                exports.extend(functions[before.0..].iter().map(|f| f.name.clone()));
+                exports.extend(
+                    functions[before.0..]
+                        .iter()
+                        .map(|f| value_name(&f.name).unwrap_or(&f.name).to_string()),
+                );
             } else {
                 let private: Vec<&str> = (effects[effects_before..].iter())
                     .flat_map(|e| {
