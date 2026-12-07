@@ -793,6 +793,15 @@ pub(super) fn flexible(e: &Expr) -> bool {
     }
 }
 
+/// Whether `e` is a call with no explicit type arguments and at least one
+/// flexible (untyped literal) argument, such as `Wrap(value: 10)` or `wrap(10)`.
+fn call_has_flexible_arg(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Call(c) if c.type_args.is_empty() && c.args.iter().any(|a| flexible(&a.value))
+    )
+}
+
 /// Whether an `if` with `else`, or a `match`, gives a value that every block
 /// that does not leave ends in a literal, and at least one does not leave.
 /// Its type is that of what it is used with, as a literal's is.
@@ -1041,14 +1050,34 @@ impl<'a> Checker<'a> {
             ),
             // A call whose result a literal may decide takes the type of the
             // other side, as a literal does.
+            (false, false) if call_has_flexible_arg(right) && !call_has_flexible_arg(left) => {
+                let l = self.expr(body, left, &Want::Any);
+                let side = self.side_want_for(&l, right);
+                (l, self.expr(body, right, &side))
+            }
+            (false, false) if call_has_flexible_arg(left) && !call_has_flexible_arg(right) => {
+                let r = self.expr(body, right, &Want::Any);
+                let side = self.side_want_for(&r, left);
+                (self.expr(body, left, &side), r)
+            }
+            (false, false)
+                if call_has_flexible_arg(left)
+                    && call_has_flexible_arg(right)
+                    && let Want::Ty(t @ Ty::Struct(_, args)) = want
+                    && !args.is_empty() =>
+            {
+                let lw = self.side_want_for(t, left);
+                let rw = self.side_want_for(t, right);
+                (self.expr(body, left, &lw), self.expr(body, right, &rw))
+            }
             (false, false) if matches!(right, Expr::Call(_)) && !matches!(left, Expr::Call(_)) => {
                 let l = self.expr(body, left, &Want::Any);
-                let side = Self::side_want(&l);
+                let side = self.side_want_for(&l, right);
                 (l, self.expr(body, right, &side))
             }
             (false, false) if matches!(left, Expr::Call(_)) && !matches!(right, Expr::Call(_)) => {
                 let r = self.expr(body, right, &Want::Any);
-                let side = Self::side_want(&r);
+                let side = self.side_want_for(&r, left);
                 (self.expr(body, left, &side), r)
             }
             (false, false) => (
@@ -1452,6 +1481,35 @@ impl<'a> Checker<'a> {
             Ty::Int(_) | Ty::Flex(_) | Ty::Float(_) => Want::Ty(other.clone()),
             _ => Want::Any,
         }
+    }
+
+    /// What is wanted of `side` when the other operand has type `other`:
+    /// extends `side_want` to propagate a generic struct type (such as
+    /// `Wrap[u64]`) into a call constructing or returning the same struct.
+    fn side_want_for(&self, other: &Ty, side: &Expr) -> Want {
+        if let Ty::Struct(s, args) = other
+            && !args.is_empty()
+            && let Expr::Call(c) = side
+            && self.call_returns_struct(c, *s)
+        {
+            return Want::Ty(other.clone());
+        }
+        Self::side_want(other)
+    }
+
+    /// Whether `c` constructs `target` or calls a function whose return type
+    /// is `Ty::Struct(target, _)`.
+    fn call_returns_struct(&self, c: &Call, target: usize) -> bool {
+        if c.qualifier.is_some() {
+            return false;
+        }
+        if self.defs.struct_at(c.name_pos, &c.callee) == Some(target) {
+            return true;
+        }
+        if let Some(f) = self.defs.function(c.name_pos, &c.callee) {
+            return matches!(self.defs.signatures[f].gives, Ty::Struct(s, _) if s == target);
+        }
+        false
     }
 
     /// What is wanted of `literal`, an end of a range whose other end has

@@ -29,8 +29,10 @@ fn next_saturating(i: Byte) -> Byte { saturating_add(i, 1) }
 | --- | --- |
 | `narrow` | An `Option` of the range expected: `.some` of the value when it is in it, `.none` when it is not |
 | `clamp` | The value of the range expected that is nearest the value |
+| `Wrap[T]` | A wrapper struct `{ pub value: T }` whose `+`, `-`, and `*` wrap for any `T` with `Wrapping[T]` |
+| `wrap(value)` | `Wrap(value: value)` |
 
-Both take a value of any range, or a float, as [A float entering a range](../language/arithmetic.md#a-float-entering-a-range) says. [Integer arithmetic](../language/arithmetic.md#entering-a-range-with-no-proof) says more.
+Both `narrow` and `clamp` take a value of any range, or a float, as [A float entering a range](../language/arithmetic.md#a-float-entering-a-range) says. [Integer arithmetic](../language/arithmetic.md#entering-a-range-with-no-proof) says more.
 
 | Does | Wraps | Saturates |
 | --- | --- | --- |
@@ -44,3 +46,17 @@ Both take a value of any range, or a float, as [A float entering a range](../lan
 A function that wraps keeps the low bits of the exact result. A function that saturates gives the value of the type nearest it: the result when it fits, the greatest value when it is above, and the least when it is below, so `saturating_sub` of two `Byte`s is never below 0.
 
 Each function that wraps or saturates is a function of the ranges that fill a size exactly, `0..256`, `0..65536`, and the others that [Bit operations](../language/bits.md#a-number-that-may-be-negative-and-bit_not) lists, and of no other range. A `Nat` and an `Int` fill a size, so each has them. The functions on bits are in [`std.bits`](bits.md).
+
+## Wrapping operators with `Wrap`
+
+`Wrap[T]` wraps a fixed-width integer and implements [`Add`, `Sub`, and `Mul`](../language/operators.md) using `wrapping_add`, `wrapping_sub`, and `wrapping_mul` for any `T` that implements `Wrapping[T]` (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, and `u64`). Its `valid` is always `true`, so wrapping arithmetic expressions read with `+`, `-`, and `*` without weakening exact arithmetic on plain integers.
+
+```
+use std.int (Wrap)
+
+fn step(acc: u64, d: u64) -> u64 {
+  (Wrap(value: acc) * Wrap(value: 10) + Wrap(value: d)).value
+}
+```
+
+`wrap(value)` is a shorthand for `Wrap(value: value)`. Because `Wrap[T]` is a plain struct, it keeps `Copy`, `Eq`, `Ord`, `Hash`, `Fmt`, and `Repr` whenever `T` has them.
