@@ -1757,8 +1757,16 @@ impl<'a> Lowering<'a> {
                     let narrow = out.emit(
                         form::Op::FloatResize(value[0]),
                         vec![form::Type::Float(form::FloatBits::F32)],
-                    );
-                    (reader, narrow)
+                    )[0];
+                    let diff = out.float_binary(form::FloatBinary::Sub, narrow, narrow);
+                    let zero = out.float(form::FloatBits::F32, 0);
+                    let finite = out.float_compare(form::FloatCompare::Equal, diff, zero);
+                    let arms = out.switch(finite, 2);
+                    out.current = arms[0];
+                    let name = self.text(out, b"f32");
+                    self.failure(out, c, reader.clone(), "range", name);
+                    out.current = arms[1];
+                    (reader, vec![narrow])
                 }
             }
             Ty::Text => self.reader_step(out, c, "text", reader, Vec::new(), ty),

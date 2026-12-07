@@ -1700,6 +1700,7 @@ fn json_parse_f64(b: Slice[Byte], start: Nat, end: Nat) -> Option[f64] {
       val = val / json_pow10(p)
     }
   }
+  if val - val != 0.0 { return .none }
   .some(if neg { 0.0 - val } else { val })
 }
 

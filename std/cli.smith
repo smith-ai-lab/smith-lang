@@ -506,6 +506,7 @@ fn parse_f64(text: str) -> Option[f64] {
       val = val / cli_pow10(p)
     }
   }
+  if val - val != 0.0 { return .none }
   .some(if neg { 0.0 - val } else { val })
 }
 
@@ -803,7 +804,20 @@ impl Reader[CliReader] {
             r.has_inline_val = true
             r.inline_val = val
             r.negated = false
-            Result.ok(.some(to_snake(raw_name)))
+            snake = to_snake(raw_name)
+            if has_field_named(r.fields, snake) {
+              return Result.ok(.some(snake))
+            }
+            match strip_prefix(snake, "no_") {
+              .some(base) {
+                if is_bool_field(r.fields, base) {
+                  r.negated = true
+                  return Result.ok(.some(base))
+                }
+              }
+              .none { }
+            }
+            Result.ok(.some(snake))
           }
           .none {
             r.current_flag = tok
