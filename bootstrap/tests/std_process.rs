@@ -106,7 +106,7 @@ fn main() <Console, Alloc> {
         assert_eq!(run_compiled(source), expected);
     }
 
-    // 3. Handled Process compiles cleanly on Wasm and freestanding aarch64-none
+    // 3. Handled Process compiles cleanly on non-OS targets (WebAssembly and freestanding)
     let handled_bare = r#"
 use std.list (freeze)
 use std.process (Process, run)
@@ -116,8 +116,6 @@ fn main() <Alloc> {
   _ = run("qemu", freeze([]))
 }
 "#;
-    smith::compile(handled_bare.as_bytes(), Target::Wasm).expect("wasm with Process handler");
-    // Pure handled Process without Alloc compiles on aarch64-none too.
     let handled_no_alloc = r#"
 use std.hw (Hardware)
 use std.hw
@@ -132,10 +130,17 @@ fn main() <Hardware> {
   }
 }
 "#;
-    smith::compile(handled_no_alloc.as_bytes(), Target::Aarch64None)
-        .expect("aarch64-none with Process handler");
+    for &target in Target::ALL {
+        if target.is_freestanding() {
+            smith::compile(handled_no_alloc.as_bytes(), target)
+                .expect("freestanding target with Process handler");
+        } else if !target.is_machine_code() {
+            smith::compile(handled_bare.as_bytes(), target)
+                .expect("non-machine target with Process handler");
+        }
+    }
 
-    // 4. Unhandled Process is refused on Wasm and aarch64-none
+    // 4. Unhandled Process is refused on non-OS targets (WebAssembly and freestanding)
     let unhandled = r#"
 use std.list (freeze)
 use std.process (Process, run)
@@ -144,7 +149,11 @@ fn main() <Process, Alloc> {
   _ = run("true", freeze([]))
 }
 "#;
-    for unsupported in [Target::Wasm, Target::Aarch64None] {
+    for unsupported in Target::ALL
+        .iter()
+        .copied()
+        .filter(|t| t.is_freestanding() || !t.is_machine_code())
+    {
         let res = std::panic::catch_unwind(|| smith::compile(unhandled.as_bytes(), unsupported));
         assert!(
             res.is_err(),
@@ -245,15 +254,12 @@ fn main() <Process, Console, Alloc> {
 "#
     };
 
-    // Cross-compile to all 6 OS targets to verify codegen everywhere.
-    for target in [
-        Target::LinuxX64,
-        Target::LinuxArm64,
-        Target::MacosX64,
-        Target::MacosArm64,
-        Target::WindowsX64,
-        Target::WindowsArm64,
-    ] {
+    // Cross-compile to all OS targets to verify codegen everywhere.
+    for target in Target::ALL
+        .iter()
+        .copied()
+        .filter(|t| t.is_machine_code() && !t.is_freestanding())
+    {
         smith::compile(source.as_bytes(), target).unwrap_or_else(|errors| {
             panic!(
                 "compile failed for {}:\n{}",
@@ -280,6 +286,12 @@ fn main() <Process, Console, Alloc> {
 }
 
 fn package_target_default_override_invalid_and_boot_task() {
+    let freestanding = Target::ALL
+        .iter()
+        .copied()
+        .find(|t| t.is_freestanding())
+        .expect("freestanding target");
+    let freestanding_name = freestanding.name();
     let boot_cmd = if cfg!(windows) {
         r#"run("cmd.exe", freeze(["/C", "exit", "0"]))"#
     } else {
@@ -290,7 +302,7 @@ fn package_target_default_override_invalid_and_boot_task() {
 use std.project (Package)
 use std.process (Process, ProcessError, run)
 
-package: Package = Package(name: "os", target: "aarch64-none")
+package: Package = Package(name: "os", target: "{freestanding_name}")
 
 pub fn boot() -> Result[(), ProcessError] <Process, Alloc> {{
   code = try {boot_cmd}
@@ -321,14 +333,14 @@ fn main() <Console> {
         ],
     );
 
-    // 1. Plain `smith build` uses Package.target = "aarch64-none" automatically.
+    // 1. Plain `smith build` uses Package.target automatically.
     let built = smith(&dir, &["build"]);
     assert!(
         built.status.success(),
-        "plain smith build should target aarch64-none: {}",
+        "plain smith build should target {freestanding_name}: {}",
         stderr(&built)
     );
-    let elf = std::fs::read(dir.join("os-target")).expect("aarch64-none ELF output");
+    let elf = std::fs::read(dir.join("os-target")).expect("freestanding ELF output");
     assert!(elf.len() >= 20 && &elf[0..4] == b"\x7fELF", "not an ELF");
     // e_machine at offset 18 (little-endian u16) == 183 (EM_AARCH64)
     assert_eq!(u16::from_le_bytes([elf[18], elf[19]]), 183);
@@ -361,7 +373,7 @@ fn main() <Console> {
     assert!(!bad_built.status.success(), "unknown target must fail");
     let err = stderr(&bad_built);
     assert!(
-        err.contains("not-a-target") && err.contains("aarch64-none"),
+        err.contains("not-a-target") && err.contains(freestanding_name),
         "expected unknown target error listing valid targets, got: {err}"
     );
 }
