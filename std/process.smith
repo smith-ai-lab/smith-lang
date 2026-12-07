@@ -348,9 +348,11 @@ fn build_candidates(program: str, env_buf: List[Byte]) -> (List[Byte], List[u64]
     }
   }
   push(mut offsets, cand_buf.size)
-  if seg_start <= path_bytes.size {
-    loop k in seg_start..path_bytes.size { push(mut cand_buf, path_bytes[k]) }
-    if path_bytes.size > seg_start and path_bytes.size > 0 and path_bytes[path_bytes.size - 1] != 47 {
+  last_start = seg_start
+  total = path_bytes.size
+  if last_start < total {
+    loop k in last_start..total { push(mut cand_buf, path_bytes[k]) }
+    if total > 0 and path_bytes[total - 1] != 47 {
       push(mut cand_buf, 47)
     }
   }
