@@ -1,4 +1,4 @@
-//! The `smith` command: `build`, `run`, `check`, and `test`, over the
+//! The `smith` command: `build`, `run`, `check`, `test`, and `new`, over the
 //! compiler in `lib.rs`.
 
 use std::cell::RefCell;
@@ -12,6 +12,7 @@ use smith::project;
 use smith::target::Target;
 use smith::timings::Timings;
 
+mod new;
 #[cfg(unix)]
 mod watch;
 
@@ -22,6 +23,7 @@ const USAGE: &str =
        smith [--timings] check [<file>.smith]
        smith [--timings] hole [<file>.smith]
        smith [--timings] test [<file>_test.smith] [--name <text>] [--seed <n>]
+       smith new [--web | --mcp | --native | --cli | --ml | --os] <dir>
        smith [--timings] --watch <command>
        smith --version";
 
@@ -135,7 +137,8 @@ fn command(args: &[OsString]) -> Result<ExitCode, String> {
         "check" => check(rest, timings),
         "hole" => hole(rest, timings),
         "test" => test(rest, timings),
-        "new" | "fmt" | "vendor" | "find" | "deps" | "cost" => {
+        "new" => new::run(rest),
+        "fmt" | "vendor" | "find" | "deps" | "cost" => {
             Err(format!("smith {name} is not supported yet"))
         }
         task => run_task(task, rest, timings),

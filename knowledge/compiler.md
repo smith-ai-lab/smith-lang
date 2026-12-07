@@ -231,6 +231,7 @@ The command line is the compiler's interface for people and for agents, and its 
 | --- | --- |
 | `smith check` | Errors with a counterexample, the remaining proof goal, and candidate fixes, plus warnings |
 | `smith hole` | The type, effects, and proof goal a `hole(name)` needs |
+| `smith new` | Scaffolds `project.smith`, `main.smith`, and `main_test.smith` in a new or empty directory, with optional `--web`, `--mcp`, `--native`, `--cli`, `--ml`, or `--os` templates |
 | `smith find` | Definitions matching a type signature, so existing code gets reused |
 | `smith deps` | What a definition uses, and what uses it |
 | `smith cost` | Allocation and operation counts as formulas over the sizes, and which arrays were stored |
