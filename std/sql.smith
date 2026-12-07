@@ -802,6 +802,19 @@ impl Reader[RowReader] {
       .none { .err(reader_err("", .malformed)) }
     }
   }
+  fn floating(r: mut RowReader) -> Result[f64, ReadError] <Alloc> {
+    match current_col(r) {
+      .some(c) {
+        r.has_current = false
+        match c.value {
+          .integer(n) { .ok(float(n)) }
+          .unsigned(u) { .ok(float(u)) }
+          other { .err(reader_err(c.name, .shape(("f64", value_kind(other))))) }
+        }
+      }
+      .none { .err(reader_err("", .malformed)) }
+    }
+  }
   fn text(r: mut RowReader) -> Result[str, ReadError] <Alloc> {
     match current_col(r) {
       .some(c) {

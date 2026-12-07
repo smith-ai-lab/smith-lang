@@ -1,0 +1,874 @@
+use std.describe (Describe, Describer)
+use std.deserialize (Deserialize, Problem, ReadError, Reader, read)
+use std.int (saturating_add, saturating_sub, wrapping_add, wrapping_mul)
+use std.list (push)
+use std.text (FromText, Text, append, append_ascii, finish, from_utf8, new, split_once, strip_prefix)
+
+// An error returned when parsing command-line arguments fails, or when help
+// was requested via `--help` or `-h`.
+pub enum CliError {
+  help: str
+  unknown_flag: str
+  missing_value: str
+  missing_required: str
+  duplicate_flag: str
+  invalid_value: (str, str, str)
+  unexpected_arg: str
+  bad_schema: str
+}
+
+impl Fmt[CliError] {
+  fn fmt(value: CliError) -> str <Alloc> {
+    match value {
+      .help(text) { text }
+      .unknown_flag(flag) { "unknown flag `{flag}`" }
+      .missing_value(flag) { "flag `{flag}` requires a value" }
+      .missing_required(name) { "missing required flag `--{name}`" }
+      .duplicate_flag(name) { "flag `--{name}` was given more than once" }
+      .invalid_value((flag, got, expected)) { "invalid value `{got}` for `{flag}`: expected {expected}" }
+      .unexpected_arg(arg) { "unexpected argument `{arg}`" }
+      .bad_schema(msg) { msg }
+    }
+  }
+}
+
+// Command-line argument parsing and `--help` rendering for any struct that
+// implements `Deserialize` and `Describe`.
+pub trait Cli[T] {
+  fn parse(args: Slice[str]; program: str = "") -> Result[T, CliError] <Alloc>
+  fn help(program: str) -> str <Alloc>
+}
+
+impl[T] Cli[T]
+  requires Deserialize[T]
+  requires Describe[T]
+  requires Discard[T]
+{
+  fn parse(args: Slice[str]; program: str) -> Result[T, CliError] <Alloc> {
+    mut hd = new_help_describer()
+    Describe[T].describe(mut hd)
+    flush_field(mut hd)
+    if wants_help(args, hd.fields) {
+      return Result.err(.help(format_help(program, hd.doc, hd.fields)))
+    }
+    mut r = new_cli_reader(args, take hd.fields)
+    got: Result[T, ReadError] = read(mut r)
+    result: Result[T, CliError] = match got {
+      .ok(v) { Result.ok(v) }
+      .err(e) {
+        match r.cli_err {
+          .some(ce) { Result.err(ce) }
+          .none { Result.err(translate_read_error(e, r.current_flag, r.last_val)) }
+        }
+      }
+    }
+    result
+  }
+
+  fn help(program: str) -> str <Alloc> {
+    mut hd = new_help_describer()
+    Describe[T].describe(mut hd)
+    flush_field(mut hd)
+    format_help(program, hd.doc, hd.fields)
+  }
+}
+
+// Replaces `_` with `-` so field names render as kebab-case CLI flags.
+fn to_kebab(s: str) -> str <Alloc> {
+  mut buf = new()
+  loop i in 0..s.size {
+    b = s[i]
+    if b == '_' {
+      append_ascii(mut buf, '-')
+    } else if b < 128 {
+      append_ascii(mut buf, b)
+    } else {
+      match from_utf8(s.bytes[i..i + 1]) {
+        .ok(ch) { append(mut buf, ch) }
+        .err(_) { }
+      }
+    }
+  }
+  finish(take buf)
+}
+
+// Replaces `-` with `_` so `--max-count` matches field `max_count`.
+fn to_snake(s: str) -> str <Alloc> {
+  mut buf = new()
+  loop i in 0..s.size {
+    b = s[i]
+    if b == '-' {
+      append_ascii(mut buf, '_')
+    } else if b < 128 {
+      append_ascii(mut buf, b)
+    } else {
+      match from_utf8(s.bytes[i..i + 1]) {
+        .ok(ch) { append(mut buf, ch) }
+        .err(_) { }
+      }
+    }
+  }
+  finish(take buf)
+}
+
+// Metadata collected for one top-level struct field via `Describe`.
+struct FieldInfo {
+  name: str
+  about: str
+  optional: bool
+  is_bool: bool
+  type_label: str
+}
+
+// `Describer` that collects struct documentation and field types for `--help`
+// rendering and boolean-flag detection.
+struct HelpDescriber {
+  doc: str
+  fields: List[FieldInfo]
+  depth: Nat
+  has_field: bool
+  cur_name: str
+  cur_about: str
+  cur_optional: bool
+  cur_is_bool: bool
+  cur_type: str
+  in_seq: bool
+  in_enum: bool
+  enum_cases: str
+}
+
+fn new_help_describer() -> HelpDescriber {
+  HelpDescriber(
+    doc: "",
+    fields: [],
+    depth: 0,
+    has_field: false,
+    cur_name: "",
+    cur_about: "",
+    cur_optional: false,
+    cur_is_bool: false,
+    cur_type: "",
+    in_seq: false,
+    in_enum: false,
+    enum_cases: "",
+  )
+}
+
+fn flush_field(d: mut HelpDescriber) <Alloc> {
+  if d.has_field {
+    label = if d.cur_type == "" { "value" } else { d.cur_type }
+    push(
+      mut d.fields,
+      FieldInfo(
+        name: d.cur_name,
+        about: d.cur_about,
+        optional: d.cur_optional,
+        is_bool: d.cur_is_bool,
+        type_label: label,
+      ),
+    )
+    d.has_field = false
+    d.cur_name = ""
+    d.cur_about = ""
+    d.cur_optional = false
+    d.cur_is_bool = false
+    d.cur_type = ""
+  }
+}
+
+fn set_field_type(d: mut HelpDescriber, label: str) <Alloc> {
+  if d.depth == 1 and d.has_field and not d.in_enum {
+    if d.in_seq {
+      d.cur_type = "List[{label}]"
+    } else if d.cur_type == "" {
+      d.cur_type = label
+    }
+  }
+}
+
+fn signed_label(least: Int, greatest: Int) -> str <Alloc> {
+  if least == 0 and greatest == 255 {
+    "u8"
+  } else if least == 0 and greatest == 65535 {
+    "u16"
+  } else if least == 0 and greatest == 4294967295 {
+    "u32"
+  } else if least == 0 and greatest == 9223372036854775807 {
+    "Nat"
+  } else if least == -128 and greatest == 127 {
+    "i8"
+  } else if least == -32768 and greatest == 32767 {
+    "i16"
+  } else if least == -2147483648 and greatest == 2147483647 {
+    "i32"
+  } else if least < -2147483648 and greatest == 9223372036854775807 {
+    "Int"
+  } else {
+    "{least}..{greatest}"
+  }
+}
+
+fn unsigned_label(least: u64, greatest: u64) -> str <Alloc> {
+  if least == 0 and greatest == 255 {
+    "u8"
+  } else if least == 0 and greatest == 65535 {
+    "u16"
+  } else if least == 0 and greatest == 4294967295 {
+    "u32"
+  } else if least == 0 and greatest == 9223372036854775807 {
+    "Nat"
+  } else if least == 0 and greatest == 18446744073709551615 {
+    "u64"
+  } else {
+    "{least}..{greatest}"
+  }
+}
+
+impl Describer[HelpDescriber] {
+  fn boolean(d: mut HelpDescriber) <Alloc> {
+    if d.depth == 1 and d.has_field and not d.in_seq and not d.in_enum {
+      d.cur_is_bool = true
+    }
+    set_field_type(mut d, "bool")
+  }
+  fn signed(d: mut HelpDescriber, least: Int, greatest: Int) <Alloc> {
+    set_field_type(mut d, signed_label(least, greatest))
+  }
+  fn unsigned(d: mut HelpDescriber, least: u64, greatest: u64) <Alloc> {
+    set_field_type(mut d, unsigned_label(least, greatest))
+  }
+  fn floating(d: mut HelpDescriber) <Alloc> {
+    set_field_type(mut d, "f64")
+  }
+  fn text(d: mut HelpDescriber) <Alloc> {
+    set_field_type(mut d, "str")
+  }
+  fn nothing(d: mut HelpDescriber) <Alloc> {
+    set_field_type(mut d, "()")
+  }
+  fn optional(d: mut HelpDescriber) <Alloc> { }
+  fn end_optional(d: mut HelpDescriber) <Alloc> { }
+  fn sequence(d: mut HelpDescriber) <Alloc> {
+    if d.depth == 1 and d.has_field {
+      d.in_seq = true
+    }
+  }
+  fn end_sequence(d: mut HelpDescriber) <Alloc> {
+    if d.depth == 1 {
+      d.in_seq = false
+    }
+  }
+  fn tuple(d: mut HelpDescriber, size: Nat) <Alloc> {
+    set_field_type(mut d, "tuple")
+  }
+  fn end_tuple(d: mut HelpDescriber) <Alloc> { }
+  fn structure(d: mut HelpDescriber, name: str, about: str, fields: Nat) <Alloc> {
+    if d.depth == 0 {
+      d.doc = about
+    } else if d.depth == 1 and d.has_field {
+      set_field_type(mut d, name)
+    }
+    d.depth = saturating_add(d.depth, 1)
+  }
+  fn field(d: mut HelpDescriber, name: str, about: str, optional: bool) <Alloc> {
+    if d.depth == 1 {
+      flush_field(mut d)
+      d.has_field = true
+      d.cur_name = name
+      d.cur_about = about
+      d.cur_optional = optional
+      d.cur_is_bool = false
+      d.cur_type = ""
+    }
+  }
+  fn end_structure(d: mut HelpDescriber) <Alloc> {
+    if d.depth == 1 {
+      flush_field(mut d)
+    }
+    d.depth = saturating_sub(d.depth, 1)
+  }
+  fn enumeration(d: mut HelpDescriber, name: str, about: str, cases: Nat) <Alloc> {
+    if d.depth == 1 and d.has_field {
+      d.in_enum = true
+      d.enum_cases = ""
+    }
+  }
+  fn case(d: mut HelpDescriber, name: str, about: str, holds: bool) <Alloc> {
+    if d.depth == 1 and d.in_enum {
+      kebab = to_kebab(name)
+      d.enum_cases = if d.enum_cases == "" { kebab } else { "{d.enum_cases}|{kebab}" }
+    }
+  }
+  fn end_case(d: mut HelpDescriber) <Alloc> { }
+  fn end_enumeration(d: mut HelpDescriber) <Alloc> {
+    if d.depth == 1 and d.in_enum {
+      cases = d.enum_cases
+      d.in_enum = false
+      d.enum_cases = ""
+      set_field_type(mut d, cases)
+    }
+  }
+  fn map(d: mut HelpDescriber) <Alloc> {
+    set_field_type(mut d, "map")
+  }
+}
+
+fn format_flag_left(f: FieldInfo) -> str <Alloc> {
+  kebab = to_kebab(f.name)
+  "  --{kebab} <{f.type_label}>"
+}
+
+fn append_spaces(buf: mut Text, count: Nat) <Alloc> {
+  loop _ in 0..count {
+    append_ascii(mut buf, ' ')
+  }
+}
+
+fn format_help(program: str, doc: str, fields: List[FieldInfo]) -> str <Alloc> {
+  mut buf = new()
+  if program == "" {
+    append(mut buf, "Usage: [OPTIONS]\n")
+  } else {
+    append(mut buf, "Usage: {program} [OPTIONS]\n")
+  }
+  if doc != "" {
+    append(mut buf, "\n{doc}\n")
+  }
+  append(mut buf, "\nOptions:\n")
+  help_left = "  -h, --help"
+  mut max_left: Nat = help_left.size
+  loop i in 0..fields.size {
+    left = format_flag_left(fields[i])
+    if left.size > max_left { max_left = left.size }
+  }
+  col = saturating_add(max_left, 2)
+  loop i in 0..fields.size {
+    f = fields[i]
+    left = format_flag_left(f)
+    append(mut buf, left)
+    pad = if col > left.size { col - left.size } else { 2 }
+    append_spaces(mut buf, pad)
+    status = if f.optional { "(optional)" } else { "(required)" }
+    if f.about != "" {
+      append(mut buf, "{f.about} {status}\n")
+    } else {
+      append(mut buf, "{status}\n")
+    }
+  }
+  append(mut buf, help_left)
+  help_pad = if col > help_left.size { col - help_left.size } else { 2 }
+  append_spaces(mut buf, help_pad)
+  append(mut buf, "Show this help message\n")
+  finish(take buf)
+}
+
+fn has_field_named(fields: List[FieldInfo], name: str) -> bool {
+  loop i in 0..fields.size {
+    if fields[i].name == name { return true }
+  }
+  false
+}
+
+fn is_bool_field(fields: List[FieldInfo], name: str) -> bool {
+  loop i in 0..fields.size {
+    if fields[i].name == name { return fields[i].is_bool }
+  }
+  false
+}
+
+// Checks whether the argument list requests `--help` or `-h` at a flag position.
+fn wants_help(args: Slice[str], fields: List[FieldInfo]) -> bool <Alloc> {
+  mut i: Nat = 0
+  loop decreases args.size - i {
+    if i >= args.size { break }
+    tok = args[i]
+    if tok == "--help" or tok == "-h" {
+      return true
+    }
+    i = i + 1
+    match strip_prefix(tok, "--") {
+      .some(rest) {
+        match split_once(rest, "=") {
+          .some(_) { }
+          .none {
+            snake = to_snake(rest)
+            if has_field_named(fields, snake) and not is_bool_field(fields, snake) {
+              // Skip the flag's value token unless it starts with `--`.
+              if i < args.size {
+                next = args[i]
+                match strip_prefix(next, "--") {
+                  .some(_) { }
+                  .none { i = i + 1 }
+                }
+              }
+            }
+          }
+        }
+      }
+      .none { }
+    }
+  }
+  false
+}
+
+fn cli_pow10(exp: Nat) -> f64 {
+  mut result: f64 = 1.0
+  mut base: f64 = 10.0
+  mut e: Nat = exp
+  loop decreases e {
+    if e == 0 { break }
+    if e % 2 == 1 { result = result * base }
+    base = base * base
+    e = e / 2
+  }
+  result
+}
+
+fn parse_f64(text: str) -> Option[f64] {
+  if text.size == 0 { return .none }
+  mut i: Nat = 0
+  mut neg = false
+  first = text[0]
+  if first == '-' {
+    neg = true
+    i = 1
+  } else if first == '+' {
+    i = 1
+  }
+  mut mantissa: u64 = 0
+  mut digits: Nat = 0
+  mut scale: -100000..100001 = 0
+  mut seen_dot = false
+  mut seen_exp = false
+  mut exp_neg = false
+  mut exp_digits: Nat = 0
+  mut exp_val: 0..100001 = 0
+  loop decreases text.size - i {
+    if i >= text.size { break }
+    c = text[i]
+    if seen_exp {
+      if c >= '0' and c <= '9' {
+        d: 0..10 = c - '0'
+        if exp_val < 10000 { exp_val = exp_val * 10 + d }
+        exp_digits = saturating_add(exp_digits, 1)
+      } else {
+        return .none
+      }
+    } else if c == '.' {
+      if seen_dot { return .none }
+      seen_dot = true
+    } else if c == 'e' or c == 'E' {
+      if digits == 0 { return .none }
+      seen_exp = true
+      next_i = i + 1
+      if next_i < text.size {
+        s = text[next_i]
+        if s == '-' {
+          exp_neg = true
+          i = next_i
+        } else if s == '+' {
+          i = next_i
+        }
+      }
+    } else if c >= '0' and c <= '9' {
+      d: u64 = c - '0'
+      if mantissa < 1000000000000000000 {
+        mantissa = wrapping_add(wrapping_mul(mantissa, 10), d)
+        if seen_dot and scale > -100000 { scale = scale - 1 }
+      } else {
+        if not seen_dot and scale < 100000 { scale = scale + 1 }
+      }
+      digits = saturating_add(digits, 1)
+    } else {
+      return .none
+    }
+    i = i + 1
+  }
+  if digits == 0 { return .none }
+  if seen_exp and exp_digits == 0 { return .none }
+  if mantissa == 0 {
+    return .some(if neg { -0.0 } else { 0.0 })
+  }
+  total_exp: -200001..200002 = if exp_neg { scale - exp_val } else { scale + exp_val }
+  if total_exp > 308 { return .none }
+  mut val: f64 = float(mantissa)
+  if total_exp > 0 {
+    p: Nat = total_exp
+    val = val * cli_pow10(p)
+  } else if total_exp < 0 {
+    neg_exp: 1..200002 = 0 - total_exp
+    if neg_exp > 300 {
+      val = val / cli_pow10(300)
+      rem: Nat = if neg_exp - 300 > 308 { 308 } else { neg_exp - 300 }
+      val = val / cli_pow10(rem)
+    } else {
+      p: Nat = neg_exp
+      val = val / cli_pow10(p)
+    }
+  }
+  .some(if neg { 0.0 - val } else { val })
+}
+
+struct CliReader {
+  args: Slice[str]
+  fields: List[FieldInfo]
+  pos: Nat
+  in_struct: bool
+  current_flag: str
+  has_inline_val: bool
+  inline_val: str
+  negated: bool
+  last_val: str
+  seq_items: List[str]
+  seq_pos: Nat
+  in_seq: bool
+  cli_err: Option[CliError]
+}
+
+fn new_cli_reader(args: Slice[str], fields: take List[FieldInfo]) -> CliReader {
+  CliReader(
+    args: args,
+    fields: fields,
+    pos: 0,
+    in_struct: false,
+    current_flag: "",
+    has_inline_val: false,
+    inline_val: "",
+    negated: false,
+    last_val: "",
+    seq_items: [],
+    seq_pos: 0,
+    in_seq: false,
+    cli_err: .none,
+  )
+}
+
+fn dummy_read_err(path: str) -> ReadError {
+  ReadError(path: path, problem: .malformed, line: 0, column: 0)
+}
+
+fn set_cli_err(r: mut CliReader, err: CliError) -> ReadError {
+  r.cli_err = .some(err)
+  dummy_read_err(r.current_flag)
+}
+
+fn set_missing(r: mut CliReader) -> ReadError {
+  flag = r.current_flag
+  r.cli_err = .some(.missing_value(flag))
+  dummy_read_err(flag)
+}
+
+fn set_invalid(r: mut CliReader, got: str, expected: str) -> ReadError {
+  flag = r.current_flag
+  r.cli_err = .some(.invalid_value((flag, got, expected)))
+  dummy_read_err(flag)
+}
+
+fn set_unknown(r: mut CliReader) -> ReadError {
+  flag = r.current_flag
+  r.cli_err = .some(.unknown_flag(flag))
+  dummy_read_err(flag)
+}
+
+fn next_value(r: mut CliReader) -> Result[str, ReadError] {
+  if r.in_seq {
+    if r.seq_pos < r.seq_items.size {
+      v = r.seq_items[r.seq_pos]
+      r.seq_pos = saturating_add(r.seq_pos, 1)
+      r.last_val = v
+      return Result.ok(v)
+    }
+    err = set_missing(mut r)
+    return Result.err(err)
+  }
+  if r.has_inline_val {
+    v = r.inline_val
+    r.has_inline_val = false
+    r.inline_val = ""
+    r.last_val = v
+    return Result.ok(v)
+  }
+  if r.pos < r.args.size {
+    v = r.args[r.pos]
+    match strip_prefix(v, "--") {
+      .some(_) {
+        err = set_missing(mut r)
+        return Result.err(err)
+      }
+      .none {
+        r.pos = saturating_add(r.pos, 1)
+        r.last_val = v
+        return Result.ok(v)
+      }
+    }
+  }
+  err = set_missing(mut r)
+  Result.err(err)
+}
+
+fn split_commas(s: str) -> List[str] <Alloc> {
+  mut items: List[str] = []
+  if s == "" { return items }
+  mut rest = s
+  loop _ in 0..s.size + 1 {
+    match split_once(rest, ",") {
+      .some((head, tail)) {
+        push(mut items, head)
+        rest = tail
+      }
+      .none {
+        push(mut items, rest)
+        break
+      }
+    }
+  }
+  items
+}
+
+impl Reader[CliReader] {
+  fn boolean(r: mut CliReader) -> Result[bool, ReadError] <Alloc> {
+    if r.negated {
+      r.negated = false
+      if r.has_inline_val {
+        v = r.inline_val
+        r.has_inline_val = false
+        err = set_invalid(mut r, v, "no value for negated flag")
+        return Result.err(err)
+      }
+      return Result.ok(false)
+    }
+    if r.in_seq {
+      raw = next_value(mut r)
+      return match raw {
+        .err(e) { Result.err(e) }
+        .ok(val) {
+          if val == "true" or val == "1" {
+            Result.ok(true)
+          } else if val == "false" or val == "0" {
+            Result.ok(false)
+          } else {
+            err = set_invalid(mut r, val, "a boolean (true or false)")
+            Result.err(err)
+          }
+        }
+      }
+    }
+    if r.has_inline_val {
+      val = r.inline_val
+      r.has_inline_val = false
+      r.inline_val = ""
+      r.last_val = val
+      if val == "true" or val == "1" { return Result.ok(true) }
+      if val == "false" or val == "0" { return Result.ok(false) }
+      err = set_invalid(mut r, val, "a boolean (true or false)")
+      return Result.err(err)
+    }
+    if r.pos < r.args.size {
+      peek = r.args[r.pos]
+      if peek == "true" {
+        r.pos = saturating_add(r.pos, 1)
+        return Result.ok(true)
+      }
+      if peek == "false" {
+        r.pos = saturating_add(r.pos, 1)
+        return Result.ok(false)
+      }
+    }
+    Result.ok(true)
+  }
+
+  fn signed(r: mut CliReader) -> Result[Int, ReadError] <Alloc> {
+    raw = next_value(mut r)
+    match raw {
+      .err(e) { Result.err(e) }
+      .ok(val) {
+        match FromText[Int].parse(val) {
+          .some(n) { Result.ok(n) }
+          .none {
+            err = set_invalid(mut r, val, "an integer")
+            Result.err(err)
+          }
+        }
+      }
+    }
+  }
+
+  fn unsigned(r: mut CliReader) -> Result[u64, ReadError] <Alloc> {
+    raw = next_value(mut r)
+    match raw {
+      .err(e) { Result.err(e) }
+      .ok(val) {
+        match FromText[u64].parse(val) {
+          .some(n) { Result.ok(n) }
+          .none {
+            err = set_invalid(mut r, val, "a non-negative integer")
+            Result.err(err)
+          }
+        }
+      }
+    }
+  }
+
+  fn floating(r: mut CliReader) -> Result[f64, ReadError] <Alloc> {
+    raw = next_value(mut r)
+    match raw {
+      .err(e) { Result.err(e) }
+      .ok(val) {
+        match parse_f64(val) {
+          .some(n) { Result.ok(n) }
+          .none {
+            err = set_invalid(mut r, val, "a number")
+            Result.err(err)
+          }
+        }
+      }
+    }
+  }
+
+  fn text(r: mut CliReader) -> Result[str, ReadError] <Alloc> {
+    next_value(mut r)
+  }
+
+  fn nothing(r: mut CliReader) -> Result[(), ReadError] <Alloc> {
+    Result.ok(())
+  }
+
+  fn present(r: mut CliReader) -> Result[bool, ReadError] <Alloc> {
+    Result.ok(true)
+  }
+
+  fn sequence(r: mut CliReader) -> Result[(), ReadError] <Alloc> {
+    raw = next_value(mut r)
+    match raw {
+      .err(e) { Result.err(e) }
+      .ok(val) {
+        r.seq_items = split_commas(val)
+        r.seq_pos = 0
+        r.in_seq = true
+        Result.ok(())
+      }
+    }
+  }
+
+  fn more(r: mut CliReader) -> Result[bool, ReadError] <Alloc> {
+    if r.seq_pos < r.seq_items.size {
+      Result.ok(true)
+    } else {
+      r.in_seq = false
+      Result.ok(false)
+    }
+  }
+
+  fn tuple(r: mut CliReader, size: Nat) -> Result[(), ReadError] <Alloc> {
+    err = set_cli_err(mut r, .bad_schema("tuple flags are not supported"))
+    Result.err(err)
+  }
+
+  fn end_tuple(r: mut CliReader) -> Result[(), ReadError] <Alloc> {
+    Result.ok(())
+  }
+
+  fn structure(r: mut CliReader, name: str) -> Result[(), ReadError] <Alloc> {
+    if r.in_struct {
+      err = set_cli_err(mut r, .bad_schema("nested structs are not supported as CLI flags"))
+      return Result.err(err)
+    }
+    r.in_struct = true
+    Result.ok(())
+  }
+
+  fn field(r: mut CliReader) -> Result[Option[str], ReadError] <Alloc> {
+    if r.pos >= r.args.size {
+      return Result.ok(.none)
+    }
+    tok = r.args[r.pos]
+    r.pos = saturating_add(r.pos, 1)
+    match strip_prefix(tok, "--") {
+      .none {
+        err = set_cli_err(mut r, .unexpected_arg(tok))
+        Result.err(err)
+      }
+      .some(rest) {
+        if rest == "" {
+          err = set_cli_err(mut r, .unexpected_arg(tok))
+          return Result.err(err)
+        }
+        match split_once(rest, "=") {
+          .some((raw_name, val)) {
+            if raw_name == "" {
+              err = set_cli_err(mut r, .unknown_flag(tok))
+              return Result.err(err)
+            }
+            r.current_flag = "--{raw_name}"
+            r.has_inline_val = true
+            r.inline_val = val
+            r.negated = false
+            Result.ok(.some(to_snake(raw_name)))
+          }
+          .none {
+            r.current_flag = tok
+            r.has_inline_val = false
+            r.inline_val = ""
+            r.negated = false
+            snake = to_snake(rest)
+            if has_field_named(r.fields, snake) {
+              return Result.ok(.some(snake))
+            }
+            match strip_prefix(snake, "no_") {
+              .some(base) {
+                if is_bool_field(r.fields, base) {
+                  r.negated = true
+                  return Result.ok(.some(base))
+                }
+              }
+              .none { }
+            }
+            Result.ok(.some(snake))
+          }
+        }
+      }
+    }
+  }
+
+  fn unknown(r: mut CliReader, name: str) -> Result[(), ReadError] <Alloc> {
+    err = set_unknown(mut r)
+    Result.err(err)
+  }
+
+  fn case(r: mut CliReader, of: str) -> Result[str, ReadError] <Alloc> {
+    raw = next_value(mut r)
+    match raw {
+      .err(e) { Result.err(e) }
+      .ok(val) { Result.ok(to_snake(val)) }
+    }
+  }
+
+  fn end_case(r: mut CliReader) -> Result[(), ReadError] <Alloc> {
+    Result.ok(())
+  }
+
+  fn raw(r: mut CliReader, of: str) -> Result[Slice[Byte], ReadError] <Alloc> {
+    raw = next_value(mut r)
+    match raw {
+      .err(e) { Result.err(e) }
+      .ok(val) { Result.ok(val.bytes) }
+    }
+  }
+
+  fn fail(r: mut CliReader, problem: Problem) -> ReadError <Alloc> {
+    ReadError(path: r.current_flag, problem: problem, line: 0, column: 0)
+  }
+}
+
+fn translate_read_error(e: ReadError, flag: str, last_val: str) -> CliError <Alloc> {
+  match e.problem {
+    .missing(name) { .missing_required(to_kebab(name)) }
+    .twice(name) { .duplicate_flag(to_kebab(name)) }
+    .range(ty) { .invalid_value((flag, last_val, "a value in range `{ty}`")) }
+    .case(got) { .invalid_value((flag, got, "a valid variant")) }
+    .unknown(name) { .unknown_flag(flag) }
+    .shape((wanted, _)) { .invalid_value((flag, last_val, wanted)) }
+    .proof((which, stmt)) { .bad_schema("{which} does not hold: `{stmt}`") }
+    .malformed { .bad_schema("malformed CLI arguments") }
+  }
+}

@@ -5,9 +5,9 @@ description: The Describe trait, by which a type says what it is made of with no
 status: partial
 built:
   - "`std.describe`, with `Describe` and `Describer`, which a program imports with `use` and which the prelude does not hold"
-  - "`Describe`, which a whole number, `bool`, `str`, `()`, and every struct, enum, tuple, list, or `Option` is given unless a part lacks it, which `without Describe for T` takes away, and which a type's own `impl` replaces, told part by part to a `Describer` with no value in hand, as `Describe[T].describe(mut d)`"
-  - "the comment of a struct, a field, an enum, and a case, for the types of the file that is built and only where that file writes `Describe` or imports `std.describe`; a type of another module is described with the empty text"
-  - "not a map, which `Describe` is not given to as `Serialize` is not, so `map` of `Describer` is never called; not a float, `Slice`, or an array; not what reads a description"
+  - "`Describe`, which a whole number, float (`f32`, `f64`), `bool`, `str`, `()`, and every struct, enum, tuple, list, or `Option` is given unless a part lacks it, which `without Describe for T` takes away, and which a type's own `impl` replaces, told part by part to a `Describer` with no value in hand, as `Describe[T].describe(mut d)`"
+  - "the comment of a struct, a field, an enum, and a case, for the types of the file that is built and only where that file writes `Describe` or imports `std.describe`, `std.mcp`, or `std.cli`; a type of another module is described with the empty text"
+  - "not a map, which `Describe` is not given to as `Serialize` is not, so `map` of `Describer` is never called; not `Slice` or an array; not what reads a description"
 ---
 
 # Describe
@@ -45,6 +45,7 @@ trait Describer[D] {
   fn boolean(d: mut D) <Alloc>
   fn signed(d: mut D, least: Int, greatest: Int) <Alloc>
   fn unsigned(d: mut D, least: u64, greatest: u64) <Alloc>
+  fn floating(d: mut D) <Alloc>
   fn text(d: mut D) <Alloc>
   fn nothing(d: mut D) <Alloc>
   fn optional(d: mut D) <Alloc>

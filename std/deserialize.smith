@@ -20,6 +20,7 @@ pub trait Reader[R] {
   fn boolean(r: mut R) -> Result[bool, ReadError] <Alloc>
   fn signed(r: mut R) -> Result[Int, ReadError] <Alloc>
   fn unsigned(r: mut R) -> Result[u64, ReadError] <Alloc>
+  fn floating(r: mut R) -> Result[f64, ReadError] <Alloc>
   fn text(r: mut R) -> Result[str, ReadError] <Alloc>
   fn nothing(r: mut R) -> Result[(), ReadError] <Alloc>
   fn present(r: mut R) -> Result[bool, ReadError] <Alloc>

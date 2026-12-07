@@ -7,19 +7,21 @@ use crate::comments;
 use crate::parser::File;
 
 /// Whether the file writes the name of the trait `Describe`, or imports the
-/// module that defines it or `std.mcp`, whose tools are described.
+/// module that defines it, `std.mcp`, or `std.cli`, whose types are described.
 pub(crate) fn asks(file: &File) -> bool {
     file.idents.iter().any(|(name, _)| name == "Describe")
         || file.uses.iter().any(|u| {
             (u.module.len() == 2
                 && u.module[0].0 == "std"
-                && (u.module[1].0 == "describe" || u.module[1].0 == "mcp"))
+                && (u.module[1].0 == "describe"
+                    || u.module[1].0 == "mcp"
+                    || u.module[1].0 == "cli"))
                 || (u.listed
                     && u.module.len() == 1
                     && u.module[0].0 == "std"
                     && u.names
                         .iter()
-                        .any(|n| n.name == "describe" || n.name == "mcp"))
+                        .any(|n| n.name == "describe" || n.name == "mcp" || n.name == "cli"))
         })
 }
 
