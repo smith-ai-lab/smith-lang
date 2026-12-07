@@ -676,7 +676,8 @@ fn run_tests(
 ) -> Result<(), String> {
     use std::io::{BufRead, Read, Write};
     let failed = |e: std::io::Error| format!("{}: {e}", executable.display());
-    let mut child = run(executable, &[], None, std::process::Stdio::piped()).map_err(failed)?;
+    let mut child =
+        run(executable, &[], None, None, std::process::Stdio::piped()).map_err(failed)?;
     let mut said = std::io::BufReader::new(child.stdout.take().expect("piped"));
     let mut seen = BTreeSet::new();
     let mut began = BTreeMap::new();
@@ -1030,17 +1031,9 @@ fn write_executable(path: &Path, bytes: &[u8], runs: bool) -> std::io::Result<()
 
 /// Starts a built executable with the words it is started with, writing what
 /// it prints to `output`. `smith --watch` gives it a socket too, which the
-/// program holds at descriptor 3.
+/// program holds at descriptor 3, and GPU programs may receive a compute
+/// runtime socket at descriptor `GPU_FD`.
 fn run(
-    executable: &Path,
-    words: &[OsString],
-    control: Option<&Control>,
-    output: std::process::Stdio,
-) -> std::io::Result<std::process::Child> {
-    run_with_gpu(executable, words, control, None, output)
-}
-
-fn run_with_gpu(
     executable: &Path,
     words: &[OsString],
     control: Option<&Control>,
@@ -1119,7 +1112,7 @@ fn run_to_the_end(
         Some((c, h)) => (Some(c), Some(h)),
         None => (None, None),
     };
-    let mut child = run_with_gpu(
+    let mut child = run(
         executable,
         words,
         None,
@@ -1283,6 +1276,7 @@ fn watch_command(name: &str, rest: &[OsString], timings: bool) -> Result<ExitCod
             executable,
             words,
             Some(control),
+            None,
             std::process::Stdio::inherit(),
         )
     };
