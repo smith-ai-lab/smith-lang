@@ -417,6 +417,9 @@ impl<'a> Checker<'a> {
         if matches!(m.form, Form::Try)
             && let Want::Ty(t) = want
             && !t.unknown()
+            && let Expr::Call(split_call) = &m.of
+            && let Some(arg) = split_call.args.first()
+            && matches!(&arg.value, Expr::Call(_))
         {
             fallback_hint = match &body.returns {
                 Ty::Enum(e, _) if *e == defs.result => {

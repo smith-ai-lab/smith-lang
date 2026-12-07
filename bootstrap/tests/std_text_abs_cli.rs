@@ -21,6 +21,10 @@ pub const ONCE: &[Test] = &[
         "std_cli_free_parse_infers_target_type_and_supports_program_default",
         std_cli_free_parse_infers_target_type_and_supports_program_default,
     ),
+    (
+        "try_expected_type_hint_preserves_widening_and_custom_try",
+        try_expected_type_hint_preserves_widening_and_custom_try,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -207,6 +211,91 @@ fn std_cli_free_parse_infers_target_type_and_supports_program_default() {
 2:Hi, Smith (x1)
 3:Hello,World,1
 4:true,true
+";
+    assert_eq!(out, expected);
+}
+
+const TRY_HINT_REGRESSION_PROGRAM: &str = r#"use std.console (Console, print)
+
+enum MyBox[T] {
+  full: T
+  empty
+}
+
+impl[T, U] Try[MyBox[T], Result[U, str], T] {
+  fn split(c: take MyBox[T]) -> Flow[T, Result[U, str]] {
+    match c {
+      .full(v) { .go(v) }
+      .empty { .stop(.err("empty")) }
+    }
+  }
+}
+
+fn get_small() -> Result[0..10, str] {
+  .ok(5)
+}
+
+fn widen_try_if(flag: bool) -> Result[i64, str] {
+  x: i64 = try if flag { get_small() } else { .err("no") }
+  .ok(x)
+}
+
+fn widen_try_call() -> Result[i64, str] {
+  x: i64 = try get_small()
+  .ok(x)
+}
+
+fn make_box() -> MyBox[i32] {
+  .full(42)
+}
+
+fn custom_try_if(flag: bool) -> Result[i32, str] {
+  x: i32 = try if flag { make_box() } else { MyBox.empty }
+  .ok(x)
+}
+
+fn custom_try_call() -> Result[i32, str] {
+  x: i32 = try make_box()
+  .ok(x)
+}
+
+fn main() <Console, Alloc> {
+  match widen_try_if(true) {
+    .ok(v) { print("widen_if_t:{v}") }
+    .err(e) { print("widen_if_t:ERR:{e}") }
+  }
+  match widen_try_if(false) {
+    .ok(v) { print("widen_if_f:{v}") }
+    .err(e) { print("widen_if_f:ERR:{e}") }
+  }
+  match widen_try_call() {
+    .ok(v) { print("widen_call:{v}") }
+    .err(e) { print("widen_call:ERR:{e}") }
+  }
+  match custom_try_if(true) {
+    .ok(v) { print("custom_if_t:{v}") }
+    .err(e) { print("custom_if_t:ERR:{e}") }
+  }
+  match custom_try_if(false) {
+    .ok(v) { print("custom_if_f:{v}") }
+    .err(e) { print("custom_if_f:ERR:{e}") }
+  }
+  match custom_try_call() {
+    .ok(v) { print("custom_call:{v}") }
+    .err(e) { print("custom_call:ERR:{e}") }
+  }
+}
+"#;
+
+fn try_expected_type_hint_preserves_widening_and_custom_try() {
+    let out = eval_stdout(TRY_HINT_REGRESSION_PROGRAM);
+    let expected = "\
+widen_if_t:5
+widen_if_f:ERR:no
+widen_call:5
+custom_if_t:42
+custom_if_f:ERR:empty
+custom_call:42
 ";
     assert_eq!(out, expected);
 }
