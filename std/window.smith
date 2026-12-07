@@ -1,13 +1,93 @@
 use std.gpu (Frame)
 
-// Permission to open a native operating-system window and present GPU frames.
+// Scoped linear handle to an open native operating-system window.
+// Private fields prevent user code from forging a system window handle,
+// and `without Copy` prevents duplicating the handle.
+pub struct Win {
+  id: u64
+  opened: bool
+}
+
+without Copy for Win
+
+// Window dimensions in pixels.
+pub struct Size {
+  pub width: u32
+  pub height: u32
+}
+
+// Pointer position in window coordinates.
+pub struct Point {
+  pub x: f32
+  pub y: f32
+}
+
+// Keyboard key reported by `Event.key_down` and `Event.key_up`.
+pub enum Key {
+  escape
+  enter
+  space
+  backspace
+  tab
+  left
+  right
+  up
+  down
+  code: u32
+}
+
+// Pointer button reported by `Event.pointer_button`.
+pub enum Button {
+  left
+  right
+  middle
+  other: u32
+}
+
+// Pointer button state transition.
+pub struct PointerButton {
+  pub button: Button
+  pub pressed: bool
+}
+
+// Operating-system window event returned by `window.next_event`.
+pub enum Event {
+  close
+  resize: Size
+  key_down: Key
+  key_up: Key
+  pointer_move: Point
+  pointer_button: PointerButton
+  redraw
+}
+
+// Permission to open a native operating-system window, pull input and lifecycle
+// events, schedule redraws, and present GPU frames.
 pub effect Window {
-  pub fn open(
-    title: str,
-    width: u32,
-    height: u32,
-    body: fn(mut Frame) <Gpu>,
-  ) <Gpu, Diverge>
+  pub fn create(title: str, width: u32, height: u32) -> Win <Gpu>
+  pub fn close(win: take Win)
+  pub fn next_event(win: mut Win) -> Event <Diverge>
+  pub fn request_redraw(win: mut Win)
+  pub fn render(win: mut Win, body: fn(mut Frame) <Gpu>) <Gpu>
+}
+
+// Opens a native window, lends its scoped `Win` handle to `body`, and releases
+// OS and GPU resources when `body` returns.
+pub fn open(
+  title: str,
+  width: u32,
+  height: u32,
+  body: fn(mut Win),
+) <Window, Gpu> {
+  mut win = create(title, width, height)
+  body(mut win)
+  close(take win)
+}
+
+// Builds a synthetic `Win` handle for custom `with Window` test handlers.
+// Handles built this way are not system-opened windows.
+pub fn handle(id: u64) -> Win {
+  Win(id: id, opened: false)
 }
 
 fn touch_gpu() <Gpu> {
@@ -15,17 +95,29 @@ fn touch_gpu() <Gpu> {
   ()
 }
 
-// Default target-provided implementation when `Window` reaches `main` with no
-// handler. Native windowing and GPU presentation are provided by the runtime
-// layer in `bootstrap/src/target/window.rs`.
-fn system_open(
-  title: str,
-  width: u32,
-  height: u32,
-  body: fn(mut Frame) <Gpu>,
-) <Gpu, Diverge> {
+// Default target-provided implementations when `Window` reaches `main` with no
+// handler. Native windowing, blocking event wait, and GPU presentation are
+// provided by the runtime layer in `bootstrap/src/target/window.rs`.
+fn system_create(title: str, width: u32, height: u32) -> Win <Gpu> {
   touch_gpu()
+  Win(id: 0, opened: true)
+}
+
+fn system_close(win: take Win) {
+  ()
+}
+
+fn system_next_event(win: mut Win) -> Event <Diverge> {
   loop {
     break
   }
+  .close
+}
+
+fn system_request_redraw(win: mut Win) {
+  ()
+}
+
+fn system_render(win: mut Win, body: fn(mut Frame) <Gpu>) <Gpu> {
+  touch_gpu()
 }

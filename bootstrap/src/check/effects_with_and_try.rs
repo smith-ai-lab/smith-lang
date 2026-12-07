@@ -170,8 +170,28 @@ pub(super) const PROVIDED: &[Provided] = &[
     },
     Provided {
         effect: "Window",
-        operation: "open",
-        through: Some("system_open"),
+        operation: "create",
+        through: Some("system_create"),
+    },
+    Provided {
+        effect: "Window",
+        operation: "close",
+        through: Some("system_close"),
+    },
+    Provided {
+        effect: "Window",
+        operation: "next_event",
+        through: Some("system_next_event"),
+    },
+    Provided {
+        effect: "Window",
+        operation: "request_redraw",
+        through: Some("system_request_redraw"),
+    },
+    Provided {
+        effect: "Window",
+        operation: "render",
+        through: Some("system_render"),
     },
 ];
 
