@@ -64,14 +64,37 @@ const ALL_IMPORTS: [&str; 10] = [
     "GetFileSizeEx",
     "GetLastError",
 ];
+/// The symbols of `KERNEL32.dll` of a program that runs external processes,
+/// extending `ALL_IMPORTS` with `CreateProcessW`, `WaitForSingleObject`, and
+/// `GetExitCodeProcess`.
+const PROCESS_IMPORTS: [&str; 13] = [
+    "GetStdHandle",
+    "WriteFile",
+    "ExitProcess",
+    "VirtualAlloc",
+    "GetCommandLineW",
+    "ReadFile",
+    "CreateFileW",
+    "CloseHandle",
+    "GetFileSizeEx",
+    "GetLastError",
+    "CreateProcessW",
+    "WaitForSingleObject",
+    "GetExitCodeProcess",
+];
 pub const CREATE_FILE: usize = 6;
 pub const CLOSE_HANDLE: usize = 7;
 pub const GET_FILE_SIZE: usize = 8;
 pub const GET_LAST_ERROR: usize = 9;
+pub const CREATE_PROCESS: usize = 10;
+pub const WAIT_FOR_SINGLE_OBJECT: usize = 11;
+pub const GET_EXIT_CODE_PROCESS: usize = 12;
 /// How many symbols of `KERNEL32.dll` a program imports when it takes every one
-/// of them, which one that carries `net` or asks for the files does.
-pub const fn kernel_len(files: bool) -> usize {
-    if files {
+/// of them, which one that carries `net`, asks for files, or runs processes does.
+pub const fn kernel_len(files: bool, process: bool) -> usize {
+    if process {
+        PROCESS_IMPORTS.len()
+    } else if files {
         ALL_IMPORTS.len()
     } else {
         IMPORTS.len()
@@ -123,8 +146,8 @@ pub const CLOSE_SOCKET: usize = 11;
 /// The slot of a function of `WS2_32.dll`. A program that carries `net` imports
 /// every symbol of `KERNEL32.dll`, so the library of sockets is the second, after
 /// the slot that ends the first.
-pub const fn socket_slot(function: usize, files: bool) -> usize {
-    kernel_len(files) + 1 + function
+pub const fn socket_slot(function: usize, files: bool, process: bool) -> usize {
+    kernel_len(files, process) + 1 + function
 }
 /// `ProcessPrng`'s slot in the import address table, which follows the slots
 /// of `KERNEL32.dll` and the one that ends them, and, in a program that
@@ -132,9 +155,11 @@ pub const fn socket_slot(function: usize, files: bool) -> usize {
 /// asks for it imports the first five symbols of `KERNEL32.dll`, and
 /// `ReadFile` too when it reads standard input, and all of them when it
 /// carries `net`.
-pub const fn process_prng(reads: bool, net: bool, files: bool) -> usize {
+pub const fn process_prng(reads: bool, net: bool, files: bool, process: bool) -> usize {
     if net {
-        kernel_len(files) + 1 + SOCKETS.len() + 1
+        kernel_len(files, process) + 1 + SOCKETS.len() + 1
+    } else if process {
+        PROCESS_IMPORTS.len() + 1
     } else if files {
         ALL_IMPORTS.len() + 1
     } else if reads {
@@ -169,8 +194,11 @@ pub fn imports(
     reads: bool,
     net: bool,
     files: bool,
+    process: bool,
 ) -> Needs {
-    let kernel: &'static [&'static str] = if files {
+    let kernel: &'static [&'static str] = if process {
+        &PROCESS_IMPORTS
+    } else if files {
         &ALL_IMPORTS
     } else if reads || net {
         &IMPORTS

@@ -134,7 +134,7 @@ impl System for Linux {
             Raw::OpenAt => 257,
             Raw::NanoSleep => 35,
             Raw::ClockGetTime | Raw::Now => 228,
-            Raw::Kqueue | Raw::Kevent | Raw::FetchSend | Raw::FetchTake => {
+            Raw::Kqueue | Raw::Kevent | Raw::FetchSend | Raw::FetchTake | Raw::ProcessRun => {
                 // Linux has no `kqueue`, and no host that makes a request, and what is built
                 // for them is never run there.
                 asm.mov64(RAX, -38i64 as u64);
@@ -143,6 +143,15 @@ impl System for Linux {
             Raw::EpollCreate1 => 291,
             Raw::EpollCtl => 233,
             Raw::EpollWait => 281,
+            Raw::ProcessPipe => 293,
+            Raw::ProcessFork => 57,
+            Raw::ProcessExecve => 59,
+            Raw::ProcessWait4 => 61,
+            Raw::ProcessExit => 60,
+            Raw::ProcessOpen => 257,
+            Raw::ProcessRead => 0,
+            Raw::ProcessWrite => 1,
+            Raw::ProcessClose => 3,
         };
         asm.mov32(RAX, number);
         asm.syscall();

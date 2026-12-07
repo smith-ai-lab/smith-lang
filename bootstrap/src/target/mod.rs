@@ -436,6 +436,12 @@ impl Target {
                 self.name()
             );
         }
+        if (self == Target::Wasm || self.is_freestanding()) && program.asks_the_process() {
+            panic!(
+                "{} does not run external processes: the program carries process",
+                self.name()
+            );
+        }
         let windows = matches!(self, Target::WindowsX64 | Target::WindowsArm64);
         if !matches!(
             self,

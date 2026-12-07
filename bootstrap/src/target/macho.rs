@@ -26,7 +26,7 @@ const SIGNATURE_PAGE: usize = 0x1000;
 /// The symbols a program may import from `libSystem`, in the order of their
 /// slots in `__got`. A program that never asks for memory imports only the
 /// first three.
-const IMPORTS: [&str; 26] = [
+const IMPORTS: [&str; 29] = [
     "_write",
     "___error",
     "__exit",
@@ -53,6 +53,9 @@ const IMPORTS: [&str; 26] = [
     "_lseek",
     "_fchmod",
     "_recvmsg",
+    "_posix_spawnp",
+    "_waitpid",
+    "__NSGetEnviron",
 ];
 /// `write`, which writes bytes to a file.
 pub const WRITE: usize = 0;
@@ -66,6 +69,12 @@ pub const MMAP: usize = 3;
 pub const GETENTROPY: usize = 4;
 /// `read`, which reads bytes from a file.
 pub const READ: usize = 5;
+/// `posix_spawnp`, which spawns a process searching `PATH`.
+pub const POSIX_SPAWNP: usize = 26;
+/// `waitpid`, which waits for a child process to terminate.
+pub const WAITPID: usize = 27;
+/// `_NSGetEnviron`, which returns a pointer to the process's `environ`.
+pub const NS_GET_ENVIRON: usize = 28;
 /// The slot of the wrapper of the call `Raw` names, which a program that uses
 /// the network or the clock imports with all the others.
 pub fn slot(call: Raw) -> usize {
@@ -98,8 +107,20 @@ pub fn slot(call: Raw) -> usize {
         | Raw::EpollWait
         | Raw::GetRandom
         | Raw::FetchSend
-        | Raw::FetchTake => {
-            unreachable!("which kernel it is, and what only Linux has, call nothing")
+        | Raw::FetchTake
+        | Raw::ProcessRun
+        | Raw::ProcessPipe
+        | Raw::ProcessFork
+        | Raw::ProcessExecve
+        | Raw::ProcessWait4
+        | Raw::ProcessExit
+        | Raw::ProcessOpen
+        | Raw::ProcessRead
+        | Raw::ProcessWrite
+        | Raw::ProcessClose => {
+            unreachable!(
+                "which kernel it is, process calls, and what only Linux has, call nothing here"
+            )
         }
     }
 }
@@ -135,9 +156,12 @@ pub fn imports(
     kernel: bool,
     files: bool,
     descriptors: bool,
+    process: bool,
 ) -> &'static [&'static str] {
-    if descriptors {
+    if process {
         &IMPORTS
+    } else if descriptors {
+        &IMPORTS[..26]
     } else if files {
         &IMPORTS[..25]
     } else if kernel {

@@ -78,6 +78,8 @@ use std.project (Package)
 package: Package = Package(name: "serving")
 ```
 
+`Package` also accepts an optional `target: str = ""` to set the default target for `smith build` (for example `Package(name: "os", target: "aarch64-none")`). When `target` is omitted or empty, the host target is used; an explicit `--target` flag on the command line always overrides it.
+
 A loose file or folder needs no `project.smith`, which suits a small program written to try something, like `hello.smith` above. The file is needed once the project has a dependency, a build step, or a task, as [Dependencies](dependencies.md), [Build steps](build-steps.md), and [Project tasks](project-tasks.md) describe. `smith vendor add` creates it when it is missing.
 
 ## Starting a project

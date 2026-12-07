@@ -163,15 +163,34 @@ impl System for Linux {
             Raw::OpenAt => 56,
             Raw::NanoSleep => 101,
             Raw::ClockGetTime | Raw::Now => 113,
-            Raw::Kqueue | Raw::Kevent | Raw::FetchSend | Raw::FetchTake => {
+            Raw::Kqueue | Raw::Kevent | Raw::FetchSend | Raw::FetchTake | Raw::ProcessRun => {
                 // Linux has no `kqueue`, and no host that makes a request, and what is built
                 // for them is never run there.
                 asm.mov64(X0, -38i64 as u64);
                 return;
             }
+            Raw::ProcessFork => {
+                // ARM64 Linux has no `fork` syscall; use `clone(SIGCHLD, 0, 0, 0, 0)`.
+                asm.mov_w(X0, 17);
+                asm.mov_w(X1, 0);
+                asm.mov_w(X2, 0);
+                asm.mov_w(X3, 0);
+                asm.mov_w(X4, 0);
+                asm.mov_w(X8, 220);
+                asm.svc();
+                return;
+            }
             Raw::EpollCreate1 => 20,
             Raw::EpollCtl => 21,
             Raw::EpollWait => 22,
+            Raw::ProcessPipe => 59,
+            Raw::ProcessExecve => 221,
+            Raw::ProcessWait4 => 260,
+            Raw::ProcessExit => 93,
+            Raw::ProcessOpen => 56,
+            Raw::ProcessRead => 63,
+            Raw::ProcessWrite => 64,
+            Raw::ProcessClose => 57,
         };
         asm.mov_w(X8, number);
         asm.svc();
