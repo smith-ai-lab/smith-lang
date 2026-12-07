@@ -330,6 +330,13 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
 }
 ",
         ),
+        ("window", "Win") => (
+            "Win, handle",
+            "fn main() {
+  f(handle(1))
+}
+",
+        ),
         (_, other) => panic!("the test makes no `{other}`, so it needs a way to"),
     };
     let main = if takes {
