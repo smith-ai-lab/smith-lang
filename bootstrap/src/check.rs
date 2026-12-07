@@ -4537,6 +4537,7 @@ fn build_defs<'a>(
         }
         defs.impls.push(info);
     }
+    defs.withouts = withouts(&defs, errors);
     for k in 0..file.traits.len() {
         for (at, &j) in defs.impls_of[k].iter().enumerate() {
             let covered = defs.impls_of[k][..at].iter().copied().find(|&i| {
@@ -4563,7 +4564,6 @@ fn build_defs<'a>(
             }
         }
     }
-    defs.withouts = withouts(&defs, errors);
     settle_env_types(&mut defs);
     defs
 }

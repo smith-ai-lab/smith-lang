@@ -92,12 +92,12 @@ trait Index[C, I, out T] {
     requires valid(c, i)
 }
 
-impl[T] Index[List[T], u64, T] {
+impl[T: Copy] Index[List[T], u64, T] {
   fn valid(c: List[T], i: u64) -> bool { i < c.size }
   fn at(c: List[T], i: u64) -> T { c[i] }
 }
 
-impl[T] Index[Slice[T], u64, T] {
+impl[T: Copy] Index[Slice[T], u64, T] {
   fn valid(c: Slice[T], i: u64) -> bool { i < c.size }
   fn at(c: Slice[T], i: u64) -> T { c[i] }
 }
