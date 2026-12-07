@@ -213,6 +213,10 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
   f(words(\"a\"))
 }
 "),
+        (_, "Split") => ("Split, split", "fn main() {
+  f(split(\"a,b\", \",\"))
+}
+"),
         (_, "Decoder") => ("Decoder, decoder", "fn main() <Alloc> {
   f(decoder())
 }
