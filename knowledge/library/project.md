@@ -1,11 +1,11 @@
 ---
 type: specification
 title: Project
-description: std.project, whose Package says what a project is called and its optional default build target.
+description: std.project, whose Package, Target, Built, BuildError, and build describe a project and build it from a task.
 status: partial
 built:
-  - "`std.project` with `Package`, a struct of `name: str` and `target: str = \"\"`, which `project.smith` writes as `package = Package(name: \"calc\")` or `package = Package(name: \"os\", target: \"aarch64-none\")`"
-  - "not `build`, `Built`, or `BuildError`, which wait on a task that calls the compiler"
+  - "`std.project` with `Target` (`host`, `linux_x64`, `macos_arm64`, `linux_arm64`, `macos_x64`, `windows_x64`, `windows_arm64`, `wasm`, `aarch64_none`), `Package` (`name: str`, `target: Target = .host`), `Built` (`target: Target`, `path: str`, `beside: List[str]`), `BuildError` (`errors: List[str]`, with `Fmt`), and `build(package: Package; target: Target = .host) -> Result[Built, BuildError] <Fs, Alloc>`"
+  - "not the `start` parameter of `build`"
 ---
 
 # Project
@@ -18,4 +18,42 @@ use std.project (Package)
 package = Package(name: "calc")
 ```
 
-`Package` has the `name` of the package and an optional `target` (defaulting to `""`, the host target). The executable of a [task](../language/project-tasks.md) is named after `name`, as [Projects](../language/projects.md#the-names-a-project-gives) says. When `target` is non-empty, `smith build` (and `smith run`) use it as the default target unless `--target` is passed on the command line. An unknown target name fails with an error listing the valid targets.
+## Targets and packages
+
+`Target` names the targets `smith build` can build for:
+
+```
+pub enum Target {
+  host
+  linux_x64
+  macos_arm64
+  linux_arm64
+  macos_x64
+  windows_x64
+  windows_arm64
+  wasm
+  aarch64_none
+}
+```
+
+`Package` holds the `name` of the package and an optional `target: Target = .host`. The executable of a [task](../language/project-tasks.md) is named after `name`, as [Projects](../language/projects.md#the-names-a-project-gives) says. When `target` is set to a target other than `.host` (for example `Package(name: "os", target: .aarch64_none)`), `smith build` uses it as the default target unless `--target` is passed on the command line.
+
+## Building from a task
+
+`build` builds `package` and returns either a `Built` describing what was written or a `BuildError` holding the compiler's diagnostics:
+
+```
+pub struct Built {
+  pub target: Target
+  pub path: str
+  pub beside: List[str]
+}
+
+pub struct BuildError {
+  pub errors: List[str]
+}
+
+pub fn build(package: Package; target: Target = .host) -> Result[Built, BuildError] <Fs, Alloc>
+```
+
+When `target` is `.host` (the default), `build` uses `package.target` (which resolves to the host target when it is `.host`). Passing any other `Target` case overrides `package.target`.

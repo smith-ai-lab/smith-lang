@@ -9,7 +9,8 @@
 
 use crate::diag::{Error, Pos};
 use crate::lexer;
-use crate::parser::{self, Bound, Type};
+use crate::parser::{self, Bound, Expr, Stmt, Type};
+use crate::target::Target;
 
 /// The file `project.smith` is, as errors name it.
 const FILE: &str = "project.smith";
@@ -51,63 +52,119 @@ pub struct Task {
 pub struct Read {
     /// The name of the package, when `package` is written.
     pub package: Option<String>,
-    /// The default build target of the package, when `target:` is written and non-empty.
-    pub target: Option<String>,
-    /// The text of the module `project`, which is the file with the lines the
-    /// compiler reads no further left empty.
+    /// The default build target of the package, when `target:` is set to a non-`.host` case.
+    pub target: Option<Target>,
+    /// The text of the module `project`.
     pub module: String,
     pub tasks: Vec<Task>,
 }
 
-/// The `target` field of `package` in `project.smith`, when set to a non-empty string.
-pub fn package_target(source: &str) -> Option<String> {
-    for line in source.split('\n') {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("package") && trimmed.contains('=') {
-            return trimmed
-                .split_once("target:")
-                .and_then(|(_, rest)| rest.split('"').nth(1))
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+fn target_cases_list() -> String {
+    let mut names = vec!["host"];
+    names.extend(Target::ALL.iter().map(|t| t.case_name()));
+    names.join(", ")
+}
+
+/// Decodes a `Target` enum expression (`.aarch64_none` or `Target.aarch64_none`)
+/// into `Ok(None)` for `.host` or `Ok(Some(target))` for a concrete target.
+fn decode_target_expr(expr: &Expr) -> Result<Option<Target>, String> {
+    let case = match expr {
+        Expr::Case {
+            name,
+            payload: None,
+            ..
+        } => Some(name.as_str()),
+        Expr::Field { of, name, .. } => match of.as_ref() {
+            Expr::Name {
+                name: enum_name, ..
+            } if enum_name == "Target" => Some(name.as_str()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(case) = case else {
+        return Err(format!(
+            "invalid `target` in project.smith; expected a `Target` case: {}",
+            target_cases_list()
+        ));
+    };
+    if case == "host" {
+        return Ok(None);
+    }
+    Target::from_case_name(case).map(Some).ok_or_else(|| {
+        format!(
+            "unknown target `.{case}` in project.smith; the targets are {}",
+            target_cases_list()
+        )
+    })
+}
+
+/// Extracts `(package_name, target_expr)` from a parsed `project.smith` file.
+fn package_fields(file: &parser::File) -> (Option<String>, Option<&Expr>) {
+    let Some(func) = file
+        .functions
+        .iter()
+        .find(|f| parser::value_name(&f.name) == Some("package"))
+    else {
+        return (None, None);
+    };
+    let value_expr = match func.body.as_slice() {
+        [Stmt::Expr(expr)] => Some(expr),
+        [Stmt::Define { value, .. }, Stmt::Expr(_)] => Some(value),
+        _ => None,
+    };
+    let Some(Expr::Call(call)) = value_expr else {
+        return (None, None);
+    };
+    if call.callee != "Package" {
+        return (None, None);
+    }
+    let mut name = None;
+    let mut target = None;
+    for (i, arg) in call.args.iter().enumerate() {
+        let arg_name = arg.name.as_ref().map(|(n, _)| n.as_str());
+        if arg_name == Some("name") || (arg_name.is_none() && i == 0) {
+            if let Expr::Text { text, .. } = &arg.value {
+                name = Some(String::from_utf8_lossy(text).into_owned());
+            }
+        } else if arg_name == Some("target") || (arg_name.is_none() && i == 1) {
+            target = Some(&arg.value);
         }
     }
-    None
+    (name, target)
+}
+
+/// The `target` field of `package` in `project.smith`, when set to a non-`.host` `Target` case.
+pub fn package_target(source: &str) -> Result<Option<Target>, String> {
+    let Ok(tokens) = lexer::lex(source.as_bytes()) else {
+        return Ok(None);
+    };
+    let Ok(file) = parser::parse_library(&tokens) else {
+        return Ok(None);
+    };
+    let (_, target_expr) = package_fields(&file);
+    match target_expr {
+        Some(expr) => decode_target_expr(expr),
+        None => Ok(None),
+    }
 }
 
 /// Reads `project.smith`, or gives the errors in it.
 pub fn read(source: &str) -> Result<Read, Vec<Error>> {
-    let mut package = None;
-    let mut target = None;
-    let mut module = String::new();
-    for line in source.split('\n') {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("package") && trimmed.contains('=') {
-            package = trimmed
-                .split_once("name:")
-                .and_then(|(_, rest)| rest.split('"').nth(1))
-                .map(str::to_string);
-            target = trimmed
-                .split_once("target:")
-                .and_then(|(_, rest)| rest.split('"').nth(1))
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-        } else if !trimmed.starts_with("use std.project") {
-            module.push_str(line);
-        }
-        module.push('\n');
-    }
-    module.pop();
+    let module = source.to_string();
     let in_file = |errors: Vec<Error>| -> Vec<Error> {
         errors.into_iter().map(|e| e.in_module(FILE)).collect()
     };
     let tokens = lexer::lex(module.as_bytes()).map_err(in_file)?;
     let file = parser::parse_library(&tokens).map_err(in_file)?;
+    let (package, target_expr) = package_fields(&file);
+    let target = target_expr.and_then(|e| decode_target_expr(e).ok().flatten());
     let mut errors = Vec::new();
     let mut tasks = Vec::new();
     for f in file
         .functions
         .iter()
-        .filter(|f| file.exports.contains(&f.name))
+        .filter(|f| file.exports.contains(&f.name) && parser::value_name(&f.name).is_none())
     {
         if COMMANDS.contains(&f.name.as_str()) {
             errors.push(

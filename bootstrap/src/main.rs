@@ -58,6 +58,9 @@ struct Request {
     /// Whether `smith --watch` builds the executable to run it, which is the
     /// only executable that is built to keep a socket for its run.
     watched: bool,
+    /// Optional path where `smith build` writes a machine-readable report for
+    /// `std.project.build`.
+    report: Option<PathBuf>,
     /// What follows the file's name in `smith run`, which are the words the
     /// program is started with.
     words: Vec<OsString>,
@@ -120,8 +123,27 @@ fn command(args: &[OsString]) -> Result<ExitCode, String> {
     match name {
         "build" => {
             let request = request(rest, false, timings)?;
-            build(&request)?;
-            Ok(ExitCode::SUCCESS)
+            match build_with_beside(&request, &mut Vec::new()) {
+                Ok((output, beside)) => {
+                    if let Some(report) = &request.report {
+                        let mut text =
+                            format!("ok\n{}\n{}\n", request.target.name(), output.display());
+                        for path in beside {
+                            text.push_str(&format!("{}\n", path.display()));
+                        }
+                        let _ = std::fs::write(report, text);
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(message) => {
+                    if let Some(report) = &request.report
+                        && std::fs::write(report, format!("err\n{message}\n")).is_ok()
+                    {
+                        return Ok(ExitCode::FAILURE);
+                    }
+                    Err(message)
+                }
+            }
         }
         "run" => {
             let request = request(rest, true, timings)?;
@@ -163,19 +185,17 @@ fn package_target() -> Result<Option<Target>, String> {
     let Ok(source) = std::fs::read_to_string(root.join("project.smith")) else {
         return Ok(None);
     };
-    match project::package_target(&source) {
-        Some(name) => Ok(Some(parse_target(&name)?)),
-        None => Ok(None),
-    }
+    project::package_target(&source)
 }
 
 /// What a command line asks for. When `with_words`, every word after the
 /// file's name is for the program and no flag is read among them.
 fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request, String> {
-    let mut target = None;
+    let mut target_arg: Option<String> = None;
     let mut entry = None;
     let mut task = None;
     let mut map = false;
+    let mut report = None;
     let mut words = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -184,8 +204,12 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
             let Some(name) = args.next() else {
                 return Err("--target needs a target name".to_string());
             };
-            let name = text(name)?;
-            target = Some(parse_target(name)?);
+            target_arg = Some(text(name)?.to_string());
+        } else if arg == "--report" && !with_words {
+            let Some(path) = args.next() else {
+                return Err("--report needs a file path".to_string());
+            };
+            report = Some(PathBuf::from(text(path)?));
         } else if arg == "--timings" || arg == "--watch" {
             let command = if with_words { "run" } else { "build" };
             return Err(flag_of_smith(arg, command));
@@ -204,8 +228,17 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
             }
         }
     }
-    let target = match target {
-        Some(target) => target,
+    let host_target = || {
+        Target::host().ok_or_else(|| {
+            format!(
+                "this machine, {}, is not a target; choose one with --target",
+                Target::host_description()
+            )
+        })
+    };
+    let target = match target_arg.as_deref() {
+        Some("host") if report.is_some() => host_target()?,
+        Some(name) => parse_target(name)?,
         None => {
             let from_project = if task.is_none() {
                 package_target()?
@@ -214,12 +247,7 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
             };
             match from_project {
                 Some(target) => target,
-                None => Target::host().ok_or_else(|| {
-                    format!(
-                        "this machine, {}, is not a target; choose one with --target",
-                        Target::host_description()
-                    )
-                })?,
+                None => host_target()?,
             }
         }
     };
@@ -230,6 +258,7 @@ fn request(args: &[OsString], with_words: bool, timings: bool) -> Result<Request
         timings,
         map,
         watched: false,
+        report,
         words,
     })
 }
@@ -933,12 +962,20 @@ fn build(request: &Request) -> Result<PathBuf, String> {
 
 /// `build`, which also says which files it read.
 fn build_reading(request: &Request, read: &mut Vec<PathBuf>) -> Result<PathBuf, String> {
+    build_with_beside(request, read).map(|(path, _)| path)
+}
+
+/// `build`, returning the executable path and any beside files written with it.
+fn build_with_beside(
+    request: &Request,
+    read: &mut Vec<PathBuf>,
+) -> Result<(PathBuf, Vec<PathBuf>), String> {
     let mut timings = Timings::new();
     let result = build_timed(request, &mut timings, read);
     match (result, request.timings) {
-        (Ok(path), true) => {
+        (Ok(built), true) => {
             eprintln!("{}", timings.report());
-            Ok(path)
+            Ok(built)
         }
         (Err(message), true) => Err(format!("{message}\n{}", timings.report())),
         (result, false) => result,
@@ -946,14 +983,14 @@ fn build_reading(request: &Request, read: &mut Vec<PathBuf>) -> Result<PathBuf, 
 }
 
 /// Builds the entry into an executable in the current folder, and returns
-/// its path.
+/// its path along with any files written beside it.
 fn build_timed(
     request: &Request,
     timings: &mut Timings,
     read: &mut Vec<PathBuf>,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, Vec<PathBuf>), String> {
     if let Some(task) = &request.task {
-        return build_task(task, request, timings, read);
+        return build_task(task, request, timings, read).map(|path| (path, Vec::new()));
     }
     let entry = &request.entry;
     let (stem, source, files) = timings.stage("read", || {
@@ -983,11 +1020,14 @@ fn build_timed(
         stem
     };
     let output = cwd.join(request.target.executable_name(&name.to_string_lossy()));
+    let mut beside_paths = Vec::new();
     timings
         .stage("write", || {
             write_executable(&output, &built.executable, request.target.is_machine_code())?;
             for (extension, bytes) in &built.beside {
-                write_executable(&output.with_extension(extension), bytes, false)?;
+                let beside = output.with_extension(extension);
+                write_executable(&beside, bytes, false)?;
+                beside_paths.push(beside);
             }
             if let Some(map) = built.map_text() {
                 write_executable(&output.with_extension("map"), map.as_bytes(), false)?;
@@ -995,7 +1035,7 @@ fn build_timed(
             Ok(())
         })
         .map_err(|e: std::io::Error| format!("{}: {e}", output.display()))?;
-    Ok(output)
+    Ok((output, beside_paths))
 }
 
 /// Writes the executable, replacing any file already there, and lets the
@@ -1025,6 +1065,18 @@ fn run(
 ) -> std::io::Result<std::process::Child> {
     let mut command = std::process::Command::new(executable);
     command.args(words).stdout(output);
+    if let Ok(exe) = std::env::current_exe() {
+        command.env("SMITH_BIN", &exe);
+        if let Some(dir) = exe.parent() {
+            let mut paths = vec![dir.to_path_buf()];
+            if let Some(existing) = std::env::var_os("PATH") {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                command.env("PATH", joined);
+            }
+        }
+    }
     #[cfg(unix)]
     if let Some(socket) = control {
         use std::os::fd::AsRawFd;
@@ -1066,6 +1118,7 @@ fn run_to_the_end(executable: &Path, words: &[OsString]) -> Result<ExitCode, Str
     let status = run(executable, words, None, std::process::Stdio::inherit())
         .and_then(|mut child| child.wait())
         .map_err(|e| format!("{}: {e}", executable.display()))?;
+    let _ = std::fs::remove_file(".smith-build-report");
     let code = status.code().unwrap_or(1);
     Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
 }
@@ -1190,6 +1243,7 @@ fn run_task(task: &str, flags: &[OsString], timings: bool) -> Result<ExitCode, S
         timings,
         map: false,
         watched: false,
+        report: None,
         words: flags.to_vec(),
     };
     let executable = build(&request)?;
@@ -1291,6 +1345,7 @@ fn watch_command(name: &str, rest: &[OsString], timings: bool) -> Result<ExitCod
                 timings,
                 map: false,
                 watched: true,
+                report: None,
                 words: rest.to_vec(),
             };
             let kind = watch::Kind::Run {
