@@ -29,8 +29,8 @@ pub enum Reply {
 }
 
 pub effect Messages {
-  fn message() -> Incoming
-  fn answer(reply: Reply)
+  pub fn message() -> Incoming
+  pub fn answer(reply: Reply)
 }
 
 // What a server says of itself, and what it holds a message to.

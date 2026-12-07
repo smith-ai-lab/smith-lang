@@ -8,7 +8,8 @@ built:
   - "`mcp(name, version, instructions, ttl, origins)`, written with `with`, which answers the one message `messages` gives with what the lines after it say, `tool(f)` of a function that has `Function`, with `Deserialize` and `Describe` of its `Args`, which lists it with its name, its comment, and the schema of `Args` that `std.jsonschema` gives, and calls it for a `tools/call` of its name with the arguments read from the message, giving a value or a `Result` whose `.err` is a result marked as an error, `-32602` for arguments that do not fit, with the path and the problem of the `ReadError`, and for a tool the server has not, and `server/discover` telling of `tools` when a line offers one, and `stdio()`, which runs the lines once for each line of the standard input, writes each answer as one line, none for a notification, answers `Console` so that `print` goes to the standard error, and ends when input does"
   - "the comment of a function given to `tool` and of the types it takes and gives reaches the executable, as `Describe` says of a type that is described, and no other does"
   - "the executable is entered through `local` of `project.smith`, which installs `stdio` and calls `main`, built with `smith build local` and run with `smith local`, as the example says, and the effects of a tool are required of the function that names it"
-  - "not `resource`, `prompt`, or `at`, which wait on `std.http` and on handlers that are given more than a function that is passed by name"
+  - "`Messages`'s operations `message` and `answer` are `pub`, so `std.http.at` and deployments handle `Messages` from outside `std.mcp`, and `at(\"/mcp\") { with mcp(...); tool(...) }` mounts an MCP server at an HTTP path"
+  - "not `resource` or `prompt`, which wait on handlers that are given more than a function that is passed by name"
 ---
 
 # MCP
