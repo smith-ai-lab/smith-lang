@@ -222,6 +222,7 @@ impl Describer[Params] {
   fn boolean(d: mut Params) <Alloc> { kind(mut d, false) }
   fn signed(d: mut Params, least: Int, greatest: Int) <Alloc> { kind(mut d, false) }
   fn unsigned(d: mut Params, least: u64, greatest: u64) <Alloc> { kind(mut d, false) }
+  fn floating(d: mut Params) <Alloc> { kind(mut d, false) }
   fn text(d: mut Params) <Alloc> { kind(mut d, false) }
   fn nothing(d: mut Params) <Alloc> { kind(mut d, false) }
   fn optional(d: mut Params) <Alloc> { }
@@ -384,6 +385,15 @@ impl Reader[Reading] {
       read
     } else {
       from_text(r.name, current(r))
+    }
+    got
+  }
+  fn floating(r: mut Reading) -> Result[f64, ReadError] <Alloc> {
+    got: Result[f64, ReadError] = if r.body {
+      read = Reader.floating(mut r.json)
+      read
+    } else {
+      Result.err(ReadError(path: r.name, problem: .shape(("a number", "a text")), line: 0, column: 0))
     }
     got
   }
