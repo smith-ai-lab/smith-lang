@@ -221,7 +221,7 @@ fn check_timings_list_the_stages_before_emit() {
             .collect();
         let (last, ran) = names.split_last().unwrap();
         assert_eq!(last, "total", "{file}");
-        let stages = ["lex", "parse", "check"];
+        let stages = ["read", "lex", "prepare", "parse", "check"];
         assert!(
             !ran.is_empty() && ran == &stages[..ran.len()],
             "{file}: {names:?}"
