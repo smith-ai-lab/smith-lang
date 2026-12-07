@@ -3452,6 +3452,17 @@ impl<S: System> Writer<'_, S> {
                 self.read_into(asm, RDI, args[0]);
                 S::end(asm);
             }
+            Op::System {
+                call:
+                    Call::MmioWriteU8
+                    | Call::MmioReadU8
+                    | Call::MmioWriteU32
+                    | Call::MmioReadU32
+                    | Call::Halt,
+                ..
+            } => unreachable!(
+                "a target without bare-metal hardware refuses the program before it is built"
+            ),
             // A failure goes back to the poll that runs the task when the program
             // has one, and otherwise ends the program, as a refused request for
             // memory does.

@@ -217,7 +217,7 @@ fn an_arm64_executable_reads_lines_as_the_evaluator_does() {
         let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
         Target::ALL
             .iter()
-            .filter(|t| t.is_machine_code())
+            .filter(|t| t.is_machine_code() && !t.is_freestanding())
             .map(|t| t.emit(&program))
             .filter(|bytes| aarch64::is_executable(bytes))
             .collect()

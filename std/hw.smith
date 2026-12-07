@@ -1,0 +1,9 @@
+// Volatile memory-mapped I/O and CPU control for bare-metal targets.
+
+pub effect Hardware {
+  pub fn mmio_write_u8(addr: u64, val: u8)
+  pub fn mmio_read_u8(addr: u64) -> u8
+  pub fn mmio_write_u32(addr: u64, val: u32)
+  pub fn mmio_read_u32(addr: u64) -> u32
+  pub fn halt()
+}

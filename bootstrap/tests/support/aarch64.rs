@@ -28,11 +28,12 @@ pub struct Ran {
     pub steps: u64,
 }
 
-/// Whether the bytes are a static ELF executable for arm64.
+/// Whether the bytes are a static ELF executable for arm64 on Linux.
 pub fn is_executable(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x7fELF")
-        && bytes.len() > ELF_MACHINE_AT + 2
+        && bytes.len() > 32
         && u16::from_le_bytes([bytes[ELF_MACHINE_AT], bytes[ELF_MACHINE_AT + 1]]) == AARCH64
+        && u64_at(bytes, 24) < 0x1000_0000
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> u64 {

@@ -74,36 +74,40 @@ pub const ONCE: &[Test] = &[
         || a_listener_a_connection_and_a_socket_that_is_not_ended_or_is_ended_twice_or_is_used_after_does_not_compile(5),
     ),
     (
-        "a_handler_a_test_writes_answers_net_and_time_with_no_system_call_part_1_of_8",
+        "a_handler_a_test_writes_answers_net_and_time_with_no_system_call_part_1_of_9",
         || a_handler_a_test_writes_answers_net_and_time_with_no_system_call(0),
     ),
     (
-        "a_handler_a_test_writes_answers_net_and_time_with_no_system_call_part_2_of_8",
+        "a_handler_a_test_writes_answers_net_and_time_with_no_system_call_part_2_of_9",
         || a_handler_a_test_writes_answers_net_and_time_with_no_system_call(1),
     ),
     (
-        "a_handler_a_test_writes_answers_net_and_time_with_no_system_call_part_3_of_8",
+        "a_handler_a_test_writes_answers_net_and_time_with_no_system_call_part_3_of_9",
         || a_handler_a_test_writes_answers_net_and_time_with_no_system_call(2),
     ),
     (
-        "a_handler_a_test_writes_answers_net_and_time_with_no_system_call_part_4_of_8",
+        "a_handler_a_test_writes_answers_net_and_time_with_no_system_call_part_4_of_9",
         || a_handler_a_test_writes_answers_net_and_time_with_no_system_call(3),
     ),
     (
-        "a_handler_a_test_writes_answers_net_and_time_with_no_system_call_part_5_of_8",
+        "a_handler_a_test_writes_answers_net_and_time_with_no_system_call_part_5_of_9",
         || a_handler_a_test_writes_answers_net_and_time_with_no_system_call(4),
     ),
     (
-        "a_handler_a_test_writes_answers_net_and_time_with_no_system_call_part_6_of_8",
+        "a_handler_a_test_writes_answers_net_and_time_with_no_system_call_part_6_of_9",
         || a_handler_a_test_writes_answers_net_and_time_with_no_system_call(5),
     ),
     (
-        "a_handler_a_test_writes_answers_net_and_time_with_no_system_call_part_7_of_8",
+        "a_handler_a_test_writes_answers_net_and_time_with_no_system_call_part_7_of_9",
         || a_handler_a_test_writes_answers_net_and_time_with_no_system_call(6),
     ),
     (
-        "a_handler_a_test_writes_answers_net_and_time_with_no_system_call_part_8_of_8",
+        "a_handler_a_test_writes_answers_net_and_time_with_no_system_call_part_8_of_9",
         || a_handler_a_test_writes_answers_net_and_time_with_no_system_call(7),
+    ),
+    (
+        "a_handler_a_test_writes_answers_net_and_time_with_no_system_call_part_9_of_9",
+        || a_handler_a_test_writes_answers_net_and_time_with_no_system_call(8),
     ),
     (
         "a_target_that_has_no_network_and_no_clock_refuses_a_program_that_carries_them_naming_itself",
@@ -643,7 +647,7 @@ fn a_listener_a_connection_and_a_socket_that_is_not_ended_or_is_ended_twice_or_i
 
 /// The number of parts of the test of the handler that build the program, each
 /// for the target of its own. A part before them works out what it does.
-const HANDLER_BUILDS: usize = 7;
+const HANDLER_BUILDS: usize = 8;
 
 fn a_handler_a_test_writes_answers_net_and_time_with_no_system_call(part: usize) {
     let source = HANDLED;

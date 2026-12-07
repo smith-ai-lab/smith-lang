@@ -579,6 +579,64 @@ fn function_of(program: &Program, f: &Function) -> Result<(), Why> {
                     used(count, i, Type::Int(Bits::B64))?;
                 }
                 Op::System {
+                    call: System::MmioWriteU8,
+                    args,
+                } => {
+                    let [addr, val] = &args[..] else {
+                        return Err(Why::WrongCount);
+                    };
+                    if !instruction.results.is_empty() {
+                        return Err(Why::WrongCount);
+                    }
+                    used(addr, i, Type::Int(Bits::B64))?;
+                    used(val, i, Type::Int(Bits::B8))?;
+                }
+                Op::System {
+                    call: System::MmioReadU8,
+                    args,
+                } => {
+                    let ([addr], [result]) = (&args[..], &instruction.results[..]) else {
+                        return Err(Why::WrongCount);
+                    };
+                    if f.types[result.0] != Type::Int(Bits::B8) {
+                        return Err(Why::WrongType(*result));
+                    }
+                    used(addr, i, Type::Int(Bits::B64))?;
+                }
+                Op::System {
+                    call: System::MmioWriteU32,
+                    args,
+                } => {
+                    let [addr, val] = &args[..] else {
+                        return Err(Why::WrongCount);
+                    };
+                    if !instruction.results.is_empty() {
+                        return Err(Why::WrongCount);
+                    }
+                    used(addr, i, Type::Int(Bits::B64))?;
+                    used(val, i, Type::Int(Bits::B32))?;
+                }
+                Op::System {
+                    call: System::MmioReadU32,
+                    args,
+                } => {
+                    let ([addr], [result]) = (&args[..], &instruction.results[..]) else {
+                        return Err(Why::WrongCount);
+                    };
+                    if f.types[result.0] != Type::Int(Bits::B32) {
+                        return Err(Why::WrongType(*result));
+                    }
+                    used(addr, i, Type::Int(Bits::B64))?;
+                }
+                Op::System {
+                    call: System::Halt,
+                    args,
+                } => {
+                    if !args.is_empty() || !instruction.results.is_empty() {
+                        return Err(Why::WrongCount);
+                    }
+                }
+                Op::System {
                     call: System::Read,
                     args,
                 } => {

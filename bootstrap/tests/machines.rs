@@ -16,36 +16,40 @@ use crate::targets;
 
 /// The fingerprints are made for one target at a time, so a part of a test
 /// needs the work of one target and not of all.
-const PARTS: usize = 7;
+const PARTS: usize = 8;
 
 pub const ONCE: &[Test] = &[
     (
-        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_1_of_7",
+        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_1_of_8",
         || a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it(0),
     ),
     (
-        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_2_of_7",
+        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_2_of_8",
         || a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it(1),
     ),
     (
-        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_3_of_7",
+        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_3_of_8",
         || a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it(2),
     ),
     (
-        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_4_of_7",
+        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_4_of_8",
         || a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it(3),
     ),
     (
-        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_5_of_7",
+        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_5_of_8",
         || a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it(4),
     ),
     (
-        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_6_of_7",
+        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_6_of_8",
         || a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it(5),
     ),
     (
-        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_7_of_7",
+        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_7_of_8",
         || a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it(6),
+    ),
+    (
+        "a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it_part_8_of_8",
+        || a_compiler_that_differs_for_one_target_needs_exactly_the_machines_that_run_it(7),
     ),
     (
         "the_machines_file_names_every_target_but_one_once",
@@ -68,32 +72,36 @@ pub const ONCE: &[Test] = &[
         the_fingerprint_of_a_test_that_builds_floats_has_a_hash_of_something_only_for_the_targets_that_build_them,
     ),
     (
-        "the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice_part_1_of_7",
+        "the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice_part_1_of_8",
         || the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice(0),
     ),
     (
-        "the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice_part_2_of_7",
+        "the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice_part_2_of_8",
         || the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice(1),
     ),
     (
-        "the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice_part_3_of_7",
+        "the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice_part_3_of_8",
         || the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice(2),
     ),
     (
-        "the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice_part_4_of_7",
+        "the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice_part_4_of_8",
         || the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice(3),
     ),
     (
-        "the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice_part_5_of_7",
+        "the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice_part_5_of_8",
         || the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice(4),
     ),
     (
-        "the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice_part_6_of_7",
+        "the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice_part_6_of_8",
         || the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice(5),
     ),
     (
-        "the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice_part_7_of_7",
+        "the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice_part_7_of_8",
         || the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice(6),
+    ),
+    (
+        "the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice_part_8_of_8",
+        || the_fingerprint_of_a_compiler_is_not_empty_for_a_target_and_is_the_same_twice(7),
     ),
     (
         "a_fingerprint_that_cannot_be_made_fails_and_says_why_and_one_that_can_is_printed",
@@ -134,10 +142,13 @@ fn the_machines_file_names_every_target_but_one_once() {
             "{target} or {machine} is named twice"
         );
     }
-    // A module runs under `node`, on the machine of the `linux` job, so it
-    // has no machine of its own.
+    // A module runs under `node` and a freestanding target runs under QEMU,
+    // both on the machine of the `linux` job, so neither has a machine of its own.
     assert_eq!(Target::ALL.len(), PARTS, "a target has no part, or a part has no target");
-    let chips = Target::ALL.iter().filter(|t| t.is_machine_code()).count();
+    let chips = Target::ALL
+        .iter()
+        .filter(|t| t.is_machine_code() && !t.is_freestanding())
+        .count();
     assert_eq!(lines.len(), chips - 1);
 }
 
