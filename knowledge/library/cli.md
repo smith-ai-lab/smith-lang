@@ -47,7 +47,7 @@ pub trait Cli[T] {
 
 Any type `T` that has `Deserialize[T]`, `Describe[T]`, and `Discard[T]` gets `Cli[T]` automatically.
 
-- `Cli[T].parse(args)` (or `res: Result[T, CliError] = parse(args)`) parses `args` into `T`. Passing `program: "tool"` sets the program name used if `--help` or `-h` is present.
+- `Cli[T].parse(args)`, `cli.parse(args)`, or `parse(args)` (including through `try`, as `cfg: SearchArgs = try cli.parse(args, program: "search")`) parses `args` into `T` using the expected type. Passing `program: "tool"` sets the program name used if `--help` or `-h` is present.
 - `Cli[T].help(program)` renders the usage text for `T` using the struct and field doc comments captured for files importing `std.cli` or `std.describe`.
 
 ## Flag forms
@@ -82,6 +82,7 @@ pub enum CliError {
 | --- | --- |
 | `Cli[Args].parse(args)` | `Result[Args, CliError]` parsed from `args` |
 | `Cli[Args].parse(args, program: "tool")` | Same, with `"tool"` in `--help` output |
+| `cli.parse(args, program: "tool")` | Calls `Cli[T].parse` with `T` inferred from the expected type (including through `try`) |
 | `Cli[Args].help("tool")` | Usage text for `Args` from `Describe` |
 | `--flag value` / `--flag=value` | Sets field `flag` (or `flag_name` for `--flag-name`) |
 | `--flag` / `--no-flag` | Sets a `bool` field to `true` or `false` |

@@ -51,6 +51,7 @@ fn whole_below(x: f64) -> f64 { floor(x) }
 
 | Name | Gives |
 | --- | --- |
+| `abs` | The absolute value of any type with [`Abs`](int.md#absolute-value-with-abs-and-abs) (`f32`, `f64`, and signed integers `i8`..`i64`); gives `0.0` for `-0.0` and `nan` for `nan` |
 | `floor` | The greatest whole number that is not above the float |
 | `ceil` | The least whole number that is not below the float |
 | `trunc` | The float with its fraction left off, which is the whole number next to it towards zero |

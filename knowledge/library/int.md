@@ -31,6 +31,8 @@ fn next_saturating(i: Byte) -> Byte { saturating_add(i, 1) }
 | `clamp` | The value of the range expected that is nearest the value |
 | `Wrap[T]` | A wrapper struct `{ pub value: T }` whose `+`, `-`, and `*` wrap for any `T` with `Wrapping[T]` |
 | `wrap(value)` | `Wrap(value: value)` |
+| `Abs[T, out R]` | Trait for absolute value: `fn abs(x: T) -> R` |
+| `abs(x)` | Calls `Abs[T, R].abs(x)` for signed integers (`i8`..`i64` -> `u8`..`u64`) and floats (`f32`, `f64`) |
 
 Both `narrow` and `clamp` take a value of any range, or a float, as [A float entering a range](../language/arithmetic.md#a-float-entering-a-range) says. [Integer arithmetic](../language/arithmetic.md#entering-a-range-with-no-proof) says more.
 
@@ -60,3 +62,10 @@ fn step(acc: u64, d: u64) -> u64 {
 ```
 
 `wrap(value)` is a shorthand for `Wrap(value: value)`. Because `Wrap[T]` is a plain struct, it keeps `Copy`, `Eq`, `Ord`, `Hash`, `Fmt`, and `Repr` whenever `T` has them.
+
+## Absolute value with `Abs` and `abs`
+
+`Abs[T, out R]` defines `fn abs(x: T) -> R`, callable as `abs(x)` (also exported from [`std.float`](float.md)).
+
+- For signed integers (`i8 -> u8`, `i16 -> u16`, `i32 -> u32`, `i64 -> u64`), `abs` returns the unsigned type of the same width, so the least negative value (`-128`, `-32768`, `-2147483648`, `-9223372036854775808`) never overflows.
+- For floats (`f32 -> f32`, `f64 -> f64`), `abs` clears the sign of `-0.0` (giving `0.0`), gives `inf` for `-inf`, and keeps `nan`.
