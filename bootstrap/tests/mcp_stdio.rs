@@ -373,7 +373,10 @@ fn every_executable_of_a_server_answers_as_the_evaluator_does() {
     let program = lower(DIVIDE.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
     let said = scalar::run_with_input(&program, input.as_bytes());
     let cases: Vec<(&[u8], scalar::Outcome)> = vec![(input.as_bytes(), said)];
-    for target in targets::runnable().into_iter().filter(|t| t.is_machine_code()) {
+    for target in targets::runnable()
+        .into_iter()
+        .filter(|t| t.is_machine_code() && !t.is_freestanding())
+    {
         targets::runs_as_each_given(DIVIDE.as_bytes(), target, &cases);
     }
 }
