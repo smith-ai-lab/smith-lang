@@ -28,6 +28,10 @@ pub const ONCE: &[Test] = &[
         "wrap_preserves_copy_eq_hash_fmt_and_refuses_non_wrapping_ranges",
         wrap_preserves_copy_eq_hash_fmt_and_refuses_non_wrapping_ranges,
     ),
+    (
+        "ensure_enum_refuses_non_constructor_returns_and_pattern_mismatch",
+        ensure_enum_refuses_non_constructor_returns_and_pattern_mismatch,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -416,3 +420,125 @@ fn main() <Console, Alloc> {
         runs_as(source.as_bytes(), target, &said);
     }
 }
+
+fn ensure_enum_refuses_non_constructor_returns_and_pattern_mismatch() {
+    // PoC 1a: returning a struct field named `none` must not be treated as `Option.none`.
+    let field_return = r#"struct Boxed {
+  none: Option[str]
+}
+
+fn fake_none(b: Boxed) -> r: Option[str]
+  ensures match r {
+    .some(x) { x.size == 0 }
+    .none { true }
+  }
+{
+  b.none
+}
+
+fn main() {
+  _ = fake_none(Boxed(none: .some("nonempty")))
+}
+"#;
+    assert!(
+        check(field_return.as_bytes()).is_err(),
+        "struct field `b.none` must not satisfy `ensures match r`"
+    );
+
+    // PoC 1b: returning a qualified call through a struct function field named `some`
+    // must not be treated as `Option.some`.
+    let call_return = r#"struct Helper {
+  some: fn(str) -> Option[str]
+}
+
+fn make_big(_: str) -> Option[str] {
+  .some("nonempty")
+}
+
+fn fake_some(h: Helper) -> r: Option[str]
+  ensures match r {
+    .some(x) { x.size == 0 }
+    .none { true }
+  }
+{
+  h.some("")
+}
+
+fn main() {
+  _ = fake_some(Helper(some: make_big))
+}
+"#;
+    assert!(
+        check(call_return.as_bytes()).is_err(),
+        "qualified call `h.some(\"\")` must not satisfy `ensures match r`"
+    );
+
+    // PoC 2: structural mismatch between `.some((before, rest))` and `.some(pair)`
+    // must not fall through to outer locals named `before` and `rest`.
+    let pattern_mismatch = r#"fn fake_tuple(s: str) -> r: Option[(str, str)]
+  ensures match r {
+    .some((before, rest)) { before.size == 0 and rest.size == 0 }
+    .none { true }
+  }
+{
+  before = ""
+  rest = ""
+  _ = before.size + rest.size
+  pair = (s, s)
+  .some(pair)
+}
+
+fn main() {
+  _ = fake_tuple("nonempty")
+}
+"#;
+    assert!(
+        check(pattern_mismatch.as_bytes()).is_err(),
+        "pattern mismatch `.some((before, rest))` against `.some(pair)` must not use outer locals"
+    );
+
+    // PoC 3: an earlier tuple binder `a` must not shadow an outer local `a`
+    // referenced in a later tuple element of the returned payload.
+    let tuple_shadow = r#"fn fake_swap(s: str) -> r: Option[(str, str)]
+  ensures match r {
+    .some((a, b)) { b.size == 0 }
+    .none { true }
+  }
+{
+  a = s
+  .some(("", a))
+}
+
+fn main() {
+  _ = fake_swap("nonempty")
+}
+"#;
+    assert!(
+        check(tuple_shadow.as_bytes()).is_err(),
+        "tuple binder `a` must not shadow outer `a` in `.some((\"\", a))`"
+    );
+
+    // Positive sanity check: genuine qualified enum constructors still prove `ensures match`.
+    let qualified_ok = r#"fn real_option(flag: bool) -> r: Option[str]
+  ensures match r {
+    .some(x) { x.size == 0 }
+    .none { true }
+  }
+{
+  if flag {
+    Option.some("")
+  } else {
+    Option.none
+  }
+}
+
+fn main() {
+  _ = real_option(true)
+}
+"#;
+    assert!(
+        check(qualified_ok.as_bytes()).is_ok(),
+        "genuine Option.some / Option.none must satisfy `ensures match r`"
+    );
+}
+
