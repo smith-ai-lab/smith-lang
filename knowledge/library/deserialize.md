@@ -5,10 +5,10 @@ description: The Deserialize trait, by which a value is built from a reader that
 status: partial
 built:
   - "`std.deserialize`, with `Deserialize`, `Reader`, `ReadError`, and `Problem`, which a program imports with `use` and which the prelude does not hold"
-  - "`Deserialize`, which a whole number, `bool`, `str`, `()`, and every struct, enum, tuple, list, or `Option` is given unless a part lacks it, which `without Deserialize for T` takes away, and which a type's own `impl` replaces, built part by part from a `Reader` with nothing built between"
+  - "`Deserialize`, which a whole number, float (`f32`, `f64`), `bool`, `str`, `()`, and every struct, enum, tuple, list, or `Option` is given unless a part lacks it, which `without Deserialize for T` takes away, and which a type's own `impl` replaces, built part by part from a `Reader` with nothing built between"
   - "a field left out is `.none` for an `Option`, its default when it has one, and otherwise the reader's `fail` with `missing` and the field's name; a field given twice is `twice`; a number outside its type is `range` with the type's name; a name that is no case is `case`"
   - "`raw` of a `Reader`, which gives the bytes of the next value as a piece of the input, and `std.json`, which has a `Reader` written in Smith and reads with it"
-  - "not a float, `Slice`, an array, or `Map`, which wait for their shapes"
+  - "not `Slice`, an array, or `Map`, which wait for their shapes"
 ---
 
 # Deserialize
@@ -52,6 +52,7 @@ trait Reader[R] {
   fn boolean(r: mut R) -> Result[bool, ReadError] <Alloc>
   fn signed(r: mut R) -> Result[Int, ReadError] <Alloc>
   fn unsigned(r: mut R) -> Result[u64, ReadError] <Alloc>
+  fn floating(r: mut R) -> Result[f64, ReadError] <Alloc>
   fn text(r: mut R) -> Result[str, ReadError] <Alloc>
   fn nothing(r: mut R) -> Result[(), ReadError] <Alloc>
   fn present(r: mut R) -> Result[bool, ReadError] <Alloc>

@@ -2,6 +2,7 @@ pub trait Describer[D] {
   fn boolean(d: mut D) <Alloc>
   fn signed(d: mut D, least: Int, greatest: Int) <Alloc>
   fn unsigned(d: mut D, least: u64, greatest: u64) <Alloc>
+  fn floating(d: mut D) <Alloc>
   fn text(d: mut D) <Alloc>
   fn nothing(d: mut D) <Alloc>
   fn optional(d: mut D) <Alloc>

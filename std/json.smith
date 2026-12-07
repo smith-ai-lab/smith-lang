@@ -1623,6 +1623,86 @@ fn unsigned_slow(r: mut In) -> Result[u64, ReadError] <Alloc> {
   }
 }
 
+fn json_pow10(exp: Nat) -> f64 {
+  mut result: f64 = 1.0
+  mut base: f64 = 10.0
+  mut e: Nat = exp
+  loop decreases e {
+    if e == 0 { break }
+    if e % 2 == 1 { result = result * base }
+    base = base * base
+    e = e / 2
+  }
+  result
+}
+
+fn json_parse_f64(b: Slice[Byte], start: Nat, end: Nat) -> Option[f64] {
+  if start >= end or end > b.size { return .none }
+  mut i: Nat = start
+  neg = b[i] == '-'
+  if neg { i = i + 1 }
+  mut mantissa: u64 = 0
+  mut scale: -100000..100001 = 0
+  mut frac = false
+  mut in_exp = false
+  mut exp_neg = false
+  mut exp_val: 0..100001 = 0
+  loop decreases end - i {
+    if i >= end { break }
+    c = b[i]
+    if in_exp {
+      if c >= '0' and c <= '9' {
+        d: 0..10 = c - '0'
+        if exp_val < 10000 { exp_val = exp_val * 10 + d }
+      }
+    } else if c == '.' {
+      frac = true
+    } else if c == 'e' or c == 'E' {
+      in_exp = true
+      next_i = i + 1
+      if next_i < end {
+        s = b[next_i]
+        if s == '-' {
+          exp_neg = true
+          i = next_i
+        } else if s == '+' {
+          i = next_i
+        }
+      }
+    } else if c >= '0' and c <= '9' {
+      d: u64 = c - '0'
+      if mantissa < 1000000000000000000 {
+        mantissa = wrapping_add(wrapping_mul(mantissa, 10), d)
+        if frac and scale > -100000 { scale = scale - 1 }
+      } else {
+        if not frac and scale < 100000 { scale = scale + 1 }
+      }
+    }
+    i = i + 1
+  }
+  if mantissa == 0 {
+    return .some(if neg { -0.0 } else { 0.0 })
+  }
+  total_exp: -200001..200002 = if exp_neg { scale - exp_val } else { scale + exp_val }
+  if total_exp > 308 { return .none }
+  mut val: f64 = float(mantissa)
+  if total_exp > 0 {
+    p: Nat = total_exp
+    val = val * json_pow10(p)
+  } else if total_exp < 0 {
+    neg_exp: 1..200002 = 0 - total_exp
+    if neg_exp > 300 {
+      val = val / json_pow10(300)
+      rem: Nat = if neg_exp - 300 > 308 { 308 } else { neg_exp - 300 }
+      val = val / json_pow10(rem)
+    } else {
+      p: Nat = neg_exp
+      val = val / json_pow10(p)
+    }
+  }
+  .some(if neg { 0.0 - val } else { val })
+}
+
 fn field_slow(r: mut In) -> Result[Option[str], ReadError] <Alloc> {
   b = r.text.bytes
   tag = tag_at(r)
@@ -1833,6 +1913,32 @@ impl Reader[In] {
       }
     }
     unsigned_slow(mut r)
+  }
+  fn floating(r: mut In) -> Result[f64, ReadError] <Alloc> {
+    b = r.text.bytes
+    match value_start(r) {
+      .err(e) { Result.err(read_error(b, e)) }
+      .ok(a) {
+        c = byte(b, a)
+        if c != '-' and not is_digit(c) {
+          moved(mut r, r.at, a)
+          return Result.err(read_error(b, wrong(b, a, "a number")))
+        }
+        match number(b, a) {
+          .err(e) {
+            moved(mut r, r.at, a)
+            Result.err(read_error(b, e))
+          }
+          .ok(n) {
+            moved(mut r, n.end, a)
+            match json_parse_f64(b, a, n.end) {
+              .some(v) { Result.ok(v) }
+              .none { Result.err(read_error(b, range_of(a, "f64"))) }
+            }
+          }
+        }
+      }
+    }
   }
   fn text(r: mut In) -> Result[str, ReadError] <Alloc> {
     t = r.text

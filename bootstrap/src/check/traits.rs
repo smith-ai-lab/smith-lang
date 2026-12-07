@@ -1829,10 +1829,23 @@ impl<'a> Defs<'a> {
                 _ => None,
             };
         }
-        if self.serialize == Some(k) || self.deserialize == Some(k) || self.describe == Some(k) {
+        if self.serialize == Some(k) {
             let taken = |d: Def| self.withouts.contains(&(k, d));
             return match &types[0] {
                 Ty::Text | Ty::Nothing | Ty::Int(_) => Some(Vec::new()),
+                Ty::List(of) => Some(vec![of[0].clone()]),
+                Ty::Struct(s, args) if !taken(Def::Struct(*s)) => Some(self.data_types(*s, args)),
+                Ty::Enum(e, args) if !taken(Def::Enum(*e)) => (self.cases[*e].iter().flatten())
+                    .map(|t| Some(t.subst(args)))
+                    .collect(),
+                Ty::Tuple(items) => Some(items.clone()),
+                _ => None,
+            };
+        }
+        if self.deserialize == Some(k) || self.describe == Some(k) {
+            let taken = |d: Def| self.withouts.contains(&(k, d));
+            return match &types[0] {
+                Ty::Text | Ty::Nothing | Ty::Int(_) | Ty::Float(_) => Some(Vec::new()),
                 Ty::List(of) => Some(vec![of[0].clone()]),
                 Ty::Struct(s, args) if !taken(Def::Struct(*s)) => Some(self.data_types(*s, args)),
                 Ty::Enum(e, args) if !taken(Def::Enum(*e)) => (self.cases[*e].iter().flatten())
@@ -2056,6 +2069,7 @@ impl<'a> Defs<'a> {
         let names: &[&str] = match t {
             Ty::Int(i) if i.signed() => &["signed"],
             Ty::Int(_) => &["unsigned"],
+            Ty::Float(_) => &["floating"],
             Ty::Text => &["text"],
             Ty::Nothing => &["nothing"],
             Ty::Tuple(_) => &["tuple", "end_tuple"],
@@ -2172,6 +2186,7 @@ impl<'a> Defs<'a> {
         let names: &[&str] = match t {
             Ty::Int(i) if i.signed() => &["signed", "fail"],
             Ty::Int(_) => &["unsigned", "fail"],
+            Ty::Float(_) => &["floating"],
             Ty::Text => &["text"],
             Ty::Nothing => &["nothing"],
             Ty::Tuple(_) => &["tuple", "end_tuple"],

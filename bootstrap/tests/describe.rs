@@ -69,6 +69,7 @@ const FUNCTIONS: &[(&str, &str)] = &[
     ("boolean", ""),
     ("signed", "least: Int, greatest: Int"),
     ("unsigned", "least: u64, greatest: u64"),
+    ("floating", ""),
     ("text", ""),
     ("nothing", ""),
     ("optional", ""),

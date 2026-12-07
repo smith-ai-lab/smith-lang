@@ -464,6 +464,14 @@ fn peek(r: Rd) -> Shape {
     out.push_str(&simple("boolean", "bool", ".boolean(v)", "v"));
     out.push_str(&simple("signed", "Int", ".signed(v)", "v"));
     out.push_str(&simple("unsigned", "u64", ".unsigned(v)", "v"));
+    out.push_str(
+        "  fn floating(r: mut Rd) -> Result[f64, ReadError] <Alloc> {
+    got: Result[f64, ReadError] = Result.err(wrong(r, \"floating\"))
+    r = note(r, \"floating\")
+    got
+  }
+",
+    );
     out.push_str(&simple("text", "str", ".text(v)", "v"));
     out.push_str(&simple("nothing", "()", ".nothing", "()"));
     out.push_str(

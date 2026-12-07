@@ -432,6 +432,7 @@ impl<'a> Lowering<'a> {
                 let greatest = out.int(form::Bits::B64, t.max());
                 call(self, out, name, to, vec![vec![least], vec![greatest]])
             }
+            Ty::Float(_) => call(self, out, "floating", to, Vec::new()),
             Ty::Text => call(self, out, "text", to, Vec::new()),
             Ty::Nothing => call(self, out, "nothing", to, Vec::new()),
             Ty::Tuple(of) => {
@@ -1745,6 +1746,20 @@ impl<'a> Lowering<'a> {
                 self.failure(out, c, reader.clone(), "range", name);
                 out.current = arms[1];
                 (reader, vec![narrow])
+            }
+            Ty::Float(f) => {
+                let wide = Ty::Float(Float::F64);
+                let (reader, value) =
+                    self.reader_step(out, c, "floating", reader, Vec::new(), &wide);
+                if *f == Float::F64 {
+                    (reader, value)
+                } else {
+                    let narrow = out.emit(
+                        form::Op::FloatResize(value[0]),
+                        vec![form::Type::Float(form::FloatBits::F32)],
+                    );
+                    (reader, narrow)
+                }
             }
             Ty::Text => self.reader_step(out, c, "text", reader, Vec::new(), ty),
             Ty::Nothing => self.reader_step(out, c, "nothing", reader, Vec::new(), ty),
