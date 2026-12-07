@@ -173,15 +173,15 @@ fn bound_specialization_picks_strictly_stronger_bounds() {
 fn bound_specialization_with_parameterized_bounds_and_nested_generic_types() {
     let source = "use std.console (Console, print)\n\n\
 trait Seq[I, out T] {\n  fn pick(x: I) -> T\n}\n\n\
-trait RandomAccess[I, out T] {\n  fn jump(x: I) -> T\n}\n\n\
+trait DirectAccess[I, out T] {\n  fn jump(x: I) -> T\n}\n\n\
 struct Step[I] {\n  inner: I\n}\n\n\
 impl[I: Seq[I, T], T] Seq[Step[I], T] {\n  fn pick(x: Step[I]) -> T { Seq.pick(x.inner) }\n}\n\n\
-impl[I: Seq[I, T], T] Seq[Step[I], T]\n  requires RandomAccess[I, T]\n{\n  fn pick(x: Step[I]) -> T { RandomAccess.jump(x.inner) }\n}\n\n\
+impl[I: Seq[I, T], T] Seq[Step[I], T]\n  requires DirectAccess[I, T]\n{\n  fn pick(x: Step[I]) -> T { DirectAccess.jump(x.inner) }\n}\n\n\
 struct Linear {\n  v: str\n}\n\n\
 struct Indexed {\n  v: str\n}\n\n\
 impl Seq[Linear, str] {\n  fn pick(x: Linear) -> str { x.v }\n}\n\n\
 impl Seq[Indexed, str] {\n  fn pick(x: Indexed) -> str { \"linear\" }\n}\n\n\
-impl RandomAccess[Indexed, str] {\n  fn jump(x: Indexed) -> str { x.v }\n}\n\n\
+impl DirectAccess[Indexed, str] {\n  fn jump(x: Indexed) -> str { x.v }\n}\n\n\
 fn first_of[I: Seq[I, T], T](x: I) -> T {\n  Seq.pick(x)\n}\n\n\
 fn main() <Console> {\n  print(Seq.pick(Step(inner: Linear(v: \"seq\"))))\n  print(Seq.pick(Step(inner: Indexed(v: \"ra\"))))\n  print(first_of(Step(inner: Linear(v: \"g-seq\"))))\n  print(first_of(Step(inner: Indexed(v: \"g-ra\"))))\n}\n";
     assert_eq!(printed(source), "seq\nra\ng-seq\ng-ra\n");

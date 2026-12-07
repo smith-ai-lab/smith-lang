@@ -33,12 +33,38 @@ pub const ONCE: &[Test] = &[
         "std_iter_property_matches_explicit_loop",
         std_iter_property_matches_explicit_loop,
     ),
+    (
+        "std_iter_random_access_o_n_over_k_and_map_skips_unvisited",
+        std_iter_random_access_o_n_over_k_and_map_skips_unvisited,
+    ),
+    (
+        "std_iter_random_access_count_is_o1",
+        std_iter_random_access_count_is_o1,
+    ),
+    (
+        "std_iter_random_access_collect_preallocates_with_capacity",
+        std_iter_random_access_collect_preallocates_with_capacity,
+    ),
+    (
+        "std_iter_random_access_edge_cases_and_fallbacks",
+        std_iter_random_access_edge_cases_and_fallbacks,
+    ),
+    (
+        "std_iter_random_access_property_matches_general_fallback",
+        std_iter_random_access_property_matches_general_fallback,
+    ),
 ];
 
-pub const MACHINE: &[Test] = &[(
-    "std_iter_native_matches_evaluator",
-    std_iter_native_matches_evaluator,
-)];
+pub const MACHINE: &[Test] = &[
+    (
+        "std_iter_native_matches_evaluator",
+        std_iter_native_matches_evaluator,
+    ),
+    (
+        "std_iter_random_access_native_matches_evaluator",
+        std_iter_random_access_native_matches_evaluator,
+    ),
+];
 
 fn eval_stdout(source: &str) -> Vec<u8> {
     let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
@@ -466,6 +492,430 @@ fn std_iter_native_matches_evaluator() {
     };
     let bytes = compile(FULL_SUITE_PROGRAM.as_bytes(), host)
         .unwrap_or_else(|e| panic!("{e:?}\n{FULL_SUITE_PROGRAM}"));
+    record(host, &[&bytes]);
+    if fingerprinting() {
+        return;
+    }
+    let ran = run(&bytes);
+    assert_eq!(ran.status, 0);
+    assert_eq!(ran.stdout, expected);
+}
+
+const RANDOM_ACCESS_SUITE_PROGRAM: &str = r#"use std.console (Console, print)
+use std.int (wrapping_add, wrapping_mul)
+use std.iter
+
+struct BigRange {
+  len: Nat
+}
+
+impl Iterate[BigRange, Nat] {
+  fn each(c: BigRange, body: fn(Nat) -> Flow) -> Flow {
+    loop i in 0..c.len {
+      try body(i)
+    }
+    .go
+  }
+}
+
+impl RandomAccess[BigRange, Nat] {
+  fn size(c: BigRange) -> Nat { c.len }
+  fn at(c: BigRange, i: Nat) -> Option[Nat] {
+    if i < c.len { .some(i) } else { .none }
+  }
+}
+
+fn checked_double(x: Nat) -> Nat {
+  if x < 9999990 or (x - 9999990) % 3 != 0 {
+    mut spin: Nat = 0
+    loop _ in 0..4000000 { spin = wrapping_add(spin, 1) }
+    return spin
+  }
+  wrapping_mul(x, 2)
+}
+
+fn main() <Console, Alloc> {
+  big = BigRange(len: 10000000)
+
+  // O((n - r) / k): visits only 9999990, 9999993, 9999996, 9999999.
+  mut visited: Nat = 0
+  mut total: Nat = 0
+  loop v in (big |> iter.skip(9999990) |> iter.step(3)) {
+    visited = wrapping_add(visited, 1)
+    total = wrapping_add(total, v)
+  }
+
+  // `map` before `skip`/`step` invokes `checked_double` ONLY on yielded elements.
+  mapped_sum = big
+    |> iter.map(checked_double)
+    |> iter.skip(9999990)
+    |> iter.step(3)
+    |> iter.sum()
+
+  // O(1) `count` on huge `RandomAccess` chains (1 billion elements).
+  huge = BigRange(len: 1000000000)
+  c_plain = huge |> iter.count()
+  c_chain = huge |> iter.skip(100) |> iter.step(7) |> iter.count()
+  c_map_lim = huge |> iter.map { x -> x } |> iter.skip(500) |> iter.limit(42) |> iter.step(5) |> iter.count()
+
+  // Edge cases: stride == 0, r >= len, lim == 0, stride > len, huge stride (u64::MAX).
+  s = "abcdef"
+  e_stride0 = s |> iter.step(0) |> iter.count()
+  e_skip_all = s |> iter.skip(6) |> iter.count()
+  e_skip_max = s |> iter.skip(18446744073709551615) |> iter.count()
+  e_lim0 = s |> iter.limit(0) |> iter.count()
+  e_stride_huge = s |> iter.step(18446744073709551615) |> iter.collect()
+  e_stride_huge_sum = s |> iter.step(10000000000000000000) |> iter.sum()
+
+  // Non-Copy List[List[u64]] falls back to general Iterate cleanly.
+  nested: List[List[u64]] = [[1, 2], [3], [4, 5, 6]]
+  nested_count = nested |> iter.count()
+
+  print("{visited} {total} {mapped_sum}")
+  print("{c_plain} {c_chain} {c_map_lim}")
+  print("{e_stride0} {e_skip_all} {e_skip_max} {e_lim0} {e_stride_huge.size} {e_stride_huge_sum} {nested_count}")
+}
+"#;
+
+/// `s |> iter.skip(r) |> iter.step(k)` visits only `ceil((s.size - r) / k)`
+/// elements, and `s |> iter.map(f) |> iter.skip(r) |> iter.step(k)` invokes `f`
+/// only on yielded elements (never on skipped elements).
+fn std_iter_random_access_o_n_over_k_and_map_skips_unvisited() {
+    let expected = b"4 39999978 79999956\n1000000000 142857129 9\n0 0 0 0 1 97 3\n";
+    assert_eq!(eval_stdout(RANDOM_ACCESS_SUITE_PROGRAM), expected);
+}
+
+/// `iter.count()` on `RandomAccess` containers and adapter chains runs in O(1)
+/// without looping, while non-`RandomAccess` iterables use the general `Iterate`
+/// fallback.
+fn std_iter_random_access_count_is_o1() {
+    let source = r#"use std.console (Console, print)
+use std.iter
+use std.text
+
+struct HugeRange {
+  len: Nat
+}
+
+impl Iterate[HugeRange, Nat] {
+  fn each(c: HugeRange, body: fn(Nat) -> Flow) -> Flow {
+    loop i in 0..c.len {
+      try body(i)
+    }
+    .go
+  }
+}
+
+impl RandomAccess[HugeRange, Nat] {
+  fn size(c: HugeRange) -> Nat { c.len }
+  fn at(c: HugeRange, i: Nat) -> Option[Nat] {
+    if i < c.len { .some(i) } else { .none }
+  }
+}
+
+fn count_ra(r: HugeRange) -> Nat {
+  r |> iter.skip(10) |> iter.step(3) |> iter.limit(500) |> iter.count()
+}
+
+fn main() <Console, Alloc> {
+  a = count_ra(HugeRange(len: 1000000000))
+  b = HugeRange(len: 1000000000) |> iter.skip(1000000000) |> iter.count()
+  c = HugeRange(len: 1000000000) |> iter.step(0) |> iter.count()
+  d = text.words("one two three") |> iter.count()
+  print("{a} {b} {c} {d}")
+}
+"#;
+    let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
+    let count_fn = program
+        .functions
+        .iter()
+        .find(|f| f.name.contains("count_ra"))
+        .expect("count_ra lowered");
+    // O(1) count has no back-edge loop over elements and calls no `each`.
+    for block in &count_fn.blocks {
+        for inst in &block.instructions {
+            if let Op::Call { function, .. } = &inst.op {
+                let callee = &program.functions[*function].name;
+                assert!(
+                    !callee.contains("each"),
+                    "expected O(1) count_ra without calling `each`, found `{callee}`"
+                );
+            }
+        }
+    }
+    let ran = scalar::run(&program);
+    assert_eq!(ran.status, 0);
+    assert_eq!(ran.stdout, b"500 0 0 3\n");
+}
+
+/// `iter.collect()` on `RandomAccess` chains pre-allocates the output `List`
+/// once using `with_capacity` with no doubling reallocations.
+fn std_iter_random_access_collect_preallocates_with_capacity() {
+    let ra_source = r#"use std.console (Console, print)
+use std.iter
+
+struct BigRange {
+  len: Nat
+}
+
+impl Iterate[BigRange, Nat] {
+  fn each(c: BigRange, body: fn(Nat) -> Flow) -> Flow {
+    loop i in 0..c.len {
+      try body(i)
+    }
+    .go
+  }
+}
+
+impl RandomAccess[BigRange, Nat] {
+  fn size(c: BigRange) -> Nat { c.len }
+  fn at(c: BigRange, i: Nat) -> Option[Nat] {
+    if i < c.len { .some(i) } else { .none }
+  }
+}
+
+fn main() <Console, Alloc> {
+  zs = BigRange(len: 10000000) |> iter.skip(9994000) |> iter.collect()
+  if zs.size == 6000 {
+    print("{zs.size} {zs[0]} {zs[5999]}")
+  }
+}
+"#;
+    let ra_prog = lower(ra_source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{ra_source}"));
+    let (ra_out, ra_asked) = scalar::run_counting(&ra_prog, usize::MAX);
+    assert_eq!(ra_out.status, 0);
+    assert_eq!(ra_out.stdout, b"6000 9994000 9999999\n");
+
+    let seq_source = r#"use std.console (Console, print)
+use std.iter
+
+struct SeqRange {
+  len: Nat
+}
+
+impl Iterate[SeqRange, Nat] {
+  fn each(c: SeqRange, body: fn(Nat) -> Flow) -> Flow {
+    loop i in 0..c.len {
+      try body(i)
+    }
+    .go
+  }
+}
+
+fn main() <Console, Alloc> {
+  zs = SeqRange(len: 6000) |> iter.collect()
+  if zs.size == 6000 {
+    print("{zs.size} {zs[0]} {zs[5999]}")
+  }
+}
+"#;
+    let seq_prog = lower(seq_source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{seq_source}"));
+    let (seq_out, seq_asked) = scalar::run_counting(&seq_prog, usize::MAX);
+    assert_eq!(seq_out.status, 0);
+    assert_eq!(seq_out.stdout, b"6000 0 5999\n");
+
+    // Pre-allocating 6000 u64s (48,000 bytes) fits inside a single 64 KiB
+    // arena slab, whereas growing from [] via doubling reallocations exceeds it.
+    let ra_bytes: usize = ra_asked.iter().sum();
+    let seq_bytes: usize = seq_asked.iter().sum();
+    assert!(
+        ra_asked.len() < seq_asked.len() && ra_bytes < seq_bytes,
+        "expected RandomAccess collect to allocate fewer times/bytes than growing from []: ra={ra_asked:?} ({ra_bytes}B) vs seq={seq_asked:?} ({seq_bytes}B)"
+    );
+}
+
+/// Edge cases (`stride == 0`, `r >= len`, `lim == 0`, `stride > len`, huge
+/// `stride`) and non-`RandomAccess` fallbacks (`Filter`, `text.words`, custom
+/// `Iterate`-only struct, non-`Copy` `List[List[u64]]`).
+fn std_iter_random_access_edge_cases_and_fallbacks() {
+    let source = r#"use std.console (Console, print)
+use std.iter
+use std.text
+
+struct SeqOnly {
+  s: str
+}
+
+impl Iterate[SeqOnly, u8] {
+  fn each(c: SeqOnly, body: fn(u8) -> Flow) -> Flow {
+    loop i in 0..c.s.size {
+      try body(c.s[i])
+    }
+    .go
+  }
+}
+
+fn main() <Console, Alloc> {
+  empty = ""
+  s = "abcde"
+
+  c0 = empty |> iter.step(0) |> iter.count()
+  c1 = empty |> iter.step(10) |> iter.count()
+  c2 = empty |> iter.skip(0) |> iter.count()
+  c3 = empty |> iter.skip(5) |> iter.count()
+  c4 = empty |> iter.limit(5) |> iter.count()
+
+  s0 = s |> iter.step(0) |> iter.sum()
+  s1 = s |> iter.step(100) |> iter.sum()
+  s2 = s |> iter.step(18446744073709551615) |> iter.sum()
+  s3 = s |> iter.skip(5) |> iter.sum()
+  s4 = s |> iter.skip(999) |> iter.sum()
+  s5 = s |> iter.limit(0) |> iter.sum()
+  s6 = s |> iter.limit(18446744073709551615) |> iter.count()
+
+  // Non-RandomAccess fallbacks
+  f_cnt = s |> iter.filter { b -> b != 'c' } |> iter.skip(1) |> iter.step(2) |> iter.count()
+  w_cnt = text.words("a b c d e") |> iter.skip(1) |> iter.step(2) |> iter.count()
+  seq_cnt = SeqOnly(s: s) |> iter.skip(1) |> iter.step(2) |> iter.limit(5) |> iter.count()
+  nested: List[List[u64]] = [[1], [2, 3]]
+  n_cnt = nested |> iter.count()
+
+  print("{c0} {c1} {c2} {c3} {c4}")
+  print("{s0} {s1} {s2} {s3} {s4} {s5} {s6}")
+  print("{f_cnt} {w_cnt} {seq_cnt} {n_cnt}")
+}
+"#;
+    assert_eq!(
+        eval_stdout(source),
+        b"0 0 0 0 0\n0 97 97 0 0 0 5\n2 2 2 2\n"
+    );
+}
+
+#[derive(Debug)]
+struct RandomAccessCase {
+    xs: Vec<i64>,
+    text: String,
+    skip_n: usize,
+    step_k: usize,
+    limit_n: usize,
+}
+
+fn random_access_case(g: &mut generate::Gen) -> RandomAccessCase {
+    let len = g.below(10);
+    let mut xs = Vec::with_capacity(len);
+    for _ in 0..len {
+        xs.push(g.below(21) as i64 - 10);
+    }
+    let slen = g.below(10);
+    let mut text = String::with_capacity(slen);
+    for _ in 0..slen {
+        text.push((b'a' + g.below(26) as u8) as char);
+    }
+    RandomAccessCase {
+        xs,
+        text,
+        skip_n: g.below(12),
+        step_k: g.below(6),
+        limit_n: g.below(12),
+    }
+}
+
+/// For every random string/slice and random `(r, k, lim)`, specialized
+/// `RandomAccess` pipelines produce identical elements, counts, and sums to
+/// the general `Iterate` fallback.
+fn std_iter_random_access_property_matches_general_fallback() {
+    generate::check(2, 10, random_access_case, |c| {
+        let elems = c
+            .xs
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let source = format!(
+            r#"use std.console (Console, print)
+use std.int (wrapping_add)
+use std.iter
+
+struct SeqSlice[T] {{
+  s: Slice[T]
+}}
+
+impl[T] Iterate[SeqSlice[T], T] {{
+  fn each(c: SeqSlice[T], body: fn(T) -> Flow) -> Flow {{
+    loop i in 0..c.s.size {{
+      try body(c.s[i])
+    }}
+    .go
+  }}
+}}
+
+struct SeqStr {{
+  s: str
+}}
+
+impl Iterate[SeqStr, u8] {{
+  fn each(c: SeqStr, body: fn(u8) -> Flow) -> Flow {{
+    loop i in 0..c.s.size {{
+      try body(c.s[i])
+    }}
+    .go
+  }}
+}}
+
+fn same_i64(a: List[i64], b: List[i64]) -> bool {{
+  if a.size != b.size {{ return false }}
+  loop i in 0..a.size {{
+    if a[i] != b[i] {{ return false }}
+  }}
+  true
+}}
+
+fn same_u8(a: List[u8], b: List[u8]) -> bool {{
+  if a.size != b.size {{ return false }}
+  loop i in 0..a.size {{
+    if a[i] != b[i] {{ return false }}
+  }}
+  true
+}}
+
+fn main() <Console, Alloc> {{
+  xs: List[i64] = [{elems}]
+  s = "{text}"
+  r: Nat = {skip_n}
+  k: Nat = {step_k}
+  lim: Nat = {limit_n}
+
+  ra_slice = xs[..] |> iter.skip(r) |> iter.step(k) |> iter.limit(lim)
+  fb_slice = SeqSlice(s: xs[..]) |> iter.skip(r) |> iter.step(k) |> iter.limit(lim)
+
+  ra_str = s |> iter.map {{ b -> wrapping_add(b, 1) }} |> iter.skip(r) |> iter.step(k) |> iter.limit(lim)
+  fb_str = SeqStr(s: s) |> iter.map {{ b -> wrapping_add(b, 1) }} |> iter.skip(r) |> iter.step(k) |> iter.limit(lim)
+
+  ok_slice = same_i64(ra_slice |> iter.collect(), fb_slice |> iter.collect())
+  ok_str = same_u8(ra_str |> iter.collect(), fb_str |> iter.collect())
+
+  print("{{ok_slice}} {{ok_str}}")
+  print("{{ra_slice |> iter.count()}} {{ra_slice |> iter.sum()}} {{ra_str |> iter.count()}} {{ra_str |> iter.sum()}}")
+  print("{{fb_slice |> iter.count()}} {{fb_slice |> iter.sum()}} {{fb_str |> iter.count()}} {{fb_str |> iter.sum()}}")
+}}
+"#,
+            text = c.text,
+            skip_n = c.skip_n,
+            step_k = c.step_k,
+            limit_n = c.limit_n,
+        );
+        let out = String::from_utf8(eval_stdout(&source)).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "unexpected output:\n{out}\nfor:\n{source}");
+        assert_eq!(lines[0], "true true", "collected lists differed for {c:?}");
+        assert_eq!(lines[1], lines[2], "count/sum differed for {c:?}");
+    });
+}
+
+/// Native target output matches the scalar evaluator for the `RandomAccess`
+/// specialization suite.
+fn std_iter_random_access_native_matches_evaluator() {
+    let expected = eval_stdout(RANDOM_ACCESS_SUITE_PROGRAM);
+    assert_eq!(
+        expected,
+        b"4 39999978 79999956\n1000000000 142857129 9\n0 0 0 0 1 97 3\n"
+    );
+
+    let Some(host) = Target::host().filter(|h| runnable().contains(h)) else {
+        return;
+    };
+    let bytes = compile(RANDOM_ACCESS_SUITE_PROGRAM.as_bytes(), host)
+        .unwrap_or_else(|e| panic!("{e:?}\n{RANDOM_ACCESS_SUITE_PROGRAM}"));
     record(host, &[&bytes]);
     if fingerprinting() {
         return;

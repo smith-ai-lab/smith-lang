@@ -248,6 +248,32 @@ impl Iterate[str, u8] {
   }
 }
 
+trait RandomAccess[C, out T] {
+  fn size(c: C) -> Nat
+  fn at(c: C, i: Nat) -> Option[T]
+}
+
+impl[T: Copy] RandomAccess[List[T], T] {
+  fn size(c: List[T]) -> Nat { c.size }
+  fn at(c: List[T], i: Nat) -> Option[T] {
+    if i < c.size { .some(c[i]) } else { .none }
+  }
+}
+
+impl[T: Copy] RandomAccess[Slice[T], T] {
+  fn size(c: Slice[T]) -> Nat { c.size }
+  fn at(c: Slice[T], i: Nat) -> Option[T] {
+    if i < c.size { .some(c[i]) } else { .none }
+  }
+}
+
+impl RandomAccess[str, u8] {
+  fn size(c: str) -> Nat { c.size }
+  fn at(c: str, i: Nat) -> Option[u8] {
+    if i < c.size { .some(c[i]) } else { .none }
+  }
+}
+
 trait Wrapping[T] {
   fn wrapping_add(a: T, b: T) -> T
   fn wrapping_sub(a: T, b: T) -> T
