@@ -5708,6 +5708,30 @@ fn std_home(name: &str) -> Option<&'static str> {
         .map(|(module, _)| *module)
 }
 
+/// The prelude trait that declares a function with this name, if any.
+fn prelude_trait_for_fn(name: &str) -> Option<&'static str> {
+    match name {
+        "eq" => Some("Eq"),
+        "compare" => Some("Ord"),
+        "add" => Some("Add"),
+        "sub" => Some("Sub"),
+        "mul" => Some("Mul"),
+        "div" => Some("Div"),
+        "rem" => Some("Rem"),
+        "pow" => Some("Pow"),
+        "neg" => Some("Neg"),
+        "at" => Some("Index"),
+        "call" => Some("Call"),
+        "hash" => Some("Hash"),
+        "convert" => Some("Convert"),
+        "fmt" => Some("Fmt"),
+        "repr" => Some("Repr"),
+        "exit" => Some("Exit"),
+        "split" => Some("Try"),
+        _ => None,
+    }
+}
+
 /// Whether a definition is in a module of the library or of the project.
 fn of_library(pos: Pos) -> bool {
     pos.line >= STEP
@@ -6813,12 +6837,16 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
                 continue;
             }
             first.push(name);
+            let fix = match prelude_trait_for_fn(name) {
+                Some(tr) => format!("add `use std.{module} ({name})` or write `{tr}.{name}`"),
+                None => format!("add `use std.{module} ({name})`"),
+            };
             errors.push(
                 Error::new(
                     *pos,
                     format!("`{name}` is in `std.{module}`, and this file does not import it"),
                 )
-                .with_fix(format!("add `use std.{module} ({name})`")),
+                .with_fix(fix),
             );
         }
         self.unimported.extend(errors);
