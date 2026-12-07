@@ -103,9 +103,13 @@ impl<'a> Lowering<'a> {
             .filter(|o| defs.is_scheduler(o.def.effect))
             .map(|o| (o.def.clone(), o.frames.clone()))
             .collect();
+        let mut sched_idx: Option<usize> = None;
         for i in (0..out.handlers.len()).rev() {
             if !defs.is_scheduler(out.handlers[i].effect) {
                 continue;
+            }
+            if sched_idx.is_none() {
+                sched_idx = Some(i);
             }
             if out.handlers[i].def.is_none() {
                 let (effect, operations) =
@@ -118,10 +122,13 @@ impl<'a> Lowering<'a> {
                 out.handlers[i].frames.clone(),
             ));
         }
-        // The names that other handlers assign go through each poll too, before
-        // those of the scheduler, in the order the handlers were installed.
+        // The names that other handlers installed outside the scheduler assign
+        // go through each poll too, before those of the scheduler, in the order
+        // the handlers were installed. Handlers installed inside a task live in
+        // that task's own frame rather than the scheduler's poll state.
+        let limit = sched_idx.unwrap_or(out.handlers.len());
         let mut others: Vec<(Rc<HandlerDef<'a>>, Vec<usize>)> = Vec::new();
-        for i in 0..out.handlers.len() {
+        for i in 0..limit {
             if defs.is_scheduler(out.handlers[i].effect) {
                 continue;
             }

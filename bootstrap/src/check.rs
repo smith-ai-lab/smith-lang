@@ -3554,16 +3554,32 @@ fn check_reading(
             Some(name) => FUNCTION_USERS.contains(&name),
             None => crate::function_args::asks(&m.file),
         });
+    let file_asks_notes = asks_notes;
+    let asks_notes = asks_notes
+        || read.iter().any(|m| match m.name.strip_prefix("std.") {
+            Some(name) => matches!(name, "describe" | "mcp" | "cli"),
+            None => crate::item_notes::asks(&m.file),
+        });
     if asks_function && !file_asks {
         let text = file.text.clone().unwrap_or_else(|| "".into());
         crate::function_args::add(&mut file, &text, 0);
         // The structs just made have comments to note as the others have.
         if asks_notes {
-            crate::item_notes::add(&mut file, &text);
+            crate::item_notes::add(&mut file, &text, 0);
         }
+    } else if asks_notes && !file_asks_notes {
+        let text = file.text.clone().unwrap_or_else(|| "".into());
+        crate::item_notes::add(&mut file, &text, 0);
     }
     file.floats |= read.iter().any(|m| m.file.floats);
-    let (mut file, items, mut lazy) = splice(file, read, &mut errors, asks_function, &entry_path);
+    let (mut file, items, mut lazy) = splice(
+        file,
+        read,
+        &mut errors,
+        asks_function,
+        asks_notes,
+        &entry_path,
+    );
     lazy.written = written;
     file.modules = module_names(&labels, library);
     let skip_std_proofs: Set<usize> = if whole {
@@ -6966,6 +6982,7 @@ fn splice<'a>(
     mut modules: Vec<Module<'a>>,
     errors: &mut Vec<Error>,
     asks_function: bool,
+    asks_notes: bool,
     entry_path: &str,
 ) -> (File, Items, Lazy<'a>) {
     let mut resolution = Resolution::default();
@@ -7030,6 +7047,9 @@ fn splice<'a>(
             let mut found = std::mem::take(&mut modules[i].file);
             if asks_function {
                 crate::function_args::add(&mut found, &modules[i].source, modules[i].number);
+            }
+            if asks_notes {
+                crate::item_notes::add(&mut found, &modules[i].source, modules[i].number);
             }
             let held = if standard {
                 modules[i].held.clone()
@@ -7399,6 +7419,7 @@ fn add_items(file: &mut File, found: File, held: &HashSet<String>) {
     file.impls.extend(found.impls);
     file.withouts.extend(found.withouts);
     file.args.extend(found.args);
+    file.abouts.extend(found.abouts);
 }
 
 /// The modules of the standard library whose items are read as the program

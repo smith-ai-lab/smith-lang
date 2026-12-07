@@ -621,7 +621,7 @@ fn with_function_args(file: &mut parser::File, source: &[u8]) {
         function_args::add(file, std::str::from_utf8(source).unwrap_or_default(), 0);
     }
     if item_notes::asks(file) {
-        item_notes::add(file, std::str::from_utf8(source).unwrap_or_default());
+        item_notes::add(file, std::str::from_utf8(source).unwrap_or_default(), 0);
     }
 }
 

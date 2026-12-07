@@ -48,8 +48,9 @@ fn start_of(source: &str, line: usize) -> usize {
 pub(crate) fn starts_line(source: &str, line: usize, col: usize) -> bool {
     let start = start_of(source, line);
     let row = source[start..].split('\n').next().unwrap_or("");
-    // A column is counted in characters.
-    row.chars()
-        .take(col.saturating_sub(1))
-        .all(|c| c == ' ' || c == '\t')
+    // A column is counted in characters. A public field writes `pub ` before
+    // its name on the same line, which still starts its own line.
+    let prefix: String = row.chars().take(col.saturating_sub(1)).collect();
+    let trimmed = prefix.trim_matches([' ', '\t']);
+    trimmed.is_empty() || trimmed == "pub"
 }
