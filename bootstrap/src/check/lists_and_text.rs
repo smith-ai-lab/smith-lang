@@ -115,6 +115,23 @@ pub(super) fn as_read(given: &Ty, pattern: &Ty) -> Ty {
     }
 }
 
+/// Whether a `Slice[elem]` literal's items can be placed directly in the
+/// program's static data without requesting memory (`Alloc`).
+pub(super) fn is_static_slice(defs: &Defs, elem: &Ty, items: &[Expr]) -> bool {
+    if items.is_empty() {
+        return true;
+    }
+    match elem {
+        Ty::Int(_) => items.iter().all(|item| matches!(item, Expr::Number { .. })),
+        Ty::Float(_) => items.iter().all(|item| matches!(item, Expr::Float { .. })),
+        Ty::Text => items.iter().all(|item| matches!(item, Expr::Text { .. })),
+        ty if *ty == defs.bool_ty() => items.iter().all(
+            |item| matches!(item, Expr::Name { name, .. } if name == "true" || name == "false"),
+        ),
+        _ => false,
+    }
+}
+
 /// Whether a call is of `freeze`, which the compiler builds, and no function
 /// of the program takes the name of.
 pub(super) fn is_freeze(defs: &Defs, call: &Call) -> bool {
@@ -470,25 +487,12 @@ impl<'a> Checker<'a> {
                 Ty::Matrix(of.clone(), sizes.clone())
             }
             Want::Ty(slice @ Ty::Slice(of)) => {
-                if !matches!(of[0], Ty::Int(_)) {
-                    for item in items {
-                        self.expr(body, item, &Want::Ty(Ty::Unknown));
-                    }
-                    self.errors.push(Error::unsupported(
-                        pos,
-                        "a slice written out whose elements are not whole numbers",
-                    ));
-                    return Ty::Unknown;
+                if !is_static_slice(defs, &of[0], items) {
+                    self.needs_named(body, "Alloc", pos, "a slice that holds elements");
                 }
                 for item in items {
                     let given = self.expr(body, item, &Want::Ty(of[0].clone()));
                     self.expect(body, item, &given, &of[0]);
-                    if !matches!(item, Expr::Number { .. }) {
-                        self.errors.push(Error::unsupported(
-                            item.pos(),
-                            "a slice written out with an element that is not a number written out",
-                        ));
-                    }
                 }
                 slice.clone()
             }

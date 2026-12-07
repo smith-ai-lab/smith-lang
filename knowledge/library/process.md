@@ -35,11 +35,10 @@ pub effect Process {
 - On Unix, a child terminated by a signal returns `128 + signal`.
 
 ```
-use std.list (freeze)
 use std.process (Process, ProcessError, run)
 
 pub fn boot() -> Result[(), ProcessError] <Process, Alloc> {
-  code = try run("qemu-system-aarch64", freeze(["-M", "virt", "-nographic", "-kernel", "os"]))
+  code = try run("qemu-system-aarch64", ["-M", "virt", "-nographic", "-kernel", "os"])
   if code == 0 { .ok(()) } else { .err(.spawn_failed("exited with {code}")) }
 }
 ```
