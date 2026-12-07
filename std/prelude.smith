@@ -92,19 +92,19 @@ trait Index[C, I, out T] {
     requires valid(c, i)
 }
 
-impl[T] Index[List[T], Nat, T] {
-  fn valid(c: List[T], i: Nat) -> bool { i < c.size }
-  fn at(c: List[T], i: Nat) -> T { c[i] }
+impl[T] Index[List[T], u64, T] {
+  fn valid(c: List[T], i: u64) -> bool { i < c.size }
+  fn at(c: List[T], i: u64) -> T { c[i] }
 }
 
-impl[T] Index[Slice[T], Nat, T] {
-  fn valid(c: Slice[T], i: Nat) -> bool { i < c.size }
-  fn at(c: Slice[T], i: Nat) -> T { c[i] }
+impl[T] Index[Slice[T], u64, T] {
+  fn valid(c: Slice[T], i: u64) -> bool { i < c.size }
+  fn at(c: Slice[T], i: u64) -> T { c[i] }
 }
 
-impl Index[str, Nat, Byte] {
-  fn valid(c: str, i: Nat) -> bool { i < c.size }
-  fn at(c: str, i: Nat) -> Byte { c[i] }
+impl Index[str, u64, u8] {
+  fn valid(c: str, i: u64) -> bool { i < c.size }
+  fn at(c: str, i: u64) -> u8 { c[i] }
 }
 
 trait Call[F, A, out R] {
