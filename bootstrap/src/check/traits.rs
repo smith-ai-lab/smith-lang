@@ -219,6 +219,11 @@ pub(super) enum Found {
     Unknown,
 }
 
+/// The result of choosing a concrete trait implementation: either the chosen
+/// instance and resolved trait types (or `None` when unknown), or `Err((a, b))`
+/// when two implementations both fit.
+pub(super) type ChosenResult = Result<Option<(Instance, Vec<Ty>)>, (usize, usize)>;
+
 /// The traits each `without` of the file takes away, each with the struct
 /// or the enum it takes it from. Mistakes go in `errors`.
 pub(super) fn withouts(defs: &Defs, errors: &mut Vec<Error>) -> Vec<(usize, Def)> {
@@ -1324,10 +1329,11 @@ impl<'a> Defs<'a> {
         if given.iter().any(explained) {
             return Found::Unknown;
         }
+        let allow_hold = k != self.wrapping;
         for r in scope.requires.iter().filter(|r| r.of == k) {
             let same = (r.types.iter().zip(types).zip(outs))
                 .filter(|(_, out)| !**out)
-                .all(|((a, b), _)| a == b);
+                .all(|((a, b), _)| type_holds(a, b, allow_hold));
             if same {
                 return Found::Yes(r.types.clone(), By::Bound);
             }
@@ -1474,9 +1480,20 @@ impl<'a> Defs<'a> {
             // Of impls that all fit, the one that is for fewer types than
             // each of the others, and is written in the module of its trait
             // or of one of its types, is the one that is used.
-            let most = (0..found.len()).find(|&a| {
-                (0..found.len()).all(|b| a == b || self.more_specific(found[a].0, found[b].0))
-            });
+            let mut most = None;
+            for a in 0..found.len() {
+                let mut beats_all = true;
+                for b in 0..found.len() {
+                    if a != b && !self.more_specific(found[a].0, found[b].0, stack) {
+                        beats_all = false;
+                        break;
+                    }
+                }
+                if beats_all {
+                    most = Some(a);
+                    break;
+                }
+            }
             match most {
                 Some(a) if self.written_with(found[a].0, k) => {
                     let (i, all, sol) = found.swap_remove(a);
@@ -1520,21 +1537,97 @@ impl<'a> Defs<'a> {
         }
     }
 
-    /// Whether impl `a` is for fewer types than impl `b`: the types of `b`
-    /// stand for those of `a`, and those of `a` do not stand for those of
-    /// `b`.
-    pub(super) fn more_specific(&self, a: usize, b: usize) -> bool {
-        let (Some(x), Some(y)) = (&self.impls[a], &self.impls[b]) else {
+    /// Whether impl `of_idx` stands for every concrete type that fits impl
+    /// `for_idx`: its non-`out` type pattern unifies with `for_idx`'s, and
+    /// every trait bound, `requires` clause, `Copy`, and `Discard` constraint
+    /// of `of_idx` is satisfied under `for_idx`'s scope.
+    pub(super) fn impl_stands_for(
+        &self,
+        of_idx: usize,
+        for_idx: usize,
+        stack: &mut Vec<(usize, Vec<Ty>)>,
+    ) -> bool {
+        let (Some(of), Some(for_)) = (&self.impls[of_idx], &self.impls[for_idx]) else {
             return false;
         };
-        let stands = |of: &ImplInfo, for_: &ImplInfo| {
-            let mut sol = vec![None; of.scope.names.len()];
-            (of.args.iter().zip(&for_.args))
-                .zip(&self.outs[of.of])
-                .filter(|(_, out)| !**out)
-                .all(|((pattern, given), _)| unify(pattern, given, &mut sol))
-        };
-        stands(y, x) && !stands(x, y)
+        let mut sol = vec![None; of.scope.names.len()];
+        let fits = (of.args.iter().zip(&for_.args))
+            .zip(&self.outs[of.of])
+            .filter(|(_, out)| !**out)
+            .all(|((pattern, given), _)| unify(pattern, given, &mut sol));
+        if !fits {
+            return false;
+        }
+        if !of.scope.requires.is_empty() {
+            for _ in 0..=sol.len() * 4 {
+                let mut changed = false;
+                let mut failed = false;
+                for r in &of.scope.requires {
+                    let outs = &self.outs[r.of];
+                    let req_types: Vec<Ty> = (r.types.iter().zip(outs))
+                        .map(|(t, out)| if *out { Ty::Unknown } else { t.solved(&sol) })
+                        .collect();
+                    if (req_types.iter().zip(outs)).any(|(t, out)| !out && t.unknown()) {
+                        continue;
+                    }
+                    match self.find(r.of, &req_types, &for_.scope, stack) {
+                        Found::Yes(all, _) => {
+                            for ((pattern, found_ty), out) in r.types.iter().zip(&all).zip(outs) {
+                                if *out {
+                                    let before = sol.clone();
+                                    unify(pattern, found_ty, &mut sol);
+                                    if sol != before {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            failed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    if failed {
+                        return false;
+                    }
+                    break;
+                }
+            }
+        }
+        if sol.iter().any(Option::is_none) {
+            return false;
+        }
+        let sol: Vec<Ty> = sol.into_iter().map(|t| t.expect("solved")).collect();
+        for r in &of.scope.requires {
+            let needed: Vec<Ty> = r.types.iter().map(|t| t.subst(&sol)).collect();
+            match self.meets_requirement(r, &needed, &for_.scope, stack) {
+                Found::Yes(..) => {}
+                _ => return false,
+            }
+        }
+        for (p, &need_copy) in of.scope.copy.iter().enumerate() {
+            if need_copy && !super::ownership::has_copy(self, &for_.scope, &sol[p]) {
+                return false;
+            }
+        }
+        for (p, &need_discard) in of.scope.discard.iter().enumerate() {
+            if need_discard && !super::ownership::has_discard(self, &for_.scope, &sol[p]) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether impl `a` is for fewer types than impl `b`: `b` stands for `a`
+    /// (both its type pattern and its bounds), and `a` does not stand for `b`.
+    pub(super) fn more_specific(
+        &self,
+        a: usize,
+        b: usize,
+        stack: &mut Vec<(usize, Vec<Ty>)>,
+    ) -> bool {
+        self.impl_stands_for(b, a, stack) && !self.impl_stands_for(a, b, stack)
     }
 
     /// Whether impl `i` of trait `k` is written in the module of the trait,
@@ -1738,18 +1831,20 @@ impl<'a> Defs<'a> {
 
     /// The copy that runs function `fi` of trait `k` for `types`, which hold
     /// no type parameter, and the trait's types, `out` ones included, or none
-    /// when a type is still unknown (as from a `hole(name)`).
-    pub(super) fn try_chosen(
+    /// when a type is still unknown (as from a `hole(name)`), or `Err((a, b))`
+    /// when two implementations both fit at concrete instantiation.
+    pub(super) fn try_chosen_checked(
         &self,
         k: usize,
         fi: usize,
         types: Vec<Ty>,
         own: Vec<Ty>,
-    ) -> Option<(Instance, Vec<Ty>)> {
+    ) -> ChosenResult {
         let (all, by) = match self.find(k, &types, &Scope::default(), &mut Vec::new()) {
             Found::Yes(all, by) => (all, by),
-            Found::Unknown => return None,
-            Found::No | Found::Two(..) => unreachable!("checked"),
+            Found::Unknown => return Ok(None),
+            Found::Two(a, b) => return Err((a, b)),
+            Found::No => unreachable!("checked"),
         };
         let instance = match by {
             By::Impl(i, mut args) => {
@@ -1765,7 +1860,20 @@ impl<'a> Defs<'a> {
             },
             By::Bound => unreachable!("a copy has no type parameter"),
         };
-        Some((instance, all))
+        Ok(Some((instance, all)))
+    }
+
+    /// The copy that runs function `fi` of trait `k` for `types`, which hold
+    /// no type parameter, and the trait's types, `out` ones included, or none
+    /// when a type is still unknown (as from a `hole(name)`).
+    pub(super) fn try_chosen(
+        &self,
+        k: usize,
+        fi: usize,
+        types: Vec<Ty>,
+        own: Vec<Ty>,
+    ) -> Option<(Instance, Vec<Ty>)> {
+        self.try_chosen_checked(k, fi, types, own).expect("checked")
     }
 
     /// The copy that runs function `fi` of trait `k` for `types`, which hold
@@ -3168,7 +3276,7 @@ impl<'a> Checker<'a> {
                 }
                 if !matches!(body.numbers, Numbers::Finding(_)) && self.solve.is_none() {
                     match &impl_idx {
-                        By::Impl(i, args) => {
+                        By::Impl(i, args) if !types.iter().any(Ty::has_param) => {
                             let mut full = args.clone();
                             full.extend(own.clone());
                             self.resolved_calls.insert(
@@ -3176,7 +3284,7 @@ impl<'a> Checker<'a> {
                                 ResolvedCall::Direct(Template::Impl(*i, fi), full),
                             );
                         }
-                        By::Bound => {
+                        By::Impl(..) | By::Bound => {
                             self.resolved_calls.insert(
                                 addr(call),
                                 ResolvedCall::BoundTrait(k, fi, types.clone(), own.clone()),

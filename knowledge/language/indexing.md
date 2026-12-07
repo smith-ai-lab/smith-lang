@@ -9,7 +9,7 @@ built:
   - "a matrix read as `m[r, c]` and assigned as `m[r, c] = e` of a `mut`, with one index for each size, each of which compiles when `arith` proves it below its size, and refused when the number of indices is not the number of sizes"
   - "`Index` in the prelude, as a trait a program implements for a type of its own: `x[i]` of that type is a call of the `at` its `impl` gives, which compiles where `valid` is proven, at the index, from a `valid` that is `true`, for a generic `impl` too, or a comparison of the index, and a type with no `impl` is refused with an error that names `Index`; a literal index is of the index type of the one `impl` the type has"
   - "an element of a `mut` list assigned as `xs[i] = e`, of a field as `v.f[i] = e`, or of a `mut` parameter, which compiles where `i < xs.size` is proven as a read is, and writes the list where it is; one that is lent, or whose elements have no `Discard`, is refused at the list, and the facts about the list are forgotten after it, so a second element is proven again"
-  - "not `x[i]` of a type parameter that `Index` bounds"
+  - "`x[i]` of a type parameter bounded by `Index[C, I, T]`, compiling where `Index.valid(x, i)` is proven (such as from `requires Index.valid(c, i)`), with `Index` implemented in the prelude for `List[T]`, `Slice[T]`, and `str`"
 ---
 
 # Indexing
@@ -139,7 +139,19 @@ trait Index[C, I, out T] {
 
 `valid` says which indices a container has, and `at` requires it. For an array, `valid` is that the index is at least 0 and below the size. That is why `x[i]` is written with nothing beside it, and compiles when `arith` proves `Index.valid(x, i)`. `valid` is used to prove, and it is never run for an index.
 
-A [`List`](../library/list.md) implements `Index` with the index below `size`. A piece of a text is not read through `Index`: it is built in, and asks of both of its ends that they fall between characters, as [A piece of a text](text.md#a-piece-of-a-text) says. A type whose `at` answers for every index, as one that returns an `Option` does, has a `valid` that is `true`. A [`Map`](../library/map.md) is one, so `m[key]` is `.some` of the value or `.none`, and is never refused.
+A [`List`](../library/list.md), a [`Slice`](ranges.md), and a `str` each implement `Index` in the prelude with `valid` as `i < c.size` (`List[T]` and `Slice[T]` give `T`, and `str` gives `Byte`). A piece of a text (`s[a..b]`) is not read through `Index`: it is built in, and asks of both of its ends that they fall between characters, as [A piece of a text](text.md#a-piece-of-a-text) says. A type whose `at` answers for every index, as one that returns an `Option` does, has a `valid` that is `true`. A [`Map`](../library/map.md) is one, so `m[key]` is `.some` of the value or `.none`, and is never refused.
+
+A generic function can index any type parameter bounded by `Index` when `Index.valid(c, i)` is proven:
+
+```
+fn get_at[C: Index[C, Nat, T], T](c: C, i: Nat) -> T
+  requires Index.valid(c, i)
+{
+  c[i]
+}
+```
+
+Each call proves `Index.valid(c, i)` for the concrete container's `impl` — `i < xs.size` for a `List`, `Slice`, or `str`, or the `valid` of a program's own `Index` implementation. Without `requires Index.valid(c, i)` (or another proof), `c[i]` is refused.
 
 ## Assigning an element
 

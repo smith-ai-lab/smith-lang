@@ -21,12 +21,26 @@ pub const ONCE: &[Test] = &[
         "an_index_compiles_exactly_where_valid_is_proven_and_is_refused_at_it",
         an_index_compiles_exactly_where_valid_is_proven_and_is_refused_at_it,
     ),
+    (
+        "generic_index_works_for_list_slice_str_and_user_types",
+        generic_index_works_for_list_slice_str_and_user_types,
+    ),
+    (
+        "generic_index_refuses_unproved_index",
+        generic_index_refuses_unproved_index,
+    ),
 ];
 
-pub const MACHINE: &[Test] = &[(
-    "every_executable_gives_what_at_gives_for_an_index_of_a_type_of_a_program",
-    every_executable_gives_what_at_gives_for_an_index_of_a_type_of_a_program,
-)];
+pub const MACHINE: &[Test] = &[
+    (
+        "every_executable_gives_what_at_gives_for_an_index_of_a_type_of_a_program",
+        every_executable_gives_what_at_gives_for_an_index_of_a_type_of_a_program,
+    ),
+    (
+        "generic_index_matches_between_evaluator_and_native",
+        generic_index_matches_between_evaluator_and_native,
+    ),
+];
 
 /// The types the program indexes, and their implementations of `Index`: one
 /// whose `valid` is `true` and whose `at` gives an `Option`, one whose `valid`
@@ -248,4 +262,95 @@ fn an_index_compiles_exactly_where_valid_is_proven_and_is_refused_at_it() {
             }
         },
     );
+}
+
+const GENERIC_INDEX_PROGRAM: &str = "use std.console (Console, print)
+
+struct Pair {
+  a: Byte
+  b: Byte
+}
+
+impl Index[Pair, Nat, Byte] {
+  fn valid(c: Pair, i: Nat) -> bool { i < 2 }
+  fn at(c: Pair, i: Nat) -> Byte {
+    if i == 0 { c.a } else { c.b }
+  }
+}
+
+struct Bag[T] {
+  items: List[T]
+}
+
+impl[T] Index[Bag[T], Nat, T] {
+  fn valid(c: Bag[T], i: Nat) -> bool { i < c.items.size }
+  fn at(c: Bag[T], i: Nat) -> T { c.items[i] }
+}
+
+fn get_at[C: Index[C, Nat, T], T](c: C, i: Nat) -> T
+  requires Index.valid(c, i)
+{
+  c[i]
+}
+
+fn main() <Console, Alloc> {
+  xs: List[Byte] = [10, 20, 30]
+  print(\"{get_at(xs, 1)}\")
+  s = xs[1..3]
+  print(\"{get_at(s, 0)}\")
+  t = \"ABC\"
+  print(\"{get_at(t, 2)}\")
+  p = Pair(a: 7, b: 9)
+  print(\"{get_at(p, 1)}\")
+  b: Bag[Byte] = Bag(items: [40, 50])
+  if 0 < b.items.size {
+    print(\"{get_at(b, 0)}\")
+  }
+}
+";
+
+fn generic_index_works_for_list_slice_str_and_user_types() {
+    let program = lower(GENERIC_INDEX_PROGRAM.as_bytes())
+        .unwrap_or_else(|e| panic!("{e:?} for\n{GENERIC_INDEX_PROGRAM}"));
+    let outcome = scalar::run(&scalar::passes(&program));
+    assert_eq!(String::from_utf8_lossy(&outcome.stdout), "20\n20\n67\n9\n40\n");
+    assert_eq!(outcome.status, 0);
+}
+
+fn generic_index_refuses_unproved_index() {
+    // Missing `requires Index.valid(c, i)` inside the generic function is refused.
+    let unguarded = "fn bad[C: Index[C, Nat, T], T](c: C, i: Nat) -> T {\n  c[i]\n}\n\n\
+fn main() <Alloc> {\n  xs: List[Byte] = [1]\n  _ = bad(xs, 0)\n}\n";
+    let errors = lower(unguarded.as_bytes()).expect_err("unguarded generic index");
+    assert!(
+        errors.iter().any(|e| e.message.contains("valid")),
+        "{errors:?}"
+    );
+
+    // Out-of-bounds call for List is refused.
+    let oob_list = "fn get_at[C: Index[C, Nat, T], T](c: C, i: Nat) -> T\n  requires Index.valid(c, i)\n{\n  c[i]\n}\n\n\
+fn main() <Alloc> {\n  xs: List[Byte] = [1, 2]\n  _ = get_at(xs, 2)\n}\n";
+    assert!(lower(oob_list.as_bytes()).is_err(), "oob list should fail");
+
+    // Out-of-bounds call for str is refused.
+    let oob_str = "fn get_at[C: Index[C, Nat, T], T](c: C, i: Nat) -> T\n  requires Index.valid(c, i)\n{\n  c[i]\n}\n\n\
+fn main() {\n  _ = get_at(\"hi\", 2)\n}\n";
+    assert!(lower(oob_str.as_bytes()).is_err(), "oob str should fail");
+
+    // Out-of-bounds call for user type is refused.
+    let oob_pair = "struct Pair { a: Byte, b: Byte }\n\
+impl Index[Pair, Nat, Byte] {\n  fn valid(c: Pair, i: Nat) -> bool { i < 2 }\n  fn at(c: Pair, i: Nat) -> Byte { if i == 0 { c.a } else { c.b } }\n}\n\
+fn get_at[C: Index[C, Nat, T], T](c: C, i: Nat) -> T\n  requires Index.valid(c, i)\n{\n  c[i]\n}\n\n\
+fn main() {\n  _ = get_at(Pair(a: 1, b: 2), 2)\n}\n";
+    assert!(lower(oob_pair.as_bytes()).is_err(), "oob pair should fail");
+}
+
+fn generic_index_matches_between_evaluator_and_native() {
+    let outcome = scalar::Outcome {
+        stdout: b"20\n20\n67\n9\n40\n".to_vec(),
+        status: 0,
+    };
+    for target in runnable() {
+        runs_as(GENERIC_INDEX_PROGRAM.as_bytes(), target, &outcome);
+    }
 }
