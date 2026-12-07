@@ -1,4 +1,3 @@
-use std.list (freeze)
 use std.process (Process, ProcessError, run)
 use std.project (Package)
 
@@ -7,7 +6,7 @@ package = Package(name: "os", target: "aarch64-none")
 pub fn boot() -> Result[(), ProcessError] <Process, Alloc> {
   code = try run(
     "qemu-system-aarch64",
-    freeze(["-M", "virt", "-cpu", "cortex-a53", "-nographic", "-kernel", "os"]),
+    ["-M", "virt", "-cpu", "cortex-a53", "-nographic", "-kernel", "os"],
   )
   if code == 0 { .ok(()) } else { .err(.spawn_failed("qemu exited with {code}")) }
 }

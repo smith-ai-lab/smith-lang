@@ -56,6 +56,18 @@ pub const ONCE: &[Test] = &[
         "nothing_is_pushed_to_and_no_element_is_assigned_in_a_slice",
         nothing_is_pushed_to_and_no_element_is_assigned_in_a_slice,
     ),
+    (
+        "slice_literals_work_for_strings_floats_bools_structs_options_and_empty",
+        slice_literals_work_for_strings_floats_bools_structs_options_and_empty,
+    ),
+    (
+        "static_slice_literals_need_no_alloc_and_runtime_slice_literals_require_alloc",
+        static_slice_literals_need_no_alloc_and_runtime_slice_literals_require_alloc,
+    ),
+    (
+        "slice_literals_respect_ownership_for_non_copy_elements",
+        slice_literals_respect_ownership_for_non_copy_elements,
+    ),
 ];
 
 /// The type of an element, and how many bytes it takes.
@@ -435,11 +447,6 @@ fn main() <Console, Alloc> {{
             "\n{items}fn twin[T: Copy](x: T) -> u64 {{ 1 }}\n\nfn use_it(x: {ty}) -> u64 {{ twin(x) }}\n\nfn main() <Alloc> {{\n  x: {ty} = {value}\n  n = use_it(x)\n}}\n"
         );
         let errors = check(source.as_bytes()).err().unwrap_or_default();
-        let nested = *ty == "Slice[Slice[Byte]]";
-        // A slice of slices is written out with elements that are not numbers.
-        if nested {
-            continue;
-        }
         assert_eq!(errors.is_empty(), *copies, "{errors:?} for {ty}");
     }
 }
@@ -583,4 +590,236 @@ fn nothing_is_pushed_to_and_no_element_is_assigned_in_a_slice() {
     assert!(errors.iter().all(|e| e.message.contains("slice")), "{errors:?}");
     let assigned = "fn set(s: Slice[Byte]) {\n  s[0] = 1\n}\n\nfn main() {\n  s: Slice[Byte] = [1]\n  set(s)\n}\n";
     assert!(check(assigned.as_bytes()).is_err());
+}
+
+/// Slice literals work for `str` (constant and runtime/interpolated), `f64`,
+/// `f32`, `bool`, structs, `Option[Int]`, and empty `[]`, preserve `s.size == N`
+/// length proofs, work directly in `std.process.run` without `freeze`, and
+/// compile across every target.
+fn slice_literals_work_for_strings_floats_bools_structs_options_and_empty() {
+    let source = r#"use std.console (Console, print)
+use std.process (Process, run)
+
+struct Point {
+  x: 0..1000
+  y: 0..1000
+}
+
+fn check_four(args: Slice[str]) -> str
+  requires args.size == 4
+{
+  args[3]
+}
+
+fn sum_points(ps: Slice[Point]) -> 0..2000
+  requires ps.size == 2
+{
+  ps[0].x + ps[1].y
+}
+
+fn describe_opt(o: Option[Int]) -> Int {
+  match o {
+    .some(v) { v }
+    .none { -1 }
+  }
+}
+
+fn main() <Console, Alloc> {
+  // Constant Slice[str]
+  static_args: Slice[str] = ["-M", "virt", "-nographic"]
+  print("{static_args.size} {static_args[0]} {static_args[2]}")
+
+  // Runtime Slice[str] with variable and interpolated string, plus s.size == 4 proof
+  path = "kernel.elf"
+  n: 0..1000 = 42
+  dyn_args: Slice[str] = ["-M", "virt", "-kernel", "{path}:{n}"]
+  print("{check_four(dyn_args)}")
+
+  // Direct Slice[str] literal in std.process.run without freeze
+  with Process(run: fn(prog, args) {
+    if args.size == 4 {
+      print("{prog} {args[0]} {args[3]}")
+      .ok(0)
+    } else {
+      .ok(1)
+    }
+  })
+  _ = run("qemu-system-aarch64", ["-M", "virt", "-kernel", path])
+
+  // Constant and runtime Slice[f64] and Slice[f32]
+  fs: Slice[f64] = [1.5, -2.25]
+  x: f64 = 3.5
+  dfs: Slice[f64] = [x, 0.5]
+  f32s: Slice[f32] = [0.5, -1.25]
+  print("{fs.size} {fs[0]} {fs[1]} {dfs[0]} {f32s[1]}")
+
+  // Constant and runtime Slice[bool]
+  bs: Slice[bool] = [true, false, true]
+  flag = false
+  dbs: Slice[bool] = [flag, true]
+  print("{bs.size} {bs[0]} {bs[1]} {dbs[0]} {dbs[1]}")
+
+  // Slice[Point] with length proof
+  ps: Slice[Point] = [Point(x: 10, y: 20), Point(x: n, y: 30)]
+  print("{sum_points(ps)}")
+
+  // Slice[Option[Int]]
+  opts: Slice[Option[Int]] = [Option.some(7), Option.none, Option.some(n)]
+  print("{opts.size} {describe_opt(opts[0])} {describe_opt(opts[1])} {describe_opt(opts[2])}")
+
+  // Empty slices for all non-integer element types
+  es: Slice[str] = []
+  ef: Slice[f64] = []
+  eb: Slice[bool] = []
+  ep: Slice[Point] = []
+  eo: Slice[Option[Int]] = []
+  print("{es.size} {ef.size} {eb.size} {ep.size} {eo.size}")
+}
+"#;
+    let built = lowered(source);
+    let out = scalar::run(&built);
+    assert_eq!(out.status, 0, "for {source}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "3 -M -nographic\n",
+            "kernel.elf:42\n",
+            "qemu-system-aarch64 -M kernel.elf\n",
+            "2 1.5 -2.25 3.5 -1.25\n",
+            "3 true false false true\n",
+            "40\n",
+            "3 7 -1 42\n",
+            "0 0 0 0 0\n",
+        ),
+    );
+
+    // Compile for every non-freestanding target (native + Wasm) and run on host.
+    for &target in smith::target::Target::ALL {
+        if target.is_freestanding() {
+            continue;
+        }
+        let bytes = smith::compile(source.as_bytes(), target)
+            .unwrap_or_else(|e| panic!("compile failed for {}: {e:?}", target.name()));
+        if Some(target) == smith::target::Target::host() {
+            let bin = crate::scratch::path("slice_literals_host");
+            crate::executable::write(&bin, &bytes);
+            let run = crate::clock::output_within(&mut std::process::Command::new(&bin), true)
+                .expect("run host binary");
+            assert!(run.status.success(), "host binary failed: {run:?}");
+            assert_eq!(run.stdout, out.stdout, "host binary stdout mismatch");
+        }
+    }
+}
+
+/// Static slice literals (`str`, `f64`, `f32`, `bool`, and empty `[]` for any
+/// type) live in the executable's data with no `Alloc` and zero heap
+/// allocations; runtime-computed or compound slice literals require `Alloc`.
+fn static_slice_literals_need_no_alloc_and_runtime_slice_literals_require_alloc() {
+    let static_program = r#"use std.console (Console, print)
+
+struct Point {
+  x: Int
+  y: Int
+}
+
+fn main() <Console> {
+  ss: Slice[str] = ["-M", "virt", "-nographic"]
+  fs: Slice[f64] = [1.5, -2.5]
+  f32s: Slice[f32] = [0.25, -0.5]
+  bs: Slice[bool] = [true, false]
+  es: Slice[str] = []
+  ep: Slice[Point] = []
+  eo: Slice[Option[Int]] = []
+  if ss.size == 3 and fs.size == 2 and f32s.size == 2 and bs.size == 2 and es.size == 0 and ep.size == 0 and eo.size == 0 {
+    if bs[0] and not bs[1] and fs[0] == 1.5 and f32s[1] == -0.5 {
+      print(ss[1])
+    } else {
+      print("bad")
+    }
+  } else {
+    print("bad")
+  }
+}
+"#;
+    let built = lowered(static_program);
+    let (out, taken) = scalar::run_taking(&built, usize::MAX);
+    assert_eq!(out.stdout, b"virt\n".to_vec());
+    assert!(taken.is_empty(), "static slices allocated memory: {taken:?}");
+
+    // Each of these needs runtime allocation and must be refused without `Alloc`.
+    let needs_alloc_cases = [
+        "fn f(p: str) -> Slice[str] {\n  [\"-kernel\", p]\n}\n\nfn main() { _ = f(\"os\") }\n",
+        "fn f(x: Byte) -> Slice[Byte] {\n  [x, 1]\n}\n\nfn main() { _ = f(2) }\n",
+        "struct Point {\n  x: Int\n}\n\nfn f() -> Slice[Point] {\n  [Point(x: 1)]\n}\n\nfn main() { _ = f() }\n",
+        "fn f() -> Slice[Option[Int]] {\n  [Option.some(1)]\n}\n\nfn main() { _ = f() }\n",
+    ];
+    for case in needs_alloc_cases {
+        let errors = check(case.as_bytes()).expect_err("expected missing Alloc error");
+        assert!(
+            errors.iter().any(|e| e.message.contains("`Alloc`")),
+            "{errors:?} did not name `Alloc` for:\n{case}"
+        );
+    }
+}
+
+/// Non-`Copy` elements (such as `List[Int]` or structs holding a `List`) move
+/// cleanly into a `Slice[T]` literal, cannot be used afterward, and borrowed
+/// slices inside a slice literal keep their borrow active.
+fn slice_literals_respect_ownership_for_non_copy_elements() {
+    let valid = r#"use std.console (Console, print)
+use std.list (push)
+
+struct Boxed {
+  xs: List[Int]
+}
+
+fn main() <Console, Alloc> {
+  a: List[Int] = [1, 2]
+  b: List[Int] = [3, 4, 5]
+  s: Slice[List[Int]] = [a, b]
+  mut noise: List[Int] = []
+  loop i in 0..20 { push(mut noise, 99) }
+  if 1 < s[0].size and 2 < s[1].size {
+    print("{s.size} {s[0].size} {s[1].size} {s[0][1]} {s[1][2]}")
+  }
+
+  b1 = Boxed(xs: [10, 20])
+  b2 = Boxed(xs: [30])
+  bs: Slice[Boxed] = [b1, b2]
+  if 0 < bs[0].xs.size and 0 < bs[1].xs.size {
+    print("{bs.size} {bs[0].xs[0]} {bs[1].xs[0]}")
+  }
+}
+"#;
+    let out = scalar::run(&lowered(valid));
+    assert_eq!(out.status, 0);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "2 2 3 2 5\n2 10 30\n");
+
+    let use_after_move = r#"fn main() <Alloc> {
+  a: List[Int] = [1, 2]
+  b: List[Int] = [3, 4]
+  s: Slice[List[Int]] = [a, b]
+  _ = a.size
+  _ = s.size
+}
+"#;
+    let errors = check(use_after_move.as_bytes()).expect_err("use after move into slice literal");
+    assert!(
+        errors.iter().any(|e| e.message.contains("given away")),
+        "{errors:?}"
+    );
+
+    let borrow_invalidated = r#"use std.list (push)
+
+fn main() <Alloc> {
+  mut xs: List[Int] = [1, 2, 3]
+  s: Slice[Slice[Int]] = [xs[..]]
+  push(mut xs, 4)
+  _ = s.size
+}
+"#;
+    assert!(
+        check(borrow_invalidated.as_bytes()).is_err(),
+        "mutating list while borrowed in a slice literal should be refused"
+    );
 }

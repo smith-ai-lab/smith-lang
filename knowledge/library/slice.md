@@ -8,10 +8,10 @@ built:
   - "`Slice` in every file with no import, as a piece of a list written `x[a..b]` means it, and `freeze`, a function of `std.list` that a file imports, which is refused with no import"
   - "`s[a..b]`, `s[..k]`, and `s[k..]` on a `Slice`, a `Slice` that shares the memory of `s`, which compiles when `arith` proves `a <= b` and `b <= s.size`, and has `b - a` elements, with `size`, an index, and `loop` on a slice as on a list"
   - "a slice given to a parameter of type `List[T]` that is not `take`, as a list and a text are, with no call and no copy, and refused where the parameter takes a list, with the fix `copy`; `copy(s)` gives a new `List`, carrying `Alloc`"
-  - "a slice written out of whole numbers where a `Slice` is expected, which is data in the executable with no `Alloc` and no request for memory"
+  - "a slice written out where a `Slice[T]` is expected for any element type `T`, including empty `[]`, constant literals (`Int`, `f32`/`f64`, `str`, `bool`) stored in the executable's data with no `Alloc`, and runtime-computed or compound elements allocated with `Alloc`"
   - "no `push` on a slice, and no assignment to an element, which no list has yet either"
   - "`xs[a..b]`, `xs[..k]`, `xs[k..]`, and `xs[..]` on a `List`, giving a borrowed `Slice` that shares the memory of `xs` without consuming it, as [A slice of a list](../language/ranges.md#a-slice-of-a-list) says"
-  - "not a slice written out of anything but whole numbers written out, `Eq`, `Fmt`, `Hash`, `Repr`, or `Serialize` of a slice, or a `str` made of one"
+  - "not `Eq`, `Fmt`, `Hash`, `Repr`, or `Serialize` of a slice, or a `str` made of one"
 ---
 
 # Slice

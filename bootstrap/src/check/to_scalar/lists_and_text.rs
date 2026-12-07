@@ -671,17 +671,24 @@ impl<'a> Lowering<'a> {
         }
         let scalars = self.element(&ty);
         let (places, stride) = form::element(&scalars);
-        if matches!(ty, Ty::Slice(_)) {
-            return self.slice_literal(out, ty, items, &scalars);
+        let is_slice = matches!(ty, Ty::Slice(_));
+        if let Ty::Slice(of) = &ty
+            && crate::check::lists_and_text::is_static_slice(self.typed.defs, &of[0], items)
+        {
+            return self.static_slice_literal(out, ty, items, &scalars);
         }
         let elements: Vec<Vec<form::Value>> = items
             .iter()
             .map(|item| self.expr(out, item, env).1)
             .collect();
         let count = out.int(form::Bits::B64, items.len() as i128);
-        if items.is_empty() {
+        if items.is_empty() || stride == 0 {
             let none = out.constant(form::Constant::Null, form::Type::Address);
-            return (ty, vec![none, count, count]);
+            return if is_slice {
+                (ty, vec![none, count])
+            } else {
+                (ty, vec![none, count, count])
+            };
         }
         let bytes = out.int(form::Bits::B64, items.len() as i128 * stride as i128);
         let start = out.emit(
@@ -705,46 +712,103 @@ impl<'a> Lowering<'a> {
                 );
             }
         }
-        (ty, vec![start, count, count])
+        if is_slice {
+            (ty, vec![start, count])
+        } else {
+            (ty, vec![start, count, count])
+        }
     }
 }
 
 impl<'a> Lowering<'a> {
-    /// Lowers a slice written out: its elements, which the checker holds to
-    /// be whole numbers written out, are bytes of the program's data, and no
-    /// memory is asked for.
-    fn slice_literal(
+    /// Lowers a static slice literal into the program's data with no runtime
+    /// allocation.
+    fn static_slice_literal(
         &mut self,
         out: &mut Out<'a>,
         ty: Ty,
         items: &'a [Expr],
         scalars: &[form::Type],
     ) -> (Ty, Vec<form::Value>) {
-        let width = scalars[0].bytes() as usize;
-        let mut bytes = Vec::with_capacity(items.len() * width);
-        for item in items {
-            let Expr::Number {
-                magnitude,
-                negative,
-                ..
-            } = item
-            else {
-                unreachable!("checked")
-            };
-            let magnitude = *magnitude as i128;
-            let number = if *negative {
-                magnitude.wrapping_neg()
-            } else {
-                magnitude
-            };
-            bytes.extend_from_slice(&number.to_le_bytes()[..width]);
-        }
         let count = out.int(form::Bits::B64, items.len() as i128);
         if items.is_empty() {
             let none = out.constant(form::Constant::Null, form::Type::Address);
             return (ty, vec![none, count]);
         }
-        let address = self.text(out, &bytes)[0];
+        let Ty::Slice(of) = &ty else {
+            unreachable!("checked")
+        };
+        let defs = self.typed.defs;
+        let (places, stride) = form::element(scalars);
+        let stride = stride as usize;
+        let datum = match &of[0] {
+            Ty::Int(_) => {
+                let mut bytes = Vec::with_capacity(items.len() * stride);
+                for item in items {
+                    let Expr::Number {
+                        magnitude,
+                        negative,
+                        ..
+                    } = item
+                    else {
+                        unreachable!("checked")
+                    };
+                    let magnitude = *magnitude as i128;
+                    let number = if *negative {
+                        magnitude.wrapping_neg()
+                    } else {
+                        magnitude
+                    };
+                    bytes.extend_from_slice(&number.to_le_bytes()[..stride]);
+                }
+                form::Datum::from(bytes)
+            }
+            Ty::Float(float) => {
+                let mut bytes = Vec::with_capacity(items.len() * stride);
+                for item in items {
+                    let Expr::Float { text, negative, .. } = item else {
+                        unreachable!("checked")
+                    };
+                    let bits = float.bits_of(text, *negative).expect("checked");
+                    bytes.extend_from_slice(&bits.to_le_bytes()[..stride]);
+                }
+                form::Datum::from(bytes)
+            }
+            Ty::Text => {
+                let mut datum = form::Datum {
+                    bytes: vec![0; items.len() * stride],
+                    addresses: Vec::with_capacity(items.len()),
+                };
+                for (k, item) in items.iter().enumerate() {
+                    let Expr::Text { text, .. } = item else {
+                        unreachable!("checked")
+                    };
+                    let text_datum = self.datum(text.clone().into());
+                    let base = k * stride;
+                    datum
+                        .addresses
+                        .push((base + places[0] as usize, text_datum));
+                    let len_at = base + places[1] as usize;
+                    datum.bytes[len_at..len_at + 8]
+                        .copy_from_slice(&(text.len() as u64).to_le_bytes());
+                }
+                datum
+            }
+            elem if *elem == defs.bool_ty() => {
+                let mut bytes = Vec::with_capacity(items.len());
+                for item in items {
+                    let Expr::Name { name, .. } = item else {
+                        unreachable!("checked")
+                    };
+                    let case = defs.case_of(defs.boolean, name).expect("a case");
+                    bytes.push(case as u8);
+                }
+                form::Datum::from(bytes)
+            }
+            _ => unreachable!("checked"),
+        };
+        let at = self.datum(datum);
+        let address = out.constant(form::Constant::Data(at), form::Type::Address);
         (ty, vec![address, count])
     }
 }
