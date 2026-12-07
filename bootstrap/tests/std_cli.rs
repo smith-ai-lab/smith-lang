@@ -241,6 +241,8 @@ fn main() <Console, Alloc> {
 fn std_cli_reports_clear_errors_for_invalid_inputs() {
     let source = r#"use std.cli (Cli, CliError)
 use std.console (Console, print)
+use std.deserialize (ReadError)
+use std.json (from_json)
 use std.list (freeze)
 
 enum Mode {
@@ -252,6 +254,7 @@ struct Args {
   name: str
   port: u16 = 8080
   rate: f64 = 1.0
+  small: f32 = 1.0
   verbose: bool = false
   mode: Mode = .fast
 }
@@ -298,11 +301,39 @@ fn main() <Console, Alloc> {
   print(tag(take c10))
   c11: List[str] = ["--name", "a", "extra"]
   print(tag(take c11))
+  c12: List[str] = ["--name", "a", "--rate", "2e308"]
+  print(tag(take c12))
+  c13: List[str] = ["--name", "a", "--rate", "1.8e308"]
+  print(tag(take c13))
+  c14: List[str] = ["--name", "a", "--small", "1e100"]
+  print(tag(take c14))
+  c15: List[str] = ["--name", "a", "--no-verbose=true"]
+  print(tag(take c15))
+  j1: Result[f64, ReadError] = from_json("2e308")
+  match j1 {
+    .ok(_) { print("j1:ok") }
+    .err(e) {
+      match e.problem {
+        .range(t) { print("j1:range:{t}") }
+        _ { print("j1:other") }
+      }
+    }
+  }
+  j2: Result[f32, ReadError] = from_json("1e100")
+  match j2 {
+    .ok(_) { print("j2:ok") }
+    .err(e) {
+      match e.problem {
+        .range(t) { print("j2:range:{t}") }
+        _ { print("j2:other") }
+      }
+    }
+  }
 }
 "#;
     let out = eval_stdout(source);
     let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), 11, "{out}");
+    assert_eq!(lines.len(), 17, "{out}");
     assert!(lines[0].starts_with("unknown:--bogus|"), "{}", lines[0]);
     assert!(lines[1].starts_with("missing_val:--name|"), "{}", lines[1]);
     assert!(lines[2].starts_with("missing_val:--name|"), "{}", lines[2]);
@@ -314,6 +345,20 @@ fn main() <Console, Alloc> {
     assert!(lines[8].starts_with("invalid:--verbose=maybe|"), "{}", lines[8]);
     assert!(lines[9].starts_with("invalid:--mode=turbo|"), "{}", lines[9]);
     assert!(lines[10].starts_with("unexpected:extra|"), "{}", lines[10]);
+    assert!(lines[11].starts_with("invalid:--rate=2e308|"), "{}", lines[11]);
+    assert!(lines[12].starts_with("invalid:--rate=1.8e308|"), "{}", lines[12]);
+    assert!(
+        lines[13].starts_with("invalid:--small=1e100|") && lines[13].contains("f32"),
+        "{}",
+        lines[13]
+    );
+    assert!(
+        lines[14].starts_with("invalid:--no-verbose=true|") && lines[14].contains("negated"),
+        "{}",
+        lines[14]
+    );
+    assert_eq!(lines[15], "j1:range:f64");
+    assert_eq!(lines[16], "j2:range:f32");
 }
 
 #[derive(Debug)]

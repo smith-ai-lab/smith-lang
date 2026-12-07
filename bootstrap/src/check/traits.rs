@@ -2186,7 +2186,8 @@ impl<'a> Defs<'a> {
         let names: &[&str] = match t {
             Ty::Int(i) if i.signed() => &["signed", "fail"],
             Ty::Int(_) => &["unsigned", "fail"],
-            Ty::Float(_) => &["floating"],
+            Ty::Float(Float::F32) => &["floating", "fail"],
+            Ty::Float(Float::F64) => &["floating"],
             Ty::Text => &["text"],
             Ty::Nothing => &["nothing"],
             Ty::Tuple(_) => &["tuple", "end_tuple"],
