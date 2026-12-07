@@ -1,0 +1,10 @@
+use model (fit)
+use std.console (Console, print)
+
+fn main() <Console, Alloc> {
+  // True relationship: y = 2.5 * x + 1.0
+  xs: [5]f64 = [0.0, 1.0, 2.0, 3.0, 4.0]
+  ys: [5]f64 = [1.0, 3.5, 6.0, 8.5, 11.0]
+  (line, loss) = fit(xs, ys, 0.05, 500)
+  print("slope={line.slope} intercept={line.intercept} loss={loss}")
+}

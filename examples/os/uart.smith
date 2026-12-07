@@ -1,0 +1,8 @@
+use std.hw (Hardware)
+use std.hw
+
+pub fn uart_write(msg: str) <Hardware> {
+  loop b in msg {
+    hw.mmio_write_u8(0x0900_0000, b)
+  }
+}

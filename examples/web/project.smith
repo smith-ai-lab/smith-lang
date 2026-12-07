@@ -1,0 +1,15 @@
+use notes (app)
+use std.fs (Fs)
+use std.http (listen)
+use std.net (Net)
+use std.project (Package)
+use std.sql
+
+package = Package(name: "web")
+
+pub fn serve(port: 1..65536 = 8080) <Fs, Net, Alloc, Diverge> {
+  with listen(port: port)
+  _ = sql.open("notes.db") {
+    app()
+  }
+}
