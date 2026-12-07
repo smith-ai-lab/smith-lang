@@ -68,6 +68,8 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
             ));
         } else if dir.is_some() {
             return Err(format!("`smith new` takes one directory\n{USAGE}"));
+        } else if arg.is_empty() {
+            return Err(format!("`smith new` needs a directory name\n{USAGE}"));
         } else {
             dir = Some(PathBuf::from(arg));
         }
@@ -130,6 +132,9 @@ fn package_name(dir: &Path) -> Result<String, String> {
 
 /// Ensures `dir` either does not exist yet (creating it) or is an empty directory.
 fn prepare_dir(dir: &Path) -> Result<(), String> {
+    if dir.as_os_str().is_empty() {
+        return Err("directory name must not be empty".to_string());
+    }
     if dir.exists() {
         if !dir.is_dir() {
             return Err(format!("{}: exists and is not a directory", dir.display()));
