@@ -9,6 +9,7 @@ built:
   - "`Iterate.each(x) fn(v) { ... }` as a call of a function that takes a function, whose lambda gives a `Flow`"
   - "a `loop` whose block cannot answer `.stop` builds no `Flow` and tests none, and a `loop` over a type with no implementation of `Iterate` is one error that names the type"
   - "`try` inside a `loop`, as the `Countdown` of the page writes it"
+  - "`RandomAccess` in the prelude with `impl[T: Copy] RandomAccess[List[T], T]`, `impl[T: Copy] RandomAccess[Slice[T], T]`, and `impl RandomAccess[str, u8]`, used by `std.iter` for O(1)/O((n - r) / k) specialized adapters and consumers"
   - "not an `each` that calls itself, as the `each` of a `Tree` does, since a function that calls itself is not built"
 ---
 
@@ -168,11 +169,25 @@ A `return` in the block keeps its value, answers `.stop`, and when `each` has re
 
 A loop whose block has no `break` and no `return` always answers `.go`, which the compiler knows, so it costs what a loop that cannot be stopped would. A loop that can stop costs one test for each element.
 
+## Random access
+
+A container that supports O(1) indexed access over `0..size` implements `RandomAccess` alongside `Iterate`:
+
+```
+trait RandomAccess[C, out T] {
+  fn size(c: C) -> Nat
+  fn at(c: C, i: Nat) -> Option[T]
+}
+```
+
+The prelude implements `RandomAccess` for `str` (yielding `u8`), and for `Slice[T]` and `List[T]` when `T: Copy`. [`std.iter`](../library/iter.md#random-access-fast-paths) propagates `RandomAccess` through `Skip`, `Step`, `Limit`, and `Map` and specializes iteration, `count`, and `collect` for any `RandomAccess` type.
+
 ## The forms
 
 | Written | Is |
 | --- | --- |
 | `impl Iterate[C, T] { fn each(c: C, body: fn(T) -> Flow) -> Flow { ... } }` | Makes `C` loopable, with elements of type `T` |
+| `impl RandomAccess[C, T] { fn size(c: C) -> Nat { ... } fn at(c: C, i: Nat) -> Option[T] { ... } }` | Gives `C` O(1) indexed access over `0..size` for specialized iteration |
 | `try body(v)` in an `each` | Calls the block, and leaves `each` with `.stop` when the block said stop |
 | `loop v in x { e }` | The form that is written: the block run for each element of `x`, by a call of `Iterate.each` |
 | `Iterate.each(x) fn(v) { ... .go }` | A call of `Iterate.each` with a lambda that gives a `Flow`, accepted because `each` is an ordinary function |

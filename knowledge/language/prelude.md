@@ -40,7 +40,7 @@ The prelude is not a module that a file imports, since its names are in scope al
 | `Index` | `x[i]` |
 | `Call` | `f(x)` on a value that is not a function |
 | `boundary` | The piece of a text written `s[a..b]`, which needs it of both ends |
-| `Iterate`, and `Flow` | `loop v in x`, `break`, and `return` in one |
+| `Iterate`, `RandomAccess`, and `Flow` | `loop v in x`, `break`, `return`, and O(1) indexed iteration |
 | `Range` | A range written as a value, `a..b`, as [Ranges and slices](ranges.md#a-range-as-a-value) says |
 | `Exit` | What `main` returns |
 | `Fmt` and `Repr` | An expression in a string's braces |

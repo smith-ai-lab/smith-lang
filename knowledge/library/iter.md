@@ -86,6 +86,17 @@ Consumers lend their `Iterate` argument, so they work on any `Iterate` value, in
 - `fold(items, init, f)` threads an accumulator starting from `init` through `f(acc, v)` for each element `v` and gives the final accumulator.
 - `collect(items)` pushes each element into a new `List` and gives it.
 
+## Random-access fast paths
+
+Containers and adapters that implement [`RandomAccess`](../language/iterate.md#random-access) (`str`, `Slice[T]` and `List[T]` for `T: Copy`, and `Skip`, `Step`, `Limit`, and `Map` over any `RandomAccess` inner iterable) select specialized implementations via [bound-based trait specialization](../language/traits.md#when-two-impls-fit):
+
+- `skip`, `step`, and `limit` iterate by direct `0..RandomAccess.size(c)` index access, so `s |> iter.skip(r) |> iter.step(k)` visits only `ceil((s.size - r) / k)` elements in O((n - r) / k) time without touching skipped elements.
+- `map` preserves `RandomAccess` by applying `f` inside `RandomAccess.at`, so `s |> iter.map(f) |> iter.skip(r) |> iter.step(k)` invokes `f` only on yielded elements.
+- `count` returns `RandomAccess.size(items)` in O(1) without looping.
+- `collect` pre-allocates the output `List` once using [`with_capacity`](list.md) with `RandomAccess.size(items)`.
+
+Non-`RandomAccess` iterables — such as `Filter`, [`words`](text.md#words), `List` of a non-`Copy` element type, and custom `Iterate` structs — use the general O(n) `Iterate` fallback.
+
 ## The forms
 
 | Written | Is |
@@ -96,9 +107,9 @@ Consumers lend their `Iterate` argument, so they work on any `Iterate` value, in
 | `xs \|> iter.skip(n)` | `Skip`, dropping the first `n` elements |
 | `xs \|> iter.step(k)` | `Step`, yielding every `k`-th element starting at the first |
 | `xs \|> iter.sum()` | Sum of all elements via `Sum` |
-| `xs \|> iter.count()` | Number of elements as `Nat` |
+| `xs \|> iter.count()` | Number of elements as `Nat` (O(1) for `RandomAccess`) |
 | `xs \|> iter.any { x -> p }` | `true` if any element satisfies `p` (short-circuits) |
 | `xs \|> iter.all { x -> p }` | `true` if every element satisfies `p` (short-circuits) |
 | `xs \|> iter.find { x -> p }` | First element satisfying `p` as `Option` (short-circuits) |
 | `xs \|> iter.fold(init) { acc, x -> e }` | Left fold over all elements |
-| `xs \|> iter.collect()` | Collects all elements into a `List` (`<Alloc>`) |
+| `xs \|> iter.collect()` | Collects all elements into a `List` (`<Alloc>`, pre-allocated for `RandomAccess`) |

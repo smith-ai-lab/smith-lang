@@ -1,5 +1,5 @@
-use std.int (wrapping_add)
-use std.list (push)
+use std.int (wrapping_add, wrapping_mul)
+use std.list (push, with_capacity)
 
 pub trait Sum[T] {
   fn sum_zero() -> T
@@ -92,6 +92,16 @@ impl[I: Iterate[I, T], T, U: Discard] Iterate[Map[I, T, U], U] {
   }
 }
 
+impl[I: RandomAccess[I, T], T: Discard, U] RandomAccess[Map[I, T, U], U] {
+  fn size(c: Map[I, T, U]) -> Nat { RandomAccess.size(c.inner) }
+  fn at(c: Map[I, T, U], i: Nat) -> Option[U] {
+    match RandomAccess.at(c.inner, i) {
+      .some(v) { .some(c.f(v)) }
+      .none { .none }
+    }
+  }
+}
+
 pub fn map[I: Iterate[I, T], T, U](inner: I, f: fn(T) -> U) -> Map[I, T, U]
   requires Copy[I]
 {
@@ -116,6 +126,31 @@ impl[I: Iterate[I, T], T] Iterate[Limit[I], T] {
   }
 }
 
+impl[I: RandomAccess[I, T], T] RandomAccess[Limit[I], T] {
+  fn size(c: Limit[I]) -> Nat {
+    n = RandomAccess.size(c.inner)
+    if c.count < n { c.count } else { n }
+  }
+  fn at(c: Limit[I], i: Nat) -> Option[T] {
+    if i < c.count { RandomAccess.at(c.inner, i) } else { .none }
+  }
+}
+
+impl[I: Iterate[I, T], T: Discard] Iterate[Limit[I], T]
+  requires RandomAccess[I, T]
+{
+  fn each(c: Limit[I], body: fn(T) -> Flow) -> Flow {
+    n = RandomAccess.size(c)
+    loop i in 0..n {
+      match RandomAccess.at(c, i) {
+        .some(v) { try body(v) }
+        .none { }
+      }
+    }
+    .go
+  }
+}
+
 pub fn limit[I: Iterate[I, T], T](inner: I, count: Nat) -> Limit[I]
   requires Copy[I]
 {
@@ -135,6 +170,36 @@ impl[I: Iterate[I, T], T] Iterate[Skip[I], T] {
         skipped = skipped + 1
       } else {
         try body(v)
+      }
+    }
+    .go
+  }
+}
+
+impl[I: RandomAccess[I, T], T] RandomAccess[Skip[I], T] {
+  fn size(c: Skip[I]) -> Nat {
+    n = RandomAccess.size(c.inner)
+    if c.count >= n { 0 } else { n - c.count }
+  }
+  fn at(c: Skip[I], i: Nat) -> Option[T] {
+    n = RandomAccess.size(c.inner)
+    if c.count < n and i < n - c.count {
+      RandomAccess.at(c.inner, c.count + i)
+    } else {
+      .none
+    }
+  }
+}
+
+impl[I: Iterate[I, T], T: Discard] Iterate[Skip[I], T]
+  requires RandomAccess[I, T]
+{
+  fn each(c: Skip[I], body: fn(T) -> Flow) -> Flow {
+    n = RandomAccess.size(c)
+    loop i in 0..n {
+      match RandomAccess.at(c, i) {
+        .some(v) { try body(v) }
+        .none { }
       }
     }
     .go
@@ -167,6 +232,34 @@ impl[I: Iterate[I, T], T] Iterate[Step[I], T] {
   }
 }
 
+impl[I: RandomAccess[I, T], T] RandomAccess[Step[I], T] {
+  fn size(c: Step[I]) -> Nat {
+    n = RandomAccess.size(c.inner)
+    if c.stride == 0 or n == 0 { 0 } else { (n - 1) / c.stride + 1 }
+  }
+  fn at(c: Step[I], i: Nat) -> Option[T] {
+    n = RandomAccess.size(c.inner)
+    if c.stride == 0 or n == 0 { return .none }
+    if i > (n - 1) / c.stride { return .none }
+    RandomAccess.at(c.inner, wrapping_mul(i, c.stride))
+  }
+}
+
+impl[I: Iterate[I, T], T: Discard] Iterate[Step[I], T]
+  requires RandomAccess[I, T]
+{
+  fn each(c: Step[I], body: fn(T) -> Flow) -> Flow {
+    n = RandomAccess.size(c)
+    loop i in 0..n {
+      match RandomAccess.at(c, i) {
+        .some(v) { try body(v) }
+        .none { }
+      }
+    }
+    .go
+  }
+}
+
 pub fn step[I: Iterate[I, T], T](inner: I, stride: Nat) -> Step[I]
   requires Copy[I]
 {
@@ -183,12 +276,30 @@ pub fn sum[I: Iterate[I, T], T: Sum](items: I) -> T
   total
 }
 
-pub fn count[I: Iterate[I, T], T](items: I) -> Nat {
-  mut n: Nat = 0
-  loop _ in items {
-    n = wrapping_add(n, 1)
+trait IterCount[I] {
+  fn iter_count(items: I) -> Nat
+}
+
+impl[I: Iterate[I, T], T] IterCount[I] {
+  fn iter_count(items: I) -> Nat {
+    mut n: Nat = 0
+    loop _ in items {
+      n = wrapping_add(n, 1)
+    }
+    n
   }
-  n
+}
+
+impl[I: Iterate[I, T], T] IterCount[I]
+  requires RandomAccess[I, T]
+{
+  fn iter_count(items: I) -> Nat {
+    RandomAccess.size(items)
+  }
+}
+
+pub fn count[I: Iterate[I, T], T](items: I) -> Nat {
+  IterCount.iter_count(items)
 }
 
 pub fn any[I: Iterate[I, T], T](items: I, pred: fn(T) -> bool) -> bool {
@@ -222,10 +333,32 @@ pub fn fold[I: Iterate[I, T], T, A](items: I, init: take A, f: fn(take A, T) -> 
   acc
 }
 
-pub fn collect[I: Iterate[I, T], T: Copy](items: I) -> List[T] <Alloc> {
-  mut made: List[T] = []
-  loop v in items {
-    push(mut made, v)
+trait IterCollect[I, out T] {
+  fn iter_collect(items: I) -> List[T] <Alloc>
+}
+
+impl[I: Iterate[I, T], T: Copy] IterCollect[I, T] {
+  fn iter_collect(items: I) -> List[T] <Alloc> {
+    mut made: List[T] = []
+    loop v in items {
+      push(mut made, v)
+    }
+    made
   }
-  made
+}
+
+impl[I: Iterate[I, T], T: Copy] IterCollect[I, T]
+  requires RandomAccess[I, T]
+{
+  fn iter_collect(items: I) -> List[T] <Alloc> {
+    mut made: List[T] = with_capacity(RandomAccess.size(items))
+    loop v in items {
+      push(mut made, v)
+    }
+    made
+  }
+}
+
+pub fn collect[I: Iterate[I, T], T: Copy](items: I) -> List[T] <Alloc> {
+  IterCollect.iter_collect(items)
 }
