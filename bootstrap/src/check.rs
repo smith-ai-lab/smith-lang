@@ -4542,12 +4542,20 @@ fn build_defs<'a>(
             let covered = defs.impls_of[k][..at].iter().copied().find(|&i| {
                 let a = defs.impls[i].as_ref().expect("listed");
                 let b = defs.impls[j].as_ref().expect("listed");
-                a.chosen
-                    && a.scope.requires.is_empty()
-                    && b.scope.requires.is_empty()
+                let no_bounds = |info: &ImplInfo| {
+                    info.scope.requires.is_empty()
+                        && !info.scope.copy.contains(&true)
+                        && !info.scope.discard.contains(&true)
+                };
+                let mut stack = Vec::new();
+                let equivalent = defs.impl_stands_for(i, j, &mut stack)
+                    && defs.impl_stands_for(j, i, &mut stack);
+                let unbounded_overlap = no_bounds(a)
+                    && no_bounds(b)
                     && overlaps(&defs.outs[k], a, b)
-                    && !defs.more_specific(i, j)
-                    && !defs.more_specific(j, i)
+                    && !defs.more_specific(i, j, &mut stack)
+                    && !defs.more_specific(j, i, &mut stack);
+                a.chosen && (equivalent || unbounded_overlap)
             });
             if let (Some(earlier), Some(info)) = (covered, &mut defs.impls[j]) {
                 info.chosen = false;
@@ -8733,17 +8741,17 @@ impl<'a> Typed<'a> {
     /// whole numbers, or both floats, in
     /// the copy of the definition with the type parameters `env`, and the type
     /// it gives. Nothing when the operation is one instruction.
-    fn operator(
+    fn operator_checked(
         &self,
         expr: &Expr,
         op: ArithOp,
         sides: (&Expr, &Expr),
         env: &[Ty],
-    ) -> Option<(Instance, Ty)> {
+    ) -> Result<Option<(Instance, Ty)>, (usize, usize)> {
         let defs = self.defs;
         let gives = self.type_of(expr, env);
         if matches!(gives, Ty::Int(_) | Ty::Float(_) | Ty::Flex(_) | Ty::Unknown) {
-            return None;
+            return Ok(None);
         }
         let (k, name) = match op {
             ArithOp::Add => (defs.operators[0], "add"),
@@ -8751,24 +8759,43 @@ impl<'a> Typed<'a> {
             ArithOp::Mul => (defs.operators[2], "mul"),
             ArithOp::Div => (defs.operators[3], "div"),
             ArithOp::Rem => (defs.operators[4], "rem"),
-            ArithOp::Pow => return None,
+            ArithOp::Pow => return Ok(None),
         };
-        let fi = traits::trait_function(&defs.file.traits[k], name)?;
+        let Some(fi) = traits::trait_function(&defs.file.traits[k], name) else {
+            return Ok(None);
+        };
         let types = vec![
             self.type_of(sides.0, env),
             self.type_of(sides.1, env),
             gives.clone(),
         ];
-        let (instance, all) = defs.try_chosen(k, fi, types, Vec::new())?;
-        Some((instance, defs.trait_sigs[k][fi].gives.subst(&all)))
+        let Some((instance, all)) = defs.try_chosen_checked(k, fi, types, Vec::new())? else {
+            return Ok(None);
+        };
+        Ok(Some((instance, defs.trait_sigs[k][fi].gives.subst(&all))))
+    }
+
+    fn operator(
+        &self,
+        expr: &Expr,
+        op: ArithOp,
+        sides: (&Expr, &Expr),
+        env: &[Ty],
+    ) -> Option<(Instance, Ty)> {
+        self.operator_checked(expr, op, sides, env)
+            .expect("checked")
     }
 
     /// The `at` of `Index` that `of[index]` runs where `of` is of a type that
     /// is not built in, in the copy of the definition with the type
     /// parameters `env`, and the type it gives.
-    fn indexer(&self, expr: &Expr, env: &[Ty]) -> Option<(Instance, Ty)> {
+    fn indexer_checked(
+        &self,
+        expr: &Expr,
+        env: &[Ty],
+    ) -> Result<Option<(Instance, Ty)>, (usize, usize)> {
         let Expr::Index { of, index, .. } = expr else {
-            return None;
+            return Ok(None);
         };
         let defs = self.defs;
         let container = self.type_of(of, env);
@@ -8776,18 +8803,35 @@ impl<'a> Typed<'a> {
             container,
             Ty::List(_) | Ty::Slice(_) | Ty::Array(..) | Ty::Matrix(..) | Ty::Text | Ty::Unknown
         ) {
-            return None;
+            return Ok(None);
         }
         let k = defs.index;
-        let fi = traits::trait_function(&defs.file.traits[k], "at")?;
+        let Some(fi) = traits::trait_function(&defs.file.traits[k], "at") else {
+            return Ok(None);
+        };
         let types = vec![container, self.type_of(index, env), self.type_of(expr, env)];
-        let (instance, all) = defs.try_chosen(k, fi, types, Vec::new())?;
-        Some((instance, defs.trait_sigs[k][fi].gives.subst(&all)))
+        let Some((instance, all)) = defs.try_chosen_checked(k, fi, types, Vec::new())? else {
+            return Ok(None);
+        };
+        Ok(Some((instance, defs.trait_sigs[k][fi].gives.subst(&all))))
+    }
+
+    fn indexer(&self, expr: &Expr, env: &[Ty]) -> Option<(Instance, Ty)> {
+        self.indexer_checked(expr, env).expect("checked")
     }
 
     /// What a checked call does, with the type parameters of the definition
     /// it is written in replaced by `env`.
     fn callee(&self, call: &Call, env: &[Ty]) -> Callee {
+        self.callee_in(call, env, None)
+    }
+
+    fn callee_in(
+        &self,
+        call: &Call,
+        env: &[Ty],
+        ambiguous: Option<&mut Vec<(Pos, usize, usize)>>,
+    ) -> Callee {
         let defs = self.defs;
         let given = |i: usize| {
             let arg = &call.args[i].value;
@@ -8851,11 +8895,18 @@ impl<'a> Typed<'a> {
             let Some(fi) = traits::trait_function(&defs.file.traits[k], "call") else {
                 return Callee::Unknown;
             };
-            let Some((instance, all)) =
-                defs.try_chosen(k, fi, vec![receiver, arg_ty, res_ty], Vec::new())
-            else {
-                return Callee::Unknown;
-            };
+            let (instance, all) =
+                match defs.try_chosen_checked(k, fi, vec![receiver, arg_ty, res_ty], Vec::new()) {
+                    Ok(Some(chosen)) => chosen,
+                    Ok(None) => return Callee::Unknown,
+                    Err((a, b)) => {
+                        if let Some(amb) = ambiguous {
+                            amb.push((call.pos, a, b));
+                            return Callee::Unknown;
+                        }
+                        unreachable!("checked");
+                    }
+                };
             return Callee::CallTrait(instance, defs.trait_sigs[k][fi].gives.subst(&all));
         }
         if numbers_and_operators::bits_function(defs, call).is_some() {
@@ -9044,8 +9095,16 @@ impl<'a> Typed<'a> {
         }
         // The function's own type parameters follow the trait's.
         let own = types.split_off(defs.file.traits[k].generics.len());
-        let Some((instance, mut all)) = defs.try_chosen(k, fi, types, own.clone()) else {
-            return Callee::Unknown;
+        let (instance, mut all) = match defs.try_chosen_checked(k, fi, types, own.clone()) {
+            Ok(Some(chosen)) => chosen,
+            Ok(None) => return Callee::Unknown,
+            Err((a, b)) => {
+                if let Some(amb) = ambiguous {
+                    amb.push((call.pos, a, b));
+                    return Callee::Unknown;
+                }
+                unreachable!("checked");
+            }
         };
         all.extend(own);
         Callee::Run(instance, sig.gives.subst(&all))
@@ -9129,7 +9188,12 @@ impl<'a> Typed<'a> {
     /// that leaves out the default it is written in is in the second list.
     /// A given implementation has no body, so its calls are at `at`, where
     /// it is run.
-    fn calls_of(&self, instance: &Instance, at: Pos) -> (Vec<(Pos, Instance)>, Vec<Pos>) {
+    fn calls_of(
+        &self,
+        instance: &Instance,
+        at: Pos,
+        ambiguous: &mut Vec<(Pos, usize, usize)>,
+    ) -> (Vec<(Pos, Instance)>, Vec<Pos>) {
         if let Template::Given(k, fi) = instance.template {
             let calls = self.defs.given_calls(k, fi, &instance.args);
             return (calls.into_iter().map(|c| (at, c)).collect(), Vec::new());
@@ -9170,14 +9234,19 @@ impl<'a> Typed<'a> {
                 right,
                 op_pos,
             } = e
-                && let Some((callee, _)) = self.operator(e, *op, (left, right), &instance.args)
             {
-                out.push((*op_pos, callee));
+                match self.operator_checked(e, *op, (left, right), &instance.args) {
+                    Ok(Some((callee, _))) => out.push((*op_pos, callee)),
+                    Ok(None) => {}
+                    Err((a, b)) => ambiguous.push((*op_pos, a, b)),
+                }
             }
-            if let Expr::Index { pos, .. } = e
-                && let Some((callee, _)) = self.indexer(e, &instance.args)
-            {
-                out.push((*pos, callee));
+            if let Expr::Index { pos, .. } = e {
+                match self.indexer_checked(e, &instance.args) {
+                    Ok(Some((callee, _))) => out.push((*pos, callee)),
+                    Ok(None) => {}
+                    Err((a, b)) => ambiguous.push((*pos, a, b)),
+                }
             }
             let Expr::Call(call) = e else {
                 continue;
@@ -9186,7 +9255,7 @@ impl<'a> Typed<'a> {
             self.filled(call, &instance.args, &mut Vec::new(), &mut all, &mut cycles);
             for (call, env) in all {
                 if let Callee::Run(callee, _) | Callee::CallTrait(callee, _) =
-                    self.callee(call, &env)
+                    self.callee_in(call, &env, Some(ambiguous))
                 {
                     out.push((call.pos, callee));
                 }
@@ -9216,8 +9285,14 @@ impl<'a> Typed<'a> {
         path.entry(instance.template)
             .or_default()
             .push(instance.clone());
-        let (calls, cycles) = self.calls_of(instance, at);
+        let mut ambiguous = Vec::new();
+        let (calls, cycles) = self.calls_of(instance, at, &mut ambiguous);
         errors.extend(cycles.into_iter().map(default_cycle));
+        errors.extend(
+            ambiguous
+                .into_iter()
+                .map(|(pos, a, b)| self.defs.ambiguous(pos, a, b)),
+        );
         for (pos, callee) in calls {
             // A proof is never built, so no copy of the function that gives one
             // is made, and what it calls is for the kernel to check.

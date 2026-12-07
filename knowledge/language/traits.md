@@ -13,7 +13,7 @@ built:
   - "a `requires` on a function of a trait, a call of another function of the trait that gives a `bool` on its parameters, which each call proves and which holds in the body of each `impl` of it; and a `requires` of any function that names a trait's function that gives a `bool`, as `requires Add.valid(x, x)`, which a caller proves for the type it calls with, by what the `impl` that type picks says when its `valid` is one expression of comparisons of whole numbers, and where the type is a type parameter of the caller, by a `requires` of the same call; an `ensures` of a trait's function is not built"
   - "`Add`, `Sub`, `Mul`, `Div`, and `Rem`, declared by the prelude with `impl`s for the whole number types of 64 bits or fewer, as [Operators](operators.md) says"
   - "an `impl` that marks [`mut`](mut-parameters.md#in-a-trait-a-function-type-and-an-effect) exactly the parameters its trait's function marks, and one that marks another, or leaves one out, refused at the parameter, naming the trait"
-  - "of two `impl`s that fit a call, the one for fewer types, chosen at the concrete type and not inside a generic function; two that fit with neither for fewer types, or for the same types, are refused"
+  - "of two `impl`s that fit a call, the one for fewer types — whether by a more specific type pattern or by strictly stronger trait bounds or `requires` constraints — chosen at the concrete type and not inside a generic function; two that fit with neither for fewer types, or for the same types and bounds, are refused"
   - "a range of whole numbers finds an implementation for a range that holds it (among sizes, the one it is kept at, except `Wrapping`, which is exact), a bounded type parameter becomes the range of the implementation it meets the bound through, and two implementations for overlapping ranges other than two different named sizes are refused at the second"
   - "`Call`, declared by the prelude as `trait Call[F, A, out R] { fn call(f: F, arg: A) -> R }`, so any struct or other type implementing `Call` can be invoked as `value(arg)`, desugaring statically to `Call.call(value, arg)`, as [Operators](operators.md#calling-a-value) says"
   - "parameterized trait bounds in generic function, trait function, and `impl` headers, such as `I: Iterate[I, T]`, including nested generic `impl` resolution and `out` parameter solving"
@@ -101,10 +101,38 @@ fn main() <Console> {
 
 This prints `Tom` and then `something`. `Named[Cat]` is for fewer types than `Named[T]`, which is for every type, and `List[Cat]` is for fewer than `List[T]`.
 
+Bounds and `requires` clauses narrow the types an `impl` is for in the same way: when two `impl`s have the same type pattern (or one's pattern stands for the other's), the one whose bounds and `requires` constraints are strictly stronger is for fewer types and is chosen.
+
+```
+trait Base[T] {
+  fn base(x: T) -> str
+}
+
+trait Fast[T] {
+  fn fast(x: T) -> str
+}
+
+trait Work[T] {
+  fn run(x: T) -> str
+}
+
+impl[T: Base[T]] Work[T] {
+  fn run(x: T) -> str { base(x) }
+}
+
+impl[T: Base[T]] Work[T]
+  requires Fast[T]
+{
+  fn run(x: T) -> str { fast(x) }
+}
+```
+
+For a type that implements both `Base` and `Fast`, `Work.run(x)` uses the `Fast` `impl`, including when called through a generic function `fn go[T: Base[T]](x: T) -> str { Work.run(x) }`; for a type that implements only `Base`, it uses the `Base` `impl`.
+
 - **It is chosen at the concrete type.** The `impl` is chosen once every type of the call is known, and never inside a generic function: `fn send[T](x: T)` that calls `name_of(x)` uses the `impl` of the type it is called with, so `send(Cat(name: "Tom"))` is `Tom`.
 - **The more specific `impl` is in the module of the trait or of a type it is for,** as every `impl` is, so an import never changes which `impl` a call uses.
 
-Two `impl`s for ranges of whole numbers that overlap are refused whatever they are for, as [Number types](number-types.md#the-traits-of-a-range) says. When two `impl`s fit and neither is for fewer types than the other, as `Named[(T, Cat)]` and `Named[(Cat, U)]` for `(Cat, Cat)`, or when both are for the same types, the `impl`s are refused: "`Named` is already implemented for `(Cat, U)`", or, when a `requires` lets both fit, "both fit this use".
+Two `impl`s for ranges of whole numbers that overlap are refused whatever they are for, as [Number types](number-types.md#the-traits-of-a-range) says. Two `impl`s for the same types and equivalent bounds are refused as duplicates: "`Named` is already implemented for `Cat`". When two `impl`s fit and neither is for fewer types than the other — such as `Named[(T, Cat)]` and `Named[(Cat, U)]` for `(Cat, Cat)`, or `impl[T: A[T]] Work[T]` and `impl[T: B[T]] Work[T]` for a type implementing both `A` and `B` — the use is refused ("`Named` is already implemented for `(Cat, U)`", or, when bounds or `requires` let both fit, "both fit this use"), unless a more specific `impl` (such as `impl[T: A[T]] Work[T]` with `requires B[T]`) resolves it.
 
 ## What an impl must write
 

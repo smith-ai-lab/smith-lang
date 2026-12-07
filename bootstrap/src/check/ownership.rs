@@ -39,6 +39,16 @@ fn is_discard(name: &str) -> bool {
     name.starts_with("_@")
 }
 
+/// Whether a type has `Copy` among the type parameters of `scope`.
+pub(super) fn has_copy(defs: &Defs, scope: &Scope, ty: &Ty) -> bool {
+    has((defs, scope), COPY, ty, &mut Vec::new()).is_ok()
+}
+
+/// Whether a type has `Discard` among the type parameters of `scope`.
+pub(super) fn has_discard(defs: &Defs, scope: &Scope, ty: &Ty) -> bool {
+    has((defs, scope), DISCARD, ty, &mut Vec::new()).is_ok()
+}
+
 /// Whether a type has the trait `which`, `COPY` or `DISCARD`: when no
 /// `without` takes it from the type, each of its parts has it, and each type
 /// parameter in it has it by a bound of `scope`. When it has not, `Err`

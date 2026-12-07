@@ -675,29 +675,47 @@ impl<'a> Checker<'a> {
     ) -> Ty {
         let defs = self.defs;
         let k = defs.index;
-        // A literal is of the index type of the one `impl` the container has.
-        let mut indices = (defs.impls_of[k].iter())
-            .filter_map(|&n| defs.impls[n].as_ref())
-            .filter_map(|info| {
-                let mut sol = vec![None; info.scope.names.len()];
-                if !unify(&info.args[0], c, &mut sol) {
-                    return None;
-                }
-                let sol: Vec<Ty> = sol.into_iter().map(|t| t.unwrap_or(Ty::Unknown)).collect();
-                Some(info.args[1].subst(&sol))
-            });
-        let want = match (flexible(index), indices.next(), indices.next()) {
-            (true, Some(one), None) if !one.unknown() => Want::Ty(one),
-            (true, ..) => Want::Ty(Ty::Int(Int::U64)),
-            _ => Want::Any,
+        // A literal is of the index type of the one `impl` (or bound) the container has.
+        let bound_indices: Vec<Ty> = (body.scope.requires.iter())
+            .filter(|r| r.of == k && r.types.first().is_some_and(|t| t == c))
+            .filter_map(|r| r.types.get(1).cloned())
+            .collect();
+        let want = if !bound_indices.is_empty() {
+            match (flexible(index), bound_indices.as_slice()) {
+                (true, [one]) if !one.unknown() => Want::Ty(one.clone()),
+                (true, _) => Want::Ty(Ty::Int(Int::U64)),
+                _ => Want::Any,
+            }
+        } else {
+            let mut indices = (defs.impls_of[k].iter())
+                .filter_map(|&n| defs.impls[n].as_ref())
+                .filter_map(|info| {
+                    let mut sol = vec![None; info.scope.names.len()];
+                    if !unify(&info.args[0], c, &mut sol) {
+                        return None;
+                    }
+                    let sol: Vec<Ty> = sol.into_iter().map(|t| t.unwrap_or(Ty::Unknown)).collect();
+                    Some(info.args[1].subst(&sol))
+                });
+            match (flexible(index), indices.next(), indices.next()) {
+                (true, Some(one), None) if !one.unknown() => Want::Ty(one),
+                (true, ..) => Want::Ty(Ty::Int(Int::U64)),
+                _ => Want::Any,
+            }
         };
         let i = self.expr(body, index, &want);
         if i.unknown() {
             return Ty::Unknown;
         }
-        let types = vec![c.clone(), i, Ty::Unknown];
+        let types = vec![c.clone(), i.clone(), Ty::Unknown];
         match defs.find(k, &types, body.scope, &mut Vec::new()) {
             Found::Yes(all, _) => {
+                if let (Ty::Int(need), Ty::Int(got)) = (&all[1], &i)
+                    && need != got
+                    && need.holds(*got)
+                {
+                    self.widened.insert(addr(index), *need);
+                }
                 let fi = traits::trait_function(&defs.file.traits[k], "at").expect("a function");
                 body.facts.sibling = Some(k);
                 self.contract_at(

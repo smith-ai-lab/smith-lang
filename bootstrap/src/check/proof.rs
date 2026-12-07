@@ -645,7 +645,7 @@ impl Builder<'_, '_> {
             }
             Expr::Field { of, name, .. } if name == "size" && self.facts.subst.is_some() => {
                 let list = match &**of {
-                    Expr::Name { name, .. } => name,
+                    Expr::Name { name, .. } => Some(name.as_str()),
                     // The bytes of a text parameter are as many as the text.
                     Expr::Field { of, name, .. } if name == "bytes" => match &**of {
                         Expr::Name { name, .. }
@@ -653,17 +653,31 @@ impl Builder<'_, '_> {
                                 .and_then(|args| args.get(name))
                                 .is_some_and(|(_, ty)| matches!(ty, Ty::Text)) =>
                         {
-                            name
+                            Some(name.as_str())
                         }
-                        _ => return None,
+                        _ => None,
                     },
-                    _ => return None,
+                    _ => None,
                 };
-                self.facts
-                    .subst
-                    .as_ref()?
-                    .get(&format!("{list}.size"))
-                    .cloned()
+                if let Some(list) = list
+                    && let Some(sum) = self
+                        .facts
+                        .subst
+                        .as_ref()
+                        .and_then(|s| s.get(&format!("{list}.size")).cloned())
+                {
+                    return Some(sum);
+                }
+                if self.facts.places.is_some()
+                    && let Some(path) = self.path(e)
+                {
+                    let (lo, mut hi) = self.range_of(e);
+                    if let Some(most) = self.size_most(of) {
+                        hi = hi.min(most);
+                    }
+                    return Some(self.variable(Key::Field(path, lo, hi)));
+                }
+                None
             }
             // A list or a text written out has the size of what is written.
             Expr::Field { of, name, .. } if name == "size" && written_size(of).is_some() => {
@@ -1497,10 +1511,13 @@ impl<'a> Checker<'a> {
             return None;
         }
         let places = params_of(&sig.params, sig.by_position(), &call.args)?;
-        // The text, the type, and the sum of what each argument is.
+        // The text, the type, the sum, and container size/place/path of each argument.
         let mut texts = Vec::new();
         let mut sol: Vec<Option<Ty>> = vec![None; sig.scope.names.len()];
         let mut sums: Vec<(usize, Lin)> = Vec::new();
+        let mut sizes: Vec<(usize, Lin)> = Vec::new();
+        let mut arg_places: Vec<(usize, String)> = Vec::new();
+        let mut arg_paths: Vec<(usize, String)> = Vec::new();
         for (arg, place) in call.args.iter().zip(&places) {
             let (text, ty) = match (&arg.value, &facts.args) {
                 (Expr::Name { name, .. }, Some(args)) => args.get(name).cloned()?,
@@ -1525,6 +1542,47 @@ impl<'a> Checker<'a> {
                 if let Some(sum) = sum {
                     sums.push((*place, sum));
                 }
+            } else if matches!(ty, Ty::List(_) | Ty::Slice(_) | Ty::Text) {
+                let size = match &arg.value {
+                    Expr::Name { name, .. } if facts.args.is_some() => facts
+                        .subst
+                        .as_ref()
+                        .and_then(|s| s.get(&format!("{name}.size")).cloned()),
+                    e => {
+                        let mut builder = self.builder(body, facts, false);
+                        builder.list_size(e).filter(|_| !builder.overflow)
+                    }
+                };
+                if let Some(size) = size {
+                    sizes.push((*place, size));
+                }
+                if matches!(ty, Ty::Text) {
+                    let path = match &arg.value {
+                        Expr::Name { name, .. } if facts.args.is_some() => {
+                            facts.paths.as_ref().and_then(|p| p.get(name).cloned())
+                        }
+                        e => {
+                            let builder = self.builder(body, facts, false);
+                            builder.path(e)
+                        }
+                    };
+                    if let Some(path) = path {
+                        arg_paths.push((*place, path));
+                    }
+                }
+            } else if matches!(ty, Ty::Struct(..)) {
+                let path = match &arg.value {
+                    Expr::Name { name, .. } if facts.args.is_some() => {
+                        facts.places.as_ref().and_then(|p| p.get(name).cloned())
+                    }
+                    e => {
+                        let builder = self.builder(body, facts, false);
+                        builder.path(e)
+                    }
+                };
+                if let Some(path) = path {
+                    arg_places.push((*place, path));
+                }
             }
             texts.push(text);
         }
@@ -1548,26 +1606,46 @@ impl<'a> Checker<'a> {
         if !given.iter().all(|t| known(t)) {
             return None;
         }
-        // Whether any type is one that stands for others.
-        let open = given.iter().any(|t| t.as_ref().is_some_and(holds_param));
-        if open {
-            let mut builder = self.builder(body, facts, true);
-            let mut lin = builder.variable(Key::Atom(name));
-            return Some(if holds {
-                lin.constant = -1;
-                at_least_zero(lin)
-            } else {
-                at_least_zero(lin.negated()?)
-            });
-        }
         let types: Vec<Ty> = sol
             .iter()
             .map(|t| t.clone().unwrap_or(Ty::Unknown))
             .collect();
-        let super::traits::Found::Yes(_, super::traits::By::Impl(i, _)) =
-            defs.find(k, &types, body.scope, &mut Vec::new())
-        else {
-            return None;
+        // Whether any type is one that stands for others.
+        let open = given.iter().any(|t| t.as_ref().is_some_and(holds_param));
+        let found = defs.find(k, &types, body.scope, &mut Vec::new());
+        let i = match found {
+            super::traits::Found::Yes(_, super::traits::By::Impl(i, _)) => {
+                // When open, only expand the impl's predicate if no other impl
+                // can specialize it at a concrete instantiation.
+                let specialized = open && {
+                    let mut stack = Vec::new();
+                    defs.impls_of[k]
+                        .iter()
+                        .any(|&other| other != i && defs.more_specific(other, i, &mut stack))
+                };
+                if specialized {
+                    let mut builder = self.builder(body, facts, true);
+                    let mut lin = builder.variable(Key::Atom(name));
+                    return Some(if holds {
+                        lin.constant = -1;
+                        at_least_zero(lin)
+                    } else {
+                        at_least_zero(lin.negated()?)
+                    });
+                }
+                i
+            }
+            _ if open => {
+                let mut builder = self.builder(body, facts, true);
+                let mut lin = builder.variable(Key::Atom(name));
+                return Some(if holds {
+                    lin.constant = -1;
+                    at_least_zero(lin)
+                } else {
+                    at_least_zero(lin.negated()?)
+                });
+            }
+            _ => return None,
         };
         let info = defs.impls[i].as_ref()?;
         let place = info.fns[fi]?;
@@ -1604,26 +1682,30 @@ impl<'a> Checker<'a> {
         let [Stmt::Expr(inner)] = def.body.as_slice() else {
             return None;
         };
-        // A body that is `true` or `false` says the same for every type.
-        let constant =
-            matches!(inner, Expr::Name { name, .. } if name == "true" || name == "false");
-        if !def.effects.is_empty()
-            || !def.generics.is_empty()
-            || !(info.scope.names.is_empty() || constant)
-            || def.result.is_none()
-        {
+        if !def.effects.is_empty() || !def.generics.is_empty() || def.result.is_none() {
             return None;
         }
-        let named: HashMap<String, Lin> = (sums.into_iter())
+        let mut named: HashMap<String, Lin> = (sums.into_iter())
             .filter_map(|(place, sum)| Some((def.params.get(place)?.name.clone(), sum)))
+            .collect();
+        for (place, size) in sizes {
+            if let Some(p) = def.params.get(place) {
+                named.insert(format!("{}.size", p.name), size);
+            }
+        }
+        let named_places: HashMap<String, String> = (arg_places.into_iter())
+            .filter_map(|(place, path)| Some((def.params.get(place)?.name.clone(), path)))
+            .collect();
+        let named_paths: HashMap<String, String> = (arg_paths.into_iter())
+            .filter_map(|(place, path)| Some((def.params.get(place)?.name.clone(), path)))
             .collect();
         let outer = (
             facts.subst.replace(named),
             facts.args.replace(HashMap::new()),
         );
         let sibling = facts.sibling.take();
-        let texts = facts.paths.replace(HashMap::new());
-        let places = facts.places.replace(HashMap::new());
+        let texts = facts.paths.replace(named_paths);
+        let places = facts.places.replace(named_places);
         facts.depth += 1;
         let said = self.said_in(body, facts, inner, holds, exact);
         facts.depth -= 1;
