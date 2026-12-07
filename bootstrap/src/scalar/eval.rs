@@ -1771,6 +1771,17 @@ impl Machine<'_> {
                         };
                         return Err(Ended(status as u8));
                     }
+                    Op::System {
+                        call: System::MmioWriteU8 | System::MmioWriteU32,
+                        ..
+                    } => Vec::new(),
+                    Op::System {
+                        call: System::MmioReadU8 | System::MmioReadU32,
+                        ..
+                    } => vec![Word::Int(0)],
+                    Op::System {
+                        call: System::Halt, ..
+                    } => return Err(Ended(0)),
                     // A failure ends the program unless the poll that is running
                     // the task catches it, which `failed` tells.
                     Op::System {

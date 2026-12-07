@@ -814,7 +814,11 @@ fn every_target_but_one_builds_a_program_that_carries_fs_and_that_one_refuses_it
             refused.push(target);
         }
     }
-    assert_eq!(refused.len(), 1, "{refused:?}");
+    let expected = Target::ALL
+        .iter()
+        .filter(|t| !t.is_machine_code() || t.is_freestanding())
+        .count();
+    assert_eq!(refused.len(), expected, "{refused:?}");
 }
 
 fn a_program_that_carries_no_fs_asks_the_kernel_for_no_call_of_files() {

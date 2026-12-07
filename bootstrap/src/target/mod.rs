@@ -1,6 +1,7 @@
 //! The targets the compiler builds for. Each target turns the program into
 //! the bytes of an executable.
 
+mod aarch64_none;
 pub mod alloc;
 mod arm64;
 mod branch;
@@ -345,6 +346,7 @@ targets! {
     WindowsX64 => "windows_x64",
     WindowsArm64 => "windows_arm64",
     Wasm => "wasm",
+    Aarch64None => "aarch64-none",
 }
 
 impl Target {
@@ -380,9 +382,11 @@ impl Target {
     /// without `.smith`, is `stem`.
     pub fn executable_name(self, stem: &str) -> String {
         match self {
-            Target::LinuxX64 | Target::MacosArm64 | Target::LinuxArm64 | Target::MacosX64 => {
-                stem.to_string()
-            }
+            Target::LinuxX64
+            | Target::MacosArm64
+            | Target::LinuxArm64
+            | Target::MacosX64
+            | Target::Aarch64None => stem.to_string(),
             Target::WindowsX64 | Target::WindowsArm64 => format!("{stem}.exe"),
             Target::Wasm => format!("{stem}.wasm"),
         }
@@ -414,10 +418,19 @@ impl Target {
                 self.name()
             );
         }
-        if self == Target::Wasm && program.reads() {
-            panic!("wasm does not read standard input yet: the program calls input");
+        if !self.is_freestanding() && program.asks_for_hardware() {
+            panic!(
+                "{} does not build bare-metal hardware operations: the program carries hardware",
+                self.name()
+            );
         }
-        if self == Target::Wasm && program.asks_the_files() {
+        if (self == Target::Wasm || self.is_freestanding()) && program.reads() {
+            panic!(
+                "{} does not read standard input yet: the program calls input",
+                self.name()
+            );
+        }
+        if (self == Target::Wasm || self.is_freestanding()) && program.asks_the_files() {
             panic!(
                 "{} does not build files yet: the program carries fs",
                 self.name()
@@ -449,7 +462,13 @@ impl Target {
             Target::LinuxArm64 => linux_arm64::emit(program),
             Target::WindowsArm64 => windows_arm64::emit(program),
             Target::Wasm => wasm::emit(program),
+            Target::Aarch64None => aarch64_none::emit(program),
         }
+    }
+
+    /// Whether the target is freestanding (bare-metal, with no host operating system).
+    pub fn is_freestanding(self) -> bool {
+        matches!(self, Target::Aarch64None)
     }
 
     /// Whether the target builds a function that has a float.
@@ -461,7 +480,8 @@ impl Target {
             | Target::MacosArm64
             | Target::LinuxArm64
             | Target::WindowsArm64
-            | Target::Wasm => true,
+            | Target::Wasm
+            | Target::Aarch64None => true,
         }
     }
 
@@ -474,7 +494,8 @@ impl Target {
             | Target::WindowsX64
             | Target::MacosArm64
             | Target::LinuxArm64
-            | Target::WindowsArm64 => true,
+            | Target::WindowsArm64
+            | Target::Aarch64None => true,
             Target::Wasm => false,
         }
     }
@@ -488,7 +509,8 @@ impl Target {
             | Target::LinuxArm64
             | Target::MacosX64
             | Target::WindowsX64
-            | Target::WindowsArm64 => true,
+            | Target::WindowsArm64
+            | Target::Aarch64None => true,
             Target::Wasm => false,
         }
     }
@@ -504,7 +526,8 @@ impl Target {
             | Target::LinuxArm64
             | Target::MacosX64
             | Target::WindowsX64
-            | Target::WindowsArm64 => Vec::new(),
+            | Target::WindowsArm64
+            | Target::Aarch64None => Vec::new(),
             Target::Wasm => vec![(
                 "js",
                 wasm_host::script(&wasm::imports(program)).into_bytes(),

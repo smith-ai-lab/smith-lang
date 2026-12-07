@@ -407,6 +407,16 @@ pub enum System {
     /// left as the landing found it. Nothing follows it, and the block it is in
     /// returns, for the form's sake.
     Resume,
+    /// Volatile 8-bit MMIO store to a physical address (u64, u8) -> ().
+    MmioWriteU8,
+    /// Volatile 8-bit MMIO load from a physical address (u64) -> u8.
+    MmioReadU8,
+    /// Volatile 32-bit MMIO store to a physical address (u64, u32) -> ().
+    MmioWriteU32,
+    /// Volatile 32-bit MMIO load from a physical address (u64) -> u32.
+    MmioReadU32,
+    /// Halts or powers off the CPU/machine cleanly () -> ().
+    Halt,
 }
 
 /// The calls of the kernel that a program asks for with `System::Raw`, each
@@ -1341,6 +1351,24 @@ impl Program {
                 i.op,
                 Op::System {
                     call: System::Entropy,
+                    ..
+                }
+            )
+        })
+    }
+
+    /// Whether the program asks the target for bare-metal hardware operations.
+    pub fn asks_for_hardware(&self) -> bool {
+        let instructions = self.functions.iter().flat_map(|f| &f.blocks);
+        instructions.flat_map(|b| &b.instructions).any(|i| {
+            matches!(
+                i.op,
+                Op::System {
+                    call: System::MmioWriteU8
+                        | System::MmioReadU8
+                        | System::MmioWriteU32
+                        | System::MmioReadU32
+                        | System::Halt,
                     ..
                 }
             )

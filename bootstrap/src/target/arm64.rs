@@ -33,7 +33,7 @@ const X15: u32 = 15;
 const X29: u32 = 29;
 /// Kept for the chip: the two registers an instruction works in, and where a
 /// value that breaks a circle of copies waits.
-const X16: u32 = 16;
+pub const X16: u32 = 16;
 const X17: u32 = 17;
 
 /// The registers that hold values, in the order the allocator numbers them:
@@ -857,6 +857,10 @@ pub trait System {
     fn exit(asm: &mut Asm, status: u16) {
         asm.mov_w(X0, status);
         Self::end(asm);
+    }
+    /// Halts or powers off the CPU cleanly.
+    fn halt(asm: &mut Asm) {
+        Self::exit(asm, 0);
     }
     /// Asks the system for memory for the number of bytes in x1, which is
     /// not 0, leaves its address in x0, and branches to `fail` if the system
@@ -2632,6 +2636,65 @@ impl<S: System> Writer<'_, S> {
             } => {
                 self.read_into(asm, X0, args[0]);
                 S::end(asm);
+            }
+            Op::System {
+                call: Call::MmioWriteU8,
+                args,
+            } => {
+                let moves: Vec<Move<Loc>> = (args.iter().zip([X0, X1]))
+                    .map(|(arg, to)| Move {
+                        to: Loc::Register(to),
+                        from: self.loc(arg),
+                        width: self.width(*arg),
+                    })
+                    .collect();
+                self.run(asm, &moves);
+                // strb w1, [x0]; dsb sy
+                asm.word(0x3900_0000 | X0 << 5 | X1);
+                asm.word(0xd503_3f9f);
+            }
+            Op::System {
+                call: Call::MmioReadU8,
+                args,
+            } => {
+                self.read_into(asm, X0, args[0]);
+                // dsb sy; ldrb w0, [x0]; dsb sy
+                asm.word(0xd503_3f9f);
+                asm.word(0x3940_0000 | X0 << 5 | X0);
+                asm.word(0xd503_3f9f);
+                self.finish(asm, results[0], X0, true);
+            }
+            Op::System {
+                call: Call::MmioWriteU32,
+                args,
+            } => {
+                let moves: Vec<Move<Loc>> = (args.iter().zip([X0, X1]))
+                    .map(|(arg, to)| Move {
+                        to: Loc::Register(to),
+                        from: self.loc(arg),
+                        width: self.width(*arg),
+                    })
+                    .collect();
+                self.run(asm, &moves);
+                // str w1, [x0]; dsb sy
+                asm.word(0xb900_0000 | X0 << 5 | X1);
+                asm.word(0xd503_3f9f);
+            }
+            Op::System {
+                call: Call::MmioReadU32,
+                args,
+            } => {
+                self.read_into(asm, X0, args[0]);
+                // dsb sy; ldr w0, [x0]; dsb sy
+                asm.word(0xd503_3f9f);
+                asm.word(0xb940_0000 | X0 << 5 | X0);
+                asm.word(0xd503_3f9f);
+                self.finish(asm, results[0], X0, true);
+            }
+            Op::System {
+                call: Call::Halt, ..
+            } => {
+                S::halt(asm);
             }
             // A failure goes back to the poll that runs the task when the program
             // has one, and otherwise ends the program, as a refused request for
