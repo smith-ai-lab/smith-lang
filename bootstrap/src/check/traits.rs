@@ -1619,14 +1619,35 @@ impl<'a> Defs<'a> {
         true
     }
 
-    /// Whether impl `a` is for fewer types than impl `b`: `b` stands for `a`
-    /// (both its type pattern and its bounds), and `a` does not stand for `b`.
+    /// Whether impl `of_idx`'s non-`out` type pattern unifies with `for_idx`'s.
+    fn type_stands(&self, of_idx: usize, for_idx: usize) -> bool {
+        let (Some(of), Some(for_)) = (&self.impls[of_idx], &self.impls[for_idx]) else {
+            return false;
+        };
+        let mut sol = vec![None; of.scope.names.len()];
+        (of.args.iter().zip(&for_.args))
+            .zip(&self.outs[of.of])
+            .filter(|(_, out)| !**out)
+            .all(|((pattern, given), _)| unify(pattern, given, &mut sol))
+    }
+
+    /// Whether impl `a` is for fewer types than impl `b`: either `b`'s type
+    /// pattern strictly stands for `a`'s, or both have equally general type
+    /// patterns and `b`'s bounds are strictly implied by `a`'s.
     pub(super) fn more_specific(
         &self,
         a: usize,
         b: usize,
         stack: &mut Vec<(usize, Vec<Ty>)>,
     ) -> bool {
+        let b_covers_a = self.type_stands(b, a);
+        let a_covers_b = self.type_stands(a, b);
+        if b_covers_a && !a_covers_b {
+            return true;
+        }
+        if !b_covers_a || !a_covers_b {
+            return false;
+        }
         self.impl_stands_for(b, a, stack) && !self.impl_stands_for(a, b, stack)
     }
 
