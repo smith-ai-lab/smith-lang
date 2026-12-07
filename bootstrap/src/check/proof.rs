@@ -4010,10 +4010,24 @@ impl<'a> Checker<'a> {
         }
         let constructed: Option<(&str, Option<&Expr>)> = match e {
             Expr::Case { name, payload, .. } => Some((name.as_str(), payload.as_deref())),
-            Expr::Call(c) if c.qualifier.is_some() => {
+            Expr::Call(c)
+                if c.through.is_none()
+                    && c.args.len() <= 1
+                    && c.args.iter().all(|a| a.name.is_none())
+                    && let Some((q, pos)) = &c.qualifier
+                    && !body.names.iter().any(|(n, _)| n == q)
+                    && self.defs.enum_at(*pos, q) == Some(enum_id) =>
+            {
                 Some((c.callee.as_str(), c.args.first().map(|a| &a.value)))
             }
-            Expr::Field { name, .. } => Some((name.as_str(), None)),
+            Expr::Field { of, name, .. }
+                if !self.types.contains_key(&addr(of.as_ref()))
+                    && let Expr::Name { name: q, pos } = of.as_ref()
+                    && !body.names.iter().any(|(n, _)| n == q)
+                    && self.defs.enum_at(*pos, q) == Some(enum_id) =>
+            {
+                Some((name.as_str(), None))
+            }
             _ => None,
         };
         let mut facts = std::mem::take(&mut body.facts);
@@ -4041,49 +4055,69 @@ impl<'a> Checker<'a> {
                 let mark = facts.mark();
                 let outer = body.names.len();
                 let mut pairs: Vec<(&str, &Expr, Ty)> = Vec::new();
-                if let Pattern::Case {
-                    inner: Some(inner), ..
-                } = &arm.pattern
-                    && let (Some(expr), Some(ty)) = (payload, case_ty)
-                {
-                    match_pattern_expr(inner, expr, &ty, &mut pairs);
-                }
-                for (pat_name, val_expr, ty) in pairs {
-                    if pat_name == "_" {
-                        continue;
+                let matched = match &arm.pattern {
+                    Pattern::Case {
+                        inner: Some(inner), ..
+                    } => match (payload, case_ty) {
+                        (Some(expr), Some(ty)) => match_pattern_expr(inner, expr, &ty, &mut pairs),
+                        _ => false,
+                    },
+                    Pattern::Case { inner: None, .. } => true,
+                    Pattern::Bind { name, .. } => {
+                        if name != "_" {
+                            body.names
+                                .push((name.clone(), Ty::Enum(enum_id, enum_args.to_vec())));
+                        }
+                        true
                     }
-                    let at = body.names.len();
-                    let val_lin = match &ty {
-                        Ty::Int(_) => {
-                            let mut builder = self.builder(body, &mut facts, true);
-                            builder.lin(val_expr).filter(|_| !builder.overflow)
-                        }
-                        Ty::Text | Ty::List(_) | Ty::Slice(_) => {
-                            let mut builder = self.builder(body, &mut facts, true);
-                            builder.list_size(val_expr).filter(|_| !builder.overflow)
-                        }
-                        _ => None,
-                    };
-                    body.names.push((pat_name.to_string(), ty.clone()));
-                    if let Some(val_lin) = val_lin {
-                        let id = match &ty {
-                            Ty::Int(t) => Some(facts.id(Key::Name(at, t.min(), t.max()))),
-                            Ty::Text | Ty::List(_) | Ty::Slice(_) => {
-                                Some(facts.id(Key::Field(format!("{at}.size"), 0, MAX_SIZE)))
+                    _ => false,
+                };
+                let ok = if matched {
+                    // Evaluate every payload expression in the outer scope before
+                    // pushing any pattern bindings, so an earlier binder cannot
+                    // shadow a local referenced in a later tuple element.
+                    let bound: Vec<(&str, Ty, Option<Lin>)> = pairs
+                        .into_iter()
+                        .filter(|(pat_name, _, _)| *pat_name != "_")
+                        .map(|(pat_name, val_expr, ty)| {
+                            let val_lin = match &ty {
+                                Ty::Int(_) => {
+                                    let mut builder = self.builder(body, &mut facts, true);
+                                    builder.lin(val_expr).filter(|_| !builder.overflow)
+                                }
+                                Ty::Text | Ty::List(_) | Ty::Slice(_) => {
+                                    let mut builder = self.builder(body, &mut facts, true);
+                                    builder.list_size(val_expr).filter(|_| !builder.overflow)
+                                }
+                                _ => None,
+                            };
+                            (pat_name, ty, val_lin)
+                        })
+                        .collect();
+                    for (pat_name, ty, val_lin) in bound {
+                        let at = body.names.len();
+                        body.names.push((pat_name.to_string(), ty.clone()));
+                        if let Some(val_lin) = val_lin {
+                            let id = match &ty {
+                                Ty::Int(t) => Some(facts.id(Key::Name(at, t.min(), t.max()))),
+                                Ty::Text | Ty::List(_) | Ty::Slice(_) => {
+                                    Some(facts.id(Key::Field(format!("{at}.size"), 0, MAX_SIZE)))
+                                }
+                                _ => None,
+                            };
+                            if let Some(id) = id
+                                && let Some(same) = self.equal(body, &mut facts, id, &val_lin)
+                            {
+                                facts.known.push(same);
                             }
-                            _ => None,
-                        };
-                        if let Some(id) = id
-                            && let Some(same) = self.equal(body, &mut facts, id, &val_lin)
-                        {
-                            facts.known.push(same);
                         }
                     }
-                }
-                let said = self.said(body, &mut facts, arm_body, true);
-                let ok = said
-                    .as_ref()
-                    .is_some_and(|g| proves(&background(&facts, std::iter::once(g)), g));
+                    let said = self.said(body, &mut facts, arm_body, true);
+                    said.as_ref()
+                        .is_some_and(|g| proves(&background(&facts, std::iter::once(g)), g))
+                } else {
+                    false
+                };
                 body.names.truncate(outer);
                 facts.reset(&mark);
                 ok
@@ -4275,22 +4309,33 @@ fn pattern_binds_ty(defs: &super::Defs, ty: &Ty, pat: &Pattern, out: &mut Vec<(S
 }
 
 /// Pairs pattern bindings in `pat` against value expressions in `expr` with `ty`.
+/// Returns `false` if `pat` does not structurally match `expr`.
 fn match_pattern_expr<'p>(
     pat: &'p Pattern,
     expr: &'p Expr,
     ty: &Ty,
     out: &mut Vec<(&'p str, &'p Expr, Ty)>,
-) {
+) -> bool {
     match pat {
-        Pattern::Bind { name, .. } => out.push((name.as_str(), expr, ty.clone())),
+        Pattern::Bind { name, .. } => {
+            out.push((name.as_str(), expr, ty.clone()));
+            true
+        }
         Pattern::Tuple { items, .. } => {
-            if let (Expr::Tuple { items: exprs, .. }, Ty::Tuple(tys)) = (expr, ty) {
-                for ((p, e), t) in items.iter().zip(exprs).zip(tys) {
-                    match_pattern_expr(p, e, t, out);
-                }
+            if let (Expr::Tuple { items: exprs, .. }, Ty::Tuple(tys)) = (expr, ty)
+                && items.len() == exprs.len()
+                && items.len() == tys.len()
+            {
+                items
+                    .iter()
+                    .zip(exprs)
+                    .zip(tys)
+                    .all(|((p, e), t)| match_pattern_expr(p, e, t, out))
+            } else {
+                false
             }
         }
-        _ => {}
+        _ => false,
     }
 }
 
