@@ -375,6 +375,25 @@ fn main() <Console> {
             "temporary build report should be cleaned up after smith boot"
         );
 
+        // 3a. Running `smith boot` from a subdirectory resolves `main.smith` at the project root.
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).expect("create subdirectory");
+        let sub_boot = smith(&sub, &["boot"]);
+        assert!(
+            sub_boot.status.success(),
+            "smith boot from subdirectory failed: {}",
+            stderr(&sub_boot)
+        );
+        let sub_boot_out = String::from_utf8_lossy(&sub_boot.stdout);
+        assert!(
+            sub_boot_out.contains(&format!("built:{}:", freestanding.name())),
+            "expected built target in subdirectory stdout, got: {sub_boot_out}"
+        );
+        assert!(
+            !sub.join(".smith-build-report").exists(),
+            "temporary build report in subdirectory should be cleaned up"
+        );
+
         // 3b. `build(package, target: ...)` overrides `package.target`.
         let host_case = host.case_name();
         let override_dir = project(
@@ -497,4 +516,32 @@ pub fn try_build() -> Result[(), str] <Console, Fs, Alloc> {
     );
     let str_built = smith(&str_bad, &["build"]);
     assert!(!str_built.status.success(), "string target must be rejected");
+
+    // 6. Module-qualified `project.Package` / `project.Target.<case>` and aliased `p.Package` / `p.Target.<case>`.
+    for (dir_name, use_line, qual) in [
+        ("qual-target", "use std.project", "project"),
+        ("alias-target", "use std.project as p", "p"),
+    ] {
+        let qual_dir = project(
+            dir_name,
+            &[
+                (
+                    "project.smith",
+                    &format!(
+                        "{use_line}\n\npackage = {qual}.Package(name: \"{dir_name}\", target: {qual}.Target.{freestanding_case})\n"
+                    ),
+                ),
+                ("main.smith", main_smith),
+            ],
+        );
+        let qual_built = smith(&qual_dir, &["build"]);
+        assert!(
+            qual_built.status.success(),
+            "qualified {qual}.Package / {qual}.Target.{freestanding_case} build failed: {}",
+            stderr(&qual_built)
+        );
+        let elf = std::fs::read(qual_dir.join(dir_name)).expect("qualified ELF output");
+        assert!(elf.len() >= 20 && &elf[0..4] == b"\x7fELF", "not an ELF");
+        assert_eq!(u16::from_le_bytes([elf[18], elf[19]]), 183);
+    }
 }

@@ -65,8 +65,9 @@ fn target_cases_list() -> String {
     names.join(", ")
 }
 
-/// Decodes a `Target` enum expression (`.aarch64_none` or `Target.aarch64_none`)
-/// into `Ok(None)` for `.host` or `Ok(Some(target))` for a concrete target.
+/// Decodes a `Target` enum expression (`.aarch64_none`, `Target.aarch64_none`,
+/// or `project.Target.aarch64_none`) into `Ok(None)` for `.host` or `Ok(Some(target))`
+/// for a concrete target.
 fn decode_target_expr(expr: &Expr) -> Result<Option<Target>, String> {
     let case = match expr {
         Expr::Case {
@@ -77,7 +78,14 @@ fn decode_target_expr(expr: &Expr) -> Result<Option<Target>, String> {
         Expr::Field { of, name, .. } => match of.as_ref() {
             Expr::Name {
                 name: enum_name, ..
-            } if enum_name == "Target" => Some(name.as_str()),
+            } if enum_name == "Target" || enum_name == "Target@std.project" => Some(name.as_str()),
+            Expr::Field {
+                of: qual,
+                name: enum_name,
+                ..
+            } if matches!(qual.as_ref(), Expr::Name { .. }) && enum_name == "Target" => {
+                Some(name.as_str())
+            }
             _ => None,
         },
         _ => None,
@@ -116,7 +124,7 @@ fn package_fields(file: &parser::File) -> (Option<String>, Option<&Expr>) {
     let Some(Expr::Call(call)) = value_expr else {
         return (None, None);
     };
-    if call.callee != "Package" {
+    if call.callee != "Package" && call.callee != "Package@std.project" {
         return (None, None);
     }
     let mut name = None;
