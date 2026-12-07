@@ -1,0 +1,8 @@
+use calc (serve)
+use std.console (Console)
+use std.mcp (stdio)
+
+fn main() <Console, Alloc> {
+  with stdio()
+  serve()
+}

@@ -1,5 +1,5 @@
 //! CI verification of every project under `examples/`:
-//! `web`, `triangle`, `linear-regression`, `cli`, and `os`.
+//! `web`, `triangle`, `linear-regression`, `cli`, `os`, and `mcp`.
 //!
 //! Each example is copied into a scratch folder and verified with `smith check`,
 //! `smith build`, and `smith test` (plus live QEMU boot for `examples/os` when
@@ -29,6 +29,7 @@ pub const ONCE: &[Test] = &[
         "example_os_checks_builds_passes_tests_and_boots_in_qemu",
         example_os,
     ),
+    ("example_mcp_checks_builds_and_passes_tests", example_mcp),
 ];
 
 fn copy_example(name: &str) -> PathBuf {
@@ -200,3 +201,48 @@ fn example_os() {
 
     assert_smith_ok(&dir, &["build", "boot"]);
 }
+
+fn example_mcp() {
+    let dir = copy_example("mcp");
+    assert_smith_ok(&dir, &["check"]);
+    let test_out = assert_smith_ok(&dir, &["test"]);
+    assert!(
+        test_out.contains("passed calc_test.smith test_discover_and_list_tools"),
+        "unexpected test output:\n{test_out}"
+    );
+    assert!(
+        test_out.contains("passed calc_test.smith test_call_tools_success_and_error"),
+        "unexpected test output:\n{test_out}"
+    );
+    assert_smith_ok(&dir, &["build", "local"]);
+
+    if let Some(target) = Target::host() {
+        let exe = dir.join(target.executable_name("mcp"));
+        let meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}";
+        let input = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{{{meta}}}}}\n\
+             {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"divide\",\"arguments\":{{\"a\":6,\"b\":3}},{meta}}}}}\n"
+        );
+        let ran =
+            clock::output_within_given(&mut Command::new(&exe), input.as_bytes(), true).unwrap();
+        assert!(
+            ran.status.success(),
+            "mcp local binary failed: {}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&ran.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 2, "expected 2 JSON-RPC lines, got:\n{stdout}");
+        assert!(
+            lines[0].contains("\"name\":\"add\"") && lines[0].contains("\"name\":\"divide\""),
+            "unexpected tools/list response:\n{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("\"structuredContent\":2"),
+            "unexpected tools/call response:\n{}",
+            lines[1]
+        );
+    }
+}
+

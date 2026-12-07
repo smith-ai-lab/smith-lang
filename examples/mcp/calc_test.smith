@@ -1,0 +1,99 @@
+use calc (serve)
+use std.console (Console)
+use std.int (wrapping_add)
+use std.list (push)
+use std.mcp (stdio)
+use std.test (Failed, expect)
+use std.text (split_once)
+
+fn scripted[T](lines: List[str], body: fn() -> T <Console>) -> (T, List[str]) <Alloc> {
+  mut next: u64 = 0
+  mut printed: List[str] = []
+  result = Console(
+    print: fn(text, _end, _to) {
+      push(mut printed, text)
+    },
+    input: fn(_prompt) {
+      mut found: Option[str] = .none
+      loop i in 0..lines.size {
+        if i == next { found = .some(lines[i]) }
+      }
+      next = wrapping_add(next, 1)
+      found
+    },
+    body: body,
+  )
+  (result, printed)
+}
+
+fn run_session(lines: List[str]) -> ((), List[str]) <Alloc> {
+  with scripted(lines)
+  with stdio()
+  serve()
+}
+
+fn contains(haystack: str, needle: str) -> bool {
+  match split_once(haystack, needle) {
+    .some(_parts) { true }
+    .none { false }
+  }
+}
+
+fn meta() -> str {
+  "\"_meta\":\{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":\{\}\}"
+}
+
+fn test_discover_and_list_tools() -> Result[(), Failed] <Alloc> {
+  m = meta()
+  (_done, replies) = run_session([
+    "\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":\{{m}\}\}",
+    "\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":\{{m}\}\}",
+    "\{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"\}",
+  ])
+  if replies.size != 2 {
+    return expect { replies.size == 2 }
+  }
+
+  discover = replies[0]
+  try expect { contains(discover, "\"name\":\"calc\"") }
+  try expect { contains(discover, "\"tools\"") }
+
+  listed = replies[1]
+  try expect { contains(listed, "\"name\":\"add\"") }
+  try expect { contains(listed, "Adds two whole numbers.") }
+  try expect { contains(listed, "\"name\":\"divide\"") }
+  try expect { contains(listed, "Divides one whole number by another.") }
+  try expect { contains(listed, "The number that is divided.") }
+  try expect { contains(listed, "The number it is divided by.") }
+  try expect { contains(listed, "\"inputSchema\"") }
+  expect { contains(listed, "\"type\":\"integer\"") }
+}
+
+fn test_call_tools_success_and_error() -> Result[(), Failed] <Alloc> {
+  m = meta()
+  (_done, replies) = run_session([
+    "\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":\{\"name\":\"add\",\"arguments\":\{\"a\":2,\"b\":3\},{m}\}\}",
+    "\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":\{\"name\":\"divide\",\"arguments\":\{\"a\":6,\"b\":3\},{m}\}\}",
+    "\{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":\{\"name\":\"divide\",\"arguments\":\{\"a\":6,\"b\":0\},{m}\}\}",
+    "\{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":\{\"name\":\"divide\",\"arguments\":\{\"a\":-9223372036854775808,\"b\":-1\},{m}\}\}",
+  ])
+  if replies.size != 4 {
+    return expect { replies.size == 4 }
+  }
+
+  added = replies[0]
+  try expect { contains(added, "\"structuredContent\":5") }
+  try expect { not contains(added, "\"isError\":true") }
+
+  divided = replies[1]
+  try expect { contains(divided, "\"structuredContent\":2") }
+  try expect { not contains(divided, "\"isError\":true") }
+
+  zero_err = replies[2]
+  try expect { contains(zero_err, "\"isError\":true") }
+  try expect { contains(zero_err, "b is zero") }
+
+  overflow_err = replies[3]
+  try expect { contains(overflow_err, "\"isError\":true") }
+  expect { contains(overflow_err, "the quotient does not fit") }
+}
