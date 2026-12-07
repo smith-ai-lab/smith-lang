@@ -20,6 +20,14 @@ pub const ONCE: &[Test] = &[
         "a_run_of_many_tests_asks_the_system_for_the_memory_of_a_run_of_a_few",
         a_run_of_many_tests_asks_the_system_for_the_memory_of_a_run_of_a_few,
     ),
+    (
+        "private_item_in_main_is_refused_when_imported_by_test",
+        private_item_in_main_is_refused_when_imported_by_test,
+    ),
+    (
+        "non_test_module_importing_main_is_still_refused",
+        non_test_module_importing_main_is_still_refused,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -42,6 +50,14 @@ pub const MACHINE: &[Test] = &[
     (
         "every_project_ends_with_status_0_when_its_tests_pass_and_1_when_one_fails",
         every_project_ends_with_status_0_when_its_tests_pass_and_1_when_one_fails,
+    ),
+    (
+        "test_files_and_project_smith_may_import_pub_items_from_main",
+        test_files_and_project_smith_may_import_pub_items_from_main,
+    ),
+    (
+        "test_importing_pub_item_from_main_with_hardware_effect_or_result_main",
+        test_importing_pub_item_from_main_with_hardware_effect_or_result_main,
     ),
 ];
 
@@ -466,4 +482,147 @@ fn a_run_of_one_file_builds_only_what_it_reaches_and_a_mistake_elsewhere_is_not_
         assert!(stderr(&every).contains("lib/broken.smith:"), "{}", stderr(&every));
         assert_eq!(every.status.code(), Some(1), "{}", stderr(&every));
     });
+}
+
+/// A 3-file project (`project.smith`, `main.smith`, `main_test.smith`) where
+/// `main_test.smith` imports a `pub` function from `main.smith` passes
+/// `smith check`, `smith build`, `smith run`, and `smith test`, and
+/// `project.smith` may also import `pub` items from `main.smith` under
+/// `smith check`.
+fn test_files_and_project_smith_may_import_pub_items_from_main() {
+    let project_smith = "use std.project (Package)\n\npackage = Package(name: \"serving\")\n";
+    let main_smith = "use std.console (Console, print)\n\npub fn greeting() -> str { \"hello world\" }\n\nfn main() <Console> {\n  print(greeting())\n}\n";
+    let main_test = "use main (greeting)\nuse std.test (Failed, expect)\n\nfn test_greeting() -> Result[(), Failed] {\n  expect { greeting() == \"hello world\" }\n}\n";
+    let dir = project(
+        "three-file-main-test",
+        &[
+            ("project.smith".to_string(), project_smith.to_string()),
+            ("main.smith".to_string(), main_smith.to_string()),
+            ("main_test.smith".to_string(), main_test.to_string()),
+        ],
+    );
+    let checked = smith(&dir, &["check"]);
+    assert!(checked.status.success(), "{}", stderr(&checked));
+    let built = smith(&dir, &["build"]);
+    assert!(built.status.success(), "{}", stderr(&built));
+    let ran = smith(&dir, &["run"]);
+    assert!(ran.status.success(), "{}", stderr(&ran));
+    assert_eq!(stdout(&ran), "hello world\n");
+    let tested = smith(&dir, &["test"]);
+    assert!(tested.status.success(), "{}{}", stdout(&tested), stderr(&tested));
+    assert!(
+        stdout(&tested).contains("passed main_test.smith test_greeting"),
+        "{}",
+        stdout(&tested)
+    );
+
+    // `project.smith` importing a `pub` function from `main.smith` also passes
+    // `smith check`.
+    let project_importing_main = "use main (greeting)\nuse std.console (Console, print)\nuse std.project (Package)\n\npackage = Package(name: \"serving\")\n\npub fn greet() <Console> {\n  print(greeting())\n}\n";
+    let dir_project = project(
+        "project-imports-main",
+        &[
+            ("project.smith".to_string(), project_importing_main.to_string()),
+            ("main.smith".to_string(), main_smith.to_string()),
+            ("main_test.smith".to_string(), main_test.to_string()),
+        ],
+    );
+    let checked = smith(&dir_project, &["check"]);
+    assert!(checked.status.success(), "{}", stderr(&checked));
+}
+
+/// `main_test.smith` importing a `pub` function from `main.smith` passes
+/// `smith check` and `smith test` even when `main.smith`'s `fn main()` carries
+/// a target-specific effect like `<Hardware>` or returns a `Result`.
+fn test_importing_pub_item_from_main_with_hardware_effect_or_result_main() {
+    let main_test = "use main (greeting)\nuse std.test (Failed, expect)\n\nfn test_greeting() -> Result[(), Failed] {\n  expect { greeting() == \"hello world\" }\n}\n";
+
+    let main_hw = "use std.hw (Hardware, halt, mmio_write_u8)\n\npub fn greeting() -> str { \"hello world\" }\n\nfn main() <Hardware> {\n  if greeting().size > 0 {\n    mmio_write_u8(0, 1)\n  }\n  halt()\n}\n";
+    let dir_hw = project(
+        "main-hw-test",
+        &[
+            ("main.smith".to_string(), main_hw.to_string()),
+            ("main_test.smith".to_string(), main_test.to_string()),
+        ],
+    );
+    let checked = smith(&dir_hw, &["check"]);
+    assert!(checked.status.success(), "{}", stderr(&checked));
+    let tested = smith(&dir_hw, &["test"]);
+    assert!(tested.status.success(), "{}{}", stdout(&tested), stderr(&tested));
+    assert!(
+        stdout(&tested).contains("passed main_test.smith test_greeting"),
+        "{}",
+        stdout(&tested)
+    );
+
+    let main_result = "use std.console (Console, print)\n\npub fn greeting() -> str { \"hello world\" }\n\nfn main() -> Result[(), str] <Console> {\n  print(greeting())\n  .ok(())\n}\n";
+    let dir_result = project(
+        "main-result-test",
+        &[
+            ("main.smith".to_string(), main_result.to_string()),
+            ("main_test.smith".to_string(), main_test.to_string()),
+        ],
+    );
+    let checked = smith(&dir_result, &["check"]);
+    assert!(checked.status.success(), "{}", stderr(&checked));
+    let tested = smith(&dir_result, &["test"]);
+    assert!(tested.status.success(), "{}{}", stdout(&tested), stderr(&tested));
+    assert!(
+        stdout(&tested).contains("passed main_test.smith test_greeting"),
+        "{}",
+        stdout(&tested)
+    );
+}
+
+/// Private (non-`pub`) items in `main.smith` remain unimportable from
+/// `main_test.smith` under both `smith check` and `smith test`.
+fn private_item_in_main_is_refused_when_imported_by_test() {
+    let main_smith = "use std.console (Console, print)\n\nfn secret() -> str { \"hidden\" }\n\nfn main() <Console> {\n  print(secret())\n}\n";
+    let main_test = "use main (secret)\nuse std.test (Failed, expect)\n\nfn test_secret() -> Result[(), Failed] {\n  expect { secret() == \"hidden\" }\n}\n";
+    let dir = project(
+        "private-main-test",
+        &[
+            ("main.smith".to_string(), main_smith.to_string()),
+            ("main_test.smith".to_string(), main_test.to_string()),
+        ],
+    );
+    let checked = smith(&dir, &["check"]);
+    assert!(!checked.status.success());
+    assert!(stderr(&checked).contains("secret"), "{}", stderr(&checked));
+    let tested = smith(&dir, &["test"]);
+    assert!(!tested.status.success());
+    assert!(stderr(&tested).contains("secret"), "{}", stderr(&tested));
+}
+
+/// A non-test module (imported by `main.smith` or unreached) trying to import
+/// from `main.smith` is still refused.
+fn non_test_module_importing_main_is_still_refused() {
+    let main_smith = "use helper (run_helper)\nuse std.console (Console, print)\n\npub fn greeting() -> str { \"hello\" }\n\nfn main() <Console> {\n  print(run_helper())\n}\n";
+    let helper_smith = "use main (greeting)\n\npub fn run_helper() -> str { greeting() }\n";
+    let dir_cycle = project(
+        "non-test-cycle-main",
+        &[
+            ("main.smith".to_string(), main_smith.to_string()),
+            ("helper.smith".to_string(), helper_smith.to_string()),
+        ],
+    );
+    let checked = smith(&dir_cycle, &["check"]);
+    assert!(!checked.status.success());
+    assert!(stderr(&checked).contains("main"), "{}", stderr(&checked));
+    let built = smith(&dir_cycle, &["build"]);
+    assert!(!built.status.success());
+    assert!(stderr(&built).contains("main"), "{}", stderr(&built));
+
+    let main_plain = "use std.console (Console, print)\n\npub fn greeting() -> str { \"hello\" }\n\nfn main() <Console> {\n  print(greeting())\n}\n";
+    let stray_smith = "use main (greeting)\n\npub fn stray() -> str { greeting() }\n";
+    let dir_stray = project(
+        "non-test-stray-main",
+        &[
+            ("main.smith".to_string(), main_plain.to_string()),
+            ("stray.smith".to_string(), stray_smith.to_string()),
+        ],
+    );
+    let checked = smith(&dir_stray, &["check"]);
+    assert!(!checked.status.success());
+    assert!(stderr(&checked).contains("main"), "{}", stderr(&checked));
 }
