@@ -7,7 +7,7 @@ use super::*;
 use crate::parser::{Arg, ArithOp, Arm, Call, Expr, File, Form, Loop, Match, Part, Pattern, Stmt};
 
 /// Maximum evaluation steps for a single compile-time code function call.
-const MAX_STEPS: usize = 100_000;
+const MAX_STEPS: usize = 1_000_000;
 
 /// Maximum call recursion depth for compile-time code function evaluation.
 const MAX_DEPTH: usize = 256;

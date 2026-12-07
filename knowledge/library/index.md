@@ -10,6 +10,8 @@ The modules of the standard library, one file each, named for the module. A modu
 - [int.md](int.md): `std.int`, `narrow` and `clamp`, which take a value into the range expected, and arithmetic that wraps, for the ranges that fill a size.
 - [float.md](float.md): `std.float`, `sqrt`, `exp`, `ln`, `sin`, and `cos`, each rounded once, and `floor`, `ceil`, `trunc`, and `round`, which round a float to a whole number that is still a float.
 - [autodiff.md](autodiff.md): `std.autodiff`, with `grad` and `value_and_grad` for scalar reverse-mode automatic differentiation over `Code[T]`.
+- [nn.md](nn.md): `std.nn`, with fixed-size `Linear` and `Norm` layers, deterministic initialization, activations, and losses.
+- [optim.md](optim.md): `std.optim`, with generic fixed-size SGD (`sgd_step`, `Sgd[M]`) and `Adam[M]` / AdamW optimizers over arbitrary model structs.
 - [bits.md](bits.md): `std.bits`, the `Bits` trait, and its functions on the bits of a range that fills a size.
 - [map.md](map.md): `Map`, which finds a value by its key, kept in the order its entries were added, and the `Hash` trait a key needs.
 - [set.md](set.md): `Set`, which keeps distinct values in the order they were added and tests membership in constant time.

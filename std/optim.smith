@@ -1,0 +1,904 @@
+use std.float (sqrt)
+use std.int (wrapping_add)
+use std.list (push)
+
+// Stateful SGD optimizer holding fixed-size velocity matching model type `M`.
+pub struct Sgd[M] {
+  pub lr: f32
+  pub momentum: f32 = 0.0
+  pub weight_decay: f32 = 0.0
+  pub velocity: M
+}
+
+// Stateful Adam / AdamW optimizer holding fixed-size first and second moments
+// matching model type `M`, plus step count and bias-correction powers.
+pub struct Adam[M] {
+  pub lr: f32 = 0.001
+  pub beta1: f32 = 0.9
+  pub beta2: f32 = 0.999
+  pub eps: f32 = 0.00000001
+  pub weight_decay: f32 = 0.0
+  pub step: Nat = 0
+  pub beta1_pow: f32 = 1.0
+  pub beta2_pow: f32 = 1.0
+  pub m: M
+  pub v: M
+}
+
+// Scalar leaf helpers called by generated optimizer updates.
+fn sgd_step_leaf_f32(p: f32, g: f32, lr: f32) -> f32 {
+  p - lr * g
+}
+
+fn sgd_leaf_f32(p: f32, g: f32, v: f32, lr: f32, momentum: f32, wd: f32) -> (f32, f32) {
+  eff_g = g + wd * p
+  nv = momentum * v + eff_g
+  np = p - lr * nv
+  (nv, np)
+}
+
+fn adam_leaf_f32(
+  p: f32,
+  g: f32,
+  m: f32,
+  v: f32,
+  lr: f32,
+  b1: f32,
+  b2: f32,
+  eps: f32,
+  wd: f32,
+  bc1: f32,
+  bc2: f32,
+) -> (f32, f32, f32) {
+  nm = b1 * m + (1.0 - b1) * g
+  nv = b2 * v + (1.0 - b2) * g * g
+  m_hat = nm / bc1
+  v_hat = nv / bc2
+  np = p - lr * (m_hat / (sqrt(v_hat) + eps) + wd * p)
+  (nm, nv, np)
+}
+
+// Compile-time binding emitted while traversing a model type.
+enum OptBind {
+  single: (str, Code[()])
+  typed: (str, str, Code[()])
+  tuple: (List[str], Code[()])
+}
+
+struct OptGen {
+  next_tmp: Nat
+  binds: List[OptBind]
+}
+
+fn fresh_name(gen: mut OptGen, _ctx: Code[()]) -> str {
+  id = gen.next_tmp
+  if id < 1000000000 {
+    gen.next_tmp = id + 1
+  }
+  "__opt_t{id}"
+}
+
+fn wrap_binds(binds: List[OptBind], body: Code[()]) -> Code[()] {
+  mut acc = body
+  loop k in 0..binds.size {
+    idx = binds.size - 1 - k
+    acc = match binds[idx] {
+      .single((name, rhs)) { __code_bind(name, rhs, acc) }
+      .typed((name, ty, rhs)) { __code_bind_typed(name, ty, rhs, acc) }
+      .tuple((names, rhs)) { __code_bind_tuple(names, rhs, acc) }
+    }
+  }
+  acc
+}
+
+fn build_zeros_ty(ty: str, ctx: Code[()], fuel: Nat) -> Code[()]
+  decreases fuel
+{
+  if fuel == 0 {
+    return __code_error("`zeros_like` exceeded maximum type nesting depth")
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" or kind == "f64" {
+    return __code_lit_float("0.0")
+  }
+  if kind == "array" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 1 {
+      n = dims[0]
+      mut elems: List[Code[()]] = []
+      loop _ in 0..n {
+        push(mut elems, build_zeros_ty(elem_ty, ctx, fuel - 1))
+      }
+      return __code_array(elems)
+    }
+  }
+  if kind == "matrix" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 2 {
+      rows = dims[0]
+      cols = dims[1]
+      mut row_codes: List[Code[()]] = []
+      loop _ in 0..rows {
+        mut col_codes: List[Code[()]] = []
+        loop _ in 0..cols {
+          push(mut col_codes, build_zeros_ty(elem_ty, ctx, fuel - 1))
+        }
+        push(mut row_codes, __code_array(col_codes))
+      }
+      return __code_array(row_codes)
+    }
+  }
+  if kind == "struct" {
+    sname = __code_type_name(ty)
+    fields = __code_type_fields(ty)
+    mut pairs: List[(str, Code[()])] = []
+    loop i in 0..fields.size {
+      (fname, fty) = fields[i]
+      push(mut pairs, (fname, build_zeros_ty(fty, ctx, fuel - 1)))
+    }
+    return __code_struct(sname, pairs)
+  }
+  if kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut elems: List[Code[()]] = []
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      push(mut elems, build_zeros_ty(fty, ctx, fuel - 1))
+    }
+    return __code_tuple(elems)
+  }
+  __code_error("`zeros_like` supports floats, fixed-size arrays, tuples, and structs of floats")
+}
+
+// Constructs a zero-initialized value with the same fixed-size structure as `model`.
+pub fn zeros_like[M](model: Code[M]) -> Code[M] {
+  mc = __code_cast(model)
+  ty = __code_type(mc)
+  __code_cast(build_zeros_ty(ty, mc, 64))
+}
+
+fn build_sgd_step_ty(
+  ty: str,
+  p: Code[()],
+  g: Code[()],
+  lr: Code[()],
+  gen: mut OptGen,
+  fuel: Nat,
+) -> Code[()]
+  decreases fuel
+{
+  if fuel == 0 {
+    return __code_error("`sgd_step` exceeded maximum type nesting depth")
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" {
+    mut args: List[Code[()]] = []
+    push(mut args, p)
+    push(mut args, g)
+    push(mut args, lr)
+    return __code_call(__code_cast(code { sgd_step_leaf_f32 }), args)
+  }
+  if kind == "array" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 1 {
+      n = dims[0]
+      mut elems: List[Code[()]] = []
+      loop i in 0..n {
+        mut idxs: List[Code[()]] = []
+        push(mut idxs, __code_lit_int(i))
+        pe = __code_index(p, idxs)
+        mut gidxs: List[Code[()]] = []
+        push(mut gidxs, __code_lit_int(i))
+        ge = __code_index(g, gidxs)
+        step_el = build_sgd_step_ty(elem_ty, pe, ge, lr, mut gen, fuel - 1)
+        push(mut elems, step_el)
+      }
+      return __code_array(elems)
+    }
+  }
+  if kind == "matrix" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 2 {
+      rows = dims[0]
+      cols = dims[1]
+      mut row_codes: List[Code[()]] = []
+      loop r in 0..rows {
+        mut col_codes: List[Code[()]] = []
+        loop c in 0..cols {
+          mut pidxs: List[Code[()]] = []
+          push(mut pidxs, __code_lit_int(r))
+          push(mut pidxs, __code_lit_int(c))
+          pe = __code_index(p, pidxs)
+          mut gidxs: List[Code[()]] = []
+          push(mut gidxs, __code_lit_int(r))
+          push(mut gidxs, __code_lit_int(c))
+          ge = __code_index(g, gidxs)
+          step_el = build_sgd_step_ty(elem_ty, pe, ge, lr, mut gen, fuel - 1)
+          push(mut col_codes, step_el)
+        }
+        push(mut row_codes, __code_array(col_codes))
+      }
+      return __code_array(row_codes)
+    }
+  }
+  if kind == "struct" {
+    sname = __code_type_name(ty)
+    fields = __code_type_fields(ty)
+    mut pairs: List[(str, Code[()])] = []
+    loop i in 0..fields.size {
+      (fname, fty) = fields[i]
+      pf = __code_field(p, fname)
+      gf = __code_field(g, fname)
+      step_f = build_sgd_step_ty(fty, pf, gf, lr, mut gen, fuel - 1)
+      push(mut pairs, (fname, step_f))
+    }
+    return __code_struct(sname, pairs)
+  }
+  if kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut pnames: List[str] = []
+    mut gnames: List[str] = []
+    loop _ in 0..fields.size {
+      pn = fresh_name(mut gen, p)
+      gn = fresh_name(mut gen, g)
+      push(mut pnames, pn)
+      push(mut gnames, gn)
+    }
+    mut pbind: List[str] = []
+    mut gbind: List[str] = []
+    loop i in 0..pnames.size {
+      push(mut pbind, pnames[i])
+    }
+    loop i in 0..gnames.size {
+      push(mut gbind, gnames[i])
+    }
+    push(mut gen.binds, .tuple((pbind, p)))
+    push(mut gen.binds, .tuple((gbind, g)))
+    mut elems: List[Code[()]] = []
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      if i < pnames.size and i < gnames.size {
+        step_el = build_sgd_step_ty(
+          fty,
+          __code_var(pnames[i]),
+          __code_var(gnames[i]),
+          lr,
+          mut gen,
+          fuel - 1,
+        )
+        push(mut elems, step_el)
+      }
+    }
+    return __code_tuple(elems)
+  }
+  __code_error("`sgd_step` supports floats, fixed-size arrays, tuples, and structs of floats")
+}
+
+// Stateless gradient descent step: `model - lr * grad` over any model struct `M`.
+pub fn sgd_step[M](model: Code[M], grad: Code[M], lr: Code[f32]) -> Code[M] {
+  mc = __code_cast(model)
+  gc = __code_cast(grad)
+  lrc = __code_cast(lr)
+  ty = __code_type(mc)
+  mut gen = OptGen(next_tmp: 0, binds: [])
+  mname = fresh_name(mut gen, mc)
+  gname = fresh_name(mut gen, gc)
+  lrname = fresh_name(mut gen, lrc)
+  push(mut gen.binds, .single((mname, mc)))
+  push(mut gen.binds, .single((gname, gc)))
+  push(mut gen.binds, .typed((lrname, "f32", lrc)))
+  res = build_sgd_step_ty(ty, __code_var(mname), __code_var(gname), __code_var(lrname), mut gen, 64)
+  __code_cast(wrap_binds(gen.binds, res))
+}
+
+// Initializes a stateful `Sgd[M]` optimizer with zero velocity.
+pub fn init_sgd[M](
+  model: Code[M],
+  lr: Code[f32],
+  momentum: Code[f32],
+  weight_decay: Code[f32],
+) -> Code[Sgd[M]] {
+  vel: Code[M] = zeros_like(model)
+  code {
+    Sgd(
+      lr: run(lr),
+      momentum: run(momentum),
+      weight_decay: run(weight_decay),
+      velocity: run(vel),
+    )
+  }
+}
+
+fn build_sgd_update_ty(
+  ty: str,
+  p: Code[()],
+  g: Code[()],
+  v: Code[()],
+  lr: Code[()],
+  momentum: Code[()],
+  wd: Code[()],
+  gen: mut OptGen,
+  fuel: Nat,
+) -> (Code[()], Code[()])
+  decreases fuel
+{
+  if fuel == 0 {
+    err = __code_error("`sgd_update` exceeded maximum type nesting depth")
+    return (err, err)
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" {
+    mut args: List[Code[()]] = []
+    push(mut args, p)
+    push(mut args, g)
+    push(mut args, v)
+    push(mut args, lr)
+    push(mut args, momentum)
+    push(mut args, wd)
+    call_code = __code_call(__code_cast(code { sgd_leaf_f32 }), args)
+    vn = fresh_name(mut gen, p)
+    pn = fresh_name(mut gen, p)
+    mut pair_names: List[str] = []
+    push(mut pair_names, vn)
+    push(mut pair_names, pn)
+    push(mut gen.binds, .tuple((pair_names, call_code)))
+    return (__code_var(vn), __code_var(pn))
+  }
+  if kind == "array" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 1 {
+      n = dims[0]
+      mut velems: List[Code[()]] = []
+      mut pelems: List[Code[()]] = []
+      loop i in 0..n {
+        mut pidxs: List[Code[()]] = []
+        push(mut pidxs, __code_lit_int(i))
+        mut gidxs: List[Code[()]] = []
+        push(mut gidxs, __code_lit_int(i))
+        mut vidxs: List[Code[()]] = []
+        push(mut vidxs, __code_lit_int(i))
+        pair = build_sgd_update_ty(
+          elem_ty,
+          __code_index(p, pidxs),
+          __code_index(g, gidxs),
+          __code_index(v, vidxs),
+          lr,
+          momentum,
+          wd,
+          mut gen,
+          fuel - 1,
+        )
+        (nv, np) = pair
+        push(mut velems, nv)
+        push(mut pelems, np)
+      }
+      return (__code_array(velems), __code_array(pelems))
+    }
+  }
+  if kind == "matrix" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 2 {
+      rows = dims[0]
+      cols = dims[1]
+      mut vrows: List[Code[()]] = []
+      mut prows: List[Code[()]] = []
+      loop r in 0..rows {
+        mut vcols: List[Code[()]] = []
+        mut pcols: List[Code[()]] = []
+        loop c in 0..cols {
+          mut pidxs: List[Code[()]] = []
+          push(mut pidxs, __code_lit_int(r))
+          push(mut pidxs, __code_lit_int(c))
+          mut gidxs: List[Code[()]] = []
+          push(mut gidxs, __code_lit_int(r))
+          push(mut gidxs, __code_lit_int(c))
+          mut vidxs: List[Code[()]] = []
+          push(mut vidxs, __code_lit_int(r))
+          push(mut vidxs, __code_lit_int(c))
+          pair = build_sgd_update_ty(
+            elem_ty,
+            __code_index(p, pidxs),
+            __code_index(g, gidxs),
+            __code_index(v, vidxs),
+            lr,
+            momentum,
+            wd,
+            mut gen,
+            fuel - 1,
+          )
+          (nv, np) = pair
+          push(mut vcols, nv)
+          push(mut pcols, np)
+        }
+        push(mut vrows, __code_array(vcols))
+        push(mut prows, __code_array(pcols))
+      }
+      return (__code_array(vrows), __code_array(prows))
+    }
+  }
+  if kind == "struct" {
+    sname = __code_type_name(ty)
+    fields = __code_type_fields(ty)
+    mut vpairs: List[(str, Code[()])] = []
+    mut ppairs: List[(str, Code[()])] = []
+    loop i in 0..fields.size {
+      (fname, fty) = fields[i]
+      pair = build_sgd_update_ty(
+        fty,
+        __code_field(p, fname),
+        __code_field(g, fname),
+        __code_field(v, fname),
+        lr,
+        momentum,
+        wd,
+        mut gen,
+        fuel - 1,
+      )
+      (nv, np) = pair
+      push(mut vpairs, (fname, nv))
+      push(mut ppairs, (fname, np))
+    }
+    return (__code_struct(sname, vpairs), __code_struct(sname, ppairs))
+  }
+  if kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut pnames: List[str] = []
+    mut gnames: List[str] = []
+    mut vnames: List[str] = []
+    loop _ in 0..fields.size {
+      pn = fresh_name(mut gen, p)
+      gn = fresh_name(mut gen, g)
+      vn = fresh_name(mut gen, v)
+      push(mut pnames, pn)
+      push(mut gnames, gn)
+      push(mut vnames, vn)
+    }
+    mut pbind: List[str] = []
+    mut gbind: List[str] = []
+    mut vbind: List[str] = []
+    loop i in 0..pnames.size {
+      push(mut pbind, pnames[i])
+    }
+    loop i in 0..gnames.size {
+      push(mut gbind, gnames[i])
+    }
+    loop i in 0..vnames.size {
+      push(mut vbind, vnames[i])
+    }
+    push(mut gen.binds, .tuple((pbind, p)))
+    push(mut gen.binds, .tuple((gbind, g)))
+    push(mut gen.binds, .tuple((vbind, v)))
+    mut velems: List[Code[()]] = []
+    mut pelems: List[Code[()]] = []
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      if i < pnames.size and i < gnames.size and i < vnames.size {
+        pair = build_sgd_update_ty(
+          fty,
+          __code_var(pnames[i]),
+          __code_var(gnames[i]),
+          __code_var(vnames[i]),
+          lr,
+          momentum,
+          wd,
+          mut gen,
+          fuel - 1,
+        )
+        (nv, np) = pair
+        push(mut velems, nv)
+        push(mut pelems, np)
+      }
+    }
+    return (__code_tuple(velems), __code_tuple(pelems))
+  }
+  err = __code_error("`sgd_update` supports `f32` scalars, fixed-size arrays, tuples, and structs")
+  (err, err)
+}
+
+// Performs one stateful SGD step (with momentum and optional weight decay),
+// returning `(updated_opt, updated_model)`.
+pub fn sgd_update[M](
+  opt: Code[Sgd[M]],
+  model: Code[M],
+  grad: Code[M],
+) -> Code[(Sgd[M], M)] {
+  oc = __code_cast(opt)
+  mc = __code_cast(model)
+  gc = __code_cast(grad)
+  ty = __code_type(mc)
+  mut gen = OptGen(next_tmp: 0, binds: [])
+  oname = fresh_name(mut gen, oc)
+  mname = fresh_name(mut gen, mc)
+  gname = fresh_name(mut gen, gc)
+  push(mut gen.binds, .single((oname, oc)))
+  push(mut gen.binds, .single((mname, mc)))
+  push(mut gen.binds, .single((gname, gc)))
+  oref = __code_var(oname)
+  lr_ref = __code_field(oref, "lr")
+  mom_ref = __code_field(oref, "momentum")
+  wd_ref = __code_field(oref, "weight_decay")
+  vel_ref = __code_field(oref, "velocity")
+  pair = build_sgd_update_ty(
+    ty,
+    __code_var(mname),
+    __code_var(gname),
+    vel_ref,
+    lr_ref,
+    mom_ref,
+    wd_ref,
+    mut gen,
+    64,
+  )
+  (new_v, new_m) = pair
+  lr_t: Code[f32] = __code_cast(lr_ref)
+  mom_t: Code[f32] = __code_cast(mom_ref)
+  wd_t: Code[f32] = __code_cast(wd_ref)
+  nv_t: Code[M] = __code_cast(new_v)
+  nm_t: Code[M] = __code_cast(new_m)
+  out_pair = __code_cast(code {
+    (
+      Sgd(lr: run(lr_t), momentum: run(mom_t), weight_decay: run(wd_t), velocity: run(nv_t)),
+      run(nm_t)
+    )
+  })
+  __code_cast(wrap_binds(gen.binds, out_pair))
+}
+
+// Initializes a stateful `Adam[M]` optimizer with zero moments and step count 0.
+pub fn init_adam[M](
+  model: Code[M],
+  lr: Code[f32],
+  beta1: Code[f32],
+  beta2: Code[f32],
+  eps: Code[f32],
+  weight_decay: Code[f32],
+) -> Code[Adam[M]] {
+  m0: Code[M] = zeros_like(model)
+  v0: Code[M] = zeros_like(model)
+  code {
+    Adam(
+      lr: run(lr),
+      beta1: run(beta1),
+      beta2: run(beta2),
+      eps: run(eps),
+      weight_decay: run(weight_decay),
+      step: 0,
+      beta1_pow: 1.0,
+      beta2_pow: 1.0,
+      m: run(m0),
+      v: run(v0),
+    )
+  }
+}
+
+fn build_adam_update_ty(
+  ty: str,
+  p: Code[()],
+  g: Code[()],
+  m: Code[()],
+  v: Code[()],
+  lr: Code[()],
+  b1: Code[()],
+  b2: Code[()],
+  eps: Code[()],
+  wd: Code[()],
+  bc1: Code[()],
+  bc2: Code[()],
+  gen: mut OptGen,
+  fuel: Nat,
+) -> (Code[()], Code[()], Code[()])
+  decreases fuel
+{
+  if fuel == 0 {
+    err = __code_error("`adam_update` exceeded maximum type nesting depth")
+    return (err, err, err)
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" {
+    mut args: List[Code[()]] = []
+    push(mut args, p)
+    push(mut args, g)
+    push(mut args, m)
+    push(mut args, v)
+    push(mut args, lr)
+    push(mut args, b1)
+    push(mut args, b2)
+    push(mut args, eps)
+    push(mut args, wd)
+    push(mut args, bc1)
+    push(mut args, bc2)
+    call_code = __code_call(__code_cast(code { adam_leaf_f32 }), args)
+    mn = fresh_name(mut gen, p)
+    vn = fresh_name(mut gen, p)
+    pn = fresh_name(mut gen, p)
+    mut triple_names: List[str] = []
+    push(mut triple_names, mn)
+    push(mut triple_names, vn)
+    push(mut triple_names, pn)
+    push(mut gen.binds, .tuple((triple_names, call_code)))
+    return (__code_var(mn), __code_var(vn), __code_var(pn))
+  }
+  if kind == "array" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 1 {
+      n = dims[0]
+      mut melems: List[Code[()]] = []
+      mut velems: List[Code[()]] = []
+      mut pelems: List[Code[()]] = []
+      loop i in 0..n {
+        mut pidxs: List[Code[()]] = []
+        push(mut pidxs, __code_lit_int(i))
+        mut gidxs: List[Code[()]] = []
+        push(mut gidxs, __code_lit_int(i))
+        mut midxs: List[Code[()]] = []
+        push(mut midxs, __code_lit_int(i))
+        mut vidxs: List[Code[()]] = []
+        push(mut vidxs, __code_lit_int(i))
+        triple = build_adam_update_ty(
+          elem_ty,
+          __code_index(p, pidxs),
+          __code_index(g, gidxs),
+          __code_index(m, midxs),
+          __code_index(v, vidxs),
+          lr,
+          b1,
+          b2,
+          eps,
+          wd,
+          bc1,
+          bc2,
+          mut gen,
+          fuel - 1,
+        )
+        (nm, nv, np) = triple
+        push(mut melems, nm)
+        push(mut velems, nv)
+        push(mut pelems, np)
+      }
+      return (__code_array(melems), __code_array(velems), __code_array(pelems))
+    }
+  }
+  if kind == "matrix" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 2 {
+      rows = dims[0]
+      cols = dims[1]
+      mut mrows: List[Code[()]] = []
+      mut vrows: List[Code[()]] = []
+      mut prows: List[Code[()]] = []
+      loop r in 0..rows {
+        mut mcols: List[Code[()]] = []
+        mut vcols: List[Code[()]] = []
+        mut pcols: List[Code[()]] = []
+        loop c in 0..cols {
+          mut pidxs: List[Code[()]] = []
+          push(mut pidxs, __code_lit_int(r))
+          push(mut pidxs, __code_lit_int(c))
+          mut gidxs: List[Code[()]] = []
+          push(mut gidxs, __code_lit_int(r))
+          push(mut gidxs, __code_lit_int(c))
+          mut midxs: List[Code[()]] = []
+          push(mut midxs, __code_lit_int(r))
+          push(mut midxs, __code_lit_int(c))
+          mut vidxs: List[Code[()]] = []
+          push(mut vidxs, __code_lit_int(r))
+          push(mut vidxs, __code_lit_int(c))
+          triple = build_adam_update_ty(
+            elem_ty,
+            __code_index(p, pidxs),
+            __code_index(g, gidxs),
+            __code_index(m, midxs),
+            __code_index(v, vidxs),
+            lr,
+            b1,
+            b2,
+            eps,
+            wd,
+            bc1,
+            bc2,
+            mut gen,
+            fuel - 1,
+          )
+          (nm, nv, np) = triple
+          push(mut mcols, nm)
+          push(mut vcols, nv)
+          push(mut pcols, np)
+        }
+        push(mut mrows, __code_array(mcols))
+        push(mut vrows, __code_array(vcols))
+        push(mut prows, __code_array(pcols))
+      }
+      return (__code_array(mrows), __code_array(vrows), __code_array(prows))
+    }
+  }
+  if kind == "struct" {
+    sname = __code_type_name(ty)
+    fields = __code_type_fields(ty)
+    mut mpairs: List[(str, Code[()])] = []
+    mut vpairs: List[(str, Code[()])] = []
+    mut ppairs: List[(str, Code[()])] = []
+    loop i in 0..fields.size {
+      (fname, fty) = fields[i]
+      triple = build_adam_update_ty(
+        fty,
+        __code_field(p, fname),
+        __code_field(g, fname),
+        __code_field(m, fname),
+        __code_field(v, fname),
+        lr,
+        b1,
+        b2,
+        eps,
+        wd,
+        bc1,
+        bc2,
+        mut gen,
+        fuel - 1,
+      )
+      (nm, nv, np) = triple
+      push(mut mpairs, (fname, nm))
+      push(mut vpairs, (fname, nv))
+      push(mut ppairs, (fname, np))
+    }
+    return (__code_struct(sname, mpairs), __code_struct(sname, vpairs), __code_struct(sname, ppairs))
+  }
+  if kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut pnames: List[str] = []
+    mut gnames: List[str] = []
+    mut mnames: List[str] = []
+    mut vnames: List[str] = []
+    loop _ in 0..fields.size {
+      pn = fresh_name(mut gen, p)
+      gn = fresh_name(mut gen, g)
+      mn = fresh_name(mut gen, m)
+      vn = fresh_name(mut gen, v)
+      push(mut pnames, pn)
+      push(mut gnames, gn)
+      push(mut mnames, mn)
+      push(mut vnames, vn)
+    }
+    mut pbind: List[str] = []
+    mut gbind: List[str] = []
+    mut mbind: List[str] = []
+    mut vbind: List[str] = []
+    loop i in 0..pnames.size {
+      push(mut pbind, pnames[i])
+    }
+    loop i in 0..gnames.size {
+      push(mut gbind, gnames[i])
+    }
+    loop i in 0..mnames.size {
+      push(mut mbind, mnames[i])
+    }
+    loop i in 0..vnames.size {
+      push(mut vbind, vnames[i])
+    }
+    push(mut gen.binds, .tuple((pbind, p)))
+    push(mut gen.binds, .tuple((gbind, g)))
+    push(mut gen.binds, .tuple((mbind, m)))
+    push(mut gen.binds, .tuple((vbind, v)))
+    mut melems: List[Code[()]] = []
+    mut velems: List[Code[()]] = []
+    mut pelems: List[Code[()]] = []
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      if i < pnames.size and i < gnames.size and i < mnames.size and i < vnames.size {
+        triple = build_adam_update_ty(
+          fty,
+          __code_var(pnames[i]),
+          __code_var(gnames[i]),
+          __code_var(mnames[i]),
+          __code_var(vnames[i]),
+          lr,
+          b1,
+          b2,
+          eps,
+          wd,
+          bc1,
+          bc2,
+          mut gen,
+          fuel - 1,
+        )
+        (nm, nv, np) = triple
+        push(mut melems, nm)
+        push(mut velems, nv)
+        push(mut pelems, np)
+      }
+    }
+    return (__code_tuple(melems), __code_tuple(velems), __code_tuple(pelems))
+  }
+  err = __code_error("`adam_update` supports `f32` scalars, fixed-size arrays, tuples, and structs")
+  (err, err, err)
+}
+
+// Performs one stateful Adam / AdamW step (decoupled weight decay when
+// `opt.weight_decay > 0.0`), returning `(updated_opt, updated_model)`.
+pub fn adam_update[M](
+  opt: Code[Adam[M]],
+  model: Code[M],
+  grad: Code[M],
+) -> Code[(Adam[M], M)] {
+  oc = __code_cast(opt)
+  mc = __code_cast(model)
+  gc = __code_cast(grad)
+  ty = __code_type(mc)
+  mut gen = OptGen(next_tmp: 0, binds: [])
+  oname = fresh_name(mut gen, oc)
+  mname = fresh_name(mut gen, mc)
+  gname = fresh_name(mut gen, gc)
+  push(mut gen.binds, .single((oname, oc)))
+  push(mut gen.binds, .single((mname, mc)))
+  push(mut gen.binds, .single((gname, gc)))
+  oref = __code_var(oname)
+  lr_ref = __code_field(oref, "lr")
+  b1_ref = __code_field(oref, "beta1")
+  b2_ref = __code_field(oref, "beta2")
+  eps_ref = __code_field(oref, "eps")
+  wd_ref = __code_field(oref, "weight_decay")
+  step_ref = __code_field(oref, "step")
+  b1p_old = __code_field(oref, "beta1_pow")
+  b2p_old = __code_field(oref, "beta2_pow")
+  b1p_name = fresh_name(mut gen, oc)
+  b2p_name = fresh_name(mut gen, oc)
+  bc1_name = fresh_name(mut gen, oc)
+  bc2_name = fresh_name(mut gen, oc)
+  push(mut gen.binds, .single((b1p_name, __code_binop("*", b1p_old, b1_ref))))
+  push(mut gen.binds, .single((b2p_name, __code_binop("*", b2p_old, b2_ref))))
+  push(mut gen.binds, .single((bc1_name, __code_binop("-", __code_lit_float("1.0"), __code_var(b1p_name)))))
+  push(mut gen.binds, .single((bc2_name, __code_binop("-", __code_lit_float("1.0"), __code_var(b2p_name)))))
+  triple = build_adam_update_ty(
+    ty,
+    __code_var(mname),
+    __code_var(gname),
+    __code_field(oref, "m"),
+    __code_field(oref, "v"),
+    lr_ref,
+    b1_ref,
+    b2_ref,
+    eps_ref,
+    wd_ref,
+    __code_var(bc1_name),
+    __code_var(bc2_name),
+    mut gen,
+    64,
+  )
+  (new_m, new_v, new_p) = triple
+  lr_t: Code[f32] = __code_cast(lr_ref)
+  b1_t: Code[f32] = __code_cast(b1_ref)
+  b2_t: Code[f32] = __code_cast(b2_ref)
+  eps_t: Code[f32] = __code_cast(eps_ref)
+  wd_t: Code[f32] = __code_cast(wd_ref)
+  step_t: Code[Nat] = __code_cast(step_ref)
+  b1p_t: Code[f32] = __code_cast(__code_var(b1p_name))
+  b2p_t: Code[f32] = __code_cast(__code_var(b2p_name))
+  nm_t: Code[M] = __code_cast(new_m)
+  nv_t: Code[M] = __code_cast(new_v)
+  np_t: Code[M] = __code_cast(new_p)
+  out_pair = __code_cast(code {
+    (
+      Adam(
+        lr: run(lr_t),
+        beta1: run(b1_t),
+        beta2: run(b2_t),
+        eps: run(eps_t),
+        weight_decay: run(wd_t),
+        step: wrapping_add(run(step_t), 1),
+        beta1_pow: run(b1p_t),
+        beta2_pow: run(b2p_t),
+        m: run(nm_t),
+        v: run(nv_t),
+      ),
+      run(np_t)
+    )
+  })
+  __code_cast(wrap_binds(gen.binds, out_pair))
+}

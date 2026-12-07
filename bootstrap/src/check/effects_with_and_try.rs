@@ -2121,6 +2121,10 @@ impl<'a> Checker<'a> {
                 continue;
             }
             if let Some((callee_t, callee_env)) = self.resolve_gpu_call(call, env, unbuilt) {
+                if matches!(callee_t, Template::Free(f) if super::code::is_code_fn(defs, &defs.signatures[f]))
+                {
+                    continue;
+                }
                 direct_callees.push((call.pos, callee_t, callee_env));
                 let mut default_calls = Vec::new();
                 defs.defaults_called(call, &mut Vec::new(), &mut default_calls, &mut Vec::new());

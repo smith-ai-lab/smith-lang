@@ -1,0 +1,176 @@
+use std.autodiff (Differentiable)
+use std.bits (bit_and, shift_right)
+use std.float (cos, exp, ln, sqrt)
+use std.random (Key, Words, bits, split, threefry)
+
+// A fully connected linear layer `y = weight @ x + bias`.
+pub struct Linear[i: Nat, o: Nat] {
+  pub weight: [o, i]f32
+  pub bias: [o]f32
+}
+
+// Applies a linear layer to an input vector.
+pub fn linear[i: Nat, o: Nat](layer: Linear[i, o], x: [i]f32) -> [o]f32 {
+  for r { sum(for c { layer.weight[r, c] * x[c] }) + layer.bias[r] }
+}
+
+// Applies a linear layer to an input vector (alias of `linear`).
+pub fn apply[i: Nat, o: Nat](layer: Linear[i, o], x: [i]f32) -> [o]f32 {
+  linear(layer, x)
+}
+
+// Box-Muller transform turning 64 random bits into a standard normal `f32`,
+// matching `std.random.standard_normal`.
+fn normal_from_bits(b: u64) -> f32 {
+  first: f32 = float(shift_right(b, 40) + 1) / 16777216.0
+  second: f32 = float(bit_and(shift_right(b, 16), 0xFFFFFF)) / 16777216.0
+  sqrt(-2.0 * ln(first)) * cos(6.2831855 * second)
+}
+
+// Initializes a `Linear[i, o]` layer deterministically with Kaiming normal
+// weights (`std = sqrt(2 / i)`) and zero biases.
+pub fn init_linear[i: Pos, o: Nat](key: take Key) -> Linear[i, o] {
+  (k0, k1) = split(take key)
+  s0 = bits(take k0)
+  s1 = bits(take k1)
+  fi: f32 = float(i)
+  scale: f32 = sqrt(2.0 / fi)
+  Linear(
+    weight: for r, c {
+      ru: u64 = r % 4294967296
+      cu: u64 = c % 4294967296
+      w = threefry(Words(first: ru, second: cu), Words(first: s0, second: s1))
+      normal_from_bits(w.first) * scale
+    },
+    bias: for _ { 0.0 },
+  )
+}
+
+// Initializes a `Linear[i, o]` layer deterministically with Xavier/Glorot normal
+// weights (`std = sqrt(2 / (i + o))`) and zero biases.
+pub fn init_linear_xavier[i: Pos, o: Pos](key: take Key) -> Linear[i, o] {
+  (k0, k1) = split(take key)
+  s0 = bits(take k0)
+  s1 = bits(take k1)
+  fan: f32 = float(i + o)
+  scale: f32 = sqrt(2.0 / fan)
+  Linear(
+    weight: for r, c {
+      ru: u64 = r % 4294967296
+      cu: u64 = c % 4294967296
+      w = threefry(Words(first: ru, second: cu), Words(first: s0, second: s1))
+      normal_from_bits(w.first) * scale
+    },
+    bias: for _ { 0.0 },
+  )
+}
+
+// Learnable affine parameters for layer normalization.
+pub struct Norm[d: Nat] {
+  pub gain: [d]f32
+  pub bias: [d]f32
+}
+
+// Initializes a `Norm[d]` with unit gains and zero biases.
+pub fn init_norm[d: Nat]() -> Norm[d] {
+  Norm(gain: for _ { 1.0 }, bias: for _ { 0.0 })
+}
+
+// Applies layer normalization with epsilon `1e-5`.
+pub fn layer_norm[d: Pos](n: Norm[d], x: [d]f32) -> [d]f32 {
+  mu = mean(x)
+  spread = mean(for c { (x[c] - mu) ^ 2 })
+  inv_std = 1.0 / sqrt(spread + 0.00001)
+  for c { n.gain[c] * (x[c] - mu) * inv_std + n.bias[c] }
+}
+
+// Applies root-mean-square normalization with epsilon `1e-5`.
+pub fn rms_norm[d: Pos](gain: [d]f32, x: [d]f32) -> [d]f32 {
+  ms = mean(for c { x[c] * x[c] })
+  inv_rms = 1.0 / sqrt(ms + 0.00001)
+  for c { gain[c] * x[c] * inv_rms }
+}
+
+// Rectified linear unit activation.
+pub fn relu(x: f32) -> f32 {
+  if x > 0.0 { x } else { 0.0 }
+}
+
+impl Differentiable[relu] {
+  fn backward(args: Args, d: f32) -> Args {
+    Args(x: if args.x > 0.0 { d } else { 0.0 })
+  }
+}
+
+// Logistic sigmoid activation.
+pub fn sigmoid(x: f32) -> f32 {
+  1.0 / (1.0 + exp(-x))
+}
+
+impl Differentiable[sigmoid] {
+  fn backward(args: Args, d: f32) -> Args {
+    s = sigmoid(args.x)
+    Args(x: d * s * (1.0 - s))
+  }
+}
+
+// Sigmoid linear unit (Swish) activation.
+pub fn silu(x: f32) -> f32 {
+  x * sigmoid(x)
+}
+
+// Hyperbolic tangent activation, written in a branch-stable form.
+pub fn tanh(x: f32) -> f32 {
+  if x >= 0.0 {
+    e = exp(-2.0 * x)
+    (1.0 - e) / (1.0 + e)
+  } else {
+    e = exp(2.0 * x)
+    (e - 1.0) / (e + 1.0)
+  }
+}
+
+impl Differentiable[tanh] {
+  fn backward(args: Args, d: f32) -> Args {
+    t = tanh(args.x)
+    Args(x: d * (1.0 - t * t))
+  }
+}
+
+// Gaussian error linear unit activation (tanh approximation).
+pub fn gelu(x: f32) -> f32 {
+  0.5 * x * (1.0 + tanh(0.79788456 * (x + 0.044715 * x * x * x)))
+}
+
+// Numerically shifted softmax over a non-empty vector of logits.
+pub fn softmax[n: Pos](x: [n]f32) -> [n]f32 {
+  shift = mean(x)
+  exps = for i { exp(x[i] - shift) }
+  z = sum(exps)
+  for i { exps[i] / z }
+}
+
+// Log-softmax over a non-empty vector of logits.
+pub fn log_softmax[n: Pos](x: [n]f32) -> [n]f32 {
+  shift = mean(x)
+  exps = for i { exp(x[i] - shift) }
+  lse = shift + ln(sum(exps))
+  for i { x[i] - lse }
+}
+
+// Mean squared error loss over a non-empty prediction and target vector.
+pub fn mse[n: Pos](pred: [n]f32, target: [n]f32) -> f32 {
+  mean(for i { (pred[i] - target[i]) ^ 2 })
+}
+
+// Cross-entropy loss between unnormalized `logits` and a target probability
+// distribution (such as a one-hot vector from `one_hot`).
+pub fn cross_entropy[n: Pos](logits: [n]f32, target: [n]f32) -> f32 {
+  log_probs = log_softmax(logits)
+  -(sum(for i { target[i] * log_probs[i] }))
+}
+
+// Builds a one-hot probability vector with `1.0` at `index` and `0.0` elsewhere.
+pub fn one_hot[n: Pos](index: 0..n) -> [n]f32 {
+  for i { if i == index { 1.0 } else { 0.0 } }
+}
