@@ -4376,7 +4376,9 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Every `mut` is no longer known.
+    /// Every `mut` is no longer known. Outer `mut`s entering a lambda are
+    /// cleared to `None` (not a fresh variable) because sibling lambdas or
+    /// effect handlers may mutate them across calls.
     pub(super) fn forget_all(&mut self, body: &mut Body<'a>) {
         let mut tracked: Vec<usize> = body.facts.held.iter().map(|(at, _)| *at).collect();
         tracked.extend(
@@ -4386,7 +4388,12 @@ impl<'a> Checker<'a> {
         );
         tracked.sort_unstable();
         tracked.dedup();
-        self.forget(body, &tracked);
+        for at in tracked {
+            body.facts.bump(at);
+            if body.facts.holds(at).is_some() {
+                body.facts.held.push((at, None));
+            }
+        }
     }
 
     /// The sum `value` stands for, with every part it knows nothing of a
