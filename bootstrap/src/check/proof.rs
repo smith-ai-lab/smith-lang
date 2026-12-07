@@ -4883,7 +4883,7 @@ impl<'a> Checker<'a> {
         let mut ands: Vec<Vec<Formula>> = paths.iter().map(|p| p.facts.clone()).collect();
         let mut changed = excluded;
         for &at in assigned {
-            if matches!(body.names[at].1, Ty::List(_) | Ty::Slice(_) | Ty::Text) {
+            if excluded && matches!(body.names[at].1, Ty::List(_) | Ty::Slice(_) | Ty::Text) {
                 let after_v = facts.versions.get(&at).copied().unwrap_or(0);
                 let after_id = facts.id(Key::Field(format!("{at}@{after_v}.size"), 0, MAX_SIZE));
                 let mut linked = false;
