@@ -1,5 +1,5 @@
-//! A value at the top level of a file, `name: T = e`, as
-//! `knowledge/language/structs.md` says under "At the top level of a file".
+//! A value at the top level of a file, `name = e` or `name: T = e`, as
+//! `knowledge/language/bindings.md` and `knowledge/language/structs.md` say.
 //!
 //! It is read here as a function that takes nothing and gives `e`, named
 //! `value@name`, which no source can write, and each read of the name in a
@@ -30,8 +30,8 @@ const VALUE: &str = "value@";
 
 impl Parser<'_> {
     /// Parses a value at the top level and the line break after it, as the
-    /// function that gives it. A value that states no type gives no type, and
-    /// the checker refuses it, naming the type its value has.
+    /// function that gives it. When no type is stated, the checker infers its
+    /// type from its initializer expression.
     pub(super) fn top_value(&mut self) -> Result<Function, Error> {
         let (name, pos) = self.defined("the value's name")?;
         let mut result = None;

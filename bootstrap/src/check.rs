@@ -1757,6 +1757,28 @@ impl<'a> Defs<'a> {
         self.function_names.get_at(&self.resolution, pos, name)
     }
 
+    /// The top-level value function `name` written at `pos` refers to when
+    /// imported from another module (via `use mod (name)`, `use mod (orig as name)`,
+    /// or qualified `mod.name`).
+    fn imported_top_value(&self, pos: Pos, name: &str) -> Option<usize> {
+        let here = module_of(pos);
+        if let Some((home, orig)) = self.resolution.import_of(here, name)
+            && let Some(f) = self
+                .function_names
+                .get_in(home, &crate::parser::top_value_fn_name(orig))
+        {
+            return Some(f);
+        }
+        if let Some((home, member)) = self.resolution.qualified(name)
+            && let Some(f) = self
+                .function_names
+                .get_in(home, &crate::parser::top_value_fn_name(member))
+        {
+            return Some(f);
+        }
+        None
+    }
+
     /// The signature of a function, with the types of the names its lambdas read
     /// that it defines, once they are found.
     fn signature_of(&self, f: &Function) -> Signature {
@@ -2484,6 +2506,7 @@ impl<'a> Defs<'a> {
                     (self.returned_struct(f, t, u, &scope).map(|(t, _)| t)).unwrap_or(Ty::Unknown)
                 }
                 Some(t) => self.quietly(t, &scope),
+                None if crate::parser::value_name(&f.name).is_some() => Ty::Unknown,
                 None => Ty::Nothing,
             },
             gives_param: match &f.result {
@@ -4167,6 +4190,7 @@ fn finish_check_file(
         alias_constructs: checker.alias_constructs,
         device_calls: checker.device_calls,
         fn_values: checker.fn_values,
+        top_value_names: checker.top_value_names,
         named: checker.named,
         named_calls: checker.named_calls,
         proof_names: checker.proof_names,
@@ -4564,6 +4588,7 @@ fn build_defs<'a>(
             }
         }
     }
+    settle_top_values(&mut defs);
     settle_env_types(&mut defs);
     defs
 }
@@ -5921,14 +5946,17 @@ fn shifted(tokens: &[crate::lexer::Token], base: usize) -> Vec<crate::lexer::Tok
 /// The names a file defines: its functions, types, and traits, and the
 /// functions of its traits.
 fn defined_names(file: &File) -> HashSet<&str> {
-    (file.functions.iter().map(|f| f.name.as_str()))
-        .chain(file.structs.iter().map(|s| s.name.as_str()))
-        .chain(file.enums.iter().map(|e| e.name.as_str()))
-        .chain(file.effects.iter().map(|e| e.name.as_str()))
-        .chain(file.traits.iter().flat_map(|t| {
-            std::iter::once(t.name.as_str()).chain(t.functions.iter().map(|f| f.name.as_str()))
-        }))
-        .collect()
+    (file
+        .functions
+        .iter()
+        .map(|f| crate::parser::value_name(&f.name).unwrap_or(&f.name)))
+    .chain(file.structs.iter().map(|s| s.name.as_str()))
+    .chain(file.enums.iter().map(|e| e.name.as_str()))
+    .chain(file.effects.iter().map(|e| e.name.as_str()))
+    .chain(file.traits.iter().flat_map(|t| {
+        std::iter::once(t.name.as_str()).chain(t.functions.iter().map(|f| f.name.as_str()))
+    }))
+    .collect()
 }
 
 /// Bookkeeping for a user `.smith` module read during resolution so its parsed
@@ -8585,7 +8613,15 @@ impl<'a> Defs<'a> {
                     scope: &sig.scope,
                     params: sig.params.clone(),
                     gives: sig.gives.clone(),
-                    result: def.result.as_ref().map(Written::Source),
+                    result: match &def.result {
+                        Some(t) => Some(Written::Source(t)),
+                        None if crate::parser::value_name(&def.name).is_some()
+                            && !sig.gives.unknown() =>
+                        {
+                            Some(Written::Rendered)
+                        }
+                        None => None,
+                    },
                     effects: &def.effects,
                 }
             }
@@ -8692,6 +8728,9 @@ struct Typed<'a> {
     /// The names of functions passed as values, by their addresses, with
     /// the function each names.
     fn_values: Map<usize, usize>,
+    /// The names of imported top-level values, by their expression addresses,
+    /// with the function index of the top-level value each reads.
+    top_value_names: Map<usize, usize>,
     /// Which of those were given for a type parameter that a trait bounds,
     /// and so are the type whose one value the function is.
     named: Set<usize>,
@@ -9221,6 +9260,11 @@ impl<'a> Typed<'a> {
                 let args = Vec::new();
                 out.push((e.pos(), Instance { template, args }));
             }
+            if let Some(&f) = self.top_value_names.get(&addr(e)) {
+                let template = Template::Free(f);
+                let args = Vec::new();
+                out.push((e.pos(), Instance { template, args }));
+            }
             if let Expr::Loop(l) = e
                 && let Some(o) = &l.over
                 && o.take.is_none()
@@ -9360,6 +9404,7 @@ impl<'a> Checker<'a> {
             defs,
             errors,
             probed: Map::default(),
+            probed_values: Map::default(),
             seen: Map::default(),
             gave: Map::default(),
             lambda_gave: Ty::Unknown,
@@ -9392,6 +9437,7 @@ impl<'a> Checker<'a> {
             device_calls: Set::default(),
             resolved_calls: Map::default(),
             fn_values: Map::default(),
+            top_value_names: Map::default(),
             named: Set::default(),
             named_calls: Map::default(),
             proof_names: Set::default(),
@@ -9434,6 +9480,8 @@ struct Checker<'a> {
     /// The types of the names each lambda that reads names read, as the body
     /// that was checked last gave them, by the struct that holds them.
     probed: Map<usize, Vec<Ty>>,
+    /// Inferred types of untyped top-level values collected while probing.
+    probed_values: Map<usize, Ty>,
     /// The types of the arguments of each call of a lambda that leaves types
     /// out, in the look that was made last, by the struct that holds it, with
     /// where each call is and how it is written.
@@ -9541,6 +9589,9 @@ struct Checker<'a> {
     /// The names of functions passed as values, by their addresses, with
     /// the function each names.
     fn_values: Map<usize, usize>,
+    /// The names of imported top-level values, by their expression addresses,
+    /// with the function index of the top-level value each reads.
+    top_value_names: Map<usize, usize>,
     /// Which of those were given for a type parameter that a trait bounds.
     named: Set<usize>,
     /// The calls of a name that holds a function by its type, with the function.
@@ -10471,6 +10522,7 @@ impl<'a> Checker<'a> {
                 &self.wrapped,
                 &self.call_trait_calls,
                 &self.device_calls,
+                &self.top_value_names,
                 (view.f, scope, &view.params),
                 &mut self.errors,
                 &mut self.drops,
@@ -10716,27 +10768,36 @@ impl<'a> Checker<'a> {
                 "a contract of an implementation",
             ));
         }
+        let is_untyped_top_value = matches!(template, Template::Free(_))
+            && f.result.is_none()
+            && crate::parser::value_name(&f.name).is_some();
         let want = match view.result {
             Some(_) => Want::Ty(view.gives.clone()),
+            None if is_untyped_top_value => Want::Any,
             None => Want::Unused,
         };
         match (self.block(&mut body, &f.body, &want), &view.result) {
-            // A value at the top level that states no type is refused, with
-            // the type its value has.
-            (end, None) if let Some(name) = crate::parser::value_name(&f.name) => {
-                let ty = match end {
-                    End::Value(gives, _) if !gives.unknown() => defs.text(&gives, view.scope),
-                    _ => "T".to_string(),
-                };
-                self.errors.push(
-                    Error::new(
-                        f.pos,
-                        format!("a value at the top level states its type, and `{name}` does not"),
-                    )
-                    .with_fix(format!(
-                        "write its type after the name: `{name}: {ty} = ...`"
-                    )),
-                );
+            (end, _) if is_untyped_top_value && self.probing => {
+                if let (Template::Free(idx), End::Value(gives, _)) = (template, end)
+                    && !gives.unknown()
+                    && !matches!(gives, Ty::Flex(_))
+                {
+                    self.probed_values.insert(idx, gives);
+                }
+            }
+            (end, None) if is_untyped_top_value => {
+                let name = crate::parser::value_name(&f.name).expect("top value");
+                if self.errors.len() == errors_before
+                    && !matches!(end, End::Value(ref g, _) if !g.unknown())
+                {
+                    self.errors.push(
+                        Error::new(
+                            f.pos,
+                            format!("the type of `{name}` is not known from its value"),
+                        )
+                        .with_fix(format!("write its type after the name: `{name}: T = ...`")),
+                    );
+                }
             }
             _ if proof::ends_in_exit(&f.body) => {}
             (End::Empty | End::Binding(_), Some(_)) if view.gives == Ty::Nothing => {}
@@ -11424,6 +11485,9 @@ impl<'a> Checker<'a> {
                         body.expr_props.insert(addr(expr), prop);
                     }
                     ty
+                } else if let Some(f) = defs.imported_top_value(*pos, name) {
+                    self.top_value_names.insert(addr(expr), f);
+                    defs.signatures[f].gives.clone()
                 } else if let (Some(f), None) = (defs.function(*pos, name), &body.default) {
                     if let Some(prop) = defs.fn_prop(f) {
                         self.proof_names.insert(addr(expr));
@@ -11940,6 +12004,39 @@ impl Checker<'_> {
 /// gives the lambda, which is made before any body is checked. A function whose
 /// signature needs the types of another's is checked after it, as often as there
 /// are functions.
+/// Infers the types of top-level value bindings that omit `: Type`, iterating
+/// to a fixed point so values may depend on other inferred values in any order.
+fn settle_top_values(defs: &mut Defs) {
+    let untyped: Vec<usize> = (defs.file.functions.iter().enumerate())
+        .filter(|(_, f)| f.result.is_none() && crate::parser::value_name(&f.name).is_some())
+        .map(|(i, _)| i)
+        .collect();
+    if untyped.is_empty() {
+        return;
+    }
+    for _ in 0..=untyped.len() {
+        let mut found: Map<usize, Ty> = Map::default();
+        for &f in &untyped {
+            let mut probe = Checker::new(defs, Vec::new());
+            probe.probing = true;
+            probe.body(Template::Free(f));
+            if let Some(ty) = probe.probed_values.remove(&f) {
+                found.insert(f, ty);
+            }
+        }
+        let mut changed = false;
+        for (f, ty) in found {
+            if defs.signatures[f].gives != ty {
+                defs.signatures[f].gives = ty;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 fn settle_env_types(defs: &mut Defs) {
     let mut owners: Vec<usize> = Vec::new();
     for (s, owner) in defs.env_owner.iter().enumerate() {

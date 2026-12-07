@@ -7,7 +7,7 @@ built:
   - "`effect_def`: `effect IDENT { fn_sig }`, with `pub` in a module, whose operations are signatures with no body"
   - "`group_def`: `effects IDENT = effects`, with `pub` in a module, and a group in any list of `effects`"
   - "`params`: the parameters of a function before a `;` are given by position or by name and those after it by name only, and a call, a statement, and a function type hold no `;`"
-  - "`value_def`: a value at the top level states its type, `IDENT \":\" type \"=\" expr`, and one that does not is refused at its name; not with `pub`"
+  - "`value_def`: a value at the top level, `[ \"pub\" ] IDENT [ \":\" type ] \"=\" expr`, inferring its type from `expr` when `: type` is omitted"
   - "`|>`: left-associative pipe operator at lowest binary precedence, continuing across line breaks before or after `|>`, with a call on its right (including a call with a trailing lambda)"
   - "`lambda`: brace lambdas `{ lambda_arg { \",\" lambda_arg } \"->\" { stmt } }` alongside `fn(...) [-> type] { ... }` and zero-arg `{ ... }`, with `_` and `take` or `mut` parameter annotations"
   - "`case_name` and `code` patterns: `.fn`, `.match`, `.for`, and `.loop` accepted as enum case names, and `code { ... }` patterns in `match` arms"
@@ -65,7 +65,7 @@ item       = use | [ "pub" ] ( fn_def | struct_def | alias_def | enum_def | trai
            | derive | without ;
 
 fn_def     = fn_sig block ;
-value_def  = IDENT ":" type "=" expr ;
+value_def  = IDENT [ ":" type ] "=" expr ;
 fn_sig     = "fn" IDENT [ generics ] "(" [ params ] ")" [ "->" result ]
              [ effects ] { contract } ;
 result     = [ IDENT ":" ] type | statement ;

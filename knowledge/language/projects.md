@@ -6,7 +6,7 @@ status: partial
 built:
   - "the entry, `main.smith` or a named file, and the name of the executable"
   - "the folder the command ran in as the root, whose files are the modules, named by their paths; not a `project.smith` above it, which only a task finds"
-  - "`project.smith` with `package: Package = Package(name: \"calc\")`, whose name the executable of a task takes, and whose public functions are the tasks"
+  - "`project.smith` with `package = Package(name: \"calc\")` (or `package: Package = Package(name: \"calc\")`), whose name the executable of a task takes, and whose public functions are the tasks"
 ---
 
 # Projects
@@ -75,7 +75,7 @@ The executable is named after the entry file without `.smith`, so `hello.smith` 
 ```
 use std.project (Package)
 
-package: Package = Package(name: "serving")
+package = Package(name: "serving")
 ```
 
 `Package` also accepts an optional `target: str = ""` to set the default target for `smith build` (for example `Package(name: "os", target: "aarch64-none")`). When `target` is omitted or empty, the host target is used; an explicit `--target` flag on the command line always overrides it.
