@@ -488,6 +488,24 @@ fn main() {
   _ = f(1)
 }
 ",
+        // Effect handler sibling lambda mutating outer `mut last` across `tick()`.
+        "effect Tick {
+  fn tick()
+}
+fn main() <Alloc> {
+  xs: List[Byte] = [42]
+  mut last: Nat = 0
+  _ = Tick(
+    tick: { if last < 100 { last = last + 1 } },
+    body: {
+      if last < xs.size {
+        tick()
+        xs[last]
+      } else { 0 }
+    },
+  )
+}
+",
     ];
     for bad in refused_cases {
         let errors = check(bad.as_bytes())
