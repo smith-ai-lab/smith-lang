@@ -40,7 +40,7 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
     let imports = macho::imports(
         program.allocates(),
         program.asks_for_entropy(),
-        program.reads(),
+        program.reads() || program.uses_gpu(),
         program.asks_the_kernel() || program.waits_in_kqueue(),
         files,
         program.asks_for_descriptors(),

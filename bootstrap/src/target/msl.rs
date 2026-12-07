@@ -14,8 +14,8 @@ use crate::scalar::{
 
 use super::spirv::{
     BufferBinding, DEFAULT_LOCAL_SIZE, ElementType, GraphicsPipelineSpec, KernelSpec,
-    ReductionKind, ShaderField, ShaderType, find_selection_merge, normalize_selection_cfg,
-    topo_order,
+    ReductionKind, ShaderField, ShaderType, StructuredCfg, analyze_structured_cfg,
+    find_selection_merge_acyclic,
 };
 
 /// A compiled MSL compute kernel paired with its kernel metadata.
@@ -679,9 +679,10 @@ fn emit_scalar_body_multi(
         };
     }
 
-    // Multi-block structured CFG lowering (acyclic selection DAG).
-    let norm = normalize_selection_cfg(func)?;
-    let order = topo_order(&norm)?;
+    // Multi-block structured CFG lowering (selection diamonds and natural loops).
+    let cfg = analyze_structured_cfg(func)?;
+    let norm = &cfg.func;
+    let order = &cfg.order;
 
     let mut vals: HashMap<Value, MslVal> = HashMap::new();
     let norm_entry_params = &norm.blocks[0].params;
@@ -690,9 +691,9 @@ fn emit_scalar_body_multi(
     }
 
     // Pre-declare all block parameters (phis) in the enclosing scope so branches
-    // can assign to them before reaching the merge block.
+    // and loop back-edges can assign to them before reaching the merge/header block.
     let mut phi_tys: HashMap<(usize, usize), (String, MslTy)> = HashMap::new();
-    for &bi in &order {
+    for &bi in order {
         if bi == 0 {
             continue;
         }
@@ -708,8 +709,9 @@ fn emit_scalar_body_multi(
 
     emit_region(
         out,
-        &norm,
+        &cfg,
         0,
+        None,
         None,
         &mut vals,
         &phi_tys,
@@ -723,9 +725,10 @@ fn emit_scalar_body_multi(
 #[allow(clippy::too_many_arguments)]
 fn emit_region(
     out: &mut String,
-    func: &Function,
+    cfg: &StructuredCfg,
     start: usize,
     stop: Option<usize>,
+    loop_merge: Option<usize>,
     vals: &mut HashMap<Value, MslVal>,
     phi_tys: &HashMap<(usize, usize), (String, MslTy)>,
     all_buffers: &[&BufferBinding],
@@ -733,8 +736,67 @@ fn emit_region(
     sink: ReturnSink<'_>,
     indent: usize,
 ) -> Result<(), String> {
+    let func = &cfg.func;
     let mut curr = start;
     while Some(curr) != stop {
+        if let Some(loop_info) = cfg.loops.get(&curr) {
+            push_indent(out, indent);
+            out.push_str("while (true) {\n");
+            let blk = &func.blocks[curr];
+            for inst in &blk.instructions {
+                emit_scalar_inst(out, func, inst, vals, all_buffers, buf_names, indent + 1)?;
+            }
+            let End::Switch { on, jumps } = &blk.end else {
+                return Err("loop header must end with Switch in MSL shader".to_string());
+            };
+            let (cond_expr, cond_ty) = expect_ssa(vals, *on)?;
+            let cond_bool = ensure_bool(cond_expr, cond_ty);
+            let (exit_jump, body_jump, exit_cond) = if loop_info.exit_on_zero {
+                (&jumps[0], &jumps[1], format!("!({cond_bool})"))
+            } else {
+                (&jumps[1], &jumps[0], cond_bool)
+            };
+            push_indent(out, indent + 1);
+            let _ = writeln!(out, "if ({exit_cond}) {{");
+            emit_phi_assigns(
+                out,
+                vals,
+                phi_tys,
+                exit_jump.block,
+                &exit_jump.args,
+                indent + 2,
+            )?;
+            push_indent(out, indent + 2);
+            out.push_str("break;\n");
+            push_indent(out, indent + 1);
+            out.push_str("}\n");
+            emit_phi_assigns(
+                out,
+                vals,
+                phi_tys,
+                body_jump.block,
+                &body_jump.args,
+                indent + 1,
+            )?;
+            emit_region(
+                out,
+                cfg,
+                body_jump.block,
+                Some(loop_info.header),
+                Some(loop_info.merge),
+                vals,
+                phi_tys,
+                all_buffers,
+                buf_names,
+                sink,
+                indent + 1,
+            )?;
+            push_indent(out, indent);
+            out.push_str("}\n");
+            curr = loop_info.merge;
+            continue;
+        }
+
         let blk = &func.blocks[curr];
         for inst in &blk.instructions {
             emit_scalar_inst(out, func, inst, vals, all_buffers, buf_names, indent)?;
@@ -742,6 +804,11 @@ fn emit_region(
         match &blk.end {
             End::Jump(j) => {
                 emit_phi_assigns(out, vals, phi_tys, j.block, &j.args, indent)?;
+                if Some(j.block) == loop_merge && Some(j.block) != stop {
+                    push_indent(out, indent);
+                    out.push_str("break;\n");
+                    break;
+                }
                 curr = j.block;
             }
             End::Switch { on, jumps } => {
@@ -760,7 +827,7 @@ fn emit_region(
                     // In Smith's scalar IR, jumps[0] is taken when on == 0 (false)
                     // and jumps[1] when on == 1 (true).
                     let targets = [jumps[1].block, jumps[0].block];
-                    let merge = find_selection_merge(func, &targets)
+                    let merge = find_selection_merge_acyclic(func, &targets, &cfg.back_edges)
                         .ok_or_else(|| "cannot find selection merge block".to_string())?;
 
                     push_indent(out, indent);
@@ -775,9 +842,10 @@ fn emit_region(
                     )?;
                     emit_region(
                         out,
-                        func,
+                        cfg,
                         jumps[1].block,
                         Some(merge),
+                        loop_merge,
                         vals,
                         phi_tys,
                         all_buffers,
@@ -797,9 +865,10 @@ fn emit_region(
                     )?;
                     emit_region(
                         out,
-                        func,
+                        cfg,
                         jumps[0].block,
                         Some(merge),
+                        loop_merge,
                         vals,
                         phi_tys,
                         all_buffers,
@@ -814,7 +883,7 @@ fn emit_region(
                     let (sel_expr, sel_ty) = expect_ssa(vals, *on)?;
                     let sel_u32 = ensure_u32(sel_expr, sel_ty);
                     let targets: Vec<usize> = jumps.iter().map(|j| j.block).collect();
-                    let merge = find_selection_merge(func, &targets)
+                    let merge = find_selection_merge_acyclic(func, &targets, &cfg.back_edges)
                         .ok_or_else(|| "cannot find selection merge block".to_string())?;
 
                     push_indent(out, indent);
@@ -825,9 +894,10 @@ fn emit_region(
                         emit_phi_assigns(out, vals, phi_tys, j.block, &j.args, indent + 2)?;
                         emit_region(
                             out,
-                            func,
+                            cfg,
                             j.block,
                             Some(merge),
+                            loop_merge,
                             vals,
                             phi_tys,
                             all_buffers,
@@ -852,9 +922,10 @@ fn emit_region(
                     )?;
                     emit_region(
                         out,
-                        func,
+                        cfg,
                         jumps[0].block,
                         Some(merge),
+                        loop_merge,
                         vals,
                         phi_tys,
                         all_buffers,
@@ -888,15 +959,40 @@ fn emit_phi_assigns(
     args: &[Value],
     indent: usize,
 ) -> Result<(), String> {
+    if args.len() <= 1 {
+        for (pi, &a) in args.iter().enumerate() {
+            let (a_expr, a_ty) = expect_ssa(vals, a)?;
+            let (phi_name, want_ty) = phi_tys
+                .get(&(target_block, pi))
+                .ok_or_else(|| format!("missing phi for block {target_block} param {pi}"))?;
+            let coerced = ensure_matching(a_expr, a_ty, *want_ty);
+            push_indent(out, indent);
+            let _ = writeln!(out, "{phi_name} = {coerced};");
+        }
+        return Ok(());
+    }
+    // Parallel-copy semantics via block-scoped temporaries so cyclic phi updates
+    // (e.g. loop-carried variable swaps) cannot clobber each other.
+    push_indent(out, indent);
+    out.push_str("{\n");
+    let mut assigns = Vec::with_capacity(args.len());
     for (pi, &a) in args.iter().enumerate() {
         let (a_expr, a_ty) = expect_ssa(vals, a)?;
         let (phi_name, want_ty) = phi_tys
             .get(&(target_block, pi))
             .ok_or_else(|| format!("missing phi for block {target_block} param {pi}"))?;
         let coerced = ensure_matching(a_expr, a_ty, *want_ty);
-        push_indent(out, indent);
-        let _ = writeln!(out, "{phi_name} = {coerced};");
+        let tmp = format!("_phi_tmp_{pi}");
+        push_indent(out, indent + 1);
+        let _ = writeln!(out, "{} {tmp} = {coerced};", want_ty.msl_name());
+        assigns.push((phi_name.as_str(), tmp));
     }
+    for (phi_name, tmp) in assigns {
+        push_indent(out, indent + 1);
+        let _ = writeln!(out, "{phi_name} = {tmp};");
+    }
+    push_indent(out, indent);
+    out.push_str("}\n");
     Ok(())
 }
 

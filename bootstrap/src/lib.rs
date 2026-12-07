@@ -353,6 +353,8 @@ pub struct Built {
     /// The numbers of the properties (`smith_test_<k>`) that the checker
     /// proved for every input and did not lower into the test executable.
     pub proved: std::collections::BTreeSet<usize>,
+    /// Whether the built program dispatches GPU compute operations.
+    pub uses_gpu: bool,
 }
 
 impl Built {
@@ -461,6 +463,7 @@ fn emit(
     let program = timings.stage("hoist", || scalar::hoist(program));
     let program = timings.stage("remove", || scalar::remove(program));
     Ok(timings.stage("emit", || {
+        let uses_gpu = program.uses_gpu();
         let (executable, parts) = target.emit_parts(&program);
         let beside = target.beside(&program);
         // The names are kept for the text of the map, which is made where it
@@ -474,6 +477,7 @@ fn emit(
             beside,
             map,
             proved: std::collections::BTreeSet::new(),
+            uses_gpu,
         }
     }))
 }

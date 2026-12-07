@@ -131,8 +131,8 @@ fn command(args: &[OsString]) -> Result<ExitCode, String> {
                     request.target.name()
                 ));
             }
-            let executable = build(&request)?;
-            run_to_the_end(&executable, &request.words)
+            let (executable, uses_gpu) = build_with_gpu(&request)?;
+            run_to_the_end(&executable, &request.words, uses_gpu)
         }
         "check" => check(rest, timings),
         "hole" => hole(rest, timings),
@@ -931,10 +931,23 @@ fn build(request: &Request) -> Result<PathBuf, String> {
     build_reading(request, &mut Vec::new())
 }
 
+fn build_with_gpu(request: &Request) -> Result<(PathBuf, bool), String> {
+    let mut timings = Timings::new();
+    let result = build_timed(request, &mut timings, &mut Vec::new());
+    match (result, request.timings) {
+        (Ok(built), true) => {
+            eprintln!("{}", timings.report());
+            Ok(built)
+        }
+        (Err(message), true) => Err(format!("{message}\n{}", timings.report())),
+        (result, false) => result,
+    }
+}
+
 /// `build`, which also says which files it read.
 fn build_reading(request: &Request, read: &mut Vec<PathBuf>) -> Result<PathBuf, String> {
     let mut timings = Timings::new();
-    let result = build_timed(request, &mut timings, read);
+    let result = build_timed(request, &mut timings, read).map(|(path, _)| path);
     match (result, request.timings) {
         (Ok(path), true) => {
             eprintln!("{}", timings.report());
@@ -946,14 +959,14 @@ fn build_reading(request: &Request, read: &mut Vec<PathBuf>) -> Result<PathBuf, 
 }
 
 /// Builds the entry into an executable in the current folder, and returns
-/// its path.
+/// its path and whether it dispatches GPU compute operations.
 fn build_timed(
     request: &Request,
     timings: &mut Timings,
     read: &mut Vec<PathBuf>,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, bool), String> {
     if let Some(task) = &request.task {
-        return build_task(task, request, timings, read);
+        return build_task(task, request, timings, read).map(|p| (p, false));
     }
     let entry = &request.entry;
     let (stem, source, files) = timings.stage("read", || {
@@ -976,6 +989,7 @@ fn build_timed(
         let text = files.render(&file, &source, &errors);
         text.strip_suffix('\n').unwrap_or(&text).to_string()
     })?;
+    let uses_gpu = built.uses_gpu;
     let cwd = files.root.clone();
     let name = if stem == "main" {
         cwd.file_name().unwrap_or(stem)
@@ -995,7 +1009,7 @@ fn build_timed(
             Ok(())
         })
         .map_err(|e: std::io::Error| format!("{}: {e}", output.display()))?;
-    Ok(output)
+    Ok((output, uses_gpu))
 }
 
 /// Writes the executable, replacing any file already there, and lets the
@@ -1023,10 +1037,20 @@ fn run(
     control: Option<&Control>,
     output: std::process::Stdio,
 ) -> std::io::Result<std::process::Child> {
+    run_with_gpu(executable, words, control, None, output)
+}
+
+fn run_with_gpu(
+    executable: &Path,
+    words: &[OsString],
+    control: Option<&Control>,
+    gpu: Option<&Control>,
+    output: std::process::Stdio,
+) -> std::io::Result<std::process::Child> {
     let mut command = std::process::Command::new(executable);
     command.args(words).stdout(output);
     #[cfg(unix)]
-    if let Some(socket) = control {
+    if control.is_some() || gpu.is_some() {
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
         unsafe extern "C" {
@@ -1034,23 +1058,34 @@ fn run(
             fn fcntl(fd: i32, command: i32, argument: i32) -> i32;
         }
         const AT: i32 = 3;
+        const GPU_AT: i32 = smith::target::gpu_runtime::GPU_FD;
         const F_SETFD: i32 = 2;
-        let from = socket.as_raw_fd();
+        let ctrl_from = control.map(|s| s.as_raw_fd());
+        let gpu_from = gpu.map(|s| s.as_raw_fd());
         // SAFETY: only `dup2` and `fcntl` are called between the fork and the
         // exec, which is safe there. `dup2` leaves the new descriptor open
         // across the exec, and `fcntl` does it for one that is already there.
         unsafe {
             command.pre_exec(move || {
-                if from == AT {
-                    fcntl(AT, F_SETFD, 0);
-                } else if dup2(from, AT) < 0 {
-                    return Err(std::io::Error::last_os_error());
+                if let Some(from) = ctrl_from {
+                    if from == AT {
+                        fcntl(AT, F_SETFD, 0);
+                    } else if dup2(from, AT) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if let Some(from) = gpu_from {
+                    if from == GPU_AT {
+                        fcntl(GPU_AT, F_SETFD, 0);
+                    } else if dup2(from, GPU_AT) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
                 }
                 Ok(())
             });
         }
     }
-    let _ = control;
+    let _ = (control, gpu);
     command.spawn()
 }
 
@@ -1061,11 +1096,49 @@ type Control = std::os::unix::net::UnixStream;
 type Control = ();
 
 /// Runs a built executable with the words it is started with, and exits as it
-/// does.
-fn run_to_the_end(executable: &Path, words: &[OsString]) -> Result<ExitCode, String> {
-    let status = run(executable, words, None, std::process::Stdio::inherit())
-        .and_then(|mut child| child.wait())
+/// does. When `uses_gpu` is true and a GPU backend (Metal on macOS, Vulkan on
+/// Linux/Windows) is available, attaches the GPU compute runtime on `GPU_FD`.
+fn run_to_the_end(
+    executable: &Path,
+    words: &[OsString],
+    uses_gpu: bool,
+) -> Result<ExitCode, String> {
+    #[cfg(unix)]
+    let gpu_session = if uses_gpu {
+        smith::target::gpu_runtime::try_start_unix()
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let gpu_session: Option<(Control, ())> = {
+        let _ = uses_gpu;
+        None
+    };
+
+    let (client_sock, server_handle) = match gpu_session {
+        Some((c, h)) => (Some(c), Some(h)),
+        None => (None, None),
+    };
+    let mut child = run_with_gpu(
+        executable,
+        words,
+        None,
+        client_sock.as_ref(),
+        std::process::Stdio::inherit(),
+    )
+    .map_err(|e| format!("{}: {e}", executable.display()))?;
+    // Close the parent's copy of the client end immediately so the GPU server
+    // sees EOF as soon as the child process exits.
+    drop(client_sock);
+    let status = child
+        .wait()
         .map_err(|e| format!("{}: {e}", executable.display()))?;
+    #[cfg(unix)]
+    if let Some(handle) = server_handle {
+        let _ = handle.join();
+    }
+    #[cfg(not(unix))]
+    let _ = server_handle;
     let code = status.code().unwrap_or(1);
     Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
 }
@@ -1192,8 +1265,8 @@ fn run_task(task: &str, flags: &[OsString], timings: bool) -> Result<ExitCode, S
         watched: false,
         words: flags.to_vec(),
     };
-    let executable = build(&request)?;
-    run_to_the_end(&executable, flags)
+    let (executable, uses_gpu) = build_with_gpu(&request)?;
+    run_to_the_end(&executable, flags, uses_gpu)
 }
 
 /// The path made absolute by the folder the command runs in.

@@ -741,9 +741,19 @@ mod imp {
             &self,
             kernel: &CompiledMslKernel,
         ) -> Result<MetalPipeline, String> {
+            self.compile_pipeline_raw(&kernel.source, &kernel.entry_point, kernel.binding_count())
+        }
+
+        /// Compiles raw MSL source and entry point name into a `MetalPipeline`.
+        pub fn compile_pipeline_raw(
+            &self,
+            source: &str,
+            entry_point: &str,
+            binding_count: u32,
+        ) -> Result<MetalPipeline, String> {
             let _pool = AutoreleasePool::new(&self.libs);
 
-            let src_ns = self.libs.ns_string(&kernel.source)?;
+            let src_ns = self.libs.ns_string(source)?;
             let mut err: Id = ptr::null_mut();
             let sel_new_lib = self.libs.sel(c"newLibraryWithSource:options:error:");
             let lib_raw = unsafe {
@@ -757,20 +767,18 @@ mod imp {
             };
             if lib_raw.is_null() {
                 return Err(format!(
-                    "Metal MSL compilation failed for `{}`: {}",
-                    kernel.entry_point,
+                    "Metal MSL compilation failed for `{entry_point}`: {}",
                     self.libs.error_description(err)
                 ));
             }
             let lib = OwnedObjc::new(Arc::clone(&self.libs), lib_raw);
 
-            let fn_name_ns = self.libs.ns_string(&kernel.entry_point)?;
+            let fn_name_ns = self.libs.ns_string(entry_point)?;
             let sel_new_fn = self.libs.sel(c"newFunctionWithName:");
             let func_raw = unsafe { self.libs.msg_id_id(lib.raw(), sel_new_fn, fn_name_ns) };
             if func_raw.is_null() {
                 return Err(format!(
-                    "Metal entry point `{}` not found in compiled library",
-                    kernel.entry_point
+                    "Metal entry point `{entry_point}` not found in compiled library"
                 ));
             }
             let func = OwnedObjc::new(Arc::clone(&self.libs), func_raw);
@@ -783,8 +791,7 @@ mod imp {
             };
             if state_raw.is_null() {
                 return Err(format!(
-                    "Metal compute pipeline creation failed for `{}`: {}",
-                    kernel.entry_point,
+                    "Metal compute pipeline creation failed for `{entry_point}`: {}",
                     self.libs.error_description(pipe_err)
                 ));
             }
@@ -793,7 +800,7 @@ mod imp {
             Ok(MetalPipeline {
                 libs: Arc::clone(&self.libs),
                 state: state.into_raw(),
-                binding_count: kernel.binding_count(),
+                binding_count,
             })
         }
 
@@ -1735,6 +1742,15 @@ mod imp {
         pub fn compile_pipeline(
             &self,
             _kernel: &CompiledMslKernel,
+        ) -> Result<MetalPipeline, String> {
+            Err("Metal is only available on macOS".to_string())
+        }
+
+        pub fn compile_pipeline_raw(
+            &self,
+            _source: &str,
+            _entry_point: &str,
+            _binding_count: u32,
         ) -> Result<MetalPipeline, String> {
             Err("Metal is only available on macOS".to_string())
         }

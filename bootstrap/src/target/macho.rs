@@ -99,8 +99,8 @@ pub fn slot(call: Raw) -> usize {
         Raw::LSeek => 23,
         Raw::FChmod => 24,
         Raw::RecvMsg => 25,
-        Raw::Read => READ,
-        Raw::Write => WRITE,
+        Raw::Read | Raw::GpuRead => READ,
+        Raw::Write | Raw::GpuWrite => WRITE,
         Raw::Kind
         | Raw::EpollCreate1
         | Raw::EpollCtl

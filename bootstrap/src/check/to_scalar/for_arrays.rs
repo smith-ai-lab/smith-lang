@@ -9,6 +9,10 @@
 use super::functions_calls_and_lambdas::used_names;
 use super::*;
 use crate::parser::{Expr, For, Stmt};
+use crate::scalar::runtime::Runtime;
+use crate::target::gpu_runtime::{
+    BINDING_INLINE, BINDING_RESIDENT, OUT_INLINE, OUT_RESIDENT, encode_kernel_blob,
+};
 use crate::target::spirv::{
     BufferBinding, DEFAULT_LOCAL_SIZE, ElementType, KernelSpec, ReductionKind,
 };
@@ -27,13 +31,19 @@ impl<'a> Lowering<'a> {
         if size == 0 {
             return (ty.clone(), Vec::new());
         }
-        if self.in_device > 0
-            && self.gpu_kernels.is_some()
+        let extracted_spec = if self.in_device > 0
+            && !self.in_comptime
+            && !self.in_gpu_kernel
             && self.skip_for_addr != Some(addr(expr))
-            && let Some(spec) = self.extract_for_kernel(out, &ty, f, ReductionKind::None, env)
+        {
+            self.extract_for_kernel(out, &ty, f, ReductionKind::None, env)
+        } else {
+            None
+        };
+        if let Some(ref spec) = extracted_spec
             && let Some(kernels) = self.gpu_kernels.as_mut()
         {
-            kernels.push(spec);
+            kernels.push(spec.clone());
         }
         let sizes = match &ty {
             Ty::Matrix(_, sizes) => sizes.clone(),
@@ -57,6 +67,62 @@ impl<'a> Lowering<'a> {
             stride,
             size,
         };
+        if let Some(ref spec) = extracted_spec
+            && let Some((kernel_id, datum_idx)) = self.embed_gpu_kernel_blob(spec)
+            && let Some((bindings_ptr, binding_count)) = self.build_gpu_bindings(out, spec)
+        {
+            let out_mode = if self.in_gpu_run {
+                OUT_RESIDENT
+            } else {
+                OUT_INLINE
+            };
+            let out_bytes =
+                u64::from(spec.output.len) * u64::from(spec.output.element.byte_stride());
+            let kid = out.int(form::Bits::B32, i128::from(kernel_id));
+            let blob_addr = out.constant(form::Constant::Data(datum_idx), form::Type::Address);
+            let bcount = out.int(form::Bits::B64, i128::from(binding_count));
+            let omode = out.int(form::Bits::B32, i128::from(out_mode));
+            let obytes = out.int(form::Bits::B64, i128::from(out_bytes));
+            let res = self.call_runtime(
+                out,
+                Runtime::GpuDispatch,
+                vec![
+                    kid,
+                    blob_addr,
+                    bindings_ptr,
+                    bcount,
+                    omode,
+                    home.frame,
+                    obytes,
+                ],
+                vec![
+                    form::Type::Int(form::Bits::B8),
+                    form::Type::Int(form::Bits::B64),
+                ],
+            );
+            let ok = res[0];
+            let out_handle = res[1];
+            let cpu_blk = out.new_block();
+            let done_blk = out.new_block();
+            out.switch_to(ok, vec![cpu_blk, done_blk]);
+            out.current = cpu_blk;
+            let saved_in_device = self.in_device;
+            let saved_kernels = self.gpu_kernels.take();
+            self.in_device = 0;
+            self.round(out, &f.round, Some((&home, element, &indices)), env);
+            self.in_device = saved_in_device;
+            self.gpu_kernels = saved_kernels;
+            out.blocks[out.current].end = form::End::Jump(form::Jump {
+                block: done_blk,
+                args: Vec::new(),
+            });
+            out.current = done_blk;
+            if self.in_gpu_run {
+                self.last_gpu_handle = Some(out_handle);
+                self.gpu_run_temp_handles.push(out_handle);
+            }
+            return (ty.clone(), out.load_array(&home));
+        }
         self.round(out, &f.round, Some((&home, element, &indices)), env);
         (ty.clone(), out.load_array(&home))
     }
@@ -140,23 +206,141 @@ impl<'a> Lowering<'a> {
         } else {
             ReductionKind::Sum
         };
+        if self.in_gpu_kernel
+            && let Some(res) = self.kernel_reduction_loop(out, &call.args[0].value, kind, env)
+        {
+            return res;
+        }
         let mut prev_skip = None;
-        if self.in_device > 0 && self.gpu_kernels.is_some() {
+        let extracted_spec = if self.in_device > 0 && !self.in_comptime && !self.in_gpu_kernel {
             let arg_expr = &call.args[0].value;
             let arg_ty = self.typed.type_of(arg_expr, env);
             if let Expr::For(f) = arg_expr {
-                if let Some(spec) = self.extract_for_kernel(out, &arg_ty, f, kind, env)
-                    && let Some(kernels) = self.gpu_kernels.as_mut()
-                {
-                    kernels.push(spec);
+                let spec = self.extract_for_kernel(out, &arg_ty, f, kind, env);
+                if spec.is_some() {
                     prev_skip = self.skip_for_addr.replace(addr(arg_expr));
                 }
-            } else if let Some(spec) = self.extract_direct_reduction_kernel(&arg_ty, kind)
-                && let Some(kernels) = self.gpu_kernels.as_mut()
-            {
-                kernels.push(spec);
+                spec
+            } else {
+                let direct_name = match arg_expr {
+                    Expr::Name { name, .. } => Some(name.as_str()),
+                    _ => None,
+                };
+                self.extract_direct_reduction_kernel(&arg_ty, kind, direct_name)
             }
+        } else {
+            None
+        };
+        if let Some(ref spec) = extracted_spec
+            && let Some(kernels) = self.gpu_kernels.as_mut()
+        {
+            kernels.push(spec.clone());
         }
+
+        if let Some(ref spec) = extracted_spec
+            && let Some((kernel_id, datum_idx)) = self.embed_gpu_kernel_blob(spec)
+            && let Some((bindings_ptr, binding_count)) = self.build_gpu_bindings(out, spec)
+        {
+            let out_bytes = u64::from(spec.output.element.byte_stride());
+            let fty = spec.output.element.scalar_type();
+            let out_slot = out.emit(
+                form::Op::Frame {
+                    bytes: out_bytes.max(8),
+                },
+                vec![form::Type::Address],
+            )[0];
+            let kid = out.int(form::Bits::B32, i128::from(kernel_id));
+            let blob_addr = out.constant(form::Constant::Data(datum_idx), form::Type::Address);
+            let bcount = out.int(form::Bits::B64, i128::from(binding_count));
+            let omode = out.int(form::Bits::B32, i128::from(OUT_INLINE));
+            let obytes = out.int(form::Bits::B64, i128::from(out_bytes));
+            let res = self.call_runtime(
+                out,
+                Runtime::GpuDispatch,
+                vec![
+                    kid,
+                    blob_addr,
+                    bindings_ptr,
+                    bcount,
+                    omode,
+                    out_slot,
+                    obytes,
+                ],
+                vec![
+                    form::Type::Int(form::Bits::B8),
+                    form::Type::Int(form::Bits::B64),
+                ],
+            );
+            let ok = res[0];
+            let cpu_blk = out.new_block();
+            let gpu_blk = out.new_block();
+            let done_blk = out.new_block();
+            let done_param = out.fresh(fty);
+            out.blocks[done_blk].params = vec![done_param];
+            out.switch_to(ok, vec![cpu_blk, gpu_blk]);
+
+            out.current = gpu_blk;
+            let gpu_val = out.emit(
+                form::Op::Load {
+                    ty: fty,
+                    address: out_slot,
+                },
+                vec![fty],
+            )[0];
+            out.blocks[out.current].end = form::End::Jump(form::Jump {
+                block: done_blk,
+                args: vec![gpu_val],
+            });
+
+            out.current = cpu_blk;
+            let saved_in_device = self.in_device;
+            let saved_kernels = self.gpu_kernels.take();
+            self.in_device = 0;
+            let (arg_ty, vals) = self.expr(out, &call.args[0].value, env);
+            self.in_device = saved_in_device;
+            self.gpu_kernels = saved_kernels;
+            if self.skip_for_addr == Some(addr(&call.args[0].value)) {
+                self.skip_for_addr = prev_skip;
+            }
+            let (elem_ty, total) = arg_ty.elements().expect("checked");
+            let Ty::Float(size) = *elem_ty else {
+                unreachable!("checked")
+            };
+            let fbits = float_bits(size);
+            let mut acc = match vals.first() {
+                Some(&first) => first,
+                None => match fbits {
+                    form::FloatBits::F32 => {
+                        out.constant(form::Constant::Float(0.0f32.to_bits() as u64), fty)
+                    }
+                    form::FloatBits::F64 => {
+                        out.constant(form::Constant::Float(0.0f64.to_bits()), fty)
+                    }
+                },
+            };
+            for &v in vals.iter().skip(1) {
+                acc = out.float_binary(form::FloatBinary::Add, acc, v);
+            }
+            if call.callee == "mean" {
+                let denom = match fbits {
+                    form::FloatBits::F32 => {
+                        out.constant(form::Constant::Float((total as f32).to_bits() as u64), fty)
+                    }
+                    form::FloatBits::F64 => {
+                        out.constant(form::Constant::Float((total as f64).to_bits()), fty)
+                    }
+                };
+                acc = out.float_binary(form::FloatBinary::Div, acc, denom);
+            }
+            out.blocks[out.current].end = form::End::Jump(form::Jump {
+                block: done_blk,
+                args: vec![acc],
+            });
+
+            out.current = done_blk;
+            return (elem_ty.clone(), vec![done_param]);
+        }
+
         let (arg_ty, vals) = self.expr(out, &call.args[0].value, env);
         if self.skip_for_addr == Some(addr(&call.args[0].value)) {
             self.skip_for_addr = prev_skip;
@@ -191,6 +375,140 @@ impl<'a> Lowering<'a> {
             acc = out.float_binary(form::FloatBinary::Div, acc, denom);
         }
         (elem_ty.clone(), vec![acc])
+    }
+
+    /// Lowers `sum(for k { ... })`, `mean(for k { ... })`, or `sum(arr)` inside
+    /// a GPU compute kernel body directly into a scalar accumulator loop so
+    /// contractions like matmul (`for i, j { sum(for k { a[i, k] * b[k, j] }) }`)
+    /// and matvec (`for o { sum(for k { w[o, k] * x[k] }) }`) require no stack
+    /// frame and emit a compact GPU loop.
+    fn kernel_reduction_loop(
+        &mut self,
+        out: &mut Out<'a>,
+        arg_expr: &'a Expr,
+        kind: ReductionKind,
+        env: &[Ty],
+    ) -> Option<(Ty, Vec<form::Value>)> {
+        let arg_ty = self.typed.type_of(arg_expr, env);
+        let (elem_ty, total) = arg_ty.elements()?;
+        let Ty::Float(size) = *elem_ty else {
+            return None;
+        };
+        let fbits = float_bits(size);
+        let fty = form::Type::Float(fbits);
+        let zero = match fbits {
+            form::FloatBits::F32 => {
+                out.constant(form::Constant::Float(0.0f32.to_bits() as u64), fty)
+            }
+            form::FloatBits::F64 => out.constant(form::Constant::Float(0.0f64.to_bits()), fty),
+        };
+        if total == 0 {
+            return Some((elem_ty.clone(), vec![zero]));
+        }
+
+        // Only handle `for` comprehensions or direct buffer-backed names.
+        let direct_home = match arg_expr {
+            Expr::For(_) => None,
+            Expr::Name { name, .. } => out.frames[out.at]
+                .iter()
+                .rev()
+                .find(|b| b.name == *name)
+                .and_then(|b| b.home.clone()),
+            _ => return None,
+        };
+        if !matches!(arg_expr, Expr::For(_)) && direct_home.is_none() {
+            return None;
+        }
+
+        let start_k = out.int(form::Bits::B32, 0);
+        let limit_k = out.int(form::Bits::B32, i128::from(total));
+        let header = out.new_block();
+        let k_param = out.fresh(form::Type::Int(form::Bits::B32));
+        let acc_param = out.fresh(fty);
+        out.blocks[header].params = vec![k_param, acc_param];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: header,
+            args: vec![start_k, zero],
+        });
+
+        out.current = header;
+        let cond = out.compare(form::Compare::LessU, k_param, limit_k);
+        let exit = out.new_block();
+        let body = out.new_block();
+        let exit_acc = out.fresh(fty);
+        out.blocks[exit].params = vec![exit_acc];
+        out.blocks[header].end = form::End::Switch {
+            on: cond,
+            jumps: vec![
+                form::Jump {
+                    block: exit,
+                    args: vec![acc_param],
+                },
+                form::Jump {
+                    block: body,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = body;
+        let elem_val = if let Expr::For(inner_f) = arg_expr {
+            let sizes = match &arg_ty {
+                Ty::Matrix(_, s) => s.clone(),
+                _ => vec![total],
+            };
+            let indices: Vec<(&str, u64)> = inner_f
+                .indices
+                .iter()
+                .zip(&sizes)
+                .map(|((name, _), &n)| (name.as_str(), n))
+                .collect();
+            let saved_len = out.names().len();
+            self.define_indices(out, &indices, (k_param, Int::U32));
+            let gives = self.block(out, &inner_f.round.body, env);
+            out.names_mut().truncate(saved_len);
+            let Stmt::Expr(last_expr) = inner_f.round.body.last()? else {
+                return None;
+            };
+            let given = self.typed.type_of(last_expr, env);
+            let held = self.held_as(out, &given, elem_ty, gives);
+            *held.first()?
+        } else {
+            let home = direct_home.expect("checked");
+            let stride = out.int(form::Bits::B32, i128::from(home.stride));
+            let offset = out.binary(form::Binary::Mul, k_param, stride);
+            let addr = out.binary(form::Binary::Add, home.frame, offset);
+            out.emit(
+                form::Op::Load {
+                    ty: fty,
+                    address: addr,
+                },
+                vec![fty],
+            )[0]
+        };
+
+        let next_acc = out.float_binary(form::FloatBinary::Add, acc_param, elem_val);
+        let one = out.int(form::Bits::B32, 1);
+        let next_k = out.binary(form::Binary::Add, k_param, one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: header,
+            args: vec![next_k, next_acc],
+        });
+
+        out.current = exit;
+        let mut final_acc = exit_acc;
+        if kind == ReductionKind::Mean {
+            let denom = match fbits {
+                form::FloatBits::F32 => {
+                    out.constant(form::Constant::Float((total as f32).to_bits() as u64), fty)
+                }
+                form::FloatBits::F64 => {
+                    out.constant(form::Constant::Float((total as f64).to_bits()), fty)
+                }
+            };
+            final_acc = out.float_binary(form::FloatBinary::Div, final_acc, denom);
+        }
+        Some((elem_ty.clone(), vec![final_acc]))
     }
 
     /// Extracts a standalone GPU compute [`KernelSpec`] for `for` comprehension `f`.
@@ -323,13 +641,16 @@ impl<'a> Lowering<'a> {
 
         // Temporarily pause nested kernel recording while lowering this kernel's body.
         let saved_kernels = self.gpu_kernels.take();
+        let prev_in_gpu_kernel = self.in_gpu_kernel;
         let Some(Stmt::Expr(last_expr)) = f.round.body.last() else {
             self.gpu_kernels = saved_kernels;
             return None;
         };
+        self.in_gpu_kernel = true;
         let gives = self.block(&mut kout, &f.round.body, env);
         let given = self.typed.type_of(last_expr, env);
         let held = self.held_as(&mut kout, &given, element, gives);
+        self.in_gpu_kernel = prev_in_gpu_kernel;
         self.gpu_kernels = saved_kernels;
 
         if held.len() != 1 {
@@ -384,6 +705,7 @@ impl<'a> Lowering<'a> {
         &self,
         arg_ty: &Ty,
         reduction: ReductionKind,
+        direct_name: Option<&str>,
     ) -> Option<KernelSpec> {
         let (element, total) = arg_ty.elements()?;
         if total == 0 {
@@ -433,7 +755,7 @@ impl<'a> Lowering<'a> {
             local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
             inputs: vec![BufferBinding {
                 binding: 0,
-                name: "in0".to_string(),
+                name: direct_name.unwrap_or("in0").to_string(),
                 element: et,
                 len: total as u32,
                 shape,
@@ -450,6 +772,445 @@ impl<'a> Lowering<'a> {
             reduction,
             body: body_fn,
         })
+    }
+
+    /// Compiles `spec` to both SPIR-V (Linux/Windows) and MSL (macOS) and embeds
+    /// `[spirv_len: u32][msl_len: u32][spirv_blob][msl_blob]` into `self.data`.
+    fn embed_gpu_kernel_blob(&mut self, spec: &KernelSpec) -> Option<(u32, usize)> {
+        let kernel_id = self.next_gpu_kernel_id;
+        let spirv_blob = encode_kernel_blob(kernel_id, spec, false).unwrap_or_default();
+        let msl_blob = encode_kernel_blob(kernel_id, spec, true).unwrap_or_default();
+        if spirv_blob.is_empty() && msl_blob.is_empty() {
+            return None;
+        }
+        self.next_gpu_kernel_id += 1;
+        let mut combined = Vec::with_capacity(8 + spirv_blob.len() + msl_blob.len());
+        combined.extend_from_slice(&(spirv_blob.len() as u32).to_le_bytes());
+        combined.extend_from_slice(&(msl_blob.len() as u32).to_le_bytes());
+        combined.extend_from_slice(&spirv_blob);
+        combined.extend_from_slice(&msl_blob);
+        let datum_idx = self.data.len();
+        self.data.push(form::Datum::from(combined));
+        Some((kernel_id, datum_idx))
+    }
+
+    /// Stores `vals` (representing a fixed-size GPU array/matrix/scalar of
+    /// `et`) into a fresh stack frame and returns `(frame_addr, byte_len)`.
+    fn store_gpu_values_to_frame(
+        out: &mut Out<'a>,
+        vals: &[form::Value],
+        et: ElementType,
+    ) -> (form::Value, u64) {
+        let stride = u64::from(et.byte_stride());
+        let byte_len = (vals.len() as u64) * stride;
+        let frame = out.emit(
+            form::Op::Frame {
+                bytes: byte_len.max(8),
+            },
+            vec![form::Type::Address],
+        )[0];
+        let want_ty = et.scalar_type();
+        for (i, &v) in vals.iter().enumerate() {
+            let coerced = match (out.types[v.0], want_ty) {
+                (a, b) if a == b => v,
+                (form::Type::Int(from_b), form::Type::Int(form::Bits::B32))
+                    if from_b.count() < 32 =>
+                {
+                    let signed = matches!(et, ElementType::I32);
+                    out.resize(signed, v, form::Bits::B32)
+                }
+                _ => v,
+            };
+            let addr = out.moved(frame, (i as u64) * stride);
+            out.emit(
+                form::Op::Store {
+                    ty: want_ty,
+                    address: addr,
+                    value: coerced,
+                },
+                Vec::new(),
+            );
+        }
+        (frame, byte_len)
+    }
+
+    /// Builds the on-stack bindings table for `Runtime::GpuDispatch`.
+    /// Each 24-byte entry is `[kind: u32, pad: u32, ptr_or_id: Address/u64, byte_len: u64]`.
+    fn build_gpu_bindings(
+        &mut self,
+        out: &mut Out<'a>,
+        spec: &KernelSpec,
+    ) -> Option<(form::Value, u64)> {
+        let count = spec.inputs.len();
+        let table = out.emit(
+            form::Op::Frame {
+                bytes: (count.max(1) as u64) * 24,
+            },
+            vec![form::Type::Address],
+        )[0];
+        for (idx, inp) in spec.inputs.iter().enumerate() {
+            let bound = out.frames[out.at]
+                .iter()
+                .rev()
+                .find(|b| b.name == inp.name)?
+                .clone();
+            let byte_len = u64::from(inp.len) * u64::from(inp.element.byte_stride());
+            let host_ptr = if let Some(ref home) = bound.home {
+                home.frame
+            } else {
+                if bound.values.len() != inp.len as usize {
+                    return None;
+                }
+                Self::store_gpu_values_to_frame(out, &bound.values, inp.element).0
+            };
+            let entry = out.moved(table, (idx as u64) * 24);
+            let off8 = out.moved(entry, 8);
+            let off16 = out.moved(entry, 16);
+            let len_val = out.int(form::Bits::B64, i128::from(byte_len));
+            out.emit(
+                form::Op::Store {
+                    ty: form::Type::Int(form::Bits::B64),
+                    address: off16,
+                    value: len_val,
+                },
+                Vec::new(),
+            );
+            if let Some(&handle) = out.gpu_handles.get(&inp.name) {
+                let zero64 = out.int(form::Bits::B64, 0);
+                let is_zero = out.compare(form::Compare::Equal, handle, zero64);
+                let res_blk = out.new_block();
+                let inl_blk = out.new_block();
+                let next_blk = out.new_block();
+                out.switch_to(is_zero, vec![res_blk, inl_blk]);
+
+                out.current = res_blk;
+                let k_res = out.int(form::Bits::B32, i128::from(BINDING_RESIDENT));
+                out.emit(
+                    form::Op::Store {
+                        ty: form::Type::Int(form::Bits::B32),
+                        address: entry,
+                        value: k_res,
+                    },
+                    Vec::new(),
+                );
+                out.emit(
+                    form::Op::Store {
+                        ty: form::Type::Int(form::Bits::B64),
+                        address: off8,
+                        value: handle,
+                    },
+                    Vec::new(),
+                );
+                out.blocks[out.current].end = form::End::Jump(form::Jump {
+                    block: next_blk,
+                    args: Vec::new(),
+                });
+
+                out.current = inl_blk;
+                let k_inl = out.int(form::Bits::B32, i128::from(BINDING_INLINE));
+                out.emit(
+                    form::Op::Store {
+                        ty: form::Type::Int(form::Bits::B32),
+                        address: entry,
+                        value: k_inl,
+                    },
+                    Vec::new(),
+                );
+                out.emit(
+                    form::Op::Store {
+                        ty: form::Type::Address,
+                        address: off8,
+                        value: host_ptr,
+                    },
+                    Vec::new(),
+                );
+                out.blocks[out.current].end = form::End::Jump(form::Jump {
+                    block: next_blk,
+                    args: Vec::new(),
+                });
+
+                out.current = next_blk;
+            } else {
+                let k_inl = out.int(form::Bits::B32, i128::from(BINDING_INLINE));
+                out.emit(
+                    form::Op::Store {
+                        ty: form::Type::Int(form::Bits::B32),
+                        address: entry,
+                        value: k_inl,
+                    },
+                    Vec::new(),
+                );
+                out.emit(
+                    form::Op::Store {
+                        ty: form::Type::Address,
+                        address: off8,
+                        value: host_ptr,
+                    },
+                    Vec::new(),
+                );
+            }
+        }
+        Some((table, count as u64))
+    }
+
+    /// Lowers `std.gpu.upload(value)` so fixed-size GPU arrays/matrices are
+    /// uploaded into persistent device memory (returning `handle = 0` on CPU
+    /// fallback).
+    pub(super) fn gpu_upload_call(
+        &mut self,
+        out: &mut Out<'a>,
+        call: &'a Call,
+        _instance: &Instance,
+        gives: &Ty,
+        env: &[Ty],
+    ) -> Option<(Ty, Vec<form::Value>)> {
+        if call.args.len() != 1 {
+            return None;
+        }
+        let (val_ty, val_scalars) = self.expr(out, &call.args[0].value, env);
+        let handle = if let Some((elem_ty, total)) = val_ty.elements()
+            && total > 0
+            && let Some(et) = element_type_of(elem_ty)
+            && val_scalars.len() == total as usize
+        {
+            let (frame, byte_len) = Self::store_gpu_values_to_frame(out, &val_scalars, et);
+            let blen = out.int(form::Bits::B64, i128::from(byte_len));
+            self.call_runtime(
+                out,
+                Runtime::GpuUpload,
+                vec![frame, blen],
+                vec![form::Type::Int(form::Bits::B64)],
+            )[0]
+        } else {
+            out.int(form::Bits::B64, 0)
+        };
+        let mut out_vals = Vec::with_capacity(1 + val_scalars.len());
+        out_vals.push(handle);
+        out_vals.extend(val_scalars);
+        let closed = self.close(out, gives, out_vals);
+        Some((gives.clone(), closed))
+    }
+
+    /// Lowers `std.gpu.download(take buf)` so persistent device buffers read
+    /// back from GPU memory and free their device handle (falling back cleanly
+    /// to host values when `handle == 0`).
+    pub(super) fn gpu_download_call(
+        &mut self,
+        out: &mut Out<'a>,
+        call: &'a Call,
+        _instance: &Instance,
+        gives: &Ty,
+        env: &[Ty],
+    ) -> Option<(Ty, Vec<form::Value>)> {
+        if call.args.len() != 1 {
+            return None;
+        }
+        let (buf_ty, raw_buf_scalars) = self.expr(out, &call.args[0].value, env);
+        let buf_scalars = self.open(out, &buf_ty, &raw_buf_scalars);
+        if buf_scalars.is_empty() {
+            return None;
+        }
+        let handle = buf_scalars[0];
+        let host_vals = &buf_scalars[1..];
+        if let Some((elem_ty, total)) = gives.elements()
+            && total > 0
+            && let Some(et) = element_type_of(elem_ty)
+            && host_vals.len() == total as usize
+        {
+            let stride = u64::from(et.byte_stride());
+            let byte_len = total * stride;
+            let dst_frame = out.emit(
+                form::Op::Frame {
+                    bytes: byte_len.max(8),
+                },
+                vec![form::Type::Address],
+            )[0];
+            let blen = out.int(form::Bits::B64, i128::from(byte_len));
+            let free_after = out.int(form::Bits::B8, 1);
+            let ok = self.call_runtime(
+                out,
+                Runtime::GpuDownload,
+                vec![handle, dst_frame, blen, free_after],
+                vec![form::Type::Int(form::Bits::B8)],
+            )[0];
+
+            let gpu_blk = out.new_block();
+            let cpu_blk = out.new_block();
+            let done_blk = out.new_block();
+            let done_params: Vec<form::Value> = host_vals
+                .iter()
+                .map(|&v| out.fresh(out.types[v.0]))
+                .collect();
+            out.blocks[done_blk].params = done_params.clone();
+            out.switch_to(ok, vec![cpu_blk, gpu_blk]);
+
+            out.current = gpu_blk;
+            let want_ty = et.scalar_type();
+            let mut gpu_vals = Vec::with_capacity(host_vals.len());
+            for (i, &hv) in host_vals.iter().enumerate() {
+                let addr = out.moved(dst_frame, (i as u64) * stride);
+                let mut loaded = out.emit(
+                    form::Op::Load {
+                        ty: want_ty,
+                        address: addr,
+                    },
+                    vec![want_ty],
+                )[0];
+                if let form::Type::Int(want_b) = out.types[hv.0]
+                    && want_b.count() < 32
+                {
+                    loaded = out.emit(form::Op::Narrow(loaded), vec![form::Type::Int(want_b)])[0];
+                }
+                gpu_vals.push(loaded);
+            }
+            out.blocks[out.current].end = form::End::Jump(form::Jump {
+                block: done_blk,
+                args: gpu_vals,
+            });
+
+            out.current = cpu_blk;
+            out.blocks[out.current].end = form::End::Jump(form::Jump {
+                block: done_blk,
+                args: host_vals.to_vec(),
+            });
+
+            out.current = done_blk;
+            return Some((gives.clone(), done_params));
+        }
+        Some((gives.clone(), host_vals.to_vec()))
+    }
+
+    /// Lowers `std.gpu.run(mut buf) { w -> (next, result) }` keeping `buf`
+    /// resident in device memory across iterations of host loops.
+    pub(super) fn gpu_run_call(
+        &mut self,
+        out: &mut Out<'a>,
+        call: &'a Call,
+        _instance: &Instance,
+        gives: &Ty,
+        env: &[Ty],
+    ) -> Option<(Ty, Vec<form::Value>)> {
+        if call.args.len() != 2 {
+            return None;
+        }
+        let Expr::Name { name: buf_name, .. } = &call.args[0].value else {
+            return None;
+        };
+        let Expr::Lambda(lambda) = &call.args[1].value else {
+            return None;
+        };
+        if lambda.params.len() != 1 {
+            return None;
+        }
+        let buf_at = out.find(buf_name)?;
+        let buf_ty = out.names()[buf_at].ty.clone();
+        let Ty::Struct(_, ref t_args) = buf_ty else {
+            return None;
+        };
+        let inner_ty = t_args.first()?.clone();
+        let raw_buf_vals = out.read(buf_at);
+        let buf_vals = self.open(out, &buf_ty, &raw_buf_vals);
+        if buf_vals.is_empty() {
+            return None;
+        }
+        let old_handle = buf_vals[0];
+        let old_host_vals = buf_vals[1..].to_vec();
+        let inner_scalar_count = old_host_vals.len();
+
+        let saved_names_len = out.names().len();
+        let saved_gpu_handles = std::mem::take(&mut out.gpu_handles);
+        let prev_in_gpu_run = self.in_gpu_run;
+        let saved_temps = std::mem::take(&mut self.gpu_run_temp_handles);
+
+        let w_name = &lambda.params[0].0;
+        out.define(w_name, inner_ty.clone(), old_host_vals);
+        out.gpu_handles.insert(w_name.clone(), old_handle);
+
+        self.in_device += 1;
+        self.in_gpu_run = true;
+        self.last_gpu_handle = None;
+        let raw_pair_vals = self.block(out, &lambda.body, env);
+        self.in_device -= 1;
+        self.in_gpu_run = prev_in_gpu_run;
+
+        let given_back = call.args[0].given_back;
+        let r_ty = if given_back {
+            match gives {
+                Ty::Tuple(items) if items.len() == 2 => items[1].clone(),
+                _ => Ty::Nothing,
+            }
+        } else {
+            gives.clone()
+        };
+        let pair_ty = Ty::Tuple(vec![inner_ty.clone(), r_ty]);
+        let pair_vals = self.open(out, &pair_ty, &raw_pair_vals);
+        if pair_vals.len() < inner_scalar_count {
+            out.names_mut().truncate(saved_names_len);
+            out.gpu_handles = saved_gpu_handles;
+            self.gpu_run_temp_handles = saved_temps;
+            return None;
+        }
+        let next_vals = pair_vals[..inner_scalar_count].to_vec();
+        let result_vals = pair_vals[inner_scalar_count..].to_vec();
+
+        // Determine whether `next` already resides in a GPU device buffer.
+        let kept_handle = match lambda.body.last() {
+            Some(Stmt::Expr(Expr::Tuple { items, .. })) if items.len() == 2 => match &items[0] {
+                Expr::Name { name, .. } => out.gpu_handles.get(name).copied(),
+                Expr::For(_) => self.last_gpu_handle.take(),
+                _ => None,
+            },
+            _ => None,
+        };
+        self.last_gpu_handle = None;
+
+        // Free any intermediate resident GPU buffers created during this step,
+        // and free `old_handle` if replaced by a new buffer.
+        let temps = std::mem::replace(&mut self.gpu_run_temp_handles, saved_temps);
+        for h in temps {
+            if Some(h) != kept_handle {
+                let _ = self.call_runtime(out, Runtime::GpuFree, vec![h], Vec::new());
+            }
+        }
+        if Some(old_handle) != kept_handle {
+            let _ = self.call_runtime(out, Runtime::GpuFree, vec![old_handle], Vec::new());
+        }
+
+        let new_handle = if let Some(h) = kept_handle {
+            h
+        } else if let Some((elem_ty, total)) = inner_ty.elements()
+            && total > 0
+            && let Some(et) = element_type_of(elem_ty)
+            && next_vals.len() == total as usize
+        {
+            let (frame, byte_len) = Self::store_gpu_values_to_frame(out, &next_vals, et);
+            let blen = out.int(form::Bits::B64, i128::from(byte_len));
+            self.call_runtime(
+                out,
+                Runtime::GpuUpload,
+                vec![frame, blen],
+                vec![form::Type::Int(form::Bits::B64)],
+            )[0]
+        } else {
+            out.int(form::Bits::B64, 0)
+        };
+
+        out.names_mut().truncate(saved_names_len);
+        out.gpu_handles = saved_gpu_handles;
+
+        let mut new_buf_vals = Vec::with_capacity(1 + next_vals.len());
+        new_buf_vals.push(new_handle);
+        new_buf_vals.extend(next_vals);
+        let closed_buf = self.close(out, &buf_ty, new_buf_vals);
+
+        if given_back {
+            let mut combined = closed_buf;
+            combined.extend(result_vals);
+            Some((gives.clone(), combined))
+        } else {
+            out.assign(buf_at, closed_buf);
+            Some((gives.clone(), result_vals))
+        }
     }
 }
 
