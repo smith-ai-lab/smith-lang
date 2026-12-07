@@ -31,6 +31,10 @@ pub const ONCE: &[Test] = &[
         ambiguous_or_cyclic_inferred_top_level_values_and_untyped_fn_are_refused,
     ),
     (
+        "imported_top_level_values_refuse_mut_shadowing_and_private_access",
+        imported_top_level_values_refuse_mut_shadowing_and_private_access,
+    ),
+    (
         "a_function_reads_a_value_at_the_top_level_that_another_value_and_a_function_make",
         a_function_reads_a_value_at_the_top_level_that_another_value_and_a_function_make,
     ),
@@ -248,6 +252,70 @@ fn ambiguous_or_cyclic_inferred_top_level_values_and_untyped_fn_are_refused() {
     assert!(
         !found.is_empty(),
         "expected error for fn omitting return type while returning a value"
+    );
+}
+
+/// Imported or qualified top-level values cannot be passed `mut`, assigned to,
+/// or shadowed inside a function, and private top-level values cannot be
+/// imported or accessed from another module.
+fn imported_top_level_values_refuse_mut_shadowing_and_private_access() {
+    let config = "\
+pub struct Vec2 {
+  pub x: f64
+  pub y: f64
+}
+
+pub fn bump(v: mut Vec2) {
+  v.x = v.x + 1.0
+}
+
+pub max_size = 1024
+pub origin = Vec2(x: 0.0, y: 0.0)
+pub xs: List[u64] = [1, 2, 3]
+secret = 42
+";
+    let expect_refused = |main_src: &str, needle: &str| {
+        let errs = lower_project(main_src.as_bytes(), &[("config", config)])
+            .err()
+            .unwrap_or_else(|| panic!("expected error for:\n{main_src}"));
+        assert!(
+            errs.iter().any(|e| e.message.contains(needle)),
+            "expected `{needle}` in {errs:?}\n{main_src}"
+        );
+    };
+
+    // Passing imported or qualified top-level values `mut` is refused.
+    expect_refused(
+        "use config (bump, origin)\n\nfn main() {\n  bump(mut origin)\n}\n",
+        "passed `mut`",
+    );
+    expect_refused(
+        "use config\n\nfn main() {\n  config.bump(mut config.origin)\n}\n",
+        "passed `mut`",
+    );
+    expect_refused(
+        "use config (xs)\n\nfn main() <Alloc> {\n  push(mut xs, 4)\n}\n",
+        "passed `mut`",
+    );
+
+    // Assigning to or rebinding an imported top-level value is refused.
+    expect_refused(
+        "use config (max_size)\n\nfn main() {\n  max_size = 200\n  _ = max_size\n}\n",
+        "fixed",
+    );
+    expect_refused(
+        "use config (max_size)\n\nfn main() {\n  mut max_size = 200\n  _ = max_size\n}\n",
+        "already defined",
+    );
+
+    // Private top-level values cannot be imported or qualified-accessed.
+    expect_refused(
+        "use config (secret)\n\nfn main() {\n  _ = secret\n}\n",
+        "secret",
+    );
+    expect_refused(
+        "use config\n\nfn main() {\n  _ = config.secret\n}\n",
+        "secret",
     );
 }
 

@@ -1760,7 +1760,7 @@ impl<'a> Defs<'a> {
     /// The top-level value function `name` written at `pos` refers to when
     /// imported from another module (via `use mod (name)`, `use mod (orig as name)`,
     /// or qualified `mod.name`).
-    fn imported_top_value(&self, pos: Pos, name: &str) -> Option<usize> {
+    pub(super) fn imported_top_value(&self, pos: Pos, name: &str) -> Option<usize> {
         let here = module_of(pos);
         if let Some((home, orig)) = self.resolution.import_of(here, name)
             && let Some(f) = self
@@ -10780,7 +10780,7 @@ impl<'a> Checker<'a> {
             (end, _) if is_untyped_top_value && self.probing => {
                 if let (Template::Free(idx), End::Value(gives, _)) = (template, end)
                     && !gives.unknown()
-                    && !matches!(gives, Ty::Flex(_))
+                    && !has_flex(&gives)
                 {
                     self.probed_values.insert(idx, gives);
                 }
@@ -11043,6 +11043,17 @@ impl<'a> Checker<'a> {
                 } => {
                     let defined = body.names.iter().position(|(n, _)| n == name);
                     match (defined, ty, var) {
+                        (None, _, _) if self.defs.imported_top_value(*pos, name).is_some() => {
+                            self.expr(body, value, &Want::Any);
+                            let message = if ty.is_none() && !*var {
+                                format!(
+                                    "`{name}` is a value at the top level, which is fixed, so it cannot be assigned to"
+                                )
+                            } else {
+                                format!("`{name}` is already defined, at the top level of the file")
+                            };
+                            self.errors.push(Error::new(*pos, message));
+                        }
                         (Some(at), None, false) => {
                             let needed = body.names[at].1.clone();
                             if body.vars.contains(name)

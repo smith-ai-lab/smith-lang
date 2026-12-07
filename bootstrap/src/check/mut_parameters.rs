@@ -540,7 +540,10 @@ impl<'a> Checker<'a> {
                         ));
                         continue;
                     }
-                    if changed_place(&arg.value).is_none() {
+                    if changed_place(&arg.value).is_none()
+                        || root_name(&arg.value)
+                            .is_some_and(|(pos, name)| defs.imported_top_value(pos, name).is_some())
+                    {
                         self.errors.push(Error::new(
                             arg.value.pos(),
                             "what is passed `mut` is a `mut`, or a field or an item of one, as nothing would see the change to anything else",
@@ -677,5 +680,15 @@ impl Checker<'_> {
             )
             .with_fix(fix),
         );
+    }
+}
+
+/// The root name and position of a place expression, walking through field and
+/// index projections.
+fn root_name(e: &Expr) -> Option<(Pos, &str)> {
+    match e {
+        Expr::Name { name, pos } => Some((*pos, name.as_str())),
+        Expr::Field { of, .. } | Expr::Index { of, .. } => root_name(of),
+        _ => None,
     }
 }
