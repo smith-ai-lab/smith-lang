@@ -131,7 +131,7 @@ This is refused at compile time because `vertex` returns `OutA` where `fragment`
 
 A `Frame` (`without Copy`) represents a render target for one frame. `gpu.clear` clears it to a solid color, and `gpu.draw` draws a `Mesh[V]` through a `Pipeline[V, U]` with uniforms `U`.
 
-For interactive applications, [`window.open`](window.md) acquires and presents a `Frame` for each iteration of the window loop. For headless rendering and deterministic tests, `gpu.offscreen` renders into an offscreen target of fixed dimensions and returns the resulting pixels as a host array.
+For interactive applications, [`window.render`](window.md) acquires and presents a `Frame` on demand inside a [`window.open`](window.md) event loop. For headless rendering and deterministic tests, `gpu.offscreen` renders into an offscreen target of fixed dimensions and returns the resulting pixels as a host array.
 
 ```
 use std.gpu (Vec4)

@@ -1,16 +1,18 @@
 //! Zero-FFI cross-platform native windowing and GPU presentation for `std.window`.
 //!
-//! Connects `std.window`'s `Window` effect and `window.open` to each operating
-//! system's native windowing and GPU surface interface with zero external Rust
-//! crate dependencies:
+//! Connects `std.window`'s `Window` effect (`open`, `next_event`,
+//! `request_redraw`, `render`) to each operating system's native windowing and
+//! GPU surface interface with zero external Rust crate dependencies:
 //!
 //! - **Linux**: Pure-Rust Wayland wire protocol over Unix domain sockets
-//!   (`WAYLAND_DISPLAY` / `XDG_RUNTIME_DIR`) + Vulkan offscreen rendering
-//!   presented via Wayland `wl_shm` shared-memory buffers.
-//! - **Windows**: Win32 `user32.dll` / `kernel32.dll` + Vulkan
-//!   `VK_KHR_win32_surface` / `VK_KHR_swapchain`.
-//! - **macOS**: Cocoa `NSWindow` + `CAMetalLayer` via `libobjc.A.dylib` + Metal
-//!   drawable presentation.
+//!   (`WAYLAND_DISPLAY` / `XDG_RUNTIME_DIR`) with `poll(POLLIN)` blocking wait
+//!   and `wl_seat`/`wl_keyboard`/`wl_pointer` input + Vulkan offscreen
+//!   rendering presented via Wayland `wl_shm` shared-memory buffers.
+//! - **Windows**: Win32 `user32.dll` / `kernel32.dll` (`GetMessageW` blocking
+//!   wait + `InvalidateRect`) + Vulkan `VK_KHR_win32_surface` /
+//!   `VK_KHR_swapchain`.
+//! - **macOS**: Cocoa `NSWindow` + `CAMetalLayer` via `libobjc.A.dylib`
+//!   (`distantFuture` blocking wait) + Metal drawable presentation.
 
 use super::msl::CompiledMslGraphicsPipeline;
 use super::spirv::CompiledGraphicsPipeline;
@@ -33,6 +35,51 @@ impl WindowConfig {
     }
 }
 
+/// Keyboard key mirroring `std.window.Key`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowKey {
+    Escape,
+    Enter,
+    Space,
+    Backspace,
+    Tab,
+    Left,
+    Right,
+    Up,
+    Down,
+    Code(u32),
+}
+
+/// Pointer button mirroring `std.window.Button`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerButton {
+    Left,
+    Right,
+    Middle,
+    Other(u32),
+}
+
+/// Operating-system window event mirroring `std.window.Event`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WindowEvent {
+    Close,
+    Resize {
+        width: u32,
+        height: u32,
+    },
+    KeyDown(WindowKey),
+    KeyUp(WindowKey),
+    PointerMove {
+        x: f32,
+        y: f32,
+    },
+    PointerButton {
+        button: PointerButton,
+        pressed: bool,
+    },
+    Redraw,
+}
+
 /// A recorded Vulkan draw call for a single window frame.
 pub struct VulkanFrameDraw<'a> {
     pub pipeline: &'a CompiledGraphicsPipeline,
@@ -49,7 +96,7 @@ pub struct MetalFrameDraw<'a> {
     pub uniform_bytes: &'a [u8],
 }
 
-/// Scoped render target for a single frame inside `window.open`.
+/// Scoped render target for a single frame inside `window.render`.
 pub struct WindowFrame<'a> {
     pub width: u32,
     pub height: u32,
@@ -107,7 +154,10 @@ impl<'a> WindowFrame<'a> {
 /// Pure-Rust Wayland wire protocol encoder, decoder, and Unix socket client
 /// (zero `libwayland-client` C dependency).
 pub mod wayland {
+    use std::collections::VecDeque;
     use std::path::PathBuf;
+
+    use super::{PointerButton, WindowEvent, WindowKey};
 
     // Core Wayland object IDs and opcodes.
     pub const WL_DISPLAY_ID: u32 = 1;
@@ -139,6 +189,33 @@ pub mod wayland {
 
     pub const WL_BUFFER_DESTROY: u16 = 0;
 
+    pub const WL_SEAT_GET_POINTER: u16 = 0;
+    pub const WL_SEAT_GET_KEYBOARD: u16 = 1;
+    pub const WL_SEAT_RELEASE: u16 = 3;
+    pub const WL_SEAT_CAPABILITIES_EVENT: u16 = 0;
+    pub const WL_SEAT_NAME_EVENT: u16 = 1;
+    pub const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
+    pub const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
+
+    pub const WL_POINTER_RELEASE: u16 = 1;
+    pub const WL_POINTER_ENTER_EVENT: u16 = 0;
+    pub const WL_POINTER_LEAVE_EVENT: u16 = 1;
+    pub const WL_POINTER_MOTION_EVENT: u16 = 2;
+    pub const WL_POINTER_BUTTON_EVENT: u16 = 3;
+    pub const WL_POINTER_AXIS_EVENT: u16 = 4;
+    pub const WL_POINTER_FRAME_EVENT: u16 = 5;
+    pub const WL_POINTER_BUTTON_STATE_RELEASED: u32 = 0;
+    pub const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
+
+    pub const WL_KEYBOARD_RELEASE: u16 = 0;
+    pub const WL_KEYBOARD_KEYMAP_EVENT: u16 = 0;
+    pub const WL_KEYBOARD_ENTER_EVENT: u16 = 1;
+    pub const WL_KEYBOARD_LEAVE_EVENT: u16 = 2;
+    pub const WL_KEYBOARD_KEY_EVENT: u16 = 3;
+    pub const WL_KEYBOARD_MODIFIERS_EVENT: u16 = 4;
+    pub const WL_KEYBOARD_KEY_STATE_RELEASED: u32 = 0;
+    pub const WL_KEYBOARD_KEY_STATE_PRESSED: u32 = 1;
+
     pub const XDG_WM_BASE_DESTROY: u16 = 0;
     pub const XDG_WM_BASE_GET_XDG_SURFACE: u16 = 2;
     pub const XDG_WM_BASE_PONG: u16 = 3;
@@ -153,6 +230,52 @@ pub mod wayland {
     pub const XDG_TOPLEVEL_SET_TITLE: u16 = 2;
     pub const XDG_TOPLEVEL_CONFIGURE_EVENT: u16 = 0;
     pub const XDG_TOPLEVEL_CLOSE_EVENT: u16 = 1;
+
+    // Linux input-event-codes constants for Wayland keyboard & pointer events.
+    pub const EVDEV_KEY_ESC: u32 = 1;
+    pub const EVDEV_KEY_BACKSPACE: u32 = 14;
+    pub const EVDEV_KEY_TAB: u32 = 15;
+    pub const EVDEV_KEY_ENTER: u32 = 28;
+    pub const EVDEV_KEY_SPACE: u32 = 57;
+    pub const EVDEV_KEY_UP: u32 = 103;
+    pub const EVDEV_KEY_LEFT: u32 = 105;
+    pub const EVDEV_KEY_RIGHT: u32 = 106;
+    pub const EVDEV_KEY_DOWN: u32 = 108;
+
+    pub const LINUX_BTN_LEFT: u32 = 0x110;
+    pub const LINUX_BTN_RIGHT: u32 = 0x111;
+    pub const LINUX_BTN_MIDDLE: u32 = 0x112;
+
+    /// Converts a Wayland `wl_fixed_t` (24.8 signed fixed-point) value to `f32`.
+    pub fn fixed_to_f32(v: i32) -> f32 {
+        (v as f32) / 256.0
+    }
+
+    /// Maps a Linux evdev keycode (as sent by `wl_keyboard.key`) to [`WindowKey`].
+    pub fn evdev_to_key(code: u32) -> WindowKey {
+        match code {
+            EVDEV_KEY_ESC => WindowKey::Escape,
+            EVDEV_KEY_BACKSPACE => WindowKey::Backspace,
+            EVDEV_KEY_TAB => WindowKey::Tab,
+            EVDEV_KEY_ENTER => WindowKey::Enter,
+            EVDEV_KEY_SPACE => WindowKey::Space,
+            EVDEV_KEY_UP => WindowKey::Up,
+            EVDEV_KEY_LEFT => WindowKey::Left,
+            EVDEV_KEY_RIGHT => WindowKey::Right,
+            EVDEV_KEY_DOWN => WindowKey::Down,
+            other => WindowKey::Code(other),
+        }
+    }
+
+    /// Maps a Linux `BTN_*` button code (as sent by `wl_pointer.button`) to [`PointerButton`].
+    pub fn linux_button_to_pointer_button(code: u32) -> PointerButton {
+        match code {
+            LINUX_BTN_LEFT => PointerButton::Left,
+            LINUX_BTN_RIGHT => PointerButton::Right,
+            LINUX_BTN_MIDDLE => PointerButton::Middle,
+            other => PointerButton::Other(other),
+        }
+    }
 
     /// Resolves the Wayland compositor Unix domain socket path from
     /// `XDG_RUNTIME_DIR` and `WAYLAND_DISPLAY` per the Wayland specification.
@@ -583,7 +706,51 @@ pub mod wayland {
         }
     }
 
-    /// Decoded Wayland server events relevant to window lifecycle.
+    pub fn wl_seat_get_pointer(seat_id: u32, pointer_id: u32) -> WaylandMessage {
+        let mut w = WireWriter::new();
+        w.put_u32(pointer_id);
+        WaylandMessage {
+            object_id: seat_id,
+            opcode: WL_SEAT_GET_POINTER,
+            payload: w.finish(),
+        }
+    }
+
+    pub fn wl_seat_get_keyboard(seat_id: u32, keyboard_id: u32) -> WaylandMessage {
+        let mut w = WireWriter::new();
+        w.put_u32(keyboard_id);
+        WaylandMessage {
+            object_id: seat_id,
+            opcode: WL_SEAT_GET_KEYBOARD,
+            payload: w.finish(),
+        }
+    }
+
+    pub fn wl_seat_release(seat_id: u32) -> WaylandMessage {
+        WaylandMessage {
+            object_id: seat_id,
+            opcode: WL_SEAT_RELEASE,
+            payload: Vec::new(),
+        }
+    }
+
+    pub fn wl_pointer_release(pointer_id: u32) -> WaylandMessage {
+        WaylandMessage {
+            object_id: pointer_id,
+            opcode: WL_POINTER_RELEASE,
+            payload: Vec::new(),
+        }
+    }
+
+    pub fn wl_keyboard_release(keyboard_id: u32) -> WaylandMessage {
+        WaylandMessage {
+            object_id: keyboard_id,
+            opcode: WL_KEYBOARD_RELEASE,
+            payload: Vec::new(),
+        }
+    }
+
+    /// Decoded Wayland server events relevant to window lifecycle and input.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum WaylandEvent {
         DisplayError {
@@ -618,6 +785,29 @@ pub mod wayland {
             states: Vec<u8>,
         },
         XdgToplevelClose,
+        WlSeatCapabilities {
+            capabilities: u32,
+        },
+        WlSeatName {
+            name: String,
+        },
+        WlPointerMotion {
+            time: u32,
+            surface_x: i32,
+            surface_y: i32,
+        },
+        WlPointerButton {
+            serial: u32,
+            time: u32,
+            button: u32,
+            state: u32,
+        },
+        WlKeyboardKey {
+            serial: u32,
+            time: u32,
+            key: u32,
+            state: u32,
+        },
         Unknown {
             object_id: u32,
             opcode: u16,
@@ -632,6 +822,9 @@ pub mod wayland {
         pub xdg_wm_base: u32,
         pub xdg_surface: u32,
         pub xdg_toplevel: u32,
+        pub wl_seat: u32,
+        pub wl_pointer: u32,
+        pub wl_keyboard: u32,
     }
 
     /// Decodes a raw [`WaylandMessage`] into a typed [`WaylandEvent`].
@@ -715,6 +908,51 @@ pub mod wayland {
                 }),
             };
         }
+        if ids.wl_seat != 0 && msg.object_id == ids.wl_seat {
+            return match msg.opcode {
+                WL_SEAT_CAPABILITIES_EVENT => Ok(WaylandEvent::WlSeatCapabilities {
+                    capabilities: r.get_u32()?,
+                }),
+                WL_SEAT_NAME_EVENT => Ok(WaylandEvent::WlSeatName { name: r.get_str()? }),
+                _ => Ok(WaylandEvent::Unknown {
+                    object_id: msg.object_id,
+                    opcode: msg.opcode,
+                }),
+            };
+        }
+        if ids.wl_pointer != 0 && msg.object_id == ids.wl_pointer {
+            return match msg.opcode {
+                WL_POINTER_MOTION_EVENT => Ok(WaylandEvent::WlPointerMotion {
+                    time: r.get_u32()?,
+                    surface_x: r.get_i32()?,
+                    surface_y: r.get_i32()?,
+                }),
+                WL_POINTER_BUTTON_EVENT => Ok(WaylandEvent::WlPointerButton {
+                    serial: r.get_u32()?,
+                    time: r.get_u32()?,
+                    button: r.get_u32()?,
+                    state: r.get_u32()?,
+                }),
+                _ => Ok(WaylandEvent::Unknown {
+                    object_id: msg.object_id,
+                    opcode: msg.opcode,
+                }),
+            };
+        }
+        if ids.wl_keyboard != 0 && msg.object_id == ids.wl_keyboard {
+            return match msg.opcode {
+                WL_KEYBOARD_KEY_EVENT => Ok(WaylandEvent::WlKeyboardKey {
+                    serial: r.get_u32()?,
+                    time: r.get_u32()?,
+                    key: r.get_u32()?,
+                    state: r.get_u32()?,
+                }),
+                _ => Ok(WaylandEvent::Unknown {
+                    object_id: msg.object_id,
+                    opcode: msg.opcode,
+                }),
+            };
+        }
         Ok(WaylandEvent::Unknown {
             object_id: msg.object_id,
             opcode: msg.opcode,
@@ -727,6 +965,7 @@ pub mod wayland {
         use std::io::ErrorKind;
         use std::ptr;
 
+        const POLLIN: i16 = 0x0001;
         const POLLOUT: i16 = 0x0004;
         const PROT_READ: c_int = 0x1;
         const PROT_WRITE: c_int = 0x2;
@@ -831,6 +1070,30 @@ pub mod wayland {
             fn shm_open(name: *const c_char, oflag: c_int, ...) -> c_int;
             #[cfg(not(target_os = "linux"))]
             fn shm_unlink(name: *const c_char) -> c_int;
+        }
+
+        /// Blocks until `fd` is readable (or hung up / errored) with zero
+        /// busy-spinning, retrying on `EINTR`.
+        pub fn wait_readable(fd: c_int) -> Result<(), String> {
+            loop {
+                let mut pfd = PollFd {
+                    fd,
+                    events: POLLIN,
+                    revents: 0,
+                };
+                let rc = unsafe { poll(&mut pfd, 1, -1) };
+                if rc > 0 {
+                    return Ok(());
+                }
+                if rc == 0 {
+                    continue;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("Wayland poll(POLLIN) failed: {err}"));
+            }
         }
 
         pub fn wait_writable(fd: c_int) -> Result<(), String> {
@@ -1059,12 +1322,16 @@ pub mod wayland {
         ids: ObjectIds,
         compositor_id: u32,
         compositor_version: u32,
+        seat_version: u32,
         shm_id: u32,
         surface_id: u32,
         next_id: u32,
         shm_buf: Option<unix_sys::ShmFrameBuffer>,
         width: u32,
         height: u32,
+        pending_resize: Option<(u32, u32)>,
+        events: VecDeque<WindowEvent>,
+        redraw_requested: bool,
         configured: bool,
         closed: bool,
         destroyed: bool,
@@ -1088,9 +1355,10 @@ pub mod wayland {
         }
 
         /// Performs the Wayland registry roundtrip, creates `wl_surface`,
-        /// `xdg_surface`, and `xdg_toplevel`, and waits for and acknowledges
-        /// the initial `xdg_surface.configure` event per the `xdg_shell`
-        /// protocol before switching the socket to non-blocking mode.
+        /// `xdg_surface`, and `xdg_toplevel`, binds `wl_seat` if advertised,
+        /// and waits for and acknowledges the initial `xdg_surface.configure`
+        /// event per the `xdg_shell` protocol before switching the socket to
+        /// non-blocking mode.
         pub fn from_stream(
             stream: std::os::unix::net::UnixStream,
             title: &str,
@@ -1108,15 +1376,22 @@ pub mod wayland {
                     xdg_wm_base: 0,
                     xdg_surface: 0,
                     xdg_toplevel: 0,
+                    wl_seat: 0,
+                    wl_pointer: 0,
+                    wl_keyboard: 0,
                 },
                 compositor_id: 0,
                 compositor_version: 0,
+                seat_version: 0,
                 shm_id: 0,
                 surface_id: 0,
                 next_id: 10,
                 shm_buf: None,
                 width,
                 height,
+                pending_resize: None,
+                events: VecDeque::new(),
+                redraw_requested: false,
                 configured: false,
                 closed: false,
                 destroyed: false,
@@ -1131,6 +1406,7 @@ pub mod wayland {
             let mut compositor_global: Option<(u32, u32)> = None;
             let mut wm_base_global: Option<(u32, u32)> = None;
             let mut shm_global: Option<(u32, u32)> = None;
+            let mut seat_global: Option<(u32, u32)> = None;
             let mut synced = false;
 
             while !synced {
@@ -1156,6 +1432,8 @@ pub mod wayland {
                             wm_base_global = Some((name, version.min(2)));
                         } else if interface == "wl_shm" {
                             shm_global = Some((name, version.min(1)));
+                        } else if interface == "wl_seat" {
+                            seat_global = Some((name, version.min(5)));
                         }
                     }
                     WaylandEvent::CallbackDone { callback_id, .. }
@@ -1203,6 +1481,18 @@ pub mod wayland {
                     conn.shm_id,
                 ))?;
             }
+            if let Some((seat_name, seat_ver)) = seat_global {
+                let seat_id = conn.alloc_id();
+                conn.ids.wl_seat = seat_id;
+                conn.seat_version = seat_ver;
+                conn.send(&wl_registry_bind(
+                    conn.ids.registry,
+                    seat_name,
+                    "wl_seat",
+                    seat_ver,
+                    seat_id,
+                ))?;
+            }
             conn.send(&wl_compositor_create_surface(
                 conn.compositor_id,
                 conn.surface_id,
@@ -1227,6 +1517,9 @@ pub mod wayland {
             while !conn.configured && !conn.closed {
                 let msg = conn.read_message_blocking()?;
                 conn.handle_event(&msg)?;
+            }
+            if !conn.closed {
+                conn.redraw_requested = true;
             }
             conn.stream
                 .flush()
@@ -1320,46 +1613,96 @@ pub mod wayland {
                     Ok(true)
                 }
                 WaylandEvent::XdgToplevelConfigure { width, height, .. } => {
-                    if width > 0 {
-                        self.width = width as u32;
-                    }
-                    if height > 0 {
-                        self.height = height as u32;
+                    let new_w = if width > 0 { width as u32 } else { self.width };
+                    let new_h = if height > 0 {
+                        height as u32
+                    } else {
+                        self.height
+                    };
+                    if new_w != self.width || new_h != self.height {
+                        self.width = new_w;
+                        self.height = new_h;
+                        self.pending_resize = Some((new_w, new_h));
                     }
                     Ok(false)
                 }
                 WaylandEvent::XdgSurfaceConfigure { serial } => {
+                    let was_configured = self.configured;
                     self.configured = true;
                     self.send(&xdg_surface_ack_configure(self.ids.xdg_surface, serial))?;
                     self.send(&wl_surface_commit(self.surface_id))?;
+                    if was_configured && let Some((width, height)) = self.pending_resize.take() {
+                        self.events.push_back(WindowEvent::Resize { width, height });
+                        self.redraw_requested = true;
+                    }
                     Ok(true)
                 }
                 WaylandEvent::XdgToplevelClose => {
                     self.closed = true;
+                    self.events.push_back(WindowEvent::Close);
+                    Ok(false)
+                }
+                WaylandEvent::WlSeatCapabilities { capabilities } => {
+                    let mut sent = false;
+                    if (capabilities & WL_SEAT_CAPABILITY_POINTER) != 0 && self.ids.wl_pointer == 0
+                    {
+                        let pid = self.alloc_id();
+                        self.ids.wl_pointer = pid;
+                        self.send(&wl_seat_get_pointer(self.ids.wl_seat, pid))?;
+                        sent = true;
+                    }
+                    if (capabilities & WL_SEAT_CAPABILITY_KEYBOARD) != 0
+                        && self.ids.wl_keyboard == 0
+                    {
+                        let kid = self.alloc_id();
+                        self.ids.wl_keyboard = kid;
+                        self.send(&wl_seat_get_keyboard(self.ids.wl_seat, kid))?;
+                        sent = true;
+                    }
+                    Ok(sent)
+                }
+                WaylandEvent::WlKeyboardKey { key, state, .. } => {
+                    if state == WL_KEYBOARD_KEY_STATE_PRESSED {
+                        self.events
+                            .push_back(WindowEvent::KeyDown(evdev_to_key(key)));
+                    } else if state == WL_KEYBOARD_KEY_STATE_RELEASED {
+                        self.events.push_back(WindowEvent::KeyUp(evdev_to_key(key)));
+                    }
+                    Ok(false)
+                }
+                WaylandEvent::WlPointerMotion {
+                    surface_x,
+                    surface_y,
+                    ..
+                } => {
+                    self.events.push_back(WindowEvent::PointerMove {
+                        x: fixed_to_f32(surface_x),
+                        y: fixed_to_f32(surface_y),
+                    });
+                    Ok(false)
+                }
+                WaylandEvent::WlPointerButton { button, state, .. } => {
+                    self.events.push_back(WindowEvent::PointerButton {
+                        button: linux_button_to_pointer_button(button),
+                        pressed: state == WL_POINTER_BUTTON_STATE_PRESSED,
+                    });
                     Ok(false)
                 }
                 _ => Ok(false),
             }
         }
 
-        /// Pumps all pending Wayland events without blocking.
-        ///
-        /// Responds to `xdg_wm_base.ping` with `pong` and acknowledges
-        /// `xdg_surface.configure` with `ack_configure` + `wl_surface.commit`.
-        /// Returns `Ok(true)` while the window stays open, or `Ok(false)` once
-        /// `xdg_toplevel.close` is received or the peer disconnects.
-        pub fn pump_events(&mut self) -> Result<bool, String> {
+        fn drain_socket_nonblocking(&mut self) -> Result<(), String> {
             use std::io::{ErrorKind, Read as _, Write as _};
-
-            if self.closed {
-                return Ok(false);
-            }
 
             let mut tmp = [0u8; 4096];
             loop {
                 match self.stream.read(&mut tmp) {
                     Ok(0) => {
-                        self.closed = true;
+                        if !self.closed {
+                            self.closed = true;
+                            self.events.push_back(WindowEvent::Close);
+                        }
                         break;
                     }
                     Ok(n) => self.read_buf.extend_from_slice(&tmp[..n]),
@@ -1380,8 +1723,37 @@ pub mod wayland {
             if need_flush {
                 let _ = self.stream.flush();
             }
+            Ok(())
+        }
 
-            Ok(!self.closed)
+        /// Schedules a [`WindowEvent::Redraw`] event to be returned by
+        /// [`Self::next_event`].
+        pub fn request_redraw(&mut self) {
+            self.redraw_requested = true;
+        }
+
+        /// Returns the next [`WindowEvent`], blocking in `poll(POLLIN)` on the
+        /// Wayland socket with 0% CPU usage whenever no event or redraw is
+        /// pending.
+        pub fn next_event(&mut self) -> Result<WindowEvent, String> {
+            use std::os::fd::AsRawFd as _;
+
+            loop {
+                if !self.closed {
+                    self.drain_socket_nonblocking()?;
+                }
+                if let Some(ev) = self.events.pop_front() {
+                    return Ok(ev);
+                }
+                if self.redraw_requested {
+                    self.redraw_requested = false;
+                    return Ok(WindowEvent::Redraw);
+                }
+                if self.closed {
+                    return Ok(WindowEvent::Close);
+                }
+                unix_sys::wait_readable(self.stream.as_raw_fd())?;
+            }
         }
 
         /// Presents an RGBA8 framebuffer (`width * height * 4` bytes) to the
@@ -1487,6 +1859,18 @@ pub mod wayland {
             self.ids.xdg_toplevel
         }
 
+        pub fn seat_id(&self) -> u32 {
+            self.ids.wl_seat
+        }
+
+        pub fn pointer_id(&self) -> u32 {
+            self.ids.wl_pointer
+        }
+
+        pub fn keyboard_id(&self) -> u32 {
+            self.ids.wl_keyboard
+        }
+
         /// Releases Wayland objects in reverse creation order and flushes.
         pub fn destroy(&mut self) {
             use std::io::Write as _;
@@ -1498,6 +1882,15 @@ pub mod wayland {
             if let Some(buf) = self.shm_buf.take() {
                 let _ = self.send(&wl_buffer_destroy(buf.buffer_id));
                 let _ = self.send(&wl_shm_pool_destroy(buf.pool_id));
+            }
+            if self.ids.wl_keyboard != 0 && self.seat_version >= 3 {
+                let _ = self.send(&wl_keyboard_release(self.ids.wl_keyboard));
+            }
+            if self.ids.wl_pointer != 0 && self.seat_version >= 3 {
+                let _ = self.send(&wl_pointer_release(self.ids.wl_pointer));
+            }
+            if self.ids.wl_seat != 0 && self.seat_version >= 5 {
+                let _ = self.send(&wl_seat_release(self.ids.wl_seat));
             }
             if self.ids.xdg_toplevel != 0 {
                 let _ = self.send(&xdg_toplevel_destroy(self.ids.xdg_toplevel));
@@ -1530,7 +1923,7 @@ pub mod wayland {
 #[cfg(target_os = "linux")]
 mod platform {
     use super::wayland::WaylandConnection;
-    use super::{WindowConfig, WindowFrame};
+    use super::{WindowConfig, WindowEvent, WindowFrame};
     use crate::target::vulkan::{OffscreenDraw, VulkanContext};
 
     pub struct NativeWindow {
@@ -1556,8 +1949,21 @@ mod platform {
             self.wayland.height()
         }
 
-        pub fn pump_events(&mut self) -> Result<bool, String> {
-            self.wayland.pump_events()
+        pub fn next_event(&mut self) -> Result<WindowEvent, String> {
+            self.wayland.next_event()
+        }
+
+        pub fn request_redraw(&mut self) {
+            self.wayland.request_redraw();
+        }
+
+        pub fn render<F>(&mut self, body: F) -> Result<(), String>
+        where
+            F: FnOnce(&mut WindowFrame<'_>),
+        {
+            let mut frame = WindowFrame::new(self.width(), self.height());
+            body(&mut frame);
+            self.present_frame(&frame)
         }
 
         pub fn present_frame(&mut self, frame: &WindowFrame<'_>) -> Result<(), String> {
@@ -1589,12 +1995,13 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
+    use std::collections::VecDeque;
     use std::ffi::{c_char, c_int, c_void};
     use std::ptr;
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
 
-    use super::{WindowConfig, WindowFrame};
+    use super::{PointerButton, WindowConfig, WindowEvent, WindowFrame, WindowKey};
     use crate::target::vulkan::{OffscreenDraw, VulkanContext, VulkanSwapchain};
 
     type HModule = *mut c_void;
@@ -1614,11 +2021,46 @@ mod platform {
     const WS_VISIBLE: u32 = 0x1000_0000;
     const CW_USEDEFAULT: c_int = -0x8000_0000;
     const SW_SHOW: c_int = 5;
-    const PM_REMOVE: u32 = 0x0001;
     const WM_DESTROY: u32 = 0x0002;
+    const WM_SIZE: u32 = 0x0005;
+    const WM_PAINT: u32 = 0x000F;
     const WM_CLOSE: u32 = 0x0010;
     const WM_QUIT: u32 = 0x0012;
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_RBUTTONDOWN: u32 = 0x0204;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_MBUTTONDOWN: u32 = 0x0207;
+    const WM_MBUTTONUP: u32 = 0x0208;
     const CS_OWNDC: u32 = 0x0020;
+
+    const VK_BACK: u32 = 0x08;
+    const VK_TAB: u32 = 0x09;
+    const VK_RETURN: u32 = 0x0D;
+    const VK_ESCAPE: u32 = 0x1B;
+    const VK_SPACE: u32 = 0x20;
+    const VK_LEFT: u32 = 0x25;
+    const VK_UP: u32 = 0x26;
+    const VK_RIGHT: u32 = 0x27;
+    const VK_DOWN: u32 = 0x28;
+
+    fn vk_to_key(vk: u32) -> WindowKey {
+        match vk {
+            VK_ESCAPE => WindowKey::Escape,
+            VK_RETURN => WindowKey::Enter,
+            VK_SPACE => WindowKey::Space,
+            VK_BACK => WindowKey::Backspace,
+            VK_TAB => WindowKey::Tab,
+            VK_LEFT => WindowKey::Left,
+            VK_RIGHT => WindowKey::Right,
+            VK_UP => WindowKey::Up,
+            VK_DOWN => WindowKey::Down,
+            other => WindowKey::Code(other),
+        }
+    }
 
     #[repr(C)]
     struct WndClassExW {
@@ -1689,13 +2131,15 @@ mod platform {
     ) -> Hwnd;
     type FnDestroyWindow = unsafe extern "system" fn(Hwnd) -> Bool;
     type FnShowWindow = unsafe extern "system" fn(Hwnd, c_int) -> Bool;
-    type FnPeekMessageW = unsafe extern "system" fn(*mut Msg, Hwnd, u32, u32, u32) -> Bool;
+    type FnGetMessageW = unsafe extern "system" fn(*mut Msg, Hwnd, u32, u32) -> Bool;
     type FnTranslateMessage = unsafe extern "system" fn(*const Msg) -> Bool;
     type FnDispatchMessageW = unsafe extern "system" fn(*const Msg) -> LResult;
     type FnDefWindowProcW = unsafe extern "system" fn(Hwnd, u32, WParam, LParam) -> LResult;
     type FnAdjustWindowRect = unsafe extern "system" fn(*mut Rect, u32, Bool) -> Bool;
     type FnSetWindowLongPtrW = unsafe extern "system" fn(Hwnd, c_int, isize) -> isize;
     type FnGetWindowLongPtrW = unsafe extern "system" fn(Hwnd, c_int) -> isize;
+    type FnInvalidateRect = unsafe extern "system" fn(Hwnd, *const Rect, Bool) -> Bool;
+    type FnValidateRect = unsafe extern "system" fn(Hwnd, *const Rect) -> Bool;
 
     const GWLP_USERDATA: c_int = -21;
 
@@ -1706,13 +2150,15 @@ mod platform {
         create_window: FnCreateWindowExW,
         destroy_window: FnDestroyWindow,
         show_window: FnShowWindow,
-        peek_message: FnPeekMessageW,
+        get_message: FnGetMessageW,
         translate_message: FnTranslateMessage,
         dispatch_message: FnDispatchMessageW,
         def_window_proc: FnDefWindowProcW,
         adjust_window_rect: FnAdjustWindowRect,
         set_window_long_ptr: FnSetWindowLongPtrW,
         get_window_long_ptr: FnGetWindowLongPtrW,
+        invalidate_rect: FnInvalidateRect,
+        validate_rect: FnValidateRect,
     }
 
     impl User32 {
@@ -1738,13 +2184,15 @@ mod platform {
                 create_window: sym!(c"CreateWindowExW", FnCreateWindowExW),
                 destroy_window: sym!(c"DestroyWindow", FnDestroyWindow),
                 show_window: sym!(c"ShowWindow", FnShowWindow),
-                peek_message: sym!(c"PeekMessageW", FnPeekMessageW),
+                get_message: sym!(c"GetMessageW", FnGetMessageW),
                 translate_message: sym!(c"TranslateMessage", FnTranslateMessage),
                 dispatch_message: sym!(c"DispatchMessageW", FnDispatchMessageW),
                 def_window_proc: sym!(c"DefWindowProcW", FnDefWindowProcW),
                 adjust_window_rect: sym!(c"AdjustWindowRect", FnAdjustWindowRect),
                 set_window_long_ptr: sym!(c"SetWindowLongPtrW", FnSetWindowLongPtrW),
                 get_window_long_ptr: sym!(c"GetWindowLongPtrW", FnGetWindowLongPtrW),
+                invalidate_rect: sym!(c"InvalidateRect", FnInvalidateRect),
+                validate_rect: sym!(c"ValidateRect", FnValidateRect),
             })
         }
     }
@@ -1760,6 +2208,7 @@ mod platform {
     struct WndProcFns {
         def_window_proc: FnDefWindowProcW,
         get_window_long_ptr: FnGetWindowLongPtrW,
+        validate_rect: FnValidateRect,
     }
 
     /// Cached `user32.dll` callbacks initialized once before creating any
@@ -1769,6 +2218,17 @@ mod platform {
 
     struct WindowState {
         closed: AtomicBool,
+        width: AtomicU32,
+        height: AtomicU32,
+        events: Mutex<VecDeque<WindowEvent>>,
+    }
+
+    impl WindowState {
+        fn push(&self, ev: WindowEvent) {
+            if let Ok(mut q) = self.events.lock() {
+                q.push_back(ev);
+            }
+        }
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -1782,13 +2242,85 @@ mod platform {
         };
         let state_ptr =
             unsafe { (fns.get_window_long_ptr)(hwnd, GWLP_USERDATA) } as *const WindowState;
+        if state_ptr.is_null() {
+            return unsafe { (fns.def_window_proc)(hwnd, msg, w_param, l_param) };
+        }
+        let state = unsafe { &*state_ptr };
         match msg {
             WM_CLOSE | WM_DESTROY => {
-                if !state_ptr.is_null() {
-                    unsafe {
-                        (*state_ptr).closed.store(true, Ordering::SeqCst);
-                    }
+                state.closed.store(true, Ordering::SeqCst);
+                state.push(WindowEvent::Close);
+                0
+            }
+            WM_SIZE => {
+                let width = (l_param as usize & 0xFFFF) as u32;
+                let height = ((l_param as usize >> 16) & 0xFFFF) as u32;
+                state.width.store(width, Ordering::Relaxed);
+                state.height.store(height, Ordering::Relaxed);
+                state.push(WindowEvent::Resize { width, height });
+                0
+            }
+            WM_PAINT => {
+                unsafe {
+                    (fns.validate_rect)(hwnd, ptr::null());
                 }
+                state.push(WindowEvent::Redraw);
+                0
+            }
+            WM_KEYDOWN => {
+                state.push(WindowEvent::KeyDown(vk_to_key(w_param as u32)));
+                0
+            }
+            WM_KEYUP => {
+                state.push(WindowEvent::KeyUp(vk_to_key(w_param as u32)));
+                0
+            }
+            WM_MOUSEMOVE => {
+                let x = (l_param as usize & 0xFFFF) as i16 as f32;
+                let y = ((l_param as usize >> 16) & 0xFFFF) as i16 as f32;
+                state.push(WindowEvent::PointerMove { x, y });
+                0
+            }
+            WM_LBUTTONDOWN => {
+                state.push(WindowEvent::PointerButton {
+                    button: PointerButton::Left,
+                    pressed: true,
+                });
+                0
+            }
+            WM_LBUTTONUP => {
+                state.push(WindowEvent::PointerButton {
+                    button: PointerButton::Left,
+                    pressed: false,
+                });
+                0
+            }
+            WM_RBUTTONDOWN => {
+                state.push(WindowEvent::PointerButton {
+                    button: PointerButton::Right,
+                    pressed: true,
+                });
+                0
+            }
+            WM_RBUTTONUP => {
+                state.push(WindowEvent::PointerButton {
+                    button: PointerButton::Right,
+                    pressed: false,
+                });
+                0
+            }
+            WM_MBUTTONDOWN => {
+                state.push(WindowEvent::PointerButton {
+                    button: PointerButton::Middle,
+                    pressed: true,
+                });
+                0
+            }
+            WM_MBUTTONUP => {
+                state.push(WindowEvent::PointerButton {
+                    button: PointerButton::Middle,
+                    pressed: false,
+                });
                 0
             }
             _ => unsafe { (fns.def_window_proc)(hwnd, msg, w_param, l_param) },
@@ -1805,8 +2337,6 @@ mod platform {
         class_name: Vec<u16>,
         hwnd: Hwnd,
         state: Box<WindowState>,
-        width: u32,
-        height: u32,
         vulkan: VulkanContext,
         swapchain: Option<VulkanSwapchain>,
     }
@@ -1817,6 +2347,7 @@ mod platform {
             let _ = WND_PROC_FNS.get_or_init(|| WndProcFns {
                 def_window_proc: user32.def_window_proc,
                 get_window_long_ptr: user32.get_window_long_ptr,
+                validate_rect: user32.validate_rect,
             });
             let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
             let class_id = NEXT_CLASS_ID.fetch_add(1, Ordering::Relaxed);
@@ -1878,6 +2409,9 @@ mod platform {
 
             let state = Box::new(WindowState {
                 closed: AtomicBool::new(false),
+                width: AtomicU32::new(config.width),
+                height: AtomicU32::new(config.height),
+                events: Mutex::new(VecDeque::new()),
             });
             unsafe {
                 (user32.set_window_long_ptr)(
@@ -1917,22 +2451,31 @@ mod platform {
                 class_name,
                 hwnd,
                 state,
-                width: config.width,
-                height: config.height,
                 vulkan,
                 swapchain: Some(swapchain),
             })
         }
 
         pub fn width(&self) -> u32 {
-            self.width
+            self.state.width.load(Ordering::Relaxed)
         }
 
         pub fn height(&self) -> u32 {
-            self.height
+            self.state.height.load(Ordering::Relaxed)
         }
 
-        pub fn pump_events(&mut self) -> Result<bool, String> {
+        /// Requests a redraw by invalidating the client area so Win32 posts
+        /// `WM_PAINT` and wakes [`Self::next_event`].
+        pub fn request_redraw(&mut self) {
+            if !self.hwnd.is_null() {
+                unsafe {
+                    (self.user32.invalidate_rect)(self.hwnd, ptr::null(), 0);
+                }
+            }
+        }
+
+        /// Blocks in `GetMessageW` until the next window event arrives.
+        pub fn next_event(&mut self) -> Result<WindowEvent, String> {
             let mut msg = Msg {
                 hwnd: ptr::null_mut(),
                 message: 0,
@@ -1942,20 +2485,34 @@ mod platform {
                 pt: Point { x: 0, y: 0 },
                 l_private: 0,
             };
-            // Pass NULL hwnd so thread messages such as `WM_QUIT` are retrieved.
-            while unsafe { (self.user32.peek_message)(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) }
-                != 0
-            {
-                if msg.message == WM_QUIT {
+            loop {
+                if let Ok(mut q) = self.state.events.lock()
+                    && let Some(ev) = q.pop_front()
+                {
+                    return Ok(ev);
+                }
+                if self.state.closed.load(Ordering::SeqCst) {
+                    return Ok(WindowEvent::Close);
+                }
+                let rc = unsafe { (self.user32.get_message)(&mut msg, ptr::null_mut(), 0, 0) };
+                if rc <= 0 || msg.message == WM_QUIT {
                     self.state.closed.store(true, Ordering::SeqCst);
-                    break;
+                    return Ok(WindowEvent::Close);
                 }
                 unsafe {
                     (self.user32.translate_message)(&msg);
                     (self.user32.dispatch_message)(&msg);
                 }
             }
-            Ok(!self.state.closed.load(Ordering::SeqCst))
+        }
+
+        pub fn render<F>(&mut self, body: F) -> Result<(), String>
+        where
+            F: FnOnce(&mut WindowFrame<'_>),
+        {
+            let mut frame = WindowFrame::new(self.width(), self.height());
+            body(&mut frame);
+            self.present_frame(&frame)
         }
 
         pub fn present_frame(&mut self, frame: &WindowFrame<'_>) -> Result<(), String> {
@@ -1996,10 +2553,11 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
+    use std::collections::VecDeque;
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::ptr;
 
-    use super::{WindowConfig, WindowFrame};
+    use super::{PointerButton, WindowConfig, WindowEvent, WindowFrame, WindowKey};
     use crate::target::metal::{MetalContext, MslOffscreenDraw};
 
     type Id = *mut c_void;
@@ -2014,6 +2572,35 @@ mod platform {
     const MTL_PIXEL_FORMAT_BGRA8_UNORM: usize = 80;
     /// `NSEventMaskAny`.
     const NS_EVENT_MASK_ANY: u64 = u64::MAX;
+
+    // NSEventType constants.
+    const NS_EVENT_LEFT_MOUSE_DOWN: usize = 1;
+    const NS_EVENT_LEFT_MOUSE_UP: usize = 2;
+    const NS_EVENT_RIGHT_MOUSE_DOWN: usize = 3;
+    const NS_EVENT_RIGHT_MOUSE_UP: usize = 4;
+    const NS_EVENT_MOUSE_MOVED: usize = 5;
+    const NS_EVENT_LEFT_MOUSE_DRAGGED: usize = 6;
+    const NS_EVENT_RIGHT_MOUSE_DRAGGED: usize = 7;
+    const NS_EVENT_KEY_DOWN: usize = 10;
+    const NS_EVENT_KEY_UP: usize = 11;
+    const NS_EVENT_OTHER_MOUSE_DOWN: usize = 25;
+    const NS_EVENT_OTHER_MOUSE_UP: usize = 26;
+    const NS_EVENT_OTHER_MOUSE_DRAGGED: usize = 27;
+
+    fn macos_keycode_to_key(code: u16) -> WindowKey {
+        match code {
+            53 => WindowKey::Escape,
+            36 | 76 => WindowKey::Enter,
+            49 => WindowKey::Space,
+            51 => WindowKey::Backspace,
+            48 => WindowKey::Tab,
+            123 => WindowKey::Left,
+            124 => WindowKey::Right,
+            125 => WindowKey::Down,
+            126 => WindowKey::Up,
+            other => WindowKey::Code(u32::from(other)),
+        }
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -2054,6 +2641,8 @@ mod platform {
         objc_get_class: FnObjcGetClass,
         sel_register_name: FnSelRegisterName,
         objc_msg_send: *const c_void,
+        #[cfg(target_arch = "x86_64")]
+        objc_msg_send_stret: *const c_void,
         autorelease_push: FnAutoreleasePush,
         autorelease_pop: FnAutoreleasePop,
     }
@@ -2090,11 +2679,24 @@ mod platform {
             let get_cls = unsafe { dlsym(objc, c"objc_getClass".as_ptr()) };
             let sel_reg = unsafe { dlsym(objc, c"sel_registerName".as_ptr()) };
             let msg_send = unsafe { dlsym(objc, c"objc_msgSend".as_ptr()) };
+            #[cfg(target_arch = "x86_64")]
+            let msg_send_stret = unsafe { dlsym(objc, c"objc_msgSend_stret".as_ptr()) };
             let push = unsafe { dlsym(objc, c"objc_autoreleasePoolPush".as_ptr()) };
             let pop = unsafe { dlsym(objc, c"objc_autoreleasePoolPop".as_ptr()) };
+            let missing_stret = {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    msg_send_stret.is_null()
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    false
+                }
+            };
             if get_cls.is_null()
                 || sel_reg.is_null()
                 || msg_send.is_null()
+                || missing_stret
                 || push.is_null()
                 || pop.is_null()
             {
@@ -2112,6 +2714,8 @@ mod platform {
                 objc_get_class: unsafe { std::mem::transmute(get_cls) },
                 sel_register_name: unsafe { std::mem::transmute(sel_reg) },
                 objc_msg_send: msg_send,
+                #[cfg(target_arch = "x86_64")]
+                objc_msg_send_stret: msg_send_stret,
                 autorelease_push: unsafe { std::mem::transmute(push) },
                 autorelease_pop: unsafe { std::mem::transmute(pop) },
             })
@@ -2165,6 +2769,53 @@ mod platform {
             let f: unsafe extern "C" fn(Id, Sel) -> i8 =
                 unsafe { std::mem::transmute(self.objc_msg_send) };
             unsafe { f(obj, sel) != 0 }
+        }
+
+        unsafe fn msg_usize(&self, obj: Id, sel: Sel) -> usize {
+            let f: unsafe extern "C" fn(Id, Sel) -> usize =
+                unsafe { std::mem::transmute(self.objc_msg_send) };
+            unsafe { f(obj, sel) }
+        }
+
+        unsafe fn msg_u16(&self, obj: Id, sel: Sel) -> u16 {
+            let f: unsafe extern "C" fn(Id, Sel) -> u16 =
+                unsafe { std::mem::transmute(self.objc_msg_send) };
+            unsafe { f(obj, sel) }
+        }
+
+        unsafe fn msg_isize(&self, obj: Id, sel: Sel) -> isize {
+            let f: unsafe extern "C" fn(Id, Sel) -> isize =
+                unsafe { std::mem::transmute(self.objc_msg_send) };
+            unsafe { f(obj, sel) }
+        }
+
+        unsafe fn msg_point(&self, obj: Id, sel: Sel) -> CGPoint {
+            let f: unsafe extern "C" fn(Id, Sel) -> CGPoint =
+                unsafe { std::mem::transmute(self.objc_msg_send) };
+            unsafe { f(obj, sel) }
+        }
+
+        unsafe fn msg_rect(&self, obj: Id, sel: Sel) -> CGRect {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut out = CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: CGSize {
+                        width: 0.0,
+                        height: 0.0,
+                    },
+                };
+                let f: unsafe extern "C" fn(*mut CGRect, Id, Sel) =
+                    unsafe { std::mem::transmute(self.objc_msg_send_stret) };
+                unsafe { f(&mut out, obj, sel) };
+                out
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let f: unsafe extern "C" fn(Id, Sel) -> CGRect =
+                    unsafe { std::mem::transmute(self.objc_msg_send) };
+                unsafe { f(obj, sel) }
+            }
         }
 
         unsafe fn msg_id_cstr(&self, obj: Id, sel: Sel, s: *const c_char) -> Id {
@@ -2249,6 +2900,8 @@ mod platform {
         metal: Option<MetalContext>,
         width: u32,
         height: u32,
+        events: VecDeque<WindowEvent>,
+        redraw_requested: bool,
         closed: bool,
     }
 
@@ -2304,6 +2957,7 @@ mod platform {
                 unsafe {
                     libs.msg_void_id(window, libs.sel(c"setTitle:"), title_ns);
                     libs.msg_void_bool(window, libs.sel(c"setReleasedWhenClosed:"), 0);
+                    libs.msg_void_bool(window, libs.sel(c"setAcceptsMouseMovedEvents:"), 1);
                 }
 
                 let metal = MetalContext::new();
@@ -2357,6 +3011,8 @@ mod platform {
                 metal,
                 width: config.width,
                 height: config.height,
+                events: VecDeque::new(),
+                redraw_requested: true,
                 closed: false,
             })
         }
@@ -2369,41 +3025,164 @@ mod platform {
             self.height
         }
 
-        pub fn pump_events(&mut self) -> Result<bool, String> {
-            if self.closed {
-                return Ok(false);
+        pub fn request_redraw(&mut self) {
+            self.redraw_requested = true;
+        }
+
+        fn translate_ns_event(&mut self, ev: Id) {
+            let ev_type = unsafe { self.libs.msg_usize(ev, self.libs.sel(c"type")) };
+            match ev_type {
+                NS_EVENT_KEY_DOWN => {
+                    let code = unsafe { self.libs.msg_u16(ev, self.libs.sel(c"keyCode")) };
+                    self.events
+                        .push_back(WindowEvent::KeyDown(macos_keycode_to_key(code)));
+                }
+                NS_EVENT_KEY_UP => {
+                    let code = unsafe { self.libs.msg_u16(ev, self.libs.sel(c"keyCode")) };
+                    self.events
+                        .push_back(WindowEvent::KeyUp(macos_keycode_to_key(code)));
+                }
+                NS_EVENT_MOUSE_MOVED
+                | NS_EVENT_LEFT_MOUSE_DRAGGED
+                | NS_EVENT_RIGHT_MOUSE_DRAGGED
+                | NS_EVENT_OTHER_MOUSE_DRAGGED => {
+                    let pt = unsafe { self.libs.msg_point(ev, self.libs.sel(c"locationInWindow")) };
+                    let y = f64::from(self.height) - pt.y;
+                    self.events.push_back(WindowEvent::PointerMove {
+                        x: pt.x as f32,
+                        y: y as f32,
+                    });
+                }
+                NS_EVENT_LEFT_MOUSE_DOWN => {
+                    self.events.push_back(WindowEvent::PointerButton {
+                        button: PointerButton::Left,
+                        pressed: true,
+                    });
+                }
+                NS_EVENT_LEFT_MOUSE_UP => {
+                    self.events.push_back(WindowEvent::PointerButton {
+                        button: PointerButton::Left,
+                        pressed: false,
+                    });
+                }
+                NS_EVENT_RIGHT_MOUSE_DOWN => {
+                    self.events.push_back(WindowEvent::PointerButton {
+                        button: PointerButton::Right,
+                        pressed: true,
+                    });
+                }
+                NS_EVENT_RIGHT_MOUSE_UP => {
+                    self.events.push_back(WindowEvent::PointerButton {
+                        button: PointerButton::Right,
+                        pressed: false,
+                    });
+                }
+                NS_EVENT_OTHER_MOUSE_DOWN | NS_EVENT_OTHER_MOUSE_UP => {
+                    let num = unsafe { self.libs.msg_isize(ev, self.libs.sel(c"buttonNumber")) };
+                    let button = if num == 2 {
+                        PointerButton::Middle
+                    } else {
+                        PointerButton::Other(num.max(0) as u32)
+                    };
+                    self.events.push_back(WindowEvent::PointerButton {
+                        button,
+                        pressed: ev_type == NS_EVENT_OTHER_MOUSE_DOWN,
+                    });
+                }
+                _ => {}
             }
-            let visible = {
+        }
+
+        fn sync_window_state(&mut self) {
+            let visible = unsafe { self.libs.msg_bool(self.window, self.libs.sel(c"isVisible")) };
+            if !visible {
+                if !self.closed {
+                    self.closed = true;
+                    self.events.push_back(WindowEvent::Close);
+                }
+                return;
+            }
+            let view = unsafe { self.libs.msg_id(self.window, self.libs.sel(c"contentView")) };
+            if !view.is_null() {
+                let frame = unsafe { self.libs.msg_rect(view, self.libs.sel(c"frame")) };
+                let w = frame.size.width.max(0.0).round() as u32;
+                let h = frame.size.height.max(0.0).round() as u32;
+                if w > 0 && h > 0 && (w != self.width || h != self.height) {
+                    self.width = w;
+                    self.height = h;
+                    if !self.metal_layer.is_null() {
+                        unsafe {
+                            self.libs.msg_void_size(
+                                self.metal_layer,
+                                self.libs.sel(c"setDrawableSize:"),
+                                CGSize {
+                                    width: f64::from(w),
+                                    height: f64::from(h),
+                                },
+                            );
+                        }
+                    }
+                    self.events.push_back(WindowEvent::Resize {
+                        width: w,
+                        height: h,
+                    });
+                    self.redraw_requested = true;
+                }
+            }
+        }
+
+        /// Returns the next [`WindowEvent`], blocking via
+        /// `nextEventMatchingMask:untilDate:distantFuture:` with 0% CPU usage
+        /// whenever no event or redraw is pending.
+        pub fn next_event(&mut self) -> Result<WindowEvent, String> {
+            loop {
+                if let Some(ev) = self.events.pop_front() {
+                    return Ok(ev);
+                }
+                if self.redraw_requested {
+                    self.redraw_requested = false;
+                    return Ok(WindowEvent::Redraw);
+                }
+                if self.closed {
+                    return Ok(WindowEvent::Close);
+                }
+
                 let _pool = AutoreleasePool::new(&self.libs);
                 let mode = self.libs.ns_string("kCFRunLoopDefaultMode")?;
+                let date_cls = self.libs.cls(c"NSDate");
+                let distant_future =
+                    unsafe { self.libs.msg_id(date_cls, self.libs.sel(c"distantFuture")) };
                 let sel_next = self
                     .libs
                     .sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:");
                 let sel_send = self.libs.sel(c"sendEvent:");
-                loop {
-                    let ev = unsafe {
-                        self.libs.msg_next_event(
-                            self.app,
-                            sel_next,
-                            NS_EVENT_MASK_ANY,
-                            ptr::null_mut(),
-                            mode,
-                            1,
-                        )
-                    };
-                    if ev.is_null() {
-                        break;
-                    }
+                let ev = unsafe {
+                    self.libs.msg_next_event(
+                        self.app,
+                        sel_next,
+                        NS_EVENT_MASK_ANY,
+                        distant_future,
+                        mode,
+                        1,
+                    )
+                };
+                if !ev.is_null() {
+                    self.translate_ns_event(ev);
                     unsafe {
                         self.libs.msg_void_id(self.app, sel_send, ev);
                     }
                 }
-                unsafe { self.libs.msg_bool(self.window, self.libs.sel(c"isVisible")) }
-            };
-            if !visible {
-                self.closed = true;
+                self.sync_window_state();
             }
-            Ok(!self.closed)
+        }
+
+        pub fn render<F>(&mut self, body: F) -> Result<(), String>
+        where
+            F: FnOnce(&mut WindowFrame<'_>),
+        {
+            let mut frame = WindowFrame::new(self.width(), self.height());
+            body(&mut frame);
+            self.present_frame(&frame)
         }
 
         pub fn present_frame(&mut self, frame: &WindowFrame<'_>) -> Result<(), String> {
@@ -2452,7 +3231,7 @@ mod platform {
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 mod platform {
-    use super::{WindowConfig, WindowFrame};
+    use super::{WindowConfig, WindowEvent, WindowFrame};
 
     pub struct NativeWindow {
         _private: (),
@@ -2471,8 +3250,19 @@ mod platform {
             0
         }
 
-        pub fn pump_events(&mut self) -> Result<bool, String> {
-            Ok(false)
+        pub fn next_event(&mut self) -> Result<WindowEvent, String> {
+            Ok(WindowEvent::Close)
+        }
+
+        pub fn request_redraw(&mut self) {}
+
+        pub fn render<F>(&mut self, body: F) -> Result<(), String>
+        where
+            F: FnOnce(&mut WindowFrame<'_>),
+        {
+            let mut frame = WindowFrame::new(0, 0);
+            body(&mut frame);
+            Ok(())
         }
 
         pub fn present_frame(&mut self, _frame: &WindowFrame<'_>) -> Result<(), String> {
@@ -2483,21 +3273,15 @@ mod platform {
 
 pub use platform::NativeWindow;
 
-/// Runs the scoped `window.open` presentation loop on a [`NativeWindow`].
-///
-/// Pumps OS window events before each frame, lends a mutable [`WindowFrame`] to
-/// `body`, submits and presents the frame, and tears down all window and GPU
-/// resources cleanly when the window is closed.
-pub fn run_window_loop<F>(config: &WindowConfig, mut body: F) -> Result<(), String>
+/// Opens a scoped [`NativeWindow`], lends it mutably to `body` to pull
+/// [`WindowEvent`]s and render frames on demand, and releases all OS and GPU
+/// resources cleanly when `body` returns.
+pub fn open_window<F>(config: &WindowConfig, body: F) -> Result<(), String>
 where
-    F: FnMut(&mut WindowFrame<'_>),
+    F: FnOnce(&mut NativeWindow) -> Result<(), String>,
 {
     let mut win = NativeWindow::open(config)?;
-    while win.pump_events()? {
-        let mut frame = WindowFrame::new(win.width(), win.height());
-        body(&mut frame);
-        win.present_frame(&frame)?;
-    }
+    let res = body(&mut win);
     drop(win);
-    Ok(())
+    res
 }
