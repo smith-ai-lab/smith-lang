@@ -265,7 +265,7 @@ fn every_executable_reads_lines_as_the_evaluator_does() {
         .collect();
     for target in targets::runnable()
         .into_iter()
-        .filter(|t| t.is_machine_code())
+        .filter(|t| t.is_machine_code() && !t.is_freestanding())
     {
         targets::runs_as_each_given(source.as_bytes(), target, &cases);
     }

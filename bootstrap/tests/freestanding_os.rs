@@ -128,6 +128,8 @@ fn freestanding_hello_os_emits_bare_metal_elf_with_zero_svc_and_boots_in_qemu() 
         "-cpu",
         "cortex-a53",
         "-nographic",
+        "-nic",
+        "none",
         "-monitor",
         "none",
         "-serial",
