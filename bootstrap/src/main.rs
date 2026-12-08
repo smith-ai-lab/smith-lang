@@ -974,13 +974,6 @@ fn read_entry(entry: &Path) -> Result<(&std::ffi::OsStr, Vec<u8>), String> {
     Ok((stem, source))
 }
 
-/// Builds the entry, and with `--timings` prints how long each stage took:
-/// after the errors when the build fails, and before returning when it
-/// succeeds.
-fn build(request: &Request) -> Result<PathBuf, String> {
-    build_reading(request, &mut Vec::new())
-}
-
 fn build_with_gpu(request: &Request) -> Result<(PathBuf, bool), String> {
     let mut timings = Timings::new();
     let result = build_timed(request, &mut timings, &mut Vec::new())
