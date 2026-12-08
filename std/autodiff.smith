@@ -1382,6 +1382,9 @@ fn diff_expr(
   if kind == "match" {
     args = __code_args(expr)
     arm_bodies = __code_match_bodies(expr)
+    if args.size == 1 and arm_bodies.size == 1 and __code_kind(args[0]) == "make" and __code_label(args[0]) == "tuple" and __code_args(args[0]).size == 0 {
+      return diff_expr(arm_bodies[0], env, num_leaves, mut tape, fuel - 1)
+    }
     if args.size == 1 and arm_bodies.size > 0 {
       scrut = __code_subst(args[0], env_to_subst(env, expr))
       match_ty = __code_type(expr)

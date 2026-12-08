@@ -739,7 +739,22 @@ pub(super) fn evaluate_calls(defs: &Defs, checker: &Checker) -> Result<Vec<Splic
     let call_trait_pos =
         collect_call_trait_pos(defs.file, &checker.call_trait_calls, &checker.types);
 
+    let is_autodiff_splice = |callee: usize| -> bool {
+        let m = module_of(defs.file.functions[callee].pos);
+        defs.resolution
+            .modules
+            .get(&m)
+            .is_some_and(|info| info.name == "std.autodiff")
+    };
+    let has_non_autodiff = checker
+        .code_calls
+        .iter()
+        .any(|site| !is_autodiff_splice(site.callee));
+
     for site in &checker.code_calls {
+        if has_non_autodiff && is_autodiff_splice(site.callee) {
+            continue;
+        }
         let owner_body = match site.owner {
             Template::Free(i) => &defs.file.functions[i].body,
             Template::Impl(i, fi) => &defs.file.impls[i].functions[fi].body,
@@ -2707,13 +2722,22 @@ fn freshen_positions(expr: &mut Expr, line: usize, counter: &mut usize) {
             c.end = next_pos(line, counter);
         }
         Expr::Arith {
+            op,
             left,
             right,
             op_pos,
-            ..
         } => {
+            let unary = super::numbers_and_operators::is_negation(*op, left, *op_pos);
             freshen_positions(left, line, counter);
-            *op_pos = next_pos(line, counter);
+            *op_pos = if unary {
+                if let Expr::Number { pos, .. } = left.as_ref() {
+                    *pos
+                } else {
+                    next_pos(line, counter)
+                }
+            } else {
+                next_pos(line, counter)
+            };
             freshen_positions(right, line, counter);
         }
         Expr::Field { of, pos, .. } => {
