@@ -230,6 +230,7 @@ fn split_commas<'t>(tokens: &[&'t Token]) -> Vec<Vec<&'t Token>> {
 /// after it, and numbers, or an array of one size.
 fn shape(tokens: &[&Token]) -> Option<Shape> {
     match tokens {
+        [kw, rest @ ..] if matches!(kw.tok, Tok::Keyword("mut" | "take")) => shape(rest),
         [open, ..] if open.tok == Tok::Punct("[") => {
             let close = 1 + tokens[1..]
                 .iter()
