@@ -9,10 +9,10 @@ built:
   - "`Div` and `Rem`, declared by the prelude as `Add` is, with an `impl` for each of `i8` to `i64` and `u8` to `u64` whose `valid` is that `a / b` or `a % b` of the type compiles: the divisor is not zero and, for a signed type, the least number is not divided by -1, which `%` asks only of `i64`; `Div.div(a, b)` and `Rem.rem(a, b)` are called by name, and `a / b` and `a % b` where a side is a type parameter bound by `Div` or `Rem` are calls of them, proven and made one instruction in a copy for a whole number type as `+` is, with a signed `%` of fewer than 64 bits taken to twice the size first"
   - "a whole number's `+`, `-`, `*`, `/`, and `%`, where both sides are whole numbers, as [Integer arithmetic](arithmetic.md) says, which is not a call; `%` of a type of a program's own, `-a`, floats for trait operators, and `derive` are not built"
   - "`a ^ b` for floats (`f32`/`f64`) with a float exponent or a non-negative integer exponent (`<= u64::MAX`), grouping to the right at higher precedence than unary `-` (`-x ^ 2` and `-2.0 ^ 2` mean `-(x ^ 2)` and `-(2.0 ^ 2)`)"
-  - "`x |> f(a, b)` as `f(x, a, b)` (and `x |> f()` as `f(x)`), grouping to the left at lowest binary precedence and continuing across line breaks before or after `|>`, refusing a non-call right side and refusing any callee whose first parameter is `mut` or `take`"
-  - "`x |> f { u -> ... }` as `f(x) { u -> ... }` and `x |> f(a) { u -> ... }` as `f(x, a) { u -> ... }`, continuing across line breaks and refusing any callee whose first parameter is `mut` or `take`"
+  - "`x |> f(a, b)` as `f(x, a, b)` (and `x |> f()` as `f(x)`), and `x |> try f(a, b)` as `try f(x, a, b)`, grouping to the left below `or` and above `??` and continuing across line breaks before or after `|>`, refusing a non-call right side and refusing any callee whose first parameter is `mut` or `take`"
+  - "`x |> f { u -> ... }` as `f(x) { u -> ... }` and `x |> f(a) { u -> ... }` as `f(x, a) { u -> ... }` (and with `try` before `f`), continuing across line breaks and refusing any callee whose first parameter is `mut` or `take`"
   - "`Call`, declared by the prelude as `trait Call[F, A, out R] { fn call(f: F, arg: A) -> R }`: invoking a non-function value `f(x)` (including a field `b.layer(x)` or multi-argument tuple `f(x, y)` / `f((x, y))`) desugars statically to `Call.call(f, x)` with zero runtime overhead, steps into `Call.call` in `Code[T]` functions such as `std.autodiff.value_and_grad`, and refuses a non-`Call` type naming the type"
-  - "`a ?? b`: right-associative fallback operator over `Try`, sitting below `or` and above `|>` in precedence, evaluating `b` lazily only when `Try.split(a)` stops"
+  - "`a ?? b`: right-associative fallback operator over `Try` at lowest binary precedence (below `|>`), evaluating `b` lazily only when `Try.split(a)` stops"
 ---
 
 # Operators
@@ -131,7 +131,7 @@ This is the `impl` written out field by field, and it is the short way to write 
 
 ## The pipe operator
 
-`|>` passes the value on its left as the first positional argument of the call on its right: `x |> f(a, b)` means `f(x, a, b)`, and `x |> f()` means `f(x)`. It groups to the left with lower precedence than every other binary operator, so `a + b |> f(1) |> g(2)` means `g(f(a + b, 1), 2)`, and builds to the same code.
+`|>` passes the value on its left as the first positional argument of the call on its right: `x |> f(a, b)` means `f(x, a, b)`, and `x |> f()` means `f(x)`. It groups to the left below `or` and above `??`, so `a + b |> f(1) |> g(2)` means `g(f(a + b, 1), 2)`, and builds to the same code.
 
 ```
 use std.console (Console, print)
@@ -152,7 +152,7 @@ fn main() <Console, Alloc> {
 }
 ```
 
-`|>` may start a new line, as above, or end one. The right side may be any call — a plain function, a module-qualified function `m.f(a)`, a trait function `Trait.f(a)`, a call with named arguments `f(by: 4)`, or a call with a trailing [lambda](lambdas.md), with or without parentheses — and a right side that is not a call, such as `x |> 5` or `x |> double`, is refused: "`|>` pipes into a function call, not this expression".
+`|>` may start a new line, as above, or end one. The right side may be any call — a plain function, a module-qualified function `m.f(a)`, a trait function `Trait.f(a)`, a call with named arguments `f(by: 4)`, or a call with a trailing [lambda](lambdas.md), with or without parentheses — and may be preceded by `try` to unwrap the result of that stage: `x |> try f(a, b)` means `try f(x, a, b)`, `x |> try f()` means `try f(x)`, and `x |> try f { u -> ... }` means `try f(x) { u -> ... }`. A right side that is not a call, such as `x |> 5`, `x |> double`, or `x |> try 5`, is refused: "`|>` pipes into a function call, not this expression".
 
 ```
 xs
@@ -162,7 +162,7 @@ xs
 
 Here `xs |> filter { x -> x > 0 }` means `filter(xs) { x -> x > 0 }`, and `xs |> order_by(.asc) { u -> u.name }` means `order_by(xs, .asc) { u -> u.name }`.
 
-`|>` never hides `mut` or `take`. Piping into a function whose first parameter is marked [`mut`](mut-parameters.md) or [`take`](take.md), such as `xs |> push(3)`, `xs |> freeze()`, or `xs |> update_in_place { x -> x + 1 }`, is refused: "`|>` cannot pass `xs` to `push`, because `list` is `mut` and `mut` must be written explicitly", with the call to write instead (`push(mut xs, 3)` or `freeze(take xs)`).
+`|>` never hides `mut` or `take`. Piping into a function whose first parameter is marked [`mut`](mut-parameters.md) or [`take`](take.md), such as `xs |> push(3)`, `xs |> try push(3)`, `xs |> freeze()`, or `xs |> update_in_place { x -> x + 1 }`, is refused: "`|>` cannot pass `xs` to `push`, because `list` is `mut` and `mut` must be written explicitly", with the call to write instead (`push(mut xs, 3)` or `freeze(take xs)`).
 
 ## Calling a value
 
@@ -193,7 +193,7 @@ Now `layer(3.0)` means `Call.call(layer, 3.0)`, with the same type, effect, and 
 
 ## The fallback operator
 
-`a ?? b` unwraps any `Try` value on its left (`Option`, `Result`, `Flow`, or a custom `Try` type) and evaluates `b` lazily only when `Try.split(a)` stops, as [`try`](try.md#a-fallback-value) specifies. It groups to the right and sits below `or` and above `|>` in [precedence](../grammar.md#precedence), so `first ?? second ?? default` means `first ?? (second ?? default)` and `(x ?? 0) == 0` parenthesizes the fallback when comparing its result.
+`a ?? b` unwraps any `Try` value on its left (`Option`, `Result`, `Flow`, or a custom `Try` type) and evaluates `b` lazily only when `Try.split(a)` stops, as [`try`](try.md#a-fallback-value) specifies. It groups to the right at lowest binary [precedence](../grammar.md#precedence) (below `|>`), so `first ?? second ?? default` means `first ?? (second ?? default)`, `a |> b() |> c() ?? []` means `(a |> b() |> c()) ?? []`, `cached() ?? fresh() |> parse()` means `cached() ?? (fresh() |> parse())`, and `(x ?? 0) == 0` parenthesizes the fallback when comparing its result.
 
 ## The forms
 
@@ -206,8 +206,9 @@ Now `layer(3.0)` means `Call.call(layer, 3.0)`, with the same type, effect, and 
 | `impl Mul[f32, Weights, Weights] { ... }` | `*` for a number and a `Weights` |
 | `derive Add for Circle` | An `Add` that works field by field |
 | `x |> f(a, b)` | `f(x, a, b)`, where `f`'s first parameter is neither `mut` nor `take` |
+| `x |> try f(a, b)` | `try f(x, a, b)`, unwrapping the result of the piped call |
 | `x |> f { u -> e }` | `f(x) { u -> e }`, a piped call with a trailing lambda |
-| `a ?? b` | `match Try.split(a) { .go(v) { v } .stop(_) { b } }`, right-associative below `or` |
+| `a ?? b` | `match Try.split(a) { .go(v) { v } .stop(_) { b } }`, right-associative below `|>` |
 | `f(x)` on a value | `Call.call(f, x)`, for a type that implements `Call` |
 
 Next: [Comparisons](comparisons.md)

@@ -311,9 +311,12 @@ pub fn one[Row](q: Query[Row]) -> Result[Row, Error] <Sql, Alloc>
   }
 }
 
-pub fn insert[Row: Serialize](t: Table[Row], row: Row) -> Result[Nat, Error] <Sql, Alloc> {
+pub fn insert[Row: Serialize](t: Table[Row], row: Row) -> Result[(), Error] <Sql, Alloc> {
   data = encode_row(row)
-  execute(.insert(InsertPlan(table: t.name, row: data)))
+  match execute(.insert(InsertPlan(table: t.name, row: data))) {
+    .ok(_) { .ok(()) }
+    .err(e) { .err(e) }
+  }
 }
 
 pub fn delete[Row](q: Query[Row]) -> Result[Nat, Error] <Sql, Alloc> {

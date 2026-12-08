@@ -70,8 +70,8 @@ Most code uses `transaction`, which opens a `Tx`, commits when the block returns
 
 ```
 res: Result[(), sql.Error] = sql.transaction {
-  _ = try sql.insert(users, alice)
-  _ = try sql.insert(users, bob)
+  try sql.insert(users, alice)
+  try sql.insert(users, bob)
   .ok(())
 }
 ```
@@ -127,7 +127,7 @@ Because queries target the `Sql` effect, the same `<Sql>` function runs unchange
 | `q \|> sql.order_by(.asc) { u -> u.col }` | A compile-time checked `ORDER BY` clause (`.asc` or `.desc`) |
 | `q \|> sql.limit(n)` | A `LIMIT n` clause |
 | `q \|> sql.all()`, `q \|> sql.one()` | Execute a `SELECT` and decode rows via `Deserialize` |
-| `sql.insert(t, row)`, `q \|> sql.delete()` | Execute an `INSERT` (via `Serialize`) or `DELETE` |
+| `sql.insert(t, row)`, `q \|> sql.delete()` | Execute an `INSERT` (`Result[(), Error]`, via `Serialize`) or `DELETE` (`Result[Nat, Error]`) |
 | `sql.transaction { ... }` | Run a block in a transaction; commit on `.ok`, roll back on `.err` |
 | `sql.begin()`, `sql.commit(take tx)`, `sql.rollback(take tx)` | Low-level linear `Tx` operations |
 | `sql.fragment("...") \|> sql.param(v) \|> sql.sql_text("...")` | Parameterized SQL fragment refusing dynamic SQL strings at compile time |

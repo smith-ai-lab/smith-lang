@@ -30,13 +30,9 @@ pub fn notes_table() -> sql.Table[Note] {
 
 // Lists every stored note in ascending id order.
 pub fn list_notes() -> List[Note] <Sql, Alloc> {
-  res = sql.from(notes_table())
+  sql.from(notes_table())
     |> sql.order_by(.asc) { n -> n.id }
-    |> sql.all()
-  match res {
-    .ok(rows) { rows }
-    .err(_e) { [] }
-  }
+    |> sql.all() ?? []
 }
 
 // Fetches a single note by its numeric id.
@@ -44,13 +40,10 @@ pub fn get_note(
   // The numeric id of the note.
   id: Int,
 ) -> Result[Note, NotFound] <Sql, Alloc> {
-  res = sql.from(notes_table())
+  note = sql.from(notes_table())
     |> sql.where { n -> n.id == id }
-    |> sql.one()
-  match res {
-    .ok(note) { .ok(note) }
-    .err(_e) { .err(NotFound(message: "note {id} not found")) }
-  }
+    |> sql.one() ?? return .err(NotFound(message: "note {id} not found"))
+  .ok(note)
 }
 
 // Creates and persists a new note.
@@ -71,10 +64,8 @@ pub fn add_note(
     }
   }
   note = Note(id: next_id, title: title, body: body)
-  match sql.insert(notes_table(), note) {
-    .ok(_count) { .ok(note) }
-    .err(_e) { .err(BadRequest(message: "failed to store note")) }
-  }
+  sql.insert(notes_table(), note) ?? return .err(BadRequest(message: "failed to store note"))
+  .ok(note)
 }
 
 pub fn create_note(new: NewNote) -> Result[Note, BadRequest] <Sql, Alloc> {

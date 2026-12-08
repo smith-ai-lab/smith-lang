@@ -57,6 +57,10 @@ pub const ONCE: &[Test] = &[
         "property_open_and_memory_match_reference_model_across_sessions",
         property_open_and_memory_match_reference_model_across_sessions,
     ),
+    (
+        "pipeline_fallback_and_unit_insert",
+        pipeline_fallback_and_unit_insert,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -533,14 +537,14 @@ fn main() <Console, Alloc> {
   sql.memory {
     // Transaction that succeeds -> committed
     r1: Result[(), sql.Error] = sql.transaction {
-      _ = try sql.insert(items, Item(id: 1, label: "kept"))
+      try sql.insert(items, Item(id: 1, label: "kept"))
       .ok(())
     }
     _ = r1
 
     // Transaction that fails -> rolled back
     r2: Result[(), sql.Error] = sql.transaction {
-      _ = try sql.insert(items, Item(id: 2, label: "rolled_back"))
+      try sql.insert(items, Item(id: 2, label: "rolled_back"))
       .err(.query("abort"))
     }
     _ = r2
@@ -1110,14 +1114,14 @@ fn main() <Console, Alloc> {
 
     // Committed transaction persists
     tx_ok: Result[(), sql.Error] = sql.transaction {
-      _ = try sql.insert(items, Item(id: 3, score: 100, label: "tx_kept", active: true, note: .some("tx")))
+      try sql.insert(items, Item(id: 3, score: 100, label: "tx_kept", active: true, note: .some("tx")))
       .ok(())
     }
     _ = tx_ok
 
     // Rolled-back transaction via .err(...) neither stays visible nor persists
     tx_err: Result[(), sql.Error] = sql.transaction {
-      _ = try sql.insert(items, Item(id: 4, score: 999, label: "tx_aborted", active: true, note: .none))
+      try sql.insert(items, Item(id: 4, score: 999, label: "tx_aborted", active: true, note: .none))
       .err(.query("abort"))
     }
     _ = tx_err
@@ -1486,13 +1490,13 @@ fn property_open_and_memory_match_reference_model_across_sessions() {
                         PropOp::CommitTxInsert(r) => {
                             model.push(r.clone());
                             session_ops.push_str(&format!(
-                                "      tx_c_{s_idx}_{o_idx}: Result[(), sql.Error] = sql.transaction {{\n        _ = try sql.insert(recs, {})\n        .ok(())\n      }}\n      _ = tx_c_{s_idx}_{o_idx}\n",
+                                "      tx_c_{s_idx}_{o_idx}: Result[(), sql.Error] = sql.transaction {{\n        try sql.insert(recs, {})\n        .ok(())\n      }}\n      _ = tx_c_{s_idx}_{o_idx}\n",
                                 format_smith_row(r)
                             ));
                         }
                         PropOp::RollbackTxErr(r) => {
                             session_ops.push_str(&format!(
-                                "      tx_r_{s_idx}_{o_idx}: Result[(), sql.Error] = sql.transaction {{\n        _ = try sql.insert(recs, {})\n        .err(.query(\"rb\"))\n      }}\n      _ = tx_r_{s_idx}_{o_idx}\n",
+                                "      tx_r_{s_idx}_{o_idx}: Result[(), sql.Error] = sql.transaction {{\n        try sql.insert(recs, {})\n        .err(.query(\"rb\"))\n      }}\n      _ = tx_r_{s_idx}_{o_idx}\n",
                                 format_smith_row(r)
                             ));
                         }
@@ -1634,12 +1638,12 @@ fn main() <Console, Alloc, Fs> {{
   _ = sql.open(path) {{
     _ = sql.insert(users, User(id: 1, name: "Ada", age: 30))
     tx1: Result[(), sql.Error] = sql.transaction {{
-      _ = try sql.insert(users, User(id: 2, name: "Bob", age: 25))
+      try sql.insert(users, User(id: 2, name: "Bob", age: 25))
       .ok(())
     }}
     _ = tx1
     tx2: Result[(), sql.Error] = sql.transaction {{
-      _ = try sql.insert(users, User(id: 3, name: "Ghost", age: 99))
+      try sql.insert(users, User(id: 3, name: "Ghost", age: 99))
       .err(.query("rollback"))
     }}
     _ = tx2
@@ -1703,4 +1707,88 @@ fn main() <Console, Alloc, Fs> {{
         );
     }
 }
+
+/// `sql.from(t) |> ... |> sql.all() ?? []`, `sql.from(t) |> ... |> sql.one() ?? return ...`,
+/// `try sql.insert(t, row)` without `_ =`, and `sql.insert(t, row) ?? return ...`
+/// all compile and run cleanly.
+fn pipeline_fallback_and_unit_insert() {
+    let source = r#"
+use std.console (Console, print)
+use std.sql
+use std.sql (Sql)
+
+struct Note {
+  id: Int
+  title: str
+}
+
+fn list_notes(t: sql.Table[Note]) -> List[Note] <Sql, Alloc> {
+  sql.from(t)
+    |> sql.order_by(.asc) { n -> n.id }
+    |> sql.all() ?? []
+}
+
+fn get_note(t: sql.Table[Note], id: Int) -> Result[Note, str] <Sql, Alloc> {
+  note = sql.from(t)
+    |> sql.where { n -> n.id == id }
+    |> sql.one() ?? return .err("missing:{id}")
+  .ok(note)
+}
+
+fn add_note_fallback(t: sql.Table[Note], note: Note) -> Result[Note, str] <Sql, Alloc> {
+  sql.insert(t, note) ?? return .err("insert_failed")
+  .ok(note)
+}
+
+fn add_two_tx(t: sql.Table[Note], a: Note, b: Note) -> Result[(), sql.Error] <Sql, Alloc> {
+  sql.transaction {
+    try sql.insert(t, a)
+    try sql.insert(t, b)
+    .ok(())
+  }
+}
+
+fn main() <Console, Alloc> {
+  notes: sql.Table[Note] = sql.table("notes")
+  sql.memory {
+    empty = list_notes(notes)
+    print("empty:{empty.size}")
+
+    res1 = add_two_tx(notes, Note(id: 2, title: "second"), Note(id: 1, title: "first"))
+    match res1 {
+      .ok(_) { print("tx:ok") }
+      .err(_) { print("tx:err") }
+    }
+
+    res2 = add_note_fallback(notes, Note(id: 3, title: "third"))
+    match res2 {
+      .ok(n) { print("add:{n.id}:{n.title}") }
+      .err(e) { print("add_err:{e}") }
+    }
+
+    all = list_notes(notes)
+    print("count:{all.size}")
+    loop n in all {
+      print("row:{n.id}:{n.title}")
+    }
+
+    match get_note(notes, 2) {
+      .ok(n) { print("found:{n.title}") }
+      .err(e) { print("not_found:{e}") }
+    }
+
+    match get_note(notes, 99) {
+      .ok(n) { print("found:{n.title}") }
+      .err(e) { print("not_found:{e}") }
+    }
+  }
+}
+"#;
+    let out = run_eval(source);
+    assert_eq!(
+        out,
+        "empty:0\ntx:ok\nadd:3:third\ncount:3\nrow:1:first\nrow:2:second\nrow:3:third\nfound:second\nnot_found:missing:99\n"
+    );
+}
+
 

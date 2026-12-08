@@ -2309,7 +2309,7 @@ impl Parser<'_> {
     }
 
     fn expr_inside(&mut self) -> Result<Expr, Error> {
-        let expr = self.pipe()?;
+        let expr = self.fallback()?;
         if continues_expression(self.tok()) {
             return Err(self.continuation());
         }
@@ -2319,18 +2319,25 @@ impl Parser<'_> {
     /// Parses operands joined by `|>`, which groups to the left and pipes the
     /// left side as the first positional argument of the call on the right.
     pub(super) fn pipe(&mut self) -> Result<Expr, Error> {
-        let left = self.fallback()?;
+        let left = self.either()?;
         self.pipe_rest(left)
     }
 
-    /// Parses any `|> call` stages continuing from `left`.
+    /// Parses any `|> [try] call` stages continuing from `left`.
     pub(super) fn pipe_rest(&mut self, mut left: Expr) -> Result<Expr, Error> {
         while self.pipe_follows() {
             self.skip_newlines();
             let op_pos = self.pos();
             self.bump();
             self.skip_newlines();
-            let right = self.fallback()?;
+            let try_pos = if self.tok() == &Tok::Keyword("try") {
+                let pos = self.pos();
+                self.bump();
+                Some(pos)
+            } else {
+                None
+            };
+            let right = self.either()?;
             let Expr::Call(mut call) = right else {
                 return Err(Error::new(
                     right.pos(),
@@ -2352,7 +2359,11 @@ impl Parser<'_> {
                     piped: Some(op_pos),
                 },
             );
-            left = Expr::Call(call);
+            let call = Expr::Call(call);
+            left = match try_pos {
+                Some(pos) => split(pos, call),
+                None => call,
+            };
         }
         Ok(left)
     }
@@ -2410,10 +2421,16 @@ impl Parser<'_> {
         )
     }
 
-    /// Parses operands joined by `??`, which groups to the right and evaluates
-    /// its right side lazily when `Try.split` of its left side stops.
-    fn fallback(&mut self) -> Result<Expr, Error> {
-        let left = self.either()?;
+    /// Parses operands joined by `??`, which groups to the right at lowest
+    /// binary precedence (below `|>`) and evaluates its right side lazily when
+    /// `Try.split` of its left side stops.
+    pub(super) fn fallback(&mut self) -> Result<Expr, Error> {
+        let left = self.pipe()?;
+        self.fallback_rest(left)
+    }
+
+    /// Parses a trailing `?? rhs` continuing from `left`.
+    pub(super) fn fallback_rest(&mut self, left: Expr) -> Result<Expr, Error> {
         if self.tok() != &Tok::Punct("??") {
             return Ok(left);
         }
