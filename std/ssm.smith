@@ -1,0 +1,273 @@
+use std.autodiff (Differentiable)
+use std.float (exp, ln)
+use std.nn (Linear, init_linear_xavier, linear, sigmoid)
+use std.random (Key, split)
+
+// Smooth, strictly positive softplus activation `ln(1 + exp(x))`, written in a
+// numerically stable form for large positive and negative inputs.
+pub fn softplus(x: f32) -> f32 {
+  if x > 20.0 {
+    x
+  } else if x < -20.0 {
+    exp(x)
+  } else {
+    ln(1.0 + exp(x))
+  }
+}
+
+impl Differentiable[softplus] {
+  fn backward(args: Args, d: f32) -> Args {
+    Args(x: d * sigmoid(args.x))
+  }
+}
+
+// Constant causal index masks with trivial `Differentiable` impls so
+// `std.autodiff` treats them as O(1) non-differentiated constants without
+// entering their branches or cloning the symbolic environment.
+fn causal_mask_lt(s: Nat, k: Nat) -> f32 {
+  if s < k { 1.0 } else { 0.0 }
+}
+
+impl Differentiable[causal_mask_lt] {
+  fn backward(args: Args, d: f32) -> Args {
+    _ = d
+    args
+  }
+}
+
+fn causal_mask_le(s: Nat, k: Nat) -> f32 {
+  if s <= k { 1.0 } else { 0.0 }
+}
+
+impl Differentiable[causal_mask_le] {
+  fn backward(args: Args, d: f32) -> Args {
+    _ = d
+    args
+  }
+}
+
+fn causal_diff(s: Nat, k: Nat) -> f32 {
+  if s <= k { float(k - s) } else { 0.0 }
+}
+
+impl Differentiable[causal_diff] {
+  fn backward(args: Args, d: f32) -> Args {
+    _ = d
+    args
+  }
+}
+
+// Zero-order hold discretization of diagonal continuous dynamics `(a, b, dt)`
+// into discrete parameters `(a_bar, b_bar)`:
+//   `a_bar[j] = exp(dt * a[j])`
+//   `b_bar[j] = dt * b[j]` (simplified Mamba ZOH, smooth and differentiable at `a = 0`).
+pub fn discretize_zoh[n: Nat](a: [n]f32, b: [n]f32, dt: f32) -> ([n]f32, [n]f32) {
+  a_bar = for j { exp(dt * a[j]) }
+  b_bar = for j { dt * b[j] }
+  (a_bar, b_bar)
+}
+
+// Single O(1) recurrent state-space step:
+//   `h_next[c, j] = a_bar[c, j] * h[c, j] + b_bar[c, j] * x[c]`
+//   `y[c] = sum_j(c_vec[j] * h_next[c, j]) + d_skip[c] * x[c]`
+// Returns `(y, h_next)`.
+pub fn ssm_step[d: Nat, n: Nat](
+  h: [d, n]f32,
+  x: [d]f32,
+  a_bar: [d, n]f32,
+  b_bar: [d, n]f32,
+  c_vec: [n]f32,
+  d_skip: [d]f32,
+) -> ([d]f32, [d, n]f32) {
+  h_next = for c, j { a_bar[c, j] * h[c, j] + b_bar[c, j] * x[c] }
+  y = for c { sum(for j { c_vec[j] * h_next[c, j] }) + d_skip[c] * x[c] }
+  (y, h_next)
+}
+
+// Sequence scan over `xs: [t, d]f32` (`t: Pos`) with initial hidden state
+// `h0: [d, n]f32` and fixed discrete parameters `(a_bar, b_bar, c_vec, d_skip)`.
+// Returns `(ys, h_final)` of type `([t, d]f32, [d, n]f32)`.
+// Written purely with fixed-size `for` comprehensions and `sum` reductions so
+// it differentiates directly under `std.autodiff` and runs in parallel on CPU
+// and inside `with device(gpu)` / `gpu.Buffer`.
+pub fn scan[t: Pos, d: Nat, n: Nat](
+  h0: [d, n]f32,
+  xs: [t, d]f32,
+  a_bar: [d, n]f32,
+  b_bar: [d, n]f32,
+  c_vec: [n]f32,
+  d_skip: [d]f32,
+) -> ([t, d]f32, [d, n]f32) {
+  ys = for k, c {
+    fk1: f32 = float(k + 1)
+    h_proj = sum(for j {
+      init_term = (a_bar[c, j] ^ fk1) * h0[c, j]
+      input_term = sum(for s {
+        m_le = causal_mask_le(s, k)
+        fdiff = causal_diff(s, k)
+        m_le * (a_bar[c, j] ^ fdiff) * b_bar[c, j] * xs[s, c]
+      })
+      c_vec[j] * (init_term + input_term)
+    })
+    h_proj + d_skip[c] * xs[k, c]
+  }
+  last = t - 1
+  ft: f32 = float(t)
+  h_final = for c, j {
+    init_term = (a_bar[c, j] ^ ft) * h0[c, j]
+    input_term = sum(for s {
+      fdiff: f32 = float(last - s)
+      (a_bar[c, j] ^ fdiff) * b_bar[c, j] * xs[s, c]
+    })
+    init_term + input_term
+  }
+  (ys, h_final)
+}
+
+// Fixed-size Mamba-style input-dependent selective state-space block with `d`
+// channels and state dimension `n`.
+//
+// `a_log` parameterizes continuous decay rates in log-space (`a = -exp(a_log) < 0`),
+// guaranteeing strictly stable discretization `0 < a_bar < 1` for all parameter values.
+pub struct SelectiveSsm[d: Nat, n: Nat] {
+  pub a_log: [d, n]f32
+  pub dt_proj: Linear[d, d]
+  pub b_proj: Linear[d, n]
+  pub c_proj: Linear[d, n]
+  pub d_skip: [d]f32
+}
+
+// Zero-initialized hidden state `[d, n]f32` for `ssm_step`, `scan`, and `SelectiveSsm`.
+pub fn init_state[d: Nat, n: Nat]() -> [d, n]f32 {
+  for r, c { 0.0 }
+}
+
+// Deterministically initializes a `SelectiveSsm[d, n]` from a `std.random.Key`.
+// Uses S4D-Real multi-scale decay `a_log[c, j] = ln(j + 1)`, small positive
+// initial step sizes (`dt_proj.bias = -2.0`), Xavier-initialized projections,
+// and unit skip connection `d_skip = 1.0`.
+pub fn init_selective_ssm[d: Pos, n: Pos](key: take Key) -> SelectiveSsm[d, n] {
+  (k_dt, k_bc) = split(take key)
+  (k_b, k_c) = split(take k_bc)
+  dt_raw: Linear[d, d] = init_linear_xavier(take k_dt)
+  dt_proj: Linear[d, d] = Linear(
+    weight: for r, c { dt_raw.weight[r, c] * 0.25 },
+    bias: for _ { -2.0 },
+  )
+  b_proj: Linear[d, n] = init_linear_xavier(take k_b)
+  c_proj: Linear[d, n] = init_linear_xavier(take k_c)
+  SelectiveSsm(
+    a_log: for r, j {
+      fj: f32 = float(j + 1)
+      ln(fj)
+    },
+    dt_proj: dt_proj,
+    b_proj: b_proj,
+    c_proj: c_proj,
+    d_skip: for _ { 1.0 },
+  )
+}
+
+// Single O(1) online recurrent step of a `SelectiveSsm[d, n]` block.
+// Computes input-dependent step sizes `dt = softplus(dt_proj(x))`, input
+// projection `B(x)`, and output projection `C(x)`, discretizes via ZOH, and
+// advances the hidden state `h`. Returns `(y, h_next)`.
+pub fn apply_step[d: Nat, n: Nat](
+  m: SelectiveSsm[d, n],
+  h: [d, n]f32,
+  x: [d]f32,
+) -> ([d]f32, [d, n]f32) {
+  dt_raw = linear(m.dt_proj, x)
+  dt = for c { softplus(dt_raw[c]) }
+  b_vec = linear(m.b_proj, x)
+  c_vec = linear(m.c_proj, x)
+  a_log = m.a_log
+  a_bar = for c, j { exp(-(dt[c] * exp(a_log[c, j]))) }
+  b_bar = for c, j { dt[c] * b_vec[j] }
+  ssm_step(h, x, a_bar, b_bar, c_vec, m.d_skip)
+}
+
+fn selective_ys[t: Pos, d: Nat, n: Nat](
+  h0: [d, n]f32,
+  xs: [t, d]f32,
+  dt: [t, d]f32,
+  cum_dt: [t, d]f32,
+  neg_a: [d, n]f32,
+  b_mat: [t, n]f32,
+  c_mat: [t, n]f32,
+  d_skip: [d]f32,
+) -> [t, d]f32 {
+  for k, c {
+    h_proj = sum(for j {
+      init_term = exp(-(cum_dt[k, c] * neg_a[c, j])) * h0[c, j]
+      input_term = sum(for s {
+        m_le = causal_mask_le(s, k)
+        dt_diff = m_le * (cum_dt[k, c] - cum_dt[s, c])
+        decay = exp(-(dt_diff * neg_a[c, j]))
+        m_le * decay * dt[s, c] * b_mat[s, j] * xs[s, c]
+      })
+      c_mat[k, j] * (init_term + input_term)
+    })
+    h_proj + d_skip[c] * xs[k, c]
+  }
+}
+
+fn selective_h_final[t: Pos, d: Nat, n: Nat](
+  h0: [d, n]f32,
+  xs: [t, d]f32,
+  dt: [t, d]f32,
+  cum_dt: [t, d]f32,
+  neg_a: [d, n]f32,
+  b_mat: [t, n]f32,
+) -> [d, n]f32 {
+  total_dt = for c { sum(for s { dt[s, c] }) }
+  for c, j {
+    init_term = exp(-(total_dt[c] * neg_a[c, j])) * h0[c, j]
+    input_term = sum(for s {
+      decay = exp(-((total_dt[c] - cum_dt[s, c]) * neg_a[c, j]))
+      decay * dt[s, c] * b_mat[s, j] * xs[s, c]
+    })
+    init_term + input_term
+  }
+}
+
+// Applies a `SelectiveSsm[d, n]` across a non-empty sequence `xs: [t, d]f32`
+// (`t: Pos`) starting from initial hidden state `h0: [d, n]f32`, returning
+// `(ys, h_final)` of type `([t, d]f32, [d, n]f32)`.
+// Uses the exact log-space associative factorization of diagonal ZOH dynamics
+// (`prod_{m=s+1..k} exp(-dt[m, c] * exp(a_log[c, j])) = exp(-(cum_dt[k, c] - cum_dt[s, c]) * exp(a_log[c, j]))`)
+// written purely with `for` and `sum` (no branches on the autodiff tape) so it
+// differentiates directly under `std.autodiff` and runs identically on CPU and
+// inside `with device(gpu)`.
+pub fn apply_sequence[t: Pos, d: Nat, n: Nat](
+  m: SelectiveSsm[d, n],
+  h0: [d, n]f32,
+  xs: [t, d]f32,
+) -> ([t, d]f32, [d, n]f32) {
+  a_log = m.a_log
+  d_skip = m.d_skip
+  dt_w = m.dt_proj.weight
+  dt_b = m.dt_proj.bias
+  b_w = m.b_proj.weight
+  b_b = m.b_proj.bias
+  c_w = m.c_proj.weight
+  c_b = m.c_proj.bias
+
+  dt = for k, c {
+    softplus(sum(for p { dt_w[c, p] * xs[k, p] }) + dt_b[c])
+  }
+  b_mat = for k, j {
+    sum(for p { b_w[j, p] * xs[k, p] }) + b_b[j]
+  }
+  c_mat = for k, j {
+    sum(for p { c_w[j, p] * xs[k, p] }) + c_b[j]
+  }
+  cum_dt = for k, c {
+    dt[k, c] + sum(for s { causal_mask_lt(s, k) * dt[s, c] })
+  }
+  neg_a = for c, j { exp(a_log[c, j]) }
+
+  ys = selective_ys(h0, xs, dt, cum_dt, neg_a, b_mat, c_mat, d_skip)
+  h_final = selective_h_final(h0, xs, dt, cum_dt, neg_a, b_mat)
+  (ys, h_final)
+}
