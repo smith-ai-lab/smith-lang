@@ -20,7 +20,11 @@ use smith::target::window::wayland::{
     XDG_TOPLEVEL_SET_TITLE, XDG_WM_BASE_DESTROY, XDG_WM_BASE_GET_XDG_SURFACE,
     XDG_WM_BASE_PING_EVENT, XDG_WM_BASE_PONG,
 };
-use smith::target::window::{PointerButton, WindowEvent, WindowKey};
+use smith::target::window::{PointerButton, WindowConfig, WindowEvent, WindowKey};
+use smith::target::window_runtime::{
+    HostDraw, StoredPipeline, WINDOW_FD, WindowBackend, decode_window_event, encode_window_event,
+    serve_stream_with_backend,
+};
 use smith::{
     check, compile, emit_gpu_graphics_pipelines, emit_gpu_msl_graphics_pipelines, lower, scalar,
 };
@@ -44,7 +48,16 @@ pub const ONCE: &[Test] = &[
         "wayland_pull_event_queue_and_clean_teardown",
         wayland_pull_event_queue_and_clean_teardown,
     ),
+    (
+        "window_runtime_event_codec_and_uses_window",
+        window_runtime_event_codec_and_uses_window,
+    ),
 ];
+
+pub const MACHINE: &[Test] = &[(
+    "native_window_runtime_ipc_roundtrip_and_headless_fallback",
+    native_window_runtime_ipc_roundtrip_and_headless_fallback,
+)];
 
 /// A pull-based triangle program using `std.gpu` and `std.window` that renders
 /// on `.redraw` and closes cleanly on `.close` or `.key_down(.escape)`.
@@ -777,4 +790,412 @@ fn wayland_pull_event_queue_and_clean_teardown() {
 fn wayland_pull_event_queue_and_clean_teardown() {
     // Unix domain socketpair test runs on Linux and macOS; wire framing and
     // input decoding are already verified above on Windows.
+}
+
+fn window_runtime_event_codec_and_uses_window() {
+    let all_events = [
+        WindowEvent::Close,
+        WindowEvent::Resize {
+            width: 1920,
+            height: 1080,
+        },
+        WindowEvent::KeyDown(WindowKey::Escape),
+        WindowEvent::KeyDown(WindowKey::Enter),
+        WindowEvent::KeyDown(WindowKey::Space),
+        WindowEvent::KeyDown(WindowKey::Backspace),
+        WindowEvent::KeyDown(WindowKey::Tab),
+        WindowEvent::KeyDown(WindowKey::Left),
+        WindowEvent::KeyDown(WindowKey::Right),
+        WindowEvent::KeyDown(WindowKey::Up),
+        WindowEvent::KeyDown(WindowKey::Down),
+        WindowEvent::KeyDown(WindowKey::Code(42)),
+        WindowEvent::KeyUp(WindowKey::Space),
+        WindowEvent::KeyUp(WindowKey::Code(99)),
+        WindowEvent::PointerMove { x: 123.5, y: 456.25 },
+        WindowEvent::PointerButton {
+            button: PointerButton::Left,
+            pressed: true,
+        },
+        WindowEvent::PointerButton {
+            button: PointerButton::Right,
+            pressed: false,
+        },
+        WindowEvent::PointerButton {
+            button: PointerButton::Middle,
+            pressed: true,
+        },
+        WindowEvent::PointerButton {
+            button: PointerButton::Other(7),
+            pressed: false,
+        },
+        WindowEvent::Redraw,
+    ];
+    for ev in all_events {
+        let encoded = encode_window_event(ev);
+        let decoded = decode_window_event(encoded);
+        assert_eq!(decoded, ev, "event round-trip mismatch for {ev:?}");
+    }
+
+    // Default Window ops set `uses_window()` and do not falsely trigger `uses_gpu()`.
+    let prog = scalar::passes(&lower(PULL_TRIANGLE_SOURCE.as_bytes()).unwrap());
+    assert!(prog.uses_window(), "default Window ops must set uses_window()");
+    assert!(
+        !prog.uses_gpu(),
+        "window-only program should not falsely trigger uses_gpu()"
+    );
+
+    // Custom `with Window(...)` handler does not touch the OS window runtime.
+    let custom = r#"use std.window (Event, Win, Window)
+use std.window
+
+fn main() <Gpu, Diverge> {
+  Window(
+    create: fn(_t, _w, _h) { window.handle(1) },
+    close: fn(_w) {},
+    next_event: fn(_w: mut Win) -> Event { Event.close },
+    request_redraw: fn(_w: mut Win) {},
+    render: fn(_w: mut Win, _b) {},
+    body: {
+      window.open("Custom", 100, 100) { win: mut Win ->
+        _ = window.next_event(mut win)
+      }
+    },
+  )
+}
+"#;
+    let custom_prog = scalar::passes(&lower(custom.as_bytes()).unwrap());
+    assert!(
+        !custom_prog.uses_window(),
+        "custom with Window handler must not pull in OS window runtime"
+    );
+}
+
+#[cfg(unix)]
+struct RecordedDraw {
+    vertex_count: u32,
+    vertex_bytes: Vec<u8>,
+    uniform_bytes: Vec<u8>,
+    is_msl: bool,
+    vertex_stride: u32,
+}
+
+#[cfg(unix)]
+struct RecordedFrame {
+    win_id: u64,
+    clear_color: [f32; 4],
+    draws: Vec<RecordedDraw>,
+}
+
+#[cfg(unix)]
+struct MockWindowBackend {
+    scripted: std::collections::VecDeque<WindowEvent>,
+    created: Vec<(u64, WindowConfig)>,
+    closed: Vec<u64>,
+    redraw_requests: Vec<u64>,
+    frames: Vec<RecordedFrame>,
+    sizes: std::collections::HashMap<u64, (u32, u32)>,
+    next_id: u64,
+}
+
+#[cfg(unix)]
+impl MockWindowBackend {
+    fn new(events: Vec<WindowEvent>) -> Self {
+        Self {
+            scripted: events.into_iter().collect(),
+            created: Vec::new(),
+            closed: Vec::new(),
+            redraw_requests: Vec::new(),
+            frames: Vec::new(),
+            sizes: std::collections::HashMap::new(),
+            next_id: 1,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl WindowBackend for MockWindowBackend {
+    fn create(&mut self, config: &WindowConfig) -> Result<u64, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.sizes.insert(id, (config.width, config.height));
+        self.created.push((id, config.clone()));
+        Ok(id)
+    }
+
+    fn close(&mut self, win_id: u64) {
+        self.sizes.remove(&win_id);
+        self.closed.push(win_id);
+    }
+
+    fn next_event(&mut self, _win_id: u64) -> Result<WindowEvent, String> {
+        Ok(self.scripted.pop_front().unwrap_or(WindowEvent::Close))
+    }
+
+    fn request_redraw(&mut self, win_id: u64) {
+        self.redraw_requests.push(win_id);
+    }
+
+    fn window_size(&self, win_id: u64) -> Option<(u32, u32)> {
+        self.sizes.get(&win_id).copied()
+    }
+
+    fn present_frame(
+        &mut self,
+        win_id: u64,
+        clear_color: [f32; 4],
+        draws: &[HostDraw<'_>],
+    ) -> Result<(), String> {
+        let recorded = draws
+            .iter()
+            .map(|d| {
+                let (is_msl, vertex_stride) = match d.pipeline {
+                    StoredPipeline::Spirv(p) => (false, p.spec.vertex_stride),
+                    StoredPipeline::Msl(p) => (true, p.spec.vertex_stride),
+                };
+                RecordedDraw {
+                    vertex_count: d.vertex_count,
+                    vertex_bytes: d.vertex_bytes.to_vec(),
+                    uniform_bytes: d.uniform_bytes.to_vec(),
+                    is_msl,
+                    vertex_stride,
+                }
+            })
+            .collect();
+        self.frames.push(RecordedFrame {
+            win_id,
+            clear_color,
+            draws: recorded,
+        });
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn run_with_mock_window(
+    exe_path: &std::path::Path,
+    events: Vec<WindowEvent>,
+) -> (std::process::Output, MockWindowBackend) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+
+    unsafe extern "C" {
+        fn dup2(from: i32, to: i32) -> i32;
+        fn fcntl(fd: i32, command: i32, argument: i32) -> i32;
+    }
+    const F_SETFD: i32 = 2;
+
+    let (client_sock, server_sock) = UnixStream::pair().expect("UnixStream::pair");
+    let backend = MockWindowBackend::new(events);
+    let server_handle =
+        std::thread::spawn(move || serve_stream_with_backend(server_sock, backend));
+
+    let mut cmd = std::process::Command::new(exe_path);
+    cmd.env("SMITH_WINDOW_FD", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let from_fd = client_sock.as_raw_fd();
+    unsafe {
+        cmd.pre_exec(move || {
+            if from_fd == WINDOW_FD {
+                fcntl(WINDOW_FD, F_SETFD, 0);
+            } else if dup2(from_fd, WINDOW_FD) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().expect("spawn native window executable");
+    drop(client_sock);
+    let output = child.wait_with_output().expect("wait native window executable");
+    let backend = server_handle.join().expect("join mock window server");
+    (output, backend)
+}
+
+fn native_window_runtime_ipc_roundtrip_and_headless_fallback() {
+    let Some(host) = Target::host() else {
+        eprintln!("skipping native_window_runtime_ipc_roundtrip_and_headless_fallback: unknown host");
+        return;
+    };
+
+    let full_source = r#"use std.console (Console, print)
+use std.gpu (Frame, Vec2, Vec3, Vec4, vec2, vec3, vec4)
+use std.gpu
+use std.window (Button, Event, Key, Point, PointerButton, Size, Win, Window)
+use std.window
+
+struct Vertex {
+  pos: Vec2
+  color: Vec3
+}
+struct Uniforms { scale: f32 }
+struct Inter { color: Vec3 }
+
+fn main() <Window, Gpu, Console, Alloc, Diverge> {
+  verts: [3]Vertex = [
+    Vertex(pos: vec2(0.0, 0.5), color: vec3(1.0, 0.0, 0.0)),
+    Vertex(pos: vec2(-0.5, -0.5), color: vec3(0.0, 1.0, 0.0)),
+    Vertex(pos: vec2(0.5, -0.5), color: vec3(0.0, 0.0, 1.0)),
+  ]
+  tri = gpu.mesh(verts)
+  pipe = gpu.pipeline(
+    vertex: fn(v: Vertex, u: Uniforms) -> (Vec4, Inter) {
+      scaled = v.pos * u.scale
+      pos_args: (Vec2, f32, f32) = (scaled, 0.0, 1.0)
+      clip: Vec4 = Convert.convert(pos_args)
+      (clip, Inter(color: v.color.rgb))
+    },
+    fragment: fn(inter: Inter, _u: Uniforms) -> Vec4 {
+      rgba_args: (Vec3, f32) = (inter.color.rgb, 1.0)
+      rgba: Vec4 = Convert.convert(rgba_args)
+      rgba
+    },
+  )
+  window.open("Runtime Test", 640, 480) { win: mut Win ->
+    loop {
+      ev = window.next_event(mut win)
+      match ev {
+        .close {
+          print("close")
+          break
+        }
+        .resize(sz) { print("resize:{sz.width}x{sz.height}") }
+        .key_down(.escape) { print("kd:esc") }
+        .key_down(.enter) { print("kd:enter") }
+        .key_down(.code(c)) { print("kd:code:{c}") }
+        .key_up(.space) { print("ku:space") }
+        .pointer_move(pt) { print("move:{pt.x},{pt.y}") }
+        .pointer_button(pb) {
+          match pb.button {
+            .left { if pb.pressed { print("btn:left:down") } else { print("btn:left:up") } }
+            .other(n) { if pb.pressed { print("btn:other:{n}:down") } else { print("btn:other:{n}:up") } }
+            _ {}
+          }
+        }
+        .redraw {
+          window.render(mut win) { frame: mut Frame ->
+            gpu.clear(mut frame, vec4(0.1, 0.2, 0.3, 1.0))
+            gpu.draw(mut frame, pipe, tri, Uniforms(scale: 2.5))
+          }
+          window.request_redraw(mut win)
+          print("rendered")
+        }
+        _ {}
+      }
+    }
+  }
+}
+"#;
+
+    let bytes = compile(full_source.as_bytes(), host)
+        .unwrap_or_else(|e| panic!("failed to compile full window test for {}: {e:?}", host.name()));
+    let tri_bytes = compile(PULL_TRIANGLE_SOURCE.as_bytes(), host)
+        .unwrap_or_else(|e| panic!("failed to compile triangle for {}: {e:?}", host.name()));
+
+    let dir = std::env::temp_dir().join(format!("smith_window_ipc_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let exe_path = dir.join(host.executable_name("win_ipc_test"));
+    let tri_path = dir.join(host.executable_name("win_tri_test"));
+    std::fs::write(&exe_path, &bytes).expect("write full executable");
+    std::fs::write(&tri_path, &tri_bytes).expect("write triangle executable");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod +x");
+        std::fs::set_permissions(&tri_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod +x");
+    }
+
+    // 1. Headless fallback (no SMITH_WINDOW_FD): exits cleanly with `.close`, no hang.
+    let mut headless_cmd = std::process::Command::new(&exe_path);
+    headless_cmd.env_remove("SMITH_WINDOW_FD");
+    let headless_out = crate::clock::output_within(&mut headless_cmd, true).expect("run headless");
+    assert!(
+        headless_out.status.success(),
+        "headless window fallback failed: {:?}",
+        headless_out.status
+    );
+    assert_eq!(String::from_utf8_lossy(&headless_out.stdout), "close\n");
+
+    let mut headless_tri = std::process::Command::new(&tri_path);
+    headless_tri.env_remove("SMITH_WINDOW_FD");
+    let tri_out = crate::clock::output_within(&mut headless_tri, true).expect("run headless tri");
+    assert!(tri_out.status.success());
+
+    // 2. End-to-end IPC round-trip over Unix socketpair with MockWindowBackend.
+    #[cfg(unix)]
+    {
+        let scripted = vec![
+            WindowEvent::Resize {
+                width: 1024,
+                height: 768,
+            },
+            WindowEvent::KeyDown(WindowKey::Escape),
+            WindowEvent::KeyDown(WindowKey::Enter),
+            WindowEvent::KeyDown(WindowKey::Code(42)),
+            WindowEvent::KeyUp(WindowKey::Space),
+            WindowEvent::PointerMove { x: 12.5, y: 24.0 },
+            WindowEvent::PointerButton {
+                button: PointerButton::Left,
+                pressed: true,
+            },
+            WindowEvent::PointerButton {
+                button: PointerButton::Other(5),
+                pressed: false,
+            },
+            WindowEvent::Redraw,
+            WindowEvent::Close,
+        ];
+        let (out, backend) = run_with_mock_window(&exe_path, scripted);
+        assert!(
+            out.status.success(),
+            "IPC window run failed: status={:?}, stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).expect("UTF-8 stdout");
+        assert_eq!(
+            stdout,
+            "resize:1024x768\nkd:esc\nkd:enter\nkd:code:42\nku:space\nmove:12.5,24.0\nbtn:left:down\nbtn:other:5:up\nrendered\nclose\n"
+        );
+        assert_eq!(
+            backend.created,
+            vec![(1, WindowConfig::new("Runtime Test", 640, 480))]
+        );
+        assert_eq!(backend.redraw_requests, vec![1]);
+        assert_eq!(backend.closed, vec![1]);
+        assert_eq!(backend.frames.len(), 1);
+        let frame = &backend.frames[0];
+        assert_eq!(frame.win_id, 1);
+        assert!((frame.clear_color[0] - 0.1).abs() < 1e-5);
+        assert!((frame.clear_color[1] - 0.2).abs() < 1e-5);
+        assert!((frame.clear_color[2] - 0.3).abs() < 1e-5);
+        assert!((frame.clear_color[3] - 1.0).abs() < 1e-5);
+        assert_eq!(frame.draws.len(), 1);
+        let draw = &frame.draws[0];
+        assert_eq!(draw.vertex_count, 3);
+        assert_eq!(draw.vertex_stride, 20);
+        assert_eq!(draw.vertex_bytes.len(), 60);
+        assert_eq!(draw.is_msl, cfg!(target_os = "macos"));
+        assert!(draw.uniform_bytes.len() >= 16);
+        assert_eq!(&draw.uniform_bytes[0..4], &2.5f32.to_le_bytes());
+
+        // Also run PULL_TRIANGLE_SOURCE end-to-end with Redraw + Escape.
+        let (tri_ipc_out, tri_backend) = run_with_mock_window(
+            &tri_path,
+            vec![WindowEvent::Redraw, WindowEvent::KeyDown(WindowKey::Escape)],
+        );
+        assert!(tri_ipc_out.status.success());
+        assert_eq!(
+            tri_backend.created,
+            vec![(1, WindowConfig::new("Triangle", 800, 600))]
+        );
+        assert_eq!(tri_backend.frames.len(), 1);
+        assert_eq!(tri_backend.frames[0].draws.len(), 1);
+        assert_eq!(tri_backend.frames[0].draws[0].vertex_count, 3);
+        assert_eq!(tri_backend.closed, vec![1]);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

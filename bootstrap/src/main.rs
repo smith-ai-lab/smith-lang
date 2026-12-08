@@ -156,8 +156,8 @@ fn command(args: &[OsString]) -> Result<ExitCode, String> {
                     request.target.name()
                 ));
             }
-            let (executable, uses_gpu) = build_with_gpu(&request)?;
-            run_to_the_end(&executable, &request.words, uses_gpu)
+            let (executable, uses_gpu, uses_window) = build_with_runtime(&request)?;
+            run_to_the_end(&executable, &request.words, uses_gpu, uses_window)
         }
         "check" => check(rest, timings),
         "hole" => hole(rest, timings),
@@ -722,8 +722,15 @@ fn run_tests(
 ) -> Result<(), String> {
     use std::io::{BufRead, Read, Write};
     let failed = |e: std::io::Error| format!("{}: {e}", executable.display());
-    let mut child =
-        run(executable, &[], None, None, std::process::Stdio::piped()).map_err(failed)?;
+    let mut child = run(
+        executable,
+        &[],
+        None,
+        None,
+        None,
+        std::process::Stdio::piped(),
+    )
+    .map_err(failed)?;
     let mut said = std::io::BufReader::new(child.stdout.take().expect("piped"));
     let mut seen = BTreeSet::new();
     let mut began = BTreeMap::new();
@@ -975,10 +982,10 @@ fn read_entry(entry: &Path) -> Result<(&std::ffi::OsStr, Vec<u8>), String> {
     Ok((stem, source))
 }
 
-fn build_with_gpu(request: &Request) -> Result<(PathBuf, bool), String> {
+fn build_with_runtime(request: &Request) -> Result<(PathBuf, bool, bool), String> {
     let mut timings = Timings::new();
     let result = build_timed(request, &mut timings, &mut Vec::new())
-        .map(|(path, _, uses_gpu)| (path, uses_gpu));
+        .map(|(path, _, uses_gpu, uses_window)| (path, uses_gpu, uses_window));
     match (result, request.timings) {
         (Ok(built), true) => {
             eprintln!("{}", timings.report());
@@ -1000,7 +1007,8 @@ fn build_with_beside(
     read: &mut Vec<PathBuf>,
 ) -> Result<(PathBuf, Vec<PathBuf>), String> {
     let mut timings = Timings::new();
-    let result = build_timed(request, &mut timings, read).map(|(path, beside, _)| (path, beside));
+    let result =
+        build_timed(request, &mut timings, read).map(|(path, beside, _, _)| (path, beside));
     match (result, request.timings) {
         (Ok(built), true) => {
             eprintln!("{}", timings.report());
@@ -1012,15 +1020,16 @@ fn build_with_beside(
 }
 
 /// Builds the entry into an executable in the current folder, and returns
-/// its path, any files written beside it, and whether it dispatches GPU
-/// compute operations.
+/// its path, any files written beside it, whether it dispatches GPU compute
+/// operations, and whether it uses the native windowing runtime.
 fn build_timed(
     request: &Request,
     timings: &mut Timings,
     read: &mut Vec<PathBuf>,
-) -> Result<(PathBuf, Vec<PathBuf>, bool), String> {
+) -> Result<(PathBuf, Vec<PathBuf>, bool, bool), String> {
     if let Some(task) = &request.task {
-        return build_task(task, request, timings, read).map(|path| (path, Vec::new(), false));
+        return build_task(task, request, timings, read)
+            .map(|(path, uses_gpu, uses_window)| (path, Vec::new(), uses_gpu, uses_window));
     }
     let entry = &request.entry;
     let (stem, source, files) = timings.stage("read", || {
@@ -1047,6 +1056,7 @@ fn build_timed(
         text.strip_suffix('\n').unwrap_or(&text).to_string()
     })?;
     let uses_gpu = built.uses_gpu;
+    let uses_window = built.uses_window;
     let cwd = files.root.clone();
     let name = if stem == "main" {
         cwd.file_name().unwrap_or(stem)
@@ -1069,7 +1079,7 @@ fn build_timed(
             Ok(())
         })
         .map_err(|e: std::io::Error| format!("{}: {e}", output.display()))?;
-    Ok((output, beside_paths, uses_gpu))
+    Ok((output, beside_paths, uses_gpu, uses_window))
 }
 
 /// Writes the executable, replacing any file already there, and lets the
@@ -1090,13 +1100,15 @@ fn write_executable(path: &Path, bytes: &[u8], runs: bool) -> std::io::Result<()
 
 /// Starts a built executable with the words it is started with, writing what
 /// it prints to `output`. `smith --watch` gives it a socket too, which the
-/// program holds at descriptor 3, and GPU programs may receive a compute
-/// runtime socket at descriptor `GPU_FD`.
+/// program holds at descriptor 3, GPU programs may receive a compute runtime
+/// socket at descriptor `GPU_FD`, and window programs may receive a windowing
+/// runtime socket at descriptor `WINDOW_FD`.
 fn run(
     executable: &Path,
     words: &[OsString],
     control: Option<&Control>,
     gpu: Option<&Control>,
+    window: Option<&Control>,
     output: std::process::Stdio,
 ) -> std::io::Result<std::process::Child> {
     let mut command = std::process::Command::new(executable);
@@ -1120,8 +1132,13 @@ fn run(
     } else {
         command.env_remove("SMITH_GPU_FD");
     }
+    if window.is_some() {
+        command.env("SMITH_WINDOW_FD", "1");
+    } else {
+        command.env_remove("SMITH_WINDOW_FD");
+    }
     #[cfg(unix)]
-    if control.is_some() || gpu.is_some() {
+    if control.is_some() || gpu.is_some() || window.is_some() {
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
         unsafe extern "C" {
@@ -1130,9 +1147,11 @@ fn run(
         }
         const AT: i32 = 3;
         const GPU_AT: i32 = smith::target::gpu_runtime::GPU_FD;
+        const WIN_AT: i32 = smith::target::window_runtime::WINDOW_FD;
         const F_SETFD: i32 = 2;
         let ctrl_from = control.map(|s| s.as_raw_fd());
         let gpu_from = gpu.map(|s| s.as_raw_fd());
+        let win_from = window.map(|s| s.as_raw_fd());
         // SAFETY: only `dup2` and `fcntl` are called between the fork and the
         // exec, which is safe there. `dup2` leaves the new descriptor open
         // across the exec, and `fcntl` does it for one that is already there.
@@ -1152,11 +1171,18 @@ fn run(
                         return Err(std::io::Error::last_os_error());
                     }
                 }
+                if let Some(from) = win_from {
+                    if from == WIN_AT {
+                        fcntl(WIN_AT, F_SETFD, 0);
+                    } else if dup2(from, WIN_AT) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
                 Ok(())
             });
         }
     }
-    let _ = (control, gpu);
+    let _ = (control, gpu, window);
     command.spawn()
 }
 
@@ -1169,10 +1195,14 @@ type Control = ();
 /// Runs a built executable with the words it is started with, and exits as it
 /// does. When `uses_gpu` is true and a GPU backend (Metal on macOS, Vulkan on
 /// Linux/Windows) is available, attaches the GPU compute runtime on `GPU_FD`.
+/// When `uses_window` is true and a display session is available, attaches the
+/// windowing & presentation runtime on `WINDOW_FD` and serves it on the main
+/// thread (required by Cocoa on macOS).
 fn run_to_the_end(
     executable: &Path,
     words: &[OsString],
     uses_gpu: bool,
+    uses_window: bool,
 ) -> Result<ExitCode, String> {
     #[cfg(unix)]
     let gpu_session = if uses_gpu {
@@ -1186,8 +1216,24 @@ fn run_to_the_end(
         None
     };
 
+    #[cfg(unix)]
+    let win_pair = if uses_window {
+        smith::target::window_runtime::try_pair_unix()
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let win_pair: Option<(Control, ())> = {
+        let _ = uses_window;
+        None
+    };
+
     let (client_sock, server_handle) = match gpu_session {
         Some((c, h)) => (Some(c), Some(h)),
+        None => (None, None),
+    };
+    let (win_client, win_server) = match win_pair {
+        Some((c, s)) => (Some(c), Some(s)),
         None => (None, None),
     };
     let mut child = run(
@@ -1195,12 +1241,20 @@ fn run_to_the_end(
         words,
         None,
         client_sock.as_ref(),
+        win_client.as_ref(),
         std::process::Stdio::inherit(),
     )
     .map_err(|e| format!("{}: {e}", executable.display()))?;
-    // Close the parent's copy of the client end immediately so the GPU server
-    // sees EOF as soon as the child process exits.
+    // Close the parent's copies of the client ends immediately so servers see
+    // EOF as soon as the child process exits.
     drop(client_sock);
+    drop(win_client);
+    #[cfg(unix)]
+    if let Some(server) = win_server {
+        smith::target::window_runtime::serve_stream_native(server);
+    }
+    #[cfg(not(unix))]
+    let _ = win_server;
     let status = child
         .wait()
         .map_err(|e| format!("{}: {e}", executable.display()))?;
@@ -1267,7 +1321,7 @@ fn build_task(
     request: &Request,
     timings: &mut Timings,
     reading: &mut Vec<PathBuf>,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, bool, bool), String> {
     let (root, read, program, files) = timings.stage("read", || {
         if let Some(root) = find_root() {
             reading.push(root.join("project.smith"));
@@ -1298,6 +1352,8 @@ fn build_task(
         let text = files.render("project.smith", program.as_bytes(), &errors);
         text.strip_suffix('\n').unwrap_or(&text).to_string()
     })?;
+    let uses_gpu = built.uses_gpu;
+    let uses_window = built.uses_window;
     let name = read.package.clone().unwrap_or_else(|| {
         root.file_name()
             .map_or_else(|| "main".to_string(), |n| n.to_string_lossy().into_owned())
@@ -1312,7 +1368,7 @@ fn build_task(
             Ok(())
         })
         .map_err(|e: std::io::Error| format!("{}: {e}", output.display()))?;
-    Ok(output)
+    Ok((output, uses_gpu, uses_window))
 }
 
 /// Builds a task for this machine and runs it with the flags it is given.
@@ -1339,8 +1395,8 @@ fn run_task(task: &str, flags: &[OsString], timings: bool) -> Result<ExitCode, S
         report: None,
         words: flags.to_vec(),
     };
-    let (executable, uses_gpu) = build_with_gpu(&request)?;
-    run_to_the_end(&executable, flags, uses_gpu)
+    let (executable, uses_gpu, uses_window) = build_with_runtime(&request)?;
+    run_to_the_end(&executable, flags, uses_gpu, uses_window)
 }
 
 /// The path made absolute by the folder the command runs in.
@@ -1357,6 +1413,7 @@ fn watch_command(name: &str, rest: &[OsString], timings: bool) -> Result<ExitCod
             executable,
             words,
             Some(control),
+            None,
             None,
             std::process::Stdio::inherit(),
         )

@@ -47,6 +47,7 @@ mod unroll;
 mod vector;
 mod wellformed;
 mod wide;
+mod window;
 mod words;
 
 pub use build::Builder;
@@ -1566,22 +1567,13 @@ impl Program {
     /// Whether the program dispatches GPU compute operations (`with device(gpu)`
     /// or `std.gpu` device buffers).
     pub fn uses_gpu(&self) -> bool {
-        let instructions = self.functions.iter().flat_map(|f| &f.blocks);
-        instructions.flat_map(|b| &b.instructions).any(|i| {
-            matches!(
-                i.op,
-                Op::System {
-                    call: System::Raw(
-                        Raw::GpuRead
-                            | Raw::GpuWrite
-                            | Raw::GpuOpen
-                            | Raw::GpuClose
-                            | Raw::GpuGetenv,
-                    ),
-                    ..
-                }
-            )
-        })
+        self.functions.iter().any(|f| f.name == "<gpu_enabled>")
+    }
+
+    /// Whether the program invokes the native windowing runtime (`std.window`
+    /// default handlers).
+    pub fn uses_window(&self) -> bool {
+        self.functions.iter().any(|f| f.name == "<window_enabled>")
     }
 
     /// Whether the program asks the system for memory.

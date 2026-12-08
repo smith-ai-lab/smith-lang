@@ -355,6 +355,8 @@ pub struct Built {
     pub proved: std::collections::BTreeSet<usize>,
     /// Whether the built program dispatches GPU compute operations.
     pub uses_gpu: bool,
+    /// Whether the built program invokes the native windowing runtime.
+    pub uses_window: bool,
 }
 
 impl Built {
@@ -464,6 +466,7 @@ fn emit(
     let program = timings.stage("remove", || scalar::remove(program));
     Ok(timings.stage("emit", || {
         let uses_gpu = program.uses_gpu();
+        let uses_window = program.uses_window();
         let (executable, parts) = target.emit_parts(&program);
         let beside = target.beside(&program);
         // The names are kept for the text of the map, which is made where it
@@ -478,6 +481,7 @@ fn emit(
             map,
             proved: std::collections::BTreeSet::new(),
             uses_gpu,
+            uses_window,
         }
     }))
 }
