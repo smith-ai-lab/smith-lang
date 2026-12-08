@@ -20,8 +20,9 @@ use super::spirv::{self, KernelSpec};
 use super::vulkan::TransferStats;
 
 /// File descriptor used on Unix to connect a native Smith executable to the
-/// GPU compute server started by `smith run`.
-pub const GPU_FD: i32 = 4;
+/// GPU compute server started by `smith run` (only touched when `SMITH_GPU_FD=1`
+/// is set in the child environment).
+pub const GPU_FD: i32 = 100;
 
 /// Binary protocol opcodes (little-endian `u32`).
 pub const OP_UPLOAD: u32 = 1;
@@ -217,62 +218,73 @@ mod backend_impl {
             out_bytes: usize,
             keep_resident: bool,
         ) -> Result<super::DispatchOutput, String> {
+            if !self.pipelines.contains_key(&kernel_id) {
+                return Err(format!("unregistered GPU kernel {kernel_id}"));
+            }
+            for b in bindings {
+                if let super::DispatchBinding::Resident(id) = b
+                    && !self.buffers.contains_key(id)
+                {
+                    return Err(format!("unknown resident GPU buffer {id}"));
+                }
+            }
             let mut temps: Vec<MetalBuffer> = Vec::new();
+            let mut out_buf: Option<MetalBuffer> = None;
             enum RefKind {
                 Resident(u64),
                 Temp(usize),
             }
-            let mut order: Vec<RefKind> = Vec::with_capacity(bindings.len());
-            for b in bindings {
-                match b {
-                    super::DispatchBinding::Inline(data) => {
-                        let buf = self.ctx.upload(data)?;
-                        order.push(RefKind::Temp(temps.len()));
-                        temps.push(buf);
-                    }
-                    super::DispatchBinding::Resident(id) => {
-                        if !self.buffers.contains_key(id) {
-                            return Err(format!("unknown resident GPU buffer {id}"));
+            let res = (|| -> Result<super::DispatchOutput, String> {
+                let mut order: Vec<RefKind> = Vec::with_capacity(bindings.len());
+                for b in bindings {
+                    match b {
+                        super::DispatchBinding::Inline(data) => {
+                            let buf = self.ctx.upload(data)?;
+                            order.push(RefKind::Temp(temps.len()));
+                            temps.push(buf);
                         }
-                        order.push(RefKind::Resident(*id));
+                        super::DispatchBinding::Resident(id) => {
+                            order.push(RefKind::Resident(*id));
+                        }
                     }
                 }
-            }
 
-            let mut out_buf = self.ctx.alloc_buffer(out_bytes)?;
-            let cached = self
-                .pipelines
-                .get(&kernel_id)
-                .ok_or_else(|| format!("unregistered GPU kernel {kernel_id}"))?;
-            let mut in_refs: Vec<&MetalBuffer> = Vec::with_capacity(order.len());
-            for r in &order {
-                match r {
-                    RefKind::Resident(id) => in_refs.push(&self.buffers[id]),
-                    RefKind::Temp(idx) => in_refs.push(&temps[*idx]),
+                let buf = self.ctx.alloc_buffer(out_bytes)?;
+                out_buf = Some(buf);
+                let cached = &self.pipelines[&kernel_id];
+                let mut in_refs: Vec<&MetalBuffer> = Vec::with_capacity(order.len());
+                for r in &order {
+                    match r {
+                        RefKind::Resident(id) => in_refs.push(&self.buffers[id]),
+                        RefKind::Temp(idx) => in_refs.push(&temps[*idx]),
+                    }
                 }
-            }
-            self.ctx.dispatch(
-                &cached.pipeline,
-                &in_refs,
-                &mut out_buf,
-                cached.dispatch,
-                cached.local,
-            )?;
+                self.ctx.dispatch(
+                    &cached.pipeline,
+                    &in_refs,
+                    out_buf.as_mut().expect("allocated"),
+                    cached.dispatch,
+                    cached.local,
+                )?;
+
+                if keep_resident {
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    self.buffers.insert(id, out_buf.take().expect("allocated"));
+                    Ok(super::DispatchOutput::Resident(id))
+                } else {
+                    let bytes = self.ctx.download(out_buf.as_ref().expect("allocated"))?;
+                    Ok(super::DispatchOutput::Inline(bytes))
+                }
+            })();
 
             for t in temps {
                 self.ctx.destroy_buffer(t);
             }
-
-            if keep_resident {
-                let id = self.next_id;
-                self.next_id += 1;
-                self.buffers.insert(id, out_buf);
-                Ok(super::DispatchOutput::Resident(id))
-            } else {
-                let bytes = self.ctx.download(&out_buf)?;
-                self.ctx.destroy_buffer(out_buf);
-                Ok(super::DispatchOutput::Inline(bytes))
+            if let Some(buf) = out_buf {
+                self.ctx.destroy_buffer(buf);
             }
+            res
         }
     }
 
@@ -392,64 +404,69 @@ mod backend_impl {
             out_bytes: usize,
             keep_resident: bool,
         ) -> Result<super::DispatchOutput, String> {
+            if !self.pipelines.contains_key(&kernel_id) {
+                return Err(format!("unregistered GPU kernel {kernel_id}"));
+            }
+            for b in bindings {
+                if let super::DispatchBinding::Resident(id) = b
+                    && !self.buffers.contains_key(id)
+                {
+                    return Err(format!("unknown resident GPU buffer {id}"));
+                }
+            }
             let mut temps: Vec<VulkanBuffer> = Vec::new();
+            let mut out_buf: Option<VulkanBuffer> = None;
             enum RefKind {
                 Resident(u64),
                 Temp(usize),
             }
-            let mut order: Vec<RefKind> = Vec::with_capacity(bindings.len());
-            for b in bindings {
-                match b {
-                    super::DispatchBinding::Inline(data) => {
-                        let buf = self.ctx.upload(data)?;
-                        order.push(RefKind::Temp(temps.len()));
-                        temps.push(buf);
-                    }
-                    super::DispatchBinding::Resident(id) => {
-                        if !self.buffers.contains_key(id) {
-                            return Err(format!("unknown resident GPU buffer {id}"));
+            let res = (|| -> Result<super::DispatchOutput, String> {
+                let mut order: Vec<RefKind> = Vec::with_capacity(bindings.len());
+                for b in bindings {
+                    match b {
+                        super::DispatchBinding::Inline(data) => {
+                            let buf = self.ctx.upload(data)?;
+                            order.push(RefKind::Temp(temps.len()));
+                            temps.push(buf);
                         }
-                        order.push(RefKind::Resident(*id));
+                        super::DispatchBinding::Resident(id) => {
+                            order.push(RefKind::Resident(*id));
+                        }
                     }
                 }
-            }
 
-            let out_buf = self.ctx.alloc_buffer(out_bytes)?;
-            let cached = self
-                .pipelines
-                .get(&kernel_id)
-                .ok_or_else(|| format!("unregistered GPU kernel {kernel_id}"))?;
-            let mut all_refs: Vec<&VulkanBuffer> = Vec::with_capacity(order.len() + 1);
-            for r in &order {
-                match r {
-                    RefKind::Resident(id) => all_refs.push(&self.buffers[id]),
-                    RefKind::Temp(idx) => all_refs.push(&temps[*idx]),
+                let buf = self.ctx.alloc_buffer(out_bytes)?;
+                out_buf = Some(buf);
+                let cached = &self.pipelines[&kernel_id];
+                let mut all_refs: Vec<&VulkanBuffer> = Vec::with_capacity(order.len() + 1);
+                for r in &order {
+                    match r {
+                        RefKind::Resident(id) => all_refs.push(&self.buffers[id]),
+                        RefKind::Temp(idx) => all_refs.push(&temps[*idx]),
+                    }
                 }
-            }
-            all_refs.push(&out_buf);
-            let dispatch_res = self
-                .ctx
-                .dispatch(&cached.pipeline, &all_refs, cached.dispatch);
+                all_refs.push(out_buf.as_ref().expect("allocated"));
+                self.ctx
+                    .dispatch(&cached.pipeline, &all_refs, cached.dispatch)?;
+
+                if keep_resident {
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    self.buffers.insert(id, out_buf.take().expect("allocated"));
+                    Ok(super::DispatchOutput::Resident(id))
+                } else {
+                    let bytes = self.ctx.download(out_buf.as_ref().expect("allocated"))?;
+                    Ok(super::DispatchOutput::Inline(bytes))
+                }
+            })();
 
             for t in temps {
                 self.ctx.destroy_buffer(t);
             }
-
-            if let Err(e) = dispatch_res {
-                self.ctx.destroy_buffer(out_buf);
-                return Err(e);
+            if let Some(buf) = out_buf {
+                self.ctx.destroy_buffer(buf);
             }
-
-            if keep_resident {
-                let id = self.next_id;
-                self.next_id += 1;
-                self.buffers.insert(id, out_buf);
-                Ok(super::DispatchOutput::Resident(id))
-            } else {
-                let bytes = self.ctx.download(&out_buf);
-                self.ctx.destroy_buffer(out_buf);
-                bytes.map(super::DispatchOutput::Inline)
-            }
+            res
         }
     }
 
@@ -609,9 +626,6 @@ pub fn serve_stream<S: Read + Write>(mut stream: S, mut backend: GpuBackend) -> 
                     }
                     _ => {
                         write_u32(&mut stream, 0)?;
-                        if keep_resident {
-                            write_u64(&mut stream, 0)?;
-                        }
                     }
                 }
                 stream.flush()

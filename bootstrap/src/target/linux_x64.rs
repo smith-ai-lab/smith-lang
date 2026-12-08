@@ -134,7 +134,12 @@ impl System for Linux {
             Raw::OpenAt => 257,
             Raw::NanoSleep => 35,
             Raw::ClockGetTime | Raw::Now => 228,
-            Raw::Kqueue | Raw::Kevent | Raw::FetchSend | Raw::FetchTake | Raw::ProcessRun => {
+            Raw::Kqueue
+            | Raw::Kevent
+            | Raw::FetchSend
+            | Raw::FetchTake
+            | Raw::ProcessRun
+            | Raw::GpuGetenv => {
                 // Linux has no `kqueue`, and no host that makes a request, and what is built
                 // for them is never run there.
                 asm.mov64(RAX, -38i64 as u64);
@@ -154,6 +159,8 @@ impl System for Linux {
             Raw::ProcessClose => 3,
             Raw::GpuRead => 0,
             Raw::GpuWrite => 1,
+            Raw::GpuOpen => 257,
+            Raw::GpuClose => 3,
         };
         asm.mov32(RAX, number);
         asm.syscall();

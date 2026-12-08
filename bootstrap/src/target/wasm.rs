@@ -1644,7 +1644,10 @@ impl Lowering<'_> {
                 | crate::scalar::Raw::Now
                 | crate::scalar::Raw::CloseQueue
                 | crate::scalar::Raw::GpuRead
-                | crate::scalar::Raw::GpuWrite,
+                | crate::scalar::Raw::GpuWrite
+                | crate::scalar::Raw::GpuOpen
+                | crate::scalar::Raw::GpuClose
+                | crate::scalar::Raw::GpuGetenv,
             ) => {
                 self.code.i64_const(-38);
                 self.set(results[0]);
