@@ -40,10 +40,9 @@ pub fn get_note(
   // The numeric id of the note.
   id: Int,
 ) -> Result[Note, NotFound] <Sql, Alloc> {
-  note = sql.from(notes_table())
+  sql.from(notes_table())
     |> sql.where { n -> n.id == id }
-    |> sql.one() ?? return .err(NotFound(message: "note {id} not found"))
-  .ok(note)
+    |> sql.one() ?? return NotFound(message: "note {id} not found")
 }
 
 // Creates and persists a new note.
@@ -54,7 +53,7 @@ pub fn add_note(
   body: str,
 ) -> Result[Note, BadRequest] <Sql, Alloc> {
   if title.size == 0 {
-    return .err(BadRequest(message: "title must not be empty"))
+    return BadRequest(message: "title must not be empty")
   }
   existing = list_notes()
   mut next_id: Int = 1
@@ -64,8 +63,8 @@ pub fn add_note(
     }
   }
   note = Note(id: next_id, title: title, body: body)
-  sql.insert(notes_table(), note) ?? return .err(BadRequest(message: "failed to store note"))
-  .ok(note)
+  sql.insert(notes_table(), note) ?? return BadRequest(message: "failed to store note")
+  note
 }
 
 pub fn create_note(new: NewNote) -> Result[Note, BadRequest] <Sql, Alloc> {
