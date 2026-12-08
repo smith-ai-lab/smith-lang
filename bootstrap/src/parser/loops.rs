@@ -162,6 +162,7 @@ impl Parser<'_> {
         let from = self.sum()?;
         if self.tok() != &Tok::Punct("..") {
             let value = self.pipe_rest(from)?;
+            let value = self.fallback_rest(value)?;
             return Ok((value, None));
         }
         self.bump();

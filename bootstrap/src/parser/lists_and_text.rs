@@ -94,7 +94,7 @@ impl Parser<'_> {
             return self.piece(of, None, at);
         }
         let in_index = std::mem::replace(&mut self.in_index, true);
-        let index = self.pipe();
+        let index = self.fallback();
         self.in_index = in_index;
         let mut index = index?;
         if self.tok() == &Tok::Punct("..") {

@@ -39,6 +39,10 @@ pub const ONCE: &[Test] = &[
         "unparenthesized_pipe_in_loop_headers",
         unparenthesized_pipe_in_loop_headers,
     ),
+    (
+        "pipe_try_chains_and_trailing_lambdas",
+        pipe_try_chains_and_trailing_lambdas,
+    ),
 ];
 
 #[derive(Debug)]
@@ -317,6 +321,8 @@ fn pipe_into_a_non_call_is_refused() {
         "fn main() -> i32 {\n  1 |> 5\n}\n",
         "fn f(x: i32) -> i32 { x }\nfn main() -> i32 {\n  1 |> f\n}\n",
         "fn f(x: i32) -> i32 { x }\nfn main() -> i32 {\n  1 |> f(1) + 2\n}\n",
+        "fn main() -> Result[i32, str] {\n  .ok(1 |> try 5)\n}\n",
+        "fn f(x: i32) -> Result[i32, str] { .ok(x) }\nfn main() -> Result[i32, str] {\n  .ok(1 |> try f)\n}\n",
     ];
     for source in cases {
         let errors = check(source.as_bytes()).expect_err("should be refused");
@@ -340,6 +346,18 @@ use std.list (push)
 fn main() <Alloc> {
   mut xs: List[i32] = []
   xs |> push(3)
+}
+",
+        // Builtin `std.list.push` with `|> try`
+        "\
+use std.list (push)
+fn f() -> Result[(), str] <Alloc> {
+  mut xs: List[i32] = []
+  xs |> try push(3)
+  .ok(())
+}
+fn main() <Alloc> {
+  _ = f()
 }
 ",
         // User-defined `mut` function
@@ -719,3 +737,140 @@ fn main() {
         "expected pipe error, got: {errors:?}"
     );
 }
+
+/// `x |> try f(a, b)` desugars to `try f(x, a, b)`, supporting zero-arg calls,
+/// module-qualified calls, trailing lambdas (with or without parens), line
+/// breaks, and multi-step chains (`try load() |> try parse() |> try validate() |> finish()`).
+fn pipe_try_chains_and_trailing_lambdas() {
+    let piped_prog = "\
+use std.console (Console, print)
+use std.int (wrapping_add, wrapping_mul)
+use std.text
+
+fn load(raw: str) -> Result[str, str] {
+  if raw.size > 0 { .ok(raw) } else { .err(\"empty\") }
+}
+
+fn parse(s: str) -> Result[i64, str] {
+  if s == \"ok\" { .ok(10) } else { .err(\"parse\") }
+}
+
+fn validate(n: i64, min: i64) -> Result[i64, str] {
+  if n >= min { .ok(n) } else { .err(\"validate\") }
+}
+
+fn apply_checked(n: i64, f: fn(i64) -> Result[i64, str]) -> Result[i64, str] {
+  f(n)
+}
+
+fn apply_scaled(n: i64, k: i64, f: fn(i64) -> Result[i64, str]) -> Result[i64, str] {
+  f(wrapping_mul(n, k))
+}
+
+fn finish(n: i64) -> Result[i64, str] {
+  .ok(wrapping_add(n, 1))
+}
+
+fn run_chain(raw: str, min: i64) -> Result[i64, str] {
+  try load(raw)
+    |> try parse()
+    |> try validate(min)
+    |> try apply_checked { x -> .ok(wrapping_add(x, 2)) }
+    |> try apply_scaled(3) { x -> .ok(x) }
+    |> finish()
+}
+
+fn strip_opt(s: str) -> Option[str] {
+  s |> try text.strip_prefix(\"a:\") |> text.strip_prefix(\"b:\")
+}
+
+fn show_res(r: Result[i64, str]) -> str <Alloc> {
+  match r {
+    .ok(v) { \"ok:{v}\" }
+    .err(e) { \"err:{e}\" }
+  }
+}
+
+fn main() <Console, Alloc> {
+  a = show_res(run_chain(\"ok\", 5))
+  b = show_res(run_chain(\"\", 5))
+  c = show_res(run_chain(\"bad\", 5))
+  d = show_res(run_chain(\"ok\", 20))
+  e = strip_opt(\"a:b:hi\") ?? \"none\"
+  f = strip_opt(\"a:no\") ?? \"none\"
+  print(\"{a} {b} {c} {d} {e} {f}\")
+}
+";
+    let nested_prog = "\
+use std.console (Console, print)
+use std.int (wrapping_add, wrapping_mul)
+use std.text
+
+fn load(raw: str) -> Result[str, str] {
+  if raw.size > 0 { .ok(raw) } else { .err(\"empty\") }
+}
+
+fn parse(s: str) -> Result[i64, str] {
+  if s == \"ok\" { .ok(10) } else { .err(\"parse\") }
+}
+
+fn validate(n: i64, min: i64) -> Result[i64, str] {
+  if n >= min { .ok(n) } else { .err(\"validate\") }
+}
+
+fn apply_checked(n: i64, f: fn(i64) -> Result[i64, str]) -> Result[i64, str] {
+  f(n)
+}
+
+fn apply_scaled(n: i64, k: i64, f: fn(i64) -> Result[i64, str]) -> Result[i64, str] {
+  f(wrapping_mul(n, k))
+}
+
+fn finish(n: i64) -> Result[i64, str] {
+  .ok(wrapping_add(n, 1))
+}
+
+fn run_chain(raw: str, min: i64) -> Result[i64, str] {
+  finish(try apply_scaled(try apply_checked(try validate(try parse(try load(raw)), min)) { x -> .ok(wrapping_add(x, 2)) }, 3) { x -> .ok(x) })
+}
+
+fn strip_opt(s: str) -> Option[str] {
+  text.strip_prefix(try text.strip_prefix(s, \"a:\"), \"b:\")
+}
+
+fn show_res(r: Result[i64, str]) -> str <Alloc> {
+  match r {
+    .ok(v) { \"ok:{v}\" }
+    .err(e) { \"err:{e}\" }
+  }
+}
+
+fn main() <Console, Alloc> {
+  a = show_res(run_chain(\"ok\", 5))
+  b = show_res(run_chain(\"\", 5))
+  c = show_res(run_chain(\"bad\", 5))
+  d = show_res(run_chain(\"ok\", 20))
+  e = strip_opt(\"a:b:hi\") ?? \"none\"
+  f = strip_opt(\"a:no\") ?? \"none\"
+  print(\"{a} {b} {c} {d} {e} {f}\")
+}
+";
+    let program = lower(piped_prog.as_bytes()).unwrap_or_else(|e| panic!("piped failed: {e:?}"));
+    // (10 + 2) * 3 + 1 = 37
+    assert_eq!(
+        scalar::run(&program),
+        Outcome {
+            stdout: b"ok:37 err:empty err:parse err:validate hi none\n".to_vec(),
+            status: 0,
+        }
+    );
+
+    let target = any();
+    let piped_bytes = compile(piped_prog.as_bytes(), target).expect("piped compiles");
+    let nested_bytes = compile(nested_prog.as_bytes(), target).expect("nested compiles");
+    assert_eq!(
+        piped_bytes, nested_bytes,
+        "piped `|> try` must compile to identical bytes as nested `try` calls"
+    );
+}
+

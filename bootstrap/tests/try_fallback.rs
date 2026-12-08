@@ -1,7 +1,7 @@
 //! Properties and cases for the `??` fallback operator over `Try`:
 //! desugaring parity with `match Try.split(a) { .go(v) { v } .stop(_) { b } }`,
 //! bare case literals (`.some`, `.none`, `.ok`, `.err`, `.go`, `.stop`),
-//! right-associative chaining, precedence below `or` and above `|>`, lazy RHS
+//! right-associative chaining, precedence below `|>`, lazy RHS
 //! evaluation, diverging `return`/`break` RHS, non-`Copy` ownership, and
 //! compile-time refusal of non-`Try` left operands and incompatible right
 //! operands.
@@ -189,14 +189,23 @@ fn main() <Console, Alloc> {
 }
 
 /// `??` is right-associative (`first ?? second ?? default`), binds more loosely
-/// than `or`, `and`, and comparisons, and binds more tightly than `|>`.
+/// than `|>`, `or`, `and`, and comparisons, and evaluates a right-hand `|>`
+/// pipeline lazily.
 fn fallback_chains_right_associatively_and_respects_precedence() {
     let source = "\
 use std.console (Console, print)
-use std.int (wrapping_mul)
+use std.int (wrapping_add, wrapping_mul)
 
 fn double(x: u64) -> u64 {
   wrapping_mul(x, 2)
+}
+
+fn inc(x: u64) -> u64 {
+  wrapping_add(x, 1)
+}
+
+fn check_even(x: u64) -> Option[u64] {
+  if x % 2 == 0 { .some(x) } else { .none }
 }
 
 fn pick(a: Option[u64], b: Option[u64], d: u64) -> u64 {
@@ -209,6 +218,25 @@ fn flag(a: Option[bool]) -> bool {
 
 fn flag_and(a: Option[bool]) -> bool {
   a ?? true and false
+}
+
+fn piped_or_return(x: u64) -> u64 {
+  v = x |> inc() |> check_even() ?? return 99
+  v
+}
+
+fn cached(hit: bool) -> Option[u64] <Console> {
+  if hit { .some(42) } else { .none }
+}
+
+fn fresh() -> u64 <Console> {
+  print(\"fresh\")
+  5
+}
+
+fn parse_val(x: u64) -> u64 <Console> {
+  print(\"parse\")
+  double(x)
 }
 
 fn main() <Console, Alloc> {
@@ -225,12 +253,22 @@ fn main() <Console, Alloc> {
   f4 = flag_and(.none)
   p1 = Option.none ?? 7 |> double()
   p2 = Option.some(6) ?? 7 |> double()
-  print(\"{r1} {r2} {r3} {r4} {r5} {eq0} {f1} {f2} {f3} {f4} {p1} {p2}\")
+  p3 = 3 |> inc() |> check_even() ?? 0
+  p4 = 2 |> inc() |> check_even() ?? 0
+  p5 = piped_or_return(3)
+  p6 = piped_or_return(2)
+  c1 = cached(true) ?? fresh() |> parse_val()
+  c2 = cached(false) ?? fresh() |> parse_val()
+  print(\"{r1} {r2} {r3} {r4} {r5} {eq0} {f1} {f2} {f3} {f4} {p1} {p2} {p3} {p4} {p5} {p6} {c1} {c2}\")
 }
 ";
     assert_eq!(
         run(source),
-        says(&["1 2 9 4 5 true false true true false 14 12"])
+        says(&[
+            "fresh",
+            "parse",
+            "1 2 9 4 5 true false true true false 14 6 4 0 4 99 42 10",
+        ])
     );
 }
 

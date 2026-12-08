@@ -9,7 +9,8 @@ built:
   - "`try` of a step whose failure converts to the failure of the function: the `impl` of `Try` for two `Result`s whose failures differ, with `requires Convert[E, F]`, in the prelude, so that a function gathers the failures of its steps into one enum, and a step whose failure has no `Convert` is refused with the words above"
   - "`Try` with the one function `split`, which gives a `Flow`, and `Flow` with its two type parameters"
   - "a `Result` that a statement gives and nothing uses is refused, with the fix that writes `try`, matches on it, or writes `_ =` before it"
-  - "`a ?? b`: right-associative fallback over any `Try` type (`Option`, `Result`, `Flow`, and custom `Try` types), desugaring to `match Try.split(a) { .go(v) { v } .stop(_) { b } }` with lazy right-hand evaluation and diverging `return` or `break` right sides"
+  - "`x |> try f(a, b)` as `try f(x, a, b)` in pipelines (including zero-arg, module-qualified, and trailing-lambda calls)"
+  - "`a ?? b`: right-associative fallback over any `Try` type (`Option`, `Result`, `Flow`, and custom `Try` types) at lowest binary precedence (below `|>`), desugaring to `match Try.split(a) { .go(v) { v } .stop(_) { b } }` with lazy right-hand evaluation and diverging `return` or `break` right sides"
 ---
 
 # `try`
@@ -69,6 +70,17 @@ fn pair(a: Option[str], b: Option[str]) -> Result[(str, str), str] {
 ```
 
 The two `try`s run from left to right, as the arguments of a call do, so `pair(.none, .none)` is `.err("a")`.
+
+In a [pipeline](operators.md#the-pipe-operator), `try` may stand immediately before a piped call: `x |> try f(a, b)` means `try f(x, a, b)`, so fallible steps chain left to right without intermediate bindings:
+
+```
+fn process(raw: str) -> Result[Output, Error] {
+  raw
+    |> try parse()
+    |> try validate()
+    |> finish()
+}
+```
 
 A `try` is written wherever an expression is, in an arm of a `match`, in a block of an `if`, and in a `loop`, where the failure ends the loop and the function with it:
 
@@ -287,7 +299,7 @@ match Try.split(a) {
 
 So `??` works on `Option`, `Result`, `Flow`, and any type of a program's own that implements `Try`, and on `a ?? side_effect()`, `side_effect()` runs if and only if `a` stops.
 
-`??` groups to the right, so `first ?? second ?? default` means `first ?? (second ?? default)` and chains `Try` values cleanly down to a final fallback. It sits below `or` (and above `|>`) in [precedence](../grammar.md#precedence), so a comparison on its result is parenthesized, as `(x ?? 0) == 0`.
+`??` groups to the right at lowest binary [precedence](../grammar.md#precedence) (below `|>`), so `first ?? second ?? default` means `first ?? (second ?? default)`, `a |> b() |> c() ?? []` means `(a |> b() |> c()) ?? []`, `cached() ?? fresh() |> parse()` means `cached() ?? (fresh() |> parse())`, and a comparison on its result is parenthesized, as `(x ?? 0) == 0`.
 
 A right side that leaves the function or loop works naturally:
 
@@ -317,8 +329,9 @@ This is refused: "there is no implementation of `Try` for `u64`". A non-divergin
 | `x = try e` | The value inside `e`, or return the failure |
 | `try e` | The same, for a step with no value to keep |
 | `.ok((try a, try b))` | `try` inside an expression, left to right |
+| `x \|> try f(a)` | `try f(x, a)`, unwrapping a piped call |
 | `x = try e` | `match Try.split(e)`, going on with `.go(v)` and doing `return r` for `.stop(r)` |
-| `a ?? b` | `match Try.split(a) { .go(v) { v } .stop(_) { b } }`, right-associative, lazy in `b` |
+| `a ?? b` | `match Try.split(a) { .go(v) { v } .stop(_) { b } }`, right-associative below `|>`, lazy in `b` |
 | `impl Try[C, R, T]` | How a type joins, with its own `split` |
 | `Result[T, E]` into `Result[U, F]` | Allowed when `Convert[E, F]` exists |
 
