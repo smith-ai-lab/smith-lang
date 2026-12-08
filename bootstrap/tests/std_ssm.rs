@@ -18,6 +18,14 @@ pub const ONCE: &[Test] = &[
         ssm_step_matches_scan_and_apply_step_matches_apply_sequence,
     ),
     (
+        "ssm_scan_handles_zero_negative_a_bar_and_t1",
+        ssm_scan_handles_zero_negative_a_bar_and_t1,
+    ),
+    (
+        "ssm_scan_grad_wrt_a_bar_matches_finite_diff",
+        ssm_scan_grad_wrt_a_bar_matches_finite_diff,
+    ),
+    (
         "ssm_selective_trains_delayed_copy_via_autodiff_and_optim",
         ssm_selective_trains_delayed_copy_via_autodiff_and_optim,
     ),
@@ -252,6 +260,139 @@ fn main() <Console, Alloc> {
     assert_close(vals[4], 0.0, 1e-6, "apply_step vs apply_sequence max y diff");
     assert_close(vals[5], 0.0, 1e-6, "apply_step vs apply_sequence max h diff");
     assert_close(vals[6], vals[7], 5e-3, "grad(scan) vs finite diff");
+}
+
+fn ssm_scan_handles_zero_negative_a_bar_and_t1() {
+    let source = r#"use std.console (Console, print)
+use std.ssm (scan, ssm_step)
+
+fn main() <Console, Alloc> {
+  // 1. Parity for a_bar == 0.0 and a_bar < 0.0 (both ys and h_final).
+  h0: [2, 2]f32 = [[0.2, -0.3], [0.4, -0.1]]
+  xs: [4, 2]f32 = [
+    [1.0, -0.5],
+    [0.25, 0.75],
+    [-0.5, 1.0],
+    [0.8, -0.3],
+  ]
+  a_bar: [2, 2]f32 = [[0.0, -0.5], [-0.25, 0.0]]
+  b_bar: [2, 2]f32 = [[0.3, -0.2], [0.4, 0.15]]
+  c_vec: [2]f32 = [0.7, -0.4]
+  d_skip: [2]f32 = [0.5, -0.25]
+
+  (ys_scan, hf_scan) = scan(h0, xs, a_bar, b_bar, c_vec, d_skip)
+
+  mut h_cur = h0
+  mut y_diff_sum: f32 = 0.0
+  loop k in 0..4 {
+    x_k: [2]f32 = [xs[k, 0], xs[k, 1]]
+    (y_k, h_next) = ssm_step(h_cur, x_k, a_bar, b_bar, c_vec, d_skip)
+    h_cur = h_next
+    loop c in 0..2 {
+      d = y_k[c] - ys_scan[k, c]
+      ad = if d < 0.0 { -d } else { d }
+      y_diff_sum = y_diff_sum + ad
+    }
+  }
+  mut h_diff_sum: f32 = 0.0
+  loop c in 0..2 {
+    loop j in 0..2 {
+      d = h_cur[c, j] - hf_scan[c, j]
+      ad = if d < 0.0 { -d } else { d }
+      h_diff_sum = h_diff_sum + ad
+    }
+  }
+  print("{y_diff_sum}")
+  print("{h_diff_sum}")
+
+  // 2. Parity for t == 1 with a_bar == 0.0 and a_bar < 0.0.
+  xs1: [1, 2]f32 = [[1.25, -0.75]]
+  (ys1_scan, hf1_scan) = scan(h0, xs1, a_bar, b_bar, c_vec, d_skip)
+  (y1_step, h1_step) = ssm_step(h0, [xs1[0, 0], xs1[0, 1]], a_bar, b_bar, c_vec, d_skip)
+  mut y1_diff_sum: f32 = 0.0
+  loop c in 0..2 {
+    d = y1_step[c] - ys1_scan[0, c]
+    ad = if d < 0.0 { -d } else { d }
+    y1_diff_sum = y1_diff_sum + ad
+  }
+  mut h1_diff_sum: f32 = 0.0
+  loop c in 0..2 {
+    loop j in 0..2 {
+      d = h1_step[c, j] - hf1_scan[c, j]
+      ad = if d < 0.0 { -d } else { d }
+      h1_diff_sum = h1_diff_sum + ad
+    }
+  }
+  print("{y1_diff_sum}")
+  print("{h1_diff_sum}")
+}
+"#;
+    let vals = parse_floats(&eval_output(source));
+    assert_eq!(vals.len(), 4);
+    for (i, v) in vals.iter().enumerate() {
+        assert!(v.is_finite(), "output[{i}] must be finite, got {v}");
+    }
+    assert_close(vals[0], 0.0, 1e-6, "scan vs ssm_step (a_bar<=0) y diff");
+    assert_close(vals[1], 0.0, 1e-6, "scan vs ssm_step (a_bar<=0) h diff");
+    assert_close(vals[2], 0.0, 1e-6, "scan vs ssm_step (t==1) y diff");
+    assert_close(vals[3], 0.0, 1e-6, "scan vs ssm_step (t==1) h diff");
+}
+
+fn ssm_scan_grad_wrt_a_bar_matches_finite_diff() {
+    let source = r#"use std.autodiff (grad)
+use std.console (Console, print)
+use std.ssm (scan)
+
+fn scan_a_bar_loss(
+  a_bar: [1, 3]f32,
+  h0: [1, 3]f32,
+  xs: [2, 1]f32,
+  b_bar: [1, 3]f32,
+  c_vec: [3]f32,
+  d_skip: [1]f32,
+) -> f32 {
+  (ys, hf) = scan(h0, xs, a_bar, b_bar, c_vec, d_skip)
+  ys[0, 0] + ys[1, 0] + 0.5 * (hf[0, 0] + hf[0, 1] + hf[0, 2])
+}
+
+fn main() <Console, Alloc> {
+  // grad(scan) w.r.t. a_bar for a_bar > 0.0, a_bar == 0.0, and a_bar < 0.0.
+  gh0: [1, 3]f32 = [[0.4, -0.3, 0.25]]
+  gxs: [2, 1]f32 = [[1.0], [-0.5]]
+  gab: [1, 3]f32 = [[0.7, 0.0, -0.5]]
+  gbb: [1, 3]f32 = [[0.3, 0.6, -0.4]]
+  gc: [3]f32 = [0.8, -0.5, 0.6]
+  gd: [1]f32 = [0.2]
+  eps: f32 = 0.001
+
+  g_ab = grad(scan_a_bar_loss)(gab, gh0, gxs, gbb, gc, gd)
+
+  p0 = scan_a_bar_loss([[gab[0, 0] + eps, gab[0, 1], gab[0, 2]]], gh0, gxs, gbb, gc, gd)
+  m0 = scan_a_bar_loss([[gab[0, 0] - eps, gab[0, 1], gab[0, 2]]], gh0, gxs, gbb, gc, gd)
+  fd0 = (p0 - m0) / (2.0 * eps)
+  p1 = scan_a_bar_loss([[gab[0, 0], gab[0, 1] + eps, gab[0, 2]]], gh0, gxs, gbb, gc, gd)
+  m1 = scan_a_bar_loss([[gab[0, 0], gab[0, 1] - eps, gab[0, 2]]], gh0, gxs, gbb, gc, gd)
+  fd1 = (p1 - m1) / (2.0 * eps)
+  p2 = scan_a_bar_loss([[gab[0, 0], gab[0, 1], gab[0, 2] + eps]], gh0, gxs, gbb, gc, gd)
+  m2 = scan_a_bar_loss([[gab[0, 0], gab[0, 1], gab[0, 2] - eps]], gh0, gxs, gbb, gc, gd)
+  fd2 = (p2 - m2) / (2.0 * eps)
+
+  print("{g_ab[0, 0]}")
+  print("{fd0}")
+  print("{g_ab[0, 1]}")
+  print("{fd1}")
+  print("{g_ab[0, 2]}")
+  print("{fd2}")
+}
+"#;
+    let vals = parse_floats(&eval_output(source));
+    assert_eq!(vals.len(), 6);
+    for (i, v) in vals.iter().enumerate() {
+        assert!(v.is_finite(), "output[{i}] must be finite, got {v}");
+    }
+    assert_close(vals[0], vals[1], 5e-3, "grad(scan) w.r.t. a_bar > 0 vs fd");
+    assert_close(vals[2], vals[3], 5e-3, "grad(scan) w.r.t. a_bar == 0 vs fd");
+    assert_close(vals[4], vals[5], 5e-3, "grad(scan) w.r.t. a_bar < 0 vs fd");
 }
 
 fn ssm_selective_trains_delayed_copy_via_autodiff_and_optim() {
