@@ -268,6 +268,8 @@ impl<const READS: bool, const NET: bool, const FILES: bool, const PROCESS: bool>
         if PROCESS && call == Raw::ProcessEnv {
             // X0 = name_utf16, X1 = out_buf, X2 = out_cap_wchars
             asm.call(GET_ENVIRONMENT_VARIABLE);
+            // mov w0, w0, zero-extending the 32-bit DWORD return into X0
+            asm.word(0x2a00_03e0);
             return;
         }
         if FILES && files_call(asm, call) {

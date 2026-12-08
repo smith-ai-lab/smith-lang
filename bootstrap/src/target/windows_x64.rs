@@ -273,6 +273,8 @@ impl<const READS: bool, const NET: bool, const FILES: bool, const PROCESS: bool>
             asm.mov(RCX, RDI);
             asm.mov(RDX, RSI);
             asm.call_slot(GET_ENVIRONMENT_VARIABLE);
+            // mov eax, eax, zero-extending the 32-bit DWORD return into RAX
+            asm.mov32_rr(RAX, RAX);
             return;
         }
         if FILES && files_call(asm, call) {
