@@ -258,10 +258,9 @@ pub fn get_note(
   // The numeric id of the note.
   id: Int,
 ) -> Result[Note, NotFound] <Sql, Alloc> {{
-  note = sql.from(notes_table())
+  sql.from(notes_table())
     |> sql.where {{ n -> n.id == id }}
-    |> sql.one() ?? return .err(NotFound(message: "note {{id}} not found"))
-  .ok(note)
+    |> sql.one() ?? return NotFound(message: "note {{id}} not found")
 }}
 
 // Creates and persists a new note.
@@ -272,7 +271,7 @@ pub fn add_note(
   body: str,
 ) -> Result[Note, BadRequest] <Sql, Alloc> {{
   if title.size == 0 {{
-    return .err(BadRequest(message: "title must not be empty"))
+    return BadRequest(message: "title must not be empty")
   }}
   existing = list_notes()
   mut next_id: Int = 1
@@ -282,8 +281,8 @@ pub fn add_note(
     }}
   }}
   note = Note(id: next_id, title: title, body: body)
-  sql.insert(notes_table(), note) ?? return .err(BadRequest(message: "failed to store note"))
-  .ok(note)
+  sql.insert(notes_table(), note) ?? return BadRequest(message: "failed to store note")
+  note
 }}
 
 pub fn create_note(new: NewNote) -> Result[Note, BadRequest] <Sql, Alloc> {{
@@ -354,12 +353,7 @@ use std.text (contains, from_utf8)
 fn body_of(r: Response) -> str <Alloc> {
   match r {
     .headers_only(_h) { "" }
-    .with_body(w) {
-      match from_utf8(freeze(content(w.body))) {
-        .ok(t) { t }
-        .err(_e) { "" }
-      }
-    }
+    .with_body(w) { from_utf8(freeze(content(w.body))) ?? "" }
   }
 }
 
@@ -383,10 +377,7 @@ fn test_web_html_json_sql_and_mcp() -> Result[(), Failed] <Alloc> {
     (create_status, create_body) = send_req(.post, "/api/notes", "\{\"title\":\"Hello\",\"body\":\"From Smith <3\"\}")
     try expect { create_status == 200 }
     parsed: Result[Note, ReadError] = from_json(create_body)
-    created = match parsed {
-      .ok(n) { n }
-      .err(_e) { Note(id: 0, title: "", body: "") }
-    }
+    created = parsed ?? Note(id: 0, title: "", body: "")
     try expect { created.id == 1 }
     try expect { created.title == "Hello" }
 
@@ -468,10 +459,9 @@ pub fn add(
 ) -> Result[Int, str] {{
   sum = a + b
   if sum < -9223372036854775808 or sum > 9223372036854775807 {{
-    .err("the sum does not fit")
-  }} else {{
-    .ok(sum)
+    return "the sum does not fit"
   }}
+  sum
 }}
 
 // Divides one whole number by another.
@@ -482,12 +472,12 @@ pub fn divide(
   b: Int,
 ) -> Result[Int, str] {{
   if b == 0 {{
-    .err("b is zero")
-  }} else if a == -9223372036854775808 and b == -1 {{
-    .err("the quotient does not fit")
-  }} else {{
-    .ok(a / b)
+    return "b is zero"
   }}
+  if a == -9223372036854775808 and b == -1 {{
+    return "the quotient does not fit"
+  }}
+  a / b
 }}
 
 pub fn serve() <Messages, Alloc> {{
@@ -728,10 +718,7 @@ use std.test (Failed, expect)
 use std.text (contains)
 
 fn test_parse_defaults_and_flags() -> Result[(), Failed] <Alloc> {{
-  got = match parse_args(["--name", "Ada"]) {{
-    .ok(cfg) {{ cfg }}
-    .err(_e) {{ GreetArgs(name: "") }}
-  }}
+  got = parse_args(["--name", "Ada"]) ?? GreetArgs(name: "")
   try expect {{ got.name == "Ada" }}
   try expect {{ got.greeting == "Hello" }}
   try expect {{ got.count == 1 }}
@@ -858,7 +845,9 @@ pub fn boot() -> Result[(), str] <Fs, Process, Alloc> {{
     "qemu-system-aarch64",
     ["-M", "virt", "-cpu", "cortex-a53", "-nographic", "-nic", "none", "-monitor", "none", "-serial", "stdio", "-kernel", kernel.path],
   )
-  if code == 0 {{ () }} else {{ "qemu exited with {{code}}" }}
+  if code != 0 {{
+    return "qemu exited with {{code}}"
+  }}
 }}
 "#
     );
@@ -904,10 +893,7 @@ fn test_uart_writes_exact_bytes_to_pl011() -> Result[(), Failed] <Alloc> {
     }
   }
   try expect { all_pl011 }
-  text = match from_utf8(freeze(take bytes)) {
-    .ok(s) { s }
-    .err(_e) { "" }
-  }
+  text = from_utf8(freeze(take bytes)) ?? ""
   expect { text == "Hello from Smith OS!\n" }
 }
 "#

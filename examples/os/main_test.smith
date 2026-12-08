@@ -26,9 +26,6 @@ fn test_uart_writes_exact_bytes_to_pl011() -> Result[(), Failed] <Alloc> {
     }
   }
   try expect { all_pl011 }
-  text = match from_utf8(freeze(take bytes)) {
-    .ok(s) { s }
-    .err(_e) { "" }
-  }
+  text = from_utf8(freeze(take bytes)) ?? ""
   expect { text == "Hello from Smith OS!\n" }
 }

@@ -10,10 +10,9 @@ pub fn add(
 ) -> Result[Int, str] {
   sum = a + b
   if sum < -9223372036854775808 or sum > 9223372036854775807 {
-    .err("the sum does not fit")
-  } else {
-    .ok(sum)
+    return "the sum does not fit"
   }
+  sum
 }
 
 // Divides one whole number by another.
@@ -24,12 +23,12 @@ pub fn divide(
   b: Int,
 ) -> Result[Int, str] {
   if b == 0 {
-    .err("b is zero")
-  } else if a == -9223372036854775808 and b == -1 {
-    .err("the quotient does not fit")
-  } else {
-    .ok(a / b)
+    return "b is zero"
   }
+  if a == -9223372036854775808 and b == -1 {
+    return "the quotient does not fit"
+  }
+  a / b
 }
 
 pub fn serve() <Messages, Alloc> {

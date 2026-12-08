@@ -4,10 +4,7 @@ use std.test (Failed, expect)
 use std.text (contains)
 
 fn test_parse_defaults_and_flags() -> Result[(), Failed] <Alloc> {
-  got = match parse_args(["--name", "Ada"]) {
-    .ok(cfg) { cfg }
-    .err(_e) { GreetArgs(name: "") }
-  }
+  got = parse_args(["--name", "Ada"]) ?? GreetArgs(name: "")
   try expect { got.name == "Ada" }
   try expect { got.greeting == "Hello" }
   try expect { got.count == 1 }
