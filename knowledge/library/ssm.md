@@ -35,7 +35,6 @@ The module `std.ssm` holds fixed-size, effect-free state space primitives for O(
 
 ```
 use std.autodiff (value_and_grad)
-use std.nn (Linear)
 use std.optim (adam_update, init_adam)
 use std.random (seeded)
 use std.ssm (SelectiveSsm, apply_sequence, init_selective_ssm, init_state)

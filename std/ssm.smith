@@ -46,14 +46,30 @@ impl Differentiable[causal_mask_le] {
   }
 }
 
-fn causal_diff(s: Nat, k: Nat) -> f32 {
-  if s <= k { float(k - s) } else { 0.0 }
+fn causal_diff_nat(s: Nat, k: Nat) -> Nat {
+  if s <= k { k - s } else { 0 }
 }
 
-impl Differentiable[causal_diff] {
-  fn backward(args: Args, d: f32) -> Args {
+impl Differentiable[causal_diff_nat] {
+  fn backward(args: Args, d: Nat) -> Args {
     _ = d
     args
+  }
+}
+
+fn pow_nat(a: f32, n: Nat) -> f32 {
+  a ^ n
+}
+
+impl Differentiable[pow_nat] {
+  fn backward(args: Args, d: f32) -> Args {
+    da: f32 = if args.n == 0 {
+      0.0
+    } else {
+      fn_f: f32 = float(args.n)
+      d * fn_f * (args.a ^ (args.n - 1))
+    }
+    Args(a: da, n: args.n)
   }
 }
 
@@ -99,25 +115,23 @@ pub fn scan[t: Pos, d: Nat, n: Nat](
   d_skip: [d]f32,
 ) -> ([t, d]f32, [d, n]f32) {
   ys = for k, c {
-    fk1: f32 = float(k + 1)
     h_proj = sum(for j {
-      init_term = (a_bar[c, j] ^ fk1) * h0[c, j]
+      init_term = pow_nat(a_bar[c, j], k + 1) * h0[c, j]
       input_term = sum(for s {
         m_le = causal_mask_le(s, k)
-        fdiff = causal_diff(s, k)
-        m_le * (a_bar[c, j] ^ fdiff) * b_bar[c, j] * xs[s, c]
+        diff = causal_diff_nat(s, k)
+        m_le * pow_nat(a_bar[c, j], diff) * b_bar[c, j] * xs[s, c]
       })
       c_vec[j] * (init_term + input_term)
     })
     h_proj + d_skip[c] * xs[k, c]
   }
   last = t - 1
-  ft: f32 = float(t)
   h_final = for c, j {
-    init_term = (a_bar[c, j] ^ ft) * h0[c, j]
+    init_term = pow_nat(a_bar[c, j], t) * h0[c, j]
     input_term = sum(for s {
-      fdiff: f32 = float(last - s)
-      (a_bar[c, j] ^ fdiff) * b_bar[c, j] * xs[s, c]
+      diff = last - s
+      pow_nat(a_bar[c, j], diff) * b_bar[c, j] * xs[s, c]
     })
     init_term + input_term
   }
