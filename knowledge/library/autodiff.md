@@ -71,3 +71,4 @@ impl Differentiable[weighted] {
 | `grad` | `fn grad[F, G](f: Code[F]) -> Code[G]` | The gradient function of `f` with respect to its first parameter |
 | `value_and_grad` | `fn value_and_grad[X, R](x: Code[X], f: Code[fn(X) -> R]) -> Code[(R, X)]` | The pair `(value, grad)` of `f` at `x` |
 | `Differentiable` | `trait Differentiable[F, out Args, out R] requires Function[F, Args, R]` | Custom reverse-mode `backward(args: Args, d: R) -> Args` rule for `F` |
+| `stop_grad` | `fn stop_grad[T](x: take T) -> T` | Returns `x` unchanged in the forward pass with zero derivative under `grad` / `value_and_grad` |

@@ -26,6 +26,18 @@ pub const ONCE: &[Test] = &[
         "nn_and_optim_typecheck_and_run_in_gpu_device_scope",
         nn_and_optim_typecheck_and_run_in_gpu_device_scope,
     ),
+    (
+        "nn_softmax_and_cross_entropy_stay_finite_on_extreme_logits",
+        nn_softmax_and_cross_entropy_stay_finite_on_extreme_logits,
+    ),
+    (
+        "gpu_helper_calling_code_fn_accepts_pure_and_rejects_alloc",
+        gpu_helper_calling_code_fn_accepts_pure_and_rejects_alloc,
+    ),
+    (
+        "optim_scales_to_large_linear_layers_via_for_comprehensions",
+        optim_scales_to_large_linear_layers_via_for_comprehensions,
+    ),
 ];
 
 fn eval_output(source: &str) -> String {
@@ -473,4 +485,225 @@ fn main() <Console, Gpu, Alloc> {
     assert_eq!(vals.len(), 2);
     assert!(vals[0].is_finite() && vals[0] >= 0.0);
     assert!(vals[1].is_finite() && vals[1] >= 0.0);
+}
+
+fn nn_softmax_and_cross_entropy_stay_finite_on_extreme_logits() {
+    let source = r#"use std.autodiff (grad)
+use std.console (Console, print)
+use std.nn (cross_entropy, log_softmax, one_hot, softmax)
+
+fn sm_obj3(x: [3]f32) -> f32 {
+  p = softmax(x)
+  p[0] + 2.0 * p[1] + 3.0 * p[2]
+}
+
+fn lsm_obj3(x: [3]f32) -> f32 {
+  lp = log_softmax(x)
+  lp[0] + lp[1] + lp[2]
+}
+
+fn ce_obj3(x: [3]f32, target: [3]f32) -> f32 {
+  cross_entropy(x, target)
+}
+
+fn sm_obj2(x: [2]f32) -> f32 {
+  p = softmax(x)
+  p[0] + 2.0 * p[1]
+}
+
+fn ce_obj2(x: [2]f32, target: [2]f32) -> f32 {
+  cross_entropy(x, target)
+}
+
+fn main() <Console, Alloc> {
+  big: [3]f32 = [0.0, 0.0, 150.0]
+  t3: [3]f32 = one_hot(2)
+  p_big = softmax(big)
+  lp_big = log_softmax(big)
+  ce_big = cross_entropy(big, t3)
+  g_sm_big = grad(sm_obj3)(big)
+  g_lsm_big = grad(lsm_obj3)(big)
+  g_ce_big = grad(ce_obj3)(big, t3)
+
+  print("{p_big[0]}")
+  print("{p_big[2]}")
+  print("{lp_big[2]}")
+  print("{ce_big}")
+  print("{g_sm_big[2]}")
+  print("{g_lsm_big[2]}")
+  print("{g_ce_big[2]}")
+
+  neg: [2]f32 = [-200.0, 0.0]
+  t2: [2]f32 = one_hot(1)
+  p_neg = softmax(neg)
+  lp_neg = log_softmax(neg)
+  ce_neg = cross_entropy(neg, t2)
+  g_sm_neg = grad(sm_obj2)(neg)
+  g_ce_neg = grad(ce_obj2)(neg, t2)
+
+  print("{p_neg[0]}")
+  print("{p_neg[1]}")
+  print("{lp_neg[1]}")
+  print("{ce_neg}")
+  print("{g_sm_neg[1]}")
+  print("{g_ce_neg[1]}")
+}
+"#;
+    let vals = parse_floats(&eval_output(source));
+    assert_eq!(vals.len(), 13);
+    for (i, v) in vals.iter().enumerate() {
+        assert!(v.is_finite(), "output[{i}] must be finite, got {v}");
+    }
+    // For [0.0, 0.0, 150.0]: softmax ≈ [0, 0, 1], log_softmax[2] ≈ 0, ce ≈ 0
+    assert_close(vals[0], 0.0, 1e-6, "softmax([0,0,150])[0]");
+    assert_close(vals[1], 1.0, 1e-6, "softmax([0,0,150])[2]");
+    assert_close(vals[2], 0.0, 1e-6, "log_softmax([0,0,150])[2]");
+    assert_close(vals[3], 0.0, 1e-6, "cross_entropy([0,0,150], one_hot(2))");
+    assert_close(vals[4], 0.0, 1e-5, "grad(sm_obj3)[2]");
+    assert_close(vals[5], -2.0, 1e-5, "grad(lsm_obj3)[2]");
+    assert_close(vals[6], 0.0, 1e-5, "grad(ce_obj3)[2]");
+
+    // For [-200.0, 0.0]: softmax ≈ [0, 1], log_softmax[1] ≈ 0, ce ≈ 0
+    assert_close(vals[7], 0.0, 1e-6, "softmax([-200,0])[0]");
+    assert_close(vals[8], 1.0, 1e-6, "softmax([-200,0])[1]");
+    assert_close(vals[9], 0.0, 1e-6, "log_softmax([-200,0])[1]");
+    assert_close(vals[10], 0.0, 1e-6, "cross_entropy([-200,0], one_hot(1))");
+    assert_close(vals[11], 0.0, 1e-5, "grad(sm_obj2)[1]");
+    assert_close(vals[12], 0.0, 1e-5, "grad(ce_obj2)[1]");
+}
+
+fn gpu_helper_calling_code_fn_accepts_pure_and_rejects_alloc() {
+    // Positive: helper function called from `with device(gpu)` invokes
+    // `value_and_grad`, `sgd_step`, and `adam_update`.
+    let positive = r#"use std.autodiff (value_and_grad)
+use std.console (Console, print)
+use std.gpu
+use std.nn (Linear, apply, init_linear, mse)
+use std.optim (adam_update, init_adam, sgd_step)
+use std.random (seeded)
+
+fn loss(l: Linear[2, 1]) -> f32 {
+  mse(apply(l, [1.0, -1.0]), [0.5])
+}
+
+fn train_helper(l0: Linear[2, 1]) -> f32 {
+  mut opt = init_adam(l0, 0.05, 0.9, 0.999, 0.00000001, 0.0)
+  (_, g0) = value_and_grad(l0) { m -> loss(m) }
+  l1 = sgd_step(l0, g0, 0.05)
+  (_, g1) = value_and_grad(l1) { m -> loss(m) }
+  (_, l2) = adam_update(opt, l1, g1)
+  loss(l2)
+}
+
+fn run_on_gpu(seed: u64) -> f32 <Gpu> {
+  with device(gpu)
+  l0: Linear[2, 1] = init_linear(seeded(seed))
+  train_helper(l0)
+}
+
+fn main() <Console, Gpu, Alloc> {
+  v = run_on_gpu(13)
+  print("{v}")
+}
+"#;
+    let vals = parse_floats(&eval_output(positive));
+    assert_eq!(vals.len(), 1);
+    assert!(vals[0].is_finite() && vals[0] >= 0.0);
+
+    // Negative: a `Code` function whose spliced expansion allocates a `List`
+    // must still be rejected inside `with device(gpu)` after splicing.
+    let negative = r#"use std.gpu
+
+fn make_list_code(x: Code[f32]) -> Code[f32] {
+  code {
+    xs: List[f32] = [run(x)]
+    xs[0]
+  }
+}
+
+fn bad_helper(x: f32) -> f32 <Alloc> {
+  make_list_code(x)
+}
+
+fn bad_gpu(x: f32) -> f32 <Gpu, Alloc> {
+  with device(gpu)
+  bad_helper(x)
+}
+
+fn main() <Gpu, Alloc> {
+  _ = bad_gpu(1.0)
+}
+"#;
+    let res = smith::check(negative.as_bytes());
+    assert!(
+        res.is_err(),
+        "expected GPU checker to reject Code function expanding to List/Alloc inside `with device(gpu)`"
+    );
+}
+
+fn optim_scales_to_large_linear_layers_via_for_comprehensions() {
+    // Compile-time scalability: Linear[64, 64] (4096 weights) expands in O(1)
+    // AST size via `for` comprehensions without hitting the code step limit.
+    let large_check = r#"use std.nn (Linear)
+use std.optim (adam_update, init_adam, init_sgd, sgd_step, sgd_update, zeros_like)
+
+fn main() {
+  l: Linear[64, 64] = Linear(
+    weight: for r, c { 1.0 },
+    bias: for _ { 0.5 },
+  )
+  g: Linear[64, 64] = Linear(
+    weight: for r, c { 0.25 },
+    bias: for _ { -0.5 },
+  )
+  _ = zeros_like(l)
+  _ = sgd_step(l, g, 0.1)
+  opt_s = init_sgd(l, 0.1, 0.9, 0.01)
+  _ = sgd_update(opt_s, l, g)
+  opt_a = init_adam(l, 0.01, 0.9, 0.999, 0.00000001, 0.01)
+  _ = adam_update(opt_a, l, g)
+}
+"#;
+    let check_res = smith::check(large_check.as_bytes());
+    assert!(
+        check_res.is_ok(),
+        "Linear[64, 64] optimizer ops should typecheck cleanly: {check_res:?}"
+    );
+
+    // Runtime execution check on Linear[16, 16] via the scalar interpreter.
+    let source = r#"use std.console (Console, print)
+use std.nn (Linear)
+use std.optim (adam_update, init_adam, init_sgd, sgd_step, sgd_update, zeros_like)
+
+fn main() <Console, Alloc> {
+  l: Linear[16, 16] = Linear(
+    weight: for r, c { 1.0 },
+    bias: for _ { 0.5 },
+  )
+  g: Linear[16, 16] = Linear(
+    weight: for r, c { 0.25 },
+    bias: for _ { -0.5 },
+  )
+  z = zeros_like(l)
+  l1 = sgd_step(l, g, 0.1)
+  opt_s = init_sgd(l, 0.1, 0.9, 0.01)
+  (_, l2) = sgd_update(opt_s, l, g)
+  opt_a = init_adam(l, 0.01, 0.9, 0.999, 0.00000001, 0.01)
+  (opt_a1, l3) = adam_update(opt_a, l, g)
+  print("{z.weight[15, 15]}")
+  print("{l1.weight[15, 15]}")
+  print("{l2.weight[15, 15]}")
+  print("{opt_a1.step}")
+  print("{l3.weight[15, 15]}")
+}
+"#;
+    let vals = parse_floats(&eval_output(source));
+    assert_eq!(vals.len(), 5);
+    assert_close(vals[0], 0.0, 0.0, "zeros_like[15,15]");
+    assert_close(vals[1], 0.975, 1e-5, "sgd_step[15,15]");
+    // eff_g = 0.25 + 0.01 * 1.0 = 0.26, p1 = 1.0 - 0.1 * 0.26 = 0.974
+    assert_close(vals[2], 0.974, 1e-5, "sgd_update[15,15]");
+    assert_close(vals[3], 1.0, 0.0, "adam_update step");
+    // Step 1 AdamW: p1 ≈ 1.0 - 0.01 * (1.0 + 0.01 * 1.0) = 0.9899
+    assert_close(vals[4], 0.9899, 1e-4, "adam_update[15,15]");
 }

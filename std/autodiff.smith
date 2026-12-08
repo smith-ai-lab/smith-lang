@@ -9,6 +9,12 @@ pub trait Differentiable[F, out Args, out R]
   fn backward(args: Args, d: R) -> Args
 }
 
+// Returns `x` unchanged in the forward pass while treating it as constant
+// (zero derivative) under `grad` and `value_and_grad`.
+pub fn stop_grad[T](x: take T) -> T {
+  x
+}
+
 fn sin_f32(a: f32) -> f32 { sin(a) }
 fn sin_f64(a: f64) -> f64 { sin(a) }
 
@@ -1287,6 +1293,18 @@ fn diff_expr(
           push(mut tape.ops, .div((slot, sa, sb, ca, cb)))
         }
         return .scalar((.some(slot), vref))
+      }
+    }
+
+    // `stop_grad(x)` evaluates `x` once in the forward pass and treats its
+    // result as a constant with zero derivative in the backward pass.
+    if label == "stop_grad" and __code_fn_module(expr) == "std.autodiff" {
+      args = __code_args(expr)
+      if args.size == 1 {
+        val_code = __code_subst(args[0], env_to_subst(env, expr))
+        vname = fresh_tmp(mut tape, expr)
+        push(mut tape.bindings, .single((vname, val_code)))
+        return make_const_sym(__code_var(vname), __code_type(expr), mut tape, 64)
       }
     }
 
