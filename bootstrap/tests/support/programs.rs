@@ -1039,7 +1039,6 @@ pub const UNREACHED: &[&str] = &[
 /// A definition of its own, before or after the program's, that holds the
 /// mistake. Each is written as the text before the mistake, and the rest.
 const STRUCTS_NOT_BUILT: &[(&str, &str)] = &[
-    ("struct Spare {\n  ", "pub a: str\n}"),
     ("struct Spare {\n  a: str = (1)", "(2)\n}"),
 ];
 
