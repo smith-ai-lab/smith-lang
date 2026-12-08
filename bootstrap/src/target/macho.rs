@@ -26,7 +26,7 @@ const SIGNATURE_PAGE: usize = 0x1000;
 /// The symbols a program may import from `libSystem`, in the order of their
 /// slots in `__got`. A program that never asks for memory imports only the
 /// first three.
-const IMPORTS: [&str; 29] = [
+const IMPORTS: [&str; 30] = [
     "_write",
     "___error",
     "__exit",
@@ -56,6 +56,7 @@ const IMPORTS: [&str; 29] = [
     "_posix_spawnp",
     "_waitpid",
     "__NSGetEnviron",
+    "_getenv",
 ];
 /// `write`, which writes bytes to a file.
 pub const WRITE: usize = 0;
@@ -75,6 +76,8 @@ pub const POSIX_SPAWNP: usize = 26;
 pub const WAITPID: usize = 27;
 /// `_NSGetEnviron`, which returns a pointer to the process's `environ`.
 pub const NS_GET_ENVIRON: usize = 28;
+/// `getenv`, which reads an environment variable by C string name.
+pub const GETENV: usize = 29;
 /// The slot of the wrapper of the call `Raw` names, which a program that uses
 /// the network or the clock imports with all the others.
 pub fn slot(call: Raw) -> usize {
@@ -117,7 +120,10 @@ pub fn slot(call: Raw) -> usize {
         | Raw::ProcessOpen
         | Raw::ProcessRead
         | Raw::ProcessWrite
-        | Raw::ProcessClose => {
+        | Raw::ProcessClose
+        | Raw::GpuOpen
+        | Raw::GpuClose
+        | Raw::GpuGetenv => {
             unreachable!(
                 "which kernel it is, process calls, and what only Linux has, call nothing here"
             )
@@ -135,6 +141,8 @@ pub fn gives_int(call: Raw) -> bool {
             | Raw::RecvMsg
             | Raw::Read
             | Raw::Write
+            | Raw::GpuRead
+            | Raw::GpuWrite
             | Raw::PRead
             | Raw::PWrite
             | Raw::LSeek
@@ -149,6 +157,7 @@ pub fn gives_int(call: Raw) -> bool {
 /// imports every one, which costs it nothing it needs, as it asks for memory
 /// to hold what it reads. A program that asks for the files imports the calls
 /// of the files too, and no other program imports them.
+#[allow(clippy::too_many_arguments)]
 pub fn imports(
     allocates: bool,
     entropy: bool,
@@ -157,9 +166,12 @@ pub fn imports(
     files: bool,
     descriptors: bool,
     process: bool,
+    gpu: bool,
 ) -> &'static [&'static str] {
-    if process {
+    if gpu {
         &IMPORTS
+    } else if process {
+        &IMPORTS[..29]
     } else if descriptors {
         &IMPORTS[..26]
     } else if files {

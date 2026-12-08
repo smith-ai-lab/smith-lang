@@ -1336,6 +1336,9 @@ pub trait System {
                     | Raw::FetchTake
                     | Raw::GpuRead
                     | Raw::GpuWrite
+                    | Raw::GpuOpen
+                    | Raw::GpuClose
+                    | Raw::GpuGetenv
             ),
             "a target that has no such call refuses the program before it is built"
         );

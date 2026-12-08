@@ -193,6 +193,12 @@ impl System for Linux {
             Raw::ProcessClose => 57,
             Raw::GpuRead => 63,
             Raw::GpuWrite => 64,
+            Raw::GpuOpen => 56,
+            Raw::GpuClose => 57,
+            Raw::GpuGetenv => {
+                asm.mov64(X0, -38i64 as u64);
+                return;
+            }
         };
         asm.mov_w(X8, number);
         asm.svc();

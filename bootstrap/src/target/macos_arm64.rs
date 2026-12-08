@@ -7,7 +7,7 @@ use super::arm64::{
     self, Asm, EQ, GE, LE, LO, LT, NE, Place, System, X0, X1, X2, X3, X4, X5, X19, X20,
 };
 use super::macho::{
-    self, EINTR, ERROR, EXIT, GETENTROPY, MMAP, MMAP_REQUEST, Machine, NS_GET_ENVIRON,
+    self, EINTR, ERROR, EXIT, GETENTROPY, GETENV, MMAP, MMAP_REQUEST, Machine, NS_GET_ENVIRON,
     POSIX_SPAWNP, READ, WAITPID, WRITE,
 };
 use crate::scalar::{Program, Raw, Stream};
@@ -45,6 +45,7 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
         files,
         program.asks_for_descriptors(),
         process,
+        program.uses_gpu(),
     );
     let mut at = 0;
     let writable = apart.size;
@@ -201,6 +202,10 @@ impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
             asm.mov_w(X0, 1);
             return;
         }
+        if call == Raw::GpuGetenv {
+            asm.call(GETENV);
+            return;
+        }
         if call == Raw::ProcessRun && PROCESS {
             // X0 = program_cstr, X1 = argv
             let spawned = asm.label();
@@ -278,6 +283,8 @@ impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
                 | Raw::ProcessRead
                 | Raw::ProcessWrite
                 | Raw::ProcessClose
+                | Raw::GpuOpen
+                | Raw::GpuClose
         ) || of_files && !FILES
         {
             asm.mov64(X0, -38i64 as u64);

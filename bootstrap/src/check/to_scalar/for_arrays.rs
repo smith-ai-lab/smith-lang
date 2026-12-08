@@ -71,13 +71,25 @@ impl<'a> Lowering<'a> {
             && let Some((kernel_id, datum_idx)) = self.embed_gpu_kernel_blob(spec)
             && let Some((bindings_ptr, binding_count)) = self.build_gpu_bindings(out, spec)
         {
-            let out_mode = if self.in_gpu_run {
+            let is_resident = self.resident_for_addr == Some(addr(expr));
+            let out_mode = if is_resident {
                 OUT_RESIDENT
             } else {
                 OUT_INLINE
             };
-            let out_bytes =
-                u64::from(spec.output.len) * u64::from(spec.output.element.byte_stride());
+            let elem_stride = u64::from(spec.output.element.byte_stride());
+            let out_bytes = u64::from(spec.output.len) * elem_stride;
+            let needs_narrow = !is_resident && home.stride != elem_stride;
+            let recv_frame = if needs_narrow {
+                out.emit(
+                    form::Op::Frame {
+                        bytes: out_bytes.max(8),
+                    },
+                    vec![form::Type::Address],
+                )[0]
+            } else {
+                home.frame
+            };
             let kid = out.int(form::Bits::B32, i128::from(kernel_id));
             let blob_addr = out.constant(form::Constant::Data(datum_idx), form::Type::Address);
             let bcount = out.int(form::Bits::B64, i128::from(binding_count));
@@ -92,7 +104,7 @@ impl<'a> Lowering<'a> {
                     bindings_ptr,
                     bcount,
                     omode,
-                    home.frame,
+                    recv_frame,
                     obytes,
                 ],
                 vec![
@@ -104,7 +116,93 @@ impl<'a> Lowering<'a> {
             let out_handle = res[1];
             let cpu_blk = out.new_block();
             let done_blk = out.new_block();
-            out.switch_to(ok, vec![cpu_blk, done_blk]);
+
+            if is_resident {
+                let gpu_blk = out.new_block();
+                let mut done_params = Vec::with_capacity((size as usize) * home.scalars.len());
+                for _ in 0..size {
+                    for &(sty, _) in &home.scalars {
+                        done_params.push(out.fresh(sty));
+                    }
+                }
+                out.blocks[done_blk].params = done_params.clone();
+                out.switch_to(ok, vec![cpu_blk, gpu_blk]);
+
+                out.current = gpu_blk;
+                let mut gpu_zeros = Vec::with_capacity(done_params.len());
+                for _ in 0..size {
+                    for &(sty, _) in &home.scalars {
+                        let z = match sty {
+                            form::Type::Int(bits) => out.int(bits, 0),
+                            form::Type::Float(bits) => out.float(bits, 0),
+                            form::Type::Address => out.constant(form::Constant::Null, sty),
+                            form::Type::Vector(_) => unreachable!("scalar element"),
+                        };
+                        gpu_zeros.push(z);
+                    }
+                }
+                out.blocks[out.current].end = form::End::Jump(form::Jump {
+                    block: done_blk,
+                    args: gpu_zeros,
+                });
+
+                out.current = cpu_blk;
+                let saved_in_device = self.in_device;
+                let saved_kernels = self.gpu_kernels.take();
+                self.in_device = 0;
+                self.round(out, &f.round, Some((&home, element, &indices)), env);
+                self.in_device = saved_in_device;
+                self.gpu_kernels = saved_kernels;
+                let cpu_vals = out.load_array(&home);
+                out.blocks[out.current].end = form::End::Jump(form::Jump {
+                    block: done_blk,
+                    args: cpu_vals,
+                });
+
+                out.current = done_blk;
+                self.last_gpu_handle = Some(out_handle);
+                self.gpu_run_temp_handles.push(out_handle);
+                return (ty.clone(), done_params);
+            }
+
+            if needs_narrow {
+                let gpu_blk = out.new_block();
+                out.switch_to(ok, vec![cpu_blk, gpu_blk]);
+
+                out.current = gpu_blk;
+                let want_ty = spec.output.element.scalar_type();
+                if let Some(&(dst_ty, dst_place)) = home.scalars.first() {
+                    for k in 0..size {
+                        let src_addr = out.moved(recv_frame, k * elem_stride);
+                        let mut loaded = out.emit(
+                            form::Op::Load {
+                                ty: want_ty,
+                                address: src_addr,
+                            },
+                            vec![want_ty],
+                        )[0];
+                        if dst_ty != want_ty {
+                            loaded = out.emit(form::Op::Narrow(loaded), vec![dst_ty])[0];
+                        }
+                        let dst_addr = out.moved(home.frame, k * home.stride + dst_place);
+                        out.emit(
+                            form::Op::Store {
+                                ty: dst_ty,
+                                address: dst_addr,
+                                value: loaded,
+                            },
+                            Vec::new(),
+                        );
+                    }
+                }
+                out.blocks[out.current].end = form::End::Jump(form::Jump {
+                    block: done_blk,
+                    args: Vec::new(),
+                });
+            } else {
+                out.switch_to(ok, vec![cpu_blk, done_blk]);
+            }
+
             out.current = cpu_blk;
             let saved_in_device = self.in_device;
             let saved_kernels = self.gpu_kernels.take();
@@ -117,10 +215,6 @@ impl<'a> Lowering<'a> {
                 args: Vec::new(),
             });
             out.current = done_blk;
-            if self.in_gpu_run {
-                self.last_gpu_handle = Some(out_handle);
-                self.gpu_run_temp_handles.push(out_handle);
-            }
             return (ty.clone(), out.load_array(&home));
         }
         self.round(out, &f.round, Some((&home, element, &indices)), env);
@@ -237,7 +331,9 @@ impl<'a> Lowering<'a> {
             kernels.push(spec.clone());
         }
 
-        if let Some(ref spec) = extracted_spec
+        let can_dispatch_native = matches!(&call.args[0].value, Expr::For(_) | Expr::Name { .. });
+        if can_dispatch_native
+            && let Some(ref spec) = extracted_spec
             && let Some((kernel_id, datum_idx)) = self.embed_gpu_kernel_blob(spec)
             && let Some((bindings_ptr, binding_count)) = self.build_gpu_bindings(out, spec)
         {
@@ -854,9 +950,18 @@ impl<'a> Lowering<'a> {
                 .rev()
                 .find(|b| b.name == inp.name)?
                 .clone();
-            let byte_len = u64::from(inp.len) * u64::from(inp.element.byte_stride());
+            let elem_stride = u64::from(inp.element.byte_stride());
+            let byte_len = u64::from(inp.len) * elem_stride;
             let host_ptr = if let Some(ref home) = bound.home {
-                home.frame
+                if home.stride == elem_stride {
+                    home.frame
+                } else {
+                    let vals = out.load_array(home);
+                    if vals.len() != inp.len as usize {
+                        return None;
+                    }
+                    Self::store_gpu_values_to_frame(out, &vals, inp.element).0
+                }
             } else {
                 if bound.values.len() != inp.len as usize {
                     return None;
@@ -991,28 +1096,19 @@ impl<'a> Lowering<'a> {
         Some((gives.clone(), closed))
     }
 
-    /// Lowers `std.gpu.download(take buf)` so persistent device buffers read
-    /// back from GPU memory and free their device handle (falling back cleanly
-    /// to host values when `handle == 0`).
-    pub(super) fn gpu_download_call(
+    /// Downloads `ty`'s elements from persistent GPU buffer `handle`, falling
+    /// back cleanly to `host_vals` when `handle == 0` or IPC fails. When
+    /// `free_after` is true, destroys the GPU buffer (`OP_DOWNLOAD`); otherwise
+    /// peeks without freeing (`OP_DOWNLOAD_PEEK`).
+    pub(super) fn download_gpu_values(
         &mut self,
         out: &mut Out<'a>,
-        call: &'a Call,
-        _instance: &Instance,
-        gives: &Ty,
-        env: &[Ty],
-    ) -> Option<(Ty, Vec<form::Value>)> {
-        if call.args.len() != 1 {
-            return None;
-        }
-        let (buf_ty, raw_buf_scalars) = self.expr(out, &call.args[0].value, env);
-        let buf_scalars = self.open(out, &buf_ty, &raw_buf_scalars);
-        if buf_scalars.is_empty() {
-            return None;
-        }
-        let handle = buf_scalars[0];
-        let host_vals = &buf_scalars[1..];
-        if let Some((elem_ty, total)) = gives.elements()
+        handle: form::Value,
+        ty: &Ty,
+        host_vals: &[form::Value],
+        free_after: bool,
+    ) -> Vec<form::Value> {
+        if let Some((elem_ty, total)) = ty.elements()
             && total > 0
             && let Some(et) = element_type_of(elem_ty)
             && host_vals.len() == total as usize
@@ -1026,11 +1122,11 @@ impl<'a> Lowering<'a> {
                 vec![form::Type::Address],
             )[0];
             let blen = out.int(form::Bits::B64, i128::from(byte_len));
-            let free_after = out.int(form::Bits::B8, 1);
+            let free_flag = out.int(form::Bits::B8, i128::from(u8::from(free_after)));
             let ok = self.call_runtime(
                 out,
                 Runtime::GpuDownload,
-                vec![handle, dst_frame, blen, free_after],
+                vec![handle, dst_frame, blen, free_flag],
                 vec![form::Type::Int(form::Bits::B8)],
             )[0];
 
@@ -1075,9 +1171,34 @@ impl<'a> Lowering<'a> {
             });
 
             out.current = done_blk;
-            return Some((gives.clone(), done_params));
+            return done_params;
         }
-        Some((gives.clone(), host_vals.to_vec()))
+        host_vals.to_vec()
+    }
+
+    /// Lowers `std.gpu.download(take buf)` so persistent device buffers read
+    /// back from GPU memory and free their device handle (falling back cleanly
+    /// to host values when `handle == 0`).
+    pub(super) fn gpu_download_call(
+        &mut self,
+        out: &mut Out<'a>,
+        call: &'a Call,
+        _instance: &Instance,
+        gives: &Ty,
+        env: &[Ty],
+    ) -> Option<(Ty, Vec<form::Value>)> {
+        if call.args.len() != 1 {
+            return None;
+        }
+        let (buf_ty, raw_buf_scalars) = self.expr(out, &call.args[0].value, env);
+        let buf_scalars = self.open(out, &buf_ty, &raw_buf_scalars);
+        if buf_scalars.is_empty() {
+            return None;
+        }
+        let handle = buf_scalars[0];
+        let host_vals = &buf_scalars[1..];
+        let vals = self.download_gpu_values(out, handle, gives, host_vals, true);
+        Some((gives.clone(), vals))
     }
 
     /// Lowers `std.gpu.run(mut buf) { w -> (next, result) }` keeping `buf`
@@ -1119,19 +1240,12 @@ impl<'a> Lowering<'a> {
 
         let saved_names_len = out.names().len();
         let saved_gpu_handles = std::mem::take(&mut out.gpu_handles);
-        let prev_in_gpu_run = self.in_gpu_run;
+        let prev_resident = self.resident_for_addr;
         let saved_temps = std::mem::take(&mut self.gpu_run_temp_handles);
 
         let w_name = &lambda.params[0].0;
         out.define(w_name, inner_ty.clone(), old_host_vals);
         out.gpu_handles.insert(w_name.clone(), old_handle);
-
-        self.in_device += 1;
-        self.in_gpu_run = true;
-        self.last_gpu_handle = None;
-        let raw_pair_vals = self.block(out, &lambda.body, env);
-        self.in_device -= 1;
-        self.in_gpu_run = prev_in_gpu_run;
 
         let given_back = call.args[0].given_back;
         let r_ty = if given_back {
@@ -1142,26 +1256,85 @@ impl<'a> Lowering<'a> {
         } else {
             gives.clone()
         };
-        let pair_ty = Ty::Tuple(vec![inner_ty.clone(), r_ty]);
-        let pair_vals = self.open(out, &pair_ty, &raw_pair_vals);
-        if pair_vals.len() < inner_scalar_count {
-            out.names_mut().truncate(saved_names_len);
-            out.gpu_handles = saved_gpu_handles;
-            self.gpu_run_temp_handles = saved_temps;
-            return None;
-        }
-        let next_vals = pair_vals[..inner_scalar_count].to_vec();
-        let result_vals = pair_vals[inner_scalar_count..].to_vec();
 
-        // Determine whether `next` already resides in a GPU device buffer.
-        let kept_handle = match lambda.body.last() {
-            Some(Stmt::Expr(Expr::Tuple { items, .. })) if items.len() == 2 => match &items[0] {
-                Expr::Name { name, .. } => out.gpu_handles.get(name).copied(),
-                Expr::For(_) => self.last_gpu_handle.take(),
-                _ => None,
-            },
-            _ => None,
+        self.in_device += 1;
+        self.last_gpu_handle = None;
+
+        let (next_vals, result_vals, kept_handle) = if let Some((last, init)) =
+            lambda.body.split_last()
+            && let Stmt::Expr(Expr::Tuple { items, .. }) = last
+            && items.len() == 2
+        {
+            // Lower statements preceding the returned `(next, result)` tuple.
+            // Only a top-level `x = for ...` binding may keep its output
+            // resident on the GPU; any host read of `x` will materialize it
+            // via `OP_DOWNLOAD_PEEK`.
+            for stmt in init {
+                self.resident_for_addr = match stmt {
+                    Stmt::Define {
+                        value: rhs @ Expr::For(_),
+                        ..
+                    } => Some(addr(rhs)),
+                    _ => None,
+                };
+                let _ = self.block(out, std::slice::from_ref(stmt), env);
+                self.resident_for_addr = None;
+            }
+
+            // Lower `items[0]` (the updated buffer value), preserving its GPU
+            // handle without downloading it to the host.
+            let (next_vals, item0_handle) = match &items[0] {
+                Expr::Name { name, .. } if out.find(name).is_some() => {
+                    let at = out.find(name).expect("checked");
+                    let nty = out.names()[at].ty.clone();
+                    let nraw = out.read(at);
+                    let nvals = self.held_as(out, &nty, &inner_ty, nraw);
+                    (nvals, out.gpu_handles.get(name).copied())
+                }
+                Expr::For(_) => {
+                    self.resident_for_addr = Some(addr(&items[0]));
+                    self.last_gpu_handle = None;
+                    let (nty, nraw) = self.expr(out, &items[0], env);
+                    self.resident_for_addr = None;
+                    let h = self.last_gpu_handle.take();
+                    (self.held_as(out, &nty, &inner_ty, nraw), h)
+                }
+                _ => {
+                    self.resident_for_addr = None;
+                    let (nty, nraw) = self.expr(out, &items[0], env);
+                    (self.held_as(out, &nty, &inner_ty, nraw), None)
+                }
+            };
+
+            // Lower `items[1]` (the host return value) with `OUT_INLINE` so it
+            // always produces real host values and never clobbers `item0_handle`.
+            self.resident_for_addr = None;
+            let (res_ty, res_raw) = self.expr(out, &items[1], env);
+            let res_vals = self.held_as(out, &res_ty, &r_ty, res_raw);
+            (next_vals, res_vals, item0_handle)
+        } else {
+            self.resident_for_addr = None;
+            let raw_pair_vals = self.block(out, &lambda.body, env);
+            let pair_ty = Ty::Tuple(vec![inner_ty.clone(), r_ty]);
+            let pair_vals = self.open(out, &pair_ty, &raw_pair_vals);
+            if pair_vals.len() < inner_scalar_count {
+                self.in_device -= 1;
+                self.resident_for_addr = prev_resident;
+                self.last_gpu_handle = None;
+                out.names_mut().truncate(saved_names_len);
+                out.gpu_handles = saved_gpu_handles;
+                self.gpu_run_temp_handles = saved_temps;
+                return None;
+            }
+            (
+                pair_vals[..inner_scalar_count].to_vec(),
+                pair_vals[inner_scalar_count..].to_vec(),
+                None,
+            )
         };
+
+        self.in_device -= 1;
+        self.resident_for_addr = prev_resident;
         self.last_gpu_handle = None;
 
         // Free any intermediate resident GPU buffers created during this step,

@@ -543,6 +543,14 @@ pub enum Raw {
     /// `write(fd, buf, count)` on the GPU compute runtime channel (returns `-38`
     /// where no GPU channel is available, triggering clean CPU fallback).
     GpuWrite,
+    /// Linux `openat(dirfd, path, flags, mode)` used by the GPU runtime to read
+    /// `/proc/self/environ` and verify `SMITH_GPU_FD=1` before touching `GPU_FD`.
+    GpuOpen,
+    /// Linux `close(fd)` used by the GPU runtime after reading `/proc/self/environ`.
+    GpuClose,
+    /// macOS `getenv(name)` used by the GPU runtime to verify `SMITH_GPU_FD=1`
+    /// before touching `GPU_FD`.
+    GpuGetenv,
 }
 
 /// What an instruction does with two integers of the same size, except a
@@ -1558,7 +1566,13 @@ impl Program {
             matches!(
                 i.op,
                 Op::System {
-                    call: System::Raw(Raw::GpuRead | Raw::GpuWrite),
+                    call: System::Raw(
+                        Raw::GpuRead
+                            | Raw::GpuWrite
+                            | Raw::GpuOpen
+                            | Raw::GpuClose
+                            | Raw::GpuGetenv,
+                    ),
                     ..
                 }
             )

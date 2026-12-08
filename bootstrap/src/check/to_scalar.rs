@@ -348,10 +348,11 @@ struct Lowering<'a> {
     in_gpu_kernel: bool,
     /// Monotonic kernel ID counter for embedded GPU compute kernels.
     next_gpu_kernel_id: u32,
-    /// True while lowering the body of `std.gpu.run(mut buf) { ... }`, so
-    /// array-producing `for` kernels keep outputs resident in device memory.
-    in_gpu_run: bool,
-    /// Resident GPU buffer handle produced by the most recent `for` expression.
+    /// Address of the specific `Expr::For` allowed to keep its output resident
+    /// in device memory (`OUT_RESIDENT`) inside `std.gpu.run`.
+    resident_for_addr: Option<usize>,
+    /// Resident GPU buffer handle produced by the most recent `OUT_RESIDENT`
+    /// `for` expression.
     last_gpu_handle: Option<form::Value>,
     /// Resident GPU buffer handles allocated inside the current `std.gpu.run`
     /// scope that should be freed on exit if not retained as the new buffer.
@@ -397,7 +398,7 @@ impl<'a> Lowering<'a> {
             skip_for_addr: None,
             in_gpu_kernel: false,
             next_gpu_kernel_id: 0,
-            in_gpu_run: false,
+            resident_for_addr: None,
             last_gpu_handle: None,
             gpu_run_temp_handles: Vec::new(),
         }
@@ -2283,7 +2284,18 @@ impl<'a> Lowering<'a> {
             }
             Expr::Interp { parts, .. } => self.interpolation(out, parts, env),
             Expr::Name { name, .. } => match out.find(name) {
-                Some(at) => (out.names()[at].ty.clone(), out.read(at)),
+                Some(at) => {
+                    let ty = out.names()[at].ty.clone();
+                    let vals = out.read(at);
+                    if !self.in_gpu_kernel
+                        && let Some(&handle) = out.gpu_handles.get(name)
+                    {
+                        let materialized = self.download_gpu_values(out, handle, &ty, &vals, false);
+                        (ty, materialized)
+                    } else {
+                        (ty, vals)
+                    }
+                }
                 // A function passed as a value is lowered to no values.
                 None if typed.fn_values.contains_key(&addr(expr)) => {
                     (typed.type_of(expr, env), Vec::new())
