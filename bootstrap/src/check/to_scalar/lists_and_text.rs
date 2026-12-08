@@ -372,8 +372,11 @@ impl<'a> Lowering<'a> {
         (of, index): (&'a Expr, &'a Expr),
         env: &[Ty],
     ) -> (Ty, Vec<form::Value>) {
-        // An array that is kept in the frame is read at the element alone.
+        // An array that is kept in the frame is read at the element alone,
+        // unless it currently lives in a resident GPU buffer and is being read
+        // on the host.
         if let Expr::Name { name, .. } = of
+            && (self.in_gpu_kernel || !out.gpu_handles.contains_key(name))
             && let Some(at) = out.find(name)
             && let Some(home) = out.names()[at].home.clone()
         {

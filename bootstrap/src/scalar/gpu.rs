@@ -1,11 +1,13 @@
 //! Scalar runtime helpers for native GPU compute dispatch over the GPU channel
-//! (`GPU_FD = 4`).
+//! (`GPU_FD = 100`).
 //!
 //! Written once in scalar IR so every native target shares the exact same wire
-//! protocol client without target-specific assembly. When no GPU server is
-//! attached on `GPU_FD` (headless CI, standalone binary without GPU server, or
-//! non-GPU targets), `Raw::GpuWrite` returns `-EBADF` / `-ENOSYS` immediately
-//! and every helper returns `0`, falling back cleanly to the compiled CPU code.
+//! protocol client without target-specific assembly. Before touching `GPU_FD`,
+//! `is_enabled()` verifies that `SMITH_GPU_FD=1` is present in the process
+//! environment (which only `smith run` sets when it attaches a GPU server).
+//! In standalone `smith build` binaries, `smith test`, Windows, or headless
+//! runs without a GPU server, `is_enabled()` returns `0` immediately without
+//! touching any file descriptor, falling back cleanly to the compiled CPU code.
 
 use super::{Binary, Bits, Builder, Compare, Function, Op, Raw, System, Type, Value};
 use crate::target::gpu_runtime::{
@@ -41,6 +43,14 @@ fn at_off(b: &mut Builder, base: Value, off: u64) -> Value {
     }
 }
 
+fn store_bytes(b: &mut Builder, base: Value, bytes: &[u8]) {
+    for (i, &byte) in bytes.iter().enumerate() {
+        let addr = at_off(b, base, i as u64);
+        let v = b.int(Bits::B8, u64::from(byte));
+        b.store(addr, v);
+    }
+}
+
 fn branch(
     b: &mut Builder,
     cond: Value,
@@ -50,6 +60,172 @@ fn branch(
     else_args: Vec<Value>,
 ) {
     b.switch(cond, vec![(else_blk, else_args), (then_blk, then_args)]);
+}
+
+/// Returns `1` iff `SMITH_GPU_FD=1` is present in the process environment,
+/// ensuring standalone binaries and no-GPU runs never touch `GPU_FD`.
+pub(super) fn is_enabled() -> Function {
+    let mut b = Builder::new();
+    let (macos_blk, _) = b.block(&[]);
+    let (check_linux_blk, _) = b.block(&[]);
+    let (linux_blk, _) = b.block(&[]);
+    let (read_loop, read_params) = b.block(&[U64]);
+    let [matched_in] = read_params[..] else {
+        unreachable!()
+    };
+    let (read_err_blk, _) = b.block(&[]);
+    let (scan_loop, scan_params) = b.block(&[U64, U64]);
+    let [idx, cur_m] = scan_params[..] else {
+        unreachable!()
+    };
+    let (scan_body, _) = b.block(&[]);
+    let (skip_blk, _) = b.block(&[]);
+    let (cmp_blk, _) = b.block(&[]);
+    let (match_blk, _) = b.block(&[]);
+    let (mismatch_blk, _) = b.block(&[]);
+    let (close_yes_blk, _) = b.block(&[]);
+    let (close_no_blk, _) = b.block(&[]);
+    let (yes_blk, _) = b.block(&[]);
+    let (no_blk, _) = b.block(&[]);
+
+    let kind = raw(&mut b, Raw::Kind, vec![]);
+    let one64 = b.int(Bits::B64, 1);
+    let is_macos = b.compare(Compare::Equal, kind, one64);
+    branch(&mut b, is_macos, macos_blk, vec![], check_linux_blk, vec![]);
+
+    // macOS: call getenv("SMITH_GPU_FD") and verify non-null (and not -ENOSYS).
+    b.at(macos_blk);
+    let env_name = frame(&mut b, 16);
+    store_bytes(&mut b, env_name, b"SMITH_GPU_FD\0");
+    let ptr = raw(&mut b, Raw::GpuGetenv, vec![env_name]);
+    let zero_mac = b.int(Bits::B64, 0);
+    let is_null = b.compare(Compare::Equal, ptr, zero_mac);
+    let (mac_not_null, _) = b.block(&[]);
+    branch(&mut b, is_null, no_blk, vec![], mac_not_null, vec![]);
+
+    b.at(mac_not_null);
+    let enosys = b.int(Bits::B64, (-38i64) as u64);
+    let is_enosys = b.compare(Compare::Equal, ptr, enosys);
+    branch(&mut b, is_enosys, no_blk, vec![], yes_blk, vec![]);
+
+    // Linux: read /proc/self/environ and scan for an entry matching "SMITH_GPU_FD=1\0".
+    b.at(check_linux_blk);
+    let zero_k = b.int(Bits::B64, 0);
+    let is_linux = b.compare(Compare::Equal, kind, zero_k);
+    branch(&mut b, is_linux, linux_blk, vec![], no_blk, vec![]);
+
+    b.at(linux_blk);
+    let path = frame(&mut b, 24);
+    store_bytes(&mut b, path, b"/proc/self/environ\0");
+    let at_fdcwd = b.int(Bits::B64, (-100i64) as u64);
+    let zero64 = b.int(Bits::B64, 0);
+    let fd = raw(&mut b, Raw::GpuOpen, vec![at_fdcwd, path, zero64, zero64]);
+    let open_fail = b.compare(Compare::LessS, fd, zero64);
+    let (open_ok_blk, _) = b.block(&[]);
+    branch(&mut b, open_fail, no_blk, vec![], open_ok_blk, vec![]);
+
+    b.at(open_ok_blk);
+    let buf = frame(&mut b, 256);
+    let needle = frame(&mut b, 16);
+    const NEEDLE: &[u8] = b"SMITH_GPU_FD=1\0";
+    store_bytes(&mut b, needle, NEEDLE);
+    let start_m = b.int(Bits::B64, 0);
+    b.jump(read_loop, vec![start_m]);
+
+    b.at(read_loop);
+    let chunk_len = b.int(Bits::B64, 256);
+    let n = raw(&mut b, Raw::GpuRead, vec![fd, buf, chunk_len]);
+    let zero_r = b.int(Bits::B64, 0);
+    let has_bytes = b.compare(Compare::LessS, zero_r, n);
+    let zero_idx = b.int(Bits::B64, 0);
+    branch(
+        &mut b,
+        has_bytes,
+        scan_loop,
+        vec![zero_idx, matched_in],
+        read_err_blk,
+        vec![],
+    );
+
+    b.at(read_err_blk);
+    let eintr = b.int(Bits::B64, (-4i64) as u64);
+    let is_eintr = b.compare(Compare::Equal, n, eintr);
+    branch(
+        &mut b,
+        is_eintr,
+        read_loop,
+        vec![matched_in],
+        close_no_blk,
+        vec![],
+    );
+
+    b.at(scan_loop);
+    let at_end = b.compare(Compare::Equal, idx, n);
+    branch(&mut b, at_end, read_loop, vec![cur_m], scan_body, vec![]);
+
+    b.at(scan_body);
+    let c_addr = b.binary(Binary::Add, buf, idx);
+    let c = b.load(U8, c_addr);
+    let skip_sentinel = b.int(Bits::B64, u64::MAX);
+    let is_skipping = b.compare(Compare::Equal, cur_m, skip_sentinel);
+    branch(&mut b, is_skipping, skip_blk, vec![], cmp_blk, vec![]);
+
+    b.at(skip_blk);
+    let nul8 = b.int(Bits::B8, 0);
+    let is_nul = b.compare(Compare::Equal, c, nul8);
+    let reset_m = b.int(Bits::B64, 0);
+    let next_m_skip = b.choose(is_nul, reset_m, skip_sentinel);
+    let step1 = b.int(Bits::B64, 1);
+    let next_idx1 = b.binary(Binary::Add, idx, step1);
+    b.jump(scan_loop, vec![next_idx1, next_m_skip]);
+
+    b.at(cmp_blk);
+    let exp_addr = b.binary(Binary::Add, needle, cur_m);
+    let exp = b.load(U8, exp_addr);
+    let eq = b.compare(Compare::Equal, c, exp);
+    branch(&mut b, eq, match_blk, vec![], mismatch_blk, vec![]);
+
+    b.at(match_blk);
+    let step2 = b.int(Bits::B64, 1);
+    let next_m = b.binary(Binary::Add, cur_m, step2);
+    let needle_len = b.int(Bits::B64, NEEDLE.len() as u64);
+    let full = b.compare(Compare::Equal, next_m, needle_len);
+    let next_idx2 = b.binary(Binary::Add, idx, step2);
+    branch(
+        &mut b,
+        full,
+        close_yes_blk,
+        vec![],
+        scan_loop,
+        vec![next_idx2, next_m],
+    );
+
+    b.at(mismatch_blk);
+    let nul8_2 = b.int(Bits::B8, 0);
+    let is_nul2 = b.compare(Compare::Equal, c, nul8_2);
+    let reset_m2 = b.int(Bits::B64, 0);
+    let next_m_mis = b.choose(is_nul2, reset_m2, skip_sentinel);
+    let step3 = b.int(Bits::B64, 1);
+    let next_idx3 = b.binary(Binary::Add, idx, step3);
+    b.jump(scan_loop, vec![next_idx3, next_m_mis]);
+
+    b.at(close_yes_blk);
+    let _ = raw(&mut b, Raw::GpuClose, vec![fd]);
+    b.jump(yes_blk, vec![]);
+
+    b.at(close_no_blk);
+    let _ = raw(&mut b, Raw::GpuClose, vec![fd]);
+    b.jump(no_blk, vec![]);
+
+    b.at(yes_blk);
+    let one8 = b.int(Bits::B8, 1);
+    b.ret(vec![one8]);
+
+    b.at(no_blk);
+    let zero8 = b.int(Bits::B8, 0);
+    b.ret(vec![zero8]);
+
+    b.finish(&[U8])
 }
 
 /// Writes `len` bytes from `ptr` to `GPU_FD`, retrying on `-EINTR` (`-4`).
@@ -172,23 +348,28 @@ pub(super) fn read_all() -> Function {
 
 /// Uploads `byte_len` bytes from `data_ptr` into a persistent GPU buffer.
 /// Returns non-zero `handle: u64` on success, or `0` on CPU fallback.
-pub(super) fn upload(write_fn: usize, read_fn: usize) -> Function {
+pub(super) fn upload(enabled_fn: usize, write_fn: usize, read_fn: usize) -> Function {
     let mut b = Builder::new();
     let [data_ptr, byte_len] = b.params(&[ADDR, U64])[..] else {
         unreachable!()
     };
+    let (fail_blk, _) = b.block(&[]);
+    let (enabled_blk, _) = b.block(&[]);
+    let (send_data, _) = b.block(&[]);
+    let (read_resp, _) = b.block(&[]);
+    let (check_status, _) = b.block(&[]);
+    let (ok_blk, _) = b.block(&[]);
+
+    let en = b.call(enabled_fn, vec![], &[U8])[0];
+    branch(&mut b, en, enabled_blk, vec![], fail_blk, vec![]);
+
+    b.at(enabled_blk);
     let hdr = frame(&mut b, 16);
     let op = b.int(Bits::B32, u64::from(OP_UPLOAD));
     let len32 = b.narrow(byte_len, Bits::B32);
     b.store(hdr, op);
     let hdr4 = at_off(&mut b, hdr, 4);
     b.store(hdr4, len32);
-
-    let (fail_blk, _) = b.block(&[]);
-    let (send_data, _) = b.block(&[]);
-    let (read_resp, _) = b.block(&[]);
-    let (check_status, _) = b.block(&[]);
-    let (ok_blk, _) = b.block(&[]);
 
     let eight = b.int(Bits::B64, 8);
     let ok1 = b.call(write_fn, vec![hdr, eight], &[U8])[0];
@@ -224,12 +405,13 @@ pub(super) fn upload(write_fn: usize, read_fn: usize) -> Function {
 /// Downloads `byte_len` bytes from persistent GPU buffer `handle` into `dst_ptr`.
 /// If `free_after != 0`, destroys the GPU buffer after reading.
 /// Returns `1` on success, `0` on failure / CPU fallback.
-pub(super) fn download(write_fn: usize, read_fn: usize) -> Function {
+pub(super) fn download(enabled_fn: usize, write_fn: usize, read_fn: usize) -> Function {
     let mut b = Builder::new();
     let [handle, dst_ptr, byte_len, free_after] = b.params(&[U64, ADDR, U64, U8])[..] else {
         unreachable!()
     };
     let (fail_blk, _) = b.block(&[]);
+    let (check_en_blk, _) = b.block(&[]);
     let (send_req, _) = b.block(&[]);
     let (read_status, _) = b.block(&[]);
     let (check_status, _) = b.block(&[]);
@@ -237,7 +419,11 @@ pub(super) fn download(write_fn: usize, read_fn: usize) -> Function {
 
     let zero64 = b.int(Bits::B64, 0);
     let is_zero = b.compare(Compare::Equal, handle, zero64);
-    branch(&mut b, is_zero, fail_blk, vec![], send_req, vec![]);
+    branch(&mut b, is_zero, fail_blk, vec![], check_en_blk, vec![]);
+
+    b.at(check_en_blk);
+    let en = b.call(enabled_fn, vec![], &[U8])[0];
+    branch(&mut b, en, send_req, vec![], fail_blk, vec![]);
 
     b.at(send_req);
     let hdr = frame(&mut b, 16);
@@ -278,18 +464,23 @@ pub(super) fn download(write_fn: usize, read_fn: usize) -> Function {
 }
 
 /// Frees persistent GPU buffer `handle` if non-zero.
-pub(super) fn free(write_fn: usize, read_fn: usize) -> Function {
+pub(super) fn free(enabled_fn: usize, write_fn: usize, read_fn: usize) -> Function {
     let mut b = Builder::new();
     let [handle] = b.params(&[U64])[..] else {
         unreachable!()
     };
     let (done_blk, _) = b.block(&[]);
+    let (check_en_blk, _) = b.block(&[]);
     let (send_blk, _) = b.block(&[]);
     let (read_blk, _) = b.block(&[]);
 
     let zero64 = b.int(Bits::B64, 0);
     let is_zero = b.compare(Compare::Equal, handle, zero64);
-    branch(&mut b, is_zero, done_blk, vec![], send_blk, vec![]);
+    branch(&mut b, is_zero, done_blk, vec![], check_en_blk, vec![]);
+
+    b.at(check_en_blk);
+    let en = b.call(enabled_fn, vec![], &[U8])[0];
+    branch(&mut b, en, send_blk, vec![], done_blk, vec![]);
 
     b.at(send_blk);
     let hdr = frame(&mut b, 16);
@@ -326,7 +517,7 @@ pub(super) fn free(write_fn: usize, read_fn: usize) -> Function {
 /// - `out_bytes: u64`
 ///
 /// Returns `(ok: u8, out_handle: u64)`.
-pub(super) fn dispatch(write_fn: usize, read_fn: usize) -> Function {
+pub(super) fn dispatch(enabled_fn: usize, write_fn: usize, read_fn: usize) -> Function {
     let mut b = Builder::new();
     let [
         kernel_id,
@@ -343,6 +534,7 @@ pub(super) fn dispatch(write_fn: usize, read_fn: usize) -> Function {
 
     let hdr = frame(&mut b, 24);
     let (fail_blk, _) = b.block(&[]);
+    let (enabled_blk, _) = b.block(&[]);
     let (read_cached_blk, _) = b.block(&[]);
     let (branch_cached_blk, _) = b.block(&[]);
     let (reg_blk, _) = b.block(&[]);
@@ -365,7 +557,12 @@ pub(super) fn dispatch(write_fn: usize, read_fn: usize) -> Function {
     let (read_out_inline_blk, _) = b.block(&[]);
     let (read_out_inline_ok, _) = b.block(&[]);
 
+    // 0. Guard: never touch GPU_FD unless SMITH_GPU_FD=1 is set.
+    let en = b.call(enabled_fn, vec![], &[U8])[0];
+    branch(&mut b, en, enabled_blk, vec![], fail_blk, vec![]);
+
     // 1. OP_CHECK_KERNEL(kernel_id)
+    b.at(enabled_blk);
     let op_chk = b.int(Bits::B32, u64::from(OP_CHECK_KERNEL));
     b.store(hdr, op_chk);
     let hdr4 = at_off(&mut b, hdr, 4);

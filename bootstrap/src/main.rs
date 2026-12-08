@@ -1119,6 +1119,11 @@ fn run(
             }
         }
     }
+    if gpu.is_some() {
+        command.env("SMITH_GPU_FD", "1");
+    } else {
+        command.env_remove("SMITH_GPU_FD");
+    }
     #[cfg(unix)]
     if control.is_some() || gpu.is_some() {
         use std::os::fd::AsRawFd;

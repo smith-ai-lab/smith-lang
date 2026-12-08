@@ -4,7 +4,7 @@
 
 use super::Part;
 use super::macho::{
-    self, EINTR, ERROR, EXIT, GETENTROPY, MMAP, MMAP_REQUEST, Machine, NS_GET_ENVIRON,
+    self, EINTR, ERROR, EXIT, GETENTROPY, GETENV, MMAP, MMAP_REQUEST, Machine, NS_GET_ENVIRON,
     POSIX_SPAWNP, READ, WAITPID, WRITE,
 };
 use super::x86_64::{
@@ -45,6 +45,7 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
         files,
         program.asks_for_descriptors(),
         process,
+        program.uses_gpu(),
     );
     let mut at = 0;
     let writable = apart.size;
@@ -195,6 +196,10 @@ impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
             asm.mov32(RAX, 1);
             return;
         }
+        if call == Raw::GpuGetenv {
+            asm.call_slot(GETENV);
+            return;
+        }
         if call == Raw::ProcessRun && PROCESS {
             // RDI = program_cstr, RSI = argv
             let spawned = asm.label();
@@ -271,6 +276,8 @@ impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
                 | Raw::ProcessRead
                 | Raw::ProcessWrite
                 | Raw::ProcessClose
+                | Raw::GpuOpen
+                | Raw::GpuClose
         ) || of_files && !FILES
         {
             asm.mov64(RAX, -38i64 as u64);

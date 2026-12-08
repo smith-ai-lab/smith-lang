@@ -1676,7 +1676,14 @@ impl Machine<'_> {
                         ..
                     } => vec![Word::Int(0)],
                     Op::System {
-                        call: System::Raw(super::Raw::GpuRead | super::Raw::GpuWrite),
+                        call:
+                            System::Raw(
+                                super::Raw::GpuRead
+                                | super::Raw::GpuWrite
+                                | super::Raw::GpuOpen
+                                | super::Raw::GpuClose
+                                | super::Raw::GpuGetenv,
+                            ),
                         ..
                     } => vec![Word::Int(-38i64 as u64)],
                     Op::System {

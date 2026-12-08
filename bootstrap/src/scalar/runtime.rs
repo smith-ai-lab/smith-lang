@@ -164,6 +164,8 @@ pub enum Runtime {
     /// one is not, it writes one line to standard error that says which, counted
     /// from 1, and ends the program with status 1.
     Check,
+    /// Checks whether the GPU compute runtime channel is enabled (`SMITH_GPU_FD=1`).
+    GpuEnabled,
     /// Writes bytes to the GPU compute runtime channel.
     GpuWriteAll,
     /// Reads bytes from the GPU compute runtime channel.
@@ -220,6 +222,7 @@ impl Runtime {
             Runtime::Check => "<check>",
             Runtime::Entropy => "<entropy>",
             Runtime::Input => "<input>",
+            Runtime::GpuEnabled => "<gpu_enabled>",
             Runtime::GpuWriteAll => "<gpu_write_all>",
             Runtime::GpuReadAll => "<gpu_read_all>",
             Runtime::GpuUpload => "<gpu_upload>",
@@ -312,20 +315,29 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
             }),
             place(Runtime::Join(3)),
         ),
+        Runtime::GpuEnabled => super::gpu::is_enabled(),
         Runtime::GpuWriteAll => super::gpu::write_all(),
         Runtime::GpuReadAll => super::gpu::read_all(),
-        Runtime::GpuUpload => {
-            super::gpu::upload(place(Runtime::GpuWriteAll), place(Runtime::GpuReadAll))
-        }
-        Runtime::GpuDownload => {
-            super::gpu::download(place(Runtime::GpuWriteAll), place(Runtime::GpuReadAll))
-        }
-        Runtime::GpuFree => {
-            super::gpu::free(place(Runtime::GpuWriteAll), place(Runtime::GpuReadAll))
-        }
-        Runtime::GpuDispatch => {
-            super::gpu::dispatch(place(Runtime::GpuWriteAll), place(Runtime::GpuReadAll))
-        }
+        Runtime::GpuUpload => super::gpu::upload(
+            place(Runtime::GpuEnabled),
+            place(Runtime::GpuWriteAll),
+            place(Runtime::GpuReadAll),
+        ),
+        Runtime::GpuDownload => super::gpu::download(
+            place(Runtime::GpuEnabled),
+            place(Runtime::GpuWriteAll),
+            place(Runtime::GpuReadAll),
+        ),
+        Runtime::GpuFree => super::gpu::free(
+            place(Runtime::GpuEnabled),
+            place(Runtime::GpuWriteAll),
+            place(Runtime::GpuReadAll),
+        ),
+        Runtime::GpuDispatch => super::gpu::dispatch(
+            place(Runtime::GpuEnabled),
+            place(Runtime::GpuWriteAll),
+            place(Runtime::GpuReadAll),
+        ),
     }
 }
 
