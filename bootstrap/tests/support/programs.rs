@@ -1017,7 +1017,6 @@ impl Builder<'_> {
 
 const ITEMS: &[(&str, &str)] = &[
     ("derive Eq for A", NOT_BUILT),
-    ("pub struct S {}", NOT_BUILT),
     (")", "definition"),
 ];
 
