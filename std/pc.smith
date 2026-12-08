@@ -1,0 +1,237 @@
+use std.nn (Linear, init_linear, tanh)
+use std.random (Key, split)
+
+// Local Hebbian synaptic potentiation `dW[r, c] = y[r] * x[c]` with zero bias delta.
+pub fn hebbian[i: Nat, o: Nat](x: [i]f32, y: [o]f32) -> Linear[i, o] {
+  Linear(
+    weight: for r, c { y[r] * x[c] },
+    bias: for _ { 0.0 },
+  )
+}
+
+// Local Oja's rule synaptic update `dW[r, c] = y[r] * x[c] - y[r] * y[r] * W[r, c]`
+// with zero bias delta. Keeps weight rows normalized and converges to the
+// principal eigenvector direction without weight blowup.
+pub fn oja[i: Nat, o: Nat](layer: Linear[i, o], x: [i]f32, y: [o]f32) -> Linear[i, o] {
+  Linear(
+    weight: for r, c { y[r] * x[c] - y[r] * y[r] * layer.weight[r, c] },
+    bias: for _ { 0.0 },
+  )
+}
+
+// Applies one local Hebbian ascent step `W <- W + lr * hebbian(x, y)`.
+pub fn hebbian_step[i: Nat, o: Nat](
+  layer: Linear[i, o],
+  x: [i]f32,
+  y: [o]f32,
+  lr: f32,
+) -> Linear[i, o] {
+  dw = hebbian(x, y)
+  Linear(
+    weight: for r, c { layer.weight[r, c] + lr * dw.weight[r, c] },
+    bias: layer.bias,
+  )
+}
+
+// Applies one local Oja's rule ascent step `W <- W + lr * oja(layer, x, y)`.
+pub fn oja_step[i: Nat, o: Nat](
+  layer: Linear[i, o],
+  x: [i]f32,
+  y: [o]f32,
+  lr: f32,
+) -> Linear[i, o] {
+  dw = oja(layer, x, y)
+  Linear(
+    weight: for r, c { layer.weight[r, c] + lr * dw.weight[r, c] },
+    bias: layer.bias,
+  )
+}
+
+// Local prediction error `target - pred`.
+pub fn error[n: Nat](pred: [n]f32, target: [n]f32) -> [n]f32 {
+  for k { target[k] - pred[k] }
+}
+
+// Local squared prediction error energy `0.5 * sum((target - pred)^2)`.
+pub fn energy[n: Nat](pred: [n]f32, target: [n]f32) -> f32 {
+  0.5 * sum(for k { (target[k] - pred[k]) ^ 2 })
+}
+
+// Local energy gradient `dE/d(layer)` for a `Linear[i, o]` layer given
+// pre-synaptic activity `pre` and post-synaptic prediction error `err = target - pred`.
+// Compatible directly with `std.optim` (`sgd_step`, `sgd_update`, `adam_update`).
+pub fn local_grad[i: Nat, o: Nat](pre: [i]f32, err: [o]f32) -> Linear[i, o] {
+  Linear(
+    weight: for r, c { -(err[r] * pre[c]) },
+    bias: for r { -(err[r]) },
+  )
+}
+
+// Projects a layer's prediction error back to its pre-synaptic neighbor (`W^T @ err`).
+pub fn propagate_error[i: Nat, o: Nat](layer: Linear[i, o], err: [o]f32) -> [i]f32 {
+  for c { sum(for r { layer.weight[r, c] * err[r] }) }
+}
+
+// A fixed-size two-layer predictive coding network (`i -> h -> o`).
+pub struct PcNet[i: Nat, h: Nat, o: Nat] {
+  pub w1: [h, i]f32
+  pub b1: [h]f32
+  pub w2: [o, h]f32
+  pub b2: [o]f32
+}
+
+// Persistent latent activity state for a two-layer predictive coding network.
+pub struct PcState[h: Nat, o: Nat] {
+  pub hidden: [h]f32
+  pub pred: [o]f32
+}
+
+// Deterministically initializes a `PcNet[i, h, o]` from a `std.random.Key`.
+pub fn init_pc_net[i: Pos, h: Pos, o: Nat](key: take Key) -> PcNet[i, h, o] {
+  (k1, k2) = split(take key)
+  l1: Linear[i, h] = init_linear(take k1)
+  l2: Linear[h, o] = init_linear(take k2)
+  PcNet(
+    w1: l1.weight,
+    b1: l1.bias,
+    w2: l2.weight,
+    b2: l2.bias,
+  )
+}
+
+fn affine[i: Nat, o: Nat](w: [o, i]f32, b: [o]f32, x: [i]f32) -> [o]f32 {
+  for r { sum(for c { w[r, c] * x[c] }) + b[r] }
+}
+
+fn mat_t_vec[i: Nat, o: Nat](w: [o, i]f32, err: [o]f32) -> [i]f32 {
+  for c { sum(for r { w[r, c] * err[r] }) }
+}
+
+// Runs a standard forward pass `w2 @ tanh(w1 @ input + b1) + b2` through a `PcNet`.
+pub fn forward[i: Nat, h: Nat, o: Nat](model: PcNet[i, h, o], input: [i]f32) -> [o]f32 {
+  h0 = affine(model.w1, model.b1, input)
+  h1 = for k { tanh(h0[k]) }
+  affine(model.w2, model.b2, h1)
+}
+
+// Initializes `PcState` at the forward equilibrium (`e1 = 0`) for `input`.
+pub fn init_state[i: Nat, h: Nat, o: Nat](
+  model: PcNet[i, h, o],
+  input: [i]f32,
+) -> PcState[h, o] {
+  h0 = affine(model.w1, model.b1, input)
+  h_act = for k { tanh(h0[k]) }
+  pred = affine(model.w2, model.b2, h_act)
+  PcState(hidden: h0, pred: pred)
+}
+
+// Total local variational free energy `energy(l1(input), state.hidden) + energy(l2(tanh(state.hidden)), target)`.
+pub fn total_energy[i: Nat, h: Nat, o: Nat](
+  model: PcNet[i, h, o],
+  state: PcState[h, o],
+  input: [i]f32,
+  target: [o]f32,
+) -> f32 {
+  mu1 = affine(model.w1, model.b1, input)
+  h_state = state.hidden
+  h_act = for k { tanh(h_state[k]) }
+  mu2 = affine(model.w2, model.b2, h_act)
+  energy(mu1, h_state) + energy(mu2, target)
+}
+
+// Continuous Incremental Predictive Coding (iPC) tick: updates both latent
+// activities `state` (at fast rate `x_lr`) and model weights `model` (at slow
+// rate `w_lr`) simultaneously in a single local pass with no global backprop
+// and no pause between inference and learning. Pass `w_lr: 0.0` for pure
+// inference. Returns the total local prediction error energy before the step.
+pub fn tick[i: Nat, h: Nat, o: Nat](
+  state: mut PcState[h, o],
+  model: mut PcNet[i, h, o],
+  input: [i]f32,
+  target: [o]f32,
+  x_lr: f32,
+  w_lr: f32,
+) -> f32 {
+  w1 = model.w1
+  b1 = model.b1
+  w2 = model.w2
+  b2 = model.b2
+  mu1 = affine(w1, b1, input)
+  h_state = state.hidden
+  e1 = error(mu1, h_state)
+  h_act = for k { tanh(h_state[k]) }
+  mu2 = affine(w2, b2, h_act)
+  e2 = error(mu2, target)
+  e_total = energy(mu1, h_state) + energy(mu2, target)
+
+  back_e = mat_t_vec(w2, e2)
+  next_hidden = for k {
+    h_state[k] - x_lr * (e1[k] - (1.0 - h_act[k] * h_act[k]) * back_e[k])
+  }
+
+  new_w1 = for r, c { w1[r, c] + w_lr * e1[r] * input[c] }
+  new_b1 = for r { b1[r] + w_lr * e1[r] }
+  new_w2 = for r, c { w2[r, c] + w_lr * e2[r] * h_act[c] }
+  new_b2 = for r { b2[r] + w_lr * e2[r] }
+  model.w1 = new_w1
+  model.b1 = new_b1
+  model.w2 = new_w2
+  model.b2 = new_b2
+
+  next_act = for k { tanh(next_hidden[k]) }
+  state.hidden = next_hidden
+  state.pred = affine(new_w2, new_b2, next_act)
+  e_total
+}
+
+// Settle-then-update inference: holds `model` fixed and iteratively relaxes
+// latent activities `steps` times to minimize `total_energy`.
+pub fn infer[i: Nat, h: Nat, o: Nat](
+  model: PcNet[i, h, o],
+  input: [i]f32,
+  target: [o]f32,
+  steps: Nat,
+  x_lr: f32,
+) -> PcState[h, o] {
+  mu1 = affine(model.w1, model.b1, input)
+  mut hidden = mu1
+  loop _ in 0..steps {
+    h_cur = hidden
+    e1 = error(mu1, h_cur)
+    h_act = for k { tanh(h_cur[k]) }
+    mu2 = affine(model.w2, model.b2, h_act)
+    e2 = error(mu2, target)
+    back_e = mat_t_vec(model.w2, e2)
+    hidden = for k {
+      h_cur[k] - x_lr * (e1[k] - (1.0 - h_act[k] * h_act[k]) * back_e[k])
+    }
+  }
+  h_final = hidden
+  final_act = for k { tanh(h_final[k]) }
+  PcState(hidden: h_final, pred: affine(model.w2, model.b2, final_act))
+}
+
+// Computes purely local per-layer weight energy gradients `dE/d(model)` from a
+// settled `PcState` (no global backprop). Returns a `PcNet[i, h, o]` usable
+// directly with `std.optim` (`sgd_step`, `sgd_update`, `adam_update`).
+pub fn updates[i: Nat, h: Nat, o: Nat](
+  model: PcNet[i, h, o],
+  state: PcState[h, o],
+  input: [i]f32,
+  target: [o]f32,
+) -> PcNet[i, h, o] {
+  mu1 = affine(model.w1, model.b1, input)
+  h_state = state.hidden
+  e1 = error(mu1, h_state)
+  h_act = for k { tanh(h_state[k]) }
+  mu2 = affine(model.w2, model.b2, h_act)
+  e2 = error(mu2, target)
+  g1 = local_grad(input, e1)
+  g2 = local_grad(h_act, e2)
+  PcNet(
+    w1: g1.weight,
+    b1: g1.bias,
+    w2: g2.weight,
+    b2: g2.bias,
+  )
+}
