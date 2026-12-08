@@ -7,7 +7,7 @@ built:
   - "the entry, `main.smith` or a named file, and the name of the executable"
   - "the folder the command ran in as the root, whose files are the modules, named by their paths; not a `project.smith` above it, which only a task finds"
   - "`project.smith` with `package = Package(name: \"calc\")` (or `package: Package = Package(name: \"calc\")`), whose name the executable of a task takes, and whose public functions are the tasks"
-  - "`smith new [--web | --mcp | --native | --cli | --ml | --os] <dir>`, creating `project.smith`, `main.smith`, `main_test.smith`, and the template's module in a new or empty folder"
+  - "`smith new [--web | --mcp | --native | --cli | --ml | --os] <dir>`, creating `project.smith`, `main.smith`, and `main_test.smith` in a new or empty folder"
   - "`*_test.smith` and `project.smith` importing `pub` items from `main.smith`"
 ---
 

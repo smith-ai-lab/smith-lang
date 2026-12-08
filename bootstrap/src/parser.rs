@@ -881,7 +881,7 @@ fn parse_file(
             && (library
                 || matches!(
                     p.peek(1),
-                    Tok::Keyword("fn" | "struct" | "enum" | "trait" | "effect")
+                    Tok::Keyword("fn" | "struct" | "enum" | "trait" | "effect" | "effects")
                 )
                 || pub_type
                 || pub_value)
