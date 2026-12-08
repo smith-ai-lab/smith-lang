@@ -1,0 +1,43 @@
+use main (GreetArgs, parse_args, run_cli)
+use std.cli (Cli)
+use std.test (Failed, expect)
+use std.text (contains)
+
+fn test_parse_defaults_and_flags() -> Result[(), Failed] <Alloc> {
+  got = match parse_args(["--name", "Ada"]) {
+    .ok(cfg) { cfg }
+    .err(_e) { GreetArgs(name: "") }
+  }
+  try expect { got.name == "Ada" }
+  try expect { got.greeting == "Hello" }
+  try expect { got.count == 1 }
+  try expect { got.loud == false }
+
+  rendered = run_cli(["--name=Smith", "--greeting", "Hi", "--count=3", "--loud"])
+  expect { rendered == "Hi, Smith! (x3)" }
+}
+
+fn test_help_renders_doc_comments() -> Result[(), Failed] <Alloc> {
+  help_text = match parse_args(["--help"]) {
+    .err(.help(t)) { t }
+    _ { "" }
+  }
+  try expect { help_text == Cli[GreetArgs].help("greet") }
+  try expect { contains(help_text, "greet") }
+  try expect { contains(help_text, "Person or group to greet.") }
+  expect { contains(help_text, "--count") }
+}
+
+fn test_errors_for_missing_and_unknown_flags() -> Result[(), Failed] <Alloc> {
+  missing = match parse_args([]) {
+    .err(.missing_required(_)) { true }
+    _ { false }
+  }
+  try expect { missing }
+
+  unknown = match parse_args(["--name", "Ada", "--bogus"]) {
+    .err(.unknown_flag(_)) { true }
+    _ { false }
+  }
+  expect { unknown }
+}

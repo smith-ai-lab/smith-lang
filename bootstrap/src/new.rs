@@ -172,18 +172,16 @@ fn default_files(name: &str) -> Vec<(&'static str, String)> {
 package = Package(name: "{name}")
 "#
     );
-    let greeting = r#"pub fn greeting() -> str { "hello world" }
-"#
-    .to_string();
-    let main = r#"use greeting (greeting)
-use std.console (Console, print)
+    let main = r#"use std.console (Console, print)
+
+pub fn greeting() -> str { "hello world" }
 
 fn main() <Console> {
   print(greeting())
 }
 "#
     .to_string();
-    let test = r#"use greeting (greeting)
+    let test = r#"use main (greeting)
 use std.test (Failed, expect)
 
 fn test_greeting() -> Result[(), Failed] {
@@ -193,7 +191,6 @@ fn test_greeting() -> Result[(), Failed] {
     .to_string();
     vec![
         ("project.smith", project),
-        ("greeting.smith", greeting),
         ("main.smith", main),
         ("main_test.smith", test),
     ]
@@ -201,7 +198,7 @@ fn test_greeting() -> Result[(), Failed] {
 
 fn web_files(name: &str) -> Vec<(&'static str, String)> {
     let project = format!(
-        r#"use notes (app)
+        r#"use main (app)
 use std.fs (Fs)
 use std.http (listen)
 use std.net (Net)
@@ -218,14 +215,12 @@ pub fn serve(port: 1..65536 = 8080) <Fs, Net, Alloc, Diverge> {{
 }}
 "#
     );
-    let notes = format!(
-        r#"use std.console (Console)
+    let main = format!(
+        r#"use std.fs (Fs)
 use std.html (Html, a, article, body, h1, h2, head, html, li, link, p, render, text, title, ul)
-use std.http (BadRequest, HeadersOnly, Http, NotFound, Respond, Response, WithBody, get, post, routes)
-use std.json (RawJson, raw_text)
-use std.list (copy)
-use std.mcp (Messages, mcp, stdio, tool)
-use std.message (bytes, header_value)
+use std.http (BadRequest, Http, NotFound, at, get, listen, post, routes)
+use std.mcp (mcp, tool)
+use std.net (Net)
 use std.sql
 use std.sql (Sql)
 
@@ -245,25 +240,6 @@ pub struct NewNote {{
   pub title: str
   // Body text of the note.
   pub body: str
-}}
-
-struct McpReply {{
-  body: str
-  has_body: bool
-}}
-
-impl Respond[McpReply] {{
-  fn respond(value: McpReply) -> Response <Alloc> {{
-    if value.has_body {{
-      Response.with_body(WithBody(
-        status: 200,
-        headers: [],
-        body: bytes(copy(value.body.bytes), header_value("application/json")),
-      ))
-    }} else {{
-      Response.headers_only(HeadersOnly(status: 202, headers: []))
-    }}
-  }}
 }}
 
 pub fn notes_table() -> sql.Table[Note] {{
@@ -351,69 +327,29 @@ pub fn notes_page() -> Html <Sql, Alloc> {{
   }}
 }}
 
-pub fn handle_mcp() <Messages, Sql, Alloc> {{
-  with mcp(name: "{name}", version: "1", instructions: .some("Manage notes stored in SQL."))
-  tool(list_notes)
-  tool(get_note)
-  tool(add_note)
-}}
-
-fn mcp_endpoint(payload: RawJson) -> McpReply <Sql, Alloc> {{
-  msg = raw_text(payload)
-  mut sent = false
-  mut reply = ""
-  mut has_reply = false
-  Console(
-    print: fn(line, _end, to) {{
-      match to {{
-        .stdout {{
-          reply = line
-          has_reply = true
-        }}
-        .stderr {{ }}
-      }}
-    }},
-    input: fn(_prompt) {{
-      if sent {{
-        .none
-      }} else {{
-        sent = true
-        .some(msg)
-      }}
-    }},
-    body: {{
-      with stdio()
-      handle_mcp()
-    }},
-  )
-  McpReply(body: reply, has_body: has_reply)
-}}
-
 pub fn app() <Http, Sql, Alloc> {{
   with routes()
   get("/", notes_page)
   get("/api/notes", list_notes)
   get("/api/notes/:id", get_note)
   post("/api/notes", create_note)
-  post("/mcp", mcp_endpoint)
+  at("/mcp") {{
+    with mcp(name: "{name}", version: "1", instructions: .some("Manage notes stored in SQL."))
+    tool(list_notes)
+    tool(get_note)
+    tool(add_note)
+  }}
+}}
+
+fn main() <Fs, Net, Alloc, Diverge> {{
+  with listen(port: 8080)
+  _ = sql.open("notes.db") {{
+    app()
+  }}
 }}
 "#
     );
-    let main = r#"use notes (app)
-use std.fs (Fs)
-use std.http (listen)
-use std.net (Net)
-use std.sql
-
-fn main() <Fs, Net, Alloc, Diverge> {
-  with listen(port: 8080)
-  _ = sql.open("notes.db") {
-    app()
-  }
-}
-"#
-    .to_string();
-    let test = r#"use notes (Note, app)
+    let test = r#"use main (Note, app)
 use std.deserialize (ReadError)
 use std.http (Http, Request, Response, status_of)
 use std.json (from_json)
@@ -422,7 +358,7 @@ use std.message (Method, content)
 use std.sql
 use std.sql (Sql)
 use std.test (Failed, expect)
-use std.text (from_utf8)
+use std.text (contains, from_utf8)
 
 fn body_of(r: Response) -> str <Alloc> {
   match r {
@@ -448,29 +384,6 @@ fn send_req(method: Method, path: str, body: str) -> (100..600, str) <Sql, Alloc
     body: { app() },
   )
   (status, resp)
-}
-
-fn contains(haystack: str, needle: str) -> bool {
-  if needle.size == 0 {
-    return true
-  }
-  if needle.size > haystack.size {
-    return false
-  }
-  limit = haystack.size - needle.size + 1
-  loop i in 0..limit {
-    mut ok = true
-    loop j in 0..needle.size {
-      if haystack.bytes[i + j] != needle.bytes[j] {
-        ok = false
-        break
-      }
-    }
-    if ok {
-      return true
-    }
-  }
-  false
 }
 
 fn test_web_html_json_sql_and_mcp() -> Result[(), Failed] <Alloc> {
@@ -531,7 +444,6 @@ fn test_web_html_json_sql_and_mcp() -> Result[(), Failed] <Alloc> {
     .to_string();
     vec![
         ("project.smith", project),
-        ("notes.smith", notes),
         ("main.smith", main),
         ("main_test.smith", test),
     ]
@@ -539,7 +451,7 @@ fn test_web_html_json_sql_and_mcp() -> Result[(), Failed] <Alloc> {
 
 fn mcp_files(name: &str) -> Vec<(&'static str, String)> {
     let project = format!(
-        r#"use server (server)
+        r#"use main (serve)
 use std.console (Console)
 use std.mcp (stdio)
 use std.project (Package)
@@ -548,31 +460,31 @@ package = Package(name: "{name}")
 
 pub fn local() <Console, Alloc> {{
   with stdio()
-  server()
+  serve()
 }}
 "#
     );
-    let server = format!(
-        r#"use std.mcp (Messages, mcp, tool)
+    let main = format!(
+        r#"use std.console (Console)
+use std.mcp (Messages, mcp, stdio, tool)
 
 // Adds two whole numbers.
-fn add(
+pub fn add(
   // The first number.
   a: Int,
   // The second number.
   b: Int,
 ) -> Result[Int, str] {{
-  if b > 0 and a > 9223372036854775807 - b {{
-    .err("the sum does not fit")
-  }} else if b < 0 and a < -9223372036854775808 - b {{
+  sum = a + b
+  if sum < -9223372036854775808 or sum > 9223372036854775807 {{
     .err("the sum does not fit")
   }} else {{
-    .ok(a + b)
+    .ok(sum)
   }}
 }}
 
 // Divides one whole number by another.
-fn divide(
+pub fn divide(
   // The number that is divided.
   a: Int,
   // The number it is divided by.
@@ -587,27 +499,23 @@ fn divide(
   }}
 }}
 
-pub fn server() <Messages, Alloc> {{
+pub fn serve() <Messages, Alloc> {{
   with mcp(name: "{name}", version: "1")
   tool(add)
   tool(divide)
 }}
+
+fn main() <Console, Alloc> {{
+  with stdio()
+  serve()
+}}
 "#
     );
-    let main = r#"use server (server)
-use std.console (Console)
-use std.mcp (stdio)
-
-fn main() <Console, Alloc> {
-  with stdio()
-  server()
-}
-"#
-    .to_string();
-    let test = r#"use server (server)
+    let test = r#"use main (serve)
 use std.console (Console)
 use std.mcp (stdio)
 use std.test (Failed, expect)
+use std.text (contains)
 
 fn send_mcp(payload: str) -> str <Alloc> {
   mut sent = false
@@ -629,33 +537,10 @@ fn send_mcp(payload: str) -> str <Alloc> {
     },
     body: {
       with stdio()
-      server()
+      serve()
     },
   )
   reply
-}
-
-fn contains(haystack: str, needle: str) -> bool {
-  if needle.size == 0 {
-    return true
-  }
-  if needle.size > haystack.size {
-    return false
-  }
-  limit = haystack.size - needle.size + 1
-  loop i in 0..limit {
-    mut ok = true
-    loop j in 0..needle.size {
-      if haystack.bytes[i + j] != needle.bytes[j] {
-        ok = false
-        break
-      }
-    }
-    if ok {
-      return true
-    }
-  }
-  false
 }
 
 fn test_mcp_tools_list_and_call() -> Result[(), Failed] <Alloc> {
@@ -679,7 +564,6 @@ fn test_mcp_tools_list_and_call() -> Result[(), Failed] <Alloc> {
     .to_string();
     vec![
         ("project.smith", project),
-        ("server.smith", server),
         ("main.smith", main),
         ("main_test.smith", test),
     ]
@@ -692,7 +576,7 @@ fn native_files(name: &str) -> Vec<(&'static str, String)> {
 package = Package(name: "{name}")
 "#
     );
-    let scene = r#"use std.gpu (Frame, Vec2, Vec3, Vec4, vec2, vec3, vec4)
+    let main = r#"use std.gpu (Frame, Vec2, Vec3, Vec4, vec2, vec3, vec4)
 use std.gpu
 use std.window (Win, Window)
 use std.window
@@ -747,17 +631,13 @@ pub fn run_triangle() <Window, Gpu, Diverge> {
     }
   }
 }
-"#
-    .to_string();
-    let main = r#"use scene (run_triangle)
-use std.window (Window)
 
 fn main() <Window, Gpu, Diverge> {
   run_triangle()
 }
 "#
     .to_string();
-    let test = r#"use scene (run_triangle)
+    let test = r#"use main (run_triangle)
 use std.int (wrapping_add)
 use std.test (Failed, expect)
 use std.window (Event, Win, Window)
@@ -801,7 +681,6 @@ fn test_redraw_renders_and_escape_closes() -> Result[(), Failed] <Gpu, Diverge> 
     .to_string();
     vec![
         ("project.smith", project),
-        ("scene.smith", scene),
         ("main.smith", main),
         ("main_test.smith", test),
     ]
@@ -814,8 +693,10 @@ fn cli_files(name: &str) -> Vec<(&'static str, String)> {
 package = Package(name: "{name}")
 "#
     );
-    let greet = format!(
-        r#"use std.cli (Cli, CliError)
+    let main = format!(
+        r#"use std.cli
+use std.cli (CliError)
+use std.console (Console, print)
 
 // Formats and repeats a greeting message.
 pub struct GreetArgs {{
@@ -830,11 +711,7 @@ pub struct GreetArgs {{
 }}
 
 pub fn parse_args(args: Slice[str]) -> Result[GreetArgs, CliError] <Alloc> {{
-  Cli[GreetArgs].parse(args, program: "{name}")
-}}
-
-pub fn usage() -> str <Alloc> {{
-  Cli[GreetArgs].help("{name}")
+  cli.parse(args, program: "{name}")
 }}
 
 pub fn run_cli(args: Slice[str]) -> str <Alloc> {{
@@ -847,49 +724,20 @@ pub fn run_cli(args: Slice[str]) -> str <Alloc> {{
     .err(e) {{ "error: {{e}}" }}
   }}
 }}
+
+fn main() <Console, Alloc> {{
+  print(run_cli(["--name", "Smith", "--count=3", "--loud"]))
+}}
 "#
     );
-    let main = r#"use greet (run_cli)
-use std.console (Console, print)
-use std.list (freeze)
-
-fn main() <Console, Alloc> {
-  sample: List[str] = ["--name", "Smith", "--count=3", "--loud"]
-  print(run_cli(freeze(take sample)))
-}
-"#
-    .to_string();
     let test = format!(
-        r#"use greet (GreetArgs, parse_args, run_cli, usage)
-use std.list (freeze)
+        r#"use main (GreetArgs, parse_args, run_cli)
+use std.cli (Cli)
 use std.test (Failed, expect)
-
-fn contains(haystack: str, needle: str) -> bool {{
-  if needle.size == 0 {{
-    return true
-  }}
-  if needle.size > haystack.size {{
-    return false
-  }}
-  limit = haystack.size - needle.size + 1
-  loop i in 0..limit {{
-    mut ok = true
-    loop j in 0..needle.size {{
-      if haystack.bytes[i + j] != needle.bytes[j] {{
-        ok = false
-        break
-      }}
-    }}
-    if ok {{
-      return true
-    }}
-  }}
-  false
-}}
+use std.text (contains)
 
 fn test_parse_defaults_and_flags() -> Result[(), Failed] <Alloc> {{
-  minimal: List[str] = ["--name", "Ada"]
-  got = match parse_args(freeze(take minimal)) {{
+  got = match parse_args(["--name", "Ada"]) {{
     .ok(cfg) {{ cfg }}
     .err(_e) {{ GreetArgs(name: "") }}
   }}
@@ -898,33 +746,29 @@ fn test_parse_defaults_and_flags() -> Result[(), Failed] <Alloc> {{
   try expect {{ got.count == 1 }}
   try expect {{ got.loud == false }}
 
-  explicit: List[str] = ["--name=Smith", "--greeting", "Hi", "--count=3", "--loud"]
-  rendered = run_cli(freeze(take explicit))
+  rendered = run_cli(["--name=Smith", "--greeting", "Hi", "--count=3", "--loud"])
   expect {{ rendered == "Hi, Smith! (x3)" }}
 }}
 
 fn test_help_renders_doc_comments() -> Result[(), Failed] <Alloc> {{
-  args: List[str] = ["--help"]
-  help_text = match parse_args(freeze(take args)) {{
+  help_text = match parse_args(["--help"]) {{
     .err(.help(t)) {{ t }}
     _ {{ "" }}
   }}
-  try expect {{ help_text == usage() }}
+  try expect {{ help_text == Cli[GreetArgs].help("{name}") }}
   try expect {{ contains(help_text, "{name}") }}
   try expect {{ contains(help_text, "Person or group to greet.") }}
   expect {{ contains(help_text, "--count") }}
 }}
 
 fn test_errors_for_missing_and_unknown_flags() -> Result[(), Failed] <Alloc> {{
-  empty: List[str] = []
-  missing = match parse_args(freeze(take empty)) {{
+  missing = match parse_args([]) {{
     .err(.missing_required(_)) {{ true }}
     _ {{ false }}
   }}
   try expect {{ missing }}
 
-  unknown_args: List[str] = ["--name", "Ada", "--bogus"]
-  unknown = match parse_args(freeze(take unknown_args)) {{
+  unknown = match parse_args(["--name", "Ada", "--bogus"]) {{
     .err(.unknown_flag(_)) {{ true }}
     _ {{ false }}
   }}
@@ -934,7 +778,6 @@ fn test_errors_for_missing_and_unknown_flags() -> Result[(), Failed] <Alloc> {{
     );
     vec![
         ("project.smith", project),
-        ("greet.smith", greet),
         ("main.smith", main),
         ("main_test.smith", test),
     ]
@@ -947,7 +790,8 @@ fn ml_files(name: &str) -> Vec<(&'static str, String)> {
 package = Package(name: "{name}")
 "#
     );
-    let model = r#"use std.autodiff (value_and_grad)
+    let main = r#"use std.autodiff (value_and_grad)
+use std.console (Console, print)
 
 pub struct Line {
   pub slope: f64
@@ -978,10 +822,6 @@ pub fn fit(xs: [5]f64, ys: [5]f64, lr: f64, steps: Nat) -> (Line, f64) {
   }
   (model, last_loss)
 }
-"#
-    .to_string();
-    let main = r#"use model (fit)
-use std.console (Console, print)
 
 fn main() <Console, Alloc> {
   // True relationship: y = 2.5 * x + 1.0
@@ -992,26 +832,22 @@ fn main() <Console, Alloc> {
 }
 "#
     .to_string();
-    let test = r#"use model (fit)
+    let test = r#"use main (fit)
+use std.float (abs)
 use std.test (Failed, expect)
-
-fn abs_f64(x: f64) -> f64 {
-  if x < 0.0 { -x } else { x }
-}
 
 fn test_gradient_descent_converges() -> Result[(), Failed] {
   xs: [5]f64 = [0.0, 1.0, 2.0, 3.0, 4.0]
   ys: [5]f64 = [1.0, 3.5, 6.0, 8.5, 11.0]
   (line, loss) = fit(xs, ys, 0.05, 500)
-  try expect { abs_f64(line.slope - 2.5) < 0.001 }
-  try expect { abs_f64(line.intercept - 1.0) < 0.001 }
+  try expect { abs(line.slope - 2.5) < 0.001 }
+  try expect { abs(line.intercept - 1.0) < 0.001 }
   expect { loss < 0.0001 }
 }
 "#
     .to_string();
     vec![
         ("project.smith", project),
-        ("model.smith", model),
         ("main.smith", main),
         ("main_test.smith", test),
     ]
@@ -1041,7 +877,7 @@ pub fn boot() -> Result[(), str] <Fs, Process, Alloc> {{
 }}
 "#
     );
-    let uart = r#"use std.hw (Hardware)
+    let main = r#"use std.hw (Hardware)
 use std.hw
 
 pub fn uart_write(msg: str) <Hardware> {
@@ -1049,21 +885,17 @@ pub fn uart_write(msg: str) <Hardware> {
     hw.mmio_write_u8(0x0900_0000, b)
   }
 }
-"#
-    .to_string();
-    let main = r#"use std.hw (Hardware)
-use uart (uart_write)
 
 fn main() <Hardware> {
   uart_write("Hello from Smith OS!\n")
 }
 "#
     .to_string();
-    let test = r#"use std.hw (Hardware)
+    let test = r#"use main (uart_write)
+use std.hw (Hardware)
 use std.list (freeze, push)
 use std.test (Failed, expect)
 use std.text (from_utf8)
-use uart (uart_write)
 
 fn test_uart_writes_exact_bytes_to_pl011() -> Result[(), Failed] <Alloc> {
   mut addrs: List[u64] = []
@@ -1097,7 +929,6 @@ fn test_uart_writes_exact_bytes_to_pl011() -> Result[(), Failed] <Alloc> {
     .to_string();
     vec![
         ("project.smith", project),
-        ("uart.smith", uart),
         ("main.smith", main),
         ("main_test.smith", test),
     ]

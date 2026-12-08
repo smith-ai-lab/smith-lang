@@ -1,8 +1,127 @@
-use notes (app)
 use std.fs (Fs)
-use std.http (listen)
+use std.html (Html, a, article, body, h1, h2, head, html, li, link, p, render, text, title, ul)
+use std.http (BadRequest, Http, NotFound, at, get, listen, post, routes)
+use std.mcp (mcp, tool)
 use std.net (Net)
 use std.sql
+use std.sql (Sql)
+
+// A note stored in SQL and exposed over HTML, JSON, and MCP.
+pub struct Note {
+  // Unique identifier of the note.
+  pub id: Int
+  // Short title of the note.
+  pub title: str
+  // Body text of the note.
+  pub body: str
+}
+
+// Payload for creating a new note over JSON.
+pub struct NewNote {
+  // Short title of the note.
+  pub title: str
+  // Body text of the note.
+  pub body: str
+}
+
+pub fn notes_table() -> sql.Table[Note] {
+  sql.table("notes")
+}
+
+// Lists every stored note in ascending id order.
+pub fn list_notes() -> List[Note] <Sql, Alloc> {
+  res = sql.from(notes_table())
+    |> sql.order_by(.asc) { n -> n.id }
+    |> sql.all()
+  match res {
+    .ok(rows) { rows }
+    .err(_e) { [] }
+  }
+}
+
+// Fetches a single note by its numeric id.
+pub fn get_note(
+  // The numeric id of the note.
+  id: Int,
+) -> Result[Note, NotFound] <Sql, Alloc> {
+  res = sql.from(notes_table())
+    |> sql.where { n -> n.id == id }
+    |> sql.one()
+  match res {
+    .ok(note) { .ok(note) }
+    .err(_e) { .err(NotFound(message: "note {id} not found")) }
+  }
+}
+
+// Creates and persists a new note.
+pub fn add_note(
+  // Short title of the note.
+  title: str,
+  // Body text of the note.
+  body: str,
+) -> Result[Note, BadRequest] <Sql, Alloc> {
+  if title.size == 0 {
+    return .err(BadRequest(message: "title must not be empty"))
+  }
+  existing = list_notes()
+  mut next_id: Int = 1
+  loop n in existing {
+    if n.id >= next_id and n.id < 9223372036854775807 {
+      next_id = n.id + 1
+    }
+  }
+  note = Note(id: next_id, title: title, body: body)
+  match sql.insert(notes_table(), note) {
+    .ok(_count) { .ok(note) }
+    .err(_e) { .err(BadRequest(message: "failed to store note")) }
+  }
+}
+
+pub fn create_note(new: NewNote) -> Result[Note, BadRequest] <Sql, Alloc> {
+  add_note(new.title, new.body)
+}
+
+pub fn notes_page() -> Html <Sql, Alloc> {
+  all = list_notes()
+  render() {
+    html {
+      head {
+        title { text("Smith Notes") }
+      }
+      body {
+        h1 { text("Smith Notes") }
+        p {
+          text("JSON API: ")
+          a(href: link("/api/notes")) { text("/api/notes") }
+        }
+        ul {
+          loop note in all {
+            li {
+              article {
+                h2 { text(note.title) }
+                p { text(note.body) }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn app() <Http, Sql, Alloc> {
+  with routes()
+  get("/", notes_page)
+  get("/api/notes", list_notes)
+  get("/api/notes/:id", get_note)
+  post("/api/notes", create_note)
+  at("/mcp") {
+    with mcp(name: "notes", version: "1", instructions: .some("Manage notes stored in SQL."))
+    tool(list_notes)
+    tool(get_note)
+    tool(add_note)
+  }
+}
 
 fn main() <Fs, Net, Alloc, Diverge> {
   with listen(port: 8080)

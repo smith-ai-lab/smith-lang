@@ -871,15 +871,20 @@ fn parse_file(
         p.skip_newlines();
         let start = p.at;
         let mut public = false;
-        // The file that is built may write `pub` before a function or a type
-        // alias, so a file with `main` can also export them for tests or other
-        // modules.
+        // The file that is built may write `pub` before any item, so a file
+        // with `main` can also export items for tests or other modules.
         let pub_type =
             matches!(p.peek(1), Tok::Ident(w) if w == "type") && matches!(p.peek(2), Tok::Ident(_));
         let pub_value =
             matches!(p.peek(1), Tok::Ident(_)) && matches!(p.peek(2), Tok::Punct(":" | "="));
         if p.tok() == &Tok::Keyword("pub")
-            && (library || p.peek(1) == &Tok::Keyword("fn") || pub_type || pub_value)
+            && (library
+                || matches!(
+                    p.peek(1),
+                    Tok::Keyword("fn" | "struct" | "enum" | "trait" | "effect")
+                )
+                || pub_type
+                || pub_value)
         {
             public = true;
             p.bump();
@@ -1039,16 +1044,6 @@ fn parse_file(
                     .iter()
                     .map(|e: &EffectDef| e.name.clone()),
             );
-        }
-    }
-    if !library {
-        for field in structs.iter().flat_map(|s| &s.fields) {
-            if let Some(pos) = field.public {
-                p.unbuilt.push(Error::unsupported(pos, "`pub`"));
-            }
-        }
-        for pos in effects.iter().flat_map(|e| &e.public).flatten() {
-            p.unbuilt.push(Error::unsupported(*pos, "`pub`"));
         }
     }
     top_values::read_as_calls(&mut functions, &mut p.errors);

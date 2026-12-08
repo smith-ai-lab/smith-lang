@@ -1,5 +1,11 @@
 use std.hw (Hardware)
-use uart (uart_write)
+use std.hw
+
+pub fn uart_write(msg: str) <Hardware> {
+  loop b in msg {
+    hw.mmio_write_u8(0x0900_0000, b)
+  }
+}
 
 fn main() <Hardware> {
   uart_write("Hello from Smith OS!\n")
