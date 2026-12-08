@@ -4,7 +4,7 @@ title: Project
 description: std.project, whose Package, Target, Built, BuildError, and build describe a project and build it from a task.
 status: partial
 built:
-  - "`std.project` with `Target` (`host`, `linux_x64`, `macos_arm64`, `linux_arm64`, `macos_x64`, `windows_x64`, `windows_arm64`, `wasm`, `aarch64_none`), `Package` (`name: str`, `target: Target = .host`), `Built` (`target: Target`, `path: str`, `beside: List[str]`), `BuildError` (`errors: List[str]`, with `Fmt`), and `build(package: Package; target: Target = .host) -> Result[Built, BuildError] <Fs, Alloc>`"
+  - "`std.project` with `Target` (`host`, `linux_x64`, `macos_arm64`, `linux_arm64`, `macos_x64`, `windows_x64`, `windows_arm64`, `wasm`, `aarch64_none`), `Package` (`name: str`, `target: Target = .host`), `Built` (`target: Target`, `path: str`, `beside: List[str]`), `BuildError` (`errors: List[str]`, with `Fmt` and `Convert[BuildError, str]`), and `build(package: Package; target: Target = .host) -> Result[Built, BuildError] <Fs, Alloc>`"
   - "not the `start` parameter of `build`"
 ---
 
@@ -57,3 +57,5 @@ pub fn build(package: Package; target: Target = .host) -> Result[Built, BuildErr
 ```
 
 When `target` is `.host` (the default), `build` uses `package.target` (which resolves to the host target when it is `.host`). Passing any other `Target` case overrides `package.target`.
+
+`BuildError` implements `Fmt` and `Convert[BuildError, str]`, so a task returning `Result[(), str]` can write `kernel = try build(package)` directly.

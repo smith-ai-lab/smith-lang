@@ -55,6 +55,16 @@ impl Fmt[BuildError] {
   }
 }
 
+impl Convert[BuildError, str] {
+  fn convert(a: take BuildError) -> str {
+    if a.errors.size > 0 {
+      a.errors[0]
+    } else {
+      "build failed"
+    }
+  }
+}
+
 fn target_cli_name(target: Target) -> str {
   match target {
     .host { "host" }
@@ -381,9 +391,91 @@ fn build_candidates(program: str, env_buf: List[Byte]) -> (List[Byte], List[u64]
   (cand_buf, offsets)
 }
 
+fn push_utf8(made: mut List[Byte], point: 0..2097152) <Alloc> {
+  if point < 128 {
+    push(mut made, point)
+  } else if point < 2048 {
+    push(mut made, bit_or(192, shift_right(point, 6)))
+    push(mut made, bit_or(128, bit_and(point, 63)))
+  } else if point < 65536 {
+    push(mut made, bit_or(224, shift_right(point, 12)))
+    push(mut made, bit_or(128, bit_and(shift_right(point, 6), 63)))
+    push(mut made, bit_or(128, bit_and(point, 63)))
+  } else {
+    push(mut made, bit_or(240, shift_right(point, 18)))
+    push(mut made, bit_or(128, bit_and(shift_right(point, 12), 63)))
+    push(mut made, bit_or(128, bit_and(shift_right(point, 6), 63)))
+    push(mut made, bit_or(128, bit_and(point, 63)))
+  }
+}
+
+fn utf16le_to_utf8(bytes: List[Byte]) -> List[Byte] <Alloc> {
+  mut made: List[Byte] = []
+  mut high: 0..65536 = 0
+  mut at: Nat = 0
+  loop _ in 0..bytes.size {
+    if at + 1 >= bytes.size { break }
+    lo: 0..256 = bytes[at]
+    hi: 0..256 = bytes[at + 1]
+    at = at + 2
+    unit: 0..65536 = bit_or(lo, shift_left(hi, 8))
+    if high >= 55296 and high <= 56319 and unit >= 56320 and unit <= 57343 {
+      point: 0..2097152 = 65536 + shift_left(bit_and(high, 1023), 10) + bit_and(unit, 1023)
+      push_utf8(mut made, point)
+      high = 0
+    } else if unit >= 55296 and unit <= 56319 {
+      high = unit
+    } else {
+      high = 0
+      push_utf8(mut made, unit)
+    }
+  }
+  made
+}
+
+fn find_smith_bin_windows() -> str <Alloc> {
+  mut name_utf8: List[Byte] = []
+  raw_name = "SMITH_BIN"
+  loop i in 0..raw_name.size {
+    push(mut name_utf8, raw_name[i])
+  }
+  wide_name = utf8_to_utf16le(name_utf8)
+  buf: List[Byte] = __reserve(8192)
+  got = __system(42, wide_name, buf, 4096, 0, 0, 0)
+  if wide_name.size == 0 or got <= 0 or got >= 4096 {
+    return "smith"
+  }
+  sized = __sized(take buf, count(wrapping_add(got, got)))
+  utf8 = utf16le_to_utf8(sized)
+  match from_utf8(freeze(take utf8)) {
+    .ok(text) {
+      if text.size == 0 { "smith" } else { text }
+    }
+    .err(_e) { "smith" }
+  }
+}
+
+fn find_smith_bin_macos() -> str <Alloc> {
+  mut name: List[Byte] = []
+  push_cstr(mut name, "SMITH_BIN")
+  buf: List[Byte] = __reserve(4096)
+  got = __system(42, name, buf, 4096, 0, 0, 0)
+  if name.size == 0 or got <= 0 {
+    return "smith"
+  }
+  sized = __sized(take buf, count(got))
+  match from_utf8(freeze(take sized)) {
+    .ok(text) {
+      if text.size == 0 { "smith" } else { text }
+    }
+    .err(_e) { "smith" }
+  }
+}
+
 fn spawn_smith_windows(args: Slice[str]) -> Result[i64, str] <Alloc> {
+  program = find_smith_bin_windows()
   mut cmd: List[Byte] = []
-  append_win_arg(mut cmd, "smith")
+  append_win_arg(mut cmd, program)
   loop i in 0..args.size {
     push(mut cmd, 32)
     append_win_arg(mut cmd, args[i])
@@ -391,14 +483,15 @@ fn spawn_smith_windows(args: Slice[str]) -> Result[i64, str] <Alloc> {
   wide = utf8_to_utf16le(cmd)
   res = __system(32, wide, 0, 0, 0, 0, 0)
   if res < 0 {
-    .err("failed to run smith (error {wrapping_sub(0, res)})")
+    .err("{program}: failed to run smith (error {wrapping_sub(0, res)})")
   } else {
     .ok(res)
   }
 }
 
 fn spawn_smith_macos(args: Slice[str]) -> Result[i64, str] <Alloc> {
-  (arg_buf, offsets) = build_arg_buf_and_offsets("smith", args)
+  program = find_smith_bin_macos()
+  (arg_buf, offsets) = build_arg_buf_and_offsets(program, args)
   base: u64 = __address_of(arg_buf)
   argv = build_ptr_array(base, offsets)
   res = __system(32, arg_buf, argv, 0, 0, 0, 0)
@@ -406,7 +499,7 @@ fn spawn_smith_macos(args: Slice[str]) -> Result[i64, str] <Alloc> {
     return .err("internal argument buffer error")
   }
   if res < 0 {
-    .err("failed to run smith (error {wrapping_sub(0, res)})")
+    .err("{program}: failed to run smith (error {wrapping_sub(0, res)})")
   } else {
     sig = bit_and(res, 127)
     if sig == 0 {
@@ -549,8 +642,8 @@ pub fn build(package: Package; target: Target = .host) -> Result[Built, BuildErr
   }
   report = match read_text(report_path) {
     .ok(text) { text }
-    .err(_e) {
-      return .err(BuildError(errors: ["smith build exited with {code} without writing a build report"]))
+    .err(e) {
+      return .err(BuildError(errors: ["smith build exited with {code} without writing a build report ({e})"]))
     }
   }
   mut lines: List[str] = []

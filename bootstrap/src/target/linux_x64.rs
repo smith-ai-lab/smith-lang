@@ -139,6 +139,7 @@ impl System for Linux {
             | Raw::FetchSend
             | Raw::FetchTake
             | Raw::ProcessRun
+            | Raw::ProcessEnv
             | Raw::GpuGetenv => {
                 // Linux has no `kqueue`, and no host that makes a request, and what is built
                 // for them is never run there.

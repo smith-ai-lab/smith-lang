@@ -537,6 +537,10 @@ pub enum Raw {
     ProcessWrite,
     /// Linux `close(fd)` for `std.process`.
     ProcessClose,
+    /// Reads an environment variable into a caller-supplied buffer.
+    /// On macOS: `getenv(name_cstr)` copied into `(out_buf, out_cap)`, returning bytes copied.
+    /// On Windows: `GetEnvironmentVariableW(name_utf16, out_buf, out_cap_wchars)`, returning WCHARs written.
+    ProcessEnv,
     /// `read(fd, buf, count)` on the GPU compute runtime channel (returns `-38`
     /// where no GPU channel is available, triggering clean CPU fallback).
     GpuRead,
@@ -1551,6 +1555,7 @@ impl Program {
                             | Raw::ProcessRead
                             | Raw::ProcessWrite
                             | Raw::ProcessClose
+                            | Raw::ProcessEnv
                     ),
                     ..
                 }

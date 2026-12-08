@@ -5,9 +5,9 @@
 use super::Part;
 use super::pe::{
     self, ACCEPT, BIND, CLOSE_HANDLE, CLOSE_SOCKET, CONNECT, CREATE_FILE, CREATE_PROCESS,
-    EXIT_PROCESS, GET_COMMAND_LINE, GET_EXIT_CODE_PROCESS, GET_FILE_SIZE, GET_LAST_ERROR,
-    GET_SOCK_NAME, GET_STD_HANDLE, LISTEN, MEM_COMMIT_RESERVE, MOST_PER_WRITE, Machine,
-    PAGE_READWRITE, READ_FILE, RECV_FROM, SEND_TO, SET_SOCK_OPT, SOCKET, STD_ERROR_HANDLE,
+    EXIT_PROCESS, GET_COMMAND_LINE, GET_ENVIRONMENT_VARIABLE, GET_EXIT_CODE_PROCESS, GET_FILE_SIZE,
+    GET_LAST_ERROR, GET_SOCK_NAME, GET_STD_HANDLE, LISTEN, MEM_COMMIT_RESERVE, MOST_PER_WRITE,
+    Machine, PAGE_READWRITE, READ_FILE, RECV_FROM, SEND_TO, SET_SOCK_OPT, SOCKET, STD_ERROR_HANDLE,
     STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, VIRTUAL_ALLOC, WAIT_FOR_SINGLE_OBJECT, WRITE_FILE,
     WSA_GET_LAST_ERROR, WSA_STARTUP, process_prng, socket_slot,
 };
@@ -265,6 +265,14 @@ impl<const READS: bool, const NET: bool, const FILES: bool, const PROCESS: bool>
             refused(asm, &[]);
             asm.bind(done);
             asm.release_stack(224);
+            return;
+        }
+        if PROCESS && call == Raw::ProcessEnv {
+            // RDI = name_utf16, RSI = out_buf, RDX = out_cap_wchars
+            asm.mov(R8, RDX);
+            asm.mov(RCX, RDI);
+            asm.mov(RDX, RSI);
+            asm.call_slot(GET_ENVIRONMENT_VARIABLE);
             return;
         }
         if FILES && files_call(asm, call) {
