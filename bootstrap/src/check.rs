@@ -5894,9 +5894,18 @@ struct Module<'a> {
     entry_aliased: Vec<(String, String)>,
     /// The number the module's places are at, as `STEP` says.
     number: usize,
+    /// Whether `values::module_alone` stripped whole-number-generic items from
+    /// this standard-library module while checking a program (not whole-library).
+    stripped_std: bool,
     /// Per-process cache for this module when it is an unmodified built-in
     /// embedded `std/` module.
     cached: Option<&'static CachedStdModule>,
+}
+
+impl Module<'_> {
+    fn skip_unused_imports(&self) -> bool {
+        self.pieces.is_some() || self.stripped_std
+    }
 }
 
 impl Module<'_> {
@@ -6125,6 +6134,7 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
             items = names;
             made = Some((tokens, errors));
         }
+        let stripped_std = standard && !self.whole && made.is_some();
         if standard && !self.whole && made.is_none() {
             if let Some(std_idx) = builtin_std {
                 if let Some(cached) = cached_std_module(std_idx) {
@@ -6253,6 +6263,7 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
             entry_imported: Vec::new(),
             entry_aliased: Vec::new(),
             number,
+            stripped_std,
             cached: None,
         };
         self.open_module(module)
@@ -6364,6 +6375,7 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
             entry_imported: Vec::new(),
             entry_aliased: Vec::new(),
             number,
+            stripped_std: false,
             cached,
         };
         self.open_module(module)
@@ -6373,13 +6385,13 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
     /// while it is open, so that a module that reaches itself again is told.
     fn open_module(&mut self, module: Module<'a>) -> Option<usize> {
         let name = module.name.clone();
-        let divided = module.pieces.is_some();
+        let skip_unused = module.skip_unused_imports();
         let slot = self.read.len();
         self.read.push(module);
         self.by_name.insert(name.clone(), Some(slot));
         self.open.push(name);
         let uses = self.read[slot].file.uses.clone();
-        if divided {
+        if skip_unused {
             // Nothing in a module of the standard library is wrong, and
             // what it writes is not looked for.
             let written: HashSet<String> = uses
@@ -6615,7 +6627,7 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
                             // a module it imports is not found to be unused.
                             let divided = matches!(
                                 reader,
-                                Reader::Module(of) if self.read[of].pieces.is_some()
+                                Reader::Module(of) if self.read[of].skip_unused_imports()
                             );
                             if !divided && !qualified.iter().any(|q| q.written.0 == called) {
                                 let fix = match grouped_name {

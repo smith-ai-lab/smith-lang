@@ -30,11 +30,37 @@ fn sgd_step_leaf_f32(p: f32, g: f32, lr: f32) -> f32 {
   p - lr * g
 }
 
+fn sgd_vel_leaf_f32(p: f32, g: f32, v: f32, momentum: f32, wd: f32) -> f32 {
+  momentum * v + g + wd * p
+}
+
 fn sgd_leaf_f32(p: f32, g: f32, v: f32, lr: f32, momentum: f32, wd: f32) -> (f32, f32) {
-  eff_g = g + wd * p
-  nv = momentum * v + eff_g
-  np = p - lr * nv
+  nv = sgd_vel_leaf_f32(p, g, v, momentum, wd)
+  np = sgd_step_leaf_f32(p, nv, lr)
   (nv, np)
+}
+
+fn adam_m_leaf_f32(m: f32, g: f32, b1: f32) -> f32 {
+  b1 * m + (1.0 - b1) * g
+}
+
+fn adam_v_leaf_f32(v: f32, g: f32, b2: f32) -> f32 {
+  b2 * v + (1.0 - b2) * g * g
+}
+
+fn adam_p_leaf_f32(
+  p: f32,
+  nm: f32,
+  nv: f32,
+  lr: f32,
+  eps: f32,
+  wd: f32,
+  bc1: f32,
+  bc2: f32,
+) -> f32 {
+  m_hat = nm / bc1
+  v_hat = nv / bc2
+  p - lr * (m_hat / (sqrt(v_hat) + eps) + wd * p)
 }
 
 fn adam_leaf_f32(
@@ -50,11 +76,9 @@ fn adam_leaf_f32(
   bc1: f32,
   bc2: f32,
 ) -> (f32, f32, f32) {
-  nm = b1 * m + (1.0 - b1) * g
-  nv = b2 * v + (1.0 - b2) * g * g
-  m_hat = nm / bc1
-  v_hat = nv / bc2
-  np = p - lr * (m_hat / (sqrt(v_hat) + eps) + wd * p)
+  nm = adam_m_leaf_f32(m, g, b1)
+  nv = adam_v_leaf_f32(v, g, b2)
+  np = adam_p_leaf_f32(p, nm, nv, lr, eps, wd, bc1, bc2)
   (nm, nv, np)
 }
 
@@ -91,7 +115,15 @@ fn wrap_binds(binds: List[OptBind], body: Code[()]) -> Code[()] {
   acc
 }
 
-fn build_zeros_ty(ty: str, ctx: Code[()], fuel: Nat) -> Code[()]
+fn make_idx_vars(names: List[str], _ctx: Code[()]) -> List[Code[()]] {
+  mut idxs: List[Code[()]] = []
+  loop k in 0..names.size {
+    push(mut idxs, __code_var(names[k]))
+  }
+  idxs
+}
+
+fn build_zeros_ty(ty: str, ctx: Code[()], gen: mut OptGen, fuel: Nat) -> Code[()]
   decreases fuel
 {
   if fuel == 0 {
@@ -105,10 +137,21 @@ fn build_zeros_ty(ty: str, ctx: Code[()], fuel: Nat) -> Code[()]
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
     if dims.size == 1 {
+      ek = __code_type_kind(elem_ty)
+      if ek == "f32" or ek == "f64" {
+        mut idx_names: List[str] = []
+        i0 = fresh_name(mut gen, ctx)
+        push(mut idx_names, i0)
+        for_code = __code_for(idx_names, __code_lit_float("0.0"))
+        zname = fresh_name(mut gen, ctx)
+        push(mut gen.binds, .typed((zname, ty, for_code)))
+        return __code_var(zname)
+      }
       n = dims[0]
       mut elems: List[Code[()]] = []
       loop _ in 0..n {
-        push(mut elems, build_zeros_ty(elem_ty, ctx, fuel - 1))
+        ze = build_zeros_ty(elem_ty, ctx, mut gen, fuel - 1)
+        push(mut elems, ze)
       }
       return __code_array(elems)
     }
@@ -117,13 +160,26 @@ fn build_zeros_ty(ty: str, ctx: Code[()], fuel: Nat) -> Code[()]
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
     if dims.size == 2 {
+      ek = __code_type_kind(elem_ty)
+      if ek == "f32" or ek == "f64" {
+        mut idx_names: List[str] = []
+        r0 = fresh_name(mut gen, ctx)
+        c0 = fresh_name(mut gen, ctx)
+        push(mut idx_names, r0)
+        push(mut idx_names, c0)
+        for_code = __code_for(idx_names, __code_lit_float("0.0"))
+        zname = fresh_name(mut gen, ctx)
+        push(mut gen.binds, .typed((zname, ty, for_code)))
+        return __code_var(zname)
+      }
       rows = dims[0]
       cols = dims[1]
       mut row_codes: List[Code[()]] = []
       loop _ in 0..rows {
         mut col_codes: List[Code[()]] = []
         loop _ in 0..cols {
-          push(mut col_codes, build_zeros_ty(elem_ty, ctx, fuel - 1))
+          ze = build_zeros_ty(elem_ty, ctx, mut gen, fuel - 1)
+          push(mut col_codes, ze)
         }
         push(mut row_codes, __code_array(col_codes))
       }
@@ -136,7 +192,8 @@ fn build_zeros_ty(ty: str, ctx: Code[()], fuel: Nat) -> Code[()]
     mut pairs: List[(str, Code[()])] = []
     loop i in 0..fields.size {
       (fname, fty) = fields[i]
-      push(mut pairs, (fname, build_zeros_ty(fty, ctx, fuel - 1)))
+      zf = build_zeros_ty(fty, ctx, mut gen, fuel - 1)
+      push(mut pairs, (fname, zf))
     }
     return __code_struct(sname, pairs)
   }
@@ -145,7 +202,8 @@ fn build_zeros_ty(ty: str, ctx: Code[()], fuel: Nat) -> Code[()]
     mut elems: List[Code[()]] = []
     loop i in 0..fields.size {
       (_, fty) = fields[i]
-      push(mut elems, build_zeros_ty(fty, ctx, fuel - 1))
+      ze = build_zeros_ty(fty, ctx, mut gen, fuel - 1)
+      push(mut elems, ze)
     }
     return __code_tuple(elems)
   }
@@ -156,7 +214,9 @@ fn build_zeros_ty(ty: str, ctx: Code[()], fuel: Nat) -> Code[()]
 pub fn zeros_like[M](model: Code[M]) -> Code[M] {
   mc = __code_cast(model)
   ty = __code_type(mc)
-  __code_cast(build_zeros_ty(ty, mc, 64))
+  mut gen = OptGen(next_tmp: 0, binds: [])
+  res = build_zeros_ty(ty, mc, mut gen, 64)
+  __code_cast(wrap_binds(gen.binds, res))
 }
 
 fn build_sgd_step_ty(
@@ -184,6 +244,21 @@ fn build_sgd_step_ty(
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
     if dims.size == 1 {
+      if __code_type_kind(elem_ty) == "f32" {
+        mut idx_names: List[str] = []
+        i0 = fresh_name(mut gen, p)
+        push(mut idx_names, i0)
+        pe = __code_index(p, make_idx_vars(idx_names, p))
+        ge = __code_index(g, make_idx_vars(idx_names, g))
+        mut args: List[Code[()]] = []
+        push(mut args, pe)
+        push(mut args, ge)
+        push(mut args, lr)
+        body = __code_call(__code_cast(code { sgd_step_leaf_f32 }), args)
+        out_name = fresh_name(mut gen, p)
+        push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
+        return __code_var(out_name)
+      }
       n = dims[0]
       mut elems: List[Code[()]] = []
       loop i in 0..n {
@@ -203,6 +278,23 @@ fn build_sgd_step_ty(
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
     if dims.size == 2 {
+      if __code_type_kind(elem_ty) == "f32" {
+        mut idx_names: List[str] = []
+        r0 = fresh_name(mut gen, p)
+        c0 = fresh_name(mut gen, p)
+        push(mut idx_names, r0)
+        push(mut idx_names, c0)
+        pe = __code_index(p, make_idx_vars(idx_names, p))
+        ge = __code_index(g, make_idx_vars(idx_names, g))
+        mut args: List[Code[()]] = []
+        push(mut args, pe)
+        push(mut args, ge)
+        push(mut args, lr)
+        body = __code_call(__code_cast(code { sgd_step_leaf_f32 }), args)
+        out_name = fresh_name(mut gen, p)
+        push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
+        return __code_var(out_name)
+      }
       rows = dims[0]
       cols = dims[1]
       mut row_codes: List[Code[()]] = []
@@ -352,6 +444,33 @@ fn build_sgd_update_ty(
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
     if dims.size == 1 {
+      if __code_type_kind(elem_ty) == "f32" {
+        mut v_idx: List[str] = []
+        vi0 = fresh_name(mut gen, p)
+        push(mut v_idx, vi0)
+        mut v_args: List[Code[()]] = []
+        push(mut v_args, __code_index(p, make_idx_vars(v_idx, p)))
+        push(mut v_args, __code_index(g, make_idx_vars(v_idx, g)))
+        push(mut v_args, __code_index(v, make_idx_vars(v_idx, v)))
+        push(mut v_args, momentum)
+        push(mut v_args, wd)
+        v_body = __code_call(__code_cast(code { sgd_vel_leaf_f32 }), v_args)
+        nv_name = fresh_name(mut gen, p)
+        push(mut gen.binds, .typed((nv_name, ty, __code_for(v_idx, v_body))))
+        nv_ref = __code_var(nv_name)
+
+        mut p_idx: List[str] = []
+        pi0 = fresh_name(mut gen, p)
+        push(mut p_idx, pi0)
+        mut p_args: List[Code[()]] = []
+        push(mut p_args, __code_index(p, make_idx_vars(p_idx, p)))
+        push(mut p_args, __code_index(nv_ref, make_idx_vars(p_idx, nv_ref)))
+        push(mut p_args, lr)
+        p_body = __code_call(__code_cast(code { sgd_step_leaf_f32 }), p_args)
+        np_name = fresh_name(mut gen, p)
+        push(mut gen.binds, .typed((np_name, ty, __code_for(p_idx, p_body))))
+        return (nv_ref, __code_var(np_name))
+      }
       n = dims[0]
       mut velems: List[Code[()]] = []
       mut pelems: List[Code[()]] = []
@@ -384,6 +503,37 @@ fn build_sgd_update_ty(
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
     if dims.size == 2 {
+      if __code_type_kind(elem_ty) == "f32" {
+        mut v_idx: List[str] = []
+        vr0 = fresh_name(mut gen, p)
+        vc0 = fresh_name(mut gen, p)
+        push(mut v_idx, vr0)
+        push(mut v_idx, vc0)
+        mut v_args: List[Code[()]] = []
+        push(mut v_args, __code_index(p, make_idx_vars(v_idx, p)))
+        push(mut v_args, __code_index(g, make_idx_vars(v_idx, g)))
+        push(mut v_args, __code_index(v, make_idx_vars(v_idx, v)))
+        push(mut v_args, momentum)
+        push(mut v_args, wd)
+        v_body = __code_call(__code_cast(code { sgd_vel_leaf_f32 }), v_args)
+        nv_name = fresh_name(mut gen, p)
+        push(mut gen.binds, .typed((nv_name, ty, __code_for(v_idx, v_body))))
+        nv_ref = __code_var(nv_name)
+
+        mut p_idx: List[str] = []
+        pr0 = fresh_name(mut gen, p)
+        pc0 = fresh_name(mut gen, p)
+        push(mut p_idx, pr0)
+        push(mut p_idx, pc0)
+        mut p_args: List[Code[()]] = []
+        push(mut p_args, __code_index(p, make_idx_vars(p_idx, p)))
+        push(mut p_args, __code_index(nv_ref, make_idx_vars(p_idx, nv_ref)))
+        push(mut p_args, lr)
+        p_body = __code_call(__code_cast(code { sgd_step_leaf_f32 }), p_args)
+        np_name = fresh_name(mut gen, p)
+        push(mut gen.binds, .typed((np_name, ty, __code_for(p_idx, p_body))))
+        return (nv_ref, __code_var(np_name))
+      }
       rows = dims[0]
       cols = dims[1]
       mut vrows: List[Code[()]] = []
@@ -628,6 +778,48 @@ fn build_adam_update_ty(
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
     if dims.size == 1 {
+      if __code_type_kind(elem_ty) == "f32" {
+        mut m_idx: List[str] = []
+        mi0 = fresh_name(mut gen, p)
+        push(mut m_idx, mi0)
+        mut m_args: List[Code[()]] = []
+        push(mut m_args, __code_index(m, make_idx_vars(m_idx, m)))
+        push(mut m_args, __code_index(g, make_idx_vars(m_idx, g)))
+        push(mut m_args, b1)
+        m_body = __code_call(__code_cast(code { adam_m_leaf_f32 }), m_args)
+        nm_name = fresh_name(mut gen, p)
+        push(mut gen.binds, .typed((nm_name, ty, __code_for(m_idx, m_body))))
+        nm_ref = __code_var(nm_name)
+
+        mut v_idx: List[str] = []
+        vi0 = fresh_name(mut gen, p)
+        push(mut v_idx, vi0)
+        mut v_args: List[Code[()]] = []
+        push(mut v_args, __code_index(v, make_idx_vars(v_idx, v)))
+        push(mut v_args, __code_index(g, make_idx_vars(v_idx, g)))
+        push(mut v_args, b2)
+        v_body = __code_call(__code_cast(code { adam_v_leaf_f32 }), v_args)
+        nv_name = fresh_name(mut gen, p)
+        push(mut gen.binds, .typed((nv_name, ty, __code_for(v_idx, v_body))))
+        nv_ref = __code_var(nv_name)
+
+        mut p_idx: List[str] = []
+        pi0 = fresh_name(mut gen, p)
+        push(mut p_idx, pi0)
+        mut p_args: List[Code[()]] = []
+        push(mut p_args, __code_index(p, make_idx_vars(p_idx, p)))
+        push(mut p_args, __code_index(nm_ref, make_idx_vars(p_idx, nm_ref)))
+        push(mut p_args, __code_index(nv_ref, make_idx_vars(p_idx, nv_ref)))
+        push(mut p_args, lr)
+        push(mut p_args, eps)
+        push(mut p_args, wd)
+        push(mut p_args, bc1)
+        push(mut p_args, bc2)
+        p_body = __code_call(__code_cast(code { adam_p_leaf_f32 }), p_args)
+        np_name = fresh_name(mut gen, p)
+        push(mut gen.binds, .typed((np_name, ty, __code_for(p_idx, p_body))))
+        return (nm_ref, nv_ref, __code_var(np_name))
+      }
       n = dims[0]
       mut melems: List[Code[()]] = []
       mut velems: List[Code[()]] = []
@@ -669,6 +861,54 @@ fn build_adam_update_ty(
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
     if dims.size == 2 {
+      if __code_type_kind(elem_ty) == "f32" {
+        mut m_idx: List[str] = []
+        mr0 = fresh_name(mut gen, p)
+        mc0 = fresh_name(mut gen, p)
+        push(mut m_idx, mr0)
+        push(mut m_idx, mc0)
+        mut m_args: List[Code[()]] = []
+        push(mut m_args, __code_index(m, make_idx_vars(m_idx, m)))
+        push(mut m_args, __code_index(g, make_idx_vars(m_idx, g)))
+        push(mut m_args, b1)
+        m_body = __code_call(__code_cast(code { adam_m_leaf_f32 }), m_args)
+        nm_name = fresh_name(mut gen, p)
+        push(mut gen.binds, .typed((nm_name, ty, __code_for(m_idx, m_body))))
+        nm_ref = __code_var(nm_name)
+
+        mut v_idx: List[str] = []
+        vr0 = fresh_name(mut gen, p)
+        vc0 = fresh_name(mut gen, p)
+        push(mut v_idx, vr0)
+        push(mut v_idx, vc0)
+        mut v_args: List[Code[()]] = []
+        push(mut v_args, __code_index(v, make_idx_vars(v_idx, v)))
+        push(mut v_args, __code_index(g, make_idx_vars(v_idx, g)))
+        push(mut v_args, b2)
+        v_body = __code_call(__code_cast(code { adam_v_leaf_f32 }), v_args)
+        nv_name = fresh_name(mut gen, p)
+        push(mut gen.binds, .typed((nv_name, ty, __code_for(v_idx, v_body))))
+        nv_ref = __code_var(nv_name)
+
+        mut p_idx: List[str] = []
+        pr0 = fresh_name(mut gen, p)
+        pc0 = fresh_name(mut gen, p)
+        push(mut p_idx, pr0)
+        push(mut p_idx, pc0)
+        mut p_args: List[Code[()]] = []
+        push(mut p_args, __code_index(p, make_idx_vars(p_idx, p)))
+        push(mut p_args, __code_index(nm_ref, make_idx_vars(p_idx, nm_ref)))
+        push(mut p_args, __code_index(nv_ref, make_idx_vars(p_idx, nv_ref)))
+        push(mut p_args, lr)
+        push(mut p_args, eps)
+        push(mut p_args, wd)
+        push(mut p_args, bc1)
+        push(mut p_args, bc2)
+        p_body = __code_call(__code_cast(code { adam_p_leaf_f32 }), p_args)
+        np_name = fresh_name(mut gen, p)
+        push(mut gen.binds, .typed((np_name, ty, __code_for(p_idx, p_body))))
+        return (nm_ref, nv_ref, __code_var(np_name))
+      }
       rows = dims[0]
       cols = dims[1]
       mut mrows: List[Code[()]] = []

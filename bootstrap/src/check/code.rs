@@ -7,7 +7,7 @@ use super::*;
 use crate::parser::{Arg, ArithOp, Arm, Call, Expr, File, Form, Loop, Match, Part, Pattern, Stmt};
 
 /// Maximum evaluation steps for a single compile-time code function call.
-const MAX_STEPS: usize = 1_000_000;
+const MAX_STEPS: usize = 600_000;
 
 /// Maximum call recursion depth for compile-time code function evaluation.
 const MAX_DEPTH: usize = 256;
@@ -124,6 +124,7 @@ pub(super) fn check_intrinsic<'a>(
         | "__code_subst"
         | "__code_index"
         | "__code_call"
+        | "__code_for"
         | "__code_has_trait_impl"
         | "__code_fn_args_struct" => 2,
         "__code_binop"
@@ -164,7 +165,7 @@ pub(super) fn check_intrinsic<'a>(
             | ("__code_trait_call", 0 | 1)
             | ("__code_fn", 1) => Want::Ty(Ty::Text),
             ("__code_lit_int", 0) => Want::Ty(Ty::Int(Int::U64)),
-            ("__code_bind_tuple", 0) => Want::Ty(Ty::List(vec![Ty::Text])),
+            ("__code_bind_tuple" | "__code_for", 0) => Want::Ty(Ty::List(vec![Ty::Text])),
             ("__code_tuple" | "__code_array", 0)
             | ("__code_index" | "__code_call", 1)
             | ("__code_with_match_bodies", 2)
@@ -4509,6 +4510,61 @@ impl<'a> Evaluator<'a> {
                 }
                 Ok(Val::Code(CodeVal::from_expr(
                     Expr::List { pos, items: exprs },
+                    self.defs,
+                    self.value_calls,
+                )))
+            }
+            "__code_for" => {
+                let Val::List(items) = self.eval_expr(&c.args[0].value, env)? else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_for` requires a list of index names",
+                    )));
+                };
+                if items.is_empty() {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_for` requires at least one index name",
+                    )));
+                }
+                let mut indices = Vec::with_capacity(items.len());
+                for it in items {
+                    let Val::Str(name) = it else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_for` index names must be strings",
+                        )));
+                    };
+                    indices.push((name, pos));
+                }
+                let body = self.expect_code(&c.args[1].value, env)?;
+                let (name, at) = indices[0].clone();
+                let zero = || Expr::Number {
+                    text: "0".to_string(),
+                    magnitude: 0,
+                    negative: false,
+                    pos: at,
+                };
+                let round = Loop {
+                    pos,
+                    range: Some(crate::parser::Range {
+                        name,
+                        pos: at,
+                        from: zero(),
+                        to: zero(),
+                    }),
+                    over: None,
+                    decreases: None,
+                    invariants: Vec::new(),
+                    body: body.stmts,
+                    end: pos,
+                };
+                Ok(Val::Code(CodeVal::from_expr(
+                    Expr::For(Box::new(crate::parser::For {
+                        pos,
+                        indices,
+                        round,
+                    })),
                     self.defs,
                     self.value_calls,
                 )))

@@ -62,8 +62,8 @@ Scalar activations (`relu`, `sigmoid`, `silu`, `tanh`, `gelu`) apply to `f32` va
 | `silu` | `fn silu(x: f32) -> f32` | `x * sigmoid(x)` |
 | `tanh` | `fn tanh(x: f32) -> f32` | Hyperbolic tangent |
 | `gelu` | `fn gelu(x: f32) -> f32` | Gaussian error linear unit (tanh approximation) |
-| `softmax` | `fn softmax[n: Pos](x: [n]f32) -> [n]f32` | Shifted softmax probabilities |
-| `log_softmax` | `fn log_softmax[n: Pos](x: [n]f32) -> [n]f32` | Shifted log-softmax |
+| `softmax` | `fn softmax[n: Pos](x: [n]f32) -> [n]f32` | Max-shifted softmax probabilities |
+| `log_softmax` | `fn log_softmax[n: Pos](x: [n]f32) -> [n]f32` | Max-shifted log-softmax |
 | `mse` | `fn mse[n: Pos](pred: [n]f32, target: [n]f32) -> f32` | Mean squared error |
 | `cross_entropy` | `fn cross_entropy[n: Pos](logits: [n]f32, target: [n]f32) -> f32` | Cross-entropy loss over logits and target probabilities |
 | `one_hot` | `fn one_hot[n: Pos](index: 0..n) -> [n]f32` | One-hot vector with `1.0` at `index` |

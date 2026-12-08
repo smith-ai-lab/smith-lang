@@ -1,4 +1,4 @@
-use std.autodiff (Differentiable)
+use std.autodiff (Differentiable, stop_grad)
 use std.bits (bit_and, shift_right)
 use std.float (cos, exp, ln, sqrt)
 use std.random (Key, Words, bits, split, threefry)
@@ -142,19 +142,30 @@ pub fn gelu(x: f32) -> f32 {
   0.5 * x * (1.0 + tanh(0.79788456 * (x + 0.044715 * x * x * x)))
 }
 
-// Numerically shifted softmax over a non-empty vector of logits.
+// Maximum element of a non-empty `[n]f32` vector.
+fn max_elem[n: Pos](x: [n]f32) -> f32 {
+  mut top = x[0]
+  loop i in 1..n {
+    if x[i] > top {
+      top = x[i]
+    }
+  }
+  top
+}
+
+// Numerically stable max-shifted softmax over a non-empty vector of logits.
 pub fn softmax[n: Pos](x: [n]f32) -> [n]f32 {
-  shift = mean(x)
-  exps = for i { exp(x[i] - shift) }
+  top = stop_grad(max_elem(x))
+  exps = for i { exp(x[i] - top) }
   z = sum(exps)
   for i { exps[i] / z }
 }
 
-// Log-softmax over a non-empty vector of logits.
+// Numerically stable max-shifted log-softmax over a non-empty vector of logits.
 pub fn log_softmax[n: Pos](x: [n]f32) -> [n]f32 {
-  shift = mean(x)
-  exps = for i { exp(x[i] - shift) }
-  lse = shift + ln(sum(exps))
+  top = stop_grad(max_elem(x))
+  exps = for i { exp(x[i] - top) }
+  lse = top + ln(sum(exps))
   for i { x[i] - lse }
 }
 

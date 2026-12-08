@@ -1994,7 +1994,9 @@ impl<'a> Checker<'a> {
     fn gpu_template_walkable(&self, t: Template, unbuilt: &Set<usize>) -> bool {
         match t {
             Template::Free(f) => {
-                !self.defs.is_operation(f) && !of_prelude(self.defs.file.functions[f].pos)
+                !self.defs.is_operation(f)
+                    && !of_prelude(self.defs.file.functions[f].pos)
+                    && !super::code::is_code_fn(self.defs, &self.defs.signatures[f])
             }
             Template::Impl(i, fi) => {
                 !unbuilt.contains(&i)
