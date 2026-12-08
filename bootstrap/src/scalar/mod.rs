@@ -1564,16 +1564,65 @@ impl Program {
         })
     }
 
+    /// Whether any instruction in the program reads or writes `fd` through
+    /// `Raw::GpuRead` / `Raw::GpuWrite` (immune to function inlining).
+    fn uses_ipc_fd(&self, fd: i32) -> bool {
+        let want = fd as u64;
+        self.functions.iter().any(|f| {
+            let mut const_ints: std::collections::HashMap<Value, u64> =
+                std::collections::HashMap::new();
+            for block in &f.blocks {
+                for inst in &block.instructions {
+                    if let Op::Constant(Constant::Int(v)) = inst.op
+                        && let Some(&res) = inst.results.first()
+                    {
+                        const_ints.insert(res, v);
+                    }
+                }
+            }
+            f.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
+                matches!(
+                    &i.op,
+                    Op::System {
+                        call: System::Raw(Raw::GpuRead | Raw::GpuWrite),
+                        args,
+                    } if args.first().and_then(|v| const_ints.get(v)) == Some(&want)
+                )
+            })
+        })
+    }
+
+    /// Whether the program contains any `Raw::Gpu*` syscall instructions
+    /// (used by Mach-O targets to import `_read` and `_getenv`).
+    pub fn uses_gpu_syscalls(&self) -> bool {
+        let instructions = self.functions.iter().flat_map(|f| &f.blocks);
+        instructions.flat_map(|b| &b.instructions).any(|i| {
+            matches!(
+                i.op,
+                Op::System {
+                    call: System::Raw(
+                        Raw::GpuRead
+                            | Raw::GpuWrite
+                            | Raw::GpuOpen
+                            | Raw::GpuClose
+                            | Raw::GpuGetenv,
+                    ),
+                    ..
+                }
+            )
+        })
+    }
+
     /// Whether the program dispatches GPU compute operations (`with device(gpu)`
-    /// or `std.gpu` device buffers).
+    /// or `std.gpu` device buffers) over `GPU_FD`.
     pub fn uses_gpu(&self) -> bool {
-        self.functions.iter().any(|f| f.name == "<gpu_enabled>")
+        self.uses_ipc_fd(crate::target::gpu_runtime::GPU_FD)
     }
 
     /// Whether the program invokes the native windowing runtime (`std.window`
-    /// default handlers).
+    /// default handlers) over `WINDOW_FD`.
     pub fn uses_window(&self) -> bool {
-        self.functions.iter().any(|f| f.name == "<window_enabled>")
+        self.uses_ipc_fd(crate::target::window_runtime::WINDOW_FD)
     }
 
     /// Whether the program asks the system for memory.

@@ -40,12 +40,12 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
     let imports = macho::imports(
         program.allocates(),
         program.asks_for_entropy(),
-        program.reads() || program.uses_gpu(),
+        program.reads() || program.uses_gpu_syscalls(),
         program.asks_the_kernel() || program.waits_in_kqueue(),
         files,
         program.asks_for_descriptors(),
         process,
-        program.uses_gpu(),
+        program.uses_gpu_syscalls(),
     );
     let mut at = 0;
     let writable = apart.size;
