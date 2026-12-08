@@ -371,7 +371,7 @@ impl Asm {
     }
 
     /// `mov r32, r32`, which clears the upper half.
-    fn mov32_rr(&mut self, rd: Reg, rs: Reg) {
+    pub fn mov32_rr(&mut self, rd: Reg, rs: Reg) {
         self.writing(Some(rd), |a| {
             if rd.0 >= 8 || rs.0 >= 8 {
                 a.bytes(&[0x40 | (rs.0 >> 3) << 2 | rd.0 >> 3]);
