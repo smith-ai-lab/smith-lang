@@ -1,0 +1,1631 @@
+use std.autodiff (Differentiable)
+use std.float (sqrt)
+use std.list (push)
+
+// Identity helper preserving `f32` typing through `std.autodiff` when folding
+// constant step sizes (`dt`, `0.5 * dt`, `dt / 6.0`).
+fn ode_f32(x: f32) -> f32 {
+  x
+}
+
+impl Differentiable[ode_f32] {
+  fn backward(args: Args, d: f32) -> Args {
+    _ = args
+    Args(x: d)
+  }
+}
+
+// Scalar leaf helpers called by generated ODE and Flow Matching expressions.
+fn ode_add_scaled_f32(a: f32, b: f32, s: f32) -> f32 {
+  a + s * b
+}
+
+fn ode_heun_leaf_f32(y: f32, k1: f32, k2: f32, half_dt: f32) -> f32 {
+  y + half_dt * (k1 + k2)
+}
+
+fn ode_rk4_leaf_f32(y: f32, k1: f32, k2: f32, k3: f32, k4: f32, dt6: f32) -> f32 {
+  y + dt6 * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+}
+
+fn ode_diff_sq_f32(a: f32, b: f32) -> f32 {
+  d = a - b
+  d * d
+}
+
+fn ode_converged(diff_sq: f32, tol: f32) -> bool {
+  sqrt(diff_sq) <= tol
+}
+
+// Compile-time binding emitted while traversing a state type `S`.
+enum OdeBind {
+  single: (str, Code[()])
+  typed: (str, str, Code[()])
+  tuple: (List[str], Code[()])
+}
+
+struct OdeGen {
+  next_tmp: Nat
+  binds: List[OdeBind]
+}
+
+fn fresh_name(gen: mut OdeGen, _ctx: Code[()]) -> str {
+  id = gen.next_tmp
+  if id < 1000000000 {
+    gen.next_tmp = id + 1
+  }
+  "__ode_t{id}"
+}
+
+fn wrap_binds(binds: List[OdeBind], body: Code[()]) -> Code[()] {
+  mut acc = body
+  loop k in 0..binds.size {
+    idx = binds.size - 1 - k
+    acc = match binds[idx] {
+      .single((name, rhs)) { __code_bind(name, rhs, acc) }
+      .typed((name, ty, rhs)) { __code_bind_typed(name, ty, rhs, acc) }
+      .tuple((names, rhs)) { __code_bind_tuple(names, rhs, acc) }
+    }
+  }
+  acc
+}
+
+fn make_idx_vars(names: List[str], _ctx: Code[()]) -> List[Code[()]] {
+  mut idxs: List[Code[()]] = []
+  loop k in 0..names.size {
+    push(mut idxs, __code_var(names[k]))
+  }
+  idxs
+}
+
+fn parse_nat(s: str) -> Option[Nat] {
+  bs = s.bytes
+  if bs.size == 0 {
+    return .none
+  }
+  mut acc: Nat = 0
+  loop i in 0..bs.size {
+    b = bs[i]
+    if b < 48 or b > 57 {
+      return .none
+    }
+    d: Nat = b - 48
+    if acc > 100000000 {
+      return .none
+    }
+    acc = acc * 10 + d
+  }
+  .some(acc)
+}
+
+fn small_const_steps(steps: Code[()]) -> Option[Nat] {
+  if __code_kind(steps) == "literal" {
+    match parse_nat(__code_label(steps)) {
+      .some(n) {
+        if n >= 1 and n <= 16 {
+          return .some(n)
+        }
+      }
+      .none { }
+    }
+  }
+  .none
+}
+
+// Invokes a `Code` function argument `f` without introducing a runtime function
+// value (`apply`), so generated code stays GPU-eligible and differentiable.
+fn invoke_ode_fn(f: Code[()], args: List[Code[()]]) -> Code[()] {
+  if __code_kind(f) == "name" {
+    return __code_call(f, args)
+  }
+  if __code_has_fn_body(f) {
+    params = __code_fn_params(f)
+    body = __code_fn_body(f)
+    if params.size == args.size {
+      mut subst: List[(str, Code[()])] = []
+      loop i in 0..params.size {
+        (pname, _) = params[i]
+        if pname != "_" and pname != "" {
+          push(mut subst, (pname, args[i]))
+        }
+      }
+      return __code_subst(body, subst)
+    }
+  }
+  __code_error("`std.ode` requires a named function or lambda")
+}
+
+// Builds `a + s * b` over any fixed-size `f32` scalar, 1D/2D array, tuple, or struct.
+fn build_add_scaled_ty(
+  ty: str,
+  a: Code[()],
+  b: Code[()],
+  s: Code[()],
+  gen: mut OdeGen,
+  fuel: Nat,
+) -> Code[()]
+  decreases fuel
+{
+  if fuel == 0 {
+    return __code_error("`std.ode` exceeded maximum type nesting depth")
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" {
+    mut args: List[Code[()]] = []
+    push(mut args, a)
+    push(mut args, b)
+    push(mut args, s)
+    return __code_call(__code_cast(code { ode_add_scaled_f32 }), args)
+  }
+  if kind == "array" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 1 {
+      if __code_type_kind(elem_ty) == "f32" {
+        mut idx_names: List[str] = []
+        i0 = fresh_name(mut gen, a)
+        push(mut idx_names, i0)
+        mut args: List[Code[()]] = []
+        push(mut args, __code_index(a, make_idx_vars(idx_names, a)))
+        push(mut args, __code_index(b, make_idx_vars(idx_names, b)))
+        push(mut args, s)
+        body = __code_call(__code_cast(code { ode_add_scaled_f32 }), args)
+        out_name = fresh_name(mut gen, a)
+        push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
+        return __code_var(out_name)
+      }
+      n = dims[0]
+      mut elems: List[Code[()]] = []
+      loop i in 0..n {
+        mut aidxs: List[Code[()]] = []
+        push(mut aidxs, __code_lit_int(i))
+        mut bidxs: List[Code[()]] = []
+        push(mut bidxs, __code_lit_int(i))
+        el = build_add_scaled_ty(
+          elem_ty,
+          __code_index(a, aidxs),
+          __code_index(b, bidxs),
+          s,
+          mut gen,
+          fuel - 1,
+        )
+        push(mut elems, el)
+      }
+      return __code_array(elems)
+    }
+  }
+  if kind == "matrix" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 2 {
+      if __code_type_kind(elem_ty) == "f32" {
+        mut idx_names: List[str] = []
+        r0 = fresh_name(mut gen, a)
+        c0 = fresh_name(mut gen, a)
+        push(mut idx_names, r0)
+        push(mut idx_names, c0)
+        mut args: List[Code[()]] = []
+        push(mut args, __code_index(a, make_idx_vars(idx_names, a)))
+        push(mut args, __code_index(b, make_idx_vars(idx_names, b)))
+        push(mut args, s)
+        body = __code_call(__code_cast(code { ode_add_scaled_f32 }), args)
+        out_name = fresh_name(mut gen, a)
+        push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
+        return __code_var(out_name)
+      }
+      rows = dims[0]
+      cols = dims[1]
+      mut row_codes: List[Code[()]] = []
+      loop r in 0..rows {
+        mut col_codes: List[Code[()]] = []
+        loop c in 0..cols {
+          mut aidxs: List[Code[()]] = []
+          push(mut aidxs, __code_lit_int(r))
+          push(mut aidxs, __code_lit_int(c))
+          mut bidxs: List[Code[()]] = []
+          push(mut bidxs, __code_lit_int(r))
+          push(mut bidxs, __code_lit_int(c))
+          el = build_add_scaled_ty(
+            elem_ty,
+            __code_index(a, aidxs),
+            __code_index(b, bidxs),
+            s,
+            mut gen,
+            fuel - 1,
+          )
+          push(mut col_codes, el)
+        }
+        push(mut row_codes, __code_array(col_codes))
+      }
+      return __code_array(row_codes)
+    }
+  }
+  if kind == "struct" {
+    sname = __code_type_name(ty)
+    fields = __code_type_fields(ty)
+    mut pairs: List[(str, Code[()])] = []
+    loop i in 0..fields.size {
+      (fname, fty) = fields[i]
+      el = build_add_scaled_ty(
+        fty,
+        __code_field(a, fname),
+        __code_field(b, fname),
+        s,
+        mut gen,
+        fuel - 1,
+      )
+      push(mut pairs, (fname, el))
+    }
+    return __code_struct(sname, pairs)
+  }
+  if kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut anames: List[str] = []
+    mut bnames: List[str] = []
+    loop _ in 0..fields.size {
+      fnm_1 = fresh_name(mut gen, a)
+      push(mut anames, fnm_1)
+      fnm_2 = fresh_name(mut gen, b)
+      push(mut bnames, fnm_2)
+    }
+    mut abind: List[str] = []
+    mut bbind: List[str] = []
+    loop i in 0..anames.size { push(mut abind, anames[i]) }
+    loop i in 0..bnames.size { push(mut bbind, bnames[i]) }
+    push(mut gen.binds, .tuple((abind, a)))
+    push(mut gen.binds, .tuple((bbind, b)))
+    mut elems: List[Code[()]] = []
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      if i < anames.size and i < bnames.size {
+        el = build_add_scaled_ty(
+          fty,
+          __code_var(anames[i]),
+          __code_var(bnames[i]),
+          s,
+          mut gen,
+          fuel - 1,
+        )
+        push(mut elems, el)
+      }
+    }
+    return __code_tuple(elems)
+  }
+  __code_error("`std.ode` supports `f32` scalars, fixed-size arrays, tuples, and structs")
+}
+
+// Builds `y + half_dt * (k1 + k2)` for Heun's method.
+fn build_heun_combine_ty(
+  ty: str,
+  y: Code[()],
+  k1: Code[()],
+  k2: Code[()],
+  half_dt: Code[()],
+  gen: mut OdeGen,
+  fuel: Nat,
+) -> Code[()]
+  decreases fuel
+{
+  if fuel == 0 {
+    return __code_error("`heun` exceeded maximum type nesting depth")
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" {
+    mut args: List[Code[()]] = []
+    push(mut args, y)
+    push(mut args, k1)
+    push(mut args, k2)
+    push(mut args, half_dt)
+    return __code_call(__code_cast(code { ode_heun_leaf_f32 }), args)
+  }
+  if kind == "array" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 1 {
+      if __code_type_kind(elem_ty) == "f32" {
+        mut idx_names: List[str] = []
+        fnm_3 = fresh_name(mut gen, y)
+        push(mut idx_names, fnm_3)
+        mut args: List[Code[()]] = []
+        push(mut args, __code_index(y, make_idx_vars(idx_names, y)))
+        push(mut args, __code_index(k1, make_idx_vars(idx_names, k1)))
+        push(mut args, __code_index(k2, make_idx_vars(idx_names, k2)))
+        push(mut args, half_dt)
+        body = __code_call(__code_cast(code { ode_heun_leaf_f32 }), args)
+        out_name = fresh_name(mut gen, y)
+        push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
+        return __code_var(out_name)
+      }
+      n = dims[0]
+      mut elems: List[Code[()]] = []
+      loop i in 0..n {
+        mut yidxs: List[Code[()]] = []
+        push(mut yidxs, __code_lit_int(i))
+        mut k1idxs: List[Code[()]] = []
+        push(mut k1idxs, __code_lit_int(i))
+        mut k2idxs: List[Code[()]] = []
+        push(mut k2idxs, __code_lit_int(i))
+        el = build_heun_combine_ty(
+          elem_ty,
+          __code_index(y, yidxs),
+          __code_index(k1, k1idxs),
+          __code_index(k2, k2idxs),
+          half_dt,
+          mut gen,
+          fuel - 1,
+        )
+        push(mut elems, el)
+      }
+      return __code_array(elems)
+    }
+  }
+  if kind == "matrix" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 2 {
+      if __code_type_kind(elem_ty) == "f32" {
+        mut idx_names: List[str] = []
+        fnm_4 = fresh_name(mut gen, y)
+        push(mut idx_names, fnm_4)
+        fnm_5 = fresh_name(mut gen, y)
+        push(mut idx_names, fnm_5)
+        mut args: List[Code[()]] = []
+        push(mut args, __code_index(y, make_idx_vars(idx_names, y)))
+        push(mut args, __code_index(k1, make_idx_vars(idx_names, k1)))
+        push(mut args, __code_index(k2, make_idx_vars(idx_names, k2)))
+        push(mut args, half_dt)
+        body = __code_call(__code_cast(code { ode_heun_leaf_f32 }), args)
+        out_name = fresh_name(mut gen, y)
+        push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
+        return __code_var(out_name)
+      }
+      rows = dims[0]
+      cols = dims[1]
+      mut row_codes: List[Code[()]] = []
+      loop r in 0..rows {
+        mut col_codes: List[Code[()]] = []
+        loop c in 0..cols {
+          mut yidxs: List[Code[()]] = []
+          push(mut yidxs, __code_lit_int(r))
+          push(mut yidxs, __code_lit_int(c))
+          mut k1idxs: List[Code[()]] = []
+          push(mut k1idxs, __code_lit_int(r))
+          push(mut k1idxs, __code_lit_int(c))
+          mut k2idxs: List[Code[()]] = []
+          push(mut k2idxs, __code_lit_int(r))
+          push(mut k2idxs, __code_lit_int(c))
+          el = build_heun_combine_ty(
+            elem_ty,
+            __code_index(y, yidxs),
+            __code_index(k1, k1idxs),
+            __code_index(k2, k2idxs),
+            half_dt,
+            mut gen,
+            fuel - 1,
+          )
+          push(mut col_codes, el)
+        }
+        push(mut row_codes, __code_array(col_codes))
+      }
+      return __code_array(row_codes)
+    }
+  }
+  if kind == "struct" {
+    sname = __code_type_name(ty)
+    fields = __code_type_fields(ty)
+    mut pairs: List[(str, Code[()])] = []
+    loop i in 0..fields.size {
+      (fname, fty) = fields[i]
+      el = build_heun_combine_ty(
+        fty,
+        __code_field(y, fname),
+        __code_field(k1, fname),
+        __code_field(k2, fname),
+        half_dt,
+        mut gen,
+        fuel - 1,
+      )
+      push(mut pairs, (fname, el))
+    }
+    return __code_struct(sname, pairs)
+  }
+  if kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut ynames: List[str] = []
+    mut k1names: List[str] = []
+    mut k2names: List[str] = []
+    loop _ in 0..fields.size {
+      fnm_6 = fresh_name(mut gen, y)
+      push(mut ynames, fnm_6)
+      fnm_7 = fresh_name(mut gen, k1)
+      push(mut k1names, fnm_7)
+      fnm_8 = fresh_name(mut gen, k2)
+      push(mut k2names, fnm_8)
+    }
+    mut ybind: List[str] = []
+    mut k1bind: List[str] = []
+    mut k2bind: List[str] = []
+    loop i in 0..ynames.size { push(mut ybind, ynames[i]) }
+    loop i in 0..k1names.size { push(mut k1bind, k1names[i]) }
+    loop i in 0..k2names.size { push(mut k2bind, k2names[i]) }
+    push(mut gen.binds, .tuple((ybind, y)))
+    push(mut gen.binds, .tuple((k1bind, k1)))
+    push(mut gen.binds, .tuple((k2bind, k2)))
+    mut elems: List[Code[()]] = []
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      if i < ynames.size and i < k1names.size and i < k2names.size {
+        el = build_heun_combine_ty(
+          fty,
+          __code_var(ynames[i]),
+          __code_var(k1names[i]),
+          __code_var(k2names[i]),
+          half_dt,
+          mut gen,
+          fuel - 1,
+        )
+        push(mut elems, el)
+      }
+    }
+    return __code_tuple(elems)
+  }
+  __code_error("`heun` supports `f32` scalars, fixed-size arrays, tuples, and structs")
+}
+
+// Builds `y + dt6 * (k1 + 2.0 * k2 + 2.0 * k3 + k4)` for RK4.
+fn build_rk4_combine_ty(
+  ty: str,
+  y: Code[()],
+  k1: Code[()],
+  k2: Code[()],
+  k3: Code[()],
+  k4: Code[()],
+  dt6: Code[()],
+  gen: mut OdeGen,
+  fuel: Nat,
+) -> Code[()]
+  decreases fuel
+{
+  if fuel == 0 {
+    return __code_error("`rk4` exceeded maximum type nesting depth")
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" {
+    mut args: List[Code[()]] = []
+    push(mut args, y)
+    push(mut args, k1)
+    push(mut args, k2)
+    push(mut args, k3)
+    push(mut args, k4)
+    push(mut args, dt6)
+    return __code_call(__code_cast(code { ode_rk4_leaf_f32 }), args)
+  }
+  if kind == "array" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 1 {
+      if __code_type_kind(elem_ty) == "f32" {
+        mut idx_names: List[str] = []
+        fnm_9 = fresh_name(mut gen, y)
+        push(mut idx_names, fnm_9)
+        mut args: List[Code[()]] = []
+        push(mut args, __code_index(y, make_idx_vars(idx_names, y)))
+        push(mut args, __code_index(k1, make_idx_vars(idx_names, k1)))
+        push(mut args, __code_index(k2, make_idx_vars(idx_names, k2)))
+        push(mut args, __code_index(k3, make_idx_vars(idx_names, k3)))
+        push(mut args, __code_index(k4, make_idx_vars(idx_names, k4)))
+        push(mut args, dt6)
+        body = __code_call(__code_cast(code { ode_rk4_leaf_f32 }), args)
+        out_name = fresh_name(mut gen, y)
+        push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
+        return __code_var(out_name)
+      }
+      n = dims[0]
+      mut elems: List[Code[()]] = []
+      loop i in 0..n {
+        mut yidxs: List[Code[()]] = []
+        push(mut yidxs, __code_lit_int(i))
+        mut k1idxs: List[Code[()]] = []
+        push(mut k1idxs, __code_lit_int(i))
+        mut k2idxs: List[Code[()]] = []
+        push(mut k2idxs, __code_lit_int(i))
+        mut k3idxs: List[Code[()]] = []
+        push(mut k3idxs, __code_lit_int(i))
+        mut k4idxs: List[Code[()]] = []
+        push(mut k4idxs, __code_lit_int(i))
+        el = build_rk4_combine_ty(
+          elem_ty,
+          __code_index(y, yidxs),
+          __code_index(k1, k1idxs),
+          __code_index(k2, k2idxs),
+          __code_index(k3, k3idxs),
+          __code_index(k4, k4idxs),
+          dt6,
+          mut gen,
+          fuel - 1,
+        )
+        push(mut elems, el)
+      }
+      return __code_array(elems)
+    }
+  }
+  if kind == "matrix" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 2 {
+      if __code_type_kind(elem_ty) == "f32" {
+        mut idx_names: List[str] = []
+        fnm_10 = fresh_name(mut gen, y)
+        push(mut idx_names, fnm_10)
+        fnm_11 = fresh_name(mut gen, y)
+        push(mut idx_names, fnm_11)
+        mut args: List[Code[()]] = []
+        push(mut args, __code_index(y, make_idx_vars(idx_names, y)))
+        push(mut args, __code_index(k1, make_idx_vars(idx_names, k1)))
+        push(mut args, __code_index(k2, make_idx_vars(idx_names, k2)))
+        push(mut args, __code_index(k3, make_idx_vars(idx_names, k3)))
+        push(mut args, __code_index(k4, make_idx_vars(idx_names, k4)))
+        push(mut args, dt6)
+        body = __code_call(__code_cast(code { ode_rk4_leaf_f32 }), args)
+        out_name = fresh_name(mut gen, y)
+        push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
+        return __code_var(out_name)
+      }
+      rows = dims[0]
+      cols = dims[1]
+      mut row_codes: List[Code[()]] = []
+      loop r in 0..rows {
+        mut col_codes: List[Code[()]] = []
+        loop c in 0..cols {
+          mut yidxs: List[Code[()]] = []
+          push(mut yidxs, __code_lit_int(r))
+          push(mut yidxs, __code_lit_int(c))
+          mut k1idxs: List[Code[()]] = []
+          push(mut k1idxs, __code_lit_int(r))
+          push(mut k1idxs, __code_lit_int(c))
+          mut k2idxs: List[Code[()]] = []
+          push(mut k2idxs, __code_lit_int(r))
+          push(mut k2idxs, __code_lit_int(c))
+          mut k3idxs: List[Code[()]] = []
+          push(mut k3idxs, __code_lit_int(r))
+          push(mut k3idxs, __code_lit_int(c))
+          mut k4idxs: List[Code[()]] = []
+          push(mut k4idxs, __code_lit_int(r))
+          push(mut k4idxs, __code_lit_int(c))
+          el = build_rk4_combine_ty(
+            elem_ty,
+            __code_index(y, yidxs),
+            __code_index(k1, k1idxs),
+            __code_index(k2, k2idxs),
+            __code_index(k3, k3idxs),
+            __code_index(k4, k4idxs),
+            dt6,
+            mut gen,
+            fuel - 1,
+          )
+          push(mut col_codes, el)
+        }
+        push(mut row_codes, __code_array(col_codes))
+      }
+      return __code_array(row_codes)
+    }
+  }
+  if kind == "struct" {
+    sname = __code_type_name(ty)
+    fields = __code_type_fields(ty)
+    mut pairs: List[(str, Code[()])] = []
+    loop i in 0..fields.size {
+      (fname, fty) = fields[i]
+      el = build_rk4_combine_ty(
+        fty,
+        __code_field(y, fname),
+        __code_field(k1, fname),
+        __code_field(k2, fname),
+        __code_field(k3, fname),
+        __code_field(k4, fname),
+        dt6,
+        mut gen,
+        fuel - 1,
+      )
+      push(mut pairs, (fname, el))
+    }
+    return __code_struct(sname, pairs)
+  }
+  if kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut ynames: List[str] = []
+    mut k1names: List[str] = []
+    mut k2names: List[str] = []
+    mut k3names: List[str] = []
+    mut k4names: List[str] = []
+    loop _ in 0..fields.size {
+      fnm_12 = fresh_name(mut gen, y)
+      push(mut ynames, fnm_12)
+      fnm_13 = fresh_name(mut gen, k1)
+      push(mut k1names, fnm_13)
+      fnm_14 = fresh_name(mut gen, k2)
+      push(mut k2names, fnm_14)
+      fnm_15 = fresh_name(mut gen, k3)
+      push(mut k3names, fnm_15)
+      fnm_16 = fresh_name(mut gen, k4)
+      push(mut k4names, fnm_16)
+    }
+    mut ybind: List[str] = []
+    mut k1bind: List[str] = []
+    mut k2bind: List[str] = []
+    mut k3bind: List[str] = []
+    mut k4bind: List[str] = []
+    loop i in 0..ynames.size { push(mut ybind, ynames[i]) }
+    loop i in 0..k1names.size { push(mut k1bind, k1names[i]) }
+    loop i in 0..k2names.size { push(mut k2bind, k2names[i]) }
+    loop i in 0..k3names.size { push(mut k3bind, k3names[i]) }
+    loop i in 0..k4names.size { push(mut k4bind, k4names[i]) }
+    push(mut gen.binds, .tuple((ybind, y)))
+    push(mut gen.binds, .tuple((k1bind, k1)))
+    push(mut gen.binds, .tuple((k2bind, k2)))
+    push(mut gen.binds, .tuple((k3bind, k3)))
+    push(mut gen.binds, .tuple((k4bind, k4)))
+    mut elems: List[Code[()]] = []
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      if i < ynames.size and i < k1names.size and i < k2names.size and i < k3names.size and i < k4names.size {
+        el = build_rk4_combine_ty(
+          fty,
+          __code_var(ynames[i]),
+          __code_var(k1names[i]),
+          __code_var(k2names[i]),
+          __code_var(k3names[i]),
+          __code_var(k4names[i]),
+          dt6,
+          mut gen,
+          fuel - 1,
+        )
+        push(mut elems, el)
+      }
+    }
+    return __code_tuple(elems)
+  }
+  __code_error("`rk4` supports `f32` scalars, fixed-size arrays, tuples, and structs")
+}
+
+// Builds `sum((a - b)^2)` as `f32` over any fixed-size `f32` scalar, array, tuple, or struct.
+fn build_diff_norm_sq_ty(
+  ty: str,
+  a: Code[()],
+  b: Code[()],
+  gen: mut OdeGen,
+  fuel: Nat,
+) -> Code[()]
+  decreases fuel
+{
+  if fuel == 0 {
+    return __code_error("`fixed_point` exceeded maximum type nesting depth")
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" {
+    mut args: List[Code[()]] = []
+    push(mut args, a)
+    push(mut args, b)
+    return __code_call(__code_cast(code { ode_diff_sq_f32 }), args)
+  }
+  if kind == "array" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 1 {
+      if __code_type_kind(elem_ty) == "f32" {
+        mut idx_names: List[str] = []
+        fnm_17 = fresh_name(mut gen, a)
+        push(mut idx_names, fnm_17)
+        mut args: List[Code[()]] = []
+        push(mut args, __code_index(a, make_idx_vars(idx_names, a)))
+        push(mut args, __code_index(b, make_idx_vars(idx_names, b)))
+        body = __code_call(__code_cast(code { ode_diff_sq_f32 }), args)
+        sq_name = fresh_name(mut gen, a)
+        push(mut gen.binds, .typed((sq_name, ty, __code_for(idx_names, body))))
+        mut sargs: List[Code[()]] = []
+        push(mut sargs, __code_var(sq_name))
+        return __code_call(__code_var("sum"), sargs)
+      }
+      n = dims[0]
+      if n == 0 {
+        return __code_lit_float("0.0")
+      }
+      mut acc = __code_lit_float("0.0")
+      loop i in 0..n {
+        mut aidxs: List[Code[()]] = []
+        push(mut aidxs, __code_lit_int(i))
+        mut bidxs: List[Code[()]] = []
+        push(mut bidxs, __code_lit_int(i))
+        term = build_diff_norm_sq_ty(
+          elem_ty,
+          __code_index(a, aidxs),
+          __code_index(b, bidxs),
+          mut gen,
+          fuel - 1,
+        )
+        acc = if i == 0 { term } else { __code_binop("+", acc, term) }
+      }
+      return acc
+    }
+  }
+  if kind == "matrix" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 2 {
+      if __code_type_kind(elem_ty) == "f32" {
+        mut idx_names: List[str] = []
+        fnm_18 = fresh_name(mut gen, a)
+        push(mut idx_names, fnm_18)
+        fnm_19 = fresh_name(mut gen, a)
+        push(mut idx_names, fnm_19)
+        mut args: List[Code[()]] = []
+        push(mut args, __code_index(a, make_idx_vars(idx_names, a)))
+        push(mut args, __code_index(b, make_idx_vars(idx_names, b)))
+        body = __code_call(__code_cast(code { ode_diff_sq_f32 }), args)
+        sq_name = fresh_name(mut gen, a)
+        push(mut gen.binds, .typed((sq_name, ty, __code_for(idx_names, body))))
+        mut sargs: List[Code[()]] = []
+        push(mut sargs, __code_var(sq_name))
+        return __code_call(__code_var("sum"), sargs)
+      }
+      rows = dims[0]
+      cols = dims[1]
+      mut acc = __code_lit_float("0.0")
+      mut has_term = false
+      loop r in 0..rows {
+        loop c in 0..cols {
+          mut aidxs: List[Code[()]] = []
+          push(mut aidxs, __code_lit_int(r))
+          push(mut aidxs, __code_lit_int(c))
+          mut bidxs: List[Code[()]] = []
+          push(mut bidxs, __code_lit_int(r))
+          push(mut bidxs, __code_lit_int(c))
+          term = build_diff_norm_sq_ty(
+            elem_ty,
+            __code_index(a, aidxs),
+            __code_index(b, bidxs),
+            mut gen,
+            fuel - 1,
+          )
+          acc = if has_term { __code_binop("+", acc, term) } else { term }
+          has_term = true
+        }
+      }
+      return acc
+    }
+  }
+  if kind == "struct" {
+    fields = __code_type_fields(ty)
+    if fields.size == 0 {
+      return __code_lit_float("0.0")
+    }
+    mut acc = __code_lit_float("0.0")
+    loop i in 0..fields.size {
+      (fname, fty) = fields[i]
+      term = build_diff_norm_sq_ty(
+        fty,
+        __code_field(a, fname),
+        __code_field(b, fname),
+        mut gen,
+        fuel - 1,
+      )
+      acc = if i == 0 { term } else { __code_binop("+", acc, term) }
+    }
+    return acc
+  }
+  if kind == "tuple" {
+    fields = __code_type_fields(ty)
+    if fields.size == 0 {
+      return __code_lit_float("0.0")
+    }
+    mut anames: List[str] = []
+    mut bnames: List[str] = []
+    loop _ in 0..fields.size {
+      fnm_20 = fresh_name(mut gen, a)
+      push(mut anames, fnm_20)
+      fnm_21 = fresh_name(mut gen, b)
+      push(mut bnames, fnm_21)
+    }
+    mut abind: List[str] = []
+    mut bbind: List[str] = []
+    loop i in 0..anames.size { push(mut abind, anames[i]) }
+    loop i in 0..bnames.size { push(mut bbind, bnames[i]) }
+    push(mut gen.binds, .tuple((abind, a)))
+    push(mut gen.binds, .tuple((bbind, b)))
+    mut acc = __code_lit_float("0.0")
+    mut has_term = false
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      if i < anames.size and i < bnames.size {
+        term = build_diff_norm_sq_ty(
+          fty,
+          __code_var(anames[i]),
+          __code_var(bnames[i]),
+          mut gen,
+          fuel - 1,
+        )
+        acc = if has_term { __code_binop("+", acc, term) } else { term }
+        has_term = true
+      }
+    }
+    return acc
+  }
+  __code_error("`fixed_point` supports `f32` scalars, fixed-size arrays, tuples, and structs")
+}
+
+fn inline_lerp_expr(x0: Code[()], x1: Code[()], t: Code[()]) -> Code[()] {
+  __code_binop("+", x0, __code_binop("*", t, __code_binop("-", x1, x0)))
+}
+
+// Builds `(1.0 - t) * x0 + t * x1` over any fixed-size `f32` scalar, array, tuple, or struct.
+fn build_lerp_ty(
+  ty: str,
+  x0: Code[()],
+  x1: Code[()],
+  t: Code[()],
+  gen: mut OdeGen,
+  fuel: Nat,
+) -> Code[()]
+  decreases fuel
+{
+  if fuel == 0 {
+    return __code_error("`flow_interpolate` exceeded maximum type nesting depth")
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" {
+    return inline_lerp_expr(x0, x1, t)
+  }
+  if kind == "array" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 1 {
+      if __code_type_kind(elem_ty) == "f32" {
+        mut idx_names: List[str] = []
+        fnm_22 = fresh_name(mut gen, x0)
+        push(mut idx_names, fnm_22)
+        body = inline_lerp_expr(
+          __code_index(x0, make_idx_vars(idx_names, x0)),
+          __code_index(x1, make_idx_vars(idx_names, x1)),
+          t,
+        )
+        out_name = fresh_name(mut gen, x0)
+        push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
+        return __code_var(out_name)
+      }
+      n = dims[0]
+      mut elems: List[Code[()]] = []
+      loop i in 0..n {
+        mut i0: List[Code[()]] = []
+        push(mut i0, __code_lit_int(i))
+        mut i1: List[Code[()]] = []
+        push(mut i1, __code_lit_int(i))
+        el = build_lerp_ty(elem_ty, __code_index(x0, i0), __code_index(x1, i1), t, mut gen, fuel - 1)
+        push(mut elems, el)
+      }
+      return __code_array(elems)
+    }
+  }
+  if kind == "matrix" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 2 {
+      if __code_type_kind(elem_ty) == "f32" {
+        mut idx_names: List[str] = []
+        fnm_23 = fresh_name(mut gen, x0)
+        push(mut idx_names, fnm_23)
+        fnm_24 = fresh_name(mut gen, x0)
+        push(mut idx_names, fnm_24)
+        body = inline_lerp_expr(
+          __code_index(x0, make_idx_vars(idx_names, x0)),
+          __code_index(x1, make_idx_vars(idx_names, x1)),
+          t,
+        )
+        out_name = fresh_name(mut gen, x0)
+        push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
+        return __code_var(out_name)
+      }
+      rows = dims[0]
+      cols = dims[1]
+      mut row_codes: List[Code[()]] = []
+      loop r in 0..rows {
+        mut col_codes: List[Code[()]] = []
+        loop c in 0..cols {
+          mut i0: List[Code[()]] = []
+          push(mut i0, __code_lit_int(r))
+          push(mut i0, __code_lit_int(c))
+          mut i1: List[Code[()]] = []
+          push(mut i1, __code_lit_int(r))
+          push(mut i1, __code_lit_int(c))
+          el = build_lerp_ty(
+            elem_ty,
+            __code_index(x0, i0),
+            __code_index(x1, i1),
+            t,
+            mut gen,
+            fuel - 1,
+          )
+          push(mut col_codes, el)
+        }
+        push(mut row_codes, __code_array(col_codes))
+      }
+      return __code_array(row_codes)
+    }
+  }
+  if kind == "struct" {
+    sname = __code_type_name(ty)
+    fields = __code_type_fields(ty)
+    mut pairs: List[(str, Code[()])] = []
+    loop i in 0..fields.size {
+      (fname, fty) = fields[i]
+      el = build_lerp_ty(
+        fty,
+        __code_field(x0, fname),
+        __code_field(x1, fname),
+        t,
+        mut gen,
+        fuel - 1,
+      )
+      push(mut pairs, (fname, el))
+    }
+    return __code_struct(sname, pairs)
+  }
+  if kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut a_names: List[str] = []
+    mut b_names: List[str] = []
+    loop _ in 0..fields.size {
+      fnm_25 = fresh_name(mut gen, x0)
+      push(mut a_names, fnm_25)
+      fnm_26 = fresh_name(mut gen, x1)
+      push(mut b_names, fnm_26)
+    }
+    mut abind: List[str] = []
+    mut bbind: List[str] = []
+    loop i in 0..a_names.size { push(mut abind, a_names[i]) }
+    loop i in 0..b_names.size { push(mut bbind, b_names[i]) }
+    push(mut gen.binds, .tuple((abind, x0)))
+    push(mut gen.binds, .tuple((bbind, x1)))
+    mut elems: List[Code[()]] = []
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      if i < a_names.size and i < b_names.size {
+        el = build_lerp_ty(
+          fty,
+          __code_var(a_names[i]),
+          __code_var(b_names[i]),
+          t,
+          mut gen,
+          fuel - 1,
+        )
+        push(mut elems, el)
+      }
+    }
+    return __code_tuple(elems)
+  }
+  __code_error("`flow_interpolate` supports `f32` scalars, fixed-size arrays, tuples, and structs")
+}
+
+// Builds `x1 - x0` over any fixed-size `f32` scalar, array, tuple, or struct.
+fn build_sub_ty(
+  ty: str,
+  x1: Code[()],
+  x0: Code[()],
+  gen: mut OdeGen,
+  fuel: Nat,
+) -> Code[()]
+  decreases fuel
+{
+  if fuel == 0 {
+    return __code_error("`flow_target` exceeded maximum type nesting depth")
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" {
+    return __code_binop("-", x1, x0)
+  }
+  if kind == "array" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 1 {
+      if __code_type_kind(elem_ty) == "f32" {
+        mut idx_names: List[str] = []
+        fnm_27 = fresh_name(mut gen, x0)
+        push(mut idx_names, fnm_27)
+        body = __code_binop(
+          "-",
+          __code_index(x1, make_idx_vars(idx_names, x1)),
+          __code_index(x0, make_idx_vars(idx_names, x0)),
+        )
+        out_name = fresh_name(mut gen, x0)
+        push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
+        return __code_var(out_name)
+      }
+      n = dims[0]
+      mut elems: List[Code[()]] = []
+      loop i in 0..n {
+        mut i1: List[Code[()]] = []
+        push(mut i1, __code_lit_int(i))
+        mut i0: List[Code[()]] = []
+        push(mut i0, __code_lit_int(i))
+        el = build_sub_ty(elem_ty, __code_index(x1, i1), __code_index(x0, i0), mut gen, fuel - 1)
+        push(mut elems, el)
+      }
+      return __code_array(elems)
+    }
+  }
+  if kind == "matrix" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 2 {
+      if __code_type_kind(elem_ty) == "f32" {
+        mut idx_names: List[str] = []
+        fnm_28 = fresh_name(mut gen, x0)
+        push(mut idx_names, fnm_28)
+        fnm_29 = fresh_name(mut gen, x0)
+        push(mut idx_names, fnm_29)
+        body = __code_binop(
+          "-",
+          __code_index(x1, make_idx_vars(idx_names, x1)),
+          __code_index(x0, make_idx_vars(idx_names, x0)),
+        )
+        out_name = fresh_name(mut gen, x0)
+        push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
+        return __code_var(out_name)
+      }
+      rows = dims[0]
+      cols = dims[1]
+      mut row_codes: List[Code[()]] = []
+      loop r in 0..rows {
+        mut col_codes: List[Code[()]] = []
+        loop c in 0..cols {
+          mut i1: List[Code[()]] = []
+          push(mut i1, __code_lit_int(r))
+          push(mut i1, __code_lit_int(c))
+          mut i0: List[Code[()]] = []
+          push(mut i0, __code_lit_int(r))
+          push(mut i0, __code_lit_int(c))
+          el = build_sub_ty(
+            elem_ty,
+            __code_index(x1, i1),
+            __code_index(x0, i0),
+            mut gen,
+            fuel - 1,
+          )
+          push(mut col_codes, el)
+        }
+        push(mut row_codes, __code_array(col_codes))
+      }
+      return __code_array(row_codes)
+    }
+  }
+  if kind == "struct" {
+    sname = __code_type_name(ty)
+    fields = __code_type_fields(ty)
+    mut pairs: List[(str, Code[()])] = []
+    loop i in 0..fields.size {
+      (fname, fty) = fields[i]
+      el = build_sub_ty(
+        fty,
+        __code_field(x1, fname),
+        __code_field(x0, fname),
+        mut gen,
+        fuel - 1,
+      )
+      push(mut pairs, (fname, el))
+    }
+    return __code_struct(sname, pairs)
+  }
+  if kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut a_names: List[str] = []
+    mut b_names: List[str] = []
+    loop _ in 0..fields.size {
+      fnm_30 = fresh_name(mut gen, x1)
+      push(mut a_names, fnm_30)
+      fnm_31 = fresh_name(mut gen, x0)
+      push(mut b_names, fnm_31)
+    }
+    mut abind: List[str] = []
+    mut bbind: List[str] = []
+    loop i in 0..a_names.size { push(mut abind, a_names[i]) }
+    loop i in 0..b_names.size { push(mut bbind, b_names[i]) }
+    push(mut gen.binds, .tuple((abind, x1)))
+    push(mut gen.binds, .tuple((bbind, x0)))
+    mut elems: List[Code[()]] = []
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      if i < a_names.size and i < b_names.size {
+        el = build_sub_ty(
+          fty,
+          __code_var(a_names[i]),
+          __code_var(b_names[i]),
+          mut gen,
+          fuel - 1,
+        )
+        push(mut elems, el)
+      }
+    }
+    return __code_tuple(elems)
+  }
+  __code_error("`flow_target` supports `f32` scalars, fixed-size arrays, tuples, and structs")
+}
+
+// Single Euler step: `y + dt * f(y, t)`.
+fn emit_euler_step(
+  ty: str,
+  yref: Code[()],
+  tref: Code[()],
+  dtref: Code[()],
+  fc: Code[()],
+  gen: mut OdeGen,
+) -> Code[()] {
+  mut fargs: List[Code[()]] = []
+  push(mut fargs, yref)
+  push(mut fargs, tref)
+  k1_name = fresh_name(mut gen, yref)
+  push(mut gen.binds, .single((k1_name, invoke_ode_fn(fc, fargs))))
+  build_add_scaled_ty(ty, yref, __code_var(k1_name), dtref, mut gen, 64)
+}
+
+fn wrap_f32(expr: Code[()]) -> Code[()] {
+  mut args: List[Code[()]] = []
+  push(mut args, expr)
+  __code_call(__code_cast(code { ode_f32 }), args)
+}
+
+// Single Heun (2nd-order predictor-corrector) step.
+fn emit_heun_step(
+  ty: str,
+  yref: Code[()],
+  tref: Code[()],
+  dtref: Code[()],
+  fc: Code[()],
+  gen: mut OdeGen,
+) -> Code[()] {
+  mut f1args: List[Code[()]] = []
+  push(mut f1args, yref)
+  push(mut f1args, tref)
+  k1_name = fresh_name(mut gen, yref)
+  push(mut gen.binds, .single((k1_name, invoke_ode_fn(fc, f1args))))
+
+  ypred_name = fresh_name(mut gen, yref)
+  ypred_expr = build_add_scaled_ty(ty, yref, __code_var(k1_name), dtref, mut gen, 64)
+  push(mut gen.binds, .single((ypred_name, ypred_expr)))
+
+  t1_name = fresh_name(mut gen, tref)
+  push(mut gen.binds, .typed((t1_name, "f32", wrap_f32(__code_binop("+", tref, dtref)))))
+
+  mut f2args: List[Code[()]] = []
+  push(mut f2args, __code_var(ypred_name))
+  push(mut f2args, __code_var(t1_name))
+  k2_name = fresh_name(mut gen, yref)
+  push(mut gen.binds, .single((k2_name, invoke_ode_fn(fc, f2args))))
+
+  hdt_name = fresh_name(mut gen, dtref)
+  push(mut gen.binds, .typed((hdt_name, "f32", wrap_f32(__code_binop("*", __code_lit_float("0.5"), dtref)))))
+
+  build_heun_combine_ty(
+    ty,
+    yref,
+    __code_var(k1_name),
+    __code_var(k2_name),
+    __code_var(hdt_name),
+    mut gen,
+    64,
+  )
+}
+
+// Single classical 4th-order Runge-Kutta (RK4) step.
+fn emit_rk4_step(
+  ty: str,
+  yref: Code[()],
+  tref: Code[()],
+  dtref: Code[()],
+  fc: Code[()],
+  gen: mut OdeGen,
+) -> Code[()] {
+  hdt_name = fresh_name(mut gen, dtref)
+  push(mut gen.binds, .typed((hdt_name, "f32", wrap_f32(__code_binop("*", __code_lit_float("0.5"), dtref)))))
+  tmid_name = fresh_name(mut gen, tref)
+  push(mut gen.binds, .typed((tmid_name, "f32", wrap_f32(__code_binop("+", tref, __code_var(hdt_name))))))
+  tend_name = fresh_name(mut gen, tref)
+  push(mut gen.binds, .typed((tend_name, "f32", wrap_f32(__code_binop("+", tref, dtref)))))
+
+  mut f1args: List[Code[()]] = []
+  push(mut f1args, yref)
+  push(mut f1args, tref)
+  k1_name = fresh_name(mut gen, yref)
+  push(mut gen.binds, .single((k1_name, invoke_ode_fn(fc, f1args))))
+
+  y2_name = fresh_name(mut gen, yref)
+  y2_expr = build_add_scaled_ty(ty, yref, __code_var(k1_name), __code_var(hdt_name), mut gen, 64)
+  push(mut gen.binds, .single((y2_name, y2_expr)))
+
+  mut f2args: List[Code[()]] = []
+  push(mut f2args, __code_var(y2_name))
+  push(mut f2args, __code_var(tmid_name))
+  k2_name = fresh_name(mut gen, yref)
+  push(mut gen.binds, .single((k2_name, invoke_ode_fn(fc, f2args))))
+
+  y3_name = fresh_name(mut gen, yref)
+  y3_expr = build_add_scaled_ty(ty, yref, __code_var(k2_name), __code_var(hdt_name), mut gen, 64)
+  push(mut gen.binds, .single((y3_name, y3_expr)))
+
+  mut f3args: List[Code[()]] = []
+  push(mut f3args, __code_var(y3_name))
+  push(mut f3args, __code_var(tmid_name))
+  k3_name = fresh_name(mut gen, yref)
+  push(mut gen.binds, .single((k3_name, invoke_ode_fn(fc, f3args))))
+
+  y4_name = fresh_name(mut gen, yref)
+  y4_expr = build_add_scaled_ty(ty, yref, __code_var(k3_name), dtref, mut gen, 64)
+  push(mut gen.binds, .single((y4_name, y4_expr)))
+
+  mut f4args: List[Code[()]] = []
+  push(mut f4args, __code_var(y4_name))
+  push(mut f4args, __code_var(tend_name))
+  k4_name = fresh_name(mut gen, yref)
+  push(mut gen.binds, .single((k4_name, invoke_ode_fn(fc, f4args))))
+
+  dt6_name = fresh_name(mut gen, dtref)
+  push(mut gen.binds, .typed((dt6_name, "f32", wrap_f32(__code_binop("/", dtref, __code_lit_float("6.0"))))))
+
+  build_rk4_combine_ty(
+    ty,
+    yref,
+    __code_var(k1_name),
+    __code_var(k2_name),
+    __code_var(k3_name),
+    __code_var(k4_name),
+    __code_var(dt6_name),
+    mut gen,
+    64,
+  )
+}
+
+// Single-step `Code` helpers spliced inside runtime `loop`s for large or dynamic step counts.
+fn ode_euler_step[S](
+  y: Code[S],
+  t: Code[f32],
+  dt: Code[f32],
+  f: Code[fn(S, f32) -> S],
+) -> Code[S] {
+  yc = __code_cast(y)
+  tc = __code_cast(t)
+  dtc = __code_cast(dt)
+  fc = __code_cast(f)
+  ty = __code_type(yc)
+  mut gen = OdeGen(next_tmp: 0, binds: [])
+  yname = fresh_name(mut gen, yc)
+  tname = fresh_name(mut gen, tc)
+  dtname = fresh_name(mut gen, dtc)
+  push(mut gen.binds, .single((yname, yc)))
+  push(mut gen.binds, .typed((tname, "f32", tc)))
+  push(mut gen.binds, .typed((dtname, "f32", dtc)))
+  res = emit_euler_step(ty, __code_var(yname), __code_var(tname), __code_var(dtname), fc, mut gen)
+  __code_cast(wrap_binds(gen.binds, res))
+}
+
+fn ode_heun_step[S](
+  y: Code[S],
+  t: Code[f32],
+  dt: Code[f32],
+  f: Code[fn(S, f32) -> S],
+) -> Code[S] {
+  yc = __code_cast(y)
+  tc = __code_cast(t)
+  dtc = __code_cast(dt)
+  fc = __code_cast(f)
+  ty = __code_type(yc)
+  mut gen = OdeGen(next_tmp: 0, binds: [])
+  yname = fresh_name(mut gen, yc)
+  tname = fresh_name(mut gen, tc)
+  dtname = fresh_name(mut gen, dtc)
+  push(mut gen.binds, .single((yname, yc)))
+  push(mut gen.binds, .typed((tname, "f32", tc)))
+  push(mut gen.binds, .typed((dtname, "f32", dtc)))
+  res = emit_heun_step(ty, __code_var(yname), __code_var(tname), __code_var(dtname), fc, mut gen)
+  __code_cast(wrap_binds(gen.binds, res))
+}
+
+fn ode_rk4_step[S](
+  y: Code[S],
+  t: Code[f32],
+  dt: Code[f32],
+  f: Code[fn(S, f32) -> S],
+) -> Code[S] {
+  yc = __code_cast(y)
+  tc = __code_cast(t)
+  dtc = __code_cast(dt)
+  fc = __code_cast(f)
+  ty = __code_type(yc)
+  mut gen = OdeGen(next_tmp: 0, binds: [])
+  yname = fresh_name(mut gen, yc)
+  tname = fresh_name(mut gen, tc)
+  dtname = fresh_name(mut gen, dtc)
+  push(mut gen.binds, .single((yname, yc)))
+  push(mut gen.binds, .typed((tname, "f32", tc)))
+  push(mut gen.binds, .typed((dtname, "f32", dtc)))
+  res = emit_rk4_step(ty, __code_var(yname), __code_var(tname), __code_var(dtname), fc, mut gen)
+  __code_cast(wrap_binds(gen.binds, res))
+}
+
+fn ode_fixed_point_step[S](z: Code[S], f: Code[fn(S) -> S]) -> Code[(S, f32)] {
+  zc = __code_cast(z)
+  fc = __code_cast(f)
+  ty = __code_type(zc)
+  mut gen = OdeGen(next_tmp: 0, binds: [])
+  zname = fresh_name(mut gen, zc)
+  push(mut gen.binds, .single((zname, zc)))
+  mut fargs: List[Code[()]] = []
+  push(mut fargs, __code_var(zname))
+  zn_name = fresh_name(mut gen, zc)
+  push(mut gen.binds, .single((zn_name, invoke_ode_fn(fc, fargs))))
+  diff_sq = build_diff_norm_sq_ty(ty, __code_var(zn_name), __code_var(zname), mut gen, 64)
+  mut pair: List[Code[()]] = []
+  push(mut pair, __code_var(zn_name))
+  push(mut pair, diff_sq)
+  __code_cast(wrap_binds(gen.binds, __code_tuple(pair)))
+}
+
+// Integrates `dy/dt = f(y, t)` from `t0` to `t1` in `steps` explicit Euler steps.
+pub fn euler[S: Discard](
+  y0: Code[S],
+  t0: Code[f32],
+  t1: Code[f32],
+  steps: Code[Pos],
+  f: Code[fn(S, f32) -> S],
+) -> Code[S] {
+  match small_const_steps(__code_cast(steps)) {
+    .some(n) {
+      yc = __code_cast(y0)
+      t0c = __code_cast(t0)
+      t1c = __code_cast(t1)
+      fc = __code_cast(f)
+      ty = __code_type(yc)
+      mut gen = OdeGen(next_tmp: 0, binds: [])
+      t0_name = fresh_name(mut gen, t0c)
+      t1_name = fresh_name(mut gen, t1c)
+      dt_name = fresh_name(mut gen, t0c)
+      push(mut gen.binds, .typed((t0_name, "f32", wrap_f32(t0c))))
+      push(mut gen.binds, .typed((t1_name, "f32", wrap_f32(t1c))))
+      dt_expr = wrap_f32(__code_binop(
+        "/",
+        __code_binop("-", __code_var(t1_name), __code_var(t0_name)),
+        __code_lit_float("{n}.0"),
+      ))
+      push(mut gen.binds, .typed((dt_name, "f32", dt_expr)))
+      init_name = fresh_name(mut gen, yc)
+      mut cur_name = init_name
+      push(mut gen.binds, .single((cur_name, yc)))
+      loop i in 0..n {
+        t_cur = if i == 0 {
+          __code_var(t0_name)
+        } else {
+          tn = fresh_name(mut gen, t0c)
+          t_expr = wrap_f32(__code_binop(
+            "+",
+            __code_var(t0_name),
+            __code_binop("*", __code_lit_float("{i}.0"), __code_var(dt_name)),
+          ))
+          push(mut gen.binds, .typed((tn, "f32", t_expr)))
+          __code_var(tn)
+        }
+        next_expr = emit_euler_step(ty, __code_var(cur_name), t_cur, __code_var(dt_name), fc, mut gen)
+        next_name = fresh_name(mut gen, yc)
+        push(mut gen.binds, .single((next_name, next_expr)))
+        cur_name = next_name
+      }
+      __code_cast(wrap_binds(gen.binds, __code_var(cur_name)))
+    }
+    .none {
+      code {
+        mut y = run(y0)
+        t0_val: f32 = run(t0)
+        t1_val: f32 = run(t1)
+        n_steps: Pos = run(steps)
+        dt: f32 = (t1_val - t0_val) / float(n_steps)
+        loop i in 0..n_steps {
+          t: f32 = t0_val + float(i) * dt
+          y = ode_euler_step(y, t, dt, run(f))
+        }
+        y
+      }
+    }
+  }
+}
+
+// Integrates `dy/dt = f(y, t)` from `t0` to `t1` in `steps` 2nd-order Heun steps.
+pub fn heun[S: Discard](
+  y0: Code[S],
+  t0: Code[f32],
+  t1: Code[f32],
+  steps: Code[Pos],
+  f: Code[fn(S, f32) -> S],
+) -> Code[S] {
+  match small_const_steps(__code_cast(steps)) {
+    .some(n) {
+      yc = __code_cast(y0)
+      t0c = __code_cast(t0)
+      t1c = __code_cast(t1)
+      fc = __code_cast(f)
+      ty = __code_type(yc)
+      mut gen = OdeGen(next_tmp: 0, binds: [])
+      t0_name = fresh_name(mut gen, t0c)
+      t1_name = fresh_name(mut gen, t1c)
+      dt_name = fresh_name(mut gen, t0c)
+      push(mut gen.binds, .typed((t0_name, "f32", wrap_f32(t0c))))
+      push(mut gen.binds, .typed((t1_name, "f32", wrap_f32(t1c))))
+      dt_expr = wrap_f32(__code_binop(
+        "/",
+        __code_binop("-", __code_var(t1_name), __code_var(t0_name)),
+        __code_lit_float("{n}.0"),
+      ))
+      push(mut gen.binds, .typed((dt_name, "f32", dt_expr)))
+      init_name = fresh_name(mut gen, yc)
+      mut cur_name = init_name
+      push(mut gen.binds, .single((cur_name, yc)))
+      loop i in 0..n {
+        t_cur = if i == 0 {
+          __code_var(t0_name)
+        } else {
+          tn = fresh_name(mut gen, t0c)
+          t_expr = wrap_f32(__code_binop(
+            "+",
+            __code_var(t0_name),
+            __code_binop("*", __code_lit_float("{i}.0"), __code_var(dt_name)),
+          ))
+          push(mut gen.binds, .typed((tn, "f32", t_expr)))
+          __code_var(tn)
+        }
+        next_expr = emit_heun_step(ty, __code_var(cur_name), t_cur, __code_var(dt_name), fc, mut gen)
+        next_name = fresh_name(mut gen, yc)
+        push(mut gen.binds, .single((next_name, next_expr)))
+        cur_name = next_name
+      }
+      __code_cast(wrap_binds(gen.binds, __code_var(cur_name)))
+    }
+    .none {
+      code {
+        mut y = run(y0)
+        t0_val: f32 = run(t0)
+        t1_val: f32 = run(t1)
+        n_steps: Pos = run(steps)
+        dt: f32 = (t1_val - t0_val) / float(n_steps)
+        loop i in 0..n_steps {
+          t: f32 = t0_val + float(i) * dt
+          y = ode_heun_step(y, t, dt, run(f))
+        }
+        y
+      }
+    }
+  }
+}
+
+// Integrates `dy/dt = f(y, t)` from `t0` to `t1` in `steps` 4th-order Runge-Kutta steps.
+pub fn rk4[S: Discard](
+  y0: Code[S],
+  t0: Code[f32],
+  t1: Code[f32],
+  steps: Code[Pos],
+  f: Code[fn(S, f32) -> S],
+) -> Code[S] {
+  match small_const_steps(__code_cast(steps)) {
+    .some(n) {
+      yc = __code_cast(y0)
+      t0c = __code_cast(t0)
+      t1c = __code_cast(t1)
+      fc = __code_cast(f)
+      ty = __code_type(yc)
+      mut gen = OdeGen(next_tmp: 0, binds: [])
+      t0_name = fresh_name(mut gen, t0c)
+      t1_name = fresh_name(mut gen, t1c)
+      dt_name = fresh_name(mut gen, t0c)
+      push(mut gen.binds, .typed((t0_name, "f32", wrap_f32(t0c))))
+      push(mut gen.binds, .typed((t1_name, "f32", wrap_f32(t1c))))
+      dt_expr = wrap_f32(__code_binop(
+        "/",
+        __code_binop("-", __code_var(t1_name), __code_var(t0_name)),
+        __code_lit_float("{n}.0"),
+      ))
+      push(mut gen.binds, .typed((dt_name, "f32", dt_expr)))
+      init_name = fresh_name(mut gen, yc)
+      mut cur_name = init_name
+      push(mut gen.binds, .single((cur_name, yc)))
+      loop i in 0..n {
+        t_cur = if i == 0 {
+          __code_var(t0_name)
+        } else {
+          tn = fresh_name(mut gen, t0c)
+          t_expr = wrap_f32(__code_binop(
+            "+",
+            __code_var(t0_name),
+            __code_binop("*", __code_lit_float("{i}.0"), __code_var(dt_name)),
+          ))
+          push(mut gen.binds, .typed((tn, "f32", t_expr)))
+          __code_var(tn)
+        }
+        next_expr = emit_rk4_step(ty, __code_var(cur_name), t_cur, __code_var(dt_name), fc, mut gen)
+        next_name = fresh_name(mut gen, yc)
+        push(mut gen.binds, .single((next_name, next_expr)))
+        cur_name = next_name
+      }
+      __code_cast(wrap_binds(gen.binds, __code_var(cur_name)))
+    }
+    .none {
+      code {
+        mut y = run(y0)
+        t0_val: f32 = run(t0)
+        t1_val: f32 = run(t1)
+        n_steps: Pos = run(steps)
+        dt: f32 = (t1_val - t0_val) / float(n_steps)
+        loop i in 0..n_steps {
+          t: f32 = t0_val + float(i) * dt
+          y = ode_rk4_step(y, t, dt, run(f))
+        }
+        y
+      }
+    }
+  }
+}
+
+// Iterates `z = f(z)` up to `max_steps`, stopping early when `||z_next - z|| <= tol`.
+pub fn fixed_point[S: Discard](
+  z0: Code[S],
+  max_steps: Code[Nat],
+  tol: Code[f32],
+  f: Code[fn(S) -> S],
+) -> Code[S] {
+  code {
+    mut z = run(z0)
+    tol_val: f32 = run(tol)
+    n_max: Nat = run(max_steps)
+    loop _ in 0..n_max {
+      (z_next, diff_sq) = ode_fixed_point_step(z, run(f))
+      z = z_next
+      if ode_converged(diff_sq, tol_val) {
+        break
+      }
+    }
+    z
+  }
+}
+
+// Straight-line Flow Matching interpolation `(1.0 - t) * x0 + t * x1`.
+pub fn flow_interpolate[S](x0: Code[S], x1: Code[S], t: Code[f32]) -> Code[S] {
+  x0c = __code_cast(x0)
+  x1c = __code_cast(x1)
+  tc = __code_cast(t)
+  ty = __code_type(x0c)
+  mut gen = OdeGen(next_tmp: 0, binds: [])
+  a_name = fresh_name(mut gen, x0c)
+  b_name = fresh_name(mut gen, x1c)
+  t_name = fresh_name(mut gen, tc)
+  push(mut gen.binds, .single((a_name, x0c)))
+  push(mut gen.binds, .single((b_name, x1c)))
+  push(mut gen.binds, .typed((t_name, "f32", tc)))
+  res = build_lerp_ty(ty, __code_var(a_name), __code_var(b_name), __code_var(t_name), mut gen, 64)
+  __code_cast(wrap_binds(gen.binds, res))
+}
+
+// Straight-line Flow Matching target velocity `x1 - x0`.
+pub fn flow_target[S](x0: Code[S], x1: Code[S]) -> Code[S] {
+  x0c = __code_cast(x0)
+  x1c = __code_cast(x1)
+  ty = __code_type(x0c)
+  mut gen = OdeGen(next_tmp: 0, binds: [])
+  a_name = fresh_name(mut gen, x0c)
+  b_name = fresh_name(mut gen, x1c)
+  push(mut gen.binds, .single((a_name, x0c)))
+  push(mut gen.binds, .single((b_name, x1c)))
+  res = build_sub_ty(ty, __code_var(b_name), __code_var(a_name), mut gen, 64)
+  __code_cast(wrap_binds(gen.binds, res))
+}
+
+// Samples from a Flow Matching velocity field by integrating `t` from `0.0` to `1.0` with RK4.
+pub fn flow_sample[S: Discard](
+  x0: Code[S],
+  steps: Code[Pos],
+  velocity: Code[fn(S, f32) -> S],
+) -> Code[S] {
+  rk4(x0, code { 0.0 }, code { 1.0 }, steps, velocity)
+}

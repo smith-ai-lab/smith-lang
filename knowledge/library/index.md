@@ -13,6 +13,7 @@ The modules of the standard library, one file each, named for the module. A modu
 - [nn.md](nn.md): `std.nn`, with fixed-size `Linear` and `Norm` layers, deterministic initialization, activations, and losses.
 - [optim.md](optim.md): `std.optim`, with generic fixed-size SGD (`sgd_step`, `Sgd[M]`) and `Adam[M]` / AdamW optimizers over arbitrary model structs.
 - [pc.md](pc.md): `std.pc`, with Hebbian/Oja local synaptic rules and predictive coding (continuous iPC `tick` and settle-then-update `infer`/`updates`) over fixed-size models on CPU or GPU.
+- [ode.md](ode.md): `std.ode`, with generic fixed-size ODE integrators (`euler`, `heun`, `rk4`), fixed-point iteration (`fixed_point`), and Flow Matching helpers (`flow_interpolate`, `flow_target`, `flow_sample`).
 - [bits.md](bits.md): `std.bits`, the `Bits` trait, and its functions on the bits of a range that fills a size.
 - [map.md](map.md): `Map`, which finds a value by its key, kept in the order its entries were added, and the `Hash` trait a key needs.
 - [set.md](set.md): `Set`, which keeps distinct values in the order they were added and tests membership in constant time.
