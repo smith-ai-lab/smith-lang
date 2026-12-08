@@ -44,6 +44,14 @@ pub const OP_WIN_CLEAR: u32 = 10;
 pub const GRAPHICS_SHADER_SPIRV: u32 = 0;
 pub const GRAPHICS_SHADER_MSL: u32 = 1;
 
+/// Maximum untrusted wire lengths accepted by [`serve_stream_with_backend`].
+pub const MAX_TITLE_BYTES: usize = 4 * 1024;
+pub const MAX_VERTEX_FIELDS: usize = 256;
+pub const MAX_SHADER_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_ENTRY_BYTES: usize = 1024;
+pub const MAX_MESH_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_UNIFORM_BYTES: usize = 64 * 1024;
+
 fn shader_type_to_u32(ty: ShaderType) -> u32 {
     match ty {
         ShaderType::F32 => 0,
@@ -354,6 +362,24 @@ fn read_u64<R: Read>(r: &mut R) -> io::Result<u64> {
     Ok(u64::from_le_bytes(buf))
 }
 
+fn read_bytes_capped<R: Read>(r: &mut R, len: usize, max: usize) -> io::Result<Vec<u8>> {
+    if len > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("wire length {len} exceeds cap {max}"),
+        ));
+    }
+    let mut buf = Vec::new();
+    r.by_ref().take(len as u64).read_to_end(&mut buf)?;
+    if buf.len() != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated wire payload",
+        ));
+    }
+    Ok(buf)
+}
+
 fn write_u32<W: Write>(w: &mut W, v: u32) -> io::Result<()> {
     w.write_all(&v.to_le_bytes())
 }
@@ -378,6 +404,12 @@ fn read_graphics_pipeline<R: Read>(r: &mut R) -> io::Result<Result<StoredPipelin
     let uniform_size = read_u32(r)?;
     let has_uniforms = read_u32(r)? != 0;
     let field_count = read_u32(r)? as usize;
+    if field_count > MAX_VERTEX_FIELDS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("vertex field count {field_count} exceeds cap {MAX_VERTEX_FIELDS}"),
+        ));
+    }
 
     let mut vertex_fields = Vec::with_capacity(field_count);
     let mut bad_type = false;
@@ -423,10 +455,14 @@ fn read_graphics_pipeline<R: Read>(r: &mut R) -> io::Result<Result<StoredPipelin
         GRAPHICS_SHADER_SPIRV => {
             let vs_len = read_u32(r)? as usize;
             let fs_len = read_u32(r)? as usize;
-            let mut vs_bytes = vec![0u8; vs_len];
-            r.read_exact(&mut vs_bytes)?;
-            let mut fs_bytes = vec![0u8; fs_len];
-            r.read_exact(&mut fs_bytes)?;
+            if vs_len > MAX_SHADER_BYTES || fs_len > MAX_SHADER_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SPIR-V shader length exceeds cap",
+                ));
+            }
+            let vs_bytes = read_bytes_capped(r, vs_len, MAX_SHADER_BYTES)?;
+            let fs_bytes = read_bytes_capped(r, fs_len, MAX_SHADER_BYTES)?;
             if bad_type {
                 return Ok(Err("unknown vertex shader field type".to_string()));
             }
@@ -453,12 +489,18 @@ fn read_graphics_pipeline<R: Read>(r: &mut R) -> io::Result<Result<StoredPipelin
             let vs_entry_len = read_u32(r)? as usize;
             let fs_entry_len = read_u32(r)? as usize;
             let src_len = read_u32(r)? as usize;
-            let mut vs_entry_bytes = vec![0u8; vs_entry_len];
-            r.read_exact(&mut vs_entry_bytes)?;
-            let mut fs_entry_bytes = vec![0u8; fs_entry_len];
-            r.read_exact(&mut fs_entry_bytes)?;
-            let mut src_bytes = vec![0u8; src_len];
-            r.read_exact(&mut src_bytes)?;
+            if vs_entry_len > MAX_ENTRY_BYTES
+                || fs_entry_len > MAX_ENTRY_BYTES
+                || src_len > MAX_SHADER_BYTES
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MSL shader length exceeds cap",
+                ));
+            }
+            let vs_entry_bytes = read_bytes_capped(r, vs_entry_len, MAX_ENTRY_BYTES)?;
+            let fs_entry_bytes = read_bytes_capped(r, fs_entry_len, MAX_ENTRY_BYTES)?;
+            let src_bytes = read_bytes_capped(r, src_len, MAX_SHADER_BYTES)?;
             if bad_type {
                 return Ok(Err("unknown vertex shader field type".to_string()));
             }
@@ -503,8 +545,7 @@ pub fn serve_stream_with_backend<S: Read + Write, B: WindowBackend>(
                 let width = read_u32(&mut stream)?;
                 let height = read_u32(&mut stream)?;
                 let title_len = read_u32(&mut stream)? as usize;
-                let mut title_bytes = vec![0u8; title_len];
-                stream.read_exact(&mut title_bytes)?;
+                let title_bytes = read_bytes_capped(&mut stream, title_len, MAX_TITLE_BYTES)?;
                 let title = String::from_utf8_lossy(&title_bytes).into_owned();
                 let cfg = WindowConfig::new(title, width, height);
                 match backend.create(&cfg) {
@@ -602,8 +643,7 @@ pub fn serve_stream_with_backend<S: Read + Write, B: WindowBackend>(
             OP_WIN_UPLOAD_MESH => (|| {
                 let vertex_count = read_u32(&mut stream)?;
                 let byte_len = read_u32(&mut stream)? as usize;
-                let mut vertex_bytes = vec![0u8; byte_len];
-                stream.read_exact(&mut vertex_bytes)?;
+                let vertex_bytes = read_bytes_capped(&mut stream, byte_len, MAX_MESH_BYTES)?;
                 let id = next_mesh_id;
                 next_mesh_id += 1;
                 meshes.insert(
@@ -637,8 +677,7 @@ pub fn serve_stream_with_backend<S: Read + Write, B: WindowBackend>(
                 let pipeline_id = read_u64(&mut stream)?;
                 let mesh_id = read_u64(&mut stream)?;
                 let uniform_len = read_u32(&mut stream)? as usize;
-                let mut uniform_bytes = vec![0u8; uniform_len];
-                stream.read_exact(&mut uniform_bytes)?;
+                let uniform_bytes = read_bytes_capped(&mut stream, uniform_len, MAX_UNIFORM_BYTES)?;
                 if active_frame_win.is_some() {
                     frame_draws.push(PendingDraw {
                         pipeline_id,

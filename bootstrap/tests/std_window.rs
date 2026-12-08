@@ -22,8 +22,10 @@ use smith::target::window::wayland::{
 };
 use smith::target::window::{PointerButton, WindowConfig, WindowEvent, WindowKey};
 use smith::target::window_runtime::{
-    HostDraw, StoredPipeline, WINDOW_FD, WindowBackend, decode_window_event, encode_window_event,
-    serve_stream_with_backend,
+    GRAPHICS_SHADER_MSL, GRAPHICS_SHADER_SPIRV, HostDraw, MAX_ENTRY_BYTES, MAX_MESH_BYTES,
+    MAX_SHADER_BYTES, MAX_TITLE_BYTES, MAX_UNIFORM_BYTES, MAX_VERTEX_FIELDS, OP_WIN_CREATE,
+    OP_WIN_DRAW, OP_WIN_REGISTER_PIPELINE, OP_WIN_UPLOAD_MESH, StoredPipeline, WINDOW_FD,
+    WindowBackend, decode_window_event, encode_window_event, serve_stream_with_backend,
 };
 use smith::{
     check, compile, emit_gpu_graphics_pipelines, emit_gpu_msl_graphics_pipelines, lower, scalar,
@@ -51,6 +53,10 @@ pub const ONCE: &[Test] = &[
     (
         "window_runtime_event_codec_and_uses_window",
         window_runtime_event_codec_and_uses_window,
+    ),
+    (
+        "window_runtime_caps_wire_allocations_and_handles_truncation",
+        window_runtime_caps_wire_allocations_and_handles_truncation,
     ),
 ];
 
@@ -868,6 +874,224 @@ fn main() <Gpu, Diverge> {
         !custom_prog.uses_window(),
         "custom with Window handler must not pull in OS window runtime"
     );
+}
+
+fn window_runtime_caps_wire_allocations_and_handles_truncation() {
+    use std::io::{self, Cursor, Read, Write};
+
+    struct MemStream {
+        input: Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl MemStream {
+        fn new(bytes: Vec<u8>) -> Self {
+            Self {
+                input: Cursor::new(bytes),
+                output: Vec::new(),
+            }
+        }
+    }
+
+    impl Read for MemStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for MemStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.output.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct CountingBackend {
+        created: usize,
+    }
+
+    impl WindowBackend for CountingBackend {
+        fn create(&mut self, _config: &WindowConfig) -> Result<u64, String> {
+            self.created += 1;
+            Ok(self.created as u64)
+        }
+
+        fn close(&mut self, _win_id: u64) {}
+
+        fn next_event(&mut self, _win_id: u64) -> Result<WindowEvent, String> {
+            Ok(WindowEvent::Close)
+        }
+
+        fn request_redraw(&mut self, _win_id: u64) {}
+
+        fn window_size(&self, _win_id: u64) -> Option<(u32, u32)> {
+            None
+        }
+
+        fn present_frame(
+            &mut self,
+            _win_id: u64,
+            _clear_color: [f32; 4],
+            _draws: &[HostDraw<'_>],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let words = |ws: &[u32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(ws.len() * 4);
+        for w in ws {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    };
+
+    // Oversized length frames across every variable-length wire message must
+    // terminate cleanly without panicking or attempting huge allocations.
+    let oversized_cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "create_title_u32_max",
+            words(&[OP_WIN_CREATE, 640, 480, u32::MAX]),
+        ),
+        (
+            "create_title_over_cap",
+            words(&[OP_WIN_CREATE, 640, 480, (MAX_TITLE_BYTES + 1) as u32]),
+        ),
+        (
+            "upload_mesh_u32_max",
+            words(&[OP_WIN_UPLOAD_MESH, 3, u32::MAX]),
+        ),
+        (
+            "upload_mesh_over_cap",
+            words(&[OP_WIN_UPLOAD_MESH, 3, (MAX_MESH_BYTES + 1) as u32]),
+        ),
+        (
+            "draw_uniform_u32_max",
+            words(&[OP_WIN_DRAW, 1, 0, 1, 0, u32::MAX]),
+        ),
+        (
+            "draw_uniform_over_cap",
+            words(&[OP_WIN_DRAW, 1, 0, 1, 0, (MAX_UNIFORM_BYTES + 1) as u32]),
+        ),
+        (
+            "pipeline_field_count_u32_max",
+            words(&[
+                OP_WIN_REGISTER_PIPELINE,
+                GRAPHICS_SHADER_SPIRV,
+                16,
+                0,
+                0,
+                u32::MAX,
+            ]),
+        ),
+        (
+            "pipeline_field_count_over_cap",
+            words(&[
+                OP_WIN_REGISTER_PIPELINE,
+                GRAPHICS_SHADER_SPIRV,
+                16,
+                0,
+                0,
+                (MAX_VERTEX_FIELDS + 1) as u32,
+            ]),
+        ),
+        (
+            "pipeline_spirv_vs_over_cap",
+            words(&[
+                OP_WIN_REGISTER_PIPELINE,
+                GRAPHICS_SHADER_SPIRV,
+                16,
+                0,
+                0,
+                0,
+                (MAX_SHADER_BYTES + 1) as u32,
+                0,
+            ]),
+        ),
+        (
+            "pipeline_spirv_fs_u32_max",
+            words(&[
+                OP_WIN_REGISTER_PIPELINE,
+                GRAPHICS_SHADER_SPIRV,
+                16,
+                0,
+                0,
+                0,
+                0,
+                u32::MAX,
+            ]),
+        ),
+        (
+            "pipeline_msl_entry_over_cap",
+            words(&[
+                OP_WIN_REGISTER_PIPELINE,
+                GRAPHICS_SHADER_MSL,
+                16,
+                0,
+                0,
+                0,
+                (MAX_ENTRY_BYTES + 1) as u32,
+                0,
+                0,
+            ]),
+        ),
+        (
+            "pipeline_msl_src_u32_max",
+            words(&[
+                OP_WIN_REGISTER_PIPELINE,
+                GRAPHICS_SHADER_MSL,
+                16,
+                0,
+                0,
+                0,
+                0,
+                0,
+                u32::MAX,
+            ]),
+        ),
+    ];
+
+    for (name, frame) in oversized_cases {
+        let backend = serve_stream_with_backend(MemStream::new(frame), CountingBackend { created: 0 });
+        assert_eq!(
+            backend.created, 0,
+            "oversized frame `{name}` must not create a window"
+        );
+    }
+
+    // Truncated frames (valid lengths within caps, but EOF before payload ends)
+    // must also exit cleanly without panicking or pre-allocating the full cap.
+    let mut trunc_title = words(&[OP_WIN_CREATE, 640, 480, MAX_TITLE_BYTES as u32]);
+    trunc_title.extend_from_slice(b"abc");
+    let trunc_mesh = words(&[OP_WIN_UPLOAD_MESH, 3, MAX_MESH_BYTES as u32]);
+    let trunc_header = words(&[OP_WIN_CREATE, 640]);
+    let trunc_pipeline = words(&[
+        OP_WIN_REGISTER_PIPELINE,
+        GRAPHICS_SHADER_SPIRV,
+        16,
+        0,
+        0,
+        0,
+        1024,
+        1024,
+    ]);
+
+    for (name, frame) in [
+        ("truncated_title", trunc_title),
+        ("truncated_mesh", trunc_mesh),
+        ("truncated_header", trunc_header),
+        ("truncated_pipeline", trunc_pipeline),
+    ] {
+        let backend = serve_stream_with_backend(MemStream::new(frame), CountingBackend { created: 0 });
+        assert_eq!(
+            backend.created, 0,
+            "truncated frame `{name}` must not create a window"
+        );
+    }
 }
 
 #[cfg(unix)]
