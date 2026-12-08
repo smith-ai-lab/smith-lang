@@ -19,6 +19,16 @@ impl Fmt[ProcessError] {
   }
 }
 
+impl Convert[ProcessError, str] {
+  fn convert(a: take ProcessError) -> str {
+    match a {
+      .not_found(program) { program }
+      .spawn_failed(reason) { reason }
+      .invalid_arg(reason) { reason }
+    }
+  }
+}
+
 // Permission to run external programs.
 pub effect Process {
   pub fn run(program: str, args: Slice[str]) -> Result[i32, ProcessError]

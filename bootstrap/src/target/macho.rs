@@ -121,6 +121,7 @@ pub fn slot(call: Raw) -> usize {
         | Raw::ProcessRead
         | Raw::ProcessWrite
         | Raw::ProcessClose
+        | Raw::ProcessEnv
         | Raw::GpuOpen
         | Raw::GpuClose
         | Raw::GpuGetenv => {
@@ -168,10 +169,8 @@ pub fn imports(
     process: bool,
     gpu: bool,
 ) -> &'static [&'static str] {
-    if gpu {
+    if gpu || process {
         &IMPORTS
-    } else if process {
-        &IMPORTS[..29]
     } else if descriptors {
         &IMPORTS[..26]
     } else if files {

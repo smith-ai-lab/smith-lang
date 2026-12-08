@@ -65,9 +65,9 @@ const ALL_IMPORTS: [&str; 10] = [
     "GetLastError",
 ];
 /// The symbols of `KERNEL32.dll` of a program that runs external processes,
-/// extending `ALL_IMPORTS` with `CreateProcessW`, `WaitForSingleObject`, and
-/// `GetExitCodeProcess`.
-const PROCESS_IMPORTS: [&str; 13] = [
+/// extending `ALL_IMPORTS` with `CreateProcessW`, `WaitForSingleObject`,
+/// `GetExitCodeProcess`, and `GetEnvironmentVariableW`.
+const PROCESS_IMPORTS: [&str; 14] = [
     "GetStdHandle",
     "WriteFile",
     "ExitProcess",
@@ -81,6 +81,7 @@ const PROCESS_IMPORTS: [&str; 13] = [
     "CreateProcessW",
     "WaitForSingleObject",
     "GetExitCodeProcess",
+    "GetEnvironmentVariableW",
 ];
 pub const CREATE_FILE: usize = 6;
 pub const CLOSE_HANDLE: usize = 7;
@@ -89,6 +90,7 @@ pub const GET_LAST_ERROR: usize = 9;
 pub const CREATE_PROCESS: usize = 10;
 pub const WAIT_FOR_SINGLE_OBJECT: usize = 11;
 pub const GET_EXIT_CODE_PROCESS: usize = 12;
+pub const GET_ENVIRONMENT_VARIABLE: usize = 13;
 /// How many symbols of `KERNEL32.dll` a program imports when it takes every one
 /// of them, which one that carries `net`, asks for files, or runs processes does.
 pub const fn kernel_len(files: bool, process: bool) -> usize {

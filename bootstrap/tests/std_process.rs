@@ -21,6 +21,10 @@ pub const ONCE: &[Test] = &[
         "package_target_default_override_invalid_and_boot_task",
         package_target_default_override_invalid_and_boot_task,
     ),
+    (
+        "boot_without_smith_on_path_convert_errors_and_report_errors",
+        boot_without_smith_on_path_convert_errors_and_report_errors,
+    ),
 ];
 
 fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
@@ -545,3 +549,184 @@ pub fn try_build() -> Result[(), str] <Console, Fs, Alloc> {
         assert_eq!(u16::from_le_bytes([elf[18], elf[19]]), 183);
     }
 }
+
+fn boot_without_smith_on_path_convert_errors_and_report_errors() {
+    // 1. Cross-compile std.project.build (including ProcessEnv SMITH_BIN lookup) to all OS targets.
+    let project_build_src = r#"use std.fs (Fs)
+use std.project (Package, build)
+
+fn main() -> Result[(), str] <Fs, Alloc> {
+  _ = try build(Package(name: "app"))
+  ()
+}
+"#;
+    for target in Target::ALL
+        .iter()
+        .copied()
+        .filter(|t| t.is_machine_code() && !t.is_freestanding())
+    {
+        smith::compile(project_build_src.as_bytes(), target).unwrap_or_else(|errors| {
+            panic!(
+                "compile std.project.build failed for {}:\n{}",
+                target.name(),
+                smith::diag::render("test.smith", project_build_src.as_bytes(), &errors)
+            )
+        });
+    }
+
+    if Target::host().is_none() {
+        return;
+    }
+
+    let smith_bin = env!("CARGO_BIN_EXE_smith");
+
+    // 2. Freshly scaffolded `smith new --os` runs `smith boot` even when `smith` is not on PATH.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let root = folder("os-boot-no-path");
+        let demo = root.join("demo");
+        let created = smith(&root, &["new", "--os", "demo"]);
+        assert!(
+            created.status.success(),
+            "smith new --os failed: {}",
+            stderr(&created)
+        );
+        let stub_dir = root.join("stub-bin");
+        std::fs::create_dir_all(&stub_dir).unwrap();
+        let qemu_stub = stub_dir.join("qemu-system-aarch64");
+        std::fs::write(&qemu_stub, "#!/bin/sh\necho \"stub-qemu:$*\"\n").unwrap();
+        std::fs::set_permissions(&qemu_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let boot = crate::clock::output_within(
+            Command::new(smith_bin)
+                .arg("boot")
+                .current_dir(&demo)
+                .env_remove("SMITH_BIN")
+                .env("PATH", format!("{}:/usr/bin:/bin", stub_dir.display())),
+            true,
+        )
+        .unwrap();
+        assert!(
+            boot.status.success(),
+            "smith boot without smith on PATH failed: {}",
+            stderr(&boot)
+        );
+        let out = String::from_utf8_lossy(&boot.stdout);
+        assert!(
+            out.contains("stub-qemu:") && out.contains("-kernel"),
+            "expected stub qemu invocation in stdout, got: {out}"
+        );
+    }
+
+    // 3. `project.smith` task returning `Result[(), str]` uses `try build(package)` and
+    //    `try run(...)` with zero `match` boilerplate for success, nonzero exit, ProcessError,
+    //    and BuildError.
+    let (ok_cmd, nonzero_cmd) = if cfg!(windows) {
+        (
+            r#"run("cmd.exe", ["/C", "exit", "0"])"#,
+            r#"run("cmd.exe", ["/C", "exit", "7"])"#,
+        )
+    } else {
+        (r#"run("true", [])"#, r#"run("sh", ["-c", "exit 7"])"#)
+    };
+    let try_dir = project(
+        "try-convert-task",
+        &[
+            (
+                "project.smith",
+                &format!(
+                    r#"use std.console (Console, print)
+use std.fs (Fs)
+use std.process (Process, run)
+use std.project (Package, build)
+
+package = Package(name: "try-convert-task")
+
+pub fn boot_ok() -> Result[(), str] <Console, Fs, Process, Alloc> {{
+  kernel = try build(package)
+  code = try {ok_cmd}
+  if code != 0 {{ return "qemu exited with {{code}}" }}
+  print("ok:{{kernel.path}}")
+  ()
+}}
+
+pub fn boot_nonzero() -> Result[(), str] <Fs, Process, Alloc> {{
+  _ = try build(package)
+  code = try {nonzero_cmd}
+  if code != 0 {{ return "qemu exited with {{code}}" }}
+  ()
+}}
+
+pub fn boot_missing_prog() -> Result[(), str] <Fs, Process, Alloc> {{
+  _ = try build(package)
+  code = try run("__smith_no_such_qemu_1606__", [])
+  if code != 0 {{ return "qemu exited with {{code}}" }}
+  ()
+}}
+"#
+                ),
+            ),
+            ("main.smith", "fn main() {}\n"),
+        ],
+    );
+
+    let ok_out = smith(&try_dir, &["boot_ok"]);
+    assert!(
+        ok_out.status.success(),
+        "boot_ok failed: {}",
+        stderr(&ok_out)
+    );
+    assert!(
+        String::from_utf8_lossy(&ok_out.stdout).contains("ok:"),
+        "expected ok output, got: {}",
+        String::from_utf8_lossy(&ok_out.stdout)
+    );
+
+    let nz_out = smith(&try_dir, &["boot_nonzero"]);
+    assert!(!nz_out.status.success(), "boot_nonzero should fail");
+    assert!(
+        stderr(&nz_out).contains("qemu exited with 7"),
+        "expected nonzero exit error, got: {}",
+        stderr(&nz_out)
+    );
+
+    let miss_out = smith(&try_dir, &["boot_missing_prog"]);
+    assert!(!miss_out.status.success(), "boot_missing_prog should fail");
+    assert!(
+        stderr(&miss_out).contains("__smith_no_such_qemu_1606__"),
+        "expected missing program error via Convert[ProcessError, str], got: {}",
+        stderr(&miss_out)
+    );
+
+    // Broken main.smith surfaces BuildError via Convert[BuildError, str] in `try build(package)`.
+    std::fs::write(try_dir.join("main.smith"), "fn main() {\n  x: Nat = \"bad\"\n}\n").unwrap();
+    let broken_out = smith(&try_dir, &["boot_ok"]);
+    assert!(
+        !broken_out.status.success(),
+        "boot_ok on broken main.smith should fail"
+    );
+    assert!(
+        stderr(&broken_out).contains("main.smith"),
+        "expected BuildError via Convert[BuildError, str], got: {}",
+        stderr(&broken_out)
+    );
+
+    // 4. Failure to write --report surfaces the OS error and exits non-zero.
+    std::fs::write(try_dir.join("main.smith"), "fn main() {}\n").unwrap();
+    let missing_report = try_dir.join("no-such-dir-1606").join("report");
+    let bad_report = smith(
+        &try_dir,
+        &["build", "--report", missing_report.to_str().unwrap()],
+    );
+    assert!(
+        !bad_report.status.success(),
+        "smith build --report to nonexistent directory must fail"
+    );
+    assert!(
+        stderr(&bad_report).contains("no-such-dir-1606"),
+        "expected report path and OS error on stderr, got: {}",
+        stderr(&bad_report)
+    );
+}
+

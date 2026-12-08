@@ -853,17 +853,11 @@ use std.project (Package, build)
 package = Package(name: "{name}", target: .aarch64_none)
 
 pub fn boot() -> Result[(), str] <Fs, Process, Alloc> {{
-  kernel = match build(package) {{
-    .ok(k) {{ k }}
-    .err(e) {{ return "{{e}}" }}
-  }}
-  code = match run(
+  kernel = try build(package)
+  code = try run(
     "qemu-system-aarch64",
     ["-M", "virt", "-cpu", "cortex-a53", "-nographic", "-nic", "none", "-monitor", "none", "-serial", "stdio", "-kernel", kernel.path],
-  ) {{
-    .ok(c) {{ c }}
-    .err(e) {{ return "{{e}}" }}
-  }}
+  )
   if code == 0 {{ () }} else {{ "qemu exited with {{code}}" }}
 }}
 "#

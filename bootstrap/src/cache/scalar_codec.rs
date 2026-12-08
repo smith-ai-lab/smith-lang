@@ -589,6 +589,7 @@ fn encode_raw(w: &mut Encoder, raw: Raw) {
         Raw::GpuOpen => 44,
         Raw::GpuClose => 45,
         Raw::GpuGetenv => 46,
+        Raw::ProcessEnv => 47,
     });
 }
 
@@ -641,6 +642,7 @@ fn decode_raw(r: &mut Decoder<'_>) -> Option<Raw> {
         44 => Some(Raw::GpuOpen),
         45 => Some(Raw::GpuClose),
         46 => Some(Raw::GpuGetenv),
+        47 => Some(Raw::ProcessEnv),
         _ => None,
     }
 }

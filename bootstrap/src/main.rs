@@ -133,14 +133,15 @@ fn command(args: &[OsString]) -> Result<ExitCode, String> {
                         for path in beside {
                             text.push_str(&format!("{}\n", path.display()));
                         }
-                        let _ = std::fs::write(report, text);
+                        std::fs::write(report, text)
+                            .map_err(|e| format!("{}: {e}", report.display()))?;
                     }
                     Ok(ExitCode::SUCCESS)
                 }
                 Err(message) => {
-                    if let Some(report) = &request.report
-                        && std::fs::write(report, format!("err\n{message}\n")).is_ok()
-                    {
+                    if let Some(report) = &request.report {
+                        std::fs::write(report, format!("err\n{message}\n"))
+                            .map_err(|e| format!("{}: {e}\n{message}", report.display()))?;
                         return Ok(ExitCode::FAILURE);
                     }
                     Err(message)
@@ -1101,7 +1102,9 @@ fn run(
     let mut command = std::process::Command::new(executable);
     command.args(words).stdout(output);
     if let Ok(exe) = std::env::current_exe() {
-        command.env("SMITH_BIN", &exe);
+        if std::env::var_os("SMITH_BIN").is_none() {
+            command.env("SMITH_BIN", &exe);
+        }
         if let Some(dir) = exe.parent() {
             let mut paths = vec![dir.to_path_buf()];
             if let Some(existing) = std::env::var_os("PATH") {

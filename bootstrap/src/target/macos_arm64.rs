@@ -252,6 +252,33 @@ impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
             asm.release_stack(32);
             return;
         }
+        if call == Raw::ProcessEnv && PROCESS {
+            // X0 = name_cstr, X1 = out_buf, X2 = out_cap
+            let copy_loop = asm.label();
+            let done = asm.label();
+            asm.reserve_stack(16);
+            asm.store(Place::Frame(0), X1, 8);
+            asm.store(Place::Frame(8), X2, 8);
+            asm.call(GETENV);
+            asm.cbz(X0, done);
+            asm.mov(X1, X0);
+            asm.load(X2, 8, false, Place::Frame(0));
+            asm.load(X3, 8, false, Place::Frame(8));
+            asm.mov_w(X0, 0);
+            asm.bind(copy_loop);
+            asm.cmp(X0, X3);
+            asm.cond(GE, done);
+            asm.add(X5, X1, X0);
+            asm.load(X4, 1, false, Place::At(X5));
+            asm.cbz_w(X4, done);
+            asm.add(X5, X2, X0);
+            asm.store(Place::At(X5), X4, 1);
+            asm.add_or_sub_imm(false, X0, X0, 1);
+            asm.branch(copy_loop);
+            asm.bind(done);
+            asm.release_stack(16);
+            return;
+        }
         // macOS has no `epoll`, and what is built for it is never run there.
         // The calls of the files are `read`, `write`, and the wrappers that
         // only a program that asks for the files imports, which gives minus 38
@@ -283,6 +310,7 @@ impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
                 | Raw::ProcessRead
                 | Raw::ProcessWrite
                 | Raw::ProcessClose
+                | Raw::ProcessEnv
                 | Raw::GpuOpen
                 | Raw::GpuClose
         ) || of_files && !FILES

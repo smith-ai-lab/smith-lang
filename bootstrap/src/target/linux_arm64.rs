@@ -163,7 +163,12 @@ impl System for Linux {
             Raw::OpenAt => 56,
             Raw::NanoSleep => 101,
             Raw::ClockGetTime | Raw::Now => 113,
-            Raw::Kqueue | Raw::Kevent | Raw::FetchSend | Raw::FetchTake | Raw::ProcessRun => {
+            Raw::Kqueue
+            | Raw::Kevent
+            | Raw::FetchSend
+            | Raw::FetchTake
+            | Raw::ProcessRun
+            | Raw::ProcessEnv => {
                 // Linux has no `kqueue`, and no host that makes a request, and what is built
                 // for them is never run there.
                 asm.mov64(X0, -38i64 as u64);
