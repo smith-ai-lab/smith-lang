@@ -178,6 +178,32 @@ pub enum Runtime {
     GpuFree,
     /// Dispatches an embedded GPU compute kernel (SPIR-V or MSL).
     GpuDispatch,
+    /// Checks whether the native windowing runtime channel is enabled (`SMITH_WINDOW_FD=1`).
+    WindowEnabled,
+    /// Writes bytes to the native windowing runtime channel.
+    WindowWriteAll,
+    /// Reads bytes from the native windowing runtime channel.
+    WindowReadAll,
+    /// Opens a native window over the windowing runtime channel.
+    WindowCreate,
+    /// Closes a native window handle.
+    WindowClose,
+    /// Pulls the next OS event for a native window.
+    WindowNextEvent,
+    /// Requests a redraw on a native window.
+    WindowRequestRedraw,
+    /// Begins a frame on a native window.
+    WindowBeginFrame,
+    /// Presents and finishes a frame on a native window.
+    WindowEndFrame,
+    /// Sets the clear color for the active window frame.
+    WindowClear,
+    /// Uploads vertex bytes as a GPU mesh on the window runtime.
+    WindowUploadMesh,
+    /// Registers an embedded SPIR-V/MSL graphics pipeline on the window runtime.
+    WindowRegisterPipeline,
+    /// Records a draw call into the active window frame.
+    WindowDraw,
 }
 
 impl Runtime {
@@ -229,6 +255,19 @@ impl Runtime {
             Runtime::GpuDownload => "<gpu_download>",
             Runtime::GpuFree => "<gpu_free>",
             Runtime::GpuDispatch => "<gpu_dispatch>",
+            Runtime::WindowEnabled => "<window_enabled>",
+            Runtime::WindowWriteAll => "<window_write_all>",
+            Runtime::WindowReadAll => "<window_read_all>",
+            Runtime::WindowCreate => "<window_create>",
+            Runtime::WindowClose => "<window_close>",
+            Runtime::WindowNextEvent => "<window_next_event>",
+            Runtime::WindowRequestRedraw => "<window_request_redraw>",
+            Runtime::WindowBeginFrame => "<window_begin_frame>",
+            Runtime::WindowEndFrame => "<window_end_frame>",
+            Runtime::WindowClear => "<window_clear>",
+            Runtime::WindowUploadMesh => "<window_upload_mesh>",
+            Runtime::WindowRegisterPipeline => "<window_register_pipeline>",
+            Runtime::WindowDraw => "<window_draw>",
         }
     }
 }
@@ -337,6 +376,59 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
             place(Runtime::GpuEnabled),
             place(Runtime::GpuWriteAll),
             place(Runtime::GpuReadAll),
+        ),
+        Runtime::WindowEnabled => super::window::is_enabled(),
+        Runtime::WindowWriteAll => super::window::write_all(),
+        Runtime::WindowReadAll => super::window::read_all(),
+        Runtime::WindowCreate => super::window::create(
+            place(Runtime::WindowEnabled),
+            place(Runtime::WindowWriteAll),
+            place(Runtime::WindowReadAll),
+        ),
+        Runtime::WindowClose => super::window::close(
+            place(Runtime::WindowEnabled),
+            place(Runtime::WindowWriteAll),
+            place(Runtime::WindowReadAll),
+        ),
+        Runtime::WindowNextEvent => super::window::next_event(
+            place(Runtime::WindowEnabled),
+            place(Runtime::WindowWriteAll),
+            place(Runtime::WindowReadAll),
+        ),
+        Runtime::WindowRequestRedraw => super::window::request_redraw(
+            place(Runtime::WindowEnabled),
+            place(Runtime::WindowWriteAll),
+            place(Runtime::WindowReadAll),
+        ),
+        Runtime::WindowBeginFrame => super::window::begin_frame(
+            place(Runtime::WindowEnabled),
+            place(Runtime::WindowWriteAll),
+            place(Runtime::WindowReadAll),
+        ),
+        Runtime::WindowEndFrame => super::window::end_frame(
+            place(Runtime::WindowEnabled),
+            place(Runtime::WindowWriteAll),
+            place(Runtime::WindowReadAll),
+        ),
+        Runtime::WindowClear => super::window::clear(
+            place(Runtime::WindowEnabled),
+            place(Runtime::WindowWriteAll),
+            place(Runtime::WindowReadAll),
+        ),
+        Runtime::WindowUploadMesh => super::window::upload_mesh(
+            place(Runtime::WindowEnabled),
+            place(Runtime::WindowWriteAll),
+            place(Runtime::WindowReadAll),
+        ),
+        Runtime::WindowRegisterPipeline => super::window::register_pipeline(
+            place(Runtime::WindowEnabled),
+            place(Runtime::WindowWriteAll),
+            place(Runtime::WindowReadAll),
+        ),
+        Runtime::WindowDraw => super::window::draw(
+            place(Runtime::WindowEnabled),
+            place(Runtime::WindowWriteAll),
+            place(Runtime::WindowReadAll),
         ),
     }
 }

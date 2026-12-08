@@ -38,6 +38,7 @@ pub(super) mod numbers_and_operators;
 mod structs_tuples_and_enums;
 mod top_values;
 mod traits;
+mod window;
 
 use super::lists_and_text::as_list;
 use super::ownership::{Site, held_name, rest_name};
@@ -198,6 +199,49 @@ fn lower_with(typed: &Typed, start: Instance, tasks: bool) -> Result<form::Progr
     if !lowering.errors.is_empty() {
         return Err(lowering.errors);
     }
+    if !lowering.pending_graphics_blobs.is_empty() {
+        let finalize_shader = |body: &mut form::Function, functions: &[form::Function]| {
+            let has_call = body.blocks.iter().any(|b| {
+                b.instructions
+                    .iter()
+                    .any(|inst| matches!(inst.op, form::Op::Call { .. }))
+            });
+            if has_call {
+                let mut all_fns = functions.to_vec();
+                let main_idx = all_fns.len();
+                all_fns.push(body.clone());
+                let mini = form::Program {
+                    data: Vec::new(),
+                    functions: all_fns,
+                    main: main_idx,
+                };
+                let inlined = crate::scalar::inline(mini);
+                *body = inlined.functions[inlined.main].clone();
+            }
+            let fused = crate::scalar::fuse(&form::Program {
+                data: Vec::new(),
+                functions: vec![body.clone()],
+                main: 0,
+            });
+            *body = fused.functions.into_iter().next().expect("shader body");
+        };
+        for (datum_idx, mut spec) in lowering.pending_graphics_blobs {
+            finalize_shader(&mut spec.vertex_body, &functions);
+            finalize_shader(&mut spec.fragment_body, &functions);
+            let spirv_blob =
+                crate::target::window_runtime::encode_graphics_pipeline_blob(&spec, false)
+                    .unwrap_or_default();
+            let msl_blob =
+                crate::target::window_runtime::encode_graphics_pipeline_blob(&spec, true)
+                    .unwrap_or_default();
+            let mut combined = Vec::with_capacity(8 + spirv_blob.len() + msl_blob.len());
+            combined.extend_from_slice(&(spirv_blob.len() as u32).to_le_bytes());
+            combined.extend_from_slice(&(msl_blob.len() as u32).to_le_bytes());
+            combined.extend_from_slice(&spirv_blob);
+            combined.extend_from_slice(&msl_blob);
+            lowering.data[datum_idx] = form::Datum::from(combined);
+        }
+    }
     // A function that calls itself as the last thing it does is a loop, and one
     // that calls itself otherwise has a stack of its own, before the stacks of
     // `alloc` are passed, so that the stack is asked for as any memory is.
@@ -337,6 +381,10 @@ struct Lowering<'a> {
     gpu_kernels: Option<Vec<crate::target::spirv::KernelSpec>>,
     /// When `Some`, collects extracted GPU graphics pipeline specifications.
     gpu_graphics_pipelines: Option<Vec<crate::target::spirv::GraphicsPipelineSpec>>,
+    /// Deferred graphics pipeline specs whose SPIR-V/MSL blobs are encoded into
+    /// `self.data[datum_idx]` once all helper functions have been lowered and
+    /// can be inlined into the vertex/fragment shader bodies.
+    pending_graphics_blobs: Vec<(usize, crate::target::spirv::GraphicsPipelineSpec)>,
     /// Whether vector swizzles emit `Op::Swizzle` (for GPU shaders/kernels) rather
     /// than direct scalar component selection (for CPU).
     emit_swizzle_op: bool,
@@ -394,6 +442,7 @@ impl<'a> Lowering<'a> {
             device_instances: HashSet::new(),
             gpu_kernels: None,
             gpu_graphics_pipelines: None,
+            pending_graphics_blobs: Vec::new(),
             emit_swizzle_op: false,
             skip_for_addr: None,
             in_gpu_kernel: false,
@@ -2466,13 +2515,20 @@ impl<'a> Lowering<'a> {
                             _ => None,
                         };
                         let is_gpu_run = gpu_fn_name == Some("run");
-                        if gpu_fn_name == Some("pipeline")
-                            && self.gpu_graphics_pipelines.is_some()
-                            && let Some(spec) =
-                                self.extract_graphics_pipeline(out, call, &instance, env)
-                            && let Some(pipelines) = self.gpu_graphics_pipelines.as_mut()
-                        {
-                            pipelines.push(spec);
+                        if gpu_fn_name == Some("pipeline") {
+                            if !self.in_comptime
+                                && let Some(res) =
+                                    self.gpu_pipeline_call(out, call, &instance, &gives, env)
+                            {
+                                return res;
+                            }
+                            if self.gpu_graphics_pipelines.is_some()
+                                && let Some(spec) =
+                                    self.extract_graphics_pipeline(out, call, &instance, env)
+                                && let Some(pipelines) = self.gpu_graphics_pipelines.as_mut()
+                            {
+                                pipelines.push(spec);
+                            }
                         }
                         if is_gpu_run
                             && !self.in_comptime
@@ -2513,6 +2569,23 @@ impl<'a> Lowering<'a> {
                             if gpu_fn_name == Some("download")
                                 && let Some(res) =
                                     self.gpu_download_call(out, call, &instance, &gives, env)
+                            {
+                                return res;
+                            }
+                            if gpu_fn_name == Some("mesh")
+                                && let Some(res) =
+                                    self.gpu_mesh_call(out, call, &instance, &gives, env)
+                            {
+                                return res;
+                            }
+                            if gpu_fn_name == Some("window_clear")
+                                && let Some(res) =
+                                    self.gpu_window_clear_call(out, call, &gives, env)
+                            {
+                                return res;
+                            }
+                            if gpu_fn_name == Some("window_draw")
+                                && let Some(res) = self.gpu_window_draw_call(out, call, &gives, env)
                             {
                                 return res;
                             }

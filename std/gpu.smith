@@ -238,15 +238,25 @@ pub fn pipeline[V, U, I](
   Pipeline(id: 0, vertex_marker: .none, uniform_marker: .none)
 }
 
+fn window_clear(color: Vec4) {
+  ()
+}
+
+fn window_draw[U](pipeline_id: u64, mesh_id: u64, uniforms: U) {
+  ()
+}
+
 // Clears a frame to `color`.
 pub fn clear(frame: mut Frame, color: Vec4) <Gpu> {
   touch_gpu()
   frame.clear_color = color
+  window_clear(color)
 }
 
 // Draws `mesh` into `frame` using `pipeline` and `uniforms`.
 pub fn draw[V, U](frame: mut Frame, pipeline: Pipeline[V, U], mesh: Mesh[V], uniforms: U) <Gpu> {
   touch_gpu()
+  window_draw(pipeline.id, mesh.id, uniforms)
 }
 
 // Renders into an offscreen frame and returns the rendered pixels in row-major order.

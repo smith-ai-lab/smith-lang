@@ -1237,6 +1237,9 @@ impl<'a> Lowering<'a> {
         env: &[Ty],
     ) -> (Ty, Vec<form::Value>) {
         let defs = self.typed.defs;
+        if !self.in_comptime && defs.provided(f).is_some_and(|p| p.effect == "Window") {
+            return self.window_system_op(out, call, f, through, gives, env);
+        }
         let g = defs
             .function(defs.file.functions[f].pos, through)
             .expect("the module of the effect has the function that answers it");

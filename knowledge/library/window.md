@@ -2,11 +2,11 @@
 type: specification
 title: Window
 description: std.window, with the Window effect, scoped Win handles, pull-based next_event/request_redraw/render, and zero-FFI native windowing over Wayland, Win32, and Cocoa.
-status: partial
+status: built
 built:
   - "`Win` (`without Copy`, private fields), `Size`, `Point`, `Key`, `Button`, `PointerButton`, `Event`, `Window` effect (`create`, `close`, `next_event`, `request_redraw`, `render`), scoped `window.open`, and `window.handle` in `std/window.smith`, registered as a target-provided effect (`Window` in `project.smith` and `main`)"
   - "Compile-time checking, lowering, SPIR-V/MSL shader emission, and standalone native binary compilation (Linux, Windows, macOS) of pull-based programs using `std.window` and `std.gpu` with zero external dependencies and zero user FFI, plus custom `with Window` handler support for scripted `Event` sequences"
-  - "Zero-FFI native windowing, blocking event wait, and GPU presentation runtime in `bootstrap/src/target/window.rs`, `bootstrap/src/target/vulkan.rs`, and `bootstrap/src/target/metal.rs`: pure-Rust Wayland wire protocol over Unix sockets (`poll(POLLIN)` blocking wait + `wl_seat`/`wl_keyboard`/`wl_pointer` input + Vulkan offscreen presented via `wl_shm`) on Linux, Win32 `user32.dll`/`kernel32.dll` (`GetMessageW` blocking wait + `InvalidateRect` + `VK_KHR_win32_surface`/`VK_KHR_swapchain`) on Windows, and Cocoa `NSWindow` + `CAMetalLayer` via `libobjc.A.dylib` (`distantFuture` blocking wait + Metal drawable presentation) on macOS, with clean resource teardown on close (`smith run` and `smith build` execute the default `system_*` stubs until native executable codegen wires runtime GPU/window dispatch)"
+  - "Zero-FFI native windowing, blocking event wait, and GPU presentation runtime in `bootstrap/src/target/window.rs`, `bootstrap/src/target/window_runtime.rs`, `bootstrap/src/target/vulkan.rs`, and `bootstrap/src/target/metal.rs`: pure-Rust Wayland wire protocol over Unix sockets (`poll(POLLIN)` blocking wait + `wl_seat`/`wl_keyboard`/`wl_pointer` input + Vulkan offscreen presented via `wl_shm`) on Linux, Win32 `user32.dll`/`kernel32.dll` (`GetMessageW` blocking wait + `InvalidateRect` + `VK_KHR_win32_surface`/`VK_KHR_swapchain`) on Windows, and Cocoa `NSWindow` + `CAMetalLayer` via `libobjc.A.dylib` (`distantFuture` blocking wait + Metal drawable presentation) on macOS, wired to `std.window`'s default handlers and `std.gpu` graphics calls (`mesh`, `pipeline`, `clear`, `draw`) when run via `smith run` (with clean `.close` headless fallback when no display server is attached)"
 ---
 
 # Window
