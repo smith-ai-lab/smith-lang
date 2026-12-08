@@ -1,4 +1,4 @@
-use calc (serve)
+use main (serve)
 use std.console (Console)
 use std.mcp (stdio)
 use std.project (Package)

@@ -1,8 +1,8 @@
+use main (uart_write)
 use std.hw (Hardware)
 use std.list (freeze, push)
 use std.test (Failed, expect)
 use std.text (from_utf8)
-use uart (uart_write)
 
 fn test_uart_writes_exact_bytes_to_pl011() -> Result[(), Failed] <Alloc> {
   mut addrs: List[u64] = []

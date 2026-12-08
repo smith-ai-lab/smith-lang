@@ -1,4 +1,4 @@
-use notes (app)
+use main (app)
 use std.fs (Fs)
 use std.http (listen)
 use std.net (Net)

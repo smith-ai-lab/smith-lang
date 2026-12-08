@@ -1,10 +1,10 @@
-use calc (serve)
+use main (serve)
 use std.console (Console)
 use std.int (wrapping_add)
 use std.list (push)
 use std.mcp (stdio)
 use std.test (Failed, expect)
-use std.text (split_once)
+use std.text (contains)
 
 fn scripted[T](lines: List[str], body: fn() -> T <Console>) -> (T, List[str]) <Alloc> {
   mut next: u64 = 0
@@ -30,13 +30,6 @@ fn run_session(lines: List[str]) -> ((), List[str]) <Alloc> {
   with scripted(lines)
   with stdio()
   serve()
-}
-
-fn contains(haystack: str, needle: str) -> bool {
-  match split_once(haystack, needle) {
-    .some(_parts) { true }
-    .none { false }
-  }
 }
 
 fn meta() -> str {

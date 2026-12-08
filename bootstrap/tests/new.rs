@@ -46,11 +46,16 @@ fn assert_ok(out: &std::process::Output, what: &str) {
 }
 
 fn assert_three_files(dir: &Path) {
-    assert!(dir.join("project.smith").is_file(), "missing project.smith");
-    assert!(dir.join("main.smith").is_file(), "missing main.smith");
-    assert!(
-        dir.join("main_test.smith").is_file(),
-        "missing main_test.smith"
+    let mut files: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        vec!["main.smith", "main_test.smith", "project.smith"],
+        "expected exact 3-file layout in {}",
+        dir.display()
     );
 }
 

@@ -1,8 +1,34 @@
-use greet (run_cli)
+use std.cli
+use std.cli (CliError)
 use std.console (Console, print)
-use std.list (freeze)
+
+// Formats and repeats a greeting message.
+pub struct GreetArgs {
+  // Person or group to greet.
+  pub name: str
+  // Greeting prefix.
+  pub greeting: str = "Hello"
+  // Number of times to repeat the greeting.
+  pub count: 1..100 = 1
+  // Emit uppercase emphasis.
+  pub loud: bool = false
+}
+
+pub fn parse_args(args: Slice[str]) -> Result[GreetArgs, CliError] <Alloc> {
+  cli.parse(args, program: "greet")
+}
+
+pub fn run_cli(args: Slice[str]) -> str <Alloc> {
+  match parse_args(args) {
+    .ok(cfg) {
+      punct = if cfg.loud { "!" } else { "." }
+      "{cfg.greeting}, {cfg.name}{punct} (x{cfg.count})"
+    }
+    .err(.help(text)) { text }
+    .err(e) { "error: {e}" }
+  }
+}
 
 fn main() <Console, Alloc> {
-  sample: List[str] = ["--name", "Smith", "--count=3", "--loud"]
-  print(run_cli(freeze(take sample)))
+  print(run_cli(["--name", "Smith", "--count=3", "--loud"]))
 }

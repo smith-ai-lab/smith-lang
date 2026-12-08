@@ -65,36 +65,53 @@ fn assert_smith_ok(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+fn assert_three_files(dir: &Path) {
+    let mut files: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        vec!["main.smith", "main_test.smith", "project.smith"],
+        "expected exact 3-file layout in {}",
+        dir.display()
+    );
+}
+
 fn example_web() {
     let dir = copy_example("web");
+    assert_three_files(&dir);
     assert_smith_ok(&dir, &["check"]);
     assert_smith_ok(&dir, &["build"]);
     assert_smith_ok(&dir, &["build", "serve"]);
     let test_out = assert_smith_ok(&dir, &["test"]);
     assert!(
-        test_out.contains("passed notes_test.smith test_web_html_json_sql_and_mcp"),
+        test_out.contains("passed main_test.smith test_web_html_json_sql_and_mcp"),
         "unexpected test output:\n{test_out}"
     );
 }
 
 fn example_triangle() {
     let dir = copy_example("triangle");
+    assert_three_files(&dir);
     assert_smith_ok(&dir, &["check"]);
     assert_smith_ok(&dir, &["build"]);
     let test_out = assert_smith_ok(&dir, &["test"]);
     assert!(
-        test_out.contains("passed scene_test.smith test_redraw_renders_and_escape_closes"),
+        test_out.contains("passed main_test.smith test_redraw_renders_and_escape_closes"),
         "unexpected test output:\n{test_out}"
     );
 }
 
 fn example_linear_regression() {
     let dir = copy_example("linear-regression");
+    assert_three_files(&dir);
     assert_smith_ok(&dir, &["check"]);
     assert_smith_ok(&dir, &["build"]);
     let test_out = assert_smith_ok(&dir, &["test"]);
     assert!(
-        test_out.contains("passed model_test.smith test_gradient_descent_converges"),
+        test_out.contains("passed main_test.smith test_gradient_descent_converges"),
         "unexpected test output:\n{test_out}"
     );
 
@@ -116,19 +133,20 @@ fn example_linear_regression() {
 
 fn example_cli() {
     let dir = copy_example("cli");
+    assert_three_files(&dir);
     assert_smith_ok(&dir, &["check"]);
     assert_smith_ok(&dir, &["build"]);
     let test_out = assert_smith_ok(&dir, &["test"]);
     assert!(
-        test_out.contains("passed greet_test.smith test_parse_defaults_and_flags"),
+        test_out.contains("passed main_test.smith test_parse_defaults_and_flags"),
         "unexpected test output:\n{test_out}"
     );
     assert!(
-        test_out.contains("passed greet_test.smith test_help_renders_doc_comments"),
+        test_out.contains("passed main_test.smith test_help_renders_doc_comments"),
         "unexpected test output:\n{test_out}"
     );
     assert!(
-        test_out.contains("passed greet_test.smith test_errors_for_missing_and_unknown_flags"),
+        test_out.contains("passed main_test.smith test_errors_for_missing_and_unknown_flags"),
         "unexpected test output:\n{test_out}"
     );
 
@@ -147,11 +165,12 @@ fn example_cli() {
 
 fn example_os() {
     let dir = copy_example("os");
+    assert_three_files(&dir);
     assert_smith_ok(&dir, &["check"]);
     assert_smith_ok(&dir, &["build"]);
     let test_out = assert_smith_ok(&dir, &["test"]);
     assert!(
-        test_out.contains("passed uart_test.smith test_uart_writes_exact_bytes_to_pl011"),
+        test_out.contains("passed main_test.smith test_uart_writes_exact_bytes_to_pl011"),
         "unexpected test output:\n{test_out}"
     );
 
@@ -204,14 +223,16 @@ fn example_os() {
 
 fn example_mcp() {
     let dir = copy_example("mcp");
+    assert_three_files(&dir);
     assert_smith_ok(&dir, &["check"]);
+    assert_smith_ok(&dir, &["build"]);
     let test_out = assert_smith_ok(&dir, &["test"]);
     assert!(
-        test_out.contains("passed calc_test.smith test_discover_and_list_tools"),
+        test_out.contains("passed main_test.smith test_discover_and_list_tools"),
         "unexpected test output:\n{test_out}"
     );
     assert!(
-        test_out.contains("passed calc_test.smith test_call_tools_success_and_error"),
+        test_out.contains("passed main_test.smith test_call_tools_success_and_error"),
         "unexpected test output:\n{test_out}"
     );
     assert_smith_ok(&dir, &["build", "local"]);
