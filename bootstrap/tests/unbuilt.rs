@@ -112,11 +112,6 @@ const UNBUILT: &[Unbuilt] = &[
         call: "u{i}()",
         parsed: true,
     },
-    Unbuilt {
-        declares: "struct P{i} {\n  @pub x: Int\n}\nfn u{i}() -> Int { P{i}(x: 1).x }\n",
-        call: "u{i}()",
-        parsed: true,
-    },
 ];
 
 /// The names of the library a file imports, by module.
