@@ -2202,8 +2202,9 @@ fn immediate(f: &Function, constants: &[Option<u64>], op: &Op) -> Option<i32> {
             op: Binary::Add | Binary::Sub | Binary::And | Binary::Or | Binary::Xor | Binary::Mul,
             a,
             b,
+            ..
         } => (*a, *b, false),
-        Op::Compare { op, a, b } => (*a, *b, matches!(op, Compare::LessS)),
+        Op::Compare { op, a, b, .. } => (*a, *b, matches!(op, Compare::LessS)),
         // The count of a shift is a number of bits below 64.
         Op::Binary {
             op: Binary::ShiftLeft | Binary::ShiftRightU | Binary::ShiftRightS,
@@ -2362,11 +2363,13 @@ impl<S: System> Writer<'_, S> {
                 op: Binary::Mul,
                 a,
                 b,
+                ..
             },
             Op::Binary {
                 op: top,
                 a: c,
                 b: d,
+                ..
             },
         ) = (&low.op, &high.op)
         else {
@@ -2960,7 +2963,7 @@ impl<S: System> Writer<'_, S> {
     /// the value it makes is 1.
     fn flags(&self, asm: &mut Asm, i: &crate::scalar::Instruction) -> u8 {
         match &i.op {
-            Op::Compare { op, a, b } => self.compare(asm, op, *a, *b),
+            Op::Compare { op, a, b, .. } => self.compare(asm, op, *a, *b),
             Op::Overflows { op, signed, a, b } => {
                 self.overflow(asm, i.results[0], *op, *signed, *a, *b)
             }
@@ -3127,6 +3130,7 @@ impl<S: System> Writer<'_, S> {
                 on,
                 then,
                 otherwise,
+                ..
             } if matches!(self.f.types[results[0].0], Type::Float(_)) => {
                 // The bits of both are chosen between in registers of integers.
                 let on = self.read(asm, RDX, *on);
@@ -3172,6 +3176,7 @@ impl<S: System> Writer<'_, S> {
                 on,
                 then,
                 otherwise,
+                ..
             } if matches!(self.f.types[results[0].0], Type::Vector(_)) => {
                 self.vector_choose_by_number(asm, results[0], *on, *then, *otherwise)
             }
@@ -3235,11 +3240,11 @@ impl<S: System> Writer<'_, S> {
                 }
                 self.finish(asm, result, t, true);
             }
-            Op::Binary { op, a, b } => {
+            Op::Binary { op, a, b, .. } => {
                 let immediate = self.immediate(operation);
                 self.binary(asm, results[0], *op, *a, *b, immediate)
             }
-            Op::Compare { op, a, b } => {
+            Op::Compare { op, a, b, .. } => {
                 let cond = self.compare(asm, op, *a, *b);
                 asm.truth(cond);
                 self.finish(asm, results[0], RAX, true);
@@ -3267,6 +3272,7 @@ impl<S: System> Writer<'_, S> {
                 on,
                 then,
                 otherwise,
+                ..
             } => {
                 let on = self.read(asm, RDX, *on);
                 let then = self.read(asm, RCX, *then);
@@ -3764,7 +3770,12 @@ impl<S: System> Writer<'_, S> {
             Compare::LessU => B,
             Compare::LessS => L,
         };
-        let held = self.immediate(&Op::Compare { op: *op, a, b });
+        let held = self.immediate(&Op::Compare {
+            op: *op,
+            a,
+            b,
+            secret: false,
+        });
         // An integer of 8 bytes in the frame is compared where it is.
         let in_frame = |v: Value| match self.loc(v) {
             Loc::Frame(at) if self.width(v) == 8 => Some(Place::Frame(at)),

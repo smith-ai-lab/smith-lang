@@ -31,7 +31,7 @@ pub(crate) use sha256::Sha256;
 
 /// On-disk envelope magic + format version. Bump whenever the wire format
 /// changes incompatibly.
-const MAGIC: &[u8; 8] = b"SMCACH01";
+const MAGIC: &[u8; 8] = b"SMCACH02";
 
 /// Default maximum cache size in megabytes.
 const DEFAULT_MAX_MB: u64 = 256;

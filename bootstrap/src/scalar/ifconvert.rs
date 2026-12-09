@@ -164,6 +164,7 @@ pub(super) fn transform(f: &mut Function) -> bool {
                         on,
                         then: v1,
                         otherwise: v0,
+                        secret: false,
                     },
                     at: Place::NONE,
                 });

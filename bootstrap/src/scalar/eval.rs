@@ -1301,7 +1301,7 @@ impl Machine<'_> {
                         };
                         vec![Word::Address(x.wrapping_add(y as usize))]
                     }
-                    Op::Binary { op, a, b } => {
+                    Op::Binary { op, a, b, .. } => {
                         let bits = bits_of(f.types[instruction.results[0].0]);
                         let (Word::Int(x), Word::Int(y)) = (get(a), get(b)) else {
                             panic!("arithmetic on what is not an integer")
@@ -1506,7 +1506,7 @@ impl Machine<'_> {
                             Word::Int(u64::from(overflows(*op, *signed, bits, x, y))),
                         ]
                     }
-                    Op::Compare { op, a, b } => {
+                    Op::Compare { op, a, b, .. } => {
                         let bits = bits_of(f.types[a.0]);
                         let (Word::Int(x), Word::Int(y)) = (get(a), get(b)) else {
                             panic!("a comparison of what is not integers")
@@ -1535,6 +1535,7 @@ impl Machine<'_> {
                         on,
                         then,
                         otherwise,
+                        ..
                     } => {
                         let Word::Int(on) = get(on) else {
                             panic!("a choice on what is not an integer")

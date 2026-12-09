@@ -726,11 +726,13 @@ pub enum Op {
         op: Binary,
         a: Value,
         b: Value,
+        secret: bool,
     },
     Compare {
         op: Compare,
         a: Value,
         b: Value,
+        secret: bool,
     },
     /// The sum, difference, or product of two integers of one size, `Add`,
     /// `Sub`, or `Mul`, read as signed or as unsigned numbers, and whether it
@@ -888,6 +890,7 @@ pub enum Op {
         on: Value,
         then: Value,
         otherwise: Value,
+        secret: bool,
     },
     /// The address of `bytes` bytes of the function's frame, which are its own
     /// for as long as the function runs and are the same bytes each time the
@@ -952,6 +955,18 @@ impl Iterator for Operands<'_> {
 }
 
 impl Op {
+    /// Whether this instruction operates on a `Secret` value and must never be
+    /// folded away, turned into a branch, or turned into a secret-addressed
+    /// memory read.
+    pub fn is_secret(&self) -> bool {
+        matches!(
+            self,
+            Op::Binary { secret: true, .. }
+                | Op::Compare { secret: true, .. }
+                | Op::Choose { secret: true, .. }
+        )
+    }
+
     /// The values the instruction reads, in order, which it gives without
     /// asking for memory.
     pub fn operands(&self) -> Operands<'_> {
@@ -993,6 +1008,7 @@ impl Op {
                 on,
                 then,
                 otherwise,
+                ..
             }
             | Op::VectorChoose {
                 mask: on,
@@ -1061,6 +1077,7 @@ impl Op {
                 on,
                 then,
                 otherwise,
+                ..
             }
             | Op::VectorChoose {
                 mask: on,

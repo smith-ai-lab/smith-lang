@@ -570,6 +570,7 @@ impl<'a> Machine<'a> {
                 op: Binary::Add,
                 a: frame,
                 b: by,
+                secret: false,
             },
             &[Type::Address],
             Place::NONE,
@@ -686,6 +687,7 @@ impl<'a> Machine<'a> {
                                 op: Binary::Add,
                                 a: frame,
                                 b: by,
+                                secret: false,
                             },
                             at: ins.at,
                         });
@@ -753,6 +755,7 @@ impl<'a> Machine<'a> {
                                 op: Binary::And,
                                 a: word,
                                 b: mask,
+                                secret: false,
                             },
                             &[WORD],
                             ins.at,
@@ -764,6 +767,7 @@ impl<'a> Machine<'a> {
                                 op: Binary::ShiftRightU,
                                 a: bit,
                                 b: four,
+                                secret: false,
                             },
                             at: ins.at,
                         });
@@ -819,6 +823,7 @@ impl<'a> Machine<'a> {
                                 op: Binary::And,
                                 a: word,
                                 b: mask,
+                                secret: false,
                             },
                             &[WORD],
                             ins.at,
@@ -1007,6 +1012,7 @@ impl<'a> Machine<'a> {
                     op: Binary::Add,
                     a: frame,
                     b: by,
+                    secret: false,
                 };
                 make(&mut types, add, Some(Type::Address))
             };
@@ -1139,6 +1145,7 @@ fn any_poll(tasks: &[Task], through: &[Type]) -> Function {
             op: Binary::Add,
             a: frame,
             b: eight,
+            secret: false,
         },
         at: Place::NONE,
     });

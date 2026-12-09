@@ -36,6 +36,7 @@ pub(super) fn choices(f: &mut Function) -> bool {
                     on: by,
                     then,
                     otherwise,
+                    secret: false,
                 },
                 [result],
             ) = (&i.op, &i.results[..])

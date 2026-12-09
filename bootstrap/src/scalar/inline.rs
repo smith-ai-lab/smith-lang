@@ -579,6 +579,7 @@ fn chained(
                     op: super::Compare::Equal,
                     a: asked,
                     b: none,
+                    secret: false,
                 },
             );
             for (results, op) in [(asked, call), (none, constant), (equal, compare)] {

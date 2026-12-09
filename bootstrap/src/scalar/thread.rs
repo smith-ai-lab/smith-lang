@@ -435,6 +435,7 @@ fn each_read(op: &Op, mut f: impl FnMut(Value)) {
             on,
             then,
             otherwise,
+            ..
         }
         | Op::VectorChoose {
             mask: on,
@@ -500,15 +501,19 @@ fn facts(f: &Function, reached: &[bool], keep_headers: bool) -> Facts {
                 (Op::Constant(Constant::Int(c)), [r]) => {
                     constant[r.0] = Some(c & mask(bits_of(f.types[r.0])));
                 }
-                (Op::Compare { .. }, [r]) => compared[r.0] = true,
+                (Op::Compare { secret: false, .. }, [r]) => compared[r.0] = true,
                 (
                     Op::Choose {
                         on,
                         then,
                         otherwise,
+                        secret: false,
                     },
                     [r],
                 ) => chosen[r.0] = Some((*on, *then, *otherwise)),
+                (op, _) if op.is_secret() => {
+                    through[b] = false;
+                }
                 (
                     Op::Store { .. }
                     | Op::Call { .. }
@@ -731,13 +736,23 @@ fn resolved(
         let ty = f.types[r.0];
         let answer = match &i.op {
             Op::Constant(Constant::Int(c)) => Some(c & mask(bits_of(ty))),
-            Op::Binary { op, a, b } => match (known(env, *a), known(env, *b)) {
+            Op::Binary {
+                op,
+                a,
+                b,
+                secret: false,
+            } => match (known(env, *a), known(env, *b)) {
                 (Some(x), Some(y)) if matches!(ty, Type::Int(_)) => {
                     Some(binary(*op, bits_of(ty), x, y))
                 }
                 _ => None,
             },
-            Op::Compare { op, a, b } => match (known(env, *a), known(env, *b)) {
+            Op::Compare {
+                op,
+                a,
+                b,
+                secret: false,
+            } => match (known(env, *a), known(env, *b)) {
                 (Some(x), Some(y)) => Some(compare(*op, bits_of(f.types[a.0]), x, y)),
                 _ => None,
             },
@@ -748,6 +763,7 @@ fn resolved(
                 on,
                 then,
                 otherwise,
+                secret: false,
             } => known(env, *on).and_then(|c| known(env, if c != 0 { *then } else { *otherwise })),
             _ => None,
         };

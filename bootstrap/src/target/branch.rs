@@ -32,7 +32,10 @@ pub fn on_compare(f: &Function) -> Vec<bool> {
         .iter()
         .map(|block| match (&block.end, block.instructions.last()) {
             (End::Switch { on, jumps }, Some(last)) => {
-                jumps.len() == 2 && reads[on.0] == 1 && flag(last) == Some(*on)
+                jumps.len() == 2
+                    && reads[on.0] == 1
+                    && !last.op.is_secret()
+                    && flag(last) == Some(*on)
             }
             _ => false,
         })

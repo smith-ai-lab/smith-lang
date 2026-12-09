@@ -1470,7 +1470,7 @@ impl Lowering<'_> {
                 }
                 self.set(results[0]);
             }
-            Op::Binary { op, a, b } => {
+            Op::Binary { op, a, b, .. } => {
                 match f.types[results[0].0] {
                     Type::Float(_) => unreachable!("an integer instruction gives an integer"),
                     Type::Vector(_) => {
@@ -1485,7 +1485,7 @@ impl Lowering<'_> {
                 }
                 self.set(results[0]);
             }
-            Op::Compare { op, a, b } => {
+            Op::Compare { op, a, b, .. } => {
                 self.compare(*op, *a, *b);
                 self.set(results[0]);
             }
@@ -1523,6 +1523,7 @@ impl Lowering<'_> {
                 on,
                 then,
                 otherwise,
+                ..
             } => {
                 self.get(*then);
                 self.get(*otherwise);

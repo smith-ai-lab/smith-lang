@@ -643,6 +643,16 @@ impl<'a> Checker<'a> {
         if let Ty::Matrix(element, sizes) = &list {
             return self.matrix_index(body, of, index, (&element[0], sizes), pos);
         }
+        if let Ty::Struct(s, args) = &list
+            && self.defs.secret == Some(*s)
+            && let Some(Ty::Array(element, n)) = args.first()
+        {
+            let at = self.index_type(body, index);
+            if !at.unknown() {
+                self.in_range(body, of, Some(*n), index, pos);
+            }
+            return Ty::Struct(*s, vec![element[0].clone()]);
+        }
         if !matches!(list, Ty::List(_) | Ty::Slice(_) | Ty::Array(..) | Ty::Text) {
             return self.indexed(body, (of, index, pos), &list);
         }

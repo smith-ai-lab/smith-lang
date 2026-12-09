@@ -323,7 +323,7 @@ fn operands(op: &mut Op) -> Vec<&mut Value> {
             on,
             then,
             otherwise,
-        }
+         .. }
         | Op::VectorChoose {
             mask: on,
             then,

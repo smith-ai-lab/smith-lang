@@ -1130,14 +1130,56 @@ impl<'a> Out<'a> {
 
     fn binary(&mut self, op: form::Binary, a: form::Value, b: form::Value) -> form::Value {
         let ty = self.types[a.0];
-        self.emit(form::Op::Binary { op, a, b }, vec![ty])[0]
+        self.emit(
+            form::Op::Binary {
+                op,
+                a,
+                b,
+                secret: false,
+            },
+            vec![ty],
+        )[0]
+    }
+
+    fn secret_binary(&mut self, op: form::Binary, a: form::Value, b: form::Value) -> form::Value {
+        let ty = self.types[a.0];
+        self.emit(
+            form::Op::Binary {
+                op,
+                a,
+                b,
+                secret: true,
+            },
+            vec![ty],
+        )[0]
     }
 
     /// Whether `a` and `b` stand in the relation, as a `bool`: 1 if they do
     /// and 0 if they do not, which are the numbers of its cases.
     fn compare(&mut self, op: form::Compare, a: form::Value, b: form::Value) -> form::Value {
         let ty = form::Type::Int(form::Bits::B8);
-        self.emit(form::Op::Compare { op, a, b }, vec![ty])[0]
+        self.emit(
+            form::Op::Compare {
+                op,
+                a,
+                b,
+                secret: false,
+            },
+            vec![ty],
+        )[0]
+    }
+
+    fn secret_compare(&mut self, op: form::Compare, a: form::Value, b: form::Value) -> form::Value {
+        let ty = form::Type::Int(form::Bits::B8);
+        self.emit(
+            form::Op::Compare {
+                op,
+                a,
+                b,
+                secret: true,
+            },
+            vec![ty],
+        )[0]
     }
 
     fn widen(&mut self, signed: bool, value: form::Value) -> form::Value {
@@ -1177,6 +1219,23 @@ impl<'a> Out<'a> {
             on,
             then,
             otherwise,
+            secret: false,
+        };
+        self.emit(op, vec![ty])[0]
+    }
+
+    fn secret_choose(
+        &mut self,
+        on: form::Value,
+        then: form::Value,
+        otherwise: form::Value,
+    ) -> form::Value {
+        let ty = self.types[then.0];
+        let op = form::Op::Choose {
+            on,
+            then,
+            otherwise,
+            secret: true,
         };
         self.emit(op, vec![ty])[0]
     }
@@ -2380,7 +2439,10 @@ impl<'a> Lowering<'a> {
             {
                 (Ty::Nothing, Vec::new())
             }
-            Expr::Call(call) if self.bits_function(call).is_some() => {
+            Expr::Call(call)
+                if self.bits_function(call).is_some()
+                    && matches!(typed.type_of(expr, env), Ty::Int(_)) =>
+            {
                 let op = self.bits_function(call).expect("a function of `Bits`");
                 self.bits_call(out, expr, call, op, env)
             }
@@ -2471,6 +2533,10 @@ impl<'a> Lowering<'a> {
                     Callee::Frames(kind) => self.frames_call(out, expr, call, kind, env),
                     Callee::Run(instance, _)
                         if !matches!(instance.template, Template::Given(..))
+                            && instance
+                                .args
+                                .first()
+                                .is_some_and(|t| matches!(t, Ty::Int(_)))
                             && numbers_and_operators::number_function(
                                 defs.view(instance.template).f,
                             )
@@ -2695,12 +2761,12 @@ impl<'a> Lowering<'a> {
             Expr::Slice { of, from, to, .. } => {
                 self.piece(out, expr, (of, from.as_deref(), to.as_deref()), env)
             }
+            Expr::Index { of, index, .. } if self.over_array(expr, env) => {
+                self.array_element(out, expr, (of, index), env)
+            }
             Expr::Index { of, index, .. } if self.by_trait(expr, env) => {
                 let (instance, gives) = typed.indexer(expr, env).expect("checked");
                 self.operator_call(out, instance, gives, (of, index), env)
-            }
-            Expr::Index { of, index, .. } if self.over_array(expr, env) => {
-                self.array_element(out, expr, (of, index), env)
             }
             Expr::Index { .. } => {
                 let (ty, address, scalars) = self.element_at(out, expr, env);

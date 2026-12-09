@@ -352,9 +352,16 @@ impl<'a> Lowering<'a> {
     /// Whether `e`, an index or a field of one, reads inside an array.
     pub(super) fn over_array(&self, e: &Expr, env: &[Ty]) -> bool {
         match e {
-            Expr::Index { of, .. } => {
-                matches!(self.typed.type_of(of, env), Ty::Array(..) | Ty::Matrix(..))
-            }
+            Expr::Index { of, .. } => match self.typed.type_of(of, env) {
+                Ty::Array(..) | Ty::Matrix(..) => true,
+                Ty::Struct(s, args)
+                    if self.typed.defs.secret == Some(s)
+                        && matches!(args.first(), Some(Ty::Array(..))) =>
+                {
+                    true
+                }
+                _ => false,
+            },
             Expr::Field { of, .. } => self.over_array(of, env),
             _ => false,
         }
@@ -388,16 +395,29 @@ impl<'a> Lowering<'a> {
             };
             return (element.clone(), self.load(out, address, &home.scalars));
         }
-        let (array, values) = self.expr(out, of, env);
+        let (raw_ty, values) = self.expr(out, of, env);
+        let (secret_struct, array) = match raw_ty {
+            Ty::Struct(s, mut args)
+                if self.typed.defs.secret == Some(s)
+                    && matches!(args.first(), Some(Ty::Array(..))) =>
+            {
+                (Some(s), args.remove(0))
+            }
+            other => (None, other),
+        };
         let (element, n) = array.elements().expect("checked");
         let size = self.size(element);
+        let result_ty = match secret_struct {
+            Some(s) => Ty::Struct(s, vec![element.clone()]),
+            None => element.clone(),
+        };
         if let Some(at) = self.constant_index(&array, index, env) {
             let from = at * size;
-            return (element.clone(), values[from..from + size].to_vec());
+            return (result_ty, values[from..from + size].to_vec());
         }
         let (frame, scalars, stride) = self.written_to_frame(out, element, n, &values);
         let address = self.element_address(out, frame, stride, (&array, index), env);
-        (element.clone(), self.load(out, address, &scalars))
+        (result_ty, self.load(out, address, &scalars))
     }
 
     /// The place among the elements of the array or the matrix `of` that an

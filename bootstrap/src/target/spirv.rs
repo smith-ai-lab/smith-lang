@@ -3418,7 +3418,7 @@ fn emit_scalar_inst(
                 _ => return Err(format!("unsupported constant in SPIR-V kernel: {c:?}")),
             }
         }
-        Op::Binary { op, a, b } => {
+        Op::Binary { op, a, b, .. } => {
             let r = inst.results[0];
             let r_ty = func.types[r.0];
             // Address arithmetic on a storage buffer pointer: `base + byte_offset`.
@@ -3497,7 +3497,7 @@ fn emit_scalar_inst(
             Emitter::emit_inst(out, spirv_op, &[ty_id, res, lhs, rhs]);
             vals.insert(r, MappedVal::Ssa(res, dst_sty));
         }
-        Op::Compare { op, a, b } => {
+        Op::Compare { op, a, b, .. } => {
             let r = inst.results[0];
             let (aid, aty) = expect_ssa(vals, *a)?;
             let (bid, bty) = expect_ssa(vals, *b)?;
@@ -3852,6 +3852,7 @@ fn emit_scalar_inst(
             on,
             then,
             otherwise,
+            ..
         } => {
             let r = inst.results[0];
             let dst_sty = scalar_to_spirv_ty(func.types[r.0])?;

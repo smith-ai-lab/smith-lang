@@ -245,7 +245,28 @@ impl Builder {
 
     pub fn binary(&mut self, op: Binary, a: Value, b: Value) -> Value {
         let ty = self.types[a.0];
-        self.emit(Op::Binary { op, a, b }, &[ty])[0]
+        self.emit(
+            Op::Binary {
+                op,
+                a,
+                b,
+                secret: false,
+            },
+            &[ty],
+        )[0]
+    }
+
+    pub fn secret_binary(&mut self, op: Binary, a: Value, b: Value) -> Value {
+        let ty = self.types[a.0];
+        self.emit(
+            Op::Binary {
+                op,
+                a,
+                b,
+                secret: true,
+            },
+            &[ty],
+        )[0]
     }
 
     /// The number `op` gives of `a` and `b` with the bits that do not fit left
@@ -262,7 +283,27 @@ impl Builder {
     }
 
     pub fn compare(&mut self, op: Compare, a: Value, b: Value) -> Value {
-        self.emit(Op::Compare { op, a, b }, &[Type::Int(Bits::B8)])[0]
+        self.emit(
+            Op::Compare {
+                op,
+                a,
+                b,
+                secret: false,
+            },
+            &[Type::Int(Bits::B8)],
+        )[0]
+    }
+
+    pub fn secret_compare(&mut self, op: Compare, a: Value, b: Value) -> Value {
+        self.emit(
+            Op::Compare {
+                op,
+                a,
+                b,
+                secret: true,
+            },
+            &[Type::Int(Bits::B8)],
+        )[0]
     }
 
     pub fn widen(&mut self, signed: bool, value: Value, to: Bits) -> Value {
@@ -280,6 +321,20 @@ impl Builder {
                 on,
                 then,
                 otherwise,
+                secret: false,
+            },
+            &[ty],
+        )[0]
+    }
+
+    pub fn secret_choose(&mut self, on: Value, then: Value, otherwise: Value) -> Value {
+        let ty = self.types[then.0];
+        self.emit(
+            Op::Choose {
+                on,
+                then,
+                otherwise,
+                secret: true,
             },
             &[ty],
         )[0]

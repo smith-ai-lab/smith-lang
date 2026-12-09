@@ -251,7 +251,12 @@ pub(super) fn folded(mut f: Function) -> Function {
                 }),
                 Op::FloatResize(value) => known[value.0]
                     .map(|x| float_resize(float_bits_of(f.types[value.0]), float_bits_of(ty), x)),
-                Op::Binary { op, a, b } => {
+                Op::Binary {
+                    op,
+                    a,
+                    b,
+                    secret: false,
+                } => {
                     // An operation that leaves its first value as it was.
                     let leaves = matches!(
                         (op, known[b.0]),
@@ -284,7 +289,12 @@ pub(super) fn folded(mut f: Function) -> Function {
                         _ => None,
                     }
                 }
-                Op::Compare { op, a, b } => match (known[a.0], known[b.0]) {
+                Op::Compare {
+                    op,
+                    a,
+                    b,
+                    secret: false,
+                } => match (known[a.0], known[b.0]) {
                     (Some(x), Some(y)) => Some(compare(*op, bits_of(f.types[a.0]), x, y)),
                     _ => None,
                 },
@@ -295,6 +305,7 @@ pub(super) fn folded(mut f: Function) -> Function {
                     on,
                     then,
                     otherwise,
+                    secret: false,
                 } => {
                     if let Some(chosen) = known[on.0] {
                         let value = if chosen != 0 { *then } else { *otherwise };
@@ -320,13 +331,14 @@ pub(super) fn folded(mut f: Function) -> Function {
                 }
                 None => {
                     match &op {
-                        Op::Compare { .. } => {
+                        Op::Compare { secret: false, .. } => {
                             compares.insert(result);
                         }
                         Op::Binary {
                             op: Binary::Xor,
                             a,
                             b,
+                            secret: false,
                         } if known[b.0] == Some(1) && compares.contains(a) => {
                             flips.insert(result, *a);
                         }

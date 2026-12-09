@@ -59,6 +59,7 @@ impl<'a> Lowering<'a> {
                         op: form::Compare::Equal,
                         a: win_id,
                         b: zero64,
+                        secret: false,
                     },
                     vec![form::Type::Int(form::Bits::B8)],
                 )[0];
@@ -69,6 +70,7 @@ impl<'a> Lowering<'a> {
                         on: is_zero,
                         then: false_v,
                         otherwise: true_v,
+                        secret: false,
                     },
                     vec![form::Type::Int(form::Bits::B8)],
                 )[0];
@@ -241,6 +243,7 @@ impl<'a> Lowering<'a> {
                 op: form::Compare::LessU,
                 a: tag,
                 b: seven,
+                secret: false,
             },
             vec![form::Type::Int(form::Bits::B8)],
         )[0];
@@ -249,6 +252,7 @@ impl<'a> Lowering<'a> {
                 on: valid,
                 then: tag,
                 otherwise: zero32,
+                secret: false,
             },
             vec![u32_ty],
         )[0];
@@ -321,6 +325,7 @@ impl<'a> Lowering<'a> {
                 op: form::Compare::Equal,
                 a: c_u32,
                 b: zero32,
+                secret: false,
             },
             vec![form::Type::Int(form::Bits::B8)],
         )[0];
@@ -331,6 +336,7 @@ impl<'a> Lowering<'a> {
                 on: is_zero_c,
                 then: f_bool,
                 otherwise: t_bool,
+                secret: false,
             },
             vec![form::Type::Int(form::Bits::B8)],
         )[0];
@@ -362,6 +368,7 @@ impl<'a> Lowering<'a> {
                 op: form::Compare::LessU,
                 a: ktag,
                 b: ten,
+                secret: false,
             },
             vec![form::Type::Int(form::Bits::B8)],
         )[0];
@@ -370,6 +377,7 @@ impl<'a> Lowering<'a> {
                 on: valid,
                 then: ktag,
                 otherwise: nine,
+                secret: false,
             },
             vec![u32_ty],
         )[0];
@@ -411,6 +419,7 @@ impl<'a> Lowering<'a> {
                 op: form::Compare::LessU,
                 a: btag,
                 b: four,
+                secret: false,
             },
             vec![form::Type::Int(form::Bits::B8)],
         )[0];
@@ -419,6 +428,7 @@ impl<'a> Lowering<'a> {
                 on: valid,
                 then: btag,
                 otherwise: three,
+                secret: false,
             },
             vec![u32_ty],
         )[0];
@@ -534,6 +544,7 @@ impl<'a> Lowering<'a> {
                         op: form::Binary::Mul,
                         a: len,
                         b: stride64,
+                        secret: false,
                     },
                     vec![form::Type::Int(form::Bits::B64)],
                 )[0];

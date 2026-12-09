@@ -53,6 +53,7 @@ fn scaled(f: &Function, constants: &[Option<u64>], op: &Op) -> Option<(Value, u8
             op: Binary::Mul,
             a,
             b,
+            secret: false,
         } => match (constants[a.0], constants[b.0]) {
             (None, Some(n)) => (*a, n),
             (Some(n), None) => (*b, n),
@@ -62,6 +63,7 @@ fn scaled(f: &Function, constants: &[Option<u64>], op: &Op) -> Option<(Value, u8
             op: Binary::ShiftLeft,
             a,
             b,
+            secret: false,
         } => {
             if constants[a.0].is_some() {
                 return None;
@@ -179,6 +181,7 @@ pub fn memory(
                     op: Binary::Add,
                     a,
                     b,
+                    secret: false,
                 } = block.instructions[add].op
                 else {
                     continue;
@@ -199,6 +202,7 @@ pub fn memory(
                                 op: Binary::Add,
                                 a: pa,
                                 b: pb,
+                                secret: false,
                             } = block.instructions[prev].op
                         {
                             if let Some((inner_base, _, d2)) = as_displaced(pa, pb)
@@ -252,6 +256,7 @@ pub fn memory(
                                 op: Binary::Add,
                                 a: pa,
                                 b: pb,
+                                secret: false,
                             } = block.instructions[prev].op
                             && let Some((inner_base, _, d)) = as_displaced(pa, pb)
                             && let Some(disp) = (support.displaced)(d, width)

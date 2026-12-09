@@ -478,7 +478,7 @@ fn a_float_where_the_form_wants_another_type_is_refused() {
                     op: scalar::Compare::Equal,
                     a: x,
                     b: x,
-                },
+                 secret: false },
                 &[I8],
             )[0]
         },

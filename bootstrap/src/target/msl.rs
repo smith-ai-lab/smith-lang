@@ -1375,7 +1375,7 @@ fn emit_scalar_inst(
                 _ => return Err(format!("unsupported constant in MSL kernel: {c:?}")),
             }
         }
-        Op::Binary { op, a, b } => {
+        Op::Binary { op, a, b, .. } => {
             let r = inst.results[0];
             let r_ty = func.types[r.0];
             // Address arithmetic on a storage buffer pointer: `base + byte_offset`.
@@ -1477,7 +1477,7 @@ fn emit_scalar_inst(
             let _ = writeln!(out, "const {} {var} = {expr};", dst_ty.msl_name());
             vals.insert(r, MslVal::Ssa(var, dst_ty));
         }
-        Op::Compare { op, a, b } => {
+        Op::Compare { op, a, b, .. } => {
             let r = inst.results[0];
             let (a_expr, a_ty) = expect_ssa(vals, *a)?;
             let (b_expr, b_ty) = expect_ssa(vals, *b)?;
@@ -1771,6 +1771,7 @@ fn emit_scalar_inst(
             on,
             then,
             otherwise,
+            ..
         } => {
             let r = inst.results[0];
             let dst_ty = scalar_to_msl_ty(func.types[r.0])?;
