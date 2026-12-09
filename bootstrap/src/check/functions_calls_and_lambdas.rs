@@ -2166,6 +2166,10 @@ impl<'a> Checker<'a> {
                     call_pos: call.pos,
                     call_end: call.end,
                     callee: f,
+                    type_args: sol
+                        .iter()
+                        .map(|t| t.clone().unwrap_or(Ty::Unknown))
+                        .collect(),
                 });
             }
             return gives;

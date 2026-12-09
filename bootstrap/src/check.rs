@@ -1013,7 +1013,9 @@ impl Ty {
             | Ty::Tuple(args)
             | Ty::Fn(args)
             | Ty::List(args)
-            | Ty::Slice(args) => args,
+            | Ty::Slice(args)
+            | Ty::Array(args, _)
+            | Ty::Matrix(args, _) => args,
             _ => &[],
         }
     }
@@ -1079,6 +1081,22 @@ impl Ty {
             Ty::Fn(_) => Ty::func(args),
             Ty::List(_) => Ty::list(args.into_iter().next().expect("an element type")),
             Ty::Slice(_) => Ty::slice(args.into_iter().next().expect("an element type")),
+            Ty::Array(_, n) => {
+                let elem = args.into_iter().next().expect("an element type");
+                if elem.unknown() {
+                    Ty::Unknown
+                } else {
+                    Ty::Array(vec![elem], *n)
+                }
+            }
+            Ty::Matrix(_, sizes) => {
+                let elem = args.into_iter().next().expect("an element type");
+                if elem.unknown() {
+                    Ty::Unknown
+                } else {
+                    Ty::Matrix(vec![elem], sizes.clone())
+                }
+            }
             t => t.clone(),
         }
     }

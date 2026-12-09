@@ -96,6 +96,7 @@ pub(super) fn check_intrinsic<'a>(
         | "__code_label"
         | "__code_source"
         | "__code_type"
+        | "__code_type_arg"
         | "__code_type_kind"
         | "__code_type_name"
         | "__code_type_fields"
@@ -113,6 +114,7 @@ pub(super) fn check_intrinsic<'a>(
         | "__code_match_bodies"
         | "__code_lit_float"
         | "__code_lit_int"
+        | "__code_lit_str"
         | "__code_var"
         | "__code_tuple"
         | "__code_array"
@@ -156,7 +158,7 @@ pub(super) fn check_intrinsic<'a>(
                 | "__code_type_elem",
                 0,
             )
-            | ("__code_lit_float" | "__code_var" | "__code_error", 0)
+            | ("__code_lit_float" | "__code_lit_str" | "__code_var" | "__code_error", 0)
             | ("__code_field" | "__code_array_type", 1)
             | ("__code_struct", 0)
             | ("__code_has_trait_impl", 0)
@@ -165,7 +167,7 @@ pub(super) fn check_intrinsic<'a>(
             | ("__code_bind_typed", 0 | 1)
             | ("__code_trait_call", 0 | 1)
             | ("__code_fn", 1) => Want::Ty(Ty::Text),
-            ("__code_lit_int", 0) => Want::Ty(Ty::Int(Int::U64)),
+            ("__code_lit_int" | "__code_type_arg", 0) => Want::Ty(Ty::Int(Int::U64)),
             ("__code_array_type", 0) => Want::Ty(nat_list()),
             ("__code_bind_tuple" | "__code_for", 0) => Want::Ty(Ty::List(vec![Ty::Text])),
             ("__code_tuple" | "__code_array", 0)
@@ -183,10 +185,9 @@ pub(super) fn check_intrinsic<'a>(
 
     let ret = match call.callee.as_str() {
         "__code_kind" | "__code_label" | "__code_source" | "__code_call_path"
-        | "__code_call_type" | "__code_type" | "__code_type_kind" | "__code_type_name"
-        | "__code_type_elem" | "__code_array_type" | "__code_fn_return" | "__code_fn_module" => {
-            Ty::Text
-        }
+        | "__code_call_type" | "__code_type" | "__code_type_arg" | "__code_type_kind"
+        | "__code_type_name" | "__code_type_elem" | "__code_array_type" | "__code_fn_return"
+        | "__code_fn_module" => Ty::Text,
         "__code_call_line" | "__code_call_column" => Ty::Int(Int::U64),
         "__code_has_fn_body" | "__code_has_trait_impl" => defs.bool_ty(),
         "__code_destructure_names" => Ty::List(vec![Ty::Text]),
@@ -486,6 +487,7 @@ pub(super) struct CodeCallSite {
     pub(super) call_pos: Pos,
     pub(super) call_end: Pos,
     pub(super) callee: usize,
+    pub(super) type_args: Vec<Ty>,
 }
 
 /// A planned splice replacement: replace the `Expr::Call` at `(call_pos, call_end)`
@@ -781,6 +783,7 @@ pub(super) fn evaluate_calls(defs: &Defs, checker: &Checker) -> Result<Vec<Splic
             value_calls: &checker.value_calls,
             pos_types: &pos_types,
             call_trait_pos: &call_trait_pos,
+            call_type_args: &site.type_args,
             type_table: HashMap::new(),
             steps: 0,
             depth: 0,
@@ -892,6 +895,7 @@ struct Evaluator<'a> {
     value_calls: &'a Set<usize>,
     pos_types: &'a HashMap<Pos, Ty>,
     call_trait_pos: &'a HashMap<Pos, (Ty, Ty)>,
+    call_type_args: &'a [Ty],
     type_table: HashMap<String, Ty>,
     steps: usize,
     depth: usize,
@@ -3581,6 +3585,19 @@ impl<'a> Evaluator<'a> {
                     None => Ok(Val::Str(String::new())),
                 }
             }
+            "__code_type_arg" => {
+                let Val::Int(n) = self.eval_expr(&c.args[0].value, env)? else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_type_arg` requires an integer index",
+                    )));
+                };
+                let idx = usize::try_from(n).ok();
+                match idx.and_then(|i| self.call_type_args.get(i)).cloned() {
+                    Some(t) if !t.unknown() => Ok(Val::Str(self.register_type(&t))),
+                    _ => Ok(Val::Str(String::new())),
+                }
+            }
             "__code_type_kind" => {
                 let key = self.expect_str(&c.args[0].value, env)?;
                 let kind = match self.type_table.get(&key) {
@@ -4094,6 +4111,17 @@ impl<'a> Evaluator<'a> {
                     self.value_calls,
                 )))
             }
+            "__code_lit_str" => {
+                let text = self.expect_str(&c.args[0].value, env)?;
+                Ok(Val::Code(CodeVal::from_expr(
+                    Expr::Text {
+                        text: text.into_bytes(),
+                        pos,
+                    },
+                    self.defs,
+                    self.value_calls,
+                )))
+            }
             "__code_var" => {
                 let vname = self.expect_str(&c.args[0].value, env)?;
                 Ok(Val::Code(CodeVal::from_expr(
@@ -4380,31 +4408,41 @@ impl<'a> Evaluator<'a> {
                             "`__code_fn` parameter name must be `str`",
                         )));
                     };
-                    let pty = self
-                        .type_table
-                        .get(&tkey)
-                        .and_then(|t| self.ty_to_parser_type(t, pos))
-                        .ok_or_else(|| {
-                            Control::Error(Error::new(
-                                c.pos,
-                                format!("cannot construct parameter type `{tkey}`"),
-                            ))
-                        })?;
+                    let pty = if tkey.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            self.type_table
+                                .get(&tkey)
+                                .and_then(|t| self.ty_to_parser_type(t, pos))
+                                .ok_or_else(|| {
+                                    Control::Error(Error::new(
+                                        c.pos,
+                                        format!("cannot construct parameter type `{tkey}`"),
+                                    ))
+                                })?,
+                        )
+                    };
                     params.push((pname, pos));
-                    types.push(Some(pty));
+                    types.push(pty);
                     mutable.push(false);
                     takes.push(false);
                 }
-                let result = self
-                    .type_table
-                    .get(&ret_key)
-                    .and_then(|t| self.ty_to_parser_type(t, pos))
-                    .ok_or_else(|| {
-                        Control::Error(Error::new(
-                            c.pos,
-                            format!("cannot construct return type `{ret_key}`"),
-                        ))
-                    })?;
+                let result = if ret_key.is_empty() {
+                    None
+                } else {
+                    Some(
+                        self.type_table
+                            .get(&ret_key)
+                            .and_then(|t| self.ty_to_parser_type(t, pos))
+                            .ok_or_else(|| {
+                                Control::Error(Error::new(
+                                    c.pos,
+                                    format!("cannot construct return type `{ret_key}`"),
+                                ))
+                            })?,
+                    )
+                };
                 Ok(Val::Code(CodeVal::from_expr(
                     Expr::Lambda(Box::new(crate::parser::Lambda {
                         pos,
@@ -4413,7 +4451,7 @@ impl<'a> Evaluator<'a> {
                         types,
                         mutable,
                         takes,
-                        result: Some(result),
+                        result,
                         body: body.stmts,
                         end: pos,
                     })),
