@@ -260,11 +260,12 @@ fn secret_scalar_ir_and_machine_code_have_no_branches_or_secret_loads() {
            Code(v: op(11, 22))\n\
          }\n";
     let baseline_program = passes(&lower(baseline_source.as_bytes()).expect("baseline compiles"));
-    let baseline_counts: Vec<(Target, usize, usize, usize)> = [Target::LinuxX64, Target::LinuxArm64]
-        .into_iter()
-        .map(|target| {
+    let baseline_counts: Vec<(Target, usize, usize, usize)> = Target::ALL
+        .iter()
+        .copied()
+        .filter_map(|target| {
             let elf = target.emit(&baseline_program);
-            let (_, insns) = machine_code::instructions(&elf).expect("baseline ELF decoded");
+            let (_, insns) = machine_code::instructions(&elf)?;
             let branches = insns
                 .iter()
                 .filter(|i| matches!(i.kind, Kind::Branch(_)))
@@ -277,9 +278,13 @@ fn secret_scalar_ir_and_machine_code_have_no_branches_or_secret_loads() {
                 .iter()
                 .filter(|i| matches!(i.kind, Kind::SetCondition))
                 .count();
-            (target, branches, cmovs, setccs)
+            Some((target, branches, cmovs, setccs))
         })
         .collect();
+    assert!(
+        baseline_counts.len() >= 2,
+        "expected both x86-64 and arm64 ELF targets in Target::ALL"
+    );
 
     for &(name, needs_cmov, needs_setcc) in ops {
         let body = match name {

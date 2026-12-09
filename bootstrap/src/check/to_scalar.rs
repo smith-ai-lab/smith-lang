@@ -2533,10 +2533,7 @@ impl<'a> Lowering<'a> {
                     Callee::Frames(kind) => self.frames_call(out, expr, call, kind, env),
                     Callee::Run(instance, _)
                         if !matches!(instance.template, Template::Given(..))
-                            && instance
-                                .args
-                                .first()
-                                .is_some_and(|t| matches!(t, Ty::Int(_)))
+                            && matches!(typed.type_of(expr, env), Ty::Int(_))
                             && numbers_and_operators::number_function(
                                 defs.view(instance.template).f,
                             )

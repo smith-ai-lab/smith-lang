@@ -242,7 +242,7 @@ fn a_mistake_in_a_library_module_given_to_lower_project_is_reported_at_its_place
                 // Wrapper item in `std.int` read by `read_divided`: lexical error (`$`).
                 6 => {
                     let orig = library_text("int");
-                    let needle = "pub fn wrapping_sub[T](a: T, b: T) -> T {\n";
+                    let needle = "pub fn wrapping_sub[T](a: T, b: T) -> T\n  requires Wrapping[T]\n{\n";
                     let idx = orig.find(needle).unwrap() + needle.len();
                     let before = format!("{}{pad}  ", &orig[..idx]);
                     let broken = format!("{before}$\n{}", &orig[idx..]);
@@ -252,7 +252,7 @@ fn a_mistake_in_a_library_module_given_to_lower_project_is_reported_at_its_place
                 // Wrapper item in `std.int` read by `read_divided`: grammar error.
                 _ => {
                     let orig = library_text("int");
-                    let needle = "pub fn wrapping_sub[T](a: T, b: T) -> T {\n";
+                    let needle = "pub fn wrapping_sub[T](a: T, b: T) -> T\n  requires Wrapping[T]\n{\n";
                     let idx = orig.find(needle).unwrap() + needle.len();
                     let before = format!("{}{pad}  x = 1 + ", &orig[..idx]);
                     let broken = format!("{before})\n{}", &orig[idx..]);
