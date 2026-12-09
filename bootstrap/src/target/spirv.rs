@@ -20,6 +20,7 @@ const GENERATOR_MAGIC: u32 = 0x0000_0000;
 
 // SPIR-V 1.3 opcodes.
 const OP_NAME: u16 = 5;
+const OP_EXTENSION: u16 = 10;
 const OP_EXT_INST_IMPORT: u16 = 11;
 const OP_EXT_INST: u16 = 12;
 const OP_MEMORY_MODEL: u16 = 14;
@@ -70,6 +71,7 @@ const OP_S_DIV: u16 = 135;
 const OP_F_DIV: u16 = 136;
 const OP_U_MOD: u16 = 137;
 const OP_S_REM: u16 = 138;
+const OP_LOGICAL_AND: u16 = 167;
 const OP_SELECT: u16 = 169;
 const OP_I_EQUAL: u16 = 170;
 const OP_I_NOT_EQUAL: u16 = 171;
@@ -105,8 +107,10 @@ const OP_RETURN: u16 = 253;
 
 // SPIR-V 1.3 enum constants.
 const CAP_SHADER: u32 = 1;
+const CAP_FLOAT16: u32 = 9;
 const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
+const CAP_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
 
 const ADDR_MODEL_LOGICAL: u32 = 0;
 const MEM_MODEL_GLSL450: u32 = 1;
@@ -135,6 +139,7 @@ const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
 
 const BUILTIN_POSITION: u32 = 0;
+const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 
@@ -152,9 +157,13 @@ const GLSL_FMA: u32 = 50;
 /// Default compute workgroup size along X.
 pub const DEFAULT_LOCAL_SIZE: u32 = 64;
 
+/// Tile edge size (16x16) for tiled GEMM compute kernels in both SPIR-V and MSL.
+pub const GEMM_TILE: u32 = 16;
+
 /// Element type of a GPU storage buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ElementType {
+    F16,
     F32,
     F64,
     I32,
@@ -165,6 +174,7 @@ impl ElementType {
     /// Byte stride between adjacent elements in a storage buffer.
     pub fn byte_stride(self) -> u32 {
         match self {
+            ElementType::F16 => 2,
             ElementType::F32 | ElementType::I32 | ElementType::U32 => 4,
             ElementType::F64 => 8,
         }
@@ -173,7 +183,7 @@ impl ElementType {
     /// Corresponding Smith scalar IR type.
     pub fn scalar_type(self) -> Type {
         match self {
-            ElementType::F32 => Type::Float(FloatBits::F32),
+            ElementType::F16 | ElementType::F32 => Type::Float(FloatBits::F32),
             ElementType::F64 => Type::Float(FloatBits::F64),
             ElementType::I32 | ElementType::U32 => Type::Int(Bits::B32),
         }
@@ -181,7 +191,12 @@ impl ElementType {
 
     /// Whether this element type is floating-point.
     pub fn is_float(self) -> bool {
-        matches!(self, ElementType::F32 | ElementType::F64)
+        matches!(self, ElementType::F16 | ElementType::F32 | ElementType::F64)
+    }
+
+    /// Whether this element type requires `OpCapability Float16` and 16-bit storage.
+    pub fn needs_f16(self) -> bool {
+        matches!(self, ElementType::F16)
     }
 
     /// Whether this element type requires `OpCapability Float64`.
@@ -209,6 +224,35 @@ pub enum ReductionKind {
     Mean,
 }
 
+/// Metadata for a detected 2D or batched matrix-multiply contraction kernel:
+/// `C[b, i, j] = sum_{k=0..K} A[b, i, k] * B[b, k, j] (+ bias[j])`
+/// with optional transposition of `A` and/or `B`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GemmSpec {
+    /// Batch size (`1` for 2D matmul, `> 1` for batched 3D matmul `[B, M, N]`).
+    pub batch: u32,
+    /// Output rows `M`.
+    pub m: u32,
+    /// Output cols `N`.
+    pub n: u32,
+    /// Inner contraction dimension `K`.
+    pub k: u32,
+    /// Index into `KernelSpec::inputs` for matrix `A`.
+    pub a_input: usize,
+    /// Index into `KernelSpec::inputs` for matrix `B`.
+    pub b_input: usize,
+    /// Whether `A` is transposed (`[K, M]` indexed `A[k, i]`) rather than `[M, K]` (`A[i, k]`).
+    pub a_trans: bool,
+    /// Whether `B` is transposed (`[N, K]` indexed `B[j, k]`) rather than `[K, N]` (`B[k, j]`).
+    pub b_trans: bool,
+    /// Element stride between batches of `A` (`0` if broadcast 2D, else `M * K`).
+    pub a_batch_stride: u32,
+    /// Element stride between batches of `B` (`0` if broadcast 2D, else `K * N`).
+    pub b_batch_stride: u32,
+    /// Optional 1D bias input buffer index (length `N`, added to column `j`).
+    pub bias_input: Option<usize>,
+}
+
 /// A GPU compute kernel extracted from a `for` comprehension (or reduction)
 /// inside `with device(gpu)`.
 ///
@@ -225,6 +269,7 @@ pub struct KernelSpec {
     pub inputs: Vec<BufferBinding>,
     pub output: BufferBinding,
     pub reduction: ReductionKind,
+    pub gemm: Option<GemmSpec>,
     pub body: Function,
 }
 
@@ -247,6 +292,13 @@ impl CompiledKernel {
 
     /// Workgroup dispatch counts `(x, y, z)` for `vkCmdDispatch`.
     pub fn dispatch_groups(&self) -> (u32, u32, u32) {
+        if let Some(ref gemm) = self.spec.gemm {
+            return (
+                gemm.n.max(1).div_ceil(GEMM_TILE),
+                gemm.m.max(1).div_ceil(GEMM_TILE),
+                gemm.batch.max(1),
+            );
+        }
         match self.spec.reduction {
             ReductionKind::None => {
                 let lx = self.spec.local_size[0].max(1);
@@ -260,6 +312,12 @@ impl CompiledKernel {
     /// Total number of storage buffer bindings (inputs + 1 output).
     pub fn binding_count(&self) -> u32 {
         self.spec.inputs.len() as u32 + 1
+    }
+
+    /// Whether the shader requires `shaderFloat16` / 16-bit storage.
+    pub fn uses_f16(&self) -> bool {
+        self.words_have_capability(CAP_FLOAT16)
+            || self.words_have_capability(CAP_STORAGE_BUFFER_16BIT_ACCESS)
     }
 
     /// Whether the shader requires `shaderFloat64`.
@@ -421,6 +479,8 @@ pub struct SpirvSummary {
     pub output_locations: Vec<u32>,
     pub has_origin_upper_left: bool,
     pub has_position_builtin: bool,
+    pub has_workgroup_memory: bool,
+    pub has_control_barrier: bool,
     pub instruction_count: usize,
 }
 
@@ -431,6 +491,7 @@ enum SpirvTy {
     U32,
     I32,
     U64,
+    F16,
     F32,
     F64,
     Vec2,
@@ -481,6 +542,7 @@ enum MappedVal {
 struct Emitter {
     next_id: u32,
     capabilities: Vec<u32>,
+    extensions: Vec<u32>,
     ext_inst_imports: Vec<u32>,
     memory_model: Vec<u32>,
     entry_points: Vec<u32>,
@@ -493,6 +555,7 @@ struct Emitter {
     types: HashMap<SpirvTy, u32>,
     consts: HashMap<ConstKey, u32>,
     glsl_ext: Option<u32>,
+    cap_f16: bool,
     cap_f64: bool,
     cap_i64: bool,
 }
@@ -502,6 +565,7 @@ impl Emitter {
         Self {
             next_id: 1,
             capabilities: Vec::new(),
+            extensions: Vec::new(),
             ext_inst_imports: Vec::new(),
             memory_model: Vec::new(),
             entry_points: Vec::new(),
@@ -513,6 +577,7 @@ impl Emitter {
             types: HashMap::new(),
             consts: HashMap::new(),
             glsl_ext: None,
+            cap_f16: false,
             cap_f64: false,
             cap_i64: false,
         }
@@ -550,6 +615,20 @@ impl Emitter {
         Self::emit_inst(&mut self.ext_inst_imports, OP_EXT_INST_IMPORT, &words);
         self.glsl_ext = Some(id);
         id
+    }
+
+    fn ensure_f16(&mut self) {
+        if !self.cap_f16 {
+            self.cap_f16 = true;
+            Self::emit_inst(&mut self.capabilities, OP_CAPABILITY, &[CAP_FLOAT16]);
+            Self::emit_inst(
+                &mut self.capabilities,
+                OP_CAPABILITY,
+                &[CAP_STORAGE_BUFFER_16BIT_ACCESS],
+            );
+            let ext_words = Self::encode_string("SPV_KHR_16bit_storage");
+            Self::emit_inst(&mut self.extensions, OP_EXTENSION, &ext_words);
+        }
     }
 
     fn ensure_f64(&mut self) {
@@ -595,6 +674,12 @@ impl Emitter {
                 self.ensure_i64();
                 let id = self.fresh();
                 Self::emit_inst(&mut self.types_consts_globals, OP_TYPE_INT, &[id, 64, 0]);
+                id
+            }
+            SpirvTy::F16 => {
+                self.ensure_f16();
+                let id = self.fresh();
+                Self::emit_inst(&mut self.types_consts_globals, OP_TYPE_FLOAT, &[id, 16]);
                 id
             }
             SpirvTy::F32 => {
@@ -870,7 +955,7 @@ impl Emitter {
 
     fn zero_const(&mut self, et: ElementType) -> u32 {
         match et {
-            ElementType::F32 => self.const_f32(0.0f32.to_bits()),
+            ElementType::F16 | ElementType::F32 => self.const_f32(0.0f32.to_bits()),
             ElementType::F64 => self.const_f64(0.0f64.to_bits()),
             ElementType::I32 => self.const_i32(0),
             ElementType::U32 => self.const_u32(0),
@@ -886,6 +971,7 @@ impl Emitter {
     fn finish(self) -> Vec<u32> {
         let mut words = Vec::with_capacity(
             5 + self.capabilities.len()
+                + self.extensions.len()
                 + self.ext_inst_imports.len()
                 + self.memory_model.len()
                 + self.entry_points.len()
@@ -903,6 +989,7 @@ impl Emitter {
         words.push(0); // Schema.
         // Sections in strict SPIR-V 1.3 logical order.
         words.extend_from_slice(&self.capabilities);
+        words.extend_from_slice(&self.extensions);
         words.extend_from_slice(&self.ext_inst_imports);
         words.extend_from_slice(&self.memory_model);
         words.extend_from_slice(&self.entry_points);
@@ -917,6 +1004,7 @@ impl Emitter {
 
 fn elem_spirv_ty(et: ElementType) -> SpirvTy {
     match et {
+        ElementType::F16 => SpirvTy::F16,
         ElementType::F32 => SpirvTy::F32,
         ElementType::F64 => SpirvTy::F64,
         ElementType::I32 => SpirvTy::I32,
@@ -937,8 +1025,589 @@ fn scalar_to_spirv_ty(ty: Type) -> Result<SpirvTy, String> {
     }
 }
 
+/// Emits a 2D/batched tiled workgroup shared-memory GEMM SPIR-V 1.3 compute shader:
+/// `C[b, row, col] = sum_{k=0..K} A[b, row, k] * B[b, k, col] (+ bias[col])`
+/// with `LocalSize = (GEMM_TILE, GEMM_TILE, 1)`, `Workgroup` shared tiles,
+/// `OpControlBarrier` synchronization, zero-padded bounds-checked loads/stores
+/// for non-tile-multiple dimensions, and `f32` accumulation for `f16`/`f32` storage.
+fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<CompiledKernel, String> {
+    let mut e = Emitter::new();
+
+    Emitter::emit_inst(&mut e.capabilities, OP_CAPABILITY, &[CAP_SHADER]);
+    Emitter::emit_inst(
+        &mut e.memory_model,
+        OP_MEMORY_MODEL,
+        &[ADDR_MODEL_LOGICAL, MEM_MODEL_GLSL450],
+    );
+
+    let main_id = e.fresh();
+    e.name(main_id, "main");
+
+    let ptr_in_uvec3 = e.ty(SpirvTy::PtrInputUVec3);
+    let wg_id_var = e.fresh();
+    Emitter::emit_inst(
+        &mut e.types_consts_globals,
+        OP_VARIABLE,
+        &[ptr_in_uvec3, wg_id_var, STORAGE_INPUT],
+    );
+    Emitter::emit_inst(
+        &mut e.annotations,
+        OP_DECORATE,
+        &[wg_id_var, DEC_BUILT_IN, BUILTIN_WORKGROUP_ID],
+    );
+    e.name(wg_id_var, "wg_id");
+
+    let lid_var = e.fresh();
+    Emitter::emit_inst(
+        &mut e.types_consts_globals,
+        OP_VARIABLE,
+        &[ptr_in_uvec3, lid_var, STORAGE_INPUT],
+    );
+    Emitter::emit_inst(
+        &mut e.annotations,
+        OP_DECORATE,
+        &[lid_var, DEC_BUILT_IN, BUILTIN_LOCAL_INVOCATION_ID],
+    );
+    e.name(lid_var, "lid");
+
+    let mut ep_words = vec![EXEC_MODEL_GL_COMPUTE, main_id];
+    ep_words.extend(Emitter::encode_string("main"));
+    ep_words.push(wg_id_var);
+    ep_words.push(lid_var);
+    Emitter::emit_inst(&mut e.entry_points, OP_ENTRY_POINT, &ep_words);
+
+    Emitter::emit_inst(
+        &mut e.execution_modes,
+        OP_EXECUTION_MODE,
+        &[main_id, EXEC_MODE_LOCAL_SIZE, GEMM_TILE, GEMM_TILE, 1],
+    );
+
+    let mut all_buffers: Vec<&BufferBinding> = spec.inputs.iter().collect();
+    all_buffers.push(&spec.output);
+    let mut buffer_vars: Vec<u32> = Vec::with_capacity(all_buffers.len());
+    for buf in &all_buffers {
+        let ptr_struct = e.ty(SpirvTy::PtrStorageStruct(buf.element));
+        let var_id = e.fresh();
+        Emitter::emit_inst(
+            &mut e.types_consts_globals,
+            OP_VARIABLE,
+            &[ptr_struct, var_id, STORAGE_STORAGE_BUFFER],
+        );
+        Emitter::emit_inst(
+            &mut e.annotations,
+            OP_DECORATE,
+            &[var_id, DEC_DESCRIPTOR_SET, 0],
+        );
+        Emitter::emit_inst(
+            &mut e.annotations,
+            OP_DECORATE,
+            &[var_id, DEC_BINDING, buf.binding],
+        );
+        if !buf.writable {
+            Emitter::emit_inst(&mut e.annotations, OP_DECORATE, &[var_id, DEC_NON_WRITABLE]);
+        }
+        e.name(var_id, &buf.name);
+        buffer_vars.push(var_id);
+    }
+
+    let out_elem = spec.output.element;
+    let acc_elem = if out_elem == ElementType::F64 {
+        ElementType::F64
+    } else {
+        ElementType::F32
+    };
+    let tile_elems = GEMM_TILE * GEMM_TILE;
+    let ptr_wg_arr = e.ty(SpirvTy::PtrWorkgroupArray(acc_elem, tile_elems));
+    let tile_a_var = e.fresh();
+    Emitter::emit_inst(
+        &mut e.types_consts_globals,
+        OP_VARIABLE,
+        &[ptr_wg_arr, tile_a_var, STORAGE_WORKGROUP],
+    );
+    e.name(tile_a_var, "tile_a");
+
+    let tile_b_var = e.fresh();
+    Emitter::emit_inst(
+        &mut e.types_consts_globals,
+        OP_VARIABLE,
+        &[ptr_wg_arr, tile_b_var, STORAGE_WORKGROUP],
+    );
+    e.name(tile_b_var, "tile_b");
+
+    let void_ty = e.ty(SpirvTy::Void);
+    let fn_void_ty = e.ty(SpirvTy::FnVoid);
+    let u32_ty = e.ty(SpirvTy::U32);
+    let bool_ty = e.ty(SpirvTy::Bool);
+    let acc_ty = e.ty(elem_spirv_ty(acc_elem));
+    let ptr_in_u32 = e.ty(SpirvTy::PtrInputU32);
+    let ptr_wg_elem = e.ty(SpirvTy::PtrWorkgroupElem(acc_elem));
+
+    let c0 = e.const_u32(0);
+    let c1 = e.const_u32(1);
+    let c2 = e.const_u32(2);
+    let c_tile = e.const_u32(GEMM_TILE);
+    let c_m = e.const_u32(gemm.m);
+    let c_n = e.const_u32(gemm.n);
+    let c_k = e.const_u32(gemm.k);
+    let c_num_tiles = e.const_u32(gemm.k.div_ceil(GEMM_TILE));
+    let c_scope_wg = e.const_u32(SCOPE_WORKGROUP);
+    let c_mem_sem = e.const_u32(MEM_SEM_ACQUIRE_RELEASE_WORKGROUP);
+    let zero_acc = e.zero_const(acc_elem);
+
+    let a_buf_var = buffer_vars[gemm.a_input];
+    let a_elem = spec.inputs[gemm.a_input].element;
+    let a_elem_ty = e.ty(elem_spirv_ty(a_elem));
+    let ptr_a_elem = e.ty(SpirvTy::PtrStorageElem(a_elem));
+
+    let b_buf_var = buffer_vars[gemm.b_input];
+    let b_elem = spec.inputs[gemm.b_input].element;
+    let b_elem_ty = e.ty(elem_spirv_ty(b_elem));
+    let ptr_b_elem = e.ty(SpirvTy::PtrStorageElem(b_elem));
+
+    let out_buf_var = *buffer_vars.last().expect("output buffer");
+    let out_elem_ty = e.ty(elem_spirv_ty(out_elem));
+    let ptr_out_elem = e.ty(SpirvTy::PtrStorageElem(out_elem));
+
+    let mut fn_body = Vec::new();
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_FUNCTION,
+        &[void_ty, main_id, 0, fn_void_ty],
+    );
+    let entry_label = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_LABEL, &[entry_label]);
+
+    // Load wg_id.{x,y,z} and lid.{x,y}.
+    let load_comp = |e: &mut Emitter, body: &mut Vec<u32>, var: u32, idx_c: u32| -> u32 {
+        let ptr = e.fresh();
+        Emitter::emit_inst(body, OP_ACCESS_CHAIN, &[ptr_in_u32, ptr, var, idx_c]);
+        let val = e.fresh();
+        Emitter::emit_inst(body, OP_LOAD, &[u32_ty, val, ptr]);
+        val
+    };
+    let wg_x = load_comp(&mut e, &mut fn_body, wg_id_var, c0);
+    let wg_y = load_comp(&mut e, &mut fn_body, wg_id_var, c1);
+    let wg_z = load_comp(&mut e, &mut fn_body, wg_id_var, c2);
+    let lx = load_comp(&mut e, &mut fn_body, lid_var, c0);
+    let ly = load_comp(&mut e, &mut fn_body, lid_var, c1);
+
+    let wg_y_tile = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_I_MUL, &[u32_ty, wg_y_tile, wg_y, c_tile]);
+    let row = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_I_ADD, &[u32_ty, row, wg_y_tile, ly]);
+
+    let wg_x_tile = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_I_MUL, &[u32_ty, wg_x_tile, wg_x, c_tile]);
+    let col = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_I_ADD, &[u32_ty, col, wg_x_tile, lx]);
+
+    let ly_tile = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_I_MUL, &[u32_ty, ly_tile, ly, c_tile]);
+    let tile_idx = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_I_ADD, &[u32_ty, tile_idx, ly_tile, lx]);
+
+    let a_base = if gemm.a_batch_stride > 0 {
+        let cs = e.const_u32(gemm.a_batch_stride);
+        let id = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_I_MUL, &[u32_ty, id, wg_z, cs]);
+        id
+    } else {
+        c0
+    };
+    let b_base = if gemm.b_batch_stride > 0 {
+        let cs = e.const_u32(gemm.b_batch_stride);
+        let id = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_I_MUL, &[u32_ty, id, wg_z, cs]);
+        id
+    } else {
+        c0
+    };
+    let c_base = if gemm.batch > 1 {
+        let cs = e.const_u32(gemm.m * gemm.n);
+        let id = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_I_MUL, &[u32_ty, id, wg_z, cs]);
+        id
+    } else {
+        c0
+    };
+
+    let row_in = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_U_LESS_THAN, &[bool_ty, row_in, row, c_m]);
+    let col_in = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_U_LESS_THAN, &[bool_ty, col_in, col, c_n]);
+
+    // Outer loop over K-tiles: t = 0..num_tiles
+    let tile_hdr = e.fresh();
+    let tile_body = e.fresh();
+    let tile_cont = e.fresh();
+    let tile_merge = e.fresh();
+
+    Emitter::emit_inst(&mut fn_body, OP_BRANCH, &[tile_hdr]);
+    Emitter::emit_inst(&mut fn_body, OP_LABEL, &[tile_hdr]);
+
+    let phi_t = e.fresh();
+    let phi_acc = e.fresh();
+    let next_t = e.fresh();
+    let phi_inner_acc = e.fresh();
+
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_PHI,
+        &[u32_ty, phi_t, c0, entry_label, next_t, tile_cont],
+    );
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_PHI,
+        &[
+            acc_ty,
+            phi_acc,
+            zero_acc,
+            entry_label,
+            phi_inner_acc,
+            tile_cont,
+        ],
+    );
+    let t_cond = e.fresh();
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_U_LESS_THAN,
+        &[bool_ty, t_cond, phi_t, c_num_tiles],
+    );
+    Emitter::emit_inst(&mut fn_body, OP_LOOP_MERGE, &[tile_merge, tile_cont, 0]);
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_BRANCH_CONDITIONAL,
+        &[t_cond, tile_body, tile_merge],
+    );
+
+    // Tile body: load tile_a[tile_idx] and tile_b[tile_idx] with bounds checks.
+    Emitter::emit_inst(&mut fn_body, OP_LABEL, &[tile_body]);
+    let k0 = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_I_MUL, &[u32_ty, k0, phi_t, c_tile]);
+
+    // Load A element (row, k_a = k0 + lx)
+    let k_a = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_I_ADD, &[u32_ty, k_a, k0, lx]);
+    let k_a_in = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_U_LESS_THAN, &[bool_ty, k_a_in, k_a, c_k]);
+    let a_in = e.fresh();
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_LOGICAL_AND,
+        &[bool_ty, a_in, row_in, k_a_in],
+    );
+    let a_load_blk = e.fresh();
+    let a_merge = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_SELECTION_MERGE, &[a_merge, 0]);
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_BRANCH_CONDITIONAL,
+        &[a_in, a_load_blk, a_merge],
+    );
+
+    Emitter::emit_inst(&mut fn_body, OP_LABEL, &[a_load_blk]);
+    let a_off = if gemm.a_trans {
+        let p = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_I_MUL, &[u32_ty, p, k_a, c_m]);
+        let s = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_I_ADD, &[u32_ty, s, p, row]);
+        s
+    } else {
+        let p = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_I_MUL, &[u32_ty, p, row, c_k]);
+        let s = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_I_ADD, &[u32_ty, s, p, k_a]);
+        s
+    };
+    let a_idx = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_I_ADD, &[u32_ty, a_idx, a_base, a_off]);
+    let a_ptr = e.fresh();
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_ACCESS_CHAIN,
+        &[ptr_a_elem, a_ptr, a_buf_var, c0, a_idx],
+    );
+    let a_raw = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_LOAD, &[a_elem_ty, a_raw, a_ptr]);
+    let a_val = if a_elem != acc_elem {
+        let conv = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_F_CONVERT, &[acc_ty, conv, a_raw]);
+        conv
+    } else {
+        a_raw
+    };
+    Emitter::emit_inst(&mut fn_body, OP_BRANCH, &[a_merge]);
+
+    Emitter::emit_inst(&mut fn_body, OP_LABEL, &[a_merge]);
+    let val_a = e.fresh();
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_PHI,
+        &[acc_ty, val_a, a_val, a_load_blk, zero_acc, tile_body],
+    );
+    let ta_store_ptr = e.fresh();
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_ACCESS_CHAIN,
+        &[ptr_wg_elem, ta_store_ptr, tile_a_var, tile_idx],
+    );
+    Emitter::emit_inst(&mut fn_body, OP_STORE, &[ta_store_ptr, val_a]);
+
+    // Load B element (k_b = k0 + ly, col)
+    let k_b = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_I_ADD, &[u32_ty, k_b, k0, ly]);
+    let k_b_in = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_U_LESS_THAN, &[bool_ty, k_b_in, k_b, c_k]);
+    let b_in = e.fresh();
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_LOGICAL_AND,
+        &[bool_ty, b_in, k_b_in, col_in],
+    );
+    let b_load_blk = e.fresh();
+    let b_merge = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_SELECTION_MERGE, &[b_merge, 0]);
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_BRANCH_CONDITIONAL,
+        &[b_in, b_load_blk, b_merge],
+    );
+
+    Emitter::emit_inst(&mut fn_body, OP_LABEL, &[b_load_blk]);
+    let b_off = if gemm.b_trans {
+        let p = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_I_MUL, &[u32_ty, p, col, c_k]);
+        let s = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_I_ADD, &[u32_ty, s, p, k_b]);
+        s
+    } else {
+        let p = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_I_MUL, &[u32_ty, p, k_b, c_n]);
+        let s = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_I_ADD, &[u32_ty, s, p, col]);
+        s
+    };
+    let b_idx = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_I_ADD, &[u32_ty, b_idx, b_base, b_off]);
+    let b_ptr = e.fresh();
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_ACCESS_CHAIN,
+        &[ptr_b_elem, b_ptr, b_buf_var, c0, b_idx],
+    );
+    let b_raw = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_LOAD, &[b_elem_ty, b_raw, b_ptr]);
+    let b_val = if b_elem != acc_elem {
+        let conv = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_F_CONVERT, &[acc_ty, conv, b_raw]);
+        conv
+    } else {
+        b_raw
+    };
+    Emitter::emit_inst(&mut fn_body, OP_BRANCH, &[b_merge]);
+
+    Emitter::emit_inst(&mut fn_body, OP_LABEL, &[b_merge]);
+    let val_b = e.fresh();
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_PHI,
+        &[acc_ty, val_b, b_val, b_load_blk, zero_acc, a_merge],
+    );
+    let tb_store_ptr = e.fresh();
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_ACCESS_CHAIN,
+        &[ptr_wg_elem, tb_store_ptr, tile_b_var, tile_idx],
+    );
+    Emitter::emit_inst(&mut fn_body, OP_STORE, &[tb_store_ptr, val_b]);
+
+    // Synchronize all threads before reading shared tiles.
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_CONTROL_BARRIER,
+        &[c_scope_wg, c_scope_wg, c_mem_sem],
+    );
+
+    // Inner loop: kk = 0..GEMM_TILE
+    let kk_hdr = e.fresh();
+    let kk_body = e.fresh();
+    let kk_cont = e.fresh();
+    let kk_merge = e.fresh();
+
+    Emitter::emit_inst(&mut fn_body, OP_BRANCH, &[kk_hdr]);
+    Emitter::emit_inst(&mut fn_body, OP_LABEL, &[kk_hdr]);
+
+    let phi_kk = e.fresh();
+    let next_kk = e.fresh();
+    let next_inner_acc = e.fresh();
+
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_PHI,
+        &[u32_ty, phi_kk, c0, b_merge, next_kk, kk_cont],
+    );
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_PHI,
+        &[
+            acc_ty,
+            phi_inner_acc,
+            phi_acc,
+            b_merge,
+            next_inner_acc,
+            kk_cont,
+        ],
+    );
+    let kk_cond = e.fresh();
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_U_LESS_THAN,
+        &[bool_ty, kk_cond, phi_kk, c_tile],
+    );
+    Emitter::emit_inst(&mut fn_body, OP_LOOP_MERGE, &[kk_merge, kk_cont, 0]);
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_BRANCH_CONDITIONAL,
+        &[kk_cond, kk_body, kk_merge],
+    );
+
+    Emitter::emit_inst(&mut fn_body, OP_LABEL, &[kk_body]);
+    let ta_idx = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_I_ADD, &[u32_ty, ta_idx, ly_tile, phi_kk]);
+    let ta_ptr = e.fresh();
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_ACCESS_CHAIN,
+        &[ptr_wg_elem, ta_ptr, tile_a_var, ta_idx],
+    );
+    let va = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_LOAD, &[acc_ty, va, ta_ptr]);
+
+    let kk_tile = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_I_MUL, &[u32_ty, kk_tile, phi_kk, c_tile]);
+    let tb_idx = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_I_ADD, &[u32_ty, tb_idx, kk_tile, lx]);
+    let tb_ptr = e.fresh();
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_ACCESS_CHAIN,
+        &[ptr_wg_elem, tb_ptr, tile_b_var, tb_idx],
+    );
+    let vb = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_LOAD, &[acc_ty, vb, tb_ptr]);
+
+    let prod = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_F_MUL, &[acc_ty, prod, va, vb]);
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_F_ADD,
+        &[acc_ty, next_inner_acc, phi_inner_acc, prod],
+    );
+    Emitter::emit_inst(&mut fn_body, OP_BRANCH, &[kk_cont]);
+
+    Emitter::emit_inst(&mut fn_body, OP_LABEL, &[kk_cont]);
+    Emitter::emit_inst(&mut fn_body, OP_I_ADD, &[u32_ty, next_kk, phi_kk, c1]);
+    Emitter::emit_inst(&mut fn_body, OP_BRANCH, &[kk_hdr]);
+
+    Emitter::emit_inst(&mut fn_body, OP_LABEL, &[kk_merge]);
+    // Synchronize before loading the next K-tile.
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_CONTROL_BARRIER,
+        &[c_scope_wg, c_scope_wg, c_mem_sem],
+    );
+    Emitter::emit_inst(&mut fn_body, OP_BRANCH, &[tile_cont]);
+
+    Emitter::emit_inst(&mut fn_body, OP_LABEL, &[tile_cont]);
+    Emitter::emit_inst(&mut fn_body, OP_I_ADD, &[u32_ty, next_t, phi_t, c1]);
+    Emitter::emit_inst(&mut fn_body, OP_BRANCH, &[tile_hdr]);
+
+    // Store output if row < M && col < N.
+    Emitter::emit_inst(&mut fn_body, OP_LABEL, &[tile_merge]);
+    let out_in = e.fresh();
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_LOGICAL_AND,
+        &[bool_ty, out_in, row_in, col_in],
+    );
+    let store_blk = e.fresh();
+    let store_merge = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_SELECTION_MERGE, &[store_merge, 0]);
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_BRANCH_CONDITIONAL,
+        &[out_in, store_blk, store_merge],
+    );
+
+    Emitter::emit_inst(&mut fn_body, OP_LABEL, &[store_blk]);
+    let mut final_acc = phi_acc;
+    if let Some(bias_idx) = gemm.bias_input {
+        let bias_buf_var = buffer_vars[bias_idx];
+        let bias_elem = spec.inputs[bias_idx].element;
+        let bias_elem_ty = e.ty(elem_spirv_ty(bias_elem));
+        let ptr_bias_elem = e.ty(SpirvTy::PtrStorageElem(bias_elem));
+        let bias_ptr = e.fresh();
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_ACCESS_CHAIN,
+            &[ptr_bias_elem, bias_ptr, bias_buf_var, c0, col],
+        );
+        let bias_raw = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_LOAD, &[bias_elem_ty, bias_raw, bias_ptr]);
+        let bias_val = if bias_elem != acc_elem {
+            let conv = e.fresh();
+            Emitter::emit_inst(&mut fn_body, OP_F_CONVERT, &[acc_ty, conv, bias_raw]);
+            conv
+        } else {
+            bias_raw
+        };
+        let added = e.fresh();
+        Emitter::emit_inst(
+            &mut fn_body,
+            OP_F_ADD,
+            &[acc_ty, added, final_acc, bias_val],
+        );
+        final_acc = added;
+    }
+    let out_val = if out_elem != acc_elem {
+        let conv = e.fresh();
+        Emitter::emit_inst(&mut fn_body, OP_F_CONVERT, &[out_elem_ty, conv, final_acc]);
+        conv
+    } else {
+        final_acc
+    };
+    let row_n = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_I_MUL, &[u32_ty, row_n, row, c_n]);
+    let row_n_col = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_I_ADD, &[u32_ty, row_n_col, row_n, col]);
+    let c_idx = e.fresh();
+    Emitter::emit_inst(&mut fn_body, OP_I_ADD, &[u32_ty, c_idx, c_base, row_n_col]);
+    let out_ptr = e.fresh();
+    Emitter::emit_inst(
+        &mut fn_body,
+        OP_ACCESS_CHAIN,
+        &[ptr_out_elem, out_ptr, out_buf_var, c0, c_idx],
+    );
+    Emitter::emit_inst(&mut fn_body, OP_STORE, &[out_ptr, out_val]);
+    Emitter::emit_inst(&mut fn_body, OP_BRANCH, &[store_merge]);
+
+    Emitter::emit_inst(&mut fn_body, OP_LABEL, &[store_merge]);
+    Emitter::emit_inst(&mut fn_body, OP_RETURN, &[]);
+    Emitter::emit_inst(&mut fn_body, OP_FUNCTION_END, &[]);
+    e.functions.extend_from_slice(&fn_body);
+
+    let words = e.finish();
+    Ok(CompiledKernel {
+        spec: spec.clone(),
+        words,
+    })
+}
+
 /// Emits a valid SPIR-V 1.3 compute shader binary for `spec`.
 pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledKernel, String> {
+    if let Some(ref gemm) = spec.gemm {
+        return emit_tiled_gemm_kernel(spec, gemm);
+    }
     let mut e = Emitter::new();
 
     // Base capability and memory model.
@@ -1029,9 +1698,16 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledKernel, String> {
         buffer_vars.push(var_id);
     }
 
+    let out_elem = spec.output.element;
+    let acc_elem = if out_elem == ElementType::F16 {
+        ElementType::F32
+    } else {
+        out_elem
+    };
+
     // Optional workgroup shared memory for tree reduction.
     let shared_var = if is_reduction {
-        let ptr_wg = e.ty(SpirvTy::PtrWorkgroupArray(spec.output.element, local_x));
+        let ptr_wg = e.ty(SpirvTy::PtrWorkgroupArray(acc_elem, local_x));
         let id = e.fresh();
         Emitter::emit_inst(
             &mut e.types_consts_globals,
@@ -1073,8 +1749,7 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledKernel, String> {
     Emitter::emit_inst(&mut fn_body, OP_LOAD, &[u32_ty, inv_x, id_ptr]);
 
     let out_buf_var = *buffer_vars.last().expect("output buffer");
-    let out_elem = spec.output.element;
-    let out_elem_ty = e.ty(elem_spirv_ty(out_elem));
+    let out_elem_ty = e.ty(elem_spirv_ty(acc_elem));
     let ptr_out_elem = e.ty(SpirvTy::PtrStorageElem(out_elem));
 
     if !is_reduction {
@@ -1127,8 +1802,8 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledKernel, String> {
         //    }
         // 4. if (tid == 0) out[0] = (Mean ? shared[0] / total : shared[0]);
         let shared = shared_var.expect("shared memory");
-        let ptr_wg_elem = e.ty(SpirvTy::PtrWorkgroupElem(out_elem));
-        let zero_acc = e.zero_const(out_elem);
+        let ptr_wg_elem = e.ty(SpirvTy::PtrWorkgroupElem(acc_elem));
+        let zero_acc = e.zero_const(acc_elem);
         let c_local_x = e.const_u32(local_x);
 
         let loop_header = e.fresh();
@@ -1183,9 +1858,9 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledKernel, String> {
             phi_idx,
             &all_buffers,
             &buffer_vars,
-            out_elem,
+            acc_elem,
         )?;
-        let add_op = if out_elem.is_float() {
+        let add_op = if acc_elem.is_float() {
             OP_F_ADD
         } else {
             OP_I_ADD
@@ -1337,14 +2012,16 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledKernel, String> {
         let mut final_val = e.fresh();
         Emitter::emit_inst(&mut fn_body, OP_LOAD, &[out_elem_ty, final_val, wg_ptr_0]);
         if spec.reduction == ReductionKind::Mean && spec.total_elements > 0 {
-            let denom = match out_elem {
-                ElementType::F32 => e.const_f32((spec.total_elements as f32).to_bits()),
+            let denom = match acc_elem {
+                ElementType::F16 | ElementType::F32 => {
+                    e.const_f32((spec.total_elements as f32).to_bits())
+                }
                 ElementType::F64 => e.const_f64((spec.total_elements as f64).to_bits()),
                 ElementType::I32 => e.const_i32(spec.total_elements as i32),
                 ElementType::U32 => e.const_u32(spec.total_elements),
             };
-            let div_op = match out_elem {
-                ElementType::F32 | ElementType::F64 => OP_F_DIV,
+            let div_op = match acc_elem {
+                ElementType::F16 | ElementType::F32 | ElementType::F64 => OP_F_DIV,
                 ElementType::I32 => OP_S_DIV,
                 ElementType::U32 => OP_U_DIV,
             };
@@ -1356,13 +2033,21 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledKernel, String> {
             );
             final_val = divided;
         }
+        let store_val = if out_elem == ElementType::F16 {
+            let f16_ty = e.ty(SpirvTy::F16);
+            let conv = e.fresh();
+            Emitter::emit_inst(&mut fn_body, OP_F_CONVERT, &[f16_ty, conv, final_val]);
+            conv
+        } else {
+            final_val
+        };
         let out_ptr = e.fresh();
         Emitter::emit_inst(
             &mut fn_body,
             OP_ACCESS_CHAIN,
             &[ptr_out_elem, out_ptr, out_buf_var, c0, c0],
         );
-        Emitter::emit_inst(&mut fn_body, OP_STORE, &[out_ptr, final_val]);
+        Emitter::emit_inst(&mut fn_body, OP_STORE, &[out_ptr, store_val]);
         Emitter::emit_inst(&mut fn_body, OP_BRANCH, &[done_label]);
 
         Emitter::emit_inst(&mut fn_body, OP_LABEL, &[done_label]);
@@ -2690,6 +3375,12 @@ fn cast_to_elem(
             Emitter::emit_inst(out, OP_BITCAST, &[dst_ty, res, u]);
             Ok(res)
         }
+        (SpirvTy::F32, SpirvTy::F16) | (SpirvTy::F16, SpirvTy::F32) => {
+            let dst_ty = e.ty(want);
+            let res = e.fresh();
+            Emitter::emit_inst(out, OP_F_CONVERT, &[dst_ty, res, id]);
+            Ok(res)
+        }
         _ => Err(format!("cannot convert SPIR-V value {ty:?} to {want:?}")),
     }
 }
@@ -3220,12 +3911,17 @@ fn emit_scalar_inst(
             let loaded = e.fresh();
             Emitter::emit_inst(out, OP_LOAD, &[elem_ty_id, loaded, ptr]);
             let loaded_sty = elem_spirv_ty(buf.element);
-            // Normalize i32 buffer loads to internal U32 representation so integer ops match.
+            // Normalize i32 buffer loads to internal U32 representation and f16 loads to F32.
             let mapped = if loaded_sty == SpirvTy::I32 {
                 let u32_ty = e.ty(SpirvTy::U32);
                 let cast = e.fresh();
                 Emitter::emit_inst(out, OP_BITCAST, &[u32_ty, cast, loaded]);
                 MappedVal::Ssa(cast, SpirvTy::U32)
+            } else if loaded_sty == SpirvTy::F16 {
+                let f32_ty = e.ty(SpirvTy::F32);
+                let widened = e.fresh();
+                Emitter::emit_inst(out, OP_F_CONVERT, &[f32_ty, widened, loaded]);
+                MappedVal::Ssa(widened, SpirvTy::F32)
             } else {
                 MappedVal::Ssa(loaded, loaded_sty)
             };
@@ -3292,6 +3988,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, String> {
     let mut execution_model: Option<ExecutionModel> = None;
     let mut has_origin_upper_left = false;
     let mut has_position_builtin = false;
+    let mut has_workgroup_memory = false;
+    let mut has_control_barrier = false;
     let mut locations: HashMap<u32, u32> = HashMap::new();
     let mut input_vars: Vec<u32> = Vec::new();
     let mut output_vars: Vec<u32> = Vec::new();
@@ -3317,6 +4015,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, String> {
 
         let inst_section = match op {
             OP_CAPABILITY => 1,
+            OP_EXTENSION => 2,
             OP_EXT_INST_IMPORT => 3,
             OP_MEMORY_MODEL => 4,
             OP_ENTRY_POINT => 5,
@@ -3372,6 +4071,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, String> {
             | OP_COMPOSITE_EXTRACT
             | OP_EXT_INST
             | OP_PHI
+            | OP_LOGICAL_AND
             | OP_SELECT
             | OP_BITCAST
             | OP_F_NEGATE
@@ -3515,9 +4215,13 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, String> {
                         STORAGE_UNIFORM => uniform_vars.push((ops[1], ops[0])),
                         STORAGE_INPUT => input_vars.push(ops[1]),
                         STORAGE_OUTPUT => output_vars.push(ops[1]),
+                        STORAGE_WORKGROUP => has_workgroup_memory = true,
                         _ => {}
                     }
                 }
+            }
+            OP_CONTROL_BARRIER => {
+                has_control_barrier = true;
             }
             OP_FUNCTION => {
                 if in_function {
@@ -3690,6 +4394,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvSummary, String> {
         output_locations,
         has_origin_upper_left,
         has_position_builtin,
+        has_workgroup_memory,
+        has_control_barrier,
         instruction_count,
     })
 }

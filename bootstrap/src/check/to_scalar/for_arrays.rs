@@ -8,13 +8,13 @@
 
 use super::functions_calls_and_lambdas::used_names;
 use super::*;
-use crate::parser::{Expr, For, Stmt};
+use crate::parser::{ArithOp, Expr, For, Stmt};
 use crate::scalar::runtime::Runtime;
 use crate::target::gpu_runtime::{
     BINDING_INLINE, BINDING_RESIDENT, OUT_INLINE, OUT_RESIDENT, encode_kernel_blob,
 };
 use crate::target::spirv::{
-    BufferBinding, DEFAULT_LOCAL_SIZE, ElementType, KernelSpec, ReductionKind,
+    BufferBinding, DEFAULT_LOCAL_SIZE, ElementType, GEMM_TILE, GemmSpec, KernelSpec, ReductionKind,
 };
 
 impl<'a> Lowering<'a> {
@@ -783,16 +783,248 @@ impl<'a> Lowering<'a> {
             name: name.clone(),
         };
 
+        let gemm = if reduction == ReductionKind::None {
+            self.detect_gemm_spec(f, &indices, &inputs, &output, env)
+        } else {
+            None
+        };
+        let local_size = if gemm.is_some() {
+            [GEMM_TILE, GEMM_TILE, 1]
+        } else {
+            [DEFAULT_LOCAL_SIZE, 1, 1]
+        };
+
         Some(KernelSpec {
             name,
             shape,
             total_elements: total as u32,
-            local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
+            local_size,
             inputs,
             output,
             reduction,
+            gemm,
             body: body_fn,
         })
+    }
+
+    /// Detects 2D or batched 3D matrix-multiply contraction patterns:
+    /// - `for i, j { sum(for k { a[i, k] * b[k, j] }) }` (and transposed `a[k, i]`, `b[j, k]`, commutative `b * a`, optional `+ bias[j]`)
+    /// - `for b, i, j { sum(for k { a[b, i, k] * b_mat[b, k, j] }) }` (with optional 2D broadcast or transposition and optional `+ bias[j]`)
+    fn detect_gemm_spec(
+        &self,
+        f: &'a For,
+        indices: &[(&str, u64)],
+        inputs: &[BufferBinding],
+        output: &BufferBinding,
+        env: &[Ty],
+    ) -> Option<GemmSpec> {
+        if !output.element.is_float() {
+            return None;
+        }
+        let (batch_idx_name, batch, i_name, m, j_name, n) = match indices {
+            [(i_n, m), (j_n, n)] => (None, 1u32, *i_n, *m as u32, *j_n, *n as u32),
+            [(b_n, b), (i_n, m), (j_n, n)] => {
+                (Some(*b_n), *b as u32, *i_n, *m as u32, *j_n, *n as u32)
+            }
+            _ => return None,
+        };
+        if batch == 0 || m == 0 || n == 0 || i_name == j_name {
+            return None;
+        }
+        if let Some(bn) = batch_idx_name
+            && (bn == i_name || bn == j_name)
+        {
+            return None;
+        }
+        if f.round.body.len() != 1 {
+            return None;
+        }
+        let Stmt::Expr(body_expr) = &f.round.body[0] else {
+            return None;
+        };
+
+        // Parse either `sum(for k { ... })` or `sum(for k { ... }) + bias[j]` (either order).
+        let (sum_call, bias_input) = match body_expr {
+            Expr::Call(call) => (call, None),
+            Expr::Arith {
+                op: ArithOp::Add,
+                left,
+                right,
+                ..
+            } => {
+                if let Expr::Call(call) = left.as_ref()
+                    && let Some(bi) = Self::match_bias_index(right, j_name, n, inputs)
+                {
+                    (call, Some(bi))
+                } else if let Expr::Call(call) = right.as_ref()
+                    && let Some(bi) = Self::match_bias_index(left, j_name, n, inputs)
+                {
+                    (call, Some(bi))
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+
+        if sum_call.callee != "sum"
+            || sum_call.qualifier.is_some()
+            || sum_call.through.is_some()
+            || sum_call.args.len() != 1
+        {
+            return None;
+        }
+        let arg_expr = &sum_call.args[0].value;
+        let Expr::For(inner_f) = arg_expr else {
+            return None;
+        };
+        if inner_f.indices.len() != 1 || inner_f.round.body.len() != 1 {
+            return None;
+        }
+        let k_name = inner_f.indices[0].0.as_str();
+        if k_name == i_name || k_name == j_name || batch_idx_name == Some(k_name) {
+            return None;
+        }
+        let (_, k_u64) = self.typed.type_of(arg_expr, env).elements()?;
+        let k = k_u64 as u32;
+        if k == 0 {
+            return None;
+        }
+        let Stmt::Expr(Expr::Arith {
+            op: ArithOp::Mul,
+            left,
+            right,
+            ..
+        }) = &inner_f.round.body[0]
+        else {
+            return None;
+        };
+
+        let match_operand_a = |expr: &Expr| -> Option<(usize, bool, u32)> {
+            let (buf_name, idx_names) = Self::extract_indexed_names(expr)?;
+            let buf_idx = inputs.iter().position(|b| b.name == buf_name)?;
+            let buf = &inputs[buf_idx];
+            if !buf.element.is_float() {
+                return None;
+            }
+            match (batch_idx_name, idx_names.as_slice()) {
+                (Some(bn), [x0, x1, x2]) if *x0 == bn => {
+                    if *x1 == i_name && *x2 == k_name && buf.shape == [batch, m, k] {
+                        Some((buf_idx, false, m * k))
+                    } else if *x1 == k_name && *x2 == i_name && buf.shape == [batch, k, m] {
+                        Some((buf_idx, true, k * m))
+                    } else {
+                        None
+                    }
+                }
+                (_, [x0, x1]) => {
+                    if *x0 == i_name && *x1 == k_name && buf.shape == [m, k] {
+                        Some((buf_idx, false, 0))
+                    } else if *x0 == k_name && *x1 == i_name && buf.shape == [k, m] {
+                        Some((buf_idx, true, 0))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+
+        let match_operand_b = |expr: &Expr| -> Option<(usize, bool, u32)> {
+            let (buf_name, idx_names) = Self::extract_indexed_names(expr)?;
+            let buf_idx = inputs.iter().position(|b| b.name == buf_name)?;
+            let buf = &inputs[buf_idx];
+            if !buf.element.is_float() {
+                return None;
+            }
+            match (batch_idx_name, idx_names.as_slice()) {
+                (Some(bn), [x0, x1, x2]) if *x0 == bn => {
+                    if *x1 == k_name && *x2 == j_name && buf.shape == [batch, k, n] {
+                        Some((buf_idx, false, k * n))
+                    } else if *x1 == j_name && *x2 == k_name && buf.shape == [batch, n, k] {
+                        Some((buf_idx, true, n * k))
+                    } else {
+                        None
+                    }
+                }
+                (_, [x0, x1]) => {
+                    if *x0 == k_name && *x1 == j_name && buf.shape == [k, n] {
+                        Some((buf_idx, false, 0))
+                    } else if *x0 == j_name && *x1 == k_name && buf.shape == [n, k] {
+                        Some((buf_idx, true, 0))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+
+        let ((a_input, a_trans, a_batch_stride), (b_input, b_trans, b_batch_stride)) =
+            if let (Some(a), Some(b)) = (match_operand_a(left), match_operand_b(right)) {
+                (a, b)
+            } else if let (Some(a), Some(b)) = (match_operand_a(right), match_operand_b(left)) {
+                (a, b)
+            } else {
+                return None;
+            };
+
+        Some(GemmSpec {
+            batch,
+            m,
+            n,
+            k,
+            a_input,
+            b_input,
+            a_trans,
+            b_trans,
+            a_batch_stride,
+            b_batch_stride,
+            bias_input,
+        })
+    }
+
+    fn extract_indexed_names(expr: &Expr) -> Option<(&str, Vec<&str>)> {
+        let Expr::Index { of, index, .. } = expr else {
+            return None;
+        };
+        let Expr::Name { name: buf_name, .. } = of.as_ref() else {
+            return None;
+        };
+        let idxs = match index.as_ref() {
+            Expr::Name { name, .. } => vec![name.as_str()],
+            Expr::Tuple { items, .. } => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let Expr::Name { name, .. } = item else {
+                        return None;
+                    };
+                    out.push(name.as_str());
+                }
+                out
+            }
+            _ => return None,
+        };
+        Some((buf_name.as_str(), idxs))
+    }
+
+    fn match_bias_index(
+        expr: &Expr,
+        j_name: &str,
+        n: u32,
+        inputs: &[BufferBinding],
+    ) -> Option<usize> {
+        let (buf_name, idx_names) = Self::extract_indexed_names(expr)?;
+        if idx_names.as_slice() != [j_name] {
+            return None;
+        }
+        let buf_idx = inputs.iter().position(|b| b.name == buf_name)?;
+        let buf = &inputs[buf_idx];
+        if buf.element.is_float() && buf.shape == [n] {
+            Some(buf_idx)
+        } else {
+            None
+        }
     }
 
     /// Extracts a reduction [`KernelSpec`] for `sum(xs)` or `mean(xs)` over an
@@ -866,6 +1098,7 @@ impl<'a> Lowering<'a> {
                 writable: true,
             },
             reduction,
+            gemm: None,
             body: body_fn,
         })
     }

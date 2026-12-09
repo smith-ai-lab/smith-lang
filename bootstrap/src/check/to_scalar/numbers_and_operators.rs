@@ -1114,6 +1114,20 @@ impl<'a> Lowering<'a> {
                 );
             }
         }
+        if call.callee == "__f32_to_bits" {
+            let bits = out.emit(
+                form::Op::FloatBits(args[0]),
+                vec![form::Type::Int(form::Bits::B32)],
+            )[0];
+            return (typed.type_of(expr, env), vec![bits]);
+        }
+        if call.callee == "__f32_from_bits" {
+            let val = out.emit(
+                form::Op::FloatFromBits(args[0]),
+                vec![form::Type::Float(form::FloatBits::F32)],
+            )[0];
+            return (typed.type_of(expr, env), vec![val]);
+        }
         if float && call.callee == "__float_text" {
             return (typed.type_of(expr, env), self.float_text(out, args[0]));
         }

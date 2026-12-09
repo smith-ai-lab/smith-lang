@@ -5,10 +5,10 @@ description: std.gpu, with persistent device buffers, vector types, typed vertex
 status: partial
 built:
   - "`Vec2`, `Vec3`, and `Vec4` float vector structs, positional constructors (`vec2`, `vec3`, `vec4`), componentwise and scalar `Add`/`Sub`/`Mul`/`Div` impls, `Convert` impls into `Vec4`, and read-only 2- to 4-component `{x, y, z, w}` / `{r, g, b, a}` swizzling (lowering to SPIR-V `OpVectorShuffle` and native MSL swizzles)"
-  - "`Buffer[T]` (`without Copy`), `upload`, `run`, and `download` for persistent fixed-size GPU compute buffers"
+  - "`Buffer[T]` (`without Copy`), `upload`, `run`, and `download` for persistent fixed-size GPU compute buffers, plus `HalfBuffer[T]` (`without Copy`), `f32_to_f16`, `f16_to_f32`, `upload_f16`, `run_f16`, and `download_f16` for IEEE 754 binary16 (`f16`) storage with `f32` accumulation"
   - "`Mesh[V]`, `Pipeline[V, U]`, `Frame` (all `without Copy`), `mesh` (currently accepting `List[V]`), `pipeline`, `clear`, `draw`, and `offscreen` (currently returning `List[Vec4] <Gpu, Alloc>`) with compile-time vertex/uniform/interpolant interface checking and GPU device-rule checking on shader functions"
-  - "SPIR-V 1.3 compute (elementwise, reduction, and matmul/contraction loops) and vertex/fragment shader emission (`smith::emit_gpu_kernels`, `smith::emit_gpu_graphics_pipelines` / `bootstrap/src/target/spirv.rs`), Vulkan compute and headless offscreen rendering (`VulkanContext` in `bootstrap/src/target/vulkan.rs`), and native GPU compute dispatch under `smith run` on Linux Vulkan with persistent `Buffer[T]` residency (`bootstrap/src/target/gpu_runtime.rs`), while standalone `smith build` binaries, `smith test`, Windows, and headless machines fall back cleanly to compiled native CPU loops"
-  - "MSL compute (elementwise, `threadgroup` reduction, and matmul/contraction loops) and vertex/fragment shader emission (`smith::emit_gpu_msl_kernels`, `smith::emit_gpu_msl_graphics_pipelines` / `bootstrap/src/target/msl.rs`), Metal compute and offscreen runtime (`MetalContext`, `MetalBuffer` in `bootstrap/src/target/metal.rs`) with `MTLResourceStorageModeShared` unified memory on macOS, and native GPU compute dispatch under `smith run` on macOS Metal with persistent `Buffer[T]` residency, while standalone `smith build` binaries and `smith test` fall back cleanly to compiled native CPU loops"
+  - "SPIR-V 1.3 compute (elementwise, reduction, matmul/contraction, and 16x16 `Workgroup` shared-memory tiled GEMM with `OpControlBarrier` and `Float16`/`SPV_KHR_16bit_storage` support) and vertex/fragment shader emission (`smith::emit_gpu_kernels`, `smith::emit_gpu_graphics_pipelines` / `bootstrap/src/target/spirv.rs`), Vulkan compute and headless offscreen rendering (`VulkanContext` in `bootstrap/src/target/vulkan.rs`), and native GPU compute dispatch under `smith run` on Linux Vulkan with persistent `Buffer[T]` residency (`bootstrap/src/target/gpu_runtime.rs`), while standalone `smith build` binaries, `smith test`, Windows, and headless machines fall back cleanly to compiled native CPU loops"
+  - "MSL compute (elementwise, `threadgroup` reduction, matmul/contraction, and 16x16 tiled `simdgroup_float8x8` / `simdgroup_matrix` GEMM with `threadgroup` shared tiles and `half` storage with `float` accumulation) and vertex/fragment shader emission (`smith::emit_gpu_msl_kernels`, `smith::emit_gpu_msl_graphics_pipelines` / `bootstrap/src/target/msl.rs`), Metal compute and offscreen runtime (`MetalContext`, `MetalBuffer` in `bootstrap/src/target/metal.rs`) with `MTLResourceStorageModeShared` unified memory on macOS, and native GPU compute dispatch under `smith run` on macOS Metal with persistent `Buffer[T]` residency, while standalone `smith build` binaries and `smith test` fall back cleanly to compiled native CPU loops"
 ---
 
 # GPU
@@ -48,6 +48,16 @@ Vector arithmetic uses the standard [operator traits](../language/operators.md):
 `Vec2`, `Vec3`, and `Vec4` support read-only GLSL/MSL-style swizzling of length 2 to 4 using either `{x, y, z, w}` or `{r, g, b, a}` (for example `v.xy`, `v.yx`, `v.xyz`, `c.rgb`, `v.xxxx`), producing `Vec2`, `Vec3`, or `Vec4` respectively. Mixing `{x, y, z, w}` and `{r, g, b, a}` (such as `v.xr`), accessing out-of-bounds components (such as `Vec2.z` or `Vec3.w`), or assigning to a swizzle (`v.xy = ...`) is refused at compile time. Swizzles lower directly to `OpVectorShuffle` in SPIR-V and native vector swizzles in MSL.
 
 `Buffer[T]` holds a fixed-size value of type `T` in device memory. It has [`without Copy`](../language/without.md), so device allocations are never duplicated implicitly. `upload` moves a value into GPU memory, `run` executes a device kernel over buffers in place, and `download` reads a buffer back to host memory, as [Persistent device buffers](../language/devices.md#persistent-device-buffers) describes.
+
+`HalfBuffer[T]` (`without Copy`) stores float data in IEEE 754 binary16 (`f16`, 2 bytes per element) to halve memory bandwidth while accumulating compute in `f32`. `upload_f16` packs an `[n]f32` array into a `HalfBuffer[[n]u16]`, `run_f16` executes a compute step in `f32` and writes the updated buffer back in half precision, and `download_f16` unpacks it back to `[n]f32`. `f32_to_f16` and `f16_to_f32` convert individual values between `f32` and binary16 bit patterns (`u16`).
+
+## Tiled matrix multiplication
+
+Inside `with device(gpu)`, 2D and batched 3D matrix-multiply contractions (`for i, j { sum(for k { a[i, k] * b[k, j] }) }`, transposed operands `a[k, i]` or `b[j, k]`, and optional fused `+ bias[j]`) lower automatically to 16×16 tiled shared-memory GEMM kernels:
+
+- On Metal (MSL), kernels use `#include <metal_simdgroup_matrix>` with `threadgroup float` tiles and four 8×8 `simdgroup_float8x8` accumulators per 128-thread threadgroup, accumulating `half` or `float` inputs in `float`.
+- On Vulkan (SPIR-V 1.3), kernels use 16×16 `Workgroup` shared tiles synchronized with `OpControlBarrier`, accumulating `f16` or `f32` inputs in `f32`.
+- Both backends zero-pad out-of-bounds tile loads and guard output stores so arbitrary non-tile-multiple shapes produce exact results without out-of-bounds accesses.
 
 ## Meshes and pipelines
 
@@ -157,12 +167,18 @@ fn render_thumbnail() -> [64, 64]Vec4 <Gpu> {
 | `vec3` | `fn vec3(x: f32, y: f32, z: f32) -> Vec3` | Constructs a `Vec3` with positional arguments |
 | `vec4` | `fn vec4(x: f32, y: f32, z: f32, w: f32) -> Vec4` | Constructs a `Vec4` with positional arguments |
 | `Buffer[T]` | `struct Buffer[T]` (`without Copy`) | Persistent fixed-size value in GPU memory |
+| `HalfBuffer[T]` | `struct HalfBuffer[T]` (`without Copy`) | Persistent half-precision (`f16`) storage buffer in GPU memory |
 | `Mesh[V]` | `struct Mesh[V]` (`without Copy`) | Vertex buffer on the GPU holding vertices of type `V` |
 | `Pipeline[V, U]` | `struct Pipeline[V, U]` (`without Copy`) | Compiled vertex/fragment pipeline for vertex `V` and uniform `U` |
 | `Frame` | `struct Frame` (`without Copy`) | Scoped render target for a single frame |
 | `upload` | `fn upload[T](value: T) -> Buffer[T] <Gpu>` | Places a fixed-size value in GPU memory |
 | `download` | `fn download[T](buf: take Buffer[T]) -> T <Gpu>` | Reads a GPU buffer back to host memory |
 | `run` | `fn run[T, R](buf: mut Buffer[T], body: fn(T) -> (T, R)) -> R <Gpu>` | Runs a GPU kernel over a persistent buffer in place |
+| `f32_to_f16` | `fn f32_to_f16(x: f32) -> u16` | Encodes an `f32` as an IEEE 754 binary16 bit pattern |
+| `f16_to_f32` | `fn f16_to_f32(bits: u16) -> f32` | Decodes an IEEE 754 binary16 bit pattern to `f32` |
+| `upload_f16` | `fn upload_f16[n: Nat](values: [n]f32) -> HalfBuffer[[n]u16] <Gpu>` | Packs `[n]f32` into half-precision GPU memory |
+| `download_f16` | `fn download_f16[n: Nat](buf: take HalfBuffer[[n]u16]) -> [n]f32 <Gpu>` | Reads a half-precision GPU buffer back to `[n]f32` |
+| `run_f16` | `fn run_f16[n: Nat](buf: mut HalfBuffer[[n]u16], body: fn([n]f32) -> ([n]f32, f32)) -> f32 <Gpu>` | Runs a GPU step in `f32` over a `HalfBuffer[[n]u16]` |
 | `mesh` | `fn mesh[n: Nat, V](vertices: [n]V) -> Mesh[V] <Gpu>` | Uploads a fixed-size array of vertices as a GPU mesh |
 | `pipeline` | `fn pipeline[V, U, I](; vertex: fn(V, U) -> (Vec4, I), fragment: fn(I, U) -> Vec4) -> Pipeline[V, U] <Gpu>` | Compiles typed vertex and fragment shaders into a pipeline |
 | `clear` | `fn clear(frame: mut Frame, color: Vec4) <Gpu>` | Clears a frame to `color` |
