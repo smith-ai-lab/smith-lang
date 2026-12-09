@@ -67,6 +67,14 @@ pub(crate) enum Shape {
     Array(Vec<Option<String>>, Box<Shape>),
 }
 
+/// An `impl[...]` block attached to a value-parameterized struct template in
+/// the same file, instantiated alongside each copy of the struct.
+struct ImplTemplate {
+    tokens: Vec<Token>,
+    brackets: (usize, usize),
+    type_params: Vec<Vec<Token>>,
+}
+
 /// A function or a struct with whole number parameters, as it is written.
 pub(crate) struct Template {
     pub name: String,
@@ -80,6 +88,12 @@ pub(crate) struct Template {
     /// is made of it and a use of it is said nothing of.
     pub broken: bool,
     pub params: Vec<Param>,
+    /// Any type parameters (non-`Nat`/`Pos`) written in the same bracket list,
+    /// preserved on each instantiated copy.
+    type_params: Vec<Vec<Token>>,
+    /// Any `impl[...]` blocks in the same file whose value parameters match
+    /// this struct template and whose header names it.
+    impls: Vec<ImplTemplate>,
     /// For a function, the name of each parameter and the type it is written
     /// with, when that is a name and the types in brackets after it.
     pub inputs: Vec<(String, Option<Shape>)>,
@@ -337,7 +351,7 @@ fn template_of(tokens: &[Token], errors: &mut Vec<Error>) -> Option<Template> {
     let close = closing(tokens, open)?;
     let inside = plain(&tokens[open + 1..close]);
     let mut params: Vec<Param> = Vec::new();
-    let mut others = 0;
+    let mut type_params: Vec<Vec<Token>> = Vec::new();
     let mut broken = false;
     for generic in split_commas(&inside) {
         let (n, kind, rest) = match generic.as_slice() {
@@ -349,7 +363,7 @@ fn template_of(tokens: &[Token], errors: &mut Vec<Error>) -> Option<Template> {
                 (n, kind, rest)
             }
             _ => {
-                others += 1;
+                type_params.push(generic.into_iter().cloned().collect());
                 continue;
             }
         };
@@ -430,13 +444,6 @@ fn template_of(tokens: &[Token], errors: &mut Vec<Error>) -> Option<Template> {
     if params.is_empty() {
         return None;
     }
-    if others > 0 {
-        errors.push(Error::unsupported(
-            tokens[open].pos,
-            "a type parameter and a whole number parameter in one list",
-        ));
-        broken = true;
-    }
     let (inputs, gives) = if is_struct {
         let own = params
             .iter()
@@ -453,6 +460,8 @@ fn template_of(tokens: &[Token], errors: &mut Vec<Error>) -> Option<Template> {
         pos: tokens[at + 1].pos,
         broken,
         params,
+        type_params,
+        impls: Vec::new(),
         inputs,
         gives,
         tokens: tokens.to_vec(),
@@ -588,7 +597,13 @@ fn put_in_brackets(tokens: &mut [Token], params: &[Param], numbers: &[u64]) {
         match &tokens[i].tok {
             Tok::Punct("[") => {
                 let named = i > 0 && matches!(tokens[i - 1].tok, Tok::Ident(_));
-                after_name.push(named);
+                let array_ty = closing(tokens, i).is_some_and(|close| {
+                    matches!(
+                        tokens.get(close + 1).map(|t| &t.tok),
+                        Some(Tok::Ident(_) | Tok::Punct("[" | "("))
+                    )
+                });
+                after_name.push(named || array_ty);
             }
             Tok::Punct("(" | "{") => after_name.push(false),
             Tok::Punct("]" | ")" | "}") => {
@@ -748,7 +763,7 @@ impl State {
                     out.push(tokens[i + 1].clone());
                     if template.broken {
                         out.push(tokens[i + 2].clone());
-                    } else if let Some(numbers) =
+                    } else if let Some((numbers, rest_types)) =
                         self.written(&template, &tokens[i + 2..=close], errors)
                     {
                         let copy = self.copy(&template, &numbers);
@@ -756,6 +771,16 @@ impl State {
                             needed.push((template.file, copy.clone()));
                         }
                         out.push(Token::new(Tok::Ident(copy), member_pos));
+                        if !rest_types.is_empty() {
+                            out.push(tokens[i + 3].clone());
+                            for (ti, ty_toks) in rest_types.iter().enumerate() {
+                                if ti > 0 {
+                                    out.push(Token::new(Tok::Punct(","), tokens[i + 3].pos));
+                                }
+                                out.extend(ty_toks.iter().cloned());
+                            }
+                            out.push(tokens[close].clone());
+                        }
                     }
                     i = close + 1;
                     continue;
@@ -800,12 +825,24 @@ impl State {
             {
                 if template.broken {
                     out.push(t.clone());
-                } else if let Some(numbers) = self.written(&template, &tokens[i..=close], errors) {
+                } else if let Some((numbers, rest_types)) =
+                    self.written(&template, &tokens[i..=close], errors)
+                {
                     let name = self.copy(&template, &numbers);
                     if template.file != file {
                         needed.push((template.file, name.clone()));
                     }
                     out.push(Token::new(Tok::Ident(name), t.pos));
+                    if !rest_types.is_empty() {
+                        out.push(tokens[i + 1].clone());
+                        for (ti, ty_toks) in rest_types.iter().enumerate() {
+                            if ti > 0 {
+                                out.push(Token::new(Tok::Punct(","), tokens[i + 1].pos));
+                            }
+                            out.extend(ty_toks.iter().cloned());
+                        }
+                        out.push(tokens[close].clone());
+                    }
                 }
                 i = close + 1;
                 continue;
@@ -843,16 +880,31 @@ impl State {
     }
 
     /// The numbers a use writes: `top[4]`, or `Grid[3, 4]`, which are the
-    /// tokens from the name to the bracket that closes the numbers.
+    /// tokens from the name to the bracket that closes the numbers, together
+    /// with any trailing type arguments when the template also has type parameters.
     fn written(
         &self,
         template: &Template,
         tokens: &[Token],
         errors: &mut Vec<Error>,
-    ) -> Option<Vec<u64>> {
+    ) -> Option<(Vec<u64>, Vec<Vec<Token>>)> {
         let at = tokens[0].pos;
         let inside = plain(&tokens[2..tokens.len() - 1]);
-        let given = split_commas(&inside);
+        let all_given = split_commas(&inside);
+        let (given, rest_types): (Vec<Vec<&Token>>, Vec<Vec<Token>>) =
+            if !template.type_params.is_empty()
+                && all_given.len() == template.params.len() + template.type_params.len()
+            {
+                let (vals, tys) = all_given.split_at(template.params.len());
+                (
+                    vals.to_vec(),
+                    tys.iter()
+                        .map(|g| g.iter().map(|t| (*t).clone()).collect())
+                        .collect(),
+                )
+            } else {
+                (all_given, Vec::new())
+            };
         let required = template
             .params
             .iter()
@@ -966,7 +1018,7 @@ impl State {
                     false
                 }
             });
-        allowed.then_some(numbers)
+        allowed.then_some((numbers, rest_types))
     }
 
     /// The tokens of the copy of a template for some numbers, with lines of its
@@ -978,11 +1030,18 @@ impl State {
         let (from, name, numbers) = &self.copies[id];
         let template = &self.files[*from].templates[name];
         let (open, close) = template.brackets;
-        let mut tokens: Vec<Token> = template.tokens[..open]
-            .iter()
-            .chain(&template.tokens[close + 1..])
-            .cloned()
-            .collect();
+        let mut tokens: Vec<Token> = template.tokens[..open].to_vec();
+        if !template.type_params.is_empty() {
+            tokens.push(template.tokens[open].clone());
+            for (i, tp) in template.type_params.iter().enumerate() {
+                if i > 0 {
+                    tokens.push(Token::new(Tok::Punct(","), template.tokens[open].pos));
+                }
+                tokens.extend(tp.iter().cloned());
+            }
+            tokens.push(template.tokens[close].clone());
+        }
+        tokens.extend(template.tokens[close + 1..].iter().cloned());
         let name_at = tokens
             .iter()
             .position(|t| t.tok == Tok::Ident(template.name.clone()))
@@ -1008,6 +1067,24 @@ impl State {
                 }
             }
             tokens.extend_from_slice(rest);
+        }
+        for imp in &template.impls {
+            let (iopen, iclose) = imp.brackets;
+            let mut itoks: Vec<Token> = imp.tokens[..iopen].to_vec();
+            if !imp.type_params.is_empty() {
+                itoks.push(imp.tokens[iopen].clone());
+                for (i, tp) in imp.type_params.iter().enumerate() {
+                    if i > 0 {
+                        itoks.push(Token::new(Tok::Punct(","), imp.tokens[iopen].pos));
+                    }
+                    itoks.extend(tp.iter().cloned());
+                }
+                itoks.push(imp.tokens[iclose].clone());
+            }
+            itoks.extend(imp.tokens[iclose + 1..].iter().cloned());
+            put_in(&mut itoks, &template.params, numbers);
+            tokens.push(Token::new(Tok::Newline, imp.tokens[0].pos));
+            tokens.extend(itoks);
         }
         move_lines(&mut tokens, (id + 1) * LINES);
         tokens
@@ -1070,6 +1147,46 @@ fn binding(p: &Param, number: u64) -> Vec<Token> {
     tokens
 }
 
+/// Inspects an `impl[...]` item to see if it has whole-number parameters; if
+/// so, returns its value parameter names and the `ImplTemplate`.
+fn impl_template_of(tokens: &[Token]) -> Option<(Vec<String>, ImplTemplate)> {
+    if tokens.first()?.tok != Tok::Keyword("impl") {
+        return None;
+    }
+    if tokens.get(1)?.tok != Tok::Punct("[") {
+        return None;
+    }
+    let close = closing(tokens, 1)?;
+    let inside = plain(&tokens[2..close]);
+    let mut val_names = Vec::new();
+    let mut type_params = Vec::new();
+    for generic in split_commas(&inside) {
+        match generic.as_slice() {
+            [n, colon, kind]
+                if colon.tok == Tok::Punct(":")
+                    && matches!(&n.tok, Tok::Ident(_))
+                    && matches!(&kind.tok, Tok::Ident(k) if k == "Nat" || k == "Pos") =>
+            {
+                if let Tok::Ident(name) = &n.tok {
+                    val_names.push(name.clone());
+                }
+            }
+            _ => type_params.push(generic.into_iter().cloned().collect()),
+        }
+    }
+    if val_names.is_empty() {
+        return None;
+    }
+    Some((
+        val_names,
+        ImplTemplate {
+            tokens: tokens.to_vec(),
+            brackets: (1, close),
+            type_params,
+        },
+    ))
+}
+
 /// Takes out of the tokens of the file each item that has whole number
 /// parameters, and gives what is left and the items taken out. A file with
 /// none is not copied.
@@ -1081,26 +1198,46 @@ fn split(
     let starts = item_starts(tokens);
     let end = tokens.len() - 1;
     let mut found = Vec::new();
+    let mut stripped: Vec<(usize, usize)> = Vec::new();
     for (k, &from) in starts.iter().enumerate() {
         let to = starts.get(k + 1).copied().unwrap_or(end);
         if let Some(mut template) = template_of(&tokens[from..to], errors) {
             template.file = file;
-            found.push((from, to, template));
+            stripped.push((from, to));
+            found.push(template);
         }
     }
     if found.is_empty() {
         return None;
     }
+    // Attach any `impl[...]` blocks whose value parameters match a struct
+    // template in this file and whose header names that struct.
+    for (k, &from) in starts.iter().enumerate() {
+        let to = starts.get(k + 1).copied().unwrap_or(end);
+        let slice = &tokens[from..to];
+        if let Some((val_names, imp)) = impl_template_of(slice) {
+            let header_end = body_start(slice, imp.brackets.1 + 1).unwrap_or(slice.len());
+            let header = &slice[imp.brackets.1 + 1..header_end];
+            if let Some(tpl) = found.iter_mut().find(|t| {
+                t.is_struct
+                    && t.params.len() == val_names.len()
+                    && t.params.iter().zip(&val_names).all(|(p, n)| p.name == *n)
+                    && mentions(header, &t.name)
+            }) {
+                tpl.impls.push(imp);
+                stripped.push((from, to));
+            }
+        }
+    }
+    stripped.sort_by_key(|&(from, _)| from);
     let mut out = Vec::with_capacity(tokens.len());
     let mut copied_to = 0;
-    let mut taken = Vec::new();
-    for (from, to, template) in found {
+    for (from, to) in stripped {
         out.extend_from_slice(&tokens[copied_to..from]);
         copied_to = to;
-        taken.push(template);
     }
     out.extend_from_slice(&tokens[copied_to..]);
-    Some((out, taken))
+    Some((out, found))
 }
 
 /// The tokens with each place moved by `by` lines.

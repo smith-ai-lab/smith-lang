@@ -1751,6 +1751,8 @@ impl<'a> Checker<'a> {
                 self.needs_named(body, "Alloc", call.pos, &format!("`{}`", call.callee));
                 Ty::Text
             }
+            "__f32_to_bits" => Ty::Int(Int::U32),
+            "__f32_from_bits" => Ty::Float(Float::F32),
             _ => ty,
         }
     }

@@ -1,7 +1,7 @@
 ---
 type: specification
 title: Lazy iterators
-description: The std.iter module: zero-allocation Iterate adapters (filter, map, limit, skip, step) and terminal consumers (sum, count, any, all, find, fold, collect) composed with |>.
+description: The std.iter module: zero-allocation Iterate adapters (filter, map, limit, skip, step, chunks, shuffle) and terminal consumers (sum, count, any, all, find, fold, collect) composed with |>.
 status: built
 ---
 
@@ -19,6 +19,10 @@ fn limit[I: Iterate[I, T], T](inner: I, count: Nat) -> Limit[I]
 fn skip[I: Iterate[I, T], T](inner: I, count: Nat) -> Skip[I]
   requires Copy[I]
 fn step[I: Iterate[I, T], T](inner: I, stride: Nat) -> Step[I]
+  requires Copy[I]
+fn chunks[b: Pos, I: Iterate[I, T], T: Copy](inner: I) -> Chunks[b, I, T]
+  requires Copy[I]
+fn shuffle[I: Iterate[I, T], T: Copy](inner: I, window: Pos, key: take Key) -> Shuffle[I]
   requires Copy[I]
 
 fn sum[I: Iterate[I, T], T: Sum](items: I) -> T
@@ -43,6 +47,8 @@ Each adapter wraps an `Iterate` value with `Copy` — such as [`words(s)`](text.
 - `limit(inner, count)` yields at most `count` elements and stops `inner` with `Flow.stop` once `count` elements have been yielded (or immediately when `count == 0`). Because `take` is a reserved keyword in Smith, this adapter is named `limit`, matching [`std.sql.limit`](sql.md).
 - `skip(inner, count)` discards the first `count` elements of `inner` and yields the rest.
 - `step(inner, stride)` yields every `stride`-th element starting with the first, and yields nothing when `stride == 0`.
+- `chunks[b](inner)` lazily groups `inner` into fixed-size `[b]T` arrays in bounded stack memory, dropping any trailing incomplete chunk if `inner` ends mid-chunk.
+- `shuffle(inner, window, key)` performs a deterministic streaming windowed shuffle over `inner` in bounded stack memory (up to `min(window, 64)` elements) driven by `key`, yielding every element of `inner` exactly once.
 
 ```
 use std.iter
@@ -95,7 +101,7 @@ Containers and adapters that implement [`RandomAccess`](../language/iterate.md#r
 - `count` returns `RandomAccess.size(items)` in O(1) without looping.
 - `collect` pre-allocates the output `List` once using [`with_capacity`](list.md) with `RandomAccess.size(items)`.
 
-Non-`RandomAccess` iterables — such as `Filter`, [`words`](text.md#words), `List` of a non-`Copy` element type, and custom `Iterate` structs — use the general O(n) `Iterate` fallback.
+Non-`RandomAccess` iterables — such as `Filter`, `Chunks`, `Shuffle`, [`words`](text.md#words), `List` of a non-`Copy` element type, and custom `Iterate` structs — use the general O(n) `Iterate` fallback.
 
 ## The forms
 
@@ -106,6 +112,8 @@ Non-`RandomAccess` iterables — such as `Filter`, [`words`](text.md#words), `Li
 | `xs \|> iter.limit(n)` | `Limit`, yielding at most `n` elements and short-circuiting |
 | `xs \|> iter.skip(n)` | `Skip`, dropping the first `n` elements |
 | `xs \|> iter.step(k)` | `Step`, yielding every `k`-th element starting at the first |
+| `xs \|> iter.chunks[b]()` | `Chunks`, lazily grouping elements into fixed-size `[b]T` arrays |
+| `xs \|> iter.shuffle(w, take k)` | `Shuffle`, deterministic streaming windowed shuffle in bounded memory |
 | `xs \|> iter.sum()` | Sum of all elements via `Sum` |
 | `xs \|> iter.count()` | Number of elements as `Nat` (O(1) for `RandomAccess`) |
 | `xs \|> iter.any { x -> p }` | `true` if any element satisfies `p` (short-circuits) |

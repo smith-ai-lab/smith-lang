@@ -1,5 +1,6 @@
 use std.int (wrapping_add, wrapping_mul)
 use std.list (push, with_capacity)
+use std.random (Key, Words, bits, split, threefry)
 
 pub trait Sum[T] {
   fn sum_zero() -> T
@@ -264,6 +265,119 @@ pub fn step[I: Iterate[I, T], T](inner: I, stride: Nat) -> Step[I]
   requires Copy[I]
 {
   Step(inner: inner, stride: stride)
+}
+
+pub struct Chunks[b: Pos, I, T] {
+  inner: I
+  seed: Option[T]
+}
+
+impl[b: Pos, I: Iterate[I, T], T: Copy] Iterate[Chunks[b, I, T], [b]T] {
+  fn each(c: Chunks[b, I, T], body: fn([b]T) -> Flow) -> Flow {
+    mut count: Nat = 0
+    mut buf: Option[[b]T] = .none
+    loop v in c.inner {
+      mut arr: [b]T = match buf {
+        .some(cur) { cur }
+        .none { for _ { v } }
+      }
+      if count < b {
+        arr[count] = v
+        if count + 1 == b {
+          try body(arr)
+          count = 0
+          buf = .none
+        } else {
+          buf = .some(arr)
+          count = count + 1
+        }
+      }
+    }
+    .go
+  }
+}
+
+pub fn chunks[b: Pos, I: Iterate[I, T], T: Copy](inner: I) -> Chunks[b, I, T]
+  requires Copy[I]
+{
+  Chunks[b](inner: inner, seed: .none)
+}
+
+pub struct Shuffle[I] {
+  inner: I
+  window: Pos
+  seed_a: u64
+  seed_b: u64
+}
+
+impl[I: Iterate[I, T], T: Copy] Iterate[Shuffle[I], T]
+  requires Discard[T]
+{
+  fn each(c: Shuffle[I], body: fn(T) -> Flow) -> Flow {
+    cap: 1..65 = if c.window <= 64 { c.window } else { 64 }
+    if cap == 1 {
+      loop v in c.inner {
+        try body(v)
+      }
+      return .go
+    }
+    mut filled: 0..65 = 0
+    mut buf: Option[[64]T] = .none
+    mut step_no: u64 = 0
+    loop v in c.inner {
+      if filled == 0 {
+        buf = .some(for _ { v })
+        filled = 1
+      } else if filled < cap {
+        mut arr: [64]T = match buf {
+          .some(cur) { cur }
+          .none { for _ { v } }
+        }
+        arr[filled] = v
+        buf = .some(arr)
+        filled = filled + 1
+      } else {
+        mut arr: [64]T = match buf {
+          .some(cur) { cur }
+          .none { for _ { v } }
+        }
+        drawn = threefry(Words(first: step_no, second: 0), Words(first: c.seed_a, second: c.seed_b)).first
+        step_no = wrapping_add(step_no, 1)
+        j = drawn % cap
+        evicted = arr[j]
+        arr[j] = v
+        buf = .some(arr)
+        try body(evicted)
+      }
+    }
+    match buf {
+      .some(initial) {
+        mut arr = initial
+        mut rem: 0..65 = filled
+        loop decreases rem {
+          if rem == 0 { break }
+          last: 0..64 = rem - 1
+          drawn = threefry(Words(first: step_no, second: 1), Words(first: c.seed_a, second: c.seed_b)).first
+          step_no = wrapping_add(step_no, 1)
+          j = drawn % rem
+          evicted = arr[j]
+          arr[j] = arr[last]
+          rem = last
+          try body(evicted)
+        }
+      }
+      .none { }
+    }
+    .go
+  }
+}
+
+pub fn shuffle[I: Iterate[I, T], T: Copy](inner: I, window: Pos, key: take Key) -> Shuffle[I]
+  requires Copy[I]
+  requires Discard[T]
+{
+  (k0, k1) = split(take key)
+  Shuffle(inner: inner, window: window, seed_a: bits(take k0), seed_b: bits(take k1))
 }
 
 pub fn sum[I: Iterate[I, T], T: Sum](items: I) -> T
