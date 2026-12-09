@@ -307,6 +307,58 @@ fn clone_op(op: TapeOp, _ctx: Code[()]) -> TapeOp {
   }
 }
 
+fn decode_nd_index(flat: Nat, dims: List[Nat], _ctx: Code[()]) -> List[Code[()]] {
+  mut rem: Nat = flat
+  mut rev_idxs: List[Nat] = []
+  loop rev in 0..dims.size {
+    axis = dims.size - 1 - rev
+    d = dims[axis]
+    if d > 0 {
+      push(mut rev_idxs, rem % d)
+      rem = rem / d
+    } else {
+      push(mut rev_idxs, 0)
+    }
+  }
+  mut idxs: List[Code[()]] = []
+  loop rev in 0..rev_idxs.size {
+    push(mut idxs, __code_lit_int(rev_idxs[rev_idxs.size - 1 - rev]))
+  }
+  idxs
+}
+
+fn nest_code_array(dims: List[Nat], flat_codes: List[Code[()]], _ctx: Code[()]) -> Code[()] {
+  mut cur: List[Code[()]] = []
+  loop i in 0..flat_codes.size {
+    push(mut cur, flat_codes[i])
+  }
+  if dims.size >= 2 {
+    loop step in 0..(dims.size - 1) {
+      axis = dims.size - 1 - step
+      d = dims[axis]
+      if d > 0 {
+        groups = cur.size / d
+        mut next: List[Code[()]] = []
+        loop g in 0..groups {
+          mut chunk: List[Code[()]] = []
+          loop j in 0..d {
+            base = bounded_mul(g, d)
+            if base < 10000000000 and j < 1000000000 {
+              idx: Nat = base + j
+              if idx < cur.size {
+                push(mut chunk, cur[idx])
+              }
+            }
+          }
+          push(mut next, __code_array(chunk))
+        }
+        cur = next
+      }
+    }
+  }
+  __code_array(cur)
+}
+
 // Flattens the differentiated parameter into scalar leaf slots on the tape.
 fn make_param_sym(expr: Code[()], ty: str, tape: mut Tape, fuel: Nat) -> SymVal
   decreases fuel
@@ -319,45 +371,19 @@ fn make_param_sym(expr: Code[()], ty: str, tape: mut Tape, fuel: Nat) -> SymVal
     slot = alloc_slot(mut tape, expr)
     return .scalar((.some(slot), expr))
   }
-  if kind == "array" {
+  if kind == "array" or kind == "matrix" {
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
-    if dims.size == 1 {
-      n = dims[0]
+    if dims.size >= 1 {
+      total = dims_product(dims)
       mut elems: List[SymVal] = []
-      loop i in 0..n {
-        mut idxs: List[Code[()]] = []
-        push(mut idxs, __code_lit_int(i))
+      loop flat in 0..total {
+        idxs = decode_nd_index(flat, dims, expr)
         eexpr = __code_index(expr, idxs)
         esym = make_param_sym(eexpr, elem_ty, mut tape, fuel - 1)
         push(mut elems, take esym)
       }
-      mut dlist: List[Nat] = []
-      push(mut dlist, n)
-      return .array_val((dlist, elems))
-    }
-  }
-  if kind == "matrix" {
-    dims = __code_type_dims(ty)
-    elem_ty = __code_type_elem(ty)
-    if dims.size == 2 {
-      rows = dims[0]
-      cols = dims[1]
-      mut elems: List[SymVal] = []
-      loop r in 0..rows {
-        loop c in 0..cols {
-          mut idxs: List[Code[()]] = []
-          push(mut idxs, __code_lit_int(r))
-          push(mut idxs, __code_lit_int(c))
-          eexpr = __code_index(expr, idxs)
-          esym = make_param_sym(eexpr, elem_ty, mut tape, fuel - 1)
-          push(mut elems, take esym)
-        }
-      }
-      mut dlist: List[Nat] = []
-      push(mut dlist, rows)
-      push(mut dlist, cols)
-      return .array_val((dlist, elems))
+      return .array_val((dims, elems))
     }
   }
   if kind == "struct" {
@@ -408,45 +434,19 @@ fn make_const_sym(expr: Code[()], ty: str, tape: mut Tape, fuel: Nat) -> SymVal
   if kind == "f32" or kind == "f64" {
     return .scalar((.none, expr))
   }
-  if kind == "array" {
+  if kind == "array" or kind == "matrix" {
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
-    if dims.size == 1 {
-      n = dims[0]
+    if dims.size >= 1 {
+      total = dims_product(dims)
       mut elems: List[SymVal] = []
-      loop i in 0..n {
-        mut idxs: List[Code[()]] = []
-        push(mut idxs, __code_lit_int(i))
+      loop flat in 0..total {
+        idxs = decode_nd_index(flat, dims, expr)
         eexpr = __code_index(expr, idxs)
         esym = make_const_sym(eexpr, elem_ty, mut tape, fuel - 1)
         push(mut elems, take esym)
       }
-      mut dlist: List[Nat] = []
-      push(mut dlist, n)
-      return .array_val((dlist, elems))
-    }
-  }
-  if kind == "matrix" {
-    dims = __code_type_dims(ty)
-    elem_ty = __code_type_elem(ty)
-    if dims.size == 2 {
-      rows = dims[0]
-      cols = dims[1]
-      mut elems: List[SymVal] = []
-      loop r in 0..rows {
-        loop c in 0..cols {
-          mut idxs: List[Code[()]] = []
-          push(mut idxs, __code_lit_int(r))
-          push(mut idxs, __code_lit_int(c))
-          eexpr = __code_index(expr, idxs)
-          esym = make_const_sym(eexpr, elem_ty, mut tape, fuel - 1)
-          push(mut elems, take esym)
-        }
-      }
-      mut dlist: List[Nat] = []
-      push(mut dlist, rows)
-      push(mut dlist, cols)
-      return .array_val((dlist, elems))
+      return .array_val((dims, elems))
     }
   }
   if kind == "struct" {
@@ -511,33 +511,11 @@ fn sym_to_code(sym: SymVal, fuel: Nat) -> Code[()]
       __code_tuple(codes)
     }
     .array_val((dims, elems)) {
-      if dims.size == 2 {
-        rows = dims[0]
-        cols = dims[1]
-        mut row_codes: List[Code[()]] = []
-        loop r in 0..rows {
-          mut col_codes: List[Code[()]] = []
-          loop c in 0..cols {
-            if r < 10000 and cols < 10000 and c < cols {
-              base = bounded_mul(r, cols)
-              if base < 10000000000 {
-                flat: Nat = base + c
-                if flat < elems.size {
-                  push(mut col_codes, sym_to_code(elems[flat], fuel - 1))
-                }
-              }
-            }
-          }
-          push(mut row_codes, __code_array(col_codes))
-        }
-        __code_array(row_codes)
-      } else {
-        mut codes: List[Code[()]] = []
-        loop i in 0..elems.size {
-          push(mut codes, sym_to_code(elems[i], fuel - 1))
-        }
-        __code_array(codes)
+      mut codes: List[Code[()]] = []
+      loop i in 0..elems.size {
+        push(mut codes, sym_to_code(elems[i], fuel - 1))
       }
+      nest_code_array(dims, codes, __code_lit_float("0.0"))
     }
   }
 }
@@ -603,42 +581,19 @@ fn unflatten_sym_scalars(
     }
     return (.scalar((.none, __code_lit_float("0.0"))), next_off)
   }
-  if kind == "array" {
+  if kind == "array" or kind == "matrix" {
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
-    if dims.size == 1 {
-      n = dims[0]
+    if dims.size >= 1 {
+      total = dims_product(dims)
       mut cur = offset
       mut elems: List[SymVal] = []
-      loop _ in 0..n {
+      loop _ in 0..total {
         (esym, next_cur) = unflatten_sym_scalars(elem_ty, slots, cur, ctx, fuel - 1)
         cur = next_cur
         push(mut elems, take esym)
       }
-      mut dlist: List[Nat] = []
-      push(mut dlist, n)
-      return (.array_val((dlist, elems)), cur)
-    }
-  }
-  if kind == "matrix" {
-    dims = __code_type_dims(ty)
-    elem_ty = __code_type_elem(ty)
-    if dims.size == 2 {
-      rows = dims[0]
-      cols = dims[1]
-      mut cur = offset
-      mut elems: List[SymVal] = []
-      loop _ in 0..rows {
-        loop _ in 0..cols {
-          (esym, next_cur) = unflatten_sym_scalars(elem_ty, slots, cur, ctx, fuel - 1)
-          cur = next_cur
-          push(mut elems, take esym)
-        }
-      }
-      mut dlist: List[Nat] = []
-      push(mut dlist, rows)
-      push(mut dlist, cols)
-      return (.array_val((dlist, elems)), cur)
+      return (.array_val((dims, elems)), cur)
     }
   }
   if kind == "struct" {
@@ -681,6 +636,14 @@ fn bounded_mul(a: Nat, b: Nat) -> Nat {
   acc
 }
 
+fn dims_product(dims: List[Nat]) -> Nat {
+  mut total: Nat = 1
+  loop i in 0..dims.size {
+    total = bounded_mul(total, dims[i])
+  }
+  total
+}
+
 fn count_type_scalars(ty: str, ctx: Code[()], fuel: Nat) -> Nat
   decreases fuel
 {
@@ -692,28 +655,13 @@ fn count_type_scalars(ty: str, ctx: Code[()], fuel: Nat) -> Nat
   if kind == "f32" or kind == "f64" {
     return 1
   }
-  if kind == "array" {
+  if kind == "array" or kind == "matrix" {
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
-    if dims.size == 1 {
+    if dims.size >= 1 {
       per = count_type_scalars(elem_ty, ctx, fuel - 1)
-      if dims[0] < 10000 and per < 100000 {
-        return bounded_mul(dims[0], per)
-      }
-    }
-    return 0
-  }
-  if kind == "matrix" {
-    dims = __code_type_dims(ty)
-    elem_ty = __code_type_elem(ty)
-    if dims.size == 2 {
-      per = count_type_scalars(elem_ty, ctx, fuel - 1)
-      rows = dims[0]
-      cols = dims[1]
-      if rows < 10000 and cols < 10000 and per < 100000 {
-        cells = bounded_mul(rows, cols)
-        return bounded_mul(cells, per)
-      }
+      cells = dims_product(dims)
+      return bounded_mul(cells, per)
     }
     return 0
   }
@@ -850,15 +798,15 @@ fn eval_const_nat(expr: Code[()], env: List[(str, SymVal)], fuel: Nat) -> Option
     match lookup_env(env, label, expr) {
       .some(v) {
         c = sym_to_code(v, 64)
-        if __code_kind(c) == "literal" {
-          return parse_nat(__code_label(c))
+        if __code_kind(c) == "name" and __code_label(c) == label {
+          return .none
         }
-        return .none
+        return eval_const_nat(c, env, fuel - 1)
       }
       .none { return .none }
     }
   }
-  if kind == "call" and (label == "+" or label == "-" or label == "*") {
+  if kind == "call" and (label == "+" or label == "-" or label == "*" or label == "/" or label == "%") {
     args = __code_args(expr)
     if args.size == 2 {
       la = eval_const_nat(args[0], env, fuel - 1)
@@ -869,11 +817,81 @@ fn eval_const_nat(expr: Code[()], env: List[(str, SymVal)], fuel: Nat) -> Option
             if a < 1000000000 and b < 1000000000 { .some(a + b) } else { .none }
           } else if label == "-" {
             if a >= b { .some(a - b) } else { .none }
-          } else {
+          } else if label == "*" {
             if a < 100000 and b < 100000 { .some(bounded_mul(a, b)) } else { .none }
+          } else if label == "/" {
+            if b > 0 { .some(a / b) } else { .none }
+          } else {
+            if b > 0 { .some(a % b) } else { .none }
           }
         }
         _ { .none }
+      }
+    }
+  }
+  .none
+}
+
+// Evaluates a compile-time boolean expression over constant `for` indices
+// (comparisons `>=`, `<=`, `>`, `<`, `==`, `!=` and `and`/`or`/`not`).
+fn eval_const_bool(expr: Code[()], env: List[(str, SymVal)], fuel: Nat) -> Option[bool]
+  decreases fuel
+{
+  if fuel == 0 {
+    return .none
+  }
+  kind = __code_kind(expr)
+  label = __code_label(expr)
+  if kind == "make" {
+    if label == "true" { return .some(true) }
+    if label == "false" { return .some(false) }
+  }
+  if kind == "call" and (label == ">=" or label == "<=" or label == ">" or label == "<" or label == "==" or label == "!=") {
+    args = __code_args(expr)
+    if args.size == 2 {
+      la = eval_const_nat(args[0], env, fuel - 1)
+      rb = eval_const_nat(args[1], env, fuel - 1)
+      return match (la, rb) {
+        (.some(a), .some(b)) {
+          if label == ">=" {
+            .some(a >= b)
+          } else if label == "<=" {
+            .some(a <= b)
+          } else if label == ">" {
+            .some(a > b)
+          } else if label == "<" {
+            .some(a < b)
+          } else if label == "==" {
+            .some(a == b)
+          } else {
+            .some(a != b)
+          }
+        }
+        _ { .none }
+      }
+    }
+  }
+  if kind == "match" {
+    args = __code_args(expr)
+    bodies = __code_match_bodies(expr)
+    if label == "and" and args.size == 1 and bodies.size == 2 {
+      return match eval_const_bool(args[0], env, fuel - 1) {
+        .some(false) { .some(false) }
+        .some(true) { eval_const_bool(bodies[0], env, fuel - 1) }
+        .none { .none }
+      }
+    }
+    if label == "or" and args.size == 1 and bodies.size == 2 {
+      return match eval_const_bool(args[0], env, fuel - 1) {
+        .some(true) { .some(true) }
+        .some(false) { eval_const_bool(bodies[1], env, fuel - 1) }
+        .none { .none }
+      }
+    }
+    if label == "not" and args.size == 1 {
+      return match eval_const_bool(args[0], env, fuel - 1) {
+        .some(v) { .some(not v) }
+        .none { .none }
       }
     }
   }
@@ -982,38 +1000,29 @@ fn diff_expr(
   if kind == "for" {
     indices = __code_for_indices(expr)
     fbody = __code_for_body(expr)
-    if indices.size == 1 {
-      (iname, n) = indices[0]
+    if indices.size >= 1 {
+      mut dlist: List[Nat] = []
+      loop k in 0..indices.size {
+        (_, n) = indices[k]
+        push(mut dlist, n)
+      }
+      total = dims_product(dlist)
       mut elems: List[SymVal] = []
-      loop i in 0..n {
+      loop flat in 0..total {
+        idxs = decode_nd_index(flat, dlist, expr)
         mut loop_env = copy_env(env, expr)
-        push(mut loop_env, (iname, .const_val(__code_lit_int(i))))
+        loop k in 0..indices.size {
+          (iname, _) = indices[k]
+          if k < idxs.size {
+            push(mut loop_env, (iname, .const_val(idxs[k])))
+          }
+        }
         esym = diff_expr(fbody, loop_env, num_leaves, mut tape, fuel - 1)
         push(mut elems, take esym)
       }
-      mut dlist: List[Nat] = []
-      push(mut dlist, n)
       return .array_val((dlist, elems))
     }
-    if indices.size == 2 {
-      (iname0, rows) = indices[0]
-      (iname1, cols) = indices[1]
-      mut elems: List[SymVal] = []
-      loop r in 0..rows {
-        loop c in 0..cols {
-          mut loop_env = copy_env(env, expr)
-          push(mut loop_env, (iname0, .const_val(__code_lit_int(r))))
-          push(mut loop_env, (iname1, .const_val(__code_lit_int(c))))
-          esym = diff_expr(fbody, loop_env, num_leaves, mut tape, fuel - 1)
-          push(mut elems, take esym)
-        }
-      }
-      mut dlist: List[Nat] = []
-      push(mut dlist, rows)
-      push(mut dlist, cols)
-      return .array_val((dlist, elems))
-    }
-    return .const_val(__code_error("`grad` only supports 1D and 2D `for` expressions"))
+    return .const_val(__code_error("`grad` requires at least one index in `for`"))
   }
 
   if kind == "apply" {
@@ -1119,24 +1128,25 @@ fn diff_expr(
         if all_const {
           match arr_sym {
             .array_val((dims, elems)) {
-              if dims.size == 1 and const_idxs.size == 1 {
-                idx = const_idxs[0]
-                if idx < elems.size {
-                  return clone_sym(elems[idx], expr, 64)
-                }
-              }
-              if dims.size == 2 and const_idxs.size == 2 {
-                r = const_idxs[0]
-                c = const_idxs[1]
-                cols = dims[1]
-                if r < 10000 and cols < 10000 and c < cols {
-                  base = bounded_mul(r, cols)
-                  if base < 10000000000 {
-                    flat: Nat = base + c
-                    if flat < elems.size {
-                      return clone_sym(elems[flat], expr, 64)
+              if dims.size >= 1 and const_idxs.size == dims.size {
+                mut flat: Nat = 0
+                mut ok = true
+                loop k in 0..dims.size {
+                  idx_k = const_idxs[k]
+                  dim_k = dims[k]
+                  if idx_k < dim_k and flat < 100000 and dim_k < 100000 {
+                    base = bounded_mul(flat, dim_k)
+                    if base < 10000000000 {
+                      flat = base + idx_k
+                    } else {
+                      ok = false
                     }
+                  } else {
+                    ok = false
                   }
+                }
+                if ok and flat < elems.size {
+                  return clone_sym(elems[flat], expr, 64)
                 }
               }
             }
@@ -1385,6 +1395,13 @@ fn diff_expr(
     if args.size == 1 and arm_bodies.size == 1 and __code_kind(args[0]) == "make" and __code_label(args[0]) == "tuple" and __code_args(args[0]).size == 0 {
       return diff_expr(arm_bodies[0], env, num_leaves, mut tape, fuel - 1)
     }
+    if label == "if" and args.size == 1 and arm_bodies.size == 2 {
+      match eval_const_bool(args[0], env, 32) {
+        .some(true) { return diff_expr(arm_bodies[0], env, num_leaves, mut tape, fuel - 1) }
+        .some(false) { return diff_expr(arm_bodies[1], env, num_leaves, mut tape, fuel - 1) }
+        .none { }
+      }
+    }
     if args.size == 1 and arm_bodies.size > 0 {
       scrut = __code_subst(args[0], env_to_subst(env, expr))
       match_ty = __code_type(expr)
@@ -1545,29 +1562,12 @@ fn add_sym_adj(
       }
     }
     .array_val((dims, elems)) {
-      if dims.size == 1 {
-        loop i in 0..elems.size {
-          mut idxs: List[Code[()]] = []
-          push(mut idxs, __code_lit_int(i))
-          add_sym_adj(mut adjs, elems[i], __code_index(grad_expr, idxs), fuel - 1)
-        }
-      } else if dims.size == 2 {
-        rows = dims[0]
-        cols = dims[1]
-        loop r in 0..rows {
-          loop c in 0..cols {
-            if r < 10000 and cols < 10000 and c < 10000 {
-              base = bounded_mul(r, cols)
-              if base < 10000000000 {
-                flat: Nat = base + c
-                if flat < elems.size {
-                  mut idxs: List[Code[()]] = []
-                  push(mut idxs, __code_lit_int(r))
-                  push(mut idxs, __code_lit_int(c))
-                  add_sym_adj(mut adjs, elems[flat], __code_index(grad_expr, idxs), fuel - 1)
-                }
-              }
-            }
+      if dims.size >= 1 {
+        total = dims_product(dims)
+        loop flat in 0..total {
+          if flat < elems.size {
+            idxs = decode_nd_index(flat, dims, grad_expr)
+            add_sym_adj(mut adjs, elems[flat], __code_index(grad_expr, idxs), fuel - 1)
           }
         }
       }
@@ -1811,39 +1811,19 @@ fn rebuild_grad(
     next_off = if offset < 1000000000 { offset + 1 } else { offset }
     return (val, next_off)
   }
-  if kind == "array" {
+  if kind == "array" or kind == "matrix" {
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
-    if dims.size == 1 {
-      n = dims[0]
+    if dims.size >= 1 {
+      total = dims_product(dims)
       mut cur = offset
       mut items: List[Code[()]] = []
-      loop _ in 0..n {
+      loop _ in 0..total {
         (ecode, next_cur) = rebuild_grad(elem_ty, leaves, cur, ctx, fuel - 1)
         cur = next_cur
         push(mut items, ecode)
       }
-      return (__code_array(items), cur)
-    }
-  }
-  if kind == "matrix" {
-    dims = __code_type_dims(ty)
-    elem_ty = __code_type_elem(ty)
-    if dims.size == 2 {
-      rows = dims[0]
-      cols = dims[1]
-      mut cur = offset
-      mut row_items: List[Code[()]] = []
-      loop _ in 0..rows {
-        mut col_items: List[Code[()]] = []
-        loop _ in 0..cols {
-          (ecode, next_cur) = rebuild_grad(elem_ty, leaves, cur, ctx, fuel - 1)
-          cur = next_cur
-          push(mut col_items, ecode)
-        }
-        push(mut row_items, __code_array(col_items))
-      }
-      return (__code_array(row_items), cur)
+      return (nest_code_array(dims, items, ctx), cur)
     }
   }
   if kind == "struct" {
