@@ -5,7 +5,7 @@ The modules of the standard library, one file each, named for the module. A modu
 - [list.md](list.md): `List`, an array kept together with its size, which can grow.
 - [slice.md](slice.md): `Slice`, a run of elements that cannot change and is shared freely, made from a `List` by `freeze`.
 - [list-functions.md](list-functions.md): `std.list`'s functions that search and compare any list, a text among them, and `append`.
-- [iter.md](iter.md): `std.iter`, with zero-allocation lazy `Iterate` adapters (`filter`, `map`, `limit`, `skip`, `step`) and terminal consumers (`sum`, `count`, `any`, `all`, `find`, `fold`, `collect`) composed with `|>`.
+- [iter.md](iter.md): `std.iter`, with zero-allocation lazy `Iterate` adapters (`filter`, `map`, `limit`, `skip`, `step`, `chunks`, `shuffle`) and terminal consumers (`sum`, `count`, `any`, `all`, `find`, `fold`, `collect`) composed with `|>`.
 - [text.md](text.md): `std.text`: `Text` builder (`new`, `append`, `append_ascii`, `finish`), splitting and words (`strip_prefix`, `split_once`, `next_word`, `words`, `split_whitespace`), UTF-8 (`from_utf8`, `decode`, `encode`, `Utf8Error`), number bases (`hex`, `binary`, `Letters`), ASCII predicates, and `FromText`, `ReadText`, and `parse`.
 - [int.md](int.md): `std.int`, `narrow` and `clamp`, which take a value into the range expected, and arithmetic that wraps, for the ranges that fill a size.
 - [float.md](float.md): `std.float`, `sqrt`, `exp`, `ln`, `sin`, and `cos`, each rounded once, and `floor`, `ceil`, `trunc`, and `round`, which round a float to a whole number that is still a float.
@@ -13,6 +13,7 @@ The modules of the standard library, one file each, named for the module. A modu
 - [nn.md](nn.md): `std.nn`, with fixed-size `Linear` and `Norm` layers, deterministic initialization, activations, losses, and `ema_update` / VICReg helpers.
 - [nn-memory.md](nn-memory.md): `std.nn.memory`, with surprise-driven nonlinear `Titans` MLP memory and error-correcting `Delta` matrix memory over fixed-size arrays on CPU or GPU.
 - [optim.md](optim.md): `std.optim`, with generic fixed-size SGD (`sgd_step`, `Sgd[M]`) and `Adam[M]` / AdamW optimizers over arbitrary model structs.
+- [safetensors.md](safetensors.md): `std.safetensors`, with whole-struct binary checkpoint `save` and `load` in the standard HuggingFace safetensors format and typed `SafetensorsError`.
 - [pc.md](pc.md): `std.pc`, with Hebbian/Oja local synaptic rules and predictive coding (continuous iPC `tick`, settle-then-update `infer`/`updates`, and adaptive-compute `settle_until`) over fixed-size models on CPU or GPU.
 - [ode.md](ode.md): `std.ode`, with generic fixed-size ODE integrators (`euler`, `heun`, `rk4`), fixed-point iteration (`fixed_point`), and Flow Matching helpers (`flow_interpolate`, `flow_target`, `flow_sample`).
 - [ssm.md](ssm.md): `std.ssm`, with zero-order hold discretization (`discretize_zoh`), O(1) recurrent `ssm_step`, differentiable sequence `scan`, and Mamba-style `SelectiveSsm` blocks on CPU or GPU.

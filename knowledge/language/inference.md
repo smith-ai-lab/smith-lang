@@ -216,7 +216,7 @@ fn both() -> Nat {
 
 `both()` is `10`: `top()` is `top[10]()`, as `a` is a `Box[10]`, and `size(a)` is `size[10](a)`, as its argument is a `Box[10]`. A call whose number neither says is refused: `x = top()` gives "the whole number `most` of `top` is not known here, as no argument and no type that the call must give says it", with the fix "write it after the name, as `top[4]`".
 
-A function that declares `[n: Pos]` is refused for `0`: `top[0]()` where `most` is a `Pos` gives "`0` is not a `Pos`, which `most` of `top` is". A type parameter and a whole number in one list, as `[T, n: Nat]`, is not supported yet.
+A function that declares `[n: Pos]` is refused for `0`: `top[0]()` where `most` is a `Pos` gives "`0` is not a `Pos`, which `most` of `top` is". A function, struct, or attached `impl` may mix whole number parameters and type parameters in one list (such as `Chunks[b: Pos, I]`), with callers writing the whole number in brackets (or followed by type arguments) and letting inferred type parameters be solved as usual.
 
 A whole number parameter may have a default, written with `=` as a type parameter's is, and a call that leaves the number out and that nothing settles gets it.
 
