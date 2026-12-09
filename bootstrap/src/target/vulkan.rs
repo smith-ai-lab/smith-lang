@@ -194,6 +194,51 @@ impl Default for VkPhysicalDeviceFeatures {
     }
 }
 
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1_000_059_000;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: u32 = 1_000_082_000;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: u32 = 1_000_083_000;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkExtensionProperties {
+    extension_name: [c_char; 256],
+    spec_version: u32,
+}
+
+impl Default for VkExtensionProperties {
+    fn default() -> Self {
+        Self {
+            extension_name: [0; 256],
+            spec_version: 0,
+        }
+    }
+}
+
+#[repr(C)]
+struct VkPhysicalDevice16BitStorageFeatures {
+    s_type: u32,
+    p_next: *mut c_void,
+    storage_buffer_16bit_access: VkBool32,
+    uniform_and_storage_buffer_16bit_access: VkBool32,
+    storage_push_constant_16: VkBool32,
+    storage_input_output_16: VkBool32,
+}
+
+#[repr(C)]
+struct VkPhysicalDeviceShaderFloat16Int8Features {
+    s_type: u32,
+    p_next: *mut c_void,
+    shader_float16: VkBool32,
+    shader_int8: VkBool32,
+}
+
+#[repr(C)]
+struct VkPhysicalDeviceFeatures2 {
+    s_type: u32,
+    p_next: *mut c_void,
+    features: VkPhysicalDeviceFeatures,
+}
+
 #[repr(C)]
 struct VkDeviceQueueCreateInfo {
     s_type: u32,
@@ -1292,6 +1337,7 @@ pub struct VulkanContext {
     queue: VkQueue,
     command_pool: VkCommandPool,
     mem_props: VkPhysicalDeviceMemoryProperties,
+    supports_f16: bool,
     supports_f64: bool,
     supports_i64: bool,
     stats: TransferStats,
@@ -1530,6 +1576,72 @@ impl VulkanContext {
             enabled_features.features[FEATURE_SHADER_INT64] = 1;
         }
 
+        // Probe optional 16-bit storage + shaderFloat16 support (Vulkan 1.1+).
+        type PfnGetFeatures2 =
+            unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures2);
+        type PfnEnumDevExts = unsafe extern "system" fn(
+            VkPhysicalDevice,
+            *const c_char,
+            *mut u32,
+            *mut VkExtensionProperties,
+        ) -> VkResult;
+        let mut supports_f16 = false;
+        let mut has_ext_16bit = false;
+        let mut has_ext_f16 = false;
+        let get_features2_raw =
+            unsafe { get_inst_proc(instance, c"vkGetPhysicalDeviceFeatures2".as_ptr()) };
+        let enum_exts_raw =
+            unsafe { get_inst_proc(instance, c"vkEnumerateDeviceExtensionProperties".as_ptr()) };
+        if let (Some(gf2_fn), Some(ee_fn)) = (get_features2_raw, enum_exts_raw) {
+            let get_features2: PfnGetFeatures2 = unsafe { std::mem::transmute(gf2_fn) };
+            let enum_exts: PfnEnumDevExts = unsafe { std::mem::transmute(ee_fn) };
+            let mut ext_count: u32 = 0;
+            if unsafe { enum_exts(phys_dev, ptr::null(), &mut ext_count, ptr::null_mut()) }
+                == VK_SUCCESS
+                && ext_count > 0
+            {
+                let mut exts = vec![VkExtensionProperties::default(); ext_count as usize];
+                if unsafe { enum_exts(phys_dev, ptr::null(), &mut ext_count, exts.as_mut_ptr()) }
+                    == VK_SUCCESS
+                {
+                    for ext in &exts {
+                        let name = unsafe { std::ffi::CStr::from_ptr(ext.extension_name.as_ptr()) };
+                        if name == c"VK_KHR_16bit_storage" {
+                            has_ext_16bit = true;
+                        } else if name == c"VK_KHR_shader_float16_int8" {
+                            has_ext_f16 = true;
+                        }
+                    }
+                }
+            }
+            if has_ext_16bit && has_ext_f16 {
+                let mut f16_feats = VkPhysicalDeviceShaderFloat16Int8Features {
+                    s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+                    p_next: ptr::null_mut(),
+                    shader_float16: 0,
+                    shader_int8: 0,
+                };
+                let mut storage16_feats = VkPhysicalDevice16BitStorageFeatures {
+                    s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
+                    p_next: (&mut f16_feats as *mut VkPhysicalDeviceShaderFloat16Int8Features)
+                        .cast(),
+                    storage_buffer_16bit_access: 0,
+                    uniform_and_storage_buffer_16bit_access: 0,
+                    storage_push_constant_16: 0,
+                    storage_input_output_16: 0,
+                };
+                let mut feats2 = VkPhysicalDeviceFeatures2 {
+                    s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                    p_next: (&mut storage16_feats as *mut VkPhysicalDevice16BitStorageFeatures)
+                        .cast(),
+                    features: VkPhysicalDeviceFeatures::default(),
+                };
+                unsafe { get_features2(phys_dev, &mut feats2) };
+                supports_f16 = storage16_feats.storage_buffer_16bit_access != 0
+                    && f16_feats.shader_float16 != 0;
+            }
+        }
+
         let priority: f32 = 1.0;
         let queue_info = VkDeviceQueueCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -1539,20 +1651,46 @@ impl VulkanContext {
             queue_count: 1,
             p_queue_priorities: &priority,
         };
-        let swapchain_ext = [c"VK_KHR_swapchain".as_ptr()];
+        let mut enabled_exts: Vec<*const c_char> = Vec::new();
+        if enable_wsi {
+            enabled_exts.push(c"VK_KHR_swapchain".as_ptr());
+        }
+        let mut enable_f16_feats = VkPhysicalDeviceShaderFloat16Int8Features {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+            p_next: ptr::null_mut(),
+            shader_float16: 1,
+            shader_int8: 0,
+        };
+        let enable_storage16_feats = VkPhysicalDevice16BitStorageFeatures {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
+            p_next: (&mut enable_f16_feats as *mut VkPhysicalDeviceShaderFloat16Int8Features)
+                .cast(),
+            storage_buffer_16bit_access: 1,
+            uniform_and_storage_buffer_16bit_access: 0,
+            storage_push_constant_16: 0,
+            storage_input_output_16: 0,
+        };
+        if supports_f16 {
+            enabled_exts.push(c"VK_KHR_16bit_storage".as_ptr());
+            enabled_exts.push(c"VK_KHR_shader_float16_int8".as_ptr());
+        }
         let dev_info = VkDeviceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-            p_next: ptr::null(),
+            p_next: if supports_f16 {
+                (&enable_storage16_feats as *const VkPhysicalDevice16BitStorageFeatures).cast()
+            } else {
+                ptr::null()
+            },
             flags: 0,
             queue_create_info_count: 1,
             p_queue_create_infos: &queue_info,
             enabled_layer_count: 0,
             pp_enabled_layer_names: ptr::null(),
-            enabled_extension_count: if enable_wsi { 1 } else { 0 },
-            pp_enabled_extension_names: if enable_wsi {
-                swapchain_ext.as_ptr()
-            } else {
+            enabled_extension_count: enabled_exts.len() as u32,
+            pp_enabled_extension_names: if enabled_exts.is_empty() {
                 ptr::null()
+            } else {
+                enabled_exts.as_ptr()
             },
             p_enabled_features: &enabled_features,
         };
@@ -1965,6 +2103,7 @@ impl VulkanContext {
             queue,
             command_pool,
             mem_props,
+            supports_f16,
             supports_f64,
             supports_i64,
             stats: TransferStats::default(),
@@ -2014,6 +2153,11 @@ impl VulkanContext {
     /// Whether the Vulkan device supports headless graphics rendering.
     pub fn supports_graphics(&self) -> bool {
         self.graphics.is_some()
+    }
+
+    /// Whether the Vulkan device supports `shaderFloat16` and 16-bit storage buffers.
+    pub fn supports_f16(&self) -> bool {
+        self.supports_f16
     }
 
     /// Whether the Vulkan device supports `shaderFloat64`.
@@ -2163,6 +2307,12 @@ impl VulkanContext {
 
     /// Compiles a SPIR-V 1.3 compute shader into a Vulkan compute pipeline.
     pub fn compile_pipeline(&self, kernel: &CompiledKernel) -> Result<VulkanPipeline, String> {
+        if kernel.uses_f16() && !self.supports_f16 {
+            return Err(
+                "Vulkan device does not support shaderFloat16 / storageBuffer16BitAccess"
+                    .to_string(),
+            );
+        }
         if kernel.uses_f64() && !self.supports_f64 {
             return Err("Vulkan device does not support shaderFloat64".to_string());
         }

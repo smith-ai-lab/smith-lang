@@ -12,7 +12,9 @@ pub struct Linear[i: Nat, o: Nat] {
 
 // Applies a linear layer to an input vector.
 pub fn linear[i: Nat, o: Nat](layer: Linear[i, o], x: [i]f32) -> [o]f32 {
-  for r { sum(for c { layer.weight[r, c] * x[c] }) + layer.bias[r] }
+  w = layer.weight
+  b = layer.bias
+  for r { sum(for c { w[r, c] * x[c] }) + b[r] }
 }
 
 // Applies a linear layer to an input vector (alias of `linear`).

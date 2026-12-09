@@ -1,3 +1,4 @@
+use std.bits (bit_and, bit_or, shift_left, shift_right)
 use std.list (push)
 
 // Two-component 32-bit float vector.
@@ -188,6 +189,127 @@ pub fn run[T: Copy, R](buf: mut Buffer[T], body: fn(T) -> (T, R)) -> R <Gpu>
 {
   (next, result) = body(buf.value)
   buf = upload(next)
+  result
+}
+
+// Converts an `f32` value to its IEEE 754 binary16 (`f16`) bit pattern using
+// round-to-nearest-even.
+pub fn f32_to_f16(x: f32) -> u16 {
+  bits: u32 = __f32_to_bits(x)
+  sign: u32 = shift_left(bit_and(shift_right(bits, 31), 1), 15)
+  exp: u32 = bit_and(shift_right(bits, 23), 0xFF)
+  mant: u32 = bit_and(bits, 0x7FFFFF)
+  res: u32 = if exp == 255 {
+    if mant == 0 {
+      bit_or(sign, 0x7C00)
+    } else {
+      qnan: u32 = bit_or(shift_right(mant, 13), 0x0200)
+      bit_or(bit_or(sign, 0x7C00), qnan)
+    }
+  } else if exp > 142 {
+    bit_or(sign, 0x7C00)
+  } else if exp < 113 {
+    if exp < 102 {
+      sign
+    } else {
+      full_mant: u32 = bit_or(mant, 0x800000)
+      shift_u32: u32 = 126 - exp
+      shift: Byte = shift_u32 % 32
+      half_mant: u32 = shift_right(full_mant, shift)
+      shift_m1_u32: u32 = if shift_u32 > 0 { shift_u32 - 1 } else { 0 }
+      shift_m1: Byte = shift_m1_u32 % 32
+      half_bit: u32 = shift_left(1, shift_m1)
+      low_mask: u32 = if half_bit > 0 { half_bit - 1 } else { 0 }
+      rem_mask: u32 = bit_or(half_bit, low_mask)
+      rem: u32 = bit_and(full_mant, rem_mask)
+      rounded: u32 = if (rem > half_bit or (rem == half_bit and bit_and(half_mant, 1) == 1)) and half_mant < 0x7C00 {
+        half_mant + 1
+      } else {
+        half_mant
+      }
+      bit_or(sign, bit_and(rounded, 0x7FFF))
+    }
+  } else {
+    h_exp: u32 = exp - 112
+    h_mant: u32 = shift_right(mant, 13)
+    rem: u32 = bit_and(mant, 0x1FFF)
+    base: u32 = bit_or(shift_left(h_exp, 10), h_mant)
+    rounded: u32 = if (rem > 0x1000 or (rem == 0x1000 and bit_and(h_mant, 1) == 1)) and base < 0x7C00 {
+      base + 1
+    } else {
+      base
+    }
+    bit_or(sign, bit_and(rounded, 0x7FFF))
+  }
+  res % 65536
+}
+
+// Converts an IEEE 754 binary16 (`f16`) bit pattern to `f32` losslessly.
+pub fn f16_to_f32(bits: u16) -> f32 {
+  b: u64 = bits
+  sign: u64 = shift_left(bit_and(shift_right(b, 15), 1), 31)
+  exp: u64 = bit_and(shift_right(b, 10), 0x1F)
+  mant: u64 = bit_and(b, 0x3FF)
+  f_bits: u64 = if exp == 0 {
+    if mant == 0 {
+      sign
+    } else {
+      mut m: u64 = mant
+      mut e: u64 = 113
+      loop _ in 0..10 {
+        if bit_and(m, 0x400) == 0 {
+          if m < 0x800 {
+            m = shift_left(m, 1)
+          }
+          if e > 0 {
+            e = e - 1
+          }
+        }
+      }
+      e_sh: u64 = if e < 256 { shift_left(e, 23) } else { 0 }
+      bit_or(bit_or(sign, e_sh), shift_left(bit_and(m, 0x3FF), 13))
+    }
+  } else if exp == 31 {
+    bit_or(bit_or(sign, 0x7F800000), shift_left(mant, 13))
+  } else {
+    e32: u64 = if exp < 31 { exp + 112 } else { 255 }
+    e32_sh: u64 = if e32 < 256 { shift_left(e32, 23) } else { 0 }
+    bit_or(bit_or(sign, e32_sh), shift_left(mant, 13))
+  }
+  f_bits_u32: u32 = f_bits % 4294967296
+  __f32_from_bits(f_bits_u32)
+}
+
+// Persistent fixed-size half-precision (`f16`, 2 bytes per element) buffer in
+// GPU memory, accumulating compute in `f32`.
+pub struct HalfBuffer[T] {
+  handle: u64
+  values: T
+}
+
+without Copy for HalfBuffer
+
+// Converts an `[n]f32` array to IEEE 754 binary16 storage and places it in GPU memory.
+pub fn upload_f16[n: Nat](values: [n]f32) -> HalfBuffer[[n]u16] <Gpu> {
+  with device(gpu)
+  packed = for i { f32_to_f16(values[i]) }
+  HalfBuffer(handle: 0, values: packed)
+}
+
+// Reads a half-precision GPU buffer back to host memory as `[n]f32`.
+pub fn download_f16[n: Nat](buf: take HalfBuffer[[n]u16]) -> [n]f32 <Gpu> {
+  with device(gpu)
+  packed = buf.values
+  for i { f16_to_f32(packed[i]) }
+}
+
+// Runs a GPU compute step with `f32` accumulation over a persistent `HalfBuffer[[n]u16]`,
+// writing the updated values back in half-precision storage and returning a scalar `f32`.
+pub fn run_f16[n: Nat](buf: mut HalfBuffer[[n]u16], body: fn([n]f32) -> ([n]f32, f32)) -> f32 <Gpu> {
+  packed = buf.values
+  unpacked = for i { f16_to_f32(packed[i]) }
+  (next, result) = body(unpacked)
+  buf = upload_f16(next)
   result
 }
 

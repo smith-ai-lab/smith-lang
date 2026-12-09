@@ -96,15 +96,33 @@ pub fn lower(source: &[u8]) -> Result<scalar::Program, Vec<diag::Error>> {
     lower_timed(source, &mut Timings::new())
 }
 
+fn check_gpu_kernels_from_source(source: &[u8]) -> Result<check::Checked, Vec<diag::Error>> {
+    let library = check::Library::standard();
+    let mut timings = Timings::new();
+    let tokens = lexer::lex(source).map_err(in_order)?;
+    values::run(
+        tokens,
+        &library,
+        &mut timings,
+        |tokens, unbuilt, _timings| {
+            let mut file =
+                parser::parse_with_groups(&tokens, &|p, n| library.is_module_group(p, n))
+                    .map_err(in_order)?;
+            file.unbuilt.extend(unbuilt);
+            with_function_args(&mut file, source);
+            check::check_gpu_kernels(file, &library).map_err(in_order)
+        },
+    )
+    .map_err(in_order)
+}
+
 /// Compiles every GPU compute kernel (`for` comprehension and reduction inside
 /// `with device(gpu)` or `std.gpu.run`) reachable from `main` into SPIR-V 1.3
 /// compute shader binaries.
 pub fn emit_gpu_kernels(
     source: &[u8],
 ) -> Result<Vec<target::spirv::CompiledKernel>, Vec<diag::Error>> {
-    let tokens = lexer::lex(source).map_err(in_order)?;
-    let file = parser::parse(&tokens).map_err(in_order)?;
-    let checked = check::check_gpu_kernels(file, &check::Library::standard()).map_err(in_order)?;
+    let checked = check_gpu_kernels_from_source(source)?;
     let mut compiled = Vec::with_capacity(checked.gpu_kernels.len());
     for spec in &checked.gpu_kernels {
         let kernel = target::spirv::emit_kernel(spec).map_err(|msg| {
@@ -124,9 +142,7 @@ pub fn emit_gpu_kernels(
 pub fn emit_gpu_msl_kernels(
     source: &[u8],
 ) -> Result<Vec<target::msl::CompiledMslKernel>, Vec<diag::Error>> {
-    let tokens = lexer::lex(source).map_err(in_order)?;
-    let file = parser::parse(&tokens).map_err(in_order)?;
-    let checked = check::check_gpu_kernels(file, &check::Library::standard()).map_err(in_order)?;
+    let checked = check_gpu_kernels_from_source(source)?;
     let mut compiled = Vec::with_capacity(checked.gpu_kernels.len());
     for spec in &checked.gpu_kernels {
         let kernel = target::msl::emit_kernel(spec).map_err(|msg| {

@@ -76,11 +76,15 @@ pub fn encode_kernel_blob(
         )
     } else {
         let compiled = spirv::emit_kernel(spec)?;
-        let local = (
-            spec.local_size[0].max(1),
-            spec.local_size[1].max(1),
-            spec.local_size[2].max(1),
-        );
+        let local = if spec.gemm.is_some() {
+            (spirv::GEMM_TILE, spirv::GEMM_TILE, 1)
+        } else {
+            (
+                spec.local_size[0].max(1),
+                spec.local_size[1].max(1),
+                spec.local_size[2].max(1),
+            )
+        };
         (
             SHADER_KIND_SPIRV,
             compiled.binding_count(),

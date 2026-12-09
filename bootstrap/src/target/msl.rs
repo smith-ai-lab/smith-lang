@@ -13,8 +13,8 @@ use crate::scalar::{
 };
 
 use super::spirv::{
-    BufferBinding, DEFAULT_LOCAL_SIZE, ElementType, GraphicsPipelineSpec, KernelSpec,
-    ReductionKind, ShaderField, ShaderType, StructuredCfg, analyze_structured_cfg,
+    BufferBinding, DEFAULT_LOCAL_SIZE, ElementType, GEMM_TILE, GemmSpec, GraphicsPipelineSpec,
+    KernelSpec, ReductionKind, ShaderField, ShaderType, StructuredCfg, analyze_structured_cfg,
     find_selection_merge_acyclic,
 };
 
@@ -75,6 +75,13 @@ impl CompiledMslKernel {
     /// Threadgroup dispatch counts `(x, y, z)` for
     /// `dispatchThreadgroups:threadsPerThreadgroup:`.
     pub fn dispatch_groups(&self) -> (u32, u32, u32) {
+        if let Some(ref gemm) = self.spec.gemm {
+            return (
+                gemm.n.max(1).div_ceil(GEMM_TILE),
+                gemm.m.max(1).div_ceil(GEMM_TILE),
+                gemm.batch.max(1),
+            );
+        }
         match self.spec.reduction {
             ReductionKind::None => {
                 let lx = self.spec.local_size[0].max(1);
@@ -88,6 +95,11 @@ impl CompiledMslKernel {
     /// Threads per threadgroup `(x, y, z)` for
     /// `dispatchThreadgroups:threadsPerThreadgroup:`.
     pub fn threads_per_threadgroup(&self) -> (u32, u32, u32) {
+        if self.spec.gemm.is_some() {
+            // 4 simdgroups x 32 threads = 128 threads covering a 16x16 output tile
+            // with four 8x8 `simdgroup_float8x8` matrix accumulators.
+            return (128, 1, 1);
+        }
         match self.spec.reduction {
             ReductionKind::None => (
                 self.spec.local_size[0].max(1),
@@ -110,6 +122,7 @@ pub struct MslSummary {
     pub entry_point: String,
     pub buffer_bindings: Vec<u32>,
     pub is_reduction: bool,
+    pub is_tiled_gemm: bool,
     pub line_count: usize,
 }
 
@@ -144,6 +157,7 @@ enum MslVal {
 
 fn elem_msl_type(et: ElementType) -> Result<&'static str, String> {
     match et {
+        ElementType::F16 => Ok("half"),
         ElementType::F32 => Ok("float"),
         ElementType::I32 => Ok("int"),
         ElementType::U32 => Ok("uint"),
@@ -155,7 +169,7 @@ fn elem_msl_type(et: ElementType) -> Result<&'static str, String> {
 
 fn elem_zero_literal(et: ElementType) -> Result<&'static str, String> {
     match et {
-        ElementType::F32 => Ok("0.0f"),
+        ElementType::F16 | ElementType::F32 => Ok("0.0f"),
         ElementType::I32 => Ok("0"),
         ElementType::U32 => Ok("0u"),
         ElementType::F64 => {
@@ -194,11 +208,208 @@ fn sanitize_ident(name: &str) -> String {
     out
 }
 
-/// Emits a valid Metal Shading Language compute kernel for `spec`.
-pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
+/// Emits a 2D/batched tiled Metal `simdgroup_matrix` GEMM compute kernel:
+/// `C[b, row, col] = sum_{k=0..K} A[b, row, k] * B[b, k, col] (+ bias[col])`
+/// using 16x16 `threadgroup float` shared tiles and 4 simdgroups (128 threads)
+/// each computing an 8x8 `simdgroup_float8x8` output sub-tile, with zero-padded
+/// bounds-checked loads/stores for arbitrary non-tile-multiple shapes and `f32`
+/// accumulation for `half` (`f16`) and `float` (`f32`) buffers.
+fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<CompiledMslKernel, String> {
     let entry_point = sanitize_ident(&spec.name);
     let out_elem = spec.output.element;
     let out_elem_msl = elem_msl_type(out_elem)?;
+
+    let mut all_buffers: Vec<&BufferBinding> = spec.inputs.iter().collect();
+    all_buffers.push(&spec.output);
+    let mut buf_names: Vec<String> = Vec::with_capacity(all_buffers.len());
+    for (i, buf) in all_buffers.iter().enumerate() {
+        let _ = elem_msl_type(buf.element)?;
+        if i + 1 == all_buffers.len() {
+            buf_names.push("out_buf".to_string());
+        } else {
+            buf_names.push(format!("in_buf_{i}"));
+        }
+    }
+
+    let a_buf = &buf_names[gemm.a_input];
+    let b_buf = &buf_names[gemm.b_input];
+    let tile = GEMM_TILE;
+    let tile_elems = tile * tile;
+
+    let mut src = String::with_capacity(2048);
+    src.push_str("#include <metal_stdlib>\n");
+    src.push_str("#include <metal_simdgroup_matrix>\n");
+    src.push_str("using namespace metal;\n\n");
+
+    let _ = writeln!(src, "kernel void {entry_point}(");
+    for (i, buf) in all_buffers.iter().enumerate() {
+        let ty_str = elem_msl_type(buf.element)?;
+        let qualifier = if buf.writable {
+            "device"
+        } else {
+            "device const"
+        };
+        let _ = writeln!(
+            src,
+            "    {qualifier} {ty_str}* {} [[buffer({})]],",
+            buf_names[i], buf.binding
+        );
+    }
+    src.push_str("    uint3 tg_id [[threadgroup_position_in_grid]],\n");
+    src.push_str("    uint tid [[thread_index_in_threadgroup]],\n");
+    src.push_str("    uint sg_id [[simdgroup_index_in_threadgroup]]\n");
+    src.push_str(") {\n");
+
+    let _ = writeln!(src, "    threadgroup float tile_a[{tile_elems}];");
+    let _ = writeln!(src, "    threadgroup float tile_b[{tile_elems}];");
+    let _ = writeln!(src, "    threadgroup float tile_c[{tile_elems}];");
+    let _ = writeln!(src, "    const uint tile_row = tg_id.y * {tile}u;");
+    let _ = writeln!(src, "    const uint tile_col = tg_id.x * {tile}u;");
+    let _ = writeln!(src, "    const uint sg_row = (sg_id >> 1u) * 8u;");
+    let _ = writeln!(src, "    const uint sg_col = (sg_id & 1u) * 8u;");
+
+    if gemm.a_batch_stride > 0 {
+        let _ = writeln!(
+            src,
+            "    const uint a_base = tg_id.z * {}u;",
+            gemm.a_batch_stride
+        );
+    } else {
+        src.push_str("    const uint a_base = 0u;\n");
+    }
+    if gemm.b_batch_stride > 0 {
+        let _ = writeln!(
+            src,
+            "    const uint b_base = tg_id.z * {}u;",
+            gemm.b_batch_stride
+        );
+    } else {
+        src.push_str("    const uint b_base = 0u;\n");
+    }
+    if gemm.batch > 1 {
+        let _ = writeln!(
+            src,
+            "    const uint c_base = tg_id.z * {}u;",
+            gemm.m * gemm.n
+        );
+    } else {
+        src.push_str("    const uint c_base = 0u;\n");
+    }
+
+    src.push_str("    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n");
+    let _ = writeln!(
+        src,
+        "    for (uint k0 = 0u; k0 < {}u; k0 += {tile}u) {{",
+        gemm.k
+    );
+    let _ = writeln!(
+        src,
+        "        for (uint e = tid; e < {tile_elems}u; e += 128u) {{"
+    );
+    src.push_str("            const uint lr = e >> 4u;\n");
+    src.push_str("            const uint lc = e & 15u;\n");
+    src.push_str("            const uint r = tile_row + lr;\n");
+    src.push_str("            const uint k_a = k0 + lc;\n");
+    let a_idx = if gemm.a_trans {
+        format!("a_base + k_a * {}u + r", gemm.m)
+    } else {
+        format!("a_base + r * {}u + k_a", gemm.k)
+    };
+    let _ = writeln!(
+        src,
+        "            tile_a[e] = (r < {}u && k_a < {}u) ? float({a_buf}[{a_idx}]) : 0.0f;",
+        gemm.m, gemm.k
+    );
+    src.push_str("            const uint k_b = k0 + lr;\n");
+    src.push_str("            const uint c = tile_col + lc;\n");
+    let b_idx = if gemm.b_trans {
+        format!("b_base + c * {}u + k_b", gemm.k)
+    } else {
+        format!("b_base + k_b * {}u + c", gemm.n)
+    };
+    let _ = writeln!(
+        src,
+        "            tile_b[e] = (k_b < {}u && c < {}u) ? float({b_buf}[{b_idx}]) : 0.0f;",
+        gemm.k, gemm.n
+    );
+    src.push_str("        }\n");
+    src.push_str("        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+    src.push_str("        simdgroup_float8x8 a_frag;\n");
+    src.push_str("        simdgroup_float8x8 b_frag;\n");
+    let _ = writeln!(
+        src,
+        "        simdgroup_load(a_frag, tile_a + sg_row * {tile}u, {tile}u);"
+    );
+    let _ = writeln!(
+        src,
+        "        simdgroup_load(b_frag, tile_b + sg_col, {tile}u);"
+    );
+    src.push_str("        simdgroup_multiply_accumulate(acc, a_frag, b_frag, acc);\n");
+    let _ = writeln!(
+        src,
+        "        simdgroup_load(a_frag, tile_a + sg_row * {tile}u + 8u, {tile}u);"
+    );
+    let _ = writeln!(
+        src,
+        "        simdgroup_load(b_frag, tile_b + 8u * {tile}u + sg_col, {tile}u);"
+    );
+    src.push_str("        simdgroup_multiply_accumulate(acc, a_frag, b_frag, acc);\n");
+    src.push_str("        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+    src.push_str("    }\n");
+    let _ = writeln!(
+        src,
+        "    simdgroup_store(acc, tile_c + sg_row * {tile}u + sg_col, {tile}u);"
+    );
+    src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+    let _ = writeln!(
+        src,
+        "    for (uint e = tid; e < {tile_elems}u; e += 128u) {{"
+    );
+    src.push_str("        const uint lr = e >> 4u;\n");
+    src.push_str("        const uint lc = e & 15u;\n");
+    src.push_str("        const uint r = tile_row + lr;\n");
+    src.push_str("        const uint c = tile_col + lc;\n");
+    let _ = writeln!(src, "        if (r < {}u && c < {}u) {{", gemm.m, gemm.n);
+    src.push_str("            float val = tile_c[e];\n");
+    if let Some(bias_idx) = gemm.bias_input {
+        let bias_buf = &buf_names[bias_idx];
+        let _ = writeln!(src, "            val = val + float({bias_buf}[c]);");
+    }
+    let store_expr = if out_elem == ElementType::F16 {
+        "half(val)".to_string()
+    } else {
+        format!("{out_elem_msl}(val)")
+    };
+    let _ = writeln!(
+        src,
+        "            out_buf[c_base + r * {}u + c] = {store_expr};",
+        gemm.n
+    );
+    src.push_str("        }\n");
+    src.push_str("    }\n");
+    src.push_str("}\n");
+
+    Ok(CompiledMslKernel {
+        spec: spec.clone(),
+        entry_point,
+        source: src,
+    })
+}
+
+/// Emits a valid Metal Shading Language compute kernel for `spec`.
+pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
+    if let Some(ref gemm) = spec.gemm {
+        return emit_tiled_gemm_kernel(spec, gemm);
+    }
+    let entry_point = sanitize_ident(&spec.name);
+    let out_elem = spec.output.element;
+    let acc_elem = if out_elem == ElementType::F16 {
+        ElementType::F32
+    } else {
+        out_elem
+    };
+    let acc_elem_msl = elem_msl_type(acc_elem)?;
+    let _ = elem_msl_type(out_elem)?;
     let is_reduction = spec.reduction != ReductionKind::None;
 
     let mut all_buffers: Vec<&BufferBinding> = spec.inputs.iter().collect();
@@ -242,29 +453,33 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
         let _ = writeln!(src, "    if (gid >= {}u) {{", spec.total_elements);
         src.push_str("        return;\n");
         src.push_str("    }\n");
-        let _ = writeln!(src, "    {out_elem_msl} result_val;");
+        let _ = writeln!(src, "    {acc_elem_msl} result_val;");
         emit_scalar_body(
             &mut src,
             &spec.body,
             "gid",
             &all_buffers,
             &buf_names,
-            out_elem,
+            acc_elem,
             "result_val",
             1,
         )?;
-        src.push_str("    out_buf[gid] = result_val;\n");
+        if out_elem == ElementType::F16 {
+            src.push_str("    out_buf[gid] = half(result_val);\n");
+        } else {
+            src.push_str("    out_buf[gid] = result_val;\n");
+        }
     } else {
         let local_x = DEFAULT_LOCAL_SIZE;
-        let zero = elem_zero_literal(out_elem)?;
-        let _ = writeln!(src, "    threadgroup {out_elem_msl} shared_acc[{local_x}];");
-        let _ = writeln!(src, "    {out_elem_msl} acc = {zero};");
+        let zero = elem_zero_literal(acc_elem)?;
+        let _ = writeln!(src, "    threadgroup {acc_elem_msl} shared_acc[{local_x}];");
+        let _ = writeln!(src, "    {acc_elem_msl} acc = {zero};");
         let _ = writeln!(
             src,
             "    for (uint idx = tid; idx < {}u; idx += {local_x}u) {{",
             spec.total_elements
         );
-        let _ = writeln!(src, "        {out_elem_msl} elem_val;");
+        let _ = writeln!(src, "        {acc_elem_msl} elem_val;");
         src.push_str("        {\n");
         emit_scalar_body(
             &mut src,
@@ -272,12 +487,12 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
             "idx",
             &all_buffers,
             &buf_names,
-            out_elem,
+            acc_elem,
             "elem_val",
             3,
         )?;
         src.push_str("        }\n");
-        match out_elem {
+        match acc_elem {
             ElementType::I32 => {
                 src.push_str("        acc = int(uint(acc) + uint(elem_val));\n");
             }
@@ -294,7 +509,7 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
             local_x / 2
         );
         src.push_str("        if (tid < stride) {\n");
-        match out_elem {
+        match acc_elem {
             ElementType::I32 => {
                 src.push_str(
                     "            shared_acc[tid] = int(uint(shared_acc[tid]) + uint(shared_acc[tid + stride]));\n",
@@ -311,8 +526,8 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
         src.push_str("    }\n");
         src.push_str("    if (tid == 0u) {\n");
         if spec.reduction == ReductionKind::Mean && spec.total_elements > 0 {
-            let denom = match out_elem {
-                ElementType::F32 => format!(
+            let denom = match acc_elem {
+                ElementType::F16 | ElementType::F32 => format!(
                     "as_type<float>(0x{:08x}u)",
                     (spec.total_elements as f32).to_bits()
                 ),
@@ -320,7 +535,13 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
                 ElementType::U32 => format!("{}u", spec.total_elements),
                 ElementType::F64 => unreachable!(),
             };
-            let _ = writeln!(src, "        out_buf[0] = shared_acc[0] / {denom};");
+            if out_elem == ElementType::F16 {
+                let _ = writeln!(src, "        out_buf[0] = half(shared_acc[0] / {denom});");
+            } else {
+                let _ = writeln!(src, "        out_buf[0] = shared_acc[0] / {denom};");
+            }
+        } else if out_elem == ElementType::F16 {
+            src.push_str("        out_buf[0] = half(shared_acc[0]);\n");
         } else {
             src.push_str("        out_buf[0] = shared_acc[0];\n");
         }
@@ -1049,7 +1270,7 @@ fn sign_extend_i32(expr: &str, ir_ty: Type) -> String {
 
 fn cast_to_elem(expr: &str, ty: MslTy, elem: ElementType) -> Result<String, String> {
     match (ty, elem) {
-        (MslTy::F32, ElementType::F32) => Ok(expr.to_string()),
+        (MslTy::F32, ElementType::F16 | ElementType::F32) => Ok(expr.to_string()),
         (MslTy::U32, ElementType::U32) => Ok(expr.to_string()),
         (MslTy::U32, ElementType::I32) => Ok(format!("int({expr})")),
         (MslTy::Bool, ElementType::U32) => Ok(format!("({expr} ? 1u : 0u)")),
@@ -1531,6 +1752,7 @@ fn emit_scalar_inst(
             let buf = all_buffers[buf_idx];
             let buf_name = &buf_names[buf_idx];
             let (var_ty, load_expr) = match buf.element {
+                ElementType::F16 => (MslTy::F32, format!("float({buf_name}[{elem_idx_expr}])")),
                 ElementType::F32 => (MslTy::F32, format!("{buf_name}[{elem_idx_expr}]")),
                 ElementType::U32 => (MslTy::U32, format!("{buf_name}[{elem_idx_expr}]")),
                 ElementType::I32 => (MslTy::U32, format!("uint({buf_name}[{elem_idx_expr}])")),
@@ -1641,14 +1863,16 @@ pub fn validate_msl(source: &str) -> Result<MslSummary, String> {
 
     let has_grid = source.contains("[[thread_position_in_grid]]");
     let has_tg = source.contains("[[thread_position_in_threadgroup]]");
-    if !has_grid && !has_tg {
+    let is_tiled_gemm = source.contains("[[threadgroup_position_in_grid]]")
+        && source.contains("[[simdgroup_index_in_threadgroup]]");
+    if !has_grid && !has_tg && !is_tiled_gemm {
         return Err(
-            "MSL compute kernel missing `[[thread_position_in_grid]]` or `[[thread_position_in_threadgroup]]`"
+            "MSL compute kernel missing `[[thread_position_in_grid]]`, `[[thread_position_in_threadgroup]]`, or tiled GEMM threadgroup attributes"
                 .to_string(),
         );
     }
 
-    let is_reduction = has_tg;
+    let is_reduction = has_tg && !is_tiled_gemm;
     if is_reduction {
         if !source.contains("threadgroup ") {
             return Err("MSL reduction kernel missing `threadgroup` shared memory".to_string());
@@ -1657,6 +1881,28 @@ pub fn validate_msl(source: &str) -> Result<MslSummary, String> {
             return Err(
                 "MSL reduction kernel missing `threadgroup_barrier(mem_flags::mem_threadgroup)`"
                     .to_string(),
+            );
+        }
+    }
+    if is_tiled_gemm {
+        if !source.contains("#include <metal_simdgroup_matrix>") {
+            return Err(
+                "MSL tiled GEMM kernel missing `#include <metal_simdgroup_matrix>`".to_string(),
+            );
+        }
+        if !source.contains("simdgroup_float8x8")
+            || !source.contains("simdgroup_multiply_accumulate")
+        {
+            return Err(
+                "MSL tiled GEMM kernel missing `simdgroup_float8x8` / `simdgroup_multiply_accumulate`"
+                    .to_string(),
+            );
+        }
+        if !source.contains("threadgroup ")
+            || !source.contains("threadgroup_barrier(mem_flags::mem_threadgroup)")
+        {
+            return Err(
+                "MSL tiled GEMM kernel missing `threadgroup` shared tiles or barrier".to_string(),
             );
         }
     }
@@ -1672,6 +1918,7 @@ pub fn validate_msl(source: &str) -> Result<MslSummary, String> {
         entry_point,
         buffer_bindings,
         is_reduction,
+        is_tiled_gemm,
         line_count: source.lines().count(),
     })
 }

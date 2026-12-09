@@ -659,6 +659,7 @@ fn spirv_rejects_cyclic_kernel_body_cleanly() {
             writable: true,
         },
         reduction: ReductionKind::None,
+        gemm: None,
         body: func,
     };
 

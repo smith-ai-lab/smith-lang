@@ -360,6 +360,7 @@ fn main() <Gpu> {
             writable: true,
         },
         reduction: ReductionKind::None,
+        gemm: None,
         body: func,
     };
     let compiled = msl::emit_kernel(&spec).expect("emit sext_math MSL");
@@ -480,6 +481,7 @@ fn msl_validator_and_error_paths() {
             writable: true,
         },
         reduction: ReductionKind::None,
+        gemm: None,
         body: cyclic_fn,
     };
     let err = msl::emit_kernel(&cyclic_spec).expect_err("cyclic kernel body must be rejected");
@@ -576,6 +578,7 @@ fn msl_switch_same_target_different_phi_args_and_narrow_mask() {
             writable: true,
         },
         reduction: ReductionKind::None,
+        gemm: None,
         body: switch_fn,
     };
     let compiled = msl::emit_kernel(&switch_spec).expect("emit same_target_diff_args MSL");
@@ -682,6 +685,7 @@ fn msl_switch_same_target_different_phi_args_and_narrow_mask() {
             writable: true,
         },
         reduction: ReductionKind::None,
+        gemm: None,
         body: mask_fn,
     };
     let compiled = msl::emit_kernel(&mask_spec).expect("emit narrow_mask_and_ul MSL");
@@ -1035,9 +1039,15 @@ fn msl_matmul_matvec_and_contraction_kernels_validate() {
         "expected matvec MSL kernel to emit contraction loop:\n{}",
         kernels[1].source()
     );
+    let gemm_summary = msl::validate_msl(kernels[2].source()).expect("validate tiled GEMM MSL");
     assert!(
-        kernels[2].source().contains("while (true)"),
-        "expected matmul MSL kernel to emit contraction loop:\n{}",
+        gemm_summary.is_tiled_gemm,
+        "expected matmul MSL kernel to lower to tiled simdgroup_matrix GEMM:\n{}",
+        kernels[2].source()
+    );
+    assert!(
+        kernels[2].source().contains("simdgroup_multiply_accumulate"),
+        "expected matmul MSL kernel to emit simdgroup_multiply_accumulate:\n{}",
         kernels[2].source()
     );
 }
