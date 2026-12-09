@@ -91,7 +91,7 @@ pub(super) fn check_intrinsic<'a>(
     let named_code_list = || Ty::List(vec![Ty::Tuple(vec![Ty::Text, code_unit()])]);
 
     let arity: usize = match call.callee.as_str() {
-        "__code_call_path" | "__code_call_line" | "__code_call_column" => 0,
+        "__code_call_path" | "__code_call_line" | "__code_call_column" | "__code_call_type" => 0,
         "__code_kind"
         | "__code_label"
         | "__code_source"
@@ -125,6 +125,7 @@ pub(super) fn check_intrinsic<'a>(
         | "__code_index"
         | "__code_call"
         | "__code_for"
+        | "__code_array_type"
         | "__code_has_trait_impl"
         | "__code_fn_args_struct" => 2,
         "__code_binop"
@@ -156,7 +157,7 @@ pub(super) fn check_intrinsic<'a>(
                 0,
             )
             | ("__code_lit_float" | "__code_var" | "__code_error", 0)
-            | ("__code_field", 1)
+            | ("__code_field" | "__code_array_type", 1)
             | ("__code_struct", 0)
             | ("__code_has_trait_impl", 0)
             | ("__code_binop", 0)
@@ -165,6 +166,7 @@ pub(super) fn check_intrinsic<'a>(
             | ("__code_trait_call", 0 | 1)
             | ("__code_fn", 1) => Want::Ty(Ty::Text),
             ("__code_lit_int", 0) => Want::Ty(Ty::Int(Int::U64)),
+            ("__code_array_type", 0) => Want::Ty(nat_list()),
             ("__code_bind_tuple" | "__code_for", 0) => Want::Ty(Ty::List(vec![Ty::Text])),
             ("__code_tuple" | "__code_array", 0)
             | ("__code_index" | "__code_call", 1)
@@ -180,9 +182,11 @@ pub(super) fn check_intrinsic<'a>(
     }
 
     let ret = match call.callee.as_str() {
-        "__code_kind" | "__code_label" | "__code_source" | "__code_call_path" | "__code_type"
-        | "__code_type_kind" | "__code_type_name" | "__code_type_elem" | "__code_fn_return"
-        | "__code_fn_module" => Ty::Text,
+        "__code_kind" | "__code_label" | "__code_source" | "__code_call_path"
+        | "__code_call_type" | "__code_type" | "__code_type_kind" | "__code_type_name"
+        | "__code_type_elem" | "__code_array_type" | "__code_fn_return" | "__code_fn_module" => {
+            Ty::Text
+        }
         "__code_call_line" | "__code_call_column" => Ty::Int(Int::U64),
         "__code_has_fn_body" | "__code_has_trait_impl" => defs.bool_ty(),
         "__code_destructure_names" => Ty::List(vec![Ty::Text]),
@@ -670,12 +674,7 @@ fn comparison_op(m: &Match) -> Option<&'static str> {
         return None;
     };
     let q = c.qualifier.as_ref().map(|(q, _)| q.as_str());
-    if m.form == Form::Not
-        && m.pos == c.pos
-        && q == Some("Eq")
-        && c.callee == "eq"
-        && m.arms.len() == 2
-    {
+    if m.form == Form::Not && q == Some("Eq") && c.callee == "eq" && m.arms.len() == 2 {
         return Some("!=");
     }
     if m.form == Form::Match && q == Some("Ord") && c.callee == "compare" && m.arms.len() == 3 {
@@ -763,6 +762,20 @@ pub(super) fn evaluate_calls(defs: &Defs, checker: &Checker) -> Result<Vec<Splic
         let Some(call) = find_call_in_stmts(owner_body, site.call_pos, site.call_end) else {
             continue;
         };
+        if !is_autodiff_splice(site.callee)
+            && call.args.iter().any(|arg| {
+                !matches!(arg.value, Expr::Lambda(_))
+                    && checker.code_calls.iter().any(|other| {
+                        other.owner == site.owner
+                            && !is_autodiff_splice(other.callee)
+                            && (other.call_pos != site.call_pos || other.call_end != site.call_end)
+                            && find_call_in_expr(&arg.value, other.call_pos, other.call_end)
+                                .is_some()
+                    })
+            })
+        {
+            continue;
+        }
         let mut eval = Evaluator {
             defs,
             value_calls: &checker.value_calls,
@@ -2812,6 +2825,7 @@ fn freshen_positions(expr: &mut Expr, line: usize, counter: &mut usize) {
             }
         }
         Expr::For(f) => {
+            f.pos = next_pos(line, counter);
             f.round.pos = next_pos(line, counter);
             for s in &mut f.round.body {
                 freshen_stmt(s, line, counter);
@@ -3504,6 +3518,10 @@ impl<'a> Evaluator<'a> {
             }
             "__code_call_line" => Ok(Val::Int((pos.line % super::STEP) as i128)),
             "__code_call_column" => Ok(Val::Int(pos.col as i128)),
+            "__code_call_type" => match self.pos_types.get(&pos).cloned() {
+                Some(t) if !t.unknown() => Ok(Val::Str(self.register_type(&t))),
+                _ => Ok(Val::Str(String::new())),
+            },
             "__code_source" => {
                 let cv = self.expect_code(&c.args[0].value, env)?;
                 let text = match cv.stmts.as_slice() {
@@ -3606,6 +3624,59 @@ impl<'a> Evaluator<'a> {
                     _ => String::new(),
                 };
                 Ok(Val::Str(elem))
+            }
+            "__code_array_type" => {
+                let Val::List(dim_vals) = self.eval_expr(&c.args[0].value, env)? else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_array_type` requires a list of dimensions",
+                    )));
+                };
+                if dim_vals.is_empty() {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__code_array_type` requires at least one dimension",
+                    )));
+                }
+                let mut dims = Vec::with_capacity(dim_vals.len());
+                for dv in dim_vals {
+                    let Val::Int(n) = dv else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_array_type` dimensions must be non-negative integers",
+                        )));
+                    };
+                    if n < 0 {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__code_array_type` dimensions must be non-negative",
+                        )));
+                    }
+                    dims.push(n as u64);
+                }
+                let elem_key = self.expect_str(&c.args[1].value, env)?;
+                let elem_ty = self
+                    .type_table
+                    .get(&elem_key)
+                    .cloned()
+                    .or(match elem_key.as_str() {
+                        "f32" => Some(Ty::Float(Float::F32)),
+                        "f64" => Some(Ty::Float(Float::F64)),
+                        "str" => Some(Ty::Text),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        Control::Error(Error::new(
+                            c.pos,
+                            format!("`__code_array_type`: unknown element type `{elem_key}`"),
+                        ))
+                    })?;
+                let arr_ty = if dims.len() == 1 {
+                    Ty::Array(vec![elem_ty], dims[0])
+                } else {
+                    Ty::Matrix(vec![elem_ty], dims)
+                };
+                Ok(Val::Str(self.register_type(&arr_ty)))
             }
             "__code_type_name" => {
                 let key = self.expect_str(&c.args[0].value, env)?;
@@ -3808,18 +3879,14 @@ impl<'a> Evaluator<'a> {
                                 self.value_calls,
                             )));
                         }
-                        Expr::Index {
-                            of,
-                            index,
-                            pos: bracket,
-                        } => {
+                        Expr::Index { of, index, .. } => {
                             out.push(Val::Code(CodeVal::from_expr(
                                 (**of).clone(),
                                 self.defs,
                                 self.value_calls,
                             )));
                             match &**index {
-                                Expr::Tuple { items, pos } if pos == bracket => {
+                                Expr::Tuple { items, .. } => {
                                     for it in items {
                                         out.push(Val::Code(CodeVal::from_expr(
                                             it.clone(),
@@ -3847,11 +3914,23 @@ impl<'a> Evaluator<'a> {
                             }
                         }
                         Expr::Match(m) => {
-                            out.push(Val::Code(CodeVal::from_expr(
-                                m.of.clone(),
-                                self.defs,
-                                self.value_calls,
-                            )));
+                            if comparison_op(m).is_some()
+                                && let Expr::Call(c) = &m.of
+                            {
+                                for a in &c.args {
+                                    out.push(Val::Code(CodeVal::from_expr(
+                                        a.value.clone(),
+                                        self.defs,
+                                        self.value_calls,
+                                    )));
+                                }
+                            } else {
+                                out.push(Val::Code(CodeVal::from_expr(
+                                    m.of.clone(),
+                                    self.defs,
+                                    self.value_calls,
+                                )));
+                            }
                         }
                         Expr::Case {
                             payload: Some(p), ..
@@ -4237,6 +4316,11 @@ impl<'a> Evaluator<'a> {
                     .type_table
                     .get(&tkey)
                     .and_then(|t| self.ty_to_parser_type(t, pos))
+                    .or_else(|| {
+                        (tkey == "Nat")
+                            .then(|| self.ty_to_parser_type(&Ty::Int(Int::U64), pos))
+                            .flatten()
+                    })
                     .ok_or_else(|| {
                         Control::Error(Error::new(
                             c.pos,

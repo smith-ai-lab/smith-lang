@@ -291,13 +291,13 @@ fn build_ema_update_ty(
   if kind == "matrix" {
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
-    if dims.size == 2 {
+    if dims.size >= 2 {
       if __code_type_kind(elem_ty) == "f32" {
         mut idx_names: List[str] = []
-        r0 = ema_fresh_name(mut gen, t)
-        c0 = ema_fresh_name(mut gen, t)
-        push(mut idx_names, r0)
-        push(mut idx_names, c0)
+        loop _ in 0..dims.size {
+          idx_n = ema_fresh_name(mut gen, t)
+          push(mut idx_names, idx_n)
+        }
         te = __code_index(t, ema_idx_vars(idx_names, t))
         oe = __code_index(o, ema_idx_vars(idx_names, o))
         mut args: List[Code[()]] = []
@@ -309,26 +309,28 @@ fn build_ema_update_ty(
         push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
         return __code_var(out_name)
       }
-      rows = dims[0]
-      cols = dims[1]
-      mut row_codes: List[Code[()]] = []
-      loop r in 0..rows {
-        mut col_codes: List[Code[()]] = []
-        loop c in 0..cols {
-          mut tidxs: List[Code[()]] = []
-          push(mut tidxs, __code_lit_int(r))
-          push(mut tidxs, __code_lit_int(c))
-          te = __code_index(t, tidxs)
-          mut oidxs: List[Code[()]] = []
-          push(mut oidxs, __code_lit_int(r))
-          push(mut oidxs, __code_lit_int(c))
-          oe = __code_index(o, oidxs)
-          step_el = build_ema_update_ty(elem_ty, te, oe, decay, mut gen, fuel - 1)
-          push(mut col_codes, step_el)
+      if dims.size == 2 {
+        rows = dims[0]
+        cols = dims[1]
+        mut row_codes: List[Code[()]] = []
+        loop r in 0..rows {
+          mut col_codes: List[Code[()]] = []
+          loop c in 0..cols {
+            mut tidxs: List[Code[()]] = []
+            push(mut tidxs, __code_lit_int(r))
+            push(mut tidxs, __code_lit_int(c))
+            te = __code_index(t, tidxs)
+            mut oidxs: List[Code[()]] = []
+            push(mut oidxs, __code_lit_int(r))
+            push(mut oidxs, __code_lit_int(c))
+            oe = __code_index(o, oidxs)
+            step_el = build_ema_update_ty(elem_ty, te, oe, decay, mut gen, fuel - 1)
+            push(mut col_codes, step_el)
+          }
+          push(mut row_codes, __code_array(col_codes))
         }
-        push(mut row_codes, __code_array(col_codes))
+        return __code_array(row_codes)
       }
-      return __code_array(row_codes)
     }
   }
   if kind == "struct" {
@@ -447,4 +449,573 @@ pub fn vicreg_loss[b: Pos, d: Pos](
   cov_loss = covariance_loss(z_pred) + covariance_loss(z_target)
   inv * inv_loss + var * var_loss + cov * cov_loss
 }
+
+// A generalized N-dimensional convolution layer.
+// `W` has shape `[out_c, in_c, k_0, ..., k_{d-1}]f32` and `B` has shape `[out_c]f32`.
+pub struct Conv[W, B] {
+  pub weight: W
+  pub bias: B
+}
+
+fn nn_bounded_mul(a: Nat, b: Nat) -> Nat {
+  mut acc: Nat = 0
+  if a < 100000 and b < 100000 {
+    loop _ in 0..a {
+      if acc < 10000000000 {
+        acc = acc + b
+      }
+    }
+  }
+  acc
+}
+
+fn nn_mk_ge(a: Code[()], b: Code[()]) -> Code[()] {
+  ac: Code[Nat] = __code_cast(a)
+  bc: Code[Nat] = __code_cast(b)
+  __code_cast(code { run(ac) >= run(bc) })
+}
+
+fn nn_mk_lt(a: Code[()], b: Code[()]) -> Code[()] {
+  ac: Code[Nat] = __code_cast(a)
+  bc: Code[Nat] = __code_cast(b)
+  __code_cast(code { run(ac) < run(bc) })
+}
+
+fn nn_mk_if_f32(cond: Code[()], then_e: Code[()], else_e: Code[()]) -> Code[()] {
+  cc: Code[bool] = __code_cast(cond)
+  tc: Code[f32] = __code_cast(then_e)
+  ec: Code[f32] = __code_cast(else_e)
+  __code_cast(code { if run(cc) { run(tc) } else { run(ec) } })
+}
+
+fn conv_init_seeds(key: take Key, fan_in: Pos) -> (u64, u64, f32) {
+  (k0, k1) = split(take key)
+  s0 = bits(take k0)
+  s1 = bits(take k1)
+  fi: f32 = float(fan_in)
+  (s0, s1, sqrt(2.0 / fi))
+}
+
+fn conv_init_elem(s0: u64, s1: u64, flat: Nat, scale: f32) -> f32 {
+  lo: u64 = flat % 4294967296
+  hi: u64 = (flat / 4294967296) % 4294967296
+  w = threefry(Words(first: hi, second: lo), Words(first: s0, second: s1))
+  normal_from_bits(w.first) * scale
+}
+
+// Initializes a generalized N-dimensional `Conv[W, B]` layer deterministically
+// with Kaiming He normal weights (`std = sqrt(2 / (in_c * prod(kernel_dims)))`)
+// and zero biases.
+pub fn conv_init[W, B](key: take Code[Key]) -> Code[Conv[W, B]] {
+  ret_ty = __code_call_type()
+  if __code_type_kind(ret_ty) != "struct" or __code_type_name(ret_ty) != "Conv" {
+    return __code_cast(__code_error("`conv_init` requires an explicit `Conv[W, B]` target type"))
+  }
+  fields = __code_type_fields(ret_ty)
+  if fields.size != 2 {
+    return __code_cast(__code_error("`conv_init` requires `Conv[W, B]` with `weight` and `bias` fields"))
+  }
+  (_, w_ty) = fields[0]
+  (_, b_ty) = fields[1]
+  if __code_type_kind(w_ty) != "matrix" {
+    return __code_cast(__code_error("`conv_init`: `weight` must be `[out_c, in_c, k_0, ..., k_n]f32`"))
+  }
+  w_dims = __code_type_dims(w_ty)
+  w_elem = __code_type_elem(w_ty)
+  if w_dims.size < 3 or __code_type_kind(w_elem) != "f32" {
+    return __code_cast(__code_error("`conv_init`: `weight` must be an `f32` array of rank at least 3 (`[out_c, in_c, ...kernel...]f32`)"))
+  }
+  loop m in 0..w_dims.size {
+    if w_dims[m] == 0 {
+      return __code_cast(__code_error("`conv_init`: all `weight` dimensions must be positive"))
+    }
+  }
+  if __code_type_kind(b_ty) != "array" {
+    return __code_cast(__code_error("`conv_init`: `bias` must be `[out_c]f32`"))
+  }
+  b_dims = __code_type_dims(b_ty)
+  b_elem = __code_type_elem(b_ty)
+  if b_dims.size != 1 or __code_type_kind(b_elem) != "f32" {
+    return __code_cast(__code_error("`conv_init`: `bias` must be `[out_c]f32`"))
+  }
+  if b_dims[0] != w_dims[0] {
+    return __code_cast(__code_error("`conv_init`: `bias` length must match `weight` output channels"))
+  }
+
+  mut fan_in: Nat = w_dims[1]
+  loop m in 2..w_dims.size {
+    fan_in = nn_bounded_mul(fan_in, w_dims[m])
+  }
+  if fan_in == 0 {
+    return __code_cast(__code_error("`conv_init`: kernel fan-in must be positive"))
+  }
+
+  kc = __code_cast(key)
+  mut gen = EmaGen(next_tmp: 0, binds: [])
+  s0_name = ema_fresh_name(mut gen, kc)
+  s1_name = ema_fresh_name(mut gen, kc)
+  sc_name = ema_fresh_name(mut gen, kc)
+  mut seed_names: List[str] = []
+  push(mut seed_names, s0_name)
+  push(mut seed_names, s1_name)
+  push(mut seed_names, sc_name)
+  fi_code: Code[Pos] = __code_cast(__code_lit_int(fan_in))
+  seeds_rhs = __code_cast(code {
+    __conv_key = run(key)
+    conv_init_seeds(take __conv_key, run(fi_code))
+  })
+  push(mut gen.binds, .tuple((seed_names, seeds_rhs)))
+
+  mut idx_names: List[str] = []
+  loop _ in 0..w_dims.size {
+    iname = ema_fresh_name(mut gen, kc)
+    push(mut idx_names, iname)
+  }
+  mut flat_expr = if idx_names.size > 0 { __code_var(idx_names[0]) } else { __code_lit_int(0) }
+  loop m in 1..w_dims.size {
+    if m < idx_names.size {
+      scaled = __code_binop("*", flat_expr, __code_lit_int(w_dims[m]))
+      flat_expr = __code_binop("+", scaled, __code_var(idx_names[m]))
+    }
+  }
+  mut elem_args: List[Code[()]] = []
+  push(mut elem_args, __code_var(s0_name))
+  push(mut elem_args, __code_var(s1_name))
+  push(mut elem_args, flat_expr)
+  push(mut elem_args, __code_var(sc_name))
+  w_body = __code_call(__code_cast(code { conv_init_elem }), elem_args)
+  w_name = ema_fresh_name(mut gen, kc)
+  push(mut gen.binds, .typed((w_name, w_ty, __code_for(idx_names, w_body))))
+
+  mut b_idxs: List[str] = []
+  b_idx0 = ema_fresh_name(mut gen, kc)
+  push(mut b_idxs, b_idx0)
+  b_name = ema_fresh_name(mut gen, kc)
+  push(mut gen.binds, .typed((b_name, b_ty, __code_for(b_idxs, __code_lit_float("0.0")))))
+
+  w_c: Code[W] = __code_cast(__code_var(w_name))
+  b_c: Code[B] = __code_cast(__code_var(b_name))
+  res = __code_cast(code { Conv(weight: run(w_c), bias: run(b_c)) })
+  __code_cast(ema_wrap_binds(gen.binds, res))
+}
+
+// Generalized N-dimensional convolution for 1D audio `[T, in_c]f32`,
+// 2D images `[H, W, in_c]f32`, 3D video `[T, H, W, in_c]f32`, or any N-D.
+// `layer.weight` has shape `[out_c, in_c, k_0, ..., k_{d-1}]f32`,
+// `layer.bias` has shape `[out_c]f32`, and the output has shape
+// `[o_0, ..., o_{d-1}, out_c]f32` where `o_m = (s_m + 2 * pad - k_m) / stride + 1`.
+pub fn conv[W, B, X, Out](
+  layer: Code[Conv[W, B]],
+  input: Code[X];
+  stride: Pos = 1,
+  pad: Nat = 0,
+) -> Code[Out] {
+  lc = __code_cast(layer)
+  xc = __code_cast(input)
+  l_ty = __code_type(lc)
+  x_ty = __code_type(xc)
+
+  if __code_type_kind(l_ty) != "struct" or __code_type_name(l_ty) != "Conv" {
+    return __code_cast(__code_error("`conv`: first argument must be `Conv[W, B]`"))
+  }
+  fields = __code_type_fields(l_ty)
+  if fields.size != 2 {
+    return __code_cast(__code_error("`conv`: `Conv[W, B]` must have `weight` and `bias` fields"))
+  }
+  (_, w_ty) = fields[0]
+  (_, b_ty) = fields[1]
+
+  if __code_type_kind(w_ty) != "matrix" {
+    return __code_cast(__code_error("`conv`: `weight` must be `[out_c, in_c, k_0, ..., k_n]f32`"))
+  }
+  w_dims = __code_type_dims(w_ty)
+  w_elem = __code_type_elem(w_ty)
+  if w_dims.size < 3 or __code_type_kind(w_elem) != "f32" {
+    return __code_cast(__code_error("`conv`: `weight` must be an `f32` array of rank at least 3"))
+  }
+  spatial_rank = w_dims.size - 2
+  out_c = w_dims[0]
+  in_c = w_dims[1]
+  if out_c == 0 or in_c == 0 {
+    return __code_cast(__code_error("`conv`: channel dimensions must be positive"))
+  }
+
+  if __code_type_kind(b_ty) != "array" {
+    return __code_cast(__code_error("`conv`: `bias` must be `[out_c]f32`"))
+  }
+  b_dims = __code_type_dims(b_ty)
+  b_elem = __code_type_elem(b_ty)
+  if b_dims.size != 1 or __code_type_kind(b_elem) != "f32" {
+    return __code_cast(__code_error("`conv`: `bias` must be `[out_c]f32`"))
+  }
+  if b_dims[0] != out_c {
+    return __code_cast(__code_error("`conv`: `bias` length does not match `weight` output channels"))
+  }
+
+  if __code_type_kind(x_ty) != "matrix" {
+    return __code_cast(__code_error("`conv`: `input` must be `[s_0, ..., s_n, in_c]f32`"))
+  }
+  x_dims = __code_type_dims(x_ty)
+  x_elem = __code_type_elem(x_ty)
+  if __code_type_kind(x_elem) != "f32" {
+    return __code_cast(__code_error("`conv`: `input` elements must be `f32`"))
+  }
+  if x_dims.size != spatial_rank + 1 {
+    return __code_cast(__code_error("`conv`: `input` spatial rank does not match `weight` kernel rank"))
+  }
+  if x_dims[spatial_rank] != in_c {
+    return __code_cast(__code_error("`conv`: `input` channel count does not match `weight` input channels"))
+  }
+  if pad > 100000000 {
+    return __code_cast(__code_error("`conv`: `pad` is too large"))
+  }
+
+  mut out_dims: List[Nat] = []
+  mut pad_dims: List[Nat] = []
+  loop m in 0..spatial_rank {
+    s_m = x_dims[m]
+    k_m = w_dims[2 + m]
+    if s_m == 0 or k_m == 0 {
+      return __code_cast(__code_error("`conv`: spatial and kernel dimensions must be positive"))
+    }
+    if s_m > 100000000 {
+      return __code_cast(__code_error("`conv`: spatial dimension is too large"))
+    }
+    padded_m: Nat = s_m + 2 * pad
+    if padded_m < k_m {
+      return __code_cast(__code_error("`conv`: kernel size exceeds padded input size"))
+    }
+    out_m: Nat = (padded_m - k_m) / stride + 1
+    push(mut out_dims, out_m)
+    push(mut pad_dims, padded_m)
+  }
+  push(mut out_dims, out_c)
+  push(mut pad_dims, in_c)
+
+  out_ty = __code_array_type(out_dims, w_elem)
+
+  mut gen = EmaGen(next_tmp: 0, binds: [])
+  lname = ema_fresh_name(mut gen, lc)
+  xname = ema_fresh_name(mut gen, xc)
+  wname = ema_fresh_name(mut gen, lc)
+  bname = ema_fresh_name(mut gen, lc)
+  push(mut gen.binds, .single((lname, lc)))
+  push(mut gen.binds, .single((xname, xc)))
+  push(mut gen.binds, .single((wname, __code_field(__code_var(lname), "weight"))))
+  push(mut gen.binds, .single((bname, __code_field(__code_var(lname), "bias"))))
+
+  mut src_name = xname
+  if pad > 0 {
+    pad_ty = __code_array_type(pad_dims, w_elem)
+    mut p_idxs: List[str] = []
+    mut d_names: List[str] = []
+    loop _ in 0..spatial_rank {
+      pi = ema_fresh_name(mut gen, xc)
+      di = ema_fresh_name(mut gen, xc)
+      push(mut p_idxs, pi)
+      push(mut d_names, di)
+    }
+    pc_name = ema_fresh_name(mut gen, xc)
+    push(mut p_idxs, pc_name)
+
+    mut read_idxs: List[Code[()]] = []
+    loop m in 0..spatial_rank {
+      if m < d_names.size {
+        push(mut read_idxs, __code_var(d_names[m]))
+      }
+    }
+    push(mut read_idxs, __code_var(pc_name))
+    mut pad_body = __code_index(__code_var(xname), read_idxs)
+
+    loop rev in 0..spatial_rank {
+      m = spatial_rank - 1 - rev
+      if m < p_idxs.size and m < d_names.size {
+        s_m = x_dims[m]
+        hi: Nat = if s_m <= 100000000 { s_m + pad } else { s_m }
+        pv = __code_var(p_idxs[m])
+        sub_expr = __code_binop("-", pv, __code_lit_int(pad))
+        pad_body = __code_bind_typed(d_names[m], "Nat", sub_expr, pad_body)
+        cond_hi = nn_mk_lt(pv, __code_lit_int(hi))
+        pad_body = nn_mk_if_f32(cond_hi, pad_body, __code_lit_float("0.0"))
+        cond_lo = nn_mk_ge(pv, __code_lit_int(pad))
+        pad_body = nn_mk_if_f32(cond_lo, pad_body, __code_lit_float("0.0"))
+      }
+    }
+    pname = ema_fresh_name(mut gen, xc)
+    push(mut gen.binds, .typed((pname, pad_ty, __code_for(p_idxs, pad_body))))
+    src_name = pname
+  }
+
+  mut out_idxs: List[str] = []
+  loop _ in 0..spatial_rank {
+    oi = ema_fresh_name(mut gen, xc)
+    push(mut out_idxs, oi)
+  }
+  oc_name = ema_fresh_name(mut gen, xc)
+  push(mut out_idxs, oc_name)
+
+  mut red_idxs: List[str] = []
+  ic_name = ema_fresh_name(mut gen, xc)
+  push(mut red_idxs, ic_name)
+  mut k_names: List[str] = []
+  loop _ in 0..spatial_rank {
+    kn = ema_fresh_name(mut gen, xc)
+    push(mut k_names, kn)
+    push(mut red_idxs, kn)
+  }
+
+  mut w_idx_codes: List[Code[()]] = []
+  push(mut w_idx_codes, __code_var(oc_name))
+  push(mut w_idx_codes, __code_var(ic_name))
+  loop m in 0..spatial_rank {
+    if m < k_names.size {
+      push(mut w_idx_codes, __code_var(k_names[m]))
+    }
+  }
+  w_elem_code = __code_index(__code_var(wname), w_idx_codes)
+
+  mut x_idx_codes: List[Code[()]] = []
+  loop m in 0..spatial_rank {
+    if m < out_idxs.size and m < k_names.size {
+      ov = __code_var(out_idxs[m])
+      kv = __code_var(k_names[m])
+      base_pos = if stride == 1 { ov } else { __code_binop("*", ov, __code_lit_int(stride)) }
+      push(mut x_idx_codes, __code_binop("+", base_pos, kv))
+    }
+  }
+  push(mut x_idx_codes, __code_var(ic_name))
+  x_elem_code = __code_index(__code_var(src_name), x_idx_codes)
+
+  prod_code = __code_binop("*", w_elem_code, x_elem_code)
+  red_for = __code_for(red_idxs, prod_code)
+  mut sum_args: List[Code[()]] = []
+  push(mut sum_args, red_for)
+  sum_code = __code_call(__code_var("sum"), sum_args)
+
+  mut b_idx_codes: List[Code[()]] = []
+  push(mut b_idx_codes, __code_var(oc_name))
+  b_elem_code = __code_index(__code_var(bname), b_idx_codes)
+  out_body = __code_binop("+", sum_code, b_elem_code)
+
+  out_name = ema_fresh_name(mut gen, xc)
+  push(mut gen.binds, .typed((out_name, out_ty, __code_for(out_idxs, out_body))))
+  __code_cast(ema_wrap_binds(gen.binds, __code_var(out_name)))
+}
+
+// Generalized N-dimensional patchify turning `[s_0, ..., s_{d-1}, C]f32`
+// into `[prod(s_m / patch), patch^d * C]f32` (1D audio chunks, 2D image
+// patches, 3D video tubelets, or any N-D).
+pub fn patchify[X, Out](x: Code[X], patch: Pos) -> Code[Out] {
+  xc = __code_cast(x)
+  x_ty = __code_type(xc)
+  if __code_type_kind(x_ty) != "matrix" {
+    return __code_cast(__code_error("`patchify`: input must be `[s_0, ..., s_n, C]f32`"))
+  }
+  x_dims = __code_type_dims(x_ty)
+  x_elem = __code_type_elem(x_ty)
+  if x_dims.size < 2 or __code_type_kind(x_elem) != "f32" {
+    return __code_cast(__code_error("`patchify`: input must be an `f32` array of rank at least 2"))
+  }
+  spatial_rank = x_dims.size - 1
+  channels = x_dims[spatial_rank]
+  if channels == 0 {
+    return __code_cast(__code_error("`patchify`: channel count must be positive"))
+  }
+
+  mut g_dims: List[Nat] = []
+  mut num_patches: Nat = 1
+  mut patch_dim: Nat = channels
+  loop m in 0..spatial_rank {
+    s_m = x_dims[m]
+    if s_m == 0 {
+      return __code_cast(__code_error("`patchify`: spatial dimensions must be positive"))
+    }
+    if s_m % patch != 0 {
+      return __code_cast(__code_error("`patchify`: spatial dimension is not divisible by patch size"))
+    }
+    g_m = s_m / patch
+    push(mut g_dims, g_m)
+    num_patches = nn_bounded_mul(num_patches, g_m)
+    patch_dim = nn_bounded_mul(patch_dim, patch)
+  }
+
+  mut g_strides: List[Nat] = []
+  mut p_strides: List[Nat] = []
+  loop m in 0..spatial_rank {
+    mut gs: Nat = 1
+    mut ps: Nat = channels
+    loop j in (m + 1)..spatial_rank {
+      if j < g_dims.size {
+        gs = nn_bounded_mul(gs, g_dims[j])
+      }
+      ps = nn_bounded_mul(ps, patch)
+    }
+    push(mut g_strides, gs)
+    push(mut p_strides, ps)
+  }
+
+  mut out_dims: List[Nat] = []
+  push(mut out_dims, num_patches)
+  push(mut out_dims, patch_dim)
+  out_ty = __code_array_type(out_dims, x_elem)
+
+  mut gen = EmaGen(next_tmp: 0, binds: [])
+  xname = ema_fresh_name(mut gen, xc)
+  push(mut gen.binds, .single((xname, xc)))
+
+  n_name = ema_fresh_name(mut gen, xc)
+  q_name = ema_fresh_name(mut gen, xc)
+  mut out_idxs: List[str] = []
+  push(mut out_idxs, n_name)
+  push(mut out_idxs, q_name)
+
+  nv = __code_var(n_name)
+  qv = __code_var(q_name)
+  mut read_idxs: List[Code[()]] = []
+  loop m in 0..spatial_rank {
+    if m < g_dims.size and m < g_strides.size and m < p_strides.size {
+      g_m = g_dims[m]
+      gs = g_strides[m]
+      ps = p_strides[m]
+      b_m = if spatial_rank == 1 {
+        nv
+      } else if gs == 1 {
+        __code_binop("%", nv, __code_lit_int(g_m))
+      } else if m == 0 {
+        __code_binop("/", nv, __code_lit_int(gs))
+      } else {
+        __code_binop("%", __code_binop("/", nv, __code_lit_int(gs)), __code_lit_int(g_m))
+      }
+      r_m = if ps == 1 {
+        __code_binop("%", qv, __code_lit_int(patch))
+      } else {
+        __code_binop("%", __code_binop("/", qv, __code_lit_int(ps)), __code_lit_int(patch))
+      }
+      i_m = if patch == 1 {
+        b_m
+      } else {
+        __code_binop("+", __code_binop("*", b_m, __code_lit_int(patch)), r_m)
+      }
+      push(mut read_idxs, i_m)
+    }
+  }
+  c_expr = if channels == 1 {
+    __code_lit_int(0)
+  } else {
+    __code_binop("%", qv, __code_lit_int(channels))
+  }
+  push(mut read_idxs, c_expr)
+
+  body = __code_index(__code_var(xname), read_idxs)
+  out_name = ema_fresh_name(mut gen, xc)
+  push(mut gen.binds, .typed((out_name, out_ty, __code_for(out_idxs, body))))
+  __code_cast(ema_wrap_binds(gen.binds, __code_var(out_name)))
+}
+
+// Generalized N-dimensional inverse of `patchify`, reconstructing
+// `[s_0, ..., s_{d-1}, C]f32` from `[prod(s_m / patch), patch^d * C]f32`
+// using the expected target array type.
+pub fn unpatchify[P, Out](patches: Code[P], patch: Pos) -> Code[Out] {
+  pc = __code_cast(patches)
+  p_ty = __code_type(pc)
+  out_ty = __code_call_type()
+
+  if __code_type_kind(out_ty) != "matrix" {
+    return __code_cast(__code_error("`unpatchify` requires an explicit target type `[s_0, ..., s_n, C]f32`"))
+  }
+  out_dims = __code_type_dims(out_ty)
+  out_elem = __code_type_elem(out_ty)
+  if out_dims.size < 2 or __code_type_kind(out_elem) != "f32" {
+    return __code_cast(__code_error("`unpatchify`: target type must be an `f32` array of rank at least 2"))
+  }
+  if __code_type_kind(p_ty) != "matrix" {
+    return __code_cast(__code_error("`unpatchify`: `patches` must be `[N, P]f32`"))
+  }
+  p_dims = __code_type_dims(p_ty)
+  p_elem = __code_type_elem(p_ty)
+  if p_dims.size != 2 or __code_type_kind(p_elem) != "f32" {
+    return __code_cast(__code_error("`unpatchify`: `patches` must be a 2D `[N, P]f32` array"))
+  }
+
+  spatial_rank = out_dims.size - 1
+  channels = out_dims[spatial_rank]
+  if channels == 0 {
+    return __code_cast(__code_error("`unpatchify`: channel count must be positive"))
+  }
+
+  mut g_dims: List[Nat] = []
+  mut expected_n: Nat = 1
+  mut expected_p: Nat = channels
+  loop m in 0..spatial_rank {
+    s_m = out_dims[m]
+    if s_m == 0 {
+      return __code_cast(__code_error("`unpatchify`: target spatial dimensions must be positive"))
+    }
+    if s_m % patch != 0 {
+      return __code_cast(__code_error("`unpatchify`: target spatial dimension is not divisible by patch size"))
+    }
+    g_m = s_m / patch
+    push(mut g_dims, g_m)
+    expected_n = nn_bounded_mul(expected_n, g_m)
+    expected_p = nn_bounded_mul(expected_p, patch)
+  }
+  if p_dims[0] != expected_n or p_dims[1] != expected_p {
+    return __code_cast(__code_error("`unpatchify`: `patches` shape does not match target shape and patch size"))
+  }
+
+  mut g_strides: List[Nat] = []
+  mut p_strides: List[Nat] = []
+  loop m in 0..spatial_rank {
+    mut gs: Nat = 1
+    mut ps: Nat = channels
+    loop j in (m + 1)..spatial_rank {
+      if j < g_dims.size {
+        gs = nn_bounded_mul(gs, g_dims[j])
+      }
+      ps = nn_bounded_mul(ps, patch)
+    }
+    push(mut g_strides, gs)
+    push(mut p_strides, ps)
+  }
+
+  mut gen = EmaGen(next_tmp: 0, binds: [])
+  pname = ema_fresh_name(mut gen, pc)
+  push(mut gen.binds, .single((pname, pc)))
+
+  mut out_idxs: List[str] = []
+  loop _ in 0..spatial_rank {
+    oi = ema_fresh_name(mut gen, pc)
+    push(mut out_idxs, oi)
+  }
+  c_name = ema_fresh_name(mut gen, pc)
+  push(mut out_idxs, c_name)
+
+  mut n_expr = __code_lit_int(0)
+  mut q_expr = __code_var(c_name)
+  loop m in 0..spatial_rank {
+    if m < out_idxs.size and m < g_strides.size and m < p_strides.size {
+      iv = __code_var(out_idxs[m])
+      gs = g_strides[m]
+      ps = p_strides[m]
+      b_m = if patch == 1 { iv } else { __code_binop("/", iv, __code_lit_int(patch)) }
+      n_term = if gs == 1 { b_m } else { __code_binop("*", b_m, __code_lit_int(gs)) }
+      n_expr = if m == 0 { n_term } else { __code_binop("+", n_expr, n_term) }
+      if patch > 1 {
+        r_m = __code_binop("%", iv, __code_lit_int(patch))
+        q_term = if ps == 1 { r_m } else { __code_binop("*", r_m, __code_lit_int(ps)) }
+        q_expr = __code_binop("+", q_term, q_expr)
+      }
+    }
+  }
+
+  mut read_idxs: List[Code[()]] = []
+  push(mut read_idxs, n_expr)
+  push(mut read_idxs, q_expr)
+  body = __code_index(__code_var(pname), read_idxs)
+
+  out_name = ema_fresh_name(mut gen, pc)
+  push(mut gen.binds, .typed((out_name, out_ty, __code_for(out_idxs, body))))
+  __code_cast(ema_wrap_binds(gen.binds, __code_var(out_name)))
+}
+
 

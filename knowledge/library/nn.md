@@ -9,6 +9,7 @@ built:
   - "Activations `relu`, `sigmoid`, `silu`, `tanh`, `gelu`, `softmax`, and `log_softmax`"
   - "Losses `mse`, `cross_entropy`, `one_hot`, `variance_loss`, `covariance_loss`, and `vicreg_loss`"
   - "Whole-struct exponential moving average `ema_update[M]` via `Code[T]` for JEPA/V-JEPA target encoders"
+  - "Generalized N-dimensional `Conv[W, B]`, `conv_init`, `conv` (with `stride` and `pad`), `patchify`, and `unpatchify` for 1D audio, 2D images, 3D video tubelets, or any N-D"
 ---
 
 # Neural networks
@@ -51,6 +52,12 @@ Scalar activations (`relu`, `sigmoid`, `silu`, `tanh`, `gelu`) apply to `f32` va
 
 `variance_loss(z; gamma, eps)` penalizes collapsed feature dimensions via the mean hinge `relu(gamma - sqrt(var(z[:, j]) + eps))`. `covariance_loss(z)` penalizes correlated feature dimensions via the sum of squared off-diagonal covariance entries divided by `d`. `vicreg_loss(z_pred, z_target; inv, var, cov)` combines invariance MSE with variance and covariance regularization.
 
+## N-dimensional convolution and patchification
+
+`Conv[W, B]` holds a weight tensor `weight: W` of shape `[out_c, in_c, k_0, ..., k_{d-1}]f32` and a bias vector `bias: B` of shape `[out_c]f32`, serving 1D audio (`[T, in_c]f32`), 2D images (`[H, W, in_c]f32`), 3D video (`[T, H, W, in_c]f32`), or any higher spatial rank with a single API. `conv_init(take key)` initializes `Conv[W, B]` deterministically with Kaiming He normal scaling (`sqrt(2 / (in_c * prod(k_m)))`) and zero biases. `conv(layer, input; stride, pad)` validates all shapes at compile time via [`Code[T]`](../language/code.md) and emits a pure, differentiable, GPU-safe `for` expression producing `[o_0, ..., o_{d-1}, out_c]f32` where `o_m = (s_m + 2 * pad - k_m) / stride + 1`.
+
+`patchify(x, patch)` reshapes any `[s_0, ..., s_{d-1}, C]f32` tensor (with every `s_m` divisible by `patch`) into `[prod(s_m / patch), patch^d * C]f32` patches (1D audio chunks, 2D image patches, 3D video tubelets). `unpatchify(patches, patch)` is its exact inverse, reconstructing `[s_0, ..., s_{d-1}, C]f32` from the expected target type.
+
 ## What it holds
 
 | Name | Signature | Gives |
@@ -78,3 +85,8 @@ Scalar activations (`relu`, `sigmoid`, `silu`, `tanh`, `gelu`) apply to `f32` va
 | `variance_loss` | `fn variance_loss[b: Pos, d: Pos](z: [b, d]f32; gamma: f32 = 1.0, eps: f32 = 0.0001) -> f32` | VICReg variance hinge loss across feature dimensions |
 | `covariance_loss` | `fn covariance_loss[b: Pos, d: Pos](z: [b, d]f32) -> f32` | VICReg off-diagonal covariance penalty divided by `d` |
 | `vicreg_loss` | `fn vicreg_loss[b: Pos, d: Pos](z_pred: [b, d]f32, z_target: [b, d]f32; inv: f32 = 25.0, var: f32 = 25.0, cov: f32 = 1.0) -> f32` | Full VICReg invariance, variance, and covariance loss |
+| `Conv` | `struct Conv[W, B] { pub weight: W, pub bias: B }` | Generalized N-dimensional convolution layer |
+| `conv_init` | `fn conv_init[W, B](key: take Code[Key]) -> Code[Conv[W, B]]` | Deterministic Kaiming He init for N-D `Conv[W, B]` with zero bias |
+| `conv` | `fn conv[W, B, X, Out](layer: Code[Conv[W, B]], input: Code[X]; stride: Pos = 1, pad: Nat = 0) -> Code[Out]` | Generalized N-dimensional convolution with compile-time shape checking |
+| `patchify` | `fn patchify[X, Out](x: Code[X], patch: Pos) -> Code[Out]` | Generalized N-D tensor to `[N, P]f32` patch sequence |
+| `unpatchify` | `fn unpatchify[P, Out](patches: Code[P], patch: Pos) -> Code[Out]` | Exact inverse of `patchify` into target `[s_0, ..., s_{d-1}, C]f32` shape |
