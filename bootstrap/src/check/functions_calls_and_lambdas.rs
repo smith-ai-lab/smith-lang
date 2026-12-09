@@ -2030,12 +2030,25 @@ impl<'a> Checker<'a> {
             self.contract_call(body, call, &defs.file.functions[f], sig);
             self.check_compound_proof_args(body, call, &defs.file.functions[f], sig);
             self.call_decreases(body, call, f, sig);
-            // A division that wraps is of a divisor that is not zero.
+            // A division that wraps is of a divisor that is not zero, and never on `Secret`.
             if matches!(written_name(name), "wrapping_div" | "wrapping_rem")
                 && of_std(defs.file.functions[f].pos)
                 && self.errors.len() == refused_errors
             {
-                self.wrapping_division(body, call, sig);
+                let ty = sig
+                    .params
+                    .first()
+                    .map(|(_, t)| t.solved(&sol))
+                    .unwrap_or(Ty::Unknown);
+                self.wrapping_division(body, call, sig, &ty);
+            }
+            if matches!(
+                written_name(name),
+                "saturating_add" | "saturating_sub" | "saturating_mul" | "is_zero"
+            ) && of_std(defs.file.functions[f].pos)
+                && self.errors.len() == refused_errors
+            {
+                self.check_std_secret_call(body, call, sig, &sol);
             }
             let gives = sig.gives.solved(&sol);
             if gives_back && self.kept_mistake(body, call, &defs.file.functions[f], &gives) {

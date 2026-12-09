@@ -3428,7 +3428,7 @@ impl<'a> Checker<'a> {
                 if matches!(function, "wrapping_div" | "wrapping_rem")
                     && self.errors.len() == mistakes
                 {
-                    self.wrapping_division(body, call, sig);
+                    self.wrapping_division(body, call, sig, &all[0]);
                 }
                 if !defs.file.traits[k].functions[fi].requires.is_empty()
                     && self.errors.len() == mistakes

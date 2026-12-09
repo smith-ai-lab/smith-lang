@@ -1338,7 +1338,12 @@ fn can_lower_mask(
         return false;
     }
     match f.blocks[header].instructions[i].op {
-        Op::Compare { a, b, .. } => {
+        Op::Compare {
+            a,
+            b,
+            secret: false,
+            ..
+        } => {
             f.types[a.0] == Type::Int(Bits::B8)
                 && f.types[b.0] == Type::Int(Bits::B8)
                 && can_lower_byte(
