@@ -45,8 +45,8 @@ pub const ONCE: &[Test] = &[
         a_pos_is_a_number_above_zero_and_zero_is_refused_where_it_is_written,
     ),
     (
-        "a_list_of_parameters_that_has_a_type_beside_a_number_is_refused_as_not_built",
-        a_list_of_parameters_that_has_a_type_beside_a_number_is_refused_as_not_built,
+        "a_list_of_parameters_may_mix_types_and_whole_numbers",
+        a_list_of_parameters_may_mix_types_and_whole_numbers,
     ),
     (
         "a_number_below_zero_is_refused_as_not_a_nat_and_not_as_one_that_is_not_written_out",
@@ -246,15 +246,22 @@ fn a_pos_is_a_number_above_zero_and_zero_is_refused_where_it_is_written() {
     });
 }
 
-/// A list that holds a type and a number is not built, and is refused with
-/// that said.
-fn a_list_of_parameters_that_has_a_type_beside_a_number_is_refused_as_not_built() {
+/// A list of parameters may mix whole numbers and types; callers write the
+/// whole number in brackets and let inferred type parameters be solved.
+fn a_list_of_parameters_may_mix_types_and_whole_numbers() {
     let source = with_header(
+        "struct Pair[n: Pos, T] { item: T }\n\nfn pick[n: Pos, T](x: take T) -> Pair[n, T] { Pair[n](item: x) }\n\nfn main() <Console, Alloc> {\n  p = pick[3](42)\n  print(\"{p.item}\")\n}\n"
+            .to_string(),
+    );
+    if let Err(errors) = check(source.as_bytes()) {
+        panic!("expected mixed params to compile, got {errors:?}\nfor:\n{source}");
+    }
+    let missing = with_header(
         "fn pick[T, n: Nat](x: T) -> T { x }\n\nfn main() <Console, Alloc> {\n  print(\"{pick(1)}\")\n}\n"
             .to_string(),
     );
-    let errors = check(source.as_bytes()).expect_err("a type and a number in one list");
-    assert!(errors.iter().any(|e| e.unbuilt), "{errors:?}");
+    let errors = check(missing.as_bytes()).expect_err("missing whole number n");
+    assert!(errors.iter().any(|e| e.message.contains("`n`")), "{errors:?}");
 }
 
 /// An error found in the copy of an item is at the place the item is written,
