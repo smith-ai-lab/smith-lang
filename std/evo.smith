@@ -1,0 +1,829 @@
+use std.bits (bit_and, shift_right)
+use std.float (cos, ln, sqrt)
+use std.list (push)
+use std.random (Key, Words, bits, split, threefry)
+
+// Box-Muller transform turning 64 random bits into a standard normal `f32`,
+// matching `std.random.standard_normal`.
+fn normal_from_bits(b: u64) -> f32 {
+  first: f32 = float(shift_right(b, 40) + 1) / 16777216.0
+  second: f32 = float(bit_and(shift_right(b, 16), 0xFFFFFF)) / 16777216.0
+  sqrt(-2.0 * ln(first)) * cos(6.2831855 * second)
+}
+
+// Uniform `[0, 1)` sample from 64 random bits, matching `std.random.uniform`.
+fn uniform_from_bits(b: u64) -> f32 {
+  float(shift_right(b, 40)) / 16777216.0
+}
+
+// Extracts two independent 64-bit words from a `Key`, consuming it once.
+fn evo_key_words(key: take Key) -> Words {
+  (k0, k1) = split(take key)
+  Words(first: bits(take k0), second: bits(take k1))
+}
+
+// Derives a field-specific `Words` key from a base `Words` and a field tag.
+fn evo_derive_words(kw: Words, tag: Nat) -> Words {
+  tu: u64 = tag % 4294967296
+  threefry(Words(first: tu, second: 0x9E3779B97F4A7C15), kw)
+}
+
+// Folds an additional N-D array index into a 64-bit counter.
+fn evo_fold_idx(acc: u64, idx: Nat, kw: Words) -> u64 {
+  iu: u64 = idx % 4294967296
+  threefry(Words(first: acc, second: iu), kw).first
+}
+
+// Scalar leaf helpers called by generated whole-struct evolutionary updates.
+fn evo_lerp_leaf_f32(a: f32, b: f32, ratio: f32) -> f32 {
+  (1.0 - ratio) * a + ratio * b
+}
+
+fn evo_uniform_from_words(a: f32, b: f32, w: Words) -> f32 {
+  if w.first % 2 == 0 { a } else { b }
+}
+
+fn evo_uniform_leaf_0d(a: f32, b: f32, kw: Words) -> f32 {
+  evo_uniform_from_words(a, b, threefry(Words(first: 0, second: 0), kw))
+}
+
+fn evo_uniform_leaf_1d(a: f32, b: f32, kw: Words, i: Nat) -> f32 {
+  iu: u64 = i % 4294967296
+  evo_uniform_from_words(a, b, threefry(Words(first: iu, second: 0), kw))
+}
+
+fn evo_uniform_leaf_2d(a: f32, b: f32, kw: Words, r: Nat, c: Nat) -> f32 {
+  ru: u64 = r % 4294967296
+  cu: u64 = c % 4294967296
+  evo_uniform_from_words(a, b, threefry(Words(first: ru, second: cu), kw))
+}
+
+fn evo_uniform_leaf_nd(a: f32, b: f32, kw: Words, counter: u64) -> f32 {
+  evo_uniform_from_words(a, b, threefry(Words(first: counter, second: 0), kw))
+}
+
+fn evo_mutate_from_words(x: f32, rate: f32, scale: f32, w: Words) -> f32 {
+  if uniform_from_bits(w.first) < rate {
+    x + normal_from_bits(w.second) * scale
+  } else {
+    x
+  }
+}
+
+fn evo_mutate_leaf_0d(x: f32, rate: f32, scale: f32, kw: Words) -> f32 {
+  evo_mutate_from_words(x, rate, scale, threefry(Words(first: 0, second: 0), kw))
+}
+
+fn evo_mutate_leaf_1d(x: f32, rate: f32, scale: f32, kw: Words, i: Nat) -> f32 {
+  iu: u64 = i % 4294967296
+  evo_mutate_from_words(x, rate, scale, threefry(Words(first: iu, second: 0), kw))
+}
+
+fn evo_mutate_leaf_2d(x: f32, rate: f32, scale: f32, kw: Words, r: Nat, c: Nat) -> f32 {
+  ru: u64 = r % 4294967296
+  cu: u64 = c % 4294967296
+  evo_mutate_from_words(x, rate, scale, threefry(Words(first: ru, second: cu), kw))
+}
+
+fn evo_mutate_leaf_nd(x: f32, rate: f32, scale: f32, kw: Words, counter: u64) -> f32 {
+  evo_mutate_from_words(x, rate, scale, threefry(Words(first: counter, second: 0), kw))
+}
+
+// Compile-time binding emitted while traversing a model type.
+enum EvoBind {
+  single: (str, Code[()])
+  typed: (str, str, Code[()])
+  tuple: (List[str], Code[()])
+}
+
+struct EvoGen {
+  next_tmp: Nat
+  next_tag: Nat
+  binds: List[EvoBind]
+}
+
+fn evo_fresh_name(gen: mut EvoGen, _ctx: Code[()]) -> str {
+  id = gen.next_tmp
+  if id < 1000000000 {
+    gen.next_tmp = id + 1
+  }
+  "__evo_t{id}"
+}
+
+fn evo_next_tag(gen: mut EvoGen, _ctx: Code[()]) -> Nat {
+  tag = gen.next_tag
+  if tag < 1000000000 {
+    gen.next_tag = tag + 1
+  }
+  tag
+}
+
+fn evo_wrap_binds(binds: List[EvoBind], body: Code[()]) -> Code[()] {
+  mut acc = body
+  loop k in 0..binds.size {
+    idx = binds.size - 1 - k
+    acc = match binds[idx] {
+      .single((name, rhs)) { __code_bind(name, rhs, acc) }
+      .typed((name, ty, rhs)) { __code_bind_typed(name, ty, rhs, acc) }
+      .tuple((names, rhs)) { __code_bind_tuple(names, rhs, acc) }
+    }
+  }
+  acc
+}
+
+fn evo_idx_vars(names: List[str], _ctx: Code[()]) -> List[Code[()]] {
+  mut idxs: List[Code[()]] = []
+  loop k in 0..names.size {
+    push(mut idxs, __code_var(names[k]))
+  }
+  idxs
+}
+
+fn evo_emit_derived_words(kw: Code[()], gen: mut EvoGen) -> Code[()] {
+  tag = evo_next_tag(mut gen, kw)
+  mut dargs: List[Code[()]] = []
+  push(mut dargs, kw)
+  push(mut dargs, __code_lit_int(tag))
+  derived = __code_call(__code_cast(code { evo_derive_words }), dargs)
+  wname = evo_fresh_name(mut gen, kw)
+  push(mut gen.binds, .single((wname, derived)))
+  __code_var(wname)
+}
+
+fn evo_fold_idx_expr(names: List[str], kw: Code[()]) -> Code[()] {
+  mut acc = __code_lit_int(0)
+  loop k in 0..names.size {
+    mut fargs: List[Code[()]] = []
+    push(mut fargs, acc)
+    push(mut fargs, __code_var(names[k]))
+    push(mut fargs, kw)
+    acc = __code_call(__code_cast(code { evo_fold_idx }), fargs)
+  }
+  acc
+}
+
+fn build_crossover_lerp_ty(
+  ty: str,
+  a: Code[()],
+  b: Code[()],
+  ratio: Code[()],
+  gen: mut EvoGen,
+  fuel: Nat,
+) -> Code[()]
+  decreases fuel
+{
+  if fuel == 0 {
+    return __code_error("`crossover_lerp` exceeded maximum type nesting depth")
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" {
+    mut args: List[Code[()]] = []
+    push(mut args, a)
+    push(mut args, b)
+    push(mut args, ratio)
+    return __code_call(__code_cast(code { evo_lerp_leaf_f32 }), args)
+  }
+  if kind == "array" or kind == "matrix" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size >= 1 and __code_type_kind(elem_ty) == "f32" {
+      mut idx_names: List[str] = []
+      loop _ in 0..dims.size {
+        inm = evo_fresh_name(mut gen, a)
+        push(mut idx_names, inm)
+      }
+      ae = __code_index(a, evo_idx_vars(idx_names, a))
+      be = __code_index(b, evo_idx_vars(idx_names, b))
+      mut args: List[Code[()]] = []
+      push(mut args, ae)
+      push(mut args, be)
+      push(mut args, ratio)
+      body = __code_call(__code_cast(code { evo_lerp_leaf_f32 }), args)
+      out_name = evo_fresh_name(mut gen, a)
+      push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
+      return __code_var(out_name)
+    }
+    if kind == "array" and dims.size == 1 {
+      n = dims[0]
+      mut elems: List[Code[()]] = []
+      loop i in 0..n {
+        mut aidxs: List[Code[()]] = []
+        push(mut aidxs, __code_lit_int(i))
+        ae = __code_index(a, aidxs)
+        mut bidxs: List[Code[()]] = []
+        push(mut bidxs, __code_lit_int(i))
+        be = __code_index(b, bidxs)
+        step_el = build_crossover_lerp_ty(elem_ty, ae, be, ratio, mut gen, fuel - 1)
+        push(mut elems, step_el)
+      }
+      return __code_array(elems)
+    }
+    if kind == "matrix" and dims.size == 2 {
+      rows = dims[0]
+      cols = dims[1]
+      mut row_codes: List[Code[()]] = []
+      loop r in 0..rows {
+        mut col_codes: List[Code[()]] = []
+        loop c in 0..cols {
+          mut aidxs: List[Code[()]] = []
+          push(mut aidxs, __code_lit_int(r))
+          push(mut aidxs, __code_lit_int(c))
+          ae = __code_index(a, aidxs)
+          mut bidxs: List[Code[()]] = []
+          push(mut bidxs, __code_lit_int(r))
+          push(mut bidxs, __code_lit_int(c))
+          be = __code_index(b, bidxs)
+          step_el = build_crossover_lerp_ty(elem_ty, ae, be, ratio, mut gen, fuel - 1)
+          push(mut col_codes, step_el)
+        }
+        push(mut row_codes, __code_array(col_codes))
+      }
+      return __code_array(row_codes)
+    }
+  }
+  if kind == "struct" {
+    sname = __code_type_name(ty)
+    fields = __code_type_fields(ty)
+    mut pairs: List[(str, Code[()])] = []
+    loop i in 0..fields.size {
+      (fname, fty) = fields[i]
+      af = __code_field(a, fname)
+      bf = __code_field(b, fname)
+      step_f = build_crossover_lerp_ty(fty, af, bf, ratio, mut gen, fuel - 1)
+      push(mut pairs, (fname, step_f))
+    }
+    return __code_struct(sname, pairs)
+  }
+  if kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut anames: List[str] = []
+    mut bnames: List[str] = []
+    loop _ in 0..fields.size {
+      an = evo_fresh_name(mut gen, a)
+      bn = evo_fresh_name(mut gen, b)
+      push(mut anames, an)
+      push(mut bnames, bn)
+    }
+    mut abind: List[str] = []
+    mut bbind: List[str] = []
+    loop i in 0..anames.size {
+      push(mut abind, anames[i])
+    }
+    loop i in 0..bnames.size {
+      push(mut bbind, bnames[i])
+    }
+    push(mut gen.binds, .tuple((abind, a)))
+    push(mut gen.binds, .tuple((bbind, b)))
+    mut elems: List[Code[()]] = []
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      if i < anames.size and i < bnames.size {
+        step_el = build_crossover_lerp_ty(
+          fty,
+          __code_var(anames[i]),
+          __code_var(bnames[i]),
+          ratio,
+          mut gen,
+          fuel - 1,
+        )
+        push(mut elems, step_el)
+      }
+    }
+    return __code_tuple(elems)
+  }
+  __code_error("`crossover_lerp` supports `f32` scalars, fixed-size arrays, tuples, and structs")
+}
+
+// Whole-struct linear weight interpolation:
+// `(1.0 - ratio) * a + ratio * b` element-wise over any fixed-size model type `M`.
+pub fn crossover_lerp[M](a: Code[M], b: Code[M], ratio: Code[f32]) -> Code[M] {
+  ac = __code_cast(a)
+  bc = __code_cast(b)
+  rc = __code_cast(ratio)
+  ty = __code_type(ac)
+  mut gen = EvoGen(next_tmp: 0, next_tag: 0, binds: [])
+  aname = evo_fresh_name(mut gen, ac)
+  bname = evo_fresh_name(mut gen, bc)
+  rname = evo_fresh_name(mut gen, rc)
+  push(mut gen.binds, .single((aname, ac)))
+  push(mut gen.binds, .single((bname, bc)))
+  push(mut gen.binds, .typed((rname, "f32", rc)))
+  res = build_crossover_lerp_ty(
+    ty,
+    __code_var(aname),
+    __code_var(bname),
+    __code_var(rname),
+    mut gen,
+    64,
+  )
+  __code_cast(evo_wrap_binds(gen.binds, res))
+}
+
+fn build_crossover_uniform_ty(
+  ty: str,
+  a: Code[()],
+  b: Code[()],
+  kw: Code[()],
+  gen: mut EvoGen,
+  fuel: Nat,
+) -> Code[()]
+  decreases fuel
+{
+  if fuel == 0 {
+    return __code_error("`crossover_uniform` exceeded maximum type nesting depth")
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" {
+    fkw = evo_emit_derived_words(kw, mut gen)
+    mut args: List[Code[()]] = []
+    push(mut args, a)
+    push(mut args, b)
+    push(mut args, fkw)
+    return __code_call(__code_cast(code { evo_uniform_leaf_0d }), args)
+  }
+  if kind == "array" or kind == "matrix" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size >= 1 and __code_type_kind(elem_ty) == "f32" {
+      fkw = evo_emit_derived_words(kw, mut gen)
+      mut idx_names: List[str] = []
+      loop _ in 0..dims.size {
+        inm = evo_fresh_name(mut gen, a)
+        push(mut idx_names, inm)
+      }
+      ae = __code_index(a, evo_idx_vars(idx_names, a))
+      be = __code_index(b, evo_idx_vars(idx_names, b))
+      body = if idx_names.size == 1 {
+        mut args: List[Code[()]] = []
+        push(mut args, ae)
+        push(mut args, be)
+        push(mut args, fkw)
+        push(mut args, __code_var(idx_names[0]))
+        __code_call(__code_cast(code { evo_uniform_leaf_1d }), args)
+      } else if idx_names.size == 2 {
+        mut args: List[Code[()]] = []
+        push(mut args, ae)
+        push(mut args, be)
+        push(mut args, fkw)
+        push(mut args, __code_var(idx_names[0]))
+        push(mut args, __code_var(idx_names[1]))
+        __code_call(__code_cast(code { evo_uniform_leaf_2d }), args)
+      } else {
+        mut args: List[Code[()]] = []
+        push(mut args, ae)
+        push(mut args, be)
+        push(mut args, fkw)
+        push(mut args, evo_fold_idx_expr(idx_names, fkw))
+        __code_call(__code_cast(code { evo_uniform_leaf_nd }), args)
+      }
+      out_name = evo_fresh_name(mut gen, a)
+      push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
+      return __code_var(out_name)
+    }
+    if kind == "array" and dims.size == 1 {
+      n = dims[0]
+      mut elems: List[Code[()]] = []
+      loop i in 0..n {
+        mut aidxs: List[Code[()]] = []
+        push(mut aidxs, __code_lit_int(i))
+        ae = __code_index(a, aidxs)
+        mut bidxs: List[Code[()]] = []
+        push(mut bidxs, __code_lit_int(i))
+        be = __code_index(b, bidxs)
+        step_el = build_crossover_uniform_ty(elem_ty, ae, be, kw, mut gen, fuel - 1)
+        push(mut elems, step_el)
+      }
+      return __code_array(elems)
+    }
+    if kind == "matrix" and dims.size == 2 {
+      rows = dims[0]
+      cols = dims[1]
+      mut row_codes: List[Code[()]] = []
+      loop r in 0..rows {
+        mut col_codes: List[Code[()]] = []
+        loop c in 0..cols {
+          mut aidxs: List[Code[()]] = []
+          push(mut aidxs, __code_lit_int(r))
+          push(mut aidxs, __code_lit_int(c))
+          ae = __code_index(a, aidxs)
+          mut bidxs: List[Code[()]] = []
+          push(mut bidxs, __code_lit_int(r))
+          push(mut bidxs, __code_lit_int(c))
+          be = __code_index(b, bidxs)
+          step_el = build_crossover_uniform_ty(elem_ty, ae, be, kw, mut gen, fuel - 1)
+          push(mut col_codes, step_el)
+        }
+        push(mut row_codes, __code_array(col_codes))
+      }
+      return __code_array(row_codes)
+    }
+  }
+  if kind == "struct" {
+    sname = __code_type_name(ty)
+    fields = __code_type_fields(ty)
+    mut pairs: List[(str, Code[()])] = []
+    loop i in 0..fields.size {
+      (fname, fty) = fields[i]
+      af = __code_field(a, fname)
+      bf = __code_field(b, fname)
+      step_f = build_crossover_uniform_ty(fty, af, bf, kw, mut gen, fuel - 1)
+      push(mut pairs, (fname, step_f))
+    }
+    return __code_struct(sname, pairs)
+  }
+  if kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut anames: List[str] = []
+    mut bnames: List[str] = []
+    loop _ in 0..fields.size {
+      an = evo_fresh_name(mut gen, a)
+      bn = evo_fresh_name(mut gen, b)
+      push(mut anames, an)
+      push(mut bnames, bn)
+    }
+    mut abind: List[str] = []
+    mut bbind: List[str] = []
+    loop i in 0..anames.size {
+      push(mut abind, anames[i])
+    }
+    loop i in 0..bnames.size {
+      push(mut bbind, bnames[i])
+    }
+    push(mut gen.binds, .tuple((abind, a)))
+    push(mut gen.binds, .tuple((bbind, b)))
+    mut elems: List[Code[()]] = []
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      if i < anames.size and i < bnames.size {
+        step_el = build_crossover_uniform_ty(
+          fty,
+          __code_var(anames[i]),
+          __code_var(bnames[i]),
+          kw,
+          mut gen,
+          fuel - 1,
+        )
+        push(mut elems, step_el)
+      }
+    }
+    return __code_tuple(elems)
+  }
+  __code_error("`crossover_uniform` supports `f32` scalars, fixed-size arrays, tuples, and structs")
+}
+
+// Whole-struct uniform crossover: deterministically selects each `f32` element
+// from parent `a` or parent `b` with 50/50 probability using `key`.
+pub fn crossover_uniform[M](a: Code[M], b: Code[M], key: Code[Key]) -> Code[M] {
+  ac = __code_cast(a)
+  bc = __code_cast(b)
+  ty = __code_type(ac)
+  mut gen = EvoGen(next_tmp: 0, next_tag: 0, binds: [])
+  aname = evo_fresh_name(mut gen, ac)
+  bname = evo_fresh_name(mut gen, bc)
+  kw_code = __code_cast(code {
+    k = run(key)
+    evo_key_words(take k)
+  })
+  kwname = evo_fresh_name(mut gen, kw_code)
+  push(mut gen.binds, .single((aname, ac)))
+  push(mut gen.binds, .single((bname, bc)))
+  push(mut gen.binds, .single((kwname, kw_code)))
+  res = build_crossover_uniform_ty(
+    ty,
+    __code_var(aname),
+    __code_var(bname),
+    __code_var(kwname),
+    mut gen,
+    64,
+  )
+  __code_cast(evo_wrap_binds(gen.binds, res))
+}
+
+fn build_mutate_ty(
+  ty: str,
+  m: Code[()],
+  rate: Code[()],
+  scale: Code[()],
+  kw: Code[()],
+  gen: mut EvoGen,
+  fuel: Nat,
+) -> Code[()]
+  decreases fuel
+{
+  if fuel == 0 {
+    return __code_error("`mutate` exceeded maximum type nesting depth")
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" {
+    fkw = evo_emit_derived_words(kw, mut gen)
+    mut args: List[Code[()]] = []
+    push(mut args, m)
+    push(mut args, rate)
+    push(mut args, scale)
+    push(mut args, fkw)
+    return __code_call(__code_cast(code { evo_mutate_leaf_0d }), args)
+  }
+  if kind == "array" or kind == "matrix" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size >= 1 and __code_type_kind(elem_ty) == "f32" {
+      fkw = evo_emit_derived_words(kw, mut gen)
+      mut idx_names: List[str] = []
+      loop _ in 0..dims.size {
+        inm = evo_fresh_name(mut gen, m)
+        push(mut idx_names, inm)
+      }
+      me = __code_index(m, evo_idx_vars(idx_names, m))
+      body = if idx_names.size == 1 {
+        mut args: List[Code[()]] = []
+        push(mut args, me)
+        push(mut args, rate)
+        push(mut args, scale)
+        push(mut args, fkw)
+        push(mut args, __code_var(idx_names[0]))
+        __code_call(__code_cast(code { evo_mutate_leaf_1d }), args)
+      } else if idx_names.size == 2 {
+        mut args: List[Code[()]] = []
+        push(mut args, me)
+        push(mut args, rate)
+        push(mut args, scale)
+        push(mut args, fkw)
+        push(mut args, __code_var(idx_names[0]))
+        push(mut args, __code_var(idx_names[1]))
+        __code_call(__code_cast(code { evo_mutate_leaf_2d }), args)
+      } else {
+        mut args: List[Code[()]] = []
+        push(mut args, me)
+        push(mut args, rate)
+        push(mut args, scale)
+        push(mut args, fkw)
+        push(mut args, evo_fold_idx_expr(idx_names, fkw))
+        __code_call(__code_cast(code { evo_mutate_leaf_nd }), args)
+      }
+      out_name = evo_fresh_name(mut gen, m)
+      push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
+      return __code_var(out_name)
+    }
+    if kind == "array" and dims.size == 1 {
+      n = dims[0]
+      mut elems: List[Code[()]] = []
+      loop i in 0..n {
+        mut midxs: List[Code[()]] = []
+        push(mut midxs, __code_lit_int(i))
+        me = __code_index(m, midxs)
+        step_el = build_mutate_ty(elem_ty, me, rate, scale, kw, mut gen, fuel - 1)
+        push(mut elems, step_el)
+      }
+      return __code_array(elems)
+    }
+    if kind == "matrix" and dims.size == 2 {
+      rows = dims[0]
+      cols = dims[1]
+      mut row_codes: List[Code[()]] = []
+      loop r in 0..rows {
+        mut col_codes: List[Code[()]] = []
+        loop c in 0..cols {
+          mut midxs: List[Code[()]] = []
+          push(mut midxs, __code_lit_int(r))
+          push(mut midxs, __code_lit_int(c))
+          me = __code_index(m, midxs)
+          step_el = build_mutate_ty(elem_ty, me, rate, scale, kw, mut gen, fuel - 1)
+          push(mut col_codes, step_el)
+        }
+        push(mut row_codes, __code_array(col_codes))
+      }
+      return __code_array(row_codes)
+    }
+  }
+  if kind == "struct" {
+    sname = __code_type_name(ty)
+    fields = __code_type_fields(ty)
+    mut pairs: List[(str, Code[()])] = []
+    loop i in 0..fields.size {
+      (fname, fty) = fields[i]
+      mf = __code_field(m, fname)
+      step_f = build_mutate_ty(fty, mf, rate, scale, kw, mut gen, fuel - 1)
+      push(mut pairs, (fname, step_f))
+    }
+    return __code_struct(sname, pairs)
+  }
+  if kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut mnames: List[str] = []
+    loop _ in 0..fields.size {
+      mn = evo_fresh_name(mut gen, m)
+      push(mut mnames, mn)
+    }
+    mut mbind: List[str] = []
+    loop i in 0..mnames.size {
+      push(mut mbind, mnames[i])
+    }
+    push(mut gen.binds, .tuple((mbind, m)))
+    mut elems: List[Code[()]] = []
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      if i < mnames.size {
+        step_el = build_mutate_ty(
+          fty,
+          __code_var(mnames[i]),
+          rate,
+          scale,
+          kw,
+          mut gen,
+          fuel - 1,
+        )
+        push(mut elems, step_el)
+      }
+    }
+    return __code_tuple(elems)
+  }
+  __code_error("`mutate` supports `f32` scalars, fixed-size arrays, tuples, and structs")
+}
+
+// Whole-struct Gaussian mutation: for each `f32` element in `model`, with
+// probability `rate`, adds Gaussian noise with standard deviation `scale`,
+// deterministically from `key`.
+pub fn mutate[M](
+  model: Code[M],
+  rate: Code[f32],
+  scale: Code[f32],
+  key: Code[Key],
+) -> Code[M] {
+  mc = __code_cast(model)
+  rc = __code_cast(rate)
+  sc = __code_cast(scale)
+  ty = __code_type(mc)
+  mut gen = EvoGen(next_tmp: 0, next_tag: 0, binds: [])
+  mname = evo_fresh_name(mut gen, mc)
+  rname = evo_fresh_name(mut gen, rc)
+  sname = evo_fresh_name(mut gen, sc)
+  kw_code = __code_cast(code {
+    k = run(key)
+    evo_key_words(take k)
+  })
+  kwname = evo_fresh_name(mut gen, kw_code)
+  push(mut gen.binds, .single((mname, mc)))
+  push(mut gen.binds, .typed((rname, "f32", rc)))
+  push(mut gen.binds, .typed((sname, "f32", sc)))
+  push(mut gen.binds, .single((kwname, kw_code)))
+  res = build_mutate_ty(
+    ty,
+    __code_var(mname),
+    __code_var(rname),
+    __code_var(sname),
+    __code_var(kwname),
+    mut gen,
+    64,
+  )
+  __code_cast(evo_wrap_binds(gen.binds, res))
+}
+
+fn evo_identity_perm[n: Nat](_like: [n]f32) -> [n]Nat {
+  for i { i }
+}
+
+fn evo_false_mask[n: Nat](_like: [n]f32) -> [n]bool {
+  for _ { false }
+}
+
+// Greedy maximum cosine-similarity neuron alignment (Git Re-Basin style).
+// Returns a bijection `perm` such that row `perm[i]` of `target_w` matches
+// row `i` of `ref_w`.
+pub fn align_neurons[out_c: Nat, in_c: Nat](
+  ref_w: [out_c, in_c]f32,
+  target_w: [out_c, in_c]f32,
+) -> [out_c]Nat {
+  ref_norm = for i { sqrt(sum(for k { ref_w[i, k] * ref_w[i, k] })) }
+  tgt_norm = for j { sqrt(sum(for k { target_w[j, k] * target_w[j, k] })) }
+  sim = for i, j {
+    denom = ref_norm[i] * tgt_norm[j]
+    if denom > 0.0 {
+      sum(for k { ref_w[i, k] * target_w[j, k] }) / denom
+    } else if ref_norm[i] == 0.0 and tgt_norm[j] == 0.0 {
+      1.0
+    } else {
+      0.0
+    }
+  }
+  mut perm = evo_identity_perm(ref_norm)
+  mut row_used = evo_false_mask(ref_norm)
+  mut col_used = evo_false_mask(ref_norm)
+  loop _ in 0..out_c {
+    mut found = false
+    mut best_r: Nat = 0
+    mut best_c: Nat = 0
+    mut best_s: f32 = -2.0
+    loop r in 0..out_c {
+      if not row_used[r] {
+        loop c in 0..out_c {
+          if not col_used[c] {
+            s = sim[r, c]
+            if not found or s > best_s {
+              found = true
+              best_r = r
+              best_c = c
+              best_s = s
+            }
+          }
+        }
+      }
+    }
+    if found and best_r < out_c and best_c < out_c {
+      perm[best_r] = best_c
+      row_used[best_r] = true
+      col_used[best_c] = true
+    }
+  }
+  perm
+}
+
+// Reorders the rows of a matrix `w` according to `perm` (`out[i, j] = w[perm[i], j]`).
+pub fn permute_rows[r: Nat, c: Nat](w: [r, c]f32, perm: [r]Nat) -> [r, c]f32 {
+  for i, j {
+    src = perm[i]
+    if src < r { w[src, j] } else { 0.0 }
+  }
+}
+
+// Reorders the elements of a vector `v` according to `perm` (`out[i] = v[perm[i]]`).
+pub fn permute_vec[n: Nat](v: [n]f32, perm: [n]Nat) -> [n]f32 {
+  for i {
+    src = perm[i]
+    if src < n { v[src] } else { 0.0 }
+  }
+}
+
+// Reorders the columns of a matrix `w` according to `perm` (`out[i, j] = w[i, perm[j]]`),
+// used to align the downstream layer's input weights after permuting hidden neurons.
+pub fn permute_cols[r: Nat, c: Nat](w: [r, c]f32, perm: [c]Nat) -> [r, c]f32 {
+  for i, j {
+    src = perm[j]
+    if src < c { w[i, src] } else { 0.0 }
+  }
+}
+
+// Returns the index of the highest-fitness entry in `fitnesses` (ties go to the
+// earliest index).
+pub fn best_index[n: Pos](fitnesses: [n]f32) -> 0..n {
+  mut best_i: Nat = 0
+  mut best_v: f32 = fitnesses[0]
+  loop i in 1..n {
+    if fitnesses[i] > best_v {
+      best_i = i
+      best_v = fitnesses[i]
+    }
+  }
+  if best_i < n { best_i } else { 0 }
+}
+
+fn evo_top_k_run[n: Pos, k: Pos](fitnesses: [n]f32, init_result: [k]Nat) -> [k]Nat {
+  mut result = init_result
+  mut used = evo_false_mask(fitnesses)
+  loop slot in 0..k {
+    mut found = false
+    mut best_i: Nat = 0
+    mut best_v: f32 = 0.0
+    loop i in 0..n {
+      if not used[i] {
+        if not found or fitnesses[i] > best_v {
+          found = true
+          best_i = i
+          best_v = fitnesses[i]
+        }
+      }
+    }
+    if found and best_i < n {
+      result[slot] = best_i
+      used[best_i] = true
+    }
+  }
+  result
+}
+
+// Returns the indices of the `k` highest-fitness entries in descending order
+// (without replacement).
+pub fn top_k[n: Pos, k: Pos](fitnesses: [n]f32) -> [k]Nat {
+  evo_top_k_run(fitnesses, for _ { 0 })
+}
+
+// Draws `k` candidate indices deterministically from `key` and returns the
+// index of the highest-fitness candidate.
+pub fn tournament_select[n: Pos](
+  fitnesses: [n]f32,
+  k: Pos,
+  key: take Key,
+) -> 0..n {
+  kw = evo_key_words(take key)
+  first_idx: 0..n = threefry(Words(first: 0, second: 0), kw).first % n
+  mut best_idx: Nat = first_idx
+  mut best_fit: f32 = fitnesses[first_idx]
+  loop step in 1..k {
+    su: u64 = step % 4294967296
+    cand: 0..n = threefry(Words(first: su, second: 0), kw).first % n
+    if fitnesses[cand] > best_fit {
+      best_idx = cand
+      best_fit = fitnesses[cand]
+    }
+  }
+  if best_idx < n { best_idx } else { 0 }
+}
