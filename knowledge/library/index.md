@@ -16,6 +16,7 @@ The modules of the standard library, one file each, named for the module. A modu
 - [pc.md](pc.md): `std.pc`, with Hebbian/Oja local synaptic rules and predictive coding (continuous iPC `tick`, settle-then-update `infer`/`updates`, and adaptive-compute `settle_until`) over fixed-size models on CPU or GPU.
 - [ode.md](ode.md): `std.ode`, with generic fixed-size ODE integrators (`euler`, `heun`, `rk4`), fixed-point iteration (`fixed_point`), and Flow Matching helpers (`flow_interpolate`, `flow_target`, `flow_sample`).
 - [ssm.md](ssm.md): `std.ssm`, with zero-order hold discretization (`discretize_zoh`), O(1) recurrent `ssm_step`, differentiable sequence `scan`, and Mamba-style `SelectiveSsm` blocks on CPU or GPU.
+- [evo.md](evo.md): `std.evo`, with whole-struct `crossover_lerp`, `crossover_uniform`, and `mutate` over `Code[T]`, Git Re-Basin neuron alignment (`align_neurons`, `permute_rows`, `permute_vec`, `permute_cols`), and deterministic selection (`tournament_select`, `best_index`, `top_k`).
 - [bits.md](bits.md): `std.bits`, the `Bits` trait, and its functions on the bits of a range that fills a size.
 - [map.md](map.md): `Map`, which finds a value by its key, kept in the order its entries were added, and the `Hash` trait a key needs.
 - [set.md](set.md): `Set`, which keeps distinct values in the order they were added and tests membership in constant time.
