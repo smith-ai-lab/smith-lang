@@ -1779,15 +1779,37 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Whether `ty` is `Secret[_]`.
+    pub(super) fn is_secret(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Struct(s, _) if self.defs.secret == Some(*s))
+    }
+
     /// Checks a call of `wrapping_div` or `wrapping_rem`, which compiles only
-    /// when `arith` proves that the divisor is not zero.
-    pub(super) fn wrapping_division(&mut self, body: &mut Body<'a>, call: &Call, sig: &Signature) {
+    /// when the operand is not a `Secret` and `arith` proves that the divisor
+    /// is not zero.
+    pub(super) fn wrapping_division(
+        &mut self,
+        body: &mut Body<'a>,
+        call: &Call,
+        sig: &Signature,
+        ty: &Ty,
+    ) {
+        let callee = written_name(&call.callee);
+        if self.is_secret(ty) {
+            self.errors.push(Error::new(
+                call.pos,
+                format!(
+                    "`{callee}` cannot be used on `{}`: `Secret` does not allow division or remainder",
+                    self.defs.describe(ty, body.scope),
+                ),
+            ));
+            return;
+        }
         let by = (params_of(&sig.params, sig.by_position(), &call.args)
             .into_iter()
             .flatten())
         .position(|p| p == 1)
         .map(|i| &call.args[i].value);
-        let callee = written_name(&call.callee);
         let op = if callee == "wrapping_div" {
             ArithOp::Div
         } else {
@@ -1797,6 +1819,61 @@ impl<'a> Checker<'a> {
         if let Some(by) = by {
             let whole = format!("{callee}({})", given.join(", "));
             self.not_zero(body, by, (whole, op), call.pos);
+        }
+    }
+
+    /// Refuses `Secret[_]` on `std.int.saturating_*` and nested/non-integer `T`
+    /// on `std.secret.is_zero` before lowering.
+    pub(super) fn check_std_secret_call(
+        &mut self,
+        body: &mut Body<'a>,
+        call: &Call,
+        sig: &Signature,
+        sol: &[Option<Ty>],
+    ) {
+        let callee = written_name(&call.callee);
+        match callee {
+            "saturating_add" | "saturating_sub" | "saturating_mul" => {
+                let ty = sig
+                    .params
+                    .first()
+                    .map(|(_, t)| t.solved(sol))
+                    .unwrap_or(Ty::Unknown);
+                if self.is_secret(&ty) {
+                    self.errors.push(Error::new(
+                        call.pos,
+                        format!(
+                            "`{callee}` cannot be used on `{}`: `Secret` does not support saturating arithmetic",
+                            self.defs.describe(&ty, body.scope),
+                        ),
+                    ));
+                } else if !matches!(ty, Ty::Int(_) | Ty::Param(_) | Ty::Unknown) {
+                    self.errors.push(Error::new(
+                        call.pos,
+                        format!(
+                            "`{callee}` requires a whole number, not `{}`",
+                            self.defs.describe(&ty, body.scope),
+                        ),
+                    ));
+                }
+            }
+            "is_zero" => {
+                let inner = sol
+                    .first()
+                    .and_then(|t| t.as_ref())
+                    .cloned()
+                    .unwrap_or(Ty::Unknown);
+                if !matches!(inner, Ty::Int(_) | Ty::Param(_) | Ty::Unknown) {
+                    self.errors.push(Error::new(
+                        call.pos,
+                        format!(
+                            "`is_zero` requires a `Secret` of a whole number, not `Secret[{}]`",
+                            self.defs.describe(&inner, body.scope),
+                        ),
+                    ));
+                }
+            }
+            _ => {}
         }
     }
 

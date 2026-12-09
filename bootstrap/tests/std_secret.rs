@@ -30,6 +30,10 @@ pub const ONCE: &[Test] = &[
         "secret_choose_is_never_turned_into_a_jump_by_passes",
         secret_choose_is_never_turned_into_a_jump_by_passes,
     ),
+    (
+        "secret_is_zero_in_byte_loop_does_not_ice_in_unroll",
+        secret_is_zero_in_byte_loop_does_not_ice_in_unroll,
+    ),
 ];
 
 fn run_output(source: &str) -> String {
@@ -213,6 +217,37 @@ fn secret_refuses_branching_indexing_division_and_formatting() {
     assert_refused(
         "Repr",
         "use std.secret (Secret, secret)\nfn f(s: Secret[Byte]) -> str <Alloc> { Repr.repr(s) }\nfn main() <Alloc> { _ = f(secret(42)) }\n",
+    );
+    // Refused in wrapping_div and wrapping_rem inside `requires` contracts too.
+    assert_refused(
+        "wrapping_div in requires",
+        "use std.int (wrapping_div)\nuse std.secret (Secret, reveal, secret)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Byte\n  requires reveal(wrapping_div(a, b)) == 0\n{\n  reveal(a)\n}\nfn main() { _ = f(secret(0), secret(1)) }\n",
+    );
+    assert_refused(
+        "wrapping_rem in requires",
+        "use std.int (wrapping_rem)\nuse std.secret (Secret, reveal, secret)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Byte\n  requires reveal(wrapping_rem(a, b)) == 0\n{\n  reveal(a)\n}\nfn main() { _ = f(secret(0), secret(1)) }\n",
+    );
+    assert_refused(
+        "Wrapping.wrapping_div in requires",
+        "use std.secret (Secret, reveal, secret)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Byte\n  requires reveal(Wrapping.wrapping_div(a, b)) == 0\n{\n  reveal(a)\n}\nfn main() { _ = f(secret(0), secret(1)) }\n",
+    );
+    // Refused in saturating_add, saturating_sub, saturating_mul.
+    assert_refused(
+        "saturating_add",
+        "use std.int (saturating_add)\nuse std.secret (Secret, secret)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Secret[Byte] { saturating_add(a, b) }\nfn main() { _ = f(secret(1), secret(2)) }\n",
+    );
+    assert_refused(
+        "saturating_sub",
+        "use std.int (saturating_sub)\nuse std.secret (Secret, secret)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Secret[Byte] { saturating_sub(a, b) }\nfn main() { _ = f(secret(2), secret(1)) }\n",
+    );
+    assert_refused(
+        "saturating_mul",
+        "use std.int (saturating_mul)\nuse std.secret (Secret, secret)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Secret[Byte] { saturating_mul(a, b) }\nfn main() { _ = f(secret(2), secret(3)) }\n",
+    );
+    // Refused on nested Secret[Secret[T]] in is_zero.
+    assert_refused(
+        "nested is_zero(secret(secret(0)))",
+        "use std.secret (Secret, is_zero, secret)\nfn f(x: Byte) -> Secret[bool] { is_zero(secret(secret(x))) }\nfn main() { _ = f(0) }\n",
     );
     // Private field cannot be read or constructed directly outside `std.secret`.
     assert_refused(
@@ -502,4 +537,34 @@ fn secret_choose_is_never_turned_into_a_jump_by_passes() {
         !has_original_choose(&plain_opt),
         "expected passes to sink a non-secret Choose (regression check):\n{plain_opt:#?}"
     );
+}
+
+/// Regression test: a countable byte loop whose condition uses `is_zero` on a
+/// `Secret[Byte]` produces a `secret: true` `Op::Compare`, which `unroll`'s
+/// `can_lower_mask` must decline rather than hitting `unreachable!` in
+/// `emit_mask`.
+fn secret_is_zero_in_byte_loop_does_not_ice_in_unroll() {
+    let source = r#"use std.console (Console, print)
+use std.int (wrapping_add)
+use std.secret (is_zero, reveal, secret)
+
+fn count_zeros(xs: List[Byte]) -> u64 {
+  mut count: u64 = 0
+  loop i in 0..xs.size {
+    if reveal(is_zero(secret(xs[i]))) {
+      count = wrapping_add(count, 1)
+    }
+  }
+  count
+}
+
+fn main() <Console, Alloc> {
+  xs: List[Byte] = [
+    0, 1, 2, 0, 3, 4, 5, 0, 6, 7, 8, 9, 0, 10, 11, 12,
+    13, 0, 14, 15, 16, 17, 18, 19, 20, 0, 21, 22, 23, 24, 25, 0
+  ]
+  print("{count_zeros(xs)}")
+}
+"#;
+    assert_eq!(run_output(source), "7\n");
 }
