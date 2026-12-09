@@ -249,6 +249,15 @@ mod imp {
             unsafe { f(obj, sel) }
         }
 
+        unsafe fn msg_bool_isize(&self, obj: Id, sel: Sel, arg: isize) -> bool {
+            let f = unsafe {
+                std::mem::transmute::<*const c_void, unsafe extern "C" fn(Id, Sel, isize) -> u8>(
+                    self.objc_msg_send,
+                )
+            };
+            unsafe { f(obj, sel, arg) != 0 }
+        }
+
         unsafe fn msg_id_cstr(&self, obj: Id, sel: Sel, arg: *const c_char) -> Id {
             let f = unsafe {
                 std::mem::transmute::<
@@ -622,6 +631,7 @@ mod imp {
         device: Id,
         command_queue: Id,
         device_name: String,
+        supports_simdgroup_matrix: bool,
         stats: TransferStats,
     }
 
@@ -630,7 +640,7 @@ mod imp {
         /// Returns `None` when no Metal device is available.
         pub fn new() -> Option<Self> {
             let libs = MetalLibs::load()?;
-            let (device_raw, queue_raw, device_name) = {
+            let (device_raw, queue_raw, device_name, supports_simdgroup_matrix) = {
                 let _pool = AutoreleasePool::new(&libs);
 
                 let device_raw = unsafe { (libs.create_system_default_device)() };
@@ -643,13 +653,26 @@ mod imp {
                 let name_ns = unsafe { libs.msg_id(device.raw(), sel_name) };
                 let device_name = libs.ns_string_to_rust(name_ns);
 
+                // `MTLGPUFamilyApple7` (1007) = Apple Silicon M1+ with native hardware
+                // `simdgroup_matrix` (`simdgroup_float8x8`) support.
+                const MTL_GPU_FAMILY_APPLE7: isize = 1007;
+                let sel_supports_family = libs.sel(c"supportsFamily:");
+                let supports_simdgroup_matrix = unsafe {
+                    libs.msg_bool_isize(device.raw(), sel_supports_family, MTL_GPU_FAMILY_APPLE7)
+                };
+
                 let sel_queue = libs.sel(c"newCommandQueue");
                 let queue_raw = unsafe { libs.msg_id(device.raw(), sel_queue) };
                 if queue_raw.is_null() {
                     return None;
                 }
                 let queue = OwnedObjc::new(Arc::clone(&libs), queue_raw);
-                (device.into_raw(), queue.into_raw(), device_name)
+                (
+                    device.into_raw(),
+                    queue.into_raw(),
+                    device_name,
+                    supports_simdgroup_matrix,
+                )
             };
 
             Some(Self {
@@ -657,6 +680,7 @@ mod imp {
                 device: device_raw,
                 command_queue: queue_raw,
                 device_name,
+                supports_simdgroup_matrix,
                 stats: TransferStats::default(),
             })
         }
@@ -753,7 +777,15 @@ mod imp {
         ) -> Result<MetalPipeline, String> {
             let _pool = AutoreleasePool::new(&self.libs);
 
-            let src_ns = self.libs.ns_string(source)?;
+            let owned_source;
+            let effective_source =
+                if !self.supports_simdgroup_matrix && source.contains("metal_simdgroup_matrix") {
+                    owned_source = format!("#define SMITH_NO_SIMDGROUP_MATRIX 1\n{source}");
+                    owned_source.as_str()
+                } else {
+                    source
+                };
+            let src_ns = self.libs.ns_string(effective_source)?;
             let mut err: Id = ptr::null_mut();
             let sel_new_lib = self.libs.sel(c"newLibraryWithSource:options:error:");
             let lib_raw = unsafe {

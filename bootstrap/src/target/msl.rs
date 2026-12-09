@@ -238,7 +238,9 @@ fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<Compiled
 
     let mut src = String::with_capacity(2048);
     src.push_str("#include <metal_stdlib>\n");
+    src.push_str("#ifndef SMITH_NO_SIMDGROUP_MATRIX\n");
     src.push_str("#include <metal_simdgroup_matrix>\n");
+    src.push_str("#endif\n");
     src.push_str("using namespace metal;\n\n");
 
     let _ = writeln!(src, "kernel void {entry_point}(");
@@ -257,8 +259,7 @@ fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<Compiled
     }
     src.push_str("    uint3 tg_id [[threadgroup_position_in_grid]],\n");
     src.push_str("    uint tid [[thread_index_in_threadgroup]],\n");
-    src.push_str("    uint sg_id [[simdgroup_index_in_threadgroup]],\n");
-    src.push_str("    uint sg_size [[threads_per_simdgroup]]\n");
+    src.push_str("    uint sg_id [[simdgroup_index_in_threadgroup]]\n");
     src.push_str(") {\n");
 
     let _ = writeln!(src, "    threadgroup float tile_a[{tile_elems}];");
@@ -306,118 +307,117 @@ fn emit_tiled_gemm_kernel(spec: &KernelSpec, gemm: &GemmSpec) -> Result<Compiled
         format!("b_base + k_b * {}u + c", gemm.n)
     };
 
-    src.push_str("    if (sg_size == 32u) {\n");
-    src.push_str("        const uint sg_row = (sg_id >> 1u) * 8u;\n");
-    src.push_str("        const uint sg_col = (sg_id & 1u) * 8u;\n");
-    src.push_str(
-        "        simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n",
-    );
+    src.push_str("#ifndef SMITH_NO_SIMDGROUP_MATRIX\n");
+    src.push_str("    const uint sg_row = (sg_id >> 1u) * 8u;\n");
+    src.push_str("    const uint sg_col = (sg_id & 1u) * 8u;\n");
+    src.push_str("    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n");
     let _ = writeln!(
         src,
-        "        for (uint k0 = 0u; k0 < {}u; k0 += {tile}u) {{",
+        "    for (uint k0 = 0u; k0 < {}u; k0 += {tile}u) {{",
         gemm.k
     );
     let _ = writeln!(
         src,
-        "            for (uint e = tid; e < {tile_elems}u; e += 128u) {{"
+        "        for (uint e = tid; e < {tile_elems}u; e += 128u) {{"
     );
-    src.push_str("                const uint lr = e >> 4u;\n");
-    src.push_str("                const uint lc = e & 15u;\n");
-    src.push_str("                const uint r = tile_row + lr;\n");
-    src.push_str("                const uint k_a = k0 + lc;\n");
+    src.push_str("            const uint lr = e >> 4u;\n");
+    src.push_str("            const uint lc = e & 15u;\n");
+    src.push_str("            const uint r = tile_row + lr;\n");
+    src.push_str("            const uint k_a = k0 + lc;\n");
     let _ = writeln!(
         src,
-        "                tile_a[e] = (r < {}u && k_a < {}u) ? float({a_buf}[{a_idx}]) : 0.0f;",
+        "            tile_a[e] = (r < {}u && k_a < {}u) ? float({a_buf}[{a_idx}]) : 0.0f;",
         gemm.m, gemm.k
     );
-    src.push_str("                const uint k_b = k0 + lr;\n");
-    src.push_str("                const uint c = tile_col + lc;\n");
+    src.push_str("            const uint k_b = k0 + lr;\n");
+    src.push_str("            const uint c = tile_col + lc;\n");
     let _ = writeln!(
         src,
-        "                tile_b[e] = (k_b < {}u && c < {}u) ? float({b_buf}[{b_idx}]) : 0.0f;",
+        "            tile_b[e] = (k_b < {}u && c < {}u) ? float({b_buf}[{b_idx}]) : 0.0f;",
         gemm.k, gemm.n
     );
-    src.push_str("            }\n");
-    src.push_str("            threadgroup_barrier(mem_flags::mem_threadgroup);\n");
-    src.push_str("            if (sg_id < 4u) {\n");
-    src.push_str("                simdgroup_float8x8 a_frag;\n");
-    src.push_str("                simdgroup_float8x8 b_frag;\n");
-    let _ = writeln!(
-        src,
-        "                simdgroup_load(a_frag, tile_a + sg_row * {tile}u, {tile}u);"
-    );
-    let _ = writeln!(
-        src,
-        "                simdgroup_load(b_frag, tile_b + sg_col, {tile}u);"
-    );
-    src.push_str("                simdgroup_multiply_accumulate(acc, a_frag, b_frag, acc);\n");
-    let _ = writeln!(
-        src,
-        "                simdgroup_load(a_frag, tile_a + sg_row * {tile}u + 8u, {tile}u);"
-    );
-    let _ = writeln!(
-        src,
-        "                simdgroup_load(b_frag, tile_b + 8u * {tile}u + sg_col, {tile}u);"
-    );
-    src.push_str("                simdgroup_multiply_accumulate(acc, a_frag, b_frag, acc);\n");
-    src.push_str("            }\n");
-    src.push_str("            threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     src.push_str("        }\n");
+    src.push_str("        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     src.push_str("        if (sg_id < 4u) {\n");
+    src.push_str("            simdgroup_float8x8 a_frag;\n");
+    src.push_str("            simdgroup_float8x8 b_frag;\n");
     let _ = writeln!(
         src,
-        "            simdgroup_store(acc, tile_c + sg_row * {tile}u + sg_col, {tile}u);"
+        "            simdgroup_load(a_frag, tile_a + sg_row * {tile}u, {tile}u);"
     );
-    src.push_str("        }\n");
-    src.push_str("    } else {\n");
-    src.push_str("        float s_acc0 = 0.0f;\n");
-    src.push_str("        float s_acc1 = 0.0f;\n");
-    src.push_str("        const uint lr0 = tid >> 4u;\n");
-    src.push_str("        const uint lc0 = tid & 15u;\n");
-    src.push_str("        const uint lr1 = (tid + 128u) >> 4u;\n");
-    src.push_str("        const uint lc1 = (tid + 128u) & 15u;\n");
     let _ = writeln!(
         src,
-        "        for (uint k0 = 0u; k0 < {}u; k0 += {tile}u) {{",
+        "            simdgroup_load(b_frag, tile_b + sg_col, {tile}u);"
+    );
+    src.push_str("            simdgroup_multiply_accumulate(acc, a_frag, b_frag, acc);\n");
+    let _ = writeln!(
+        src,
+        "            simdgroup_load(a_frag, tile_a + sg_row * {tile}u + 8u, {tile}u);"
+    );
+    let _ = writeln!(
+        src,
+        "            simdgroup_load(b_frag, tile_b + 8u * {tile}u + sg_col, {tile}u);"
+    );
+    src.push_str("            simdgroup_multiply_accumulate(acc, a_frag, b_frag, acc);\n");
+    src.push_str("        }\n");
+    src.push_str("        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+    src.push_str("    }\n");
+    src.push_str("    if (sg_id < 4u) {\n");
+    let _ = writeln!(
+        src,
+        "        simdgroup_store(acc, tile_c + sg_row * {tile}u + sg_col, {tile}u);"
+    );
+    src.push_str("    }\n");
+    src.push_str("#else\n");
+    src.push_str("    (void)sg_id;\n");
+    src.push_str("    float s_acc0 = 0.0f;\n");
+    src.push_str("    float s_acc1 = 0.0f;\n");
+    src.push_str("    const uint lr0 = tid >> 4u;\n");
+    src.push_str("    const uint lc0 = tid & 15u;\n");
+    src.push_str("    const uint lr1 = (tid + 128u) >> 4u;\n");
+    src.push_str("    const uint lc1 = (tid + 128u) & 15u;\n");
+    let _ = writeln!(
+        src,
+        "    for (uint k0 = 0u; k0 < {}u; k0 += {tile}u) {{",
         gemm.k
     );
     let _ = writeln!(
         src,
-        "            for (uint e = tid; e < {tile_elems}u; e += 128u) {{"
+        "        for (uint e = tid; e < {tile_elems}u; e += 128u) {{"
     );
-    src.push_str("                const uint lr = e >> 4u;\n");
-    src.push_str("                const uint lc = e & 15u;\n");
-    src.push_str("                const uint r = tile_row + lr;\n");
-    src.push_str("                const uint k_a = k0 + lc;\n");
+    src.push_str("            const uint lr = e >> 4u;\n");
+    src.push_str("            const uint lc = e & 15u;\n");
+    src.push_str("            const uint r = tile_row + lr;\n");
+    src.push_str("            const uint k_a = k0 + lc;\n");
     let _ = writeln!(
         src,
-        "                tile_a[e] = (r < {}u && k_a < {}u) ? float({a_buf}[{a_idx}]) : 0.0f;",
+        "            tile_a[e] = (r < {}u && k_a < {}u) ? float({a_buf}[{a_idx}]) : 0.0f;",
         gemm.m, gemm.k
     );
-    src.push_str("                const uint k_b = k0 + lr;\n");
-    src.push_str("                const uint c = tile_col + lc;\n");
+    src.push_str("            const uint k_b = k0 + lr;\n");
+    src.push_str("            const uint c = tile_col + lc;\n");
     let _ = writeln!(
         src,
-        "                tile_b[e] = (k_b < {}u && c < {}u) ? float({b_buf}[{b_idx}]) : 0.0f;",
+        "            tile_b[e] = (k_b < {}u && c < {}u) ? float({b_buf}[{b_idx}]) : 0.0f;",
         gemm.k, gemm.n
     );
-    src.push_str("            }\n");
-    src.push_str("            threadgroup_barrier(mem_flags::mem_threadgroup);\n");
-    let _ = writeln!(src, "            for (uint kk = 0u; kk < {tile}u; ++kk) {{");
-    let _ = writeln!(
-        src,
-        "                s_acc0 += tile_a[lr0 * {tile}u + kk] * tile_b[kk * {tile}u + lc0];"
-    );
-    let _ = writeln!(
-        src,
-        "                s_acc1 += tile_a[lr1 * {tile}u + kk] * tile_b[kk * {tile}u + lc1];"
-    );
-    src.push_str("            }\n");
-    src.push_str("            threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     src.push_str("        }\n");
-    src.push_str("        tile_c[tid] = s_acc0;\n");
-    src.push_str("        tile_c[tid + 128u] = s_acc1;\n");
+    src.push_str("        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+    let _ = writeln!(src, "        for (uint kk = 0u; kk < {tile}u; ++kk) {{");
+    let _ = writeln!(
+        src,
+        "            s_acc0 += tile_a[lr0 * {tile}u + kk] * tile_b[kk * {tile}u + lc0];"
+    );
+    let _ = writeln!(
+        src,
+        "            s_acc1 += tile_a[lr1 * {tile}u + kk] * tile_b[kk * {tile}u + lc1];"
+    );
+    src.push_str("        }\n");
+    src.push_str("        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     src.push_str("    }\n");
+    src.push_str("    tile_c[tid] = s_acc0;\n");
+    src.push_str("    tile_c[tid + 128u] = s_acc1;\n");
+    src.push_str("#endif\n");
     src.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     let _ = writeln!(
         src,
