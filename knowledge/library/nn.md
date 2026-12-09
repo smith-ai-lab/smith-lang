@@ -7,7 +7,8 @@ built:
   - "`Linear[i: Nat, o: Nat]`, `linear`, `apply`, `init_linear` (Kaiming normal), and `init_linear_xavier` (Xavier/Glorot normal) using `std.random.Key`"
   - "`Norm[d: Nat]`, `init_norm`, `layer_norm`, and `rms_norm`"
   - "Activations `relu`, `sigmoid`, `silu`, `tanh`, `gelu`, `softmax`, and `log_softmax`"
-  - "Losses `mse`, `cross_entropy`, and `one_hot`"
+  - "Losses `mse`, `cross_entropy`, `one_hot`, `variance_loss`, `covariance_loss`, and `vicreg_loss`"
+  - "Whole-struct exponential moving average `ema_update[M]` via `Code[T]` for JEPA/V-JEPA target encoders"
 ---
 
 # Neural networks
@@ -44,6 +45,12 @@ Scalar activations (`relu`, `sigmoid`, `silu`, `tanh`, `gelu`) apply to `f32` va
 
 `mse` computes mean squared error between `[n]f32` predictions and targets. `cross_entropy` computes cross-entropy loss between unnormalized `[n]f32` logits and a target probability distribution (such as a vector from `one_hot`).
 
+## Non-collapsing continuous representations
+
+`ema_update(target, online, decay)` returns `decay * target + (1.0 - decay) * online` element-wise across any fixed-size model struct, tuple, or 1D/2D `f32` array via [`Code[T]`](../language/code.md), for JEPA / V-JEPA target encoders paired with [`std.autodiff.stop_grad`](autodiff.md).
+
+`variance_loss(z; gamma, eps)` penalizes collapsed feature dimensions via the mean hinge `relu(gamma - sqrt(var(z[:, j]) + eps))`. `covariance_loss(z)` penalizes correlated feature dimensions via the sum of squared off-diagonal covariance entries divided by `d`. `vicreg_loss(z_pred, z_target; inv, var, cov)` combines invariance MSE with variance and covariance regularization.
+
 ## What it holds
 
 | Name | Signature | Gives |
@@ -67,3 +74,7 @@ Scalar activations (`relu`, `sigmoid`, `silu`, `tanh`, `gelu`) apply to `f32` va
 | `mse` | `fn mse[n: Pos](pred: [n]f32, target: [n]f32) -> f32` | Mean squared error |
 | `cross_entropy` | `fn cross_entropy[n: Pos](logits: [n]f32, target: [n]f32) -> f32` | Cross-entropy loss over logits and target probabilities |
 | `one_hot` | `fn one_hot[n: Pos](index: 0..n) -> [n]f32` | One-hot vector with `1.0` at `index` |
+| `ema_update` | `fn ema_update[M](target: Code[M], online: Code[M], decay: Code[f32]) -> Code[M]` | Whole-struct EMA `decay * target + (1.0 - decay) * online` |
+| `variance_loss` | `fn variance_loss[b: Pos, d: Pos](z: [b, d]f32; gamma: f32 = 1.0, eps: f32 = 0.0001) -> f32` | VICReg variance hinge loss across feature dimensions |
+| `covariance_loss` | `fn covariance_loss[b: Pos, d: Pos](z: [b, d]f32) -> f32` | VICReg off-diagonal covariance penalty divided by `d` |
+| `vicreg_loss` | `fn vicreg_loss[b: Pos, d: Pos](z_pred: [b, d]f32, z_target: [b, d]f32; inv: f32 = 25.0, var: f32 = 25.0, cov: f32 = 1.0) -> f32` | Full VICReg invariance, variance, and covariance loss |

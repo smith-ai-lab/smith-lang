@@ -89,10 +89,12 @@ impl<'a> Checker<'a> {
         call: &Call,
         want: &Want,
     ) -> Option<Ty> {
-        let template = crate::values::template(&call.callee, call.name_pos)?;
-        if call.qualifier.is_some() {
-            return None;
-        }
+        let template = match &call.qualifier {
+            Some((qual, _)) => {
+                crate::values::template_qualified(qual, &call.callee, call.name_pos)?
+            }
+            None => crate::values::template(&call.callee, call.name_pos)?,
+        };
         // What is not built in it was reported, and nothing more is said.
         if template.broken {
             return Some(self.unknown_call(body, call));

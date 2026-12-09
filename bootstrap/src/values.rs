@@ -106,6 +106,9 @@ struct FileState {
     /// parameters there, by the name it gives them: the file, and the name the
     /// item has.
     imports: HashMap<String, (usize, String)>,
+    /// The modules it imports as qualifiers (`use std.nn.memory` or `use std.nn as n`),
+    /// by qualifier name: the file index of that module.
+    qualifiers: HashMap<String, usize>,
     /// What the items that are not built say.
     errors: Vec<Error>,
     /// How many copies of its items the tokens it was last given have, when it
@@ -140,9 +143,27 @@ thread_local! {
 }
 
 /// The function or struct with whole number parameters that the name is where
-/// it is written at `at`: one of the file that holds the place, or one that the
-/// file takes from another.
+/// it is written at `at`: one of the file that holds the place, one that the
+/// file takes from another, or a module-qualified name `member@module`.
 pub(crate) fn template(name: &str, at: Pos) -> Option<Rc<Template>> {
+    STATE.with(|s| {
+        let s = s.borrow();
+        if let Some((member, module)) = name.split_once('@') {
+            let &from = s.modules.get(module)?;
+            return s.files[from].templates.get(member).cloned();
+        }
+        let file = if at.line < STEP {
+            0
+        } else {
+            *s.placed.get(&(at.line / STEP))?
+        };
+        s.find(file, name)
+    })
+}
+
+/// The function or struct with whole number parameters that `qual.name` is
+/// where it is written at `at`.
+pub(crate) fn template_qualified(qual: &str, name: &str, at: Pos) -> Option<Rc<Template>> {
     STATE.with(|s| {
         let s = s.borrow();
         let file = if at.line < STEP {
@@ -150,7 +171,7 @@ pub(crate) fn template(name: &str, at: Pos) -> Option<Rc<Template>> {
         } else {
             *s.placed.get(&(at.line / STEP))?
         };
-        s.find(file, name)
+        s.find_qualified(file, qual, name)
     })
 }
 
@@ -641,6 +662,13 @@ impl State {
         self.files[*from].templates.get(original).cloned()
     }
 
+    /// The item with whole number parameters that `qual.name` is in a file.
+    fn find_qualified(&self, file: usize, qual: &str, name: &str) -> Option<Rc<Template>> {
+        let file = self.files.get(file)?;
+        let &from = file.qualifiers.get(qual)?;
+        self.files[from].templates.get(name).cloned()
+    }
+
     /// Rewrites the uses of templates among the tokens: those that say where
     /// the checker said what a name is, and those that write the numbers.
     fn rewrite(
@@ -673,6 +701,66 @@ impl State {
                 i += 1;
                 continue;
             };
+            if tokens.get(i + 1).map(|t| &t.tok) == Some(&Tok::Punct("."))
+                && let Some(Tok::Ident(member)) = tokens.get(i + 2).map(|t| &t.tok)
+                && let Some(template) = self.find_qualified(file, name, member)
+            {
+                let member_pos = tokens[i + 2].pos;
+                if let Some((from, of, numbers)) = self.said.get(&member_pos).cloned() {
+                    if let Some(tpl) = self.files[from].templates.get(&of).cloned()
+                        && self.allowed(&tpl, &numbers, member_pos, errors)
+                    {
+                        let copy = self.copy(&tpl, &numbers);
+                        if tpl.file != file {
+                            needed.push((tpl.file, copy.clone()));
+                        }
+                        out.push(t.clone());
+                        out.push(tokens[i + 1].clone());
+                        out.push(Token::new(Tok::Ident(copy), member_pos));
+                        i += 3;
+                        continue;
+                    }
+                } else if template.is_struct
+                    && !template.broken
+                    && template.params.iter().all(|p| p.default.is_some())
+                    && i > 0
+                    && matches!(tokens[i - 1].tok, Tok::Punct(":" | "->" | "[" | ","))
+                    && !matches!(
+                        tokens.get(i + 3).map(|t| &t.tok),
+                        Some(Tok::Punct("(" | "[" | "."))
+                    )
+                {
+                    let numbers: Vec<u64> =
+                        template.params.iter().filter_map(|p| p.default).collect();
+                    let copy = self.copy(&template, &numbers);
+                    if template.file != file {
+                        needed.push((template.file, copy.clone()));
+                    }
+                    out.push(t.clone());
+                    out.push(tokens[i + 1].clone());
+                    out.push(Token::new(Tok::Ident(copy), member_pos));
+                    i += 3;
+                    continue;
+                } else if tokens.get(i + 3).map(|t| &t.tok) == Some(&Tok::Punct("["))
+                    && let Some(close) = closing(&tokens, i + 3)
+                {
+                    out.push(t.clone());
+                    out.push(tokens[i + 1].clone());
+                    if template.broken {
+                        out.push(tokens[i + 2].clone());
+                    } else if let Some(numbers) =
+                        self.written(&template, &tokens[i + 2..=close], errors)
+                    {
+                        let copy = self.copy(&template, &numbers);
+                        if template.file != file {
+                            needed.push((template.file, copy.clone()));
+                        }
+                        out.push(Token::new(Tok::Ident(copy), member_pos));
+                    }
+                    i = close + 1;
+                    continue;
+                }
+            }
             if let Some((from, of, numbers)) = self.said.get(&t.pos).cloned() {
                 if let Some(template) = self.files[from].templates.get(&of).cloned()
                     && self.allowed(&template, &numbers, t.pos, errors)
@@ -1029,6 +1117,8 @@ fn shift(tokens: Vec<Token>, by: usize) -> Vec<Token> {
 /// tokens.
 struct UseLine {
     module: String,
+    /// The alias written with `as <name>` on a qualified module import, if any.
+    alias: Option<String>,
     /// The `(` that opens the names and the `)` that closes them, if it lists any.
     list: Option<(usize, usize)>,
     /// Each name listed, by the name it is, the name it is given, and the tokens
@@ -1059,7 +1149,11 @@ fn use_lines(tokens: &[Token]) -> Vec<UseLine> {
             }
             i += 1;
         }
+        let mut alias = None;
         if tokens.get(i).map(|t| &t.tok) == Some(&Tok::Keyword("as")) {
+            if let Some(Tok::Ident(given)) = tokens.get(i + 1).map(|t| &t.tok) {
+                alias = Some(given.clone());
+            }
             i += 2;
         }
         let mut list = None;
@@ -1089,6 +1183,7 @@ fn use_lines(tokens: &[Token]) -> Vec<UseLine> {
         }
         found.push(UseLine {
             module,
+            alias,
             list,
             names,
         });
@@ -1183,10 +1278,32 @@ fn module_file(state: &mut State, library: &Library, name: &str) -> Option<usize
 }
 
 /// Records the names a file takes from modules that are items with whole
-/// number parameters there.
+/// number parameters there, and the qualifiers it imports modules under.
 fn take_imports(state: &mut State, file: usize, base: &[Token]) {
     let mut taken = HashMap::new();
+    let mut qualifiers = HashMap::new();
     for line in use_lines(base) {
+        if line.list.is_none() {
+            if let Some(&from) = state.modules.get(&line.module) {
+                let qual = line.alias.unwrap_or_else(|| {
+                    line.module
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&line.module)
+                        .to_string()
+                });
+                qualifiers.insert(qual, from);
+            }
+            continue;
+        }
+        if line.module == "std" {
+            for (name, local, ..) in &line.names {
+                if let Some(&from) = state.modules.get(&format!("std.{name}")) {
+                    qualifiers.insert(local.clone(), from);
+                }
+            }
+            continue;
+        }
         let Some(&from) = state.modules.get(&line.module) else {
             continue;
         };
@@ -1197,6 +1314,7 @@ fn take_imports(state: &mut State, file: usize, base: &[Token]) {
         }
     }
     state.files[file].imports = taken;
+    state.files[file].qualifiers = qualifiers;
 }
 
 impl State {
@@ -1364,7 +1482,13 @@ pub(crate) fn run(
     };
     state.files.push(FileState::default());
     for line in use_lines(&base) {
-        module_file(&mut state, library, &line.module);
+        if line.list.is_some() && line.module == "std" {
+            for (name, ..) in &line.names {
+                module_file(&mut state, library, &format!("std.{name}"));
+            }
+        } else {
+            module_file(&mut state, library, &line.module);
+        }
     }
     if taken.is_empty() && state.modules.is_empty() {
         STATE.with(|s| *s.borrow_mut() = State::default());

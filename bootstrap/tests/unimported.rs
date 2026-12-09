@@ -128,18 +128,9 @@ type Held = (String, &'static str);
 fn names() -> &'static [Held] {
     static NAMES: crate::shared::Once<Vec<Held>> = crate::shared::Once::new();
     NAMES.get(|| {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../std");
-        let mut modules: Vec<_> = std::fs::read_dir(root)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|e| e == "smith"))
-            .filter(|p| p.file_stem().is_some_and(|s| s != "prelude"))
-            .collect();
-        modules.sort();
         let mut found: Vec<Held> = Vec::new();
-        for path in modules {
-            let module: &'static str =
-                Box::leak(path.file_stem().unwrap().to_str().unwrap().to_string().into_boxed_str());
+        for (name, path) in crate::shared::std_modules(false) {
+            let module: &'static str = Box::leak(name.into_boxed_str());
             let text = std::fs::read_to_string(&path).unwrap();
             let mut in_trait = false;
             let mut in_effect = false;
@@ -287,8 +278,11 @@ fn each_name_of_the_library_that_the_file_imports_is_not_refused(part: usize) {
         }
     }
     let size = |module: &str| {
-        std::fs::metadata(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../std/{module}.smith")))
-            .map_or(0, |m| m.len())
+        std::fs::metadata(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("../std/{}.smith", module.replace('.', "/"))),
+        )
+        .map_or(0, |m| m.len())
     };
     modules.sort_by_key(|(module, _)| (std::cmp::Reverse(size(module)), *module));
     // The names of a module are checked a few at a time, as a call that is not

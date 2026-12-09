@@ -10,9 +10,10 @@ The modules of the standard library, one file each, named for the module. A modu
 - [int.md](int.md): `std.int`, `narrow` and `clamp`, which take a value into the range expected, and arithmetic that wraps, for the ranges that fill a size.
 - [float.md](float.md): `std.float`, `sqrt`, `exp`, `ln`, `sin`, and `cos`, each rounded once, and `floor`, `ceil`, `trunc`, and `round`, which round a float to a whole number that is still a float.
 - [autodiff.md](autodiff.md): `std.autodiff`, with `grad` and `value_and_grad` for scalar reverse-mode automatic differentiation over `Code[T]`.
-- [nn.md](nn.md): `std.nn`, with fixed-size `Linear` and `Norm` layers, deterministic initialization, activations, and losses.
+- [nn.md](nn.md): `std.nn`, with fixed-size `Linear` and `Norm` layers, deterministic initialization, activations, losses, and `ema_update` / VICReg helpers.
+- [nn-memory.md](nn-memory.md): `std.nn.memory`, with surprise-driven nonlinear `Titans` MLP memory and error-correcting `Delta` matrix memory over fixed-size arrays on CPU or GPU.
 - [optim.md](optim.md): `std.optim`, with generic fixed-size SGD (`sgd_step`, `Sgd[M]`) and `Adam[M]` / AdamW optimizers over arbitrary model structs.
-- [pc.md](pc.md): `std.pc`, with Hebbian/Oja local synaptic rules and predictive coding (continuous iPC `tick` and settle-then-update `infer`/`updates`) over fixed-size models on CPU or GPU.
+- [pc.md](pc.md): `std.pc`, with Hebbian/Oja local synaptic rules and predictive coding (continuous iPC `tick`, settle-then-update `infer`/`updates`, and adaptive-compute `settle_until`) over fixed-size models on CPU or GPU.
 - [ode.md](ode.md): `std.ode`, with generic fixed-size ODE integrators (`euler`, `heun`, `rk4`), fixed-point iteration (`fixed_point`), and Flow Matching helpers (`flow_interpolate`, `flow_target`, `flow_sample`).
 - [ssm.md](ssm.md): `std.ssm`, with zero-order hold discretization (`discretize_zoh`), O(1) recurrent `ssm_step`, differentiable sequence `scan`, and Mamba-style `SelectiveSsm` blocks on CPU or GPU.
 - [bits.md](bits.md): `std.bits`, the `Bits` trait, and its functions on the bits of a range that fills a size.

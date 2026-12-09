@@ -3,8 +3,6 @@
 //! read from `std/`, so a struct that is added is covered by every property
 //! here.
 
-use std::path::Path;
-
 use smith::check;
 
 use crate::Test;
@@ -50,17 +48,8 @@ struct Hidden {
 fn hidden() -> &'static [Hidden] {
     static ALL: crate::shared::Once<Vec<Hidden>> = crate::shared::Once::new();
     ALL.get(|| {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../std");
-        let mut files: Vec<_> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|e| e == "smith"))
-            .filter(|p| p.file_stem().is_some_and(|s| s != "prelude"))
-            .collect();
-        files.sort();
         let mut found = Vec::new();
-        for file in files {
-            let module = file.file_stem().unwrap().to_str().unwrap().to_string();
+        for (module, file) in crate::shared::std_modules(false) {
             let text = std::fs::read_to_string(&file).unwrap();
             // A resource has no `Discard`, so a program that holds it and does
             // nothing with it is refused, which is not what is checked here.

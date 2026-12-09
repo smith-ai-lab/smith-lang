@@ -119,3 +119,52 @@ impl<K: PartialEq, V: Clone> Keyed<K, V> {
         timed(|| cell.get_or_init(|| made(make)).clone())
     }
 }
+
+/// Every `.smith` module under `../std`, sorted by its dotted module name
+/// (e.g. `"nn"`, `"nn.memory"`).
+pub fn std_modules(include_prelude: bool) -> Vec<(String, std::path::PathBuf)> {
+    fn walk(
+        dir: &std::path::Path,
+        prefix: &str,
+        include_prelude: bool,
+        out: &mut Vec<(String, std::path::PathBuf)>,
+    ) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                let Some(seg) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let next = if prefix.is_empty() {
+                    seg.to_string()
+                } else {
+                    format!("{prefix}.{seg}")
+                };
+                walk(&path, &next, include_prelude, out);
+            } else if path.extension().is_some_and(|e| e == "smith") {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !include_prelude && prefix.is_empty() && stem == "prelude" {
+                    continue;
+                }
+                let name = if prefix.is_empty() {
+                    stem.to_string()
+                } else {
+                    format!("{prefix}.{stem}")
+                };
+                out.push((name, path));
+            }
+        }
+    }
+
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../std");
+    let mut found = Vec::new();
+    walk(&dir, "", include_prelude, &mut found);
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}

@@ -1,6 +1,7 @@
 use std.autodiff (Differentiable, stop_grad)
 use std.bits (bit_and, shift_right)
 use std.float (cos, exp, ln, sqrt)
+use std.list (push)
 use std.random (Key, Words, bits, split, threefry)
 
 // A fully connected linear layer `y = weight @ x + bias`.
@@ -185,3 +186,265 @@ pub fn cross_entropy[n: Pos](logits: [n]f32, target: [n]f32) -> f32 {
 pub fn one_hot[n: Pos](index: 0..n) -> [n]f32 {
   for i { if i == index { 1.0 } else { 0.0 } }
 }
+
+// Scalar leaf helper for exponential moving average updates.
+fn ema_leaf_f32(t: f32, o: f32, decay: f32) -> f32 {
+  decay * t + (1.0 - decay) * o
+}
+
+// Compile-time binding emitted while traversing a model type for `ema_update`.
+enum EmaBind {
+  single: (str, Code[()])
+  typed: (str, str, Code[()])
+  tuple: (List[str], Code[()])
+}
+
+struct EmaGen {
+  next_tmp: Nat
+  binds: List[EmaBind]
+}
+
+fn ema_fresh_name(gen: mut EmaGen, _ctx: Code[()]) -> str {
+  id = gen.next_tmp
+  if id < 1000000000 {
+    gen.next_tmp = id + 1
+  }
+  "__ema_t{id}"
+}
+
+fn ema_wrap_binds(binds: List[EmaBind], body: Code[()]) -> Code[()] {
+  mut acc = body
+  loop k in 0..binds.size {
+    idx = binds.size - 1 - k
+    acc = match binds[idx] {
+      .single((name, rhs)) { __code_bind(name, rhs, acc) }
+      .typed((name, ty, rhs)) { __code_bind_typed(name, ty, rhs, acc) }
+      .tuple((names, rhs)) { __code_bind_tuple(names, rhs, acc) }
+    }
+  }
+  acc
+}
+
+fn ema_idx_vars(names: List[str], _ctx: Code[()]) -> List[Code[()]] {
+  mut idxs: List[Code[()]] = []
+  loop k in 0..names.size {
+    push(mut idxs, __code_var(names[k]))
+  }
+  idxs
+}
+
+fn build_ema_update_ty(
+  ty: str,
+  t: Code[()],
+  o: Code[()],
+  decay: Code[()],
+  gen: mut EmaGen,
+  fuel: Nat,
+) -> Code[()]
+  decreases fuel
+{
+  if fuel == 0 {
+    return __code_error("`ema_update` exceeded maximum type nesting depth")
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" {
+    mut args: List[Code[()]] = []
+    push(mut args, t)
+    push(mut args, o)
+    push(mut args, decay)
+    return __code_call(__code_cast(code { ema_leaf_f32 }), args)
+  }
+  if kind == "array" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 1 {
+      if __code_type_kind(elem_ty) == "f32" {
+        mut idx_names: List[str] = []
+        i0 = ema_fresh_name(mut gen, t)
+        push(mut idx_names, i0)
+        te = __code_index(t, ema_idx_vars(idx_names, t))
+        oe = __code_index(o, ema_idx_vars(idx_names, o))
+        mut args: List[Code[()]] = []
+        push(mut args, te)
+        push(mut args, oe)
+        push(mut args, decay)
+        body = __code_call(__code_cast(code { ema_leaf_f32 }), args)
+        out_name = ema_fresh_name(mut gen, t)
+        push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
+        return __code_var(out_name)
+      }
+      n = dims[0]
+      mut elems: List[Code[()]] = []
+      loop i in 0..n {
+        mut tidxs: List[Code[()]] = []
+        push(mut tidxs, __code_lit_int(i))
+        te = __code_index(t, tidxs)
+        mut oidxs: List[Code[()]] = []
+        push(mut oidxs, __code_lit_int(i))
+        oe = __code_index(o, oidxs)
+        step_el = build_ema_update_ty(elem_ty, te, oe, decay, mut gen, fuel - 1)
+        push(mut elems, step_el)
+      }
+      return __code_array(elems)
+    }
+  }
+  if kind == "matrix" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size == 2 {
+      if __code_type_kind(elem_ty) == "f32" {
+        mut idx_names: List[str] = []
+        r0 = ema_fresh_name(mut gen, t)
+        c0 = ema_fresh_name(mut gen, t)
+        push(mut idx_names, r0)
+        push(mut idx_names, c0)
+        te = __code_index(t, ema_idx_vars(idx_names, t))
+        oe = __code_index(o, ema_idx_vars(idx_names, o))
+        mut args: List[Code[()]] = []
+        push(mut args, te)
+        push(mut args, oe)
+        push(mut args, decay)
+        body = __code_call(__code_cast(code { ema_leaf_f32 }), args)
+        out_name = ema_fresh_name(mut gen, t)
+        push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
+        return __code_var(out_name)
+      }
+      rows = dims[0]
+      cols = dims[1]
+      mut row_codes: List[Code[()]] = []
+      loop r in 0..rows {
+        mut col_codes: List[Code[()]] = []
+        loop c in 0..cols {
+          mut tidxs: List[Code[()]] = []
+          push(mut tidxs, __code_lit_int(r))
+          push(mut tidxs, __code_lit_int(c))
+          te = __code_index(t, tidxs)
+          mut oidxs: List[Code[()]] = []
+          push(mut oidxs, __code_lit_int(r))
+          push(mut oidxs, __code_lit_int(c))
+          oe = __code_index(o, oidxs)
+          step_el = build_ema_update_ty(elem_ty, te, oe, decay, mut gen, fuel - 1)
+          push(mut col_codes, step_el)
+        }
+        push(mut row_codes, __code_array(col_codes))
+      }
+      return __code_array(row_codes)
+    }
+  }
+  if kind == "struct" {
+    sname = __code_type_name(ty)
+    fields = __code_type_fields(ty)
+    mut pairs: List[(str, Code[()])] = []
+    loop i in 0..fields.size {
+      (fname, fty) = fields[i]
+      tf = __code_field(t, fname)
+      of = __code_field(o, fname)
+      step_f = build_ema_update_ty(fty, tf, of, decay, mut gen, fuel - 1)
+      push(mut pairs, (fname, step_f))
+    }
+    return __code_struct(sname, pairs)
+  }
+  if kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut tnames: List[str] = []
+    mut onames: List[str] = []
+    loop _ in 0..fields.size {
+      tn = ema_fresh_name(mut gen, t)
+      on = ema_fresh_name(mut gen, o)
+      push(mut tnames, tn)
+      push(mut onames, on)
+    }
+    mut tbind: List[str] = []
+    mut obind: List[str] = []
+    loop i in 0..tnames.size {
+      push(mut tbind, tnames[i])
+    }
+    loop i in 0..onames.size {
+      push(mut obind, onames[i])
+    }
+    push(mut gen.binds, .tuple((tbind, t)))
+    push(mut gen.binds, .tuple((obind, o)))
+    mut elems: List[Code[()]] = []
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      if i < tnames.size and i < onames.size {
+        step_el = build_ema_update_ty(
+          fty,
+          __code_var(tnames[i]),
+          __code_var(onames[i]),
+          decay,
+          mut gen,
+          fuel - 1,
+        )
+        push(mut elems, step_el)
+      }
+    }
+    return __code_tuple(elems)
+  }
+  __code_error("`ema_update` supports `f32` scalars, fixed-size arrays, tuples, and structs")
+}
+
+// Whole-struct exponential moving average update:
+// `decay * target + (1.0 - decay) * online` element-wise over any fixed-size
+// model type `M` (for JEPA / V-JEPA target encoders).
+pub fn ema_update[M](target: Code[M], online: Code[M], decay: Code[f32]) -> Code[M] {
+  tc = __code_cast(target)
+  oc = __code_cast(online)
+  dc = __code_cast(decay)
+  ty = __code_type(tc)
+  mut gen = EmaGen(next_tmp: 0, binds: [])
+  tname = ema_fresh_name(mut gen, tc)
+  oname = ema_fresh_name(mut gen, oc)
+  dname = ema_fresh_name(mut gen, dc)
+  push(mut gen.binds, .single((tname, tc)))
+  push(mut gen.binds, .single((oname, oc)))
+  push(mut gen.binds, .typed((dname, "f32", dc)))
+  res = build_ema_update_ty(
+    ty,
+    __code_var(tname),
+    __code_var(oname),
+    __code_var(dname),
+    mut gen,
+    64,
+  )
+  __code_cast(ema_wrap_binds(gen.binds, res))
+}
+
+// VICReg variance regularization loss: mean hinge
+// `relu(gamma - sqrt(var(z[:, j]) + eps))` across feature dimensions `d`.
+pub fn variance_loss[b: Pos, d: Pos](
+  z: [b, d]f32;
+  gamma: f32 = 1.0,
+  eps: f32 = 0.0001,
+) -> f32 {
+  mu = for j { mean(for i { z[i, j] }) }
+  var = for j { mean(for i { (z[i, j] - mu[j]) ^ 2 }) }
+  mean(for j { relu(gamma - sqrt(var[j] + eps)) })
+}
+
+// VICReg covariance regularization loss: sum of squared off-diagonal
+// covariance entries of `z` divided by `d`.
+pub fn covariance_loss[b: Pos, d: Pos](z: [b, d]f32) -> f32 {
+  mu = for j { mean(for i { z[i, j] }) }
+  centered = for i, j { z[i, j] - mu[j] }
+  cov = for j, k { mean(for i { centered[i, j] * centered[i, k] }) }
+  all_sq = mean(for j { sum(for k { cov[j, k] * cov[j, k] }) })
+  diag_sq = mean(for j { cov[j, j] * cov[j, j] })
+  all_sq - diag_sq
+}
+
+// Full VICReg non-contrastive anti-collapse loss combining invariance (MSE),
+// variance hinge, and off-diagonal covariance penalties.
+pub fn vicreg_loss[b: Pos, d: Pos](
+  z_pred: [b, d]f32,
+  z_target: [b, d]f32;
+  inv: f32 = 25.0,
+  var: f32 = 25.0,
+  cov: f32 = 1.0,
+) -> f32 {
+  inv_loss = mean(for i { mean(for j { (z_pred[i, j] - z_target[i, j]) ^ 2 }) })
+  var_loss = variance_loss(z_pred) + variance_loss(z_target)
+  cov_loss = covariance_loss(z_pred) + covariance_loss(z_target)
+  inv * inv_loss + var * var_loss + cov * cov_loss
+}
+
