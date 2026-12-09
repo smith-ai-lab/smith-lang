@@ -38,13 +38,7 @@ const SECOND: &str = "Zp";
 fn sources() -> Vec<String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut paths = vec![root.join("src/check.rs"), root.join("src/check/traits.rs")];
-    let mut modules: Vec<_> = std::fs::read_dir(root.join("../std"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "smith"))
-        .collect();
-    modules.sort();
-    paths.extend(modules);
+    paths.extend(crate::shared::std_modules(true).into_iter().map(|(_, p)| p));
     paths.iter().map(|p| std::fs::read_to_string(p).unwrap()).collect()
 }
 

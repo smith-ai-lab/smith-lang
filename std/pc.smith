@@ -235,3 +235,57 @@ pub fn updates[i: Nat, h: Nat, o: Nat](
     b2: g2.bias,
   )
 }
+
+// Result of adaptive-compute settling (`settle_until`), carrying the settled
+// latent state, the number of relaxation steps performed, and the final energy.
+pub struct Settled[h: Nat, o: Nat] {
+  pub state: PcState[h, o]
+  pub steps: Nat
+  pub energy: f32
+}
+
+// Adaptive-compute settling: relaxes `state` by local energy descent while
+// holding `model` fixed, stopping early as soon as `total_energy <= tol` or
+// `max_steps` iterations have been performed.
+pub fn settle_until[i: Nat, h: Nat, o: Nat](
+  model: PcNet[i, h, o],
+  state: PcState[h, o],
+  input: [i]f32,
+  target: [o]f32;
+  state_lr: f32 = 0.1,
+  tol: f32 = 0.001,
+  max_steps: Nat = 100,
+) -> Settled[h, o] {
+  mu1 = affine(model.w1, model.b1, input)
+  mut hidden = state.hidden
+  h0 = hidden
+  h0_act = for j { tanh(h0[j]) }
+  mut pred = affine(model.w2, model.b2, h0_act)
+  mut cur_energy = energy(mu1, h0) + energy(pred, target)
+  mut steps_taken: Nat = 0
+  loop k in 0..max_steps {
+    if cur_energy <= tol {
+      break
+    }
+    h_cur = hidden
+    e1 = error(mu1, h_cur)
+    h_act = for j { tanh(h_cur[j]) }
+    e2 = error(pred, target)
+    back_e = mat_t_vec(model.w2, e2)
+    next_h = for j {
+      h_cur[j] - state_lr * (e1[j] - (1.0 - h_act[j] * h_act[j]) * back_e[j])
+    }
+    hidden = next_h
+    steps_taken = k + 1
+    next_act = for j { tanh(next_h[j]) }
+    next_pred = affine(model.w2, model.b2, next_act)
+    pred = next_pred
+    cur_energy = energy(mu1, next_h) + energy(next_pred, target)
+  }
+  Settled(
+    state: PcState(hidden: hidden, pred: pred),
+    steps: steps_taken,
+    energy: cur_energy,
+  )
+}
+

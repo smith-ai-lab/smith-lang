@@ -122,20 +122,14 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
 fn standard_library(root: &Path, numeric: &[Vec<String>]) {
     let std = root.join("..").join("std");
     println!("cargo:rerun-if-changed=../std");
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&std)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "smith"))
-        // The prelude is read with every program, not imported.
-        .filter(|p| p.file_stem().is_some_and(|s| s != "prelude"))
-        .collect();
-    files.sort();
+    let mut modules: Vec<(String, PathBuf)> = Vec::new();
+    collect_std_modules(&std, "", &mut modules);
+    modules.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out = String::from(
         "/// The source of the module of the standard library with the name.\n\
          fn library_source(module: &str) -> Option<&'static str> {\n    match module {\n",
     );
-    for file in &files {
-        let name = file.file_stem().unwrap().to_str().unwrap();
+    for (name, file) in &modules {
         writeln!(
             out,
             "        {name:?} => Some(include_str!({:?})),",
@@ -144,10 +138,7 @@ fn standard_library(root: &Path, numeric: &[Vec<String>]) {
         .unwrap();
     }
     out.push_str("        _ => None,\n    }\n}\n");
-    let names: Vec<String> = files
-        .iter()
-        .map(|f| format!("{:?}", f.file_stem().unwrap().to_str().unwrap()))
-        .collect();
+    let names: Vec<String> = modules.iter().map(|(n, _)| format!("{n:?}")).collect();
     writeln!(
         out,
         "\n/// The names of the modules of the standard library, in order.\n\
@@ -162,8 +153,7 @@ fn standard_library(root: &Path, numeric: &[Vec<String>]) {
          /// written with `pub`, and the functions of its traits.\n\
          const STD_EXPORTS: &[(&str, &[&str])] = &[\n",
     );
-    for file in &files {
-        let name = file.file_stem().unwrap().to_str().unwrap();
+    for (name, file) in &modules {
         let exported = exports(&std::fs::read_to_string(file).unwrap());
         writeln!(out, "    ({name:?}, &{exported:?}),").unwrap();
     }
@@ -176,33 +166,33 @@ fn standard_library(root: &Path, numeric: &[Vec<String>]) {
          /// library that write its name or one of its functions' names.\n\
          const NUMERIC_USERS: &[&[&str]] = &[\n",
     );
-    let texts: Vec<String> = files
+    let texts: Vec<String> = modules
         .iter()
-        .map(|f| std::fs::read_to_string(f).unwrap())
+        .map(|(_, f)| std::fs::read_to_string(f).unwrap())
         .collect();
     for names in numeric {
-        let users: Vec<&str> = files
+        let users: Vec<&str> = modules
             .iter()
             .zip(&texts)
             .filter(|(_, text)| {
                 text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
                     .any(|word| names.iter().any(|n| n == word))
             })
-            .map(|(f, _)| f.file_stem().unwrap().to_str().unwrap())
+            .map(|((name, _), _)| name.as_str())
             .collect();
         writeln!(out, "    &{users:?},").unwrap();
     }
     out.push_str("];\n");
     // The modules that write the name of the trait `Function`, which ask that
     // a function of the program be given one.
-    let users: Vec<&str> = files
+    let users: Vec<&str> = modules
         .iter()
         .zip(&texts)
         .filter(|(_, text)| {
             text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
                 .any(|word| word == "Function")
         })
-        .map(|(f, _)| f.file_stem().unwrap().to_str().unwrap())
+        .map(|((name, _), _)| name.as_str())
         .collect();
     writeln!(
         out,
@@ -212,6 +202,47 @@ fn standard_library(root: &Path, numeric: &[Vec<String>]) {
     .unwrap();
     let dest = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("std_modules.rs");
     std::fs::write(dest, out).unwrap();
+}
+
+/// Recursively collects `.smith` modules under `dir`, skipping `std/prelude.smith`,
+/// returning `(dotted_module_name, path)` pairs.
+fn collect_std_modules(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            let Some(seg) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let next_prefix = if prefix.is_empty() {
+                seg.to_string()
+            } else {
+                format!("{prefix}.{seg}")
+            };
+            println!(
+                "cargo:rerun-if-changed=../std/{}",
+                next_prefix.replace('.', "/")
+            );
+            collect_std_modules(&path, &next_prefix, out);
+        } else if path.extension().is_some_and(|e| e == "smith") {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            // The prelude is read with every program, not imported.
+            if prefix.is_empty() && stem == "prelude" {
+                continue;
+            }
+            let name = if prefix.is_empty() {
+                stem.to_string()
+            } else {
+                format!("{prefix}.{stem}")
+            };
+            out.push((name, path));
+        }
+    }
 }
 
 /// The names of the items a module writes with `pub`, and of the functions of

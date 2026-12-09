@@ -5,7 +5,7 @@
 //! that is added is covered by every property here.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use smith::diag::Pos;
@@ -174,22 +174,12 @@ struct Module {
 fn library() -> &'static [Module] {
     static LIBRARY: crate::shared::Once<Vec<Module>> = crate::shared::Once::new();
     LIBRARY.get(|| {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../std");
-        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|e| e == "smith"))
-            // The prelude is read with every program and is not a module.
-            .filter(|p| p.file_stem().is_some_and(|s| s != "prelude"))
-            .collect();
-        files.sort();
-        files
-            .iter()
-            .map(|file| {
-                let name = file.file_stem().unwrap().to_str().unwrap().to_string();
+        crate::shared::std_modules(false)
+            .into_iter()
+            .map(|(name, file)| {
                 let mut names = Vec::new();
                 let mut in_effect = false;
-                for line in std::fs::read_to_string(file).unwrap().lines() {
+                for line in std::fs::read_to_string(&file).unwrap().lines() {
                     // An operation of a public effect that is written `pub` is
                     // imported by its own name.
                     if in_effect && let Some(rest) = line.trim_start().strip_prefix("pub fn ") {

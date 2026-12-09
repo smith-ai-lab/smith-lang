@@ -484,10 +484,7 @@ impl<'a> Defs<'a> {
         let module = (self.file.modules.iter())
             .find(|(n, _)| *n == module_of(def.pos))
             .map_or("its module", |(_, name)| name.as_str());
-        let file = match module.strip_prefix("std.") {
-            Some(name) => format!("std/{name}.smith"),
-            None => format!("{}.smith", module.replace('.', "/")),
-        };
+        let file = format!("{}.smith", module.replace('.', "/"));
         let names: Vec<String> = private.iter().map(|n| format!("`{n}`")).collect();
         Some(
             Error::new(

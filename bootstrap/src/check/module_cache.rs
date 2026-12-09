@@ -25,13 +25,28 @@ struct BuiltinStdMeta {
 static BUILTIN_STD_META: [OnceLock<Option<BuiltinStdMeta>>; LIBRARY_MODULES.len()] =
     [const { OnceLock::new() }; LIBRARY_MODULES.len()];
 
+fn is_builtin_std_group(prefix: &str, names: &[&str]) -> bool {
+    if prefix == "std" {
+        return true;
+    }
+    let Some(short) = prefix.strip_prefix("std.") else {
+        return false;
+    };
+    if library_source(short).is_some() {
+        return false;
+    }
+    names
+        .iter()
+        .any(|name| library_source(&format!("{short}.{name}")).is_some())
+}
+
 fn builtin_std_meta(std_idx: usize) -> Option<&'static BuiltinStdMeta> {
     BUILTIN_STD_META[std_idx]
         .get_or_init(|| {
             let short = LIBRARY_MODULES[std_idx];
             let source = library_source(short)?;
             let source_hash = cache::sha256::digest(source.as_bytes());
-            let uses = parse_leading_uses(source, &|p, _| p == "std")?;
+            let uses = parse_leading_uses(source, &is_builtin_std_group)?;
             Some(BuiltinStdMeta { source_hash, uses })
         })
         .as_ref()

@@ -9,6 +9,7 @@ built:
   - "Fixed-size `PcNet[i, h, o]` and `PcState[h, o]` with `init_pc_net`, `forward`, `init_state`, and `total_energy`"
   - "Continuous Incremental Predictive Coding (`tick`) updating latent activities and weights simultaneously in one local pass"
   - "Settle-then-update predictive coding (`infer`, `updates`) returning `PcNet[i, h, o]` energy gradients compatible with `std.optim`"
+  - "Adaptive-compute settling (`Settled[h, o]`, `settle_until`) stopping early once `total_energy <= tol` or `max_steps` is reached"
 ---
 
 # Predictive coding and local learning
@@ -47,19 +48,20 @@ mut state = init_state(model, x)
 _ = tick(mut state, mut model, x, y, 0.25, 0.03)
 ```
 
-## Settle-then-update (`infer` and `updates`)
+## Settle-then-update (`infer`, `settle_until`, and `updates`)
 
-For classic predictive coding or hybrid training with [`std.optim`](optim.md), `infer(model, input, target, steps, x_lr)` holds `model` fixed and relaxes `state` for `steps` iterations to minimize `total_energy`. `updates(model, state, input, target)` returns local per-layer energy gradients as `PcNet[i, h, o]`, which plugs directly into `sgd_step`, `sgd_update`, or `adam_update`.
+For classic predictive coding or hybrid training with [`std.optim`](optim.md), `infer(model, input, target, steps, x_lr)` holds `model` fixed and relaxes `state` for `steps` iterations to minimize `total_energy`. `settle_until(model, state, input, target; state_lr, tol, max_steps)` performs adaptive-compute settling, stopping early as soon as `total_energy <= tol` or `max_steps` is reached and returning `Settled[h, o]` with `state`, `steps`, and `energy`. `updates(model, state, input, target)` returns local per-layer energy gradients as `PcNet[i, h, o]`, which plugs directly into `sgd_step`, `sgd_update`, or `adam_update`.
 
 ```
 use std.optim (adam_update, init_adam)
-use std.pc (PcNet, infer, init_pc_net, updates)
+use std.pc (PcNet, init_pc_net, init_state, settle_until, updates)
 use std.random (seeded)
 
 mut model: PcNet[2, 4, 1] = init_pc_net(seeded(7))
 mut opt = init_adam(model, 0.05, 0.9, 0.999, 0.00000001, 0.0)
-settled = infer(model, x, y, 8, 0.25)
-grads = updates(model, settled, x, y)
+s0 = init_state(model, x)
+settled = settle_until(model, s0, x, y, state_lr: 0.25, tol: 0.001, max_steps: 20)
+grads = updates(model, settled.state, x, y)
 (next_opt, next_model) = adam_update(opt, model, grads)
 ```
 
@@ -77,10 +79,12 @@ grads = updates(model, settled, x, y)
 | `propagate_error` | `fn propagate_error[i: Nat, o: Nat](layer: Linear[i, o], err: [o]f32) -> [i]f32` | Pre-synaptic error projection `W^T @ err` |
 | `PcNet` | `struct PcNet[i: Nat, h: Nat, o: Nat] { pub w1: [h, i]f32, pub b1: [h]f32, pub w2: [o, h]f32, pub b2: [o]f32 }` | Two-layer predictive coding network |
 | `PcState` | `struct PcState[h: Nat, o: Nat] { pub hidden: [h]f32, pub pred: [o]f32 }` | Persistent latent activities and output prediction |
+| `Settled` | `struct Settled[h: Nat, o: Nat] { pub state: PcState[h, o], pub steps: Nat, pub energy: f32 }` | Adaptive-compute settling result with state, step count, and final energy |
 | `init_pc_net` | `fn init_pc_net[i: Pos, h: Pos, o: Nat](key: take Key) -> PcNet[i, h, o]` | Deterministic Kaiming normal initialization of `PcNet` |
 | `forward` | `fn forward[i: Nat, h: Nat, o: Nat](model: PcNet[i, h, o], input: [i]f32) -> [o]f32` | Forward pass `l2(tanh(l1(input)))` |
 | `init_state` | `fn init_state[i: Nat, h: Nat, o: Nat](model: PcNet[i, h, o], input: [i]f32) -> PcState[h, o]` | Forward-equilibrium latent state for `input` |
 | `total_energy` | `fn total_energy[i: Nat, h: Nat, o: Nat](model: PcNet[i, h, o], state: PcState[h, o], input: [i]f32, target: [o]f32) -> f32` | Total local variational free energy across layers |
 | `tick` | `fn tick[i: Nat, h: Nat, o: Nat](state: mut PcState[h, o], model: mut PcNet[i, h, o], input: [i]f32, target: [o]f32, x_lr: f32, w_lr: f32) -> f32` | Continuous iPC step updating `state` and `model` simultaneously |
 | `infer` | `fn infer[i: Nat, h: Nat, o: Nat](model: PcNet[i, h, o], input: [i]f32, target: [o]f32, steps: Nat, x_lr: f32) -> PcState[h, o]` | Iterative latent relaxation holding weights fixed |
+| `settle_until` | `fn settle_until[i: Nat, h: Nat, o: Nat](model: PcNet[i, h, o], state: PcState[h, o], input: [i]f32, target: [o]f32; state_lr: f32 = 0.1, tol: f32 = 0.001, max_steps: Nat = 100) -> Settled[h, o]` | Adaptive-compute latent relaxation stopping when `total_energy <= tol` or `max_steps` is reached |
 | `updates` | `fn updates[i: Nat, h: Nat, o: Nat](model: PcNet[i, h, o], state: PcState[h, o], input: [i]f32, target: [o]f32) -> PcNet[i, h, o]` | Local per-layer energy gradients compatible with `std.optim` |

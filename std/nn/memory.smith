@@ -1,0 +1,131 @@
+use std.nn (Linear, init_linear_xavier, tanh)
+use std.random (Key, split)
+
+// Fast-weight nonlinear associative memory (Titans): a two-layer MLP
+// (`k -> k -> v` with `tanh` hidden activations) updated online by a
+// surprise-driven gradient rule with momentum and adaptive weight decay.
+pub struct Titans[k: Nat, v: Nat] {
+  pub w1: [k, k]f32
+  pub b1: [k]f32
+  pub w2: [v, k]f32
+  pub b2: [v]f32
+  pub s_w1: [k, k]f32
+  pub s_b1: [k]f32
+  pub s_w2: [v, k]f32
+  pub s_b2: [v]f32
+}
+
+// Deterministically initializes a `Titans[k, v]` memory with small finite
+// Xavier weights and zero momentum buffers.
+pub fn titans[k: Pos, v: Pos](key: take Key) -> Titans[k, v] {
+  (k1, k2) = split(take key)
+  l1: Linear[k, k] = init_linear_xavier(take k1)
+  l2: Linear[k, v] = init_linear_xavier(take k2)
+  Titans(
+    w1: l1.weight,
+    b1: l1.bias,
+    w2: l2.weight,
+    b2: l2.bias,
+    s_w1: for _r, _c { 0.0 },
+    s_b1: for _ { 0.0 },
+    s_w2: for _r, _c { 0.0 },
+    s_b2: for _ { 0.0 },
+  )
+}
+
+fn affine[i: Nat, o: Nat](w: [o, i]f32, b: [o]f32, x: [i]f32) -> [o]f32 {
+  for r { sum(for c { w[r, c] * x[c] }) + b[r] }
+}
+
+fn mat_t_vec[i: Nat, o: Nat](w: [o, i]f32, err: [o]f32) -> [i]f32 {
+  for c { sum(for r { w[r, c] * err[r] }) }
+}
+
+// Queries a `Titans[k, v]` memory without modifying its weights.
+pub fn titans_query[k: Nat, v: Nat](mem: Titans[k, v], query: [k]f32) -> [v]f32 {
+  z1 = affine(mem.w1, mem.b1, query)
+  h = for j { tanh(z1[j]) }
+  affine(mem.w2, mem.b2, h)
+}
+
+// Online surprise-driven memory step for `Titans[k, v]`:
+// computes the gradient of `0.5 * sum((M(key) - value)^2)` with respect to the
+// MLP weights, updates surprise momentum `S' = momentum * S - lr * grad`,
+// applies adaptive weight decay `W' = (1 - decay) * W + S'`, and returns
+// `(updated_mem, titans_query(updated_mem, query))`.
+pub fn titans_step[k: Nat, v: Nat](
+  mem: Titans[k, v],
+  key: [k]f32,
+  value: [v]f32,
+  query: [k]f32;
+  lr: f32 = 0.05,
+  momentum: f32 = 0.9,
+  decay: f32 = 0.01,
+) -> (Titans[k, v], [v]f32) {
+  z1 = affine(mem.w1, mem.b1, key)
+  h = for j { tanh(z1[j]) }
+  pred = affine(mem.w2, mem.b2, h)
+  d_pred = for r { pred[r] - value[r] }
+
+  d_h = mat_t_vec(mem.w2, d_pred)
+  d_z1 = for j { d_h[j] * (1.0 - h[j] * h[j]) }
+
+  ns_w1 = for r, c { momentum * mem.s_w1[r, c] - lr * d_z1[r] * key[c] }
+  ns_b1 = for r { momentum * mem.s_b1[r] - lr * d_z1[r] }
+  ns_w2 = for r, c { momentum * mem.s_w2[r, c] - lr * d_pred[r] * h[c] }
+  ns_b2 = for r { momentum * mem.s_b2[r] - lr * d_pred[r] }
+
+  retain = 1.0 - decay
+  nw1 = for r, c { retain * mem.w1[r, c] + ns_w1[r, c] }
+  nb1 = for r { retain * mem.b1[r] + ns_b1[r] }
+  nw2 = for r, c { retain * mem.w2[r, c] + ns_w2[r, c] }
+  nb2 = for r { retain * mem.b2[r] + ns_b2[r] }
+
+  next_mem: Titans[k, v] = Titans(
+    w1: nw1,
+    b1: nb1,
+    w2: nw2,
+    b2: nb2,
+    s_w1: ns_w1,
+    s_b1: ns_b1,
+    s_w2: ns_w2,
+    s_b2: ns_b2,
+  )
+  (next_mem, titans_query(next_mem, query))
+}
+
+// Fast error-correcting delta-rule matrix memory (Gated DeltaNet).
+pub struct Delta[k: Nat, v: Nat] {
+  pub state: [v, k]f32
+}
+
+// Initializes a zero `Delta[k, v]` associative memory matrix.
+pub fn delta[k: Nat, v: Nat]() -> Delta[k, v] {
+  Delta(state: for _r, _c { 0.0 })
+}
+
+// Queries a `Delta[k, v]` memory by matrix-vector product `state @ query`.
+pub fn delta_query[k: Nat, v: Nat](mem: Delta[k, v], query: [k]f32) -> [v]f32 {
+  for r { sum(for c { mem.state[r, c] * query[c] }) }
+}
+
+// Online error-correcting delta-rule step:
+// recalls `old = state @ key`, computes error `err = value - old`, updates
+// `state' = (1 - decay) * state + beta * outer(err, key)` to erase stale
+// associations before writing new ones, and returns
+// `(updated_mem, delta_query(updated_mem, query))`.
+pub fn delta_step[k: Nat, v: Nat](
+  mem: Delta[k, v],
+  key: [k]f32,
+  value: [v]f32,
+  query: [k]f32;
+  beta: f32 = 0.2,
+  decay: f32 = 0.01,
+) -> (Delta[k, v], [v]f32) {
+  old = delta_query(mem, key)
+  err = for r { value[r] - old[r] }
+  retain = 1.0 - decay
+  next_state = for r, c { retain * mem.state[r, c] + beta * err[r] * key[c] }
+  next_mem: Delta[k, v] = Delta(state: next_state)
+  (next_mem, delta_query(next_mem, query))
+}
