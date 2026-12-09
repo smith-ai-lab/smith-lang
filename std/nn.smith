@@ -448,3 +448,109 @@ pub fn vicreg_loss[b: Pos, d: Pos](
   inv * inv_loss + var * var_loss + cov * cov_loss
 }
 
+// Splits a 2D multi-channel frame `[ph * p, pw * p, c]f32` into a sequence of
+// `ph * pw` flattened patches `[ph * pw, p * p * c]f32` in row-major order.
+pub fn patchify[ph: Pos, pw: Pos, p: Pos, c: Pos](
+  frame: [ph * p, pw * p, c]f32,
+) -> [ph * pw, p * p * c]f32 {
+  for idx, k {
+    pr = idx / pw
+    pc = idx % pw
+    pix = k / c
+    ch = k % c
+    dr = pix / p
+    dc = pix % p
+    r: Nat = pr * p + dr
+    col: Nat = pc * p + dc
+    frame[r, col, ch]
+  }
+}
+
+// Reconstructs a 2D multi-channel frame `[ph * p, pw * p, c]f32` from a
+// sequence of flattened patches `[ph * pw, p * p * c]f32`.
+// Exact inverse of `patchify`: `unpatchify(patchify(img))` recovers `img`.
+pub fn unpatchify[ph: Pos, pw: Pos, p: Pos, c: Pos](
+  patches: [ph * pw, p * p * c]f32,
+) -> [ph * p, pw * p, c]f32 {
+  for r, col, ch {
+    pr = r / p
+    dr = r % p
+    pc = col / p
+    dc = col % p
+    idx: Nat = pr * pw + pc
+    pix: Nat = dr * p + dc
+    k: Nat = pix * c + ch
+    patches[idx, k]
+  }
+}
+
+// A 2D spatial convolution layer with kernel `[out_c, in_c, kh, kw]f32` and
+// per-output-channel bias `[out_c]f32`.
+pub struct Conv2d[in_c: Nat, out_c: Nat, kh: Nat, kw: Nat] {
+  pub weight: [out_c, in_c, kh, kw]f32
+  pub bias: [out_c]f32
+}
+
+// Initializes a `Conv2d[in_c, out_c, kh, kw]` layer deterministically with
+// Kaiming normal weights (`std = sqrt(2 / (in_c * kh * kw))`) and zero biases.
+pub fn conv2d_init[in_c: Pos, out_c: Nat, kh: Pos, kw: Pos](
+  key: take Key,
+) -> Conv2d[in_c, out_c, kh, kw] {
+  (k0, k1) = split(take key)
+  s0 = bits(take k0)
+  s1 = bits(take k1)
+  fan_in: f32 = float(in_c * kh * kw)
+  scale: f32 = sqrt(2.0 / fan_in)
+  Conv2d(
+    weight: for oc, ic, r, c {
+      a: u64 = (oc * in_c + ic) % 4294967296
+      b: u64 = (r * kw + c) % 4294967296
+      w = threefry(Words(first: a, second: b), Words(first: s0, second: s1))
+      normal_from_bits(w.first) * scale
+    },
+    bias: for _ { 0.0 },
+  )
+}
+
+// Applies a 2D spatial convolution to an `[h, w, in_c]f32` frame with optional
+// `stride` (default `1`) and zero-padding `pad` (default `0`).
+// Output spatial dimensions `(oh, ow)` are statically checked to equal
+// `((h + 2 * pad - kh) / stride + 1, (w + 2 * pad - kw) / stride + 1)`.
+pub fn conv2d[
+  h: Pos,
+  w: Pos,
+  in_c: Pos,
+  out_c: Nat,
+  kh: Pos,
+  kw: Pos,
+  oh: Pos,
+  ow: Pos,
+](
+  layer: Conv2d[in_c, out_c, kh, kw],
+  input: [h, w, in_c]f32;
+  stride: Pos = 1,
+  pad: Nat = 0,
+) -> [oh, ow, out_c]f32
+  requires h + 2 * pad >= kh
+  requires w + 2 * pad >= kw
+  requires (oh - 1) * stride + kh <= h + 2 * pad
+  requires oh * stride + kh > h + 2 * pad
+  requires (ow - 1) * stride + kw <= w + 2 * pad
+  requires ow * stride + kw > w + 2 * pad
+{
+  weight = layer.weight
+  for oy, ox, oc {
+    sum(for ic, ky, kx {
+      iy_pad = oy * stride + ky
+      ix_pad = ox * stride + kx
+      val = if iy_pad >= pad and iy_pad < h + pad and ix_pad >= pad and ix_pad < w + pad {
+        iy: Nat = iy_pad - pad
+        ix: Nat = ix_pad - pad
+        input[iy, ix, ic]
+      } else {
+        0.0
+      }
+      weight[oc, ic, ky, kx] * val
+    }) + layer.bias[oc]
+  }
+}
