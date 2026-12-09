@@ -53,6 +53,18 @@ pub const ONCE: &[Test] = &[
         "std_iter_random_access_property_matches_general_fallback",
         std_iter_random_access_property_matches_general_fallback,
     ),
+    (
+        "std_iter_range_step_edges_break_and_pipeline",
+        std_iter_range_step_edges_break_and_pipeline,
+    ),
+    (
+        "std_iter_range_step_zero_alloc_inlined",
+        std_iter_range_step_zero_alloc_inlined,
+    ),
+    (
+        "std_iter_range_step_property_matches_exact_progression",
+        std_iter_range_step_property_matches_exact_progression,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -924,3 +936,236 @@ fn std_iter_random_access_native_matches_evaluator() {
     assert_eq!(ran.status, 0);
     assert_eq!(ran.stdout, expected);
 }
+
+/// `iter.range_step` handles basic progressions, empty ranges, oversized steps,
+/// boundaries near `u64.max`, early `break`, `|>` pipelines, and O(1)
+/// `RandomAccess` composition.
+fn std_iter_range_step_edges_break_and_pipeline() {
+    let source = r#"use std.console (Console, print)
+use std.int (wrapping_add)
+use std.iter
+
+fn fmt_list(xs: List[Nat]) -> str <Alloc> {
+  if xs.size == 0 { return "[]" }
+  mut buf = ""
+  loop i in 0..xs.size {
+    if i > 0 { buf = "{buf}," }
+    buf = "{buf}{xs[i]}"
+  }
+  "[{buf}]"
+}
+
+fn main() <Console, Alloc> {
+  a = iter.range_step(0, 10, 3) |> iter.collect()
+  b = iter.range_step(2, 11, 3) |> iter.collect()
+  c = iter.range_step(2, 12, 3) |> iter.collect()
+  e1 = iter.range_step(5, 5, 3) |> iter.collect()
+  e2 = iter.range_step(10, 3, 2) |> iter.collect()
+  big_step = iter.range_step(4, 7, 10) |> iter.collect()
+
+  max_a = iter.range_step(18446744073709551610, 18446744073709551615, 2) |> iter.collect()
+  max_b = iter.range_step(18446744073709551610, 18446744073709551615, 10) |> iter.collect()
+  max_c = iter.range_step(0, 18446744073709551615, 18446744073709551615) |> iter.collect()
+  max_cnt = iter.range_step(0, 18446744073709551615, 1) |> iter.count()
+  max_tail = iter.range_step(0, 18446744073709551615, 1) |> iter.skip(18446744073709551613) |> iter.collect()
+
+  // Early break inside `loop i in iter.range_step(...)`
+  mut brk_sum: Nat = 0
+  mut brk_last: Nat = 0
+  loop i in iter.range_step(1, 100, 4) {
+    brk_last = i
+    if i > 10 { break }
+    brk_sum = wrapping_add(brk_sum, i)
+  }
+
+  // Pipeline composition + O(1) RandomAccess skip/limit over 1B range
+  pipe_sum = iter.range_step(0, 20, 3) |> iter.filter { x -> x % 2 == 0 } |> iter.sum()
+  ra_tail = iter.range_step(0, 1000000000, 3) |> iter.skip(333333332) |> iter.limit(2) |> iter.collect()
+
+  print("{fmt_list(a)} {fmt_list(b)} {fmt_list(c)} {fmt_list(e1)} {fmt_list(e2)} {fmt_list(big_step)}")
+  print("{fmt_list(max_a)} {fmt_list(max_b)} {fmt_list(max_c)} {max_cnt} {fmt_list(max_tail)}")
+  print("{brk_sum} {brk_last} {pipe_sum} {fmt_list(ra_tail)}")
+}
+"#;
+    assert_eq!(
+        eval_stdout(source),
+        concat!(
+            "[0,3,6,9] [2,5,8] [2,5,8,11] [] [] [4]\n",
+            "[18446744073709551610,18446744073709551612,18446744073709551614] [18446744073709551610] [0] 18446744073709551615 [18446744073709551613,18446744073709551614]\n",
+            "15 13 36 [999999996,999999999]\n",
+        )
+        .as_bytes()
+    );
+}
+
+/// `iter.range_step` requires neither `<Alloc>` nor `<Diverge>`, and its
+/// single-site `Iterate` implementation inlines with zero heap allocations and
+/// zero closure/wrapper calls on the hot path.
+fn std_iter_range_step_zero_alloc_inlined() {
+    let source = r#"use std.console (Console, print)
+use std.int (wrapping_add)
+use std.iter
+
+fn strided_loop_sum(start: Nat, end: Nat, step: Pos) -> Nat {
+  mut total: Nat = 0
+  loop i in iter.range_step(start, end, step) {
+    total = wrapping_add(total, i)
+  }
+  total
+}
+
+fn strided_pipe_sum(start: Nat, end: Nat, step: Pos) -> Nat {
+  iter.range_step(start, end, step)
+    |> iter.filter { x -> x % 2 == 0 }
+    |> iter.sum()
+}
+
+fn main() <Console, Alloc> {
+  a = strided_loop_sum(2, 12, 3)
+  b = strided_pipe_sum(0, 20, 3)
+  print("{a} {b}")
+}
+"#;
+    let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
+    for fn_name in ["strided_loop_sum", "strided_pipe_sum"] {
+        let f = program
+            .functions
+            .iter()
+            .find(|f| f.name.contains(fn_name))
+            .unwrap_or_else(|| panic!("{fn_name} lowered"));
+        for block in &f.blocks {
+            for inst in &block.instructions {
+                assert!(
+                    !matches!(inst.op, Op::System { .. }),
+                    "expected zero heap allocations in {fn_name}, found {:?} in {}",
+                    inst.op,
+                    f.name
+                );
+                if let Op::Call { function, .. } = &inst.op {
+                    let callee = &program.functions[*function].name;
+                    assert!(
+                        !callee.contains("each")
+                            && !callee.contains("pred")
+                            && !callee.contains("env"),
+                        "expected `range_step` loop and lambdas to inline in {fn_name}, found call to `{callee}`"
+                    );
+                }
+            }
+        }
+    }
+    let ran = scalar::run(&program);
+    assert_eq!(ran.status, 0);
+    assert_eq!(ran.stdout, b"26 36\n");
+}
+
+#[derive(Debug)]
+struct RangeStepCase {
+    start: u64,
+    end: u64,
+    step: u64,
+}
+
+fn range_step_case(g: &mut generate::Gen) -> RangeStepCase {
+    let mode = g.below(4);
+    let (start, end, step) = match mode {
+        // Near u64::MAX boundary
+        0 => {
+            let back_start = g.below(30) as u64;
+            let back_end = g.below(30) as u64;
+            let start = u64::MAX - back_start;
+            let end = u64::MAX - back_end;
+            let step = if g.one_in(3) {
+                u64::MAX - g.below(5) as u64
+            } else {
+                1 + g.below(12) as u64
+            };
+            (start, end, step)
+        }
+        // Empty or single-element ranges
+        1 => {
+            let start = g.below(50) as u64;
+            let end = g.below(start as usize + 2) as u64;
+            let step = 1 + g.below(20) as u64;
+            (start, end, step)
+        }
+        // Step larger than span
+        2 => {
+            let start = g.below(40) as u64;
+            let span = g.below(15) as u64;
+            let step = span + 1 + g.below(20) as u64;
+            (start, start + span, step)
+        }
+        // General small/medium progression
+        _ => {
+            let start = g.below(40) as u64;
+            let span = g.below(60) as u64;
+            let step = 1 + g.below(15) as u64;
+            (start, start + span, step)
+        }
+    };
+    RangeStepCase { start, end, step }
+}
+
+/// For every generated `(start, end, step >= 1)`, `iter.range_step` yields the
+/// exact mathematical progression `start + m * step < end` with no overflow or
+/// missed final element.
+fn std_iter_range_step_property_matches_exact_progression() {
+    generate::check(3, 12, range_step_case, |c| {
+        let mut expected = Vec::new();
+        let mut m: u128 = 0;
+        loop {
+            let v = c.start as u128 + m * c.step as u128;
+            if v >= c.end as u128 {
+                break;
+            }
+            expected.push(v as u64);
+            m += 1;
+        }
+        let expected_line = expected
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+
+        let source = format!(
+            r#"use std.console (Console, print)
+use std.iter
+
+fn main() <Console, Alloc> {{
+  r = iter.range_step({start}, {end}, {step})
+  cnt = r |> iter.count()
+  xs = r |> iter.collect()
+  mut buf = ""
+  loop i in 0..xs.size {{
+    if i > 0 {{ buf = "{{buf}}," }}
+    buf = "{{buf}}{{xs[i]}}"
+  }}
+  mut loop_buf = ""
+  mut first = true
+  loop v in r {{
+    if not first {{ loop_buf = "{{loop_buf}}," }}
+    loop_buf = "{{loop_buf}}{{v}}"
+    first = false
+  }}
+  print("{{cnt}}")
+  print("{{buf}}")
+  print("{{loop_buf}}")
+}}
+"#,
+            start = c.start,
+            end = c.end,
+            step = c.step,
+        );
+        let out = String::from_utf8(eval_stdout(&source)).unwrap();
+        let lines: Vec<&str> = out.split('\n').collect();
+        assert_eq!(lines.len(), 4, "unexpected output:\n{out}\nfor {c:?}");
+        assert_eq!(
+            lines[0],
+            expected.len().to_string(),
+            "count mismatch for {c:?}"
+        );
+        assert_eq!(lines[1], expected_line, "collect mismatch for {c:?}");
+        assert_eq!(lines[2], expected_line, "loop mismatch for {c:?}");
+    });
+}
+

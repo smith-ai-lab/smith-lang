@@ -1,15 +1,17 @@
 ---
 type: specification
 title: Lazy iterators
-description: The std.iter module: zero-allocation Iterate adapters (filter, map, limit, skip, step, chunks, shuffle) and terminal consumers (sum, count, any, all, find, fold, collect) composed with |>.
+description: The std.iter module: zero-allocation Iterate sources (range_step), adapters (filter, map, limit, skip, step, chunks, shuffle), and terminal consumers (sum, count, any, all, find, fold, collect) composed with |>.
 status: built
 ---
 
 # Lazy iterators
 
-The module `std.iter` provides lazy, zero-allocation [`Iterate`](../language/iterate.md) adapters and terminal consumers written in pure Smith and composed with the [pipe operator](../language/operators.md#the-pipe-operator) `|>`.
+The module `std.iter` provides lazy, zero-allocation [`Iterate`](../language/iterate.md) sources, adapters, and terminal consumers written in pure Smith and composed with the [pipe operator](../language/operators.md#the-pipe-operator) `|>`.
 
 ```
+fn range_step(start: Nat, end: Nat, step: Pos) -> RangeStep
+
 fn filter[I: Iterate[I, T], T](inner: I, pred: fn(T) -> bool) -> Filter[I, T]
   requires Copy[I]
 fn map[I: Iterate[I, T], T, U](inner: I, f: fn(T) -> U) -> Map[I, T, U]
@@ -36,7 +38,11 @@ fn fold[I: Iterate[I, T], T, A](items: I, init: take A, f: fn(take A, T) -> A) -
 fn collect[I: Iterate[I, T], T: Copy](items: I) -> List[T] <Alloc>
 ```
 
-Only `collect` carries `Alloc`, for the final `List` it builds. Every adapter and every other consumer allocates nothing and inlines into a single pass.
+Only `collect` carries `Alloc`, for the final `List` it builds. Every source, adapter, and other consumer allocates nothing and inlines into a single pass.
+
+## Sources
+
+- `range_step(start, end, step)` builds a `RangeStep` that implements `Iterate[RangeStep, Nat]` and `RandomAccess[RangeStep, Nat]`. It yields `start, start + step, start + 2 * step, ...` while `< end`, yields nothing when `start >= end`, and handles `end` up to `u64.max` without overflow. Because `RangeStep` is `Copy`, it works both directly in `loop i in iter.range_step(start, end, step)` and as the start of a `|>` pipeline.
 
 ## Adapters
 
@@ -94,7 +100,7 @@ Consumers lend their `Iterate` argument, so they work on any `Iterate` value, in
 
 ## Random-access fast paths
 
-Containers and adapters that implement [`RandomAccess`](../language/iterate.md#random-access) (`str`, `Slice[T]` and `List[T]` for `T: Copy`, and `Skip`, `Step`, `Limit`, and `Map` over any `RandomAccess` inner iterable) select specialized implementations via [bound-based trait specialization](../language/traits.md#when-two-impls-fit):
+Containers, sources, and adapters that implement [`RandomAccess`](../language/iterate.md#random-access) (`str`, `Slice[T]` and `List[T]` for `T: Copy`, `RangeStep`, and `Skip`, `Step`, `Limit`, and `Map` over any `RandomAccess` inner iterable) select specialized implementations via [bound-based trait specialization](../language/traits.md#when-two-impls-fit):
 
 - `skip`, `step`, and `limit` iterate by direct `0..RandomAccess.size(c)` index access, so `s |> iter.skip(r) |> iter.step(k)` visits only `ceil((s.size - r) / k)` elements in O((n - r) / k) time without touching skipped elements.
 - `map` preserves `RandomAccess` by applying `f` inside `RandomAccess.at`, so `s |> iter.map(f) |> iter.skip(r) |> iter.step(k)` invokes `f` only on yielded elements.
@@ -107,6 +113,7 @@ Non-`RandomAccess` iterables — such as `Filter`, `Chunks`, `Shuffle`, [`words`
 
 | Written | Is |
 | --- | --- |
+| `iter.range_step(a, b, k)` | `RangeStep`, yielding `a, a + k, ...` while `< b` (`RandomAccess`) |
 | `xs \|> iter.filter { x -> p }` | `Filter`, keeping elements where `p` is `true` |
 | `xs \|> iter.map { x -> e }` | `Map`, transforming each element with `e` |
 | `xs \|> iter.limit(n)` | `Limit`, yielding at most `n` elements and short-circuiting |
