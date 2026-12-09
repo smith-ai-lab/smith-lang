@@ -165,6 +165,7 @@ pub fn narrow_info(f: &Function) -> NarrowInfo {
                 op: Compare::LessU,
                 a,
                 b: rhs,
+                ..
             } = f.blocks[cb].instructions[ci].op
         {
             if b == jumps[1].block {
@@ -232,6 +233,7 @@ pub fn narrow_info(f: &Function) -> NarrowInfo {
                                 op: Compare::LessU,
                                 a,
                                 b: rhs,
+                                ..
                             } = f.blocks[cb].instructions[ci].op
                         {
                             let (orig_lo, orig_hi) = (lo, hi);
@@ -278,7 +280,7 @@ pub fn narrow_info(f: &Function) -> NarrowInfo {
                     Op::Overflows { .. } => {
                         range[inst.results[1].0] = (0, 1);
                     }
-                    Op::Binary { op, a, b: rhs } => {
+                    Op::Binary { op, a, b: rhs, .. } => {
                         let r = inst.results[0];
                         let Some(bits) = int_bits(f.types[r.0]) else {
                             continue;
@@ -395,7 +397,7 @@ pub fn narrow_info(f: &Function) -> NarrowInfo {
             let bits = int_bits(f.types[r.0]).unwrap();
             let max = max_for_bits(bits);
             non_wrapping[r.0] = match &inst.op {
-                Op::Binary { op, a, b: rhs } => {
+                Op::Binary { op, a, b: rhs, .. } => {
                     let (lo_a, hi_a) = eff_range(b, *a, &range);
                     let (_, hi_b) = eff_range(b, *rhs, &range);
                     match op {
@@ -429,6 +431,7 @@ pub fn narrow_info(f: &Function) -> NarrowInfo {
             op: Compare::LessU,
             a: cmp_a,
             b: cmp_b,
+            ..
         } = f.blocks[cb].instructions[ci].op
         else {
             return false;
@@ -440,6 +443,7 @@ pub fn narrow_info(f: &Function) -> NarrowInfo {
             op: Binary::Sub,
             a: sub_a,
             b: sub_b,
+            ..
         } = f.blocks[ab].instructions[ai].op
         else {
             return false;
@@ -499,7 +503,7 @@ pub fn narrow_info(f: &Function) -> NarrowInfo {
                     mark(*a, &mut needs_clean, &mut worklist);
                     mark(*b, &mut needs_clean, &mut worklist);
                 }
-                Op::Binary { op, a, b } => match op {
+                Op::Binary { op, a, b, .. } => match op {
                     Binary::ShiftRightU
                     | Binary::ShiftRightS
                     | Binary::DivU
@@ -572,6 +576,7 @@ pub fn narrow_info(f: &Function) -> NarrowInfo {
                             op: Binary::Add | Binary::Sub | Binary::Mul,
                             a,
                             b,
+                            ..
                         } => {
                             mark(*a, &mut needs_clean, &mut worklist);
                             mark(*b, &mut needs_clean, &mut worklist);
@@ -595,6 +600,7 @@ pub fn narrow_info(f: &Function) -> NarrowInfo {
                         op: Binary::Or | Binary::Xor,
                         a,
                         b,
+                        ..
                     } => {
                         mark(*a, &mut needs_clean, &mut worklist);
                         mark(*b, &mut needs_clean, &mut worklist);
@@ -603,6 +609,7 @@ pub fn narrow_info(f: &Function) -> NarrowInfo {
                         op: Binary::And,
                         a,
                         b,
+                        ..
                     } => {
                         if const_val[a.0].is_none() && const_val[b.0].is_none() {
                             mark(*a, &mut needs_clean, &mut worklist);
@@ -613,6 +620,7 @@ pub fn narrow_info(f: &Function) -> NarrowInfo {
                         on,
                         then,
                         otherwise,
+                        secret: false,
                     } => {
                         let then_ok = choose_arm_guarded_clean(*on, *then, true);
                         let else_ok = choose_arm_guarded_clean(*on, *otherwise, false);

@@ -175,6 +175,7 @@ impl Emit<'_> {
                 op: Binary::Add,
                 a: at,
                 b: by,
+                secret: false,
             },
             Type::Address,
         )
@@ -678,6 +679,7 @@ fn explicit(index: usize, f: Function) -> Function {
                         op: Compare::LessU,
                         a: left,
                         b: size,
+                        secret: false,
                     },
                     Type::Int(Bits::B8),
                 );
@@ -827,6 +829,7 @@ fn explicit(index: usize, f: Function) -> Function {
                     op: Binary::Sub,
                     a: left,
                     b: size,
+                    secret: false,
                 },
                 long,
             );
@@ -892,6 +895,7 @@ fn explicit(index: usize, f: Function) -> Function {
                     op: Binary::Add,
                     a: left,
                     b: size,
+                    secret: false,
                 },
                 long,
             );

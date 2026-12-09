@@ -501,6 +501,7 @@ fn function_of(program: &Program, f: &Function) -> Result<(), Why> {
                     on,
                     then,
                     otherwise,
+                    ..
                 } => {
                     let [result] = instruction.results[..] else {
                         return Err(Why::WrongCount);

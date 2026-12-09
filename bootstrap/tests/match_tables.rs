@@ -1025,7 +1025,7 @@ fn sentinel_option_lookup_table_uses_single_byte_load() {
                             op: Binary::Add,
                             a,
                             b,
-                        },
+                         .. },
                         [r],
                     ) = (&ins.op, &ins.results[..])
                         && (table_ptrs[a.0] || table_ptrs[b.0])
@@ -1327,7 +1327,7 @@ fn build_full_n_scalar_program(n_some: u64, two_dest: bool) -> scalar::Program {
                             op: smith::scalar::Compare::Equal,
                             a: i_param,
                             b: c_total,
-                        },
+                         secret: false },
                         at: Place::NONE,
                     },
                 ],
@@ -1367,7 +1367,7 @@ fn build_full_n_scalar_program(n_some: u64, two_dest: bool) -> scalar::Program {
                             op: smith::scalar::Compare::Equal,
                             a: i_param,
                             b: c_none,
-                        },
+                         secret: false },
                         at: Place::NONE,
                     },
                     Instruction {
@@ -1386,7 +1386,7 @@ fn build_full_n_scalar_program(n_some: u64, two_dest: bool) -> scalar::Program {
                             on: is_none_idx,
                             then: c0_8,
                             otherwise: i_narrow,
-                        },
+                         secret: false },
                         at: Place::NONE,
                     },
                     Instruction {
@@ -1395,7 +1395,7 @@ fn build_full_n_scalar_program(n_some: u64, two_dest: bool) -> scalar::Program {
                             op: smith::scalar::Compare::Equal,
                             a: tag,
                             b: is_none_idx,
-                        },
+                         secret: false },
                         at: Place::NONE,
                     },
                     Instruction {
@@ -1404,7 +1404,7 @@ fn build_full_n_scalar_program(n_some: u64, two_dest: bool) -> scalar::Program {
                             op: smith::scalar::Compare::Equal,
                             a: val,
                             b: exp_val,
-                        },
+                         secret: false },
                         at: Place::NONE,
                     },
                     Instruction {
@@ -1413,7 +1413,7 @@ fn build_full_n_scalar_program(n_some: u64, two_dest: bool) -> scalar::Program {
                             op: Binary::And,
                             a: tag_ok,
                             b: val_ok,
-                        },
+                         secret: false },
                         at: Place::NONE,
                     },
                     Instruction {
@@ -1427,7 +1427,7 @@ fn build_full_n_scalar_program(n_some: u64, two_dest: bool) -> scalar::Program {
                             op: Binary::Add,
                             a: i_param,
                             b: c1_16,
-                        },
+                         secret: false },
                         at: Place::NONE,
                     },
                 ],

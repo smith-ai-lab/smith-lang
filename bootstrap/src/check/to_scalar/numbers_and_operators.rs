@@ -1032,6 +1032,18 @@ impl<'a> Lowering<'a> {
         env: &[Ty],
     ) -> (Ty, Vec<form::Value>) {
         let typed = self.typed;
+        if call.callee == "__secret_select" {
+            let (_, which) = self.expr(out, &call.args[0].value, env);
+            let (ty, a_vals) = self.expr(out, &call.args[1].value, env);
+            let (_, b_vals) = self.expr(out, &call.args[2].value, env);
+            let on = which[0];
+            let chosen = a_vals
+                .into_iter()
+                .zip(b_vals)
+                .map(|(a, b)| out.secret_choose(on, a, b))
+                .collect();
+            return (ty, chosen);
+        }
         let mut args = Vec::new();
         let mut int = None;
         let mut float = false;
@@ -1149,7 +1161,12 @@ impl<'a> Lowering<'a> {
             let values = self.float_intrinsic(out, &call.callee, &args);
             return (typed.type_of(expr, env), values);
         }
-        let int = int.expect("checked");
+        let int = int.unwrap_or_else(|| {
+            panic!(
+                "checked: intrinsic `{}` received no integer arg",
+                call.callee
+            )
+        });
         let values = self.intrinsic(out, &call.callee, int, &args);
         (typed.type_of(expr, env), values)
     }
@@ -1366,6 +1383,35 @@ impl<'a> Lowering<'a> {
                 );
                 let after = out.choose(same, e, g);
                 vec![out.choose(below, l, after)]
+            }
+            "__secret_is_zero" => {
+                let zero = out.int(bits_of(t), 0);
+                vec![out.secret_compare(form::Compare::Equal, a, zero)]
+            }
+            "__secret_wrapping_add" => {
+                vec![out.secret_binary(form::Binary::Add, a, b.expect("two"))]
+            }
+            "__secret_wrapping_sub" => {
+                vec![out.secret_binary(form::Binary::Sub, a, b.expect("two"))]
+            }
+            "__secret_wrapping_mul" => {
+                vec![out.secret_binary(form::Binary::Mul, a, b.expect("two"))]
+            }
+            "__secret_bit_and" => vec![out.secret_binary(form::Binary::And, a, b.expect("two"))],
+            "__secret_bit_or" => vec![out.secret_binary(form::Binary::Or, a, b.expect("two"))],
+            "__secret_bit_xor" => vec![out.secret_binary(form::Binary::Xor, a, b.expect("two"))],
+            "__secret_bit_not" => {
+                let all = out.int(bits_of(t), -1);
+                vec![out.secret_binary(form::Binary::Xor, a, all)]
+            }
+            "__secret_shift_left" | "__secret_shift_right" => {
+                let by = b.expect("two");
+                let op = match (name, t.signed()) {
+                    ("__secret_shift_left", _) => form::Binary::ShiftLeft,
+                    (_, true) => form::Binary::ShiftRightS,
+                    (_, false) => form::Binary::ShiftRightU,
+                };
+                vec![out.secret_binary(op, a, by)]
             }
             "__bit_and" => vec![out.binary(form::Binary::And, a, b.expect("two"))],
             "__bit_or" => vec![out.binary(form::Binary::Or, a, b.expect("two"))],

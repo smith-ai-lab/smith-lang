@@ -57,7 +57,7 @@ pub(super) fn transform(f: &mut Function, data: &mut Vec<Datum>) -> bool {
         let End::Switch { on, jumps } = &f.blocks[b].end else {
             continue;
         };
-        if jumps.len() < MIN_JUMPS {
+        if jumps.len() < MIN_JUMPS || f.blocks[b].instructions.iter().any(|i| i.op.is_secret()) {
             continue;
         }
         let on = *on;
@@ -329,6 +329,7 @@ fn lower_two(
                     op: Compare::Equal,
                     a: entry,
                     b: sent_const,
+                    secret: false,
                 },
                 Type::Int(Bits::B8),
             );
@@ -581,6 +582,7 @@ fn emit_sentinel_single(
             op: Compare::Equal,
             a: entry,
             b: sent_const,
+            secret: false,
         },
         Type::Int(Bits::B8),
     );
@@ -606,6 +608,7 @@ fn emit_sentinel_single(
                 on: is_sent,
                 then,
                 otherwise,
+                secret: false,
             },
             Type::Int(Bits::B8),
         )
@@ -626,6 +629,7 @@ fn emit_sentinel_single(
                 on: is_sent,
                 then,
                 otherwise: entry,
+                secret: false,
             },
             Type::Int(Bits::B8),
         )
@@ -707,6 +711,7 @@ fn emit_table_loads(
                 op: Binary::ShiftLeft,
                 a: idx,
                 b: shift,
+                secret: false,
             },
             Type::Int(Bits::B64),
         )
@@ -724,6 +729,7 @@ fn emit_table_loads(
                 op: Binary::Mul,
                 a: idx,
                 b: stride_val,
+                secret: false,
             },
             Type::Int(Bits::B64),
         )
@@ -736,6 +742,7 @@ fn emit_table_loads(
             op: Binary::Add,
             a: table_addr,
             b: offset,
+            secret: false,
         },
         Type::Address,
     );
@@ -758,6 +765,7 @@ fn emit_table_loads(
                     op: Binary::Add,
                     a: entry_ptr,
                     b: off,
+                    secret: false,
                 },
                 Type::Address,
             )

@@ -1745,7 +1745,8 @@ impl<'a> Checker<'a> {
         let ty = tys[0].clone();
         match call.callee.as_str() {
             "__equal" | "__fits_add" | "__fits_sub" | "__fits_mul" | "__fits_div"
-            | "__fits_rem" => defs.bool_ty(),
+            | "__fits_rem" | "__secret_is_zero" => defs.bool_ty(),
+            "__secret_select" => tys.get(1).cloned().unwrap_or(Ty::Unknown),
             "__compare" => Ty::Enum(defs.order, Vec::new()),
             "__decimal" | "__float_text" => {
                 self.needs_named(body, "Alloc", call.pos, &format!("`{}`", call.callee));
@@ -1810,6 +1811,14 @@ impl<'a> Checker<'a> {
         .map(|i| &call.args[i].value);
         match (ty, by) {
             (Ty::Int(t), Some(by)) => self.shifts(body, by, *t, call.pos),
+            (Ty::Struct(s, args), Some(by))
+                if self.defs.secret == Some(*s) && matches!(args.first(), Some(Ty::Int(_))) =>
+            {
+                if let Some(Ty::Int(t)) = args.first() {
+                    self.shifts(body, by, *t, call.pos);
+                }
+            }
+            (Ty::Param(_), _) if of_std(call.pos) => {}
             (Ty::Unknown, _) | (_, None) => {}
             _ => self.errors.push(Error::unsupported(
                 call.pos,
@@ -1907,7 +1916,31 @@ impl<'a> Checker<'a> {
             _ => {
                 // Not whole numbers: what the trait asks of the type.
                 let types = [ta.clone()];
-                if ta != tb {
+                if shifts {
+                    match tb {
+                        Ty::Int(b) => {
+                            if !Int::U8.holds(b) {
+                                self.enters(body, second, (b, Int::U8));
+                            } else if b != Int::U8 {
+                                self.widened.insert(addr(second), Int::U8);
+                            }
+                        }
+                        _ => {
+                            let got = defs.describe(&tb, body.scope);
+                            self.errors.push(Error::new(
+                                second.pos(),
+                                format!("this gives {got}, where a `Byte` is needed"),
+                            ));
+                            return Some(Ty::Unknown);
+                        }
+                    }
+                    if let Ty::Struct(s, args) = &ta
+                        && defs.secret == Some(*s)
+                        && let Some(Ty::Int(t)) = args.first()
+                    {
+                        self.shifts(body, second, *t, call.pos);
+                    }
+                } else if ta != tb {
                     let (x, y) = (
                         defs.describe(&ta, body.scope),
                         defs.describe(&tb, body.scope),
@@ -1919,7 +1952,24 @@ impl<'a> Checker<'a> {
                     return Some(Ty::Unknown);
                 }
                 return match defs.find(k, &types, body.scope, &mut Vec::new()) {
-                    Found::Yes(..) => Some(ta),
+                    Found::Yes(all, impl_idx) => {
+                        match &impl_idx {
+                            traits::By::Impl(i, args) if !types.iter().any(Ty::has_param) => {
+                                self.resolved_calls.insert(
+                                    addr(call),
+                                    ResolvedCall::Direct(Template::Impl(*i, fi), args.clone()),
+                                );
+                            }
+                            traits::By::Impl(..) | traits::By::Bound => {
+                                self.resolved_calls.insert(
+                                    addr(call),
+                                    ResolvedCall::BoundTrait(k, fi, all.clone(), Vec::new()),
+                                );
+                            }
+                            traits::By::Given => {}
+                        }
+                        Some(ta)
+                    }
                     Found::No => {
                         self.errors
                             .push(self.no_implementation(body, call, k, &types));

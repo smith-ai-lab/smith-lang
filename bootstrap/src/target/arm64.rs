@@ -2177,7 +2177,7 @@ impl<S: System> Writer<'_, S> {
     /// the value it makes is 1.
     fn flags(&self, asm: &mut Asm, i: &crate::scalar::Instruction) -> u32 {
         match &i.op {
-            Op::Compare { op, a, b } => self.compare(asm, op, *a, *b),
+            Op::Compare { op, a, b, .. } => self.compare(asm, op, *a, *b),
             Op::Overflows { op, signed, a, b } => {
                 self.overflow(asm, i.results[0], *op, *signed, *a, *b)
             }
@@ -2329,6 +2329,7 @@ impl<S: System> Writer<'_, S> {
                 on,
                 then,
                 otherwise,
+                ..
             } if matches!(self.f.types[results[0].0], Type::Float(_)) => {
                 let on = self.read(asm, X16, *on);
                 asm.cmp_imm(on, 0);
@@ -2374,6 +2375,7 @@ impl<S: System> Writer<'_, S> {
                 on,
                 then,
                 otherwise,
+                ..
             } if matches!(self.f.types[results[0].0], Type::Vector(_)) => {
                 self.vector_choose_by_number(asm, results[0], *on, *then, *otherwise)
             }
@@ -2425,8 +2427,8 @@ impl<S: System> Writer<'_, S> {
                 }
                 self.finish(asm, result, t, true);
             }
-            Op::Binary { op, a, b } => self.binary(asm, results[0], *op, *a, *b),
-            Op::Compare { op, a, b } => {
+            Op::Binary { op, a, b, .. } => self.binary(asm, results[0], *op, *a, *b),
+            Op::Compare { op, a, b, .. } => {
                 let cond = self.compare(asm, op, *a, *b);
                 let t = self.target(results[0]);
                 asm.cset(t, cond ^ 1);
@@ -2456,6 +2458,7 @@ impl<S: System> Writer<'_, S> {
                 on,
                 then,
                 otherwise,
+                ..
             } => {
                 let on = self.read(asm, X16, *on);
                 asm.cmp_imm(on, 0);
@@ -2732,7 +2735,15 @@ impl<S: System> Writer<'_, S> {
     }
 
     fn binary(&self, asm: &mut Asm, result: Value, op: Binary, a: Value, b: Value) {
-        if let Some(n) = immediate(&self.constants, &Op::Binary { op, a, b }) {
+        if let Some(n) = immediate(
+            &self.constants,
+            &Op::Binary {
+                op,
+                a,
+                b,
+                secret: false,
+            },
+        ) {
             let t = self.target(result);
             let extended = matches!(op, Binary::ShiftRightU);
             match op {

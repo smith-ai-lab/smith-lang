@@ -178,6 +178,7 @@ const LEANED_ON: &[(&str, &str)] = &[
     ("std.gpu", "Vec3"),
     ("std.gpu", "Vec4"),
     ("std.map", "Map"),
+    ("std.secret", "Secret"),
     ("std.set", "Set"),
     ("std.task", "Frame"),
     ("std.task", "Task"),
@@ -1573,6 +1574,9 @@ struct Defs<'a> {
     /// The standard library's `Set`, which `std.set` defines, by its place in
     /// the file's structs, when the program has that module.
     set: Option<usize>,
+    /// The standard library's `Secret`, which `std.secret` defines, by its
+    /// place in the file's structs, when the program has that module.
+    secret: Option<usize>,
     /// The `ReadError` and the `Problem` of `std.deserialize`, by their places
     /// in the file's structs and enums, when the program has that module.
     read_error: Option<usize>,
@@ -4459,6 +4463,7 @@ fn build_defs<'a>(
         key: library_item(file, items, "std.random", Kind::Struct, "Key"),
         map: library_item(file, items, "std.map", Kind::Struct, "Map"),
         set: library_item(file, items, "std.set", Kind::Struct, "Set"),
+        secret: library_item(file, items, "std.secret", Kind::Struct, "Secret"),
         read_error: library_item(file, items, "std.deserialize", Kind::Struct, "ReadError"),
         problem: library_item(file, items, "std.deserialize", Kind::Enum, "Problem"),
         frame: library_item(file, items, "std.task", Kind::Struct, "Frame"),
@@ -8939,6 +8944,9 @@ impl<'a> Typed<'a> {
         if matches!(
             container,
             Ty::List(_) | Ty::Slice(_) | Ty::Array(..) | Ty::Matrix(..) | Ty::Text | Ty::Unknown
+        ) || matches!(
+            &container,
+            Ty::Struct(s, args) if defs.secret == Some(*s) && matches!(args.first(), Some(Ty::Array(..)))
         ) {
             return Ok(None);
         }
@@ -9046,7 +9054,9 @@ impl<'a> Typed<'a> {
                 };
             return Callee::CallTrait(instance, defs.trait_sigs[k][fi].gives.subst(&all));
         }
-        if numbers_and_operators::bits_function(defs, call).is_some() {
+        if numbers_and_operators::bits_function(defs, call).is_some()
+            && matches!(given(0), Ty::Int(_))
+        {
             return Callee::Intrinsic;
         }
         let run = |f: usize| {

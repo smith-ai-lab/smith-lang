@@ -394,6 +394,7 @@ fn match_counted_single(
         op: cmp_op,
         a: cmp_a,
         b: cmp_b,
+        secret: false,
     } = block.instructions[cond_inst].op
     else {
         return None;
@@ -437,6 +438,7 @@ fn match_counted_single(
             op: Binary::Add,
             a: add_a,
             b: add_b,
+            secret: false,
         } = block.instructions[iv_next_inst].op
         else {
             continue;
@@ -708,6 +710,7 @@ fn try_vectorize_byte_loop(
                 op: Binary::Add,
                 a,
                 b,
+                secret: false,
             } = block.instructions[ai].op
             else {
                 return false;
@@ -776,6 +779,7 @@ fn try_vectorize_byte_loop(
                             on: pred,
                             then: t,
                             otherwise: e,
+                            secret: false,
                         } => {
                             if e == param {
                                 preds.push((pred, false));
@@ -791,6 +795,7 @@ fn try_vectorize_byte_loop(
                             op: bop @ (Binary::Add | Binary::Sub),
                             a,
                             b,
+                            secret: false,
                         } => {
                             let (is_sub, k) =
                                 if bop == Binary::Add && a == param && is_loop_invariant(b) {
@@ -824,6 +829,7 @@ fn try_vectorize_byte_loop(
                 op: bop @ (Binary::Add | Binary::Sub),
                 a,
                 b,
+                secret: false,
             } => {
                 let (is_sub, delta) = if bop == Binary::Add && a == param {
                     (false, b)
@@ -981,6 +987,7 @@ fn try_vectorize_byte_loop(
             op: Compare::LessU,
             a: limit_val,
             b: c16_pre,
+            secret: false,
         },
     );
     let pre_block = Block {
@@ -1017,6 +1024,7 @@ fn try_vectorize_byte_loop(
             op: Binary::Sub,
             a: limit_val,
             b: c16_range,
+            secret: false,
         },
     );
 
@@ -1145,6 +1153,7 @@ fn try_vectorize_byte_loop(
                     op: Binary::Mul,
                     a: delta,
                     b: step_inv,
+                    secret: false,
                 },
             );
         }
@@ -1157,6 +1166,7 @@ fn try_vectorize_byte_loop(
                 op: if acc.is_sub { Binary::Sub } else { Binary::Add },
                 a: cur_acc,
                 b: delta,
+                secret: false,
             },
         );
         next_vec_args[acc.param_pos] = next_acc;
@@ -1171,6 +1181,7 @@ fn try_vectorize_byte_loop(
             op: Compare::LessU,
             a: vec_limit,
             b: iv_init,
+            secret: false,
         },
     );
     let range_block = Block {
@@ -1206,6 +1217,7 @@ fn try_vectorize_byte_loop(
             op: Binary::Add,
             a: vec_iv,
             b: c16_step,
+            secret: false,
         },
     );
     next_vec_args[info.iv_pos] = vec_iv_next;
@@ -1218,6 +1230,7 @@ fn try_vectorize_byte_loop(
             op: Compare::LessU,
             a: vec_limit,
             b: vec_iv_next,
+            secret: false,
         },
     );
     let vec_block = Block {
@@ -1272,6 +1285,7 @@ fn try_vectorize_byte_loop(
             op: Compare::LessU,
             a: after_iv,
             b: limit_val,
+            secret: false,
         },
     );
     let after_block = Block {
@@ -1354,6 +1368,7 @@ fn can_lower_mask(
             op: Binary::Xor,
             a,
             b,
+            secret: false,
         } => {
             if consts[b.0] == Some(1) {
                 can_lower_mask(
@@ -1387,6 +1402,7 @@ fn can_lower_mask(
             op: Binary::And | Binary::Or,
             a,
             b,
+            secret: false,
         } => {
             can_lower_mask(
                 f,
@@ -1414,6 +1430,7 @@ fn can_lower_mask(
             on,
             then: t,
             otherwise: e,
+            secret: false,
         } => {
             if !can_lower_mask(
                 f,
@@ -1514,6 +1531,7 @@ fn can_lower_byte(
             op: Binary::Add | Binary::Sub | Binary::And | Binary::Or | Binary::Xor,
             a,
             b,
+            secret: false,
         } => {
             can_lower_byte(
                 f,
@@ -1541,6 +1559,7 @@ fn can_lower_byte(
             on,
             then: t,
             otherwise: e,
+            secret: false,
         } => {
             can_lower_mask(
                 f,
@@ -1605,7 +1624,12 @@ fn emit_mask(
         unreachable!("validated by can_lower_mask");
     };
     let res = match orig_insts[i].op {
-        Op::Compare { op, a, b } => {
+        Op::Compare {
+            op,
+            a,
+            b,
+            secret: false,
+        } => {
             let va = emit_byte(
                 f,
                 header,
@@ -1663,6 +1687,7 @@ fn emit_mask(
             op: Binary::Xor,
             a,
             b,
+            secret: false,
         } => {
             let inner = if consts[b.0] == Some(1) { a } else { b };
             let vm = emit_mask(
@@ -1698,6 +1723,7 @@ fn emit_mask(
             op: bop @ (Binary::And | Binary::Or),
             a,
             b,
+            secret: false,
         } => {
             let va = emit_mask(
                 f,
@@ -1750,6 +1776,7 @@ fn emit_mask(
             on,
             then: t,
             otherwise: e,
+            secret: false,
         } => {
             let vc = emit_mask(
                 f,
@@ -1929,6 +1956,7 @@ fn emit_byte(
                     op: Binary::Add,
                     a: base_inv,
                     b: vec_iv,
+                    secret: false,
                 },
             );
             let loaded = push_inst(
@@ -1979,6 +2007,7 @@ fn emit_byte(
                 op: bop @ (Binary::Add | Binary::Sub | Binary::And | Binary::Or | Binary::Xor),
                 a,
                 b,
+                secret: false,
             } => {
                 let va = emit_byte(
                     f,
@@ -2031,6 +2060,7 @@ fn emit_byte(
                 on,
                 then: t,
                 otherwise: e,
+                secret: false,
             } => {
                 let vc = emit_mask(
                     f,
@@ -2195,6 +2225,7 @@ fn try_unroll_single_block(
             op: Compare::LessU,
             a: limit_val,
             b: c4_pre,
+            secret: false,
         },
     );
     let pre_block = Block {
@@ -2231,6 +2262,7 @@ fn try_unroll_single_block(
             op: Binary::Sub,
             a: limit_val,
             b: c4_range,
+            secret: false,
         },
     );
     let skip_unroll = push_inst(
@@ -2241,6 +2273,7 @@ fn try_unroll_single_block(
             op: Compare::LessU,
             a: unroll_limit,
             b: iv_init,
+            secret: false,
         },
     );
     let range_block = Block {
@@ -2295,6 +2328,7 @@ fn try_unroll_single_block(
                     op: Binary::Add,
                     a: iv_base,
                     b: c_lane,
+                    secret: false,
                 },
             )
         };
@@ -2348,6 +2382,7 @@ fn try_unroll_single_block(
             op: Binary::Add,
             a: iv_base,
             b: c4_step,
+            secret: false,
         },
     );
     cur_params[info.iv_pos] = iv_step;
@@ -2380,6 +2415,7 @@ fn try_unroll_single_block(
             op: Compare::LessU,
             a: unroll_limit,
             b: iv_step,
+            secret: false,
         },
     );
     let unroll_block = Block {
@@ -2421,6 +2457,7 @@ fn try_unroll_single_block(
             op: Compare::LessU,
             a: after_iv,
             b: limit_val,
+            secret: false,
         },
     );
     let after_block = Block {
@@ -2537,6 +2574,7 @@ fn try_unroll_two_block_early_exit(f: &mut Function, header: usize, latch: usize
         op: cmp_op,
         a: cmp_a,
         b: cmp_b,
+        secret: false,
     } = l_block.instructions[cond_inst].op
     else {
         return false;
@@ -2578,6 +2616,7 @@ fn try_unroll_two_block_early_exit(f: &mut Function, header: usize, latch: usize
             op: Binary::Add,
             a: add_a,
             b: add_b,
+            secret: false,
         } = f.blocks[iv_b].instructions[iv_next_inst].op
         else {
             continue;
@@ -2756,6 +2795,7 @@ fn try_unroll_two_block_early_exit(f: &mut Function, header: usize, latch: usize
             op: Compare::LessU,
             a: limit_val,
             b: c4_pre,
+            secret: false,
         },
     );
     let pre_block = Block {
@@ -2792,6 +2832,7 @@ fn try_unroll_two_block_early_exit(f: &mut Function, header: usize, latch: usize
             op: Binary::Sub,
             a: limit_val,
             b: c4_range,
+            secret: false,
         },
     );
     let skip_unroll = push_inst(
@@ -2802,6 +2843,7 @@ fn try_unroll_two_block_early_exit(f: &mut Function, header: usize, latch: usize
             op: Compare::LessU,
             a: unroll_limit,
             b: iv_init,
+            secret: false,
         },
     );
     let range_block = Block {
@@ -2897,6 +2939,7 @@ fn try_unroll_two_block_early_exit(f: &mut Function, header: usize, latch: usize
                     op: Binary::Add,
                     a: iv_base,
                     b: c_lane,
+                    secret: false,
                 },
             )
         };
@@ -3014,6 +3057,7 @@ fn try_unroll_two_block_early_exit(f: &mut Function, header: usize, latch: usize
             op: Binary::Add,
             a: iv_base,
             b: c4_step,
+            secret: false,
         },
     );
     cur_params[iv_pos] = iv_step;
@@ -3045,6 +3089,7 @@ fn try_unroll_two_block_early_exit(f: &mut Function, header: usize, latch: usize
             op: Compare::LessU,
             a: unroll_limit,
             b: iv_step,
+            secret: false,
         },
     );
     let u_latch3_block = Block {
@@ -3086,6 +3131,7 @@ fn try_unroll_two_block_early_exit(f: &mut Function, header: usize, latch: usize
             op: Compare::LessU,
             a: after_iv,
             b: limit_val,
+            secret: false,
         },
     );
     let after_block = Block {

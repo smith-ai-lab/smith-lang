@@ -36,6 +36,9 @@ pub fn hoist(program: Program) -> Program {
 /// input), so it may be hoisted out of any block in a loop or speculated in an
 /// if-converted arm even when the block is conditional.
 pub(super) fn safe_pure(op: &Op) -> bool {
+    if op.is_secret() {
+        return false;
+    }
     match op {
         Op::Binary {
             op: Binary::DivU | Binary::DivS | Binary::RemU | Binary::RemS,
@@ -708,7 +711,12 @@ fn emit_binary(
     const_int.push(None);
     insts.push(Instruction {
         results: vec![v],
-        op: Op::Binary { op, a, b },
+        op: Op::Binary {
+            op,
+            a,
+            b,
+            secret: false,
+        },
         at,
     });
     v
@@ -750,7 +758,13 @@ fn replay_init(
     }
     let (b, idx) = def_inst[v.0].expect("affine value must have a defining instruction");
     let inst = f.blocks[b].instructions[idx].clone();
-    let Op::Binary { op, a, b: rhs } = inst.op else {
+    let Op::Binary {
+        op,
+        a,
+        b: rhs,
+        secret: false,
+    } = inst.op
+    else {
         unreachable!("affine chain only contains Binary ops");
     };
     let ra = replay_init(
@@ -964,6 +978,7 @@ fn is_indexed_folded(
             op: Binary::Add,
             a,
             b,
+            secret: false,
         } = user.op
         && let [addr] = user.results[..]
         && f.types[addr.0] == Type::Address
@@ -1115,6 +1130,7 @@ fn strength_reduce(f: &mut Function) {
                         op: Binary::Add,
                         a,
                         b,
+                        secret: false,
                     } => {
                         if a == iv && is_inv_or_const(b, &def_block, &const_int, &info.loop_stamp) {
                             Some((false, b))
@@ -1130,6 +1146,7 @@ fn strength_reduce(f: &mut Function) {
                         op: Binary::Sub,
                         a,
                         b,
+                        secret: false,
                     } if a == iv
                         && is_inv_or_const(b, &def_block, &const_int, &info.loop_stamp) =>
                     {
@@ -1195,7 +1212,13 @@ fn strength_reduce(f: &mut Function) {
                 let [r] = inst.results[..] else {
                     continue;
                 };
-                let Op::Binary { op, a, b: rhs } = inst.op else {
+                let Op::Binary {
+                    op,
+                    a,
+                    b: rhs,
+                    secret: false,
+                } = inst.op
+                else {
                     continue;
                 };
                 let ty = f.types[r.0];
@@ -1488,6 +1511,7 @@ fn strength_reduce(f: &mut Function) {
                                         op: if is_sub { Binary::Sub } else { Binary::Add },
                                         a: v_param,
                                         b: step_v,
+                                        secret: false,
                                     },
                                     at,
                                 });

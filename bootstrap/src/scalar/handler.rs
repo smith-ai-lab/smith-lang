@@ -1346,6 +1346,7 @@ fn load_pair(f: &mut Function, kept: &mut Vec<Instruction>, base: Value, by: u64
                 op: Binary::Add,
                 a: base,
                 b: offset,
+                secret: false,
             },
             Type::Address,
         )
@@ -1397,6 +1398,7 @@ fn store_pair(
                 op: Binary::Add,
                 a: base,
                 b: offset,
+                secret: false,
             },
             at: Place::NONE,
         });

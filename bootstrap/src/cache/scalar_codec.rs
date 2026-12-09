@@ -723,17 +723,19 @@ fn encode_op(w: &mut Encoder, op: &Op) {
             w.u8(0);
             encode_constant(w, *c);
         }
-        Op::Binary { op, a, b } => {
+        Op::Binary { op, a, b, secret } => {
             w.u8(1);
             encode_binary(w, *op);
             w.usize(a.0);
             w.usize(b.0);
+            w.bool(*secret);
         }
-        Op::Compare { op, a, b } => {
+        Op::Compare { op, a, b, secret } => {
             w.u8(2);
             encode_compare(w, *op);
             w.usize(a.0);
             w.usize(b.0);
+            w.bool(*secret);
         }
         Op::Overflows { op, signed, a, b } => {
             w.u8(3);
@@ -878,11 +880,13 @@ fn encode_op(w: &mut Encoder, op: &Op) {
             on,
             then,
             otherwise,
+            secret,
         } => {
             w.u8(28);
             w.usize(on.0);
             w.usize(then.0);
             w.usize(otherwise.0);
+            w.bool(*secret);
         }
         Op::Frame { bytes } => {
             w.u8(29);
@@ -924,11 +928,13 @@ fn decode_op(r: &mut Decoder<'_>) -> Option<Op> {
             op: decode_binary(r)?,
             a: Value(r.usize()?),
             b: Value(r.usize()?),
+            secret: r.bool()?,
         }),
         2 => Some(Op::Compare {
             op: decode_compare(r)?,
             a: Value(r.usize()?),
             b: Value(r.usize()?),
+            secret: r.bool()?,
         }),
         3 => Some(Op::Overflows {
             op: decode_binary(r)?,
@@ -1022,6 +1028,7 @@ fn decode_op(r: &mut Decoder<'_>) -> Option<Op> {
             on: Value(r.usize()?),
             then: Value(r.usize()?),
             otherwise: Value(r.usize()?),
+            secret: r.bool()?,
         }),
         29 => Some(Op::Frame { bytes: r.u64()? }),
         30 => Some(Op::Load {
