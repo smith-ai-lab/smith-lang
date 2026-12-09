@@ -1,18 +1,20 @@
 ---
 type: specification
 title: Neural networks
-description: std.nn, with fixed-size Linear and Norm layers, deterministic initialization, activations, and losses that differentiate under std.autodiff and run on CPU or GPU.
+description: std.nn, with fixed-size Linear, Conv2d, and Norm layers, 2D patching primitives, deterministic initialization, activations, and losses that differentiate under std.autodiff and run on CPU or GPU.
 status: built
 built:
   - "`Linear[i: Nat, o: Nat]`, `linear`, `apply`, `init_linear` (Kaiming normal), and `init_linear_xavier` (Xavier/Glorot normal) using `std.random.Key`"
   - "`Norm[d: Nat]`, `init_norm`, `layer_norm`, and `rms_norm`"
   - "Activations `relu`, `sigmoid`, `silu`, `tanh`, `gelu`, `softmax`, and `log_softmax`"
   - "Losses `mse`, `cross_entropy`, and `one_hot`"
+  - "2D patching primitives `patchify` and `unpatchify` with compile-time shape checking"
+  - "`Conv2d[in_c: Nat, out_c: Nat, kh: Nat, kw: Nat]`, `conv2d_init` (Kaiming normal), and `conv2d` with statically checked output spatial dimensions"
 ---
 
 # Neural networks
 
-The module `std.nn` holds fixed-size, effect-free neural network layers, initialization functions, activations, and losses. Because every type has a fixed size and carries no `Alloc` or device tags, the same model code runs on the CPU and inside [`with device(gpu)`](../language/devices.md) or [`std.gpu.Buffer`](gpu.md), and differentiates cleanly under [`std.autodiff`](autodiff.md).
+The module `std.nn` holds fixed-size, effect-free neural network layers, 2D spatial primitives, initialization functions, activations, and losses. Because every type has a fixed size and carries no `Alloc` or device tags, the same model code runs on the CPU and inside [`with device(gpu)`](../language/devices.md) or [`std.gpu.Buffer`](gpu.md), and differentiates cleanly under [`std.autodiff`](autodiff.md).
 
 ## Linear layers
 
@@ -31,6 +33,35 @@ fn forward[i: Nat, h: Nat, o: Nat](m: Mlp[i, h, o], x: [i]f32) -> [o]f32 {
   h0 = apply(m.l1, x)
   h1 = for k { relu(h0[k]) }
   apply(m.l2, h1)
+}
+```
+
+## Patching
+
+`patchify` splits a 2D multi-channel frame `[ph * p, pw * p, c]f32` into a row-major sequence of flattened patches `[ph * pw, p * p * c]f32`. `unpatchify` is its exact inverse, reconstructing `[ph * p, pw * p, c]f32` from `[ph * pw, p * p * c]f32` so `unpatchify(patchify(img))` recovers `img` bit-for-bit.
+
+```
+use std.nn (patchify, unpatchify)
+
+fn round_trip(img: [4, 4, 3]f32) -> [4, 4, 3]f32 {
+  patches = patchify[2, 2, 2, 3](img)
+  unpatchify[2, 2, 2, 3](patches)
+}
+```
+
+## 2D convolution
+
+`Conv2d[in_c: Nat, out_c: Nat, kh: Nat, kw: Nat]` holds a 4D kernel `weight: [out_c, in_c, kh, kw]f32` and per-channel `bias: [out_c]f32`. `conv2d_init` initializes weights deterministically from a [`std.random.Key`](random.md) with Kaiming normal scaling (`sqrt(2 / (in_c * kh * kw))`) and zero biases.
+
+`conv2d` applies a `Conv2d` layer to an `[h, w, in_c]f32` frame with named `stride: Pos = 1` and zero-padding `pad: Nat = 0`, producing `[oh, ow, out_c]f32`. Its `requires` contract checks statically that `oh == (h + 2 * pad - kh) / stride + 1` and `ow == (w + 2 * pad - kw) / stride + 1`.
+
+```
+use std.nn (Conv2d, conv2d, conv2d_init)
+use std.random (seeded)
+
+fn features(img: [4, 4, 3]f32) -> [4, 4, 8]f32 {
+  layer: Conv2d[3, 8, 3, 3] = conv2d_init(seeded(7))
+  conv2d(layer, img, stride: 1, pad: 1)
 }
 ```
 
@@ -53,6 +84,11 @@ Scalar activations (`relu`, `sigmoid`, `silu`, `tanh`, `gelu`) apply to `f32` va
 | `apply` | `fn apply[i: Nat, o: Nat](layer: Linear[i, o], x: [i]f32) -> [o]f32` | Alias of `linear` |
 | `init_linear` | `fn init_linear[i: Pos, o: Nat](key: take Key) -> Linear[i, o]` | Deterministic Kaiming normal init with zero bias |
 | `init_linear_xavier` | `fn init_linear_xavier[i: Pos, o: Pos](key: take Key) -> Linear[i, o]` | Deterministic Xavier/Glorot normal init with zero bias |
+| `patchify` | `fn patchify[ph: Pos, pw: Pos, p: Pos, c: Pos](frame: [ph * p, pw * p, c]f32) -> [ph * pw, p * p * c]f32` | Splits a 2D frame into flattened patches |
+| `unpatchify` | `fn unpatchify[ph: Pos, pw: Pos, p: Pos, c: Pos](patches: [ph * pw, p * p * c]f32) -> [ph * p, pw * p, c]f32` | Reconstructs a 2D frame from flattened patches |
+| `Conv2d` | `struct Conv2d[in_c: Nat, out_c: Nat, kh: Nat, kw: Nat] { pub weight: [out_c, in_c, kh, kw]f32, pub bias: [out_c]f32 }` | A fixed-size 2D convolution layer |
+| `conv2d_init` | `fn conv2d_init[in_c: Pos, out_c: Nat, kh: Pos, kw: Pos](key: take Key) -> Conv2d[in_c, out_c, kh, kw]` | Deterministic Kaiming normal init with zero bias |
+| `conv2d` | `fn conv2d[h: Pos, w: Pos, in_c: Pos, out_c: Nat, kh: Pos, kw: Pos, oh: Pos, ow: Pos](layer: Conv2d[in_c, out_c, kh, kw], input: [h, w, in_c]f32; stride: Pos = 1, pad: Nat = 0) -> [oh, ow, out_c]f32` | 2D spatial convolution with statically checked output size |
 | `Norm` | `struct Norm[d: Nat] { pub gain: [d]f32, pub bias: [d]f32 }` | Learnable normalization parameters |
 | `init_norm` | `fn init_norm[d: Nat]() -> Norm[d]` | Unit gains and zero biases |
 | `layer_norm` | `fn layer_norm[d: Pos](n: Norm[d], x: [d]f32) -> [d]f32` | Layer normalization (`eps = 1e-5`) |
