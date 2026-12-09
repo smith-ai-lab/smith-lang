@@ -202,6 +202,10 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
   f(words(\"a\"))
 }
 "),
+        (_, "RangeStep") => ("RangeStep, range_step", "fn main() {
+  f(range_step(0, 10, 2))
+}
+"),
         (_, "Split") => ("Split, split", "fn main() {
   f(split(\"a,b\", \",\"))
 }

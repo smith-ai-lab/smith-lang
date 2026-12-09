@@ -267,6 +267,43 @@ pub fn step[I: Iterate[I, T], T](inner: I, stride: Nat) -> Step[I]
   Step(inner: inner, stride: stride)
 }
 
+pub struct RangeStep {
+  start: Nat
+  end: Nat
+  stride: Pos
+}
+
+impl RandomAccess[RangeStep, Nat] {
+  fn size(c: RangeStep) -> Nat {
+    if c.start >= c.end {
+      0
+    } else {
+      (c.end - c.start - 1) / c.stride + 1
+    }
+  }
+  fn at(c: RangeStep, i: Nat) -> Option[Nat] {
+    if i < RandomAccess.size(c) {
+      .some(wrapping_add(c.start, wrapping_mul(i, c.stride)))
+    } else {
+      .none
+    }
+  }
+}
+
+impl Iterate[RangeStep, Nat] {
+  fn each(c: RangeStep, body: fn(Nat) -> Flow) -> Flow {
+    count = RandomAccess.size(c)
+    loop m in 0..count {
+      try body(wrapping_add(c.start, wrapping_mul(m, c.stride)))
+    }
+    .go
+  }
+}
+
+pub fn range_step(start: Nat, end: Nat, step: Pos) -> RangeStep {
+  RangeStep(start: start, end: end, stride: step)
+}
+
 pub struct Chunks[b: Pos, I, T] {
   inner: I
   seed: Option[T]
