@@ -1090,7 +1090,7 @@ fn the_series_of_exp_is_within_2_to_the_minus_228_of_the_reference() {
         .iter()
         .position(|f| f.blocks[0].params.len() == 8 && f.results.len() == 8)
         .expect("the series is in the program");
-    // The inputs the argument in `compiler.md` says are the worst, which no seed
+    // The inputs the argument in `knowledge/compiler/runtime.md` says are the worst, which no seed
     // moves: 0, the greatest `r / 64` there is (`ln 2 / 64` is 709.8 of the
     // 65536 that the top word counts, so the top word is 709 and the rest
     // 1s, which is above it), the one that failed with a bound of 2^-229, and

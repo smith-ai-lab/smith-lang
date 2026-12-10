@@ -7,7 +7,7 @@
 //! Only what the programs lowered so far need is built: whole numbers, at
 //! the size of their type, memory read and written one value at a time, and
 //! a call into the system that asks for memory. The rest of the form
-//! `knowledge/compiler.md` describes is added with the features that need
+//! `knowledge/compiler/scalar-form.md` describes is added with the features that need
 //! it. A program is lowered to it from the checked program, by
 //! `check::to_scalar`, and what it needs at run time is in `runtime`.
 

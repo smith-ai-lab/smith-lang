@@ -73,7 +73,7 @@ enum StoreError {
 - `begin`, `keep`, and `drop_writes` open a group of writes, keep it, and drop it. A program does not call them: [`together`](#writes-that-are-kept-together) does. [A `Group`](#a-group-is-opened-and-ended-once) is what `begin` gives, and what `keep` and `drop_writes` take.
 - `failed` is a store that could not do what was asked, as a disk that is full, with what it said. `unreadable` is what `load` gives when the bytes under a key are not the type it reads, with the words of the [`ReadError`](deserialize.md).
 
-An operation takes bytes and no value with `Serialize`, because an operation is where the program meets what is outside it, and what is outside has no types: in a [WebAssembly module](../compiler.md#the-host-of-a-webassembly-module) each operation is an import. Turning a value into bytes is the library's work, in `save`, and not the work of what answers the effect.
+An operation takes bytes and no value with `Serialize`, because an operation is where the program meets what is outside it, and what is outside has no types: in a [WebAssembly module](../compiler/backends.md#the-host-of-a-webassembly-module) each operation is an import. Turning a value into bytes is the library's work, in `save`, and not the work of what answers the effect.
 
 ## A group is opened and ended once
 

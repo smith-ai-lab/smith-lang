@@ -166,7 +166,7 @@ fn both(a: str, b: str) -> (Result[Response[65536], FetchError], Result[Response
 }
 ```
 
-- In a [WebAssembly module](../compiler.md#the-host-of-a-webassembly-module) the handler is `host()` in place of `client()`: `with host()` turns each send into the two imports of the host, which are bytes in and bytes out, so a module has them exactly when it uses `host`. On [Cloudflare](cloudflare.md) the Worker supplies the same two imports with its own way of asking, so a deployment there leaves `fetch` to it, as it leaves `http`.
+- In a [WebAssembly module](../compiler/backends.md#the-host-of-a-webassembly-module) the handler is `host()` in place of `client()`: `with host()` turns each send into the two imports of the host, which are bytes in and bytes out, so a module has them exactly when it uses `host`. On [Cloudflare](cloudflare.md) the Worker supplies the same two imports with its own way of asking, so a deployment there leaves `fetch` to it, as it leaves `http`.
 
 ## The forms
 

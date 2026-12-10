@@ -21,7 +21,7 @@ The Open Knowledge Format (OKF) is an open specification from Google Cloud for p
 
 - Every file has `type`, `title`, and `description`. The description is one or two sentences that tell a reader whether to open the file.
 - We use two types. `specification` is for files that define Smith. `convention` is for files about how the knowledge is kept.
-- A file is named for its subject, as a plain noun: `grammar.md`, `compiler.md`, `language/effects.md`.
+- A file is named for its subject, as a plain noun: `grammar.md`, `compiler/backends.md`, `language/effects.md`.
 - Headings carry no numbers. Sections are referred to by name, with a link to the heading, so that adding a section never forces others to be renumbered.
 - A fact is stated once, in the file it belongs to. Other files link to it.
 - A file says only what is true now, in as few words as will teach it. It holds no history, no record of a decision, and no note of what something replaced. Git is the history.

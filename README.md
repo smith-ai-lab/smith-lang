@@ -6,7 +6,7 @@ Smith is a programming language written mainly by models, for linear algebra wit
 - [.agents/skills/](.agents/skills/) says how to work on it.
 - [bootstrap/](bootstrap/) is the first compiler, written in Rust.
 
-The compiler builds a small part of the language so far, and [knowledge/compiler.md](knowledge/compiler.md#bootstrap) says how it grows.
+The compiler builds a small part of the language so far, and [knowledge/compiler/bootstrap.md](knowledge/compiler/bootstrap.md) says how it grows.
 
 ## Install
 

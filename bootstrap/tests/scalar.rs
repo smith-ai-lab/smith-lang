@@ -2069,7 +2069,7 @@ fn the_passes_give_the_same_program_every_time_and_never_a_larger_one() {
     }
 }
 
-/// Removal makes the walks `knowledge/compiler.md` says, at most four over a
+/// Removal makes the walks `knowledge/compiler/scalar-passes.md` says, at most four over a
 /// function, and what it gives a program of the generators has no work left,
 /// as another removal finds none.
 fn removal_makes_at_most_four_walks_and_leaves_no_work() {

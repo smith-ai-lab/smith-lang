@@ -238,7 +238,7 @@ This prints `true false true`. A range is not compared with a float, as it is no
 
 ## How a range is kept
 
-How many bytes a range takes, and in what form, is the compiler's choice, and a program cannot observe it. [How a whole number is kept](../compiler.md#how-a-whole-number-is-kept) says what it is. A range whose number of values is small is small, whatever its bounds, so `1900..2100` is one byte.
+How many bytes a range takes, and in what form, is the compiler's choice, and a program cannot observe it. [How a whole number is kept](../compiler/representation.md#how-a-whole-number-is-kept) says what it is. A range whose number of values is small is small, whatever its bounds, so `1900..2100` is one byte.
 
 ## The forms
 

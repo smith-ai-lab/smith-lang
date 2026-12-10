@@ -15,7 +15,7 @@ Models write most Smith code, and people direct it and read it. So every choice 
 
 What Smith is after is the fastest and the safest program that can be had, on every kind of hardware. So when a few more written words buy a check when the program is built, Smith asks for the words. A model writes them cheaply, and nothing is then left to be found out while the program runs.
 
-This folder builds the language up one concept at a time. Each file uses only what earlier files introduced, and the examples grow into an MLP and then a transformer. The syntax is defined in [grammar.md](../grammar.md), and how it is compiled is in [compiler.md](../compiler.md). Nothing here has been implemented or measured.
+This folder builds the language up one concept at a time. Each file uses only what earlier files introduced, and the examples grow into an MLP and then a transformer. The syntax is defined in [grammar.md](../grammar.md), and how it is compiled is in [compiler/](../compiler/index.md). Nothing here has been implemented or measured.
 
 Smith's types are dependent: a type may mention a value, as `[n]f32` mentions `n`, and a statement about values is itself a type whose values are its proofs. A proof is written in the source, checked when the program is built, and gone when it runs, along with anything else that only a type or a proof uses. Numbers are machine integers, and the proof is that a value fits. So what other languages test while the program runs, an index in range or a sum that does not overflow, Smith settles beforehand and pays nothing for.
 

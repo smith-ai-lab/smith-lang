@@ -76,7 +76,7 @@ Because `Window` is an ordinary effect, tests can install a custom `with Window`
 
 ## Zero-FFI platform boundary
 
-User code writes no FFI declarations, C headers, or platform-specific glue. The compiler's [platform layer](../compiler.md#platform-layer) provides small, compiler-owned OS runtime shims that connect `Window` to each operating system's native windowing and GPU surface interface:
+User code writes no FFI declarations, C headers, or platform-specific glue. The compiler's [platform layer](../compiler/platform-layer.md) provides small, compiler-owned OS runtime shims that connect `Window` to each operating system's native windowing and GPU surface interface:
 
 | Platform | Windowing & event wait | GPU surface |
 | --- | --- | --- |

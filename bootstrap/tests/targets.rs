@@ -1240,7 +1240,7 @@ fn no_test_names_a_target() {
 }
 
 /// The functions of a system library that are thin wrappers over the
-/// kernel, as "Standing alone" in `knowledge/compiler.md` allows, by the
+/// kernel, as `knowledge/compiler/standing-alone.md` allows, by the
 /// names a Mach-O file gives them.
 const THIN_WRAPPERS: &[&str] = &[
     "_write",

@@ -72,7 +72,7 @@ pub fn deploy() -> Result[(), DeployError] <Fs, Alloc> {
 An executable is built only when everything its start carries has an answer on its target.
 
 - On a native target, the start may carry the effects [the system provides](provided-effects.md) and no other.
-- On WebAssembly, each effect the start carries is an import of the module, as [The host of a WebAssembly module](../compiler.md#the-host-of-a-webassembly-module) says.
+- On WebAssembly, each effect the start carries is an import of the module, as [The host of a WebAssembly module](../compiler/backends.md#the-host-of-a-webassembly-module) says.
 
 ```
 pub fn forgot(; port: 1..65536 = 8080) <Net, Alloc, Diverge> {
