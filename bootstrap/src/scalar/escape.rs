@@ -295,6 +295,12 @@ fn grouped(f: &Function) -> (Groups, Vec<bool>) {
                         join(held[0], *v);
                     }
                 }
+                Op::System {
+                    call: System::OwnedFreeze,
+                    args,
+                } => {
+                    join(i.results[0], args[0]);
+                }
                 _ => {}
             }
         }

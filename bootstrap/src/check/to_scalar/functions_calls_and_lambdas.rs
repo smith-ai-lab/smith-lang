@@ -1778,7 +1778,11 @@ impl<'a> Lowering<'a> {
         // The calls that end what the function owns, in a landing or in the exit
         // of a task that is asked to end, have no landing of their own, since a
         // failure in one is a second failure.
-        if out.returns.last().is_none() || self.asking || self.closing {
+        if out.returns.last().is_none()
+            || self.asking
+            || self.closing
+            || self.typed.defs.task.is_none()
+        {
             return false;
         }
         let Some(&site) = out.sites.last() else {

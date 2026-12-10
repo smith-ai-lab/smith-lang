@@ -356,6 +356,11 @@ impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
         asm.jcc(S, fail);
     }
 
+    /// Returns a mapped run of `rsi` bytes starting at `rdi` to the kernel.
+    fn dealloc(asm: &mut Asm) {
+        asm.call_slot(super::macho::MUNMAP);
+    }
+
     /// The loader starts the program as it starts a C program's `main`, with
     /// the number of words in rdi and the address of their addresses in rsi.
     fn arguments_on_entry(asm: &mut Asm) {

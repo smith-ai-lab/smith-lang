@@ -63,7 +63,13 @@ struct Machine<'a> {
     /// The place of the handler's `take`, when the program has it, and how many
     /// bytes each call of it asked for.
     taking: Option<usize>,
+    /// The place of the pool's `take_sized`, when the program has it, for
+    /// owned-value allocations made outside `<stack_take>`.
+    taking_pool: Option<usize>,
     taken: Vec<usize>,
+    /// Current and peak live system bytes (`Allocate` minus `Deallocate`).
+    live_bytes: usize,
+    peak_bytes: usize,
     /// The place of the runtime's copy, when the program has it, and how many
     /// bytes each call of it moved.
     copying: Option<usize>,
@@ -158,8 +164,15 @@ pub fn run_with_limit(program: &Program, limit: usize) -> Outcome {
 /// Runs the program as `run_with_limit` does, and also gives how many bytes
 /// each request to the system for memory asked for, in order.
 pub fn run_counting(program: &Program, limit: usize) -> (Outcome, Vec<usize>) {
-    let (outcome, _, requests, _, _) = start(program, limit, Given::Words(&[]));
+    let (outcome, _, requests, _, _, _) = start(program, limit, Given::Words(&[]));
     (outcome, requests)
+}
+
+/// Runs the program as `run_counting` does, and gives the peak number of live
+/// bytes held from the system (`Allocate` minus `Deallocate`).
+pub fn run_peak_memory(program: &Program, limit: usize) -> (Outcome, usize) {
+    let (outcome, _, _, _, _, peak) = start(program, limit, Given::Words(&[]));
+    (outcome, peak)
 }
 
 /// Runs the program as `run_counting` does, and gives how many bytes each call
@@ -167,7 +180,7 @@ pub fn run_counting(program: &Program, limit: usize) -> (Outcome, Vec<usize>) {
 /// they are rounded and taken from a piece. A program that has no handler asks
 /// for none.
 pub fn run_taking(program: &Program, limit: usize) -> (Outcome, Vec<usize>) {
-    let (outcome, _, _, taken, _) = start(program, limit, Given::Words(&[]));
+    let (outcome, _, _, taken, _, _) = start(program, limit, Given::Words(&[]));
     (outcome, taken)
 }
 
@@ -175,7 +188,7 @@ pub fn run_taking(program: &Program, limit: usize) -> (Outcome, Vec<usize>) {
 /// of the runtime's copy moved, in order, which is what a list that grows moves
 /// into its new memory.
 pub fn run_copying(program: &Program, limit: usize) -> (Outcome, Vec<usize>, Vec<usize>) {
-    let (outcome, _, requests, _, copied) = start(program, limit, Given::Words(&[]));
+    let (outcome, _, requests, _, copied, _) = start(program, limit, Given::Words(&[]));
     (outcome, requests, copied)
 }
 
@@ -201,7 +214,7 @@ pub fn run_with_words(program: &Program, words: &[Vec<u8>]) -> Outcome {
 /// Runs a program as `run_with_words` does, and also gives what it wrote to
 /// standard error.
 pub fn run_with_words_and_errors(program: &Program, words: &[Vec<u8>]) -> (Outcome, Vec<u8>) {
-    let (outcome, errors, _, _, _) = start(program, usize::MAX, Given::Words(words));
+    let (outcome, errors, _, _, _, _) = start(program, usize::MAX, Given::Words(words));
     (outcome, errors)
 }
 
@@ -214,14 +227,14 @@ pub fn run_with_command_line(program: &Program, line: &[u16]) -> Outcome {
 /// Runs a program as `run_with_command_line` does, and also gives what it
 /// wrote to standard error.
 pub fn run_with_command_line_and_errors(program: &Program, line: &[u16]) -> (Outcome, Vec<u8>) {
-    let (outcome, errors, _, _, _) = start(program, usize::MAX, Given::Line(line));
+    let (outcome, errors, _, _, _, _) = start(program, usize::MAX, Given::Line(line));
     (outcome, errors)
 }
 
 /// What a run gave: the outcome, what was written to standard error, each
-/// request for memory, each call of `take`, and each call of the runtime's
-/// copy.
-type Run = (Outcome, Vec<u8>, Vec<usize>, Vec<usize>, Vec<usize>);
+/// request for memory, each call of `take`, each call of the runtime's copy,
+/// and the peak live system bytes.
+type Run = (Outcome, Vec<u8>, Vec<usize>, Vec<usize>, Vec<usize>, usize);
 
 fn start(program: &Program, limit: usize, given: Given) -> Run {
     start_with(program, limit, given, &[])
@@ -244,8 +257,12 @@ fn start_with(program: &Program, limit: usize, given: Given, input: &[u8]) -> Ru
         read: 0,
         left: limit,
         requests: Vec::new(),
-        taking: (program.functions.iter()).position(|f| *f == super::handler::take()),
+        taking: (program.functions.iter())
+            .position(|f| f.name == "<stack_take>" || *f == super::handler::take()),
+        taking_pool: (program.functions.iter()).position(|f| f.name == "<pool_take>"),
         taken: Vec::new(),
+        live_bytes: 0,
+        peak_bytes: 0,
         copying: (program.functions.iter()).position(|f| *f == super::runtime::copy()),
         copied: Vec::new(),
         blocks: BLOCKS,
@@ -274,6 +291,7 @@ fn start_with(program: &Program, limit: usize, given: Given, input: &[u8]) -> Ru
         machine.requests,
         machine.taken,
         machine.copied,
+        machine.peak_bytes,
     )
 }
 
@@ -328,7 +346,10 @@ pub fn call(program: &Program, function: usize, args: &[u64]) -> Vec<u64> {
         left: usize::MAX,
         requests: Vec::new(),
         taking: None,
+        taking_pool: None,
         taken: Vec::new(),
+        live_bytes: 0,
+        peak_bytes: 0,
         copying: None,
         copied: Vec::new(),
         blocks: BLOCKS,
@@ -420,7 +441,10 @@ fn work_out_with(
         left: memory_limit,
         requests: Vec::new(),
         taking: None,
+        taking_pool: None,
         taken: Vec::new(),
+        live_bytes: 0,
+        peak_bytes: 0,
         copying: None,
         copied: Vec::new(),
         blocks,
@@ -495,7 +519,10 @@ fn alone<'a>(
         left: usize::MAX,
         requests: Vec::new(),
         taking: None,
+        taking_pool: None,
         taken: Vec::new(),
+        live_bytes: 0,
+        peak_bytes: 0,
         copying: None,
         copied: Vec::new(),
         blocks: BLOCKS,
@@ -1257,7 +1284,8 @@ impl Machine<'_> {
     /// Runs the frame until it makes a call or returns.
     fn run(&mut self, frame: &mut Frame) -> Result<Stop, Ended> {
         let program = self.program;
-        let f = &program.functions[frame.function];
+        let current = frame.function;
+        let f = &program.functions[current];
         let Frame {
             values,
             block,
@@ -1553,8 +1581,15 @@ impl Machine<'_> {
                             self.copied.push(count as usize);
                         }
                         if self.taking == Some(*function) {
-                            let Word::Int(count) = args[2] else {
+                            let Some(Word::Int(count)) = args.last() else {
                                 panic!("a request for room that is not a number")
+                            };
+                            self.taken.push(*count as usize);
+                        } else if self.taking_pool == Some(*function)
+                            && self.taking != Some(current)
+                        {
+                            let Word::Int(count) = args[1] else {
+                                panic!("a pool request that is not a number")
                             };
                             self.taken.push(count as usize);
                         }
@@ -1630,11 +1665,67 @@ impl Machine<'_> {
                             return Err(Ended(1));
                         }
                         self.left -= count as usize;
+                        self.live_bytes += count as usize;
+                        self.peak_bytes = self.peak_bytes.max(self.live_bytes);
                         let at = BASE + self.memory.len();
                         self.memory.resize(self.memory.len() + count as usize, 0);
                         self.frames.insert(at, count as usize);
                         vec![Word::Address(at)]
                     }
+                    Op::System {
+                        call: System::Deallocate,
+                        args,
+                    } => {
+                        let (Word::Address(addr), Word::Int(count)) =
+                            (get(&args[0]), get(&args[1]))
+                        else {
+                            panic!("a deallocation that is not an address and a count")
+                        };
+                        let count = count as usize;
+                        self.left = self.left.saturating_add(count);
+                        self.live_bytes = self.live_bytes.saturating_sub(count);
+                        if addr >= BASE && count > 0 {
+                            let from = addr - BASE;
+                            if self.poison && from + count <= self.memory.len() {
+                                self.memory[from..from + count].fill(0xDE);
+                                self.freed.insert(from, from + count);
+                            }
+                        }
+                        Vec::new()
+                    }
+                    Op::System {
+                        call: System::OwnedAlloc,
+                        args,
+                    } => {
+                        let Word::Int(count) = get(&args[0]) else {
+                            panic!("an owned allocation that is not a number")
+                        };
+                        self.requests.push(count as usize);
+                        if count > self.left as u64 {
+                            if self.soft_limit {
+                                self.budget_exceeded = true;
+                                return Err(Ended(1));
+                            }
+                            self.failed = Some(0);
+                            *at = k + 1;
+                            return Err(Ended(1));
+                        }
+                        self.left -= count as usize;
+                        self.live_bytes += count as usize;
+                        self.peak_bytes = self.peak_bytes.max(self.live_bytes);
+                        let at = BASE + self.memory.len();
+                        self.memory.resize(self.memory.len() + count as usize, 0);
+                        self.frames.insert(at, count as usize);
+                        vec![Word::Address(at), Word::Int(count)]
+                    }
+                    Op::System {
+                        call: System::OwnedFree,
+                        ..
+                    } => Vec::new(),
+                    Op::System {
+                        call: System::OwnedFreeze,
+                        args,
+                    } => vec![get(&args[0])],
                     // Bytes nobody can predict are not what an evaluator that
                     // says the same every time can give: it fills each byte
                     // with its place, which is what no system gives.

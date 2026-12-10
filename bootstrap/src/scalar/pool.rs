@@ -30,9 +30,9 @@ pub const FIRST: u64 = 64;
 /// The bytes a piece spends on its header.
 pub const HEADER: u64 = 16;
 /// How many bytes the system is asked for at a time, at least.
-pub const CHUNK: u64 = 256 * 1024;
+pub const CHUNK: u64 = 64 * 1024;
 /// The bytes of the block that is the pool.
-pub const BLOCK: u64 = 16 + 8 * (CLASSES + 1);
+pub const BLOCK: u64 = 16 + 8 * CLASSES;
 
 /// The function that makes a pool: it takes nothing and gives the address of the
 /// pool, which has no piece.
@@ -68,12 +68,6 @@ pub fn take_sized() -> Function {
     let (refill, i) = f.block(&[LEFT, LEFT]);
     let (have, h) = f.block(&[LEFT, LEFT]);
     let (large, _) = f.block(&[]);
-    let (scan, sc) = f.block(&[NEXT]);
-    let (inspect, ins) = f.block(&[NEXT]);
-    let (check_wide, cw) = f.block(&[NEXT, NEXT, LEFT]);
-    let (onward, on) = f.block(&[NEXT]);
-    let (reuse_large, rl) = f.block(&[NEXT, NEXT, LEFT]);
-    let (fresh, _) = f.block(&[]);
     let zero = runtime::int(&mut f, 0);
     let one = runtime::int(&mut f, 1);
     let three = runtime::int(&mut f, 3);
@@ -182,57 +176,9 @@ pub fn take_sized() -> Function {
     let given = f.binary(Binary::Add, piece, header);
     let capacity = f.binary(Binary::Sub, size, header);
     f.ret(vec![given, capacity]);
-    // A request no class holds is given a piece that was given back and is not too
-    // large for it, when there is one, and is asked of the system as it is when
-    // there is not.
+    // A request no size class holds (> 2 MB) is requested directly from the
+    // system as a run of its own, and returned directly via `Deallocate`.
     f.at(large);
-    let slot_at = runtime::int(&mut f, 16 + 8 * CLASSES);
-    let large_slot = f.binary(Binary::Add, pool, slot_at);
-    f.jump(scan, vec![large_slot]);
-    f.at(scan);
-    let link_slot = sc[0];
-    let head_word = f.load(LEFT, link_slot);
-    let no_piece = f.compare(Compare::Equal, head_word, zero);
-    f.switch(no_piece, vec![(inspect, vec![link_slot]), (fresh, vec![])]);
-    f.at(inspect);
-    let link_slot = ins[0];
-    let held = f.load(NEXT, link_slot);
-    let size_at = f.binary(Binary::Add, held, eight);
-    let size = f.load(LEFT, size_at);
-    let too_small = f.compare(Compare::LessU, size, total);
-    f.switch(
-        too_small,
-        vec![
-            (check_wide, vec![link_slot, held, size]),
-            (onward, vec![held]),
-        ],
-    );
-    f.at(check_wide);
-    let (link_slot, held, size) = (cw[0], cw[1], cw[2]);
-    let twice = f.binary(Binary::Add, total, total);
-    let too_wide = f.compare(Compare::LessU, twice, size);
-    f.switch(
-        too_wide,
-        vec![
-            (reuse_large, vec![link_slot, held, size]),
-            (onward, vec![held]),
-        ],
-    );
-    // The piece's own link is after its header, in the memory it holds while it is
-    // free.
-    f.at(onward);
-    let held = on[0];
-    let next_slot = f.binary(Binary::Add, held, header);
-    f.jump(scan, vec![next_slot]);
-    f.at(reuse_large);
-    let (link_slot, held, size) = (rl[0], rl[1], rl[2]);
-    let link_at = f.binary(Binary::Add, held, header);
-    let after = f.load(NEXT, link_at);
-    f.store(link_slot, after);
-    let given = f.binary(Binary::Add, held, header);
-    let capacity = f.binary(Binary::Sub, size, header);
-    f.ret(vec![given, capacity]);
-    f.at(fresh);
     let piece = f.allocate(total);
     let marker = runtime::int(&mut f, CLASSES);
     f.store(piece, marker);
@@ -245,8 +191,20 @@ pub fn take_sized() -> Function {
 
 /// The function that takes a pool and an address that `take` gave, and puts the
 /// piece it is in among the free pieces of its class, so that the next request
-/// of the class is given it. What the request of no class gave is not kept.
+/// of the class is given it. A block larger than the largest size class is
+/// returned directly to the system via `Deallocate`.
 pub fn give() -> Function {
+    give_with(false)
+}
+
+/// Like `give`, but fills every payload byte of a freed block with `0xDE`
+/// before returning it to the freelist or the system, so any use-after-free
+/// reads poisoned bytes.
+pub fn give_poisoned() -> Function {
+    give_with(true)
+}
+
+fn give_with(poison: bool) -> Function {
     let mut f = Builder::new();
     let p = f.params(&[NEXT, NEXT]);
     let (pool, given) = (p[0], p[1]);
@@ -262,6 +220,12 @@ pub fn give() -> Function {
     let is_large = f.compare(Compare::Equal, class, marker);
     f.switch(is_large, vec![(keep, vec![]), (large, vec![])]);
     f.at(keep);
+    if poison {
+        let first = runtime::int(&mut f, FIRST);
+        let size = f.binary(Binary::ShiftLeft, first, class);
+        let payload = f.binary(Binary::Sub, size, header);
+        poison_bytes(&mut f, given, payload);
+    }
     let sixteen = runtime::int(&mut f, 16);
     let three = runtime::int(&mut f, 3);
     let by = f.binary(Binary::ShiftLeft, class, three);
@@ -272,14 +236,52 @@ pub fn give() -> Function {
     f.store(next_at, head);
     f.store(slot, piece);
     f.ret(Vec::new());
-    // A large piece keeps its size in its header, and its link in the memory it
-    // held.
+    // An oversized run goes directly back to the system.
     f.at(large);
-    let slot_at = runtime::int(&mut f, 16 + 8 * CLASSES);
-    let slot = f.binary(Binary::Add, pool, slot_at);
-    let head = f.load(NEXT, slot);
-    f.store(given, head);
-    f.store(slot, piece);
+    let size_at = f.binary(Binary::Add, piece, eight);
+    let size = f.load(LEFT, size_at);
+    if poison {
+        let payload = f.binary(Binary::Sub, size, header);
+        poison_bytes(&mut f, given, payload);
+    }
+    f.deallocate(piece, size);
     f.ret(Vec::new());
     f.finish(&[])
+}
+
+/// Fills `count` bytes starting at `start` with `0xDE`, 8 bytes at a time and
+/// then any remaining tail bytes one at a time.
+fn poison_bytes(f: &mut Builder, start: super::Value, count: super::Value) {
+    let zero = runtime::int(f, 0);
+    let one = runtime::int(f, 1);
+    let eight = runtime::int(f, 8);
+    let word_fill = runtime::int(f, 0xDEDE_DEDE_DEDE_DEDE);
+    let byte_fill = f.int(Bits::B8, 0xDE);
+    let mask = runtime::int(f, !7);
+    let wide = f.binary(Binary::And, count, mask);
+    let (word_head, wh) = f.block(&[LEFT]);
+    let (word_body, _) = f.block(&[]);
+    let (byte_head, bh) = f.block(&[LEFT]);
+    let (byte_body, _) = f.block(&[]);
+    let (done, _) = f.block(&[]);
+    f.jump(word_head, vec![zero]);
+    f.at(word_head);
+    let i = wh[0];
+    let more_w = f.compare(Compare::LessU, i, wide);
+    f.switch(more_w, vec![(byte_head, vec![i]), (word_body, vec![])]);
+    f.at(word_body);
+    let at = f.binary(Binary::Add, start, i);
+    f.store(at, word_fill);
+    let next = f.binary(Binary::Add, i, eight);
+    f.jump(word_head, vec![next]);
+    f.at(byte_head);
+    let j = bh[0];
+    let more_b = f.compare(Compare::LessU, j, count);
+    f.switch(more_b, vec![(done, vec![]), (byte_body, vec![])]);
+    f.at(byte_body);
+    let at = f.binary(Binary::Add, start, j);
+    f.store(at, byte_fill);
+    let next = f.binary(Binary::Add, j, one);
+    f.jump(byte_head, vec![next]);
+    f.at(done);
 }

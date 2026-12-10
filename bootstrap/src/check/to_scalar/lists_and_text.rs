@@ -215,8 +215,8 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// Lowers `freeze`, which gives the address and the size of the list and
-    /// not its room, so that no instruction is made for it.
+    /// Lowers `freeze`, handing the list's owned buffer to the region stack of
+    /// the resulting `Slice` with zero copy.
     pub(super) fn freeze(
         &mut self,
         out: &mut Out<'a>,
@@ -224,8 +224,21 @@ impl<'a> Lowering<'a> {
         call: &'a Call,
         env: &[Ty],
     ) -> (Ty, Vec<form::Value>) {
-        let values = self.expr(out, &call.args[0].value, env).1;
-        (self.typed.type_of(expr, env), values[..2].to_vec())
+        let (list_ty, values) = self.expr(out, &call.args[0].value, env);
+        let scalars = self.element(&list_ty);
+        let (_, stride) = form::element(&scalars);
+        let ptr = if stride == 0 {
+            values[0]
+        } else {
+            out.emit(
+                form::Op::System {
+                    call: form::System::OwnedFreeze,
+                    args: vec![values[0], values[2]],
+                },
+                vec![form::Type::Address],
+            )[0]
+        };
+        (self.typed.type_of(expr, env), vec![ptr, values[1]])
     }
 
     /// Lowers `__with_capacity(cap)`: returns an empty list `[start, 0, cap]`
@@ -262,10 +275,10 @@ impl<'a> Lowering<'a> {
         let bytes = out.choose(overflows, huge, product);
         let start = out.emit(
             form::Op::System {
-                call: form::System::Allocate,
+                call: form::System::OwnedAlloc,
                 args: vec![bytes],
             },
-            vec![form::Type::Address],
+            vec![form::Type::Address, form::Type::Int(form::Bits::B64)],
         )[0];
         let alloc_end = out.current;
         out.current = empty_block;
@@ -726,13 +739,23 @@ impl<'a> Lowering<'a> {
             };
         }
         let bytes = out.int(form::Bits::B64, items.len() as i128 * stride as i128);
-        let start = out.emit(
-            form::Op::System {
-                call: form::System::Allocate,
-                args: vec![bytes],
-            },
-            vec![form::Type::Address],
-        )[0];
+        let start = if is_slice {
+            out.emit(
+                form::Op::System {
+                    call: form::System::Allocate,
+                    args: vec![bytes],
+                },
+                vec![form::Type::Address],
+            )[0]
+        } else {
+            out.emit(
+                form::Op::System {
+                    call: form::System::OwnedAlloc,
+                    args: vec![bytes],
+                },
+                vec![form::Type::Address, form::Type::Int(form::Bits::B64)],
+            )[0]
+        };
         for (k, element) in elements.into_iter().enumerate() {
             for (value, place) in element.into_iter().zip(&places) {
                 let offset = out.int(form::Bits::B64, (k as u64 * stride + place) as i128);

@@ -1,0 +1,565 @@
+//! Owned-value memory allocation and deterministic drop (`#518`):
+//! - Every death point of an owned value (`List`, or struct/enum/tuple holding
+//!   one) returns its buffer to the power-of-two freelist allocator (or directly
+//!   to the system via `Deallocate` above 2 MB).
+//! - `freeze` copies nothing and attaches the owned block to the region stack so
+//!   `Slice`, `str`, and sub-slices keep it alive until the region ends.
+//! - Poisoning every freed block with `0xDE` before reuse or `Deallocate`
+//!   verifies zero use-after-free in both the evaluator and on native targets.
+//! - Peak memory stays O(1) across loop iterations, helper calls, and replaced
+//!   structs for both small (freelist) and oversized (> 2 MB) lists.
+
+use std::process::Command;
+
+use smith::scalar::{self, handler};
+use smith::target::Target;
+
+use crate::Test;
+use crate::generate::{self, Gen};
+
+pub const ONCE: &[Test] = &[
+    (
+        "every_death_point_frees_owned_list_memory_without_use_after_free",
+        every_death_point_frees_owned_list_memory_without_use_after_free,
+    ),
+    (
+        "freeze_copies_nothing_and_keeps_slice_str_and_subslice_alive",
+        freeze_copies_nothing_and_keeps_slice_str_and_subslice_alive,
+    ),
+    (
+        "generated_programs_with_poison_on_free_print_identical_output",
+        generated_programs_with_poison_on_free_print_identical_output,
+    ),
+    (
+        "peak_memory_is_bounded_for_small_and_large_lists_in_loop_helper_and_struct",
+        peak_memory_is_bounded_for_small_and_large_lists_in_loop_helper_and_struct,
+    ),
+    (
+        "early_free_fault_is_caught_by_poison_mode",
+        early_free_fault_is_caught_by_poison_mode,
+    ),
+];
+
+pub const MACHINE: &[Test] = &[(
+    "poisoned_owned_programs_print_identical_output_on_host_target",
+    poisoned_owned_programs_print_identical_output_on_host_target,
+)];
+
+/// Lowers `source`, runs both unpoisoned and with `poison_freed` + freed-frame
+/// checking in the evaluator, and asserts identical status 0 and stdout.
+fn run_poisoned(source: &str) -> Vec<u8> {
+    let mut program = smith::lower(source.as_bytes())
+        .unwrap_or_else(|e| panic!("failed to compile:\n{e:?}\n--- source ---\n{source}"));
+    let plain = scalar::run(&program);
+    assert_eq!(plain.status, 0, "unpoisoned failed for:\n{source}");
+    handler::poison_freed(&mut program);
+    assert_eq!(scalar::check(&program), Ok(()));
+    let (poisoned, _) = scalar::run_poisoning_freed_frames(&program, usize::MAX);
+    assert_eq!(poisoned.status, 0, "poisoned failed for:\n{source}");
+    assert_eq!(
+        poisoned.stdout, plain.stdout,
+        "poisoned output differed for:\n{source}"
+    );
+    poisoned.stdout
+}
+
+fn every_death_point_frees_owned_list_memory_without_use_after_free() {
+    let source = r#"use std.console (Console, print)
+use std.int (wrapping_add)
+use std.list (push, with_capacity)
+
+struct Boxed {
+  items: List[u64]
+  tag: u64
+}
+
+enum MaybeList {
+  some: List[u64]
+  none
+}
+
+fn at_or(xs: List[u64], idx: u64) -> u64 {
+  if idx < xs.size { xs[idx] } else { 0 }
+}
+
+fn make_list(base: u64, n: u64) -> List[u64] <Alloc> {
+  mut xs: List[u64] = with_capacity(n)
+  loop i in 0..n {
+    push(mut xs, wrapping_add(base, i))
+  }
+  xs
+}
+
+fn consume_and_sum(xs: take List[u64]) -> u64 {
+  mut total: u64 = 0
+  loop x in xs {
+    total = wrapping_add(total, x)
+  }
+  total
+}
+
+fn lend_sum(xs: List[u64]) -> u64 {
+  mut total: u64 = 0
+  loop x in xs {
+    total = wrapping_add(total, x)
+  }
+  total
+}
+
+fn main() <Console, Alloc> {
+  // 1. Out of scope without moving.
+  mut acc: u64 = 0
+  if true {
+    local = make_list(1, 5)
+    acc = wrapping_add(wrapping_add(acc, at_or(local, 0)), at_or(local, 4))
+  }
+  print("scope {acc}")
+
+  // 2. Reassigned mut binding.
+  mut m = make_list(10, 4)
+  acc = at_or(m, 0)
+  m = make_list(20, 6)
+  acc = wrapping_add(acc, at_or(m, 5))
+  print("reassign {acc}")
+
+  // 3. Struct, enum, and tuple dropped as a whole.
+  if true {
+    b = Boxed(items: make_list(100, 4), tag: 7)
+    e = MaybeList.some(make_list(200, 3))
+    t = (make_list(300, 2), make_list(400, 2))
+    (t0, t1) = t
+    acc = wrapping_add(wrapping_add(b.tag, at_or(t0, 1)), at_or(t1, 0))
+    match e {
+      .some(v) { acc = wrapping_add(acc, at_or(v, 2)) }
+      .none {}
+    }
+  }
+  print("aggregate {acc}")
+
+  // 4. Passed to a take function that does not return it.
+  s1 = consume_and_sum(make_list(1, 5))
+  print("take {s1}")
+
+  // 5. Pattern destructuring takes part and drops the rest.
+  pair = (make_list(5, 3), make_list(50, 3))
+  (kept, _) = pair
+  print("tuple_pat {at_or(kept, 2)}")
+
+  mut nested: List[List[u64]] = []
+  push(mut nested, make_list(1, 3))
+  push(mut nested, make_list(10, 3))
+  if nested.size > 0 {
+    nested[0] = make_list(100, 3)
+  }
+  nums = make_list(100, 2)
+  picked = match nums {
+    [a, _] { a }
+    _ { 0 }
+  }
+  print("list_pat {picked}")
+
+  // 6. loop x in take xs (normal exit and early break).
+  mut sum_all: u64 = 0
+  mut rows: List[List[u64]] = []
+  push(mut rows, make_list(1, 3))
+  push(mut rows, make_list(4, 3))
+  loop row in take rows {
+    sum_all = wrapping_add(sum_all, at_or(row, 0))
+  }
+  mut rows2: List[List[u64]] = []
+  push(mut rows2, make_list(7, 3))
+  push(mut rows2, make_list(8, 3))
+  push(mut rows2, make_list(9, 3))
+  mut first_only: u64 = 0
+  loop row in take rows2 {
+    first_only = at_or(row, 1)
+    break
+  }
+  print("take_loop {sum_all} {first_only}")
+
+  // 7. Temporaries passed to lending call, .size, and indexing.
+  t1 = lend_sum(make_list(1, 4))
+  t2 = make_list(1, 7).size
+  t3 = at_or(make_list(30, 5), 3)
+  print("temps {t1} {t2} {t3}")
+}
+"#;
+    let out = run_poisoned(source);
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        "scope 6\nreassign 35\naggregate 910\ntake 15\ntuple_pat 7\nlist_pat 100\ntake_loop 5 8\ntemps 10 7 33\n"
+    );
+}
+
+fn freeze_copies_nothing_and_keeps_slice_str_and_subslice_alive() {
+    let source = r#"use std.console (Console, print)
+use std.int (wrapping_add)
+use std.list (freeze, push, with_capacity)
+use std.text (from_utf8)
+
+fn slice_at(s: Slice[u64], idx: u64) -> u64 {
+  if idx < s.size { s[idx] } else { 0 }
+}
+
+fn byte_at(s: Slice[Byte], idx: u64) -> Byte {
+  if idx < s.size { s[idx] } else { 0 }
+}
+
+fn make_frozen_subslice() -> Slice[u64] <Alloc> {
+  mut xs: List[u64] = with_capacity(8)
+  loop i in 0..8 {
+    push(mut xs, 100 + i)
+  }
+  s = freeze(take xs)
+  if s.size >= 6 { s[2..6] } else { s }
+}
+
+fn make_frozen_text() -> str <Alloc> {
+  mut bs: List[Byte] = with_capacity(6)
+  push(mut bs, 104)
+  push(mut bs, 101)
+  push(mut bs, 108)
+  push(mut bs, 108)
+  push(mut bs, 111)
+  push(mut bs, 33)
+  match from_utf8(freeze(take bs)) {
+    .ok(t) { t }
+    .err(_) { "bad" }
+  }
+}
+
+fn main() <Console, Alloc> {
+  sub = make_frozen_subslice()
+  txt = make_frozen_text()
+  tail = if txt.bytes.size >= 5 { txt.bytes[1..5] } else { txt.bytes }
+  // Exercise freeze inside a loop round and churn owned lists alongside to
+  // prove poisoned/reused blocks never overwrite live frozen slices.
+  mut check: u64 = 0
+  loop r in 0..10 {
+    mut tmp: List[u64] = with_capacity(8)
+    loop j in 0..8 { push(mut tmp, r * 10 + j) }
+    fs = freeze(take tmp)
+    check = wrapping_add(check, slice_at(fs, 3))
+  }
+  print("{slice_at(sub, 0)} {slice_at(sub, 3)} {txt} {byte_at(tail, 0)} {byte_at(tail, 3)} {check}")
+}
+"#;
+    let out = run_poisoned(source);
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        "102 105 hello! 101 111 480\n"
+    );
+
+    // Verify zero copy on `freeze` specifically: a list built with `with_capacity`
+    // and then frozen must invoke `<copy>` zero times.
+    let zero_copy_src = r#"use std.list (freeze, push, with_capacity)
+
+fn build() -> Slice[u64] <Alloc> {
+  mut xs: List[u64] = with_capacity(16)
+  loop i in 0..16 { push(mut xs, i) }
+  freeze(take xs)
+}
+
+fn main() <Alloc> {
+  s = build()
+  if s.size > 0 { _ = s[0] }
+}
+"#;
+    let program = smith::lower(zero_copy_src.as_bytes()).expect("compiles");
+    let (outcome, _, copied) = scalar::run_copying(&program, usize::MAX);
+    assert_eq!(outcome.status, 0);
+    assert!(
+        copied.is_empty(),
+        "freeze copied bytes unexpectedly: {copied:?}"
+    );
+}
+
+#[derive(Clone, Debug)]
+enum OpKind {
+    PushSmall(u64),
+    Reassign(u64),
+    FreezeRead(u64),
+    HelperTake(u64),
+    TupleDrop(u64),
+    EnumDrop(u64),
+}
+
+fn gen_ops(g: &mut Gen) -> Vec<OpKind> {
+    let n = 3 + g.below(6);
+    (0..n)
+        .map(|_| {
+            let v = 1 + g.below(50) as u64;
+            match g.below(6) {
+                0 => OpKind::PushSmall(v),
+                1 => OpKind::Reassign(v),
+                2 => OpKind::FreezeRead(v),
+                3 => OpKind::HelperTake(v),
+                4 => OpKind::TupleDrop(v),
+                _ => OpKind::EnumDrop(v),
+            }
+        })
+        .collect()
+}
+
+fn render_generated(ops: &[OpKind]) -> (String, String) {
+    let mut src = String::from(
+        "use std.console (Console, print)\n\
+         use std.int (wrapping_add)\n\
+         use std.list (freeze, push)\n\
+         use std.text (from_utf8)\n\n\
+         enum Box {\n  full: List[u64]\n  empty\n}\n\n\
+         fn sum_take(xs: take List[u64]) -> u64 {\n  mut s: u64 = 0\n  loop x in xs { s = wrapping_add(s, x) }\n  s\n}\n\n\
+         fn make_text(n: u64) -> str <Alloc> {\n  mut bs: List[Byte] = []\n  loop i in 0..n { push(mut bs, 97) }\n  match from_utf8(freeze(take bs)) {\n    .ok(t) { t }\n    .err(_) { \"\" }\n  }\n}\n\n\
+         fn main() <Console, Alloc> {\n  mut acc: u64 = 0\n  mut live: List[u64] = [1, 2, 3]\n",
+    );
+    let mut acc: u64 = 0;
+    let mut live: Vec<u64> = vec![1, 2, 3];
+    for (idx, op) in ops.iter().enumerate() {
+        match *op {
+            OpKind::PushSmall(v) => {
+                src.push_str(&format!("  push(mut live, {v})\n"));
+                live.push(v);
+            }
+            OpKind::Reassign(v) => {
+                src.push_str(&format!("  live = [{}, {}, {}]\n", v, v + 1, v + 2));
+                live = vec![v, v + 1, v + 2];
+            }
+            OpKind::FreezeRead(v) => {
+                let len = (v % 8) + 2;
+                src.push_str(&format!(
+                    "  t{idx} = make_text({len})\n  acc = wrapping_add(acc, t{idx}.size)\n"
+                ));
+                acc += len;
+            }
+            OpKind::HelperTake(v) => {
+                src.push_str(&format!(
+                    "  acc = wrapping_add(acc, sum_take([{}, {}]))\n",
+                    v,
+                    v + 3
+                ));
+                acc += v + (v + 3);
+            }
+            OpKind::TupleDrop(v) => {
+                src.push_str(&format!(
+                    "  p{idx} = ([{}, {}], [{}, {}])\n  (k{idx}, _) = p{idx}\n  acc = wrapping_add(acc, k{idx}[1])\n",
+                    v,
+                    v + 1,
+                    v + 2,
+                    v + 3
+                ));
+                acc += v + 1;
+            }
+            OpKind::EnumDrop(v) => {
+                src.push_str(&format!(
+                    "  b{idx} = Box.full([{}, {}])\n  match b{idx} {{\n    .full(xs) {{ if xs.size > 0 {{ acc = wrapping_add(acc, xs[0]) }} }}\n    .empty {{}}\n  }}\n",
+                    v,
+                    v + 5
+                ));
+                acc += v;
+            }
+        }
+    }
+    let live_sum: u64 = live.iter().sum();
+    src.push_str("  acc = wrapping_add(acc, sum_take(take live))\n  print(\"{acc}\")\n}\n");
+    (src, format!("{}\n", acc + live_sum))
+}
+
+fn generated_programs_with_poison_on_free_print_identical_output() {
+    generate::check(518, 8, gen_ops, |ops| {
+        let (src, expected) = render_generated(ops);
+        let out = run_poisoned(&src);
+        assert_eq!(String::from_utf8_lossy(&out), expected, "for:\n{src}");
+    });
+}
+
+fn bounded_program(iters: u64, elems: u64) -> String {
+    format!(
+        r#"use std.int (wrapping_add)
+use std.list (push, with_capacity)
+
+struct Holder {{
+  data: List[u64]
+}}
+
+fn build_and_drop(n: u64) -> u64 <Alloc> {{
+  mut xs: List[u64] = with_capacity(n)
+  push(mut xs, n)
+  if xs.size > 0 {{ xs[0] }} else {{ 0 }}
+}}
+
+fn main() <Alloc> {{
+  mut total: u64 = 0
+  // 1. In a loop directly.
+  loop i in 0..{iters} {{
+    mut xs: List[u64] = with_capacity({elems})
+    push(mut xs, i)
+    if xs.size > 0 {{ total = wrapping_add(total, xs[0]) }}
+  }}
+  // 2. In a helper function called in a loop.
+  loop i in 0..{iters} {{
+    total = wrapping_add(total, build_and_drop({elems}))
+  }}
+  // 3. Inside a replaced struct.
+  mut h = Holder(data: with_capacity({elems}))
+  loop i in 0..{iters} {{
+    h = Holder(data: with_capacity({elems}))
+    push(mut h.data, i)
+    if h.data.size > 0 {{ total = wrapping_add(total, h.data[0]) }}
+  }}
+  _ = total
+}}
+"#
+    )
+}
+
+fn peak_memory_is_bounded_for_small_and_large_lists_in_loop_helper_and_struct() {
+    // Small lists (1 KB each, size-class freelist reuse): 2 vs 20 iterations
+    // must hold the exact same peak memory.
+    let small_few = smith::lower(bounded_program(2, 128).as_bytes()).expect("compiles");
+    let small_many = smith::lower(bounded_program(20, 128).as_bytes()).expect("compiles");
+    let (o1, peak_few) = scalar::run_peak_memory(&small_few, usize::MAX);
+    let (o2, peak_many) = scalar::run_peak_memory(&small_many, usize::MAX);
+    assert_eq!(o1.status, 0);
+    assert_eq!(o2.status, 0);
+    assert_eq!(
+        peak_few, peak_many,
+        "small list peak memory grew with iterations: {peak_few} vs {peak_many}"
+    );
+
+    // Oversized lists (> 2 MB each, direct Allocate + Deallocate): 2 vs 8
+    // iterations must hold the exact same peak memory (at most ~2 lists during
+    // struct replacement: old + new before old is freed).
+    let elems = 300_000u64; // 300_000 * 8 = 2.4 MB > 2 MB max size class
+    let large_few = smith::lower(bounded_program(2, elems).as_bytes()).expect("compiles");
+    let large_many = smith::lower(bounded_program(8, elems).as_bytes()).expect("compiles");
+    let (o3, lpeak_few) = scalar::run_peak_memory(&large_few, usize::MAX);
+    let (o4, lpeak_many) = scalar::run_peak_memory(&large_many, usize::MAX);
+    assert_eq!(o3.status, 0);
+    assert_eq!(o4.status, 0);
+    assert_eq!(
+        lpeak_few, lpeak_many,
+        "large list peak memory grew with iterations: {lpeak_few} vs {lpeak_many}"
+    );
+    let one_list = (elems as usize) * 8;
+    assert!(
+        lpeak_many <= 2 * one_list + 256 * 1024,
+        "large list peak memory too high: {lpeak_many} for one_list={one_list}"
+    );
+}
+
+fn poisoned_owned_programs_print_identical_output_on_host_target() {
+    let Some(host) = Target::host() else {
+        return;
+    };
+    let source = r#"use std.console (Console, print)
+use std.int (wrapping_add)
+use std.list (freeze, push, with_capacity)
+use std.text (from_utf8)
+
+fn main() <Console, Alloc> {
+  // Small and oversized (> 2 MB) lists dropped in a loop, plus frozen slice & text.
+  mut sum: u64 = 0
+  loop i in 0..4 {
+    mut big: List[u64] = with_capacity(300000)
+    push(mut big, 1000 + i)
+    if big.size > 0 { sum = wrapping_add(sum, big[0]) }
+  }
+  mut bs: List[Byte] = []
+  push(mut bs, 111)
+  push(mut bs, 107)
+  word = match from_utf8(freeze(take bs)) {
+    .ok(s) { s }
+    .err(_) { "err" }
+  }
+  print("{word} {sum}")
+}
+"#;
+    let mut program = smith::lower(source.as_bytes()).expect("compiles");
+    handler::poison_freed(&mut program);
+    let eval_out = scalar::run(&program);
+    assert_eq!(eval_out.status, 0);
+    assert_eq!(String::from_utf8_lossy(&eval_out.stdout), "ok 4006\n");
+
+    let bytes = host.emit(&program);
+    let exe = crate::scratch::path("owned-alloc-poison");
+    crate::executable::write(&exe, &bytes);
+    let ran = crate::clock::output_within(&mut Command::new(&exe), true).unwrap();
+    assert!(
+        ran.status.success(),
+        "native poisoned binary failed: {:?}",
+        ran.status
+    );
+    assert_eq!(ran.stdout, eval_out.stdout);
+}
+
+/// Fault-injection verification: injecting a premature `<pool_give>` before a
+/// live list element read silently passes without poison (`42`), and fails
+/// immediately under `poison_freed` (reading `0xDE` bytes: `16059534457219112670`).
+fn early_free_fault_is_caught_by_poison_mode() {
+    let source = r#"use std.console (Console, print)
+
+fn main() <Console, Alloc> {
+  xs: List[u64] = [42, 99]
+  print("{xs[0]}")
+}
+"#;
+    let mut program = smith::lower(source.as_bytes()).expect("compiles");
+    let pool_take = program
+        .functions
+        .iter()
+        .position(|f| f.name == "<pool_take>")
+        .expect("<pool_take>");
+    let pool_give = program
+        .functions
+        .iter()
+        .position(|f| f.name == "<pool_give>")
+        .expect("<pool_give>");
+    let main_fn = program
+        .functions
+        .iter_mut()
+        .find(|f| f.name.ends_with("main"))
+        .expect("main");
+    let mut injected = false;
+    'outer: for block in &mut main_fn.blocks {
+        let mut alloc: Option<(scalar::Value, scalar::Value)> = None;
+        for idx in 0..block.instructions.len() {
+            if let scalar::Op::Call { function, args } = &block.instructions[idx].op
+                && *function == pool_take
+            {
+                alloc = Some((args[0], block.instructions[idx].results[0]));
+            } else if let (Some((pool, ptr)), scalar::Op::Load { .. }) =
+                (alloc, &block.instructions[idx].op)
+            {
+                block.instructions.insert(
+                    idx,
+                    scalar::Instruction {
+                        results: Vec::new(),
+                        op: scalar::Op::Call {
+                            function: pool_give,
+                            args: vec![pool, ptr],
+                        },
+                        at: scalar::Place::of("<planted_early_free>"),
+                    },
+                );
+                injected = true;
+                break 'outer;
+            }
+        }
+    }
+    assert!(injected, "failed to locate allocation + load in main");
+    let plain = scalar::run(&program);
+    assert_eq!(plain.status, 0);
+    assert_eq!(String::from_utf8_lossy(&plain.stdout), "42\n");
+
+    handler::poison_freed(&mut program);
+    let poisoned = scalar::run(&program);
+    assert_ne!(
+        poisoned.stdout, plain.stdout,
+        "poison mode failed to catch planted early-free fault"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&poisoned.stdout),
+        format!("{}\n", 0xDEDE_DEDE_DEDE_DEDEu64)
+    );
+}
+

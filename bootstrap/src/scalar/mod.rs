@@ -55,7 +55,7 @@ pub use common::common;
 pub use eval::{
     ComptimeOutcome, Outcome, Scalar, Waited, Worked, call, call_waiting, poll_cancelling,
     poll_failing, poll_through, poll_to_end, run, run_copying, run_counting, run_measured,
-    run_poisoning_freed_frames, run_taking, run_with_command_line,
+    run_peak_memory, run_poisoning_freed_frames, run_taking, run_with_command_line,
     run_with_command_line_and_errors, run_with_input, run_with_limit, run_with_words,
     run_with_words_and_errors, work_out, work_out_limited,
 };
@@ -348,6 +348,22 @@ pub enum System {
     /// address of the first. The bytes are the program's until it ends. A
     /// request the system refuses ends the program with a failing status.
     Allocate,
+    /// Returns a run of memory previously obtained from `Allocate` back to the
+    /// system. Takes the address and byte count, and gives nothing.
+    Deallocate,
+    /// Takes a byte count from the owned-value allocator, returning the address
+    /// of the block and the usable byte capacity of its size class. Gone once
+    /// `handler::install` runs.
+    OwnedAlloc,
+    /// Returns a block obtained from `OwnedAlloc` back to the owned-value
+    /// allocator. Takes the block address and gives nothing. Gone once
+    /// `handler::install` runs.
+    OwnedFree,
+    /// Hands an owned block to the region stack of the resulting shared slice,
+    /// copying nothing. Takes the block address and the list's room (0 for an
+    /// empty or static list, which is a no-op), and returns the same address.
+    /// Gone once `handler::install` runs.
+    OwnedFreeze,
     /// Opens an arena: what is allocated until the `ArenaClose` that takes its
     /// token, and is not handed out of the block between them, is released at
     /// that close. It takes nothing and gives the token, a byte that stands

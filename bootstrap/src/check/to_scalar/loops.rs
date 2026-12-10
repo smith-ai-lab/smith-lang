@@ -35,6 +35,7 @@ impl<'a> Lowering<'a> {
         out: &mut Out<'a>,
         expr: &'a Expr,
     ) -> (Ty, Vec<form::Value>) {
+        self.drop_active_temps(out);
         self.drop_at(out, Site::Leave(addr(expr)));
         if let Some(idx) = out.loops.last().expect("checked").direct_each {
             let limits = out.direct_each[idx].limits.clone();
@@ -315,6 +316,7 @@ impl<'a> Lowering<'a> {
         let elem_ty = of[0].clone();
         let ptr = list_values[0];
         let len = list_values[1];
+        let room = list_values[2];
         let scalars = self.scalars(&elem_ty);
         let (places, stride) = form::element(&scalars);
         let places: Vec<(form::Type, u64)> = scalars.into_iter().zip(places).collect();
@@ -358,6 +360,7 @@ impl<'a> Lowering<'a> {
             unreachable!("two cases")
         };
         out.current = leave;
+        self.free_list_buffer(out, ptr, room, stride);
         self.drop_at(out, Site::Done(addr(l)));
         round.leaving.push((out.current, held(out)));
         out.current = inside;
@@ -376,6 +379,7 @@ impl<'a> Lowering<'a> {
             elem: elem_ty,
             ptr,
             len,
+            room,
             index: i,
             stride,
         });

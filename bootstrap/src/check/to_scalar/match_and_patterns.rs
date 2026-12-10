@@ -35,6 +35,9 @@ struct Arms<'a, 'p> {
     before: Vec<usize>,
     /// What the names defined before it stood for when it began.
     was: &'p [Vec<Vec<form::Value>>],
+    /// Whether the `match` consumed its scrutinee (so `Pattern::List` arms
+    /// free the outer list's backing buffer).
+    consumed: bool,
 }
 
 impl Out<'_> {
@@ -206,6 +209,7 @@ impl<'a> Lowering<'a> {
             types: types.clone(),
             before,
             was: &was,
+            consumed: self.typed.drops.consumed_matches.contains(&addr(m)),
         };
         let rows = (m.arms.iter().enumerate())
             .map(|(arm, a)| Row {
@@ -521,6 +525,9 @@ impl<'a> Lowering<'a> {
                     } else {
                         Vec::new()
                     };
+                    if arms.consumed && j < count {
+                        self.free_list_buffer(out, value[0], value[2], stride);
+                    }
                     let (rows, cols) = around(inner, &|p| match p {
                         None => Some(vec![None; if j < count { n } else { 0 }]),
                         Some(Pattern::List { items, .. }) if j < count && items.len() == n => {

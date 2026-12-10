@@ -1599,6 +1599,7 @@ impl Lowering<'_> {
                 self.code.call(self.context.allocate);
                 self.set(results[0]);
             }
+            System::Deallocate => {}
             System::Entropy => {
                 let fill = self.context.entropy.expect("a fill is an import");
                 self.get(args[0]);
@@ -1666,7 +1667,10 @@ impl Lowering<'_> {
             | System::RegionNew
             | System::RegionFree
             | System::RegionMove
-            | System::RegionKeep => {
+            | System::RegionKeep
+            | System::OwnedAlloc
+            | System::OwnedFree
+            | System::OwnedFreeze => {
                 unreachable!("an arena is gone once the stacks of `alloc` are passed")
             }
             // Nothing goes up the frames of a module, so no landing is entered.

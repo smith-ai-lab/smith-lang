@@ -873,6 +873,9 @@ pub trait System {
     /// not 0, leaves its address in x0, and branches to `fail` if the system
     /// refuses. It may change what `write` may.
     fn alloc(asm: &mut Asm, fail: usize);
+    /// Returns a run of `x1` bytes starting at `x0` back to the system.
+    /// It may change what `write` may.
+    fn dealloc(asm: &mut Asm);
     /// Gives `main` what the system gives a program that takes its words, in
     /// x0, x1, and x2: a number, the address of an array of addresses, and
     /// the address of a command line, as `scalar::ARGUMENTS` says. It runs
@@ -2731,6 +2734,24 @@ impl<S: System> Writer<'_, S> {
                 S::alloc(asm, self.site.take().map_or(self.refused, |(stub, _)| stub));
                 self.finish(asm, results[0], X0, true);
             }
+            Op::System {
+                call: Call::Deallocate,
+                args,
+            } => {
+                let moves: Vec<Move<Loc>> = (args.iter().zip([X0, X1]))
+                    .map(|(arg, to)| Move {
+                        to: Loc::Register(to),
+                        from: self.loc(arg),
+                        width: self.width(*arg),
+                    })
+                    .collect();
+                self.run(asm, &moves);
+                S::dealloc(asm);
+            }
+            Op::System {
+                call: Call::OwnedAlloc | Call::OwnedFree | Call::OwnedFreeze,
+                ..
+            } => unreachable!("owned allocator operations are lowered before code generation"),
         }
     }
 

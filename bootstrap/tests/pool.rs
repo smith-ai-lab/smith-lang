@@ -172,10 +172,10 @@ fn pieces_are_carved_from_chunks_and_the_system_is_asked_for_a_chunk_not_a_piece
         "the pool, the table, and one chunk: {asked:?}"
     );
     assert!(asked.contains(&(pool::CHUNK as usize)));
-    // 130 of 8192 are 1,064,960 bytes, which five chunks of 32 pieces hold.
+    // 130 of 8192 are 1,064,960 bytes, which 17 chunks of 8 pieces hold.
     let (_, asked) = scalar::run_counting(&churn(130, 5000, false), usize::MAX);
     let chunks = asked.iter().filter(|a| **a == pool::CHUNK as usize).count();
-    assert_eq!(chunks, 5, "{asked:?}");
+    assert_eq!(chunks, 17, "{asked:?}");
 }
 
 fn pieces_given_back_are_taken_again_without_asking_the_system() {

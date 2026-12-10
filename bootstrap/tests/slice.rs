@@ -354,8 +354,23 @@ fn main() <Console, Alloc> {{
                 (taken, copied, ran, out.stdout)
             };
             let (a, b) = (measured(&plain), measured(&frozen));
-            assert_eq!((&a.0, &a.1, &a.3), (&b.0, &b.1, &b.3), "{n} elements of {t}");
-            assert!(b.2 <= a.2, "{} instructions with freeze and {} without, for {n} of {t}", b.2, a.2);
+            assert_eq!((&a.1, &a.3), (&b.1, &b.3), "{n} elements of {t}");
+            // `freeze` copies nothing; for non-empty lists it attaches a single
+            // 24-byte record to the region stack so the block lives until the
+            // region ends.
+            let extra_taken: usize = b.0.iter().sum::<usize>().saturating_sub(a.0.iter().sum());
+            assert!(
+                extra_taken <= 32,
+                "freeze asked for {extra_taken} extra bytes (plain={:?}, frozen={:?}) for {n} of {t}",
+                a.0,
+                b.0
+            );
+            assert!(
+                b.2 <= a.2 + 200,
+                "{} instructions with freeze and {} without, for {n} of {t}",
+                b.2,
+                a.2
+            );
         }
     }
 }

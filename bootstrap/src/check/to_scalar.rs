@@ -468,6 +468,7 @@ struct TakeRest {
     elem: Ty,
     ptr: form::Value,
     len: form::Value,
+    room: form::Value,
     index: form::Value,
     stride: u64,
 }
@@ -528,6 +529,10 @@ struct Out<'a> {
     homed: HashMap<u32, HashSet<String>>,
     /// Resident GPU buffer handles (`u64`) for local array bindings inside `std.gpu.run`.
     gpu_handles: HashMap<String, form::Value>,
+    /// Deferred temporary drops scoped to each enclosing statement, so a
+    /// temporary list passed to a lending call or operator stays alive until
+    /// after the statement finishes using it.
+    temp_drops: Vec<Vec<(Ty, Vec<form::Value>)>>,
 }
 
 /// A handler's number: one for each place a call of an effect's name is
@@ -852,6 +857,7 @@ impl<'a> Out<'a> {
             roots: Vec::new(),
             homed: HashMap::new(),
             gpu_handles: HashMap::new(),
+            temp_drops: Vec::new(),
         };
         out.new_block();
         out
@@ -1511,16 +1517,15 @@ impl<'a> Lowering<'a> {
     fn holds_child(&self, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
         let defs = self.typed.defs;
         let parts: Vec<Ty> = match ty {
+            Ty::List(_) => return true,
             Ty::Struct(s, _) if Some(*s) == defs.task => return true,
             Ty::Struct(s, args) => defs.fields[*s].iter().map(|t| t.subst(args)).collect(),
             Ty::Enum(e, args) => (defs.cases[*e].iter().flatten())
                 .map(|t| t.subst(args))
                 .collect(),
-            Ty::Tuple(items)
-            | Ty::Array(items, _)
-            | Ty::Matrix(items, _)
-            | Ty::List(items)
-            | Ty::Slice(items) => items.clone(),
+            Ty::Tuple(items) | Ty::Array(items, _) | Ty::Matrix(items, _) | Ty::Slice(items) => {
+                items.clone()
+            }
             _ => return false,
         };
         // A type that holds itself holds a child where its other parts do.
@@ -1623,23 +1628,23 @@ impl<'a> Lowering<'a> {
         for item in items {
             if let Some(rest) = out.take_rest.iter().find(|r| r.name == item.name).cloned() {
                 let handles = self.asking && self.holds_handle(&rest.elem, &mut Vec::new());
-                if self.holds_none(&rest.elem) && !handles {
-                    continue;
+                if !self.holds_none(&rest.elem) || handles {
+                    let one = out.int(form::Bits::B64, 1);
+                    let next = out.binary(form::Binary::Add, rest.index, one);
+                    let remaining = out.binary(form::Binary::Sub, rest.len, next);
+                    let stride = out.int(form::Bits::B64, i128::from(rest.stride));
+                    let offset = out.binary(form::Binary::Mul, next, stride);
+                    let start = out.binary(form::Binary::Add, rest.ptr, offset);
+                    let slice_ty = Ty::Slice(vec![rest.elem]);
+                    let values = vec![start, remaining];
+                    self.drop_value(out, &slice_ty, &values);
+                    if handles {
+                        self.closing = true;
+                        self.close_value(out, &slice_ty, &values);
+                        self.closing = false;
+                    }
                 }
-                let one = out.int(form::Bits::B64, 1);
-                let next = out.binary(form::Binary::Add, rest.index, one);
-                let remaining = out.binary(form::Binary::Sub, rest.len, next);
-                let stride = out.int(form::Bits::B64, i128::from(rest.stride));
-                let offset = out.binary(form::Binary::Mul, next, stride);
-                let start = out.binary(form::Binary::Add, rest.ptr, offset);
-                let slice_ty = Ty::Slice(vec![rest.elem]);
-                let values = vec![start, remaining];
-                self.drop_value(out, &slice_ty, &values);
-                if handles {
-                    self.closing = true;
-                    self.close_value(out, &slice_ty, &values);
-                    self.closing = false;
-                }
+                self.free_list_buffer(out, rest.ptr, rest.room, rest.stride);
                 continue;
             }
             let Some(at) = out.find(&item.name) else {
@@ -1765,6 +1770,7 @@ impl<'a> Lowering<'a> {
             return;
         }
         let function = self.place(Body::Detach(ty.clone(), self.asking));
+        let outer = std::mem::replace(&mut out.place, form::Place::of("<drop>"));
         out.emit(
             form::Op::Call {
                 function,
@@ -1772,6 +1778,7 @@ impl<'a> Lowering<'a> {
             },
             Vec::new(),
         );
+        out.place = outer;
     }
 
     /// The function that detaches each child that a value of the type holds,
@@ -1789,8 +1796,8 @@ impl<'a> Lowering<'a> {
             types: out.types,
             results: Vec::new(),
             blocks: out.blocks,
-            cold: false,
-            name: String::new(),
+            cold: true,
+            name: "<drop>".to_string(),
         }
     }
 
@@ -1808,7 +1815,13 @@ impl<'a> Lowering<'a> {
                 let (item, n) = ty.elements().expect("an array");
                 vec![item.clone(); n as usize]
             }
-            Ty::List(of) | Ty::Slice(of) => {
+            Ty::List(of) => {
+                self.detach_elements(out, &of[0], values);
+                let (_, stride) = form::element(&self.scalars(&of[0]));
+                self.free_list_buffer(out, values[0], values[2], stride);
+                return;
+            }
+            Ty::Slice(of) => {
                 self.detach_elements(out, &of[0], values);
                 return;
             }
@@ -1852,6 +1865,59 @@ impl<'a> Lowering<'a> {
             return;
         }
         self.drop_value(out, ty, values);
+    }
+
+    /// Frees a `List`'s backing buffer via `OwnedFree` when `stride > 0` and
+    /// `room != 0` (skipping empty lists, zero-stride lists, and static top-level
+    /// lists whose `room == 0`).
+    pub(super) fn free_list_buffer(
+        &mut self,
+        out: &mut Out<'a>,
+        ptr: form::Value,
+        room: form::Value,
+        stride: u64,
+    ) {
+        if stride == 0 {
+            return;
+        }
+        let zero = out.int(form::Bits::B64, 0);
+        let empty = out.compare(form::Compare::Equal, room, zero);
+        let arms = out.switch(empty, 2);
+        let (free_block, skip_block) = (arms[0], arms[1]);
+        out.current = free_block;
+        out.emit(
+            form::Op::System {
+                call: form::System::OwnedFree,
+                args: vec![ptr],
+            },
+            Vec::new(),
+        );
+        let free_end = out.current;
+        out.current = skip_block;
+        let skip_end = out.current;
+        out.join(&[], vec![(free_end, Vec::new()), (skip_end, Vec::new())]);
+    }
+
+    /// Drops a list of deferred temporary values in reverse order of creation.
+    fn drain_temps(&mut self, out: &mut Out<'a>, temps: Vec<(Ty, Vec<form::Value>)>) {
+        for (ty, values) in temps.into_iter().rev() {
+            self.drop_value(out, &ty, &values);
+        }
+    }
+
+    /// Drops all active deferred temporaries (on early exit via `return` or
+    /// `break`) without popping the outer scopes so sibling control-flow paths
+    /// still see their own scopes.
+    pub(super) fn drop_active_temps(&mut self, out: &mut Out<'a>) {
+        let all: Vec<(Ty, Vec<form::Value>)> = out
+            .temp_drops
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.iter().rev().cloned())
+            .collect();
+        for (ty, values) in all {
+            self.drop_value(out, &ty, &values);
+        }
     }
 
     /// Detaches the children of each element of a list or a slice, whose
@@ -2010,6 +2076,7 @@ impl<'a> Lowering<'a> {
                     Stmt::Expr(value) => value.pos(),
                 },
             );
+            out.temp_drops.push(Vec::new());
             result = match stmt {
                 Stmt::Define {
                     name,
@@ -2092,6 +2159,11 @@ impl<'a> Lowering<'a> {
                 } => {
                     // What is built to be kept in the state of a handler is built
                     // in the region of that state.
+                    let mut_writeback = match value {
+                        Expr::Call(c) => c.args.iter().any(|a| a.given_back),
+                        Expr::Name { name, .. } => name.starts_with("mut@"),
+                        _ => false,
+                    };
                     let (_, value) = self.expr(out, value, env);
                     self.keep_in_region(out, name, &value);
                     // The value the name held is dropped where another takes
@@ -2127,6 +2199,8 @@ impl<'a> Lowering<'a> {
                                 }
                             }
                         }
+                        let temps = out.temp_drops.pop().unwrap_or_default();
+                        self.drain_temps(out, temps);
                         out.place = outer;
                         result = Vec::new();
                         continue;
@@ -2137,6 +2211,8 @@ impl<'a> Lowering<'a> {
                         let held = out.read(at);
                         let changed = self.replaced(out, &ty, &held, fields, value);
                         out.assign(at, changed);
+                        let temps = out.temp_drops.pop().unwrap_or_default();
+                        self.drain_temps(out, temps);
                         out.place = outer;
                         result = Vec::new();
                         continue;
@@ -2144,19 +2220,29 @@ impl<'a> Lowering<'a> {
                     // An element of a list is written where the list holds it,
                     // as the list is held by this name alone.
                     if let Some(element) = element
-                        && let list @ Ty::List(_) = self.typed.type_of(&element.0, env)
+                        && let ref list @ Ty::List(ref of) = self.typed.type_of(&element.0, env)
                     {
+                        let elem_ty = of[0].clone();
                         let held = self.expr(out, &element.0, env).1;
                         let (at, number) = self.expr(out, &element.1, env);
                         let place = match at {
                             Ty::Int(t) if bits_of(t) == form::Bits::B64 => number[0],
                             _ => out.widen(false, number[0]),
                         };
-                        let scalars = self.element(&list);
+                        let scalars = self.element(list);
                         let (places, stride) = form::element(&scalars);
                         let width = out.int(form::Bits::B64, i128::from(stride));
                         let offset = out.binary(form::Binary::Mul, place, width);
                         let address = out.binary(form::Binary::Add, held[0], offset);
+                        if !mut_writeback && !self.holds_none(&elem_ty) {
+                            let typed_places: Vec<(form::Type, u64)> = scalars
+                                .iter()
+                                .copied()
+                                .zip(places.iter().copied())
+                                .collect();
+                            let old = self.load(out, address, &typed_places);
+                            self.drop_value(out, &elem_ty, &old);
+                        }
                         for ((ty, place), value) in scalars.iter().zip(places).zip(&value) {
                             let to = out.moved(address, place);
                             out.emit(
@@ -2168,6 +2254,8 @@ impl<'a> Lowering<'a> {
                                 Vec::new(),
                             );
                         }
+                        let temps = out.temp_drops.pop().unwrap_or_default();
+                        self.drain_temps(out, temps);
                         out.place = outer;
                         result = Vec::new();
                         continue;
@@ -2244,6 +2332,8 @@ impl<'a> Lowering<'a> {
                 }
                 Stmt::Expr(value) => self.expr(out, value, env).1,
             };
+            let temps = out.temp_drops.pop().unwrap_or_default();
+            self.drain_temps(out, temps);
             out.place = outer;
         }
         // What the block owns and did not hand on ends with it.
@@ -2301,9 +2391,14 @@ impl<'a> Lowering<'a> {
         if call {
             out.sites.pop();
         }
-        // A value that is made and then only looked at is dropped.
-        if self.typed.drops.temps.contains(&addr(expr)) {
-            self.drop_value(out, &ty, &values);
+        // A value that is made and then only looked at is dropped once the
+        // enclosing statement finishes using it.
+        if self.typed.drops.temps.contains(&addr(expr)) && !self.holds_none(&ty) {
+            if let Some(scope) = out.temp_drops.last_mut() {
+                scope.push((ty.clone(), values.clone()));
+            } else {
+                self.drop_value(out, &ty, &values);
+            }
         }
         let given = match (&ty, self.typed.widened.get(&addr(expr))) {
             (Ty::Int(from), Some(&to)) if to.wide() => {
@@ -2801,6 +2896,7 @@ impl<'a> Lowering<'a> {
                 };
                 // What the function owns and did not hand on ends where it
                 // returns.
+                self.drop_active_temps(out);
                 self.drop_at(out, Site::Leave(addr(expr)));
                 match out.returns.last().and_then(|r| r.kept) {
                     // The block of a `loop` over a value keeps what it gives
