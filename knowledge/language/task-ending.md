@@ -6,7 +6,7 @@ status: partial
 built:
   - "a handle of `Net` that a task owns when it is asked to end is closed by the handler in force, in a struct, a tuple, an array, an enum, or a list, and a task that is asked to end before it ran ends what its lambda was given, and a function that holds one while it may wait and does not carry `Net` is refused where it is compiled"
   - "a task that runs out of memory, or makes a console write the system refuses, ends and the program goes on, on x86-64 and arm64, and a `join` of it ends the task that joins it by the same failure"
-  - "a task that fails ends what it owns at each call the failure goes up through, as a task that is asked to end does: a handle of `Net` it owns is closed by the handler in force, once, and a child it holds is asked to end, whatever the function was doing, as [the compiler](../compiler.md) says"
+  - "a task that fails ends what it owns at each call the failure goes up through, as a task that is asked to end does: a handle of `Net` it owns is closed by the handler in force, once, and a child it holds is asked to end, whatever the function was doing, as [the compiler](../compiler/memory-of-tasks.md) says"
   - "a `ReadFile` or a `WriteFile` that a task owns when it ends, directly or in a struct, a tuple, an array, an enum, or a list, is closed by the handler of `Fs` in force, once, as a handle of `Net` is"
   - "not built: `Abandon`, and a function that holds a value of a type of the program's that has none while it may wait being refused"
   - "not built: WebAssembly, where a failure traps"

@@ -26,8 +26,8 @@ pub const ONCE: &[Test] = &[(
 const COPIES: [usize; 3] = [1, 10, 100];
 
 /// The most that a stage may allocate for the largest program, as a multiple of
-/// what it allocates for the smallest, which `knowledge/compiler.md` says under
-/// Speed, beside the least the time of a copy may grow to.
+/// what it allocates for the smallest, which `knowledge/compiler/speed.md`
+/// says, beside the least the time of a copy may grow to.
 const MOST: u64 = 150;
 
 /// What each stage allocates over a program, by the name of the stage, and

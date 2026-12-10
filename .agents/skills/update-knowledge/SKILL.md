@@ -28,3 +28,33 @@ description: Add to or change the files in knowledge/, which define the Smith la
 - A function added to the standard library is written into `knowledge/library/`, in the file for its module, by whoever adds it. A new effect is a design question for the owner and the lead, because it defines a permission.
 - When your change makes the compiler build something a page of `knowledge/language/` describes, update that page's `status` and `built`, as `knowledge/okf.md` describes them. Add a line to the `built` list for what you built, and leave the others as they are.
 - Plans, open questions, and work to be done go in GitHub issues, not in `knowledge/`.
+
+## Where compiler changes go
+
+The compiler's design lives in `knowledge/compiler/`, one page per concept, listed in `knowledge/compiler/index.md`:
+
+- **Pipeline, commands, diagnostics, and cleanup:** `structure.md`
+- **Kernel form and `for` passes:** `for.md`
+- **Scalar IR, floats, vectors, `Secret`, and evaluator:** `scalar-form.md`
+- **Optimization and transformation passes over scalar IR:** `scalar-passes.md`
+- **Scalar-to-machine lowering, instruction selection, and register allocation:** `scalar-lowering.md`
+- **Lowering of language features (traits, generics, lambdas, `match`, `loop`, `try`):** `lowering.md`
+- **Representation of `str`, `List`, `Slice`, and `Map`:** `collections.md`
+- **Program forms and whole-number representation:** `representation.md`
+- **Hashing:** `hashing.md`
+- **Scalar runtime functions (Ryu, `exp`, `ln`, `sin`/`cos`, byte copy):** `runtime.md`
+- **Runtime memory, stacks, return memory, loop release, and arenas:** `memory.md`
+- **Effects, handlers, state passing, and suspension:** `effects.md`
+- **Task frames, pools, stacks, and unwinding:** `memory-of-tasks.md`
+- **Standard library, prelude, and project module loading:** `modules.md`
+- **Program entry (`main` arguments and `Exit` status):** `start.md`
+- **Native, WebAssembly, freestanding, and GPU targets:** `backends.md`
+- **Standalone executables and runtime dependencies:** `standing-alone.md`
+- **Compiler-owned OS runtime shims (windowing, surfaces):** `platform-layer.md`
+- **Build speed:** `fast-builds.md`
+- **Testing, step counting, generated code, and library standards:** `testing.md`
+- **Performance targets and benchmarks:** `speed.md`
+- **Stage timings:** `timings.md`
+- **Executable size map (`smith map`):** `executable-map.md`
+- **Releases and mirroring:** `releases.md`, `mirror.md`
+- **Bootstrap compiler, `arith`, self-hosting port, and `bootstrap/src/` feature map:** `bootstrap.md`

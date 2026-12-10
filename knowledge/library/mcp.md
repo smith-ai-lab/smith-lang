@@ -171,7 +171,7 @@ One message is answered by `reply_to(server, incoming)`, which takes a `Server` 
 `mcp` asks for one message and gives its answer through the effect `Messages`, and does not know where it comes from. It does not read until input ends, so `main` needs no `diverge`. What answers `messages` is the deployment and not the program, and whatever carries the messages does any looping:
 
 - A server a client starts on the same machine reads each line of the standard input as a message and writes each answer to the standard output. `stdio`, of `std.mcp`, is the handler that does it: it runs the rest of `main` once for each line, and ends when input does, installed in a [deployment](../language/deployments.md) as `listen` is.
-- A server on the network takes the message from an HTTP request, one request being one message, and gives the answer as its response, with nothing that loops, as the protocol's transport over HTTP says. In a [WebAssembly module](../compiler.md#the-host-of-a-webassembly-module) the operations of `Messages` are imports, which the host supplies from the request it was called with.
+- A server on the network takes the message from an HTTP request, one request being one message, and gives the answer as its response, with nothing that loops, as the protocol's transport over HTTP says. In a [WebAssembly module](../compiler/backends.md#the-host-of-a-webassembly-module) the operations of `Messages` are imports, which the host supplies from the request it was called with.
 - Beside other routes of one server, [`at`](http.md#a-server-of-messages-at-a-path) supplies the messages from a path.
 
 The source is the same for all three.

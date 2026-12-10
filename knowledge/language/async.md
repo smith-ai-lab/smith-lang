@@ -28,7 +28,7 @@ The scheduler in force suspends a task. The scheduler is a handler of [`task`](t
 
 ## What it compiles to
 
-- A function with a suspending effect compiles to a state machine whose frame lives in its task's arena. Tasks need no stacks of their own. `fetch_pair` is such a function, since it carries `Net`, which suspends under the scheduler. [The compiler](../compiler.md#effects) says how the state machine is made.
+- A function with a suspending effect compiles to a state machine whose frame lives in its task's arena. Tasks need no stacks of their own. `fetch_pair` is such a function, since it carries `Net`, which suspends under the scheduler. [The compiler](../compiler/effects.md) says how the state machine is made.
 - Pure code compiles as ordinary functions. `reading` of [Handlers](handlers.md) carries no effect, so it is an ordinary function.
 
 ## The forms

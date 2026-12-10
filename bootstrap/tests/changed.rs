@@ -36,7 +36,7 @@ const FILES: &[(&str, bool)] = &[
     (".github/workflows/ci.yml", true),
     (".gitattributes", true),
     ("install.sh", true),
-    ("knowledge/compiler.md", false),
+    ("knowledge/compiler/index.md", false),
     ("knowledge/language/index.md", false),
     (".agents/skills/ship-change/SKILL.md", false),
     ("README.md", false),
@@ -120,11 +120,11 @@ fn a_change_needs_the_compiler_jobs_exactly_when_it_touches_a_file_they_are_buil
 
 fn a_change_to_the_compiler_in_smith_needs_the_jobs_of_a_change_to_bootstrap() {
     assert!(says(&["compiler/lexer.smith"]));
-    assert!(says(&["compiler/lexer.smith", "knowledge/compiler.md"]));
-    assert!(!says(&["knowledge/compiler.md"]));
+    assert!(says(&["compiler/lexer.smith", "knowledge/compiler/index.md"]));
+    assert!(!says(&["knowledge/compiler/index.md"]));
 }
 
 fn a_change_to_the_harness_in_measure_needs_the_jobs_of_a_change_to_bootstrap() {
     assert!(says(&["measure/src/main.rs"]));
-    assert!(says(&["measure/Cargo.lock", "knowledge/compiler.md"]));
+    assert!(says(&["measure/Cargo.lock", "knowledge/compiler/index.md"]));
 }

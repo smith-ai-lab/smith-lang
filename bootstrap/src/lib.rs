@@ -386,7 +386,8 @@ impl Built {
 /// `compile_project_timed`, with the files that go beside the executable, and
 /// with the map of the executable among them when `map` says so. `watched` is
 /// whether `smith --watch` builds it, which only changes what the library's
-/// handler of `net` does: it keeps a socket for the run, as `compiler.md` says.
+/// handler of `net` does: it keeps a socket for the run, as
+/// `knowledge/compiler/platform-layer.md` says.
 pub fn compile_project_files_timed(
     source: &[u8],
     project: &Project,
@@ -406,7 +407,7 @@ pub fn compile_project_files_timed(
 
 /// `compile_project_timed` for the program of the tests that `smith test`
 /// runs, which is built with `std.random` as `smith test` builds it, so that a
-/// property's choices are recorded, as `compiler.md` says.
+/// property's choices are recorded, as `knowledge/compiler/testing.md` says.
 pub fn compile_tests_timed(
     source: &[u8],
     project: &Project,

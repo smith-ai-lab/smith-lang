@@ -5,7 +5,7 @@ description: Write tests for the Smith compiler that check what must be true and
 
 # Write tests
 
-A test exists to fail when something that must be true stops being true, and for no other reason. A test that fails when the code is rearranged, or when an unrelated feature is added, costs more than it protects. What the suite must cover is in the Testing section of `knowledge/compiler.md`. Read it first.
+A test exists to fail when something that must be true stops being true, and for no other reason. A test that fails when the code is rearranged, or when an unrelated feature is added, costs more than it protects. What the suite must cover is in `knowledge/compiler/testing.md`. Read it first.
 
 ## What a good test is
 
@@ -24,7 +24,7 @@ A test exists to fail when something that must be true stops being true, and for
 
 ## How much work a test may do
 
-- **A test is measured by its steps, compared with main.** The compiler and the evaluator count the steps they take for a test, as the Testing section of `knowledge/compiler.md` says, and a pull request fails when a test takes more than 1.5 times its steps on main and 100,000 more. Steps are the same on every machine and every run, so a slow machine fails nothing. Write a test with the fewest cases and the smallest inputs that hold its property.
+- **A test is measured by its steps, compared with main.** The compiler and the evaluator count the steps they take for a test, as `knowledge/compiler/testing.md` says, and a pull request fails when a test takes more than 1.5 times its steps on main and 100,000 more. Steps are the same on every machine and every run, so a slow machine fails nothing. Write a test with the fewest cases and the smallest inputs that hold its property.
 - **A change that is meant to do more work says so.** Its description has a line that starts `Does more work.` and gives the reason. A change to a generator gives the tests other inputs, and may need the line too. A change that is meant to take more time on the wall says so the same way, with a line that starts `Takes more time.`, and its merge is marked, so that each test it made slower is compared with its new times from then on and not with its old ones.
 - **Steps do not see a program the test starts, or a thread.** Call a function where you can, and start a program only to check what starting it does, and then through `output_within` in `tests/support/clock.rs`, which kills it after ten seconds on the wall and fails the test saying that the program never ends. A test starts no thread, as the steps of a thread are not its own.
 - **A program that never ends fails the test that runs it.** The evaluator panics after three million blocks, and a run ends a test, naming it, when nothing has ended for twelve seconds on the wall, neither the test nor a program it started through `output_within`, so a test that starts many programs that each end is never taken for one that hangs. A new way to run a program goes through one of these, so that no test waits for ever. That is the only limit in time a test has.
@@ -33,7 +33,7 @@ A test exists to fail when something that must be true stops being true, and for
 
 ## Where each kind goes
 
-- **A file of tests** is a new `.rs` file in `bootstrap/tests/`. It declares `pub const ONCE: &[Test]`, or `MACHINE` for tests whose result depends on the kind of machine, as `knowledge/compiler.md` says under Testing, and lists its tests in it. Nothing else is edited: `build.rs` finds the file, and a file that declares no group fails the build. Code that tests share and that holds no test goes in `bootstrap/tests/support/`. Tests that fit a file that exists go in its list.
+- **A file of tests** is a new `.rs` file in `bootstrap/tests/`. It declares `pub const ONCE: &[Test]`, or `MACHINE` for tests whose result depends on the kind of machine, as `knowledge/compiler/testing.md` says, and lists its tests in it. Nothing else is edited: `build.rs` finds the file, and a file that declares no group fails the build. Code that tests share and that holds no test goes in `bootstrap/tests/support/`. Tests that fit a file that exists go in its list.
 - **A case** is a `.smith` file in `bootstrap/tests/cases` with its `.out`, or its `.err` when it is refused, beside it, written by `SMITH_UPDATE=1 cargo test cases`. No hash is kept anywhere. When the change alters the bytes of a case that exists, `ci` lists the cases and the pull request says `Changes generated code.` on a line of its own.
 
 - **Properties** run in-process over generated input, from the seed of the run, which a commit fixes and which a failure prints as `SMITH_SEED`, and shrink a failing input, for four seconds at most, before reporting it.

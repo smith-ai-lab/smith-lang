@@ -7,7 +7,7 @@ status: planned
 
 # Cloudflare
 
-The module `std.cloudflare` holds what a program needs to run as a Cloudflare Worker. The compiler knows nothing of Cloudflare: it builds a [WebAssembly module](../compiler.md#the-host-of-a-webassembly-module) whose imports are the effects its start carries, and this module supplies the rest. A program is written with no line that names it, and only a [deployment](../language/deployments.md) does.
+The module `std.cloudflare` holds what a program needs to run as a Cloudflare Worker. The compiler knows nothing of Cloudflare: it builds a [WebAssembly module](../compiler/backends.md#the-host-of-a-webassembly-module) whose imports are the effects its start carries, and this module supplies the rest. A program is written with no line that names it, and only a [deployment](../language/deployments.md) does.
 
 ```
 use main (main)

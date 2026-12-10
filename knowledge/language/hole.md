@@ -18,7 +18,7 @@ fn clamp(x: Byte, lo: Byte, hi: Byte) -> r: Byte
 }
 ```
 
-The compiler reports for `body` the type `u8`, the effects the function declares, and the goal `lo <= r and r <= hi`, which is what the code that fills it must prove. [`smith hole`](../compiler.md) prints the same report.
+The compiler reports for `body` the type `u8`, the effects the function declares, and the goal `lo <= r and r <= hi`, which is what the code that fills it must prove. [`smith hole`](../compiler/structure.md#commands-that-report) prints the same report.
 
 ## In place of a proof
 

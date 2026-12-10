@@ -84,7 +84,7 @@ w.smith:4:3: `y` is defined in `main` and never read
   fix: delete the binding, or read `y`
 ```
 
-`smith build` and `smith run` fail only on errors, so both build this program. What each command compiles, and what the reporting commands print, is described in [compiler.md](../compiler.md#structure).
+`smith build` and `smith run` fail only on errors, so both build this program. What each command compiles, and what the reporting commands print, is described in [Structure](../compiler/structure.md).
 
 ## Where a flag goes
 
@@ -98,7 +98,7 @@ Here `--watch` is `smith`'s, `--target` is `run`'s, and `one` and `two` are the 
 
 ## The target
 
-`--target` chooses what to build for, as in `smith build --target macos_arm64 hello.smith`. Its values are the [target names](../compiler.md#backends). Without it, the target is the machine the compiler is running on, and it is an error if that machine is not a target: "this machine, ..., is not a target; choose one with --target".
+`--target` chooses what to build for, as in `smith build --target macos_arm64 hello.smith`. Its values are the [target names](../compiler/backends.md). Without it, the target is the machine the compiler is running on, and it is an error if that machine is not a target: "this machine, ..., is not a target; choose one with --target".
 
 A name that is not a target is refused with the names that are.
 
@@ -108,7 +108,7 @@ smith build --target nope hello.smith
 
 This prints "unknown target `nope`; the targets are linux_x64, macos_arm64, linux_arm64, macos_x64, windows_x64, windows_arm64, wasm".
 
-`smith build --target wasm hello.smith` writes two files, `hello.wasm`, a WebAssembly module, and `hello.js`, which loads it under `node` and supplies what the module imports, so that `node hello.js` prints what `smith run hello.smith` prints and ends with the same status. [The host of a WebAssembly module](../compiler.md#the-host-of-a-webassembly-module) says more.
+`smith build --target wasm hello.smith` writes two files, `hello.wasm`, a WebAssembly module, and `hello.js`, which loads it under `node` and supplies what the module imports, so that `node hello.js` prints what `smith run hello.smith` prints and ends with the same status. [The host of a WebAssembly module](../compiler/backends.md#the-host-of-a-webassembly-module) says more.
 
 `smith run` runs only what the machine it is on can run, so it rejects any other target, `wasm` among them.
 
