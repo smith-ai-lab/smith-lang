@@ -2170,7 +2170,15 @@ impl<'a> Lowering<'a> {
                     let (mut start, mut size) = self.offset(&ty, fields);
                     let mut value = value;
                     if let Some(element) = element {
-                        let array = self.typed.type_of(&element.0, env);
+                        let array = match self.typed.type_of(&element.0, env) {
+                            Ty::Struct(s, mut args)
+                                if self.typed.defs.secret == Some(s)
+                                    && matches!(args.first(), Some(Ty::Array(..))) =>
+                            {
+                                args.remove(0)
+                            }
+                            other => other,
+                        };
                         let (of, n) = array.elements().expect("checked");
                         let one = size / n as usize;
                         match self.constant_index(&array, &element.1, env) {

@@ -204,6 +204,12 @@ impl<'a> Lowering<'a> {
     pub(super) fn element(&self, list: &Ty) -> Vec<form::Type> {
         match list {
             Ty::List(of) | Ty::Slice(of) => self.scalars(&of[0]),
+            Ty::Struct(s, args)
+                if self.typed.defs.secret == Some(*s)
+                    && let Some(Ty::Slice(of)) = args.first() =>
+            {
+                self.scalars(&of[0])
+            }
             Ty::Text => self.scalars(&Ty::Int(Int::U8)),
             _ => unreachable!("checked"),
         }
@@ -554,8 +560,14 @@ impl<'a> Lowering<'a> {
                 let width = out.int(form::Bits::B64, i128::from(stride));
                 let offset = out.binary(form::Binary::Mul, place, width);
                 let address = out.binary(form::Binary::Add, values[0], offset);
-                let element = match list {
+                let element = match &list {
                     Ty::List(of) | Ty::Slice(of) => of[0].clone(),
+                    Ty::Struct(s, args)
+                        if defs.secret == Some(*s)
+                            && let Some(Ty::Slice(of)) = args.first() =>
+                    {
+                        Ty::Struct(*s, vec![of[0].clone()])
+                    }
                     _ => Ty::Int(Int::U8),
                 };
                 (element, address, scalars.into_iter().zip(places).collect())
@@ -573,7 +585,7 @@ impl<'a> Lowering<'a> {
                     false => (address, scalars),
                 };
                 let (start, size, ty) = match ty {
-                    Ty::List(_) | Ty::Slice(_) | Ty::Text => (1, 1, Ty::Int(Int::U64)),
+                    ty if defs.is_sized(&ty) => (1, 1, Ty::Int(Int::U64)),
                     Ty::Struct(s, args) => {
                         let mut start = 0;
                         let mut found = None;

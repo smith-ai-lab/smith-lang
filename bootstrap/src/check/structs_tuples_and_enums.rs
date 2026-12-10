@@ -614,7 +614,7 @@ impl<'a> Checker<'a> {
             );
         }
         match self.expr(body, of, &Want::Any) {
-            Ty::List(_) | Ty::Slice(_) | Ty::Text if name == "size" => Ty::Int(Int::U64),
+            ty if self.defs.is_sized(&ty) && name == "size" => Ty::Int(Int::U64),
             Ty::Text if name == "bytes" => Ty::slice(Ty::Int(Int::U8)),
             Ty::List(_) | Ty::Slice(_) => {
                 self.errors.push(Error::new(
