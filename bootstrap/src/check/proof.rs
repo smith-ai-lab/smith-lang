@@ -1103,17 +1103,18 @@ impl Builder<'_, '_> {
     /// struct with a wide `size` field).
     fn size_most(&self, of: &Expr) -> Option<i128> {
         // The type of what the size is read from is known where it was checked.
-        if matches!(
-            self.types.get(&addr(of)),
-            Some(Ty::List(_) | Ty::Slice(_) | Ty::Text)
-        ) {
+        if self
+            .types
+            .get(&addr(of))
+            .is_some_and(|t| self.checker.defs.is_sized(t))
+        {
             return Some(MAX_SIZE);
         }
         match of {
             Expr::Name { name, .. } => {
                 let sized = (self.body.names.iter().rev())
                     .find(|(n, _)| n == name)
-                    .is_some_and(|(_, t)| matches!(t, Ty::List(_) | Ty::Slice(_) | Ty::Text));
+                    .is_some_and(|(_, t)| self.checker.defs.is_sized(t));
                 sized.then_some(MAX_SIZE)
             }
             // The bytes of a text are the text.
@@ -1576,7 +1577,7 @@ impl<'a> Checker<'a> {
                 if let Some(sum) = sum {
                     sums.push((*place, sum));
                 }
-            } else if matches!(ty, Ty::List(_) | Ty::Slice(_) | Ty::Text) {
+            } else if self.defs.is_sized(&ty) {
                 let size = match &arg.value {
                     Expr::Name { name, .. } if facts.args.is_some() => facts
                         .subst
@@ -1916,7 +1917,11 @@ impl<'a> Checker<'a> {
     /// Notes what the name defined last was given, when it is a whole number
     /// and not a `mut`.
     pub(super) fn assume_binding(&mut self, body: &mut Body<'a>, value: &Expr) {
-        if let Some((_, Ty::List(_) | Ty::Slice(_) | Ty::Text)) = body.names.last() {
+        if body
+            .names
+            .last()
+            .is_some_and(|(_, t)| self.defs.is_sized(t))
+        {
             if Self::decided(body) {
                 self.give_list(body, body.names.len() - 1, value);
             }
@@ -2028,7 +2033,7 @@ impl<'a> Checker<'a> {
     /// `mut` is given a version of its own first.
     fn give_list(&mut self, body: &mut Body<'a>, at: usize, value: &Expr) {
         let mut facts = std::mem::take(&mut body.facts);
-        let sized = matches!(body.names[at].1, Ty::List(_) | Ty::Slice(_) | Ty::Text);
+        let sized = self.defs.is_sized(&body.names[at].1);
         let range = (0, if sized { MAX_SIZE } else { u64::MAX as i128 });
         let mut builder = self.builder(body, &mut facts, false);
         let given = match value {
@@ -3511,7 +3516,7 @@ impl<'a> Checker<'a> {
                 texts.insert(name.clone(), written_expr(arg));
                 continue;
             }
-            if matches!(ty, Ty::List(_) | Ty::Slice(_)) {
+            if matches!(ty, Ty::List(_) | Ty::Slice(_)) || self.defs.is_secret_slice(ty) {
                 let mut builder = self.builder(body, &mut facts, true);
                 if let Some(size) = builder.list_size(arg).filter(|_| !builder.overflow) {
                     sums.insert(format!("{name}.size"), size);

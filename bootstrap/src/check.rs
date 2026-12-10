@@ -1641,6 +1641,29 @@ struct Spelled {
 }
 
 impl<'a> Defs<'a> {
+    /// Whether `ty` is `Secret[Slice[_]]`.
+    pub(super) fn is_secret_slice(&self, ty: &Ty) -> bool {
+        matches!(
+            ty,
+            Ty::Struct(s, args)
+                if self.secret == Some(*s) && matches!(args.first(), Some(Ty::Slice(_)))
+        )
+    }
+
+    /// Whether `ty` is `Secret[[N]T]`.
+    pub(super) fn is_secret_array(&self, ty: &Ty) -> bool {
+        matches!(
+            ty,
+            Ty::Struct(s, args)
+                if self.secret == Some(*s) && matches!(args.first(), Some(Ty::Array(..)))
+        )
+    }
+
+    /// Whether `ty` has a dynamic `.size` (`List`, `Slice`, `Text`, or `Secret[Slice[_]]`).
+    pub(super) fn is_sized(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::List(_) | Ty::Slice(_) | Ty::Text) || self.is_secret_slice(ty)
+    }
+
     /// Whether `s` is `std.gpu.Vec2`, `std.gpu.Vec3`, or `std.gpu.Vec4`, returning
     /// its component count (2, 3, or 4).
     pub(super) fn gpu_vec_len(&self, s: usize) -> Option<usize> {
@@ -8997,10 +9020,9 @@ impl<'a> Typed<'a> {
         if matches!(
             container,
             Ty::List(_) | Ty::Slice(_) | Ty::Array(..) | Ty::Matrix(..) | Ty::Text | Ty::Unknown
-        ) || matches!(
-            &container,
-            Ty::Struct(s, args) if defs.secret == Some(*s) && matches!(args.first(), Some(Ty::Array(..)))
-        ) {
+        ) || defs.is_secret_array(&container)
+            || defs.is_secret_slice(&container)
+        {
             return Ok(None);
         }
         let k = defs.index;
@@ -11382,6 +11404,9 @@ impl<'a> Checker<'a> {
                     if let (Some(at), Some(held)) = (at, &needed) {
                         needed = match held {
                             Ty::Array(..) | Ty::Matrix(..) | Ty::List(_) => {
+                                Some(self.index(body, &at.0, &at.1, *pos))
+                            }
+                            held if self.defs.is_secret_array(held) => {
                                 Some(self.index(body, &at.0, &at.1, *pos))
                             }
                             Ty::Unknown => None,

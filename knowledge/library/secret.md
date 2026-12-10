@@ -4,9 +4,9 @@ title: Secret
 description: Secret[T], a value such as a key that the time a program takes must not depend on, which cannot steer a branch or be an index because it lacks the traits those need.
 status: built
 built:
-  - "`Secret[T]` struct in `std.secret` with a private field and `without Eq`, `Ord`, `Hash`, `Fmt`, `Repr`, plus `secret(x)`, `reveal(s)`, `is_zero(s)`, and `select(which, a, b)`"
+  - "`Secret[T]` struct in `std.secret` with a private field and `without Eq`, `Ord`, `Hash`, `Fmt`, `Repr`, plus `secret(x)`, `reveal(s)`, `is_zero(s)`, `select(which, a, b)`, `widen_u32(b)`, and `low_byte(x)`"
   - "`Wrapping[Secret[T]]` (`wrapping_add`, `wrapping_sub`, `wrapping_mul`, `wrapping_shift_left`) and `Bits[Secret[T]]` (`bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shift_left`, `shift_right`) for every fixed-width whole number (`i8`..`i64`, `u8`..`u64`), with `std.int`'s `wrapping_*` functions bounded by `requires Wrapping[T]` and `std.bits` dispatching through `Bits`"
-  - "indexing `Secret[[N]T]` with a proven ordinary index to yield `Secret[T]`, refusing a `Secret` as an index, `if` condition, `match` scrutinee, `loop` bound, division/remainder operand, or formatted/printed value"
+  - "indexing `Secret[[N]T]` and `Secret[Slice[T]]` (plus `.size` on `Secret[Slice[T]]` and element assignment on `Secret[[N]T]`) with a proven ordinary index to yield `Secret[T]`, refusing a `Secret` as an index, `if` condition, `match` scrutinee, `loop` bound, division/remainder operand, or formatted/printed value"
   - "constant-time lowering marked with `secret: true` on `Op::Binary`, `Op::Compare`, and `Op::Choose`, preserved across all scalar IR passes and lowered without conditional jumps or secret-addressed memory reads on x86-64 and arm64"
 ---
 
