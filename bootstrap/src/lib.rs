@@ -407,7 +407,7 @@ pub fn compile_project_files_timed(
 
 /// `compile_project_timed` for the program of the tests that `smith test`
 /// runs, which is built with `std.random` as `smith test` builds it, so that a
-/// property's choices are recorded, as `knowledge/compiler/testing.md` says.
+/// property's choices are recorded, as `knowledge/compiler/platform-layer.md` says.
 pub fn compile_tests_timed(
     source: &[u8],
     project: &Project,
