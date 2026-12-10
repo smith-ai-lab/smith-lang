@@ -11,7 +11,7 @@
 //! may execute zero times or only guard a division on a condition inside the
 //! loop.
 
-use std::collections::{HashMap, HashSet};
+use crate::hash::{Map as HashMap, Set as HashSet};
 
 use super::common::dominated;
 use super::eval::{self, mask};
@@ -1012,6 +1012,7 @@ fn strength_reduce(f: &mut Function) {
     let mut const_int: Vec<Option<u64>> = vec![None; n_vals];
     let mut use_count = vec![0usize; n_vals];
     let mut sole_user: Vec<Option<(usize, usize)>> = vec![None; n_vals];
+    let mut user_blocks: Vec<Vec<usize>> = vec![Vec::new(); n_vals];
 
     for (b, block) in f.blocks.iter().enumerate() {
         for &p in &block.params {
@@ -1035,11 +1036,17 @@ fn strength_reduce(f: &mut Function) {
                 } else {
                     None
                 };
+                if user_blocks[v.0].last() != Some(&b) {
+                    user_blocks[v.0].push(b);
+                }
             }
         }
         for v in block.end.operands() {
             use_count[v.0] += 1;
             sole_user[v.0] = None;
+            if user_blocks[v.0].last() != Some(&b) {
+                user_blocks[v.0].push(b);
+            }
         }
     }
 
@@ -1057,6 +1064,8 @@ fn strength_reduce(f: &mut Function) {
         n_vals
     ];
     let mut a_stamp = 0u32;
+    let mut rename_stamp = vec![0u32; f.blocks.len()];
+    let mut r_stamp = 0u32;
 
     for i in (0..info.loops.len()).rev() {
         let header = info.loops[i].header;
@@ -1102,7 +1111,7 @@ fn strength_reduce(f: &mut Function) {
 
         // 1. Discover basic induction variables among `header.params`.
         let mut bivs: Vec<Biv> = Vec::new();
-        let mut biv_updates: HashSet<Value> = HashSet::new();
+        let mut biv_updates: HashSet<Value> = HashSet::default();
         for (k, &iv) in f.blocks[header].params.iter().enumerate() {
             let Type::Int(bits) = f.types[iv.0] else {
                 continue;
@@ -1370,7 +1379,7 @@ fn strength_reduce(f: &mut Function) {
         }
 
         // 3. Select profitable, maximal affine expressions on the loop spine.
-        let mut profitable: HashSet<Value> = HashSet::new();
+        let mut profitable: HashSet<Value> = HashSet::default();
         for &v in &affine_order {
             if biv_updates.contains(&v) || use_count[v.0] == 0 {
                 continue;
@@ -1415,6 +1424,7 @@ fn strength_reduce(f: &mut Function) {
         }
 
         // 4. Ensure a single preheader block ending in `End::Jump(header)`.
+        let blocks_before = f.blocks.len();
         let (preheader, added_params) = place_in_preheader(
             f,
             &mut info,
@@ -1424,12 +1434,16 @@ fn strength_reduce(f: &mut Function) {
             &mut rpo_key,
             &mut next_sub,
         );
+        if f.blocks.len() > blocks_before {
+            rename_stamp.resize(f.blocks.len(), 0);
+        }
         for _ in 0..added_params {
             def_block.push(preheader);
             def_inst.push(None);
             const_int.push(None);
             use_count.push(1);
             sole_user.push(None);
+            user_blocks.push(vec![preheader]);
             affine_stamp.push(0);
             affine_data.push(affine_data[0]);
         }
@@ -1437,13 +1451,29 @@ fn strength_reduce(f: &mut Function) {
             End::Jump(j) if j.block == header => j.args.clone(),
             _ => unreachable!("preheader must end with Jump(header)"),
         };
+        if preheader >= blocks_before && added_params == 0 {
+            for &u in &init_args {
+                if user_blocks[u.0].last() != Some(&preheader) {
+                    user_blocks[u.0].push(preheader);
+                }
+            }
+        }
+        let pre_jump_args_start = init_args.len();
+        let back_inst_starts: Vec<(usize, usize)> = back_preds
+            .iter()
+            .map(|&pb| (pb, f.blocks[pb].instructions.len()))
+            .collect();
+        let back_jump_args_starts: Vec<usize> = back_edges
+            .iter()
+            .map(|&(pb, ji)| jumps(&f.blocks[pb].end)[ji].args.len())
+            .collect();
 
         // 5. Emit preheader inits and step computations, add header params and
         //    back-edge increments, and record renames.
         let mut preheader_insts: Vec<Instruction> = Vec::new();
-        let mut replayed_by_biv: Vec<HashMap<Value, Value>> = vec![HashMap::new(); bivs.len()];
-        let mut renames: HashMap<Value, Value> = HashMap::new();
-        let mut removed_insts: HashSet<Value> = HashSet::new();
+        let mut replayed_by_biv: Vec<HashMap<Value, Value>> = vec![HashMap::default(); bivs.len()];
+        let mut renames: HashMap<Value, Value> = HashMap::default();
+        let mut removed_insts: HashSet<Value> = HashSet::default();
 
         for &v in &selected {
             let aff = affine_data[v.0];
@@ -1481,7 +1511,7 @@ fn strength_reduce(f: &mut Function) {
                         j.args.push(v_init);
                     }
 
-                    let mut emitted_in_block: HashMap<usize, Value> = HashMap::new();
+                    let mut emitted_in_block: HashMap<usize, Value> = HashMap::default();
                     for (ei, &(pb, ji)) in back_edges.iter().enumerate() {
                         let next_arg = if biv.updates_edge[ei] {
                             if let Some(&existing) = emitted_in_block.get(&pb) {
@@ -1533,31 +1563,125 @@ fn strength_reduce(f: &mut Function) {
         let pre_start = f.blocks[preheader].instructions.len();
         f.blocks[preheader].instructions.extend(preheader_insts);
 
-        // Remove original instructions of replaced candidates and apply renames.
-        for &b in &info.loops[i].body {
-            f.blocks[b]
-                .instructions
-                .retain(|inst| !matches!(inst.results[..], [r] if removed_insts.contains(&r)));
-        }
-        graph::rename(f, &|v| renames.get(&v).copied().unwrap_or(v));
-
         // Keep metadata tables sized to `f.types.len()` for enclosing loops.
         let new_n = f.types.len();
         def_block.resize(new_n, preheader);
         def_inst.resize(new_n, None);
         use_count.resize(new_n, 0);
         sole_user.resize(new_n, None);
+        user_blocks.resize(new_n, Vec::new());
         affine_stamp.resize(new_n, 0);
         affine_data.resize(new_n, affine_data[0]);
+
+        // Record uses of newly added instructions and jump args.
         for (offset, inst) in f.blocks[preheader].instructions[pre_start..]
             .iter()
             .enumerate()
         {
+            let idx = pre_start + offset;
             if let [r] = inst.results[..] {
                 def_block[r.0] = preheader;
-                def_inst[r.0] = Some((preheader, pre_start + offset));
+                def_inst[r.0] = Some((preheader, idx));
+            }
+            for u in inst.op.operands() {
+                use_count[u.0] += 1;
+                sole_user[u.0] = if use_count[u.0] == 1 {
+                    Some((preheader, idx))
+                } else {
+                    None
+                };
+                if user_blocks[u.0].last() != Some(&preheader) {
+                    user_blocks[u.0].push(preheader);
+                }
             }
         }
+        if let End::Jump(j) = &f.blocks[preheader].end {
+            for &u in &j.args[pre_jump_args_start..] {
+                use_count[u.0] += 1;
+                sole_user[u.0] = None;
+                if user_blocks[u.0].last() != Some(&preheader) {
+                    user_blocks[u.0].push(preheader);
+                }
+            }
+        }
+        for &(pb, start_idx) in &back_inst_starts {
+            for (offset, inst) in f.blocks[pb].instructions[start_idx..].iter().enumerate() {
+                let idx = start_idx + offset;
+                for u in inst.op.operands() {
+                    use_count[u.0] += 1;
+                    sole_user[u.0] = if use_count[u.0] == 1 {
+                        Some((pb, idx))
+                    } else {
+                        None
+                    };
+                    if user_blocks[u.0].last() != Some(&pb) {
+                        user_blocks[u.0].push(pb);
+                    }
+                }
+            }
+        }
+        for (&(pb, ji), &start_arg) in back_edges.iter().zip(&back_jump_args_starts) {
+            for &u in &jumps(&f.blocks[pb].end)[ji].args[start_arg..] {
+                use_count[u.0] += 1;
+                sole_user[u.0] = None;
+                if user_blocks[u.0].last() != Some(&pb) {
+                    user_blocks[u.0].push(pb);
+                }
+            }
+        }
+
+        // Remove original instructions of replaced candidates and decrement their operand uses.
+        let mut needs_sole_recompute: Vec<Value> = Vec::new();
+        for &b in &info.loops[i].body {
+            f.blocks[b].instructions.retain(|inst| {
+                if matches!(inst.results[..], [r] if removed_insts.contains(&r)) {
+                    for u in inst.op.operands() {
+                        use_count[u.0] -= 1;
+                        if use_count[u.0] == 0 {
+                            sole_user[u.0] = None;
+                        } else if use_count[u.0] == 1 {
+                            needs_sole_recompute.push(u);
+                        }
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+
+        // Apply renames only to blocks that actually use renamed values.
+        r_stamp += 1;
+        let cur_r_stamp = r_stamp;
+        let by = |v: Value| renames.get(&v).copied().unwrap_or(v);
+        for &old_v in renames.keys() {
+            for &b in &user_blocks[old_v.0] {
+                if rename_stamp[b] != cur_r_stamp {
+                    rename_stamp[b] = cur_r_stamp;
+                    for inst in &mut f.blocks[b].instructions {
+                        inst.op.rename(&by);
+                    }
+                    graph::rename_end(&mut f.blocks[b].end, &by);
+                }
+            }
+        }
+        for (&old_v, &new_v) in &renames {
+            let moved_uses = use_count[old_v.0];
+            use_count[old_v.0] = 0;
+            sole_user[old_v.0] = None;
+            let moved_blocks = std::mem::take(&mut user_blocks[old_v.0]);
+            if moved_uses > 0 {
+                use_count[new_v.0] += moved_uses;
+                user_blocks[new_v.0].extend(moved_blocks);
+                if use_count[new_v.0] == 1 {
+                    needs_sole_recompute.push(new_v);
+                } else {
+                    sole_user[new_v.0] = None;
+                }
+            }
+        }
+
+        // Update defs and shifted instruction indices in the loop body.
         for &b in &info.loops[i].body {
             for &p in &f.blocks[b].params {
                 def_block[p.0] = b;
@@ -1569,32 +1693,39 @@ fn strength_reduce(f: &mut Function) {
                 if let [r] = inst.results[..] {
                     def_inst[r.0] = Some((b, idx));
                 }
-            }
-        }
-        if i > 0 {
-            use_count.fill(0);
-            sole_user.fill(None);
-            for (b, block) in f.blocks.iter().enumerate() {
-                for (idx, inst) in block.instructions.iter().enumerate() {
-                    for v in inst.op.operands() {
-                        use_count[v.0] += 1;
-                        sole_user[v.0] = if use_count[v.0] == 1 {
-                            Some((b, idx))
-                        } else {
-                            None
-                        };
+                for u in inst.op.operands() {
+                    if use_count[u.0] == 1 {
+                        sole_user[u.0] = Some((b, idx));
                     }
                 }
-                for v in block.end.operands() {
-                    use_count[v.0] += 1;
-                    sole_user[v.0] = None;
+            }
+        }
+
+        if i > 0 {
+            for u in needs_sole_recompute {
+                if use_count[u.0] != 1 {
+                    continue;
                 }
+                let mut found = None;
+                'search: for &b in &user_blocks[u.0] {
+                    for (idx, inst) in f.blocks[b].instructions.iter().enumerate() {
+                        if inst.op.operands().any(|op| op == u) {
+                            found = Some((b, idx));
+                            break 'search;
+                        }
+                    }
+                    if f.blocks[b].end.operands().any(|op| op == u) {
+                        found = None;
+                        break 'search;
+                    }
+                }
+                sole_user[u.0] = found;
             }
         }
     }
 }
 
-fn hoisted(mut f: Function) -> Function {
+pub(super) fn hoisted(mut f: Function) -> Function {
     if hoist_invariants(&mut f) {
         strength_reduce(&mut f);
     }
@@ -1644,7 +1775,7 @@ pub fn hoist_constants(
 
         // Seed deduplication from the unique reused preheader so a constant
         // already materialized there is not emitted twice.
-        let mut seen: HashMap<(Constant, Type), Value> = HashMap::new();
+        let mut seen: HashMap<(Constant, Type), Value> = HashMap::default();
         if can_reuse_preheader(&f, &info.dom_in, &outside_preds) {
             let preheader = outside_preds[0];
             for inst in &f.blocks[preheader].instructions {
@@ -1656,7 +1787,7 @@ pub fn hoist_constants(
 
         // `(block_idx, inst_idx, keep_in_preheader)` sorted by `(block_idx, inst_idx)`.
         let mut selected: Vec<(usize, usize, bool)> = Vec::new();
-        let mut renames: HashMap<Value, Value> = HashMap::new();
+        let mut renames: HashMap<Value, Value> = HashMap::default();
         let mut need_preheader = false;
         for &b in &info.loops[i].body {
             for (idx, inst) in f.blocks[b].instructions.iter().enumerate() {

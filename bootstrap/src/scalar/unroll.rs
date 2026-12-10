@@ -23,7 +23,7 @@
 //! `!((limit - K) <u i)`), so `limit - K` never underflows and `i + K` never
 //! overflows even when `limit == u64::MAX` or `i >= limit`.
 
-use std::collections::{HashMap, HashSet};
+use crate::hash::{Map as HashMap, Set as HashSet};
 
 use super::common::dominated;
 use super::graph::{self, jumps, jumps_mut};
@@ -197,89 +197,232 @@ fn find_innermost_loops(f: &Function) -> Vec<InnerLoop> {
     innermost
 }
 
-fn splice_before_header(f: &mut Function, header: usize, old_len: usize, loop_at: Place) {
-    let k = f.blocks.len() - old_len;
-    if k == 0 {
-        return;
-    }
-    if !loop_at.is_none() {
-        for block in &mut f.blocks[old_len..] {
-            for inst in &mut block.instructions {
-                if inst.at.is_none() {
-                    inst.at = loop_at;
+/// Function-wide tables built once per `transform` call and maintained
+/// incrementally as individual loops are unrolled or vectorized, avoiding
+/// per-loop O(|f|) scans and block rotations.
+struct UnrollCtx {
+    consts: Vec<Option<u64>>,
+    defs: Vec<Option<(usize, Option<usize>)>>,
+    preds: Vec<Vec<usize>>,
+    /// Maps each block `b` to `Some(loop_idx)` if `b` belongs to a candidate
+    /// innermost loop (`body.len() <= 2`), or `None` otherwise.
+    block_loop: Vec<Option<usize>>,
+    /// Distinct values defined in `loops[li].body` that are read outside
+    /// `loops[li].body`, in the exact order `find_external_uses` discovers them.
+    ext_uses: Vec<Vec<Value>>,
+    /// Distinct blocks outside `loops[li].body` that read any value defined in
+    /// `loops[li].body`.
+    ext_user_blocks: Vec<Vec<usize>>,
+}
+
+impl UnrollCtx {
+    fn new(f: &Function, loops: &[InnerLoop]) -> Self {
+        let n_blocks = f.blocks.len();
+        let n_vals = f.types.len();
+        let consts = build_const_table(f);
+        let defs = build_def_table(f);
+
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+        for (b, block) in f.blocks.iter().enumerate() {
+            for j in jumps(&block.end) {
+                if preds[j.block].last() != Some(&b) {
+                    preds[j.block].push(b);
                 }
             }
         }
-    }
-    f.blocks[header..].rotate_right(k);
-    let remap = |b: usize| -> usize {
-        if b >= old_len {
-            header + (b - old_len)
-        } else if b >= header {
-            b + k
-        } else {
-            b
+
+        let mut block_loop: Vec<Option<usize>> = vec![None; n_blocks];
+        for (li, l) in loops.iter().enumerate() {
+            if l.body.len() <= 2 {
+                for &b in &l.body {
+                    block_loop[b] = Some(li);
+                }
+            }
         }
-    };
-    for block in &mut f.blocks {
-        for j in jumps_mut(&mut block.end) {
-            j.block = remap(j.block);
+
+        let mut ext_uses: Vec<Vec<Value>> = vec![Vec::new(); loops.len()];
+        let mut ext_user_blocks: Vec<Vec<usize>> = vec![Vec::new(); loops.len()];
+        let mut seen_val = vec![false; n_vals];
+        let mut last_user_block = vec![usize::MAX; loops.len()];
+
+        for (b, block) in f.blocks.iter().enumerate() {
+            let cur_loop = block_loop[b];
+            for v in block
+                .instructions
+                .iter()
+                .flat_map(|i| i.op.operands())
+                .chain(block.end.operands())
+            {
+                if let Some((def_b, _)) = defs[v.0]
+                    && let Some(li) = block_loop[def_b]
+                    && cur_loop != Some(li)
+                {
+                    if !seen_val[v.0] {
+                        seen_val[v.0] = true;
+                        ext_uses[li].push(v);
+                    }
+                    if last_user_block[li] != b {
+                        last_user_block[li] = b;
+                        ext_user_blocks[li].push(b);
+                    }
+                }
+            }
+        }
+
+        Self {
+            consts,
+            defs,
+            preds,
+            block_loop,
+            ext_uses,
+            ext_user_blocks,
+        }
+    }
+
+    fn pred_count(&self, f: &Function, target: usize) -> usize {
+        self.preds[target]
+            .iter()
+            .filter(|&&b| jumps(&f.blocks[b].end).iter().any(|j| j.block == target))
+            .count()
+    }
+
+    fn register_new_blocks(&mut self, f: &Function, old_len: usize, cur_loop: usize) {
+        if self.consts.len() < f.types.len() {
+            self.consts.resize(f.types.len(), None);
+            self.defs.resize(f.types.len(), None);
+        }
+        if self.preds.len() < f.blocks.len() {
+            self.preds.resize(f.blocks.len(), Vec::new());
+            self.block_loop.resize(f.blocks.len(), None);
+        }
+        for b in old_len..f.blocks.len() {
+            let block = &f.blocks[b];
+            for &p in &block.params {
+                self.defs[p.0] = Some((b, None));
+            }
+            for (i, inst) in block.instructions.iter().enumerate() {
+                for &r in &inst.results {
+                    self.defs[r.0] = Some((b, Some(i)));
+                }
+                if let (Op::Constant(Constant::Int(n)), [r]) = (&inst.op, &inst.results[..]) {
+                    self.consts[r.0] = Some(*n);
+                }
+            }
+            for j in jumps(&block.end) {
+                if self.preds[j.block].last() != Some(&b) {
+                    self.preds[j.block].push(b);
+                }
+            }
+            for v in block
+                .instructions
+                .iter()
+                .flat_map(|i| i.op.operands())
+                .chain(block.end.operands())
+            {
+                if let Some((def_b, _)) = self.defs[v.0]
+                    && let Some(lk) = self.block_loop[def_b]
+                    && lk > cur_loop
+                {
+                    if self.ext_user_blocks[lk].last() != Some(&b) {
+                        self.ext_user_blocks[lk].push(b);
+                    }
+                    if !self.ext_uses[lk].contains(&v) {
+                        self.ext_uses[lk].push(v);
+                    }
+                }
+            }
         }
     }
 }
 
 fn transform(f: &mut Function) -> bool {
-    let mut loops = find_innermost_loops(f);
+    let loops = find_innermost_loops(f);
     if loops.is_empty() {
         return false;
     }
 
-    let mut changed = false;
-    for i in 0..loops.len() {
-        let header = loops[i].header;
+    let orig_blocks = f.blocks.len();
+    let mut ctx = UnrollCtx::new(f, &loops);
+    let mut splices: Vec<(usize, usize, usize)> = Vec::new();
+
+    for (i, l) in loops.iter().enumerate() {
+        let header = l.header;
         let old_len = f.blocks.len();
-        let (did, loop_at) = if loops[i].body.len() == 1 {
+        let (did, loop_at) = if l.body.len() == 1 {
             let at = f.blocks[header]
                 .instructions
                 .last()
                 .map_or(Place::NONE, |inst| inst.at);
-            (try_vectorize_or_unroll_single_block(f, header), at)
-        } else if loops[i].body.len() == 2 {
-            let latch = if loops[i].body[0] == header {
-                loops[i].body[1]
+            (
+                try_vectorize_or_unroll_single_block(f, header, i, &mut ctx),
+                at,
+            )
+        } else if l.body.len() == 2 {
+            let latch = if l.body[0] == header {
+                l.body[1]
             } else {
-                loops[i].body[0]
+                l.body[0]
             };
             let at = f.blocks[latch]
                 .instructions
                 .last()
                 .map_or(Place::NONE, |inst| inst.at);
-            (try_unroll_two_block_early_exit(f, header, latch), at)
+            (
+                try_unroll_two_block_early_exit(f, header, latch, i, &mut ctx),
+                at,
+            )
         } else {
             (false, Place::NONE)
         };
         if did {
-            changed = true;
-            let k = f.blocks.len() - old_len;
-            splice_before_header(f, header, old_len, loop_at);
-            let remap = |b: usize| -> usize {
-                if b >= old_len {
-                    header + (b - old_len)
-                } else if b >= header {
-                    b + k
-                } else {
-                    b
+            let new_len = f.blocks.len();
+            if new_len > old_len {
+                if !loop_at.is_none() {
+                    for block in &mut f.blocks[old_len..new_len] {
+                        for inst in &mut block.instructions {
+                            if inst.at.is_none() {
+                                inst.at = loop_at;
+                            }
+                        }
+                    }
                 }
-            };
-            for rest in &mut loops[i + 1..] {
-                rest.header = remap(rest.header);
-                for b in &mut rest.body {
-                    *b = remap(*b);
-                }
+                ctx.register_new_blocks(f, old_len, i);
+                splices.push((header, old_len, new_len));
             }
         }
     }
-    changed
+
+    if splices.is_empty() {
+        return false;
+    }
+
+    // Splice all newly created preheader/unrolled blocks immediately before
+    // their respective headers in a single O(B) pass.
+    let mut insert_before: Vec<Option<(usize, usize)>> = vec![None; orig_blocks];
+    for (header, start, end) in splices {
+        insert_before[header] = Some((start, end));
+    }
+    let total = f.blocks.len();
+    let mut old_blocks: Vec<Option<Block>> = f.blocks.drain(..).map(Some).collect();
+    let mut old_to_new = vec![0usize; total];
+    let mut new_blocks = Vec::with_capacity(total);
+    for b in 0..orig_blocks {
+        if let Some((start, end)) = insert_before[b] {
+            for nb in start..end {
+                old_to_new[nb] = new_blocks.len();
+                new_blocks.push(old_blocks[nb].take().expect("new block taken once"));
+            }
+        }
+        old_to_new[b] = new_blocks.len();
+        new_blocks.push(old_blocks[b].take().expect("orig block taken once"));
+    }
+    f.blocks = new_blocks;
+    for block in &mut f.blocks {
+        for j in jumps_mut(&mut block.end) {
+            j.block = old_to_new[j.block];
+        }
+    }
+    true
 }
 
 /// Whether `op` is pure and non-trapping for unrolling / vectorization.
@@ -502,64 +645,15 @@ fn push_inst(f: &mut Function, insts: &mut Vec<Instruction>, ty: Type, op: Op) -
     r
 }
 
-/// Collects values defined inside `loop_blocks` that are directly read by any
-/// block outside `loop_blocks`.
-fn find_external_uses(f: &Function, loop_blocks: &[usize]) -> Vec<Value> {
-    let mut in_loop = vec![false; f.blocks.len()];
-    for &b in loop_blocks {
-        in_loop[b] = true;
-    }
-    let mut defined_in_loop = vec![false; f.types.len()];
-    for &b in loop_blocks {
-        for &p in &f.blocks[b].params {
-            defined_in_loop[p.0] = true;
-        }
-        for inst in &f.blocks[b].instructions {
-            for &r in &inst.results {
-                defined_in_loop[r.0] = true;
-            }
-        }
-    }
-    let mut seen = vec![false; f.types.len()];
-    let mut external = Vec::new();
-    for (b, block) in f.blocks.iter().enumerate() {
-        if in_loop[b] {
-            continue;
-        }
-        for v in block
-            .instructions
-            .iter()
-            .flat_map(|i| i.op.operands())
-            .chain(block.end.operands())
-        {
-            if defined_in_loop[v.0] && !seen[v.0] {
-                seen[v.0] = true;
-                external.push(v);
-            }
-        }
-    }
-    external
-}
-
-/// Counts distinct predecessors of `target` across all blocks in `f`.
-fn pred_count(f: &Function, target: usize) -> usize {
-    let mut count = 0;
-    for block in &f.blocks {
-        if jumps(&block.end).iter().any(|j| j.block == target) {
-            count += 1;
-        }
-    }
-    count
-}
-
-/// Promotes `external` uses of values defined in `loop_blocks` into block
+/// Promotes `external` uses of values defined in `loop_idx` into block
 /// parameters of `exit_block` (which must have `source_block` as its sole
 /// predecessor). Updates `source_block`'s exit jump args and renames all
 /// external uses to the new parameters. Returns `false` if `external` is
 /// non-empty and `exit_block` has multiple predecessors.
 fn promote_external_uses(
     f: &mut Function,
-    loop_blocks: &[usize],
+    ctx: &mut UnrollCtx,
+    loop_idx: usize,
     source_block: usize,
     exit_idx: usize,
     exit_block: usize,
@@ -568,14 +662,11 @@ fn promote_external_uses(
     if external.is_empty() {
         return true;
     }
-    if pred_count(f, exit_block) != 1 {
+    if ctx.pred_count(f, exit_block) != 1 {
         return false;
     }
-    let mut in_loop = vec![false; f.blocks.len()];
-    for &b in loop_blocks {
-        in_loop[b] = true;
-    }
-    let mut map: HashMap<Value, Value> = HashMap::with_capacity(external.len());
+    let mut map: HashMap<Value, Value> =
+        HashMap::with_capacity_and_hasher(external.len(), Default::default());
     for &v in external {
         let ty = f.types[v.0];
         let p = fresh_value(f, ty);
@@ -585,16 +676,36 @@ fn promote_external_uses(
         }
         map.insert(v, p);
     }
+    if ctx.defs.len() < f.types.len() {
+        ctx.defs.resize(f.types.len(), None);
+        ctx.consts.resize(f.types.len(), None);
+    }
+    for &p in map.values() {
+        ctx.defs[p.0] = Some((exit_block, None));
+    }
     let by = |v: Value| map.get(&v).copied().unwrap_or(v);
-    for (b, block) in f.blocks.iter_mut().enumerate() {
-        if in_loop[b] {
-            continue;
-        }
-        for inst in &mut block.instructions {
+    let user_blocks = std::mem::take(&mut ctx.ext_user_blocks[loop_idx]);
+    for &b in &user_blocks {
+        for inst in &mut f.blocks[b].instructions {
             inst.op.rename(&by);
         }
-        graph::rename_end(&mut block.end, &by);
+        graph::rename_end(&mut f.blocks[b].end, &by);
     }
+    if let Some(exit_loop) = ctx.block_loop[exit_block]
+        && exit_loop > loop_idx
+    {
+        for &v in external {
+            let p = map[&v];
+            ctx.ext_uses[exit_loop].push(p);
+        }
+        for &b in &user_blocks {
+            if ctx.block_loop[b] != Some(exit_loop) && !ctx.ext_user_blocks[exit_loop].contains(&b)
+            {
+                ctx.ext_user_blocks[exit_loop].push(b);
+            }
+        }
+    }
+    ctx.ext_user_blocks[loop_idx] = user_blocks;
     true
 }
 
@@ -602,30 +713,40 @@ fn promote_external_uses(
 /// to jump to `new_target`.
 fn redirect_outside_preds(
     f: &mut Function,
+    ctx: &mut UnrollCtx,
     header: usize,
     loop_blocks: &[usize],
     new_target: usize,
 ) {
-    let mut in_loop = vec![false; f.blocks.len()];
-    for &b in loop_blocks {
-        in_loop[b] = true;
-    }
-    for (b, block) in f.blocks.iter_mut().enumerate() {
-        if in_loop[b] {
+    let mut kept = Vec::new();
+    let mut moved = Vec::new();
+    for b in std::mem::take(&mut ctx.preds[header]) {
+        if loop_blocks.contains(&b) {
+            kept.push(b);
             continue;
         }
-        for j in jumps_mut(&mut block.end) {
+        for j in jumps_mut(&mut f.blocks[b].end) {
             if j.block == header {
                 j.block = new_target;
             }
         }
+        moved.push(b);
     }
+    ctx.preds[header] = kept;
+    if ctx.preds.len() <= new_target {
+        ctx.preds.resize(new_target + 1, Vec::new());
+        ctx.block_loop.resize(new_target + 1, None);
+    }
+    ctx.preds[new_target].extend(moved);
 }
 
-fn try_vectorize_or_unroll_single_block(f: &mut Function, header: usize) -> bool {
-    let consts = build_const_table(f);
-    let defs = build_def_table(f);
-    let Some(info) = match_counted_single(f, header, &consts, &defs) else {
+fn try_vectorize_or_unroll_single_block(
+    f: &mut Function,
+    header: usize,
+    loop_idx: usize,
+    ctx: &mut UnrollCtx,
+) -> bool {
+    let Some(info) = match_counted_single(f, header, &ctx.consts, &ctx.defs) else {
         return false;
     };
 
@@ -634,8 +755,7 @@ fn try_vectorize_or_unroll_single_block(f: &mut Function, header: usize) -> bool
     }
 
     // First try 16-byte SIMD vectorization for pure byte-comparison reductions.
-    if info.body_non_const <= MAX_SIMD_NON_CONST
-        && try_vectorize_byte_loop(f, &info, &consts, &defs)
+    if info.body_non_const <= MAX_SIMD_NON_CONST && try_vectorize_byte_loop(f, &info, loop_idx, ctx)
     {
         return true;
     }
@@ -644,7 +764,7 @@ fn try_vectorize_or_unroll_single_block(f: &mut Function, header: usize) -> bool
     if info.body_non_const <= MAX_UNROLL_NON_CONST
         && f.blocks[header].instructions.len() <= MAX_UNROLL_INSTS
     {
-        return try_unroll_single_block(f, &info, &consts);
+        return try_unroll_single_block(f, &info, loop_idx, ctx);
     }
 
     false
@@ -667,9 +787,11 @@ struct SimdAccum {
 fn try_vectorize_byte_loop(
     f: &mut Function,
     info: &CountedSingle,
-    consts: &[Option<u64>],
-    defs: &[Option<(usize, Option<usize>)>],
+    loop_idx: usize,
+    ctx: &mut UnrollCtx,
 ) -> bool {
+    let consts = &ctx.consts;
+    let defs = &ctx.defs;
     let header = info.header;
     let block = &f.blocks[header];
     let End::Switch { jumps, .. } = &block.end else {
@@ -694,7 +816,7 @@ fn try_vectorize_byte_loop(
     };
 
     // Every Load in `header` must be `Load(B8, Add(base, iv))` with loop-invariant `base`.
-    let mut byte_loads: HashMap<Value, Value> = HashMap::new();
+    let mut byte_loads: HashMap<Value, Value> = HashMap::default();
     for inst in &block.instructions {
         if let Op::Load { ty, address } = inst.op {
             if ty != Type::Int(Bits::B8) {
@@ -734,8 +856,8 @@ fn try_vectorize_byte_loop(
 
     // Classify every non-IV, non-invariant loop-carried parameter as a counting accumulator.
     let mut accums: Vec<SimdAccum> = Vec::new();
-    let mut accum_param_set: HashSet<Value> = HashSet::new();
-    let mut accum_back_map: HashMap<Value, usize> = HashMap::new();
+    let mut accum_param_set: HashSet<Value> = HashSet::default();
+    let mut accum_back_map: HashMap<Value, usize> = HashMap::default();
 
     for (pos, &param) in block.params.iter().enumerate() {
         if pos == info.iv_pos {
@@ -881,8 +1003,8 @@ fn try_vectorize_byte_loop(
     // Verify no accumulator param is read anywhere except in its own update,
     // and check that all exit values (including external uses) are known after
     // the SIMD loop (loop-invariant, iv_next, or accumulator back_arg).
-    let external = find_external_uses(f, &[header]);
-    if !external.is_empty() && pred_count(f, info.exit_block) != 1 {
+    let external = ctx.ext_uses[loop_idx].clone();
+    if !external.is_empty() && ctx.pred_count(f, info.exit_block) != 1 {
         return false;
     }
     let exit_needed: Vec<Value> = exit_jump
@@ -900,8 +1022,8 @@ fn try_vectorize_byte_loop(
 
     // Verify every accumulator's predicate expression can be lowered to a
     // `Vector(Lane::Int(Bits::B8))` mask (0xFF / 0x00 per lane).
-    let mut visited_mask = HashSet::new();
-    let mut visited_byte = HashSet::new();
+    let mut visited_mask = HashSet::default();
+    let mut visited_byte = HashSet::default();
     for acc in &accums {
         for &(pred_val, _) in &acc.preds {
             if !can_lower_mask(
@@ -930,7 +1052,8 @@ fn try_vectorize_byte_loop(
     // --- All checks passed! Emit the 16-byte SIMD loop + scalar tail ---
     if !promote_external_uses(
         f,
-        &[header],
+        ctx,
+        loop_idx,
         header,
         info.exit_idx,
         info.exit_block,
@@ -938,6 +1061,8 @@ fn try_vectorize_byte_loop(
     ) {
         return false;
     }
+    let consts = &ctx.consts;
+    let defs = &ctx.defs;
 
     // Re-read header params and exit jump args after promotion.
     let header_params = f.blocks[header].params.clone();
@@ -1055,10 +1180,10 @@ fn try_vectorize_byte_loop(
     // Clone the original header instructions for reference while mutating `f`.
     let orig_insts = f.blocks[header].instructions.clone();
 
-    let mut splat_cache: HashMap<Value, Value> = HashMap::new();
-    let mut mask_cache: HashMap<Value, Value> = HashMap::new();
-    let mut byte_cache: HashMap<Value, Value> = HashMap::new();
-    let mut load_cache: HashMap<Value, Value> = HashMap::new();
+    let mut splat_cache: HashMap<Value, Value> = HashMap::default();
+    let mut mask_cache: HashMap<Value, Value> = HashMap::default();
+    let mut byte_cache: HashMap<Value, Value> = HashMap::default();
+    let mut load_cache: HashMap<Value, Value> = HashMap::default();
 
     let mut next_vec_args = vec_params.clone();
 
@@ -1307,7 +1432,7 @@ fn try_vectorize_byte_loop(
     };
 
     // Redirect outside predecessors of `header` to `pre_check_id`, then append the 4 blocks.
-    redirect_outside_preds(f, header, &[header], pre_check_id);
+    redirect_outside_preds(f, ctx, header, &[header], pre_check_id);
     f.blocks.push(pre_block);
     f.blocks.push(range_block);
     f.blocks.push(vec_block);
@@ -2143,11 +2268,12 @@ fn emit_byte(
 fn try_unroll_single_block(
     f: &mut Function,
     info: &CountedSingle,
-    _consts: &[Option<u64>],
+    loop_idx: usize,
+    ctx: &mut UnrollCtx,
 ) -> bool {
     let header = info.header;
     let cond_val = f.blocks[header].instructions[info.cond_inst].results[0];
-    let external = find_external_uses(f, &[header]);
+    let external = ctx.ext_uses[loop_idx].clone();
     let cond_used_elsewhere = f.blocks[header]
         .instructions
         .iter()
@@ -2165,7 +2291,8 @@ fn try_unroll_single_block(
     }
     if !promote_external_uses(
         f,
-        &[header],
+        ctx,
+        loop_idx,
         header,
         info.exit_idx,
         info.exit_block,
@@ -2308,11 +2435,13 @@ fn try_unroll_single_block(
     let mut u_insts = Vec::new();
 
     let mut cur_params = u_params.clone();
-    let mut last_vmap: HashMap<Value, Value> = HashMap::new();
+    let mut last_vmap: HashMap<Value, Value> = HashMap::default();
 
     for lane in 0..UNROLL_FACTOR {
-        let mut vmap: HashMap<Value, Value> =
-            HashMap::with_capacity(header_params.len() + orig_insts.len());
+        let mut vmap: HashMap<Value, Value> = HashMap::with_capacity_and_hasher(
+            header_params.len() + orig_insts.len(),
+            Default::default(),
+        );
         for (pos, &hp) in header_params.iter().enumerate() {
             vmap.insert(hp, cur_params[pos]);
         }
@@ -2483,7 +2612,7 @@ fn try_unroll_single_block(
         },
     };
 
-    redirect_outside_preds(f, header, &[header], pre_check_id);
+    redirect_outside_preds(f, ctx, header, &[header], pre_check_id);
     f.blocks.push(pre_block);
     f.blocks.push(range_block);
     f.blocks.push(unroll_block);
@@ -2494,7 +2623,13 @@ fn try_unroll_single_block(
 
 /// Unrolls a small pure 2-block early-exit counted loop (`header -> latch -> header`)
 /// 4x with per-lane early-exit checks and a scalar tail loop.
-fn try_unroll_two_block_early_exit(f: &mut Function, header: usize, latch: usize) -> bool {
+fn try_unroll_two_block_early_exit(
+    f: &mut Function,
+    header: usize,
+    latch: usize,
+    loop_idx: usize,
+    ctx: &mut UnrollCtx,
+) -> bool {
     let h_block = &f.blocks[header];
     let l_block = &f.blocks[latch];
 
@@ -2504,7 +2639,7 @@ fn try_unroll_two_block_early_exit(f: &mut Function, header: usize, latch: usize
     {
         return false;
     }
-    if pred_count(f, latch) != 1 {
+    if ctx.pred_count(f, latch) != 1 {
         return false;
     }
 
@@ -2566,8 +2701,8 @@ fn try_unroll_two_block_early_exit(f: &mut Function, header: usize, latch: usize
         return false;
     }
 
-    let consts = build_const_table(f);
-    let defs = build_def_table(f);
+    let consts = &ctx.consts;
+    let defs = &ctx.defs;
 
     let Some((cb, Some(cond_inst))) = defs[cont_cond.0] else {
         return false;
@@ -2671,9 +2806,9 @@ fn try_unroll_two_block_early_exit(f: &mut Function, header: usize, latch: usize
     // Allow externally-used values defined in `header` or `latch` only if every
     // such value is a pure `Op::Constant(_)` (which we hoist into `pre_check`,
     // which dominates every block that `header` dominated).
-    let external = find_external_uses(f, &[header, latch]);
+    let external = &ctx.ext_uses[loop_idx];
     let mut external_consts: Vec<(Value, Type, Op)> = Vec::with_capacity(external.len());
-    for &v in &external {
+    for &v in external {
         let Some((b, Some(i))) = defs[v.0] else {
             return false;
         };
@@ -2770,20 +2905,18 @@ fn try_unroll_two_block_early_exit(f: &mut Function, header: usize, latch: usize
 
     let mut pre_insts = Vec::new();
     if !external_consts.is_empty() {
-        let mut ext_map: HashMap<Value, Value> = HashMap::with_capacity(external_consts.len());
+        let mut ext_map: HashMap<Value, Value> =
+            HashMap::with_capacity_and_hasher(external_consts.len(), Default::default());
         for (old_v, ty, op) in external_consts {
             let hoisted_c = push_inst(f, &mut pre_insts, ty, op);
             ext_map.insert(old_v, hoisted_c);
         }
         let by = |v: Value| ext_map.get(&v).copied().unwrap_or(v);
-        for (b, block) in f.blocks.iter_mut().enumerate() {
-            if b == header || b == latch {
-                continue;
-            }
-            for inst in &mut block.instructions {
+        for &b in &ctx.ext_user_blocks[loop_idx] {
+            for inst in &mut f.blocks[b].instructions {
                 inst.op.rename(&by);
             }
-            graph::rename_end(&mut block.end, &by);
+            graph::rename_end(&mut f.blocks[b].end, &by);
         }
     }
     let c4_pre = push_inst(
@@ -2879,7 +3012,7 @@ fn try_unroll_two_block_early_exit(f: &mut Function, header: usize, latch: usize
         .collect();
     let iv_base = u0_params[iv_pos];
     let mut cur_params = u0_params.clone();
-    let mut prev_vmap: HashMap<Value, Value> = HashMap::new();
+    let mut prev_vmap: HashMap<Value, Value> = HashMap::default();
     let mut lane_blocks: Vec<Block> = Vec::with_capacity(4);
 
     for lane in 0..UNROLL_FACTOR {
@@ -2922,8 +3055,10 @@ fn try_unroll_two_block_early_exit(f: &mut Function, header: usize, latch: usize
         }
 
         // Now emit `header` for `lane`.
-        let mut vmap: HashMap<Value, Value> =
-            HashMap::with_capacity(header_params.len() + h_insts_orig.len());
+        let mut vmap: HashMap<Value, Value> = HashMap::with_capacity_and_hasher(
+            header_params.len() + h_insts_orig.len(),
+            Default::default(),
+        );
         for (pos, &hp) in header_params.iter().enumerate() {
             vmap.insert(hp, cur_params[pos]);
         }
@@ -3157,7 +3292,7 @@ fn try_unroll_two_block_early_exit(f: &mut Function, header: usize, latch: usize
         },
     };
 
-    redirect_outside_preds(f, header, &[header, latch], pre_check_id);
+    redirect_outside_preds(f, ctx, header, &[header, latch], pre_check_id);
     f.blocks.push(pre_block);
     f.blocks.push(range_block);
     f.blocks.extend(lane_blocks);

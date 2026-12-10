@@ -10,11 +10,39 @@
 //! expressions (such as byte classification or `Byte -> Option[0..6]`) into a
 //! single bounds check and static load with no indirect jump or branch chain.
 
+use crate::hash::Map;
+
 use super::graph::jumps;
 use super::{
     Binary, Bits, Compare, Constant, Datum, End, FloatBits, Function, Instruction, Jump, Op, Place,
     Type, Value, element,
 };
+
+/// Deduplicated pool of static `Program::data` entries with O(1) lookup.
+pub(super) struct DataPool {
+    pub(super) data: Vec<Datum>,
+    index: Map<Datum, usize>,
+}
+
+impl DataPool {
+    pub(super) fn new(data: Vec<Datum>) -> Self {
+        let mut index = Map::with_capacity_and_hasher(data.len(), Default::default());
+        for (i, d) in data.iter().enumerate() {
+            index.entry(d.clone()).or_insert(i);
+        }
+        Self { data, index }
+    }
+
+    fn intern(&mut self, datum: Datum) -> usize {
+        if let Some(&at) = self.index.get(&datum) {
+            return at;
+        }
+        let at = self.data.len();
+        self.index.insert(datum.clone(), at);
+        self.data.push(datum);
+        at
+    }
+}
 
 /// The fewest `Switch` entries a lookup table replaces. Two-way switches are
 /// branches or conditional moves, and three-way switches are two comparisons.
@@ -37,7 +65,7 @@ enum Slot {
 
 /// Replaces every eligible constant-result `Switch` in `f` with loads from a
 /// static table in `data`, returning whether any `Switch` was replaced.
-pub(super) fn transform(f: &mut Function, data: &mut Vec<Datum>) -> bool {
+pub(super) fn transform(f: &mut Function, data: &mut DataPool) -> bool {
     let reached = reachable(f);
     let used_outside = defined_used_outside(f);
     let mut consts = vec![None; f.types.len()];
@@ -135,7 +163,7 @@ fn two_jump_dests(outcomes: &[Outcome]) -> Option<(usize, usize)> {
 
 fn lower_single(
     f: &mut Function,
-    data: &mut Vec<Datum>,
+    data: &mut DataPool,
     b: usize,
     on: Value,
     consts: &[Option<Constant>],
@@ -238,7 +266,7 @@ fn lower_single(
 
 fn lower_two(
     f: &mut Function,
-    data: &mut Vec<Datum>,
+    data: &mut DataPool,
     b: usize,
     on: Value,
     consts: &[Option<Constant>],
@@ -554,7 +582,7 @@ fn find_sentinel_pair(tag_vals: &[Constant], payload_vals: &[Constant]) -> Optio
 
 fn emit_sentinel_single(
     f: &mut Function,
-    data: &mut Vec<Datum>,
+    data: &mut DataPool,
     b: usize,
     on: Value,
     count: usize,
@@ -648,7 +676,7 @@ fn zero_const(ty: Type) -> Constant {
 
 fn emit_table_loads(
     f: &mut Function,
-    data: &mut Vec<Datum>,
+    data: &mut DataPool,
     b: usize,
     on: Value,
     count: usize,
@@ -909,14 +937,8 @@ fn reachable(f: &Function) -> Vec<bool> {
     seen
 }
 
-fn add_datum(data: &mut Vec<Datum>, datum: Datum) -> usize {
-    match data.iter().position(|d| *d == datum) {
-        Some(at) => at,
-        None => {
-            data.push(datum);
-            data.len() - 1
-        }
-    }
+fn add_datum(data: &mut DataPool, datum: Datum) -> usize {
+    data.intern(datum)
 }
 
 fn emit(f: &mut Function, block: usize, op: Op, ty: Type) -> Value {

@@ -40,42 +40,50 @@ pub fn remove(program: Program) -> Program {
     remove_counting(program).0
 }
 
+/// Runs dead-code removal, lookup-table lowering, if-conversion, and loop
+/// rotation on a single function, returning the transformed function and how
+/// many initial walks `removed` made.
+pub(super) fn remove_fn(f: Function, data: &mut lookup::DataPool) -> (Function, usize) {
+    let (mut f, walks) = removed(f);
+    loop {
+        while lookup::transform(&mut f, data) {
+            let (next, _) = removed(f);
+            f = next;
+        }
+        for _ in 0..ifconvert::PASSES {
+            if !ifconvert::transform(&mut f) {
+                break;
+            }
+            f = common::shared(f);
+            let (next, _) = removed(f);
+            f = next;
+        }
+        if !rotate::transform(&mut f) {
+            break;
+        }
+        f = fold::folded(f);
+        f = common::shared(f);
+        hoist::hoist_invariants(&mut f);
+        let (next, _) = removed(f);
+        f = next;
+    }
+    (f, walks)
+}
+
 /// `remove`, and how many walks it made over the function it made most over.
 pub fn remove_counting(program: Program) -> (Program, usize) {
     let mut most = 0;
-    let mut data = program.data;
+    let mut data = lookup::DataPool::new(program.data);
     let functions = (program.functions.into_iter())
         .map(|f| {
-            let (mut f, walks) = removed(f);
+            let (f, walks) = remove_fn(f, &mut data);
             most = most.max(walks);
-            loop {
-                while lookup::transform(&mut f, &mut data) {
-                    let (next, _) = removed(f);
-                    f = next;
-                }
-                for _ in 0..ifconvert::PASSES {
-                    if !ifconvert::transform(&mut f) {
-                        break;
-                    }
-                    f = common::shared(f);
-                    let (next, _) = removed(f);
-                    f = next;
-                }
-                if !rotate::transform(&mut f) {
-                    break;
-                }
-                f = fold::folded(f);
-                f = common::shared(f);
-                hoist::hoist_invariants(&mut f);
-                let (next, _) = removed(f);
-                f = next;
-            }
             f
         })
         .collect();
     (
         Program {
-            data,
+            data: data.data,
             functions,
             main: program.main,
         },
@@ -310,8 +318,10 @@ struct Reads {
     count: Vec<u32>,
     /// Where each result of an instruction is made.
     made: Vec<Option<(usize, usize)>>,
-    /// Which instructions nothing that stays reads.
-    dead: Vec<Vec<bool>>,
+    /// Where each block's instruction flags begin in `dead`.
+    dead_start: Vec<usize>,
+    /// Which instructions nothing that stays reads, flattened across blocks.
+    dead: Vec<bool>,
 }
 
 impl Reads {
@@ -327,13 +337,14 @@ impl Reads {
                 continue;
             };
             let instruction = &f.blocks[b].instructions[i];
-            if self.dead[b][i]
+            let slot = self.dead_start[b] + i;
+            if self.dead[slot]
                 || essential(&instruction.op)
                 || instruction.results.iter().any(|r| self.count[r.0] != 0)
             {
                 continue;
             }
-            self.dead[b][i] = true;
+            self.dead[slot] = true;
             for o in instruction.op.operands() {
                 self.count[o.0] -= 1;
                 work.push(o);
@@ -356,12 +367,18 @@ fn collapse(f: &mut Function) -> bool {
     let n = f.blocks.len();
     let mut order = graph::reverse_postorder(f);
     order.reverse();
+    let mut dead_start = Vec::with_capacity(n + 1);
+    let mut total_insts = 0usize;
+    for block in &f.blocks {
+        dead_start.push(total_insts);
+        total_insts += block.instructions.len();
+    }
+    dead_start.push(total_insts);
     let mut reads = Reads {
         count: vec![0; f.types.len()],
         made: vec![None; f.types.len()],
-        dead: (f.blocks.iter())
-            .map(|b| vec![false; b.instructions.len()])
-            .collect(),
+        dead_start,
+        dead: vec![false; total_insts],
     };
     for (b, block) in f.blocks.iter().enumerate() {
         for (i, instruction) in block.instructions.iter().enumerate() {
@@ -384,6 +401,7 @@ fn collapse(f: &mut Function) -> bool {
         }
     }
     let mut skipped: Vec<Option<(Vec<Value>, Jump)>> = vec![None; n];
+    let mut given: Vec<u32> = Vec::new();
     let mut changed = false;
     for b in order {
         let mut end = std::mem::replace(&mut f.blocks[b].end, End::Return(Vec::new()));
@@ -428,11 +446,13 @@ fn collapse(f: &mut Function) -> bool {
         if b != 0
             && let End::Jump(j) = &f.blocks[b].end
             && j.block != b
-            && reads.dead[b].iter().all(|d| *d)
+            && reads.dead[reads.dead_start[b]..reads.dead_start[b + 1]]
+                .iter()
+                .all(|d| *d)
         {
             // What the block reads of its own parameters only goes on.
-            let mut given = vec![0u32; 0];
             let params = &f.blocks[b].params;
+            given.clear();
             given.resize(params.len(), 0);
             for v in &j.args {
                 if let Some(k) = params.iter().position(|p| p == v) {
@@ -448,7 +468,8 @@ fn collapse(f: &mut Function) -> bool {
             }
         }
     }
-    for (block, dead) in f.blocks.iter_mut().zip(&reads.dead) {
+    for (b, block) in f.blocks.iter_mut().enumerate() {
+        let dead = &reads.dead[reads.dead_start[b]..reads.dead_start[b + 1]];
         let mut at = 0;
         block.instructions.retain(|_| {
             at += 1;
@@ -498,7 +519,6 @@ pub(super) fn drop_unused(f: &mut Function, entry_live: bool) -> bool {
         Result(usize, usize),
     }
     let mut def: Vec<Option<Def>> = vec![None; f.types.len()];
-    let mut into: Vec<Vec<(usize, usize)>> = vec![Vec::new(); f.blocks.len()];
     for (b, block) in f.blocks.iter().enumerate() {
         for (k, p) in block.params.iter().enumerate() {
             def[p.0] = Some(Def::Param(b, k));
@@ -508,10 +528,14 @@ pub(super) fn drop_unused(f: &mut Function, entry_live: bool) -> bool {
                 def[r.0] = Some(Def::Result(b, i));
             }
         }
-        for (ji, j) in jumps(&block.end).iter().enumerate() {
-            into[j.block].push((b, ji));
-        }
     }
+    let into = graph::Lists::of(f.blocks.len(), (0, 0), |put| {
+        for (b, block) in f.blocks.iter().enumerate() {
+            for (ji, j) in jumps(&block.end).iter().enumerate() {
+                put(j.block, (b, ji));
+            }
+        }
+    });
     let mut live = vec![false; f.types.len()];
     let mut work: Vec<Value> = Vec::new();
     let mut mark = |v: Value, work: &mut Vec<Value>| {
@@ -545,37 +569,41 @@ pub(super) fn drop_unused(f: &mut Function, entry_live: bool) -> bool {
                 }
             }
             Def::Param(b, k) => {
-                for &(src, ji) in &into[b] {
+                for &(src, ji) in into.of_key(b) {
                     let a = jumps(&f.blocks[src].end)[ji].args[k];
                     mark(a, &mut work);
                 }
             }
         }
     }
-    let kept: Vec<Vec<bool>> = (f.blocks.iter().enumerate())
-        .map(|(b, block)| {
-            (block.params.iter())
-                .map(|p| (b == 0 && entry_live) || live[p.0])
-                .collect()
-        })
-        .collect();
+    let mut param_start = Vec::with_capacity(f.blocks.len() + 1);
+    let mut kept = Vec::new();
+    for (b, block) in f.blocks.iter().enumerate() {
+        param_start.push(kept.len());
+        for p in &block.params {
+            kept.push((b == 0 && entry_live) || live[p.0]);
+        }
+    }
+    param_start.push(kept.len());
     for block in &mut f.blocks {
         block
             .instructions
             .retain(|i| essential(&i.op) || i.results.iter().any(|r| live[r.0]));
         for j in jumps_mut(&mut block.end) {
+            let base = param_start[j.block];
             let mut place = 0;
             j.args.retain(|_| {
                 place += 1;
-                kept[j.block][place - 1]
+                kept[base + place - 1]
             });
         }
     }
     for (b, block) in f.blocks.iter_mut().enumerate() {
+        let base = param_start[b];
         let mut place = 0;
         block.params.retain(|_| {
             place += 1;
-            kept[b][place - 1]
+            kept[base + place - 1]
         });
     }
     let after = (f.blocks.iter())

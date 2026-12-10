@@ -157,7 +157,7 @@ pub(super) fn copies(f: &Function) -> Vec<Value> {
 /// Lists of pairs, one list for each key, held in one buffer, so that a walk
 /// that makes a list for each block or value asks for two buffers and not a
 /// list for each key. The order of a list is the order the pairs are given.
-struct Lists {
+pub(super) struct Lists {
     start: Vec<usize>,
     items: Vec<(usize, usize)>,
 }
@@ -165,7 +165,7 @@ struct Lists {
 impl Lists {
     /// The lists of `keys` keys that `give` puts pairs in: it is called twice,
     /// to count and then to fill, and `fill` is what the buffer holds before.
-    fn of(
+    pub(super) fn of(
         keys: usize,
         fill: (usize, usize),
         give: impl Fn(&mut dyn FnMut(usize, (usize, usize))),
@@ -185,7 +185,7 @@ impl Lists {
     }
 
     /// The pairs of the key, in the order they were given.
-    fn of_key(&self, key: usize) -> &[(usize, usize)] {
+    pub(super) fn of_key(&self, key: usize) -> &[(usize, usize)] {
         &self.items[self.start[key]..self.start[key + 1]]
     }
 }
