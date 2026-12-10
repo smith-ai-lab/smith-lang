@@ -259,7 +259,7 @@ impl<'a> Lowering<'a> {
         if matches!(of_ty, Ty::Text) && name == "bytes" {
             return (typed.type_of(expr, env), values);
         }
-        if defs.is_sized(&of_ty) {
+        if defs.is_sized(&of_ty) && name == "size" {
             return (typed.type_of(expr, env), vec![values[1]]);
         }
         let values = self.open(out, &of_ty, &values);

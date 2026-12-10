@@ -585,7 +585,7 @@ impl<'a> Lowering<'a> {
                     false => (address, scalars),
                 };
                 let (start, size, ty) = match ty {
-                    ty if defs.is_sized(&ty) => (1, 1, Ty::Int(Int::U64)),
+                    ty if defs.is_sized(&ty) && name == "size" => (1, 1, Ty::Int(Int::U64)),
                     Ty::Struct(s, args) => {
                         let mut start = 0;
                         let mut found = None;

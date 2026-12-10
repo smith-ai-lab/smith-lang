@@ -3505,7 +3505,7 @@ impl<'a> Checker<'a> {
             };
             given.insert(name.clone(), (written_expr(arg), ty.clone()));
             let changed = callee.params.get(place).is_some_and(|p| p.mutable);
-            if matches!(ty, Ty::Struct(..)) {
+            if matches!(ty, Ty::Struct(..)) && !self.defs.is_secret_slice(ty) {
                 let builder = self.builder(body, &mut facts, true);
                 if let Some(path) = builder.path(arg) {
                     if changed {
