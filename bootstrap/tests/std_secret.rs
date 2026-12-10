@@ -34,6 +34,10 @@ pub const ONCE: &[Test] = &[
         "secret_is_zero_in_byte_loop_does_not_ice_in_unroll",
         secret_is_zero_in_byte_loop_does_not_ice_in_unroll,
     ),
+    (
+        "secret_slice_reveal_preserves_length_and_elements",
+        secret_slice_reveal_preserves_length_and_elements,
+    ),
 ];
 
 fn run_output(source: &str) -> String {
@@ -567,4 +571,33 @@ fn main() <Console, Alloc> {
 }
 "#;
     assert_eq!(run_output(source), "7\n");
+}
+
+/// Regression test: `reveal(secret(slice))` on a `Secret[Slice[Byte]]` reads
+/// the inner slice (not `.size`) with matching length and elements, and
+/// `proof.rs` propagates `Secret[Slice[Byte]]` argument sizes to callees.
+fn secret_slice_reveal_preserves_length_and_elements() {
+    let source = r#"use std.console (Console, print)
+use std.secret (Secret, reveal, secret)
+
+fn first_byte(s: Secret[Slice[Byte]]) -> Secret[Byte]
+  requires s.size > 0
+{
+  s[0]
+}
+
+fn main() <Console, Alloc> {
+  raw: Slice[Byte] = [10, 20, 30, 40, 50]
+  wrapped: Secret[Slice[Byte]] = secret(raw)
+  revealed = reveal(wrapped)
+  print("{revealed.size}")
+  loop i in 0..revealed.size {
+    print("{revealed[i]}")
+  }
+  if wrapped.size > 0 {
+    print("{reveal(first_byte(wrapped))}")
+  }
+}
+"#;
+    assert_eq!(run_output(source), "5\n10\n20\n30\n40\n50\n10\n");
 }
