@@ -80,6 +80,21 @@ fn test_a_request_is_answered() -> Result[(), Failed] <Alloc> {
 
 `other_side` is a handler of [`net`](../library/net.md#making-a-value-in-a-handler) that makes a `Connection` with `connection` and answers `read` with the bytes of a request, so the server is tested with no socket and no port. The test carries `Alloc` and nothing else, and `Alloc` is answered by the system as it is for `main`.
 
+## Settings in a test
+
+A function that takes a [settings struct](main.md#settings-and-secrets) is tested by calling it with a struct of made-up values. Nothing reads the environment.
+
+```
+use main (Settings, client_header)
+use std.secret (secret)
+use std.test (Failed, expect)
+
+fn test_client_header() -> Result[(), Failed] {
+  settings = Settings(plaid_client_id: "test-client", plaid_secret: secret("test-secret"))
+  expect { client_header(settings) == "test-client" }
+}
+```
+
 ## A test file is an ordinary module
 
 A test file is an ordinary module: it imports with `use`, as [Importing with use](use.md) describes, and it sees only public names. A test checks behaviour through the interface, while [contracts](contracts.md) and proofs check the internals.

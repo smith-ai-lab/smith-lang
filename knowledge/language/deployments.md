@@ -83,6 +83,25 @@ pub fn forgot(; port: 1..65536 = 8080) <Net, Alloc, Diverge> {
 
 `forgot` is refused, because `main` carries `store`, nothing in `forgot` answers it, and `forgot` does not carry it. A deployment that carried `store` to say so would be refused where it is built for a native target, because no system provides `store`.
 
+## Every setting is present
+
+When `main` (or a deployment's start function) takes a [settings struct](main.md#settings-and-secrets), building or running a deployment checks the names of the struct's required fields against what the deployment's host has set.
+
+```
+use main (Settings, main)
+use std.cloudflare (durable)
+use std.project (Package)
+
+package: Package = Package(name: "ledger")
+
+pub fn cloud(settings: Settings) <Http, Alloc> {
+  with durable()
+  main(settings)
+}
+```
+
+Each field's name is turned into uppercase ASCII, as [`main`](main.md#settings-and-secrets) says. If any required field (one that is neither an `Option` nor given a default) is not set on the deployment's host, building or running the deployment is refused before anything is deployed. The check looks only at which names the host has set, without reading any value.
+
 ## One program, several deployments
 
 A project has as many deployments as it has places to run. The program is the same for each: `serve` and `cloud` above call the same `main`, and no line of `main` says which one runs it. A test is one more: it calls the functions of the program under handlers of its own, as [Handlers](handlers.md) shows.
