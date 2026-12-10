@@ -242,9 +242,7 @@ fn raw_text(raw: RawJson) -> str
 
 `raw_json("[1, 2] ")` is `.ok` of a `RawJson` that holds `[1, 2]`, as a piece of the text with the space round it left out, and shares its memory. A text that is not one whole JSON value is the error that reading it gives, so `raw_json(text)` is `.ok` exactly when `from_json(text)` of a `RawJson` is. `raw_text` gives the text.
 
-It has `Deserialize`: read, it takes whatever value is next, checks that it is one whole JSON value, whatever reader gave the bytes, and holds exactly its bytes, with no space round it, as a piece of the input that shares its memory. Bytes that are not one value are the error `malformed` of that reader, and no `RawJson`. `from_json(raw_text(raw))` reads it later into a type.
-
-Reading a `RawJson` walks the bytes of its value twice. The reader passes over the value to find where it ends, and `RawJson` then checks those bytes, as a reader of a program's own could hand it anything, and nothing a reader gives back shows that the bytes are one whole JSON value. The second walk costs time in proportion to the value held, and gives the same answer. It ends when a reader gives the bytes with a proof that the [kernel](../language/trust.md) checks, which [issue 555](https://github.com/smith-ai-lab/smith-lang/issues/555) is for. No reader is believed without one.
+It has `Deserialize`: read from `std.json`'s reader (or another reader that implements [`ProvenRaw`](deserialize.md#the-shapes) for `RawJson`), it walks the bytes of the value once, proves its slice bounds and UTF-8 boundaries with the [kernel](../language/trust.md), and holds exactly its bytes with no space round it as a piece of the input that shares its memory. Read from any other `Reader`, `Deserialize` takes the bytes from `raw` and checks that they are one whole JSON value, so no reader can make a `RawJson` that holds bytes that are not one whole JSON value. Bytes that are not one value are the error `malformed` of that reader, and no `RawJson`. `from_json(raw_text(raw))` reads it later into a type.
 
 ```
 struct Call {

@@ -4,10 +4,10 @@ title: Deserialize
 description: The Deserialize trait, by which a value is built from a reader that knows a format, given automatically to a type whose parts have it, and what is done with a field that is missing.
 status: partial
 built:
-  - "`std.deserialize`, with `Deserialize`, `Reader`, `ReadError`, and `Problem`, which a program imports with `use` and which the prelude does not hold"
+  - "`std.deserialize`, with `Deserialize`, `Reader`, `ProvenRaw`, `ReadError`, and `Problem`, which a program imports with `use` and which the prelude does not hold"
   - "`Deserialize`, which a whole number, float (`f32`, `f64`), `bool`, `str`, `()`, and every struct, enum, tuple, list, or `Option` is given unless a part lacks it, which `without Deserialize for T` takes away, and which a type's own `impl` replaces, built part by part from a `Reader` with nothing built between"
   - "a field left out is `.none` for an `Option`, its default when it has one, and otherwise the reader's `fail` with `missing` and the field's name; a field given twice is `twice`; a number outside its type is `range` with the type's name; a name that is no case is `case`"
-  - "`raw` of a `Reader`, which gives the bytes of the next value as a piece of the input, and `std.json`, which has a `Reader` written in Smith and reads with it"
+  - "`raw` of a `Reader`, which gives the bytes of the next value as a piece of the input, `ProvenRaw[R, T]`, by which a reader gives a proof-carrying raw value in one pass without a second walk, and `std.json`, which has a `Reader` written in Smith and reads with it"
   - "not `Slice`, an array, or `Map`, which wait for their shapes"
 ---
 
@@ -77,6 +77,16 @@ trait Reader[R] {
 - `raw` gives the bytes of the next value, in the format `of` names, as a piece of the input that shares its memory, and moves past the value. A reader of another format reads a text and gives its bytes. It gives bytes and not a text, so that a format that is not text has it too. A type that is a part of the input that is read later reads itself with it, as [`RawJson`](json.md#a-part-of-the-text-that-is-read-later) does, with `"json"`, so that what a format writes with [`raw`](serialize.md#the-shapes) is read back as the same bytes.
 - `fail` makes the error for what the type itself finds wrong, as a field that is missing, and the reader puts the path and the place in it.
 
+A reader that already proves the bytes of a raw value during its own single pass implements `ProvenRaw` for that value's type:
+
+```
+trait ProvenRaw[R, T] {
+  fn raw_proven(r: mut R) -> Result[T, ReadError] <Alloc>
+}
+```
+
+A raw value's `Deserialize` uses `ProvenRaw` when the reader implements it, so the proof travels from the reader to the value in one pass with no second walk, and falls back to `raw` and its own check for every other reader.
+
 A reader gives names and is given none, so a type holds no table of its fields: it compares the name it is given with each of its own.
 
 ## Given automatically
@@ -141,3 +151,4 @@ enum Problem {
 | `without Deserialize for T` | `T` and what holds it cannot be read |
 | `impl Deserialize[T] { ... }` | Replaces what `T` is given |
 | `impl Reader[F] { ... }` | Makes `F` a format that is read |
+| `impl ProvenRaw[F, T] { ... }` | Lets reader `F` produce a proof-carrying raw value `T` in one pass |

@@ -1,5 +1,5 @@
 use std.bits (bit_and, bit_not, bit_or, shift_left, shift_right)
-use std.deserialize (Deserialize, Problem, ReadError, Reader, fail, read)
+use std.deserialize (Deserialize, Problem, ProvenRaw, ReadError, Reader, fail, read)
 use std.int (saturating_add, saturating_sub, wrapping_add, wrapping_mul, wrapping_shift_left, wrapping_sub)
 use std.list (freeze, push)
 use std.serialize (Serialize, Writer, write)
@@ -2527,12 +2527,34 @@ pub struct RawJson {
   text: str
 }
 
+// The span of one whole JSON value inside a text of `limit` bytes, with proof
+// fields that it is non-empty and within the text.
+struct WholeSpan {
+  start: Nat
+  end: Nat
+  limit: Nat
+  non_empty: start < end
+  inside: end <= limit
+}
+
+// A proof checked by the kernel that a slice `b[a..e]` inside `b` has size
+// `e - a`.
+fn span_size(b: Slice[Byte], a: Nat, e: Nat) -> b[a..e].size == e - a
+  requires a <= e and e <= b.size
+{
+  arith()
+}
+
 // The text of a `RawJson`, which is one whole JSON value.
 pub fn raw_text(raw: RawJson) -> str { raw.text }
 
+fn failed_raw(r: In, bad: Bad) -> Result[RawJson, ReadError] <Alloc> {
+  Result.err(read_error(r.text.bytes, bad))
+}
+
 // The text of one whole JSON value, with the space round it left out, or where
 // the bytes are not one.
-fn whole_value(bytes: Slice[Byte]) -> Result[str, Bad] <Alloc> {
+fn whole_value(bytes: Slice[Byte]) -> Result[RawJson, Bad] <Alloc> {
   a = skip_space(bytes, 0)
   match scan(bytes, a) {
     .err(e) { Result.err(e) }
@@ -2540,9 +2562,9 @@ fn whole_value(bytes: Slice[Byte]) -> Result[str, Bad] <Alloc> {
       z = skip_space(bytes, e)
       if z < bytes.size {
         Result.err(malformed(z))
-      } else if a <= e and e <= bytes.size {
+      } else if a < e and e <= bytes.size {
         match from_utf8(bytes[a..e]) {
-          .ok(t) { Result.ok(t) }
+          .ok(t) { Result.ok(RawJson(text: t)) }
           .err(u) { Result.err(malformed(a)) }
         }
       } else {
@@ -2558,8 +2580,44 @@ fn whole_value(bytes: Slice[Byte]) -> Result[str, Bad] <Alloc> {
 pub fn raw_json(text: str) -> Result[RawJson, ReadError] <Alloc> {
   bytes = text.bytes
   match whole_value(bytes) {
-    .ok(t) { Result.ok(RawJson(text: t)) }
+    .ok(raw) { Result.ok(raw) }
     .err(e) { Result.err(read_error(bytes, e)) }
+  }
+}
+
+impl ProvenRaw[In, RawJson] {
+  fn raw_proven(r: mut In) -> Result[RawJson, ReadError] <Alloc> {
+    t = r.text
+    match value_start(r) {
+      .err(e) { failed_raw(r, e) }
+      .ok(a) {
+        match scan(t.bytes, a) {
+          .err(e) {
+            moved(mut r, r.at, a)
+            failed_raw(r, e)
+          }
+          .ok(e) {
+            if a < e and e <= t.size {
+              span = WholeSpan(start: a, end: e, limit: t.size)
+              first = t[a]
+              last = t[e - 1]
+              if first < 128 and last < 128 {
+                sized = span_size(t.bytes, a, e)
+                piece = t[a..e]
+                moved(mut r, span.end, span.start)
+                Result.ok(RawJson(text: piece))
+              } else {
+                moved(mut r, r.at, a)
+                failed_raw(r, malformed(a))
+              }
+            } else {
+              moved(mut r, r.at, a)
+              failed_raw(r, malformed(a))
+            }
+          }
+        }
+      }
+    }
   }
 }
 
@@ -2569,15 +2627,19 @@ impl Serialize[RawJson] {
   }
 }
 
-impl Deserialize[RawJson] {
-  fn read[R: Reader](from: mut R) -> Result[RawJson, ReadError] <Alloc> {
+trait ReadRawJson[R] {
+  fn read_raw_json(from: mut R) -> Result[RawJson, ReadError] <Alloc>
+}
+
+impl[R: Reader] ReadRawJson[R] {
+  fn read_raw_json(from: mut R) -> Result[RawJson, ReadError] <Alloc> {
     got = Reader.raw(mut from, "json")
     read: Result[RawJson, ReadError] = match got {
       .err(e) { Result.err(e) }
       .ok(bytes) {
-        // A reader of any format gives these bytes, so they are checked here.
+        // A reader that cannot supply a proven RawJson is checked here.
         match whole_value(bytes) {
-          .ok(t) { Result.ok(RawJson(text: t)) }
+          .ok(raw) { Result.ok(raw) }
           .err(b) {
             e = fail(mut from, b.problem)
             Result.err(e)
@@ -2586,6 +2648,20 @@ impl Deserialize[RawJson] {
       }
     }
     read
+  }
+}
+
+impl[R: Reader] ReadRawJson[R]
+  requires ProvenRaw[R, RawJson]
+{
+  fn read_raw_json(from: mut R) -> Result[RawJson, ReadError] <Alloc> {
+    ProvenRaw[R, RawJson].raw_proven(mut from)
+  }
+}
+
+impl Deserialize[RawJson] {
+  fn read[R: Reader](from: mut R) -> Result[RawJson, ReadError] <Alloc> {
+    ReadRawJson[R].read_raw_json(mut from)
   }
 }
 
