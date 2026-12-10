@@ -1,0 +1,362 @@
+use std.http (Caller, HeadersOnly, Identity, Response, Routing, WithBody, answered, asked_of, caller, fits, fits_path)
+use std.int (saturating_add)
+use std.jwt (Key, verify)
+use std.list (freeze, push)
+use std.message (HeaderName, HeaderValue, check_value, header_name, json)
+use std.text (from_utf8)
+use std.time (Time)
+
+// The RFC 9728 Protected Resource Metadata document served at
+// `/.well-known/oauth-protected-resource`.
+struct ProtectedResourceMetadata {
+  resource: str
+  authorization_servers: List[str]
+  bearer_methods_supported: List[str]
+}
+
+fn piece(s: str, a: Nat, b: Nat) -> str {
+  if a <= b and b <= s.size {
+    match from_utf8(s.bytes[a..b]) {
+      .ok(t) { t }
+      .err(_) { "" }
+    }
+  } else {
+    ""
+  }
+}
+
+fn lowered(b: Byte) -> Byte {
+  if b >= 'A' and b <= 'Z' { b + 32 } else { b }
+}
+
+fn same_header_name(a: str, b: str) -> bool {
+  if a.size != b.size { return false }
+  mut same = true
+  loop i in 0..a.size {
+    if i < b.size and lowered(a[i]) != lowered(b[i]) {
+      same = false
+    }
+  }
+  same
+}
+
+fn find_header(headers: List[(str, str)], name: str) -> Option[str] {
+  mut found: Option[str] = Option.none
+  loop i in 0..headers.size {
+    (n, v) = headers[i]
+    if same_header_name(n, name) {
+      match found {
+        .some(_) { }
+        .none { found = Option.some(v) }
+      }
+    }
+  }
+  found
+}
+
+fn bearer_token(value: str) -> Option[str] {
+  if value.size >= 7 and piece(value, 0, 7) == "Bearer " {
+    Option.some(piece(value, 7, value.size))
+  } else {
+    Option.none
+  }
+}
+
+// Splits a resource URL such as `https://notes.example.com/mcp` into its
+// origin (`https://notes.example.com`) and its path (`/mcp`).
+fn split_origin_and_path(url: str) -> (str, str) {
+  mut scheme_end: Nat = url.size
+  loop i in 0..url.size {
+    if scheme_end == url.size and i + 2 < url.size {
+      if url[i] == ':' and url[i + 1] == '/' and url[i + 2] == '/' {
+        scheme_end = i
+      }
+    }
+  }
+  if scheme_end == url.size {
+    return ("", "")
+  }
+  authority_start = saturating_add(scheme_end, 3)
+  if authority_start > url.size {
+    return ("", "")
+  }
+  mut authority_end: Nat = url.size
+  loop i in authority_start..url.size {
+    if authority_end == url.size {
+      b = url[i]
+      if b == '/' or b == '?' or b == '#' {
+        authority_end = i
+      }
+    }
+  }
+  origin = piece(url, 0, authority_end)
+  if authority_end < url.size and url[authority_end] == '/' {
+    mut path_end: Nat = url.size
+    loop i in authority_end..url.size {
+      if path_end == url.size {
+        b = url[i]
+        if b == '?' or b == '#' {
+          path_end = i
+        }
+      }
+    }
+    (origin, piece(url, authority_end, path_end))
+  } else {
+    (origin, "")
+  }
+}
+
+fn escape_quoted(s: str) -> str <Alloc> {
+  mut made: List[Byte] = []
+  loop i in 0..s.size {
+    b = s[i]
+    if b == '"' or b == '\\' {
+      push(mut made, '\\')
+    }
+    push(mut made, b)
+  }
+  match from_utf8(freeze(take made)) {
+    .ok(t) { t }
+    .err(_) { "" }
+  }
+}
+
+fn starts_with(s: str, prefix: str) -> bool {
+  if s.size < prefix.size { return false }
+  loop i in 0..prefix.size {
+    if s[i] != prefix[i] { return false }
+  }
+  true
+}
+
+fn contains(s: str, needle: str) -> bool {
+  if needle.size == 0 { return true }
+  if s.size < needle.size { return false }
+  limit = s.size - needle.size + 1
+  loop start in 0..limit {
+    mut matched = true
+    loop j in 0..needle.size {
+      if start + j >= s.size or s[start + j] != needle[j] {
+        matched = false
+      }
+    }
+    if matched { return true }
+  }
+  false
+}
+
+fn copy_caller(c: Caller) -> Caller <Alloc> {
+  mut scopes: List[str] = []
+  loop i in 0..c.scopes.size {
+    push(mut scopes, c.scopes[i])
+  }
+  Caller(subject: c.subject, scopes: scopes)
+}
+
+fn has_scope(scopes: List[str], wanted: str) -> bool {
+  loop s in scopes {
+    if s == wanted { return true }
+  }
+  false
+}
+
+fn unauthorized_response(metadata_url: str, invalid_token: bool) -> Response <Alloc> {
+  escaped = escape_quoted(metadata_url)
+  challenge = if invalid_token {
+    "Bearer resource_metadata=\"{escaped}\", error=\"invalid_token\""
+  } else {
+    "Bearer resource_metadata=\"{escaped}\""
+  }
+  headers: List[(HeaderName, HeaderValue)] = match check_value(challenge) {
+    .ok(hv) { [(header_name("WWW-Authenticate"), hv)] }
+    .err(_) { [] }
+  }
+  Response.headers_only(HeadersOnly(status: 401, headers: headers))
+}
+
+fn forbidden_response(scope: str) -> Response <Alloc> {
+  escaped = escape_quoted(scope)
+  challenge = "Bearer error=\"insufficient_scope\", scope=\"{escaped}\""
+  headers: List[(HeaderName, HeaderValue)] = match check_value(challenge) {
+    .ok(hv) { [(header_name("WWW-Authenticate"), hv)] }
+    .err(_) { [] }
+  }
+  Response.headers_only(HeadersOnly(status: 403, headers: headers))
+}
+
+fn enrich_403(headers: List[(HeaderName, HeaderValue)], metadata_url: str) -> Response <Alloc> {
+  mut updated: List[(HeaderName, HeaderValue)] = []
+  loop i in 0..headers.size {
+    (name, value) = headers[i]
+    name_text = "{name}"
+    val_text = "{value}"
+    if name_text == "www-authenticate" and starts_with(val_text, "Bearer error=\"insufficient_scope\"") and not contains(val_text, "resource_metadata=") {
+      enriched = "{val_text}, resource_metadata=\"{escape_quoted(metadata_url)}\""
+      match check_value(enriched) {
+        .ok(hv) { push(mut updated, (name, hv)) }
+        .err(_) { push(mut updated, (name, value)) }
+      }
+    } else {
+      push(mut updated, (name, value))
+    }
+  }
+  Response.headers_only(HeadersOnly(status: 403, headers: updated))
+}
+
+fn reject_all[T](
+  metadata_url: str,
+  invalid_token: bool,
+  body: fn() -> T <Routing, Identity>,
+) -> T <Routing, Alloc> {
+  Routing(
+    fits: fn(method, path) {
+      match fits(method, path) {
+        .some(_) {
+          answered(unauthorized_response(metadata_url, invalid_token))
+          Option.none
+        }
+        .none { Option.none }
+      }
+    },
+    fits_path: fn(path) {
+      if fits_path(path) {
+        answered(unauthorized_response(metadata_url, invalid_token))
+      }
+      false
+    },
+    asked_of: { asked_of() },
+    answered: fn(r) { answered(r) },
+    body: {
+      Identity(
+        caller: { Caller(subject: "", scopes: []) },
+        body: body,
+      )
+    },
+  )
+}
+
+// Guards the routes that follow as an OAuth 2.0 resource server:
+// - Answers `GET /.well-known/oauth-protected-resource` (and the path-inserted
+//   RFC 9728 well-known URI when `audience` has a path) with the Protected
+//   Resource Metadata JSON naming `audience` as `resource` and `[issuer]` as
+//   `authorization_servers`.
+// - Rejects requests without a valid `Authorization: Bearer <token>` JWT for
+//   `key`, `issuer`, and `audience` with `401 Unauthorized` and a
+//   `WWW-Authenticate` header pointing to the metadata document, without
+//   running any guarded route.
+// - Answers `Identity` with the verified token's `subject` and `scopes` for
+//   requests with a valid token.
+pub fn oauth[T](
+  body: fn() -> T <Routing, Identity>;
+  issuer: str,
+  audience: str,
+  key: Key,
+) -> T <Routing, Time, Alloc> {
+  (origin, resource_path) = split_origin_and_path(audience)
+  metadata_url = if origin.size > 0 {
+    "{origin}/.well-known/oauth-protected-resource"
+  } else {
+    "/.well-known/oauth-protected-resource"
+  }
+
+  mut served_metadata = match fits(.get, "/.well-known/oauth-protected-resource") {
+    .some(_) { true }
+    .none { false }
+  }
+  if not served_metadata and resource_path.size > 1 {
+    served_metadata = match fits(.get, "/.well-known/oauth-protected-resource{resource_path}") {
+      .some(_) { true }
+      .none { false }
+    }
+  }
+
+  if served_metadata {
+    meta = ProtectedResourceMetadata(
+      resource: audience,
+      authorization_servers: [issuer],
+      bearer_methods_supported: ["header"],
+    )
+    answered(Response.with_body(WithBody(status: 200, headers: [], body: json(meta))))
+    return Identity(
+      caller: { Caller(subject: "", scopes: []) },
+      body: body,
+    )
+  }
+
+  asked = asked_of()
+  token = match find_header(asked.headers, "authorization") {
+    .some(v) { bearer_token(v) }
+    .none { Option.none }
+  }
+
+  match token {
+    .none { reject_all(metadata_url, false, body) }
+    .some(t) {
+      match verify(t, key, issuer: issuer, audience: audience) {
+        .err(_) { reject_all(metadata_url, true, body) }
+        .ok(claims) {
+          who = Caller(subject: claims.subject, scopes: claims.scopes)
+          Routing(
+            fits: fn(method, path) { fits(method, path) },
+            fits_path: fn(path) { fits_path(path) },
+            asked_of: { asked_of() },
+            answered: fn(r) {
+              match r {
+                .headers_only(h) {
+                  if h.status == 403 {
+                    answered(enrich_403(h.headers, metadata_url))
+                  } else {
+                    answered(r)
+                  }
+                }
+                .with_body(_) { answered(r) }
+              }
+            },
+            body: {
+              Identity(
+                caller: { copy_caller(who) },
+                body: body,
+              )
+            },
+          )
+        }
+      }
+    }
+  }
+}
+
+// Guards the routes that follow with a required OAuth scope. Carries
+// `Identity`, so it must appear after a guard (such as `oauth` or `bearer`)
+// that answers `Identity`. When `caller().scopes` does not contain `scope`,
+// answers `403 Forbidden` with a `WWW-Authenticate` `insufficient_scope`
+// challenge naming `scope` without running the guarded route.
+pub fn needs[T](
+  scope: str,
+  body: fn() -> T <Routing, Identity>,
+) -> T <Routing, Identity, Alloc> {
+  who = caller()
+  if has_scope(who.scopes, scope) {
+    body()
+  } else {
+    Routing(
+      fits: fn(method, path) {
+        match fits(method, path) {
+          .some(_) {
+            answered(forbidden_response(scope))
+            Option.none
+          }
+          .none { Option.none }
+        }
+      },
+      fits_path: fn(path) {
+        if fits_path(path) {
+          answered(forbidden_response(scope))
+        }
+        false
+      },
+      asked_of: { asked_of() },
+      answered: fn(r) { answered(r) },
+      body: body,
+    )
+  }
+}
