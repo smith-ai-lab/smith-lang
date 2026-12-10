@@ -334,6 +334,16 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
 }
 ",
         ),
+        ("jwt", "Claims") => (
+            "Claims, Key, verify",
+            "fn main() <Time, Alloc> {
+  match verify(\"\", Key.hmac(secret(\"\".bytes)), issuer: \"a\", audience: \"b\") {
+    .ok(x) { f(x) }
+    .err(e) { }
+  }
+}
+",
+        ),
         (_, other) => panic!("the test makes no `{other}`, so it needs a way to"),
     };
     let main = if takes {
@@ -342,10 +352,10 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
         "fn main() {\n  x = f()\n}\n".to_string()
     };
     // The settings that `json_schema` takes are of another module.
-    let more = if h.name == "JsonSchema" {
-        "use std.json (Json)\n"
-    } else {
-        ""
+    let more = match (h.module.as_str(), h.name.as_str()) {
+        (_, "JsonSchema") => "use std.json (Json)\n",
+        ("jwt", "Claims") => "use std.secret (secret)\nuse std.time (Time)\n",
+        _ => "",
     };
     (
         format!("use std.{} ({names})\n{more}\n", h.module),
