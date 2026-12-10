@@ -1,10 +1,10 @@
 use std.alloc (arena)
-use std.deserialize (Deserialize, Problem, ReadError, Reader)
+use std.deserialize (Deserialize, Problem, ProvenRaw, ReadError, Reader)
 use std.describe (Describe, Describer)
 use std.html (Html)
 use std.http1 (RequestHead, body_of, chunk, request_head)
 use std.int (saturating_add, saturating_sub)
-use std.json (In, json_ended, json_in)
+use std.json (In, RawJson, json_ended, json_in)
 use std.list (append, copy, freeze, push)
 use std.message (HeaderName, HeaderValue, Method, Payload, bytes, check_value, content, content_type, header_name, header_value, html, json, size, text)
 use std.mcp (Incoming, Messages, Reply)
@@ -501,6 +501,13 @@ impl Reader[Reading] {
     }
     name = if is_missing(problem) { "" } else { r.name }
     ReadError(path: name, problem: problem, line: 0, column: 0)
+  }
+}
+
+impl ProvenRaw[Reading, RawJson] {
+  fn raw_proven(r: mut Reading) -> Result[RawJson, ReadError] <Alloc> {
+    got = ProvenRaw[In, RawJson].raw_proven(mut r.json)
+    got
   }
 }
 

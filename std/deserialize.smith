@@ -37,6 +37,10 @@ pub trait Reader[R] {
   fn fail(r: mut R, problem: Problem) -> ReadError <Alloc>
 }
 
+pub trait ProvenRaw[R, T] {
+  fn raw_proven(r: mut R) -> Result[T, ReadError] <Alloc>
+}
+
 pub trait Deserialize[T] {
   fn read[R: Reader](from: mut R) -> Result[T, ReadError] <Alloc>
 }
