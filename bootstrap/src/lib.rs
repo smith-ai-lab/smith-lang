@@ -549,6 +549,17 @@ pub fn compile_in(
     Ok(emit(program, target, false, &mut Timings::new())?.executable)
 }
 
+pub use check::Library;
+
+/// Checks a source file against the given `Library`, used to verify that
+/// unimported modules in the library cost nothing.
+pub fn check_with_library(
+    source: &[u8],
+    library: &Library,
+) -> Result<Vec<diag::Error>, Vec<diag::Error>> {
+    checked_only_in(source, library, &mut Timings::new()).map(check_reports)
+}
+
 /// Checks a source file with one standard library module replaced via
 /// `Library::with_module`, matching how watched and tested builds override
 /// embedded standard library modules.

@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use crate::cache::{self, Sha256};
 use crate::parser::Use;
 
-use super::{LIBRARY_MODULES, Library, library_source};
+use super::{Library, STD_MODULE_COUNT, library_name, library_source, library_source_at};
 
 /// Cached source hash and direct `use` list for an unmodified built-in `std/`
 /// module, computed at most once per process.
@@ -22,8 +22,8 @@ struct BuiltinStdMeta {
     uses: Vec<Use>,
 }
 
-static BUILTIN_STD_META: [OnceLock<Option<BuiltinStdMeta>>; LIBRARY_MODULES.len()] =
-    [const { OnceLock::new() }; LIBRARY_MODULES.len()];
+static BUILTIN_STD_META: [OnceLock<Option<BuiltinStdMeta>>; STD_MODULE_COUNT] =
+    [const { OnceLock::new() }; STD_MODULE_COUNT];
 
 fn is_builtin_std_group(prefix: &str, names: &[&str]) -> bool {
     if prefix == "std" {
@@ -43,8 +43,7 @@ fn is_builtin_std_group(prefix: &str, names: &[&str]) -> bool {
 fn builtin_std_meta(std_idx: usize) -> Option<&'static BuiltinStdMeta> {
     BUILTIN_STD_META[std_idx]
         .get_or_init(|| {
-            let short = LIBRARY_MODULES[std_idx];
-            let source = library_source(short)?;
+            let source = library_source_at(std_idx);
             let source_hash = cache::sha256::digest(source.as_bytes());
             let uses = parse_leading_uses(source, &is_builtin_std_group)?;
             Some(BuiltinStdMeta { source_hash, uses })
@@ -58,7 +57,7 @@ pub(super) fn builtin_std_disk_key(std_idx: usize) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"smith-std-disk-v1");
     h.update_len_prefixed(cache::BUILD_ID.as_bytes());
-    h.update_len_prefixed(LIBRARY_MODULES[std_idx].as_bytes());
+    h.update_len_prefixed(library_name(std_idx).as_bytes());
     h.finalize()
 }
 

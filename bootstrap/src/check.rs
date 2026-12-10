@@ -430,8 +430,8 @@ struct CachedStdModule {
     dirty: std::sync::atomic::AtomicBool,
 }
 
-static STD_CACHE: [OnceLock<Option<CachedStdModule>>; LIBRARY_MODULES.len()] =
-    [const { OnceLock::new() }; LIBRARY_MODULES.len()];
+static STD_CACHE: [OnceLock<Option<CachedStdModule>>; STD_MODULE_COUNT] =
+    [const { OnceLock::new() }; STD_MODULE_COUNT];
 
 /// The names of the traits declared in `std/prelude.smith`, collected from its
 /// source without parsing unused numeric traits.
@@ -455,12 +455,11 @@ fn prelude_trait_names() -> Vec<String> {
 }
 
 /// The per-process cache entry for the built-in embedded `std/` module at
-/// `std_idx` in `LIBRARY_MODULES`.
+/// `std_idx` in `STD_MODULES`.
 fn cached_std_module(std_idx: usize) -> Option<&'static CachedStdModule> {
     STD_CACHE[std_idx]
         .get_or_init(|| {
-            let short = LIBRARY_MODULES[std_idx];
-            let source = library_source(short)?;
+            let source = library_source_at(std_idx);
             let number = std_idx + 1;
             if !crate::cache::is_disabled() {
                 let key = module_cache::builtin_std_disk_key(std_idx);
@@ -632,13 +631,13 @@ impl CachedStdModule {
     }
 }
 
-fn flush_dirty_std_modules() -> bool {
+fn flush_dirty_std_modules(indices: &[usize]) -> bool {
     if crate::cache::is_disabled() {
         return false;
     }
     let mut wrote = false;
-    for slot in &STD_CACHE {
-        if let Some(Some(cached)) = slot.get() {
+    for &std_idx in indices {
+        if let Some(Some(cached)) = STD_CACHE[std_idx].get() {
             wrote |= cached.flush_disk();
         }
     }
@@ -650,7 +649,7 @@ fn flush_dirty_std_modules() -> bool {
 /// cache so far.
 pub fn std_item_parse_count(module: &str, item: &str) -> usize {
     let short = module.strip_prefix("std.").unwrap_or(module);
-    let Some(std_idx) = LIBRARY_MODULES.iter().position(|&m| m == short) else {
+    let Some(std_idx) = library_index(short) else {
         return 0;
     };
     let Some(Some(cached)) = STD_CACHE[std_idx].get() else {
@@ -3441,9 +3440,14 @@ fn check_with(
 /// module of the standard library is looked up in a table made when the
 /// compiler was built, and any other is read.
 fn calls_for_numbers(prelude: &Prelude, (name, source): (&str, &str), wanted: &mut [bool]) {
-    if let Some(name) = name.strip_prefix("std.") {
-        for (i, users) in NUMERIC_USERS.iter().enumerate().take(wanted.len()) {
-            wanted[i] |= users.contains(&name);
+    if let Some(short) = name.strip_prefix("std.") {
+        if let Some(idx) = library_index(short) {
+            let flags = STD_FLAGS[idx];
+            for (i, slot) in wanted.iter_mut().enumerate().take(31) {
+                if (flags & (1u32 << i)) != 0 {
+                    *slot = true;
+                }
+            }
         }
         return;
     }
@@ -3548,6 +3552,7 @@ fn check_reading(
         by_name,
         verified_spans,
         user_cache_records,
+        read_std_indices,
         ..
     } = resolver;
     if by_name.values().any(Option::is_none) {
@@ -3570,7 +3575,9 @@ fn check_reading(
     // the file, as the file may for those of a module.
     let asks_function = asks_function
         || read.iter().any(|m| match m.name.strip_prefix("std.") {
-            Some(name) => FUNCTION_USERS.contains(&name),
+            Some(name) => {
+                library_index(name).is_some_and(|idx| (STD_FLAGS[idx] & STD_FLAG_FUNCTION) != 0)
+            }
             None => crate::function_args::asks(&m.file),
         });
     let file_asks_notes = asks_notes;
@@ -3688,7 +3695,7 @@ fn check_reading(
                 }
             }
         }
-        wrote_disk |= flush_dirty_std_modules();
+        wrote_disk |= flush_dirty_std_modules(&read_std_indices);
         wrote_disk |= flush_prelude_disk();
         if wrote_disk {
             crate::cache::trim_if_needed();
@@ -3716,7 +3723,7 @@ pub fn check_library(library: &Library) -> Vec<Error> {
 /// `parts`, each read whole and checked whole.
 fn check_library_part(library: &Library, part: usize, parts: usize) -> Vec<Error> {
     let mut found = Vec::new();
-    for (name, _, _) in library.modules.iter().skip(part).step_by(parts) {
+    for name in library.module_names().into_iter().skip(part).step_by(parts) {
         let tokens = crate::lexer::lex(b"fn main() {}\n").expect("the file lexes");
         let file = crate::parser::parse(&tokens).expect("the file parses");
         if let Err(errors) = check_reading(
@@ -3749,8 +3756,8 @@ pub fn modules_whose_held_names_differ() -> Vec<String> {
         held.sort();
         held
     };
-    (library.modules.iter())
-        .map(|(name, _, _)| format!("std.{name}"))
+    (library.module_names().into_iter())
+        .map(|name| format!("std.{name}"))
         .filter(|name| held(name, false) != held(name, true))
         .collect()
 }
@@ -5303,7 +5310,15 @@ struct Reached {
 /// of a project, which give the modules the standard library does not hold.
 /// The standard library is the files of `std/`.
 pub struct Library<'a> {
-    modules: Vec<(&'a str, &'a str, bool)>,
+    /// Whether this library includes the built-in embedded `std/` modules
+    /// (looked up directly in the static integer table in O(1) with zero allocation).
+    include_std: bool,
+    /// Custom or overriding modules by short name (without `"std."`), holding
+    /// `(source, is_embedded)`. Empty (zero heap allocation) for `standard()`
+    /// and `in_project()`.
+    overrides: Map<&'a str, (&'a str, bool)>,
+    /// Insertion order of `overrides` keys for deterministic enumeration.
+    override_order: Vec<&'a str>,
     project: Option<Project<'a>>,
 }
 
@@ -5320,16 +5335,27 @@ struct Project<'a> {
 impl<'a> Library<'a> {
     /// The library of the modules, given as a name and a source each.
     pub fn new(modules: &[(&'a str, &'a str)]) -> Library<'a> {
-        Library {
-            modules: modules.iter().map(|&(m, s)| (m, s, false)).collect(),
-            project: None,
-        }
+        Self::from_slice(modules, false)
     }
 
     /// Like `new`, but marks each module as an embedded standard library module.
     pub fn embedded(modules: &[(&'a str, &'a str)]) -> Library<'a> {
+        Self::from_slice(modules, true)
+    }
+
+    fn from_slice(modules: &[(&'a str, &'a str)], embedded: bool) -> Library<'a> {
+        let mut overrides = Map::default();
+        let mut override_order = Vec::with_capacity(modules.len());
+        for &(name, source) in modules {
+            if !overrides.contains_key(name) {
+                overrides.insert(name, (source, embedded));
+                override_order.push(name);
+            }
+        }
         Library {
-            modules: modules.iter().map(|&(m, s)| (m, s, true)).collect(),
+            include_std: false,
+            overrides,
+            override_order,
             project: None,
         }
     }
@@ -5337,10 +5363,9 @@ impl<'a> Library<'a> {
     /// The standard library, which the executable holds.
     pub fn standard() -> Library<'static> {
         Library {
-            modules: LIBRARY_MODULES
-                .iter()
-                .filter_map(|m| library_source(m).map(|s| (*m, s, true)))
-                .collect(),
+            include_std: true,
+            overrides: Map::default(),
+            override_order: Vec::new(),
             project: None,
         }
     }
@@ -5372,59 +5397,85 @@ impl<'a> Library<'a> {
 
     /// The library with the module of the name given the text.
     pub(crate) fn with_module(mut self, name: &str, text: &'static str) -> Library<'a> {
-        for module in &mut self.modules {
-            if module.0 == name {
-                module.1 = text;
-                module.2 = false;
-            }
+        if let Some(slot) = self.overrides.get_mut(name) {
+            *slot = (text, false);
+        } else if self.include_std
+            && let Some(idx) = library_index(name)
+        {
+            let static_name = library_name(idx);
+            self.overrides.insert(static_name, (text, false));
+            self.override_order.push(static_name);
         }
         self
     }
 
     /// Replaces the module of the name with `text`, or adds it when the
     /// library does not have one of that name.
-    pub(crate) fn replace_module(&mut self, name: &'a str, text: &'a str) {
-        for module in &mut self.modules {
-            if module.0 == name {
-                module.1 = text;
-                module.2 = false;
-                return;
+    pub fn replace_module(&mut self, name: &'a str, text: &'a str) {
+        if let Some(slot) = self.overrides.get_mut(name) {
+            *slot = (text, false);
+            return;
+        }
+        self.overrides.insert(name, (text, false));
+        self.override_order.push(name);
+    }
+
+    /// All module short names in this library, in deterministic order. Only
+    /// called when enumerating the whole library or reporting diagnostics.
+    fn module_names(&self) -> Vec<&'a str> {
+        if !self.include_std {
+            return self.override_order.clone();
+        }
+        let mut names: Vec<&'a str> = library_names().collect();
+        for &name in &self.override_order {
+            if library_index(name).is_none() {
+                names.push(name);
             }
         }
-        self.modules.push((name, text, false));
+        names
     }
 
     /// Whether `module` is an embedded standard library module built into the
     /// compiler, rather than a custom or replaced module.
     fn is_embedded(&self, module: &str) -> bool {
-        module
-            .strip_prefix("std.")
-            .is_some_and(|short| self.modules.iter().any(|(m, _, e)| *m == short && *e))
+        let Some(short) = module.strip_prefix("std.") else {
+            return false;
+        };
+        if let Some(&(_, embedded)) = self.overrides.get(short) {
+            return embedded;
+        }
+        self.include_std && library_index(short).is_some()
     }
 
-    /// The index into `LIBRARY_MODULES` when `module` is an unmodified
+    /// The index into `STD_MODULES` when `module` is an unmodified
     /// built-in standard library module (same source as `library_source`),
     /// so its parsed items may be shared in the per-process cache.
     fn builtin_std_index(&self, module: &str) -> Option<usize> {
         let short = module.strip_prefix("std.")?;
-        let (_, source, embedded) = self.modules.iter().find(|(m, _, _)| *m == short)?;
-        if !*embedded {
-            return None;
+        if let Some(&(source, embedded)) = self.overrides.get(short) {
+            if !embedded {
+                return None;
+            }
+            let idx = library_index(short)?;
+            let builtin = library_source_at(idx);
+            return (std::ptr::eq(source.as_ptr(), builtin.as_ptr())
+                && source.len() == builtin.len())
+            .then_some(idx);
         }
-        let idx = LIBRARY_MODULES.iter().position(|&m| m == short)?;
-        let builtin = library_source(short)?;
-        (std::ptr::eq(source.as_ptr(), builtin.as_ptr()) && source.len() == builtin.len())
-            .then_some(idx)
+        self.include_std.then(|| library_index(short)).flatten()
     }
 
     /// The source of the module with a name written as in a `use`.
     pub(crate) fn source(&self, module: &str) -> Option<std::borrow::Cow<'a, str>> {
         match module.split_once('.') {
-            Some(("std", short)) => self
-                .modules
-                .iter()
-                .find(|(m, _, _)| *m == short)
-                .map(|(_, s, _)| (*s).into()),
+            Some(("std", short)) => {
+                if let Some(&(s, _)) = self.overrides.get(short) {
+                    return Some(s.into());
+                }
+                self.include_std
+                    .then(|| library_source(short).map(Into::into))
+                    .flatten()
+            }
             _ if module == "std" => None,
             _ => self.project.as_ref()?.files.source(module).map(Into::into),
         }
@@ -5723,10 +5774,7 @@ fn std_home(name: &str) -> Option<&'static str> {
     if PRELUDE_LISTED.contains(&name) || for_arrays::is_reduction_name(name) {
         return None;
     }
-    STD_EXPORTS
-        .iter()
-        .find(|(_, names)| names.contains(&name))
-        .map(|(module, _)| *module)
+    library_export_home(name)
 }
 
 /// The prelude trait that declares a function with this name, if any.
@@ -6087,6 +6135,9 @@ struct Resolver<'l, 'a, 'm> {
     verified_spans: Map<usize, Vec<(Pos, Pos)>>,
     /// User modules eligible to be written or updated in the on-disk cache.
     user_cache_records: Vec<UserModuleCacheRecord>,
+    /// Indices of built-in `std/` modules read during this check, so flushing
+    /// dirty on-disk module caches only inspects imported modules.
+    read_std_indices: Vec<usize>,
 }
 
 /// Whose `use` lines are being read.
@@ -6112,12 +6163,13 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
             warnings: Vec::new(),
             refused: Vec::new(),
             unimported: Vec::new(),
-            next_std: LIBRARY_MODULES.len() + 1,
+            next_std: STD_MODULE_COUNT + 1,
             next_project: FIRST_PROJECT,
             homes: std::cell::OnceCell::new(),
             merkle: None,
             verified_spans: Map::default(),
             user_cache_records: Vec::new(),
+            read_std_indices: Vec::new(),
         }
     }
 
@@ -6129,7 +6181,7 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
     fn homes(&self) -> &HashMap<String, &'a str> {
         self.homes.get_or_init(|| {
             let mut homes = HashMap::new();
-            for (module, _, _) in &self.library.modules {
+            for module in self.library.module_names() {
                 let Some(source) = self.library.source(&format!("std.{module}")) else {
                     continue;
                 };
@@ -6155,7 +6207,7 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
                     let end = rest
                         .find(|c: char| !(c.is_alphanumeric() || c == '_'))
                         .unwrap_or(rest.len());
-                    homes.entry(rest[..end].to_string()).or_insert(*module);
+                    homes.entry(rest[..end].to_string()).or_insert(module);
                 }
             }
             homes
@@ -6170,6 +6222,7 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
         let standard = name.starts_with("std.");
         let builtin_std = self.library.builtin_std_index(name);
         let (label, number) = if let Some(std_idx) = builtin_std {
+            self.read_std_indices.push(std_idx);
             (name[4..].to_string(), std_idx + 1)
         } else if standard {
             self.next_std += 1;
@@ -6532,9 +6585,9 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
                     error = if standard {
                         let known: Vec<String> = self
                             .library
-                            .modules
-                            .iter()
-                            .map(|(m, _, _)| format!("`std.{m}`"))
+                            .module_names()
+                            .into_iter()
+                            .map(|m| format!("`std.{m}`"))
                             .collect();
                         error.with_fix(format!("import from one of {}", known.join(", ")))
                     } else {
@@ -6876,9 +6929,6 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
         let mut first: Vec<&str> = Vec::new();
         let mut errors = Vec::new();
         for (name, pos) in used {
-            let Some(module) = std_home(name) else {
-                continue;
-            };
             if defined.contains(name.as_str())
                 || own.contains(&name.as_str())
                 || listed.contains(&name.as_str())
@@ -6886,6 +6936,9 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
             {
                 continue;
             }
+            let Some(module) = std_home(name) else {
+                continue;
+            };
             self.refused.push(*pos);
             if first.contains(&name.as_str()) {
                 continue;
