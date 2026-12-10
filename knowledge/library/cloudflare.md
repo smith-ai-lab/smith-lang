@@ -48,6 +48,10 @@ fn worker(module: Built, to: str) -> Result[(), DeployError] <Fs, Alloc>
 
 `worker(module, to: folder)` takes the [`Built`](../language/project-tasks.md#building-in-a-task) that `build` gave for `.wasm` and writes three things into the folder: the module, a file of JavaScript that receives each request, supplies the module's imports from it, and calls the module, and the file of settings that names them. A `Built` for another target is refused where `worker` is called, with the statement `module.target == .wasm` that cannot be proved for it, so a build for Linux is never written as a Worker. The target is a proof of the call and not a parameter of `Built`, as `Built` is one type for every target, and its `target` field already says which, as [Proof fields](../language/proof-fields.md) says of a fact that joins values. It is written in Smith, as the handlers are, and it writes only what the module imports: a program that keeps nothing has no Durable Object in its settings.
 
+## Settings and secrets
+
+When the start function takes a [settings struct](../language/main.md#settings-and-secrets), the JavaScript that `worker` writes reads each field from the Worker's variables and secrets by turning the field's name into uppercase ASCII (such as `PLAID_CLIENT_ID` and `PLAID_SECRET`), and passes the struct to the module before it runs. Building or deploying checks the names of the struct's required fields against what the Worker has set, and refuses before anything is deployed if one is missing, without reading any value, as [Deployments](../language/deployments.md#every-setting-is-present) says.
+
 ## The forms
 
 | Written | Is |

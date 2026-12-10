@@ -57,7 +57,7 @@ The files are a tour. Read them in the order below: each one uses only what the 
 
 - [interpolation.md](interpolation.md): strings that hold expressions in braces, the `Fmt` trait that turns each into text, and the escapes that write a brace or a quote.
 - [repr.md](repr.md): the `Repr` trait, which writes a value as source, and the `Fmt` and `Repr` that structs, enums, and tuples are given.
-- [main.md](main.md): the arguments `main` may take, and the `Exit` trait, which turns what `main` returns into the status a program ends with.
+- [main.md](main.md): the arguments and settings struct `main` may take, and the `Exit` trait, which turns what `main` returns into the status a program ends with.
 - [text.md](text.md): a `str` as bytes known to be valid UTF-8, `utf8`, and pieces of a text.
 
 ## Owning a value

@@ -1,13 +1,16 @@
 ---
 type: specification
 title: main
-description: The arguments main may take, and the Exit trait, which turns what main returns into the status a program ends with.
-status: built
+description: The arguments and settings struct main may take, and the Exit trait, which turns what main returns into the status a program ends with.
+status: partial
+built:
+  - "`main()` and `main(args: List[str])`, ending with status 1 and a message on standard error if an argument is not valid UTF-8"
+  - "the `Exit` trait and its implementations for `()`, `Result[T, E]`, `Option[T]`, and user-defined types"
 ---
 
 # `main`
 
-`main` is where a program starts, as [A first program](first-program.md) shows. It may also take the arguments the program was started with, and its return type decides the status the program ends with.
+`main` is where a program starts, as [A first program](first-program.md) shows. It may also take the arguments the program was started with, or a struct of its settings and secrets, and its return type decides the status the program ends with.
 
 ## Arguments
 
@@ -24,6 +27,33 @@ fn main(args: List[str]) <Console, Alloc> {
 Started with the words `one` and `two` after its name, this prints `started with 2 arguments`. The program's name is not one of them.
 
 A `str` is always valid UTF-8, so a program that takes its words and is started with one that is not valid ends before `main` runs. It writes one line to standard error that says which word, counted from 1, is not valid, as in `argument 2 is not valid UTF-8`, and ends with status 1. No byte is replaced.
+
+## Settings and secrets
+
+A program that needs settings or secrets from its host declares a struct for them, and `main` (or a host's entry function, such as a Worker's handler) takes a value of that struct as its parameter. The host fills the struct before the program starts, and nothing is looked up by a string while the program runs.
+
+```
+use std.console (Console, print)
+use std.secret (Secret)
+
+struct Settings {
+  plaid_client_id: str
+  plaid_secret: Secret[str]
+}
+
+fn main(settings: Settings) <Console, Alloc> {
+  print("client: {settings.plaid_client_id}")
+}
+```
+
+Each field comes from a name made by turning the field's name into uppercase ASCII (`snake_case` becomes `SCREAMING_SNAKE_CASE`, so `plaid_client_id` is read from `PLAID_CLIENT_ID` and `plaid_secret` is read from `PLAID_SECRET`):
+
+- On a native target, each name is read from the process's environment.
+- On Cloudflare, each name is read from the Worker's variables and secrets by the same names, as [Cloudflare](../library/cloudflare.md#settings-and-secrets) says.
+
+The struct is read with [`Deserialize`](../library/deserialize.md), so a field may be any type that implements `Deserialize`, including numbers, booleans, `Option` for an optional setting, and fields with [defaults](structs.md). A field of type [`Secret[T]`](../library/secret.md) is made a `Secret` as it is read and is never held as plain text.
+
+If any field is missing (and is neither an `Option` nor given a default) or does not read as its type, the program does not start. It writes one error to standard error and ends with status 1. For every field that is missing or invalid, the error names the field and its environment variable name, and never shows any value it was given.
 
 ## The status
 
@@ -88,6 +118,12 @@ This program ends with status 2.
 - Nothing else ends a program. No function stops it from inside a call, so the code after a call always runs.
 
 ## The forms
+
+| `main` takes | Given |
+| --- | --- |
+| Nothing | No arguments |
+| `args: List[str]` | The words after the program's name |
+| `settings: Settings` | A struct filled from the host's environment or Worker variables and secrets via `Deserialize` |
 
 | `main` returns | Status |
 | --- | --- |
