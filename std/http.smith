@@ -633,10 +633,10 @@ pub effect Http {
 // that the pattern names when it does and no route has answered it yet, the
 // request itself, and to note the response of the route that answers it.
 pub effect Routing {
-  fn fits(method: Method, path: str) -> Option[List[Part]]
-  fn fits_path(path: str) -> bool
-  fn asked_of() -> Request
-  fn answered(response: Response)
+  pub fn fits(method: Method, path: str) -> Option[List[Part]]
+  pub fn fits_path(path: str) -> bool
+  pub fn asked_of() -> Request
+  pub fn answered(response: Response)
 }
 
 // Why a request does not fit the parameters of a function, as it is answered.
@@ -812,6 +812,115 @@ fn copy_of(r: Request) -> Request <Alloc> {
     push(mut headers, r.headers[i])
   }
   Request(method: r.method, path: r.path, query: r.query, headers: headers, body: r.body)
+}
+
+// Who sent a request, as answered by `Identity`.
+pub struct Caller {
+  pub subject: str
+  pub scopes: List[str]
+}
+
+// The effect by which a guarded route asks who sent the request.
+pub effect Identity {
+  pub fn caller() -> Caller
+}
+
+// The caller again, with its own list of scopes.
+fn copy_caller(c: Caller) -> Caller <Alloc> {
+  mut scopes: List[str] = []
+  loop i in 0..c.scopes.size {
+    push(mut scopes, c.scopes[i])
+  }
+  Caller(subject: c.subject, scopes: scopes)
+}
+
+// Whether two header names are the same, whatever the case of their ASCII letters.
+fn same_header_name(a: str, b: str) -> bool {
+  if a.size != b.size { return false }
+  mut same = true
+  loop i in 0..a.size {
+    if i < b.size and lowered(a[i]) != lowered(b[i]) {
+      same = false
+    }
+  }
+  same
+}
+
+// The value of the first header matching `name`, ignoring ASCII letter case.
+fn find_header(headers: List[(str, str)], name: str) -> Option[str] {
+  mut found: Option[str] = Option.none
+  loop i in 0..headers.size {
+    (n, v) = headers[i]
+    if same_header_name(n, name) {
+      match found {
+        .some(t) { }
+        .none { found = Option.some(v) }
+      }
+    }
+  }
+  found
+}
+
+// The token after `Bearer ` in an `Authorization` header value, or `.none` when
+// the scheme is not `Bearer ` or the token is empty.
+fn bearer_token(value: str) -> Option[str] {
+  if value.size > 7 and piece(value, 0, 7) == "Bearer " {
+    Option.some(piece(value, 7, value.size))
+  } else {
+    Option.none
+  }
+}
+
+// Guards the routes that follow with an `Authorization: Bearer <token>` header:
+// when a guarded route fits the request, `check` inspects the token; `.some(c)`
+// lets the route run with `Identity` answering `caller()` with `c`, and any
+// missing, non-`Bearer`, empty, or refused token answers 401 without running
+// the route.
+pub fn bearer[T](check: fn(token: str) -> Option[Caller], body: fn() -> T <Routing, Identity>) -> T <Routing, Alloc> {
+  asked = asked_of()
+  token = match find_header(asked.headers, "authorization") {
+    .some(v) { bearer_token(v) }
+    .none { Option.none }
+  }
+  allowed = match token {
+    .some(t) { check(t) }
+    .none { Option.none }
+  }
+  match allowed {
+    .some(c) {
+      Identity(
+        caller: { copy_caller(c) },
+        body: body,
+      )
+    }
+    .none {
+      Routing(
+        fits: fn(method, path) {
+          match fits(method, path) {
+            .some(parts) {
+              answered(bare(401))
+              Option.none
+            }
+            .none { Option.none }
+          }
+        },
+        fits_path: fn(path) {
+          if fits_path(path) {
+            answered(bare(401))
+          }
+          false
+        },
+        asked_of: { asked_of() },
+        answered: fn(r) { answered(r) },
+        body: {
+          Identity(
+            caller: { Caller(subject: "", scopes: []) },
+            body: body,
+          )
+        },
+      )
+    }
+  }
 }
 
 // What `listen` reads of a connection, at most, in one call of `read`.
