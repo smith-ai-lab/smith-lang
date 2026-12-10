@@ -1469,36 +1469,58 @@ pub(super) struct ComptimeSite {
 /// non-recursive structs/enums/tuples thereof — never mutable `List[T]`,
 /// functions, or unresolved type parameters.
 pub(super) fn is_comptime_immutable(defs: &Defs, ty: &Ty) -> bool {
-    fn check(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
+    fn check(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>, hit_cycle: &mut bool) -> bool {
+        if let Some(&cached) = defs.comptime_immutable_cache.borrow().get(ty) {
+            return cached;
+        }
         if defs.is_proof_ty(ty) {
             return true;
         }
         match ty {
             Ty::Text | Ty::Int(_) | Ty::Float(_) => true,
             Ty::Slice(args) | Ty::Array(args, _) | Ty::Matrix(args, _) => {
-                args.iter().all(|t| check(defs, t, seen))
+                args.iter().all(|t| check(defs, t, seen, hit_cycle))
             }
-            Ty::Tuple(items) => items.iter().all(|t| check(defs, t, seen)),
+            Ty::Tuple(items) => items.iter().all(|t| check(defs, t, seen, hit_cycle)),
             Ty::Struct(s, args) => {
                 if seen.contains(ty) {
+                    *hit_cycle = true;
                     return false;
                 }
                 seen.push(ty.clone());
+                let mut child_cycle = false;
                 let ok = defs.fields[*s]
                     .iter()
-                    .all(|f| check(defs, &f.subst(args), seen));
+                    .all(|f| check(defs, &f.subst(args), seen, &mut child_cycle));
                 seen.pop();
+                if child_cycle && !seen.is_empty() {
+                    *hit_cycle = true;
+                } else {
+                    defs.comptime_immutable_cache
+                        .borrow_mut()
+                        .insert(ty.clone(), ok);
+                }
                 ok
             }
             Ty::Enum(e, args) => {
                 if seen.contains(ty) {
+                    *hit_cycle = true;
                     return false;
                 }
                 seen.push(ty.clone());
-                let ok = defs.cases[*e]
-                    .iter()
-                    .all(|c| c.as_ref().is_none_or(|p| check(defs, &p.subst(args), seen)));
+                let mut child_cycle = false;
+                let ok = defs.cases[*e].iter().all(|c| {
+                    c.as_ref()
+                        .is_none_or(|p| check(defs, &p.subst(args), seen, &mut child_cycle))
+                });
                 seen.pop();
+                if child_cycle && !seen.is_empty() {
+                    *hit_cycle = true;
+                } else {
+                    defs.comptime_immutable_cache
+                        .borrow_mut()
+                        .insert(ty.clone(), ok);
+                }
                 ok
             }
             Ty::Nothing
@@ -1511,7 +1533,8 @@ pub(super) fn is_comptime_immutable(defs: &Defs, ty: &Ty) -> bool {
             | Ty::Unknown => false,
         }
     }
-    check(defs, ty, &mut Vec::new())
+    let mut hit_cycle = false;
+    check(defs, ty, &mut Vec::new(), &mut hit_cycle)
 }
 
 /// Whether a function's body (and any direct free-function callees it reaches)

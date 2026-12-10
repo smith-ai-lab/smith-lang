@@ -304,6 +304,8 @@ enum Body {
     DrawnAt(Ty),
 }
 
+type LayoutCache = RefCell<Map<(usize, Vec<Ty>), Rc<structs_tuples_and_enums::Layout>>>;
+
 struct Lowering<'a> {
     typed: &'a Typed<'a>,
     /// The functions, each at its place in the program, in the order they
@@ -312,6 +314,8 @@ struct Lowering<'a> {
     /// The place of each copy among `bodies`, so that a copy is found by
     /// its hash and not by a walk of all that are placed.
     copies: Map<Instance, usize>,
+    /// Memoized enum layouts keyed by `(enum_idx, type_args)`.
+    layouts: LayoutCache,
     /// The same for the copies built for the handlers they run under.
     unders: Map<(Instance, Vec<HandlerId>), usize>,
     /// The number of each handler, by where it is installed and the handlers in
@@ -413,6 +417,7 @@ impl<'a> Lowering<'a> {
             typed,
             bodies: Vec::new(),
             copies: Map::default(),
+            layouts: RefCell::new(Map::default()),
             runtimes: Vec::new(),
             float_tables: None,
             exp_table: None,
@@ -1367,7 +1372,7 @@ impl<'a> Lowering<'a> {
             }
             Ty::Enum(e, args) => {
                 put(form::Type::Int(form::Bits::B8));
-                for place in self.layout(*e, args).places {
+                for &place in &self.layout(*e, args).places {
                     put(place);
                 }
             }

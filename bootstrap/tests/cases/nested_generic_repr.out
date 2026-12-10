@@ -1,0 +1,6 @@
+Bag(name: (.cat(Bag(name: (.cat("\t"), .dog((("\n", "hello"), .some("")))))), .cat(Bag(name: (.cat(""), .cat(""))))))
+Bag(name: (.cat(Bag(name: (.cat("\t"), .dog((("\n", "hello"), .some("")))))), .cat(Bag(name: (.cat(""), .cat(""))))))
+Bag(name: (.dog(((.dog((("🙂", ""), .some("a"))), .dog((("", ""), .none))), .some("\}"))), .dog(((.cat("\}"), .cat("")), .none))))
+Bag(name: (.dog(((.dog((("🙂", ""), .some("a"))), .dog((("", ""), .none))), .some("\}"))), .dog(((.cat("\}"), .cat("")), .none))))
+.dog(((, ), .some("")))
+.dog(((, ), .some("")))

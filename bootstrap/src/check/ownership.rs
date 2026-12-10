@@ -41,12 +41,19 @@ fn is_discard(name: &str) -> bool {
 
 /// Whether a type has `Copy` among the type parameters of `scope`.
 pub(super) fn has_copy(defs: &Defs, scope: &Scope, ty: &Ty) -> bool {
-    has((defs, scope), COPY, ty, &mut Vec::new()).is_ok()
+    has_cached((defs, scope), COPY, ty).is_ok()
 }
 
 /// Whether a type has `Discard` among the type parameters of `scope`.
 pub(super) fn has_discard(defs: &Defs, scope: &Scope, ty: &Ty) -> bool {
-    has((defs, scope), DISCARD, ty, &mut Vec::new()).is_ok()
+    has_cached((defs, scope), DISCARD, ty).is_ok()
+}
+
+fn has_cached(ctx: (&Defs, &Scope), which: usize, ty: &Ty) -> Result<(), Option<usize>> {
+    let mut open = Vec::new();
+    let mut local = Map::default();
+    let mut hit_cycle = false;
+    has(ctx, which, ty, &mut open, &mut local, &mut hit_cycle)
 }
 
 /// Whether a type has the trait `which`, `COPY` or `DISCARD`: when no
@@ -58,7 +65,17 @@ fn has(
     which: usize,
     ty: &Ty,
     open: &mut Vec<Ty>,
+    local: &mut Map<Ty, Result<(), Option<usize>>>,
+    hit_cycle: &mut bool,
 ) -> Result<(), Option<usize>> {
+    let ground = ty.is_ground();
+    if ground {
+        if let Some(&cached) = defs.ownership_cache.borrow().get(&(which, ty.clone())) {
+            return cached;
+        }
+    } else if let Some(&cached) = local.get(ty) {
+        return cached;
+    }
     let parts: Vec<Ty> = match ty {
         Ty::Param(i) => {
             let flags = if which == COPY {
@@ -86,12 +103,14 @@ fn has(
     // A type that holds itself, which is reported elsewhere, has what its
     // other parts have.
     if open.contains(ty) {
+        *hit_cycle = true;
         return Ok(());
     }
     open.push(ty.clone());
+    let mut child_cycle = false;
     let mut all = Ok(());
     for t in &parts {
-        match has((defs, scope), which, t, open) {
+        match has((defs, scope), which, t, open, local, &mut child_cycle) {
             Err(Some(i)) => {
                 all = Err(Some(i));
                 break;
@@ -101,19 +120,26 @@ fn has(
         }
     }
     open.pop();
+    if child_cycle && !open.is_empty() {
+        *hit_cycle = true;
+    } else if ground {
+        defs.ownership_cache
+            .borrow_mut()
+            .insert((which, ty.clone()), all);
+    } else {
+        local.insert(ty.clone(), all);
+    }
     all
 }
 
 /// Whether a value of the type may be duplicated.
 pub(super) fn copies(defs: &Defs, scope: &Scope, ty: &Ty) -> bool {
-    has((defs, scope), COPY, ty, &mut Vec::new()).is_ok()
+    has_cached((defs, scope), COPY, ty).is_ok()
 }
 
 /// The type parameter, if there is one, that a type lacks `which` because of.
 fn lacking(defs: &Defs, scope: &Scope, which: usize, ty: &Ty) -> Option<usize> {
-    has((defs, scope), which, ty, &mut Vec::new())
-        .err()
-        .flatten()
+    has_cached((defs, scope), which, ty).err().flatten()
 }
 
 /// Whether a value of the type may be dropped.
@@ -124,7 +150,7 @@ pub(crate) fn discards(defs: &Defs, scope: &Scope, ty: &Ty) -> bool {
 /// Why a type has no `Discard`: `None` when it has it, and otherwise the type
 /// parameter that lacks it, if that is why.
 fn undiscardable(defs: &Defs, scope: &Scope, ty: &Ty) -> Option<Option<usize>> {
-    has((defs, scope), DISCARD, ty, &mut Vec::new()).err()
+    has_cached((defs, scope), DISCARD, ty).err()
 }
 
 /// What follows `what is dropped, as nothing takes it`: which type cannot be
@@ -1972,7 +1998,7 @@ impl<'a> Walk<'a> {
                     // The element an assignment replaces is dropped.
                     if let Some(element) = at
                         && let Some(Ty::List(of)) = self.types.get(&addr(&element.0)).cloned()
-                        && has((self.defs, self.scope), DISCARD, &of[0], &mut Vec::new()).is_err()
+                        && has_cached((self.defs, self.scope), DISCARD, &of[0]).is_err()
                     {
                         let ty = self.defs.describe(&of[0], self.scope);
                         self.error(
@@ -3298,7 +3324,7 @@ impl<'a> Walk<'a> {
             if bounds.copy.get(i).copied().unwrap_or(false) && !copies(defs, self.scope, t) {
                 lacks.push("Copy");
             }
-            let discards = has((defs, self.scope), DISCARD, t, &mut Vec::new()).is_ok();
+            let discards = has_cached((defs, self.scope), DISCARD, t).is_ok();
             if bounds.discard.get(i).copied().unwrap_or(false) && !discards {
                 lacks.push("Discard");
             }

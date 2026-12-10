@@ -85,7 +85,11 @@ impl<'a> Lowering<'a> {
     }
 
     /// The places of an enum, as the rule in the head of `to_scalar.rs` gives.
-    pub(super) fn layout(&self, e: usize, args: &[Ty]) -> Layout {
+    pub(super) fn layout(&self, e: usize, args: &[Ty]) -> Rc<Layout> {
+        let key = (e, args.to_vec());
+        if let Some(cached) = self.layouts.borrow().get(&key) {
+            return Rc::clone(cached);
+        }
         let defs = self.typed.defs;
         let mut held = Vec::new();
         for t in &defs.cases[e] {
@@ -132,7 +136,9 @@ impl<'a> Lowering<'a> {
                     .collect()
             })
             .collect();
-        Layout { places, cases }
+        let layout = Rc::new(Layout { places, cases });
+        self.layouts.borrow_mut().insert(key, Rc::clone(&layout));
+        layout
     }
 
     /// The values of each element of a tuple of the types `items`, from the
