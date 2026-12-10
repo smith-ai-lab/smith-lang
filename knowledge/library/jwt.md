@@ -2,7 +2,10 @@
 type: specification
 title: JSON Web Tokens
 description: std.jwt, with verify, which gives the claims of a token only when its signature, its time, its issuer, and its audience are all right.
-status: planned
+status: built
+built:
+  - "`std.jwt`, written in Smith, with `verify(token, key, issuer: ..., audience: ...)` for HS256, `Claims` (`subject`, `scopes`, `expires`, with a private field so it can be constructed only by `verify`), `Key.hmac(Secret[Slice[Byte]])`, and `JwtError` (`malformed`, `algorithm`, `signature`, `expired`, `early`, `issuer`, `audience`, with `Fmt`)"
+  - "strict check order: three base64url parts with valid JSON header and claims, algorithm matching the key (`HS256` only; `none` and unknown algorithms give `.err(.algorithm)`), constant-time HMAC-SHA256 signature verification via `std.sha2.hmac_sha256` and `std.secret`, `exp` and optional `nbf` checked against `std.time.Time`, `iss`, and `aud` as either a single string or a JSON array of strings"
 ---
 
 # JSON Web Tokens

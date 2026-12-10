@@ -1,0 +1,263 @@
+use std.base64 (decode_url)
+use std.bits (bit_or, bit_xor)
+use std.deserialize (ReadError)
+use std.json (RawJson, from_json, raw_text)
+use std.list (freeze, push)
+use std.secret (Secret, is_zero, reveal, secret)
+use std.sha2 (hmac_sha256)
+use std.text (from_utf8, split_once)
+use std.time (Instant, Time, instant, now)
+
+// The verified claims of a JSON Web Token. The `verified` field is private so
+// no module outside `std.jwt` can construct `Claims`; callers read `subject`,
+// `scopes`, and `expires` on a value returned by `verify`.
+pub struct Claims {
+  pub subject: str
+  pub scopes: List[str]
+  pub expires: Instant
+  verified: bool
+}
+
+// The key that verifies a token and fixes its algorithm.
+pub enum Key {
+  hmac: Secret[Slice[Byte]]
+}
+
+// Why `verify` refused a token.
+pub enum JwtError {
+  malformed
+  algorithm
+  signature
+  expired
+  early
+  issuer
+  audience
+}
+
+impl Fmt[JwtError] {
+  fn fmt(value: JwtError) -> str <Alloc> {
+    match value {
+      .malformed { "jwt: malformed token" }
+      .algorithm { "jwt: algorithm mismatch" }
+      .signature { "jwt: invalid signature" }
+      .expired { "jwt: token expired" }
+      .early { "jwt: token not yet valid" }
+      .issuer { "jwt: issuer mismatch" }
+      .audience { "jwt: audience mismatch" }
+    }
+  }
+}
+
+struct Header {
+  alg: str
+}
+
+struct Payload {
+  sub: str
+  iss: Option[str] = .none
+  aud: Option[RawJson] = .none
+  exp: u64
+  nbf: Option[u64] = .none
+  scope: Option[str] = .none
+}
+
+enum Audience {
+  one: str
+  many: List[str]
+}
+
+fn parse_audience(raw: RawJson) -> Option[Audience] <Alloc> {
+  text = raw_text(raw)
+  single: Result[str, ReadError] = from_json(text)
+  match single {
+    .ok(s) { return .some(.one(s)) }
+    .err(_) { }
+  }
+  many: Result[List[str], ReadError] = from_json(text)
+  match many {
+    .ok(xs) { .some(.many(xs)) }
+    .err(_) { .none }
+  }
+}
+
+fn has_audience(aud: Audience, expected: str) -> bool {
+  match aud {
+    .one(s) { s == expected }
+    .many(xs) {
+      loop item in xs {
+        if item == expected { return true }
+      }
+      false
+    }
+  }
+}
+
+fn seconds_to_instant(secs: u64) -> Option[Instant] {
+  if secs < 4611686018427387 {
+    .some(instant(secs * 1000))
+  } else {
+    .none
+  }
+}
+
+fn split_spaces(s: str) -> List[str] <Alloc> {
+  mut words: List[str] = []
+  mut start: Nat = 0
+  mut in_word = false
+  loop i in 0..s.size
+    invariant start <= i
+    invariant boundary(s, start)
+  {
+    if s[i] == ' ' {
+      if in_word {
+        push(mut words, s[start..i])
+        in_word = false
+      }
+      start = i + 1
+    } else {
+      in_word = true
+    }
+  }
+  if in_word {
+    push(mut words, s[start..])
+  }
+  words
+}
+
+fn same(a: Secret[[32]Byte], b: Secret[[32]Byte]) -> bool {
+  mut diff: Secret[Byte] = secret(0)
+  loop i in 0..32 {
+    diff = bit_or(diff, bit_xor(a[i], b[i]))
+  }
+  reveal(is_zero(diff))
+}
+
+// Verifies a JSON Web Token under `key`, returning its `Claims` only when the
+// encoding, JSON, algorithm, signature, time window, issuer, and audience are
+// all right.
+pub fn verify(
+  token: str,
+  key: Key;
+  issuer: str,
+  audience: str,
+) -> Result[Claims, JwtError] <Time, Alloc> {
+  (header_b64, rest) = match split_once(token, ".") {
+    .some(p) { p }
+    .none { return .err(.malformed) }
+  }
+  (payload_b64, sig_b64) = match split_once(rest, ".") {
+    .some(p) { p }
+    .none { return .err(.malformed) }
+  }
+  match split_once(sig_b64, ".") {
+    .some(_) { return .err(.malformed) }
+    .none { }
+  }
+
+  header_bytes = match decode_url(header_b64) {
+    .some(b) { b }
+    .none { return .err(.malformed) }
+  }
+  payload_bytes = match decode_url(payload_b64) {
+    .some(b) { b }
+    .none { return .err(.malformed) }
+  }
+  sig_bytes = match decode_url(sig_b64) {
+    .some(b) { b }
+    .none { return .err(.malformed) }
+  }
+
+  header_text = match from_utf8(freeze(take header_bytes)) {
+    .ok(s) { s }
+    .err(_) { return .err(.malformed) }
+  }
+  payload_text = match from_utf8(freeze(take payload_bytes)) {
+    .ok(s) { s }
+    .err(_) { return .err(.malformed) }
+  }
+
+  header_res: Result[Header, ReadError] = from_json(header_text)
+  header = match header_res {
+    .ok(h) { h }
+    .err(_) { return .err(.malformed) }
+  }
+  payload_res: Result[Payload, ReadError] = from_json(payload_text)
+  payload = match payload_res {
+    .ok(p) { p }
+    .err(_) { return .err(.malformed) }
+  }
+
+  expires = match seconds_to_instant(payload.exp) {
+    .some(t) { t }
+    .none { return .err(.malformed) }
+  }
+  not_before: Option[Instant] = match payload.nbf {
+    .none { .none }
+    .some(n) {
+      match seconds_to_instant(n) {
+        .some(t) { .some(t) }
+        .none { return .err(.malformed) }
+      }
+    }
+  }
+  parsed_aud: Option[Audience] = match payload.aud {
+    .none { .none }
+    .some(raw) {
+      match parse_audience(raw) {
+        .some(a) { .some(a) }
+        .none { return .err(.malformed) }
+      }
+    }
+  }
+
+  hmac_key = match key {
+    .hmac(k) {
+      if header.alg != "HS256" { return .err(.algorithm) }
+      k
+    }
+  }
+
+  if sig_bytes.size != 32 { return .err(.signature) }
+  mut given: [32]Byte = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  ]
+  loop i in 0..32 {
+    given[i] = sig_bytes[i]
+  }
+  signing_len = header_b64.size + 1 + payload_b64.size
+  if signing_len > token.bytes.size { return .err(.malformed) }
+  signing_input = token.bytes[..signing_len]
+  expected = hmac_sha256(hmac_key, signing_input)
+  if not same(expected, secret(given)) { return .err(.signature) }
+
+  current = now()
+  if not (current < expires) { return .err(.expired) }
+  match not_before {
+    .some(nb) {
+      if current < nb { return .err(.early) }
+    }
+    .none { }
+  }
+
+  match payload.iss {
+    .some(iss) {
+      if iss != issuer { return .err(.issuer) }
+    }
+    .none { return .err(.issuer) }
+  }
+
+  match parsed_aud {
+    .some(a) {
+      if not has_audience(a, audience) { return .err(.audience) }
+    }
+    .none { return .err(.audience) }
+  }
+
+  scopes = match payload.scope {
+    .some(s) { split_spaces(s) }
+    .none { [] }
+  }
+
+  .ok(Claims(subject: payload.sub, scopes: scopes, expires: expires, verified: true))
+}
