@@ -2,7 +2,12 @@
 type: specification
 title: OAuth
 description: std.oauth, with which a server is an OAuth resource server, as a Model Context Protocol server on the network is: it says which authorization server to use and lets in only a request with a token from it.
-status: planned
+status: built
+built:
+  - "`std.oauth`, written in Smith, with `oauth(issuer: ..., audience: ..., key: ...)` and `needs(scope)`"
+  - "`oauth` serves `GET /.well-known/oauth-protected-resource` (and the path-inserted RFC 9728 well-known URI when `audience` has a path) with status 200 and `application/json` Protected Resource Metadata naming `resource`, `authorization_servers`, and `bearer_methods_supported`"
+  - "`oauth` guards subsequent routes by verifying `Authorization: Bearer <token>` via `std.jwt.verify` against `key`, `issuer`, and `audience` under `<Time>`, answering 401 with `WWW-Authenticate: Bearer resource_metadata=\"...\"` (and `error=\"invalid_token\"` when a Bearer token was sent and rejected) without running guarded routes, and answering `std.http.Identity` with `Caller(subject, scopes)` when valid"
+  - "`needs(scope)` carries `std.http.Identity` (so writing it before a guard that answers `Identity` is refused at compile time), lets routes run when `caller().scopes` contains `scope`, and otherwise answers 403 with `WWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"...\"` (enriched with `resource_metadata=\"...\"` under `oauth`) without running the route"
 ---
 
 # OAuth
