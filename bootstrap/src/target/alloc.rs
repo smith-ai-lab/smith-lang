@@ -260,6 +260,40 @@ fn has_call_free_path(f: &Function) -> bool {
 /// Gives each value a home, offering every register when `every` says so, and
 /// otherwise only those a function with no value alive across a call is
 /// offered.
+/// Flat CSR storage for `keys` variable-length lists, backed by two vectors
+/// instead of one heap allocation per key.
+struct FlatLists<T> {
+    start: Vec<usize>,
+    items: Vec<T>,
+}
+
+impl<T: Copy> FlatLists<T> {
+    fn from_pairs(keys: usize, pairs: &[(usize, T)], fill: T) -> Self {
+        let mut start = vec![0usize; keys + 1];
+        for &(k, _) in pairs {
+            start[k + 1] += 1;
+        }
+        for k in 0..keys {
+            start[k + 1] += start[k];
+        }
+        let mut items = vec![fill; start[keys]];
+        let mut cursor = start.clone();
+        for &(k, v) in pairs {
+            items[cursor[k]] = v;
+            cursor[k] += 1;
+        }
+        Self { start, items }
+    }
+}
+
+impl<T> std::ops::Index<usize> for FlatLists<T> {
+    type Output = [T];
+
+    fn index(&self, key: usize) -> &[T] {
+        &self.items[self.start[key]..self.start[key + 1]]
+    }
+}
+
 fn allocate_offering(
     f: &Function,
     kinds: Kinds,
@@ -280,8 +314,8 @@ fn allocate_offering(
         total += block.instructions.len() + 2;
     }
     let mut defined_in = vec![NONE; values];
-    let mut uses: Vec<Vec<(usize, usize)>> = vec![Vec::new(); values];
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); blocks];
+    let mut use_pairs: Vec<(usize, (usize, usize))> = Vec::with_capacity(values * 2);
+    let mut pred_pairs: Vec<(usize, usize)> = Vec::with_capacity(blocks * 2);
     // The parameter each value is given to by a jump, preferring the deepest loop.
     let mut fed_to = vec![NONE; values];
     let mut fed_depth = vec![0u32; values];
@@ -303,7 +337,7 @@ fn allocate_offering(
             steps += operands.len() as u64;
             for v in &operands {
                 if !homeless[v.0] {
-                    uses[v.0].push((b, i + 1));
+                    use_pairs.push((v.0, (b, i + 1)));
                 }
             }
         }
@@ -312,11 +346,11 @@ fn allocate_offering(
         steps += operands.len() as u64;
         for v in &operands {
             if !homeless[v.0] {
-                uses[v.0].push((b, last));
+                use_pairs.push((v.0, (b, last)));
             }
         }
         for s in block.end.successors() {
-            preds[s].push(b);
+            pred_pairs.push((s, b));
             steps += 1;
         }
         for instruction in &block.instructions {
@@ -329,6 +363,10 @@ fn allocate_offering(
             note_passed(f, Offer::new(kinds), values, &mut passed_in);
         }
     }
+    let uses = FlatLists::from_pairs(values, &use_pairs, (0, 0));
+    drop(use_pairs);
+    let preds = FlatLists::from_pairs(blocks, &pred_pairs, 0);
+    drop(pred_pairs);
 
     let (order, reachable, has_back_edge) = reverse_postorder(&f.blocks);
     let loop_depth = loop_depths(f, &order[..reachable], &preds, has_back_edge);
@@ -368,7 +406,8 @@ fn allocate_offering(
             }
         }
     }
-    for (v, v_uses) in uses.iter().enumerate() {
+    for v in 0..values {
+        let v_uses = &uses[v];
         steps += v_uses.len() as u64;
         for &(b, _) in v_uses {
             add_access(v, loop_depth[b]);
@@ -415,8 +454,8 @@ fn allocate_offering(
 
     // Where each value is last read, and which are never read at all, at
     // each place.
-    let mut dying: Vec<Vec<Value>> = vec![Vec::new(); total];
-    let mut dead: Vec<Vec<Value>> = vec![Vec::new(); total];
+    let mut dying_pairs: Vec<(usize, Value)> = Vec::with_capacity(values);
+    let mut dead_pairs: Vec<(usize, Value)> = Vec::new();
     let mut alive = vec![false; values];
     for (b, block) in f.blocks.iter().enumerate() {
         steps += live_out[b].len() as u64;
@@ -429,7 +468,7 @@ fn allocate_offering(
         for &v in &operands {
             if !alive[v.0] && !homeless[v.0] {
                 alive[v.0] = true;
-                dying[base[b] + last].push(v);
+                dying_pairs.push((base[b] + last, v));
             }
         }
         for (i, instruction) in block.instructions.iter().enumerate().rev() {
@@ -441,7 +480,7 @@ fn allocate_offering(
                 if alive[r.0] {
                     alive[r.0] = false;
                 } else {
-                    dead[base[b] + i + 1].push(*r);
+                    dead_pairs.push((base[b] + i + 1, *r));
                 }
             }
             instruction.op.operands_into(&mut operands);
@@ -449,7 +488,7 @@ fn allocate_offering(
             for &v in &operands {
                 if !alive[v.0] && !homeless[v.0] {
                     alive[v.0] = true;
-                    dying[base[b] + i + 1].push(v);
+                    dying_pairs.push((base[b] + i + 1, v));
                 }
             }
         }
@@ -458,7 +497,7 @@ fn allocate_offering(
             if alive[p.0] {
                 alive[p.0] = false;
             } else {
-                dead[base[b]].push(*p);
+                dead_pairs.push((base[b], *p));
             }
         }
         steps += (live_in[b].len() + live_out[b].len()) as u64;
@@ -466,6 +505,10 @@ fn allocate_offering(
             alive[v.0] = false;
         }
     }
+    let dying = FlatLists::from_pairs(total, &dying_pairs, Value(0));
+    drop(dying_pairs);
+    let dead = FlatLists::from_pairs(total, &dead_pairs, Value(0));
+    drop(dead_pairs);
 
     let kinds_of: Vec<u8> = f.types.iter().map(|ty| kind(*ty) as u8).collect();
     let facts = Facts {
@@ -909,8 +952,8 @@ fn compute_call_saves(
 struct Facts<'a> {
     base: &'a [usize],
     live_in: &'a [Vec<Value>],
-    dying: &'a [Vec<Value>],
-    dead: &'a [Vec<Value>],
+    dying: &'a FlatLists<Value>,
+    dead: &'a FlatLists<Value>,
     last_use: &'a [usize],
     max_depth: &'a [u32],
     weight: &'a [u64],
@@ -1384,8 +1427,8 @@ fn coalesce_moves(
     kinds_of: &[u8],
     facts: &Facts,
     defined_in: &[usize],
-    uses: &[Vec<(usize, usize)>],
-    preds: &[Vec<usize>],
+    uses: &FlatLists<(usize, usize)>,
+    preds: &FlatLists<usize>,
     loop_depth: &[u32],
     passed_in: &[usize],
     spilled: &[bool],
@@ -1573,8 +1616,8 @@ fn can_recolour(
     f: &Function,
     facts: &Facts,
     defined_in: &[usize],
-    uses: &[Vec<(usize, usize)>],
-    preds: &[Vec<usize>],
+    uses: &FlatLists<(usize, usize)>,
+    preds: &FlatLists<usize>,
     spilled: &[bool],
     homeless: &[bool],
     register: &[usize],
@@ -1768,7 +1811,12 @@ fn reverse_postorder(blocks: &[crate::scalar::Block]) -> (Vec<usize>, usize, boo
 
 /// Natural loop nesting depth of each block. Returns all zeros immediately
 /// when the function has no back-edge.
-fn loop_depths(f: &Function, rpo: &[usize], preds: &[Vec<usize>], has_back_edge: bool) -> Vec<u32> {
+fn loop_depths(
+    f: &Function,
+    rpo: &[usize],
+    preds: &FlatLists<usize>,
+    has_back_edge: bool,
+) -> Vec<u32> {
     let blocks = f.blocks.len();
     let mut depth = vec![0u32; blocks];
     if !has_back_edge || rpo.is_empty() {

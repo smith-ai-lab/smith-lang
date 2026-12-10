@@ -18,7 +18,7 @@
 //!    and loop body, leaving a bottom-tested loop with zero unconditional jumps
 //!    on the hot back-edge.
 
-use std::collections::HashMap;
+use crate::hash::Map;
 
 use super::common::dominated;
 use super::graph::{self, jumps, jumps_mut};
@@ -194,21 +194,13 @@ pub(super) fn transform(f: &mut Function) -> bool {
     // Sort outermost-first so iterating in reverse visits innermost-first.
     loops.sort_by_key(|l| (dom_depth[l.header], rpo_pos[l.header]));
 
-    // Compute immediate enclosing loop for each loop.
+    // Compute immediate enclosing loop for each loop in O(sum |body|).
+    let mut block_loop: Vec<Option<usize>> = vec![None; orig_n];
     let mut parent_loop: Vec<Option<usize>> = vec![None; loops.len()];
-    let mut header_loop = vec![usize::MAX; orig_n];
     for (idx, l) in loops.iter().enumerate() {
-        header_loop[l.header] = idx;
-    }
-    for (idx, l) in loops.iter().enumerate() {
-        stamp += 1;
+        parent_loop[idx] = block_loop[l.header];
         for &b in &l.body {
-            loop_stamp[b] = stamp;
-        }
-        for (inner_idx, inner) in loops.iter().enumerate().skip(idx + 1) {
-            if loop_stamp[inner.header] == stamp {
-                parent_loop[inner_idx] = Some(idx);
-            }
+            block_loop[b] = Some(idx);
         }
     }
 
@@ -251,7 +243,7 @@ pub(super) fn transform(f: &mut Function) -> bool {
 
     // Scratch buffers reused across loops.
     let mut v_h: Vec<Value> = Vec::new();
-    let mut in_v_h: HashMap<Value, usize> = HashMap::new();
+    let mut in_v_h: Map<Value, usize> = Map::default();
     let mut body_needed: Vec<bool> = Vec::new();
     let mut exit_needed: Vec<bool> = Vec::new();
     let mut touched_blocks: Vec<usize> = Vec::new();

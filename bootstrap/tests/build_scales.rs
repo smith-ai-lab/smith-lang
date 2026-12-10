@@ -17,10 +17,16 @@ use crate::Test;
 use crate::counting::{Allocated, allocated};
 use crate::repeat;
 
-pub const ONCE: &[Test] = &[(
-    "every_stage_of_a_build_does_work_in_proportion_to_the_program_as_it_grows_a_hundred_times",
-    every_stage_of_a_build_does_work_in_proportion_to_the_program_as_it_grows_a_hundred_times,
-)];
+pub const ONCE: &[Test] = &[
+    (
+        "every_stage_of_a_build_does_work_in_proportion_to_the_program_as_it_grows_a_hundred_times",
+        every_stage_of_a_build_does_work_in_proportion_to_the_program_as_it_grows_a_hundred_times,
+    ),
+    (
+        "many_loops_in_one_function_scale_linearly_in_hoist_and_emit",
+        many_loops_in_one_function_scale_linearly_in_hoist_and_emit,
+    ),
+];
 
 /// How many copies of the lexer's functions each program is of.
 const COPIES: [usize; 3] = [1, 10, 100];
@@ -121,5 +127,64 @@ fn every_stage_of_a_build_does_work_in_proportion_to_the_program_as_it_grows_a_h
             2 * 1000 * (hundred - ten) / 90 <= 3 * 1000 * (ten - one) / 9,
             "checking compares {what} {one} times for 1, {ten} for 10, {hundred} for 100 copies"
         );
+    }
+}
+
+/// A single function containing `n` sequential counted early-exit byte loops,
+/// exercising both `hoist` (including `strength_reduce`) and `emit` (including
+/// `scalar::unroll`) as loop count grows inside one function.
+fn many_loops_program(n: usize) -> String {
+    let mut s = String::from(
+        "use std.console (Console, print)\n\nfn main() <Console, Alloc> {\n  xs: List[Byte] = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']\n  mut last: Nat = 0\n",
+    );
+    for _ in 0..n {
+        s.push_str("  loop i in 0..xs.size {\n    if xs[i] == 'g' {\n      last = i\n      break\n    }\n  }\n");
+    }
+    s.push_str("  print(\"{last}\")\n}\n");
+    s
+}
+
+/// When one function grows from 1 to 10 to 100 sequential counted loops,
+/// `hoist`, `remove`, and `emit` (which runs `scalar::unroll`) keep their
+/// per-loop allocation cost linear rather than O(loops * |function|).
+fn many_loops_in_one_function_scale_linearly_in_hoist_and_emit() {
+    let sizes: Vec<_> = COPIES
+        .iter()
+        .map(|&n| {
+            let source = many_loops_program(n);
+            let program = smith::lower(source.as_bytes()).expect("many_loops builds");
+            let program = scalar::inline(scalar::tail(program));
+            let program = scalar::trim(program);
+            let program = scalar::thread(program);
+            let program = scalar::fold(program);
+            let program = scalar::common(program);
+            let (program, hoist) = allocated(|| scalar::hoist(program));
+            let (program, remove) = allocated(|| scalar::remove(program));
+            let (_, emit) = allocated(|| Target::ALL[0].emit(&program));
+            [("hoist", hoist), ("remove", remove), ("emit", emit)]
+        })
+        .collect();
+    for (i, &(stage, _)) in sizes[0].iter().enumerate() {
+        let [one, ten, hundred] = [0, 1, 2].map(|s| sizes[s][i].1);
+        for (what, a, b, c) in [
+            ("times", one.calls, ten.calls, hundred.calls),
+            ("bytes", one.bytes, ten.bytes, hundred.bytes),
+        ] {
+            assert!(
+                c <= MOST * a,
+                "many_loops {stage} asks to allocate {what}: {a}, {b}, {c} for 1, 10, 100 loops"
+            );
+        }
+        if hundred.calls > one.calls {
+            let early = 1000 * ten.calls.saturating_sub(one.calls) / 9;
+            let late = 1000 * hundred.calls.saturating_sub(ten.calls) / 90;
+            assert!(
+                2 * late <= 3 * early,
+                "many_loops {stage} asks to allocate {} times for 1, {} for 10, {} for 100 loops",
+                one.calls,
+                ten.calls,
+                hundred.calls
+            );
+        }
     }
 }

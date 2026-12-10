@@ -476,11 +476,9 @@ fn emit(
     // function and changes the few that call themselves last.
     let program = timings.stage("inline", || scalar::inline(scalar::tail(program)));
     let program = timings.stage("trim", || scalar::trim(program));
-    let program = timings.stage("thread", || scalar::thread(program));
-    let program = timings.stage("fold", || scalar::fold(program));
-    let program = timings.stage("common", || scalar::common(program));
-    let program = timings.stage("hoist", || scalar::hoist(program));
-    let program = timings.stage("remove", || scalar::remove(program));
+    let program = scalar::optimize_per_function(program, |stage, elapsed| {
+        timings.record(stage, elapsed);
+    });
     Ok(timings.stage("emit", || {
         let uses_gpu = program.uses_gpu();
         let uses_window = program.uses_window();

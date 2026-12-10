@@ -100,6 +100,64 @@ pub fn passes(program: &Program) -> Program {
     })
 }
 
+/// Runs the five per-function optimization passes (`thread`, `fold`, `common`,
+/// `hoist`, `remove`) back-to-back on each function in turn so that each
+/// function stays hot in L1/L2 cache and shrinks before the next function is
+/// touched, reporting accumulated wall time per stage via `record`.
+pub fn optimize_per_function(
+    mut program: Program,
+    mut record: impl FnMut(&'static str, std::time::Duration),
+) -> Program {
+    use std::time::{Duration, Instant};
+    let mut t_thread = Duration::ZERO;
+    let mut t_fold = Duration::ZERO;
+    let mut t_common = Duration::ZERO;
+    let mut t_hoist = Duration::ZERO;
+    let mut t_remove = Duration::ZERO;
+
+    let mut data = lookup::DataPool::new(program.data);
+    for f in &mut program.functions {
+        let taken = std::mem::replace(
+            f,
+            Function {
+                types: Vec::new(),
+                results: Vec::new(),
+                blocks: Vec::new(),
+                cold: false,
+                name: String::new(),
+            },
+        );
+        let t0 = Instant::now();
+        let taken = thread::settled(taken);
+        let t1 = Instant::now();
+        let taken = fold::folded(taken);
+        let t2 = Instant::now();
+        let taken = common::shared(taken);
+        let t3 = Instant::now();
+        let taken = hoist::hoisted(taken);
+        let t4 = Instant::now();
+        let (taken, _) = remove::remove_fn(taken, &mut data);
+        let t5 = Instant::now();
+
+        t_thread += t1 - t0;
+        t_fold += t2 - t1;
+        t_common += t3 - t2;
+        t_hoist += t4 - t3;
+        t_remove += t5 - t4;
+        *f = taken;
+    }
+    record("thread", t_thread);
+    record("fold", t_fold);
+    record("common", t_common);
+    record("hoist", t_hoist);
+    record("remove", t_remove);
+    Program {
+        data: data.data,
+        functions: program.functions,
+        main: program.main,
+    }
+}
+
 /// How many bits an integer has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Bits {
@@ -1355,7 +1413,7 @@ pub struct Program {
 /// Bytes of the program's data, which a `Constant::Data` gives the address of,
 /// and the places among them that hold the address of a datum: a list of
 /// texts, whose every element holds the address of its text.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Datum {
     pub bytes: Vec<u8>,
     /// Each address the bytes hold: the place of the first of its 8 bytes,

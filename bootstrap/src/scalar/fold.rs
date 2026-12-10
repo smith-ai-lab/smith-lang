@@ -11,7 +11,7 @@
 //! comparison with its bit flipped chooses on the comparison, the other way
 //! round, so `a <= b` is the one comparison `b < a` that its branch reads.
 
-use std::collections::{HashMap, HashSet};
+use crate::hash::{Map as HashMap, Set as HashSet};
 
 use super::eval::{
     binary, bits_of, compare, divides_wrongly, float_binary, float_bits_of, float_compare,
@@ -56,7 +56,7 @@ pub(super) fn folded(mut f: Function) -> Function {
     let mut known: Vec<Option<u64>> = vec![None; f.types.len()];
     // The bits of each value that is a vector of constants, which a function with
     // no vector never fills.
-    let mut vector_known: Known = Known(HashMap::new());
+    let mut vector_known: Known = Known(HashMap::default());
     // What each value is read as from here on, once it is known to be
     // another value.
     let mut sub: Vec<Value> = (0..f.types.len()).map(Value).collect();
@@ -66,8 +66,8 @@ pub(super) fn folded(mut f: Function) -> Function {
     let mut walked = vec![false; n];
     // The comparisons, and the values that are one of them with its bit
     // flipped, by what they flip.
-    let mut compares: HashSet<Value> = HashSet::new();
-    let mut flips: HashMap<Value, Value> = HashMap::new();
+    let mut compares: HashSet<Value> = HashSet::default();
+    let mut flips: HashMap<Value, Value> = HashMap::default();
     for &b in &order {
         if b != 0 && into[b].is_empty() {
             continue;

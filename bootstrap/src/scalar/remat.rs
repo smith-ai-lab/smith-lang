@@ -1,10 +1,10 @@
 //! What a target does before it gives values their homes: every constant is
 //! made in each block that reads it.
 
-use std::collections::HashMap;
+use crate::hash::Map;
 
 use super::graph;
-use super::{Block, End, Function, Instruction, Op, Place, Type, Value};
+use super::{Block, Constant, End, Function, Instruction, Op, Place, Type, Value};
 
 /// The function with each constant made in every block that reads it, in
 /// place of one made where it is defined and kept in a register or in the
@@ -15,20 +15,34 @@ use super::{Block, End, Function, Instruction, Op, Place, Type, Value};
 /// program does.
 pub fn rematerialized(f: &Function) -> Function {
     let mut f = f.clone();
-    let mut constant: Vec<Option<(usize, Op)>> = vec![None; f.types.len()];
+    let orig_vals = f.types.len();
+    let orig_blocks = f.blocks.len();
+    let mut constant: Vec<Option<(usize, Constant)>> = vec![None; orig_vals];
+    let mut any_constant = false;
     for (b, block) in f.blocks.iter().enumerate() {
         for i in &block.instructions {
-            if let (Op::Constant(_), [r]) = (&i.op, &i.results[..]) {
-                constant[r.0] = Some((b, i.op.clone()));
+            if let (Op::Constant(c), [r]) = (&i.op, &i.results[..]) {
+                constant[r.0] = Some((b, *c));
+                any_constant = true;
             }
         }
     }
-    for b in 0..f.blocks.len() {
-        // The constants this block reads that another block makes, each made
-        // once at the start of the block.
-        let mut made: HashMap<(Op, Type), Value> = HashMap::new();
-        let mut first: Vec<Instruction> = Vec::new();
-        let mut local: HashMap<Value, Value> = HashMap::new();
+    if !any_constant {
+        return f;
+    }
+    let mut made: Map<(Constant, Type), Value> = Map::default();
+    let mut local: Map<Value, Value> = Map::default();
+    let mut here: Map<Value, Value> = Map::default();
+    let mut reads: Vec<Value> = Vec::new();
+    let mut args_buf: Vec<Value> = Vec::new();
+    let mut on_the_way: Vec<Block> = Vec::new();
+    let mut read_stamp: Vec<u32> = vec![0; orig_vals];
+    let mut stamp: u32 = 0;
+
+    for b in 0..orig_blocks {
+        made.clear();
+        local.clear();
+        on_the_way.clear();
         let mut block = std::mem::replace(
             &mut f.blocks[b],
             Block {
@@ -40,26 +54,34 @@ pub fn rematerialized(f: &Function) -> Function {
         // A constant that a choice only gives to the block it goes to is made
         // on the way there, in a block of its own, and not for the paths that
         // go the other way.
-        let mut on_the_way: Vec<Block> = Vec::new();
-        let read_by_instructions: std::collections::HashSet<Value> =
-            (block.instructions.iter().flat_map(|i| i.op.operands())).collect();
         if let End::Switch { on, jumps } = &mut block.end {
+            stamp += 1;
+            let cur = stamp;
+            for i in &block.instructions {
+                for v in i.op.operands() {
+                    if v.0 < orig_vals {
+                        read_stamp[v.0] = cur;
+                    }
+                }
+            }
             for j in jumps.iter_mut() {
-                let args = (j.args.iter())
-                    .filter(|v| {
-                        constant[v.0].as_ref().is_some_and(|(d, _)| *d != b)
-                            && **v != *on
-                            && !read_by_instructions.contains(v)
-                    })
-                    .copied()
-                    .collect::<Vec<_>>();
-                if args.is_empty() {
+                args_buf.clear();
+                for &v in &j.args {
+                    if v.0 < orig_vals
+                        && constant[v.0].is_some_and(|(d, _)| d != b)
+                        && v != *on
+                        && read_stamp[v.0] != cur
+                    {
+                        args_buf.push(v);
+                    }
+                }
+                if args_buf.is_empty() {
                     continue;
                 }
-                let mut here: HashMap<Value, Value> = HashMap::new();
-                let mut made_here = Vec::new();
-                for v in args {
-                    let Some((_, op)) = &constant[v.0] else {
+                here.clear();
+                let mut made_here = Vec::with_capacity(args_buf.len());
+                for &v in &args_buf {
+                    let Some((_, c)) = constant[v.0] else {
                         continue;
                     };
                     let ty = f.types[v.0];
@@ -67,7 +89,7 @@ pub fn rematerialized(f: &Function) -> Function {
                     let fresh = Value(f.types.len() - 1);
                     made_here.push(Instruction {
                         results: vec![fresh],
-                        op: op.clone(),
+                        op: Op::Constant(c),
                         at: Place::NONE,
                     });
                     here.insert(v, fresh);
@@ -86,45 +108,67 @@ pub fn rematerialized(f: &Function) -> Function {
                 j.args = Vec::new();
             }
         }
-        let reads = (block.instructions.iter().flat_map(|i| i.op.operands()))
-            .chain(block.end.operands())
-            .collect::<Vec<_>>();
-        for v in reads {
-            let Some((d, op)) = &constant[v.0] else {
-                continue;
-            };
-            if *d == b || local.contains_key(&v) {
-                continue;
+        reads.clear();
+        for i in &block.instructions {
+            for v in i.op.operands() {
+                if v.0 < orig_vals && constant[v.0].is_some_and(|(d, _)| d != b) {
+                    reads.push(v);
+                }
             }
-            let ty = f.types[v.0];
-            let fresh = *made.entry((op.clone(), ty)).or_insert_with(|| {
-                f.types.push(ty);
-                let fresh = Value(f.types.len() - 1);
-                first.push(Instruction {
-                    results: vec![fresh],
-                    op: op.clone(),
-                    at: Place::NONE,
+        }
+        for v in block.end.operands() {
+            if v.0 < orig_vals && constant[v.0].is_some_and(|(d, _)| d != b) {
+                reads.push(v);
+            }
+        }
+        if !reads.is_empty() {
+            let mut first: Vec<Instruction> = Vec::new();
+            for &v in &reads {
+                let Some((_, c)) = constant[v.0] else {
+                    continue;
+                };
+                if local.contains_key(&v) {
+                    continue;
+                }
+                let ty = f.types[v.0];
+                let fresh = *made.entry((c, ty)).or_insert_with(|| {
+                    f.types.push(ty);
+                    let fresh = Value(f.types.len() - 1);
+                    first.push(Instruction {
+                        results: vec![fresh],
+                        op: Op::Constant(c),
+                        at: Place::NONE,
+                    });
+                    fresh
                 });
-                fresh
-            });
-            local.insert(v, fresh);
+                local.insert(v, fresh);
+            }
+            if !local.is_empty() {
+                let by = |v: Value| local.get(&v).copied().unwrap_or(v);
+                for i in &mut block.instructions {
+                    i.op.rename(&by);
+                }
+                graph::rename_end(&mut block.end, &by);
+                if !first.is_empty() {
+                    first.append(&mut block.instructions);
+                    block.instructions = first;
+                }
+            }
         }
-        let by = |v: Value| local.get(&v).copied().unwrap_or(v);
-        for i in &mut block.instructions {
-            i.op.rename(&by);
-        }
-        graph::rename_end(&mut block.end, &by);
-        first.append(&mut block.instructions);
-        block.instructions = first;
         f.blocks[b] = block;
-        f.blocks.extend(on_the_way);
+        if !on_the_way.is_empty() {
+            f.blocks.append(&mut on_the_way);
+        }
     }
     // A constant that nothing reads now is not made.
     let mut read = vec![false; f.types.len()];
     for block in &f.blocks {
-        let reads =
-            (block.instructions.iter().flat_map(|i| i.op.operands())).chain(block.end.operands());
-        for v in reads {
+        for i in &block.instructions {
+            for v in i.op.operands() {
+                read[v.0] = true;
+            }
+        }
+        for v in block.end.operands() {
             read[v.0] = true;
         }
     }

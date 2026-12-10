@@ -16,7 +16,7 @@
 //! changed, when the jumps back only go to blocks that dominate the jump, as
 //! those of a loop do.
 
-use std::collections::HashMap;
+use crate::hash::Map;
 
 use super::eval::{bits_of, float_mask, mask};
 use super::graph::{self, jumps};
@@ -73,7 +73,7 @@ fn pure(op: &Op) -> bool {
 pub(super) fn shared(mut f: Function) -> Function {
     let children = dominated(&f);
     let mut sub: Vec<Value> = (0..f.types.len()).map(Value).collect();
-    let mut first: HashMap<(Op, Type), Value> = HashMap::new();
+    let mut first: Map<(Op, Type), Value> = Map::default();
     enum Step {
         Enter(usize),
         Leave(Vec<(Op, Type)>),
@@ -135,10 +135,21 @@ pub(super) fn dominated(f: &Function) -> Vec<Vec<usize>> {
     for (place, &b) in order.iter().enumerate() {
         at[b] = place;
     }
-    let mut into: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut into_start = vec![0usize; n + 1];
     for &b in &order {
         for j in jumps(&f.blocks[b].end) {
-            into[j.block].push(b);
+            into_start[j.block + 1] += 1;
+        }
+    }
+    for k in 0..n {
+        into_start[k + 1] += into_start[k];
+    }
+    let mut into_items = vec![0usize; into_start[n]];
+    let mut next = into_start.clone();
+    for &b in &order {
+        for j in jumps(&f.blocks[b].end) {
+            into_items[next[j.block]] = b;
+            next[j.block] += 1;
         }
     }
     let mut idom = vec![usize::MAX; n];
@@ -158,7 +169,10 @@ pub(super) fn dominated(f: &Function) -> Vec<Vec<usize>> {
     while changed {
         changed = false;
         for &b in &order[1..] {
-            let mut done = into[b].iter().copied().filter(|&p| idom[p] != usize::MAX);
+            let mut done = into_items[into_start[b]..into_start[b + 1]]
+                .iter()
+                .copied()
+                .filter(|&p| idom[p] != usize::MAX);
             let first = done.next().expect("a block that is reached has a way in");
             let new = done.fold(first, |a, p| meet(&idom, a, p));
             if idom[b] != new {

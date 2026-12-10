@@ -44,7 +44,7 @@ pub fn thread(program: Program) -> Program {
 /// block in the loop is a way in that does not pass the header, and when the
 /// jumps sent on make that of a function that had none, they are sent on again
 /// with the headers of loops left as they are.
-fn settled(f: Function) -> Function {
+pub(super) fn settled(f: Function) -> Function {
     if !is_structured(&f) {
         return threaded(f, false);
     }
