@@ -114,94 +114,231 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// FNV-1a 32-bit hash used to build compile-time open-addressed lookup tables
+/// for `std/` modules and exports with zero per-module pointer relocations.
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
 /// Holds the source of the standard library, which is the `.smith` files in
 /// `std/` at the root of the repository, inside the executable. The result is
-/// `std_modules.rs` in the build folder, a function that gives a module's
-/// source by its name, so that looking one up does not depend on how many
-/// there are, and one that is not looked up is never read.
+/// `std_modules.rs` in the build folder (plus contiguous UTF-8 blobs for names,
+/// sources, and export names), using pure-integer offset and hash tables so
+/// that no module adds a dynamic relocation, looking a module or export up is
+/// O(1), and an unimported module is never read.
 fn standard_library(root: &Path, numeric: &[Vec<String>]) {
+    assert!(
+        numeric.len() <= 31,
+        "STD_FLAGS uses bits 0..31 for numeric traits and bit 31 for Function"
+    );
     let std = root.join("..").join("std");
     println!("cargo:rerun-if-changed=../std");
     let mut modules: Vec<(String, PathBuf)> = Vec::new();
     collect_std_modules(&std, "", &mut modules);
     modules.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut out = String::from(
-        "/// The source of the module of the standard library with the name.\n\
-         fn library_source(module: &str) -> Option<&'static str> {\n    match module {\n",
-    );
-    for (name, file) in &modules {
-        writeln!(
-            out,
-            "        {name:?} => Some(include_str!({:?})),",
-            file.canonicalize().unwrap().display().to_string()
-        )
-        .unwrap();
-    }
-    out.push_str("        _ => None,\n    }\n}\n");
-    let names: Vec<String> = modules.iter().map(|(n, _)| format!("{n:?}")).collect();
-    writeln!(
-        out,
-        "\n/// The names of the modules of the standard library, in order.\n\
-         const LIBRARY_MODULES: &[&str] = &[{}];",
-        names.join(", ")
-    )
-    .unwrap();
-    // The names each module exports, so that a name used without an import
-    // is told which module to import it from without reading any module.
-    out.push_str(
-        "\n/// The names each module of the standard library exports: those of its items\n\
-         /// written with `pub`, and the functions of its traits.\n\
-         const STD_EXPORTS: &[(&str, &[&str])] = &[\n",
-    );
-    for (name, file) in &modules {
-        let exported = exports(&std::fs::read_to_string(file).unwrap());
-        writeln!(out, "    ({name:?}, &{exported:?}),").unwrap();
-    }
-    out.push_str("];\n");
-    // For each trait of numbers of the prelude, the modules that write its
-    // name or the name of one of its functions, so that a program that imports
-    // none of them reads no such trait.
-    out.push_str(
-        "\n/// For each trait of numbers of the prelude, the modules of the standard\n\
-         /// library that write its name or one of its functions' names.\n\
-         const NUMERIC_USERS: &[&[&str]] = &[\n",
-    );
+
     let texts: Vec<String> = modules
         .iter()
         .map(|(_, f)| std::fs::read_to_string(f).unwrap())
         .collect();
-    for names in numeric {
-        let users: Vec<&str> = modules
-            .iter()
-            .zip(&texts)
-            .filter(|(_, text)| {
-                text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                    .any(|word| names.iter().any(|n| n == word))
-            })
-            .map(|((name, _), _)| name.as_str())
-            .collect();
-        writeln!(out, "    &{users:?},").unwrap();
+
+    // Pack all module names and sources into two contiguous UTF-8 blobs with
+    // pure u32 offset tuples so there are zero per-module pointer relocations.
+    let mut names_blob = String::new();
+    let mut sources_blob = String::new();
+    let mut entries: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(modules.len());
+    for ((name, _), text) in modules.iter().zip(&texts) {
+        let ns = u32::try_from(names_blob.len()).unwrap();
+        names_blob.push_str(name);
+        let ne = u32::try_from(names_blob.len()).unwrap();
+        let ss = u32::try_from(sources_blob.len()).unwrap();
+        sources_blob.push_str(text);
+        let se = u32::try_from(sources_blob.len()).unwrap();
+        entries.push((ns, ne, ss, se));
     }
-    out.push_str("];\n");
-    // The modules that write the name of the trait `Function`, which ask that
-    // a function of the program be given one.
-    let users: Vec<&str> = modules
-        .iter()
-        .zip(&texts)
-        .filter(|(_, text)| {
-            text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .any(|word| word == "Function")
-        })
-        .map(|((name, _), _)| name.as_str())
-        .collect();
+
+    // Open-addressed FNV-1a table mapping module name -> index in STD_MODULES.
+    let mod_cap = (modules.len().max(1) * 2).next_power_of_two();
+    let mod_mask = mod_cap - 1;
+    let mut mod_table = vec![u32::MAX; mod_cap];
+    for (idx, (name, _)) in modules.iter().enumerate() {
+        let mut slot = (fnv1a_32(name.as_bytes()) as usize) & mod_mask;
+        while mod_table[slot] != u32::MAX {
+            slot = (slot + 1) & mod_mask;
+        }
+        mod_table[slot] = u32::try_from(idx).unwrap();
+    }
+
+    // Pack all unique exported names -> first owning module index into a
+    // contiguous blob + pure-integer hash table for O(1) `std_home` lookup.
+    let mut export_names_blob = String::new();
+    let mut export_entries: Vec<(u32, u32, u32)> = Vec::new();
+    let mut seen_exports = std::collections::HashSet::new();
+    for (idx, text) in texts.iter().enumerate() {
+        for exported in exports(text) {
+            if seen_exports.insert(exported.clone()) {
+                let es = u32::try_from(export_names_blob.len()).unwrap();
+                export_names_blob.push_str(&exported);
+                let ee = u32::try_from(export_names_blob.len()).unwrap();
+                export_entries.push((es, ee, u32::try_from(idx).unwrap()));
+            }
+        }
+    }
+    let exp_cap = (export_entries.len().max(1) * 2).next_power_of_two();
+    let exp_mask = exp_cap - 1;
+    let mut exp_table = vec![u32::MAX; exp_cap];
+    for (entry_idx, &(es, ee, _)) in export_entries.iter().enumerate() {
+        let name = &export_names_blob[es as usize..ee as usize];
+        let mut slot = (fnv1a_32(name.as_bytes()) as usize) & exp_mask;
+        while exp_table[slot] != u32::MAX {
+            slot = (slot + 1) & exp_mask;
+        }
+        exp_table[slot] = u32::try_from(entry_idx).unwrap();
+    }
+
+    // Per-module bitflags: bit i = uses prelude numeric trait i; bit 31 = writes `Function`.
+    let mut flags: Vec<u32> = vec![0; modules.len()];
+    for (idx, text) in texts.iter().enumerate() {
+        let mut mask = 0u32;
+        for word in text.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+            if word == "Function" {
+                mask |= 1u32 << 31;
+            }
+            for (i, trait_names) in numeric.iter().enumerate() {
+                if (mask & (1u32 << i)) == 0 && trait_names.iter().any(|n| n == word) {
+                    mask |= 1u32 << i;
+                }
+            }
+        }
+        flags[idx] = mask;
+    }
+
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out_dir.join("std_names.txt"), &names_blob).unwrap();
+    std::fs::write(out_dir.join("std_sources.txt"), &sources_blob).unwrap();
+    std::fs::write(out_dir.join("std_export_names.txt"), &export_names_blob).unwrap();
+
+    let mut out = String::new();
     writeln!(
         out,
-        "\n/// The modules of the standard library that write `Function`.\n\
-         const FUNCTION_USERS: &[&str] = &{users:?};"
+        "const STD_NAMES: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/std_names.txt\"));\n\
+         const STD_SOURCES: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/std_sources.txt\"));\n\
+         const STD_EXPORT_NAMES: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/std_export_names.txt\"));\n\
+         const STD_MODULE_COUNT: usize = {};\n\
+         const STD_FLAG_FUNCTION: u32 = 1 << 31;\n",
+        modules.len()
     )
     .unwrap();
-    let dest = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("std_modules.rs");
-    std::fs::write(dest, out).unwrap();
+
+    out.push_str("const STD_MODULES: &[(u32, u32, u32, u32)] = &[\n");
+    for (ns, ne, ss, se) in &entries {
+        writeln!(out, "    ({ns}, {ne}, {ss}, {se}),").unwrap();
+    }
+    out.push_str("];\n\n");
+
+    out.push_str("const STD_MODULE_TABLE: &[u32] = &[\n");
+    for chunk in mod_table.chunks(16) {
+        out.push_str("    ");
+        for &v in chunk {
+            write!(out, "{v}, ").unwrap();
+        }
+        out.push('\n');
+    }
+    out.push_str("];\n\n");
+
+    out.push_str("const STD_EXPORT_ENTRIES: &[(u32, u32, u32)] = &[\n");
+    for (es, ee, mod_idx) in &export_entries {
+        writeln!(out, "    ({es}, {ee}, {mod_idx}),").unwrap();
+    }
+    out.push_str("];\n\n");
+
+    out.push_str("const STD_EXPORT_TABLE: &[u32] = &[\n");
+    for chunk in exp_table.chunks(16) {
+        out.push_str("    ");
+        for &v in chunk {
+            write!(out, "{v}, ").unwrap();
+        }
+        out.push('\n');
+    }
+    out.push_str("];\n\n");
+
+    out.push_str("const STD_FLAGS: &[u32] = &[\n");
+    for chunk in flags.chunks(16) {
+        out.push_str("    ");
+        for &v in chunk {
+            write!(out, "{v}, ").unwrap();
+        }
+        out.push('\n');
+    }
+    out.push_str("];\n\n");
+
+    out.push_str(
+        "fn fnv1a_32(bytes: &[u8]) -> u32 {\n\
+             let mut h: u32 = 0x811c_9dc5;\n\
+             for &b in bytes {\n\
+                 h ^= u32::from(b);\n\
+                 h = h.wrapping_mul(0x0100_0193);\n\
+             }\n\
+             h\n\
+         }\n\n\
+         /// The name of the standard library module at `idx`.\n\
+         fn library_name(idx: usize) -> &'static str {\n\
+             let (ns, ne, _, _) = STD_MODULES[idx];\n\
+             &STD_NAMES[ns as usize..ne as usize]\n\
+         }\n\n\
+         /// The source of the standard library module at `idx`.\n\
+         fn library_source_at(idx: usize) -> &'static str {\n\
+             let (_, _, ss, se) = STD_MODULES[idx];\n\
+             &STD_SOURCES[ss as usize..se as usize]\n\
+         }\n\n\
+         /// The names of the modules of the standard library, in order.\n\
+         fn library_names() -> impl Iterator<Item = &'static str> {\n\
+             (0..STD_MODULE_COUNT).map(library_name)\n\
+         }\n\n\
+         /// The index of the standard library module with `module` (without `std.`), in O(1).\n\
+         fn library_index(module: &str) -> Option<usize> {\n\
+             let mask = STD_MODULE_TABLE.len() - 1;\n\
+             let mut slot = (fnv1a_32(module.as_bytes()) as usize) & mask;\n\
+             loop {\n\
+                 let idx = STD_MODULE_TABLE[slot];\n\
+                 if idx == u32::MAX {\n\
+                     return None;\n\
+                 }\n\
+                 let idx = idx as usize;\n\
+                 if library_name(idx) == module {\n\
+                     return Some(idx);\n\
+                 }\n\
+                 slot = (slot + 1) & mask;\n\
+             }\n\
+         }\n\n\
+         /// The source of the module of the standard library with the name, in O(1).\n\
+         fn library_source(module: &str) -> Option<&'static str> {\n\
+             library_index(module).map(library_source_at)\n\
+         }\n\n\
+         /// The first module of the standard library that exports `name`, in O(1).\n\
+         fn library_export_home(name: &str) -> Option<&'static str> {\n\
+             let mask = STD_EXPORT_TABLE.len() - 1;\n\
+             let mut slot = (fnv1a_32(name.as_bytes()) as usize) & mask;\n\
+             loop {\n\
+                 let entry_idx = STD_EXPORT_TABLE[slot];\n\
+                 if entry_idx == u32::MAX {\n\
+                     return None;\n\
+                 }\n\
+                 let (ns, ne, mod_idx) = STD_EXPORT_ENTRIES[entry_idx as usize];\n\
+                 if &STD_EXPORT_NAMES[ns as usize..ne as usize] == name {\n\
+                     return Some(library_name(mod_idx as usize));\n\
+                 }\n\
+                 slot = (slot + 1) & mask;\n\
+             }\n\
+         }\n",
+    );
+
+    std::fs::write(out_dir.join("std_modules.rs"), out).unwrap();
 }
 
 /// Recursively collects `.smith` modules under `dir`, skipping `std/prelude.smith`,

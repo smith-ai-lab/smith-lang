@@ -52,7 +52,7 @@ fn private_field(def: &crate::parser::Struct, field: &str, at: Pos) -> Error {
         ));
     }
     // The module that defines the struct writes the function in its source.
-    let gives = LIBRARY_MODULES.iter().find_map(|m| {
+    let gives = library_names().find_map(|m| {
         let source = library_text(m);
         if !source.contains(&format!("pub struct {name} {{")) {
             return None;
