@@ -1,0 +1,34 @@
+use std.console (Console, print)
+
+enum Cat[T] {
+  cat: T
+  dog: ((T, T), Option[str])
+}
+
+struct Pet {
+  name: (Option[str], Cat[str], Cat[str])
+}
+
+impl Repr[Pet] {
+  fn repr(value: Pet) -> str <Alloc> { "" }
+}
+
+struct Bag[T] {
+  name: (Cat[T], Cat[T])
+}
+
+fn shown[T: Fmt](x: T) -> str <Alloc> { "{x}" }
+
+fn written[T: Repr](x: T) -> str <Alloc> { Repr.repr(x) }
+
+fn main() <Console, Alloc> {
+  v0: Bag[Bag[str]] = Bag(name: (.cat(Bag(name: (.cat("	"), .dog((("\n", "hello"), .some("")))))), .cat(Bag(name: (.cat(""), .cat(""))))))
+  print("{v0}")
+  print(shown(v0))
+  v1: Bag[Cat[str]] = Bag(name: (.dog(((.dog((("🙂", ""), .some("a"))), .dog((("", ""), .none))), .some("\}"))), .dog(((.cat("\}"), .cat("")), .none))))
+  print(shown(v1))
+  print(written(v1))
+  v2: Cat[Pet] = .dog(((Pet(name: (.none, .dog((("\\", "!@#$%^&*()hello"), .none)), .cat("\n!@#$%^&*()"))), Pet(name: (.some(""), .dog((("é\n", "\t"), .some("\\"))), .cat("")))), .some("")))
+  print("{v2}")
+  print(Repr.repr(v2))
+}

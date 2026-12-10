@@ -29,6 +29,7 @@ thread_local! {
     static STEPS: Cell<u64> = const { Cell::new(0) };
     static PROOFS: Cell<u64> = const { Cell::new(0) };
     static ALLOC_STEPS: Cell<u64> = const { Cell::new(0) };
+    static TRAIT_SEARCHES: Cell<u64> = const { Cell::new(0) };
 }
 
 /// A part of the compiler took this many steps.
@@ -61,6 +62,16 @@ pub(crate) fn proof() {
 /// that asks.
 pub fn proofs() -> u64 {
     PROOFS.get()
+}
+
+/// The checker searched for a trait implementation (a cache miss).
+pub(crate) fn trait_search() {
+    TRAIT_SEARCHES.set(TRAIT_SEARCHES.get() + 1);
+}
+
+/// How many uncached trait implementation searches this thread has performed.
+pub fn trait_searches() -> u64 {
+    TRAIT_SEARCHES.get()
 }
 
 /// Inlining moved or copied a block of this many parameters and instructions

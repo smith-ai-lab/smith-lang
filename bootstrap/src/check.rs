@@ -1151,6 +1151,17 @@ impl Ty {
         *self == Ty::Unknown || self.args().iter().any(Ty::unknown)
     }
 
+    /// Whether this type holds no `Param`, `Flex`, or `Unknown`.
+    fn is_ground(&self) -> bool {
+        !matches!(self, Ty::Param(_) | Ty::Flex(_) | Ty::Unknown)
+            && self.args().iter().all(Ty::is_ground)
+    }
+
+    /// Whether this type holds a `Flex` or `Unknown`.
+    fn has_flex_or_unknown(&self) -> bool {
+        matches!(self, Ty::Flex(_) | Ty::Unknown) || self.args().iter().any(Ty::has_flex_or_unknown)
+    }
+
     fn mentions(&self, p: usize) -> bool {
         match self {
             Ty::Param(i) => *i == p,
@@ -1249,6 +1260,9 @@ fn use_at(pos: Pos) {
 /// Whether one of two types is an undecided whole number and the other asks
 /// of it a whole number type or another undecided one, which is noted.
 fn flex_pair(a: &Ty, b: &Ty) -> bool {
+    if !matches!(a, Ty::Flex(_)) && !matches!(b, Ty::Flex(_)) {
+        return false;
+    }
     USES.with(|u| {
         let mut u = u.borrow_mut();
         let at = u.at.unwrap_or(Pos::START);
@@ -1434,6 +1448,57 @@ impl Signature {
     }
 }
 
+/// Outer type constructor of a trait implementation's first non-`out` argument,
+/// used to index `Defs::impls_of[k]` and avoid scanning unrelated impls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ImplHead {
+    Text,
+    Int,
+    Float,
+    Struct(usize),
+    Enum(usize),
+    Tuple,
+    List,
+    Slice,
+    Array,
+    Matrix,
+    Fn,
+    Named,
+    Nothing,
+    Proof,
+}
+
+fn impl_head(ty: &Ty) -> Option<ImplHead> {
+    match ty {
+        Ty::Text => Some(ImplHead::Text),
+        Ty::Int(_) => Some(ImplHead::Int),
+        Ty::Float(_) => Some(ImplHead::Float),
+        Ty::Struct(s, _) => Some(ImplHead::Struct(*s)),
+        Ty::Enum(e, _) => Some(ImplHead::Enum(*e)),
+        Ty::Tuple(_) => Some(ImplHead::Tuple),
+        Ty::List(_) => Some(ImplHead::List),
+        Ty::Slice(_) => Some(ImplHead::Slice),
+        Ty::Array(_, _) => Some(ImplHead::Array),
+        Ty::Matrix(_, _) => Some(ImplHead::Matrix),
+        Ty::Fn(_) => Some(ImplHead::Fn),
+        Ty::Named(_) => Some(ImplHead::Named),
+        Ty::Nothing => Some(ImplHead::Nothing),
+        Ty::Proof => Some(ImplHead::Proof),
+        Ty::Param(_) | Ty::Flex(_) | Ty::Unknown => None,
+    }
+}
+
+/// Chosen implementations of one trait, indexed by the head constructor of its
+/// first non-`out` parameter while preserving ascending source order.
+#[derive(Default)]
+struct ImplIndex {
+    first_in: Option<usize>,
+    by_head: Map<ImplHead, Vec<usize>>,
+    wildcard: Vec<usize>,
+}
+
+type OwnershipCache = RefCell<Map<(usize, Ty), Result<(), Option<usize>>>>;
+
 /// The definitions of a file, by name, and what is known of each before
 /// any body is checked.
 struct Defs<'a> {
@@ -1519,6 +1584,18 @@ struct Defs<'a> {
     impls: Vec<Option<ImplInfo>>,
     /// The implementations of each trait, in the order they are written.
     impls_of: Vec<Vec<usize>>,
+    /// Chosen implementations of each trait, indexed by head type constructor.
+    impl_index: Vec<ImplIndex>,
+    /// Set once `impls` (`chosen`) and `impl_index` are finalized, enabling
+    /// `find_cache` and indexed impl lookup.
+    cache_ready: bool,
+    /// Memoized results of `Defs::find` for ground queries `(trait, non_out_types)`
+    /// that do not depend on `Scope` or an active recursion cycle.
+    find_cache: RefCell<Map<(usize, Vec<Ty>), Found>>,
+    /// Memoized results of `ownership::has` for ground types `(COPY|DISCARD, ty)`.
+    ownership_cache: OwnershipCache,
+    /// Memoized results of `effects_with_and_try::is_comptime_immutable`.
+    comptime_immutable_cache: RefCell<Map<Ty, bool>>,
     /// The prelude's `Fmt`, `Repr`, and `Eq`, which a type is given
     /// automatically, by their places in the file's traits.
     fmt: usize,
@@ -4444,6 +4521,11 @@ fn build_defs<'a>(
             .collect(),
         impls: Vec::new(),
         impls_of: vec![Vec::new(); file.traits.len()],
+        impl_index: Vec::new(),
+        cache_ready: false,
+        find_cache: RefCell::new(Map::default()),
+        ownership_cache: RefCell::new(Map::default()),
+        comptime_immutable_cache: RefCell::new(Map::default()),
         fmt: prelude_item(file, Kind::Trait, "Fmt"),
         repr: prelude_item(file, Kind::Trait, "Repr"),
         eq: prelude_item(file, Kind::Trait, "Eq"),
@@ -4632,6 +4714,33 @@ fn build_defs<'a>(
             }
         }
     }
+    defs.impl_index = (0..file.traits.len())
+        .map(|k| {
+            let first_in = defs.outs[k].iter().position(|out| !*out);
+            let mut idx = ImplIndex {
+                first_in,
+                by_head: Map::default(),
+                wildcard: Vec::new(),
+            };
+            for &i in &defs.impls_of[k] {
+                let Some(info) = &defs.impls[i] else {
+                    continue;
+                };
+                if !info.chosen {
+                    continue;
+                }
+                match first_in
+                    .and_then(|pos| info.args.get(pos))
+                    .and_then(impl_head)
+                {
+                    Some(head) => idx.by_head.entry(head).or_default().push(i),
+                    None => idx.wildcard.push(i),
+                }
+            }
+            idx
+        })
+        .collect();
+    defs.cache_ready = true;
     settle_top_values(&mut defs);
     settle_env_types(&mut defs);
     defs

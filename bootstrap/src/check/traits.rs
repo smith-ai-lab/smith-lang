@@ -208,6 +208,7 @@ pub(super) enum By {
 }
 
 /// What looking for an implementation found.
+#[derive(Clone)]
 pub(super) enum Found {
     /// The types of the trait, `out` ones included, and what implements
     /// it.
@@ -727,6 +728,39 @@ pub(super) fn trait_function(t: &Trait, name: &str) -> Option<usize> {
     t.functions
         .iter()
         .position(|f| written_name(&f.name) == name)
+}
+
+/// Merges two sorted slices of impl indices in ascending source order without
+/// allocating.
+struct MergeIndices<'a> {
+    a: &'a [usize],
+    b: &'a [usize],
+}
+
+impl Iterator for MergeIndices<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        match (self.a.first(), self.b.first()) {
+            (Some(&x), Some(&y)) if x <= y => {
+                self.a = &self.a[1..];
+                Some(x)
+            }
+            (Some(_), Some(&y)) => {
+                self.b = &self.b[1..];
+                Some(y)
+            }
+            (Some(&x), None) => {
+                self.a = &self.a[1..];
+                Some(x)
+            }
+            (None, Some(&y)) => {
+                self.b = &self.b[1..];
+                Some(y)
+            }
+            (None, None) => None,
+        }
+    }
 }
 
 impl<'a> Defs<'a> {
@@ -1373,6 +1407,68 @@ impl<'a> Defs<'a> {
         scope: &Scope,
         stack: &mut Vec<(usize, Vec<Ty>)>,
     ) -> Found {
+        let mut local = Map::default();
+        let mut hit_cycle = false;
+        self.find_in(k, types, scope, stack, &mut local, &mut hit_cycle)
+    }
+
+    fn scope_has_ground_req(&self, scope: &Scope) -> bool {
+        scope.requires.iter().any(|r| {
+            r.types
+                .iter()
+                .zip(&self.outs[r.of])
+                .filter(|(_, out)| !**out)
+                .all(|(t, _)| t.is_ground())
+        })
+    }
+
+    fn candidate_impls(&self, k: usize, types: &[Ty]) -> MergeIndices<'_> {
+        if !self.cache_ready {
+            return MergeIndices {
+                a: &self.impls_of[k],
+                b: &[],
+            };
+        }
+        let idx = &self.impl_index[k];
+        match idx.first_in.and_then(|pos| types.get(pos)) {
+            Some(t) => match impl_head(t) {
+                Some(head) => MergeIndices {
+                    a: idx.by_head.get(&head).map(Vec::as_slice).unwrap_or(&[]),
+                    b: &idx.wildcard,
+                },
+                None if matches!(t, Ty::Flex(_)) => MergeIndices {
+                    a: idx
+                        .by_head
+                        .get(&ImplHead::Int)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                    b: &idx.wildcard,
+                },
+                None if matches!(t, Ty::Param(_)) => MergeIndices {
+                    a: &idx.wildcard,
+                    b: &[],
+                },
+                None => MergeIndices {
+                    a: &self.impls_of[k],
+                    b: &[],
+                },
+            },
+            None => MergeIndices {
+                a: &self.impls_of[k],
+                b: &[],
+            },
+        }
+    }
+
+    fn find_in(
+        &self,
+        k: usize,
+        types: &[Ty],
+        scope: &Scope,
+        stack: &mut Vec<(usize, Vec<Ty>)>,
+        local: &mut Map<(usize, Vec<Ty>), Found>,
+        hit_cycle: &mut bool,
+    ) -> Found {
         let outs = &self.outs[k];
         let given: Vec<Ty> = (types.iter().zip(outs))
             .filter(|(_, out)| !**out)
@@ -1394,7 +1490,20 @@ impl<'a> Defs<'a> {
             }
         }
         let key = (k, given);
+        let ground = key.1.iter().all(Ty::is_ground);
+        let use_global = self.cache_ready
+            && ground
+            && (scope.requires.is_empty() || !self.scope_has_ground_req(scope));
+        let use_local = !use_global && !key.1.iter().any(Ty::has_flex_or_unknown);
+        if use_global {
+            if let Some(cached) = self.find_cache.borrow().get(&key) {
+                return cached.clone();
+            }
+        } else if use_local && let Some(cached) = local.get(&key) {
+            return cached.clone();
+        }
         if stack.contains(&key) {
+            *hit_cycle = true;
             // A type that holds itself through a `List` is given a trait when
             // its parts are, itself among them, as the trait is a function
             // that calls itself.
@@ -1404,24 +1513,42 @@ impl<'a> Defs<'a> {
             };
         }
         if stack.len() >= 256 {
+            *hit_cycle = true;
             return Found::No;
         }
         stack.push(key);
-        let found = self.find_impl(k, types, scope, stack);
-        stack.pop();
+        let mut child_cycle = false;
+        let found = self.find_impl_in(k, types, scope, stack, local, &mut child_cycle);
+        let key = stack.pop().expect("pushed");
+        if child_cycle && !stack.is_empty() {
+            *hit_cycle = true;
+        } else {
+            let out_independent =
+                !self.outs[k].contains(&true) || !matches!(found, Found::Yes(_, By::Given));
+            if out_independent {
+                if use_global {
+                    self.find_cache.borrow_mut().insert(key, found.clone());
+                } else if use_local {
+                    local.insert(key, found.clone());
+                }
+            }
+        }
         found
     }
 
-    fn find_impl(
+    fn find_impl_in(
         &self,
         k: usize,
         types: &[Ty],
         scope: &Scope,
         stack: &mut Vec<(usize, Vec<Ty>)>,
+        local: &mut Map<(usize, Vec<Ty>), Found>,
+        hit_cycle: &mut bool,
     ) -> Found {
+        crate::work::trait_search();
         let allow_hold = k != self.wrapping;
         let mut found: Vec<(usize, Vec<Ty>, Vec<Ty>)> = Vec::new();
-        'impls: for &i in &self.impls_of[k] {
+        'impls: for i in self.candidate_impls(k, types) {
             let Some(info) = &self.impls[i] else {
                 continue;
             };
@@ -1450,7 +1577,7 @@ impl<'a> Defs<'a> {
                         if (req_types.iter().zip(outs)).any(|(t, out)| !out && t.unknown()) {
                             continue;
                         }
-                        match self.find(r.of, &req_types, scope, stack) {
+                        match self.find_in(r.of, &req_types, scope, stack, local, hit_cycle) {
                             Found::Yes(all, _) => {
                                 for (pattern, found_ty) in r.types.iter().zip(&all) {
                                     if widen_pattern(pattern, found_ty, &mut sol, &[]) {
@@ -1492,7 +1619,7 @@ impl<'a> Defs<'a> {
             let sol: Vec<Ty> = sol.into_iter().map(|t| t.expect("solved")).collect();
             for r in &info.scope.requires {
                 let needed: Vec<Ty> = r.types.iter().map(|t| t.subst(&sol)).collect();
-                match self.meets_requirement(r, &needed, scope, stack) {
+                match self.meets_requirement_in(r, &needed, scope, stack, local, hit_cycle) {
                     Found::Yes(..) => {}
                     Found::No => continue 'impls,
                     other => return other,
@@ -1592,12 +1719,13 @@ impl<'a> Defs<'a> {
                     other => other.clone(),
                 })
                 .collect();
-            if let Found::Yes(_, by) = self.find_impl(k, &sized, scope, stack) {
+            if let Found::Yes(_, by) = self.find_impl_in(k, &sized, scope, stack, local, hit_cycle)
+            {
                 return Found::Yes(types.to_vec(), by);
             }
         }
         match self.given_parts(k, types) {
-            Some(parts) => self.given(k, types, &parts, scope, stack),
+            Some(parts) => self.given_in(k, types, &parts, scope, stack, local, hit_cycle),
             None => Found::No,
         }
     }
@@ -1905,22 +2033,25 @@ impl<'a> Defs<'a> {
     /// The implementation of trait `k` given to `types`, whose parts are
     /// `parts`: it is given when each part has it, and, for `Fmt`, which
     /// writes what `Repr` writes, when the type has `Repr`.
-    pub(super) fn given(
+    #[allow(clippy::too_many_arguments)]
+    fn given_in(
         &self,
         k: usize,
         types: &[Ty],
         parts: &[Ty],
         scope: &Scope,
         stack: &mut Vec<(usize, Vec<Ty>)>,
+        local: &mut Map<(usize, Vec<Ty>), Found>,
+        hit_cycle: &mut bool,
     ) -> Found {
         for part in parts {
-            match self.meets(k, part, scope, stack) {
+            match self.meets_in(k, part, scope, stack, local, hit_cycle) {
                 Found::Yes(..) => {}
                 other => return other,
             }
         }
         if k == self.fmt {
-            match self.meets(self.repr, &types[0], scope, stack) {
+            match self.meets_in(self.repr, &types[0], scope, stack, local, hit_cycle) {
                 Found::Yes(..) => {}
                 other => return other,
             }
@@ -2381,6 +2512,25 @@ impl<'a> Defs<'a> {
         self.meets_types(k, &vec![t.clone(); self.outs[k].len()], scope, stack)
     }
 
+    fn meets_in(
+        &self,
+        k: usize,
+        t: &Ty,
+        scope: &Scope,
+        stack: &mut Vec<(usize, Vec<Ty>)>,
+        local: &mut Map<(usize, Vec<Ty>), Found>,
+        hit_cycle: &mut bool,
+    ) -> Found {
+        self.meets_types_in(
+            k,
+            &vec![t.clone(); self.outs[k].len()],
+            scope,
+            stack,
+            local,
+            hit_cycle,
+        )
+    }
+
     /// Whether `types` meet the requirement `requires Trait[types]`, checking
     /// only non-`out` positions.
     pub(super) fn meets_types(
@@ -2390,8 +2540,22 @@ impl<'a> Defs<'a> {
         scope: &Scope,
         stack: &mut Vec<(usize, Vec<Ty>)>,
     ) -> Found {
+        let mut local = Map::default();
+        let mut hit_cycle = false;
+        self.meets_types_in(k, types, scope, stack, &mut local, &mut hit_cycle)
+    }
+
+    fn meets_types_in(
+        &self,
+        k: usize,
+        types: &[Ty],
+        scope: &Scope,
+        stack: &mut Vec<(usize, Vec<Ty>)>,
+        local: &mut Map<(usize, Vec<Ty>), Found>,
+        hit_cycle: &mut bool,
+    ) -> Found {
         let allow_hold = k != self.wrapping;
-        match self.find(k, types, scope, stack) {
+        match self.find_in(k, types, scope, stack, local, hit_cycle) {
             // The types that are `out` follow from the others, so they are not
             // compared: a bound that names one type leaves them as that type.
             Found::Yes(all, by) => {
@@ -2441,8 +2605,22 @@ impl<'a> Defs<'a> {
         scope: &Scope,
         stack: &mut Vec<(usize, Vec<Ty>)>,
     ) -> Found {
+        let mut local = Map::default();
+        let mut hit_cycle = false;
+        self.meets_requirement_in(r, types, scope, stack, &mut local, &mut hit_cycle)
+    }
+
+    fn meets_requirement_in(
+        &self,
+        r: &Requirement,
+        types: &[Ty],
+        scope: &Scope,
+        stack: &mut Vec<(usize, Vec<Ty>)>,
+        local: &mut Map<(usize, Vec<Ty>), Found>,
+        hit_cycle: &mut bool,
+    ) -> Found {
         let allow_hold = r.of != self.wrapping;
-        match self.find(r.of, types, scope, stack) {
+        match self.find_in(r.of, types, scope, stack, local, hit_cycle) {
             Found::Yes(all, by) => {
                 let same = (all.iter().zip(types).zip(&self.outs[r.of]))
                     .enumerate()
