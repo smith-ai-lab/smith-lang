@@ -1,6 +1,7 @@
-//! `std.jwt`: `verify` for HS256, giving the claims of a token only when its
-//! encoding, JSON, algorithm, signature, time window, issuer, and audience are
-//! all right, with constant-time signature comparison and unforgeable `Claims`.
+//! `std.jwt`: `verify` for HS256 and ES256 (P-256 JWK / JWK Set), giving the
+//! claims of a token only when its encoding, JSON, algorithm, key, signature,
+//! time window, issuer, and audience are all right, with constant-time HMAC
+//! comparison and unforgeable `Claims`.
 
 use std::collections::HashSet;
 
@@ -32,6 +33,14 @@ pub const ONCE: &[Test] = &[
     (
         "jwt_claims_cannot_be_constructed_or_mutated_outside_module",
         jwt_claims_cannot_be_constructed_or_mutated_outside_module,
+    ),
+    (
+        "jwt_es256_valid_token_verifies_under_custom_time_handler",
+        jwt_es256_valid_token_verifies_under_custom_time_handler,
+    ),
+    (
+        "jwt_es256_tampering_and_bad_jwk_give_exact_error_and_no_claims",
+        jwt_es256_tampering_and_bad_jwk_give_exact_error_and_no_claims,
     ),
 ];
 
@@ -323,6 +332,7 @@ fn fixed_time[T](at: Instant, body: fn() -> T <Time>) -> T {{
 fn tag(e: JwtError) -> str {{
   match e {{
     .malformed {{ "malformed" }}
+    .key {{ "key" }}
     .algorithm {{ "algorithm" }}
     .signature {{ "signature" }}
     .expired {{ "expired" }}
@@ -686,5 +696,444 @@ fn main() <Time, Alloc> {
             !errors.is_empty(),
             "expected at least one error for `{label}`"
         );
+    }
+}
+
+const P256_N: [u64; 4] = [
+    0xf3b9cac2fc632551,
+    0xbce6faada7179e84,
+    0xffffffffffffffff,
+    0xffffffff00000000,
+];
+
+// (P256_N + 1) / 2 = 2^(-1) mod n
+const P256_INV_2: [u64; 4] = [
+    0x79dce5617e3192a9,
+    0xde737d56d38bcf42,
+    0x7fffffffffffffff,
+    0x7fffffff80000000,
+];
+
+// x(2 * G) on P-256 (fixed test nonce k = 2)
+const P256_K2_R_HEX: &str = "7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978";
+
+// RFC 6979 A.2.5 P-256 test key pair
+const ES256_KEY1_D: &str = "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721";
+const ES256_KEY1_X: &str = "60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6";
+const ES256_KEY1_Y: &str = "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299";
+
+// Generator G (d = 1) P-256 test key pair
+const ES256_KEY2_D: &str = "0000000000000000000000000000000000000000000000000000000000000001";
+const ES256_KEY2_X: &str = "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296";
+const ES256_KEY2_Y: &str = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
+
+fn be32_to_limbs(bytes: &[u8]) -> [u64; 4] {
+    assert_eq!(bytes.len(), 32);
+    [
+        u64::from_be_bytes(bytes[24..32].try_into().unwrap()),
+        u64::from_be_bytes(bytes[16..24].try_into().unwrap()),
+        u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
+        u64::from_be_bytes(bytes[0..8].try_into().unwrap()),
+    ]
+}
+
+fn limbs_to_be32(limbs: [u64; 4]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[0..8].copy_from_slice(&limbs[3].to_be_bytes());
+    out[8..16].copy_from_slice(&limbs[2].to_be_bytes());
+    out[16..24].copy_from_slice(&limbs[1].to_be_bytes());
+    out[24..32].copy_from_slice(&limbs[0].to_be_bytes());
+    out
+}
+
+fn ge_limbs(a: [u64; 4], b: [u64; 4]) -> bool {
+    for i in (0..4).rev() {
+        if a[i] != b[i] {
+            return a[i] > b[i];
+        }
+    }
+    true
+}
+
+fn sub_limbs(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    let mut borrow = 0u128;
+    for i in 0..4 {
+        let av = a[i] as u128;
+        let bv = b[i] as u128 + borrow;
+        if av >= bv {
+            out[i] = (av - bv) as u64;
+            borrow = 0;
+        } else {
+            out[i] = ((1u128 << 64) + av - bv) as u64;
+            borrow = 1;
+        }
+    }
+    out
+}
+
+fn add_mod_n(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let s = a[i] as u128 + b[i] as u128 + carry;
+        out[i] = s as u64;
+        carry = s >> 64;
+    }
+    if carry != 0 || ge_limbs(out, P256_N) {
+        sub_limbs(out, P256_N)
+    } else {
+        out
+    }
+}
+
+fn mul_mod_n(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut acc = [0u64; 4];
+    let mut base = a;
+    for limb in b {
+        for bit in 0..64 {
+            if (limb >> bit) & 1 == 1 {
+                acc = add_mod_n(acc, base);
+            }
+            base = add_mod_n(base, base);
+        }
+    }
+    acc
+}
+
+fn es256_raw_sig(signing_input: &[u8], d_hex: &str) -> [u8; 64] {
+    let r = be32_to_limbs(&unhex(P256_K2_R_HEX));
+    let d = be32_to_limbs(&unhex(d_hex));
+    let mut z = be32_to_limbs(&unhex(&sha256::hex(signing_input)));
+    if ge_limbs(z, P256_N) {
+        z = sub_limbs(z, P256_N);
+    }
+    let s = mul_mod_n(add_mod_n(z, mul_mod_n(r, d)), P256_INV_2);
+    let mut sig = [0u8; 64];
+    sig[..32].copy_from_slice(&limbs_to_be32(r));
+    sig[32..].copy_from_slice(&limbs_to_be32(s));
+    sig
+}
+
+fn sign_es256_token(header: &str, payload: &str, d_hex: &str) -> String {
+    let h = base64url_encode(header.as_bytes());
+    let p = base64url_encode(payload.as_bytes());
+    let signing_input = format!("{h}.{p}");
+    let sig = es256_raw_sig(signing_input.as_bytes(), d_hex);
+    format!("{signing_input}.{}", base64url_encode(&sig))
+}
+
+fn p256_jwk(x_hex: &str, y_hex: &str, kid: Option<&str>, use_val: Option<&str>) -> String {
+    let x = base64url_encode(&unhex(x_hex));
+    let y = base64url_encode(&unhex(y_hex));
+    let mut parts = vec![
+        "\"kty\":\"EC\"".to_string(),
+        "\"crv\":\"P-256\"".to_string(),
+        format!("\"x\":\"{x}\""),
+        format!("\"y\":\"{y}\""),
+    ];
+    if let Some(u) = use_val {
+        parts.push(format!("\"use\":\"{u}\""));
+    }
+    if let Some(k) = kid {
+        parts.push(format!("\"kid\":\"{k}\""));
+    }
+    format!("{{{}}}", parts.join(","))
+}
+
+/// Valid ES256 tokens signed with test P-256 keys verify under a custom `Time`
+/// handler to their exact `subject`, `scopes`, and `expires`, both with a
+/// single JWK and with a JWK Set selected by `kid`.
+fn jwt_es256_valid_token_verifies_under_custom_time_handler() {
+    let jwk1 = p256_jwk(ES256_KEY1_X, ES256_KEY1_Y, Some("key-1"), Some("sig"));
+    let jwk2 = p256_jwk(ES256_KEY2_X, ES256_KEY2_Y, Some("key-2"), None);
+    let rsa_sibling = r#"{"kty":"RSA","kid":"rsa-0","n":"AQAB","e":"AQAB"}"#;
+    let jwks = format!(r#"{{"keys":[{rsa_sibling},{jwk1},{jwk2}]}}"#);
+
+    let tok_single = sign_es256_token(
+        r#"{"alg":"ES256","typ":"JWT","kid":"key-1"}"#,
+        r#"{"sub":"ec-user-1","iss":"https://login.example.com","aud":"https://notes.example.com","exp":1700003600,"nbf":1700000000,"scope":"notes:read notes:write"}"#,
+        ES256_KEY1_D,
+    );
+    let tok_jwks = sign_es256_token(
+        r#"{"alg":"ES256","kid":"key-2"}"#,
+        r#"{"sub":"ec-user-2","iss":"https://login.example.com","aud":["https://other.example.com","https://notes.example.com"],"exp":1700007200}"#,
+        ES256_KEY2_D,
+    );
+
+    let source = format!(
+        r#"use std.console (Console, print)
+use std.jwt (Claims, JwtError, Key, verify)
+use std.time (Instant, Time, instant, since_1970)
+
+fn fixed_time[T](at: Instant, body: fn() -> T <Time>) -> T {{
+  Time(now: {{ at }}, sleep: {{ span -> }}, body: body)
+}}
+
+fn show(res: Result[Claims, JwtError]) <Console, Alloc> {{
+  match res {{
+    .ok(c) {{
+      print("ok:{{c.subject}}:{{c.scopes.size}}:{{since_1970(c.expires)}}")
+      loop s in c.scopes {{
+        print("scope:{{s}}")
+      }}
+    }}
+    .err(e) {{
+      print("err:{{e}}")
+    }}
+  }}
+}}
+
+fn main() <Console, Alloc> {{
+  with fixed_time(instant(1700000000000))
+  show(verify({tok_single}, Key.jwk({jwk1}), issuer: "https://login.example.com", audience: "https://notes.example.com"))
+  show(verify({tok_jwks}, Key.jwk({jwks}), issuer: "https://login.example.com", audience: "https://notes.example.com"))
+}}
+"#,
+        tok_single = smith_string_literal(&tok_single),
+        jwk1 = smith_string_literal(&jwk1),
+        tok_jwks = smith_string_literal(&tok_jwks),
+        jwks = smith_string_literal(&jwks),
+    );
+
+    assert_eq!(
+        run_output(&source),
+        "ok:ec-user-1:2:1700003600000\n\
+         scope:notes:read\n\
+         scope:notes:write\n\
+         ok:ec-user-2:0:1700007200000\n"
+    );
+}
+
+/// Every single-change tampering on an ES256 token, algorithm confusion in
+/// either direction, unknown `kid`, invalid JWK (`kty`, `crv`, `use`, `alg`,
+/// off-curve point), or bad claims returns the exact `JwtError` and no claims.
+fn jwt_es256_tampering_and_bad_jwk_give_exact_error_and_no_claims() {
+    let valid_jwk = p256_jwk(ES256_KEY1_X, ES256_KEY1_Y, Some("key-1"), Some("sig"));
+    let jwk_no_kid = p256_jwk(ES256_KEY1_X, ES256_KEY1_Y, None, Some("sig"));
+    let jwks = format!(r#"{{"keys":[{valid_jwk}]}}"#);
+
+    let valid_header = r#"{"alg":"ES256","typ":"JWT","kid":"key-1"}"#;
+    let valid_payload = r#"{"sub":"ec-user-1","iss":"https://login.example.com","aud":"https://notes.example.com","exp":1700003600,"nbf":1700000000,"scope":"notes:read"}"#;
+    let valid_token = sign_es256_token(valid_header, valid_payload, ES256_KEY1_D);
+    let parts: Vec<&str> = valid_token.split('.').collect();
+
+    // 1. Flip one byte in the 64-byte ES256 signature.
+    let mut bad_sig = es256_raw_sig(format!("{}.{}", parts[0], parts[1]).as_bytes(), ES256_KEY1_D);
+    bad_sig[31] ^= 0x01;
+    let sig_flip = format!("{}.{}.{}", parts[0], parts[1], base64url_encode(&bad_sig));
+    let sig_short = format!(
+        "{}.{}.{}",
+        parts[0],
+        parts[1],
+        base64url_encode(&bad_sig[..32])
+    );
+
+    // 2. Algorithm confusion: HS256 token signed with the JWK bytes as HMAC
+    //    secret, verified with Key.jwk -> .algorithm; and valid ES256 token
+    //    verified with Key.hmac(secret(jwk.bytes)) -> .algorithm.
+    let hs256_with_jwk_secret = sign_token(
+        r#"{"alg":"HS256","typ":"JWT","kid":"key-1"}"#,
+        valid_payload,
+        valid_jwk.as_bytes(),
+    );
+    let alg_none = sign_es256_token(r#"{"alg":"none","kid":"key-1"}"#, valid_payload, ES256_KEY1_D);
+
+    // 3. Unknown `kid` against single JWK, keyless JWK, and JWKS.
+    let unknown_kid_tok = sign_es256_token(
+        r#"{"alg":"ES256","kid":"missing-kid"}"#,
+        valid_payload,
+        ES256_KEY1_D,
+    );
+
+    // 4. Invalid JWKs: wrong kty, wrong crv, use != "sig", wrong alg, off-curve point, bad JSON.
+    let rsa_jwk = r#"{"kty":"RSA","kid":"key-1","use":"sig","n":"AQAB","e":"AQAB"}"#.to_string();
+    let p384_jwk = format!(
+        r#"{{"kty":"EC","crv":"P-384","kid":"key-1","use":"sig","x":"{}","y":"{}"}}"#,
+        base64url_encode(&unhex(ES256_KEY1_X)),
+        base64url_encode(&unhex(ES256_KEY1_Y)),
+    );
+    let use_enc_jwk = p256_jwk(ES256_KEY1_X, ES256_KEY1_Y, Some("key-1"), Some("enc"));
+    let wrong_alg_jwk = format!(
+        r#"{{"kty":"EC","crv":"P-256","kid":"key-1","use":"sig","alg":"RS256","x":"{}","y":"{}"}}"#,
+        base64url_encode(&unhex(ES256_KEY1_X)),
+        base64url_encode(&unhex(ES256_KEY1_Y)),
+    );
+    let mut off_curve_y = unhex(ES256_KEY1_Y);
+    off_curve_y[31] ^= 0x01;
+    let off_curve_jwk = format!(
+        r#"{{"kty":"EC","crv":"P-256","kid":"key-1","use":"sig","x":"{}","y":"{}"}}"#,
+        base64url_encode(&unhex(ES256_KEY1_X)),
+        base64url_encode(&off_curve_y),
+    );
+    let malformed_jwk = "{not valid json".to_string();
+
+    // 5. Claims failures on validly signed ES256 tokens.
+    let wrong_iss = sign_es256_token(
+        valid_header,
+        r#"{"sub":"ec-user-1","iss":"https://evil.example.com","aud":"https://notes.example.com","exp":1700003600}"#,
+        ES256_KEY1_D,
+    );
+    let wrong_aud = sign_es256_token(
+        valid_header,
+        r#"{"sub":"ec-user-1","iss":"https://login.example.com","aud":"https://other.example.com","exp":1700003600}"#,
+        ES256_KEY1_D,
+    );
+    let expired = sign_es256_token(
+        valid_header,
+        r#"{"sub":"ec-user-1","iss":"https://login.example.com","aud":"https://notes.example.com","exp":1699999999}"#,
+        ES256_KEY1_D,
+    );
+    let early = sign_es256_token(
+        valid_header,
+        r#"{"sub":"ec-user-1","iss":"https://login.example.com","aud":"https://notes.example.com","exp":1700003600,"nbf":1700000001}"#,
+        ES256_KEY1_D,
+    );
+
+    // Fast cases that fail before P-256 scalar multiplication.
+    let fast_cases: Vec<(&str, &str, String, &str)> = vec![
+        (
+            "alg_hs256_with_jwk",
+            &hs256_with_jwk_secret,
+            format!("Key.jwk({})", smith_string_literal(&valid_jwk)),
+            "algorithm",
+        ),
+        (
+            "alg_es256_with_hmac",
+            &valid_token,
+            format!("Key.hmac(secret({}.bytes))", smith_string_literal(&valid_jwk)),
+            "algorithm",
+        ),
+        (
+            "alg_none_with_jwk",
+            &alg_none,
+            format!("Key.jwk({})", smith_string_literal(&valid_jwk)),
+            "algorithm",
+        ),
+        (
+            "kid_missing_single",
+            &unknown_kid_tok,
+            format!("Key.jwk({})", smith_string_literal(&valid_jwk)),
+            "key",
+        ),
+        (
+            "kid_missing_keyless",
+            &unknown_kid_tok,
+            format!("Key.jwk({})", smith_string_literal(&jwk_no_kid)),
+            "key",
+        ),
+        (
+            "kid_missing_jwks",
+            &unknown_kid_tok,
+            format!("Key.jwk({})", smith_string_literal(&jwks)),
+            "key",
+        ),
+        (
+            "jwk_kty_rsa",
+            &valid_token,
+            format!("Key.jwk({})", smith_string_literal(&rsa_jwk)),
+            "key",
+        ),
+        (
+            "jwk_crv_p384",
+            &valid_token,
+            format!("Key.jwk({})", smith_string_literal(&p384_jwk)),
+            "key",
+        ),
+        (
+            "jwk_use_enc",
+            &valid_token,
+            format!("Key.jwk({})", smith_string_literal(&use_enc_jwk)),
+            "key",
+        ),
+        (
+            "jwk_alg_rs256",
+            &valid_token,
+            format!("Key.jwk({})", smith_string_literal(&wrong_alg_jwk)),
+            "key",
+        ),
+        (
+            "jwk_off_curve",
+            &valid_token,
+            format!("Key.jwk({})", smith_string_literal(&off_curve_jwk)),
+            "key",
+        ),
+        (
+            "jwk_malformed",
+            &valid_token,
+            format!("Key.jwk({})", smith_string_literal(&malformed_jwk)),
+            "key",
+        ),
+        (
+            "sig_short",
+            &sig_short,
+            format!("Key.jwk({})", smith_string_literal(&valid_jwk)),
+            "signature",
+        ),
+    ];
+
+    let run_batch = |batch: &[(&str, &str, String, &str)]| {
+        let mut checks = String::new();
+        let mut expected = String::new();
+        for (name, tok, key_expr, err_name) in batch {
+            checks += &format!(
+                "  report({name}, verify({tok}, {key_expr}, issuer: \"https://login.example.com\", audience: \"https://notes.example.com\"))\n",
+                name = smith_string_literal(name),
+                tok = smith_string_literal(tok),
+            );
+            expected += &format!("{name}:{err_name}\n");
+        }
+        let source = format!(
+            r#"use std.console (Console, print)
+use std.jwt (Claims, JwtError, Key, verify)
+use std.secret (secret)
+use std.time (Instant, Time, instant)
+
+fn fixed_time[T](at: Instant, body: fn() -> T <Time>) -> T {{
+  Time(now: {{ at }}, sleep: {{ span -> }}, body: body)
+}}
+
+fn tag(e: JwtError) -> str {{
+  match e {{
+    .malformed {{ "malformed" }}
+    .key {{ "key" }}
+    .algorithm {{ "algorithm" }}
+    .signature {{ "signature" }}
+    .expired {{ "expired" }}
+    .early {{ "early" }}
+    .issuer {{ "issuer" }}
+    .audience {{ "audience" }}
+  }}
+}}
+
+fn report(name: str, res: Result[Claims, JwtError]) <Console, Alloc> {{
+  match res {{
+    .ok(_) {{ print("{{name}}:ok") }}
+    .err(e) {{ print("{{name}}:{{tag(e)}}") }}
+  }}
+}}
+
+fn main() <Console, Alloc> {{
+  with fixed_time(instant(1700000000000))
+{checks}}}
+"#
+        );
+        assert_eq!(run_output(&source), expected);
+    };
+
+    run_batch(&fast_cases);
+
+    // Cases that run P-256 signature verification: run in small chunks to stay
+    // well within the evaluator's block limit.
+    let key_expr = format!("Key.jwk({})", smith_string_literal(&valid_jwk));
+    let verify_cases: Vec<(&str, &str, String, &str)> = vec![
+        ("sig_flip", &sig_flip, key_expr.clone(), "signature"),
+        ("wrong_iss", &wrong_iss, key_expr.clone(), "issuer"),
+        ("wrong_aud", &wrong_aud, key_expr.clone(), "audience"),
+        ("expired", &expired, key_expr.clone(), "expired"),
+        ("early", &early, key_expr, "early"),
+    ];
+    for chunk in verify_cases.chunks(2) {
+        run_batch(chunk);
     }
 }
