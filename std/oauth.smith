@@ -1,10 +1,17 @@
-use std.http (Caller, HeadersOnly, Identity, Response, Routing, WithBody, answered, asked_of, caller, fits, fits_path)
+use std.base64 (decode_url, encode_url)
+use std.bits (bit_or, bit_xor)
+use std.deserialize (ReadError)
+use std.entropy (Entropy, fill)
+use std.http (Caller, HeadersOnly, Identity, Part, Response, Routing, WithBody, answered, asked_of, caller, fits, fits_path, query_parts)
 use std.int (saturating_add)
+use std.json (from_json)
 use std.jwt (Key, verify)
 use std.list (freeze, push)
-use std.message (HeaderName, HeaderValue, check_value, header_name, json)
+use std.message (HeaderName, HeaderValue, check_value, header_name, header_value, json)
+use std.secret (Secret, is_zero, reveal, secret)
+use std.sha2 (sha256)
 use std.text (from_utf8)
-use std.time (Time)
+use std.time (Instant, Time, after, instant, ms, now, since_1970)
 
 // The RFC 9728 Protected Resource Metadata document served at
 // `/.well-known/oauth-protected-resource`.
@@ -358,5 +365,1124 @@ pub fn needs[T](
       answered: fn(r) { answered(r) },
       body: body,
     )
+  }
+}
+
+// ---------------------------------------------------------------------------
+// OAuth 2.1 / MCP Authorization Server
+// ---------------------------------------------------------------------------
+
+// The RFC 8414 Authorization Server Metadata document served at
+// `/.well-known/oauth-authorization-server`.
+struct AuthorizationServerMetadata {
+  issuer: str
+  authorization_endpoint: str
+  token_endpoint: str
+  registration_endpoint: str
+  response_types_supported: List[str]
+  grant_types_supported: List[str]
+  code_challenge_methods_supported: List[str]
+  token_endpoint_auth_methods_supported: List[str]
+}
+
+// An RFC 6749 error body. Contains only the standard error code and never
+// echoes back any input, secret, code, or token.
+struct OAuthError {
+  error: str
+}
+
+// RFC 7591 dynamic client registration request payload.
+struct RegisterRequest {
+  redirect_uris: List[str]
+  client_name: Option[str] = .none
+  grant_types: Option[List[str]] = .none
+  response_types: Option[List[str]] = .none
+  token_endpoint_auth_method: Option[str] = .none
+}
+
+// Client Metadata Document payload (URL-based `client_id`).
+struct ClientMetadataDocument {
+  client_id: str
+  redirect_uris: List[str]
+  client_name: Option[str] = .none
+  grant_types: Option[List[str]] = .none
+  response_types: Option[List[str]] = .none
+  token_endpoint_auth_method: Option[str] = .none
+}
+
+// Response returned by RFC 7591 `POST /register` and `register_client_metadata`.
+pub struct RegisteredClient {
+  pub client_id: str
+  pub client_name: str
+  pub redirect_uris: List[str]
+  pub grant_types: List[str]
+  pub response_types: List[str]
+  pub token_endpoint_auth_method: str
+}
+
+// OAuth 2.1 token endpoint success response.
+struct TokenResponse {
+  access_token: str
+  token_type: str
+  expires_in: u64
+  refresh_token: str
+  scope: str
+}
+
+// Details of an authorization request handed to the program's sign-in and
+// approval function.
+pub struct AuthRequest {
+  pub client_id: str
+  pub client_name: str
+  pub redirect_uri: str
+  pub resource: str
+  pub scopes: List[str]
+  pub state: Option[str]
+}
+
+// What the program's sign-in and approval function returns when the person
+// approves the client's request.
+pub struct Approval {
+  pub subject: str
+  pub scopes: List[str]
+}
+
+struct ClientRecord {
+  client_id: str
+  client_name: str
+  redirect_uris: List[str]
+}
+
+struct CodeRecord {
+  hash: Secret[[32]Byte]
+  client_id: str
+  redirect_uri: str
+  code_challenge: str
+  resource: str
+  subject: str
+  scope: str
+  expires_at: Instant
+  used: bool
+  grant_id: Option[Nat]
+}
+
+struct GrantRecord {
+  id: Nat
+  client_id: str
+  subject: str
+  scope: str
+  resource: str
+  active_access_hash: Secret[[32]Byte]
+  access_expires_at: Instant
+  active_refresh_hash: Secret[[32]Byte]
+  refresh_expires_at: Instant
+  revoked: bool
+}
+
+struct UsedRefresh {
+  grant_id: Nat
+  hash: Secret[[32]Byte]
+}
+
+// State of an OAuth 2.1 authorization server: registered clients, single-use
+// hashed authorization codes, and hashed token grants with refresh rotation.
+// Every field is private so tokens and codes remain opaque and hashed.
+pub struct AuthServer {
+  issuer: str
+  resource: str
+  clients: List[ClientRecord]
+  codes: List[CodeRecord]
+  grants: List[GrantRecord]
+  used_refreshes: List[UsedRefresh]
+  code_ttl_ms: 0..4611686018427387904
+  access_ttl_ms: 0..4611686018427387904
+  refresh_ttl_ms: 0..4611686018427387904
+}
+
+// Creates a new OAuth 2.1 authorization server for `issuer` guarding `resource`.
+// Authorization codes live for 300 seconds, access tokens for 3600 seconds,
+// and refresh tokens for 30 days.
+pub fn auth_server(issuer: str, resource: str) -> AuthServer {
+  AuthServer(
+    issuer: issuer,
+    resource: resource,
+    clients: [],
+    codes: [],
+    grants: [],
+    used_refreshes: [],
+    code_ttl_ms: 300000,
+    access_ttl_ms: 3600000,
+    refresh_ttl_ms: 2592000000,
+  )
+}
+
+fn no_store_headers() -> List[(HeaderName, HeaderValue)] <Alloc> {
+  [(header_name("Cache-Control"), header_value("no-store"))]
+}
+
+fn oauth_error_400(code: str) -> Response <Alloc> {
+  Response.with_body(WithBody(
+    status: 400,
+    headers: no_store_headers(),
+    body: json(OAuthError(error: code)),
+  ))
+}
+
+fn trim_trailing_slash(s: str) -> str {
+  if s.size > 0 and s[s.size - 1] == '/' {
+    piece(s, 0, s.size - 1)
+  } else {
+    s
+  }
+}
+
+fn hash_token(token: str) -> Secret[[32]Byte] {
+  secret(sha256(token.bytes))
+}
+
+fn same_hash(a: Secret[[32]Byte], b: Secret[[32]Byte]) -> bool {
+  mut diff: Secret[Byte] = secret(0)
+  loop i in 0..32 {
+    diff = bit_or(diff, bit_xor(a[i], b[i]))
+  }
+  reveal(is_zero(diff))
+}
+
+fn random_base64url_32() -> str <Entropy, Alloc> {
+  mut raw: List[Byte] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  ]
+  fill(mut raw)
+  encode_url(freeze(take raw))
+}
+
+fn random_base64url_16() -> str <Entropy, Alloc> {
+  mut raw: List[Byte] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  fill(mut raw)
+  encode_url(freeze(take raw))
+}
+
+fn hex_val(b: Byte) -> Option[0..16] {
+  if b >= '0' and b <= '9' {
+    v: 0..16 = b - '0'
+    .some(v)
+  } else if b >= 'a' and b <= 'f' {
+    v: 0..16 = b - 'a' + 10
+    .some(v)
+  } else if b >= 'A' and b <= 'F' {
+    v: 0..16 = b - 'A' + 10
+    .some(v)
+  } else {
+    .none
+  }
+}
+
+fn hex_upper(n: 0..16) -> Byte {
+  if n < 10 { n + '0' } else { n - 10 + 'A' }
+}
+
+fn percent_decode(s: str) -> str <Alloc> {
+  mut made: List[Byte] = []
+  mut i: Nat = 0
+  loop step in 0..s.size {
+    if i >= s.size { break }
+    b = s[i]
+    if b == '+' {
+      push(mut made, ' ')
+      i = saturating_add(i, 1)
+    } else if b == '%' and i + 2 < s.size {
+      hi = hex_val(s[i + 1])
+      lo = hex_val(s[i + 2])
+      match hi {
+        .some(h) {
+          match lo {
+            .some(l) {
+              decoded: Byte = h * 16 + l
+              push(mut made, decoded)
+              i = saturating_add(i, 3)
+            }
+            .none {
+              push(mut made, b)
+              i = saturating_add(i, 1)
+            }
+          }
+        }
+        .none {
+          push(mut made, b)
+          i = saturating_add(i, 1)
+        }
+      }
+    } else {
+      push(mut made, b)
+      i = saturating_add(i, 1)
+    }
+  }
+  match from_utf8(freeze(take made)) {
+    .ok(t) { t }
+    .err(_) { "" }
+  }
+}
+
+fn is_unreserved(b: Byte) -> bool {
+  (b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z') or (b >= '0' and b <= '9') or b == '-' or b == '.' or b == '_' or b == '~'
+}
+
+fn percent_encode(s: str) -> str <Alloc> {
+  mut made: List[Byte] = []
+  loop i in 0..s.size {
+    b = s[i]
+    if is_unreserved(b) {
+      push(mut made, b)
+    } else {
+      push(mut made, '%')
+      hi: 0..16 = b / 16
+      lo: 0..16 = b % 16
+      push(mut made, hex_upper(hi))
+      push(mut made, hex_upper(lo))
+    }
+  }
+  match from_utf8(freeze(take made)) {
+    .ok(t) { t }
+    .err(_) { "" }
+  }
+}
+
+fn find_param(parts: List[Part], name: str) -> Option[str] <Alloc> {
+  mut found: Option[str] = Option.none
+  loop i in 0..parts.size {
+    p = parts[i]
+    if percent_decode(p.name) == name {
+      match found {
+        .some(_) { }
+        .none { found = Option.some(percent_decode(p.value)) }
+      }
+    }
+  }
+  found
+}
+
+fn split_spaces(s: str) -> List[str] <Alloc> {
+  mut words: List[str] = []
+  mut start: Nat = 0
+  mut in_word = false
+  loop i in 0..s.size {
+    if s[i] == ' ' {
+      if in_word {
+        push(mut words, piece(s, start, i))
+        in_word = false
+      }
+    } else if not in_word {
+      start = i
+      in_word = true
+    }
+  }
+  if in_word {
+    push(mut words, piece(s, start, s.size))
+  }
+  words
+}
+
+fn join_spaces(words: List[str]) -> str <Alloc> {
+  mut made = ""
+  loop i in 0..words.size {
+    w = words[i]
+    if i == 0 {
+      made = w
+    } else {
+      made = "{made} {w}"
+    }
+  }
+  made
+}
+
+fn copy_strings(xs: List[str]) -> List[str] <Alloc> {
+  mut made: List[str] = []
+  loop i in 0..xs.size {
+    push(mut made, xs[i])
+  }
+  made
+}
+
+fn is_valid_uri(uri: str) -> bool {
+  if uri.size == 0 { return false }
+  if not contains(uri, "://") { return false }
+  loop i in 0..uri.size {
+    b = uri[i]
+    if b <= 32 or b == 127 or b == '#' {
+      return false
+    }
+  }
+  true
+}
+
+fn is_valid_redirect_uris(uris: List[str]) -> bool {
+  if uris.size == 0 { return false }
+  loop i in 0..uris.size {
+    if not is_valid_uri(uris[i]) { return false }
+  }
+  true
+}
+
+fn valid_grant_types(gs: Option[List[str]]) -> bool {
+  match gs {
+    .none { true }
+    .some(list) {
+      if list.size == 0 { return false }
+      loop i in 0..list.size {
+        g = list[i]
+        if g != "authorization_code" and g != "refresh_token" {
+          return false
+        }
+      }
+      true
+    }
+  }
+}
+
+fn valid_response_types(rs: Option[List[str]]) -> bool {
+  match rs {
+    .none { true }
+    .some(list) {
+      if list.size == 0 { return false }
+      loop i in 0..list.size {
+        if list[i] != "code" {
+          return false
+        }
+      }
+      true
+    }
+  }
+}
+
+fn valid_auth_method(m: Option[str]) -> bool {
+  match m {
+    .none { true }
+    .some(v) { v == "none" }
+  }
+}
+
+fn find_client_index(clients: List[ClientRecord], client_id: str) -> Option[Nat] {
+  loop i in 0..clients.size {
+    if clients[i].client_id == client_id {
+      return Option.some(i)
+    }
+  }
+  Option.none
+}
+
+fn client_has_redirect(client: ClientRecord, redirect_uri: str) -> bool {
+  loop i in 0..client.redirect_uris.size {
+    if client.redirect_uris[i] == redirect_uri {
+      return true
+    }
+  }
+  false
+}
+
+fn is_valid_code_verifier(v: str) -> bool {
+  if v.size < 43 or v.size > 128 { return false }
+  loop i in 0..v.size {
+    if not is_unreserved(v[i]) { return false }
+  }
+  true
+}
+
+fn is_valid_s256_challenge(challenge: str) -> bool <Alloc> {
+  if challenge.size == 0 { return false }
+  match decode_url(challenge) {
+    .some(bytes) { bytes.size == 32 }
+    .none { false }
+  }
+}
+
+fn verify_pkce_s256(verifier: str, challenge: str) -> bool <Alloc> {
+  if not is_valid_code_verifier(verifier) { return false }
+  match decode_url(challenge) {
+    .none { false }
+    .some(decoded) {
+      if decoded.size != 32 { return false }
+      mut expected: [32]Byte = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      ]
+      loop i in 0..32 {
+        if i < decoded.size {
+          expected[i] = decoded[i]
+        }
+      }
+      computed = secret(sha256(verifier.bytes))
+      same_hash(computed, secret(expected))
+    }
+  }
+}
+
+fn expiry_after(base: Instant, ttl_ms: 0..4611686018427387904) -> Instant {
+  match after(base, ms(ttl_ms)) {
+    .some(t) { t }
+    .none { instant(4611686018427387903) }
+  }
+}
+
+fn revoke_grant_by_id(server: mut AuthServer, grant_id: Nat) {
+  loop i in 0..server.grants.size {
+    g = server.grants[i]
+    if g.id == grant_id {
+      server.grants[i] = GrantRecord(
+        id: g.id,
+        client_id: g.client_id,
+        subject: g.subject,
+        scope: g.scope,
+        resource: g.resource,
+        active_access_hash: g.active_access_hash,
+        access_expires_at: g.access_expires_at,
+        active_refresh_hash: g.active_refresh_hash,
+        refresh_expires_at: g.refresh_expires_at,
+        revoked: true,
+      )
+    }
+  }
+}
+
+// Registers a client from its URL-based Client Metadata Document JSON.
+// Validates that `client_id_url` is an `https://` URL with a path, matches
+// `client_id` in the document, declares at least one valid redirect URI, and
+// uses `token_endpoint_auth_method: "none"` (or omits it).
+pub fn register_client_metadata(
+  server: mut AuthServer,
+  client_id_url: str,
+  document_json: str,
+) -> Result[RegisteredClient, str] <Alloc> {
+  if not starts_with(client_id_url, "https://") or not is_valid_uri(client_id_url) {
+    return .err("invalid_client_metadata")
+  }
+  (origin, path) = split_origin_and_path(client_id_url)
+  if origin.size <= 8 or path.size <= 1 {
+    return .err("invalid_client_metadata")
+  }
+  parsed: Result[ClientMetadataDocument, ReadError] = from_json(document_json)
+  doc = match parsed {
+    .ok(d) { d }
+    .err(_) { return .err("invalid_client_metadata") }
+  }
+  if doc.client_id != client_id_url {
+    return .err("invalid_client_metadata")
+  }
+  if not is_valid_redirect_uris(doc.redirect_uris) {
+    return .err("invalid_redirect_uri")
+  }
+  if not valid_auth_method(doc.token_endpoint_auth_method) or not valid_grant_types(doc.grant_types) or not valid_response_types(doc.response_types) {
+    return .err("invalid_client_metadata")
+  }
+  name = match doc.client_name {
+    .some(n) { n }
+    .none { "" }
+  }
+  uris_for_store = copy_strings(doc.redirect_uris)
+  uris_for_reply = copy_strings(doc.redirect_uris)
+  rec = ClientRecord(
+    client_id: client_id_url,
+    client_name: name,
+    redirect_uris: uris_for_store,
+  )
+  match find_client_index(server.clients, client_id_url) {
+    .some(idx) {
+      if idx < server.clients.size {
+        server.clients[idx] = rec
+      }
+    }
+    .none {
+      push(mut server.clients, take rec)
+    }
+  }
+  .ok(RegisteredClient(
+    client_id: client_id_url,
+    client_name: name,
+    redirect_uris: uris_for_reply,
+    grant_types: ["authorization_code", "refresh_token"],
+    response_types: ["code"],
+    token_endpoint_auth_method: "none",
+  ))
+}
+
+fn handle_register(server: mut AuthServer, body: str) -> Response <Entropy, Alloc> {
+  parsed: Result[RegisterRequest, ReadError] = from_json(body)
+  req = match parsed {
+    .ok(r) { r }
+    .err(_) { return oauth_error_400("invalid_client_metadata") }
+  }
+  if not is_valid_redirect_uris(req.redirect_uris) {
+    return oauth_error_400("invalid_redirect_uri")
+  }
+  if not valid_auth_method(req.token_endpoint_auth_method) or not valid_grant_types(req.grant_types) or not valid_response_types(req.response_types) {
+    return oauth_error_400("invalid_client_metadata")
+  }
+  cid = random_base64url_16()
+  name = match req.client_name {
+    .some(n) { n }
+    .none { "" }
+  }
+  uris_for_store = copy_strings(req.redirect_uris)
+  uris_for_reply = copy_strings(req.redirect_uris)
+  push(mut server.clients, ClientRecord(
+    client_id: cid,
+    client_name: name,
+    redirect_uris: uris_for_store,
+  ))
+  registered = RegisteredClient(
+    client_id: cid,
+    client_name: name,
+    redirect_uris: uris_for_reply,
+    grant_types: ["authorization_code", "refresh_token"],
+    response_types: ["code"],
+    token_endpoint_auth_method: "none",
+  )
+  Response.with_body(WithBody(
+    status: 201,
+    headers: no_store_headers(),
+    body: json(registered),
+  ))
+}
+
+fn handle_authorize(
+  server: mut AuthServer,
+  query: str,
+  approve: fn(req: AuthRequest) -> Option[Approval],
+) -> Response <Time, Entropy, Alloc> {
+  parts = query_parts(query)
+  client_id = match find_param(parts, "client_id") {
+    .some(v) { v }
+    .none { return oauth_error_400("invalid_client") }
+  }
+  if client_id.size == 0 {
+    return oauth_error_400("invalid_client")
+  }
+  client_idx = match find_client_index(server.clients, client_id) {
+    .some(i) { i }
+    .none { return oauth_error_400("invalid_client") }
+  }
+  if client_idx >= server.clients.size {
+    return oauth_error_400("invalid_client")
+  }
+  redirect_uri = match find_param(parts, "redirect_uri") {
+    .some(v) { v }
+    .none { return oauth_error_400("invalid_request") }
+  }
+  if redirect_uri.size == 0 or not client_has_redirect(server.clients[client_idx], redirect_uri) {
+    return oauth_error_400("invalid_request")
+  }
+  response_type = match find_param(parts, "response_type") {
+    .some(v) { v }
+    .none { return oauth_error_400("invalid_request") }
+  }
+  if response_type.size == 0 {
+    return oauth_error_400("invalid_request")
+  }
+  if response_type != "code" {
+    return oauth_error_400("unsupported_response_type")
+  }
+  method = match find_param(parts, "code_challenge_method") {
+    .some(v) { v }
+    .none { return oauth_error_400("invalid_request") }
+  }
+  if method != "S256" {
+    return oauth_error_400("invalid_request")
+  }
+  challenge = match find_param(parts, "code_challenge") {
+    .some(v) { v }
+    .none { return oauth_error_400("invalid_request") }
+  }
+  if not is_valid_s256_challenge(challenge) {
+    return oauth_error_400("invalid_request")
+  }
+  resource = match find_param(parts, "resource") {
+    .some(v) { v }
+    .none { return oauth_error_400("invalid_request") }
+  }
+  if not is_valid_uri(resource) {
+    return oauth_error_400("invalid_request")
+  }
+  scope_text = match find_param(parts, "scope") {
+    .some(v) { v }
+    .none { "" }
+  }
+  state = find_param(parts, "state")
+  auth_req = AuthRequest(
+    client_id: server.clients[client_idx].client_id,
+    client_name: server.clients[client_idx].client_name,
+    redirect_uri: redirect_uri,
+    resource: resource,
+    scopes: split_spaces(scope_text),
+    state: state,
+  )
+  approval = match approve(auth_req) {
+    .some(a) { a }
+    .none { return oauth_error_400("access_denied") }
+  }
+  code = random_base64url_32()
+  code_hash = hash_token(code)
+  expires_at = expiry_after(now(), server.code_ttl_ms)
+  push(mut server.codes, CodeRecord(
+    hash: code_hash,
+    client_id: client_id,
+    redirect_uri: redirect_uri,
+    code_challenge: challenge,
+    resource: resource,
+    subject: approval.subject,
+    scope: join_spaces(approval.scopes),
+    expires_at: expires_at,
+    used: false,
+    grant_id: Option.none,
+  ))
+  sep = if contains(redirect_uri, "?") { "&" } else { "?" }
+  location = match state {
+    .some(st) {
+      if st.size > 0 {
+        "{redirect_uri}{sep}code={code}&state={percent_encode(st)}"
+      } else {
+        "{redirect_uri}{sep}code={code}"
+      }
+    }
+    .none { "{redirect_uri}{sep}code={code}" }
+  }
+  headers: List[(HeaderName, HeaderValue)] = match check_value(location) {
+    .ok(hv) { [(header_name("Location"), hv), (header_name("Cache-Control"), header_value("no-store"))] }
+    .err(_) { return oauth_error_400("invalid_request") }
+  }
+  Response.headers_only(HeadersOnly(status: 302, headers: headers))
+}
+
+fn handle_token_authorization_code(
+  server: mut AuthServer,
+  parts: List[Part],
+) -> Response <Time, Entropy, Alloc> {
+  code = match find_param(parts, "code") {
+    .some(v) { v }
+    .none { return oauth_error_400("invalid_request") }
+  }
+  client_id = match find_param(parts, "client_id") {
+    .some(v) { v }
+    .none { return oauth_error_400("invalid_request") }
+  }
+  redirect_uri = match find_param(parts, "redirect_uri") {
+    .some(v) { v }
+    .none { return oauth_error_400("invalid_request") }
+  }
+  verifier = match find_param(parts, "code_verifier") {
+    .some(v) { v }
+    .none { return oauth_error_400("invalid_request") }
+  }
+  if code.size == 0 or client_id.size == 0 or redirect_uri.size == 0 or verifier.size == 0 {
+    return oauth_error_400("invalid_request")
+  }
+  match find_client_index(server.clients, client_id) {
+    .some(_) { }
+    .none { return oauth_error_400("invalid_client") }
+  }
+  presented_hash = hash_token(code)
+  mut found_idx: Option[Nat] = Option.none
+  loop i in 0..server.codes.size {
+    if same_hash(server.codes[i].hash, presented_hash) {
+      found_idx = Option.some(i)
+    }
+  }
+  idx = match found_idx {
+    .some(i) { i }
+    .none { return oauth_error_400("invalid_grant") }
+  }
+  if idx >= server.codes.size {
+    return oauth_error_400("invalid_grant")
+  }
+  rec = server.codes[idx]
+  if rec.used {
+    match rec.grant_id {
+      .some(gid) { revoke_grant_by_id(mut server, gid) }
+      .none { }
+    }
+    return oauth_error_400("invalid_grant")
+  }
+  // Mark single-use immediately so a failed or replayed exchange can never retry.
+  if idx < server.codes.size {
+    server.codes[idx] = CodeRecord(
+      hash: rec.hash,
+      client_id: rec.client_id,
+      redirect_uri: rec.redirect_uri,
+      code_challenge: rec.code_challenge,
+      resource: rec.resource,
+      subject: rec.subject,
+      scope: rec.scope,
+      expires_at: rec.expires_at,
+      used: true,
+      grant_id: rec.grant_id,
+    )
+  }
+  if rec.client_id != client_id or rec.redirect_uri != redirect_uri {
+    return oauth_error_400("invalid_grant")
+  }
+  current = now()
+  if since_1970(current) >= since_1970(rec.expires_at) {
+    return oauth_error_400("invalid_grant")
+  }
+  match find_param(parts, "resource") {
+    .some(res) {
+      if res != rec.resource {
+        return oauth_error_400("invalid_target")
+      }
+    }
+    .none { }
+  }
+  if not verify_pkce_s256(verifier, rec.code_challenge) {
+    return oauth_error_400("invalid_grant")
+  }
+  access_token = random_base64url_32()
+  refresh_token = random_base64url_32()
+  grant_id = server.grants.size
+  push(mut server.grants, GrantRecord(
+    id: grant_id,
+    client_id: rec.client_id,
+    subject: rec.subject,
+    scope: rec.scope,
+    resource: rec.resource,
+    active_access_hash: hash_token(access_token),
+    access_expires_at: expiry_after(current, server.access_ttl_ms),
+    active_refresh_hash: hash_token(refresh_token),
+    refresh_expires_at: expiry_after(current, server.refresh_ttl_ms),
+    revoked: false,
+  ))
+  if idx < server.codes.size {
+    server.codes[idx] = CodeRecord(
+      hash: rec.hash,
+      client_id: rec.client_id,
+      redirect_uri: rec.redirect_uri,
+      code_challenge: rec.code_challenge,
+      resource: rec.resource,
+      subject: rec.subject,
+      scope: rec.scope,
+      expires_at: rec.expires_at,
+      used: true,
+      grant_id: Option.some(grant_id),
+    )
+  }
+  expires_in: u64 = server.access_ttl_ms / 1000
+  Response.with_body(WithBody(
+    status: 200,
+    headers: no_store_headers(),
+    body: json(TokenResponse(
+      access_token: access_token,
+      token_type: "Bearer",
+      expires_in: expires_in,
+      refresh_token: refresh_token,
+      scope: rec.scope,
+    )),
+  ))
+}
+
+fn handle_token_refresh(
+  server: mut AuthServer,
+  parts: List[Part],
+) -> Response <Time, Entropy, Alloc> {
+  refresh_token = match find_param(parts, "refresh_token") {
+    .some(v) { v }
+    .none { return oauth_error_400("invalid_request") }
+  }
+  client_id = match find_param(parts, "client_id") {
+    .some(v) { v }
+    .none { return oauth_error_400("invalid_request") }
+  }
+  if refresh_token.size == 0 or client_id.size == 0 {
+    return oauth_error_400("invalid_request")
+  }
+  match find_client_index(server.clients, client_id) {
+    .some(_) { }
+    .none { return oauth_error_400("invalid_client") }
+  }
+  presented_hash = hash_token(refresh_token)
+  // Check previously rotated refresh tokens first: reuse ends the entire grant.
+  mut reused_grant: Option[Nat] = Option.none
+  loop i in 0..server.used_refreshes.size {
+    if same_hash(server.used_refreshes[i].hash, presented_hash) {
+      reused_grant = Option.some(server.used_refreshes[i].grant_id)
+    }
+  }
+  match reused_grant {
+    .some(gid) {
+      revoke_grant_by_id(mut server, gid)
+      return oauth_error_400("invalid_grant")
+    }
+    .none { }
+  }
+  mut found_idx: Option[Nat] = Option.none
+  loop i in 0..server.grants.size {
+    if same_hash(server.grants[i].active_refresh_hash, presented_hash) {
+      found_idx = Option.some(i)
+    }
+  }
+  idx = match found_idx {
+    .some(i) { i }
+    .none { return oauth_error_400("invalid_grant") }
+  }
+  if idx >= server.grants.size {
+    return oauth_error_400("invalid_grant")
+  }
+  g = server.grants[idx]
+  if g.revoked or g.client_id != client_id {
+    return oauth_error_400("invalid_grant")
+  }
+  current = now()
+  if since_1970(current) >= since_1970(g.refresh_expires_at) {
+    return oauth_error_400("invalid_grant")
+  }
+  match find_param(parts, "resource") {
+    .some(res) {
+      if res != g.resource {
+        return oauth_error_400("invalid_target")
+      }
+    }
+    .none { }
+  }
+  // Rotate: retire the old refresh token hash and issue fresh access + refresh tokens.
+  push(mut server.used_refreshes, UsedRefresh(grant_id: g.id, hash: g.active_refresh_hash))
+  new_access = random_base64url_32()
+  new_refresh = random_base64url_32()
+  if idx < server.grants.size {
+    server.grants[idx] = GrantRecord(
+      id: g.id,
+      client_id: g.client_id,
+      subject: g.subject,
+      scope: g.scope,
+      resource: g.resource,
+      active_access_hash: hash_token(new_access),
+      access_expires_at: expiry_after(current, server.access_ttl_ms),
+      active_refresh_hash: hash_token(new_refresh),
+      refresh_expires_at: expiry_after(current, server.refresh_ttl_ms),
+      revoked: false,
+    )
+  }
+  expires_in: u64 = server.access_ttl_ms / 1000
+  Response.with_body(WithBody(
+    status: 200,
+    headers: no_store_headers(),
+    body: json(TokenResponse(
+      access_token: new_access,
+      token_type: "Bearer",
+      expires_in: expires_in,
+      refresh_token: new_refresh,
+      scope: g.scope,
+    )),
+  ))
+}
+
+fn handle_token(server: mut AuthServer, body: str) -> Response <Time, Entropy, Alloc> {
+  parts = query_parts(body)
+  grant_type = match find_param(parts, "grant_type") {
+    .some(v) { v }
+    .none { return oauth_error_400("invalid_request") }
+  }
+  if grant_type.size == 0 {
+    oauth_error_400("invalid_request")
+  } else if grant_type == "authorization_code" {
+    resp = handle_token_authorization_code(mut server, parts)
+    resp
+  } else if grant_type == "refresh_token" {
+    resp = handle_token_refresh(mut server, parts)
+    resp
+  } else {
+    oauth_error_400("unsupported_grant_type")
+  }
+}
+
+// Verifies an opaque Bearer access token issued by `server` for `resource`
+// using constant-time hash comparison, checking revocation, expiry, and exact
+// resource binding.
+pub fn verify_token(
+  server: AuthServer,
+  token: str;
+  resource: str,
+) -> Option[Caller] <Time, Alloc> {
+  if token.size == 0 { return Option.none }
+  presented_hash = hash_token(token)
+  mut matched_idx: Option[Nat] = Option.none
+  loop i in 0..server.grants.size {
+    if same_hash(server.grants[i].active_access_hash, presented_hash) {
+      matched_idx = Option.some(i)
+    }
+  }
+  idx = match matched_idx {
+    .some(i) { i }
+    .none { return Option.none }
+  }
+  if idx >= server.grants.size {
+    return Option.none
+  }
+  g = server.grants[idx]
+  if g.revoked or g.resource != resource {
+    return Option.none
+  }
+  if since_1970(now()) >= since_1970(g.access_expires_at) {
+    return Option.none
+  }
+  Option.some(Caller(subject: g.subject, scopes: split_spaces(g.scope)))
+}
+
+// Runs an OAuth 2.1 authorization server and resource server guard inside
+// `with routes()`:
+// - Serves `GET /.well-known/oauth-authorization-server` (RFC 8414) and
+//   `GET /.well-known/oauth-protected-resource` (RFC 9728).
+// - Handles `POST /register` (RFC 7591), `GET /authorize` (PKCE S256 only,
+//   calling the program-supplied `approve` function), and `POST /token`
+//   (`authorization_code` and rotating `refresh_token` with reuse detection).
+// - Guards subsequent routes by verifying `Authorization: Bearer <token>`
+//   against `server` for `server.resource`, answering `401` with
+//   `WWW-Authenticate` when missing or invalid and answering `Identity` with
+//   `Caller(subject, scopes)` when valid.
+pub fn authorization_server(
+  server: mut AuthServer,
+  approve: fn(req: AuthRequest) -> Option[Approval],
+  body: fn() <Routing, Identity>,
+) <Routing, Time, Entropy, Alloc> {
+  (origin, resource_path) = split_origin_and_path(server.resource)
+  metadata_url = if origin.size > 0 {
+    "{origin}/.well-known/oauth-protected-resource"
+  } else {
+    "/.well-known/oauth-protected-resource"
+  }
+
+  // RFC 8414 Authorization Server Metadata
+  is_as_meta = match fits(.get, "/.well-known/oauth-authorization-server") {
+    .some(_) { true }
+    .none { false }
+  }
+  if is_as_meta {
+    base = trim_trailing_slash(server.issuer)
+    meta = AuthorizationServerMetadata(
+      issuer: server.issuer,
+      authorization_endpoint: "{base}/authorize",
+      token_endpoint: "{base}/token",
+      registration_endpoint: "{base}/register",
+      response_types_supported: ["code"],
+      grant_types_supported: ["authorization_code", "refresh_token"],
+      code_challenge_methods_supported: ["S256"],
+      token_endpoint_auth_methods_supported: ["none"],
+    )
+    answered(Response.with_body(WithBody(status: 200, headers: [], body: json(meta))))
+    Identity(
+      caller: { Caller(subject: "", scopes: []) },
+      body: body,
+    )
+    return
+  }
+
+  // RFC 9728 Protected Resource Metadata
+  mut served_pr_meta = match fits(.get, "/.well-known/oauth-protected-resource") {
+    .some(_) { true }
+    .none { false }
+  }
+  if not served_pr_meta and resource_path.size > 1 {
+    served_pr_meta = match fits(.get, "/.well-known/oauth-protected-resource{resource_path}") {
+      .some(_) { true }
+      .none { false }
+    }
+  }
+  if served_pr_meta {
+    pr_meta = ProtectedResourceMetadata(
+      resource: server.resource,
+      authorization_servers: [server.issuer],
+      bearer_methods_supported: ["header"],
+    )
+    answered(Response.with_body(WithBody(status: 200, headers: [], body: json(pr_meta))))
+    Identity(
+      caller: { Caller(subject: "", scopes: []) },
+      body: body,
+    )
+    return
+  }
+
+  // RFC 7591 Dynamic Client Registration
+  is_register = match fits(.post, "/register") {
+    .some(_) { true }
+    .none { false }
+  }
+  if is_register {
+    asked = asked_of()
+    resp = handle_register(mut server, asked.body)
+    answered(resp)
+    Identity(
+      caller: { Caller(subject: "", scopes: []) },
+      body: body,
+    )
+    return
+  }
+
+  // OAuth 2.1 Authorization Endpoint (PKCE S256 only)
+  is_authorize = match fits(.get, "/authorize") {
+    .some(_) { true }
+    .none { false }
+  }
+  if is_authorize {
+    asked = asked_of()
+    resp = handle_authorize(mut server, asked.query, approve)
+    answered(resp)
+    Identity(
+      caller: { Caller(subject: "", scopes: []) },
+      body: body,
+    )
+    return
+  }
+
+  // OAuth 2.1 Token Endpoint (authorization_code & refresh_token)
+  is_token = match fits(.post, "/token") {
+    .some(_) { true }
+    .none { false }
+  }
+  if is_token {
+    asked = asked_of()
+    resp = handle_token(mut server, asked.body)
+    answered(resp)
+    Identity(
+      caller: { Caller(subject: "", scopes: []) },
+      body: body,
+    )
+    return
+  }
+
+  // Guard subsequent routes with opaque Bearer token verification
+  asked = asked_of()
+  token = match find_header(asked.headers, "authorization") {
+    .some(v) { bearer_token(v) }
+    .none { Option.none }
+  }
+
+  match token {
+    .none { reject_all(metadata_url, false, body) }
+    .some(t) {
+      match verify_token(server, t, resource: server.resource) {
+        .none { reject_all(metadata_url, true, body) }
+        .some(who) {
+          Routing(
+            fits: fn(method, path) { fits(method, path) },
+            fits_path: fn(path) { fits_path(path) },
+            asked_of: { asked_of() },
+            answered: fn(r) {
+              match r {
+                .headers_only(h) {
+                  if h.status == 403 {
+                    answered(enrich_403(h.headers, metadata_url))
+                  } else {
+                    answered(r)
+                  }
+                }
+                .with_body(_) { answered(r) }
+              }
+            },
+            body: {
+              Identity(
+                caller: { copy_caller(who) },
+                body: body,
+              )
+            },
+          )
+        }
+      }
+    }
   }
 }

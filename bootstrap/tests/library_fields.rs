@@ -166,6 +166,13 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
 }
 ",
         ),
+        ("oauth", "AuthServer") => (
+            "AuthServer, auth_server",
+            "fn main() {
+  f(auth_server(\"https://auth.example.com\", \"https://notes.example.com/mcp\"))
+}
+",
+        ),
         (_, "RawJson") => (
             "RawJson, raw_json",
             "fn main() <Alloc> {
