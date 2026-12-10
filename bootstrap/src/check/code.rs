@@ -129,7 +129,8 @@ pub(super) fn check_intrinsic<'a>(
         | "__code_for"
         | "__code_array_type"
         | "__code_has_trait_impl"
-        | "__code_fn_args_struct" => 2,
+        | "__code_fn_args_struct"
+        | "__code_error_at" => 2,
         "__code_binop"
         | "__code_bind"
         | "__code_bind_tuple"
@@ -159,7 +160,7 @@ pub(super) fn check_intrinsic<'a>(
                 0,
             )
             | ("__code_lit_float" | "__code_lit_str" | "__code_var" | "__code_error", 0)
-            | ("__code_field" | "__code_array_type", 1)
+            | ("__code_field" | "__code_array_type" | "__code_error_at", 1)
             | ("__code_struct", 0)
             | ("__code_has_trait_impl", 0)
             | ("__code_binop", 0)
@@ -1225,11 +1226,54 @@ impl<'a> Evaluator<'a> {
                     (Val::List(items), Val::Int(i)) if i >= 0 && (i as usize) < items.len() => {
                         Ok(items[i as usize].clone())
                     }
+                    (Val::Str(s), Val::Int(i)) if i >= 0 && (i as usize) < s.len() => {
+                        Ok(Val::Int(s.as_bytes()[i as usize] as i128))
+                    }
                     _ => Err(Control::Error(Error::new(
                         *pos,
                         "index out of bounds during compile-time evaluation",
                     ))),
                 }
+            }
+            Expr::Slice { of, from, to, pos } => {
+                let target = self.eval_expr(of, env)?;
+                let Val::List(items) = target else {
+                    return Err(Control::Error(Error::new(
+                        *pos,
+                        "cannot slice this value during compile-time evaluation",
+                    )));
+                };
+                let start = match from {
+                    Some(e) => match self.eval_expr(e, env)? {
+                        Val::Int(n) if n >= 0 => n as usize,
+                        _ => {
+                            return Err(Control::Error(Error::new(
+                                *pos,
+                                "slice bound out of range during compile-time evaluation",
+                            )));
+                        }
+                    },
+                    None => 0,
+                };
+                let end = match to {
+                    Some(e) => match self.eval_expr(e, env)? {
+                        Val::Int(n) if n >= 0 => n as usize,
+                        _ => {
+                            return Err(Control::Error(Error::new(
+                                *pos,
+                                "slice bound out of range during compile-time evaluation",
+                            )));
+                        }
+                    },
+                    None => items.len(),
+                };
+                if start > end || end > items.len() {
+                    return Err(Control::Error(Error::new(
+                        *pos,
+                        "slice out of bounds during compile-time evaluation",
+                    )));
+                }
+                Ok(Val::List(items[start..end].to_vec()))
             }
             Expr::Arith {
                 op,
@@ -1426,6 +1470,42 @@ impl<'a> Evaluator<'a> {
                 };
                 a.extend(b);
                 return Ok(Val::List(a));
+            }
+            if c.callee == "__utf8" && c.args.len() == 1 {
+                let Val::List(items) = self.eval_expr(&c.args[0].value, env)? else {
+                    return Err(Control::Error(Error::new(
+                        c.pos,
+                        "`__utf8` requires a byte slice",
+                    )));
+                };
+                let mut bytes = Vec::with_capacity(items.len());
+                for item in items {
+                    let Val::Int(n) = item else {
+                        return Err(Control::Error(Error::new(c.pos, "`__utf8` requires bytes")));
+                    };
+                    let Ok(b) = u8::try_from(n) else {
+                        return Err(Control::Error(Error::new(
+                            c.pos,
+                            "`__utf8` byte out of range",
+                        )));
+                    };
+                    bytes.push(b);
+                }
+                return match String::from_utf8(bytes) {
+                    Ok(s) => Ok(Val::Enum {
+                        case: "ok".to_string(),
+                        payload: Some(Box::new(Val::Str(s))),
+                    }),
+                    Err(e) => Ok(Val::Enum {
+                        case: "err".to_string(),
+                        payload: Some(Box::new(Val::Struct {
+                            fields: vec![(
+                                "at".to_string(),
+                                Val::Int(e.utf8_error().valid_up_to() as i128),
+                            )],
+                        })),
+                    }),
+                };
             }
             if let Some(res) = self.eval_code_intrinsic(c, env) {
                 return res;
@@ -3402,6 +3482,16 @@ impl<'a> Evaluator<'a> {
                 let params: Vec<(String, Ty)> = sig.params.clone();
                 Some((params, sig.gives.clone(), func.body.clone()))
             }
+            Expr::Field { of, name, pos } => {
+                let Expr::Name { name: qual, .. } = of.as_ref() else {
+                    return None;
+                };
+                let qualified = format!("{qual}.{name}");
+                let f = self.defs.function(*pos, &qualified)?;
+                let sig = &self.defs.signatures[f];
+                let func = &self.defs.file.functions[f];
+                Some((sig.params.clone(), sig.gives.clone(), func.body.clone()))
+            }
             Expr::Call(c) => {
                 if let Some((recv_ty, arg_ty)) = self.call_trait_pos.get(&c.pos) {
                     return self.resolve_call_trait_impl(recv_ty, arg_ty);
@@ -4996,6 +5086,15 @@ impl<'a> Evaluator<'a> {
             "__code_error" => {
                 let msg = self.expect_str(&c.args[0].value, env)?;
                 Err(Control::Error(Error::new(self.call_pos, msg)))
+            }
+            "__code_error_at" => {
+                let cv = self.expect_code(&c.args[0].value, env)?;
+                let msg = self.expect_str(&c.args[1].value, env)?;
+                let err_pos = match cv.stmts.first() {
+                    Some(Stmt::Expr(e)) => e.pos(),
+                    _ => self.call_pos,
+                };
+                Err(Control::Error(Error::new(err_pos, msg)))
             }
             _ => Err(Control::Error(Error::new(
                 c.pos,

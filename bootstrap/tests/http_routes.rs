@@ -25,6 +25,14 @@ pub const ONCE: &[Test] = &[
         "each_request_is_answered_as_the_route_it_fits_reads_and_answers_it_part_2_of_2",
         || each_request_is_answered_as_the_route_it_fits_reads_and_answers_it(1),
     ),
+    (
+        "a_route_whose_path_names_a_part_the_function_has_no_parameter_for_is_refused_at_the_path",
+        a_route_whose_path_names_a_part_the_function_has_no_parameter_for_is_refused_at_the_path,
+    ),
+    (
+        "a_route_compiles_exactly_when_every_colon_part_of_the_path_is_a_parameter_of_the_function",
+        a_route_compiles_exactly_when_every_colon_part_of_the_path_is_a_parameter_of_the_function,
+    ),
 ];
 
 /// The executables of the programs are checked against the evaluator.
@@ -292,3 +300,172 @@ fn every_executable_answers_each_request_as_the_evaluator_does() {
         targets::runs_as(source.as_bytes(), target, &said);
     }
 }
+
+fn line_col_of(source: &str, needle: &str) -> (usize, usize) {
+    let offset = source
+        .find(needle)
+        .unwrap_or_else(|| panic!("missing {needle:?} in\n{source}"));
+    let prefix = &source[..offset];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = match prefix.rfind('\n') {
+        Some(nl) => prefix[nl + 1..].chars().count() + 1,
+        None => prefix.chars().count() + 1,
+    };
+    (line, col)
+}
+
+fn a_route_whose_path_names_a_part_the_function_has_no_parameter_for_is_refused_at_the_path() {
+    let source = "use std.http (Http, Request, Response, get, routes)
+
+fn f(name: str) -> str { name }
+
+fn app() <Http, Alloc> {
+  with routes()
+  get(\"/users/:id\", f)
+}
+
+fn once[T](body: fn() -> T <Http>) -> T <Alloc> {
+  Http(request: { Request(method: .get, path: \"/\", query: \"\", headers: [], body: \"\") }, send: fn(r) { }, body: body)
+}
+
+fn main() <Alloc> {
+  with once()
+  app()
+}
+";
+    let (want_line, want_col) = line_col_of(source, "\"/users/:id\"");
+    let errors = check(source.as_bytes()).expect_err("expected missing parameter error");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(
+        (errors[0].pos.line, errors[0].pos.col),
+        (want_line, want_col),
+        "{errors:?}"
+    );
+    assert!(
+        errors[0].message.contains("id") && errors[0].message.contains("f"),
+        "{}",
+        errors[0].message
+    );
+
+    let non_literal = "use std.http (Http, Request, Response, get, routes)
+
+fn f(id: u64) -> u64 { id }
+
+fn app(p: str) <Http, Alloc> {
+  with routes()
+  get(p, f)
+}
+
+fn once[T](body: fn() -> T <Http>) -> T <Alloc> {
+  Http(request: { Request(method: .get, path: \"/\", query: \"\", headers: [], body: \"\") }, send: fn(r) { }, body: body)
+}
+
+fn main() <Alloc> {
+  with once()
+  app(\"/users/:id\")
+}
+";
+    let (p_line, p_col) = line_col_of(non_literal, "get(p, f)");
+    let p_col = p_col + "get(".len();
+    let errors = check(non_literal.as_bytes()).expect_err("expected non-literal path error");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(
+        (errors[0].pos.line, errors[0].pos.col),
+        (p_line, p_col),
+        "{errors:?}"
+    );
+}
+
+#[derive(Clone, Debug)]
+struct RouteCase {
+    method: &'static str,
+    params: Vec<(&'static str, &'static str)>,
+    segments: Vec<&'static str>,
+}
+
+const ROUTE_METHODS: &[&str] = &["get", "post", "put", "patch", "delete"];
+const PARAM_NAMES: &[&str] = &["id", "org", "note", "page"];
+const TEXT_TYPES: &[&str] = &["u64", "str", "bool", "Option[u8]", "u8 = 3"];
+const FIXED_PARTS: &[&str] = &["users", "orgs", "notes", "v1"];
+const COLON_PARTS: &[&str] = &[":id", ":org", ":note", ":page", ":extra"];
+
+fn gen_route_case(g: &mut Gen) -> RouteCase {
+    let method = *g.pick(ROUTE_METHODS);
+    let mut params: Vec<(&'static str, &'static str)> = Vec::new();
+    let mut used_body = false;
+    for &name in PARAM_NAMES {
+        if g.below(2) == 0 {
+            if !used_body && g.below(5) == 0 {
+                params.push((name, "Note"));
+                used_body = true;
+            } else {
+                params.push((name, *g.pick(TEXT_TYPES)));
+            }
+        }
+    }
+    let count = g.below(4);
+    let mut segments = Vec::with_capacity(count);
+    for _ in 0..count {
+        if g.below(2) == 0 {
+            segments.push(*g.pick(FIXED_PARTS));
+        } else {
+            segments.push(*g.pick(COLON_PARTS));
+        }
+    }
+    RouteCase {
+        method,
+        params,
+        segments,
+    }
+}
+
+fn a_route_compiles_exactly_when_every_colon_part_of_the_path_is_a_parameter_of_the_function() {
+    generate::check(8702, 1, gen_route_case, |case| {
+        let path = if case.segments.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", case.segments.join("/"))
+        };
+        let params: Vec<String> = case
+            .params
+            .iter()
+            .map(|(n, ty)| format!("{n}: {ty}"))
+            .collect();
+        let method = case.method;
+        let source = format!(
+            "use std.http (Http, Request, Response, {method}, routes)\n\n\
+struct Note {{\n  text: str\n}}\n\n\
+fn handler({}) -> u64 {{ 1 }}\n\n\
+fn app() <Http, Alloc> {{\n  with routes()\n  {method}(\"{path}\", handler)\n}}\n\n\
+fn once[T](body: fn() -> T <Http>) -> T <Alloc> {{\n  Http(request: {{ Request(method: .get, path: \"/\", query: \"\", headers: [], body: \"\") }}, send: fn(r) {{ }}, body: body)\n}}\n\n\
+fn main() <Alloc> {{\n  with once()\n  app()\n}}\n",
+            params.join(", ")
+        );
+        let missing: Vec<&str> = case
+            .segments
+            .iter()
+            .filter_map(|s| s.strip_prefix(':'))
+            .filter(|name| !case.params.iter().any(|(p, _)| p == name))
+            .collect();
+        let result = check(source.as_bytes());
+        if missing.is_empty() {
+            assert!(result.is_ok(), "{:?} for\n{source}", result.err());
+        } else {
+            let errors = result.expect_err(&format!("expected error for missing {missing:?}\n{source}"));
+            let literal = format!("\"{path}\"");
+            let (want_line, want_col) = line_col_of(&source, &literal);
+            assert_eq!(errors.len(), 1, "{errors:?} for\n{source}");
+            assert_eq!(
+                (errors[0].pos.line, errors[0].pos.col),
+                (want_line, want_col),
+                "{errors:?} for\n{source}"
+            );
+            assert!(
+                errors[0].message.contains(missing[0]) && errors[0].message.contains("handler"),
+                "{} for\n{source}",
+                errors[0].message
+            );
+        }
+    });
+}
+

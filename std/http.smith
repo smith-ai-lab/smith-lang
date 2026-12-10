@@ -670,55 +670,146 @@ fn add[F, A, R](method: Method, path: str, f: F) <Routing, Alloc>
   }
 }
 
+// Whether `name` is one of the parameters of a route's function.
+fn has_param(params: List[(str, str)], name: str) -> bool {
+  mut found = false
+  loop i in 0..params.size {
+    (pname, _) = params[i]
+    if pname == name {
+      found = true
+      break
+    }
+  }
+  found
+}
+
+// The missing parameter name if the path segment `path[from..to]` begins with
+// `:` and is not in `params`, or `.none`.
+fn missing_segment(path: str, from: Nat, to: Nat, params: List[(str, str)]) -> Option[str] {
+  if from < path.size and to <= path.size and to > from + 1 and path[from] == ':' {
+    name = piece(path, from + 1, to)
+    if not has_param(params, name) {
+      return .some(name)
+    }
+  }
+  .none
+}
+
+// The first `:name` segment of `path` that is not in `params`, or `.none`.
+fn missing_route_param(path: str, params: List[(str, str)]) -> Option[str] {
+  if path.size > 1 and path[0] == '/' {
+    mut from: Nat = 1
+    loop i in 1..path.size {
+      if path[i] == '/' {
+        match missing_segment(path, from, i, params) {
+          .some(name) { return .some(name) }
+          .none { }
+        }
+        from = i + 1
+      }
+    }
+    match missing_segment(path, from, path.size, params) {
+      .some(name) { return .some(name) }
+      .none { }
+    }
+  }
+  .none
+}
+
+// Checks a route's path against the parameters of its function at compile time.
+// Returns an error message when the path is not a plain string literal or names
+// a `:part` that the function has no parameter for.
+fn check_route[F](path: Code[str], f: Code[F]) -> Option[str] {
+  if __code_kind(path) != "literal" {
+    return .some("route path must be a plain string literal")
+  }
+  raw = __code_label(path)
+  if __code_has_fn_body(f) {
+    params = __code_fn_params(f)
+    match missing_route_param(raw, params) {
+      .some(name) {
+        fn_name = if __code_kind(f) == "name" or __code_kind(f) == "field" {
+          "`{__code_label(f)}`"
+        } else {
+          "this function"
+        }
+        return .some("route path `{raw}` names `:{name}`, which {fn_name} has no parameter for")
+      }
+      .none { }
+    }
+  }
+  .none
+}
+
 // `f` answers `GET` of the path, with its parameters read from the request.
-pub fn get[F, A, R](path: str, f: F) <Routing, Alloc>
+pub fn get[F, A, R](path: Code[str], f: Code[F]) -> Code[()]
   requires Function[F, A, R]
   requires FromRequest[A]
   requires Describe[A]
   requires Respond[R]
   requires Discard[R]
+  requires Discard[F]
 {
-  add(.get, path, f)
+  match check_route(path, f) {
+    .some(msg) { __code_error_at(path, msg) }
+    .none { code { add(.get, run(path), run(f)) } }
+  }
 }
 
-pub fn post[F, A, R](path: str, f: F) <Routing, Alloc>
+pub fn post[F, A, R](path: Code[str], f: Code[F]) -> Code[()]
   requires Function[F, A, R]
   requires FromRequest[A]
   requires Describe[A]
   requires Respond[R]
   requires Discard[R]
+  requires Discard[F]
 {
-  add(.post, path, f)
+  match check_route(path, f) {
+    .some(msg) { __code_error_at(path, msg) }
+    .none { code { add(.post, run(path), run(f)) } }
+  }
 }
 
-pub fn put[F, A, R](path: str, f: F) <Routing, Alloc>
+pub fn put[F, A, R](path: Code[str], f: Code[F]) -> Code[()]
   requires Function[F, A, R]
   requires FromRequest[A]
   requires Describe[A]
   requires Respond[R]
   requires Discard[R]
+  requires Discard[F]
 {
-  add(.put, path, f)
+  match check_route(path, f) {
+    .some(msg) { __code_error_at(path, msg) }
+    .none { code { add(.put, run(path), run(f)) } }
+  }
 }
 
-pub fn patch[F, A, R](path: str, f: F) <Routing, Alloc>
+pub fn patch[F, A, R](path: Code[str], f: Code[F]) -> Code[()]
   requires Function[F, A, R]
   requires FromRequest[A]
   requires Describe[A]
   requires Respond[R]
   requires Discard[R]
+  requires Discard[F]
 {
-  add(.patch, path, f)
+  match check_route(path, f) {
+    .some(msg) { __code_error_at(path, msg) }
+    .none { code { add(.patch, run(path), run(f)) } }
+  }
 }
 
-pub fn delete[F, A, R](path: str, f: F) <Routing, Alloc>
+pub fn delete[F, A, R](path: Code[str], f: Code[F]) -> Code[()]
   requires Function[F, A, R]
   requires FromRequest[A]
   requires Describe[A]
   requires Respond[R]
   requires Discard[R]
+  requires Discard[F]
 {
-  add(.delete, path, f)
+  match check_route(path, f) {
+    .some(msg) { __code_error_at(path, msg) }
+    .none { code { add(.delete, run(path), run(f)) } }
+  }
 }
 
 fn lower_text(t: str) -> str <Alloc> {
