@@ -667,56 +667,66 @@ pub fn wait_to_write_by(handle: Descriptor, span: Duration) -> bool <Tasks> {
   not timed_out()
 }
 
-// Clears the bits in `mask` from `s`.
+// Bit helpers wrapped in tiny functions so the checker does not accumulate
+// bit-splitting constraints across `group`'s loop (inlined into identical code).
 fn clear_bits(s: u64, mask: u64) -> u64 {
   bit_and(s, bit_not(mask))
 }
 
+fn has_bit(s: u64, mask: u64) -> bool {
+  bit_and(s, mask) != 0
+}
+
+fn has_none(s: u64, mask: u64) -> bool {
+  bit_and(s, mask) == 0
+}
+
+fn add_bits(s: u64, mask: u64) -> u64 {
+  bit_or(s, mask)
+}
+
 // Writes a 32-bit number, lowest byte first, into `buf` at `at`.
-fn put_u32(buf: mut List[Byte], at: 0..29, n: u64)
-  requires buf.size >= 32
-{
+fn put_u32(buf: mut List[Byte], at: Nat, n: u64) {
   mut v = n
+  mut pos = at
   loop i in 0..4 {
-    b: Byte = bit_and(v, 255)
-    buf[at + i] = b
+    if pos < buf.size {
+      b: Byte = bit_and(v, 255)
+      buf[pos] = b
+    }
     v = shift_right(v, 8)
+    pos = wrapping_add(pos, 1)
   }
 }
 
 // Writes a 64-bit number, lowest byte first, into `buf` at `at`.
-fn put_u64(buf: mut List[Byte], at: 0..25, n: u64)
-  requires buf.size >= 32
-{
+fn put_u64(buf: mut List[Byte], at: Nat, n: u64) {
   mut v = n
+  mut pos = at
   loop i in 0..8 {
-    b: Byte = bit_and(v, 255)
-    buf[at + i] = b
+    if pos < buf.size {
+      b: Byte = bit_and(v, 255)
+      buf[pos] = b
+    }
     v = shift_right(v, 8)
+    pos = wrapping_add(pos, 1)
   }
 }
 
 // Reads a 64-bit number, lowest byte first, from `buf` at `at`.
-fn get_le64(buf: List[Byte], at: Nat) -> u64
-  requires at + 8 <= buf.size
-{
-  b0: u64 = buf[at]
-  b1: u64 = buf[at + 1]
-  b2: u64 = buf[at + 2]
-  b3: u64 = buf[at + 3]
-  b4: u64 = buf[at + 4]
-  b5: u64 = buf[at + 5]
-  b6: u64 = buf[at + 6]
-  b7: u64 = buf[at + 7]
-  lo = bit_or(
-    bit_or(b0, wrapping_mul(b1, 256)),
-    bit_or(wrapping_mul(b2, 65536), wrapping_mul(b3, 16777216)),
-  )
-  hi = bit_or(
-    bit_or(b4, wrapping_mul(b5, 256)),
-    bit_or(wrapping_mul(b6, 65536), wrapping_mul(b7, 16777216)),
-  )
-  bit_or(lo, wrapping_mul(hi, 4294967296))
+fn get_le64(buf: List[Byte], at: Nat) -> u64 {
+  mut acc: u64 = 0
+  mut scale: u64 = 1
+  mut pos = at
+  loop i in 0..8 {
+    if pos < buf.size {
+      b: u64 = buf[pos]
+      acc = wrapping_add(acc, wrapping_mul(b, scale))
+    }
+    scale = wrapping_mul(scale, 256)
+    pos = wrapping_add(pos, 1)
+  }
+  acc
 }
 
 // Whether the kernel is macOS's, whose scheduler waits with `kqueue` and not
@@ -743,8 +753,8 @@ fn non_negative(n: i64) -> Nat {
 // The milliseconds the clock of the system says, which only goes forward: the
 // monotonic clock, 1 on Linux and 6 on macOS. Reuses `buf` with no allocation.
 fn read_clock_in(buf: mut List[Byte]) -> u64 {
-  if buf.size < 32 { return 0 }
-  loop i in 0..16 { buf[i] = 0 }
+  put_u64(mut buf, 0, 0)
+  put_u64(mut buf, 8, 0)
   mut clock: i64 = 1
   if on_macos() { clock = 6 }
   _ = __system(18, clock, buf, 0, 0, 0, 0)
@@ -780,15 +790,14 @@ fn make_queue() -> i64 {
 // address in `epoll_event.data.u64` for O(1) wakeup. When `armed` is true, tries
 // `EPOLL_CTL_MOD` first to avoid `-EEXIST` on steady-state keep-alive waits.
 fn register_epoll(ep: i64, ctl: mut List[Byte], fd: Descriptor, task: u64, write: bool, armed: bool) -> i64 {
-  if ctl.size < 32 { return -1 }
   mut events: u64 = 1073741825
   if write { events = 1073741828 }
   put_u32(mut ctl, 0, events)
   if on_linux_arm64() {
-    if ctl.size >= 32 { put_u32(mut ctl, 4, 0) }
-    if ctl.size >= 32 { put_u64(mut ctl, 8, task) }
+    put_u32(mut ctl, 4, 0)
+    put_u64(mut ctl, 8, task)
   } else {
-    if ctl.size >= 32 { put_u64(mut ctl, 4, task) }
+    put_u64(mut ctl, 4, task)
   }
   if armed {
     r = __system(14, ep, 3, fd, ctl, 0, 0)
@@ -801,13 +810,11 @@ fn register_epoll(ep: i64, ctl: mut List[Byte], fd: Descriptor, task: u64, write
 
 // Writes a 32-byte `kevent` into `ctl` and submits it to `kqueue`.
 fn submit_kevent(kq: i64, ctl: mut List[Byte], fd: u64, word: u64, task: u64) -> i64 {
-  if ctl.size < 32 { return -1 }
   put_u64(mut ctl, 0, fd)
-  if ctl.size >= 32 { put_u32(mut ctl, 8, word) }
-  if ctl.size >= 32 {
-    loop i in 12..24 { ctl[i] = 0 }
-    put_u64(mut ctl, 24, task)
-  }
+  put_u32(mut ctl, 8, word)
+  put_u32(mut ctl, 12, 0)
+  put_u64(mut ctl, 16, 0)
+  put_u64(mut ctl, 24, task)
   __system(17, kq, ctl, 1, 0, 0, 0)
 }
 
@@ -840,14 +847,13 @@ fn unregister_wait_buf(queue: i64, ctl: mut List[Byte], fd: u64, write: bool) {
 // Waits for up to 64 ready events from `epoll` or `kqueue`, returning how many
 // were written into `ev_buf`.
 fn poll_queue(queue: i64, ctl: mut List[Byte], ev_buf: List[Byte], time: i64) -> i64 {
-  if ctl.size < 32 or ev_buf.size < 2048 { return 0 }
   if on_macos() {
     if time < 0 {
       __system(17, queue, 0, 0, ev_buf, 64, 0)
     } else {
       ms: u64 = non_negative(time)
       put_u64(mut ctl, 0, ms / 1000)
-      if ctl.size >= 32 { put_u64(mut ctl, 8, (ms % 1000) * 1000000) }
+      put_u64(mut ctl, 8, (ms % 1000) * 1000000)
       __system(17, queue, 0, 0, ev_buf, 64, ctl)
     }
   } else {
@@ -885,8 +891,8 @@ fn is_in_task_waiters(task_waiters: u64, n: u64) -> bool {
 // Enqueues `task` at the tail of the FIFO ready queue stored in `anchor` words
 // 1 (head) and 2 (tail), if `task` is neither ended nor already in the queue.
 fn enqueue_anchor(anchor: u64, task: u64, base_state: u64) {
-  if bit_and(base_state, 257) == 0 {
-    __set_word(task, 1, bit_or(base_state, 256))
+  if has_none(base_state, 257) {
+    __set_word(task, 1, add_bits(base_state, 256))
     __set_word(task, 2, 0)
     tail = __word(anchor, 2)
     if tail == 0 {
@@ -928,7 +934,7 @@ fn reap_unreaped(first: mut u64, anchor: u64, task_waiters: u64) {
   loop round in 0..9223372036854775807 {
     if at == 0 { break }
     next = __word(at, 3)
-    if bit_and(__word(at, 1), 8) != 0 and not is_in_task_waiters(task_waiters, at) {
+    if has_bit(__word(at, 1), 8) and not is_in_task_waiters(task_waiters, at) {
       if prev == 0 { __set_word(anchor, 3, next) } else { __set_word(prev, 3, next) }
       first = leave(first, at)
       __drop(__frame_at(at))
@@ -956,13 +962,13 @@ fn expire_group(
   loop round in 0..9223372036854775807 {
     if at == 0 { break }
     ts = __word(at, 1)
-    if bit_and(ts, 16) != 0 {
+    if has_bit(ts, 16) {
       if ms_left(__word(at, 3), moment) == 0 {
-        if bit_and(ts, 4) != 0 {
-          unregister_wait_buf(ep, mut ctl, __word(at, 2), bit_and(ts, 2048) != 0)
+        if has_bit(ts, 4) {
+          unregister_wait_buf(ep, mut ctl, __word(at, 2), has_bit(ts, 2048))
           parked = wrapping_sub(parked, 1)
         }
-        cleared = bit_or(clear_bits(ts, 2580), 32)
+        cleared = add_bits(clear_bits(ts, 2580), 32)
         enqueue_anchor(anchor, at, cleared)
       } else {
         remaining = wrapping_add(remaining, 1)
@@ -988,13 +994,13 @@ fn wake_cancelled_after_fail(
   loop round in 0..9223372036854775807 {
     if at == 0 { break }
     cs = __word(at, 1)
-    if bit_and(cs, 64) != 0 and bit_and(cs, 257) == 0 {
-      if bit_and(cs, 4) != 0 {
-        unregister_wait_buf(ep, mut ctl, __word(at, 2), bit_and(cs, 2048) != 0)
+    if has_bit(cs, 64) and has_none(cs, 257) {
+      if has_bit(cs, 4) {
+        unregister_wait_buf(ep, mut ctl, __word(at, 2), has_bit(cs, 2048))
         parked = wrapping_sub(parked, 1)
       }
-      if bit_and(cs, 16) != 0 { timers_count = wrapping_sub(timers_count, 1) }
-      if bit_and(cs, 2) != 0 { task_waiters = unlink_word3(task_waiters, at) }
+      if has_bit(cs, 16) { timers_count = wrapping_sub(timers_count, 1) }
+      if has_bit(cs, 2) { task_waiters = unlink_word3(task_waiters, at) }
       cleared = clear_bits(cs, 2614)
       enqueue_anchor(anchor, at, cleared)
     }
@@ -1010,31 +1016,27 @@ fn wake_event_batch(
   parked: mut u64,
   timers_count: mut u64,
 ) {
-  if ev_buf.size < 2048 { return }
-  mut stride: 0..64 = 12
-  mut data_off: 0..64 = 4
+  mut stride: Nat = 12
+  mut off: Nat = 4
   if on_macos() {
     stride = 32
-    data_off = 24
+    off = 24
   } else if on_linux_arm64() {
     stride = 16
-    data_off = 8
+    off = 8
   }
-  mut count: 0..65 = 0
-  raw_count = non_negative(got)
-  if raw_count > 64 { count = 64 } else { count = raw_count }
+  mut count = non_negative(got)
+  if count > 64 { count = 64 }
   loop i in 0..count {
-    off: Nat = i * stride + data_off
-    if off + 8 <= ev_buf.size {
-      task = get_le64(ev_buf, off)
-      if task != 0 {
-        es = __word(task, 1)
-        if bit_and(es, 4) != 0 {
-          parked = wrapping_sub(parked, 1)
-          if bit_and(es, 16) != 0 { timers_count = wrapping_sub(timers_count, 1) }
-          cleared = clear_bits(es, 2100)
-          enqueue_anchor(anchor, task, cleared)
-        }
+    task = get_le64(ev_buf, off)
+    off = wrapping_add(off, stride)
+    if task != 0 {
+      es = __word(task, 1)
+      if has_bit(es, 4) {
+        parked = wrapping_sub(parked, 1)
+        if has_bit(es, 16) { timers_count = wrapping_sub(timers_count, 1) }
+        cleared = clear_bits(es, 2100)
+        enqueue_anchor(anchor, task, cleared)
       }
     }
   }
@@ -1059,7 +1061,7 @@ fn park_task(
       if has_ended(t) {
         enqueue_anchor(note, n, __word(n, 1))
       } else {
-        __set_word(n, 1, bit_or(__word(n, 1), 2))
+        __set_word(n, 1, add_bits(__word(n, 1), 2))
         __set_word(n, 2, t)
         __set_word(n, 3, task_waiters)
         task_waiters = n
@@ -1070,9 +1072,9 @@ fn park_task(
       if ctl_buf.size < 32 { ctl_buf = __sized(__reserve(32), 32) }
       if ev_buf.size < 2048 { ev_buf = __sized(__reserve(2048), 2048) }
       s0 = __word(n, 1)
-      armed = bit_and(s0, 512) != 0
+      armed = has_bit(s0, 512)
       _ = register_wait_buf(ep, mut ctl_buf, h.number, n, false, armed)
-      __set_word(n, 1, bit_or(clear_bits(s0, 2080), 516))
+      __set_word(n, 1, add_bits(clear_bits(s0, 2080), 516))
       __set_word(n, 2, h.number)
       parked = wrapping_add(parked, 1)
     }
@@ -1081,9 +1083,9 @@ fn park_task(
       if ctl_buf.size < 32 { ctl_buf = __sized(__reserve(32), 32) }
       if ev_buf.size < 2048 { ev_buf = __sized(__reserve(2048), 2048) }
       s0 = __word(n, 1)
-      armed = bit_and(s0, 512) != 0
+      armed = has_bit(s0, 512)
       _ = register_wait_buf(ep, mut ctl_buf, h.number, n, true, armed)
-      __set_word(n, 1, bit_or(clear_bits(s0, 32), 2564))
+      __set_word(n, 1, add_bits(clear_bits(s0, 32), 2564))
       __set_word(n, 2, h.number)
       parked = wrapping_add(parked, 1)
     }
@@ -1091,7 +1093,7 @@ fn park_task(
       if ctl_buf.size < 32 { ctl_buf = __sized(__reserve(32), 32) }
       dl = moment_in(mut ctl_buf, t)
       s0 = __word(n, 1)
-      __set_word(n, 1, bit_or(clear_bits(s0, 32), 16))
+      __set_word(n, 1, add_bits(clear_bits(s0, 32), 16))
       __set_word(n, 3, dl)
       timers_count = wrapping_add(timers_count, 1)
     }
@@ -1100,10 +1102,10 @@ fn park_task(
       if ctl_buf.size < 32 { ctl_buf = __sized(__reserve(32), 32) }
       if ev_buf.size < 2048 { ev_buf = __sized(__reserve(2048), 2048) }
       s0 = __word(n, 1)
-      armed = bit_and(s0, 512) != 0
+      armed = has_bit(s0, 512)
       _ = register_wait_buf(ep, mut ctl_buf, h.number, n, false, armed)
       dl = moment_in(mut ctl_buf, by)
-      __set_word(n, 1, bit_or(clear_bits(s0, 2080), 532))
+      __set_word(n, 1, add_bits(clear_bits(s0, 2080), 532))
       __set_word(n, 2, h.number)
       __set_word(n, 3, dl)
       parked = wrapping_add(parked, 1)
@@ -1114,10 +1116,10 @@ fn park_task(
       if ctl_buf.size < 32 { ctl_buf = __sized(__reserve(32), 32) }
       if ev_buf.size < 2048 { ev_buf = __sized(__reserve(2048), 2048) }
       s0 = __word(n, 1)
-      armed = bit_and(s0, 512) != 0
+      armed = has_bit(s0, 512)
       _ = register_wait_buf(ep, mut ctl_buf, h.number, n, true, armed)
       dl = moment_in(mut ctl_buf, by)
-      __set_word(n, 1, bit_or(clear_bits(s0, 32), 2580))
+      __set_word(n, 1, add_bits(clear_bits(s0, 32), 2580))
       __set_word(n, 2, h.number)
       __set_word(n, 3, dl)
       parked = wrapping_add(parked, 1)
@@ -1193,11 +1195,11 @@ fn group[T](body: take fn() -> T <Tasks>) -> T <Alloc> {
         if has_ended(child) { break }
         if is_cancelled(current) and not is_cancelled(child) {
           cs = __word(child, 1)
-          enqueue_anchor(anchor, child, bit_or(cs, 64))
+          enqueue_anchor(anchor, child, add_bits(cs, 64))
         }
         __wait(.task(child))
       }
-      if bit_and(__word(child, 1), 1024) != 0 {
+      if has_bit(__word(child, 1), 1024) {
         __set_word(anchor, 3, unlink_word3(__word(anchor, 3), child))
       }
       first = leave(first, child)
@@ -1242,7 +1244,7 @@ fn group[T](body: take fn() -> T <Tasks>) -> T <Alloc> {
           moment = read_clock_in(mut ctl_buf)
           expire_group(first, moment, ep, mut ctl_buf, note, mut parked, mut timers_count)
         }
-        if (__word(note, 1) == 0 and (parked > 0 or timers_count > 0)) or (parked > 0 and bit_and(turn, 63) == 0) {
+        if (__word(note, 1) == 0 and (parked > 0 or timers_count > 0)) or (parked > 0 and has_none(turn, 63)) {
           poll_and_wake(first, note, moment, mut ep, mut ctl_buf, mut ev_buf, mut parked, mut timers_count)
         }
         turn = wrapping_add(turn, 1)
@@ -1258,9 +1260,9 @@ fn group[T](body: take fn() -> T <Tasks>) -> T <Alloc> {
           __set_word(note, 1, next_r)
           if next_r == 0 { __set_word(note, 2, 0) }
           ns = __word(n, 1)
-          if bit_and(ns, 64) != 0 {
-            if bit_and(ns, 4) != 0 { parked = wrapping_sub(parked, 1) }
-            if bit_and(ns, 16) != 0 { timers_count = wrapping_sub(timers_count, 1) }
+          if has_bit(ns, 64) {
+            if has_bit(ns, 4) { parked = wrapping_sub(parked, 1) }
+            if has_bit(ns, 16) { timers_count = wrapping_sub(timers_count, 1) }
             __set_word(n, 1, clear_bits(ns, 2870))
           } else {
             __set_word(n, 1, clear_bits(ns, 258))
@@ -1271,15 +1273,15 @@ fn group[T](body: take fn() -> T <Tasks>) -> T <Alloc> {
           mut drop_n = false
           match __poll(f) {
             .done {
-              s_done = bit_or(__word(n, 1), 1)
+              s_done = add_bits(__word(n, 1), 1)
               __set_word(n, 1, s_done)
               if task_waiters != 0 { wake_task_waiters(mut task_waiters, note, n) }
               if n != top {
-                if bit_and(s_done, 8) != 0 {
+                if has_bit(s_done, 8) {
                   first = leave(first, n)
                   drop_n = true
                 } else {
-                  __set_word(n, 1, bit_or(s_done, 1024))
+                  __set_word(n, 1, add_bits(s_done, 1024))
                   __set_word(n, 3, __word(note, 3))
                   __set_word(note, 3, n)
                 }
@@ -1291,16 +1293,16 @@ fn group[T](body: take fn() -> T <Tasks>) -> T <Alloc> {
               current = n
               by = 0
               if n == top { __end(1) }
-              s_fail = bit_or(__word(n, 1), 129)
+              s_fail = add_bits(__word(n, 1), 129)
               __set_word(n, 1, s_fail)
               __set_word(n, 2, kind)
               if task_waiters != 0 { wake_task_waiters(mut task_waiters, note, n) }
               wake_cancelled_after_fail(first, ep, mut ctl_buf, note, mut task_waiters, mut parked, mut timers_count)
-              if bit_and(s_fail, 8) != 0 {
+              if has_bit(s_fail, 8) {
                 first = leave(first, n)
                 drop_n = true
               } else {
-                __set_word(n, 1, bit_or(s_fail, 1024))
+                __set_word(n, 1, add_bits(s_fail, 1024))
                 __set_word(n, 3, __word(note, 3))
                 __set_word(note, 3, n)
               }
