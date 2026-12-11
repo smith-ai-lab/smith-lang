@@ -139,7 +139,7 @@ impl System for Linux {
     fn raw(asm: &mut Asm, call: Raw) {
         let number = match call {
             Raw::Kind => {
-                asm.mov_w(X0, 0);
+                asm.mov_w(X0, 3);
                 return;
             }
             Raw::Socket => 198,

@@ -89,3 +89,12 @@ Measured on 64 keep-alive connections × 200 requests = 12,800 requests:
 2. **Per-request list allocations/copies (6,697 Ir/req, 24.4%) and 64 KB read buffers pinned across idle connections (20.7 KB/conn RSS, 446 KB/conn `VmSize`)**: Every request runs 44.9 `<copy>`, 39.9 `<stack_take>`, 19.9 `<grow>`, 12.0 `<append>`, 9.0 `<reserve>`, and 7.0 `<pool_take>` calls across `std.task.le32`, `std.http.segments`, `std.http.response_bytes`/`head_bytes`/`ended`, `std.http.copy_of`/`copy_response`, `std.http.fill`, and `std.json`. For resident memory, `std.http.fill` passes `most_read() = 65536` (`std/http.smith:1025`) to `std.net.system_read` (`std/net.smith:897`), which calls `__reserve(65536)` before `recvfrom`; when `recvfrom` returns `EAGAIN`, the task suspends at `wait_to_read` still holding a 128 KB pool piece on its task stack for every idle connection.
 3. **Multi-pass HTTP/1.1 parsing, repeated UTF-8 validation, and per-request route splitting (`std/http1.smith`, `std/http.smith`, `std/text.smith`, ~5,500 Ir/req, 20.0%)**: `std.http1.scan` scans the entire head byte-by-byte in `std.http1.fault` (664 Ir/req, `std/http1.smith:208–223`) before scanning again with `crlf_at`, `token_end`, `is_lower`, and `from_utf8` (2,061 Ir/req in `std.http1` and 916 Ir/req in `<valid>`/`from_utf8`); `std.http.route_match` then splits both the static pattern and the request path (`segments`/`piece`, re-validating UTF-8 per segment) and runs `Describe` (`std.http.kind`) on every request.
 
+### After Cause #1: O(1) scheduler and batched `epoll`/`kqueue` (`std/task.smith`)
+
+Measured on 2026-12-11 on the same machine (Linux 6.18.57 `x86_64`, 2 vCPUs `Intel(R) Xeon(R) CPU @ 2.30GHz`, 7.8 GiB RAM) with `sh measure/hyper/run.sh`:
+
+| Server | Requests / s | Resident memory / connection (1,000 held) | Executable size |
+| --- | ---: | ---: | ---: |
+| `listen` (before) | 31,341 | 20.2 KB (20,209 B) | 178,199 B |
+| `listen` (after) | 45,236 (43,747 / 46,725; +44.3%) | 21.8 KB (21,823 / 21,766 B) | 185,986 B |
+| `hyper` on `tokio` (same runs) | 43,471 (45,348 / 41,593) | 10.9 KB (11,153 / 10,551 B) | 1,368,056 B |
