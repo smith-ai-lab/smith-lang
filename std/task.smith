@@ -1,7 +1,6 @@
-use std.bits (bit_and, bit_xor, shift_right)
+use std.bits (bit_and, bit_not, bit_or, bit_xor, shift_right)
 use std.time (Duration, Instant, milliseconds, until)
-use std.int (saturating_add, wrapping_add, wrapping_mul, wrapping_sub)
-use std.list (push)
+use std.int (narrow, saturating_add, wrapping_add, wrapping_mul, wrapping_sub)
 
 // The functions of task groups: `tasks` opens a group for the rest of a block,
 // `spawn` starts a child in it, and `join` waits for the child and gives its
@@ -372,18 +371,6 @@ fn wake(first: u64, fd: u64) -> u64 {
   woken
 }
 
-// Whether a task waits for a time.
-fn has_timers(first: u64) -> bool {
-  mut found = false
-  mut at = first
-  loop round in 0..9223372036854775807 {
-    if at == 0 { break }
-    if waits_for_time(at) { found = true }
-    at = after(at)
-  }
-  found
-}
-
 // Whether a task waits for the descriptor.
 fn has_waiter(first: u64, fd: u64) -> bool {
   mut found = false
@@ -680,31 +667,56 @@ pub fn wait_to_write_by(handle: Descriptor, span: Duration) -> bool <Tasks> {
   not timed_out()
 }
 
-// Bytes of a number of 32 bits, lowest first.
-fn le32(list: mut List[Byte], n: u64) <Alloc> {
-  b0: Byte = bit_and(n, 255)
-  b1: Byte = bit_and(shift_right(n, 8), 255)
-  b2: Byte = bit_and(shift_right(n, 16), 255)
-  b3: Byte = bit_and(shift_right(n, 24), 255)
-  push(mut list, b0)
-  push(mut list, b1)
-  push(mut list, b2)
-  push(mut list, b3)
+// Clears the bits in `mask` from `s`.
+fn clear_bits(s: u64, mask: u64) -> u64 {
+  bit_and(s, bit_not(mask))
 }
 
-// Asks `epoll` to say once when the descriptor can be read or written. The event
-// is the same twelve bytes of data on every machine that has `epoll`, since the
-// descriptor is written where each machine reads it.
-fn register(ep: i64, fd: Descriptor, write: bool) -> i64 <Alloc> {
-  mut events: u64 = 1073741825
-  if write { events = 1073741828 }
-  mut event: List[Byte] = []
-  le32(mut event, events)
-  le32(mut event, fd)
-  le32(mut event, fd)
-  le32(mut event, fd)
-  added = __system(14, ep, 1, fd, event, 0, 0)
-  if added == -17 { __system(14, ep, 3, fd, event, 0, 0) } else { added }
+// Writes a 32-bit number, lowest byte first, into `buf` at `at`.
+fn put_u32(buf: mut List[Byte], at: 0..29, n: u64)
+  requires buf.size >= 32
+{
+  mut v = n
+  loop i in 0..4 {
+    b: Byte = bit_and(v, 255)
+    buf[at + i] = b
+    v = shift_right(v, 8)
+  }
+}
+
+// Writes a 64-bit number, lowest byte first, into `buf` at `at`.
+fn put_u64(buf: mut List[Byte], at: 0..25, n: u64)
+  requires buf.size >= 32
+{
+  mut v = n
+  loop i in 0..8 {
+    b: Byte = bit_and(v, 255)
+    buf[at + i] = b
+    v = shift_right(v, 8)
+  }
+}
+
+// Reads a 64-bit number, lowest byte first, from `buf` at `at`.
+fn get_le64(buf: List[Byte], at: Nat) -> u64
+  requires at + 8 <= buf.size
+{
+  b0: u64 = buf[at]
+  b1: u64 = buf[at + 1]
+  b2: u64 = buf[at + 2]
+  b3: u64 = buf[at + 3]
+  b4: u64 = buf[at + 4]
+  b5: u64 = buf[at + 5]
+  b6: u64 = buf[at + 6]
+  b7: u64 = buf[at + 7]
+  lo = bit_or(
+    bit_or(b0, wrapping_mul(b1, 256)),
+    bit_or(wrapping_mul(b2, 65536), wrapping_mul(b3, 16777216)),
+  )
+  hi = bit_or(
+    bit_or(b4, wrapping_mul(b5, 256)),
+    bit_or(wrapping_mul(b6, 65536), wrapping_mul(b7, 16777216)),
+  )
+  bit_or(lo, wrapping_mul(hi, 4294967296))
 }
 
 // Whether the kernel is macOS's, whose scheduler waits with `kqueue` and not
@@ -713,39 +725,31 @@ fn on_macos() -> bool {
   __system(12) == 1
 }
 
-// Bytes of a number of 64 bits, lowest first.
-fn le64(list: mut List[Byte], n: u64) <Alloc> {
-  low: u64 = bit_and(n, 4294967295)
-  high: u64 = shift_right(n, 32)
-  le32(mut list, low)
-  le32(mut list, high)
+// Whether the target is Linux arm64, where `struct epoll_event` is 16 bytes
+// with `data.u64` at offset 8 instead of 12 bytes packed with `data.u64` at 4.
+fn on_linux_arm64() -> bool {
+  __system(12) == 3
 }
 
-// The number that the eight bytes from `at` are, the low one first.
-fn word64(bytes: List[Byte], at: Nat) -> u64 {
-  mut n: u64 = 0
-  mut scale: u64 = 1
-  loop i in 0..bytes.size {
-    if i >= at and i < at + 8 {
-      wide: u64 = bytes[i]
-      n = wrapping_add(n, wrapping_mul(wide, scale))
-      scale = wrapping_mul(scale, 256)
-    }
+// Turns a non-negative kernel return into a `Nat`, or 0 when negative.
+fn non_negative(n: i64) -> Nat {
+  maybe: Option[Nat] = narrow(n)
+  match maybe {
+    .some(v) { v }
+    .none { 0 }
   }
-  n
 }
 
 // The milliseconds the clock of the system says, which only goes forward: the
-// monotonic clock, 1 on Linux and 6 on macOS.
-fn read_clock() -> u64 <Alloc> {
-  mut stamp: List[Byte] = []
-  le64(mut stamp, 0)
-  le64(mut stamp, 0)
+// monotonic clock, 1 on Linux and 6 on macOS. Reuses `buf` with no allocation.
+fn read_clock_in(buf: mut List[Byte]) -> u64 {
+  if buf.size < 32 { return 0 }
+  loop i in 0..16 { buf[i] = 0 }
   mut clock: i64 = 1
   if on_macos() { clock = 6 }
-  _ = __system(18, clock, stamp, 0, 0, 0, 0)
-  seconds = word64(stamp, 0)
-  part: u64 = word64(stamp, 8) / 1000000
+  _ = __system(18, clock, buf, 0, 0, 0, 0)
+  seconds = get_le64(buf, 0)
+  part: u64 = get_le64(buf, 8) / 1000000
   wrapping_add(wrapping_mul(seconds, 1000), part)
 }
 
@@ -755,8 +759,9 @@ fn read_clock() -> u64 <Alloc> {
 // would otherwise be woken up to a millisecond before the time it asked for. It
 // is the largest number when the sum is more, so a wait that long never ends by
 // its time, where a sum that wrapped would be a moment that has gone.
-fn moment(t: u64) -> u64 <Alloc> {
-  saturating_add(saturating_add(read_clock(), 1), t)
+fn moment_in(buf: mut List[Byte], t: u64) -> u64 {
+  now = read_clock_in(mut buf)
+  saturating_add(saturating_add(now, 1), t)
 }
 
 // The moment, on the clock of a test, that a wait of `t` milliseconds that begins
@@ -771,78 +776,398 @@ fn make_queue() -> i64 {
   if on_macos() { __system(16, 0, 0, 0, 0, 0, 0) } else { __system(13, 0, 0, 0, 0, 0, 0) }
 }
 
-// Asks `kqueue` to say once when the descriptor can be read or written: one
-// `kevent` of 32 bytes, which is the descriptor, the filter (-1 to read and -2 to
-// write), the flags that add it and drop it once it has said so, and zeros.
-fn register_kqueue(kq: i64, fd: Descriptor, write: bool) -> i64 <Alloc> {
-  mut word: u64 = 1179647
-  if write { word = 1179646 }
-  mut change: List[Byte] = []
-  le32(mut change, fd)
-  le32(mut change, 0)
-  le32(mut change, word)
-  le32(mut change, 0)
-  le32(mut change, 0)
-  le32(mut change, 0)
-  le32(mut change, 0)
-  le32(mut change, 0)
-  __system(17, kq, change, 1, 0, 0, 0)
-}
-
-// The descriptor that `kqueue` says is ready, waiting for it when the time is
-// negative, and none when it says nothing.
-fn ready_kqueue(kq: i64, time: i64) -> Option[u64] <Alloc> {
-  buffer: List[Byte] = __reserve(32)
-  mut got: i64 = 0
-  if time < 0 {
-    got = __system(17, kq, 0, 0, buffer, 1, 0)
+// Asks `epoll` to say once when `fd` can be read or written, storing the task
+// address in `epoll_event.data.u64` for O(1) wakeup. When `armed` is true, tries
+// `EPOLL_CTL_MOD` first to avoid `-EEXIST` on steady-state keep-alive waits.
+fn register_epoll(ep: i64, ctl: mut List[Byte], fd: Descriptor, task: u64, write: bool, armed: bool) -> i64 {
+  if ctl.size < 32 { return -1 }
+  mut events: u64 = 1073741825
+  if write { events = 1073741828 }
+  put_u32(mut ctl, 0, events)
+  if on_linux_arm64() {
+    if ctl.size >= 32 { put_u32(mut ctl, 4, 0) }
+    if ctl.size >= 32 { put_u64(mut ctl, 8, task) }
   } else {
-    // The time to wait is a pair of numbers, the seconds and the nanoseconds.
-    ms: u64 = time
-    mut limit: List[Byte] = []
-    le64(mut limit, ms / 1000)
-    le64(mut limit, (ms % 1000) * 1000000)
-    got = __system(17, kq, 0, 0, buffer, 1, limit)
+    if ctl.size >= 32 { put_u64(mut ctl, 4, task) }
   }
-  if got != 1 { return .none }
-  event = __sized(take buffer, 32)
-  if event.size < 4 { return .none }
-  b0: u64 = event[0]
-  b1: u64 = event[1]
-  b2: u64 = event[2]
-  b3: u64 = event[3]
-  .some(wrapping_add(b0, wrapping_add(wrapping_mul(b1, 256), wrapping_add(wrapping_mul(b2, 65536), wrapping_mul(b3, 16777216)))))
+  if armed {
+    r = __system(14, ep, 3, fd, ctl, 0, 0)
+    if r == -2 { __system(14, ep, 1, fd, ctl, 0, 0) } else { r }
+  } else {
+    r = __system(14, ep, 1, fd, ctl, 0, 0)
+    if r == -17 { __system(14, ep, 3, fd, ctl, 0, 0) } else { r }
+  }
 }
 
-// Asks the system's queue to say once when the descriptor can be read or written.
-fn register_wait(queue: i64, fd: Descriptor, write: bool) -> i64 <Alloc> {
-  if on_macos() { register_kqueue(queue, fd, write) } else { register(queue, fd, write) }
+// Writes a 32-byte `kevent` into `ctl` and submits it to `kqueue`.
+fn submit_kevent(kq: i64, ctl: mut List[Byte], fd: u64, word: u64, task: u64) -> i64 {
+  if ctl.size < 32 { return -1 }
+  put_u64(mut ctl, 0, fd)
+  if ctl.size >= 32 { put_u32(mut ctl, 8, word) }
+  if ctl.size >= 32 {
+    loop i in 12..24 { ctl[i] = 0 }
+    put_u64(mut ctl, 24, task)
+  }
+  __system(17, kq, ctl, 1, 0, 0, 0)
 }
 
-// The descriptor the system's queue says is ready, as below.
-fn ready(queue: i64, time: i64) -> Option[u64] <Alloc> {
-  if on_macos() { ready_kqueue(queue, time) } else { ready_descriptor(queue, time) }
+// Asks the system's queue to say once when `fd` can be read or written.
+fn register_wait_buf(queue: i64, ctl: mut List[Byte], fd: Descriptor, task: u64, write: bool, armed: bool) -> i64 {
+  if on_macos() {
+    mut word: u64 = 1179647
+    if write { word = 1179646 }
+    res = submit_kevent(queue, mut ctl, fd, word, task)
+    res
+  } else {
+    res = register_epoll(queue, mut ctl, fd, task, write, armed)
+    res
+  }
 }
 
-// The descriptor that `epoll` says is ready, waiting for it when the time is
-// negative, and none when it says nothing.
-fn ready_descriptor(ep: i64, time: i64) -> Option[u64] <Alloc> {
-  buffer: List[Byte] = __reserve(16)
-  got = __system(15, ep, buffer, 1, time, 0, 0)
-  if got != 1 { return .none }
-  event = __sized(take buffer, 16)
-  if event.size < 12 { return .none }
-  b0: u64 = event[8]
-  b1: u64 = event[9]
-  b2: u64 = event[10]
-  b3: u64 = event[11]
-  .some(wrapping_add(b0, wrapping_add(wrapping_mul(b1, 256), wrapping_add(wrapping_mul(b2, 65536), wrapping_mul(b3, 16777216)))))
+// Removes a pending descriptor registration when a waiting task is woken by
+// timeout or cancellation so the queue never delivers a stale task address.
+fn unregister_wait_buf(queue: i64, ctl: mut List[Byte], fd: u64, write: bool) {
+  if queue < 0 { return }
+  if on_macos() {
+    mut word: u64 = 196607
+    if write { word = 196606 }
+    _ = submit_kevent(queue, mut ctl, fd, word, 0)
+  } else {
+    _ = __system(14, queue, 2, fd, 0, 0, 0)
+  }
+}
+
+// Waits for up to 64 ready events from `epoll` or `kqueue`, returning how many
+// were written into `ev_buf`.
+fn poll_queue(queue: i64, ctl: mut List[Byte], ev_buf: List[Byte], time: i64) -> i64 {
+  if ctl.size < 32 or ev_buf.size < 2048 { return 0 }
+  if on_macos() {
+    if time < 0 {
+      __system(17, queue, 0, 0, ev_buf, 64, 0)
+    } else {
+      ms: u64 = non_negative(time)
+      put_u64(mut ctl, 0, ms / 1000)
+      if ctl.size >= 32 { put_u64(mut ctl, 8, (ms % 1000) * 1000000) }
+      __system(17, queue, 0, 0, ev_buf, 64, ctl)
+    }
+  } else {
+    __system(15, queue, ev_buf, 64, time, 0, 0)
+  }
+}
+
+// Unlinks `target` from a singly-linked list threaded through header word 3.
+fn unlink_word3(head: u64, target: u64) -> u64 {
+  if head == target { return __word(target, 3) }
+  mut at = head
+  loop round in 0..9223372036854775807 {
+    if at == 0 { break }
+    next = __word(at, 3)
+    if next == target {
+      __set_word(at, 3, __word(target, 3))
+      break
+    }
+    at = next
+  }
+  head
+}
+
+// Whether any task in `task_waiters` (threaded through word 3) waits for `n`.
+fn is_in_task_waiters(task_waiters: u64, n: u64) -> bool {
+  mut at = task_waiters
+  loop round in 0..9223372036854775807 {
+    if at == 0 { return false }
+    if __word(at, 2) == n { return true }
+    at = __word(at, 3)
+  }
+  false
+}
+
+// Enqueues `task` at the tail of the FIFO ready queue stored in `anchor` words
+// 1 (head) and 2 (tail), if `task` is neither ended nor already in the queue.
+fn enqueue_anchor(anchor: u64, task: u64, base_state: u64) {
+  if bit_and(base_state, 257) == 0 {
+    __set_word(task, 1, bit_or(base_state, 256))
+    __set_word(task, 2, 0)
+    tail = __word(anchor, 2)
+    if tail == 0 {
+      __set_word(anchor, 1, task)
+      __set_word(anchor, 2, task)
+    } else {
+      __set_word(tail, 2, task)
+      __set_word(anchor, 2, task)
+    }
+  } else {
+    __set_word(task, 1, base_state)
+  }
+}
+
+// Wakes every task in `task_waiters` waiting on `done_task`, enqueuing each
+// into the ready queue stored in `anchor`.
+fn wake_task_waiters(task_waiters: mut u64, anchor: u64, done_task: u64) {
+  mut prev: u64 = 0
+  mut at = task_waiters
+  loop round in 0..9223372036854775807 {
+    if at == 0 { break }
+    next = __word(at, 3)
+    if __word(at, 2) == done_task {
+      if prev == 0 { task_waiters = next } else { __set_word(prev, 3, next) }
+      ws = clear_bits(__word(at, 1), 2)
+      enqueue_anchor(anchor, at, ws)
+    } else {
+      prev = at
+    }
+    at = next
+  }
+}
+
+// Reaps ended tasks in `anchor` word 3 (`unreaped`) whose handle was dropped
+// after they ended.
+fn reap_unreaped(first: mut u64, anchor: u64, task_waiters: u64) {
+  mut prev: u64 = 0
+  mut at = __word(anchor, 3)
+  loop round in 0..9223372036854775807 {
+    if at == 0 { break }
+    next = __word(at, 3)
+    if bit_and(__word(at, 1), 8) != 0 and not is_in_task_waiters(task_waiters, at) {
+      if prev == 0 { __set_word(anchor, 3, next) } else { __set_word(prev, 3, next) }
+      first = leave(first, at)
+      __drop(__frame_at(at))
+    } else {
+      prev = at
+    }
+    at = next
+  }
+}
+
+// Expires tasks in `first` whose deadline has arrived at `moment`, unregistering
+// any pending descriptor waits and enqueuing each into `anchor`. Sets
+// `timers_count` to the exact number of tasks still waiting on a timer.
+fn expire_group(
+  first: u64,
+  moment: u64,
+  ep: i64,
+  ctl: mut List[Byte],
+  anchor: u64,
+  parked: mut u64,
+  timers_count: mut u64,
+) {
+  mut remaining: u64 = 0
+  mut at = first
+  loop round in 0..9223372036854775807 {
+    if at == 0 { break }
+    ts = __word(at, 1)
+    if bit_and(ts, 16) != 0 {
+      if ms_left(__word(at, 3), moment) == 0 {
+        if bit_and(ts, 4) != 0 {
+          unregister_wait_buf(ep, mut ctl, __word(at, 2), bit_and(ts, 2048) != 0)
+          parked = wrapping_sub(parked, 1)
+        }
+        cleared = bit_or(clear_bits(ts, 2580), 32)
+        enqueue_anchor(anchor, at, cleared)
+      } else {
+        remaining = wrapping_add(remaining, 1)
+      }
+    }
+    at = __word(at, 0)
+  }
+  timers_count = remaining
+}
+
+// Wakes any tasks in `first` that were marked cancelled during a failed poll's
+// unwinding while parked on I/O, a timer, or another task.
+fn wake_cancelled_after_fail(
+  first: u64,
+  ep: i64,
+  ctl: mut List[Byte],
+  anchor: u64,
+  task_waiters: mut u64,
+  parked: mut u64,
+  timers_count: mut u64,
+) {
+  mut at = first
+  loop round in 0..9223372036854775807 {
+    if at == 0 { break }
+    cs = __word(at, 1)
+    if bit_and(cs, 64) != 0 and bit_and(cs, 257) == 0 {
+      if bit_and(cs, 4) != 0 {
+        unregister_wait_buf(ep, mut ctl, __word(at, 2), bit_and(cs, 2048) != 0)
+        parked = wrapping_sub(parked, 1)
+      }
+      if bit_and(cs, 16) != 0 { timers_count = wrapping_sub(timers_count, 1) }
+      if bit_and(cs, 2) != 0 { task_waiters = unlink_word3(task_waiters, at) }
+      cleared = clear_bits(cs, 2614)
+      enqueue_anchor(anchor, at, cleared)
+    }
+    at = __word(at, 0)
+  }
+}
+
+// Wakes every task reported ready in `ev_buf` from a batched `poll_queue` call.
+fn wake_event_batch(
+  ev_buf: List[Byte],
+  got: i64,
+  anchor: u64,
+  parked: mut u64,
+  timers_count: mut u64,
+) {
+  if ev_buf.size < 2048 { return }
+  mut stride: 0..64 = 12
+  mut data_off: 0..64 = 4
+  if on_macos() {
+    stride = 32
+    data_off = 24
+  } else if on_linux_arm64() {
+    stride = 16
+    data_off = 8
+  }
+  mut count: 0..65 = 0
+  raw_count = non_negative(got)
+  if raw_count > 64 { count = 64 } else { count = raw_count }
+  loop i in 0..count {
+    off: Nat = i * stride + data_off
+    if off + 8 <= ev_buf.size {
+      task = get_le64(ev_buf, off)
+      if task != 0 {
+        es = __word(task, 1)
+        if bit_and(es, 4) != 0 {
+          parked = wrapping_sub(parked, 1)
+          if bit_and(es, 16) != 0 { timers_count = wrapping_sub(timers_count, 1) }
+          cleared = clear_bits(es, 2100)
+          enqueue_anchor(anchor, task, cleared)
+        }
+      }
+    }
+  }
+}
+
+// Parks task `n` on what `w` waits for, lazily creating `ep` and reusable
+// `ctl_buf`/`ev_buf` when needed.
+fn park_task(
+  n: u64,
+  w: Wait,
+  by: u64,
+  note: u64,
+  ep: mut i64,
+  ctl_buf: mut List[Byte],
+  ev_buf: mut List[Byte],
+  task_waiters: mut u64,
+  parked: mut u64,
+  timers_count: mut u64,
+) <Alloc> {
+  match w {
+    .task(t) {
+      if has_ended(t) {
+        enqueue_anchor(note, n, __word(n, 1))
+      } else {
+        __set_word(n, 1, bit_or(__word(n, 1), 2))
+        __set_word(n, 2, t)
+        __set_word(n, 3, task_waiters)
+        task_waiters = n
+      }
+    }
+    .read(h) {
+      if ep < 0 { ep = make_queue() }
+      if ctl_buf.size < 32 { ctl_buf = __sized(__reserve(32), 32) }
+      if ev_buf.size < 2048 { ev_buf = __sized(__reserve(2048), 2048) }
+      s0 = __word(n, 1)
+      armed = bit_and(s0, 512) != 0
+      _ = register_wait_buf(ep, mut ctl_buf, h.number, n, false, armed)
+      __set_word(n, 1, bit_or(clear_bits(s0, 2080), 516))
+      __set_word(n, 2, h.number)
+      parked = wrapping_add(parked, 1)
+    }
+    .write(h) {
+      if ep < 0 { ep = make_queue() }
+      if ctl_buf.size < 32 { ctl_buf = __sized(__reserve(32), 32) }
+      if ev_buf.size < 2048 { ev_buf = __sized(__reserve(2048), 2048) }
+      s0 = __word(n, 1)
+      armed = bit_and(s0, 512) != 0
+      _ = register_wait_buf(ep, mut ctl_buf, h.number, n, true, armed)
+      __set_word(n, 1, bit_or(clear_bits(s0, 32), 2564))
+      __set_word(n, 2, h.number)
+      parked = wrapping_add(parked, 1)
+    }
+    .time(t) {
+      if ctl_buf.size < 32 { ctl_buf = __sized(__reserve(32), 32) }
+      dl = moment_in(mut ctl_buf, t)
+      s0 = __word(n, 1)
+      __set_word(n, 1, bit_or(clear_bits(s0, 32), 16))
+      __set_word(n, 3, dl)
+      timers_count = wrapping_add(timers_count, 1)
+    }
+    .read_by(h) {
+      if ep < 0 { ep = make_queue() }
+      if ctl_buf.size < 32 { ctl_buf = __sized(__reserve(32), 32) }
+      if ev_buf.size < 2048 { ev_buf = __sized(__reserve(2048), 2048) }
+      s0 = __word(n, 1)
+      armed = bit_and(s0, 512) != 0
+      _ = register_wait_buf(ep, mut ctl_buf, h.number, n, false, armed)
+      dl = moment_in(mut ctl_buf, by)
+      __set_word(n, 1, bit_or(clear_bits(s0, 2080), 532))
+      __set_word(n, 2, h.number)
+      __set_word(n, 3, dl)
+      parked = wrapping_add(parked, 1)
+      timers_count = wrapping_add(timers_count, 1)
+    }
+    .write_by(h) {
+      if ep < 0 { ep = make_queue() }
+      if ctl_buf.size < 32 { ctl_buf = __sized(__reserve(32), 32) }
+      if ev_buf.size < 2048 { ev_buf = __sized(__reserve(2048), 2048) }
+      s0 = __word(n, 1)
+      armed = bit_and(s0, 512) != 0
+      _ = register_wait_buf(ep, mut ctl_buf, h.number, n, true, armed)
+      dl = moment_in(mut ctl_buf, by)
+      __set_word(n, 1, bit_or(clear_bits(s0, 32), 2580))
+      __set_word(n, 2, h.number)
+      __set_word(n, 3, dl)
+      parked = wrapping_add(parked, 1)
+      timers_count = wrapping_add(timers_count, 1)
+    }
+  }
+}
+
+// Polls the system queue for ready events (blocking when no task is ready) and
+// expires any timers that fired while waiting.
+fn poll_and_wake(
+  first: u64,
+  note: u64,
+  moment: u64,
+  ep: mut i64,
+  ctl_buf: mut List[Byte],
+  ev_buf: mut List[Byte],
+  parked: mut u64,
+  timers_count: mut u64,
+) <Alloc> {
+  mut time: i64 = 0
+  if __word(note, 1) == 0 {
+    time = -1
+    if timers_count > 0 {
+      soon = nearest(first, moment)
+      if soon > 0 {
+        if soon > 2147483647 { time = 2147483647 } else { time = soon }
+      }
+    }
+  }
+  if ep < 0 { ep = make_queue() }
+  if ctl_buf.size < 32 { ctl_buf = __sized(__reserve(32), 32) }
+  if ev_buf.size < 2048 { ev_buf = __sized(__reserve(2048), 2048) }
+  got = poll_queue(ep, mut ctl_buf, ev_buf, time)
+  if got > 0 {
+    wake_event_batch(ev_buf, got, note, mut parked, mut timers_count)
+  }
+  if timers_count > 0 {
+    moment2 = read_clock_in(mut ctl_buf)
+    expire_group(first, moment2, ep, mut ctl_buf, note, mut parked, mut timers_count)
+  }
 }
 
 // The scheduler of a group that no scheduler is in force of: its children are
-// run in turn, each until it waits, and when every one waits for the system the
-// group waits for the system, in `epoll` or in `kqueue`, for a descriptor to be ready. It holds
-// numbers and nothing else, as every scheduler does.
+// run in FIFO turn order from an intrusive O(1) ready queue, and when none can
+// run (or periodically to prevent I/O starvation) the group polls `epoll` or
+// `kqueue` for up to 64 ready events at once, waking each task in O(1) via its
+// frame address stored in the event's user data. It keeps the same four
+// captured state words as `test_scheduler_with_io`, holding the ready queue
+// head/tail and unreaped list head in `anchor` words 1..3.
 fn group[T](body: take fn() -> T <Tasks>) -> T <Alloc> {
   mut first: u64 = 0
   mut anchor: u64 = 0
@@ -856,6 +1181,7 @@ fn group[T](body: take fn() -> T <Tasks>) -> T <Alloc> {
       n = enter(__address(work), first)
       first = n
       __set_word(anchor, 0, first)
+      enqueue_anchor(anchor, n, 0)
       n
     },
     finish: fn(child) {
@@ -866,9 +1192,13 @@ fn group[T](body: take fn() -> T <Tasks>) -> T <Alloc> {
       loop round in 0..9223372036854775807 {
         if has_ended(child) { break }
         if is_cancelled(current) and not is_cancelled(child) {
-          __set_word(child, 1, wrapping_add(state(child), 64))
+          cs = __word(child, 1)
+          enqueue_anchor(anchor, child, bit_or(cs, 64))
         }
         __wait(.task(child))
+      }
+      if bit_and(__word(child, 1), 1024) != 0 {
+        __set_word(anchor, 3, unlink_word3(__word(anchor, 3), child))
       }
       first = leave(first, child)
       __set_word(anchor, 0, first)
@@ -885,111 +1215,101 @@ fn group[T](body: take fn() -> T <Tasks>) -> T <Alloc> {
     timed_out: { is_timed_out(current) },
     limit: fn(ms) { by = ms },
     body: {
-      // A frame that holds the head of the chain where no failure takes it.
+      // A frame whose four header words hold `first`, `ready_head`,
+      // `ready_tail`, and `unreaped` across polls so a failed poll never loses them.
       spare = __frame({ 0 })
       note = __address(spare)
+      __set_word(note, 0, 0)
+      __set_word(note, 1, 0)
+      __set_word(note, 2, 0)
+      __set_word(note, 3, 0)
       root = __frame(take body)
       top = enter(__address(root), first)
       first = top
+      __set_word(note, 0, first)
+      enqueue_anchor(note, top, 0)
       anchor = note
+      mut task_waiters: u64 = 0
+      mut timers_count: u64 = 0
+      mut ctl_buf: List[Byte] = []
+      mut ev_buf: List[Byte] = []
       loop round in 0..9223372036854775807 {
         if has_ended(top) { break }
-        first = reap(first)
-        // The clock is read only when a task waits for a time, and once for the turn
-        // to decide which tasks' times have come and how long to wait for the next,
-        // so that a time that comes between two reads is neither missed by the one
-        // nor counted as left by the other.
-        timers = has_timers(first)
+        if __word(note, 3) != 0 { reap_unreaped(mut first, note, task_waiters) }
         mut moment: u64 = 0
-        if timers {
-          moment = read_clock()
-          parked = wrapping_sub(parked, expire(first, moment))
+        if timers_count > 0 {
+          if ctl_buf.size < 32 { ctl_buf = __sized(__reserve(32), 32) }
+          moment = read_clock_in(mut ctl_buf)
+          expire_group(first, moment, ep, mut ctl_buf, note, mut parked, mut timers_count)
         }
-        mut many = count_runnable(first)
-        mut soon: u64 = 0
-        if timers and many == 0 { soon = nearest(first, moment) }
-        if parked > 0 or soon > 0 {
-          // The system's queue is asked what is ready, and when nothing can run it
-          // is waited in until the nearest time that a task waits for, or for ever
-          // when none waits for one.
-          mut time: i64 = 0
-          if many == 0 {
-            time = -1
-            if soon > 0 {
-              if soon > 2147483647 { time = 2147483647 } else { time = soon }
-            }
-          }
-          if ep < 0 { ep = make_queue() }
-          match ready(ep, time) {
-            .some(fd) { parked = wrapping_sub(parked, wake(first, fd)) }
-            .none { }
-          }
-          if timers { parked = wrapping_sub(parked, expire(first, read_clock())) }
-          many = count_runnable(first)
+        if (__word(note, 1) == 0 and (parked > 0 or timers_count > 0)) or (parked > 0 and bit_and(turn, 63) == 0) {
+          poll_and_wake(first, note, moment, mut ep, mut ctl_buf, mut ev_buf, mut parked, mut timers_count)
         }
         turn = wrapping_add(turn, 1)
-        if many == 0 {
-          // No task can run now. When one waits for a time or for the system the
-          // turn is made again, as when the wait for them ended early, and only
-          // when none does is it so for ever.
-          if not timers and parked == 0 {
+        head = __word(note, 1)
+        if head == 0 {
+          if timers_count == 0 and parked == 0 {
             __eprint("every task waits, and none can run")
             __end(1)
           }
         } else {
-          k = turn % many
-          n = nth_runnable(first, k)
-          // A task that was asked to end stops waiting for what it waited for.
-          if is_cancelled(n) and waits_for_descriptor(n) { parked = wrapping_sub(parked, 1) }
-          if is_cancelled(n) { woken_by(n, false) }
-          runs_again(n)
+          n = head
+          next_r = __word(n, 2)
+          __set_word(note, 1, next_r)
+          if next_r == 0 { __set_word(note, 2, 0) }
+          ns = __word(n, 1)
+          if bit_and(ns, 64) != 0 {
+            if bit_and(ns, 4) != 0 { parked = wrapping_sub(parked, 1) }
+            if bit_and(ns, 16) != 0 { timers_count = wrapping_sub(timers_count, 1) }
+            __set_word(n, 1, clear_bits(ns, 2870))
+          } else {
+            __set_word(n, 1, clear_bits(ns, 258))
+          }
           current = n
           f = __frame_at(n)
           __set_word(note, 0, first)
+          mut drop_n = false
           match __poll(f) {
-            .done { ended(n) }
+            .done {
+              s_done = bit_or(__word(n, 1), 1)
+              __set_word(n, 1, s_done)
+              if task_waiters != 0 { wake_task_waiters(mut task_waiters, note, n) }
+              if n != top {
+                if bit_and(s_done, 8) != 0 {
+                  first = leave(first, n)
+                  drop_n = true
+                } else {
+                  __set_word(n, 1, bit_or(s_done, 1024))
+                  __set_word(n, 3, __word(note, 3))
+                  __set_word(note, 3, n)
+                }
+              }
+            }
             .failed(kind) {
               first = __word(note, 0)
               anchor = note
               current = n
               by = 0
               if n == top { __end(1) }
-              ended_by_failure(n, kind)
-            }
-            .waiting(w) {
-              match w {
-                .task(t) { waits_on_task(n, t) }
-                .read(h) {
-                  if ep < 0 { ep = make_queue() }
-                  _ = register_wait(ep, h.number, false)
-                  waits_on_descriptor(n, h.number)
-                  parked = wrapping_add(parked, 1)
-                }
-                .write(h) {
-                  if ep < 0 { ep = make_queue() }
-                  _ = register_wait(ep, h.number, true)
-                  waits_on_descriptor(n, h.number)
-                  parked = wrapping_add(parked, 1)
-                }
-                .time(t) { waits_on_time(n, moment(t)) }
-                .read_by(h) {
-                  if ep < 0 { ep = make_queue() }
-                  _ = register_wait(ep, h.number, false)
-                  waits_on_descriptor(n, h.number)
-                  waits_on_time(n, moment(by))
-                  parked = wrapping_add(parked, 1)
-                }
-                .write_by(h) {
-                  if ep < 0 { ep = make_queue() }
-                  _ = register_wait(ep, h.number, true)
-                  waits_on_descriptor(n, h.number)
-                  waits_on_time(n, moment(by))
-                  parked = wrapping_add(parked, 1)
-                }
+              s_fail = bit_or(__word(n, 1), 129)
+              __set_word(n, 1, s_fail)
+              __set_word(n, 2, kind)
+              if task_waiters != 0 { wake_task_waiters(mut task_waiters, note, n) }
+              wake_cancelled_after_fail(first, ep, mut ctl_buf, note, mut task_waiters, mut parked, mut timers_count)
+              if bit_and(s_fail, 8) != 0 {
+                first = leave(first, n)
+                drop_n = true
+              } else {
+                __set_word(n, 1, bit_or(s_fail, 1024))
+                __set_word(n, 3, __word(note, 3))
+                __set_word(note, 3, n)
               }
             }
+            .waiting(w) {
+              park_task(n, w, by, note, mut ep, mut ctl_buf, mut ev_buf, mut task_waiters, mut parked, mut timers_count)
+            }
           }
-          __consume(take f)
+          if drop_n { __drop(take f) } else { __consume(take f) }
         }
       }
       // The tasks still in the group are asked to end, and each leaves by the
