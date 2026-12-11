@@ -15,3 +15,77 @@ The time each step takes is measured from the first program, so a slowdown is se
 - The first line names the fields: `commit`, `date`, `compiler_build_ms`, `compiler_bytes` (the optimized executable), `test_ms`, `job_ms`, and `programs`. `programs` holds space-separated `<case>/<target>/<field>=<value>` entries, for each file in `bootstrap/tests/cases` that builds and each target the job's machine can build for. The fields are each stage and `total` as `<stage>_ms`, and `bytes`, and `run_ms` only for the target the machine can run. The entries grow with the cases and targets, so the first line stays the same.
 - `measure/hyper/run.sh` holds `listen` against `hyper` on `tokio` on Linux, with a client of the standard library for both: requests a second from 64 connections that each ask one after another, the resident memory for each of 1,000 connections held open and answered, the time to build, and the size of the executable. It is a crate of its own with its own `Cargo.lock`, and CI does not build it. When it was written, on the machine that wrote it, `listen` gave about 52,000 requests a second and 20 KB for a connection in an executable of 110 KB built in 0.15 s, and `hyper` gave about 141,000 and 11 KB in an executable of 1.4 MB built with its dependencies in 13 s.
 - To trace a change for the worse, read `history.csv` on the `timings` branch, find the first line where a field jumped, and take its `commit`.
+
+## Profile of `listen` against `hyper`
+
+Measured on 2026-12-10 on Linux 6.18.57 (`x86_64`), 2 vCPUs (`Intel(R) Xeon(R) CPU @ 2.30GHz`), 7.8 GiB RAM, with `measure/hyper/run.sh` (64 keep-alive connections asking `GET /users/7` for 3 s, then 1,000 open connections answered and held; `hyper` built with `CARGO_BUILD_JOBS=1`).
+
+| Server | Requests / s | Resident memory / connection (1,000 held) | Executable size | Build time |
+| --- | ---: | ---: | ---: | ---: |
+| `listen` | 31,000 (30,760 / 31,328) | 20.7 KB (19,800 / 21,524 B; 446 KB `VmSize`) | 178,199 B | 1.23 s |
+| `hyper` on `tokio` | 48,200 (48,552 / 47,820) | 11.0 KB (10,649 / 11,378 B) | 1,364,816 B | 41.41 s |
+
+### Instructions a request (`callgrind`)
+
+Both servers were run under `valgrind --tool=callgrind` on the same fixed load: 64 keep-alive connections sending `GET /users/7`, taking the steady-state difference between 110 and 10 requests a connection (6,400 requests). `listen` was built with `smith build --map` and mapped with `--dump-instr=yes`, as [Speed](speed.md) describes for `json`.
+
+- **`listen`: 27,447 instructions / request** (175,663,614 Ir / 6,400 requests) — 3.12× `hyper`.
+- **`hyper`: 8,801 instructions / request** (56,325,473 Ir / 6,400 requests, across all worker threads).
+
+`listen` by category:
+
+| Category | Ir / req | Share |
+| --- | ---: | ---: |
+| `std.task` (scheduler & task list) | 12,307 | 44.8% |
+| Runtime memory & list ops (`<copy>`, `<stack_take>`, `<grow>`, `<append>`, `<push>`, `<reserve>`, `<stack_release>`, `<pool_take>`, `<stack_free_all>`, `<pool_give>`) | 6,697 | 24.4% |
+| `std.http` & `std.message` (routing, copying, response formatting) | 3,037 | 11.1% |
+| `std.http1` (HTTP/1.1 request-head parsing) | 2,061 | 7.5% |
+| UTF-8 validation & `std.text` (`<valid>`, `from_utf8`) | 916 | 3.3% |
+| `std.net` (socket read/write) | 693 | 2.5% |
+| JSON & serialization (`<deserialize[user.Args]>`, `std.json.*`) | 680 | 2.5% |
+| Other (`<outside>`, `<equal>`, `<digits>`, `<join>`, etc.) | 1,056 | 3.8% |
+
+`listen` largest functions and hot lines:
+
+| Function | Ir / req | Share | Hot source line(s) / callers |
+| --- | ---: | ---: | --- |
+| `std.task.state` | 3,072 | 11.2% | `std/task.smith:192` |
+| `std.task.bits` | 2,171 | 7.9% | `std/task.smith:200` |
+| `<copy>` | 1,811 | 6.6% | 44.9 calls/req (`<grow>` 19.9, `<reserve>` 9.0, `<append>` 8.0, `<join>` 8.0) |
+| `std.task.after` | 1,515 | 5.5% | `std/task.smith:190` |
+| `<stack_take>` | 1,340 | 4.9% | 39.9 calls/req (`<grow>` 20.9, `<reserve>` 10.0, `<join>` 3.0) |
+| `std.task.count_runnable` | 1,247 | 4.5% | `std/task.smith:331` (606), `:329` (363), `:327` (254) |
+| `std.task.nth_runnable` | 1,151 | 4.2% | `std/task.smith:341` (424), `:345` (424), `:343` (303) |
+| `<grow>` | 929 | 3.4% | 19.9 calls/req (`std.task.le32` 4.9, `<push>` 4.0, `std.http.segments` 4.0, `std.json.field` 3.0, `std.http.ended` 2.0) |
+| `std.task.runnable` | 741 | 2.7% | `std/task.smith:319–324` |
+| `std.http1.fault` | 664 | 2.4% | `std/http1.smith:208–223` (`:218` 252) |
+| `<append>` | 560 | 2.0% | 12.0 calls/req (`response_bytes` 4.0, `copy_response` 2.0, `json.field` 2.0, `fill` 1.0, `respond` 1.0, `head_bytes` 1.0, `json.body` 1.0) |
+| `<valid>` | 557 | 2.0% | plus `std.text.from_utf8` 308 Ir/req (1.1%) |
+| `<push>` | 518 | 1.9% | 4.0 calls/req (`std.http.copy_of` 2.0, `route_match` 1.0, `request_head` 1.0) |
+| `std.task.reap` | 491 | 1.8% | `std/task.smith:250` |
+| `<reserve>` | 458 | 1.7% | 9.0 calls/req (from `<append>`) |
+
+`hyper` largest functions (total 8,801 Ir/req): `Server::parse` (531, 6.0%), `Server::encode` (473, 5.4%), `Buffered::poll_flush` (455, 5.2%), `libc` `memcpy` (443, 5.0%), `libc` `malloc`/`free` combined (1,151, 13.1%), `Dispatcher::poll_write` (306, 3.5%), `Response::builder().header` (276, 3.1%), `httparse` header/request parsing (356, 4.0%), and `tokio` I/O readiness (`poll_ready`/`poll_readiness`/`poll_read`, 499, 5.7%).
+
+### System calls (`strace -f -c`)
+
+Measured on 64 keep-alive connections × 200 requests = 12,800 requests:
+
+| Syscall | `listen` calls (errors) | `hyper` calls (errors) |
+| --- | ---: | ---: |
+| `sendto` / `writev` | 12,800 (0) | 12,800 (0) |
+| `recvfrom` | 13,082 (218 `EAGAIN`) | 12,903 (39 `EAGAIN`) |
+| `epoll_ctl` | 516 (233 `EEXIST`) | 130 (0) |
+| `epoll_pwait` / `epoll_wait` | 324 (1) | 427 (0) |
+| `futex` | 0 | 347 (69) |
+| `accept` / `accept4` | 64 (0) | 65 (1) |
+| `mmap` | 62 (0) | 23 (0) |
+| `close` | 64 (0) | 72 (0) |
+| Total | 26,919 (452) | 27,128 (111) |
+
+### Three largest causes
+
+1. **O(N) scheduler scans and one-shot `epoll` re-arming (`std/task.smith`, 12,307 Ir/req, 44.8%)**: On every turn of `std.task.group` (`std/task.smith:895–994`), the scheduler walks the full task chain six times (`reap`, `has_timers`, `count_runnable`, `wake`, `count_runnable`, `nth_runnable`) through non-inlined header accessors (`state`, `bits`, `after`, `has_ended`, `on`). It waits for one event at a time (`ready_descriptor` passes `maxevents = 1`, `std/task.smith:831`) and re-arms `EPOLLONESHOT` via `EPOLL_CTL_ADD` falling back on `-EEXIST` to `EPOLL_CTL_MOD` (`register`, `std/task.smith:698–708`, building a 16-byte `List[Byte]` with `le32` on each wait). At 64 connections, the scheduler alone costs more instructions than `hyper`'s entire request.
+2. **Per-request list allocations/copies (6,697 Ir/req, 24.4%) and 64 KB read buffers pinned across idle connections (20.7 KB/conn RSS, 446 KB/conn `VmSize`)**: Every request runs 44.9 `<copy>`, 39.9 `<stack_take>`, 19.9 `<grow>`, 12.0 `<append>`, 9.0 `<reserve>`, and 7.0 `<pool_take>` calls across `std.task.le32`, `std.http.segments`, `std.http.response_bytes`/`head_bytes`/`ended`, `std.http.copy_of`/`copy_response`, `std.http.fill`, and `std.json`. For resident memory, `std.http.fill` passes `most_read() = 65536` (`std/http.smith:1025`) to `std.net.system_read` (`std/net.smith:897`), which calls `__reserve(65536)` before `recvfrom`; when `recvfrom` returns `EAGAIN`, the task suspends at `wait_to_read` still holding a 128 KB pool piece on its task stack for every idle connection.
+3. **Multi-pass HTTP/1.1 parsing, repeated UTF-8 validation, and per-request route splitting (`std/http1.smith`, `std/http.smith`, `std/text.smith`, ~5,500 Ir/req, 20.0%)**: `std.http1.scan` scans the entire head byte-by-byte in `std.http1.fault` (664 Ir/req, `std/http1.smith:208–223`) before scanning again with `crlf_at`, `token_end`, `is_lower`, and `from_utf8` (2,061 Ir/req in `std.http1` and 916 Ir/req in `<valid>`/`from_utf8`); `std.http.route_match` then splits both the static pattern and the request path (`segments`/`piece`, re-validating UTF-8 per segment) and runs `Describe` (`std.http.kind`) on every request.
+
