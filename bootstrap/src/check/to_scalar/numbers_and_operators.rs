@@ -945,15 +945,35 @@ impl<'a> Lowering<'a> {
                 (ty, vec![number])
             }
             "__reserve" => {
+                let zero = out.int(form::Bits::B64, 0);
+                let none = out.constant(form::Constant::Null, form::Type::Address);
+                let is_zero = out.compare(form::Compare::Equal, words[0], zero);
+                let blocks = out.switch(is_zero, 2);
+                let (alloc_block, empty_block) = (blocks[0], blocks[1]);
+                out.current = alloc_block;
                 let address = out.emit(
                     form::Op::System {
-                        call: form::System::Allocate,
+                        call: form::System::OwnedAlloc,
                         args: vec![words[0]],
                     },
-                    vec![form::Type::Address],
+                    vec![form::Type::Address, form::Type::Int(form::Bits::B64)],
                 )[0];
-                let none = out.int(form::Bits::B64, 0);
-                (ty, vec![address, none, words[0]])
+                let alloc_end = out.current;
+                out.current = empty_block;
+                let empty_end = out.current;
+                let list_types = [
+                    form::Type::Address,
+                    form::Type::Int(form::Bits::B64),
+                    form::Type::Int(form::Bits::B64),
+                ];
+                let values = out.join(
+                    &list_types,
+                    vec![
+                        (alloc_end, vec![address, zero, words[0]]),
+                        (empty_end, vec![none, zero, zero]),
+                    ],
+                );
+                (ty, values)
             }
             "__sized" => {
                 let (_, list) = self.expr(out, &call.args[0].value, env);

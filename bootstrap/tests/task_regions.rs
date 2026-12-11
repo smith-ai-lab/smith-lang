@@ -648,12 +648,21 @@ fn a_program_that_starts_no_task_has_no_pool_and_its_take_is_the_one_it_had(part
             continue;
         }
         let Ok(program) = lower(&source) else { continue };
+        let uses_owned_pool = program.functions.iter().any(|f| f.name == "<pool_take>");
         for f in &program.functions {
-            for name in ["<pool_", "<stack_claim>", "<stack_free>"] {
+            for name in ["<stack_claim>", "<stack_free>"] {
                 assert!(!f.name.starts_with(name), "{} has {} in {:?}", f.name, name, path);
             }
-            if f.name == "<stack_take>" {
-                assert_eq!(f.blocks[0].params.len(), 3, "the take of {path:?}");
+            if !uses_owned_pool {
+                assert!(
+                    !f.name.starts_with("<pool_"),
+                    "{} has <pool_ in {:?}",
+                    f.name,
+                    path
+                );
+                if f.name == "<stack_take>" {
+                    assert_eq!(f.blocks[0].params.len(), 3, "the take of {path:?}");
+                }
             }
         }
         checked += 1;

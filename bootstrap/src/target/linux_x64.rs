@@ -186,6 +186,13 @@ impl System for Linux {
         asm.jcc(S, fail);
     }
 
+    /// Returns a mapped run of `rsi` bytes starting at `rdi` to the kernel.
+    fn dealloc(asm: &mut Asm) {
+        const SYS_MUNMAP: u32 = 11;
+        asm.mov32(RAX, SYS_MUNMAP);
+        asm.syscall();
+    }
+
     /// The kernel starts the program with the stack holding the number of
     /// words, and then the addresses of the words, the program's name first.
     fn arguments_on_entry(asm: &mut Asm) {

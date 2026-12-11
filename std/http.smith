@@ -880,7 +880,6 @@ pub fn at(path: str, body: fn() <Messages>) <Routing, Alloc> {
 pub fn routes[T](body: fn() -> T <Routing>) -> T <Http, Alloc> {
   asked = request()
   mut done = false
-  mut response = bare(404)
   result = Routing(
     fits: fn(method, path) {
       if done or method != asked.method {
@@ -894,12 +893,14 @@ pub fn routes[T](body: fn() -> T <Routing>) -> T <Http, Alloc> {
     },
     asked_of: { copy_of(asked) },
     answered: fn(r) {
-      response = r
+      send(r)
       done = true
     },
     body: body,
   )
-  send(response)
+  if not done {
+    send(bare(404))
+  }
   result
 }
 
@@ -1262,13 +1263,17 @@ fn request_of(method: Method, head: take RequestHead, body: str) -> Request {
 fn answer_bytes[T](request: Request, keep: bool, body: fn() -> T <Http>) -> List[Byte] <Alloc>
   requires Discard[T]
 {
-  mut response = bare(500)
+  mut encoded: List[Byte] = []
+  mut sent_any = false
   _ = Http(
     request: { copy_of(request) },
-    send: fn(r) { response = r },
+    send: fn(r) {
+      encoded = response_bytes(r, keep)
+      sent_any = true
+    },
     body: body,
   )
-  response_bytes(response, keep)
+  if sent_any { encoded } else { response_bytes(bare(500), keep) }
 }
 
 fn status_line(status: 100..600) -> str {

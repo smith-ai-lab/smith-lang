@@ -75,7 +75,7 @@ const ALL: [Round; 9] = [
 
 impl Round {
     fn hands_on(self) -> bool {
-        !matches!(self, Round::List | Round::Text | Round::Nested)
+        matches!(self, Round::Pushed | Round::KeptText)
     }
 
     /// The round, with the rounds `r` and the elements of a list `n`, as a

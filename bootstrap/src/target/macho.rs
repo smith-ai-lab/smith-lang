@@ -26,11 +26,12 @@ const SIGNATURE_PAGE: usize = 0x1000;
 /// The symbols a program may import from `libSystem`, in the order of their
 /// slots in `__got`. A program that never asks for memory imports only the
 /// first three.
-const IMPORTS: [&str; 30] = [
+const IMPORTS: [&str; 31] = [
     "_write",
     "___error",
     "__exit",
     "_mmap",
+    "_munmap",
     "_getentropy",
     "_read",
     "_socket",
@@ -66,42 +67,44 @@ pub const ERROR: usize = 1;
 pub const EXIT: usize = 2;
 /// `mmap`, which maps memory.
 pub const MMAP: usize = 3;
+/// `munmap`, which returns mapped memory to the kernel.
+pub const MUNMAP: usize = 4;
 /// `getentropy`, which fills at most 256 bytes with bytes nobody can predict.
-pub const GETENTROPY: usize = 4;
+pub const GETENTROPY: usize = 5;
 /// `read`, which reads bytes from a file.
-pub const READ: usize = 5;
+pub const READ: usize = 6;
 /// `posix_spawnp`, which spawns a process searching `PATH`.
-pub const POSIX_SPAWNP: usize = 26;
+pub const POSIX_SPAWNP: usize = 27;
 /// `waitpid`, which waits for a child process to terminate.
-pub const WAITPID: usize = 27;
+pub const WAITPID: usize = 28;
 /// `_NSGetEnviron`, which returns a pointer to the process's `environ`.
-pub const NS_GET_ENVIRON: usize = 28;
+pub const NS_GET_ENVIRON: usize = 29;
 /// `getenv`, which reads an environment variable by C string name.
-pub const GETENV: usize = 29;
+pub const GETENV: usize = 30;
 /// The slot of the wrapper of the call `Raw` names, which a program that uses
 /// the network or the clock imports with all the others.
 pub fn slot(call: Raw) -> usize {
     match call {
-        Raw::Socket => 6,
-        Raw::Bind => 7,
-        Raw::Listen => 8,
-        Raw::Accept => 9,
-        Raw::Connect => 10,
-        Raw::GetSockName => 11,
-        Raw::SetSockOpt => 12,
-        Raw::SendTo => 13,
-        Raw::RecvFrom => 14,
-        Raw::Close | Raw::CloseQueue | Raw::CloseFile => 15,
-        Raw::ClockGetTime | Raw::Now => 16,
-        Raw::NanoSleep => 17,
-        Raw::Kqueue => 18,
-        Raw::Kevent => 19,
-        Raw::OpenAt => 20,
-        Raw::PRead => 21,
-        Raw::PWrite => 22,
-        Raw::LSeek => 23,
-        Raw::FChmod => 24,
-        Raw::RecvMsg => 25,
+        Raw::Socket => 7,
+        Raw::Bind => 8,
+        Raw::Listen => 9,
+        Raw::Accept => 10,
+        Raw::Connect => 11,
+        Raw::GetSockName => 12,
+        Raw::SetSockOpt => 13,
+        Raw::SendTo => 14,
+        Raw::RecvFrom => 15,
+        Raw::Close | Raw::CloseQueue | Raw::CloseFile => 16,
+        Raw::ClockGetTime | Raw::Now => 17,
+        Raw::NanoSleep => 18,
+        Raw::Kqueue => 19,
+        Raw::Kevent => 20,
+        Raw::OpenAt => 21,
+        Raw::PRead => 22,
+        Raw::PWrite => 23,
+        Raw::LSeek => 24,
+        Raw::FChmod => 25,
+        Raw::RecvMsg => 26,
         Raw::Read | Raw::GpuRead => READ,
         Raw::Write | Raw::GpuWrite => WRITE,
         Raw::Kind
@@ -172,17 +175,17 @@ pub fn imports(
     if gpu || process {
         &IMPORTS
     } else if descriptors {
-        &IMPORTS[..26]
+        &IMPORTS[..27]
     } else if files {
-        &IMPORTS[..25]
+        &IMPORTS[..26]
     } else if kernel {
-        &IMPORTS[..20]
+        &IMPORTS[..21]
     } else if reads {
-        &IMPORTS[..6]
+        &IMPORTS[..7]
     } else if entropy {
-        &IMPORTS[..5]
+        &IMPORTS[..6]
     } else if allocates {
-        &IMPORTS[..4]
+        &IMPORTS[..5]
     } else {
         &IMPORTS[..3]
     }

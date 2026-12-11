@@ -229,6 +229,13 @@ impl System for Linux {
         asm.cond(LT, fail);
     }
 
+    /// Returns a mapped run of `x1` bytes starting at `x0` to the kernel.
+    fn dealloc(asm: &mut Asm) {
+        const SYS_MUNMAP: u16 = 215;
+        asm.mov_w(X8, SYS_MUNMAP);
+        asm.svc();
+    }
+
     /// The kernel starts the program with the stack holding the number of
     /// words, and then the addresses of the words, the program's name first.
     fn arguments_on_entry(asm: &mut Asm) {

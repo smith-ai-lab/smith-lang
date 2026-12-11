@@ -621,7 +621,7 @@ fn may_fail(op: &Op) -> bool {
         op,
         Op::Call { .. }
             | Op::System {
-                call: System::Allocate | System::Write(_) | System::Fail,
+                call: System::Allocate | System::OwnedAlloc | System::Write(_) | System::Fail,
                 ..
             }
     )

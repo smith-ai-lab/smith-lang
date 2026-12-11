@@ -322,6 +322,13 @@ impl<const READS: bool, const NET: bool, const FILES: bool, const PROCESS: bool>
         asm.cbz(X0, fail);
     }
 
+    /// Releases pages previously reserved with `VirtualAlloc`.
+    fn dealloc(asm: &mut Asm) {
+        asm.mov_w(X1, 0);
+        asm.mov64(X2, u64::from(super::pe::MEM_RELEASE));
+        asm.call(super::pe::VIRTUAL_FREE);
+    }
+
     fn arguments_on_entry(_: &mut Asm) {}
 
     /// The system gives one command line and no words, which a count of all

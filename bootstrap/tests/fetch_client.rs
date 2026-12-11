@@ -94,8 +94,10 @@ fn shown(b: take List[Byte]) -> str <Alloc> {{
 }}
 
 fn playing[T](body: fn() -> T <Net>) -> T <Console, Alloc> {{
-  mut connections: List[List[List[Byte]]] = [{listed}]
-  mut script: List[List[Byte]] = []
+  connections: List[List[List[Byte]]] = [{listed}]
+  mut conn_at: Nat = 0
+  mut cur_conn: Nat = 0
+  mut piece_at: Nat = 0
   mut left: List[Byte] = []
   mut written: List[Byte] = []
   mut asked: u64 = 0
@@ -104,11 +106,10 @@ fn playing[T](body: fn() -> T <Net>) -> T <Console, Alloc> {{
     accept: fn(l) {{ .err(.refused(\"{{l.host}}:{{l.port}}\")) }},
     stop: fn(l) {{ n = release(take l) }},
     connect_to: fn(host, port) {{
-      if connections.size > 0 {{
-        script = connections[0]
-        mut tail: List[List[List[Byte]]] = []
-        loop i in 1..connections.size {{ push(mut tail, take connections[i]) }}
-        connections = tail
+      if conn_at < connections.size {{
+        cur_conn = conn_at
+        conn_at = saturating_add(conn_at, 1)
+        piece_at = 0
         left = []
         asked = 0
         .ok(connection(2))
@@ -118,11 +119,14 @@ fn playing[T](body: fn() -> T <Net>) -> T <Console, Alloc> {{
     }},
     read: fn(c, most) {{
       if left.size == 0 {{
-        if script.size > 0 {{
-          left = copy(script[0])
-          mut tail: List[List[Byte]] = []
-          loop i in 1..script.size {{ push(mut tail, take script[i]) }}
-          script = tail
+        ci = cur_conn
+        if ci < connections.size {{
+          script = connections[ci]
+          pi = piece_at
+          if pi < script.size {{
+            left = copy(script[pi])
+            piece_at = saturating_add(pi, 1)
+          }}
         }}
       }}
       if left.size == 0 {{

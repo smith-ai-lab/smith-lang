@@ -359,7 +359,7 @@ fn called_by(program: &Program, from: usize) -> Vec<usize> {
 /// request is its result takes the stack for results and no other, and gives
 /// it back, as a function that has a temporary takes both.
 fn a_function_takes_the_stacks_it_uses_and_no_others() {
-    let source = "use std.int (wrapping_add)\n\nfn plain(n: u64) -> u64 { wrapping_add(n, 1) }\n\nfn result() -> List[u64] <Alloc> { [1, 2, 3] }\n\nfn temporary() -> Nat <Alloc> {\n  xs: List[u64] = [1, 2, 3]\n  xs.size\n}\n\nfn main() <Alloc> {\n  a = plain(1)\n  b = result()\n  c = temporary()\n}\n";
+    let source = "use std.int (wrapping_add)\n\nfn plain(n: u64) -> u64 { wrapping_add(n, 1) }\n\nfn result(n: u64) -> str <Alloc> { \"{n}\" }\n\nfn temporary(n: u64) -> Nat <Alloc> {\n  s = \"{n}\"\n  s.size\n}\n\nfn main() <Alloc> {\n  a = plain(1)\n  b = result(a)\n  c = temporary(a)\n}\n";
     let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
     // What the program starts with calls `main`.
     let main = called_by(&program, program.main)[0];
@@ -370,10 +370,11 @@ fn a_function_takes_the_stacks_it_uses_and_no_others() {
             (f.blocks[0].params.len(), f.results.len())
         })
         .collect();
-    // `plain` takes its number and gives one, `result` takes one stack and
-    // gives it back before the three words of its list, and `temporary` takes
-    // the stack for temporaries, and its caller has no use for it after.
-    assert_eq!(called, vec![(1, 1), (2, 5), (2, 1)]);
+    // `plain` takes its number and gives one, `result` takes one stack and its
+    // number and gives the stack back before the two words of its text, and
+    // `temporary` takes the stack for temporaries and its number, and its
+    // caller has no use for the stack after.
+    assert_eq!(called, vec![(1, 1), (3, 4), (3, 1)]);
 }
 
 /// What a function returns that it read out of a temporary, or chose between
@@ -395,7 +396,7 @@ enum Read {
 }
 
 /// The items of the programs that read what was returned.
-const READS: &str = "struct Cell {\n  xs: List[u64]\n  k: u64\n}\n\nfn squares(n: u64) -> List[u64] <Alloc> {\n  mut acc: List[u64] = []\n  loop i in 0..n { push(mut acc, wrapping_mul(i, i)) }\n  acc\n}\n\nfn total(xs: List[u64]) -> u64 {\n  mut t = 0\n  loop i in 0..xs.size { t = wrapping_add(t, xs[i]) }\n  t\n}\n\nfn sum_sq(n: u64) -> u64 <Alloc> { total(squares(n)) }\n\n";
+const READS: &str = "struct Cell {\n  xs: Slice[u64]\n  k: u64\n}\n\nfn squares(n: u64) -> List[u64] <Alloc> {\n  mut acc: List[u64] = []\n  loop i in 0..n { push(mut acc, wrapping_mul(i, i)) }\n  acc\n}\n\nfn total(xs: List[u64]) -> u64 {\n  mut t = 0\n  loop i in 0..xs.size { t = wrapping_add(t, xs[i]) }\n  t\n}\n\nfn sum_sq(n: u64) -> u64 <Alloc> { total(squares(n)) }\n\n";
 
 fn squares(n: u64) -> Vec<u64> {
     (0..n).map(|i| i.wrapping_mul(i)).collect()
@@ -425,12 +426,12 @@ fn read(k: usize, what: Read) -> Part {
     };
     match what {
         Read::Element { n, at } => list(
-            format!("fn read{k}(n: u64, at: Nat) -> List[u64] <Alloc> {{\n  mut all: List[List[u64]] = []\n  loop i in 0..n {{ push(mut all, squares(wrapping_add(i, 1))) }}\n  junk = squares(50)\n  if at < all.size {{ all[at] }} else {{ squares(1) }}\n}}\n\n"),
+            format!("fn read{k}(n: u64, at: Nat) -> Slice[u64] <Alloc> {{\n  mut all: List[Slice[u64]] = []\n  loop i in 0..n {{ push(mut all, freeze(squares(wrapping_add(i, 1)))) }}\n  junk = squares(50)\n  if at < all.size {{ all[at] }} else {{ freeze(squares(1)) }}\n}}\n\n"),
             format!("  r{k} = read{k}({n}, {at})\n"),
             both(&if at < n { squares(at + 1) } else { squares(1) }),
         ),
         Read::Field { n, at } => list(
-            format!("fn read{k}(n: u64, at: Nat) -> List[u64] <Alloc> {{\n  mut cells: List[Cell] = []\n  loop i in 0..n {{ push(mut cells, Cell(xs: squares(wrapping_add(i, 1)), k: i)) }}\n  junk = squares(50)\n  if at < cells.size {{ cells[at].xs }} else {{ squares(1) }}\n}}\n\n"),
+            format!("fn read{k}(n: u64, at: Nat) -> Slice[u64] <Alloc> {{\n  mut cells: List[Cell] = []\n  loop i in 0..n {{ push(mut cells, Cell(xs: freeze(squares(wrapping_add(i, 1))), k: i)) }}\n  junk = squares(50)\n  if at < cells.size {{ cells[at].xs }} else {{ freeze(squares(1)) }}\n}}\n\n"),
             format!("  r{k} = read{k}({n}, {at})\n"),
             both(&if at < n { squares(at + 1) } else { squares(1) }),
         ),
