@@ -5,8 +5,8 @@ use std.html (Html)
 use std.http1 (RequestHead, body_of, chunk, request_head)
 use std.int (saturating_add, saturating_sub)
 use std.json (In, RawJson, json_ended, json_in)
-use std.list (append, copy, freeze, push)
-use std.message (HeaderName, HeaderValue, Method, Payload, bytes, check_value, content, content_type, header_name, header_value, html, json, size, text)
+use std.list (append, freeze, push, with_capacity)
+use std.message (HeaderName, HeaderValue, Method, Payload, bytes, check_value, content, content_type, header_name, header_value, html, json, text)
 use std.mcp (Incoming, Messages, Reply)
 use std.net (Connection, Listener, Net, NetError, accept, close, listen_on, read, stop, write)
 use std.serialize (Serialize)
@@ -905,7 +905,7 @@ pub fn routes[T](body: fn() -> T <Routing>) -> T <Http, Alloc> {
 
 // The request again, with its own list of headers.
 fn copy_of(r: Request) -> Request <Alloc> {
-  mut headers: List[(str, str)] = []
+  mut headers: List[(str, str)] = with_capacity(r.headers.size)
   loop i in 0..r.headers.size {
     push(mut headers, r.headers[i])
   }
@@ -1021,7 +1021,10 @@ pub fn bearer[T](check: fn(token: str) -> Option[Caller], body: fn() -> T <Routi
   }
 }
 
-// What `listen` reads of a connection, at most, in one call of `read`.
+// What `listen` reads of a connection's head, at most, in one call of `read`.
+fn head_read() -> 1..65537 { 1024 }
+
+// What `listen` reads of a connection's body, at most, in one call of `read`.
 fn most_read() -> 1..65537 { 65536 }
 
 // The most bytes of a body that `listen` reads, which a request with more is
@@ -1037,10 +1040,14 @@ enum Fault {
 }
 
 // The bytes read so far with what the connection has sent since.
-fn fill(c: Connection, held: Slice[Byte]) -> Result[Slice[Byte], Fault] <Net, Alloc> {
-  match read(c, most_read()) {
+fn fill(c: Connection, held: Slice[Byte], most: 1..65537) -> Result[Slice[Byte], Fault] <Net, Alloc> {
+  match read(c, most) {
     .ok(.bytes(chunk)) {
-      mut joined = copy(held)
+      if held.size == 0 {
+        return Result.ok(freeze(take chunk.bytes))
+      }
+      mut joined: List[Byte] = with_capacity(saturating_add(held.size, chunk.bytes.size))
+      append(mut joined, held)
       append(mut joined, chunk.bytes)
       Result.ok(freeze(take joined))
     }
@@ -1066,7 +1073,7 @@ fn read_head(c: Connection, held: Slice[Byte]) -> Result[(RequestHead, Slice[Byt
         .refused(why) { return Result.err(Fault.refused) }
       }
     }
-    match fill(c, bytes) {
+    match fill(c, bytes, head_read()) {
       .ok(more) { bytes = more }
       .err(fault) { return Result.err(fault) }
     }
@@ -1085,7 +1092,15 @@ fn read_sized(c: Connection, held: Slice[Byte], size: Nat) -> Result[(Slice[Byte
         return Result.ok((bytes[0..size], after(bytes, size)))
       }
     }
-    match fill(c, bytes) {
+    remaining = saturating_sub(size, bytes.size)
+    want: 1..65537 = if remaining == 0 {
+      1
+    } else if remaining > 65536 {
+      65536
+    } else {
+      remaining
+    }
+    match fill(c, bytes, want) {
       .ok(more) { bytes = more }
       .err(fault) { return Result.err(fault) }
     }
@@ -1109,7 +1124,7 @@ fn read_chunks(c: Connection, held: Slice[Byte]) -> Result[(Slice[Byte], Slice[B
           bytes = after(bytes, used)
         }
         .incomplete {
-          match fill(c, bytes) {
+          match fill(c, bytes, most_read()) {
             .ok(more) { bytes = more }
             .err(fault) { return Result.err(fault) }
           }
@@ -1117,7 +1132,7 @@ fn read_chunks(c: Connection, held: Slice[Byte]) -> Result[(Slice[Byte], Slice[B
         .refused(why) { return Result.err(Fault.refused) }
       }
     } else {
-      match fill(c, bytes) {
+      match fill(c, bytes, most_read()) {
         .ok(more) { bytes = more }
         .err(fault) { return Result.err(fault) }
       }
@@ -1242,9 +1257,9 @@ fn request_of(method: Method, head: take RequestHead, body: str) -> Request {
   Request(method: method, path: target_path(head.target), query: target_query(head.target), headers: head.headers, body: body)
 }
 
-// What the routes answer for the request, which is nothing but 500 for a
-// block that gives no response.
-fn answer_with[T](request: Request, body: fn() -> T <Http>) -> Response <Alloc>
+// What the routes answer for the request, encoded as HTTP/1.1 bytes, which is
+// 500 for a block that gives no response.
+fn answer_bytes[T](request: Request, keep: bool, body: fn() -> T <Http>) -> List[Byte] <Alloc>
   requires Discard[T]
 {
   mut response = bare(500)
@@ -1253,85 +1268,74 @@ fn answer_with[T](request: Request, body: fn() -> T <Http>) -> Response <Alloc>
     send: fn(r) { response = r },
     body: body,
   )
-  copy_response(response)
+  response_bytes(response, keep)
 }
 
-// The response again, with its own list of headers and its own bytes.
-fn copy_response(r: Response) -> Response <Alloc> {
-  match r {
-    .headers_only(h) {
-      Response.headers_only(HeadersOnly(status: h.status, headers: copied(h.headers)))
-    }
-    .with_body(w) {
-      Response.with_body(WithBody(status: w.status, headers: copied(w.headers), body: bytes(content(w.body), content_type(w.body))))
-    }
-  }
-}
-
-fn copied(headers: List[(HeaderName, HeaderValue)]) -> List[(HeaderName, HeaderValue)] <Alloc> {
-  mut made: List[(HeaderName, HeaderValue)] = []
-  loop i in 0..headers.size {
-    push(mut made, headers[i])
-  }
-  made
-}
-
-fn reason(status: 100..600) -> str {
+fn status_line(status: 100..600) -> str {
   if status == 200 {
-    "OK"
+    "HTTP/1.1 200 OK\r\n"
   } else if status == 201 {
-    "Created"
+    "HTTP/1.1 201 Created\r\n"
   } else if status == 202 {
-    "Accepted"
+    "HTTP/1.1 202 Accepted\r\n"
   } else if status == 204 {
-    "No Content"
+    "HTTP/1.1 204 No Content\r\n"
   } else if status == 302 {
-    "Found"
+    "HTTP/1.1 302 Found\r\n"
   } else if status == 400 {
-    "Bad Request"
+    "HTTP/1.1 400 Bad Request\r\n"
   } else if status == 401 {
-    "Unauthorized"
+    "HTTP/1.1 401 Unauthorized\r\n"
   } else if status == 403 {
-    "Forbidden"
+    "HTTP/1.1 403 Forbidden\r\n"
   } else if status == 404 {
-    "Not Found"
+    "HTTP/1.1 404 Not Found\r\n"
   } else if status == 405 {
-    "Method Not Allowed"
+    "HTTP/1.1 405 Method Not Allowed\r\n"
   } else if status == 409 {
-    "Conflict"
+    "HTTP/1.1 409 Conflict\r\n"
   } else if status == 500 {
-    "Internal Server Error"
+    "HTTP/1.1 500 Internal Server Error\r\n"
+  } else if status == 501 {
+    "HTTP/1.1 501 Status\r\n"
   } else {
-    "Status"
+    ""
   }
 }
 
-// The line break that ends a line of a head.
-fn ended(line: mut List[Byte]) <Alloc> {
-  push(mut line, 13)
-  push(mut line, 10)
+fn append_nat(made: mut List[Byte], n: Nat) <Alloc> {
+  if n < 10 {
+    push(mut made, '0' + n)
+  } else if n < 100 {
+    push(mut made, '0' + n / 10)
+    push(mut made, '0' + n % 10)
+  } else if n < 1000 {
+    push(mut made, '0' + n / 100)
+    push(mut made, '0' + (n / 10) % 10)
+    push(mut made, '0' + n % 10)
+  } else {
+    append(mut made, "{n}".bytes)
+  }
 }
 
-// The status line and the headers of a response, each ended by a line break.
-fn head_bytes(status: 100..600, headers: List[(HeaderName, HeaderValue)]) -> List[Byte] <Alloc> {
-  mut made: List[Byte] = []
-  append(mut made, "HTTP/1.1 {status} {reason(status)}".bytes)
-  ended(mut made)
+// Writes the status line and the headers of a response into `made`, each ended
+// by a line break.
+fn append_head(made: mut List[Byte], status: 100..600, headers: List[(HeaderName, HeaderValue)]) <Alloc> {
+  line = status_line(status)
+  if line.size > 0 {
+    append(mut made, line.bytes)
+  } else {
+    append(mut made, "HTTP/1.1 ".bytes)
+    append_nat(mut made, status)
+    append(mut made, " Status\r\n".bytes)
+  }
   loop i in 0..headers.size {
     (n, v) = headers[i]
-    append(mut made, "{n}: {v}".bytes)
-    ended(mut made)
+    append(mut made, Fmt.fmt(n).bytes)
+    append(mut made, ": ".bytes)
+    append(mut made, Fmt.fmt(v).bytes)
+    append(mut made, "\r\n".bytes)
   }
-  made
-}
-
-// The end of a head: whether the connection is kept, and the empty line.
-fn head_ended(made: mut List[Byte], keep: bool) <Alloc> {
-  if not keep {
-    append(mut made, "connection: close".bytes)
-    ended(mut made)
-  }
-  ended(mut made)
 }
 
 // The bytes of a response: its status line, its headers, then the type and the
@@ -1340,22 +1344,32 @@ fn head_ended(made: mut List[Byte], keep: bool) <Alloc> {
 fn response_bytes(r: Response, keep: bool) -> List[Byte] <Alloc> {
   match r {
     .headers_only(h) {
-      mut made = head_bytes(h.status, h.headers)
-      append(mut made, "content-length: 0".bytes)
-      ended(mut made)
-      head_ended(mut made, keep)
+      cap: Nat = if h.headers.size == 0 { 96 } else { 256 }
+      mut made: List[Byte] = with_capacity(cap)
+      append_head(mut made, h.status, h.headers)
+      if keep {
+        append(mut made, "content-length: 0\r\n\r\n".bytes)
+      } else {
+        append(mut made, "content-length: 0\r\nconnection: close\r\n\r\n".bytes)
+      }
       made
     }
     .with_body(w) {
-      mut made = head_bytes(w.status, w.headers)
-      append(mut made, "content-type: {content_type(w.body)}".bytes)
-      ended(mut made)
-      append(mut made, "content-length: {size(w.body)}".bytes)
-      ended(mut made)
-      head_ended(mut made, keep)
-      mut ended_head = made
-      append(mut ended_head, content(w.body))
-      ended_head
+      body = content(w.body)
+      head_est: Nat = if w.headers.size == 0 { 128 } else { 256 }
+      mut made: List[Byte] = with_capacity(saturating_add(head_est, body.size))
+      append_head(mut made, w.status, w.headers)
+      append(mut made, "content-type: ".bytes)
+      append(mut made, Fmt.fmt(content_type(w.body)).bytes)
+      append(mut made, "\r\ncontent-length: ".bytes)
+      append_nat(mut made, body.size)
+      if keep {
+        append(mut made, "\r\n\r\n".bytes)
+      } else {
+        append(mut made, "\r\nconnection: close\r\n\r\n".bytes)
+      }
+      append(mut made, body)
+      made
     }
   }
 }
@@ -1418,8 +1432,7 @@ fn serve_one[T](c: Connection, body: fn() -> T <Http>) -> bool <Net, Alloc>
                 }
                 .some(method) {
                   keep = keeps(head) and after_body.size == 0
-                  response = answer_with(request_of(method, take head, text), body)
-                  written = sent(c, response_bytes(response, keep))
+                  written = sent(c, answer_bytes(request_of(method, take head, text), keep, body))
                   return keep and written
                 }
               }
