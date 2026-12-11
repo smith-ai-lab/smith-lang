@@ -450,10 +450,21 @@ impl<'a> Lowering<'a> {
                 .collect();
             out.define(KEPT_VALUE, gives, zeros);
         }
+        let mut walked_values = self.passed(out, &o.value, &params[0].1, env);
+        let mut snapshot_scope = false;
+        if let Ty::List(of) = &params[0].1
+            && matches!(self.typed.type_of(&o.value, env), Ty::List(_))
+            && self.place_mutated_in(out, &o.value, &l.body)
+            && let Some(snap) = self.snapshot_list_buffer(out, &of[0], &walked_values)
+        {
+            walked_values = snap.walked;
+            out.temp_drops.push(vec![(snap.drop_ty, snap.drop_values)]);
+            snapshot_scope = true;
+        }
         let walked = Bound {
             name: params[0].0.clone(),
             ty: params[0].1.clone(),
-            values: self.passed(out, &o.value, &params[0].1, env),
+            values: walked_values,
             func: None,
             home: None,
             comptime: None,
@@ -592,10 +603,103 @@ impl<'a> Lowering<'a> {
                 out.names_mut().truncate(outer);
             }
         }
+        if snapshot_scope {
+            let temps = out.temp_drops.pop().unwrap_or_default();
+            if !out.dead.contains(&out.current) {
+                self.drain_temps(out, temps);
+            }
+        }
         if let Some((ty, values)) = hidden {
             out.define(&held_name(l), ty, values);
         }
     }
+
+    /// Whether `expr` reads from a binding that `body` (or an active lambda,
+    /// handler, or scheduler) may assign.
+    fn place_mutated_in(&mut self, out: &mut Out<'a>, expr: &'a Expr, body: &'a [Stmt]) -> bool {
+        fn root_name(expr: &Expr) -> Option<&str> {
+            match expr {
+                Expr::Name { name, .. } => Some(name.as_str()),
+                Expr::Field { of, .. } | Expr::Index { of, .. } => root_name(of),
+                _ => None,
+            }
+        }
+        let Some(root) = root_name(expr) else {
+            return false;
+        };
+        let Some(target) = (0..=out.at).rev().find_map(|f| {
+            out.frames[f]
+                .iter()
+                .rposition(|b| b.name == root)
+                .map(|at| (f, at))
+        }) else {
+            return false;
+        };
+        self.carried_of(out, body).contains(&target)
+    }
+
+    /// Snapshots a `List`'s backing buffer into a fresh `OwnedAlloc` block when
+    /// the loop body may mutate the list, so `loop v in ys` iterates the
+    /// elements the list began with even if `ys` is reallocated or reassigned.
+    fn snapshot_list_buffer(
+        &mut self,
+        out: &mut Out<'a>,
+        elem_ty: &Ty,
+        list_values: &[form::Value],
+    ) -> Option<ListSnapshot> {
+        let scalars = self.scalars(elem_ty);
+        let (_, stride) = form::element(&scalars);
+        if stride == 0 {
+            return None;
+        }
+        let ptr = list_values[0];
+        let len = list_values[1];
+        let zero = out.int(form::Bits::B64, 0);
+        let none = out.constant(form::Constant::Null, form::Type::Address);
+        let is_empty = out.compare(form::Compare::Equal, len, zero);
+        let arms = out.switch(is_empty, 2);
+        let (copy_block, empty_block) = (arms[0], arms[1]);
+        out.current = copy_block;
+        let width = out.int(form::Bits::B64, i128::from(stride));
+        let bytes = out.binary(form::Binary::Mul, len, width);
+        let snap_ptr = out.emit(
+            form::Op::System {
+                call: form::System::OwnedAlloc,
+                args: vec![bytes],
+            },
+            vec![form::Type::Address, form::Type::Int(form::Bits::B64)],
+        )[0];
+        let _ = self.call_runtime(out, Runtime::Copy, vec![snap_ptr, ptr, bytes], Vec::new());
+        let copy_end = out.current;
+        out.current = empty_block;
+        let empty_end = out.current;
+        let joined = out.join(
+            &[
+                form::Type::Address,
+                form::Type::Int(form::Bits::B64),
+                form::Type::Int(form::Bits::B64),
+            ],
+            vec![
+                (copy_end, vec![snap_ptr, bytes, len]),
+                (empty_end, vec![none, zero, zero]),
+            ],
+        );
+        let (buf_ptr, buf_bytes, buf_room) = (joined[0], joined[1], joined[2]);
+        // Drop as `List[u8]` (stride 1, no owned elements) so `drop_value`
+        // frees only the snapshot buffer via `OwnedFree` without touching any
+        // owned elements still held by the original list.
+        Some(ListSnapshot {
+            walked: vec![buf_ptr, len, buf_room],
+            drop_ty: Ty::List(vec![Ty::Int(Int::U8)]),
+            drop_values: vec![buf_ptr, buf_bytes, buf_room],
+        })
+    }
+}
+
+struct ListSnapshot {
+    walked: Vec<form::Value>,
+    drop_ty: Ty,
+    drop_values: Vec<form::Value>,
 }
 
 /// Whether `body` of an `Iterate::each(c, param)` propagates `.stop` directly

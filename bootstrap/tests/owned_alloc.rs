@@ -66,6 +66,10 @@ pub const ONCE: &[Test] = &[
         "chained_field_move_from_temporary_struct_keeps_moved_list_alive",
         chained_field_move_from_temporary_struct_keeps_moved_list_alive,
     ),
+    (
+        "loop_over_mutated_list_snapshots_elements_without_uaf_or_leak",
+        loop_over_mutated_list_snapshots_elements_without_uaf_or_leak,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -864,6 +868,57 @@ fn main() <Console, Alloc> {
 "#;
     let out = run_poisoned(source);
     assert_eq!(String::from_utf8_lossy(&out), "10 25\n");
+}
+
+/// Regression: `loop v in ys` where the loop body mutates `ys` (e.g. via
+/// `push(mut ys, ...)`) snapshots the original backing buffer so reallocating
+/// `ys` does not cause a use-after-free, and frees the snapshot on normal exit,
+/// `break`, and `return` without double-freeing nested owned elements.
+fn loop_over_mutated_list_snapshots_elements_without_uaf_or_leak() {
+    let source = r#"use std.console (Console, print)
+use std.int (wrapping_add)
+use std.list (push)
+
+fn early_return() -> u64 <Alloc> {
+  mut ys: List[u64] = [10, 20, 30, 40]
+  mut acc: u64 = 0
+  loop v in ys {
+    push(mut ys, wrapping_add(v, 100))
+    acc = wrapping_add(acc, v)
+    if v == 20 { return acc }
+  }
+  acc
+}
+
+fn main() <Console, Alloc> {
+  mut xs: List[u64] = [1, 2, 3, 4]
+  mut total: u64 = 0
+  loop v in xs {
+    push(mut xs, wrapping_add(v, 10))
+    total = wrapping_add(total, v)
+  }
+
+  mut bs: List[u64] = [5, 6, 7, 8]
+  mut bsum: u64 = 0
+  loop v in bs {
+    if v == 7 { break }
+    push(mut bs, wrapping_add(v, 50))
+    bsum = wrapping_add(bsum, v)
+  }
+
+  mut nested: List[List[u64]] = [[1, 2], [3, 4]]
+  mut nsum: u64 = 0
+  loop v in nested {
+    push(mut nested, [9])
+    nsum = wrapping_add(nsum, v.size)
+  }
+
+  r = early_return()
+  print("{total} {xs.size} {bsum} {bs.size} {nsum} {nested.size} {r}")
+}
+"#;
+    let out = run_poisoned(source);
+    assert_eq!(String::from_utf8_lossy(&out), "10 8 11 6 4 4 30\n");
 }
 
 

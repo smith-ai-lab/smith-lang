@@ -90,15 +90,26 @@ struct Cursor {
   at: Nat
 }
 
-fn eof_token() -> Token { Token(tok: .eof, pos: Pos(line: 1, col: 1)) }
-
-fn token_here(c: Cursor) -> Token {
-  if c.at < c.tokens.size { c.tokens[c.at] } else { eof_token() }
+fn tok(c: Cursor) -> Tok {
+  if c.at < c.tokens.size {
+    match c.tokens[c.at].tok {
+      .ident(s) { .ident(s) }
+      .keyword(k) { .keyword(k) }
+      .number(s) { .number(s) }
+      .string(s) { .string(s) }
+      .interp(pieces) { .interp([]) }
+      .punct(p) { .punct(p) }
+      .newline { .newline }
+      .eof { .eof }
+    }
+  } else {
+    .eof
+  }
 }
 
-fn tok(c: Cursor) -> Tok { token_here(c).tok }
-
-fn pos(c: Cursor) -> Pos { token_here(c).pos }
+fn pos(c: Cursor) -> Pos {
+  if c.at < c.tokens.size { c.tokens[c.at].pos } else { Pos(line: 1, col: 1) }
+}
 
 // One token on, but never past the last, which is `eof`.
 fn step(c: take Cursor) -> Cursor {
@@ -143,10 +154,16 @@ struct Got {
 
 // A name, or what was wanted in its place.
 fn ident(c: take Cursor, wanted: u64) -> Result[Got, Failed] {
-  here = token_here(c)
-  match here.tok {
-    .ident(b) { .ok(Got(at: step(take c), name: Name(text: b, pos: here.pos))) }
-    other { .err(fail(take c, wanted)) }
+  if c.at < c.tokens.size {
+    match c.tokens[c.at].tok {
+      .ident(b) {
+        p = c.tokens[c.at].pos
+        .ok(Got(at: step(take c), name: Name(text: b, pos: p)))
+      }
+      other { .err(fail(take c, wanted)) }
+    }
+  } else {
+    .err(fail(take c, wanted))
   }
 }
 
