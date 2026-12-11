@@ -831,6 +831,59 @@ fn function_of(program: &Program, f: &Function) -> Result<(), Why> {
                     }
                     used(count, i, Type::Int(Bits::B64))?;
                 }
+                Op::System {
+                    call: System::Deallocate,
+                    args,
+                } => {
+                    let [address, count] = &args[..] else {
+                        return Err(Why::WrongCount);
+                    };
+                    if !instruction.results.is_empty() {
+                        return Err(Why::WrongCount);
+                    }
+                    used(address, i, Type::Address)?;
+                    used(count, i, Type::Int(Bits::B64))?;
+                }
+                Op::System {
+                    call: System::OwnedAlloc,
+                    args,
+                } => {
+                    let ([count], [address, cap]) = (&args[..], &instruction.results[..]) else {
+                        return Err(Why::WrongCount);
+                    };
+                    if f.types[address.0] != Type::Address {
+                        return Err(Why::WrongType(*address));
+                    }
+                    if f.types[cap.0] != Type::Int(Bits::B64) {
+                        return Err(Why::WrongType(*cap));
+                    }
+                    used(count, i, Type::Int(Bits::B64))?;
+                }
+                Op::System {
+                    call: System::OwnedFree,
+                    args,
+                } => {
+                    let [address] = &args[..] else {
+                        return Err(Why::WrongCount);
+                    };
+                    if !instruction.results.is_empty() {
+                        return Err(Why::WrongCount);
+                    }
+                    used(address, i, Type::Address)?;
+                }
+                Op::System {
+                    call: System::OwnedFreeze,
+                    args,
+                } => {
+                    let ([address, room], [result]) = (&args[..], &instruction.results[..]) else {
+                        return Err(Why::WrongCount);
+                    };
+                    if f.types[result.0] != Type::Address {
+                        return Err(Why::WrongType(*result));
+                    }
+                    used(address, i, Type::Address)?;
+                    used(room, i, Type::Int(Bits::B64))?;
+                }
             }
         }
         let at = block.instructions.len();

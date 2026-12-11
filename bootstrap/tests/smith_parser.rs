@@ -170,18 +170,15 @@ fn show_error(e: ParseError) <Console, Alloc> {
   }
 }
 
-fn main() <Console, Alloc> {
-  texts = inputs()
-  loop k in 0..texts.size {
-    print("input")
-    match lex(take texts[k]) {
-      .ok(tokens) {
-        r = parse_uses(take tokens)
-        loop i in 0..r.uses.size { show_use(r.uses[i]) }
-        loop i in 0..r.errors.size { show_error(r.errors[i]) }
-      }
-      .err(errors) { print("lex error") }
+fn run_one(text: take List[Byte]) <Console, Alloc> {
+  print("input")
+  match lex(take text) {
+    .ok(tokens) {
+      r = parse_uses(take tokens)
+      loop i in 0..r.uses.size { show_use(r.uses[i]) }
+      loop i in 0..r.errors.size { show_error(r.errors[i]) }
     }
+    .err(errors) { print("lex error") }
   }
 }
 "#;
@@ -190,15 +187,17 @@ fn main() <Console, Alloc> {
 fn program(texts: &[String]) -> String {
     let mut out = String::from(parser());
     out.push_str(DRIVER);
-    out.push_str("\nfn inputs() -> List[List[Byte]] <Alloc> {\n  [");
-    for (i, text) in texts.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
+    out.push_str("\nfn nothing() -> List[Byte] <Alloc> {\n  []\n}\n");
+    out.push_str("\nfn main() <Console, Alloc> {\n");
+    for text in texts {
+        if text.is_empty() {
+            out.push_str("  run_one(nothing())\n");
+            continue;
         }
         let bytes: Vec<String> = text.bytes().map(|b| b.to_string()).collect();
-        out.push_str(&format!("[{}]", bytes.join(", ")));
+        out.push_str(&format!("  run_one([{}])\n", bytes.join(", ")));
     }
-    out.push_str("]\n}\n");
+    out.push_str("}\n");
     out
 }
 

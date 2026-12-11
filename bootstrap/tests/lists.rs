@@ -789,6 +789,15 @@ impl Ty {
         }
     }
 
+    fn holds_list(&self) -> bool {
+        match self {
+            Ty::List(_) => true,
+            Ty::Struct(_, fields) | Ty::Tuple(fields) => fields.iter().any(Ty::holds_list),
+            Ty::Enum(_, cases) => cases.iter().flatten().any(Ty::holds_list),
+            Ty::Int(_) | Ty::Bool | Ty::Str => false,
+        }
+    }
+
     /// The declarations of every struct and enum the type mentions.
     fn declarations(&self, out: &mut Vec<(usize, String)>) {
         match self {
@@ -1311,10 +1320,15 @@ fn reading_a_field_of_an_element_reads_only_the_scalars_of_that_field() {
         100,
         |g| {
             let mut next = 100;
-            let fields: Vec<Ty> = (0..2 + g.below(3))
-                .map(|_| ty(g, 2, kinds, &mut next))
+            let count = 2 + g.below(3);
+            let at = g.below(count);
+            let copy_kinds = Kinds {
+                enums: false,
+                lists: false,
+            };
+            let fields: Vec<Ty> = (0..count)
+                .map(|i| ty(g, 2, if i == at { copy_kinds } else { kinds }, &mut next))
                 .collect();
-            let at = g.below(fields.len());
             let value = Ty::Struct(0, fields.clone()).value(g);
             (fields, at, value)
         },
@@ -1367,7 +1381,7 @@ fn looped(g: &mut Gen) -> Looped {
     let items = (0..g.below(4)).map(|_| ty.value(g)).collect();
     let before = (0..g.below(4)).map(|_| ty.value(g)).collect();
     let stop = g.one_in(2).then(|| g.below(6));
-    let push = g.one_in(2).then(|| ty.value(g));
+    let push = (!ty.holds_list() && g.one_in(2)).then(|| ty.value(g));
     Looped {
         ty,
         items,

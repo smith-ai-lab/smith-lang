@@ -365,6 +365,42 @@ impl Builder {
         )[0]
     }
 
+    /// Returns a run of memory previously obtained from `allocate` back to the
+    /// system.
+    pub fn deallocate(&mut self, address: Value, count: Value) {
+        self.emit(
+            Op::System {
+                call: System::Deallocate,
+                args: vec![address, count],
+            },
+            &[],
+        );
+    }
+
+    /// Takes a block of at least `count` bytes from the owned-value allocator,
+    /// returning `(address, capacity_bytes)`.
+    pub fn owned_alloc(&mut self, count: Value) -> (Value, Value) {
+        let out = self.emit(
+            Op::System {
+                call: System::OwnedAlloc,
+                args: vec![count],
+            },
+            &[Type::Address, Type::Int(Bits::B64)],
+        );
+        (out[0], out[1])
+    }
+
+    /// Returns an owned block back to the owned-value allocator.
+    pub fn owned_free(&mut self, address: Value) {
+        self.emit(
+            Op::System {
+                call: System::OwnedFree,
+                args: vec![address],
+            },
+            &[],
+        );
+    }
+
     /// Fills the bytes from the address, as many as the 64-bit integer says,
     /// from the system, and gives the byte that says whether it did.
     pub fn entropy(&mut self, address: Value, count: Value) -> Value {

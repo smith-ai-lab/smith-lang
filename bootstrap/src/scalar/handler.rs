@@ -57,14 +57,28 @@ const LEFT: Type = Type::Int(Bits::B64);
 /// The values of one stack, in the order they are passed.
 const PAIR: [Type; 2] = [NEXT, LEFT];
 
-/// Whether the function of the program is the handler's `take`, or calls it,
-/// which is what the functions that build lists and texts do.
+/// Whether the function of the program is an allocator runtime helper (the
+/// handler's `take`/`ready`/`release`/`free` or the pool's `take_sized`/`give`),
+/// or calls one, which is what the functions that build or drop lists and texts do.
 pub fn takes_room(program: &Program, f: &Function) -> bool {
     let take = take();
-    *f == take
+    let is_helper =
+        |g: &Function| *g == take || g.name.starts_with("<stack_") || g.name.starts_with("<pool_");
+    is_helper(f)
         || (f.blocks.iter().flat_map(|b| &b.instructions)).any(
-            |i| matches!(&i.op, Op::Call { function, .. } if program.functions[*function] == take),
+            |i| matches!(&i.op, Op::Call { function, .. } if is_helper(&program.functions[*function])),
         )
+}
+
+/// Replaces the pool's `give` function in a lowered program with the
+/// poison-on-free variant, which fills every freed block's payload with `0xDE`
+/// before returning it to the freelist or the system.
+pub fn poison_freed(program: &mut Program) {
+    for f in &mut program.functions {
+        if f.name == "<pool_give>" {
+            *f = super::pool::give_poisoned().named("<pool_give>");
+        }
+    }
 }
 
 /// Which stacks a function takes: the one for results, and the one for
@@ -76,11 +90,14 @@ struct Uses {
     /// Whether it builds, or calls a function that builds, in the region of a
     /// handler's state, which takes the pool and no stack.
     regioned: bool,
+    /// Whether it uses the owned-value allocator (`OwnedAlloc`, `OwnedFree`,
+    /// `OwnedFreeze`), or calls a function that does.
+    owned: bool,
 }
 
 impl Uses {
     fn any(self) -> bool {
-        self.results || self.temporaries || self.regioned
+        self.results || self.temporaries || self.regioned || self.owned
     }
 }
 
@@ -120,9 +137,9 @@ pub fn install_tasks(program: Program, roots: &[(usize, u64)]) -> Program {
     // poll after it begins, and nothing a task holds across a wait is overwritten.
     let forced: Vec<bool> = program.functions.iter().map(is_poll).collect();
     let polls = forced.clone();
-    // A program that starts a task has the pool its memory is taken from, a
-    // value that a function takes when it asks for room, gives a task its
-    // stack, or gives it back, or calls one that does.
+    // A program that starts a task or allocates owned values has a pool, passed
+    // as a value to every function that allocates, frees, freezes, or manages
+    // tasks, or calls one that does.
     let tasks_program = (program
         .functions
         .iter()
@@ -137,13 +154,28 @@ pub fn install_tasks(program: Program, roots: &[(usize, u64)]) -> Program {
             }
         )
     });
-    let pooled: Vec<bool> = if tasks_program {
-        pooled_functions(&program)
+    let owned_program = (program
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions))
+    .any(|i| {
+        matches!(
+            i.op,
+            Op::System {
+                call: System::OwnedAlloc | System::OwnedFree | System::OwnedFreeze,
+                ..
+            }
+        )
+    });
+    let has_pool = tasks_program || owned_program;
+    let pooled: Vec<bool> = if has_pool {
+        pooled_functions(&program, tasks_program)
     } else {
         vec![false; program.functions.len()]
     };
-    let joins: Vec<bool> = if tasks_program {
-        joining_functions(&program)
+    let joins: Vec<bool> = if has_pool {
+        joining_functions(&program, tasks_program)
     } else {
         vec![false; program.functions.len()]
     };
@@ -168,7 +200,7 @@ pub fn install_tasks(program: Program, roots: &[(usize, u64)]) -> Program {
         .map(|(k, f)| {
             escape::rounds(f, &|i| match &i.op {
                 Op::System {
-                    call: System::Allocate,
+                    call: System::Allocate | System::OwnedFreeze,
                     ..
                 } => !given[k][i.results[0].0] && !regioned[k].kept(i.results[0]),
                 Op::Call { function, .. } => {
@@ -214,54 +246,48 @@ pub fn install_tasks(program: Program, roots: &[(usize, u64)]) -> Program {
             }
         })
         .collect();
-    // What a task takes from the pool, and gives back to it, is written only for
-    // a program that has tasks, and every stack of that program grows from the
-    // pool, in pieces that start small and double.
+    // What a task or owned value takes from the pool, and gives back to it, is
+    // written only when the program has tasks or owned values, and every stack
+    // of that program grows from the pool in power-of-two pieces.
     let mut data = program.data;
     // What a stack that has no piece reads at its end: a piece that holds
     // nothing and has none after it.
-    data.push(
-        vec![
-            0;
-            if tasks_program {
-                TRAILER_RECORDS
-            } else {
-                TRAILER
-            } as usize
-        ]
-        .into(),
-    );
+    data.push(vec![0; if has_pool { TRAILER_RECORDS } else { TRAILER } as usize].into());
     let empty = data.len() - 1;
-    let main_at = if tasks_program {
-        // Where the runtime functions are, after `take` and `ready`: `claim`,
-        // `free` and the one that frees a task, `move_in`, `release_above`, and
-        // the three of the pool.
-        functions.push(take_with(Some(at_take + 8)).named("<stack_take>"));
+    let main_at = if has_pool {
+        // Pool and owned-value helpers (present for both tasks and owned Lists):
+        // 0: <stack_take>, 1: <stack_ready>, 2: <stack_free_all>,
+        // 3: <stack_release>, 4: <stack_move_owned>, 5: <pool_take>, 6: <pool_give>.
+        functions.push(take_with(Some(at_take + 5)).named("<stack_take>"));
         functions.push(ready_with(at_take, true).named("<stack_ready>"));
-        functions.push(claim(at_take + 8).named("<stack_claim>"));
-        functions.push(free(at_take + 9).named("<stack_free_all>"));
-        functions.push(free_one(at_take + 3, at_take + 9).named("<stack_free>"));
-        functions.push(move_in(at_take, at_take + 9).named("<stack_move>"));
-        functions.push(release_above(at_take + 3).named("<stack_release>"));
-        functions.push(super::pool::new().named("<pool_new>"));
+        functions.push(free(at_take + 6).named("<stack_free_all>"));
+        functions.push(release_above(at_take + 2).named("<stack_release>"));
+        functions.push(move_owned(at_take).named("<stack_move_owned>"));
         functions.push(super::pool::take_sized().named("<pool_take>"));
         functions.push(super::pool::give().named("<pool_give>"));
+        if tasks_program {
+            // Task-only helpers: 7: <stack_claim>, 8: <stack_free>, 9: <stack_move>.
+            functions.push(claim(at_take + 5).named("<stack_claim>"));
+            functions.push(free_one(at_take + 2, at_take + 6).named("<stack_free>"));
+            functions.push(move_in(at_take, at_take + 6).named("<stack_move>"));
+        }
+        let entry_at = functions.len();
         functions.push(
             entry(
                 &main,
                 program.main,
                 uses[program.main],
                 empty,
-                Some((at_take + 7, pooled[program.main])),
+                pooled[program.main],
             )
             .named("<stack_entry>"),
         );
-        at_take + 10
+        entry_at
     } else {
         functions.push(take_with(None).named("<stack_take>"));
         functions.push(ready_with(at_take, false).named("<stack_ready>"));
         functions.push(
-            entry(&main, program.main, uses[program.main], empty, None).named("<stack_entry>"),
+            entry(&main, program.main, uses[program.main], empty, false).named("<stack_entry>"),
         );
         at_take + 2
     };
@@ -272,9 +298,9 @@ pub fn install_tasks(program: Program, roots: &[(usize, u64)]) -> Program {
     }
 }
 
-/// Which functions take the pool: those that ask for room, give a task its
-/// stack, or give it back, and those that call one.
-fn pooled_functions(program: &Program) -> Vec<bool> {
+/// Which functions take the pool: those that ask for room, allocate/free/freeze
+/// owned values, give a task its stack, or give it back, and those that call one.
+fn pooled_functions(program: &Program, tasks: bool) -> Vec<bool> {
     let mut found: Vec<bool> = program
         .functions
         .iter()
@@ -284,15 +310,24 @@ fn pooled_functions(program: &Program) -> Vec<bool> {
                     i.op,
                     Op::System {
                         call: System::Allocate
-                            | System::TaskFrame
-                            | System::TaskFree
-                            | System::TaskMove
-                            | System::RegionNew
-                            | System::RegionFree
-                            | System::RegionMove,
+                            | System::OwnedAlloc
+                            | System::OwnedFree
+                            | System::OwnedFreeze,
                         ..
                     }
-                )
+                ) || (tasks
+                    && matches!(
+                        i.op,
+                        Op::System {
+                            call: System::TaskFrame
+                                | System::TaskFree
+                                | System::TaskMove
+                                | System::RegionNew
+                                | System::RegionFree
+                                | System::RegionMove,
+                            ..
+                        }
+                    ))
             })
         })
         .collect();
@@ -466,13 +501,27 @@ fn with_state(
     let caller = at_start[0].results;
     for k in order {
         let mut now = at_start[k];
+        let mut prev_state = now;
+        let mut unwind_state: Option<State> = None;
         let instructions = std::mem::take(&mut f.blocks[k].instructions);
         let mut kept: Vec<Instruction> = Vec::with_capacity(instructions.len());
         if let (0, Some(at)) = (k, own_stack) {
             let [next, left] = load_pair(&mut f, &mut kept, frame.expect("the frame"), at);
             now.results = Some([next, left]);
+            prev_state = now;
         }
         for (at_instruction, mut i) in instructions.into_iter().enumerate() {
+            if matches!(
+                i.op,
+                Op::System {
+                    call: System::Unwinding,
+                    ..
+                }
+            ) {
+                unwind_state = Some(prev_state);
+            } else {
+                prev_state = now;
+            }
             match &mut i.op {
                 Op::System {
                     call: System::ArenaOpen,
@@ -506,10 +555,11 @@ fn with_state(
                         .find(|(token, _)| *token == args[0])
                         .expect("an arena that was opened");
                     if now.temporaries.is_some() {
+                        let moved = now.temporaries != *saved;
                         now.temporaries = *saved;
                         // What was moved into the stack above the place it goes
                         // back to is given back.
-                        if let (true, Some(pair)) = (joins[me_index], *saved) {
+                        if let (true, true, Some(pair)) = (moved, joins[me_index], *saved) {
                             kept.push(release_call(take, pool, pair));
                         }
                     }
@@ -531,7 +581,7 @@ fn with_state(
                     kept.push(Instruction {
                         results: i.results.clone(),
                         op: Op::Call {
-                            function: take + 2,
+                            function: take + 7,
                             args: with_pool(vec![args[0]], pool),
                         },
                         at: Place::of("<stack_claim>"),
@@ -545,7 +595,7 @@ fn with_state(
                     kept.push(Instruction {
                         results: Vec::new(),
                         op: Op::Call {
-                            function: take + 4,
+                            function: take + 8,
                             args: with_pool(vec![args[0]], pool),
                         },
                         at: Place::of("<stack_free>"),
@@ -561,7 +611,7 @@ fn with_state(
                     kept.push(Instruction {
                         results: made.to_vec(),
                         op: Op::Call {
-                            function: take + 5,
+                            function: take + 9,
                             args: with_pool(vec![at, left, args[0]], pool),
                         },
                         at: Place::of("<stack_move>"),
@@ -593,7 +643,7 @@ fn with_state(
                         kept.push(Instruction {
                             results: i.results.clone(),
                             op: Op::Call {
-                                function: take + 2,
+                                function: take + 7,
                                 args: with_pool(vec![bytes], pool),
                             },
                             at: Place::of("<stack_claim>"),
@@ -614,7 +664,7 @@ fn with_state(
                         kept.push(Instruction {
                             results: Vec::new(),
                             op: Op::Call {
-                                function: take + 4,
+                                function: take + 8,
                                 args: with_pool(vec![args[0]], pool),
                             },
                             at: Place::of("<stack_free>"),
@@ -636,7 +686,7 @@ fn with_state(
                         kept.push(Instruction {
                             results: made.to_vec(),
                             op: Op::Call {
-                                function: take + 5,
+                                function: take + 9,
                                 args: with_pool(vec![at, left, args[0]], pool),
                             },
                             at: Place::of("<stack_move>"),
@@ -655,7 +705,7 @@ fn with_state(
                         kept.push(Instruction {
                             results: made.to_vec(),
                             op: Op::Call {
-                                function: take + 5,
+                                function: take + 9,
                                 args: with_pool(vec![at, left, args[0]], pool),
                             },
                             at: Place::of("<stack_move>"),
@@ -668,6 +718,76 @@ fn with_state(
                     call: System::RegionKeep,
                     ..
                 } => continue,
+                Op::System {
+                    call: System::OwnedAlloc,
+                    args,
+                } => {
+                    i.op = Op::Call {
+                        function: take + 5,
+                        args: with_pool(vec![args[0]], pool),
+                    };
+                }
+                Op::System {
+                    call: System::OwnedFree,
+                    args,
+                } => {
+                    i.op = Op::Call {
+                        function: take + 6,
+                        args: with_pool(vec![args[0]], pool),
+                    };
+                }
+                Op::System {
+                    call: System::OwnedFreeze,
+                    args,
+                } if regioned.holds(i.results[0], k, at_instruction) => {
+                    let frame = regioned
+                        .frame_at(i.results[0], k, at_instruction)
+                        .expect("a region");
+                    let [at, left] = load_pair(&mut f, &mut kept, frame, REGION_STACK);
+                    let next = fresh(&mut f);
+                    i.op = Op::Call {
+                        function: take + 4,
+                        args: with_pool(vec![at, left, args[0], args[1]], pool),
+                    };
+                    i.results.splice(0..0, next);
+                    kept.push(i);
+                    store_pair(&mut f, &mut kept, frame, REGION_STACK, next);
+                    continue;
+                }
+                Op::System {
+                    call: System::OwnedFreeze,
+                    args,
+                } => {
+                    let is_result = given[i.results[0].0];
+                    if first && !is_result {
+                        let [at, left] = now
+                            .temporaries
+                            .expect("the function takes the stack it asks");
+                        let made = fresh(&mut f);
+                        kept.push(Instruction {
+                            results: made.to_vec(),
+                            op: Op::Call {
+                                function: take + 1,
+                                args: with_pool(vec![at, left], pool),
+                            },
+                            at: Place::of("<stack_ready>"),
+                        });
+                        now.temporaries = Some(made);
+                    }
+                    let next = fresh(&mut f);
+                    let stack = if is_result {
+                        &mut now.results
+                    } else {
+                        &mut now.temporaries
+                    };
+                    let [at, left] = stack.expect("the function takes the stack it asks");
+                    i.op = Op::Call {
+                        function: take + 4,
+                        args: with_pool(vec![at, left, args[0], args[1]], pool),
+                    };
+                    i.results.splice(0..0, next);
+                    *stack = Some(next);
+                }
                 Op::System {
                     call: System::Allocate,
                     args,
@@ -839,6 +959,11 @@ fn with_state(
         // A jump that ends a round that hands nothing on goes on with the
         // stack for temporaries the round began with, which releases it.
         let state_for = |j: usize| {
+            if j == 0
+                && let Some(state) = unwind_state
+            {
+                return state;
+            }
             let mut state = now;
             if rounds.release[k][j] {
                 let header = jump_of(&f.blocks[k].end, j).block;
@@ -856,7 +981,8 @@ fn with_state(
                 joins[me_index],
                 rounds.release[k][j],
                 starts[jump_of(&f.blocks[k].end, j).block].temporaries,
-            ) {
+            ) && now.temporaries != Some(pair)
+            {
                 gives_back_on.push((k, j, pair));
             }
         }
@@ -1057,9 +1183,29 @@ fn needing_of(
                     now.results = true;
                 }
             }
+            Op::System {
+                call: System::OwnedAlloc | System::OwnedFree,
+                ..
+            } => {
+                now.owned = true;
+            }
+            Op::System {
+                call: System::OwnedFreeze,
+                ..
+            } => {
+                now.owned = true;
+                if regioned.holds(i.results[0], k, at) {
+                    now.regioned = true;
+                } else if given[i.results[0].0] {
+                    now.results = true;
+                } else {
+                    now.temporaries = true;
+                }
+            }
             Op::Call { function, .. } if uses[*function].any() => {
                 let callee = uses[*function];
                 now.regioned |= callee.regioned;
+                now.owned |= callee.owned;
                 if in_a_region(regioned, &i.results, k, at) {
                     now.regioned = true;
                     // What it builds for its results is built in the region.
@@ -1293,21 +1439,28 @@ pub fn ready_with(take: usize, pooled: bool) -> Function {
 
 /// What starts the program: it calls `main`, which took what the system gives,
 /// with stacks that have no bytes before them.
-fn entry(
-    main: &Function,
-    at: usize,
-    uses: Uses,
-    empty: usize,
-    pool: Option<(usize, bool)>,
-) -> Function {
+fn entry(main: &Function, at: usize, uses: Uses, empty: usize, pooled: bool) -> Function {
     let mut f = Builder::new();
     let types: Vec<Type> = (main.blocks[0].params.iter())
         .map(|v| main.types[v.0])
         .collect();
     let params = f.params(&types);
     let mut args = Vec::new();
-    if let Some((make, true)) = pool {
-        args.push(f.call(make, vec![], &[NEXT])[0]);
+    if pooled {
+        let pool = f.emit(
+            Op::Frame {
+                bytes: super::pool::BLOCK,
+            },
+            &[NEXT],
+        )[0];
+        let zero = runtime::int(&mut f, 0);
+        let eight = runtime::int(&mut f, 8);
+        let mut cursor = pool;
+        for _ in 0..super::pool::BLOCK / 8 {
+            f.store(cursor, zero);
+            cursor = f.binary(Binary::Add, cursor, eight);
+        }
+        args.push(pool);
     }
     for _ in 0..usize::from(uses.results) + usize::from(uses.temporaries) {
         args.push(f.emit(Op::Constant(Constant::Data(empty)), &[NEXT])[0]);
@@ -1531,7 +1684,18 @@ pub fn free(pool_give: usize) -> Function {
     let holds = f.load(LEFT, held_at);
     let link_at = at(&mut f, item, 16);
     let next_pending = f.load(LEFT, link_at);
-    f.jump(piece, vec![origin, holds, next_pending]);
+    let (single_block, _) = f.block(&[]);
+    let is_single = f.compare(Compare::Equal, holds, zero);
+    f.switch(
+        is_single,
+        vec![
+            (piece, vec![origin, holds, next_pending]),
+            (single_block, vec![]),
+        ],
+    );
+    f.at(single_block);
+    f.call(pool_give, vec![pool, origin], &[]);
+    f.jump(outer, vec![next_pending]);
     // A piece of the stack: the records at its end, then the piece after it.
     f.at(piece);
     let (here, held, pend) = (q[0], q[1], q[2]);
@@ -1776,15 +1940,51 @@ fn release_call(take: usize, pool: Option<Value>, pair: [Value; 2]) -> Instructi
     Instruction {
         results: Vec::new(),
         op: Op::Call {
-            function: take + 6,
+            function: take + 3,
             args: with_pool(vec![pair[0], pair[1]], pool),
         },
         at: Place::of("<stack_release>"),
     }
 }
 
-/// Which functions reach a `TaskMove`, through the calls they make.
-fn joining_functions(program: &Program) -> Vec<bool> {
+/// Hands a single owned pool block to a region stack with zero copy: if
+/// `room != 0`, allocates a 24-byte record `[ptr, 0, prev]` on the stack and
+/// links it into the piece's record list so `release_above` returns `ptr` to
+/// the pool when the region ends. Returns `(next, left, ptr)`.
+pub fn move_owned(take: usize) -> Function {
+    let mut f = Builder::new();
+    let p = f.params(&[NEXT, NEXT, LEFT, NEXT, LEFT]);
+    let (pool, next, left, ptr, room) = (p[0], p[1], p[2], p[3], p[4]);
+    let (attach, _) = f.block(&[]);
+    let (skip, _) = f.block(&[]);
+    let zero = runtime::int(&mut f, 0);
+    let empty = f.compare(Compare::Equal, room, zero);
+    f.switch(empty, vec![(attach, vec![]), (skip, vec![])]);
+    f.at(skip);
+    f.ret(vec![next, left, ptr]);
+    f.at(attach);
+    let size = runtime::int(&mut f, 24);
+    let eight = runtime::int(&mut f, 8);
+    let sixteen = runtime::int(&mut f, 16);
+    let made = f.call(take, vec![pool, next, left, size], &[NEXT, LEFT, NEXT]);
+    let (after, rest, record) = (made[0], made[1], made[2]);
+    let end = f.binary(Binary::Add, after, rest);
+    let recs = f.binary(Binary::Add, end, sixteen);
+    let prev = f.load(LEFT, recs);
+    f.store(record, ptr);
+    let holds_in = f.binary(Binary::Add, record, eight);
+    f.store(holds_in, zero);
+    let prev_in = f.binary(Binary::Add, record, sixteen);
+    f.store(prev_in, prev);
+    let record_number = number_of(&mut f, record);
+    f.store(recs, record_number);
+    f.ret(vec![after, rest, ptr]);
+    f.finish(&[NEXT, LEFT, NEXT])
+}
+
+/// Which functions reach a `TaskMove`, `RegionMove`, or `OwnedFreeze`, through
+/// the calls they make.
+fn joining_functions(program: &Program, tasks: bool) -> Vec<bool> {
     let mut found: Vec<bool> = program
         .functions
         .iter()
@@ -1793,10 +1993,17 @@ fn joining_functions(program: &Program) -> Vec<bool> {
                 matches!(
                     i.op,
                     Op::System {
-                        call: System::TaskMove | System::RegionMove,
+                        call: System::OwnedFreeze,
                         ..
                     }
-                )
+                ) || (tasks
+                    && matches!(
+                        i.op,
+                        Op::System {
+                            call: System::TaskMove | System::RegionMove,
+                            ..
+                        }
+                    ))
             })
         })
         .collect();

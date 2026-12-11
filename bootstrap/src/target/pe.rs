@@ -41,22 +41,24 @@ const DLL: &[u8] = b"KERNEL32.dll";
 /// import address table. A program that never asks for memory imports only
 /// the first three, and one that asks for memory and takes no words imports
 /// the first four.
-const IMPORTS: [&str; 6] = [
+const IMPORTS: [&str; 7] = [
     "GetStdHandle",
     "WriteFile",
     "ExitProcess",
     "VirtualAlloc",
+    "VirtualFree",
     "GetCommandLineW",
     "ReadFile",
 ];
 /// The symbols of `KERNEL32.dll` of a program that reads or writes files, which
 /// are those of `IMPORTS` and then the four that the files ask for, in the order
 /// of their slots.
-const ALL_IMPORTS: [&str; 10] = [
+const ALL_IMPORTS: [&str; 11] = [
     "GetStdHandle",
     "WriteFile",
     "ExitProcess",
     "VirtualAlloc",
+    "VirtualFree",
     "GetCommandLineW",
     "ReadFile",
     "CreateFileW",
@@ -67,11 +69,12 @@ const ALL_IMPORTS: [&str; 10] = [
 /// The symbols of `KERNEL32.dll` of a program that runs external processes,
 /// extending `ALL_IMPORTS` with `CreateProcessW`, `WaitForSingleObject`,
 /// `GetExitCodeProcess`, and `GetEnvironmentVariableW`.
-const PROCESS_IMPORTS: [&str; 14] = [
+const PROCESS_IMPORTS: [&str; 15] = [
     "GetStdHandle",
     "WriteFile",
     "ExitProcess",
     "VirtualAlloc",
+    "VirtualFree",
     "GetCommandLineW",
     "ReadFile",
     "CreateFileW",
@@ -83,14 +86,14 @@ const PROCESS_IMPORTS: [&str; 14] = [
     "GetExitCodeProcess",
     "GetEnvironmentVariableW",
 ];
-pub const CREATE_FILE: usize = 6;
-pub const CLOSE_HANDLE: usize = 7;
-pub const GET_FILE_SIZE: usize = 8;
-pub const GET_LAST_ERROR: usize = 9;
-pub const CREATE_PROCESS: usize = 10;
-pub const WAIT_FOR_SINGLE_OBJECT: usize = 11;
-pub const GET_EXIT_CODE_PROCESS: usize = 12;
-pub const GET_ENVIRONMENT_VARIABLE: usize = 13;
+pub const CREATE_FILE: usize = 7;
+pub const CLOSE_HANDLE: usize = 8;
+pub const GET_FILE_SIZE: usize = 9;
+pub const GET_LAST_ERROR: usize = 10;
+pub const CREATE_PROCESS: usize = 11;
+pub const WAIT_FOR_SINGLE_OBJECT: usize = 12;
+pub const GET_EXIT_CODE_PROCESS: usize = 13;
+pub const GET_ENVIRONMENT_VARIABLE: usize = 14;
 /// How many symbols of `KERNEL32.dll` a program imports when it takes every one
 /// of them, which one that carries `net`, asks for files, or runs processes does.
 pub const fn kernel_len(files: bool, process: bool) -> usize {
@@ -106,8 +109,9 @@ pub const GET_STD_HANDLE: usize = 0;
 pub const WRITE_FILE: usize = 1;
 pub const EXIT_PROCESS: usize = 2;
 pub const VIRTUAL_ALLOC: usize = 3;
-pub const GET_COMMAND_LINE: usize = 4;
-pub const READ_FILE: usize = 5;
+pub const VIRTUAL_FREE: usize = 4;
+pub const GET_COMMAND_LINE: usize = 5;
+pub const READ_FILE: usize = 6;
 /// The library of `ProcessPrng`, which fills bytes with bytes nobody can
 /// predict and always succeeds.
 const PRNG_DLL: &[u8] = b"bcryptprimitives.dll";
@@ -205,9 +209,9 @@ pub fn imports(
     } else if reads || net {
         &IMPORTS
     } else if takes_arguments || entropy {
-        &IMPORTS[..5]
+        &IMPORTS[..6]
     } else if allocates {
-        &IMPORTS[..4]
+        &IMPORTS[..5]
     } else {
         &IMPORTS[..3]
     };
@@ -221,6 +225,7 @@ pub fn imports(
 /// `VirtualAlloc`'s request to reserve and commit pages at once, and its
 /// protection for pages that are read and written.
 pub const MEM_COMMIT_RESERVE: u32 = 0x1000 | 0x2000;
+pub const MEM_RELEASE: u32 = 0x8000;
 pub const PAGE_READWRITE: u32 = 0x04;
 
 /// `GetStdHandle`'s names for standard input, standard output, and standard

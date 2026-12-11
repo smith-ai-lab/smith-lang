@@ -1355,6 +1355,9 @@ pub trait System {
     /// not 0, leaves its address in rax, and jumps to `fail` if the system
     /// refuses. It may change what `write` may.
     fn alloc(asm: &mut Asm, fail: usize);
+    /// Returns a run of `rsi` bytes starting at `rdi` back to the system.
+    /// It may change what `write` may.
+    fn dealloc(asm: &mut Asm);
     /// Gives `main` what the system gives a program that takes its words, in
     /// rdi, rsi, and r8: a number, the address of an array of addresses, and
     /// the address of a command line, as `scalar::ARGUMENTS` says. It runs
@@ -3499,6 +3502,24 @@ impl<S: System> Writer<'_, S> {
                 S::alloc(asm, self.site.take().map_or(self.refused, |(stub, _)| stub));
                 self.finish(asm, results[0], RAX, true);
             }
+            Op::System {
+                call: Call::Deallocate,
+                args,
+            } => {
+                let moves: Vec<Move<Loc>> = (args.iter().zip([RDI, RSI]))
+                    .map(|(arg, to)| Move {
+                        to: Loc::Register(to),
+                        from: self.loc(arg),
+                        width: self.width(*arg),
+                    })
+                    .collect();
+                self.run(asm, &moves);
+                S::dealloc(asm);
+            }
+            Op::System {
+                call: Call::OwnedAlloc | Call::OwnedFree | Call::OwnedFreeze,
+                ..
+            } => unreachable!("owned allocator operations are lowered before code generation"),
         }
     }
 

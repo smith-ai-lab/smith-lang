@@ -313,6 +313,9 @@ pub(super) struct Drops {
     /// The loops over a value that is made where the loop is written, by
     /// address, which holds it in a name of its own while it runs.
     pub(super) held: HashSet<usize>,
+    /// The `match` expressions whose scrutinee is consumed (so `Pattern::List`
+    /// arms free the outer list's backing buffer after loading its elements).
+    pub(super) consumed_matches: HashSet<usize>,
 }
 
 /// The name a loop over a value that is not a name keeps it in.
@@ -361,11 +364,11 @@ fn intersection<'m>(states: impl Iterator<Item = &'m Moved>) -> Vec<Own> {
     all.unwrap_or_default()
 }
 
-/// Whether a value of the type may hold a child task, which a type parameter
-/// may be given.
+/// Whether a value of the type may hold owned memory (`List`), a child task,
+/// or a handle, which a type parameter may be given.
 fn may_hold(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
     let parts: Vec<Ty> = match ty {
-        Ty::Param(_) => return true,
+        Ty::Param(_) | Ty::List(_) => return true,
         Ty::Struct(s, _) if Some(*s) == defs.task => return true,
         Ty::Struct(s, _) if defs.handles.iter().any(|(h, _)| h == s) => return true,
         Ty::Struct(s, _) if defs.files.iter().any(|(h, _)| h == s) => return true,
@@ -373,9 +376,7 @@ fn may_hold(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
         Ty::Enum(e, args) => (defs.cases[*e].iter().flatten())
             .map(|t| t.subst(args))
             .collect(),
-        Ty::Tuple(items) | Ty::List(items) | Ty::Array(items, _) | Ty::Matrix(items, _) => {
-            items.clone()
-        }
+        Ty::Tuple(items) | Ty::Array(items, _) | Ty::Matrix(items, _) => items.clone(),
         _ => return false,
     };
     if seen.contains(ty) {
@@ -383,6 +384,31 @@ fn may_hold(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
     }
     seen.push(ty.clone());
     let any = parts.iter().any(|t| may_hold(defs, t, seen));
+    seen.pop();
+    any
+}
+
+/// Whether a value of the type concretely holds owned heap memory (`List`) or a
+/// task/resource handle, excluding uninstantiated type parameters `Ty::Param`.
+fn holds_concrete_owned(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
+    let parts: Vec<Ty> = match ty {
+        Ty::Param(_) => return false,
+        Ty::List(_) => return true,
+        Ty::Struct(s, _) if Some(*s) == defs.task => return true,
+        Ty::Struct(s, _) if defs.handles.iter().any(|(h, _)| h == s) => return true,
+        Ty::Struct(s, _) if defs.files.iter().any(|(h, _)| h == s) => return true,
+        Ty::Struct(s, args) => defs.fields[*s].iter().map(|t| t.subst(args)).collect(),
+        Ty::Enum(e, args) => (defs.cases[*e].iter().flatten())
+            .map(|t| t.subst(args))
+            .collect(),
+        Ty::Tuple(items) | Ty::Array(items, _) | Ty::Matrix(items, _) => items.clone(),
+        _ => return false,
+    };
+    if seen.contains(ty) {
+        return false;
+    }
+    seen.push(ty.clone());
+    let any = parts.iter().any(|t| holds_concrete_owned(defs, t, seen));
     seen.pop();
     any
 }
@@ -791,7 +817,7 @@ pub(super) fn check(
         handles: HashMap::new(),
         alias: HashMap::new(),
         projecting: false,
-        visible: Vec::new(),
+        visible: f.params.iter().map(|p| (p.name.clone(), 0)).collect(),
         consumed: HashSet::new(),
         consume: None,
         changed: (f.params.iter().filter(|p| p.mutable))
@@ -807,9 +833,13 @@ pub(super) fn check(
         Flow::Lend
     };
     let mut st = Some(Moved::default());
-    for p in f.params.iter().filter(|p| p.take) {
+    for p in f.params.iter().filter(|p| p.take || p.mutable) {
         if let Some((_, ty)) = params.iter().find(|(n, _)| *n == p.name) {
-            walk.own(&mut st, &p.name, p.pos, ty);
+            if p.take {
+                walk.own(&mut st, &p.name, p.pos, ty);
+            } else {
+                walk.track(&mut st, &p.name, p.pos, ty);
+            }
         }
     }
     walk.block(&mut st, &f.body, flow);
@@ -1382,7 +1412,7 @@ impl<'a> Walk<'a> {
         // its number, so that reads it too.
         let of_child = matches!(e, Expr::Field { of, .. }
             if matches!(self.types.get(&addr(&**of)), Some(Ty::Struct(s, _)) if Some(*s) == self.defs.task));
-        if !matches!(flow, Flow::Lend) || of_child {
+        if !matches!(flow, Flow::Lend) || of_child || self.given_back.contains(&addr(e)) {
             let aliased = self.alias.contains_key(&path.0);
             let root = self.alias.get(&path.0).unwrap_or(&path.0).clone();
             if aliased {
@@ -1634,11 +1664,17 @@ impl<'a> Walk<'a> {
             Expr::Name { .. } => Eval::none(),
             Expr::Field { of, name, .. } => {
                 let made = Self::made_root(of);
-                self.projecting = true;
+                let is_list_size =
+                    name == "size" && matches!(self.types.get(&addr(&**of)), Some(Ty::List(_)));
+                let read_only = is_list_size
+                    || (!projected && made && (self.copies(e) || matches!(flow, Flow::Lend)));
+                if !read_only {
+                    self.projecting = true;
+                }
                 let inner = self.eval(
                     st,
                     of,
-                    if matches!(**of, Expr::Field { .. }) {
+                    if read_only || matches!(**of, Expr::Field { .. }) {
                         Flow::Lend
                     } else {
                         Flow::Stored
@@ -1657,7 +1693,7 @@ impl<'a> Walk<'a> {
                     Vec::new()
                 };
                 Eval {
-                    lent: None,
+                    lent: inner.lent,
                     borrows,
                 }
             }
@@ -1721,9 +1757,7 @@ impl<'a> Walk<'a> {
                 }
             }
             Expr::Index { of, index, pos } => {
-                self.projecting = true;
                 let inner = self.eval(st, of, Flow::Lend);
-                self.projecting = false;
                 self.eval(st, index, Flow::Lend);
                 self.indexed(*pos, of, index);
                 let borrows = if !inner.borrows.is_empty()
@@ -1735,10 +1769,23 @@ impl<'a> Walk<'a> {
                 } else {
                     Vec::new()
                 };
-                Eval {
-                    lent: None,
-                    borrows,
-                }
+                let temp_container = self.borrow_place(of).is_none()
+                    && self
+                        .types
+                        .get(&addr(&**of))
+                        .is_some_and(|ty| self.holds(ty));
+                let lent = if temp_container {
+                    Some("a temporary container".to_string())
+                } else {
+                    inner.lent.or_else(|| {
+                        matches!(
+                            self.types.get(&addr(&**of)),
+                            Some(Ty::List(_) | Ty::Slice(_) | Ty::Array(..) | Ty::Matrix(..))
+                        )
+                        .then(|| "this container".to_string())
+                    })
+                };
+                Eval { lent, borrows }
             }
             Expr::Slice { of, from, to, .. } => {
                 self.projecting = true;
@@ -1879,6 +1926,40 @@ impl<'a> Walk<'a> {
                 Eval::none()
             }
         };
+        if !projected
+            && !matches!(flow, Flow::Lend)
+            && matches!(e, Expr::Index { .. } | Expr::Field { .. })
+            && !self.copies(e)
+        {
+            if out.lent.as_deref() == Some("a temporary container") {
+                if let Some(error) = self.error(
+                    e.pos(),
+                    "this element is lent from a temporary container, which is dropped at the end of this statement".to_string(),
+                ) {
+                    error.fix = Some("bind the container to a name first".to_string());
+                }
+            } else if !matches!(flow, Flow::Bind)
+                && self
+                    .types
+                    .get(&addr(e))
+                    .is_some_and(|ty| holds_concrete_owned(self.defs, ty, &mut Vec::new()))
+                && let Some(by) = out.lent.as_deref()
+            {
+                let what = match flow {
+                    Flow::Returned => "returned".to_string(),
+                    Flow::Stored => "stored".to_string(),
+                    Flow::Taken(callee) => {
+                        format!("passed to the `take` parameter of `{callee}`")
+                    }
+                    Flow::LoopTake => "taken by `loop`".to_string(),
+                    Flow::Lend | Flow::Bind => unreachable!("checked"),
+                };
+                self.error(
+                    e.pos(),
+                    format!("this element is lent from {by}, so it cannot be {what}"),
+                );
+            }
+        }
         if matches!(flow, Flow::Returned) {
             self.check_returned_borrows(e.pos(), &out.borrows);
         }
@@ -1911,12 +1992,21 @@ impl<'a> Walk<'a> {
                     var,
                     ..
                 } => {
+                    let reassigning = !*var && self.visible.iter().any(|(n, _)| n == name);
                     let replacing = !*var && self.changed.remove(name);
-                    let res = self.eval(st, value, Flow::Bind);
+                    let res = self.eval(
+                        st,
+                        value,
+                        if reassigning {
+                            Flow::Stored
+                        } else {
+                            Flow::Bind
+                        },
+                    );
                     if replacing {
                         self.changed.insert(name.clone());
                     }
-                    if !*var && self.visible.iter().any(|(n, _)| n == name) {
+                    if reassigning {
                         Self::invalidate_borrows(st, &(name.clone(), Vec::new()), *pos);
                     }
                     if let Expr::Lambda(lambda) = value
@@ -2221,9 +2311,21 @@ impl<'a> Walk<'a> {
             Flow::Lend
         };
         let scrutinee_res = self.eval(st, &m.of, scrutinee);
-        if let (true, Some(path), Some(moved)) = (binds, self.place(&m.of), st.as_mut()) {
-            let root = self.alias.get(&path.0).unwrap_or(&path.0).clone();
-            moved.own.retain(|o| o.name != root && o.name != path.0);
+        let consumed = part && scrutinee_res.lent.is_none();
+        if consumed {
+            self.drops.consumed_matches.insert(addr(m));
+            if let (Some(path), Some(moved)) = (self.place(&m.of), st.as_mut()) {
+                let root = self.alias.get(&path.0).unwrap_or(&path.0).clone();
+                moved.own.retain(|o| o.name != root && o.name != path.0);
+            }
+        } else if scrutinee_res.lent.is_none()
+            && self.place(&m.of).is_none()
+            && self
+                .types
+                .get(&addr(&m.of))
+                .is_some_and(|ty| self.holds(ty))
+        {
+            self.drops.temps.insert(addr(&m.of));
         }
         let start = st.take();
         let mut end: State = None;
@@ -2236,7 +2338,9 @@ impl<'a> Walk<'a> {
             self.bind_pattern(&mut arm_st, &arm.pattern, &scrutinee_res.lent);
             if let Some(ty) = self.types.get(&addr(&m.of)) {
                 let ty = ty.clone();
-                self.own_pattern(&mut arm_st, &arm.pattern, &ty);
+                if consumed {
+                    self.own_pattern(&mut arm_st, &arm.pattern, &ty);
+                }
                 self.borrow_pattern(&mut arm_st, &arm.pattern, &ty, &scrutinee_res.borrows);
             }
             let arm_res = self.block(&mut arm_st, &arm.body, flow);
@@ -2299,6 +2403,7 @@ impl<'a> Walk<'a> {
         }
         let taking = l.over.as_ref().is_some_and(|o| o.take.is_some());
         let mut over_borrows = Vec::new();
+        let mut over_owned_list = false;
         if let Some(over) = &l.over {
             if over.take.is_some() {
                 self.eval(st, &over.value, Flow::LoopTake);
@@ -2312,6 +2417,15 @@ impl<'a> Walk<'a> {
                         if made { Flow::Stored } else { Flow::Lend },
                     )
                     .borrows;
+                if let Some(path) = self.borrow_place(&over.value)
+                    && let Some(Ty::List(of)) = self.types.get(&addr(&over.value))
+                    && self.holds(&of[0])
+                {
+                    if !over_borrows.contains(&path) {
+                        over_borrows.push(path);
+                    }
+                    over_owned_list = true;
+                }
             }
         }
         if let Some(measure) = &l.decreases {
@@ -2478,13 +2592,18 @@ impl<'a> Walk<'a> {
                         .as_ref()
                         .and_then(|m| m.invalidated.iter().find(|(h, _, _)| *h == held).cloned())
                 {
-                    self.error(
-                        at,
+                    let msg = if over_owned_list {
+                        format!(
+                            "`{}` cannot be changed or given away while a `loop` is reading its owned elements",
+                            written(&borrowed)
+                        )
+                    } else {
                         format!(
                             "`{}` cannot be changed or given away while a `loop` is reading a slice of it",
                             written(&borrowed)
-                        ),
-                    );
+                        )
+                    };
+                    self.error(at, msg);
                 }
             }
             let wider = join(head.clone(), round.clone());

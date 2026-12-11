@@ -680,6 +680,10 @@ fn encode_system(w: &mut Encoder, s: System) {
         System::MmioWriteU32 => w.u8(25),
         System::MmioReadU32 => w.u8(26),
         System::Halt => w.u8(27),
+        System::Deallocate => w.u8(28),
+        System::OwnedAlloc => w.u8(29),
+        System::OwnedFree => w.u8(30),
+        System::OwnedFreeze => w.u8(31),
     }
 }
 
@@ -713,6 +717,10 @@ fn decode_system(r: &mut Decoder<'_>) -> Option<System> {
         25 => Some(System::MmioWriteU32),
         26 => Some(System::MmioReadU32),
         27 => Some(System::Halt),
+        28 => Some(System::Deallocate),
+        29 => Some(System::OwnedAlloc),
+        30 => Some(System::OwnedFree),
+        31 => Some(System::OwnedFreeze),
         _ => None,
     }
 }

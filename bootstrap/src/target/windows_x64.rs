@@ -334,6 +334,14 @@ impl<const READS: bool, const NET: bool, const FILES: bool, const PROCESS: bool>
         asm.jcc(Z, fail);
     }
 
+    /// Releases pages previously reserved with `VirtualAlloc`.
+    fn dealloc(asm: &mut Asm) {
+        asm.mov(RCX, RDI);
+        asm.mov32(RDX, 0);
+        asm.mov32(R8, super::pe::MEM_RELEASE);
+        asm.call_slot(super::pe::VIRTUAL_FREE);
+    }
+
     fn arguments_on_entry(_: &mut Asm) {}
 
     /// The system gives one command line and no words, which a count of all

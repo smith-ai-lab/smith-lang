@@ -67,6 +67,8 @@ impl System for BareMetal {
         asm.branch(fail);
     }
 
+    fn dealloc(_: &mut Asm) {}
+
     fn arguments_on_entry(asm: &mut Asm) {
         asm.mov_w(X0, 0);
         asm.mov_w(X1, 0);

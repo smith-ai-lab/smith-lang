@@ -5,7 +5,7 @@
 //! program holds only the functions it reaches.
 
 use super::words;
-use super::{Binary, Bits, Builder, Compare, Function, Type, Value};
+use super::{Binary, Bits, Builder, Compare, Function, Op, System, Type, Value};
 
 pub(super) const ADDRESS: Type = Type::Address;
 pub(super) const LENGTH: Type = Type::Int(Bits::B64);
@@ -923,9 +923,8 @@ fn overlapping(f: &mut Builder, to: Value, from: Value, n: Value, width: u64, ty
 /// Gives a list whose memory has room for twice as many elements of the
 /// width as it holds, or for one when it holds none, or for the number it is
 /// given when `wanted` and that is more, with its elements in it, and how many
-/// it has room for. When the list's memory is the last that
-/// was taken from the stack the request is made in, the room it lacks is
-/// taken after it, and nothing is copied.
+/// it has room for. The new buffer comes from the owned-value allocator, and
+/// any previous owned buffer (`room != 0`) is given back to the allocator.
 fn grow(stride: u64, copy: usize, wanted: bool) -> Function {
     let mut f = Builder::new();
     f.cold();
@@ -935,7 +934,6 @@ fn grow(stride: u64, copy: usize, wanted: bool) -> Function {
     }
     let p = f.params(&types);
     let (address, size, room) = (p[0], p[1], p[2]);
-    let width = int(&mut f, stride);
     let one = int(&mut f, 1);
     let zero = int(&mut f, 0);
     let none = f.compare(Compare::Equal, size, zero);
@@ -949,57 +947,66 @@ fn grow(stride: u64, copy: usize, wanted: bool) -> Function {
         }
         false => places_of_room,
     };
+    if stride == 0 {
+        f.ret(vec![address, places_of_room]);
+        return f.finish(&[ADDRESS, LENGTH]);
+    }
+    let width = int(&mut f, stride);
     let asked = f.binary(Binary::Mul, places_of_room, width);
-    let held = f.binary(Binary::Mul, room, width);
-    let (plain, _) = f.block(&[]);
-    let (peek, _) = f.block(&[]);
-    let (extend, _) = f.block(&[]);
+    let (data, _cap) = f.owned_alloc(asked);
+    let unwinding = f.emit(
+        Op::System {
+            call: System::Unwinding,
+            args: Vec::new(),
+        },
+        &[LENGTH],
+    )[0];
+    let not_unwinding = f.compare(Compare::Equal, unwinding, zero);
+    let (unwind_block, _) = f.block(&[]);
+    let (unwind_free, _) = f.block(&[]);
+    let (unwind_resume, _) = f.block(&[]);
+    let (after_alloc, _) = f.block(&[]);
+    f.switch(
+        not_unwinding,
+        vec![(unwind_block, vec![]), (after_alloc, vec![])],
+    );
+    f.at(unwind_block);
+    let no_old_unwind = f.compare(Compare::Equal, room, zero);
+    f.switch(
+        no_old_unwind,
+        vec![(unwind_free, vec![]), (unwind_resume, vec![])],
+    );
+    f.at(unwind_free);
+    f.owned_free(address);
+    f.jump(unwind_resume, vec![]);
+    f.at(unwind_resume);
+    f.emit(
+        Op::System {
+            call: System::Resume,
+            args: Vec::new(),
+        },
+        &[],
+    );
+    f.ret(vec![address, room]);
+    f.at(after_alloc);
+    let (copy_block, _) = f.block(&[]);
+    let (check_free, _) = f.block(&[]);
+    let (free_block, _) = f.block(&[]);
     let (done, _) = f.block(&[]);
-    // Two places cannot be compared, so they are compared as numbers, which
-    // takes the last 16 bytes of the list's memory for a moment. A list of
-    // fewer is copied, which costs nothing.
-    let sixteen = int(&mut f, 16);
-    let roomy = f.compare(Compare::LessU, sixteen, held);
-    f.switch(roomy, vec![(plain, vec![]), (peek, vec![])]);
-    f.at(peek);
-    let end = after(&mut f, address, held);
-    let top = f.allocate(zero);
-    let last = same_place(&mut f, address, held, top, end);
-    f.switch(last, vec![(plain, vec![]), (extend, vec![])]);
-    f.at(extend);
-    let extra = f.binary(Binary::Sub, asked, held);
-    let flag = int(&mut f, super::handler::TRY);
-    let tried = f.binary(Binary::Or, extra, flag);
-    let more = f.allocate(tried);
-    let joined = same_place(&mut f, address, held, more, end);
-    f.switch(joined, vec![(plain, vec![]), (done, vec![])]);
-    f.at(done);
-    // Where the memory taken is the end of the list, the list is as it was.
-    let base = f.choose(joined, address, more);
-    f.ret(vec![base, places_of_room]);
-    f.at(plain);
-    let data = f.allocate(asked);
+    f.switch(none, vec![(copy_block, vec![]), (check_free, vec![])]);
+    f.at(copy_block);
     let used = f.binary(Binary::Mul, size, width);
     f.call(copy, vec![data, address, used], &[]);
+    f.jump(check_free, vec![]);
+    f.at(check_free);
+    let no_old = f.compare(Compare::Equal, room, zero);
+    f.switch(no_old, vec![(free_block, vec![]), (done, vec![])]);
+    f.at(free_block);
+    f.owned_free(address);
+    f.jump(done, vec![]);
+    f.at(done);
     f.ret(vec![data, places_of_room]);
     f.finish(&[ADDRESS, LENGTH])
-}
-
-/// Whether two addresses are the same, given a list's memory of `held` bytes,
-/// at least 16, whose last two words are held and put back.
-fn same_place(f: &mut Builder, address: Value, held: Value, a: Value, b: Value) -> Value {
-    let sixteen = int(f, 16);
-    let eight = int(f, 8);
-    let back = f.binary(Binary::Sub, held, sixteen);
-    let first = after(f, address, back);
-    let second = after(f, first, eight);
-    let (kept_a, kept_b) = (f.load(WORD, first), f.load(WORD, second));
-    f.store(first, a);
-    f.store(second, b);
-    let (x, y) = (f.load(WORD, first), f.load(WORD, second));
-    f.store(first, kept_a);
-    f.store(second, kept_b);
-    f.compare(Compare::Equal, x, y)
 }
 
 /// Writes the scalars of an element, each at its place, from the address.
