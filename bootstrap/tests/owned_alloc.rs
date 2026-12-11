@@ -949,6 +949,42 @@ fn main() <Alloc> {
   }
 }
 "#,
+        r#"fn bad_return() -> u64 <Alloc> {
+  mut ys: List[List[u64]] = [[1, 2], [3, 4]]
+  loop v in ys {
+    ys = []
+    if v.size > 0 { return v[0] }
+    return 0
+  }
+  0
+}
+
+fn main() <Alloc> {
+  _ = bad_return()
+}
+"#,
+        r#"fn main() <Alloc> {
+  mut ys: List[List[u64]] = [[1, 2], [3, 4]]
+  mut x: u64 = 0
+  loop v in ys {
+    ys = []
+    if v.size > 0 { x = v[0] }
+    break
+  }
+  _ = x
+}
+"#,
+        r#"fn main() <Alloc> {
+  mut ys: List[List[u64]] = [[1, 2], [3, 4]]
+  mut x: u64 = 0
+  loop v in ys {
+    ys[0] = [9]
+    if v.size > 0 { x = v[0] }
+    break
+  }
+  _ = x
+}
+"#,
     ];
     for bad in cases {
         let err = smith::check(bad.as_bytes())

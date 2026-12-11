@@ -2582,6 +2582,9 @@ impl<'a> Walk<'a> {
                     && over.name != "_"
                 {
                     self.bind(&mut round, &over.name, Some(element.to_string()));
+                    if !over_borrows.is_empty() {
+                        Self::record_borrows(&mut round, &over.name, &over_borrows);
+                    }
                     if let Some(root) = &root {
                         self.alias.insert(over.name.clone(), root.clone());
                     }
@@ -2671,6 +2674,13 @@ impl<'a> Walk<'a> {
         {
             moved.borrows.retain(|(h, _)| *h != held);
             moved.invalidated.retain(|(h, _, _)| *h != held);
+            if !taking
+                && let Some(over) = &l.over
+                && over.name != "_"
+            {
+                moved.borrows.retain(|(h, _)| *h != over.name);
+                moved.invalidated.retain(|(h, _, _)| *h != over.name);
+            }
         }
         // A value the loop was entered with and gives away again in each
         // round is reported there, and not also as dropped before the first.
