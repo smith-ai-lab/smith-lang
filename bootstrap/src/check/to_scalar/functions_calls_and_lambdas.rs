@@ -673,7 +673,7 @@ impl<'a> Lowering<'a> {
                         leaving: Vec::new(),
                         body: false,
                         direct_each: Some(idx),
-                        temp_depth: out.temp_drops.len(),
+                        temp_depth: out.direct_each[idx].temp_depth,
                     });
                     self.block(out, &each.body, &each_env);
                     out.loops.pop();

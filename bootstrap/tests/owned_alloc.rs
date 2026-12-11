@@ -62,6 +62,10 @@ pub const ONCE: &[Test] = &[
         "reassigning_mut_to_lent_value_is_refused",
         reassigning_mut_to_lent_value_is_refused,
     ),
+    (
+        "chained_field_move_from_temporary_struct_keeps_moved_list_alive",
+        chained_field_move_from_temporary_struct_keeps_moved_list_alive,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -820,4 +824,46 @@ fn main() <Alloc> {
         "unexpected error: {err:?}"
     );
 }
+
+/// Regression: chained field move `x = make_outer().inner.data` from a
+/// temporary struct must not free `data` when the temporary statement ends,
+/// while still freeing sibling owned fields on both `Outer` and `Inner`.
+fn chained_field_move_from_temporary_struct_keeps_moved_list_alive() {
+    let source = r#"use std.console (Console, print)
+use std.list (push)
+
+struct Inner {
+  data: List[u64]
+  scratch: List[u64]
+}
+
+struct Outer {
+  inner: Inner
+  extra: List[u64]
+}
+
+fn make_outer(seed: 0..1000) -> Outer <Alloc> {
+  mut data: List[u64] = []
+  mut scratch: List[u64] = []
+  mut extra: List[u64] = []
+  loop i in 0..16 {
+    push(mut data, seed + i)
+    push(mut scratch, seed + 100 + i)
+    push(mut extra, seed + 200 + i)
+  }
+  Outer(inner: Inner(data: data, scratch: scratch), extra: extra)
+}
+
+fn main() <Console, Alloc> {
+  x = make_outer(10).inner.data
+  _ = make_outer(20).inner.data
+  first = if x.size >= 1 { x[0] } else { 0 }
+  last = if x.size >= 16 { x[15] } else { 0 }
+  print("{first} {last}")
+}
+"#;
+    let out = run_poisoned(source);
+    assert_eq!(String::from_utf8_lossy(&out), "10 25\n");
+}
+
 

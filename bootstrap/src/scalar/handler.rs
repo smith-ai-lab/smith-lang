@@ -57,15 +57,16 @@ const LEFT: Type = Type::Int(Bits::B64);
 /// The values of one stack, in the order they are passed.
 const PAIR: [Type; 2] = [NEXT, LEFT];
 
-/// Whether the function of the program is the handler's `take` or the pool's
-/// `take_sized`, or calls one, which is what the functions that build lists and
-/// texts do.
+/// Whether the function of the program is an allocator runtime helper (the
+/// handler's `take`/`ready`/`release`/`free` or the pool's `take_sized`/`give`),
+/// or calls one, which is what the functions that build or drop lists and texts do.
 pub fn takes_room(program: &Program, f: &Function) -> bool {
     let take = take();
-    let is_take = |g: &Function| *g == take || g.name == "<stack_take>" || g.name == "<pool_take>";
-    is_take(f)
+    let is_helper =
+        |g: &Function| *g == take || g.name.starts_with("<stack_") || g.name.starts_with("<pool_");
+    is_helper(f)
         || (f.blocks.iter().flat_map(|b| &b.instructions)).any(
-            |i| matches!(&i.op, Op::Call { function, .. } if is_take(&program.functions[*function])),
+            |i| matches!(&i.op, Op::Call { function, .. } if is_helper(&program.functions[*function])),
         )
 }
 
@@ -169,12 +170,12 @@ pub fn install_tasks(program: Program, roots: &[(usize, u64)]) -> Program {
     });
     let has_pool = tasks_program || owned_program;
     let pooled: Vec<bool> = if has_pool {
-        pooled_functions(&program)
+        pooled_functions(&program, tasks_program)
     } else {
         vec![false; program.functions.len()]
     };
     let joins: Vec<bool> = if has_pool {
-        joining_functions(&program)
+        joining_functions(&program, tasks_program)
     } else {
         vec![false; program.functions.len()]
     };
@@ -299,7 +300,7 @@ pub fn install_tasks(program: Program, roots: &[(usize, u64)]) -> Program {
 
 /// Which functions take the pool: those that ask for room, allocate/free/freeze
 /// owned values, give a task its stack, or give it back, and those that call one.
-fn pooled_functions(program: &Program) -> Vec<bool> {
+fn pooled_functions(program: &Program, tasks: bool) -> Vec<bool> {
     let mut found: Vec<bool> = program
         .functions
         .iter()
@@ -311,16 +312,22 @@ fn pooled_functions(program: &Program) -> Vec<bool> {
                         call: System::Allocate
                             | System::OwnedAlloc
                             | System::OwnedFree
-                            | System::OwnedFreeze
-                            | System::TaskFrame
-                            | System::TaskFree
-                            | System::TaskMove
-                            | System::RegionNew
-                            | System::RegionFree
-                            | System::RegionMove,
+                            | System::OwnedFreeze,
                         ..
                     }
-                )
+                ) || (tasks
+                    && matches!(
+                        i.op,
+                        Op::System {
+                            call: System::TaskFrame
+                                | System::TaskFree
+                                | System::TaskMove
+                                | System::RegionNew
+                                | System::RegionFree
+                                | System::RegionMove,
+                            ..
+                        }
+                    ))
             })
         })
         .collect();
@@ -1977,7 +1984,7 @@ pub fn move_owned(take: usize) -> Function {
 
 /// Which functions reach a `TaskMove`, `RegionMove`, or `OwnedFreeze`, through
 /// the calls they make.
-fn joining_functions(program: &Program) -> Vec<bool> {
+fn joining_functions(program: &Program, tasks: bool) -> Vec<bool> {
     let mut found: Vec<bool> = program
         .functions
         .iter()
@@ -1986,10 +1993,17 @@ fn joining_functions(program: &Program) -> Vec<bool> {
                 matches!(
                     i.op,
                     Op::System {
-                        call: System::TaskMove | System::RegionMove | System::OwnedFreeze,
+                        call: System::OwnedFreeze,
                         ..
                     }
-                )
+                ) || (tasks
+                    && matches!(
+                        i.op,
+                        Op::System {
+                            call: System::TaskMove | System::RegionMove,
+                            ..
+                        }
+                    ))
             })
         })
         .collect();

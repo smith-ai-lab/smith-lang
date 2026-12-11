@@ -60,10 +60,11 @@ impl<'a> Lowering<'a> {
             }
             let (frame, ..) = self.written_to_frame(out, &wanted[0], *n, &values);
             let size = out.int(form::Bits::B64, i128::from(*n));
-            return vec![frame, size, size];
+            let zero = out.int(form::Bits::B64, 0);
+            return vec![frame, size, zero];
         }
         if as_list(&ty, param) {
-            values.push(values[1]);
+            values.push(out.int(form::Bits::B64, 0));
             return values;
         }
         if ty != *param {

@@ -388,6 +388,31 @@ fn may_hold(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
     any
 }
 
+/// Whether a value of the type concretely holds owned heap memory (`List`) or a
+/// task/resource handle, excluding uninstantiated type parameters `Ty::Param`.
+fn holds_concrete_owned(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
+    let parts: Vec<Ty> = match ty {
+        Ty::Param(_) => return false,
+        Ty::List(_) => return true,
+        Ty::Struct(s, _) if Some(*s) == defs.task => return true,
+        Ty::Struct(s, _) if defs.handles.iter().any(|(h, _)| h == s) => return true,
+        Ty::Struct(s, _) if defs.files.iter().any(|(h, _)| h == s) => return true,
+        Ty::Struct(s, args) => defs.fields[*s].iter().map(|t| t.subst(args)).collect(),
+        Ty::Enum(e, args) => (defs.cases[*e].iter().flatten())
+            .map(|t| t.subst(args))
+            .collect(),
+        Ty::Tuple(items) | Ty::Array(items, _) | Ty::Matrix(items, _) => items.clone(),
+        _ => return false,
+    };
+    if seen.contains(ty) {
+        return false;
+    }
+    seen.push(ty.clone());
+    let any = parts.iter().any(|t| holds_concrete_owned(defs, t, seen));
+    seen.pop();
+    any
+}
+
 /// The effects whose handles a value of the type holds: `Net` for a connection,
 /// a listener, or a socket, and `Fs` for a `ReadFile` or a `WriteFile`.
 fn handle_effects(defs: &Defs, ty: &Ty) -> Vec<&'static str> {
@@ -1641,8 +1666,8 @@ impl<'a> Walk<'a> {
                 let made = Self::made_root(of);
                 let is_list_size =
                     name == "size" && matches!(self.types.get(&addr(&**of)), Some(Ty::List(_)));
-                let read_only =
-                    is_list_size || (made && (self.copies(e) || matches!(flow, Flow::Lend)));
+                let read_only = is_list_size
+                    || (!projected && made && (self.copies(e) || matches!(flow, Flow::Lend)));
                 if !read_only {
                     self.projecting = true;
                 }
@@ -1903,14 +1928,37 @@ impl<'a> Walk<'a> {
         };
         if !projected
             && !matches!(flow, Flow::Lend)
-            && out.lent.as_deref() == Some("a temporary container")
+            && matches!(e, Expr::Index { .. } | Expr::Field { .. })
             && !self.copies(e)
-            && let Some(error) = self.error(
-                e.pos(),
-                "this element is lent from a temporary container, which is dropped at the end of this statement".to_string(),
-            )
         {
-            error.fix = Some("bind the container to a name first".to_string());
+            if out.lent.as_deref() == Some("a temporary container") {
+                if let Some(error) = self.error(
+                    e.pos(),
+                    "this element is lent from a temporary container, which is dropped at the end of this statement".to_string(),
+                ) {
+                    error.fix = Some("bind the container to a name first".to_string());
+                }
+            } else if !matches!(flow, Flow::Bind)
+                && self
+                    .types
+                    .get(&addr(e))
+                    .is_some_and(|ty| holds_concrete_owned(self.defs, ty, &mut Vec::new()))
+                && let Some(by) = out.lent.as_deref()
+            {
+                let what = match flow {
+                    Flow::Returned => "returned".to_string(),
+                    Flow::Stored => "stored".to_string(),
+                    Flow::Taken(callee) => {
+                        format!("passed to the `take` parameter of `{callee}`")
+                    }
+                    Flow::LoopTake => "taken by `loop`".to_string(),
+                    Flow::Lend | Flow::Bind => unreachable!("checked"),
+                };
+                self.error(
+                    e.pos(),
+                    format!("this element is lent from {by}, so it cannot be {what}"),
+                );
+            }
         }
         if matches!(flow, Flow::Returned) {
             self.check_returned_borrows(e.pos(), &out.borrows);

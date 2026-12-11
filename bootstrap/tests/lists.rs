@@ -1311,10 +1311,15 @@ fn reading_a_field_of_an_element_reads_only_the_scalars_of_that_field() {
         100,
         |g| {
             let mut next = 100;
-            let fields: Vec<Ty> = (0..2 + g.below(3))
-                .map(|_| ty(g, 2, kinds, &mut next))
+            let count = 2 + g.below(3);
+            let at = g.below(count);
+            let copy_kinds = Kinds {
+                enums: false,
+                lists: false,
+            };
+            let fields: Vec<Ty> = (0..count)
+                .map(|i| ty(g, 2, if i == at { copy_kinds } else { kinds }, &mut next))
                 .collect();
-            let at = g.below(fields.len());
             let value = Ty::Struct(0, fields.clone()).value(g);
             (fields, at, value)
         },

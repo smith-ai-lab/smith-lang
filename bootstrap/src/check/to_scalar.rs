@@ -662,6 +662,7 @@ struct DirectEach {
     breaks: Vec<Leaving>,
     return_target: usize,
     in_body: bool,
+    temp_depth: usize,
 }
 
 /// A function or a lambda being lowered, with the type it gives, how many

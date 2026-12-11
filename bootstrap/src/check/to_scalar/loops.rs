@@ -479,6 +479,7 @@ impl<'a> Lowering<'a> {
                 breaks: Vec::new(),
                 return_target,
                 in_body: false,
+                temp_depth: out.temp_drops.len(),
             });
         }
         out.frames.push(vec![walked, body]);
@@ -562,7 +563,9 @@ impl<'a> Lowering<'a> {
                     unreachable!("two cases")
                 };
                 let limits = out.returns.last().expect("checked").limits.clone();
+                let from_depth = out.returns.last().map(|r| r.temp_depth).unwrap_or(0);
                 out.current = yes;
+                self.drop_active_temps(out, from_depth);
                 let (args, names) = match out.returns.last().and_then(|r| r.kept) {
                     Some(outer_kept) => {
                         let ran = self.truth(out, true);
@@ -582,12 +585,9 @@ impl<'a> Lowering<'a> {
                     }
                     None => (kept, self.names_now(out, &limits)),
                 };
+                let block = out.current;
                 let returns = out.returns.last_mut().expect("checked");
-                returns.ends.push(Leaving {
-                    block: yes,
-                    args,
-                    names,
-                });
+                returns.ends.push(Leaving { block, args, names });
                 out.current = no;
                 out.names_mut().truncate(outer);
             }
