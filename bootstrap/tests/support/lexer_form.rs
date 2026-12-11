@@ -136,15 +136,12 @@ fn show_error(e: LexError) <Console, Alloc> {
   print("error {e.pos.line} {e.pos.col} {e.message}")
 }
 
-fn main() <Console, Alloc> {
-  texts = inputs()
-  loop k in 0..texts.size {
-    print("input")
-    match lex(take texts[k]) {
-      .ok(tokens) { show_tokens(tokens, 100000) }
-      .err(errors) {
-        loop i in 0..errors.size { show_error(errors[i]) }
-      }
+fn run_one(text: take List[Byte]) <Console, Alloc> {
+  print("input")
+  match lex(take text) {
+    .ok(tokens) { show_tokens(tokens, 100000) }
+    .err(errors) {
+      loop i in 0..errors.size { show_error(errors[i]) }
     }
   }
 }
@@ -155,20 +152,17 @@ pub fn program(texts: &[&[u8]]) -> String {
     let mut out = String::from(lexer());
     out.push_str(DRIVER);
     out.push_str("\nfn nothing() -> List[Byte] <Alloc> {\n  []\n}\n");
-    out.push_str("\nfn inputs() -> List[List[Byte]] <Alloc> {\n  [");
-    for (i, text) in texts.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
+    out.push_str("\nfn main() <Console, Alloc> {\n");
+    for text in texts {
         // A list that holds no byte has no type of its own.
         if text.is_empty() {
-            out.push_str("nothing()");
+            out.push_str("  run_one(nothing())\n");
             continue;
         }
         let bytes: Vec<String> = text.iter().map(|b| b.to_string()).collect();
-        out.push_str(&format!("[{}]", bytes.join(", ")));
+        out.push_str(&format!("  run_one([{}])\n", bytes.join(", ")));
     }
-    out.push_str("]\n}\n");
+    out.push_str("}\n");
     out
 }
 

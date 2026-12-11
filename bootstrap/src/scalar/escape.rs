@@ -72,6 +72,16 @@ pub fn given_back(f: &Function, regions: bool) -> Vec<bool> {
         .collect()
 }
 
+/// A region frame's definition site and the per-block upper bound of instructions
+/// at which the frame is still live (before any `RegionFree` or `RegionMove`
+/// ends it).
+struct RegionFrame {
+    frame: Value,
+    def_block: usize,
+    def_ins: usize,
+    live_end: Vec<Option<usize>>,
+}
+
 /// Which memory of a function is kept in the region of a handler's state, and where
 /// the frame of that region is at each place of the function.
 pub struct Regioned {
@@ -81,9 +91,9 @@ pub struct Regioned {
     /// child that runs it, has ended. A group that is kept in two regions is built
     /// in the outer, which is given back last.
     of: Vec<Option<u64>>,
-    /// For each region, the names of its frame that the function has, as the places
-    /// they are made: the block and how many instructions come before them in it.
-    frames: std::collections::HashMap<u64, Vec<(Value, usize, usize)>>,
+    /// For each region, the names of its frame that the function has, where they
+    /// are made, and where they remain live before `RegionFree` or `RegionMove`.
+    frames: std::collections::HashMap<u64, Vec<RegionFrame>>,
     /// The block that immediately dominates each block.
     idom: Vec<usize>,
 }
@@ -101,12 +111,12 @@ impl Regioned {
     }
 
     /// The frame of the region the value is built in at the place, which is the
-    /// instruction `at` of the block, as a name that is made before the place.
-    /// A value that a region keeps has no frame at a place that no frame of the
-    /// region is made before, as the places of a function that installs one
-    /// handler after the other, such as the state of a handler that was made before
-    /// the region of the next was, and is built there as a value that no region
-    /// keeps is.
+    /// instruction `at` of the block, as a name that is made before the place and
+    /// has not yet been ended by `RegionFree` or `RegionMove`.
+    /// A value that a region keeps has no frame at a place that no live frame of
+    /// the region covers, as the places of a function that installs one handler
+    /// after the other, or after the region has been moved or freed, and is built
+    /// there as a value that no region keeps is.
     pub fn frame_at(&self, v: Value, block: usize, at: usize) -> Option<Value> {
         let depth = self.of[v.0]?;
         let dominates = |db: usize, di: usize| {
@@ -125,9 +135,52 @@ impl Regioned {
         self.frames
             .get(&depth)?
             .iter()
-            .find(|(_, db, di)| dominates(*db, *di))
-            .map(|(frame, _, _)| *frame)
+            .find(|rf| {
+                dominates(rf.def_block, rf.def_ins)
+                    && rf.live_end[block].is_some_and(|end| at < end)
+            })
+            .map(|rf| rf.frame)
     }
+}
+
+/// Computes, for each block of `f`, the instruction index up to which `frame`
+/// remains live when reached from `(def_block, def_ins)` without passing a
+/// `RegionFree` or `RegionMove` of `frame`.
+fn region_live_end(
+    f: &Function,
+    frame: Value,
+    def_block: usize,
+    def_ins: usize,
+) -> Vec<Option<usize>> {
+    let mut live_end: Vec<Option<usize>> = vec![None; f.blocks.len()];
+    let mut work = vec![(def_block, def_ins)];
+    while let Some((b, from)) = work.pop() {
+        if from == 0 && live_end[b].is_some() {
+            continue;
+        }
+        let mut end = f.blocks[b].instructions.len();
+        let mut closed = false;
+        for (idx, ins) in f.blocks[b].instructions[from..].iter().enumerate() {
+            if matches!(
+                &ins.op,
+                Op::System {
+                    call: System::RegionFree | System::RegionMove,
+                    args,
+                } if args[0] == frame
+            ) {
+                end = from + idx;
+                closed = true;
+                break;
+            }
+        }
+        live_end[b] = Some(end);
+        if !closed {
+            for jump in jumps(&f.blocks[b].end) {
+                work.push((jump.block, 0));
+            }
+        }
+    }
+    live_end
 }
 
 /// `regioned`, where the program starts tasks, and none of it is in a region where
@@ -164,7 +217,7 @@ pub fn regioned(f: &Function) -> Regioned {
             }
         }
     }
-    let mut frames: std::collections::HashMap<u64, Vec<(Value, usize, usize)>> = Default::default();
+    let mut frames: std::collections::HashMap<u64, Vec<RegionFrame>> = Default::default();
     let mut kept_in: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
     for i in f.blocks.iter().flat_map(|b| &b.instructions) {
         if let Op::System {
@@ -174,7 +227,16 @@ pub fn regioned(f: &Function) -> Regioned {
         {
             let depth = numbers[&args[1].0];
             let (b, k) = at_of[args[0].0].expect("a frame that is made");
-            frames.entry(depth).or_default().push((args[0], b, k));
+            let entry = frames.entry(depth).or_default();
+            if !entry.iter().any(|rf| rf.frame == args[0]) {
+                let live_end = region_live_end(f, args[0], b, k);
+                entry.push(RegionFrame {
+                    frame: args[0],
+                    def_block: b,
+                    def_ins: k,
+                    live_end,
+                });
+            }
             for v in args[2..]
                 .iter()
                 .filter(|v| f.types[v.0] == Type::Address && !constant[v.0])

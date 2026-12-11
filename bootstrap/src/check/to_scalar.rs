@@ -589,6 +589,9 @@ struct MadeRegion {
     /// The frame of the function the handler's operations are written in, where
     /// the name of the region is bound.
     frame: usize,
+    /// The SSA value produced by `RegionNew` for this region (never reassigned,
+    /// even if threaded through handler-state call returns).
+    address: form::Value,
     /// Whether an operation of the handler gave out memory that its state holds,
     /// which the region is then moved with and not given back.
     escapes: bool,
@@ -2367,7 +2370,7 @@ impl<'a> Lowering<'a> {
                 .iter()
                 .rposition(|b| b.name == REGION)
                 .expect("the region the handler made");
-            let address = out.frames[made.frame][at].values[0];
+            let address = made.address;
             out.frames[made.frame].remove(at);
             let holds =
                 made.escapes || result.iter().any(|v| out.types[v.0] == form::Type::Address);

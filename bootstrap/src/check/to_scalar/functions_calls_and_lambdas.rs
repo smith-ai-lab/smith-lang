@@ -877,10 +877,11 @@ impl<'a> Lowering<'a> {
         // that adds to the state never puts it in a stack that is given back
         // when the child ends.
         let (def, region) = self.region_of_handler(out, effect, &operations);
-        if let Some(frame) = region {
+        if let Some((frame, address)) = region {
             out.regions.push(MadeRegion {
                 handler: id,
                 frame,
+                address,
                 escapes: false,
                 into: None,
             });
@@ -911,7 +912,7 @@ impl<'a> Lowering<'a> {
         out: &mut Out<'a>,
         effect: usize,
         operations: &[Func<'a>],
-    ) -> (Option<Rc<HandlerDef<'a>>>, Option<usize>) {
+    ) -> (Option<Rc<HandlerDef<'a>>>, Option<(usize, form::Value)>) {
         if self.typed.defs.is_scheduler(effect) {
             return (None, None);
         }
@@ -950,7 +951,7 @@ impl<'a> Lowering<'a> {
             func: None,
             depth,
         });
-        (Some(Rc::new(def)), Some(frame))
+        (Some(Rc::new(def)), Some((frame, address)))
     }
 
     /// Says that the address is a name of the frame of a region that is `depth`

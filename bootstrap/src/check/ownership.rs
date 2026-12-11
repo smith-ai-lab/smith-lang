@@ -2318,7 +2318,8 @@ impl<'a> Walk<'a> {
                 let root = self.alias.get(&path.0).unwrap_or(&path.0).clone();
                 moved.own.retain(|o| o.name != root && o.name != path.0);
             }
-        } else if self.place(&m.of).is_none()
+        } else if scrutinee_res.lent.is_none()
+            && self.place(&m.of).is_none()
             && self
                 .types
                 .get(&addr(&m.of))
