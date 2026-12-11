@@ -108,11 +108,11 @@ pub(super) fn is_enabled() -> Function {
     let is_enosys = b.compare(Compare::Equal, ptr, enosys);
     branch(&mut b, is_enosys, no_blk, vec![], yes_blk, vec![]);
 
-    // Linux: read /proc/self/environ and scan for an entry matching "SMITH_GPU_FD=1\0".
+    // Linux (x86_64 = 0, aarch64 = 3): read /proc/self/environ and scan for an entry matching "SMITH_GPU_FD=1\0".
     b.at(check_linux_blk);
-    let zero_k = b.int(Bits::B64, 0);
-    let is_linux = b.compare(Compare::Equal, kind, zero_k);
-    branch(&mut b, is_linux, linux_blk, vec![], no_blk, vec![]);
+    let two_k = b.int(Bits::B64, 2);
+    let is_windows = b.compare(Compare::Equal, kind, two_k);
+    branch(&mut b, is_windows, no_blk, vec![], linux_blk, vec![]);
 
     b.at(linux_blk);
     let path = frame(&mut b, 24);
