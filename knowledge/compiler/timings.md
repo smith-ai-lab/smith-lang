@@ -98,3 +98,14 @@ Measured on 2026-12-11 on the same machine (Linux 6.18.57 `x86_64`, 2 vCPUs `Int
 | `listen` (before) | 31,341 | 20.2 KB (20,209 B) | 178,199 B |
 | `listen` (after) | 45,236 (43,747 / 46,725; +44.3%) | 21.8 KB (21,823 / 21,766 B) | 185,986 B |
 | `hyper` on `tokio` (same runs) | 43,471 (45,348 / 41,593) | 10.9 KB (11,153 / 10,551 B) | 1,368,056 B |
+
+### After Cause #2: 1 KB head read chunk and zero-copy response encoding (`std/http.smith`)
+
+Measured on 2026-12-11 on the same machine (Linux 6.18.57 `x86_64`, 2 vCPUs `Intel(R) Xeon(R) CPU @ 2.30GHz`, 7.8 GiB RAM) with `sh measure/hyper/run.sh`:
+
+| Server | Requests / s | Resident memory / connection (1,000 held) | Executable size |
+| --- | ---: | ---: | ---: |
+| `listen` (before) | 42,119 (40,752 / 43,485) | 21.5 KB (21,925 / 22,196 B) | 185,641 B |
+| `listen` (after) | 48,941 (49,518 / 48,364; +16.2%) | 9.4 KB (9,662 / 9,662 B; -56.2%) | 185,681 B |
+| `hyper` on `tokio` (same runs) | 43,940 (43,771 / 44,109) | 10.8 KB (10,850 / 11,231 B) | 1,368,056 B |
+
