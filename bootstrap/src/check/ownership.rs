@@ -581,6 +581,9 @@ struct BreakFrame {
     /// For `loop x in take xs` whose element type has no `Discard`: the written
     /// list place (if any) and the element type.
     undiscardable: Option<(Option<String>, Ty)>,
+    /// For a borrowing `loop`: the synthetic `held` key and whether it borrows
+    /// a `List` of owned elements (as opposed to a slice).
+    held_borrow: Option<(String, bool)>,
 }
 
 /// The most rounds a loop's body is read, which is far more than it needs.
@@ -1876,6 +1879,11 @@ impl<'a> Walk<'a> {
                     let dying = self.dying(st, depth);
                     self.record(Site::Leave(addr(e)), dying);
                 }
+                if let Some((held, over_owned_list)) =
+                    self.breaks.last().and_then(|f| f.held_borrow.clone())
+                {
+                    self.check_held_borrow(st, &held, over_owned_list);
+                }
                 if let (Some(moved), Some(frame)) = (st.take(), self.breaks.last_mut()) {
                     frame.exits.push((moved, addr(e)));
                 }
@@ -1913,6 +1921,16 @@ impl<'a> Walk<'a> {
                             "{of} would be dropped, and {desc} cannot be dropped, as it has no `Discard`"
                         ),
                     );
+                }
+                let held_borrows: Vec<(String, bool)> = self
+                    .breaks
+                    .iter()
+                    .rev()
+                    .take_while(|f| f.depth >= base)
+                    .filter_map(|f| f.held_borrow.clone())
+                    .collect();
+                for (held, over_owned_list) in held_borrows {
+                    self.check_held_borrow(st, &held, over_owned_list);
                 }
                 let dying = self.dying(st, base);
                 self.record(Site::Leave(addr(e)), dying);
@@ -2497,6 +2515,7 @@ impl<'a> Walk<'a> {
             depth: if taking { self.depth } else { self.depth + 1 },
             exits: Vec::new(),
             undiscardable,
+            held_borrow: (!over_borrows.is_empty()).then(|| (held.clone(), over_owned_list)),
         });
         let saved = self.drops.clone();
         // The body is read again, from what is known at the head of the loop
@@ -2582,31 +2601,13 @@ impl<'a> Walk<'a> {
                     && over.name != "_"
                 {
                     self.bind(&mut round, &over.name, Some(element.to_string()));
-                    if !over_borrows.is_empty() {
-                        Self::record_borrows(&mut round, &over.name, &over_borrows);
-                    }
                     if let Some(root) = &root {
                         self.alias.insert(over.name.clone(), root.clone());
                     }
                 }
                 self.block(&mut round, &l.body, Flow::Lend);
-                if !over_borrows.is_empty()
-                    && let Some((_, borrowed, at)) = round
-                        .as_ref()
-                        .and_then(|m| m.invalidated.iter().find(|(h, _, _)| *h == held).cloned())
-                {
-                    let msg = if over_owned_list {
-                        format!(
-                            "`{}` cannot be changed or given away while a `loop` is reading its owned elements",
-                            written(&borrowed)
-                        )
-                    } else {
-                        format!(
-                            "`{}` cannot be changed or given away while a `loop` is reading a slice of it",
-                            written(&borrowed)
-                        )
-                    };
-                    self.error(at, msg);
+                if !over_borrows.is_empty() {
+                    self.check_held_borrow(&round, &held, over_owned_list);
                 }
             }
             let wider = join(head.clone(), round.clone());
@@ -2674,13 +2675,6 @@ impl<'a> Walk<'a> {
         {
             moved.borrows.retain(|(h, _)| *h != held);
             moved.invalidated.retain(|(h, _, _)| *h != held);
-            if !taking
-                && let Some(over) = &l.over
-                && over.name != "_"
-            {
-                moved.borrows.retain(|(h, _)| *h != over.name);
-                moved.invalidated.retain(|(h, _, _)| *h != over.name);
-            }
         }
         // A value the loop was entered with and gives away again in each
         // round is reported there, and not also as dropped before the first.
@@ -2691,6 +2685,28 @@ impl<'a> Walk<'a> {
             });
         }
         *st = after;
+    }
+
+    /// Reports any active loop borrow invalidated before leaving a loop early
+    /// (`break` or `return`) or at the end of a round.
+    fn check_held_borrow(&mut self, st: &State, held: &str, over_owned_list: bool) {
+        if let Some((_, borrowed, at)) = st
+            .as_ref()
+            .and_then(|m| m.invalidated.iter().find(|(h, _, _)| *h == held).cloned())
+        {
+            let msg = if over_owned_list {
+                format!(
+                    "`{}` cannot be changed or given away while a `loop` is reading its owned elements",
+                    written(&borrowed)
+                )
+            } else {
+                format!(
+                    "`{}` cannot be changed or given away while a `loop` is reading a slice of it",
+                    written(&borrowed)
+                )
+            };
+            self.error(at, msg);
+        }
     }
 
     /// Reads a lambda where it is written, as the block it is. What it gives
