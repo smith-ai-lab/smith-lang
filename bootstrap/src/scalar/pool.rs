@@ -3,15 +3,12 @@
 //! address stands for, passed as a value and never kept anywhere else, so a
 //! program has the pool of the code that runs it and no other. It holds a piece
 //! at a time for each size, in classes that start at 64 bytes and double up to 2 MB,
-//! carved from chunks of 256 KB that the system gives, so that a task that holds
-//! little holds a few bytes, and a task that holds more holds at most twice what it
-//! uses and a header of 16 bytes. A piece that is given back is the next that
-//! is taken of its class. A request that no class holds is asked of the system
-//! as it is, with its size in its header, and when it is given back it goes on a
-//! list of its own, from which the next request that no class holds takes the
-//! first piece of at least its size and at most twice it, so that a task that
-//! ends gives its large memory to the next and a program that starts tasks one
-//! after another does not ask the system for more each time.
+//! carved from chunks of 64 KB that the system gives, so that a task or owned
+//! value that holds little holds a few bytes, and one that holds more holds at
+//! most twice what it uses and a header of 16 bytes. A piece that is given back
+//! is the next that is taken of its class. A request that no class holds (> 2 MB)
+//! is asked of the system as it is, with its size in its header, and when it is
+//! given back it is returned directly to the system via `Deallocate`.
 //!
 //! The pool is a block of words: where the chunk being carved is, how many bytes
 //! of it are left, and the first free piece of each class. A piece has a header

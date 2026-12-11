@@ -23,6 +23,9 @@ struct Row<'p> {
     arm: usize,
     patterns: Patterns<'p>,
     binds: Vec<(String, Ty, Vec<form::Value>)>,
+    /// Outer list buffers `(ptr, room, stride)` destructured by `Pattern::List`
+    /// along this row in a consumed `match`, freed only if this row's arm is chosen.
+    list_frees: Vec<(form::Value, form::Value, u64)>,
 }
 
 /// What every block of a `match` being lowered shares: its blocks, the types
@@ -216,6 +219,7 @@ impl<'a> Lowering<'a> {
                 arm,
                 patterns: vec![Some(&a.pattern)],
                 binds: Vec::new(),
+                list_frees: Vec::new(),
             })
             .collect();
         let mut leaves = Vec::new();
@@ -525,16 +529,34 @@ impl<'a> Lowering<'a> {
                     } else {
                         Vec::new()
                     };
-                    if arms.consumed && j < count {
-                        self.free_list_buffer(out, value[0], value[2], stride);
-                    }
-                    let (rows, cols) = around(inner, &|p| match p {
-                        None => Some(vec![None; if j < count { n } else { 0 }]),
-                        Some(Pattern::List { items, .. }) if j < count && items.len() == n => {
-                            Some(items.iter().map(Some).collect())
-                        }
-                        Some(_) => None,
-                    });
+                    let mut cols = columns[..c].to_vec();
+                    cols.extend(inner);
+                    cols.extend_from_slice(&columns[c + 1..]);
+                    let rows: Vec<Row> = rows
+                        .iter()
+                        .filter_map(|r| {
+                            let (sub, destructured) = match r.patterns[c] {
+                                None => (vec![None; if j < count { n } else { 0 }], false),
+                                Some(Pattern::List { items, .. })
+                                    if j < count && items.len() == n =>
+                                {
+                                    (items.iter().map(Some).collect(), true)
+                                }
+                                Some(_) => return None,
+                            };
+                            let mut patterns = r.patterns[..c].to_vec();
+                            patterns.extend(sub);
+                            patterns.extend_from_slice(&r.patterns[c + 1..]);
+                            let mut row = Row {
+                                patterns,
+                                ..r.clone()
+                            };
+                            if arms.consumed && destructured {
+                                row.list_frees.push((value[0], value[2], stride));
+                            }
+                            Some(row)
+                        })
+                        .collect();
                     self.decide(out, arms, leaves, rows, &cols);
                 }
             }
@@ -587,6 +609,9 @@ impl<'a> Lowering<'a> {
 
     /// The block a row leads to, with the names it binds, which ends a leaf.
     fn leaf(&mut self, out: &mut Out<'a>, arms: &Arms<'a, '_>, row: Row) -> Leaf {
+        for (ptr, room, stride) in row.list_frees {
+            self.free_list_buffer(out, ptr, room, stride);
+        }
         for (name, ty, value) in row.binds {
             out.define(&name, ty, value);
         }

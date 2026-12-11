@@ -494,13 +494,27 @@ fn with_state(
     let caller = at_start[0].results;
     for k in order {
         let mut now = at_start[k];
+        let mut prev_state = now;
+        let mut unwind_state: Option<State> = None;
         let instructions = std::mem::take(&mut f.blocks[k].instructions);
         let mut kept: Vec<Instruction> = Vec::with_capacity(instructions.len());
         if let (0, Some(at)) = (k, own_stack) {
             let [next, left] = load_pair(&mut f, &mut kept, frame.expect("the frame"), at);
             now.results = Some([next, left]);
+            prev_state = now;
         }
         for (at_instruction, mut i) in instructions.into_iter().enumerate() {
+            if matches!(
+                i.op,
+                Op::System {
+                    call: System::Unwinding,
+                    ..
+                }
+            ) {
+                unwind_state = Some(prev_state);
+            } else {
+                prev_state = now;
+            }
             match &mut i.op {
                 Op::System {
                     call: System::ArenaOpen,
@@ -938,6 +952,11 @@ fn with_state(
         // A jump that ends a round that hands nothing on goes on with the
         // stack for temporaries the round began with, which releases it.
         let state_for = |j: usize| {
+            if j == 0
+                && let Some(state) = unwind_state
+            {
+                return state;
+            }
             let mut state = now;
             if rounds.release[k][j] {
                 let header = jump_of(&f.blocks[k].end, j).block;

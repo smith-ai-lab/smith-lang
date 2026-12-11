@@ -648,6 +648,9 @@ struct Round {
     body: bool,
     /// When set, index into `Out::direct_each` for a direct-exit `loop x in xs`.
     direct_each: Option<usize>,
+    /// Depth of `Out::temp_drops` when entering this loop, so `break` only drops
+    /// deferred temporaries created inside the loop.
+    temp_depth: usize,
 }
 
 /// A `loop` over a value whose `Iterate::each` propagates `.stop` directly
@@ -671,6 +674,9 @@ struct Returns {
     kept: Option<Kept>,
     /// The address of the `loop` whose block this is.
     of: Option<usize>,
+    /// Depth of `Out::temp_drops` when entering this return target, so `return`
+    /// only drops deferred temporaries created inside this function or lambda.
+    temp_depth: usize,
 }
 
 /// A block that leaves a function or a lambda early: what it gives, and the
@@ -1905,12 +1911,14 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// Drops all active deferred temporaries (on early exit via `return` or
-    /// `break`) without popping the outer scopes so sibling control-flow paths
-    /// still see their own scopes.
-    pub(super) fn drop_active_temps(&mut self, out: &mut Out<'a>) {
+    /// Drops active deferred temporaries from `from_depth` upward (on early exit
+    /// via `return` or `break`) without popping the outer scopes so sibling
+    /// control-flow paths and enclosing statements still see their own scopes.
+    pub(super) fn drop_active_temps(&mut self, out: &mut Out<'a>, from_depth: usize) {
         let all: Vec<(Ty, Vec<form::Value>)> = out
             .temp_drops
+            .get(from_depth..)
+            .unwrap_or_default()
             .iter()
             .rev()
             .flat_map(|scope| scope.iter().rev().cloned())
@@ -2161,7 +2169,9 @@ impl<'a> Lowering<'a> {
                     // in the region of that state.
                     let mut_writeback = match value {
                         Expr::Call(c) => c.args.iter().any(|a| a.given_back),
-                        Expr::Name { name, .. } => name.starts_with("mut@"),
+                        Expr::Name { name, .. } => {
+                            name.starts_with("mut@") && !name.ends_with(".result")
+                        }
                         _ => false,
                     };
                     let (_, value) = self.expr(out, value, env);
@@ -2896,7 +2906,8 @@ impl<'a> Lowering<'a> {
                 };
                 // What the function owns and did not hand on ends where it
                 // returns.
-                self.drop_active_temps(out);
+                let from_depth = out.returns.last().map(|r| r.temp_depth).unwrap_or(0);
+                self.drop_active_temps(out, from_depth);
                 self.drop_at(out, Site::Leave(addr(expr)));
                 match out.returns.last().and_then(|r| r.kept) {
                     // The block of a `loop` over a value keeps what it gives

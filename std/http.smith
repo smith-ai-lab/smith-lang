@@ -887,7 +887,7 @@ pub fn routes[T](body: fn() -> T <Routing>) -> T <Http, Alloc> {
     },
     asked_of: { copy_of(asked) },
     answered: fn(r) {
-      response = r
+      response = copy_response(r)
       done = true
     },
     body: body,
@@ -1243,10 +1243,10 @@ fn answer_with[T](request: Request, body: fn() -> T <Http>) -> Response <Alloc>
   mut response = bare(500)
   _ = Http(
     request: { copy_of(request) },
-    send: fn(r) { response = r },
+    send: fn(r) { response = copy_response(r) },
     body: body,
   )
-  copy_response(response)
+  response
 }
 
 // The response again, with its own list of headers and its own bytes.

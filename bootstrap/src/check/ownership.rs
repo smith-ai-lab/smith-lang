@@ -1641,13 +1641,15 @@ impl<'a> Walk<'a> {
                 let made = Self::made_root(of);
                 let is_list_size =
                     name == "size" && matches!(self.types.get(&addr(&**of)), Some(Ty::List(_)));
-                if !is_list_size {
+                let read_only =
+                    is_list_size || (made && (self.copies(e) || matches!(flow, Flow::Lend)));
+                if !read_only {
                     self.projecting = true;
                 }
                 let inner = self.eval(
                     st,
                     of,
-                    if is_list_size || matches!(**of, Expr::Field { .. }) {
+                    if read_only || matches!(**of, Expr::Field { .. }) {
                         Flow::Lend
                     } else {
                         Flow::Stored
@@ -1742,13 +1744,22 @@ impl<'a> Walk<'a> {
                 } else {
                     Vec::new()
                 };
-                let lent = inner.lent.or_else(|| {
-                    matches!(
-                        self.types.get(&addr(&**of)),
-                        Some(Ty::List(_) | Ty::Slice(_) | Ty::Array(..) | Ty::Matrix(..))
-                    )
-                    .then(|| "this container".to_string())
-                });
+                let temp_container = self.borrow_place(of).is_none()
+                    && self
+                        .types
+                        .get(&addr(&**of))
+                        .is_some_and(|ty| self.holds(ty));
+                let lent = if temp_container {
+                    Some("a temporary container".to_string())
+                } else {
+                    inner.lent.or_else(|| {
+                        matches!(
+                            self.types.get(&addr(&**of)),
+                            Some(Ty::List(_) | Ty::Slice(_) | Ty::Array(..) | Ty::Matrix(..))
+                        )
+                        .then(|| "this container".to_string())
+                    })
+                };
                 Eval { lent, borrows }
             }
             Expr::Slice { of, from, to, .. } => {
@@ -1890,6 +1901,17 @@ impl<'a> Walk<'a> {
                 Eval::none()
             }
         };
+        if !projected
+            && !matches!(flow, Flow::Lend)
+            && out.lent.as_deref() == Some("a temporary container")
+            && !self.copies(e)
+            && let Some(error) = self.error(
+                e.pos(),
+                "this element is lent from a temporary container, which is dropped at the end of this statement".to_string(),
+            )
+        {
+            error.fix = Some("bind the container to a name first".to_string());
+        }
         if matches!(flow, Flow::Returned) {
             self.check_returned_borrows(e.pos(), &out.borrows);
         }
@@ -1922,12 +1944,21 @@ impl<'a> Walk<'a> {
                     var,
                     ..
                 } => {
+                    let reassigning = !*var && self.visible.iter().any(|(n, _)| n == name);
                     let replacing = !*var && self.changed.remove(name);
-                    let res = self.eval(st, value, Flow::Bind);
+                    let res = self.eval(
+                        st,
+                        value,
+                        if reassigning {
+                            Flow::Stored
+                        } else {
+                            Flow::Bind
+                        },
+                    );
                     if replacing {
                         self.changed.insert(name.clone());
                     }
-                    if !*var && self.visible.iter().any(|(n, _)| n == name) {
+                    if reassigning {
                         Self::invalidate_borrows(st, &(name.clone(), Vec::new()), *pos);
                     }
                     if let Expr::Lambda(lambda) = value

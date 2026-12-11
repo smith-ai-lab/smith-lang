@@ -35,7 +35,8 @@ impl<'a> Lowering<'a> {
         out: &mut Out<'a>,
         expr: &'a Expr,
     ) -> (Ty, Vec<form::Value>) {
-        self.drop_active_temps(out);
+        let from_depth = out.loops.last().expect("checked").temp_depth;
+        self.drop_active_temps(out, from_depth);
         self.drop_at(out, Site::Leave(addr(expr)));
         if let Some(idx) = out.loops.last().expect("checked").direct_each {
             let limits = out.direct_each[idx].limits.clone();
@@ -235,6 +236,7 @@ impl<'a> Lowering<'a> {
             leaving: Vec::new(),
             body: false,
             direct_each: None,
+            temp_depth: out.temp_drops.len(),
         };
         let names = out.names().len();
         if let Some((name, t, _, to)) = &range {
@@ -352,6 +354,7 @@ impl<'a> Lowering<'a> {
             leaving: Vec::new(),
             body: false,
             direct_each: None,
+            temp_depth: out.temp_drops.len(),
         };
         let names = out.names().len();
         let i = params[0];

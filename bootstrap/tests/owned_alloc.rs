@@ -38,6 +38,30 @@ pub const ONCE: &[Test] = &[
         "early_free_fault_is_caught_by_poison_mode",
         early_free_fault_is_caught_by_poison_mode,
     ),
+    (
+        "break_and_return_in_place_do_not_drop_outer_temporaries",
+        break_and_return_in_place_do_not_drop_outer_temporaries,
+    ),
+    (
+        "consumed_match_list_pattern_fallthrough_keeps_list_alive",
+        consumed_match_list_pattern_fallthrough_keeps_list_alive,
+    ),
+    (
+        "indexing_temporary_container_of_owned_values_is_refused_when_bound",
+        indexing_temporary_container_of_owned_values_is_refused_when_bound,
+    ),
+    (
+        "list_element_assignment_from_mut_call_result_frees_old_element",
+        list_element_assignment_from_mut_call_result_frees_old_element,
+    ),
+    (
+        "copy_field_of_temporary_struct_frees_owned_fields",
+        copy_field_of_temporary_struct_frees_owned_fields,
+    ),
+    (
+        "reassigning_mut_to_lent_value_is_refused",
+        reassigning_mut_to_lent_value_is_refused,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -560,6 +584,240 @@ fn main() <Console, Alloc> {
     assert_eq!(
         String::from_utf8_lossy(&poisoned.stdout),
         format!("{}\n", 0xDEDE_DEDE_DEDE_DEDEu64)
+    );
+}
+
+/// Regression for Defect #1: `break` inside a loop and `return` inside an
+/// `in_place` lambda must not drop outer deferred temporaries.
+fn break_and_return_in_place_do_not_drop_outer_temporaries() {
+    let source = r#"use std.console (Console, print)
+use std.list (push)
+
+fn make_list(n: 0..100) -> List[0..200] <Alloc> {
+  mut xs: List[0..200] = []
+  push(mut xs, n)
+  push(mut xs, n + 1)
+  xs
+}
+
+fn run_with(xs: List[0..200], body: fn() -> 0..100) -> 0..600 {
+  a = body()
+  if xs.size >= 2 {
+    a + xs[0] + xs[1]
+  } else {
+    0
+  }
+}
+
+fn main() <Console, Alloc> {
+  r1 = run_with(make_list(10), {
+    mut acc: 0..100 = 0
+    loop i in 0..5 {
+      if acc <= 90 {
+        acc = acc + i
+      }
+      if i == 2 {
+        break
+      }
+    }
+    acc
+  })
+  r2 = run_with(make_list(20), {
+    if true {
+      return 7
+    }
+    99
+  })
+  print("{r1} {r2}")
+}
+"#;
+    let out = run_poisoned(source);
+    assert_eq!(String::from_utf8_lossy(&out), "24 48\n");
+}
+
+/// Regression for Defect #2: a consumed `match` with `Pattern::List` whose
+/// inner pattern fails and falls through to `Pattern::Bind` or `_` must not
+/// free the outer list buffer prematurely.
+fn consumed_match_list_pattern_fallthrough_keeps_list_alive() {
+    let source = r#"use std.console (Console, print)
+
+fn make_pair(a: 0..100, b: 0..100) -> List[0..100] <Alloc> {
+  [a, b]
+}
+
+fn classify(xs: take List[0..100]) -> 0..200 {
+  match xs {
+    [1, b] { b }
+    other {
+      if other.size >= 2 {
+        other[0] + other[1]
+      } else {
+        0
+      }
+    }
+  }
+}
+
+fn classify_wild(xs: take List[0..100]) -> 0..200 {
+  match xs {
+    [1, b] { b }
+    _ { 7 }
+  }
+}
+
+fn main() <Console, Alloc> {
+  a = classify(make_pair(1, 42))
+  b = classify(make_pair(9, 10))
+  c = classify_wild(make_pair(1, 5))
+  d = classify_wild(make_pair(2, 3))
+  print("{a} {b} {c} {d}")
+}
+"#;
+    let out = run_poisoned(source);
+    assert_eq!(String::from_utf8_lossy(&out), "42 19 5 7\n");
+}
+
+/// Regression for Defect #3: binding a non-Copy element indexed from a
+/// temporary container is refused at compile time, while lending or indexing
+/// through to a Copy value succeeds cleanly under poison mode.
+fn indexing_temporary_container_of_owned_values_is_refused_when_bound() {
+    let bad = r#"fn make_rows() -> [2]List[0..100] <Alloc> {
+  [[10, 20], [30, 40]]
+}
+
+fn main() <Alloc> {
+  row = make_rows()[0]
+  _ = row.size
+}
+"#;
+    let err = smith::check(bad.as_bytes()).expect_err("binding temp container element must fail");
+    assert!(
+        err.iter().any(|e| e.message.contains("temporary container")),
+        "unexpected error: {err:?}"
+    );
+
+    let ok = r#"use std.console (Console, print)
+
+fn make_rows() -> [2]List[0..100] <Alloc> {
+  [[10, 20], [30, 40]]
+}
+
+fn sum_row(r: List[0..100]) -> 0..200 {
+  if r.size >= 2 {
+    r[0] + r[1]
+  } else {
+    0
+  }
+}
+
+fn main() <Console, Alloc> {
+  a = sum_row(make_rows()[0])
+  b = sum_row(make_rows()[1])
+  print("{a} {b}")
+}
+"#;
+    let out = run_poisoned(ok);
+    assert_eq!(String::from_utf8_lossy(&out), "30 70\n");
+}
+
+/// Regression for Defect #4: `xs[i] = f(mut other)` returning an owned `List`
+/// must drop the old element instead of mistaking `mut@line:col.result` for a
+/// writeback.
+fn list_element_assignment_from_mut_call_result_frees_old_element() {
+    let source = r#"use std.console (Console, print)
+use std.list (push)
+
+fn next_row(c: mut 0..500) -> List[0..1000] <Alloc> {
+  if c < 499 {
+    c = c + 1
+  }
+  mut row: List[0..1000] = []
+  loop i in 0..64 {
+    push(mut row, c + i)
+  }
+  row
+}
+
+fn main() <Console, Alloc> {
+  mut rows: List[List[0..1000]] = [[1, 2]]
+  mut counter: 0..500 = 0
+  loop _ in 0..80 {
+    rows[0] = next_row(mut counter)
+  }
+  r = rows[0]
+  first = if r.size >= 1 { r[0] } else { 0 }
+  print("{first} {counter}")
+}
+"#;
+    let out = run_poisoned(source);
+    assert_eq!(String::from_utf8_lossy(&out), "80 80\n");
+    let program = smith::lower(source.as_bytes()).expect("compiles");
+    let (_, peak) = scalar::run_peak_memory(&program, usize::MAX);
+    assert!(
+        peak <= 128 * 1024,
+        "xs[i] = f(mut c) leaked old elements: peak = {peak} bytes"
+    );
+}
+
+/// Regression for Nit 1: reading a `Copy` field of a temporary struct holding
+/// an owned `List` must drop the temporary struct.
+fn copy_field_of_temporary_struct_frees_owned_fields() {
+    let source = r#"use std.console (Console, print)
+use std.list (push)
+
+struct Boxed {
+  tag: 0..500
+  data: List[0..1000]
+}
+
+fn make_boxed(tag: 0..500) -> Boxed <Alloc> {
+  mut xs: List[0..1000] = []
+  loop i in 0..64 {
+    push(mut xs, tag + i)
+  }
+  Boxed(tag: tag, data: xs)
+}
+
+fn main() <Console, Alloc> {
+  mut total: 0..100000 = 0
+  loop i in 0..80 {
+    if total <= 99000 {
+      total = total + make_boxed(i).tag
+    }
+  }
+  print("{total}")
+}
+"#;
+    let out = run_poisoned(source);
+    assert_eq!(String::from_utf8_lossy(&out), "3160\n");
+    let program = smith::lower(source.as_bytes()).expect("compiles");
+    let (_, peak) = scalar::run_peak_memory(&program, usize::MAX);
+    assert!(
+        peak <= 128 * 1024,
+        "make_boxed().tag leaked temporary struct: peak = {peak} bytes"
+    );
+}
+
+/// Regression: reassigning an existing `mut` variable to a lent non-Copy value
+/// (such as a handler operation's lent parameter) is refused at compile time.
+fn reassigning_mut_to_lent_value_is_refused() {
+    let bad = r#"effect Sink {
+  fn put(xs: List[u64])
+}
+
+fn main() <Alloc> {
+  mut saved: List[u64] = []
+  Sink(
+    put: fn(xs) { saved = xs },
+    body: { put([1, 2, 3]) },
+  )
+  _ = saved.size
+}
+"#;
+    let err = smith::check(bad.as_bytes()).expect_err("reassigning mut to lent value must fail");
+    assert!(
+        err.iter().any(|e| e.message.contains("lent")),
+        "unexpected error: {err:?}"
     );
 }
 

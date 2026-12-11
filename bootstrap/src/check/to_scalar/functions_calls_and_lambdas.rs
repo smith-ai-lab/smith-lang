@@ -370,6 +370,7 @@ impl<'a> Lowering<'a> {
             Code::Each(l, _) => self.kept_of(out, l),
             Code::Stmts(_) => None,
         };
+        let temp_depth = out.temp_drops.len();
         out.returns.push(Returns {
             gives: gives.clone(),
             limits: limits.clone(),
@@ -379,6 +380,7 @@ impl<'a> Lowering<'a> {
                 Code::Each(l, _) => Some(addr(l)),
                 Code::Stmts(_) => None,
             },
+            temp_depth,
         });
         let result = match code {
             Code::Stmts(body) => self.block(out, body, env),
@@ -388,6 +390,7 @@ impl<'a> Lowering<'a> {
                     leaving: Vec::new(),
                     body: true,
                     direct_each: None,
+                    temp_depth,
                 });
                 self.block(out, &l.body, env);
                 out.loops.pop();
@@ -670,6 +673,7 @@ impl<'a> Lowering<'a> {
                         leaving: Vec::new(),
                         body: false,
                         direct_each: Some(idx),
+                        temp_depth: out.temp_drops.len(),
                     });
                     self.block(out, &each.body, &each_env);
                     out.loops.pop();
@@ -1753,6 +1757,13 @@ impl<'a> Lowering<'a> {
             },
             types,
         );
+        // Where a failure goes up through the call, the function ends what it
+        // owns there, as it ends it where the task is asked to end. Emit the
+        // unwinding landing before updating handler state slots with the call's
+        // return values, since those values are never produced if the call unwinds.
+        if self.owns_across(out) {
+            self.exit_on(out, form::System::Unwinding, true);
+        }
         let mut given = results.split_off(own).into_iter();
         for slot in &prepared.slots {
             let at = out.frames[slot.frame]
@@ -1760,11 +1771,6 @@ impl<'a> Lowering<'a> {
                 .rposition(|b| b.name == slot.name)
                 .expect("a name the functions of the handler use");
             out.frames[slot.frame][at].values = given.by_ref().take(slot.types.len()).collect();
-        }
-        // Where a failure goes up through the call, the function ends what it
-        // owns there, as it ends it where the task is asked to end.
-        if self.owns_across(out) {
-            self.exit_on(out, form::System::Unwinding, true);
         }
         if prepared.suspends {
             self.cancel_exit(out);
@@ -1800,7 +1806,7 @@ impl<'a> Lowering<'a> {
         items.iter().any(|item| {
             if let Some(rest) = out.take_rest.iter().find(|r| r.name == item.name) {
                 let handles = self.holds_handle(&rest.elem, &mut Vec::new());
-                return !self.holds_none(&rest.elem) || handles;
+                return rest.stride > 0 || !self.holds_none(&rest.elem) || handles;
             }
             let Some(at) = out.find(&item.name) else {
                 return false;
