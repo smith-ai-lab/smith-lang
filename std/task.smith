@@ -979,8 +979,8 @@ fn expire_group(
   timers_count = remaining
 }
 
-// Wakes any tasks in `first` that were marked cancelled during a failed poll's
-// unwinding while parked on I/O, a timer, or another task.
+// Wakes any tasks in `first` that were marked cancelled during unwinding while
+// parked on I/O, a timer, or another task.
 fn wake_cancelled_after_fail(
   first: u64,
   ep: i64,
@@ -1065,6 +1065,17 @@ fn park_task(
         __set_word(n, 2, t)
         __set_word(n, 3, task_waiters)
         task_waiters = n
+        ts = __word(t, 1)
+        if has_bit(ts, 64) and has_none(ts, 257) {
+          if has_bit(ts, 4) {
+            unregister_wait_buf(ep, mut ctl_buf, __word(t, 2), has_bit(ts, 2048))
+            parked = wrapping_sub(parked, 1)
+          }
+          if has_bit(ts, 16) { timers_count = wrapping_sub(timers_count, 1) }
+          if has_bit(ts, 2) { task_waiters = unlink_word3(task_waiters, t) }
+          cleared = clear_bits(ts, 2614)
+          enqueue_anchor(note, t, cleared)
+        }
       }
     }
     .read(h) {
@@ -1195,7 +1206,7 @@ fn group[T](body: take fn() -> T <Tasks>) -> T <Alloc> {
         if has_ended(child) { break }
         if is_cancelled(current) and not is_cancelled(child) {
           cs = __word(child, 1)
-          enqueue_anchor(anchor, child, add_bits(cs, 64))
+          __set_word(child, 1, add_bits(cs, 64))
         }
         __wait(.task(child))
       }
@@ -1260,13 +1271,7 @@ fn group[T](body: take fn() -> T <Tasks>) -> T <Alloc> {
           __set_word(note, 1, next_r)
           if next_r == 0 { __set_word(note, 2, 0) }
           ns = __word(n, 1)
-          if has_bit(ns, 64) {
-            if has_bit(ns, 4) { parked = wrapping_sub(parked, 1) }
-            if has_bit(ns, 16) { timers_count = wrapping_sub(timers_count, 1) }
-            __set_word(n, 1, clear_bits(ns, 2870))
-          } else {
-            __set_word(n, 1, clear_bits(ns, 258))
-          }
+          __set_word(n, 1, clear_bits(ns, 256))
           current = n
           f = __frame_at(n)
           __set_word(note, 0, first)
@@ -1276,6 +1281,9 @@ fn group[T](body: take fn() -> T <Tasks>) -> T <Alloc> {
               s_done = add_bits(__word(n, 1), 1)
               __set_word(n, 1, s_done)
               if task_waiters != 0 { wake_task_waiters(mut task_waiters, note, n) }
+              if has_bit(s_done, 64) {
+                wake_cancelled_after_fail(first, ep, mut ctl_buf, note, mut task_waiters, mut parked, mut timers_count)
+              }
               if n != top {
                 if has_bit(s_done, 8) {
                   first = leave(first, n)
