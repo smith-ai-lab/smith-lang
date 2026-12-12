@@ -152,6 +152,15 @@ fn build_zeros_ty(ty: str, ctx: Code[()], gen: mut OptGen, fuel: Nat) -> Code[()
   if kind == "f32" or kind == "f64" {
     return __code_lit_float("0.0")
   }
+  if kind == "int" or kind == "uint" {
+    return __code_lit_int(0)
+  }
+  if kind == "bool" {
+    return __code_cast(code { false })
+  }
+  if kind == "str" {
+    return __code_lit_str("")
+  }
   if kind == "array" {
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
@@ -178,19 +187,19 @@ fn build_zeros_ty(ty: str, ctx: Code[()], gen: mut OptGen, fuel: Nat) -> Code[()
   if kind == "matrix" {
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
-    if dims.size == 2 {
-      ek = __code_type_kind(elem_ty)
-      if ek == "f32" or ek == "f64" {
-        mut idx_names: List[str] = []
-        r0 = fresh_name(mut gen, ctx)
-        c0 = fresh_name(mut gen, ctx)
-        push(mut idx_names, r0)
-        push(mut idx_names, c0)
-        for_code = __code_for(idx_names, __code_lit_float("0.0"))
-        zname = fresh_name(mut gen, ctx)
-        push(mut gen.binds, .typed((zname, ty, for_code)))
-        return __code_var(zname)
+    ek = __code_type_kind(elem_ty)
+    if dims.size >= 2 and (ek == "f32" or ek == "f64") {
+      mut idx_names: List[str] = []
+      loop _ in 0..dims.size {
+        idx = fresh_name(mut gen, ctx)
+        push(mut idx_names, idx)
       }
+      for_code = __code_for(idx_names, __code_lit_float("0.0"))
+      zname = fresh_name(mut gen, ctx)
+      push(mut gen.binds, .typed((zname, ty, for_code)))
+      return __code_var(zname)
+    }
+    if dims.size == 2 {
       rows = dims[0]
       cols = dims[1]
       mut row_codes: List[Code[()]] = []
@@ -226,7 +235,7 @@ fn build_zeros_ty(ty: str, ctx: Code[()], gen: mut OptGen, fuel: Nat) -> Code[()
     }
     return __code_tuple(elems)
   }
-  __code_error("`zeros_like` supports floats, fixed-size arrays, tuples, and structs of floats")
+  __code_error("`zeros_like` supports floats, primitives, fixed-size arrays, tuples, and structs")
 }
 
 // Constructs a zero-initialized value with the same fixed-size structure as `model`.
@@ -1218,12 +1227,8 @@ fn muon_ns_b_leaf_f32(a_ij: f32, a_sq_ij: f32) -> f32 {
   -4.7750 * a_ij + 2.0315 * a_sq_ij
 }
 
-fn muon_ns_x_leaf_f32(step_idx: Nat, ns_steps: Nat, x_ij: f32, bx_ij: f32) -> f32 {
-  if step_idx < ns_steps {
-    3.4445 * x_ij + bx_ij
-  } else {
-    x_ij
-  }
+fn muon_ns_x_leaf_f32(x_ij: f32, bx_ij: f32) -> f32 {
+  3.4445 * x_ij + bx_ij
 }
 
 fn muon_rms_scale_f32(rows: Nat, cols: Nat) -> f32 {
@@ -1235,6 +1240,128 @@ fn muon_rms_scale_f32(rows: Nat, cols: Nat) -> f32 {
 
 fn muon_param_leaf_f32(p: f32, orth: f32, lr: f32, rms_scale: f32, wd: f32) -> f32 {
   p - lr * rms_scale * orth - lr * wd * p
+}
+
+fn fresh_ns_name(gen: mut OptGen, salt: Nat, _ctx: Code[()]) -> str {
+  id = gen.next_tmp
+  if id < 1000000000 {
+    gen.next_tmp = id + 1
+  }
+  "__opt_ns_{salt}_{id}"
+}
+
+// One quintic Newton-Schulz iteration on a working matrix `[small, large]f32`,
+// expanded via `Code[M]` so `muon_ns_loop` runs an arbitrary number of steps at
+// runtime without size-parameter re-checking and stays GPU-compatible.
+fn muon_ns_iter[M](x: Code[M], salt: Nat) -> Code[M] {
+  xc = __code_cast(x)
+  ty = __code_type(xc)
+  dims = __code_type_dims(ty)
+  if dims.size != 2 {
+    return __code_cast(__code_error("`muon_ns_iter` requires a 2D `[r, c]f32` matrix"))
+  }
+  small = dims[0]
+  mut sq_dims: List[Nat] = []
+  push(mut sq_dims, small)
+  push(mut sq_dims, small)
+  sq_ty = __code_array_type(sq_dims, "f32")
+
+  mut gen = OptGen(next_tmp: 0, binds: [])
+  x_name = fresh_ns_name(mut gen, salt, xc)
+  push(mut gen.binds, .typed((x_name, ty, xc)))
+  x_ref = __code_var(x_name)
+
+  // a_mat[i, j] = sum_k x[i, k] * x[j, k]
+  ai = fresh_ns_name(mut gen, salt, xc)
+  aj = fresh_ns_name(mut gen, salt, xc)
+  ak = fresh_ns_name(mut gen, salt, xc)
+  mut a_outer: List[str] = []
+  push(mut a_outer, ai)
+  push(mut a_outer, aj)
+  mut a_inner: List[str] = []
+  push(mut a_inner, ak)
+  mut ax1: List[Code[()]] = []
+  push(mut ax1, __code_var(ai))
+  push(mut ax1, __code_var(ak))
+  mut ax2: List[Code[()]] = []
+  push(mut ax2, __code_var(aj))
+  push(mut ax2, __code_var(ak))
+  mut amul_args: List[Code[()]] = []
+  push(mut amul_args, __code_index(x_ref, ax1))
+  push(mut amul_args, __code_index(x_ref, ax2))
+  mut asum_args: List[Code[()]] = []
+  push(mut asum_args, __code_for(a_inner, __code_call(__code_cast(code { muon_mul_f32 }), amul_args)))
+  a_name = fresh_ns_name(mut gen, salt, xc)
+  push(mut gen.binds, .typed((a_name, sq_ty, __code_for(a_outer, __code_call(__code_var("sum"), asum_args)))))
+  a_ref = __code_var(a_name)
+
+  // a_sq[i, j] = sum_k a_mat[i, k] * a_mat[k, j]
+  si = fresh_ns_name(mut gen, salt, xc)
+  sj = fresh_ns_name(mut gen, salt, xc)
+  sk = fresh_ns_name(mut gen, salt, xc)
+  mut s_outer: List[str] = []
+  push(mut s_outer, si)
+  push(mut s_outer, sj)
+  mut s_inner: List[str] = []
+  push(mut s_inner, sk)
+  mut sa1: List[Code[()]] = []
+  push(mut sa1, __code_var(si))
+  push(mut sa1, __code_var(sk))
+  mut sa2: List[Code[()]] = []
+  push(mut sa2, __code_var(sk))
+  push(mut sa2, __code_var(sj))
+  mut smul_args: List[Code[()]] = []
+  push(mut smul_args, __code_index(a_ref, sa1))
+  push(mut smul_args, __code_index(a_ref, sa2))
+  mut ssum_args: List[Code[()]] = []
+  push(mut ssum_args, __code_for(s_inner, __code_call(__code_cast(code { muon_mul_f32 }), smul_args)))
+  asq_name = fresh_ns_name(mut gen, salt, xc)
+  push(mut gen.binds, .typed((asq_name, sq_ty, __code_for(s_outer, __code_call(__code_var("sum"), ssum_args)))))
+  asq_ref = __code_var(asq_name)
+
+  // b_mat[i, j] = -4.7750 * a_mat[i, j] + 2.0315 * a_sq[i, j]
+  mut b_idx: List[str] = []
+  b_r = fresh_ns_name(mut gen, salt, xc)
+  b_c = fresh_ns_name(mut gen, salt, xc)
+  push(mut b_idx, b_r)
+  push(mut b_idx, b_c)
+  mut b_args: List[Code[()]] = []
+  push(mut b_args, __code_index(a_ref, make_idx_vars(b_idx, a_ref)))
+  push(mut b_args, __code_index(asq_ref, make_idx_vars(b_idx, asq_ref)))
+  b_name = fresh_ns_name(mut gen, salt, xc)
+  push(mut gen.binds, .typed((b_name, sq_ty, __code_for(b_idx, __code_call(__code_cast(code { muon_ns_b_leaf_f32 }), b_args)))))
+  b_ref = __code_var(b_name)
+
+  // next_x[i, j] = 3.4445 * x[i, j] + sum_k b_mat[i, k] * x[k, j]
+  xi = fresh_ns_name(mut gen, salt, xc)
+  xj = fresh_ns_name(mut gen, salt, xc)
+  xk = fresh_ns_name(mut gen, salt, xc)
+  mut x_outer: List[str] = []
+  push(mut x_outer, xi)
+  push(mut x_outer, xj)
+  mut x_inner: List[str] = []
+  push(mut x_inner, xk)
+  mut bx1: List[Code[()]] = []
+  push(mut bx1, __code_var(xi))
+  push(mut bx1, __code_var(xk))
+  mut bx2: List[Code[()]] = []
+  push(mut bx2, __code_var(xk))
+  push(mut bx2, __code_var(xj))
+  mut bxmul_args: List[Code[()]] = []
+  push(mut bxmul_args, __code_index(b_ref, bx1))
+  push(mut bxmul_args, __code_index(x_ref, bx2))
+  mut bxsum_args: List[Code[()]] = []
+  push(mut bxsum_args, __code_for(x_inner, __code_call(__code_cast(code { muon_mul_f32 }), bxmul_args)))
+  bx_sum = __code_call(__code_var("sum"), bxsum_args)
+  mut xcur_idx: List[Code[()]] = []
+  push(mut xcur_idx, __code_var(xi))
+  push(mut xcur_idx, __code_var(xj))
+  mut nx_args: List[Code[()]] = []
+  push(mut nx_args, __code_index(x_ref, xcur_idx))
+  push(mut nx_args, bx_sum)
+  nx_name = fresh_ns_name(mut gen, salt, xc)
+  push(mut gen.binds, .typed((nx_name, ty, __code_for(x_outer, __code_call(__code_cast(code { muon_ns_x_leaf_f32 }), nx_args)))))
+  __code_cast(wrap_binds(gen.binds, __code_var(nx_name)))
 }
 
 // Initializes a stateful `Muon[M]` optimizer with zero moments and step count 0.
@@ -1331,6 +1458,9 @@ fn build_muon_update_ty(
     push(mut triple_names, pn)
     push(mut gen.binds, .tuple((triple_names, call_code)))
     return (__code_var(mn), __code_var(vn), __code_var(pn))
+  }
+  if kind == "int" or kind == "uint" or kind == "bool" or kind == "str" {
+    return (m, v, p)
   }
   if kind == "array" {
     dims = __code_type_dims(ty)
@@ -1432,10 +1562,6 @@ fn build_muon_update_ty(
       push(mut work_dims, small)
       push(mut work_dims, large)
       work_ty = __code_array_type(work_dims, "f32")
-      mut sq_dims: List[Nat] = []
-      push(mut sq_dims, small)
-      push(mut sq_dims, small)
-      sq_ty = __code_array_type(sq_dims, "f32")
 
       // 1. Momentum buffer: nm = momentum * m + g
       mut nm_idx: List[str] = []
@@ -1506,104 +1632,27 @@ fn build_muon_update_ty(
       x0_body = __code_call(__code_cast(code { muon_mul_f32 }), x0_args)
       x0_name = fresh_name(mut gen, p)
       push(mut gen.binds, .typed((x0_name, work_ty, __code_for(x0_idx, x0_body))))
-      mut x_ref = __code_var(x0_name)
+      x0_ref = __code_var(x0_name)
 
-      // 5. Quintic Newton-Schulz iterations (up to 5 steps, respecting opt.ns_steps)
-      loop s in 0..5 {
-        // a_mat[i, j] = sum_k x[i, k] * x[j, k]
-        ai = fresh_name(mut gen, p)
-        aj = fresh_name(mut gen, p)
-        ak = fresh_name(mut gen, p)
-        mut a_outer: List[str] = []
-        push(mut a_outer, ai)
-        push(mut a_outer, aj)
-        mut a_inner: List[str] = []
-        push(mut a_inner, ak)
-        mut ax1: List[Code[()]] = []
-        push(mut ax1, __code_var(ai))
-        push(mut ax1, __code_var(ak))
-        mut ax2: List[Code[()]] = []
-        push(mut ax2, __code_var(aj))
-        push(mut ax2, __code_var(ak))
-        mut amul_args: List[Code[()]] = []
-        push(mut amul_args, __code_index(x_ref, ax1))
-        push(mut amul_args, __code_index(x_ref, ax2))
-        mut asum_args: List[Code[()]] = []
-        push(mut asum_args, __code_for(a_inner, __code_call(__code_cast(code { muon_mul_f32 }), amul_args)))
-        a_name = fresh_name(mut gen, p)
-        push(mut gen.binds, .typed((a_name, sq_ty, __code_for(a_outer, __code_call(__code_var("sum"), asum_args)))))
-        a_ref = __code_var(a_name)
-
-        // a_sq[i, j] = sum_k a_mat[i, k] * a_mat[k, j]
-        si = fresh_name(mut gen, p)
-        sj = fresh_name(mut gen, p)
-        sk = fresh_name(mut gen, p)
-        mut s_outer: List[str] = []
-        push(mut s_outer, si)
-        push(mut s_outer, sj)
-        mut s_inner: List[str] = []
-        push(mut s_inner, sk)
-        mut sa1: List[Code[()]] = []
-        push(mut sa1, __code_var(si))
-        push(mut sa1, __code_var(sk))
-        mut sa2: List[Code[()]] = []
-        push(mut sa2, __code_var(sk))
-        push(mut sa2, __code_var(sj))
-        mut smul_args: List[Code[()]] = []
-        push(mut smul_args, __code_index(a_ref, sa1))
-        push(mut smul_args, __code_index(a_ref, sa2))
-        mut ssum_args: List[Code[()]] = []
-        push(mut ssum_args, __code_for(s_inner, __code_call(__code_cast(code { muon_mul_f32 }), smul_args)))
-        asq_name = fresh_name(mut gen, p)
-        push(mut gen.binds, .typed((asq_name, sq_ty, __code_for(s_outer, __code_call(__code_var("sum"), ssum_args)))))
-        asq_ref = __code_var(asq_name)
-
-        // b_mat[i, j] = -4.7750 * a_mat[i, j] + 2.0315 * a_sq[i, j]
-        mut b_idx: List[str] = []
-        b_r = fresh_name(mut gen, p)
-        b_c = fresh_name(mut gen, p)
-        push(mut b_idx, b_r)
-        push(mut b_idx, b_c)
-        mut b_args: List[Code[()]] = []
-        push(mut b_args, __code_index(a_ref, make_idx_vars(b_idx, a_ref)))
-        push(mut b_args, __code_index(asq_ref, make_idx_vars(b_idx, asq_ref)))
-        b_name = fresh_name(mut gen, p)
-        push(mut gen.binds, .typed((b_name, sq_ty, __code_for(b_idx, __code_call(__code_cast(code { muon_ns_b_leaf_f32 }), b_args)))))
-        b_ref = __code_var(b_name)
-
-        // next_x[i, j] = if s < ns_steps { 3.4445 * x[i, j] + sum_k b_mat[i, k] * x[k, j] } else { x[i, j] }
-        xi = fresh_name(mut gen, p)
-        xj = fresh_name(mut gen, p)
-        xk = fresh_name(mut gen, p)
-        mut x_outer: List[str] = []
-        push(mut x_outer, xi)
-        push(mut x_outer, xj)
-        mut x_inner: List[str] = []
-        push(mut x_inner, xk)
-        mut bx1: List[Code[()]] = []
-        push(mut bx1, __code_var(xi))
-        push(mut bx1, __code_var(xk))
-        mut bx2: List[Code[()]] = []
-        push(mut bx2, __code_var(xk))
-        push(mut bx2, __code_var(xj))
-        mut bxmul_args: List[Code[()]] = []
-        push(mut bxmul_args, __code_index(b_ref, bx1))
-        push(mut bxmul_args, __code_index(x_ref, bx2))
-        mut bxsum_args: List[Code[()]] = []
-        push(mut bxsum_args, __code_for(x_inner, __code_call(__code_cast(code { muon_mul_f32 }), bxmul_args)))
-        bx_sum = __code_call(__code_var("sum"), bxsum_args)
-        mut xcur_idx: List[Code[()]] = []
-        push(mut xcur_idx, __code_var(xi))
-        push(mut xcur_idx, __code_var(xj))
-        mut nx_args: List[Code[()]] = []
-        push(mut nx_args, __code_lit_int(s))
-        push(mut nx_args, ns_steps)
-        push(mut nx_args, __code_index(x_ref, xcur_idx))
-        push(mut nx_args, bx_sum)
-        nx_name = fresh_name(mut gen, p)
-        push(mut gen.binds, .typed((nx_name, work_ty, __code_for(x_outer, __code_call(__code_cast(code { muon_ns_x_leaf_f32 }), nx_args)))))
-        x_ref = __code_var(nx_name)
+      // 5. Runtime loop over arbitrary `ns_steps` quintic Newton-Schulz iterations
+      ns_salt = gen.next_tmp
+      if ns_salt < 1000000000 {
+        gen.next_tmp = ns_salt + 1
       }
+      x0_t: Code[()] = __code_cast(x0_ref)
+      ns_t: Code[Nat] = __code_cast(ns_steps)
+      salt_c: Code[Nat] = __code_cast(__code_lit_int(ns_salt))
+      orth_call = __code_cast(code {
+        mut x = run(x0_t)
+        n_steps: Nat = run(ns_t)
+        loop _ in 0..n_steps {
+          x = muon_ns_iter(x, run(salt_c))
+        }
+        x
+      })
+      orth_name = fresh_name(mut gen, p)
+      push(mut gen.binds, .typed((orth_name, work_ty, orth_call)))
+      x_ref = __code_var(orth_name)
 
       // 6. RMS scaling sqrt(max(1.0, rows / cols)) and decoupled weight decay update
       mut rms_args: List[Code[()]] = []

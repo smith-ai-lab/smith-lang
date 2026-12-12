@@ -54,6 +54,10 @@ pub const ONCE: &[Test] = &[
         "optim_muon_typechecks_and_runs_in_gpu_device_scope",
         optim_muon_typechecks_and_runs_in_gpu_device_scope,
     ),
+    (
+        "optim_muon_edge_cases_ns_steps_3d_and_non_float_fields",
+        optim_muon_edge_cases_ns_steps_3d_and_non_float_fields,
+    ),
 ];
 
 fn eval_output(source: &str) -> String {
@@ -1086,4 +1090,121 @@ fn main() <Console, Gpu, Alloc> {
     assert_eq!(vals.len(), 2);
     assert!(vals[0].is_finite() && vals[0] >= 0.0);
     assert!(vals[1].is_finite() && vals[1] >= 0.0);
+}
+
+fn optim_muon_edge_cases_ns_steps_3d_and_non_float_fields() {
+    let source = r#"use std.console (Console, print)
+use std.optim
+
+struct MixedModel {
+  weight: [2, 3]f32
+  conv_w: [2, 2, 2]f32
+  id: u64
+  count: i32
+  flag: bool
+  tag: str
+}
+
+fn main() <Console, Alloc> {
+  // 1. newton_schulz with steps == 0 returns Frobenius-normalized matrix
+  g23: [2, 3]f32 = [[3.0, 4.0, 0.0], [0.0, 0.0, 0.0]]
+  u0_wide = optim.newton_schulz(g23, 0)
+  // ||g23||_F = 5.0 => u0_wide[0, 0] ≈ 3/5 = 0.6, u0_wide[0, 1] ≈ 4/5 = 0.8
+  print("{u0_wide[0, 0]}")
+  print("{u0_wide[0, 1]}")
+
+  g32: [3, 2]f32 = [[3.0, 0.0], [4.0, 0.0], [0.0, 0.0]]
+  u0_tall = optim.newton_schulz(g32, 0)
+  print("{u0_tall[0, 0]}")
+  print("{u0_tall[1, 0]}")
+
+  // 2. MixedModel with 2D matrix, 3D tensor, and non-float primitive fields
+  m = MixedModel(
+    weight: [[1.0, -0.5, 0.25], [0.5, 1.5, -1.0]],
+    conv_w: [
+      [[1.0, 2.0], [3.0, 4.0]],
+      [[-1.0, -2.0], [-3.0, -4.0]],
+    ],
+    id: 42,
+    count: -7,
+    flag: true,
+    tag: "keep",
+  )
+  g = MixedModel(
+    weight: [[1.0, 0.01, 0.0], [0.0, 0.02, 0.01]],
+    conv_w: [
+      [[0.5, -0.5], [0.25, -0.25]],
+      [[-0.5, 0.5], [-0.25, 0.25]],
+    ],
+    id: 999,
+    count: 123,
+    flag: false,
+    tag: "drop",
+  )
+
+  // Test ns_steps = 7 (> 5) vs ns_steps = 5 vs ns_steps = 0
+  opt7 = optim.muon_init(m, 0.1, 0.9, 0.0, ns_steps: 7, adam_lr: 0.1)
+  (opt7_1, m7) = optim.muon_step(opt7, m, g)
+
+  opt5 = optim.muon_init(m, 0.1, 0.9, 0.0, ns_steps: 5, adam_lr: 0.1)
+  (_, m5) = optim.muon_step(opt5, m, g)
+
+  opt0 = optim.muon_init(m, 0.1, 0.9, 0.0, ns_steps: 0, adam_lr: 0.1)
+  (_, m0) = optim.muon_step(opt0, m, g)
+
+  // Reference: step 1 Nesterov u = 1.9 * g.weight
+  u: [2, 3]f32 = for r, c { 1.9 * g.weight[r, c] }
+  orth7 = optim.newton_schulz(u, 7)
+  orth0 = optim.newton_schulz(u, 0)
+  exp7_11 = m.weight[1, 1] - 0.1 * orth7[1, 1]
+  exp0_11 = m.weight[1, 1] - 0.1 * orth0[1, 1]
+
+  print("{m7.weight[1, 1] - exp7_11}")
+  print("{m7.weight[1, 1] - m5.weight[1, 1]}")
+  print("{m0.weight[1, 1] - exp0_11}")
+
+  // 3D conv_w uses AdamW fallback: step 1, p=1.0, g=0.5, adam_lr=0.1, wd=0 => p1 ≈ 0.9
+  print("{m7.conv_w[0, 0, 0]}")
+  print("{m7.conv_w[0, 0, 1]}")
+
+  // Non-float fields preserved untouched across muon_step
+  flag_ok = if m7.flag { 1 } else { 0 }
+  tag_ok = if m7.tag == "keep" { 1 } else { 0 }
+  print("{m7.id}")
+  print("{m7.count}")
+  print("{flag_ok}")
+  print("{tag_ok}")
+  print("{opt7_1.step}")
+}
+"#;
+    let vals = parse_floats(&eval_output(source));
+    assert_eq!(vals.len(), 14);
+    assert_close(vals[0], 0.6, 1e-5, "newton_schulz(g23, 0)[0,0]");
+    assert_close(vals[1], 0.8, 1e-5, "newton_schulz(g23, 0)[0,1]");
+    assert_close(vals[2], 0.6, 1e-5, "newton_schulz(g32, 0)[0,0]");
+    assert_close(vals[3], 0.8, 1e-5, "newton_schulz(g32, 0)[1,0]");
+    assert_close(
+        vals[4],
+        0.0,
+        1e-5,
+        "muon_step(ns_steps=7) matches newton_schulz(7)",
+    );
+    assert!(
+        vals[5].abs() > 1e-5,
+        "muon_step(ns_steps=7) must differ from ns_steps=5 (got diff {})",
+        vals[5]
+    );
+    assert_close(
+        vals[6],
+        0.0,
+        1e-5,
+        "muon_step(ns_steps=0) matches newton_schulz(0)",
+    );
+    assert_close(vals[7], 0.9, 1e-4, "3D conv_w[0,0,0] AdamW fallback");
+    assert_close(vals[8], 2.1, 1e-4, "3D conv_w[0,0,1] AdamW fallback");
+    assert_close(vals[9], 42.0, 0.0, "u64 field preserved untouched");
+    assert_close(vals[10], -7.0, 0.0, "i32 field preserved untouched");
+    assert_close(vals[11], 1.0, 0.0, "bool field preserved untouched");
+    assert_close(vals[12], 1.0, 0.0, "str field preserved untouched");
+    assert_close(vals[13], 1.0, 0.0, "opt step count");
 }
