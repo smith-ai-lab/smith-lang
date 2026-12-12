@@ -4160,7 +4160,7 @@ fn check_file(
         drop(names);
         let mut hit_limit = true;
         let mut last_pos = Pos::START;
-        let mut skip_bodies: Set<Template> = Set::default();
+        let mut body_cache = BodySpliceCache::default();
         for _ in 0..16 {
             let (splices, back_res) = {
                 let n = rebuild_names(&file);
@@ -4187,7 +4187,7 @@ fn check_file(
                     start_at,
                     &reached,
                     &unbuilt,
-                    &skip_bodies,
+                    Some(&mut body_cache),
                     false,
                 );
                 if !checker.errors.is_empty() {
@@ -4201,63 +4201,6 @@ fn check_file(
                 } else {
                     code::evaluate_calls(&defs, &checker)?
                 };
-                if !splices.is_empty() {
-                    let owners_with_calls: Set<Template> =
-                        checker.code_calls.iter().map(|s| s.owner).collect();
-                    let can_skip_std = |pos: Pos| -> bool {
-                        let m = module_of(pos);
-                        defs.resolution.modules.get(&m).is_some_and(|info| {
-                            matches!(
-                                info.name.as_str(),
-                                "std.autodiff"
-                                    | "std.cli"
-                                    | "std.describe"
-                                    | "std.deserialize"
-                                    | "std.json"
-                                    | "std.jsonschema"
-                                    | "std.jsonrpc"
-                                    | "std.text"
-                                    | "std.map"
-                                    | "std.set"
-                                    | "std.list"
-                                    | "std.safetensors"
-                                    | "std.optim"
-                                    | "std.fs"
-                                    | "std.console"
-                                    | "std.time"
-                                    | "std.random"
-                            )
-                        })
-                    };
-                    for &item in &reached {
-                        match item {
-                            Item::Fn(f) if !defs.is_operation(f) => {
-                                let t = Template::Free(f);
-                                if !owners_with_calls.contains(&t)
-                                    && (code::is_code_fn(&defs, &defs.signatures[f])
-                                        || can_skip_std(defs.file.functions[f].pos))
-                                {
-                                    skip_bodies.insert(t);
-                                }
-                            }
-                            Item::Impl(i) if !unbuilt.contains(&i) => {
-                                if let Some(info) = &defs.impls[i]
-                                    && can_skip_std(defs.file.impls[i].pos)
-                                {
-                                    for (fi, at) in info.fns.iter().enumerate() {
-                                        if at.is_some() {
-                                            let t = Template::Impl(i, fi);
-                                            if !owners_with_calls.contains(&t) {
-                                                skip_bodies.insert(t);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
                 drop(checker);
                 (splices, defs.resolution)
             };
@@ -4268,6 +4211,16 @@ fn check_file(
             }
             if let Some(first) = splices.first() {
                 last_pos = first.call_pos;
+            }
+            for splice in &splices {
+                if let Template::Free(f) = splice.owner
+                    && file.functions[f].result.is_none()
+                    && crate::parser::value_name(&file.functions[f].name).is_some()
+                {
+                    body_cache.entries.clear();
+                    break;
+                }
+                body_cache.invalidate(splice.owner);
             }
             code::apply_splices(&mut file, splices, &mut reached);
         }
@@ -4306,6 +4259,7 @@ fn check_file(
             prelude,
             numeric,
             (whole, want_core, want_gpu, build),
+            Some(&mut body_cache),
             newly_verified,
         );
     }
@@ -4338,6 +4292,7 @@ fn check_file(
         prelude,
         numeric,
         (whole, want_core, want_gpu, build),
+        None,
         newly_verified,
     )
 }
@@ -4356,9 +4311,12 @@ fn finish_check_file(
     prelude: &Prelude<'_>,
     numeric: &[bool],
     (whole, want_core, want_gpu, build): (bool, bool, bool, bool),
+    body_cache: Option<&mut BodySpliceCache>,
     newly_verified: &mut Map<usize, Vec<(Pos, Pos)>>,
 ) -> Result<Checked, Vec<Error>> {
-    let mut checker = run_checker(defs, errors, main, start_at, reached, unbuilt);
+    let mut checker = run_checker_with(
+        defs, errors, main, start_at, reached, unbuilt, body_cache, true,
+    );
     if whole {
         // What a function of the library lists and does not need is as much a
         // mistake there as in a program, and is read as one.
@@ -4835,24 +4793,138 @@ fn build_defs<'a>(
     defs
 }
 
-fn run_checker<'a>(
-    defs: &'a Defs<'a>,
-    errors: Vec<Error>,
-    main: usize,
-    start_at: usize,
-    reached: &[Item],
-    unbuilt: &Set<usize>,
-) -> Checker<'a> {
-    run_checker_with(
-        defs,
-        errors,
-        main,
-        start_at,
-        reached,
-        unbuilt,
-        &Set::default(),
-        true,
-    )
+/// Per-body check results cached across `Code[T]` splice rounds and reused in
+/// the final check pass for bodies whose AST was not modified by splicing.
+struct CachedBody {
+    types: HashMap<usize, Ty>,
+    drops: ownership::Drops,
+    widened: HashMap<usize, Int>,
+    wrapped: HashMap<usize, (Ty, usize)>,
+    value_calls: Set<usize>,
+    call_trait_calls: Map<usize, Ty>,
+    alias_constructs: HashSet<usize>,
+    device_calls: Set<usize>,
+    resolved_calls: Map<usize, ResolvedCall>,
+    fn_values: Map<usize, usize>,
+    top_value_names: Map<usize, usize>,
+    named: Set<usize>,
+    named_calls: Map<usize, usize>,
+    proof_names: Set<usize>,
+    field_receivers: Map<usize, Ty>,
+    type_args: Map<usize, Vec<Ty>>,
+    comptime_known: Set<usize>,
+    comptime_alloc: Map<usize, ComptimeSite>,
+    code_calls: Vec<code::CodeCallSite>,
+    extended: Map<usize, Scope>,
+    lambda_base: Map<usize, usize>,
+    cross: Vec<(usize, usize, Error)>,
+    parts_passed: Map<Pos, (usize, usize, Vec<usize>)>,
+    kernel_calls: Vec<proof::KernelCall>,
+    unused_effects: Vec<(Pos, String, String, Pos, String, bool)>,
+    holes: Vec<Hole>,
+}
+
+impl CachedBody {
+    fn take_from(checker: &mut Checker<'_>) -> Self {
+        Self {
+            types: std::mem::take(&mut checker.types),
+            drops: std::mem::take(&mut checker.drops),
+            widened: std::mem::take(&mut checker.widened),
+            wrapped: std::mem::take(&mut checker.wrapped),
+            value_calls: std::mem::take(&mut checker.value_calls),
+            call_trait_calls: std::mem::take(&mut checker.call_trait_calls),
+            alias_constructs: std::mem::take(&mut checker.alias_constructs),
+            device_calls: std::mem::take(&mut checker.device_calls),
+            resolved_calls: std::mem::take(&mut checker.resolved_calls),
+            fn_values: std::mem::take(&mut checker.fn_values),
+            top_value_names: std::mem::take(&mut checker.top_value_names),
+            named: std::mem::take(&mut checker.named),
+            named_calls: std::mem::take(&mut checker.named_calls),
+            proof_names: std::mem::take(&mut checker.proof_names),
+            field_receivers: std::mem::take(&mut checker.field_receivers),
+            type_args: std::mem::take(&mut checker.type_args),
+            comptime_known: std::mem::take(&mut checker.comptime_known),
+            comptime_alloc: std::mem::take(&mut checker.comptime_alloc),
+            code_calls: std::mem::take(&mut checker.code_calls),
+            extended: std::mem::take(&mut checker.extended),
+            lambda_base: std::mem::take(&mut checker.lambda_base),
+            cross: std::mem::take(&mut checker.cross),
+            parts_passed: std::mem::take(&mut checker.parts_passed),
+            kernel_calls: std::mem::take(&mut checker.kernel_calls),
+            unused_effects: std::mem::take(&mut checker.unused_effects),
+            holes: std::mem::take(&mut checker.holes),
+        }
+    }
+
+    /// Merges the fields read by `code::evaluate_calls` into `checker` during
+    /// an intermediate splice round.
+    fn merge_splice_info_into(&self, checker: &mut Checker<'_>) {
+        checker
+            .types
+            .extend(self.types.iter().map(|(k, v)| (*k, v.clone())));
+        checker
+            .call_trait_calls
+            .extend(self.call_trait_calls.iter().map(|(k, v)| (*k, v.clone())));
+        checker.value_calls.extend(self.value_calls.iter().copied());
+    }
+
+    /// Moves all cached per-body outputs into `checker` with no cloning.
+    fn move_all_into(self, checker: &mut Checker<'_>) {
+        checker.types.extend(self.types);
+        checker.drops.at.extend(self.drops.at);
+        checker.drops.temps.extend(self.drops.temps);
+        checker.drops.held.extend(self.drops.held);
+        checker
+            .drops
+            .consumed_matches
+            .extend(self.drops.consumed_matches);
+        checker.widened.extend(self.widened);
+        checker.wrapped.extend(self.wrapped);
+        checker.value_calls.extend(self.value_calls);
+        checker.call_trait_calls.extend(self.call_trait_calls);
+        checker.alias_constructs.extend(self.alias_constructs);
+        checker.device_calls.extend(self.device_calls);
+        checker.resolved_calls.extend(self.resolved_calls);
+        checker.fn_values.extend(self.fn_values);
+        checker.top_value_names.extend(self.top_value_names);
+        checker.named.extend(self.named);
+        checker.named_calls.extend(self.named_calls);
+        checker.proof_names.extend(self.proof_names);
+        checker.field_receivers.extend(self.field_receivers);
+        checker.type_args.extend(self.type_args);
+        checker.comptime_known.extend(self.comptime_known);
+        checker.comptime_alloc.extend(self.comptime_alloc);
+        checker.code_calls.extend(self.code_calls);
+        checker.extended.extend(self.extended);
+        checker.lambda_base.extend(self.lambda_base);
+        checker.cross.extend(self.cross);
+        checker.parts_passed.extend(self.parts_passed);
+        checker.kernel_calls.extend(self.kernel_calls);
+        checker.unused_effects.extend(self.unused_effects);
+        checker.holes.extend(self.holes);
+    }
+}
+
+#[derive(Default)]
+struct BodySpliceCache {
+    entries: Map<Template, CachedBody>,
+}
+
+impl BodySpliceCache {
+    fn invalidate(&mut self, owner: Template) {
+        match owner {
+            Template::Free(f) => {
+                self.entries.remove(&Template::Free(f));
+            }
+            Template::Impl(i, _) => {
+                // `Arc::make_mut` on `file.impls[i]` may clone the entire impl,
+                // changing AST node addresses for all methods in `impls[i]`.
+                self.entries
+                    .retain(|k, _| !matches!(k, Template::Impl(idx, _) if *idx == i));
+            }
+            Template::Given(_, _) => {}
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4863,7 +4935,7 @@ fn run_checker_with<'a>(
     start_at: usize,
     reached: &[Item],
     unbuilt: &Set<usize>,
-    skip_bodies: &Set<Template>,
+    body_cache: Option<&mut BodySpliceCache>,
     run_final_checks: bool,
 ) -> Checker<'a> {
     let mut checker = Checker::new(defs, errors);
@@ -4877,40 +4949,82 @@ fn run_checker_with<'a>(
             Item::Impl(i) => checker.implementation(i),
         }
     }
-    let skip_macro_impl = |f: usize| -> bool {
-        if run_final_checks {
-            return false;
-        }
-        if code::is_code_fn(defs, &defs.signatures[f]) {
-            return true;
-        }
-        let m = module_of(defs.file.functions[f].pos);
-        defs.resolution
-            .modules
-            .get(&m)
-            .is_some_and(|info| info.name == "std.autodiff")
-    };
-    for &item in reached {
-        match item {
-            Item::Fn(f) if defs.is_operation(f) => {}
-            Item::Fn(f) => {
-                if !skip_bodies.contains(&Template::Free(f))
-                    && !skip_macro_impl(f)
-                    && check_property_params(defs, f, &mut checker.errors)
-                {
-                    checker.body(Template::Free(f));
+    if let Some(cache) = body_cache {
+        let base = CachedBody::take_from(&mut checker);
+        let mut active_templates = Vec::new();
+        for &item in reached {
+            match item {
+                Item::Fn(f) if defs.is_operation(f) => {}
+                Item::Fn(f) => {
+                    let t = Template::Free(f);
+                    active_templates.push(t);
+                    if let std::collections::hash_map::Entry::Vacant(slot) = cache.entries.entry(t)
+                        && check_property_params(defs, f, &mut checker.errors)
+                    {
+                        checker.body(t);
+                        slot.insert(CachedBody::take_from(&mut checker));
+                    }
                 }
-            }
-            Item::Impl(i) if !unbuilt.contains(&i) => {
-                if let Some(info) = &defs.impls[i] {
-                    for (fi, at) in info.fns.iter().enumerate() {
-                        if at.is_some() && !skip_bodies.contains(&Template::Impl(i, fi)) {
-                            checker.body(Template::Impl(i, fi));
+                Item::Impl(i) if !unbuilt.contains(&i) => {
+                    if let Some(info) = &defs.impls[i] {
+                        for (fi, at) in info.fns.iter().enumerate() {
+                            if at.is_some() {
+                                let t = Template::Impl(i, fi);
+                                active_templates.push(t);
+                                if let std::collections::hash_map::Entry::Vacant(slot) =
+                                    cache.entries.entry(t)
+                                {
+                                    checker.body(t);
+                                    slot.insert(CachedBody::take_from(&mut checker));
+                                }
+                            }
                         }
                     }
                 }
+                Item::Impl(_) | Item::Struct(_) | Item::Enum(_) | Item::Trait(_) => {}
             }
-            Item::Impl(_) | Item::Struct(_) | Item::Enum(_) | Item::Trait(_) => {}
+        }
+        base.move_all_into(&mut checker);
+        if run_final_checks {
+            for &t in &active_templates {
+                if let Some(cached) = cache.entries.remove(&t) {
+                    cached.move_all_into(&mut checker);
+                }
+            }
+        } else if checker.errors.is_empty() {
+            for &t in &active_templates {
+                if let Some(cached) = cache.entries.get(&t) {
+                    checker.code_calls.extend(cached.code_calls.iter().cloned());
+                }
+            }
+            if !checker.code_calls.is_empty() {
+                for &t in &active_templates {
+                    if let Some(cached) = cache.entries.get(&t) {
+                        cached.merge_splice_info_into(&mut checker);
+                    }
+                }
+            }
+        }
+    } else {
+        for &item in reached {
+            match item {
+                Item::Fn(f) if defs.is_operation(f) => {}
+                Item::Fn(f) => {
+                    if check_property_params(defs, f, &mut checker.errors) {
+                        checker.body(Template::Free(f));
+                    }
+                }
+                Item::Impl(i) if !unbuilt.contains(&i) => {
+                    if let Some(info) = &defs.impls[i] {
+                        for (fi, at) in info.fns.iter().enumerate() {
+                            if at.is_some() {
+                                checker.body(Template::Impl(i, fi));
+                            }
+                        }
+                    }
+                }
+                Item::Impl(_) | Item::Struct(_) | Item::Enum(_) | Item::Trait(_) => {}
+            }
         }
     }
     if run_final_checks {
