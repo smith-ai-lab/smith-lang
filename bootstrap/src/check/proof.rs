@@ -456,7 +456,6 @@ fn known_bounds(facts: &Facts, lin: &Lin) -> Option<(i128, i128)> {
 struct Builder<'b, 'a> {
     checker: &'b Checker<'a>,
     body: &'b Body<'a>,
-    types: &'b HashMap<usize, Ty>,
     facts: &'b mut Facts,
     /// Whether an expression arith knows nothing of is a variable of its own,
     /// as it is when a goal is asked, and not left out, as it is for a fact.
@@ -474,7 +473,7 @@ fn constant(n: i128) -> Lin {
 
 impl Builder<'_, '_> {
     fn range_of(&self, e: &Expr) -> (i128, i128) {
-        match self.types.get(&addr(e)) {
+        match self.checker.expr_type(addr(e)) {
             Some(Ty::Int(t)) => (t.min(), t.max()),
             _ => (i128::MIN / 4, i128::MAX / 4),
         }
@@ -523,7 +522,7 @@ impl Builder<'_, '_> {
         (l, r): (Option<Lin>, Option<Lin>),
     ) -> Lin {
         let (lo, hi) = self.range_of(left);
-        let unsigned = lo >= 0 && matches!(self.types.get(&addr(left)), Some(Ty::Int(_)));
+        let unsigned = lo >= 0 && matches!(self.checker.expr_type(addr(left)), Some(Ty::Int(_)));
         let k = r
             .as_ref()
             .filter(|r| r.terms.is_empty() && r.constant > 0)
@@ -638,7 +637,7 @@ impl Builder<'_, '_> {
                     op: ArithOp::Mul,
                     ..
                 }
-        ) && matches!(self.types.get(&addr(e)), Some(Ty::Int(t)) if t.ends().is_none())
+        ) && matches!(self.checker.expr_type(addr(e)), Some(Ty::Int(t)) if t.ends().is_none())
             || matches!(e, Expr::Name { name, .. } if matches!(
                 self.body.names.iter().rev().find(|(n, _)| n == name),
                 Some((_, Ty::Int(t))) if t.ends().is_none()))
@@ -718,9 +717,10 @@ impl Builder<'_, '_> {
                 self.list_size(of)
             }
             Expr::Field { of, name, .. }
-                if name == "size" && matches!(self.types.get(&addr(of)), Some(Ty::Array(_, _))) =>
+                if name == "size"
+                    && matches!(self.checker.expr_type(addr(of)), Some(Ty::Array(_, _))) =>
             {
-                let Some(Ty::Array(_, n)) = self.types.get(&addr(of)) else {
+                let Some(Ty::Array(_, n)) = self.checker.expr_type(addr(of)) else {
                     unreachable!()
                 };
                 Some(constant(*n as i128))
@@ -772,7 +772,7 @@ impl Builder<'_, '_> {
                     ArithOp::Add => self.combine(&l, 1, &r),
                     ArithOp::Sub => self.combine(&l, -1, &r),
                     ArithOp::Mul => {
-                        let wide = matches!(self.types.get(&addr(e)), Some(Ty::Int(t)) if t.ends().is_none());
+                        let wide = matches!(self.checker.expr_type(addr(e)), Some(Ty::Int(t)) if t.ends().is_none());
                         if (l.terms.is_empty() || r.terms.is_empty()) && wide {
                             self.overflow = true;
                             return None;
@@ -802,7 +802,7 @@ impl Builder<'_, '_> {
                 self.bit_call(call)
             }
             Expr::Call(call) => {
-                let (lo, hi) = match self.types.get(&addr(e)) {
+                let (lo, hi) = match self.checker.expr_type(addr(e)) {
                     Some(Ty::Int(t)) => (t.min(), t.max()),
                     _ => return self.goal.then(|| self.fresh(e)),
                 };
@@ -837,7 +837,7 @@ impl Builder<'_, '_> {
             Expr::Field { of, name, .. } if name == "bytes" => &**of,
             of => of,
         };
-        (self.is_text(text) || matches!(self.types.get(&addr(text)), Some(Ty::Text)))
+        (self.is_text(text) || matches!(self.checker.expr_type(addr(text)), Some(Ty::Text)))
             .then(|| self.path(text))
             .flatten()
     }
@@ -889,7 +889,7 @@ impl Builder<'_, '_> {
         if self.facts.subst.is_some() {
             return;
         }
-        let Some(Ty::Struct(s, _)) = self.types.get(&addr(of)) else {
+        let Some(Ty::Struct(s, _)) = self.checker.expr_type(addr(of)) else {
             return;
         };
         let defs = self.checker.defs;
@@ -1104,8 +1104,8 @@ impl Builder<'_, '_> {
     fn size_most(&self, of: &Expr) -> Option<i128> {
         // The type of what the size is read from is known where it was checked.
         if self
-            .types
-            .get(&addr(of))
+            .checker
+            .expr_type(addr(of))
             .is_some_and(|t| self.checker.defs.is_sized(t))
         {
             return Some(MAX_SIZE);
@@ -1234,7 +1234,6 @@ impl<'a> Checker<'a> {
         Builder {
             checker: self,
             body,
-            types: &self.types,
             facts,
             goal,
             overflow: false,
@@ -1332,7 +1331,7 @@ impl<'a> Checker<'a> {
             Expr::Field { .. }
                 if exact
                     && facts.subst.is_none()
-                    && self.types.get(&addr(cond)) == Some(&self.defs.bool_ty()) =>
+                    && self.expr_type(addr(cond)) == Some(&self.defs.bool_ty()) =>
             {
                 let path = self.builder(body, facts, false).path(cond)?;
                 let id = facts.id(Key::Field(path, 0, 1));
@@ -1397,8 +1396,8 @@ impl<'a> Checker<'a> {
                 }
                 if exact && facts.subst.is_none() {
                     let bool_ty = self.defs.bool_ty();
-                    if self.types.get(&addr(a)) == Some(&bool_ty)
-                        && self.types.get(&addr(b)) == Some(&bool_ty)
+                    if self.expr_type(addr(a)) == Some(&bool_ty)
+                        && self.expr_type(addr(b)) == Some(&bool_ty)
                     {
                         let lt = self.said_in(body, facts, a, true, true)?;
                         let lf = self.said_in(body, facts, a, false, true)?;
@@ -1561,7 +1560,7 @@ impl<'a> Checker<'a> {
                     let (_, ty) = body.names.iter().rev().find(|(n, _)| n == name)?;
                     (name.clone(), ty.clone())
                 }
-                (e, None) => (written_expr(e), self.types.get(&addr(e))?.clone()),
+                (e, None) => (written_expr(e), self.expr_type(addr(e))?.clone()),
             };
             super::unify(&sig.params[*place].1, &ty, &mut sol);
             if matches!(ty, Ty::Int(_)) {
@@ -1816,7 +1815,7 @@ impl<'a> Checker<'a> {
         // The body of a predicate is read where it is called, so what is
         // known of its types is what its parameters are.
         let reading = facts.subst.is_some();
-        let int = |e: &Expr| match self.types.get(&addr(e)) {
+        let int = |e: &Expr| match self.expr_type(addr(e)) {
             Some(t) => matches!(t, Ty::Int(_)),
             None => reading,
         };
@@ -3500,7 +3499,7 @@ impl<'a> Checker<'a> {
             let (name, ty) = &sig.params[place];
             // A parameter whose type is a type parameter is what the argument is.
             let ty = &match ty {
-                Ty::Param(_) => (self.types.get(&addr(arg)).cloned()).unwrap_or(ty.clone()),
+                Ty::Param(_) => (self.expr_type(addr(arg)).cloned()).unwrap_or(ty.clone()),
                 ty => ty.clone(),
             };
             given.insert(name.clone(), (written_expr(arg), ty.clone()));
@@ -4026,7 +4025,7 @@ impl<'a> Checker<'a> {
                 Some((c.callee.as_str(), c.args.first().map(|a| &a.value)))
             }
             Expr::Field { of, name, .. }
-                if !self.types.contains_key(&addr(of.as_ref()))
+                if self.expr_type(addr(of.as_ref())).is_none()
                     && let Expr::Name { name: q, pos } = of.as_ref()
                     && !body.names.iter().any(|(n, _)| n == q)
                     && self.defs.enum_at(*pos, q) == Some(enum_id) =>
@@ -5101,7 +5100,7 @@ impl<'a> Checker<'a> {
         let mut sums = HashMap::new();
         for (name, arg) in args {
             let list = matches!(
-                self.types.get(&addr(*arg)),
+                self.expr_type(addr(*arg)),
                 Some(Ty::List(_) | Ty::Slice(_) | Ty::Text)
             );
             let mut builder = self.builder(body, &mut facts, true);
@@ -5586,7 +5585,7 @@ impl<'a> Checker<'a> {
                         ok = false;
                         break;
                     }
-                    let ty = self.types.get(&addr(value)).cloned().unwrap_or(Ty::Unknown);
+                    let ty = self.expr_type(addr(value)).cloned().unwrap_or(Ty::Unknown);
                     body.names.push((name.clone(), ty));
                     if *var {
                         body.vars.push(name.clone());
@@ -5600,7 +5599,7 @@ impl<'a> Checker<'a> {
                         break;
                     }
                     let (Pattern::Tuple { items, .. }, Some(Ty::Tuple(tys))) =
-                        (pattern, self.types.get(&addr(value)).cloned())
+                        (pattern, self.expr_type(addr(value)).cloned())
                     else {
                         ok = false;
                         break;
@@ -5715,7 +5714,7 @@ impl<'a> Checker<'a> {
                     let outer_names = body.names.len();
                     let outer_ok = ok_names.len();
                     let mark = body.facts.mark();
-                    let ty = self.types.get(&addr(&m.of)).cloned().unwrap_or(Ty::Unknown);
+                    let ty = self.expr_type(addr(&m.of)).cloned().unwrap_or(Ty::Unknown);
                     body.names.push((name.clone(), ty));
                     self.bind_property_value(body, &m.of, ok_names);
                     let ok = self.prove_property_block(body, &arm.body, ok_names);
@@ -5724,7 +5723,7 @@ impl<'a> Checker<'a> {
                     body.facts.reset(&mark);
                     return ok;
                 }
-                if self.types.get(&addr(&m.of)) == Some(&self.defs.bool_ty()) {
+                if self.expr_type(addr(&m.of)) == Some(&self.defs.bool_ty()) {
                     let mut saw_true = false;
                     let mut saw_false = false;
                     for arm in &m.arms {
