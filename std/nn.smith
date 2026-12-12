@@ -3,6 +3,7 @@ use std.bits (bit_and, shift_right)
 use std.float (cos, exp, ln, sqrt)
 use std.list (push)
 use std.random (Key, Words, bits, split, threefry)
+use std.text (starts_with)
 
 // A fully connected linear layer `y = weight @ x + bias`.
 pub struct Linear[i: Nat, o: Nat] {
@@ -87,11 +88,337 @@ pub fn layer_norm[d: Pos](n: Norm[d], x: [d]f32) -> [d]f32 {
   for c { n.gain[c] * (x[c] - mu) * inv_std + n.bias[c] }
 }
 
-// Applies root-mean-square normalization with epsilon `1e-5`.
-pub fn rms_norm[d: Pos](gain: [d]f32, x: [d]f32) -> [d]f32 {
-  ms = mean(for c { x[c] * x[c] })
-  inv_rms = 1.0 / sqrt(ms + 0.00001)
-  for c { gain[c] * x[c] * inv_rms }
+// Learnable scale parameters for root-mean-square normalization.
+pub struct RMSNorm[d: Nat] {
+  pub weight: [d]f32
+}
+
+// Initializes an `RMSNorm[d]` layer with unit weights (`1.0`).
+pub fn rms_norm_init[d: Nat]() -> RMSNorm[d] {
+  RMSNorm(weight: for _ { 1.0 })
+}
+
+// Reciprocal square root helper for `rms_norm`.
+fn rms_inv_sqrt(x: f32) -> f32 {
+  1.0 / sqrt(x)
+}
+
+// Checks whether a monomorphized struct name matches `base` or `prefix...`.
+fn nn_is_struct_named(name: str, base: str, prefix: str) -> bool {
+  name == base or starts_with(name, prefix)
+}
+
+// Applies root-mean-square normalization over the last dimension of a 1D, 2D,
+// 3D, or N-D `f32` array (`x * weight / sqrt(mean(x^2) + eps)`).
+pub fn rms_norm[N, X](
+  norm: Code[N],
+  x: Code[X];
+  eps: f32 = 0.00001,
+) -> Code[X] {
+  nc = __code_cast(norm)
+  xc = __code_cast(x)
+  ec = __code_lit_float("{eps}")
+  n_ty = __code_type(nc)
+  x_ty = __code_type(xc)
+
+  if __code_type_kind(n_ty) != "struct" or not nn_is_struct_named(__code_type_name(n_ty), "RMSNorm", "RMSNorm#") {
+    return __code_cast(__code_error("`rms_norm`: first argument must be `RMSNorm[d]`"))
+  }
+  fields = __code_type_fields(n_ty)
+  if fields.size != 1 {
+    return __code_cast(__code_error("`rms_norm`: `RMSNorm[d]` must have a `weight` field"))
+  }
+  (_, w_ty) = fields[0]
+  if __code_type_kind(w_ty) != "array" {
+    return __code_cast(__code_error("`rms_norm`: `weight` must be `[d]f32`"))
+  }
+  w_dims = __code_type_dims(w_ty)
+  w_elem = __code_type_elem(w_ty)
+  if w_dims.size != 1 or __code_type_kind(w_elem) != "f32" or w_dims[0] == 0 {
+    return __code_cast(__code_error("`rms_norm`: `weight` must be `[d]f32` with positive `d`"))
+  }
+  dim = w_dims[0]
+
+  x_kind = __code_type_kind(x_ty)
+  if x_kind != "array" and x_kind != "matrix" {
+    return __code_cast(__code_error("`rms_norm`: `x` must be a fixed-size `f32` array"))
+  }
+  x_dims = __code_type_dims(x_ty)
+  x_elem = __code_type_elem(x_ty)
+  if x_dims.size == 0 or __code_type_kind(x_elem) != "f32" {
+    return __code_cast(__code_error("`rms_norm`: `x` elements must be `f32`"))
+  }
+  loop m in 0..x_dims.size {
+    if x_dims[m] == 0 {
+      return __code_cast(__code_error("`rms_norm`: all `x` dimensions must be positive"))
+    }
+  }
+  rank = x_dims.size
+  if x_dims[rank - 1] != dim {
+    return __code_cast(__code_error("`rms_norm`: last dimension of `x` does not match `RMSNorm` dimension"))
+  }
+
+  mut gen = EmaGen(next_tmp: 0, binds: [])
+  nname = ema_fresh_name(mut gen, nc)
+  xname = ema_fresh_name(mut gen, xc)
+  ename = ema_fresh_name(mut gen, ec)
+  wname = ema_fresh_name(mut gen, nc)
+  push(mut gen.binds, .single((nname, nc)))
+  push(mut gen.binds, .single((xname, xc)))
+  push(mut gen.binds, .typed((ename, "f32", ec)))
+  push(mut gen.binds, .single((wname, __code_field(__code_var(nname), "weight"))))
+
+  if rank == 1 {
+    c_name = ema_fresh_name(mut gen, xc)
+    mut c_idxs: List[str] = []
+    push(mut c_idxs, c_name)
+    x_c = __code_index(__code_var(xname), ema_idx_vars(c_idxs, xc))
+    sq_for = __code_for(c_idxs, __code_binop("*", x_c, x_c))
+    mut mean_args: List[Code[()]] = []
+    push(mut mean_args, sq_for)
+    ms_name = ema_fresh_name(mut gen, xc)
+    push(mut gen.binds, .typed((ms_name, "f32", __code_call(__code_var("mean"), mean_args))))
+
+    mut sqrt_args: List[Code[()]] = []
+    push(mut sqrt_args, __code_binop("+", __code_var(ms_name), __code_var(ename)))
+    inv_expr = __code_call(__code_cast(code { rms_inv_sqrt }), sqrt_args)
+    inv_name = ema_fresh_name(mut gen, xc)
+    push(mut gen.binds, .typed((inv_name, "f32", inv_expr)))
+
+    oc_name = ema_fresh_name(mut gen, xc)
+    mut oc_idxs: List[str] = []
+    push(mut oc_idxs, oc_name)
+    w_oc = __code_index(__code_var(wname), ema_idx_vars(oc_idxs, nc))
+    x_oc = __code_index(__code_var(xname), ema_idx_vars(oc_idxs, xc))
+    out_body = __code_binop("*", __code_binop("*", w_oc, x_oc), __code_var(inv_name))
+    out_name = ema_fresh_name(mut gen, xc)
+    push(mut gen.binds, .typed((out_name, x_ty, __code_for(oc_idxs, out_body))))
+    return __code_cast(ema_wrap_binds(gen.binds, __code_var(out_name)))
+  }
+
+  batch_rank = rank - 1
+  mut batch_dims: List[Nat] = []
+  loop m in 0..batch_rank {
+    push(mut batch_dims, x_dims[m])
+  }
+  inv_ty = __code_array_type(batch_dims, x_elem)
+
+  mut batch_idxs: List[str] = []
+  loop _ in 0..batch_rank {
+    bi = ema_fresh_name(mut gen, xc)
+    push(mut batch_idxs, bi)
+  }
+  c_name = ema_fresh_name(mut gen, xc)
+  mut c_idxs: List[str] = []
+  push(mut c_idxs, c_name)
+  mut x_red_idxs: List[Code[()]] = []
+  loop m in 0..batch_idxs.size {
+    push(mut x_red_idxs, __code_var(batch_idxs[m]))
+  }
+  push(mut x_red_idxs, __code_var(c_name))
+  x_bc = __code_index(__code_var(xname), x_red_idxs)
+  sq_for = __code_for(c_idxs, __code_binop("*", x_bc, x_bc))
+  mut mean_args: List[Code[()]] = []
+  push(mut mean_args, sq_for)
+  ms_code = __code_call(__code_var("mean"), mean_args)
+  mut sqrt_args: List[Code[()]] = []
+  push(mut sqrt_args, __code_binop("+", ms_code, __code_var(ename)))
+  inv_body = __code_call(__code_cast(code { rms_inv_sqrt }), sqrt_args)
+  inv_name = ema_fresh_name(mut gen, xc)
+  push(mut gen.binds, .typed((inv_name, inv_ty, __code_for(batch_idxs, inv_body))))
+
+  mut out_batch_idxs: List[str] = []
+  loop _ in 0..batch_rank {
+    obi = ema_fresh_name(mut gen, xc)
+    push(mut out_batch_idxs, obi)
+  }
+  oc_name = ema_fresh_name(mut gen, xc)
+  mut out_idxs: List[str] = []
+  loop m in 0..out_batch_idxs.size {
+    push(mut out_idxs, out_batch_idxs[m])
+  }
+  push(mut out_idxs, oc_name)
+
+  mut w_oc_idxs: List[Code[()]] = []
+  push(mut w_oc_idxs, __code_var(oc_name))
+  w_oc = __code_index(__code_var(wname), w_oc_idxs)
+  x_o = __code_index(__code_var(xname), ema_idx_vars(out_idxs, xc))
+  inv_o = __code_index(__code_var(inv_name), ema_idx_vars(out_batch_idxs, xc))
+  out_body = __code_binop("*", __code_binop("*", w_oc, x_o), inv_o)
+  out_name = ema_fresh_name(mut gen, xc)
+  push(mut gen.binds, .typed((out_name, x_ty, __code_for(out_idxs, out_body))))
+  __code_cast(ema_wrap_binds(gen.binds, __code_var(out_name)))
+}
+
+// A SwiGLU feed-forward block computing `down(silu(gate(x)) * up(x))`.
+pub struct SwiGLU[i: Nat, h: Nat] {
+  pub gate: Linear[i, h]
+  pub up: Linear[i, h]
+  pub down: Linear[h, i]
+}
+
+// Initializes a `SwiGLU[i, h]` block deterministically with Kaiming normal
+// linear projections and zero biases.
+pub fn swiglu_init[i: Pos, h: Pos](key: take Key) -> SwiGLU[i, h] {
+  (k_gate, k_rest) = split(take key)
+  (k_up, k_down) = split(take k_rest)
+  SwiGLU(
+    gate: init_linear(take k_gate),
+    up: init_linear(take k_up),
+    down: init_linear(take k_down),
+  )
+}
+
+fn nn_emit_linear_nd(
+  xname: str,
+  wname: str,
+  bname: str,
+  batch_rank: Nat,
+  out_ty: str,
+  gen: mut EmaGen,
+  ctx: Code[()],
+) -> str {
+  mut out_batch_idxs: List[str] = []
+  loop _ in 0..batch_rank {
+    obi = ema_fresh_name(mut gen, ctx)
+    push(mut out_batch_idxs, obi)
+  }
+  o_name = ema_fresh_name(mut gen, ctx)
+  mut out_idxs: List[str] = []
+  loop m in 0..out_batch_idxs.size {
+    push(mut out_idxs, out_batch_idxs[m])
+  }
+  push(mut out_idxs, o_name)
+
+  c_name = ema_fresh_name(mut gen, ctx)
+  mut c_idxs: List[str] = []
+  push(mut c_idxs, c_name)
+
+  mut x_idx_codes: List[Code[()]] = []
+  loop m in 0..out_batch_idxs.size {
+    push(mut x_idx_codes, __code_var(out_batch_idxs[m]))
+  }
+  push(mut x_idx_codes, __code_var(c_name))
+  mut w_idx_codes: List[Code[()]] = []
+  push(mut w_idx_codes, __code_var(o_name))
+  push(mut w_idx_codes, __code_var(c_name))
+  prod = __code_binop(
+    "*",
+    __code_index(__code_var(xname), x_idx_codes),
+    __code_index(__code_var(wname), w_idx_codes),
+  )
+  mut sum_args: List[Code[()]] = []
+  push(mut sum_args, __code_for(c_idxs, prod))
+  sum_code = __code_call(__code_var("sum"), sum_args)
+
+  mut b_idx_codes: List[Code[()]] = []
+  push(mut b_idx_codes, __code_var(o_name))
+  b_o = __code_index(__code_var(bname), b_idx_codes)
+  out_body = __code_binop("+", sum_code, b_o)
+
+  res_name = ema_fresh_name(mut gen, ctx)
+  push(mut gen.binds, .typed((res_name, out_ty, __code_for(out_idxs, out_body))))
+  res_name
+}
+
+// Applies a `SwiGLU[i, h]` block (`down(silu(gate(x)) * up(x))`) over the last
+// dimension of a 1D, 2D, 3D, or N-D `f32` array.
+pub fn swiglu[B, X](
+  block: Code[B],
+  x: Code[X],
+) -> Code[X] {
+  bc = __code_cast(block)
+  xc = __code_cast(x)
+  b_ty = __code_type(bc)
+  x_ty = __code_type(xc)
+
+  if __code_type_kind(b_ty) != "struct" or not nn_is_struct_named(__code_type_name(b_ty), "SwiGLU", "SwiGLU#") {
+    return __code_cast(__code_error("`swiglu`: first argument must be `SwiGLU[i, h]`"))
+  }
+  fields = __code_type_fields(b_ty)
+  if fields.size != 3 {
+    return __code_cast(__code_error("`swiglu`: `SwiGLU[i, h]` must have `gate`, `up`, and `down` fields"))
+  }
+  (_, gate_ty) = fields[0]
+  if __code_type_kind(gate_ty) != "struct" or not nn_is_struct_named(__code_type_name(gate_ty), "Linear", "Linear#") {
+    return __code_cast(__code_error("`swiglu`: `gate` must be `Linear[i, h]`"))
+  }
+  gate_fields = __code_type_fields(gate_ty)
+  if gate_fields.size != 2 {
+    return __code_cast(__code_error("`swiglu`: `Linear` must have `weight` and `bias` fields"))
+  }
+  (_, gw_ty) = gate_fields[0]
+  gw_dims = __code_type_dims(gw_ty)
+  if gw_dims.size != 2 or gw_dims[0] == 0 or gw_dims[1] == 0 {
+    return __code_cast(__code_error("`swiglu`: `gate.weight` must be `[h, i]f32` with positive dimensions"))
+  }
+  hidden_dim = gw_dims[0]
+  in_dim = gw_dims[1]
+
+  x_kind = __code_type_kind(x_ty)
+  if x_kind != "array" and x_kind != "matrix" {
+    return __code_cast(__code_error("`swiglu`: `x` must be a fixed-size `f32` array"))
+  }
+  x_dims = __code_type_dims(x_ty)
+  x_elem = __code_type_elem(x_ty)
+  if x_dims.size == 0 or __code_type_kind(x_elem) != "f32" {
+    return __code_cast(__code_error("`swiglu`: `x` elements must be `f32`"))
+  }
+  loop m in 0..x_dims.size {
+    if x_dims[m] == 0 {
+      return __code_cast(__code_error("`swiglu`: all `x` dimensions must be positive"))
+    }
+  }
+  rank = x_dims.size
+  if x_dims[rank - 1] != in_dim {
+    return __code_cast(__code_error("`swiglu`: last dimension of `x` does not match `SwiGLU` input dimension"))
+  }
+
+  batch_rank = rank - 1
+  mut hid_dims: List[Nat] = []
+  loop m in 0..batch_rank {
+    push(mut hid_dims, x_dims[m])
+  }
+  push(mut hid_dims, hidden_dim)
+  hid_ty = __code_array_type(hid_dims, x_elem)
+
+  mut gen = EmaGen(next_tmp: 0, binds: [])
+  bname = ema_fresh_name(mut gen, bc)
+  xname = ema_fresh_name(mut gen, xc)
+  gwname = ema_fresh_name(mut gen, bc)
+  gbname = ema_fresh_name(mut gen, bc)
+  uwname = ema_fresh_name(mut gen, bc)
+  ubname = ema_fresh_name(mut gen, bc)
+  dwname = ema_fresh_name(mut gen, bc)
+  dbname = ema_fresh_name(mut gen, bc)
+  push(mut gen.binds, .single((bname, bc)))
+  push(mut gen.binds, .single((xname, xc)))
+  push(mut gen.binds, .single((gwname, __code_field(__code_field(__code_var(bname), "gate"), "weight"))))
+  push(mut gen.binds, .single((gbname, __code_field(__code_field(__code_var(bname), "gate"), "bias"))))
+  push(mut gen.binds, .single((uwname, __code_field(__code_field(__code_var(bname), "up"), "weight"))))
+  push(mut gen.binds, .single((ubname, __code_field(__code_field(__code_var(bname), "up"), "bias"))))
+  push(mut gen.binds, .single((dwname, __code_field(__code_field(__code_var(bname), "down"), "weight"))))
+  push(mut gen.binds, .single((dbname, __code_field(__code_field(__code_var(bname), "down"), "bias"))))
+
+  gate_pre = nn_emit_linear_nd(xname, gwname, gbname, batch_rank, hid_ty, mut gen, xc)
+  up_pre = nn_emit_linear_nd(xname, uwname, ubname, batch_rank, hid_ty, mut gen, xc)
+
+  mut hid_idxs: List[str] = []
+  loop _ in 0..rank {
+    hi = ema_fresh_name(mut gen, xc)
+    push(mut hid_idxs, hi)
+  }
+  g_el = __code_index(__code_var(gate_pre), ema_idx_vars(hid_idxs, xc))
+  u_el = __code_index(__code_var(up_pre), ema_idx_vars(hid_idxs, xc))
+  mut silu_args: List[Code[()]] = []
+  push(mut silu_args, g_el)
+  silu_g = __code_call(__code_cast(code { silu }), silu_args)
+  hid_body = __code_binop("*", silu_g, u_el)
+  hid_name = ema_fresh_name(mut gen, xc)
+  push(mut gen.binds, .typed((hid_name, hid_ty, __code_for(hid_idxs, hid_body))))
+
+  out_name = nn_emit_linear_nd(hid_name, dwname, dbname, batch_rank, x_ty, mut gen, xc)
+  __code_cast(ema_wrap_binds(gen.binds, __code_var(out_name)))
 }
 
 // Rectified linear unit activation.
@@ -120,6 +447,13 @@ impl Differentiable[sigmoid] {
 // Sigmoid linear unit (Swish) activation.
 pub fn silu(x: f32) -> f32 {
   x * sigmoid(x)
+}
+
+impl Differentiable[silu] {
+  fn backward(args: Args, d: f32) -> Args {
+    s = sigmoid(args.x)
+    Args(x: d * s * (1.0 + args.x * (1.0 - s)))
+  }
 }
 
 // Hyperbolic tangent activation, written in a branch-stable form.

@@ -135,6 +135,7 @@ fn nn_norm_activations_and_losses_forward_and_grad() {
 use std.console (Console, print)
 use std.nn (
   Norm,
+  RMSNorm,
   cross_entropy,
   gelu,
   init_norm,
@@ -143,6 +144,7 @@ use std.nn (
   one_hot,
   relu,
   rms_norm,
+  rms_norm_init,
   sigmoid,
   silu,
   softmax,
@@ -160,8 +162,8 @@ fn ln_obj(x: [3]f32) -> f32 {
 }
 
 fn rms_obj(x: [3]f32) -> f32 {
-  g: [3]f32 = [1.0, 1.0, 1.0]
-  y = rms_norm(g, x)
+  n: RMSNorm[3] = rms_norm_init()
+  y = rms_norm(n, x)
   y[0] * 1.0 + y[1] * 2.0 + y[2] * 3.0
 }
 

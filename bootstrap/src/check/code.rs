@@ -4331,12 +4331,21 @@ impl<'a> Evaluator<'a> {
                         piped: None,
                     });
                 }
+                let callee = if !sname.contains('@')
+                    && self.defs.types.get_in(module_of(pos), &sname).is_none()
+                    && let Some(s) = self.defs.file.structs.iter().find(|s| s.name == sname)
+                    && let Some(home_mod) = self.defs.resolution.modules.get(&module_of(s.pos))
+                {
+                    format!("{sname}@{}", home_mod.name)
+                } else {
+                    sname
+                };
                 Ok(Val::Code(CodeVal::from_expr(
                     Expr::Call(Call {
                         through: None,
                         type_args: Vec::new(),
                         qualifier: None,
-                        callee: sname,
+                        callee,
                         name_pos: pos,
                         args,
                         pos,
