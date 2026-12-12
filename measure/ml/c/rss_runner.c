@@ -2,6 +2,7 @@
  * via wait4() + clock_gettime(CLOCK_MONOTONIC). Works on both Linux and macOS
  * without depending on /usr/bin/time.
  */
+#define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE
 #include <errno.h>

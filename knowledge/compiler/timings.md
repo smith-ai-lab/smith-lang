@@ -118,7 +118,7 @@ Workloads:
 - `gemm_f32`: `[128, 128] @ [128, 128]` `f32` matrix multiplication (`4,194,304` FLOPs/step).
 - `gemm_f16`: `[128, 128] @ [128, 128]` with IEEE 754 `f16` storage (`std.gpu.HalfBuffer`) and `f32` accumulation (`4,194,304` FLOPs/step).
 - `transformer_titans`: `T=2, D=2, H=1 (dh=2), FFN=2` (`RMSNorm` + causal RoPE `Attention` + `SwiGLU`) + `Titans[2, 2]` + `autodiff.grad` + `optim.muon_step` (`ns_steps=3`). Larger `SwiGLU` / `Attention` dimensions (`D >= 4`) currently exceed the `std.autodiff.grad` compile-time evaluation step limit.
-- `pc_settle`: `PcNet[64, 64, 32]` `pc.settle_until` (`max_steps=20, tol=0.0001`) + local `pc.updates` + `optim.sgd_step`.
+- `pc_settle`: `PcNet[64, 64, 32]` `pc.settle_until` (`max_steps=20, tol=0.0001`) + local `pc.updates` + `optim.sgd_step` over deterministic per-step `(input, target)` samples (20.00 settle iterations/step across all backends).
 
 | Benchmark | Backend | ms / step | GFLOP / s | Peak RSS | Executable size |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -130,9 +130,9 @@ Workloads:
 | `transformer_titans` | `smith_cpu` | 1.100 | - | < 1 MB (0 KB) | 119,005 B |
 | `transformer_titans` | `smith_gpu` | 2.720 | - | 100.78 MB (103,196 KB) | 137,532 B |
 | `transformer_titans` | `c_o3` | 0.002 | - | 640 KB | 37,424 B |
-| `pc_settle` | `smith_cpu` | 24.920 | - | 1.88 MB (1,920 KB) | 1,693,283 B |
-| `pc_settle` | `smith_gpu` | 24.880 | - | 72.99 MB (74,744 KB) | 1,693,283 B |
-| `pc_settle` | `c_o3` | 0.014 | - | 768 KB | 20,520 B |
+| `pc_settle` | `smith_cpu` | 23.820 | - | 1.88 MB (1,920 KB) | 1,696,536 B |
+| `pc_settle` | `smith_gpu` | 24.360 | - | 72.39 MB (74,128 KB) | 1,696,536 B |
+| `pc_settle` | `c_o3` | 0.139 | - | 768 KB | 20,520 B |
 
 Notes:
 - On hosts where a GPU runtime library (`libvulkan.so.1` on Linux or Metal on macOS) is detected, `smith_gpu` executes via `smith run` so the GPU runtime attaches on `GPU_FD`; its Peak RSS therefore includes the `smith` compiler and runtime host process, whereas `smith_cpu` and `c_o3` run standalone binaries. On this headless Linux VM without a hardware GPU, `smith_gpu` falls back to CPU execution.
