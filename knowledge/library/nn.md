@@ -14,7 +14,7 @@ built:
 
 # Neural networks
 
-The module `std.nn` holds fixed-size, effect-free neural network layers, initialization functions, activations, and losses. Because every type has a fixed size and carries no `Alloc` or device tags, the same model code runs on the CPU and inside [`with device(gpu)`](../language/devices.md) or [`std.gpu.Buffer`](gpu.md), and differentiates cleanly under [`std.autodiff`](autodiff.md).
+The module `std.nn` holds fixed-size, effect-free neural network layers, initialization functions, activations, and losses. Because every type has a fixed size and carries no `Alloc` or device tags, the same model code runs on the CPU and inside [`with device(gpu)`](../language/devices.md) or [`std.gpu.Buffer`](gpu.md), and differentiates cleanly under [`std.autodiff`](autodiff.md). Specialized neural-network submodules live alongside it under `std.nn`: [`std.nn.memory`](nn-memory.md), [`std.nn.pc`](pc.md), [`std.nn.ssm`](ssm.md), and [`std.nn.evo`](evo.md).
 
 ## Linear layers
 

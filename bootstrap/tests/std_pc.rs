@@ -1,4 +1,4 @@
-//! Tests for `std.pc` (Hebbian/Oja local synaptic rules, continuous Incremental
+//! Tests for `std.nn.pc` (Hebbian/Oja local synaptic rules, continuous Incremental
 //! Predictive Coding `tick`, settle-then-update `infer` + `updates` composable
 //! with `std.optim`, and `with device(gpu)` / `std.gpu.Buffer` compatibility).
 
@@ -69,7 +69,7 @@ fn pc_hebbian_and_oja_converge_to_principal_direction() {
     let source = r#"use std.console (Console, print)
 use std.float (sqrt)
 use std.nn (Linear, linear)
-use std.pc (hebbian, hebbian_step, oja, oja_step)
+use std.nn.pc (hebbian, hebbian_step, oja, oja_step)
 
 fn main() <Console, Alloc> {
   // Exact formula checks for hebbian and oja.
@@ -135,7 +135,7 @@ fn main() <Console, Alloc> {
 
 fn pc_infer_reduces_total_energy_monotonically() {
     let source = r#"use std.console (Console, print)
-use std.pc (PcNet, infer, init_pc_net, total_energy)
+use std.nn.pc (PcNet, infer, init_pc_net, total_energy)
 use std.random (seeded)
 
 fn main() <Console, Alloc> {
@@ -170,7 +170,7 @@ fn main() <Console, Alloc> {
 fn pc_continuous_ipc_tick_learns_online_without_backprop() {
     let source = r#"use std.console (Console, print)
 use std.nn (mse)
-use std.pc (PcNet, forward, init_pc_net, init_state, tick, total_energy)
+use std.nn.pc (PcNet, forward, init_pc_net, init_state, tick, total_energy)
 use std.random (seeded)
 
 fn dataset_loss(m: PcNet[2, 4, 1]) -> f32 {
@@ -248,7 +248,7 @@ fn pc_settle_then_update_with_optim_learns_without_backprop() {
     let source = r#"use std.console (Console, print)
 use std.nn (mse)
 use std.optim (adam_update, init_adam, sgd_step)
-use std.pc (PcNet, forward, infer, init_pc_net, updates)
+use std.nn.pc (PcNet, forward, infer, init_pc_net, updates)
 use std.random (seeded)
 
 fn dataset_loss(m: PcNet[2, 4, 1]) -> f32 {
@@ -328,7 +328,7 @@ fn pc_typechecks_and_runs_in_gpu_device_scope_and_buffer() {
 use std.gpu
 use std.nn (Linear, linear)
 use std.optim (sgd_step)
-use std.pc (PcNet, PcState, infer, init_pc_net, init_state, oja, oja_step, tick, updates)
+use std.nn.pc (PcNet, PcState, infer, init_pc_net, init_state, oja, oja_step, tick, updates)
 use std.random (seeded)
 
 fn run_pc_in_device(seed: u64) -> f32 <Gpu> {

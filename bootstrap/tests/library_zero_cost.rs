@@ -92,5 +92,11 @@ fn unimported_library_modules_cost_nothing_for_hello() {
 fn nested_and_top_level_std_modules_are_looked_up_by_name() {
     assert!(!library_text("console").is_empty());
     assert!(!library_text("nn.memory").is_empty());
+    assert!(!library_text("nn.pc").is_empty());
+    assert!(!library_text("nn.ssm").is_empty());
+    assert!(!library_text("nn.evo").is_empty());
+    assert_eq!(library_text("pc"), "");
+    assert_eq!(library_text("ssm"), "");
+    assert_eq!(library_text("evo"), "");
     assert_eq!(library_text("definitely_not_a_std_module"), "");
 }

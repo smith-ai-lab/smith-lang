@@ -1,4 +1,4 @@
-//! Tests for `std.evo`: whole-struct crossover (`crossover_lerp`,
+//! Tests for `std.nn.evo`: whole-struct crossover (`crossover_lerp`,
 //! `crossover_uniform`) and Gaussian `mutate` via `Code[T]`, Git Re-Basin
 //! neuron alignment (`align_neurons`, `permute_rows`, `permute_vec`,
 //! `permute_cols`), and deterministic selection (`tournament_select`,
@@ -69,7 +69,7 @@ fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
 
 fn evo_crossover_lerp_nested_struct() {
     let source = r#"use std.console (Console, print)
-use std.evo
+use std.nn.evo
 use std.nn (Linear, init_linear)
 use std.random (seeded, split)
 
@@ -143,7 +143,7 @@ fn main() <Console, Alloc> {
 
 fn evo_crossover_uniform_parent_membership_and_determinism() {
     let source = r#"use std.console (Console, print)
-use std.evo
+use std.nn.evo
 use std.nn (Linear, init_linear)
 use std.random (seeded, split)
 
@@ -216,7 +216,7 @@ fn main() <Console, Alloc> {
 
 fn evo_mutate_identity_perturbation_and_determinism() {
     let source = r#"use std.console (Console, print)
-use std.evo
+use std.nn.evo
 use std.nn (Linear, init_linear)
 use std.random (seeded, split)
 
@@ -295,7 +295,7 @@ fn main() <Console, Alloc> {
 
 fn evo_align_neurons_recovers_permutation_and_midpoint_interpolation() {
     let source = r#"use std.console (Console, print)
-use std.evo
+use std.nn.evo
 use std.nn (Linear, apply, init_linear, mse, relu)
 use std.random (seeded, split)
 
@@ -394,7 +394,7 @@ fn main() <Console, Alloc> {
 
 fn evo_selection_and_end_to_end_evolution_loop() {
     let source = r#"use std.console (Console, print)
-use std.evo
+use std.nn.evo
 use std.nn (Linear, apply, init_linear, mse, relu)
 use std.random (seeded, split)
 

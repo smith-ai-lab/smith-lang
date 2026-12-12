@@ -1,7 +1,7 @@
 ---
 type: specification
 title: Evolutionary meta-learning
-description: std.evo, with whole-struct crossover and Gaussian mutation over Code[T], Git Re-Basin neuron alignment, and deterministic tournament and elitist selection.
+description: std.nn.evo, with whole-struct crossover and Gaussian mutation over Code[T], Git Re-Basin neuron alignment, and deterministic tournament and elitist selection.
 status: built
 built:
   - "Whole-struct `crossover_lerp[M]`, `crossover_uniform[M]`, and `mutate[M]` via `Code[T]` over `f32` scalars, fixed-size arrays/matrices, tuples, and structs"
@@ -11,7 +11,7 @@ built:
 
 # Evolutionary meta-learning
 
-The module `std.evo` holds pure, fixed-size primitives for evolving populations of models: whole-struct weight recombination and Gaussian mutation, Git Re-Basin neuron alignment, and tournament / elitist selection. Every operation is deterministic given a [`std.random.Key`](random.md) and carries no `Alloc` effect.
+The module `std.nn.evo` holds pure, fixed-size primitives for evolving populations of models: whole-struct weight recombination and Gaussian mutation, Git Re-Basin neuron alignment, and tournament / elitist selection. Every operation is deterministic given a [`std.random.Key`](random.md) and carries no `Alloc` effect. Importing `use std.nn.evo` binds the default local qualifier `evo`.
 
 ## Whole-struct recombination and mutation
 
@@ -22,7 +22,7 @@ The module `std.evo` holds pure, fixed-size primitives for evolving populations 
 - `mutate(model, rate, scale, key)` perturbs each `f32` element with probability `rate` by adding zero-mean Gaussian noise with standard deviation `scale` (Box-Muller transform from `std.random.threefry`).
 
 ```
-use std.evo
+use std.nn.evo
 use std.nn (Linear, init_linear)
 use std.random (seeded, split)
 
