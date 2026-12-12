@@ -841,7 +841,7 @@ fn main() <Console, Alloc> {
 fn optim_muon_step_on_nested_model_struct() {
     let source = r#"use std.console (Console, print)
 use std.float (sqrt)
-use std.nn (Linear, Norm, init_norm, rms_norm)
+use std.nn (Linear, Norm, init_norm)
 use std.optim
 
 struct NestedModel {
@@ -881,7 +881,6 @@ fn main() <Console, Alloc> {
     rms_gain: [-0.5, 0.5, -0.25],
     scale: -1.0,
   )
-  _ = rms_norm(m.rms_gain, [1.0, 2.0, 3.0])
 
   // Step 1 with weight_decay=0.01, lr=0.05, momentum=0.9, adam_lr=0.1
   opt0: optim.Muon[NestedModel] = optim.muon_init(m, 0.05, 0.9, 0.01, adam_lr: 0.1)
