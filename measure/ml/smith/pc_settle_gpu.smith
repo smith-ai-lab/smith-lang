@@ -1,0 +1,53 @@
+// Benchmark 3 (GPU): Predictive Coding settle_until + local weight update step
+// inside `with device(gpu)`.
+// Hierarchy: PcNet[64, 64, 32], max_steps=20, tol=0.0001.
+use std.console (Console, print)
+use std.nn.pc (PcNet, init_pc_net, init_state, settle_until, updates)
+use std.optim (sgd_step)
+use std.random (seeded)
+use std.time (Time, between, milliseconds, now)
+
+fn pc_step_gpu(
+  model: PcNet[64, 64, 32],
+  input: [64]f32,
+  target: [32]f32,
+) -> (PcNet[64, 64, 32], f32) <Gpu> {
+  with device(gpu)
+  state = init_state(model, input)
+  settled = settle_until(model, state, input, target, state_lr: 0.1, tol: 0.0001, max_steps: 20)
+  g = updates(model, settled.state, input, target)
+  next_model = sgd_step(model, g, 0.01)
+  (next_model, settled.energy)
+}
+
+fn main() <Gpu, Console, Time, Alloc> {
+  mut model: PcNet[64, 64, 32] = init_pc_net(seeded(7))
+  input: [64]f32 = for i {
+    v: f32 = float((i * 17 + 5) % 41)
+    (v - 20.0) * 0.04
+  }
+  target: [32]f32 = for i {
+    v: f32 = float((i * 13 + 3) % 29)
+    (v - 14.0) * 0.05
+  }
+
+  // Warmup
+  (m0, e0) = pc_step_gpu(model, input, target)
+  model = m0
+  mut acc: f32 = e0
+
+  steps: Nat = 50
+  t0 = now()
+  loop _ in 0..steps {
+    (nm, e) = pc_step_gpu(model, input, target)
+    model = nm
+    acc = acc + e
+  }
+  t1 = now()
+
+  elapsed_ms = match between(t0, t1) {
+    .some(d) { milliseconds(d) }
+    .none { 0 }
+  }
+  print("RESULT benchmark=pc_settle backend=smith_gpu steps={steps} elapsed_ms={elapsed_ms} flops_per_step=0 checksum={acc}")
+}
