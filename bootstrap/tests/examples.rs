@@ -281,6 +281,10 @@ fn example_continual_world() {
         "test_bounded_and_smooth_frames",
         "test_action_sensitivity",
         "test_rule_shift_and_return",
+        "test_encoder_finite_nonzero_latents",
+        "test_encoder_vicreg_ema_training_non_collapse",
+        "test_encoder_cpu_gpu_parity",
+        "test_encoder_safetensors_roundtrip",
     ] {
         assert!(
             test_out.contains(&format!("passed main_test.smith {name}")),
