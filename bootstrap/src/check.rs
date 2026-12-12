@@ -4950,7 +4950,8 @@ fn run_checker_with<'a>(
         }
     }
     if let Some(cache) = body_cache {
-        let base = CachedBody::take_from(&mut checker);
+        let mut base = CachedBody::take_from(&mut checker);
+        checker.base_types = std::mem::take(&mut base.types);
         let mut active_templates = Vec::new();
         for &item in reached {
             match item {
@@ -4984,6 +4985,7 @@ fn run_checker_with<'a>(
                 Item::Impl(_) | Item::Struct(_) | Item::Enum(_) | Item::Trait(_) => {}
             }
         }
+        base.types = std::mem::take(&mut checker.base_types);
         base.move_all_into(&mut checker);
         if run_final_checks {
             for &t in &active_templates {
@@ -9929,6 +9931,7 @@ impl<'a> Checker<'a> {
             using: None,
             probing: false,
             types: HashMap::new(),
+            base_types: HashMap::new(),
             drops: ownership::Drops::default(),
             widened: HashMap::new(),
             wrapped: HashMap::new(),
@@ -9985,6 +9988,14 @@ impl<'a> Checker<'a> {
             circles: Vec::new(),
         }
     }
+
+    /// Returns the checked type of an expression by AST address, falling back
+    /// to `base_types` (contract and default expression types populated before
+    /// per-body splice caching).
+    #[inline]
+    pub(super) fn expr_type(&self, key: usize) -> Option<&Ty> {
+        self.types.get(&key).or_else(|| self.base_types.get(&key))
+    }
 }
 
 struct Checker<'a> {
@@ -10024,6 +10035,10 @@ struct Checker<'a> {
     probing: bool,
     /// The type of each expression checked, by its address.
     types: HashMap<usize, Ty>,
+    /// Expression types checked before per-body splice caching (contracts and
+    /// defaults), kept readable while checking bodies without duplicating them
+    /// in every `CachedBody`.
+    base_types: HashMap<usize, Ty>,
     /// Where the values that may hold a child task are dropped.
     drops: ownership::Drops,
     /// The expressions that give a range where a wider one is needed, by
