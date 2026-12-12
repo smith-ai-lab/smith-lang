@@ -5,7 +5,8 @@ description: std.nn, with fixed-size Linear and Norm layers, deterministic initi
 status: built
 built:
   - "`Linear[i: Nat, o: Nat]`, `linear`, `apply`, `init_linear` (Kaiming normal), and `init_linear_xavier` (Xavier/Glorot normal) using `std.random.Key`"
-  - "`Norm[d: Nat]`, `init_norm`, `layer_norm`, and `rms_norm`"
+  - "`Norm[d: Nat]`, `init_norm`, `layer_norm`, `RMSNorm[d: Nat]`, `rms_norm_init`, and N-D `rms_norm`"
+  - "`SwiGLU[i: Nat, h: Nat]`, `swiglu_init`, and N-D `swiglu`"
   - "Activations `relu`, `sigmoid`, `silu`, `tanh`, `gelu`, `softmax`, and `log_softmax`"
   - "Losses `mse`, `cross_entropy`, `one_hot`, `variance_loss`, `covariance_loss`, and `vicreg_loss`"
   - "Whole-struct exponential moving average `ema_update[M]` via `Code[T]` for JEPA/V-JEPA target encoders"
@@ -36,9 +37,13 @@ fn forward[i: Nat, h: Nat, o: Nat](m: Mlp[i, h, o], x: [i]f32) -> [o]f32 {
 }
 ```
 
-## Normalization
+## Normalization and feed-forward blocks
 
-`Norm[d: Nat]` holds learnable `gain: [d]f32` and `bias: [d]f32` vectors, initialized to ones and zeros by `init_norm()`. `layer_norm` normalizes a `[d]f32` vector by its mean and variance (`eps = 1e-5`); `rms_norm` normalizes by its root mean square using a `gain: [d]f32` vector.
+`Norm[d: Nat]` holds learnable `gain: [d]f32` and `bias: [d]f32` vectors, initialized to ones and zeros by `init_norm()`. `layer_norm` normalizes a `[d]f32` vector by its mean and variance (`eps = 1e-5`).
+
+`RMSNorm[d: Nat]` holds a learnable `weight: [d]f32` vector initialized to all `1.0` by `rms_norm_init()`. `rms_norm(norm, x; eps)` normalizes over the last dimension of any 1D, 2D, 3D, or N-D `f32` array (`x * weight / sqrt(mean(x^2) + eps)`, defaulting to `eps = 1e-5`).
+
+`SwiGLU[i: Nat, h: Nat]` holds three `Linear` projections (`gate: Linear[i, h]`, `up: Linear[i, h]`, and `down: Linear[h, i]`), initialized deterministically by `swiglu_init(take key)`. `swiglu(block, x)` applies `down(silu(gate(x)) * up(x))` over the last dimension of any 1D, 2D, 3D, or N-D `f32` array. Both `RMSNorm` and `SwiGLU` are pure, differentiable under [`std.autodiff`](autodiff.md), executable inside [`with device(gpu)`](../language/devices.md), and checkpointable through [`std.safetensors`](safetensors.md).
 
 ## Activations and losses
 
@@ -70,7 +75,12 @@ Scalar activations (`relu`, `sigmoid`, `silu`, `tanh`, `gelu`) apply to `f32` va
 | `Norm` | `struct Norm[d: Nat] { pub gain: [d]f32, pub bias: [d]f32 }` | Learnable normalization parameters |
 | `init_norm` | `fn init_norm[d: Nat]() -> Norm[d]` | Unit gains and zero biases |
 | `layer_norm` | `fn layer_norm[d: Pos](n: Norm[d], x: [d]f32) -> [d]f32` | Layer normalization (`eps = 1e-5`) |
-| `rms_norm` | `fn rms_norm[d: Pos](gain: [d]f32, x: [d]f32) -> [d]f32` | Root-mean-square normalization (`eps = 1e-5`) |
+| `RMSNorm` | `struct RMSNorm[d: Nat] { pub weight: [d]f32 }` | Learnable root-mean-square normalization scale |
+| `rms_norm_init` | `fn rms_norm_init[d: Nat]() -> RMSNorm[d]` | Unit `RMSNorm[d]` weights (`1.0`) |
+| `rms_norm` | `fn rms_norm[N, X](norm: Code[N], x: Code[X]; eps: f32 = 0.00001) -> Code[X]` | Root-mean-square normalization over the last axis of 1D/2D/3D/N-D `f32` arrays |
+| `SwiGLU` | `struct SwiGLU[i: Nat, h: Nat] { pub gate: Linear[i, h], pub up: Linear[i, h], pub down: Linear[h, i] }` | SwiGLU feed-forward block |
+| `swiglu_init` | `fn swiglu_init[i: Pos, h: Pos](key: take Key) -> SwiGLU[i, h]` | Deterministic Kaiming normal init for `SwiGLU[i, h]` |
+| `swiglu` | `fn swiglu[B, X](block: Code[B], x: Code[X]) -> Code[X]` | `down(silu(gate(x)) * up(x))` over the last axis of 1D/2D/3D/N-D `f32` arrays |
 | `relu` | `fn relu(x: f32) -> f32` | `max(x, 0.0)` |
 | `sigmoid` | `fn sigmoid(x: f32) -> f32` | `1.0 / (1.0 + exp(-x))` |
 | `silu` | `fn silu(x: f32) -> f32` | `x * sigmoid(x)` |
