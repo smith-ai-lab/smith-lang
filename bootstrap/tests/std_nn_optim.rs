@@ -38,6 +38,26 @@ pub const ONCE: &[Test] = &[
         "optim_scales_to_large_linear_layers_via_for_comprehensions",
         optim_scales_to_large_linear_layers_via_for_comprehensions,
     ),
+    (
+        "optim_muon_newton_schulz_semi_orthogonal",
+        optim_muon_newton_schulz_semi_orthogonal,
+    ),
+    (
+        "optim_muon_step_on_nested_model_struct",
+        optim_muon_step_on_nested_model_struct,
+    ),
+    (
+        "optim_muon_mlp_converges_xor",
+        optim_muon_mlp_converges_xor,
+    ),
+    (
+        "optim_muon_typechecks_and_runs_in_gpu_device_scope",
+        optim_muon_typechecks_and_runs_in_gpu_device_scope,
+    ),
+    (
+        "optim_muon_edge_cases_ns_steps_3d_and_non_float_fields",
+        optim_muon_edge_cases_ns_steps_3d_and_non_float_fields,
+    ),
 ];
 
 fn eval_output(source: &str) -> String {
@@ -708,4 +728,485 @@ fn main() <Console, Alloc> {
     assert_close(vals[3], 1.0, 0.0, "adam_update step");
     // Step 1 AdamW: p1 ≈ 1.0 - 0.01 * (1.0 + 0.01 * 1.0) = 0.9899
     assert_close(vals[4], 0.9899, 1e-4, "adam_update[15,15]");
+}
+
+fn optim_muon_newton_schulz_semi_orthogonal() {
+    let source = r#"use std.console (Console, print)
+use std.optim
+
+fn main() <Console, Alloc> {
+  // 1. Square [4, 4]f32
+  g4: [4, 4]f32 = [
+    [1.0, 0.2, -0.3, 0.4],
+    [-0.5, 1.2, 0.1, -0.2],
+    [0.3, -0.4, 0.9, 0.5],
+    [0.1, 0.6, -0.2, 1.1],
+  ]
+  u4 = optim.newton_schulz(g4)
+  u4_explicit = optim.newton_schulz(g4, 5)
+  p4: [4, 4]f32 = for i, j { sum(for k { u4[i, k] * u4[j, k] }) }
+  mut max_diag4: f32 = 0.0
+  mut max_off4: f32 = 0.0
+  loop i in 0..4 {
+    loop j in 0..4 {
+      d = if i == j { p4[i, j] - 1.0 } else { p4[i, j] }
+      ad = if d < 0.0 { -d } else { d }
+      if i == j {
+        if ad > max_diag4 { max_diag4 = ad }
+      } else {
+        if ad > max_off4 { max_off4 = ad }
+      }
+    }
+  }
+  print("{max_diag4}")
+  print("{max_off4}")
+  print("{u4[0, 0] - u4_explicit[0, 0]}")
+
+  // 2. Wide [3, 6]f32 -> U @ U^T ≈ I_3
+  g36: [3, 6]f32 = [
+    [1.0, -0.5, 0.2, 0.8, -0.3, 0.4],
+    [0.3, 1.1, -0.6, 0.1, 0.9, -0.2],
+    [-0.4, 0.2, 1.2, -0.5, 0.3, 0.7],
+  ]
+  u36 = optim.newton_schulz(g36)
+  p36: [3, 3]f32 = for i, j { sum(for k { u36[i, k] * u36[j, k] }) }
+  mut max_diag36: f32 = 0.0
+  mut max_off36: f32 = 0.0
+  loop i in 0..3 {
+    loop j in 0..3 {
+      d = if i == j { p36[i, j] - 1.0 } else { p36[i, j] }
+      ad = if d < 0.0 { -d } else { d }
+      if i == j {
+        if ad > max_diag36 { max_diag36 = ad }
+      } else {
+        if ad > max_off36 { max_off36 = ad }
+      }
+    }
+  }
+  print("{max_diag36}")
+  print("{max_off36}")
+
+  // 3. Tall [6, 3]f32 (transpose of g36) -> U^T @ U ≈ I_3 and U63 == U36^T
+  g63: [6, 3]f32 = for r, c { g36[c, r] }
+  u63 = optim.newton_schulz(g63)
+  p63: [3, 3]f32 = for i, j { sum(for k { u63[k, i] * u63[k, j] }) }
+  mut max_diag63: f32 = 0.0
+  mut max_off63: f32 = 0.0
+  loop i in 0..3 {
+    loop j in 0..3 {
+      d = if i == j { p63[i, j] - 1.0 } else { p63[i, j] }
+      ad = if d < 0.0 { -d } else { d }
+      if i == j {
+        if ad > max_diag63 { max_diag63 = ad }
+      } else {
+        if ad > max_off63 { max_off63 = ad }
+      }
+    }
+  }
+  mut max_t_diff: f32 = 0.0
+  loop r in 0..6 {
+    loop c in 0..3 {
+      d = u63[r, c] - u36[c, r]
+      ad = if d < 0.0 { -d } else { d }
+      if ad > max_t_diff { max_t_diff = ad }
+    }
+  }
+  print("{max_diag63}")
+  print("{max_off63}")
+  print("{max_t_diff}")
+
+  // 4. Zero matrix [3, 3]f32 stays finite and zero
+  z3: [3, 3]f32 = for r, c { 0.0 }
+  uz = optim.newton_schulz(z3)
+  print("{sum(for r, c { uz[r, c] * uz[r, c] })}")
+}
+"#;
+    let vals = parse_floats(&eval_output(source));
+    assert_eq!(vals.len(), 9);
+    for (i, v) in vals.iter().enumerate() {
+        assert!(v.is_finite(), "output[{i}] must be finite, got {v}");
+    }
+    // Quintic Muon polynomial maps singular values into ~[0.7, 1.15] in 5 steps.
+    assert!(vals[0] < 0.45, "4x4 diag err too large: {}", vals[0]);
+    assert!(vals[1] < 0.30, "4x4 off-diag err too large: {}", vals[1]);
+    assert_close(vals[2], 0.0, 1e-6, "default vs explicit steps=5");
+    assert!(vals[3] < 0.30, "3x6 diag err too large: {}", vals[3]);
+    assert!(vals[4] < 0.30, "3x6 off-diag err too large: {}", vals[4]);
+    assert!(vals[5] < 0.30, "6x3 diag err too large: {}", vals[5]);
+    assert!(vals[6] < 0.30, "6x3 off-diag err too large: {}", vals[6]);
+    assert_close(vals[7], 0.0, 1e-5, "transpose equivariance U63 == U36^T");
+    assert_close(vals[8], 0.0, 1e-12, "zero matrix stays zero");
+}
+
+fn optim_muon_step_on_nested_model_struct() {
+    let source = r#"use std.console (Console, print)
+use std.float (sqrt)
+use std.nn (Linear, Norm, init_norm, rms_norm)
+use std.optim
+
+struct NestedModel {
+  l1: Linear[3, 2]
+  l2: Linear[2, 4]
+  n: Norm[4]
+  rms_gain: [3]f32
+  scale: f32
+}
+
+fn step_nested(
+  opt: optim.Muon[NestedModel],
+  m: NestedModel,
+  g: NestedModel,
+) -> (optim.Muon[NestedModel], NestedModel) {
+  optim.muon_step(opt, m, g)
+}
+
+fn main() <Console, Alloc> {
+  m = NestedModel(
+    l1: Linear(weight: [[1.0, 2.0, -1.0], [0.5, -0.5, 1.5]], bias: [0.1, -0.2]),
+    l2: Linear(
+      weight: [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.5], [0.2, -0.3]],
+      bias: [0.0, 0.0, 0.0, 0.0],
+    ),
+    n: init_norm(),
+    rms_gain: [1.0, 1.0, 1.0],
+    scale: 2.0,
+  )
+  g = NestedModel(
+    l1: Linear(weight: [[0.5, -0.2, 0.1], [-0.3, 0.4, -0.5]], bias: [0.5, -0.5]),
+    l2: Linear(
+      weight: [[0.1, -0.2], [0.3, 0.4], [-0.5, 0.1], [0.2, -0.1]],
+      bias: [0.1, -0.1, 0.2, -0.2],
+    ),
+    n: Norm(gain: [0.25, -0.25, 0.5, -0.5], bias: [0.1, -0.1, 0.2, -0.2]),
+    rms_gain: [-0.5, 0.5, -0.25],
+    scale: -1.0,
+  )
+  _ = rms_norm(m.rms_gain, [1.0, 2.0, 3.0])
+
+  // Step 1 with weight_decay=0.01, lr=0.05, momentum=0.9, adam_lr=0.1
+  opt0: optim.Muon[NestedModel] = optim.muon_init(m, 0.05, 0.9, 0.01, adam_lr: 0.1)
+  (opt1, m1) = step_nested(opt0, m, g)
+
+  // Reference 2D updates using newton_schulz directly
+  // l1.weight is [2, 3] (wide): rms_scale = sqrt(max(1.0, 2/3)) = 1.0
+  // Step 1 Nesterov: m1 = g, u = g + 0.9 * g = 1.9 * g (same direction as g)
+  lr: f32 = 0.05
+  wd: f32 = 0.01
+  u1: [2, 3]f32 = for r, c { 1.9 * g.l1.weight[r, c] }
+  orth1 = optim.newton_schulz(u1, 5)
+  exp_w1_00 = m.l1.weight[0, 0] - lr * orth1[0, 0] - lr * wd * m.l1.weight[0, 0]
+
+  // l2.weight is [4, 2] (tall): rms_scale = sqrt(max(1.0, 4/2)) = sqrt(2.0)
+  u2: [4, 2]f32 = for r, c { 1.9 * g.l2.weight[r, c] }
+  orth2 = optim.newton_schulz(u2, 5)
+  two: f32 = 2.0
+  rms2 = sqrt(two)
+  exp_w2_00 = m.l2.weight[0, 0] - lr * rms2 * orth2[0, 0] - lr * wd * m.l2.weight[0, 0]
+
+  print("{opt1.step}")
+  print("{m1.l1.weight[0, 0] - exp_w1_00}")
+  print("{m1.l2.weight[0, 0] - exp_w2_00}")
+  print("{opt1.m.l1.weight[0, 0]}")
+  print("{opt1.v.l1.weight[0, 0]}")
+
+  // 1D / scalar AdamW fallback checks (step 1 with adam_lr=0.1, wd=0.01):
+  // scale: p=2.0, g=-1.0 => m_hat=-1, v_hat=1 => p1 ≈ 2.0 - 0.1*(-1.0 + 0.01*2.0) = 2.098
+  // l1.bias[0]: p=0.1, g=0.5 => p1 ≈ 0.1 - 0.1*(1.0 + 0.01*0.1) = -0.0001
+  // n.gain[0]: p=1.0, g=0.25 => p1 ≈ 1.0 - 0.1*(1.0 + 0.01*1.0) = 0.899
+  // rms_gain[0]: p=1.0, g=-0.5 => p1 ≈ 1.0 - 0.1*(-1.0 + 0.01*1.0) = 1.099
+  print("{m1.scale}")
+  print("{m1.l1.bias[0]}")
+  print("{m1.n.gain[0]}")
+  print("{m1.rms_gain[0]}")
+
+  // Also test nesterov=false on step 2
+  opt_no_nest = optim.muon_init(m, 0.05, 0.9, 0.0, nesterov: false)
+  (opt_nn1, _) = step_nested(opt_no_nest, m, g)
+  (opt_nn2, _) = step_nested(opt_nn1, m, g)
+  print("{opt_nn2.step}")
+  print("{opt_nn2.m.l1.weight[0, 0]}")
+}
+"#;
+    let vals = parse_floats(&eval_output(source));
+    assert_eq!(vals.len(), 11);
+    assert_close(vals[0], 1.0, 0.0, "muon step count");
+    assert_close(vals[1], 0.0, 1e-5, "wide 2D weight matches newton_schulz ref");
+    assert_close(
+        vals[2],
+        0.0,
+        1e-5,
+        "tall 2D weight matches newton_schulz + sqrt(M/N) ref",
+    );
+    assert_close(vals[3], 0.5, 1e-6, "2D momentum buffer m1 == g");
+    assert_close(vals[4], 0.0, 0.0, "2D v buffer remains 0.0");
+    assert_close(vals[5], 2.098, 1e-4, "scalar AdamW fallback");
+    assert_close(vals[6], -0.0001, 1e-4, "1D Linear.bias AdamW fallback");
+    assert_close(vals[7], 0.899, 1e-4, "1D Norm.gain AdamW fallback");
+    assert_close(vals[8], 1.099, 1e-4, "1D rms_gain AdamW fallback");
+    assert_close(vals[9], 2.0, 0.0, "nesterov=false step 2 count");
+    // Step 2 momentum: 0.9 * 0.5 + 0.5 = 0.95
+    assert_close(vals[10], 0.95, 1e-5, "step 2 momentum accumulation");
+}
+
+fn optim_muon_mlp_converges_xor() {
+    let source = r#"use std.autodiff (value_and_grad)
+use std.console (Console, print)
+use std.nn (Linear, apply, init_linear, mse, tanh)
+use std.optim
+use std.random (seeded, split)
+
+struct XorMlp {
+  l1: Linear[2, 4]
+  l2: Linear[4, 1]
+}
+
+fn forward(m: XorMlp, x: [2]f32) -> [1]f32 {
+  h0 = apply(m.l1, x)
+  h = for i { tanh(h0[i]) }
+  apply(m.l2, h)
+}
+
+fn xor_loss(m: XorMlp) -> f32 {
+  l0 = mse(forward(m, [0.0, 0.0]), [0.0])
+  l1 = mse(forward(m, [0.0, 1.0]), [1.0])
+  l2 = mse(forward(m, [1.0, 0.0]), [1.0])
+  l3 = mse(forward(m, [1.0, 1.0]), [0.0])
+  (l0 + l1 + l2 + l3) / 4.0
+}
+
+fn xor_muon_step(opt: optim.Muon[XorMlp], m: XorMlp) -> (optim.Muon[XorMlp], XorMlp) {
+  (_, g) = value_and_grad(m) { net -> xor_loss(net) }
+  optim.muon_step(opt, m, g)
+}
+
+fn main() <Console, Alloc> {
+  (k1, k2) = split(seeded(7))
+  mut net = XorMlp(l1: init_linear(take k1), l2: init_linear(take k2))
+  mut opt = optim.muon_init(net, 0.08, 0.85, 0.0, adam_lr: 0.08)
+
+  l0 = xor_loss(net)
+  mut l10: f32 = 0.0
+  mut l20: f32 = 0.0
+  loop step in 0..35 {
+    (next_opt, next_net) = xor_muon_step(opt, net)
+    opt = next_opt
+    net = next_net
+    if step == 9 { l10 = xor_loss(net) }
+    if step == 19 { l20 = xor_loss(net) }
+  }
+  l35 = xor_loss(net)
+
+  print("{l0}")
+  print("{l10}")
+  print("{l20}")
+  print("{l35}")
+  print("{forward(net, [0.0, 0.0])[0]}")
+  print("{forward(net, [0.0, 1.0])[0]}")
+  print("{forward(net, [1.0, 0.0])[0]}")
+  print("{forward(net, [1.0, 1.0])[0]}")
+}
+"#;
+    let vals = parse_floats(&eval_output(source));
+    assert_eq!(vals.len(), 8);
+    let (l0, l10, l20, l35) = (vals[0], vals[1], vals[2], vals[3]);
+    assert!(
+        l0 > l10 && l10 > l20 && l20 > l35,
+        "Muon loss should decrease monotonically across checkpoints: l0={l0}, l10={l10}, l20={l20}, l35={l35}"
+    );
+    assert!(
+        l35 < 0.02 && l35 < l0 * 0.1,
+        "Muon should converge on XOR: init={l0}, final={l35}"
+    );
+    assert_close(vals[4], 0.0, 0.2, "Muon XOR(0,0)");
+    assert_close(vals[5], 1.0, 0.2, "Muon XOR(0,1)");
+    assert_close(vals[6], 1.0, 0.2, "Muon XOR(1,0)");
+    assert_close(vals[7], 0.0, 0.2, "Muon XOR(1,1)");
+}
+
+fn optim_muon_typechecks_and_runs_in_gpu_device_scope() {
+    let source = r#"use std.autodiff (value_and_grad)
+use std.console (Console, print)
+use std.gpu
+use std.nn (Linear, Norm, apply, gelu, init_linear, init_norm, layer_norm, mse)
+use std.optim
+use std.random (seeded, split)
+
+struct Net {
+  l1: Linear[2, 2]
+  n1: Norm[2]
+  l2: Linear[2, 1]
+}
+
+fn forward(net: Net, x: [2]f32) -> [1]f32 {
+  h0 = apply(net.l1, x)
+  h1 = layer_norm(net.n1, h0)
+  h2 = for i { gelu(h1[i]) }
+  apply(net.l2, h2)
+}
+
+fn sample_loss(net: Net) -> f32 {
+  mse(forward(net, [1.0, -1.0]), [0.5])
+}
+
+fn train_muon_in_device(seed: u64) -> f32 <Gpu> {
+  with device(gpu)
+  (k1, k2) = split(seeded(seed))
+  net = Net(
+    l1: init_linear(take k1),
+    n1: init_norm(),
+    l2: init_linear(take k2),
+  )
+  opt = optim.muon_init(net, 0.05, 0.9, 0.01, adam_lr: 0.01)
+  (_, g) = value_and_grad(net) { m -> sample_loss(m) }
+  (_, next_net) = optim.muon_step(opt, net, g)
+  u = optim.newton_schulz(next_net.l1.weight)
+  sample_loss(next_net) + u[0, 0] * 0.0
+}
+
+fn train_muon_with_buffer(seed: u64) -> f32 <Gpu> {
+  (k1, k2) = split(seeded(seed))
+  init_net = Net(
+    l1: init_linear(take k1),
+    n1: init_norm(),
+    l2: init_linear(take k2),
+  )
+  mut buf: gpu.Buffer[Net] = gpu.upload(init_net)
+  loss = gpu.run(mut buf) { m ->
+    opt = optim.muon_init(m, 0.05, 0.9, 0.0, adam_lr: 0.01)
+    (l, g) = value_and_grad(m) { net -> sample_loss(net) }
+    (_, next_m) = optim.muon_step(opt, m, g)
+    (next_m, l)
+  }
+  final_net = gpu.download(take buf)
+  sample_loss(final_net) + loss * 0.0
+}
+
+fn main() <Console, Gpu, Alloc> {
+  a = train_muon_in_device(11)
+  b = train_muon_with_buffer(11)
+  print("{a}")
+  print("{b}")
+}
+"#;
+    let vals = parse_floats(&eval_output(source));
+    assert_eq!(vals.len(), 2);
+    assert!(vals[0].is_finite() && vals[0] >= 0.0);
+    assert!(vals[1].is_finite() && vals[1] >= 0.0);
+}
+
+fn optim_muon_edge_cases_ns_steps_3d_and_non_float_fields() {
+    let source = r#"use std.console (Console, print)
+use std.optim
+
+struct MixedModel {
+  weight: [2, 3]f32
+  conv_w: [2, 2, 2]f32
+  id: u64
+  count: i32
+  flag: bool
+  tag: str
+}
+
+fn main() <Console, Alloc> {
+  // 1. newton_schulz with steps == 0 returns Frobenius-normalized matrix
+  g23: [2, 3]f32 = [[3.0, 4.0, 0.0], [0.0, 0.0, 0.0]]
+  u0_wide = optim.newton_schulz(g23, 0)
+  // ||g23||_F = 5.0 => u0_wide[0, 0] ≈ 3/5 = 0.6, u0_wide[0, 1] ≈ 4/5 = 0.8
+  print("{u0_wide[0, 0]}")
+  print("{u0_wide[0, 1]}")
+
+  g32: [3, 2]f32 = [[3.0, 0.0], [4.0, 0.0], [0.0, 0.0]]
+  u0_tall = optim.newton_schulz(g32, 0)
+  print("{u0_tall[0, 0]}")
+  print("{u0_tall[1, 0]}")
+
+  // 2. MixedModel with 2D matrix, 3D tensor, and non-float primitive fields
+  m = MixedModel(
+    weight: [[1.0, -0.5, 0.25], [0.5, 1.5, -1.0]],
+    conv_w: [
+      [[1.0, 2.0], [3.0, 4.0]],
+      [[-1.0, -2.0], [-3.0, -4.0]],
+    ],
+    id: 42,
+    count: -7,
+    flag: true,
+    tag: "keep",
+  )
+  g = MixedModel(
+    weight: [[1.0, 0.01, 0.0], [0.0, 0.02, 0.01]],
+    conv_w: [
+      [[0.5, -0.5], [0.25, -0.25]],
+      [[-0.5, 0.5], [-0.25, 0.25]],
+    ],
+    id: 999,
+    count: 123,
+    flag: false,
+    tag: "drop",
+  )
+
+  // Test ns_steps = 7 (> 5) vs ns_steps = 5 vs ns_steps = 0
+  opt7 = optim.muon_init(m, 0.1, 0.9, 0.0, ns_steps: 7, adam_lr: 0.1)
+  (opt7_1, m7) = optim.muon_step(opt7, m, g)
+
+  opt5 = optim.muon_init(m, 0.1, 0.9, 0.0, ns_steps: 5, adam_lr: 0.1)
+  (_, m5) = optim.muon_step(opt5, m, g)
+
+  opt0 = optim.muon_init(m, 0.1, 0.9, 0.0, ns_steps: 0, adam_lr: 0.1)
+  (_, m0) = optim.muon_step(opt0, m, g)
+
+  // Reference: step 1 Nesterov u = 1.9 * g.weight
+  u: [2, 3]f32 = for r, c { 1.9 * g.weight[r, c] }
+  orth7 = optim.newton_schulz(u, 7)
+  orth0 = optim.newton_schulz(u, 0)
+  exp7_11 = m.weight[1, 1] - 0.1 * orth7[1, 1]
+  exp0_11 = m.weight[1, 1] - 0.1 * orth0[1, 1]
+
+  print("{m7.weight[1, 1] - exp7_11}")
+  print("{m7.weight[1, 1] - m5.weight[1, 1]}")
+  print("{m0.weight[1, 1] - exp0_11}")
+
+  // 3D conv_w uses AdamW fallback: step 1, p=1.0, g=0.5, adam_lr=0.1, wd=0 => p1 ≈ 0.9
+  print("{m7.conv_w[0, 0, 0]}")
+  print("{m7.conv_w[0, 0, 1]}")
+
+  // Non-float fields preserved untouched across muon_step
+  flag_ok = if m7.flag { 1 } else { 0 }
+  tag_ok = if m7.tag == "keep" { 1 } else { 0 }
+  print("{m7.id}")
+  print("{m7.count}")
+  print("{flag_ok}")
+  print("{tag_ok}")
+  print("{opt7_1.step}")
+}
+"#;
+    let vals = parse_floats(&eval_output(source));
+    assert_eq!(vals.len(), 14);
+    assert_close(vals[0], 0.6, 1e-5, "newton_schulz(g23, 0)[0,0]");
+    assert_close(vals[1], 0.8, 1e-5, "newton_schulz(g23, 0)[0,1]");
+    assert_close(vals[2], 0.6, 1e-5, "newton_schulz(g32, 0)[0,0]");
+    assert_close(vals[3], 0.8, 1e-5, "newton_schulz(g32, 0)[1,0]");
+    assert_close(
+        vals[4],
+        0.0,
+        1e-5,
+        "muon_step(ns_steps=7) matches newton_schulz(7)",
+    );
+    assert!(
+        vals[5].abs() > 1e-5,
+        "muon_step(ns_steps=7) must differ from ns_steps=5 (got diff {})",
+        vals[5]
+    );
+    assert_close(
+        vals[6],
+        0.0,
+        1e-5,
+        "muon_step(ns_steps=0) matches newton_schulz(0)",
+    );
+    assert_close(vals[7], 0.9, 1e-4, "3D conv_w[0,0,0] AdamW fallback");
+    assert_close(vals[8], 2.1, 1e-4, "3D conv_w[0,0,1] AdamW fallback");
+    assert_close(vals[9], 42.0, 0.0, "u64 field preserved untouched");
+    assert_close(vals[10], -7.0, 0.0, "i32 field preserved untouched");
+    assert_close(vals[11], 1.0, 0.0, "bool field preserved untouched");
+    assert_close(vals[12], 1.0, 0.0, "str field preserved untouched");
+    assert_close(vals[13], 1.0, 0.0, "opt step count");
 }
