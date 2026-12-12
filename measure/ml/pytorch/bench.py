@@ -202,18 +202,24 @@ def bench_pc_settle(device: torch.device, backend: str) -> None:
     b1 = torch.zeros(pc_h, device=device)
     w2 = torch.randn(pc_o, pc_h, device=device) * math.sqrt(2.0 / pc_h)
     b2 = torch.zeros(pc_o, device=device)
-    inp = (((torch.arange(pc_i, device=device) * 17 + 5) % 41).float() - 20.0) * 0.04
-    tgt = (((torch.arange(pc_o, device=device) * 13 + 3) % 29).float() - 14.0) * 0.05
+    idx_i = torch.arange(pc_i, device=device)
+    idx_o = torch.arange(pc_o, device=device)
 
-    def step() -> float:
+    def step(step_idx: int) -> tuple[float, int]:
         nonlocal w1, b1, w2, b2
+        s_in = step_idx % 41
+        s_tgt = step_idx % 29
+        inp = (((idx_i * 17 + s_in * 7 + 5) % 41).float() - 20.0) * 0.04
+        tgt = (((idx_o * 13 + s_tgt * 11 + 3) % 29).float() - 14.0) * 0.05
         mu1 = w1 @ inp + b1
         hidden = mu1.clone()
         pred = w2 @ torch.tanh(hidden) + b2
         cur_e = float((0.5 * ((tgt - pred) ** 2).sum()).item())
-        for _ in range(20):
+        iters = 0
+        for k in range(20):
             if cur_e <= 0.0001:
                 break
+            iters = k + 1
             e1 = hidden - mu1
             h_act = torch.tanh(hidden)
             e2 = tgt - pred
@@ -229,19 +235,22 @@ def bench_pc_settle(device: torch.device, backend: str) -> None:
         b1 = b1 + 0.01 * e1
         w2 = w2 + 0.01 * torch.outer(e2, h_act)
         b2 = b2 + 0.01 * e2
-        return cur_e
+        return cur_e, iters
 
-    acc = step()
+    acc, _ = step(0)
     sync(device)
     steps = 100
+    total_settle_iters = 0
     t0 = time.perf_counter()
-    for _ in range(steps):
-        acc += step()
+    for s in range(steps):
+        e, iters = step(s + 1)
+        acc += e
+        total_settle_iters += iters
     sync(device)
     t1 = time.perf_counter()
     print(
         f"RESULT benchmark=pc_settle backend={backend} steps={steps} "
-        f"elapsed_ms={(t1 - t0) * 1000.0:.3f} flops_per_step=0 checksum={acc:.6f}"
+        f"elapsed_ms={(t1 - t0) * 1000.0:.3f} flops_per_step=0 settle_iters={total_settle_iters} checksum={acc:.6f}"
     )
 
 

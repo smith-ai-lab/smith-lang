@@ -630,7 +630,8 @@ typedef struct {
   float w2[PC_O][PC_H], b2[PC_O];
 } PcNet;
 
-static float pc_step_c(PcNet *m, const float input[PC_I], const float target[PC_O]) {
+static float pc_step_c(PcNet *m, const float input[PC_I], const float target[PC_O],
+                       long *settle_iters_out) {
   float mu1[PC_H], hidden[PC_H], h_act[PC_H], pred[PC_O], e1[PC_H], e2[PC_O];
   for (int r = 0; r < PC_H; r++) {
     float s = m->b1[r];
@@ -648,8 +649,10 @@ static float pc_step_c(PcNet *m, const float input[PC_I], const float target[PC_
     cur_energy += 0.5f * d * d;
   }
 
+  long iters = 0;
   for (int k = 0; k < 20; k++) {
     if (cur_energy <= 0.0001f) break;
+    iters = k + 1;
     for (int j = 0; j < PC_H; j++) {
       e1[j] = hidden[j] - mu1[j];
       h_act[j] = tanhf(hidden[j]);
@@ -674,6 +677,7 @@ static float pc_step_c(PcNet *m, const float input[PC_I], const float target[PC_
       cur_energy += 0.5f * d * d;
     }
   }
+  *settle_iters_out += iters;
 
   /* Local weight update: w -= lr * (-err * pre^T) = w + lr * err * pre^T */
   for (int j = 0; j < PC_H; j++) {
@@ -693,6 +697,17 @@ static float pc_step_c(PcNet *m, const float input[PC_I], const float target[PC_
   return cur_energy;
 }
 
+static void make_pc_sample(int step_idx, float input[PC_I], float target[PC_O]) {
+  int s_in = step_idx % 41;
+  int s_tgt = step_idx % 29;
+  for (int i = 0; i < PC_I; i++) {
+    input[i] = ((float)((i * 17 + s_in * 7 + 5) % 41) - 20.0f) * 0.04f;
+  }
+  for (int i = 0; i < PC_O; i++) {
+    target[i] = ((float)((i * 13 + s_tgt * 11 + 3) % 29) - 14.0f) * 0.05f;
+  }
+}
+
 int main(void) {
   static PcNet m;
   memset(&m, 0, sizeof(m));
@@ -704,20 +719,21 @@ int main(void) {
     for (int c = 0; c < PC_H; c++) m.w2[r][c] = rand_normal(s2);
 
   float input[PC_I], target[PC_O];
-  for (int i = 0; i < PC_I; i++) input[i] = ((float)((i * 17 + 5) % 41) - 20.0f) * 0.04f;
-  for (int i = 0; i < PC_O; i++) target[i] = ((float)((i * 13 + 3) % 29) - 14.0f) * 0.05f;
-
-  float acc = pc_step_c(&m, input, target);
+  long warmup_iters = 0;
+  make_pc_sample(0, input, target);
+  float acc = pc_step_c(&m, input, target, &warmup_iters);
 
   const int steps = 2000;
+  long total_settle_iters = 0;
   double t0 = now_ms();
   for (int s = 0; s < steps; s++) {
-    acc += pc_step_c(&m, input, target);
+    make_pc_sample(s + 1, input, target);
+    acc += pc_step_c(&m, input, target, &total_settle_iters);
   }
   double t1 = now_ms();
 
-  printf("RESULT benchmark=pc_settle backend=c_o3 steps=%d elapsed_ms=%.3f flops_per_step=0 checksum=%.6f\n",
-         steps, t1 - t0, (double)acc);
+  printf("RESULT benchmark=pc_settle backend=c_o3 steps=%d elapsed_ms=%.3f flops_per_step=0 settle_iters=%ld checksum=%.6f\n",
+         steps, t1 - t0, total_settle_iters, (double)acc);
   return 0;
 }
 #endif
