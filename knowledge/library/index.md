@@ -11,6 +11,7 @@ The modules of the standard library, one file each, named for the module. A modu
 - [float.md](float.md): `std.float`, `sqrt`, `exp`, `ln`, `sin`, and `cos`, each rounded once, and `floor`, `ceil`, `trunc`, and `round`, which round a float to a whole number that is still a float.
 - [autodiff.md](autodiff.md): `std.autodiff`, with `grad` and `value_and_grad` for scalar reverse-mode automatic differentiation over `Code[T]`.
 - [nn.md](nn.md): `std.nn`, with fixed-size `Linear` and `Norm` layers, deterministic initialization, activations, losses, and `ema_update` / VICReg helpers.
+- [attention.md](attention.md): `std.nn.attention`, with rotary positional embeddings (`rope`), causal and bidirectional scaled dot-product attention (`sdpa`), and multi-head / grouped-query self-attention (`Attention`, `attention_init`, `apply`) on CPU or GPU.
 - [nn-memory.md](nn-memory.md): `std.nn.memory`, with surprise-driven nonlinear `Titans` MLP memory and error-correcting `Delta` matrix memory over fixed-size arrays on CPU or GPU.
 - [pc.md](pc.md): `std.nn.pc`, with Hebbian/Oja local synaptic rules and predictive coding (continuous iPC `tick`, settle-then-update `infer`/`updates`, and adaptive-compute `settle_until`) over fixed-size models on CPU or GPU.
 - [ssm.md](ssm.md): `std.nn.ssm`, with zero-order hold discretization (`discretize_zoh`), O(1) recurrent `ssm_step`, differentiable sequence `scan`, and Mamba-style `SelectiveSsm` blocks on CPU or GPU.
