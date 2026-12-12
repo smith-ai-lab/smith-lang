@@ -194,18 +194,24 @@ def bench_pc_settle() -> None:
     b1 = mx.zeros((pc_h,))
     w2 = mx.random.normal((pc_o, pc_h)) * math.sqrt(2.0 / pc_h)
     b2 = mx.zeros((pc_o,))
-    inp = (((mx.arange(pc_i) * 17 + 5) % 41).astype(mx.float32) - 20.0) * 0.04
-    tgt = (((mx.arange(pc_o) * 13 + 3) % 29).astype(mx.float32) - 14.0) * 0.05
+    idx_i = mx.arange(pc_i)
+    idx_o = mx.arange(pc_o)
 
-    def step() -> float:
+    def step(step_idx: int) -> tuple[float, int]:
         nonlocal w1, b1, w2, b2
+        s_in = step_idx % 41
+        s_tgt = step_idx % 29
+        inp = (((idx_i * 17 + s_in * 7 + 5) % 41).astype(mx.float32) - 20.0) * 0.04
+        tgt = (((idx_o * 13 + s_tgt * 11 + 3) % 29).astype(mx.float32) - 14.0) * 0.05
         mu1 = w1 @ inp + b1
         hidden = mu1
         pred = w2 @ mx.tanh(hidden) + b2
         cur_e = float((0.5 * mx.sum((tgt - pred) ** 2)).item())
-        for _ in range(20):
+        iters = 0
+        for k in range(20):
             if cur_e <= 0.0001:
                 break
+            iters = k + 1
             e1 = hidden - mu1
             h_act = mx.tanh(hidden)
             e2 = tgt - pred
@@ -222,17 +228,20 @@ def bench_pc_settle() -> None:
         w2 = w2 + 0.01 * (e2[:, None] * h_act[None, :])
         b2 = b2 + 0.01 * e2
         mx.eval(w1, b1, w2, b2)
-        return cur_e
+        return cur_e, iters
 
-    acc = step()
+    acc, _ = step(0)
     steps = 100
+    total_settle_iters = 0
     t0 = time.perf_counter()
-    for _ in range(steps):
-        acc += step()
+    for s in range(steps):
+        e, iters = step(s + 1)
+        acc += e
+        total_settle_iters += iters
     t1 = time.perf_counter()
     print(
         f"RESULT benchmark=pc_settle backend=mlx steps={steps} "
-        f"elapsed_ms={(t1 - t0) * 1000.0:.3f} flops_per_step=0 checksum={acc:.6f}"
+        f"elapsed_ms={(t1 - t0) * 1000.0:.3f} flops_per_step=0 settle_iters={total_settle_iters} checksum={acc:.6f}"
     )
 
 

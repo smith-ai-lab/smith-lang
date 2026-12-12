@@ -6,40 +6,52 @@ use std.optim (sgd_step)
 use std.random (seeded)
 use std.time (Time, between, milliseconds, now)
 
+fn make_input(step_idx: Nat) -> [64]f32 {
+  s_in = step_idx % 41
+  for i {
+    v: f32 = float((i * 17 + s_in * 7 + 5) % 41)
+    (v - 20.0) * 0.04
+  }
+}
+
+fn make_target(step_idx: Nat) -> [32]f32 {
+  s_tgt = step_idx % 29
+  for i {
+    v: f32 = float((i * 13 + s_tgt * 11 + 3) % 29)
+    (v - 14.0) * 0.05
+  }
+}
+
 fn pc_step(
   model: PcNet[64, 64, 32],
   input: [64]f32,
   target: [32]f32,
-) -> (PcNet[64, 64, 32], f32) {
+) -> (PcNet[64, 64, 32], f32, Nat) {
   state = init_state(model, input)
   settled = settle_until(model, state, input, target, state_lr: 0.1, tol: 0.0001, max_steps: 20)
   g = updates(model, settled.state, input, target)
   next_model = sgd_step(model, g, 0.01)
-  (next_model, settled.energy)
+  (next_model, settled.energy, settled.steps)
 }
 
 fn main() <Console, Time, Alloc> {
   mut model: PcNet[64, 64, 32] = init_pc_net(seeded(7))
-  input: [64]f32 = for i {
-    v: f32 = float((i * 17 + 5) % 41)
-    (v - 20.0) * 0.04
-  }
-  target: [32]f32 = for i {
-    v: f32 = float((i * 13 + 3) % 29)
-    (v - 14.0) * 0.05
-  }
 
   // Warmup
-  (m0, e0) = pc_step(model, input, target)
+  (m0, e0, _) = pc_step(model, make_input(0), make_target(0))
   model = m0
   mut acc: f32 = e0
 
   steps: Nat = 50
+  mut total_settle_iters: Nat = 0
   t0 = now()
-  loop _ in 0..steps {
-    (nm, e) = pc_step(model, input, target)
+  loop s in 0..steps {
+    (nm, e, iters) = pc_step(model, make_input(s + 1), make_target(s + 1))
     model = nm
     acc = acc + e
+    if iters <= 20 and total_settle_iters <= 1000000 {
+      total_settle_iters = total_settle_iters + iters
+    }
   }
   t1 = now()
 
@@ -47,5 +59,5 @@ fn main() <Console, Time, Alloc> {
     .some(d) { milliseconds(d) }
     .none { 0 }
   }
-  print("RESULT benchmark=pc_settle backend=smith_cpu steps={steps} elapsed_ms={elapsed_ms} flops_per_step=0 checksum={acc}")
+  print("RESULT benchmark=pc_settle backend=smith_cpu steps={steps} elapsed_ms={elapsed_ms} flops_per_step=0 settle_iters={total_settle_iters} checksum={acc}")
 }
