@@ -1,0 +1,15 @@
+# Built executables should only be placed in a temporary directory by run.sh,
+# never in the repository. Ignore any accidental local builds just in case.
+smith/gemm_f32_cpu
+smith/gemm_f32_gpu
+smith/gemm_f16_gpu
+smith/transformer_titans_cpu
+smith/transformer_titans_gpu
+smith/pc_settle_cpu
+smith/pc_settle_gpu
+c/bench
+c/bench_*
+c/rss_runner
+*.o
+*.out
+__pycache__/

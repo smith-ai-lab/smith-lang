@@ -1,0 +1,38 @@
+// Benchmark 1 (GPU): f32 GEMM [128, 128] @ [128, 128] inside `with device(gpu)`.
+use std.console (Console, print)
+use std.time (Time, between, milliseconds, now)
+
+fn gemm_f32_gpu(a: [128, 128]f32, b: [128, 128]f32) -> [128, 128]f32 <Gpu> {
+  with device(gpu)
+  for i, j { sum(for k { a[i, k] * b[k, j] }) }
+}
+
+fn main() <Gpu, Console, Time, Alloc> {
+  a: [128, 128]f32 = for i, j {
+    v: f32 = float((i * 17 + j * 31) % 97)
+    (v - 48.0) * 0.01
+  }
+  b: [128, 128]f32 = for i, j {
+    v: f32 = float((i * 23 + j * 13) % 89)
+    (v - 44.0) * 0.01
+  }
+
+  // Warmup
+  warm = gemm_f32_gpu(a, b)
+  mut acc: f32 = warm[0, 0]
+
+  steps: Nat = 20
+  t0 = now()
+  loop s in 0..steps {
+    c = gemm_f32_gpu(a, b)
+    idx = s % 128
+    acc = acc + c[idx, idx]
+  }
+  t1 = now()
+
+  elapsed_ms = match between(t0, t1) {
+    .some(d) { milliseconds(d) }
+    .none { 0 }
+  }
+  print("RESULT benchmark=gemm_f32 backend=smith_gpu steps={steps} elapsed_ms={elapsed_ms} flops_per_step=4194304 checksum={acc}")
+}

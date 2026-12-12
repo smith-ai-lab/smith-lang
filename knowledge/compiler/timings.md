@@ -14,6 +14,7 @@ The time each step takes is measured from the first program, so a slowdown is se
 - After every merge to `main`, the `timings` workflow adds one line to `history.csv` on the `timings` branch and changes no earlier line. Pull requests record nothing. The job is the only one that can write to the repository, and it writes only to that branch. `.github/record-timings.sh` makes the line, and `--header` prints the first line.
 - The first line names the fields: `commit`, `date`, `compiler_build_ms`, `compiler_bytes` (the optimized executable), `test_ms`, `job_ms`, and `programs`. `programs` holds space-separated `<case>/<target>/<field>=<value>` entries, for each file in `bootstrap/tests/cases` that builds and each target the job's machine can build for. The fields are each stage and `total` as `<stage>_ms`, and `bytes`, and `run_ms` only for the target the machine can run. The entries grow with the cases and targets, so the first line stays the same.
 - `measure/hyper/run.sh` holds `listen` against `hyper` on `tokio` on Linux, with a client of the standard library for both: requests a second from 64 connections that each ask one after another, the resident memory for each of 1,000 connections held open and answered, the time to build, and the size of the executable. It is a crate of its own with its own `Cargo.lock`, and CI does not build it. When it was written, on the machine that wrote it, `listen` gave about 52,000 requests a second and 20 KB for a connection in an executable of 110 KB built in 0.15 s, and `hyper` gave about 141,000 and 11 KB in an executable of 1.4 MB built with its dependencies in 13 s.
+- `measure/ml/run.sh` compares Smith (CPU and `with device(gpu)`) against a baseline C (`-O3 -march=native`) implementation — plus PyTorch and MLX automatically when installed — on `f32` and `f16` GEMM (`[128, 128] @ [128, 128]`), a Transformer (`RMSNorm` + causal RoPE `Attention` + `SwiGLU`) + `Titans` training step with `autodiff.grad` and `optim.muon_step`, and a Predictive Coding `pc.settle_until` + local weight update step, reporting `ms/step`, `GFLOP/s` (for GEMM), peak RSS, and executable size.
 - To trace a change for the worse, read `history.csv` on the `timings` branch, find the first line where a field jumped, and take its `commit`.
 
 ## Profile of `listen` against `hyper`
@@ -108,4 +109,32 @@ Measured on 2026-12-11 on the same machine (Linux 6.18.57 `x86_64`, 2 vCPUs `Int
 | `listen` (before) | 42,119 (40,752 / 43,485) | 21.5 KB (21,925 / 22,196 B) | 185,641 B |
 | `listen` (after) | 48,941 (49,518 / 48,364; +16.2%) | 9.4 KB (9,662 / 9,662 B; -56.2%) | 185,681 B |
 | `hyper` on `tokio` (same runs) | 43,940 (43,771 / 44,109) | 10.8 KB (10,850 / 11,231 B) | 1,368,056 B |
+
+## Baseline of ML benchmarks (`measure/ml/`)
+
+Measured on 2026-12-12 on Linux 6.18.57 (`x86_64`), 2 vCPUs (`Intel(R) Xeon(R) CPU @ 2.30GHz`), 7.8 GiB RAM, with `sh measure/ml/run.sh` (`gcc 13.3.0 -O3 -march=native`; PyTorch and MLX skipped as not installed).
+
+Workloads:
+- `gemm_f32`: `[128, 128] @ [128, 128]` `f32` matrix multiplication (`4,194,304` FLOPs/step).
+- `gemm_f16`: `[128, 128] @ [128, 128]` with IEEE 754 `f16` storage (`std.gpu.HalfBuffer`) and `f32` accumulation (`4,194,304` FLOPs/step).
+- `transformer_titans`: `T=2, D=2, H=1 (dh=2), FFN=2` (`RMSNorm` + causal RoPE `Attention` + `SwiGLU`) + `Titans[2, 2]` + `autodiff.grad` + `optim.muon_step` (`ns_steps=3`). Larger `SwiGLU` / `Attention` dimensions (`D >= 4`) currently exceed the `std.autodiff.grad` compile-time evaluation step limit.
+- `pc_settle`: `PcNet[64, 64, 32]` `pc.settle_until` (`max_steps=20, tol=0.0001`) + local `pc.updates` + `optim.sgd_step`.
+
+| Benchmark | Backend | ms / step | GFLOP / s | Peak RSS | Executable size |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `gemm_f32` | `smith_cpu` | 6.200 | 0.68 | 4.12 MB (4,224 KB) | 3,414,686 B |
+| `gemm_f32` | `smith_gpu` | 10.700 | 0.39 | 156.36 MB (160,116 KB) | 3,423,223 B |
+| `gemm_f32` | `c_o3` | 0.164 | 25.65 | 768 KB | 16,184 B |
+| `gemm_f16` | `smith_gpu` | 158.850 | 0.03 | 305.97 MB (313,316 KB) | 10,669,574 B |
+| `gemm_f16` | `c_o3` | 0.390 | 10.75 | 768 KB | 16,328 B |
+| `transformer_titans` | `smith_cpu` | 1.100 | - | < 1 MB (0 KB) | 119,005 B |
+| `transformer_titans` | `smith_gpu` | 2.720 | - | 100.78 MB (103,196 KB) | 137,532 B |
+| `transformer_titans` | `c_o3` | 0.002 | - | 640 KB | 37,424 B |
+| `pc_settle` | `smith_cpu` | 24.920 | - | 1.88 MB (1,920 KB) | 1,693,283 B |
+| `pc_settle` | `smith_gpu` | 24.880 | - | 72.99 MB (74,744 KB) | 1,693,283 B |
+| `pc_settle` | `c_o3` | 0.014 | - | 768 KB | 20,520 B |
+
+Notes:
+- On hosts where a GPU runtime library (`libvulkan.so.1` on Linux or Metal on macOS) is detected, `smith_gpu` executes via `smith run` so the GPU runtime attaches on `GPU_FD`; its Peak RSS therefore includes the `smith` compiler and runtime host process, whereas `smith_cpu` and `c_o3` run standalone binaries. On this headless Linux VM without a hardware GPU, `smith_gpu` falls back to CPU execution.
+
 
