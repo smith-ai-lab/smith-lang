@@ -4207,10 +4207,26 @@ fn check_file(
                     let can_skip_std = |pos: Pos| -> bool {
                         let m = module_of(pos);
                         defs.resolution.modules.get(&m).is_some_and(|info| {
-                            info.name.starts_with("std.")
-                                && info.name != "std.nn"
-                                && !info.name.starts_with("std.nn.")
-                                && info.name != "std.float"
+                            matches!(
+                                info.name.as_str(),
+                                "std.autodiff"
+                                    | "std.cli"
+                                    | "std.describe"
+                                    | "std.deserialize"
+                                    | "std.json"
+                                    | "std.jsonschema"
+                                    | "std.jsonrpc"
+                                    | "std.text"
+                                    | "std.map"
+                                    | "std.set"
+                                    | "std.list"
+                                    | "std.safetensors"
+                                    | "std.optim"
+                                    | "std.fs"
+                                    | "std.console"
+                                    | "std.time"
+                                    | "std.random"
+                            )
                         })
                     };
                     for &item in &reached {
