@@ -304,6 +304,19 @@ fn example_continual_world() {
                 "test_path_a_cpu_gpu_parity_and_safetensors",
             ][..],
         ),
+        (
+            "test_path_b_online_error_decreases",
+            &["test_path_b_online_error_decreases"][..],
+        ),
+        (
+            "test_path_b_rule_shift_retention",
+            &["test_path_b_rule_shift_retention"][..],
+        ),
+        (
+            "test_path_b_cpu_gpu_parity_and_safetensors",
+            &["test_path_b_cpu_gpu_parity_and_safetensors"][..],
+        ),
+        ("test_cli_parses_flags", &["test_cli_parses_flags"][..]),
     ] {
         let test_out = assert_smith_ok(&dir, &["test", "--name", filter]);
         for name in expected {
@@ -324,10 +337,32 @@ fn example_continual_world() {
         );
         let stdout = String::from_utf8_lossy(&ran.stdout);
         assert!(
-            stdout.contains("normal agent=") && stdout.contains("shifted agent="),
-            "unexpected stdout:\n{stdout}"
+            stdout.contains("device=gpu")
+                && stdout.contains("Path A (PC + Titans)")
+                && stdout.contains("Path B (Looped Attn + Titans + Muon)")
+                && stdout.contains("retention=")
+                && stdout.contains("ms/step="),
+            "unexpected default stdout:\n{stdout}"
+        );
+
+        let mut cpu_cmd = Command::new(&exe);
+        cpu_cmd.args(["--cpu", "--steps", "12"]);
+        let ran_cpu = clock::output_within(&mut cpu_cmd, true).unwrap();
+        assert!(
+            ran_cpu.status.success(),
+            "continual_world --cpu binary failed: {}",
+            String::from_utf8_lossy(&ran_cpu.stderr)
+        );
+        let stdout_cpu = String::from_utf8_lossy(&ran_cpu.stdout);
+        assert!(
+            stdout_cpu.contains("device=cpu")
+                && stdout_cpu.contains("steps=12")
+                && stdout_cpu.contains("Path A (PC + Titans)")
+                && stdout_cpu.contains("Path B (Looped Attn + Titans + Muon)"),
+            "unexpected --cpu stdout:\n{stdout_cpu}"
         );
     }
 }
+
 
 
