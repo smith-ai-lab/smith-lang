@@ -1,0 +1,178 @@
+use encoder (Encoder, encode_frame, encoder_init)
+use env (Action)
+use std.nn.memory
+use std.nn.pc
+use std.random (Key, split)
+
+// Path A continual learner: perceptual `Encoder` + surprise-driven fast-weight
+// `Titans` neural memory + local predictive coding (`PcNet`) with adaptive
+// inference-time compute (`settle_until`) and zero global backpropagation.
+pub struct PathA {
+  pub encoder: Encoder
+  pub memory: memory.Titans[4, 2]
+  pub pc: pc.PcNet[6, 6, 2]
+}
+
+// Hyperparameters controlling Path A settling, local PC learning, and online
+// Titans memory updates.
+pub struct PathAConfig {
+  pub state_lr: f32
+  pub pc_lr: f32
+  pub tol: f32
+  pub max_steps: Nat
+  pub mem_lr: f32
+  pub mem_momentum: f32
+  pub mem_decay: f32
+  pub use_memory: bool
+}
+
+// Output of a single online Path A transition step.
+pub struct StepResult {
+  pub model: PathA
+  pub pred: [2]f32
+  pub pre_energy: f32
+  pub settled_energy: f32
+  pub settle_steps: Nat
+}
+
+// Deterministic initialization of `PathA` from a `std.random.Key`.
+pub fn path_a_init(key: take Key) -> PathA {
+  (k_enc, k_rest) = split(take key)
+  (k_mem, k_pc) = split(take k_rest)
+  enc = encoder_init(take k_enc)
+  mem: memory.Titans[4, 2] = memory.titans(take k_mem)
+  net: pc.PcNet[6, 6, 2] = pc.init_pc_net(take k_pc)
+  PathA(
+    encoder: enc,
+    memory: mem,
+    pc: net,
+  )
+}
+
+// Default Path A configuration with online Titans memory enabled.
+pub fn default_config() -> PathAConfig {
+  PathAConfig(
+    state_lr: 0.25,
+    pc_lr: 0.05,
+    tol: 0.01,
+    max_steps: 25,
+    mem_lr: 0.12,
+    mem_momentum: 0.85,
+    mem_decay: 0.01,
+    use_memory: true,
+  )
+}
+
+// Ablation configuration identical to `default_config()` with Titans memory disabled.
+pub fn no_memory_config() -> PathAConfig {
+  PathAConfig(
+    state_lr: 0.25,
+    pc_lr: 0.05,
+    tol: 0.01,
+    max_steps: 25,
+    mem_lr: 0.0,
+    mem_momentum: 0.0,
+    mem_decay: 0.0,
+    use_memory: false,
+  )
+}
+
+fn state_action_key(z_t: [2]f32, action: Action) -> [4]f32 {
+  [z_t[0], z_t[1], action.ax, action.ay]
+}
+
+fn pc_input(z_t: [2]f32, action: Action, mem_ctx: [2]f32) -> [6]f32 {
+  [z_t[0], z_t[1], action.ax, action.ay, mem_ctx[0], mem_ctx[1]]
+}
+
+// Predicts the next continuous latent `z_{t+1}` from `frame_t` and `action`
+// without modifying model weights or memory.
+pub fn predict_next_latent(
+  model: PathA,
+  frame_t: [16, 16]f32,
+  action: Action,
+  use_memory: bool,
+) -> [2]f32 {
+  z_t = encode_frame(model.encoder, frame_t)
+  sa = state_action_key(z_t, action)
+  mem_ctx: [2]f32 = if use_memory { memory.titans_query(model.memory, sa) } else { [0.0, 0.0] }
+  pc_in = pc_input(z_t, action, mem_ctx)
+  pc_pred = pc.forward(model.pc, pc_in)
+  for d { mem_ctx[d] + pc_pred[d] }
+}
+
+// Performs one purely local online continual learning step in latent space:
+// 1. Queries Titans memory (before seeing `z_next`) for fast-weight recall.
+// 2. Runs adaptive-compute predictive coding settling (`pc.settle_until`) on the
+//    residual target `z_next - mem_ctx`.
+// 3. Updates `PcNet` weights via local energy gradients (`pc.updates`).
+// 4. Updates `Titans` fast weights online from surprise (`memory.titans_step`).
+pub fn observe_latent_step(
+  model: PathA,
+  z_t: [2]f32,
+  action: Action,
+  z_next: [2]f32,
+  cfg: PathAConfig,
+) -> StepResult {
+  sa = state_action_key(z_t, action)
+  mem_ctx: [2]f32 = if cfg.use_memory { memory.titans_query(model.memory, sa) } else { [0.0, 0.0] }
+  pc_in = pc_input(z_t, action, mem_ctx)
+  r_target: [2]f32 = for d { z_next[d] - mem_ctx[d] }
+
+  init_st = pc.init_state(model.pc, pc_in)
+  pred: [2]f32 = for d { mem_ctx[d] + init_st.pred[d] }
+  pre_e = pc.energy(pred, z_next)
+
+  settled = pc.settle_until(
+    model.pc,
+    init_st,
+    pc_in,
+    r_target,
+    state_lr: cfg.state_lr,
+    tol: cfg.tol,
+    max_steps: cfg.max_steps,
+  )
+  grads = pc.updates(model.pc, settled.state, pc_in, r_target)
+  next_pc: pc.PcNet[6, 6, 2] = pc.PcNet(
+    w1: for r, c { model.pc.w1[r, c] - cfg.pc_lr * grads.w1[r, c] },
+    b1: for r { model.pc.b1[r] - cfg.pc_lr * grads.b1[r] },
+    w2: for r, c { model.pc.w2[r, c] - cfg.pc_lr * grads.w2[r, c] },
+    b2: for r { model.pc.b2[r] - cfg.pc_lr * grads.b2[r] },
+  )
+
+  next_mem = if cfg.use_memory {
+    (updated_mem, _) = memory.titans_step(
+      model.memory,
+      sa,
+      z_next,
+      sa,
+      lr: cfg.mem_lr,
+      momentum: cfg.mem_momentum,
+      decay: cfg.mem_decay,
+    )
+    updated_mem
+  } else {
+    model.memory
+  }
+
+  StepResult(
+    model: PathA(encoder: model.encoder, memory: next_mem, pc: next_pc),
+    pred: pred,
+    pre_energy: pre_e,
+    settled_energy: settled.energy,
+    settle_steps: settled.steps,
+  )
+}
+
+// Performs one end-to-end online Path A step from rendered `[16, 16]f32` frames.
+pub fn observe_and_learn(
+  model: PathA,
+  frame_t: [16, 16]f32,
+  action: Action,
+  frame_next: [16, 16]f32,
+  cfg: PathAConfig,
+) -> StepResult {
+  z_t = encode_frame(model.encoder, frame_t)
+  z_next = encode_frame(model.encoder, frame_next)
+  observe_latent_step(model, z_t, action, z_next, cfg)
+}

@@ -275,21 +275,43 @@ fn example_continual_world() {
     let dir = copy_example("continual_world");
     assert_smith_ok(&dir, &["check"]);
     assert_smith_ok(&dir, &["build"]);
-    let test_out = assert_smith_ok(&dir, &["test"]);
-    for name in [
-        "test_determinism",
-        "test_bounded_and_smooth_frames",
-        "test_action_sensitivity",
-        "test_rule_shift_and_return",
-        "test_encoder_finite_nonzero_latents",
-        "test_encoder_vicreg_ema_training_non_collapse",
-        "test_encoder_cpu_gpu_parity",
-        "test_encoder_safetensors_roundtrip",
+    for (filter, expected) in [
+        ("test_determinism", &["test_determinism"][..]),
+        (
+            "test_bounded_and_smooth_frames",
+            &["test_bounded_and_smooth_frames"][..],
+        ),
+        ("test_action_sensitivity", &["test_action_sensitivity"][..]),
+        (
+            "test_rule_shift_and_return",
+            &["test_rule_shift_and_return"][..],
+        ),
+        (
+            "test_encoder",
+            &[
+                "test_encoder_finite_nonzero_latents",
+                "test_encoder_vicreg_ema_training_non_collapse",
+                "test_encoder_cpu_gpu_parity",
+                "test_encoder_safetensors_roundtrip",
+            ][..],
+        ),
+        (
+            "test_path_a",
+            &[
+                "test_path_a_online_energy_decreases",
+                "test_path_a_variable_compute_on_surprise",
+                "test_path_a_titans_memory_improves_prediction",
+                "test_path_a_cpu_gpu_parity_and_safetensors",
+            ][..],
+        ),
     ] {
-        assert!(
-            test_out.contains(&format!("passed main_test.smith {name}")),
-            "expected {name} to pass, got:\n{test_out}"
-        );
+        let test_out = assert_smith_ok(&dir, &["test", "--name", filter]);
+        for name in expected {
+            assert!(
+                test_out.contains(&format!("passed main_test.smith {name}")),
+                "expected {name} to pass, got:\n{test_out}"
+            );
+        }
     }
 
     if let Some(target) = Target::host() {
