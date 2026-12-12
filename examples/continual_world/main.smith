@@ -1,0 +1,21 @@
+use env (Action, World, frame_mean, normal_rule, render, shifted_rule, step, world_init, zero_action)
+use std.console (Console, print)
+use std.random (seeded)
+
+pub fn rollout_summary(seed: u64, steps: Nat, shifted: bool) -> (World, f32) {
+  rule = if shifted { shifted_rule() } else { normal_rule() }
+  mut w = world_init(seeded(seed))
+  loop i in 0..steps {
+    act = if i % 2 == 0 { Action(ax: 0.4, ay: -0.2) } else { zero_action() }
+    w = step(w, act, rule)
+  }
+  frame = render(w)
+  (w, frame_mean(frame))
+}
+
+fn main() <Console, Alloc> {
+  (normal_world, normal_energy) = rollout_summary(42, 40, false)
+  (shifted_world, shifted_energy) = rollout_summary(42, 40, true)
+  print("normal agent=({normal_world.agent.x}, {normal_world.agent.y}) energy={normal_energy}")
+  print("shifted agent=({shifted_world.agent.x}, {shifted_world.agent.y}) energy={shifted_energy}")
+}

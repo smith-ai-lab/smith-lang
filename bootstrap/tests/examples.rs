@@ -1,5 +1,5 @@
 //! CI verification of every project under `examples/`:
-//! `web`, `triangle`, `linear-regression`, `cli`, `os`, and `mcp`.
+//! `web`, `triangle`, `linear-regression`, `cli`, `os`, `mcp`, and `continual_world`.
 //!
 //! Each example is copied into a scratch folder and verified with `smith check`,
 //! `smith build`, and `smith test` (plus live QEMU boot for `examples/os` when
@@ -30,6 +30,10 @@ pub const ONCE: &[Test] = &[
         example_os,
     ),
     ("example_mcp_checks_builds_and_passes_tests", example_mcp),
+    (
+        "example_continual_world_checks_builds_and_passes_tests",
+        example_continual_world,
+    ),
 ];
 
 fn copy_example(name: &str) -> PathBuf {
@@ -266,4 +270,38 @@ fn example_mcp() {
         );
     }
 }
+
+fn example_continual_world() {
+    let dir = copy_example("continual_world");
+    assert_smith_ok(&dir, &["check"]);
+    assert_smith_ok(&dir, &["build"]);
+    let test_out = assert_smith_ok(&dir, &["test"]);
+    for name in [
+        "test_determinism",
+        "test_bounded_and_smooth_frames",
+        "test_action_sensitivity",
+        "test_rule_shift_and_return",
+    ] {
+        assert!(
+            test_out.contains(&format!("passed main_test.smith {name}")),
+            "expected {name} to pass, got:\n{test_out}"
+        );
+    }
+
+    if let Some(target) = Target::host() {
+        let exe = dir.join(target.executable_name("continual_world"));
+        let ran = clock::output_within(&mut Command::new(&exe), true).unwrap();
+        assert!(
+            ran.status.success(),
+            "continual_world binary failed: {}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&ran.stdout);
+        assert!(
+            stdout.contains("normal agent=") && stdout.contains("shifted agent="),
+            "unexpected stdout:\n{stdout}"
+        );
+    }
+}
+
 

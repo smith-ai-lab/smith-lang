@@ -1,0 +1,121 @@
+use env (Action, Body, World, frame_mean, normal_rule, render, rule_for, shifted_rule, step, world_init, zero_action)
+use std.float (abs)
+use std.random (seeded)
+use std.test (Failed, expect)
+
+fn body_in_bounds(b: Body) -> bool {
+  b.x >= b.radius and b.x <= 1.0 - b.radius and b.y >= b.radius and b.y <= 1.0 - b.radius
+}
+
+fn world_in_bounds(w: World) -> bool {
+  body_in_bounds(w.agent) and body_in_bounds(w.ball_a) and body_in_bounds(w.ball_b)
+}
+
+fn frame_valid_and_smooth(frame: [16, 16]f32) -> bool {
+  mut all_ok = true
+  mut min_v: f32 = 1.0
+  mut max_v: f32 = 0.0
+  loop row in 0..16 {
+    loop col in 0..16 {
+      v = frame[row, col]
+      if v != v or v < 0.0 or v > 1.0 {
+        all_ok = false
+      }
+      if v < min_v { min_v = v }
+      if v > max_v { max_v = v }
+    }
+  }
+  all_ok and (max_v - min_v > 0.1)
+}
+
+fn frame_l1_diff(a: [16, 16]f32, b: [16, 16]f32) -> f32 {
+  sum(for row, col { abs(a[row, col] - b[row, col]) })
+}
+
+fn test_determinism() -> Result[(), Failed] {
+  mut w1 = world_init(seeded(12345))
+  mut w2 = world_init(seeded(12345))
+  rule = normal_rule()
+  loop i in 0..30 {
+    act = if i % 3 == 0 { Action(ax: 0.6, ay: -0.3) } else { zero_action() }
+    w1 = step(w1, act, rule)
+    w2 = step(w2, act, rule)
+  }
+  f1 = render(w1)
+  f2 = render(w2)
+  zero: f32 = 0.0
+  try expect { w1.agent.x == w2.agent.x }
+  try expect { w1.agent.y == w2.agent.y }
+  try expect { w1.ball_a.x == w2.ball_a.x }
+  try expect { w1.ball_b.y == w2.ball_b.y }
+  expect { frame_l1_diff(f1, f2) == zero }
+}
+
+fn test_bounded_and_smooth_frames() -> Result[(), Failed] {
+  mut w = world_init(seeded(7))
+  mut all_bounded = world_in_bounds(w)
+  mut all_frames_ok = frame_valid_and_smooth(render(w))
+  loop i in 0..220 {
+    rule = rule_for(i >= 100 and i < 160)
+    act = if i % 4 == 0 { Action(ax: 1.5, ay: -1.0) } else if i % 4 == 2 { Action(ax: -1.2, ay: 1.4) } else { zero_action() }
+    w = step(w, act, rule)
+    if not world_in_bounds(w) {
+      all_bounded = false
+    }
+    if i == 50 or i == 110 or i == 170 or i == 219 {
+      if not frame_valid_and_smooth(render(w)) {
+        all_frames_ok = false
+      }
+    }
+  }
+  try expect { all_bounded }
+  try expect { all_frames_ok }
+  expect { w.step_count == 220 }
+}
+
+fn test_action_sensitivity() -> Result[(), Failed] {
+  mut w_zero = world_init(seeded(99))
+  mut w_push = world_init(seeded(99))
+  rule = normal_rule()
+  push = Action(ax: 1.0, ay: 0.0)
+  loop _ in 0..10 {
+    w_zero = step(w_zero, zero_action(), rule)
+    w_push = step(w_push, push, rule)
+  }
+  dx = abs(w_push.agent.x - w_zero.agent.x)
+  frame_diff = frame_l1_diff(render(w_push), render(w_zero))
+  min_dx: f32 = 0.05
+  min_frame_diff: f32 = 0.5
+  try expect { dx > min_dx }
+  expect { frame_diff > min_frame_diff }
+}
+
+fn test_rule_shift_and_return() -> Result[(), Failed] {
+  mut w_normal = world_init(seeded(314))
+  mut w_shifted = world_init(seeded(314))
+  normal = normal_rule()
+  shifted = shifted_rule()
+
+  // Diverge under normal vs shifted rules (opposite gravity direction).
+  loop _ in 0..25 {
+    w_normal = step(w_normal, zero_action(), normal)
+    w_shifted = step(w_shifted, zero_action(), shifted)
+  }
+  dy_shift = abs(w_shifted.agent.y - w_normal.agent.y)
+  min_dy: f32 = 0.05
+  try expect { dy_shift > min_dy }
+
+  // Toggle back to normal_rule() from a shared centered state and verify identical normal dynamics.
+  base = World(
+    agent: Body(x: 0.5, y: 0.5, vx: 0.0, vy: 0.0, radius: 0.10, brightness: 1.00),
+    ball_a: Body(x: 0.25, y: 0.25, vx: 0.0, vy: 0.0, radius: 0.12, brightness: 0.72),
+    ball_b: Body(x: 0.75, y: 0.25, vx: 0.0, vy: 0.0, radius: 0.09, brightness: 0.48),
+    step_count: 0,
+  )
+  after_shift = step(base, zero_action(), rule_for(true))
+  after_return = step(base, zero_action(), rule_for(false))
+  zero: f32 = 0.0
+  try expect { after_shift.agent.vy < zero }
+  try expect { after_return.agent.vy > zero }
+  expect { frame_mean(render(after_return)) > zero }
+}
