@@ -403,6 +403,7 @@ fn gen_route_case(g: &mut Gen) -> RouteCase {
             }
         }
     }
+    params.sort_by_key(|(_, ty)| ty.contains('='));
     let count = g.below(4);
     let mut segments = Vec::with_capacity(count);
     for _ in 0..count {
