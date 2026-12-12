@@ -1,0 +1,130 @@
+use std.autodiff (grad, stop_grad, value_and_grad)
+use std.float (sqrt)
+use std.nn (Linear, ema_update, init_linear, linear, patchify, rms_norm, rms_norm_init, silu, vicreg_loss)
+use std.optim (Adam, adam_update, init_adam)
+use std.random (Key)
+
+// Continuous perceptual encoder mapping a rendered `[16, 16]f32` physics frame
+// into a compact `[2]f32` continuous latent vector via `8x8` patchification
+// (`nn.patchify`), spatial patch pooling + `RMSNorm`, learned `Linear` stem,
+// and `silu`.
+pub struct Encoder {
+  pub stem: Linear[4, 2]
+}
+
+// Deterministic initialization of `Encoder` from a `std.random.Key`.
+pub fn encoder_init(key: take Key) -> Encoder {
+  Encoder(stem: init_linear(take key))
+}
+
+// Extracts frame `idx` from a `[2, 16, 16]f32` batch.
+pub fn frame_at(frames: [2, 16, 16]f32, idx: 0..2) -> [16, 16]f32 {
+  for r, c { frames[idx, r, c] }
+}
+
+// Patchifies a `[16, 16]f32` rendered physics frame into 4 `8x8` patches via
+// `nn.patchify`, summarizes each spatial patch continuously, and RMS-normalizes.
+pub fn patch_features(frame: [16, 16]f32) -> [4]f32 {
+  hwc: [16, 16, 1]f32 = for r, c, ch { frame[r, c] }
+  patches: [4, 64]f32 = patchify(hwc, 8)
+  raw: [4]f32 = for p { mean(for k { patches[p, k] }) }
+  rms_norm(rms_norm_init[4](), raw)
+}
+
+// Extracts normalized continuous patch features for a 2-frame batch `[2, 16, 16]f32` -> `[2, 4]f32`.
+pub fn patch_features_batch(frames: [2, 16, 16]f32) -> [2, 4]f32 {
+  p0 = patch_features(frame_at(frames, 0))
+  p1 = patch_features(frame_at(frames, 1))
+  for i, p {
+    if i == 0 { p0[p] } else { p1[p] }
+  }
+}
+
+// Encodes a single rendered `[16, 16]f32` physics frame into a continuous `[2]f32` latent.
+pub fn encode_frame(enc: Encoder, frame: [16, 16]f32) -> [2]f32 {
+  feats = patch_features(frame)
+  h0 = linear(enc.stem, feats)
+  for d { silu(h0[d]) }
+}
+
+// Encodes pre-extracted patch features `[2, 4]f32` into `[2, 2]f32` continuous latents.
+pub fn encode_batch_feats(enc: Encoder, feats: [2, 4]f32) -> [2, 2]f32 {
+  w = enc.stem.weight
+  b = enc.stem.bias
+  for i, d {
+    silu(sum(for k { w[d, k] * feats[i, k] }) + b[d])
+  }
+}
+
+// Encodes a 2-frame batch `[2, 16, 16]f32` into `[2, 2]f32` continuous latents.
+pub fn encode_batch(enc: Encoder, frames: [2, 16, 16]f32) -> [2, 2]f32 {
+  encode_batch_feats(enc, patch_features_batch(frames))
+}
+
+// Differentiable VICReg objective for a pre-patchified batch against frozen EMA targets.
+pub fn vicreg_batch_loss(
+  online: Encoder,
+  feats_t: [2, 4]f32,
+  z_target: [2, 2]f32,
+) -> f32 {
+  z_pred = encode_batch_feats(online, feats_t)
+  vicreg_loss(z_pred, z_target)
+}
+
+// Computes the VICReg objective across consecutive environment frames:
+// `z_pred = online(frame_t)` against `z_target = stop_grad(target(frame_{t+1}))`.
+pub fn vicreg_transition_loss(
+  online: Encoder,
+  target: Encoder,
+  frames_t: [2, 16, 16]f32,
+  frames_next: [2, 16, 16]f32,
+) -> f32 {
+  feats_t = patch_features_batch(frames_t)
+  z_target = stop_grad(encode_batch(target, frames_next))
+  vicreg_batch_loss(online, feats_t, z_target)
+}
+
+// Initializes Adam for `Encoder`.
+pub fn init_encoder_adam(online: Encoder, lr: f32) -> Adam[Encoder] {
+  init_adam(online, lr, 0.9, 0.999, 0.00000001, 0.0)
+}
+
+// Smoothly updates the EMA target encoder weights from the online encoder.
+pub fn ema_step(target: Encoder, online: Encoder, decay: f32) -> Encoder {
+  ema_update(target, online, decay)
+}
+
+// Surrogate inner product for reverse-mode vector-Jacobian product through `Encoder`.
+fn encoder_vjp_obj(enc: Encoder, feats_t: [2, 4]f32, dz: [2, 2]f32) -> f32 {
+  z = encode_batch_feats(enc, feats_t)
+  sum(for i, d { z[i, d] * dz[i, d] })
+}
+
+// Performs one VICReg + EMA training step using `std.autodiff` (`value_and_grad`
+// and `grad` via exact reverse-mode chain rule), `std.optim.adam_update`, and
+// `std.nn.ema_update`.
+pub fn train_step(
+  online: Encoder,
+  target: Encoder,
+  opt: Adam[Encoder],
+  frames_t: [2, 16, 16]f32,
+  frames_next: [2, 16, 16]f32,
+  ema_decay: f32,
+) -> (f32, Encoder, Encoder, Adam[Encoder]) {
+  feats_t = patch_features_batch(frames_t)
+  z_target = stop_grad(encode_batch(target, frames_next))
+  z_pred = encode_batch_feats(online, feats_t)
+  (loss, dz) = value_and_grad(z_pred) { zp -> vicreg_loss(zp, z_target) }
+  grads = grad(encoder_vjp_obj)(online, feats_t, dz)
+  (next_opt, next_online) = adam_update(opt, online, grads)
+  next_target = ema_step(target, next_online, ema_decay)
+  (loss, next_online, next_target, next_opt)
+}
+
+// Mean per-dimension standard deviation across a batch of latents,
+// used to verify non-collapsed representations.
+pub fn latent_mean_std(z: [2, 2]f32) -> f32 {
+  mu: [2]f32 = for j { mean(for i { z[i, j] }) }
+  var: [2]f32 = for j { mean(for i { (z[i, j] - mu[j]) ^ 2 }) }
+  mean(for j { sqrt(var[j] + 0.0001) })
+}

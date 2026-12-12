@@ -1686,6 +1686,61 @@ pub(crate) fn run(
     result
 }
 
+/// Expands whole-number type parameters across a standalone module and its
+/// imports before running `f` (used by `check_module` on unreached files).
+pub(crate) fn run_module(
+    name: &str,
+    library: &Library,
+    f: impl FnOnce() -> Result<Vec<Error>, Vec<Error>>,
+) -> Result<Vec<Error>, Vec<Error>> {
+    let mut state = State::default();
+    state.files.push(FileState::default());
+    module_file(&mut state, library, name);
+    if state.modules.is_empty() {
+        STATE.with(|s| *s.borrow_mut() = State::default());
+        return f();
+    }
+    STATE.with(|s| *s.borrow_mut() = state);
+    let result = f();
+    let result = STATE.with(|s| {
+        let s = s.borrow();
+        match result {
+            Ok(warnings) => Ok(put_back_errors(&s, warnings, false)),
+            Err(errors) => Err(put_back_errors(&s, errors, true)),
+        }
+    });
+    STATE.with(|s| *s.borrow_mut() = State::default());
+    result
+}
+
+fn put_back_errors(state: &State, errors: Vec<Error>, says: bool) -> Vec<Error> {
+    errors
+        .into_iter()
+        .map(|mut e| {
+            let mut note = String::new();
+            // A place in a module is the module's lines, and a place in a
+            // copy is in lines after those of the module.
+            let within = e.pos.line % STEP;
+            if within >= LINES {
+                let id = within / LINES - 1;
+                e.pos.line = e.pos.line - within + within % LINES;
+                if let Some((file, name, numbers)) = state.copies.get(id)
+                    && let Some(template) = state.files[*file].templates.get(name)
+                    && says
+                {
+                    let given: Vec<String> = (template.params.iter().zip(numbers))
+                        .map(|(p, n)| format!("`{}` as {n}", p.name))
+                        .collect();
+                    note = format!(", with {}", given.join(" and "));
+                }
+            }
+            e.message = format!("{}{note}", written(&e.message));
+            e.fix = e.fix.map(|f| written(&f));
+            e
+        })
+        .collect()
+}
+
 /// Puts each error and warning found in a copy at the place the item has,
 /// says the numbers it was found for, and writes the name of each copy as it
 /// is written in a file.
@@ -1693,33 +1748,8 @@ fn put_back(state: &State, result: Result<Checked, Vec<Error>>) -> Result<Checke
     // An error says the numbers its copy was made for. A warning does not, as
     // it is about the item, which a copy no code reaches is dead in as much as
     // the item is.
-    let fix = |errors: Vec<Error>, says: bool| -> Vec<Error> {
-        errors
-            .into_iter()
-            .map(|mut e| {
-                let mut note = String::new();
-                // A place in a module is the module's lines, and a place in a
-                // copy is in lines after those of the module.
-                let within = e.pos.line % STEP;
-                if within >= LINES {
-                    let id = within / LINES - 1;
-                    e.pos.line = e.pos.line - within + within % LINES;
-                    if let Some((file, name, numbers)) = state.copies.get(id)
-                        && let Some(template) = state.files[*file].templates.get(name)
-                        && says
-                    {
-                        let given: Vec<String> = (template.params.iter().zip(numbers))
-                            .map(|(p, n)| format!("`{}` as {n}", p.name))
-                            .collect();
-                        note = format!(", with {}", given.join(" and "));
-                    }
-                }
-                e.message = format!("{}{note}", written(&e.message));
-                e.fix = e.fix.map(|f| written(&f));
-                e
-            })
-            .collect()
-    };
+    let fix =
+        |errors: Vec<Error>, says: bool| -> Vec<Error> { put_back_errors(state, errors, says) };
     match result {
         Ok(mut checked) => {
             checked.warnings = fix(checked.warnings, false);

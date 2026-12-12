@@ -1,8 +1,9 @@
+use encoder (encode_frame, encoder_init)
 use env (Action, World, frame_mean, normal_rule, render, shifted_rule, step, world_init, zero_action)
 use std.console (Console, print)
 use std.random (seeded)
 
-pub fn rollout_summary(seed: u64, steps: Nat, shifted: bool) -> (World, f32) {
+pub fn rollout_summary(seed: u64, steps: Nat, shifted: bool) -> (World, f32, [2]f32) {
   rule = if shifted { shifted_rule() } else { normal_rule() }
   mut w = world_init(seeded(seed))
   loop i in 0..steps {
@@ -10,12 +11,13 @@ pub fn rollout_summary(seed: u64, steps: Nat, shifted: bool) -> (World, f32) {
     w = step(w, act, rule)
   }
   frame = render(w)
-  (w, frame_mean(frame))
+  enc = encoder_init(seeded(7))
+  (w, frame_mean(frame), encode_frame(enc, frame))
 }
 
 fn main() <Console, Alloc> {
-  (normal_world, normal_energy) = rollout_summary(42, 40, false)
-  (shifted_world, shifted_energy) = rollout_summary(42, 40, true)
-  print("normal agent=({normal_world.agent.x}, {normal_world.agent.y}) energy={normal_energy}")
-  print("shifted agent=({shifted_world.agent.x}, {shifted_world.agent.y}) energy={shifted_energy}")
+  (normal_world, normal_energy, normal_z) = rollout_summary(42, 40, false)
+  (shifted_world, shifted_energy, shifted_z) = rollout_summary(42, 40, true)
+  print("normal agent=({normal_world.agent.x}, {normal_world.agent.y}) energy={normal_energy} z0={normal_z[0]}")
+  print("shifted agent=({shifted_world.agent.x}, {shifted_world.agent.y}) energy={shifted_energy} z0={shifted_z[0]}")
 }

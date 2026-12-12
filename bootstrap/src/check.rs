@@ -6380,7 +6380,7 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
             items = names;
             made = Some((tokens, errors));
         }
-        let stripped_std = standard && !self.whole && made.is_some();
+        let stripped_std = standard && (!self.whole || self.checking_module) && made.is_some();
         if standard && !self.whole && made.is_none() {
             if let Some(std_idx) = builtin_std {
                 if let Some(cached) = cached_std_module(std_idx) {

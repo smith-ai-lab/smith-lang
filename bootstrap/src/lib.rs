@@ -341,7 +341,8 @@ fn check_reports(checked: check::Checked) -> Vec<diag::Error> {
 /// that no file that is built reaches: what its `use` lines and its syntax
 /// say.
 pub fn check_module(name: &str, project: &Project) -> Vec<diag::Error> {
-    match check::check_module(name, &project.library()) {
+    let library = project.library();
+    match values::run_module(name, &library, || check::check_module(name, &library)) {
         Ok(found) | Err(found) => in_order(found),
     }
 }

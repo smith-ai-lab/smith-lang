@@ -2,7 +2,7 @@ use std.bits (bit_and, bit_or, shift_right)
 use std.fs
 use std.int (wrapping_add, wrapping_mul, wrapping_shift_left)
 use std.list (freeze, push, with_capacity)
-use std.text (Text, append, append_ascii, finish, from_utf8, new)
+use std.text (append, append_ascii, finish, from_utf8, new)
 
 // Typed error returned by `safetensors.save` and `safetensors.load`.
 pub enum SafetensorsError {
