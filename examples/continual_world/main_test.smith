@@ -1,8 +1,11 @@
 use encoder (Encoder, ema_step, encode_batch, encode_frame, encoder_init, frame_at, init_encoder_adam, latent_mean_std, train_step, vicreg_transition_loss)
 use env (Action, Body, World, frame_mean, normal_rule, render, rule_for, shifted_rule, step, world_init, zero_action)
+use main (parse_args)
 use path_a (PathA, PathAConfig, default_config, no_memory_config, observe_and_learn, path_a_init, predict_next_latent)
+use path_b
 use std.float (abs)
 use std.fs (memory)
+use std.optim
 use std.random (seeded)
 use std.safetensors
 use std.test (Failed, expect)
@@ -470,5 +473,170 @@ fn test_path_a_cpu_gpu_parity_and_safetensors() -> Result[(), Failed] <Gpu, Allo
   }
   expect { ok }
 }
+
+fn gpu_eval_path_b(
+  model: path_b.PathB,
+  opt: optim.Muon[path_b.PathBHead],
+  frame_t: [16, 16]f32,
+  action: Action,
+  frame_next: [16, 16]f32,
+  cfg: path_b.PathBConfig,
+) -> ([2]f32, f32, Nat) <Gpu> {
+  with device(gpu)
+  res = path_b.observe_and_learn(model, opt, frame_t, action, frame_next, cfg)
+  (res.pred, res.pre_loss, res.loop_steps)
+}
+
+fn test_path_b_online_error_decreases() -> Result[(), Failed] {
+  mut model = path_b.path_b_init(seeded(5001))
+  cfg = path_b.default_config()
+  mut opt = path_b.init_path_b_muon(model)
+  mut w = world_init(seeded(5002))
+  rule = normal_rule()
+
+  mut early_loss: f32 = 0.0
+  mut late_loss: f32 = 0.0
+  mut total_loops: f32 = 0.0
+
+  loop i in 0..24 {
+    act = sample_action(i)
+    f_t = render(w)
+    w_next = step(w, act, rule)
+    f_next = render(w_next)
+    res = path_b.observe_and_learn(model, opt, f_t, act, f_next, cfg)
+    if i < 6 {
+      early_loss = early_loss + res.pre_loss
+    }
+    if i >= 18 {
+      late_loss = late_loss + res.pre_loss
+    }
+    total_loops = total_loops + float(res.loop_steps)
+    model = res.model
+    opt = res.opt
+    w = w_next
+  }
+
+  min_loops: f32 = 24.0
+  try expect { early_loss == early_loss and late_loss == late_loss }
+  try expect { total_loops >= min_loops }
+  expect { late_loss < early_loss }
+}
+
+fn test_path_b_rule_shift_retention() -> Result[(), Failed] {
+  mut model = path_b.path_b_init(seeded(6001))
+  cfg = path_b.default_config()
+  mut opt = path_b.init_path_b_muon(model)
+  mut w = world_init(seeded(6002))
+
+  mut p1_early: f32 = 0.0
+  mut p2_early: f32 = 0.0
+  mut p2_late: f32 = 0.0
+  mut p3_ret: f32 = 0.0
+
+  // Phase 1 (0..20): normal rule
+  // Phase 2 (20..40): shifted rule
+  // Phase 3 (40..60): return to normal rule
+  loop i in 0..60 {
+    rule = rule_for(i >= 20 and i < 40)
+    act = sample_action(i)
+    f_t = render(w)
+    w_next = step(w, act, rule)
+    f_next = render(w_next)
+    res = path_b.observe_and_learn(model, opt, f_t, act, f_next, cfg)
+    if i < 5 {
+      p1_early = p1_early + res.pre_loss
+    }
+    if i >= 20 and i < 25 {
+      p2_early = p2_early + res.pre_loss
+    }
+    if i >= 35 and i < 40 {
+      p2_late = p2_late + res.pre_loss
+    }
+    if i >= 55 {
+      p3_ret = p3_ret + res.pre_loss
+    }
+    model = res.model
+    opt = res.opt
+    w = w_next
+  }
+
+  try expect { p1_early == p1_early and p2_early == p2_early and p2_late == p2_late and p3_ret == p3_ret }
+  try expect { p2_late < p2_early }
+  expect { p3_ret < p1_early }
+}
+
+fn test_path_b_cpu_gpu_parity_and_safetensors() -> Result[(), Failed] <Gpu, Alloc> {
+  model = path_b.path_b_init(seeded(7001))
+  cfg = path_b.default_config()
+  opt = path_b.init_path_b_muon(model)
+
+  w0 = world_init(seeded(7002))
+  act = Action(ax: 0.8, ay: -0.4)
+  f0 = render(w0)
+  w1 = step(w0, act, normal_rule())
+  f1 = render(w1)
+  w2 = step(w1, act, normal_rule())
+  f2 = render(w2)
+
+  res_cpu = path_b.observe_and_learn(model, opt, f0, act, f1, cfg)
+  (gpu_pred, gpu_loss, gpu_loops) = gpu_eval_path_b(model, opt, f0, act, f1, cfg)
+
+  tol: f32 = 0.00001
+  try expect { latent_l1_diff(res_cpu.pred, gpu_pred) < tol }
+  try expect { abs(res_cpu.pre_loss - gpu_loss) < tol }
+  try expect { res_cpu.loop_steps == gpu_loops }
+
+  (pred_before, loops_before) = path_b.predict_next_latent(res_cpu.model, f1, act, cfg)
+  step_before = path_b.observe_and_learn(res_cpu.model, res_cpu.opt, f1, act, f2, cfg)
+
+  ok = memory([]) {
+    match safetensors.save("path_b.safetensors", res_cpu.model) {
+      .ok(_) {
+        match safetensors.load[path_b.PathB]("path_b.safetensors") {
+          .ok(loaded) {
+            (pred_after, loops_after) = path_b.predict_next_latent(loaded, f1, act, cfg)
+            step_after = path_b.observe_and_learn(loaded, res_cpu.opt, f1, act, f2, cfg)
+            zero: f32 = 0.0
+            latent_l1_diff(pred_before, pred_after) == zero and
+              loops_before == loops_after and
+              latent_l1_diff(step_before.pred, step_after.pred) == zero and
+              abs(step_before.pre_loss - step_after.pre_loss) == zero and
+              step_before.loop_steps == step_after.loop_steps
+          }
+          .err(_) { false }
+        }
+      }
+      .err(_) { false }
+    }
+  }
+  expect { ok }
+}
+
+fn test_cli_parses_flags() -> Result[(), Failed] <Alloc> {
+  defaults_ok = match parse_args([]) {
+    .ok(cfg) { not cfg.cpu and cfg.path == "both" and cfg.shift and cfg.steps == 30 }
+    .err(_) { false }
+  }
+  try expect { defaults_ok }
+
+  custom_ok = match parse_args(["--cpu", "--path", "b", "--no-shift", "--steps=12"]) {
+    .ok(cfg) { cfg.cpu and cfg.path == "b" and not cfg.shift and cfg.steps == 12 }
+    .err(_) { false }
+  }
+  try expect { custom_ok }
+
+  path_a_ok = match parse_args(["--path=a", "--shift", "--steps", "18"]) {
+    .ok(cfg) { not cfg.cpu and cfg.path == "a" and cfg.shift and cfg.steps == 18 }
+    .err(_) { false }
+  }
+  try expect { path_a_ok }
+
+  help_ok = match parse_args(["--help"]) {
+    .err(.help(_)) { true }
+    _ { false }
+  }
+  expect { help_ok }
+}
+
 
 

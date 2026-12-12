@@ -4160,6 +4160,7 @@ fn check_file(
         drop(names);
         let mut hit_limit = true;
         let mut last_pos = Pos::START;
+        let mut skip_bodies: Set<Template> = Set::default();
         for _ in 0..16 {
             let (splices, back_res) = {
                 let n = rebuild_names(&file);
@@ -4179,8 +4180,16 @@ fn check_file(
                     refused_qualified,
                     &mut pass_errors,
                 );
-                let mut checker =
-                    run_checker(&defs, pass_errors, main, start_at, &reached, &unbuilt);
+                let mut checker = run_checker_with(
+                    &defs,
+                    pass_errors,
+                    main,
+                    start_at,
+                    &reached,
+                    &unbuilt,
+                    &skip_bodies,
+                    false,
+                );
                 if !checker.errors.is_empty() {
                     if checker.errors.iter().any(|e| !of_prelude(e.pos)) {
                         checker.errors.retain(|e| !of_prelude(e.pos));
@@ -4192,6 +4201,47 @@ fn check_file(
                 } else {
                     code::evaluate_calls(&defs, &checker)?
                 };
+                if !splices.is_empty() {
+                    let owners_with_calls: Set<Template> =
+                        checker.code_calls.iter().map(|s| s.owner).collect();
+                    let can_skip_std = |pos: Pos| -> bool {
+                        let m = module_of(pos);
+                        defs.resolution.modules.get(&m).is_some_and(|info| {
+                            info.name.starts_with("std.")
+                                && info.name != "std.nn"
+                                && !info.name.starts_with("std.nn.")
+                                && info.name != "std.float"
+                        })
+                    };
+                    for &item in &reached {
+                        match item {
+                            Item::Fn(f) if !defs.is_operation(f) => {
+                                let t = Template::Free(f);
+                                if !owners_with_calls.contains(&t)
+                                    && (code::is_code_fn(&defs, &defs.signatures[f])
+                                        || can_skip_std(defs.file.functions[f].pos))
+                                {
+                                    skip_bodies.insert(t);
+                                }
+                            }
+                            Item::Impl(i) if !unbuilt.contains(&i) => {
+                                if let Some(info) = &defs.impls[i]
+                                    && can_skip_std(defs.file.impls[i].pos)
+                                {
+                                    for (fi, at) in info.fns.iter().enumerate() {
+                                        if at.is_some() {
+                                            let t = Template::Impl(i, fi);
+                                            if !owners_with_calls.contains(&t) {
+                                                skip_bodies.insert(t);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 drop(checker);
                 (splices, defs.resolution)
             };
@@ -4777,6 +4827,29 @@ fn run_checker<'a>(
     reached: &[Item],
     unbuilt: &Set<usize>,
 ) -> Checker<'a> {
+    run_checker_with(
+        defs,
+        errors,
+        main,
+        start_at,
+        reached,
+        unbuilt,
+        &Set::default(),
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_checker_with<'a>(
+    defs: &'a Defs<'a>,
+    errors: Vec<Error>,
+    main: usize,
+    start_at: usize,
+    reached: &[Item],
+    unbuilt: &Set<usize>,
+    skip_bodies: &Set<Template>,
+    run_final_checks: bool,
+) -> Checker<'a> {
     let mut checker = Checker::new(defs, errors);
     checker.main(main);
     for &item in reached {
@@ -4788,18 +4861,34 @@ fn run_checker<'a>(
             Item::Impl(i) => checker.implementation(i),
         }
     }
+    let skip_macro_impl = |f: usize| -> bool {
+        if run_final_checks {
+            return false;
+        }
+        if code::is_code_fn(defs, &defs.signatures[f]) {
+            return true;
+        }
+        let m = module_of(defs.file.functions[f].pos);
+        defs.resolution
+            .modules
+            .get(&m)
+            .is_some_and(|info| info.name == "std.autodiff")
+    };
     for &item in reached {
         match item {
             Item::Fn(f) if defs.is_operation(f) => {}
             Item::Fn(f) => {
-                if check_property_params(defs, f, &mut checker.errors) {
+                if !skip_bodies.contains(&Template::Free(f))
+                    && !skip_macro_impl(f)
+                    && check_property_params(defs, f, &mut checker.errors)
+                {
                     checker.body(Template::Free(f));
                 }
             }
             Item::Impl(i) if !unbuilt.contains(&i) => {
                 if let Some(info) = &defs.impls[i] {
                     for (fi, at) in info.fns.iter().enumerate() {
-                        if at.is_some() {
+                        if at.is_some() && !skip_bodies.contains(&Template::Impl(i, fi)) {
                             checker.body(Template::Impl(i, fi));
                         }
                     }
@@ -4808,13 +4897,15 @@ fn run_checker<'a>(
             Item::Impl(_) | Item::Struct(_) | Item::Enum(_) | Item::Trait(_) => {}
         }
     }
-    checker.recursion(start_at, &mut Set::default(), &mut Set::default());
-    for (k, f) in defs.file.functions.iter().enumerate() {
-        if (is_proof(f) || defs.is_proof_fn_def(k)) && !of_prelude(f.pos) {
-            checker.recursion(k, &mut Set::default(), &mut Set::default());
+    if run_final_checks {
+        checker.recursion(start_at, &mut Set::default(), &mut Set::default());
+        for (k, f) in defs.file.functions.iter().enumerate() {
+            if (is_proof(f) || defs.is_proof_fn_def(k)) && !of_prelude(f.pos) {
+                checker.recursion(k, &mut Set::default(), &mut Set::default());
+            }
         }
+        checker.check_gpu_scopes(reached, unbuilt, start_at);
     }
-    checker.check_gpu_scopes(reached, unbuilt, start_at);
     checker
 }
 

@@ -1,0 +1,262 @@
+use encoder (Encoder, encode_frame, encoder_init)
+use env (Action)
+use std.autodiff (grad)
+use std.float (sqrt)
+use std.nn (Linear, RMSNorm, SwiGLU, init_linear, linear, mse, rms_norm, rms_norm_init, swiglu, swiglu_init)
+use std.nn.attention (Attention, attention_init)
+use std.nn.attention
+use std.nn.memory
+use std.optim
+use std.random (Key, split)
+
+// Slow readout head for Path B updated online via `std.autodiff.grad` and
+// `std.optim.Muon` (Newton-Schulz orthogonalized momentum on 2D `weight`,
+// AdamW fallback on 1D `bias`).
+pub struct PathBHead {
+  pub head: Linear[2, 2]
+}
+
+// Path B continual learner: perceptual `Encoder` + state-action token projection
+// + looped causal RoPE `Attention` + `RMSNorm` + `SwiGLU` block + Muon-trained
+// `PathBHead` readout + surprise-driven fast-weight `Titans` neural memory +
+// short continuous 2-token context window.
+// All leaves are `f32`, so the full model state round-trips through `std.safetensors`.
+pub struct PathB {
+  pub encoder: Encoder
+  pub in_proj: Linear[4, 2]
+  pub attn: Attention[2, 1, 1, 2]
+  pub ffn: SwiGLU[2, 2]
+  pub norm_out: RMSNorm[2]
+  pub slow: PathBHead
+  pub memory: memory.Titans[4, 2]
+  pub ctx: [2, 2]f32
+}
+
+// Hyperparameters controlling Path B looped depth and online Titans fast-weight
+// memory updates.
+pub struct PathBConfig {
+  pub tol: f32
+  pub max_loops: Nat
+  pub mem_lr: f32
+  pub mem_momentum: f32
+  pub mem_decay: f32
+}
+
+// Output of a single online Path B transition step.
+pub struct PathBStepResult {
+  pub model: PathB
+  pub opt: optim.Muon[PathBHead]
+  pub pred: [2]f32
+  pub pre_loss: f32
+  pub loop_steps: Nat
+}
+
+// Deterministic initialization of `PathB` from a `std.random.Key`.
+pub fn path_b_init(key: take Key) -> PathB {
+  (k_enc, k_rest1) = split(take key)
+  (k_in, k_rest2) = split(take k_rest1)
+  (k_attn, k_rest3) = split(take k_rest2)
+  (k_ffn, k_rest4) = split(take k_rest3)
+  (k_head, k_mem) = split(take k_rest4)
+
+  enc = encoder_init(take k_enc)
+  in_proj: Linear[4, 2] = init_linear(take k_in)
+  attn_layer: Attention[2, 1, 1, 2] = attention_init(take k_attn)
+  ffn_layer: SwiGLU[2, 2] = swiglu_init(take k_ffn)
+  head_layer: Linear[2, 2] = init_linear(take k_head)
+  mem: memory.Titans[4, 2] = memory.titans(take k_mem)
+  zeros_ctx: [2, 2]f32 = for t, d { 0.0 }
+
+  PathB(
+    encoder: enc,
+    in_proj: in_proj,
+    attn: attn_layer,
+    ffn: ffn_layer,
+    norm_out: rms_norm_init[2](),
+    slow: PathBHead(head: head_layer),
+    memory: mem,
+    ctx: zeros_ctx,
+  )
+}
+
+// Default Path B configuration with looped depth early stopping and Titans
+// fast-weight memory updates.
+pub fn default_config() -> PathBConfig {
+  PathBConfig(
+    tol: 0.02,
+    max_loops: 6,
+    mem_lr: 0.12,
+    mem_momentum: 0.85,
+    mem_decay: 0.01,
+  )
+}
+
+// Initializes the stateful `Muon` optimizer for `PathB`'s slow readout head.
+pub fn init_path_b_muon(model: PathB) -> optim.Muon[PathBHead] {
+  optim.muon_init(
+    model.slow,
+    0.05,
+    0.85,
+    0.001,
+    ns_steps: 3,
+    adam_lr: 0.04,
+  )
+}
+
+fn state_action_key(z_t: [2]f32, action: Action) -> [4]f32 {
+  [z_t[0], z_t[1], action.ax, action.ay]
+}
+
+fn next_context(model: PathB, sa: [4]f32) -> [2, 2]f32 {
+  cur_tok = linear(model.in_proj, sa)
+  for t, d {
+    if t == 0 { model.ctx[1, d] } else { cur_tok[d] }
+  }
+}
+
+fn norm2d(n: RMSNorm[2], h: [2, 2]f32) -> [2, 2]f32 {
+  rms_norm(n, h)
+}
+
+// One recurrent causal RoPE Attention + SwiGLU transformation with pre/post RMSNorm.
+fn block_transform(model: PathB, h: [2, 2]f32) -> [2, 2]f32 {
+  unit_norm: RMSNorm[2] = rms_norm_init[2]()
+  h_n1 = norm2d(unit_norm, h)
+  a_out = attention.apply(model.attn, h_n1, causal: true)
+  h_mid: [2, 2]f32 = for t, d { h[t, d] + 0.5 * a_out[t, d] }
+  h_n2 = norm2d(unit_norm, h_mid)
+  f_out = swiglu(model.ffn, h_n2)
+  h_pre: [2, 2]f32 = for t, d { h_mid[t, d] + 0.5 * f_out[t, d] }
+  norm2d(model.norm_out, h_pre)
+}
+
+// Krasnoselskii-Mann damped fixed-point step so looped latent refinement
+// stays bounded and converges smoothly to `||h_next - h|| < tol`.
+fn block_step(model: PathB, h: [2, 2]f32) -> [2, 2]f32 {
+  y = block_transform(model, h)
+  for t, d { 0.5 * h[t, d] + 0.5 * y[t, d] }
+}
+
+// Runs looped latent refinement up to `max_loops` steps, stopping early when
+// `||h_next - h|| < tol`. Returns `(h_final, loop_steps)`.
+fn run_looped_depth(
+  model: PathB,
+  h0: [2, 2]f32,
+  tol: f32,
+  max_loops: Nat,
+) -> ([2, 2]f32, Nat) {
+  mut h = h0
+  mut steps: Nat = 0
+  loop k in 0..max_loops {
+    h_next = block_step(model, h)
+    delta = sqrt(sum(for t, d { (h_next[t, d] - h[t, d]) ^ 2 }))
+    h = h_next
+    steps = k + 1
+    if delta < tol {
+      break
+    }
+  }
+  (h, steps)
+}
+
+fn head_predict(slow: PathBHead, last_tok: [2]f32, mem_ctx: [2]f32) -> [2]f32 {
+  head_out = linear(slow.head, last_tok)
+  for d { mem_ctx[d] + head_out[d] }
+}
+
+fn head_loss(slow: PathBHead, last_tok: [2]f32, mem_ctx: [2]f32, z_next: [2]f32) -> f32 {
+  w = slow.head.weight
+  b = slow.head.bias
+  0.5 * sum(for r {
+    (mem_ctx[r] + sum(for c { w[r, c] * last_tok[c] }) + b[r] - z_next[r]) ^ 2
+  })
+}
+
+// Predicts the next continuous latent `z_{t+1}` from `frame_t` and `action`
+// without modifying model weights, memory, or context.
+pub fn predict_next_latent(
+  model: PathB,
+  frame_t: [16, 16]f32,
+  action: Action,
+  cfg: PathBConfig,
+) -> ([2]f32, Nat) {
+  z_t = encode_frame(model.encoder, frame_t)
+  sa = state_action_key(z_t, action)
+  mem_ctx = memory.titans_query(model.memory, sa)
+  h0 = next_context(model, sa)
+  (h_final, loop_steps) = run_looped_depth(model, h0, cfg.tol, cfg.max_loops)
+  last_tok: [2]f32 = for d { h_final[1, d] }
+  (head_predict(model.slow, last_tok, mem_ctx), loop_steps)
+}
+
+// Performs one online continual learning step in latent space:
+// 1. Queries `Titans` fast-weight memory (before seeing `z_next`).
+// 2. Runs looped Attention + SwiGLU latent refinement with early stopping.
+// 3. Updates slow readout weights via `std.autodiff.grad` + `optim.muon_step`.
+// 4. Updates `Titans` fast weights online from surprise (`memory.titans_step`).
+pub fn observe_latent_step(
+  model: PathB,
+  opt: optim.Muon[PathBHead],
+  z_t: [2]f32,
+  action: Action,
+  z_next: [2]f32,
+  cfg: PathBConfig,
+) -> PathBStepResult {
+  sa = state_action_key(z_t, action)
+  mem_ctx = memory.titans_query(model.memory, sa)
+  h0 = next_context(model, sa)
+
+  (h_final, loop_steps) = run_looped_depth(
+    model,
+    h0,
+    cfg.tol,
+    cfg.max_loops,
+  )
+  last_tok: [2]f32 = for d { h_final[1, d] }
+  pred = head_predict(model.slow, last_tok, mem_ctx)
+  pre_loss = mse(pred, z_next)
+
+  grads = grad(head_loss)(model.slow, last_tok, mem_ctx, z_next)
+  (next_opt, next_slow) = optim.muon_step(opt, model.slow, grads)
+
+  (next_mem, _) = memory.titans_step(
+    model.memory,
+    sa,
+    z_next,
+    sa,
+    lr: cfg.mem_lr,
+    momentum: cfg.mem_momentum,
+    decay: cfg.mem_decay,
+  )
+
+  PathBStepResult(
+    model: PathB(
+      encoder: model.encoder,
+      in_proj: model.in_proj,
+      attn: model.attn,
+      ffn: model.ffn,
+      norm_out: model.norm_out,
+      slow: next_slow,
+      memory: next_mem,
+      ctx: h0,
+    ),
+    opt: next_opt,
+    pred: pred,
+    pre_loss: pre_loss,
+    loop_steps: loop_steps,
+  )
+}
+
+// Performs one end-to-end online Path B step from rendered `[16, 16]f32` frames.
+pub fn observe_and_learn(
+  model: PathB,
+  opt: optim.Muon[PathBHead],
+  frame_t: [16, 16]f32,
+  action: Action,
+  frame_next: [16, 16]f32,
+  cfg: PathBConfig,
+) -> PathBStepResult {
+  z_t = encode_frame(model.encoder, frame_t)
+  z_next = encode_frame(model.encoder, frame_next)
+  observe_latent_step(model, opt, z_t, action, z_next, cfg)
+}

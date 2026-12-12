@@ -1639,7 +1639,20 @@ pub(crate) fn run(
         .into_iter()
         .map(|t| (t.name.clone(), Rc::new(t)))
         .collect();
-    STATE.with(|s| *s.borrow_mut() = state);
+    STATE.with(|s| {
+        *s.borrow_mut() = state;
+        let mut s = s.borrow_mut();
+        for _ in 0..ROUNDS {
+            let before = s.copies.len();
+            let mut scratch_errors = Vec::new();
+            for f in 0..s.files.len() {
+                let _ = s.file_tokens(f, 0, &mut scratch_errors);
+            }
+            if s.copies.len() == before {
+                break;
+            }
+        }
+    });
     timings.record("prepare", begin.elapsed());
     let mut last = None;
     for _ in 0..ROUNDS {
@@ -1691,7 +1704,7 @@ pub(crate) fn run(
 pub(crate) fn run_module(
     name: &str,
     library: &Library,
-    f: impl FnOnce() -> Result<Vec<Error>, Vec<Error>>,
+    mut f: impl FnMut() -> Result<Vec<Error>, Vec<Error>>,
 ) -> Result<Vec<Error>, Vec<Error>> {
     let mut state = State::default();
     state.files.push(FileState::default());
@@ -1700,8 +1713,45 @@ pub(crate) fn run_module(
         STATE.with(|s| *s.borrow_mut() = State::default());
         return f();
     }
-    STATE.with(|s| *s.borrow_mut() = state);
-    let result = f();
+    STATE.with(|s| {
+        *s.borrow_mut() = state;
+        let mut s = s.borrow_mut();
+        for _ in 0..ROUNDS {
+            let before = s.copies.len();
+            let mut scratch_errors = Vec::new();
+            for file in 1..s.files.len() {
+                let _ = s.file_tokens(file, 0, &mut scratch_errors);
+            }
+            if s.copies.len() == before {
+                break;
+            }
+        }
+    });
+    let mut last = None;
+    for _ in 0..ROUNDS {
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.grew = false;
+            s.placed.clear();
+            for file in &mut s.files {
+                file.emitted = None;
+            }
+        });
+        let result = f();
+        let grew = STATE.with(|s| {
+            let s = s.borrow();
+            s.grew
+                || s.files.iter().enumerate().any(|(file, f)| {
+                    f.emitted
+                        .is_some_and(|had| s.copies.iter().filter(|c| c.0 == file).count() > had)
+                })
+        });
+        last = Some(result);
+        if !grew {
+            break;
+        }
+    }
+    let result = last.expect("one round ran");
     let result = STATE.with(|s| {
         let s = s.borrow();
         match result {
