@@ -1,0 +1,59 @@
+// Benchmark 1 (GPU f16): f16 storage (std.gpu.HalfBuffer) with f32 accumulation
+// GEMM [128, 128] @ [128, 128].
+use std.console (Console, print)
+use std.gpu (HalfBuffer, download_f16, run_f16, upload_f16)
+use std.time (Time, between, milliseconds, now)
+
+fn gemm_step(a_flat: [16384]f32, b: [128, 128]f32) -> ([16384]f32, f32) {
+  a: [128, 128]f32 = for i, j { a_flat[i * 128 + j] }
+  c: [128, 128]f32 = for i, j { sum(for k { a[i, k] * b[k, j] }) }
+  out_flat: [16384]f32 = for idx { c[idx / 128, idx % 128] }
+  (out_flat, c[0, 0])
+}
+
+fn main() <Gpu, Console, Time, Alloc> {
+  a_init: [16384]f32 = for idx {
+    i = idx / 128
+    j = idx % 128
+    v: f32 = float((i * 17 + j * 31) % 97)
+    (v - 48.0) * 0.01
+  }
+  b_init: [16384]f32 = for idx {
+    i = idx / 128
+    j = idx % 128
+    v: f32 = float((i * 23 + j * 13) % 89)
+    (v - 44.0) * 0.01
+  }
+
+  // Round-trip B through HalfBuffer so both operands use f16 storage precision.
+  b_buf: HalfBuffer[[16384]u16] = upload_f16(b_init)
+  b_f16_flat = download_f16(take b_buf)
+  b: [128, 128]f32 = for i, j { b_f16_flat[i * 128 + j] }
+
+  mut a_buf: HalfBuffer[[16384]u16] = upload_f16(a_init)
+
+  // Warmup
+  warm_c0 = run_f16(mut a_buf) { a_flat ->
+    (_, c0) = gemm_step(a_flat, b)
+    (a_init, c0)
+  }
+  mut acc: f32 = warm_c0
+
+  steps: Nat = 20
+  t0 = now()
+  loop _ in 0..steps {
+    c0 = run_f16(mut a_buf) { a_flat ->
+      (_, v0) = gemm_step(a_flat, b)
+      (a_init, v0)
+    }
+    acc = acc + c0
+  }
+  t1 = now()
+
+  _ = download_f16(take a_buf)
+  elapsed_ms = match between(t0, t1) {
+    .some(d) { milliseconds(d) }
+    .none { 0 }
+  }
+  print("RESULT benchmark=gemm_f16 backend=smith_gpu steps={steps} elapsed_ms={elapsed_ms} flops_per_step=4194304 checksum={acc}")
+}
