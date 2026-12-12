@@ -1,4 +1,4 @@
-//! Tests for `std.ssm` (ZOH discretization, `ssm_step`, differentiable `scan`,
+//! Tests for `std.nn.ssm` (ZOH discretization, `ssm_step`, differentiable `scan`,
 //! Mamba-style `SelectiveSsm` with `apply_step` / `apply_sequence`, sequence
 //! memory training via `std.autodiff` + `std.optim`, and `with device(gpu)` /
 //! `std.gpu.Buffer` compatibility).
@@ -74,7 +74,7 @@ fn ssm_discretize_zoh_and_softplus_forward_and_grad() {
     let source = r#"use std.autodiff (grad)
 use std.console (Console, print)
 use std.float (exp)
-use std.ssm (discretize_zoh, softplus)
+use std.nn.ssm (discretize_zoh, softplus)
 
 fn zoh_obj(a: [2]f32, dt: f32) -> f32 {
   b: [2]f32 = [1.5, -0.5]
@@ -133,7 +133,7 @@ fn ssm_step_matches_scan_and_apply_step_matches_apply_sequence() {
     let source = r#"use std.autodiff (grad)
 use std.console (Console, print)
 use std.random (seeded)
-use std.ssm (
+use std.nn.ssm (
   SelectiveSsm,
   apply_sequence,
   apply_step,
@@ -264,7 +264,7 @@ fn main() <Console, Alloc> {
 
 fn ssm_scan_handles_zero_negative_a_bar_and_t1() {
     let source = r#"use std.console (Console, print)
-use std.ssm (scan, ssm_step)
+use std.nn.ssm (scan, ssm_step)
 
 fn main() <Console, Alloc> {
   // 1. Parity for a_bar == 0.0 and a_bar < 0.0 (both ys and h_final).
@@ -341,7 +341,7 @@ fn main() <Console, Alloc> {
 fn ssm_scan_grad_wrt_a_bar_matches_finite_diff() {
     let source = r#"use std.autodiff (grad)
 use std.console (Console, print)
-use std.ssm (scan)
+use std.nn.ssm (scan)
 
 fn scan_a_bar_loss(
   a_bar: [1, 3]f32,
@@ -401,7 +401,7 @@ use std.console (Console, print)
 use std.nn (Linear)
 use std.optim (adam_update, init_adam)
 use std.random (seeded)
-use std.ssm (SelectiveSsm, apply_sequence, init_selective_ssm, init_state)
+use std.nn.ssm (SelectiveSsm, apply_sequence, init_selective_ssm, init_state)
 
 // Delayed-copy sequence memory task:
 // Input carries signal `s` at t = 0 followed by a silent zero step at t = 1;
@@ -459,7 +459,7 @@ fn ssm_typechecks_and_runs_in_gpu_device_scope_and_buffer() {
     let source = r#"use std.console (Console, print)
 use std.gpu
 use std.random (seeded)
-use std.ssm (
+use std.nn.ssm (
   SelectiveSsm,
   apply_sequence,
   apply_step,

@@ -1,4 +1,4 @@
-//! Tests for adaptive-compute predictive coding (`std.pc.settle_until`),
+//! Tests for adaptive-compute predictive coding (`std.nn.pc.settle_until`),
 //! fast-weight online memory (`std.nn.memory.Titans` and `std.nn.memory.Delta`),
 //! and non-collapsing continuous representation helpers (`std.nn.ema_update`,
 //! `std.nn.variance_loss`, `std.nn.covariance_loss`, `std.nn.vicreg_loss`),
@@ -69,7 +69,7 @@ fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
 
 fn pc_settle_until_adaptive_compute_and_max_steps() {
     let source = r#"use std.console (Console, print)
-use std.pc (PcNet, forward, init_pc_net, init_state, settle_until, total_energy)
+use std.nn.pc (PcNet, forward, init_pc_net, init_state, settle_until, total_energy)
 use std.random (seeded)
 
 fn main() <Console, Alloc> {
@@ -288,7 +288,7 @@ fn nn_vicreg_anti_collapse_autodiff_and_gpu() {
 use std.console (Console, print)
 use std.nn (Linear, covariance_loss, ema_update, init_linear, variance_loss, vicreg_loss)
 use std.nn.memory (Delta, Titans, delta, delta_step, titans, titans_step)
-use std.pc (PcNet, init_pc_net, init_state, settle_until)
+use std.nn.pc (PcNet, init_pc_net, init_state, settle_until)
 use std.random (seeded, split)
 
 fn vicreg_obj(pair: ([2, 2]f32, [2, 2]f32)) -> f32 {
@@ -320,7 +320,7 @@ fn gpu_check(seed: u64) -> f32 <Gpu> {
   l_o: Linear[2, 2] = init_linear(take k2)
   l_ema = ema_update(l_t, l_o, 0.99)
 
-  // Also verify std.pc.settle_until and std.nn.memory in with device(gpu).
+  // Also verify std.nn.pc.settle_until and std.nn.memory in with device(gpu).
   m_pc: PcNet[2, 3, 1] = init_pc_net(take k3)
   s_pc = init_state(m_pc, [1.0, 0.0])
   res_pc = settle_until(m_pc, s_pc, [1.0, 0.0], [0.5], max_steps: 4)

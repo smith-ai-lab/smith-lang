@@ -1,7 +1,7 @@
 ---
 type: specification
 title: Predictive coding and local learning
-description: std.pc, with Hebbian/Oja local synaptic rules and predictive coding (continuous iPC tick and settle-then-update infer/updates) over fixed-size models on CPU or GPU.
+description: std.nn.pc, with Hebbian/Oja local synaptic rules and predictive coding (continuous iPC tick and settle-then-update infer/updates) over fixed-size models on CPU or GPU.
 status: built
 built:
   - "Hebbian and Oja local rules (`hebbian`, `oja`, `hebbian_step`, `oja_step`) over `std.nn.Linear[i, o]`"
@@ -14,7 +14,7 @@ built:
 
 # Predictive coding and local learning
 
-The module `std.pc` holds fixed-size, effect-free local learning rules: Hebbian and Oja synaptic updates, and predictive coding in both continuous pause-free form (Incremental Predictive Coding, iPC) and settle-then-update form. Because every type has a fixed size and carries no `Alloc` or device tags, the same code runs on the CPU and inside [`with device(gpu)`](../language/devices.md) or [`std.gpu.Buffer`](gpu.md) with no global backward tape.
+The module `std.nn.pc` holds fixed-size, effect-free local learning rules: Hebbian and Oja synaptic updates, and predictive coding in both continuous pause-free form (Incremental Predictive Coding, iPC) and settle-then-update form. Because every type has a fixed size and carries no `Alloc` or device tags, the same code runs on the CPU and inside [`with device(gpu)`](../language/devices.md) or [`std.gpu.Buffer`](gpu.md) with no global backward tape.
 
 ## Hebbian and Oja rules
 
@@ -22,7 +22,7 @@ The module `std.pc` holds fixed-size, effect-free local learning rules: Hebbian 
 
 ```
 use std.nn (Linear, linear)
-use std.pc (oja_step)
+use std.nn.pc (oja_step)
 
 mut w: Linear[2, 1] = Linear(weight: [[0.5, 0.5]], bias: [0.0])
 y = linear(w, x)
@@ -40,7 +40,7 @@ w = oja_step(w, x, y, 0.05)
 `tick(mut state, mut model, input, target, x_lr, w_lr)` performs one continuous iPC step: it updates latent activities `state.hidden` at fast rate `x_lr` and both layers of `model` at slow rate `w_lr` in a single local pass, returning `total_energy` before the step. Passing `w_lr: 0.0` runs pure inference without modifying weights.
 
 ```
-use std.pc (PcNet, init_pc_net, init_state, tick)
+use std.nn.pc (PcNet, init_pc_net, init_state, tick)
 use std.random (seeded)
 
 mut model: PcNet[2, 4, 1] = init_pc_net(seeded(7))
@@ -54,7 +54,7 @@ For classic predictive coding or hybrid training with [`std.optim`](optim.md), `
 
 ```
 use std.optim (adam_update, init_adam)
-use std.pc (PcNet, init_pc_net, init_state, settle_until, updates)
+use std.nn.pc (PcNet, init_pc_net, init_state, settle_until, updates)
 use std.random (seeded)
 
 mut model: PcNet[2, 4, 1] = init_pc_net(seeded(7))

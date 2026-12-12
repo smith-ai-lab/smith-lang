@@ -1,7 +1,7 @@
 ---
 type: specification
 title: State space models
-description: std.ssm, with zero-order hold discretization, O(1) recurrent ssm_step, differentiable sequence scan, and Mamba-style SelectiveSsm blocks on CPU or GPU.
+description: std.nn.ssm, with zero-order hold discretization, O(1) recurrent ssm_step, differentiable sequence scan, and Mamba-style SelectiveSsm blocks on CPU or GPU.
 status: built
 built:
   - "Numerically stable `softplus` activation with custom `Differentiable[softplus]` backward rule"
@@ -12,7 +12,7 @@ built:
 
 # State space models
 
-The module `std.ssm` holds fixed-size, effect-free state space primitives for O(1)-per-step long-horizon sequence memory and world-model dynamics. Because every type has a fixed size and carries no `Alloc` or device tags, the same code runs on the CPU and inside [`with device(gpu)`](../language/devices.md) or [`std.gpu.Buffer`](gpu.md), and differentiates cleanly under [`std.autodiff`](autodiff.md).
+The module `std.nn.ssm` holds fixed-size, effect-free state space primitives for O(1)-per-step long-horizon sequence memory and world-model dynamics. Because every type has a fixed size and carries no `Alloc` or device tags, the same code runs on the CPU and inside [`with device(gpu)`](../language/devices.md) or [`std.gpu.Buffer`](gpu.md), and differentiates cleanly under [`std.autodiff`](autodiff.md).
 
 ## Discretization and recurrence
 
@@ -37,7 +37,7 @@ The module `std.ssm` holds fixed-size, effect-free state space primitives for O(
 use std.autodiff (value_and_grad)
 use std.optim (adam_update, init_adam)
 use std.random (seeded)
-use std.ssm (SelectiveSsm, apply_sequence, init_selective_ssm, init_state)
+use std.nn.ssm (SelectiveSsm, apply_sequence, init_selective_ssm, init_state)
 
 mut model: SelectiveSsm[1, 2] = init_selective_ssm(seeded(11))
 mut opt = init_adam(model, 0.1, 0.9, 0.999, 0.00000001, 0.0)
