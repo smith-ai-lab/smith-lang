@@ -1,7 +1,7 @@
-// Benchmark 2 (GPU): Transformer block (RMSNorm + Causal RoPE Attention + SwiGLU)
-// + Titans online fast-weight memory + autodiff.grad + optim.muon_step inside `with device(gpu)`.
-// Shapes: T=2, D=2, H=1 (dh=2), FFN=2, Titans[2, 2].
-use std.autodiff (grad)
+// Benchmark 2 (GPU): Transformer block (RMSNorm + Causal RoPE Attention + RMSNorm + SwiGLU)
+// + Titans online fast-weight memory + single-call autodiff.grad + optim.muon_step inside `with device(gpu)`.
+// Shapes: T=4, D=8, H=2 (dh=4), FFN=16, Titans[8, 8].
+use std.autodiff (value_and_grad)
 use std.console (Console, print)
 use std.nn (RMSNorm, SwiGLU, rms_norm_init, swiglu_init)
 use std.nn
@@ -12,65 +12,61 @@ use std.optim (Muon, muon_init, muon_step)
 use std.random (seeded, split)
 use std.time (Time, between, milliseconds, now)
 
-fn attn_loss_x(
-  x: [2, 2]f32,
-  norm1: RMSNorm[2],
-  attn: Attention[2, 1, 1, 2],
-  target: [2, 2]f32,
-) -> f32 {
-  h1 = nn.rms_norm(norm1, x)
-  a = attention.apply(attn, h1, causal: true)
-  res1: [2, 2]f32 = for t, c { x[t, c] + a[t, c] }
-  sum(for t, c { (res1[t, c] - target[t, c]) * (res1[t, c] - target[t, c]) }) / 4.0
+struct Block {
+  norm1: RMSNorm[8]
+  attn: Attention[8, 2, 2, 8]
+  norm2: RMSNorm[8]
+  ffn: SwiGLU[8, 16]
 }
 
-fn ffn_loss(
-  ffn: SwiGLU[2, 2],
-  x: [2, 2]f32,
-  target: [2, 2]f32,
+fn block_loss(
+  blk: Block,
+  x: [4, 8]f32,
+  target: [4, 8]f32,
 ) -> f32 {
-  f = nn.swiglu(ffn, x)
-  sum(for t, c { (f[t, c] - target[t, c]) * (f[t, c] - target[t, c]) }) / 4.0
+  h1 = nn.rms_norm(blk.norm1, x)
+  a = attention.apply(blk.attn, h1, causal: true)
+  res1: [4, 8]f32 = for t, c { x[t, c] + a[t, c] }
+  h2 = nn.rms_norm(blk.norm2, res1)
+  f = nn.swiglu(blk.ffn, h2)
+  res2: [4, 8]f32 = for t, c { res1[t, c] + f[t, c] }
+  mean(for t, c { (res2[t, c] - target[t, c]) * (res2[t, c] - target[t, c]) })
 }
 
 fn train_step_gpu(
-  norm1: RMSNorm[2],
-  attn: Attention[2, 1, 1, 2],
-  ffn: SwiGLU[2, 2],
-  opt: Muon[SwiGLU[2, 2]],
-  mem: Titans[2, 2],
-  x: [2, 2]f32,
-  target: [2, 2]f32,
-) -> (SwiGLU[2, 2], Muon[SwiGLU[2, 2]], Titans[2, 2], f32) <Gpu> {
+  blk: Block,
+  opt: Muon[Block],
+  mem: Titans[8, 8],
+  x: [4, 8]f32,
+  target: [4, 8]f32,
+) -> (Block, Muon[Block], Titans[8, 8], f32) <Gpu> {
   with device(gpu)
-  gx = grad(attn_loss_x)(x, norm1, attn, target)
-  h1 = nn.rms_norm(norm1, x)
-  a = attention.apply(attn, h1, causal: true)
-  res1: [2, 2]f32 = for t, c { x[t, c] + a[t, c] }
-  loss = ffn_loss(ffn, res1, target)
-  g_ffn = grad(ffn_loss)(ffn, res1, target)
-  (next_opt, next_ffn) = muon_step(opt, ffn, g_ffn)
-  k_vec: [2]f32 = for c { mean(for t { res1[t, c] + gx[t, c] }) }
-  v_vec: [2]f32 = for c { mean(for t { target[t, c] }) }
+  (loss, g_blk) = value_and_grad(blk) { b -> block_loss(b, x, target) }
+  (next_opt, next_blk) = muon_step(opt, blk, g_blk)
+  k_vec: [8]f32 = for c { mean(for t { x[t, c] }) }
+  v_vec: [8]f32 = for c { mean(for t { target[t, c] }) }
   (next_mem, mem_out) = titans_step(mem, k_vec, v_vec, k_vec)
-  (next_ffn, next_opt, next_mem, loss + mem_out[0])
+  (next_blk, next_opt, next_mem, loss + mem_out[0])
 }
 
 fn main() <Gpu, Console, Time, Alloc> {
   (k1, k_rest) = split(seeded(42))
   (k2, k3) = split(take k_rest)
-  norm1: RMSNorm[2] = rms_norm_init()
-  attn: Attention[2, 1, 1, 2] = attention_init(take k1)
-  mut ffn: SwiGLU[2, 2] = swiglu_init(take k2)
-  mut opt: Muon[SwiGLU[2, 2]] = muon_init(ffn, lr: 0.01, ns_steps: 3)
-  mut mem: Titans[2, 2] = titans(take k3)
+  mut blk = Block(
+    norm1: rms_norm_init(),
+    attn: attention_init(take k1),
+    norm2: rms_norm_init(),
+    ffn: swiglu_init(take k2),
+  )
+  mut opt: Muon[Block] = muon_init(blk, lr: 0.01, ns_steps: 3)
+  mut mem: Titans[8, 8] = titans(take k3)
 
-  x: [2, 2]f32 = [[0.4, -0.3], [-0.2, 0.5]]
-  target: [2, 2]f32 = [[0.1, 0.2], [-0.1, 0.3]]
+  x: [4, 8]f32 = for t, c { float((t * 19 + c * 7) % 31) * 0.05 - 0.75 }
+  target: [4, 8]f32 = for t, c { float((t * 11 + c * 13) % 29) * 0.05 - 0.7 }
 
   // Warmup
-  (f0, o0, m0, s0) = train_step_gpu(norm1, attn, ffn, opt, mem, x, target)
-  ffn = f0
+  (b0, o0, m0, s0) = train_step_gpu(blk, opt, mem, x, target)
+  blk = b0
   opt = o0
   mem = m0
   mut acc: f32 = s0
@@ -78,8 +74,8 @@ fn main() <Gpu, Console, Time, Alloc> {
   steps: Nat = 200
   t0 = now()
   loop _ in 0..steps {
-    (nf, no, nm, s) = train_step_gpu(norm1, attn, ffn, opt, mem, x, target)
-    ffn = nf
+    (nb, no, nm, s) = train_step_gpu(blk, opt, mem, x, target)
+    blk = nb
     opt = no
     mem = nm
     acc = acc + s
