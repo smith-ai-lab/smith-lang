@@ -50,12 +50,11 @@ fn test_determinism() -> Result[(), Failed] {
   }
   f1 = render(w1)
   f2 = render(w2)
-  zero: f32 = 0.0
   try expect { w1.agent.x == w2.agent.x }
   try expect { w1.agent.y == w2.agent.y }
   try expect { w1.ball_a.x == w2.ball_a.x }
   try expect { w1.ball_b.y == w2.ball_b.y }
-  expect { frame_l1_diff(f1, f2) == zero }
+  expect { frame_l1_diff(f1, f2) == 0.0 }
 }
 
 fn test_bounded_and_smooth_frames() -> Result[(), Failed] {
@@ -91,10 +90,8 @@ fn test_action_sensitivity() -> Result[(), Failed] {
   }
   dx = abs(w_push.agent.x - w_zero.agent.x)
   frame_diff = frame_l1_diff(render(w_push), render(w_zero))
-  min_dx: f32 = 0.05
-  min_frame_diff: f32 = 0.5
-  try expect { dx > min_dx }
-  expect { frame_diff > min_frame_diff }
+  try expect { dx > 0.05 }
+  expect { frame_diff > 0.5 }
 }
 
 fn test_rule_shift_and_return() -> Result[(), Failed] {
@@ -109,8 +106,7 @@ fn test_rule_shift_and_return() -> Result[(), Failed] {
     w_shifted = step(w_shifted, zero_action(), shifted)
   }
   dy_shift = abs(w_shifted.agent.y - w_normal.agent.y)
-  min_dy: f32 = 0.05
-  try expect { dy_shift > min_dy }
+  try expect { dy_shift > 0.05 }
 
   // Toggle back to normal_rule() from a shared centered state and verify identical normal dynamics.
   base = World(
@@ -121,10 +117,9 @@ fn test_rule_shift_and_return() -> Result[(), Failed] {
   )
   after_shift = step(base, zero_action(), rule_for(true))
   after_return = step(base, zero_action(), rule_for(false))
-  zero: f32 = 0.0
-  try expect { after_shift.agent.vy < zero }
-  try expect { after_return.agent.vy > zero }
-  expect { frame_mean(render(after_return)) > zero }
+  try expect { after_shift.agent.vy < 0.0 }
+  try expect { after_return.agent.vy > 0.0 }
+  expect { frame_mean(render(after_return)) > 0.0 }
 }
 
 fn latent_all_finite(z: [2]f32) -> bool {
@@ -200,13 +195,11 @@ fn test_encoder_finite_nonzero_latents() -> Result[(), Failed] {
   }
   z0 = encode_frame(enc, render(w0))
   z1 = encode_frame(enc, render(w1))
-  min_norm: f32 = 0.5
-  min_diff: f32 = 0.005
   try expect { latent_all_finite(z0) }
   try expect { latent_all_finite(z1) }
-  try expect { latent_l1_norm(z0) > min_norm }
-  try expect { latent_l1_norm(z1) > min_norm }
-  expect { latent_l1_diff(z0, z1) > min_diff }
+  try expect { latent_l1_norm(z0) > 0.5 }
+  try expect { latent_l1_norm(z1) > 0.5 }
+  expect { latent_l1_diff(z0, z1) > 0.005 }
 }
 
 fn test_encoder_vicreg_ema_training_non_collapse() -> Result[(), Failed] {
@@ -240,12 +233,10 @@ fn test_encoder_vicreg_ema_training_non_collapse() -> Result[(), Failed] {
   ema_delta = encoder_l1_diff(target, init_enc)
   online_delta = encoder_l1_diff(online, init_enc)
 
-  min_std: f32 = 0.2
-  zero: f32 = 0.0
   try expect { first_loss == first_loss and last_loss == last_loss }
   try expect { last_loss < first_loss }
-  try expect { enc_std > min_std }
-  try expect { ema_delta > zero }
+  try expect { enc_std > 0.2 }
+  try expect { ema_delta > 0.0 }
   expect { ema_delta < online_delta }
 }
 
@@ -262,10 +253,9 @@ fn test_encoder_cpu_gpu_parity() -> Result[(), Failed] <Gpu> {
 
   (z0_gpu, loss_gpu, z_ema_gpu) = gpu_eval_encoder(online, target, frames_t, frames_next)
 
-  tol: f32 = 0.00001
-  try expect { latent_l1_diff(z0_cpu, z0_gpu) < tol }
-  try expect { abs(loss_cpu - loss_gpu) < tol }
-  expect { abs(z_ema_cpu - z_ema_gpu) < tol }
+  try expect { latent_l1_diff(z0_cpu, z0_gpu) < 0.00001 }
+  try expect { abs(loss_cpu - loss_gpu) < 0.00001 }
+  expect { abs(z_ema_cpu - z_ema_gpu) < 0.00001 }
 }
 
 fn test_encoder_safetensors_roundtrip() -> Result[(), Failed] <Alloc> {
@@ -279,8 +269,7 @@ fn test_encoder_safetensors_roundtrip() -> Result[(), Failed] <Alloc> {
         match safetensors.load[Encoder]("encoder.safetensors") {
           .ok(loaded) {
             z_after = encode_frame(loaded, frame)
-            zero: f32 = 0.0
-            encoder_l1_diff(enc, loaded) == zero and latent_l1_diff(z_before, z_after) == zero
+            encoder_l1_diff(enc, loaded) == 0.0 and latent_l1_diff(z_before, z_after) == 0.0
           }
           .err(_) { false }
         }
@@ -420,10 +409,9 @@ fn test_path_a_cpu_gpu_parity_and_safetensors() -> Result[(), Failed] <Gpu, Allo
   res_cpu = observe_and_learn(model, f0, act, f1, cfg)
   (gpu_pred, gpu_pre_e, gpu_set_e, gpu_steps) = gpu_eval_path_a(model, f0, act, f1, cfg)
 
-  tol: f32 = 0.00001
-  try expect { latent_l1_diff(res_cpu.pred, gpu_pred) < tol }
-  try expect { abs(res_cpu.pre_energy - gpu_pre_e) < tol }
-  try expect { abs(res_cpu.settled_energy - gpu_set_e) < tol }
+  try expect { latent_l1_diff(res_cpu.pred, gpu_pred) < 0.00001 }
+  try expect { abs(res_cpu.pre_energy - gpu_pre_e) < 0.00001 }
+  try expect { abs(res_cpu.settled_energy - gpu_set_e) < 0.00001 }
   try expect { res_cpu.settle_steps == gpu_steps }
 
   pred_before = predict_next_latent(res_cpu.model, f1, act, true)
@@ -436,11 +424,10 @@ fn test_path_a_cpu_gpu_parity_and_safetensors() -> Result[(), Failed] <Gpu, Allo
           .ok(loaded) {
             pred_after = predict_next_latent(loaded, f1, act, true)
             step_after = observe_and_learn(loaded, f1, act, f2, cfg)
-            zero: f32 = 0.0
-            latent_l1_diff(pred_before, pred_after) == zero and
-              latent_l1_diff(step_before.pred, step_after.pred) == zero and
-              abs(step_before.pre_energy - step_after.pre_energy) == zero and
-              abs(step_before.settled_energy - step_after.settled_energy) == zero and
+            latent_l1_diff(pred_before, pred_after) == 0.0 and
+              latent_l1_diff(step_before.pred, step_after.pred) == 0.0 and
+              abs(step_before.pre_energy - step_after.pre_energy) == 0.0 and
+              abs(step_before.settled_energy - step_after.settled_energy) == 0.0 and
               step_before.settle_steps == step_after.settle_steps
           }
           .err(_) { false }
@@ -494,9 +481,8 @@ fn test_path_b_online_error_decreases() -> Result[(), Failed] {
     w = w_next
   }
 
-  min_loops: f32 = 24.0
   try expect { early_loss == early_loss and late_loss == late_loss }
-  try expect { total_loops >= min_loops }
+  try expect { total_loops >= 24.0 }
   expect { late_loss < early_loss }
 }
 
@@ -559,9 +545,8 @@ fn test_path_b_cpu_gpu_parity_and_safetensors() -> Result[(), Failed] <Gpu, Allo
   res_cpu = path_b.observe_and_learn(model, opt, f0, act, f1, cfg)
   (gpu_pred, gpu_loss, gpu_loops) = gpu_eval_path_b(model, opt, f0, act, f1, cfg)
 
-  tol: f32 = 0.00001
-  try expect { latent_l1_diff(res_cpu.pred, gpu_pred) < tol }
-  try expect { abs(res_cpu.pre_loss - gpu_loss) < tol }
+  try expect { latent_l1_diff(res_cpu.pred, gpu_pred) < 0.00001 }
+  try expect { abs(res_cpu.pre_loss - gpu_loss) < 0.00001 }
   try expect { res_cpu.loop_steps == gpu_loops }
 
   (pred_before, loops_before) = path_b.predict_next_latent(res_cpu.model, f1, act, cfg)
@@ -574,11 +559,10 @@ fn test_path_b_cpu_gpu_parity_and_safetensors() -> Result[(), Failed] <Gpu, Allo
           .ok(loaded) {
             (pred_after, loops_after) = path_b.predict_next_latent(loaded, f1, act, cfg)
             step_after = path_b.observe_and_learn(loaded, res_cpu.opt, f1, act, f2, cfg)
-            zero: f32 = 0.0
-            latent_l1_diff(pred_before, pred_after) == zero and
+            latent_l1_diff(pred_before, pred_after) == 0.0 and
               loops_before == loops_after and
-              latent_l1_diff(step_before.pred, step_after.pred) == zero and
-              abs(step_before.pre_loss - step_after.pre_loss) == zero and
+              latent_l1_diff(step_before.pred, step_after.pred) == 0.0 and
+              abs(step_before.pre_loss - step_after.pre_loss) == 0.0 and
               step_before.loop_steps == step_after.loop_steps
           }
           .err(_) { false }

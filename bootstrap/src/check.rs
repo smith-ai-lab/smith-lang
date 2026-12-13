@@ -1323,7 +1323,15 @@ fn fits_i64(expr: &Expr) -> bool {
 pub(super) fn float_written(e: &Expr) -> bool {
     match e {
         Expr::Float { .. } => true,
-        Expr::Arith { left, right, .. } => float_written(left) && float_written(right),
+        Expr::Arith {
+            op,
+            left,
+            right,
+            op_pos,
+        } => {
+            (numbers_and_operators::is_negation(*op, left, *op_pos) && float_written(right))
+                || (float_written(left) && float_written(right))
+        }
         _ => false,
     }
 }
@@ -9965,6 +9973,7 @@ impl<'a> Checker<'a> {
             in_splice_call: false,
             in_fallback_split: false,
             fallback_lhs_want: None,
+            tuple_candidates: None,
             frame_gives: Map::default(),
             seeded: None,
             extended: Map::default(),
@@ -10086,6 +10095,9 @@ struct Checker<'a> {
     /// Optional expected type for the left-hand side of `??` when it is an
     /// enum case literal such as `.some(3)`, `.none`, `.ok(3)`, or `.err("x")`.
     fallback_lhs_want: Option<Ty>,
+    /// Candidate tuple element types from matching trait `impl`s (such as
+    /// `Convert[(Vec2, f32, f32), Vec4]`), consumed by `tuple_expr`.
+    tuple_candidates: Option<Vec<Vec<Ty>>>,
     /// What the lambda of each call of `__frame` gives, by the address of the
     /// call, which `__result` reads a frame at.
     frame_gives: Map<usize, Ty>,

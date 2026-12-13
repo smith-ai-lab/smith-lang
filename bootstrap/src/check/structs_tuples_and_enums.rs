@@ -711,6 +711,12 @@ impl<'a> Checker<'a> {
 
     /// Checks a tuple expression against what is wanted of each element.
     pub(super) fn tuple_expr(&mut self, body: &mut Body<'a>, items: &[Expr], want: &Want) -> Ty {
+        if let Some(cands) = self.tuple_candidates.take()
+            && !cands.is_empty()
+            && cands.iter().all(|c| c.len() == items.len())
+        {
+            return self.tuple_expr_from_candidates(body, items, cands);
+        }
         let defs = self.defs;
         // What is wanted of each element, where it is known.
         let wants: Vec<Want> = match want {
@@ -765,6 +771,71 @@ impl<'a> Checker<'a> {
                 && self.try_wrap_enum(body, item, got, *e, args)
             {
                 *got = Ty::Enum(*e, args.clone());
+            }
+        }
+        Ty::tuple(given)
+    }
+
+    /// Checks a tuple argument to a trait call using candidate tuple types
+    /// from matching `impl`s (or in-scope bounds), evaluating non-literal
+    /// elements first so they narrow the candidates before float literals are
+    /// checked.
+    fn tuple_expr_from_candidates(
+        &mut self,
+        body: &mut Body<'a>,
+        items: &[Expr],
+        mut cands: Vec<Vec<Ty>>,
+    ) -> Ty {
+        let mut given = vec![Ty::Unknown; items.len()];
+        let unique_at = |cands: &[Vec<Ty>], idx: usize| -> Option<Ty> {
+            let first = cands.first()?.get(idx)?;
+            if first.unknown() {
+                return None;
+            }
+            cands
+                .iter()
+                .all(|c| c[idx] == *first)
+                .then(|| first.clone())
+        };
+        for (j, item) in items.iter().enumerate() {
+            if float_written(item) {
+                continue;
+            }
+            let item_want = unique_at(&cands, j).map_or(Want::Any, Want::Ty);
+            let got = self.expr(body, item, &item_want);
+            if !got.unknown() {
+                cands.retain(|c| match (&c[j], &got) {
+                    (Ty::Unknown, _) => true,
+                    (Ty::Int(n), Ty::Int(g)) => n.holds(*g),
+                    (cand, got) => agrees(cand, got),
+                });
+            }
+            given[j] = got;
+        }
+        for (j, item) in items.iter().enumerate() {
+            if !float_written(item) {
+                continue;
+            }
+            let item_want = unique_at(&cands, j).map_or(Want::Any, Want::Ty);
+            given[j] = self.expr(body, item, &item_want);
+        }
+        for (j, (item, got)) in items.iter().zip(&mut given).enumerate() {
+            if let Some(want_ty) = unique_at(&cands, j) {
+                if let (Ty::Int(g), Ty::Int(n)) = (&*got, &want_ty) {
+                    let (g, n) = (*g, *n);
+                    if g != n {
+                        self.widened.insert(addr(item), n);
+                        if !n.holds(g) {
+                            self.enters(body, item, (g, n));
+                        }
+                        *got = Ty::Int(n);
+                    }
+                } else if let Ty::Enum(e, args) = &want_ty
+                    && *got != Ty::Enum(*e, args.clone())
+                    && self.try_wrap_enum(body, item, got, *e, args)
+                {
+                    *got = Ty::Enum(*e, args.clone());
+                }
             }
         }
         Ty::tuple(given)
