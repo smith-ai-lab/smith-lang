@@ -44,6 +44,10 @@ pub const ONCE: &[Test] = &[
         secret_edge_cases_enum_nested_and_top_level,
     ),
     (
+        "secret_equal_layout_enum_unboxes_and_reboxes",
+        secret_equal_layout_enum_unboxes_and_reboxes,
+    ),
+    (
         "nested_boxed_array_widening_preserves_elements",
         nested_boxed_array_widening_preserves_elements,
     ),
@@ -1642,4 +1646,57 @@ fn main() <Console, Alloc> {
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "199 255 4 102\n");
 }
 
+/// Regression test for an enum whose normal and secret layouts have the exact
+/// same scalar count (`1 + 19 == 20`), while one variant holds a boxed `[17]f32`
+/// array and another holds `(str, [16]f32, f32)`: wrapping in `Secret[...]`
+/// must still unbox the `[17]f32` variant and `reveal` must re-box it.
+fn secret_equal_layout_enum_unboxes_and_reboxes() {
+    let source = r#"use std.console (Console, print)
+use std.secret (Secret, reveal, secret, select)
 
+enum EqualLayout {
+  boxed: [17]f32
+  wide: (str, [16]f32, f32)
+}
+
+fn pick_equal(
+  a: Secret[EqualLayout],
+  b: Secret[EqualLayout],
+  pick: Secret[bool],
+) -> Secret[EqualLayout] {
+  select(pick, a, b)
+}
+
+fn main() <Console, Alloc> {
+  arr17: [17]f32 = for i { float(i) * 0.5 }
+  arr16: [16]f32 = for i { float(i) * 0.25 }
+  a: EqualLayout = .boxed(arr17)
+  b: EqualLayout = .wide(("ok", arr16, 42.0))
+  chosen_a = reveal(pick_equal(secret(a), secret(b), secret(true)))
+  chosen_b = reveal(pick_equal(secret(a), secret(b), secret(false)))
+  ra = match chosen_a {
+    .boxed(xs) { xs[16] }
+    .wide((_, _, x)) { x }
+  }
+  rb = match chosen_b {
+    .boxed(xs) { xs[0] }
+    .wide((_, _, x)) { x }
+  }
+  print("{ra} {rb}")
+}
+"#;
+    let program = lower(source.as_bytes()).expect("equal-layout secret enum lowers");
+    scalar::check(&program).expect("equal-layout secret enum IR well-formed");
+    let pick = program
+        .functions
+        .iter()
+        .find(|f| f.name.ends_with("pick_equal"))
+        .expect("missing pick_equal");
+    assert!(
+        !scalar::handler::takes_room(&program, pick),
+        "pick_equal must not allocate on the heap"
+    );
+    let out = scalar::run(&program);
+    assert_eq!(out.status, 0);
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "8.0 42.0\n");
+}
