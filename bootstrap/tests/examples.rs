@@ -361,6 +361,19 @@ fn example_continual_world() {
                 && stdout_cpu.contains("Path B (Looped Attn + Titans + Muon)"),
             "unexpected --cpu stdout:\n{stdout_cpu}"
         );
+
+        let mut bad_cmd = Command::new(&exe);
+        bad_cmd.args(["--bogus"]);
+        let ran_bad = clock::output_within(&mut bad_cmd, true).unwrap();
+        assert!(
+            !ran_bad.status.success(),
+            "continual_world --bogus must exit non-zero"
+        );
+        assert!(
+            String::from_utf8_lossy(&ran_bad.stderr).contains("error:"),
+            "unexpected --bogus stderr:\n{}",
+            String::from_utf8_lossy(&ran_bad.stderr)
+        );
     }
 }
 

@@ -1,11 +1,9 @@
-use main (serve)
+use main (main)
 use std.console (Console)
-use std.mcp (stdio)
 use std.project (Package)
 
 package = Package(name: "mcp")
 
 pub fn local() <Console, Alloc> {
-  with stdio()
-  serve()
+  main()
 }

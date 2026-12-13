@@ -2,6 +2,7 @@ use encoder (Encoder, encode_frame, encoder_init)
 use env (Action)
 use std.nn.memory
 use std.nn.pc
+use std.optim
 use std.random (Key, split)
 
 // Path A continual learner: perceptual `Encoder` + surprise-driven fast-weight
@@ -133,12 +134,7 @@ pub fn observe_latent_step(
     max_steps: cfg.max_steps,
   )
   grads = pc.updates(model.pc, settled.state, pc_in, r_target)
-  next_pc: pc.PcNet[6, 6, 2] = pc.PcNet(
-    w1: for r, c { model.pc.w1[r, c] - cfg.pc_lr * grads.w1[r, c] },
-    b1: for r { model.pc.b1[r] - cfg.pc_lr * grads.b1[r] },
-    w2: for r, c { model.pc.w2[r, c] - cfg.pc_lr * grads.w2[r, c] },
-    b2: for r { model.pc.b2[r] - cfg.pc_lr * grads.b2[r] },
-  )
+  next_pc = optim.sgd_step(model.pc, grads, cfg.pc_lr)
 
   next_mem = if cfg.use_memory {
     (updated_mem, _) = memory.titans_step(

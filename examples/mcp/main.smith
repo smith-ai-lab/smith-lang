@@ -37,7 +37,7 @@ pub fn serve() <Messages, Alloc> {
   tool(divide)
 }
 
-fn main() <Console, Alloc> {
+pub fn main() <Console, Alloc> {
   with stdio()
   serve()
 }

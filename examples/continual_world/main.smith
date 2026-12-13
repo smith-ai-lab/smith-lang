@@ -3,9 +3,7 @@ use env (Action, render, rule_for, step, world_init)
 use path_a
 use path_b
 use std.cli
-use std.cli (CliError)
 use std.console (Console, print)
-use std.list (freeze)
 use std.nn (mse)
 use std.optim
 use std.random (seeded)
@@ -35,11 +33,30 @@ pub struct PathMetrics {
   pub ms_per_step: f32
 }
 
-pub fn parse_args(args: Slice[str]) -> Result[BenchmarkArgs, CliError] <Alloc> {
+struct PhaseSchedule {
+  steps: Nat
+  p1_end: Nat
+  p2_end: Nat
+  win: Nat
+  final_start: Nat
+  use_shift: bool
+}
+
+struct MetricsAcc {
+  init_sum: f32 = 0.0
+  final_sum: f32 = 0.0
+  shift_sum: f32 = 0.0
+  shift_count: f32 = 0.0
+  ret_sum: f32 = 0.0
+  ret_count: f32 = 0.0
+  compute_sum: f32 = 0.0
+}
+
+pub fn parse_args(args: Slice[str]) -> Result[BenchmarkArgs, cli.CliError] <Alloc> {
   cli.parse(args, program: "continual_world")
 }
 
-fn benchmark_action(step_idx: Nat) -> Action {
+pub fn benchmark_action(step_idx: Nat) -> Action {
   if step_idx % 4 == 0 {
     Action(ax: 1.2, ay: -0.6)
   } else if step_idx % 4 == 1 {
@@ -51,11 +68,65 @@ fn benchmark_action(step_idx: Nat) -> Action {
   }
 }
 
+fn make_schedule(total_steps: Nat, use_shift: bool) -> PhaseSchedule {
+  steps: Nat = if total_steps < 6 { 6 } else { total_steps }
+  p1_end = steps / 3
+  p2_end = steps - p1_end
+  win: Nat = if p1_end >= 4 { 4 } else { 1 }
+  final_start: Nat = if steps >= win { steps - win } else { 0 }
+  PhaseSchedule(
+    steps: steps,
+    p1_end: p1_end,
+    p2_end: p2_end,
+    win: win,
+    final_start: final_start,
+    use_shift: use_shift,
+  )
+}
+
+fn step_in_shift(sched: PhaseSchedule, i: Nat) -> bool {
+  sched.use_shift and i >= sched.p1_end and i < sched.p2_end
+}
+
+fn step_in_retention(sched: PhaseSchedule, i: Nat) -> bool {
+  sched.use_shift and i >= sched.p2_end
+}
+
+fn record_step(acc: mut MetricsAcc, sched: PhaseSchedule, i: Nat, err: f32, compute_steps: Nat) {
+  if i < sched.win {
+    acc.init_sum = acc.init_sum + err
+  }
+  if i >= sched.final_start {
+    acc.final_sum = acc.final_sum + err
+  }
+  if step_in_shift(sched, i) {
+    acc.shift_sum = acc.shift_sum + err
+    acc.shift_count = acc.shift_count + 1.0
+  }
+  if step_in_retention(sched, i) {
+    acc.ret_sum = acc.ret_sum + err
+    acc.ret_count = acc.ret_count + 1.0
+  }
+  acc.compute_sum = acc.compute_sum + float(compute_steps)
+}
+
 fn elapsed_ms(start: Instant, end: Instant) -> f32 {
   match between(start, end) {
     .some(d) { float(milliseconds(d)) }
     .none { 0.0 }
   }
+}
+
+fn finish_metrics(name: str, acc: MetricsAcc, sched: PhaseSchedule, t0: Instant, t1: Instant) -> PathMetrics {
+  PathMetrics(
+    name: name,
+    initial_err: acc.init_sum / float(sched.win),
+    final_err: acc.final_sum / float(sched.win),
+    shift_err: if acc.shift_count > 0.0 { acc.shift_sum / acc.shift_count } else { 0.0 },
+    retention_err: if acc.ret_count > 0.0 { acc.ret_sum / acc.ret_count } else { 0.0 },
+    avg_steps: acc.compute_sum / float(sched.steps),
+    ms_per_step: elapsed_ms(t0, t1) / float(sched.steps),
+  )
 }
 
 fn step_path_a_gpu(
@@ -82,29 +153,15 @@ fn step_path_b_gpu(
 }
 
 pub fn run_path_a(total_steps: Nat, use_shift: bool, use_cpu: bool) -> PathMetrics <Gpu, Time> {
-  steps: Nat = if total_steps < 6 { 6 } else { total_steps }
-  p1_end = steps / 3
-  p2_end = steps - p1_end
-  win: Nat = if p1_end >= 4 { 4 } else { 1 }
-  final_start = steps - win
-
+  sched = make_schedule(total_steps, use_shift)
   mut model = path_a.path_a_init(seeded(1001))
   cfg = path_a.default_config()
   mut w = world_init(seeded(2025))
-
-  mut init_sum: f32 = 0.0
-  mut final_sum: f32 = 0.0
-  mut shift_sum: f32 = 0.0
-  mut shift_count: f32 = 0.0
-  mut ret_sum: f32 = 0.0
-  mut ret_count: f32 = 0.0
-  mut compute_sum: f32 = 0.0
+  mut acc = MetricsAcc()
 
   t0 = now()
-  loop i in 0..steps {
-    in_shift = use_shift and i >= p1_end and i < p2_end
-    in_ret = use_shift and i >= p2_end
-    rule = rule_for(in_shift)
+  loop i in 0..sched.steps {
+    rule = rule_for(step_in_shift(sched, i))
     act = benchmark_action(i)
     f_t = render(w)
     w_next = step(w, act, rule)
@@ -117,63 +174,26 @@ pub fn run_path_a(total_steps: Nat, use_shift: bool, use_cpu: bool) -> PathMetri
       step_path_a_gpu(model, f_t, act, f_next, cfg)
     }
 
-    err = mse(res.pred, z_next)
-    if i < win {
-      init_sum = init_sum + err
-    }
-    if i >= final_start {
-      final_sum = final_sum + err
-    }
-    if in_shift {
-      shift_sum = shift_sum + err
-      shift_count = shift_count + 1.0
-    }
-    if in_ret {
-      ret_sum = ret_sum + err
-      ret_count = ret_count + 1.0
-    }
-    compute_sum = compute_sum + float(res.settle_steps)
+    record_step(mut acc, sched, i, mse(res.pred, z_next), res.settle_steps)
     model = res.model
     w = w_next
   }
   t1 = now()
 
-  PathMetrics(
-    name: "Path A (PC + Titans)",
-    initial_err: init_sum / float(win),
-    final_err: final_sum / float(win),
-    shift_err: if shift_count > 0.0 { shift_sum / shift_count } else { 0.0 },
-    retention_err: if ret_count > 0.0 { ret_sum / ret_count } else { 0.0 },
-    avg_steps: compute_sum / float(steps),
-    ms_per_step: elapsed_ms(t0, t1) / float(steps),
-  )
+  finish_metrics("Path A (PC + Titans)", acc, sched, t0, t1)
 }
 
 pub fn run_path_b(total_steps: Nat, use_shift: bool, use_cpu: bool) -> PathMetrics <Gpu, Time> {
-  steps: Nat = if total_steps < 6 { 6 } else { total_steps }
-  p1_end = steps / 3
-  p2_end = steps - p1_end
-  win: Nat = if p1_end >= 4 { 4 } else { 1 }
-  final_start = steps - win
-
+  sched = make_schedule(total_steps, use_shift)
   mut model = path_b.path_b_init(seeded(1001))
   cfg = path_b.default_config()
   mut opt = path_b.init_path_b_muon(model)
   mut w = world_init(seeded(2025))
-
-  mut init_sum: f32 = 0.0
-  mut final_sum: f32 = 0.0
-  mut shift_sum: f32 = 0.0
-  mut shift_count: f32 = 0.0
-  mut ret_sum: f32 = 0.0
-  mut ret_count: f32 = 0.0
-  mut compute_sum: f32 = 0.0
+  mut acc = MetricsAcc()
 
   t0 = now()
-  loop i in 0..steps {
-    in_shift = use_shift and i >= p1_end and i < p2_end
-    in_ret = use_shift and i >= p2_end
-    rule = rule_for(in_shift)
+  loop i in 0..sched.steps {
+    rule = rule_for(step_in_shift(sched, i))
     act = benchmark_action(i)
     f_t = render(w)
     w_next = step(w, act, rule)
@@ -185,47 +205,23 @@ pub fn run_path_b(total_steps: Nat, use_shift: bool, use_cpu: bool) -> PathMetri
       step_path_b_gpu(model, opt, f_t, act, f_next, cfg)
     }
 
-    err = res.pre_loss
-    if i < win {
-      init_sum = init_sum + err
-    }
-    if i >= final_start {
-      final_sum = final_sum + err
-    }
-    if in_shift {
-      shift_sum = shift_sum + err
-      shift_count = shift_count + 1.0
-    }
-    if in_ret {
-      ret_sum = ret_sum + err
-      ret_count = ret_count + 1.0
-    }
-    compute_sum = compute_sum + float(res.loop_steps)
+    record_step(mut acc, sched, i, res.pre_loss, res.loop_steps)
     model = res.model
     opt = res.opt
     w = w_next
   }
   t1 = now()
 
-  PathMetrics(
-    name: "Path B (Looped Attn + Titans + Muon)",
-    initial_err: init_sum / float(win),
-    final_err: final_sum / float(win),
-    shift_err: if shift_count > 0.0 { shift_sum / shift_count } else { 0.0 },
-    retention_err: if ret_count > 0.0 { ret_sum / ret_count } else { 0.0 },
-    avg_steps: compute_sum / float(steps),
-    ms_per_step: elapsed_ms(t0, t1) / float(steps),
-  )
+  finish_metrics("Path B (Looped Attn + Titans + Muon)", acc, sched, t0, t1)
 }
 
 fn print_metrics(m: PathMetrics) <Console, Alloc> {
   print("{m.name} | init={m.initial_err} | final={m.final_err} | shift={m.shift_err} | retention={m.retention_err} | avg_steps={m.avg_steps} | ms/step={m.ms_per_step}")
 }
 
-pub fn run_benchmark(cfg: BenchmarkArgs) <Console, Gpu, Time, Alloc> {
+pub fn run_benchmark(cfg: BenchmarkArgs) -> Result[(), str] <Console, Gpu, Time, Alloc> {
   if cfg.path != "a" and cfg.path != "b" and cfg.path != "both" {
-    print("error: --path must be \"a\", \"b\", or \"both\" (got \"{cfg.path}\")")
-    return
+    return .err("error: --path must be \"a\", \"b\", or \"both\" (got \"{cfg.path}\")")
   }
 
   device_label = if cfg.cpu { "cpu" } else { "gpu" }
@@ -242,12 +238,27 @@ pub fn run_benchmark(cfg: BenchmarkArgs) <Console, Gpu, Time, Alloc> {
     mb = run_path_b(steps_nat, cfg.shift, cfg.cpu)
     print_metrics(mb)
   }
+  .ok(())
 }
 
-fn main(args: take List[str]) <Console, Gpu, Time, Alloc> {
-  match parse_args(freeze(take args)) {
-    .ok(cfg) { run_benchmark(cfg) }
-    .err(.help(text)) { print(text) }
-    .err(e) { print("error: {e}") }
+fn main(args: List[str]) -> Option[()] <Console, Gpu, Time, Alloc> {
+  match parse_args(args[..]) {
+    .ok(cfg) {
+      match run_benchmark(cfg) {
+        .ok(_) { .some(()) }
+        .err(msg) {
+          print(msg, to: .stderr)
+          .none
+        }
+      }
+    }
+    .err(.help(text)) {
+      print(text)
+      .some(())
+    }
+    .err(e) {
+      print("error: {e}", to: .stderr)
+      .none
+    }
   }
 }
