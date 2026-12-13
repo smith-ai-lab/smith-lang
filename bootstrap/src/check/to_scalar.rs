@@ -1521,7 +1521,7 @@ impl<'a> Lowering<'a> {
         self.contains_boxed_array_inner(ty, &mut Vec::new())
     }
 
-    fn contains_boxed_array_inner(&self, ty: &Ty, seen: &mut Vec<(bool, usize)>) -> bool {
+    fn contains_boxed_array_inner(&self, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
         if self.is_boxed_array(ty) {
             return true;
         }
@@ -1538,11 +1538,10 @@ impl<'a> Lowering<'a> {
                 .any(|item| self.contains_boxed_array_inner(item, seen)),
             Ty::Struct(s, _) if defs.secret == Some(*s) => false,
             Ty::Struct(s, args) => {
-                let key = (false, *s);
-                if seen.contains(&key) {
+                if seen.contains(ty) {
                     return false;
                 }
-                seen.push(key);
+                seen.push(ty.clone());
                 let found = defs.fields[*s]
                     .iter()
                     .any(|f| self.contains_boxed_array_inner(&f.subst(args), seen));
@@ -1550,11 +1549,10 @@ impl<'a> Lowering<'a> {
                 found
             }
             Ty::Enum(e, args) => {
-                let key = (true, *e);
-                if seen.contains(&key) {
+                if seen.contains(ty) {
                     return false;
                 }
-                seen.push(key);
+                seen.push(ty.clone());
                 let found = defs.cases[*e]
                     .iter()
                     .flatten()

@@ -1705,10 +1705,11 @@ fn main() <Console, Alloc> {
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "8.0 42.0\n");
 }
 
-/// Regression test for an outer enum (`Option[EqualLayout]`) wrapping an
-/// equal-layout enum whose normal and secret scalar counts are identical:
-/// `unbox_for_secret` and `box_from_secret` must still recurse into the inner
-/// enum to unbox/re-box its `[17]f32` variant.
+/// Regression test for outer enums (`Option[EqualLayout]` and
+/// `Option[Option[Option[EqualLayout]]]`) wrapping an equal-layout enum whose
+/// normal and secret scalar counts are identical: `unbox_for_secret` and
+/// `box_from_secret` must still recurse through repeated generic instantiations
+/// into the inner enum to unbox/re-box its `[17]f32` variant.
 fn secret_nested_equal_layout_enum_unboxes_and_reboxes() {
     let source = r#"use std.console (Console, print)
 use std.secret (Secret, reveal, secret, select)
@@ -1726,6 +1727,14 @@ fn pick_outer(
   select(pick, a, b)
 }
 
+fn pick_triple(
+  a: Secret[Option[Option[Option[EqualLayout]]]],
+  b: Secret[Option[Option[Option[EqualLayout]]]],
+  pick: Secret[bool],
+) -> Secret[Option[Option[Option[EqualLayout]]]] {
+  select(pick, a, b)
+}
+
 fn read_opt(v: Option[EqualLayout]) -> f32 {
   match v {
     .some(inner) {
@@ -1738,6 +1747,18 @@ fn read_opt(v: Option[EqualLayout]) -> f32 {
   }
 }
 
+fn read_triple(v: Option[Option[Option[EqualLayout]]]) -> f32 {
+  match v {
+    .some(v2) {
+      match v2 {
+        .some(v1) { read_opt(v1) }
+        .none { -2.0 }
+      }
+    }
+    .none { -3.0 }
+  }
+}
+
 fn main() <Console, Alloc> {
   arr17: [17]f32 = for i { float(i) * 0.5 }
   arr16: [16]f32 = for i { float(i) * 0.25 }
@@ -1747,21 +1768,33 @@ fn main() <Console, Alloc> {
   ra = read_opt(reveal(pick_outer(secret(a), secret(b), secret(true))))
   rb = read_opt(reveal(pick_outer(secret(a), secret(b), secret(false))))
   rc = read_opt(reveal(pick_outer(secret(a), secret(none_v), secret(false))))
-  print("{ra} {rb} {rc}")
+
+  ta: Option[Option[Option[EqualLayout]]] = .some(.some(a))
+  tb: Option[Option[Option[EqualLayout]]] = .some(.some(b))
+  tnone: Option[Option[Option[EqualLayout]]] = .some(.none)
+  rta = read_triple(reveal(pick_triple(secret(ta), secret(tb), secret(true))))
+  rtb = read_triple(reveal(pick_triple(secret(ta), secret(tb), secret(false))))
+  rtc = read_triple(reveal(pick_triple(secret(ta), secret(tnone), secret(false))))
+  print("{ra} {rb} {rc} {rta} {rtb} {rtc}")
 }
 "#;
     let program = lower(source.as_bytes()).expect("nested equal-layout secret enum lowers");
     scalar::check(&program).expect("nested equal-layout secret enum IR well-formed");
-    let pick = program
-        .functions
-        .iter()
-        .find(|f| f.name.ends_with("pick_outer"))
-        .expect("missing pick_outer");
-    assert!(
-        !scalar::handler::takes_room(&program, pick),
-        "pick_outer must not allocate on the heap"
-    );
+    for name in ["pick_outer", "pick_triple"] {
+        let pick = program
+            .functions
+            .iter()
+            .find(|f| f.name.ends_with(name))
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert!(
+            !scalar::handler::takes_room(&program, pick),
+            "{name} must not allocate on the heap"
+        );
+    }
     let out = scalar::run(&program);
     assert_eq!(out.status, 0);
-    assert_eq!(String::from_utf8(out.stdout).unwrap(), "8.0 42.0 -1.0\n");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "8.0 42.0 -1.0 8.0 42.0 -2.0\n"
+    );
 }
