@@ -980,6 +980,15 @@ impl<'a> Lowering<'a> {
                 (ty, vec![list[0], words[1], list[2]])
             }
             "__choice" => (ty, vec![self.choice(out, words[0], words[1], words[2])]),
+            "__gpu_available" => (
+                ty,
+                self.call_runtime(
+                    out,
+                    Runtime::GpuAvailable,
+                    Vec::new(),
+                    vec![form::Type::Int(form::Bits::B8)],
+                ),
+            ),
             _ => {
                 let Expr::Number { magnitude, .. } = &call.args[0].value else {
                     unreachable!("checked")

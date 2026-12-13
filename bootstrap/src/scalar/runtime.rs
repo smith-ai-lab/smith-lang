@@ -164,12 +164,22 @@ pub enum Runtime {
     /// one is not, it writes one line to standard error that says which, counted
     /// from 1, and ends the program with status 1.
     Check,
-    /// Checks whether the GPU compute runtime channel is enabled (`SMITH_GPU_FD=1`).
-    GpuEnabled,
-    /// Writes bytes to the GPU compute runtime channel.
-    GpuWriteAll,
-    /// Reads bytes from the GPU compute runtime channel.
-    GpuReadAll,
+    /// Enters explicit CPU execution mode (`with gpu.cpu()`).
+    GpuCpuEnter,
+    /// Exits explicit CPU execution mode (`with gpu.cpu()`).
+    GpuCpuExit,
+    /// Prints a clear missing-GPU error to stderr and exits with status 1.
+    GpuFailNoDevice,
+    /// Checks whether `SMITH_GPU_DISABLE=1` / `true` is set in the environment.
+    GpuIsDisabled,
+    /// Initializes native Metal compute context on macOS.
+    GpuInitMetal,
+    /// Initializes native Vulkan 1.1 compute context on Linux/Windows.
+    GpuInitVulkan,
+    /// Lazily initializes the native GPU context (Metal or Vulkan).
+    GpuInit,
+    /// Reports whether a hardware GPU device is available (`gpu.available()`).
+    GpuAvailable,
     /// Uploads host bytes to a persistent GPU device buffer.
     GpuUpload,
     /// Downloads bytes from a persistent GPU device buffer.
@@ -248,9 +258,14 @@ impl Runtime {
             Runtime::Check => "<check>",
             Runtime::Entropy => "<entropy>",
             Runtime::Input => "<input>",
-            Runtime::GpuEnabled => "<gpu_enabled>",
-            Runtime::GpuWriteAll => "<gpu_write_all>",
-            Runtime::GpuReadAll => "<gpu_read_all>",
+            Runtime::GpuCpuEnter => "<gpu_cpu_enter>",
+            Runtime::GpuCpuExit => "<gpu_cpu_exit>",
+            Runtime::GpuFailNoDevice => "<gpu_fail_no_device>",
+            Runtime::GpuIsDisabled => "<gpu_is_disabled>",
+            Runtime::GpuInitMetal => "<gpu_init_metal>",
+            Runtime::GpuInitVulkan => "<gpu_init_vulkan>",
+            Runtime::GpuInit => "<gpu_init>",
+            Runtime::GpuAvailable => "<gpu_available>",
             Runtime::GpuUpload => "<gpu_upload>",
             Runtime::GpuDownload => "<gpu_download>",
             Runtime::GpuFree => "<gpu_free>",
@@ -354,28 +369,35 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
             }),
             place(Runtime::Join(3)),
         ),
-        Runtime::GpuEnabled => super::gpu::is_enabled(),
-        Runtime::GpuWriteAll => super::gpu::write_all(),
-        Runtime::GpuReadAll => super::gpu::read_all(),
+        Runtime::GpuCpuEnter => super::gpu::cpu_enter(),
+        Runtime::GpuCpuExit => super::gpu::cpu_exit(),
+        Runtime::GpuFailNoDevice => super::gpu::fail_no_device(),
+        Runtime::GpuIsDisabled => super::gpu::is_disabled(),
+        Runtime::GpuInitMetal => super::gpu::init_metal(),
+        Runtime::GpuInitVulkan => super::gpu::init_vulkan(),
+        Runtime::GpuInit => super::gpu::init(
+            place(Runtime::GpuIsDisabled),
+            place(Runtime::GpuInitMetal),
+            place(Runtime::GpuInitVulkan),
+        ),
+        Runtime::GpuAvailable => super::gpu::available(place(Runtime::GpuInit)),
         Runtime::GpuUpload => super::gpu::upload(
-            place(Runtime::GpuEnabled),
-            place(Runtime::GpuWriteAll),
-            place(Runtime::GpuReadAll),
+            place(Runtime::GpuInit),
+            place(Runtime::GpuFailNoDevice),
+            place(Runtime::Copy),
         ),
         Runtime::GpuDownload => super::gpu::download(
-            place(Runtime::GpuEnabled),
-            place(Runtime::GpuWriteAll),
-            place(Runtime::GpuReadAll),
+            place(Runtime::GpuInit),
+            place(Runtime::GpuFailNoDevice),
+            place(Runtime::Copy),
         ),
-        Runtime::GpuFree => super::gpu::free(
-            place(Runtime::GpuEnabled),
-            place(Runtime::GpuWriteAll),
-            place(Runtime::GpuReadAll),
-        ),
+        Runtime::GpuFree => super::gpu::free(place(Runtime::GpuInit)),
         Runtime::GpuDispatch => super::gpu::dispatch(
-            place(Runtime::GpuEnabled),
-            place(Runtime::GpuWriteAll),
-            place(Runtime::GpuReadAll),
+            place(Runtime::GpuInit),
+            place(Runtime::GpuFailNoDevice),
+            place(Runtime::GpuUpload),
+            place(Runtime::GpuDownload),
+            place(Runtime::GpuFree),
         ),
         Runtime::WindowEnabled => super::window::is_enabled(),
         Runtime::WindowWriteAll => super::window::write_all(),

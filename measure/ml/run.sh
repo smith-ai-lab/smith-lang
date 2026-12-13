@@ -135,15 +135,10 @@ run_and_record() {
 
 build_and_run_smith() {
   name="$1"
-  is_gpu="$2"
   cp "$here/smith/$name.smith" "$work/$name.smith"
   (cd "$work" && "$smith" build "$name.smith" >/dev/null)
   bsize=$(file_bytes "$work/$name")
-  if [ "$is_gpu" = "1" ] && [ "$has_gpu" = "1" ]; then
-    (cd "$work" && run_and_record "$bsize" "$smith" run "$name.smith")
-  else
-    run_and_record "$bsize" "$work/$name"
-  fi
+  run_and_record "$bsize" "$work/$name"
 }
 
 build_and_run_c() {
@@ -156,7 +151,7 @@ build_and_run_c() {
 }
 
 echo "== measure/ml benchmark harness"
-echo "Host: $os $arch | C compiler: $cc_bin $cc_flags | GPU runtime: $([ "$has_gpu" = "1" ] && echo "available" || echo "CPU fallback")"
+echo "Host: $os $arch | C compiler: $cc_bin $cc_flags | GPU runtime: $([ "$has_gpu" = "1" ] && echo "native standalone" || echo "explicit gpu.cpu()")"
 if [ "$has_torch" = "0" ]; then
   echo "PyTorch: skipped (not installed)"
 else
@@ -172,8 +167,8 @@ printf "%-20s %-14s %10s %10s %22s %12s\n" "Benchmark" "Backend" "ms/step" "GFLO
 printf "%-20s %-14s %10s %10s %22s %12s\n" "--------------------" "--------------" "----------" "----------" "----------------------" "------------"
 
 # 1. GEMM f32 ([128, 128] @ [128, 128])
-build_and_run_smith gemm_f32_cpu 0
-build_and_run_smith gemm_f32_gpu 1
+build_and_run_smith gemm_f32_cpu
+build_and_run_smith gemm_f32_gpu
 build_and_run_c BENCH_GEMM_F32 bench_gemm_f32
 if [ "$has_torch" = "1" ]; then
   run_and_record "-" python3 "$here/pytorch/bench.py" gemm_f32 cpu
@@ -186,7 +181,7 @@ if [ "$has_mlx" = "1" ]; then
 fi
 
 # 2. GEMM f16 ([128, 128] @ [128, 128], f16 storage + f32 accumulation)
-build_and_run_smith gemm_f16_gpu 1
+build_and_run_smith gemm_f16_gpu
 build_and_run_c BENCH_GEMM_F16 bench_gemm_f16
 if [ "$has_torch" = "1" ]; then
   run_and_record "-" python3 "$here/pytorch/bench.py" gemm_f16 cpu
@@ -198,9 +193,12 @@ if [ "$has_mlx" = "1" ]; then
   run_and_record "-" python3 "$here/mlx/bench.py" gemm_f16
 fi
 
+# 2b. Saturated GPU GEMM f32 ([1024, 1024] @ [1024, 1024], persistent Buffer[T])
+build_and_run_smith gemm_1024_gpu
+
 # 3. Transformer (RMSNorm + Causal RoPE Attention + SwiGLU) + Titans + Muon
-build_and_run_smith transformer_titans_cpu 0
-build_and_run_smith transformer_titans_gpu 1
+build_and_run_smith transformer_titans_cpu
+build_and_run_smith transformer_titans_gpu
 build_and_run_c BENCH_TRANSFORMER_TITANS bench_transformer_titans
 if [ "$has_torch" = "1" ]; then
   run_and_record "-" python3 "$here/pytorch/bench.py" transformer_titans cpu
@@ -213,8 +211,8 @@ if [ "$has_mlx" = "1" ]; then
 fi
 
 # 4. Predictive Coding settle_until + local weight update
-build_and_run_smith pc_settle_cpu 0
-build_and_run_smith pc_settle_gpu 1
+build_and_run_smith pc_settle_cpu
+build_and_run_smith pc_settle_gpu
 build_and_run_c BENCH_PC_SETTLE bench_pc_settle
 if [ "$has_torch" = "1" ]; then
   run_and_record "-" python3 "$here/pytorch/bench.py" pc_settle cpu

@@ -5,11 +5,12 @@
 use super::Part;
 use super::pe::{
     self, ACCEPT, BIND, CLOSE_HANDLE, CLOSE_SOCKET, CONNECT, CREATE_FILE, CREATE_PROCESS,
-    EXIT_PROCESS, GET_COMMAND_LINE, GET_ENVIRONMENT_VARIABLE, GET_EXIT_CODE_PROCESS, GET_FILE_SIZE,
-    GET_LAST_ERROR, GET_SOCK_NAME, GET_STD_HANDLE, LISTEN, MEM_COMMIT_RESERVE, MOST_PER_WRITE,
-    Machine, PAGE_READWRITE, READ_FILE, RECV_FROM, SEND_TO, SET_SOCK_OPT, SOCKET, STD_ERROR_HANDLE,
+    EXIT_PROCESS, GET_COMMAND_LINE, GET_ENVIRONMENT_VARIABLE, GET_ENVIRONMENT_VARIABLE_A,
+    GET_EXIT_CODE_PROCESS, GET_FILE_SIZE, GET_LAST_ERROR, GET_PROC_ADDRESS, GET_SOCK_NAME,
+    GET_STD_HANDLE, LISTEN, LOAD_LIBRARY_A, MEM_COMMIT_RESERVE, MOST_PER_WRITE, Machine,
+    PAGE_READWRITE, READ_FILE, RECV_FROM, SEND_TO, SET_SOCK_OPT, SOCKET, STD_ERROR_HANDLE,
     STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, VIRTUAL_ALLOC, WAIT_FOR_SINGLE_OBJECT, WRITE_FILE,
-    WSA_GET_LAST_ERROR, WSA_STARTUP, process_prng, socket_slot,
+    WSA_GET_LAST_ERROR, WSA_STARTUP, gpu_state_slot, process_prng, socket_slot,
 };
 use super::x86_64::{
     self, Asm, NE, Place, R8, R9, R10, RAX, RBX, RCX, RDI, RDX, RSI, Reg, System, Z,
@@ -40,28 +41,58 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
     let net = program.asks_the_network();
     let files = program.asks_the_files();
     let process = program.asks_the_process();
-    let (asm, mut data, parts) = match (net, program.reads(), files, process) {
-        (true, _, _, true) => x86_64::code::<Windows<true, true, true, true>>(program),
-        (true, _, true, false) => x86_64::code::<Windows<true, true, true, false>>(program),
-        (true, _, false, false) => x86_64::code::<Windows<true, true, false, false>>(program),
-        (false, true, _, true) => x86_64::code::<Windows<true, false, true, true>>(program),
-        (false, true, true, false) => x86_64::code::<Windows<true, false, true, false>>(program),
-        (false, true, false, false) => x86_64::code::<Windows<true, false, false, false>>(program),
-        (false, false, _, true) => x86_64::code::<Windows<false, false, true, true>>(program),
-        (false, false, true, false) => x86_64::code::<Windows<false, false, true, false>>(program),
-        (false, false, false, false) => {
-            x86_64::code::<Windows<false, false, false, false>>(program)
+    let gpu = program.uses_gpu_native();
+    let prng = program.asks_for_entropy();
+    let (asm, mut data, parts) = if gpu {
+        match (net, prng) {
+            (true, true) => x86_64::code::<Windows<true, true, true, true, true, true>>(program),
+            (true, false) => x86_64::code::<Windows<true, true, true, true, true, false>>(program),
+            (false, true) => x86_64::code::<Windows<true, false, true, true, true, true>>(program),
+            (false, false) => {
+                x86_64::code::<Windows<true, false, true, true, true, false>>(program)
+            }
+        }
+    } else {
+        match (net, program.reads(), files, process) {
+            (true, _, _, true) => {
+                x86_64::code::<Windows<true, true, true, true, false, false>>(program)
+            }
+            (true, _, true, false) => {
+                x86_64::code::<Windows<true, true, true, false, false, false>>(program)
+            }
+            (true, _, false, false) => {
+                x86_64::code::<Windows<true, true, false, false, false, false>>(program)
+            }
+            (false, true, _, true) => {
+                x86_64::code::<Windows<true, false, true, true, false, false>>(program)
+            }
+            (false, true, true, false) => {
+                x86_64::code::<Windows<true, false, true, false, false, false>>(program)
+            }
+            (false, true, false, false) => {
+                x86_64::code::<Windows<true, false, false, false, false, false>>(program)
+            }
+            (false, false, _, true) => {
+                x86_64::code::<Windows<false, false, true, true, false, false>>(program)
+            }
+            (false, false, true, false) => {
+                x86_64::code::<Windows<false, false, true, false, false, false>>(program)
+            }
+            (false, false, false, false) => {
+                x86_64::code::<Windows<false, false, false, false, false, false>>(program)
+            }
         }
     };
     let size = asm.len() + data.iter().map(|(_, d)| d.len()).sum::<usize>();
     let imports = pe::imports(
         program.allocates(),
         program.takes_arguments(),
-        program.asks_for_entropy(),
+        prng,
         program.reads(),
         net,
         files,
         process,
+        gpu,
     );
     // The image has no relocations and is loaded where it asks to be, so an
     // address among the data is written as the build knows it.
@@ -75,14 +106,25 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
     (executable, super::shifted(parts, pe::IMAGE_BASE + at))
 }
 
-/// Whether the program reads standard input, which moves the slot of
-/// `ProcessPrng`, whether it carries `net`, which asks for the sockets
-/// of `WS2_32.dll` and moves it again, and whether it asks for files or
-/// processes, which imports more of `KERNEL32.dll` and moves them both.
-struct Windows<const READS: bool, const NET: bool, const FILES: bool, const PROCESS: bool>;
+/// Whether the program reads standard input, carries `net`, asks for files or
+/// processes, uses the native GPU runtime, or asks for entropy (`ProcessPrng`).
+struct Windows<
+    const READS: bool,
+    const NET: bool,
+    const FILES: bool,
+    const PROCESS: bool,
+    const GPU: bool,
+    const PRNG: bool,
+>;
 
-impl<const READS: bool, const NET: bool, const FILES: bool, const PROCESS: bool> System
-    for Windows<READS, NET, FILES, PROCESS>
+impl<
+    const READS: bool,
+    const NET: bool,
+    const FILES: bool,
+    const PROCESS: bool,
+    const GPU: bool,
+    const PRNG: bool,
+> System for Windows<READS, NET, FILES, PROCESS, GPU, PRNG>
 {
     const RESERVED: u32 = RESERVED;
     const STACK_BY_PAGE: bool = true;
@@ -176,7 +218,7 @@ impl<const READS: bool, const NET: bool, const FILES: bool, const PROCESS: bool>
         let end = asm.label();
         asm.mov(RCX, RDI);
         asm.mov(RDX, RSI);
-        asm.call_slot(process_prng(READS, NET, FILES, PROCESS));
+        asm.call_slot(process_prng(READS, NET, FILES, PROCESS, GPU));
         asm.test32(RAX);
         asm.jcc(Z, refused);
         asm.mov32(RAX, 0);
@@ -199,7 +241,7 @@ impl<const READS: bool, const NET: bool, const FILES: bool, const PROCESS: bool>
             asm.reserve_stack(512);
             asm.mov32(RCX, 0x0202);
             asm.stack_address(RDX, 32);
-            asm.call_slot(socket_slot(WSA_STARTUP, FILES, PROCESS));
+            asm.call_slot(socket_slot(WSA_STARTUP, FILES, PROCESS, GPU));
             asm.release_stack(512);
         }
     }
@@ -213,7 +255,103 @@ impl<const READS: bool, const NET: bool, const FILES: bool, const PROCESS: bool>
     /// 64-bit number first. Those that give a socket give 64 bits.
     fn raw(asm: &mut Asm, call: Raw) {
         if call == Raw::Kind {
-            asm.mov32(RAX, if NET || FILES || PROCESS { 2 } else { 0 });
+            asm.mov32(RAX, if NET || FILES || PROCESS || GPU { 2 } else { 0 });
+            return;
+        }
+        if GPU && call == Raw::GpuState {
+            asm.slot_address(RAX, gpu_state_slot(NET, PRNG));
+            return;
+        }
+        if GPU && call == Raw::GpuDlOpen {
+            asm.mov(RCX, RDI);
+            asm.reserve_stack(32);
+            asm.call_slot(LOAD_LIBRARY_A);
+            asm.release_stack(32);
+            return;
+        }
+        if GPU && call == Raw::GpuDlSym {
+            asm.mov(RCX, RDI);
+            asm.mov(RDX, RSI);
+            asm.reserve_stack(32);
+            asm.call_slot(GET_PROC_ADDRESS);
+            asm.release_stack(32);
+            return;
+        }
+        if GPU && call == Raw::GpuGetenv {
+            let no = asm.label();
+            let yes = asm.label();
+            let done = asm.label();
+            asm.reserve_stack(64);
+            asm.mov(RCX, RDI);
+            asm.stack_address(RDX, 32);
+            asm.mov32(R8, 16);
+            asm.call_slot(GET_ENVIRONMENT_VARIABLE_A);
+            asm.test32(RAX);
+            asm.jcc(Z, no);
+            asm.load(RAX, 1, false, Place::Frame(32));
+            asm.cmp_imm8(RAX, b'1' as i8);
+            asm.jcc(Z, yes);
+            asm.cmp_imm8(RAX, b't' as i8);
+            asm.jcc(NE, no);
+            asm.bind(yes);
+            asm.mov32(RAX, 1);
+            asm.jmp(done);
+            asm.bind(no);
+            asm.mov32(RAX, 0);
+            asm.bind(done);
+            asm.release_stack(64);
+            return;
+        }
+        if GPU && call == Raw::GpuCallC {
+            asm.mov(R10, RDI);
+            asm.mov(x86_64::R11, RSI);
+            asm.reserve_stack(64);
+            asm.load(RCX, 8, false, Place::At(x86_64::R11));
+            asm.load(
+                RDX,
+                8,
+                false,
+                Place::Displaced {
+                    base: x86_64::R11,
+                    disp: 8,
+                },
+            );
+            asm.load(
+                R8,
+                8,
+                false,
+                Place::Displaced {
+                    base: x86_64::R11,
+                    disp: 16,
+                },
+            );
+            asm.load(
+                R9,
+                8,
+                false,
+                Place::Displaced {
+                    base: x86_64::R11,
+                    disp: 24,
+                },
+            );
+            for (i, off) in [32i32, 40, 48, 56].into_iter().enumerate() {
+                asm.load(
+                    RAX,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: x86_64::R11,
+                        disp: off,
+                    },
+                );
+                asm.store(Place::Frame(32 + (i as u32) * 8), RAX, 8);
+            }
+            asm.call_reg(R10);
+            asm.release_stack(64);
+            return;
+        }
+        if call == Raw::GpuMtlDispatch {
+            asm.mov32(RAX, 0);
             return;
         }
         if PROCESS && call == Raw::ProcessRun {
@@ -309,14 +447,14 @@ impl<const READS: bool, const NET: bool, const FILES: bool, const PROCESS: bool>
         asm.mov(R8, RDX);
         asm.mov(RDX, RSI);
         asm.mov(RCX, RDI);
-        asm.call_slot(socket_slot(function, FILES, PROCESS));
+        asm.call_slot(socket_slot(function, FILES, PROCESS, GPU));
         if int {
             asm.sign_extend32(RAX, RAX);
         }
         let given = asm.label();
         asm.cmp_imm8(RAX, -1);
         asm.jcc(NE, given);
-        asm.call_slot(socket_slot(WSA_GET_LAST_ERROR, FILES, PROCESS));
+        asm.call_slot(socket_slot(WSA_GET_LAST_ERROR, FILES, PROCESS, GPU));
         asm.sign_extend32(RCX, RAX);
         asm.mov32(RAX, 0);
         asm.sub(RAX, RCX);

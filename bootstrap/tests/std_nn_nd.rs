@@ -353,7 +353,8 @@ fn gpu_sensory(seed: u64) -> (f32, f32, f32) <Gpu> {
   (r2[3, 3, 1], p2[3, 7], y2[0, 0, 0])
 }
 
-fn main() <Console, Gpu, Alloc> {
+fn main() <Console, Alloc> {
+  with gpu.cpu()
   (a, b, c) = gpu_sensory(42)
   print("{a}")
   print("{b}")

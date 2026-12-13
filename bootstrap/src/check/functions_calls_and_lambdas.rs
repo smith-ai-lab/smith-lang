@@ -1800,6 +1800,9 @@ impl<'a> Checker<'a> {
         if is_arena_call(defs, call) {
             return self.arena_call(body, call);
         }
+        if is_gpu_cpu_call(defs, call) {
+            return self.gpu_cpu_call(body, call);
+        }
         // A name that holds the function `g` by the type `g` is called as `g` is.
         let name = match through {
             Some(g) => written_name(&defs.file.functions[g].name),

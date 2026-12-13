@@ -1779,6 +1779,7 @@ impl<'a> Checker<'a> {
         match call.callee.as_str() {
             "__system" => Ty::Int(Int::I64),
             "__address_of" | "__choice" => Ty::Int(Int::U64),
+            "__gpu_available" => self.defs.bool_ty(),
             "__consume" => Ty::Nothing,
             "__reserve" => {
                 self.needs_named(body, "Alloc", call.pos, "`__reserve`");

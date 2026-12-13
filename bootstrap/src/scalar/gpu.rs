@@ -1,36 +1,127 @@
-//! Scalar runtime helpers for native GPU compute dispatch over the GPU channel
-//! (`GPU_FD = 100`).
+//! Standalone native GPU compute runtime in scalar IR.
 //!
-//! Written once in scalar IR so every native target shares the exact same wire
-//! protocol client without target-specific assembly. Before touching `GPU_FD`,
-//! `is_enabled()` verifies that `SMITH_GPU_FD=1` is present in the process
-//! environment (which only `smith run` sets when it attaches a GPU server).
-//! In standalone `smith build` binaries, `smith test`, Windows, or headless
-//! runs without a GPU server, `is_enabled()` returns `0` immediately without
-//! touching any file descriptor, falling back cleanly to the compiled CPU code.
+//! Dispatches `with device(gpu)` and `std.gpu` persistent `Buffer[T]` directly
+//! to the host machine's native GPU API in-process with zero external crate
+//! dependencies and no `smith run` driver process:
+//!
+//! - **macOS**: dynamically loads `Metal.framework` and `libobjc.A.dylib` via
+//!   `dlopen`/`dlsym`, allocating buffers in `MTLResourceStorageModeShared`.
+//! - **Linux / Windows**: dynamically loads `libvulkan.so.1` (`dlopen`) or
+//!   `vulkan-1.dll` (`LoadLibraryA`) and dispatches embedded SPIR-V 1.3 compute
+//!   shaders via Vulkan 1.1.
+//! - **Explicit CPU mode (`with gpu.cpu()`)**: increments a process-wide CPU
+//!   mode depth counter in the static 16-byte `gpu_state` cell so all GPU ops
+//!   return `0` (CPU path) without loading Metal/Vulkan or aborting.
+//! - **Missing GPU device (unhandled `<Gpu>`)**: when `gpu_cpu_depth == 0` and
+//!   no Metal/Vulkan device is available (or `SMITH_GPU_DISABLE=1`), prints a
+//!   clear error to stderr naming the missing GPU and suggesting `with gpu.cpu()`
+//!   and exits with status `1`.
 
-use super::{Binary, Bits, Builder, Compare, Function, Op, Raw, System, Type, Value};
-use crate::target::gpu_runtime::{
-    BINDING_RESIDENT, GPU_FD, OP_CHECK_KERNEL, OP_DISPATCH, OP_DOWNLOAD, OP_DOWNLOAD_PEEK, OP_FREE,
-    OP_UPLOAD, OUT_RESIDENT,
-};
+use super::{Binary, Bits, Builder, Compare, Function, Op, Raw, Stream, System, Type, Value};
+use crate::target::gpu_runtime::{BINDING_RESIDENT, OUT_RESIDENT};
 
 const ADDR: Type = Type::Address;
 const U64: Type = Type::Int(Bits::B64);
 const U32: Type = Type::Int(Bits::B32);
 const U8: Type = Type::Int(Bits::B8);
 
+// GpuCtx layout (65536 bytes allocated once via System::Allocate).
+// Offset 0 holds status: 0 = uninit, 1 = Metal, 2 = Vulkan, 3 = unavailable.
+const CTX_SIZE: u64 = 65536;
+
+// Metal fields in GpuCtx.
+const OFF_MTL_DEVICE: u64 = 16;
+const OFF_MTL_QUEUE: u64 = 24;
+const OFF_OBJC_GET_CLASS: u64 = 32;
+const OFF_SEL_REGISTER: u64 = 40;
+const OFF_OBJC_MSG_SEND: u64 = 48;
+const OFF_AUTORELEASE_PUSH: u64 = 56;
+const OFF_AUTORELEASE_POP: u64 = 64;
+const OFF_SEL_NEW_BUF_BYTES: u64 = 72;
+const OFF_SEL_NEW_BUF_LEN: u64 = 80;
+const OFF_SEL_CONTENTS: u64 = 88;
+const OFF_SEL_RELEASE: u64 = 96;
+const OFF_SEL_ALLOC: u64 = 104;
+const OFF_SEL_INIT_BYTES: u64 = 112;
+const OFF_SEL_NEW_LIB: u64 = 120;
+const OFF_SEL_NEW_FN: u64 = 128;
+const OFF_SEL_NEW_PSO: u64 = 136;
+const OFF_SEL_CMD_BUF: u64 = 144;
+const OFF_SEL_COMP_ENC: u64 = 152;
+const OFF_SEL_SET_PSO: u64 = 160;
+const OFF_SEL_SET_BUF: u64 = 168;
+const OFF_SEL_DISPATCH: u64 = 176;
+const OFF_SEL_END_ENC: u64 = 184;
+const OFF_SEL_COMMIT: u64 = 192;
+const OFF_SEL_WAIT: u64 = 200;
+const OFF_CLS_NSSTRING: u64 = 208;
+
+// Vulkan fields in GpuCtx.
+const OFF_VK_INSTANCE: u64 = 256;
+const OFF_VK_PHYS_DEV: u64 = 264;
+const OFF_VK_DEVICE: u64 = 272;
+const OFF_VK_QUEUE: u64 = 280;
+const OFF_VK_CMD_POOL: u64 = 288;
+const OFF_VK_QUEUE_FAMILY: u64 = 296;
+const OFF_VK_MEM_TYPE_COUNT: u64 = 304;
+const OFF_VK_MEM_TYPE_FLAGS: u64 = 312; // 32 * 4 = 128 bytes (312..440)
+const OFF_VK_CREATE_BUFFER: u64 = 440;
+const OFF_VK_DESTROY_BUFFER: u64 = 448;
+const OFF_VK_GET_BUF_MEM_REQ: u64 = 456;
+const OFF_VK_ALLOC_MEM: u64 = 464;
+const OFF_VK_FREE_MEM: u64 = 472;
+const OFF_VK_BIND_BUF_MEM: u64 = 480;
+const OFF_VK_MAP_MEM: u64 = 488;
+const OFF_VK_UNMAP_MEM: u64 = 496;
+const OFF_VK_CREATE_SHADER: u64 = 504;
+const OFF_VK_DESTROY_SHADER: u64 = 512;
+const OFF_VK_CREATE_DS_LAYOUT: u64 = 520;
+const OFF_VK_CREATE_PIPE_LAYOUT: u64 = 528;
+const OFF_VK_CREATE_COMP_PIPE: u64 = 536;
+const OFF_VK_CREATE_DESC_POOL: u64 = 544;
+const OFF_VK_DESTROY_DESC_POOL: u64 = 552;
+const OFF_VK_ALLOC_DESC_SETS: u64 = 560;
+const OFF_VK_UPDATE_DESC_SETS: u64 = 568;
+const OFF_VK_ALLOC_CMD_BUFS: u64 = 576;
+const OFF_VK_FREE_CMD_BUFS: u64 = 584;
+const OFF_VK_BEGIN_CMD_BUF: u64 = 592;
+const OFF_VK_END_CMD_BUF: u64 = 600;
+const OFF_VK_CMD_BIND_PIPE: u64 = 608;
+const OFF_VK_CMD_BIND_DS: u64 = 616;
+const OFF_VK_CMD_DISPATCH: u64 = 624;
+const OFF_VK_QUEUE_SUBMIT: u64 = 632;
+const OFF_VK_QUEUE_WAIT_IDLE: u64 = 640;
+
+// Pipeline cache table: 256 entries * 80 bytes = 20480 bytes (1024..21504).
+const OFF_PIPE_TABLE: u64 = 1024;
+const PIPE_CAP: u64 = 256;
+const PIPE_STRIDE: u64 = 80;
+// Entry layout: +0 valid, +8 kid, +16 h0 (pso/VkPipeline), +24 h1 (VkPipelineLayout),
+// +32 h2 (VkDescriptorSetLayout), +40 binding_count, +48 dx(u32), +52 dy(u32),
+// +56 dz(u32), +60 lx(u32), +64 ly(u32), +68 lz(u32).
+
+// Vulkan buffer table: 1024 entries * 32 bytes = 32768 bytes (22528..55296).
+const OFF_BUF_TABLE: u64 = 22528;
+const BUF_CAP: u64 = 1024;
+const BUF_STRIDE: u64 = 32;
+// Entry layout: +0 in_use, +8 vk_buf, +16 vk_mem, +24 size.
+
 fn frame(b: &mut Builder, bytes: u64) -> Value {
     b.emit(Op::Frame { bytes }, &[ADDR])[0]
 }
 
 fn raw(b: &mut Builder, call: Raw, args: Vec<Value>) -> Value {
+    let ty = if matches!(call, Raw::GpuState) {
+        ADDR
+    } else {
+        U64
+    };
     b.emit(
         Op::System {
             call: System::Raw(call),
             args,
         },
-        &[U64],
+        &[ty],
     )[0]
 }
 
@@ -43,11 +134,46 @@ fn at_off(b: &mut Builder, base: Value, off: u64) -> Value {
     }
 }
 
+fn null_addr(b: &mut Builder) -> Value {
+    b.emit(Op::Constant(super::Constant::Null), &[ADDR])[0]
+}
+
+fn load_off(b: &mut Builder, ty: Type, base: Value, off: u64) -> Value {
+    let a = at_off(b, base, off);
+    b.load(ty, a)
+}
+
+fn store_off(b: &mut Builder, base: Value, off: u64, val: Value) {
+    let a = at_off(b, base, off);
+    b.store(a, val);
+}
+
+fn idx_addr(b: &mut Builder, base: Value, idx: Value, stride: Value) -> Value {
+    let off = b.binary(Binary::Mul, idx, stride);
+    b.binary(Binary::Add, base, off)
+}
+
 fn store_bytes(b: &mut Builder, base: Value, bytes: &[u8]) {
     for (i, &byte) in bytes.iter().enumerate() {
         let addr = at_off(b, base, i as u64);
         let v = b.int(Bits::B8, u64::from(byte));
         b.store(addr, v);
+    }
+}
+
+fn zero_mem(b: &mut Builder, base: Value, bytes: u64) {
+    let z = b.int(Bits::B64, 0);
+    let mut off = 0;
+    while off + 8 <= bytes {
+        let a = at_off(b, base, off);
+        b.store(a, z);
+        off += 8;
+    }
+    let z8 = b.int(Bits::B8, 0);
+    while off < bytes {
+        let a = at_off(b, base, off);
+        b.store(a, z8);
+        off += 1;
     }
 }
 
@@ -62,12 +188,115 @@ fn branch(
     b.switch(cond, vec![(else_blk, else_args), (then_blk, then_args)]);
 }
 
-/// Returns `1` iff `SMITH_GPU_FD=1` is present in the process environment,
-/// ensuring standalone binaries and no-GPU runs never touch `GPU_FD`.
-pub(super) fn is_enabled() -> Function {
+/// Calls C function `fn_ptr` with `args` (up to 8 `u64`/`ADDR` values) using a
+/// caller-provided 64-byte stack buffer `arg_buf`.
+fn call_c(b: &mut Builder, arg_buf: Value, fn_ptr: Value, args: &[Value]) -> Value {
+    for (i, &arg) in args.iter().enumerate() {
+        let slot = at_off(b, arg_buf, (i as u64) * 8);
+        b.store(slot, arg);
+    }
+    raw(b, Raw::GpuCallC, vec![fn_ptr, arg_buf])
+}
+
+/// Converts a `u64` pointer returned from a C call into a scalar `ADDR` via an
+/// 8-byte stack scratch slot.
+fn u64_to_addr(b: &mut Builder, scratch: Value, val: Value) -> Value {
+    b.store(scratch, val);
+    b.load(ADDR, scratch)
+}
+
+/// Stores a NUL-terminated C string into `str_buf` and resolves a symbol via `dlsym`.
+fn dlsym_str(b: &mut Builder, lib: Value, str_buf: Value, name: &[u8]) -> Value {
+    store_bytes(b, str_buf, name);
+    raw(b, Raw::GpuDlSym, vec![lib, str_buf])
+}
+
+/// Stores a NUL-terminated C string into `str_buf` and calls `sel_registerName(name)`.
+fn reg_sel(
+    b: &mut Builder,
+    arg_buf: Value,
+    sel_reg_fn: Value,
+    str_buf: Value,
+    name: &[u8],
+) -> Value {
+    store_bytes(b, str_buf, name);
+    call_c(b, arg_buf, sel_reg_fn, &[str_buf])
+}
+
+/// Loads a Vulkan instance or device function via `vkGetInstanceProcAddr` / `vkGetDeviceProcAddr`.
+fn vk_proc(
+    b: &mut Builder,
+    arg_buf: Value,
+    get_proc: Value,
+    owner: Value,
+    str_buf: Value,
+    name: &[u8],
+) -> Value {
+    store_bytes(b, str_buf, name);
+    call_c(b, arg_buf, get_proc, &[owner, str_buf])
+}
+
+/// Enters explicit CPU execution mode (`with gpu.cpu()`).
+pub(super) fn cpu_enter() -> Function {
+    let mut b = Builder::new();
+    let state = raw(&mut b, Raw::GpuState, vec![]);
+    let cur = b.load(U64, state);
+    let one = b.int(Bits::B64, 1);
+    let next = b.binary(Binary::Add, cur, one);
+    b.store(state, next);
+    b.ret(vec![]);
+    b.finish(&[])
+}
+
+/// Exits explicit CPU execution mode (`with gpu.cpu()`).
+pub(super) fn cpu_exit() -> Function {
+    let mut b = Builder::new();
+    let state = raw(&mut b, Raw::GpuState, vec![]);
+    let cur = b.load(U64, state);
+    let zero = b.int(Bits::B64, 0);
+    let pos = b.compare(Compare::LessU, zero, cur);
+    let (dec_blk, _) = b.block(&[]);
+    let (done_blk, _) = b.block(&[]);
+    branch(&mut b, pos, dec_blk, vec![], done_blk, vec![]);
+
+    b.at(dec_blk);
+    let one = b.int(Bits::B64, 1);
+    let next = b.binary(Binary::Sub, cur, one);
+    b.store(state, next);
+    b.jump(done_blk, vec![]);
+
+    b.at(done_blk);
+    b.ret(vec![]);
+    b.finish(&[])
+}
+
+/// Fails loudly with a clear error on stderr and exits with status 1 when an
+/// unhandled `<Gpu>` program runs on a machine without a GPU device.
+pub(super) fn fail_no_device() -> Function {
+    let mut b = Builder::new();
+    const MSG: &[u8] = b"smith: no GPU device available (Metal/Vulkan); run under `with gpu.cpu()` or check `gpu.available()` to execute on CPU\n";
+    let buf = frame(&mut b, (MSG.len() as u64).next_multiple_of(8));
+    store_bytes(&mut b, buf, MSG);
+    let len = b.int(Bits::B64, MSG.len() as u64);
+    b.emit(
+        Op::System {
+            call: System::Write(Stream::Stderr),
+            args: vec![buf, len],
+        },
+        &[],
+    );
+    let one = b.int(Bits::B8, 1);
+    b.exit(one);
+    b.ret(vec![]);
+    b.finish(&[])
+}
+
+/// Returns `1` iff `SMITH_GPU_DISABLE=1` or `SMITH_GPU_DISABLE=true` is set.
+pub(super) fn is_disabled() -> Function {
     let mut b = Builder::new();
     let (macos_blk, _) = b.block(&[]);
-    let (check_linux_blk, _) = b.block(&[]);
+    let (check_win_blk, _) = b.block(&[]);
+    let (win_blk, _) = b.block(&[]);
     let (linux_blk, _) = b.block(&[]);
     let (read_loop, read_params) = b.block(&[U64]);
     let [matched_in] = read_params[..] else {
@@ -83,6 +312,7 @@ pub(super) fn is_enabled() -> Function {
     let (cmp_blk, _) = b.block(&[]);
     let (match_blk, _) = b.block(&[]);
     let (mismatch_blk, _) = b.block(&[]);
+    let (check_val_blk, _) = b.block(&[]);
     let (close_yes_blk, _) = b.block(&[]);
     let (close_no_blk, _) = b.block(&[]);
     let (yes_blk, _) = b.block(&[]);
@@ -91,29 +321,53 @@ pub(super) fn is_enabled() -> Function {
     let kind = raw(&mut b, Raw::Kind, vec![]);
     let one64 = b.int(Bits::B64, 1);
     let is_macos = b.compare(Compare::Equal, kind, one64);
-    branch(&mut b, is_macos, macos_blk, vec![], check_linux_blk, vec![]);
+    branch(&mut b, is_macos, macos_blk, vec![], check_win_blk, vec![]);
 
-    // macOS: call getenv("SMITH_GPU_FD") and verify non-null (and not -ENOSYS).
+    // macOS: getenv("SMITH_GPU_DISABLE") -> check first char is '1' or 't'.
     b.at(macos_blk);
-    let env_name = frame(&mut b, 16);
-    store_bytes(&mut b, env_name, b"SMITH_GPU_FD\0");
+    let env_name = frame(&mut b, 24);
+    let scratch = frame(&mut b, 8);
+    store_bytes(&mut b, env_name, b"SMITH_GPU_DISABLE\0");
     let ptr = raw(&mut b, Raw::GpuGetenv, vec![env_name]);
-    let zero_mac = b.int(Bits::B64, 0);
-    let is_null = b.compare(Compare::Equal, ptr, zero_mac);
+    let zero_m = b.int(Bits::B64, 0);
+    let is_null = b.compare(Compare::Equal, ptr, zero_m);
     let (mac_not_null, _) = b.block(&[]);
     branch(&mut b, is_null, no_blk, vec![], mac_not_null, vec![]);
 
     b.at(mac_not_null);
     let enosys = b.int(Bits::B64, (-38i64) as u64);
     let is_enosys = b.compare(Compare::Equal, ptr, enosys);
-    branch(&mut b, is_enosys, no_blk, vec![], yes_blk, vec![]);
+    let (mac_check_ch, _) = b.block(&[]);
+    branch(&mut b, is_enosys, no_blk, vec![], mac_check_ch, vec![]);
 
-    // Linux (x86_64 = 0, aarch64 = 3): read /proc/self/environ and scan for an entry matching "SMITH_GPU_FD=1\0".
-    b.at(check_linux_blk);
-    let two_k = b.int(Bits::B64, 2);
-    let is_windows = b.compare(Compare::Equal, kind, two_k);
-    branch(&mut b, is_windows, no_blk, vec![], linux_blk, vec![]);
+    b.at(mac_check_ch);
+    let p_addr = u64_to_addr(&mut b, scratch, ptr);
+    let ch = b.load(U8, p_addr);
+    let ch1 = b.int(Bits::B8, u64::from(b'1'));
+    let is1 = b.compare(Compare::Equal, ch, ch1);
+    let (mac_check_t, _) = b.block(&[]);
+    branch(&mut b, is1, yes_blk, vec![], mac_check_t, vec![]);
 
+    b.at(mac_check_t);
+    let cht = b.int(Bits::B8, u64::from(b't'));
+    let ist = b.compare(Compare::Equal, ch, cht);
+    branch(&mut b, ist, yes_blk, vec![], no_blk, vec![]);
+
+    // Windows: Raw::GpuGetenv returns 1 if set to "1"/"true", 0 otherwise.
+    b.at(check_win_blk);
+    let two64 = b.int(Bits::B64, 2);
+    let is_win = b.compare(Compare::Equal, kind, two64);
+    branch(&mut b, is_win, win_blk, vec![], linux_blk, vec![]);
+
+    b.at(win_blk);
+    let env_name_w = frame(&mut b, 24);
+    store_bytes(&mut b, env_name_w, b"SMITH_GPU_DISABLE\0");
+    let wres = raw(&mut b, Raw::GpuGetenv, vec![env_name_w]);
+    let one_w = b.int(Bits::B64, 1);
+    let is_w_yes = b.compare(Compare::Equal, wres, one_w);
+    branch(&mut b, is_w_yes, yes_blk, vec![], no_blk, vec![]);
+
+    // Linux: scan /proc/self/environ for "SMITH_GPU_DISABLE=" followed by '1' or 't'.
     b.at(linux_blk);
     let path = frame(&mut b, 24);
     store_bytes(&mut b, path, b"/proc/self/environ\0");
@@ -126,8 +380,8 @@ pub(super) fn is_enabled() -> Function {
 
     b.at(open_ok_blk);
     let buf = frame(&mut b, 256);
-    let needle = frame(&mut b, 16);
-    const NEEDLE: &[u8] = b"SMITH_GPU_FD=1\0";
+    let needle = frame(&mut b, 24);
+    const NEEDLE: &[u8] = b"SMITH_GPU_DISABLE=";
     store_bytes(&mut b, needle, NEEDLE);
     let start_m = b.int(Bits::B64, 0);
     b.jump(read_loop, vec![start_m]);
@@ -168,7 +422,24 @@ pub(super) fn is_enabled() -> Function {
     let c = b.load(U8, c_addr);
     let skip_sentinel = b.int(Bits::B64, u64::MAX);
     let is_skipping = b.compare(Compare::Equal, cur_m, skip_sentinel);
-    branch(&mut b, is_skipping, skip_blk, vec![], cmp_blk, vec![]);
+    let (not_skip, _) = b.block(&[]);
+    branch(&mut b, is_skipping, skip_blk, vec![], not_skip, vec![]);
+
+    b.at(not_skip);
+    let needle_len = b.int(Bits::B64, NEEDLE.len() as u64);
+    let is_val = b.compare(Compare::Equal, cur_m, needle_len);
+    branch(&mut b, is_val, check_val_blk, vec![], cmp_blk, vec![]);
+
+    b.at(check_val_blk);
+    let b1 = b.int(Bits::B8, u64::from(b'1'));
+    let is_b1 = b.compare(Compare::Equal, c, b1);
+    let (check_bt, _) = b.block(&[]);
+    branch(&mut b, is_b1, close_yes_blk, vec![], check_bt, vec![]);
+
+    b.at(check_bt);
+    let bt = b.int(Bits::B8, u64::from(b't'));
+    let is_bt = b.compare(Compare::Equal, c, bt);
+    branch(&mut b, is_bt, close_yes_blk, vec![], mismatch_blk, vec![]);
 
     b.at(skip_blk);
     let nul8 = b.int(Bits::B8, 0);
@@ -188,17 +459,8 @@ pub(super) fn is_enabled() -> Function {
     b.at(match_blk);
     let step2 = b.int(Bits::B64, 1);
     let next_m = b.binary(Binary::Add, cur_m, step2);
-    let needle_len = b.int(Bits::B64, NEEDLE.len() as u64);
-    let full = b.compare(Compare::Equal, next_m, needle_len);
     let next_idx2 = b.binary(Binary::Add, idx, step2);
-    branch(
-        &mut b,
-        full,
-        close_yes_blk,
-        vec![],
-        scan_loop,
-        vec![next_idx2, next_m],
-    );
+    b.jump(scan_loop, vec![next_idx2, next_m]);
 
     b.at(mismatch_blk);
     let nul8_2 = b.int(Bits::B8, 0);
@@ -228,175 +490,904 @@ pub(super) fn is_enabled() -> Function {
     b.finish(&[U8])
 }
 
-/// Writes `len` bytes from `ptr` to `GPU_FD`, retrying on `-EINTR` (`-4`).
-/// Returns `1` on success, `0` on failure / closed channel.
-pub(super) fn write_all() -> Function {
+/// Initializes Metal in `ctx`. Returns `1` on success, `0` on failure.
+pub(super) fn init_metal() -> Function {
     let mut b = Builder::new();
-    let [ptr0, len0] = b.params(&[ADDR, U64])[..] else {
+    let [ctx] = b.params(&[ADDR])[..] else {
         unreachable!()
     };
-    let (loop_blk, loop_params) = b.block(&[ADDR, U64]);
-    let [cur_ptr, rem] = loop_params[..] else {
-        unreachable!()
-    };
-    let (body_blk, _) = b.block(&[]);
-    let (err_blk, _) = b.block(&[]);
-    let (ok_blk, _) = b.block(&[]);
     let (fail_blk, _) = b.block(&[]);
+    let str_buf = frame(&mut b, 64);
+    let arg_buf = frame(&mut b, 64);
+    let zero64 = b.int(Bits::B64, 0);
 
-    b.jump(loop_blk, vec![ptr0, len0]);
-
-    b.at(loop_blk);
-    let zero = b.int(Bits::B64, 0);
-    let done = b.compare(Compare::Equal, rem, zero);
-    branch(&mut b, done, ok_blk, vec![], body_blk, vec![]);
-
-    b.at(body_blk);
-    let fd = b.int(Bits::B64, GPU_FD as u64);
-    let n = raw(&mut b, Raw::GpuWrite, vec![fd, cur_ptr, rem]);
-    let zero2 = b.int(Bits::B64, 0);
-    let pos = b.compare(Compare::LessS, zero2, n);
-    let (adv_blk, _) = b.block(&[]);
-    branch(&mut b, pos, adv_blk, vec![], err_blk, vec![]);
-
-    b.at(adv_blk);
-    let next_ptr = b.binary(Binary::Add, cur_ptr, n);
-    let next_rem = b.binary(Binary::Sub, rem, n);
-    b.jump(loop_blk, vec![next_ptr, next_rem]);
-
-    b.at(err_blk);
-    let eintr = b.int(Bits::B64, (-4i64) as u64);
-    let is_eintr = b.compare(Compare::Equal, n, eintr);
-    branch(
+    // dlopen Metal.framework
+    store_bytes(
         &mut b,
-        is_eintr,
-        loop_blk,
-        vec![cur_ptr, rem],
-        fail_blk,
-        vec![],
+        str_buf,
+        b"/System/Library/Frameworks/Metal.framework/Metal\0",
     );
+    let mtl_lib = raw(&mut b, Raw::GpuDlOpen, vec![str_buf]);
+    let ok1 = b.compare(Compare::Equal, mtl_lib, zero64);
+    let (s2, _) = b.block(&[]);
+    branch(&mut b, ok1, fail_blk, vec![], s2, vec![]);
 
-    b.at(ok_blk);
-    let one = b.int(Bits::B8, 1);
-    b.ret(vec![one]);
+    b.at(s2);
+    store_bytes(&mut b, str_buf, b"/usr/lib/libobjc.A.dylib\0");
+    let objc_lib = raw(&mut b, Raw::GpuDlOpen, vec![str_buf]);
+    let ok2 = b.compare(Compare::Equal, objc_lib, zero64);
+    let (s3, _) = b.block(&[]);
+    branch(&mut b, ok2, fail_blk, vec![], s3, vec![]);
+
+    b.at(s3);
+    let create_dev = dlsym_str(&mut b, mtl_lib, str_buf, b"MTLCreateSystemDefaultDevice\0");
+    let objc_get_class = dlsym_str(&mut b, objc_lib, str_buf, b"objc_getClass\0");
+    let sel_reg = dlsym_str(&mut b, objc_lib, str_buf, b"sel_registerName\0");
+    let msg_send = dlsym_str(&mut b, objc_lib, str_buf, b"objc_msgSend\0");
+    let ar_push = dlsym_str(&mut b, objc_lib, str_buf, b"objc_autoreleasePoolPush\0");
+    let ar_pop = dlsym_str(&mut b, objc_lib, str_buf, b"objc_autoreleasePoolPop\0");
+
+    let miss_cd = b.compare(Compare::Equal, create_dev, zero64);
+    let (s4, _) = b.block(&[]);
+    branch(&mut b, miss_cd, fail_blk, vec![], s4, vec![]);
+
+    b.at(s4);
+    let miss_ms = b.compare(Compare::Equal, msg_send, zero64);
+    let (s5, _) = b.block(&[]);
+    branch(&mut b, miss_ms, fail_blk, vec![], s5, vec![]);
+
+    b.at(s5);
+    let device = call_c(&mut b, arg_buf, create_dev, &[]);
+    let no_dev = b.compare(Compare::Equal, device, zero64);
+    let (s6, _) = b.block(&[]);
+    branch(&mut b, no_dev, fail_blk, vec![], s6, vec![]);
+
+    b.at(s6);
+    let sel_new_queue = reg_sel(&mut b, arg_buf, sel_reg, str_buf, b"newCommandQueue\0");
+    let queue = call_c(&mut b, arg_buf, msg_send, &[device, sel_new_queue]);
+    let no_q = b.compare(Compare::Equal, queue, zero64);
+    let (s7, _) = b.block(&[]);
+    branch(&mut b, no_q, fail_blk, vec![], s7, vec![]);
+
+    b.at(s7);
+    let a = at_off(&mut b, ctx, OFF_MTL_DEVICE);
+    b.store(a, device);
+    let a = at_off(&mut b, ctx, OFF_MTL_QUEUE);
+    b.store(a, queue);
+    let a = at_off(&mut b, ctx, OFF_OBJC_GET_CLASS);
+    b.store(a, objc_get_class);
+    let a = at_off(&mut b, ctx, OFF_SEL_REGISTER);
+    b.store(a, sel_reg);
+    let a = at_off(&mut b, ctx, OFF_OBJC_MSG_SEND);
+    b.store(a, msg_send);
+    let a = at_off(&mut b, ctx, OFF_AUTORELEASE_PUSH);
+    b.store(a, ar_push);
+    let a = at_off(&mut b, ctx, OFF_AUTORELEASE_POP);
+    b.store(a, ar_pop);
+
+    let sels: &[(u64, &[u8])] = &[
+        (
+            OFF_SEL_NEW_BUF_BYTES,
+            b"newBufferWithBytes:length:options:\0",
+        ),
+        (OFF_SEL_NEW_BUF_LEN, b"newBufferWithLength:options:\0"),
+        (OFF_SEL_CONTENTS, b"contents\0"),
+        (OFF_SEL_RELEASE, b"release\0"),
+        (OFF_SEL_ALLOC, b"alloc\0"),
+        (OFF_SEL_INIT_BYTES, b"initWithBytes:length:encoding:\0"),
+        (OFF_SEL_NEW_LIB, b"newLibraryWithSource:options:error:\0"),
+        (OFF_SEL_NEW_FN, b"newFunctionWithName:\0"),
+        (
+            OFF_SEL_NEW_PSO,
+            b"newComputePipelineStateWithFunction:error:\0",
+        ),
+        (OFF_SEL_CMD_BUF, b"commandBuffer\0"),
+        (OFF_SEL_COMP_ENC, b"computeCommandEncoder\0"),
+        (OFF_SEL_SET_PSO, b"setComputePipelineState:\0"),
+        (OFF_SEL_SET_BUF, b"setBuffer:offset:atIndex:\0"),
+        (
+            OFF_SEL_DISPATCH,
+            b"dispatchThreadgroups:threadsPerThreadgroup:\0",
+        ),
+        (OFF_SEL_END_ENC, b"endEncoding\0"),
+        (OFF_SEL_COMMIT, b"commit\0"),
+        (OFF_SEL_WAIT, b"waitUntilCompleted\0"),
+    ];
+    for &(off, name) in sels {
+        let sel = reg_sel(&mut b, arg_buf, sel_reg, str_buf, name);
+        let addr = at_off(&mut b, ctx, off);
+        b.store(addr, sel);
+    }
+    store_bytes(&mut b, str_buf, b"NSString\0");
+    let ns_cls = call_c(&mut b, arg_buf, objc_get_class, &[str_buf]);
+    let addr = at_off(&mut b, ctx, OFF_CLS_NSSTRING);
+    b.store(addr, ns_cls);
+
+    let one8 = b.int(Bits::B8, 1);
+    b.ret(vec![one8]);
 
     b.at(fail_blk);
-    let z8 = b.int(Bits::B8, 0);
-    b.ret(vec![z8]);
+    let zero8 = b.int(Bits::B8, 0);
+    b.ret(vec![zero8]);
 
     b.finish(&[U8])
 }
 
-/// Reads `len` bytes into `ptr` from `GPU_FD`, retrying on `-EINTR` (`-4`).
-/// Returns `1` on success, `0` on EOF / error.
-pub(super) fn read_all() -> Function {
+/// Initializes Vulkan 1.1 compute in `ctx`. Returns `1` on success, `0` on failure.
+pub(super) fn init_vulkan() -> Function {
     let mut b = Builder::new();
-    let [ptr0, len0] = b.params(&[ADDR, U64])[..] else {
+    let [ctx, kind] = b.params(&[ADDR, U64])[..] else {
         unreachable!()
     };
-    let (loop_blk, loop_params) = b.block(&[ADDR, U64]);
-    let [cur_ptr, rem] = loop_params[..] else {
-        unreachable!()
-    };
-    let (body_blk, _) = b.block(&[]);
-    let (err_blk, _) = b.block(&[]);
-    let (ok_blk, _) = b.block(&[]);
     let (fail_blk, _) = b.block(&[]);
+    let str_buf = frame(&mut b, 48);
+    let arg_buf = frame(&mut b, 64);
+    let zero64 = b.int(Bits::B64, 0);
+    let zero32 = b.int(Bits::B32, 0);
 
-    b.jump(loop_blk, vec![ptr0, len0]);
+    // Choose "vulkan-1.dll" on Windows (kind == 2), "libvulkan.so.1" on Linux.
+    let two64 = b.int(Bits::B64, 2);
+    let is_win = b.compare(Compare::Equal, kind, two64);
+    let (win_path, _) = b.block(&[]);
+    let (lin_path, _) = b.block(&[]);
+    let (do_open, _) = b.block(&[]);
+    branch(&mut b, is_win, win_path, vec![], lin_path, vec![]);
 
-    b.at(loop_blk);
-    let zero = b.int(Bits::B64, 0);
-    let done = b.compare(Compare::Equal, rem, zero);
-    branch(&mut b, done, ok_blk, vec![], body_blk, vec![]);
+    b.at(win_path);
+    store_bytes(&mut b, str_buf, b"vulkan-1.dll\0");
+    b.jump(do_open, vec![]);
 
-    b.at(body_blk);
-    let fd = b.int(Bits::B64, GPU_FD as u64);
-    let n = raw(&mut b, Raw::GpuRead, vec![fd, cur_ptr, rem]);
-    let zero2 = b.int(Bits::B64, 0);
-    let pos = b.compare(Compare::LessS, zero2, n);
-    let (adv_blk, _) = b.block(&[]);
-    branch(&mut b, pos, adv_blk, vec![], err_blk, vec![]);
+    b.at(lin_path);
+    store_bytes(&mut b, str_buf, b"libvulkan.so.1\0");
+    b.jump(do_open, vec![]);
 
-    b.at(adv_blk);
-    let next_ptr = b.binary(Binary::Add, cur_ptr, n);
-    let next_rem = b.binary(Binary::Sub, rem, n);
-    b.jump(loop_blk, vec![next_ptr, next_rem]);
+    b.at(do_open);
+    let vk_lib = raw(&mut b, Raw::GpuDlOpen, vec![str_buf]);
+    let no_lib = b.compare(Compare::Equal, vk_lib, zero64);
+    let (s_sym, _) = b.block(&[]);
+    branch(&mut b, no_lib, fail_blk, vec![], s_sym, vec![]);
 
-    b.at(err_blk);
-    let eintr = b.int(Bits::B64, (-4i64) as u64);
-    let is_eintr = b.compare(Compare::Equal, n, eintr);
-    branch(
+    b.at(s_sym);
+    let get_inst_proc = dlsym_str(&mut b, vk_lib, str_buf, b"vkGetInstanceProcAddr\0");
+    let no_gipa = b.compare(Compare::Equal, get_inst_proc, zero64);
+    let (s_ci, _) = b.block(&[]);
+    branch(&mut b, no_gipa, fail_blk, vec![], s_ci, vec![]);
+
+    b.at(s_ci);
+    let vk_create_inst = vk_proc(
         &mut b,
-        is_eintr,
-        loop_blk,
-        vec![cur_ptr, rem],
-        fail_blk,
-        vec![],
+        arg_buf,
+        get_inst_proc,
+        zero64,
+        str_buf,
+        b"vkCreateInstance\0",
+    );
+    let no_ci = b.compare(Compare::Equal, vk_create_inst, zero64);
+    let (s_inst, _) = b.block(&[]);
+    branch(&mut b, no_ci, fail_blk, vec![], s_inst, vec![]);
+
+    // VkApplicationInfo (48 bytes) + VkInstanceCreateInfo (64 bytes)
+    b.at(s_inst);
+    let app_info = frame(&mut b, 48);
+    zero_mem(&mut b, app_info, 48);
+    let api_ver = b.int(Bits::B32, (1 << 22) | (1 << 12)); // VK_API_VERSION_1_1
+    let a = at_off(&mut b, app_info, 44);
+    b.store(a, api_ver);
+
+    let inst_info = frame(&mut b, 64);
+    zero_mem(&mut b, inst_info, 64);
+    let stype_inst = b.int(Bits::B32, 1);
+    b.store(inst_info, stype_inst);
+    let a = at_off(&mut b, inst_info, 24);
+    b.store(a, app_info);
+
+    let inst_out = frame(&mut b, 8);
+    b.store(inst_out, zero64);
+    let rc = call_c(
+        &mut b,
+        arg_buf,
+        vk_create_inst,
+        &[inst_info, zero64, inst_out],
+    );
+    let rc32 = b.narrow(rc, Bits::B32);
+    let inst_ok = b.compare(Compare::Equal, rc32, zero32);
+    let (s_enum, _) = b.block(&[]);
+    branch(&mut b, inst_ok, s_enum, vec![], fail_blk, vec![]);
+
+    b.at(s_enum);
+    let instance = b.load(U64, inst_out);
+    let a = at_off(&mut b, ctx, OFF_VK_INSTANCE);
+    b.store(a, instance);
+
+    let vk_enum_pd = vk_proc(
+        &mut b,
+        arg_buf,
+        get_inst_proc,
+        instance,
+        str_buf,
+        b"vkEnumeratePhysicalDevices\0",
+    );
+    let vk_get_qfp = vk_proc(
+        &mut b,
+        arg_buf,
+        get_inst_proc,
+        instance,
+        str_buf,
+        b"vkGetPhysicalDeviceQueueFamilyProperties\0",
+    );
+    let vk_get_mp = vk_proc(
+        &mut b,
+        arg_buf,
+        get_inst_proc,
+        instance,
+        str_buf,
+        b"vkGetPhysicalDeviceMemoryProperties\0",
+    );
+    let vk_create_dev = vk_proc(
+        &mut b,
+        arg_buf,
+        get_inst_proc,
+        instance,
+        str_buf,
+        b"vkCreateDevice\0",
+    );
+    let vk_get_dev_proc = vk_proc(
+        &mut b,
+        arg_buf,
+        get_inst_proc,
+        instance,
+        str_buf,
+        b"vkGetDeviceProcAddr\0",
     );
 
-    b.at(ok_blk);
-    let one = b.int(Bits::B8, 1);
-    b.ret(vec![one]);
+    // Enumerate up to 8 physical devices.
+    let pd_count_ptr = frame(&mut b, 8);
+    let pd_cap = b.int(Bits::B32, 8);
+    b.store(pd_count_ptr, pd_cap);
+    let pds = frame(&mut b, 64);
+    let _ = call_c(&mut b, arg_buf, vk_enum_pd, &[instance, pd_count_ptr, pds]);
+    let pd_count = b.load(U32, pd_count_ptr);
+    let has_pd = b.compare(Compare::LessU, zero32, pd_count);
+    let (s_pd, _) = b.block(&[]);
+    branch(&mut b, has_pd, s_pd, vec![], fail_blk, vec![]);
+
+    b.at(s_pd);
+    let phys_dev = b.load(U64, pds);
+    let a = at_off(&mut b, ctx, OFF_VK_PHYS_DEV);
+    b.store(a, phys_dev);
+
+    // Find a compute queue family (up to 16 families * 24 bytes = 384 bytes).
+    let qf_count_ptr = frame(&mut b, 8);
+    let qf_cap = b.int(Bits::B32, 16);
+    b.store(qf_count_ptr, qf_cap);
+    let qf_buf = frame(&mut b, 384);
+    let _ = call_c(
+        &mut b,
+        arg_buf,
+        vk_get_qfp,
+        &[phys_dev, qf_count_ptr, qf_buf],
+    );
+    let qf_count32 = b.load(U32, qf_count_ptr);
+    let qf_count = b.widen(false, qf_count32, Bits::B64);
+
+    let (qf_loop, qf_p) = b.block(&[U64]);
+    let [qi] = qf_p[..] else { unreachable!() };
+    let (qf_body, _) = b.block(&[]);
+    let (qf_found, qf_fp) = b.block(&[U64]);
+    let [q_fam] = qf_fp[..] else { unreachable!() };
+    b.jump(qf_loop, vec![zero64]);
+
+    b.at(qf_loop);
+    let q_more = b.compare(Compare::LessU, qi, qf_count);
+    branch(&mut b, q_more, qf_body, vec![], fail_blk, vec![]);
+
+    b.at(qf_body);
+    let c24 = b.int(Bits::B64, 24);
+    let q_off = b.binary(Binary::Mul, qi, c24);
+    let q_addr = b.binary(Binary::Add, qf_buf, q_off);
+    let q_flags = b.load(U32, q_addr);
+    let c_bit = b.int(Bits::B32, 2); // VK_QUEUE_COMPUTE_BIT
+    let has_c = b.binary(Binary::And, q_flags, c_bit);
+    let is_c = b.compare(Compare::LessU, zero32, has_c);
+    let one64 = b.int(Bits::B64, 1);
+    let next_qi = b.binary(Binary::Add, qi, one64);
+    branch(&mut b, is_c, qf_found, vec![qi], qf_loop, vec![next_qi]);
+
+    // Store queue family & copy memory type property flags into GpuCtx.
+    b.at(qf_found);
+    let a = at_off(&mut b, ctx, OFF_VK_QUEUE_FAMILY);
+    b.store(a, q_fam);
+
+    let mem_props = frame(&mut b, 528);
+    let _ = call_c(&mut b, arg_buf, vk_get_mp, &[phys_dev, mem_props]);
+    let mt_count32 = b.load(U32, mem_props);
+    let mt_count = b.widen(false, mt_count32, Bits::B64);
+    let a = at_off(&mut b, ctx, OFF_VK_MEM_TYPE_COUNT);
+    b.store(a, mt_count);
+
+    let (mt_loop, mt_p) = b.block(&[U64]);
+    let [mi] = mt_p[..] else { unreachable!() };
+    let (mt_body, _) = b.block(&[]);
+    let (mt_done, _) = b.block(&[]);
+    b.jump(mt_loop, vec![zero64]);
+
+    b.at(mt_loop);
+    let m_more = b.compare(Compare::LessU, mi, mt_count);
+    branch(&mut b, m_more, mt_body, vec![], mt_done, vec![]);
+
+    b.at(mt_body);
+    let c8 = b.int(Bits::B64, 8);
+    let c4 = b.int(Bits::B64, 4);
+    let src_off = b.binary(Binary::Mul, mi, c8);
+    let src_off4 = b.binary(Binary::Add, src_off, c4);
+    let src_a = b.binary(Binary::Add, mem_props, src_off4);
+    let m_flags = b.load(U32, src_a);
+    let dst_off = b.binary(Binary::Mul, mi, c4);
+    let dst_base = at_off(&mut b, ctx, OFF_VK_MEM_TYPE_FLAGS);
+    let dst_a = b.binary(Binary::Add, dst_base, dst_off);
+    b.store(dst_a, m_flags);
+    let next_mi = b.binary(Binary::Add, mi, one64);
+    b.jump(mt_loop, vec![next_mi]);
+
+    // Create VkDevice: first try with f16/16-bit storage extensions, fallback to basic.
+    b.at(mt_done);
+    let prio = frame(&mut b, 8);
+    let prio_bits = b.int(Bits::B32, 0x3f80_0000); // 1.0f32
+    b.store(prio, prio_bits);
+
+    let q_info = frame(&mut b, 40);
+    zero_mem(&mut b, q_info, 40);
+    let stype_dq = b.int(Bits::B32, 2);
+    b.store(q_info, stype_dq);
+    let q_fam32 = b.narrow(q_fam, Bits::B32);
+    let a = at_off(&mut b, q_info, 20);
+    b.store(a, q_fam32);
+    let one32 = b.int(Bits::B32, 1);
+    let a = at_off(&mut b, q_info, 24);
+    b.store(a, one32);
+    let a = at_off(&mut b, q_info, 32);
+    b.store(a, prio);
+
+    // Optional f16 feature structs + extension names.
+    let f16_feat = frame(&mut b, 24);
+    zero_mem(&mut b, f16_feat, 24);
+    let stype_f16 = b.int(Bits::B32, 1_000_082_000);
+    b.store(f16_feat, stype_f16);
+    let a = at_off(&mut b, f16_feat, 16);
+    b.store(a, one32);
+
+    let s16_feat = frame(&mut b, 32);
+    zero_mem(&mut b, s16_feat, 32);
+    let stype_s16 = b.int(Bits::B32, 1_000_083_000);
+    b.store(s16_feat, stype_s16);
+    let a = at_off(&mut b, s16_feat, 8);
+    b.store(a, f16_feat);
+    let a = at_off(&mut b, s16_feat, 16);
+    b.store(a, one32);
+
+    let ext0 = frame(&mut b, 24);
+    store_bytes(&mut b, ext0, b"VK_KHR_16bit_storage\0");
+    let ext1 = frame(&mut b, 32);
+    store_bytes(&mut b, ext1, b"VK_KHR_shader_float16_int8\0");
+    let ext_ptrs = frame(&mut b, 16);
+    b.store(ext_ptrs, ext0);
+    let a = at_off(&mut b, ext_ptrs, 8);
+    b.store(a, ext1);
+
+    let dev_info = frame(&mut b, 72);
+    zero_mem(&mut b, dev_info, 72);
+    let stype_dev = b.int(Bits::B32, 3);
+    b.store(dev_info, stype_dev);
+    let a = at_off(&mut b, dev_info, 8);
+    b.store(a, s16_feat);
+    let a = at_off(&mut b, dev_info, 20);
+    b.store(a, one32);
+    let a = at_off(&mut b, dev_info, 24);
+    b.store(a, q_info);
+    let two32 = b.int(Bits::B32, 2);
+    let a = at_off(&mut b, dev_info, 48);
+    b.store(a, two32);
+    let a = at_off(&mut b, dev_info, 56);
+    b.store(a, ext_ptrs);
+
+    let dev_out = frame(&mut b, 8);
+    b.store(dev_out, zero64);
+    let rc_dev1 = call_c(
+        &mut b,
+        arg_buf,
+        vk_create_dev,
+        &[phys_dev, dev_info, zero64, dev_out],
+    );
+    let rc_dev1_32 = b.narrow(rc_dev1, Bits::B32);
+    let dev1_ok = b.compare(Compare::Equal, rc_dev1_32, zero32);
+    let (dev_fallback, _) = b.block(&[]);
+    let (dev_ready, _) = b.block(&[]);
+    branch(&mut b, dev1_ok, dev_ready, vec![], dev_fallback, vec![]);
+
+    b.at(dev_fallback);
+    let a = at_off(&mut b, dev_info, 8);
+    b.store(a, zero64);
+    let a = at_off(&mut b, dev_info, 48);
+    b.store(a, zero32);
+    let a = at_off(&mut b, dev_info, 56);
+    b.store(a, zero64);
+    let rc_dev2 = call_c(
+        &mut b,
+        arg_buf,
+        vk_create_dev,
+        &[phys_dev, dev_info, zero64, dev_out],
+    );
+    let rc_dev2_32 = b.narrow(rc_dev2, Bits::B32);
+    let dev2_ok = b.compare(Compare::Equal, rc_dev2_32, zero32);
+    branch(&mut b, dev2_ok, dev_ready, vec![], fail_blk, vec![]);
+
+    b.at(dev_ready);
+    let device = b.load(U64, dev_out);
+    let a = at_off(&mut b, ctx, OFF_VK_DEVICE);
+    b.store(a, device);
+
+    // Get queue & create command pool.
+    let vk_get_queue = vk_proc(
+        &mut b,
+        arg_buf,
+        vk_get_dev_proc,
+        device,
+        str_buf,
+        b"vkGetDeviceQueue\0",
+    );
+    let queue_out = frame(&mut b, 8);
+    let _ = call_c(
+        &mut b,
+        arg_buf,
+        vk_get_queue,
+        &[device, q_fam, zero64, queue_out],
+    );
+    let queue = b.load(U64, queue_out);
+    let a = at_off(&mut b, ctx, OFF_VK_QUEUE);
+    b.store(a, queue);
+
+    let vk_create_cp = vk_proc(
+        &mut b,
+        arg_buf,
+        vk_get_dev_proc,
+        device,
+        str_buf,
+        b"vkCreateCommandPool\0",
+    );
+    let cp_info = frame(&mut b, 24);
+    zero_mem(&mut b, cp_info, 24);
+    let stype_cp = b.int(Bits::B32, 39);
+    b.store(cp_info, stype_cp);
+    let a = at_off(&mut b, cp_info, 16);
+    b.store(a, two32); // VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
+    let a = at_off(&mut b, cp_info, 20);
+    b.store(a, q_fam32);
+    let cp_out = frame(&mut b, 8);
+    let rc_cp = call_c(
+        &mut b,
+        arg_buf,
+        vk_create_cp,
+        &[device, cp_info, zero64, cp_out],
+    );
+    let rc_cp32 = b.narrow(rc_cp, Bits::B32);
+    let cp_ok = b.compare(Compare::Equal, rc_cp32, zero32);
+    let (s_procs, _) = b.block(&[]);
+    branch(&mut b, cp_ok, s_procs, vec![], fail_blk, vec![]);
+
+    b.at(s_procs);
+    let cmd_pool = b.load(U64, cp_out);
+    let a = at_off(&mut b, ctx, OFF_VK_CMD_POOL);
+    b.store(a, cmd_pool);
+
+    let dev_fns: &[(u64, &[u8])] = &[
+        (OFF_VK_CREATE_BUFFER, b"vkCreateBuffer\0"),
+        (OFF_VK_DESTROY_BUFFER, b"vkDestroyBuffer\0"),
+        (OFF_VK_GET_BUF_MEM_REQ, b"vkGetBufferMemoryRequirements\0"),
+        (OFF_VK_ALLOC_MEM, b"vkAllocateMemory\0"),
+        (OFF_VK_FREE_MEM, b"vkFreeMemory\0"),
+        (OFF_VK_BIND_BUF_MEM, b"vkBindBufferMemory\0"),
+        (OFF_VK_MAP_MEM, b"vkMapMemory\0"),
+        (OFF_VK_UNMAP_MEM, b"vkUnmapMemory\0"),
+        (OFF_VK_CREATE_SHADER, b"vkCreateShaderModule\0"),
+        (OFF_VK_DESTROY_SHADER, b"vkDestroyShaderModule\0"),
+        (OFF_VK_CREATE_DS_LAYOUT, b"vkCreateDescriptorSetLayout\0"),
+        (OFF_VK_CREATE_PIPE_LAYOUT, b"vkCreatePipelineLayout\0"),
+        (OFF_VK_CREATE_COMP_PIPE, b"vkCreateComputePipelines\0"),
+        (OFF_VK_CREATE_DESC_POOL, b"vkCreateDescriptorPool\0"),
+        (OFF_VK_DESTROY_DESC_POOL, b"vkDestroyDescriptorPool\0"),
+        (OFF_VK_ALLOC_DESC_SETS, b"vkAllocateDescriptorSets\0"),
+        (OFF_VK_UPDATE_DESC_SETS, b"vkUpdateDescriptorSets\0"),
+        (OFF_VK_ALLOC_CMD_BUFS, b"vkAllocateCommandBuffers\0"),
+        (OFF_VK_FREE_CMD_BUFS, b"vkFreeCommandBuffers\0"),
+        (OFF_VK_BEGIN_CMD_BUF, b"vkBeginCommandBuffer\0"),
+        (OFF_VK_END_CMD_BUF, b"vkEndCommandBuffer\0"),
+        (OFF_VK_CMD_BIND_PIPE, b"vkCmdBindPipeline\0"),
+        (OFF_VK_CMD_BIND_DS, b"vkCmdBindDescriptorSets\0"),
+        (OFF_VK_CMD_DISPATCH, b"vkCmdDispatch\0"),
+        (OFF_VK_QUEUE_SUBMIT, b"vkQueueSubmit\0"),
+        (OFF_VK_QUEUE_WAIT_IDLE, b"vkQueueWaitIdle\0"),
+    ];
+    for &(off, name) in dev_fns {
+        let p = vk_proc(&mut b, arg_buf, vk_get_dev_proc, device, str_buf, name);
+        let addr = at_off(&mut b, ctx, off);
+        b.store(addr, p);
+    }
+
+    let one8 = b.int(Bits::B8, 1);
+    b.ret(vec![one8]);
 
     b.at(fail_blk);
-    let z8 = b.int(Bits::B8, 0);
-    b.ret(vec![z8]);
+    let zero8 = b.int(Bits::B8, 0);
+    b.ret(vec![zero8]);
 
     b.finish(&[U8])
 }
 
-/// Uploads `byte_len` bytes from `data_ptr` into a persistent GPU buffer.
-/// Returns non-zero `handle: u64` on success, or `0` on CPU fallback.
-pub(super) fn upload(enabled_fn: usize, write_fn: usize, read_fn: usize) -> Function {
+/// Lazily initializes the native GPU context. Returns `ctx: Address` if ready,
+/// or `0` (null address) if no GPU device is available or `SMITH_GPU_DISABLE=1`.
+pub(super) fn init(is_disabled_fn: usize, init_metal_fn: usize, init_vulkan_fn: usize) -> Function {
+    let mut b = Builder::new();
+    let state = raw(&mut b, Raw::GpuState, vec![]);
+    let ctx_slot = at_off(&mut b, state, 8);
+    let cur_u64 = b.load(U64, ctx_slot);
+    let zero64 = b.int(Bits::B64, 0);
+    let is_init = b.compare(Compare::LessU, zero64, cur_u64);
+
+    let (already_blk, _) = b.block(&[]);
+    let (alloc_blk, _) = b.block(&[]);
+    let (check_dis_blk, _) = b.block(&[]);
+    let (try_metal_blk, _) = b.block(&[]);
+    let (try_vk_blk, _) = b.block(&[]);
+    let (ret_ok_blk, ok_p) = b.block(&[ADDR]);
+    let [ok_ctx] = ok_p[..] else { unreachable!() };
+    let (ret_null_blk, _) = b.block(&[]);
+
+    branch(&mut b, is_init, already_blk, vec![], alloc_blk, vec![]);
+
+    b.at(already_blk);
+    let existing = b.load(ADDR, ctx_slot);
+    let st = b.load(U64, existing);
+    let three64 = b.int(Bits::B64, 3);
+    let is_ready = b.compare(Compare::LessU, st, three64);
+    branch(
+        &mut b,
+        is_ready,
+        ret_ok_blk,
+        vec![existing],
+        ret_null_blk,
+        vec![],
+    );
+
+    b.at(alloc_blk);
+    let sz = b.int(Bits::B64, CTX_SIZE);
+    let ctx = b.emit(
+        Op::System {
+            call: System::Allocate,
+            args: vec![sz],
+        },
+        &[ADDR],
+    )[0];
+    b.store(ctx_slot, ctx);
+    let dis = b.call(is_disabled_fn, vec![], &[U8])[0];
+    let (mark_unavail, _) = b.block(&[]);
+    branch(&mut b, dis, mark_unavail, vec![], check_dis_blk, vec![]);
+
+    b.at(check_dis_blk);
+    let kind = raw(&mut b, Raw::Kind, vec![]);
+    let one64 = b.int(Bits::B64, 1);
+    let is_mac = b.compare(Compare::Equal, kind, one64);
+    branch(&mut b, is_mac, try_metal_blk, vec![], try_vk_blk, vec![]);
+
+    b.at(try_metal_blk);
+    let mok = b.call(init_metal_fn, vec![ctx], &[U8])[0];
+    let (metal_ok, _) = b.block(&[]);
+    branch(&mut b, mok, metal_ok, vec![], mark_unavail, vec![]);
+
+    b.at(metal_ok);
+    b.store(ctx, one64);
+    b.jump(ret_ok_blk, vec![ctx]);
+
+    b.at(try_vk_blk);
+    let vok = b.call(init_vulkan_fn, vec![ctx, kind], &[U8])[0];
+    let (vk_ok, _) = b.block(&[]);
+    branch(&mut b, vok, vk_ok, vec![], mark_unavail, vec![]);
+
+    b.at(vk_ok);
+    let two64 = b.int(Bits::B64, 2);
+    b.store(ctx, two64);
+    b.jump(ret_ok_blk, vec![ctx]);
+
+    b.at(mark_unavail);
+    let three64_2 = b.int(Bits::B64, 3);
+    b.store(ctx, three64_2);
+    b.jump(ret_null_blk, vec![]);
+
+    b.at(ret_ok_blk);
+    b.ret(vec![ok_ctx]);
+
+    b.at(ret_null_blk);
+    let null_a = null_addr(&mut b);
+    b.ret(vec![null_a]);
+
+    b.finish(&[ADDR])
+}
+
+/// Reports whether a hardware GPU device is available (`1`) or not (`0`).
+pub(super) fn available(init_fn: usize) -> Function {
+    let mut b = Builder::new();
+    let ctx = b.call(init_fn, vec![], &[ADDR])[0];
+    let scratch = frame(&mut b, 8);
+    b.store(scratch, ctx);
+    let ctx_u64 = b.load(U64, scratch);
+    let zero64 = b.int(Bits::B64, 0);
+    let ok = b.compare(Compare::LessU, zero64, ctx_u64);
+    b.ret(vec![ok]);
+    b.finish(&[U8])
+}
+
+/// Uploads `byte_len` bytes from `data_ptr` (or allocates an empty buffer when
+/// `data_ptr == NULL`) into a persistent GPU buffer.
+/// Returns non-zero `handle: u64` on success, or `0` in explicit `gpu.cpu()` mode.
+/// Fails loudly if `gpu_cpu_depth == 0` and no GPU device is available.
+pub(super) fn upload(init_fn: usize, fail_fn: usize, copy_fn: usize) -> Function {
     let mut b = Builder::new();
     let [data_ptr, byte_len] = b.params(&[ADDR, U64])[..] else {
         unreachable!()
     };
-    let (fail_blk, _) = b.block(&[]);
-    let (enabled_blk, _) = b.block(&[]);
-    let (send_data, _) = b.block(&[]);
-    let (read_resp, _) = b.block(&[]);
-    let (check_status, _) = b.block(&[]);
-    let (ok_blk, _) = b.block(&[]);
+    let (cpu_blk, _) = b.block(&[]);
+    let (gpu_blk, _) = b.block(&[]);
+    let (no_dev_blk, _) = b.block(&[]);
+    let (ready_blk, _) = b.block(&[]);
+    let (mtl_blk, _) = b.block(&[]);
+    let (vk_blk, _) = b.block(&[]);
 
-    let en = b.call(enabled_fn, vec![], &[U8])[0];
-    branch(&mut b, en, enabled_blk, vec![], fail_blk, vec![]);
+    // Check explicit `with gpu.cpu()` depth first.
+    let state = raw(&mut b, Raw::GpuState, vec![]);
+    let depth = b.load(U64, state);
+    let zero64 = b.int(Bits::B64, 0);
+    let in_cpu = b.compare(Compare::LessU, zero64, depth);
+    branch(&mut b, in_cpu, cpu_blk, vec![], gpu_blk, vec![]);
 
-    b.at(enabled_blk);
-    let hdr = frame(&mut b, 16);
-    let op = b.int(Bits::B32, u64::from(OP_UPLOAD));
-    let len32 = b.narrow(byte_len, Bits::B32);
-    b.store(hdr, op);
-    let hdr4 = at_off(&mut b, hdr, 4);
-    b.store(hdr4, len32);
+    b.at(gpu_blk);
+    let ctx = b.call(init_fn, vec![], &[ADDR])[0];
+    let scratch = frame(&mut b, 8);
+    b.store(scratch, ctx);
+    let ctx_u64 = b.load(U64, scratch);
+    let has_ctx = b.compare(Compare::LessU, zero64, ctx_u64);
+    branch(&mut b, has_ctx, ready_blk, vec![], no_dev_blk, vec![]);
 
-    let eight = b.int(Bits::B64, 8);
-    let ok1 = b.call(write_fn, vec![hdr, eight], &[U8])[0];
-    branch(&mut b, ok1, send_data, vec![], fail_blk, vec![]);
+    b.at(no_dev_blk);
+    let _ = b.call(fail_fn, vec![], &[]);
+    b.jump(cpu_blk, vec![]);
 
-    b.at(send_data);
-    let ok2 = b.call(write_fn, vec![data_ptr, byte_len], &[U8])[0];
-    branch(&mut b, ok2, read_resp, vec![], fail_blk, vec![]);
+    b.at(ready_blk);
+    let st = b.load(U64, ctx);
+    let one64 = b.int(Bits::B64, 1);
+    let is_mtl = b.compare(Compare::Equal, st, one64);
+    branch(&mut b, is_mtl, mtl_blk, vec![], vk_blk, vec![]);
 
-    b.at(read_resp);
-    let twelve = b.int(Bits::B64, 12);
-    let ok3 = b.call(read_fn, vec![hdr, twelve], &[U8])[0];
-    branch(&mut b, ok3, check_status, vec![], fail_blk, vec![]);
+    // === Metal upload ===
+    b.at(mtl_blk);
+    let arg_buf = frame(&mut b, 64);
+    let device = load_off(&mut b, U64, ctx, OFF_MTL_DEVICE);
+    let msg_send = load_off(&mut b, U64, ctx, OFF_OBJC_MSG_SEND);
+    let data_u64_slot = frame(&mut b, 8);
+    b.store(data_u64_slot, data_ptr);
+    let data_u64 = b.load(U64, data_u64_slot);
+    let is_null_data = b.compare(Compare::Equal, data_u64, zero64);
+    let is_zero_len = b.compare(Compare::Equal, byte_len, zero64);
+    let use_len_only = b.binary(Binary::Or, is_null_data, is_zero_len);
+    let (mtl_len_blk, _) = b.block(&[]);
+    let (mtl_bytes_blk, _) = b.block(&[]);
+    branch(
+        &mut b,
+        use_len_only,
+        mtl_len_blk,
+        vec![],
+        mtl_bytes_blk,
+        vec![],
+    );
 
-    b.at(check_status);
-    let status = b.load(U32, hdr);
+    b.at(mtl_len_blk);
+    let four64 = b.int(Bits::B64, 4);
+    let small = b.compare(Compare::LessU, byte_len, four64);
+    let alloc_len = b.choose(small, four64, byte_len);
+    let sel_len = load_off(&mut b, U64, ctx, OFF_SEL_NEW_BUF_LEN);
+    let h_len = call_c(
+        &mut b,
+        arg_buf,
+        msg_send,
+        &[device, sel_len, alloc_len, zero64],
+    );
+    b.ret(vec![h_len]);
+
+    b.at(mtl_bytes_blk);
+    let sel_bytes = load_off(&mut b, U64, ctx, OFF_SEL_NEW_BUF_BYTES);
+    let h_bytes = call_c(
+        &mut b,
+        arg_buf,
+        msg_send,
+        &[device, sel_bytes, data_u64, byte_len, zero64],
+    );
+    b.ret(vec![h_bytes]);
+
+    // === Vulkan upload ===
+    b.at(vk_blk);
+    let arg_buf_v = frame(&mut b, 64);
+    let vk_dev = load_off(&mut b, U64, ctx, OFF_VK_DEVICE);
+    let vk_create_buf = load_off(&mut b, U64, ctx, OFF_VK_CREATE_BUFFER);
+    let vk_get_req = load_off(&mut b, U64, ctx, OFF_VK_GET_BUF_MEM_REQ);
+    let vk_alloc_mem = load_off(&mut b, U64, ctx, OFF_VK_ALLOC_MEM);
+    let vk_bind_mem = load_off(&mut b, U64, ctx, OFF_VK_BIND_BUF_MEM);
+    let vk_map_mem = load_off(&mut b, U64, ctx, OFF_VK_MAP_MEM);
+    let vk_unmap_mem = load_off(&mut b, U64, ctx, OFF_VK_UNMAP_MEM);
+
+    // Find a free slot in BUF_TABLE (0..BUF_CAP).
+    let (slot_loop, sp) = b.block(&[U64]);
+    let [si] = sp[..] else { unreachable!() };
+    let (slot_body, _) = b.block(&[]);
+    let (slot_found, sfp) = b.block(&[U64]);
+    let [slot_idx] = sfp[..] else { unreachable!() };
+    b.jump(slot_loop, vec![zero64]);
+
+    b.at(slot_loop);
+    let cap = b.int(Bits::B64, BUF_CAP);
+    let s_more = b.compare(Compare::LessU, si, cap);
+    branch(&mut b, s_more, slot_body, vec![], cpu_blk, vec![]);
+
+    b.at(slot_body);
+    let stride = b.int(Bits::B64, BUF_STRIDE);
+    let off = b.binary(Binary::Mul, si, stride);
+    let tbl = at_off(&mut b, ctx, OFF_BUF_TABLE);
+    let ent = b.binary(Binary::Add, tbl, off);
+    let used = b.load(U64, ent);
+    let is_free = b.compare(Compare::Equal, used, zero64);
+    let next_si = b.binary(Binary::Add, si, one64);
+    branch(
+        &mut b,
+        is_free,
+        slot_found,
+        vec![si],
+        slot_loop,
+        vec![next_si],
+    );
+
+    b.at(slot_found);
+    let four64_v = b.int(Bits::B64, 4);
+    let is_sm = b.compare(Compare::LessU, byte_len, four64_v);
+    let buf_sz = b.choose(is_sm, four64_v, byte_len);
+
+    let bci = frame(&mut b, 56);
+    zero_mem(&mut b, bci, 56);
+    let stype_buf = b.int(Bits::B32, 12);
+    b.store(bci, stype_buf);
+    let a = at_off(&mut b, bci, 24);
+    b.store(a, buf_sz);
+    let usage = b.int(Bits::B32, 0x20); // VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+    let a = at_off(&mut b, bci, 32);
+    b.store(a, usage);
+
+    let vk_buf_out = frame(&mut b, 8);
+    let rc1 = call_c(
+        &mut b,
+        arg_buf_v,
+        vk_create_buf,
+        &[vk_dev, bci, zero64, vk_buf_out],
+    );
+    let zero32 = b.int(Bits::B32, 0);
+    let rc1_32 = b.narrow(rc1, Bits::B32);
+    let ok_cb = b.compare(Compare::Equal, rc1_32, zero32);
+    let (s_req, _) = b.block(&[]);
+    branch(&mut b, ok_cb, s_req, vec![], cpu_blk, vec![]);
+
+    b.at(s_req);
+    let vk_buf = b.load(U64, vk_buf_out);
+    let mem_req = frame(&mut b, 24);
+    let _ = call_c(&mut b, arg_buf_v, vk_get_req, &[vk_dev, vk_buf, mem_req]);
+    let alloc_sz = b.load(U64, mem_req);
+    let type_bits = load_off(&mut b, U32, mem_req, 16);
+
+    // Find memory type matching type_bits & (HOST_VISIBLE | HOST_COHERENT = 6).
+    let mt_count = load_off(&mut b, U64, ctx, OFF_VK_MEM_TYPE_COUNT);
+    let (mt_loop, mp) = b.block(&[U64]);
+    let [mi] = mp[..] else { unreachable!() };
+    let (mt_body, _) = b.block(&[]);
+    let (mt_ok, mfp) = b.block(&[U64]);
+    let [m_idx] = mfp[..] else { unreachable!() };
+    b.jump(mt_loop, vec![zero64]);
+
+    b.at(mt_loop);
+    let m_more = b.compare(Compare::LessU, mi, mt_count);
+    branch(&mut b, m_more, mt_body, vec![], cpu_blk, vec![]);
+
+    b.at(mt_body);
+    let mi32 = b.narrow(mi, Bits::B32);
     let one32 = b.int(Bits::B32, 1);
-    let is_ok = b.compare(Compare::Equal, status, one32);
-    branch(&mut b, is_ok, ok_blk, vec![], fail_blk, vec![]);
+    let bit = b.binary(Binary::ShiftLeft, one32, mi32);
+    let bit_ok = b.binary(Binary::And, type_bits, bit);
+    let has_bit = b.compare(Compare::LessU, zero32, bit_ok);
+    let c4 = b.int(Bits::B64, 4);
+    let m_off = b.binary(Binary::Mul, mi, c4);
+    let m_base = at_off(&mut b, ctx, OFF_VK_MEM_TYPE_FLAGS);
+    let m_flags = {
+        let _a = b.binary(Binary::Add, m_base, m_off);
+        b.load(U32, _a)
+    };
+    let want_flags = b.int(Bits::B32, 6); // HOST_VISIBLE | HOST_COHERENT
+    let masked = b.binary(Binary::And, m_flags, want_flags);
+    let flags_ok = b.compare(Compare::Equal, masked, want_flags);
+    let both_ok = b.binary(Binary::And, has_bit, flags_ok);
+    let next_mi = b.binary(Binary::Add, mi, one64);
+    branch(&mut b, both_ok, mt_ok, vec![mi], mt_loop, vec![next_mi]);
 
-    b.at(ok_blk);
-    let id_addr = at_off(&mut b, hdr, 4);
-    let handle = b.load(U64, id_addr);
+    b.at(mt_ok);
+    let mai = frame(&mut b, 32);
+    zero_mem(&mut b, mai, 32);
+    let stype_mai = b.int(Bits::B32, 5);
+    b.store(mai, stype_mai);
+    let a = at_off(&mut b, mai, 16);
+    b.store(a, alloc_sz);
+    let m_idx32 = b.narrow(m_idx, Bits::B32);
+    let a = at_off(&mut b, mai, 24);
+    b.store(a, m_idx32);
+
+    let vk_mem_out = frame(&mut b, 8);
+    let rc2 = call_c(
+        &mut b,
+        arg_buf_v,
+        vk_alloc_mem,
+        &[vk_dev, mai, zero64, vk_mem_out],
+    );
+    let rc2_32 = b.narrow(rc2, Bits::B32);
+    let ok_am = b.compare(Compare::Equal, rc2_32, zero32);
+    let (s_bind, _) = b.block(&[]);
+    branch(&mut b, ok_am, s_bind, vec![], cpu_blk, vec![]);
+
+    b.at(s_bind);
+    let vk_mem = b.load(U64, vk_mem_out);
+    let _ = call_c(
+        &mut b,
+        arg_buf_v,
+        vk_bind_mem,
+        &[vk_dev, vk_buf, vk_mem, zero64],
+    );
+
+    // If data_ptr != NULL && byte_len > 0, map + copy + unmap.
+    let d_slot = frame(&mut b, 8);
+    b.store(d_slot, data_ptr);
+    let d_u64 = b.load(U64, d_slot);
+    let has_data = b.compare(Compare::LessU, zero64, d_u64);
+    let has_len = b.compare(Compare::LessU, zero64, byte_len);
+    let do_copy = b.binary(Binary::And, has_data, has_len);
+    let (vk_copy_blk, _) = b.block(&[]);
+    let (vk_store_blk, _) = b.block(&[]);
+    branch(&mut b, do_copy, vk_copy_blk, vec![], vk_store_blk, vec![]);
+
+    b.at(vk_copy_blk);
+    let mapped_out = frame(&mut b, 8);
+    let _ = call_c(
+        &mut b,
+        arg_buf_v,
+        vk_map_mem,
+        &[vk_dev, vk_mem, zero64, byte_len, zero64, mapped_out],
+    );
+    let mapped = b.load(ADDR, mapped_out);
+    let _ = b.call(copy_fn, vec![mapped, data_ptr, byte_len], &[]);
+    let _ = call_c(&mut b, arg_buf_v, vk_unmap_mem, &[vk_dev, vk_mem]);
+    b.jump(vk_store_blk, vec![]);
+
+    b.at(vk_store_blk);
+    let ent_off = b.binary(Binary::Mul, slot_idx, stride);
+    let buf_tbl_a = at_off(&mut b, ctx, OFF_BUF_TABLE);
+    let ent_a = b.binary(Binary::Add, buf_tbl_a, ent_off);
+    b.store(ent_a, one64);
+    store_off(&mut b, ent_a, 8, vk_buf);
+    store_off(&mut b, ent_a, 16, vk_mem);
+    store_off(&mut b, ent_a, 24, buf_sz);
+    let handle = b.binary(Binary::Add, slot_idx, one64); // 1-based handle
     b.ret(vec![handle]);
 
-    b.at(fail_blk);
-    let zero64 = b.int(Bits::B64, 0);
+    b.at(cpu_blk);
     b.ret(vec![zero64]);
 
     b.finish(&[U64])
@@ -404,107 +1395,191 @@ pub(super) fn upload(enabled_fn: usize, write_fn: usize, read_fn: usize) -> Func
 
 /// Downloads `byte_len` bytes from persistent GPU buffer `handle` into `dst_ptr`.
 /// If `free_after != 0`, destroys the GPU buffer after reading.
-/// Returns `1` on success, `0` on failure / CPU fallback.
-pub(super) fn download(enabled_fn: usize, write_fn: usize, read_fn: usize) -> Function {
+/// Returns `1` on success, `0` if `handle == 0` or in explicit `gpu.cpu()` mode.
+pub(super) fn download(init_fn: usize, fail_fn: usize, copy_fn: usize) -> Function {
     let mut b = Builder::new();
     let [handle, dst_ptr, byte_len, free_after] = b.params(&[U64, ADDR, U64, U8])[..] else {
         unreachable!()
     };
     let (fail_blk, _) = b.block(&[]);
-    let (check_en_blk, _) = b.block(&[]);
-    let (send_req, _) = b.block(&[]);
-    let (read_status, _) = b.block(&[]);
-    let (check_status, _) = b.block(&[]);
-    let (read_bytes, _) = b.block(&[]);
+    let (check_cpu_blk, _) = b.block(&[]);
+    let (gpu_blk, _) = b.block(&[]);
+    let (no_dev_blk, _) = b.block(&[]);
+    let (ready_blk, _) = b.block(&[]);
+    let (mtl_blk, _) = b.block(&[]);
+    let (vk_blk, _) = b.block(&[]);
 
     let zero64 = b.int(Bits::B64, 0);
     let is_zero = b.compare(Compare::Equal, handle, zero64);
-    branch(&mut b, is_zero, fail_blk, vec![], check_en_blk, vec![]);
+    branch(&mut b, is_zero, fail_blk, vec![], check_cpu_blk, vec![]);
 
-    b.at(check_en_blk);
-    let en = b.call(enabled_fn, vec![], &[U8])[0];
-    branch(&mut b, en, send_req, vec![], fail_blk, vec![]);
+    b.at(check_cpu_blk);
+    let state = raw(&mut b, Raw::GpuState, vec![]);
+    let depth = b.load(U64, state);
+    let in_cpu = b.compare(Compare::LessU, zero64, depth);
+    branch(&mut b, in_cpu, fail_blk, vec![], gpu_blk, vec![]);
 
-    b.at(send_req);
-    let hdr = frame(&mut b, 16);
-    let op_free = b.int(Bits::B32, u64::from(OP_DOWNLOAD));
-    let op_peek = b.int(Bits::B32, u64::from(OP_DOWNLOAD_PEEK));
-    let op = b.choose(free_after, op_free, op_peek);
-    let len32 = b.narrow(byte_len, Bits::B32);
-    b.store(hdr, op);
-    let off4 = at_off(&mut b, hdr, 4);
-    b.store(off4, handle);
-    let off12 = at_off(&mut b, hdr, 12);
-    b.store(off12, len32);
+    b.at(gpu_blk);
+    let ctx = b.call(init_fn, vec![], &[ADDR])[0];
+    let scratch = frame(&mut b, 8);
+    b.store(scratch, ctx);
+    let ctx_u64 = b.load(U64, scratch);
+    let has_ctx = b.compare(Compare::LessU, zero64, ctx_u64);
+    branch(&mut b, has_ctx, ready_blk, vec![], no_dev_blk, vec![]);
 
-    let sixteen = b.int(Bits::B64, 16);
-    let ok1 = b.call(write_fn, vec![hdr, sixteen], &[U8])[0];
-    branch(&mut b, ok1, read_status, vec![], fail_blk, vec![]);
+    b.at(no_dev_blk);
+    let _ = b.call(fail_fn, vec![], &[]);
+    b.jump(fail_blk, vec![]);
 
-    b.at(read_status);
-    let four = b.int(Bits::B64, 4);
-    let ok2 = b.call(read_fn, vec![hdr, four], &[U8])[0];
-    branch(&mut b, ok2, check_status, vec![], fail_blk, vec![]);
+    b.at(ready_blk);
+    let st = b.load(U64, ctx);
+    let one64 = b.int(Bits::B64, 1);
+    let is_mtl = b.compare(Compare::Equal, st, one64);
+    branch(&mut b, is_mtl, mtl_blk, vec![], vk_blk, vec![]);
 
-    b.at(check_status);
-    let status = b.load(U32, hdr);
-    let one32 = b.int(Bits::B32, 1);
-    let is_ok = b.compare(Compare::Equal, status, one32);
-    branch(&mut b, is_ok, read_bytes, vec![], fail_blk, vec![]);
+    // === Metal download ===
+    b.at(mtl_blk);
+    let arg_buf = frame(&mut b, 64);
+    let msg_send = load_off(&mut b, U64, ctx, OFF_OBJC_MSG_SEND);
+    let sel_contents = load_off(&mut b, U64, ctx, OFF_SEL_CONTENTS);
+    let ptr_u64 = call_c(&mut b, arg_buf, msg_send, &[handle, sel_contents]);
+    let src_addr = u64_to_addr(&mut b, scratch, ptr_u64);
+    let _ = b.call(copy_fn, vec![dst_ptr, src_addr, byte_len], &[]);
+    let (mtl_free, _) = b.block(&[]);
+    let (mtl_done, _) = b.block(&[]);
+    branch(&mut b, free_after, mtl_free, vec![], mtl_done, vec![]);
 
-    b.at(read_bytes);
-    let ok3 = b.call(read_fn, vec![dst_ptr, byte_len], &[U8])[0];
-    b.ret(vec![ok3]);
+    b.at(mtl_free);
+    let sel_rel = load_off(&mut b, U64, ctx, OFF_SEL_RELEASE);
+    let _ = call_c(&mut b, arg_buf, msg_send, &[handle, sel_rel]);
+    b.jump(mtl_done, vec![]);
+
+    b.at(mtl_done);
+    let one8 = b.int(Bits::B8, 1);
+    b.ret(vec![one8]);
+
+    // === Vulkan download ===
+    b.at(vk_blk);
+    let arg_buf_v = frame(&mut b, 64);
+    let slot_idx = b.binary(Binary::Sub, handle, one64);
+    let stride = b.int(Bits::B64, BUF_STRIDE);
+    let buf_tbl_a = at_off(&mut b, ctx, OFF_BUF_TABLE);
+    let ent_a = idx_addr(&mut b, buf_tbl_a, slot_idx, stride);
+    let vk_buf = load_off(&mut b, U64, ent_a, 8);
+    let vk_mem = load_off(&mut b, U64, ent_a, 16);
+    let vk_dev = load_off(&mut b, U64, ctx, OFF_VK_DEVICE);
+    let vk_map = load_off(&mut b, U64, ctx, OFF_VK_MAP_MEM);
+    let vk_unmap = load_off(&mut b, U64, ctx, OFF_VK_UNMAP_MEM);
+
+    let has_len = b.compare(Compare::LessU, zero64, byte_len);
+    let (vk_copy, _) = b.block(&[]);
+    let (vk_after_copy, _) = b.block(&[]);
+    branch(&mut b, has_len, vk_copy, vec![], vk_after_copy, vec![]);
+
+    b.at(vk_copy);
+    let mapped_out = frame(&mut b, 8);
+    let _ = call_c(
+        &mut b,
+        arg_buf_v,
+        vk_map,
+        &[vk_dev, vk_mem, zero64, byte_len, zero64, mapped_out],
+    );
+    let mapped = b.load(ADDR, mapped_out);
+    let _ = b.call(copy_fn, vec![dst_ptr, mapped, byte_len], &[]);
+    let _ = call_c(&mut b, arg_buf_v, vk_unmap, &[vk_dev, vk_mem]);
+    b.jump(vk_after_copy, vec![]);
+
+    b.at(vk_after_copy);
+    let (vk_free, _) = b.block(&[]);
+    let (vk_done, _) = b.block(&[]);
+    branch(&mut b, free_after, vk_free, vec![], vk_done, vec![]);
+
+    b.at(vk_free);
+    let vk_destroy_buf = load_off(&mut b, U64, ctx, OFF_VK_DESTROY_BUFFER);
+    let vk_free_mem = load_off(&mut b, U64, ctx, OFF_VK_FREE_MEM);
+    let _ = call_c(&mut b, arg_buf_v, vk_destroy_buf, &[vk_dev, vk_buf, zero64]);
+    let _ = call_c(&mut b, arg_buf_v, vk_free_mem, &[vk_dev, vk_mem, zero64]);
+    b.store(ent_a, zero64);
+    b.jump(vk_done, vec![]);
+
+    b.at(vk_done);
+    let one8_v = b.int(Bits::B8, 1);
+    b.ret(vec![one8_v]);
 
     b.at(fail_blk);
-    let z8 = b.int(Bits::B8, 0);
-    b.ret(vec![z8]);
+    let zero8 = b.int(Bits::B8, 0);
+    b.ret(vec![zero8]);
 
     b.finish(&[U8])
 }
 
 /// Frees persistent GPU buffer `handle` if non-zero.
-pub(super) fn free(enabled_fn: usize, write_fn: usize, read_fn: usize) -> Function {
+pub(super) fn free(init_fn: usize) -> Function {
     let mut b = Builder::new();
     let [handle] = b.params(&[U64])[..] else {
         unreachable!()
     };
     let (done_blk, _) = b.block(&[]);
-    let (check_en_blk, _) = b.block(&[]);
-    let (send_blk, _) = b.block(&[]);
-    let (read_blk, _) = b.block(&[]);
+    let (check_cpu, _) = b.block(&[]);
+    let (gpu_blk, _) = b.block(&[]);
+    let (ready_blk, _) = b.block(&[]);
+    let (mtl_blk, _) = b.block(&[]);
+    let (vk_blk, _) = b.block(&[]);
 
     let zero64 = b.int(Bits::B64, 0);
     let is_zero = b.compare(Compare::Equal, handle, zero64);
-    branch(&mut b, is_zero, done_blk, vec![], check_en_blk, vec![]);
+    branch(&mut b, is_zero, done_blk, vec![], check_cpu, vec![]);
 
-    b.at(check_en_blk);
-    let en = b.call(enabled_fn, vec![], &[U8])[0];
-    branch(&mut b, en, send_blk, vec![], done_blk, vec![]);
+    b.at(check_cpu);
+    let state = raw(&mut b, Raw::GpuState, vec![]);
+    let depth = b.load(U64, state);
+    let in_cpu = b.compare(Compare::LessU, zero64, depth);
+    branch(&mut b, in_cpu, done_blk, vec![], gpu_blk, vec![]);
 
-    b.at(send_blk);
-    let hdr = frame(&mut b, 16);
-    let op = b.int(Bits::B32, u64::from(OP_FREE));
-    b.store(hdr, op);
-    let off4 = at_off(&mut b, hdr, 4);
-    b.store(off4, handle);
-    let twelve = b.int(Bits::B64, 12);
-    let ok1 = b.call(write_fn, vec![hdr, twelve], &[U8])[0];
-    branch(&mut b, ok1, read_blk, vec![], done_blk, vec![]);
+    b.at(gpu_blk);
+    let ctx = b.call(init_fn, vec![], &[ADDR])[0];
+    let scratch = frame(&mut b, 8);
+    b.store(scratch, ctx);
+    let ctx_u64 = b.load(U64, scratch);
+    let has_ctx = b.compare(Compare::LessU, zero64, ctx_u64);
+    branch(&mut b, has_ctx, ready_blk, vec![], done_blk, vec![]);
 
-    b.at(read_blk);
-    let four = b.int(Bits::B64, 4);
-    let _ = b.call(read_fn, vec![hdr, four], &[U8]);
+    b.at(ready_blk);
+    let st = b.load(U64, ctx);
+    let one64 = b.int(Bits::B64, 1);
+    let is_mtl = b.compare(Compare::Equal, st, one64);
+    branch(&mut b, is_mtl, mtl_blk, vec![], vk_blk, vec![]);
+
+    b.at(mtl_blk);
+    let arg_buf = frame(&mut b, 64);
+    let msg_send = load_off(&mut b, U64, ctx, OFF_OBJC_MSG_SEND);
+    let sel_rel = load_off(&mut b, U64, ctx, OFF_SEL_RELEASE);
+    let _ = call_c(&mut b, arg_buf, msg_send, &[handle, sel_rel]);
+    b.jump(done_blk, vec![]);
+
+    b.at(vk_blk);
+    let arg_buf_v = frame(&mut b, 64);
+    let slot_idx = b.binary(Binary::Sub, handle, one64);
+    let stride = b.int(Bits::B64, BUF_STRIDE);
+    let buf_tbl_a = at_off(&mut b, ctx, OFF_BUF_TABLE);
+    let ent_a = idx_addr(&mut b, buf_tbl_a, slot_idx, stride);
+    let vk_buf = load_off(&mut b, U64, ent_a, 8);
+    let vk_mem = load_off(&mut b, U64, ent_a, 16);
+    let vk_dev = load_off(&mut b, U64, ctx, OFF_VK_DEVICE);
+    let vk_destroy_buf = load_off(&mut b, U64, ctx, OFF_VK_DESTROY_BUFFER);
+    let vk_free_mem = load_off(&mut b, U64, ctx, OFF_VK_FREE_MEM);
+    let _ = call_c(&mut b, arg_buf_v, vk_destroy_buf, &[vk_dev, vk_buf, zero64]);
+    let _ = call_c(&mut b, arg_buf_v, vk_free_mem, &[vk_dev, vk_mem, zero64]);
+    b.store(ent_a, zero64);
     b.jump(done_blk, vec![]);
 
     b.at(done_blk);
     b.ret(vec![]);
-
     b.finish(&[])
 }
 
-/// Dispatches compiled GPU kernel `kernel_id` (registering its embedded
-/// SPIR-V/MSL blob on first use).
+/// Dispatches compiled GPU kernel `kernel_id` directly on Metal (macOS) or
+/// Vulkan (Linux/Windows).
 ///
 /// Parameters:
 /// - `kernel_id: u32`
@@ -517,7 +1592,13 @@ pub(super) fn free(enabled_fn: usize, write_fn: usize, read_fn: usize) -> Functi
 /// - `out_bytes: u64`
 ///
 /// Returns `(ok: u8, out_handle: u64)`.
-pub(super) fn dispatch(enabled_fn: usize, write_fn: usize, read_fn: usize) -> Function {
+pub(super) fn dispatch(
+    init_fn: usize,
+    fail_fn: usize,
+    upload_fn: usize,
+    download_fn: usize,
+    free_fn: usize,
+) -> Function {
     let mut b = Builder::new();
     let [
         kernel_id,
@@ -532,208 +1613,783 @@ pub(super) fn dispatch(enabled_fn: usize, write_fn: usize, read_fn: usize) -> Fu
         unreachable!()
     };
 
-    let hdr = frame(&mut b, 24);
-    let (fail_blk, _) = b.block(&[]);
-    let (enabled_blk, _) = b.block(&[]);
-    let (read_cached_blk, _) = b.block(&[]);
-    let (branch_cached_blk, _) = b.block(&[]);
-    let (reg_blk, _) = b.block(&[]);
-    let (reg_send_blk, _) = b.block(&[]);
-    let (reg_read_blk, _) = b.block(&[]);
-    let (reg_check_blk, _) = b.block(&[]);
-    let (send_disp_hdr, _) = b.block(&[]);
-    let (bind_loop, bind_params) = b.block(&[U64]);
-    let [bi] = bind_params[..] else {
+    let (cpu_blk, _) = b.block(&[]);
+    let (gpu_blk, _) = b.block(&[]);
+    let (no_dev_blk, _) = b.block(&[]);
+    let (ready_blk, _) = b.block(&[]);
+
+    // 0. Check explicit `with gpu.cpu()` depth first.
+    let state = raw(&mut b, Raw::GpuState, vec![]);
+    let depth = b.load(U64, state);
+    let zero64 = b.int(Bits::B64, 0);
+    let in_cpu = b.compare(Compare::LessU, zero64, depth);
+    branch(&mut b, in_cpu, cpu_blk, vec![], gpu_blk, vec![]);
+
+    b.at(gpu_blk);
+    let ctx = b.call(init_fn, vec![], &[ADDR])[0];
+    let scratch = frame(&mut b, 8);
+    b.store(scratch, ctx);
+    let ctx_u64 = b.load(U64, scratch);
+    let has_ctx = b.compare(Compare::LessU, zero64, ctx_u64);
+    branch(&mut b, has_ctx, ready_blk, vec![], no_dev_blk, vec![]);
+
+    b.at(no_dev_blk);
+    let _ = b.call(fail_fn, vec![], &[]);
+    b.jump(cpu_blk, vec![]);
+
+    // 1. Look up `kernel_id` in ctx pipeline cache; register if not found.
+    b.at(ready_blk);
+    let kid64 = b.widen(false, kernel_id, Bits::B64);
+    let one64 = b.int(Bits::B64, 1);
+    let zero32 = b.int(Bits::B32, 0);
+    let one32 = b.int(Bits::B32, 1);
+    let pipe_tbl = at_off(&mut b, ctx, OFF_PIPE_TABLE);
+    let p_stride = b.int(Bits::B64, PIPE_STRIDE);
+
+    let (find_loop, fp) = b.block(&[U64]);
+    let [pi] = fp[..] else { unreachable!() };
+    let (find_body, _) = b.block(&[]);
+    let (find_check_id, _) = b.block(&[]);
+    let (register_blk, reg_p) = b.block(&[ADDR]);
+    let [reg_entry] = reg_p[..] else {
         unreachable!()
     };
-    let (bind_body, _) = b.block(&[]);
-    let (bind_after_hdr, _) = b.block(&[]);
-    let (bind_send_inline, _) = b.block(&[]);
-    let (bind_next, _) = b.block(&[]);
-    let (read_status_blk, _) = b.block(&[]);
-    let (check_status_blk, _) = b.block(&[]);
-    let (read_out_res_blk, _) = b.block(&[]);
-    let (read_out_res_ok, _) = b.block(&[]);
-    let (read_out_inline_blk, _) = b.block(&[]);
-    let (read_out_inline_ok, _) = b.block(&[]);
+    let (have_pipe_blk, hp) = b.block(&[ADDR]);
+    let [pipe_entry] = hp[..] else { unreachable!() };
+    b.jump(find_loop, vec![zero64]);
 
-    // 0. Guard: never touch GPU_FD unless SMITH_GPU_FD=1 is set.
-    let en = b.call(enabled_fn, vec![], &[U8])[0];
-    branch(&mut b, en, enabled_blk, vec![], fail_blk, vec![]);
+    b.at(find_loop);
+    let pcap = b.int(Bits::B64, PIPE_CAP);
+    let p_more = b.compare(Compare::LessU, pi, pcap);
+    branch(&mut b, p_more, find_body, vec![], cpu_blk, vec![]);
 
-    // 1. OP_CHECK_KERNEL(kernel_id)
-    b.at(enabled_blk);
-    let op_chk = b.int(Bits::B32, u64::from(OP_CHECK_KERNEL));
-    b.store(hdr, op_chk);
-    let hdr4 = at_off(&mut b, hdr, 4);
-    b.store(hdr4, kernel_id);
-    let eight = b.int(Bits::B64, 8);
-    let ok_chk_w = b.call(write_fn, vec![hdr, eight], &[U8])[0];
-    branch(&mut b, ok_chk_w, read_cached_blk, vec![], fail_blk, vec![]);
-
-    b.at(read_cached_blk);
-    let four = b.int(Bits::B64, 4);
-    let ok_chk_r = b.call(read_fn, vec![hdr, four], &[U8])[0];
+    b.at(find_body);
+    let p_ent = idx_addr(&mut b, pipe_tbl, pi, p_stride);
+    let p_valid = b.load(U64, p_ent);
+    let is_empty = b.compare(Compare::Equal, p_valid, zero64);
     branch(
         &mut b,
-        ok_chk_r,
-        branch_cached_blk,
-        vec![],
-        fail_blk,
+        is_empty,
+        register_blk,
+        vec![p_ent],
+        find_check_id,
         vec![],
     );
 
-    b.at(branch_cached_blk);
-    let cached = b.load(U32, hdr);
-    let zero32 = b.int(Bits::B32, 0);
-    let not_cached = b.compare(Compare::Equal, cached, zero32);
-    branch(&mut b, not_cached, reg_blk, vec![], send_disp_hdr, vec![]);
+    b.at(find_check_id);
+    let p_kid = load_off(&mut b, U64, p_ent, 8);
+    let id_eq = b.compare(Compare::Equal, p_kid, kid64);
+    let next_pi = b.binary(Binary::Add, pi, one64);
+    branch(
+        &mut b,
+        id_eq,
+        have_pipe_blk,
+        vec![p_ent],
+        find_loop,
+        vec![next_pi],
+    );
 
-    // 2. OP_REGISTER_KERNEL using embedded SPIR-V (Linux/Windows) or MSL (macOS).
-    b.at(reg_blk);
+    // 2. Register pipeline from embedded SPIR-V or MSL blob.
+    b.at(register_blk);
+    let st = b.load(U64, ctx);
+    let is_mtl = b.compare(Compare::Equal, st, one64);
     let spirv_len32 = b.load(U32, blob_ptr);
-    let msl_len_addr = at_off(&mut b, blob_ptr, 4);
-    let msl_len32 = b.load(U32, msl_len_addr);
     let spirv_len = b.widen(false, spirv_len32, Bits::B64);
-    let msl_len = b.widen(false, msl_len32, Bits::B64);
-    let kind = raw(&mut b, Raw::Kind, vec![]);
-    let one64 = b.int(Bits::B64, 1);
-    let is_macos = b.compare(Compare::Equal, kind, one64);
     let spirv_ptr = at_off(&mut b, blob_ptr, 8);
     let msl_ptr = b.binary(Binary::Add, spirv_ptr, spirv_len);
-    let payload_ptr = b.choose(is_macos, msl_ptr, spirv_ptr);
-    let payload_len = b.choose(is_macos, msl_len, spirv_len);
-    let zero64 = b.int(Bits::B64, 0);
-    let empty_payload = b.compare(Compare::Equal, payload_len, zero64);
-    branch(
+    let payload = b.choose(is_mtl, msl_ptr, spirv_ptr);
+
+    // Blob header: +0 op, +4 kid, +8 kind, +12 binding_count, +16 dx, +20 dy, +24 dz,
+    // +28 lx, +32 ly, +36 lz, +40 entry_len, +44 shader_len, +48 entry, +48+entry_len shader.
+    let bc32 = load_off(&mut b, U32, payload, 12);
+    let bc64 = b.widen(false, bc32, Bits::B64);
+    let dx = load_off(&mut b, U32, payload, 16);
+    let dy = load_off(&mut b, U32, payload, 20);
+    let dz = load_off(&mut b, U32, payload, 24);
+    let lx = load_off(&mut b, U32, payload, 28);
+    let ly = load_off(&mut b, U32, payload, 32);
+    let lz = load_off(&mut b, U32, payload, 36);
+    let entry_len32 = load_off(&mut b, U32, payload, 40);
+    let shader_len32 = load_off(&mut b, U32, payload, 44);
+    let entry_len = b.widen(false, entry_len32, Bits::B64);
+    let shader_len = b.widen(false, shader_len32, Bits::B64);
+    let entry_ptr = at_off(&mut b, payload, 48);
+    let shader_ptr = b.binary(Binary::Add, entry_ptr, entry_len);
+
+    let (reg_mtl, _) = b.block(&[]);
+    let (reg_vk, _) = b.block(&[]);
+    branch(&mut b, is_mtl, reg_mtl, vec![], reg_vk, vec![]);
+
+    // --- Register Metal pipeline ---
+    b.at(reg_mtl);
+    let arg_buf_rm = frame(&mut b, 64);
+    let device = load_off(&mut b, U64, ctx, OFF_MTL_DEVICE);
+    let msg_send = load_off(&mut b, U64, ctx, OFF_OBJC_MSG_SEND);
+    let ns_cls = load_off(&mut b, U64, ctx, OFF_CLS_NSSTRING);
+    let sel_alloc = load_off(&mut b, U64, ctx, OFF_SEL_ALLOC);
+    let sel_init_b = load_off(&mut b, U64, ctx, OFF_SEL_INIT_BYTES);
+    let sel_new_lib = load_off(&mut b, U64, ctx, OFF_SEL_NEW_LIB);
+    let sel_new_fn = load_off(&mut b, U64, ctx, OFF_SEL_NEW_FN);
+    let sel_new_pso = load_off(&mut b, U64, ctx, OFF_SEL_NEW_PSO);
+    let sel_rel = load_off(&mut b, U64, ctx, OFF_SEL_RELEASE);
+    let utf8 = b.int(Bits::B64, 4); // NSUTF8StringEncoding
+
+    let src_alloc = call_c(&mut b, arg_buf_rm, msg_send, &[ns_cls, sel_alloc]);
+    let src_ns = call_c(
         &mut b,
-        empty_payload,
-        fail_blk,
-        vec![],
-        reg_send_blk,
-        vec![],
+        arg_buf_rm,
+        msg_send,
+        &[src_alloc, sel_init_b, shader_ptr, shader_len, utf8],
+    );
+    let err_slot = frame(&mut b, 8);
+    b.store(err_slot, zero64);
+    let lib = call_c(
+        &mut b,
+        arg_buf_rm,
+        msg_send,
+        &[device, sel_new_lib, src_ns, zero64, err_slot],
+    );
+    let _ = call_c(&mut b, arg_buf_rm, msg_send, &[src_ns, sel_rel]);
+    let no_lib = b.compare(Compare::Equal, lib, zero64);
+    let (rm_fn, _) = b.block(&[]);
+    branch(&mut b, no_lib, cpu_blk, vec![], rm_fn, vec![]);
+
+    b.at(rm_fn);
+    let ent_alloc = call_c(&mut b, arg_buf_rm, msg_send, &[ns_cls, sel_alloc]);
+    let ent_ns = call_c(
+        &mut b,
+        arg_buf_rm,
+        msg_send,
+        &[ent_alloc, sel_init_b, entry_ptr, entry_len, utf8],
+    );
+    let fn_obj = call_c(&mut b, arg_buf_rm, msg_send, &[lib, sel_new_fn, ent_ns]);
+    let _ = call_c(&mut b, arg_buf_rm, msg_send, &[ent_ns, sel_rel]);
+    let _ = call_c(&mut b, arg_buf_rm, msg_send, &[lib, sel_rel]);
+    let no_fn = b.compare(Compare::Equal, fn_obj, zero64);
+    let (rm_pso, _) = b.block(&[]);
+    branch(&mut b, no_fn, cpu_blk, vec![], rm_pso, vec![]);
+
+    b.at(rm_pso);
+    b.store(err_slot, zero64);
+    let pso = call_c(
+        &mut b,
+        arg_buf_rm,
+        msg_send,
+        &[device, sel_new_pso, fn_obj, err_slot],
+    );
+    let _ = call_c(&mut b, arg_buf_rm, msg_send, &[fn_obj, sel_rel]);
+    let no_pso = b.compare(Compare::Equal, pso, zero64);
+    let (rm_save, _) = b.block(&[]);
+    branch(&mut b, no_pso, cpu_blk, vec![], rm_save, vec![]);
+
+    b.at(rm_save);
+    b.store(reg_entry, one64);
+    store_off(&mut b, reg_entry, 8, kid64);
+    store_off(&mut b, reg_entry, 16, pso);
+    store_off(&mut b, reg_entry, 40, bc64);
+    store_off(&mut b, reg_entry, 48, dx);
+    store_off(&mut b, reg_entry, 52, dy);
+    store_off(&mut b, reg_entry, 56, dz);
+    store_off(&mut b, reg_entry, 60, lx);
+    store_off(&mut b, reg_entry, 64, ly);
+    store_off(&mut b, reg_entry, 68, lz);
+    b.jump(have_pipe_blk, vec![reg_entry]);
+
+    // --- Register Vulkan pipeline ---
+    b.at(reg_vk);
+    let arg_buf_rv = frame(&mut b, 64);
+    let vk_dev = load_off(&mut b, U64, ctx, OFF_VK_DEVICE);
+    let vk_create_sh = load_off(&mut b, U64, ctx, OFF_VK_CREATE_SHADER);
+    let vk_destroy_sh = load_off(&mut b, U64, ctx, OFF_VK_DESTROY_SHADER);
+    let vk_create_dsl = load_off(&mut b, U64, ctx, OFF_VK_CREATE_DS_LAYOUT);
+    let vk_create_pl = load_off(&mut b, U64, ctx, OFF_VK_CREATE_PIPE_LAYOUT);
+    let vk_create_cp = load_off(&mut b, U64, ctx, OFF_VK_CREATE_COMP_PIPE);
+
+    let smci = frame(&mut b, 40);
+    zero_mem(&mut b, smci, 40);
+    {
+        let _v = b.int(Bits::B32, 16);
+        b.store(smci, _v);
+    } // VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO
+    store_off(&mut b, smci, 24, shader_len);
+    store_off(&mut b, smci, 32, shader_ptr);
+    let sh_out = frame(&mut b, 8);
+    let rc_sh = call_c(
+        &mut b,
+        arg_buf_rv,
+        vk_create_sh,
+        &[vk_dev, smci, zero64, sh_out],
+    );
+    let ok_sh = {
+        let _v = b.narrow(rc_sh, Bits::B32);
+        b.compare(Compare::Equal, _v, zero32)
+    };
+    let (rv_dsl, _) = b.block(&[]);
+    branch(&mut b, ok_sh, rv_dsl, vec![], cpu_blk, vec![]);
+
+    b.at(rv_dsl);
+    let shader_mod = b.load(U64, sh_out);
+    // Up to 32 storage buffer bindings (32 * 24 = 768 bytes).
+    let dsl_bindings = frame(&mut b, 768);
+    let (dsl_loop, dlp) = b.block(&[U64]);
+    let [di] = dlp[..] else { unreachable!() };
+    let (dsl_body, _) = b.block(&[]);
+    let (dsl_done, _) = b.block(&[]);
+    b.jump(dsl_loop, vec![zero64]);
+
+    b.at(dsl_loop);
+    let d_more = b.compare(Compare::LessU, di, bc64);
+    branch(&mut b, d_more, dsl_body, vec![], dsl_done, vec![]);
+
+    b.at(dsl_body);
+    let c24 = b.int(Bits::B64, 24);
+    let b_a = idx_addr(&mut b, dsl_bindings, di, c24);
+    {
+        let _v = b.narrow(di, Bits::B32);
+        b.store(b_a, _v);
+    }
+    {
+        let _v = b.int(Bits::B32, 7);
+        store_off(&mut b, b_a, 4, _v);
+    }; // STORAGE_BUFFER
+    store_off(&mut b, b_a, 8, one32);
+    {
+        let _v = b.int(Bits::B32, 0x20);
+        store_off(&mut b, b_a, 12, _v);
+    }; // COMPUTE_BIT
+    store_off(&mut b, b_a, 16, zero64);
+    {
+        let _n = b.binary(Binary::Add, di, one64);
+        b.jump(dsl_loop, vec![_n]);
+    }
+
+    b.at(dsl_done);
+    let dslci = frame(&mut b, 32);
+    zero_mem(&mut b, dslci, 32);
+    {
+        let _v = b.int(Bits::B32, 32);
+        b.store(dslci, _v);
+    }
+    store_off(&mut b, dslci, 20, bc32);
+    store_off(&mut b, dslci, 24, dsl_bindings);
+    let dsl_out = frame(&mut b, 8);
+    let _ = call_c(
+        &mut b,
+        arg_buf_rv,
+        vk_create_dsl,
+        &[vk_dev, dslci, zero64, dsl_out],
+    );
+    let ds_layout = b.load(U64, dsl_out);
+
+    let plci = frame(&mut b, 48);
+    zero_mem(&mut b, plci, 48);
+    {
+        let _v = b.int(Bits::B32, 30);
+        b.store(plci, _v);
+    }
+    store_off(&mut b, plci, 20, one32);
+    store_off(&mut b, plci, 24, dsl_out);
+    let pl_out = frame(&mut b, 8);
+    let _ = call_c(
+        &mut b,
+        arg_buf_rv,
+        vk_create_pl,
+        &[vk_dev, plci, zero64, pl_out],
+    );
+    let pipe_layout = b.load(U64, pl_out);
+
+    let main_str = frame(&mut b, 8);
+    store_bytes(&mut b, main_str, b"main\0");
+    let cpci = frame(&mut b, 96);
+    zero_mem(&mut b, cpci, 96);
+    {
+        let _v = b.int(Bits::B32, 29);
+        b.store(cpci, _v);
+    } // VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO
+    {
+        let _v = b.int(Bits::B32, 18);
+        store_off(&mut b, cpci, 24, _v);
+    }; // SHADER_STAGE
+    {
+        let _v = b.int(Bits::B32, 0x20);
+        store_off(&mut b, cpci, 44, _v);
+    }; // COMPUTE_BIT
+    store_off(&mut b, cpci, 48, shader_mod);
+    store_off(&mut b, cpci, 56, main_str);
+    store_off(&mut b, cpci, 72, pipe_layout);
+    let neg_one = b.int(Bits::B32, (-1i32) as u64);
+    store_off(&mut b, cpci, 88, neg_one);
+
+    let pipe_out = frame(&mut b, 8);
+    let rc_cp = call_c(
+        &mut b,
+        arg_buf_rv,
+        vk_create_cp,
+        &[vk_dev, zero64, one64, cpci, zero64, pipe_out],
+    );
+    let _ = call_c(
+        &mut b,
+        arg_buf_rv,
+        vk_destroy_sh,
+        &[vk_dev, shader_mod, zero64],
+    );
+    let ok_cp = {
+        let _v = b.narrow(rc_cp, Bits::B32);
+        b.compare(Compare::Equal, _v, zero32)
+    };
+    let (rv_save, _) = b.block(&[]);
+    branch(&mut b, ok_cp, rv_save, vec![], cpu_blk, vec![]);
+
+    b.at(rv_save);
+    let vk_pipe = b.load(U64, pipe_out);
+    b.store(reg_entry, one64);
+    store_off(&mut b, reg_entry, 8, kid64);
+    store_off(&mut b, reg_entry, 16, vk_pipe);
+    store_off(&mut b, reg_entry, 24, pipe_layout);
+    store_off(&mut b, reg_entry, 32, ds_layout);
+    store_off(&mut b, reg_entry, 40, bc64);
+    store_off(&mut b, reg_entry, 48, dx);
+    store_off(&mut b, reg_entry, 52, dy);
+    store_off(&mut b, reg_entry, 56, dz);
+    b.jump(have_pipe_blk, vec![reg_entry]);
+
+    // 3. Prepare input buffer handles (uploading inline inputs as temps) and output buffer.
+    b.at(have_pipe_blk);
+    let c24_2 = b.int(Bits::B64, 24);
+    let c8 = b.int(Bits::B64, 8);
+    // Up to 32 input handles + 32 is_temp flags on stack.
+    let in_handles = frame(&mut b, 256); // 32 * 8
+    let in_is_temp = frame(&mut b, 256); // 32 * 8
+    let (prep_loop, pp) = b.block(&[U64]);
+    let [bi] = pp[..] else { unreachable!() };
+    let (prep_body, _) = b.block(&[]);
+    let (prep_res, _) = b.block(&[]);
+    let (prep_inl, _) = b.block(&[]);
+    let (prep_done, _) = b.block(&[]);
+    b.jump(prep_loop, vec![zero64]);
+
+    b.at(prep_loop);
+    let b_more = b.compare(Compare::LessU, bi, binding_count);
+    branch(&mut b, b_more, prep_body, vec![], prep_done, vec![]);
+
+    b.at(prep_body);
+    let b_ent = idx_addr(&mut b, bindings_ptr, bi, c24_2);
+    let b_kind = b.load(U32, b_ent);
+    let res_k = b.int(Bits::B32, u64::from(BINDING_RESIDENT));
+    let is_res = b.compare(Compare::Equal, b_kind, res_k);
+    branch(&mut b, is_res, prep_res, vec![], prep_inl, vec![]);
+
+    b.at(prep_res);
+    let rid = load_off(&mut b, U64, b_ent, 8);
+    let h_slot = idx_addr(&mut b, in_handles, bi, c8);
+    let t_slot = idx_addr(&mut b, in_is_temp, bi, c8);
+    b.store(h_slot, rid);
+    b.store(t_slot, zero64);
+    {
+        let _n = b.binary(Binary::Add, bi, one64);
+        b.jump(prep_loop, vec![_n]);
+    }
+
+    b.at(prep_inl);
+    let d_addr = load_off(&mut b, ADDR, b_ent, 8);
+    let d_len = load_off(&mut b, U64, b_ent, 16);
+    let th = b.call(upload_fn, vec![d_addr, d_len], &[U64])[0];
+    let h_slot2 = idx_addr(&mut b, in_handles, bi, c8);
+    let t_slot2 = idx_addr(&mut b, in_is_temp, bi, c8);
+    b.store(h_slot2, th);
+    b.store(t_slot2, one64);
+    {
+        let _n = b.binary(Binary::Add, bi, one64);
+        b.jump(prep_loop, vec![_n]);
+    }
+
+    // Allocate output buffer.
+    b.at(prep_done);
+    let null_a = null_addr(&mut b);
+    let out_handle = b.call(upload_fn, vec![null_a, out_bytes], &[U64])[0];
+
+    let st2 = b.load(U64, ctx);
+    let is_mtl2 = b.compare(Compare::Equal, st2, one64);
+    let (disp_mtl, _) = b.block(&[]);
+    let (disp_vk, _) = b.block(&[]);
+    let (cleanup_blk, _) = b.block(&[]);
+    branch(&mut b, is_mtl2, disp_mtl, vec![], disp_vk, vec![]);
+
+    // === 4a. Metal dispatch ===
+    b.at(disp_mtl);
+    let arg_buf_m = frame(&mut b, 64);
+    let queue_m = load_off(&mut b, U64, ctx, OFF_MTL_QUEUE);
+    let msg_send_m = load_off(&mut b, U64, ctx, OFF_OBJC_MSG_SEND);
+    let ar_push = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_PUSH);
+    let ar_pop = load_off(&mut b, U64, ctx, OFF_AUTORELEASE_POP);
+    let pool = call_c(&mut b, arg_buf_m, ar_push, &[]);
+
+    let sel_cb = load_off(&mut b, U64, ctx, OFF_SEL_CMD_BUF);
+    let sel_ce = load_off(&mut b, U64, ctx, OFF_SEL_COMP_ENC);
+    let sel_spso = load_off(&mut b, U64, ctx, OFF_SEL_SET_PSO);
+    let sel_sbuf = load_off(&mut b, U64, ctx, OFF_SEL_SET_BUF);
+    let sel_disp = load_off(&mut b, U64, ctx, OFF_SEL_DISPATCH);
+    let sel_end = load_off(&mut b, U64, ctx, OFF_SEL_END_ENC);
+    let sel_com = load_off(&mut b, U64, ctx, OFF_SEL_COMMIT);
+    let sel_wait = load_off(&mut b, U64, ctx, OFF_SEL_WAIT);
+
+    let cmd = call_c(&mut b, arg_buf_m, msg_send_m, &[queue_m, sel_cb]);
+    let enc = call_c(&mut b, arg_buf_m, msg_send_m, &[cmd, sel_ce]);
+    let pso_m = load_off(&mut b, U64, pipe_entry, 16);
+    let _ = call_c(&mut b, arg_buf_m, msg_send_m, &[enc, sel_spso, pso_m]);
+
+    // Bind input buffers 0..binding_count.
+    let (mb_loop, mbp) = b.block(&[U64]);
+    let [mbi] = mbp[..] else { unreachable!() };
+    let (mb_body, _) = b.block(&[]);
+    let (mb_done, _) = b.block(&[]);
+    b.jump(mb_loop, vec![zero64]);
+
+    b.at(mb_loop);
+    let mb_more = b.compare(Compare::LessU, mbi, binding_count);
+    branch(&mut b, mb_more, mb_body, vec![], mb_done, vec![]);
+
+    b.at(mb_body);
+    let bh = {
+        let _a = idx_addr(&mut b, in_handles, mbi, c8);
+        b.load(U64, _a)
+    };
+    let _ = call_c(
+        &mut b,
+        arg_buf_m,
+        msg_send_m,
+        &[enc, sel_sbuf, bh, zero64, mbi],
+    );
+    {
+        let _n = b.binary(Binary::Add, mbi, one64);
+        b.jump(mb_loop, vec![_n]);
+    }
+
+    b.at(mb_done);
+    // Bind output buffer at index `binding_count`.
+    let _ = call_c(
+        &mut b,
+        arg_buf_m,
+        msg_send_m,
+        &[enc, sel_sbuf, out_handle, zero64, binding_count],
     );
 
-    b.at(reg_send_blk);
-    let ok_reg_w = b.call(write_fn, vec![payload_ptr, payload_len], &[U8])[0];
-    branch(&mut b, ok_reg_w, reg_read_blk, vec![], fail_blk, vec![]);
-
-    b.at(reg_read_blk);
-    let four2 = b.int(Bits::B64, 4);
-    let ok_reg_r = b.call(read_fn, vec![hdr, four2], &[U8])[0];
-    branch(&mut b, ok_reg_r, reg_check_blk, vec![], fail_blk, vec![]);
-
-    b.at(reg_check_blk);
-    let reg_ok = b.load(U32, hdr);
-    let one32 = b.int(Bits::B32, 1);
-    let is_reg_ok = b.compare(Compare::Equal, reg_ok, one32);
-    branch(&mut b, is_reg_ok, send_disp_hdr, vec![], fail_blk, vec![]);
-
-    // 3. OP_DISPATCH header (20 bytes).
-    b.at(send_disp_hdr);
-    let op_disp = b.int(Bits::B32, u64::from(OP_DISPATCH));
-    let bc32 = b.narrow(binding_count, Bits::B32);
-    let ob32 = b.narrow(out_bytes, Bits::B32);
-    b.store(hdr, op_disp);
-    let h4 = at_off(&mut b, hdr, 4);
-    b.store(h4, kernel_id);
-    let h8 = at_off(&mut b, hdr, 8);
-    b.store(h8, bc32);
-    let h12 = at_off(&mut b, hdr, 12);
-    b.store(h12, out_mode);
-    let h16 = at_off(&mut b, hdr, 16);
-    b.store(h16, ob32);
-    let twenty = b.int(Bits::B64, 20);
-    let ok_dh = b.call(write_fn, vec![hdr, twenty], &[U8])[0];
-    let z64_start = b.int(Bits::B64, 0);
-    branch(&mut b, ok_dh, bind_loop, vec![z64_start], fail_blk, vec![]);
-
-    // 4. Stream each input binding.
-    b.at(bind_loop);
-    let more = b.compare(Compare::LessU, bi, binding_count);
-    branch(&mut b, more, bind_body, vec![], read_status_blk, vec![]);
-
-    b.at(bind_body);
-    let stride = b.int(Bits::B64, 24);
-    let off = b.binary(Binary::Mul, bi, stride);
-    let entry_addr = b.binary(Binary::Add, bindings_ptr, off);
-    let bkind = b.load(U32, entry_addr);
-    let ptr_or_id_addr = at_off(&mut b, entry_addr, 8);
-    let id_val = b.load(U64, ptr_or_id_addr);
-    let blen_addr = at_off(&mut b, entry_addr, 16);
-    let blen = b.load(U64, blen_addr);
-
-    let res_kind = b.int(Bits::B32, u64::from(BINDING_RESIDENT));
-    let is_res = b.compare(Compare::Equal, bkind, res_kind);
-    let len_or_id = b.choose(is_res, id_val, blen);
-    b.store(hdr, bkind);
-    let bh4 = at_off(&mut b, hdr, 4);
-    b.store(bh4, len_or_id);
-    let twelve = b.int(Bits::B64, 12);
-    let ok_bh = b.call(write_fn, vec![hdr, twelve], &[U8])[0];
-    branch(&mut b, ok_bh, bind_after_hdr, vec![], fail_blk, vec![]);
-
-    b.at(bind_after_hdr);
-    branch(&mut b, is_res, bind_next, vec![], bind_send_inline, vec![]);
-
-    b.at(bind_send_inline);
-    let data_addr = b.load(ADDR, ptr_or_id_addr);
-    let ok_bi = b.call(write_fn, vec![data_addr, blen], &[U8])[0];
-    branch(&mut b, ok_bi, bind_next, vec![], fail_blk, vec![]);
-
-    b.at(bind_next);
-    let step = b.int(Bits::B64, 1);
-    let next_bi = b.binary(Binary::Add, bi, step);
-    b.jump(bind_loop, vec![next_bi]);
-
-    // 5. Read status and output payload.
-    b.at(read_status_blk);
-    let four3 = b.int(Bits::B64, 4);
-    let ok_sr = b.call(read_fn, vec![hdr, four3], &[U8])[0];
-    branch(&mut b, ok_sr, check_status_blk, vec![], fail_blk, vec![]);
-
-    b.at(check_status_blk);
-    let status = b.load(U32, hdr);
-    let one32_2 = b.int(Bits::B32, 1);
-    let status_ok = b.compare(Compare::Equal, status, one32_2);
-    let (out_branch_blk, _) = b.block(&[]);
-    branch(&mut b, status_ok, out_branch_blk, vec![], fail_blk, vec![]);
-
-    b.at(out_branch_blk);
-    let out_res_const = b.int(Bits::B32, u64::from(OUT_RESIDENT));
-    let is_out_res = b.compare(Compare::Equal, out_mode, out_res_const);
-    branch(
+    let sizes = frame(&mut b, 48);
+    let mdx = {
+        let _v = load_off(&mut b, U32, pipe_entry, 48);
+        b.widen(false, _v, Bits::B64)
+    };
+    let mdy = {
+        let _v = load_off(&mut b, U32, pipe_entry, 52);
+        b.widen(false, _v, Bits::B64)
+    };
+    let mdz = {
+        let _v = load_off(&mut b, U32, pipe_entry, 56);
+        b.widen(false, _v, Bits::B64)
+    };
+    let mlx = {
+        let _v = load_off(&mut b, U32, pipe_entry, 60);
+        b.widen(false, _v, Bits::B64)
+    };
+    let mly = {
+        let _v = load_off(&mut b, U32, pipe_entry, 64);
+        b.widen(false, _v, Bits::B64)
+    };
+    let mlz = {
+        let _v = load_off(&mut b, U32, pipe_entry, 68);
+        b.widen(false, _v, Bits::B64)
+    };
+    b.store(sizes, mdx);
+    store_off(&mut b, sizes, 8, mdy);
+    store_off(&mut b, sizes, 16, mdz);
+    store_off(&mut b, sizes, 24, mlx);
+    store_off(&mut b, sizes, 32, mly);
+    store_off(&mut b, sizes, 40, mlz);
+    let _ = raw(
         &mut b,
-        is_out_res,
-        read_out_res_blk,
-        vec![],
-        read_out_inline_blk,
-        vec![],
+        Raw::GpuMtlDispatch,
+        vec![msg_send_m, enc, sel_disp, sizes],
     );
 
-    b.at(read_out_res_blk);
-    let eight2 = b.int(Bits::B64, 8);
-    let ok_oh = b.call(read_fn, vec![hdr, eight2], &[U8])[0];
-    branch(&mut b, ok_oh, read_out_res_ok, vec![], fail_blk, vec![]);
+    let _ = call_c(&mut b, arg_buf_m, msg_send_m, &[enc, sel_end]);
+    let _ = call_c(&mut b, arg_buf_m, msg_send_m, &[cmd, sel_com]);
+    let _ = call_c(&mut b, arg_buf_m, msg_send_m, &[cmd, sel_wait]);
+    let _ = call_c(&mut b, arg_buf_m, ar_pop, &[pool]);
+    b.jump(cleanup_blk, vec![]);
 
-    b.at(read_out_res_ok);
-    let out_handle = b.load(U64, hdr);
+    // === 4b. Vulkan dispatch ===
+    b.at(disp_vk);
+    let arg_buf_v = frame(&mut b, 64);
+    let vk_dev_d = load_off(&mut b, U64, ctx, OFF_VK_DEVICE);
+    let vk_queue_d = load_off(&mut b, U64, ctx, OFF_VK_QUEUE);
+    let vk_cp_d = load_off(&mut b, U64, ctx, OFF_VK_CMD_POOL);
+    let vk_pipe_d = load_off(&mut b, U64, pipe_entry, 16);
+    let vk_pl_d = load_off(&mut b, U64, pipe_entry, 24);
+    let vk_dsl_d = load_off(&mut b, U64, pipe_entry, 32);
+    let total_bindings = b.binary(Binary::Add, binding_count, one64);
+    let total_b32 = b.narrow(total_bindings, Bits::B32);
+
+    // Create descriptor pool & allocate 1 descriptor set.
+    let pool_sz = frame(&mut b, 8);
+    {
+        let _v = b.int(Bits::B32, 7);
+        b.store(pool_sz, _v);
+    } // STORAGE_BUFFER
+    store_off(&mut b, pool_sz, 4, total_b32);
+    let dpci = frame(&mut b, 40);
+    zero_mem(&mut b, dpci, 40);
+    {
+        let _v = b.int(Bits::B32, 33);
+        b.store(dpci, _v);
+    }
+    store_off(&mut b, dpci, 20, one32);
+    store_off(&mut b, dpci, 24, one32);
+    store_off(&mut b, dpci, 32, pool_sz);
+    let dp_out = frame(&mut b, 8);
+    let vk_create_dp = load_off(&mut b, U64, ctx, OFF_VK_CREATE_DESC_POOL);
+    let _ = call_c(
+        &mut b,
+        arg_buf_v,
+        vk_create_dp,
+        &[vk_dev_d, dpci, zero64, dp_out],
+    );
+    let desc_pool = b.load(U64, dp_out);
+
+    let dsl_ptr = frame(&mut b, 8);
+    b.store(dsl_ptr, vk_dsl_d);
+    let dsai = frame(&mut b, 40);
+    zero_mem(&mut b, dsai, 40);
+    {
+        let _v = b.int(Bits::B32, 34);
+        b.store(dsai, _v);
+    }
+    store_off(&mut b, dsai, 16, desc_pool);
+    store_off(&mut b, dsai, 24, one32);
+    store_off(&mut b, dsai, 32, dsl_ptr);
+    let ds_out = frame(&mut b, 8);
+    let vk_alloc_ds = load_off(&mut b, U64, ctx, OFF_VK_ALLOC_DESC_SETS);
+    let _ = call_c(&mut b, arg_buf_v, vk_alloc_ds, &[vk_dev_d, dsai, ds_out]);
+    let desc_set = b.load(U64, ds_out);
+
+    // Update descriptor sets for all inputs + output.
+    let buf_infos = frame(&mut b, 792); // 33 * 24
+    let writes = frame(&mut b, 2112); // 33 * 64
+    let buf_tbl = at_off(&mut b, ctx, OFF_BUF_TABLE);
+    let b_stride = b.int(Bits::B64, BUF_STRIDE);
+    let c64 = b.int(Bits::B64, 64);
+    let whole_sz = b.int(Bits::B64, u64::MAX);
+
+    let (w_loop, wp) = b.block(&[U64]);
+    let [wi] = wp[..] else { unreachable!() };
+    let (w_body, _) = b.block(&[]);
+    let (w_done, _) = b.block(&[]);
+    b.jump(w_loop, vec![zero64]);
+
+    b.at(w_loop);
+    let w_more = b.compare(Compare::LessU, wi, total_bindings);
+    branch(&mut b, w_more, w_body, vec![], w_done, vec![]);
+
+    b.at(w_body);
+    let is_out_b = b.compare(Compare::Equal, wi, binding_count);
+    let in_h = {
+        let _a = idx_addr(&mut b, in_handles, wi, c8);
+        b.load(U64, _a)
+    };
+    let h_cur = b.choose(is_out_b, out_handle, in_h);
+    let slot_i = b.binary(Binary::Sub, h_cur, one64);
+    let b_ent_a = idx_addr(&mut b, buf_tbl, slot_i, b_stride);
+    let vk_b_handle = load_off(&mut b, U64, b_ent_a, 8);
+
+    let bi_a = idx_addr(&mut b, buf_infos, wi, c24_2);
+    b.store(bi_a, vk_b_handle);
+    store_off(&mut b, bi_a, 8, zero64);
+    store_off(&mut b, bi_a, 16, whole_sz);
+
+    let wr_a = idx_addr(&mut b, writes, wi, c64);
+    zero_mem(&mut b, wr_a, 64);
+    {
+        let _v = b.int(Bits::B32, 35);
+        b.store(wr_a, _v);
+    } // VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+    store_off(&mut b, wr_a, 16, desc_set);
+    {
+        let _v = b.narrow(wi, Bits::B32);
+        store_off(&mut b, wr_a, 24, _v);
+    };
+    store_off(&mut b, wr_a, 32, one32);
+    {
+        let _v = b.int(Bits::B32, 7);
+        store_off(&mut b, wr_a, 36, _v);
+    }; // STORAGE_BUFFER
+    store_off(&mut b, wr_a, 48, bi_a);
+    {
+        let _n = b.binary(Binary::Add, wi, one64);
+        b.jump(w_loop, vec![_n]);
+    }
+
+    b.at(w_done);
+    let vk_upd_ds = load_off(&mut b, U64, ctx, OFF_VK_UPDATE_DESC_SETS);
+    let _ = call_c(
+        &mut b,
+        arg_buf_v,
+        vk_upd_ds,
+        &[vk_dev_d, total_bindings, writes, zero64, zero64],
+    );
+
+    // Allocate & record command buffer.
+    let cbai = frame(&mut b, 32);
+    zero_mem(&mut b, cbai, 32);
+    {
+        let _v = b.int(Bits::B32, 40);
+        b.store(cbai, _v);
+    }
+    store_off(&mut b, cbai, 16, vk_cp_d);
+    store_off(&mut b, cbai, 28, one32);
+    let cb_out = frame(&mut b, 8);
+    let vk_alloc_cb = load_off(&mut b, U64, ctx, OFF_VK_ALLOC_CMD_BUFS);
+    let _ = call_c(&mut b, arg_buf_v, vk_alloc_cb, &[vk_dev_d, cbai, cb_out]);
+    let cmd_buf = b.load(U64, cb_out);
+
+    let cbbi = frame(&mut b, 32);
+    zero_mem(&mut b, cbbi, 32);
+    {
+        let _v = b.int(Bits::B32, 42);
+        b.store(cbbi, _v);
+    }
+    store_off(&mut b, cbbi, 16, one32);
+    let vk_begin_cb = load_off(&mut b, U64, ctx, OFF_VK_BEGIN_CMD_BUF);
+    let _ = call_c(&mut b, arg_buf_v, vk_begin_cb, &[cmd_buf, cbbi]);
+
+    let vk_bind_pipe = load_off(&mut b, U64, ctx, OFF_VK_CMD_BIND_PIPE);
+    let _ = call_c(
+        &mut b,
+        arg_buf_v,
+        vk_bind_pipe,
+        &[cmd_buf, one64, vk_pipe_d],
+    ); // COMPUTE = 1
+
+    let vk_bind_ds = load_off(&mut b, U64, ctx, OFF_VK_CMD_BIND_DS);
+    let _ = call_c(
+        &mut b,
+        arg_buf_v,
+        vk_bind_ds,
+        &[
+            cmd_buf, one64, vk_pl_d, zero64, one64, ds_out, zero64, zero64,
+        ],
+    );
+
+    let vdx = {
+        let _v = load_off(&mut b, U32, pipe_entry, 48);
+        b.widen(false, _v, Bits::B64)
+    };
+    let vdy = {
+        let _v = load_off(&mut b, U32, pipe_entry, 52);
+        b.widen(false, _v, Bits::B64)
+    };
+    let vdz = {
+        let _v = load_off(&mut b, U32, pipe_entry, 56);
+        b.widen(false, _v, Bits::B64)
+    };
+    let vk_disp = load_off(&mut b, U64, ctx, OFF_VK_CMD_DISPATCH);
+    let _ = call_c(&mut b, arg_buf_v, vk_disp, &[cmd_buf, vdx, vdy, vdz]);
+
+    let vk_end_cb = load_off(&mut b, U64, ctx, OFF_VK_END_CMD_BUF);
+    let _ = call_c(&mut b, arg_buf_v, vk_end_cb, &[cmd_buf]);
+
+    let sub = frame(&mut b, 72);
+    zero_mem(&mut b, sub, 72);
+    {
+        let _v = b.int(Bits::B32, 4);
+        b.store(sub, _v);
+    }
+    store_off(&mut b, sub, 40, one32);
+    store_off(&mut b, sub, 48, cb_out);
+    let vk_submit = load_off(&mut b, U64, ctx, OFF_VK_QUEUE_SUBMIT);
+    let _ = call_c(
+        &mut b,
+        arg_buf_v,
+        vk_submit,
+        &[vk_queue_d, one64, sub, zero64],
+    );
+    let vk_wait = load_off(&mut b, U64, ctx, OFF_VK_QUEUE_WAIT_IDLE);
+    let _ = call_c(&mut b, arg_buf_v, vk_wait, &[vk_queue_d]);
+
+    let vk_free_cb = load_off(&mut b, U64, ctx, OFF_VK_FREE_CMD_BUFS);
+    let _ = call_c(
+        &mut b,
+        arg_buf_v,
+        vk_free_cb,
+        &[vk_dev_d, vk_cp_d, one64, cb_out],
+    );
+    let vk_destroy_dp = load_off(&mut b, U64, ctx, OFF_VK_DESTROY_DESC_POOL);
+    let _ = call_c(
+        &mut b,
+        arg_buf_v,
+        vk_destroy_dp,
+        &[vk_dev_d, desc_pool, zero64],
+    );
+    b.jump(cleanup_blk, vec![]);
+
+    // 5. Free temporary inline input buffers.
+    b.at(cleanup_blk);
+    let (cl_loop, clp) = b.block(&[U64]);
+    let [ci] = clp[..] else { unreachable!() };
+    let (cl_body, _) = b.block(&[]);
+    let (cl_free, _) = b.block(&[]);
+    let (cl_next, _) = b.block(&[]);
+    let (cl_done, _) = b.block(&[]);
+    b.jump(cl_loop, vec![zero64]);
+
+    b.at(cl_loop);
+    let c_more = b.compare(Compare::LessU, ci, binding_count);
+    branch(&mut b, c_more, cl_body, vec![], cl_done, vec![]);
+
+    b.at(cl_body);
+    let is_t = {
+        let _a = idx_addr(&mut b, in_is_temp, ci, c8);
+        b.load(U64, _a)
+    };
+    let need_f = b.compare(Compare::LessU, zero64, is_t);
+    branch(&mut b, need_f, cl_free, vec![], cl_next, vec![]);
+
+    b.at(cl_free);
+    let fh = {
+        let _a = idx_addr(&mut b, in_handles, ci, c8);
+        b.load(U64, _a)
+    };
+    let _ = b.call(free_fn, vec![fh], &[]);
+    b.jump(cl_next, vec![]);
+
+    b.at(cl_next);
+    {
+        let _n = b.binary(Binary::Add, ci, one64);
+        b.jump(cl_loop, vec![_n]);
+    }
+
+    // 6. Return resident handle or download inline output.
+    b.at(cl_done);
+    let out_res_c = b.int(Bits::B32, u64::from(OUT_RESIDENT));
+    let is_out_res = b.compare(Compare::Equal, out_mode, out_res_c);
+    let (ret_res, _) = b.block(&[]);
+    let (ret_inl, _) = b.block(&[]);
+    branch(&mut b, is_out_res, ret_res, vec![], ret_inl, vec![]);
+
+    b.at(ret_res);
     let one8 = b.int(Bits::B8, 1);
     b.ret(vec![one8, out_handle]);
 
-    b.at(read_out_inline_blk);
-    let ok_ob = b.call(read_fn, vec![out_ptr, out_bytes], &[U8])[0];
-    branch(&mut b, ok_ob, read_out_inline_ok, vec![], fail_blk, vec![]);
-
-    b.at(read_out_inline_ok);
+    b.at(ret_inl);
     let one8_2 = b.int(Bits::B8, 1);
-    let z64_2 = b.int(Bits::B64, 0);
-    b.ret(vec![one8_2, z64_2]);
+    let _ = b.call(
+        download_fn,
+        vec![out_handle, out_ptr, out_bytes, one8_2],
+        &[U8],
+    );
+    b.ret(vec![one8_2, zero64]);
 
-    b.at(fail_blk);
-    let z8 = b.int(Bits::B8, 0);
-    let z64_3 = b.int(Bits::B64, 0);
-    b.ret(vec![z8, z64_3]);
+    b.at(cpu_blk);
+    let zero8 = b.int(Bits::B8, 0);
+    b.ret(vec![zero8, zero64]);
 
     b.finish(&[U8, U64])
 }

@@ -355,7 +355,8 @@ fn solve_with_buffer(y0: [2]f32) -> [2]f32 <Gpu> {
   gpu.download(take buf)
 }
 
-fn main() <Console, Gpu, Alloc> {
+fn main() <Console, Alloc> {
+  with gpu.cpu()
   r1 = solve_on_gpu([1.0, 0.0])
   r2 = solve_with_buffer([1.0, 0.0])
   print("{r1[0]}")

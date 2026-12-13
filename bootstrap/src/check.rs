@@ -68,8 +68,8 @@ use crate::parser::{
 };
 use effects_with_and_try::{
     BUILT, BUILT_IN_EFFECTS, ComptimeSite, Effect, LIBRARY_EFFECTS, ResolvedCall, check_groups,
-    declarations, is_arena_call, is_comptime_immutable, is_device_call, provided_by,
-    resolve_effect_index,
+    declarations, is_arena_call, is_comptime_immutable, is_device_call, is_gpu_cpu_call,
+    provided_by, resolve_effect_index,
 };
 use lists_and_text::{as_read, is_freeze, is_push, is_utf8, is_with_capacity};
 use match_and_patterns::{pattern_names, pattern_types_in};
@@ -7410,6 +7410,7 @@ fn is_wrapper(f: &Arc<Function>) -> bool {
             && c.callee.starts_with("__")
             && c.callee != "__utf8"
             && c.callee != "__with_capacity"
+            && c.callee != "__gpu_available"
             && c.args.len() == f.params.len()
             && c.args.iter().zip(&f.params).all(|(a, p)| {
                 a.name.is_none()
@@ -8962,6 +8963,7 @@ enum Callee {
     /// `alloc`, called with the body to run, which gives the body a fresh
     /// arena that is freed whole when it ends.
     Arena,
+    GpuCpu,
     /// `device(gpu)`, called with the body to run on a GPU device.
     Device,
     /// A call whose target is unsettled because a `hole(name)` left a type
@@ -9196,7 +9198,13 @@ fn is_kernel(call: &Call) -> bool {
     call.qualifier.is_none()
         && matches!(
             call.callee.as_str(),
-            "__system" | "__reserve" | "__sized" | "__consume" | "__address_of" | "__choice"
+            "__system"
+                | "__reserve"
+                | "__sized"
+                | "__consume"
+                | "__address_of"
+                | "__choice"
+                | "__gpu_available"
         )
         && of_std(call.pos)
 }
@@ -9614,6 +9622,9 @@ impl<'a> Typed<'a> {
                 if is_arena_call(defs, call) {
                     return Callee::Arena;
                 }
+                if is_gpu_cpu_call(defs, call) {
+                    return Callee::GpuCpu;
+                }
                 if self.device_calls.contains(&addr(call)) {
                     return Callee::Device;
                 }
@@ -9702,6 +9713,7 @@ impl<'a> Typed<'a> {
             | Callee::Boundary
             | Callee::Handle(_)
             | Callee::Arena
+            | Callee::GpuCpu
             | Callee::Device
             | Callee::Unknown
             | Callee::Float

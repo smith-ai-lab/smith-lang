@@ -286,6 +286,7 @@ fn main() <Console, Alloc> {
 fn nn_vicreg_anti_collapse_autodiff_and_gpu() {
     let source = r#"use std.autodiff (grad)
 use std.console (Console, print)
+use std.gpu
 use std.nn (Linear, covariance_loss, ema_update, init_linear, variance_loss, vicreg_loss)
 use std.nn.memory (Delta, Titans, delta, delta_step, titans, titans_step)
 use std.nn.pc (PcNet, init_pc_net, init_state, settle_until)
@@ -333,7 +334,8 @@ fn gpu_check(seed: u64) -> f32 <Gpu> {
   loss + l_ema.weight[0, 0] * 0.0 + res_pc.energy * 0.0 + q_t[0] * 0.0 + q_d[0] * 0.0
 }
 
-fn main() <Console, Gpu, Alloc> {
+fn main() <Console, Alloc> {
+  with gpu.cpu()
   // 1. Spread, decorrelated batch (each dim has std = 1.0, off-diag cov = 0.0).
   spread: [4, 2]f32 = [
     [1.0, 1.0],

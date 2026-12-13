@@ -581,7 +581,8 @@ fn block_forward_gpu(n: RMSNorm[4], blk: SwiGLU[4, 6], x: [2, 3, 4]f32) -> [2, 3
   swiglu(blk, h)
 }
 
-fn main() <Console, Gpu, Alloc> {
+fn main() <Console, Alloc> {
+  with gpu.cpu()
   n: RMSNorm[4] = rms_norm_init()
   blk: SwiGLU[4, 6] = swiglu_init(seeded(19))
   x: [2, 3, 4]f32 = for b, t, c { float(b * 6 + t * 2 + c) * 0.25 - 0.75 }

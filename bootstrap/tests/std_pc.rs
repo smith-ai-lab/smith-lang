@@ -370,7 +370,8 @@ fn run_pc_with_buffer(seed: u64) -> f32 <Gpu> {
   e
 }
 
-fn main() <Console, Gpu, Alloc> {
+fn main() <Console, Alloc> {
+  with gpu.cpu()
   a = run_pc_in_device(19)
   b = run_pc_with_buffer(19)
   print("{a}")
