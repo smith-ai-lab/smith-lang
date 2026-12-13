@@ -28,8 +28,8 @@ use crate::hash::{Map as HashMap, Set as HashSet};
 use super::common::dominated;
 use super::graph::{self, jumps, jumps_mut};
 use super::{
-    Binary, Bits, Block, Compare, Constant, End, Function, Instruction, Jump, Lane, Op, Place,
-    Program, Relation, Type, Value,
+    Binary, Bits, Block, Compare, Constant, End, FloatBinary, FloatBits, Function, Fused,
+    Instruction, Jump, Lane, Op, Place, Program, Relation, Type, Value,
 };
 
 /// Unroll factor for scalar counted loops.
@@ -746,6 +746,10 @@ fn try_vectorize_or_unroll_single_block(
     loop_idx: usize,
     ctx: &mut UnrollCtx,
 ) -> bool {
+    if try_vectorize_f32_saxpy(f, header, loop_idx, ctx) {
+        return true;
+    }
+
     let Some(info) = match_counted_single(f, header, &ctx.consts, &ctx.defs) else {
         return false;
     };
@@ -768,6 +772,766 @@ fn try_vectorize_or_unroll_single_block(
     }
 
     false
+}
+
+/// How a loop parameter advances on each scalar iteration of an `f32` SAXPY loop.
+#[derive(Clone, Copy)]
+enum SaxpyParamKind {
+    /// Primary counted induction variable (`j += 1`).
+    Count,
+    /// Strength-reduced byte offset or pointer (`p += 4`).
+    Stride4,
+    /// Loop-invariant parameter passed unchanged on the backedge.
+    Invariant,
+}
+
+/// How an `f32` element address is formed inside the scalar SAXPY loop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaxpyAddr {
+    /// Directly a `+4` strided `Address` loop parameter at `param_pos`.
+    ParamPtr(usize),
+    /// `base + param[off_pos]` where `off_pos` is a `+4` strided `B64` param.
+    BasePlusParamOff(Value, usize),
+    /// `base + (iv << 2)` or `base + (iv * 4)`.
+    BasePlusScaledIv(Value),
+}
+
+/// Vectorizes a tight single-block counted `f32` SAXPY loop of the form:
+///   `c[j] = c[j] + alpha * b[j]` (with `j += 1`, `j <u limit`, and optional
+///   strength-reduced `+4` pointer/offset induction variables)
+/// into a 2x-unrolled 4-wide SIMD (`Type::Vector(Lane::Float(F32))`, 8 floats /
+/// iteration) loop followed by the original scalar loop as the tail.
+fn try_vectorize_f32_saxpy(
+    f: &mut Function,
+    header: usize,
+    loop_idx: usize,
+    ctx: &mut UnrollCtx,
+) -> bool {
+    let consts = &ctx.consts;
+    let defs = &ctx.defs;
+    let block = &f.blocks[header];
+    if block.params.is_empty() || block.params.len() > 4 || !ctx.ext_uses[loop_idx].is_empty() {
+        return false;
+    }
+    let End::Switch { on: cond, jumps } = &block.end else {
+        return false;
+    };
+    if jumps.len() != 2 {
+        return false;
+    }
+    let (back_idx, exit_idx) = match (jumps[0].block == header, jumps[1].block == header) {
+        (true, false) => (0, 1),
+        (false, true) => (1, 0),
+        _ => return false,
+    };
+    let exit_block = jumps[exit_idx].block;
+    let back_jump = &jumps[back_idx];
+    if !jumps[exit_idx].args.is_empty() || back_jump.args.len() != block.params.len() {
+        return false;
+    }
+
+    let is_loop_invariant = |v: Value| -> bool {
+        if consts[v.0].is_some() {
+            return true;
+        }
+        match defs[v.0] {
+            Some((b, _)) if b != header => true,
+            Some((b, None)) if b == header => block
+                .params
+                .iter()
+                .position(|&p| p == v)
+                .is_some_and(|pos| back_jump.args[pos] == v),
+            _ => false,
+        }
+    };
+
+    // Check condition: `iv_next <u limit` (back_idx == 1) or `iv_next != limit` (back_idx == 0).
+    let Some((cond_b, Some(cond_inst))) = defs[cond.0] else {
+        return false;
+    };
+    if cond_b != header {
+        return false;
+    }
+    let Op::Compare {
+        op: cmp_op,
+        a: cmp_a,
+        b: cmp_b,
+        secret: false,
+    } = block.instructions[cond_inst].op
+    else {
+        return false;
+    };
+    let candidates: Vec<(Value, Value)> = match (cmp_op, back_idx) {
+        (Compare::LessU, 1) => vec![(cmp_a, cmp_b)],
+        (Compare::Equal, 0) => vec![(cmp_a, cmp_b), (cmp_b, cmp_a)],
+        _ => return false,
+    };
+
+    let match_add_const = |next_v: Value, base_v: Value, step: u64| -> bool {
+        let Some((b, Some(inst_i))) = defs[next_v.0] else {
+            return false;
+        };
+        if b != header {
+            return false;
+        }
+        matches!(
+            block.instructions[inst_i].op,
+            Op::Binary {
+                op: Binary::Add,
+                a,
+                b,
+                secret: false,
+            } if (a == base_v && consts[b.0] == Some(step))
+                || (b == base_v && consts[a.0] == Some(step))
+        )
+    };
+
+    let mut found_iv: Option<(usize, Value, Value)> = None;
+    for (iv_next, limit) in candidates {
+        if f.types[iv_next.0] != Type::Int(Bits::B64)
+            || f.types[limit.0] != Type::Int(Bits::B64)
+            || !is_loop_invariant(limit)
+        {
+            continue;
+        }
+        if let Some(pos) = block.params.iter().enumerate().position(|(pos, &p)| {
+            f.types[p.0] == Type::Int(Bits::B64)
+                && back_jump.args[pos] == iv_next
+                && match_add_const(iv_next, p, 1)
+        }) {
+            found_iv = Some((pos, block.params[pos], limit));
+            break;
+        }
+    }
+    let Some((iv_pos, iv_val, limit)) = found_iv else {
+        return false;
+    };
+
+    // Classify every loop parameter.
+    let mut param_kinds = Vec::with_capacity(block.params.len());
+    for (pos, &p) in block.params.iter().enumerate() {
+        if pos == iv_pos {
+            param_kinds.push(SaxpyParamKind::Count);
+        } else if back_jump.args[pos] == p {
+            param_kinds.push(SaxpyParamKind::Invariant);
+        } else if matches!(f.types[p.0], Type::Address | Type::Int(Bits::B64))
+            && match_add_const(back_jump.args[pos], p, 4)
+        {
+            param_kinds.push(SaxpyParamKind::Stride4);
+        } else {
+            return false;
+        }
+    }
+
+    // Require exactly one `Store(F32, ...)` and all other instructions pure.
+    let mut store_info: Option<(Value, Value)> = None;
+    for inst in &block.instructions {
+        match &inst.op {
+            Op::Store {
+                ty: Type::Float(FloatBits::F32),
+                address,
+                value,
+            } => {
+                if store_info.is_some() {
+                    return false;
+                }
+                store_info = Some((*address, *value));
+            }
+            op if is_pure_unrollable(op) => {}
+            _ => return false,
+        }
+    }
+    let Some((c_addr, sum_val)) = store_info else {
+        return false;
+    };
+
+    // Match an f32 element address against our supported forms.
+    let match_f32_elem_addr = |addr: Value| -> Option<SaxpyAddr> {
+        if let Some(pos) = block.params.iter().position(|&p| p == addr)
+            && matches!(param_kinds[pos], SaxpyParamKind::Stride4)
+            && f.types[addr.0] == Type::Address
+        {
+            return Some(SaxpyAddr::ParamPtr(pos));
+        }
+        let (ab, Some(ai)) = defs[addr.0]? else {
+            return None;
+        };
+        if ab != header {
+            return None;
+        }
+        let Op::Binary {
+            op: Binary::Add,
+            a,
+            b,
+            secret: false,
+        } = block.instructions[ai].op
+        else {
+            return None;
+        };
+        let (base, off) = if f.types[a.0] == Type::Address && is_loop_invariant(a) {
+            (a, b)
+        } else if f.types[b.0] == Type::Address && is_loop_invariant(b) {
+            (b, a)
+        } else {
+            return None;
+        };
+        if let Some(off_pos) = block.params.iter().position(|&p| p == off)
+            && matches!(param_kinds[off_pos], SaxpyParamKind::Stride4)
+            && f.types[off.0] == Type::Int(Bits::B64)
+        {
+            return Some(SaxpyAddr::BasePlusParamOff(base, off_pos));
+        }
+        let (ob, Some(oi)) = defs[off.0]? else {
+            return None;
+        };
+        if ob != header {
+            return None;
+        }
+        match block.instructions[oi].op {
+            Op::Binary {
+                op: Binary::ShiftLeft,
+                a: sa,
+                b: sb,
+                secret: false,
+            } if sa == iv_val && consts[sb.0] == Some(2) => Some(SaxpyAddr::BasePlusScaledIv(base)),
+            Op::Binary {
+                op: Binary::Mul,
+                a: ma,
+                b: mb,
+                secret: false,
+            } if (ma == iv_val && consts[mb.0] == Some(4))
+                || (mb == iv_val && consts[ma.0] == Some(4)) =>
+            {
+                Some(SaxpyAddr::BasePlusScaledIv(base))
+            }
+            _ => None,
+        }
+    };
+
+    let Some(c_spec) = match_f32_elem_addr(c_addr) else {
+        return false;
+    };
+
+    let match_c_load = |v: Value| -> bool {
+        let Some((lb, Some(li))) = defs[v.0] else {
+            return false;
+        };
+        if lb != header {
+            return false;
+        }
+        matches!(
+            block.instructions[li].op,
+            Op::Load {
+                ty: Type::Float(FloatBits::F32),
+                address,
+            } if address == c_addr || match_f32_elem_addr(address) == Some(c_spec)
+        )
+    };
+
+    let match_alpha_and_b_load = |x: Value, y: Value| -> Option<(Value, SaxpyAddr)> {
+        let try_pair = |alpha: Value, b_load: Value| -> Option<(Value, SaxpyAddr)> {
+            if f.types[alpha.0] != Type::Float(FloatBits::F32) || !is_loop_invariant(alpha) {
+                return None;
+            }
+            let (lb, Some(li)) = defs[b_load.0]? else {
+                return None;
+            };
+            if lb != header {
+                return None;
+            }
+            let Op::Load {
+                ty: Type::Float(FloatBits::F32),
+                address: b_addr,
+            } = block.instructions[li].op
+            else {
+                return None;
+            };
+            let b_spec = match_f32_elem_addr(b_addr)?;
+            Some((alpha, b_spec))
+        };
+        try_pair(x, y).or_else(|| try_pair(y, x))
+    };
+
+    // Match either `FloatFused(MulAdd, alpha, b_val, c_val)` or
+    // `FloatBinary(Add, c_val, FloatBinary(Mul, alpha, b_val))`.
+    let Some((sb, Some(si))) = defs[sum_val.0] else {
+        return false;
+    };
+    if sb != header {
+        return false;
+    }
+    let (alpha, b_spec, is_fused) = match block.instructions[si].op {
+        Op::FloatFused {
+            op: Fused::MulAdd,
+            a,
+            b,
+            c,
+        } if match_c_load(c) => {
+            let Some((alpha, b_spec)) = match_alpha_and_b_load(a, b) else {
+                return false;
+            };
+            (alpha, b_spec, true)
+        }
+        Op::FloatBinary {
+            op: FloatBinary::Add,
+            a: sum_a,
+            b: sum_b,
+        } => {
+            let match_mul = |v: Value| -> Option<(Value, SaxpyAddr)> {
+                let (mb, Some(mi)) = defs[v.0]? else {
+                    return None;
+                };
+                if mb != header {
+                    return None;
+                }
+                let Op::FloatBinary {
+                    op: FloatBinary::Mul,
+                    a: ma,
+                    b: mb_op,
+                } = block.instructions[mi].op
+                else {
+                    return None;
+                };
+                match_alpha_and_b_load(ma, mb_op)
+            };
+            if match_c_load(sum_a) {
+                let Some((alpha, b_spec)) = match_mul(sum_b) else {
+                    return false;
+                };
+                (alpha, b_spec, false)
+            } else if match_c_load(sum_b) {
+                let Some((alpha, b_spec)) = match_mul(sum_a) else {
+                    return false;
+                };
+                (alpha, b_spec, false)
+            } else {
+                return false;
+            }
+        }
+        _ => return false,
+    };
+
+    // Emit 2x4-wide SIMD SAXPY loop + scalar tail.
+    let vty = Type::Vector(Lane::Float(FloatBits::F32));
+    let u64_ty = Type::Int(Bits::B64);
+    let b8_ty = Type::Int(Bits::B8);
+    let param_types: Vec<Type> = block.params.iter().map(|&p| f.types[p.0]).collect();
+    let fresh = |f: &mut Function, ty: Type| -> Value {
+        let v = Value(f.types.len());
+        f.types.push(ty);
+        v
+    };
+
+    let preheader_idx = f.blocks.len();
+    let check_idx = preheader_idx + 1;
+    let vec_loop_idx = preheader_idx + 2;
+    let vec_done_idx = preheader_idx + 3;
+
+    // 1. Preheader: splat alpha, check `limit <u 8`.
+    let pre_params: Vec<Value> = param_types.iter().map(|&t| fresh(f, t)).collect();
+    let j_init = pre_params[iv_pos];
+    let v_alpha = fresh(f, vty);
+    let eight = fresh(f, u64_ty);
+    let too_small = fresh(f, b8_ty);
+    let preheader = Block {
+        params: pre_params.clone(),
+        instructions: vec![
+            Instruction {
+                results: vec![v_alpha],
+                op: Op::VectorSplat(alpha),
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![eight],
+                op: Op::Constant(Constant::Int(8)),
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![too_small],
+                op: Op::Compare {
+                    op: Compare::LessU,
+                    a: limit,
+                    b: eight,
+                    secret: false,
+                },
+                at: Place::NONE,
+            },
+        ],
+        end: End::Switch {
+            on: too_small,
+            jumps: vec![
+                Jump {
+                    block: check_idx,
+                    args: Vec::new(),
+                },
+                Jump {
+                    block: header,
+                    args: pre_params.clone(),
+                },
+            ],
+        },
+    };
+
+    // 2. Check range: `vec_bound = limit - 8`; if `vec_bound <u j_init`, go to scalar tail.
+    let vec_bound = fresh(f, u64_ty);
+    let past_init = fresh(f, b8_ty);
+    let check_blk = Block {
+        params: Vec::new(),
+        instructions: vec![
+            Instruction {
+                results: vec![vec_bound],
+                op: Op::Binary {
+                    op: Binary::Sub,
+                    a: limit,
+                    b: eight,
+                    secret: false,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![past_init],
+                op: Op::Compare {
+                    op: Compare::LessU,
+                    a: vec_bound,
+                    b: j_init,
+                    secret: false,
+                },
+                at: Place::NONE,
+            },
+        ],
+        end: End::Switch {
+            on: past_init,
+            jumps: vec![
+                Jump {
+                    block: vec_loop_idx,
+                    args: pre_params.clone(),
+                },
+                Jump {
+                    block: header,
+                    args: pre_params,
+                },
+            ],
+        },
+    };
+
+    // 3. Vector loop: process 8 f32 elements per iteration (two 128-bit vectors).
+    let vec_params: Vec<Value> = param_types.iter().map(|&t| fresh(f, t)).collect();
+    let vj = vec_params[iv_pos];
+    let mut vec_insts = Vec::new();
+    let mut emit_addr = |f: &mut Function, spec: SaxpyAddr| -> Value {
+        match spec {
+            SaxpyAddr::ParamPtr(pos) => vec_params[pos],
+            SaxpyAddr::BasePlusParamOff(base, off_pos) => {
+                let addr = fresh(f, Type::Address);
+                vec_insts.push(Instruction {
+                    results: vec![addr],
+                    op: Op::Binary {
+                        op: Binary::Add,
+                        a: base,
+                        b: vec_params[off_pos],
+                        secret: false,
+                    },
+                    at: Place::NONE,
+                });
+                addr
+            }
+            SaxpyAddr::BasePlusScaledIv(base) => {
+                let two = fresh(f, u64_ty);
+                let off = fresh(f, u64_ty);
+                let addr = fresh(f, Type::Address);
+                vec_insts.push(Instruction {
+                    results: vec![two],
+                    op: Op::Constant(Constant::Int(2)),
+                    at: Place::NONE,
+                });
+                vec_insts.push(Instruction {
+                    results: vec![off],
+                    op: Op::Binary {
+                        op: Binary::ShiftLeft,
+                        a: vj,
+                        b: two,
+                        secret: false,
+                    },
+                    at: Place::NONE,
+                });
+                vec_insts.push(Instruction {
+                    results: vec![addr],
+                    op: Op::Binary {
+                        op: Binary::Add,
+                        a: base,
+                        b: off,
+                        secret: false,
+                    },
+                    at: Place::NONE,
+                });
+                addr
+            }
+        }
+    };
+
+    let b_a0 = emit_addr(f, b_spec);
+    let c_a0 = emit_addr(f, c_spec);
+    let sixteen = fresh(f, u64_ty);
+    let b_a1 = fresh(f, Type::Address);
+    let c_a1 = fresh(f, Type::Address);
+    let vb0 = fresh(f, vty);
+    let vc0 = fresh(f, vty);
+    let vb1 = fresh(f, vty);
+    let vc1 = fresh(f, vty);
+    let vs0 = fresh(f, vty);
+    let vs1 = fresh(f, vty);
+
+    vec_insts.push(Instruction {
+        results: vec![sixteen],
+        op: Op::Constant(Constant::Int(16)),
+        at: Place::NONE,
+    });
+    vec_insts.push(Instruction {
+        results: vec![b_a1],
+        op: Op::Binary {
+            op: Binary::Add,
+            a: b_a0,
+            b: sixteen,
+            secret: false,
+        },
+        at: Place::NONE,
+    });
+    vec_insts.push(Instruction {
+        results: vec![c_a1],
+        op: Op::Binary {
+            op: Binary::Add,
+            a: c_a0,
+            b: sixteen,
+            secret: false,
+        },
+        at: Place::NONE,
+    });
+    vec_insts.push(Instruction {
+        results: vec![vb0],
+        op: Op::Load {
+            ty: vty,
+            address: b_a0,
+        },
+        at: Place::NONE,
+    });
+    vec_insts.push(Instruction {
+        results: vec![vc0],
+        op: Op::Load {
+            ty: vty,
+            address: c_a0,
+        },
+        at: Place::NONE,
+    });
+    vec_insts.push(Instruction {
+        results: vec![vb1],
+        op: Op::Load {
+            ty: vty,
+            address: b_a1,
+        },
+        at: Place::NONE,
+    });
+    vec_insts.push(Instruction {
+        results: vec![vc1],
+        op: Op::Load {
+            ty: vty,
+            address: c_a1,
+        },
+        at: Place::NONE,
+    });
+    if is_fused {
+        vec_insts.push(Instruction {
+            results: vec![vs0],
+            op: Op::VectorFloatFused {
+                op: Fused::MulAdd,
+                a: v_alpha,
+                b: vb0,
+                c: vc0,
+            },
+            at: Place::NONE,
+        });
+        vec_insts.push(Instruction {
+            results: vec![vs1],
+            op: Op::VectorFloatFused {
+                op: Fused::MulAdd,
+                a: v_alpha,
+                b: vb1,
+                c: vc1,
+            },
+            at: Place::NONE,
+        });
+    } else {
+        let vp0 = fresh(f, vty);
+        let vp1 = fresh(f, vty);
+        vec_insts.push(Instruction {
+            results: vec![vp0],
+            op: Op::VectorFloatBinary {
+                op: FloatBinary::Mul,
+                a: v_alpha,
+                b: vb0,
+            },
+            at: Place::NONE,
+        });
+        vec_insts.push(Instruction {
+            results: vec![vp1],
+            op: Op::VectorFloatBinary {
+                op: FloatBinary::Mul,
+                a: v_alpha,
+                b: vb1,
+            },
+            at: Place::NONE,
+        });
+        vec_insts.push(Instruction {
+            results: vec![vs0],
+            op: Op::VectorFloatBinary {
+                op: FloatBinary::Add,
+                a: vc0,
+                b: vp0,
+            },
+            at: Place::NONE,
+        });
+        vec_insts.push(Instruction {
+            results: vec![vs1],
+            op: Op::VectorFloatBinary {
+                op: FloatBinary::Add,
+                a: vc1,
+                b: vp1,
+            },
+            at: Place::NONE,
+        });
+    }
+    vec_insts.push(Instruction {
+        results: Vec::new(),
+        op: Op::Store {
+            ty: vty,
+            address: c_a0,
+            value: vs0,
+        },
+        at: Place::NONE,
+    });
+    vec_insts.push(Instruction {
+        results: Vec::new(),
+        op: Op::Store {
+            ty: vty,
+            address: c_a1,
+            value: vs1,
+        },
+        at: Place::NONE,
+    });
+
+    let thirty_two = fresh(f, u64_ty);
+    if param_kinds
+        .iter()
+        .any(|k| matches!(k, SaxpyParamKind::Stride4))
+    {
+        vec_insts.push(Instruction {
+            results: vec![thirty_two],
+            op: Op::Constant(Constant::Int(32)),
+            at: Place::NONE,
+        });
+    }
+
+    let mut next_vec_params = Vec::with_capacity(vec_params.len());
+    for (pos, (&vp, &kind)) in vec_params.iter().zip(&param_kinds).enumerate() {
+        match kind {
+            SaxpyParamKind::Count => {
+                let next = fresh(f, u64_ty);
+                vec_insts.push(Instruction {
+                    results: vec![next],
+                    op: Op::Binary {
+                        op: Binary::Add,
+                        a: vp,
+                        b: eight,
+                        secret: false,
+                    },
+                    at: Place::NONE,
+                });
+                next_vec_params.push(next);
+            }
+            SaxpyParamKind::Stride4 => {
+                let next = fresh(f, param_types[pos]);
+                vec_insts.push(Instruction {
+                    results: vec![next],
+                    op: Op::Binary {
+                        op: Binary::Add,
+                        a: vp,
+                        b: thirty_two,
+                        secret: false,
+                    },
+                    at: Place::NONE,
+                });
+                next_vec_params.push(next);
+            }
+            SaxpyParamKind::Invariant => next_vec_params.push(vp),
+        }
+    }
+    let vj_next = next_vec_params[iv_pos];
+    let vec_past = fresh(f, b8_ty);
+    vec_insts.push(Instruction {
+        results: vec![vec_past],
+        op: Op::Compare {
+            op: Compare::LessU,
+            a: vec_bound,
+            b: vj_next,
+            secret: false,
+        },
+        at: Place::NONE,
+    });
+    let vec_loop = Block {
+        params: vec_params,
+        instructions: vec_insts,
+        end: End::Switch {
+            on: vec_past,
+            jumps: vec![
+                Jump {
+                    block: vec_loop_idx,
+                    args: next_vec_params.clone(),
+                },
+                Jump {
+                    block: vec_done_idx,
+                    args: next_vec_params,
+                },
+            ],
+        },
+    };
+
+    // 4. Done block: if `dj <u limit`, enter scalar tail `header(done_params)`; else exit.
+    let done_params: Vec<Value> = param_types.iter().map(|&t| fresh(f, t)).collect();
+    let dj = done_params[iv_pos];
+    let has_tail = fresh(f, b8_ty);
+    let vec_done = Block {
+        params: done_params.clone(),
+        instructions: vec![Instruction {
+            results: vec![has_tail],
+            op: Op::Compare {
+                op: Compare::LessU,
+                a: dj,
+                b: limit,
+                secret: false,
+            },
+            at: Place::NONE,
+        }],
+        end: End::Switch {
+            on: has_tail,
+            jumps: vec![
+                Jump {
+                    block: exit_block,
+                    args: Vec::new(),
+                },
+                Jump {
+                    block: header,
+                    args: done_params,
+                },
+            ],
+        },
+    };
+
+    f.blocks.push(preheader);
+    f.blocks.push(check_blk);
+    f.blocks.push(vec_loop);
+    f.blocks.push(vec_done);
+
+    redirect_outside_preds(f, ctx, header, &[header], preheader_idx);
+    true
 }
 
 /// Describes one vectorized counting accumulator in a SIMD byte loop.

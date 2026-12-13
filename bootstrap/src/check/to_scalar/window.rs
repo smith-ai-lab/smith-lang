@@ -509,6 +509,18 @@ impl<'a> Lowering<'a> {
 
         let (val_ty, val_scalars) = self.expr(out, &call.args[0].value, env);
         let mesh_id = match &val_ty {
+            Ty::Array(_, n) if *n > 0 && self.is_boxed_array(&val_ty) && val_scalars.len() == 1 => {
+                let v_count = *n as u32;
+                let byte_len = (*n) * u64::from(v_stride);
+                let blen = out.int(form::Bits::B64, i128::from(byte_len));
+                let vc = out.int(form::Bits::B32, i128::from(v_count));
+                self.call_runtime(
+                    out,
+                    Runtime::WindowUploadMesh,
+                    vec![val_scalars[0], blen, vc],
+                    vec![form::Type::Int(form::Bits::B64)],
+                )[0]
+            }
             Ty::Array(_, n)
                 if *n > 0 && val_scalars.len() == (*n as usize) * scalars_per_vertex =>
             {

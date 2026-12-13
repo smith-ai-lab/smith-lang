@@ -43,10 +43,19 @@ impl<'a> Lowering<'a> {
         if let Ty::Array(of, n) = &ty
             && as_list(&ty, param)
         {
-            // An array is a list of its size once its elements are in the frame.
+            // An array is a list of its size once its elements are in memory.
             let Ty::List(wanted) = param else {
                 unreachable!("checked")
             };
+            let size = out.int(form::Bits::B64, i128::from(*n));
+            let zero = out.int(form::Bits::B64, 0);
+            if self.is_boxed_array(&ty) {
+                if self.scalars(&of[0]) == self.scalars(&wanted[0]) {
+                    return vec![values[0], size, zero];
+                }
+                let ptr = self.widen_boxed_array(out, &of[0], &wanted[0], *n, values[0]);
+                return vec![ptr, size, zero];
+            }
             // The elements are given in the size the list's are, a range that is
             // wider than the array's holding the same numbers.
             if let (Ty::Int(from), Ty::Int(to)) = (&of[0], &wanted[0])
@@ -59,8 +68,6 @@ impl<'a> Lowering<'a> {
                     .collect();
             }
             let (frame, ..) = self.written_to_frame(out, &wanted[0], *n, &values);
-            let size = out.int(form::Bits::B64, i128::from(*n));
-            let zero = out.int(form::Bits::B64, 0);
             return vec![frame, size, zero];
         }
         if as_list(&ty, param) {
@@ -82,12 +89,20 @@ impl<'a> Lowering<'a> {
         to: &Ty,
         values: Vec<form::Value>,
     ) -> Vec<form::Value> {
-        if from == to || self.scalars(from) == self.scalars(to) {
+        if from == to {
             return values;
         }
         match (from, to) {
-            (Ty::Int(a), Ty::Int(b)) if b.wide() => self.wide_from(out, *a, &values),
-            (Ty::Int(a), Ty::Int(b)) => vec![out.resize(a.signed(), values[0], bits_of(*b))],
+            (Ty::Int(a), Ty::Int(b)) => {
+                if self.scalars(from) == self.scalars(to) {
+                    return values;
+                }
+                if b.wide() {
+                    self.wide_from(out, *a, &values)
+                } else {
+                    vec![out.resize(a.signed(), values[0], bits_of(*b))]
+                }
+            }
             (Ty::Tuple(a), Ty::Tuple(b)) if a.len() == b.len() => {
                 let mut at = 0;
                 let mut widened = Vec::new();
@@ -149,6 +164,12 @@ impl<'a> Lowering<'a> {
                 out.join(&out_types, ends)
             }
             (Ty::Array(a, n), Ty::Array(b, m)) if n == m => {
+                if self.is_boxed_array(from) {
+                    if self.scalars(&a[0]) == self.scalars(&b[0]) {
+                        return values;
+                    }
+                    return vec![self.widen_boxed_array(out, &a[0], &b[0], *n, values[0])];
+                }
                 let step = self.size(&a[0]);
                 let mut widened = Vec::new();
                 for i in 0..(*n as usize) {
@@ -157,8 +178,100 @@ impl<'a> Lowering<'a> {
                 }
                 widened
             }
+            (Ty::Matrix(a, sa), Ty::Matrix(b, sb)) if sa == sb => {
+                let total: u64 = sa.iter().product();
+                if self.is_boxed_array(from) {
+                    if self.scalars(&a[0]) == self.scalars(&b[0]) {
+                        return values;
+                    }
+                    return vec![self.widen_boxed_array(out, &a[0], &b[0], total, values[0])];
+                }
+                let step = self.size(&a[0]);
+                let mut widened = Vec::new();
+                for i in 0..(total as usize) {
+                    let slice = values[i * step..(i + 1) * step].to_vec();
+                    widened.extend(self.widen_passed(out, &a[0], &b[0], slice));
+                }
+                widened
+            }
             _ => values,
         }
+    }
+
+    /// Allocates a new boxed array buffer and widens `n` elements from `from_elem`
+    /// to `to_elem` in a tight loop.
+    pub(super) fn widen_boxed_array(
+        &mut self,
+        out: &mut Out<'a>,
+        from_elem: &Ty,
+        to_elem: &Ty,
+        n: u64,
+        src_ptr: form::Value,
+    ) -> form::Value {
+        let from_kinds = self.scalars(from_elem);
+        let (from_places, from_stride) = form::element(&from_kinds);
+        let from_layout: Vec<(form::Type, u64)> = from_kinds.into_iter().zip(from_places).collect();
+        let (dst_ptr, dst_layout, dst_stride) = self.alloc_boxed_array(out, to_elem, n);
+
+        let start = out.int(form::Bits::B64, 0);
+        let limit = out.int(form::Bits::B64, i128::from(n));
+        let header = out.new_block();
+        let idx = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[header].params = vec![idx];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: header,
+            args: vec![start],
+        });
+
+        out.current = header;
+        let cond = out.compare(form::Compare::LessU, idx, limit);
+        let exit = out.new_block();
+        let body = out.new_block();
+        out.blocks[header].end = form::End::Switch {
+            on: cond,
+            jumps: vec![
+                form::Jump {
+                    block: exit,
+                    args: Vec::new(),
+                },
+                form::Jump {
+                    block: body,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = body;
+        let f_stride = out.int(form::Bits::B64, i128::from(from_stride));
+        let f_off = out.binary(form::Binary::Mul, idx, f_stride);
+        let f_addr = out.binary(form::Binary::Add, src_ptr, f_off);
+        let loaded = self.load(out, f_addr, &from_layout);
+        let widened = self.widen_passed(out, from_elem, to_elem, loaded);
+
+        let d_stride = out.int(form::Bits::B64, i128::from(dst_stride));
+        let d_off = out.binary(form::Binary::Mul, idx, d_stride);
+        let d_addr = out.binary(form::Binary::Add, dst_ptr, d_off);
+        for (val, (ty, place)) in widened.into_iter().zip(&dst_layout) {
+            let to = out.moved(d_addr, *place);
+            out.emit(
+                form::Op::Store {
+                    ty: *ty,
+                    address: to,
+                    value: val,
+                },
+                Vec::new(),
+            );
+        }
+
+        let one = out.int(form::Bits::B64, 1);
+        let next = out.binary(form::Binary::Add, idx, one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: header,
+            args: vec![next],
+        });
+
+        out.current = exit;
+        dst_ptr
     }
 
     /// Lowers `utf8(bytes)`: the text is the address and the size the bytes
@@ -204,7 +317,9 @@ impl<'a> Lowering<'a> {
     /// The types of the scalars of each element of a list of the type.
     pub(super) fn element(&self, list: &Ty) -> Vec<form::Type> {
         match list {
-            Ty::List(of) | Ty::Slice(of) => self.scalars(&of[0]),
+            Ty::List(of) | Ty::Slice(of) | Ty::Array(of, _) | Ty::Matrix(of, _) => {
+                self.scalars(&of[0])
+            }
             Ty::Struct(s, args)
                 if self.typed.defs.secret == Some(*s)
                     && let Some(Ty::Slice(of)) = args.first() =>
@@ -431,6 +546,16 @@ impl<'a> Lowering<'a> {
             Some(s) => Ty::Struct(s, vec![element.clone()]),
             None => element.clone(),
         };
+        if self.is_boxed_array(&array) {
+            let kinds = self.scalars(element);
+            let (places, stride) = form::element(&kinds);
+            let scalars: Vec<(form::Type, u64)> = kinds.into_iter().zip(places).collect();
+            let address = match self.constant_index(&array, index, env) {
+                Some(at) => out.moved(values[0], at as u64 * stride),
+                None => self.element_address(out, values[0], stride, (&array, index), env),
+            };
+            return (result_ty, self.load(out, address, &scalars));
+        }
         if let Some(at) = self.constant_index(&array, index, env) {
             let from = at * size;
             return (result_ty, values[from..from + size].to_vec());
@@ -695,7 +820,27 @@ impl<'a> Lowering<'a> {
         env: &[Ty],
     ) -> (Ty, Vec<form::Value>) {
         let ty = self.typed.type_of(expr, env);
-        if let Ty::Array(element, _) = &ty {
+        if let Ty::Array(element, n) = &ty {
+            if self.is_boxed_array(&ty) {
+                let (ptr, scalars, stride) = self.alloc_boxed_array(out, &element[0], *n);
+                for (k, item) in items.iter().enumerate() {
+                    let (item_ty, held) = self.expr(out, item, env);
+                    let held = self.held_as(out, &item_ty, &element[0], held);
+                    let base = out.moved(ptr, k as u64 * stride);
+                    for (val, (sty, place)) in held.into_iter().zip(&scalars) {
+                        let to = out.moved(base, *place);
+                        out.emit(
+                            form::Op::Store {
+                                ty: *sty,
+                                address: to,
+                                value: val,
+                            },
+                            Vec::new(),
+                        );
+                    }
+                }
+                return (ty, vec![ptr]);
+            }
             // An item is typed by what it is written as, and the array by the
             // range of all its items, so an item is held as an element is.
             let mut values = Vec::new();
@@ -706,6 +851,45 @@ impl<'a> Lowering<'a> {
             return (ty, values);
         }
         if matches!(ty, Ty::Matrix(..)) {
+            if self.is_boxed_array(&ty) {
+                let (element, total) = ty.elements().expect("checked");
+                let (ptr, scalars, stride) = self.alloc_boxed_array(out, element, total);
+                let row_elems = if items.is_empty() {
+                    0
+                } else {
+                    total / items.len() as u64
+                };
+                let row_bytes = row_elems * stride;
+                for (r, item) in items.iter().enumerate() {
+                    let (item_ty, held) = self.expr(out, item, env);
+                    let dst = out.moved(ptr, r as u64 * row_bytes);
+                    if self.is_boxed_array(&item_ty) {
+                        let len = out.int(form::Bits::B64, i128::from(row_bytes));
+                        let _ = self.call_runtime(
+                            out,
+                            Runtime::Copy,
+                            vec![dst, held[0], len],
+                            Vec::new(),
+                        );
+                    } else {
+                        for (k, elem_vals) in held.chunks(scalars.len().max(1)).enumerate() {
+                            let base = out.moved(dst, k as u64 * stride);
+                            for (&val, (sty, place)) in elem_vals.iter().zip(&scalars) {
+                                let to = out.moved(base, *place);
+                                out.emit(
+                                    form::Op::Store {
+                                        ty: *sty,
+                                        address: to,
+                                        value: val,
+                                    },
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                    }
+                }
+                return (ty, vec![ptr]);
+            }
             let mut values = Vec::new();
             for item in items {
                 let (_, held) = self.expr(out, item, env);

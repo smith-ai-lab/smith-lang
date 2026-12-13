@@ -135,6 +135,22 @@ Workloads:
 | `pc_settle` | `c_o3` | 0.139 | - | 768 KB | 20,520 B |
 
 Notes:
-- On hosts where a GPU runtime library (`libvulkan.so.1` on Linux or Metal on macOS) is detected, `smith_gpu` executes via `smith run` so the GPU runtime attaches on `GPU_FD`; its Peak RSS therefore includes the `smith` compiler and runtime host process, whereas `smith_cpu` and `c_o3` run standalone binaries. On this headless Linux VM without a hardware GPU, `smith_gpu` falls back to CPU execution.
+- On hosts where a GPU runtime library (`libvulkan.so.1` on Linux or Metal on macOS) is detected, `smith_gpu` executes via `smith run` so the GPU runtime attaches on `GPU_FD`; its Peak RSS therefore includes the `smith` compiler and runtime host process, whereas `smith_cpu` and `c_o3` run standalone binaries. On this headless Linux VM without a hardware GPU, `smith_gpu` runs via the host's software/CPU fallback path.
 
+### After CPU tensor loops, boxed large arrays, and 2×4-wide SIMD SAXPY (`to_scalar`, `scalar/unroll.rs`)
 
+Measured on 2026-12-13 on the same machine (Linux 6.18.57 `x86_64`, 2 vCPUs `Intel(R) Xeon(R) CPU @ 2.30GHz`, 7.8 GiB RAM) with `sh measure/ml/run.sh` (`gcc 13.3.0 -O3 -march=native`):
+
+| Benchmark | Backend | ms / step (before → after) | GFLOP / s (before → after) | Peak RSS | Executable size (before → after) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `gemm_f32` | `smith_cpu` | 6.450 → 0.550 (11.7× faster) | 0.65 → 7.63 | 1.38 MB (1,408 KB) | 3,414,686 B → 21,498 B (-99.4%) |
+| `gemm_f32` | `smith_gpu` | 8.400 → 20.800 | 0.50 → 0.20 | 68.27 MB (69,908 KB) | 3,423,223 B → 29,991 B (-99.1%) |
+| `gemm_f32` | `c_o3` | 0.160 | 26.25 | 768 KB | 16,184 B |
+| `gemm_f16` | `smith_gpu` | 155.450 → 1.150 (135× faster) | 0.03 → 3.65 | 14.05 MB (14,384 KB) | 10,669,574 B → 23,346 B (-99.8%) |
+| `gemm_f16` | `c_o3` | 0.387 | 10.83 | 768 KB | 16,328 B |
+| `transformer_titans` | `smith_cpu` | 1.075 → 1.055 | - | < 1 MB (0 KB) | 119,005 B → 121,634 B |
+| `transformer_titans` | `smith_gpu` | 3.750 → 3.950 | - | 107.77 MB (110,356 KB) | 137,532 B → 139,951 B |
+| `transformer_titans` | `c_o3` | 0.001 | - | 640 KB | 37,424 B |
+| `pc_settle` | `smith_cpu` | 22.940 → 0.560 (41.0× faster) | - | 1.25 MB (1,280 KB) | 1,696,536 B → 80,507 B (-95.3%) |
+| `pc_settle` | `smith_gpu` | 23.480 → 0.540 (43.5× faster) | - | 26.90 MB (27,544 KB) | 1,696,536 B → 80,507 B (-95.3%) |
+| `pc_settle` | `c_o3` | 0.130 | - | 768 KB | 20,520 B |

@@ -53,19 +53,30 @@ impl<'a> Lowering<'a> {
             .zip(sizes)
             .map(|((name, _), n)| (name.as_str(), n))
             .collect();
-        let kinds = self.scalars(element);
-        let (places, stride) = form::element(&kinds);
-        let frame = out.emit(
-            form::Op::Frame {
-                bytes: size * stride,
-            },
-            vec![form::Type::Address],
-        )[0];
-        let home = Home {
-            frame,
-            scalars: kinds.into_iter().zip(places).collect(),
-            stride,
-            size,
+        let boxed = self.is_boxed_array(&ty);
+        let home = if boxed {
+            let (frame, scalars, stride) = self.alloc_boxed_array(out, element, size);
+            Home {
+                frame,
+                scalars,
+                stride,
+                size,
+            }
+        } else {
+            let kinds = self.scalars(element);
+            let (places, stride) = form::element(&kinds);
+            let frame = out.emit(
+                form::Op::Frame {
+                    bytes: size * stride,
+                },
+                vec![form::Type::Address],
+            )[0];
+            Home {
+                frame,
+                scalars: kinds.into_iter().zip(places).collect(),
+                stride,
+                size,
+            }
         };
         if let Some(ref spec) = extracted_spec
             && let Some((kernel_id, datum_idx)) = self.embed_gpu_kernel_blob(spec)
@@ -81,12 +92,23 @@ impl<'a> Lowering<'a> {
             let out_bytes = u64::from(spec.output.len) * elem_stride;
             let needs_narrow = !is_resident && home.stride != elem_stride;
             let recv_frame = if needs_narrow {
-                out.emit(
-                    form::Op::Frame {
-                        bytes: out_bytes.max(8),
-                    },
-                    vec![form::Type::Address],
-                )[0]
+                if boxed {
+                    let bytes = out.int(form::Bits::B64, i128::from(out_bytes.max(8)));
+                    out.emit(
+                        form::Op::System {
+                            call: form::System::Allocate,
+                            args: vec![bytes],
+                        },
+                        vec![form::Type::Address],
+                    )[0]
+                } else {
+                    out.emit(
+                        form::Op::Frame {
+                            bytes: out_bytes.max(8),
+                        },
+                        vec![form::Type::Address],
+                    )[0]
+                }
             } else {
                 home.frame
             };
@@ -119,31 +141,41 @@ impl<'a> Lowering<'a> {
 
             if is_resident {
                 let gpu_blk = out.new_block();
-                let mut done_params = Vec::with_capacity((size as usize) * home.scalars.len());
-                for _ in 0..size {
-                    for &(sty, _) in &home.scalars {
-                        done_params.push(out.fresh(sty));
+                let done_params = if boxed {
+                    vec![out.fresh(form::Type::Address)]
+                } else {
+                    let mut params = Vec::with_capacity((size as usize) * home.scalars.len());
+                    for _ in 0..size {
+                        for &(sty, _) in &home.scalars {
+                            params.push(out.fresh(sty));
+                        }
                     }
-                }
+                    params
+                };
                 out.blocks[done_blk].params = done_params.clone();
                 out.switch_to(ok, vec![cpu_blk, gpu_blk]);
 
                 out.current = gpu_blk;
-                let mut gpu_zeros = Vec::with_capacity(done_params.len());
-                for _ in 0..size {
-                    for &(sty, _) in &home.scalars {
-                        let z = match sty {
-                            form::Type::Int(bits) => out.int(bits, 0),
-                            form::Type::Float(bits) => out.float(bits, 0),
-                            form::Type::Address => out.constant(form::Constant::Null, sty),
-                            form::Type::Vector(_) => unreachable!("scalar element"),
-                        };
-                        gpu_zeros.push(z);
+                let gpu_args = if boxed {
+                    vec![home.frame]
+                } else {
+                    let mut gpu_zeros = Vec::with_capacity(done_params.len());
+                    for _ in 0..size {
+                        for &(sty, _) in &home.scalars {
+                            let z = match sty {
+                                form::Type::Int(bits) => out.int(bits, 0),
+                                form::Type::Float(bits) => out.float(bits, 0),
+                                form::Type::Address => out.constant(form::Constant::Null, sty),
+                                form::Type::Vector(_) => unreachable!("scalar element"),
+                            };
+                            gpu_zeros.push(z);
+                        }
                     }
-                }
+                    gpu_zeros
+                };
                 out.blocks[out.current].end = form::End::Jump(form::Jump {
                     block: done_blk,
-                    args: gpu_zeros,
+                    args: gpu_args,
                 });
 
                 out.current = cpu_blk;
@@ -153,7 +185,11 @@ impl<'a> Lowering<'a> {
                 self.round(out, &f.round, Some((&home, element, &indices)), env);
                 self.in_device = saved_in_device;
                 self.gpu_kernels = saved_kernels;
-                let cpu_vals = out.load_array(&home);
+                let cpu_vals = if boxed {
+                    vec![home.frame]
+                } else {
+                    out.load_array(&home)
+                };
                 out.blocks[out.current].end = form::End::Jump(form::Jump {
                     block: done_blk,
                     args: cpu_vals,
@@ -172,27 +208,41 @@ impl<'a> Lowering<'a> {
                 out.current = gpu_blk;
                 let want_ty = spec.output.element.scalar_type();
                 if let Some(&(dst_ty, dst_place)) = home.scalars.first() {
-                    for k in 0..size {
-                        let src_addr = out.moved(recv_frame, k * elem_stride);
-                        let mut loaded = out.emit(
-                            form::Op::Load {
-                                ty: want_ty,
-                                address: src_addr,
-                            },
-                            vec![want_ty],
-                        )[0];
-                        if dst_ty != want_ty {
-                            loaded = out.emit(form::Op::Narrow(loaded), vec![dst_ty])[0];
-                        }
-                        let dst_addr = out.moved(home.frame, k * home.stride + dst_place);
-                        out.emit(
-                            form::Op::Store {
-                                ty: dst_ty,
-                                address: dst_addr,
-                                value: loaded,
-                            },
-                            Vec::new(),
+                    if boxed {
+                        Self::copy_gpu_narrow_loop(
+                            out,
+                            recv_frame,
+                            home.frame,
+                            size,
+                            elem_stride,
+                            want_ty,
+                            dst_ty,
+                            home.stride,
+                            dst_place,
                         );
+                    } else {
+                        for k in 0..size {
+                            let src_addr = out.moved(recv_frame, k * elem_stride);
+                            let mut loaded = out.emit(
+                                form::Op::Load {
+                                    ty: want_ty,
+                                    address: src_addr,
+                                },
+                                vec![want_ty],
+                            )[0];
+                            if dst_ty != want_ty {
+                                loaded = out.emit(form::Op::Narrow(loaded), vec![dst_ty])[0];
+                            }
+                            let dst_addr = out.moved(home.frame, k * home.stride + dst_place);
+                            out.emit(
+                                form::Op::Store {
+                                    ty: dst_ty,
+                                    address: dst_addr,
+                                    value: loaded,
+                                },
+                                Vec::new(),
+                            );
+                        }
                     }
                 }
                 out.blocks[out.current].end = form::End::Jump(form::Jump {
@@ -207,7 +257,7 @@ impl<'a> Lowering<'a> {
             let saved_in_device = self.in_device;
             let saved_kernels = self.gpu_kernels.take();
             self.in_device = 0;
-            self.round(out, &f.round, Some((&home, element, &indices)), env);
+            self.lower_for_cpu(out, f, &home, element, &indices, boxed, env);
             self.in_device = saved_in_device;
             self.gpu_kernels = saved_kernels;
             out.blocks[out.current].end = form::End::Jump(form::Jump {
@@ -215,10 +265,386 @@ impl<'a> Lowering<'a> {
                 args: Vec::new(),
             });
             out.current = done_blk;
-            return (ty.clone(), out.load_array(&home));
+            return (
+                ty.clone(),
+                if boxed {
+                    vec![home.frame]
+                } else {
+                    out.load_array(&home)
+                },
+            );
         }
-        self.round(out, &f.round, Some((&home, element, &indices)), env);
-        (ty.clone(), out.load_array(&home))
+        self.lower_for_cpu(out, f, &home, element, &indices, boxed, env);
+        (
+            ty.clone(),
+            if boxed {
+                vec![home.frame]
+            } else {
+                out.load_array(&home)
+            },
+        )
+    }
+
+    /// Lowers a `for` comprehension on CPU, recognizing 2D float GEMM
+    /// contractions (`for i, j { sum(for k { a[i, k] * b[k, j] }) }`) into
+    /// cache-friendly `ikj` nested loops with contiguous inner-loop strides
+    /// so target backends can vectorize the inner SAXPY loop.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_for_cpu(
+        &mut self,
+        out: &mut Out<'a>,
+        f: &'a For,
+        home: &Home,
+        element: &Ty,
+        indices: &[(&str, u64)],
+        boxed: bool,
+        env: &[Ty],
+    ) {
+        if boxed && self.try_lower_cpu_gemm(out, f, home, element, indices, env) {
+            return;
+        }
+        self.round(out, &f.round, Some((home, element, indices)), env);
+    }
+
+    fn try_lower_cpu_gemm(
+        &mut self,
+        out: &mut Out<'a>,
+        f: &'a For,
+        home: &Home,
+        element: &Ty,
+        indices: &[(&str, u64)],
+        env: &[Ty],
+    ) -> bool {
+        let Ty::Float(fsize) = *element else {
+            return false;
+        };
+        let [(i_name, m), (j_name, n)] = *indices else {
+            return false;
+        };
+        if m == 0 || n == 0 || i_name == j_name || f.round.body.len() != 1 {
+            return false;
+        }
+        let Stmt::Expr(Expr::Call(sum_call)) = &f.round.body[0] else {
+            return false;
+        };
+        if sum_call.callee != "sum"
+            || sum_call.qualifier.is_some()
+            || sum_call.through.is_some()
+            || sum_call.args.len() != 1
+        {
+            return false;
+        }
+        let arg_expr = &sum_call.args[0].value;
+        let Expr::For(inner_f) = arg_expr else {
+            return false;
+        };
+        if inner_f.indices.len() != 1 || inner_f.round.body.len() != 1 {
+            return false;
+        }
+        let k_name = inner_f.indices[0].0.as_str();
+        if k_name == i_name || k_name == j_name {
+            return false;
+        }
+        let Some((_, k)) = self.typed.type_of(arg_expr, env).elements() else {
+            return false;
+        };
+        if k == 0 {
+            return false;
+        }
+        let Stmt::Expr(Expr::Arith {
+            op: ArithOp::Mul,
+            left,
+            right,
+            ..
+        }) = &inner_f.round.body[0]
+        else {
+            return false;
+        };
+
+        let lookup_mat = |name: &str, want_shape: [u64; 2]| -> Option<form::Value> {
+            if out.gpu_handles.contains_key(name) {
+                return None;
+            }
+            let at = out.find(name)?;
+            let bound = &out.names()[at];
+            let Ty::Matrix(of, shape) = &bound.ty else {
+                return None;
+            };
+            if of[0] != *element || shape.as_slice() != want_shape {
+                return None;
+            }
+            if let Some(ref h) = bound.home {
+                Some(h.frame)
+            } else if self.is_boxed_array(&bound.ty) && bound.values.len() == 1 {
+                Some(bound.values[0])
+            } else {
+                None
+            }
+        };
+
+        let match_a = |expr: &Expr| -> Option<(form::Value, bool)> {
+            let (name, idxs) = Self::extract_indexed_names(expr)?;
+            match idxs.as_slice() {
+                [x0, x1] if *x0 == i_name && *x1 == k_name => {
+                    Some((lookup_mat(name, [m, k])?, false))
+                }
+                [x0, x1] if *x0 == k_name && *x1 == i_name => {
+                    Some((lookup_mat(name, [k, m])?, true))
+                }
+                _ => None,
+            }
+        };
+
+        let match_b = |expr: &Expr| -> Option<form::Value> {
+            let (name, idxs) = Self::extract_indexed_names(expr)?;
+            match idxs.as_slice() {
+                [x0, x1] if *x0 == k_name && *x1 == j_name => lookup_mat(name, [k, n]),
+                _ => None,
+            }
+        };
+
+        let ((a_ptr, a_trans), b_ptr) = if let (Some(a), Some(b)) = (match_a(left), match_b(right))
+        {
+            (a, b)
+        } else if let (Some(a), Some(b)) = (match_a(right), match_b(left)) {
+            (a, b)
+        } else {
+            return false;
+        };
+
+        let fbits = float_bits(fsize);
+        let fty = form::Type::Float(fbits);
+        let stride = home.stride;
+        let zero_f = match fbits {
+            form::FloatBits::F32 => {
+                out.constant(form::Constant::Float(0.0f32.to_bits() as u64), fty)
+            }
+            form::FloatBits::F64 => out.constant(form::Constant::Float(0.0f64.to_bits()), fty),
+        };
+        let c_ptr = home.frame;
+
+        // Outer loop: i in 0..m
+        let zero64 = out.int(form::Bits::B64, 0);
+        let m_lim = out.int(form::Bits::B64, i128::from(m));
+        let i_head = out.new_block();
+        let i_var = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[i_head].params = vec![i_var];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: i_head,
+            args: vec![zero64],
+        });
+
+        out.current = i_head;
+        let i_cond = out.compare(form::Compare::LessU, i_var, m_lim);
+        let i_exit = out.new_block();
+        let i_body = out.new_block();
+        out.blocks[i_head].end = form::End::Switch {
+            on: i_cond,
+            jumps: vec![
+                form::Jump {
+                    block: i_exit,
+                    args: Vec::new(),
+                },
+                form::Jump {
+                    block: i_body,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = i_body;
+        let row_bytes = out.int(form::Bits::B64, i128::from(n * stride));
+        let c_row_off = out.binary(form::Binary::Mul, i_var, row_bytes);
+        let c_row = out.binary(form::Binary::Add, c_ptr, c_row_off);
+
+        // Zero-initialize c[i, 0..n]
+        let z_head = out.new_block();
+        let z_j = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[z_head].params = vec![z_j];
+        let z_start = out.int(form::Bits::B64, 0);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: z_head,
+            args: vec![z_start],
+        });
+
+        out.current = z_head;
+        let n_lim = out.int(form::Bits::B64, i128::from(n));
+        let z_cond = out.compare(form::Compare::LessU, z_j, n_lim);
+        let z_exit = out.new_block();
+        let z_body = out.new_block();
+        out.blocks[z_head].end = form::End::Switch {
+            on: z_cond,
+            jumps: vec![
+                form::Jump {
+                    block: z_exit,
+                    args: Vec::new(),
+                },
+                form::Jump {
+                    block: z_body,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = z_body;
+        let stride_val = out.int(form::Bits::B64, i128::from(stride));
+        let z_off = out.binary(form::Binary::Mul, z_j, stride_val);
+        let z_addr = out.binary(form::Binary::Add, c_row, z_off);
+        out.emit(
+            form::Op::Store {
+                ty: fty,
+                address: z_addr,
+                value: zero_f,
+            },
+            Vec::new(),
+        );
+        let one64 = out.int(form::Bits::B64, 1);
+        let z_next = out.binary(form::Binary::Add, z_j, one64);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: z_head,
+            args: vec![z_next],
+        });
+
+        // Middle loop: k in 0..K
+        out.current = z_exit;
+        let k_head = out.new_block();
+        let k_var = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[k_head].params = vec![k_var];
+        let k_start = out.int(form::Bits::B64, 0);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: k_head,
+            args: vec![k_start],
+        });
+
+        out.current = k_head;
+        let k_lim = out.int(form::Bits::B64, i128::from(k));
+        let k_cond = out.compare(form::Compare::LessU, k_var, k_lim);
+        let k_exit = out.new_block();
+        let k_body = out.new_block();
+        out.blocks[k_head].end = form::End::Switch {
+            on: k_cond,
+            jumps: vec![
+                form::Jump {
+                    block: k_exit,
+                    args: Vec::new(),
+                },
+                form::Jump {
+                    block: k_body,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = k_body;
+        let a_idx = if a_trans {
+            let m_c = out.int(form::Bits::B64, i128::from(m));
+            let km = out.binary(form::Binary::Mul, k_var, m_c);
+            out.binary(form::Binary::Add, km, i_var)
+        } else {
+            let k_c = out.int(form::Bits::B64, i128::from(k));
+            let ik = out.binary(form::Binary::Mul, i_var, k_c);
+            out.binary(form::Binary::Add, ik, k_var)
+        };
+        let a_stride = out.int(form::Bits::B64, i128::from(stride));
+        let a_off = out.binary(form::Binary::Mul, a_idx, a_stride);
+        let a_addr = out.binary(form::Binary::Add, a_ptr, a_off);
+        let a_ik = out.emit(
+            form::Op::Load {
+                ty: fty,
+                address: a_addr,
+            },
+            vec![fty],
+        )[0];
+
+        let b_row_bytes = out.int(form::Bits::B64, i128::from(n * stride));
+        let b_row_off = out.binary(form::Binary::Mul, k_var, b_row_bytes);
+        let b_row = out.binary(form::Binary::Add, b_ptr, b_row_off);
+
+        // Inner loop: j in 0..n (contiguous SAXPY: c_row[j] += a_ik * b_row[j])
+        let j_head = out.new_block();
+        let j_var = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[j_head].params = vec![j_var];
+        let j_start = out.int(form::Bits::B64, 0);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: j_head,
+            args: vec![j_start],
+        });
+
+        out.current = j_head;
+        let j_lim = out.int(form::Bits::B64, i128::from(n));
+        let j_cond = out.compare(form::Compare::LessU, j_var, j_lim);
+        let j_exit = out.new_block();
+        let j_body = out.new_block();
+        out.blocks[j_head].end = form::End::Switch {
+            on: j_cond,
+            jumps: vec![
+                form::Jump {
+                    block: j_exit,
+                    args: Vec::new(),
+                },
+                form::Jump {
+                    block: j_body,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = j_body;
+        let j_stride = out.int(form::Bits::B64, i128::from(stride));
+        let j_off = out.binary(form::Binary::Mul, j_var, j_stride);
+        let b_addr = out.binary(form::Binary::Add, b_row, j_off);
+        let b_kj = out.emit(
+            form::Op::Load {
+                ty: fty,
+                address: b_addr,
+            },
+            vec![fty],
+        )[0];
+        let c_addr = out.binary(form::Binary::Add, c_row, j_off);
+        let c_ij = out.emit(
+            form::Op::Load {
+                ty: fty,
+                address: c_addr,
+            },
+            vec![fty],
+        )[0];
+        let prod = out.float_binary(form::FloatBinary::Mul, a_ik, b_kj);
+        let sum = out.float_binary(form::FloatBinary::Add, c_ij, prod);
+        out.emit(
+            form::Op::Store {
+                ty: fty,
+                address: c_addr,
+                value: sum,
+            },
+            Vec::new(),
+        );
+        let j_one = out.int(form::Bits::B64, 1);
+        let j_next = out.binary(form::Binary::Add, j_var, j_one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: j_head,
+            args: vec![j_next],
+        });
+
+        // Next k
+        out.current = j_exit;
+        let k_one = out.int(form::Bits::B64, 1);
+        let k_next = out.binary(form::Binary::Add, k_var, k_one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: k_head,
+            args: vec![k_next],
+        });
+
+        // Next i
+        out.current = k_exit;
+        let i_one = out.int(form::Bits::B64, 1);
+        let i_next = out.binary(form::Binary::Add, i_var, i_one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: i_head,
+            args: vec![i_next],
+        });
+
+        out.current = i_exit;
+        true
     }
 
     /// Defines each index of a `for` on the round whose counter is the place
@@ -300,8 +726,8 @@ impl<'a> Lowering<'a> {
         } else {
             ReductionKind::Sum
         };
-        if self.in_gpu_kernel
-            && let Some(res) = self.kernel_reduction_loop(out, &call.args[0].value, kind, env)
+        if (self.in_gpu_kernel || self.in_device == 0)
+            && let Some(res) = self.reduction_loop(out, &call.args[0].value, kind, env)
         {
             return res;
         }
@@ -392,51 +818,66 @@ impl<'a> Lowering<'a> {
             let saved_in_device = self.in_device;
             let saved_kernels = self.gpu_kernels.take();
             self.in_device = 0;
-            let (arg_ty, vals) = self.expr(out, &call.args[0].value, env);
+            let (elem_ty, acc) = if let Some((et, vals)) =
+                self.reduction_loop(out, &call.args[0].value, kind, env)
+            {
+                if self.skip_for_addr == Some(addr(&call.args[0].value)) {
+                    self.skip_for_addr = prev_skip;
+                }
+                (et, vals[0])
+            } else {
+                let (arg_ty, vals) = self.expr(out, &call.args[0].value, env);
+                if self.skip_for_addr == Some(addr(&call.args[0].value)) {
+                    self.skip_for_addr = prev_skip;
+                }
+                let (elem_ty, total) = arg_ty.elements().expect("checked");
+                let Ty::Float(size) = *elem_ty else {
+                    unreachable!("checked")
+                };
+                let fbits = float_bits(size);
+                let mut acc = match vals.first() {
+                    Some(&first) => first,
+                    None => match fbits {
+                        form::FloatBits::F32 => {
+                            out.constant(form::Constant::Float(0.0f32.to_bits() as u64), fty)
+                        }
+                        form::FloatBits::F64 => {
+                            out.constant(form::Constant::Float(0.0f64.to_bits()), fty)
+                        }
+                    },
+                };
+                for &v in vals.iter().skip(1) {
+                    acc = out.float_binary(form::FloatBinary::Add, acc, v);
+                }
+                if call.callee == "mean" {
+                    let denom = match fbits {
+                        form::FloatBits::F32 => out
+                            .constant(form::Constant::Float((total as f32).to_bits() as u64), fty),
+                        form::FloatBits::F64 => {
+                            out.constant(form::Constant::Float((total as f64).to_bits()), fty)
+                        }
+                    };
+                    acc = out.float_binary(form::FloatBinary::Div, acc, denom);
+                }
+                (elem_ty.clone(), acc)
+            };
             self.in_device = saved_in_device;
             self.gpu_kernels = saved_kernels;
-            if self.skip_for_addr == Some(addr(&call.args[0].value)) {
-                self.skip_for_addr = prev_skip;
-            }
-            let (elem_ty, total) = arg_ty.elements().expect("checked");
-            let Ty::Float(size) = *elem_ty else {
-                unreachable!("checked")
-            };
-            let fbits = float_bits(size);
-            let mut acc = match vals.first() {
-                Some(&first) => first,
-                None => match fbits {
-                    form::FloatBits::F32 => {
-                        out.constant(form::Constant::Float(0.0f32.to_bits() as u64), fty)
-                    }
-                    form::FloatBits::F64 => {
-                        out.constant(form::Constant::Float(0.0f64.to_bits()), fty)
-                    }
-                },
-            };
-            for &v in vals.iter().skip(1) {
-                acc = out.float_binary(form::FloatBinary::Add, acc, v);
-            }
-            if call.callee == "mean" {
-                let denom = match fbits {
-                    form::FloatBits::F32 => {
-                        out.constant(form::Constant::Float((total as f32).to_bits() as u64), fty)
-                    }
-                    form::FloatBits::F64 => {
-                        out.constant(form::Constant::Float((total as f64).to_bits()), fty)
-                    }
-                };
-                acc = out.float_binary(form::FloatBinary::Div, acc, denom);
-            }
             out.blocks[out.current].end = form::End::Jump(form::Jump {
                 block: done_blk,
                 args: vec![acc],
             });
 
             out.current = done_blk;
-            return (elem_ty.clone(), vec![done_param]);
+            return (elem_ty, vec![done_param]);
         }
 
+        if let Some(res) = self.reduction_loop(out, &call.args[0].value, kind, env) {
+            if self.skip_for_addr == Some(addr(&call.args[0].value)) {
+                self.skip_for_addr = prev_skip;
+            }
+            return res;
+        }
         let (arg_ty, vals) = self.expr(out, &call.args[0].value, env);
         if self.skip_for_addr == Some(addr(&call.args[0].value)) {
             self.skip_for_addr = prev_skip;
@@ -473,12 +914,12 @@ impl<'a> Lowering<'a> {
         (elem_ty.clone(), vec![acc])
     }
 
-    /// Lowers `sum(for k { ... })`, `mean(for k { ... })`, or `sum(arr)` inside
-    /// a GPU compute kernel body directly into a scalar accumulator loop so
+    /// Lowers `sum(for k { ... })`, `mean(for k { ... })`, or `sum(arr)` (for a
+    /// boxed or homed array) directly into a tight scalar accumulator loop so
     /// contractions like matmul (`for i, j { sum(for k { a[i, k] * b[k, j] }) }`)
-    /// and matvec (`for o { sum(for k { w[o, k] * x[k] }) }`) require no stack
-    /// frame and emit a compact GPU loop.
-    fn kernel_reduction_loop(
+    /// and matvec (`for o { sum(for k { w[o, k] * x[k] }) }`) require no
+    /// intermediate array buffer and emit a compact loop on both CPU and GPU.
+    fn reduction_loop(
         &mut self,
         out: &mut Out<'a>,
         arg_expr: &'a Expr,
@@ -502,24 +943,37 @@ impl<'a> Lowering<'a> {
             return Some((elem_ty.clone(), vec![zero]));
         }
 
-        // Only handle `for` comprehensions or direct buffer-backed names.
-        let direct_home = match arg_expr {
-            Expr::For(_) => None,
-            Expr::Name { name, .. } => out.frames[out.at]
+        // Determine the source: either a `for` comprehension, a homed name, or
+        // any expression evaluating to a boxed array pointer.
+        let direct_ptr_and_stride: Option<(form::Value, u64)> = if matches!(arg_expr, Expr::For(_))
+        {
+            None
+        } else if let Expr::Name { name, .. } = arg_expr
+            && (self.in_gpu_kernel || !out.gpu_handles.contains_key(name))
+            && let Some(home) = out.frames[out.at]
                 .iter()
                 .rev()
                 .find(|b| b.name == *name)
-                .and_then(|b| b.home.clone()),
-            _ => return None,
-        };
-        if !matches!(arg_expr, Expr::For(_)) && direct_home.is_none() {
+                .and_then(|b| b.home.clone())
+        {
+            Some((home.frame, home.stride))
+        } else if !self.in_gpu_kernel && self.is_boxed_array(&arg_ty) {
+            let (_, vals) = self.expr(out, arg_expr, env);
+            let (_, stride) = form::element(&self.scalars(elem_ty));
+            Some((vals[0], stride))
+        } else {
             return None;
-        }
+        };
 
-        let start_k = out.int(form::Bits::B32, 0);
-        let limit_k = out.int(form::Bits::B32, i128::from(total));
+        let (idx_bits, idx_int) = if self.in_gpu_kernel {
+            (form::Bits::B32, Int::U32)
+        } else {
+            (form::Bits::B64, Int::U64)
+        };
+        let start_k = out.int(idx_bits, 0);
+        let limit_k = out.int(idx_bits, i128::from(total));
         let header = out.new_block();
-        let k_param = out.fresh(form::Type::Int(form::Bits::B32));
+        let k_param = out.fresh(form::Type::Int(idx_bits));
         let acc_param = out.fresh(fty);
         out.blocks[header].params = vec![k_param, acc_param];
         out.blocks[out.current].end = form::End::Jump(form::Jump {
@@ -560,7 +1014,7 @@ impl<'a> Lowering<'a> {
                 .map(|((name, _), &n)| (name.as_str(), n))
                 .collect();
             let saved_len = out.names().len();
-            self.define_indices(out, &indices, (k_param, Int::U32));
+            self.define_indices(out, &indices, (k_param, idx_int));
             let gives = self.block(out, &inner_f.round.body, env);
             out.names_mut().truncate(saved_len);
             let Stmt::Expr(last_expr) = inner_f.round.body.last()? else {
@@ -570,10 +1024,10 @@ impl<'a> Lowering<'a> {
             let held = self.held_as(out, &given, elem_ty, gives);
             *held.first()?
         } else {
-            let home = direct_home.expect("checked");
-            let stride = out.int(form::Bits::B32, i128::from(home.stride));
+            let (base_ptr, stride_bytes) = direct_ptr_and_stride.expect("checked");
+            let stride = out.int(idx_bits, i128::from(stride_bytes));
             let offset = out.binary(form::Binary::Mul, k_param, stride);
-            let addr = out.binary(form::Binary::Add, home.frame, offset);
+            let addr = out.binary(form::Binary::Add, base_ptr, offset);
             out.emit(
                 form::Op::Load {
                     ty: fty,
@@ -584,7 +1038,7 @@ impl<'a> Lowering<'a> {
         };
 
         let next_acc = out.float_binary(form::FloatBinary::Add, acc_param, elem_val);
-        let one = out.int(form::Bits::B32, 1);
+        let one = out.int(idx_bits, 1);
         let next_k = out.binary(form::Binary::Add, k_param, one);
         out.blocks[out.current].end = form::End::Jump(form::Jump {
             block: header,
@@ -689,7 +1143,11 @@ impl<'a> Lowering<'a> {
                 kout.names_mut().push(Bound {
                     name: b.name.clone(),
                     ty: b.ty.clone(),
-                    values: Vec::new(),
+                    values: if self.is_boxed_array(&b.ty) {
+                        vec![buf_addr]
+                    } else {
+                        Vec::new()
+                    },
                     func: None,
                     home: Some(home),
                     comptime: None,
@@ -1123,6 +1581,177 @@ impl<'a> Lowering<'a> {
         Some((kernel_id, datum_idx))
     }
 
+    /// Copies `count` elements from `src_ptr` (GPU element stride `src_stride`,
+    /// type `src_ty`) to `dst_ptr` (native stride `dst_stride`, type `dst_ty`,
+    /// field offset `dst_place`), narrowing integer widths in a tight loop.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_gpu_narrow_loop(
+        out: &mut Out<'a>,
+        src_ptr: form::Value,
+        dst_ptr: form::Value,
+        count: u64,
+        src_stride: u64,
+        src_ty: form::Type,
+        dst_ty: form::Type,
+        dst_stride: u64,
+        dst_place: u64,
+    ) {
+        let start = out.int(form::Bits::B64, 0);
+        let limit = out.int(form::Bits::B64, i128::from(count));
+        let header = out.new_block();
+        let idx = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[header].params = vec![idx];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: header,
+            args: vec![start],
+        });
+
+        out.current = header;
+        let cond = out.compare(form::Compare::LessU, idx, limit);
+        let exit = out.new_block();
+        let body = out.new_block();
+        out.blocks[header].end = form::End::Switch {
+            on: cond,
+            jumps: vec![
+                form::Jump {
+                    block: exit,
+                    args: Vec::new(),
+                },
+                form::Jump {
+                    block: body,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = body;
+        let s_stride = out.int(form::Bits::B64, i128::from(src_stride));
+        let s_off = out.binary(form::Binary::Mul, idx, s_stride);
+        let s_addr = out.binary(form::Binary::Add, src_ptr, s_off);
+        let mut loaded = out.emit(
+            form::Op::Load {
+                ty: src_ty,
+                address: s_addr,
+            },
+            vec![src_ty],
+        )[0];
+        if dst_ty != src_ty {
+            loaded = out.emit(form::Op::Narrow(loaded), vec![dst_ty])[0];
+        }
+        let d_stride = out.int(form::Bits::B64, i128::from(dst_stride));
+        let d_off = out.binary(form::Binary::Mul, idx, d_stride);
+        let d_base = out.binary(form::Binary::Add, dst_ptr, d_off);
+        let d_addr = out.moved(d_base, dst_place);
+        out.emit(
+            form::Op::Store {
+                ty: dst_ty,
+                address: d_addr,
+                value: loaded,
+            },
+            Vec::new(),
+        );
+        let one = out.int(form::Bits::B64, 1);
+        let next = out.binary(form::Binary::Add, idx, one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: header,
+            args: vec![next],
+        });
+
+        out.current = exit;
+    }
+
+    /// Allocates a region buffer of `count * et.byte_stride()` bytes and copies
+    /// (widening narrow ints to 32-bit as needed) from a boxed array `src_ptr`
+    /// in a tight loop.
+    fn copy_boxed_to_gpu_buf(
+        out: &mut Out<'a>,
+        src_ptr: form::Value,
+        count: u64,
+        src_ty: form::Type,
+        src_stride: u64,
+        et: ElementType,
+    ) -> form::Value {
+        let dst_stride = u64::from(et.byte_stride());
+        let byte_len = count * dst_stride;
+        let bytes = out.int(form::Bits::B64, i128::from(byte_len.max(8)));
+        let dst_ptr = out.emit(
+            form::Op::System {
+                call: form::System::Allocate,
+                args: vec![bytes],
+            },
+            vec![form::Type::Address],
+        )[0];
+        let want_ty = et.scalar_type();
+
+        let start = out.int(form::Bits::B64, 0);
+        let limit = out.int(form::Bits::B64, i128::from(count));
+        let header = out.new_block();
+        let idx = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[header].params = vec![idx];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: header,
+            args: vec![start],
+        });
+
+        out.current = header;
+        let cond = out.compare(form::Compare::LessU, idx, limit);
+        let exit = out.new_block();
+        let body = out.new_block();
+        out.blocks[header].end = form::End::Switch {
+            on: cond,
+            jumps: vec![
+                form::Jump {
+                    block: exit,
+                    args: Vec::new(),
+                },
+                form::Jump {
+                    block: body,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = body;
+        let s_stride = out.int(form::Bits::B64, i128::from(src_stride));
+        let s_off = out.binary(form::Binary::Mul, idx, s_stride);
+        let s_addr = out.binary(form::Binary::Add, src_ptr, s_off);
+        let loaded = out.emit(
+            form::Op::Load {
+                ty: src_ty,
+                address: s_addr,
+            },
+            vec![src_ty],
+        )[0];
+        let coerced = match (src_ty, want_ty) {
+            (a, b) if a == b => loaded,
+            (form::Type::Int(from_b), form::Type::Int(form::Bits::B32)) if from_b.count() < 32 => {
+                let signed = matches!(et, ElementType::I32);
+                out.resize(signed, loaded, form::Bits::B32)
+            }
+            _ => loaded,
+        };
+        let d_stride = out.int(form::Bits::B64, i128::from(dst_stride));
+        let d_off = out.binary(form::Binary::Mul, idx, d_stride);
+        let d_addr = out.binary(form::Binary::Add, dst_ptr, d_off);
+        out.emit(
+            form::Op::Store {
+                ty: want_ty,
+                address: d_addr,
+                value: coerced,
+            },
+            Vec::new(),
+        );
+        let one = out.int(form::Bits::B64, 1);
+        let next = out.binary(form::Binary::Add, idx, one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: header,
+            args: vec![next],
+        });
+
+        out.current = exit;
+        dst_ptr
+    }
+
     /// Stores `vals` (representing a fixed-size GPU array/matrix/scalar of
     /// `et`) into a fresh stack frame and returns `(frame_addr, byte_len)`.
     fn store_gpu_values_to_frame(
@@ -1194,6 +1823,22 @@ impl<'a> Lowering<'a> {
                         return None;
                     }
                     Self::store_gpu_values_to_frame(out, &vals, inp.element).0
+                }
+            } else if self.is_boxed_array(&bound.ty) && bound.values.len() == 1 {
+                let (in_elem, _) = bound.ty.elements().expect("boxed array");
+                let elem_scalars = self.scalars(in_elem);
+                let (_, native_stride) = form::element(&elem_scalars);
+                if native_stride == elem_stride {
+                    bound.values[0]
+                } else {
+                    Self::copy_boxed_to_gpu_buf(
+                        out,
+                        bound.values[0],
+                        u64::from(inp.len),
+                        elem_scalars[0],
+                        native_stride,
+                        inp.element,
+                    )
                 }
             } else {
                 if bound.values.len() != inp.len as usize {
@@ -1309,16 +1954,41 @@ impl<'a> Lowering<'a> {
         let handle = if let Some((elem_ty, total)) = val_ty.elements()
             && total > 0
             && let Some(et) = element_type_of(elem_ty)
-            && val_scalars.len() == total as usize
         {
-            let (frame, byte_len) = Self::store_gpu_values_to_frame(out, &val_scalars, et);
-            let blen = out.int(form::Bits::B64, i128::from(byte_len));
-            self.call_runtime(
-                out,
-                Runtime::GpuUpload,
-                vec![frame, blen],
-                vec![form::Type::Int(form::Bits::B64)],
-            )[0]
+            let stride = u64::from(et.byte_stride());
+            let byte_len = total * stride;
+            let frame_opt = if self.is_boxed_array(&val_ty) && val_scalars.len() == 1 {
+                let elem_scalars = self.scalars(elem_ty);
+                let (_, native_stride) = form::element(&elem_scalars);
+                let ptr = if native_stride == stride {
+                    val_scalars[0]
+                } else {
+                    Self::copy_boxed_to_gpu_buf(
+                        out,
+                        val_scalars[0],
+                        total,
+                        elem_scalars[0],
+                        native_stride,
+                        et,
+                    )
+                };
+                Some(ptr)
+            } else if val_scalars.len() == total as usize {
+                Some(Self::store_gpu_values_to_frame(out, &val_scalars, et).0)
+            } else {
+                None
+            };
+            if let Some(frame) = frame_opt {
+                let blen = out.int(form::Bits::B64, i128::from(byte_len));
+                self.call_runtime(
+                    out,
+                    Runtime::GpuUpload,
+                    vec![frame, blen],
+                    vec![form::Type::Int(form::Bits::B64)],
+                )[0]
+            } else {
+                out.int(form::Bits::B64, 0)
+            }
         } else {
             out.int(form::Bits::B64, 0)
         };
@@ -1344,67 +2014,128 @@ impl<'a> Lowering<'a> {
         if let Some((elem_ty, total)) = ty.elements()
             && total > 0
             && let Some(et) = element_type_of(elem_ty)
-            && host_vals.len() == total as usize
         {
             let stride = u64::from(et.byte_stride());
             let byte_len = total * stride;
-            let dst_frame = out.emit(
-                form::Op::Frame {
-                    bytes: byte_len.max(8),
-                },
-                vec![form::Type::Address],
-            )[0];
-            let blen = out.int(form::Bits::B64, i128::from(byte_len));
-            let free_flag = out.int(form::Bits::B8, i128::from(u8::from(free_after)));
-            let ok = self.call_runtime(
-                out,
-                Runtime::GpuDownload,
-                vec![handle, dst_frame, blen, free_flag],
-                vec![form::Type::Int(form::Bits::B8)],
-            )[0];
-
-            let gpu_blk = out.new_block();
-            let cpu_blk = out.new_block();
-            let done_blk = out.new_block();
-            let done_params: Vec<form::Value> = host_vals
-                .iter()
-                .map(|&v| out.fresh(out.types[v.0]))
-                .collect();
-            out.blocks[done_blk].params = done_params.clone();
-            out.switch_to(ok, vec![cpu_blk, gpu_blk]);
-
-            out.current = gpu_blk;
-            let want_ty = et.scalar_type();
-            let mut gpu_vals = Vec::with_capacity(host_vals.len());
-            for (i, &hv) in host_vals.iter().enumerate() {
-                let addr = out.moved(dst_frame, (i as u64) * stride);
-                let mut loaded = out.emit(
-                    form::Op::Load {
-                        ty: want_ty,
-                        address: addr,
+            if self.is_boxed_array(ty) && host_vals.len() == 1 {
+                let bytes = out.int(form::Bits::B64, i128::from(byte_len.max(8)));
+                let dst_ptr = out.emit(
+                    form::Op::System {
+                        call: form::System::Allocate,
+                        args: vec![bytes],
                     },
-                    vec![want_ty],
+                    vec![form::Type::Address],
                 )[0];
-                if let form::Type::Int(want_b) = out.types[hv.0]
-                    && want_b.count() < 32
-                {
-                    loaded = out.emit(form::Op::Narrow(loaded), vec![form::Type::Int(want_b)])[0];
-                }
-                gpu_vals.push(loaded);
+                let blen = out.int(form::Bits::B64, i128::from(byte_len));
+                let free_flag = out.int(form::Bits::B8, i128::from(u8::from(free_after)));
+                let ok = self.call_runtime(
+                    out,
+                    Runtime::GpuDownload,
+                    vec![handle, dst_ptr, blen, free_flag],
+                    vec![form::Type::Int(form::Bits::B8)],
+                )[0];
+
+                let gpu_blk = out.new_block();
+                let cpu_blk = out.new_block();
+                let done_blk = out.new_block();
+                let done_param = out.fresh(form::Type::Address);
+                out.blocks[done_blk].params = vec![done_param];
+                out.switch_to(ok, vec![cpu_blk, gpu_blk]);
+
+                out.current = gpu_blk;
+                let elem_scalars = self.scalars(elem_ty);
+                let (_, native_stride) = form::element(&elem_scalars);
+                let gpu_out_ptr = if native_stride == stride {
+                    dst_ptr
+                } else {
+                    let (narrow_ptr, _, _) = self.alloc_boxed_array(out, elem_ty, total);
+                    Self::copy_gpu_narrow_loop(
+                        out,
+                        dst_ptr,
+                        narrow_ptr,
+                        total,
+                        stride,
+                        et.scalar_type(),
+                        elem_scalars[0],
+                        native_stride,
+                        0,
+                    );
+                    narrow_ptr
+                };
+                out.blocks[out.current].end = form::End::Jump(form::Jump {
+                    block: done_blk,
+                    args: vec![gpu_out_ptr],
+                });
+
+                out.current = cpu_blk;
+                out.blocks[out.current].end = form::End::Jump(form::Jump {
+                    block: done_blk,
+                    args: vec![host_vals[0]],
+                });
+
+                out.current = done_blk;
+                return vec![done_param];
             }
-            out.blocks[out.current].end = form::End::Jump(form::Jump {
-                block: done_blk,
-                args: gpu_vals,
-            });
+            if host_vals.len() == total as usize {
+                let dst_frame = out.emit(
+                    form::Op::Frame {
+                        bytes: byte_len.max(8),
+                    },
+                    vec![form::Type::Address],
+                )[0];
+                let blen = out.int(form::Bits::B64, i128::from(byte_len));
+                let free_flag = out.int(form::Bits::B8, i128::from(u8::from(free_after)));
+                let ok = self.call_runtime(
+                    out,
+                    Runtime::GpuDownload,
+                    vec![handle, dst_frame, blen, free_flag],
+                    vec![form::Type::Int(form::Bits::B8)],
+                )[0];
 
-            out.current = cpu_blk;
-            out.blocks[out.current].end = form::End::Jump(form::Jump {
-                block: done_blk,
-                args: host_vals.to_vec(),
-            });
+                let gpu_blk = out.new_block();
+                let cpu_blk = out.new_block();
+                let done_blk = out.new_block();
+                let done_params: Vec<form::Value> = host_vals
+                    .iter()
+                    .map(|&v| out.fresh(out.types[v.0]))
+                    .collect();
+                out.blocks[done_blk].params = done_params.clone();
+                out.switch_to(ok, vec![cpu_blk, gpu_blk]);
 
-            out.current = done_blk;
-            return done_params;
+                out.current = gpu_blk;
+                let want_ty = et.scalar_type();
+                let mut gpu_vals = Vec::with_capacity(host_vals.len());
+                for (i, &hv) in host_vals.iter().enumerate() {
+                    let addr = out.moved(dst_frame, (i as u64) * stride);
+                    let mut loaded = out.emit(
+                        form::Op::Load {
+                            ty: want_ty,
+                            address: addr,
+                        },
+                        vec![want_ty],
+                    )[0];
+                    if let form::Type::Int(want_b) = out.types[hv.0]
+                        && want_b.count() < 32
+                    {
+                        loaded =
+                            out.emit(form::Op::Narrow(loaded), vec![form::Type::Int(want_b)])[0];
+                    }
+                    gpu_vals.push(loaded);
+                }
+                out.blocks[out.current].end = form::End::Jump(form::Jump {
+                    block: done_blk,
+                    args: gpu_vals,
+                });
+
+                out.current = cpu_blk;
+                out.blocks[out.current].end = form::End::Jump(form::Jump {
+                    block: done_blk,
+                    args: host_vals.to_vec(),
+                });
+
+                out.current = done_blk;
+                return done_params;
+            }
         }
         host_vals.to_vec()
     }
@@ -1587,16 +2318,41 @@ impl<'a> Lowering<'a> {
         } else if let Some((elem_ty, total)) = inner_ty.elements()
             && total > 0
             && let Some(et) = element_type_of(elem_ty)
-            && next_vals.len() == total as usize
         {
-            let (frame, byte_len) = Self::store_gpu_values_to_frame(out, &next_vals, et);
-            let blen = out.int(form::Bits::B64, i128::from(byte_len));
-            self.call_runtime(
-                out,
-                Runtime::GpuUpload,
-                vec![frame, blen],
-                vec![form::Type::Int(form::Bits::B64)],
-            )[0]
+            let stride = u64::from(et.byte_stride());
+            let byte_len = total * stride;
+            let frame_opt = if self.is_boxed_array(&inner_ty) && next_vals.len() == 1 {
+                let elem_scalars = self.scalars(elem_ty);
+                let (_, native_stride) = form::element(&elem_scalars);
+                let ptr = if native_stride == stride {
+                    next_vals[0]
+                } else {
+                    Self::copy_boxed_to_gpu_buf(
+                        out,
+                        next_vals[0],
+                        total,
+                        elem_scalars[0],
+                        native_stride,
+                        et,
+                    )
+                };
+                Some(ptr)
+            } else if next_vals.len() == total as usize {
+                Some(Self::store_gpu_values_to_frame(out, &next_vals, et).0)
+            } else {
+                None
+            };
+            if let Some(frame) = frame_opt {
+                let blen = out.int(form::Bits::B64, i128::from(byte_len));
+                self.call_runtime(
+                    out,
+                    Runtime::GpuUpload,
+                    vec![frame, blen],
+                    vec![form::Type::Int(form::Bits::B64)],
+                )[0]
+            } else {
+                out.int(form::Bits::B64, 0)
+            }
         } else {
             out.int(form::Bits::B64, 0)
         };
