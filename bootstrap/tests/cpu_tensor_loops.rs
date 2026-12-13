@@ -4,7 +4,6 @@
 
 use std::path::PathBuf;
 
-use smith::target::Target;
 use smith::{compile, lower, scalar};
 
 use crate::Test;
@@ -113,9 +112,10 @@ fn main() <Console, Alloc> {
 /// Ensures the ML benchmark programs stay compact on CPU (no multi-MB unrolling).
 fn ml_benchmark_executables_stay_compact_without_unrolling() {
     let ml_dir = repo_root().join("measure/ml/smith");
+    let target = runnable()[0];
 
     let gemm_f32 = std::fs::read(ml_dir.join("gemm_f32_cpu.smith")).expect("gemm_f32_cpu.smith");
-    let gemm_f32_bin = compile(&gemm_f32, Target::LinuxX64).expect("compile gemm_f32_cpu");
+    let gemm_f32_bin = compile(&gemm_f32, target).expect("compile gemm_f32_cpu");
     assert!(
         gemm_f32_bin.len() < 250 * 1024,
         "gemm_f32_cpu executable too large: {} bytes (limit 250 KB)",
@@ -123,7 +123,7 @@ fn ml_benchmark_executables_stay_compact_without_unrolling() {
     );
 
     let gemm_f16 = std::fs::read(ml_dir.join("gemm_f16_gpu.smith")).expect("gemm_f16_gpu.smith");
-    let gemm_f16_bin = compile(&gemm_f16, Target::LinuxX64).expect("compile gemm_f16_gpu");
+    let gemm_f16_bin = compile(&gemm_f16, target).expect("compile gemm_f16_gpu");
     assert!(
         gemm_f16_bin.len() < 350 * 1024,
         "gemm_f16_gpu executable too large: {} bytes (limit 350 KB)",
@@ -131,7 +131,7 @@ fn ml_benchmark_executables_stay_compact_without_unrolling() {
     );
 
     let pc_settle = std::fs::read(ml_dir.join("pc_settle_cpu.smith")).expect("pc_settle_cpu.smith");
-    let pc_settle_bin = compile(&pc_settle, Target::LinuxX64).expect("compile pc_settle_cpu");
+    let pc_settle_bin = compile(&pc_settle, target).expect("compile pc_settle_cpu");
     assert!(
         pc_settle_bin.len() < 250 * 1024,
         "pc_settle_cpu executable too large: {} bytes (limit 250 KB)",
