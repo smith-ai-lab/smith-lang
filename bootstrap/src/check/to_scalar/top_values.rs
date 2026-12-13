@@ -41,13 +41,14 @@ impl<'a> Lowering<'a> {
         let zeros: Fixed = (self.scalars(ty).into_iter())
             .map(|t| (zero(t), t))
             .collect();
-        let program = match lower_with(self.typed, instance.clone(), false) {
-            Ok(program) => program,
-            Err(errors) => {
-                self.errors.extend(errors);
-                return zeros;
-            }
-        };
+        let program =
+            match lower_with_boxed(self.typed, instance.clone(), false, self.allow_boxed_arrays) {
+                Ok(program) => program,
+                Err(errors) => {
+                    self.errors.extend(errors);
+                    return zeros;
+                }
+            };
         let Some(worked) = form::work_out(&program, program.main) else {
             self.errors.push(Error::new(
                 pos,
@@ -71,6 +72,20 @@ impl<'a> Lowering<'a> {
     pub(super) fn fixed(
         &mut self,
         ty: &Ty,
+        scalars: &mut dyn Iterator<Item = Scalar>,
+        worked: &Worked,
+        into: &mut Fixed,
+    ) -> Result<(), &'static str> {
+        self.fixed_mode(ty, false, scalars, worked, into)
+    }
+
+    /// Adds the constants of a value of `ty`, keeping fixed-size arrays/matrices
+    /// unboxed when `in_secret` is true so top-level `Secret[[N]T]` values match
+    /// their unboxed scalar layout.
+    fn fixed_mode(
+        &mut self,
+        ty: &Ty,
+        in_secret: bool,
         scalars: &mut dyn Iterator<Item = Scalar>,
         worked: &Worked,
         into: &mut Fixed,
@@ -115,18 +130,19 @@ impl<'a> Lowering<'a> {
                 }
             }
             Ty::Struct(s, args) => {
+                let next_secret = in_secret || defs.secret == Some(*s);
                 for f in &defs.fields[*s] {
-                    self.fixed(&f.subst(args), scalars, worked, into)?;
+                    self.fixed_mode(&f.subst(args), next_secret, scalars, worked, into)?;
                 }
             }
             Ty::Tuple(items) => {
                 for t in items {
-                    self.fixed(t, scalars, worked, into)?;
+                    self.fixed_mode(t, in_secret, scalars, worked, into)?;
                 }
             }
             Ty::Array(..) | Ty::Matrix(..) => {
                 let (item, n) = ty.elements().expect("an array or a matrix");
-                if self.is_boxed_array(ty) {
+                if !in_secret && self.is_boxed_array(ty) {
                     let at = match scalars.next() {
                         Some(Scalar::Address(at)) => at,
                         _ => 0,
@@ -135,14 +151,14 @@ impl<'a> Lowering<'a> {
                     into.push((form::Constant::Data(data), form::Type::Address));
                 } else {
                     for _ in 0..n {
-                        self.fixed(item, scalars, worked, into)?;
+                        self.fixed_mode(item, in_secret, scalars, worked, into)?;
                     }
                 }
             }
             Ty::Enum(e, args) => {
                 let case = word(scalars);
                 into.push((form::Constant::Int(case), form::Type::Int(form::Bits::B8)));
-                let layout = self.layout(*e, args);
+                let layout = self.layout_mode(*e, args, in_secret);
                 let held: Vec<Scalar> = scalars.take(layout.places.len()).collect();
                 // The places the case does not use hold the zero of their type.
                 let mut places: Fixed = (layout.places.iter()).map(|t| (zero(*t), *t)).collect();
@@ -150,7 +166,13 @@ impl<'a> Lowering<'a> {
                     let used = &layout.cases[case as usize];
                     let mut inner = used.iter().map(|&p| held[p]);
                     let mut payload_fixed = Vec::new();
-                    self.fixed(&payload.subst(args), &mut inner, worked, &mut payload_fixed)?;
+                    self.fixed_mode(
+                        &payload.subst(args),
+                        in_secret,
+                        &mut inner,
+                        worked,
+                        &mut payload_fixed,
+                    )?;
                     for (&p, c) in used.iter().zip(payload_fixed) {
                         places[p] = c;
                     }

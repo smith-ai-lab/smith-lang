@@ -90,7 +90,10 @@ impl<'a> Lowering<'a> {
             (Ty::Int(_), Ty::Int(_)) => self.scalars(a) == self.scalars(b),
             (Ty::Tuple(xs), Ty::Tuple(ys)) => {
                 xs.len() == ys.len()
-                    && xs.iter().zip(ys).all(|(x, y)| self.same_representation(x, y))
+                    && xs
+                        .iter()
+                        .zip(ys)
+                        .all(|(x, y)| self.same_representation(x, y))
             }
             (Ty::Struct(s, xa), Ty::Struct(t, xb)) if s == t => {
                 let defs = self.typed.defs;
@@ -569,11 +572,11 @@ impl<'a> Lowering<'a> {
             other => (None, other),
         };
         let (element, n) = array.elements().expect("checked");
-        let size = self.size(element);
         let result_ty = match secret_struct {
             Some(s) => Ty::Struct(s, vec![element.clone()]),
             None => element.clone(),
         };
+        let size = self.size(&result_ty);
         if secret_struct.is_none() && self.is_boxed_array(&array) {
             let kinds = self.scalars(element);
             let (places, stride) = form::element(&kinds);
@@ -588,7 +591,7 @@ impl<'a> Lowering<'a> {
             let from = at * size;
             return (result_ty, values[from..from + size].to_vec());
         }
-        let (frame, scalars, stride) = self.written_to_frame(out, element, n, &values);
+        let (frame, scalars, stride) = self.written_to_frame(out, &result_ty, n, &values);
         let address = self.element_address(out, frame, stride, (&array, index), env);
         (result_ty, self.load(out, address, &scalars))
     }
