@@ -10,7 +10,7 @@ built:
   - "an array written in brackets where nothing says its type, as long as it is written, of the smallest range that holds its whole numbers, taken where a `List` of a wider whole number is needed, and refused when no one type holds its elements or it has none"
   - "a whole number bound to a name with no type, which keeps its own range, `n..n+1`, wherever the name is used, whatever the type its uses would decide, and is accepted and refused as the same program with that range written for the name is"
   - "not a whole number written in place, with no name, which is the type its use decides"
-  - "a float written out, with a point or an exponent, with a `-` before it, which is the `f32` or `f64` its use decides, an `f64` when nothing does, rounded once to the nearest, ties to even, and refused where it is too large for its type; not a whole number where a float is expected, and not an array of floats written in brackets with no type to say what it is"
+  - "a float written out, with a point or an exponent, with a `-` before it, which is the `f32` or `f64` its use decides (including comparisons in either operand order, `expect { ... }`, tuple arguments, and `Convert.convert(...)` calls whose target type fixes the float type), an `f64` when nothing does, rounded once to the nearest, ties to even, and refused where it is too large for its type; not a whole number where a float is expected, and not an array of floats written in brackets with no type to say what it is"
   - "an array of nothing, `[]`, given to a name whose element type a later use in the same body settles, as [Inference](inference.md#a-list-or-an-option-that-a-later-use-settles) says"
   - "a comparison of two whole numbers that the two ranges decide, whatever the values are, which is refused in a body, a `requires`, an `ensures`, and the statement of a proof, with the fix to delete it, and a comparison that only a fact decides is not"
 ---
@@ -272,7 +272,7 @@ A float has a digit on both sides of its point and may have an exponent, as `2.5
 fn half(x: f32) -> f32 { x * 0.5 }
 ```
 
-Here the `0.5` is an `f32`, as the type of `x` is. A whole number may become a float, as the table says, so `y: f32 = 5` is `5.0`.
+Here the `0.5` is an `f32`, as the type of `x` is. The same holds in comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), in either operand order and with unary `-`, both in expressions and inside `expect { ... }`, as well as inside tuple arguments and `Convert.convert(...)` calls whose target type determines the float type. A whole number may become a float, as the table says, so `y: f32 = 5` is `5.0`. Values that already have distinct float types (`f32` and `f64`) are never widened implicitly.
 
 An array written in brackets is backed by `FromArray`, and its elements are literals that follow these rules. [Arrays](arrays.md) says what an array is.
 

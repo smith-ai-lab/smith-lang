@@ -2335,6 +2335,98 @@ impl<'a> Checker<'a> {
     /// Checks the effects and the arguments of a call of a function with
     /// this signature, and gives the type each of its type parameters
     /// stands for, where the arguments say.
+    /// Collects candidate types for `param_ty` from every `impl` (and in-scope
+    /// `requires` bound) of trait `k` consistent with the already-solved trait
+    /// parameters and the call's expected result type `call_want`.
+    fn trait_arg_candidates(
+        &self,
+        body: &Body<'a>,
+        k: usize,
+        signature: &Signature,
+        sol: &[Option<Ty>],
+        call_want: &Want,
+        param_ty: &Ty,
+    ) -> Vec<Ty> {
+        let defs = self.defs;
+        let outs = &defs.outs[k];
+        let n = outs.len();
+        let mut known: Vec<Option<Ty>> = sol.iter().take(n).cloned().collect();
+        known.resize(n, None);
+        if let Want::Ty(
+            needed @ (Ty::Int(_)
+            | Ty::Float(_)
+            | Ty::Text
+            | Ty::Nothing
+            | Ty::Enum(..)
+            | Ty::Struct(..)
+            | Ty::Tuple(_)
+            | Ty::Param(_)),
+        ) = call_want
+        {
+            let mut wanted = vec![None; sol.len().max(n)];
+            unify(&signature.gives, needed, &mut wanted);
+            for ((t, w), out) in known.iter_mut().zip(wanted).zip(outs) {
+                if t.is_none() && !out {
+                    *t = w;
+                }
+            }
+        }
+        if !known.iter().any(Option::is_some) {
+            return Vec::new();
+        }
+        let sig_params = signature.scope.names.len().max(n);
+        let mut cands = Vec::new();
+        for &i in &defs.impls_of[k] {
+            let Some(info) = &defs.impls[i] else {
+                continue;
+            };
+            if !info.chosen || info.scope.invalid.contains(&true) {
+                continue;
+            }
+            let mut impl_sol = vec![None; info.scope.names.len()];
+            let fits = info
+                .args
+                .iter()
+                .zip(&known)
+                .all(|(pattern, given)| match given {
+                    Some(g) => unify(pattern, g, &mut impl_sol),
+                    None => true,
+                });
+            if !fits {
+                continue;
+            }
+            let mut impl_args: Vec<Ty> = info.args.iter().map(|a| a.partial(&impl_sol)).collect();
+            impl_args.resize(sig_params, Ty::Unknown);
+            let cand = param_ty.subst(&impl_args);
+            if cand != Ty::Unknown {
+                cands.push(cand);
+            }
+        }
+        for req in &body.scope.requires {
+            if req.of != k || req.types.len() < n {
+                continue;
+            }
+            let fits = req
+                .types
+                .iter()
+                .zip(&known)
+                .all(|(r_ty, given)| match given {
+                    Some(g) => agrees(r_ty, g),
+                    None => true,
+                });
+            if !fits {
+                continue;
+            }
+            let mut req_args = req.types.clone();
+            req_args.resize(sig_params, Ty::Unknown);
+            let cand = param_ty.subst(&req_args);
+            if cand != Ty::Unknown {
+                cands.push(cand);
+            }
+        }
+        cands
+    }
+
     pub(super) fn arguments(
         &mut self,
         body: &mut Body<'a>,
@@ -2716,6 +2808,17 @@ impl<'a> Checker<'a> {
                 deferred.push((i, &arg.value, arg_is_mut));
                 continue;
             }
+            // A tuple of float literals whose element types are not settled yet.
+            if let (Some(i), Expr::Tuple { items, .. }, Want::Ty(t)) = (param, &arg.value, &wanted)
+                && *t != Ty::Unknown
+                && t.unknown()
+                && !items.is_empty()
+                && items.iter().all(float_written)
+                && !needs_others
+            {
+                deferred.push((i, &arg.value, arg_is_mut));
+                continue;
+            }
             if let (Some(i), Expr::Lambda(l), Want::Ty(Ty::Fn(_))) = (param, &arg.value, &wanted) {
                 lambdas.push((i, l));
             }
@@ -2761,6 +2864,39 @@ impl<'a> Checker<'a> {
             let defs = self.defs;
             let written = param.and_then(|i| signature.written.get(i).cloned().flatten());
             let here = param.map_or(Ty::Unknown, |i| signature.params[i].1.clone());
+            // For a tuple argument containing float literals passed to a trait
+            // call whose parameter type is not yet settled, collect candidate
+            // tuple types from matching `impl`s (such as `Convert[(Vec2, f32, f32), Vec4]`).
+            let saved_tuple_cands =
+                if let (Some(i), Expr::Tuple { items, .. }, Some((k, call_want))) =
+                    (param, &arg.value, via)
+                    && (matches!(wanted, Want::Any)
+                        || matches!(&wanted, Want::Ty(t) if t.unknown()))
+                    && items.iter().any(float_written)
+                {
+                    let cands: Vec<Vec<Ty>> = self
+                        .trait_arg_candidates(
+                            body,
+                            k,
+                            signature,
+                            &sol,
+                            call_want,
+                            &signature.params[i].1,
+                        )
+                        .into_iter()
+                        .filter_map(|ty| match ty {
+                            Ty::Tuple(ts) if ts.len() == items.len() => Some(ts),
+                            _ => None,
+                        })
+                        .collect();
+                    if !cands.is_empty() {
+                        Some(self.tuple_candidates.replace(cands))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
             let gives = if let (Some(i), Expr::Lambda(l)) = (param, &arg.value)
                 && matches!(wanted, Want::Any | Want::Ty(Ty::Param(_)))
                 && matches!(signature.params[i].1, Ty::Param(_))
@@ -2776,6 +2912,9 @@ impl<'a> Checker<'a> {
                     self.expr(body, &arg.value, &wanted)
                 })
             };
+            if let Some(prev) = saved_tuple_cands {
+                self.tuple_candidates = prev;
+            }
             if let Some(listed) = saved_listed {
                 body.listed = listed;
                 body.kept -= 1;
@@ -2849,10 +2988,32 @@ impl<'a> Checker<'a> {
                     }
                     Want::Ty(Ty::Unknown)
                 }
+                // A tuple of float literals whose parameter type is still
+                // partially unknown: pass what is known so `tuple_expr` uses
+                // it and defaults the rest.
+                t if t.unknown() && matches!(value, Expr::Tuple { .. }) => Want::Ty(t),
                 // A whole number that fits an `i64` is one when nothing
                 // decides, with no mistake to report, so it is given its type.
                 t if t.unknown() && !pattern.partial(&from_place).unknown() => {
                     Want::Ty(pattern.partial(&from_place))
+                }
+                t if t.unknown() && float_written(value) => {
+                    let from_trait = via.and_then(|(k, call_want)| {
+                        let floats: Vec<Float> = self
+                            .trait_arg_candidates(body, k, signature, &sol, call_want, pattern)
+                            .into_iter()
+                            .filter_map(|ty| match ty {
+                                Ty::Float(f) => Some(f),
+                                _ => None,
+                            })
+                            .collect();
+                        let first = *floats.first()?;
+                        floats
+                            .iter()
+                            .all(|&f| f == first)
+                            .then_some(Ty::Float(first))
+                    });
+                    from_trait.map_or(Want::Any, Want::Ty)
                 }
                 t if t.unknown() && matches!(value, Expr::Call(_)) => Want::Any,
                 t if t.unknown()

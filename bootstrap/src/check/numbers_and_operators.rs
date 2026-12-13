@@ -758,6 +758,15 @@ pub(crate) fn is_negation(op: ArithOp, left: &Expr, op_pos: Pos) -> bool {
 pub(super) fn float_deferred(defs: &Defs, e: &Expr) -> bool {
     match e {
         Expr::Float { .. } => true,
+        Expr::Arith {
+            op,
+            left,
+            right,
+            op_pos,
+        } => {
+            (is_negation(*op, left, *op_pos) && float_deferred(defs, right))
+                || (float_deferred(defs, left) && float_deferred(defs, right))
+        }
         Expr::Call(call) => is_float_call(defs, call),
         _ => false,
     }

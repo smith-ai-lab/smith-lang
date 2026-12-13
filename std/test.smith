@@ -15,6 +15,18 @@ pub struct Sides {
   pub right: str
 }
 
+fn is_literal[T](side: Code[T]) -> bool {
+  if __code_kind(side) == "literal" {
+    true
+  } else {
+    neg: Code[f64] = __code_cast(side)
+    match neg {
+      code { -run(inner) } { __code_kind(inner) == "literal" }
+      _ { false }
+    }
+  }
+}
+
 // The check of a test, which gives `.ok(())` when `check` gives `true`, and
 // otherwise a `Failed` reporting the call site, check text, and (for the six
 // comparison operators) both sides via `Repr`.
@@ -32,123 +44,465 @@ pub fn expect(check: Code[fn() -> bool]) -> Code[Result[(), Failed]] {
   text: Code[str] = __code_cast(__code_source(check))
   match body {
     code { run(a) == run(b) } {
-      code {
-        left = run(a)
-        right = run(b)
-        res: Result[(), Failed] = if left == right {
-          .ok(())
-        } else {
-          .err(Alloc {
-            Failed(
-              path: run(path),
-              line: run(line),
-              column: run(column),
-              check: run(text),
-              sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(right))),
-            )
-          })
+      a_lit = is_literal(a)
+      b_lit = is_literal(b)
+      if a_lit and b_lit {
+        code {
+          res: Result[(), Failed] = if run(a) == run(b) {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(run(a)), right: Repr.repr(run(b)))),
+              )
+            })
+          }
+          res
         }
-        res
+      } else if b_lit {
+        code {
+          left = run(a)
+          res: Result[(), Failed] = if left == run(b) {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(run(b)))),
+              )
+            })
+          }
+          res
+        }
+      } else if a_lit {
+        code {
+          right = run(b)
+          res: Result[(), Failed] = if run(a) == right {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(run(a)), right: Repr.repr(right))),
+              )
+            })
+          }
+          res
+        }
+      } else {
+        code {
+          left = run(a)
+          right = run(b)
+          res: Result[(), Failed] = if left == right {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(right))),
+              )
+            })
+          }
+          res
+        }
       }
     }
     code { run(a) != run(b) } {
-      code {
-        left = run(a)
-        right = run(b)
-        res: Result[(), Failed] = if left != right {
-          .ok(())
-        } else {
-          .err(Alloc {
-            Failed(
-              path: run(path),
-              line: run(line),
-              column: run(column),
-              check: run(text),
-              sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(right))),
-            )
-          })
+      a_lit = is_literal(a)
+      b_lit = is_literal(b)
+      if a_lit and b_lit {
+        code {
+          res: Result[(), Failed] = if run(a) != run(b) {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(run(a)), right: Repr.repr(run(b)))),
+              )
+            })
+          }
+          res
         }
-        res
+      } else if b_lit {
+        code {
+          left = run(a)
+          res: Result[(), Failed] = if left != run(b) {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(run(b)))),
+              )
+            })
+          }
+          res
+        }
+      } else if a_lit {
+        code {
+          right = run(b)
+          res: Result[(), Failed] = if run(a) != right {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(run(a)), right: Repr.repr(right))),
+              )
+            })
+          }
+          res
+        }
+      } else {
+        code {
+          left = run(a)
+          right = run(b)
+          res: Result[(), Failed] = if left != right {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(right))),
+              )
+            })
+          }
+          res
+        }
       }
     }
     code { run(a) < run(b) } {
-      code {
-        left = run(a)
-        right = run(b)
-        res: Result[(), Failed] = if left < right {
-          .ok(())
-        } else {
-          .err(Alloc {
-            Failed(
-              path: run(path),
-              line: run(line),
-              column: run(column),
-              check: run(text),
-              sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(right))),
-            )
-          })
+      a_lit = is_literal(a)
+      b_lit = is_literal(b)
+      if a_lit and b_lit {
+        code {
+          res: Result[(), Failed] = if run(a) < run(b) {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(run(a)), right: Repr.repr(run(b)))),
+              )
+            })
+          }
+          res
         }
-        res
+      } else if b_lit {
+        code {
+          left = run(a)
+          res: Result[(), Failed] = if left < run(b) {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(run(b)))),
+              )
+            })
+          }
+          res
+        }
+      } else if a_lit {
+        code {
+          right = run(b)
+          res: Result[(), Failed] = if run(a) < right {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(run(a)), right: Repr.repr(right))),
+              )
+            })
+          }
+          res
+        }
+      } else {
+        code {
+          left = run(a)
+          right = run(b)
+          res: Result[(), Failed] = if left < right {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(right))),
+              )
+            })
+          }
+          res
+        }
       }
     }
     code { run(a) <= run(b) } {
-      code {
-        left = run(a)
-        right = run(b)
-        res: Result[(), Failed] = if left <= right {
-          .ok(())
-        } else {
-          .err(Alloc {
-            Failed(
-              path: run(path),
-              line: run(line),
-              column: run(column),
-              check: run(text),
-              sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(right))),
-            )
-          })
+      a_lit = is_literal(a)
+      b_lit = is_literal(b)
+      if a_lit and b_lit {
+        code {
+          res: Result[(), Failed] = if run(a) <= run(b) {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(run(a)), right: Repr.repr(run(b)))),
+              )
+            })
+          }
+          res
         }
-        res
+      } else if b_lit {
+        code {
+          left = run(a)
+          res: Result[(), Failed] = if left <= run(b) {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(run(b)))),
+              )
+            })
+          }
+          res
+        }
+      } else if a_lit {
+        code {
+          right = run(b)
+          res: Result[(), Failed] = if run(a) <= right {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(run(a)), right: Repr.repr(right))),
+              )
+            })
+          }
+          res
+        }
+      } else {
+        code {
+          left = run(a)
+          right = run(b)
+          res: Result[(), Failed] = if left <= right {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(right))),
+              )
+            })
+          }
+          res
+        }
       }
     }
     code { run(a) > run(b) } {
-      code {
-        left = run(a)
-        right = run(b)
-        res: Result[(), Failed] = if left > right {
-          .ok(())
-        } else {
-          .err(Alloc {
-            Failed(
-              path: run(path),
-              line: run(line),
-              column: run(column),
-              check: run(text),
-              sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(right))),
-            )
-          })
+      a_lit = is_literal(a)
+      b_lit = is_literal(b)
+      if a_lit and b_lit {
+        code {
+          res: Result[(), Failed] = if run(a) > run(b) {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(run(a)), right: Repr.repr(run(b)))),
+              )
+            })
+          }
+          res
         }
-        res
+      } else if b_lit {
+        code {
+          left = run(a)
+          res: Result[(), Failed] = if left > run(b) {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(run(b)))),
+              )
+            })
+          }
+          res
+        }
+      } else if a_lit {
+        code {
+          right = run(b)
+          res: Result[(), Failed] = if run(a) > right {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(run(a)), right: Repr.repr(right))),
+              )
+            })
+          }
+          res
+        }
+      } else {
+        code {
+          left = run(a)
+          right = run(b)
+          res: Result[(), Failed] = if left > right {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(right))),
+              )
+            })
+          }
+          res
+        }
       }
     }
     code { run(a) >= run(b) } {
-      code {
-        left = run(a)
-        right = run(b)
-        res: Result[(), Failed] = if left >= right {
-          .ok(())
-        } else {
-          .err(Alloc {
-            Failed(
-              path: run(path),
-              line: run(line),
-              column: run(column),
-              check: run(text),
-              sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(right))),
-            )
-          })
+      a_lit = is_literal(a)
+      b_lit = is_literal(b)
+      if a_lit and b_lit {
+        code {
+          res: Result[(), Failed] = if run(a) >= run(b) {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(run(a)), right: Repr.repr(run(b)))),
+              )
+            })
+          }
+          res
         }
-        res
+      } else if b_lit {
+        code {
+          left = run(a)
+          res: Result[(), Failed] = if left >= run(b) {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(run(b)))),
+              )
+            })
+          }
+          res
+        }
+      } else if a_lit {
+        code {
+          right = run(b)
+          res: Result[(), Failed] = if run(a) >= right {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(run(a)), right: Repr.repr(right))),
+              )
+            })
+          }
+          res
+        }
+      } else {
+        code {
+          left = run(a)
+          right = run(b)
+          res: Result[(), Failed] = if left >= right {
+            .ok(())
+          } else {
+            .err(Alloc {
+              Failed(
+                path: run(path),
+                line: run(line),
+                column: run(column),
+                check: run(text),
+                sides: .some(Sides(left: Repr.repr(left), right: Repr.repr(right))),
+              )
+            })
+          }
+          res
+        }
       }
     }
     _ {

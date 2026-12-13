@@ -25,11 +25,11 @@ pub fn run_triangle() <window.Window, Gpu, Diverge> {
   pipe = gpu.pipeline(
     vertex: fn(v: Vertex, u: Uniforms) -> (Vec4, Inter) {
       scaled = v.pos * u.scale
-      clip = vec4(scaled.x, scaled.y, 0.0, 1.0)
+      clip: Vec4 = Convert.convert((scaled, 0.0, 1.0))
       (clip, Inter(color: v.color))
     },
     fragment: fn(inter: Inter, _u: Uniforms) -> Vec4 {
-      vec4(inter.color.x, inter.color.y, inter.color.z, 1.0)
+      Convert.convert((inter.color, 1.0))
     },
   )
   window.open("Smith Triangle", 800, 600) { win: mut window.Win ->

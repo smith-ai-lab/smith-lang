@@ -17,6 +17,7 @@ built:
   - "a block with a `try` that the call gives no type, refused with the type the block gives"
   - "the parameters of a lambda bound to a name that leaves their types out, each the smallest range that holds every argument of the calls of it in the same body, joined before the lambda is checked once with it, with its result what its body gives, and an error that names the range, the calls it was inferred from, and the use that needs less"
   - "a lambda bound to a name that leaves a type out, with no call of it in the same body to give the types, or called with what its own calls give so that the range grows with each look, refused with where to write them"
+  - "a float literal (including unary `-`) in a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) in either operand order, both in normal code and inside `expect { ... }`, or inside a tuple or `Convert.convert` argument whose expected type or matching `impl` fixes the float type, taking that float type (`f32` or `f64`) without implicit widening between `f32` and `f64`"
 ---
 
 # Inference
@@ -362,6 +363,24 @@ fn rounds(i: u64) -> Result[u64, str] {
 
 This is refused at the `try`: "this block gives `u64`, which `try` cannot return a failure from". The error names the type the block gives.
 
+## Float literals in comparisons and conversions
+
+An unsuffixed float literal (including unary `-`) takes the float type (`f32` or `f64`) its surrounding use expects, and defaults to `f64` only when nothing decides, as [Literals](literals.md#a-float-and-an-array) says.
+
+- In a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`), in either operand order and both in normal expressions and inside `expect { ... }`, a float literal takes the float type of the other operand.
+- In a tuple expression or a `Convert.convert(...)` call whose expected target type and matching `impl` determine a unique float type for that position, the float literal takes that type directly without an intermediate typed binding.
+
+```
+x: f32 = 1.5
+expect { x > 0.0 and x < 2.0 }
+```
+
+```
+clip: Vec4 = Convert.convert((scaled, 0.0, 1.0))
+```
+
+Values that already have distinct float types (`f32` and `f64`) are never widened implicitly: comparing an `f32` with an `f64` is still refused.
+
 ## The forms
 
 | Written | Is |
@@ -376,6 +395,7 @@ This is refused at the `try`: "this block gives `u64`, which `try` cannot return
 | `loop i in a..b invariant e { ... }` | `e` is proven before the first pass and at the end of each pass, and is known in the block and after the loop |
 | `double = fn(v) { v * 2 }` and `double(a)` | `v` has the range of what it is called with |
 | `xs = []` and a later `push` | The element is the range of what is pushed |
+| `x > 0.0` or `Convert.convert((scaled, 0.0, 1.0))` | The float literal takes `f32` from `x` or the matching `Convert` `impl` |
 | A value that nothing settles | Refused, with where to state its type |
 
 Next: [`if`](if.md)
