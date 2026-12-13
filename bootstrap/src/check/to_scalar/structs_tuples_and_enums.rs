@@ -160,11 +160,15 @@ impl<'a> Lowering<'a> {
     pub(super) fn offset(&self, ty: &Ty, fields: &[(String, Pos)]) -> (usize, usize) {
         let mut ty = ty.clone();
         let mut start = 0;
+        let mut in_secret = false;
         for (name, _) in fields {
             let Ty::Struct(s, args) = ty else {
                 unreachable!("checked")
             };
             let defs = self.typed.defs;
+            if defs.secret == Some(s) {
+                in_secret = true;
+            }
             let mut found = None;
             for (field, t) in defs.file.structs[s].fields.iter().zip(&defs.fields[s]) {
                 let t = t.subst(&args);
@@ -172,11 +176,20 @@ impl<'a> Lowering<'a> {
                     found = Some(t);
                     break;
                 }
-                start += self.size(&t);
+                start += if in_secret {
+                    self.unboxed_secret_size(&t)
+                } else {
+                    self.size(&t)
+                };
             }
             ty = found.expect("checked");
         }
-        (start, self.size(&ty))
+        let size = if in_secret {
+            self.unboxed_secret_size(&ty)
+        } else {
+            self.size(&ty)
+        };
+        (start, size)
     }
 
     /// Whether a field of a field, for each name, of a value of the type is
@@ -272,6 +285,23 @@ impl<'a> Lowering<'a> {
         let Ty::Struct(s, args) = of_ty else {
             unreachable!("checked")
         };
+        if defs.secret == Some(s) {
+            if let Some((field, ty)) = defs.file.structs[s]
+                .fields
+                .iter()
+                .zip(&defs.fields[s])
+                .find(|(f, _)| f.name == name)
+            {
+                let _ = field;
+                let ty = ty.subst(&args);
+                let out_vals = if values.len() != self.size(&ty) {
+                    self.box_from_secret(out, &ty, values)
+                } else {
+                    values
+                };
+                return (ty, out_vals);
+            }
+        }
         let mut at = 0;
         for (field, ty) in defs.file.structs[s].fields.iter().zip(&defs.fields[s]) {
             let ty = ty.subst(&args);

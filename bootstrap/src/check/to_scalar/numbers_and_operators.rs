@@ -1054,8 +1054,21 @@ impl<'a> Lowering<'a> {
         let typed = self.typed;
         if call.callee == "__secret_select" {
             let (_, which) = self.expr(out, &call.args[0].value, env);
-            let (ty, a_vals) = self.expr(out, &call.args[1].value, env);
-            let (_, b_vals) = self.expr(out, &call.args[2].value, env);
+            let eval_secret_operand =
+                |this: &mut Self, out: &mut Out<'a>, e: &'a Expr| -> (Ty, Vec<form::Value>) {
+                    if let Expr::Field { of, name, .. } = e
+                        && name == "value"
+                        && let Ty::Struct(s, args) = this.typed.type_of(of, env)
+                        && this.typed.defs.secret == Some(s)
+                        && let Some(inner_ty) = args.first()
+                    {
+                        let (_, raw) = this.expr(out, of, env);
+                        return (inner_ty.clone(), raw);
+                    }
+                    this.expr(out, e, env)
+                };
+            let (ty, a_vals) = eval_secret_operand(self, out, &call.args[1].value);
+            let (_, b_vals) = eval_secret_operand(self, out, &call.args[2].value);
             let on = which[0];
             let chosen = a_vals
                 .into_iter()

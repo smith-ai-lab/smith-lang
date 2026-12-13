@@ -4,7 +4,8 @@
 
 use std::path::PathBuf;
 
-use smith::{compile, lower, scalar};
+use smith::target::Target;
+use smith::{compile, emit_gpu_kernels, lower, scalar};
 
 use crate::Test;
 use crate::targets::{runnable, runs_as};
@@ -17,6 +18,34 @@ pub const ONCE: &[Test] = &[
     (
         "ml_benchmark_executables_stay_compact_without_unrolling",
         ml_benchmark_executables_stay_compact_without_unrolling,
+    ),
+    (
+        "saxpy_vectorizer_rejects_shifted_overlap_recurrence",
+        saxpy_vectorizer_rejects_shifted_overlap_recurrence,
+    ),
+    (
+        "saxpy_vectorizer_preserves_ssa_dominance_for_invariant_header_params",
+        saxpy_vectorizer_preserves_ssa_dominance_for_invariant_header_params,
+    ),
+    (
+        "no_alloc_and_freestanding_arrays_emit_zero_system_allocate",
+        no_alloc_and_freestanding_arrays_emit_zero_system_allocate,
+    ),
+    (
+        "secret_arrays_and_secret_enum_arrays_never_heap_allocate",
+        secret_arrays_and_secret_enum_arrays_never_heap_allocate,
+    ),
+    (
+        "nested_boxed_array_widening_preserves_elements",
+        nested_boxed_array_widening_preserves_elements,
+    ),
+    (
+        "gpu_kernel_reduction_on_non_homed_boxed_array_field",
+        gpu_kernel_reduction_on_non_homed_boxed_array_field,
+    ),
+    (
+        "shadowed_sum_function_is_not_lowered_as_cpu_gemm",
+        shadowed_sum_function_is_not_lowered_as_cpu_gemm,
     ),
 ];
 
@@ -204,3 +233,951 @@ fn main() <Console, Alloc> {
         runs_as(source.as_bytes(), target, &outcome);
     }
 }
+
+/// Regression test for Blocker 1: a shifted SAXPY recurrence
+/// `a[j + 1] = a[j + 1] + alpha * a[j]` overlaps across consecutive iterations
+/// and must NOT be vectorized by `try_vectorize_f32_saxpy`.
+fn saxpy_vectorizer_rejects_shifted_overlap_recurrence() {
+    use scalar::{
+        Binary, Bits, Block, Compare, Constant, End, FloatBinary, FloatBits, Function, Instruction,
+        Jump, Op, Place, Program, Type, Value,
+    };
+
+    let f32_ty = Type::Float(FloatBits::F32);
+    let u64_ty = Type::Int(Bits::B64);
+    let b8_ty = Type::Int(Bits::B8);
+    let mut types = Vec::new();
+    let mut fresh = |ty: Type| -> Value {
+        let v = Value(types.len());
+        types.push(ty);
+        v
+    };
+
+    let arr = fresh(Type::Address);
+    let one_f = fresh(f32_ty);
+    let two_f = fresh(f32_ty);
+    let zero = fresh(u64_ty);
+    let four = fresh(u64_ty);
+    let limit = fresh(u64_ty);
+    let c_init = fresh(Type::Address);
+
+    let mut entry_insts = vec![
+        Instruction {
+            results: vec![arr],
+            op: Op::Frame { bytes: 17 * 4 },
+            at: Place::NONE,
+        },
+        Instruction {
+            results: vec![one_f],
+            op: Op::Constant(Constant::Float(1.0f32.to_bits() as u64)),
+            at: Place::NONE,
+        },
+        Instruction {
+            results: vec![two_f],
+            op: Op::Constant(Constant::Float(2.0f32.to_bits() as u64)),
+            at: Place::NONE,
+        },
+        Instruction {
+            results: vec![zero],
+            op: Op::Constant(Constant::Int(0)),
+            at: Place::NONE,
+        },
+        Instruction {
+            results: vec![four],
+            op: Op::Constant(Constant::Int(4)),
+            at: Place::NONE,
+        },
+        Instruction {
+            results: vec![limit],
+            op: Op::Constant(Constant::Int(16)),
+            at: Place::NONE,
+        },
+    ];
+    for idx in 0..17u64 {
+        let off = fresh(u64_ty);
+        let p = fresh(Type::Address);
+        entry_insts.push(Instruction {
+            results: vec![off],
+            op: Op::Constant(Constant::Int(idx * 4)),
+            at: Place::NONE,
+        });
+        entry_insts.push(Instruction {
+            results: vec![p],
+            op: Op::Binary {
+                op: Binary::Add,
+                a: arr,
+                b: off,
+                secret: false,
+            },
+            at: Place::NONE,
+        });
+        entry_insts.push(Instruction {
+            results: Vec::new(),
+            op: Op::Store {
+                ty: f32_ty,
+                address: p,
+                value: one_f,
+            },
+            at: Place::NONE,
+        });
+    }
+    entry_insts.push(Instruction {
+        results: vec![c_init],
+        op: Op::Binary {
+            op: Binary::Add,
+            a: arr,
+            b: four,
+            secret: false,
+        },
+        at: Place::NONE,
+    });
+
+    // Loop header (block 1): params (j, b_ptr, c_ptr).
+    let j = fresh(u64_ty);
+    let b_ptr = fresh(Type::Address);
+    let c_ptr = fresh(Type::Address);
+    let bv = fresh(f32_ty);
+    let cv = fresh(f32_ty);
+    let prod = fresh(f32_ty);
+    let sum = fresh(f32_ty);
+    let one_u = fresh(u64_ty);
+    let j_next = fresh(u64_ty);
+    let b_next = fresh(Type::Address);
+    let c_next = fresh(Type::Address);
+    let cond = fresh(b8_ty);
+
+    let loop_block = Block {
+        params: vec![j, b_ptr, c_ptr],
+        instructions: vec![
+            Instruction {
+                results: vec![bv],
+                op: Op::Load {
+                    ty: f32_ty,
+                    address: b_ptr,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![cv],
+                op: Op::Load {
+                    ty: f32_ty,
+                    address: c_ptr,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![prod],
+                op: Op::FloatBinary {
+                    op: FloatBinary::Mul,
+                    a: two_f,
+                    b: bv,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![sum],
+                op: Op::FloatBinary {
+                    op: FloatBinary::Add,
+                    a: cv,
+                    b: prod,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: Vec::new(),
+                op: Op::Store {
+                    ty: f32_ty,
+                    address: c_ptr,
+                    value: sum,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![one_u],
+                op: Op::Constant(Constant::Int(1)),
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![j_next],
+                op: Op::Binary {
+                    op: Binary::Add,
+                    a: j,
+                    b: one_u,
+                    secret: false,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![b_next],
+                op: Op::Binary {
+                    op: Binary::Add,
+                    a: b_ptr,
+                    b: four,
+                    secret: false,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![c_next],
+                op: Op::Binary {
+                    op: Binary::Add,
+                    a: c_ptr,
+                    b: four,
+                    secret: false,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![cond],
+                op: Op::Compare {
+                    op: Compare::LessU,
+                    a: j_next,
+                    b: limit,
+                    secret: false,
+                },
+                at: Place::NONE,
+            },
+        ],
+        end: End::Switch {
+            on: cond,
+            jumps: vec![
+                Jump {
+                    block: 2,
+                    args: Vec::new(),
+                },
+                Jump {
+                    block: 1,
+                    args: vec![j_next, b_next, c_next],
+                },
+            ],
+        },
+    };
+
+    // Exit block (block 2): return 0 iff a[16] == 2^17 - 1 == 131071.0.
+    let off16 = fresh(u64_ty);
+    let p16 = fresh(Type::Address);
+    let v16 = fresh(f32_ty);
+    let bits16 = fresh(Type::Int(Bits::B32));
+    let expected_bits = fresh(Type::Int(Bits::B32));
+    let ok = fresh(b8_ty);
+    let z8 = fresh(b8_ty);
+    let one8 = fresh(b8_ty);
+    let status = fresh(b8_ty);
+
+    let exit_block = Block {
+        params: Vec::new(),
+        instructions: vec![
+            Instruction {
+                results: vec![off16],
+                op: Op::Constant(Constant::Int(16 * 4)),
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![p16],
+                op: Op::Binary {
+                    op: Binary::Add,
+                    a: arr,
+                    b: off16,
+                    secret: false,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![v16],
+                op: Op::Load {
+                    ty: f32_ty,
+                    address: p16,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![bits16],
+                op: Op::FloatBits(v16),
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![expected_bits],
+                op: Op::Constant(Constant::Int(131071.0f32.to_bits() as u64)),
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![ok],
+                op: Op::Compare {
+                    op: Compare::Equal,
+                    a: bits16,
+                    b: expected_bits,
+                    secret: false,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![z8],
+                op: Op::Constant(Constant::Int(0)),
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![one8],
+                op: Op::Constant(Constant::Int(1)),
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![status],
+                op: Op::Choose {
+                    on: ok,
+                    then: z8,
+                    otherwise: one8,
+                    secret: false,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: Vec::new(),
+                op: Op::System {
+                    call: scalar::System::Exit,
+                    args: vec![status],
+                },
+                at: Place::NONE,
+            },
+        ],
+        end: End::Return(Vec::new()),
+    };
+
+    let entry_block = Block {
+        params: Vec::new(),
+        instructions: entry_insts,
+        end: End::Jump(Jump {
+            block: 1,
+            args: vec![zero, arr, c_init],
+        }),
+    };
+
+    let func = Function {
+        name: "shifted_recurrence".to_string(),
+        types,
+        results: Vec::new(),
+        cold: false,
+        blocks: vec![entry_block, loop_block, exit_block],
+    };
+    let prog = Program {
+        data: Vec::new(),
+        functions: vec![func],
+        main: 0,
+    };
+    scalar::check(&prog).expect("input IR well-formed");
+
+    let unrolled = scalar::unroll_program(&prog);
+    scalar::check(&unrolled).expect("unrolled IR well-formed");
+    assert!(
+        !unrolled.functions[0]
+            .types
+            .iter()
+            .any(|t| matches!(t, Type::Vector(_))),
+        "shifted recurrence must not be SIMD-vectorized"
+    );
+    let out = scalar::run(&unrolled);
+    assert_eq!(out.status, 0, "shifted recurrence produced wrong result");
+}
+
+/// Regression test for Blocker 2: when `alpha`, `limit`, or `b_base` are
+/// loop-invariant parameters of `header` (passed unchanged on the backedge),
+/// `try_vectorize_f32_saxpy` must remap them to `pre_params` so the output IR
+/// satisfies SSA dominance (`scalar::check`).
+fn saxpy_vectorizer_preserves_ssa_dominance_for_invariant_header_params() {
+    use scalar::{
+        Binary, Bits, Block, Compare, Constant, End, FloatBinary, FloatBits, Function, Instruction,
+        Jump, Op, Place, Program, Type, Value,
+    };
+
+    let f32_ty = Type::Float(FloatBits::F32);
+    let u64_ty = Type::Int(Bits::B64);
+    let b8_ty = Type::Int(Bits::B8);
+    let mut types = Vec::new();
+    let mut fresh = |ty: Type| -> Value {
+        let v = Value(types.len());
+        types.push(ty);
+        v
+    };
+
+    let c_arr = fresh(Type::Address);
+    let b_arr = fresh(Type::Address);
+    let one_f = fresh(f32_ty);
+    let alpha_init = fresh(f32_ty);
+    let zero = fresh(u64_ty);
+    let limit_init = fresh(u64_ty);
+
+    let mut entry_insts = vec![
+        Instruction {
+            results: vec![c_arr],
+            op: Op::Frame { bytes: 16 * 4 },
+            at: Place::NONE,
+        },
+        Instruction {
+            results: vec![b_arr],
+            op: Op::Frame { bytes: 16 * 4 },
+            at: Place::NONE,
+        },
+        Instruction {
+            results: vec![one_f],
+            op: Op::Constant(Constant::Float(1.0f32.to_bits() as u64)),
+            at: Place::NONE,
+        },
+        Instruction {
+            results: vec![alpha_init],
+            op: Op::Constant(Constant::Float(3.0f32.to_bits() as u64)),
+            at: Place::NONE,
+        },
+        Instruction {
+            results: vec![zero],
+            op: Op::Constant(Constant::Int(0)),
+            at: Place::NONE,
+        },
+        Instruction {
+            results: vec![limit_init],
+            op: Op::Constant(Constant::Int(16)),
+            at: Place::NONE,
+        },
+    ];
+    for idx in 0..16u64 {
+        let off = fresh(u64_ty);
+        let cp = fresh(Type::Address);
+        let bp = fresh(Type::Address);
+        entry_insts.push(Instruction {
+            results: vec![off],
+            op: Op::Constant(Constant::Int(idx * 4)),
+            at: Place::NONE,
+        });
+        entry_insts.push(Instruction {
+            results: vec![cp],
+            op: Op::Binary {
+                op: Binary::Add,
+                a: c_arr,
+                b: off,
+                secret: false,
+            },
+            at: Place::NONE,
+        });
+        entry_insts.push(Instruction {
+            results: vec![bp],
+            op: Op::Binary {
+                op: Binary::Add,
+                a: b_arr,
+                b: off,
+                secret: false,
+            },
+            at: Place::NONE,
+        });
+        entry_insts.push(Instruction {
+            results: Vec::new(),
+            op: Op::Store {
+                ty: f32_ty,
+                address: cp,
+                value: one_f,
+            },
+            at: Place::NONE,
+        });
+        entry_insts.push(Instruction {
+            results: Vec::new(),
+            op: Op::Store {
+                ty: f32_ty,
+                address: bp,
+                value: one_f,
+            },
+            at: Place::NONE,
+        });
+    }
+
+    let j = fresh(u64_ty);
+    let alpha_p = fresh(f32_ty);
+    let limit_p = fresh(u64_ty);
+    let b_base_p = fresh(Type::Address);
+    let two_u = fresh(u64_ty);
+    let byte_off = fresh(u64_ty);
+    let c_addr = fresh(Type::Address);
+    let b_addr = fresh(Type::Address);
+    let cv = fresh(f32_ty);
+    let bv = fresh(f32_ty);
+    let prod = fresh(f32_ty);
+    let sum = fresh(f32_ty);
+    let one_u = fresh(u64_ty);
+    let j_next = fresh(u64_ty);
+    let cond = fresh(b8_ty);
+
+    let loop_block = Block {
+        params: vec![j, alpha_p, limit_p, b_base_p],
+        instructions: vec![
+            Instruction {
+                results: vec![two_u],
+                op: Op::Constant(Constant::Int(2)),
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![byte_off],
+                op: Op::Binary {
+                    op: Binary::ShiftLeft,
+                    a: j,
+                    b: two_u,
+                    secret: false,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![c_addr],
+                op: Op::Binary {
+                    op: Binary::Add,
+                    a: c_arr,
+                    b: byte_off,
+                    secret: false,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![b_addr],
+                op: Op::Binary {
+                    op: Binary::Add,
+                    a: b_base_p,
+                    b: byte_off,
+                    secret: false,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![cv],
+                op: Op::Load {
+                    ty: f32_ty,
+                    address: c_addr,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![bv],
+                op: Op::Load {
+                    ty: f32_ty,
+                    address: b_addr,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![prod],
+                op: Op::FloatBinary {
+                    op: FloatBinary::Mul,
+                    a: alpha_p,
+                    b: bv,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![sum],
+                op: Op::FloatBinary {
+                    op: FloatBinary::Add,
+                    a: cv,
+                    b: prod,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: Vec::new(),
+                op: Op::Store {
+                    ty: f32_ty,
+                    address: c_addr,
+                    value: sum,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![one_u],
+                op: Op::Constant(Constant::Int(1)),
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![j_next],
+                op: Op::Binary {
+                    op: Binary::Add,
+                    a: j,
+                    b: one_u,
+                    secret: false,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![cond],
+                op: Op::Compare {
+                    op: Compare::LessU,
+                    a: j_next,
+                    b: limit_p,
+                    secret: false,
+                },
+                at: Place::NONE,
+            },
+        ],
+        end: End::Switch {
+            on: cond,
+            jumps: vec![
+                Jump {
+                    block: 2,
+                    args: Vec::new(),
+                },
+                Jump {
+                    block: 1,
+                    args: vec![j_next, alpha_p, limit_p, b_base_p],
+                },
+            ],
+        },
+    };
+
+    // Exit block: check c[15] == 1.0 + 3.0 * 1.0 == 4.0.
+    let off15 = fresh(u64_ty);
+    let p15 = fresh(Type::Address);
+    let v15 = fresh(f32_ty);
+    let bits15 = fresh(Type::Int(Bits::B32));
+    let expected_bits = fresh(Type::Int(Bits::B32));
+    let ok = fresh(b8_ty);
+    let z8 = fresh(b8_ty);
+    let one8 = fresh(b8_ty);
+    let status = fresh(b8_ty);
+
+    let exit_block = Block {
+        params: Vec::new(),
+        instructions: vec![
+            Instruction {
+                results: vec![off15],
+                op: Op::Constant(Constant::Int(15 * 4)),
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![p15],
+                op: Op::Binary {
+                    op: Binary::Add,
+                    a: c_arr,
+                    b: off15,
+                    secret: false,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![v15],
+                op: Op::Load {
+                    ty: f32_ty,
+                    address: p15,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![bits15],
+                op: Op::FloatBits(v15),
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![expected_bits],
+                op: Op::Constant(Constant::Int(4.0f32.to_bits() as u64)),
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![ok],
+                op: Op::Compare {
+                    op: Compare::Equal,
+                    a: bits15,
+                    b: expected_bits,
+                    secret: false,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![z8],
+                op: Op::Constant(Constant::Int(0)),
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![one8],
+                op: Op::Constant(Constant::Int(1)),
+                at: Place::NONE,
+            },
+            Instruction {
+                results: vec![status],
+                op: Op::Choose {
+                    on: ok,
+                    then: z8,
+                    otherwise: one8,
+                    secret: false,
+                },
+                at: Place::NONE,
+            },
+            Instruction {
+                results: Vec::new(),
+                op: Op::System {
+                    call: scalar::System::Exit,
+                    args: vec![status],
+                },
+                at: Place::NONE,
+            },
+        ],
+        end: End::Return(Vec::new()),
+    };
+
+    let entry_block = Block {
+        params: Vec::new(),
+        instructions: entry_insts,
+        end: End::Jump(Jump {
+            block: 1,
+            args: vec![zero, alpha_init, limit_init, b_arr],
+        }),
+    };
+
+    let func = Function {
+        name: "invariant_header_params".to_string(),
+        types,
+        results: Vec::new(),
+        cold: false,
+        blocks: vec![entry_block, loop_block, exit_block],
+    };
+    let prog = Program {
+        data: Vec::new(),
+        functions: vec![func],
+        main: 0,
+    };
+    scalar::check(&prog).expect("input IR well-formed");
+
+    let unrolled = scalar::unroll_program(&prog);
+    scalar::check(&unrolled).expect("vectorized IR must satisfy SSA dominance");
+    assert!(
+        unrolled.functions[0]
+            .types
+            .iter()
+            .any(|t| matches!(t, Type::Vector(_))),
+        "disjoint SAXPY with invariant header params should vectorize"
+    );
+    let out = scalar::run(&unrolled);
+    assert_eq!(out.status, 0, "vectorized SAXPY produced wrong result");
+}
+
+/// Regression test for Blocker 3: no-`<Alloc>` functions and freestanding
+/// `aarch64-none` programs with large `[256]u8` and `[32]f32` arrays must
+/// never emit `System::Allocate`.
+fn no_alloc_and_freestanding_arrays_emit_zero_system_allocate() {
+    let source = r#"use std.console (Console, print)
+
+fn make_bytes() -> [256]u8 {
+  for i { i % 256 }
+}
+
+fn make_floats() -> [32]f32 {
+  for i { float(i) * 0.5 }
+}
+
+fn check_arrays() -> bool {
+  bs = make_bytes()
+  fs = make_floats()
+  total = sum(fs)
+  bs[200] == 200 and total == 248.0
+}
+
+fn main() <Console> {
+  if check_arrays() {
+    print("ok")
+  } else {
+    print("bad")
+  }
+}
+"#;
+    let program = lower(source.as_bytes()).expect("no-Alloc program lowers");
+    assert!(
+        !program.allocates(),
+        "no-Alloc program with [256]u8 and [32]f32 must not allocate"
+    );
+    for f in &program.functions {
+        for b in &f.blocks {
+            for i in &b.instructions {
+                assert!(
+                    !matches!(
+                        i.op,
+                        scalar::Op::System {
+                            call: scalar::System::Allocate,
+                            ..
+                        }
+                    ),
+                    "unexpected System::Allocate in {}",
+                    f.name
+                );
+            }
+        }
+    }
+    let out = scalar::run(&program);
+    assert_eq!(out.status, 0, "no-Alloc program returned wrong status");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "ok\n");
+
+    let bare_metal_source = r#"fn make_bytes() -> [256]u8 {
+  for i { i % 256 }
+}
+
+fn make_floats() -> [32]f32 {
+  for i { float(i) * 0.5 }
+}
+
+fn main() {
+  bs = make_bytes()
+  fs = make_floats()
+  _ = bs[200]
+  _ = sum(fs)
+}
+"#;
+    let bare_prog = lower(bare_metal_source.as_bytes()).expect("bare-metal program lowers");
+    assert!(
+        !bare_prog.allocates(),
+        "bare-metal program with [256]u8 and [32]f32 must not allocate"
+    );
+    let elf = compile(bare_metal_source.as_bytes(), Target::Aarch64None)
+        .expect("freestanding aarch64-none compile succeeds");
+    assert!(elf.starts_with(b"\x7fELF"), "expected ELF header");
+}
+
+/// Regression test for Blocker 4: `Secret[[200]Byte]`, `Secret[[32]f32]`, and
+/// `[200]Option[Secret[Byte]]` must never heap-allocate their secret data.
+fn secret_arrays_and_secret_enum_arrays_never_heap_allocate() {
+    let source = r#"use std.console (Console, print)
+use std.secret (Secret, reveal, secret, select)
+
+fn touch_secret_bytes(a: Secret[[200]Byte], b: Secret[[200]Byte], pick: Secret[bool]) -> Secret[Byte] {
+  mut chosen = select(pick, a, b)
+  chosen[199] = secret(42)
+  chosen[199]
+}
+
+fn touch_secret_floats(a: Secret[[32]f32]) -> Secret[f32] {
+  a[31]
+}
+
+fn touch_secret_enum_array() -> Byte {
+  arr: [200]Option[Secret[Byte]] = for i {
+    if i == 150 {
+      .some(secret(77))
+    } else {
+      .none
+    }
+  }
+  match arr[150] {
+    .some(v) { reveal(v) }
+    .none { 0 }
+  }
+}
+
+fn main() <Console, Alloc> {
+  raw_a: [200]Byte = for i { i % 200 }
+  raw_b: [200]Byte = for i { (i + 1) % 200 }
+  sa: Secret[[200]Byte] = secret(raw_a)
+  sb: Secret[[200]Byte] = secret(raw_b)
+  r1 = reveal(touch_secret_bytes(sa, sb, secret(true)))
+
+  raw_f: [32]f32 = for i { float(i) * 0.5 }
+  sf: Secret[[32]f32] = secret(raw_f)
+  r2 = reveal(touch_secret_floats(sf))
+
+  r3 = touch_secret_enum_array()
+  print("{r1} {r2} {r3}")
+}
+"#;
+    let program = lower(source.as_bytes()).expect("secret arrays program lowers");
+    scalar::check(&program).expect("secret arrays IR well-formed");
+    for name in [
+        "touch_secret_bytes",
+        "touch_secret_floats",
+        "touch_secret_enum_array",
+    ] {
+        let f = program
+            .functions
+            .iter()
+            .find(|f| f.name.ends_with(name))
+            .unwrap_or_else(|| panic!("missing function {name}"));
+        assert!(
+            !scalar::handler::takes_room(&program, f),
+            "secret function {name} must not allocate on the heap"
+        );
+    }
+    let out = scalar::run(&program);
+    assert_eq!(out.status, 0);
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "42 15.5 77\n");
+}
+
+/// Regression test for Blocker 5: widening nested boxed arrays
+/// (`[130][130]u8` -> `[130][130]u32`) must widen inner elements instead of
+/// treating `[Type::Address] == [Type::Address]` as identical.
+fn nested_boxed_array_widening_preserves_elements() {
+    let source = r#"use std.console (Console, print)
+
+trait ToU32[T] {
+  fn to_u32(x: T) -> u32
+}
+
+impl ToU32[u32] {
+  fn to_u32(x: u32) -> u32 { x }
+}
+
+fn sum_corners[T: ToU32](grid: [130][130]T) -> u64 {
+  a: u64 = to_u32(grid[0][0])
+  b: u64 = to_u32(grid[0][129])
+  c: u64 = to_u32(grid[129][0])
+  d: u64 = to_u32(grid[129][129])
+  a + b + c + d
+}
+
+fn main() <Console, Alloc> {
+  small: [130][130]u8 = for i {
+    for j { (i + j) % 200 }
+  }
+  print("{sum_corners(small)}")
+}
+"#;
+    let out = eval_stdout(source);
+    // (0+0)%200 + (0+129)%200 + (129+0)%200 + (129+129)%200 = 0 + 129 + 129 + 58 = 316.
+    assert_eq!(out, "316\n");
+}
+
+/// Regression test for Blocker 6: `sum(s.arr)` and `mean(s.arr)` on a
+/// non-homed boxed array field inside a GPU device scope must not fall through
+/// to scalar-folding `Type::Address` as a float.
+fn gpu_kernel_reduction_on_non_homed_boxed_array_field() {
+    let source = r#"use std.console (Console, print)
+
+struct Holder {
+  arr: [32]f32
+}
+
+fn compute(h: Holder) -> [4]f32 <Gpu> {
+  with device(gpu)
+  for k { sum(h.arr) + mean(h.arr) + float(k) }
+}
+
+fn main() <Gpu, Console, Alloc> {
+  h = Holder(arr: for i { float(i) })
+  res = compute(h)
+  print("{res[0]} {res[3]}")
+}
+"#;
+    let _kernels = emit_gpu_kernels(source.as_bytes()).expect("GPU kernels emit cleanly");
+    let program = lower(source.as_bytes()).expect("program lowers cleanly");
+    scalar::check(&program).expect("IR well-formed");
+    let out = scalar::run(&program);
+    assert_eq!(out.status, 0);
+    // sum(0..32) = 496.0, mean(0..32) = 15.5, sum + mean = 511.5.
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "511.5 514.5\n");
+}
+
+/// Regression test for Polish 1: a user-defined function named `sum` must not
+/// be hijacked by `try_lower_cpu_gemm`.
+fn shadowed_sum_function_is_not_lowered_as_cpu_gemm() {
+    let source = r#"use std.console (Console, print)
+
+fn sum(xs: [4]f32) -> f32 {
+  999.0 + xs[0]
+}
+
+fn main() <Console, Alloc> {
+  a: [5, 4]f32 = for i, k { float(i + k + 1) }
+  b: [4, 5]f32 = for k, j { float(k + j + 1) }
+  c: [5, 5]f32 = for i, j { sum(for k { a[i, k] * b[k, j] }) }
+  print("{c[0, 0]}")
+}
+"#;
+    // a[0, 0] * b[0, 0] = 1.0 * 1.0 = 1.0; user sum returns 999.0 + 1.0 = 1000.0.
+    let out = eval_stdout(source);
+    assert_eq!(out, "1000.0\n");
+}
+
