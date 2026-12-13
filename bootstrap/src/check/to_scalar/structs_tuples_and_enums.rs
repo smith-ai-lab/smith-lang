@@ -86,7 +86,13 @@ impl<'a> Lowering<'a> {
 
     /// The places of an enum, as the rule in the head of `to_scalar.rs` gives.
     pub(super) fn layout(&self, e: usize, args: &[Ty]) -> Rc<Layout> {
-        let key = (e, args.to_vec());
+        self.layout_mode(e, args, false)
+    }
+
+    /// The places of an enum, keeping fixed-size arrays/matrices inside
+    /// variants unboxed when `in_secret` is true.
+    pub(super) fn layout_mode(&self, e: usize, args: &[Ty], in_secret: bool) -> Rc<Layout> {
+        let key = (e, args.to_vec(), in_secret);
         if let Some(cached) = self.layouts.borrow().get(&key) {
             return Rc::clone(cached);
         }
@@ -94,7 +100,14 @@ impl<'a> Lowering<'a> {
         let mut held = Vec::new();
         for t in &defs.cases[e] {
             held.push(match t {
-                Some(t) => self.scalars(&t.subst(args)),
+                Some(t) => {
+                    let sub = t.subst(args);
+                    if in_secret {
+                        self.unboxed_secret_scalars(&sub)
+                    } else {
+                        self.scalars(&sub)
+                    }
+                }
                 None => Vec::new(),
             });
         }
@@ -285,22 +298,20 @@ impl<'a> Lowering<'a> {
         let Ty::Struct(s, args) = of_ty else {
             unreachable!("checked")
         };
-        if defs.secret == Some(s) {
-            if let Some((field, ty)) = defs.file.structs[s]
+        if defs.secret == Some(s)
+            && let Some((_, ty)) = defs.file.structs[s]
                 .fields
                 .iter()
                 .zip(&defs.fields[s])
                 .find(|(f, _)| f.name == name)
-            {
-                let _ = field;
-                let ty = ty.subst(&args);
-                let out_vals = if values.len() != self.size(&ty) {
-                    self.box_from_secret(out, &ty, values)
-                } else {
-                    values
-                };
-                return (ty, out_vals);
-            }
+        {
+            let ty = ty.subst(&args);
+            let out_vals = if values.len() != self.size(&ty) {
+                self.box_from_secret(out, &ty, values)
+            } else {
+                values
+            };
+            return (ty, out_vals);
         }
         let mut at = 0;
         for (field, ty) in defs.file.structs[s].fields.iter().zip(&defs.fields[s]) {

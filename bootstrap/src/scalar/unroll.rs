@@ -1163,6 +1163,7 @@ fn try_vectorize_f32_saxpy(
 
     // 1. Preheader: splat alpha, check `limit <u 8`.
     let pre_params: Vec<Value> = param_types.iter().map(|&t| fresh(f, t)).collect();
+    let mut pre_insts = Vec::new();
     let remap_to_pre = |v: Value| -> Value {
         if defs[v.0] == Some((header, None))
             && let Some(pos) = header_params.iter().position(|&p| p == v)
@@ -1172,35 +1173,48 @@ fn try_vectorize_f32_saxpy(
         v
     };
     let alpha_pre = remap_to_pre(alpha);
-    let limit_pre = remap_to_pre(limit);
+    let limit_pre = if matches!(defs[limit.0], Some((b, Some(_))) if b == header)
+        && let Some(n) = consts[limit.0]
+    {
+        let c = fresh(f, f.types[limit.0]);
+        pre_insts.push(Instruction {
+            results: vec![c],
+            op: Op::Constant(Constant::Int(n)),
+            at: Place::NONE,
+        });
+        c
+    } else {
+        remap_to_pre(limit)
+    };
     let j_init = pre_params[iv_pos];
     let v_alpha = fresh(f, vty);
     let eight = fresh(f, u64_ty);
     let too_small = fresh(f, b8_ty);
+    pre_insts.extend([
+        Instruction {
+            results: vec![v_alpha],
+            op: Op::VectorSplat(alpha_pre),
+            at: Place::NONE,
+        },
+        Instruction {
+            results: vec![eight],
+            op: Op::Constant(Constant::Int(8)),
+            at: Place::NONE,
+        },
+        Instruction {
+            results: vec![too_small],
+            op: Op::Compare {
+                op: Compare::LessU,
+                a: limit_pre,
+                b: eight,
+                secret: false,
+            },
+            at: Place::NONE,
+        },
+    ]);
     let preheader = Block {
         params: pre_params.clone(),
-        instructions: vec![
-            Instruction {
-                results: vec![v_alpha],
-                op: Op::VectorSplat(alpha_pre),
-                at: Place::NONE,
-            },
-            Instruction {
-                results: vec![eight],
-                op: Op::Constant(Constant::Int(8)),
-                at: Place::NONE,
-            },
-            Instruction {
-                results: vec![too_small],
-                op: Op::Compare {
-                    op: Compare::LessU,
-                    a: limit_pre,
-                    b: eight,
-                    secret: false,
-                },
-                at: Place::NONE,
-            },
-        ],
+        instructions: pre_insts,
         end: End::Switch {
             on: too_small,
             jumps: vec![
@@ -1680,7 +1694,7 @@ fn saxpy_addrs_safe(
                 let pos = f.blocks[b].params.iter().position(|&p| p == v)?;
                 let mut root: Option<Value> = None;
                 let mut found_any = false;
-                for (_pb, pblk) in f.blocks.iter().enumerate() {
+                for pblk in &f.blocks {
                     for j in jumps(&pblk.end) {
                         if j.block != b {
                             continue;

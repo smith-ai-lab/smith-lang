@@ -172,13 +172,22 @@ pub(super) fn lower_gpu_kernels(
 /// and of `alloc` passed when `tasks` says so. A program without them is one
 /// the evaluator runs from `start`, which then gives what it gives.
 fn lower_with(typed: &Typed, start: Instance, tasks: bool) -> Result<form::Program, Vec<Error>> {
-    // A `main` that takes the words it was started with is called by the
-    // runtime's `Start`, which the system's start-up code calls.
-    let takes = !typed.defs.view(start.template).params.is_empty();
     let allow_boxed_arrays = matches!(
         start.template,
         Template::Free(f) if typed.defs.signatures[f].effects.iter().any(Effect::is_alloc)
     );
+    lower_with_boxed(typed, start, tasks, allow_boxed_arrays)
+}
+
+fn lower_with_boxed(
+    typed: &Typed,
+    start: Instance,
+    tasks: bool,
+    allow_boxed_arrays: bool,
+) -> Result<form::Program, Vec<Error>> {
+    // A `main` that takes the words it was started with is called by the
+    // runtime's `Start`, which the system's start-up code calls.
+    let takes = !typed.defs.view(start.template).params.is_empty();
     let mut lowering = Lowering::new(typed, false, allow_boxed_arrays);
     lowering.add(Body::Copy(start));
     if takes {
@@ -312,7 +321,7 @@ enum Body {
     DrawnAt(Ty),
 }
 
-type LayoutCache = RefCell<Map<(usize, Vec<Ty>), Rc<structs_tuples_and_enums::Layout>>>;
+type LayoutCache = RefCell<Map<(usize, Vec<Ty>, bool), Rc<structs_tuples_and_enums::Layout>>>;
 
 struct Lowering<'a> {
     typed: &'a Typed<'a>,
@@ -1435,7 +1444,7 @@ impl<'a> Lowering<'a> {
             }
             Ty::Enum(e, args) => {
                 put(form::Type::Int(form::Bits::B8));
-                for &place in &self.layout(*e, args).places {
+                for &place in &self.layout_mode(*e, args, in_secret).places {
                     put(place);
                 }
             }
@@ -1506,6 +1515,17 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// The scalar types `ty` lowers to when kept unboxed inside `Secret[...]`.
+    pub(super) fn unboxed_secret_scalars(&self, ty: &Ty) -> Vec<form::Type> {
+        let mut all = Vec::new();
+        if self.boxed(ty) {
+            all.push(form::Type::Address);
+        } else {
+            self.unboxed_into_mode(ty, true, &mut |t| all.push(t));
+        }
+        all
+    }
+
     /// How many scalars `ty` lowers to when kept unboxed inside `Secret[...]`.
     pub(super) fn unboxed_secret_size(&self, ty: &Ty) -> usize {
         let mut n = 0;
@@ -1571,6 +1591,44 @@ impl<'a> Lowering<'a> {
                     at += n;
                 }
                 unboxed
+            }
+            Ty::Enum(e, args) if !self.boxed(ty) => {
+                let normal_layout = self.layout(*e, args);
+                let secret_layout = self.layout_mode(*e, args, true);
+                let needs_convert = normal_layout.places != secret_layout.places
+                    || defs.cases[*e].iter().flatten().any(|c| {
+                        let sub = c.subst(args);
+                        self.size(&sub) != self.unboxed_secret_size(&sub)
+                    });
+                if !needs_convert {
+                    return values;
+                }
+                let tag = values[0];
+                let held = &values[1..];
+                let mut out_types = Vec::with_capacity(1 + secret_layout.places.len());
+                out_types.push(form::Type::Int(form::Bits::B8));
+                out_types.extend_from_slice(&secret_layout.places);
+                let arms = out.switch(tag, defs.cases[*e].len());
+                let mut ends = Vec::with_capacity(arms.len());
+                for (k, arm_blk) in arms.into_iter().enumerate() {
+                    out.current = arm_blk;
+                    let mut places: Vec<form::Value> =
+                        secret_layout.places.iter().map(|&t| out.zero(t)).collect();
+                    if let Some(payload) = &defs.cases[*e][k] {
+                        let sub = payload.subst(args);
+                        let normal_vals: Vec<form::Value> =
+                            normal_layout.cases[k].iter().map(|&p| held[p]).collect();
+                        let unboxed_vals = self.unbox_for_secret(out, &sub, normal_vals);
+                        for (&p, v) in secret_layout.cases[k].iter().zip(unboxed_vals) {
+                            places[p] = v;
+                        }
+                    }
+                    let mut arm_res = Vec::with_capacity(1 + places.len());
+                    arm_res.push(tag);
+                    arm_res.extend(places);
+                    ends.push((out.current, arm_res));
+                }
+                out.join(&out_types, ends)
             }
             _ => values,
         }
@@ -1638,6 +1696,44 @@ impl<'a> Lowering<'a> {
                     at += n;
                 }
                 boxed
+            }
+            Ty::Enum(e, args) if !self.boxed(ty) => {
+                let normal_layout = self.layout(*e, args);
+                let secret_layout = self.layout_mode(*e, args, true);
+                let needs_convert = normal_layout.places != secret_layout.places
+                    || defs.cases[*e].iter().flatten().any(|c| {
+                        let sub = c.subst(args);
+                        self.size(&sub) != self.unboxed_secret_size(&sub)
+                    });
+                if !needs_convert {
+                    return values;
+                }
+                let tag = values[0];
+                let held = &values[1..];
+                let mut out_types = Vec::with_capacity(1 + normal_layout.places.len());
+                out_types.push(form::Type::Int(form::Bits::B8));
+                out_types.extend_from_slice(&normal_layout.places);
+                let arms = out.switch(tag, defs.cases[*e].len());
+                let mut ends = Vec::with_capacity(arms.len());
+                for (k, arm_blk) in arms.into_iter().enumerate() {
+                    out.current = arm_blk;
+                    let mut places: Vec<form::Value> =
+                        normal_layout.places.iter().map(|&t| out.zero(t)).collect();
+                    if let Some(payload) = &defs.cases[*e][k] {
+                        let sub = payload.subst(args);
+                        let secret_vals: Vec<form::Value> =
+                            secret_layout.cases[k].iter().map(|&p| held[p]).collect();
+                        let boxed_vals = self.box_from_secret(out, &sub, secret_vals);
+                        for (&p, v) in normal_layout.cases[k].iter().zip(boxed_vals) {
+                            places[p] = v;
+                        }
+                    }
+                    let mut arm_res = Vec::with_capacity(1 + places.len());
+                    arm_res.push(tag);
+                    arm_res.extend(places);
+                    ends.push((out.current, arm_res));
+                }
+                out.join(&out_types, ends)
             }
             _ => values,
         }
@@ -2549,17 +2645,17 @@ impl<'a> Lowering<'a> {
                     let (mut start, mut size) = self.offset(&ty, fields);
                     let mut value = value;
                     if let Some(element) = element {
-                        let (is_secret_array, array) = match self.typed.type_of(&element.0, env) {
+                        let (secret_struct, array) = match self.typed.type_of(&element.0, env) {
                             Ty::Struct(s, mut args)
                                 if self.typed.defs.secret == Some(s)
                                     && matches!(args.first(), Some(Ty::Array(..))) =>
                             {
-                                (true, args.remove(0))
+                                (Some(s), args.remove(0))
                             }
-                            other => (false, other),
+                            other => (None, other),
                         };
                         let (of, n) = array.elements().expect("checked");
-                        if !is_secret_array && self.is_boxed_array(&array) {
+                        if secret_struct.is_none() && self.is_boxed_array(&array) {
                             let old_ptr = out.names()[at].values[start];
                             let (new_ptr, scalars, stride) = self.alloc_boxed_array(out, of, n);
                             let byte_len = out.int(form::Bits::B64, i128::from(n * stride));
@@ -2602,8 +2698,12 @@ impl<'a> Lowering<'a> {
                                     // The array is written to the frame, the element
                                     // is stored in it, and the array is read back.
                                     let held = out.names()[at].values[start..start + size].to_vec();
+                                    let elem_ty = match secret_struct {
+                                        Some(s) => Ty::Struct(s, vec![of.clone()]),
+                                        None => of.clone(),
+                                    };
                                     let (frame, scalars, stride) =
-                                        self.written_to_frame(out, of, n, &held);
+                                        self.written_to_frame(out, &elem_ty, n, &held);
                                     let address = self.element_address(
                                         out,
                                         frame,
