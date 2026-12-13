@@ -180,14 +180,14 @@ int main(void) {
 /* ========================================================================= */
 /* Benchmark 2: Transformer (RMSNorm + Causal RoPE Attn + SwiGLU) + Titans   */
 /* + reverse-mode autodiff + Muon (3 NS steps)                               */
-/* Shapes: T=2, D=2, H=1 (dh=2), FFN=2, Titans[2, 2].                        */
+/* Shapes: T=4, D=8, H=2 (dh=4), FFN=16, Titans[8, 8].                       */
 /* ========================================================================= */
 #ifdef BENCH_TRANSFORMER_TITANS
-#define T_SEQ 2
-#define D_MOD 2
-#define H_NUM 1
+#define T_SEQ 4
+#define D_MOD 8
+#define H_NUM 2
 #define DH (D_MOD / H_NUM)
-#define FFN_H 2
+#define FFN_H 16
 
 static uint32_t rng_state = 42u;
 static float rand_normal(float scale) {

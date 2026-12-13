@@ -82,6 +82,18 @@ pub const ONCE: &[Test] = &[
         "grad_2d_matrix_matches_finite_differences",
         grad_2d_matrix_matches_finite_differences,
     ),
+    (
+        "grad_two_layer_mlp_d64_matches_finite_differences",
+        grad_two_layer_mlp_d64_matches_finite_differences,
+    ),
+    (
+        "grad_transformer_titans_block_t8_d16_h2_ffn32_matches_finite_differences",
+        grad_transformer_titans_block_t8_d16_h2_ffn32_matches_finite_differences,
+    ),
+    (
+        "grad_for_sum_comptime_work_is_o1_in_tensor_dims",
+        grad_for_sum_comptime_work_is_o1_in_tensor_dims,
+    ),
 ];
 
 fn eval_output(source: &str) -> String {
@@ -98,6 +110,37 @@ fn eval_output(source: &str) -> String {
     let Outcome { stdout, status } = scalar::run(&program);
     assert_eq!(status, 0, "expected exit status 0");
     String::from_utf8(stdout).expect("utf8 output")
+}
+
+fn native_or_eval_output(name: &str, source: &str) -> String {
+    let program = lower(source.as_bytes()).unwrap_or_else(|errs| {
+        panic!(
+            "expected program to compile, got errors:\n{}\n--- source ---\n{}",
+            errs.iter()
+                .map(|e| format!("{}:{}: {}", e.pos.line, e.pos.col, e.message))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            source
+        )
+    });
+    if let Some(host) = smith::target::Target::host() {
+        let bytes = host.emit(&program);
+        let exe = crate::scratch::path(name);
+        crate::executable::write(&exe, &bytes);
+        let ran = crate::clock::output_within(&mut std::process::Command::new(&exe), true)
+            .expect("native binary runs within timeout");
+        assert!(
+            ran.status.success(),
+            "native binary failed: {:?}\nstderr: {}",
+            ran.status,
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        String::from_utf8(ran.stdout).expect("utf8 output")
+    } else {
+        let Outcome { stdout, status } = scalar::run(&program);
+        assert_eq!(status, 0, "expected exit status 0");
+        String::from_utf8(stdout).expect("utf8 output")
+    }
 }
 
 fn parse_floats(output: &str) -> Vec<f64> {
@@ -1076,5 +1119,206 @@ fn main() <Console, Alloc> {
     }
     assert_close(vals[6], -4.0, 1e-9, "-2.0 ^ 2 == -(2.0 ^ 2)");
 }
+
+fn grad_two_layer_mlp_d64_matches_finite_differences() {
+    let source = r#"use std.autodiff (grad)
+use std.console (Console, print)
+use std.nn (Linear, init_linear, linear, tanh)
+use std.random (seeded, split)
+
+struct Mlp64 {
+  l1: Linear[64, 64]
+  l2: Linear[64, 64]
+}
+
+fn mlp64_loss(m: Mlp64, x: [64]f32, target: [64]f32) -> f32 {
+  z1 = linear(m.l1, x)
+  h1: [64]f32 = for i { tanh(z1[i]) }
+  y = linear(m.l2, h1)
+  mean(for i { (y[i] - target[i]) ^ 2 })
+}
+
+fn main() <Console, Alloc> {
+  (k1, k2) = split(seeded(42))
+  m = Mlp64(l1: init_linear(take k1), l2: init_linear(take k2))
+  x: [64]f32 = for i { float(i) * 0.02 - 0.5 }
+  y: [64]f32 = for i { float(i) * 0.01 - 0.2 }
+  g = grad(mlp64_loss)(m, x, y)
+  h: f32 = 0.001
+
+  m1p = Mlp64(
+    l1: Linear(
+      weight: for r, c { if r == 3 and c == 5 { m.l1.weight[r, c] + h } else { m.l1.weight[r, c] } },
+      bias: m.l1.bias,
+    ),
+    l2: m.l2,
+  )
+  m1m = Mlp64(
+    l1: Linear(
+      weight: for r, c { if r == 3 and c == 5 { m.l1.weight[r, c] - h } else { m.l1.weight[r, c] } },
+      bias: m.l1.bias,
+    ),
+    l2: m.l2,
+  )
+  fd1 = (mlp64_loss(m1p, x, y) - mlp64_loss(m1m, x, y)) / (2.0 * h)
+
+  m2p = Mlp64(
+    l1: m.l1,
+    l2: Linear(
+      weight: for r, c { if r == 7 and c == 11 { m.l2.weight[r, c] + h } else { m.l2.weight[r, c] } },
+      bias: m.l2.bias,
+    ),
+  )
+  m2m = Mlp64(
+    l1: m.l1,
+    l2: Linear(
+      weight: for r, c { if r == 7 and c == 11 { m.l2.weight[r, c] - h } else { m.l2.weight[r, c] } },
+      bias: m.l2.bias,
+    ),
+  )
+  fd2 = (mlp64_loss(m2p, x, y) - mlp64_loss(m2m, x, y)) / (2.0 * h)
+
+  print("{g.l1.weight[3, 5]}")
+  print("{fd1}")
+  print("{g.l2.weight[7, 11]}")
+  print("{fd2}")
+}
+"#;
+    let vals = parse_floats(&native_or_eval_output("autodiff-mlp64", source));
+    assert_eq!(vals.len(), 4);
+    assert_close(vals[0], vals[1], 1e-3, "mlp64 l1.weight[3, 5] vs fd");
+    assert_close(vals[2], vals[3], 1e-3, "mlp64 l2.weight[7, 11] vs fd");
+}
+
+fn grad_transformer_titans_block_t8_d16_h2_ffn32_matches_finite_differences() {
+    let source = r#"use std.autodiff (grad)
+use std.console (Console, print)
+use std.nn (Linear, RMSNorm, SwiGLU, rms_norm_init, swiglu_init)
+use std.nn
+use std.nn.attention (Attention, attention_init)
+use std.nn.attention
+use std.nn.memory (Titans, titans, titans_step)
+use std.random (seeded, split)
+
+struct FullBlock {
+  norm: RMSNorm[16]
+  attn: Attention[16, 2, 2, 16]
+  ffn: SwiGLU[16, 32]
+  mem: Titans[16, 16]
+}
+
+fn full_block_loss(
+  blk: FullBlock,
+  x: [8, 16]f32,
+  target: [8, 16]f32,
+) -> f32 {
+  h = nn.rms_norm(blk.norm, x)
+  a = attention.apply(blk.attn, h, causal: true)
+  res1: [8, 16]f32 = for t, c { x[t, c] + a[t, c] }
+  f = nn.swiglu(blk.ffn, res1)
+  res2: [8, 16]f32 = for t, c { res1[t, c] + f[t, c] }
+  k_vec: [16]f32 = for c { mean(for t { res2[t, c] }) }
+  v_vec: [16]f32 = for c { mean(for t { target[t, c] }) }
+  (_, mem_out) = titans_step(blk.mem, k_vec, v_vec, k_vec)
+  seq_loss = mean(for t, c { (res2[t, c] - target[t, c]) ^ 2 })
+  mem_loss = mean(for c { (mem_out[c] - v_vec[c]) ^ 2 })
+  seq_loss + mem_loss
+}
+
+fn bump_norm(blk: FullBlock, delta: f32) -> FullBlock {
+  FullBlock(
+    norm: RMSNorm(weight: for c { if c == 0 { blk.norm.weight[c] + delta } else { blk.norm.weight[c] } }),
+    attn: blk.attn, ffn: blk.ffn, mem: blk.mem,
+  )
+}
+
+fn bump_ffn_down(blk: FullBlock, delta: f32) -> FullBlock {
+  FullBlock(
+    norm: blk.norm, attn: blk.attn, mem: blk.mem,
+    ffn: SwiGLU(
+      gate: blk.ffn.gate, up: blk.ffn.up,
+      down: Linear(
+        weight: for r, c { if r == 1 and c == 2 { blk.ffn.down.weight[r, c] + delta } else { blk.ffn.down.weight[r, c] } },
+        bias: blk.ffn.down.bias,
+      ),
+    ),
+  )
+}
+
+fn bump_mem_w2(blk: FullBlock, delta: f32) -> FullBlock {
+  FullBlock(
+    norm: blk.norm, attn: blk.attn, ffn: blk.ffn,
+    mem: Titans(
+      w1: blk.mem.w1, b1: blk.mem.b1, b2: blk.mem.b2,
+      s_w1: blk.mem.s_w1, s_b1: blk.mem.s_b1, s_w2: blk.mem.s_w2, s_b2: blk.mem.s_b2,
+      w2: for r, c { if r == 0 and c == 1 { blk.mem.w2[r, c] + delta } else { blk.mem.w2[r, c] } },
+    ),
+  )
+}
+
+fn main() <Console, Alloc> {
+  (k1, k_r1) = split(seeded(42))
+  (k2, k3) = split(take k_r1)
+  blk = FullBlock(
+    norm: rms_norm_init(),
+    attn: attention_init(take k1),
+    ffn: swiglu_init(take k2),
+    mem: titans(take k3),
+  )
+  x: [8, 16]f32 = for t, c { float(t * 3 + c) * 0.02 - 0.2 }
+  target: [8, 16]f32 = for t, c { float(t + c * 2) * 0.02 - 0.2 }
+  g = grad(full_block_loss)(blk, x, target)
+  h: f32 = 0.001
+
+  fd_n = (full_block_loss(bump_norm(blk, h), x, target) - full_block_loss(bump_norm(blk, -h), x, target)) / (2.0 * h)
+  fd_ffn = (full_block_loss(bump_ffn_down(blk, h), x, target) - full_block_loss(bump_ffn_down(blk, -h), x, target)) / (2.0 * h)
+  fd_mem = (full_block_loss(bump_mem_w2(blk, h), x, target) - full_block_loss(bump_mem_w2(blk, -h), x, target)) / (2.0 * h)
+
+  print("{g.norm.weight[0]}")
+  print("{fd_n}")
+  print("{g.ffn.down.weight[1, 2]}")
+  print("{fd_ffn}")
+  print("{g.mem.w2[0, 1]}")
+  print("{fd_mem}")
+}
+"#;
+    let vals = parse_floats(&native_or_eval_output("autodiff-transformer-titans", source));
+    assert_eq!(vals.len(), 6);
+    assert_close(vals[0], vals[1], 1e-3, "full_block norm.weight[0] vs fd");
+    assert_close(
+        vals[2],
+        vals[3],
+        1e-3,
+        "full_block ffn.down.weight[1, 2] vs fd",
+    );
+    assert_close(vals[4], vals[5], 1e-3, "full_block mem.w2[0, 1] vs fd");
+}
+
+fn grad_for_sum_comptime_work_is_o1_in_tensor_dims() {
+    // Compile-time differentiation of `for` + `sum(for ...)` must not unroll
+    // per element, so D=128 compiles cleanly with the same O(1) AST structure as D=4.
+    let make_src = |t: usize, d: usize| {
+        format!(
+            r#"use std.autodiff (grad)
+
+fn contract(w: [{d}, {d}]f32, x: [{t}, {d}]f32) -> f32 {{
+  y: [{t}, {d}]f32 = for ti, r {{ sum(for c {{ w[r, c] * x[ti, c] }}) }}
+  mean(for ti, r {{ y[ti, r] * y[ti, r] }})
+}}
+
+fn main() {{
+  w: [{d}, {d}]f32 = for r, c {{ 0.01 }}
+  x: [{t}, {d}]f32 = for ti, c {{ 0.02 }}
+  _ = grad(contract)(w, x)
+}}
+"#
+        )
+    };
+    let small = make_src(4, 4);
+    let large = make_src(32, 128);
+    check(small.as_bytes()).unwrap_or_else(|e| panic!("D=4 failed: {e:?}"));
+    check(large.as_bytes()).unwrap_or_else(|e| panic!("D=128 failed: {e:?}"));
+}
+
 
 

@@ -36,6 +36,8 @@ fn sum_squares(v: [3]f32) -> f32 { sum(for k { v[k] ^ 2 }) }
 // grad(sum_squares)([1.0, 2.0, 3.0]) is [2.0, 4.0, 6.0]
 ```
 
+Fixed-size N-D float arrays, `for` comprehensions, and `sum`/`mean` reductions are differentiated symbolically without unrolling per element, so compile-time work is O(1) in tensor dimensions and full multi-layer blocks (such as `RMSNorm`, causal RoPE `Attention`, `SwiGLU`, and `Titans`) differentiate in a single `grad` or `value_and_grad` call.
+
 ## `value_and_grad`
 
 `value_and_grad(x) { p -> ... }` evaluates the function and its gradient with respect to `p` at `x` in one reverse-mode pass, returning `(value, grad)`. The type of `p` is inferred from `x`. When `x` implements [`Call`](../language/operators.md#calling-a-value), `grad` and `value_and_grad` differentiate through `p(arg)` invocations as well as `for`, `sum`, and `mean`.

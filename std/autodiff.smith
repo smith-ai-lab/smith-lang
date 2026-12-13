@@ -71,15 +71,33 @@ impl Differentiable[sqrt_f64] {
 }
 
 // Compile-time symbolic value tracked during the forward pass of reverse-mode AD.
+// Fixed-size N-D float arrays are kept symbolic as a single `.tensor` slot
+// rather than unrolled per element, so compile-time work is O(1) in tensor sizes.
 enum SymVal {
-  scalar: (Option[Nat], Code[()])
+  scalar: (Option[Nat], str, Code[()])
+  tensor: (Option[Nat], str, List[Nat], str, Code[()])
   struct_val: (str, List[(str, SymVal)])
   tuple_val: List[SymVal]
   array_val: (List[Nat], List[SymVal])
   const_val: Code[()]
 }
 
-// A single elementary operation recorded on the forward Wengert tape.
+// Metadata for a single tape slot (scalar or N-D float tensor).
+struct SlotMeta {
+  ty: str
+  dims: List[Nat]
+  elem_ty: str
+}
+
+// A forward binding emitted into the generated code.
+enum Binding {
+  single: (str, Code[()])
+  typed: (str, str, Code[()])
+  like: (Code[()], str, str, Code[()])
+  tuple: (List[str], Code[()])
+}
+
+// A single elementary or structured operation recorded on a forward tape.
 enum TapeOp {
   add: (Nat, Option[Nat], Option[Nat])
   sub: (Nat, Option[Nat], Option[Nat])
@@ -87,23 +105,28 @@ enum TapeOp {
   div: (Nat, Option[Nat], Option[Nat], Code[()], Code[()])
   pow_const: (Nat, Option[Nat], Code[()], Nat)
   pow_float: (Nat, Option[Nat], Option[Nat], Code[()], Code[()], Code[()], str)
-  custom: (Nat, Code[()], List[(str, SymVal)])
-  linear: (Nat, List[Code[()]])
+  custom: (SymVal, Code[()], List[(str, SymVal)])
+  index_read: (Nat, Nat, List[Code[()]])
+  for_tensor: (Nat, List[Nat], List[str], Nat, Option[Nat])
+  reduce_for: (Nat, List[Nat], List[str], Nat, Option[Nat], bool)
+  tensor_reduce: (Nat, Nat, List[Nat], bool)
+  branch: (SymVal, Code[()], Code[()], List[Nat], List[SymVal])
 }
 
-// A forward or reverse binding emitted into the generated code.
-enum Binding {
-  single: (str, Code[()])
-  tuple: (List[str], Code[()])
-}
-
-// Forward-pass state: allocated tape slots, fresh temp counter, emitted
-// forward bindings, and recorded elementary operations.
+// A single lexical scope's tape (the root function or the body of a `for`,
+// `sum(for ...)`, or `if`/`match` arm).
 struct Tape {
-  next_slot: Nat
-  next_tmp: Nat
+  local_slots: List[Nat]
   bindings: List[Binding]
   ops: List[TapeOp]
+}
+
+// Global compile-time AD state shared across the root tape and all sub-tapes.
+struct AdState {
+  next_slot: Nat
+  next_tmp: Nat
+  slots: List[SlotMeta]
+  sub_tapes: List[Tape]
 }
 
 // Returns a function computing the reverse-mode gradient of `f` with respect
@@ -137,18 +160,19 @@ fn build_grad(f: Code[()]) -> Code[()] {
   }
   body = __code_fn_body(f)
   (p0_name, p0_ty) = params[0]
-  mut tape = Tape(next_slot: 0, next_tmp: 0, bindings: [], ops: [])
-  p0_sym = make_param_sym(__code_var(p0_name), p0_ty, mut tape, 64)
-  num_leaves = tape.next_slot
+  mut st = AdState(next_slot: 0, next_tmp: 0, slots: [], sub_tapes: [])
+  mut tape = Tape(local_slots: [], bindings: [], ops: [])
+  p0_sym = make_param_sym(__code_var(p0_name), p0_ty, mut tape, mut st, 64)
+  p0_grad_sym = clone_sym(p0_sym, body, 64)
   mut env: List[(str, SymVal)] = []
   push(mut env, (p0_name, p0_sym))
   loop i in 1..params.size {
     (pn, pt) = params[i]
-    csym = make_const_sym(__code_var(pn), pt, mut tape, 64)
+    csym = make_const_sym(__code_var(pn), pt, mut tape, mut st, 64)
     push(mut env, (pn, csym))
   }
-  out_sym = diff_expr(body, env, num_leaves, mut tape, 512)
-  grad_code = finish_reverse(out_sym, p0_ty, ret_ty, num_leaves, false, tape)
+  out_sym = diff_expr(body, env, false, mut tape, mut st, 512)
+  grad_code = finish_reverse(out_sym, p0_grad_sym, p0_ty, ret_ty, false, tape, mut st, body)
   typed_grad = __code_bind_typed("__ad_one", ret_ty, __code_lit_float("1.0"), grad_code)
   __code_fn(params, p0_ty, typed_grad)
 }
@@ -168,31 +192,77 @@ fn build_value_and_grad(x: Code[()], f: Code[()]) -> Code[()] {
   }
   body = __code_fn_body(f)
   (p0_name, p0_ty) = params[0]
-  mut tape = Tape(next_slot: 0, next_tmp: 0, bindings: [], ops: [])
-  p0_var = fresh_tmp(mut tape, x)
+  mut st = AdState(next_slot: 0, next_tmp: 0, slots: [], sub_tapes: [])
+  mut tape = Tape(local_slots: [], bindings: [], ops: [])
+  p0_var = fresh_tmp(mut st, x)
   push(mut tape.bindings, .single((p0_var, x)))
-  p0_sym = make_param_sym(__code_var(p0_var), p0_ty, mut tape, 64)
-  num_leaves = tape.next_slot
+  p0_sym = make_param_sym(__code_var(p0_var), p0_ty, mut tape, mut st, 64)
+  p0_grad_sym = clone_sym(p0_sym, body, 64)
   mut env: List[(str, SymVal)] = []
   push(mut env, (p0_name, p0_sym))
-  out_sym = diff_expr(body, env, num_leaves, mut tape, 512)
-  res_code = finish_reverse(out_sym, p0_ty, ret_ty, num_leaves, true, tape)
+  out_sym = diff_expr(body, env, false, mut tape, mut st, 512)
+  res_code = finish_reverse(out_sym, p0_grad_sym, p0_ty, ret_ty, true, tape, mut st, body)
   __code_bind_typed("__ad_one", ret_ty, __code_lit_float("1.0"), res_code)
 }
 
-fn fresh_tmp(tape: mut Tape, _ctx: Code[()]) -> str {
-  id = tape.next_tmp
+fn fresh_tmp(st: mut AdState, _ctx: Code[()]) -> str {
+  id = st.next_tmp
   if id < 1000000000 {
-    tape.next_tmp = id + 1
+    st.next_tmp = id + 1
   }
   "__ad_t{id}"
 }
 
-fn alloc_slot(tape: mut Tape, _ctx: Code[()]) -> Nat {
-  id = tape.next_slot
+fn fresh_idx(st: mut AdState, _ctx: Code[()]) -> str {
+  id = st.next_tmp
   if id < 1000000000 {
-    tape.next_slot = id + 1
+    st.next_tmp = id + 1
   }
+  "__ad_i{id}"
+}
+
+fn fresh_adj_tmp(st: mut AdState, _ctx: Code[()]) -> str {
+  id = st.next_tmp
+  if id < 1000000000 {
+    st.next_tmp = id + 1
+  }
+  "__ad_d{id}"
+}
+
+fn alloc_scalar_slot(
+  elem_ty: str,
+  tape: mut Tape,
+  st: mut AdState,
+  _ctx: Code[()],
+) -> Nat {
+  id = st.next_slot
+  if id < 1000000000 {
+    st.next_slot = id + 1
+  }
+  empty_dims: List[Nat] = []
+  push(mut st.slots, SlotMeta(ty: elem_ty, dims: empty_dims, elem_ty: elem_ty))
+  push(mut tape.local_slots, id)
+  id
+}
+
+fn alloc_tensor_slot(
+  full_ty: str,
+  dims: List[Nat],
+  elem_ty: str,
+  tape: mut Tape,
+  st: mut AdState,
+  _ctx: Code[()],
+) -> Nat {
+  id = st.next_slot
+  if id < 1000000000 {
+    st.next_slot = id + 1
+  }
+  mut dcopy: List[Nat] = []
+  loop i in 0..dims.size {
+    push(mut dcopy, dims[i])
+  }
+  push(mut st.slots, SlotMeta(ty: full_ty, dims: dcopy, elem_ty: elem_ty))
+  push(mut tape.local_slots, id)
   id
 }
 
@@ -204,7 +274,13 @@ fn sym_has_active_slot(sym: SymVal, _ctx: Code[()], fuel: Nat) -> bool
     return false
   }
   match sym {
-    .scalar((slot, _)) {
+    .scalar((slot, _, _)) {
+      match slot {
+        .some(_) { true }
+        .none { false }
+      }
+    }
+    .tensor((slot, _, _, _, _)) {
       match slot {
         .some(_) { true }
         .none { false }
@@ -246,7 +322,14 @@ fn clone_sym(sym: SymVal, _ctx: Code[()], fuel: Nat) -> SymVal
     return .const_val(__code_error("differentiation exceeded maximum recursion depth"))
   }
   match sym {
-    .scalar((slot, c)) { .scalar((slot, c)) }
+    .scalar((slot, ety, c)) { .scalar((slot, ety, c)) }
+    .tensor((slot, fty, dims, ety, c)) {
+      mut dcopy: List[Nat] = []
+      loop i in 0..dims.size {
+        push(mut dcopy, dims[i])
+      }
+      .tensor((slot, fty, dcopy, ety, c))
+    }
     .const_val(c) { .const_val(c) }
     .struct_val((sname, fields)) {
       mut entries: List[(str, SymVal)] = []
@@ -280,7 +363,31 @@ fn clone_sym(sym: SymVal, _ctx: Code[()], fuel: Nat) -> SymVal
   }
 }
 
-fn clone_op(op: TapeOp, _ctx: Code[()]) -> TapeOp {
+fn clone_nat_list(xs: List[Nat]) -> List[Nat] <Alloc> {
+  mut res: List[Nat] = []
+  loop i in 0..xs.size {
+    push(mut res, xs[i])
+  }
+  res
+}
+
+fn clone_str_list(xs: List[str]) -> List[str] <Alloc> {
+  mut res: List[str] = []
+  loop i in 0..xs.size {
+    push(mut res, xs[i])
+  }
+  res
+}
+
+fn clone_code_list(xs: List[Code[()]]) -> List[Code[()]] <Alloc> {
+  mut res: List[Code[()]] = []
+  loop i in 0..xs.size {
+    push(mut res, xs[i])
+  }
+  res
+}
+
+fn clone_op(op: TapeOp, ctx: Code[()]) -> TapeOp {
   match op {
     .add((slot, sa, sb)) { .add((slot, sa, sb)) }
     .sub((slot, sa, sb)) { .sub((slot, sa, sb)) }
@@ -288,21 +395,36 @@ fn clone_op(op: TapeOp, _ctx: Code[()]) -> TapeOp {
     .div((slot, sa, sb, ca, cb)) { .div((slot, sa, sb, ca, cb)) }
     .pow_const((slot, sa, ca, n)) { .pow_const((slot, sa, ca, n)) }
     .pow_float((slot, sa, sb, ca, cb, cres, tk)) { .pow_float((slot, sa, sb, ca, cb, cres, tk)) }
-    .custom((slot, target, params)) {
+    .custom((res_sym, target, params)) {
+      res_c = clone_sym(res_sym, ctx, 64)
       mut pcopy: List[(str, SymVal)] = []
       loop i in 0..params.size {
         (pn, pv) = params[i]
-        cloned = clone_sym(pv, _ctx, 64)
+        cloned = clone_sym(pv, ctx, 64)
         push(mut pcopy, (pn, cloned))
       }
-      .custom((slot, target, pcopy))
+      .custom((res_c, target, pcopy))
     }
-    .linear((slot, partials)) {
-      mut copied: List[Code[()]] = []
-      loop i in 0..partials.size {
-        push(mut copied, partials[i])
+    .index_read((slot, arr_slot, idxs)) {
+      .index_read((slot, arr_slot, clone_code_list(idxs)))
+    }
+    .for_tensor((slot, dims, idxs, tid, out_slot)) {
+      .for_tensor((slot, clone_nat_list(dims), clone_str_list(idxs), tid, out_slot))
+    }
+    .reduce_for((slot, dims, idxs, tid, out_slot, is_mean)) {
+      .reduce_for((slot, clone_nat_list(dims), clone_str_list(idxs), tid, out_slot, is_mean))
+    }
+    .tensor_reduce((slot, arr_slot, dims, is_mean)) {
+      .tensor_reduce((slot, arr_slot, clone_nat_list(dims), is_mean))
+    }
+    .branch((res_sym, orig, scrut, tids, outs)) {
+      res_c = clone_sym(res_sym, ctx, 64)
+      mut ocopy: List[SymVal] = []
+      loop i in 0..outs.size {
+        oc = clone_sym(outs[i], ctx, 64)
+        push(mut ocopy, take oc)
       }
-      .linear((slot, copied))
+      .branch((res_c, orig, scrut, clone_nat_list(tids), ocopy))
     }
   }
 }
@@ -359,8 +481,35 @@ fn nest_code_array(dims: List[Nat], flat_codes: List[Code[()]], _ctx: Code[()]) 
   __code_array(cur)
 }
 
-// Flattens the differentiated parameter into scalar leaf slots on the tape.
-fn make_param_sym(expr: Code[()], ty: str, tape: mut Tape, fuel: Nat) -> SymVal
+fn bounded_mul(a: Nat, b: Nat) -> Nat {
+  mut acc: Nat = 0
+  if a < 100000 and b < 100000 {
+    loop _ in 0..a {
+      if acc < 10000000000 {
+        acc = acc + b
+      }
+    }
+  }
+  acc
+}
+
+fn dims_product(dims: List[Nat]) -> Nat {
+  mut total: Nat = 1
+  loop i in 0..dims.size {
+    total = bounded_mul(total, dims[i])
+  }
+  total
+}
+
+// Allocates symbolic slots for the differentiated parameter (or branch/custom
+// result). Fixed-size N-D float arrays allocate ONE `.tensor` slot (O(1)).
+fn make_param_sym(
+  expr: Code[()],
+  ty: str,
+  tape: mut Tape,
+  st: mut AdState,
+  fuel: Nat,
+) -> SymVal
   decreases fuel
 {
   if fuel == 0 {
@@ -368,19 +517,24 @@ fn make_param_sym(expr: Code[()], ty: str, tape: mut Tape, fuel: Nat) -> SymVal
   }
   kind = __code_type_kind(ty)
   if kind == "f32" or kind == "f64" {
-    slot = alloc_slot(mut tape, expr)
-    return .scalar((.some(slot), expr))
+    slot = alloc_scalar_slot(kind, mut tape, mut st, expr)
+    return .scalar((.some(slot), kind, expr))
   }
   if kind == "array" or kind == "matrix" {
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
+    elem_kind = __code_type_kind(elem_ty)
+    if dims.size >= 1 and (elem_kind == "f32" or elem_kind == "f64") {
+      slot = alloc_tensor_slot(ty, dims, elem_kind, mut tape, mut st, expr)
+      return .tensor((.some(slot), ty, dims, elem_kind, expr))
+    }
     if dims.size >= 1 {
       total = dims_product(dims)
       mut elems: List[SymVal] = []
       loop flat in 0..total {
         idxs = decode_nd_index(flat, dims, expr)
         eexpr = __code_index(expr, idxs)
-        esym = make_param_sym(eexpr, elem_ty, mut tape, fuel - 1)
+        esym = make_param_sym(eexpr, elem_ty, mut tape, mut st, fuel - 1)
         push(mut elems, take esym)
       }
       return .array_val((dims, elems))
@@ -393,7 +547,7 @@ fn make_param_sym(expr: Code[()], ty: str, tape: mut Tape, fuel: Nat) -> SymVal
     loop i in 0..fields.size {
       (fname, fty) = fields[i]
       fexpr = __code_field(expr, fname)
-      fsym = make_param_sym(fexpr, fty, mut tape, fuel - 1)
+      fsym = make_param_sym(fexpr, fty, mut tape, mut st, fuel - 1)
       push(mut entries, (fname, fsym))
     }
     return .struct_val((sname, entries))
@@ -402,7 +556,7 @@ fn make_param_sym(expr: Code[()], ty: str, tape: mut Tape, fuel: Nat) -> SymVal
     fields = __code_type_fields(ty)
     mut elem_names: List[str] = []
     loop _ in 0..fields.size {
-      ename = fresh_tmp(mut tape, expr)
+      ename = fresh_tmp(mut st, expr)
       push(mut elem_names, ename)
     }
     mut bind_names: List[str] = []
@@ -414,7 +568,7 @@ fn make_param_sym(expr: Code[()], ty: str, tape: mut Tape, fuel: Nat) -> SymVal
     loop i in 0..fields.size {
       (_, fty) = fields[i]
       if i < elem_names.size {
-        fsym = make_param_sym(__code_var(elem_names[i]), fty, mut tape, fuel - 1)
+        fsym = make_param_sym(__code_var(elem_names[i]), fty, mut tape, mut st, fuel - 1)
         push(mut items, take fsym)
       }
     }
@@ -424,7 +578,13 @@ fn make_param_sym(expr: Code[()], ty: str, tape: mut Tape, fuel: Nat) -> SymVal
 }
 
 // Wraps a non-differentiated parameter (or struct/tuple/array of constants) with no tape slots.
-fn make_const_sym(expr: Code[()], ty: str, tape: mut Tape, fuel: Nat) -> SymVal
+fn make_const_sym(
+  expr: Code[()],
+  ty: str,
+  tape: mut Tape,
+  st: mut AdState,
+  fuel: Nat,
+) -> SymVal
   decreases fuel
 {
   if fuel == 0 {
@@ -432,18 +592,22 @@ fn make_const_sym(expr: Code[()], ty: str, tape: mut Tape, fuel: Nat) -> SymVal
   }
   kind = __code_type_kind(ty)
   if kind == "f32" or kind == "f64" {
-    return .scalar((.none, expr))
+    return .scalar((.none, kind, expr))
   }
   if kind == "array" or kind == "matrix" {
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
+    elem_kind = __code_type_kind(elem_ty)
+    if dims.size >= 1 and (elem_kind == "f32" or elem_kind == "f64") {
+      return .tensor((.none, ty, dims, elem_kind, expr))
+    }
     if dims.size >= 1 {
       total = dims_product(dims)
       mut elems: List[SymVal] = []
       loop flat in 0..total {
         idxs = decode_nd_index(flat, dims, expr)
         eexpr = __code_index(expr, idxs)
-        esym = make_const_sym(eexpr, elem_ty, mut tape, fuel - 1)
+        esym = make_const_sym(eexpr, elem_ty, mut tape, mut st, fuel - 1)
         push(mut elems, take esym)
       }
       return .array_val((dims, elems))
@@ -456,7 +620,7 @@ fn make_const_sym(expr: Code[()], ty: str, tape: mut Tape, fuel: Nat) -> SymVal
     loop i in 0..fields.size {
       (fname, fty) = fields[i]
       fexpr = __code_field(expr, fname)
-      fsym = make_const_sym(fexpr, fty, mut tape, fuel - 1)
+      fsym = make_const_sym(fexpr, fty, mut tape, mut st, fuel - 1)
       push(mut entries, (fname, fsym))
     }
     return .struct_val((sname, entries))
@@ -465,7 +629,7 @@ fn make_const_sym(expr: Code[()], ty: str, tape: mut Tape, fuel: Nat) -> SymVal
     fields = __code_type_fields(ty)
     mut elem_names: List[str] = []
     loop _ in 0..fields.size {
-      ename = fresh_tmp(mut tape, expr)
+      ename = fresh_tmp(mut st, expr)
       push(mut elem_names, ename)
     }
     mut bind_names: List[str] = []
@@ -477,13 +641,45 @@ fn make_const_sym(expr: Code[()], ty: str, tape: mut Tape, fuel: Nat) -> SymVal
     loop i in 0..fields.size {
       (_, fty) = fields[i]
       if i < elem_names.size {
-        fsym = make_const_sym(__code_var(elem_names[i]), fty, mut tape, fuel - 1)
+        fsym = make_const_sym(__code_var(elem_names[i]), fty, mut tape, mut st, fuel - 1)
         push(mut items, take fsym)
       }
     }
     return .tuple_val(items)
   }
   .const_val(expr)
+}
+
+fn type_has_diff_leaves(ty: str, ctx: Code[()], fuel: Nat) -> bool
+  decreases fuel
+{
+  if fuel == 0 {
+    _ = __code_error("differentiation exceeded maximum recursion depth")
+    return false
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" or kind == "f64" {
+    return true
+  }
+  if kind == "array" or kind == "matrix" {
+    dims = __code_type_dims(ty)
+    elem_ty = __code_type_elem(ty)
+    if dims.size >= 1 {
+      return type_has_diff_leaves(elem_ty, ctx, fuel - 1)
+    }
+    return false
+  }
+  if kind == "struct" or kind == "tuple" {
+    fields = __code_type_fields(ty)
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      if type_has_diff_leaves(fty, ctx, fuel - 1) {
+        return true
+      }
+    }
+    return false
+  }
+  false
 }
 
 fn sym_to_code(sym: SymVal, fuel: Nat) -> Code[()]
@@ -493,7 +689,8 @@ fn sym_to_code(sym: SymVal, fuel: Nat) -> Code[()]
     return __code_error("differentiation exceeded maximum recursion depth")
   }
   match sym {
-    .scalar((_, c)) { c }
+    .scalar((_, _, c)) { c }
+    .tensor((_, _, _, _, c)) { c }
     .const_val(c) { c }
     .struct_val((sname, fields)) {
       mut pairs: List[(str, Code[()])] = []
@@ -518,166 +715,6 @@ fn sym_to_code(sym: SymVal, fuel: Nat) -> Code[()]
       nest_code_array(dims, codes, __code_lit_float("0.0"))
     }
   }
-}
-
-// Flattens a scalar, struct, tuple, or array `SymVal` into its leaf `(slot, code)` pairs.
-fn flatten_sym_scalars(
-  sym: SymVal,
-  leaves: mut List[(Option[Nat], Code[()])],
-  ctx: Code[()],
-  fuel: Nat,
-)
-  decreases fuel
-{
-  if fuel == 0 {
-    _ = __code_error("differentiation exceeded maximum recursion depth")
-    return
-  }
-  match sym {
-    .scalar((slot, c)) {
-      push(mut leaves, (slot, c))
-    }
-    .const_val(c) {
-      push(mut leaves, (.none, c))
-    }
-    .struct_val((_, fields)) {
-      loop i in 0..fields.size {
-        (_, fval) = fields[i]
-        flatten_sym_scalars(fval, mut leaves, ctx, fuel - 1)
-      }
-    }
-    .tuple_val(items) {
-      loop i in 0..items.size {
-        flatten_sym_scalars(items[i], mut leaves, ctx, fuel - 1)
-      }
-    }
-    .array_val((_, elems)) {
-      loop i in 0..elems.size {
-        flatten_sym_scalars(elems[i], mut leaves, ctx, fuel - 1)
-      }
-    }
-  }
-}
-
-// Reconstructs a `SymVal` of type `ty` from flattened `(slot, var_code)` leaves.
-fn unflatten_sym_scalars(
-  ty: str,
-  slots: List[(Nat, Code[()])],
-  offset: Nat,
-  ctx: Code[()],
-  fuel: Nat,
-) -> (SymVal, Nat)
-  decreases fuel
-{
-  if fuel == 0 {
-    return (.const_val(__code_error("differentiation exceeded maximum recursion depth")), offset)
-  }
-  kind = __code_type_kind(ty)
-  if kind == "f32" or kind == "f64" {
-    next_off = if offset < 1000000000 { offset + 1 } else { offset }
-    if offset < slots.size {
-      (slot, vcode) = slots[offset]
-      return (.scalar((.some(slot), vcode)), next_off)
-    }
-    return (.scalar((.none, __code_lit_float("0.0"))), next_off)
-  }
-  if kind == "array" or kind == "matrix" {
-    dims = __code_type_dims(ty)
-    elem_ty = __code_type_elem(ty)
-    if dims.size >= 1 {
-      total = dims_product(dims)
-      mut cur = offset
-      mut elems: List[SymVal] = []
-      loop _ in 0..total {
-        (esym, next_cur) = unflatten_sym_scalars(elem_ty, slots, cur, ctx, fuel - 1)
-        cur = next_cur
-        push(mut elems, take esym)
-      }
-      return (.array_val((dims, elems)), cur)
-    }
-  }
-  if kind == "struct" {
-    sname = __code_type_name(ty)
-    fields = __code_type_fields(ty)
-    mut cur = offset
-    mut entries: List[(str, SymVal)] = []
-    loop i in 0..fields.size {
-      (fname, fty) = fields[i]
-      (fsym, next_cur) = unflatten_sym_scalars(fty, slots, cur, ctx, fuel - 1)
-      cur = next_cur
-      push(mut entries, (fname, fsym))
-    }
-    return (.struct_val((sname, entries)), cur)
-  }
-  if kind == "tuple" {
-    fields = __code_type_fields(ty)
-    mut cur = offset
-    mut items: List[SymVal] = []
-    loop i in 0..fields.size {
-      (_, fty) = fields[i]
-      (fsym, next_cur) = unflatten_sym_scalars(fty, slots, cur, ctx, fuel - 1)
-      cur = next_cur
-      push(mut items, take fsym)
-    }
-    return (.tuple_val(items), cur)
-  }
-  (.const_val(ctx), offset)
-}
-
-fn bounded_mul(a: Nat, b: Nat) -> Nat {
-  mut acc: Nat = 0
-  if a < 100000 and b < 100000 {
-    loop _ in 0..a {
-      if acc < 10000000000 {
-        acc = acc + b
-      }
-    }
-  }
-  acc
-}
-
-fn dims_product(dims: List[Nat]) -> Nat {
-  mut total: Nat = 1
-  loop i in 0..dims.size {
-    total = bounded_mul(total, dims[i])
-  }
-  total
-}
-
-fn count_type_scalars(ty: str, ctx: Code[()], fuel: Nat) -> Nat
-  decreases fuel
-{
-  if fuel == 0 {
-    _ = __code_error("differentiation exceeded maximum recursion depth")
-    return 0
-  }
-  kind = __code_type_kind(ty)
-  if kind == "f32" or kind == "f64" {
-    return 1
-  }
-  if kind == "array" or kind == "matrix" {
-    dims = __code_type_dims(ty)
-    elem_ty = __code_type_elem(ty)
-    if dims.size >= 1 {
-      per = count_type_scalars(elem_ty, ctx, fuel - 1)
-      cells = dims_product(dims)
-      return bounded_mul(cells, per)
-    }
-    return 0
-  }
-  if kind == "struct" or kind == "tuple" {
-    fields = __code_type_fields(ty)
-    mut total: Nat = 0
-    loop i in 0..fields.size {
-      (_, fty) = fields[i]
-      c = count_type_scalars(fty, ctx, fuel - 1)
-      if total < 1000000000 and c < 1000000000 {
-        total = total + c
-      }
-    }
-    return total
-  }
-  0
 }
 
 fn env_to_subst(env: List[(str, SymVal)], _ctx: Code[()]) -> List[(str, Code[()])] {
@@ -711,20 +748,11 @@ fn copy_env(env: List[(str, SymVal)], ctx: Code[()]) -> List[(str, SymVal)] {
   copied
 }
 
-fn copy_ops(ops: List[TapeOp], ctx: Code[()]) -> List[TapeOp] {
-  mut copied: List[TapeOp] = []
-  loop i in 0..ops.size {
-    op = clone_op(ops[i], ctx)
-    push(mut copied, take op)
-  }
-  copied
-}
-
-fn as_scalar(sym: SymVal, _ctx: Code[()]) -> (Option[Nat], Code[()]) {
+fn as_scalar(sym: SymVal, _ctx: Code[()]) -> (Option[Nat], str, Code[()]) {
   match sym {
-    .scalar((slot, c)) { (slot, c) }
-    .const_val(c) { (.none, c) }
-    _ { (.none, sym_to_code(sym, 64)) }
+    .scalar((slot, ety, c)) { (slot, ety, c) }
+    .const_val(c) { (.none, "f32", c) }
+    _ { (.none, "f32", sym_to_code(sym, 64)) }
   }
 }
 
@@ -750,7 +778,10 @@ fn read_sym_field(sym: SymVal, field: str, ctx: Code[()]) -> SymVal {
     .const_val(c) {
       .const_val(__code_field(c, field))
     }
-    .scalar((_, c)) {
+    .scalar((_, _, c)) {
+      .const_val(__code_field(c, field))
+    }
+    .tensor((_, _, _, _, c)) {
       .const_val(__code_field(c, field))
     }
     .array_val((_, _)) {
@@ -782,7 +813,7 @@ fn parse_nat(s: str) -> Option[Nat] {
 }
 
 // Evaluates a compile-time non-negative integer expression (literals, `for`
-// indices, and simple `+`/`-`/`*` arithmetic on them).
+// indices, and simple `+`/`-`/`*`/`/`/`%` arithmetic on them).
 fn eval_const_nat(expr: Code[()], env: List[(str, SymVal)], fuel: Nat) -> Option[Nat]
   decreases fuel
 {
@@ -832,8 +863,7 @@ fn eval_const_nat(expr: Code[()], env: List[(str, SymVal)], fuel: Nat) -> Option
   .none
 }
 
-// Evaluates a compile-time boolean expression over constant `for` indices
-// (comparisons `>=`, `<=`, `>`, `<`, `==`, `!=` and `and`/`or`/`not`).
+// Evaluates a compile-time boolean expression over constant integers.
 fn eval_const_bool(expr: Code[()], env: List[(str, SymVal)], fuel: Nat) -> Option[bool]
   decreases fuel
 {
@@ -942,11 +972,13 @@ fn is_comparison_op(label: str) -> bool {
 fn tape_add_scalars(
   lhs_sym: SymVal,
   rhs_sym: SymVal,
+  elem_ty: str,
   tape: mut Tape,
+  st: mut AdState,
   ctx: Code[()],
 ) -> SymVal {
-  (sa, ca_raw) = as_scalar(lhs_sym, ctx)
-  (sb, cb_raw) = as_scalar(rhs_sym, ctx)
+  (sa, _, ca_raw) = as_scalar(lhs_sym, ctx)
+  (sb, _, cb_raw) = as_scalar(rhs_sym, ctx)
   ca = normalize_float_zero(ca_raw)
   cb = normalize_float_zero(cb_raw)
   val_expr = __code_binop("+", ca, cb)
@@ -955,23 +987,82 @@ fn tape_add_scalars(
     _ { false }
   }
   if both_const {
-    return .scalar((.none, val_expr))
+    return .scalar((.none, elem_ty, val_expr))
   }
-  slot = alloc_slot(mut tape, ctx)
-  vname = fresh_tmp(mut tape, ctx)
+  slot = alloc_scalar_slot(elem_ty, mut tape, mut st, ctx)
+  vname = fresh_tmp(mut st, ctx)
   push(mut tape.bindings, .single((vname, val_expr)))
   vref = __code_var(vname)
   push(mut tape.ops, .add((slot, sa, sb)))
-  .scalar((.some(slot), vref))
+  .scalar((.some(slot), elem_ty, vref))
+}
+
+// Emits a typed forward binding for non-float integer/bool expressions so
+// declared range types (e.g. `dh: 1..65536`) are preserved rather than
+// substituted as untyped integer literals.
+fn bind_const_typed(
+  sym: SymVal,
+  ty: str,
+  tape: mut Tape,
+  st: mut AdState,
+  ctx: Code[()],
+) -> SymVal {
+  match sym {
+    .const_val(c) {
+      if __code_kind(c) != "name" {
+        tk = __code_type_kind(ty)
+        if tk == "int" or tk == "uint" or tk == "bool" {
+          cname = fresh_tmp(mut st, ctx)
+          push(mut tape.bindings, .like((ctx, cname, ty, c)))
+          return .const_val(__code_var(cname))
+        }
+      }
+      .const_val(c)
+    }
+    .scalar((slot, ety, c)) {
+      match slot {
+        .none {
+          if __code_kind(c) != "name" {
+            tk = __code_type_kind(ty)
+            if tk == "f32" or tk == "f64" {
+              cname = fresh_tmp(mut st, ctx)
+              push(mut tape.bindings, .like((ctx, cname, ty, c)))
+              return .scalar((.none, ety, __code_var(cname)))
+            }
+          }
+          .scalar((.none, ety, c))
+        }
+        .some(_) { .scalar((slot, ety, c)) }
+      }
+    }
+    .array_val((_, _)) {
+      if not sym_has_active_slot(sym, ctx, 64) {
+        tk = __code_type_kind(ty)
+        if tk == "array" or tk == "matrix" {
+          dims = __code_type_dims(ty)
+          elem_ty = __code_type_elem(ty)
+          elem_kind = __code_type_kind(elem_ty)
+          if dims.size >= 1 and (elem_kind == "f32" or elem_kind == "f64") {
+            cname = fresh_tmp(mut st, ctx)
+            push(mut tape.bindings, .typed((cname, ty, sym_to_code(sym, 64))))
+            return .tensor((.none, ty, dims, elem_kind, __code_var(cname)))
+          }
+        }
+      }
+      clone_sym(sym, ctx, 64)
+    }
+    _ { clone_sym(sym, ctx, 64) }
+  }
 }
 
 // Forward-pass symbolic evaluation of a checked core term, recording
-// differentiable scalar operations onto `tape`.
+// differentiable scalar and tensor operations onto `tape`.
 fn diff_expr(
   expr: Code[()],
   env: List[(str, SymVal)],
-  num_leaves: Nat,
+  in_for: bool,
   tape: mut Tape,
+  st: mut AdState,
   fuel: Nat,
 ) -> SymVal
   decreases fuel
@@ -983,7 +1074,11 @@ fn diff_expr(
   label = __code_label(expr)
 
   if kind == "literal" {
-    return .scalar((.none, expr))
+    ty_kind = __code_type_kind(__code_type(expr))
+    if ty_kind == "f32" or ty_kind == "f64" {
+      return .scalar((.none, ty_kind, expr))
+    }
+    return .const_val(expr)
   }
 
   if kind == "name" {
@@ -1001,6 +1096,42 @@ fn diff_expr(
     indices = __code_for_indices(expr)
     fbody = __code_for_body(expr)
     if indices.size >= 1 {
+      for_ty = __code_type(expr)
+      elem_ty = __code_type_elem(for_ty)
+      elem_kind = __code_type_kind(elem_ty)
+      if elem_kind == "f32" or elem_kind == "f64" {
+        mut dlist: List[Nat] = []
+        mut fresh_idxs: List[str] = []
+        mut loop_env = copy_env(env, expr)
+        loop k in 0..indices.size {
+          (iname, n) = indices[k]
+          push(mut dlist, n)
+          fname = fresh_idx(mut st, expr)
+          push(mut fresh_idxs, fname)
+          if iname != "_" {
+            push(mut loop_env, (iname, .const_val(__code_var(fname))))
+          }
+        }
+        mut body_tape = Tape(local_slots: [], bindings: [], ops: [])
+        body_out = diff_expr(fbody, loop_env, true, mut body_tape, mut st, fuel - 1)
+        (out_slot, _, out_code) = as_scalar(body_out, expr)
+        fwd_body = wrap_bindings(body_tape.bindings, out_code)
+        fwd_for = __code_for(fresh_idxs, fwd_body)
+        vname = fresh_tmp(mut st, expr)
+        push(mut tape.bindings, .typed((vname, for_ty, fwd_for)))
+        vref = __code_var(vname)
+        return match out_slot {
+          .none { .tensor((.none, for_ty, dlist, elem_kind, vref)) }
+          .some(_) {
+            body_tid = st.sub_tapes.size
+            push(mut st.sub_tapes, take body_tape)
+            s_out = alloc_tensor_slot(for_ty, dlist, elem_kind, mut tape, mut st, expr)
+            push(mut tape.ops, .for_tensor((s_out, clone_nat_list(dlist), fresh_idxs, body_tid, out_slot)))
+            .tensor((.some(s_out), for_ty, dlist, elem_kind, vref))
+          }
+        }
+      }
+      // Fallback for non-float element `for` comprehensions (e.g. structs/tuples).
       mut dlist: List[Nat] = []
       loop k in 0..indices.size {
         (_, n) = indices[k]
@@ -1013,11 +1144,11 @@ fn diff_expr(
         mut loop_env = copy_env(env, expr)
         loop k in 0..indices.size {
           (iname, _) = indices[k]
-          if k < idxs.size {
+          if k < idxs.size and iname != "_" {
             push(mut loop_env, (iname, .const_val(idxs[k])))
           }
         }
-        esym = diff_expr(fbody, loop_env, num_leaves, mut tape, fuel - 1)
+        esym = diff_expr(fbody, loop_env, true, mut tape, mut st, fuel - 1)
         push(mut elems, take esym)
       }
       return .array_val((dlist, elems))
@@ -1032,7 +1163,7 @@ fn diff_expr(
   if kind == "bind" {
     args = __code_args(expr)
     if args.size == 2 {
-      rhs_sym = diff_expr(args[0], env, num_leaves, mut tape, fuel - 1)
+      rhs_sym = diff_expr(args[0], env, in_for, mut tape, mut st, fuel - 1)
       mut next_env = copy_env(env, expr)
       dnames = __code_destructure_names(expr)
       if dnames.size > 0 {
@@ -1048,10 +1179,10 @@ fn diff_expr(
           _ { }
         }
       } else if label != "_" and label != "" {
-        push(mut next_env, (label, rhs_sym))
+        bound_sym = bind_const_typed(rhs_sym, __code_type(args[0]), mut tape, mut st, expr)
+        push(mut next_env, (label, bound_sym))
       }
-      res = diff_expr(args[1], next_env, num_leaves, mut tape, fuel - 1)
-      return res
+      return diff_expr(args[1], next_env, in_for, mut tape, mut st, fuel - 1)
     }
     return .const_val(__code_error("`grad` does not support mutable assignment or this statement"))
   }
@@ -1059,7 +1190,7 @@ fn diff_expr(
   if kind == "field" {
     args = __code_args(expr)
     if args.size == 1 {
-      target_sym = diff_expr(args[0], env, num_leaves, mut tape, fuel - 1)
+      target_sym = diff_expr(args[0], env, in_for, mut tape, mut st, fuel - 1)
       return read_sym_field(target_sym, label, expr)
     }
     return .const_val(expr)
@@ -1070,7 +1201,7 @@ fn diff_expr(
       args = __code_args(expr)
       mut items: List[SymVal] = []
       loop i in 0..args.size {
-        item = diff_expr(args[i], env, num_leaves, mut tape, fuel - 1)
+        item = diff_expr(args[i], env, in_for, mut tape, mut st, fuel - 1)
         push(mut items, take item)
       }
       return .tuple_val(items)
@@ -1079,7 +1210,7 @@ fn diff_expr(
       args = __code_args(expr)
       mut items: List[SymVal] = []
       loop i in 0..args.size {
-        item = diff_expr(args[i], env, num_leaves, mut tape, fuel - 1)
+        item = diff_expr(args[i], env, in_for, mut tape, mut st, fuel - 1)
         push(mut items, take item)
       }
       mut dlist: List[Nat] = []
@@ -1091,7 +1222,7 @@ fn diff_expr(
       mut entries: List[(str, SymVal)] = []
       loop i in 0..fields.size {
         (fname, fexpr) = fields[i]
-        fsym = diff_expr(fexpr, env, num_leaves, mut tape, fuel - 1)
+        fsym = diff_expr(fexpr, env, in_for, mut tape, mut st, fuel - 1)
         push(mut entries, (fname, fsym))
       }
       return .struct_val((label, entries))
@@ -1107,7 +1238,7 @@ fn diff_expr(
     if label == "[]" {
       args = __code_args(expr)
       if args.size >= 2 {
-        arr_sym = diff_expr(args[0], env, num_leaves, mut tape, fuel - 1)
+        arr_sym = diff_expr(args[0], env, in_for, mut tape, mut st, fuel - 1)
         mut const_idxs: List[Nat] = []
         mut all_const = true
         mut idx_codes: List[Code[()]] = []
@@ -1123,73 +1254,157 @@ fn diff_expr(
             }
           }
         }
-        arr_code = sym_to_code(arr_sym, 64)
-        arr_active = sym_has_active_slot(arr_sym, expr, 64)
-        if all_const {
-          match arr_sym {
-            .array_val((dims, elems)) {
-              if dims.size >= 1 and const_idxs.size == dims.size {
-                mut flat: Nat = 0
-                mut ok = true
-                loop k in 0..dims.size {
-                  idx_k = const_idxs[k]
-                  dim_k = dims[k]
-                  if idx_k < dim_k and flat < 100000 and dim_k < 100000 {
-                    base = bounded_mul(flat, dim_k)
-                    if base < 10000000000 {
-                      flat = base + idx_k
-                    } else {
-                      ok = false
-                    }
+        arr_code_fallback = sym_to_code(arr_sym, 64)
+        arr_active_fallback = sym_has_active_slot(arr_sym, expr, 64)
+        match arr_sym {
+          .tensor((arr_slot, _, _, elem_kind, arr_code)) {
+            indexed = __code_index(arr_code, clone_code_list(idx_codes))
+            return match arr_slot {
+              .none { .scalar((.none, elem_kind, indexed)) }
+              .some(s_arr) {
+                if not all_const and not in_for {
+                  return .const_val(__code_error("`grad` requires compile-time constant indices when indexing a differentiated array"))
+                }
+                s_out = alloc_scalar_slot(elem_kind, mut tape, mut st, expr)
+                push(mut tape.ops, .index_read((s_out, s_arr, idx_codes)))
+                .scalar((.some(s_out), elem_kind, indexed))
+              }
+            }
+          }
+          .array_val((dims, elems)) {
+            if all_const and dims.size >= 1 and const_idxs.size == dims.size {
+              mut flat: Nat = 0
+              mut ok = true
+              loop k in 0..dims.size {
+                idx_k = const_idxs[k]
+                dim_k = dims[k]
+                if idx_k < dim_k and flat < 100000 and dim_k < 100000 {
+                  base = bounded_mul(flat, dim_k)
+                  if base < 10000000000 {
+                    flat = base + idx_k
                   } else {
                     ok = false
                   }
-                }
-                if ok and flat < elems.size {
-                  return clone_sym(elems[flat], expr, 64)
+                } else {
+                  ok = false
                 }
               }
+              if ok and flat < elems.size {
+                return clone_sym(elems[flat], expr, 64)
+              }
             }
-            _ { }
+            if arr_active_fallback {
+              return .const_val(__code_error("`grad` requires compile-time constant indices when indexing a differentiated array"))
+            }
+            indexed = __code_index(arr_code_fallback, idx_codes)
+            return make_const_sym(indexed, __code_type(expr), mut tape, mut st, 64)
+          }
+          _ {
+            if arr_active_fallback {
+              return .const_val(__code_error("`grad` requires compile-time constant indices when indexing a differentiated array"))
+            }
+            indexed = __code_index(arr_code_fallback, idx_codes)
+            return make_const_sym(indexed, __code_type(expr), mut tape, mut st, 64)
           }
         }
-        if arr_active {
-          return .const_val(__code_error("`grad` requires compile-time constant indices when indexing a differentiated array"))
-        }
-        indexed = __code_index(arr_code, idx_codes)
-        return make_const_sym(indexed, __code_type(expr), mut tape, 64)
       }
     }
 
     if (label == "sum" or label == "mean") and not __code_has_fn_body(expr) {
       args = __code_args(expr)
       if args.size == 1 {
-        arr_sym = diff_expr(args[0], env, num_leaves, mut tape, fuel - 1)
+        is_mean = label == "mean"
+        // Fused symbolic `sum(for ...)` / `mean(for ...)`: O(1) at compile time
+        // and no intermediate tensor adjoint buffer in the backward loop.
+        if __code_kind(args[0]) == "for" {
+          fexpr = args[0]
+          indices = __code_for_indices(fexpr)
+          fbody = __code_for_body(fexpr)
+          for_ty = __code_type(fexpr)
+          elem_ty = __code_type_elem(for_ty)
+          elem_kind = __code_type_kind(elem_ty)
+          if indices.size >= 1 and (elem_kind == "f32" or elem_kind == "f64") {
+            mut dlist: List[Nat] = []
+            mut fresh_idxs: List[str] = []
+            mut loop_env = copy_env(env, fexpr)
+            loop k in 0..indices.size {
+              (iname, n) = indices[k]
+              push(mut dlist, n)
+              fname = fresh_idx(mut st, fexpr)
+              push(mut fresh_idxs, fname)
+              if iname != "_" {
+                push(mut loop_env, (iname, .const_val(__code_var(fname))))
+              }
+            }
+            mut body_tape = Tape(local_slots: [], bindings: [], ops: [])
+            body_out = diff_expr(fbody, loop_env, true, mut body_tape, mut st, fuel - 1)
+            (out_slot, _, out_code) = as_scalar(body_out, fexpr)
+            fwd_body = wrap_bindings(body_tape.bindings, out_code)
+            fwd_for = __code_for(fresh_idxs, fwd_body)
+            arr_name = fresh_tmp(mut st, fexpr)
+            push(mut tape.bindings, .typed((arr_name, for_ty, fwd_for)))
+            mut call_a: List[Code[()]] = []
+            push(mut call_a, __code_var(arr_name))
+            val_expr = __code_call(expr, call_a)
+            return match out_slot {
+              .none { .scalar((.none, elem_kind, val_expr)) }
+              .some(_) {
+                body_tid = st.sub_tapes.size
+                push(mut st.sub_tapes, take body_tape)
+                s_out = alloc_scalar_slot(elem_kind, mut tape, mut st, expr)
+                vname = fresh_tmp(mut st, expr)
+                push(mut tape.bindings, .single((vname, val_expr)))
+                vref = __code_var(vname)
+                push(mut tape.ops, .reduce_for((s_out, dlist, fresh_idxs, body_tid, out_slot, is_mean)))
+                .scalar((.some(s_out), elem_kind, vref))
+              }
+            }
+          }
+        }
+
+        arr_sym = diff_expr(args[0], env, in_for, mut tape, mut st, fuel - 1)
         arr_active = sym_has_active_slot(arr_sym, expr, 64)
         match arr_sym {
+          .tensor((arr_slot, _, dims, elem_kind, arr_code)) {
+            mut call_a: List[Code[()]] = []
+            push(mut call_a, arr_code)
+            val_expr = __code_call(expr, call_a)
+            return match arr_slot {
+              .none { .scalar((.none, elem_kind, val_expr)) }
+              .some(s_arr) {
+                s_out = alloc_scalar_slot(elem_kind, mut tape, mut st, expr)
+                vname = fresh_tmp(mut st, expr)
+                push(mut tape.bindings, .single((vname, val_expr)))
+                vref = __code_var(vname)
+                push(mut tape.ops, .tensor_reduce((s_out, s_arr, dims, is_mean)))
+                .scalar((.some(s_out), elem_kind, vref))
+              }
+            }
+          }
           .array_val((_, elems)) {
+            expr_ty_kind = __code_type_kind(__code_type(expr))
             if elems.size == 0 {
-              return .scalar((.none, __code_lit_float("0.0")))
+              return .scalar((.none, expr_ty_kind, __code_lit_float("0.0")))
             }
             mut acc = clone_sym(elems[0], expr, 64)
             loop i in 1..elems.size {
               next_el = clone_sym(elems[i], expr, 64)
-              acc = tape_add_scalars(acc, next_el, mut tape, expr)
+              acc = tape_add_scalars(acc, next_el, expr_ty_kind, mut tape, mut st, expr)
             }
-            if label == "mean" {
-              (sa, ca_raw) = as_scalar(acc, expr)
+            if is_mean {
+              (sa, _, ca_raw) = as_scalar(acc, expr)
               ca = normalize_float_zero(ca_raw)
               cb = __code_lit_float("{elems.size}.0")
               val_expr = __code_binop("/", ca, cb)
               return match sa {
-                .none { .scalar((.none, val_expr)) }
+                .none { .scalar((.none, expr_ty_kind, val_expr)) }
                 .some(_) {
-                  slot = alloc_slot(mut tape, expr)
-                  vname = fresh_tmp(mut tape, expr)
+                  slot = alloc_scalar_slot(expr_ty_kind, mut tape, mut st, expr)
+                  vname = fresh_tmp(mut st, expr)
                   push(mut tape.bindings, .single((vname, val_expr)))
                   vref = __code_var(vname)
                   push(mut tape.ops, .div((slot, sa, .none, ca, cb)))
-                  .scalar((.some(slot), vref))
+                  .scalar((.some(slot), expr_ty_kind, vref))
                 }
               }
             }
@@ -1199,7 +1414,7 @@ fn diff_expr(
             if arr_active {
               return .const_val(__code_error("`grad` cannot differentiate `{label}` on this expression"))
             }
-            return .scalar((.none, __code_subst(expr, env_to_subst(env, expr))))
+            return .scalar((.none, __code_type_kind(__code_type(expr)), __code_subst(expr, env_to_subst(env, expr))))
           }
         }
       }
@@ -1213,21 +1428,21 @@ fn diff_expr(
         if not is_float_op {
           return .const_val(__code_subst(expr, env_to_subst(env, expr)))
         }
-        lhs_sym = diff_expr(args[0], env, num_leaves, mut tape, fuel - 1)
-        (sa, ca_raw) = as_scalar(lhs_sym, expr)
+        lhs_sym = diff_expr(args[0], env, in_for, mut tape, mut st, fuel - 1)
+        (sa, _, ca_raw) = as_scalar(lhs_sym, expr)
         ca = normalize_float_zero(ca_raw)
         match eval_const_nat(args[1], env, 32) {
           .some(n) {
             val_expr = __code_binop("^", ca, __code_lit_int(n))
             return match sa {
-              .none { .scalar((.none, val_expr)) }
+              .none { .scalar((.none, expr_ty_kind, val_expr)) }
               .some(_) {
-                slot = alloc_slot(mut tape, expr)
-                vname = fresh_tmp(mut tape, expr)
+                slot = alloc_scalar_slot(expr_ty_kind, mut tape, mut st, expr)
+                vname = fresh_tmp(mut st, expr)
                 push(mut tape.bindings, .single((vname, val_expr)))
                 vref = __code_var(vname)
                 push(mut tape.ops, .pow_const((slot, sa, ca, n)))
-                .scalar((.some(slot), vref))
+                .scalar((.some(slot), expr_ty_kind, vref))
               }
             }
           }
@@ -1241,12 +1456,12 @@ fn diff_expr(
                 }
                 .none {
                   rhs_code = __code_subst(args[1], env_to_subst(env, expr))
-                  .scalar((.none, __code_binop("^", ca, rhs_code)))
+                  .scalar((.none, expr_ty_kind, __code_binop("^", ca, rhs_code)))
                 }
               }
             }
-            rhs_sym = diff_expr(args[1], env, num_leaves, mut tape, fuel - 1)
-            (sb, cb_raw) = as_scalar(rhs_sym, expr)
+            rhs_sym = diff_expr(args[1], env, in_for, mut tape, mut st, fuel - 1)
+            (sb, _, cb_raw) = as_scalar(rhs_sym, expr)
             cb = normalize_float_zero(cb_raw)
             val_expr = __code_binop("^", ca, cb)
             both_const = match (sa, sb) {
@@ -1254,14 +1469,14 @@ fn diff_expr(
               _ { false }
             }
             if both_const {
-              return .scalar((.none, val_expr))
+              return .scalar((.none, expr_ty_kind, val_expr))
             }
-            slot = alloc_slot(mut tape, expr)
-            vname = fresh_tmp(mut tape, expr)
+            slot = alloc_scalar_slot(expr_ty_kind, mut tape, mut st, expr)
+            vname = fresh_tmp(mut st, expr)
             push(mut tape.bindings, .single((vname, val_expr)))
             vref = __code_var(vname)
             push(mut tape.ops, .pow_float((slot, sa, sb, ca, cb, vref, expr_ty_kind)))
-            return .scalar((.some(slot), vref))
+            return .scalar((.some(slot), expr_ty_kind, vref))
           }
         }
       }
@@ -1275,10 +1490,10 @@ fn diff_expr(
         if not is_float_op {
           return .const_val(__code_subst(expr, env_to_subst(env, expr)))
         }
-        lhs_sym = diff_expr(args[0], env, num_leaves, mut tape, fuel - 1)
-        rhs_sym = diff_expr(args[1], env, num_leaves, mut tape, fuel - 1)
-        (sa, ca_raw) = as_scalar(lhs_sym, expr)
-        (sb, cb_raw) = as_scalar(rhs_sym, expr)
+        lhs_sym = diff_expr(args[0], env, in_for, mut tape, mut st, fuel - 1)
+        rhs_sym = diff_expr(args[1], env, in_for, mut tape, mut st, fuel - 1)
+        (sa, _, ca_raw) = as_scalar(lhs_sym, expr)
+        (sb, _, cb_raw) = as_scalar(rhs_sym, expr)
         ca = normalize_float_zero(ca_raw)
         cb = normalize_float_zero(cb_raw)
         val_expr = __code_binop(label, ca, cb)
@@ -1287,10 +1502,10 @@ fn diff_expr(
           _ { false }
         }
         if both_const {
-          return .scalar((.none, val_expr))
+          return .scalar((.none, expr_ty_kind, val_expr))
         }
-        slot = alloc_slot(mut tape, expr)
-        vname = fresh_tmp(mut tape, expr)
+        slot = alloc_scalar_slot(expr_ty_kind, mut tape, mut st, expr)
+        vname = fresh_tmp(mut st, expr)
         push(mut tape.bindings, .single((vname, val_expr)))
         vref = __code_var(vname)
         if label == "+" {
@@ -1302,7 +1517,7 @@ fn diff_expr(
         } else {
           push(mut tape.ops, .div((slot, sa, sb, ca, cb)))
         }
-        return .scalar((.some(slot), vref))
+        return .scalar((.some(slot), expr_ty_kind, vref))
       }
     }
 
@@ -1312,16 +1527,17 @@ fn diff_expr(
       args = __code_args(expr)
       if args.size == 1 {
         val_code = __code_subst(args[0], env_to_subst(env, expr))
-        vname = fresh_tmp(mut tape, expr)
+        vname = fresh_tmp(mut st, expr)
         push(mut tape.bindings, .single((vname, val_code)))
-        return make_const_sym(__code_var(vname), __code_type(expr), mut tape, 64)
+        return make_const_sym(__code_var(vname), __code_type(expr), mut tape, mut st, 64)
       }
     }
 
     // Check for a `Differentiable` trait implementation before stepping into a
     // function's body, so user functions and primitives supply custom backward
     // passes automatically without modifying `std.autodiff`.
-    expr_ty_kind = __code_type_kind(__code_type(expr))
+    expr_ty = __code_type(expr)
+    expr_ty_kind = __code_type_kind(expr_ty)
     rule_target: Option[Code[()]] = if __code_has_trait_impl("Differentiable", expr) {
       .some(expr)
     } else {
@@ -1335,7 +1551,7 @@ fn diff_expr(
         mut param_entries: List[(str, SymVal)] = []
         mut any_active = false
         loop i in 0..call_args.size {
-          arg_sym = diff_expr(call_args[i], env, num_leaves, mut tape, fuel - 1)
+          arg_sym = diff_expr(call_args[i], env, in_for, mut tape, mut st, fuel - 1)
           if sym_has_active_slot(arg_sym, expr, 64) {
             any_active = true
           }
@@ -1348,14 +1564,15 @@ fn diff_expr(
         }
         val_expr = __code_call(expr, arg_codes)
         if not any_active {
-          return .scalar((.none, val_expr))
+          return make_const_sym(val_expr, expr_ty, mut tape, mut st, 64)
         }
-        slot = alloc_slot(mut tape, expr)
-        vname = fresh_tmp(mut tape, expr)
+        vname = fresh_tmp(mut st, expr)
         push(mut tape.bindings, .single((vname, val_expr)))
         vref = __code_var(vname)
-        push(mut tape.ops, .custom((slot, target, param_entries)))
-        return .scalar((.some(slot), vref))
+        res_sym = make_param_sym(vref, expr_ty, mut tape, mut st, 64)
+        res_clone = clone_sym(res_sym, expr, 64)
+        push(mut tape.ops, .custom((res_clone, target, param_entries)))
+        return res_sym
       }
       .none { }
     }
@@ -1366,20 +1583,25 @@ fn diff_expr(
       call_args = __code_args(expr)
       mut callee_env: List[(str, SymVal)] = []
       loop i in 0..fn_params.size {
-        (pname, _) = fn_params[i]
+        (pname, pty) = fn_params[i]
         if i < call_args.size {
-          arg_sym = diff_expr(call_args[i], env, num_leaves, mut tape, fuel - 1)
-          push(mut callee_env, (pname, arg_sym))
+          arg_sym = diff_expr(call_args[i], env, in_for, mut tape, mut st, fuel - 1)
+          bound_arg = if pname != "_" {
+            b = bind_const_typed(arg_sym, pty, mut tape, mut st, expr)
+            b
+          } else {
+            arg_sym
+          }
+          push(mut callee_env, (pname, bound_arg))
         }
       }
-      res = diff_expr(fn_body, callee_env, num_leaves, mut tape, fuel - 1)
-      return res
+      return diff_expr(fn_body, callee_env, in_for, mut tape, mut st, fuel - 1)
     }
 
     if not is_comparison_op(label) {
       call_args = __code_args(expr)
       loop i in 0..call_args.size {
-        arg_sym = diff_expr(call_args[i], env, num_leaves, mut tape, fuel - 1)
+        arg_sym = diff_expr(call_args[i], env, in_for, mut tape, mut st, fuel - 1)
         if sym_has_active_slot(arg_sym, expr, 64) {
           return .const_val(__code_error("`grad` cannot differentiate call to `{label}`"))
         }
@@ -1393,69 +1615,53 @@ fn diff_expr(
     args = __code_args(expr)
     arm_bodies = __code_match_bodies(expr)
     if args.size == 1 and arm_bodies.size == 1 and __code_kind(args[0]) == "make" and __code_label(args[0]) == "tuple" and __code_args(args[0]).size == 0 {
-      return diff_expr(arm_bodies[0], env, num_leaves, mut tape, fuel - 1)
+      return diff_expr(arm_bodies[0], env, in_for, mut tape, mut st, fuel - 1)
     }
     if label == "if" and args.size == 1 and arm_bodies.size == 2 {
       match eval_const_bool(args[0], env, 32) {
-        .some(true) { return diff_expr(arm_bodies[0], env, num_leaves, mut tape, fuel - 1) }
-        .some(false) { return diff_expr(arm_bodies[1], env, num_leaves, mut tape, fuel - 1) }
+        .some(true) { return diff_expr(arm_bodies[0], env, in_for, mut tape, mut st, fuel - 1) }
+        .some(false) { return diff_expr(arm_bodies[1], env, in_for, mut tape, mut st, fuel - 1) }
         .none { }
       }
     }
     if args.size == 1 and arm_bodies.size > 0 {
       scrut = __code_subst(args[0], env_to_subst(env, expr))
       match_ty = __code_type(expr)
-      out_scalars = count_type_scalars(match_ty, expr, 64)
-      if out_scalars > 0 {
-        mut new_bodies: List[Code[()]] = []
-        mut max_tmp = tape.next_tmp
+      if type_has_diff_leaves(match_ty, expr, 64) {
+        mut fwd_bodies: List[Code[()]] = []
+        mut arm_tids: List[Nat] = []
+        mut arm_outs: List[SymVal] = []
+        mut any_active = false
         loop i in 0..arm_bodies.size {
-          copied_ops = copy_ops(tape.ops, expr)
-          mut branch_tape = Tape(
-            next_slot: tape.next_slot,
-            next_tmp: max_tmp,
-            bindings: [],
-            ops: copied_ops,
-          )
-          branch_out = diff_expr(arm_bodies[i], env, num_leaves, mut branch_tape, fuel - 1)
-          branch_code = build_branch_result(branch_out, out_scalars, num_leaves, branch_tape, expr)
-          if branch_tape.next_tmp > max_tmp {
-            max_tmp = branch_tape.next_tmp
+          mut arm_tape = Tape(local_slots: [], bindings: [], ops: [])
+          arm_out = diff_expr(arm_bodies[i], env, in_for, mut arm_tape, mut st, fuel - 1)
+          if sym_has_active_slot(arm_out, expr, 64) {
+            any_active = true
           }
-          push(mut new_bodies, branch_code)
+          fwd_arm = wrap_bindings(arm_tape.bindings, sym_to_code(arm_out, 64))
+          push(mut fwd_bodies, fwd_arm)
+          arm_tid = st.sub_tapes.size
+          push(mut st.sub_tapes, take arm_tape)
+          push(mut arm_tids, arm_tid)
+          push(mut arm_outs, take arm_out)
         }
-        tape.next_tmp = max_tmp
-        match_code = __code_with_match_bodies(expr, scrut, new_bodies)
-        mut tup_names: List[str] = []
-        mut result_slots: List[(Nat, Code[()])] = []
-        loop _ in 0..out_scalars {
-          val_name = fresh_tmp(mut tape, expr)
-          push(mut tup_names, val_name)
-          mut partials: List[Code[()]] = []
-          loop _ in 0..num_leaves {
-            pname = fresh_tmp(mut tape, expr)
-            push(mut tup_names, pname)
-            push(mut partials, __code_var(pname))
-          }
-          slot = alloc_slot(mut tape, expr)
-          push(mut tape.ops, .linear((slot, partials)))
-          push(mut result_slots, (slot, __code_var(val_name)))
+        match_code = __code_with_match_bodies(expr, scrut, fwd_bodies)
+        vname = fresh_tmp(mut st, expr)
+        push(mut tape.bindings, .typed((vname, match_ty, match_code)))
+        vref = __code_var(vname)
+        if not any_active {
+          return make_const_sym(vref, match_ty, mut tape, mut st, 64)
         }
-        push(mut tape.bindings, .tuple((tup_names, match_code)))
-        (rebuilt, _) = unflatten_sym_scalars(match_ty, result_slots, 0, expr, 64)
-        return rebuilt
+        res_sym = make_param_sym(vref, match_ty, mut tape, mut st, 64)
+        res_clone = clone_sym(res_sym, expr, 64)
+        push(mut tape.ops, .branch((res_clone, expr, scrut, arm_tids, arm_outs)))
+        return res_sym
       }
       // Non-float `if`/`match` (e.g. `if x > 0.0 { return x }` or `if k > 0 { 1 } else { 2 }`):
       // still inspect every arm so unsupported control flow or active dependencies are caught.
       loop i in 0..arm_bodies.size {
-        copied_ops = copy_ops(tape.ops, expr)
-        mut check_tape = Tape(
-          next_slot: tape.next_slot,
-          next_tmp: tape.next_tmp,
-          bindings: [],
-          ops: copied_ops,
-        )
-        arm_out = diff_expr(arm_bodies[i], env, num_leaves, mut check_tape, fuel - 1)
+        mut check_tape = Tape(local_slots: [], bindings: [], ops: [])
+        arm_out = diff_expr(arm_bodies[i], env, in_for, mut check_tape, mut st, fuel - 1)
         if sym_has_active_slot(arm_out, expr, 64) {
           return .const_val(__code_error("`grad` cannot differentiate `if`/`match` returning this type"))
         }
@@ -1468,400 +1674,602 @@ fn diff_expr(
   .const_val(__code_subst(expr, env_to_subst(env, expr)))
 }
 
-// Emits `(val_0, d0_0, ..., d0_{k-1}, val_1, ...)` for a single `if`/`match` arm
-// returning a scalar, struct, tuple, or array with `out_scalars` float leaves.
-fn build_branch_result(
-  out_sym: SymVal,
-  out_scalars: Nat,
-  num_leaves: Nat,
-  tape: Tape,
-  ctx: Code[()],
+fn slot_grad_name(slot: Nat) -> str <Alloc> {
+  "__ad_g{slot}"
+}
+
+fn zero_code_for_meta(meta: SlotMeta) -> Code[()] {
+  if meta.dims.size == 0 {
+    return __code_lit_float("0.0")
+  }
+  mut z_idxs: List[str] = []
+  loop k in 0..meta.dims.size {
+    push(mut z_idxs, "__ad_z{k}")
+  }
+  __code_for(z_idxs, __code_lit_float("0.0"))
+}
+
+// Emits `mut __ad_g{s}: {ty} = {zero}` for every slot in `local_slots`.
+fn wrap_local_adjs(
+  local_slots: List[Nat],
+  st: AdState,
+  rest: Code[()],
 ) -> Code[()] {
-  mut flat: List[(Option[Nat], Code[()])] = []
-  flatten_sym_scalars(out_sym, mut flat, ctx, 64)
-  mut items: List[Code[()]] = []
-  mut all_rev: List[(str, Code[()])] = []
-  mut adj_id: Nat = 0
-  loop m in 0..out_scalars {
-    (out_slot, out_code) = if m < flat.size {
-      flat[m]
-    } else {
-      (.none, __code_lit_float("0.0"))
-    }
-    sweep = run_reverse_sweep(out_slot, num_leaves, tape, mut adj_id, ctx)
-    (rev_bindings, leaf_adjs) = sweep
-    loop r in 0..rev_bindings.size {
-      push(mut all_rev, rev_bindings[r])
-    }
-    push(mut items, out_code)
-    loop j in 0..leaf_adjs.size {
-      push(mut items, leaf_adjs[j])
+  mut cur = rest
+  loop k in 0..local_slots.size {
+    idx = local_slots.size - 1 - k
+    s = local_slots[idx]
+    if s < st.slots.size {
+      meta = st.slots[s]
+      zcode = zero_code_for_meta(meta)
+      cur = __code_bind_mut(slot_grad_name(s), meta.ty, zcode, cur)
     }
   }
-  mut result = __code_tuple(items)
-  result = wrap_simple_bindings(all_rev, result)
-  wrap_bindings(tape.bindings, result)
+  cur
+}
+
+fn emit_add_scalar(slot: Option[Nat], delta: Code[()], rest: Code[()]) -> Code[()] {
+  match slot {
+    .some(s) {
+      gname = slot_grad_name(s)
+      __code_assign(gname, __code_binop("+", __code_var(gname), delta), rest)
+    }
+    .none { rest }
+  }
+}
+
+fn emit_sub_scalar(slot: Option[Nat], delta: Code[()], rest: Code[()]) -> Code[()] {
+  match slot {
+    .some(s) {
+      gname = slot_grad_name(s)
+      __code_assign(gname, __code_binop("-", __code_var(gname), delta), rest)
+    }
+    .none { rest }
+  }
+}
+
+fn emit_add_tensor_index(
+  arr_slot: Nat,
+  idxs: List[Code[()]],
+  delta: Code[()],
+  rest: Code[()],
+) -> Code[()] {
+  gname = slot_grad_name(arr_slot)
+  cur_val = __code_index(__code_var(gname), clone_code_list(idxs))
+  __code_assign_index(gname, idxs, __code_binop("+", cur_val, delta), rest)
+}
+
+// Wraps `body` in nested `loop idx_k in 0..dim_k { ... }` followed by `rest`.
+fn wrap_nested_loops(
+  dims: List[Nat],
+  idx_names: List[str],
+  inner_body: Code[()],
+  rest: Code[()],
+) -> Code[()] {
+  if dims.size == 0 {
+    return rest
+  }
+  empty_unit = __code_tuple([])
+  mut cur = inner_body
+  if dims.size >= 2 {
+    loop k in 0..(dims.size - 1) {
+      axis = dims.size - 1 - k
+      if axis < idx_names.size {
+        cur = __code_loop(idx_names[axis], dims[axis], cur, empty_unit)
+      }
+    }
+  }
+  if idx_names.size > 0 {
+    __code_loop(idx_names[0], dims[0], cur, rest)
+  } else {
+    rest
+  }
+}
+
+// Builds a `Code[()]` expression representing the current adjoint value of `sym`.
+fn sym_adj_code(sym: SymVal, fuel: Nat) -> Code[()]
+  decreases fuel
+{
+  if fuel == 0 {
+    return __code_error("differentiation exceeded maximum recursion depth")
+  }
+  match sym {
+    .scalar((slot, _, _)) {
+      match slot {
+        .some(s) { __code_var(slot_grad_name(s)) }
+        .none { __code_lit_float("0.0") }
+      }
+    }
+    .tensor((slot, _, dims, _, _)) {
+      match slot {
+        .some(s) { __code_var(slot_grad_name(s)) }
+        .none {
+          mut z_idxs: List[str] = []
+          loop k in 0..dims.size {
+            push(mut z_idxs, "__ad_z{k}")
+          }
+          __code_for(z_idxs, __code_lit_float("0.0"))
+        }
+      }
+    }
+    .const_val(c) { c }
+    .struct_val((sname, fields)) {
+      mut pairs: List[(str, Code[()])] = []
+      loop i in 0..fields.size {
+        (fn_name, fval) = fields[i]
+        push(mut pairs, (fn_name, sym_adj_code(fval, fuel - 1)))
+      }
+      __code_struct(sname, pairs)
+    }
+    .tuple_val(items) {
+      mut codes: List[Code[()]] = []
+      loop i in 0..items.size {
+        push(mut codes, sym_adj_code(items[i], fuel - 1))
+      }
+      __code_tuple(codes)
+    }
+    .array_val((dims, elems)) {
+      mut codes: List[Code[()]] = []
+      loop i in 0..elems.size {
+        push(mut codes, sym_adj_code(elems[i], fuel - 1))
+      }
+      nest_code_array(dims, codes, __code_lit_float("0.0"))
+    }
+  }
+}
+
+// Emits statements accumulating `grad_expr` into all active slots of `sym`.
+fn emit_add_code_to_sym(
+  sym: SymVal,
+  grad_expr: Code[()],
+  st: mut AdState,
+  rest: Code[()],
+  fuel: Nat,
+) -> Code[()]
+  decreases fuel
+{
+  if fuel == 0 {
+    return rest
+  }
+  match sym {
+    .scalar((slot, _, _)) {
+      emit_add_scalar(slot, grad_expr, rest)
+    }
+    .tensor((slot, _, dims, _, _)) {
+      match slot {
+        .some(s) {
+          mut inames: List[str] = []
+          mut ivars: List[Code[()]] = []
+          loop _ in 0..dims.size {
+            iname = fresh_idx(mut st, grad_expr)
+            push(mut inames, iname)
+            push(mut ivars, __code_var(iname))
+          }
+          delta = __code_index(grad_expr, clone_code_list(ivars))
+          inner = emit_add_tensor_index(s, ivars, delta, __code_tuple([]))
+          wrap_nested_loops(dims, inames, inner, rest)
+        }
+        .none { rest }
+      }
+    }
+    .const_val(_) { rest }
+    .struct_val((_, fields)) {
+      mut cur = rest
+      loop k in 0..fields.size {
+        idx = fields.size - 1 - k
+        (fname, fval) = fields[idx]
+        cur = emit_add_code_to_sym(fval, __code_field(grad_expr, fname), mut st, cur, fuel - 1)
+      }
+      cur
+    }
+    .tuple_val(items) {
+      mut cur = rest
+      loop k in 0..items.size {
+        idx = items.size - 1 - k
+        cur = emit_add_code_to_sym(items[idx], __code_field(grad_expr, "{idx}"), mut st, cur, fuel - 1)
+      }
+      cur
+    }
+    .array_val((dims, elems)) {
+      if dims.size >= 1 {
+        total = dims_product(dims)
+        mut cur = rest
+        loop k in 0..total {
+          flat = total - 1 - k
+          if flat < elems.size {
+            idxs = decode_nd_index(flat, dims, grad_expr)
+            cur = emit_add_code_to_sym(elems[flat], __code_index(grad_expr, idxs), mut st, cur, fuel - 1)
+          }
+        }
+        return cur
+      }
+      rest
+    }
+  }
+}
+
+// Emits statements seeding `dst_sym`'s adjoints from `src_sym`'s adjoints.
+fn emit_seed_sym_from_sym(
+  dst_sym: SymVal,
+  src_sym: SymVal,
+  st: mut AdState,
+  rest: Code[()],
+  fuel: Nat,
+) -> Code[()]
+  decreases fuel
+{
+  if fuel == 0 {
+    return rest
+  }
+  match dst_sym {
+    .scalar((ds, _, _)) {
+      match src_sym {
+        .scalar((ss, _, _)) {
+          match ss {
+            .some(s_src) { emit_add_scalar(ds, __code_var(slot_grad_name(s_src)), rest) }
+            .none { rest }
+          }
+        }
+        _ { rest }
+      }
+    }
+    .tensor((ds, _, dims, _, _)) {
+      match src_sym {
+        .tensor((ss, _, _, _, _)) {
+          match (ds, ss) {
+            (.some(s_dst), .some(s_src)) {
+              mut inames: List[str] = []
+              mut ivars: List[Code[()]] = []
+              loop _ in 0..dims.size {
+                iname = fresh_idx(mut st, __code_lit_float("0.0"))
+                push(mut inames, iname)
+                push(mut ivars, __code_var(iname))
+              }
+              src_el = __code_index(__code_var(slot_grad_name(s_src)), clone_code_list(ivars))
+              inner = emit_add_tensor_index(s_dst, ivars, src_el, __code_tuple([]))
+              wrap_nested_loops(dims, inames, inner, rest)
+            }
+            _ { rest }
+          }
+        }
+        _ { rest }
+      }
+    }
+    .struct_val((_, dfields)) {
+      match src_sym {
+        .struct_val((_, sfields)) {
+          mut cur = rest
+          loop k in 0..dfields.size {
+            idx = dfields.size - 1 - k
+            if idx < sfields.size {
+              (_, df) = dfields[idx]
+              (_, sf) = sfields[idx]
+              cur = emit_seed_sym_from_sym(df, sf, mut st, cur, fuel - 1)
+            }
+          }
+          cur
+        }
+        _ { rest }
+      }
+    }
+    .tuple_val(ditems) {
+      match src_sym {
+        .tuple_val(sitems) {
+          mut cur = rest
+          loop k in 0..ditems.size {
+            idx = ditems.size - 1 - k
+            if idx < sitems.size {
+              cur = emit_seed_sym_from_sym(ditems[idx], sitems[idx], mut st, cur, fuel - 1)
+            }
+          }
+          cur
+        }
+        _ { rest }
+      }
+    }
+    .array_val((_, delems)) {
+      match src_sym {
+        .array_val((_, selems)) {
+          mut cur = rest
+          loop k in 0..delems.size {
+            idx = delems.size - 1 - k
+            if idx < selems.size {
+              cur = emit_seed_sym_from_sym(delems[idx], selems[idx], mut st, cur, fuel - 1)
+            }
+          }
+          cur
+        }
+        .tensor((ss, _, _, _, _)) {
+          match ss {
+            .some(s_src) {
+              res = emit_add_code_to_sym(dst_sym, __code_var(slot_grad_name(s_src)), mut st, rest, fuel - 1)
+              res
+            }
+            .none { rest }
+          }
+        }
+        _ { rest }
+      }
+    }
+    .const_val(_) { rest }
+  }
+}
+
+// Emits the backward sweep for `ops` in reverse order, prepending before `rest`.
+fn emit_ops_backward(
+  ops: List[TapeOp],
+  st: mut AdState,
+  rest: Code[()],
+  ctx: Code[()],
+  fuel: Nat,
+) -> Code[()]
+  decreases fuel
+{
+  if fuel == 0 {
+    return __code_error("differentiation exceeded maximum recursion depth")
+  }
+  // Iterate `i` from `0` to `ops.size - 1` and prepend each op's backward code
+  // in front of `cur`, so `ops[ops.size - 1]` runs first and `ops[0]` runs last.
+  mut cur = rest
+  loop i in 0..ops.size {
+    op = clone_op(ops[i], ctx)
+    cur = match op {
+      .add((slot, sa, sb)) {
+        d = __code_var(slot_grad_name(slot))
+        c1 = emit_add_scalar(sb, d, cur)
+        emit_add_scalar(sa, d, c1)
+      }
+      .sub((slot, sa, sb)) {
+        d = __code_var(slot_grad_name(slot))
+        c1 = emit_sub_scalar(sb, d, cur)
+        emit_add_scalar(sa, d, c1)
+      }
+      .mul((slot, sa, sb, ca, cb)) {
+        d = __code_var(slot_grad_name(slot))
+        c1 = emit_add_scalar(sb, __code_binop("*", d, ca), cur)
+        emit_add_scalar(sa, __code_binop("*", d, cb), c1)
+      }
+      .div((slot, sa, sb, ca, cb)) {
+        d = __code_var(slot_grad_name(slot))
+        denom = __code_binop("*", cb, cb)
+        numer = __code_binop("*", d, ca)
+        c1 = emit_sub_scalar(sb, __code_binop("/", numer, denom), cur)
+        emit_add_scalar(sa, __code_binop("/", d, cb), c1)
+      }
+      .pow_const((slot, sa, ca, n)) {
+        d = __code_var(slot_grad_name(slot))
+        if n == 1 {
+          emit_add_scalar(sa, d, cur)
+        } else if n == 2 {
+          deriv = __code_binop("*", __code_lit_float("2.0"), ca)
+          emit_add_scalar(sa, __code_binop("*", d, deriv), cur)
+        } else if n > 2 {
+          pow_prev = __code_binop("^", ca, __code_lit_int(n - 1))
+          deriv = __code_binop("*", __code_lit_float("{n}.0"), pow_prev)
+          emit_add_scalar(sa, __code_binop("*", d, deriv), cur)
+        } else {
+          cur
+        }
+      }
+      .pow_float((slot, sa, sb, ca, cb, cres, tk)) {
+        d = __code_var(slot_grad_name(slot))
+        c1 = match sb {
+          .some(_) {
+            mut ln_args: List[Code[()]] = []
+            push(mut ln_args, ca)
+            ln_fn = if tk == "f32" { __code_cast(code { ln_f32 }) } else { __code_cast(code { ln_f64 }) }
+            ln_ca = __code_call(ln_fn, ln_args)
+            db = __code_binop("*", d, __code_binop("*", cres, ln_ca))
+            emit_add_scalar(sb, db, cur)
+          }
+          .none { cur }
+        }
+        pow_prev = __code_binop("^", ca, __code_binop("-", cb, __code_lit_float("1.0")))
+        da = __code_binop("*", d, __code_binop("*", cb, pow_prev))
+        emit_add_scalar(sa, da, c1)
+      }
+      .custom((res_sym, target, params)) {
+        d_out = sym_adj_code(res_sym, 64)
+        mut field_codes: List[(str, Code[()])] = []
+        loop p in 0..params.size {
+          (pname, psym) = params[p]
+          push(mut field_codes, (pname, sym_to_code(psym, 64)))
+        }
+        args_val = __code_fn_args_struct(target, field_codes)
+        mut bwd_args: List[Code[()]] = []
+        push(mut bwd_args, args_val)
+        push(mut bwd_args, d_out)
+        bwd_call = __code_trait_call("Differentiable", "backward", target, bwd_args)
+        bname = fresh_adj_tmp(mut st, ctx)
+        bref = __code_var(bname)
+        mut inner = cur
+        loop k in 0..params.size {
+          p = params.size - 1 - k
+          (pname, psym) = params[p]
+          if sym_has_active_slot(psym, ctx, 64) {
+            inner = emit_add_code_to_sym(psym, __code_field(bref, pname), mut st, inner, 64)
+          }
+        }
+        __code_bind(bname, bwd_call, inner)
+      }
+      .index_read((slot, arr_slot, idxs)) {
+        d = __code_var(slot_grad_name(slot))
+        emit_add_tensor_index(arr_slot, idxs, d, cur)
+      }
+      .for_tensor((out_slot, dims, idx_names, body_tid, body_out_slot)) {
+        if body_tid < st.sub_tapes.size {
+          mut ivars: List[Code[()]] = []
+          loop k in 0..idx_names.size {
+            push(mut ivars, __code_var(idx_names[k]))
+          }
+          seed = __code_index(__code_var(slot_grad_name(out_slot)), ivars)
+          body_code = emit_subtape_scalar_backward(body_tid, body_out_slot, seed, mut st, ctx, fuel - 1)
+          wrap_nested_loops(dims, idx_names, body_code, cur)
+        } else {
+          cur
+        }
+      }
+      .reduce_for((out_slot, dims, idx_names, body_tid, body_out_slot, is_mean)) {
+        if body_tid < st.sub_tapes.size {
+          d_raw = __code_var(slot_grad_name(out_slot))
+          if is_mean {
+            total = dims_product(dims)
+            sname = fresh_adj_tmp(mut st, ctx)
+            seed_expr = __code_binop("/", d_raw, __code_lit_float("{total}.0"))
+            body_code = emit_subtape_scalar_backward(body_tid, body_out_slot, __code_var(sname), mut st, ctx, fuel - 1)
+            looped = wrap_nested_loops(dims, idx_names, body_code, cur)
+            __code_bind(sname, seed_expr, looped)
+          } else {
+            body_code = emit_subtape_scalar_backward(body_tid, body_out_slot, d_raw, mut st, ctx, fuel - 1)
+            wrap_nested_loops(dims, idx_names, body_code, cur)
+          }
+        } else {
+          cur
+        }
+      }
+      .tensor_reduce((out_slot, arr_slot, dims, is_mean)) {
+        d_raw = __code_var(slot_grad_name(out_slot))
+        mut inames: List[str] = []
+        mut ivars: List[Code[()]] = []
+        loop _ in 0..dims.size {
+          iname = fresh_idx(mut st, ctx)
+          push(mut inames, iname)
+          push(mut ivars, __code_var(iname))
+        }
+        if is_mean {
+          total = dims_product(dims)
+          sname = fresh_adj_tmp(mut st, ctx)
+          seed_expr = __code_binop("/", d_raw, __code_lit_float("{total}.0"))
+          inner = emit_add_tensor_index(arr_slot, ivars, __code_var(sname), __code_tuple([]))
+          looped = wrap_nested_loops(dims, inames, inner, cur)
+          __code_bind(sname, seed_expr, looped)
+        } else {
+          inner = emit_add_tensor_index(arr_slot, ivars, d_raw, __code_tuple([]))
+          wrap_nested_loops(dims, inames, inner, cur)
+        }
+      }
+      .branch((res_sym, orig_match, scrut, arm_tids, arm_outs)) {
+        mut bwd_arms: List[Code[()]] = []
+        loop a in 0..arm_tids.size {
+          if a < arm_outs.size {
+            arm_code = emit_subtape_sym_backward(
+              arm_tids[a],
+              arm_outs[a],
+              clone_sym(res_sym, ctx, 64),
+              mut st,
+              ctx,
+              fuel - 1,
+            )
+            push(mut bwd_arms, arm_code)
+          }
+        }
+        bwd_match = __code_with_match_bodies(orig_match, scrut, bwd_arms)
+        __code_bind("_", bwd_match, cur)
+      }
+    }
+  }
+  cur
+}
+
+fn clone_bindings(bindings: List[Binding]) -> List[Binding] <Alloc> {
+  mut res: List[Binding] = []
+  loop i in 0..bindings.size {
+    b: Binding = match bindings[i] {
+      .single((n, c)) { .single((n, c)) }
+      .typed((n, t, c)) { .typed((n, t, c)) }
+      .like((o, n, t, c)) { .like((o, n, t, c)) }
+      .tuple((ns, c)) { .tuple((clone_str_list(ns), c)) }
+    }
+    push(mut res, take b)
+  }
+  res
+}
+
+fn clone_ops_list(ops: List[TapeOp], ctx: Code[()]) -> List[TapeOp] {
+  mut res: List[TapeOp] = []
+  loop i in 0..ops.size {
+    op = clone_op(ops[i], ctx)
+    push(mut res, take op)
+  }
+  res
+}
+
+// Emits the backward body of a sub-tape producing a single scalar output slot.
+fn emit_subtape_scalar_backward(
+  tid: Nat,
+  out_slot: Option[Nat],
+  seed: Code[()],
+  st: mut AdState,
+  ctx: Code[()],
+  fuel: Nat,
+) -> Code[()]
+  decreases fuel
+{
+  if fuel == 0 or tid >= st.sub_tapes.size {
+    return __code_tuple([])
+  }
+  local_slots = clone_nat_list(st.sub_tapes[tid].local_slots)
+  bindings = clone_bindings(st.sub_tapes[tid].bindings)
+  ops = clone_ops_list(st.sub_tapes[tid].ops, ctx)
+  mut body = emit_ops_backward(ops, mut st, __code_tuple([]), ctx, fuel - 1)
+  body = emit_add_scalar(out_slot, seed, body)
+  body = wrap_local_adjs(local_slots, st, body)
+  wrap_bindings(bindings, body)
+}
+
+// Emits the backward body of a sub-tape producing a structured `SymVal` (for `if`/`match` arms).
+fn emit_subtape_sym_backward(
+  tid: Nat,
+  arm_out: SymVal,
+  res_sym: SymVal,
+  st: mut AdState,
+  ctx: Code[()],
+  fuel: Nat,
+) -> Code[()]
+  decreases fuel
+{
+  if fuel == 0 or tid >= st.sub_tapes.size {
+    return __code_tuple([])
+  }
+  local_slots = clone_nat_list(st.sub_tapes[tid].local_slots)
+  bindings = clone_bindings(st.sub_tapes[tid].bindings)
+  ops = clone_ops_list(st.sub_tapes[tid].ops, ctx)
+  mut body = emit_ops_backward(ops, mut st, __code_tuple([]), ctx, fuel - 1)
+  body = emit_seed_sym_from_sym(arm_out, res_sym, mut st, body, 64)
+  body = wrap_local_adjs(local_slots, st, body)
+  wrap_bindings(bindings, body)
 }
 
 // Runs the reverse sweep and wraps all forward and backward bindings around
 // either `grad` (when `want_value == false`) or `(value, grad)` (when true).
 fn finish_reverse(
   out_sym: SymVal,
+  p0_grad_sym: SymVal,
   param_ty: str,
   ret_ty: str,
-  num_leaves: Nat,
   want_value: bool,
   tape: Tape,
+  st: mut AdState,
+  ctx: Code[()],
 ) -> Code[()] {
-  ctx = sym_to_code(out_sym, 64)
-  (out_slot, out_code) = as_scalar(out_sym, ctx)
-  mut adj_id: Nat = 0
-  sweep = run_reverse_sweep(out_slot, num_leaves, tape, mut adj_id, ctx)
-  (rev_bindings, leaf_adjs) = sweep
-  (grad_expr, _) = rebuild_grad(param_ty, leaf_adjs, 0, ctx, 64)
-  mut body = if want_value {
+  (out_slot, _, out_code) = as_scalar(out_sym, ctx)
+  grad_expr = sym_adj_code(p0_grad_sym, 64)
+  mut tail = if want_value {
     mut pair: List[Code[()]] = []
     push(mut pair, __code_var("__ad_val"))
     push(mut pair, __code_var("__ad_grad"))
     tup = __code_tuple(pair)
     with_grad = __code_bind_typed("__ad_grad", param_ty, grad_expr, tup)
     __code_bind_typed("__ad_val", ret_ty, out_code, with_grad)
+  } else if __code_kind(out_code) == "name" {
+    __code_bind("_", out_code, grad_expr)
   } else {
     grad_expr
   }
-  body = wrap_simple_bindings(rev_bindings, body)
+  mut body = emit_ops_backward(tape.ops, mut st, tail, ctx, 256)
+  body = emit_add_scalar(out_slot, __code_var("__ad_one"), body)
+  body = wrap_local_adjs(tape.local_slots, st, body)
   wrap_bindings(tape.bindings, body)
-}
-
-// Accumulates a structured adjoint expression into all active leaf slots of `sym`.
-fn add_sym_adj(
-  adjs: mut List[Option[Code[()]]],
-  sym: SymVal,
-  grad_expr: Code[()],
-  fuel: Nat,
-)
-  decreases fuel
-{
-  if fuel == 0 {
-    return
-  }
-  match sym {
-    .scalar((slot, _)) {
-      add_to_adj(mut adjs, slot, grad_expr)
-    }
-    .const_val(_) { }
-    .struct_val((_, fields)) {
-      loop i in 0..fields.size {
-        (fname, fval) = fields[i]
-        add_sym_adj(mut adjs, fval, __code_field(grad_expr, fname), fuel - 1)
-      }
-    }
-    .tuple_val(items) {
-      loop i in 0..items.size {
-        add_sym_adj(mut adjs, items[i], __code_field(grad_expr, "{i}"), fuel - 1)
-      }
-    }
-    .array_val((dims, elems)) {
-      if dims.size >= 1 {
-        total = dims_product(dims)
-        loop flat in 0..total {
-          if flat < elems.size {
-            idxs = decode_nd_index(flat, dims, grad_expr)
-            add_sym_adj(mut adjs, elems[flat], __code_index(grad_expr, idxs), fuel - 1)
-          }
-        }
-      }
-    }
-  }
-}
-
-// Sweeps the tape backward from `out_slot` with seed adjoint `__ad_one`, returning
-// `(backward_bindings, leaf_adjs)` where `leaf_adjs[j]` is `d(out)/d(leaf_j)`.
-fn run_reverse_sweep(
-  out_slot: Option[Nat],
-  num_leaves: Nat,
-  tape: Tape,
-  adj_id: mut Nat,
-  ctx: Code[()],
-) -> (List[(str, Code[()])], List[Code[()]]) {
-  mut adjs: List[Option[Code[()]]] = []
-  loop _ in 0..tape.next_slot {
-    push(mut adjs, .none)
-  }
-  match out_slot {
-    .some(s) {
-      if s < adjs.size {
-        adjs[s] = .some(__code_var("__ad_one"))
-      }
-    }
-    .none { }
-  }
-  mut rev_bindings: List[(str, Code[()])] = []
-  loop k in 0..tape.ops.size {
-    idx = tape.ops.size - 1 - k
-    op = clone_op(tape.ops[idx], ctx)
-    match op {
-      .add((slot, sa, sb)) {
-        match get_adj(adjs, slot, ctx) {
-          .some(g) {
-            d = bind_adj(g, mut adj_id, mut rev_bindings)
-            add_to_adj(mut adjs, sa, d)
-            add_to_adj(mut adjs, sb, d)
-          }
-          .none { }
-        }
-      }
-      .sub((slot, sa, sb)) {
-        match get_adj(adjs, slot, ctx) {
-          .some(g) {
-            d = bind_adj(g, mut adj_id, mut rev_bindings)
-            add_to_adj(mut adjs, sa, d)
-            sub_from_adj(mut adjs, sb, d)
-          }
-          .none { }
-        }
-      }
-      .mul((slot, sa, sb, ca, cb)) {
-        match get_adj(adjs, slot, ctx) {
-          .some(g) {
-            d = bind_adj(g, mut adj_id, mut rev_bindings)
-            add_to_adj(mut adjs, sa, __code_binop("*", d, cb))
-            add_to_adj(mut adjs, sb, __code_binop("*", d, ca))
-          }
-          .none { }
-        }
-      }
-      .div((slot, sa, sb, ca, cb)) {
-        match get_adj(adjs, slot, ctx) {
-          .some(g) {
-            d = bind_adj(g, mut adj_id, mut rev_bindings)
-            add_to_adj(mut adjs, sa, __code_binop("/", d, cb))
-            denom = __code_binop("*", cb, cb)
-            numer = __code_binop("*", d, ca)
-            sub_from_adj(mut adjs, sb, __code_binop("/", numer, denom))
-          }
-          .none { }
-        }
-      }
-      .pow_const((slot, sa, ca, n)) {
-        match get_adj(adjs, slot, ctx) {
-          .some(g) {
-            d = bind_adj(g, mut adj_id, mut rev_bindings)
-            if n == 1 {
-              add_to_adj(mut adjs, sa, d)
-            } else if n == 2 {
-              deriv = __code_binop("*", __code_lit_float("2.0"), ca)
-              add_to_adj(mut adjs, sa, __code_binop("*", d, deriv))
-            } else if n > 2 {
-              pow_prev = __code_binop("^", ca, __code_lit_int(n - 1))
-              deriv = __code_binop("*", __code_lit_float("{n}.0"), pow_prev)
-              add_to_adj(mut adjs, sa, __code_binop("*", d, deriv))
-            }
-          }
-          .none { }
-        }
-      }
-      .pow_float((slot, sa, sb, ca, cb, cres, tk)) {
-        match get_adj(adjs, slot, ctx) {
-          .some(g) {
-            d = bind_adj(g, mut adj_id, mut rev_bindings)
-            pow_prev = __code_binop("^", ca, __code_binop("-", cb, __code_lit_float("1.0")))
-            da = __code_binop("*", d, __code_binop("*", cb, pow_prev))
-            add_to_adj(mut adjs, sa, da)
-            match sb {
-              .some(_) {
-                mut ln_args: List[Code[()]] = []
-                push(mut ln_args, ca)
-                ln_fn = if tk == "f32" { __code_cast(code { ln_f32 }) } else { __code_cast(code { ln_f64 }) }
-                ln_ca = __code_call(ln_fn, ln_args)
-                db = __code_binop("*", d, __code_binop("*", cres, ln_ca))
-                add_to_adj(mut adjs, sb, db)
-              }
-              .none { }
-            }
-          }
-          .none { }
-        }
-      }
-      .custom((slot, target, params)) {
-        match get_adj(adjs, slot, ctx) {
-          .some(g) {
-            d = bind_adj(g, mut adj_id, mut rev_bindings)
-            mut field_codes: List[(str, Code[()])] = []
-            loop p in 0..params.size {
-              (pname, psym) = params[p]
-              push(mut field_codes, (pname, sym_to_code(psym, 64)))
-            }
-            args_val = __code_fn_args_struct(target, field_codes)
-            mut bwd_args: List[Code[()]] = []
-            push(mut bwd_args, args_val)
-            push(mut bwd_args, d)
-            bwd_call = __code_trait_call("Differentiable", "backward", target, bwd_args)
-            bwd_ref = bind_adj(bwd_call, mut adj_id, mut rev_bindings)
-            loop p in 0..params.size {
-              (pname, psym) = params[p]
-              if sym_has_active_slot(psym, ctx, 64) {
-                add_sym_adj(mut adjs, psym, __code_field(bwd_ref, pname), 64)
-              }
-            }
-          }
-          .none { }
-        }
-      }
-      .linear((slot, partials)) {
-        match get_adj(adjs, slot, ctx) {
-          .some(g) {
-            d = bind_adj(g, mut adj_id, mut rev_bindings)
-            loop j in 0..partials.size {
-              add_to_adj(mut adjs, .some(j), __code_binop("*", d, partials[j]))
-            }
-          }
-          .none { }
-        }
-      }
-    }
-  }
-  mut leaves: List[Code[()]] = []
-  loop j in 0..num_leaves {
-    leaf = match get_adj(adjs, j, ctx) {
-      .some(c) { c }
-      .none { __code_lit_float("0.0") }
-    }
-    push(mut leaves, leaf)
-  }
-  (rev_bindings, leaves)
-}
-
-fn get_adj(adjs: List[Option[Code[()]]], slot: Nat, _ctx: Code[()]) -> Option[Code[()]] {
-  if slot < adjs.size {
-    adjs[slot]
-  } else {
-    .none
-  }
-}
-
-// Binds non-trivial adjoint expressions to a fresh local variable to avoid
-// duplicating work on shared nodes, while keeping bare literals/vars inline.
-fn bind_adj(
-  g: Code[()],
-  adj_id: mut Nat,
-  rev_bindings: mut List[(str, Code[()])],
-) -> Code[()] {
-  k = __code_kind(g)
-  if k == "literal" or k == "name" {
-    return g
-  }
-  id = adj_id
-  if id < 1000000000 {
-    adj_id = id + 1
-  }
-  dname = "__ad_d{id}"
-  push(mut rev_bindings, (dname, g))
-  __code_var(dname)
-}
-
-fn add_to_adj(adjs: mut List[Option[Code[()]]], slot: Option[Nat], delta: Code[()]) {
-  match slot {
-    .some(s) {
-      if s < adjs.size {
-        adjs[s] = match adjs[s] {
-          .some(prev) { .some(__code_binop("+", prev, delta)) }
-          .none { .some(delta) }
-        }
-      }
-    }
-    .none { }
-  }
-}
-
-fn sub_from_adj(adjs: mut List[Option[Code[()]]], slot: Option[Nat], delta: Code[()]) {
-  match slot {
-    .some(s) {
-      if s < adjs.size {
-        adjs[s] = match adjs[s] {
-          .some(prev) { .some(__code_binop("-", prev, delta)) }
-          .none { .some(__code_binop("-", __code_lit_float("0.0"), delta)) }
-        }
-      }
-    }
-    .none { }
-  }
-}
-
-// Reconstructs a gradient value of type `ty` from flattened leaf adjoints.
-fn rebuild_grad(
-  ty: str,
-  leaves: List[Code[()]],
-  offset: Nat,
-  ctx: Code[()],
-  fuel: Nat,
-) -> (Code[()], Nat)
-  decreases fuel
-{
-  if fuel == 0 {
-    return (__code_error("differentiation exceeded maximum recursion depth"), offset)
-  }
-  kind = __code_type_kind(ty)
-  if kind == "f32" or kind == "f64" {
-    val = if offset < leaves.size {
-      leaves[offset]
-    } else {
-      __code_lit_float("0.0")
-    }
-    next_off = if offset < 1000000000 { offset + 1 } else { offset }
-    return (val, next_off)
-  }
-  if kind == "array" or kind == "matrix" {
-    dims = __code_type_dims(ty)
-    elem_ty = __code_type_elem(ty)
-    if dims.size >= 1 {
-      total = dims_product(dims)
-      mut cur = offset
-      mut items: List[Code[()]] = []
-      loop _ in 0..total {
-        (ecode, next_cur) = rebuild_grad(elem_ty, leaves, cur, ctx, fuel - 1)
-        cur = next_cur
-        push(mut items, ecode)
-      }
-      return (nest_code_array(dims, items, ctx), cur)
-    }
-  }
-  if kind == "struct" {
-    sname = __code_type_name(ty)
-    fields = __code_type_fields(ty)
-    mut cur = offset
-    mut pairs: List[(str, Code[()])] = []
-    loop i in 0..fields.size {
-      (fname, fty) = fields[i]
-      (fcode, next_cur) = rebuild_grad(fty, leaves, cur, ctx, fuel - 1)
-      cur = next_cur
-      push(mut pairs, (fname, fcode))
-    }
-    return (__code_struct(sname, pairs), cur)
-  }
-  if kind == "tuple" {
-    fields = __code_type_fields(ty)
-    mut cur = offset
-    mut items: List[Code[()]] = []
-    loop i in 0..fields.size {
-      (_, fty) = fields[i]
-      (fcode, next_cur) = rebuild_grad(fty, leaves, cur, ctx, fuel - 1)
-      cur = next_cur
-      push(mut items, fcode)
-    }
-    return (__code_tuple(items), cur)
-  }
-  (__code_lit_float("0.0"), offset)
-}
-
-fn wrap_simple_bindings(bindings: List[(str, Code[()])], body: Code[()]) -> Code[()] {
-  mut cur = body
-  loop k in 0..bindings.size {
-    idx = bindings.size - 1 - k
-    (name, val) = bindings[idx]
-    cur = __code_bind(name, val, cur)
-  }
-  cur
 }
 
 fn wrap_bindings(bindings: List[Binding], body: Code[()]) -> Code[()] {
@@ -1871,6 +2279,12 @@ fn wrap_bindings(bindings: List[Binding], body: Code[()]) -> Code[()] {
     match bindings[idx] {
       .single((name, val)) {
         cur = __code_bind(name, val, cur)
+      }
+      .typed((name, ty, val)) {
+        cur = __code_bind_typed(name, ty, val, cur)
+      }
+      .like((orig, name, ty, val)) {
+        cur = __code_bind_like(orig, name, ty, val, cur)
       }
       .tuple((names, val)) {
         cur = __code_bind_tuple(names, val, cur)
