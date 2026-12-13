@@ -306,7 +306,7 @@ impl<'a> Lowering<'a> {
                 .find(|(f, _)| f.name == name)
         {
             let ty = ty.subst(&args);
-            let out_vals = if values.len() != self.size(&ty) {
+            let out_vals = if self.allow_boxed_arrays {
                 self.box_from_secret(out, &ty, values)
             } else {
                 values

@@ -2993,9 +2993,13 @@ impl<'a> Lowering<'a> {
                         let inner = args.clone();
                         let mut values = self.construction(out, call, s, env, &inner);
                         let ty = Ty::Struct(s, args);
+                        let from_secret_select = call.args.first().is_some_and(|arg| {
+                            matches!(&arg.value, Expr::Call(c) if c.callee == "__secret_select")
+                        });
                         if defs.secret == Some(s)
+                            && self.allow_boxed_arrays
+                            && !from_secret_select
                             && let Some(inner_ty) = inner.first()
-                            && values.len() != self.size(&ty)
                         {
                             values = self.unbox_for_secret(out, inner_ty, values);
                         }
