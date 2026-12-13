@@ -230,6 +230,128 @@ fn value_of(text: &str) -> Option<u128> {
     }
 }
 
+/// Failure when evaluating a compile-time `Nat` arithmetic expression in a
+/// template value argument.
+enum NatExprError {
+    DivZero,
+    RemZero,
+    Overflow,
+    NotExpr,
+}
+
+/// Evaluates a compile-time whole-number arithmetic expression (`+`, `-`, `*`,
+/// `/`, `%`, parentheses, and integer literals) in exact signed `i128`
+/// arithmetic.
+fn eval_nat_expr(tokens: &[&Token]) -> Result<i128, NatExprError> {
+    if tokens.is_empty() {
+        return Err(NatExprError::NotExpr);
+    }
+    let mut at = 0;
+    let value = nat_sum(tokens, &mut at)?;
+    if at != tokens.len() {
+        return Err(NatExprError::NotExpr);
+    }
+    Ok(value)
+}
+
+fn nat_sum(tokens: &[&Token], at: &mut usize) -> Result<i128, NatExprError> {
+    let mut value = nat_product(tokens, at)?;
+    while let Some(t) = tokens.get(*at) {
+        let op = match &t.tok {
+            Tok::Punct(op @ ("+" | "-")) => *op,
+            _ => break,
+        };
+        *at += 1;
+        let next = nat_product(tokens, at)?;
+        value = match op {
+            "+" => value.checked_add(next),
+            _ => value.checked_sub(next),
+        }
+        .ok_or(NatExprError::Overflow)?;
+    }
+    Ok(value)
+}
+
+fn nat_product(tokens: &[&Token], at: &mut usize) -> Result<i128, NatExprError> {
+    let mut value = nat_atom(tokens, at)?;
+    while let Some(t) = tokens.get(*at) {
+        let op = match &t.tok {
+            Tok::Punct(op @ ("*" | "/" | "%")) => *op,
+            _ => break,
+        };
+        *at += 1;
+        let next = nat_atom(tokens, at)?;
+        value = match op {
+            "*" => value.checked_mul(next).ok_or(NatExprError::Overflow)?,
+            "/" => {
+                if next == 0 {
+                    return Err(NatExprError::DivZero);
+                }
+                value.checked_div(next).ok_or(NatExprError::Overflow)?
+            }
+            _ => {
+                if next == 0 {
+                    return Err(NatExprError::RemZero);
+                }
+                value.checked_rem(next).ok_or(NatExprError::Overflow)?
+            }
+        };
+    }
+    Ok(value)
+}
+
+fn nat_atom(tokens: &[&Token], at: &mut usize) -> Result<i128, NatExprError> {
+    match tokens.get(*at).map(|t| &t.tok) {
+        Some(Tok::Punct("-")) => {
+            *at += 1;
+            let value = nat_atom(tokens, at)?;
+            value.checked_neg().ok_or(NatExprError::Overflow)
+        }
+        Some(Tok::Number(text)) => {
+            *at += 1;
+            let raw = value_of(text).ok_or(NatExprError::NotExpr)?;
+            i128::try_from(raw).map_err(|_| NatExprError::Overflow)
+        }
+        Some(Tok::Punct("(")) => {
+            *at += 1;
+            let value = nat_sum(tokens, at)?;
+            if tokens.get(*at).map(|t| &t.tok) != Some(&Tok::Punct(")")) {
+                return Err(NatExprError::NotExpr);
+            }
+            *at += 1;
+            Ok(value)
+        }
+        _ => Err(NatExprError::NotExpr),
+    }
+}
+
+/// Formats a compile-time `Nat` arithmetic expression for diagnostics.
+fn written_nat_expr(tokens: &[&Token]) -> String {
+    let mut out = String::new();
+    for (idx, t) in tokens.iter().enumerate() {
+        match &t.tok {
+            Tok::Number(text) => out.push_str(text),
+            Tok::Punct(p @ ("(" | ")")) => out.push_str(p),
+            Tok::Punct("-")
+                if idx == 0
+                    || matches!(
+                        tokens.get(idx - 1).map(|p| &p.tok),
+                        Some(Tok::Punct("(" | "+" | "-" | "*" | "/" | "%"))
+                    ) =>
+            {
+                out.push('-');
+            }
+            Tok::Punct(p) => {
+                out.push(' ');
+                out.push_str(p);
+                out.push(' ');
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn is_newline(t: &Token) -> bool {
     t.tok == Tok::Newline
 }
@@ -304,8 +426,11 @@ fn shape(tokens: &[&Token]) -> Option<Shape> {
             let Tok::Ident(name) = &t.tok else {
                 return None;
             };
-            let args: Option<Vec<Shape>> = split_commas(inner).iter().map(|a| shape(a)).collect();
-            Some(Shape::Name(name.clone(), args?))
+            let args: Vec<Shape> = split_commas(inner)
+                .iter()
+                .map(|a| shape(a).unwrap_or(Shape::Name(String::new(), Vec::new())))
+                .collect();
+            Some(Shape::Name(name.clone(), args))
         }
         _ => None,
     }
@@ -588,10 +713,12 @@ fn put_in(tokens: &mut [Token], params: &[Param], numbers: &[u64]) {
 }
 
 /// Writes the numbers where the body of a copy gives a parameter to another
-/// item in brackets after its name, as `make[limit]` and `Box[limit]` do, since
-/// what is in those brackets is a number written out and not a name.
+/// item in brackets after its name, as `make[limit]` and `Box[limit]` do, or in
+/// an arithmetic size expression like `Linear[d, kvh * (d / h)]` or `[d / h]f32`,
+/// since what is in those brackets is evaluated at compile time.
 fn put_in_brackets(tokens: &mut [Token], params: &[Param], numbers: &[u64]) {
-    // Whether each bracket that is open follows a name.
+    // Whether each bracket that is open is a type-argument or array-size list
+    // (or a grouping parenthesis directly inside one).
     let mut after_name: Vec<bool> = Vec::new();
     for i in 0..tokens.len() {
         match &tokens[i].tok {
@@ -605,15 +732,27 @@ fn put_in_brackets(tokens: &mut [Token], params: &[Param], numbers: &[u64]) {
                 });
                 after_name.push(named || array_ty);
             }
-            Tok::Punct("(" | "{") => after_name.push(false),
+            Tok::Punct("(") => {
+                let grouping = after_name.last() == Some(&true)
+                    && i > 0
+                    && matches!(
+                        tokens[i - 1].tok,
+                        Tok::Punct("[" | "," | "(" | "+" | "-" | "*" | "/" | "%")
+                    );
+                after_name.push(grouping);
+            }
+            Tok::Punct("{") => after_name.push(false),
             Tok::Punct("]" | ")" | "}") => {
                 after_name.pop();
             }
             Tok::Ident(name) if after_name.last() == Some(&true) && i > 0 => {
-                let before = matches!(tokens[i - 1].tok, Tok::Punct("[" | ","));
+                let before = matches!(
+                    tokens[i - 1].tok,
+                    Tok::Punct("[" | "," | "(" | "+" | "-" | "*" | "/" | "%")
+                );
                 let next = matches!(
                     tokens.get(i + 1).map(|t| &t.tok),
-                    Some(Tok::Punct("]" | ","))
+                    Some(Tok::Punct("]" | "," | ")" | "+" | "-" | "*" | "/" | "%"))
                 );
                 if before
                     && next
@@ -777,10 +916,13 @@ impl State {
                                 if ti > 0 {
                                     out.push(Token::new(Tok::Punct(","), tokens[i + 3].pos));
                                 }
-                                out.extend(ty_toks.iter().cloned());
+                                let rewritten = self.rewrite(file, ty_toks.clone(), errors, needed);
+                                out.extend(rewritten);
                             }
                             out.push(tokens[close].clone());
                         }
+                    } else {
+                        out.push(tokens[i + 2].clone());
                     }
                     i = close + 1;
                     continue;
@@ -839,10 +981,13 @@ impl State {
                             if ti > 0 {
                                 out.push(Token::new(Tok::Punct(","), tokens[i + 1].pos));
                             }
-                            out.extend(ty_toks.iter().cloned());
+                            let rewritten = self.rewrite(file, ty_toks.clone(), errors, needed);
+                            out.extend(rewritten);
                         }
                         out.push(tokens[close].clone());
                     }
+                } else {
+                    out.push(t.clone());
                 }
                 i = close + 1;
                 continue;
@@ -958,36 +1103,80 @@ impl State {
                 );
                 return None;
             }
-            let number = match g.as_slice() {
-                [t] => match &t.tok {
-                    Tok::Number(text) => value_of(text).map(|v| (v, t.pos)),
-                    _ => None,
+            let pos = g.first().map_or(at, |t| t.pos);
+            let value = match eval_nat_expr(g) {
+                Ok(value) if value < 0 => {
+                    let expr = written_nat_expr(g);
+                    errors.push(
+                        Error::new(
+                            pos,
+                            format!(
+                                "`{expr}` is {value}, which is below zero and not a `Nat`, which `{}` of `{}` is",
+                                p.name, template.name
+                            ),
+                        )
+                        .with_fix("write a number or expression that is not below zero"),
+                    );
+                    return None;
+                }
+                Ok(value) => match u64::try_from(value) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        errors.push(Error::new(
+                            pos,
+                            format!(
+                                "this does not fit a `Nat`, which `{}` of `{}` is",
+                                p.name, template.name
+                            ),
+                        ));
+                        return None;
+                    }
                 },
-                _ => None,
-            };
-            let Some((value, pos)) = number else {
-                let pos = g.first().map_or(at, |t| t.pos);
-                errors.push(
-                    Error::new(
+                Err(NatExprError::DivZero) => {
+                    let expr = written_nat_expr(g);
+                    errors.push(Error::new(
                         pos,
                         format!(
-                            "`{}` of `{}` is a whole number that is known when the program is built, so it is written out",
+                            "division by zero in `{expr}` for `{}` of `{}`",
                             p.name, template.name
                         ),
-                    )
-                    .with_fix(format!("write the number, as `{}[4]`", template.name)),
-                );
-                return None;
-            };
-            let Ok(value) = u64::try_from(value) else {
-                errors.push(Error::new(
-                    pos,
-                    format!(
-                        "this does not fit a `Nat`, which `{}` of `{}` is",
-                        p.name, template.name
-                    ),
-                ));
-                return None;
+                    ));
+                    return None;
+                }
+                Err(NatExprError::RemZero) => {
+                    let expr = written_nat_expr(g);
+                    errors.push(Error::new(
+                        pos,
+                        format!(
+                            "remainder by zero in `{expr}` for `{}` of `{}`",
+                            p.name, template.name
+                        ),
+                    ));
+                    return None;
+                }
+                Err(NatExprError::Overflow) => {
+                    errors.push(Error::new(
+                        pos,
+                        format!(
+                            "this does not fit a `Nat`, which `{}` of `{}` is",
+                            p.name, template.name
+                        ),
+                    ));
+                    return None;
+                }
+                Err(NatExprError::NotExpr) => {
+                    errors.push(
+                        Error::new(
+                            pos,
+                            format!(
+                                "`{}` of `{}` is a whole number that is known when the program is built, so it is written out",
+                                p.name, template.name
+                            ),
+                        )
+                        .with_fix(format!("write the number, as `{}[4]`", template.name)),
+                    );
+                    return None;
+                }
             };
             numbers.push(value);
         }

@@ -5,7 +5,7 @@ description: Structs with named fields and defaults, reading a field, assigning 
 status: partial
 built:
   - "structs with fields and defaults, reading a field, and assigning to a field of a `mut` with `=`"
-  - "a struct that takes a whole number as a parameter, written `[n: Nat]` or `[n: Pos]`, which a type names with the number written out, as `Box[10]`, and whose name is a bound in the type of a field, as `0..n`, and a construction that leaves the number out, which takes it from the type it must give"
+  - "a struct that takes a whole number as a parameter, written `[n: Nat]` or `[n: Pos]`, which a type names with the number written out, as `Box[10]`, and whose name is a bound in the type of a field, as `0..n`, or part of a compile-time arithmetic expression (`+`, `-`, `*`, `/`, `%`, parentheses) in a field's type arguments or array sizes, with division or remainder by zero, results below zero, and `0` for a `Pos` refused at compile time, and a construction that leaves the number out, which takes it from the type it must give"
   - "a field whose type is a statement, which holds a proof, as [A struct that holds a proof](proof-fields.md) says"
   - "a value at the top level of a file, `x = e` or `x: T = e`, with optional `pub` for cross-module imports, inferring its type from `e` when `: T` is omitted (and refusing ambiguous initializers such as `xs = []`), worked out when the program is built from literals, structs, enums, tuples, lists, other top-level values, and calls of functions that carry no effect, and read with no call and no memory asked for; one that needs an effect or is defined by itself, an assignment to one, and a second definition of its name are refused at the name"
   - "a list or a slice at the top level whose elements hold a text or a list, as `keywords: List[str]`, on every target, read with no call and no memory asked for, and copied by a `push` to a list read from it"
@@ -167,6 +167,17 @@ fn top() -> Box[10] { Box(at: 9) }
 The construction leaves the number out and takes it from the type it must give, so `Box(at: 9)` is a `Box[10]` here, and `9` is proven to be below 10. `Box(at: 10)` is refused: "`10` does not fit `0..10`, which holds 0 to 9". A construction that nothing gives a type is refused: "the whole number `most` of `Box` is not known here, as no argument and no type that the call must give says it", with the fix "write it after the name, as `Box[4]`". `Box[4](at: 1)` writes it.
 
 A number that must not be zero is declared `[n: Pos]`. `Row[0]` is refused for `struct Row[n: Pos]`: "`0` is not a `Pos`, which `n` of `Row` is". A function takes a number the same way, as [Inference](inference.md#a-whole-number-a-call-leaves-out) says.
+
+A field's type may compute a whole-number type argument from the struct's parameters using `+`, `-`, `*`, `/`, `%`, and parentheses, as well as in an [array size](arrays.md#arithmetic-on-sizes).
+
+```
+struct Grid[h: Nat, w: Nat, p: Nat] {
+  rows: Box[h / p]
+  cells: Box[(h / p) * (w / p)]
+}
+```
+
+The expression is evaluated when the program is built. Division or remainder by zero, a result below zero, a result that does not fit a `Nat`, or `0` for a `Pos` parameter is refused at compile time.
 
 ## At the top level of a file
 
