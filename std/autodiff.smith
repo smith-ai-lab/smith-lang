@@ -483,7 +483,9 @@ fn nest_code_array(dims: List[Nat], flat_codes: List[Code[()]], _ctx: Code[()]) 
 
 fn bounded_mul(a: Nat, b: Nat) -> Nat {
   if a < 1000000000 and b < 1000000000 {
-    a * b
+    a_s: 0..1000000000 = a
+    b_s: 0..1000000000 = b
+    a_s * b_s
   } else {
     0
   }
