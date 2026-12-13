@@ -48,6 +48,10 @@ pub const ONCE: &[Test] = &[
         secret_equal_layout_enum_unboxes_and_reboxes,
     ),
     (
+        "secret_nested_equal_layout_enum_unboxes_and_reboxes",
+        secret_nested_equal_layout_enum_unboxes_and_reboxes,
+    ),
+    (
         "nested_boxed_array_widening_preserves_elements",
         nested_boxed_array_widening_preserves_elements,
     ),
@@ -1699,4 +1703,65 @@ fn main() <Console, Alloc> {
     let out = scalar::run(&program);
     assert_eq!(out.status, 0);
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "8.0 42.0\n");
+}
+
+/// Regression test for an outer enum (`Option[EqualLayout]`) wrapping an
+/// equal-layout enum whose normal and secret scalar counts are identical:
+/// `unbox_for_secret` and `box_from_secret` must still recurse into the inner
+/// enum to unbox/re-box its `[17]f32` variant.
+fn secret_nested_equal_layout_enum_unboxes_and_reboxes() {
+    let source = r#"use std.console (Console, print)
+use std.secret (Secret, reveal, secret, select)
+
+enum EqualLayout {
+  boxed: [17]f32
+  wide: (str, [16]f32, f32)
+}
+
+fn pick_outer(
+  a: Secret[Option[EqualLayout]],
+  b: Secret[Option[EqualLayout]],
+  pick: Secret[bool],
+) -> Secret[Option[EqualLayout]] {
+  select(pick, a, b)
+}
+
+fn read_opt(v: Option[EqualLayout]) -> f32 {
+  match v {
+    .some(inner) {
+      match inner {
+        .boxed(xs) { xs[16] }
+        .wide((_, _, x)) { x }
+      }
+    }
+    .none { -1.0 }
+  }
+}
+
+fn main() <Console, Alloc> {
+  arr17: [17]f32 = for i { float(i) * 0.5 }
+  arr16: [16]f32 = for i { float(i) * 0.25 }
+  a: Option[EqualLayout] = .some(.boxed(arr17))
+  b: Option[EqualLayout] = .some(.wide(("ok", arr16, 42.0)))
+  none_v: Option[EqualLayout] = .none
+  ra = read_opt(reveal(pick_outer(secret(a), secret(b), secret(true))))
+  rb = read_opt(reveal(pick_outer(secret(a), secret(b), secret(false))))
+  rc = read_opt(reveal(pick_outer(secret(a), secret(none_v), secret(false))))
+  print("{ra} {rb} {rc}")
+}
+"#;
+    let program = lower(source.as_bytes()).expect("nested equal-layout secret enum lowers");
+    scalar::check(&program).expect("nested equal-layout secret enum IR well-formed");
+    let pick = program
+        .functions
+        .iter()
+        .find(|f| f.name.ends_with("pick_outer"))
+        .expect("missing pick_outer");
+    assert!(
+        !scalar::handler::takes_room(&program, pick),
+        "pick_outer must not allocate on the heap"
+    );
+    let out = scalar::run(&program);
+    assert_eq!(out.status, 0);
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "8.0 42.0 -1.0\n");
 }

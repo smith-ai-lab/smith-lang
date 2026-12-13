@@ -1515,6 +1515,57 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// Whether `ty` contains any boxed fixed-size array or matrix that must be
+    /// unboxed when wrapped in `Secret[...]` (and re-boxed on `reveal`).
+    fn contains_boxed_array(&self, ty: &Ty) -> bool {
+        self.contains_boxed_array_inner(ty, &mut Vec::new())
+    }
+
+    fn contains_boxed_array_inner(&self, ty: &Ty, seen: &mut Vec<(bool, usize)>) -> bool {
+        if self.is_boxed_array(ty) {
+            return true;
+        }
+        if self.boxed(ty) {
+            return false;
+        }
+        let defs = self.typed.defs;
+        match ty {
+            Ty::Array(..) | Ty::Matrix(..) => ty
+                .elements()
+                .is_some_and(|(elem, n)| n > 0 && self.contains_boxed_array_inner(elem, seen)),
+            Ty::Tuple(items) => items
+                .iter()
+                .any(|item| self.contains_boxed_array_inner(item, seen)),
+            Ty::Struct(s, _) if defs.secret == Some(*s) => false,
+            Ty::Struct(s, args) => {
+                let key = (false, *s);
+                if seen.contains(&key) {
+                    return false;
+                }
+                seen.push(key);
+                let found = defs.fields[*s]
+                    .iter()
+                    .any(|f| self.contains_boxed_array_inner(&f.subst(args), seen));
+                seen.pop();
+                found
+            }
+            Ty::Enum(e, args) => {
+                let key = (true, *e);
+                if seen.contains(&key) {
+                    return false;
+                }
+                seen.push(key);
+                let found = defs.cases[*e]
+                    .iter()
+                    .flatten()
+                    .any(|c| self.contains_boxed_array_inner(&c.subst(args), seen));
+                seen.pop();
+                found
+            }
+            _ => false,
+        }
+    }
+
     /// The scalar types `ty` lowers to when kept unboxed inside `Secret[...]`.
     pub(super) fn unboxed_secret_scalars(&self, ty: &Ty) -> Vec<form::Type> {
         let mut all = Vec::new();
@@ -1596,10 +1647,10 @@ impl<'a> Lowering<'a> {
                 let normal_layout = self.layout(*e, args);
                 let secret_layout = self.layout_mode(*e, args, true);
                 let needs_convert = normal_layout.places != secret_layout.places
-                    || defs.cases[*e].iter().flatten().any(|c| {
-                        let sub = c.subst(args);
-                        self.size(&sub) != self.unboxed_secret_size(&sub)
-                    });
+                    || defs.cases[*e]
+                        .iter()
+                        .flatten()
+                        .any(|c| self.contains_boxed_array(&c.subst(args)));
                 if !needs_convert {
                     return values;
                 }
@@ -1701,10 +1752,10 @@ impl<'a> Lowering<'a> {
                 let normal_layout = self.layout(*e, args);
                 let secret_layout = self.layout_mode(*e, args, true);
                 let needs_convert = normal_layout.places != secret_layout.places
-                    || defs.cases[*e].iter().flatten().any(|c| {
-                        let sub = c.subst(args);
-                        self.size(&sub) != self.unboxed_secret_size(&sub)
-                    });
+                    || defs.cases[*e]
+                        .iter()
+                        .flatten()
+                        .any(|c| self.contains_boxed_array(&c.subst(args)));
                 if !needs_convert {
                     return values;
                 }
