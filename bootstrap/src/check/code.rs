@@ -3482,13 +3482,13 @@ impl<'a> Evaluator<'a> {
                 Some(mk(String::new(), pargs, false))
             }
             Ty::Array(of, n) => {
-                let inner = self.ty_to_parser_type(&of[0], pos)?;
+                let inner = self.ty_to_parser_type(of.first()?, pos)?;
                 let mut t = mk(String::new(), vec![inner], false);
                 t.sizes.push(*n);
                 Some(t)
             }
             Ty::Matrix(of, dims) => {
-                let inner = self.ty_to_parser_type(&of[0], pos)?;
+                let inner = self.ty_to_parser_type(of.first()?, pos)?;
                 let mut t = mk(String::new(), vec![inner], false);
                 t.sizes.extend(dims.iter().copied());
                 Some(t)
