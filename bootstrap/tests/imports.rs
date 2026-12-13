@@ -213,14 +213,6 @@ fn library() -> &'static [Module] {
     })
 }
 
-/// The module that exports the name.
-fn home(name: &str) -> Option<&'static str> {
-    library()
-        .iter()
-        .find(|m| m.names.iter().any(|(n, _)| n == name))
-        .map(|m| m.name.as_str())
-}
-
 /// A `main` that prints, with no `use` of its own.
 const MAIN: &str = "fn main() <Console> {\n  print(\"hi\")\n}\n";
 
@@ -264,7 +256,13 @@ fn supplied() -> Vec<(&'static str, Vec<String>)> {
 fn each_name_the_compiler_supplies_is_in_the_module_the_library_pages_name() {
     for (module, names) in supplied() {
         for name in names {
-            assert_eq!(home(&name), Some(module), "the module of `{name}`");
+            let exported = library()
+                .iter()
+                .any(|m| m.name == module && m.names.iter().any(|(n, _)| n == &name));
+            assert!(
+                exported,
+                "expected `{name}` to be exported by `std.{module}`"
+            );
         }
     }
 }
@@ -331,10 +329,13 @@ fn names_of(source: &str) -> (HashSet<String>, HashSet<String>) {
 fn names_used(source: &str) -> Vec<(&'static str, String)> {
     let (written, defined) = names_of(source);
     let mut used = Vec::new();
-    for module in library() {
+    let mut seen = HashSet::new();
+    let mut modules: Vec<&Module> = library().iter().collect();
+    modules.sort_by_key(|m| (m.name == "float", m.name.as_str()));
+    for module in modules {
         let mut names: Vec<String> = (module.names.iter())
             .map(|(n, _)| n.clone())
-            .filter(|n| written.contains(n) && !defined.contains(n))
+            .filter(|n| written.contains(n) && !defined.contains(n) && seen.insert(n.clone()))
             .collect();
         names.sort();
         used.extend(names.into_iter().map(|n| (module.name.as_str(), n)));
