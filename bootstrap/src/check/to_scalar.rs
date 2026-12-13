@@ -888,7 +888,9 @@ impl<'a> Out<'a> {
 
     /// Defines a name that stands for values.
     fn define(&mut self, name: &str, ty: Ty, values: Vec<form::Value>) {
-        let kept = ty.elements().is_some_and(|(_, n)| n > 0)
+        let kept = ty
+            .elements()
+            .is_some_and(|(_, n)| n > 0 && values.len() >= n as usize)
             && self
                 .homed
                 .get(&self.written)
@@ -1381,9 +1383,13 @@ impl<'a> Lowering<'a> {
                 }
             }
             Ty::Array(..) | Ty::Matrix(..) => {
-                let (item, n) = ty.elements().expect("an array");
-                for _ in 0..n {
-                    self.scalars_into(item, put);
+                if self.is_boxed_array(ty) {
+                    put(form::Type::Address);
+                } else {
+                    let (item, n) = ty.elements().expect("an array");
+                    for _ in 0..n {
+                        self.scalars_into(item, put);
+                    }
                 }
             }
             Ty::Enum(e, args) => {
@@ -1400,6 +1406,65 @@ impl<'a> Lowering<'a> {
             | Ty::Unknown
             | Ty::Flex(_) => {}
         }
+    }
+
+    /// Maximum element count kept unboxed as individual SSA scalars for
+    /// matrices and float arrays.
+    pub(super) const BOXED_TENSOR_MAX_UNBOXED: u64 = 16;
+
+    /// Maximum element count kept unboxed as individual SSA scalars for 1D
+    /// non-float arrays (so zero-alloc crypto like SHA-256 `[64]u32` and
+    /// `[128]Byte` stays on the stack with no allocator calls).
+    pub(super) const BOXED_ARRAY_MAX_UNBOXED: u64 = 128;
+
+    /// Whether `ty` is a large fixed-size array or matrix represented as a
+    /// single `Type::Address` pointer in the scalar form.
+    pub(super) fn is_boxed_array(&self, ty: &Ty) -> bool {
+        let Some((elem, n)) = ty.elements() else {
+            return false;
+        };
+        let threshold = match ty {
+            Ty::Matrix(..) => Self::BOXED_TENSOR_MAX_UNBOXED,
+            Ty::Array(..) if matches!(elem, Ty::Float(_)) => Self::BOXED_TENSOR_MAX_UNBOXED,
+            _ => Self::BOXED_ARRAY_MAX_UNBOXED,
+        };
+        n > threshold && !self.contains_secret(elem) && self.size(elem) > 0
+    }
+
+    /// Whether `ty` is or contains `std.secret.Secret`.
+    fn contains_secret(&self, ty: &Ty) -> bool {
+        let defs = self.typed.defs;
+        match ty {
+            Ty::Struct(s, _) if defs.secret == Some(*s) => true,
+            Ty::Struct(s, args) => defs.fields[*s]
+                .iter()
+                .any(|f| self.contains_secret(&f.subst(args))),
+            Ty::Tuple(items) | Ty::Array(items, _) | Ty::Matrix(items, _) => {
+                items.iter().any(|t| self.contains_secret(t))
+            }
+            _ => false,
+        }
+    }
+
+    /// Allocates region memory for a boxed array of `n` elements of type `elem`
+    /// and returns `(ptr, element_scalars_with_offsets, stride)`.
+    pub(super) fn alloc_boxed_array(
+        &self,
+        out: &mut Out<'a>,
+        elem: &Ty,
+        n: u64,
+    ) -> (form::Value, Vec<(form::Type, u64)>, u64) {
+        let kinds = self.scalars(elem);
+        let (places, stride) = form::element(&kinds);
+        let bytes = out.int(form::Bits::B64, i128::from((n * stride).max(1)));
+        let ptr = out.emit(
+            form::Op::System {
+                call: form::System::Allocate,
+                args: vec![bytes],
+            },
+            vec![form::Type::Address],
+        )[0];
+        (ptr, kinds.into_iter().zip(places).collect(), stride)
     }
 
     /// How many scalars a value of the type is lowered to.
@@ -1595,6 +1660,11 @@ impl<'a> Lowering<'a> {
             Ty::Tuple(items) => items.clone(),
             Ty::Array(..) | Ty::Matrix(..) => {
                 let (item, n) = ty.elements().expect("an array");
+                if self.is_boxed_array(ty) {
+                    let len = out.int(form::Bits::B64, i128::from(n));
+                    self.close_elements(out, item, &[values[0], len]);
+                    return;
+                }
                 vec![item.clone(); n as usize]
             }
             Ty::List(of) | Ty::Slice(of) => {
@@ -1823,6 +1893,11 @@ impl<'a> Lowering<'a> {
             Ty::Tuple(items) => items.clone(),
             Ty::Array(..) | Ty::Matrix(..) => {
                 let (item, n) = ty.elements().expect("an array");
+                if self.is_boxed_array(ty) {
+                    let len = out.int(form::Bits::B64, i128::from(n));
+                    self.detach_elements(out, item, &[values[0], len]);
+                    return;
+                }
                 vec![item.clone(); n as usize]
             }
             Ty::List(of) => {
@@ -2287,50 +2362,85 @@ impl<'a> Lowering<'a> {
                             other => other,
                         };
                         let (of, n) = array.elements().expect("checked");
-                        let one = size / n as usize;
-                        match self.constant_index(&array, &element.1, env) {
-                            Some(place) => {
-                                start += place * one;
-                                size = one;
-                            }
-                            None => {
-                                // The array is written to the frame, the element
-                                // is stored in it, and the array is read back.
-                                let held = out.names()[at].values[start..start + size].to_vec();
-                                let (frame, scalars, stride) =
-                                    self.written_to_frame(out, of, n, &held);
-                                let address = self.element_address(
+                        if self.is_boxed_array(&array) {
+                            let old_ptr = out.names()[at].values[start];
+                            let (new_ptr, scalars, stride) = self.alloc_boxed_array(out, of, n);
+                            let byte_len = out.int(form::Bits::B64, i128::from(n * stride));
+                            let _ = self.call_runtime(
+                                out,
+                                Runtime::Copy,
+                                vec![new_ptr, old_ptr, byte_len],
+                                Vec::new(),
+                            );
+                            let address = match self.constant_index(&array, &element.1, env) {
+                                Some(place) => out.moved(new_ptr, place as u64 * stride),
+                                None => self.element_address(
                                     out,
-                                    frame,
+                                    new_ptr,
                                     stride,
                                     (&array, &element.1),
                                     env,
+                                ),
+                            };
+                            for ((sty, place), val) in scalars.iter().zip(&value) {
+                                let to = out.moved(address, *place);
+                                out.emit(
+                                    form::Op::Store {
+                                        ty: *sty,
+                                        address: to,
+                                        value: *val,
+                                    },
+                                    Vec::new(),
                                 );
-                                for ((ty, place), value) in scalars.iter().zip(&value) {
-                                    let to = match place {
-                                        0 => address,
-                                        _ => {
-                                            let by = out.int(form::Bits::B64, i128::from(*place));
-                                            out.binary(form::Binary::Add, address, by)
-                                        }
-                                    };
-                                    out.emit(
-                                        form::Op::Store {
-                                            ty: *ty,
-                                            address: to,
-                                            value: *value,
-                                        },
-                                        Vec::new(),
+                            }
+                            value = vec![new_ptr];
+                        } else {
+                            let one = size / n as usize;
+                            match self.constant_index(&array, &element.1, env) {
+                                Some(place) => {
+                                    start += place * one;
+                                    size = one;
+                                }
+                                None => {
+                                    // The array is written to the frame, the element
+                                    // is stored in it, and the array is read back.
+                                    let held = out.names()[at].values[start..start + size].to_vec();
+                                    let (frame, scalars, stride) =
+                                        self.written_to_frame(out, of, n, &held);
+                                    let address = self.element_address(
+                                        out,
+                                        frame,
+                                        stride,
+                                        (&array, &element.1),
+                                        env,
                                     );
+                                    for ((ty, place), value) in scalars.iter().zip(&value) {
+                                        let to = match place {
+                                            0 => address,
+                                            _ => {
+                                                let by =
+                                                    out.int(form::Bits::B64, i128::from(*place));
+                                                out.binary(form::Binary::Add, address, by)
+                                            }
+                                        };
+                                        out.emit(
+                                            form::Op::Store {
+                                                ty: *ty,
+                                                address: to,
+                                                value: *value,
+                                            },
+                                            Vec::new(),
+                                        );
+                                    }
+                                    let mut back = Vec::new();
+                                    for k in 0..n {
+                                        let base = out.int(form::Bits::B64, (k * stride) as i128);
+                                        let at = out.binary(form::Binary::Add, frame, base);
+                                        back.extend(self.load(out, at, &scalars));
+                                    }
+                                    // What is assigned is the array, as it was read back.
+                                    value = back;
                                 }
-                                let mut back = Vec::new();
-                                for k in 0..n {
-                                    let base = out.int(form::Bits::B64, (k * stride) as i128);
-                                    let at = out.binary(form::Binary::Add, frame, base);
-                                    back.extend(self.load(out, at, &scalars));
-                                }
-                                // What is assigned is the array, as it was read back.
-                                value = back;
                             }
                         }
                     }

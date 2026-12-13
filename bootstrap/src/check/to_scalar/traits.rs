@@ -1164,6 +1164,10 @@ impl<'a> Lowering<'a> {
             Ty::Nothing => self.text(out, b"()"),
             Ty::List(of) | Ty::Slice(of) => self.repr_elements(out, &of[0], values),
             Ty::Array(of, n) => {
+                if self.is_boxed_array(ty) {
+                    let len = out.int(form::Bits::B64, i128::from(*n));
+                    return self.repr_elements(out, &of[0], &[values[0], len]);
+                }
                 let size = self.size(&of[0]);
                 let items = (0..*n as usize)
                     .map(|k| {

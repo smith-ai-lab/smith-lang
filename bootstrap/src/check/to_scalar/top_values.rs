@@ -126,8 +126,17 @@ impl<'a> Lowering<'a> {
             }
             Ty::Array(..) | Ty::Matrix(..) => {
                 let (item, n) = ty.elements().expect("an array or a matrix");
-                for _ in 0..n {
-                    self.fixed(item, scalars, worked, into)?;
+                if self.is_boxed_array(ty) {
+                    let at = match scalars.next() {
+                        Some(Scalar::Address(at)) => at,
+                        _ => 0,
+                    };
+                    let data = self.stored(ty, at, n as usize, worked)?;
+                    into.push((form::Constant::Data(data), form::Type::Address));
+                } else {
+                    for _ in 0..n {
+                        self.fixed(item, scalars, worked, into)?;
+                    }
                 }
             }
             Ty::Enum(e, args) => {
@@ -189,7 +198,11 @@ impl Lowering<'_> {
                 .to_vec(),
         };
         let mut datum = form::Datum::from(bytes);
-        if let Ty::List(of) | Ty::Slice(of) = ty
+        let elem_ty = match ty {
+            Ty::List(of) | Ty::Slice(of) | Ty::Array(of, _) | Ty::Matrix(of, _) => Some(&of[0]),
+            _ => None,
+        };
+        if let Some(elem_ty) = elem_ty
             && element.contains(&form::Type::Address)
         {
             for k in 0..size {
@@ -198,7 +211,7 @@ impl Lowering<'_> {
                     read(&datum.bytes[from..from + t.bytes() as usize], t)
                 });
                 let mut fixed = Vec::new();
-                self.fixed(&of[0], &mut held, worked, &mut fixed)?;
+                self.fixed(elem_ty, &mut held, worked, &mut fixed)?;
                 for ((c, t), &p) in fixed.into_iter().zip(&places) {
                     let from = k * stride + p as usize;
                     let place = &mut datum.bytes[from..from + t.bytes() as usize];
