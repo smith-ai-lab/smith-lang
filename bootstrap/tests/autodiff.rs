@@ -94,6 +94,10 @@ pub const ONCE: &[Test] = &[
         "grad_for_sum_comptime_work_is_o1_in_tensor_dims",
         grad_for_sum_comptime_work_is_o1_in_tensor_dims,
     ),
+    (
+        "grad_mean_large_multidim_tensor_is_o1_and_exact",
+        grad_mean_large_multidim_tensor_is_o1_and_exact,
+    ),
 ];
 
 fn eval_output(source: &str) -> String {
@@ -1232,6 +1236,19 @@ fn bump_norm(blk: FullBlock, delta: f32) -> FullBlock {
   )
 }
 
+fn bump_attn_wq(blk: FullBlock, delta: f32) -> FullBlock {
+  FullBlock(
+    norm: blk.norm, ffn: blk.ffn, mem: blk.mem,
+    attn: Attention(
+      wq: Linear(
+        weight: for r, c { if r == 0 and c == 0 { blk.attn.wq.weight[r, c] + delta } else { blk.attn.wq.weight[r, c] } },
+        bias: blk.attn.wq.bias,
+      ),
+      wk: blk.attn.wk, wv: blk.attn.wv, wo: blk.attn.wo,
+    ),
+  )
+}
+
 fn bump_ffn_down(blk: FullBlock, delta: f32) -> FullBlock {
   FullBlock(
     norm: blk.norm, attn: blk.attn, mem: blk.mem,
@@ -1271,11 +1288,14 @@ fn main() <Console, Alloc> {
   h: f32 = 0.001
 
   fd_n = (full_block_loss(bump_norm(blk, h), x, target) - full_block_loss(bump_norm(blk, -h), x, target)) / (2.0 * h)
+  fd_attn = (full_block_loss(bump_attn_wq(blk, h), x, target) - full_block_loss(bump_attn_wq(blk, -h), x, target)) / (2.0 * h)
   fd_ffn = (full_block_loss(bump_ffn_down(blk, h), x, target) - full_block_loss(bump_ffn_down(blk, -h), x, target)) / (2.0 * h)
   fd_mem = (full_block_loss(bump_mem_w2(blk, h), x, target) - full_block_loss(bump_mem_w2(blk, -h), x, target)) / (2.0 * h)
 
   print("{g.norm.weight[0]}")
   print("{fd_n}")
+  print("{g.attn.wq.weight[0, 0]}")
+  print("{fd_attn}")
   print("{g.ffn.down.weight[1, 2]}")
   print("{fd_ffn}")
   print("{g.mem.w2[0, 1]}")
@@ -1283,15 +1303,21 @@ fn main() <Console, Alloc> {
 }
 "#;
     let vals = parse_floats(&native_or_eval_output("autodiff-transformer-titans", source));
-    assert_eq!(vals.len(), 6);
+    assert_eq!(vals.len(), 8);
     assert_close(vals[0], vals[1], 1e-3, "full_block norm.weight[0] vs fd");
     assert_close(
         vals[2],
         vals[3],
         1e-3,
+        "full_block attn.wq.weight[0, 0] vs fd",
+    );
+    assert_close(
+        vals[4],
+        vals[5],
+        1e-3,
         "full_block ffn.down.weight[1, 2] vs fd",
     );
-    assert_close(vals[4], vals[5], 1e-3, "full_block mem.w2[0, 1] vs fd");
+    assert_close(vals[6], vals[7], 1e-3, "full_block mem.w2[0, 1] vs fd");
 }
 
 fn grad_for_sum_comptime_work_is_o1_in_tensor_dims() {
@@ -1320,5 +1346,43 @@ fn main() {{
     check(large.as_bytes()).unwrap_or_else(|e| panic!("D=128 failed: {e:?}"));
 }
 
+fn grad_mean_large_multidim_tensor_is_o1_and_exact() {
+    // Tests both `.tensor_reduce` (`mean(x)` on `[4, 32, 32]f32`, N = 4096) and
+    // `.reduce_for` (`mean(for a, i, j, b { ... })` over `[2, 256, 256, 2]`,
+    // N = 262_144 > 100_000) so `dims_product` exceeds the old 100_000 cutoff
+    // without allocating a huge stack tensor, verifying O(1) comptime product
+    // computation and exact analytical gradients (`1 / 4096` and `1 / 256`).
+    let source = r#"use std.autodiff (grad)
+use std.console (Console, print)
 
+fn mean_direct(x: [4, 32, 32]f32) -> f32 {
+  mean(x)
+}
 
+fn mean_outer_4d(x: [256]f32, y: [256]f32, z: [2]f32, w: [2]f32) -> f32 {
+  mean(for a, i, j, b { z[a] * x[i] * y[j] * w[b] })
+}
+
+fn main() <Console, Alloc> {
+  x3: [4, 32, 32]f32 = for b, r, c { 0.5 }
+  g1 = grad(mean_direct)(x3)
+
+  x: [256]f32 = for i { 1.0 }
+  y: [256]f32 = for j { 1.0 }
+  z: [2]f32 = for a { 1.0 }
+  w: [2]f32 = for b { 1.0 }
+  g2 = grad(mean_outer_4d)(x, y, z, w)
+
+  print("{g1[0, 0, 0]}")
+  print("{g1[3, 31, 31]}")
+  print("{g2[0]}")
+  print("{g2[255]}")
+}
+"#;
+    let vals = parse_floats(&native_or_eval_output("autodiff-mean-large", source));
+    assert_eq!(vals.len(), 4);
+    assert_close(vals[0], 1.0_f64 / 4096.0, 1e-8, "mean_direct g1[0, 0, 0]");
+    assert_close(vals[1], 1.0_f64 / 4096.0, 1e-8, "mean_direct g1[3, 31, 31]");
+    assert_close(vals[2], 1.0_f64 / 256.0, 1e-8, "mean_outer_4d g2[0]");
+    assert_close(vals[3], 1.0_f64 / 256.0, 1e-8, "mean_outer_4d g2[255]");
+}

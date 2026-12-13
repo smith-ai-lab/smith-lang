@@ -482,15 +482,11 @@ fn nest_code_array(dims: List[Nat], flat_codes: List[Code[()]], _ctx: Code[()]) 
 }
 
 fn bounded_mul(a: Nat, b: Nat) -> Nat {
-  mut acc: Nat = 0
-  if a < 100000 and b < 100000 {
-    loop _ in 0..a {
-      if acc < 10000000000 {
-        acc = acc + b
-      }
-    }
+  if a < 1000000000 and b < 1000000000 {
+    a * b
+  } else {
+    0
   }
-  acc
 }
 
 fn dims_product(dims: List[Nat]) -> Nat {
@@ -1563,12 +1559,12 @@ fn diff_expr(
           }
         }
         val_expr = __code_call(expr, arg_codes)
-        if not any_active {
-          return make_const_sym(val_expr, expr_ty, mut tape, mut st, 64)
-        }
         vname = fresh_tmp(mut st, expr)
         push(mut tape.bindings, .single((vname, val_expr)))
         vref = __code_var(vname)
+        if not any_active {
+          return make_const_sym(vref, expr_ty, mut tape, mut st, 64)
+        }
         res_sym = make_param_sym(vref, expr_ty, mut tape, mut st, 64)
         res_clone = clone_sym(res_sym, expr, 64)
         push(mut tape.ops, .custom((res_clone, target, param_entries)))
@@ -2114,11 +2110,15 @@ fn emit_ops_backward(
           d_raw = __code_var(slot_grad_name(out_slot))
           if is_mean {
             total = dims_product(dims)
-            sname = fresh_adj_tmp(mut st, ctx)
-            seed_expr = __code_binop("/", d_raw, __code_lit_float("{total}.0"))
-            body_code = emit_subtape_scalar_backward(body_tid, body_out_slot, __code_var(sname), mut st, ctx, fuel - 1)
-            looped = wrap_nested_loops(dims, idx_names, body_code, cur)
-            __code_bind(sname, seed_expr, looped)
+            if total == 0 {
+              __code_error("`grad` cannot differentiate `mean` over an empty or overflowing tensor")
+            } else {
+              sname = fresh_adj_tmp(mut st, ctx)
+              seed_expr = __code_binop("/", d_raw, __code_lit_float("{total}.0"))
+              body_code = emit_subtape_scalar_backward(body_tid, body_out_slot, __code_var(sname), mut st, ctx, fuel - 1)
+              looped = wrap_nested_loops(dims, idx_names, body_code, cur)
+              __code_bind(sname, seed_expr, looped)
+            }
           } else {
             body_code = emit_subtape_scalar_backward(body_tid, body_out_slot, d_raw, mut st, ctx, fuel - 1)
             wrap_nested_loops(dims, idx_names, body_code, cur)
@@ -2138,11 +2138,15 @@ fn emit_ops_backward(
         }
         if is_mean {
           total = dims_product(dims)
-          sname = fresh_adj_tmp(mut st, ctx)
-          seed_expr = __code_binop("/", d_raw, __code_lit_float("{total}.0"))
-          inner = emit_add_tensor_index(arr_slot, ivars, __code_var(sname), __code_tuple([]))
-          looped = wrap_nested_loops(dims, inames, inner, cur)
-          __code_bind(sname, seed_expr, looped)
+          if total == 0 {
+            __code_error("`grad` cannot differentiate `mean` over an empty or overflowing tensor")
+          } else {
+            sname = fresh_adj_tmp(mut st, ctx)
+            seed_expr = __code_binop("/", d_raw, __code_lit_float("{total}.0"))
+            inner = emit_add_tensor_index(arr_slot, ivars, __code_var(sname), __code_tuple([]))
+            looped = wrap_nested_loops(dims, inames, inner, cur)
+            __code_bind(sname, seed_expr, looped)
+          }
         } else {
           inner = emit_add_tensor_index(arr_slot, ivars, d_raw, __code_tuple([]))
           wrap_nested_loops(dims, inames, inner, cur)
