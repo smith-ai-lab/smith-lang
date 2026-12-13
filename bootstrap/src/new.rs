@@ -198,20 +198,15 @@ fn test_greeting() -> Result[(), Failed] {
 
 fn web_files(name: &str) -> Vec<(&'static str, String)> {
     let project = format!(
-        r#"use main (app)
+        r#"use main
 use std.fs (Fs)
-use std.http (listen)
 use std.net (Net)
 use std.project (Package)
-use std.sql
 
 package = Package(name: "{name}")
 
 pub fn serve(port: 1..65536 = 8080) <Fs, Net, Alloc, Diverge> {{
-  with listen(port: port)
-  _ = sql.open("notes.db") {{
-    app()
-  }}
+  main.serve(port)
 }}
 "#
     );
@@ -222,7 +217,6 @@ use std.http (BadRequest, Http, NotFound, at, get, listen, post, routes)
 use std.mcp (mcp, tool)
 use std.net (Net)
 use std.sql
-use std.sql (Sql)
 
 // A note stored in SQL and exposed over HTML, JSON, and MCP.
 pub struct Note {{
@@ -247,7 +241,7 @@ pub fn notes_table() -> sql.Table[Note] {{
 }}
 
 // Lists every stored note in ascending id order.
-pub fn list_notes() -> List[Note] <Sql, Alloc> {{
+pub fn list_notes() -> List[Note] <sql.Sql, Alloc> {{
   sql.from(notes_table())
     |> sql.order_by(.asc) {{ n -> n.id }}
     |> sql.all() ?? []
@@ -257,7 +251,7 @@ pub fn list_notes() -> List[Note] <Sql, Alloc> {{
 pub fn get_note(
   // The numeric id of the note.
   id: Int,
-) -> Result[Note, NotFound] <Sql, Alloc> {{
+) -> Result[Note, NotFound] <sql.Sql, Alloc> {{
   sql.from(notes_table())
     |> sql.where {{ n -> n.id == id }}
     |> sql.one() ?? return NotFound(message: "note {{id}} not found")
@@ -269,7 +263,7 @@ pub fn add_note(
   title: str,
   // Body text of the note.
   body: str,
-) -> Result[Note, BadRequest] <Sql, Alloc> {{
+) -> Result[Note, BadRequest] <sql.Sql, Alloc> {{
   if title.size == 0 {{
     return BadRequest(message: "title must not be empty")
   }}
@@ -285,11 +279,11 @@ pub fn add_note(
   note
 }}
 
-pub fn create_note(new: NewNote) -> Result[Note, BadRequest] <Sql, Alloc> {{
+pub fn create_note(new: NewNote) -> Result[Note, BadRequest] <sql.Sql, Alloc> {{
   add_note(new.title, new.body)
 }}
 
-pub fn notes_page() -> Html <Sql, Alloc> {{
+pub fn notes_page() -> Html <sql.Sql, Alloc> {{
   all = list_notes()
   render() {{
     html {{
@@ -317,7 +311,7 @@ pub fn notes_page() -> Html <Sql, Alloc> {{
   }}
 }}
 
-pub fn app() <Http, Sql, Alloc> {{
+pub fn app() <Http, sql.Sql, Alloc> {{
   with routes()
   get("/", notes_page)
   get("/api/notes", list_notes)
@@ -331,11 +325,15 @@ pub fn app() <Http, Sql, Alloc> {{
   }}
 }}
 
-fn main() <Fs, Net, Alloc, Diverge> {{
-  with listen(port: 8080)
+pub fn serve(port: 1..65536 = 8080) <Fs, Net, Alloc, Diverge> {{
+  with listen(port: port)
   _ = sql.open("notes.db") {{
     app()
   }}
+}}
+
+fn main() <Fs, Net, Alloc, Diverge> {{
+  serve()
 }}
 "#
     );
@@ -346,7 +344,6 @@ use std.json (from_json)
 use std.list (freeze)
 use std.message (Method, content)
 use std.sql
-use std.sql (Sql)
 use std.test (Failed, expect)
 use std.text (contains, from_utf8)
 
@@ -357,7 +354,7 @@ fn body_of(r: Response) -> str <Alloc> {
   }
 }
 
-fn send_req(method: Method, path: str, body: str) -> (100..600, str) <Sql, Alloc> {
+fn send_req(method: Method, path: str, body: str) -> (100..600, str) <sql.Sql, Alloc> {
   mut status: 100..600 = 500
   mut resp = ""
   Http(
@@ -433,16 +430,14 @@ fn test_web_html_json_sql_and_mcp() -> Result[(), Failed] <Alloc> {
 
 fn mcp_files(name: &str) -> Vec<(&'static str, String)> {
     let project = format!(
-        r#"use main (serve)
+        r#"use main (main)
 use std.console (Console)
-use std.mcp (stdio)
 use std.project (Package)
 
 package = Package(name: "{name}")
 
 pub fn local() <Console, Alloc> {{
-  with stdio()
-  serve()
+  main()
 }}
 "#
     );
@@ -486,7 +481,7 @@ pub fn serve() <Messages, Alloc> {{
   tool(divide)
 }}
 
-fn main() <Console, Alloc> {{
+pub fn main() <Console, Alloc> {{
   with stdio()
   serve()
 }}
@@ -557,9 +552,8 @@ fn native_files(name: &str) -> Vec<(&'static str, String)> {
 package = Package(name: "{name}")
 "#
     );
-    let main = r#"use std.gpu (Frame, Vec2, Vec3, Vec4, vec2, vec3, vec4)
-use std.gpu
-use std.window (Win, Window)
+    let main = r#"use std.gpu
+use gpu (Vec2, Vec3, Vec4, vec2, vec3, vec4)
 use std.window
 
 pub struct Vertex {
@@ -575,7 +569,7 @@ pub struct Inter {
   pub color: Vec3
 }
 
-pub fn run_triangle() <Window, Gpu, Diverge> {
+pub fn run_triangle() <window.Window, Gpu, Diverge> {
   verts: [3]Vertex = [
     Vertex(pos: vec2(0.0, 0.5), color: vec3(1.0, 0.2, 0.2)),
     Vertex(pos: vec2(-0.5, -0.5), color: vec3(0.2, 1.0, 0.2)),
@@ -585,24 +579,21 @@ pub fn run_triangle() <Window, Gpu, Diverge> {
   pipe = gpu.pipeline(
     vertex: fn(v: Vertex, u: Uniforms) -> (Vec4, Inter) {
       scaled = v.pos * u.scale
-      pos_args: (Vec2, f32, f32) = (scaled, 0.0, 1.0)
-      clip: Vec4 = Convert.convert(pos_args)
-      (clip, Inter(color: v.color.rgb))
+      clip = vec4(scaled.x, scaled.y, 0.0, 1.0)
+      (clip, Inter(color: v.color))
     },
     fragment: fn(inter: Inter, _u: Uniforms) -> Vec4 {
-      rgba_args: (Vec3, f32) = (inter.color.rgb, 1.0)
-      rgba: Vec4 = Convert.convert(rgba_args)
-      rgba
+      vec4(inter.color.x, inter.color.y, inter.color.z, 1.0)
     },
   )
-  window.open("Smith Triangle", 800, 600) { win: mut Win ->
+  window.open("Smith Triangle", 800, 600) { win: mut window.Win ->
     loop {
       ev = window.next_event(mut win)
       match ev {
         .close { break }
         .key_down(.escape) { break }
         .redraw {
-          window.render(mut win) { frame: mut Frame ->
+          window.render(mut win) { frame: mut gpu.Frame ->
             gpu.clear(mut frame, vec4(0.05, 0.05, 0.08, 1.0))
             gpu.draw(mut frame, pipe, tri, Uniforms(scale: 1.0))
           }
@@ -613,7 +604,7 @@ pub fn run_triangle() <Window, Gpu, Diverge> {
   }
 }
 
-fn main() <Window, Gpu, Diverge> {
+fn main() <window.Window, Gpu, Diverge> {
   run_triangle()
 }
 "#
@@ -621,7 +612,6 @@ fn main() <Window, Gpu, Diverge> {
     let test = r#"use main (run_triangle)
 use std.int (wrapping_add)
 use std.test (Failed, expect)
-use std.window (Event, Win, Window)
 use std.window
 
 fn test_redraw_renders_and_escape_closes() -> Result[(), Failed] <Gpu, Diverge> {
@@ -630,7 +620,7 @@ fn test_redraw_renders_and_escape_closes() -> Result[(), Failed] <Gpu, Diverge> 
   mut step: u64 = 0
   mut rendered: u64 = 0
 
-  Window(
+  window.Window(
     create: fn(_title, _w, _h) {
       opened = true
       window.handle(1)
@@ -638,17 +628,17 @@ fn test_redraw_renders_and_escape_closes() -> Result[(), Failed] <Gpu, Diverge> 
     close: fn(_win) {
       closed = true
     },
-    next_event: fn(_win: mut Win) -> Event {
+    next_event: fn(_win: mut window.Win) -> window.Event {
       s = step
       step = wrapping_add(s, 1)
       match s {
-        0 { Event.redraw }
-        1 { Event.redraw }
-        _ { Event.key_down(.escape) }
+        0 { .redraw }
+        1 { .redraw }
+        _ { .key_down(.escape) }
       }
     },
-    request_redraw: fn(_win: mut Win) { },
-    render: fn(_win: mut Win, _draw) {
+    request_redraw: fn(_win: mut window.Win) { },
+    render: fn(_win: mut window.Win, _draw) {
       rendered = wrapping_add(rendered, 1)
     },
     body: { run_triangle() },
@@ -676,7 +666,6 @@ package = Package(name: "{name}")
     );
     let main = format!(
         r#"use std.cli
-use std.cli (CliError)
 use std.console (Console, print)
 
 // Formats and repeats a greeting message.
@@ -691,7 +680,7 @@ pub struct GreetArgs {{
   pub loud: bool = false
 }}
 
-pub fn parse_args(args: Slice[str]) -> Result[GreetArgs, CliError] <Alloc> {{
+pub fn parse_args(args: Slice[str]) -> Result[GreetArgs, cli.CliError] <Alloc> {{
   cli.parse(args, program: "{name}")
 }}
 
@@ -851,22 +840,22 @@ pub fn boot() -> Result[(), str] <Fs, Process, Alloc> {{
 }}
 "#
     );
-    let main = r#"use std.hw (Hardware)
-use std.hw
+    let main = r#"use std.hw
 
-pub fn uart_write(msg: str) <Hardware> {
+pub fn uart_write(msg: str) <hw.Hardware> {
   loop b in msg {
     hw.mmio_write_u8(0x0900_0000, b)
   }
 }
 
-fn main() <Hardware> {
+fn main() <hw.Hardware> {
   uart_write("Hello from Smith OS!\n")
 }
 "#
     .to_string();
     let test = r#"use main (uart_write)
 use std.hw (Hardware)
+use std.iter
 use std.list (freeze, push)
 use std.test (Failed, expect)
 use std.text (from_utf8)
@@ -886,13 +875,7 @@ fn test_uart_writes_exact_bytes_to_pl011() -> Result[(), Failed] <Alloc> {
     body: { uart_write("Hello from Smith OS!\n") },
   )
   try expect { addrs.size == 21 }
-  mut all_pl011 = true
-  loop addr in addrs {
-    if addr != 0x0900_0000 {
-      all_pl011 = false
-    }
-  }
-  try expect { all_pl011 }
+  try expect { addrs |> iter.all { addr -> addr == 0x0900_0000 } }
   text = from_utf8(freeze(take bytes)) ?? ""
   expect { text == "Hello from Smith OS!\n" }
 }

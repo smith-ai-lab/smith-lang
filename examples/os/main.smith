@@ -1,12 +1,11 @@
-use std.hw (Hardware)
 use std.hw
 
-pub fn uart_write(msg: str) <Hardware> {
+pub fn uart_write(msg: str) <hw.Hardware> {
   loop b in msg {
     hw.mmio_write_u8(0x0900_0000, b)
   }
 }
 
-fn main() <Hardware> {
+fn main() <hw.Hardware> {
   uart_write("Hello from Smith OS!\n")
 }

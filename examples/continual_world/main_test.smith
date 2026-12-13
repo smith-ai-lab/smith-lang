@@ -1,6 +1,6 @@
 use encoder (Encoder, ema_step, encode_batch, encode_frame, encoder_init, frame_at, init_encoder_adam, latent_mean_std, train_step, vicreg_transition_loss)
 use env (Action, Body, World, frame_mean, normal_rule, render, rule_for, shifted_rule, step, world_init, zero_action)
-use main (parse_args)
+use main (benchmark_action, parse_args)
 use path_a (PathA, PathAConfig, default_config, no_memory_config, observe_and_learn, path_a_init, predict_next_latent)
 use path_b
 use std.float (abs)
@@ -146,18 +146,6 @@ fn latent_l1_diff(a: [2]f32, b: [2]f32) -> f32 {
   sum(for i { abs(a[i] - b[i]) })
 }
 
-fn sample_action(step_idx: Nat) -> Action {
-  if step_idx % 4 == 0 {
-    Action(ax: 1.2, ay: -0.6)
-  } else if step_idx % 4 == 1 {
-    Action(ax: -0.8, ay: 1.1)
-  } else if step_idx % 4 == 2 {
-    Action(ax: 0.5, ay: 0.9)
-  } else {
-    Action(ax: -1.1, ay: -0.7)
-  }
-}
-
 fn collect_transitions(seed: u64) -> ([2, 16, 16]f32, [2, 16, 16]f32) {
   rule = normal_rule()
   mut w = world_init(seeded(seed))
@@ -165,7 +153,7 @@ fn collect_transitions(seed: u64) -> ([2, 16, 16]f32, [2, 16, 16]f32) {
   mut f_next: [2, 16, 16]f32 = for i, r, c { 0.0 }
 
   loop k in 0..2 {
-    act = sample_action(k)
+    act = benchmark_action(k)
     cur_frame = render(w)
     w_after = step(w, act, rule)
     nxt_frame = render(w_after)
@@ -175,21 +163,11 @@ fn collect_transitions(seed: u64) -> ([2, 16, 16]f32, [2, 16, 16]f32) {
     // Advance several steps between sampled consecutive transitions so batch frames span distinct states.
     mut w_adv = w_after
     loop j in 0..10 {
-      w_adv = step(w_adv, sample_action(k + j + 1), rule)
+      w_adv = step(w_adv, benchmark_action(k + j + 1), rule)
     }
     w = w_adv
   }
   (f_t, f_next)
-}
-
-fn encoder_weights_exact_eq(a: Encoder, b: Encoder) -> bool {
-  loop r in 0..2 {
-    loop c in 0..4 {
-      if a.stem.weight[r, c] != b.stem.weight[r, c] { return false }
-    }
-    if a.stem.bias[r] != b.stem.bias[r] { return false }
-  }
-  true
 }
 
 fn encoder_l1_diff(a: Encoder, b: Encoder) -> f32 {
@@ -218,7 +196,7 @@ fn test_encoder_finite_nonzero_latents() -> Result[(), Failed] {
   w0 = world_init(seeded(202))
   mut w1 = w0
   loop i in 0..12 {
-    w1 = step(w1, sample_action(i), rule)
+    w1 = step(w1, benchmark_action(i), rule)
   }
   z0 = encode_frame(enc, render(w0))
   z1 = encode_frame(enc, render(w1))
@@ -302,7 +280,7 @@ fn test_encoder_safetensors_roundtrip() -> Result[(), Failed] <Alloc> {
           .ok(loaded) {
             z_after = encode_frame(loaded, frame)
             zero: f32 = 0.0
-            encoder_weights_exact_eq(enc, loaded) and latent_l1_diff(z_before, z_after) == zero
+            encoder_l1_diff(enc, loaded) == zero and latent_l1_diff(z_before, z_after) == zero
           }
           .err(_) { false }
         }
@@ -335,7 +313,7 @@ fn test_path_a_online_energy_decreases() -> Result[(), Failed] {
   mut late_energy: f32 = 0.0
 
   loop i in 0..40 {
-    act = sample_action(i)
+    act = benchmark_action(i)
     f_t = render(w)
     w_next = step(w, act, rule)
     f_next = render(w_next)
@@ -408,7 +386,7 @@ fn test_path_a_titans_memory_improves_prediction() -> Result[(), Failed] {
 
   loop i in 0..40 {
     rule = rule_for(i >= 20)
-    act = sample_action(i)
+    act = benchmark_action(i)
     f_t = render(w)
     w_next = step(w, act, rule)
     f_next = render(w_next)
@@ -499,7 +477,7 @@ fn test_path_b_online_error_decreases() -> Result[(), Failed] {
   mut total_loops: f32 = 0.0
 
   loop i in 0..24 {
-    act = sample_action(i)
+    act = benchmark_action(i)
     f_t = render(w)
     w_next = step(w, act, rule)
     f_next = render(w_next)
@@ -538,7 +516,7 @@ fn test_path_b_rule_shift_retention() -> Result[(), Failed] {
   // Phase 3 (40..60): return to normal rule
   loop i in 0..60 {
     rule = rule_for(i >= 20 and i < 40)
-    act = sample_action(i)
+    act = benchmark_action(i)
     f_t = render(w)
     w_next = step(w, act, rule)
     f_next = render(w_next)

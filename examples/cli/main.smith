@@ -1,5 +1,4 @@
 use std.cli
-use std.cli (CliError)
 use std.console (Console, print)
 
 // Formats and repeats a greeting message.
@@ -14,7 +13,7 @@ pub struct GreetArgs {
   pub loud: bool = false
 }
 
-pub fn parse_args(args: Slice[str]) -> Result[GreetArgs, CliError] <Alloc> {
+pub fn parse_args(args: Slice[str]) -> Result[GreetArgs, cli.CliError] <Alloc> {
   cli.parse(args, program: "greet")
 }
 

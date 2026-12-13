@@ -1,7 +1,6 @@
 use main (run_triangle)
 use std.int (wrapping_add)
 use std.test (Failed, expect)
-use std.window (Event, Win, Window)
 use std.window
 
 fn test_redraw_renders_and_escape_closes() -> Result[(), Failed] <Gpu, Diverge> {
@@ -10,7 +9,7 @@ fn test_redraw_renders_and_escape_closes() -> Result[(), Failed] <Gpu, Diverge> 
   mut step: u64 = 0
   mut rendered: u64 = 0
 
-  Window(
+  window.Window(
     create: fn(_title, _w, _h) {
       opened = true
       window.handle(1)
@@ -18,17 +17,17 @@ fn test_redraw_renders_and_escape_closes() -> Result[(), Failed] <Gpu, Diverge> 
     close: fn(_win) {
       closed = true
     },
-    next_event: fn(_win: mut Win) -> Event {
+    next_event: fn(_win: mut window.Win) -> window.Event {
       s = step
       step = wrapping_add(s, 1)
       match s {
-        0 { Event.redraw }
-        1 { Event.redraw }
-        _ { Event.key_down(.escape) }
+        0 { .redraw }
+        1 { .redraw }
+        _ { .key_down(.escape) }
       }
     },
-    request_redraw: fn(_win: mut Win) { },
-    render: fn(_win: mut Win, _draw) {
+    request_redraw: fn(_win: mut window.Win) { },
+    render: fn(_win: mut window.Win, _draw) {
       rendered = wrapping_add(rendered, 1)
     },
     body: { run_triangle() },

@@ -5,7 +5,6 @@ use std.json (from_json)
 use std.list (freeze)
 use std.message (Method, content)
 use std.sql
-use std.sql (Sql)
 use std.test (Failed, expect)
 use std.text (contains, from_utf8)
 
@@ -16,7 +15,7 @@ fn body_of(r: Response) -> str <Alloc> {
   }
 }
 
-fn send_req(method: Method, path: str, body: str) -> (100..600, str) <Sql, Alloc> {
+fn send_req(method: Method, path: str, body: str) -> (100..600, str) <sql.Sql, Alloc> {
   mut status: 100..600 = 500
   mut resp = ""
   Http(
