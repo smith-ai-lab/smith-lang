@@ -3505,9 +3505,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn resolve_fn_index(&self, cv: &CodeVal) -> Option<usize> {
-        let Some(expr) = cv.as_expr() else {
-            return None;
-        };
+        let expr = cv.as_expr()?;
         match expr {
             Expr::Name { name, pos } => self.defs.function(*pos, name),
             Expr::Call(c) => {
@@ -3528,9 +3526,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn resolve_fn_info(&self, cv: &CodeVal) -> Option<FnInfo> {
-        let Some(expr) = cv.as_expr() else {
-            return None;
-        };
+        let expr = cv.as_expr()?;
         match expr {
             Expr::Lambda(l) => {
                 let ty = self.pos_types.get(&l.pos)?;
