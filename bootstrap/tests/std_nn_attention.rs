@@ -427,14 +427,14 @@ use std.safetensors
 
 fn main() <Console, Alloc> {
   // Deterministic init and zero biases
-  mha_a: Attention[4, 2, 2, 4] = attention_init(seeded(11))
-  mha_b: Attention[4, 2, 2, 4] = attention_init(seeded(11))
+  mha_a: Attention[4, 2, 2] = attention_init(seeded(11))
+  mha_b: Attention[4, 2, 2] = attention_init(seeded(11))
   print("{mha_a.wq.weight[0, 1] - mha_b.wq.weight[0, 1]}")
   print("{mha_a.wk.bias[0]}")
   print("{mha_a.wo.bias[3]}")
 
   // Explicit MHA: D=4, H=2, KVH=2, KVD=4
-  mha: Attention[4, 2, 2, 4] = Attention(
+  mha: Attention[4, 2, 2] = Attention(
     wq: Linear(
       weight: [
         [0.4, -0.2, 0.1, 0.3],
@@ -487,7 +487,7 @@ fn main() <Console, Alloc> {
   }
 
   // Explicit GQA: D=4, H=2, KVH=1, KVD=2
-  gqa: Attention[4, 2, 1, 2] = Attention(
+  gqa: Attention[4, 2, 1] = Attention(
     wq: mha.wq,
     wk: Linear(
       weight: [
@@ -517,7 +517,7 @@ fn main() <Console, Alloc> {
   (d0, d1) = memory([]) {
     match safetensors.save("gqa.safetensors", gqa) {
       .ok(_) {
-        match safetensors.load[Attention[4, 2, 1, 2]]("gqa.safetensors") {
+        match safetensors.load[Attention[4, 2, 1]]("gqa.safetensors") {
           .ok(loaded) {
             y_rt = attention.apply(loaded, x, causal: false)
             (y_rt[0, 0] - y_gqa[0, 0], y_rt[2, 3] - y_gqa[2, 3])
@@ -714,7 +714,7 @@ use std.nn.attention (Attention, attention_init)
 use std.nn.attention
 use std.random (seeded)
 
-fn mha_loss_x(x: [2, 2]f32, layer: Attention[2, 1, 1, 2], w: [2, 2]f32) -> f32 {
+fn mha_loss_x(x: [2, 2]f32, layer: Attention[2, 1, 1], w: [2, 2]f32) -> f32 {
   y = attention.apply(layer, x, causal: true)
   sum(for t { sum(for c { y[t, c] * w[t, c] }) })
 }
@@ -730,7 +730,7 @@ fn main() <Console, Alloc> {
     [-0.2, 0.6],
   ]
 
-  mha: Attention[2, 1, 1, 2] = attention_init(seeded(19))
+  mha: Attention[2, 1, 1] = attention_init(seeded(19))
   gx = grad(mha_loss_x)(x, mha, wm)
   loop t in 0..2 {
     loop c in 0..2 {
@@ -763,7 +763,7 @@ use std.nn.attention (Attention, attention_init)
 use std.nn.attention
 use std.random (seeded)
 
-fn gqa_loss_layer(layer: Attention[2, 2, 1, 1], x: [2, 2]f32, w: [2, 2]f32) -> f32 {
+fn gqa_loss_layer(layer: Attention[2, 2, 1], x: [2, 2]f32, w: [2, 2]f32) -> f32 {
   y = attention.apply(layer, x, causal: true)
   sum(for t { sum(for c { y[t, c] * w[t, c] }) })
 }
@@ -787,17 +787,17 @@ fn main() <Console, Alloc> {
     [-0.1, 0.7],
   ]
 
-  gqa: Attention[2, 2, 1, 1] = attention_init(seeded(23))
+  gqa: Attention[2, 2, 1] = attention_init(seeded(23))
   gl = grad(gqa_loss_layer)(gqa, x, wg)
 
   // wq.weight[0, 1]
-  gqa_qp: Attention[2, 2, 1, 1] = Attention(
+  gqa_qp: Attention[2, 2, 1] = Attention(
     wq: Linear(weight: bump_2x2(gqa.wq.weight, 0, 1, eps), bias: gqa.wq.bias),
     wk: gqa.wk,
     wv: gqa.wv,
     wo: gqa.wo,
   )
-  gqa_qm: Attention[2, 2, 1, 1] = Attention(
+  gqa_qm: Attention[2, 2, 1] = Attention(
     wq: Linear(weight: bump_2x2(gqa.wq.weight, 0, 1, -eps), bias: gqa.wq.bias),
     wk: gqa.wk,
     wv: gqa.wv,
@@ -807,13 +807,13 @@ fn main() <Console, Alloc> {
   print("{(gqa_loss_layer(gqa_qp, x, wg) - gqa_loss_layer(gqa_qm, x, wg)) / (2.0 * eps)}")
 
   // wk.weight[0, 1]
-  gqa_kp: Attention[2, 2, 1, 1] = Attention(
+  gqa_kp: Attention[2, 2, 1] = Attention(
     wq: gqa.wq,
     wk: Linear(weight: bump_1x2(gqa.wk.weight, 1, eps), bias: gqa.wk.bias),
     wv: gqa.wv,
     wo: gqa.wo,
   )
-  gqa_km: Attention[2, 2, 1, 1] = Attention(
+  gqa_km: Attention[2, 2, 1] = Attention(
     wq: gqa.wq,
     wk: Linear(weight: bump_1x2(gqa.wk.weight, 1, -eps), bias: gqa.wk.bias),
     wv: gqa.wv,
@@ -823,13 +823,13 @@ fn main() <Console, Alloc> {
   print("{(gqa_loss_layer(gqa_kp, x, wg) - gqa_loss_layer(gqa_km, x, wg)) / (2.0 * eps)}")
 
   // wv.weight[0, 0]
-  gqa_vp: Attention[2, 2, 1, 1] = Attention(
+  gqa_vp: Attention[2, 2, 1] = Attention(
     wq: gqa.wq,
     wk: gqa.wk,
     wv: Linear(weight: bump_1x2(gqa.wv.weight, 0, eps), bias: gqa.wv.bias),
     wo: gqa.wo,
   )
-  gqa_vm: Attention[2, 2, 1, 1] = Attention(
+  gqa_vm: Attention[2, 2, 1] = Attention(
     wq: gqa.wq,
     wk: gqa.wk,
     wv: Linear(weight: bump_1x2(gqa.wv.weight, 0, -eps), bias: gqa.wv.bias),
@@ -839,13 +839,13 @@ fn main() <Console, Alloc> {
   print("{(gqa_loss_layer(gqa_vp, x, wg) - gqa_loss_layer(gqa_vm, x, wg)) / (2.0 * eps)}")
 
   // wo.weight[1, 0]
-  gqa_op: Attention[2, 2, 1, 1] = Attention(
+  gqa_op: Attention[2, 2, 1] = Attention(
     wq: gqa.wq,
     wk: gqa.wk,
     wv: gqa.wv,
     wo: Linear(weight: bump_2x2(gqa.wo.weight, 1, 0, eps), bias: gqa.wo.bias),
   )
-  gqa_om: Attention[2, 2, 1, 1] = Attention(
+  gqa_om: Attention[2, 2, 1] = Attention(
     wq: gqa.wq,
     wk: gqa.wk,
     wv: gqa.wv,
@@ -873,19 +873,19 @@ use std.nn.attention (Attention, attention_init)
 use std.nn.attention
 use std.random (seeded)
 
-fn run_cpu(layer: Attention[4, 2, 1, 2], x: [2, 4]f32) -> [2, 4]f32 {
+fn run_cpu(layer: Attention[4, 2, 1], x: [2, 4]f32) -> [2, 4]f32 {
   rx = attention.rope(x)
   attention.apply(layer, rx, causal: true)
 }
 
-fn run_gpu(layer: Attention[4, 2, 1, 2], x: [2, 4]f32) -> [2, 4]f32 <Gpu> {
+fn run_gpu(layer: Attention[4, 2, 1], x: [2, 4]f32) -> [2, 4]f32 <Gpu> {
   with device(gpu)
   rx = attention.rope(x)
   attention.apply(layer, rx, causal: true)
 }
 
 fn main() <Console, Alloc, Gpu> {
-  layer: Attention[4, 2, 1, 2] = attention_init(seeded(31))
+  layer: Attention[4, 2, 1] = attention_init(seeded(31))
   x: [2, 4]f32 = [
     [0.5, -0.25, 0.75, 0.1],
     [-0.6, 0.4, -0.2, 0.9],
@@ -926,7 +926,7 @@ use std.nn.attention
 use std.random (seeded)
 
 fn main() {
-  layer: Attention[6, 3, 2, 4] = attention_init(seeded(1))
+  layer: Attention[6, 3, 2] = attention_init(seeded(1))
   x: [2, 6]f32 = for _t, _c { 0.0 }
   _ = attention.apply(layer, x)
 }
@@ -936,19 +936,32 @@ fn main() {
         "expected GQA with H % KVH != 0 to fail at compile time"
     );
 
-    // Mismatched KVD != KVH * (D / H) must be rejected at compile time
-    let bad_kvd = r#"use std.nn.attention (Attention, attention_init)
+    // Non-divisible D / H in attention.apply must be rejected at compile time
+    let bad_dh = r#"use std.nn.attention (Attention, attention_init)
 use std.nn.attention
 use std.random (seeded)
 
 fn main() {
-  layer: Attention[4, 2, 1, 4] = attention_init(seeded(1))
-  x: [2, 4]f32 = for _t, _c { 0.0 }
+  layer: Attention[5, 2, 1] = attention_init(seeded(1))
+  x: [2, 5]f32 = for _t, _c { 0.0 }
   _ = attention.apply(layer, x)
 }
 "#;
     assert!(
-        lower(bad_kvd.as_bytes()).is_err(),
-        "expected GQA with KVD != KVH * (D / H) to fail at compile time"
+        lower(bad_dh.as_bytes()).is_err(),
+        "expected Attention with D % H != 0 to fail at compile time"
+    );
+
+    // Division by zero in derived field dimension `kvh * (d / h)` must be rejected at compile time
+    let bad_div_zero = r#"use std.nn.attention (Attention)
+
+fn f(layer: Attention[4, 0, 1]) -> Attention[4, 0, 1] { layer }
+
+fn main() {}
+"#;
+    let err = lower(bad_div_zero.as_bytes()).expect_err("expected Attention[4, 0, 1] to fail");
+    assert!(
+        err.iter().any(|e| e.message.contains("division by zero")),
+        "expected division by zero diagnostic, got: {err:?}"
     );
 }
