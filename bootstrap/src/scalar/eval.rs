@@ -80,6 +80,8 @@ struct Machine<'a> {
     /// `budget_exceeded` instead of panicking, for compile-time evaluation.
     soft_limit: bool,
     budget_exceeded: bool,
+    /// Address of the 16-byte static GPU runtime state cell `[cpu_depth, ctx_ptr]`.
+    gpu_state: Option<usize>,
     /// How many calls are open.
     depth: usize,
     /// What says whether a wait is over at once, and each wait so far.
@@ -268,6 +270,7 @@ fn start_with(program: &Program, limit: usize, given: Given, input: &[u8]) -> Ru
         blocks: BLOCKS,
         soft_limit: false,
         budget_exceeded: false,
+        gpu_state: None,
         depth: 0,
         ready: None,
         waited: Vec::new(),
@@ -355,6 +358,7 @@ pub fn call(program: &Program, function: usize, args: &[u64]) -> Vec<u64> {
         blocks: BLOCKS,
         soft_limit: false,
         budget_exceeded: false,
+        gpu_state: None,
         depth: 0,
         ready: None,
         waited: Vec::new(),
@@ -450,6 +454,7 @@ fn work_out_with(
         blocks,
         soft_limit,
         budget_exceeded: false,
+        gpu_state: None,
         depth: 0,
         ready: None,
         waited: Vec::new(),
@@ -528,6 +533,7 @@ fn alone<'a>(
         blocks: BLOCKS,
         soft_limit: false,
         budget_exceeded: false,
+        gpu_state: None,
         depth: 0,
         ready: Some(ready),
         waited: Vec::new(),
@@ -1765,6 +1771,32 @@ impl Machine<'_> {
                     // so that a program that chooses by it runs.
                     Op::System {
                         call: System::Raw(super::Raw::Kind),
+                        ..
+                    } => vec![Word::Int(0)],
+                    Op::System {
+                        call: System::Raw(super::Raw::GpuState),
+                        ..
+                    } => {
+                        let at = match self.gpu_state {
+                            Some(at) => at,
+                            None => {
+                                let at = BASE + self.memory.len();
+                                self.memory.resize(self.memory.len() + 16, 0);
+                                self.frames.insert(at, 16);
+                                self.gpu_state = Some(at);
+                                at
+                            }
+                        };
+                        vec![Word::Address(at)]
+                    }
+                    Op::System {
+                        call:
+                            System::Raw(
+                                super::Raw::GpuDlOpen
+                                | super::Raw::GpuDlSym
+                                | super::Raw::GpuCallC
+                                | super::Raw::GpuMtlDispatch,
+                            ),
                         ..
                     } => vec![Word::Int(0)],
                     Op::System {

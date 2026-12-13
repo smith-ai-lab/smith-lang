@@ -19,6 +19,15 @@ const MAP_PRIVATE_ANONYMOUS: u32 = 0x02 | 0x20;
 /// The executable for the program.
 pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
     let (asm, mut data, parts) = x86_64::code::<Linux>(program);
+    if program.uses_gpu_native() {
+        let code_len = asm.len() + data.iter().map(|(_, d)| d.len()).sum::<usize>();
+        let (executable, code_addr) =
+            elf::dynamic_executable(Machine::X86_64, code_len, |code_addr, got_addr| {
+                super::write_addresses(program, &mut data, asm.code_len(), code_addr);
+                asm.finish(&data, code_addr, got_addr)
+            });
+        return (executable, super::shifted(parts, code_addr));
+    }
     // The executable is loaded where it asks to be, so an address among the
     // data is written as the build knows it.
     super::write_addresses(program, &mut data, asm.code_len(), elf::CODE_ADDRESS);
@@ -162,6 +171,101 @@ impl System for Linux {
             Raw::GpuWrite => 1,
             Raw::GpuOpen => 257,
             Raw::GpuClose => 3,
+            Raw::GpuState => {
+                asm.slot_address(RAX, elf::GPU_STATE_SLOT);
+                return;
+            }
+            Raw::GpuDlOpen => {
+                // RDI = path_cstr; pass RTLD_NOW = 2 in RSI.
+                asm.mov32(RSI, 2);
+                asm.call_slot(elf::DLOPEN_SLOT);
+                return;
+            }
+            Raw::GpuDlSym => {
+                // RDI = handle, RSI = name_cstr.
+                asm.call_slot(elf::DLSYM_SLOT);
+                return;
+            }
+            Raw::GpuCallC => {
+                // RDI = fn_ptr, RSI = args_ptr ([u64; 8]).
+                // System V AMD64 ABI: RDI, RSI, RDX, RCX, R8, R9, [rsp+0], [rsp+8].
+                asm.mov(R10, RDI);
+                asm.mov(x86_64::R11, RSI);
+                asm.reserve_stack(16);
+                asm.load(
+                    RAX,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: x86_64::R11,
+                        disp: 48,
+                    },
+                );
+                asm.store(Place::Frame(0), RAX, 8);
+                asm.load(
+                    RAX,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: x86_64::R11,
+                        disp: 56,
+                    },
+                );
+                asm.store(Place::Frame(8), RAX, 8);
+                asm.load(RDI, 8, false, Place::At(x86_64::R11));
+                asm.load(
+                    RSI,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: x86_64::R11,
+                        disp: 8,
+                    },
+                );
+                asm.load(
+                    RDX,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: x86_64::R11,
+                        disp: 16,
+                    },
+                );
+                asm.load(
+                    x86_64::RCX,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: x86_64::R11,
+                        disp: 24,
+                    },
+                );
+                asm.load(
+                    R8,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: x86_64::R11,
+                        disp: 32,
+                    },
+                );
+                asm.load(
+                    R9,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: x86_64::R11,
+                        disp: 40,
+                    },
+                );
+                asm.call_reg(R10);
+                asm.release_stack(16);
+                return;
+            }
+            Raw::GpuMtlDispatch => {
+                asm.mov32(RAX, 0);
+                return;
+            }
         };
         asm.mov32(RAX, number);
         asm.syscall();

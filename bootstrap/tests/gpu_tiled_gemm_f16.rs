@@ -335,6 +335,7 @@ fn spirv_tiled_gemm_workgroup_barrier_and_f16_validate() {
 fn std_nn_linear_forward_and_grad_in_gpu_device() {
     let source = r#"use std.autodiff (value_and_grad)
 use std.console (Console, print)
+use std.gpu
 use std.nn (Linear, apply, linear, mse)
 
 fn linear_loss(layer: Linear[4, 3], x: [4]f32, target: [3]f32) -> f32 {
@@ -353,7 +354,8 @@ fn grad_gpu(layer: Linear[4, 3], x: [4]f32, target: [3]f32) -> Linear[4, 3] <Gpu
   dl
 }
 
-fn main() <Gpu, Console, Alloc> {
+fn main() <Console, Alloc> {
+  with gpu.cpu()
   layer: Linear[4, 3] = Linear(
     weight: [
       [0.5, -0.25, 0.75, 0.1],
@@ -408,7 +410,8 @@ fn std_gpu_f16_conversion_and_half_buffer_roundtrip() {
     let source = r#"use std.console (Console, print)
 use std.gpu
 
-fn main() <Gpu, Console, Alloc> {
+fn main() <Console, Alloc> {
+  with gpu.cpu()
   // Exact binary16 bit-pattern checks for special & normal values.
   b_zero = gpu.f32_to_f16(0.0)
   b_one = gpu.f32_to_f16(1.0)

@@ -504,7 +504,8 @@ fn run_ssm_with_buffer(seed: u64) -> f32 <Gpu> {
   res
 }
 
-fn main() <Console, Gpu, Alloc> {
+fn main() <Console, Alloc> {
+  with gpu.cpu()
   cpu_m: SelectiveSsm[2, 2] = init_selective_ssm(seeded(19))
   cpu_h0: [2, 2]f32 = init_state()
   cpu_xs: [2, 2]f32 = [[1.0, -0.5], [0.25, 0.75]]

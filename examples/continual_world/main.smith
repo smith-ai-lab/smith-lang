@@ -4,6 +4,7 @@ use path_a
 use path_b
 use std.cli
 use std.console (Console, print)
+use std.gpu
 use std.nn (mse)
 use std.optim
 use std.random (seeded)
@@ -169,7 +170,8 @@ pub fn run_path_a(total_steps: Nat, use_shift: bool, use_cpu: bool) -> PathMetri
 
     z_next = encode_frame(model.encoder, f_next)
     res = if use_cpu {
-      path_a.observe_and_learn(model, f_t, act, f_next, cfg)
+      with gpu.cpu()
+      step_path_a_gpu(model, f_t, act, f_next, cfg)
     } else {
       step_path_a_gpu(model, f_t, act, f_next, cfg)
     }
@@ -200,7 +202,8 @@ pub fn run_path_b(total_steps: Nat, use_shift: bool, use_cpu: bool) -> PathMetri
     f_next = render(w_next)
 
     res = if use_cpu {
-      path_b.observe_and_learn(model, opt, f_t, act, f_next, cfg)
+      with gpu.cpu()
+      step_path_b_gpu(model, opt, f_t, act, f_next, cfg)
     } else {
       step_path_b_gpu(model, opt, f_t, act, f_next, cfg)
     }
@@ -224,18 +227,26 @@ pub fn run_benchmark(cfg: BenchmarkArgs) -> Result[(), str] <Console, Gpu, Time,
     return .err("error: --path must be \"a\", \"b\", or \"both\" (got \"{cfg.path}\")")
   }
 
-  device_label = if cfg.cpu { "cpu" } else { "gpu" }
+  has_gpu = gpu.available()
+  use_cpu = cfg.cpu or not has_gpu
+  device_label = if cfg.cpu {
+    "cpu"
+  } else if not has_gpu {
+    "cpu (no GPU available)"
+  } else {
+    "gpu"
+  }
   shift_label = if cfg.shift { "on (normal -> shifted -> normal)" } else { "off (normal)" }
   steps_nat: Nat = if cfg.steps < 6 { 6 } else { cfg.steps }
   print("continual_world benchmark | device={device_label} | path={cfg.path} | steps={steps_nat} | shift={shift_label}")
   print("path | init_err | final_err | shift_err | retention_err | avg_steps | ms/step")
 
   if cfg.path == "a" or cfg.path == "both" {
-    ma = run_path_a(steps_nat, cfg.shift, cfg.cpu)
+    ma = run_path_a(steps_nat, cfg.shift, use_cpu)
     print_metrics(ma)
   }
   if cfg.path == "b" or cfg.path == "both" {
-    mb = run_path_b(steps_nat, cfg.shift, cfg.cpu)
+    mb = run_path_b(steps_nat, cfg.shift, use_cpu)
     print_metrics(mb)
   }
   .ok(())

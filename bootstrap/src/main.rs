@@ -1193,29 +1193,17 @@ type Control = std::os::unix::net::UnixStream;
 type Control = ();
 
 /// Runs a built executable with the words it is started with, and exits as it
-/// does. When `uses_gpu` is true and a GPU backend (Metal on macOS, Vulkan on
-/// Linux/Windows) is available, attaches the GPU compute runtime on `GPU_FD`.
-/// When `uses_window` is true and a display session is available, attaches the
-/// windowing & presentation runtime on `WINDOW_FD` and serves it on the main
-/// thread (required by Cocoa on macOS).
+/// does. Standalone binaries dispatch GPU compute natively in-process (Metal on
+/// macOS, Vulkan on Linux/Windows) without any driver thread. When `uses_window`
+/// is true and a display session is available, attaches the windowing &
+/// presentation runtime on `WINDOW_FD` and serves it on the main thread
+/// (required by Cocoa on macOS).
 fn run_to_the_end(
     executable: &Path,
     words: &[OsString],
-    uses_gpu: bool,
+    _uses_gpu: bool,
     uses_window: bool,
 ) -> Result<ExitCode, String> {
-    #[cfg(unix)]
-    let gpu_session = if uses_gpu {
-        smith::target::gpu_runtime::try_start_unix()
-    } else {
-        None
-    };
-    #[cfg(not(unix))]
-    let gpu_session: Option<(Control, ())> = {
-        let _ = uses_gpu;
-        None
-    };
-
     #[cfg(unix)]
     let win_pair = if uses_window {
         smith::target::window_runtime::try_pair_unix()
@@ -1228,10 +1216,6 @@ fn run_to_the_end(
         None
     };
 
-    let (client_sock, server_handle) = match gpu_session {
-        Some((c, h)) => (Some(c), Some(h)),
-        None => (None, None),
-    };
     let (win_client, win_server) = match win_pair {
         Some((c, s)) => (Some(c), Some(s)),
         None => (None, None),
@@ -1240,14 +1224,13 @@ fn run_to_the_end(
         executable,
         words,
         None,
-        client_sock.as_ref(),
+        None,
         win_client.as_ref(),
         std::process::Stdio::inherit(),
     )
     .map_err(|e| format!("{}: {e}", executable.display()))?;
-    // Close the parent's copies of the client ends immediately so servers see
+    // Close the parent's copy of the client end immediately so the server sees
     // EOF as soon as the child process exits.
-    drop(client_sock);
     drop(win_client);
     #[cfg(unix)]
     if let Some(server) = win_server {
@@ -1259,12 +1242,6 @@ fn run_to_the_end(
         .wait()
         .map_err(|e| format!("{}: {e}", executable.display()))?;
     let _ = std::fs::remove_file(".smith-build-report");
-    #[cfg(unix)]
-    if let Some(handle) = server_handle {
-        let _ = handle.join();
-    }
-    #[cfg(not(unix))]
-    let _ = server_handle;
     let code = status.code().unwrap_or(1);
     Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
 }

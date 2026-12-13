@@ -26,7 +26,7 @@ const SIGNATURE_PAGE: usize = 0x1000;
 /// The symbols a program may import from `libSystem`, in the order of their
 /// slots in `__got`. A program that never asks for memory imports only the
 /// first three.
-const IMPORTS: [&str; 31] = [
+const IMPORTS: [&str; 33] = [
     "_write",
     "___error",
     "__exit",
@@ -58,6 +58,8 @@ const IMPORTS: [&str; 31] = [
     "_waitpid",
     "__NSGetEnviron",
     "_getenv",
+    "_dlopen",
+    "_dlsym",
 ];
 /// `write`, which writes bytes to a file.
 pub const WRITE: usize = 0;
@@ -81,6 +83,12 @@ pub const WAITPID: usize = 28;
 pub const NS_GET_ENVIRON: usize = 29;
 /// `getenv`, which reads an environment variable by C string name.
 pub const GETENV: usize = 30;
+/// `dlopen`, which loads a dynamic library at runtime.
+pub const DLOPEN: usize = 31;
+/// `dlsym`, which resolves a symbol from a dynamically loaded library.
+pub const DLSYM: usize = 32;
+/// Slot index of the 16-byte writable `gpu_state` cell (slots 33 and 34).
+pub const GPU_STATE_SLOT: usize = 33;
 /// The slot of the wrapper of the call `Raw` names, which a program that uses
 /// the network or the clock imports with all the others.
 pub fn slot(call: Raw) -> usize {
@@ -127,7 +135,12 @@ pub fn slot(call: Raw) -> usize {
         | Raw::ProcessEnv
         | Raw::GpuOpen
         | Raw::GpuClose
-        | Raw::GpuGetenv => {
+        | Raw::GpuGetenv
+        | Raw::GpuState
+        | Raw::GpuDlOpen
+        | Raw::GpuDlSym
+        | Raw::GpuCallC
+        | Raw::GpuMtlDispatch => {
             unreachable!(
                 "which kernel it is, process calls, and what only Linux has, call nothing here"
             )
@@ -171,9 +184,12 @@ pub fn imports(
     descriptors: bool,
     process: bool,
     gpu: bool,
+    gpu_native: bool,
 ) -> &'static [&'static str] {
-    if gpu || process {
+    if gpu_native {
         &IMPORTS
+    } else if gpu || process {
+        &IMPORTS[..31]
     } else if descriptors {
         &IMPORTS[..27]
     } else if files {
@@ -285,9 +301,14 @@ impl Layout {
     }
 
     /// Where `__data` is, in the file and in memory from the start of
-    /// `__DATA`: just after `__got`.
+    /// `__DATA`: just after `__got` (plus 16-byte `gpu_state` when native GPU is linked).
     fn writable_offset(&self) -> u64 {
-        8 * u64::from(self.imports)
+        let extra = if self.imports as usize == IMPORTS.len() {
+            16
+        } else {
+            0
+        };
+        8 * u64::from(self.imports) + extra
     }
 
     fn commands_size(&self) -> u32 {
@@ -315,7 +336,12 @@ pub fn executable(
     code: impl FnOnce(u64, u64, u64) -> (Vec<u8>, Vec<u8>),
 ) -> Vec<u8> {
     let page = machine.page;
-    let writable_offset = 8 * imports.len() as u64;
+    let extra = if imports.len() == IMPORTS.len() {
+        16
+    } else {
+        0
+    };
+    let writable_offset = 8 * imports.len() as u64 + extra;
     let rebase = rebase_info(writable_offset, moved);
     let bind = bind_info(imports);
     let strings = string_table(imports);

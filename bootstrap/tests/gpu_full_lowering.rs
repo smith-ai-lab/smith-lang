@@ -249,6 +249,7 @@ fn main() <Gpu> {
 fn gpu_full_device_subset_structs_loops_match_helpers_match_cpu() {
     let source = r#"use std.console (Console, print)
 use std.float (exp)
+use std.gpu
 use std.nn (tanh)
 
 enum Mode {
@@ -285,7 +286,8 @@ fn step_gpu(p: Params, xs: [4]f32, rounds: Nat) -> f32 <Gpu> {
   step_pure(p, xs, rounds)
 }
 
-fn main() <Gpu, Console> {
+fn main() <Console> {
+  with gpu.cpu()
   p1 = Params(w: [0.5, -0.25, 0.75, 0.4], bias: 0.1, mode: .scale)
   p2 = Params(w: [0.5, -0.25, 0.75, 0.4], bias: 0.1, mode: .shift)
   xs: [4]f32 = [1.0, -0.5, 0.25, 0.8]

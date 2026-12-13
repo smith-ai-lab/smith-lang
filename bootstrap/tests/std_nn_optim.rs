@@ -496,7 +496,8 @@ fn train_with_buffer(seed: u64) -> f32 <Gpu> {
   sample_loss(final_net) + loss * 0.0
 }
 
-fn main() <Console, Gpu, Alloc> {
+fn main() <Console, Alloc> {
+  with gpu.cpu()
   a = train_in_device(11)
   b = train_with_buffer(11)
   print("{a}")
@@ -623,7 +624,8 @@ fn run_on_gpu(seed: u64) -> f32 <Gpu> {
   train_helper(l0)
 }
 
-fn main() <Console, Gpu, Alloc> {
+fn main() <Console, Alloc> {
+  with gpu.cpu()
   v = run_on_gpu(13)
   print("{v}")
 }
@@ -1080,7 +1082,8 @@ fn train_muon_with_buffer(seed: u64) -> f32 <Gpu> {
   sample_loss(final_net) + loss * 0.0
 }
 
-fn main() <Console, Gpu, Alloc> {
+fn main() <Console, Alloc> {
+  with gpu.cpu()
   a = train_muon_in_device(11)
   b = train_muon_with_buffer(11)
   print("{a}")

@@ -20,6 +20,15 @@ const EINTR: u32 = 4;
 /// The executable for the program.
 pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
     let (asm, mut data, parts) = arm64::code::<Linux>(program);
+    if program.uses_gpu_native() {
+        let code_len = asm.len() + data.iter().map(|(_, d)| d.len()).sum::<usize>();
+        let (executable, code_addr) =
+            elf::dynamic_executable(Machine::Aarch64, code_len, |code_addr, got_addr| {
+                super::write_addresses(program, &mut data, asm.code_len(), code_addr);
+                asm.finish(&data, code_addr, got_addr)
+            });
+        return (executable, super::shifted(parts, code_addr));
+    }
     // The executable is loaded where it asks to be, so an address among the
     // data is written as the build knows it.
     super::write_addresses(program, &mut data, asm.code_len(), CODE_ADDRESS);
@@ -202,6 +211,90 @@ impl System for Linux {
             Raw::GpuClose => 57,
             Raw::GpuGetenv => {
                 asm.mov64(X0, -38i64 as u64);
+                return;
+            }
+            Raw::GpuState => {
+                asm.slot_address(X0, elf::GPU_STATE_SLOT);
+                return;
+            }
+            Raw::GpuDlOpen => {
+                asm.mov_w(X1, 2); // RTLD_NOW
+                asm.call(elf::DLOPEN_SLOT);
+                return;
+            }
+            Raw::GpuDlSym => {
+                asm.call(elf::DLSYM_SLOT);
+                return;
+            }
+            Raw::GpuCallC => {
+                // X0 = fn_ptr, X1 = args_ptr ([u64; 8]).
+                const X6: u32 = 6;
+                const X7: u32 = 7;
+                const X9: u32 = 9;
+                const X10: u32 = 10;
+                asm.mov(X9, X0);
+                asm.mov(X10, X1);
+                asm.load(X0, 8, false, Place::At(X10));
+                asm.load(X1, 8, false, Place::Displaced { base: X10, disp: 8 });
+                asm.load(
+                    X2,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: X10,
+                        disp: 16,
+                    },
+                );
+                asm.load(
+                    X3,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: X10,
+                        disp: 24,
+                    },
+                );
+                asm.load(
+                    X4,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: X10,
+                        disp: 32,
+                    },
+                );
+                asm.load(
+                    X5,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: X10,
+                        disp: 40,
+                    },
+                );
+                asm.load(
+                    X6,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: X10,
+                        disp: 48,
+                    },
+                );
+                asm.load(
+                    X7,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: X10,
+                        disp: 56,
+                    },
+                );
+                asm.call_reg(X9);
+                return;
+            }
+            Raw::GpuMtlDispatch => {
+                asm.mov_w(X0, 0);
                 return;
             }
         };

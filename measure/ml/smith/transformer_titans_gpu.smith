@@ -3,6 +3,7 @@
 // Shapes: T=4, D=8, H=2 (dh=4), FFN=16, Titans[8, 8].
 use std.autodiff (value_and_grad)
 use std.console (Console, print)
+use std.gpu
 use std.nn (RMSNorm, SwiGLU, rms_norm_init, swiglu_init)
 use std.nn
 use std.nn.attention (Attention, attention_init)
@@ -49,7 +50,7 @@ fn train_step_gpu(
   (next_blk, next_opt, next_mem, loss + mem_out[0])
 }
 
-fn main() <Gpu, Console, Time, Alloc> {
+fn run_bench() -> (Nat, f32) <Gpu, Time> {
   (k1, k_rest) = split(seeded(42))
   (k2, k3) = split(take k_rest)
   mut blk = Block(
@@ -86,5 +87,17 @@ fn main() <Gpu, Console, Time, Alloc> {
     .some(d) { milliseconds(d) }
     .none { 0 }
   }
-  print("RESULT benchmark=transformer_titans backend=smith_gpu steps={steps} elapsed_ms={elapsed_ms} flops_per_step=0 checksum={acc}")
+  (elapsed_ms, acc)
+}
+
+fn main() <Gpu, Console, Time, Alloc> {
+  has_gpu = gpu.available()
+  (elapsed_ms, acc) = if has_gpu {
+    run_bench()
+  } else {
+    with gpu.cpu()
+    run_bench()
+  }
+  backend = if has_gpu { "smith_gpu" } else { "smith_gpu_cpu" }
+  print("RESULT benchmark=transformer_titans backend={backend} steps=200 elapsed_ms={elapsed_ms} flops_per_step=0 checksum={acc}")
 }

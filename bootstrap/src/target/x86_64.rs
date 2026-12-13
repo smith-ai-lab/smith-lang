@@ -849,6 +849,23 @@ impl Asm {
         self.offset_to(Ref::Slot(slot));
     }
 
+    /// `lea rd, [rip + slot]`, which forms the address of a slot in the GOT/IAT.
+    pub fn slot_address(&mut self, rd: Reg, slot: usize) {
+        self.writing(Some(rd), |a| {
+            a.bytes(&[Self::rex_w(rd, Reg(0)), 0x8d, ((rd.0 & 7) << 3) | 5]);
+            a.offset_to(Ref::Slot(slot));
+        });
+    }
+
+    /// `call r`, which calls the function pointer held in `r`.
+    pub fn call_reg(&mut self, r: Reg) {
+        if r.0 >= 8 {
+            self.bytes(&[0x41, 0xff, 0xd0 | (r.0 & 7)]);
+        } else {
+            self.bytes(&[0xff, 0xd0 | r.0]);
+        }
+    }
+
     /// `movsxd rd, rs32`, which sets rd to the number the low half of rs is
     /// as a signed number.
     pub fn sign_extend32(&mut self, rd: Reg, rs: Reg) {
@@ -1339,6 +1356,11 @@ pub trait System {
                     | Raw::GpuOpen
                     | Raw::GpuClose
                     | Raw::GpuGetenv
+                    | Raw::GpuState
+                    | Raw::GpuDlOpen
+                    | Raw::GpuDlSym
+                    | Raw::GpuCallC
+                    | Raw::GpuMtlDispatch
             ),
             "a target that has no such call refuses the program before it is built"
         );

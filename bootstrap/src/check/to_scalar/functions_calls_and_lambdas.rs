@@ -1037,6 +1037,29 @@ impl<'a> Lowering<'a> {
         (gives, result)
     }
 
+    /// Lowers a call of `Gpu` (used by `std.gpu.cpu`): enters explicit CPU
+    /// execution mode for the duration of `body` so `with device(gpu)` and
+    /// `std.gpu` buffer operations run on the host CPU without requiring a
+    /// hardware GPU device.
+    pub(super) fn gpu_cpu(
+        &mut self,
+        out: &mut Out<'a>,
+        expr: &'a Expr,
+        call: &'a Call,
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let param = (String::new(), Ty::Fn(Vec::new()));
+        let body = (self.argument(out, &call.args[0].value, &param, env).func).expect("a function");
+        let gives = self.typed.type_of(expr, env);
+        let _ = self.call_runtime(out, Runtime::GpuCpuEnter, Vec::new(), Vec::new());
+        let mut result = self.run_func(out, body, Vec::new(), &gives, false);
+        let _ = self.call_runtime(out, Runtime::GpuCpuExit, Vec::new(), Vec::new());
+        if gives == Ty::Nothing {
+            result.clear();
+        }
+        (gives, result)
+    }
+
     /// Lowers `with device(gpu)`: tracks device scope depth for SPIR-V kernel
     /// extraction and emits the scalar fallback body in place.
     pub(super) fn device(

@@ -120,6 +120,9 @@ enum Fixup {
     /// `adrp` then `ldr`, which load a slot of the table of addresses,
     /// such as `__got`.
     Slot { at: usize, slot: usize },
+    /// `adrp` then `add`, which form the address of a slot in the table of
+    /// addresses, such as `__got` / writable static state.
+    SlotAddr { at: usize, slot: usize },
     /// A 32-bit signed number: how far the label is from the start of a
     /// table, which is another label.
     From {
@@ -450,6 +453,21 @@ impl Asm {
         self.word(0xd63f_0000 | X16 << 5); // blr x16
     }
 
+    /// Forms the address of a slot in the table of addresses in `rd`.
+    pub fn slot_address(&mut self, rd: u32, slot: usize) {
+        self.fixups.push(Fixup::SlotAddr {
+            at: self.code.len(),
+            slot,
+        });
+        self.word(0x9000_0000 | rd);
+        self.word(0x9100_0000 | rd << 5 | rd);
+    }
+
+    /// `blr rn`, which calls the function pointer held in `rn`.
+    pub fn call_reg(&mut self, rn: u32) {
+        self.word(0xd63f_0000 | rn << 5);
+    }
+
     fn patch(&mut self, at: usize, bits: u32) {
         let word = u32::from_le_bytes(self.code[at..at + 4].try_into().unwrap()) | bits;
         self.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
@@ -540,6 +558,10 @@ impl Asm {
                 Fixup::Slot { at, slot } => {
                     let target = slots_address + 8 * slot as u64;
                     self.page_and_low(at, code_address + at as u64, target, 3);
+                }
+                Fixup::SlotAddr { at, slot } => {
+                    let target = slots_address + 8 * slot as u64;
+                    self.page_and_low(at, code_address + at as u64, target, 0);
                 }
                 Fixup::From { at, label, table } => {
                     let distance = self.place(label) as i64 - self.place(table) as i64;
@@ -853,6 +875,11 @@ pub trait System {
                     | Raw::GpuOpen
                     | Raw::GpuClose
                     | Raw::GpuGetenv
+                    | Raw::GpuState
+                    | Raw::GpuDlOpen
+                    | Raw::GpuDlSym
+                    | Raw::GpuCallC
+                    | Raw::GpuMtlDispatch
             ),
             "a target that has no such call refuses the program before it is built"
         );

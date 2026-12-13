@@ -2942,6 +2942,7 @@ impl<'a> Walk<'a> {
         let is_device = self.device_calls.contains(&addr(call));
         let handler_body = call.qualifier.is_none()
             && (super::effects_with_and_try::is_arena_call(defs, call)
+                || super::effects_with_and_try::is_gpu_cpu_call(defs, call)
                 || is_device
                 || defs.effect_def_at(call.name_pos, &call.callee).is_some()
                 || super::frames::is_frame_call(call)

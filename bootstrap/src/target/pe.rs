@@ -86,6 +86,29 @@ const PROCESS_IMPORTS: [&str; 15] = [
     "GetExitCodeProcess",
     "GetEnvironmentVariableW",
 ];
+/// The symbols of `KERNEL32.dll` of a program that uses the native GPU runtime,
+/// extending `PROCESS_IMPORTS` with `LoadLibraryA`, `GetProcAddress`, and
+/// `GetEnvironmentVariableA`.
+const GPU_IMPORTS: [&str; 18] = [
+    "GetStdHandle",
+    "WriteFile",
+    "ExitProcess",
+    "VirtualAlloc",
+    "VirtualFree",
+    "GetCommandLineW",
+    "ReadFile",
+    "CreateFileW",
+    "CloseHandle",
+    "GetFileSizeEx",
+    "GetLastError",
+    "CreateProcessW",
+    "WaitForSingleObject",
+    "GetExitCodeProcess",
+    "GetEnvironmentVariableW",
+    "LoadLibraryA",
+    "GetProcAddress",
+    "GetEnvironmentVariableA",
+];
 pub const CREATE_FILE: usize = 7;
 pub const CLOSE_HANDLE: usize = 8;
 pub const GET_FILE_SIZE: usize = 9;
@@ -94,10 +117,15 @@ pub const CREATE_PROCESS: usize = 11;
 pub const WAIT_FOR_SINGLE_OBJECT: usize = 12;
 pub const GET_EXIT_CODE_PROCESS: usize = 13;
 pub const GET_ENVIRONMENT_VARIABLE: usize = 14;
+pub const LOAD_LIBRARY_A: usize = 15;
+pub const GET_PROC_ADDRESS: usize = 16;
+pub const GET_ENVIRONMENT_VARIABLE_A: usize = 17;
 /// How many symbols of `KERNEL32.dll` a program imports when it takes every one
-/// of them, which one that carries `net`, asks for files, or runs processes does.
-pub const fn kernel_len(files: bool, process: bool) -> usize {
-    if process {
+/// of them, which one that carries `net`, asks for files, runs processes, or uses GPU does.
+pub const fn kernel_len(files: bool, process: bool, gpu: bool) -> usize {
+    if gpu {
+        GPU_IMPORTS.len()
+    } else if process {
         PROCESS_IMPORTS.len()
     } else if files {
         ALL_IMPORTS.len()
@@ -152,8 +180,8 @@ pub const CLOSE_SOCKET: usize = 11;
 /// The slot of a function of `WS2_32.dll`. A program that carries `net` imports
 /// every symbol of `KERNEL32.dll`, so the library of sockets is the second, after
 /// the slot that ends the first.
-pub const fn socket_slot(function: usize, files: bool, process: bool) -> usize {
-    kernel_len(files, process) + 1 + function
+pub const fn socket_slot(function: usize, files: bool, process: bool, gpu: bool) -> usize {
+    kernel_len(files, process, gpu) + 1 + function
 }
 /// `ProcessPrng`'s slot in the import address table, which follows the slots
 /// of `KERNEL32.dll` and the one that ends them, and, in a program that
@@ -161,9 +189,11 @@ pub const fn socket_slot(function: usize, files: bool, process: bool) -> usize {
 /// asks for it imports the first five symbols of `KERNEL32.dll`, and
 /// `ReadFile` too when it reads standard input, and all of them when it
 /// carries `net`.
-pub const fn process_prng(reads: bool, net: bool, files: bool, process: bool) -> usize {
+pub const fn process_prng(reads: bool, net: bool, files: bool, process: bool, gpu: bool) -> usize {
     if net {
-        kernel_len(files, process) + 1 + SOCKETS.len() + 1
+        kernel_len(files, process, gpu) + 1 + SOCKETS.len() + 1
+    } else if gpu {
+        GPU_IMPORTS.len() + 1
     } else if process {
         PROCESS_IMPORTS.len() + 1
     } else if files {
@@ -175,6 +205,19 @@ pub const fn process_prng(reads: bool, net: bool, files: bool, process: bool) ->
     }
 }
 
+/// Slot index of the 16-byte writable `gpu_state` cell immediately following
+/// the IAT when `gpu` is enabled.
+pub const fn gpu_state_slot(net: bool, prng: bool) -> usize {
+    let mut slots = GPU_IMPORTS.len() + 1;
+    if net {
+        slots += SOCKETS.len() + 1;
+    }
+    if prng {
+        slots += 2;
+    }
+    slots
+}
+
 /// What a program imports.
 pub struct Needs {
     /// The symbols of `KERNEL32.dll`.
@@ -183,6 +226,8 @@ pub struct Needs {
     pub prng: bool,
     /// Whether it imports the sockets of `WS2_32.dll`.
     pub net: bool,
+    /// Whether it reserves a 16-byte writable `gpu_state` cell after the IAT.
+    pub gpu: bool,
 }
 
 /// The symbols a program imports: `VirtualAlloc` only if it asks for memory,
@@ -193,6 +238,7 @@ pub struct Needs {
 /// which asks for memory to hold what it reads, and so imports all. The
 /// sockets are asked of `WS2_32.dll` only by a program that carries `net`,
 /// which asks for memory to build what it reads, and so imports all.
+#[allow(clippy::too_many_arguments)]
 pub fn imports(
     allocates: bool,
     takes_arguments: bool,
@@ -201,8 +247,11 @@ pub fn imports(
     net: bool,
     files: bool,
     process: bool,
+    gpu: bool,
 ) -> Needs {
-    let kernel: &'static [&'static str] = if process {
+    let kernel: &'static [&'static str] = if gpu {
+        &GPU_IMPORTS
+    } else if process {
         &PROCESS_IMPORTS
     } else if files {
         &ALL_IMPORTS
@@ -219,6 +268,7 @@ pub fn imports(
         kernel,
         prng: entropy,
         net,
+        gpu,
     }
 }
 
@@ -518,7 +568,8 @@ fn import_tables(rva: u32, needs: &Needs) -> Imports {
     // The tables of 8-byte entries begin on a multiple of 8.
     let lookup = directory_size.next_multiple_of(8);
     let iat = lookup + total;
-    let names_start = iat + total;
+    let gpu_state_pad = if needs.gpu { 16 } else { 0 };
+    let names_start = iat + total + gpu_state_pad;
     let mut names = Vec::new();
     let mut name_offsets: Vec<Vec<u32>> = Vec::new();
     for library in &libraries {
@@ -559,6 +610,9 @@ fn import_tables(rva: u32, needs: &Needs) -> Imports {
             }
             put64(&mut bytes, 0);
         }
+    }
+    if needs.gpu {
+        bytes.extend_from_slice(&[0u8; 16]);
     }
     bytes.extend_from_slice(&names);
     Imports {

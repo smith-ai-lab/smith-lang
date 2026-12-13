@@ -651,13 +651,18 @@ fn function_of(program: &Program, f: &Function) -> Result<(), Why> {
                     used(count, i, Type::Int(Bits::B64))?;
                 }
                 Op::System {
-                    call: System::Raw(_),
+                    call: System::Raw(raw_call),
                     args,
                 } => {
                     let [result] = &instruction.results[..] else {
                         return Err(Why::WrongCount);
                     };
-                    if args.len() > 6 || f.types[result.0] != Type::Int(Bits::B64) {
+                    let want = if matches!(raw_call, super::Raw::GpuState) {
+                        Type::Address
+                    } else {
+                        Type::Int(Bits::B64)
+                    };
+                    if args.len() > 6 || f.types[result.0] != want {
                         return Err(Why::WrongCount);
                     }
                 }
