@@ -29,7 +29,7 @@ use super::common::dominated;
 use super::graph::{self, jumps, jumps_mut};
 use super::{
     Binary, Bits, Block, Compare, Constant, End, FloatBinary, FloatBits, Function, Fused,
-    Instruction, Jump, Lane, Op, Place, Program, Relation, Type, Value,
+    Instruction, Jump, Lane, Op, Place, Program, Relation, System, Type, Value,
 };
 
 /// Unroll factor for scalar counted loops.
@@ -56,6 +56,22 @@ const MAX_LOOP_PARAMS: usize = 6;
 /// Returns `Some(transformed)` if at least one loop was transformed, or `None`
 /// if `f` was left unchanged.
 pub fn unroll(f: &Function) -> Option<Function> {
+    unroll_with_allocs(f, &[])
+}
+
+/// Unrolls/vectorizes `f` with access to `program` so allocator helpers such as
+/// `<stack_take>` are recognized as fresh non-aliasing allocations.
+pub fn unroll_in_program(f: &Function, program: &Program) -> Option<Function> {
+    let alloc_fns: Vec<usize> = program
+        .functions
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, g)| (g.name == "<stack_take>").then_some(idx))
+        .collect();
+    unroll_with_allocs(f, &alloc_fns)
+}
+
+fn unroll_with_allocs(f: &Function, alloc_fns: &[usize]) -> Option<Function> {
     if f.blocks.len() <= 1 {
         return None;
     }
@@ -74,17 +90,27 @@ pub fn unroll(f: &Function) -> Option<Function> {
     }
 
     let mut out = f.clone();
-    if transform(&mut out) { Some(out) } else { None }
+    if transform(&mut out, alloc_fns) {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 /// Applies [`unroll`] to every function in `program`.
 pub fn unroll_program(program: &Program) -> Program {
+    let alloc_fns: Vec<usize> = program
+        .functions
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, f)| (f.name == "<stack_take>").then_some(idx))
+        .collect();
     Program {
         data: program.data.clone(),
         functions: program
             .functions
             .iter()
-            .map(|f| unroll(f).unwrap_or_else(|| f.clone()))
+            .map(|f| unroll_with_allocs(f, &alloc_fns).unwrap_or_else(|| f.clone()))
             .collect(),
         main: program.main,
     }
@@ -213,10 +239,12 @@ struct UnrollCtx {
     /// Distinct blocks outside `loops[li].body` that read any value defined in
     /// `loops[li].body`.
     ext_user_blocks: Vec<Vec<usize>>,
+    /// Function indices known to return freshly allocated buffers (e.g. `<stack_take>`).
+    alloc_fns: Vec<usize>,
 }
 
 impl UnrollCtx {
-    fn new(f: &Function, loops: &[InnerLoop]) -> Self {
+    fn new(f: &Function, loops: &[InnerLoop], alloc_fns: &[usize]) -> Self {
         let n_blocks = f.blocks.len();
         let n_vals = f.types.len();
         let consts = build_const_table(f);
@@ -276,6 +304,7 @@ impl UnrollCtx {
             block_loop,
             ext_uses,
             ext_user_blocks,
+            alloc_fns: alloc_fns.to_vec(),
         }
     }
 
@@ -335,14 +364,14 @@ impl UnrollCtx {
     }
 }
 
-fn transform(f: &mut Function) -> bool {
+fn transform(f: &mut Function, alloc_fns: &[usize]) -> bool {
     let loops = find_innermost_loops(f);
     if loops.is_empty() {
         return false;
     }
 
     let orig_blocks = f.blocks.len();
-    let mut ctx = UnrollCtx::new(f, &loops);
+    let mut ctx = UnrollCtx::new(f, &loops, alloc_fns);
     let mut splices: Vec<(usize, usize, usize)> = Vec::new();
 
     for (i, l) in loops.iter().enumerate() {
@@ -1111,11 +1140,16 @@ fn try_vectorize_f32_saxpy(
         _ => return false,
     };
 
+    if !saxpy_addrs_safe(f, header, ctx, c_spec, b_spec) {
+        return false;
+    }
+
     // Emit 2x4-wide SIMD SAXPY loop + scalar tail.
     let vty = Type::Vector(Lane::Float(FloatBits::F32));
     let u64_ty = Type::Int(Bits::B64);
     let b8_ty = Type::Int(Bits::B8);
-    let param_types: Vec<Type> = block.params.iter().map(|&p| f.types[p.0]).collect();
+    let header_params: Vec<Value> = block.params.clone();
+    let param_types: Vec<Type> = header_params.iter().map(|&p| f.types[p.0]).collect();
     let fresh = |f: &mut Function, ty: Type| -> Value {
         let v = Value(f.types.len());
         f.types.push(ty);
@@ -1129,6 +1163,16 @@ fn try_vectorize_f32_saxpy(
 
     // 1. Preheader: splat alpha, check `limit <u 8`.
     let pre_params: Vec<Value> = param_types.iter().map(|&t| fresh(f, t)).collect();
+    let remap_to_pre = |v: Value| -> Value {
+        if defs[v.0] == Some((header, None))
+            && let Some(pos) = header_params.iter().position(|&p| p == v)
+        {
+            return pre_params[pos];
+        }
+        v
+    };
+    let alpha_pre = remap_to_pre(alpha);
+    let limit_pre = remap_to_pre(limit);
     let j_init = pre_params[iv_pos];
     let v_alpha = fresh(f, vty);
     let eight = fresh(f, u64_ty);
@@ -1138,7 +1182,7 @@ fn try_vectorize_f32_saxpy(
         instructions: vec![
             Instruction {
                 results: vec![v_alpha],
-                op: Op::VectorSplat(alpha),
+                op: Op::VectorSplat(alpha_pre),
                 at: Place::NONE,
             },
             Instruction {
@@ -1150,7 +1194,7 @@ fn try_vectorize_f32_saxpy(
                 results: vec![too_small],
                 op: Op::Compare {
                     op: Compare::LessU,
-                    a: limit,
+                    a: limit_pre,
                     b: eight,
                     secret: false,
                 },
@@ -1182,7 +1226,7 @@ fn try_vectorize_f32_saxpy(
                 results: vec![vec_bound],
                 op: Op::Binary {
                     op: Binary::Sub,
-                    a: limit,
+                    a: limit_pre,
                     b: eight,
                     secret: false,
                 },
@@ -1208,7 +1252,7 @@ fn try_vectorize_f32_saxpy(
                 },
                 Jump {
                     block: header,
-                    args: pre_params,
+                    args: pre_params.clone(),
                 },
             ],
         },
@@ -1227,7 +1271,7 @@ fn try_vectorize_f32_saxpy(
                     results: vec![addr],
                     op: Op::Binary {
                         op: Binary::Add,
-                        a: base,
+                        a: remap_to_pre(base),
                         b: vec_params[off_pos],
                         secret: false,
                     },
@@ -1258,7 +1302,7 @@ fn try_vectorize_f32_saxpy(
                     results: vec![addr],
                     op: Op::Binary {
                         op: Binary::Add,
-                        a: base,
+                        a: remap_to_pre(base),
                         b: off,
                         secret: false,
                     },
@@ -1418,17 +1462,18 @@ fn try_vectorize_f32_saxpy(
         at: Place::NONE,
     });
 
-    let thirty_two = fresh(f, u64_ty);
-    if param_kinds
+    let thirty_two = param_kinds
         .iter()
         .any(|k| matches!(k, SaxpyParamKind::Stride4))
-    {
-        vec_insts.push(Instruction {
-            results: vec![thirty_two],
-            op: Op::Constant(Constant::Int(32)),
-            at: Place::NONE,
+        .then(|| {
+            let v = fresh(f, u64_ty);
+            vec_insts.push(Instruction {
+                results: vec![v],
+                op: Op::Constant(Constant::Int(32)),
+                at: Place::NONE,
+            });
+            v
         });
-    }
 
     let mut next_vec_params = Vec::with_capacity(vec_params.len());
     for (pos, (&vp, &kind)) in vec_params.iter().zip(&param_kinds).enumerate() {
@@ -1454,7 +1499,7 @@ fn try_vectorize_f32_saxpy(
                     op: Op::Binary {
                         op: Binary::Add,
                         a: vp,
-                        b: thirty_two,
+                        b: thirty_two.expect("Stride4 requires thirty_two"),
                         secret: false,
                     },
                     at: Place::NONE,
@@ -1505,7 +1550,7 @@ fn try_vectorize_f32_saxpy(
             op: Op::Compare {
                 op: Compare::LessU,
                 a: dj,
-                b: limit,
+                b: limit_pre,
                 secret: false,
             },
             at: Place::NONE,
@@ -1532,6 +1577,244 @@ fn try_vectorize_f32_saxpy(
 
     redirect_outside_preds(f, ctx, header, &[header], preheader_idx);
     true
+}
+
+/// Proves that `c_spec` and `b_spec` either point to the exact same element on
+/// every iteration (`c_spec == b_spec`) or cannot overlap because `c`'s base
+/// comes from a fresh allocation that does not escape before `header` and from
+/// which `b` is not derived.
+fn saxpy_addrs_safe(
+    f: &Function,
+    header: usize,
+    ctx: &UnrollCtx,
+    c_spec: SaxpyAddr,
+    b_spec: SaxpyAddr,
+) -> bool {
+    if c_spec == b_spec {
+        return true;
+    }
+
+    let defs = &ctx.defs;
+    let alloc_fns = &ctx.alloc_fns;
+
+    let outside_args_for_param = |pos: usize| -> Vec<Value> {
+        let mut out = Vec::new();
+        for (b_idx, blk) in f.blocks.iter().enumerate() {
+            if b_idx == header {
+                continue;
+            }
+            for j in jumps(&blk.end) {
+                if j.block == header
+                    && let Some(&arg) = j.args.get(pos)
+                {
+                    out.push(arg);
+                }
+            }
+        }
+        out
+    };
+
+    let spec_roots = |spec: SaxpyAddr| -> Vec<Value> {
+        match spec {
+            SaxpyAddr::ParamPtr(pos) => outside_args_for_param(pos),
+            SaxpyAddr::BasePlusParamOff(base, _) | SaxpyAddr::BasePlusScaledIv(base) => {
+                if defs[base.0] == Some((header, None))
+                    && let Some(pos) = f.blocks[header].params.iter().position(|&p| p == base)
+                {
+                    outside_args_for_param(pos)
+                } else {
+                    vec![base]
+                }
+            }
+        }
+    };
+
+    fn trace_fresh_alloc(
+        f: &Function,
+        defs: &[Option<(usize, Option<usize>)>],
+        alloc_fns: &[usize],
+        v: Value,
+        visited: &mut Vec<Value>,
+    ) -> Option<Value> {
+        if visited.contains(&v) {
+            return None;
+        }
+        visited.push(v);
+        let (b, inst_opt) = defs[v.0]?;
+        match inst_opt {
+            Some(i) => {
+                let inst = &f.blocks[b].instructions[i];
+                match &inst.op {
+                    Op::Frame { .. }
+                    | Op::System {
+                        call: System::Allocate | System::OwnedAlloc,
+                        ..
+                    } => Some(v),
+                    Op::Call { function, .. }
+                        if alloc_fns.contains(function) && inst.results.get(2) == Some(&v) =>
+                    {
+                        Some(v)
+                    }
+                    Op::Binary {
+                        op: Binary::Add,
+                        a,
+                        b: rhs,
+                        ..
+                    } => {
+                        let ptr = if f.types[a.0] == Type::Address {
+                            *a
+                        } else if f.types[rhs.0] == Type::Address {
+                            *rhs
+                        } else {
+                            return None;
+                        };
+                        trace_fresh_alloc(f, defs, alloc_fns, ptr, visited)
+                    }
+                    _ => None,
+                }
+            }
+            None => {
+                if b == 0 {
+                    return None;
+                }
+                let pos = f.blocks[b].params.iter().position(|&p| p == v)?;
+                let mut root: Option<Value> = None;
+                let mut found_any = false;
+                for (_pb, pblk) in f.blocks.iter().enumerate() {
+                    for j in jumps(&pblk.end) {
+                        if j.block != b {
+                            continue;
+                        }
+                        let &arg = j.args.get(pos)?;
+                        if arg == v || visited.contains(&arg) {
+                            continue;
+                        }
+                        if let Some((ab, Some(ai))) = defs[arg.0]
+                            && matches!(
+                                f.blocks[ab].instructions[ai].op,
+                                Op::Binary {
+                                    op: Binary::Add,
+                                    a,
+                                    b: rhs,
+                                    ..
+                                } if a == v || rhs == v
+                            )
+                        {
+                            continue;
+                        }
+                        found_any = true;
+                        let r = trace_fresh_alloc(f, defs, alloc_fns, arg, visited)?;
+                        if let Some(prev) = root {
+                            if prev != r {
+                                return None;
+                            }
+                        } else {
+                            root = Some(r);
+                        }
+                    }
+                }
+                if found_any { root } else { None }
+            }
+        }
+    }
+
+    let c_inits = spec_roots(c_spec);
+    if c_inits.is_empty() {
+        return false;
+    }
+    let mut c_root: Option<Value> = None;
+    for &cv in &c_inits {
+        let mut visited = Vec::new();
+        let Some(r) = trace_fresh_alloc(f, defs, alloc_fns, cv, &mut visited) else {
+            return false;
+        };
+        if let Some(prev) = c_root {
+            if prev != r {
+                return false;
+            }
+        } else {
+            c_root = Some(r);
+        }
+    }
+    let Some(c_root) = c_root else {
+        return false;
+    };
+
+    // Transitive closure of all values derived from `c_root`.
+    let mut derived = vec![false; f.types.len()];
+    derived[c_root.0] = true;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for blk in &f.blocks {
+            for inst in &blk.instructions {
+                let propagates = match &inst.op {
+                    Op::Binary {
+                        op: Binary::Add,
+                        a,
+                        b,
+                        ..
+                    } => derived[a.0] || derived[b.0],
+                    Op::Choose {
+                        then, otherwise, ..
+                    } => derived[then.0] || derived[otherwise.0],
+                    _ => false,
+                };
+                if propagates {
+                    for &r in &inst.results {
+                        if !derived[r.0] {
+                            derived[r.0] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for j in jumps(&blk.end) {
+                let target_params = &f.blocks[j.block].params;
+                for (&arg, &param) in j.args.iter().zip(target_params) {
+                    if derived[arg.0] && !derived[param.0] {
+                        derived[param.0] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Blocks that can reach `header` (including `header` itself).
+    let mut can_reach_header = vec![false; f.blocks.len()];
+    let mut work = vec![header];
+    can_reach_header[header] = true;
+    while let Some(b) = work.pop() {
+        for &p in &ctx.preds[b] {
+            if !can_reach_header[p] {
+                can_reach_header[p] = true;
+                work.push(p);
+            }
+        }
+    }
+
+    // Ensure `c_root` (and values derived from it) never escape into memory or
+    // a call in any block that can execute before/during `header`.
+    for (b_idx, blk) in f.blocks.iter().enumerate() {
+        if !can_reach_header[b_idx] {
+            continue;
+        }
+        for inst in &blk.instructions {
+            match &inst.op {
+                Op::Store { value, .. } if derived[value.0] => return false,
+                Op::Call { args, .. } | Op::System { args, .. }
+                    if args.iter().any(|a| derived[a.0]) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let b_inits = spec_roots(b_spec);
+    !b_inits.is_empty() && b_inits.iter().all(|bv| !derived[bv.0])
 }
 
 /// Describes one vectorized counting accumulator in a SIMD byte loop.

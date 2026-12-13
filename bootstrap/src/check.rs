@@ -1232,6 +1232,8 @@ fn unify(pattern: &Ty, given: &Ty, sol: &mut [Option<Ty>]) -> bool {
         | (Ty::Slice(a), Ty::Slice(b)) => {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| unify(a, b, sol))
         }
+        (Ty::Array(a, n), Ty::Array(b, m)) => n == m && unify(&a[0], &b[0], sol),
+        (Ty::Matrix(a, sa), Ty::Matrix(b, sb)) => sa == sb && unify(&a[0], &b[0], sol),
         (a, b) => a == b,
     }
 }

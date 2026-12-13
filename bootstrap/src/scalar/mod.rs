@@ -78,7 +78,7 @@ pub use tail::tail;
 pub use thread::thread;
 pub use trim::trim;
 pub use unfuse::unfuse;
-pub use unroll::{unroll, unroll_program};
+pub use unroll::{unroll, unroll_in_program, unroll_program};
 pub use wellformed::{Malformed, Why, check};
 
 /// The passes over a program in the scalar form, in the order they run:

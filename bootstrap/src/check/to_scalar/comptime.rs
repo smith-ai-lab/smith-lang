@@ -41,7 +41,7 @@ impl<'a> Lowering<'a> {
         env: &[Ty],
         site: &ComptimeSite,
     ) -> (Ty, top_values::Fixed) {
-        let mut mini = Lowering::new(self.typed, true);
+        let mut mini = Lowering::new(self.typed, true, self.allow_boxed_arrays);
         mini.bodies.push(Body::ComptimeRoot);
 
         let mut mini_out = Out::new();

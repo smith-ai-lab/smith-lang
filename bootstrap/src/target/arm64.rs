@@ -1222,7 +1222,7 @@ fn function<S: System>(
     fail: usize,
     unwinding: Option<Unwinding>,
 ) -> (u32, Vec<(usize, usize)>) {
-    let unrolled = crate::scalar::unroll(f);
+    let unrolled = crate::scalar::unroll_in_program(f, program);
     let orig_f = unrolled.as_ref().unwrap_or(f);
     let allow_caller_save = unwinding.is_none()
         || !orig_f.blocks.iter().any(|b| {

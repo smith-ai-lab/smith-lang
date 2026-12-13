@@ -73,7 +73,11 @@ pub(super) fn lower_gpu_kernels(
     ),
     Vec<Error>,
 > {
-    let mut lowering = Lowering::new(typed, false);
+    let allow_boxed_arrays = matches!(
+        start.template,
+        Template::Free(f) if typed.defs.signatures[f].effects.iter().any(Effect::is_alloc)
+    );
+    let mut lowering = Lowering::new(typed, false, allow_boxed_arrays);
     lowering.emit_swizzle_op = true;
     lowering.gpu_kernels = Some(Vec::new());
     lowering.gpu_graphics_pipelines = Some(Vec::new());
@@ -171,7 +175,11 @@ fn lower_with(typed: &Typed, start: Instance, tasks: bool) -> Result<form::Progr
     // A `main` that takes the words it was started with is called by the
     // runtime's `Start`, which the system's start-up code calls.
     let takes = !typed.defs.view(start.template).params.is_empty();
-    let mut lowering = Lowering::new(typed, false);
+    let allow_boxed_arrays = matches!(
+        start.template,
+        Template::Free(f) if typed.defs.signatures[f].effects.iter().any(Effect::is_alloc)
+    );
+    let mut lowering = Lowering::new(typed, false, allow_boxed_arrays);
     lowering.add(Body::Copy(start));
     if takes {
         lowering.add(Body::Runtime(Runtime::Start { main: 0 }));
@@ -409,10 +417,15 @@ struct Lowering<'a> {
     /// Resident GPU buffer handles allocated inside the current `std.gpu.run`
     /// scope that should be freed on exit if not retained as the new buffer.
     gpu_run_temp_handles: Vec<form::Value>,
+    /// Whether large fixed-size arrays/matrices may be heap-boxed as a single
+    /// `Type::Address`. Enabled only when the entry point carries `<Alloc>` so
+    /// no-`<Alloc>` programs and freestanding bare-metal targets never emit
+    /// hidden `System::Allocate` calls for fixed-size arrays.
+    allow_boxed_arrays: bool,
 }
 
 impl<'a> Lowering<'a> {
-    fn new(typed: &'a Typed<'a>, in_comptime: bool) -> Self {
+    fn new(typed: &'a Typed<'a>, in_comptime: bool, allow_boxed_arrays: bool) -> Self {
         Lowering {
             typed,
             bodies: Vec::new(),
@@ -455,6 +468,7 @@ impl<'a> Lowering<'a> {
             resident_for_addr: None,
             last_gpu_handle: None,
             gpu_run_temp_handles: Vec::new(),
+            allow_boxed_arrays,
         }
     }
 }
@@ -1351,10 +1365,27 @@ impl<'a> Lowering<'a> {
     /// Gives each scalar of the type to `put`, in order, as a value of it
     /// that is not kept in a node is lowered to.
     fn unboxed_into(&self, ty: &Ty, put: &mut dyn FnMut(form::Type)) {
+        self.unboxed_into_mode(ty, false, put);
+    }
+
+    /// Gives each scalar of `ty` to `put`, keeping fixed-size arrays/matrices
+    /// unboxed when `in_secret` is true so `Secret[[N]T]` never heap-allocates.
+    fn unboxed_into_mode(&self, ty: &Ty, in_secret: bool, put: &mut dyn FnMut(form::Type)) {
         let defs = self.typed.defs;
         if defs.is_proof_ty(ty) {
             return;
         }
+        let recurse = |t: &Ty, put: &mut dyn FnMut(form::Type)| {
+            if in_secret {
+                if self.boxed(t) {
+                    put(form::Type::Address);
+                } else {
+                    self.unboxed_into_mode(t, true, put);
+                }
+            } else {
+                self.scalars_into(t, put);
+            }
+        };
         match ty {
             Ty::Text | Ty::Slice(_) => {
                 put(form::Type::Address);
@@ -1373,22 +1404,32 @@ impl<'a> Lowering<'a> {
             Ty::Int(t) => put(form::Type::Int(bits_of(*t))),
             Ty::Float(f) => put(form::Type::Float(float_bits(*f))),
             Ty::Struct(s, args) => {
+                let secret_field = in_secret || defs.secret == Some(*s);
                 for f in &defs.fields[*s] {
-                    self.scalars_into(&f.subst(args), put);
+                    let ft = f.subst(args);
+                    if secret_field {
+                        if self.boxed(&ft) {
+                            put(form::Type::Address);
+                        } else {
+                            self.unboxed_into_mode(&ft, true, put);
+                        }
+                    } else {
+                        self.scalars_into(&ft, put);
+                    }
                 }
             }
             Ty::Tuple(items) => {
                 for t in items {
-                    self.scalars_into(t, put);
+                    recurse(t, put);
                 }
             }
             Ty::Array(..) | Ty::Matrix(..) => {
-                if self.is_boxed_array(ty) {
+                if !in_secret && self.is_boxed_array(ty) {
                     put(form::Type::Address);
                 } else {
                     let (item, n) = ty.elements().expect("an array");
                     for _ in 0..n {
-                        self.scalars_into(item, put);
+                        recurse(item, put);
                     }
                 }
             }
@@ -1420,6 +1461,9 @@ impl<'a> Lowering<'a> {
     /// Whether `ty` is a large fixed-size array or matrix represented as a
     /// single `Type::Address` pointer in the scalar form.
     pub(super) fn is_boxed_array(&self, ty: &Ty) -> bool {
+        if !self.allow_boxed_arrays {
+            return false;
+        }
         let Some((elem, n)) = ty.elements() else {
             return false;
         };
@@ -1433,16 +1477,169 @@ impl<'a> Lowering<'a> {
 
     /// Whether `ty` is or contains `std.secret.Secret`.
     fn contains_secret(&self, ty: &Ty) -> bool {
+        self.contains_secret_inner(ty, &mut Vec::new())
+    }
+
+    fn contains_secret_inner(&self, ty: &Ty, seen_enums: &mut Vec<usize>) -> bool {
         let defs = self.typed.defs;
         match ty {
             Ty::Struct(s, _) if defs.secret == Some(*s) => true,
             Ty::Struct(s, args) => defs.fields[*s]
                 .iter()
-                .any(|f| self.contains_secret(&f.subst(args))),
-            Ty::Tuple(items) | Ty::Array(items, _) | Ty::Matrix(items, _) => {
-                items.iter().any(|t| self.contains_secret(t))
+                .any(|f| self.contains_secret_inner(&f.subst(args), seen_enums)),
+            Ty::Enum(e, args) => {
+                if seen_enums.contains(e) {
+                    return false;
+                }
+                seen_enums.push(*e);
+                let found = defs.cases[*e]
+                    .iter()
+                    .flatten()
+                    .any(|c| self.contains_secret_inner(&c.subst(args), seen_enums));
+                seen_enums.pop();
+                found
             }
+            Ty::Tuple(items) | Ty::Array(items, _) | Ty::Matrix(items, _) => items
+                .iter()
+                .any(|t| self.contains_secret_inner(t, seen_enums)),
             _ => false,
+        }
+    }
+
+    /// How many scalars `ty` lowers to when kept unboxed inside `Secret[...]`.
+    pub(super) fn unboxed_secret_size(&self, ty: &Ty) -> usize {
+        let mut n = 0;
+        if self.boxed(ty) {
+            1
+        } else {
+            self.unboxed_into_mode(ty, true, &mut |_| n += 1);
+            n
+        }
+    }
+
+    /// Loads any boxed arrays inside `values` (of type `ty`) into unboxed
+    /// scalars so `Secret[ty]` never keeps secret data on the heap.
+    pub(super) fn unbox_for_secret(
+        &mut self,
+        out: &mut Out<'a>,
+        ty: &Ty,
+        values: Vec<form::Value>,
+    ) -> Vec<form::Value> {
+        let defs = self.typed.defs;
+        match ty {
+            Ty::Array(..) | Ty::Matrix(..) if self.is_boxed_array(ty) => {
+                let (elem, n) = ty.elements().expect("array");
+                let kinds = self.scalars(elem);
+                let (places, stride) = form::element(&kinds);
+                let layout: Vec<(form::Type, u64)> = kinds.into_iter().zip(places).collect();
+                let ptr = values[0];
+                let mut unboxed = Vec::new();
+                for i in 0..n {
+                    let addr = out.moved(ptr, i * stride);
+                    let elem_vals = self.load(out, addr, &layout);
+                    unboxed.extend(self.unbox_for_secret(out, elem, elem_vals));
+                }
+                unboxed
+            }
+            Ty::Array(..) | Ty::Matrix(..) => {
+                let (elem, n) = ty.elements().expect("array");
+                let step = self.size(elem);
+                let mut unboxed = Vec::new();
+                for i in 0..(n as usize) {
+                    let slice = values[i * step..(i + 1) * step].to_vec();
+                    unboxed.extend(self.unbox_for_secret(out, elem, slice));
+                }
+                unboxed
+            }
+            Ty::Tuple(items) => {
+                let mut at = 0;
+                let mut unboxed = Vec::new();
+                for item in items {
+                    let n = self.size(item);
+                    unboxed.extend(self.unbox_for_secret(out, item, values[at..at + n].to_vec()));
+                    at += n;
+                }
+                unboxed
+            }
+            Ty::Struct(s, args) if defs.secret != Some(*s) => {
+                let mut at = 0;
+                let mut unboxed = Vec::new();
+                for f in &defs.fields[*s] {
+                    let ft = f.subst(args);
+                    let n = self.size(&ft);
+                    unboxed.extend(self.unbox_for_secret(out, &ft, values[at..at + n].to_vec()));
+                    at += n;
+                }
+                unboxed
+            }
+            _ => values,
+        }
+    }
+
+    /// Boxes any arrays inside unboxed `values` (from `Secret[ty]`) back into
+    /// `ty`'s normal representation (e.g. for `reveal`).
+    pub(super) fn box_from_secret(
+        &mut self,
+        out: &mut Out<'a>,
+        ty: &Ty,
+        values: Vec<form::Value>,
+    ) -> Vec<form::Value> {
+        let defs = self.typed.defs;
+        match ty {
+            Ty::Array(..) | Ty::Matrix(..) if self.is_boxed_array(ty) => {
+                let (elem, n) = ty.elements().expect("array");
+                let unboxed_step = self.unboxed_secret_size(elem);
+                let (ptr, layout, stride) = self.alloc_boxed_array(out, elem, n);
+                for i in 0..(n as usize) {
+                    let slice = values[i * unboxed_step..(i + 1) * unboxed_step].to_vec();
+                    let boxed_elem = self.box_from_secret(out, elem, slice);
+                    let addr = out.moved(ptr, i as u64 * stride);
+                    for (val, (sty, place)) in boxed_elem.into_iter().zip(&layout) {
+                        let to = out.moved(addr, *place);
+                        out.emit(
+                            form::Op::Store {
+                                ty: *sty,
+                                address: to,
+                                value: val,
+                            },
+                            Vec::new(),
+                        );
+                    }
+                }
+                vec![ptr]
+            }
+            Ty::Array(..) | Ty::Matrix(..) => {
+                let (elem, n) = ty.elements().expect("array");
+                let step = self.unboxed_secret_size(elem);
+                let mut boxed = Vec::new();
+                for i in 0..(n as usize) {
+                    let slice = values[i * step..(i + 1) * step].to_vec();
+                    boxed.extend(self.box_from_secret(out, elem, slice));
+                }
+                boxed
+            }
+            Ty::Tuple(items) => {
+                let mut at = 0;
+                let mut boxed = Vec::new();
+                for item in items {
+                    let n = self.unboxed_secret_size(item);
+                    boxed.extend(self.box_from_secret(out, item, values[at..at + n].to_vec()));
+                    at += n;
+                }
+                boxed
+            }
+            Ty::Struct(s, args) if defs.secret != Some(*s) => {
+                let mut at = 0;
+                let mut boxed = Vec::new();
+                for f in &defs.fields[*s] {
+                    let ft = f.subst(args);
+                    let n = self.unboxed_secret_size(&ft);
+                    boxed.extend(self.box_from_secret(out, &ft, values[at..at + n].to_vec()));
+                    at += n;
+                }
+                boxed
+            }
+            _ => values,
         }
     }
 
@@ -2352,17 +2549,17 @@ impl<'a> Lowering<'a> {
                     let (mut start, mut size) = self.offset(&ty, fields);
                     let mut value = value;
                     if let Some(element) = element {
-                        let array = match self.typed.type_of(&element.0, env) {
+                        let (is_secret_array, array) = match self.typed.type_of(&element.0, env) {
                             Ty::Struct(s, mut args)
                                 if self.typed.defs.secret == Some(s)
                                     && matches!(args.first(), Some(Ty::Array(..))) =>
                             {
-                                args.remove(0)
+                                (true, args.remove(0))
                             }
-                            other => other,
+                            other => (false, other),
                         };
                         let (of, n) = array.elements().expect("checked");
-                        if self.is_boxed_array(&array) {
+                        if !is_secret_array && self.is_boxed_array(&array) {
                             let old_ptr = out.names()[at].values[start];
                             let (new_ptr, scalars, stride) = self.alloc_boxed_array(out, of, n);
                             let byte_len = out.int(form::Bits::B64, i128::from(n * stride));
@@ -2694,8 +2891,14 @@ impl<'a> Lowering<'a> {
                     }
                     Callee::Construct(s, args) => {
                         let inner = args.clone();
-                        let values = self.construction(out, call, s, env, &inner);
+                        let mut values = self.construction(out, call, s, env, &inner);
                         let ty = Ty::Struct(s, args);
+                        if defs.secret == Some(s)
+                            && let Some(inner_ty) = inner.first()
+                            && values.len() != self.size(&ty)
+                        {
+                            values = self.unbox_for_secret(out, inner_ty, values);
+                        }
                         let values = self.close(out, &ty, values);
                         (ty, values)
                     }

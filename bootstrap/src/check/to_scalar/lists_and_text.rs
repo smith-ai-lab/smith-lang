@@ -50,7 +50,7 @@ impl<'a> Lowering<'a> {
             let size = out.int(form::Bits::B64, i128::from(*n));
             let zero = out.int(form::Bits::B64, 0);
             if self.is_boxed_array(&ty) {
-                if self.scalars(&of[0]) == self.scalars(&wanted[0]) {
+                if self.same_representation(&of[0], &wanted[0]) {
                     return vec![values[0], size, zero];
                 }
                 let ptr = self.widen_boxed_array(out, &of[0], &wanted[0], *n, values[0]);
@@ -78,6 +78,34 @@ impl<'a> Lowering<'a> {
             return self.widen_passed(out, &ty, param, values);
         }
         values
+    }
+
+    /// Whether `a` and `b` have identical in-memory scalar representations
+    /// recursively (including inside boxed arrays, tuples, and structs).
+    fn same_representation(&self, a: &Ty, b: &Ty) -> bool {
+        if a == b {
+            return true;
+        }
+        match (a, b) {
+            (Ty::Int(_), Ty::Int(_)) => self.scalars(a) == self.scalars(b),
+            (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+                xs.len() == ys.len()
+                    && xs.iter().zip(ys).all(|(x, y)| self.same_representation(x, y))
+            }
+            (Ty::Struct(s, xa), Ty::Struct(t, xb)) if s == t => {
+                let defs = self.typed.defs;
+                defs.fields[*s]
+                    .iter()
+                    .all(|f| self.same_representation(&f.subst(xa), &f.subst(xb)))
+            }
+            (Ty::Array(xa, na), Ty::Array(xb, nb)) => {
+                na == nb && self.same_representation(&xa[0], &xb[0])
+            }
+            (Ty::Matrix(xa, sa), Ty::Matrix(xb, sb)) => {
+                sa == sb && self.same_representation(&xa[0], &xb[0])
+            }
+            _ => false,
+        }
     }
 
     /// Widens the scalars of a value of type `from` to match a parameter of
@@ -165,7 +193,7 @@ impl<'a> Lowering<'a> {
             }
             (Ty::Array(a, n), Ty::Array(b, m)) if n == m => {
                 if self.is_boxed_array(from) {
-                    if self.scalars(&a[0]) == self.scalars(&b[0]) {
+                    if self.same_representation(&a[0], &b[0]) {
                         return values;
                     }
                     return vec![self.widen_boxed_array(out, &a[0], &b[0], *n, values[0])];
@@ -181,7 +209,7 @@ impl<'a> Lowering<'a> {
             (Ty::Matrix(a, sa), Ty::Matrix(b, sb)) if sa == sb => {
                 let total: u64 = sa.iter().product();
                 if self.is_boxed_array(from) {
-                    if self.scalars(&a[0]) == self.scalars(&b[0]) {
+                    if self.same_representation(&a[0], &b[0]) {
                         return values;
                     }
                     return vec![self.widen_boxed_array(out, &a[0], &b[0], total, values[0])];
@@ -546,7 +574,7 @@ impl<'a> Lowering<'a> {
             Some(s) => Ty::Struct(s, vec![element.clone()]),
             None => element.clone(),
         };
-        if self.is_boxed_array(&array) {
+        if secret_struct.is_none() && self.is_boxed_array(&array) {
             let kinds = self.scalars(element);
             let (places, stride) = form::element(&kinds);
             let scalars: Vec<(form::Type, u64)> = kinds.into_iter().zip(places).collect();

@@ -157,6 +157,64 @@ impl<'a> Lowering<'a> {
 
                 out.current = gpu_blk;
                 let gpu_args = if boxed {
+                    let zero_vals: Vec<form::Value> = home
+                        .scalars
+                        .iter()
+                        .map(|&(sty, _)| match sty {
+                            form::Type::Int(bits) => out.int(bits, 0),
+                            form::Type::Float(bits) => out.float(bits, 0),
+                            form::Type::Address => out.constant(form::Constant::Null, sty),
+                            form::Type::Vector(_) => unreachable!("scalar element"),
+                        })
+                        .collect();
+                    let start_z = out.int(form::Bits::B64, 0);
+                    let limit_z = out.int(form::Bits::B64, i128::from(size));
+                    let z_head = out.new_block();
+                    let z_idx = out.fresh(form::Type::Int(form::Bits::B64));
+                    out.blocks[z_head].params = vec![z_idx];
+                    out.blocks[out.current].end = form::End::Jump(form::Jump {
+                        block: z_head,
+                        args: vec![start_z],
+                    });
+                    out.current = z_head;
+                    let z_cond = out.compare(form::Compare::LessU, z_idx, limit_z);
+                    let z_body = out.new_block();
+                    let z_done = out.new_block();
+                    out.blocks[z_head].end = form::End::Switch {
+                        on: z_cond,
+                        jumps: vec![
+                            form::Jump {
+                                block: z_done,
+                                args: Vec::new(),
+                            },
+                            form::Jump {
+                                block: z_body,
+                                args: Vec::new(),
+                            },
+                        ],
+                    };
+                    out.current = z_body;
+                    let stride_v = out.int(form::Bits::B64, i128::from(home.stride));
+                    let off = out.binary(form::Binary::Mul, z_idx, stride_v);
+                    let base = out.binary(form::Binary::Add, home.frame, off);
+                    for (&zv, &(sty, place)) in zero_vals.iter().zip(&home.scalars) {
+                        let to = out.moved(base, place);
+                        out.emit(
+                            form::Op::Store {
+                                ty: sty,
+                                address: to,
+                                value: zv,
+                            },
+                            Vec::new(),
+                        );
+                    }
+                    let one = out.int(form::Bits::B64, 1);
+                    let next_z = out.binary(form::Binary::Add, z_idx, one);
+                    out.blocks[out.current].end = form::End::Jump(form::Jump {
+                        block: z_head,
+                        args: vec![next_z],
+                    });
+                    out.current = z_done;
                     vec![home.frame]
                 } else {
                     let mut gpu_zeros = Vec::with_capacity(done_params.len());
@@ -328,9 +386,7 @@ impl<'a> Lowering<'a> {
             return false;
         };
         if sum_call.callee != "sum"
-            || sum_call.qualifier.is_some()
-            || sum_call.through.is_some()
-            || sum_call.args.len() != 1
+            || !crate::check::for_arrays::is_reduction_call(self.typed.defs, sum_call)
         {
             return false;
         }
@@ -883,6 +939,10 @@ impl<'a> Lowering<'a> {
             self.skip_for_addr = prev_skip;
         }
         let (elem_ty, total) = arg_ty.elements().expect("checked");
+        debug_assert!(
+            !self.is_boxed_array(&arg_ty),
+            "boxed arrays must be handled by reduction_loop"
+        );
         let Ty::Float(size) = *elem_ty else {
             unreachable!("checked")
         };
@@ -957,7 +1017,7 @@ impl<'a> Lowering<'a> {
                 .and_then(|b| b.home.clone())
         {
             Some((home.frame, home.stride))
-        } else if !self.in_gpu_kernel && self.is_boxed_array(&arg_ty) {
+        } else if self.is_boxed_array(&arg_ty) {
             let (_, vals) = self.expr(out, arg_expr, env);
             let (_, stride) = form::element(&self.scalars(elem_ty));
             Some((vals[0], stride))
