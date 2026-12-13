@@ -3,7 +3,7 @@ use env (Action, Body, World, frame_mean, normal_rule, render, rule_for, shifted
 use main (benchmark_action, parse_args)
 use path_a (PathA, PathAConfig, default_config, no_memory_config, observe_and_learn, path_a_init, predict_next_latent)
 use path_b
-use std.float (abs)
+use std.float (abs, is_finite, is_nan)
 use std.fs (memory)
 use std.optim
 use std.random (seeded)
@@ -25,7 +25,7 @@ fn frame_valid_and_smooth(frame: [16, 16]f32) -> bool {
   loop row in 0..16 {
     loop col in 0..16 {
       v = frame[row, col]
-      if v != v or v < 0.0 or v > 1.0 {
+      if is_nan(v) or v < 0.0 or v > 1.0 {
         all_ok = false
       }
       if v < min_v { min_v = v }
@@ -126,7 +126,7 @@ fn latent_all_finite(z: [2]f32) -> bool {
   mut ok = true
   loop i in 0..2 {
     v = z[i]
-    if v != v or abs(v) > 1000000.0 {
+    if not is_finite(v) or abs(v) > 1000000.0 {
       ok = false
     }
   }

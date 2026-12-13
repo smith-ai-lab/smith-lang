@@ -3015,7 +3015,18 @@ impl<'a> Checker<'a> {
                     });
                     from_trait.map_or(Want::Any, Want::Ty)
                 }
-                t if t.unknown() && matches!(value, Expr::Call(_)) => Want::Any,
+                t if t.unknown() && matches!(value, Expr::Call(_)) => {
+                    if comparing
+                        && i < 2
+                        && sol.len() >= 2
+                        && let Some(other) = sol.get(1 - i).and_then(|t| t.as_ref())
+                        && !other.unknown()
+                    {
+                        Want::Ty(other.clone())
+                    } else {
+                        Want::Any
+                    }
+                }
                 t if t.unknown()
                     && (fits_i64(value)
                         || matches!(value, Expr::Match(m) if literal_blocks(m))) =>

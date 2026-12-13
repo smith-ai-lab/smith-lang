@@ -174,7 +174,7 @@ The error is "`Double` is already implemented for `Byte`, which `0..100` is insi
 fn double_small(x: 0..100) -> Nat { x + x }
 ```
 
-`Eq`, `Ord`, `Fmt`, `Repr`, and `Hash` are had by every range in this way and no other: each is written once for the sizes, and a range is held by the size it is kept at. `Wrapping` is the one exception: wrapping and saturating functions belong to a range that fills a size and no narrower one, as [Integer arithmetic](arithmetic.md#wrapping) says.
+`Eq`, `Ord`, `Fmt`, `Repr`, and `Hash` are had by every range in this way and no other: each is written once for the sizes, and a range is held by the size it is kept at. `Wrapping` and `Bounded` are the exceptions: wrapping and saturating functions belong to a range that fills a size and no narrower one, as [Integer arithmetic](arithmetic.md#wrapping) says, and `Bounded` matches each non-empty range `a..b` directly (giving `a` and `b - 1`, and refused on empty ranges).
 
 ## Three names
 

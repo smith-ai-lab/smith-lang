@@ -1,6 +1,6 @@
 //! `saturating_add`, `saturating_sub`, and `saturating_mul` are functions of
-//! `std.int` that a file imports, and nothing in Smith is a `checked_`
-//! function. What the saturating functions cost, and that they give what they
+//! `std.int` that a file imports, and `checked_` functions are in `std.int`
+//! rather than the prelude. What the saturating functions cost, and that they give what they
 //! gave: the cost is the operation and a choice, with no call and no jump.
 //! Every function answers what Rust's arithmetic on 128 bits says, at the
 //! edges of every type.
@@ -29,8 +29,8 @@ pub const ONCE: &[Test] = &[
         a_saturating_function_is_imported_from_std_int_and_refused_where_it_is_called_without_the_import,
     ),
     (
-        "the_prelude_has_no_saturating_or_checked_function_and_nothing_in_smith_is_a_checked_function",
-        the_prelude_has_no_saturating_or_checked_function_and_nothing_in_smith_is_a_checked_function,
+        "the_prelude_has_no_saturating_or_checked_function_and_checked_requires_import",
+        the_prelude_has_no_saturating_or_checked_function_and_checked_requires_import,
     ),
     (
         "a_saturating_function_costs_no_call_and_no_jump_and_the_instructions_extra_gives_part_1_of_3",
@@ -99,10 +99,9 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 }
 
 /// The prelude names no `Saturating` or `Checked` trait and no `saturating_`
-/// or `checked_` function, no file of the library or of the compiler written
-/// in Smith names a `checked_` function, and a program that calls one is
-/// refused, whether or not it imports it.
-fn the_prelude_has_no_saturating_or_checked_function_and_nothing_in_smith_is_a_checked_function() {
+/// or `checked_` function, and a program that calls a `checked_` function
+/// without importing it from `std.int` is refused.
+fn the_prelude_has_no_saturating_or_checked_function_and_checked_requires_import() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let prelude = std::fs::read_to_string(root.join("std/prelude.smith")).expect("the prelude");
     for word in words(&prelude) {
@@ -113,30 +112,18 @@ fn the_prelude_has_no_saturating_or_checked_function_and_nothing_in_smith_is_a_c
             "the prelude names `{word}`"
         );
     }
-    let mut read = 0;
-    for folder in ["std", "compiler"] {
-        for entry in std::fs::read_dir(root.join(folder)).expect("a folder") {
-            let path = entry.expect("a file").path();
-            if path.extension().is_some_and(|e| e == "smith") {
-                read += 1;
-                let text = std::fs::read_to_string(&path).expect("a file");
-                let named = words(&text).find(|w| w.starts_with("checked_"));
-                assert_eq!(named, None, "{}", path.display());
-            }
-        }
-    }
-    assert!(read > 0, "no file of Smith");
-    for f in ["checked_add", "checked_sub", "checked_mul", "checked_div", "checked_rem"] {
+    for f in ["checked_add", "checked_sub", "checked_mul", "checked_div"] {
         for import in ["", "use std.int (narrow)\n"] {
             let source = format!(
                 "use std.console (Console, print)\n{import}\nfn main() <Console, Alloc> {{\n  a: Byte = 7\n  print(\"{{{f}(a, 2)}}\")\n}}\n"
             );
-            let errors = lower(source.as_bytes()).expect_err("a `checked_` function");
+            let errors = lower(source.as_bytes()).expect_err("unimported `checked_` function");
             assert!(errors.iter().any(|e| e.message.contains(f)), "{errors:?}");
         }
-        let source = format!("use std.int ({f})\n\nfn main() {{}}\n");
-        let errors = lower(source.as_bytes()).expect_err("an import of a `checked_` function");
-        assert!(errors.iter().any(|e| e.message.contains(f)), "{errors:?}");
+        let source = format!(
+            "use std.int ({f})\n\nfn main() {{\n  a: Byte = 7\n  _ = {f}(a, 2)\n}}\n"
+        );
+        lower(source.as_bytes()).unwrap_or_else(|e| panic!("imported `{f}` failed: {e:?}"));
     }
 }
 

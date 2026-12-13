@@ -214,6 +214,7 @@ pub fn serve(port: 1..65536 = 8080) <Fs, Net, Alloc, Diverge> {{
         r#"use std.fs (Fs)
 use std.html (Html, a, article, body, h1, h2, head, html, li, link, p, render, text, title, ul)
 use std.http (BadRequest, Http, NotFound, at, get, listen, post, routes)
+use std.int (max_value)
 use std.mcp (mcp, tool)
 use std.net (Net)
 use std.sql
@@ -270,7 +271,7 @@ pub fn add_note(
   existing = list_notes()
   mut next_id: Int = 1
   loop n in existing {{
-    if n.id >= next_id and n.id < 9223372036854775807 {{
+    if n.id >= next_id and n.id < max_value() {{
       next_id = n.id + 1
     }}
   }}
@@ -443,6 +444,7 @@ pub fn local() <Console, Alloc> {{
     );
     let main = format!(
         r#"use std.console (Console)
+use std.int (checked_add, checked_div)
 use std.mcp (Messages, mcp, stdio, tool)
 
 // Adds two whole numbers.
@@ -452,11 +454,7 @@ pub fn add(
   // The second number.
   b: Int,
 ) -> Result[Int, str] {{
-  sum = a + b
-  if sum < -9223372036854775808 or sum > 9223372036854775807 {{
-    return "the sum does not fit"
-  }}
-  sum
+  checked_add(a, b) ?? return "the sum does not fit"
 }}
 
 // Divides one whole number by another.
@@ -469,10 +467,7 @@ pub fn divide(
   if b == 0 {{
     return "b is zero"
   }}
-  if a == -9223372036854775808 and b == -1 {{
-    return "the quotient does not fit"
-  }}
-  a / b
+  checked_div(a, b) ?? return "the quotient does not fit"
 }}
 
 pub fn serve() <Messages, Alloc> {{

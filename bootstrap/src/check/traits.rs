@@ -20,8 +20,8 @@ pub(super) const TRAITS_NOT_BUILT: &[&str] = &[
 
 /// The names of the traits `PRELUDE` defines.
 pub(super) const PRELUDE_TRAITS: &[&str] = &[
-    "Fmt", "Repr", "Exit", "Try", "Iterate", "Eq", "Ord", "Add", "Sub", "Mul", "Div", "Rem",
-    "Index", "Call", "Hash", "Wrapping", "Bits", "Float", "Convert", "Function",
+    "Fmt", "Repr", "Exit", "Try", "Iterate", "Eq", "Ord", "Bounded", "Add", "Sub", "Mul", "Div",
+    "Rem", "Index", "Call", "Hash", "Wrapping", "Bits", "Float", "Convert", "Function",
 ];
 
 /// Moves the `requires` lines that name a trait from the contracts of each
@@ -55,6 +55,84 @@ pub(super) fn split_functions_needs(functions: &mut [std::sync::Arc<Function>], 
     }
 }
 
+/// The range bound an expression stands for in a type argument, such as `0`,
+/// `-5`, `n`, or `xs.size`.
+fn expr_bound(e: &Expr) -> Option<crate::parser::Bound> {
+    match e {
+        Expr::Number {
+            magnitude,
+            negative,
+            ..
+        } => {
+            let n = if *negative {
+                if *magnitude == (i128::MAX as u128) + 1 {
+                    i128::MIN
+                } else {
+                    -i128::try_from(*magnitude).ok()?
+                }
+            } else {
+                i128::try_from(*magnitude).ok()?
+            };
+            Some(crate::parser::Bound::Number(n))
+        }
+        Expr::Arith {
+            op: ArithOp::Sub,
+            left,
+            right,
+            ..
+        } if matches!(
+            &**left,
+            Expr::Number {
+                magnitude: 0,
+                negative: false,
+                ..
+            }
+        ) =>
+        {
+            let Expr::Number {
+                magnitude,
+                negative: false,
+                ..
+            } = &**right
+            else {
+                return None;
+            };
+            let n = if *magnitude == (i128::MAX as u128) + 1 {
+                i128::MIN
+            } else {
+                -i128::try_from(*magnitude).ok()?
+            };
+            Some(crate::parser::Bound::Number(n))
+        }
+        Expr::Name { name, .. } => Some(crate::parser::Bound::Name(name.clone())),
+        Expr::Field { of, name, .. } if name == "size" => match &**of {
+            Expr::Name { name: base, .. } => Some(crate::parser::Bound::Size(base.clone())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn expr_range_type(from: &Expr, to: &Expr, pos: Pos) -> Option<Type> {
+    let first = expr_bound(from)?;
+    let end = expr_bound(to)?;
+    if let (crate::parser::Bound::Number(min), crate::parser::Bound::Number(max)) = (&first, &end)
+        && max.checked_sub(1).is_none_or(|m| m < min - 1)
+    {
+        return None;
+    }
+    Some(Type {
+        name: crate::parser::RANGE.to_string(),
+        pos,
+        args: Vec::new(),
+        function: false,
+        range: Some((first, end)),
+        statement: None,
+        sizes: Vec::new(),
+        param_names: Vec::new(),
+    })
+}
+
 /// The type a type written as an expression is, where `Name[Name, ...]` is
 /// the one form of `f[n](x)` that a `requires` takes for a type.
 pub(super) fn expr_type(e: &Expr) -> Option<Type> {
@@ -69,6 +147,35 @@ pub(super) fn expr_type(e: &Expr) -> Option<Type> {
             sizes: Vec::new(),
             param_names: Vec::new(),
         }),
+        Expr::Call(c)
+            if c.qualifier.is_none()
+                && c.type_args.is_empty()
+                && c.callee == "Range"
+                && c.args.len() == 2 =>
+        {
+            expr_range_type(&c.args[0].value, &c.args[1].value, c.pos)
+        }
+        Expr::Slice {
+            of,
+            from: Some(from),
+            to: Some(to),
+            ..
+        } => {
+            let Expr::Name { name, pos } = &**of else {
+                return None;
+            };
+            let range = expr_range_type(from, to, from.pos())?;
+            Some(Type {
+                name: name.clone(),
+                pos: *pos,
+                args: vec![range],
+                function: false,
+                range: None,
+                statement: None,
+                sizes: Vec::new(),
+                param_names: Vec::new(),
+            })
+        }
         Expr::Index {
             of,
             index,
@@ -1263,7 +1370,7 @@ impl<'a> Defs<'a> {
     /// The end of an error when `find` gave `Found::No`, naming the first
     /// `requires` bound that kept a matching `impl` from being chosen.
     pub(super) fn unmet_impl_bound(&self, k: usize, types: &[Ty], scope: &Scope) -> String {
-        let allow_hold = k != self.wrapping;
+        let allow_hold = k != self.wrapping && k != self.bounded;
         for &i in &self.impls_of[k] {
             let Some(info) = &self.impls[i] else {
                 continue;
@@ -1336,7 +1443,7 @@ impl<'a> Defs<'a> {
     /// The `Copy` or `Discard` bound that kept a matching `impl` from being
     /// chosen, if any.
     pub(super) fn unmet_ownership_bound(&self, k: usize, types: &[Ty], scope: &Scope) -> String {
-        let allow_hold = k != self.wrapping;
+        let allow_hold = k != self.wrapping && k != self.bounded;
         for &i in &self.impls_of[k] {
             let Some(info) = &self.impls[i] else {
                 continue;
@@ -1480,7 +1587,7 @@ impl<'a> Defs<'a> {
         if given.iter().any(explained) {
             return Found::Unknown;
         }
-        let allow_hold = k != self.wrapping;
+        let allow_hold = k != self.wrapping && k != self.bounded;
         for r in scope.requires.iter().filter(|r| r.of == k) {
             let same = (r.types.iter().zip(types).zip(outs))
                 .filter(|(_, out)| !**out)
@@ -1546,7 +1653,7 @@ impl<'a> Defs<'a> {
         hit_cycle: &mut bool,
     ) -> Found {
         crate::work::trait_search();
-        let allow_hold = k != self.wrapping;
+        let allow_hold = k != self.wrapping && k != self.bounded;
         let mut found: Vec<(usize, Vec<Ty>, Vec<Ty>)> = Vec::new();
         'impls: for i in self.candidate_impls(k, types) {
             let Some(info) = &self.impls[i] else {
@@ -1922,6 +2029,13 @@ impl<'a> Defs<'a> {
     /// of a tuple. A `str` is given `Repr`, `Eq`, `Ord`, and `Hash`, and `()` each of
     /// the four, which have no parts, and a whole number and a list `Hash`.
     fn given_parts(&self, k: usize, types: &[Ty]) -> Option<Vec<Ty>> {
+        if k == self.bounded {
+            return match &types[0] {
+                Ty::Int(t) if !t.is_empty() => Some(Vec::new()),
+                Ty::Float(_) => Some(Vec::new()),
+                _ => None,
+            };
+        }
         if k == self.convert() {
             let Ty::Enum(e, args) = &types[1] else {
                 return None;
@@ -2349,7 +2463,7 @@ impl<'a> Defs<'a> {
     fn lacking(&self, k: usize, t: &Ty, scope: &Scope) -> Option<(usize, Ty)> {
         fn walk(defs: &Defs, k: usize, t: &Ty, scope: &Scope) -> (usize, Ty) {
             let types = [t.clone()];
-            let allow_hold = k != defs.wrapping;
+            let allow_hold = k != defs.wrapping && k != defs.bounded;
             let written = (defs.impls_of[k].iter())
                 .filter_map(|&i| defs.impls[i].as_ref())
                 .any(|info| {
@@ -2481,7 +2595,7 @@ impl<'a> Defs<'a> {
     /// implementation does not fix are unknown. Gives `None` when no
     /// implementation fits.
     pub(super) fn fitting(&self, k: usize, types: &[Ty]) -> Option<Vec<Ty>> {
-        let allow_hold = k != self.wrapping;
+        let allow_hold = k != self.wrapping && k != self.bounded;
         for &i in &self.impls_of[k] {
             let Some(info) = &self.impls[i] else {
                 continue;
@@ -2554,7 +2668,7 @@ impl<'a> Defs<'a> {
         local: &mut Map<(usize, Vec<Ty>), Found>,
         hit_cycle: &mut bool,
     ) -> Found {
-        let allow_hold = k != self.wrapping;
+        let allow_hold = k != self.wrapping && k != self.bounded;
         match self.find_in(k, types, scope, stack, local, hit_cycle) {
             // The types that are `out` follow from the others, so they are not
             // compared: a bound that names one type leaves them as that type.
@@ -2619,7 +2733,7 @@ impl<'a> Defs<'a> {
         local: &mut Map<(usize, Vec<Ty>), Found>,
         hit_cycle: &mut bool,
     ) -> Found {
-        let allow_hold = r.of != self.wrapping;
+        let allow_hold = r.of != self.wrapping && r.of != self.bounded;
         match self.find_in(r.of, types, scope, stack, local, hit_cycle) {
             Found::Yes(all, by) => {
                 let same = (all.iter().zip(types).zip(&self.outs[r.of]))

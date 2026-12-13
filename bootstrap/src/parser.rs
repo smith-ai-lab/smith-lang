@@ -2622,10 +2622,12 @@ impl Parser<'_> {
         while matches!(self.tok(), Tok::Punct("." | "["))
             || (self.tok() == &Tok::Punct("(")
                 && (matches!(expr, Expr::Call(_) | Expr::Field { .. })
-                    || matches!(&expr, Expr::Index { of, .. } if matches!(&**of, Expr::Name { .. }))))
+                    || matches!(&expr, Expr::Index { of, .. } if matches!(&**of, Expr::Name { .. }))
+                    || matches!(&expr, Expr::Slice { of, from: Some(_), to: Some(_), .. } if matches!(&**of, Expr::Name { .. }))))
             || (self.trailing_lambda_follows()
                 && (matches!(expr, Expr::Field { .. })
-                    || matches!(&expr, Expr::Index { of, .. } if matches!(&**of, Expr::Name { .. }))))
+                    || matches!(&expr, Expr::Index { of, .. } if matches!(&**of, Expr::Name { .. }))
+                    || matches!(&expr, Expr::Slice { of, from: Some(_), to: Some(_), .. } if matches!(&**of, Expr::Name { .. }))))
         {
             if self.tok() == &Tok::Punct("(") || self.trailing_lambda_follows() {
                 let has_parens = self.tok() == &Tok::Punct("(");
@@ -2658,6 +2660,36 @@ impl Parser<'_> {
                         Expr::Tuple { items, pos } if pos == bracket => items,
                         one => vec![one],
                     };
+                    expr = Expr::Call(call);
+                    continue;
+                }
+                if let Expr::Slice {
+                    of,
+                    from: Some(from),
+                    to: Some(to),
+                    pos: bracket,
+                } = expr
+                {
+                    let Expr::Name { name, pos: at } = *of else {
+                        unreachable!("checked")
+                    };
+                    let mut call = if has_parens {
+                        self.call_rest(None, name, at)?
+                    } else {
+                        let lambda = self.lambda_after()?.expect("checked");
+                        let end = lambda.value.pos();
+                        Call {
+                            through: None,
+                            qualifier: None,
+                            type_args: Vec::new(),
+                            callee: name,
+                            pos: at,
+                            name_pos: at,
+                            args: vec![lambda],
+                            end,
+                        }
+                    };
+                    call.type_args = vec![lists_and_text::range_expr(*from, *to, bracket)];
                     expr = Expr::Call(call);
                     continue;
                 }
@@ -2759,6 +2791,40 @@ impl Parser<'_> {
                         Expr::Tuple { items, pos } if pos == bracket => items,
                         one => vec![one],
                     };
+                    Expr::Call(call)
+                }
+                Expr::Slice {
+                    of,
+                    from: Some(from),
+                    to: Some(to),
+                    pos: bracket,
+                } if matches!(&*of, Expr::Name { .. })
+                    && (self.tok() == &Tok::Punct("(") || self.trailing_lambda_follows()) =>
+                {
+                    let Expr::Name {
+                        name: qualifier,
+                        pos: at,
+                    } = *of
+                    else {
+                        unreachable!("checked")
+                    };
+                    let mut call = if self.tok() == &Tok::Punct("(") {
+                        self.call_rest(Some((qualifier, at)), name, pos)?
+                    } else {
+                        let lambda = self.lambda_after()?.expect("checked");
+                        let end = lambda.value.pos();
+                        Call {
+                            through: None,
+                            qualifier: Some((qualifier, at)),
+                            type_args: Vec::new(),
+                            callee: name,
+                            pos: at,
+                            name_pos: pos,
+                            args: vec![lambda],
+                            end,
+                        }
+                    };
+                    call.type_args = vec![lists_and_text::range_expr(*from, *to, bracket)];
                     Expr::Call(call)
                 }
                 of => Expr::Field {

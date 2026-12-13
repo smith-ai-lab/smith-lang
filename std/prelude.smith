@@ -56,6 +56,11 @@ trait Ord[A, B = A] {
   fn compare(a: A, b: B) -> Order
 }
 
+trait Bounded[T] {
+  fn min_value() -> T
+  fn max_value() -> T
+}
+
 trait Add[A, B = A, out C = A] {
   fn valid(a: A, b: B) -> bool
   fn add(a: A, b: B) -> C
@@ -293,6 +298,7 @@ trait Float[T] {
   fn ceil(a: T) -> T
   fn trunc(a: T) -> T
   fn round(a: T) -> T
+  fn is_nan(a: T) -> bool
 }
 
 trait Bits[T] {
@@ -619,6 +625,7 @@ impl Float[f32] {
   fn ceil(a: f32) -> f32 { __ceil(a) }
   fn trunc(a: f32) -> f32 { __trunc(a) }
   fn round(a: f32) -> f32 { __round(a) }
+  fn is_nan(a: f32) -> bool { __is_nan(a) }
 }
 
 impl Float[f64] {
@@ -631,6 +638,7 @@ impl Float[f64] {
   fn ceil(a: f64) -> f64 { __ceil(a) }
   fn trunc(a: f64) -> f64 { __trunc(a) }
   fn round(a: f64) -> f64 { __round(a) }
+  fn is_nan(a: f64) -> bool { __is_nan(a) }
 }
 
 impl Add[i8] {

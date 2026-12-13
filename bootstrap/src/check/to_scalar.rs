@@ -1878,7 +1878,9 @@ impl<'a> Lowering<'a> {
     /// What a given implementation is, as the map of an executable names it.
     fn given_name(&self, k: usize, fi: usize) -> &'static str {
         let defs = self.typed.defs;
-        if k == defs.function {
+        if k == defs.bounded {
+            ["min_value", "max_value"][fi]
+        } else if k == defs.function {
             ["function_name", "function_about", "function_call"][fi]
         } else if defs.serialize == Some(k) {
             "serialize"

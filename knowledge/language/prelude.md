@@ -9,6 +9,7 @@ built:
   - "`Range`, a struct with `start` and `end`, both `Nat`, which `a..b` written as a value builds"
   - "`check`, which is built in and needs no `use`, in `match check(e) { .some(p) { ... } .none { ... } }`, as [check](check.md) says"
   - "`boundary`, which is built in and needs no `use`, as [A piece of a text](text.md#a-piece-of-a-text) says"
+  - "`Bounded[T]`, with `fn min_value() -> T` and `fn max_value() -> T`, given automatically with exact range matching to every non-empty integer range `a..b` (`a` and `b - 1`, refused on empty ranges) and to `f32` and `f64` (finite limits), and implementable for user types"
   - "a name of the standard library outside the table, such as `print`, `Console`, `push`, `narrow`, a `wrapping_` function, or a function of `Bits`, is refused where a file uses it with no `use`, and the error names the module to import it from"
 ---
 
@@ -36,6 +37,7 @@ The prelude is not a module that a file imports, since its names are in scope al
 | `List`, `Slice` | A list written in brackets, as `[1, 2, 3]`, and the piece of one written `x[a..b]`, which is a `Slice`, as a `str` is |
 | `Option`, `Result`, `Flow` with its two types, and `Try` | `try` |
 | `Order`, `Eq`, and `Ord` | `==`, `!=`, `<`, `<=`, `>`, and `>=` |
+| `Bounded` | The trait given to every non-empty range `a..b` (`min_value() == a`, `max_value() == b - 1`) and to `f32` and `f64` (finite limits), with no `impl` |
 | `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Pow`, and `Neg` | The arithmetic operators |
 | `Index` | `x[i]` |
 | `Call` | `f(x)` on a value that is not a function |
