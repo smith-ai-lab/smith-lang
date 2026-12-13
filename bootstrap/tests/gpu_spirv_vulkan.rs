@@ -544,9 +544,9 @@ fn main() <Gpu> {
             .unwrap_or_else(|err| panic!("validate_spirv failed for {}: {err}", k.spec.name));
     }
 
-    // 2. `for` inside `with device(gpu)` capturing unsupported types (`bool`, struct)
-    // must skip extraction cleanly without panicking, and still evaluate on CPU.
-    let unsupported_capture = r#"struct Pair {
+    // 2. `for` inside `with device(gpu)` capturing `bool` and struct fields now
+    // compiles directly to a valid SPIR-V compute kernel (never silently skipped).
+    let bool_and_struct_capture = r#"struct Pair {
   a: f32
   b: f32
 }
@@ -561,10 +561,16 @@ fn main() <Gpu> {
   _ = capture_bool_and_struct([1.0, 2.0, 3.0, 4.0], true)
 }
 "#;
-    let skipped =
-        emit_gpu_kernels(unsupported_capture.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
-    assert_eq!(skipped.len(), 0, "unsupported capture should skip cleanly");
-    let prog = lower(unsupported_capture.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let compiled = emit_gpu_kernels(bool_and_struct_capture.as_bytes())
+        .unwrap_or_else(|e| panic!("expected bool + struct capture to compile: {e:?}"));
+    assert_eq!(
+        compiled.len(),
+        1,
+        "bool + struct capture must emit a GPU kernel"
+    );
+    spirv::validate_spirv(&compiled[0].words)
+        .unwrap_or_else(|err| panic!("validate_spirv failed for bool + struct capture: {err}"));
+    let prog = lower(bool_and_struct_capture.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(scalar::run(&prog).status, 0);
 }
 

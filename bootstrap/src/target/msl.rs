@@ -13,7 +13,8 @@ use crate::scalar::{
 };
 
 use super::spirv::{
-    BufferBinding, DEFAULT_LOCAL_SIZE, ElementType, GEMM_TILE, GemmSpec, GraphicsPipelineSpec,
+    BufferBinding, DEFAULT_LOCAL_SIZE, ElementType, GEMM_TILE, GPU_INTRINSIC_COS,
+    GPU_INTRINSIC_EXP, GPU_INTRINSIC_LN, GPU_INTRINSIC_SIN, GemmSpec, GraphicsPipelineSpec,
     KernelSpec, ReductionKind, ShaderField, ShaderType, StructuredCfg, analyze_structured_cfg,
     find_selection_merge_acyclic,
 };
@@ -153,6 +154,8 @@ enum MslVal {
     BufferBase(usize),
     /// A storage buffer pointer offset by `byte_offset` (`uint` expression).
     BufferAddr { buf_idx: usize, byte_offset: String },
+    /// A thread-private local array frame (`thread uint fN[words]`) offset by `byte_offset`.
+    FrameAddr { name: String, byte_offset: String },
 }
 
 fn elem_msl_type(et: ElementType) -> Result<&'static str, String> {
@@ -161,6 +164,8 @@ fn elem_msl_type(et: ElementType) -> Result<&'static str, String> {
         ElementType::F32 => Ok("float"),
         ElementType::I32 => Ok("int"),
         ElementType::U32 => Ok("uint"),
+        ElementType::I64 => Ok("long"),
+        ElementType::U64 => Ok("ulong"),
         ElementType::F64 => {
             Err("f64 / double is not supported in Metal Shading Language compute kernels".into())
         }
@@ -172,6 +177,8 @@ fn elem_zero_literal(et: ElementType) -> Result<&'static str, String> {
         ElementType::F16 | ElementType::F32 => Ok("0.0f"),
         ElementType::I32 => Ok("0"),
         ElementType::U32 => Ok("0u"),
+        ElementType::I64 => Ok("0l"),
+        ElementType::U64 => Ok("0ul"),
         ElementType::F64 => {
             Err("f64 / double is not supported in Metal Shading Language compute kernels".into())
         }
@@ -591,6 +598,8 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledMslKernel, String> {
                 ),
                 ElementType::I32 => format!("{}", spec.total_elements as i32),
                 ElementType::U32 => format!("{}u", spec.total_elements),
+                ElementType::I64 => format!("{}l", spec.total_elements as i64),
+                ElementType::U64 => format!("{}ul", spec.total_elements),
                 ElementType::F64 => unreachable!(),
             };
             if out_elem == ElementType::F16 {
@@ -1331,8 +1340,14 @@ fn cast_to_elem(expr: &str, ty: MslTy, elem: ElementType) -> Result<String, Stri
         (MslTy::F32, ElementType::F16 | ElementType::F32) => Ok(expr.to_string()),
         (MslTy::U32, ElementType::U32) => Ok(expr.to_string()),
         (MslTy::U32, ElementType::I32) => Ok(format!("int({expr})")),
+        (MslTy::U64, ElementType::U64) => Ok(expr.to_string()),
+        (MslTy::U64, ElementType::I64) => Ok(format!("long({expr})")),
+        (MslTy::U32, ElementType::U64) => Ok(format!("ulong({expr})")),
+        (MslTy::U32, ElementType::I64) => Ok(format!("long(int({expr}))")),
         (MslTy::Bool, ElementType::U32) => Ok(format!("({expr} ? 1u : 0u)")),
         (MslTy::Bool, ElementType::I32) => Ok(format!("({expr} ? 1 : 0)")),
+        (MslTy::Bool, ElementType::U64) => Ok(format!("({expr} ? 1ul : 0ul)")),
+        (MslTy::Bool, ElementType::I64) => Ok(format!("({expr} ? 1l : 0l)")),
         _ => Err(format!("cannot convert MSL value {ty:?} to {elem:?}")),
     }
 }
@@ -1408,6 +1423,27 @@ fn emit_scalar_inst(
                             r,
                             MslVal::BufferAddr {
                                 buf_idx,
+                                byte_offset: var,
+                            },
+                        );
+                        return Ok(());
+                    }
+                    (
+                        Some(MslVal::FrameAddr { name, byte_offset }),
+                        Some(MslVal::Ssa(off_expr, off_ty)),
+                    )
+                    | (
+                        Some(MslVal::Ssa(off_expr, off_ty)),
+                        Some(MslVal::FrameAddr { name, byte_offset }),
+                    ) => {
+                        let off_u32 = ensure_u32(&off_expr, off_ty);
+                        let var = format!("v{}", r.0);
+                        push_indent(out, indent);
+                        let _ = writeln!(out, "const uint {var} = ({byte_offset} + {off_u32});");
+                        vals.insert(
+                            r,
+                            MslVal::FrameAddr {
+                                name,
                                 byte_offset: var,
                             },
                         );
@@ -1790,8 +1826,105 @@ fn emit_scalar_inst(
             );
             vals.insert(r, MslVal::Ssa(var, dst_ty));
         }
-        Op::Load { address, .. } => {
+        Op::Frame { bytes } => {
             let r = inst.results[0];
+            let words = (*bytes as usize).div_ceil(4).max(1);
+            let fname = format!("f{}", r.0);
+            push_indent(out, indent);
+            let _ = writeln!(out, "thread uint {fname}[{words}];");
+            vals.insert(
+                r,
+                MslVal::FrameAddr {
+                    name: fname,
+                    byte_offset: "0u".to_string(),
+                },
+            );
+        }
+        Op::Store { ty, address, value } => {
+            let Some(MslVal::FrameAddr { name, byte_offset }) = vals.get(address).cloned() else {
+                return Err("store to non-frame address in MSL kernel".to_string());
+            };
+            let (v_expr, v_ty) = expect_ssa(vals, *value)?;
+            let word_idx = format!("(({byte_offset}) >> 2u)");
+            match ty {
+                Type::Float(FloatBits::F32) => {
+                    let f_val = ensure_matching(v_expr, v_ty, MslTy::F32);
+                    push_indent(out, indent);
+                    let _ = writeln!(out, "{name}[{word_idx}] = as_type<uint>({f_val});");
+                }
+                Type::Int(Bits::B32) => {
+                    let u_val = ensure_u32(v_expr, v_ty);
+                    push_indent(out, indent);
+                    let _ = writeln!(out, "{name}[{word_idx}] = {u_val};");
+                }
+                Type::Int(Bits::B16) => {
+                    let u_val = ensure_u32(v_expr, v_ty);
+                    push_indent(out, indent);
+                    let _ = writeln!(
+                        out,
+                        "{{ const uint _w = {word_idx}; const uint _sh = (({byte_offset}) & 3u) * 8u; {name}[_w] = ({name}[_w] & ~(0xffffu << _sh)) | (({u_val} & 0xffffu) << _sh); }}"
+                    );
+                }
+                Type::Int(Bits::B8) => {
+                    let u_val = ensure_u32(v_expr, v_ty);
+                    push_indent(out, indent);
+                    let _ = writeln!(
+                        out,
+                        "{{ const uint _w = {word_idx}; const uint _sh = (({byte_offset}) & 3u) * 8u; {name}[_w] = ({name}[_w] & ~(0xffu << _sh)) | (({u_val} & 0xffu) << _sh); }}"
+                    );
+                }
+                Type::Int(Bits::B64) => {
+                    let u64_val = ensure_matching(v_expr, v_ty, MslTy::U64);
+                    push_indent(out, indent);
+                    let _ = writeln!(
+                        out,
+                        "{{ const uint _w = {word_idx}; {name}[_w] = uint({u64_val}); {name}[_w + 1u] = uint({u64_val} >> 32ul); }}"
+                    );
+                }
+                _ => {
+                    return Err(format!(
+                        "unsupported local frame store type {ty:?} in MSL kernel"
+                    ));
+                }
+            }
+        }
+        Op::Load { ty, address } => {
+            let r = inst.results[0];
+            if let Some(MslVal::FrameAddr { name, byte_offset }) = vals.get(address).cloned() {
+                let word_idx = format!("(({byte_offset}) >> 2u)");
+                let (var_ty, load_expr) = match ty {
+                    Type::Float(FloatBits::F32) => {
+                        (MslTy::F32, format!("as_type<float>({name}[{word_idx}])"))
+                    }
+                    Type::Int(Bits::B32) => (MslTy::U32, format!("{name}[{word_idx}]")),
+                    Type::Int(Bits::B16) => (
+                        MslTy::U32,
+                        format!(
+                            "(({name}[{word_idx}] >> ((({byte_offset}) & 3u) * 8u)) & 0xffffu)"
+                        ),
+                    ),
+                    Type::Int(Bits::B8) => (
+                        MslTy::U32,
+                        format!("(({name}[{word_idx}] >> ((({byte_offset}) & 3u) * 8u)) & 0xffu)"),
+                    ),
+                    Type::Int(Bits::B64) => (
+                        MslTy::U64,
+                        format!(
+                            "(ulong({name}[{word_idx}]) | (ulong({name}[({word_idx}) + 1u]) << 32ul))"
+                        ),
+                    ),
+                    _ => {
+                        return Err(format!(
+                            "unsupported local frame load type {ty:?} in MSL kernel"
+                        ));
+                    }
+                };
+                let var = format!("v{}", r.0);
+                push_indent(out, indent);
+                let _ = writeln!(out, "const {} {var} = {load_expr};", var_ty.msl_name());
+                vals.insert(r, MslVal::Ssa(var, var_ty));
+                return Ok(());
+            }
             let (buf_idx, elem_idx_expr) = match vals.get(address) {
                 Some(MslVal::BufferBase(buf_idx)) => (*buf_idx, "0u".to_string()),
                 Some(MslVal::BufferAddr {
@@ -1815,6 +1948,8 @@ fn emit_scalar_inst(
                 ElementType::F32 => (MslTy::F32, format!("{buf_name}[{elem_idx_expr}]")),
                 ElementType::U32 => (MslTy::U32, format!("{buf_name}[{elem_idx_expr}]")),
                 ElementType::I32 => (MslTy::U32, format!("uint({buf_name}[{elem_idx_expr}])")),
+                ElementType::U64 => (MslTy::U64, format!("{buf_name}[{elem_idx_expr}]")),
+                ElementType::I64 => (MslTy::U64, format!("ulong({buf_name}[{elem_idx_expr}])")),
                 ElementType::F64 => {
                     return Err(
                         "f64 / double is not supported in Metal Shading Language compute kernels"
@@ -1826,6 +1961,34 @@ fn emit_scalar_inst(
             push_indent(out, indent);
             let _ = writeln!(out, "const {} {var} = {load_expr};", var_ty.msl_name());
             vals.insert(r, MslVal::Ssa(var, var_ty));
+        }
+        Op::Call { function, args }
+            if matches!(
+                *function,
+                GPU_INTRINSIC_EXP | GPU_INTRINSIC_LN | GPU_INTRINSIC_SIN | GPU_INTRINSIC_COS
+            ) =>
+        {
+            if args.is_empty() || inst.results.is_empty() {
+                return Err("malformed GPU math intrinsic call in MSL kernel".to_string());
+            }
+            let r = inst.results[0];
+            let dst_ty = scalar_to_msl_ty(func.types[r.0])?;
+            let (v_expr, _) = expect_ssa(vals, args[0])?;
+            let fn_name = match *function {
+                GPU_INTRINSIC_EXP => "exp",
+                GPU_INTRINSIC_LN => "log",
+                GPU_INTRINSIC_SIN => "sin",
+                GPU_INTRINSIC_COS => "cos",
+                _ => unreachable!(),
+            };
+            let var = format!("v{}", r.0);
+            push_indent(out, indent);
+            let _ = writeln!(
+                out,
+                "const {} {var} = {fn_name}({v_expr});",
+                dst_ty.msl_name()
+            );
+            vals.insert(r, MslVal::Ssa(var, dst_ty));
         }
         other => {
             return Err(format!(

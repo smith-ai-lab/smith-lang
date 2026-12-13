@@ -10,6 +10,7 @@ built:
   - "Metal Shading Language (MSL) compute kernel emission (`smith::emit_gpu_msl_kernels` / `bootstrap/src/target/msl.rs`) for elementwise, `threadgroup` tree-reduction (`sum`, `mean`), and matmul / dot-product contraction (`sum(for k { ... })`) `for` comprehensions inside `with device(gpu)` and `std.gpu.run`, executed via Metal (`MetalContext` and `MetalBuffer` in `bootstrap/src/target/metal.rs`, loading `Metal.framework` and `libobjc.A.dylib` on macOS) with `MTLResourceStorageModeShared` zero-copy unified memory and CPU fallback when no Metal device is present"
   - "Native executable GPU compute dispatch (`bootstrap/src/target/gpu_runtime.rs`, `bootstrap/src/scalar/gpu.rs`, and `smith run`) embedding SPIR-V/MSL kernels directly into executables and executing them on the GPU under `smith run` on Unix (macOS Metal, Linux Vulkan), keeping `std.gpu.Buffer[T]` resident in device memory across host loop iterations (`gpu.upload`, `gpu.run`, `gpu.download`), while standalone `smith build` binaries, `smith test`, Windows, and machines without a GPU driver fall back cleanly to compiled native CPU loops"
   - "`std.gpu` persistent device buffers: `gpu.Buffer[T]` (`without Copy`), `gpu.upload`, `gpu.run`, and `gpu.download`"
+  - "Full device-legal GPU lowering across `with device(gpu)`, `std.gpu.run`, and `std.gpu.run_f16` — propagating through called functions, structs, `loop`s, `if`/`match`, reductions, tiled contractions, local arrays, transcendental math (`exp`, `ln`, `sin`, `cos`), and `HalfBuffer` (`f16`) — to both SPIR-V 1.3 and MSL, with any non-lowerable GPU construct rejected as a compile error rather than silently emitting CPU-only code"
 ---
 
 # Devices
@@ -42,7 +43,7 @@ fn train_on_gpu[n: Nat](
 
 ## What the scope may hold
 
-Code inside the scope must have no `Alloc` or I/O effects, no recursion other than a [tail call](recursion.md), and only fixed-size data. Anything else is a compile error that names the reason.
+Code inside the scope must have no `Alloc` or I/O effects, no recursion other than a [tail call](recursion.md), and only fixed-size data. Anything else — and any expression or called function inside `with device(gpu)`, `gpu.run`, or `gpu.run_f16` that cannot be compiled to GPU code (MSL and SPIR-V) — is always a compile error that names the reason, never silently emitting CPU-only code.
 
 - An `Alloc` or I/O effect is refused: "`with device(gpu)` allows no effects, and `print` needs the `Console` effect". `print` carries `Console`, which is I/O.
 

@@ -49,7 +49,9 @@ Vector arithmetic uses the standard [operator traits](../language/operators.md):
 
 `Buffer[T]` holds a fixed-size value of type `T` in device memory. It has [`without Copy`](../language/without.md), so device allocations are never duplicated implicitly. `upload` moves a value into GPU memory, `run` executes a device kernel over buffers in place, and `download` reads a buffer back to host memory, as [Persistent device buffers](../language/devices.md#persistent-device-buffers) describes.
 
-`HalfBuffer[T]` (`without Copy`) stores float data in IEEE 754 binary16 (`f16`, 2 bytes per element) to halve memory bandwidth while accumulating compute in `f32`. `upload_f16` packs an `[n]f32` array into a `HalfBuffer[[n]u16]`, `run_f16` executes a compute step in `f32` and writes the updated buffer back in half precision, and `download_f16` unpacks it back to `[n]f32`. `f32_to_f16` and `f16_to_f32` convert individual values between `f32` and binary16 bit patterns (`u16`).
+`HalfBuffer[T]` (`without Copy`) stores float data in IEEE 754 binary16 (`f16`, 2 bytes per element) to halve memory bandwidth while accumulating compute in `f32`. `upload_f16` packs an `[n]f32` array into a `HalfBuffer[[n]u16]`, `run_f16` executes a compute step in `f32` (dispatching `half`/`f16` tiled GEMM kernels with `f32` accumulation) and writes the updated buffer back in half precision, and `download_f16` unpacks it back to `[n]f32`. `f32_to_f16` and `f16_to_f32` convert individual values between `f32` and binary16 bit patterns (`u16`).
+
+Code inside `gpu.run` and `gpu.run_f16` follows the same [device rules](../language/devices.md#what-the-scope-may-hold) as `with device(gpu)`: GPU lowering propagates into called functions, and any expression or callee that cannot be compiled to GPU code (MSL and SPIR-V) is always a compile error naming the unsupported construct, never silently emitting CPU-only code.
 
 ## Tiled matrix multiplication
 

@@ -561,6 +561,18 @@ impl<'a> Lowering<'a> {
             };
             return (element.clone(), self.load(out, address, &home.scalars));
         }
+        if self.in_gpu_kernel
+            && let Some(path) = super::for_arrays::field_access_path(of)
+            && let Some(home) = out.field_homes.get(&path).cloned()
+        {
+            let array = self.typed.type_of(of, env);
+            let (element, _) = array.elements().expect("checked");
+            let address = match self.constant_index(&array, index, env) {
+                Some(at) => out.moved(home.frame, at as u64 * home.stride),
+                None => self.element_address(out, home.frame, home.stride, (&array, index), env),
+            };
+            return (element.clone(), self.load(out, address, &home.scalars));
+        }
         let (raw_ty, values) = self.expr(out, of, env);
         let (secret_struct, array) = match raw_ty {
             Ty::Struct(s, mut args)

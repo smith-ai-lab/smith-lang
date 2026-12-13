@@ -126,6 +126,7 @@ const STORAGE_INPUT: u32 = 1;
 const STORAGE_UNIFORM: u32 = 2;
 const STORAGE_OUTPUT: u32 = 3;
 const STORAGE_WORKGROUP: u32 = 4;
+const STORAGE_FUNCTION: u32 = 7;
 const STORAGE_STORAGE_BUFFER: u32 = 12;
 
 const DEC_BLOCK: u32 = 2;
@@ -151,8 +152,19 @@ const GLSL_ROUND_EVEN: u32 = 2;
 const GLSL_TRUNC: u32 = 3;
 const GLSL_FLOOR: u32 = 8;
 const GLSL_CEIL: u32 = 9;
+const GLSL_SIN: u32 = 13;
+const GLSL_COS: u32 = 14;
+const GLSL_EXP: u32 = 27;
+const GLSL_LOG: u32 = 28;
 const GLSL_SQRT: u32 = 31;
 const GLSL_FMA: u32 = 50;
+
+/// Sentinel function IDs used in finalized GPU kernel/shader IR for native
+/// GPU transcendental math instructions (`exp`, `ln`, `sin`, `cos`).
+pub const GPU_INTRINSIC_EXP: usize = usize::MAX;
+pub const GPU_INTRINSIC_LN: usize = usize::MAX - 1;
+pub const GPU_INTRINSIC_SIN: usize = usize::MAX - 2;
+pub const GPU_INTRINSIC_COS: usize = usize::MAX - 3;
 
 /// Default compute workgroup size along X.
 pub const DEFAULT_LOCAL_SIZE: u32 = 64;
@@ -168,6 +180,8 @@ pub enum ElementType {
     F64,
     I32,
     U32,
+    I64,
+    U64,
 }
 
 impl ElementType {
@@ -176,7 +190,7 @@ impl ElementType {
         match self {
             ElementType::F16 => 2,
             ElementType::F32 | ElementType::I32 | ElementType::U32 => 4,
-            ElementType::F64 => 8,
+            ElementType::F64 | ElementType::I64 | ElementType::U64 => 8,
         }
     }
 
@@ -186,6 +200,7 @@ impl ElementType {
             ElementType::F16 | ElementType::F32 => Type::Float(FloatBits::F32),
             ElementType::F64 => Type::Float(FloatBits::F64),
             ElementType::I32 | ElementType::U32 => Type::Int(Bits::B32),
+            ElementType::I64 | ElementType::U64 => Type::Int(Bits::B64),
         }
     }
 
@@ -510,6 +525,9 @@ enum SpirvTy {
     PtrStorageElem(ElementType),
     PtrWorkgroupArray(ElementType, u32),
     PtrWorkgroupElem(ElementType),
+    FnArrayU32(u32),
+    PtrFnArrayU32(u32),
+    PtrFnU32,
     FnVoid,
 }
 
@@ -537,6 +555,12 @@ enum MappedVal {
         /// Optional known element index `u32` ID (avoids dividing by stride).
         elem_index: Option<u32>,
     },
+    /// A thread-private `StorageClass::Function` `[words]u32` local frame variable.
+    FrameAddr {
+        var_id: u32,
+        /// SPIR-V `u32` ID of the byte offset from frame base.
+        byte_offset: u32,
+    },
 }
 
 struct Emitter {
@@ -558,6 +582,7 @@ struct Emitter {
     cap_f16: bool,
     cap_f64: bool,
     cap_i64: bool,
+    frame_vars: HashMap<Value, u32>,
 }
 
 impl Emitter {
@@ -580,6 +605,26 @@ impl Emitter {
             cap_f16: false,
             cap_f64: false,
             cap_i64: false,
+            frame_vars: HashMap::new(),
+        }
+    }
+
+    /// Declares `StorageClass::Function` `OpVariable` arrays for every `Op::Frame`
+    /// in `func` at the top of the entry basic block (as required by SPIR-V 1.3).
+    fn declare_function_frames(&mut self, fn_body: &mut Vec<u32>, func: &Function) {
+        self.frame_vars.clear();
+        for blk in &func.blocks {
+            for inst in &blk.instructions {
+                if let Op::Frame { bytes } = inst.op
+                    && let Some(&r) = inst.results.first()
+                {
+                    let words = (bytes as u32).div_ceil(4).max(1);
+                    let ptr_ty = self.ty(SpirvTy::PtrFnArrayU32(words));
+                    let var_id = self.fresh();
+                    Self::emit_inst(fn_body, OP_VARIABLE, &[ptr_ty, var_id, STORAGE_FUNCTION]);
+                    self.frame_vars.insert(r, var_id);
+                }
+            }
         }
     }
 
@@ -865,6 +910,37 @@ impl Emitter {
                 );
                 id
             }
+            SpirvTy::FnArrayU32(len) => {
+                let u32_id = self.ty(SpirvTy::U32);
+                let len_id = self.const_u32(len);
+                let id = self.fresh();
+                Self::emit_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_ARRAY,
+                    &[id, u32_id, len_id],
+                );
+                id
+            }
+            SpirvTy::PtrFnArrayU32(len) => {
+                let base = self.ty(SpirvTy::FnArrayU32(len));
+                let id = self.fresh();
+                Self::emit_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_POINTER,
+                    &[id, STORAGE_FUNCTION, base],
+                );
+                id
+            }
+            SpirvTy::PtrFnU32 => {
+                let base = self.ty(SpirvTy::U32);
+                let id = self.fresh();
+                Self::emit_inst(
+                    &mut self.types_consts_globals,
+                    OP_TYPE_POINTER,
+                    &[id, STORAGE_FUNCTION, base],
+                );
+                id
+            }
             SpirvTy::FnVoid => {
                 let void_id = self.ty(SpirvTy::Void);
                 let id = self.fresh();
@@ -959,6 +1035,7 @@ impl Emitter {
             ElementType::F64 => self.const_f64(0.0f64.to_bits()),
             ElementType::I32 => self.const_i32(0),
             ElementType::U32 => self.const_u32(0),
+            ElementType::I64 | ElementType::U64 => self.const_u64(0),
         }
     }
 
@@ -1009,6 +1086,7 @@ fn elem_spirv_ty(et: ElementType) -> SpirvTy {
         ElementType::F64 => SpirvTy::F64,
         ElementType::I32 => SpirvTy::I32,
         ElementType::U32 => SpirvTy::U32,
+        ElementType::I64 | ElementType::U64 => SpirvTy::U64,
     }
 }
 
@@ -1737,6 +1815,7 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledKernel, String> {
     );
     let entry_label = e.fresh();
     Emitter::emit_inst(&mut fn_body, OP_LABEL, &[entry_label]);
+    e.declare_function_frames(&mut fn_body, &spec.body);
 
     // Load GlobalInvocationID.x (or LocalInvocationID.x for reduction).
     let id_ptr = e.fresh();
@@ -2019,11 +2098,12 @@ pub fn emit_kernel(spec: &KernelSpec) -> Result<CompiledKernel, String> {
                 ElementType::F64 => e.const_f64((spec.total_elements as f64).to_bits()),
                 ElementType::I32 => e.const_i32(spec.total_elements as i32),
                 ElementType::U32 => e.const_u32(spec.total_elements),
+                ElementType::I64 | ElementType::U64 => e.const_u64(u64::from(spec.total_elements)),
             };
             let div_op = match acc_elem {
                 ElementType::F16 | ElementType::F32 | ElementType::F64 => OP_F_DIV,
-                ElementType::I32 => OP_S_DIV,
-                ElementType::U32 => OP_U_DIV,
+                ElementType::I32 | ElementType::I64 => OP_S_DIV,
+                ElementType::U32 | ElementType::U64 => OP_U_DIV,
             };
             let divided = e.fresh();
             Emitter::emit_inst(
@@ -3465,6 +3545,33 @@ fn emit_scalar_inst(
                         );
                         return Ok(());
                     }
+                    (
+                        Some(MappedVal::FrameAddr {
+                            var_id,
+                            byte_offset,
+                        }),
+                        Some(MappedVal::Ssa(off_id, off_ty)),
+                    )
+                    | (
+                        Some(MappedVal::Ssa(off_id, off_ty)),
+                        Some(MappedVal::FrameAddr {
+                            var_id,
+                            byte_offset,
+                        }),
+                    ) => {
+                        let off_u32 = ensure_u32(e, out, off_id, off_ty);
+                        let u32_ty = e.ty(SpirvTy::U32);
+                        let sum = e.fresh();
+                        Emitter::emit_inst(out, OP_I_ADD, &[u32_ty, sum, byte_offset, off_u32]);
+                        vals.insert(
+                            r,
+                            MappedVal::FrameAddr {
+                                var_id,
+                                byte_offset: sum,
+                            },
+                        );
+                        return Ok(());
+                    }
                     _ => return Err("unsupported address arithmetic in SPIR-V kernel".to_string()),
                 }
             }
@@ -3867,8 +3974,213 @@ fn emit_scalar_inst(
             Emitter::emit_inst(out, OP_SELECT, &[ty_id, res, cond_bool, t_val, o_val]);
             vals.insert(r, MappedVal::Ssa(res, dst_sty));
         }
-        Op::Load { address, .. } => {
+        Op::Frame { .. } => {
             let r = inst.results[0];
+            let Some(&var_id) = e.frame_vars.get(&r) else {
+                return Err("undeclared local frame variable in SPIR-V kernel".to_string());
+            };
+            let c0 = e.const_u32(0);
+            vals.insert(
+                r,
+                MappedVal::FrameAddr {
+                    var_id,
+                    byte_offset: c0,
+                },
+            );
+        }
+        Op::Store { ty, address, value } => {
+            let Some(MappedVal::FrameAddr {
+                var_id,
+                byte_offset,
+            }) = vals.get(address).copied()
+            else {
+                return Err("store to non-frame address in SPIR-V kernel".to_string());
+            };
+            let (vid, vty) = expect_ssa(vals, *value)?;
+            let u32_ty = e.ty(SpirvTy::U32);
+            let ptr_fn_u32 = e.ty(SpirvTy::PtrFnU32);
+            let c2 = e.const_u32(2);
+            let word_idx = e.fresh();
+            Emitter::emit_inst(
+                out,
+                OP_SHIFT_RIGHT_LOGICAL,
+                &[u32_ty, word_idx, byte_offset, c2],
+            );
+            match ty {
+                Type::Float(FloatBits::F32) => {
+                    let f_val = ensure_int_matching(e, out, vid, vty, SpirvTy::F32);
+                    let bits = e.fresh();
+                    Emitter::emit_inst(out, OP_BITCAST, &[u32_ty, bits, f_val]);
+                    let ptr = e.fresh();
+                    Emitter::emit_inst(out, OP_ACCESS_CHAIN, &[ptr_fn_u32, ptr, var_id, word_idx]);
+                    Emitter::emit_inst(out, OP_STORE, &[ptr, bits]);
+                }
+                Type::Int(Bits::B32) => {
+                    let u_val = ensure_u32(e, out, vid, vty);
+                    let ptr = e.fresh();
+                    Emitter::emit_inst(out, OP_ACCESS_CHAIN, &[ptr_fn_u32, ptr, var_id, word_idx]);
+                    Emitter::emit_inst(out, OP_STORE, &[ptr, u_val]);
+                }
+                Type::Int(Bits::B16 | Bits::B8) => {
+                    let mask_val = if matches!(ty, Type::Int(Bits::B16)) {
+                        0xffffu32
+                    } else {
+                        0xffu32
+                    };
+                    let u_val = ensure_u32(e, out, vid, vty);
+                    let c3 = e.const_u32(3);
+                    let c8 = e.const_u32(8);
+                    let c_mask = e.const_u32(mask_val);
+                    let c_all = e.const_u32(u32::MAX);
+                    let lane = e.fresh();
+                    Emitter::emit_inst(out, OP_BITWISE_AND, &[u32_ty, lane, byte_offset, c3]);
+                    let sh = e.fresh();
+                    Emitter::emit_inst(out, OP_I_MUL, &[u32_ty, sh, lane, c8]);
+                    let sh_mask = e.fresh();
+                    Emitter::emit_inst(out, OP_SHIFT_LEFT_LOGICAL, &[u32_ty, sh_mask, c_mask, sh]);
+                    let inv_mask = e.fresh();
+                    Emitter::emit_inst(out, OP_BITWISE_XOR, &[u32_ty, inv_mask, sh_mask, c_all]);
+                    let ptr = e.fresh();
+                    Emitter::emit_inst(out, OP_ACCESS_CHAIN, &[ptr_fn_u32, ptr, var_id, word_idx]);
+                    let old_w = e.fresh();
+                    Emitter::emit_inst(out, OP_LOAD, &[u32_ty, old_w, ptr]);
+                    let cleared = e.fresh();
+                    Emitter::emit_inst(out, OP_BITWISE_AND, &[u32_ty, cleared, old_w, inv_mask]);
+                    let masked_v = e.fresh();
+                    Emitter::emit_inst(out, OP_BITWISE_AND, &[u32_ty, masked_v, u_val, c_mask]);
+                    let shifted_v = e.fresh();
+                    Emitter::emit_inst(
+                        out,
+                        OP_SHIFT_LEFT_LOGICAL,
+                        &[u32_ty, shifted_v, masked_v, sh],
+                    );
+                    let merged = e.fresh();
+                    Emitter::emit_inst(out, OP_BITWISE_OR, &[u32_ty, merged, cleared, shifted_v]);
+                    Emitter::emit_inst(out, OP_STORE, &[ptr, merged]);
+                }
+                Type::Int(Bits::B64) => {
+                    let u64_ty = e.ty(SpirvTy::U64);
+                    let u64_val = ensure_int_matching(e, out, vid, vty, SpirvTy::U64);
+                    let lo = e.fresh();
+                    Emitter::emit_inst(out, OP_U_CONVERT, &[u32_ty, lo, u64_val]);
+                    let c32_64 = e.const_u64(32);
+                    let hi64 = e.fresh();
+                    Emitter::emit_inst(
+                        out,
+                        OP_SHIFT_RIGHT_LOGICAL,
+                        &[u64_ty, hi64, u64_val, c32_64],
+                    );
+                    let hi = e.fresh();
+                    Emitter::emit_inst(out, OP_U_CONVERT, &[u32_ty, hi, hi64]);
+                    let ptr0 = e.fresh();
+                    Emitter::emit_inst(out, OP_ACCESS_CHAIN, &[ptr_fn_u32, ptr0, var_id, word_idx]);
+                    Emitter::emit_inst(out, OP_STORE, &[ptr0, lo]);
+                    let c1 = e.const_u32(1);
+                    let word_idx1 = e.fresh();
+                    Emitter::emit_inst(out, OP_I_ADD, &[u32_ty, word_idx1, word_idx, c1]);
+                    let ptr1 = e.fresh();
+                    Emitter::emit_inst(
+                        out,
+                        OP_ACCESS_CHAIN,
+                        &[ptr_fn_u32, ptr1, var_id, word_idx1],
+                    );
+                    Emitter::emit_inst(out, OP_STORE, &[ptr1, hi]);
+                }
+                _ => {
+                    return Err(format!(
+                        "unsupported local frame store type {ty:?} in SPIR-V kernel"
+                    ));
+                }
+            }
+        }
+        Op::Load { ty, address } => {
+            let r = inst.results[0];
+            if let Some(MappedVal::FrameAddr {
+                var_id,
+                byte_offset,
+            }) = vals.get(address).copied()
+            {
+                let u32_ty = e.ty(SpirvTy::U32);
+                let ptr_fn_u32 = e.ty(SpirvTy::PtrFnU32);
+                let c2 = e.const_u32(2);
+                let word_idx = e.fresh();
+                Emitter::emit_inst(
+                    out,
+                    OP_SHIFT_RIGHT_LOGICAL,
+                    &[u32_ty, word_idx, byte_offset, c2],
+                );
+                let ptr0 = e.fresh();
+                Emitter::emit_inst(out, OP_ACCESS_CHAIN, &[ptr_fn_u32, ptr0, var_id, word_idx]);
+                let raw0 = e.fresh();
+                Emitter::emit_inst(out, OP_LOAD, &[u32_ty, raw0, ptr0]);
+                let mapped = match ty {
+                    Type::Float(FloatBits::F32) => {
+                        let f32_ty = e.ty(SpirvTy::F32);
+                        let fv = e.fresh();
+                        Emitter::emit_inst(out, OP_BITCAST, &[f32_ty, fv, raw0]);
+                        MappedVal::Ssa(fv, SpirvTy::F32)
+                    }
+                    Type::Int(Bits::B32) => MappedVal::Ssa(raw0, SpirvTy::U32),
+                    Type::Int(Bits::B16 | Bits::B8) => {
+                        let mask_val = if matches!(ty, Type::Int(Bits::B16)) {
+                            0xffffu32
+                        } else {
+                            0xffu32
+                        };
+                        let c3 = e.const_u32(3);
+                        let c8 = e.const_u32(8);
+                        let c_mask = e.const_u32(mask_val);
+                        let lane = e.fresh();
+                        Emitter::emit_inst(out, OP_BITWISE_AND, &[u32_ty, lane, byte_offset, c3]);
+                        let sh = e.fresh();
+                        Emitter::emit_inst(out, OP_I_MUL, &[u32_ty, sh, lane, c8]);
+                        let shifted = e.fresh();
+                        Emitter::emit_inst(
+                            out,
+                            OP_SHIFT_RIGHT_LOGICAL,
+                            &[u32_ty, shifted, raw0, sh],
+                        );
+                        let masked = e.fresh();
+                        Emitter::emit_inst(out, OP_BITWISE_AND, &[u32_ty, masked, shifted, c_mask]);
+                        MappedVal::Ssa(masked, SpirvTy::U32)
+                    }
+                    Type::Int(Bits::B64) => {
+                        let u64_ty = e.ty(SpirvTy::U64);
+                        let c1 = e.const_u32(1);
+                        let word_idx1 = e.fresh();
+                        Emitter::emit_inst(out, OP_I_ADD, &[u32_ty, word_idx1, word_idx, c1]);
+                        let ptr1 = e.fresh();
+                        Emitter::emit_inst(
+                            out,
+                            OP_ACCESS_CHAIN,
+                            &[ptr_fn_u32, ptr1, var_id, word_idx1],
+                        );
+                        let raw1 = e.fresh();
+                        Emitter::emit_inst(out, OP_LOAD, &[u32_ty, raw1, ptr1]);
+                        let lo64 = e.fresh();
+                        Emitter::emit_inst(out, OP_U_CONVERT, &[u64_ty, lo64, raw0]);
+                        let hi64 = e.fresh();
+                        Emitter::emit_inst(out, OP_U_CONVERT, &[u64_ty, hi64, raw1]);
+                        let c32_64 = e.const_u64(32);
+                        let hi_sh = e.fresh();
+                        Emitter::emit_inst(
+                            out,
+                            OP_SHIFT_LEFT_LOGICAL,
+                            &[u64_ty, hi_sh, hi64, c32_64],
+                        );
+                        let combined = e.fresh();
+                        Emitter::emit_inst(out, OP_BITWISE_OR, &[u64_ty, combined, lo64, hi_sh]);
+                        MappedVal::Ssa(combined, SpirvTy::U64)
+                    }
+                    _ => {
+                        return Err(format!(
+                            "unsupported local frame load type {ty:?} in SPIR-V kernel"
+                        ));
+                    }
+                };
+                vals.insert(r, mapped);
+                return Ok(());
+            }
             let (buf_idx, elem_idx_id) = match vals.get(address).copied() {
                 Some(MappedVal::BufferBase(buf_idx)) => (buf_idx, e.const_u32(0)),
                 Some(MappedVal::BufferAddr {
@@ -3927,6 +4239,31 @@ fn emit_scalar_inst(
                 MappedVal::Ssa(loaded, loaded_sty)
             };
             vals.insert(r, mapped);
+        }
+        Op::Call { function, args }
+            if matches!(
+                *function,
+                GPU_INTRINSIC_EXP | GPU_INTRINSIC_LN | GPU_INTRINSIC_SIN | GPU_INTRINSIC_COS
+            ) =>
+        {
+            if args.is_empty() || inst.results.is_empty() {
+                return Err("malformed GPU math intrinsic call in SPIR-V kernel".to_string());
+            }
+            let r = inst.results[0];
+            let dst_sty = scalar_to_spirv_ty(func.types[r.0])?;
+            let ty_id = e.ty(dst_sty);
+            let glsl = e.ensure_glsl();
+            let (vid, _) = expect_ssa(vals, args[0])?;
+            let ext_op = match *function {
+                GPU_INTRINSIC_EXP => GLSL_EXP,
+                GPU_INTRINSIC_LN => GLSL_LOG,
+                GPU_INTRINSIC_SIN => GLSL_SIN,
+                GPU_INTRINSIC_COS => GLSL_COS,
+                _ => unreachable!(),
+            };
+            let res = e.fresh();
+            Emitter::emit_inst(out, OP_EXT_INST, &[ty_id, res, glsl, ext_op, vid]);
+            vals.insert(r, MappedVal::Ssa(res, dst_sty));
         }
         other => {
             return Err(format!(
