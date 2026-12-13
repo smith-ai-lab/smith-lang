@@ -424,6 +424,12 @@ impl Int {
     pub(super) fn max(self) -> i128 {
         self.max
     }
+
+    /// How much greater the greatest value of the type is than `i128::MAX`,
+    /// which is `0` when `max` fits in `i128`.
+    pub(super) fn above(self) -> u128 {
+        self.above
+    }
 }
 
 /// Whether `expr`, a number with `magnitude`, is a character outside ASCII.
@@ -1754,7 +1760,7 @@ impl<'a> Checker<'a> {
         let ty = tys[0].clone();
         match call.callee.as_str() {
             "__equal" | "__fits_add" | "__fits_sub" | "__fits_mul" | "__fits_div"
-            | "__fits_rem" | "__secret_is_zero" => defs.bool_ty(),
+            | "__fits_rem" | "__secret_is_zero" | "__is_nan" => defs.bool_ty(),
             "__secret_select" => tys.get(1).cloned().unwrap_or(Ty::Unknown),
             "__compare" => Ty::Enum(defs.order, Vec::new()),
             "__decimal" | "__float_text" => {

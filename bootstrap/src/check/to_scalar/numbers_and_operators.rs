@@ -1144,6 +1144,9 @@ impl<'a> Lowering<'a> {
         if float && call.callee == "__sqrt" {
             return (typed.type_of(expr, env), vec![out.float_sqrt(args[0])]);
         }
+        if float && call.callee == "__is_nan" {
+            return (typed.type_of(expr, env), vec![out.float_is_nan(args[0])]);
+        }
         if float {
             let mode = match call.callee.as_str() {
                 "__floor" => Some(form::Rounding::Floor),

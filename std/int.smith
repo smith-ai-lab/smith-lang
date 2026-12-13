@@ -54,6 +54,58 @@ pub fn clamp[A, B](x: A) -> B {
   __clamp(x)
 }
 
+pub fn min_value[T]() -> T
+  requires Bounded[T]
+{
+  Bounded[T].min_value()
+}
+
+pub fn max_value[T]() -> T
+  requires Bounded[T]
+{
+  Bounded[T].max_value()
+}
+
+pub fn checked_add[T](a: T, b: T) -> Option[T]
+  requires Wrapping[T]
+{
+  if __fits_add(a, b) {
+    .some(__wrapping_add(a, b))
+  } else {
+    .none
+  }
+}
+
+pub fn checked_sub[T](a: T, b: T) -> Option[T]
+  requires Wrapping[T]
+{
+  if __fits_sub(a, b) {
+    .some(__wrapping_sub(a, b))
+  } else {
+    .none
+  }
+}
+
+pub fn checked_mul[T](a: T, b: T) -> Option[T]
+  requires Wrapping[T]
+{
+  if __fits_mul(a, b) {
+    .some(__wrapping_mul(a, b))
+  } else {
+    .none
+  }
+}
+
+pub fn checked_div[T](a: T, b: T) -> Option[T]
+  requires Wrapping[T]
+{
+  if __fits_div(a, b) {
+    .some(__wrapping_div(a, b))
+  } else {
+    .none
+  }
+}
+
 pub fn wrapping_shift_left[T](a: T, by: Byte) -> T
   requires Wrapping[T]
 {

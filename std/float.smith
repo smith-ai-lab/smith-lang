@@ -1,9 +1,263 @@
 use std.int (Abs)
+use std.list (freeze, push)
+use std.text (from_utf8)
 
 pub fn abs[T, R](x: T) -> R
   requires Abs[T, R]
 {
   Abs[T, R].abs(x)
+}
+
+pub fn is_nan[T](a: T) -> bool {
+  __is_nan(a)
+}
+
+pub fn is_finite[T](x: T) -> bool
+  requires Float[T]
+  requires Ord[T]
+  requires Bounded[T]
+  requires Copy[T]
+  requires Discard[T]
+{
+  x >= Bounded[T].min_value() and x <= Bounded[T].max_value()
+}
+
+pub fn clamp[T](x: T, lo: T, hi: T) -> T
+  requires Float[T]
+  requires Ord[T]
+  requires Copy[T]
+{
+  if __is_nan(x) {
+    x
+  } else if x < lo {
+    lo
+  } else if x > hi {
+    hi
+  } else {
+    x
+  }
+}
+
+fn zero_fixed(digits: Nat) -> str <Alloc> {
+  mut buf: List[Byte] = [48]
+  if digits > 0 {
+    push(mut buf, 46)
+    loop _ in 0..digits {
+      push(mut buf, 48)
+    }
+  }
+  match from_utf8(freeze(take buf)) {
+    .ok(s) { s }
+    .err(_) { "" }
+  }
+}
+
+fn fixed_from_text(raw: str, digits: Nat) -> str <Alloc> {
+  bytes = raw.bytes
+  mut start: Nat = 0
+  mut negative = false
+  if bytes.size > 0 and bytes[0] == 45 {
+    negative = true
+    start = 1
+  }
+  mut sig: List[Byte] = []
+  mut seen_dot = false
+  mut frac_count: -1000000..1000001 = 0
+  mut exp_start: Nat = bytes.size
+  loop j in start..bytes.size {
+    b = bytes[j]
+    if b == 46 {
+      seen_dot = true
+    } else if b == 101 or b == 69 {
+      exp_start = j + 1
+      break
+    } else if b >= 48 and b <= 57 {
+      if sig.size > 0 or b != 48 {
+        push(mut sig, b)
+      } else if seen_dot {
+        if frac_count > -1000000 {
+          frac_count = frac_count - 1
+        }
+      }
+      if not seen_dot and sig.size > 0 {
+        if frac_count < 1000000 {
+          frac_count = frac_count + 1
+        }
+      }
+    }
+  }
+  mut exp_val: -1000000..1000001 = 0
+  if exp_start < bytes.size {
+    mut exp_neg = false
+    mut k = exp_start
+    if bytes[k] == 45 {
+      exp_neg = true
+      k = k + 1
+    } else if bytes[k] == 43 {
+      k = k + 1
+    }
+    mut exp_mag: 0..1000001 = 0
+    loop m in k..bytes.size {
+      b = bytes[m]
+      if b >= 48 and b <= 57 {
+        if exp_mag < 100000 {
+          exp_mag = exp_mag * 10 + (b - 48)
+        }
+      }
+    }
+    exp_val = if exp_neg { -exp_mag } else { exp_mag }
+  }
+  mut exp: -3000000..3000001 = frac_count + exp_val
+  d_int: 0..1000001 = if digits > 1000000 { 1000000 } else { digits }
+  keep_i = exp + d_int
+  if sig.size == 0 or keep_i < 0 {
+    return zero_fixed(digits)
+  }
+  keep: Nat = keep_i
+  mut kept: List[Byte] = []
+  if keep < sig.size {
+    next_digit = sig[keep]
+    mut has_rest = false
+    loop r in keep + 1..sig.size {
+      if sig[r] != 48 {
+        has_rest = true
+        break
+      }
+    }
+    mut round_up = false
+    if next_digit > 53 {
+      round_up = true
+    } else if next_digit == 53 {
+      if has_rest {
+        round_up = true
+      } else if keep > 0 {
+        last_b = sig[keep - 1]
+        if last_b >= 48 {
+          last_d = last_b - 48
+          if last_d % 2 == 1 {
+            round_up = true
+          }
+        }
+      }
+    }
+    if round_up {
+      mut carry_at: Int = -1
+      loop idx in 0..keep {
+        if sig[idx] != 57 {
+          carry_at = idx
+        }
+      }
+      if carry_at < 0 {
+        push(mut kept, 49)
+        loop _ in 0..keep {
+          push(mut kept, 48)
+        }
+        if exp < 3000000 {
+          exp = exp + 1
+        }
+      } else {
+        c: Nat = carry_at
+        loop idx in 0..keep {
+          if idx < c {
+            push(mut kept, sig[idx])
+          } else if idx == c {
+            d = sig[idx]
+            if d < 57 {
+              push(mut kept, d + 1)
+            } else {
+              push(mut kept, 48)
+            }
+          } else {
+            push(mut kept, 48)
+          }
+        }
+      }
+    } else {
+      loop idx in 0..keep {
+        push(mut kept, sig[idx])
+      }
+    }
+  } else {
+    kept = sig
+  }
+  mut all_zero = true
+  loop idx in 0..kept.size {
+    if kept[idx] != 48 {
+      all_zero = false
+      break
+    }
+  }
+  if all_zero {
+    return zero_fixed(digits)
+  }
+  mut buf: List[Byte] = []
+  if negative {
+    push(mut buf, 45)
+  }
+  if exp <= 0 {
+    push(mut buf, 48)
+  } else {
+    int_len: Nat = exp
+    loop idx in 0..int_len {
+      if idx < kept.size {
+        push(mut buf, kept[idx])
+      } else {
+        push(mut buf, 48)
+      }
+    }
+  }
+  if digits > 0 {
+    push(mut buf, 46)
+    if exp < 0 {
+      lead_zeros: Nat = -exp
+      mut emitted: Nat = 0
+      loop _ in 0..lead_zeros {
+        if emitted < digits {
+          push(mut buf, 48)
+          emitted = emitted + 1
+        }
+      }
+      loop idx in 0..kept.size {
+        if emitted < digits {
+          push(mut buf, kept[idx])
+          emitted = emitted + 1
+        }
+      }
+      if emitted < digits {
+        loop _ in emitted..digits {
+          push(mut buf, 48)
+        }
+      }
+    } else {
+      int_len: Nat = exp
+      loop emitted in 0..digits {
+        if int_len < kept.size and emitted < kept.size - int_len {
+          push(mut buf, kept[int_len + emitted])
+        } else {
+          push(mut buf, 48)
+        }
+      }
+    }
+  }
+  match from_utf8(freeze(take buf)) {
+    .ok(s) { s }
+    .err(_) { "" }
+  }
+}
+
+pub fn fixed[T](x: T, digits: Nat) -> str <Alloc>
+  requires Float[T]
+  requires Ord[T]
+  requires Bounded[T]
+  requires Fmt[T]
+  requires Copy[T]
+  requires Discard[T]
+{
+  raw = Fmt.fmt(x)
+  if not is_finite(x) {
+    return raw
+  }
+  fixed_from_text(raw, digits)
 }
 
 pub fn sqrt[T](a: T) -> T {

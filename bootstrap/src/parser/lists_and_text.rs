@@ -121,11 +121,28 @@ impl Parser<'_> {
 
     /// The rest of `of[a..b]`, `of[..b]`, or `of[a..]`, from the `..`.
     fn piece(&mut self, of: Expr, from: Option<Expr>, at: Pos) -> Result<Expr, Error> {
+        let op_pos = self.pos();
         self.bump();
         let to = match self.tok() {
             Tok::Punct("]") => None,
             _ => Some(Box::new(self.expr()?)),
         };
+        if let (Some(from_expr), Some(to_expr)) = (&from, &to)
+            && self.tok() == &Tok::Punct(",")
+        {
+            let range = range_expr(from_expr.clone(), (**to_expr).clone(), op_pos);
+            let mut items = vec![range];
+            while self.tok() == &Tok::Punct(",") {
+                self.bump();
+                items.push(self.expr()?);
+            }
+            self.expect_punct("]", "`]`")?;
+            return Ok(Expr::Index {
+                of: Box::new(of),
+                index: Box::new(Expr::Tuple { pos: at, items }),
+                pos: at,
+            });
+        }
         self.expect_punct("]", "`]`")?;
         Ok(Expr::Slice {
             of: Box::new(of),
@@ -134,4 +151,29 @@ impl Parser<'_> {
             pos: at,
         })
     }
+}
+
+pub(super) fn range_expr(start: Expr, end: Expr, op_pos: Pos) -> Expr {
+    let pos = start.pos();
+    let arg = |name: &str, value| Arg {
+        name: Some((name.to_string(), op_pos)),
+        value,
+        after: false,
+        mutable: None,
+        given_back: false,
+        keeps: false,
+        take: None,
+        written: false,
+        piped: None,
+    };
+    Expr::Call(Call {
+        through: None,
+        type_args: Vec::new(),
+        qualifier: None,
+        callee: "Range".to_string(),
+        pos,
+        name_pos: op_pos,
+        args: vec![arg("start", start), arg("end", end)],
+        end: op_pos,
+    })
 }

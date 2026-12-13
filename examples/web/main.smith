@@ -1,6 +1,7 @@
 use std.fs (Fs)
 use std.html (Html, a, article, body, h1, h2, head, html, li, link, p, render, text, title, ul)
 use std.http (BadRequest, Http, NotFound, at, get, listen, post, routes)
+use std.int (max_value)
 use std.mcp (mcp, tool)
 use std.net (Net)
 use std.sql
@@ -57,7 +58,7 @@ pub fn add_note(
   existing = list_notes()
   mut next_id: Int = 1
   loop n in existing {
-    if n.id >= next_id and n.id < 9223372036854775807 {
+    if n.id >= next_id and n.id < max_value() {
       next_id = n.id + 1
     }
   }

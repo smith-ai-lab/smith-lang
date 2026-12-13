@@ -1628,6 +1628,7 @@ struct Defs<'a> {
     convert: usize,
     bits: usize,
     wrapping: usize,
+    bounded: usize,
     /// The prelude's `Function`, which every function with a name is given.
     function: usize,
     /// The standard library's `Serialize` and `Writer`, which `std.serialize`
@@ -4596,6 +4597,7 @@ fn build_defs<'a>(
         convert: prelude_item(file, Kind::Trait, "Convert"),
         bits: try_prelude_trait(file, "Bits").unwrap_or(usize::MAX),
         wrapping: try_prelude_trait(file, "Wrapping").unwrap_or(usize::MAX),
+        bounded: prelude_item(file, Kind::Trait, "Bounded"),
         function: prelude_item(file, Kind::Trait, "Function"),
         serialize: library_item(file, items, "std.serialize", Kind::Trait, "Serialize"),
         writer: library_item(file, items, "std.serialize", Kind::Trait, "Writer"),

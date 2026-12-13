@@ -9,11 +9,12 @@ built:
   - "`ln` of an `f32` and an `f64`, correctly rounded, on every target and in the evaluator, by one exact path in the same 256-bit fixed point, the only path; measured at about 6.1 microseconds a call on x86-64 Linux, about 870 times the 7 nanoseconds of the host's `ln`, and a fast path that gives the same bits is still to be built"
   - "`sin` and `cos` of an `f32` and an `f64`, correctly rounded for a float of any size, on every target and in the evaluator, by one exact path in the same 256-bit fixed point, the only path; measured at about 7 microseconds a call on x86-64 Linux, about 430 times the 16 nanoseconds of the host's `sin` and about 650 times the 11 of its `cos`, and a fast path that gives the same bits is still to be built"
   - "`floor`, `ceil`, `trunc`, and `round` of an `f32` and an `f64`, on every target and in the evaluator, each as one instruction of the form that each chip has: `roundss` or `roundsd` on x86-64, `frintm`, `frintp`, `frintz`, and `frintn` on arm64, and `floor`, `ceil`, `trunc`, and `nearest` in WebAssembly"
+  - "`is_nan`, `is_finite`, `clamp`, and `fixed` for both `f32` and `f64`"
 ---
 
 # Float functions
 
-The module `std.float` holds `sqrt`, `exp`, `ln`, `sin`, and `cos`, and the four functions that round a float.
+The module `std.float` holds `sqrt`, `exp`, `ln`, `sin`, and `cos`, the four functions that round a float, and helpers for classifying, clamping, and formatting floats.
 
 ## Roots, powers of e, logarithms, and angles
 
@@ -52,6 +53,10 @@ fn whole_below(x: f64) -> f64 { floor(x) }
 | Name | Gives |
 | --- | --- |
 | `abs` | The absolute value of any type with [`Abs`](int.md#absolute-value-with-abs-and-abs) (`f32`, `f64`, and signed integers `i8`..`i64`); gives `0.0` for `-0.0` and `nan` for `nan` |
+| `is_nan(x)` | `true` when `x` (`f32` or `f64`) is `nan`, and `false` otherwise |
+| `is_finite(x)` | `true` when `x` (`f32` or `f64`) is neither `nan` nor `inf`/`-inf`, and `false` otherwise |
+| `clamp(x, lo, hi)` | `lo` when `x < lo`, `hi` when `x > hi`, and `x` otherwise (preserving `nan`) |
+| `fixed(x, digits)` | A `str <Alloc>` formatting `x` (`f32` or `f64`) with `digits` decimal places (ties to even), or `"nan"`, `"inf"`, `"-inf"` for non-finite values |
 | `floor` | The greatest whole number that is not above the float |
 | `ceil` | The least whole number that is not below the float |
 | `trunc` | The float with its fraction left off, which is the whole number next to it towards zero |

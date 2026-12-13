@@ -29,6 +29,9 @@ impl<'a> Lowering<'a> {
     /// values differ, as `ordered` says.
     pub(super) fn given(&mut self, k: usize, fi: usize, given: &[Ty]) -> form::Function {
         let defs = self.typed.defs;
+        if k == defs.bounded {
+            return self.bounded_of(fi, &given[0]);
+        }
         if k == defs.function {
             return self.function_of(fi, &given[0]);
         }
@@ -73,6 +76,70 @@ impl<'a> Lowering<'a> {
             (vec![same], self.scalars(&defs.bool_ty()))
         };
         out.blocks[out.current].end = form::End::Return(result);
+        form::Function {
+            types: out.types,
+            results,
+            blocks: out.blocks,
+            cold: false,
+            name: String::new(),
+        }
+    }
+
+    /// The function `fi` of `Bounded` given to a non-empty integer range or
+    /// float type: `min_value` (`fi == 0`) gives its least value, and
+    /// `max_value` (`fi == 1`) gives its greatest value.
+    fn bounded_of(&mut self, fi: usize, ty: &Ty) -> form::Function {
+        let mut out = Out::new();
+        let results = self.scalars(ty);
+        let values = match ty {
+            Ty::Int(t) => {
+                if fi == 0 {
+                    let min = t.min();
+                    if t.wide() {
+                        vec![
+                            out.int(form::Bits::B64, min),
+                            out.int(form::Bits::B64, min >> 64),
+                        ]
+                    } else {
+                        vec![out.int(bits_of(*t), min)]
+                    }
+                } else if t.above() > 0 {
+                    let raw = (t.max() as u128) + t.above();
+                    vec![
+                        out.int(form::Bits::B64, raw as u64 as i128),
+                        out.int(form::Bits::B64, (raw >> 64) as u64 as i128),
+                    ]
+                } else {
+                    let max = t.max();
+                    if t.wide() {
+                        vec![
+                            out.int(form::Bits::B64, max),
+                            out.int(form::Bits::B64, max >> 64),
+                        ]
+                    } else {
+                        vec![out.int(bits_of(*t), max)]
+                    }
+                }
+            }
+            Ty::Float(Float::F32) => {
+                let bits = if fi == 0 {
+                    f32::MIN.to_bits()
+                } else {
+                    f32::MAX.to_bits()
+                };
+                vec![out.float(float_bits(Float::F32), u64::from(bits))]
+            }
+            Ty::Float(Float::F64) => {
+                let bits = if fi == 0 {
+                    f64::MIN.to_bits()
+                } else {
+                    f64::MAX.to_bits()
+                };
+                vec![out.float(float_bits(Float::F64), bits)]
+            }
+            _ => unreachable!("`Bounded` is given only to non-empty ranges and floats"),
+        };
+        out.blocks[out.current].end = form::End::Return(values);
         form::Function {
             types: out.types,
             results,
