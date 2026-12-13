@@ -232,16 +232,19 @@ fn written_uses(uses: std::collections::BTreeMap<String, std::collections::BTree
 /// The program with the `use` lines that it needs: those it starts with, and
 /// those for the names of the standard library it writes and does not import.
 pub fn with_header(program: String) -> String {
-    let mut uses = needed(&program);
+    let mut existing: Vec<(String, String)> = Vec::new();
     let mut rest = program.as_str();
     while let Some(line) = rest.strip_prefix("use ") {
         let end = line.find('\n').unwrap_or(line.len());
         let (module, names) = line[..end].split_once(" (").expect("a use of names");
-        let held = uses.entry(module.to_string()).or_default();
         for name in names.trim_end_matches(')').split(", ") {
-            held.insert(name.to_string());
+            existing.push((module.to_string(), name.to_string()));
         }
         rest = line[(end + 1).min(line.len())..].trim_start_matches('\n');
+    }
+    let mut uses = needed(rest);
+    for (module, name) in existing {
+        uses.entry(module).or_default().insert(name);
     }
     written_uses(uses) + rest
 }

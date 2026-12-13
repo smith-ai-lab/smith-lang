@@ -1,6 +1,5 @@
 use std.int (Abs)
 use std.list (freeze, push)
-use std.text (from_utf8)
 
 pub fn abs[T, R](x: T) -> R
   requires Abs[T, R]
@@ -46,7 +45,7 @@ fn zero_fixed(digits: Nat) -> str <Alloc> {
       push(mut buf, 48)
     }
   }
-  match from_utf8(freeze(take buf)) {
+  match __utf8(freeze(take buf)) {
     .ok(s) { s }
     .err(_) { "" }
   }
@@ -239,7 +238,7 @@ fn fixed_from_text(raw: str, digits: Nat) -> str <Alloc> {
       }
     }
   }
-  match from_utf8(freeze(take buf)) {
+  match __utf8(freeze(take buf)) {
     .ok(s) { s }
     .err(_) { "" }
   }
