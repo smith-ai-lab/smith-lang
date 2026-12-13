@@ -80,6 +80,14 @@ pub const ONCE: &[Test] = &[
         "a_use_may_write_the_numbers_before_those_with_a_default_and_no_fewer",
         a_use_may_write_the_numbers_before_those_with_a_default_and_no_fewer,
     ),
+    (
+        "nat_arithmetic_in_generic_struct_fields_and_array_dims",
+        nat_arithmetic_in_generic_struct_fields_and_array_dims,
+    ),
+    (
+        "nat_arithmetic_invalid_derived_dimensions_are_refused",
+        nat_arithmetic_invalid_derived_dimensions_are_refused,
+    ),
 ];
 
 /// A number a parameter may be: the least and the greatest as often as another.
@@ -416,4 +424,114 @@ fn a_use_may_write_the_numbers_before_those_with_a_default_and_no_fewer() {
             assert!(!compiles(&source), "for\n{source}");
         }
     });
+}
+
+/// Compile-time `Nat` arithmetic (`+`, `-`, `*`, `/`, `%`, parentheses) works
+/// in generic struct field type arguments, array/matrix dimensions, and
+/// generic function signatures, return types, and bodies.
+fn nat_arithmetic_in_generic_struct_fields_and_array_dims() {
+    let source = with_header(
+        r#"struct Proj[i: Nat, o: Nat] {
+  w: [o, i]f32
+  b: [o]f32
+}
+
+struct MiniAttn[d: Nat, h: Nat, kvh: Nat] {
+  wq: Proj[d, d]
+  wk: Proj[d, kvh * (d / h)]
+  rem: [d % h + 1]f32
+  double_bias: [d * 2 - 2]f32
+}
+
+struct PatchGrid[h: Nat, w: Nat, p: Nat] {
+  tiles: [h / p, w / p]f32
+  flat: Proj[p, (h / p) * (w / p)]
+}
+
+fn make_kv[d: Pos, h: Pos, kvh: Pos]() -> Proj[d, kvh * (d / h)] {
+  w: [kvh * (d / h), d]f32 = for r, c { float(r + c) }
+  b: [kvh * (d / h)]f32 = for r { float(r) }
+  Proj(w: w, b: b)
+}
+
+fn read_kv_dim[d: Pos, h: Pos, kvh: Pos](a: MiniAttn[d, h, kvh]) -> f32 {
+  k: Proj[d, kvh * (d / h)] = a.wk
+  k.w[kvh * (d / h) - 1, d - 1] + a.rem[0] + a.double_bias[d * 2 - 3]
+}
+
+fn main() <Console, Alloc> {
+  kv = make_kv[6, 3, 2]()
+  a: MiniAttn[6, 3, 2] = MiniAttn(
+    wq: Proj(w: for r, c { 1.0 }, b: for r { 0.0 }),
+    wk: kv,
+    rem: [2.0],
+    double_bias: for i { 3.0 },
+  )
+  g: PatchGrid[4, 6, 2] = PatchGrid(
+    tiles: for r, c { float(r * 10 + c) },
+    flat: Proj(w: for r, c { 1.0 }, b: for r { 0.5 }),
+  )
+  print("{read_kv_dim(a)} {g.tiles[1, 2]} {g.flat.b[5]}")
+}
+"#
+        .to_string(),
+    );
+    // kv has o = 2 * (6 / 3) = 4, i = 6 -> kv.w[3, 5] = 8.0; rem[0] = 2.0; double_bias[9] = 3.0 -> 13.0
+    // g.tiles has shape [2, 3] -> tiles[1, 2] = 12.0; g.flat has o = 2 * 3 = 6 -> flat.b[5] = 0.5
+    assert_eq!(stdout(&source), "13.0 12.0 0.5\n", "for\n{source}");
+}
+
+/// Invalid derived `Nat` dimensions (division or remainder by zero, subtraction
+/// underflow / negative result, zero for a `Pos` parameter, and overflow) are
+/// refused at compile time with clear diagnostics.
+fn nat_arithmetic_invalid_derived_dimensions_are_refused() {
+    let cases = [
+        (
+            "struct Inner[n: Nat] { x: 0..n }\nstruct Bad[d: Nat, h: Nat] { f: Inner[d / h] }\nfn g(b: Bad[4, 0]) -> Bad[4, 0] { b }\nfn main() {}\n",
+            "division by zero",
+        ),
+        (
+            "struct Inner[n: Nat] { x: 0..n }\nstruct Bad[d: Nat, h: Nat] { f: Inner[d % h] }\nfn g(b: Bad[4, 0]) -> Bad[4, 0] { b }\nfn main() {}\n",
+            "remainder by zero",
+        ),
+        (
+            "struct Inner[n: Nat] { x: 0..n }\nstruct Bad[a: Nat, b: Nat] { f: Inner[a - b] }\nfn g(x: Bad[2, 5]) -> Bad[2, 5] { x }\nfn main() {}\n",
+            "below zero",
+        ),
+        (
+            "struct Inner[n: Nat] { x: 0..n }\nfn g(x: Inner[-(1 + 2)]) -> Inner[1] { Inner(x: 0) }\nfn main() {}\n",
+            "below zero",
+        ),
+        (
+            "struct PosInner[n: Pos] { x: 0..n }\nstruct Bad[a: Nat, b: Nat] { f: PosInner[a / b] }\nfn g(x: Bad[1, 2]) -> Bad[1, 2] { x }\nfn main() {}\n",
+            "not a `Pos`",
+        ),
+        (
+            "struct PosInner[n: Pos] { x: 0..n }\nstruct Bad[a: Nat, b: Nat] { f: PosInner[a - b] }\nfn g(x: Bad[3, 3]) -> Bad[3, 3] { x }\nfn main() {}\n",
+            "not a `Pos`",
+        ),
+        (
+            "struct Inner[n: Nat] { x: 0..n }\nfn g(x: Inner[10000000000 * 10000000000]) -> Inner[1] { Inner(x: 0) }\nfn main() {}\n",
+            "does not fit a `Nat`",
+        ),
+        (
+            "fn g(x: [4 / 0]f32) -> f32 { 0.0 }\nfn main() {}\n",
+            "division by zero",
+        ),
+        (
+            "fn g(x: [4 % 0]f32) -> f32 { 0.0 }\nfn main() {}\n",
+            "remainder by zero",
+        ),
+        (
+            "fn g(x: [1 - 2]f32) -> f32 { 0.0 }\nfn main() {}\n",
+            "below zero",
+        ),
+    ];
+    for (source, expected) in cases {
+        let errors = check(source.as_bytes()).expect_err(source);
+        assert!(
+            errors.iter().any(|e| e.message.contains(expected)),
+            "expected diagnostic containing `{expected}`, got {errors:?}\nfor:\n{source}"
+        );
+    }
 }

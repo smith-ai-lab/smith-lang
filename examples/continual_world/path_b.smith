@@ -24,7 +24,7 @@ pub struct PathBHead {
 pub struct PathB {
   pub encoder: Encoder
   pub in_proj: Linear[4, 2]
-  pub attn: Attention[2, 1, 1, 2]
+  pub attn: Attention[2, 1, 1]
   pub ffn: SwiGLU[2, 2]
   pub norm_out: RMSNorm[2]
   pub slow: PathBHead
@@ -61,7 +61,7 @@ pub fn path_b_init(key: take Key) -> PathB {
 
   enc = encoder_init(take k_enc)
   in_proj: Linear[4, 2] = init_linear(take k_in)
-  attn_layer: Attention[2, 1, 1, 2] = attention_init(take k_attn)
+  attn_layer: Attention[2, 1, 1] = attention_init(take k_attn)
   ffn_layer: SwiGLU[2, 2] = swiglu_init(take k_ffn)
   head_layer: Linear[2, 2] = init_linear(take k_head)
   mem: memory.Titans[4, 2] = memory.titans(take k_mem)

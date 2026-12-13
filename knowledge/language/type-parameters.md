@@ -103,7 +103,7 @@ struct Bad[A = str, B] {
 
 This is refused, as `B` has no default and comes after `A`, which has one.
 
-A whole number parameter has a default in the same way, as [Inference](inference.md#a-whole-number-a-call-leaves-out) says.
+A whole number parameter has a default in the same way, as [Inference](inference.md#a-whole-number-a-call-leaves-out) says, and a field's type may compute a whole-number type argument from a struct's parameters with `+`, `-`, `*`, `/`, `%`, and parentheses, as [A struct that takes a whole number](structs.md#a-struct-that-takes-a-whole-number) says.
 
 ## The forms
 

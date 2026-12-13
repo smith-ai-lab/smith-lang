@@ -1881,7 +1881,7 @@ impl Parser<'_> {
                     Tok::Punct(p @ ("]" | ",")) if depth == 0 => break *p,
                     Tok::Punct("(") => depth += 1,
                     Tok::Punct(")") if depth > 0 => depth -= 1,
-                    Tok::Number(_) | Tok::Punct("+" | "-" | "*") => {}
+                    Tok::Number(_) | Tok::Punct("+" | "-" | "*" | "/" | "%") => {}
                     _ => return Ok(None),
                 }
                 parts.push(t);
@@ -2924,16 +2924,41 @@ fn size_sum(parts: &[&Tok], at: &mut usize) -> Result<i128, Option<String>> {
 
 fn size_product(parts: &[&Tok], at: &mut usize) -> Result<i128, Option<String>> {
     let mut value = size_atom(parts, at)?;
-    while let Some(Tok::Punct("*")) = parts.get(*at) {
+    while let Some(Tok::Punct(op @ ("*" | "/" | "%"))) = parts.get(*at) {
         *at += 1;
         let next = size_atom(parts, at)?;
-        value = value.checked_mul(next).ok_or_else(too_great)?;
+        value = match *op {
+            "*" => value.checked_mul(next).ok_or_else(too_great)?,
+            "/" => {
+                if next == 0 {
+                    return Err(Some(format!(
+                        "division by zero in the size `{}`",
+                        written_size(parts)
+                    )));
+                }
+                value.checked_div(next).ok_or_else(too_great)?
+            }
+            _ => {
+                if next == 0 {
+                    return Err(Some(format!(
+                        "remainder by zero in the size `{}`",
+                        written_size(parts)
+                    )));
+                }
+                value.checked_rem(next).ok_or_else(too_great)?
+            }
+        };
     }
     Ok(value)
 }
 
 fn size_atom(parts: &[&Tok], at: &mut usize) -> Result<i128, Option<String>> {
     match parts.get(*at) {
+        Some(Tok::Punct("-")) => {
+            *at += 1;
+            let value = size_atom(parts, at)?;
+            value.checked_neg().ok_or_else(too_great)
+        }
         Some(Tok::Number(text)) => {
             *at += 1;
             let digits = text.replace('_', "");
