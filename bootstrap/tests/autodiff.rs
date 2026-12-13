@@ -1206,7 +1206,7 @@ use std.random (seeded, split)
 
 struct FullBlock {
   norm: RMSNorm[16]
-  attn: Attention[16, 2, 2, 16]
+  attn: Attention[16, 2, 2]
   ffn: SwiGLU[16, 32]
   mem: Titans[16, 16]
 }

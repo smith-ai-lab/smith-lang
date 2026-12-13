@@ -6,7 +6,7 @@ status: built
 built:
   - "`rope` rotary positional embeddings over `[t, dh]f32`, `[t, h, dh]f32`, and `[b, t, h, dh]f32` with compile-time even head-dimension checking"
   - "`sdpa` scaled dot-product attention (`softmax((q @ k^T) / sqrt(dh) + mask) @ v`) with max-subtraction and exact zero causal masking"
-  - "`Attention[d, h, kvh, kvd]`, `attention_init`, and `apply` supporting MHA (`h == kvh`) and GQA (`h % kvh == 0`) with RoPE, differentiable under `std.autodiff`, runnable inside `with device(gpu)`, and checkpointable through `std.safetensors`"
+  - "`Attention[d, h, kvh]`, `attention_init`, and `apply` supporting MHA (`h == kvh`) and GQA (`h % kvh == 0`) with RoPE, differentiable under `std.autodiff`, runnable inside `with device(gpu)`, and checkpointable through `std.safetensors`"
 ---
 
 # Attention
@@ -29,7 +29,7 @@ Because each pair undergoes an orthogonal 2D rotation, `rope` preserves vector L
 
 ## Multi-head and grouped-query attention (`Attention`)
 
-`Attention[d, h, kvh, kvd]` holds four [`Linear`](nn.md) projections: `wq: Linear[d, d]`, `wk: Linear[d, kvd]`, `wv: Linear[d, kvd]`, and `wo: Linear[d, d]`. For standard multi-head attention (`h == kvh`), `kvd == d` (`Attention[d, h, h, d]`). For grouped-query attention (`h % kvh == 0`), `kvd == kvh * (d / h)` (`Attention[d, h, kvh, kvd]`).
+`Attention[d, h, kvh]` holds four [`Linear`](nn.md) projections: `wq: Linear[d, d]`, `wk: Linear[d, kvh * (d / h)]`, `wv: Linear[d, kvh * (d / h)]`, and `wo: Linear[d, d]`. For standard multi-head attention (`h == kvh`), `wk` and `wv` project to `d` (`Attention[d, h, h]`). For grouped-query attention (`h % kvh == 0`), they project to `kvh * (d / h)` (`Attention[d, h, kvh]`).
 
 `attention_init(take key)` initializes all four projections deterministically with Xavier/Glorot normal weights and zero biases. `apply(layer, x, causal, rope_base)` projects `x: [t, d]f32` into Q, K, and V, reshapes into heads, applies `rope` to Q and K when `d / h` is even, maps each query head `hi` to key/value head `hi / (h / kvh)`, runs scaled dot-product attention, concatenates heads, and projects through `wo`.
 
@@ -37,11 +37,11 @@ Because each pair undergoes an orthogonal 2D rotation, `rope` preserves vector L
 use std.nn.attention (Attention, apply, attention_init)
 use std.random (seeded)
 
-fn forward(layer: Attention[8, 4, 2, 4], x: [3, 8]f32) -> [3, 8]f32 {
+fn forward(layer: Attention[8, 4, 2], x: [3, 8]f32) -> [3, 8]f32 {
   apply(layer, x, causal: true)
 }
 
-fn make_layer() -> Attention[8, 4, 2, 4] {
+fn make_layer() -> Attention[8, 4, 2] {
   attention_init(seeded(42))
 }
 ```
@@ -50,8 +50,8 @@ fn make_layer() -> Attention[8, 4, 2, 4] {
 
 | Name | Signature | Gives |
 | --- | --- | --- |
-| `Attention` | `struct Attention[d: Nat, h: Nat, kvh: Nat, kvd: Nat] { pub wq: Linear[d, d], pub wk: Linear[d, kvd], pub wv: Linear[d, kvd], pub wo: Linear[d, d] }` | Fixed-size MHA / GQA self-attention layer |
-| `attention_init` | `fn attention_init[d: Pos, h: Pos, kvh: Pos, kvd: Pos](key: take Key) -> Attention[d, h, kvh, kvd]` | Deterministic Xavier normal initialization with zero biases |
+| `Attention` | `struct Attention[d: Nat, h: Nat, kvh: Nat] { pub wq: Linear[d, d], pub wk: Linear[d, kvh * (d / h)], pub wv: Linear[d, kvh * (d / h)], pub wo: Linear[d, d] }` | Fixed-size MHA / GQA self-attention layer |
+| `attention_init` | `fn attention_init[d: Pos, h: Pos, kvh: Pos](key: take Key) -> Attention[d, h, kvh]` | Deterministic Xavier normal initialization with zero biases |
 | `rope` | `fn rope[X](x: Code[X], base: f32 = 10000.0) -> Code[X]` | Rotary positional embeddings over `[t, dh]f32`, `[t, h, dh]f32`, or `[b, t, h, dh]f32` |
 | `sdpa` | `fn sdpa[tq: Pos, tk: Pos, dh: Pos, dv: Pos](q: [tq, dh]f32, k: [tk, dh]f32, v: [tk, dv]f32, causal: bool = false) -> [tq, dv]f32` | Numerically stable scaled dot-product attention with optional causal masking |
-| `apply` | `fn apply[t: Pos, d: Pos, h: Pos, kvh: Pos, kvd: Pos](layer: Attention[d, h, kvh, kvd], x: [t, d]f32, causal: bool = false, rope_base: f32 = 10000.0) -> [t, d]f32` | Multi-head / grouped-query self-attention with RoPE and SDPA |
+| `apply` | `fn apply[t: Pos, d: Pos, h: Pos, kvh: Pos](layer: Attention[d, h, kvh], x: [t, d]f32, causal: bool = false, rope_base: f32 = 10000.0) -> [t, d]f32` | Multi-head / grouped-query self-attention with RoPE and SDPA |

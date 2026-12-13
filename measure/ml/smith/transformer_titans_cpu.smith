@@ -14,7 +14,7 @@ use std.time (Time, between, milliseconds, now)
 
 struct Block {
   norm1: RMSNorm[8]
-  attn: Attention[8, 2, 2, 8]
+  attn: Attention[8, 2, 2]
   norm2: RMSNorm[8]
   ffn: SwiGLU[8, 16]
 }

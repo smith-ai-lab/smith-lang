@@ -5,22 +5,22 @@ use std.nn (Linear, init_linear_xavier)
 use std.random (Key, split)
 
 // Multi-head / grouped-query self-attention layer with projections
-// `wq: Linear[d, d]`, `wk: Linear[d, kvd]`, `wv: Linear[d, kvd]`, and
-// `wo: Linear[d, d]`.
-// For standard MHA (`h == kvh`), `kvd == d` (`Attention[d, h, h, d]`).
-// For GQA (`h % kvh == 0`), `kvd == kvh * (d / h)` (`Attention[d, h, kvh, kvd]`).
-pub struct Attention[d: Nat, h: Nat, kvh: Nat, kvd: Nat] {
+// `wq: Linear[d, d]`, `wk: Linear[d, kvh * (d / h)]`,
+// `wv: Linear[d, kvh * (d / h)]`, and `wo: Linear[d, d]`.
+// For standard MHA (`h == kvh`), `wk` and `wv` project to `d` (`Attention[d, h, h]`).
+// For GQA (`h % kvh == 0`), `wk` and `wv` project to `kvh * (d / h)` (`Attention[d, h, kvh]`).
+pub struct Attention[d: Nat, h: Nat, kvh: Nat] {
   pub wq: Linear[d, d]
-  pub wk: Linear[d, kvd]
-  pub wv: Linear[d, kvd]
+  pub wk: Linear[d, kvh * (d / h)]
+  pub wv: Linear[d, kvh * (d / h)]
   pub wo: Linear[d, d]
 }
 
-// Deterministically initializes an `Attention[d, h, kvh, kvd]` layer with
+// Deterministically initializes an `Attention[d, h, kvh]` layer with
 // Xavier/Glorot normal weights and zero biases.
-pub fn attention_init[d: Pos, h: Pos, kvh: Pos, kvd: Pos](
+pub fn attention_init[d: Pos, h: Pos, kvh: Pos](
   key: take Key,
-) -> Attention[d, h, kvh, kvd] {
+) -> Attention[d, h, kvh] {
   (k1, k_rest1) = split(take key)
   (k2, k_rest2) = split(take k_rest1)
   (k3, k4) = split(take k_rest2)
@@ -254,20 +254,19 @@ fn attend_gqa[t: Pos, d: Pos, h: Pos, kvd: Pos](
   }
 }
 
-// Applies multi-head or grouped-query self-attention `Attention[d, h, kvh, kvd]`
+// Applies multi-head or grouped-query self-attention `Attention[d, h, kvh]`
 // to an input sequence `x: [t, d]f32`, applying RoPE to Q and K when `d / h` is
 // even, mapping query head `hi` to KV head `hi / (h / kvh)`, computing scaled
 // dot-product attention (causal when `causal == true`), concatenating heads,
 // and projecting through `layer.wo`.
-pub fn apply[t: Pos, d: Pos, h: Pos, kvh: Pos, kvd: Pos](
-  layer: Attention[d, h, kvh, kvd],
+pub fn apply[t: Pos, d: Pos, h: Pos, kvh: Pos](
+  layer: Attention[d, h, kvh],
   x: [t, d]f32,
   causal: bool = false,
   rope_base: f32 = 10000.0,
 ) -> [t, d]f32
   requires d % h == 0
   requires h % kvh == 0
-  requires kvd * h == kvh * d
 {
   dh: 1..65536 = d / h
   group: 1..65536 = h / kvh
