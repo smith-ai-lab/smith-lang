@@ -1159,6 +1159,7 @@ fn main() <Console, Alloc> {
 /// to scalar-folding `Type::Address` as a float.
 fn gpu_kernel_reduction_on_non_homed_boxed_array_field() {
     let source = r#"use std.console (Console, print)
+use std.gpu
 
 struct Holder {
   arr: [32]f32
@@ -1169,7 +1170,8 @@ fn compute(h: Holder) -> [4]f32 <Gpu> {
   for k { sum(h.arr) + mean(h.arr) + float(k) }
 }
 
-fn main() <Gpu, Console, Alloc> {
+fn main() <Console, Alloc> {
+  with gpu.cpu()
   h = Holder(arr: for i { float(i) })
   res = compute(h)
   print("{res[0]} {res[3]}")

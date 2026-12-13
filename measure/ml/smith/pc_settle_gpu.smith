@@ -2,6 +2,7 @@
 // inside `with device(gpu)`.
 // Hierarchy: PcNet[64, 64, 32], max_steps=20, tol=0.0001.
 use std.console (Console, print)
+use std.gpu
 use std.nn.pc (PcNet, init_pc_net, init_state, settle_until, updates)
 use std.optim (sgd_step)
 use std.random (seeded)
@@ -36,7 +37,7 @@ fn pc_step_gpu(
   (next_model, settled.energy, settled.steps)
 }
 
-fn main() <Gpu, Console, Time, Alloc> {
+fn run_bench() -> (Nat, Nat, f32) <Gpu, Time> {
   mut model: PcNet[64, 64, 32] = init_pc_net(seeded(7))
 
   // Warmup
@@ -61,5 +62,17 @@ fn main() <Gpu, Console, Time, Alloc> {
     .some(d) { milliseconds(d) }
     .none { 0 }
   }
-  print("RESULT benchmark=pc_settle backend=smith_gpu steps={steps} elapsed_ms={elapsed_ms} flops_per_step=0 settle_iters={total_settle_iters} checksum={acc}")
+  (elapsed_ms, total_settle_iters, acc)
+}
+
+fn main() <Gpu, Console, Time, Alloc> {
+  has_gpu = gpu.available()
+  (elapsed_ms, total_settle_iters, acc) = if has_gpu {
+    run_bench()
+  } else {
+    with gpu.cpu()
+    run_bench()
+  }
+  backend = if has_gpu { "smith_gpu" } else { "smith_gpu_cpu" }
+  print("RESULT benchmark=pc_settle backend={backend} steps=50 elapsed_ms={elapsed_ms} flops_per_step=0 settle_iters={total_settle_iters} checksum={acc}")
 }

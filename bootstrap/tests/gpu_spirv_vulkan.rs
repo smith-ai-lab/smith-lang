@@ -206,7 +206,8 @@ fn train_logged(init: [4]f32, steps: Nat) -> [4]f32 <Gpu, Console, Alloc> {
   gpu.download(take weights)
 }
 
-fn main() <Gpu, Console, Alloc> {
+fn main() <Console, Alloc> {
+  with gpu.cpu()
   res = train_logged([4.0, 8.0, 12.0, 16.0], 2)
   print("{res[0]} {res[1]} {res[2]} {res[3]}")
 }
@@ -546,7 +547,9 @@ fn main() <Gpu> {
 
     // 2. `for` inside `with device(gpu)` capturing `bool` and struct fields now
     // compiles directly to a valid SPIR-V compute kernel (never silently skipped).
-    let bool_and_struct_capture = r#"struct Pair {
+    let bool_and_struct_capture = r#"use std.gpu
+
+struct Pair {
   a: f32
   b: f32
 }
@@ -557,7 +560,8 @@ fn capture_bool_and_struct(xs: [4]f32, flag: bool) -> [4]f32 <Gpu> {
   for i { if flag { xs[i] + p.a } else { xs[i] + p.b } }
 }
 
-fn main() <Gpu> {
+fn main() {
+  with gpu.cpu()
   _ = capture_bool_and_struct([1.0, 2.0, 3.0, 4.0], true)
 }
 "#;

@@ -1,7 +1,7 @@
 // Benchmark 1 (GPU f16): f16 storage (std.gpu.HalfBuffer) with f32 accumulation
 // GEMM [128, 128] @ [128, 128].
 use std.console (Console, print)
-use std.gpu (HalfBuffer, download_f16, run_f16, upload_f16)
+use std.gpu (HalfBuffer, available, cpu, download_f16, run_f16, upload_f16)
 use std.time (Time, between, milliseconds, now)
 
 fn gemm_step(a_flat: [16384]f32, b: [128, 128]f32) -> ([16384]f32, f32) {
@@ -11,7 +11,7 @@ fn gemm_step(a_flat: [16384]f32, b: [128, 128]f32) -> ([16384]f32, f32) {
   (out_flat, c[0, 0])
 }
 
-fn main() <Gpu, Console, Time, Alloc> {
+fn run_bench() -> (Nat, f32) <Gpu, Time> {
   a_init: [16384]f32 = for idx {
     i = idx / 128
     j = idx % 128
@@ -55,5 +55,17 @@ fn main() <Gpu, Console, Time, Alloc> {
     .some(d) { milliseconds(d) }
     .none { 0 }
   }
-  print("RESULT benchmark=gemm_f16 backend=smith_gpu steps={steps} elapsed_ms={elapsed_ms} flops_per_step=4194304 checksum={acc}")
+  (elapsed_ms, acc)
+}
+
+fn main() <Gpu, Console, Time, Alloc> {
+  has_gpu = available()
+  (elapsed_ms, acc) = if has_gpu {
+    run_bench()
+  } else {
+    with cpu()
+    run_bench()
+  }
+  backend = if has_gpu { "smith_gpu" } else { "smith_gpu_cpu" }
+  print("RESULT benchmark=gemm_f16 backend={backend} steps=20 elapsed_ms={elapsed_ms} flops_per_step=4194304 checksum={acc}")
 }

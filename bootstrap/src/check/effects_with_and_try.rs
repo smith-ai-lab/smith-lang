@@ -309,6 +309,14 @@ pub(super) fn is_arena_call(defs: &Defs, call: &Call) -> bool {
         && defs.function(call.name_pos, &call.callee).is_none()
 }
 
+/// Whether a call is of `Gpu`, the built-in device effect handled explicitly on
+/// the CPU by `std.gpu.cpu`.
+pub(super) fn is_gpu_cpu_call(defs: &Defs, call: &Call) -> bool {
+    written_name(&call.callee) == "Gpu"
+        && defs.effect_at(call.name_pos, &call.callee).is_none()
+        && defs.function(call.name_pos, &call.callee).is_none()
+}
+
 /// Whether a call is `device(gpu)` (from `with device(gpu)`), built into the
 /// compiler when no function, struct, effect, or trait method in scope shadows `device`.
 pub(super) fn is_device_call(defs: &Defs, call: &Call) -> bool {
@@ -347,6 +355,32 @@ pub(super) fn arena_signature() -> Signature {
         gives_held: Vec::new(),
         effects: Vec::new(),
         fn_effects: vec![vec![Effect::Named("Alloc".to_string())]],
+    }
+}
+
+/// The signature of a call of `Gpu`: the body to run on the CPU, which may
+/// carry `Gpu`, and gives what the call gives.
+pub(super) fn gpu_cpu_signature() -> Signature {
+    Signature {
+        written: Vec::new(),
+        scope: Scope {
+            names: vec!["T".to_string()],
+            invalid: vec![false],
+            copy: vec![false],
+            discard: vec![false],
+            ..Scope::default()
+        },
+        defaults: vec![false],
+        proofs: Vec::new(),
+        mutable: Vec::new(),
+        params: vec![("body".to_string(), Ty::Fn(vec![Ty::Param(0)]))],
+        param_defaults: vec![None],
+        named_from: None,
+        gives: Ty::Param(0),
+        gives_param: None,
+        gives_held: Vec::new(),
+        effects: Vec::new(),
+        fn_effects: vec![vec![Effect::Named("Gpu".to_string())]],
     }
 }
 
@@ -934,6 +968,21 @@ impl<'a> Checker<'a> {
             return self.unknown_call(body, call);
         }
         let signature = arena_signature();
+        let sol = self.arguments(body, call, &signature, false, None, None);
+        signature.gives.solved(&sol)
+    }
+
+    /// Checks a call of `Gpu`, which handles the `Gpu` effect explicitly on the CPU.
+    pub(super) fn gpu_cpu_call(&mut self, body: &mut Body<'a>, call: &Call) -> Ty {
+        if self.in_gpu > 0 {
+            self.errors.push(Error::new(
+                call.pos,
+                "`with device(gpu)` allows no effects or handlers, and `Gpu` handles an effect",
+            ));
+            self.refusals += 1;
+            return self.unknown_call(body, call);
+        }
+        let signature = gpu_cpu_signature();
         let sol = self.arguments(body, call, &signature, false, None, None);
         signature.gives.solved(&sol)
     }
@@ -1583,6 +1632,7 @@ fn expr_is_comptime_safe(defs: &Defs, expr: &Expr, visited: &mut Set<usize>) -> 
                 || is_ending_call(call, "__eprint")
                 || is_ending_call(call, "__end")
                 || is_arena_call(defs, call)
+                || is_gpu_cpu_call(defs, call)
                 || is_device_call(defs, call)
             {
                 return false;
@@ -2172,7 +2222,10 @@ impl<'a> Checker<'a> {
             let Expr::Call(call) = e else {
                 continue;
             };
-            if self.device_calls.contains(&addr(call)) || is_arena_call(defs, call) {
+            if self.device_calls.contains(&addr(call))
+                || is_arena_call(defs, call)
+                || is_gpu_cpu_call(defs, call)
+            {
                 continue;
             }
             if self.value_calls.contains(&addr(call)) {
@@ -2365,6 +2418,19 @@ impl<'a> Checker<'a> {
                             report_pos,
                             format!(
                                 "`with device(gpu)` allows no `Alloc` or arena, and {subj} opens an arena"
+                            ),
+                        ));
+                    }
+                    continue;
+                }
+                if is_gpu_cpu_call(defs, call) {
+                    if check_structural && !reported.handler {
+                        reported.handler = true;
+                        let subj = via(t);
+                        self.errors.push(Error::new(
+                            report_pos,
+                            format!(
+                                "`with device(gpu)` allows no effects or handlers, and {subj} handles `Gpu`"
                             ),
                         ));
                     }

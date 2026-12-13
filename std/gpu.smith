@@ -170,6 +170,19 @@ pub struct Buffer[T] {
 
 without Copy for Buffer
 
+// Handles `Gpu` explicitly on the CPU, running `with device(gpu)` and
+// `std.gpu` buffer operations on the host processor without requiring a GPU
+// device.
+pub fn cpu[T](body: fn() -> T <Gpu>) -> T {
+  Gpu(body: body)
+}
+
+// Reports whether a hardware GPU device (Metal on macOS, Vulkan on Linux and
+// Windows) is available on this machine.
+pub fn available() -> bool {
+  __gpu_available()
+}
+
 // Places a fixed-size value in GPU memory.
 pub fn upload[T](value: take T) -> Buffer[T] <Gpu> {
   with device(gpu)

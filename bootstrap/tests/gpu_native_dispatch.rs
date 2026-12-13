@@ -1,7 +1,6 @@
-//! End-to-end native GPU compute dispatch tests for `with device(gpu)` and
-//! persistent `std.gpu.Buffer[T]` across elementwise, reduction, matmul,
-//! matvec, and multi-step training loops — verifying both live GPU dispatch
-//! (Metal/Vulkan when available) and clean CPU fallback.
+//! End-to-end standalone native GPU compute dispatch tests for `with device(gpu)`,
+//! persistent `std.gpu.Buffer[T]`, `with gpu.cpu()`, `gpu.available()`, and loud
+//! failure on missing GPU devices.
 
 use smith::target::Target;
 use smith::{compile, lower, scalar};
@@ -30,7 +29,7 @@ pub const MACHINE: &[Test] = &[
     ),
 ];
 
-const NATIVE_GPU_TRAINING_SOURCE: &str = r#"use std.console (Console, print)
+const NATIVE_GPU_TRAINING_BODY: &str = r#"use std.console (Console, print)
 use std.gpu
 
 fn scale_gpu(xs: [4]f32) -> [4]f32 <Gpu> {
@@ -60,7 +59,7 @@ fn train_resident(init: [4]f32) -> ([4]f32, f32) <Gpu> {
   (gpu.download(take weights), last_loss)
 }
 
-fn main() <Gpu, Console, Alloc> {
+fn run_all() <Gpu, Console, Alloc> {
   xs: [4]f32 = [1.0, 2.0, 3.0, 4.0]
   scaled = scale_gpu(xs)
   w: [2, 3]f32 = [[1.0, 2.0, 3.0], [-1.0, 0.5, 2.0]]
@@ -123,7 +122,7 @@ fn gpu_run_host_index(init: [4]f32) -> ([4]f32, f32) <Gpu> {
   (gpu.download(take buf), first)
 }
 
-fn main() <Gpu, Console, Alloc> {
+fn run_regressions() <Gpu, Console, Alloc> {
   u8s: [4]u8 = [1, 2, 3, 4]
   u8_out = narrow_u8_gpu(u8s)
   i16s: [4]i16 = [10, 2, 0, -5]
@@ -136,6 +135,24 @@ fn main() <Gpu, Console, Alloc> {
   print("{s_sum}")
   print("{inc_w[0]} {inc_w[3]} {dbl_w[0]} {dbl_w[3]}")
   print("{idx_w[0]} {idx_w[3]} {first}")
+}
+
+fn main() <Gpu, Console, Alloc> {
+  if gpu.available() {
+    run_regressions()
+  } else {
+    with gpu.cpu()
+    run_regressions()
+  }
+}
+"#;
+
+const GPU_AVAILABLE_SOURCE: &str = r#"use std.console (Console, print)
+use std.gpu
+
+fn main() <Console, Alloc> {
+  avail = gpu.available()
+  print("{avail}")
 }
 "#;
 
@@ -166,15 +183,28 @@ fn assert_lines_close(got: &[Vec<f32>], expected: &[Vec<f32>], tol: f32, label: 
 }
 
 fn native_gpu_dispatch_compiles_for_all_targets_and_matches_cpu() {
-    let program = lower(NATIVE_GPU_TRAINING_SOURCE.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
-    assert!(program.uses_gpu(), "GPU program must report uses_gpu() == true");
+    let unhandled_src = format!(
+        "{NATIVE_GPU_TRAINING_BODY}\nfn main() <Gpu, Console, Alloc> {{\n  run_all()\n}}\n"
+    );
+    // Explicit `with gpu.cpu()` discharges `<Gpu>` so `main` needs no `<Gpu>`!
+    let cpu_handled_src = format!(
+        "{NATIVE_GPU_TRAINING_BODY}\nfn main() <Console, Alloc> {{\n  with gpu.cpu()\n  run_all()\n}}\n"
+    );
+
+    let unhandled = lower(unhandled_src.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(unhandled.uses_gpu(), "GPU program must report uses_gpu() == true");
 
     // Non-GPU program must report uses_gpu() == false.
     let plain = lower(b"fn main() {}\n").unwrap_or_else(|e| panic!("{e:?}"));
     assert!(!plain.uses_gpu(), "plain program must report uses_gpu() == false");
 
-    // Evaluator runs the CPU fallback cleanly and produces exact numerical results.
-    let eval_run = scalar::run(&program);
+    // Unhandled <Gpu> in evaluator (no hardware GPU) must fail loudly!
+    let fail_run = scalar::run(&unhandled);
+    assert_ne!(fail_run.status, 0, "unhandled <Gpu> without GPU must exit non-zero");
+
+    // Explicit `with gpu.cpu()` runs cleanly in evaluator and produces exact results.
+    let cpu_prog = lower(cpu_handled_src.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let eval_run = scalar::run(&cpu_prog);
     assert_eq!(eval_run.status, 0);
     let eval_out = String::from_utf8(eval_run.stdout).expect("UTF-8 stdout");
     let got = parse_f32_lines(&eval_out);
@@ -184,12 +214,21 @@ fn native_gpu_dispatch_compiles_for_all_targets_and_matches_cpu() {
         vec![-1.0, 7.0, -2.75, 3.0],
         vec![0.5, 2.0, 7.5],
     ];
-    assert_lines_close(&got, &expected, 1e-4, "evaluator cpu fallback");
+    assert_lines_close(&got, &expected, 1e-4, "evaluator explicit gpu.cpu()");
+
+    // `gpu.available()` returns false in evaluator without aborting.
+    let avail_prog = lower(GPU_AVAILABLE_SOURCE.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let avail_run = scalar::run(&avail_prog);
+    assert_eq!(avail_run.status, 0);
+    assert_eq!(
+        String::from_utf8(avail_run.stdout).expect("UTF-8").trim(),
+        "false"
+    );
 
     // Compiles to valid executables for every target in Target::ALL.
     let valid_headers: &[&[u8]] = &[b"\x7fELF", b"\xcf\xfa\xed\xfe", b"MZ", b"\0asm"];
     for &target in Target::ALL {
-        let bytes = compile(NATIVE_GPU_TRAINING_SOURCE.as_bytes(), target)
+        let bytes = compile(unhandled_src.as_bytes(), target)
             .unwrap_or_else(|e| panic!("failed to compile for {}: {e:?}", target.name()));
         assert!(
             valid_headers.iter().any(|h| bytes.starts_with(h)),
@@ -216,41 +255,13 @@ fn gpu_narrow_ints_in0_and_gpu_run_regressions() {
     assert_lines_close(&got, &expected, 1e-4, "gpu regressions evaluator");
 }
 
-#[cfg(unix)]
-fn run_with_live_gpu(
-    exe_path: &std::path::Path,
-) -> Option<(std::process::Output, smith::target::vulkan::TransferStats)> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::process::CommandExt;
-
-    let (client_sock, server_handle) = smith::target::gpu_runtime::try_start_unix()?;
-    let mut gpu_cmd = std::process::Command::new(exe_path);
-    gpu_cmd
-        .env("SMITH_GPU_FD", "1")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let from_fd = client_sock.as_raw_fd();
-    const GPU_AT: i32 = smith::target::gpu_runtime::GPU_FD;
-    const F_SETFD: i32 = 2;
-    unsafe extern "C" {
-        fn dup2(from: i32, to: i32) -> i32;
-        fn fcntl(fd: i32, command: i32, argument: i32) -> i32;
+fn write_exe(path: &std::path::Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).expect("write native executable");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod +x");
     }
-    unsafe {
-        gpu_cmd.pre_exec(move || {
-            if from_fd == GPU_AT {
-                fcntl(GPU_AT, F_SETFD, 0);
-            } else if dup2(from_fd, GPU_AT) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let child = gpu_cmd.spawn().expect("spawn native gpu executable");
-    drop(client_sock);
-    let gpu_out = child.wait_with_output().expect("wait native gpu executable");
-    let stats = server_handle.join().expect("join gpu server");
-    Some((gpu_out, stats))
 }
 
 fn native_executable_gpu_dispatch_and_cpu_fallback_parity() {
@@ -258,22 +269,34 @@ fn native_executable_gpu_dispatch_and_cpu_fallback_parity() {
         eprintln!("skipping native_executable_gpu_dispatch_and_cpu_fallback_parity: unknown host");
         return;
     };
-    let bytes = compile(NATIVE_GPU_TRAINING_SOURCE.as_bytes(), host)
-        .unwrap_or_else(|e| panic!("failed to compile for host {}: {e:?}", host.name()));
+    let unhandled_src = format!(
+        "{NATIVE_GPU_TRAINING_BODY}\nfn main() <Gpu, Console, Alloc> {{\n  run_all()\n}}\n"
+    );
+    let cpu_handled_src = format!(
+        "{NATIVE_GPU_TRAINING_BODY}\nfn main() <Console, Alloc> {{\n  with gpu.cpu()\n  run_all()\n}}\n"
+    );
 
     let dir = std::env::temp_dir().join(format!(
         "smith_gpu_native_dispatch_{}",
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&dir);
-    let exe_path = dir.join(host.executable_name("gpu_native_test"));
-    std::fs::write(&exe_path, &bytes).expect("write native executable");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&exe_path, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod +x");
-    }
+
+    let gpu_exe = dir.join(host.executable_name("gpu_native_unhandled"));
+    let cpu_exe = dir.join(host.executable_name("gpu_native_cpu_handler"));
+    let avail_exe = dir.join(host.executable_name("gpu_available_probe"));
+    write_exe(
+        &gpu_exe,
+        &compile(unhandled_src.as_bytes(), host).expect("compile unhandled gpu"),
+    );
+    write_exe(
+        &cpu_exe,
+        &compile(cpu_handled_src.as_bytes(), host).expect("compile gpu.cpu()"),
+    );
+    write_exe(
+        &avail_exe,
+        &compile(GPU_AVAILABLE_SOURCE.as_bytes(), host).expect("compile gpu.available()"),
+    );
 
     let expected = vec![
         vec![3.0, 9.0],
@@ -282,38 +305,63 @@ fn native_executable_gpu_dispatch_and_cpu_fallback_parity() {
         vec![0.5, 2.0, 7.5],
     ];
 
-    // 1. Run standalone native executable with no GPU server attached (CPU fallback).
-    let mut cpu_cmd = std::process::Command::new(&exe_path);
-    cpu_cmd.env_remove("SMITH_GPU_FD");
-    let cpu_out = crate::clock::output_within(&mut cpu_cmd, true).expect("run native cpu fallback");
+    // 1. Unhandled <Gpu> binary with SMITH_GPU_DISABLE=1 MUST fail loudly.
+    let mut fail_cmd = std::process::Command::new(&gpu_exe);
+    fail_cmd.env("SMITH_GPU_DISABLE", "1");
+    let fail_out = crate::clock::output_within(&mut fail_cmd, true).expect("run disabled gpu exe");
+    assert!(
+        !fail_out.status.success(),
+        "unhandled <Gpu> binary with SMITH_GPU_DISABLE=1 must exit non-zero"
+    );
+    let fail_stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        fail_stderr.contains("no GPU device") && fail_stderr.contains("gpu.cpu()"),
+        "expected clear missing-GPU message naming gpu.cpu(), got: {fail_stderr}"
+    );
+
+    // 2. `with gpu.cpu()` standalone binary MUST succeed even with SMITH_GPU_DISABLE=1.
+    let mut cpu_cmd = std::process::Command::new(&cpu_exe);
+    cpu_cmd.env("SMITH_GPU_DISABLE", "1");
+    let cpu_out = crate::clock::output_within(&mut cpu_cmd, true).expect("run gpu.cpu() exe");
     assert!(
         cpu_out.status.success(),
-        "native CPU fallback failed: status={:?}, stderr={}",
+        "gpu.cpu() binary failed: status={:?}, stderr={}",
         cpu_out.status,
         String::from_utf8_lossy(&cpu_out.stderr)
     );
-    let cpu_stdout = String::from_utf8(cpu_out.stdout).expect("UTF-8 stdout");
-    let cpu_lines = parse_f32_lines(&cpu_stdout);
-    assert_lines_close(&cpu_lines, &expected, 1e-4, "native cpu fallback");
+    let cpu_lines = parse_f32_lines(&String::from_utf8(cpu_out.stdout).expect("UTF-8 stdout"));
+    assert_lines_close(&cpu_lines, &expected, 1e-4, "native gpu.cpu()");
 
-    // 2. When a live GPU compute backend is available on this host, attach it
-    //    on GPU_FD with SMITH_GPU_FD=1 and verify real GPU execution + parity.
-    #[cfg(unix)]
-    if let Some((gpu_out, stats)) = run_with_live_gpu(&exe_path) {
+    // 3. `gpu.available()` returns `false` under SMITH_GPU_DISABLE=1 without aborting.
+    let mut av_dis_cmd = std::process::Command::new(&avail_exe);
+    av_dis_cmd.env("SMITH_GPU_DISABLE", "1");
+    let av_dis = crate::clock::output_within(&mut av_dis_cmd, true).expect("run avail disabled");
+    assert!(av_dis.status.success());
+    assert_eq!(String::from_utf8_lossy(&av_dis.stdout).trim(), "false");
+
+    // 4. Probe live GPU availability in standalone binary; when present, run the
+    //    unhandled <Gpu> standalone binary directly (NO smith run, NO GPU_FD!)
+    //    and verify exact Metal/Vulkan parity with CPU.
+    let mut av_cmd = std::process::Command::new(&avail_exe);
+    av_cmd.env_remove("SMITH_GPU_DISABLE");
+    let av_out = crate::clock::output_within(&mut av_cmd, true).expect("run avail live");
+    assert!(av_out.status.success());
+    let has_gpu = String::from_utf8_lossy(&av_out.stdout).trim() == "true";
+
+    if has_gpu {
+        let mut live_cmd = std::process::Command::new(&gpu_exe);
+        live_cmd.env_remove("SMITH_GPU_DISABLE");
+        let live_out =
+            crate::clock::output_within(&mut live_cmd, true).expect("run standalone native gpu");
         assert!(
-            gpu_out.status.success(),
-            "native GPU execution failed: status={:?}, stderr={}",
-            gpu_out.status,
-            String::from_utf8_lossy(&gpu_out.stderr)
+            live_out.status.success(),
+            "standalone native GPU execution failed: status={:?}, stderr={}",
+            live_out.status,
+            String::from_utf8_lossy(&live_out.stderr)
         );
-        let gpu_stdout = String::from_utf8(gpu_out.stdout).expect("UTF-8 stdout");
-        let gpu_lines = parse_f32_lines(&gpu_stdout);
-        assert_lines_close(&gpu_lines, &cpu_lines, 1e-4, "native gpu vs cpu parity");
-        assert!(
-            stats.dispatches >= 13,
-            "expected >= 13 GPU dispatches (scale + matvec + matmul + 5*(step + loss)), got {}",
-            stats.dispatches
-        );
+        let live_lines =
+            parse_f32_lines(&String::from_utf8(live_out.stdout).expect("UTF-8 stdout"));
+        assert_lines_close(&live_lines, &cpu_lines, 1e-4, "standalone native gpu vs cpu");
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -330,9 +378,8 @@ fn native_gpu_fd_isolation_and_regressions() {
     ));
     let _ = std::fs::create_dir_all(&dir);
 
-    // 1. Standalone binary opening 3 files via std.fs (occupying low fds 3, 4, 5)
-    //    before running `with device(gpu)` and `gpu.upload`/`gpu.run`/`gpu.download`
-    //    must NEVER write GPU protocol bytes into any user file descriptor.
+    // 1. Standalone binary opening 3 files via std.fs before running `with device(gpu)`
+    //    and `gpu.upload`/`gpu.run`/`gpu.download` must never corrupt user fds.
     let f1 = dir.join("file1.bin");
     let f2 = dir.join("file2.bin");
     let f3 = dir.join("file3.bin");
@@ -349,6 +396,16 @@ fn scale_gpu(xs: [4]f32) -> [4]f32 <Gpu> {{
   for i {{ xs[i] * 3.0 }}
 }}
 
+fn work() -> [4]f32 <Gpu> {{
+  ys = scale_gpu([1.0, 2.0, 3.0, 4.0])
+  mut buf: gpu.Buffer[[4]f32] = gpu.upload(ys)
+  _ = gpu.run(mut buf) {{ w ->
+    next = for i {{ w[i] + 1.0 }}
+    (next, next[0])
+  }}
+  gpu.download(take buf)
+}}
+
 fn main() -> Result[(), Error] <Gpu, Fs, Console, Alloc> {{
   with a = create("{f1_s}")
   with b = create("{f2_s}")
@@ -356,13 +413,12 @@ fn main() -> Result[(), Error] <Gpu, Fs, Console, Alloc> {{
   try write(a, 0, [65, 66, 67])
   try write(b, 0, [68, 69, 70])
   try write(c, 0, [71, 72, 73])
-  ys = scale_gpu([1.0, 2.0, 3.0, 4.0])
-  mut buf: gpu.Buffer[[4]f32] = gpu.upload(ys)
-  _ = gpu.run(mut buf) {{ w ->
-    next = for i {{ w[i] + 1.0 }}
-    (next, next[0])
+  done = if gpu.available() {{
+    work()
+  }} else {{
+    with gpu.cpu()
+    work()
   }}
-  done = gpu.download(take buf)
   print("{{done[0]}} {{done[3]}}")
   .ok(())
 }}
@@ -371,15 +427,9 @@ fn main() -> Result[(), Error] <Gpu, Fs, Console, Alloc> {{
     let fd_bytes = compile(fd_src.as_bytes(), host)
         .unwrap_or_else(|e| panic!("failed to compile fd isolation test: {e:?}"));
     let fd_exe = dir.join(host.executable_name("gpu_fd_isolation"));
-    std::fs::write(&fd_exe, &fd_bytes).expect("write fd isolation executable");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fd_exe, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod +x");
-    }
+    write_exe(&fd_exe, &fd_bytes);
+
     let mut fd_cmd = std::process::Command::new(&fd_exe);
-    fd_cmd.env_remove("SMITH_GPU_FD");
     let fd_out = crate::clock::output_within(&mut fd_cmd, true).expect("run fd isolation exe");
     assert!(
         fd_out.status.success(),
@@ -394,17 +444,12 @@ fn main() -> Result[(), Error] <Gpu, Fs, Console, Alloc> {{
     assert_eq!(std::fs::read(&f3).expect("read f3"), b"GHI", "file 3 corrupted");
 
     // 2. Narrow integer arrays ([4]u8, [4]i16), in0 collision, and gpu.run
-    //    two-for / host-index regressions natively (CPU fallback + live GPU).
+    //    two-for / host-index regressions natively (both explicit CPU & live GPU).
     let reg_bytes = compile(GPU_REGRESSIONS_SOURCE.as_bytes(), host)
         .unwrap_or_else(|e| panic!("failed to compile regressions test: {e:?}"));
     let reg_exe = dir.join(host.executable_name("gpu_regressions"));
-    std::fs::write(&reg_exe, &reg_bytes).expect("write regressions executable");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&reg_exe, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod +x");
-    }
+    write_exe(&reg_exe, &reg_bytes);
+
     let expected = vec![
         vec![4.0, 6.0, 8.0, 10.0],
         vec![15.0, -9.0, -15.0, -30.0],
@@ -412,29 +457,31 @@ fn main() -> Result[(), Error] <Gpu, Fs, Console, Alloc> {{
         vec![2.0, 5.0, 2.0, 8.0],
         vec![12.0, 42.0, 12.0],
     ];
-    let mut reg_cmd = std::process::Command::new(&reg_exe);
-    reg_cmd.env_remove("SMITH_GPU_FD");
-    let reg_out = crate::clock::output_within(&mut reg_cmd, true).expect("run regressions exe");
+    let mut reg_cpu_cmd = std::process::Command::new(&reg_exe);
+    reg_cpu_cmd.env("SMITH_GPU_DISABLE", "1");
+    let reg_cpu_out =
+        crate::clock::output_within(&mut reg_cpu_cmd, true).expect("run regressions cpu");
     assert!(
-        reg_out.status.success(),
-        "regressions exe failed: status={:?}, stderr={}",
-        reg_out.status,
-        String::from_utf8_lossy(&reg_out.stderr)
+        reg_cpu_out.status.success(),
+        "regressions cpu failed: status={:?}, stderr={}",
+        reg_cpu_out.status,
+        String::from_utf8_lossy(&reg_cpu_out.stderr)
     );
-    let reg_lines = parse_f32_lines(&String::from_utf8(reg_out.stdout).expect("utf8"));
-    assert_lines_close(&reg_lines, &expected, 1e-4, "native regressions cpu");
+    let reg_cpu_lines = parse_f32_lines(&String::from_utf8(reg_cpu_out.stdout).expect("utf8"));
+    assert_lines_close(&reg_cpu_lines, &expected, 1e-4, "native regressions cpu");
 
-    #[cfg(unix)]
-    if let Some((gpu_out, _stats)) = run_with_live_gpu(&reg_exe) {
-        assert!(
-            gpu_out.status.success(),
-            "native GPU regressions failed: status={:?}, stderr={}",
-            gpu_out.status,
-            String::from_utf8_lossy(&gpu_out.stderr)
-        );
-        let gpu_lines = parse_f32_lines(&String::from_utf8(gpu_out.stdout).expect("utf8"));
-        assert_lines_close(&gpu_lines, &expected, 1e-4, "native regressions gpu");
-    }
+    let mut reg_gpu_cmd = std::process::Command::new(&reg_exe);
+    reg_gpu_cmd.env_remove("SMITH_GPU_DISABLE");
+    let reg_gpu_out =
+        crate::clock::output_within(&mut reg_gpu_cmd, true).expect("run regressions live");
+    assert!(
+        reg_gpu_out.status.success(),
+        "regressions live failed: status={:?}, stderr={}",
+        reg_gpu_out.status,
+        String::from_utf8_lossy(&reg_gpu_out.stderr)
+    );
+    let reg_gpu_lines = parse_f32_lines(&String::from_utf8(reg_gpu_out.stdout).expect("utf8"));
+    assert_lines_close(&reg_gpu_lines, &expected, 1e-4, "native regressions live");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

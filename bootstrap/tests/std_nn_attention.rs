@@ -869,6 +869,7 @@ fn main() <Console, Alloc> {
 
 fn nn_attention_gpu_device_scope() {
     let source = r#"use std.console (Console, print)
+use std.gpu
 use std.nn.attention (Attention, attention_init)
 use std.nn.attention
 use std.random (seeded)
@@ -884,7 +885,8 @@ fn run_gpu(layer: Attention[4, 2, 1], x: [2, 4]f32) -> [2, 4]f32 <Gpu> {
   attention.apply(layer, rx, causal: true)
 }
 
-fn main() <Console, Alloc, Gpu> {
+fn main() <Console, Alloc> {
+  with gpu.cpu()
   layer: Attention[4, 2, 1] = attention_init(seeded(31))
   x: [2, 4]f32 = [
     [0.5, -0.25, 0.75, 0.1],

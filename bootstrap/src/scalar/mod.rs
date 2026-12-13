@@ -627,9 +627,23 @@ pub enum Raw {
     GpuOpen,
     /// Linux `close(fd)` used by the GPU runtime after reading `/proc/self/environ`.
     GpuClose,
-    /// macOS `getenv(name)` used by the GPU runtime to verify `SMITH_GPU_FD=1`
-    /// before touching `GPU_FD`.
+    /// macOS `getenv(name)` used by the GPU/window runtime.
     GpuGetenv,
+    /// Returns the address of a static 16-byte zero-initialized writable cell
+    /// holding `[gpu_cpu_depth: u64, gpu_ctx_ptr: Address]`.
+    GpuState,
+    /// Dynamically loads a shared library (`dlopen(path, RTLD_NOW)` on Unix,
+    /// `LoadLibraryA(path)` on Windows), returning its opaque handle or `0`.
+    GpuDlOpen,
+    /// Resolves a symbol from a dynamically loaded library (`dlsym` on Unix,
+    /// `GetProcAddress` on Windows), returning the function pointer or `0`.
+    GpuDlSym,
+    /// Calls a C ABI function pointer `(fn_ptr, args_ptr)` where `args_ptr`
+    /// points to an array of up to 8 `u64` integer/pointer arguments.
+    GpuCallC,
+    /// Calls macOS Metal `objc_msgSend(enc, sel, tg_size, tpg_size)` where
+    /// `sizes_ptr` points to `[dx, dy, dz, lx, ly, lz: u64]`.
+    GpuMtlDispatch,
 }
 
 /// What an instruction does with two integers of the same size, except a
@@ -1704,10 +1718,32 @@ impl Program {
         })
     }
 
+    /// Whether the program uses the standalone native GPU compute runtime
+    /// (`Raw::GpuState`, `Raw::GpuDlOpen`, `Raw::GpuDlSym`, `Raw::GpuCallC`,
+    /// `Raw::GpuMtlDispatch`).
+    pub fn uses_gpu_native(&self) -> bool {
+        let instructions = self.functions.iter().flat_map(|f| &f.blocks);
+        instructions.flat_map(|b| &b.instructions).any(|i| {
+            matches!(
+                i.op,
+                Op::System {
+                    call: System::Raw(
+                        Raw::GpuState
+                            | Raw::GpuDlOpen
+                            | Raw::GpuDlSym
+                            | Raw::GpuCallC
+                            | Raw::GpuMtlDispatch,
+                    ),
+                    ..
+                }
+            )
+        })
+    }
+
     /// Whether the program dispatches GPU compute operations (`with device(gpu)`
-    /// or `std.gpu` device buffers) over `GPU_FD`.
+    /// or `std.gpu` device buffers) or queries `gpu.available()`.
     pub fn uses_gpu(&self) -> bool {
-        self.uses_ipc_fd(crate::target::gpu_runtime::GPU_FD)
+        self.uses_gpu_native()
     }
 
     /// Whether the program invokes the native windowing runtime (`std.window`

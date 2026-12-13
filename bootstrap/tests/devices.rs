@@ -102,6 +102,7 @@ fn refused_with(source: &str, expected: &[&str]) {
 
 fn doubled_and_pure_helpers_run_inside_device_gpu() {
     let source = r#"use std.console (Console, print)
+use std.gpu
 
 struct Pair {
   a: f32
@@ -124,7 +125,8 @@ fn ramp() -> [4]f32 <Gpu> {
   for i { base[i] + p.a - p.a }
 }
 
-fn main() <Gpu, Console, Alloc> {
+fn main() <Console, Alloc> {
+  with gpu.cpu()
   ys = doubled([1.0, 2.0, 3.0])
   rs = ramp()
   print("{ys[0]} {ys[1]} {ys[2]} | {rs[0]} {rs[1]} {rs[2]} {rs[3]}")
@@ -455,6 +457,7 @@ fn main() <Gpu> {
 
 fn device_gpu_executables_match_evaluator() {
     let source = r#"use std.console (Console, print)
+use std.gpu
 
 fn power(x: f64, n: Nat, acc: f64) -> f64
   decreases n
@@ -472,7 +475,8 @@ fn run_power(x: f64, n: Nat) -> f64 <Gpu> {
   power(x, n, 1.0)
 }
 
-fn main() <Gpu, Console, Alloc> {
+fn main() <Console, Alloc> {
+  with gpu.cpu()
   ys = doubled([1.0, 2.0, 3.0])
   p = run_power(2.0, 6)
   print("{ys[0]} {ys[1]} {ys[2]} {p}")

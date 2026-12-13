@@ -215,6 +215,7 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
         allocate: ends,
         exit: ends + 1,
         stack_end: image.stack.map(|from| from + STACK_BYTES),
+        gpu_state: image.gpu_state,
         first,
     };
     for f in &functions {
@@ -314,6 +315,8 @@ struct Image {
     /// Where the stack of frames begins, when a function of the program has a
     /// `Frame`. It is `STACK_BYTES` long and ends where the heap begins.
     stack: Option<u32>,
+    /// 16-byte static GPU runtime state cell when `program.uses_gpu_native()`.
+    gpu_state: Option<u32>,
 }
 
 fn image(program: &Program, frames: bool) -> Image {
@@ -335,6 +338,14 @@ fn image(program: &Program, frames: bool) -> Image {
             bytes.extend_from_slice(&word.to_le_bytes());
         }
     }
+    let gpu_state = if program.uses_gpu_native() {
+        bytes.resize(bytes.len().next_multiple_of(8), 0);
+        let at = DATA_START + bytes.len() as u32;
+        bytes.extend_from_slice(&[0u8; 16]);
+        Some(at)
+    } else {
+        None
+    };
     let stack = frames.then(|| (DATA_START + bytes.len() as u32).next_multiple_of(16));
     let heap = match stack {
         Some(from) => from + STACK_BYTES,
@@ -346,6 +357,7 @@ fn image(program: &Program, frames: bool) -> Image {
         arguments,
         heap,
         stack,
+        gpu_state,
     }
 }
 
@@ -361,6 +373,8 @@ struct Context<'a> {
     exit: u32,
     /// Where the stack of frames ends, when the module has one.
     stack_end: Option<u32>,
+    /// 16-byte static GPU runtime state cell when `program.uses_gpu_native()`.
+    gpu_state: Option<u32>,
     /// The number of the first function the program defines.
     first: u32,
 }
@@ -1634,6 +1648,20 @@ impl Lowering<'_> {
             // machine and never run here: they give minus the error for a call
             // the kernel does not have.
             System::Raw(crate::scalar::Raw::Kind) => {
+                self.code.i64_const(0);
+                self.set(results[0]);
+            }
+            System::Raw(crate::scalar::Raw::GpuState) => {
+                self.code
+                    .i32_const(self.context.gpu_state.expect("gpu_state allocated") as i32);
+                self.set(results[0]);
+            }
+            System::Raw(
+                crate::scalar::Raw::GpuDlOpen
+                | crate::scalar::Raw::GpuDlSym
+                | crate::scalar::Raw::GpuCallC
+                | crate::scalar::Raw::GpuMtlDispatch,
+            ) => {
                 self.code.i64_const(0);
                 self.set(results[0]);
             }

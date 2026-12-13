@@ -46,6 +46,7 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
         program.asks_for_descriptors(),
         process,
         program.uses_gpu_syscalls(),
+        program.uses_gpu_native(),
     );
     let mut at = 0;
     let writable = apart.size;
@@ -198,6 +199,117 @@ impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
         }
         if call == Raw::GpuGetenv {
             asm.call_slot(GETENV);
+            return;
+        }
+        if call == Raw::GpuState {
+            asm.slot_address(RAX, macho::GPU_STATE_SLOT);
+            return;
+        }
+        if call == Raw::GpuDlOpen {
+            asm.mov32(RSI, 2); // RTLD_NOW
+            asm.call_slot(macho::DLOPEN);
+            return;
+        }
+        if call == Raw::GpuDlSym {
+            asm.call_slot(macho::DLSYM);
+            return;
+        }
+        if call == Raw::GpuCallC {
+            // RDI = fn_ptr, RSI = args_ptr ([u64; 8]).
+            asm.mov(R10, RDI);
+            asm.mov(x86_64::R11, RSI);
+            asm.reserve_stack(16);
+            asm.load(
+                RAX,
+                8,
+                false,
+                Place::Displaced {
+                    base: x86_64::R11,
+                    disp: 48,
+                },
+            );
+            asm.store(Place::Frame(0), RAX, 8);
+            asm.load(
+                RAX,
+                8,
+                false,
+                Place::Displaced {
+                    base: x86_64::R11,
+                    disp: 56,
+                },
+            );
+            asm.store(Place::Frame(8), RAX, 8);
+            asm.load(RDI, 8, false, Place::At(x86_64::R11));
+            asm.load(
+                RSI,
+                8,
+                false,
+                Place::Displaced {
+                    base: x86_64::R11,
+                    disp: 8,
+                },
+            );
+            asm.load(
+                RDX,
+                8,
+                false,
+                Place::Displaced {
+                    base: x86_64::R11,
+                    disp: 16,
+                },
+            );
+            asm.load(
+                RCX,
+                8,
+                false,
+                Place::Displaced {
+                    base: x86_64::R11,
+                    disp: 24,
+                },
+            );
+            asm.load(
+                R8,
+                8,
+                false,
+                Place::Displaced {
+                    base: x86_64::R11,
+                    disp: 32,
+                },
+            );
+            asm.load(
+                R9,
+                8,
+                false,
+                Place::Displaced {
+                    base: x86_64::R11,
+                    disp: 40,
+                },
+            );
+            asm.call_reg(R10);
+            asm.release_stack(16);
+            return;
+        }
+        if call == Raw::GpuMtlDispatch {
+            // RDI = objc_msgSend, RSI = enc, RDX = sel, R10 = sizes_ptr ([dx,dy,dz,lx,ly,lz]).
+            // System V AMD64 ABI passes two 24-byte MTLSize structs on the stack (48 bytes).
+            asm.mov(x86_64::R11, RDI);
+            asm.mov(RDI, RSI);
+            asm.mov(RSI, RDX);
+            asm.reserve_stack(48);
+            for off in (0..48).step_by(8) {
+                asm.load(
+                    RAX,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: R10,
+                        disp: off,
+                    },
+                );
+                asm.store(Place::Frame(off as u32), RAX, 8);
+            }
+            asm.call_reg(x86_64::R11);
+            asm.release_stack(48);
             return;
         }
         if call == Raw::ProcessRun && PROCESS {

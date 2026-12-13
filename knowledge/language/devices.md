@@ -6,9 +6,10 @@ status: partial
 built:
   - "`Gpu` in a signature, required by `with device(gpu)` and `std.gpu` operations and propagated to callers up to `main`"
   - "`with device(gpu)`, which checks at compile time that the rest of the block and what it calls carry no effects, use only fixed-size data (no `List`, `Slice`, `str`, or recursive types), and have no recursion other than a tail call"
-  - "SPIR-V 1.3 compute shader emission (`smith::emit_gpu_kernels` / `bootstrap/src/target/spirv.rs`) for elementwise, reduction (`sum`, `mean`), and matmul / dot-product contraction (`sum(for k { ... })`) `for` comprehensions over fixed-size arrays and matrices inside `with device(gpu)` and `std.gpu.run`, executed via Vulkan (`VulkanContext` in `bootstrap/src/target/vulkan.rs`, loading `libvulkan.so.1` on Linux or `vulkan-1.dll` on Windows) with CPU fallback when no Vulkan loader or ICD is present"
-  - "Metal Shading Language (MSL) compute kernel emission (`smith::emit_gpu_msl_kernels` / `bootstrap/src/target/msl.rs`) for elementwise, `threadgroup` tree-reduction (`sum`, `mean`), and matmul / dot-product contraction (`sum(for k { ... })`) `for` comprehensions inside `with device(gpu)` and `std.gpu.run`, executed via Metal (`MetalContext` and `MetalBuffer` in `bootstrap/src/target/metal.rs`, loading `Metal.framework` and `libobjc.A.dylib` on macOS) with `MTLResourceStorageModeShared` zero-copy unified memory and CPU fallback when no Metal device is present"
-  - "Native executable GPU compute dispatch (`bootstrap/src/target/gpu_runtime.rs`, `bootstrap/src/scalar/gpu.rs`, and `smith run`) embedding SPIR-V/MSL kernels directly into executables and executing them on the GPU under `smith run` on Unix (macOS Metal, Linux Vulkan), keeping `std.gpu.Buffer[T]` resident in device memory across host loop iterations (`gpu.upload`, `gpu.run`, `gpu.download`), while standalone `smith build` binaries, `smith test`, Windows, and machines without a GPU driver fall back cleanly to compiled native CPU loops"
+  - "SPIR-V 1.3 compute shader emission (`smith::emit_gpu_kernels` / `bootstrap/src/target/spirv.rs`) for elementwise, reduction (`sum`, `mean`), and matmul / dot-product contraction (`sum(for k { ... })`) `for` comprehensions over fixed-size arrays and matrices inside `with device(gpu)` and `std.gpu.run`, executed natively via Vulkan (`libvulkan.so.1` on Linux, `vulkan-1.dll` on Windows)"
+  - "Metal Shading Language (MSL) compute kernel emission (`smith::emit_gpu_msl_kernels` / `bootstrap/src/target/msl.rs`) for elementwise, `threadgroup` tree-reduction (`sum`, `mean`), and matmul / dot-product contraction (`sum(for k { ... })`) `for` comprehensions inside `with device(gpu)` and `std.gpu.run`, executed natively via Metal (`Metal.framework` and `libobjc.A.dylib` on macOS) with `MTLResourceStorageModeShared` zero-copy unified memory"
+  - "Standalone `smith build` native GPU compute dispatch (`bootstrap/src/scalar/gpu.rs`, `bootstrap/src/target/elf.rs`, `macho.rs`, `pe.rs`) embedding SPIR-V/MSL kernels directly into executables and dispatching natively in-process to Metal (macOS) and Vulkan (Linux/Windows) without `smith run`, keeping `std.gpu.Buffer[T]` resident in device memory across host loop iterations (`gpu.upload`, `gpu.run`, `gpu.download`), and failing loudly with a clear stderr error and non-zero exit when an unhandled `<Gpu>` binary runs with no GPU device"
+  - "Explicit `with gpu.cpu()` handler discharging `<Gpu>` to execute device scopes and `std.gpu` buffers on the host CPU (in `smith build`, `smith run`, and `smith test`), and `gpu.available() -> bool` capability query reporting whether a hardware GPU device is present"
   - "`std.gpu` persistent device buffers: `gpu.Buffer[T]` (`without Copy`), `gpu.upload`, `gpu.run`, and `gpu.download`"
   - "Full device-legal GPU lowering across `with device(gpu)`, `std.gpu.run`, and `std.gpu.run_f16` — propagating through called functions, structs, `loop`s, `if`/`match`, reductions, tiled contractions, local arrays, transcendental math (`exp`, `ln`, `sin`, `cos`), and `HalfBuffer` (`f16`) — to both SPIR-V 1.3 and MSL, with any non-lowerable GPU construct rejected as a compile error rather than silently emitting CPU-only code"
 ---
@@ -119,12 +120,40 @@ fn duplicate(xs: [4]f32) -> (gpu.Buffer[[4]f32], gpu.Buffer[[4]f32]) <Gpu> {
 }
 ```
 
+## Running without a GPU
+
+Standalone executables built with `smith build` dispatch `with device(gpu)` and `std.gpu` compute kernels natively in-process to Metal on macOS and Vulkan on Linux and Windows.
+
+When a program with an unhandled `<Gpu>` effect runs on a machine with no Metal or Vulkan device, it fails loudly at run time with a clear message on standard error and a non-zero exit status rather than silently falling back to the CPU.
+
+To run `<Gpu>` code on the host CPU explicitly — in tests, headless CI, or user programs — install the [`gpu.cpu()`](../library/gpu.md) [handler](handlers.md). Because `gpu.cpu()` handles `Gpu`, the enclosing function does not carry `<Gpu>` in its signature. To branch at run time on whether a hardware GPU device is present, call `gpu.available() -> bool`.
+
+```
+use std.gpu
+
+fn run_portable(xs: [4]f32) -> [4]f32 <Gpu> {
+  if gpu.available() {
+    doubled(xs)
+  } else {
+    with gpu.cpu()
+    doubled(xs)
+  }
+}
+
+fn run_on_cpu(xs: [4]f32) -> [4]f32 {
+  with gpu.cpu()
+  doubled(xs)
+}
+```
+
 ## The forms
 
 | Written | Is |
 | --- | --- |
 | `with device(gpu)` | The rest of the block runs on the GPU |
 | `<Gpu>` | The signature of a function that opens a device or uses GPU buffers |
+| `with gpu.cpu()` | Handles `Gpu` explicitly on the host CPU, removing `<Gpu>` from the caller |
+| `gpu.available()` | Reports whether a hardware Metal or Vulkan GPU device is present |
 | `gpu.Buffer[T]` | A `without Copy` handle to fixed-size data residing in GPU memory |
 | `gpu.upload(x)` | Places a fixed-size value in a `gpu.Buffer[T]` |
 | `gpu.run(...) { ... }` | Runs a GPU kernel over persistent buffers without copying them to the host |
