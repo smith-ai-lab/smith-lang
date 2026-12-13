@@ -966,8 +966,8 @@ fn saxpy_vectorizer_preserves_ssa_dominance_for_invariant_header_params() {
 }
 
 /// Regression test for Blocker 3: no-`<Alloc>` functions and freestanding
-/// `aarch64-none` programs with large `[256]u8` and `[32]f32` arrays must
-/// never emit `System::Allocate`.
+/// programs with large `[256]u8` and `[32]f32` arrays must never emit
+/// `System::Allocate`.
 fn no_alloc_and_freestanding_arrays_emit_zero_system_allocate() {
     let source = r#"use std.console (Console, print)
 
@@ -1040,9 +1040,17 @@ fn main() {
         !bare_prog.allocates(),
         "bare-metal program with [256]u8 and [32]f32 must not allocate"
     );
-    let elf = compile(bare_metal_source.as_bytes(), Target::Aarch64None)
-        .expect("freestanding aarch64-none compile succeeds");
-    assert!(elf.starts_with(b"\x7fELF"), "expected ELF header");
+    let freestanding: Vec<Target> = Target::ALL
+        .iter()
+        .copied()
+        .filter(|t| t.is_freestanding())
+        .collect();
+    assert!(!freestanding.is_empty(), "expected a freestanding target");
+    for target in freestanding {
+        let elf = compile(bare_metal_source.as_bytes(), target)
+            .unwrap_or_else(|e| panic!("freestanding {} compile failed: {e:?}", target.name()));
+        assert!(elf.starts_with(b"\x7fELF"), "expected ELF header");
+    }
 }
 
 /// Regression test for Blocker 4: `Secret[[200]Byte]`, `Secret[[32]f32]`, and
