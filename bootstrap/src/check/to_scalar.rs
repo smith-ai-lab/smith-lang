@@ -60,9 +60,93 @@ pub(super) fn lower(typed: &Typed, start: Instance) -> Result<form::Program, Vec
     lower_with(typed, start, true)
 }
 
+/// Flattens a GPU compute kernel or graphics shader function into a standalone
+/// scalar IR body with all non-intrinsic helper calls inlined (converting tail
+/// recursion to loops first), rewrites `<exp>`/`<ln>`/`<sin>`/`<cos>` runtime
+/// calls into native GPU math intrinsic sentinels, removes unused data-table
+/// constants, and fuses float multiply-add operations.
+fn finalize_gpu_function(body: &mut form::Function, functions: &[form::Function]) {
+    let has_call = body.blocks.iter().any(|b| {
+        b.instructions
+            .iter()
+            .any(|inst| matches!(inst.op, form::Op::Call { .. }))
+    });
+    if has_call {
+        let mut all_fns: Vec<form::Function> = functions
+            .iter()
+            .map(|f| {
+                let mut copy = f.clone();
+                if matches!(copy.name.as_str(), "<exp>" | "<ln>" | "<sin>" | "<cos>") {
+                    copy.cold = true;
+                }
+                copy
+            })
+            .collect();
+        let main_idx = all_fns.len();
+        all_fns.push(body.clone());
+        let mini = form::Program {
+            data: Vec::new(),
+            functions: all_fns,
+            main: main_idx,
+        };
+        let tailed = crate::scalar::tail(mini);
+        let inlined = crate::scalar::inline_all_except_cold(tailed);
+        let mut inlined_body = inlined.functions[inlined.main].clone();
+        for blk in &mut inlined_body.blocks {
+            for inst in &mut blk.instructions {
+                if let form::Op::Call { function, args } = &mut inst.op
+                    && let Some(callee) = inlined.functions.get(*function)
+                {
+                    match callee.name.as_str() {
+                        "<exp>" => {
+                            *function = crate::target::spirv::GPU_INTRINSIC_EXP;
+                            args.truncate(1);
+                        }
+                        "<ln>" => {
+                            *function = crate::target::spirv::GPU_INTRINSIC_LN;
+                        }
+                        "<sin>" => {
+                            *function = crate::target::spirv::GPU_INTRINSIC_SIN;
+                        }
+                        "<cos>" => {
+                            *function = crate::target::spirv::GPU_INTRINSIC_COS;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        *body = inlined_body;
+    }
+    // Drop dead `Constant::Data` (e.g. CPU exp lookup table) and dead `Constant::Null`
+    // (placeholder scalars for unreferenced boxed-array fields of captured structs)
+    // so SPIR-V and MSL never see unused unsupported address constants.
+    let mut used: HashSet<form::Value> = HashSet::new();
+    for blk in &body.blocks {
+        for inst in &blk.instructions {
+            used.extend(inst.op.operands());
+        }
+        used.extend(blk.end.operands());
+    }
+    for blk in &mut body.blocks {
+        blk.instructions.retain(|inst| {
+            !(matches!(
+                inst.op,
+                form::Op::Constant(form::Constant::Data(_) | form::Constant::Null)
+            ) && inst.results.iter().all(|r| !used.contains(r)))
+        });
+    }
+    let fused = crate::scalar::fuse(&form::Program {
+        data: Vec::new(),
+        functions: vec![body.clone()],
+        main: 0,
+    });
+    *body = fused.functions.into_iter().next().expect("shader body");
+}
+
 /// Extracts GPU compute kernels (`for` comprehensions and reductions inside
-/// `with device(gpu)` or `std.gpu.run`) and GPU graphics pipelines
-/// (`std.gpu.pipeline`) reachable from `start`.
+/// `with device(gpu)`, `std.gpu.run`, or `std.gpu.run_f16`) and GPU graphics
+/// pipelines (`std.gpu.pipeline`) reachable from `start`.
 pub(super) fn lower_gpu_kernels(
     typed: &Typed,
     start: Instance,
@@ -83,21 +167,21 @@ pub(super) fn lower_gpu_kernels(
     lowering.gpu_graphics_pipelines = Some(Vec::new());
     lowering.add(Body::Copy(start));
     let mut functions = Vec::new();
-    let mut extracted_device: HashSet<Instance> = HashSet::new();
     while functions.len() < lowering.bodies.len() {
         let body = lowering.bodies[functions.len()].clone();
         functions.push(match body {
             Body::ComptimeRoot => unreachable!("only used in comptime mini-programs"),
-            Body::Copy(instance) => {
-                let in_dev = lowering.device_instances.contains(&instance);
-                if in_dev {
-                    extracted_device.insert(instance.clone());
-                    lowering.in_device += 1;
+            Body::Copy(instance) => lowering.function(&instance),
+            Body::DeviceCopy(instance, f16_mode) => {
+                lowering.in_device += 1;
+                if f16_mode {
+                    lowering.in_f16_device += 1;
                 }
                 let f = lowering.function(&instance);
-                if in_dev {
-                    lowering.in_device -= 1;
+                if f16_mode {
+                    lowering.in_f16_device -= 1;
                 }
+                lowering.in_device -= 1;
                 f
             }
             Body::Under(instance, ids) => lowering.function_under(&instance, &ids),
@@ -109,61 +193,31 @@ pub(super) fn lower_gpu_kernels(
             Body::DrawnAt(ty) => lowering.drawn_at(&ty),
         });
     }
-    // Re-extract any helper that was first lowered on CPU before being reached
-    // inside `with device(gpu)` or `std.gpu.run`.
-    loop {
-        let pending: Vec<Instance> = lowering
-            .device_instances
-            .iter()
-            .filter(|inst| !extracted_device.contains(*inst))
-            .cloned()
-            .collect();
-        if pending.is_empty() {
-            break;
+    let raw_kernels = lowering.gpu_kernels.take().unwrap_or_default();
+    let mut kernels = Vec::with_capacity(raw_kernels.len());
+    for (mut spec, pos) in raw_kernels {
+        finalize_gpu_function(&mut spec.body, &functions);
+        if let Err(msg) = crate::target::spirv::emit_kernel(&spec) {
+            lowering.errors.push(Error::new(
+                pos,
+                format!("cannot compile GPU kernel to SPIR-V: {msg}"),
+            ));
         }
-        for inst in pending {
-            extracted_device.insert(inst.clone());
-            lowering.in_device += 1;
-            let _ = lowering.function(&inst);
-            lowering.in_device -= 1;
+        if let Err(msg) = crate::target::msl::emit_kernel(&spec) {
+            lowering.errors.push(Error::new(
+                pos,
+                format!("cannot compile GPU kernel to MSL: {msg}"),
+            ));
         }
+        kernels.push(spec);
+    }
+    let mut pipelines = lowering.gpu_graphics_pipelines.take().unwrap_or_default();
+    for spec in &mut pipelines {
+        finalize_gpu_function(&mut spec.vertex_body, &functions);
+        finalize_gpu_function(&mut spec.fragment_body, &functions);
     }
     if !lowering.errors.is_empty() {
         return Err(lowering.errors);
-    }
-    let finalize_shader = |body: &mut form::Function, functions: &[form::Function]| {
-        let has_call = body.blocks.iter().any(|b| {
-            b.instructions
-                .iter()
-                .any(|inst| matches!(inst.op, form::Op::Call { .. }))
-        });
-        if has_call {
-            let mut all_fns = functions.to_vec();
-            let main_idx = all_fns.len();
-            all_fns.push(body.clone());
-            let mini = form::Program {
-                data: Vec::new(),
-                functions: all_fns,
-                main: main_idx,
-            };
-            let inlined = crate::scalar::inline(mini);
-            *body = inlined.functions[inlined.main].clone();
-        }
-        let fused = crate::scalar::fuse(&form::Program {
-            data: Vec::new(),
-            functions: vec![body.clone()],
-            main: 0,
-        });
-        *body = fused.functions.into_iter().next().expect("shader body");
-    };
-    let mut kernels = lowering.gpu_kernels.unwrap_or_default();
-    for spec in &mut kernels {
-        finalize_shader(&mut spec.body, &functions);
-    }
-    let mut pipelines = lowering.gpu_graphics_pipelines.unwrap_or_default();
-    for spec in &mut pipelines {
-        finalize_shader(&mut spec.vertex_body, &functions);
-        finalize_shader(&mut spec.fragment_body, &functions);
     }
     Ok((kernels, pipelines))
 }
@@ -199,6 +253,18 @@ fn lower_with_boxed(
         functions.push(match body {
             Body::ComptimeRoot => unreachable!("only used in comptime mini-programs"),
             Body::Copy(instance) => lowering.function(&instance),
+            Body::DeviceCopy(instance, f16_mode) => {
+                lowering.in_device += 1;
+                if f16_mode {
+                    lowering.in_f16_device += 1;
+                }
+                let f = lowering.function(&instance);
+                if f16_mode {
+                    lowering.in_f16_device -= 1;
+                }
+                lowering.in_device -= 1;
+                f
+            }
             Body::Under(instance, ids) => lowering.function_under(&instance, &ids),
             Body::Runtime(kind) => runtime::build(kind, &mut |k| lowering.place(Body::Runtime(k))),
             Body::Lambda(k) => lowering.lambda_function(k),
@@ -213,38 +279,48 @@ fn lower_with_boxed(
     if let Some(at) = lowering.poll_any {
         functions[at] = frames::poll_any_stub(&lowering.through.clone().unwrap_or_default());
     }
+    if !lowering.pending_compute_blobs.is_empty() {
+        for (datum_idx, kernel_id, mut spec, pos) in
+            std::mem::take(&mut lowering.pending_compute_blobs)
+        {
+            finalize_gpu_function(&mut spec.body, &functions);
+            let spirv_blob =
+                match crate::target::gpu_runtime::encode_kernel_blob(kernel_id, &spec, false) {
+                    Ok(b) => b,
+                    Err(msg) => {
+                        lowering.errors.push(Error::new(
+                            pos,
+                            format!("cannot compile GPU kernel to SPIR-V: {msg}"),
+                        ));
+                        Vec::new()
+                    }
+                };
+            let msl_blob =
+                match crate::target::gpu_runtime::encode_kernel_blob(kernel_id, &spec, true) {
+                    Ok(b) => b,
+                    Err(msg) => {
+                        lowering.errors.push(Error::new(
+                            pos,
+                            format!("cannot compile GPU kernel to MSL: {msg}"),
+                        ));
+                        Vec::new()
+                    }
+                };
+            let mut combined = Vec::with_capacity(8 + spirv_blob.len() + msl_blob.len());
+            combined.extend_from_slice(&(spirv_blob.len() as u32).to_le_bytes());
+            combined.extend_from_slice(&(msl_blob.len() as u32).to_le_bytes());
+            combined.extend_from_slice(&spirv_blob);
+            combined.extend_from_slice(&msl_blob);
+            lowering.data[datum_idx] = form::Datum::from(combined);
+        }
+    }
     if !lowering.errors.is_empty() {
         return Err(lowering.errors);
     }
     if !lowering.pending_graphics_blobs.is_empty() {
-        let finalize_shader = |body: &mut form::Function, functions: &[form::Function]| {
-            let has_call = body.blocks.iter().any(|b| {
-                b.instructions
-                    .iter()
-                    .any(|inst| matches!(inst.op, form::Op::Call { .. }))
-            });
-            if has_call {
-                let mut all_fns = functions.to_vec();
-                let main_idx = all_fns.len();
-                all_fns.push(body.clone());
-                let mini = form::Program {
-                    data: Vec::new(),
-                    functions: all_fns,
-                    main: main_idx,
-                };
-                let inlined = crate::scalar::inline(mini);
-                *body = inlined.functions[inlined.main].clone();
-            }
-            let fused = crate::scalar::fuse(&form::Program {
-                data: Vec::new(),
-                functions: vec![body.clone()],
-                main: 0,
-            });
-            *body = fused.functions.into_iter().next().expect("shader body");
-        };
         for (datum_idx, mut spec) in lowering.pending_graphics_blobs {
-            finalize_shader(&mut spec.vertex_body, &functions);
-            finalize_shader(&mut spec.fragment_body, &functions);
+            finalize_gpu_function(&mut spec.vertex_body, &functions);
+            finalize_gpu_function(&mut spec.fragment_body, &functions);
             let spirv_blob =
                 crate::target::window_runtime::encode_graphics_pipeline_blob(&spec, false)
                     .unwrap_or_default();
@@ -302,6 +378,9 @@ fn lower_with_boxed(
 enum Body {
     ComptimeRoot,
     Copy(Instance),
+    /// A GPU-device-specialized copy of a function called inside `with device(gpu)`,
+    /// `std.gpu.run`, or `std.gpu.run_f16` (the `bool` indicates `f16` storage mode).
+    DeviceCopy(Instance, bool),
     /// A copy of a function that carries an effect a handler answers, for the
     /// handlers it runs under.
     Under(Instance, Vec<HandlerId>),
@@ -331,6 +410,8 @@ struct Lowering<'a> {
     /// The place of each copy among `bodies`, so that a copy is found by
     /// its hash and not by a walk of all that are placed.
     copies: Map<Instance, usize>,
+    /// The place of each GPU-device-specialized copy among `bodies`.
+    device_copies: Map<(Instance, bool), usize>,
     /// Memoized enum layouts keyed by `(enum_idx, type_args)`.
     layouts: LayoutCache,
     /// The same for the copies built for the handlers they run under.
@@ -394,12 +475,16 @@ struct Lowering<'a> {
     /// tagged with `addr(expr)` so `Stmt::Define` only caches them when the
     /// initializer expression itself (and not a sub-expression) was evaluated.
     last_comptime_fixed: Option<(usize, top_values::Fixed)>,
-    /// Nesting depth inside `with device(gpu)` (or `std.gpu.run`).
+    /// Nesting depth inside `with device(gpu)`, `std.gpu.run`, or `std.gpu.run_f16`.
     in_device: usize,
-    /// Function instances called from inside a GPU device scope.
-    device_instances: HashSet<Instance>,
-    /// When `Some`, collects extracted GPU compute kernel specifications.
-    gpu_kernels: Option<Vec<crate::target::spirv::KernelSpec>>,
+    /// Nesting depth inside `std.gpu.run_f16` (`f16` storage with `f32` accumulation).
+    in_f16_device: usize,
+    /// When `Some`, collects extracted GPU compute kernel specifications with source positions.
+    gpu_kernels: Option<Vec<(crate::target::spirv::KernelSpec, Pos)>>,
+    /// Deferred compute kernel specs whose SPIR-V/MSL blobs are encoded into
+    /// `self.data[datum_idx]` once all helper functions have been lowered and
+    /// can be inlined into the kernel bodies.
+    pending_compute_blobs: Vec<(usize, u32, crate::target::spirv::KernelSpec, Pos)>,
     /// When `Some`, collects extracted GPU graphics pipeline specifications.
     gpu_graphics_pipelines: Option<Vec<crate::target::spirv::GraphicsPipelineSpec>>,
     /// Deferred graphics pipeline specs whose SPIR-V/MSL blobs are encoded into
@@ -439,6 +524,7 @@ impl<'a> Lowering<'a> {
             typed,
             bodies: Vec::new(),
             copies: Map::default(),
+            device_copies: Map::default(),
             layouts: RefCell::new(Map::default()),
             runtimes: Vec::new(),
             float_tables: None,
@@ -466,8 +552,9 @@ impl<'a> Lowering<'a> {
             in_comptime,
             last_comptime_fixed: None,
             in_device: 0,
-            device_instances: HashSet::new(),
+            in_f16_device: 0,
             gpu_kernels: None,
+            pending_compute_blobs: Vec::new(),
             gpu_graphics_pipelines: None,
             pending_graphics_blobs: Vec::new(),
             emit_swizzle_op: false,
@@ -552,6 +639,10 @@ struct Out<'a> {
     homed: HashMap<u32, HashSet<String>>,
     /// Resident GPU buffer handles (`u64`) for local array bindings inside `std.gpu.run`.
     gpu_handles: HashMap<String, form::Value>,
+    /// Local array bindings whose resident GPU buffer handle holds `f16` (2 bytes/elem) storage.
+    gpu_f16_handles: HashSet<String>,
+    /// Direct buffer homes for captured struct/tuple field arrays inside GPU kernels.
+    field_homes: HashMap<(String, Vec<String>), Home>,
     /// Deferred temporary drops scoped to each enclosing statement, so a
     /// temporary list passed to a lending call or operator stays alive until
     /// after the statement finishes using it.
@@ -890,6 +981,8 @@ impl<'a> Out<'a> {
             roots: Vec::new(),
             homed: HashMap::new(),
             gpu_handles: HashMap::new(),
+            gpu_f16_handles: HashSet::new(),
+            field_homes: HashMap::new(),
             temp_drops: Vec::new(),
         };
         out.new_block();
@@ -1818,13 +1911,20 @@ impl<'a> Lowering<'a> {
 
     /// The place of a copy in the program, which it takes if it has none.
     fn place(&mut self, body: Body) -> usize {
-        if self.in_device > 0
-            && let Body::Copy(instance) = &body
-        {
-            self.device_instances.insert(instance.clone());
-        }
+        let body = if self.in_device > 0 && !self.in_gpu_kernel && !self.in_comptime {
+            match body {
+                Body::Copy(instance) => Body::DeviceCopy(instance, self.in_f16_device > 0),
+                other => other,
+            }
+        } else {
+            body
+        };
         let found = match &body {
             Body::Copy(instance) => self.copies.get(instance).copied(),
+            Body::DeviceCopy(instance, f16_mode) => self
+                .device_copies
+                .get(&(instance.clone(), *f16_mode))
+                .copied(),
             Body::Under(instance, ids) => {
                 self.unders.get(&(instance.clone(), ids.clone())).copied()
             }
@@ -1849,6 +1949,9 @@ impl<'a> Lowering<'a> {
         match &body {
             Body::Copy(instance) => {
                 self.copies.insert(instance.clone(), at);
+            }
+            Body::DeviceCopy(instance, f16_mode) => {
+                self.device_copies.insert((instance.clone(), *f16_mode), at);
             }
             Body::Under(instance, ids) => {
                 self.unders.insert((instance.clone(), ids.clone()), at);
@@ -3158,7 +3261,8 @@ impl<'a> Lowering<'a> {
                                 if defs.file.modules.iter().any(|(n, label)| {
                                     *n == module_of(func.pos) && label == "std.gpu"
                                 }) {
-                                    Some(func.name.as_str())
+                                    let base = written_name(&func.name);
+                                    Some(base.split('#').next().unwrap_or(base))
                                 } else {
                                     None
                                 }
@@ -3166,6 +3270,7 @@ impl<'a> Lowering<'a> {
                             _ => None,
                         };
                         let is_gpu_run = gpu_fn_name == Some("run");
+                        let is_gpu_run_f16 = gpu_fn_name == Some("run_f16");
                         if gpu_fn_name == Some("pipeline") {
                             if !self.in_comptime
                                 && let Some(res) =
@@ -3187,11 +3292,24 @@ impl<'a> Lowering<'a> {
                         {
                             return res;
                         }
-                        if is_gpu_run {
+                        if is_gpu_run_f16
+                            && !self.in_comptime
+                            && let Some(res) =
+                                self.gpu_run_f16_call(out, call, &instance, &gives, env)
+                        {
+                            return res;
+                        }
+                        if is_gpu_run || is_gpu_run_f16 {
                             self.in_device += 1;
                         }
+                        if is_gpu_run_f16 {
+                            self.in_f16_device += 1;
+                        }
                         let res = self.in_place(out, call, instance, gives, env);
-                        if is_gpu_run {
+                        if is_gpu_run_f16 {
+                            self.in_f16_device -= 1;
+                        }
+                        if is_gpu_run || is_gpu_run_f16 {
                             self.in_device -= 1;
                         }
                         res
@@ -3203,7 +3321,8 @@ impl<'a> Lowering<'a> {
                                 if defs.file.modules.iter().any(|(n, label)| {
                                     *n == module_of(func.pos) && label == "std.gpu"
                                 }) {
-                                    Some(func.name.as_str())
+                                    let base = written_name(&func.name);
+                                    Some(base.split('#').next().unwrap_or(base))
                                 } else {
                                     None
                                 }
@@ -3220,6 +3339,18 @@ impl<'a> Lowering<'a> {
                             if gpu_fn_name == Some("download")
                                 && let Some(res) =
                                     self.gpu_download_call(out, call, &instance, &gives, env)
+                            {
+                                return res;
+                            }
+                            if gpu_fn_name == Some("upload_f16")
+                                && let Some(res) =
+                                    self.gpu_upload_f16_call(out, call, &instance, &gives, env)
+                            {
+                                return res;
+                            }
+                            if gpu_fn_name == Some("download_f16")
+                                && let Some(res) =
+                                    self.gpu_download_f16_call(out, call, &instance, &gives, env)
                             {
                                 return res;
                             }

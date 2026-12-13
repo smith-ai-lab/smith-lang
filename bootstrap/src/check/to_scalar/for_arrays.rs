@@ -10,9 +10,7 @@ use super::functions_calls_and_lambdas::used_names;
 use super::*;
 use crate::parser::{ArithOp, Expr, For, Stmt};
 use crate::scalar::runtime::Runtime;
-use crate::target::gpu_runtime::{
-    BINDING_INLINE, BINDING_RESIDENT, OUT_INLINE, OUT_RESIDENT, encode_kernel_blob,
-};
+use crate::target::gpu_runtime::{BINDING_INLINE, BINDING_RESIDENT, OUT_INLINE, OUT_RESIDENT};
 use crate::target::spirv::{
     BufferBinding, DEFAULT_LOCAL_SIZE, ElementType, GEMM_TILE, GemmSpec, KernelSpec, ReductionKind,
 };
@@ -36,14 +34,23 @@ impl<'a> Lowering<'a> {
             && !self.in_gpu_kernel
             && self.skip_for_addr != Some(addr(expr))
         {
-            self.extract_for_kernel(out, &ty, f, ReductionKind::None, env)
+            match self.extract_for_kernel(out, &ty, f, ReductionKind::None, env) {
+                Ok(spec) => Some(spec),
+                Err(reason) => {
+                    self.errors.push(Error::new(
+                        expr.pos(),
+                        format!("cannot compile `for` comprehension to GPU kernel: {reason}"),
+                    ));
+                    None
+                }
+            }
         } else {
             None
         };
         if let Some(ref spec) = extracted_spec
             && let Some(kernels) = self.gpu_kernels.as_mut()
         {
-            kernels.push(spec.clone());
+            kernels.push((spec.clone(), expr.pos()));
         }
         let sizes = match &ty {
             Ty::Matrix(_, sizes) => sizes.clone(),
@@ -78,10 +85,27 @@ impl<'a> Lowering<'a> {
                 size,
             }
         };
-        if let Some(ref spec) = extracted_spec
-            && let Some((kernel_id, datum_idx)) = self.embed_gpu_kernel_blob(spec)
-            && let Some((bindings_ptr, binding_count)) = self.build_gpu_bindings(out, spec)
-        {
+        if let Some(ref spec) = extracted_spec {
+            let bindings_res = self.build_gpu_bindings(out, spec);
+            let (bindings_ptr, binding_count) = match bindings_res {
+                Ok(b) => b,
+                Err(reason) => {
+                    self.errors.push(Error::new(
+                        expr.pos(),
+                        format!("cannot bind GPU kernel inputs: {reason}"),
+                    ));
+                    self.lower_for_cpu(out, f, &home, element, &indices, boxed, env);
+                    return (
+                        ty.clone(),
+                        if boxed {
+                            vec![home.frame]
+                        } else {
+                            out.load_array(&home)
+                        },
+                    );
+                }
+            };
+            let (kernel_id, datum_idx) = self.embed_gpu_kernel_blob(spec, expr.pos());
             let is_resident = self.resident_for_addr == Some(addr(expr));
             let out_mode = if is_resident {
                 OUT_RESIDENT
@@ -238,10 +262,13 @@ impl<'a> Lowering<'a> {
 
                 out.current = cpu_blk;
                 let saved_in_device = self.in_device;
+                let saved_in_f16 = self.in_f16_device;
                 let saved_kernels = self.gpu_kernels.take();
                 self.in_device = 0;
+                self.in_f16_device = 0;
                 self.round(out, &f.round, Some((&home, element, &indices)), env);
                 self.in_device = saved_in_device;
+                self.in_f16_device = saved_in_f16;
                 self.gpu_kernels = saved_kernels;
                 let cpu_vals = if boxed {
                     vec![home.frame]
@@ -266,7 +293,18 @@ impl<'a> Lowering<'a> {
                 out.current = gpu_blk;
                 let want_ty = spec.output.element.scalar_type();
                 if let Some(&(dst_ty, dst_place)) = home.scalars.first() {
-                    if boxed {
+                    if spec.output.element == ElementType::F16
+                        && dst_ty == form::Type::Float(form::FloatBits::F32)
+                    {
+                        self.copy_f16_to_f32_loop(
+                            out,
+                            recv_frame,
+                            home.frame,
+                            size,
+                            home.stride,
+                            dst_place,
+                        );
+                    } else if boxed {
                         Self::copy_gpu_narrow_loop(
                             out,
                             recv_frame,
@@ -313,10 +351,13 @@ impl<'a> Lowering<'a> {
 
             out.current = cpu_blk;
             let saved_in_device = self.in_device;
+            let saved_in_f16 = self.in_f16_device;
             let saved_kernels = self.gpu_kernels.take();
             self.in_device = 0;
+            self.in_f16_device = 0;
             self.lower_for_cpu(out, f, &home, element, &indices, boxed, env);
             self.in_device = saved_in_device;
+            self.in_f16_device = saved_in_f16;
             self.gpu_kernels = saved_kernels;
             out.blocks[out.current].end = form::End::Jump(form::Jump {
                 block: done_blk,
@@ -442,10 +483,10 @@ impl<'a> Lowering<'a> {
             let (name, idxs) = Self::extract_indexed_names(expr)?;
             match idxs.as_slice() {
                 [x0, x1] if *x0 == i_name && *x1 == k_name => {
-                    Some((lookup_mat(name, [m, k])?, false))
+                    Some((lookup_mat(&name, [m, k])?, false))
                 }
                 [x0, x1] if *x0 == k_name && *x1 == i_name => {
-                    Some((lookup_mat(name, [k, m])?, true))
+                    Some((lookup_mat(&name, [k, m])?, true))
                 }
                 _ => None,
             }
@@ -454,7 +495,7 @@ impl<'a> Lowering<'a> {
         let match_b = |expr: &Expr| -> Option<form::Value> {
             let (name, idxs) = Self::extract_indexed_names(expr)?;
             match idxs.as_slice() {
-                [x0, x1] if *x0 == k_name && *x1 == j_name => lookup_mat(name, [k, n]),
+                [x0, x1] if *x0 == k_name && *x1 == j_name => lookup_mat(&name, [k, n]),
                 _ => None,
             }
         };
@@ -788,21 +829,51 @@ impl<'a> Lowering<'a> {
             return res;
         }
         let mut prev_skip = None;
+        let mut temp_red_bound: Option<(usize, Ty, Vec<form::Value>)> = None;
         let extracted_spec = if self.in_device > 0 && !self.in_comptime && !self.in_gpu_kernel {
             let arg_expr = &call.args[0].value;
             let arg_ty = self.typed.type_of(arg_expr, env);
             if let Expr::For(f) = arg_expr {
-                let spec = self.extract_for_kernel(out, &arg_ty, f, kind, env);
-                if spec.is_some() {
-                    prev_skip = self.skip_for_addr.replace(addr(arg_expr));
+                match self.extract_for_kernel(out, &arg_ty, f, kind, env) {
+                    Ok(spec) => {
+                        prev_skip = self.skip_for_addr.replace(addr(arg_expr));
+                        Some(spec)
+                    }
+                    Err(reason) => {
+                        self.errors.push(Error::new(
+                            call.pos,
+                            format!(
+                                "cannot compile `{}` reduction to GPU kernel: {reason}",
+                                call.callee
+                            ),
+                        ));
+                        None
+                    }
                 }
-                spec
             } else {
                 let direct_name = match arg_expr {
-                    Expr::Name { name, .. } => Some(name.as_str()),
-                    _ => None,
+                    Expr::Name { name, .. } => name.as_str(),
+                    _ => {
+                        let saved_len = out.names().len();
+                        let (eval_ty, eval_vals) = self.expr(out, arg_expr, env);
+                        out.define("__gpu_red_in", eval_ty.clone(), eval_vals.clone());
+                        temp_red_bound = Some((saved_len, eval_ty, eval_vals));
+                        "__gpu_red_in"
+                    }
                 };
-                self.extract_direct_reduction_kernel(&arg_ty, kind, direct_name)
+                match self.extract_direct_reduction_kernel(&arg_ty, kind, Some(direct_name)) {
+                    Ok(spec) => Some(spec),
+                    Err(reason) => {
+                        self.errors.push(Error::new(
+                            call.pos,
+                            format!(
+                                "cannot compile `{}` reduction to GPU kernel: {reason}",
+                                call.callee
+                            ),
+                        ));
+                        None
+                    }
+                }
             }
         } else {
             None
@@ -810,15 +881,40 @@ impl<'a> Lowering<'a> {
         if let Some(ref spec) = extracted_spec
             && let Some(kernels) = self.gpu_kernels.as_mut()
         {
-            kernels.push(spec.clone());
+            kernels.push((spec.clone(), call.pos));
         }
 
-        let can_dispatch_native = matches!(&call.args[0].value, Expr::For(_) | Expr::Name { .. });
-        if can_dispatch_native
-            && let Some(ref spec) = extracted_spec
-            && let Some((kernel_id, datum_idx)) = self.embed_gpu_kernel_blob(spec)
-            && let Some((bindings_ptr, binding_count)) = self.build_gpu_bindings(out, spec)
-        {
+        if let Some(ref spec) = extracted_spec {
+            let bindings_res = self.build_gpu_bindings(out, spec);
+            if let Some((saved_len, _, _)) = &temp_red_bound {
+                out.names_mut().truncate(*saved_len);
+            }
+            let (bindings_ptr, binding_count) = match bindings_res {
+                Ok(b) => b,
+                Err(reason) => {
+                    self.errors.push(Error::new(
+                        call.pos,
+                        format!("cannot bind GPU reduction inputs: {reason}"),
+                    ));
+                    if self.skip_for_addr == Some(addr(&call.args[0].value)) {
+                        self.skip_for_addr = prev_skip;
+                    }
+                    let (arg_ty, _) = self.expr(out, &call.args[0].value, env);
+                    let (elem_ty, _) = arg_ty.elements().expect("checked");
+                    let zeros = self
+                        .scalars(elem_ty)
+                        .into_iter()
+                        .map(|k| match k {
+                            form::Type::Int(bits) => out.int(bits, 0),
+                            form::Type::Float(bits) => out.float(bits, 0),
+                            form::Type::Address => out.constant(form::Constant::Null, k),
+                            form::Type::Vector(_) => out.int(form::Bits::B64, 0),
+                        })
+                        .collect();
+                    return (elem_ty.clone(), zeros);
+                }
+            };
+            let (kernel_id, datum_idx) = self.embed_gpu_kernel_blob(spec, call.pos);
             let out_bytes = u64::from(spec.output.element.byte_stride());
             let fty = spec.output.element.scalar_type();
             let out_slot = out.emit(
@@ -872,9 +968,62 @@ impl<'a> Lowering<'a> {
 
             out.current = cpu_blk;
             let saved_in_device = self.in_device;
+            let saved_in_f16 = self.in_f16_device;
             let saved_kernels = self.gpu_kernels.take();
             self.in_device = 0;
-            let (elem_ty, acc) = if let Some((et, vals)) =
+            self.in_f16_device = 0;
+            let (elem_ty, acc) = if let Some((_, eval_ty, eval_vals)) = temp_red_bound.take() {
+                let (elem_ty, total) = eval_ty.elements().expect("checked");
+                let Ty::Float(size) = *elem_ty else {
+                    unreachable!("checked")
+                };
+                let fbits = float_bits(size);
+                let vals = if self.is_boxed_array(&eval_ty) && eval_vals.len() == 1 {
+                    let elem_scalars = self.scalars(elem_ty);
+                    let (_, stride) = form::element(&elem_scalars);
+                    let mut loaded = Vec::with_capacity(total as usize);
+                    for i in 0..total {
+                        let a = out.moved(eval_vals[0], i * stride);
+                        loaded.push(
+                            out.emit(
+                                form::Op::Load {
+                                    ty: fty,
+                                    address: a,
+                                },
+                                vec![fty],
+                            )[0],
+                        );
+                    }
+                    loaded
+                } else {
+                    eval_vals
+                };
+                let mut acc = match vals.first() {
+                    Some(&first) => first,
+                    None => match fbits {
+                        form::FloatBits::F32 => {
+                            out.constant(form::Constant::Float(0.0f32.to_bits() as u64), fty)
+                        }
+                        form::FloatBits::F64 => {
+                            out.constant(form::Constant::Float(0.0f64.to_bits()), fty)
+                        }
+                    },
+                };
+                for &v in vals.iter().skip(1) {
+                    acc = out.float_binary(form::FloatBinary::Add, acc, v);
+                }
+                if call.callee == "mean" {
+                    let denom = match fbits {
+                        form::FloatBits::F32 => out
+                            .constant(form::Constant::Float((total as f32).to_bits() as u64), fty),
+                        form::FloatBits::F64 => {
+                            out.constant(form::Constant::Float((total as f64).to_bits()), fty)
+                        }
+                    };
+                    acc = out.float_binary(form::FloatBinary::Div, acc, denom);
+                }
+                (elem_ty.clone(), acc)
+            } else if let Some((et, vals)) =
                 self.reduction_loop(out, &call.args[0].value, kind, env)
             {
                 if self.skip_for_addr == Some(addr(&call.args[0].value)) {
@@ -918,6 +1067,7 @@ impl<'a> Lowering<'a> {
                 (elem_ty.clone(), acc)
             };
             self.in_device = saved_in_device;
+            self.in_f16_device = saved_in_f16;
             self.gpu_kernels = saved_kernels;
             out.blocks[out.current].end = form::End::Jump(form::Jump {
                 block: done_blk,
@@ -1015,6 +1165,11 @@ impl<'a> Lowering<'a> {
                 .rev()
                 .find(|b| b.name == *name)
                 .and_then(|b| b.home.clone())
+        {
+            Some((home.frame, home.stride))
+        } else if self.in_gpu_kernel
+            && let Some(path) = field_access_path(arg_expr)
+            && let Some(home) = out.field_homes.get(&path)
         {
             Some((home.frame, home.stride))
         } else if self.is_boxed_array(&arg_ty) {
@@ -1129,12 +1284,21 @@ impl<'a> Lowering<'a> {
         f: &'a For,
         reduction: ReductionKind,
         env: &[Ty],
-    ) -> Option<KernelSpec> {
-        let (element, total) = ty.elements()?;
+    ) -> Result<KernelSpec, String> {
+        let Some((element, total)) = ty.elements() else {
+            return Err("expected fixed-size array or matrix type".to_string());
+        };
         if total == 0 {
-            return None;
+            return Err(
+                "cannot compile empty zero-length `for` comprehension to GPU kernel".to_string(),
+            );
         }
-        let out_et = element_type_of(element)?;
+        let Some(out_et) = self.gpu_element_type(element) else {
+            let desc = self.typed.defs.describe(element, &Scope::default());
+            return Err(format!(
+                "unsupported GPU kernel element type `{desc}` (expected scalar numeric or enum)"
+            ));
+        };
         let sizes = match ty {
             Ty::Matrix(_, sizes) => sizes.clone(),
             _ => vec![total],
@@ -1155,6 +1319,9 @@ impl<'a> Lowering<'a> {
         for &(idx_name, _) in &indices {
             referenced.remove(idx_name);
         }
+        let mut used_paths: HashSet<(String, Vec<String>)> = HashSet::new();
+        let mut bare_names: HashSet<String> = HashSet::new();
+        collect_field_uses(&f.round.body, &mut used_paths, &mut bare_names);
 
         let mut kout = Out::new();
         kout.place = out.place;
@@ -1162,7 +1329,7 @@ impl<'a> Lowering<'a> {
 
         let gid = add_kernel_param(&mut kout, form::Type::Int(form::Bits::B32));
 
-        // Bind captured outer arrays/matrices and scalars as storage buffer inputs.
+        // Bind captured outer arrays/matrices, scalars, structs, and tuples as storage buffer inputs.
         let mut inputs = Vec::new();
         let mut seen_names = HashSet::new();
         // Walk from innermost to outermost within the active frame to respect shadowing,
@@ -1178,7 +1345,7 @@ impl<'a> Lowering<'a> {
         for b in captured {
             if let Some((in_elem, in_size)) = b.ty.elements()
                 && in_size > 0
-                && let Some(in_et) = element_type_of(in_elem)
+                && let Some(in_et) = self.gpu_element_type(in_elem)
             {
                 let in_shape = match &b.ty {
                     Ty::Matrix(_, s) => s.iter().map(|&n| n as u32).collect(),
@@ -1212,10 +1379,7 @@ impl<'a> Lowering<'a> {
                     home: Some(home),
                     comptime: None,
                 });
-            } else {
-                // Captured variable has a type not supported as a GPU storage buffer
-                // (e.g., `bool`, `u64`, struct, or closure); skip kernel extraction cleanly.
-                let in_et = element_type_of(&b.ty)?;
+            } else if let Some(in_et) = self.gpu_element_type(&b.ty) {
                 let binding = inputs.len() as u32;
                 inputs.push(BufferBinding {
                     binding,
@@ -1226,19 +1390,14 @@ impl<'a> Lowering<'a> {
                     writable: false,
                 });
                 let buf_addr = add_kernel_param(&mut kout, form::Type::Address);
-                let mut val = kout.emit(
+                let loaded = kout.emit(
                     form::Op::Load {
                         ty: in_et.scalar_type(),
                         address: buf_addr,
                     },
                     vec![in_et.scalar_type()],
                 )[0];
-                if let Ty::Int(int_ty) = b.ty {
-                    let b_bits = bits_of(int_ty);
-                    if b_bits.count() < 32 {
-                        val = kout.emit(form::Op::Narrow(val), vec![form::Type::Int(b_bits)])[0];
-                    }
-                }
+                let val = self.narrow_gpu_loaded_scalar(&mut kout, &b.ty, loaded);
                 kout.names_mut().push(Bound {
                     name: b.name.clone(),
                     ty: b.ty.clone(),
@@ -1247,6 +1406,41 @@ impl<'a> Lowering<'a> {
                     home: None,
                     comptime: None,
                 });
+            } else if matches!(b.ty, Ty::Struct(..) | Ty::Tuple(..)) {
+                let bind_all = bare_names.contains(&b.name);
+                let mut path = Vec::new();
+                let vals = self.bind_gpu_capture_ty(
+                    &mut kout,
+                    &mut inputs,
+                    &b.name,
+                    &mut path,
+                    &b.ty,
+                    &used_paths,
+                    bind_all,
+                )?;
+                kout.names_mut().push(Bound {
+                    name: b.name.clone(),
+                    ty: b.ty.clone(),
+                    values: vals,
+                    func: None,
+                    home: None,
+                    comptime: None,
+                });
+            } else if self.size(&b.ty) == 0 {
+                kout.names_mut().push(Bound {
+                    name: b.name.clone(),
+                    ty: b.ty.clone(),
+                    values: Vec::new(),
+                    func: None,
+                    home: None,
+                    comptime: None,
+                });
+            } else {
+                let desc = self.typed.defs.describe(&b.ty, &Scope::default());
+                return Err(format!(
+                    "captured variable `{}` has unsupported GPU type `{desc}`",
+                    b.name
+                ));
             }
         }
 
@@ -1258,7 +1452,7 @@ impl<'a> Lowering<'a> {
         let prev_in_gpu_kernel = self.in_gpu_kernel;
         let Some(Stmt::Expr(last_expr)) = f.round.body.last() else {
             self.gpu_kernels = saved_kernels;
-            return None;
+            return Err("`for` comprehension body must end with a value expression".to_string());
         };
         self.in_gpu_kernel = true;
         let gives = self.block(&mut kout, &f.round.body, env);
@@ -1268,7 +1462,10 @@ impl<'a> Lowering<'a> {
         self.gpu_kernels = saved_kernels;
 
         if held.len() != 1 {
-            return None;
+            return Err(format!(
+                "GPU kernel body must produce a single scalar value, got {}",
+                held.len()
+            ));
         }
         kout.blocks[kout.current].end = form::End::Return(held);
 
@@ -1277,7 +1474,7 @@ impl<'a> Lowering<'a> {
             ReductionKind::None => (total as u32, shape.clone()),
             ReductionKind::Sum | ReductionKind::Mean => (1, vec![1]),
         };
-        let output = BufferBinding {
+        let mut output = BufferBinding {
             binding: out_binding,
             name: "out".to_string(),
             element: out_et,
@@ -1306,13 +1503,30 @@ impl<'a> Lowering<'a> {
         } else {
             None
         };
+        // Inside `std.gpu.run_f16`, upgrade tiled f32 GEMM contractions to half-precision
+        // (`f16`) storage buffers with `f32` accumulation.
+        if self.in_f16_device > 0
+            && let Some(ref g) = gemm
+            && output.element == ElementType::F32
+            && inputs[g.a_input].element == ElementType::F32
+            && inputs[g.b_input].element == ElementType::F32
+        {
+            inputs[g.a_input].element = ElementType::F16;
+            inputs[g.b_input].element = ElementType::F16;
+            if let Some(bi) = g.bias_input
+                && inputs[bi].element == ElementType::F32
+            {
+                inputs[bi].element = ElementType::F16;
+            }
+            output.element = ElementType::F16;
+        }
         let local_size = if gemm.is_some() {
             [GEMM_TILE, GEMM_TILE, 1]
         } else {
             [DEFAULT_LOCAL_SIZE, 1, 1]
         };
 
-        Some(KernelSpec {
+        Ok(KernelSpec {
             name,
             shape,
             total_elements: total as u32,
@@ -1323,6 +1537,175 @@ impl<'a> Lowering<'a> {
             gemm,
             body: body_fn,
         })
+    }
+
+    /// Recursively binds leaf fields of a captured struct or tuple for GPU kernel
+    /// extraction, emitting buffer bindings only for fields that are referenced.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_gpu_capture_ty(
+        &self,
+        kout: &mut Out<'a>,
+        inputs: &mut Vec<BufferBinding>,
+        root_name: &str,
+        path: &mut Vec<String>,
+        ty: &Ty,
+        used_paths: &HashSet<(String, Vec<String>)>,
+        bind_all: bool,
+    ) -> Result<Vec<form::Value>, String> {
+        let needed = bind_all
+            || used_paths.iter().any(|(r, p)| {
+                r == root_name && (p.starts_with(path.as_slice()) || path.starts_with(p.as_slice()))
+            });
+        if !needed {
+            let kinds = self.scalars(ty);
+            let mut zeros = Vec::with_capacity(kinds.len());
+            for k in kinds {
+                let z = match k {
+                    form::Type::Int(bits) => kout.int(bits, 0),
+                    form::Type::Float(bits) => kout.float(bits, 0),
+                    form::Type::Address => kout.constant(form::Constant::Null, k),
+                    form::Type::Vector(_) => {
+                        return Err("unsupported SIMD vector in captured GPU struct".to_string());
+                    }
+                };
+                zeros.push(z);
+            }
+            return Ok(zeros);
+        }
+
+        if let Some((in_elem, in_size)) = ty.elements()
+            && in_size > 0
+            && let Some(in_et) = self.gpu_element_type(in_elem)
+        {
+            let in_shape = match ty {
+                Ty::Matrix(_, s) => s.iter().map(|&n| n as u32).collect(),
+                _ => vec![in_size as u32],
+            };
+            let full_name = if path.is_empty() {
+                root_name.to_string()
+            } else {
+                format!("{root_name}.{}", path.join("."))
+            };
+            let binding = inputs.len() as u32;
+            inputs.push(BufferBinding {
+                binding,
+                name: full_name,
+                element: in_et,
+                len: in_size as u32,
+                shape: in_shape,
+                writable: false,
+            });
+            let buf_addr = add_kernel_param(kout, form::Type::Address);
+            let home = Home {
+                frame: buf_addr,
+                scalars: vec![(in_et.scalar_type(), 0)],
+                stride: u64::from(in_et.byte_stride()),
+                size: in_size,
+            };
+            kout.field_homes
+                .insert((root_name.to_string(), path.clone()), home);
+            if self.is_boxed_array(ty) {
+                return Ok(vec![buf_addr]);
+            }
+            if bind_all {
+                let mut loaded = Vec::with_capacity(in_size as usize);
+                let stride = u64::from(in_et.byte_stride());
+                for i in 0..in_size {
+                    let addr = kout.moved(buf_addr, i * stride);
+                    let raw = kout.emit(
+                        form::Op::Load {
+                            ty: in_et.scalar_type(),
+                            address: addr,
+                        },
+                        vec![in_et.scalar_type()],
+                    )[0];
+                    let val = self.narrow_gpu_loaded_scalar(kout, in_elem, raw);
+                    loaded.push(val);
+                }
+                return Ok(loaded);
+            }
+            // Accessed directly via `kout.field_homes`; fill placeholder scalars.
+            let kinds = self.scalars(ty);
+            let mut zeros = Vec::with_capacity(kinds.len());
+            for k in kinds {
+                zeros.push(match k {
+                    form::Type::Int(bits) => kout.int(bits, 0),
+                    form::Type::Float(bits) => kout.float(bits, 0),
+                    form::Type::Address => kout.constant(form::Constant::Null, k),
+                    form::Type::Vector(_) => {
+                        return Err("unsupported SIMD vector in captured GPU struct".to_string());
+                    }
+                });
+            }
+            return Ok(zeros);
+        }
+
+        if let Some(in_et) = self.gpu_element_type(ty) {
+            let full_name = if path.is_empty() {
+                root_name.to_string()
+            } else {
+                format!("{root_name}.{}", path.join("."))
+            };
+            let binding = inputs.len() as u32;
+            inputs.push(BufferBinding {
+                binding,
+                name: full_name,
+                element: in_et,
+                len: 1,
+                shape: vec![1],
+                writable: false,
+            });
+            let buf_addr = add_kernel_param(kout, form::Type::Address);
+            let raw = kout.emit(
+                form::Op::Load {
+                    ty: in_et.scalar_type(),
+                    address: buf_addr,
+                },
+                vec![in_et.scalar_type()],
+            )[0];
+            let val = self.narrow_gpu_loaded_scalar(kout, ty, raw);
+            return Ok(vec![val]);
+        }
+
+        match ty {
+            Ty::Struct(s, args) => {
+                let mut vals = Vec::new();
+                for (fdef, fty_raw) in self.typed.defs.file.structs[*s]
+                    .fields
+                    .iter()
+                    .zip(&self.typed.defs.fields[*s])
+                {
+                    let fty = fty_raw.subst(args);
+                    path.push(fdef.name.clone());
+                    let fvals = self.bind_gpu_capture_ty(
+                        kout, inputs, root_name, path, &fty, used_paths, bind_all,
+                    )?;
+                    path.pop();
+                    vals.extend(fvals);
+                }
+                Ok(vals)
+            }
+            Ty::Tuple(items) => {
+                let mut vals = Vec::new();
+                for (i, item_ty) in items.iter().enumerate() {
+                    path.push(i.to_string());
+                    let ivals = self.bind_gpu_capture_ty(
+                        kout, inputs, root_name, path, item_ty, used_paths, bind_all,
+                    )?;
+                    path.pop();
+                    vals.extend(ivals);
+                }
+                Ok(vals)
+            }
+            _ if self.size(ty) == 0 => Ok(Vec::new()),
+            _ => {
+                let desc = self.typed.defs.describe(ty, &Scope::default());
+                Err(format!(
+                    "captured field `{root_name}.{}` has unsupported GPU type `{desc}`",
+                    path.join(".")
+                ))
+            }
+        }
     }
 
     /// Detects 2D or batched 3D matrix-multiply contraction patterns:
@@ -1502,12 +1885,16 @@ impl<'a> Lowering<'a> {
         })
     }
 
-    fn extract_indexed_names(expr: &Expr) -> Option<(&str, Vec<&str>)> {
+    fn extract_indexed_names(expr: &Expr) -> Option<(String, Vec<&str>)> {
         let Expr::Index { of, index, .. } = expr else {
             return None;
         };
-        let Expr::Name { name: buf_name, .. } = of.as_ref() else {
-            return None;
+        let buf_name = match of.as_ref() {
+            Expr::Name { name, .. } => name.clone(),
+            other => {
+                let (root, fields) = field_access_path(other)?;
+                format!("{root}.{}", fields.join("."))
+            }
         };
         let idxs = match index.as_ref() {
             Expr::Name { name, .. } => vec![name.as_str()],
@@ -1523,7 +1910,7 @@ impl<'a> Lowering<'a> {
             }
             _ => return None,
         };
-        Some((buf_name.as_str(), idxs))
+        Some((buf_name, idxs))
     }
 
     fn match_bias_index(
@@ -1552,12 +1939,17 @@ impl<'a> Lowering<'a> {
         arg_ty: &Ty,
         reduction: ReductionKind,
         direct_name: Option<&str>,
-    ) -> Option<KernelSpec> {
-        let (element, total) = arg_ty.elements()?;
+    ) -> Result<KernelSpec, String> {
+        let Some((element, total)) = arg_ty.elements() else {
+            return Err("expected fixed-size array or matrix for GPU reduction".to_string());
+        };
         if total == 0 {
-            return None;
+            return Err("cannot compile empty zero-length GPU reduction".to_string());
         }
-        let et = element_type_of(element)?;
+        let Some(et) = element_type_of(element) else {
+            let desc = self.typed.defs.describe(element, &Scope::default());
+            return Err(format!("unsupported GPU reduction element type `{desc}`"));
+        };
         let shape = match arg_ty {
             Ty::Matrix(_, sizes) => sizes.iter().map(|&n| n as u32).collect(),
             _ => vec![total as u32],
@@ -1594,7 +1986,7 @@ impl<'a> Lowering<'a> {
             name: name.clone(),
         };
 
-        Some(KernelSpec {
+        Ok(KernelSpec {
             name,
             shape: shape.clone(),
             total_elements: total as u32,
@@ -1621,24 +2013,16 @@ impl<'a> Lowering<'a> {
         })
     }
 
-    /// Compiles `spec` to both SPIR-V (Linux/Windows) and MSL (macOS) and embeds
-    /// `[spirv_len: u32][msl_len: u32][spirv_blob][msl_blob]` into `self.data`.
-    fn embed_gpu_kernel_blob(&mut self, spec: &KernelSpec) -> Option<(u32, usize)> {
+    /// Reserves a data slot for `spec` and schedules deferred SPIR-V + MSL
+    /// compilation once all helper functions have been lowered and can be inlined.
+    fn embed_gpu_kernel_blob(&mut self, spec: &KernelSpec, pos: Pos) -> (u32, usize) {
         let kernel_id = self.next_gpu_kernel_id;
-        let spirv_blob = encode_kernel_blob(kernel_id, spec, false).unwrap_or_default();
-        let msl_blob = encode_kernel_blob(kernel_id, spec, true).unwrap_or_default();
-        if spirv_blob.is_empty() && msl_blob.is_empty() {
-            return None;
-        }
         self.next_gpu_kernel_id += 1;
-        let mut combined = Vec::with_capacity(8 + spirv_blob.len() + msl_blob.len());
-        combined.extend_from_slice(&(spirv_blob.len() as u32).to_le_bytes());
-        combined.extend_from_slice(&(msl_blob.len() as u32).to_le_bytes());
-        combined.extend_from_slice(&spirv_blob);
-        combined.extend_from_slice(&msl_blob);
         let datum_idx = self.data.len();
-        self.data.push(form::Datum::from(combined));
-        Some((kernel_id, datum_idx))
+        self.data.push(form::Datum::from(Vec::new()));
+        self.pending_compute_blobs
+            .push((datum_idx, kernel_id, spec.clone(), pos));
+        (kernel_id, datum_idx)
     }
 
     /// Copies `count` elements from `src_ptr` (GPU element stride `src_stride`,
@@ -1852,13 +2236,268 @@ impl<'a> Lowering<'a> {
         (frame, byte_len)
     }
 
+    /// Finds the scalar function index for `std.gpu.f32_to_f16` or `std.gpu.f16_to_f32`
+    /// as a CPU copy (`Body::Copy`) for host staging conversions.
+    fn std_gpu_f16_helper(&mut self, helper_name: &str) -> Option<usize> {
+        let defs = self.typed.defs;
+        let f_idx = defs.file.functions.iter().position(|f| {
+            written_name(&f.name) == helper_name
+                && defs
+                    .file
+                    .modules
+                    .iter()
+                    .any(|(n, label)| *n == module_of(f.pos) && label == "std.gpu")
+        })?;
+        let saved_in_device = self.in_device;
+        let saved_in_f16 = self.in_f16_device;
+        self.in_device = 0;
+        self.in_f16_device = 0;
+        let fn_id = self.place(Body::Copy(Instance {
+            template: Template::Free(f_idx),
+            args: Vec::new(),
+        }));
+        self.in_device = saved_in_device;
+        self.in_f16_device = saved_in_f16;
+        Some(fn_id)
+    }
+
+    /// Packs `count` `f32` values from `src_ptr` (stride `src_stride`) into
+    /// `dst_ptr` (2 bytes per element `u16` IEEE 754 binary16) in a tight loop.
+    fn copy_f32_to_f16_loop(
+        &mut self,
+        out: &mut Out<'a>,
+        src_ptr: form::Value,
+        dst_ptr: form::Value,
+        count: u64,
+        src_stride: u64,
+    ) {
+        let f32_to_f16 = self
+            .std_gpu_f16_helper("f32_to_f16")
+            .expect("std.gpu.f32_to_f16");
+        let start = out.int(form::Bits::B64, 0);
+        let limit = out.int(form::Bits::B64, i128::from(count));
+        let header = out.new_block();
+        let idx = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[header].params = vec![idx];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: header,
+            args: vec![start],
+        });
+
+        out.current = header;
+        let cond = out.compare(form::Compare::LessU, idx, limit);
+        let exit = out.new_block();
+        let body = out.new_block();
+        out.blocks[header].end = form::End::Switch {
+            on: cond,
+            jumps: vec![
+                form::Jump {
+                    block: exit,
+                    args: Vec::new(),
+                },
+                form::Jump {
+                    block: body,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = body;
+        let s_stride = out.int(form::Bits::B64, i128::from(src_stride));
+        let s_off = out.binary(form::Binary::Mul, idx, s_stride);
+        let s_addr = out.binary(form::Binary::Add, src_ptr, s_off);
+        let fval = out.emit(
+            form::Op::Load {
+                ty: form::Type::Float(form::FloatBits::F32),
+                address: s_addr,
+            },
+            vec![form::Type::Float(form::FloatBits::F32)],
+        )[0];
+        let packed = out.emit(
+            form::Op::Call {
+                function: f32_to_f16,
+                args: vec![fval],
+            },
+            vec![form::Type::Int(form::Bits::B16)],
+        )[0];
+        let d_stride = out.int(form::Bits::B64, 2);
+        let d_off = out.binary(form::Binary::Mul, idx, d_stride);
+        let d_addr = out.binary(form::Binary::Add, dst_ptr, d_off);
+        out.emit(
+            form::Op::Store {
+                ty: form::Type::Int(form::Bits::B16),
+                address: d_addr,
+                value: packed,
+            },
+            Vec::new(),
+        );
+        let one = out.int(form::Bits::B64, 1);
+        let next = out.binary(form::Binary::Add, idx, one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: header,
+            args: vec![next],
+        });
+
+        out.current = exit;
+    }
+
+    /// Unpacks `count` `u16` IEEE 754 binary16 values from `src_ptr` (2 bytes/elem)
+    /// into `f32` values at `dst_ptr` (stride `dst_stride`, field offset `dst_place`).
+    fn copy_f16_to_f32_loop(
+        &mut self,
+        out: &mut Out<'a>,
+        src_ptr: form::Value,
+        dst_ptr: form::Value,
+        count: u64,
+        dst_stride: u64,
+        dst_place: u64,
+    ) {
+        let f16_to_f32 = self
+            .std_gpu_f16_helper("f16_to_f32")
+            .expect("std.gpu.f16_to_f32");
+        let start = out.int(form::Bits::B64, 0);
+        let limit = out.int(form::Bits::B64, i128::from(count));
+        let header = out.new_block();
+        let idx = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[header].params = vec![idx];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: header,
+            args: vec![start],
+        });
+
+        out.current = header;
+        let cond = out.compare(form::Compare::LessU, idx, limit);
+        let exit = out.new_block();
+        let body = out.new_block();
+        out.blocks[header].end = form::End::Switch {
+            on: cond,
+            jumps: vec![
+                form::Jump {
+                    block: exit,
+                    args: Vec::new(),
+                },
+                form::Jump {
+                    block: body,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = body;
+        let s_stride = out.int(form::Bits::B64, 2);
+        let s_off = out.binary(form::Binary::Mul, idx, s_stride);
+        let s_addr = out.binary(form::Binary::Add, src_ptr, s_off);
+        let bits = out.emit(
+            form::Op::Load {
+                ty: form::Type::Int(form::Bits::B16),
+                address: s_addr,
+            },
+            vec![form::Type::Int(form::Bits::B16)],
+        )[0];
+        let unpacked = out.emit(
+            form::Op::Call {
+                function: f16_to_f32,
+                args: vec![bits],
+            },
+            vec![form::Type::Float(form::FloatBits::F32)],
+        )[0];
+        let d_stride = out.int(form::Bits::B64, i128::from(dst_stride));
+        let d_off = out.binary(form::Binary::Mul, idx, d_stride);
+        let d_base = out.binary(form::Binary::Add, dst_ptr, d_off);
+        let d_addr = out.moved(d_base, dst_place);
+        out.emit(
+            form::Op::Store {
+                ty: form::Type::Float(form::FloatBits::F32),
+                address: d_addr,
+                value: unpacked,
+            },
+            Vec::new(),
+        );
+        let one = out.int(form::Bits::B64, 1);
+        let next = out.binary(form::Binary::Add, idx, one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: header,
+            args: vec![next],
+        });
+
+        out.current = exit;
+    }
+
+    /// Resolves a dotted input path (e.g. `"layer.weight"`) from `out`'s active frame,
+    /// returning `(field_ty, field_values, field_home)`.
+    fn resolve_gpu_input_binding(
+        &mut self,
+        out: &mut Out<'a>,
+        name: &str,
+    ) -> Result<(Ty, Vec<form::Value>, Option<Home>), String> {
+        let mut parts = name.split('.');
+        let root_name = parts.next().unwrap_or(name);
+        let bound = out.frames[out.at]
+            .iter()
+            .rev()
+            .find(|b| b.name == root_name)
+            .cloned()
+            .ok_or_else(|| format!("captured GPU variable `{root_name}` not found in scope"))?;
+        let fields: Vec<&str> = parts.collect();
+        if fields.is_empty() {
+            return Ok((bound.ty, bound.values, bound.home));
+        }
+        let mut cur_ty = bound.ty.clone();
+        let mut cur_vals = self.open(out, &cur_ty, &bound.values);
+        for fname in fields {
+            match &cur_ty {
+                Ty::Struct(s, args) => {
+                    let mut start = 0usize;
+                    let mut found = None;
+                    for (fdef, fty_raw) in self.typed.defs.file.structs[*s]
+                        .fields
+                        .iter()
+                        .zip(&self.typed.defs.fields[*s])
+                    {
+                        let fty = fty_raw.subst(args);
+                        let sz = self.size(&fty);
+                        if fdef.name == fname {
+                            found = Some((fty, start, sz));
+                            break;
+                        }
+                        start += sz;
+                    }
+                    let (fty, start, sz) = found.ok_or_else(|| {
+                        format!("field `{fname}` not found while binding GPU input `{name}`")
+                    })?;
+                    cur_vals = cur_vals[start..start + sz].to_vec();
+                    cur_ty = fty;
+                }
+                Ty::Tuple(items) => {
+                    let idx: usize = fname.parse().map_err(|_| {
+                        format!("invalid tuple field `{fname}` while binding GPU input `{name}`")
+                    })?;
+                    let mut start = 0usize;
+                    for item in &items[..idx] {
+                        start += self.size(item);
+                    }
+                    let fty = items[idx].clone();
+                    let sz = self.size(&fty);
+                    cur_vals = cur_vals[start..start + sz].to_vec();
+                    cur_ty = fty;
+                }
+                _ => {
+                    return Err(format!(
+                        "cannot navigate field `{fname}` while binding GPU input `{name}`"
+                    ));
+                }
+            }
+        }
+        Ok((cur_ty, cur_vals, None))
+    }
+
     /// Builds the on-stack bindings table for `Runtime::GpuDispatch`.
     /// Each 24-byte entry is `[kind: u32, pad: u32, ptr_or_id: Address/u64, byte_len: u64]`.
     fn build_gpu_bindings(
         &mut self,
         out: &mut Out<'a>,
         spec: &KernelSpec,
-    ) -> Option<(form::Value, u64)> {
+    ) -> Result<(form::Value, u64), String> {
         let count = spec.inputs.len();
         let table = out.emit(
             form::Op::Frame {
@@ -1867,33 +2506,71 @@ impl<'a> Lowering<'a> {
             vec![form::Type::Address],
         )[0];
         for (idx, inp) in spec.inputs.iter().enumerate() {
-            let bound = out.frames[out.at]
-                .iter()
-                .rev()
-                .find(|b| b.name == inp.name)?
-                .clone();
+            let (bound_ty, bound_values, bound_home) =
+                self.resolve_gpu_input_binding(out, &inp.name)?;
             let elem_stride = u64::from(inp.element.byte_stride());
             let byte_len = u64::from(inp.len) * elem_stride;
-            let host_ptr = if let Some(ref home) = bound.home {
-                if home.stride == elem_stride {
+            let host_ptr = if let Some(ref home) = bound_home {
+                if inp.element == ElementType::F16 && home.stride == 4 {
+                    let bytes = out.int(form::Bits::B64, i128::from(byte_len.max(8)));
+                    let dst_ptr = out.emit(
+                        form::Op::System {
+                            call: form::System::Allocate,
+                            args: vec![bytes],
+                        },
+                        vec![form::Type::Address],
+                    )[0];
+                    self.copy_f32_to_f16_loop(
+                        out,
+                        home.frame,
+                        dst_ptr,
+                        u64::from(inp.len),
+                        home.stride,
+                    );
+                    dst_ptr
+                } else if home.stride == elem_stride {
                     home.frame
                 } else {
                     let vals = out.load_array(home);
                     if vals.len() != inp.len as usize {
-                        return None;
+                        return Err(format!(
+                            "GPU input `{}` element count mismatch (expected {}, got {})",
+                            inp.name,
+                            inp.len,
+                            vals.len()
+                        ));
                     }
                     Self::store_gpu_values_to_frame(out, &vals, inp.element).0
                 }
-            } else if self.is_boxed_array(&bound.ty) && bound.values.len() == 1 {
-                let (in_elem, _) = bound.ty.elements().expect("boxed array");
+            } else if self.is_boxed_array(&bound_ty) && bound_values.len() == 1 {
+                let (in_elem, _) = bound_ty.elements().expect("boxed array");
                 let elem_scalars = self.scalars(in_elem);
                 let (_, native_stride) = form::element(&elem_scalars);
-                if native_stride == elem_stride {
-                    bound.values[0]
+                if inp.element == ElementType::F16
+                    && elem_scalars[0] == form::Type::Float(form::FloatBits::F32)
+                {
+                    let bytes = out.int(form::Bits::B64, i128::from(byte_len.max(8)));
+                    let dst_ptr = out.emit(
+                        form::Op::System {
+                            call: form::System::Allocate,
+                            args: vec![bytes],
+                        },
+                        vec![form::Type::Address],
+                    )[0];
+                    self.copy_f32_to_f16_loop(
+                        out,
+                        bound_values[0],
+                        dst_ptr,
+                        u64::from(inp.len),
+                        native_stride,
+                    );
+                    dst_ptr
+                } else if native_stride == elem_stride {
+                    bound_values[0]
                 } else {
                     Self::copy_boxed_to_gpu_buf(
                         out,
-                        bound.values[0],
+                        bound_values[0],
                         u64::from(inp.len),
                         elem_scalars[0],
                         native_stride,
@@ -1901,10 +2578,28 @@ impl<'a> Lowering<'a> {
                     )
                 }
             } else {
-                if bound.values.len() != inp.len as usize {
-                    return None;
+                if bound_values.len() != inp.len as usize {
+                    return Err(format!(
+                        "GPU input `{}` scalar count mismatch (expected {}, got {})",
+                        inp.name,
+                        inp.len,
+                        bound_values.len()
+                    ));
                 }
-                Self::store_gpu_values_to_frame(out, &bound.values, inp.element).0
+                if inp.element == ElementType::F16 {
+                    let src_frame =
+                        Self::store_gpu_values_to_frame(out, &bound_values, ElementType::F32).0;
+                    let dst_frame = out.emit(
+                        form::Op::Frame {
+                            bytes: byte_len.max(8),
+                        },
+                        vec![form::Type::Address],
+                    )[0];
+                    self.copy_f32_to_f16_loop(out, src_frame, dst_frame, u64::from(inp.len), 4);
+                    dst_frame
+                } else {
+                    Self::store_gpu_values_to_frame(out, &bound_values, inp.element).0
+                }
             };
             let entry = out.moved(table, (idx as u64) * 24);
             let off8 = out.moved(entry, 8);
@@ -1918,7 +2613,9 @@ impl<'a> Lowering<'a> {
                 },
                 Vec::new(),
             );
-            if let Some(&handle) = out.gpu_handles.get(&inp.name) {
+            let handle_matches =
+                out.gpu_f16_handles.contains(&inp.name) == (inp.element == ElementType::F16);
+            if handle_matches && let Some(&handle) = out.gpu_handles.get(&inp.name) {
                 let zero64 = out.int(form::Bits::B64, 0);
                 let is_zero = out.compare(form::Compare::Equal, handle, zero64);
                 let res_blk = out.new_block();
@@ -1993,7 +2690,7 @@ impl<'a> Lowering<'a> {
                 );
             }
         }
-        Some((table, count as u64))
+        Ok((table, count as u64))
     }
 
     /// Lowers `std.gpu.upload(value)` so fixed-size GPU arrays/matrices are
@@ -2434,6 +3131,487 @@ impl<'a> Lowering<'a> {
             Some((gives.clone(), result_vals))
         }
     }
+
+    /// Packs `[n]f32` values (boxed or unboxed) into `[n]u16` half-precision values
+    /// and returns `(packed_ptr, packed_vals)` where `packed_ptr` points to `n * 2`
+    /// contiguous bytes of IEEE 754 binary16 bit patterns.
+    fn pack_f32_array_to_f16(
+        &mut self,
+        out: &mut Out<'a>,
+        f32_ty: &Ty,
+        f32_vals: &[form::Value],
+        packed_ty: &Ty,
+        total: u64,
+    ) -> Option<(form::Value, Vec<form::Value>)> {
+        let src_ptr = if self.is_boxed_array(f32_ty) && f32_vals.len() == 1 {
+            f32_vals[0]
+        } else if f32_vals.len() == total as usize {
+            Self::store_gpu_values_to_frame(out, f32_vals, ElementType::F32).0
+        } else {
+            return None;
+        };
+        let byte_len = total * 2;
+        if self.is_boxed_array(packed_ty) {
+            let (packed_elem, _) = packed_ty.elements()?;
+            let (dst_ptr, _, _) = self.alloc_boxed_array(out, packed_elem, total);
+            self.copy_f32_to_f16_loop(out, src_ptr, dst_ptr, total, 4);
+            Some((dst_ptr, vec![dst_ptr]))
+        } else {
+            let dst_frame = out.emit(
+                form::Op::Frame {
+                    bytes: byte_len.max(8),
+                },
+                vec![form::Type::Address],
+            )[0];
+            self.copy_f32_to_f16_loop(out, src_ptr, dst_frame, total, 4);
+            let mut vals = Vec::with_capacity(total as usize);
+            for i in 0..total {
+                let a = out.moved(dst_frame, i * 2);
+                vals.push(
+                    out.emit(
+                        form::Op::Load {
+                            ty: form::Type::Int(form::Bits::B16),
+                            address: a,
+                        },
+                        vec![form::Type::Int(form::Bits::B16)],
+                    )[0],
+                );
+            }
+            Some((dst_frame, vals))
+        }
+    }
+
+    /// Unpacks `[n]u16` half-precision values (from a contiguous `u16` buffer `src_ptr`)
+    /// into `[n]f32` values matching `f32_ty` (boxed or unboxed).
+    fn unpack_f16_ptr_to_f32_array(
+        &mut self,
+        out: &mut Out<'a>,
+        src_ptr: form::Value,
+        f32_ty: &Ty,
+        total: u64,
+    ) -> Option<Vec<form::Value>> {
+        let (f32_elem, _) = f32_ty.elements()?;
+        if self.is_boxed_array(f32_ty) {
+            let (dst_ptr, _, stride) = self.alloc_boxed_array(out, f32_elem, total);
+            self.copy_f16_to_f32_loop(out, src_ptr, dst_ptr, total, stride, 0);
+            Some(vec![dst_ptr])
+        } else {
+            let dst_frame = out.emit(
+                form::Op::Frame {
+                    bytes: (total * 4).max(8),
+                },
+                vec![form::Type::Address],
+            )[0];
+            self.copy_f16_to_f32_loop(out, src_ptr, dst_frame, total, 4, 0);
+            let mut vals = Vec::with_capacity(total as usize);
+            for i in 0..total {
+                let a = out.moved(dst_frame, i * 4);
+                vals.push(
+                    out.emit(
+                        form::Op::Load {
+                            ty: form::Type::Float(form::FloatBits::F32),
+                            address: a,
+                        },
+                        vec![form::Type::Float(form::FloatBits::F32)],
+                    )[0],
+                );
+            }
+            Some(vals)
+        }
+    }
+
+    /// Lowers `std.gpu.upload_f16(values: [n]f32) -> HalfBuffer[[n]u16]`, packing
+    /// into 2-byte `f16` storage and uploading to persistent GPU memory.
+    pub(super) fn gpu_upload_f16_call(
+        &mut self,
+        out: &mut Out<'a>,
+        call: &'a Call,
+        _instance: &Instance,
+        gives: &Ty,
+        env: &[Ty],
+    ) -> Option<(Ty, Vec<form::Value>)> {
+        if call.args.len() != 1 {
+            return None;
+        }
+        let Ty::Struct(_, ref t_args) = *gives else {
+            return None;
+        };
+        let packed_ty = t_args.first()?.clone();
+        let (_, total) = packed_ty.elements()?;
+        if total == 0 {
+            return None;
+        }
+        let (val_ty, val_scalars) = self.expr(out, &call.args[0].value, env);
+        let (packed_ptr, packed_vals) =
+            self.pack_f32_array_to_f16(out, &val_ty, &val_scalars, &packed_ty, total)?;
+        let blen = out.int(form::Bits::B64, i128::from(total * 2));
+        let handle = self.call_runtime(
+            out,
+            Runtime::GpuUpload,
+            vec![packed_ptr, blen],
+            vec![form::Type::Int(form::Bits::B64)],
+        )[0];
+        let mut out_vals = Vec::with_capacity(1 + packed_vals.len());
+        out_vals.push(handle);
+        out_vals.extend(packed_vals);
+        let closed = self.close(out, gives, out_vals);
+        Some((gives.clone(), closed))
+    }
+
+    /// Lowers `std.gpu.download_f16(take buf: HalfBuffer[[n]u16]) -> [n]f32`,
+    /// reading back half-precision bytes from GPU memory (or host fallback) and
+    /// unpacking to `f32`.
+    pub(super) fn gpu_download_f16_call(
+        &mut self,
+        out: &mut Out<'a>,
+        call: &'a Call,
+        _instance: &Instance,
+        gives: &Ty,
+        env: &[Ty],
+    ) -> Option<(Ty, Vec<form::Value>)> {
+        if call.args.len() != 1 {
+            return None;
+        }
+        let (buf_ty, raw_buf_scalars) = self.expr(out, &call.args[0].value, env);
+        let Ty::Struct(_, ref t_args) = buf_ty else {
+            return None;
+        };
+        let packed_ty = t_args.first()?.clone();
+        let (_, total) = packed_ty.elements()?;
+        if total == 0 {
+            return None;
+        }
+        let buf_scalars = self.open(out, &buf_ty, &raw_buf_scalars);
+        if buf_scalars.is_empty() {
+            return None;
+        }
+        let handle = buf_scalars[0];
+        let host_packed = &buf_scalars[1..];
+        let byte_len = total * 2;
+        let dst_ptr = if self.is_boxed_array(&packed_ty) {
+            let bytes = out.int(form::Bits::B64, i128::from(byte_len.max(8)));
+            out.emit(
+                form::Op::System {
+                    call: form::System::Allocate,
+                    args: vec![bytes],
+                },
+                vec![form::Type::Address],
+            )[0]
+        } else {
+            out.emit(
+                form::Op::Frame {
+                    bytes: byte_len.max(8),
+                },
+                vec![form::Type::Address],
+            )[0]
+        };
+        let blen = out.int(form::Bits::B64, i128::from(byte_len));
+        let free_flag = out.int(form::Bits::B8, 1);
+        let ok = self.call_runtime(
+            out,
+            Runtime::GpuDownload,
+            vec![handle, dst_ptr, blen, free_flag],
+            vec![form::Type::Int(form::Bits::B8)],
+        )[0];
+
+        let gpu_blk = out.new_block();
+        let cpu_blk = out.new_block();
+        let done_blk = out.new_block();
+        let done_ptr = out.fresh(form::Type::Address);
+        out.blocks[done_blk].params = vec![done_ptr];
+        out.switch_to(ok, vec![cpu_blk, gpu_blk]);
+
+        out.current = gpu_blk;
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: done_blk,
+            args: vec![dst_ptr],
+        });
+
+        out.current = cpu_blk;
+        let host_ptr = if self.is_boxed_array(&packed_ty) && host_packed.len() == 1 {
+            host_packed[0]
+        } else {
+            let frame = out.emit(
+                form::Op::Frame {
+                    bytes: byte_len.max(8),
+                },
+                vec![form::Type::Address],
+            )[0];
+            for (i, &v) in host_packed.iter().enumerate() {
+                let a = out.moved(frame, (i as u64) * 2);
+                out.emit(
+                    form::Op::Store {
+                        ty: form::Type::Int(form::Bits::B16),
+                        address: a,
+                        value: v,
+                    },
+                    Vec::new(),
+                );
+            }
+            frame
+        };
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: done_blk,
+            args: vec![host_ptr],
+        });
+
+        out.current = done_blk;
+        let unpacked = self.unpack_f16_ptr_to_f32_array(out, done_ptr, gives, total)?;
+        Some((gives.clone(), unpacked))
+    }
+
+    /// Lowers `std.gpu.run_f16(mut buf) { w -> (next, result) }`, executing the
+    /// body in `f16` GPU device mode (`in_f16_device > 0`) so tiled GEMM kernels
+    /// dispatch native `half`/`f16` storage with `f32` accumulation.
+    pub(super) fn gpu_run_f16_call(
+        &mut self,
+        out: &mut Out<'a>,
+        call: &'a Call,
+        _instance: &Instance,
+        gives: &Ty,
+        env: &[Ty],
+    ) -> Option<(Ty, Vec<form::Value>)> {
+        if call.args.len() != 2 {
+            return None;
+        }
+        let Expr::Name { name: buf_name, .. } = &call.args[0].value else {
+            return None;
+        };
+        let Expr::Lambda(lambda) = &call.args[1].value else {
+            return None;
+        };
+        if lambda.params.len() != 1 {
+            return None;
+        }
+        let buf_at = out.find(buf_name)?;
+        let buf_ty = out.names()[buf_at].ty.clone();
+        let Ty::Struct(_, ref t_args) = buf_ty else {
+            return None;
+        };
+        let packed_ty = t_args.first()?.clone();
+        let (_, total) = packed_ty.elements()?;
+        if total == 0 {
+            return None;
+        }
+        let f32_ty = Ty::Array(vec![Ty::Float(Float::F32)], total);
+        let raw_buf_vals = out.read(buf_at);
+        let buf_vals = self.open(out, &buf_ty, &raw_buf_vals);
+        if buf_vals.is_empty() {
+            return None;
+        }
+        let old_handle = buf_vals[0];
+        let old_packed = &buf_vals[1..];
+        let byte_len = total * 2;
+        let old_packed_ptr = if self.is_boxed_array(&packed_ty) && old_packed.len() == 1 {
+            old_packed[0]
+        } else {
+            let frame = out.emit(
+                form::Op::Frame {
+                    bytes: byte_len.max(8),
+                },
+                vec![form::Type::Address],
+            )[0];
+            for (i, &v) in old_packed.iter().enumerate() {
+                let a = out.moved(frame, (i as u64) * 2);
+                out.emit(
+                    form::Op::Store {
+                        ty: form::Type::Int(form::Bits::B16),
+                        address: a,
+                        value: v,
+                    },
+                    Vec::new(),
+                );
+            }
+            frame
+        };
+        let old_host_f32 = self.unpack_f16_ptr_to_f32_array(out, old_packed_ptr, &f32_ty, total)?;
+        let f32_scalar_count = old_host_f32.len();
+
+        let saved_names_len = out.names().len();
+        let saved_gpu_handles = std::mem::take(&mut out.gpu_handles);
+        let saved_gpu_f16_handles = std::mem::take(&mut out.gpu_f16_handles);
+        let prev_resident = self.resident_for_addr;
+        let saved_temps = std::mem::take(&mut self.gpu_run_temp_handles);
+
+        let w_name = &lambda.params[0].0;
+        out.define(w_name, f32_ty.clone(), old_host_f32);
+        out.gpu_handles.insert(w_name.clone(), old_handle);
+        out.gpu_f16_handles.insert(w_name.clone());
+
+        let given_back = call.args[0].given_back;
+        let r_ty = if given_back {
+            match gives {
+                Ty::Tuple(items) if items.len() == 2 => items[1].clone(),
+                _ => Ty::Nothing,
+            }
+        } else {
+            gives.clone()
+        };
+
+        self.in_device += 1;
+        self.in_f16_device += 1;
+        self.last_gpu_handle = None;
+
+        let (next_f32_vals, result_vals) = if let Some((last, init)) = lambda.body.split_last()
+            && let Stmt::Expr(Expr::Tuple { items, .. }) = last
+            && items.len() == 2
+        {
+            for stmt in init {
+                self.resident_for_addr = None;
+                let _ = self.block(out, std::slice::from_ref(stmt), env);
+            }
+            self.resident_for_addr = None;
+            let (nty, nraw) = self.expr(out, &items[0], env);
+            let next_vals = self.held_as(out, &nty, &f32_ty, nraw);
+            let (res_ty, res_raw) = self.expr(out, &items[1], env);
+            let res_vals = self.held_as(out, &res_ty, &r_ty, res_raw);
+            (next_vals, res_vals)
+        } else {
+            self.resident_for_addr = None;
+            let raw_pair_vals = self.block(out, &lambda.body, env);
+            let pair_ty = Ty::Tuple(vec![f32_ty.clone(), r_ty]);
+            let pair_vals = self.open(out, &pair_ty, &raw_pair_vals);
+            if pair_vals.len() < f32_scalar_count {
+                self.in_f16_device -= 1;
+                self.in_device -= 1;
+                self.resident_for_addr = prev_resident;
+                self.last_gpu_handle = None;
+                out.names_mut().truncate(saved_names_len);
+                out.gpu_handles = saved_gpu_handles;
+                out.gpu_f16_handles = saved_gpu_f16_handles;
+                self.gpu_run_temp_handles = saved_temps;
+                return None;
+            }
+            (
+                pair_vals[..f32_scalar_count].to_vec(),
+                pair_vals[f32_scalar_count..].to_vec(),
+            )
+        };
+
+        self.in_f16_device -= 1;
+        self.in_device -= 1;
+        self.resident_for_addr = prev_resident;
+        self.last_gpu_handle = None;
+
+        let temps = std::mem::replace(&mut self.gpu_run_temp_handles, saved_temps);
+        for h in temps {
+            let _ = self.call_runtime(out, Runtime::GpuFree, vec![h], Vec::new());
+        }
+        let _ = self.call_runtime(out, Runtime::GpuFree, vec![old_handle], Vec::new());
+
+        let (next_packed_ptr, next_packed_vals) =
+            self.pack_f32_array_to_f16(out, &f32_ty, &next_f32_vals, &packed_ty, total)?;
+        let blen = out.int(form::Bits::B64, i128::from(byte_len));
+        let new_handle = self.call_runtime(
+            out,
+            Runtime::GpuUpload,
+            vec![next_packed_ptr, blen],
+            vec![form::Type::Int(form::Bits::B64)],
+        )[0];
+
+        out.names_mut().truncate(saved_names_len);
+        out.gpu_handles = saved_gpu_handles;
+        out.gpu_f16_handles = saved_gpu_f16_handles;
+
+        let mut new_buf_vals = Vec::with_capacity(1 + next_packed_vals.len());
+        new_buf_vals.push(new_handle);
+        new_buf_vals.extend(next_packed_vals);
+        let closed_buf = self.close(out, &buf_ty, new_buf_vals);
+
+        if given_back {
+            let mut combined = closed_buf;
+            combined.extend(result_vals);
+            Some((gives.clone(), combined))
+        } else {
+            out.assign(buf_at, closed_buf);
+            Some((gives.clone(), result_vals))
+        }
+    }
+
+    /// Maps a fixed-size scalar Smith type (float, integer, or fieldless enum such as `bool`)
+    /// to its GPU storage buffer [`ElementType`].
+    fn gpu_element_type(&self, ty: &Ty) -> Option<ElementType> {
+        if let Some(et) = element_type_of(ty) {
+            return Some(et);
+        }
+        if matches!(ty, Ty::Enum(..)) {
+            let scalars = self.scalars(ty);
+            if scalars.len() == 1
+                && let form::Type::Int(bits) = scalars[0]
+                && bits.count() <= 32
+            {
+                return Some(ElementType::U32);
+            }
+        }
+        None
+    }
+
+    /// Narrows a 32-bit loaded GPU storage scalar to its native narrower integer/enum
+    /// width when `ty` lowers to an integer narrower than 32 bits (e.g. `u8`, `u16`, `bool`).
+    fn narrow_gpu_loaded_scalar(
+        &self,
+        kout: &mut Out<'a>,
+        ty: &Ty,
+        loaded: form::Value,
+    ) -> form::Value {
+        let scalars = self.scalars(ty);
+        if scalars.len() == 1
+            && let form::Type::Int(bits) = scalars[0]
+            && bits.count() < 32
+        {
+            return kout.emit(form::Op::Narrow(loaded), vec![form::Type::Int(bits)])[0];
+        }
+        loaded
+    }
+}
+
+/// Extracts a field-access chain rooted at a local variable name, e.g.
+/// `layer.weight` -> `Some(("layer", ["weight"]))`,
+/// `blk.norm1.scale` -> `Some(("blk", ["norm1", "scale"]))`.
+pub(super) fn field_access_path(expr: &Expr) -> Option<(String, Vec<String>)> {
+    let mut fields = Vec::new();
+    let mut cur = expr;
+    while let Expr::Field { of, name, .. } = cur {
+        fields.push(name.clone());
+        cur = of.as_ref();
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    if let Expr::Name { name, .. } = cur {
+        fields.reverse();
+        Some((name.clone(), fields))
+    } else {
+        None
+    }
+}
+
+/// Collects field-access paths (`used_paths`) and bare variable uses (`bare_names`)
+/// inside `stmts` so captured structs only bind the fields actually referenced.
+fn collect_field_uses(
+    stmts: &[Stmt],
+    used_paths: &mut HashSet<(String, Vec<String>)>,
+    bare_names: &mut HashSet<String>,
+) {
+    let mut in_field_chain: HashSet<usize> = HashSet::new();
+    let all_exprs = exprs(values(stmts));
+    for &e in &all_exprs {
+        if let Some(path) = field_access_path(e) {
+            used_paths.insert(path);
+            let mut cur = e;
+            while let Expr::Field { of, .. } = cur {
+                in_field_chain.insert(addr(of.as_ref()));
+                cur = of.as_ref();
+            }
+        }
+    }
+    for &e in &all_exprs {
+        if let Expr::Name { name, .. } = e
+            && !in_field_chain.contains(&addr(e))
+        {
+            bare_names.insert(name.clone());
+        }
+    }
 }
 
 fn add_kernel_param(out: &mut Out<'_>, ty: form::Type) -> form::Value {
@@ -2449,11 +3627,22 @@ fn element_type_of(ty: &Ty) -> Option<ElementType> {
             form::FloatBits::F32 => Some(ElementType::F32),
             form::FloatBits::F64 => Some(ElementType::F64),
         },
-        Ty::Int(int_ty) if bits_of(*int_ty).count() <= 32 => {
-            if int_ty.signed() {
-                Some(ElementType::I32)
+        Ty::Int(int_ty) => {
+            let bits = bits_of(*int_ty).count();
+            if bits <= 32 {
+                if int_ty.signed() {
+                    Some(ElementType::I32)
+                } else {
+                    Some(ElementType::U32)
+                }
+            } else if bits == 64 {
+                if int_ty.signed() {
+                    Some(ElementType::I64)
+                } else {
+                    Some(ElementType::U64)
+                }
             } else {
-                Some(ElementType::U32)
+                None
             }
         }
         _ => None,

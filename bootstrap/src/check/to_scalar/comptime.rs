@@ -107,7 +107,7 @@ impl<'a> Lowering<'a> {
             let body = mini.bodies[functions.len()].clone();
             functions.push(match body {
                 Body::ComptimeRoot => unreachable!("root is at index 0"),
-                Body::Copy(instance) => mini.function(&instance),
+                Body::Copy(instance) | Body::DeviceCopy(instance, _) => mini.function(&instance),
                 Body::Under(instance, ids) => mini.function_under(&instance, &ids),
                 Body::Runtime(kind) => runtime::build(kind, &mut |k| mini.place(Body::Runtime(k))),
                 Body::Lambda(k) => mini.lambda_function(k),

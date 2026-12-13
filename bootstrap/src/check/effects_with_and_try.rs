@@ -1993,6 +1993,34 @@ impl<'a> Checker<'a> {
                         checked,
                     );
                 }
+                continue;
+            }
+            if let Some((callee_t, _)) = self.resolve_gpu_call(call, env, unbuilt)
+                && self.is_std_gpu_run_or_f16(callee_t)
+            {
+                found = true;
+                let checked = checked_by_scope.entry(addr(call)).or_default();
+                if let Some(body_arg) = call.args.get(1) {
+                    match &body_arg.value {
+                        Expr::Lambda(l) => {
+                            self.check_gpu_body(
+                                &l.body, owner, scope, env, inst_pos, unbuilt, checked,
+                            );
+                        }
+                        _ => {
+                            if let Some(&g) = self.fn_values.get(&addr(&body_arg.value)) {
+                                self.check_gpu_callees(
+                                    vec![(body_arg.value.pos(), Template::Free(g), Vec::new())],
+                                    owner,
+                                    !env.is_empty(),
+                                    inst_pos,
+                                    unbuilt,
+                                    checked,
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
         found
@@ -2001,7 +2029,22 @@ impl<'a> Checker<'a> {
     fn is_std_gpu_pipeline(&self, t: Template) -> bool {
         matches!(t, Template::Free(f) if {
             let func = &self.defs.file.functions[f];
-            func.name == "pipeline"
+            written_name(&func.name) == "pipeline"
+                && self
+                    .defs
+                    .file
+                    .modules
+                    .iter()
+                    .any(|(n, label)| *n == module_of(func.pos) && label == "std.gpu")
+        })
+    }
+
+    fn is_std_gpu_run_or_f16(&self, t: Template) -> bool {
+        matches!(t, Template::Free(f) if {
+            let func = &self.defs.file.functions[f];
+            let base = written_name(&func.name);
+            let name = base.split('#').next().unwrap_or(base);
+            matches!(name, "run" | "run_f16")
                 && self
                     .defs
                     .file

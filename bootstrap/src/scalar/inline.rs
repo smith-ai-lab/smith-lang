@@ -38,6 +38,17 @@ pub fn size(f: &Function) -> usize {
 /// function that nothing calls left out. A function with no call that is
 /// replaced is the one it was, not a copy.
 pub fn inline(program: Program) -> Program {
+    inline_with(program, false)
+}
+
+/// Like [`inline`], but inlines every non-cold, non-recursive callee regardless
+/// of call-site count or size bound. Used when flattening GPU shader/kernel
+/// bodies into standalone MSL/SPIR-V functions.
+pub fn inline_all_except_cold(program: Program) -> Program {
+    inline_with(program, true)
+}
+
+fn inline_with(program: Program, inline_all: bool) -> Program {
     let (order, in_ring) = callees_first(&program);
     let cold: Vec<bool> = program.functions.iter().map(|f| f.cold).collect();
     let mut sites = vec![0usize; program.functions.len()];
@@ -63,7 +74,7 @@ pub fn inline(program: Program) -> Program {
         }
         if sites[f] == 1 {
             replaced[f] = true;
-        } else if sites[f] > 1 && min_size[f] <= LEAF_BOUND {
+        } else if sites[f] > 1 && (inline_all || min_size[f] <= LEAF_BOUND) {
             let mut inliner = Inliner {
                 pending: &mut pending,
                 done: &done,
@@ -71,7 +82,7 @@ pub fn inline(program: Program) -> Program {
                 replaced: &replaced,
             };
             let materialized = inliner.materialize(f);
-            replaced[f] = is_small(&materialized, &cold);
+            replaced[f] = inline_all || is_small(&materialized, &cold);
             done[f] = Some(materialized);
         }
     }
