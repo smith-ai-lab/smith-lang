@@ -2630,13 +2630,39 @@ impl<'a> Defs<'a> {
     }
 
     /// The function of `std.random` with the name, which the `Random` a type
-    /// is given draws with.
+    /// is given draws with or random array fills / `split_n` lower to.
     pub(super) fn random_function(&self, name: &str) -> usize {
-        let random = self.random.expect("a program that draws has the module");
-        let home = module_of(self.file.traits[random].pos);
+        let home = if let Some(random) = self.random {
+            module_of(self.file.traits[random].pos)
+        } else if let Some(key) = self.key {
+            module_of(self.file.structs[key].pos)
+        } else {
+            panic!("a program that draws has the module");
+        };
         (self.file.functions.iter())
             .position(|f| f.name == name && module_of(f.pos) == home)
             .unwrap_or_else(|| panic!("`{name}` of std.random"))
+    }
+
+    /// Whether `ty` is `std.random.SplitKeys`, produced by `split_n`.
+    pub(super) fn is_split_keys(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Struct(s, _) if Some(*s) == self.split_keys)
+    }
+
+    /// If `f` is `uniform`, `normal`, or `standard_normal` of `std.random`,
+    /// returns which distribution it draws from for array fills.
+    pub(super) fn random_fill_kind(&self, f: usize) -> Option<RandomFillKind> {
+        let key = self.key?;
+        let home = module_of(self.file.structs[key].pos);
+        let func = &self.file.functions[f];
+        if module_of(func.pos) != home {
+            return None;
+        }
+        match written_name(&func.name) {
+            "uniform" => Some(RandomFillKind::Uniform),
+            "normal" | "standard_normal" => Some(RandomFillKind::Normal),
+            _ => None,
+        }
     }
 
     /// Whether drawing a value of `t` reaches an enum that holds itself, whose

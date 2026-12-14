@@ -81,9 +81,38 @@ pub fn standard_normal(key: take Key) -> f32 {
   sqrt(-2.0 * ln(first)) * cos(6.2831855 * second)
 }
 
+pub fn normal(key: take Key) -> f32 {
+  standard_normal(take key)
+}
+
 pub fn split(key: take Key) -> (Key, Key) {
   at = Words(first: key.a, second: key.b)
   (key_of(threefry(Words(first: 1, second: 0), at)), key_of(threefry(Words(first: 2, second: 0), at)))
+}
+
+pub struct SplitKeys {
+  key: Key
+}
+
+without Copy for SplitKeys
+
+pub fn split_n(key: take Key) -> SplitKeys {
+  SplitKeys(key: key)
+}
+
+fn split_at(key: Key, index: u64) -> Key {
+  key_of(threefry(Words(first: 4, second: index), Words(first: key.a, second: key.b)))
+}
+
+fn uniform_f64(key: take Key) -> f64 {
+  float(shift_right(bits(take key), 11)) / 9007199254740992.0
+}
+
+fn normal_f64(key: take Key) -> f64 {
+  (k1, k2) = split(take key)
+  first: f64 = float(shift_right(bits(take k1), 11) + 1) / 9007199254740992.0
+  second: f64 = float(shift_right(bits(take k2), 11)) / 9007199254740992.0
+  sqrt(-2.0 * ln(first)) * cos(6.283185307179586 * second)
 }
 
 fn widen(b: Byte) -> u64 { b }

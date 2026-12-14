@@ -2183,14 +2183,14 @@ impl<'a> Lowering<'a> {
         .named(spaceless(format!("<random_at[{name}]>")))
     }
 
-    fn key_ty(&self) -> Ty {
+    pub(super) fn key_ty(&self) -> Ty {
         let key = (self.typed.defs.key).expect("a program that draws has the module");
         Ty::Struct(key, Vec::new())
     }
 
     /// Calls the function of `std.random` with the name, which gives a value
     /// of type `gives`.
-    fn call_random(
+    pub(super) fn call_random(
         &mut self,
         out: &mut Out<'a>,
         name: &str,
