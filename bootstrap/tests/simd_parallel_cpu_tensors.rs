@@ -9,7 +9,7 @@ use smith::target::Target;
 use smith::{compile, lower, scalar};
 
 use crate::Test;
-use crate::targets::{record, run, runnable};
+use crate::targets::{build, fingerprinting, record, run, runnable};
 
 pub const ONCE: &[Test] = &[
     (
@@ -424,20 +424,24 @@ fn main() <Console, Alloc> {
         (1..=65).map(|i| i as f32 * 0.125).sum::<f32>() / 65.0,
     ];
 
-    let target = runnable()[0];
-    let bytes = compile(source.as_bytes(), target)
-        .unwrap_or_else(|e| panic!("compile failed for {target:?}: {e:?}"));
-    record(target, &[&bytes]);
-    let out = run(&bytes);
-    assert_eq!(out.status, 0, "non-zero exit for {target:?}");
-    let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
-    let actual = parse_f32s(&stdout);
-    assert_floats_close(&actual, &expected, 1e-4, &format!("target {target:?}"));
-    // Repeated runs in the same process must be bit-for-bit identical.
-    assert_eq!(actual[0], actual[3], "gemm repeat 0,0 mismatch");
-    assert_eq!(actual[1], actual[4], "gemm repeat 32,33 mismatch");
-    assert_eq!(actual[2], actual[5], "gemm repeat 64,64 mismatch");
-    assert_eq!(actual[9], actual[12], "elem repeat 0,0 mismatch");
-    assert_eq!(actual[10], actual[13], "elem repeat 64,65 mismatch");
-    assert_eq!(actual[11], actual[14], "elem repeat 128,128 mismatch");
+    for target in runnable() {
+        let bytes = build(source.as_bytes(), target)
+            .unwrap_or_else(|e| panic!("compile failed for {target:?}: {e:?}"));
+        record(target, &[&bytes]);
+        if fingerprinting() {
+            continue;
+        }
+        let out = run(&bytes);
+        assert_eq!(out.status, 0, "non-zero exit for {target:?}");
+        let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+        let actual = parse_f32s(&stdout);
+        assert_floats_close(&actual, &expected, 1e-4, &format!("target {target:?}"));
+        // Repeated runs in the same process must be bit-for-bit identical.
+        assert_eq!(actual[0], actual[3], "gemm repeat 0,0 mismatch");
+        assert_eq!(actual[1], actual[4], "gemm repeat 32,33 mismatch");
+        assert_eq!(actual[2], actual[5], "gemm repeat 64,64 mismatch");
+        assert_eq!(actual[9], actual[12], "elem repeat 0,0 mismatch");
+        assert_eq!(actual[10], actual[13], "elem repeat 64,65 mismatch");
+        assert_eq!(actual[11], actual[14], "elem repeat 128,128 mismatch");
+    }
 }
