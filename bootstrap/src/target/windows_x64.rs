@@ -282,6 +282,8 @@ impl<
             let yes = asm.label();
             let done = asm.label();
             asm.reserve_stack(64);
+            asm.mov32(RAX, 0);
+            asm.store(Place::Frame(32), RAX, 1);
             asm.mov(RCX, RDI);
             asm.stack_address(RDX, 32);
             asm.mov32(R8, 16);

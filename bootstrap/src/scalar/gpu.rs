@@ -205,6 +205,16 @@ fn u64_to_addr(b: &mut Builder, scratch: Value, val: Value) -> Value {
     b.load(ADDR, scratch)
 }
 
+/// Converts a scalar `ADDR` into a zero-extended `u64` via an 8-byte stack
+/// scratch slot, zeroing the slot first so 32-bit targets (Wasm32) never read
+/// uninitialized upper bytes.
+fn addr_to_u64(b: &mut Builder, scratch: Value, addr: Value) -> Value {
+    let zero64 = b.int(Bits::B64, 0);
+    b.store(scratch, zero64);
+    b.store(scratch, addr);
+    b.load(U64, scratch)
+}
+
 /// Stores a NUL-terminated C string into `str_buf` and resolves a symbol via `dlsym`.
 fn dlsym_str(b: &mut Builder, lib: Value, str_buf: Value, name: &[u8]) -> Value {
     store_bytes(b, str_buf, name);
@@ -1117,8 +1127,7 @@ pub(super) fn available(init_fn: usize) -> Function {
     let mut b = Builder::new();
     let ctx = b.call(init_fn, vec![], &[ADDR])[0];
     let scratch = frame(&mut b, 8);
-    b.store(scratch, ctx);
-    let ctx_u64 = b.load(U64, scratch);
+    let ctx_u64 = addr_to_u64(&mut b, scratch, ctx);
     let zero64 = b.int(Bits::B64, 0);
     let ok = b.compare(Compare::LessU, zero64, ctx_u64);
     b.ret(vec![ok]);
@@ -1151,8 +1160,7 @@ pub(super) fn upload(init_fn: usize, fail_fn: usize, copy_fn: usize) -> Function
     b.at(gpu_blk);
     let ctx = b.call(init_fn, vec![], &[ADDR])[0];
     let scratch = frame(&mut b, 8);
-    b.store(scratch, ctx);
-    let ctx_u64 = b.load(U64, scratch);
+    let ctx_u64 = addr_to_u64(&mut b, scratch, ctx);
     let has_ctx = b.compare(Compare::LessU, zero64, ctx_u64);
     branch(&mut b, has_ctx, ready_blk, vec![], no_dev_blk, vec![]);
 
@@ -1172,8 +1180,7 @@ pub(super) fn upload(init_fn: usize, fail_fn: usize, copy_fn: usize) -> Function
     let device = load_off(&mut b, U64, ctx, OFF_MTL_DEVICE);
     let msg_send = load_off(&mut b, U64, ctx, OFF_OBJC_MSG_SEND);
     let data_u64_slot = frame(&mut b, 8);
-    b.store(data_u64_slot, data_ptr);
-    let data_u64 = b.load(U64, data_u64_slot);
+    let data_u64 = addr_to_u64(&mut b, data_u64_slot, data_ptr);
     let is_null_data = b.compare(Compare::Equal, data_u64, zero64);
     let is_zero_len = b.compare(Compare::Equal, byte_len, zero64);
     let use_len_only = b.binary(Binary::Or, is_null_data, is_zero_len);
@@ -1354,8 +1361,7 @@ pub(super) fn upload(init_fn: usize, fail_fn: usize, copy_fn: usize) -> Function
 
     // If data_ptr != NULL && byte_len > 0, map + copy + unmap.
     let d_slot = frame(&mut b, 8);
-    b.store(d_slot, data_ptr);
-    let d_u64 = b.load(U64, d_slot);
+    let d_u64 = addr_to_u64(&mut b, d_slot, data_ptr);
     let has_data = b.compare(Compare::LessU, zero64, d_u64);
     let has_len = b.compare(Compare::LessU, zero64, byte_len);
     let do_copy = b.binary(Binary::And, has_data, has_len);
@@ -1422,8 +1428,7 @@ pub(super) fn download(init_fn: usize, fail_fn: usize, copy_fn: usize) -> Functi
     b.at(gpu_blk);
     let ctx = b.call(init_fn, vec![], &[ADDR])[0];
     let scratch = frame(&mut b, 8);
-    b.store(scratch, ctx);
-    let ctx_u64 = b.load(U64, scratch);
+    let ctx_u64 = addr_to_u64(&mut b, scratch, ctx);
     let has_ctx = b.compare(Compare::LessU, zero64, ctx_u64);
     branch(&mut b, has_ctx, ready_blk, vec![], no_dev_blk, vec![]);
 
@@ -1539,8 +1544,7 @@ pub(super) fn free(init_fn: usize) -> Function {
     b.at(gpu_blk);
     let ctx = b.call(init_fn, vec![], &[ADDR])[0];
     let scratch = frame(&mut b, 8);
-    b.store(scratch, ctx);
-    let ctx_u64 = b.load(U64, scratch);
+    let ctx_u64 = addr_to_u64(&mut b, scratch, ctx);
     let has_ctx = b.compare(Compare::LessU, zero64, ctx_u64);
     branch(&mut b, has_ctx, ready_blk, vec![], done_blk, vec![]);
 
@@ -1628,8 +1632,7 @@ pub(super) fn dispatch(
     b.at(gpu_blk);
     let ctx = b.call(init_fn, vec![], &[ADDR])[0];
     let scratch = frame(&mut b, 8);
-    b.store(scratch, ctx);
-    let ctx_u64 = b.load(U64, scratch);
+    let ctx_u64 = addr_to_u64(&mut b, scratch, ctx);
     let has_ctx = b.compare(Compare::LessU, zero64, ctx_u64);
     branch(&mut b, has_ctx, ready_blk, vec![], no_dev_blk, vec![]);
 
@@ -2012,7 +2015,8 @@ pub(super) fn dispatch(
     let is_mtl2 = b.compare(Compare::Equal, st2, one64);
     let (disp_mtl, _) = b.block(&[]);
     let (disp_vk, _) = b.block(&[]);
-    let (cleanup_blk, _) = b.block(&[]);
+    let (cleanup_blk, cl_ok_p) = b.block(&[U8]);
+    let [cl_ok] = cl_ok_p[..] else { unreachable!() };
     branch(&mut b, is_mtl2, disp_mtl, vec![], disp_vk, vec![]);
 
     // === 4a. Metal dispatch ===
@@ -2115,7 +2119,8 @@ pub(super) fn dispatch(
     let _ = call_c(&mut b, arg_buf_m, msg_send_m, &[cmd, sel_com]);
     let _ = call_c(&mut b, arg_buf_m, msg_send_m, &[cmd, sel_wait]);
     let _ = call_c(&mut b, arg_buf_m, ar_pop, &[pool]);
-    b.jump(cleanup_blk, vec![]);
+    let one8_m = b.int(Bits::B8, 1);
+    b.jump(cleanup_blk, vec![one8_m]);
 
     // === 4b. Vulkan dispatch ===
     b.at(disp_vk);
@@ -2182,6 +2187,11 @@ pub(super) fn dispatch(
     let (w_loop, wp) = b.block(&[U64]);
     let [wi] = wp[..] else { unreachable!() };
     let (w_body, _) = b.block(&[]);
+    let (w_in_h, _) = b.block(&[]);
+    let (w_have_h, whp) = b.block(&[U64]);
+    let [h_cur] = whp[..] else { unreachable!() };
+    let (w_valid_h, _) = b.block(&[]);
+    let (w_bad_h, _) = b.block(&[]);
     let (w_done, _) = b.block(&[]);
     b.jump(w_loop, vec![zero64]);
 
@@ -2191,11 +2201,32 @@ pub(super) fn dispatch(
 
     b.at(w_body);
     let is_out_b = b.compare(Compare::Equal, wi, binding_count);
+    branch(&mut b, is_out_b, w_have_h, vec![out_handle], w_in_h, vec![]);
+
+    b.at(w_in_h);
     let in_h = {
         let _a = idx_addr(&mut b, in_handles, wi, c8);
         b.load(U64, _a)
     };
-    let h_cur = b.choose(is_out_b, out_handle, in_h);
+    b.jump(w_have_h, vec![in_h]);
+
+    b.at(w_have_h);
+    let h_valid = b.compare(Compare::LessU, zero64, h_cur);
+    branch(&mut b, h_valid, w_valid_h, vec![], w_bad_h, vec![]);
+
+    b.at(w_bad_h);
+    let vk_destroy_dp_err = load_off(&mut b, U64, ctx, OFF_VK_DESTROY_DESC_POOL);
+    let _ = call_c(
+        &mut b,
+        arg_buf_v,
+        vk_destroy_dp_err,
+        &[vk_dev_d, desc_pool, zero64],
+    );
+    let _ = b.call(free_fn, vec![out_handle], &[]);
+    let zero8_v = b.int(Bits::B8, 0);
+    b.jump(cleanup_blk, vec![zero8_v]);
+
+    b.at(w_valid_h);
     let slot_i = b.binary(Binary::Sub, h_cur, one64);
     let b_ent_a = idx_addr(&mut b, buf_tbl, slot_i, b_stride);
     let vk_b_handle = load_off(&mut b, U64, b_ent_a, 8);
@@ -2328,7 +2359,8 @@ pub(super) fn dispatch(
         vk_destroy_dp,
         &[vk_dev_d, desc_pool, zero64],
     );
-    b.jump(cleanup_blk, vec![]);
+    let one8_v = b.int(Bits::B8, 1);
+    b.jump(cleanup_blk, vec![one8_v]);
 
     // 5. Free temporary inline input buffers.
     b.at(cleanup_blk);
@@ -2366,8 +2398,12 @@ pub(super) fn dispatch(
         b.jump(cl_loop, vec![_n]);
     }
 
-    // 6. Return resident handle or download inline output.
+    // 6. Return resident handle or download inline output (or fail cleanly if cl_ok == 0).
     b.at(cl_done);
+    let (cl_ret_ok, _) = b.block(&[]);
+    branch(&mut b, cl_ok, cl_ret_ok, vec![], cpu_blk, vec![]);
+
+    b.at(cl_ret_ok);
     let out_res_c = b.int(Bits::B32, u64::from(OUT_RESIDENT));
     let is_out_res = b.compare(Compare::Equal, out_mode, out_res_c);
     let (ret_res, _) = b.block(&[]);
