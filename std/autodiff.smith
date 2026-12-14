@@ -371,6 +371,18 @@ fn clone_nat_list(xs: List[Nat]) -> List[Nat] <Alloc> {
   res
 }
 
+fn nat_list_eq(a: List[Nat], b: List[Nat]) -> bool {
+  if a.size != b.size {
+    return false
+  }
+  loop i in 0..a.size {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
 fn clone_str_list(xs: List[str]) -> List[str] <Alloc> {
   mut res: List[str] = []
   loop i in 0..xs.size {
@@ -1098,35 +1110,80 @@ fn sym_elem_in_for(
   }
 }
 
-fn is_vector_type(ty: str, _ctx: Code[()], fuel: Nat) -> bool
-  decreases fuel
-{
-  if fuel == 0 {
-    return false
-  }
-  kind = __code_type_kind(ty)
-  if kind == "f32" or kind == "f64" {
-    return true
-  }
-  if kind == "array" or kind == "matrix" {
-    dims = __code_type_dims(ty)
-    elem_kind = __code_type_kind(__code_type_elem(ty))
-    return dims.size >= 1 and (elem_kind == "f32" or elem_kind == "f64")
-  }
-  if kind == "struct" {
-    fields = __code_type_fields(ty)
-    if fields.size == 0 {
-      return false
-    }
-    loop i in 0..fields.size {
-      (_, fty) = fields[i]
-      if not is_vector_type(fty, _ctx, fuel - 1) {
-        return false
+fn bind_const_array_once(
+  sym: SymVal,
+  ty: str,
+  dims: List[Nat],
+  elem_kind: str,
+  tape: mut Tape,
+  st: mut AdState,
+  ctx: Code[()],
+) -> SymVal {
+  match sym {
+    .const_val(c) {
+      if __code_kind(c) != "name" {
+        cname = fresh_tmp(mut st, ctx)
+        push(mut tape.bindings, .typed((cname, ty, c)))
+        .const_val(__code_var(cname))
+      } else {
+        .const_val(c)
       }
     }
-    return true
+    .array_val((_, _)) {
+      if not sym_has_active_slot(sym, ctx, 64) {
+        cname = fresh_tmp(mut st, ctx)
+        push(mut tape.bindings, .typed((cname, ty, sym_to_code(sym, 64))))
+        .tensor((.none, ty, clone_nat_list(dims), elem_kind, __code_var(cname)))
+      } else {
+        clone_sym(sym, ctx, 64)
+      }
+    }
+    _ { clone_sym(sym, ctx, 64) }
   }
-  false
+}
+
+fn is_active_array_val(sym: SymVal, ctx: Code[()]) -> bool {
+  match sym {
+    .array_val((_, _)) { sym_has_active_slot(sym, ctx, 64) }
+    _ { false }
+  }
+}
+
+fn sym_array_elem_flat(
+  sym: SymVal,
+  flat: Nat,
+  dims: List[Nat],
+  elem_kind: str,
+  tape: mut Tape,
+  st: mut AdState,
+  ctx: Code[()],
+) -> SymVal {
+  match sym {
+    .array_val((_, elems)) {
+      if flat < elems.size {
+        clone_sym(elems[flat], ctx, 64)
+      } else {
+        .const_val(__code_lit_float("0.0"))
+      }
+    }
+    .tensor((arr_slot, _, _, _, arr_code)) {
+      idxs = decode_nd_index(flat, dims, ctx)
+      indexed = __code_index(arr_code, clone_code_list(idxs))
+      match arr_slot {
+        .none { .scalar((.none, elem_kind, indexed)) }
+        .some(s_arr) {
+          s_el = alloc_scalar_slot(elem_kind, mut tape, mut st, ctx)
+          push(mut tape.ops, .index_read((s_el, s_arr, idxs)))
+          .scalar((.some(s_el), elem_kind, indexed))
+        }
+      }
+    }
+    .const_val(c) {
+      idxs = decode_nd_index(flat, dims, ctx)
+      .scalar((.none, elem_kind, __code_index(c, idxs)))
+    }
+    other { clone_sym(other, ctx, 64) }
+  }
 }
 
 fn bind_scalar_once(
@@ -1237,59 +1294,53 @@ fn diff_vector_binop(
     elem_ty = __code_type_elem(ty)
     elem_kind = __code_type_kind(elem_ty)
     if dims.size >= 1 and (elem_kind == "f32" or elem_kind == "f64") {
-      lhs_is_active_arr_val = match lhs_sym {
-        .array_val((_, _)) { sym_has_active_slot(lhs_sym, ctx, 64) }
-        _ { false }
+      lhs_ready: SymVal = if lhs_is_scalar {
+        res = bind_scalar_once(lhs_sym, mut tape, mut st, ctx)
+        res
+      } else {
+        res = bind_const_array_once(lhs_sym, ty, dims, elem_kind, mut tape, mut st, ctx)
+        res
       }
-      rhs_is_active_arr_val = match rhs_sym {
-        .array_val((_, _)) { sym_has_active_slot(rhs_sym, ctx, 64) }
-        _ { false }
+      rhs_ready: SymVal = if rhs_is_scalar {
+        res = bind_scalar_once(rhs_sym, mut tape, mut st, ctx)
+        res
+      } else {
+        res = bind_const_array_once(rhs_sym, ty, dims, elem_kind, mut tape, mut st, ctx)
+        res
       }
-      if lhs_is_active_arr_val and rhs_is_scalar {
-        match lhs_sym {
-          .array_val((adims, elems)) {
-            mut out_elems: List[SymVal] = []
-            loop i in 0..elems.size {
-              e = diff_vector_binop(label, elem_ty, elems[i], rhs_sym, false, true, mut tape, mut st, ctx, fuel - 1)
-              push(mut out_elems, take e)
-            }
-            return .array_val((clone_nat_list(adims), out_elems))
+      lhs_is_active_arr_val = is_active_array_val(lhs_ready, ctx)
+      rhs_is_active_arr_val = is_active_array_val(rhs_ready, ctx)
+      if lhs_is_active_arr_val or rhs_is_active_arr_val {
+        total = dims_product(dims)
+        mut out_elems: List[SymVal] = []
+        loop flat in 0..total {
+          le: SymVal = if lhs_is_scalar {
+            clone_sym(lhs_ready, ctx, 64)
+          } else {
+            res = sym_array_elem_flat(lhs_ready, flat, dims, elem_kind, mut tape, mut st, ctx)
+            res
           }
-          _ { }
-        }
-      }
-      if lhs_is_scalar and rhs_is_active_arr_val {
-        match rhs_sym {
-          .array_val((adims, elems)) {
-            mut out_elems: List[SymVal] = []
-            loop i in 0..elems.size {
-              e = diff_vector_binop(label, elem_ty, lhs_sym, elems[i], true, false, mut tape, mut st, ctx, fuel - 1)
-              push(mut out_elems, take e)
-            }
-            return .array_val((clone_nat_list(adims), out_elems))
+          re: SymVal = if rhs_is_scalar {
+            clone_sym(rhs_ready, ctx, 64)
+          } else {
+            res = sym_array_elem_flat(rhs_ready, flat, dims, elem_kind, mut tape, mut st, ctx)
+            res
           }
-          _ { }
+          e = diff_vector_binop(
+            label,
+            elem_ty,
+            le,
+            re,
+            lhs_is_scalar,
+            rhs_is_scalar,
+            mut tape,
+            mut st,
+            ctx,
+            fuel - 1,
+          )
+          push(mut out_elems, take e)
         }
-      }
-      if lhs_is_active_arr_val and rhs_is_active_arr_val {
-        match lhs_sym {
-          .array_val((adims, lelems)) {
-            match rhs_sym {
-              .array_val((_, relems)) {
-                if lelems.size == relems.size {
-                  mut out_elems: List[SymVal] = []
-                  loop i in 0..lelems.size {
-                    e = diff_vector_binop(label, elem_ty, lelems[i], relems[i], false, false, mut tape, mut st, ctx, fuel - 1)
-                    push(mut out_elems, take e)
-                  }
-                  return .array_val((clone_nat_list(adims), out_elems))
-                }
-              }
-              _ { }
-            }
-          }
-          _ { }
-        }
+        return .array_val((clone_nat_list(dims), out_elems))
       }
       mut fresh_idxs: List[str] = []
       mut idx_codes: List[Code[()]] = []
@@ -1301,9 +1352,9 @@ fn diff_vector_binop(
       lhs_const_is_arr = not lhs_is_scalar
       rhs_const_is_arr = not rhs_is_scalar
       mut body_tape = Tape(local_slots: [], bindings: [], ops: [])
-      lhs_pair = sym_elem_in_for(lhs_sym, idx_codes, elem_kind, lhs_const_is_arr, mut body_tape, mut st, ctx)
+      lhs_pair = sym_elem_in_for(lhs_ready, idx_codes, elem_kind, lhs_const_is_arr, mut body_tape, mut st, ctx)
       (sa, ca) = lhs_pair
-      rhs_pair = sym_elem_in_for(rhs_sym, idx_codes, elem_kind, rhs_const_is_arr, mut body_tape, mut st, ctx)
+      rhs_pair = sym_elem_in_for(rhs_ready, idx_codes, elem_kind, rhs_const_is_arr, mut body_tape, mut st, ctx)
       (sb, cb) = rhs_pair
       val_expr = __code_binop(label, ca, cb)
       both_const = match (sa, sb) {
@@ -1552,6 +1603,53 @@ fn diff_expr(
       loop i in 0..args.size {
         item = diff_expr(args[i], env, in_for, mut tape, mut st, fuel - 1)
         push(mut items, take item)
+      }
+      if items.size > 0 {
+        mut inner_dims: List[Nat] = []
+        mut all_matching_arr = false
+        match items[0] {
+          .array_val((d0, _)) {
+            if d0.size > 0 {
+              inner_dims = clone_nat_list(d0)
+              all_matching_arr = true
+            }
+          }
+          _ { }
+        }
+        if all_matching_arr {
+          loop i in 1..items.size {
+            match items[i] {
+              .array_val((di, _)) {
+                if not nat_list_eq(di, inner_dims) {
+                  all_matching_arr = false
+                }
+              }
+              _ {
+                all_matching_arr = false
+              }
+            }
+          }
+        }
+        if all_matching_arr {
+          mut dlist: List[Nat] = []
+          push(mut dlist, items.size)
+          loop k in 0..inner_dims.size {
+            push(mut dlist, inner_dims[k])
+          }
+          mut flat_elems: List[SymVal] = []
+          loop i in 0..items.size {
+            match items[i] {
+              .array_val((_, sub_elems)) {
+                loop j in 0..sub_elems.size {
+                  cloned = clone_sym(sub_elems[j], expr, 64)
+                  push(mut flat_elems, take cloned)
+                }
+              }
+              _ { }
+            }
+          }
+          return .array_val((dlist, flat_elems))
+        }
       }
       mut dlist: List[Nat] = []
       push(mut dlist, args.size)
@@ -1828,21 +1926,20 @@ fn diff_expr(
         expr_ty = __code_type(expr)
         expr_ty_kind = __code_type_kind(expr_ty)
         if expr_ty_kind == "struct" {
-          if is_vector_type(expr_ty, expr, 64) {
+          if __code_type_is_vector(expr_ty) {
             is_unary_neg = label == "-" and __code_kind(args[0]) == "literal" and __code_label(args[0]) == "0"
+            lhs_ty_kind = if is_unary_neg { "" } else { __code_type_kind(__code_type(args[0])) }
             rhs_ty_kind = __code_type_kind(__code_type(args[1]))
+            lhs_is_scalar = is_unary_neg or lhs_ty_kind == "f32" or lhs_ty_kind == "f64"
             rhs_is_scalar = rhs_ty_kind == "f32" or rhs_ty_kind == "f64"
-            // `args[0].pos()` shares `expr.pos()` in `pos_types`, so `__code_type(args[0])`
-            // reflects `expr`'s struct type rather than the left operand's own type.
-            lhs_is_scalar = is_unary_neg or (label == "*" and rhs_ty_kind == "struct")
             valid_vec_op = if is_unary_neg {
               rhs_ty_kind == "struct"
             } else if label == "+" or label == "-" {
-              rhs_ty_kind == "struct"
+              lhs_ty_kind == "struct" and rhs_ty_kind == "struct"
             } else if label == "*" {
-              rhs_ty_kind == "struct" or rhs_is_scalar
+              (lhs_is_scalar and rhs_ty_kind == "struct") or (lhs_ty_kind == "struct" and rhs_is_scalar)
             } else {
-              rhs_is_scalar
+              lhs_ty_kind == "struct" and rhs_is_scalar
             }
             if valid_vec_op {
               rhs_sym = diff_expr(args[1], env, in_for, mut tape, mut st, fuel - 1)
