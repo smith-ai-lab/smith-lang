@@ -122,10 +122,10 @@ fn block_transform(model: PathB, h: [2, 2]f32) -> [2, 2]f32 {
   unit_norm: RMSNorm[2] = rms_norm_init[2]()
   h_n1 = norm2d(unit_norm, h)
   a_out = attention.apply(model.attn, h_n1, causal: true)
-  h_mid: [2, 2]f32 = for t, d { h[t, d] + 0.5 * a_out[t, d] }
+  h_mid = h + 0.5 * a_out
   h_n2 = norm2d(unit_norm, h_mid)
   f_out = swiglu(model.ffn, h_n2)
-  h_pre: [2, 2]f32 = for t, d { h_mid[t, d] + 0.5 * f_out[t, d] }
+  h_pre = h_mid + 0.5 * f_out
   norm2d(model.norm_out, h_pre)
 }
 
@@ -133,7 +133,7 @@ fn block_transform(model: PathB, h: [2, 2]f32) -> [2, 2]f32 {
 // stays bounded and converges smoothly to `||h_next - h|| < tol`.
 fn block_step(model: PathB, h: [2, 2]f32) -> [2, 2]f32 {
   y = block_transform(model, h)
-  for t, d { 0.5 * h[t, d] + 0.5 * y[t, d] }
+  0.5 * h + 0.5 * y
 }
 
 // Runs looped latent refinement up to `max_loops` steps, stopping early when
@@ -148,7 +148,8 @@ fn run_looped_depth(
   mut steps: Nat = 0
   loop k in 0..max_loops {
     h_next = block_step(model, h)
-    delta = sqrt(sum(for t, d { (h_next[t, d] - h[t, d]) ^ 2 }))
+    diff = h_next - h
+    delta = sqrt(sum(for t, d { diff[t, d] ^ 2 }))
     h = h_next
     steps = k + 1
     if delta < tol {
@@ -160,7 +161,7 @@ fn run_looped_depth(
 
 fn head_predict(slow: PathBHead, last_tok: [2]f32, mem_ctx: [2]f32) -> [2]f32 {
   head_out = linear(slow.head, last_tok)
-  for d { mem_ctx[d] + head_out[d] }
+  mem_ctx + head_out
 }
 
 fn head_loss(slow: PathBHead, last_tok: [2]f32, mem_ctx: [2]f32, z_next: [2]f32) -> f32 {

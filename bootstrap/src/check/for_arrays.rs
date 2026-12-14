@@ -28,6 +28,36 @@ pub(crate) fn is_reduction_call(defs: &Defs, call: &Call) -> bool {
         && defs.trait_fns_at(at, name).next().is_none()
 }
 
+/// Whether `call` is `map(f, v)` on an array/matrix, and no user function or
+/// struct shadows `map` in scope.
+pub(crate) fn is_map_call(defs: &Defs, call: &Call) -> bool {
+    let (at, name) = (call.name_pos, call.callee.as_str());
+    name == "map"
+        && call.qualifier.is_none()
+        && call.through.is_none()
+        && call.args.len() == 2
+        && defs.function(at, name).is_none()
+        && defs.struct_at(at, name).is_none()
+}
+
+/// Element type and shape of a fixed-size array (`[n]T`) or matrix (`[m, n]T`, ...).
+pub(super) fn array_shape(ty: &Ty) -> Option<(&Ty, Vec<u64>)> {
+    match ty {
+        Ty::Array(of, n) => Some((&of[0], vec![*n])),
+        Ty::Matrix(of, sizes) => Some((&of[0], sizes.clone())),
+        _ => None,
+    }
+}
+
+/// Builds a fixed-size array or matrix type with the given element type and shape.
+pub(super) fn with_array_shape(elem: Ty, sizes: &[u64]) -> Ty {
+    if sizes.len() == 1 {
+        Ty::Array(vec![elem], sizes[0])
+    } else {
+        Ty::Matrix(vec![elem], sizes.to_vec())
+    }
+}
+
 impl<'a> Checker<'a> {
     pub(super) fn reduction_of(&mut self, body: &mut Body<'a>, call: &Call) -> Ty {
         let arg = &call.args[0].value;
@@ -62,6 +92,195 @@ impl<'a> Checker<'a> {
             return Ty::Unknown;
         }
         elem.clone()
+    }
+
+    /// Checks `map(f, v)`, which applies `f` to each element of the fixed-size
+    /// array or matrix `v` and returns an array or matrix of the same shape.
+    pub(super) fn map_of(&mut self, body: &mut Body<'a>, call: &Call, want: &Want) -> Ty {
+        let defs = self.defs;
+        let fn_arg = &call.args[0].value;
+        let arr_arg = &call.args[1].value;
+
+        // If the function is a known non-generic 1-arg function and the array
+        // argument is a list literal or `for`, propagate the expected element
+        // type and shape so literals like `map(half, [1.0, 2.0, 3.0])` infer.
+        let arr_want = if let Expr::Name { name, pos } = fn_arg
+            && body.names.iter().rfind(|(n, _)| n == name).is_none()
+            && let Some(f_idx) = defs.function(*pos, name)
+            && defs.signatures[f_idx].scope.names.is_empty()
+            && defs.signatures[f_idx].params.len() == 1
+        {
+            let param_ty = defs.signatures[f_idx].params[0].1.clone();
+            match (want, arr_arg) {
+                (Want::Ty(w), _) if let Some((_, sizes)) = array_shape(w) => {
+                    Want::Ty(with_array_shape(param_ty, &sizes))
+                }
+                (_, Expr::List { items, .. }) => {
+                    Want::Ty(Ty::Array(vec![param_ty], items.len() as u64))
+                }
+                _ => Want::Any,
+            }
+        } else {
+            Want::Any
+        };
+
+        let arr_ty = self.expr(body, arr_arg, &arr_want);
+        if arr_ty.unknown() {
+            return Ty::Unknown;
+        }
+        let Some((elem_ty_ref, sizes)) = array_shape(&arr_ty) else {
+            let got = defs.describe(&arr_ty, body.scope);
+            self.errors.push(Error::new(
+                arr_arg.pos(),
+                format!("`map` needs an array as its second argument, and this is {got}"),
+            ));
+            return Ty::Unknown;
+        };
+        let elem_ty = elem_ty_ref.clone();
+
+        let ret_want = match want {
+            Want::Ty(w) => match array_shape(w) {
+                Some((we, ws)) if ws == sizes => we.clone(),
+                _ => Ty::Unknown,
+            },
+            _ => Ty::Unknown,
+        };
+
+        // Check `f` inside `self.fors += 1` so any effect other than `Alloc` is
+        // refused with the same rule as `for`.
+        self.fors += 1;
+        let ret_ty = if let Expr::Name { name, pos } = fn_arg
+            && body.names.iter().rfind(|(n, _)| n == name).is_none()
+            && let Some(f_idx) = defs.function(*pos, name)
+            && !defs.signatures[f_idx].scope.names.is_empty()
+        {
+            let sig = &defs.signatures[f_idx];
+            if sig.params.len() != 1 {
+                self.errors.push(Error::new(
+                    *pos,
+                    format!(
+                        "`map` needs a function of 1 argument, and `{name}` takes {}",
+                        sig.params.len()
+                    ),
+                ));
+                Ty::Unknown
+            } else if defs.file.functions[f_idx].params[0].mutable
+                || defs.file.functions[f_idx].params[0].take
+            {
+                self.errors.push(Error::new(
+                    *pos,
+                    format!("`map` cannot use `{name}`, whose parameter is `mut` or `take`"),
+                ));
+                Ty::Unknown
+            } else {
+                let mut sol = vec![None; sig.scope.names.len()];
+                if !unify(&sig.params[0].1, &elem_ty, &mut sol) {
+                    let expected = defs.describe(&sig.params[0].1, &sig.scope);
+                    let got = defs.describe(&elem_ty, body.scope);
+                    self.errors.push(Error::new(
+                        arr_arg.pos(),
+                        format!(
+                            "`{name}` expects {expected}, and the elements of the array are {got}"
+                        ),
+                    ));
+                    Ty::Unknown
+                } else if sol.iter().any(Option::is_none) {
+                    self.errors.push(Error::new(
+                        *pos,
+                        format!("cannot infer type arguments for `{name}` in `map`"),
+                    ));
+                    Ty::Unknown
+                } else {
+                    let solved: Vec<Ty> = sol.into_iter().map(Option::unwrap).collect();
+                    for effect in &sig.effects {
+                        self.needs(body, effect, *pos, &format!("`{name}`"));
+                    }
+                    let ret = sig.gives.subst(&solved);
+                    self.fn_values.insert(addr(fn_arg), f_idx);
+                    self.type_args.insert(addr(call), solved);
+                    self.types
+                        .insert(addr(fn_arg), Ty::func(vec![elem_ty.clone(), ret.clone()]));
+                    ret
+                }
+            }
+        } else {
+            let fn_want = Want::Ty(Ty::func(vec![elem_ty.clone(), ret_want]));
+            let fn_ty = self.expr(body, fn_arg, &fn_want);
+            if fn_ty.unknown() {
+                Ty::Unknown
+            } else {
+                let items_opt = match &fn_ty {
+                    Ty::Fn(items) => Some(items.clone()),
+                    Ty::Named(g) => {
+                        let sig = &defs.signatures[*g];
+                        for effect in &sig.effects {
+                            self.needs(
+                                body,
+                                effect,
+                                fn_arg.pos(),
+                                &format!("`{}`", written_name(&defs.file.functions[*g].name)),
+                            );
+                        }
+                        let mut items: Vec<Ty> =
+                            sig.params.iter().map(|(_, t)| t.clone()).collect();
+                        items.push(sig.gives.clone());
+                        Some(items)
+                    }
+                    _ => None,
+                };
+                match items_opt {
+                    Some(items) if items.len() == 2 => {
+                        if items[0] != elem_ty && !items[0].unknown() {
+                            let expected = defs.describe(&items[0], body.scope);
+                            let got = defs.describe(&elem_ty, body.scope);
+                            self.errors.push(Error::new(
+                                arr_arg.pos(),
+                                format!(
+                                    "`map` function expects {expected}, and the elements of the \
+                                     array are {got}"
+                                ),
+                            ));
+                            Ty::Unknown
+                        } else {
+                            items[1].clone()
+                        }
+                    }
+                    Some(items) => {
+                        self.errors.push(Error::new(
+                            fn_arg.pos(),
+                            format!(
+                                "`map` needs a function of 1 argument, and this takes {}",
+                                items.len().saturating_sub(1)
+                            ),
+                        ));
+                        Ty::Unknown
+                    }
+                    None => {
+                        let got = defs.describe(&fn_ty, body.scope);
+                        self.errors.push(Error::new(
+                            fn_arg.pos(),
+                            format!(
+                                "`map` needs a function as its first argument, and this is {got}"
+                            ),
+                        ));
+                        Ty::Unknown
+                    }
+                }
+            }
+        };
+        self.fors -= 1;
+
+        if ret_ty.unknown() {
+            return Ty::Unknown;
+        }
+        if !ownership::copies(defs, body.scope, &ret_ty) {
+            self.errors.push(Error::unsupported(
+                call.pos,
+                "a `map` whose elements have no `Copy`",
+            ));
+            return Ty::Unknown;
+        }
+        with_array_shape(ret_ty, &sizes)
     }
 
     pub(super) fn for_expr(&mut self, body: &mut Body<'a>, f: &For, want: &Want) -> Ty {

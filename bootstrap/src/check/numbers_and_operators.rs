@@ -1013,15 +1013,22 @@ impl<'a> Checker<'a> {
             Want::Ty(t @ (Ty::Int(_) | Ty::Flex(_) | Ty::Float(_))) => Want::Ty(t.clone()),
             _ => Want::Any,
         };
+        let array_wanted = match want {
+            Want::Ty(t @ (Ty::Array(..) | Ty::Matrix(..))) => Want::Ty(t.clone()),
+            _ => Want::Any,
+        };
         let defs = self.defs;
         let unary = is_negation(op, left, op_pos);
         // A literal beside a number of a range is the range that holds it
         // alone, where the exact range of the result fits a type, and takes
         // the type of the number where it does not.
         let (l, r) = match (flexible(left), flexible(right)) {
-            // `-x`, which is a float with its sign flipped where `x` is one.
+            // `-x`, which is a float or float array with its sign flipped.
             (true, false) if unary => {
-                let by = if matches!(want, Want::Ty(Ty::Float(_))) {
+                let by = if matches!(
+                    want,
+                    Want::Ty(Ty::Float(_) | Ty::Array(..) | Ty::Matrix(..))
+                ) {
                     want
                 } else {
                     &Want::Any
@@ -1029,6 +1036,17 @@ impl<'a> Checker<'a> {
                 let r = self.expr(body, right, by);
                 if matches!(r, Ty::Float(_)) {
                     return r;
+                }
+                if let Some((elem, _)) = for_arrays::array_shape(&r) {
+                    if matches!(elem, Ty::Float(_)) {
+                        return r;
+                    }
+                    let got = defs.describe(elem, body.scope);
+                    self.errors.push(Error::new(
+                        op_pos,
+                        format!("`-` on an array needs float elements, and its elements are {got}"),
+                    ));
+                    return Ty::Unknown;
                 }
                 let side = self.literal_want(op, (left, &r), false);
                 (self.expr(body, left, &side), r)
@@ -1039,16 +1057,31 @@ impl<'a> Checker<'a> {
                 self.expr(body, left, &wanted),
                 self.expr(body, right, &wanted),
             ),
-            // The other side takes the float of the place, if the place wants
-            // one, so that a float it holds that nothing else decides is of it.
+            // The other side takes the float (or float array) of the place, if
+            // the place wants one, so that a float it holds that nothing else
+            // decides is of it.
             (false, false) if float_deferred(defs, left) => {
-                let r = self.expr(body, right, float_of_place(&wanted));
-                let side = Self::side_want(&r);
+                let r_want = if matches!(op, ArithOp::Mul | ArithOp::Div)
+                    && matches!(array_wanted, Want::Ty(_))
+                {
+                    &array_wanted
+                } else {
+                    float_of_place(&wanted)
+                };
+                let r = self.expr(body, right, r_want);
+                let side = Self::float_side_want(&r);
                 (self.expr(body, left, &side), r)
             }
             (false, false) if float_deferred(defs, right) => {
-                let l = self.expr(body, left, float_of_place(&wanted));
-                let side = Self::side_want(&l);
+                let l_want = if matches!(op, ArithOp::Mul | ArithOp::Div)
+                    && matches!(array_wanted, Want::Ty(_))
+                {
+                    &array_wanted
+                } else {
+                    float_of_place(&wanted)
+                };
+                let l = self.expr(body, left, l_want);
+                let side = Self::float_side_want(&l);
                 let r = self.expr(body, right, &side);
                 (l, r)
             }
@@ -1099,6 +1132,39 @@ impl<'a> Checker<'a> {
                 let side = self.side_want_for(&r, left);
                 (self.expr(body, left, &side), r)
             }
+            (false, false)
+                if matches!(op, ArithOp::Add | ArithOp::Sub)
+                    && (matches!(left, Expr::List { .. } | Expr::For(_))
+                        || matches!(right, Expr::List { .. } | Expr::For(_))) =>
+            {
+                let l_needs = matches!(left, Expr::List { .. } | Expr::For(_));
+                let r_needs = matches!(right, Expr::List { .. } | Expr::For(_));
+                match (l_needs, r_needs) {
+                    (true, true) => (
+                        self.expr(body, left, &array_wanted),
+                        self.expr(body, right, &array_wanted),
+                    ),
+                    (true, false) => {
+                        let r = self.expr(body, right, &array_wanted);
+                        let lw = if for_arrays::array_shape(&r).is_some() {
+                            Want::Ty(r.clone())
+                        } else {
+                            array_wanted
+                        };
+                        (self.expr(body, left, &lw), r)
+                    }
+                    (false, true) => {
+                        let l = self.expr(body, left, &array_wanted);
+                        let rw = if for_arrays::array_shape(&l).is_some() {
+                            Want::Ty(l.clone())
+                        } else {
+                            array_wanted
+                        };
+                        (l, self.expr(body, right, &rw))
+                    }
+                    (false, false) => unreachable!(),
+                }
+            }
             (false, false) => (
                 self.expr(body, left, &Want::Any),
                 self.expr(body, right, &Want::Any),
@@ -1111,6 +1177,149 @@ impl<'a> Checker<'a> {
             && 0 <= b.max()
         {
             self.divisor(body, expr, op_pos);
+        }
+        if !l.unknown() && !r.unknown() {
+            match (for_arrays::array_shape(&l), for_arrays::array_shape(&r)) {
+                (Some((le, ls)), Some((re, rs))) => {
+                    return match op {
+                        ArithOp::Add | ArithOp::Sub => {
+                            if ls != rs {
+                                let (a, b) = (defs.text(&l, body.scope), defs.text(&r, body.scope));
+                                self.errors.push(
+                                    Error::new(
+                                        op_pos,
+                                        format!(
+                                            "`{symbol}` needs arrays of the same shape, and the \
+                                             sides are `{a}` and `{b}`"
+                                        ),
+                                    )
+                                    .with_fix("combine arrays of different shapes with a `for`"),
+                                );
+                                Ty::Unknown
+                            } else if matches!((le, re), (Ty::Float(a), Ty::Float(b)) if a == b) {
+                                l.clone()
+                            } else if matches!((le, re), (Ty::Float(_), Ty::Float(_))) {
+                                self.errors.push(Error::unsupported(
+                                    op_pos,
+                                    "an `f32` and an `f64` in one operator",
+                                ));
+                                Ty::Unknown
+                            } else {
+                                let (a, b) = (defs.text(&l, body.scope), defs.text(&r, body.scope));
+                                self.errors.push(Error::new(
+                                    op_pos,
+                                    format!(
+                                        "`{symbol}` on arrays needs float elements of the same \
+                                         type, and the sides are `{a}` and `{b}`"
+                                    ),
+                                ));
+                                Ty::Unknown
+                            }
+                        }
+                        ArithOp::Mul | ArithOp::Div | ArithOp::Pow | ArithOp::Rem => {
+                            let fix = if op == ArithOp::Mul {
+                                "write `for i { a[i] * b[i] }` for an element-wise product, or `@` \
+                                 for matrix multiplication"
+                            } else {
+                                "write a `for` to combine elements of two arrays"
+                            };
+                            self.errors.push(
+                                Error::new(op_pos, format!("two arrays have no `{symbol}`"))
+                                    .with_fix(fix),
+                            );
+                            Ty::Unknown
+                        }
+                    };
+                }
+                (Some((ae, _)), None) => {
+                    return match op {
+                        ArithOp::Mul | ArithOp::Div => {
+                            if matches!((ae, &r), (Ty::Float(a), Ty::Float(b)) if a == b) {
+                                l.clone()
+                            } else if matches!((ae, &r), (Ty::Float(_), Ty::Float(_))) {
+                                self.errors.push(Error::unsupported(
+                                    op_pos,
+                                    "an `f32` and an `f64` in one operator",
+                                ));
+                                Ty::Unknown
+                            } else {
+                                let (a, b) =
+                                    (defs.describe(&l, body.scope), defs.describe(&r, body.scope));
+                                self.errors.push(Error::new(
+                                    op_pos,
+                                    format!(
+                                        "`{symbol}` scales a float array by a float of the same \
+                                         type, and the sides are {a} and {b}"
+                                    ),
+                                ));
+                                Ty::Unknown
+                            }
+                        }
+                        _ => {
+                            let (a, b) =
+                                (defs.describe(&l, body.scope), defs.describe(&r, body.scope));
+                            self.errors.push(
+                                Error::new(
+                                    op_pos,
+                                    format!("`{symbol}` cannot combine {a} with {b}"),
+                                )
+                                .with_fix("combine an array with a scalar using a `for`"),
+                            );
+                            Ty::Unknown
+                        }
+                    };
+                }
+                (None, Some((ae, _))) => {
+                    return match op {
+                        ArithOp::Mul => {
+                            if matches!((&l, ae), (Ty::Float(a), Ty::Float(b)) if a == b) {
+                                r.clone()
+                            } else if matches!((&l, ae), (Ty::Float(_), Ty::Float(_))) {
+                                self.errors.push(Error::unsupported(
+                                    op_pos,
+                                    "an `f32` and an `f64` in one operator",
+                                ));
+                                Ty::Unknown
+                            } else {
+                                let (a, b) =
+                                    (defs.describe(&l, body.scope), defs.describe(&r, body.scope));
+                                self.errors.push(Error::new(
+                                    op_pos,
+                                    format!(
+                                        "`{symbol}` scales a float array by a float of the same \
+                                         type, and the sides are {a} and {b}"
+                                    ),
+                                ));
+                                Ty::Unknown
+                            }
+                        }
+                        ArithOp::Div => {
+                            self.errors.push(
+                                Error::new(
+                                    op_pos,
+                                    "`/` scales an array on the left (`a / k`), not a scalar \
+                                     divided by an array",
+                                )
+                                .with_fix("write a `for` to divide a scalar by each element"),
+                            );
+                            Ty::Unknown
+                        }
+                        _ => {
+                            let (a, b) =
+                                (defs.describe(&l, body.scope), defs.describe(&r, body.scope));
+                            self.errors.push(
+                                Error::new(
+                                    op_pos,
+                                    format!("`{symbol}` cannot combine {a} with {b}"),
+                                )
+                                .with_fix("combine an array with a scalar using a `for`"),
+                            );
+                            Ty::Unknown
+                        }
+                    };
+                }
+                (None, None) => {}
+            }
         }
         let gives = match (&l, &r) {
             (Ty::Unknown, _) | (_, Ty::Unknown) => return Ty::Unknown,
@@ -1500,6 +1709,16 @@ impl<'a> Checker<'a> {
             Ty::Int(_) | Ty::Flex(_) | Ty::Float(_) => Want::Ty(other.clone()),
             _ => Want::Any,
         }
+    }
+
+    /// What is wanted of a deferred float literal (`2.0`, `float(n)`) when the
+    /// other operand has type `other`: propagates the element float type for
+    /// fixed-size float arrays (`2.0 * a`, `a * 2.0`, `a / 2.0`).
+    fn float_side_want(other: &Ty) -> Want {
+        if let Some((elem @ Ty::Float(_), _)) = for_arrays::array_shape(other) {
+            return Want::Ty(elem.clone());
+        }
+        Self::side_want(other)
     }
 
     /// What is wanted of `side` when the other operand has type `other`:

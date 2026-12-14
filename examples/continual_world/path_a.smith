@@ -99,7 +99,7 @@ pub fn predict_next_latent(
   mem_ctx: [2]f32 = if use_memory { memory.titans_query(model.memory, sa) } else { [0.0, 0.0] }
   pc_in = pc_input(z_t, action, mem_ctx)
   pc_pred = pc.forward(model.pc, pc_in)
-  for d { mem_ctx[d] + pc_pred[d] }
+  mem_ctx + pc_pred
 }
 
 // Performs one purely local online continual learning step in latent space:
@@ -118,10 +118,10 @@ pub fn observe_latent_step(
   sa = state_action_key(z_t, action)
   mem_ctx: [2]f32 = if cfg.use_memory { memory.titans_query(model.memory, sa) } else { [0.0, 0.0] }
   pc_in = pc_input(z_t, action, mem_ctx)
-  r_target: [2]f32 = for d { z_next[d] - mem_ctx[d] }
+  r_target = z_next - mem_ctx
 
   init_st = pc.init_state(model.pc, pc_in)
-  pred: [2]f32 = for d { mem_ctx[d] + init_st.pred[d] }
+  pred = mem_ctx + init_st.pred
   pre_e = pc.energy(pred, z_next)
 
   settled = pc.settle_until(

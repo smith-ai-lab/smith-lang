@@ -765,10 +765,9 @@ pub fn predict(m: Line, x: f64) -> f64 {
 }
 
 pub fn mse(m: Line, xs: [5]f64, ys: [5]f64) -> f64 {
-  mean(for i {
-    diff = predict(m, xs[i]) - ys[i]
-    diff * diff
-  })
+  preds: [5]f64 = for i { predict(m, xs[i]) }
+  diffs = preds - ys
+  mean(for i { diffs[i] * diffs[i] })
 }
 
 pub fn fit(xs: [5]f64, ys: [5]f64, lr: f64, steps: Nat) -> (Line, f64) {
