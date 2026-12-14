@@ -29,6 +29,10 @@ pub const ONCE: &[Test] = &[
         "property_random_array_fills_are_deterministic_and_uniform_in_unit_interval",
         property_random_array_fills_are_deterministic_and_uniform_in_unit_interval,
     ),
+    (
+        "uniform_and_split_n_work_without_importing_normal",
+        uniform_and_split_n_work_without_importing_normal,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[
@@ -347,6 +351,129 @@ fn bad_fill(key: take Key) -> [4]i32 {
             "expected refusal for {label}, but it checked:\n{source}"
         );
     }
+
+    let lambda_cases: &[(&str, &str)] = &[
+        (
+            "passing block lambda taking keys[i] to a lent fn parameter",
+            r#"use std.random (Key, seeded, split_n, uniform)
+
+fn call_twice(f: fn() -> f32) -> f32 {
+  f() + f()
+}
+
+fn bad(key: take Key) -> [4]f32 {
+  keys = split_n(take key)
+  for i { call_twice({ uniform(take keys[i]) }) }
+}
+
+fn main() {
+  _ = bad(seeded(1))
+}
+"#,
+        ),
+        (
+            "passing explicit fn lambda taking keys[i] to a lent fn parameter",
+            r#"use std.random (Key, seeded, split_n, uniform)
+
+fn call_twice_arg(f: fn(f32) -> f32) -> f32 {
+  f(1.0) + f(2.0)
+}
+
+fn bad_arg(key: take Key) -> [4]f32 {
+  keys = split_n(take key)
+  for i { call_twice_arg(fn(x: f32) { uniform(take keys[i]) + x }) }
+}
+
+fn main() {
+  _ = bad_arg(seeded(1))
+}
+"#,
+        ),
+    ];
+
+    for (label, source) in lambda_cases {
+        let Err(errors) = check(source.as_bytes()) else {
+            panic!("expected refusal for {label}, but it checked:\n{source}");
+        };
+        assert!(
+            errors.iter().any(|e| e.message.contains("gives away")),
+            "expected give-away error for {label}, got {errors:?}\n{source}"
+        );
+    }
+
+    // Passing a lambda that takes `keys[i]` to a `take fn` parameter is allowed
+    // because the callee can call it at most once.
+    let take_fn_source = r#"use std.console (Console, print)
+use std.random (Key, seeded, split_n, uniform)
+
+fn call_once(f: take fn() -> f32) -> f32 {
+  f()
+}
+
+fn ok_once(key: take Key) -> [4]f32 {
+  keys = split_n(take key)
+  for i { call_once({ uniform(take keys[i]) }) }
+}
+
+fn main() <Console, Alloc> {
+  v = ok_once(seeded(7))
+  print("{v[0]} {v[1]} {v[2]} {v[3]}")
+}
+"#;
+    let out = printed(take_fn_source);
+    let vals: Vec<f32> = out
+        .trim()
+        .split(' ')
+        .map(|x| x.parse::<f32>().unwrap())
+        .collect();
+    assert_eq!(vals.len(), 4);
+    for i in 0..vals.len() {
+        assert!((0.0..1.0).contains(&vals[i]));
+        for j in (i + 1)..vals.len() {
+            assert_ne!(vals[i].to_bits(), vals[j].to_bits());
+        }
+    }
+}
+
+fn uniform_and_split_n_work_without_importing_normal() {
+    let source = r#"use std.console (Console, print)
+use std.random (Key, seeded, split_n, uniform)
+
+fn draw_split(key: take Key) -> [3]f32 {
+  keys = split_n(take key)
+  for i { uniform(take keys[i]) }
+}
+
+fn main() <Console, Alloc> {
+  s: f32 = uniform(seeded(1))
+  arr32: [3]f32 = uniform(seeded(2))
+  arr64: [2]f64 = uniform(seeded(3))
+  sp = draw_split(seeded(2))
+  print("{s}")
+  print("{arr32[0]} {arr32[1]} {arr32[2]}")
+  print("{arr64[0]} {arr64[1]}")
+  print("{sp[0]} {sp[1]} {sp[2]}")
+}
+"#;
+    let out = printed(source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 4);
+    let s: f32 = lines[0].parse().unwrap();
+    assert!((0.0..1.0).contains(&s));
+    let arr32: Vec<f32> = lines[1].split(' ').map(|x| x.parse().unwrap()).collect();
+    let arr64: Vec<f64> = lines[2].split(' ').map(|x| x.parse().unwrap()).collect();
+    let sp: Vec<f32> = lines[3].split(' ').map(|x| x.parse().unwrap()).collect();
+    assert_eq!(arr32.len(), 3);
+    assert_eq!(arr64.len(), 2);
+    assert_eq!(sp.len(), 3);
+    for i in 0..3 {
+        assert!((0.0..1.0).contains(&arr32[i]));
+        assert_eq!(arr32[i].to_bits(), sp[i].to_bits());
+    }
+    for v in &arr64 {
+        assert!((0.0..1.0).contains(v));
+    }
+    assert_ne!(arr64[0].to_bits(), arr64[1].to_bits());
 }
 
 fn seed_and_shape(g: &mut Gen) -> (u64, u64, u64) {
