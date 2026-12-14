@@ -345,7 +345,7 @@ use std.json (from_json)
 use std.list (freeze)
 use std.message (Method, content)
 use std.sql
-use std.test (Failed, expect)
+use std.test (Failed, expect, expect_ok)
 use std.text (contains, from_utf8)
 
 fn body_of(r: Response) -> str <Alloc> {
@@ -375,7 +375,7 @@ fn test_web_html_json_sql_and_mcp() -> Result[(), Failed] <Alloc> {
     (create_status, create_body) = send_req(.post, "/api/notes", "\{\"title\":\"Hello\",\"body\":\"From Smith <3\"\}")
     try expect { create_status == 200 }
     parsed: Result[Note, ReadError] = from_json(create_body)
-    created = parsed ?? Note(id: 0, title: "", body: "")
+    created = try expect_ok(parsed)
     try expect { created.id == 1 }
     try expect { created.title == "Hello" }
 
@@ -698,11 +698,11 @@ fn main() <Console, Alloc> {{
     let test = format!(
         r#"use main (GreetArgs, parse_args, run_cli)
 use std.cli (Cli)
-use std.test (Failed, expect)
+use std.test (Failed, expect, expect_err, expect_ok)
 use std.text (contains)
 
 fn test_parse_defaults_and_flags() -> Result[(), Failed] <Alloc> {{
-  got = parse_args(["--name", "Ada"]) ?? GreetArgs(name: "")
+  got = try expect_ok(parse_args(["--name", "Ada"]))
   try expect {{ got.name == "Ada" }}
   try expect {{ got.greeting == "Hello" }}
   try expect {{ got.count == 1 }}
@@ -713,8 +713,8 @@ fn test_parse_defaults_and_flags() -> Result[(), Failed] <Alloc> {{
 }}
 
 fn test_help_renders_doc_comments() -> Result[(), Failed] <Alloc> {{
-  help_text = match parse_args(["--help"]) {{
-    .err(.help(t)) {{ t }}
+  help_text = match try expect_err(parse_args(["--help"])) {{
+    .help(t) {{ t }}
     _ {{ "" }}
   }}
   try expect {{ help_text == Cli[GreetArgs].help("{name}") }}
@@ -724,14 +724,14 @@ fn test_help_renders_doc_comments() -> Result[(), Failed] <Alloc> {{
 }}
 
 fn test_errors_for_missing_and_unknown_flags() -> Result[(), Failed] <Alloc> {{
-  missing = match parse_args([]) {{
-    .err(.missing_required(_)) {{ true }}
+  missing = match try expect_err(parse_args([])) {{
+    .missing_required(_) {{ true }}
     _ {{ false }}
   }}
   try expect {{ missing }}
 
-  unknown = match parse_args(["--name", "Ada", "--bogus"]) {{
-    .err(.unknown_flag(_)) {{ true }}
+  unknown = match try expect_err(parse_args(["--name", "Ada", "--bogus"])) {{
+    .unknown_flag(_) {{ true }}
     _ {{ false }}
   }}
   expect {{ unknown }}
@@ -795,15 +795,14 @@ fn main() <Console, Alloc> {
 "#
     .to_string();
     let test = r#"use main (fit)
-use std.float (abs)
-use std.test (Failed, expect)
+use std.test (Failed, expect, expect_close)
 
 fn test_gradient_descent_converges() -> Result[(), Failed] {
   xs: [5]f64 = [0.0, 1.0, 2.0, 3.0, 4.0]
   ys: [5]f64 = [1.0, 3.5, 6.0, 8.5, 11.0]
   (line, loss) = fit(xs, ys, 0.05, 500)
-  try expect { abs(line.slope - 2.5) < 0.001 }
-  try expect { abs(line.intercept - 1.0) < 0.001 }
+  try expect_close(line.slope, 2.5, tol: 0.001)
+  try expect_close(line.intercept, 1.0, tol: 0.001)
   expect { loss < 0.0001 }
 }
 "#
