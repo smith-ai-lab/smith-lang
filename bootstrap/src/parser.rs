@@ -35,7 +35,7 @@ pub use lists_and_text::Part;
 use match_and_patterns::{hidden, starts_pattern, taken_apart};
 pub use numbers_and_operators::ArithOp;
 use numbers_and_operators::{compared, number};
-pub use traits::{Impl, Trait, Without};
+pub use traits::{Derive, Impl, Trait, Without};
 
 /// The definitions of a file, each kind in the order they are written.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -54,6 +54,7 @@ pub struct File {
     pub effects: Vec<EffectDef>,
     pub impls: Vec<Arc<Impl>>,
     pub withouts: Vec<Without>,
+    pub derives: Vec<Derive>,
     /// The `use` lines, which come before every other item.
     pub uses: Vec<Use>,
     /// The names of the items written with `pub`, in a file of the library.
@@ -867,6 +868,7 @@ fn parse_file(
     let mut effects = Vec::new();
     let mut impls = Vec::new();
     let mut withouts = Vec::new();
+    let mut derives = Vec::new();
     loop {
         p.skip_newlines();
         let start = p.at;
@@ -1000,6 +1002,13 @@ fn parse_file(
                     p.skip_item(start);
                 }
             },
+            Tok::Keyword("derive") => match p.derive() {
+                Ok(d) => derives.push(d),
+                Err(e) => {
+                    p.errors.push(e);
+                    p.skip_item(start);
+                }
+            },
             Tok::Ident(_) if matches!(p.peek(1), Tok::Punct(":" | "=")) => match p.top_value() {
                 Ok(f) => functions.push(f),
                 Err(e) => {
@@ -1072,6 +1081,7 @@ fn parse_file(
             effects,
             impls: share(impls),
             withouts,
+            derives,
             written: if uses.is_empty() {
                 HashSet::new()
             } else {

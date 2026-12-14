@@ -439,6 +439,218 @@ pub(super) fn withouts(defs: &Defs, errors: &mut Vec<Error>) -> Vec<(usize, Def)
     out
 }
 
+#[derive(Clone, Copy)]
+enum VectorDeriveState {
+    Visiting,
+    Ok(Float),
+    Err,
+}
+
+/// Validates each `derive Vector for T` in the file and returns the scalar
+/// float width (`f32` or `f64`) of each valid derived struct.
+pub(super) fn derives(defs: &Defs, errors: &mut Vec<Error>) -> HashMap<usize, Float> {
+    let mut requested: HashMap<usize, (Pos, String)> = HashMap::new();
+    let mut order: Vec<usize> = Vec::new();
+    for d in &defs.file.derives {
+        let name = d.name.as_str();
+        if name != "Vector" {
+            let message = if defs.trait_at(d.name_pos, name).is_some() {
+                format!("`{name}` cannot be derived; `derive` is only for `Vector`")
+            } else if defs.is_type(d.name_pos, name) {
+                format!("`{name}` is not a trait")
+            } else {
+                format!("there is no derivable trait named `{name}`")
+            };
+            errors.push(Error::new(d.name_pos, message));
+            continue;
+        }
+        let ty = d.ty.as_str();
+        let s = if let Some(Item::Struct(s)) = defs.type_at(d.ty_pos, ty) {
+            if let Some(named) = &defs.file.structs[s].alias {
+                errors.push(
+                    Error::new(
+                        d.ty_pos,
+                        format!(
+                            "`{ty}` is another name for `{}`, and `derive` is written for a struct",
+                            super::written_type(named)
+                        ),
+                    )
+                    .with_fix("write a `struct` to make a type of its own"),
+                );
+                continue;
+            }
+            s
+        } else if defs.enum_at(d.ty_pos, ty).is_some() {
+            errors.push(Error::new(
+                d.ty_pos,
+                format!("`derive Vector` is only for structs, and `{ty}` is an enum"),
+            ));
+            continue;
+        } else if of_std(d.pos) && !defs.whole {
+            // A module of the library is read for what a program reaches, so
+            // the type may be one that it does not reach.
+            continue;
+        } else {
+            errors.push(if TYPES_NOT_BUILT.contains(&ty) {
+                Error::unsupported(d.ty_pos, &format!("the type `{ty}`"))
+            } else if ty == TEXT {
+                Error::new(
+                    d.ty_pos,
+                    format!("`derive Vector` is only for structs, and `{ty}` is not one"),
+                )
+            } else if defs.trait_at(d.ty_pos, ty).is_some() {
+                Error::new(d.ty_pos, format!("`{ty}` is a trait, which is not a type"))
+            } else {
+                Error::new(d.ty_pos, format!("there is no type named `{ty}`"))
+            });
+            continue;
+        };
+        if let std::collections::hash_map::Entry::Vacant(e) = requested.entry(s) {
+            e.insert((d.pos, ty.to_string()));
+            order.push(s);
+        }
+    }
+
+    let mut state: HashMap<usize, VectorDeriveState> = HashMap::new();
+    let mut out = HashMap::new();
+    for s in order {
+        if let Ok(f) = validate_vector_struct(defs, s, &requested, &mut state, errors) {
+            out.insert(s, f);
+        }
+    }
+    out
+}
+
+fn validate_vector_struct(
+    defs: &Defs,
+    s: usize,
+    requested: &HashMap<usize, (Pos, String)>,
+    state: &mut HashMap<usize, VectorDeriveState>,
+    errors: &mut Vec<Error>,
+) -> Result<Float, ()> {
+    let (pos, ref ty_name) = requested[&s];
+    if let Some(st) = state.get(&s) {
+        return match *st {
+            VectorDeriveState::Ok(f) => Ok(f),
+            VectorDeriveState::Err => Err(()),
+            VectorDeriveState::Visiting => {
+                errors.push(Error::new(
+                    pos,
+                    format!("cannot derive `Vector` for `{ty_name}`: it is recursive"),
+                ));
+                Err(())
+            }
+        };
+    }
+    state.insert(s, VectorDeriveState::Visiting);
+
+    let scope = &defs.struct_scopes[s];
+    let mut found_float: Option<Float> = None;
+    let mut mixed_reported = false;
+    let mut ok = true;
+
+    for (fi, field_ty) in defs.fields[s].iter().enumerate() {
+        let fname = &defs.file.structs[s].fields[fi].name;
+        let field_float = match field_ty {
+            Ty::Float(f) => Some(*f),
+            Ty::Array(of, _) | Ty::Matrix(of, _) => match of.first() {
+                Some(Ty::Float(f)) => Some(*f),
+                _ => {
+                    let ft = defs.text(field_ty, scope);
+                    errors.push(Error::new(
+                        pos,
+                        format!(
+                            "cannot derive `Vector` for `{ty_name}`: field `{fname}` has type \
+                             `{ft}`, which is not a float, float array, or `Vector` struct"
+                        ),
+                    ));
+                    ok = false;
+                    None
+                }
+            },
+            Ty::Struct(inner, _) => {
+                if requested.contains_key(inner) {
+                    match validate_vector_struct(defs, *inner, requested, state, errors) {
+                        Ok(f) => Some(f),
+                        Err(()) => {
+                            ok = false;
+                            None
+                        }
+                    }
+                } else {
+                    let ft = defs.text(field_ty, scope);
+                    let inner_name = &defs.file.structs[*inner].name;
+                    errors.push(
+                        Error::new(
+                            pos,
+                            format!(
+                                "cannot derive `Vector` for `{ty_name}`: field `{fname}` has type \
+                                 `{ft}`, which does not derive `Vector`"
+                            ),
+                        )
+                        .with_fix(format!("add `derive Vector for {inner_name}`")),
+                    );
+                    ok = false;
+                    None
+                }
+            }
+            Ty::Unknown => {
+                ok = false;
+                None
+            }
+            _ => {
+                let ft = defs.text(field_ty, scope);
+                errors.push(Error::new(
+                    pos,
+                    format!(
+                        "cannot derive `Vector` for `{ty_name}`: field `{fname}` has type `{ft}`, \
+                         which is not a float, float array, or `Vector` struct"
+                    ),
+                ));
+                ok = false;
+                None
+            }
+        };
+        if let Some(f) = field_float {
+            if let Some(prev) = found_float {
+                if prev != f {
+                    if !mixed_reported {
+                        errors.push(Error::new(
+                            pos,
+                            format!(
+                                "cannot derive `Vector` for `{ty_name}`: fields mix `f32` and `f64`"
+                            ),
+                        ));
+                        mixed_reported = true;
+                    }
+                    ok = false;
+                }
+            } else {
+                found_float = Some(f);
+            }
+        }
+    }
+
+    if ok {
+        if let Some(f) = found_float {
+            state.insert(s, VectorDeriveState::Ok(f));
+            Ok(f)
+        } else {
+            errors.push(Error::new(
+                pos,
+                format!(
+                    "cannot derive `Vector` for `{ty_name}`: it has no float or float-array fields"
+                ),
+            ));
+            state.insert(s, VectorDeriveState::Err);
+            Err(())
+        }
+    } else {
+        state.insert(s, VectorDeriveState::Err);
+        Err(())
+    }
+}
+
 /// When a trait `t` has `requires Function[F, Args, R]` (naming `out`
 /// parameters of `t` after the function parameter `F`), and an `impl` writes
 /// only the non-`out` type argument `[f]` (where `f` is a function name),

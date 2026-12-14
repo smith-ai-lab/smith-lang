@@ -151,6 +151,8 @@ pub struct SelectiveSsm[d: Nat, n: Nat] {
   pub d_skip: [d]f32
 }
 
+derive Vector for SelectiveSsm
+
 // Zero-initialized hidden state `[d, n]f32` for `ssm_step`, `scan`, and `SelectiveSsm`.
 pub fn init_state[d: Nat, n: Nat]() -> [d, n]f32 {
   for r, c { 0.0 }

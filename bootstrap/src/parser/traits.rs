@@ -3,6 +3,18 @@
 
 use super::*;
 
+/// `derive Trait for Type`, which derives a trait for a struct.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Derive {
+    pub pos: Pos,
+    /// The trait, and where its name is.
+    pub name: String,
+    pub name_pos: Pos,
+    /// The type, and where its name is.
+    pub ty: String,
+    pub ty_pos: Pos,
+}
+
 /// `without Trait for Type`, which takes away a trait the type would be
 /// given automatically.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +56,28 @@ pub struct Impl {
 }
 
 impl Parser<'_> {
+    /// Parses `derive Trait for Type` and the line break after it.
+    pub(super) fn derive(&mut self) -> Result<Derive, Error> {
+        let pos = self.pos();
+        self.bump();
+        let (name, name_pos) = self.ident("the name of a trait")?;
+        if self.tok() != &Tok::Keyword("for") {
+            return Err(self.expected("`for` and a type", self.tok()));
+        }
+        self.bump();
+        let (ty, ty_pos) = self.ident("the name of a type")?;
+        match self.tok() {
+            Tok::Newline | Tok::Eof => Ok(Derive {
+                pos,
+                name,
+                name_pos,
+                ty,
+                ty_pos,
+            }),
+            tok => Err(self.expected("a line break", tok)),
+        }
+    }
+
     /// Parses `without Trait for Type` and the line break after it.
     pub(super) fn without(&mut self) -> Result<Without, Error> {
         let pos = self.pos();

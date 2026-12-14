@@ -18,6 +18,7 @@ pub enum Kind {
     Trait,
     Effect,
     Without,
+    Derive,
     Impl,
 }
 
@@ -110,6 +111,7 @@ fn head(source: &str, at: usize, end: usize, line: usize) -> Option<Piece> {
         "trait" => Kind::Trait,
         "effect" | "effects" => Kind::Effect,
         "without" => Kind::Without,
+        "derive" => Kind::Derive,
         "impl" => Kind::Impl,
         _ => return None,
     };
@@ -139,12 +141,12 @@ fn head(source: &str, at: usize, end: usize, line: usize) -> Option<Piece> {
             }
         }
     }
-    let name = if matches!(kind, Kind::Use | Kind::Without) {
+    let name = if matches!(kind, Kind::Use | Kind::Without | Kind::Derive) {
         (0, 0)
     } else {
         word(&mut i)
     };
-    if name.0 == name.1 && !matches!(kind, Kind::Use | Kind::Without) {
+    if name.0 == name.1 && !matches!(kind, Kind::Use | Kind::Without | Kind::Derive) {
         return None;
     }
     Some(Piece {

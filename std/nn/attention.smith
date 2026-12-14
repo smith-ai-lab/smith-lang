@@ -16,6 +16,8 @@ pub struct Attention[d: Nat, h: Nat, kvh: Nat] {
   pub wo: Linear[d, d]
 }
 
+derive Vector for Attention
+
 // Deterministically initializes an `Attention[d, h, kvh]` layer with
 // Xavier/Glorot normal weights and zero biases.
 pub fn attention_init[d: Pos, h: Pos, kvh: Pos](

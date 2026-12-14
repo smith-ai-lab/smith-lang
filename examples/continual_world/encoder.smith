@@ -12,6 +12,8 @@ pub struct Encoder {
   pub stem: Linear[4, 2]
 }
 
+derive Vector for Encoder
+
 // Deterministic initialization of `Encoder` from a `std.random.Key`.
 pub fn encoder_init(key: take Key) -> Encoder {
   Encoder(stem: init_linear(take key))

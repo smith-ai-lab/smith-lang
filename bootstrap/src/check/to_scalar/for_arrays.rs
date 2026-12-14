@@ -4019,10 +4019,6 @@ impl<'a> Lowering<'a> {
         ty: Ty,
         env: &[Ty],
     ) -> (Ty, Vec<form::Value>) {
-        let (_, size) = ty.elements().expect("checked");
-        if size == 0 {
-            return (ty.clone(), Vec::new());
-        }
         let unary = crate::check::numbers_and_operators::is_negation(op, left, op_pos);
         let float_bin = match op {
             ArithOp::Add => form::FloatBinary::Add,
@@ -4043,14 +4039,145 @@ impl<'a> Lowering<'a> {
             (Some(l), r)
         };
 
+        let vals =
+            self.lower_ew_array_op(out, expr, &ty, unary, float_bin, lhs_op.as_ref(), &rhs_op);
+        (ty, vals)
+    }
+
+    /// Lowers fieldwise arithmetic on a struct with `derive Vector` (`a + b`,
+    /// `a - b`, `-a`, `k * a`, `a * k`, `a / k`), recursing across nested
+    /// `Vector` structs, float arrays/matrices (on CPU and GPU), and float scalars.
+    pub(super) fn vector_operation(
+        &mut self,
+        out: &mut Out<'a>,
+        expr: &'a Expr,
+        (op, left, right, op_pos): (ArithOp, &'a Expr, &'a Expr, Pos),
+        ty: Ty,
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let unary = crate::check::numbers_and_operators::is_negation(op, left, op_pos);
+        let float_bin = match op {
+            ArithOp::Add => form::FloatBinary::Add,
+            ArithOp::Sub => form::FloatBinary::Sub,
+            ArithOp::Mul => form::FloatBinary::Mul,
+            ArithOp::Div => form::FloatBinary::Div,
+            _ => unreachable!("checked"),
+        };
+        let (lhs, rhs) = if unary {
+            let (r_ty, r_vals) = self.expr(out, right, env);
+            (None, (r_ty, r_vals))
+        } else {
+            let l = self.expr(out, left, env);
+            let r = self.expr(out, right, env);
+            (Some(l), r)
+        };
+        let vals = self.lower_vector_field_op(
+            out,
+            expr,
+            &ty,
+            unary,
+            float_bin,
+            lhs.as_ref().map(|(t, v)| (t, v.as_slice())),
+            (&rhs.0, rhs.1.as_slice()),
+        );
+        (ty, vals)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_vector_field_op(
+        &mut self,
+        out: &mut Out<'a>,
+        expr: &'a Expr,
+        ty: &Ty,
+        unary: bool,
+        float_bin: form::FloatBinary,
+        lhs: Option<(&Ty, &[form::Value])>,
+        rhs: (&Ty, &[form::Value]),
+    ) -> Vec<form::Value> {
+        match ty {
+            Ty::Float(_) => {
+                if unary {
+                    vec![out.float_negate(rhs.1[0])]
+                } else {
+                    let (_, lv) = lhs.expect("binary op has lhs");
+                    vec![out.float_binary(float_bin, lv[0], rhs.1[0])]
+                }
+            }
+            Ty::Array(..) | Ty::Matrix(..) => {
+                let lhs_op = lhs.map(|(t, v)| EwOperand {
+                    name: None,
+                    ty: t.clone(),
+                    values: v.to_vec(),
+                    home: None,
+                });
+                let rhs_op = EwOperand {
+                    name: None,
+                    ty: rhs.0.clone(),
+                    values: rhs.1.to_vec(),
+                    home: None,
+                };
+                self.lower_ew_array_op(out, expr, ty, unary, float_bin, lhs_op.as_ref(), &rhs_op)
+            }
+            Ty::Struct(s, args) => {
+                let fields: Vec<Ty> = self.typed.defs.fields[*s]
+                    .iter()
+                    .map(|f| f.subst(args))
+                    .collect();
+                let mut result = Vec::new();
+                let mut l_off = 0usize;
+                let mut r_off = 0usize;
+                for ft in &fields {
+                    let n = self.scalars(ft).len();
+                    let l_slice = lhs.map(|(lt, lv)| {
+                        if matches!(lt, Ty::Float(_)) {
+                            (lt, lv)
+                        } else {
+                            let s = &lv[l_off..l_off + n];
+                            l_off += n;
+                            (ft, s)
+                        }
+                    });
+                    let r_slice = if matches!(rhs.0, Ty::Float(_)) {
+                        rhs
+                    } else {
+                        let s = &rhs.1[r_off..r_off + n];
+                        r_off += n;
+                        (ft, s)
+                    };
+                    result.extend(
+                        self.lower_vector_field_op(
+                            out, expr, ft, unary, float_bin, l_slice, r_slice,
+                        ),
+                    );
+                }
+                result
+            }
+            _ => unreachable!("checked Vector field"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_ew_array_op(
+        &mut self,
+        out: &mut Out<'a>,
+        expr: &'a Expr,
+        ty: &Ty,
+        unary: bool,
+        float_bin: form::FloatBinary,
+        lhs_op: Option<&EwOperand>,
+        rhs_op: &EwOperand,
+    ) -> Vec<form::Value> {
+        let (_, size) = ty.elements().expect("checked");
+        if size == 0 {
+            return Vec::new();
+        }
         let saved_names_len = out.names().len();
         let extracted_spec = if self.in_device > 0
             && !self.in_comptime
             && !self.in_gpu_kernel
             && self.skip_for_addr != Some(addr(expr))
         {
-            match self.extract_ew_arith_kernel(out, &ty, unary, float_bin, lhs_op.as_ref(), &rhs_op)
-            {
+            match self.extract_ew_arith_kernel(out, ty, unary, float_bin, lhs_op, rhs_op) {
                 Ok(spec) => Some(spec),
                 Err(reason) => {
                     self.errors.push(Error::new(
@@ -4070,25 +4197,15 @@ impl<'a> Lowering<'a> {
             if let Some(kernels) = self.gpu_kernels.as_mut() {
                 kernels.push((spec.clone(), expr.pos()));
             }
-            let result = self.dispatch_ew_gpu_or_cpu(out, expr, &ty, spec, |this, out, home| {
-                this.lower_ew_arith_cpu(
-                    out,
-                    &ty,
-                    Some(home),
-                    unary,
-                    float_bin,
-                    lhs_op.as_ref(),
-                    &rhs_op,
-                );
+            let (_, vals) = self.dispatch_ew_gpu_or_cpu(out, expr, ty, spec, |this, out, home| {
+                this.lower_ew_arith_cpu(out, ty, Some(home), unary, float_bin, lhs_op, rhs_op);
             });
             out.names_mut().truncate(saved_names_len);
-            return result;
+            return vals;
         }
         out.names_mut().truncate(saved_names_len);
 
-        let vals =
-            self.lower_ew_arith_cpu(out, &ty, None, unary, float_bin, lhs_op.as_ref(), &rhs_op);
-        (ty, vals)
+        self.lower_ew_arith_cpu(out, ty, None, unary, float_bin, lhs_op, rhs_op)
     }
 
     /// Lowers `map(f, v)` on CPU and inside `with device(gpu)` (MSL & SPIR-V).

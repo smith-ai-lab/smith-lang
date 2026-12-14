@@ -94,6 +94,9 @@ pub(crate) struct Template {
     /// Any `impl[...]` blocks in the same file whose value parameters match
     /// this struct template and whose header names it.
     impls: Vec<ImplTemplate>,
+    /// Any `derive Trait for T` items in the same file targeting this struct
+    /// template, instantiated alongside each copy of the struct.
+    derives: Vec<Vec<Token>>,
     /// For a function, the name of each parameter and the type it is written
     /// with, when that is a name and the types in brackets after it.
     pub inputs: Vec<(String, Option<Shape>)>,
@@ -587,6 +590,7 @@ fn template_of(tokens: &[Token], errors: &mut Vec<Error>) -> Option<Template> {
         params,
         type_params,
         impls: Vec::new(),
+        derives: Vec::new(),
         inputs,
         gives,
         tokens: tokens.to_vec(),
@@ -1275,6 +1279,17 @@ impl State {
             tokens.push(Token::new(Tok::Newline, imp.tokens[0].pos));
             tokens.extend(itoks);
         }
+        for deriv in &template.derives {
+            let mut dtoks = deriv.clone();
+            if let Some(for_at) = dtoks.iter().position(|t| t.tok == Tok::Keyword("for"))
+                && let Some(ty_tok) = dtoks.get_mut(for_at + 1)
+                && matches!(ty_tok.tok, Tok::Ident(_))
+            {
+                ty_tok.tok = Tok::Ident(copy_name(name, numbers));
+            }
+            tokens.push(Token::new(Tok::Newline, deriv[0].pos));
+            tokens.extend(dtoks);
+        }
         move_lines(&mut tokens, (id + 1) * LINES);
         tokens
     }
@@ -1416,6 +1431,15 @@ fn split(
                 tpl.impls.push(imp);
                 stripped.push((from, to));
             }
+        } else if slice
+            .first()
+            .is_some_and(|t| t.tok == Tok::Keyword("derive"))
+            && let Some(for_at) = slice.iter().position(|t| t.tok == Tok::Keyword("for"))
+            && let Some(Tok::Ident(ty_name)) = slice.get(for_at + 1).map(|t| &t.tok)
+            && let Some(tpl) = found.iter_mut().find(|t| t.is_struct && t.name == *ty_name)
+        {
+            tpl.derives.push(slice.to_vec());
+            stripped.push((from, to));
         }
     }
     stripped.sort_by_key(|&(from, _)| from);

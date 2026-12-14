@@ -71,6 +71,9 @@ impl<'a> Lowering<'a> {
         if matches!(ty, Ty::Array(..) | Ty::Matrix(..)) {
             return self.array_operation(out, expr, (op, left, right, op_pos), ty, env);
         }
+        if self.typed.defs.vector_float(&ty).is_some() {
+            return self.vector_operation(out, expr, (op, left, right, op_pos), ty, env);
+        }
         if let Some((instance, gives)) = typed.operator(expr, op, (left, right), env) {
             return self.operator_call(out, instance, gives, (left, right), env);
         }
