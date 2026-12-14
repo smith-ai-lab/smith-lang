@@ -266,6 +266,100 @@ impl System for Linux {
                 asm.mov32(RAX, 0);
                 return;
             }
+            Raw::CpuCount => {
+                // Returns 64-bit CPU affinity mask via sched_getaffinity(0, 8, &mask).
+                asm.reserve_stack(16);
+                asm.mov32(RAX, 0);
+                asm.store(Place::Frame(0), RAX, 8);
+                asm.mov32(RDI, 0);
+                asm.mov32(RSI, 8);
+                asm.stack_address(RDX, 0);
+                asm.mov32(RAX, 204); // SYS_sched_getaffinity
+                asm.syscall();
+                asm.load(RAX, 8, false, Place::Frame(0));
+                asm.release_stack(16);
+                return;
+            }
+            Raw::ThreadSpawn => {
+                // RDI = worker_addr, RSI = slice_ptr ([start, end, ctx]),
+                // RDX = stack_top (16-byte aligned), R10 = ctid_ptr (u32*).
+                // Save worker_addr and slice_ptr at [stack_top - 16..stack_top].
+                let parent_done = asm.label();
+                asm.mov32(RAX, 16);
+                asm.sub(RDX, RAX);
+                asm.store(Place::At(RDX), RDI, 8);
+                asm.store(Place::Displaced { base: RDX, disp: 8 }, RSI, 8);
+                asm.mov(RSI, RDX); // child_stack
+                // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_CHILD_CLEARTID
+                asm.mov32(RDI, 0x0021_0f00);
+                asm.mov32(RDX, 0); // ptid
+                // R10 already holds ctid_ptr
+                asm.mov32(R8, 0); // tls
+                asm.mov32(RAX, 56); // SYS_clone
+                asm.syscall();
+                asm.test(RAX);
+                asm.jcc(x86_64::NE, parent_done);
+                // Child thread: RSP == child_stack (16-byte aligned).
+                asm.load(x86_64::R11, 8, false, Place::Frame(0)); // worker_addr
+                asm.load(R10, 8, false, Place::Frame(8)); // slice_ptr
+                asm.load(RDI, 8, false, Place::At(R10)); // start
+                asm.load(RSI, 8, false, Place::Displaced { base: R10, disp: 8 }); // end
+                asm.load(
+                    R8,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: R10,
+                        disp: 16,
+                    },
+                ); // ctx
+                asm.call_reg(x86_64::R11);
+                asm.mov32(RAX, 60); // SYS_exit (thread exit only)
+                asm.mov32(RDI, 0);
+                asm.syscall();
+                asm.bind(parent_done);
+                return;
+            }
+            Raw::ThreadJoin => {
+                // RDI = ctid_ptr (u32*). Wait via FUTEX_WAIT until *ctid_ptr == 0.
+                let again = asm.label();
+                let done = asm.label();
+                asm.bind(again);
+                asm.load(RDX, 4, false, Place::At(RDI));
+                asm.test32(RDX);
+                asm.jcc(Z, done);
+                asm.mov32(RSI, 0); // FUTEX_WAIT
+                asm.mov32(R10, 0); // timeout = NULL
+                asm.mov32(R8, 0);
+                asm.mov32(R9, 0);
+                asm.mov32(RAX, 202); // SYS_futex
+                asm.syscall();
+                asm.jmp(again);
+                asm.bind(done);
+                asm.mov32(RAX, 0);
+                return;
+            }
+            Raw::ThreadCall => {
+                unreachable!("ThreadCall is lowered directly in x86_64")
+            }
+            Raw::ThreadAlloc => {
+                // RDI = bytes -> mmap(NULL, bytes, PROT_RW, MAP_PRIVATE|MAP_ANON, -1, 0)
+                asm.mov(RSI, RDI);
+                asm.mov32(RDI, 0);
+                asm.mov32(RDX, PROT_READ_WRITE);
+                asm.mov32(R10, MAP_PRIVATE_ANONYMOUS);
+                asm.mov64(R8, u64::MAX);
+                asm.mov32(R9, 0);
+                asm.mov32(RAX, SYS_MMAP);
+                asm.syscall();
+                return;
+            }
+            Raw::ThreadFree => {
+                // RDI = ptr, RSI = bytes -> munmap(ptr, bytes)
+                asm.mov32(RAX, 11); // SYS_munmap
+                asm.syscall();
+                return;
+            }
         };
         asm.mov32(RAX, number);
         asm.syscall();

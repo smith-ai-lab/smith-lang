@@ -214,6 +214,10 @@ pub enum Runtime {
     WindowRegisterPipeline,
     /// Records a draw call into the active window frame.
     WindowDraw,
+    /// Partitions `[0, total)` across OS worker threads calling `worker_addr(start, end, ctx)`.
+    ParallelFor,
+    /// Cache-tiled `f32` GEMM row-slice kernel `(start, end, ctx) -> ()`.
+    GemmF32Rows,
 }
 
 impl Runtime {
@@ -283,6 +287,8 @@ impl Runtime {
             Runtime::WindowUploadMesh => "<window_upload_mesh>",
             Runtime::WindowRegisterPipeline => "<window_register_pipeline>",
             Runtime::WindowDraw => "<window_draw>",
+            Runtime::ParallelFor => "<parallel_for>",
+            Runtime::GemmF32Rows => "<gemm_f32_rows>",
         }
     }
 }
@@ -452,6 +458,8 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
             place(Runtime::WindowWriteAll),
             place(Runtime::WindowReadAll),
         ),
+        Runtime::ParallelFor => super::parallel::parallel_for(),
+        Runtime::GemmF32Rows => super::parallel::gemm_f32_rows(),
     }
 }
 

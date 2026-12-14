@@ -140,7 +140,13 @@ pub fn slot(call: Raw) -> usize {
         | Raw::GpuDlOpen
         | Raw::GpuDlSym
         | Raw::GpuCallC
-        | Raw::GpuMtlDispatch => {
+        | Raw::GpuMtlDispatch
+        | Raw::CpuCount
+        | Raw::ThreadSpawn
+        | Raw::ThreadJoin
+        | Raw::ThreadCall
+        | Raw::ThreadAlloc
+        | Raw::ThreadFree => {
             unreachable!(
                 "which kernel it is, process calls, and what only Linux has, call nothing here"
             )

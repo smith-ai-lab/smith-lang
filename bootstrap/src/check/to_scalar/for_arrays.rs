@@ -266,7 +266,7 @@ impl<'a> Lowering<'a> {
                 let saved_kernels = self.gpu_kernels.take();
                 self.in_device = 0;
                 self.in_f16_device = 0;
-                self.round(out, &f.round, Some((&home, element, &indices)), env);
+                self.lower_for_cpu(out, f, &home, element, &indices, boxed, env);
                 self.in_device = saved_in_device;
                 self.in_f16_device = saved_in_f16;
                 self.gpu_kernels = saved_kernels;
@@ -384,10 +384,14 @@ impl<'a> Lowering<'a> {
         )
     }
 
-    /// Lowers a `for` comprehension on CPU, recognizing 2D float GEMM
-    /// contractions (`for i, j { sum(for k { a[i, k] * b[k, j] }) }`) into
-    /// cache-friendly `ikj` nested loops with contiguous inner-loop strides
-    /// so target backends can vectorize the inner SAXPY loop.
+    /// Lowers a `for` comprehension on CPU, recognizing:
+    /// 1. 2D float GEMM contractions (`for i, j { sum(for k { a[i, k] * b[k, j] }) }`)
+    ///    into cache-tiled `<gemm_f32_rows>` (upgraded to a 4×8 SIMD micro-kernel on
+    ///    x86-64/arm64, and dispatched across worker threads via `System::ParallelFor`
+    ///    for large matrices), and cache-friendly `ikj` loops for `f64`.
+    /// 2. 1D/2D `f32` elementwise `for` comprehensions into flat stride-4 loops
+    ///    (vectorized to 4-wide SIMD by `scalar::unroll`, and partitioned across
+    ///    worker threads via `System::ParallelFor` for large tensors).
     #[allow(clippy::too_many_arguments)]
     fn lower_for_cpu(
         &mut self,
@@ -399,12 +403,16 @@ impl<'a> Lowering<'a> {
         boxed: bool,
         env: &[Ty],
     ) {
-        if boxed && self.try_lower_cpu_gemm(out, f, home, element, indices, env) {
+        if self.try_lower_cpu_gemm(out, f, home, element, indices, boxed, env) {
+            return;
+        }
+        if self.try_lower_cpu_elementwise_f32(out, f, home, element, indices, env) {
             return;
         }
         self.round(out, &f.round, Some((home, element, indices)), env);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_lower_cpu_gemm(
         &mut self,
         out: &mut Out<'a>,
@@ -412,11 +420,15 @@ impl<'a> Lowering<'a> {
         home: &Home,
         element: &Ty,
         indices: &[(&str, u64)],
+        boxed: bool,
         env: &[Ty],
     ) -> bool {
         let Ty::Float(fsize) = *element else {
             return false;
         };
+        if !boxed && fsize != Float::F32 {
+            return false;
+        }
         let [(i_name, m), (j_name, n)] = *indices else {
             return false;
         };
@@ -510,6 +522,62 @@ impl<'a> Lowering<'a> {
         };
 
         let fbits = float_bits(fsize);
+        let c_ptr = home.frame;
+
+        if fbits == form::FloatBits::F32 && home.stride == 4 {
+            // Pack 56-byte context: [c_ptr, a_ptr, b_ptr, m, n, k, a_trans].
+            let ctx = out.emit(form::Op::Frame { bytes: 56 }, vec![form::Type::Address])[0];
+            let m_val = out.int(form::Bits::B64, i128::from(m));
+            let n_val = out.int(form::Bits::B64, i128::from(n));
+            let k_val = out.int(form::Bits::B64, i128::from(k));
+            let t_val = out.int(form::Bits::B64, i128::from(u64::from(a_trans)));
+            let fields = [
+                (0u64, form::Type::Address, c_ptr),
+                (8, form::Type::Address, a_ptr),
+                (16, form::Type::Address, b_ptr),
+                (24, form::Type::Int(form::Bits::B64), m_val),
+                (32, form::Type::Int(form::Bits::B64), n_val),
+                (40, form::Type::Int(form::Bits::B64), k_val),
+                (48, form::Type::Int(form::Bits::B64), t_val),
+            ];
+            for (off, ty, val) in fields {
+                let slot = out.moved(ctx, off);
+                out.emit(
+                    form::Op::Store {
+                        ty,
+                        address: slot,
+                        value: val,
+                    },
+                    Vec::new(),
+                );
+            }
+            let gemm_fn = self.place(Body::Runtime(Runtime::GemmF32Rows));
+            let work = m.saturating_mul(n).saturating_mul(k);
+            if self.allow_boxed_arrays && !self.in_comptime && m >= 64 && work >= 262_144 {
+                let runner = self.place(Body::Runtime(Runtime::ParallelFor));
+                out.emit(
+                    form::Op::System {
+                        call: form::System::ParallelFor {
+                            worker: gemm_fn,
+                            runner,
+                        },
+                        args: vec![m_val, ctx],
+                    },
+                    Vec::new(),
+                );
+            } else {
+                let zero64 = out.int(form::Bits::B64, 0);
+                out.emit(
+                    form::Op::Call {
+                        function: gemm_fn,
+                        args: vec![zero64, m_val, ctx],
+                    },
+                    Vec::new(),
+                );
+            }
+            return true;
+        }
+
         let fty = form::Type::Float(fbits);
         let stride = home.stride;
         let zero_f = match fbits {
@@ -518,7 +586,6 @@ impl<'a> Lowering<'a> {
             }
             form::FloatBits::F64 => out.constant(form::Constant::Float(0.0f64.to_bits()), fty),
         };
-        let c_ptr = home.frame;
 
         // Outer loop: i in 0..m
         let zero64 = out.int(form::Bits::B64, 0);
@@ -741,6 +808,384 @@ impl<'a> Lowering<'a> {
         });
 
         out.current = i_exit;
+        true
+    }
+
+    /// Recognizes 1D and 2D pure elementwise `f32` `for` comprehensions
+    /// (`for i { a[i] + b[i] }`, `for i, j { a[i, j] * k + b[i, j] }`, etc.)
+    /// and lowers them to a flat stride-4 loop over `0..total` (avoiding 2D
+    /// `DivU`/`RemU` index reconstruction so `scalar::unroll` vectorizes them
+    /// to 4-wide SIMD). For large tensors (`total >= 4096`), dispatches the
+    /// flat loop across worker threads via `System::ParallelFor`.
+    fn try_lower_cpu_elementwise_f32(
+        &mut self,
+        out: &mut Out<'a>,
+        f: &'a For,
+        home: &Home,
+        element: &Ty,
+        indices: &[(&str, u64)],
+        _env: &[Ty],
+    ) -> bool {
+        if *element != Ty::Float(Float::F32) || home.stride != 4 || home.size < 4 {
+            return false;
+        }
+        if f.round.body.len() != 1 {
+            return false;
+        }
+        let Stmt::Expr(root_expr) = &f.round.body[0] else {
+            return false;
+        };
+        let want_shape: Vec<u64> = match indices {
+            [(_, n)] => vec![*n],
+            [(i_name, m), (j_name, n)] if i_name != j_name => vec![*m, *n],
+            _ => return false,
+        };
+        let idx_names: Vec<&str> = indices.iter().map(|(name, _)| *name).collect();
+
+        #[derive(Clone)]
+        enum ElemF32 {
+            Load(usize),
+            Scalar(usize),
+            Const(u32),
+            Bin(form::FloatBinary, Box<ElemF32>, Box<ElemF32>),
+        }
+
+        let mut array_ptrs: Vec<form::Value> = Vec::new();
+        let mut array_names: Vec<String> = Vec::new();
+        let mut scalar_vals: Vec<form::Value> = Vec::new();
+        let mut scalar_names: Vec<String> = Vec::new();
+        let mut nodes = 0usize;
+
+        #[allow(clippy::too_many_arguments)]
+        fn parse_elem(
+            this: &Lowering<'_>,
+            out: &Out<'_>,
+            expr: &Expr,
+            idx_names: &[&str],
+            want_shape: &[u64],
+            array_ptrs: &mut Vec<form::Value>,
+            array_names: &mut Vec<String>,
+            scalar_vals: &mut Vec<form::Value>,
+            scalar_names: &mut Vec<String>,
+            nodes: &mut usize,
+        ) -> Option<ElemF32> {
+            *nodes += 1;
+            if *nodes > 24 {
+                return None;
+            }
+            match expr {
+                Expr::Float { text, negative, .. } => {
+                    let bits = Float::F32.bits_of(text, *negative)? as u32;
+                    Some(ElemF32::Const(bits))
+                }
+                Expr::Name { name, .. } => {
+                    if idx_names.contains(&name.as_str()) {
+                        return None;
+                    }
+                    let at = out.find(name)?;
+                    let bound = &out.names()[at];
+                    if bound.ty != Ty::Float(Float::F32) || bound.values.len() != 1 {
+                        return None;
+                    }
+                    if let Some(pos) = scalar_names.iter().position(|n| n == name) {
+                        return Some(ElemF32::Scalar(pos));
+                    }
+                    let pos = scalar_vals.len();
+                    scalar_names.push(name.clone());
+                    scalar_vals.push(bound.values[0]);
+                    Some(ElemF32::Scalar(pos))
+                }
+                Expr::Index { .. } => {
+                    let (name, idxs) = Lowering::extract_indexed_names(expr)?;
+                    if idxs.len() != idx_names.len()
+                        || !idxs.iter().zip(idx_names).all(|(a, b)| a == b)
+                    {
+                        return None;
+                    }
+                    if out.gpu_handles.contains_key(&name) {
+                        return None;
+                    }
+                    let at = out.find(&name)?;
+                    let bound = &out.names()[at];
+                    let matches_shape = match (&bound.ty, want_shape) {
+                        (Ty::Array(of, n), [wn]) => of[0] == Ty::Float(Float::F32) && n == wn,
+                        (Ty::Matrix(of, shape), [wm, wn]) => {
+                            of[0] == Ty::Float(Float::F32) && shape.as_slice() == [*wm, *wn]
+                        }
+                        _ => false,
+                    };
+                    if !matches_shape {
+                        return None;
+                    }
+                    let ptr = if let Some(ref h) = bound.home {
+                        h.frame
+                    } else if this.is_boxed_array(&bound.ty) && bound.values.len() == 1 {
+                        bound.values[0]
+                    } else {
+                        return None;
+                    };
+                    if let Some(pos) = array_names.iter().position(|n| n == &name) {
+                        return Some(ElemF32::Load(pos));
+                    }
+                    let pos = array_ptrs.len();
+                    array_names.push(name);
+                    array_ptrs.push(ptr);
+                    Some(ElemF32::Load(pos))
+                }
+                Expr::Arith {
+                    op, left, right, ..
+                } => {
+                    let fop = match op {
+                        ArithOp::Add => form::FloatBinary::Add,
+                        ArithOp::Sub => form::FloatBinary::Sub,
+                        ArithOp::Mul => form::FloatBinary::Mul,
+                        _ => return None,
+                    };
+                    let l = parse_elem(
+                        this,
+                        out,
+                        left,
+                        idx_names,
+                        want_shape,
+                        array_ptrs,
+                        array_names,
+                        scalar_vals,
+                        scalar_names,
+                        nodes,
+                    )?;
+                    let r = parse_elem(
+                        this,
+                        out,
+                        right,
+                        idx_names,
+                        want_shape,
+                        array_ptrs,
+                        array_names,
+                        scalar_vals,
+                        scalar_names,
+                        nodes,
+                    )?;
+                    Some(ElemF32::Bin(fop, Box::new(l), Box::new(r)))
+                }
+                _ => None,
+            }
+        }
+
+        let Some(tree) = parse_elem(
+            self,
+            out,
+            root_expr,
+            &idx_names,
+            &want_shape,
+            &mut array_ptrs,
+            &mut array_names,
+            &mut scalar_vals,
+            &mut scalar_names,
+            &mut nodes,
+        ) else {
+            return false;
+        };
+
+        let fty = form::Type::Float(form::FloatBits::F32);
+
+        // Parallel dispatch for large elementwise tensors (`total >= 4096`).
+        if self.allow_boxed_arrays && !self.in_comptime && home.size >= 4096 {
+            let n_arrays = array_ptrs.len();
+            let n_scalars = scalar_vals.len();
+            let ctx_bytes = ((1 + n_arrays) * 8 + n_scalars * 4).max(8) as u64;
+            let ctx = out.emit(
+                form::Op::Frame { bytes: ctx_bytes },
+                vec![form::Type::Address],
+            )[0];
+            out.emit(
+                form::Op::Store {
+                    ty: form::Type::Address,
+                    address: ctx,
+                    value: home.frame,
+                },
+                Vec::new(),
+            );
+            for (k, &ptr) in array_ptrs.iter().enumerate() {
+                let slot = out.moved(ctx, ((k + 1) * 8) as u64);
+                out.emit(
+                    form::Op::Store {
+                        ty: form::Type::Address,
+                        address: slot,
+                        value: ptr,
+                    },
+                    Vec::new(),
+                );
+            }
+            let scalar_base = ((1 + n_arrays) * 8) as u64;
+            for (k, &sv) in scalar_vals.iter().enumerate() {
+                let slot = out.moved(ctx, scalar_base + (k * 4) as u64);
+                out.emit(
+                    form::Op::Store {
+                        ty: fty,
+                        address: slot,
+                        value: sv,
+                    },
+                    Vec::new(),
+                );
+            }
+
+            let mut wb = form::Builder::new();
+            let wp = wb.params(&[
+                form::Type::Int(form::Bits::B64),
+                form::Type::Int(form::Bits::B64),
+                form::Type::Address,
+            ]);
+            let (w_start, w_end, w_ctx) = (wp[0], wp[1], wp[2]);
+            let dst_p = wb.load(form::Type::Address, w_ctx);
+            let mut w_arrays = Vec::with_capacity(n_arrays);
+            for k in 0..n_arrays {
+                let off = wb.int(form::Bits::B64, ((k + 1) * 8) as u64);
+                let slot = wb.binary(form::Binary::Add, w_ctx, off);
+                w_arrays.push(wb.load(form::Type::Address, slot));
+            }
+            let mut w_scalars = Vec::with_capacity(n_scalars);
+            for k in 0..n_scalars {
+                let off = wb.int(form::Bits::B64, scalar_base + (k * 4) as u64);
+                let slot = wb.binary(form::Binary::Add, w_ctx, off);
+                w_scalars.push(wb.load(fty, slot));
+            }
+            let four64 = wb.int(form::Bits::B64, 4);
+            let one64 = wb.int(form::Bits::B64, 1);
+
+            let (head, head_p) = wb.block(&[form::Type::Int(form::Bits::B64)]);
+            let (body, _) = wb.block(&[]);
+            let (done, _) = wb.block(&[]);
+            wb.jump(head, vec![w_start]);
+
+            wb.at(head);
+            let idx = head_p[0];
+            let cond = wb.compare(form::Compare::LessU, idx, w_end);
+            wb.switch(cond, vec![(done, vec![]), (body, vec![])]);
+
+            wb.at(body);
+            let byte_off = wb.binary(form::Binary::Mul, idx, four64);
+            fn emit_builder(
+                wb: &mut form::Builder,
+                node: &ElemF32,
+                byte_off: form::Value,
+                arrays: &[form::Value],
+                scalars: &[form::Value],
+            ) -> form::Value {
+                match node {
+                    ElemF32::Load(k) => {
+                        let a = wb.binary(form::Binary::Add, arrays[*k], byte_off);
+                        wb.load(form::Type::Float(form::FloatBits::F32), a)
+                    }
+                    ElemF32::Scalar(k) => scalars[*k],
+                    ElemF32::Const(bits) => wb.float(form::FloatBits::F32, u64::from(*bits)),
+                    ElemF32::Bin(op, l, r) => {
+                        let lv = emit_builder(wb, l, byte_off, arrays, scalars);
+                        let rv = emit_builder(wb, r, byte_off, arrays, scalars);
+                        wb.float_binary(*op, lv, rv)
+                    }
+                }
+            }
+            let val = emit_builder(&mut wb, &tree, byte_off, &w_arrays, &w_scalars);
+            let dst_addr = wb.binary(form::Binary::Add, dst_p, byte_off);
+            wb.store(dst_addr, val);
+            let next_idx = wb.binary(form::Binary::Add, idx, one64);
+            wb.jump(head, vec![next_idx]);
+
+            wb.at(done);
+            wb.ret(vec![]);
+
+            let mut worker_fn = wb.finish(&[]);
+            worker_fn.name = "<elem_f32_worker>".to_string();
+            let worker = self.place(Body::Prebuilt(worker_fn));
+            let runner = self.place(Body::Runtime(Runtime::ParallelFor));
+            let total_v = out.int(form::Bits::B64, i128::from(home.size));
+            out.emit(
+                form::Op::System {
+                    call: form::System::ParallelFor { worker, runner },
+                    args: vec![total_v, ctx],
+                },
+                Vec::new(),
+            );
+            return true;
+        }
+
+        // Inline flat stride-4 loop (vectorized to 4-wide SIMD by `scalar::unroll`).
+        let zero64 = out.int(form::Bits::B64, 0);
+        let lim64 = out.int(form::Bits::B64, i128::from(home.size));
+        let head = out.new_block();
+        let idx = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[head].params = vec![idx];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![zero64],
+        });
+
+        out.current = head;
+        let cond = out.compare(form::Compare::LessU, idx, lim64);
+        let body = out.new_block();
+        let exit = out.new_block();
+        out.blocks[head].end = form::End::Switch {
+            on: cond,
+            jumps: vec![
+                form::Jump {
+                    block: exit,
+                    args: Vec::new(),
+                },
+                form::Jump {
+                    block: body,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = body;
+        let four64 = out.int(form::Bits::B64, 4);
+        let byte_off = out.binary(form::Binary::Mul, idx, four64);
+        fn emit_out(
+            out: &mut Out<'_>,
+            node: &ElemF32,
+            byte_off: form::Value,
+            arrays: &[form::Value],
+            scalars: &[form::Value],
+        ) -> form::Value {
+            let fty = form::Type::Float(form::FloatBits::F32);
+            match node {
+                ElemF32::Load(k) => {
+                    let a = out.binary(form::Binary::Add, arrays[*k], byte_off);
+                    out.emit(
+                        form::Op::Load {
+                            ty: fty,
+                            address: a,
+                        },
+                        vec![fty],
+                    )[0]
+                }
+                ElemF32::Scalar(k) => scalars[*k],
+                ElemF32::Const(bits) => out.constant(form::Constant::Float(u64::from(*bits)), fty),
+                ElemF32::Bin(op, l, r) => {
+                    let lv = emit_out(out, l, byte_off, arrays, scalars);
+                    let rv = emit_out(out, r, byte_off, arrays, scalars);
+                    out.float_binary(*op, lv, rv)
+                }
+            }
+        }
+        let val = emit_out(out, &tree, byte_off, &array_ptrs, &scalar_vals);
+        let dst_addr = out.binary(form::Binary::Add, home.frame, byte_off);
+        out.emit(
+            form::Op::Store {
+                ty: fty,
+                address: dst_addr,
+                value: val,
+            },
+            Vec::new(),
+        );
+        let one64 = out.int(form::Bits::B64, 1);
+        let next_idx = out.binary(form::Binary::Add, idx, one64);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![next_idx],
+        });
+        out.current = exit;
         true
     }
 

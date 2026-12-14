@@ -287,6 +287,17 @@ impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
             asm.call_reg(X9);
             return;
         }
+        if call == Raw::CpuCount {
+            asm.mov_w(X0, 1);
+            return;
+        }
+        if matches!(
+            call,
+            Raw::ThreadSpawn | Raw::ThreadJoin | Raw::ThreadAlloc | Raw::ThreadFree
+        ) {
+            asm.mov64(X0, -38i64 as u64);
+            return;
+        }
         if call == Raw::GpuMtlDispatch {
             // X0 = objc_msgSend, X1 = enc, X2 = sel, X3 = sizes_ptr ([dx,dy,dz,lx,ly,lz]).
             // AAPCS64 passes 24-byte MTLSize structs (>16 bytes) by pointer in X2 and X3.

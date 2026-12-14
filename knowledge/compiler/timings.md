@@ -154,3 +154,17 @@ Measured on 2026-12-13 on the same machine (Linux 6.18.57 `x86_64`, 2 vCPUs `Int
 | `pc_settle` | `smith_cpu` | 22.940 → 0.560 (41.0× faster) | - | 1.25 MB (1,280 KB) | 1,696,536 B → 80,507 B (-95.3%) |
 | `pc_settle` | `smith_gpu` | 23.480 → 0.540 (43.5× faster) | - | 26.90 MB (27,544 KB) | 1,696,536 B → 80,507 B (-95.3%) |
 | `pc_settle` | `c_o3` | 0.130 | - | 768 KB | 20,520 B |
+
+### After 4×8 cache-tiled SIMD GEMM, elementwise/reduction SIMD, and multithreaded `ParallelFor`
+
+Measured on 2026-12-14 on the same machine (Linux 6.18.57 `x86_64`, 2 vCPUs `Intel(R) Xeon(R) CPU @ 2.30GHz`, 7.8 GiB RAM) with `sh measure/ml/run.sh` (`gcc 13.3.0 -O3 -march=native`):
+
+| Benchmark | Backend | ms / step | GFLOP / s | Peak RSS | Executable size |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `gemm_f32` | `smith_cpu` | 0.300 (21.5× vs pre-#1667; 1.83× vs #1667) | 13.98 | 1.38 MB (1,408 KB) | 25,208 B |
+| `gemm_f32` | `smith_gpu_cpu` (`with gpu.cpu()`) | 0.250 | 16.78 | 1.38 MB (1,408 KB) | 69,840 B |
+| `gemm_f32` | `c_o3` | 0.164 | 25.65 | 768 KB | 16,184 B |
+| `gemm_f16` | `c_o3` | 0.393 | 10.68 | 768 KB | 16,328 B |
+| `pc_settle` | `smith_cpu` | 0.560 | - | 1.25 MB (1,280 KB) | 80,686 B |
+| `pc_settle` | `c_o3` | 0.132 | - | 768 KB | 20,520 B |
+
