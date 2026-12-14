@@ -400,6 +400,7 @@ impl<'a> Checker<'a> {
             Form::Match | Form::Try | Form::Fallback => {}
             Form::If { otherwise } => return self.if_expr(body, m, otherwise, want),
             Form::Not | Form::And | Form::Or => return self.logic(body, m),
+            Form::Is => return self.is_expr(body, m),
         }
         // What `try` splits is what the function it is written in gives
         // when it leaves.
@@ -599,6 +600,71 @@ impl<'a> Checker<'a> {
         };
         self.record_ok_match(body, m, &res_ty, block_ok);
         res_ty
+    }
+
+    /// Checks `e is p`: evaluates `e`, refuses any variable binding inside `p`,
+    /// checks `p` against `e`'s type, checks the synthetic `true`/`false` arms
+    /// so their types are recorded for lowering, and gives `bool`.
+    fn is_expr(&mut self, body: &mut Body<'a>, m: &Match) -> Ty {
+        let defs = self.defs;
+        let truth = defs.bool_ty();
+        let of = self.expr(body, &m.of, &Want::Any);
+        if defs.is_proof_ty(&of) {
+            self.errors.push(
+                Error::new(
+                    m.of.pos(),
+                    "this is a proof, which is erased, so no `match` or `if` picks a value by it",
+                )
+                .with_fix("test the statement with `check`, which gives the proof where it holds"),
+            );
+            return Ty::Unknown;
+        }
+        let errors_before = self.errors.len();
+        self.check_is_pattern_no_bindings(&m.arms[0].pattern);
+        if self.errors.len() > errors_before {
+            return truth;
+        }
+        for arm in &m.arms {
+            let mut binds = Vec::new();
+            self.pattern(body, &arm.pattern, &of, &mut binds, None);
+            for (name, _, _) in binds {
+                self.errors.push(
+                    Error::new(
+                        arm.pattern.pos(),
+                        format!("an `is` pattern cannot bind a name (`{name}`)"),
+                    )
+                    .with_fix("use `_` to ignore the value, or use `match` to bind it"),
+                );
+            }
+            self.block(body, &arm.body, &Want::Ty(truth.clone()));
+        }
+        truth
+    }
+
+    /// Refuses any variable binding inside the pattern of an `is` expression.
+    fn check_is_pattern_no_bindings(&mut self, pattern: &Pattern) {
+        match pattern {
+            Pattern::Bind { name, pos, var } => {
+                if name != "_" || var.is_some() {
+                    let at = var.unwrap_or(*pos);
+                    self.errors.push(
+                        Error::new(at, format!("an `is` pattern cannot bind a name (`{name}`)"))
+                            .with_fix("use `_` to ignore the value, or use `match` to bind it"),
+                    );
+                }
+            }
+            Pattern::Case { inner, .. } => {
+                if let Some(inner) = inner {
+                    self.check_is_pattern_no_bindings(inner);
+                }
+            }
+            Pattern::Tuple { items, .. } | Pattern::List { items, .. } => {
+                for item in items {
+                    self.check_is_pattern_no_bindings(item);
+                }
+            }
+            Pattern::Number { .. } | Pattern::Text { .. } | Pattern::Code { .. } => {}
+        }
     }
 
     /// Probes the type of the right-hand arm of `??` in an isolated checker so

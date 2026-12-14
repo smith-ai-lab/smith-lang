@@ -9,7 +9,7 @@ use std.gpu
 use std.optim
 use std.random (seeded)
 use std.safetensors
-use std.test (Failed, expect, expect_close, expect_err, expect_ok)
+use std.test (Failed, expect, expect_close, expect_ok)
 
 fn body_in_bounds(b: Body) -> bool {
   b.x >= b.radius and b.x <= 1.0 - b.radius and b.y >= b.radius and b.y <= 1.0 - b.radius
@@ -574,11 +574,7 @@ fn test_cli_parses_flags() -> Result[(), Failed] <Alloc> {
   path_a = try expect_ok(parse_args(["--path=a", "--shift", "--steps", "18"]))
   try expect { not path_a.cpu and path_a.path == "a" and path_a.shift and path_a.steps == 18 }
 
-  help_ok = match try expect_err(parse_args(["--help"])) {
-    .help(_) { true }
-    _ { false }
-  }
-  expect { help_ok }
+  expect { parse_args(["--help"]) is .err(.help(_)) }
 }
 
 

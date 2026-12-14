@@ -30,6 +30,7 @@ enum Keyword {
   kw_if
   kw_impl
   kw_in
+  kw_is
   kw_loop
   kw_match
   kw_mut
@@ -420,6 +421,8 @@ fn keyword_of(word: str) -> Option[Keyword] {
     .some(.kw_impl)
   } else if word == "in" {
     .some(.kw_in)
+  } else if word == "is" {
+    .some(.kw_is)
   } else if word == "loop" {
     .some(.kw_loop)
   } else if word == "match" {

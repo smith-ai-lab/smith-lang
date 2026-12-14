@@ -635,6 +635,9 @@ pub enum Form {
     /// `a ?? b`, which matches what `Try.split(a)` gives: the block of `.go`
     /// gives the value it holds, and that of `.stop` evaluates `b`.
     Fallback,
+    /// `e is p`, which tests whether `e` matches `p` (without bindings) and
+    /// gives `true` when it does and `false` otherwise.
+    Is,
 }
 
 /// A pattern of a `match` and the block that runs when it matches.

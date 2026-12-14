@@ -1397,7 +1397,7 @@ impl<'a> Checker<'a> {
                             Formula::And(vec![cf, fh]),
                         ]))
                     }
-                    Form::If { .. } | Form::Try | Form::Fallback => None,
+                    Form::If { .. } | Form::Try | Form::Fallback | Form::Is => None,
                 }
             }
             Expr::Call(call)
@@ -3298,7 +3298,7 @@ pub(super) fn written_contract(s: &dyn Fn(&str) -> Option<String>, e: &Expr) -> 
                 };
                 format!("{} {op} {}", side(&c.args[0].value), side(&c.args[1].value))
             }
-            Form::If { .. } | Form::Try | Form::Fallback => written_with(s, e),
+            Form::If { .. } | Form::Try | Form::Fallback | Form::Is => written_with(s, e),
         },
         Expr::Call(c)
             if c.qualifier.as_ref().is_some_and(|(q, _)| q == "Eq")
@@ -3480,7 +3480,7 @@ impl<'a> Checker<'a> {
                     let mut facts = Facts::default();
                     self.said(body, &mut facts, e, true).is_some()
                 }
-                Form::If { .. } | Form::Try | Form::Fallback => false,
+                Form::If { .. } | Form::Try | Form::Fallback | Form::Is => false,
             },
             Expr::Name { name, .. } => name == "true" || name == "false",
             _ => {

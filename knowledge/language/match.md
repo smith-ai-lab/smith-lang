@@ -8,6 +8,7 @@ built:
   - "a pattern for a case that holds `()` written without it, as `.more`"
   - "not a `match` on a range of whole numbers that is complete without a bare name"
   - "the block of a `match` written as a statement ends in `()`, so a value that it ends in is refused as a value that nothing uses"
+  - "`expr is pattern`, a `bool` expression testing whether a value matches a pattern without variable bindings"
 ---
 
 # Match
@@ -266,11 +267,26 @@ A literal must be of the type matched: `"zero" { ... }` on a `u8` gives "this is
 
 A `match` on whole numbers is one jump, however many literals it has.
 
+## Testing a pattern with `is`
+
+`is` tests whether a value matches a pattern and gives a `bool`: `true` when it matches and `false` otherwise.
+
+```
+fn is_go(l: Light) -> bool {
+  l is .green
+}
+```
+
+Any pattern without variable bindings may follow `is`, including `_`, literals, tuples, and nested cases such as `found is .some(0)` or `res is .err(.missing_required(_))`. A pattern that binds a name, such as `found is .some(n)`, is refused; use `match` when a value must be bound.
+
+`is` has the same precedence as comparisons (`==`, `<`, and the rest): tighter than `not`, `and`, and `or`, so `not found is .none` and `a is .ok(_) and b is .some(_)` need no parentheses.
+
 ## The forms
 
 | Written | Is |
 | --- | --- |
 | `match v { p { e } }` | Runs the block of the first pattern `p` that `v` matches |
+| `v is p` | Gives `true` if `v` matches `p` (with no variable bindings), `false` otherwise |
 | `.a { e }` | A case that holds nothing, or that holds `()`, as [Enums](enums.md#a-case-that-holds-) says |
 | `.a(p) { e }` | A case that holds a value that `p` matches |
 | `x { e }` | A bare name: matches anything, and is a new variable |

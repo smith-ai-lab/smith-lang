@@ -3345,6 +3345,7 @@ fn written_with(s: &dyn Fn(&str) -> Option<String>, e: &Expr) -> String {
                     }
                     of => format!("({}) ?? ({})", written_with(s, of), side(1)),
                 },
+                Form::Is => format!("{} is ...", written_with(s, &m.of)),
             }
         }
         Expr::Tuple { items, .. } => {

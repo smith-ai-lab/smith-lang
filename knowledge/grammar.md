@@ -12,6 +12,7 @@ built:
   - "`lambda`: brace lambdas `{ lambda_arg { \",\" lambda_arg } \"->\" { stmt } }` alongside `fn(...) [-> type] { ... }` and zero-arg `{ ... }`, with `_` and `take` or `mut` parameter annotations"
   - "`case_name` and `code` patterns: `.fn`, `.match`, `.for`, and `.loop` accepted as enum case names, and `code { ... }` patterns in `match` arms"
   - "`??`: right-associative fallback operator over `Try` at lowest binary precedence (below `|>`), allowing `return [ expr ]` or `break` as its right side"
+  - "`is`: pattern-matching predicate `expr is pattern` at comparison precedence, giving `bool` and refusing variable bindings in `pattern`"
 ---
 
 # Smith grammar
@@ -24,7 +25,7 @@ This grammar is the single source of truth for syntax. It is a first draft, and 
 - A newline ends a statement, except inside `( )` or `[ ]`, after an operator or comma, or before `|>`, `requires`, `ensures`, `decreases`, `invariant`, and the `{` that opens a function's body, or that opens an `impl`'s after a `requires`, or a `loop`'s after an `invariant`. A block inside `( )` or `[ ]` separates its own statements by newlines as usual.
 - Commas appear only inside `( )` and `[ ]`, in a list of effects in `< >`, between the indices of a `for`, and between the parameters before `->` of a brace lambda. A semicolon appears only in a list of parameters, where it stands once, after the parameters that may be given by position.
 - An identifier, `IDENT`, is a letter or `_` followed by letters, digits, and `_`, and is not a keyword, and is not `_` alone, which is a token of its own: the pattern that throws a value away. The letters are `a` to `z` and `A` to `Z`.
-- The keywords are `and`, `as`, `break`, `decreases`, `derive`, `effect`, `effects`, `else`, `ensures`, `enum`, `fn`, `for`, `if`, `impl`, `in`, `invariant`, `loop`, `match`, `mut`, `not`, `or`, `out`, `pub`, `requires`, `return`, `struct`, `take`, `trait`, `try`, `use`, `with`, and `without`. The word `type` is a keyword only where an item starts and a name follows it, so it is an identifier anywhere else, as in a parameter named `type`.
+- The keywords are `and`, `as`, `break`, `decreases`, `derive`, `effect`, `effects`, `else`, `ensures`, `enum`, `fn`, `for`, `if`, `impl`, `in`, `invariant`, `is`, `loop`, `match`, `mut`, `not`, `or`, `out`, `pub`, `requires`, `return`, `struct`, `take`, `trait`, `try`, `use`, `with`, and `without`. The word `type` is a keyword only where an item starts and a name follows it, so it is an identifier anywhere else, as in a parameter named `type`.
 - A comment starts with `//`, stands on its own line, and attaches to the definition, parameter, field, case, `requires`, or statement that follows it.
 - A whole number is written in decimal, as `1000`, in hexadecimal after `0x`, as `0xff`, or in binary after `0b`, as `0b1010`. A float has a digit on both sides of its point, as `2.5`, and may end with an exponent, as `2.5e3`, and a decimal number with an exponent alone is a float too, as `1e-5`. An `_` may stand between two digits, as in `1_000_000`. There is no octal form and no suffix that names a type.
 - A whole number is also written as one character between single quotes, as `'a'`, and it is that character's code. The character is any but `'`, `\`, and a line break, or one of the escapes `\'`, `\\`, `\n`, `\r`, and `\t`.
@@ -44,7 +45,7 @@ Operators bind more tightly further down the table.
 | `or` | left |
 | `and` | left |
 | `not` | prefix |
-| `==` `!=` `<` `<=` `>` `>=` | none |
+| `==` `!=` `<` `<=` `>` `>=` `is` | none |
 | `..` | none |
 | `+` `-` | left |
 | `*` `/` `%` `@` | left |
@@ -52,7 +53,7 @@ Operators bind more tightly further down the table.
 | `^` | right |
 | call, index, `.` | left |
 
-`not` covers the whole comparison that follows it, so `not a < b` means `not (a < b)`. `|>` requires a call (optionally preceded by `try`) on its right and passes its left side as that call's first positional argument, as [Operators](language/operators.md#the-pipe-operator) says. `??` groups to the right at lowest binary precedence (below `|>`), evaluates its right side lazily only when `Try.split` of its left side stops, and also accepts `return [ expr ]` or `break` as its right side, as [`try`](language/try.md#a-fallback-value) says. The EBNF below gives the forms an expression can take, and this table alone says how its operators group.
+`not` covers the whole comparison that follows it, so `not a < b` means `not (a < b)` and `not a is .none` means `not (a is .none)`. `|>` requires a call (optionally preceded by `try`) on its right and passes its left side as that call's first positional argument, as [Operators](language/operators.md#the-pipe-operator) says. `??` groups to the right at lowest binary precedence (below `|>`), evaluates its right side lazily only when `Try.split` of its left side stops, and also accepts `return [ expr ]` or `break` as its right side, as [`try`](language/try.md#a-fallback-value) says. The EBNF below gives the forms an expression can take, and this table alone says how its operators group.
 
 ## EBNF
 
@@ -108,7 +109,7 @@ pattern    = IDENT | "mut" IDENT | [ [ IDENT "." ] IDENT ] "." case_name [ "(" p
            | "(" pattern { "," pattern } ")"
            | LITERAL | string | "[" [ pattern { "," pattern } ] "]" ;
 
-expr       = operand { BINOP operand } ;
+expr       = operand { BINOP operand | "is" pattern } ;
 operand    = { "not" } unary ;
 unary      = [ "-" | "try" ] postfix ;
 postfix    = primary { call | "[" index { "," index } "]" | "." case_name } ;

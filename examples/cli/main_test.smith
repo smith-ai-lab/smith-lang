@@ -26,15 +26,6 @@ fn test_help_renders_doc_comments() -> Result[(), Failed] <Alloc> {
 }
 
 fn test_errors_for_missing_and_unknown_flags() -> Result[(), Failed] <Alloc> {
-  missing = match try expect_err(parse_args([])) {
-    .missing_required(_) { true }
-    _ { false }
-  }
-  try expect { missing }
-
-  unknown = match try expect_err(parse_args(["--name", "Ada", "--bogus"])) {
-    .unknown_flag(_) { true }
-    _ { false }
-  }
-  expect { unknown }
+  try expect { parse_args([]) is .err(.missing_required(_)) }
+  expect { parse_args(["--name", "Ada", "--bogus"]) is .err(.unknown_flag(_)) }
 }
