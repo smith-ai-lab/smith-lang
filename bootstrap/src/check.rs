@@ -81,8 +81,8 @@ use numbers_and_operators::{
 use proof_functions::Held;
 use structs_tuples_and_enums::{Def, alias_cycles, construction_as_call, cycles, head};
 use traits::{
-    Found, ImplInfo, PRELUDE_TRAITS, Requirement, TRAITS_NOT_BUILT, bounds_named, impl_info,
-    needs_named, overlaps, split_needs, withouts,
+    Found, ImplInfo, PRELUDE_TRAITS, Requirement, TRAITS_NOT_BUILT, bounds_named, derives,
+    impl_info, needs_named, overlaps, split_needs, withouts,
 };
 
 include!(concat!(env!("OUT_DIR"), "/std_modules.rs"));
@@ -344,6 +344,7 @@ fn clone_file_shallow(file: &File) -> File {
         effects: file.effects.clone(),
         impls: file.impls.clone(),
         withouts: file.withouts.clone(),
+        derives: file.derives.clone(),
         uses: file.uses.clone(),
         exports: file.exports.clone(),
         written: file.written.clone(),
@@ -375,6 +376,7 @@ struct CachedStdPiece {
     effects: Vec<crate::parser::EffectDef>,
     impls: Vec<Arc<Impl>>,
     withouts: Vec<crate::parser::Without>,
+    derives: Vec<crate::parser::Derive>,
     uses: Vec<crate::parser::Use>,
     exports: Vec<String>,
     floats: bool,
@@ -391,6 +393,7 @@ impl CachedStdPiece {
             effects: file.effects,
             impls: file.impls,
             withouts: file.withouts,
+            derives: file.derives,
             uses: file.uses,
             exports: file.exports,
             floats: file.floats,
@@ -407,6 +410,7 @@ impl CachedStdPiece {
             effects: self.effects.clone(),
             impls: self.impls.clone(),
             withouts: self.withouts.clone(),
+            derives: self.derives.clone(),
             uses: self.uses.clone(),
             exports: self.exports.clone(),
             floats: self.floats,
@@ -1694,6 +1698,8 @@ struct Defs<'a> {
     range: usize,
     /// Each trait taken away from a struct or an enum by `without`.
     withouts: Vec<(usize, Def)>,
+    /// Each struct with a valid `derive Vector for T`, mapped to its scalar float width.
+    vector_structs: HashMap<usize, Float>,
     /// How many defaults of type parameters are being resolved inside one
     /// another, so that a default that names its own type ends.
     default_depth: Cell<u8>,
@@ -1729,6 +1735,15 @@ struct Spelled {
 }
 
 impl<'a> Defs<'a> {
+    /// The scalar float width (`f32` or `f64`) of `ty` if it is a struct with
+    /// a valid `derive Vector for T`, or `None` otherwise.
+    pub(super) fn vector_float(&self, ty: &Ty) -> Option<Float> {
+        match ty {
+            Ty::Struct(s, _) => self.vector_structs.get(s).copied(),
+            _ => None,
+        }
+    }
+
     /// Whether `ty` is `Secret[Slice[_]]`.
     pub(super) fn is_secret_slice(&self, ty: &Ty) -> bool {
         matches!(
@@ -4642,6 +4657,7 @@ fn build_defs<'a>(
         result: prelude_item(file, Kind::Enum, "Result"),
         range: prelude_item(file, Kind::Struct, "Range"),
         withouts: Vec::new(),
+        vector_structs: HashMap::new(),
         default_depth: Cell::new(0),
         has_alias: file.structs.iter().any(|s| s.alias.is_some()),
         written_here: RefCell::new(None),
@@ -4747,6 +4763,7 @@ fn build_defs<'a>(
         defs.impls.push(info);
     }
     defs.withouts = withouts(&defs, errors);
+    defs.vector_structs = derives(&defs, errors);
     for k in 0..file.traits.len() {
         for (at, &j) in defs.impls_of[k].iter().enumerate() {
             let covered = defs.impls_of[k][..at].iter().copied().find(|&i| {
@@ -6244,7 +6261,7 @@ impl Pieces {
         let mut impls: Vec<u32> = Vec::new();
         for (i, p) in list.iter().enumerate() {
             match p.kind {
-                PieceKind::Use | PieceKind::Without => {}
+                PieceKind::Use | PieceKind::Without | PieceKind::Derive => {}
                 PieceKind::Impl => impls.push(i as u32),
                 _ => named.push(i as u32),
             }
@@ -6768,7 +6785,11 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
             let text = &source[p.text.0..p.text.1];
             let word = &source[p.name.0..p.name.1];
             let read_now = match p.kind {
-                PieceKind::Use | PieceKind::Trait | PieceKind::Effect | PieceKind::Without => true,
+                PieceKind::Use
+                | PieceKind::Trait
+                | PieceKind::Effect
+                | PieceKind::Without
+                | PieceKind::Derive => true,
                 PieceKind::Struct | PieceKind::Enum => LEANED_ON.contains(&(name, word)),
                 PieceKind::Fn | PieceKind::Impl => false,
             };
@@ -6824,6 +6845,7 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
                 file.traits.append(&mut found.traits);
                 file.effects.append(&mut found.effects);
                 file.withouts.append(&mut found.withouts);
+                file.derives.append(&mut found.derives);
                 if p.kind == PieceKind::Effect {
                     file.functions.append(&mut found.functions);
                 }
@@ -7581,7 +7603,9 @@ fn splice<'a>(
             let piece = lazy.pieces.list[at];
             let text = &lazy.source[piece.name.0..piece.name.1];
             let now = match piece.kind {
-                PieceKind::Trait | PieceKind::Effect | PieceKind::Without => true,
+                PieceKind::Trait | PieceKind::Effect | PieceKind::Without | PieceKind::Derive => {
+                    true
+                }
                 PieceKind::Struct | PieceKind::Enum => {
                     LEANED_ON.contains(&(lazy.naming.name.as_str(), text))
                 }
@@ -7921,6 +7945,7 @@ fn add_items(file: &mut File, found: File, held: &HashSet<String>) {
     file.effects.extend(found.effects);
     file.impls.extend(found.impls);
     file.withouts.extend(found.withouts);
+    file.derives.extend(found.derives);
     file.args.extend(found.args);
     file.abouts.extend(found.abouts);
 }
@@ -9325,7 +9350,8 @@ impl<'a> Typed<'a> {
         if matches!(
             gives,
             Ty::Int(_) | Ty::Float(_) | Ty::Flex(_) | Ty::Array(..) | Ty::Matrix(..) | Ty::Unknown
-        ) {
+        ) || defs.vector_float(&gives).is_some()
+        {
             return Ok(None);
         }
         let (k, name) = match op {

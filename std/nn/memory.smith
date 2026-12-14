@@ -15,6 +15,8 @@ pub struct Titans[k: Nat, v: Nat] {
   pub s_b2: [v]f32
 }
 
+derive Vector for Titans
+
 // Deterministically initializes a `Titans[k, v]` memory with small finite
 // Xavier weights and zero momentum buffers.
 pub fn titans[k: Pos, v: Pos](key: take Key) -> Titans[k, v] {
@@ -98,6 +100,8 @@ pub fn titans_step[k: Nat, v: Nat](
 pub struct Delta[k: Nat, v: Nat] {
   pub state: [v, k]f32
 }
+
+derive Vector for Delta
 
 // Initializes a zero `Delta[k, v]` associative memory matrix.
 pub fn delta[k: Nat, v: Nat]() -> Delta[k, v] {

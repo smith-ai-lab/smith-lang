@@ -6,6 +6,8 @@ pub struct Line {
   pub intercept: f64
 }
 
+derive Vector for Line
+
 pub fn predict(m: Line, x: f64) -> f64 {
   m.slope * x + m.intercept
 }
@@ -22,10 +24,7 @@ pub fn fit(xs: [5]f64, ys: [5]f64, lr: f64, steps: Nat) -> (Line, f64) {
   loop _ in 0..steps {
     (loss, g) = value_and_grad(model) { m -> mse(m, xs, ys) }
     last_loss = loss
-    model = Line(
-      slope: model.slope - lr * g.slope,
-      intercept: model.intercept - lr * g.intercept,
-    )
+    model = model - lr * g
   }
   (model, last_loss)
 }

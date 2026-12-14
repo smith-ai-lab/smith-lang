@@ -1013,28 +1013,26 @@ impl<'a> Checker<'a> {
             Want::Ty(t @ (Ty::Int(_) | Ty::Flex(_) | Ty::Float(_))) => Want::Ty(t.clone()),
             _ => Want::Any,
         };
+        let defs = self.defs;
         let array_wanted = match want {
             Want::Ty(t @ (Ty::Array(..) | Ty::Matrix(..))) => Want::Ty(t.clone()),
+            Want::Ty(t) if defs.vector_float(t).is_some() => Want::Ty(t.clone()),
             _ => Want::Any,
         };
-        let defs = self.defs;
         let unary = is_negation(op, left, op_pos);
         // A literal beside a number of a range is the range that holds it
         // alone, where the exact range of the result fits a type, and takes
         // the type of the number where it does not.
         let (l, r) = match (flexible(left), flexible(right)) {
-            // `-x`, which is a float or float array with its sign flipped.
+            // `-x`, which is a float, float array, or `Vector` struct with its sign flipped.
             (true, false) if unary => {
-                let by = if matches!(
-                    want,
-                    Want::Ty(Ty::Float(_) | Ty::Array(..) | Ty::Matrix(..))
-                ) {
-                    want
-                } else {
-                    &Want::Any
+                let by = match want {
+                    Want::Ty(Ty::Float(_) | Ty::Array(..) | Ty::Matrix(..)) => want,
+                    Want::Ty(t) if defs.vector_float(t).is_some() => want,
+                    _ => &Want::Any,
                 };
                 let r = self.expr(body, right, by);
-                if matches!(r, Ty::Float(_)) {
+                if matches!(r, Ty::Float(_)) || defs.vector_float(&r).is_some() {
                     return r;
                 }
                 if let Some((elem, _)) = for_arrays::array_shape(&r) {
@@ -1057,7 +1055,7 @@ impl<'a> Checker<'a> {
                 self.expr(body, left, &wanted),
                 self.expr(body, right, &wanted),
             ),
-            // The other side takes the float (or float array) of the place, if
+            // The other side takes the float (or float array / Vector struct) of the place, if
             // the place wants one, so that a float it holds that nothing else
             // decides is of it.
             (false, false) if float_deferred(defs, left) => {
@@ -1069,7 +1067,7 @@ impl<'a> Checker<'a> {
                     float_of_place(&wanted)
                 };
                 let r = self.expr(body, right, r_want);
-                let side = Self::float_side_want(&r);
+                let side = self.float_side_want(&r);
                 (self.expr(body, left, &side), r)
             }
             (false, false) if float_deferred(defs, right) => {
@@ -1081,7 +1079,7 @@ impl<'a> Checker<'a> {
                     float_of_place(&wanted)
                 };
                 let l = self.expr(body, left, l_want);
-                let side = Self::float_side_want(&l);
+                let side = self.float_side_want(&l);
                 let r = self.expr(body, right, &side);
                 (l, r)
             }
@@ -1314,6 +1312,114 @@ impl<'a> Checker<'a> {
                                 )
                                 .with_fix("combine an array with a scalar using a `for`"),
                             );
+                            Ty::Unknown
+                        }
+                    };
+                }
+                (None, None) => {}
+            }
+            match (defs.vector_float(&l), defs.vector_float(&r)) {
+                (Some(_), Some(_)) => {
+                    return match op {
+                        ArithOp::Add | ArithOp::Sub => {
+                            if l == r {
+                                l.clone()
+                            } else {
+                                let (a, b) = (defs.text(&l, body.scope), defs.text(&r, body.scope));
+                                self.errors.push(Error::new(
+                                    op_pos,
+                                    format!(
+                                        "`{symbol}` needs two values of the same `Vector` type, \
+                                         and the sides are `{a}` and `{b}`"
+                                    ),
+                                ));
+                                Ty::Unknown
+                            }
+                        }
+                        ArithOp::Mul | ArithOp::Div | ArithOp::Pow | ArithOp::Rem => {
+                            let (a, b) = (defs.text(&l, body.scope), defs.text(&r, body.scope));
+                            self.errors.push(Error::new(
+                                op_pos,
+                                format!("two `Vector` values (`{a}` and `{b}`) have no `{symbol}`"),
+                            ));
+                            Ty::Unknown
+                        }
+                    };
+                }
+                (Some(vf), None) => {
+                    return match op {
+                        ArithOp::Mul | ArithOp::Div => {
+                            if matches!(&r, Ty::Float(f) if *f == vf) {
+                                l.clone()
+                            } else if matches!(&r, Ty::Float(_)) {
+                                self.errors.push(Error::unsupported(
+                                    op_pos,
+                                    "an `f32` and an `f64` in one operator",
+                                ));
+                                Ty::Unknown
+                            } else {
+                                let (a, b) =
+                                    (defs.describe(&l, body.scope), defs.describe(&r, body.scope));
+                                self.errors.push(Error::new(
+                                    op_pos,
+                                    format!(
+                                        "`{symbol}` scales a `Vector` by a float of the same \
+                                         type, and the sides are {a} and {b}"
+                                    ),
+                                ));
+                                Ty::Unknown
+                            }
+                        }
+                        _ => {
+                            let (a, b) =
+                                (defs.describe(&l, body.scope), defs.describe(&r, body.scope));
+                            self.errors.push(Error::new(
+                                op_pos,
+                                format!("`{symbol}` cannot combine {a} with {b}"),
+                            ));
+                            Ty::Unknown
+                        }
+                    };
+                }
+                (None, Some(vf)) => {
+                    return match op {
+                        ArithOp::Mul => {
+                            if matches!(&l, Ty::Float(f) if *f == vf) {
+                                r.clone()
+                            } else if matches!(&l, Ty::Float(_)) {
+                                self.errors.push(Error::unsupported(
+                                    op_pos,
+                                    "an `f32` and an `f64` in one operator",
+                                ));
+                                Ty::Unknown
+                            } else {
+                                let (a, b) =
+                                    (defs.describe(&l, body.scope), defs.describe(&r, body.scope));
+                                self.errors.push(Error::new(
+                                    op_pos,
+                                    format!(
+                                        "`{symbol}` scales a `Vector` by a float of the same \
+                                         type, and the sides are {a} and {b}"
+                                    ),
+                                ));
+                                Ty::Unknown
+                            }
+                        }
+                        ArithOp::Div => {
+                            self.errors.push(Error::new(
+                                op_pos,
+                                "`/` scales a `Vector` on the left (`a / k`), not a scalar \
+                                 divided by a `Vector`",
+                            ));
+                            Ty::Unknown
+                        }
+                        _ => {
+                            let (a, b) =
+                                (defs.describe(&l, body.scope), defs.describe(&r, body.scope));
+                            self.errors.push(Error::new(
+                                op_pos,
+                                format!("`{symbol}` cannot combine {a} with {b}"),
+                            ));
                             Ty::Unknown
                         }
                     };
@@ -1713,10 +1819,14 @@ impl<'a> Checker<'a> {
 
     /// What is wanted of a deferred float literal (`2.0`, `float(n)`) when the
     /// other operand has type `other`: propagates the element float type for
-    /// fixed-size float arrays (`2.0 * a`, `a * 2.0`, `a / 2.0`).
-    fn float_side_want(other: &Ty) -> Want {
+    /// fixed-size float arrays (`2.0 * a`, `a * 2.0`, `a / 2.0`) and `Vector`
+    /// structs.
+    fn float_side_want(&self, other: &Ty) -> Want {
         if let Some((elem @ Ty::Float(_), _)) = for_arrays::array_shape(other) {
             return Want::Ty(elem.clone());
+        }
+        if let Some(f) = self.defs.vector_float(other) {
+            return Want::Ty(Ty::Float(f));
         }
         Self::side_want(other)
     }

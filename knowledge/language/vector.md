@@ -2,7 +2,7 @@
 type: specification
 title: Vector
 description: derive Vector, which gives a struct of float arrays addition, subtraction, and scaling by a number.
-status: planned
+status: built
 ---
 
 # Vector

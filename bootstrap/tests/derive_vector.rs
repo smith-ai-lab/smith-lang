@@ -1,0 +1,389 @@
+//! `derive Vector for T`: fieldwise `+`, `-`, unary `-`, `k * a`, `a * k`,
+//! and `a / k` across `f32` and `f64` scalar, array, matrix, and nested
+//! `Vector` structs on CPU and inside `with device(gpu)` (SPIR-V & MSL).
+
+use smith::{check, emit_gpu_kernels, emit_gpu_msl_kernels, lower, scalar};
+
+use crate::Test;
+use crate::generate::{self, Gen};
+use crate::numbers::with_header;
+
+pub const ONCE: &[Test] = &[
+    (
+        "derive_vector_linear_and_nested_mlp",
+        derive_vector_linear_and_nested_mlp,
+    ),
+    (
+        "derive_vector_f32_and_f64_scalars_and_arrays",
+        derive_vector_f32_and_f64_scalars_and_arrays,
+    ),
+    (
+        "derive_vector_matches_fieldwise_property",
+        derive_vector_matches_fieldwise_property,
+    ),
+    ("derive_vector_refusals", derive_vector_refusals),
+    (
+        "derive_vector_gpu_msl_and_spirv",
+        derive_vector_gpu_msl_and_spirv,
+    ),
+];
+
+fn lowered(source: &str) -> scalar::Program {
+    lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for\n{source}"))
+}
+
+fn stdout(source: &str) -> String {
+    let out = scalar::run(&lowered(source));
+    assert_eq!(out.status, 0, "for\n{source}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Value-generic `Linear[i, o]` and nested `Mlp[i, h, o]` with `derive Vector`
+/// support `a + b`, `a - b`, `lr * g`, `g * lr`, `-a`, `a / 2.0`, and
+/// `m - lr * g` in one expression, as well as `std.nn` layers.
+fn derive_vector_linear_and_nested_mlp() {
+    let source = r#"use std.console (Console, print)
+use std.nn
+
+struct Dense[i: Nat, o: Nat] {
+  w: [o, i]f32
+  b: [o]f32
+}
+
+derive Vector for Dense
+
+struct Mlp[i: Nat, h: Nat, o: Nat] {
+  l1: Dense[i, h]
+  l2: Dense[h, o]
+}
+
+derive Vector for Mlp
+
+fn main() <Console, Alloc> {
+  a: Dense[2, 2] = Dense(w: [[1.0, 2.0], [3.0, 4.0]], b: [5.0, 6.0])
+  b: Dense[2, 2] = Dense(w: [[0.5, 1.0], [1.5, 2.0]], b: [1.0, 2.0])
+  s = a + b
+  d = a - b
+  k = 2.0 * b
+  kr = b * 2.0
+  n = -b
+  q = a / 2.0
+  print("{s.w[0, 0]} {s.w[1, 1]} {s.b[0]} {s.b[1]}")
+  print("{d.w[0, 0]} {d.w[1, 1]} {d.b[0]} {d.b[1]}")
+  print("{k.w[0, 1]} {kr.w[0, 1]} {n.b[1]} {q.w[1, 1]}")
+
+  m: Mlp[2, 2, 1] = Mlp(
+    l1: a,
+    l2: Dense(w: [[10.0, 20.0]], b: [30.0]),
+  )
+  g: Mlp[2, 2, 1] = Mlp(
+    l1: b,
+    l2: Dense(w: [[2.0, 4.0]], b: [6.0]),
+  )
+  lr: f32 = 0.5
+  step = m - lr * g
+  print("{step.l1.w[0, 0]} {step.l1.b[1]} {step.l2.w[0, 1]} {step.l2.b[0]}")
+
+  // Verify std.nn derived structs work directly.
+  sl1: nn.Linear[2, 1] = nn.Linear(weight: [[2.0, 4.0]], bias: [1.0])
+  sl2: nn.Linear[2, 1] = nn.Linear(weight: [[1.0, 2.0]], bias: [0.5])
+  sl3 = sl1 - 0.5 * sl2
+  rn: nn.RMSNorm[2] = nn.rms_norm_init[2]()
+  rn2 = 2.0 * rn + rn
+  print("{sl3.weight[0, 0]} {sl3.bias[0]} {rn2.weight[0]}")
+}
+"#;
+    assert_eq!(
+        stdout(source),
+        "1.5 6.0 6.0 8.0\n\
+         0.5 2.0 4.0 4.0\n\
+         2.0 2.0 -2.0 2.0\n\
+         0.75 5.0 18.0 27.0\n\
+         1.5 0.75 3.0\n",
+        "for\n{source}"
+    );
+}
+
+/// Works for both `f32` and `f64` structs, including scalar float fields
+/// (`struct Model { w: f64, b: f64 }`) combined with `std.autodiff.value_and_grad`,
+/// and structs mixing scalar float and multi-dimensional array fields of the same width.
+fn derive_vector_f32_and_f64_scalars_and_arrays() {
+    let source = with_header(
+        r#"use std.autodiff (value_and_grad)
+
+struct Model {
+  w: f64
+  b: f64
+}
+
+derive Vector for Model
+
+struct Mixed32 {
+  s: f32
+  v: [2]f32
+  m: [2, 2]f32
+}
+
+derive Vector for Mixed32
+
+struct Arr64 {
+  x: [3]f64
+}
+
+derive Vector for Arr64
+
+fn loss(m: Model) -> f64 {
+  // (m.w * 2.0 + m.b - 5.0)^2
+  e = m.w * 2.0 + m.b - 5.0
+  e * e
+}
+
+fn main() <Console, Alloc> {
+  m0 = Model(w: 1.0, b: 1.0)
+  (_, g) = value_and_grad(m0) { m -> loss(m) }
+  // e = -2.0, de/dw = 2 => dl/dw = -8.0, dl/db = -4.0
+  m1 = m0 - 0.25 * g
+  print("{m1.w} {m1.b}")
+
+  x = Mixed32(s: 2.0, v: [4.0, 6.0], m: [[1.0, 2.0], [3.0, 4.0]])
+  y = Mixed32(s: 1.0, v: [1.0, 2.0], m: [[0.5, 1.0], [1.5, 2.0]])
+  z = x - 2.0 * y
+  print("{z.s} {z.v[0]} {z.v[1]} {z.m[1, 1]}")
+
+  a64 = Arr64(x: [2.0, 4.0, 6.0])
+  b64 = Arr64(x: [1.0, 1.0, 1.0])
+  c64 = -a64 + 3.0 * b64
+  print("{c64.x[0]} {c64.x[1]} {c64.x[2]}")
+}
+"#
+        .to_string(),
+    );
+    assert_eq!(
+        stdout(&source),
+        "3.0 2.0\n\
+         0.0 2.0 2.0 0.0\n\
+         1.0 -1.0 -3.0\n",
+        "for\n{source}"
+    );
+}
+
+/// Property: for generated `f32` and `f64` scalar and nested array structs,
+/// `a + b`, `a - b`, `k * a`, `a * k`, `a / k`, and `-a` match explicit
+/// fieldwise operations.
+fn derive_vector_matches_fieldwise_property() {
+    generate::check(
+        0x1673_0ec0,
+        4,
+        |g: &mut Gen| {
+            let f64_mode = g.below(2) == 1;
+            let f = |g: &mut Gen| -> f64 { (g.below(11) as i64 - 5) as f64 * 0.5 };
+            let a = [f(g), f(g), f(g), f(g)];
+            let b = [f(g), f(g), f(g), f(g)];
+            let k = *g.pick(&[-2.0, -0.5, 0.5, 2.0, 4.0]);
+            (f64_mode, a, b, k)
+        },
+        |(f64_mode, a, b, k)| {
+            let fty = if *f64_mode { "f64" } else { "f32" };
+            let fmt_f = |x: f64| {
+                let s = format!("{x}");
+                if s.contains('.') { s } else { format!("{s}.0") }
+            };
+            let [a0, a1, a2, a3] = a.map(fmt_f);
+            let [b0, b1, b2, b3] = b.map(fmt_f);
+            let kl = fmt_f(*k);
+            let source = with_header(format!(
+                r#"struct Inner {{
+  w: [2]{fty}
+  b: {fty}
+}}
+
+derive Vector for Inner
+
+struct Outer {{
+  inner: Inner
+  scale: {fty}
+}}
+
+derive Vector for Outer
+
+fn main() <Console, Alloc> {{
+  a0: {fty} = {a0}
+  a1: {fty} = {a1}
+  a2: {fty} = {a2}
+  a3: {fty} = {a3}
+  b0: {fty} = {b0}
+  b1: {fty} = {b1}
+  b2: {fty} = {b2}
+  b3: {fty} = {b3}
+  k: {fty} = {kl}
+  a = Outer(inner: Inner(w: [a0, a1], b: a2), scale: a3)
+  b = Outer(inner: Inner(w: [b0, b1], b: b2), scale: b3)
+  add_v = a + b
+  sub_v = a - b
+  sc_l = k * a
+  sc_r = a * k
+  div_v = a / k
+  neg_v = -a
+  ok_add = add_v.inner.w[0] == a0 + b0 and add_v.inner.w[1] == a1 + b1 and add_v.inner.b == a2 + b2 and add_v.scale == a3 + b3
+  ok_sub = sub_v.inner.w[0] == a0 - b0 and sub_v.inner.w[1] == a1 - b1 and sub_v.inner.b == a2 - b2 and sub_v.scale == a3 - b3
+  ok_scl = sc_l.inner.w[0] == k * a0 and sc_l.inner.w[1] == k * a1 and sc_l.inner.b == k * a2 and sc_l.scale == k * a3
+  ok_scr = sc_r.inner.w[0] == a0 * k and sc_r.scale == a3 * k and div_v.inner.w[0] == a0 / k and div_v.scale == a3 / k
+  ok_neg = neg_v.inner.w[0] == -a0 and neg_v.inner.b == -a2 and neg_v.scale == -a3
+  print("{{ok_add}} {{ok_sub}} {{ok_scl}} {{ok_scr}} {{ok_neg}}")
+}}
+"#
+            ));
+            let out = stdout(&source);
+            assert_eq!(out, "true true true true true\n", "for\n{source}");
+        },
+    );
+}
+
+/// Invalid `derive Vector` targets and invalid operations on `Vector` structs
+/// are refused at compile time with clear diagnostics.
+fn derive_vector_refusals() {
+    let cases: &[(&str, &str)] = &[
+        // Non-vector field: str
+        (
+            "struct BadStr {\n  x: f32\n  name: str\n}\nderive Vector for BadStr\nfn main() {}",
+            "name",
+        ),
+        // Non-vector field: Int
+        (
+            "struct BadInt {\n  x: f32\n  n: Int\n}\nderive Vector for BadInt\nfn main() {}",
+            "n",
+        ),
+        // Non-vector field: List
+        (
+            "struct BadList {\n  xs: List[f32]\n}\nderive Vector for BadList\nfn main() {}",
+            "xs",
+        ),
+        // Non-vector field: integer array
+        (
+            "struct BadArr {\n  xs: [3]Int\n}\nderive Vector for BadArr\nfn main() {}",
+            "xs",
+        ),
+        // Nested struct without derive Vector
+        (
+            "struct Plain {\n  x: f32\n}\nstruct Outer {\n  p: Plain\n}\nderive Vector for Outer\nfn main() {}",
+            "Plain",
+        ),
+        // Mixed f32 and f64 fields
+        (
+            "struct Mixed {\n  a: f32\n  b: f64\n}\nderive Vector for Mixed\nfn main() {}",
+            "f32",
+        ),
+        // Mixed f32 and f64 across nested structs
+        (
+            "struct A {\n  x: [2]f32\n}\nderive Vector for A\nstruct B {\n  a: A\n  y: f64\n}\nderive Vector for B\nfn main() {}",
+            "f32",
+        ),
+        // Empty struct
+        (
+            "struct Empty {}\nderive Vector for Empty\nfn main() {}",
+            "Empty",
+        ),
+        // Enum instead of struct
+        (
+            "enum E {\n  A\n  B\n}\nderive Vector for E\nfn main() {}",
+            "enum",
+        ),
+        // Unknown derivable trait
+        (
+            "struct S {\n  x: f32\n}\nderive Eq for S\nfn main() {}",
+            "Vector",
+        ),
+        // Two Vector structs multiplied together
+        (
+            "struct V {\n  x: [2]f32\n}\nderive Vector for V\nfn f(a: V, b: V) -> V { a * b }\nfn main() {\n  v = V(x: [1.0, 2.0])\n  _ = f(v, v)\n}",
+            "*",
+        ),
+        // Two different Vector structs added together
+        (
+            "struct Linear[i: Nat, o: Nat] {\n  w: [o, i]f32\n}\nderive Vector for Linear\nfn f(a: Linear[2, 3], b: Linear[3, 2]) -> Linear[2, 3] { a + b }\nfn main() {\n  a: Linear[2, 3] = Linear(w: for r, c { 1.0 })\n  b: Linear[3, 2] = Linear(w: for r, c { 1.0 })\n  _ = f(a, b)\n}",
+            "+",
+        ),
+        // Scaling f32 Vector by f64 scalar
+        (
+            "struct V {\n  x: [2]f32\n}\nderive Vector for V\nfn f(a: V, k: f64) -> V { k * a }\nfn main() {\n  v = V(x: [1.0, 2.0])\n  _ = f(v, 2.0)\n}",
+            "f64",
+        ),
+        // Scaling Vector by Int
+        (
+            "struct V {\n  x: [2]f32\n}\nderive Vector for V\nfn f(a: V, k: Int) -> V { k * a }\nfn main() {\n  v = V(x: [1.0, 2.0])\n  _ = f(v, 2)\n}",
+            "*",
+        ),
+    ];
+
+    for (src, must_mention) in cases {
+        let err = check(src.as_bytes()).expect_err(&format!("expected refusal for:\n{src}"));
+        assert!(
+            err.iter().any(|e| e.message.contains(must_mention)),
+            "expected diagnostic mentioning `{must_mention}`, got {err:?} for:\n{src}"
+        );
+    }
+}
+
+/// Inside `with device(gpu)`, `derive Vector` emits SPIR-V and MSL kernels for
+/// array fields across nested structs and executes identically under `with gpu.cpu()`.
+fn derive_vector_gpu_msl_and_spirv() {
+    let source = r#"use std.console (Console, print)
+use std.gpu
+
+struct Linear[i: Nat, o: Nat] {
+  w: [o, i]f32
+  b: [o]f32
+}
+
+derive Vector for Linear
+
+struct Mlp[i: Nat, h: Nat, o: Nat] {
+  l1: Linear[i, h]
+  l2: Linear[h, o]
+}
+
+derive Vector for Mlp
+
+fn gpu_step(m: Mlp[2, 2, 1], g: Mlp[2, 2, 1], lr: f32) -> Mlp[2, 2, 1] <Gpu> {
+  with device(gpu)
+  m - lr * g
+}
+
+fn main() <Console, Alloc> {
+  with gpu.cpu()
+  m: Mlp[2, 2, 1] = Mlp(
+    l1: Linear(w: [[1.0, 2.0], [3.0, 4.0]], b: [5.0, 6.0]),
+    l2: Linear(w: [[10.0, 20.0]], b: [30.0]),
+  )
+  g: Mlp[2, 2, 1] = Mlp(
+    l1: Linear(w: [[0.5, 1.0], [1.5, 2.0]], b: [1.0, 2.0]),
+    l2: Linear(w: [[2.0, 4.0]], b: [6.0]),
+  )
+  lr: f32 = 0.5
+  res = gpu_step(m, g, lr)
+  expected = m - lr * g
+  ok1 = res.l1.w[0, 0] == expected.l1.w[0, 0] and res.l1.w[1, 1] == expected.l1.w[1, 1] and res.l1.b[0] == expected.l1.b[0] and res.l1.b[1] == expected.l1.b[1]
+  ok2 = res.l2.w[0, 0] == expected.l2.w[0, 0] and res.l2.w[0, 1] == expected.l2.w[0, 1] and res.l2.b[0] == expected.l2.b[0]
+  print("{ok1} {ok2} {res.l1.w[0, 0]} {res.l2.w[0, 1]} {res.l2.b[0]}")
+}
+"#;
+
+    let spirv_kernels = emit_gpu_kernels(source.as_bytes())
+        .unwrap_or_else(|e| panic!("SPIR-V kernel emission failed: {e:?}"));
+    // `lr * g` has 4 array fields (l1.w, l1.b, l2.w, l2.b) and `m - ...` has 4 array fields = 8 kernels.
+    assert!(
+        spirv_kernels.len() >= 8,
+        "expected SPIR-V kernels for all nested Vector array fields, got {}",
+        spirv_kernels.len()
+    );
+
+    let msl_kernels = emit_gpu_msl_kernels(source.as_bytes())
+        .unwrap_or_else(|e| panic!("MSL kernel emission failed: {e:?}"));
+    assert_eq!(
+        msl_kernels.len(),
+        spirv_kernels.len(),
+        "MSL and SPIR-V kernel counts should match"
+    );
+
+    assert_eq!(stdout(source), "true true 0.75 18.0 27.0\n");
+}

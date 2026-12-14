@@ -2,7 +2,6 @@ use encoder (Encoder, encode_frame, encoder_init)
 use env (Action)
 use std.nn.memory
 use std.nn.pc
-use std.optim
 use std.random (Key, split)
 
 // Path A continual learner: perceptual `Encoder` + surprise-driven fast-weight
@@ -13,6 +12,8 @@ pub struct PathA {
   pub memory: memory.Titans[4, 2]
   pub pc: pc.PcNet[6, 6, 2]
 }
+
+derive Vector for PathA
 
 // Hyperparameters controlling Path A settling, local PC learning, and online
 // Titans memory updates.
@@ -134,7 +135,7 @@ pub fn observe_latent_step(
     max_steps: cfg.max_steps,
   )
   grads = pc.updates(model.pc, settled.state, pc_in, r_target)
-  next_pc = optim.sgd_step(model.pc, grads, cfg.pc_lr)
+  next_pc = model.pc - cfg.pc_lr * grads
 
   next_mem = if cfg.use_memory {
     (updated_mem, _) = memory.titans_step(

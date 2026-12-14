@@ -80,11 +80,15 @@ pub struct PcNet[i: Nat, h: Nat, o: Nat] {
   pub b2: [o]f32
 }
 
+derive Vector for PcNet
+
 // Persistent latent activity state for a two-layer predictive coding network.
 pub struct PcState[h: Nat, o: Nat] {
   pub hidden: [h]f32
   pub pred: [o]f32
 }
+
+derive Vector for PcState
 
 // Deterministically initializes a `PcNet[i, h, o]` from a `std.random.Key`.
 pub fn init_pc_net[i: Pos, h: Pos, o: Nat](key: take Key) -> PcNet[i, h, o] {

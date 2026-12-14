@@ -11,6 +11,8 @@ pub struct Linear[i: Nat, o: Nat] {
   pub bias: [o]f32
 }
 
+derive Vector for Linear
+
 // Applies a linear layer to an input vector.
 pub fn linear[i: Nat, o: Nat](layer: Linear[i, o], x: [i]f32) -> [o]f32 {
   w = layer.weight
@@ -75,6 +77,8 @@ pub struct Norm[d: Nat] {
   pub bias: [d]f32
 }
 
+derive Vector for Norm
+
 // Initializes a `Norm[d]` with unit gains and zero biases.
 pub fn init_norm[d: Nat]() -> Norm[d] {
   Norm(gain: for _ { 1.0 }, bias: for _ { 0.0 })
@@ -92,6 +96,8 @@ pub fn layer_norm[d: Pos](n: Norm[d], x: [d]f32) -> [d]f32 {
 pub struct RMSNorm[d: Nat] {
   pub weight: [d]f32
 }
+
+derive Vector for RMSNorm
 
 // Initializes an `RMSNorm[d]` layer with unit weights (`1.0`).
 pub fn rms_norm_init[d: Nat]() -> RMSNorm[d] {
@@ -256,6 +262,8 @@ pub struct SwiGLU[i: Nat, h: Nat] {
   pub up: Linear[i, h]
   pub down: Linear[h, i]
 }
+
+derive Vector for SwiGLU
 
 // Initializes a `SwiGLU[i, h]` block deterministically with Kaiming normal
 // linear projections and zero biases.

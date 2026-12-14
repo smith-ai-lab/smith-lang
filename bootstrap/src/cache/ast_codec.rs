@@ -11,9 +11,9 @@ use std::sync::Arc;
 use crate::diag::Pos;
 use crate::parser::outline::{Kind as PieceKind, Piece};
 use crate::parser::{
-    Arg, ArithOp, Arm, Bound, Call, EffectDef, Enum, Expr, Field, File, For, Form, Function,
-    Generic, Impl, Lambda, Listed, Loop, Match, Over, Param, Part, Pattern, Qualified, Range, Stmt,
-    Struct, Trait, Type, Use, Without,
+    Arg, ArithOp, Arm, Bound, Call, Derive, EffectDef, Enum, Expr, Field, File, For, Form,
+    Function, Generic, Impl, Lambda, Listed, Loop, Match, Over, Param, Part, Pattern, Qualified,
+    Range, Stmt, Struct, Trait, Type, Use, Without,
 };
 
 use super::codec::{Decoder, Encoder};
@@ -155,6 +155,7 @@ fn encode_piece(w: &mut Encoder, p: &Piece) {
         PieceKind::Effect => 5,
         PieceKind::Without => 6,
         PieceKind::Impl => 7,
+        PieceKind::Derive => 8,
     });
     w.bool(p.public);
     w.usize(p.name.0);
@@ -174,6 +175,7 @@ fn decode_piece(r: &mut Decoder<'_>) -> Option<Piece> {
         5 => PieceKind::Effect,
         6 => PieceKind::Without,
         7 => PieceKind::Impl,
+        8 => PieceKind::Derive,
         _ => return None,
     };
     let public = r.bool()?;
@@ -197,6 +199,7 @@ fn encode_file(w: &mut Encoder, f: &File) {
     w.slice(&f.effects, encode_effect);
     w.slice(&f.impls, |w, x| encode_impl(w, x));
     w.slice(&f.withouts, encode_without);
+    w.slice(&f.derives, encode_derive);
     w.slice(&f.uses, encode_use);
     w.slice(&f.exports, |w, s| w.str(s));
     // Sort `written` so encoding is deterministic across runs.
@@ -229,6 +232,7 @@ fn decode_file(r: &mut Decoder<'_>) -> Option<File> {
     let effects = r.vec(decode_effect)?;
     let impls = r.arc_vec(decode_impl)?;
     let withouts = r.vec(decode_without)?;
+    let derives = r.vec(decode_derive)?;
     let uses = r.vec(decode_use)?;
     let exports = r.vec(Decoder::string)?;
     let written = r.hash_set(Decoder::string)?;
@@ -247,6 +251,7 @@ fn decode_file(r: &mut Decoder<'_>) -> Option<File> {
         effects,
         impls,
         withouts,
+        derives,
         uses,
         exports,
         written,
@@ -613,6 +618,24 @@ fn encode_without(w: &mut Encoder, wo: &Without) {
 
 fn decode_without(r: &mut Decoder<'_>) -> Option<Without> {
     Some(Without {
+        pos: r.pos()?,
+        name: r.string()?,
+        name_pos: r.pos()?,
+        ty: r.string()?,
+        ty_pos: r.pos()?,
+    })
+}
+
+fn encode_derive(w: &mut Encoder, d: &Derive) {
+    w.pos(d.pos);
+    w.str(&d.name);
+    w.pos(d.name_pos);
+    w.str(&d.ty);
+    w.pos(d.ty_pos);
+}
+
+fn decode_derive(r: &mut Decoder<'_>) -> Option<Derive> {
+    Some(Derive {
         pos: r.pos()?,
         name: r.string()?,
         name_pos: r.pos()?,
