@@ -744,8 +744,8 @@ struct Walk<'a> {
     unmarked: Vec<(Call, Vec<Pos>)>,
     /// The place of each call in `unmarked`, with where it is in it.
     marking: HashMap<usize, usize>,
-    /// Active `for` loops' consumed `SplitKeys` places: `(place_path, slot_name)`.
-    for_split_keys: Vec<Vec<(Path, String)>>,
+    /// Active `for` loops' consumed `SplitKeys` places: `(place_path, slot_name, lambda_depth)`.
+    for_split_keys: Vec<Vec<(Path, String, usize)>>,
 }
 
 /// The places of the expressions of `f` that give back a value a parameter
@@ -1776,10 +1776,10 @@ impl<'a> Walk<'a> {
                     let slot = self.place(of).and_then(|path| {
                         self.for_split_keys
                             .last()
-                            .and_then(|keys| keys.iter().find(|(p, _)| *p == path))
-                            .map(|(_, s)| s.clone())
+                            .and_then(|keys| keys.iter().find(|(p, _, _)| *p == path))
+                            .map(|(_, s, depth)| (s.clone(), *depth))
                     });
-                    if let Some(slot) = slot {
+                    if let Some((slot, for_lambda_depth)) = slot {
                         if let Some(moved) = st {
                             let slot_path = (slot.clone(), Vec::new());
                             if let Some((_, at)) =
@@ -1794,6 +1794,19 @@ impl<'a> Walk<'a> {
                                 self.reused.insert(slot);
                                 self.error(*pos, message);
                             } else if !matches!(flow, Flow::Lend) {
+                                if self.inside.len() > for_lambda_depth {
+                                    let name = written_expr(e);
+                                    if for_lambda_depth > 0 {
+                                        self.inside[for_lambda_depth - 1].own.insert(name.clone());
+                                    }
+                                    if let Some(frame) = self.inside.last_mut() {
+                                        frame.gives.push((
+                                            name,
+                                            *pos,
+                                            self.types.get(&addr(e)).cloned(),
+                                        ));
+                                    }
+                                }
                                 moved.gone.push((slot_path, *pos));
                             }
                         }
@@ -2444,7 +2457,8 @@ impl<'a> Walk<'a> {
                 }
             }
         }
-        let mut consumed: Vec<(Path, String)> = Vec::new();
+        let for_lambda_depth = self.inside.len();
+        let mut consumed: Vec<(Path, String, usize)> = Vec::new();
         for e in exprs(values(&f.round.body)) {
             if let Expr::Index { of, .. } = e
                 && !nested_for_indices.contains(&addr(e))
@@ -2454,7 +2468,7 @@ impl<'a> Walk<'a> {
                     .is_some_and(|ty| self.defs.is_split_keys(ty))
                 && let Some(path) = self.place(of)
                 && self.visible.iter().any(|(n, _)| *n == path.0)
-                && !consumed.iter().any(|(p, _)| *p == path)
+                && !consumed.iter().any(|(p, _, _)| *p == path)
             {
                 self.eval(st, of, Flow::ForTake);
                 let slot = format!(
@@ -2462,7 +2476,7 @@ impl<'a> Walk<'a> {
                     self.for_split_keys.len(),
                     written(&path)
                 );
-                consumed.push((path, slot));
+                consumed.push((path, slot, for_lambda_depth));
             }
         }
         self.for_split_keys.push(consumed);
@@ -2698,7 +2712,7 @@ impl<'a> Walk<'a> {
                 if is_for_round
                     && let (Some(keys), Some(moved)) = (self.for_split_keys.last(), &mut round)
                 {
-                    for (_, slot) in keys {
+                    for (_, slot, _) in keys {
                         moved.gone.retain(|(p, _)| p.0 != *slot);
                     }
                 }

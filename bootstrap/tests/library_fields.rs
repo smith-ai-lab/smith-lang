@@ -253,6 +253,13 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
 }
 ",
         ),
+        (_, "SplitKeys") => (
+            "SplitKeys, seeded, split_n",
+            "fn main() {
+  f(split_n(seeded(1)))
+}
+",
+        ),
         (_, "HeaderName") => (
             "HeaderName, header_name",
             "fn main() <Alloc> {

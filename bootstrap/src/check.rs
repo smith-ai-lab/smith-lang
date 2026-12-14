@@ -170,14 +170,57 @@ fn random_reached(file: &File, reached: &[Item]) -> Option<usize> {
 const RANDOM_DRAWS: &[&str] = &["split", "bits", "random_offset", "random_float_bits"];
 
 /// The functions of `std.random` that random array fills (`normal`/`uniform`)
-/// and `split_n` indexing lower to, loaded whenever a program uses any of them.
-const RANDOM_ARRAY_HELPERS: &[&str] = &[
-    "split_at",
-    "uniform",
-    "standard_normal",
-    "uniform_f64",
-    "normal_f64",
-];
+/// and `split_n` indexing lower to, selected based on which `std.random` items
+/// the program actually reaches.
+fn random_array_helpers_needed(
+    file: &File,
+    reached: &[Item],
+) -> Option<(usize, Pos, Vec<&'static str>)> {
+    let mut home = None;
+    let mut helpers: Vec<&'static str> = Vec::new();
+    let mut add = |name: &'static str| {
+        if !helpers.contains(&name) {
+            helpers.push(name);
+        }
+    };
+    for item in reached {
+        match *item {
+            Item::Fn(i) => {
+                let f = &file.functions[i];
+                if !of_std(f.pos) {
+                    continue;
+                }
+                match written_name(&f.name) {
+                    "uniform" => {
+                        home.get_or_insert((module_of(f.pos), f.pos));
+                        add("split_at");
+                        add("uniform_f64");
+                    }
+                    "normal" | "standard_normal" => {
+                        home.get_or_insert((module_of(f.pos), f.pos));
+                        add("split_at");
+                        add("standard_normal");
+                        add("normal_f64");
+                    }
+                    "split_n" => {
+                        home.get_or_insert((module_of(f.pos), f.pos));
+                        add("split_at");
+                    }
+                    _ => {}
+                }
+            }
+            Item::Struct(s) => {
+                let s = &file.structs[s];
+                if of_std(s.pos) && s.name == "SplitKeys" {
+                    home.get_or_insert((module_of(s.pos), s.pos));
+                    add("split_at");
+                }
+            }
+            _ => {}
+        }
+    }
+    home.map(|(m, pos)| (m, pos, helpers))
+}
 
 /// Which distribution a random array fill draws from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3984,12 +4027,22 @@ fn check_file(
         else {
             break;
         };
-        let found = reach(
-            &file,
-            (&names, &lazy.resolution),
-            &roots_of(&file, start_at, whole),
-            true,
-        );
+        let mut roots = roots_of(&file, start_at, whole);
+        let mut found = reach(&file, (&names, &lazy.resolution), &roots, true);
+        let random_helpers = random_array_helpers_needed(&file, &found.items);
+        if let Some((home, _, ref helpers)) = random_helpers {
+            let before_roots = roots.len();
+            roots.extend(
+                (file.functions.iter().enumerate())
+                    .filter(|(_, f)| {
+                        module_of(f.pos) == home && helpers.contains(&written_name(&f.name))
+                    })
+                    .map(|(i, _)| Item::Fn(i)),
+            );
+            if roots.len() > before_roots {
+                found = reach(&file, (&names, &lazy.resolution), &roots, true);
+            }
+        }
         let wanted = prelude.wanted(&file, &found.items, &loaded);
         let from_modules = lazy.wanted(&file, &names, &found);
         // An operation the target answers through a function of the library
@@ -4012,15 +4065,9 @@ fn check_file(
                 throughs.push((name, random.pos));
             }
         }
-        if let Some(random_fn) = (file.functions.iter()).find(|f| {
-            of_std(f.pos)
-                && matches!(
-                    written_name(&f.name),
-                    "normal" | "uniform" | "standard_normal" | "split_n"
-                )
-        }) {
-            for name in RANDOM_ARRAY_HELPERS {
-                throughs.push((name, random_fn.pos));
+        if let Some((_, pos, ref helpers)) = random_helpers {
+            for &name in helpers {
+                throughs.push((name, pos));
             }
         }
         let before = lazy.reads;
@@ -4200,22 +4247,11 @@ fn check_file(
     }
     // Random array fills and `split_n` indexing lower to helpers of
     // `std.random` that no line of the program calls directly.
-    if let Some(home) = found.items.iter().find_map(|item| match item {
-        Item::Fn(i) => {
-            let f = &file.functions[*i];
-            (of_std(f.pos)
-                && matches!(
-                    written_name(&f.name),
-                    "normal" | "uniform" | "standard_normal" | "split_n"
-                ))
-            .then(|| module_of(f.pos))
-        }
-        _ => None,
-    }) {
+    if let Some((home, _, helpers)) = random_array_helpers_needed(&file, &found.items) {
         roots.extend(
             (file.functions.iter().enumerate())
                 .filter(|(_, f)| {
-                    module_of(f.pos) == home && RANDOM_ARRAY_HELPERS.contains(&f.name.as_str())
+                    module_of(f.pos) == home && helpers.contains(&written_name(&f.name))
                 })
                 .map(|(i, _)| Item::Fn(i)),
         );
