@@ -461,7 +461,7 @@ pub(super) fn derives(defs: &Defs, errors: &mut Vec<Error>) -> HashMap<usize, Fl
             } else {
                 format!("there is no derivable trait named `{name}`")
             };
-            errors.push(Error::new(d.name_pos, message));
+            errors.push(Error::new(d.pos, message));
             continue;
         }
         let ty = d.ty.as_str();
