@@ -88,27 +88,9 @@ pub(super) fn parallel_for() -> Function {
     b.at(empty_ret);
     b.ret(vec![]);
 
-    // Query CPU affinity mask and popcount it in scalar IR.
+    // Query online CPU count directly.
     b.at(check_cpus);
-    let mask = raw(&mut b, Raw::CpuCount, vec![]);
-    let (pop_head, pop_p) = b.block(&[U64, U64]);
-    let (pop_body, _) = b.block(&[]);
-    let (pop_done, pop_done_p) = b.block(&[U64]);
-    b.jump(pop_head, vec![mask, zero64]);
-
-    b.at(pop_head);
-    let (p_mask, p_cnt) = (pop_p[0], pop_p[1]);
-    let mask_zero = b.compare(Compare::Equal, p_mask, zero64);
-    branch(&mut b, mask_zero, pop_done, vec![p_cnt], pop_body, vec![]);
-
-    b.at(pop_body);
-    let bit = b.binary(Binary::And, p_mask, one64);
-    let next_cnt = b.binary(Binary::Add, p_cnt, bit);
-    let next_mask = b.binary(Binary::ShiftRightU, p_mask, one64);
-    b.jump(pop_head, vec![next_mask, next_cnt]);
-
-    b.at(pop_done);
-    let raw_cpus = pop_done_p[0];
+    let raw_cpus = raw(&mut b, Raw::CpuCount, vec![]);
     let zero_cpus = b.compare(Compare::Equal, raw_cpus, zero64);
     let cpus_ge1 = b.choose(zero_cpus, one64, raw_cpus);
     let cpus_clamped = min_u64(&mut b, cpus_ge1, max_t);
