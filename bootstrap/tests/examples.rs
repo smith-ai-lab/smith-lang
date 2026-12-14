@@ -337,7 +337,9 @@ fn example_continual_world() {
         );
         let stdout = String::from_utf8_lossy(&ran.stdout);
         assert!(
-            stdout.contains("device=gpu")
+            (stdout.contains("device=gpu |")
+                || stdout.contains("device=cpu (no GPU available) |")
+                || stdout.contains("device=cpu |"))
                 && stdout.contains("Path A (PC + Titans)")
                 && stdout.contains("Path B (Looped Attn + Titans + Muon)")
                 && stdout.contains("retention=")

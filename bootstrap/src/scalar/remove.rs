@@ -47,6 +47,7 @@ pub(super) fn remove_fn(f: Function, data: &mut lookup::DataPool) -> (Function, 
     let (mut f, walks) = removed(f);
     loop {
         while lookup::transform(&mut f, data) {
+            f = common::shared(f);
             let (next, _) = removed(f);
             f = next;
         }
