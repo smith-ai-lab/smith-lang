@@ -8624,14 +8624,24 @@ fn not_a_var(body: &Body, name: &str, pos: Pos, at: usize) -> Error {
     }
 }
 
-/// The value of each statement of a body, in order.
+/// Every direct expression of a statement, in evaluation order.
+fn stmt_exprs(stmt: &Stmt) -> impl Iterator<Item = &Expr> {
+    let (at, value) = match stmt {
+        Stmt::Define { value, .. } | Stmt::Destructure { value, .. } | Stmt::Expr(value) => {
+            (None, value)
+        }
+        Stmt::Assign { at, value, .. } => (at.as_deref(), value),
+    };
+    let (arr, idx) = match at {
+        Some((arr, idx)) => (Some(arr), Some(idx)),
+        None => (None, None),
+    };
+    [arr, idx, Some(value)].into_iter().flatten()
+}
+
+/// Every direct expression of each statement of a body, in order.
 fn values(body: &[Stmt]) -> impl Iterator<Item = &Expr> {
-    body.iter().map(|stmt| match stmt {
-        Stmt::Define { value, .. }
-        | Stmt::Assign { value, .. }
-        | Stmt::Destructure { value, .. }
-        | Stmt::Expr(value) => value,
-    })
+    body.iter().flat_map(stmt_exprs)
 }
 
 pub(crate) fn walk<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
@@ -8732,10 +8742,12 @@ pub(crate) fn walk<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 /// each lambda in them, each before those inside it.
 pub(crate) fn statements(body: &[Stmt]) -> Vec<&Stmt> {
     fn collect<'a>(body: &'a [Stmt], out: &mut Vec<&'a Stmt>) {
-        for (stmt, value) in body.iter().zip(values(body)) {
+        for stmt in body {
             out.push(stmt);
             let mut found = Vec::new();
-            blocks(value, &mut found);
+            for value in stmt_exprs(stmt) {
+                blocks(value, &mut found);
+            }
             for block in found {
                 collect(block, out);
             }
@@ -8751,6 +8763,9 @@ pub(crate) fn statements(body: &[Stmt]) -> Vec<&Stmt> {
 pub(super) fn blocks<'a>(e: &'a Expr, out: &mut Vec<&'a [Stmt]>) {
     match e {
         Expr::Call(call) => {
+            if let Some(inner) = &call.through {
+                blocks(inner, out);
+            }
             for arg in &call.args {
                 blocks(&arg.value, out);
             }
