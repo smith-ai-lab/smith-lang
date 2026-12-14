@@ -212,11 +212,57 @@ impl Parser<'_> {
         }))
     }
 
-    /// Parses an operand, and a comparison of it with another if `==` or
-    /// `!=` follows. A comparison takes no other comparison as an operand
-    /// unless it is in parentheses.
+    /// Parses an operand, and a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`)
+    /// or pattern test (`is`) if one follows. A comparison takes no other
+    /// comparison as an operand unless it is in parentheses.
     pub(super) fn comparison(&mut self) -> Result<Expr, Error> {
         let left = self.range()?;
+        if self.tok() == &Tok::Keyword("is") {
+            let op_pos = self.pos();
+            self.bump();
+            self.skip_newlines();
+            let pattern = self.pattern()?;
+            if matches!(
+                self.tok(),
+                Tok::Punct("==" | "!=" | "<" | "<=" | ">" | ">=") | Tok::Keyword("is")
+            ) {
+                return Err(Error::new(
+                    self.pos(),
+                    "a comparison cannot compare what another comparison gives \
+                     unless one of them is in parentheses",
+                )
+                .with_fix("put the comparison that runs first in parentheses"));
+            }
+            let pos = left.pos();
+            let truth = |name: &str| {
+                vec![Stmt::Expr(Expr::Name {
+                    name: name.to_string(),
+                    pos: op_pos,
+                })]
+            };
+            return Ok(Expr::Match(Box::new(Match {
+                pos,
+                of: left,
+                arms: vec![
+                    Arm {
+                        pattern,
+                        body: truth("true"),
+                        end: op_pos,
+                    },
+                    Arm {
+                        pattern: Pattern::Bind {
+                            name: "_".to_string(),
+                            pos: op_pos,
+                            var: None,
+                        },
+                        body: truth("false"),
+                        end: op_pos,
+                    },
+                ],
+                form: Form::Is,
+                checked: None,
+            })));
+        }
         let op = match self.tok() {
             Tok::Punct(op @ ("==" | "!=" | "<" | "<=" | ">" | ">=")) => *op,
             _ => return Ok(left),
@@ -229,7 +275,10 @@ impl Parser<'_> {
         } else {
             self.range()?
         };
-        if let Tok::Punct("==" | "!=" | "<" | "<=" | ">" | ">=") = self.tok() {
+        if matches!(
+            self.tok(),
+            Tok::Punct("==" | "!=" | "<" | "<=" | ">" | ">=") | Tok::Keyword("is")
+        ) {
             return Err(Error::new(
                 self.pos(),
                 "a comparison cannot compare what another comparison gives \

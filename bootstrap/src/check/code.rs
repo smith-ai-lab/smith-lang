@@ -717,6 +717,7 @@ fn classify_expr(expr: &Expr, defs: &Defs, value_calls: &Set<usize>) -> (&'stati
                 Form::Match => "match",
                 Form::Try => return ("call", "try".to_string()),
                 Form::Fallback => return ("call", "??".to_string()),
+                Form::Is => return ("call", "is".to_string()),
             };
             ("match", label.to_string())
         }

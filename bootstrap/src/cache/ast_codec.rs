@@ -1128,6 +1128,7 @@ fn encode_match(w: &mut Encoder, m: &Match) {
         Form::Or => w.u8(5),
         Form::Try => w.u8(6),
         Form::Fallback => w.u8(7),
+        Form::Is => w.u8(8),
     }
     w.opt(&m.checked, |w, (s, p)| {
         w.str(s);
@@ -1148,6 +1149,7 @@ fn decode_match(r: &mut Decoder<'_>) -> Option<Match> {
         5 => Form::Or,
         6 => Form::Try,
         7 => Form::Fallback,
+        8 => Form::Is,
         _ => return None,
     };
     let checked = r.opt(|r| Some((r.string()?, r.pos()?)))?;

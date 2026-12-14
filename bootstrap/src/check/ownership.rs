@@ -2314,13 +2314,15 @@ impl<'a> Walk<'a> {
     }
 
     fn matching(&mut self, st: &mut State, m: &Match, flow: Flow) -> Eval {
-        let part = (self.types.get(&addr(&m.of))).is_some_and(|ty| {
-            let ty = ty.clone();
-            m.arms.iter().any(|arm| self.binds_part(&arm.pattern, &ty))
-        });
+        let part = !matches!(m.form, Form::Is)
+            && (self.types.get(&addr(&m.of))).is_some_and(|ty| {
+                let ty = ty.clone();
+                m.arms.iter().any(|arm| self.binds_part(&arm.pattern, &ty))
+            });
         // A name a pattern binds owns the part it is bound to, so a value
         // that is matched with one is given to the arms.
-        let binds = m.arms.iter().any(|arm| binds_name(&arm.pattern));
+        let binds =
+            !matches!(m.form, Form::Is) && m.arms.iter().any(|arm| binds_name(&arm.pattern));
         let scrutinee = if part {
             Flow::Bind
         } else if binds && self.place(&m.of).is_none() {
