@@ -12281,6 +12281,7 @@ impl<'a> Checker<'a> {
         if m.checked.is_some() {
             self.checkable(body, &m.of);
         }
+        let ok_formula = self.if_ok_formula(body, m, otherwise);
         let outer = body.names.len();
         let vars = body.vars.len();
         let proofs = body.proofs.len();
@@ -12338,11 +12339,13 @@ impl<'a> Checker<'a> {
         }
         self.settle(body, later, &mut first);
         self.join(body, outer, paths, &assigned, excluded);
-        match want {
+        let res_ty = match want {
             Want::Unused => Ty::Nothing,
             Want::Ty(t) if !t.unknown() => t.clone(),
             _ => first.unwrap_or(Ty::Nothing),
-        }
+        };
+        self.record_ok_match(body, m, &res_ty, ok_formula);
+        res_ty
     }
 
     /// Where a `check` held, the name it bound is a proof of what it tested.

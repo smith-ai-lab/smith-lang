@@ -19,6 +19,18 @@ pub const ONCE: &[Test] = &[
         "a_check_given_as_a_value_and_not_written_in_braces_is_refused_at_the_call",
         a_check_given_as_a_value_and_not_written_in_braces_is_refused_at_the_call,
     ),
+    (
+        "try_expect_establishes_arith_facts_for_comparisons_and_conjunctions",
+        try_expect_establishes_arith_facts_for_comparisons_and_conjunctions,
+    ),
+    (
+        "bare_expect_without_try_or_ok_match_does_not_establish_arith_facts",
+        bare_expect_without_try_or_ok_match_does_not_establish_arith_facts,
+    ),
+    (
+        "mutating_a_variable_after_try_expect_invalidates_its_arith_fact",
+        mutating_a_variable_after_try_expect_invalidates_its_arith_fact,
+    ),
 ];
 
 /// A value one side of a comparison holds, as the program writes it and as
@@ -236,4 +248,200 @@ fn a_check_given_as_a_value_and_not_written_in_braces_is_refused_at_the_call() {
         errors.iter().any(|e| e.message.contains("`expect`")),
         "{errors:?}"
     );
+}
+
+/// `try expect { P }` (and the `.ok` arm of `match` on `expect { P }`)
+/// establishes `P` as an `arith` fact for all comparison operators and
+/// `and`-conjunctions, so subsequent indexing and division need no `if` guard.
+fn try_expect_establishes_arith_facts_for_comparisons_and_conjunctions() {
+    let source = r#"use std.console (Console, print)
+use std.test (Failed, expect)
+
+fn check_eq(replies: List[str]) -> Result[(), Failed] {
+  try expect { replies.size == 2 }
+  discover = replies[0]
+  second = replies[1]
+  expect { discover != second }
+}
+
+fn check_ne(d: u64) -> Result[(), Failed] {
+  try expect { d != 0 }
+  q = 100 / d
+  expect { q == 20 }
+}
+
+fn check_lt(xs: List[Byte], i: u64) -> Result[(), Failed] {
+  try expect { i < xs.size }
+  v = xs[i]
+  expect { v == 7 }
+}
+
+fn check_le(xs: List[Byte]) -> Result[(), Failed] {
+  try expect { 2 <= xs.size }
+  v = xs[1]
+  expect { v == 7 }
+}
+
+fn check_gt(xs: List[Byte]) -> Result[(), Failed] {
+  try expect { xs.size > 1 }
+  v = xs[1]
+  expect { v == 7 }
+}
+
+fn check_ge(xs: List[Byte]) -> Result[(), Failed] {
+  try expect { xs.size >= 2 }
+  v = xs[1]
+  expect { v == 7 }
+}
+
+fn check_and(xs: List[Byte], i: u64, d: u64) -> Result[(), Failed] {
+  try expect { xs.size == 2 and i < xs.size and d != 0 }
+  a = xs[0]
+  b = xs[1]
+  c = xs[i]
+  q = 100 / d
+  expect { a == 3 and b == 7 and c == 7 and q == 20 }
+}
+
+fn check_match_ok(xs: List[Byte]) -> Result[(), Failed] {
+  match (expect { xs.size == 2 }) {
+    .ok(_) {
+      a = xs[0]
+      b = xs[1]
+      expect { a != b }
+    }
+    .err(e) { .err(e) }
+  }
+}
+
+fn check_bound_try(xs: List[Byte]) -> Result[(), Failed] {
+  r = expect { xs.size == 2 }
+  try r
+  a = xs[0]
+  b = xs[1]
+  expect { a != b }
+}
+
+fn run_all() -> Result[(), Failed] <Alloc> {
+  try check_eq(["a", "b"])
+  try check_ne(5)
+  try check_lt([3, 7], 1)
+  try check_le([3, 7])
+  try check_gt([3, 7])
+  try check_ge([3, 7])
+  try check_and([3, 7], 1, 5)
+  try check_match_ok([3, 7])
+  check_bound_try([3, 7])
+}
+
+fn main() <Console, Alloc> {
+  match run_all() {
+    .ok(_) { print("ok") }
+    .err(_) { print("err") }
+  }
+}
+"#;
+    let program = smith::lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
+    let program = smith::scalar::passes(&program);
+    let ran = smith::scalar::run(&program);
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "ok\n");
+}
+
+/// A bare `expect { P }` whose `Result` is discarded, bound without `try`,
+/// matched with a non-exiting `.err` arm, or held in a `mut` binding must not
+/// establish `P` as an `arith` fact.
+fn bare_expect_without_try_or_ok_match_does_not_establish_arith_facts() {
+    let cases = [
+        // Discarded result
+        r#"use std.test (Failed, expect)
+fn f(xs: List[Byte]) -> Byte {
+  _ = expect { xs.size == 2 }
+  xs[0]
+}
+fn main() { _ = f([]) }
+"#,
+        // Bound without try
+        r#"use std.test (Failed, expect)
+fn f(xs: List[Byte]) -> Result[Byte, Failed] {
+  r = expect { xs.size == 2 }
+  v = xs[0]
+  try r
+  .ok(v)
+}
+fn main() { _ = f([]) }
+"#,
+        // Non-exiting .err arm in match
+        r#"use std.test (Failed, expect)
+fn f(xs: List[Byte]) -> Byte {
+  match (expect { xs.size == 2 }) {
+    .ok(_) { }
+    .err(_) { }
+  }
+  xs[0]
+}
+fn main() { _ = f([]) }
+"#,
+        // Mutable binding overwritten with .ok(()) before try
+        r#"use std.test (Failed, expect)
+fn f(xs: List[Byte]) -> Result[Byte, Failed] {
+  mut r = expect { xs.size == 2 }
+  r = .ok(())
+  try r
+  .ok(xs[0])
+}
+fn main() { _ = f([]) }
+"#,
+    ];
+    for source in cases {
+        assert!(
+            smith::check(source.as_bytes()).is_err(),
+            "expected refusal for:\n{source}"
+        );
+    }
+}
+
+/// Mutating a `mut` variable mentioned in `expect { P }` invalidates stale
+/// `arith` facts both after `try expect` and between `expect` and `try`.
+fn mutating_a_variable_after_try_expect_invalidates_its_arith_fact() {
+    let cases = [
+        // List reassigned after try expect
+        r#"use std.test (Failed, expect)
+fn f(input: List[Byte]) -> Result[Byte, Failed] <Alloc> {
+  mut xs = input
+  try expect { xs.size == 2 }
+  _ = xs[0]
+  xs = []
+  .ok(xs[0])
+}
+fn main() <Alloc> { _ = f([1, 2]) }
+"#,
+        // Integer mut reassigned after try expect
+        r#"use std.test (Failed, expect)
+fn f(x: Byte, y: Byte) -> Result[Byte, Failed] {
+  mut n: Byte = x
+  try expect { n < 100 }
+  _ = n + 100
+  n = y
+  .ok(n + 100)
+}
+fn main() { _ = f(1, 200) }
+"#,
+        // List reassigned between expect and try
+        r#"use std.test (Failed, expect)
+fn f(input: List[Byte]) -> Result[Byte, Failed] <Alloc> {
+  mut xs = input
+  r = expect { xs.size == 2 }
+  xs = []
+  try r
+  .ok(xs[0])
+}
+fn main() <Alloc> { _ = f([1, 2]) }
+"#,
+    ];
+    for source in cases {
+        assert!(
+            smith::check(source.as_bytes()).is_err(),
+            "expected refusal for:\n{source}"
+        );
+    }
 }
