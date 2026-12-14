@@ -276,6 +276,8 @@ impl<
             let yes = asm.label();
             let done = asm.label();
             asm.reserve_stack(16);
+            asm.mov_w(X1, 0);
+            asm.store(Place::Frame(0), X1, 1);
             asm.stack_address(X1, 0);
             asm.mov_w(X2, 16);
             asm.call(GET_ENVIRONMENT_VARIABLE_A);
