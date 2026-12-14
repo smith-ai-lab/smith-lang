@@ -202,7 +202,11 @@ pub fn install_tasks(program: Program, roots: &[(usize, u64)]) -> Program {
                 Op::System {
                     call: System::Allocate | System::OwnedFreeze,
                     ..
-                } => !given[k][i.results[0].0] && !regioned[k].kept(i.results[0]),
+                } => {
+                    f.name != "<gpu_init>"
+                        && !given[k][i.results[0].0]
+                        && !regioned[k].kept(i.results[0])
+                }
                 Op::Call { function, .. } => {
                     uses[*function].results
                         && !polls[*function]
@@ -305,6 +309,9 @@ fn pooled_functions(program: &Program, tasks: bool) -> Vec<bool> {
         .functions
         .iter()
         .map(|f| {
+            if f.name == "<gpu_init>" {
+                return false;
+            }
             (f.blocks.iter().flat_map(|b| &b.instructions)).any(|i| {
                 matches!(
                     i.op,
@@ -1146,6 +1153,9 @@ fn needing_of(
     polls: &[bool],
     regions: bool,
 ) -> Uses {
+    if f.name == "<gpu_init>" {
+        return Uses::default();
+    }
     let mut now = Uses::default();
     for (k, at, i) in (f.blocks.iter().enumerate()).flat_map(|(k, b)| {
         b.instructions
