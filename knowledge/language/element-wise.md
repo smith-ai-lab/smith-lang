@@ -2,7 +2,7 @@
 type: specification
 title: Operators on arrays
 description: An operator on arrays means what it means in linear algebra, each result is a view, and arrays of different shapes are combined with a for.
-status: planned
+status: built
 ---
 
 # Operators on arrays
@@ -33,7 +33,7 @@ fn scaled(x: [3]f32, k: f32) -> [3]f32 { x * k }
 fn shrunk(x: [3]f32, k: f32) -> [3]f32 { x / k }
 ```
 
-`x * k` is `for i { x[i] * k }`.
+`x * k` is `for i { x[i] * k }`, and `k * x` is `for i { k * x[i] }`.
 
 ## Each result is a view
 
@@ -47,7 +47,7 @@ Two arrays have no `*`, `/`, or `^`. A product of elements is written with a `fo
 fn times(x: [3]f32, y: [3]f32) -> [3]f32 { x * y }
 ```
 
-This is refused, and the compiler does not build this refusal, so the page quotes no words. The product of two arrays in linear algebra is not one product of elements, so it is written as the `for` that says which elements meet.
+This is refused: "two arrays have no `*`". The product of two arrays in linear algebra is not one product of elements, so it is written as the `for` that says which elements meet.
 
 ```
 fn times(x: [3]f32, y: [3]f32) -> [3]f32 { for i { x[i] * y[i] } }
@@ -63,7 +63,7 @@ There is no broadcasting. Arrays of different shapes are combined with a `for`.
 fn shifted(w: [2, 3]f32, b: [2]f32) -> [2, 3]f32 { for i, j { w[i, j] + b[i] } }
 ```
 
-`w + b` is refused, since the shapes differ, and the compiler does not build this refusal either. A `for` says which element of `b` meets which element of `w`.
+`w + b` is refused: "`+` needs arrays of the same shape, and the sides are `[2, 3]f32` and `[2]f32`". A `for` says which element of `b` meets which element of `w`.
 
 ## Applying a function to each element
 

@@ -4008,6 +4008,910 @@ impl<'a> Lowering<'a> {
         }
         loaded
     }
+
+    /// Lowers element-wise array arithmetic (`a + b`, `a - b`, `-a`, `a * k`,
+    /// `k * a`, `a / k`) on CPU and inside `with device(gpu)` (MSL & SPIR-V).
+    pub(super) fn array_operation(
+        &mut self,
+        out: &mut Out<'a>,
+        expr: &'a Expr,
+        (op, left, right, op_pos): (ArithOp, &'a Expr, &'a Expr, Pos),
+        ty: Ty,
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let (_, size) = ty.elements().expect("checked");
+        if size == 0 {
+            return (ty.clone(), Vec::new());
+        }
+        let unary = crate::check::numbers_and_operators::is_negation(op, left, op_pos);
+        let float_bin = match op {
+            ArithOp::Add => form::FloatBinary::Add,
+            ArithOp::Sub => form::FloatBinary::Sub,
+            ArithOp::Mul => form::FloatBinary::Mul,
+            ArithOp::Div => form::FloatBinary::Div,
+            _ => unreachable!("checked"),
+        };
+
+        // Evaluate operands once on the host/device so nested expressions like
+        // `a + 0.5 * b` never double-evaluate in GPU/CPU fallback paths.
+        let (lhs_op, rhs_op) = if unary {
+            let r = self.eval_ew_operand(out, right, env);
+            (None, r)
+        } else {
+            let l = self.eval_ew_operand(out, left, env);
+            let r = self.eval_ew_operand(out, right, env);
+            (Some(l), r)
+        };
+
+        let saved_names_len = out.names().len();
+        let extracted_spec = if self.in_device > 0
+            && !self.in_comptime
+            && !self.in_gpu_kernel
+            && self.skip_for_addr != Some(addr(expr))
+        {
+            match self.extract_ew_arith_kernel(out, &ty, unary, float_bin, lhs_op.as_ref(), &rhs_op)
+            {
+                Ok(spec) => Some(spec),
+                Err(reason) => {
+                    self.errors.push(Error::new(
+                        expr.pos(),
+                        format!(
+                            "cannot compile element-wise array operation to GPU kernel: {reason}"
+                        ),
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(ref spec) = extracted_spec {
+            if let Some(kernels) = self.gpu_kernels.as_mut() {
+                kernels.push((spec.clone(), expr.pos()));
+            }
+            let result = self.dispatch_ew_gpu_or_cpu(out, expr, &ty, spec, |this, out, home| {
+                this.lower_ew_arith_cpu(
+                    out,
+                    &ty,
+                    Some(home),
+                    unary,
+                    float_bin,
+                    lhs_op.as_ref(),
+                    &rhs_op,
+                );
+            });
+            out.names_mut().truncate(saved_names_len);
+            return result;
+        }
+        out.names_mut().truncate(saved_names_len);
+
+        let vals =
+            self.lower_ew_arith_cpu(out, &ty, None, unary, float_bin, lhs_op.as_ref(), &rhs_op);
+        (ty, vals)
+    }
+
+    /// Lowers `map(f, v)` on CPU and inside `with device(gpu)` (MSL & SPIR-V).
+    pub(super) fn map_call(
+        &mut self,
+        out: &mut Out<'a>,
+        expr: &'a Expr,
+        call: &'a crate::parser::Call,
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let ty = self.typed.type_of(expr, env);
+        let (_, size) = ty.elements().expect("checked");
+        if size == 0 {
+            return (ty.clone(), Vec::new());
+        }
+        let fn_arg = &call.args[0].value;
+        let arr_arg = &call.args[1].value;
+        let callee = self.resolve_map_callee(out, call, fn_arg, env);
+        let arr_op = self.eval_ew_operand(out, arr_arg, env);
+
+        let saved_names_len = out.names().len();
+        let extracted_spec = if self.in_device > 0
+            && !self.in_comptime
+            && !self.in_gpu_kernel
+            && self.skip_for_addr != Some(addr(expr))
+        {
+            match self.extract_ew_map_kernel(out, &ty, &callee, &arr_op) {
+                Ok(spec) => Some(spec),
+                Err(reason) => {
+                    self.errors.push(Error::new(
+                        expr.pos(),
+                        format!("cannot compile `map` to GPU kernel: {reason}"),
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(ref spec) = extracted_spec {
+            if let Some(kernels) = self.gpu_kernels.as_mut() {
+                kernels.push((spec.clone(), expr.pos()));
+            }
+            let result = self.dispatch_ew_gpu_or_cpu(out, expr, &ty, spec, |this, out, home| {
+                this.lower_ew_map_cpu(out, &ty, Some(home), &callee, &arr_op);
+            });
+            out.names_mut().truncate(saved_names_len);
+            return result;
+        }
+        out.names_mut().truncate(saved_names_len);
+
+        let vals = self.lower_ew_map_cpu(out, &ty, None, &callee, &arr_op);
+        (ty, vals)
+    }
+
+    fn resolve_map_callee(
+        &mut self,
+        out: &mut Out<'a>,
+        call: &'a crate::parser::Call,
+        fn_arg: &'a Expr,
+        env: &[Ty],
+    ) -> Func<'a> {
+        if let Some(&f_idx) = self.typed.fn_values.get(&addr(fn_arg)) {
+            let args: Vec<Ty> = self
+                .typed
+                .type_args
+                .get(&addr(call))
+                .map(|a| a.iter().map(|t| t.subst(env)).collect())
+                .unwrap_or_default();
+            return Func::Named(Instance {
+                template: Template::Free(f_idx),
+                args,
+            });
+        }
+        match fn_arg {
+            Expr::Lambda(l) => Func::Lambda(l, out.at, env.to_vec()),
+            Expr::Name { name, .. } => {
+                if let Some(at) = out.find(name) {
+                    if let Some(func) = out.names()[at].func.clone() {
+                        return func;
+                    }
+                    if let Ty::Named(g) = out.names()[at].ty {
+                        return Func::Named(Instance {
+                            template: Template::Free(g),
+                            args: Vec::new(),
+                        });
+                    }
+                }
+                unreachable!("checked map callee")
+            }
+            _ => {
+                if let Ty::Named(g) = self.typed.type_of(fn_arg, env) {
+                    self.expr(out, fn_arg, env);
+                    return Func::Named(Instance {
+                        template: Template::Free(g),
+                        args: Vec::new(),
+                    });
+                }
+                unreachable!("checked map callee")
+            }
+        }
+    }
+
+    fn eval_ew_operand(&mut self, out: &mut Out<'a>, expr: &'a Expr, env: &[Ty]) -> EwOperand {
+        if let Expr::Name { name, .. } = expr
+            && let Some(at) = out.find(name)
+        {
+            let b = &out.names()[at];
+            let ty = b.ty.clone();
+            let home = b.home.clone();
+            let values = out.read(at);
+            return EwOperand {
+                name: Some(name.clone()),
+                ty,
+                values,
+                home,
+            };
+        }
+        let (ty, values) = self.expr(out, expr, env);
+        EwOperand {
+            name: None,
+            ty,
+            values,
+            home: None,
+        }
+    }
+
+    fn bind_ew_gpu_input(
+        &self,
+        out: &mut Out<'a>,
+        kout: &mut Out<'a>,
+        inputs: &mut Vec<BufferBinding>,
+        gid: form::Value,
+        op: &EwOperand,
+        temp_name: &str,
+    ) -> Result<form::Value, String> {
+        let binding_name = match &op.name {
+            Some(n) => n.clone(),
+            None => {
+                out.define(temp_name, op.ty.clone(), op.values.clone());
+                temp_name.to_string()
+            }
+        };
+        if let Some((in_elem, in_size)) = op.ty.elements() {
+            let Some(in_et) = self.gpu_element_type(in_elem) else {
+                let desc = self.typed.defs.describe(in_elem, &Scope::default());
+                return Err(format!("unsupported GPU array element type `{desc}`"));
+            };
+            let in_shape = match &op.ty {
+                Ty::Matrix(_, s) => s.iter().map(|&n| n as u32).collect(),
+                _ => vec![in_size as u32],
+            };
+            let binding = inputs.len() as u32;
+            inputs.push(BufferBinding {
+                binding,
+                name: binding_name,
+                element: in_et,
+                len: in_size as u32,
+                shape: in_shape,
+                writable: false,
+            });
+            let buf_addr = add_kernel_param(kout, form::Type::Address);
+            let place = kout.resize(false, gid, form::Bits::B64);
+            let stride = kout.int(form::Bits::B64, i128::from(in_et.byte_stride()));
+            let offset = kout.binary(form::Binary::Mul, place, stride);
+            let elem_addr = kout.binary(form::Binary::Add, buf_addr, offset);
+            let loaded = kout.emit(
+                form::Op::Load {
+                    ty: in_et.scalar_type(),
+                    address: elem_addr,
+                },
+                vec![in_et.scalar_type()],
+            )[0];
+            Ok(self.narrow_gpu_loaded_scalar(kout, in_elem, loaded))
+        } else {
+            let Some(in_et) = self.gpu_element_type(&op.ty) else {
+                let desc = self.typed.defs.describe(&op.ty, &Scope::default());
+                return Err(format!("unsupported GPU scalar type `{desc}`"));
+            };
+            let binding = inputs.len() as u32;
+            inputs.push(BufferBinding {
+                binding,
+                name: binding_name,
+                element: in_et,
+                len: 1,
+                shape: vec![1],
+                writable: false,
+            });
+            let buf_addr = add_kernel_param(kout, form::Type::Address);
+            let loaded = kout.emit(
+                form::Op::Load {
+                    ty: in_et.scalar_type(),
+                    address: buf_addr,
+                },
+                vec![in_et.scalar_type()],
+            )[0];
+            Ok(self.narrow_gpu_loaded_scalar(kout, &op.ty, loaded))
+        }
+    }
+
+    fn extract_ew_arith_kernel(
+        &mut self,
+        out: &mut Out<'a>,
+        ty: &Ty,
+        unary: bool,
+        float_bin: form::FloatBinary,
+        lhs: Option<&EwOperand>,
+        rhs: &EwOperand,
+    ) -> Result<KernelSpec, String> {
+        let (element, total) = ty.elements().expect("checked");
+        let Some(out_et) = self.gpu_element_type(element) else {
+            let desc = self.typed.defs.describe(element, &Scope::default());
+            return Err(format!("unsupported GPU element type `{desc}`"));
+        };
+        let shape: Vec<u32> = match ty {
+            Ty::Matrix(_, s) => s.iter().map(|&n| n as u32).collect(),
+            _ => vec![total as u32],
+        };
+
+        let mut kout = Out::new();
+        kout.place = out.place;
+        kout.written = out.written;
+        let gid = add_kernel_param(&mut kout, form::Type::Int(form::Bits::B32));
+        let mut inputs = Vec::new();
+
+        let res = if unary {
+            let r_val =
+                self.bind_ew_gpu_input(out, &mut kout, &mut inputs, gid, rhs, "__ew_rhs")?;
+            kout.float_negate(r_val)
+        } else {
+            let l_op = lhs.expect("binary op has lhs");
+            let l_val =
+                self.bind_ew_gpu_input(out, &mut kout, &mut inputs, gid, l_op, "__ew_lhs")?;
+            let r_val =
+                self.bind_ew_gpu_input(out, &mut kout, &mut inputs, gid, rhs, "__ew_rhs")?;
+            kout.float_binary(float_bin, l_val, r_val)
+        };
+        kout.blocks[kout.current].end = form::End::Return(vec![res]);
+
+        let out_binding = inputs.len() as u32;
+        let output = BufferBinding {
+            binding: out_binding,
+            name: "out".to_string(),
+            element: out_et,
+            len: total as u32,
+            shape: shape.clone(),
+            writable: true,
+        };
+        let kernel_index = self.gpu_kernels.as_ref().map_or(0, Vec::len);
+        let name = format!("gpu_ew_{kernel_index}");
+        let body_fn = form::Function {
+            types: kout.types,
+            results: vec![out_et.scalar_type()],
+            blocks: kout.blocks,
+            cold: false,
+            name: name.clone(),
+        };
+        Ok(KernelSpec {
+            name,
+            shape,
+            total_elements: total as u32,
+            local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
+            inputs,
+            output,
+            reduction: ReductionKind::None,
+            gemm: None,
+            body: body_fn,
+        })
+    }
+
+    fn extract_ew_map_kernel(
+        &mut self,
+        out: &mut Out<'a>,
+        ty: &Ty,
+        callee: &Func<'a>,
+        arr: &EwOperand,
+    ) -> Result<KernelSpec, String> {
+        let (out_elem, total) = ty.elements().expect("checked");
+        let (in_elem, _) = arr.ty.elements().expect("checked");
+        let Some(out_et) = self.gpu_element_type(out_elem) else {
+            let desc = self.typed.defs.describe(out_elem, &Scope::default());
+            return Err(format!("unsupported GPU element type `{desc}`"));
+        };
+        let shape: Vec<u32> = match ty {
+            Ty::Matrix(_, s) => s.iter().map(|&n| n as u32).collect(),
+            _ => vec![total as u32],
+        };
+
+        let mut kout = Out::new();
+        kout.place = out.place;
+        kout.written = out.written;
+        let gid = add_kernel_param(&mut kout, form::Type::Int(form::Bits::B32));
+        let mut inputs = Vec::new();
+        let elem_val =
+            self.bind_ew_gpu_input(out, &mut kout, &mut inputs, gid, arr, "__ew_map_in")?;
+
+        let saved_kernels = self.gpu_kernels.take();
+        let prev_in_gpu_kernel = self.in_gpu_kernel;
+        self.in_gpu_kernel = true;
+        let res_vals = match callee {
+            Func::Named(instance) => {
+                let prepared = self.copy_for(&mut kout, instance);
+                self.finish_call(&mut kout, prepared, vec![elem_val], out_elem)
+            }
+            Func::Lambda(lambda, _, lenv) => {
+                let param_name = &lambda.params[0].0;
+                // Bind any free variables captured by the lambda from `out`.
+                let mut referenced: HashSet<String> = used_names(&lambda.body)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+                referenced.remove(param_name);
+                let mut seen = HashSet::new();
+                let mut captured: Vec<Bound<'a>> = Vec::new();
+                for b in out.frames[out.at].iter().rev() {
+                    if referenced.contains(&b.name) && seen.insert(b.name.clone()) {
+                        captured.push(b.clone());
+                    }
+                }
+                captured.reverse();
+                for b in captured {
+                    if let Some(in_et) = self.gpu_element_type(&b.ty) {
+                        let binding = inputs.len() as u32;
+                        inputs.push(BufferBinding {
+                            binding,
+                            name: b.name.clone(),
+                            element: in_et,
+                            len: 1,
+                            shape: vec![1],
+                            writable: false,
+                        });
+                        let buf_addr = add_kernel_param(&mut kout, form::Type::Address);
+                        let loaded = kout.emit(
+                            form::Op::Load {
+                                ty: in_et.scalar_type(),
+                                address: buf_addr,
+                            },
+                            vec![in_et.scalar_type()],
+                        )[0];
+                        let val = self.narrow_gpu_loaded_scalar(&mut kout, &b.ty, loaded);
+                        kout.define(&b.name, b.ty.clone(), vec![val]);
+                    } else {
+                        self.in_gpu_kernel = prev_in_gpu_kernel;
+                        self.gpu_kernels = saved_kernels;
+                        let desc = self.typed.defs.describe(&b.ty, &Scope::default());
+                        return Err(format!(
+                            "captured variable `{}` has unsupported GPU type `{desc}`",
+                            b.name
+                        ));
+                    }
+                }
+                kout.define(param_name, in_elem.clone(), vec![elem_val]);
+                let gives = self.block(&mut kout, &lambda.body, lenv);
+                if let Some(Stmt::Expr(last_expr)) = lambda.body.last() {
+                    let given = self.typed.type_of(last_expr, lenv);
+                    self.held_as(&mut kout, &given, out_elem, gives)
+                } else {
+                    gives
+                }
+            }
+            Func::Each(..) => unreachable!("checked map callee"),
+        };
+        self.in_gpu_kernel = prev_in_gpu_kernel;
+        self.gpu_kernels = saved_kernels;
+
+        if res_vals.len() != 1 {
+            return Err(format!(
+                "GPU `map` kernel must produce a single scalar value, got {}",
+                res_vals.len()
+            ));
+        }
+        kout.blocks[kout.current].end = form::End::Return(res_vals);
+
+        let out_binding = inputs.len() as u32;
+        let output = BufferBinding {
+            binding: out_binding,
+            name: "out".to_string(),
+            element: out_et,
+            len: total as u32,
+            shape: shape.clone(),
+            writable: true,
+        };
+        let kernel_index = self.gpu_kernels.as_ref().map_or(0, Vec::len);
+        let name = format!("gpu_map_{kernel_index}");
+        let body_fn = form::Function {
+            types: kout.types,
+            results: vec![out_et.scalar_type()],
+            blocks: kout.blocks,
+            cold: false,
+            name: name.clone(),
+        };
+        Ok(KernelSpec {
+            name,
+            shape,
+            total_elements: total as u32,
+            local_size: [DEFAULT_LOCAL_SIZE, 1, 1],
+            inputs,
+            output,
+            reduction: ReductionKind::None,
+            gemm: None,
+            body: body_fn,
+        })
+    }
+
+    fn dispatch_ew_gpu_or_cpu<F>(
+        &mut self,
+        out: &mut Out<'a>,
+        expr: &'a Expr,
+        ty: &Ty,
+        spec: &KernelSpec,
+        lower_cpu: F,
+    ) -> (Ty, Vec<form::Value>)
+    where
+        F: FnOnce(&mut Self, &mut Out<'a>, &Home),
+    {
+        let (element, size) = ty.elements().expect("checked");
+        let boxed = self.is_boxed_array(ty);
+        let home = if boxed {
+            let (frame, scalars, stride) = self.alloc_boxed_array(out, element, size);
+            Home {
+                frame,
+                scalars,
+                stride,
+                size,
+            }
+        } else {
+            let kinds = self.scalars(element);
+            let (places, stride) = form::element(&kinds);
+            let frame = out.emit(
+                form::Op::Frame {
+                    bytes: size * stride,
+                },
+                vec![form::Type::Address],
+            )[0];
+            Home {
+                frame,
+                scalars: kinds.into_iter().zip(places).collect(),
+                stride,
+                size,
+            }
+        };
+
+        let bindings_res = self.build_gpu_bindings(out, spec);
+        let (bindings_ptr, binding_count) = match bindings_res {
+            Ok(b) => b,
+            Err(reason) => {
+                self.errors.push(Error::new(
+                    expr.pos(),
+                    format!("cannot bind GPU kernel inputs: {reason}"),
+                ));
+                lower_cpu(self, out, &home);
+                return (
+                    ty.clone(),
+                    if boxed {
+                        vec![home.frame]
+                    } else {
+                        out.load_array(&home)
+                    },
+                );
+            }
+        };
+        let (kernel_id, datum_idx) = self.embed_gpu_kernel_blob(spec, expr.pos());
+        let elem_stride = u64::from(spec.output.element.byte_stride());
+        let out_bytes = u64::from(spec.output.len) * elem_stride;
+        let kid = out.int(form::Bits::B32, i128::from(kernel_id));
+        let blob_addr = out.constant(form::Constant::Data(datum_idx), form::Type::Address);
+        let bcount = out.int(form::Bits::B64, i128::from(binding_count));
+        let omode = out.int(form::Bits::B32, i128::from(OUT_INLINE));
+        let obytes = out.int(form::Bits::B64, i128::from(out_bytes));
+        let res = self.call_runtime(
+            out,
+            Runtime::GpuDispatch,
+            vec![
+                kid,
+                blob_addr,
+                bindings_ptr,
+                bcount,
+                omode,
+                home.frame,
+                obytes,
+            ],
+            vec![
+                form::Type::Int(form::Bits::B8),
+                form::Type::Int(form::Bits::B64),
+            ],
+        );
+        let ok = res[0];
+        let cpu_blk = out.new_block();
+        let done_blk = out.new_block();
+        out.switch_to(ok, vec![cpu_blk, done_blk]);
+
+        out.current = cpu_blk;
+        let saved_in_device = self.in_device;
+        let saved_in_f16 = self.in_f16_device;
+        let saved_kernels = self.gpu_kernels.take();
+        self.in_device = 0;
+        self.in_f16_device = 0;
+        lower_cpu(self, out, &home);
+        self.in_device = saved_in_device;
+        self.in_f16_device = saved_in_f16;
+        self.gpu_kernels = saved_kernels;
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: done_blk,
+            args: Vec::new(),
+        });
+        out.current = done_blk;
+        (
+            ty.clone(),
+            if boxed {
+                vec![home.frame]
+            } else {
+                out.load_array(&home)
+            },
+        )
+    }
+
+    fn operand_frame_ptr(
+        &mut self,
+        out: &mut Out<'a>,
+        op: &EwOperand,
+    ) -> (form::Value, Vec<(form::Type, u64)>, u64) {
+        let (elem, size) = op.ty.elements().expect("array operand");
+        if let Some(ref home) = op.home {
+            return (home.frame, home.scalars.clone(), home.stride);
+        }
+        let kinds = self.scalars(elem);
+        let (places, stride) = form::element(&kinds);
+        let scalars: Vec<(form::Type, u64)> = kinds.into_iter().zip(places).collect();
+        if self.is_boxed_array(&op.ty) {
+            return (op.values[0], scalars, stride);
+        }
+        let (frame, _, _) = self.written_to_frame(out, elem, size, &op.values);
+        (frame, scalars, stride)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_ew_arith_cpu(
+        &mut self,
+        out: &mut Out<'a>,
+        ty: &Ty,
+        target_home: Option<&Home>,
+        unary: bool,
+        float_bin: form::FloatBinary,
+        lhs: Option<&EwOperand>,
+        rhs: &EwOperand,
+    ) -> Vec<form::Value> {
+        let (element, size) = ty.elements().expect("checked");
+        let boxed = self.is_boxed_array(ty);
+
+        // Fast path for unboxed small arrays when not writing into a GPU fallback frame.
+        if !boxed && target_home.is_none() {
+            let mut results = Vec::with_capacity(size as usize);
+            if unary {
+                for i in 0..size as usize {
+                    results.push(out.float_negate(rhs.values[i]));
+                }
+            } else {
+                let l = lhs.expect("binary op has lhs");
+                let l_is_arr = l.ty.elements().is_some();
+                let r_is_arr = rhs.ty.elements().is_some();
+                for i in 0..size as usize {
+                    let lv = if l_is_arr { l.values[i] } else { l.values[0] };
+                    let rv = if r_is_arr {
+                        rhs.values[i]
+                    } else {
+                        rhs.values[0]
+                    };
+                    results.push(out.float_binary(float_bin, lv, rv));
+                }
+            }
+            return results;
+        }
+
+        let owned_home;
+        let home = match target_home {
+            Some(h) => h,
+            None => {
+                let (frame, scalars, stride) = self.alloc_boxed_array(out, element, size);
+                owned_home = Home {
+                    frame,
+                    scalars,
+                    stride,
+                    size,
+                };
+                &owned_home
+            }
+        };
+
+        let l_src = lhs.map(|l| {
+            if l.ty.elements().is_some() {
+                Ok(self.operand_frame_ptr(out, l))
+            } else {
+                Err(l.values[0])
+            }
+        });
+        let r_src = if rhs.ty.elements().is_some() {
+            Ok(self.operand_frame_ptr(out, rhs))
+        } else {
+            Err(rhs.values[0])
+        };
+
+        let start = out.int(form::Bits::B64, 0);
+        let limit = out.int(form::Bits::B64, i128::from(size));
+        let head = out.new_block();
+        let idx = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[head].params = vec![idx];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![start],
+        });
+
+        out.current = head;
+        let cond = out.compare(form::Compare::LessU, idx, limit);
+        let body_blk = out.new_block();
+        let exit_blk = out.new_block();
+        out.blocks[head].end = form::End::Switch {
+            on: cond,
+            jumps: vec![
+                form::Jump {
+                    block: exit_blk,
+                    args: Vec::new(),
+                },
+                form::Jump {
+                    block: body_blk,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = body_blk;
+        let load_elem =
+            |out: &mut Out<'a>,
+             (ptr, scalars, stride): &(form::Value, Vec<(form::Type, u64)>, u64)| {
+                let stride_v = out.int(form::Bits::B64, i128::from(*stride));
+                let off = out.binary(form::Binary::Mul, idx, stride_v);
+                let addr = out.binary(form::Binary::Add, *ptr, off);
+                let (sty, place) = scalars[0];
+                let at = out.moved(addr, place);
+                out.emit(
+                    form::Op::Load {
+                        ty: sty,
+                        address: at,
+                    },
+                    vec![sty],
+                )[0]
+            };
+        let rv = match &r_src {
+            Ok(src) => load_elem(out, src),
+            Err(v) => *v,
+        };
+        let val = if unary {
+            out.float_negate(rv)
+        } else {
+            let lv = match l_src.as_ref().expect("binary op has lhs") {
+                Ok(src) => load_elem(out, src),
+                Err(v) => *v,
+            };
+            out.float_binary(float_bin, lv, rv)
+        };
+        let dst_stride = out.int(form::Bits::B64, i128::from(home.stride));
+        let dst_off = out.binary(form::Binary::Mul, idx, dst_stride);
+        let dst_addr = out.binary(form::Binary::Add, home.frame, dst_off);
+        let (dst_ty, dst_place) = home.scalars[0];
+        let to = out.moved(dst_addr, dst_place);
+        out.emit(
+            form::Op::Store {
+                ty: dst_ty,
+                address: to,
+                value: val,
+            },
+            Vec::new(),
+        );
+        let one = out.int(form::Bits::B64, 1);
+        let next = out.binary(form::Binary::Add, idx, one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![next],
+        });
+
+        out.current = exit_blk;
+        if boxed {
+            vec![home.frame]
+        } else {
+            out.load_array(home)
+        }
+    }
+
+    fn lower_ew_map_cpu(
+        &mut self,
+        out: &mut Out<'a>,
+        ty: &Ty,
+        target_home: Option<&Home>,
+        callee: &Func<'a>,
+        arr: &EwOperand,
+    ) -> Vec<form::Value> {
+        let (out_elem, size) = ty.elements().expect("checked");
+        let (in_elem, _) = arr.ty.elements().expect("checked");
+        let boxed = self.is_boxed_array(ty);
+
+        let owned_home;
+        let home = match target_home {
+            Some(h) => h,
+            None => {
+                if boxed {
+                    let (frame, scalars, stride) = self.alloc_boxed_array(out, out_elem, size);
+                    owned_home = Home {
+                        frame,
+                        scalars,
+                        stride,
+                        size,
+                    };
+                } else {
+                    let kinds = self.scalars(out_elem);
+                    let (places, stride) = form::element(&kinds);
+                    let frame = out.emit(
+                        form::Op::Frame {
+                            bytes: size * stride,
+                        },
+                        vec![form::Type::Address],
+                    )[0];
+                    owned_home = Home {
+                        frame,
+                        scalars: kinds.into_iter().zip(places).collect(),
+                        stride,
+                        size,
+                    };
+                }
+                &owned_home
+            }
+        };
+
+        let (src_ptr, src_scalars, src_stride) = self.operand_frame_ptr(out, arr);
+
+        let start = out.int(form::Bits::B64, 0);
+        let limit = out.int(form::Bits::B64, i128::from(size));
+        let head = out.new_block();
+        let idx = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[head].params = vec![idx];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![start],
+        });
+
+        out.current = head;
+        let cond = out.compare(form::Compare::LessU, idx, limit);
+        let body_blk = out.new_block();
+        let exit_blk = out.new_block();
+        out.blocks[head].end = form::End::Switch {
+            on: cond,
+            jumps: vec![
+                form::Jump {
+                    block: exit_blk,
+                    args: Vec::new(),
+                },
+                form::Jump {
+                    block: body_blk,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = body_blk;
+        let s_stride = out.int(form::Bits::B64, i128::from(src_stride));
+        let s_off = out.binary(form::Binary::Mul, idx, s_stride);
+        let s_addr = out.binary(form::Binary::Add, src_ptr, s_off);
+        let elem_vals = self.load(out, s_addr, &src_scalars);
+
+        let res_vals = match callee {
+            Func::Named(instance) => {
+                let prepared = self.copy_for(out, instance);
+                self.finish_call(out, prepared, elem_vals, out_elem)
+            }
+            Func::Lambda(lambda, _, lenv) => {
+                let saved_len = out.names().len();
+                out.define(&lambda.params[0].0, in_elem.clone(), elem_vals);
+                let gives = self.block(out, &lambda.body, lenv);
+                out.names_mut().truncate(saved_len);
+                if let Some(Stmt::Expr(last_expr)) = lambda.body.last() {
+                    let given = self.typed.type_of(last_expr, lenv);
+                    self.held_as(out, &given, out_elem, gives)
+                } else {
+                    gives
+                }
+            }
+            Func::Each(..) => unreachable!("checked map callee"),
+        };
+
+        let dst_stride = out.int(form::Bits::B64, i128::from(home.stride));
+        let dst_off = out.binary(form::Binary::Mul, idx, dst_stride);
+        let dst_addr = out.binary(form::Binary::Add, home.frame, dst_off);
+        for (&v, &(sty, place)) in res_vals.iter().zip(&home.scalars) {
+            let to = out.moved(dst_addr, place);
+            out.emit(
+                form::Op::Store {
+                    ty: sty,
+                    address: to,
+                    value: v,
+                },
+                Vec::new(),
+            );
+        }
+        let one = out.int(form::Bits::B64, 1);
+        let next = out.binary(form::Binary::Add, idx, one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![next],
+        });
+
+        out.current = exit_blk;
+        if boxed {
+            vec![home.frame]
+        } else {
+            out.load_array(home)
+        }
+    }
+}
+
+struct EwOperand {
+    name: Option<String>,
+    ty: Ty,
+    values: Vec<form::Value>,
+    home: Option<Home>,
 }
 
 /// Extracts a field-access chain rooted at a local variable name, e.g.

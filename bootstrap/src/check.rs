@@ -6138,7 +6138,7 @@ fn not_defined(module: &str, kind: Kind, name: &str) -> ! {
 /// the prelude does not hold is imported from: the module that exports it or
 /// the one that holds an effect the compiler builds.
 fn std_home(name: &str) -> Option<&'static str> {
-    if PRELUDE_LISTED.contains(&name) || for_arrays::is_reduction_name(name) {
+    if PRELUDE_LISTED.contains(&name) || for_arrays::is_reduction_name(name) || name == "map" {
         return None;
     }
     library_export_home(name)
@@ -8958,6 +8958,8 @@ enum Callee {
     Float,
     /// `sum(a)` or `mean(a)` on a float array.
     Reduction,
+    /// `map(f, v)` on a fixed-size array or matrix.
+    Map,
     /// The name of an effect, called with a lambda for each operation and the
     /// body to run with them in force: the effect, by its place among the
     /// file's.
@@ -9320,7 +9322,10 @@ impl<'a> Typed<'a> {
     ) -> Result<Option<(Instance, Ty)>, (usize, usize)> {
         let defs = self.defs;
         let gives = self.type_of(expr, env);
-        if matches!(gives, Ty::Int(_) | Ty::Float(_) | Ty::Flex(_) | Ty::Unknown) {
+        if matches!(
+            gives,
+            Ty::Int(_) | Ty::Float(_) | Ty::Flex(_) | Ty::Array(..) | Ty::Matrix(..) | Ty::Unknown
+        ) {
             return Ok(None);
         }
         let (k, name) = match op {
@@ -9614,6 +9619,9 @@ impl<'a> Typed<'a> {
                 if for_arrays::is_reduction_call(defs, call) {
                     return Callee::Reduction;
                 }
+                if for_arrays::is_map_call(defs, call) {
+                    return Callee::Map;
+                }
                 let by_type = self.named_calls.get(&addr(call)).copied();
                 if let Some(f) = by_type.or_else(|| defs.function(call.name_pos, name)) {
                     return run(f);
@@ -9720,6 +9728,7 @@ impl<'a> Typed<'a> {
             | Callee::Unknown
             | Callee::Float
             | Callee::Reduction
+            | Callee::Map
             | Callee::Narrow(_) => Vec::new(),
         }
     }

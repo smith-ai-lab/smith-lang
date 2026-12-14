@@ -1053,6 +1053,51 @@ fn bind_const_typed(
   }
 }
 
+// Reads an element of an array `SymVal` at loop indices `idx_codes` (or
+// unwraps a scalar `SymVal`) inside a symbolic `for` body tape, recording an
+// `.index_read` op if the array has an active tensor slot.
+// `const_is_arr` says whether a `.const_val` operand is an array (so it must be
+// indexed) rather than a scalar.
+fn sym_elem_in_for(
+  sym: SymVal,
+  idx_codes: List[Code[()]],
+  elem_kind: str,
+  const_is_arr: bool,
+  body_tape: mut Tape,
+  st: mut AdState,
+  ctx: Code[()],
+) -> (Option[Nat], Code[()]) {
+  match sym {
+    .tensor((arr_slot, _, _, _, arr_code)) {
+      indexed = __code_index(arr_code, clone_code_list(idx_codes))
+      match arr_slot {
+        .none { (.none, indexed) }
+        .some(s_arr) {
+          s_el = alloc_scalar_slot(elem_kind, mut body_tape, mut st, ctx)
+          push(mut body_tape.ops, .index_read((s_el, s_arr, clone_code_list(idx_codes))))
+          (.some(s_el), indexed)
+        }
+      }
+    }
+    .array_val((_, _)) {
+      arr_code = sym_to_code(sym, 64)
+      indexed = __code_index(arr_code, clone_code_list(idx_codes))
+      (.none, indexed)
+    }
+    .const_val(c) {
+      if const_is_arr {
+        (.none, __code_index(c, clone_code_list(idx_codes)))
+      } else {
+        (.none, normalize_float_zero(c))
+      }
+    }
+    other {
+      (s, _, c) = as_scalar(other, ctx)
+      (s, normalize_float_zero(c))
+    }
+  }
+}
+
 // Forward-pass symbolic evaluation of a checked core term, recording
 // differentiable scalar and tensor operations onto `tape`.
 fn diff_expr(
@@ -1483,7 +1528,95 @@ fn diff_expr(
     if label == "+" or label == "-" or label == "*" or label == "/" {
       args = __code_args(expr)
       if args.size == 2 {
-        expr_ty_kind = __code_type_kind(__code_type(expr))
+        expr_ty = __code_type(expr)
+        expr_ty_kind = __code_type_kind(expr_ty)
+        if expr_ty_kind == "array" or expr_ty_kind == "matrix" {
+          dims = __code_type_dims(expr_ty)
+          elem_ty = __code_type_elem(expr_ty)
+          elem_kind = __code_type_kind(elem_ty)
+          if dims.size >= 1 and (elem_kind == "f32" or elem_kind == "f64") {
+            is_unary_neg = label == "-" and __code_kind(args[0]) == "literal" and __code_label(args[0]) == "0"
+
+            rhs_sym = diff_expr(args[1], env, in_for, mut tape, mut st, fuel - 1)
+            lhs_sym: SymVal = if is_unary_neg {
+              .scalar((.none, elem_kind, __code_lit_float("0.0")))
+            } else {
+              res = diff_expr(args[0], env, in_for, mut tape, mut st, fuel - 1)
+              res
+            }
+
+            mut fresh_idxs: List[str] = []
+            mut idx_codes: List[Code[()]] = []
+            loop _ in 0..dims.size {
+              fname = fresh_idx(mut st, expr)
+              push(mut fresh_idxs, fname)
+              push(mut idx_codes, __code_var(fname))
+            }
+
+            both_arr_op = (label == "+" or label == "-") and not is_unary_neg
+            lhs_active = sym_has_active_slot(lhs_sym, expr, 64)
+            rhs_active = sym_has_active_slot(rhs_sym, expr, 64)
+            if not lhs_active and not rhs_active {
+              return .const_val(__code_subst(expr, env_to_subst(env, expr)))
+            }
+            // For `+`/`-` (non-unary), both sides are arrays. For unary `-`,
+            // left is scalar 0.0 and right is array. For `/`, left is always
+            // array and right is scalar. For `*`, one side is array and the
+            // other is scalar, so a `.const_val` is an array iff the active
+            // side is scalar (or wait: check `__code_type_kind` on non-colliding
+            // right side, and for left side if right is not array).
+            lhs_const_is_arr = both_arr_op or label == "/" or (label == "*" and not rhs_active)
+            rhs_const_is_arr = both_arr_op or is_unary_neg or (label == "*" and not lhs_active)
+
+            mut body_tape = Tape(local_slots: [], bindings: [], ops: [])
+            lhs_pair = sym_elem_in_for(lhs_sym, idx_codes, elem_kind, lhs_const_is_arr, mut body_tape, mut st, expr)
+            (sa, ca) = lhs_pair
+            rhs_pair = sym_elem_in_for(rhs_sym, idx_codes, elem_kind, rhs_const_is_arr, mut body_tape, mut st, expr)
+            (sb, cb) = rhs_pair
+
+            val_expr = __code_binop(label, ca, cb)
+            both_const = match (sa, sb) {
+              (.none, .none) { true }
+              _ { false }
+            }
+            out_pair: (Option[Nat], Code[()]) = if both_const {
+              (.none, val_expr)
+            } else {
+              slot = alloc_scalar_slot(elem_kind, mut body_tape, mut st, expr)
+              vname = fresh_tmp(mut st, expr)
+              push(mut body_tape.bindings, .single((vname, val_expr)))
+              vref = __code_var(vname)
+              if label == "+" {
+                push(mut body_tape.ops, .add((slot, sa, sb)))
+              } else if label == "-" {
+                push(mut body_tape.ops, .sub((slot, sa, sb)))
+              } else if label == "*" {
+                push(mut body_tape.ops, .mul((slot, sa, sb, ca, cb)))
+              } else {
+                push(mut body_tape.ops, .div((slot, sa, sb, ca, cb)))
+              }
+              (.some(slot), vref)
+            }
+            (out_slot, out_code) = out_pair
+
+            fwd_body = wrap_bindings(body_tape.bindings, out_code)
+            fwd_for = __code_for(fresh_idxs, fwd_body)
+            arr_name = fresh_tmp(mut st, expr)
+            push(mut tape.bindings, .typed((arr_name, expr_ty, fwd_for)))
+            arr_ref = __code_var(arr_name)
+            return match out_slot {
+              .none { .tensor((.none, expr_ty, dims, elem_kind, arr_ref)) }
+              .some(_) {
+                body_tid = st.sub_tapes.size
+                push(mut st.sub_tapes, take body_tape)
+                s_out = alloc_tensor_slot(expr_ty, dims, elem_kind, mut tape, mut st, expr)
+                push(mut tape.ops, .for_tensor((s_out, clone_nat_list(dims), fresh_idxs, body_tid, out_slot)))
+                .tensor((.some(s_out), expr_ty, dims, elem_kind, arr_ref))
+              }
+            }
+          }
+          return .const_val(__code_subst(expr, env_to_subst(env, expr)))
+        }
         is_float_op = expr_ty_kind == "f32" or expr_ty_kind == "f64"
         if not is_float_op {
           return .const_val(__code_subst(expr, env_to_subst(env, expr)))

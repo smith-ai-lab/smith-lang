@@ -44,7 +44,7 @@ pub fn patch_features_batch(frames: [2, 16, 16]f32) -> [2, 4]f32 {
 pub fn encode_frame(enc: Encoder, frame: [16, 16]f32) -> [2]f32 {
   feats = patch_features(frame)
   h0 = linear(enc.stem, feats)
-  for d { silu(h0[d]) }
+  map(silu, h0)
 }
 
 // Encodes pre-extracted patch features `[2, 4]f32` into `[2, 2]f32` continuous latents.
