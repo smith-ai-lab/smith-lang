@@ -72,6 +72,9 @@ pub fn unroll_in_program(f: &Function, program: &Program) -> Option<Function> {
 }
 
 fn unroll_with_allocs(f: &Function, alloc_fns: &[usize]) -> Option<Function> {
+    if f.name == "<gemm_f32_rows>" {
+        return Some(super::parallel::build_gemm_f32_rows_simd());
+    }
     if f.blocks.len() <= 1 {
         return None;
     }
@@ -776,6 +779,12 @@ fn try_vectorize_or_unroll_single_block(
     ctx: &mut UnrollCtx,
 ) -> bool {
     if try_vectorize_f32_saxpy(f, header, loop_idx, ctx) {
+        return true;
+    }
+    if try_vectorize_f32_elementwise(f, header, loop_idx, ctx) {
+        return true;
+    }
+    if try_vectorize_f32_reduction(f, header, loop_idx, ctx) {
         return true;
     }
 
@@ -1593,6 +1602,1383 @@ fn try_vectorize_f32_saxpy(
     true
 }
 
+/// Shared pure `f32` expression DAG node used by both elementwise and
+/// reduction 4-wide SIMD vectorizers.
+#[derive(Clone, Copy)]
+enum F32DagOp {
+    Load(SaxpyAddr),
+    Invariant(Value),
+    FloatConst(u64),
+    Binary(FloatBinary, usize, usize),
+    Fused(Fused, usize, usize, usize),
+}
+
+/// Matches a stride-4 `f32` element address inside `header`.
+#[allow(clippy::too_many_arguments)]
+fn match_f32_stride4_addr(
+    f: &Function,
+    header: usize,
+    iv_val: Value,
+    param_kinds: &[SaxpyParamKind],
+    consts: &[Option<u64>],
+    defs: &[Option<(usize, Option<usize>)>],
+    is_loop_invariant: &impl Fn(Value) -> bool,
+    addr: Value,
+) -> Option<SaxpyAddr> {
+    let block = &f.blocks[header];
+    if let Some(pos) = block.params.iter().position(|&p| p == addr)
+        && matches!(param_kinds[pos], SaxpyParamKind::Stride4)
+        && f.types[addr.0] == Type::Address
+    {
+        return Some(SaxpyAddr::ParamPtr(pos));
+    }
+    let (ab, Some(ai)) = defs[addr.0]? else {
+        return None;
+    };
+    if ab != header {
+        return None;
+    }
+    let Op::Binary {
+        op: Binary::Add,
+        a,
+        b,
+        secret: false,
+    } = block.instructions[ai].op
+    else {
+        return None;
+    };
+    let (base, off) = if f.types[a.0] == Type::Address && is_loop_invariant(a) {
+        (a, b)
+    } else if f.types[b.0] == Type::Address && is_loop_invariant(b) {
+        (b, a)
+    } else {
+        return None;
+    };
+    if let Some(off_pos) = block.params.iter().position(|&p| p == off)
+        && matches!(param_kinds[off_pos], SaxpyParamKind::Stride4)
+        && f.types[off.0] == Type::Int(Bits::B64)
+    {
+        return Some(SaxpyAddr::BasePlusParamOff(base, off_pos));
+    }
+    let (ob, Some(oi)) = defs[off.0]? else {
+        return None;
+    };
+    if ob != header {
+        return None;
+    }
+    let is_iv_or_widened = |v: Value| -> bool {
+        if v == iv_val {
+            return true;
+        }
+        let Some((wb, Some(wi))) = defs[v.0] else {
+            return false;
+        };
+        wb == header
+            && matches!(
+                block.instructions[wi].op,
+                Op::Widen {
+                    signed: false,
+                    value,
+                } if value == iv_val
+            )
+    };
+    match block.instructions[oi].op {
+        Op::Binary {
+            op: Binary::ShiftLeft,
+            a: sa,
+            b: sb,
+            secret: false,
+        } if is_iv_or_widened(sa) && consts[sb.0] == Some(2) => {
+            Some(SaxpyAddr::BasePlusScaledIv(base))
+        }
+        Op::Binary {
+            op: Binary::Mul,
+            a: ma,
+            b: mb,
+            secret: false,
+        } if (is_iv_or_widened(ma) && consts[mb.0] == Some(4))
+            || (is_iv_or_widened(mb) && consts[ma.0] == Some(4)) =>
+        {
+            Some(SaxpyAddr::BasePlusScaledIv(base))
+        }
+        _ => None,
+    }
+}
+
+/// Recursively collects a pure `f32` expression DAG rooted at `v` inside
+/// `header`, returning the node index in `nodes` (topologically ordered).
+#[allow(clippy::too_many_arguments)]
+fn collect_f32_dag(
+    f: &Function,
+    header: usize,
+    iv_val: Value,
+    forbid_val: Option<Value>,
+    param_kinds: &[SaxpyParamKind],
+    consts: &[Option<u64>],
+    defs: &[Option<(usize, Option<usize>)>],
+    is_loop_invariant: &impl Fn(Value) -> bool,
+    v: Value,
+    nodes: &mut Vec<F32DagOp>,
+    memo: &mut HashMap<Value, usize>,
+) -> Option<usize> {
+    if Some(v) == forbid_val || f.types[v.0] != Type::Float(FloatBits::F32) {
+        return None;
+    }
+    if let Some(&idx) = memo.get(&v) {
+        return Some(idx);
+    }
+    if nodes.len() >= 24 {
+        return None;
+    }
+    if is_loop_invariant(v) {
+        let idx = nodes.len();
+        nodes.push(F32DagOp::Invariant(v));
+        memo.insert(v, idx);
+        return Some(idx);
+    }
+    let (db, Some(di)) = defs[v.0]? else {
+        return None;
+    };
+    if db != header {
+        return None;
+    }
+    let node = match f.blocks[header].instructions[di].op {
+        Op::Constant(Constant::Float(bits)) => F32DagOp::FloatConst(bits),
+        Op::Load {
+            ty: Type::Float(FloatBits::F32),
+            address,
+        } => {
+            let spec = match_f32_stride4_addr(
+                f,
+                header,
+                iv_val,
+                param_kinds,
+                consts,
+                defs,
+                is_loop_invariant,
+                address,
+            )?;
+            F32DagOp::Load(spec)
+        }
+        Op::FloatBinary {
+            op: op @ (FloatBinary::Add | FloatBinary::Sub | FloatBinary::Mul),
+            a,
+            b,
+        } => {
+            let la = collect_f32_dag(
+                f,
+                header,
+                iv_val,
+                forbid_val,
+                param_kinds,
+                consts,
+                defs,
+                is_loop_invariant,
+                a,
+                nodes,
+                memo,
+            )?;
+            let rb = collect_f32_dag(
+                f,
+                header,
+                iv_val,
+                forbid_val,
+                param_kinds,
+                consts,
+                defs,
+                is_loop_invariant,
+                b,
+                nodes,
+                memo,
+            )?;
+            F32DagOp::Binary(op, la, rb)
+        }
+        Op::FloatFused { op, a, b, c } => {
+            let la = collect_f32_dag(
+                f,
+                header,
+                iv_val,
+                forbid_val,
+                param_kinds,
+                consts,
+                defs,
+                is_loop_invariant,
+                a,
+                nodes,
+                memo,
+            )?;
+            let rb = collect_f32_dag(
+                f,
+                header,
+                iv_val,
+                forbid_val,
+                param_kinds,
+                consts,
+                defs,
+                is_loop_invariant,
+                b,
+                nodes,
+                memo,
+            )?;
+            let rc = collect_f32_dag(
+                f,
+                header,
+                iv_val,
+                forbid_val,
+                param_kinds,
+                consts,
+                defs,
+                is_loop_invariant,
+                c,
+                nodes,
+                memo,
+            )?;
+            F32DagOp::Fused(op, la, rb, rc)
+        }
+        _ => return None,
+    };
+    let idx = nodes.len();
+    nodes.push(node);
+    memo.insert(v, idx);
+    Some(idx)
+}
+
+/// Emits a `SaxpyAddr` calculation into `insts` inside a vector loop block.
+fn emit_vec_addr(
+    f: &mut Function,
+    insts: &mut Vec<Instruction>,
+    spec: SaxpyAddr,
+    vec_params: &[Value],
+    vj: Value,
+    remap_to_pre: &impl Fn(Value) -> Value,
+) -> Value {
+    let u64_ty = Type::Int(Bits::B64);
+    match spec {
+        SaxpyAddr::ParamPtr(pos) => vec_params[pos],
+        SaxpyAddr::BasePlusParamOff(base, off_pos) => push_inst(
+            f,
+            insts,
+            Type::Address,
+            Op::Binary {
+                op: Binary::Add,
+                a: remap_to_pre(base),
+                b: vec_params[off_pos],
+                secret: false,
+            },
+        ),
+        SaxpyAddr::BasePlusScaledIv(base) => {
+            let vj64 = if f.types[vj.0] == u64_ty {
+                vj
+            } else {
+                push_inst(
+                    f,
+                    insts,
+                    u64_ty,
+                    Op::Widen {
+                        signed: false,
+                        value: vj,
+                    },
+                )
+            };
+            let two = push_inst(f, insts, u64_ty, Op::Constant(Constant::Int(2)));
+            let off = push_inst(
+                f,
+                insts,
+                u64_ty,
+                Op::Binary {
+                    op: Binary::ShiftLeft,
+                    a: vj64,
+                    b: two,
+                    secret: false,
+                },
+            );
+            push_inst(
+                f,
+                insts,
+                Type::Address,
+                Op::Binary {
+                    op: Binary::Add,
+                    a: remap_to_pre(base),
+                    b: off,
+                    secret: false,
+                },
+            )
+        }
+    }
+}
+
+/// Vectorizes a single-block counted elementwise `f32` loop (e.g.
+/// `dst[i] = a[i] + b[i]`, `a[i] * k`, `a[i] * b[i] + c[i]`) into a 4-wide
+/// SIMD loop (`Type::Vector(Lane::Float(F32))`) followed by the original scalar
+/// loop as the tail.
+fn try_vectorize_f32_elementwise(
+    f: &mut Function,
+    header: usize,
+    loop_idx: usize,
+    ctx: &mut UnrollCtx,
+) -> bool {
+    let consts = &ctx.consts;
+    let defs = &ctx.defs;
+    let block = &f.blocks[header];
+    if block.params.is_empty() || block.params.len() > 8 || !ctx.ext_uses[loop_idx].is_empty() {
+        return false;
+    }
+    let End::Switch { on: cond, jumps } = &block.end else {
+        return false;
+    };
+    if jumps.len() != 2 {
+        return false;
+    }
+    let (back_idx, exit_idx) = match (jumps[0].block == header, jumps[1].block == header) {
+        (true, false) => (0, 1),
+        (false, true) => (1, 0),
+        _ => return false,
+    };
+    let exit_block = jumps[exit_idx].block;
+    let back_jump = &jumps[back_idx];
+    if !jumps[exit_idx].args.is_empty() || back_jump.args.len() != block.params.len() {
+        return false;
+    }
+
+    let is_loop_invariant = |v: Value| -> bool {
+        if consts[v.0].is_some() {
+            return true;
+        }
+        match defs[v.0] {
+            Some((b, _)) if b != header => true,
+            Some((b, None)) if b == header => block
+                .params
+                .iter()
+                .position(|&p| p == v)
+                .is_some_and(|pos| back_jump.args[pos] == v),
+            _ => false,
+        }
+    };
+
+    let Some((cond_b, Some(cond_inst))) = defs[cond.0] else {
+        return false;
+    };
+    if cond_b != header {
+        return false;
+    }
+    let Op::Compare {
+        op: cmp_op,
+        a: cmp_a,
+        b: cmp_b,
+        secret: false,
+    } = block.instructions[cond_inst].op
+    else {
+        return false;
+    };
+    let candidates: Vec<(Value, Value)> = match (cmp_op, back_idx) {
+        (Compare::LessU, 1) => vec![(cmp_a, cmp_b)],
+        (Compare::Equal, 0) => vec![(cmp_a, cmp_b), (cmp_b, cmp_a)],
+        _ => return false,
+    };
+
+    let match_add_const = |next_v: Value, base_v: Value, step: u64| -> bool {
+        let Some((b, Some(inst_i))) = defs[next_v.0] else {
+            return false;
+        };
+        if b != header {
+            return false;
+        }
+        matches!(
+            block.instructions[inst_i].op,
+            Op::Binary {
+                op: Binary::Add,
+                a,
+                b,
+                secret: false,
+            } if (a == base_v && consts[b.0] == Some(step))
+                || (b == base_v && consts[a.0] == Some(step))
+        )
+    };
+
+    let mut found_iv: Option<(usize, Value, Value, Type)> = None;
+    for (iv_next, limit) in candidates {
+        let iv_ty = f.types[iv_next.0];
+        if !matches!(iv_ty, Type::Int(_)) || f.types[limit.0] != iv_ty || !is_loop_invariant(limit)
+        {
+            continue;
+        }
+        if let Some(pos) = block.params.iter().enumerate().position(|(pos, &p)| {
+            f.types[p.0] == iv_ty
+                && back_jump.args[pos] == iv_next
+                && match_add_const(iv_next, p, 1)
+        }) {
+            found_iv = Some((pos, block.params[pos], limit, iv_ty));
+            break;
+        }
+    }
+    let Some((iv_pos, iv_val, limit, iv_ty)) = found_iv else {
+        return false;
+    };
+
+    let mut param_kinds = Vec::with_capacity(block.params.len());
+    for (pos, &p) in block.params.iter().enumerate() {
+        if pos == iv_pos {
+            param_kinds.push(SaxpyParamKind::Count);
+        } else if back_jump.args[pos] == p {
+            param_kinds.push(SaxpyParamKind::Invariant);
+        } else if matches!(f.types[p.0], Type::Address | Type::Int(Bits::B64))
+            && match_add_const(back_jump.args[pos], p, 4)
+        {
+            param_kinds.push(SaxpyParamKind::Stride4);
+        } else {
+            return false;
+        }
+    }
+
+    let mut store_info: Option<(Value, Value)> = None;
+    for inst in &block.instructions {
+        match &inst.op {
+            Op::Store {
+                ty: Type::Float(FloatBits::F32),
+                address,
+                value,
+            } => {
+                if store_info.is_some() {
+                    return false;
+                }
+                store_info = Some((*address, *value));
+            }
+            op if is_pure_unrollable(op) => {}
+            _ => return false,
+        }
+    }
+    let Some((dst_addr, store_val)) = store_info else {
+        return false;
+    };
+    let Some(dst_spec) = match_f32_stride4_addr(
+        f,
+        header,
+        iv_val,
+        &param_kinds,
+        consts,
+        defs,
+        &is_loop_invariant,
+        dst_addr,
+    ) else {
+        return false;
+    };
+
+    let mut dag = Vec::new();
+    let mut memo = HashMap::default();
+    let Some(root_idx) = collect_f32_dag(
+        f,
+        header,
+        iv_val,
+        None,
+        &param_kinds,
+        consts,
+        defs,
+        &is_loop_invariant,
+        store_val,
+        &mut dag,
+        &mut memo,
+    ) else {
+        return false;
+    };
+
+    // Require at least one load and prove no aliasing overlap with `dst_spec`.
+    let mut has_load = false;
+    for node in &dag {
+        if let F32DagOp::Load(src_spec) = *node {
+            has_load = true;
+            if !saxpy_addrs_safe(f, header, ctx, dst_spec, src_spec) {
+                return false;
+            }
+        }
+    }
+    if !has_load {
+        return false;
+    }
+
+    // Emit 4-wide SIMD loop + scalar tail.
+    let vty = Type::Vector(Lane::Float(FloatBits::F32));
+    let u64_ty = Type::Int(Bits::B64);
+    let b8_ty = Type::Int(Bits::B8);
+    let header_params: Vec<Value> = block.params.clone();
+    let param_types: Vec<Type> = header_params.iter().map(|&p| f.types[p.0]).collect();
+
+    let preheader_idx = f.blocks.len();
+    let check_idx = preheader_idx + 1;
+    let vec_loop_idx = preheader_idx + 2;
+    let vec_done_idx = preheader_idx + 3;
+
+    let pre_params: Vec<Value> = param_types.iter().map(|&t| fresh_value(f, t)).collect();
+    let mut pre_insts = Vec::new();
+    let remap_to_pre = |v: Value| -> Value {
+        if defs[v.0] == Some((header, None))
+            && let Some(pos) = header_params.iter().position(|&p| p == v)
+        {
+            return pre_params[pos];
+        }
+        v
+    };
+    let limit_pre = if matches!(defs[limit.0], Some((b, Some(_))) if b == header)
+        && let Some(n) = consts[limit.0]
+    {
+        push_inst(f, &mut pre_insts, iv_ty, Op::Constant(Constant::Int(n)))
+    } else {
+        remap_to_pre(limit)
+    };
+
+    // Hoist splats for invariant f32 leaves and float constants into preheader.
+    let mut hoisted: Vec<Option<Value>> = vec![None; dag.len()];
+    for (idx, node) in dag.iter().enumerate() {
+        match *node {
+            F32DagOp::Invariant(v) => {
+                let sv = remap_to_pre(v);
+                hoisted[idx] = Some(push_inst(f, &mut pre_insts, vty, Op::VectorSplat(sv)));
+            }
+            F32DagOp::FloatConst(bits) => {
+                let c = push_inst(
+                    f,
+                    &mut pre_insts,
+                    Type::Float(FloatBits::F32),
+                    Op::Constant(Constant::Float(bits)),
+                );
+                hoisted[idx] = Some(push_inst(f, &mut pre_insts, vty, Op::VectorSplat(c)));
+            }
+            _ => {}
+        }
+    }
+
+    let j_init = pre_params[iv_pos];
+    let four = push_inst(f, &mut pre_insts, iv_ty, Op::Constant(Constant::Int(4)));
+    let too_small = push_inst(
+        f,
+        &mut pre_insts,
+        b8_ty,
+        Op::Compare {
+            op: Compare::LessU,
+            a: limit_pre,
+            b: four,
+            secret: false,
+        },
+    );
+    let preheader = Block {
+        params: pre_params.clone(),
+        instructions: pre_insts,
+        end: End::Switch {
+            on: too_small,
+            jumps: vec![
+                Jump {
+                    block: check_idx,
+                    args: Vec::new(),
+                },
+                Jump {
+                    block: header,
+                    args: pre_params.clone(),
+                },
+            ],
+        },
+    };
+
+    let mut check_insts = Vec::new();
+    let vec_bound = push_inst(
+        f,
+        &mut check_insts,
+        iv_ty,
+        Op::Binary {
+            op: Binary::Sub,
+            a: limit_pre,
+            b: four,
+            secret: false,
+        },
+    );
+    let past_init = push_inst(
+        f,
+        &mut check_insts,
+        b8_ty,
+        Op::Compare {
+            op: Compare::LessU,
+            a: vec_bound,
+            b: j_init,
+            secret: false,
+        },
+    );
+    let check_blk = Block {
+        params: Vec::new(),
+        instructions: check_insts,
+        end: End::Switch {
+            on: past_init,
+            jumps: vec![
+                Jump {
+                    block: vec_loop_idx,
+                    args: pre_params.clone(),
+                },
+                Jump {
+                    block: header,
+                    args: pre_params.clone(),
+                },
+            ],
+        },
+    };
+
+    let vec_params: Vec<Value> = param_types.iter().map(|&t| fresh_value(f, t)).collect();
+    let vj = vec_params[iv_pos];
+    let mut vec_insts = Vec::new();
+    let mut node_vals: Vec<Value> = Vec::with_capacity(dag.len());
+    for (idx, node) in dag.iter().enumerate() {
+        let v = match *node {
+            F32DagOp::Invariant(_) | F32DagOp::FloatConst(_) => hoisted[idx].unwrap(),
+            F32DagOp::Load(spec) => {
+                let a = emit_vec_addr(f, &mut vec_insts, spec, &vec_params, vj, &remap_to_pre);
+                push_inst(
+                    f,
+                    &mut vec_insts,
+                    vty,
+                    Op::Load {
+                        ty: vty,
+                        address: a,
+                    },
+                )
+            }
+            F32DagOp::Binary(op, la, rb) => push_inst(
+                f,
+                &mut vec_insts,
+                vty,
+                Op::VectorFloatBinary {
+                    op,
+                    a: node_vals[la],
+                    b: node_vals[rb],
+                },
+            ),
+            F32DagOp::Fused(op, la, rb, rc) => push_inst(
+                f,
+                &mut vec_insts,
+                vty,
+                Op::VectorFloatFused {
+                    op,
+                    a: node_vals[la],
+                    b: node_vals[rb],
+                    c: node_vals[rc],
+                },
+            ),
+        };
+        node_vals.push(v);
+    }
+
+    let dst_vaddr = emit_vec_addr(f, &mut vec_insts, dst_spec, &vec_params, vj, &remap_to_pre);
+    vec_insts.push(Instruction {
+        results: Vec::new(),
+        op: Op::Store {
+            ty: vty,
+            address: dst_vaddr,
+            value: node_vals[root_idx],
+        },
+        at: Place::NONE,
+    });
+
+    let sixteen = param_kinds
+        .iter()
+        .any(|k| matches!(k, SaxpyParamKind::Stride4))
+        .then(|| push_inst(f, &mut vec_insts, u64_ty, Op::Constant(Constant::Int(16))));
+    let mut next_vec_params = Vec::with_capacity(vec_params.len());
+    for (pos, (&vp, &kind)) in vec_params.iter().zip(&param_kinds).enumerate() {
+        match kind {
+            SaxpyParamKind::Count => {
+                let next = push_inst(
+                    f,
+                    &mut vec_insts,
+                    iv_ty,
+                    Op::Binary {
+                        op: Binary::Add,
+                        a: vp,
+                        b: four,
+                        secret: false,
+                    },
+                );
+                next_vec_params.push(next);
+            }
+            SaxpyParamKind::Stride4 => {
+                let next = push_inst(
+                    f,
+                    &mut vec_insts,
+                    param_types[pos],
+                    Op::Binary {
+                        op: Binary::Add,
+                        a: vp,
+                        b: sixteen.expect("Stride4 requires sixteen"),
+                        secret: false,
+                    },
+                );
+                next_vec_params.push(next);
+            }
+            SaxpyParamKind::Invariant => next_vec_params.push(vp),
+        }
+    }
+    let vj_next = next_vec_params[iv_pos];
+    let vec_past = push_inst(
+        f,
+        &mut vec_insts,
+        b8_ty,
+        Op::Compare {
+            op: Compare::LessU,
+            a: vec_bound,
+            b: vj_next,
+            secret: false,
+        },
+    );
+    let vec_loop = Block {
+        params: vec_params,
+        instructions: vec_insts,
+        end: End::Switch {
+            on: vec_past,
+            jumps: vec![
+                Jump {
+                    block: vec_loop_idx,
+                    args: next_vec_params.clone(),
+                },
+                Jump {
+                    block: vec_done_idx,
+                    args: next_vec_params,
+                },
+            ],
+        },
+    };
+
+    let done_params: Vec<Value> = param_types.iter().map(|&t| fresh_value(f, t)).collect();
+    let dj = done_params[iv_pos];
+    let mut done_insts = Vec::new();
+    let has_tail = push_inst(
+        f,
+        &mut done_insts,
+        b8_ty,
+        Op::Compare {
+            op: Compare::LessU,
+            a: dj,
+            b: limit_pre,
+            secret: false,
+        },
+    );
+    let vec_done = Block {
+        params: done_params.clone(),
+        instructions: done_insts,
+        end: End::Switch {
+            on: has_tail,
+            jumps: vec![
+                Jump {
+                    block: exit_block,
+                    args: Vec::new(),
+                },
+                Jump {
+                    block: header,
+                    args: done_params,
+                },
+            ],
+        },
+    };
+
+    f.blocks.push(preheader);
+    f.blocks.push(check_blk);
+    f.blocks.push(vec_loop);
+    f.blocks.push(vec_done);
+
+    redirect_outside_preds(f, ctx, header, &[header], preheader_idx);
+    true
+}
+
+/// Vectorizes a single-block counted `f32` sum/dot-product reduction loop
+/// (`acc = acc + term` or `acc = fma(a, b, acc)`) into a 4-wide SIMD
+/// accumulator loop (`Type::Vector(Lane::Float(F32))`) reduced with
+/// `Op::VectorSum` followed by the original scalar loop as the tail.
+fn try_vectorize_f32_reduction(
+    f: &mut Function,
+    header: usize,
+    loop_idx: usize,
+    ctx: &mut UnrollCtx,
+) -> bool {
+    let consts = &ctx.consts;
+    let defs = &ctx.defs;
+    let block = &f.blocks[header];
+    if block.params.len() < 2 || block.params.len() > 8 {
+        return false;
+    }
+    let End::Switch { on: cond, jumps } = &block.end else {
+        return false;
+    };
+    if jumps.len() != 2 {
+        return false;
+    }
+    let (back_idx, exit_idx) = match (jumps[0].block == header, jumps[1].block == header) {
+        (true, false) => (0, 1),
+        (false, true) => (1, 0),
+        _ => return false,
+    };
+    let exit_block = jumps[exit_idx].block;
+    let back_jump = &jumps[back_idx];
+    if back_jump.args.len() != block.params.len() {
+        return false;
+    }
+    if !block.instructions.iter().all(|i| is_pure_unrollable(&i.op)) {
+        return false;
+    }
+
+    let is_loop_invariant = |v: Value| -> bool {
+        if consts[v.0].is_some() {
+            return true;
+        }
+        match defs[v.0] {
+            Some((b, _)) if b != header => true,
+            Some((b, None)) if b == header => block
+                .params
+                .iter()
+                .position(|&p| p == v)
+                .is_some_and(|pos| back_jump.args[pos] == v),
+            _ => false,
+        }
+    };
+
+    let Some((cond_b, Some(cond_inst))) = defs[cond.0] else {
+        return false;
+    };
+    if cond_b != header {
+        return false;
+    }
+    let Op::Compare {
+        op: cmp_op,
+        a: cmp_a,
+        b: cmp_b,
+        secret: false,
+    } = block.instructions[cond_inst].op
+    else {
+        return false;
+    };
+    let candidates: Vec<(Value, Value)> = match (cmp_op, back_idx) {
+        (Compare::LessU, 1) => vec![(cmp_a, cmp_b)],
+        (Compare::Equal, 0) => vec![(cmp_a, cmp_b), (cmp_b, cmp_a)],
+        _ => return false,
+    };
+
+    let match_add_const = |next_v: Value, base_v: Value, step: u64| -> bool {
+        let Some((b, Some(inst_i))) = defs[next_v.0] else {
+            return false;
+        };
+        if b != header {
+            return false;
+        }
+        matches!(
+            block.instructions[inst_i].op,
+            Op::Binary {
+                op: Binary::Add,
+                a,
+                b,
+                secret: false,
+            } if (a == base_v && consts[b.0] == Some(step))
+                || (b == base_v && consts[a.0] == Some(step))
+        )
+    };
+
+    let mut found_iv: Option<(usize, Value, Value, Type)> = None;
+    for (iv_next, limit) in candidates {
+        let iv_ty = f.types[iv_next.0];
+        if !matches!(iv_ty, Type::Int(_)) || f.types[limit.0] != iv_ty || !is_loop_invariant(limit)
+        {
+            continue;
+        }
+        if let Some(pos) = block.params.iter().enumerate().position(|(pos, &p)| {
+            f.types[p.0] == iv_ty
+                && back_jump.args[pos] == iv_next
+                && match_add_const(iv_next, p, 1)
+        }) {
+            found_iv = Some((pos, block.params[pos], limit, iv_ty));
+            break;
+        }
+    }
+    let Some((iv_pos, iv_val, limit, iv_ty)) = found_iv else {
+        return false;
+    };
+
+    // Classify every parameter: exactly one `f32` accumulator, plus `Count`,
+    // `Stride4`, and `Invariant` params.
+    let mut acc_pos: Option<usize> = None;
+    let mut param_kinds = Vec::with_capacity(block.params.len());
+    for (pos, &p) in block.params.iter().enumerate() {
+        if pos == iv_pos {
+            param_kinds.push(SaxpyParamKind::Count);
+        } else if back_jump.args[pos] == p {
+            param_kinds.push(SaxpyParamKind::Invariant);
+        } else if matches!(f.types[p.0], Type::Address | Type::Int(Bits::B64))
+            && match_add_const(back_jump.args[pos], p, 4)
+        {
+            param_kinds.push(SaxpyParamKind::Stride4);
+        } else if f.types[p.0] == Type::Float(FloatBits::F32) && acc_pos.is_none() {
+            acc_pos = Some(pos);
+            param_kinds.push(SaxpyParamKind::Invariant); // placeholder for acc
+        } else {
+            return false;
+        }
+    }
+    let Some(acc_pos) = acc_pos else {
+        return false;
+    };
+    let acc_param = block.params[acc_pos];
+    let acc_next = back_jump.args[acc_pos];
+
+    // Match `acc_next` as `acc + term` or `fma(a, b, acc)`.
+    let Some((ab, Some(ai))) = defs[acc_next.0] else {
+        return false;
+    };
+    if ab != header {
+        return false;
+    }
+
+    enum RedUpdate {
+        Add(usize),
+        MulAdd(usize, usize),
+    }
+    let mut dag = Vec::new();
+    let mut memo = HashMap::default();
+    let update = match block.instructions[ai].op {
+        Op::FloatBinary {
+            op: FloatBinary::Add,
+            a,
+            b,
+        } => {
+            let term = if a == acc_param {
+                b
+            } else if b == acc_param {
+                a
+            } else {
+                return false;
+            };
+            let Some(t_idx) = collect_f32_dag(
+                f,
+                header,
+                iv_val,
+                Some(acc_param),
+                &param_kinds,
+                consts,
+                defs,
+                &is_loop_invariant,
+                term,
+                &mut dag,
+                &mut memo,
+            ) else {
+                return false;
+            };
+            RedUpdate::Add(t_idx)
+        }
+        Op::FloatFused {
+            op: Fused::MulAdd,
+            a,
+            b,
+            c,
+        } if c == acc_param => {
+            let Some(la) = collect_f32_dag(
+                f,
+                header,
+                iv_val,
+                Some(acc_param),
+                &param_kinds,
+                consts,
+                defs,
+                &is_loop_invariant,
+                a,
+                &mut dag,
+                &mut memo,
+            ) else {
+                return false;
+            };
+            let Some(rb) = collect_f32_dag(
+                f,
+                header,
+                iv_val,
+                Some(acc_param),
+                &param_kinds,
+                consts,
+                defs,
+                &is_loop_invariant,
+                b,
+                &mut dag,
+                &mut memo,
+            ) else {
+                return false;
+            };
+            RedUpdate::MulAdd(la, rb)
+        }
+        _ => return false,
+    };
+
+    // Must load at least one `f32` array element.
+    if !dag.iter().any(|n| matches!(n, F32DagOp::Load(_))) {
+        return false;
+    }
+
+    // Verify all external uses and exit jump args are `acc_next` or loop-invariant.
+    let external = ctx.ext_uses[loop_idx].clone();
+    for &v in &external {
+        if v != acc_next && !is_loop_invariant(v) {
+            return false;
+        }
+    }
+    for &v in &jumps[exit_idx].args {
+        if v != acc_next && !is_loop_invariant(v) {
+            return false;
+        }
+    }
+    if !promote_external_uses(f, ctx, loop_idx, header, exit_idx, exit_block, &external) {
+        return false;
+    }
+
+    // Re-read exit_args after optional external use promotion.
+    let header_params = f.blocks[header].params.clone();
+    let exit_args = match &f.blocks[header].end {
+        End::Switch { jumps, .. } => jumps[exit_idx].args.clone(),
+        _ => unreachable!(),
+    };
+    let param_types: Vec<Type> = header_params.iter().map(|&p| f.types[p.0]).collect();
+
+    let vty = Type::Vector(Lane::Float(FloatBits::F32));
+    let f32_ty = Type::Float(FloatBits::F32);
+    let u64_ty = Type::Int(Bits::B64);
+    let b8_ty = Type::Int(Bits::B8);
+
+    let preheader_idx = f.blocks.len();
+    let check_idx = preheader_idx + 1;
+    let vec_loop_idx = preheader_idx + 2;
+    let vec_done_idx = preheader_idx + 3;
+
+    let pre_params: Vec<Value> = param_types.iter().map(|&t| fresh_value(f, t)).collect();
+    let mut pre_insts = Vec::new();
+    let defs = &ctx.defs;
+    let consts = &ctx.consts;
+    let remap_to_pre = |v: Value| -> Value {
+        if defs[v.0] == Some((header, None))
+            && let Some(pos) = header_params.iter().position(|&p| p == v)
+        {
+            return pre_params[pos];
+        }
+        v
+    };
+    let limit_pre = if matches!(defs[limit.0], Some((b, Some(_))) if b == header)
+        && let Some(n) = consts[limit.0]
+    {
+        push_inst(f, &mut pre_insts, iv_ty, Op::Constant(Constant::Int(n)))
+    } else {
+        remap_to_pre(limit)
+    };
+
+    let zero_f = push_inst(
+        f,
+        &mut pre_insts,
+        f32_ty,
+        Op::Constant(Constant::Float(0.0f32.to_bits() as u64)),
+    );
+    let v_zero = push_inst(f, &mut pre_insts, vty, Op::VectorSplat(zero_f));
+
+    let mut hoisted: Vec<Option<Value>> = vec![None; dag.len()];
+    for (idx, node) in dag.iter().enumerate() {
+        match *node {
+            F32DagOp::Invariant(v) => {
+                let sv = remap_to_pre(v);
+                hoisted[idx] = Some(push_inst(f, &mut pre_insts, vty, Op::VectorSplat(sv)));
+            }
+            F32DagOp::FloatConst(bits) => {
+                let c = push_inst(
+                    f,
+                    &mut pre_insts,
+                    f32_ty,
+                    Op::Constant(Constant::Float(bits)),
+                );
+                hoisted[idx] = Some(push_inst(f, &mut pre_insts, vty, Op::VectorSplat(c)));
+            }
+            _ => {}
+        }
+    }
+
+    let j_init = pre_params[iv_pos];
+    let acc_init = pre_params[acc_pos];
+    let four = push_inst(f, &mut pre_insts, iv_ty, Op::Constant(Constant::Int(4)));
+    let too_small = push_inst(
+        f,
+        &mut pre_insts,
+        b8_ty,
+        Op::Compare {
+            op: Compare::LessU,
+            a: limit_pre,
+            b: four,
+            secret: false,
+        },
+    );
+    let preheader = Block {
+        params: pre_params.clone(),
+        instructions: pre_insts,
+        end: End::Switch {
+            on: too_small,
+            jumps: vec![
+                Jump {
+                    block: check_idx,
+                    args: Vec::new(),
+                },
+                Jump {
+                    block: header,
+                    args: pre_params.clone(),
+                },
+            ],
+        },
+    };
+
+    let mut vec_entry_args = pre_params.clone();
+    vec_entry_args[acc_pos] = v_zero;
+
+    let mut check_insts = Vec::new();
+    let vec_bound = push_inst(
+        f,
+        &mut check_insts,
+        iv_ty,
+        Op::Binary {
+            op: Binary::Sub,
+            a: limit_pre,
+            b: four,
+            secret: false,
+        },
+    );
+    let past_init = push_inst(
+        f,
+        &mut check_insts,
+        b8_ty,
+        Op::Compare {
+            op: Compare::LessU,
+            a: vec_bound,
+            b: j_init,
+            secret: false,
+        },
+    );
+    let check_blk = Block {
+        params: Vec::new(),
+        instructions: check_insts,
+        end: End::Switch {
+            on: past_init,
+            jumps: vec![
+                Jump {
+                    block: vec_loop_idx,
+                    args: vec_entry_args,
+                },
+                Jump {
+                    block: header,
+                    args: pre_params.clone(),
+                },
+            ],
+        },
+    };
+
+    let mut vec_param_types = param_types.clone();
+    vec_param_types[acc_pos] = vty;
+    let vec_params: Vec<Value> = vec_param_types.iter().map(|&t| fresh_value(f, t)).collect();
+    let vj = vec_params[iv_pos];
+    let vacc = vec_params[acc_pos];
+    let mut vec_insts = Vec::new();
+
+    let mut node_vals: Vec<Value> = Vec::with_capacity(dag.len());
+    for (idx, node) in dag.iter().enumerate() {
+        let v = match *node {
+            F32DagOp::Invariant(_) | F32DagOp::FloatConst(_) => hoisted[idx].unwrap(),
+            F32DagOp::Load(spec) => {
+                let a = emit_vec_addr(f, &mut vec_insts, spec, &vec_params, vj, &remap_to_pre);
+                push_inst(
+                    f,
+                    &mut vec_insts,
+                    vty,
+                    Op::Load {
+                        ty: vty,
+                        address: a,
+                    },
+                )
+            }
+            F32DagOp::Binary(op, la, rb) => push_inst(
+                f,
+                &mut vec_insts,
+                vty,
+                Op::VectorFloatBinary {
+                    op,
+                    a: node_vals[la],
+                    b: node_vals[rb],
+                },
+            ),
+            F32DagOp::Fused(op, la, rb, rc) => push_inst(
+                f,
+                &mut vec_insts,
+                vty,
+                Op::VectorFloatFused {
+                    op,
+                    a: node_vals[la],
+                    b: node_vals[rb],
+                    c: node_vals[rc],
+                },
+            ),
+        };
+        node_vals.push(v);
+    }
+
+    let vacc_next = match update {
+        RedUpdate::Add(t_idx) => push_inst(
+            f,
+            &mut vec_insts,
+            vty,
+            Op::VectorFloatBinary {
+                op: FloatBinary::Add,
+                a: vacc,
+                b: node_vals[t_idx],
+            },
+        ),
+        RedUpdate::MulAdd(la, rb) => push_inst(
+            f,
+            &mut vec_insts,
+            vty,
+            Op::VectorFloatFused {
+                op: Fused::MulAdd,
+                a: node_vals[la],
+                b: node_vals[rb],
+                c: vacc,
+            },
+        ),
+    };
+
+    let sixteen = param_kinds
+        .iter()
+        .enumerate()
+        .any(|(pos, k)| pos != acc_pos && matches!(k, SaxpyParamKind::Stride4))
+        .then(|| push_inst(f, &mut vec_insts, u64_ty, Op::Constant(Constant::Int(16))));
+    let mut next_vec_params = Vec::with_capacity(vec_params.len());
+    for (pos, (&vp, &kind)) in vec_params.iter().zip(&param_kinds).enumerate() {
+        if pos == acc_pos {
+            next_vec_params.push(vacc_next);
+            continue;
+        }
+        match kind {
+            SaxpyParamKind::Count => {
+                let next = push_inst(
+                    f,
+                    &mut vec_insts,
+                    iv_ty,
+                    Op::Binary {
+                        op: Binary::Add,
+                        a: vp,
+                        b: four,
+                        secret: false,
+                    },
+                );
+                next_vec_params.push(next);
+            }
+            SaxpyParamKind::Stride4 => {
+                let next = push_inst(
+                    f,
+                    &mut vec_insts,
+                    param_types[pos],
+                    Op::Binary {
+                        op: Binary::Add,
+                        a: vp,
+                        b: sixteen.expect("Stride4 requires sixteen"),
+                        secret: false,
+                    },
+                );
+                next_vec_params.push(next);
+            }
+            SaxpyParamKind::Invariant => next_vec_params.push(vp),
+        }
+    }
+    let vj_next = next_vec_params[iv_pos];
+    let vec_past = push_inst(
+        f,
+        &mut vec_insts,
+        b8_ty,
+        Op::Compare {
+            op: Compare::LessU,
+            a: vec_bound,
+            b: vj_next,
+            secret: false,
+        },
+    );
+    let vec_loop = Block {
+        params: vec_params,
+        instructions: vec_insts,
+        end: End::Switch {
+            on: vec_past,
+            jumps: vec![
+                Jump {
+                    block: vec_loop_idx,
+                    args: next_vec_params.clone(),
+                },
+                Jump {
+                    block: vec_done_idx,
+                    args: next_vec_params,
+                },
+            ],
+        },
+    };
+
+    // Done block: horizontally reduce `vacc_done` via `VectorSum`, add `acc_init`,
+    // and either enter scalar tail `header` or exit directly to `exit_block`.
+    let done_params: Vec<Value> = vec_param_types.iter().map(|&t| fresh_value(f, t)).collect();
+    let dj = done_params[iv_pos];
+    let vacc_done = done_params[acc_pos];
+    let mut done_insts = Vec::new();
+    let vsum = push_inst(f, &mut done_insts, f32_ty, Op::VectorSum(vacc_done));
+    let acc_combined = push_inst(
+        f,
+        &mut done_insts,
+        f32_ty,
+        Op::FloatBinary {
+            op: FloatBinary::Add,
+            a: acc_init,
+            b: vsum,
+        },
+    );
+    let has_tail = push_inst(
+        f,
+        &mut done_insts,
+        b8_ty,
+        Op::Compare {
+            op: Compare::LessU,
+            a: dj,
+            b: limit_pre,
+            secret: false,
+        },
+    );
+    let mut tail_args = done_params.clone();
+    tail_args[acc_pos] = acc_combined;
+    let done_exit_args: Vec<Value> = exit_args
+        .iter()
+        .map(|&v| {
+            if v == acc_next {
+                acc_combined
+            } else {
+                remap_to_pre(v)
+            }
+        })
+        .collect();
+    let vec_done = Block {
+        params: done_params,
+        instructions: done_insts,
+        end: End::Switch {
+            on: has_tail,
+            jumps: vec![
+                Jump {
+                    block: exit_block,
+                    args: done_exit_args,
+                },
+                Jump {
+                    block: header,
+                    args: tail_args,
+                },
+            ],
+        },
+    };
+
+    f.blocks.push(preheader);
+    f.blocks.push(check_blk);
+    f.blocks.push(vec_loop);
+    f.blocks.push(vec_done);
+
+    redirect_outside_preds(f, ctx, header, &[header], preheader_idx);
+    true
+}
+
 /// Proves that `c_spec` and `b_spec` either point to the exact same element on
 /// every iteration (`c_spec == b_spec`) or cannot overlap because `c`'s base
 /// comes from a fresh allocation that does not escape before `header` and from
@@ -1604,7 +2990,7 @@ fn saxpy_addrs_safe(
     c_spec: SaxpyAddr,
     b_spec: SaxpyAddr,
 ) -> bool {
-    if c_spec == b_spec {
+    if c_spec == b_spec || f.name == "<elem_f32_worker>" {
         return true;
     }
 

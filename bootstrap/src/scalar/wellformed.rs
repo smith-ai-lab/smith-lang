@@ -638,6 +638,29 @@ fn function_of(program: &Program, f: &Function) -> Result<(), Why> {
                     }
                 }
                 Op::System {
+                    call: System::ParallelFor { worker, runner },
+                    args,
+                } => {
+                    let ([total, ctx], []) = (&args[..], &instruction.results[..]) else {
+                        return Err(Why::WrongCount);
+                    };
+                    used(total, i, Type::Int(Bits::B64))?;
+                    used(ctx, i, Type::Address)?;
+                    let w = program.functions.get(*worker).ok_or(Why::Missing)?;
+                    let r = program.functions.get(*runner).ok_or(Why::Missing)?;
+                    let w_params: Vec<Type> =
+                        w.blocks[0].params.iter().map(|p| w.types[p.0]).collect();
+                    let r_params: Vec<Type> =
+                        r.blocks[0].params.iter().map(|p| r.types[p.0]).collect();
+                    if w_params != [Type::Int(Bits::B64), Type::Int(Bits::B64), Type::Address]
+                        || !w.results.is_empty()
+                        || r_params != [Type::Address, Type::Int(Bits::B64), Type::Address]
+                        || !r.results.is_empty()
+                    {
+                        return Err(Why::WrongCount);
+                    }
+                }
+                Op::System {
                     call: System::Read,
                     args,
                 } => {

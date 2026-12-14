@@ -362,6 +362,17 @@ impl<
             asm.call_reg(X9);
             return;
         }
+        if call == Raw::CpuCount {
+            asm.mov_w(X0, 1);
+            return;
+        }
+        if matches!(
+            call,
+            Raw::ThreadSpawn | Raw::ThreadJoin | Raw::ThreadAlloc | Raw::ThreadFree
+        ) {
+            asm.mov64(X0, -38i64 as u64);
+            return;
+        }
         if call == Raw::GpuMtlDispatch {
             asm.mov_w(X0, 0);
             return;

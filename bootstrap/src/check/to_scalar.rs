@@ -191,6 +191,7 @@ pub(super) fn lower_gpu_kernels(
             Body::PollAny => frames::poll_any_stub(&[]),
             Body::Detach(ty, asked) => lowering.detach_function(&ty, asked),
             Body::DrawnAt(ty) => lowering.drawn_at(&ty),
+            Body::Prebuilt(f) => f,
         });
     }
     let raw_kernels = lowering.gpu_kernels.take().unwrap_or_default();
@@ -274,6 +275,7 @@ fn lower_with_boxed(
             Body::PollAny => frames::poll_any_stub(&[]),
             Body::Detach(ty, asked) => lowering.detach_function(&ty, asked),
             Body::DrawnAt(ty) => lowering.drawn_at(&ty),
+            Body::Prebuilt(f) => f,
         });
     }
     if let Some(at) = lowering.poll_any {
@@ -398,6 +400,8 @@ enum Body {
     /// The `Random` given to the type, drawn from a key at a depth of cases of
     /// enums, which the compiler writes for a type whose draw is bounded by it.
     DrawnAt(Ty),
+    /// A pre-constructed scalar helper function (such as a parallel CPU loop worker).
+    Prebuilt(form::Function),
 }
 
 type LayoutCache = RefCell<Map<(usize, Vec<Ty>, bool), Rc<structs_tuples_and_enums::Layout>>>;
@@ -1938,7 +1942,7 @@ impl<'a> Lowering<'a> {
             Body::DrawnAt(ty) => (self.drawn_ats.iter())
                 .find(|(t, _)| t == ty)
                 .map(|&(_, at)| at),
-            Body::ComptimeRoot | Body::Lambda(_) | Body::Starter(_) => None,
+            Body::ComptimeRoot | Body::Lambda(_) | Body::Starter(_) | Body::Prebuilt(_) => None,
         };
         found.unwrap_or_else(|| self.add(body))
     }
@@ -1960,7 +1964,7 @@ impl<'a> Lowering<'a> {
             Body::PollAny => self.poll_any = Some(at),
             Body::Detach(ty, asked) => self.detaches.push((ty.clone(), *asked, at)),
             Body::DrawnAt(ty) => self.drawn_ats.push((ty.clone(), at)),
-            Body::ComptimeRoot | Body::Lambda(_) | Body::Starter(_) => {}
+            Body::ComptimeRoot | Body::Lambda(_) | Body::Starter(_) | Body::Prebuilt(_) => {}
         }
         self.bodies.push(body);
         at

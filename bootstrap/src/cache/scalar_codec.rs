@@ -595,6 +595,12 @@ fn encode_raw(w: &mut Encoder, raw: Raw) {
         Raw::GpuDlSym => 50,
         Raw::GpuCallC => 51,
         Raw::GpuMtlDispatch => 52,
+        Raw::CpuCount => 53,
+        Raw::ThreadSpawn => 54,
+        Raw::ThreadJoin => 55,
+        Raw::ThreadCall => 56,
+        Raw::ThreadAlloc => 57,
+        Raw::ThreadFree => 58,
     });
 }
 
@@ -653,6 +659,12 @@ fn decode_raw(r: &mut Decoder<'_>) -> Option<Raw> {
         50 => Some(Raw::GpuDlSym),
         51 => Some(Raw::GpuCallC),
         52 => Some(Raw::GpuMtlDispatch),
+        53 => Some(Raw::CpuCount),
+        54 => Some(Raw::ThreadSpawn),
+        55 => Some(Raw::ThreadJoin),
+        56 => Some(Raw::ThreadCall),
+        57 => Some(Raw::ThreadAlloc),
+        58 => Some(Raw::ThreadFree),
         _ => None,
     }
 }
@@ -694,6 +706,11 @@ fn encode_system(w: &mut Encoder, s: System) {
         System::OwnedAlloc => w.u8(29),
         System::OwnedFree => w.u8(30),
         System::OwnedFreeze => w.u8(31),
+        System::ParallelFor { worker, runner } => {
+            w.u8(32);
+            w.usize(worker);
+            w.usize(runner);
+        }
     }
 }
 
@@ -731,6 +748,10 @@ fn decode_system(r: &mut Decoder<'_>) -> Option<System> {
         29 => Some(System::OwnedAlloc),
         30 => Some(System::OwnedFree),
         31 => Some(System::OwnedFreeze),
+        32 => Some(System::ParallelFor {
+            worker: r.usize()?,
+            runner: r.usize()?,
+        }),
         _ => None,
     }
 }

@@ -44,6 +44,24 @@ impl Trimmed {
 /// The program with every function passed what it reads and giving back what
 /// it makes.
 pub fn trim(program: Program) -> Program {
+    let mut pinned = vec![false; program.functions.len()];
+    for (idx, func) in program.functions.iter().enumerate() {
+        if func.name == "<gemm_f32_rows>" || func.name == "<parallel_for>" {
+            pinned[idx] = true;
+        }
+        for b in &func.blocks {
+            for i in &b.instructions {
+                if let Op::System {
+                    call: super::System::ParallelFor { worker, runner },
+                    ..
+                } = i.op
+                {
+                    pinned[worker] = true;
+                    pinned[runner] = true;
+                }
+            }
+        }
+    }
     let mut trimmed: Vec<Trimmed> = (program.functions.iter())
         .map(|f| Trimmed::same(f.blocks[0].params.len(), f.results.len()))
         .collect();
@@ -53,7 +71,7 @@ pub fn trim(program: Program) -> Program {
         let ring = component.len() > 1 || calls(&functions[component[0]]).contains(&component[0]);
         for f in component {
             rewrite_calls(&mut functions[f], &trimmed);
-            if !ring && f != program.main {
+            if !ring && f != program.main && !pinned[f] {
                 trimmed[f] = trim_function(&mut functions[f]);
             }
         }

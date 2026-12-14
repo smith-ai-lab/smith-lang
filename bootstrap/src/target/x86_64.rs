@@ -1361,6 +1361,12 @@ pub trait System {
                     | Raw::GpuDlSym
                     | Raw::GpuCallC
                     | Raw::GpuMtlDispatch
+                    | Raw::CpuCount
+                    | Raw::ThreadSpawn
+                    | Raw::ThreadJoin
+                    | Raw::ThreadCall
+                    | Raw::ThreadAlloc
+                    | Raw::ThreadFree
             ),
             "a target that has no such call refuses the program before it is built"
         );
@@ -3466,6 +3472,39 @@ impl<S: System> Writer<'_, S> {
                 self.finish(asm, results[0], RAX, true);
             }
             Op::System {
+                call: Call::Raw(Raw::ThreadCall),
+                args,
+            } => {
+                // args = [worker_addr, start, end, ctx]
+                // Smith internal call expects (RDI = start, RSI = end, R8 = ctx).
+                let moves = vec![
+                    Move {
+                        to: Loc::Register(RDX),
+                        from: self.loc(args[0]),
+                        width: self.width(args[0]),
+                    },
+                    Move {
+                        to: Loc::Register(RDI),
+                        from: self.loc(args[1]),
+                        width: self.width(args[1]),
+                    },
+                    Move {
+                        to: Loc::Register(RSI),
+                        from: self.loc(args[2]),
+                        width: self.width(args[2]),
+                    },
+                    Move {
+                        to: Loc::Register(R8),
+                        from: self.loc(args[3]),
+                        width: self.width(args[3]),
+                    },
+                ];
+                self.run(asm, &moves);
+                asm.call_register(RDX);
+                asm.mov32(RAX, 0);
+                self.finish(asm, results[0], RAX, true);
+            }
+            Op::System {
                 call: Call::Raw(call),
                 args,
             } => {
@@ -3480,6 +3519,27 @@ impl<S: System> Writer<'_, S> {
                 self.run(asm, &moves);
                 S::raw(asm, *call);
                 self.finish(asm, results[0], RAX, true);
+            }
+            Op::System {
+                call: Call::ParallelFor { worker, runner },
+                args,
+            } => {
+                // runner(worker_addr: RDI, total: RSI, ctx: R8)
+                let moves = vec![
+                    Move {
+                        to: Loc::Register(RSI),
+                        from: self.loc(args[0]),
+                        width: self.width(args[0]),
+                    },
+                    Move {
+                        to: Loc::Register(R8),
+                        from: self.loc(args[1]),
+                        width: self.width(args[1]),
+                    },
+                ];
+                self.run(asm, &moves);
+                asm.address(RDI, self.functions[*worker]);
+                asm.call(self.functions[*runner]);
             }
             Op::System {
                 call: Call::Exit,
