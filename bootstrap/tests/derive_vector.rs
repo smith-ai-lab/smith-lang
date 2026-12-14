@@ -18,6 +18,10 @@ pub const ONCE: &[Test] = &[
         derive_vector_f32_and_f64_scalars_and_arrays,
     ),
     ("derive_vector_autodiff", derive_vector_autodiff),
+    (
+        "derive_vector_autodiff_edge_cases",
+        derive_vector_autodiff_edge_cases,
+    ),
     ("derive_vector_boxed_arrays", derive_vector_boxed_arrays),
     (
         "derive_vector_matches_fieldwise_property",
@@ -267,6 +271,167 @@ fn main() <Console, Alloc> {
          7.25\n\
          0.5 0.5 -3.0\n\
          4.5 1.5 1.5 1.5\n",
+        "for\n{source}"
+    );
+}
+
+/// Regression tests for `std.autodiff` with `derive Vector`:
+/// 1. Float-only structs with manual `impl Add` / `impl Mul` (no `derive Vector`)
+///    are NOT hijacked by `derive Vector` AD.
+/// 2. Mixed active `.array_val` + const `.array_val` / `.tensor` (both `f64`
+///    and `f32`) and 2D `.array_val` literals (`Mat(w: [[x, 1.0], [2.0, 3.0]])`)
+///    differentiate accurately.
+/// 3. Compound left-recursive scalar expressions on the LHS of `scalar * struct`
+///    (`2.0 * p.k * p.m` and `sin(k) * m`) resolve their own operand types
+///    without colliding with the outer struct expression's position.
+fn derive_vector_autodiff_edge_cases() {
+    let source = with_header(
+        r#"use std.autodiff (grad, value_and_grad)
+use std.float (sin)
+
+struct Custom {
+  x: f64
+  y: f64
+}
+
+impl Add[Custom] {
+  fn valid(a: Custom, b: Custom) -> bool {
+    true
+  }
+  fn add(a: Custom, b: Custom) -> Custom {
+    Custom(x: a.x + 2.0 * b.x, y: a.y - b.y)
+  }
+}
+
+struct Complex {
+  re: f64
+  im: f64
+}
+
+impl Mul[Complex, Complex] {
+  fn valid(a: Complex, b: Complex) -> bool {
+    true
+  }
+  fn mul(a: Complex, b: Complex) -> Complex {
+    Complex(re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re)
+  }
+}
+
+struct V64 {
+  w: [2]f64
+}
+
+derive Vector for V64
+
+struct V32 {
+  w: [2]f32
+}
+
+derive Vector for V32
+
+struct MixPair {
+  x: f64
+  p: V64
+}
+
+struct Mat64 {
+  w: [2, 2]f64
+}
+
+derive Vector for Mat64
+
+struct Line {
+  slope: f64
+  intercept: f64
+}
+
+derive Vector for Line
+
+struct ScalePair {
+  k: f64
+  m: Line
+}
+
+fn f_custom(a: Custom) -> f64 {
+  b = Custom(x: 3.0, y: 1.0)
+  c = a + b
+  c.x + c.y
+}
+
+fn f_complex(a: Complex) -> f64 {
+  b = Complex(re: 2.0, im: 3.0)
+  c = a * b
+  c.re + c.im
+}
+
+fn f_arr_const_f64(x: f64) -> f64 {
+  r = V64(w: [x, 2.0 * x]) + V64(w: [1.0, 3.0])
+  r.w[0] + r.w[1]
+}
+
+fn f_arr_const_f32(x: f32) -> f32 {
+  r = V32(w: [x, 2.0 * x]) + V32(w: [1.0, 3.0])
+  r.w[0] + r.w[1]
+}
+
+fn f_arr_tensor(pair: MixPair) -> f64 {
+  r = V64(w: [pair.x, 2.0 * pair.x]) + pair.p
+  r.w[0] + r.w[1]
+}
+
+fn f_mat_nd(x: f64) -> f64 {
+  m = Mat64(w: [[x, 1.0], [2.0, 3.0]])
+  m2 = 2.0 * m
+  m2.w[0, 0] + m2.w[1, 1]
+}
+
+fn f_chained_mul(p: ScalePair) -> f64 {
+  r = 2.0 * p.k * p.m
+  r.slope + r.intercept
+}
+
+fn f_sin_mul(k: f64) -> f64 {
+  m = Line(slope: 3.0, intercept: 5.0)
+  r = sin(k) * m
+  r.slope + r.intercept
+}
+
+fn main() <Console, Alloc> {
+  // Custom(x: 1 + 2*3, y: 4 - 1) = (7, 3) => primal 10.0 (NOT 1+3 + 4+1 = 9.0)
+  (vc, _) = value_and_grad(Custom(x: 1.0, y: 4.0)) { a -> f_custom(a) }
+  // Complex(1, 2) * Complex(2, 3) = (-4, 7) => primal 3.0
+  (vz, _) = value_and_grad(Complex(re: 1.0, im: 2.0)) { a -> f_complex(a) }
+  print("{vc} {vz}")
+
+  g64 = grad(f_arr_const_f64)(2.0)
+  g32 = grad(f_arr_const_f32)(2.0)
+  print("{g64} {g32}")
+
+  gmix = grad(f_arr_tensor)(MixPair(x: 2.0, p: V64(w: [5.0, 7.0])))
+  print("{gmix.x} {gmix.p.w[0]} {gmix.p.w[1]}")
+
+  gmat = grad(f_mat_nd)(4.0)
+  print("{gmat}")
+
+  // r = 2.0 * k * (slope, intercept) => dr/dk = 2*(3+5) = 16, dr/dslope = 2*2 = 4, dr/dintercept = 4
+  gch = grad(f_chained_mul)(ScalePair(k: 2.0, m: Line(slope: 3.0, intercept: 5.0)))
+  print("{gch.k} {gch.m.slope} {gch.m.intercept}")
+
+  // d/dk (sin(k) * (3 + 5)) at k = 0.0 is 8.0 * cos(0.0) = 8.0
+  gsin = grad(f_sin_mul)(0.0)
+  print("{gsin}")
+}
+"#
+        .to_string(),
+    );
+    assert_eq!(
+        stdout(&source),
+        "10.0 3.0\n\
+         3.0 3.0\n\
+         3.0 1.0 1.0\n\
+         2.0\n\
+         16.0 4.0 4.0\n\
+         8.0\n",
         "for\n{source}"
     );
 }

@@ -103,6 +103,7 @@ pub(super) fn check_intrinsic<'a>(
         | "__code_type_fields"
         | "__code_type_dims"
         | "__code_type_elem"
+        | "__code_type_is_vector"
         | "__code_for_indices"
         | "__code_for_body"
         | "__code_fn_module"
@@ -162,8 +163,12 @@ pub(super) fn check_intrinsic<'a>(
     for (idx, arg) in call.args.iter().enumerate() {
         let arg_want = match (call.callee.as_str(), idx) {
             (
-                "__code_type_kind" | "__code_type_name" | "__code_type_fields" | "__code_type_dims"
-                | "__code_type_elem",
+                "__code_type_kind"
+                | "__code_type_name"
+                | "__code_type_fields"
+                | "__code_type_dims"
+                | "__code_type_elem"
+                | "__code_type_is_vector",
                 0,
             )
             | ("__code_lit_float" | "__code_lit_str" | "__code_var" | "__code_error", 0)
@@ -200,7 +205,7 @@ pub(super) fn check_intrinsic<'a>(
         | "__code_type_name" | "__code_type_elem" | "__code_array_type" | "__code_fn_return"
         | "__code_fn_module" => Ty::Text,
         "__code_call_line" | "__code_call_column" => Ty::Int(Int::U64),
-        "__code_has_fn_body" | "__code_has_trait_impl" => defs.bool_ty(),
+        "__code_has_fn_body" | "__code_has_trait_impl" | "__code_type_is_vector" => defs.bool_ty(),
         "__code_destructure_names" => Ty::List(vec![Ty::Text]),
         "__code_type_dims" => nat_list(),
         "__code_for_indices" => str_nat_pair_list(),
@@ -789,7 +794,7 @@ pub(super) fn evaluate_calls(defs: &Defs, checker: &Checker) -> Result<Vec<Splic
     let mut errors = Vec::new();
     let mut hygiene = 0usize;
     let mut pos_counter = 0usize;
-    let pos_types = collect_pos_types(defs.file, &checker.types);
+    let expr_types = collect_expr_types(defs.file, &checker.types);
     let call_trait_pos =
         collect_call_trait_pos(defs.file, &checker.call_trait_calls, &checker.types);
 
@@ -834,7 +839,7 @@ pub(super) fn evaluate_calls(defs: &Defs, checker: &Checker) -> Result<Vec<Splic
         let mut eval = Evaluator {
             defs,
             value_calls: &checker.value_calls,
-            pos_types: &pos_types,
+            expr_types: &expr_types,
             call_trait_pos: &call_trait_pos,
             call_type_args: &site.type_args,
             type_table: HashMap::new(),
@@ -842,6 +847,7 @@ pub(super) fn evaluate_calls(defs: &Defs, checker: &Checker) -> Result<Vec<Splic
             depth: 0,
             hygiene: &mut hygiene,
             call_pos: site.call_pos,
+            call_end: site.call_end,
         };
         match eval.eval_splice_call(site.callee, call) {
             Ok(mut replacement) => {
@@ -946,7 +952,7 @@ pub(super) fn apply_splices(file: &mut File, splices: Vec<Splice>, reached: &mut
 struct Evaluator<'a> {
     defs: &'a Defs<'a>,
     value_calls: &'a Set<usize>,
-    pos_types: &'a HashMap<Pos, Ty>,
+    expr_types: &'a HashMap<ExprKey, Ty>,
     call_trait_pos: &'a HashMap<Pos, (Ty, Ty)>,
     call_type_args: &'a [Ty],
     type_table: HashMap<String, Ty>,
@@ -954,6 +960,7 @@ struct Evaluator<'a> {
     depth: usize,
     hygiene: &'a mut usize,
     call_pos: Pos,
+    call_end: Pos,
 }
 
 impl<'a> Evaluator<'a> {
@@ -3047,17 +3054,71 @@ fn freshen_type(ty: &mut crate::parser::Type, line: usize, counter: &mut usize) 
     }
 }
 
+/// Collision-free key identifying an `Expr` node across cloned ASTs in
+/// `CodeVal` without sharing keys between left-recursive expressions and
+/// their left children (e.g. `2.0 * k * m`, `sin(k) * m`, `a.b.c`, `a[0][1]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ExprKey {
+    Text(Pos),
+    Number(Pos),
+    Float(Pos),
+    Interp(Pos),
+    Name(Pos),
+    Case(Pos),
+    Tuple(Pos),
+    List(Pos),
+    Unbuilt(Pos),
+    Hole(Pos),
+    Break(Pos),
+    Return(Pos),
+    Loop(Pos),
+    For(Pos),
+    Lambda(Pos, Pos),
+    Call(Pos, Pos),
+    Field(Pos),
+    Index(Pos),
+    Slice(Pos),
+    Arith(Pos),
+    Match(Pos, Option<Pos>),
+}
+
+fn expr_key(expr: &Expr) -> ExprKey {
+    match expr {
+        Expr::Text { pos, .. } => ExprKey::Text(*pos),
+        Expr::Number { pos, .. } => ExprKey::Number(*pos),
+        Expr::Float { pos, .. } => ExprKey::Float(*pos),
+        Expr::Interp { pos, .. } => ExprKey::Interp(*pos),
+        Expr::Name { pos, .. } => ExprKey::Name(*pos),
+        Expr::Case { pos, .. } => ExprKey::Case(*pos),
+        Expr::Tuple { pos, .. } => ExprKey::Tuple(*pos),
+        Expr::List { pos, .. } => ExprKey::List(*pos),
+        Expr::Unbuilt { pos } => ExprKey::Unbuilt(*pos),
+        Expr::Hole { pos, .. } => ExprKey::Hole(*pos),
+        Expr::Break { pos } => ExprKey::Break(*pos),
+        Expr::Return { pos, .. } => ExprKey::Return(*pos),
+        Expr::Loop(l) => ExprKey::Loop(l.pos),
+        Expr::For(f) => ExprKey::For(f.pos),
+        Expr::Lambda(l) => ExprKey::Lambda(l.pos, l.end),
+        Expr::Call(c) => ExprKey::Call(c.pos, c.end),
+        Expr::Field { pos, .. } => ExprKey::Field(*pos),
+        Expr::Index { pos, .. } => ExprKey::Index(*pos),
+        Expr::Slice { pos, .. } => ExprKey::Slice(*pos),
+        Expr::Arith { op_pos, .. } => ExprKey::Arith(*op_pos),
+        Expr::Match(m) => ExprKey::Match(m.pos, m.arms.first().map(|a| a.end)),
+    }
+}
+
 /// Walks all functions and impl methods in `file` and records the checked type
-/// of every `Expr` keyed by its `Pos`, so cloned AST nodes in `CodeVal` retain
-/// their checked types.
-fn collect_pos_types(file: &File, types: &HashMap<usize, Ty>) -> HashMap<Pos, Ty> {
+/// of every `Expr` keyed by its `ExprKey`, so cloned AST nodes in `CodeVal`
+/// retain their checked types without position collisions.
+fn collect_expr_types(file: &File, types: &HashMap<usize, Ty>) -> HashMap<ExprKey, Ty> {
     let mut out = HashMap::new();
     for f in &file.functions {
-        collect_pos_types_stmts(&f.body, types, &mut out);
+        collect_expr_types_stmts(&f.body, types, &mut out);
     }
     for imp in &file.impls {
         for f in &imp.functions {
-            collect_pos_types_stmts(&f.body, types, &mut out);
+            collect_expr_types_stmts(&f.body, types, &mut out);
         }
     }
     out
@@ -3193,93 +3254,101 @@ fn collect_call_trait_expr(
     }
 }
 
-fn collect_pos_types_stmts(stmts: &[Stmt], types: &HashMap<usize, Ty>, out: &mut HashMap<Pos, Ty>) {
+fn collect_expr_types_stmts(
+    stmts: &[Stmt],
+    types: &HashMap<usize, Ty>,
+    out: &mut HashMap<ExprKey, Ty>,
+) {
     for stmt in stmts {
         match stmt {
             Stmt::Define { value, .. } | Stmt::Destructure { value, .. } => {
-                collect_pos_types_expr(value, types, out);
+                collect_expr_types_expr(value, types, out);
             }
             Stmt::Assign { at, value, .. } => {
                 if let Some(pair) = at {
-                    collect_pos_types_expr(&pair.0, types, out);
-                    collect_pos_types_expr(&pair.1, types, out);
+                    collect_expr_types_expr(&pair.0, types, out);
+                    collect_expr_types_expr(&pair.1, types, out);
                 }
-                collect_pos_types_expr(value, types, out);
+                collect_expr_types_expr(value, types, out);
             }
-            Stmt::Expr(e) => collect_pos_types_expr(e, types, out),
+            Stmt::Expr(e) => collect_expr_types_expr(e, types, out),
         }
     }
 }
 
-fn collect_pos_types_expr(expr: &Expr, types: &HashMap<usize, Ty>, out: &mut HashMap<Pos, Ty>) {
+fn collect_expr_types_expr(
+    expr: &Expr,
+    types: &HashMap<usize, Ty>,
+    out: &mut HashMap<ExprKey, Ty>,
+) {
     if let Some(ty) = types.get(&addr(expr)) {
-        out.entry(expr.pos()).or_insert_with(|| ty.clone());
+        out.entry(expr_key(expr)).or_insert_with(|| ty.clone());
     }
     match expr {
         Expr::Call(c) => {
             if let Some(t) = &c.through {
-                collect_pos_types_expr(t, types, out);
+                collect_expr_types_expr(t, types, out);
             }
             for a in &c.args {
-                collect_pos_types_expr(&a.value, types, out);
+                collect_expr_types_expr(&a.value, types, out);
             }
         }
         Expr::Arith { left, right, .. } => {
-            collect_pos_types_expr(left, types, out);
-            collect_pos_types_expr(right, types, out);
+            collect_expr_types_expr(left, types, out);
+            collect_expr_types_expr(right, types, out);
         }
-        Expr::Field { of, .. } => collect_pos_types_expr(of, types, out),
+        Expr::Field { of, .. } => collect_expr_types_expr(of, types, out),
         Expr::Case { payload, .. } => {
             if let Some(p) = payload {
-                collect_pos_types_expr(p, types, out);
+                collect_expr_types_expr(p, types, out);
             }
         }
         Expr::Tuple { items, .. } | Expr::List { items, .. } => {
             for it in items {
-                collect_pos_types_expr(it, types, out);
+                collect_expr_types_expr(it, types, out);
             }
         }
         Expr::Index { of, index, .. } => {
-            collect_pos_types_expr(of, types, out);
-            collect_pos_types_expr(index, types, out);
+            collect_expr_types_expr(of, types, out);
+            collect_expr_types_expr(index, types, out);
         }
         Expr::Slice { of, from, to, .. } => {
-            collect_pos_types_expr(of, types, out);
+            collect_expr_types_expr(of, types, out);
             if let Some(f) = from {
-                collect_pos_types_expr(f, types, out);
+                collect_expr_types_expr(f, types, out);
             }
             if let Some(t) = to {
-                collect_pos_types_expr(t, types, out);
+                collect_expr_types_expr(t, types, out);
             }
         }
         Expr::Match(m) => {
-            collect_pos_types_expr(&m.of, types, out);
+            collect_expr_types_expr(&m.of, types, out);
             for arm in &m.arms {
-                collect_pos_types_stmts(&arm.body, types, out);
+                collect_expr_types_stmts(&arm.body, types, out);
             }
         }
-        Expr::Lambda(l) => collect_pos_types_stmts(&l.body, types, out),
+        Expr::Lambda(l) => collect_expr_types_stmts(&l.body, types, out),
         Expr::Loop(l) => {
             if let Some(r) = &l.range {
-                collect_pos_types_expr(&r.from, types, out);
-                collect_pos_types_expr(&r.to, types, out);
+                collect_expr_types_expr(&r.from, types, out);
+                collect_expr_types_expr(&r.to, types, out);
             }
             if let Some(o) = &l.over {
-                collect_pos_types_expr(&o.value, types, out);
+                collect_expr_types_expr(&o.value, types, out);
             }
-            collect_pos_types_stmts(&l.body, types, out);
+            collect_expr_types_stmts(&l.body, types, out);
         }
-        Expr::For(f) => collect_pos_types_stmts(&f.round.body, types, out),
+        Expr::For(f) => collect_expr_types_stmts(&f.round.body, types, out),
         Expr::Interp { parts, .. } => {
             for p in parts {
                 if let Part::Expr(e) = p {
-                    collect_pos_types_expr(e, types, out);
+                    collect_expr_types_expr(e, types, out);
                 }
             }
         }
         Expr::Return { value, .. } => {
             if let Some(v) = value {
-                collect_pos_types_expr(v, types, out);
+                collect_expr_types_expr(v, types, out);
             }
         }
         Expr::Unbuilt { .. }
@@ -3529,7 +3598,7 @@ impl<'a> Evaluator<'a> {
         let expr = cv.as_expr()?;
         match expr {
             Expr::Lambda(l) => {
-                let ty = self.pos_types.get(&l.pos)?;
+                let ty = self.expr_types.get(&ExprKey::Lambda(l.pos, l.end))?;
                 let Ty::Fn(items) = ty else {
                     return None;
                 };
@@ -3567,8 +3636,8 @@ impl<'a> Evaluator<'a> {
                     && c.callee == "call"
                     && c.args.len() == 2
                 {
-                    let recv_ty = self.pos_types.get(&c.args[0].value.pos())?;
-                    let arg_ty = self.pos_types.get(&c.args[1].value.pos())?;
+                    let recv_ty = self.expr_types.get(&expr_key(&c.args[0].value))?;
+                    let arg_ty = self.expr_types.get(&expr_key(&c.args[1].value))?;
                     return self.resolve_call_trait_impl(recv_ty, arg_ty);
                 }
                 if c.qualifier.is_some()
@@ -3679,7 +3748,11 @@ impl<'a> Evaluator<'a> {
             }
             "__code_call_line" => Ok(Val::Int((pos.line % super::STEP) as i128)),
             "__code_call_column" => Ok(Val::Int(pos.col as i128)),
-            "__code_call_type" => match self.pos_types.get(&pos).cloned() {
+            "__code_call_type" => match self
+                .expr_types
+                .get(&ExprKey::Call(self.call_pos, self.call_end))
+                .cloned()
+            {
                 Some(t) if !t.unknown() => Ok(Val::Str(self.register_type(&t))),
                 _ => Ok(Val::Str(String::new())),
             },
@@ -3734,7 +3807,7 @@ impl<'a> Evaluator<'a> {
             "__code_type" => {
                 let cv = self.expect_code(&c.args[0].value, env)?;
                 let ty = match cv.last_stmt() {
-                    Some(Stmt::Expr(e)) => self.pos_types.get(&e.pos()).cloned(),
+                    Some(Stmt::Expr(e)) => self.expr_types.get(&expr_key(e)).cloned(),
                     _ => None,
                 };
                 match ty {
@@ -3798,6 +3871,14 @@ impl<'a> Evaluator<'a> {
                     _ => String::new(),
                 };
                 Ok(Val::Str(elem))
+            }
+            "__code_type_is_vector" => {
+                let key = self.expect_str(&c.args[0].value, env)?;
+                let is_vec = self
+                    .type_table
+                    .get(&key)
+                    .is_some_and(|ty| self.defs.vector_float(ty).is_some());
+                Ok(Val::Bool(is_vec))
             }
             "__code_array_type" => {
                 let Val::List(dim_vals) = self.eval_expr(&c.args[0].value, env)? else {
@@ -4872,7 +4953,7 @@ impl<'a> Evaluator<'a> {
                 let cv = self.expect_code(&c.args[0].value, env)?;
                 let mut out = Vec::new();
                 if let Some(Expr::For(f)) = cv.as_expr()
-                    && let Some(ty) = self.pos_types.get(&f.pos)
+                    && let Some(ty) = self.expr_types.get(&ExprKey::For(f.pos))
                 {
                     let dims: Vec<u64> = match ty {
                         Ty::Array(_, n) => vec![*n],
