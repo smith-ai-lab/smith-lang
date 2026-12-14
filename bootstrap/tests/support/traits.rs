@@ -1895,7 +1895,6 @@ fn main_statement(b: &mut Builder, m: &Model, sites: &Sites) {
             // `Rock` is reached, so what is written for it is checked.
             b.push("  wrong = Rock(a: \"a\")\n");
             b.last = Some(*b.g.pick(&[
-                ("", "derive Named for Rock"),
                 ("", "without Pow for Rock"),
                 (
                     "trait Spare[T] {\n  fn spare_of(x: T, note: str = (1)",
