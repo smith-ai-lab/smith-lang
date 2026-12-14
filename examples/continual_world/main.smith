@@ -6,7 +6,6 @@ use std.cli
 use std.console (Console, print)
 use std.gpu
 use std.nn (mse)
-use std.optim
 use std.random (seeded)
 use std.time (Instant, Time, between, milliseconds, now)
 
@@ -130,29 +129,6 @@ fn finish_metrics(name: str, acc: MetricsAcc, sched: PhaseSchedule, t0: Instant,
   )
 }
 
-fn step_path_a_gpu(
-  model: path_a.PathA,
-  frame_t: [16, 16]f32,
-  action: Action,
-  frame_next: [16, 16]f32,
-  cfg: path_a.PathAConfig,
-) -> path_a.StepResult <Gpu> {
-  with device(gpu)
-  path_a.observe_and_learn(model, frame_t, action, frame_next, cfg)
-}
-
-fn step_path_b_gpu(
-  model: path_b.PathB,
-  opt: optim.Muon[path_b.PathBHead],
-  frame_t: [16, 16]f32,
-  action: Action,
-  frame_next: [16, 16]f32,
-  cfg: path_b.PathBConfig,
-) -> path_b.PathBStepResult <Gpu> {
-  with device(gpu)
-  path_b.observe_and_learn(model, opt, frame_t, action, frame_next, cfg)
-}
-
 pub fn run_path_a(total_steps: Nat, use_shift: bool, use_cpu: bool) -> PathMetrics <Gpu, Time> {
   sched = make_schedule(total_steps, use_shift)
   mut model = path_a.path_a_init(seeded(1001))
@@ -171,9 +147,9 @@ pub fn run_path_a(total_steps: Nat, use_shift: bool, use_cpu: bool) -> PathMetri
     z_next = encode_frame(model.encoder, f_next)
     res = if use_cpu {
       with gpu.cpu()
-      step_path_a_gpu(model, f_t, act, f_next, cfg)
+      device(gpu) { path_a.observe_and_learn(model, f_t, act, f_next, cfg) }
     } else {
-      step_path_a_gpu(model, f_t, act, f_next, cfg)
+      device(gpu) { path_a.observe_and_learn(model, f_t, act, f_next, cfg) }
     }
 
     record_step(mut acc, sched, i, mse(res.pred, z_next), res.settle_steps)
@@ -203,9 +179,9 @@ pub fn run_path_b(total_steps: Nat, use_shift: bool, use_cpu: bool) -> PathMetri
 
     res = if use_cpu {
       with gpu.cpu()
-      step_path_b_gpu(model, opt, f_t, act, f_next, cfg)
+      device(gpu) { path_b.observe_and_learn(model, opt, f_t, act, f_next, cfg) }
     } else {
-      step_path_b_gpu(model, opt, f_t, act, f_next, cfg)
+      device(gpu) { path_b.observe_and_learn(model, opt, f_t, act, f_next, cfg) }
     }
 
     record_step(mut acc, sched, i, res.pre_loss, res.loop_steps)

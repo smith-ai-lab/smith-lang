@@ -32,6 +32,8 @@ fn fee(is_member: bool, w: f32, h: f32) -> f32 {
 }
 ```
 
+The same equivalence holds for built-in scopes such as `with device(gpu)` and inline `device(gpu) { ... }` ([Devices](devices.md)): `with` scopes the rest of the enclosing block, and the trailing-block form scopes a single expression and yields its value directly.
+
 ## What comes before and after
 
 The lines before `with` run as they are written, and the names they define may be used after it. The rest of the block is the lambda's block, and its last expression is the lambda's value.

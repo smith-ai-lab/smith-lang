@@ -3,7 +3,7 @@
 //! recursion — directly or transitively) and runs the scope on CPU until the
 //! SPIR-V and Metal emitters land.
 
-use smith::{check, lower, scalar};
+use smith::{check, emit_gpu_kernels, emit_gpu_msl_kernels, lower, scalar};
 
 use crate::Test;
 use crate::targets::{runnable, runs_as};
@@ -69,12 +69,30 @@ pub const ONCE: &[Test] = &[
         "bound_trait_impl_resolved_at_instantiation_is_checked_in_device_gpu",
         bound_trait_impl_resolved_at_instantiation_is_checked_in_device_gpu,
     ),
+    (
+        "inline_device_gpu_matches_wrapper_and_emits_spirv_and_msl",
+        inline_device_gpu_matches_wrapper_and_emits_spirv_and_msl,
+    ),
+    (
+        "inline_device_gpu_in_branches_loops_nested_and_mixed_functions",
+        inline_device_gpu_in_branches_loops_nested_and_mixed_functions,
+    ),
+    (
+        "inline_device_gpu_rejects_illegal_ops_and_missing_gpu_effect",
+        inline_device_gpu_rejects_illegal_ops_and_missing_gpu_effect,
+    ),
 ];
 
-pub const MACHINE: &[Test] = &[(
-    "device_gpu_executables_match_evaluator",
-    device_gpu_executables_match_evaluator,
-)];
+pub const MACHINE: &[Test] = &[
+    (
+        "device_gpu_executables_match_evaluator",
+        device_gpu_executables_match_evaluator,
+    ),
+    (
+        "inline_device_gpu_executables_match_evaluator",
+        inline_device_gpu_executables_match_evaluator,
+    ),
+];
 
 fn eval_stdout(source: &str) -> String {
     let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for:\n{source}"));
@@ -878,5 +896,268 @@ fn main() <Gpu> {
 "#;
     refused_with(bound_non_tail, &["tail recursion", "arena"]);
 }
+
+fn inline_device_gpu_matches_wrapper_and_emits_spirv_and_msl() {
+    let shared = r#"use std.console (Console, print)
+use std.gpu
+
+struct Stats {
+  total: f32
+  avg: f32
+}
+
+fn linear_step(w: [2, 3]f32, x: [3]f32, b: [2]f32) -> [2]f32 {
+  for o { sum(for k { w[o, k] * x[k] }) + b[o] }
+}
+"#;
+
+    let wrapper_source = format!(
+        r#"{shared}
+fn scale_gpu(xs: [4]f32, factor: f32) -> [4]f32 <Gpu> {{
+  with device(gpu)
+  for i {{ xs[i] * factor + 1.0 }}
+}}
+
+fn stats_gpu(xs: [4]f32) -> Stats <Gpu> {{
+  with device(gpu)
+  sq = for i {{ xs[i] * xs[i] }}
+  Stats(total: sum(sq), avg: mean(sq))
+}}
+
+fn linear_gpu(w: [2, 3]f32, x: [3]f32, b: [2]f32) -> [2]f32 <Gpu> {{
+  with device(gpu)
+  linear_step(w, x, b)
+}}
+
+fn main() <Console, Alloc> {{
+  with gpu.cpu()
+  xs: [4]f32 = [1.0, 2.0, 3.0, 4.0]
+  ys = scale_gpu(xs, 3.0)
+  st = stats_gpu(ys)
+  w: [2, 3]f32 = [[1.0, 2.0, 3.0], [-1.0, 0.5, 2.0]]
+  x3: [3]f32 = [2.0, 4.0, 6.0]
+  b: [2]f32 = [0.5, -1.0]
+  mv = linear_gpu(w, x3, b)
+  print("{{ys[0]}} {{ys[3]}} {{st.total}} {{st.avg}} {{mv[0]}} {{mv[1]}}")
+}}
+"#
+    );
+
+    let inline_source = format!(
+        r#"{shared}
+fn main() <Console, Alloc> {{
+  with gpu.cpu()
+  xs: [4]f32 = [1.0, 2.0, 3.0, 4.0]
+  factor: f32 = 3.0
+  ys = device(gpu) {{ for i {{ xs[i] * factor + 1.0 }} }}
+  st = device(gpu) {{
+    sq = for i {{ ys[i] * ys[i] }}
+    Stats(total: sum(sq), avg: mean(sq))
+  }}
+  w: [2, 3]f32 = [[1.0, 2.0, 3.0], [-1.0, 0.5, 2.0]]
+  x3: [3]f32 = [2.0, 4.0, 6.0]
+  b: [2]f32 = [0.5, -1.0]
+  mv = device(gpu) {{ linear_step(w, x3, b) }}
+  print("{{ys[0]}} {{ys[3]}} {{st.total}} {{st.avg}} {{mv[0]}} {{mv[1]}}")
+}}
+"#
+    );
+
+    let wrapper_out = eval_stdout(&wrapper_source);
+    let inline_out = eval_stdout(&inline_source);
+    assert_eq!(inline_out, wrapper_out);
+
+    let wrapper_spirv = emit_gpu_kernels(wrapper_source.as_bytes())
+        .unwrap_or_else(|e| panic!("wrapper SPIR-V failed: {e:?}"));
+    let inline_spirv = emit_gpu_kernels(inline_source.as_bytes())
+        .unwrap_or_else(|e| panic!("inline SPIR-V failed: {e:?}"));
+    assert!(
+        !inline_spirv.is_empty(),
+        "expected inline device(gpu) to emit SPIR-V kernels"
+    );
+    assert_eq!(inline_spirv.len(), wrapper_spirv.len());
+
+    let wrapper_msl = emit_gpu_msl_kernels(wrapper_source.as_bytes())
+        .unwrap_or_else(|e| panic!("wrapper MSL failed: {e:?}"));
+    let inline_msl = emit_gpu_msl_kernels(inline_source.as_bytes())
+        .unwrap_or_else(|e| panic!("inline MSL failed: {e:?}"));
+    assert!(
+        !inline_msl.is_empty(),
+        "expected inline device(gpu) to emit MSL kernels"
+    );
+    assert_eq!(inline_msl.len(), wrapper_msl.len());
+}
+
+fn inline_device_gpu_in_branches_loops_nested_and_mixed_functions() {
+    let source = r#"use std.console (Console, print)
+use std.gpu
+use std.list (push)
+
+enum Mode {
+  double
+  shift
+}
+
+fn cpu_only_handled(xs: [3]f32) -> [3]f32 {
+  with gpu.cpu()
+  device(gpu) { for i { xs[i] + 10.0 } }
+}
+
+fn run_mixed(mode: Mode, flag: bool) -> f32 <Gpu, Console, Alloc> {
+  // Host-only dynamic data and I/O in the same function outside device(gpu).
+  mut labels: List[str] = ["start"]
+  mut acc: [3]f32 = [1.0, 2.0, 3.0]
+
+  // Multiple inline device(gpu) blocks inside a loop.
+  loop step in 0..3 {
+    acc = device(gpu) { for i { acc[i] + 1.0 } }
+    if step == 1 {
+      push(mut labels, "mid")
+    }
+  }
+
+  // Inline device(gpu) inside match and if/else branches, plus `with device(gpu)` in a branch.
+  branched = match mode {
+    .double {
+      if flag {
+        device(gpu) { for i { acc[i] * 2.0 } }
+      } else {
+        with device(gpu)
+        for i { acc[i] * 3.0 }
+      }
+    }
+    .shift {
+      device(gpu) { for i { acc[i] + 5.0 } }
+    }
+  }
+
+  // Nested device(gpu) inside device(gpu), and two inline blocks in one expression.
+  nested = device(gpu) {
+    inner = device(gpu) { for i { branched[i] + 1.0 } }
+    sum(inner)
+  }
+  combined = device(gpu) { sum(acc) } + device(gpu) { sum(branched) }
+  if labels.size >= 2 {
+    print("{labels[0]} {labels[1]}")
+  }
+  nested + combined
+}
+
+fn main() <Console, Alloc> {
+  handled = cpu_only_handled([1.0, 2.0, 3.0])
+  with gpu.cpu()
+  a = run_mixed(.double, true)
+  b = run_mixed(.double, false)
+  c = run_mixed(.shift, true)
+  print("{handled[0]} {handled[2]} {a} {b} {c}")
+}
+"#;
+    let out = eval_stdout(source);
+    assert_eq!(
+        out,
+        "start mid\nstart mid\nstart mid\n11.0 13.0 78.0 108.0 78.0\n"
+    );
+
+    let spirv = emit_gpu_kernels(source.as_bytes())
+        .unwrap_or_else(|e| panic!("SPIR-V failed for mixed/nested inline device(gpu): {e:?}"));
+    let msl = emit_gpu_msl_kernels(source.as_bytes())
+        .unwrap_or_else(|e| panic!("MSL failed for mixed/nested inline device(gpu): {e:?}"));
+    assert!(!spirv.is_empty());
+    assert!(!msl.is_empty());
+}
+
+fn inline_device_gpu_rejects_illegal_ops_and_missing_gpu_effect() {
+    // 1. Missing `<Gpu>` effect on enclosing function without `with gpu.cpu()`.
+    let missing_gpu = r#"fn bad(xs: [3]f32) -> [3]f32 {
+  device(gpu) { for i { xs[i] * 2.0 } }
+}
+
+fn main() {
+  _ = bad([1.0, 2.0, 3.0])
+}
+"#;
+    refused_with(missing_gpu, &["Gpu"]);
+
+    // 2. Effect (`Console`) inside inline `device(gpu) { ... }`.
+    let console_in_block = r#"use std.console (Console, print)
+
+fn bad(xs: [3]f32) -> [3]f32 <Gpu, Console> {
+  res = device(gpu) {
+    print("nope")
+    for i { xs[i] * 2.0 }
+  }
+  res
+}
+
+fn main() <Gpu, Console> {
+  _ = bad([1.0, 2.0, 3.0])
+}
+"#;
+    refused_with(console_in_block, &["Console"]);
+
+    // 3. Capturing a dynamic-size outer local (`List[f32]`) inside inline `device(gpu) { ... }`.
+    let captures_list = r#"fn bad() -> f32 <Gpu, Alloc> {
+  xs: List[f32] = [1.0, 2.0]
+  device(gpu) { xs[0] }
+}
+
+fn main() <Gpu, Alloc> {
+  _ = bad()
+}
+"#;
+    refused_with(captures_list, &["fixed-size", "List"]);
+
+    // 4. Non-tail recursion inside inline `device(gpu) { ... }`.
+    let non_tail = r#"fn fact(n: Nat) -> Nat <Alloc>
+  decreases n
+{
+  if n == 0 { 1 } else { n * fact(n - 1) }
+}
+
+fn bad() -> Nat <Gpu, Alloc> {
+  device(gpu) { fact(4) }
+}
+
+fn main() <Gpu, Alloc> {
+  _ = bad()
+}
+"#;
+    refused_with(non_tail, &["tail recursion", "fact"]);
+
+    // 5. `device(gpu)` inside a `for` comprehension is refused.
+    let inside_for = r#"fn bad(xs: [3]f32) -> [3]f32 <Gpu> {
+  for i { device(gpu) { xs[i] * 2.0 } }
+}
+
+fn main() <Gpu> {
+  _ = bad([1.0, 2.0, 3.0])
+}
+"#;
+    refused_with(inside_for, &["Gpu"]);
+}
+
+fn inline_device_gpu_executables_match_evaluator() {
+    let source = r#"use std.console (Console, print)
+use std.gpu
+
+fn main() <Console, Alloc> {
+  with gpu.cpu()
+  mut xs: [4]f32 = [1.0, 2.0, 3.0, 4.0]
+  loop _i in 0..2 {
+    xs = device(gpu) { for j { xs[j] * 2.0 } }
+  }
+  total = device(gpu) { sum(for j { xs[j] + 1.0 }) }
+  print("{xs[0]} {xs[3]} {total}")
+}
+"#;
+    let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let expected = scalar::run(&program);
+    assert_eq!(expected.status, 0);
+    assert_eq!(expected.stdout, b"4.0 16.0 44.0\n");
+    for target in runnable() {
+        runs_as(source.as_bytes(), target, &expected);
+    }
+}
+
 
 
