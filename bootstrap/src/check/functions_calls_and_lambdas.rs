@@ -2060,6 +2060,25 @@ impl<'a> Checker<'a> {
                 self.check_std_secret_call(body, call, sig, &sol);
             }
             let gives = sig.gives.solved(&sol);
+            if defs.random_fill_kind(f).is_some()
+                && let Want::Ty(wanted @ (Ty::Array(of, _) | Ty::Matrix(of, _))) = want
+            {
+                if matches!(of.first(), Some(Ty::Float(_))) {
+                    return wanted.clone();
+                }
+                if of.first().is_some_and(|t| !t.unknown()) {
+                    self.errors.push(Error::new(
+                        call.pos,
+                        format!(
+                            "`{}` fills an array of floats, and `{}` has `{}` elements",
+                            written_name(&defs.file.functions[f].name),
+                            defs.text(wanted, body.scope),
+                            defs.text(&of[0], body.scope),
+                        ),
+                    ));
+                    return Ty::Unknown;
+                }
+            }
             if gives_back && self.kept_mistake(body, call, &defs.file.functions[f], &gives) {
                 self.finish_call_comptime(body, call, sig, None, &Ty::Unknown, &[], refused_errors);
                 return Ty::Unknown;

@@ -169,6 +169,23 @@ fn random_reached(file: &File, reached: &[Item]) -> Option<usize> {
 /// with, which are read with the trait and checked when a program reaches it.
 const RANDOM_DRAWS: &[&str] = &["split", "bits", "random_offset", "random_float_bits"];
 
+/// The functions of `std.random` that random array fills (`normal`/`uniform`)
+/// and `split_n` indexing lower to, loaded whenever a program uses any of them.
+const RANDOM_ARRAY_HELPERS: &[&str] = &[
+    "split_at",
+    "uniform",
+    "standard_normal",
+    "uniform_f64",
+    "normal_f64",
+];
+
+/// Which distribution a random array fill draws from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RandomFillKind {
+    Uniform,
+    Normal,
+}
+
 /// The items of the standard library that the compiler finds by name, as
 /// `library_item` does, and so are read with their module.
 const LEANED_ON: &[(&str, &str)] = &[
@@ -178,6 +195,7 @@ const LEANED_ON: &[(&str, &str)] = &[
     ("std.gpu", "Vec3"),
     ("std.gpu", "Vec4"),
     ("std.map", "Map"),
+    ("std.random", "SplitKeys"),
     ("std.secret", "Secret"),
     ("std.set", "Set"),
     ("std.task", "Frame"),
@@ -1659,6 +1677,7 @@ struct Defs<'a> {
     /// has that module.
     random: Option<usize>,
     key: Option<usize>,
+    split_keys: Option<usize>,
     /// The standard library's `Map`, which `std.map` defines, by its place in
     /// the file's structs, when the program has that module.
     map: Option<usize>,
@@ -3993,6 +4012,17 @@ fn check_file(
                 throughs.push((name, random.pos));
             }
         }
+        if let Some(random_fn) = (file.functions.iter()).find(|f| {
+            of_std(f.pos)
+                && matches!(
+                    written_name(&f.name),
+                    "normal" | "uniform" | "standard_normal" | "split_n"
+                )
+        }) {
+            for name in RANDOM_ARRAY_HELPERS {
+                throughs.push((name, random_fn.pos));
+            }
+        }
         let before = lazy.reads;
         loaded.extend(wanted.iter().copied());
         loaded.sort_unstable();
@@ -4163,6 +4193,29 @@ fn check_file(
             (file.functions.iter().enumerate())
                 .filter(|(_, f)| {
                     module_of(f.pos) == home && RANDOM_DRAWS.contains(&f.name.as_str())
+                })
+                .map(|(i, _)| Item::Fn(i)),
+        );
+        found = reach(&file, (&names, &resolution), &roots, true);
+    }
+    // Random array fills and `split_n` indexing lower to helpers of
+    // `std.random` that no line of the program calls directly.
+    if let Some(home) = found.items.iter().find_map(|item| match item {
+        Item::Fn(i) => {
+            let f = &file.functions[*i];
+            (of_std(f.pos)
+                && matches!(
+                    written_name(&f.name),
+                    "normal" | "uniform" | "standard_normal" | "split_n"
+                ))
+            .then(|| module_of(f.pos))
+        }
+        _ => None,
+    }) {
+        roots.extend(
+            (file.functions.iter().enumerate())
+                .filter(|(_, f)| {
+                    module_of(f.pos) == home && RANDOM_ARRAY_HELPERS.contains(&f.name.as_str())
                 })
                 .map(|(i, _)| Item::Fn(i)),
         );
@@ -4625,6 +4678,7 @@ fn build_defs<'a>(
         from_request: library_item(file, items, "std.http", Kind::Trait, "FromRequest"),
         random: library_item(file, items, "std.random", Kind::Trait, "Random"),
         key: library_item(file, items, "std.random", Kind::Struct, "Key"),
+        split_keys: library_item(file, items, "std.random", Kind::Struct, "SplitKeys"),
         map: library_item(file, items, "std.map", Kind::Struct, "Map"),
         set: library_item(file, items, "std.set", Kind::Struct, "Set"),
         secret: library_item(file, items, "std.secret", Kind::Struct, "Secret"),
@@ -9421,6 +9475,7 @@ impl<'a> Typed<'a> {
             Ty::List(_) | Ty::Slice(_) | Ty::Array(..) | Ty::Matrix(..) | Ty::Text | Ty::Unknown
         ) || defs.is_secret_array(&container)
             || defs.is_secret_slice(&container)
+            || defs.is_split_keys(&container)
         {
             return Ok(None);
         }
@@ -10057,6 +10112,7 @@ impl<'a> Checker<'a> {
             kernel_calls: Vec::new(),
             invariant: false,
             fors: 0,
+            for_indices: Vec::new(),
             in_gpu: 0,
             ensuring: false,
             unused_effects: Vec::new(),
@@ -10257,6 +10313,9 @@ struct Checker<'a> {
     /// How many `for`s the expression being checked is in, whose blocks may
     /// need no effect but `alloc`.
     fors: usize,
+    /// Index names of each enclosing `for` comprehension, innermost last,
+    /// used to validate `split_n` key indexing (`keys[i]`).
+    for_indices: Vec<Vec<String>>,
     /// How many `with device(gpu)` scopes the expression being checked is in,
     /// whose bodies may carry no effects.
     in_gpu: usize,

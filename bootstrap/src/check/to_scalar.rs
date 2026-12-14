@@ -3133,6 +3133,13 @@ impl<'a> Lowering<'a> {
                 let op = self.bits_function(call).expect("a function of `Bits`");
                 self.bits_call(out, expr, call, op, env)
             }
+            Expr::Call(call)
+                if self.random_fill_kind(call).is_some()
+                    && matches!(typed.type_of(expr, env), Ty::Array(..) | Ty::Matrix(..)) =>
+            {
+                let kind = self.random_fill_kind(call).expect("random fill");
+                self.random_array_fill(out, expr, call, kind, env)
+            }
             Expr::Call(call) if self.compares_scalars(call, "eq", env) => {
                 self.equal_scalars(out, call, env)
             }
@@ -3484,6 +3491,9 @@ impl<'a> Lowering<'a> {
             Expr::List { items, .. } => self.list_literal(out, expr, items, env),
             Expr::Slice { of, from, to, .. } => {
                 self.piece(out, expr, (of, from.as_deref(), to.as_deref()), env)
+            }
+            Expr::Index { of, index, .. } if defs.is_split_keys(&typed.type_of(of, env)) => {
+                self.split_key_element(out, of, index, env)
             }
             Expr::Index { of, index, .. } if self.over_array(expr, env) => {
                 self.array_element(out, expr, (of, index), env)

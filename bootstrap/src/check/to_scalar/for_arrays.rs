@@ -5214,3 +5214,171 @@ fn element_type_of(ty: &Ty) -> Option<ElementType> {
         _ => None,
     }
 }
+
+impl<'a> Lowering<'a> {
+    pub(super) fn random_fill_kind(&self, call: &Call) -> Option<RandomFillKind> {
+        if call.qualifier.is_some() || call.through.is_some() {
+            return None;
+        }
+        let f = self.typed.defs.function(call.name_pos, &call.callee)?;
+        self.typed.defs.random_fill_kind(f)
+    }
+
+    /// Lowers `normal(take key)` / `uniform(take key)` where an array or matrix
+    /// of floats is expected: loops over flat element indices `0..size`, derives
+    /// each element's child key via `split_at(key, idx)`, draws one float, and
+    /// stores it into the inline frame or boxed array buffer.
+    pub(super) fn random_array_fill(
+        &mut self,
+        out: &mut Out<'a>,
+        expr: &'a Expr,
+        call: &'a Call,
+        kind: RandomFillKind,
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let ty = self.typed.type_of(expr, env);
+        let (element, size) = ty.elements().expect("checked");
+        let (_, key_vals) = self.expr(out, &call.args[0].value, env);
+        if size == 0 {
+            return (ty.clone(), Vec::new());
+        }
+        let Ty::Float(fl) = *element else {
+            unreachable!("checked float array element");
+        };
+        let boxed = self.is_boxed_array(&ty);
+        let home = if boxed {
+            let (frame, scalars, stride) = self.alloc_boxed_array(out, element, size);
+            Home {
+                frame,
+                scalars,
+                stride,
+                size,
+            }
+        } else {
+            let kinds = self.scalars(element);
+            let (places, stride) = form::element(&kinds);
+            let frame = out.emit(
+                form::Op::Frame {
+                    bytes: size * stride,
+                },
+                vec![form::Type::Address],
+            )[0];
+            Home {
+                frame,
+                scalars: kinds.into_iter().zip(places).collect(),
+                stride,
+                size,
+            }
+        };
+
+        let draw_fn = match (kind, fl) {
+            (RandomFillKind::Uniform, Float::F32) => "uniform",
+            (RandomFillKind::Uniform, Float::F64) => "uniform_f64",
+            (RandomFillKind::Normal, Float::F32) => "standard_normal",
+            (RandomFillKind::Normal, Float::F64) => "normal_f64",
+        };
+        let key_ty = self.key_ty();
+
+        let start = out.int(form::Bits::B64, 0);
+        let limit = out.int(form::Bits::B64, i128::from(size));
+        let head = out.new_block();
+        let idx = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[head].params = vec![idx];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![start],
+        });
+        out.current = head;
+        let cond = out.compare(form::Compare::LessU, idx, limit);
+        let body = out.new_block();
+        let done = out.new_block();
+        out.blocks[head].end = form::End::Switch {
+            on: cond,
+            jumps: vec![
+                form::Jump {
+                    block: done,
+                    args: Vec::new(),
+                },
+                form::Jump {
+                    block: body,
+                    args: Vec::new(),
+                },
+            ],
+        };
+        out.current = body;
+        let mut split_args = key_vals;
+        split_args.push(idx);
+        let child = self.call_random(out, "split_at", split_args, &key_ty);
+        let drawn = self.call_random(out, draw_fn, child, element);
+        let stride_v = out.int(form::Bits::B64, i128::from(home.stride));
+        let off = out.binary(form::Binary::Mul, idx, stride_v);
+        let base = out.binary(form::Binary::Add, home.frame, off);
+        for (&val, &(sty, place)) in drawn.iter().zip(&home.scalars) {
+            let to = out.moved(base, place);
+            out.emit(
+                form::Op::Store {
+                    ty: sty,
+                    address: to,
+                    value: val,
+                },
+                Vec::new(),
+            );
+        }
+        let one = out.int(form::Bits::B64, 1);
+        let next = out.binary(form::Binary::Add, idx, one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![next],
+        });
+        out.current = done;
+        let values = if boxed {
+            vec![home.frame]
+        } else {
+            out.load_array(&home)
+        };
+        (ty, values)
+    }
+
+    /// Lowers `keys[i]` (or `keys[i, j]`) where `keys` is a `SplitKeys` from
+    /// `split_n`: computes the flat `u64` index from the loop index(es) and
+    /// derives the per-iteration `Key` via `split_at(parent, flat)` without
+    /// materializing an array of keys.
+    pub(super) fn split_key_element(
+        &mut self,
+        out: &mut Out<'a>,
+        of: &'a Expr,
+        index: &'a Expr,
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let (_, parent_vals) = self.expr(out, of, env);
+        let at: Vec<&Expr> = match index {
+            Expr::Tuple { items, .. } => items.iter().collect(),
+            one => vec![one],
+        };
+        let mut flat: Option<form::Value> = None;
+        for e in at {
+            let (Ty::Int(int_ty), vals) = self.expr(out, e, env) else {
+                unreachable!("checked `for` index");
+            };
+            let v = if bits_of(int_ty) == form::Bits::B64 {
+                vals[0]
+            } else {
+                out.widen(false, vals[0])
+            };
+            flat = Some(match flat {
+                None => v,
+                Some(acc) => {
+                    let dim = out.int(form::Bits::B64, int_ty.max() + 1);
+                    let scaled = out.binary(form::Binary::Mul, acc, dim);
+                    out.binary(form::Binary::Add, scaled, v)
+                }
+            });
+        }
+        let flat = flat.expect("at least one index");
+        let mut args = parent_vals;
+        args.push(flat);
+        let key_ty = self.key_ty();
+        let child = self.call_random(out, "split_at", args, &key_ty);
+        (key_ty, child)
+    }
+}

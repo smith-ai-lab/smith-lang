@@ -571,6 +571,8 @@ enum Flow<'e> {
     Taken(&'e str),
     /// It is the list taken by `loop x in take xs`.
     LoopTake,
+    /// It is a `SplitKeys` taken by a `for` loop.
+    ForTake,
 }
 
 /// An active loop being checked, for `break` exits and `loop x in take xs`
@@ -742,6 +744,8 @@ struct Walk<'a> {
     unmarked: Vec<(Call, Vec<Pos>)>,
     /// The place of each call in `unmarked`, with where it is in it.
     marking: HashMap<usize, usize>,
+    /// Active `for` loops' consumed `SplitKeys` places: `(place_path, slot_name)`.
+    for_split_keys: Vec<Vec<(Path, String)>>,
 }
 
 /// The places of the expressions of `f` that give back a value a parameter
@@ -829,6 +833,7 @@ pub(super) fn check(
         given_back: given_back(f),
         unmarked: Vec::new(),
         marking: HashMap::new(),
+        for_split_keys: Vec::new(),
     };
     let flow = if f.result.is_some() || crate::parser::value_name(&f.name).is_some() {
         Flow::Returned
@@ -1499,6 +1504,7 @@ impl<'a> Walk<'a> {
                 Flow::Stored => "stored".to_string(),
                 Flow::Taken(callee) => format!("passed to the `take` parameter of `{callee}`"),
                 Flow::LoopTake => "taken by `loop`".to_string(),
+                Flow::ForTake => "taken by `for`".to_string(),
                 Flow::Lend => unreachable!("checked"),
             };
             let whole = if path.1.is_empty() {
@@ -1567,6 +1573,7 @@ impl<'a> Walk<'a> {
                         format!("passed to the `take` parameter of `{callee}`")
                     }
                     Flow::LoopTake => "taken by `loop`".to_string(),
+                    Flow::ForTake => "taken by `for`".to_string(),
                     Flow::Lend | Flow::Bind => unreachable!("handled above"),
                 };
                 let whole = if path.1.is_empty() {
@@ -1760,6 +1767,41 @@ impl<'a> Walk<'a> {
                 }
             }
             Expr::Index { of, index, pos } => {
+                if self
+                    .types
+                    .get(&addr(&**of))
+                    .is_some_and(|ty| self.defs.is_split_keys(ty))
+                {
+                    self.eval(st, index, Flow::Lend);
+                    let slot = self.place(of).and_then(|path| {
+                        self.for_split_keys
+                            .last()
+                            .and_then(|keys| keys.iter().find(|(p, _)| *p == path))
+                            .map(|(_, s)| s.clone())
+                    });
+                    if let Some(slot) = slot {
+                        if let Some(moved) = st {
+                            let slot_path = (slot.clone(), Vec::new());
+                            if let Some((_, at)) =
+                                moved.gone.iter().find(|(p, _)| overlap(p, &slot_path))
+                            {
+                                let message = format!(
+                                    "`{}` is used here, after it was given away at {}:{}",
+                                    written_expr(e),
+                                    at.line,
+                                    at.col
+                                );
+                                self.reused.insert(slot);
+                                self.error(*pos, message);
+                            } else if !matches!(flow, Flow::Lend) {
+                                moved.gone.push((slot_path, *pos));
+                            }
+                        }
+                    } else {
+                        self.eval(st, of, flow);
+                    }
+                    return Eval::none();
+                }
                 let inner = self.eval(st, of, Flow::Lend);
                 self.eval(st, index, Flow::Lend);
                 self.indexed(*pos, of, index);
@@ -1852,7 +1894,7 @@ impl<'a> Walk<'a> {
             }
             // The elements of a `for` have `Copy`, so each is only looked at.
             Expr::For(f) => {
-                self.looping(st, &f.round);
+                self.for_expr(st, f);
                 Eval::none()
             }
             Expr::Break { pos } => {
@@ -1970,6 +2012,7 @@ impl<'a> Walk<'a> {
                         format!("passed to the `take` parameter of `{callee}`")
                     }
                     Flow::LoopTake => "taken by `loop`".to_string(),
+                    Flow::ForTake => "taken by `for`".to_string(),
                     Flow::Lend | Flow::Bind => unreachable!("checked"),
                 };
                 self.error(
@@ -2390,7 +2433,48 @@ impl<'a> Walk<'a> {
         Eval { lent, borrows }
     }
 
+    fn for_expr(&mut self, st: &mut State, f: &crate::parser::For) {
+        let mut nested_for_indices: HashSet<usize> = HashSet::new();
+        for e in exprs(values(&f.round.body)) {
+            if let Expr::For(inner) = e {
+                for ie in exprs(values(&inner.round.body)) {
+                    if matches!(ie, Expr::Index { .. }) {
+                        nested_for_indices.insert(addr(ie));
+                    }
+                }
+            }
+        }
+        let mut consumed: Vec<(Path, String)> = Vec::new();
+        for e in exprs(values(&f.round.body)) {
+            if let Expr::Index { of, .. } = e
+                && !nested_for_indices.contains(&addr(e))
+                && self
+                    .types
+                    .get(&addr(&**of))
+                    .is_some_and(|ty| self.defs.is_split_keys(ty))
+                && let Some(path) = self.place(of)
+                && self.visible.iter().any(|(n, _)| *n == path.0)
+                && !consumed.iter().any(|(p, _)| *p == path)
+            {
+                self.eval(st, of, Flow::ForTake);
+                let slot = format!(
+                    "__split_key_{}_{}",
+                    self.for_split_keys.len(),
+                    written(&path)
+                );
+                consumed.push((path, slot));
+            }
+        }
+        self.for_split_keys.push(consumed);
+        self.looping_with(st, &f.round, true);
+        self.for_split_keys.pop();
+    }
+
     fn looping(&mut self, st: &mut State, l: &Loop) {
+        self.looping_with(st, l, false);
+    }
+
+    fn looping_with(&mut self, st: &mut State, l: &Loop, is_for_round: bool) {
         let (entry, saved) = (st.clone(), self.drops.clone());
         let root = l.over.as_ref().and_then(|over| {
             over.take.is_none().then(|| match self.place(&over.value) {
@@ -2401,7 +2485,7 @@ impl<'a> Walk<'a> {
         if let Some(root) = &root {
             self.consumed.remove(root);
         }
-        self.looping_once(st, l);
+        self.looping_once(st, l, is_for_round);
         // A loop over a list that gives an element on may have given on some
         // of the others in an earlier round, so it owns none of them, wherever
         // in the block it is dropped. The loop is read again with the list
@@ -2412,11 +2496,11 @@ impl<'a> Walk<'a> {
             *self.drops = saved;
             *st = entry;
             self.consume = Some(root);
-            self.looping_once(st, l);
+            self.looping_once(st, l, is_for_round);
         }
     }
 
-    fn looping_once(&mut self, st: &mut State, l: &Loop) {
+    fn looping_once(&mut self, st: &mut State, l: &Loop, is_for_round: bool) {
         if let Some(range) = &l.range {
             self.eval(st, &range.from, Flow::Lend);
             self.eval(st, &range.to, Flow::Lend);
@@ -2610,6 +2694,13 @@ impl<'a> Walk<'a> {
                 self.block(&mut round, &l.body, Flow::Lend);
                 if !over_borrows.is_empty() {
                     self.check_held_borrow(&round, &held, over_owned_list);
+                }
+                if is_for_round
+                    && let (Some(keys), Some(moved)) = (self.for_split_keys.last(), &mut round)
+                {
+                    for (_, slot) in keys {
+                        moved.gone.retain(|(p, _)| p.0 != *slot);
+                    }
                 }
             }
             let wider = join(head.clone(), round.clone());

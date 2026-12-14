@@ -5,9 +5,10 @@ description: Random bits from a key, distributions as ordinary structs with the 
 status: partial
 built:
   - "`std.random` with `Key`, `bits`, `split`, `seeded`, and `fresh`, and the generator of [The generator](#the-generator), which a test checks against the vectors Random123 publishes and against a model of it written in Rust"
-  - "`uniform` and `standard_normal`, on every target and in the evaluator, which a test checks against a model written in Rust and for their mean and variance over 10000 keys"
+  - "`uniform`, `normal`, and `standard_normal` (scalars and array fills), on every target and in the evaluator, which tests check against a model written in Rust and for their mean and variance"
+  - "`split_n` and per-iteration `keys[i]` indexing inside `for` comprehensions, as [Random arrays](../language/random-arrays.md) describes"
   - "the trait `Random` and its `random`, which [Random values for tests](../language/random.md) describes, with the impl for `str` written in Smith and the ones a number, a float, a struct, an enum, or a tuple is given made by the compiler from `split`, `bits`, `random_offset`, and `random_float_bits`, the last two of which no program calls by name"
-  - "not built: `Sample`, `LogProb`, and `split_n`"
+  - "not built: `Sample` and `LogProb`"
 ---
 
 # Random

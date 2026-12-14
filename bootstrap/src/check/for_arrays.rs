@@ -342,6 +342,8 @@ impl<'a> Checker<'a> {
             body.names.push((name.to_string(), index));
         }
         self.fors += 1;
+        self.for_indices
+            .push(indices.iter().map(|(n, _)| n.clone()).collect());
         let wanted = match &element {
             Some(t) => Want::Ty(t.clone()),
             None => Want::Any,
@@ -355,6 +357,7 @@ impl<'a> Checker<'a> {
             }
             End::Empty | End::Binding(_) => Ty::Nothing,
         };
+        self.for_indices.pop();
         self.fors -= 1;
         body.truncate_names(outer);
         let element = match element {
@@ -491,5 +494,66 @@ impl<'a> Checker<'a> {
             }
         }
         element.clone()
+    }
+
+    /// Checks `keys[i]` (or `keys[i, j]`) where `keys` is a `SplitKeys` from
+    /// `split_n`: allowed only inside a `for` loop, indexed by the innermost
+    /// `for` loop's own distinct indices, giving a `Key`.
+    pub(super) fn split_keys_index(
+        &mut self,
+        body: &mut Body<'a>,
+        of: &Expr,
+        index: &Expr,
+        pos: Pos,
+    ) -> Ty {
+        let at: Vec<&Expr> = match index {
+            Expr::Tuple { items, .. } => items.iter().collect(),
+            one => vec![one],
+        };
+        for e in &at {
+            self.expr(body, e, &Want::Any);
+        }
+        let Some(loop_indices) = self.for_indices.last() else {
+            self.errors.push(Error::new(
+                pos,
+                format!(
+                    "`{}` can only be read inside a `for` at the loop's own index",
+                    written_expr(of)
+                ),
+            ));
+            return Ty::Unknown;
+        };
+        let mut seen: Vec<&str> = Vec::with_capacity(at.len());
+        let valid = at.len() == loop_indices.len()
+            && at.iter().all(|e| {
+                if let Expr::Name { name, .. } = e
+                    && loop_indices.iter().any(|li| li == name)
+                    && !seen.contains(&name.as_str())
+                {
+                    seen.push(name.as_str());
+                    true
+                } else {
+                    false
+                }
+            });
+        if !valid {
+            let expected = format!("`{}[{}]`", written_expr(of), loop_indices.join(", "));
+            self.errors.push(
+                Error::new(
+                    pos,
+                    format!(
+                        "`{}` must be read at the `for` loop's own index, not `{}`",
+                        written_expr(of),
+                        written_expr(index)
+                    ),
+                )
+                .with_fix(format!("write {expected}")),
+            );
+            return Ty::Unknown;
+        }
+        self.defs
+            .key
+            .map(|k| Ty::Struct(k, Vec::new()))
+            .unwrap_or(Ty::Unknown)
     }
 }

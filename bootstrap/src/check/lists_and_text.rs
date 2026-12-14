@@ -664,6 +664,9 @@ impl<'a> Checker<'a> {
                 _ => {}
             }
         }
+        if self.defs.is_split_keys(&list) {
+            return self.split_keys_index(body, of, index, pos);
+        }
         if !matches!(list, Ty::List(_) | Ty::Slice(_) | Ty::Array(..) | Ty::Text) {
             return self.indexed(body, (of, index, pos), &list);
         }
