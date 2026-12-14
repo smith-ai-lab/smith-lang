@@ -297,6 +297,106 @@ impl System for Linux {
                 asm.mov_w(X0, 0);
                 return;
             }
+            Raw::CpuCount => {
+                // Returns 64-bit CPU affinity mask via sched_getaffinity(0, 8, &mask).
+                asm.reserve_stack(16);
+                asm.mov_w(X0, 0);
+                asm.store(Place::Frame(0), X0, 8);
+                asm.mov_w(X0, 0);
+                asm.mov_w(X1, 8);
+                asm.stack_address(X2, 0);
+                asm.mov_w(X8, 123); // SYS_sched_getaffinity
+                asm.svc();
+                asm.load(X0, 8, false, Place::Frame(0));
+                asm.release_stack(16);
+                return;
+            }
+            Raw::ThreadSpawn => {
+                // X0 = worker_addr, X1 = slice_ptr ([start, end, ctx]),
+                // X2 = stack_top (16-byte aligned), X3 = ctid_ptr (u32*).
+                // Linux arm64 clone(flags: x0, stack: x1, ptid: x2, tls: x3, ctid: x4).
+                const X9: u32 = 9;
+                const X10: u32 = 10;
+                let parent_done = asm.label();
+                asm.add_or_sub_imm(true, X9, X2, 16); // child_stack = stack_top - 16
+                asm.store(Place::At(X9), X0, 8);
+                asm.store(Place::Displaced { base: X9, disp: 8 }, X1, 8);
+                asm.mov(X4, X3); // ctid_ptr in X4
+                asm.mov(X1, X9); // child_stack in X1
+                // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_CHILD_CLEARTID
+                asm.mov64(X0, 0x0021_0f00);
+                asm.mov_w(X2, 0); // ptid = NULL
+                asm.mov_w(X3, 0); // tls = NULL
+                asm.mov_w(X8, 220); // SYS_clone
+                asm.svc();
+                // cmp x0, #0; b.ne parent_done
+                asm.word(0xf100_001f);
+                asm.cond(arm64::NE, parent_done);
+                // Child thread: SP == child_stack (16-byte aligned).
+                asm.load(X9, 8, false, Place::Frame(0)); // worker_addr
+                asm.load(X10, 8, false, Place::Frame(8)); // slice_ptr
+                asm.load(X0, 8, false, Place::At(X10)); // start
+                asm.load(X1, 8, false, Place::Displaced { base: X10, disp: 8 }); // end
+                asm.load(
+                    X2,
+                    8,
+                    false,
+                    Place::Displaced {
+                        base: X10,
+                        disp: 16,
+                    },
+                ); // ctx
+                asm.call_reg(X9);
+                asm.mov_w(X0, 0);
+                asm.mov_w(X8, 93); // SYS_exit (thread exit only)
+                asm.svc();
+                asm.bind(parent_done);
+                return;
+            }
+            Raw::ThreadJoin => {
+                // X0 = ctid_ptr (u32*). Wait via FUTEX_WAIT until *ctid_ptr == 0.
+                const X9: u32 = 9;
+                let again = asm.label();
+                let done = asm.label();
+                asm.mov(X9, X0);
+                asm.bind(again);
+                asm.load(X2, 4, false, Place::At(X9));
+                // cmp w2, #0; b.eq done
+                asm.word(0x7100_005f);
+                asm.cond(arm64::NE ^ 1, done);
+                asm.mov(X0, X9);
+                asm.mov_w(X1, 0); // FUTEX_WAIT
+                asm.mov_w(X3, 0); // timeout = NULL
+                asm.mov_w(X4, 0);
+                asm.mov_w(X5, 0);
+                asm.mov_w(X8, 98); // SYS_futex
+                asm.svc();
+                asm.branch(again);
+                asm.bind(done);
+                asm.mov_w(X0, 0);
+                return;
+            }
+            Raw::ThreadCall => {
+                unreachable!("ThreadCall is lowered directly in arm64")
+            }
+            Raw::ThreadAlloc => {
+                // X0 = bytes -> mmap(NULL, bytes, PROT_RW, MAP_PRIVATE|MAP_ANON, -1, 0)
+                asm.mov(X1, X0);
+                asm.mov_w(X0, 0);
+                asm.mov_w(X2, PROT_READ_WRITE);
+                asm.mov_w(X3, MAP_PRIVATE_ANONYMOUS);
+                asm.mov64(X4, u64::MAX);
+                asm.mov_w(X5, 0);
+                asm.mov_w(X8, SYS_MMAP);
+                asm.svc();
+                return;
+            }
+            Raw::ThreadFree => {
+                // X0 = ptr, X1 = bytes -> munmap(ptr, bytes)
+                asm.mov_w(X8, 215); // SYS_munmap
+                asm.svc();
+                return;
+            }
         };
         asm.mov_w(X8, number);
         asm.svc();

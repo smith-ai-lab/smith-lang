@@ -1800,13 +1800,22 @@ impl Machine<'_> {
                         ..
                     } => vec![Word::Int(0)],
                     Op::System {
+                        call: System::Raw(super::Raw::CpuCount),
+                        ..
+                    } => vec![Word::Int(1)],
+                    Op::System {
                         call:
                             System::Raw(
                                 super::Raw::GpuRead
                                 | super::Raw::GpuWrite
                                 | super::Raw::GpuOpen
                                 | super::Raw::GpuClose
-                                | super::Raw::GpuGetenv,
+                                | super::Raw::GpuGetenv
+                                | super::Raw::ThreadSpawn
+                                | super::Raw::ThreadJoin
+                                | super::Raw::ThreadCall
+                                | super::Raw::ThreadAlloc
+                                | super::Raw::ThreadFree,
                             ),
                         ..
                     } => vec![Word::Int(-38i64 as u64)],
@@ -1917,6 +1926,15 @@ impl Machine<'_> {
                     Op::System {
                         call: System::Halt, ..
                     } => return Err(Ended(0)),
+                    Op::System {
+                        call: System::ParallelFor { worker, .. },
+                        args,
+                    } => {
+                        let total = get(&args[0]);
+                        let ctx = get(&args[1]);
+                        self.call(*worker, vec![Word::Int(0), total, ctx])?;
+                        Vec::new()
+                    }
                     // A failure ends the program unless the poll that is running
                     // the task catches it, which `failed` tells.
                     Op::System {

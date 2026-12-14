@@ -29,6 +29,7 @@ mod inline;
 mod ln;
 mod lookup;
 mod narrow;
+mod parallel;
 pub mod pool;
 mod recur;
 mod remat;
@@ -493,6 +494,12 @@ pub enum System {
     MmioReadU32,
     /// Halts or powers off the CPU/machine cleanly () -> ().
     Halt,
+    /// Runs `worker(start, end, ctx)` over `[0, total)` partitioned across
+    /// worker threads via `runner(worker_addr, total, ctx)` on multi-threaded
+    /// native targets, or synchronously as `worker(0, total, ctx)` on
+    /// single-threaded targets (Wasm, freestanding, evaluator). Takes
+    /// `(total: u64, ctx: Address)` and gives nothing.
+    ParallelFor { worker: usize, runner: usize },
 }
 
 /// The calls of the kernel that a program asks for with `System::Raw`, each
@@ -644,6 +651,23 @@ pub enum Raw {
     /// Calls macOS Metal `objc_msgSend(enc, sel, tg_size, tpg_size)` where
     /// `sizes_ptr` points to `[dx, dy, dz, lx, ly, lz: u64]`.
     GpuMtlDispatch,
+    /// Returns the number of online CPU threads (clamped to `[1, 8]`), or `1`
+    /// on targets without OS thread support.
+    CpuCount,
+    /// Spawns an OS worker thread running `worker_addr(start, end, ctx)` where
+    /// `slice_ptr` holds `[start: u64, end: u64, ctx: Address]`, using
+    /// `stack_top` and `ctid_ptr`. Returns `> 0` on success or `< 0` on error.
+    ThreadSpawn,
+    /// Waits for a spawned worker thread identified by `ctid_ptr` to finish.
+    ThreadJoin,
+    /// Calls `worker_addr(start, end, ctx)` synchronously on the calling thread
+    /// using Smith's internal calling convention.
+    ThreadCall,
+    /// Allocates an OS worker thread stack (`bytes`) via `mmap`, returning its
+    /// address as `u64` (or `< 0` on error).
+    ThreadAlloc,
+    /// Releases an OS worker thread stack `(ptr, bytes)` via `munmap`.
+    ThreadFree,
 }
 
 /// What an instruction does with two integers of the same size, except a

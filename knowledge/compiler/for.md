@@ -32,4 +32,10 @@ A reduction is a part of the nest and not a loop that happens to add, so a pass 
 - **Layout.** No address is observable, so the compiler is free to store an array of structs as one array per field.
 - **Devices.** Inside `with device(gpu)`, each fused loop nest becomes a GPU kernel.
 
-None is built. Each is one step over the kernel form, and the nests that leave it are the nests the next reads.
+## What is built on CPU
+
+- **Elementwise `f32` SIMD and parallel dispatch.** 1D and 2D pure elementwise `f32` `for` comprehensions (`a[i] + b[i]`, `a[i] * k`, `a[i, j] * b[i, j] + c[i, j]`, etc.) lower to flat stride-4 loops that `scalar::unroll` vectorizes to 4-wide 128-bit SIMD (`Type::Vector(Lane::Float(F32))`, SSE on x86-64 and NEON on arm64) with a scalar tail loop for non-multiples of 4. Large tensors (`total >= 4096`) partition disjoint output slices across OS worker threads via `System::ParallelFor` (using direct `clone`/`futex`/`sched_getaffinity` syscalls on Linux, and falling back synchronously on single-threaded targets, Wasm, freestanding, and the evaluator).
+- **Reductions (`sum`, `mean`).** `sum`/`mean` `f32` reduction loops vectorize in `scalar::unroll` to 4-wide SIMD accumulator loops reduced deterministically with `Op::VectorSum` (`(l0 + l1) + (l2 + l3)`) followed by a scalar tail loop.
+- **Cache-tiled GEMM micro-kernel.** 2D `f32` matrix contractions (`for i, j { sum(for k { a[i, k] * b[k, j] }) }`, including transposed `a[k, i]`) lower to a shared cache-tiled (`NC = 64`, `KC = 64`) `<gemm_f32_rows>` kernel — keeping binaries compact — upgraded on x86-64 and arm64 to a 4×8 register-blocked SIMD micro-kernel (8 × `v4f32` accumulators live across the `KC` loop, with 4×4, 4×1, 1×4, and 1×1 tails for arbitrary shapes). Large matrices (`m >= 64` and `m * n * k >= 262,144`) partition disjoint output row ranges across worker threads via `System::ParallelFor`.
+- **`with gpu.cpu()`.** Inside `with device(gpu)` and `std.gpu.run`, when `with gpu.cpu()` handles `<Gpu>` on the host CPU, every `for` comprehension, reduction, and GEMM contraction runs through the same SIMD and multithreaded CPU paths.
+

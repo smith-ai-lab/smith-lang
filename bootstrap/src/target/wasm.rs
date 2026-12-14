@@ -1629,6 +1629,12 @@ impl Lowering<'_> {
             | System::Halt => {
                 unreachable!("a module that asks for hardware is refused before it is built")
             }
+            System::ParallelFor { worker, .. } => {
+                self.code.i64_const(0);
+                self.get(args[0]);
+                self.get(args[1]);
+                self.code.call(self.context.first + worker as u32);
+            }
             System::Raw(crate::scalar::Raw::FetchSend) => {
                 let (send, _) = self.context.fetch.expect("a send is an import");
                 self.get_wrapped(args[0]);
@@ -1649,6 +1655,10 @@ impl Lowering<'_> {
             // the kernel does not have.
             System::Raw(crate::scalar::Raw::Kind) => {
                 self.code.i64_const(0);
+                self.set(results[0]);
+            }
+            System::Raw(crate::scalar::Raw::CpuCount) => {
+                self.code.i64_const(1);
                 self.set(results[0]);
             }
             System::Raw(crate::scalar::Raw::GpuState) => {
@@ -1673,6 +1683,11 @@ impl Lowering<'_> {
                 | crate::scalar::Raw::Kevent
                 | crate::scalar::Raw::Now
                 | crate::scalar::Raw::CloseQueue
+                | crate::scalar::Raw::ThreadSpawn
+                | crate::scalar::Raw::ThreadJoin
+                | crate::scalar::Raw::ThreadCall
+                | crate::scalar::Raw::ThreadAlloc
+                | crate::scalar::Raw::ThreadFree
                 | crate::scalar::Raw::GpuRead
                 | crate::scalar::Raw::GpuWrite
                 | crate::scalar::Raw::GpuOpen

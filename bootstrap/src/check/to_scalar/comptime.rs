@@ -115,6 +115,7 @@ impl<'a> Lowering<'a> {
                 Body::PollAny => frames::poll_any_stub(&[]),
                 Body::Detach(ty, asked) => mini.detach_function(&ty, asked),
                 Body::DrawnAt(ty) => mini.drawn_at(&ty),
+                Body::Prebuilt(f) => f,
             });
         }
         if let Some(at) = mini.poll_any {

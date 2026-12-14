@@ -289,6 +289,17 @@ impl<const FILES: bool, const PROCESS: bool> System for Macos<FILES, PROCESS> {
             asm.release_stack(16);
             return;
         }
+        if call == Raw::CpuCount {
+            asm.mov32(RAX, 1);
+            return;
+        }
+        if matches!(
+            call,
+            Raw::ThreadSpawn | Raw::ThreadJoin | Raw::ThreadAlloc | Raw::ThreadFree
+        ) {
+            asm.mov64(RAX, -38i64 as u64);
+            return;
+        }
         if call == Raw::GpuMtlDispatch {
             // RDI = objc_msgSend, RSI = enc, RDX = sel, R10 = sizes_ptr ([dx,dy,dz,lx,ly,lz]).
             // System V AMD64 ABI passes two 24-byte MTLSize structs on the stack (48 bytes).

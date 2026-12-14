@@ -51,6 +51,24 @@ pub fn inline_all_except_cold(program: Program) -> Program {
 fn inline_with(program: Program, inline_all: bool) -> Program {
     let (order, in_ring) = callees_first(&program);
     let cold: Vec<bool> = program.functions.iter().map(|f| f.cold).collect();
+    let mut pinned = vec![false; program.functions.len()];
+    for (idx, func) in program.functions.iter().enumerate() {
+        if func.name == "<gemm_f32_rows>" || func.name == "<parallel_for>" {
+            pinned[idx] = true;
+        }
+        for b in &func.blocks {
+            for i in &b.instructions {
+                if let Op::System {
+                    call: System::ParallelFor { worker, runner },
+                    ..
+                } = i.op
+                {
+                    pinned[worker] = true;
+                    pinned[runner] = true;
+                }
+            }
+        }
+    }
     let mut sites = vec![0usize; program.functions.len()];
     for &f in &order {
         for callee in calls(&program.functions[f]) {
@@ -69,7 +87,7 @@ fn inline_with(program: Program, inline_all: bool) -> Program {
     for &f in &order {
         let func = pending[f].as_ref().unwrap();
         min_size[f] = min_inlined_size(func, &replaced, &min_size);
-        if func.cold || in_ring[f] || f == main {
+        if func.cold || in_ring[f] || f == main || pinned[f] {
             continue;
         }
         if sites[f] == 1 {
@@ -120,8 +138,16 @@ fn inline_with(program: Program, inline_all: bool) -> Program {
             let mut f = f.unwrap();
             for block in &mut f.blocks {
                 for i in &mut block.instructions {
-                    if let Op::Call { function, .. } = &mut i.op {
-                        *function = place[*function];
+                    match &mut i.op {
+                        Op::Call { function, .. } => *function = place[*function],
+                        Op::System {
+                            call: System::ParallelFor { worker, runner },
+                            ..
+                        } => {
+                            *worker = place[*worker];
+                            *runner = place[*runner];
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -237,13 +263,23 @@ fn min_inlined_size(f: &Function, replaced: &[bool], min_size: &[usize]) -> usiz
 
 /// The function of each call in the function, in order.
 pub(super) fn calls(f: &Function) -> Vec<usize> {
-    (f.blocks.iter())
-        .flat_map(|b| &b.instructions)
-        .filter_map(|i| match i.op {
-            Op::Call { function, .. } => Some(function),
-            _ => None,
-        })
-        .collect()
+    let mut out = Vec::new();
+    for b in &f.blocks {
+        for i in &b.instructions {
+            match i.op {
+                Op::Call { function, .. } => out.push(function),
+                Op::System {
+                    call: System::ParallelFor { worker, runner },
+                    ..
+                } => {
+                    out.push(worker);
+                    out.push(runner);
+                }
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 struct Inliner<'a> {
