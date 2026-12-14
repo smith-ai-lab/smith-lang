@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, HashMap};
 use super::arith::{Formula, Lin, proves, proves_one_of};
 use super::proof_functions::{Held, owed_by};
 use super::{
-    Body, Checker, Int, Numbers, Signature, Ty, addr, module_of, params_of, pattern_names,
-    statements, written_expr, written_with,
+    Body, Checker, Int, Numbers, Signature, Ty, addr, blocks, exprs, module_of, params_of,
+    pattern_names, statements, written_expr, written_with,
 };
 use crate::diag::{Error, Pos};
 use crate::parser::{
@@ -1974,16 +1974,16 @@ impl<'a> Checker<'a> {
             let at = body.names.len() - 1;
             if Self::decided(body) && !body.contract && !body.skip_proofs {
                 if ty == self.defs.bool_ty() {
-                    let mut facts = std::mem::take(&mut body.facts);
-                    let t = self.said(body, &mut facts, value, true);
-                    let f = self.said(body, &mut facts, value, false);
-                    if t.is_some() || f.is_some() {
-                        facts.bool_facts.push((at, t, f));
+                    if !self.expr_mutates_var(body, value) {
+                        let mut facts = std::mem::take(&mut body.facts);
+                        let t = self.said(body, &mut facts, value, true);
+                        let f = self.said(body, &mut facts, value, false);
+                        if t.is_some() || f.is_some() {
+                            facts.bool_facts.push((at, t, f));
+                        }
+                        body.facts = facts;
                     }
-                    body.facts = facts;
-                    return;
-                }
-                if let Some(f) = self.ok_formula_of(body, value) {
+                } else if let Some(f) = self.ok_formula_of(body, value) {
                     body.facts.ok_names.push((at, f));
                 }
             }
@@ -4355,6 +4355,23 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Whether evaluating `expr` can mutate any `mut` variable in scope
+    /// (through assignments, destructuring assignments, or `mut` call
+    /// arguments inside any nested block or sub-expression).
+    fn expr_mutates_var(&self, body: &Body<'a>, expr: &Expr) -> bool {
+        let mut found = Vec::new();
+        blocks(expr, &mut found);
+        if !self.mutated_vars(body, &found).is_empty() {
+            return true;
+        }
+        exprs([expr]).into_iter().any(|sub| {
+            matches!(
+                sub,
+                Expr::Call(call) if call.args.iter().any(|arg| arg.mutable.is_some())
+            )
+        })
+    }
+
     /// Before `std.test.expect { P }` is spliced by `code`, records `P` as the
     /// `.ok(...)` formula of the call so pre-splice `arith` checking accepts
     /// code that relies on `try expect { P }` (or a `match` `.ok` arm).
@@ -4392,11 +4409,17 @@ impl<'a> Checker<'a> {
         let [Stmt::Expr(pred)] = l.body.as_slice() else {
             return;
         };
+        if self.expr_mutates_var(body, pred) {
+            body.facts.ok_calls.remove(&addr(call));
+            return;
+        }
         let mut facts = std::mem::take(&mut body.facts);
         let formula = self.said(body, &mut facts, pred, true);
         body.facts = facts;
         if let Some(f) = formula {
             body.facts.ok_calls.insert(addr(call), f);
+        } else {
+            body.facts.ok_calls.remove(&addr(call));
         }
     }
 
@@ -4414,6 +4437,7 @@ impl<'a> Checker<'a> {
             || !Self::decided(body)
             || body.contract
             || body.skip_proofs
+            || self.expr_mutates_var(body, &m.of)
         {
             return None;
         }
@@ -4495,6 +4519,8 @@ impl<'a> Checker<'a> {
             && matches!(ty, Ty::Enum(e, _) if *e == self.defs.result)
         {
             body.facts.ok_matches.insert(addr(m), f);
+        } else {
+            body.facts.ok_matches.remove(&addr(m));
         }
     }
 

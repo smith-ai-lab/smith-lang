@@ -391,6 +391,14 @@ fn f(xs: List[Byte]) -> Result[Byte, Failed] {
 }
 fn main() { _ = f([]) }
 "#,
+        // Fallback without exit does not establish the predicate after ??
+        r#"use std.test (expect)
+fn f(xs: List[Byte]) -> Byte {
+  expect { xs.size == 2 } ?? ()
+  xs[0]
+}
+fn main() { _ = f([]) }
+"#,
     ];
     for source in cases {
         assert!(
@@ -400,8 +408,9 @@ fn main() { _ = f([]) }
     }
 }
 
-/// Mutating a `mut` variable mentioned in `expect { P }` invalidates stale
-/// `arith` facts both after `try expect` and between `expect` and `try`.
+/// Mutating a `mut` variable mentioned in `expect { P }` or an `if` condition
+/// invalidates stale `arith` facts after `try expect`, between `expect` and
+/// `try`, and when the mutation happens inside the condition itself.
 fn mutating_a_variable_after_try_expect_invalidates_its_arith_fact() {
     let cases = [
         // List reassigned after try expect
@@ -432,6 +441,47 @@ fn f(input: List[Byte]) -> Result[Byte, Failed] <Alloc> {
   mut xs = input
   r = expect { xs.size == 2 }
   xs = []
+  try r
+  .ok(xs[0])
+}
+fn main() <Alloc> { _ = f([1, 2]) }
+"#,
+        // Integer mut reassigned between expect and try
+        r#"use std.test (Failed, expect)
+fn f(x: Byte, y: Byte) -> Result[Byte, Failed] {
+  mut n: Byte = x
+  r = expect { n < 100 }
+  n = y
+  try r
+  .ok(n + 100)
+}
+fn main() { _ = f(1, 200) }
+"#,
+        // Mutating an integer inside the expect predicate itself
+        r#"use std.test (Failed, expect)
+fn set_200(n: mut Byte) {
+  n = 200
+}
+fn f(x: Byte) -> Result[Byte, Failed] {
+  mut n: Byte = x
+  try expect { n < 100 and if true {
+    set_200(mut n)
+    true
+  } else { false } }
+  .ok(n + 100)
+}
+fn main() { _ = f(1) }
+"#,
+        // Mutating a list inside an if condition returning Result
+        r#"fn clear(xs: mut List[Byte]) {
+  xs = []
+}
+fn f(input: take List[Byte]) -> Result[Byte, ()] {
+  mut xs = input
+  r: Result[(), ()] = if xs.size == 2 and if true {
+    clear(mut xs)
+    true
+  } else { false } { .ok(()) } else { .err(()) }
   try r
   .ok(xs[0])
 }
