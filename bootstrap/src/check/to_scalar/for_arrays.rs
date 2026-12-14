@@ -4461,7 +4461,23 @@ impl<'a> Lowering<'a> {
                 res_vals.len()
             ));
         }
-        kout.blocks[kout.current].end = form::End::Return(res_vals);
+        let mut res_val = res_vals[0];
+        let want_ty = out_et.scalar_type();
+        if kout.types[res_val.0] != want_ty
+            && let (form::Type::Int(src_bits), form::Type::Int(dst_bits)) =
+                (kout.types[res_val.0], want_ty)
+            && src_bits.count() < dst_bits.count()
+        {
+            let signed = matches!(out_et, ElementType::I32 | ElementType::I64);
+            res_val = kout.emit(
+                form::Op::Widen {
+                    signed,
+                    value: res_val,
+                },
+                vec![want_ty],
+            )[0];
+        }
+        kout.blocks[kout.current].end = form::End::Return(vec![res_val]);
 
         let out_binding = inputs.len() as u32;
         let output = BufferBinding {
@@ -4554,6 +4570,28 @@ impl<'a> Lowering<'a> {
         let (kernel_id, datum_idx) = self.embed_gpu_kernel_blob(spec, expr.pos());
         let elem_stride = u64::from(spec.output.element.byte_stride());
         let out_bytes = u64::from(spec.output.len) * elem_stride;
+        let needs_narrow = home.stride != elem_stride;
+        let recv_frame = if needs_narrow {
+            if boxed {
+                let bytes = out.int(form::Bits::B64, i128::from(out_bytes.max(8)));
+                out.emit(
+                    form::Op::System {
+                        call: form::System::Allocate,
+                        args: vec![bytes],
+                    },
+                    vec![form::Type::Address],
+                )[0]
+            } else {
+                out.emit(
+                    form::Op::Frame {
+                        bytes: out_bytes.max(8),
+                    },
+                    vec![form::Type::Address],
+                )[0]
+            }
+        } else {
+            home.frame
+        };
         let kid = out.int(form::Bits::B32, i128::from(kernel_id));
         let blob_addr = out.constant(form::Constant::Data(datum_idx), form::Type::Address);
         let bcount = out.int(form::Bits::B64, i128::from(binding_count));
@@ -4568,7 +4606,7 @@ impl<'a> Lowering<'a> {
                 bindings_ptr,
                 bcount,
                 omode,
-                home.frame,
+                recv_frame,
                 obytes,
             ],
             vec![
@@ -4579,7 +4617,69 @@ impl<'a> Lowering<'a> {
         let ok = res[0];
         let cpu_blk = out.new_block();
         let done_blk = out.new_block();
-        out.switch_to(ok, vec![cpu_blk, done_blk]);
+
+        if needs_narrow {
+            let gpu_blk = out.new_block();
+            out.switch_to(ok, vec![cpu_blk, gpu_blk]);
+
+            out.current = gpu_blk;
+            let want_ty = spec.output.element.scalar_type();
+            if let Some(&(dst_ty, dst_place)) = home.scalars.first() {
+                if spec.output.element == ElementType::F16
+                    && dst_ty == form::Type::Float(form::FloatBits::F32)
+                {
+                    self.copy_f16_to_f32_loop(
+                        out,
+                        recv_frame,
+                        home.frame,
+                        size,
+                        home.stride,
+                        dst_place,
+                    );
+                } else if boxed {
+                    Self::copy_gpu_narrow_loop(
+                        out,
+                        recv_frame,
+                        home.frame,
+                        size,
+                        elem_stride,
+                        want_ty,
+                        dst_ty,
+                        home.stride,
+                        dst_place,
+                    );
+                } else {
+                    for k in 0..size {
+                        let src_addr = out.moved(recv_frame, k * elem_stride);
+                        let mut loaded = out.emit(
+                            form::Op::Load {
+                                ty: want_ty,
+                                address: src_addr,
+                            },
+                            vec![want_ty],
+                        )[0];
+                        if dst_ty != want_ty {
+                            loaded = out.emit(form::Op::Narrow(loaded), vec![dst_ty])[0];
+                        }
+                        let dst_addr = out.moved(home.frame, k * home.stride + dst_place);
+                        out.emit(
+                            form::Op::Store {
+                                ty: dst_ty,
+                                address: dst_addr,
+                                value: loaded,
+                            },
+                            Vec::new(),
+                        );
+                    }
+                }
+            }
+            out.blocks[out.current].end = form::End::Jump(form::Jump {
+                block: done_blk,
+                args: Vec::new(),
+            });
+        } else {
+            out.switch_to(ok, vec![cpu_blk, done_blk]);
+        }
 
         out.current = cpu_blk;
         let saved_in_device = self.in_device;
