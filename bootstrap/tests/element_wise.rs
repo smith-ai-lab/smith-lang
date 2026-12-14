@@ -24,6 +24,14 @@ pub const ONCE: &[Test] = &[
         element_wise_gpu_msl_and_spirv_1d_2d_3d,
     ),
     ("element_wise_autodiff_grad", element_wise_autodiff_grad),
+    (
+        "element_wise_trait_map_and_iter_map",
+        element_wise_trait_map_and_iter_map,
+    ),
+    (
+        "element_wise_gpu_narrow_map_bool",
+        element_wise_gpu_narrow_map_bool,
+    ),
 ];
 
 fn lowered(source: &str) -> scalar::Program {
@@ -358,6 +366,12 @@ fn f_2d(p: ([2, 2]f32, f32)) -> f32 {
   sum(y)
 }
 
+fn f_const_arr_scale(k: f64) -> f64 {
+  c1: [3]f64 = [1.0, 2.0, 3.0]
+  c2: [3]f64 = [4.0, 5.0, 6.0]
+  sum(c1 * k) + sum(k * c2)
+}
+
 fn main() <Console, Alloc> {
   a: [3]f64 = [1.0, 2.0, 3.0]
   b: [3]f64 = [4.0, 5.0, 6.0]
@@ -375,6 +389,10 @@ fn main() <Console, Alloc> {
   m: [2, 2]f32 = for i, j { float(i * 2 + j + 1) }
   (gm, gmk) = grad(f_2d)((m, 3.0))
   print("{gm[0, 0]} {gm[1, 1]} {gmk}")
+
+  // c1 * k + k * c2: d/dk = sum(c1) + sum(c2) = 6.0 + 15.0 = 21.0
+  gc = grad(f_const_arr_scale)(2.5)
+  print("{gc}")
 }
 "#
         .to_string(),
@@ -383,7 +401,113 @@ fn main() <Console, Alloc> {
         stdout(&source),
         "[2.0, 2.0, 2.0] [1.0, 1.0, 1.0]\n\
          [3.5, 3.5, 3.5] 10.5\n\
-         1.0 1.0 5.0\n",
+         1.0 1.0 5.0\n\
+         21.0\n",
         "for\n{source}"
     );
 }
+
+/// A 2-arg trait function named `map` and `use std.iter (map)` are not hijacked
+/// by built-in array `map(f, v)`.
+fn element_wise_trait_map_and_iter_map() {
+    let trait_source = with_header(
+        r#"struct Acc {
+  base: 0..100
+}
+
+trait Mapper[T] {
+  fn map(x: T, y: 0..100) -> 0..200
+}
+
+impl Mapper[Acc] {
+  fn map(x: Acc, y: 0..100) -> 0..200 {
+    x.base + y
+  }
+}
+
+fn main() <Console, Alloc> {
+  r = map(Acc(base: 10), 5)
+  print("{r}")
+}
+"#
+        .to_string(),
+    );
+    assert_eq!(stdout(&trait_source), "15\n", "for\n{trait_source}");
+
+    let iter_source = with_header(
+        r#"use std.iter (map, range_step, sum)
+
+fn add1(x: Nat) -> Nat {
+  if x < 100 { x + 1 } else { x }
+}
+
+fn main() <Console, Alloc> {
+  total = sum(map(range_step(1, 4, 1), add1))
+  print("{total}")
+}
+"#
+        .to_string(),
+    );
+    assert_eq!(stdout(&iter_source), "9\n", "for\n{iter_source}");
+}
+
+/// `map` returning narrow types (`bool`) works on CPU and inside `with device(gpu)`
+/// without buffer overflow or kernel return-type mismatch (SPIR-V & MSL).
+fn element_wise_gpu_narrow_map_bool() {
+    let source = r#"use std.console (Console, print)
+use std.gpu
+
+fn is_pos(x: f32) -> bool { x > 0.0 }
+
+fn gpu_flags_small(v: [4]f32) -> [4]bool <Gpu> {
+  with device(gpu)
+  map(is_pos, v)
+}
+
+fn gpu_flags_boxed(v: [64]f32) -> [64]bool <Gpu, Alloc> {
+  with device(gpu)
+  map({ x -> x > 0.0 }, v)
+}
+
+fn main() <Console, Alloc> {
+  v: [4]f32 = [-2.0, 0.0, 1.5, 3.0]
+  cpu_small = map(is_pos, v)
+  print("{cpu_small[0]} {cpu_small[1]} {cpu_small[2]} {cpu_small[3]}")
+
+  big: [64]f32 = for i { float(i) - 31.5 }
+  cpu_big = map({ x -> x > 0.0 }, big)
+
+  with gpu.cpu()
+  g_small = gpu_flags_small(v)
+  g_big = gpu_flags_boxed(big)
+  print("{g_small[0]} {g_small[1]} {g_small[2]} {g_small[3]}")
+  print("{cpu_big[0]} {cpu_big[31]} {cpu_big[32]} {cpu_big[63]}")
+  print("{g_big[0]} {g_big[31]} {g_big[32]} {g_big[63]}")
+}
+"#;
+
+    let spirv_kernels = emit_gpu_kernels(source.as_bytes())
+        .unwrap_or_else(|e| panic!("SPIR-V kernel emission failed: {e:?}"));
+    assert!(
+        spirv_kernels.len() >= 2,
+        "expected SPIR-V kernels for narrow-output GPU map, got {}",
+        spirv_kernels.len()
+    );
+
+    let msl_kernels = emit_gpu_msl_kernels(source.as_bytes())
+        .unwrap_or_else(|e| panic!("MSL kernel emission failed: {e:?}"));
+    assert_eq!(
+        msl_kernels.len(),
+        spirv_kernels.len(),
+        "MSL and SPIR-V kernel counts should match"
+    );
+
+    assert_eq!(
+        stdout(source),
+        "false false true true\n\
+         false false true true\n\
+         false false true true\n\
+         false false true true\n"
+    );
+}
+

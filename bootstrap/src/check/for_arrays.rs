@@ -28,8 +28,8 @@ pub(crate) fn is_reduction_call(defs: &Defs, call: &Call) -> bool {
         && defs.trait_fns_at(at, name).next().is_none()
 }
 
-/// Whether `call` is `map(f, v)` on an array/matrix, and no user function or
-/// struct shadows `map` in scope.
+/// Whether `call` is `map(f, v)` on an array/matrix, and no user function,
+/// struct, or trait function shadows `map` in scope.
 pub(crate) fn is_map_call(defs: &Defs, call: &Call) -> bool {
     let (at, name) = (call.name_pos, call.callee.as_str());
     name == "map"
@@ -38,6 +38,7 @@ pub(crate) fn is_map_call(defs: &Defs, call: &Call) -> bool {
         && call.args.len() == 2
         && defs.function(at, name).is_none()
         && defs.struct_at(at, name).is_none()
+        && defs.trait_fns_at(at, name).next().is_none()
 }
 
 /// Element type and shape of a fixed-size array (`[n]T`) or matrix (`[m, n]T`, ...).
@@ -204,7 +205,7 @@ impl<'a> Checker<'a> {
                 }
             }
         } else {
-            let fn_want = Want::Ty(Ty::func(vec![elem_ty.clone(), ret_want]));
+            let fn_want = Want::Ty(Ty::Fn(vec![elem_ty.clone(), ret_want]));
             let fn_ty = self.expr(body, fn_arg, &fn_want);
             if fn_ty.unknown() {
                 Ty::Unknown

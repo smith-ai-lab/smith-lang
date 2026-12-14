@@ -1553,20 +1553,15 @@ fn diff_expr(
               push(mut idx_codes, __code_var(fname))
             }
 
-            both_arr_op = (label == "+" or label == "-") and not is_unary_neg
             lhs_active = sym_has_active_slot(lhs_sym, expr, 64)
             rhs_active = sym_has_active_slot(rhs_sym, expr, 64)
             if not lhs_active and not rhs_active {
               return .const_val(__code_subst(expr, env_to_subst(env, expr)))
             }
-            // For `+`/`-` (non-unary), both sides are arrays. For unary `-`,
-            // left is scalar 0.0 and right is array. For `/`, left is always
-            // array and right is scalar. For `*`, one side is array and the
-            // other is scalar, so a `.const_val` is an array iff the active
-            // side is scalar (or wait: check `__code_type_kind` on non-colliding
-            // right side, and for left side if right is not array).
-            lhs_const_is_arr = both_arr_op or label == "/" or (label == "*" and not rhs_active)
-            rhs_const_is_arr = both_arr_op or is_unary_neg or (label == "*" and not lhs_active)
+            lhs_ty_kind = if is_unary_neg { "" } else { __code_type_kind(__code_type(args[0])) }
+            rhs_ty_kind = __code_type_kind(__code_type(args[1]))
+            lhs_const_is_arr = not is_unary_neg and (lhs_ty_kind == "array" or lhs_ty_kind == "matrix")
+            rhs_const_is_arr = rhs_ty_kind == "array" or rhs_ty_kind == "matrix"
 
             mut body_tape = Tape(local_slots: [], bindings: [], ops: [])
             lhs_pair = sym_elem_in_for(lhs_sym, idx_codes, elem_kind, lhs_const_is_arr, mut body_tape, mut st, expr)
