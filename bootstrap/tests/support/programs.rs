@@ -1016,7 +1016,7 @@ impl Builder<'_> {
 }
 
 const ITEMS: &[(&str, &str)] = &[
-    ("derive Eq for A", NOT_BUILT),
+    ("derive Eq for A", "Vector"),
     (")", "definition"),
 ];
 
