@@ -2,7 +2,9 @@
 //! large fixed-size `f32` tensor `for`-comprehensions, reductions, and GEMM
 //! contractions.
 
-use smith::scalar::{FloatBits, Lane, Op, System, Type};
+use smith::scalar::{
+    Binary, Bits, Builder, Compare, Constant, FloatBinary, FloatBits, Lane, Op, System, Type,
+};
 use smith::target::Target;
 use smith::{compile, lower, scalar};
 
@@ -13,6 +15,10 @@ pub const ONCE: &[Test] = &[
     (
         "elementwise_and_reduction_f32_emit_simd_and_match_scalar_reference",
         elementwise_and_reduction_f32_emit_simd_and_match_scalar_reference,
+    ),
+    (
+        "f32_reduction_with_header_const_exit_arg_passes_check",
+        f32_reduction_with_header_const_exit_arg_passes_check,
     ),
     (
         "parallel_for_emitted_for_large_gpu_cpu_tensors_and_compiles_all_targets",
@@ -142,6 +148,148 @@ fn main() <Console, Alloc> {
     let scalar_vals = parse_f32s(std::str::from_utf8(&scalar_out.stdout).unwrap());
     let simd_vals = parse_f32s(std::str::from_utf8(&simd_out.stdout).unwrap());
     assert_floats_close(&simd_vals, &scalar_vals, 1e-5, "SIMD vs scalar evaluator");
+}
+
+/// Regression test: a header-defined integer constant passed along the exit edge
+/// of a vectorized `f32` reduction loop must be rematerialized on the
+/// `vec_done -> exit_block` edge so SSA dominance holds under `scalar::check`.
+fn f32_reduction_with_header_const_exit_arg_passes_check() {
+    let u64_ty = Type::Int(Bits::B64);
+    let f32_ty = Type::Float(FloatBits::F32);
+    let addr_ty = Type::Address;
+
+    // Function 1: sum_f32(base: Address, n: u64) -> (f32, u64)
+    let mut b = Builder::new();
+    let params = b.params(&[addr_ty, u64_ty]);
+    let (base, n) = (params[0], params[1]);
+    let (header, hp) = b.block(&[u64_ty, f32_ty]);
+    let (exit_b, ep) = b.block(&[f32_ty, u64_ty]);
+
+    b.at(0);
+    let zero_u = b.int(Bits::B64, 0);
+    let zero_f = b.emit(
+        Op::Constant(Constant::Float(0.0f32.to_bits() as u64)),
+        &[f32_ty],
+    )[0];
+    b.jump(header, vec![zero_u, zero_f]);
+
+    b.at(header);
+    let (iv, acc) = (hp[0], hp[1]);
+    let two = b.int(Bits::B64, 2);
+    let off = b.binary(Binary::ShiftLeft, iv, two);
+    let ptr = b.emit(
+        Op::Binary {
+            op: Binary::Add,
+            a: base,
+            b: off,
+            secret: false,
+        },
+        &[addr_ty],
+    )[0];
+    let elem = b.emit(
+        Op::Load {
+            ty: f32_ty,
+            address: ptr,
+        },
+        &[f32_ty],
+    )[0];
+    let acc_next = b.emit(
+        Op::FloatBinary {
+            op: FloatBinary::Add,
+            a: acc,
+            b: elem,
+        },
+        &[f32_ty],
+    )[0];
+    let one = b.int(Bits::B64, 1);
+    let iv_next = b.binary(Binary::Add, iv, one);
+    // Header-defined integer constant passed on the exit edge.
+    let header_tag = b.int(Bits::B64, 42);
+    let cont = b.compare(Compare::LessU, iv_next, n);
+    b.switch(
+        cont,
+        vec![
+            (exit_b, vec![acc_next, header_tag]),
+            (header, vec![iv_next, acc_next]),
+        ],
+    );
+
+    b.at(exit_b);
+    b.ret(vec![ep[0], ep[1]]);
+    let sum_fn = b.finish(&[f32_ty, u64_ty]);
+
+    // Function 0 (main): allocate 8 f32s on the stack, initialize to 1.0, call sum_fn,
+    // and trap/exit non-zero if either the sum or the header-defined exit tag differs.
+    let mut mb = Builder::new();
+    let buf = mb.emit(Op::Frame { bytes: 32 }, &[addr_ty])[0];
+    let one_f = mb.emit(
+        Op::Constant(Constant::Float(1.0f32.to_bits() as u64)),
+        &[f32_ty],
+    )[0];
+    for i in 0..8u64 {
+        let off = mb.int(Bits::B64, i * 4);
+        let p = mb.emit(
+            Op::Binary {
+                op: Binary::Add,
+                a: buf,
+                b: off,
+                secret: false,
+            },
+            &[addr_ty],
+        )[0];
+        mb.emit(
+            Op::Store {
+                ty: f32_ty,
+                address: p,
+                value: one_f,
+            },
+            &[],
+        );
+    }
+    let count = mb.int(Bits::B64, 8);
+    let res = mb.emit(
+        Op::Call {
+            function: 1,
+            args: vec![buf, count],
+        },
+        &[f32_ty, u64_ty],
+    );
+    let expected_tag = mb.int(Bits::B64, 42);
+    let tag_ok = mb.compare(Compare::Equal, res[1], expected_tag);
+    let (ok_b, _) = mb.block(&[]);
+    let (bad_b, _) = mb.block(&[]);
+    mb.switch(tag_ok, vec![(bad_b, vec![]), (ok_b, vec![])]);
+
+    mb.at(bad_b);
+    let one_exit = mb.int(Bits::B8, 1);
+    mb.emit(
+        Op::System {
+            call: System::Exit,
+            args: vec![one_exit],
+        },
+        &[],
+    );
+    mb.ret(vec![]);
+
+    mb.at(ok_b);
+    mb.ret(vec![]);
+    let main_fn = mb.finish(&[]);
+
+    let prog = scalar::Program {
+        data: Vec::new(),
+        functions: vec![main_fn, sum_fn],
+        main: 0,
+    };
+    scalar::check(&prog).expect("input IR must be well-formed");
+    let unrolled = scalar::unroll_program(&prog);
+    scalar::check(&unrolled)
+        .expect("unrolled f32 reduction with header-defined constant exit arg must pass scalar::check");
+    assert!(
+        has_f32_vector_ops(&unrolled).2,
+        "expected try_vectorize_f32_reduction to emit Op::VectorSum"
+    );
+    let out = scalar::run(&unrolled);
+    assert_eq!(out.status, 0, "header-defined constant exit arg mismatch");
 }
 
 /// Verifies that large `gpu.cpu()` elementwise and GEMM tensors emit
