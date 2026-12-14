@@ -2,7 +2,7 @@
 //! and `a / k` across `f32` and `f64` scalar, array, matrix, and nested
 //! `Vector` structs on CPU and inside `with device(gpu)` (SPIR-V & MSL).
 
-use smith::{check, emit_gpu_kernels, emit_gpu_msl_kernels, lower, scalar};
+use smith::{check, emit_gpu_kernels, emit_gpu_msl_kernels, lower, lower_project, scalar};
 
 use crate::Test;
 use crate::generate::{self, Gen};
@@ -17,11 +17,17 @@ pub const ONCE: &[Test] = &[
         "derive_vector_f32_and_f64_scalars_and_arrays",
         derive_vector_f32_and_f64_scalars_and_arrays,
     ),
+    ("derive_vector_autodiff", derive_vector_autodiff),
+    ("derive_vector_boxed_arrays", derive_vector_boxed_arrays),
     (
         "derive_vector_matches_fieldwise_property",
         derive_vector_matches_fieldwise_property,
     ),
     ("derive_vector_refusals", derive_vector_refusals),
+    (
+        "derive_vector_orphan_refusal",
+        derive_vector_orphan_refusal,
+    ),
     (
         "derive_vector_gpu_msl_and_spirv",
         derive_vector_gpu_msl_and_spirv,
@@ -163,6 +169,143 @@ fn main() <Console, Alloc> {
         "3.0 2.0\n\
          0.0 2.0 2.0 0.0\n\
          1.0 -1.0 -3.0\n",
+        "for\n{source}"
+    );
+}
+
+/// `std.autodiff` (`grad` and `value_and_grad`) differentiates through derived
+/// `Vector` ops (`+`, `-`, unary `-`, `k * a`, `a * k`, `a / k`) for scalar
+/// fields, float-array fields, nested `derive Vector` structs, and active
+/// scalar operands (`const_struct * active_scalar`, `active_struct / active_scalar`,
+/// `const_struct / active_scalar`).
+fn derive_vector_autodiff() {
+    let source = with_header(
+        r#"use std.autodiff (grad, value_and_grad)
+
+struct Line {
+  slope: f64
+  intercept: f64
+}
+
+derive Vector for Line
+
+struct Pair {
+  line: Line
+  k: f64
+}
+
+struct Inner {
+  w: [2]f32
+  b: f32
+}
+
+derive Vector for Inner
+
+struct Outer {
+  inner: Inner
+  scale: f32
+}
+
+derive Vector for Outer
+
+fn f_scale(m: Line) -> f64 {
+  m2 = 2.0 * m
+  m2.slope * m2.slope + m2.intercept
+}
+
+fn f_ops(m: Line) -> f64 {
+  shift = Line(slope: 1.0, intercept: 4.0)
+  s = (m + shift) - (-m)
+  t = (s * 3.0) / 2.0
+  t.slope + t.intercept
+}
+
+fn f_const_struct_active_scalar(k: f64) -> f64 {
+  c = Line(slope: 3.0, intercept: 5.0)
+  a = c * k
+  b = k * c
+  d = c / k
+  a.slope + b.intercept + d.slope
+}
+
+fn f_active_struct_active_scalar(p: Pair) -> f64 {
+  q = p.line / p.k
+  q.slope + q.intercept
+}
+
+fn f_nested(o: Outer) -> f32 {
+  o2 = 2.0 * o + (-o) / 2.0
+  o2.inner.w[0] * o2.inner.w[0] + o2.inner.w[1] + o2.inner.b + o2.scale
+}
+
+fn main() <Console, Alloc> {
+  m0 = Line(slope: 3.0, intercept: 1.0)
+  g1 = grad(f_scale)(m0)
+  (v1, vg1) = value_and_grad(m0) { m -> f_scale(m) }
+  print("{v1} {g1.slope} {g1.intercept} {vg1.slope} {vg1.intercept}")
+
+  g2 = grad(f_ops)(m0)
+  print("{g2.slope} {g2.intercept}")
+
+  gk = grad(f_const_struct_active_scalar)(2.0)
+  print("{gk}")
+
+  gp = grad(f_active_struct_active_scalar)(Pair(line: Line(slope: 4.0, intercept: 8.0), k: 2.0))
+  print("{gp.line.slope} {gp.line.intercept} {gp.k}")
+
+  o0 = Outer(inner: Inner(w: [1.0, 2.0], b: 3.0), scale: 4.0)
+  (_, go) = value_and_grad(o0) { o -> f_nested(o) }
+  print("{go.inner.w[0]} {go.inner.w[1]} {go.inner.b} {go.scale}")
+}
+"#
+        .to_string(),
+    );
+    assert_eq!(
+        stdout(&source),
+        "38.0 24.0 2.0 24.0 2.0\n\
+         3.0 3.0\n\
+         7.25\n\
+         0.5 0.5 -3.0\n\
+         4.5 1.5 1.5 1.5\n",
+        "for\n{source}"
+    );
+}
+
+/// Boxed float-array fields (`> 256` elements, e.g. `[512]f32`) support `+`,
+/// `-`, unary `-`, `k * a`, `a * k`, and `a / k` on CPU and inside
+/// `with device(gpu)` (under `with gpu.cpu()`).
+fn derive_vector_boxed_arrays() {
+    let source = r#"use std.console (Console, print)
+use std.gpu
+
+struct Big {
+  v: [512]f32
+}
+
+derive Vector for Big
+
+fn gpu_step(a: Big, b: Big, k: f32) -> Big <Gpu> {
+  with device(gpu)
+  a - k * b
+}
+
+fn main() <Console, Alloc> {
+  with gpu.cpu()
+  a = Big(v: for i { float(i) })
+  b = Big(v: for _ { 2.0 })
+  s = a + b
+  d = a - b
+  kl = 3.0 * a
+  kr = a * 3.0
+  q = a / 2.0
+  n = -b
+  g = gpu_step(a, b, 0.5)
+  print("{s.v[0]} {s.v[511]} {d.v[10]} {kl.v[4]} {kr.v[4]} {q.v[10]} {n.v[0]} {g.v[10]}")
+}
+"#;
+    assert_eq!(
+        stdout(source),
+        "2.0 513.0 8.0 12.0 12.0 5.0 -2.0 9.0\n",
         "for\n{source}"
     );
 }
@@ -313,6 +456,21 @@ fn derive_vector_refusals() {
             "struct V {\n  x: [2]f32\n}\nderive Vector for V\nfn f(a: V, k: Int) -> V { k * a }\nfn main() {\n  v = V(x: [1.0, 2.0])\n  _ = f(v, 2)\n}",
             "*",
         ),
+        // Duplicate derive Vector
+        (
+            "struct V {\n  x: f32\n}\nderive Vector for V\nderive Vector for V\nfn main() {}",
+            "V",
+        ),
+        // Conflict with manual impl Add
+        (
+            "struct V {\n  x: f32\n}\nderive Vector for V\nimpl Add[V] {\n  fn add(a: V, b: V) -> V { V(x: a.x + b.x) }\n}\nfn main() {}",
+            "Add",
+        ),
+        // Conflict with manual impl Mul
+        (
+            "struct V {\n  x: f32\n}\nderive Vector for V\nimpl Mul[f32, V] {\n  fn mul(k: f32, a: V) -> V { V(x: k * a.x) }\n}\nfn main() {}",
+            "Mul",
+        ),
     ];
 
     for (src, must_mention) in cases {
@@ -322,6 +480,57 @@ fn derive_vector_refusals() {
             "expected diagnostic mentioning `{must_mention}`, got {err:?} for:\n{src}"
         );
     }
+
+    // Fix hint for a nested un-derived value-generic struct names the
+    // user-written struct without internal `#` or `@` mangling.
+    let nested_generic = "\
+struct Layer[n: Nat] {
+  w: [n]f32
+}
+
+struct Net[n: Nat] {
+  l: Layer[n]
+}
+
+derive Vector for Net
+
+fn main() {
+  _ : Net[2] = Net(l: Layer(w: [1.0, 2.0]))
+}
+";
+    let err = check(nested_generic.as_bytes()).expect_err("expected refusal for un-derived Layer");
+    assert!(
+        err.iter().any(|e| {
+            e.fix.as_deref().is_some_and(|f| {
+                f.contains("derive Vector for Layer") && !f.contains('#') && !f.contains('@')
+            })
+        }),
+        "expected clean fix hint for `Layer`, got {err:?}"
+    );
+}
+
+/// `derive Vector for T` must be written in the module that defines `T`:
+/// deriving `Vector` for an imported struct is refused.
+fn derive_vector_orphan_refusal() {
+    let other = "\
+pub struct Imported {
+  w: [2]f32
+  b: f32
+}
+";
+    let main = "\
+use other (Imported)
+
+derive Vector for Imported
+
+fn main() {}
+";
+    let err = lower_project(main.as_bytes(), &[("other", other)])
+        .expect_err("expected refusal for orphan derive Vector");
+    assert!(
+        err.iter().any(|e| e.message.contains("Imported")),
+        "expected diagnostic mentioning `Imported`, got {err:?}"
+    );
 }
 
 /// Inside `with device(gpu)`, `derive Vector` emits SPIR-V and MSL kernels for

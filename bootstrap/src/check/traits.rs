@@ -446,6 +446,38 @@ enum VectorDeriveState {
     Err,
 }
 
+const VECTOR_CONFLICT_TRAITS: &[&str] = &["Add", "Sub", "Mul", "Div", "Neg"];
+
+fn user_struct_name(raw: &str) -> &str {
+    let base = written_name(raw);
+    crate::values::copy_of(base).map_or(base, |(tpl, _)| written_name(tpl))
+}
+
+fn manual_vector_op_impl<'a>(defs: &'a Defs, s: usize) -> Option<&'a str> {
+    for (k, tr) in defs.file.traits.iter().enumerate() {
+        if !of_prelude(tr.pos) {
+            continue;
+        }
+        let tname = written_name(&tr.name);
+        if !VECTOR_CONFLICT_TRAITS.contains(&tname) {
+            continue;
+        }
+        for &i in &defs.impls_of[k] {
+            let Some(info) = &defs.impls[i] else {
+                continue;
+            };
+            if info
+                .args
+                .iter()
+                .any(|t| matches!(t, Ty::Struct(s2, _) if *s2 == s))
+            {
+                return Some(tname);
+            }
+        }
+    }
+    None
+}
+
 /// Validates each `derive Vector for T` in the file and returns the scalar
 /// float width (`f32` or `f64`) of each valid derived struct.
 pub(super) fn derives(defs: &Defs, errors: &mut Vec<Error>) -> HashMap<usize, Float> {
@@ -465,13 +497,14 @@ pub(super) fn derives(defs: &Defs, errors: &mut Vec<Error>) -> HashMap<usize, Fl
             continue;
         }
         let ty = d.ty.as_str();
+        let ty_display = user_struct_name(ty);
         let s = if let Some(Item::Struct(s)) = defs.type_at(d.ty_pos, ty) {
             if let Some(named) = &defs.file.structs[s].alias {
                 errors.push(
                     Error::new(
                         d.ty_pos,
                         format!(
-                            "`{ty}` is another name for `{}`, and `derive` is written for a struct",
+                            "`{ty_display}` is another name for `{}`, and `derive` is written for a struct",
                             super::written_type(named)
                         ),
                     )
@@ -479,11 +512,20 @@ pub(super) fn derives(defs: &Defs, errors: &mut Vec<Error>) -> HashMap<usize, Fl
                 );
                 continue;
             }
+            if module_of(defs.file.structs[s].pos) != module_of(d.pos) {
+                errors.push(Error::new(
+                    d.pos,
+                    format!(
+                        "`derive Vector for {ty_display}` must be written in the module that defines `{ty_display}`"
+                    ),
+                ));
+                continue;
+            }
             s
         } else if defs.enum_at(d.ty_pos, ty).is_some() {
             errors.push(Error::new(
                 d.ty_pos,
-                format!("`derive Vector` is only for structs, and `{ty}` is an enum"),
+                format!("`derive Vector` is only for structs, and `{ty_display}` is an enum"),
             ));
             continue;
         } else if of_std(d.pos) && !defs.whole {
@@ -492,22 +534,30 @@ pub(super) fn derives(defs: &Defs, errors: &mut Vec<Error>) -> HashMap<usize, Fl
             continue;
         } else {
             errors.push(if TYPES_NOT_BUILT.contains(&ty) {
-                Error::unsupported(d.ty_pos, &format!("the type `{ty}`"))
+                Error::unsupported(d.ty_pos, &format!("the type `{ty_display}`"))
             } else if ty == TEXT {
                 Error::new(
                     d.ty_pos,
-                    format!("`derive Vector` is only for structs, and `{ty}` is not one"),
+                    format!("`derive Vector` is only for structs, and `{ty_display}` is not one"),
                 )
             } else if defs.trait_at(d.ty_pos, ty).is_some() {
-                Error::new(d.ty_pos, format!("`{ty}` is a trait, which is not a type"))
+                Error::new(
+                    d.ty_pos,
+                    format!("`{ty_display}` is a trait, which is not a type"),
+                )
             } else {
-                Error::new(d.ty_pos, format!("there is no type named `{ty}`"))
+                Error::new(d.ty_pos, format!("there is no type named `{ty_display}`"))
             });
             continue;
         };
         if let std::collections::hash_map::Entry::Vacant(e) = requested.entry(s) {
-            e.insert((d.pos, ty.to_string()));
+            e.insert((d.pos, ty_display.to_string()));
             order.push(s);
+        } else {
+            errors.push(Error::new(
+                d.pos,
+                format!("`derive Vector for {ty_display}` is already written for `{ty_display}`"),
+            ));
         }
     }
 
@@ -544,6 +594,17 @@ fn validate_vector_struct(
     }
     state.insert(s, VectorDeriveState::Visiting);
 
+    if let Some(trait_name) = manual_vector_op_impl(defs, s) {
+        errors.push(Error::new(
+            pos,
+            format!(
+                "cannot derive `Vector` for `{ty_name}`: `{ty_name}` already has a manual `impl {trait_name}`"
+            ),
+        ));
+        state.insert(s, VectorDeriveState::Err);
+        return Err(());
+    }
+
     let scope = &defs.struct_scopes[s];
     let mut found_float: Option<Float> = None;
     let mut mixed_reported = false;
@@ -579,7 +640,7 @@ fn validate_vector_struct(
                     }
                 } else {
                     let ft = defs.text(field_ty, scope);
-                    let inner_name = &defs.file.structs[*inner].name;
+                    let inner_name = user_struct_name(&defs.file.structs[*inner].name);
                     errors.push(
                         Error::new(
                             pos,
