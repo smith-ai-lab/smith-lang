@@ -878,7 +878,7 @@ impl Asm {
     }
 
     /// `and rd, rs`.
-    fn and(&mut self, rd: Reg, rs: Reg) {
+    pub fn and(&mut self, rd: Reg, rs: Reg) {
         self.writing(Some(rd), |a| {
             a.bytes(&[Self::rex_w(rs, rd), 0x21, Self::modrm(rs, rd)]);
         });

@@ -2947,6 +2947,11 @@ fn try_vectorize_f32_reduction(
         .map(|&v| {
             if v == acc_next {
                 acc_combined
+            } else if matches!(defs[v.0], Some((b, Some(_))) if b == header)
+                && let Some(n) = consts[v.0]
+            {
+                let ty = f.types[v.0];
+                push_inst(f, &mut done_insts, ty, Op::Constant(Constant::Int(n)))
             } else {
                 remap_to_pre(v)
             }

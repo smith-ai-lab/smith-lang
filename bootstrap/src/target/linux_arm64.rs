@@ -298,17 +298,51 @@ impl System for Linux {
                 return;
             }
             Raw::CpuCount => {
-                // Returns 64-bit CPU affinity mask via sched_getaffinity(0, 8, &mask).
-                asm.reserve_stack(16);
-                asm.mov_w(X0, 0);
-                asm.store(Place::Frame(0), X0, 8);
-                asm.mov_w(X0, 0);
-                asm.mov_w(X1, 8);
-                asm.stack_address(X2, 0);
+                // Query online CPU count via sched_getaffinity(0, 128, &mask) and
+                // popcount all returned 64-bit words (supports up to 1024 CPUs).
+                const X9: u32 = 9;
+                const X10: u32 = 10;
+                const X11: u32 = 11;
+                const X12: u32 = 12;
+                let word_loop = asm.label();
+                let bit_loop = asm.label();
+                let next_word = asm.label();
+                let done = asm.label();
+
+                asm.reserve_stack(128);
+                asm.mov_w(X0, 0); // pid = 0
+                asm.mov_w(X1, 128); // cpusetsize = 128 bytes (16 u64 words)
+                asm.stack_address(X2, 0); // mask = sp
                 asm.mov_w(X8, 123); // SYS_sched_getaffinity
                 asm.svc();
-                asm.load(X0, 8, false, Place::Frame(0));
-                asm.release_stack(16);
+                // X0 = returned bytes (multiple of 8, <= 128) or < 0 on error.
+                // X1 = remaining bytes, X2 = cursor ptr, X9 = total count,
+                // X10 = current word, X11 = temp, X12 = 8.
+                asm.mov(X1, X0);
+                asm.stack_address(X2, 0);
+                asm.mov_w(X9, 0);
+                asm.mov_w(X12, 8);
+
+                asm.bind(word_loop);
+                asm.cmp(X1, X12);
+                asm.cond(LT, done);
+                asm.load(X10, 8, false, Place::At(X2));
+
+                asm.bind(bit_loop);
+                asm.cbz(X10, next_word);
+                asm.add_or_sub_imm(true, X11, X10, 1);
+                asm.three(0x8a00_0000, X10, X10, X11);
+                asm.add_or_sub_imm(false, X9, X9, 1);
+                asm.branch(bit_loop);
+
+                asm.bind(next_word);
+                asm.add_or_sub_imm(false, X2, X2, 8);
+                asm.add_or_sub_imm(true, X1, X1, 8);
+                asm.branch(word_loop);
+
+                asm.bind(done);
+                asm.mov(X0, X9);
+                asm.release_stack(128);
                 return;
             }
             Raw::ThreadSpawn => {
@@ -373,6 +407,9 @@ impl System for Linux {
                 asm.svc();
                 asm.branch(again);
                 asm.bind(done);
+                // Full inner-shareable barrier (dmb ish) guarantees acquire ordering
+                // on both the fast path (*ctid == 0) and slow path (after futex wake).
+                asm.word(0xd503_3bbf);
                 asm.mov_w(X0, 0);
                 return;
             }

@@ -267,17 +267,50 @@ impl System for Linux {
                 return;
             }
             Raw::CpuCount => {
-                // Returns 64-bit CPU affinity mask via sched_getaffinity(0, 8, &mask).
-                asm.reserve_stack(16);
-                asm.mov32(RAX, 0);
-                asm.store(Place::Frame(0), RAX, 8);
-                asm.mov32(RDI, 0);
-                asm.mov32(RSI, 8);
-                asm.stack_address(RDX, 0);
+                // Query online CPU count via sched_getaffinity(0, 128, &mask) and
+                // popcount all returned 64-bit words (supports up to 1024 CPUs).
+                let word_loop = asm.label();
+                let bit_loop = asm.label();
+                let next_word = asm.label();
+                let done = asm.label();
+
+                asm.reserve_stack(128);
+                asm.mov32(RDI, 0); // pid = 0
+                asm.mov32(RSI, 128); // cpusetsize = 128 bytes (16 u64 words)
+                asm.stack_address(RDX, 0); // mask = rsp
                 asm.mov32(RAX, 204); // SYS_sched_getaffinity
                 asm.syscall();
-                asm.load(RAX, 8, false, Place::Frame(0));
-                asm.release_stack(16);
+                // RAX = returned bytes (multiple of 8, <= 128) or < 0 on error.
+                // RDI = remaining bytes, RSI = cursor ptr, R8 = total count,
+                // R9 = current word, R10 = temp, RDX = 1, R11 = 8.
+                asm.mov32(R8, 0);
+                asm.mov(RDI, RAX);
+                asm.stack_address(RSI, 0);
+                asm.mov32(RDX, 1);
+                asm.mov32(x86_64::R11, 8);
+
+                asm.bind(word_loop);
+                asm.cmp_imm8(RDI, 8);
+                asm.jcc(x86_64::L, done);
+                asm.load(R9, 8, false, Place::At(RSI));
+
+                asm.bind(bit_loop);
+                asm.test(R9);
+                asm.jcc(Z, next_word);
+                asm.mov(R10, R9);
+                asm.sub(R10, RDX);
+                asm.and(R9, R10);
+                asm.add(R8, RDX);
+                asm.jmp(bit_loop);
+
+                asm.bind(next_word);
+                asm.add(RSI, x86_64::R11);
+                asm.sub(RDI, x86_64::R11);
+                asm.jmp(word_loop);
+
+                asm.bind(done);
+                asm.mov(RAX, R8);
+                asm.release_stack(128);
                 return;
             }
             Raw::ThreadSpawn => {
