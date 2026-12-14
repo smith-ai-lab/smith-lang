@@ -17,7 +17,7 @@ fn test_one_and_one() -> Result[(), Failed] {
 }
 ```
 
-`expect` gives `.ok(())` when its check is `true`, and otherwise a `Failed`. It is given its check in braces after it, as one expression, because it reads the code of the check, as [Functions over code](../language/code.md) says. `expect(holds)` with a check held in a name is refused at the call.
+`expect` gives `.ok(())` when its check is `true`, and otherwise a `Failed`. It is given its check in braces after it, as one expression, because it reads the code of the check, as [Functions over code](../language/code.md) says. `expect(holds)` with a check held in a name is refused at the call. When unwrapped with [`try`](../language/try.md) (or matched on `.ok`), any comparison or logical predicate in `expect` that [`arith`](../language/arith.md#what-it-starts-from) decides holds as a fact for the rest of the block, so later indexing or arithmetic needs no duplicate `if` guard.
 
 ## Unwrapping results and comparing floats
 

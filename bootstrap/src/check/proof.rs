@@ -14,11 +14,13 @@ use std::collections::{BTreeMap, HashMap};
 use super::arith::{Formula, Lin, proves, proves_one_of};
 use super::proof_functions::{Held, owed_by};
 use super::{
-    Body, Checker, Int, Numbers, Signature, Ty, addr, params_of, pattern_names, statements,
-    written_expr, written_with,
+    Body, Checker, Int, Numbers, Signature, Ty, addr, module_of, params_of, pattern_names,
+    statements, written_expr, written_with,
 };
 use crate::diag::{Error, Pos};
-use crate::parser::{ArithOp, Call, Expr, Form, Function, Loop, Pattern, Range, Stmt, gives_back};
+use crate::parser::{
+    ArithOp, Call, Expr, Form, Function, Loop, Match, Pattern, Range, Stmt, gives_back,
+};
 
 /// The greatest size of a `List`, a `Slice`, or a `str`, which is below 2 to the
 /// 48: each element has at least a byte, and no address has more than 48 bits.
@@ -173,6 +175,9 @@ pub(super) struct Facts {
     /// The names, by their place among the names, that were given a `bool`
     /// expression whose exact formulas for `true` and `false` are known.
     bool_defs: Vec<(usize, Formula, Formula)>,
+    /// The names, by their place among the names, that were given a `bool`
+    /// expression whose `arith` formulas for `true` and `false` are known.
+    bool_facts: Vec<(usize, Option<Formula>, Option<Formula>)>,
     keys: Vec<Key>,
     ids: HashMap<Key, usize>,
     /// The variable of each field, by its path: one field is one variable,
@@ -233,6 +238,15 @@ pub(super) struct Facts {
     /// Local bindings (by index in `body.names`) that hold the result of an
     /// enum-returning call with an `ensures match r { ... }`.
     enum_names: Vec<(usize, EnumEnsures)>,
+    /// For a `Match` or `if` expression of `Result` type, keyed by `addr(m)`,
+    /// the `arith` formula known to hold when it evaluates to `.ok(...)`.
+    ok_matches: HashMap<usize, Formula>,
+    /// For a pre-splice `std.test.expect { P }` call, keyed by `addr(call)`,
+    /// the `arith` formula known to hold when it evaluates to `.ok(...)`.
+    ok_calls: HashMap<usize, Formula>,
+    /// Non-`mut` local bindings (by index in `body.names`) holding a `Result`
+    /// whose `.ok(...)` case establishes an `arith` formula.
+    ok_names: Vec<(usize, Formula)>,
 }
 
 /// Snapshot of a call whose callee returns an enum with an `ensures match`.
@@ -271,10 +285,12 @@ pub(super) struct Mark {
     known: usize,
     constants: usize,
     bool_defs: usize,
+    bool_facts: usize,
     held: usize,
     steps: usize,
     literals: usize,
     enum_names: usize,
+    ok_names: usize,
     versions: HashMap<usize, usize>,
 }
 
@@ -285,10 +301,12 @@ impl Facts {
             known: self.known.len(),
             constants: self.constants.len(),
             bool_defs: self.bool_defs.len(),
+            bool_facts: self.bool_facts.len(),
             held: self.held.len(),
             steps: self.steps.len(),
             literals: self.literals.len(),
             enum_names: self.enum_names.len(),
+            ok_names: self.ok_names.len(),
             versions: self.versions.clone(),
         }
     }
@@ -298,10 +316,12 @@ impl Facts {
         self.known.truncate(mark.known);
         self.constants.truncate(mark.constants);
         self.bool_defs.truncate(mark.bool_defs);
+        self.bool_facts.truncate(mark.bool_facts);
         self.held.truncate(mark.held);
         self.steps.truncate(mark.steps);
         self.literals.truncate(mark.literals);
         self.enum_names.truncate(mark.enum_names);
+        self.ok_names.truncate(mark.ok_names);
         self.versions.clone_from(&mark.versions);
     }
 
@@ -1309,21 +1329,28 @@ impl<'a> Checker<'a> {
                 name,
                 payload: None,
                 ..
-            } if name == "true" || name == "false" => {
-                let truth = (name == "true") == holds;
+            } if matches!(name.split('@').next(), Some("true" | "false")) => {
+                let truth = (name.split('@').next() == Some("true")) == holds;
                 Some(if truth {
                     Formula::And(Vec::new())
                 } else {
                     Formula::Or(Vec::new())
                 })
             }
-            Expr::Name { name, .. } if exact && facts.subst.is_none() => {
+            Expr::Name { name, .. } if facts.subst.is_none() => {
                 let at = body.names.iter().rposition(|(n, _)| n == name)?;
                 if body.names[at].1 != self.defs.bool_ty() || body.vars.contains(name) {
                     return None;
                 }
                 if let Some((_, t, f)) = facts.bool_defs.iter().rfind(|(k, ..)| *k == at) {
                     return Some(if holds { t.clone() } else { f.clone() });
+                }
+                if !exact {
+                    return facts
+                        .bool_facts
+                        .iter()
+                        .rfind(|(k, ..)| *k == at)
+                        .and_then(|(_, t, f)| if holds { t.clone() } else { f.clone() });
                 }
                 let id = facts.id(Key::Name(at, 0, 1));
                 Some(bool_atom(id, holds))
@@ -1374,7 +1401,10 @@ impl<'a> Checker<'a> {
                 }
             }
             Expr::Call(call)
-                if call.qualifier.as_ref().is_some_and(|(q, _)| q == "Eq")
+                if call
+                    .qualifier
+                    .as_ref()
+                    .is_some_and(|(q, _)| q.split('@').next() == Some("Eq"))
                     && call.callee == "eq"
                     && call.args.len() == 2 =>
             {
@@ -1854,7 +1884,10 @@ impl<'a> Checker<'a> {
         let Expr::Call(call) = &m.of else {
             return None;
         };
-        if !(call.qualifier.as_ref().is_some_and(|(q, _)| q == "Ord")
+        if !(call
+            .qualifier
+            .as_ref()
+            .is_some_and(|(q, _)| q.split('@').next() == Some("Ord"))
             && call.callee == "compare"
             && call.args.len() == 2)
         {
@@ -1872,7 +1905,7 @@ impl<'a> Checker<'a> {
             else {
                 return None;
             };
-            if (gives == "true") == holds {
+            if (gives.split('@').next() == Some("true")) == holds {
                 match name.as_str() {
                     "less" => less = true,
                     "equal" => equal = true,
@@ -1935,14 +1968,29 @@ impl<'a> Checker<'a> {
             }
             return;
         }
-        if let Some((name, Ty::Enum(..))) = body.names.last()
-            && !body.vars.contains(name)
+        if let Some((name, ty @ Ty::Enum(..))) = body.names.last().cloned()
+            && !body.vars.contains(&name)
         {
+            let at = body.names.len() - 1;
+            if Self::decided(body) && !body.contract && !body.skip_proofs {
+                if ty == self.defs.bool_ty() {
+                    let mut facts = std::mem::take(&mut body.facts);
+                    let t = self.said(body, &mut facts, value, true);
+                    let f = self.said(body, &mut facts, value, false);
+                    if t.is_some() || f.is_some() {
+                        facts.bool_facts.push((at, t, f));
+                    }
+                    body.facts = facts;
+                    return;
+                }
+                if let Some(f) = self.ok_formula_of(body, value) {
+                    body.facts.ok_names.push((at, f));
+                }
+            }
             if Self::decided(body)
                 && let Expr::Call(call) = value
                 && let Some(info) = body.facts.enum_calls.get(&addr(call)).cloned()
             {
-                let at = body.names.len() - 1;
                 body.facts.enum_names.push((at, info));
             }
             return;
@@ -4279,6 +4327,219 @@ impl<'a> Checker<'a> {
             facts.subst = None;
         }
         body.facts = facts;
+    }
+
+    /// The `arith` formula known to hold when `expr` (of `Result` type)
+    /// evaluates to `.ok(...)`.
+    pub(super) fn ok_formula_of(&self, body: &Body<'a>, expr: &Expr) -> Option<Formula> {
+        match expr {
+            Expr::Match(m) => body.facts.ok_matches.get(&addr(m.as_ref())).cloned(),
+            Expr::Call(c) => body.facts.ok_calls.get(&addr(c)).cloned(),
+            Expr::Name { name, .. } => {
+                if body.vars.contains(name) {
+                    None
+                } else {
+                    body.names
+                        .iter()
+                        .rposition(|(n, _)| n == name)
+                        .and_then(|at| {
+                            body.facts
+                                .ok_names
+                                .iter()
+                                .rfind(|(k, _)| *k == at)
+                                .map(|(_, f)| f.clone())
+                        })
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Before `std.test.expect { P }` is spliced by `code`, records `P` as the
+    /// `.ok(...)` formula of the call so pre-splice `arith` checking accepts
+    /// code that relies on `try expect { P }` (or a `match` `.ok` arm).
+    pub(super) fn record_expect_call_ok_fact(
+        &mut self,
+        body: &mut Body<'a>,
+        call: &Call,
+        callee: usize,
+    ) {
+        if !Self::decided(body) || body.contract || body.skip_proofs {
+            return;
+        }
+        let func = &self.defs.file.functions[callee];
+        if func.name != "expect" {
+            return;
+        }
+        let in_std_test = self
+            .defs
+            .resolution
+            .modules
+            .get(&module_of(func.pos))
+            .is_some_and(|m| m.name == "std.test");
+        if !in_std_test {
+            return;
+        }
+        let [arg] = call.args.as_slice() else {
+            return;
+        };
+        let Expr::Lambda(l) = &arg.value else {
+            return;
+        };
+        if !l.params.is_empty() {
+            return;
+        }
+        let [Stmt::Expr(pred)] = l.body.as_slice() else {
+            return;
+        };
+        let mut facts = std::mem::take(&mut body.facts);
+        let formula = self.said(body, &mut facts, pred, true);
+        body.facts = facts;
+        if let Some(f) = formula {
+            body.facts.ok_calls.insert(addr(call), f);
+        }
+    }
+
+    /// For an `if cond { .ok(...) } else { .err(...) }` (or the symmetric
+    /// `else { .ok(...) }` form), returns the `arith` formula that holds when
+    /// the expression produces `.ok(...)`.
+    pub(super) fn if_ok_formula(
+        &mut self,
+        body: &mut Body<'a>,
+        m: &Match,
+        otherwise: bool,
+    ) -> Option<Formula> {
+        if !otherwise
+            || m.arms.len() != 2
+            || !Self::decided(body)
+            || body.contract
+            || body.skip_proofs
+        {
+            return None;
+        }
+        let is_case = |stmts: &[Stmt], case_name: &str| matches!(stmts, [Stmt::Expr(Expr::Case { name, .. })] if name == case_name);
+        let holds = if is_case(&m.arms[0].body, "ok") && is_case(&m.arms[1].body, "err") {
+            true
+        } else if is_case(&m.arms[0].body, "err") && is_case(&m.arms[1].body, "ok") {
+            false
+        } else {
+            return None;
+        };
+        let mut facts = std::mem::take(&mut body.facts);
+        let formula = self.said(body, &mut facts, &m.of, holds);
+        body.facts = facts;
+        formula
+    }
+
+    /// For a single-arm `match` block (such as an expanded `expect { ... }`
+    /// `code` splice) whose tail expression carries a `Result` `.ok(...)`
+    /// formula, combines that formula with the arm's unconditional facts and
+    /// renames arm-local variables to fresh variables so it remains valid after
+    /// the arm's scope ends.
+    pub(super) fn block_ok_formula(
+        &mut self,
+        body: &mut Body<'a>,
+        tail: &Expr,
+        mark: &Mark,
+        outer: usize,
+    ) -> Option<Formula> {
+        if !Self::decided(body) || body.contract || body.skip_proofs {
+            return None;
+        }
+        let ok_f = self.ok_formula_of(body, tail)?;
+        let mut list = body.facts.known[mark.known..].to_vec();
+        let ok_idx = list.len();
+        list.push(ok_f);
+        let mut gone: HashMap<usize, Option<usize>> = HashMap::new();
+        let mut kept = Vec::new();
+        for (idx, f) in list.into_iter().enumerate() {
+            let mut ids = Vec::new();
+            collect(&f, &mut ids);
+            ids.sort_unstable();
+            ids.dedup();
+            ids.retain(|&i| is_local(&body.facts.keys, i, outer));
+            let mut f = Some(f);
+            for i in ids {
+                let to = *gone.entry(i).or_insert_with(|| match body.facts.keys[i] {
+                    Key::Name(_, lo, hi) | Key::Field(_, lo, hi) => {
+                        body.facts.fresh += 1;
+                        Some(body.facts.id(Key::Fresh(body.facts.fresh, lo, hi)))
+                    }
+                    _ => None,
+                });
+                f = f.zip(to).map(|(g, to)| renamed(&g, i, to));
+            }
+            match f {
+                Some(g) => kept.push(g),
+                None if idx == ok_idx => return None,
+                None => {}
+            }
+        }
+        match kept.len() {
+            0 => None,
+            1 => kept.into_iter().next(),
+            _ => Some(Formula::And(kept)),
+        }
+    }
+
+    /// Records the `.ok(...)` formula of a `Match` or `if` expression once its
+    /// result type is confirmed to be `Result`.
+    pub(super) fn record_ok_match(
+        &mut self,
+        body: &mut Body<'a>,
+        m: &Match,
+        ty: &Ty,
+        formula: Option<Formula>,
+    ) {
+        if let Some(f) = formula
+            && matches!(ty, Ty::Enum(e, _) if *e == self.defs.result)
+        {
+            body.facts.ok_matches.insert(addr(m), f);
+        }
+    }
+
+    /// Inside the `.go(...)` arm of `try`/`??` on a `Result`, or the `.ok(...)`
+    /// arm of a `match` on a `Result`, assumes the `.ok(...)` `arith` formula
+    /// carried by the scrutinee (e.g. from `expect { P }`).
+    pub(super) fn assume_ok_fact(
+        &mut self,
+        body: &mut Body<'a>,
+        m: &Match,
+        arm_pat: &Pattern,
+        of_ty: &Ty,
+    ) {
+        if !Self::decided(body) || body.contract || body.skip_proofs {
+            return;
+        }
+        let Pattern::Case { name, .. } = arm_pat else {
+            return;
+        };
+        let formula = match m.form {
+            Form::Try | Form::Fallback if name == "go" => {
+                if let Expr::Call(split_call) = &m.of
+                    && let [arg] = split_call.args.as_slice()
+                    && matches!(
+                        self.types.get(&addr(&arg.value)),
+                        Some(Ty::Enum(e, _)) if *e == self.defs.result
+                    )
+                {
+                    self.ok_formula_of(body, &arg.value)
+                } else {
+                    None
+                }
+            }
+            Form::Match if name == "ok" => {
+                if matches!(of_ty, Ty::Enum(e, _) if *e == self.defs.result) {
+                    self.ok_formula_of(body, &m.of)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(f) = formula {
+            body.facts.known.push(f);
+        }
     }
 }
 

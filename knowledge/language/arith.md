@@ -14,6 +14,7 @@ built:
   - "and `+`, `-`, and `*` on a `Nat`, proven as on any whole number, with the fix \"check the operands first\", as a `Nat` has no wrapping or saturating function"
   - "and the `size` of a text written out, and of its `bytes`, which is how many bytes it is, an escape and a character of several bytes counted by their bytes, known through a binding and an argument as the size of a list written out is"
   - "and a refutation proof for every fact `arith` decides, checked by the kernel in `bootstrap/src/kernel/arith.rs` by replaying positive linear combinations, integer division rounding, fresh variable definitions, disjunction splits, and integer case splits to a contradiction"
+  - "and the predicate of `try expect { P }` (or the `.ok` arm of a `match` on `expect { P }`), for any comparison or `and`/`or`/`not` predicate `arith` decides, until a `mut` mentioned in it is assigned or passed `mut`"
   - "not the facts of a `match` block, or a proof held in a value"
 ---
 
@@ -204,6 +205,20 @@ fn total(xs: [8]0..4) -> 0..25 {
 
 **A proof in scope.** Every proof it can see is a fact: one bound by a [`check`](check.md), one a lemma gave, and one held in a field of a value. [A struct that holds a proof](proof-fields.md) says how a value comes to hold one. So the result of a lemma proves a later `requires` with nothing passed, and `Cursor(at: at)` inside `.some(p)` is proven from `p`, as [Proofs as functions](proof-functions.md) shows.
 
+**An `expect` that succeeded.** When `try expect { P }` continues (or inside the `.ok` arm of a `match` on `expect { P }`), any comparison or `and`/`or`/`not` predicate that `arith` decides in `P` holds as a fact for the rest of the block, until a `mut` mentioned in it is assigned or passed `mut`. A bare `expect { P }` whose `Result` is not unwrapped by `try` or matched on `.ok` adds no fact.
+
+```
+use std.test (Failed, expect)
+
+fn test_pair(xs: List[Byte]) -> Result[(), Failed] {
+  try expect { xs.size == 2 }
+  _ = xs[0]
+  expect { xs[1] == xs[1] }
+}
+```
+
+After `try expect { xs.size == 2 }`, `arith` knows `xs.size == 2`, so `xs[0]` and `xs[1]` need no `if` guard.
+
 ## What it cannot decide
 
 `arith` decides comparisons between sums and differences of variables and constants, where any multiplication is by a constant, such as `i + k < n + w - 1` and `2 * n + 1 <= m`. Comparisons may be joined with `and`, `or`, and `not`.
@@ -302,5 +317,6 @@ If any step fails its check or overflows, the kernel refuses the proof and the g
 | What a bit operation gave | The numbers it was given |
 | What an invariant says | The `invariant` of the `loop`, once proven |
 | A proof | A name bound to one, or a field that holds one |
+| What an `expect` checked | `try expect { P }` or the `.ok` arm of a `match` on `expect { P }` |
 
 Next: [Contracts](contracts.md)

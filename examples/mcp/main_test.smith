@@ -40,9 +40,7 @@ fn test_discover_and_list_tools() -> Result[(), Failed] <Alloc> {
     "\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":\{{m}\}\}",
     "\{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"\}",
   ])
-  if replies.size != 2 {
-    return expect { replies.size == 2 }
-  }
+  try expect { replies.size == 2 }
 
   discover = replies[0]
   try expect { contains(discover, "\"name\":\"calc\"") }
@@ -67,9 +65,7 @@ fn test_call_tools_success_and_error() -> Result[(), Failed] <Alloc> {
     "\{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":\{\"name\":\"divide\",\"arguments\":\{\"a\":6,\"b\":0\},{m}\}\}",
     "\{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":\{\"name\":\"divide\",\"arguments\":\{\"a\":-9223372036854775808,\"b\":-1\},{m}\}\}",
   ])
-  if replies.size != 4 {
-    return expect { replies.size == 4 }
-  }
+  try expect { replies.size == 4 }
 
   added = replies[0]
   try expect { contains(added, "\"structuredContent\":5") }

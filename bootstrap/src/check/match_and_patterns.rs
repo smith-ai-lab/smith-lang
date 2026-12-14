@@ -524,6 +524,7 @@ impl<'a> Checker<'a> {
         } else {
             "a `match`"
         };
+        let mut block_ok = None;
         for arm in &m.arms {
             let mut binds = Vec::new();
             let pattern = self.pattern(body, &arm.pattern, &of, &mut binds, None);
@@ -543,6 +544,7 @@ impl<'a> Checker<'a> {
             patterns.push(pattern);
             body.define(binds);
             self.assume_match_ensures(body, &m.of, &arm.pattern, outer);
+            self.assume_ok_fact(body, m, &arm.pattern, &of);
             // What a case holds is a part of the value matched, and so is
             // each element of a tuple or a list.
             if let Some(k) = whole
@@ -555,6 +557,12 @@ impl<'a> Checker<'a> {
             if proof::ends_in_exit(&arm.body) {
                 excluded = true;
             } else {
+                if m.arms.len() == 1
+                    && matches!(m.form, Form::Match)
+                    && let Some(Stmt::Expr(tail)) = arm.body.last()
+                {
+                    block_ok = self.block_ok_formula(body, tail, &known, outer);
+                }
                 paths.push(self.leave_arm(body, &known, &assigned));
             }
             body.truncate_names(outer);
@@ -584,11 +592,13 @@ impl<'a> Checker<'a> {
                 );
             }
         }
-        match want {
+        let res_ty = match want {
             Want::Unused => Ty::Nothing,
             Want::Ty(t) if !t.unknown() => t.clone(),
             _ => first.unwrap_or(Ty::Nothing),
-        }
+        };
+        self.record_ok_match(body, m, &res_ty, block_ok);
+        res_ty
     }
 
     /// Probes the type of the right-hand arm of `??` in an isolated checker so

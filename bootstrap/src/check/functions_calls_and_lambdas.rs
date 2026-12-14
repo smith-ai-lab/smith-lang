@@ -2177,6 +2177,7 @@ impl<'a> Checker<'a> {
                 && self.errors.len() == refused_errors
                 && let Some(owner) = body.owner
             {
+                self.record_expect_call_ok_fact(body, call, f);
                 self.code_calls.push(code::CodeCallSite {
                     owner,
                     call_pos: call.pos,
