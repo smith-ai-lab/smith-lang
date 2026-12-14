@@ -5,7 +5,7 @@ use std.json (from_json)
 use std.list (freeze)
 use std.message (Method, content)
 use std.sql
-use std.test (Failed, expect)
+use std.test (Failed, expect, expect_ok)
 use std.text (contains, from_utf8)
 
 fn body_of(r: Response) -> str <Alloc> {
@@ -35,7 +35,7 @@ fn test_web_html_json_sql_and_mcp() -> Result[(), Failed] <Alloc> {
     (create_status, create_body) = send_req(.post, "/api/notes", "\{\"title\":\"Hello\",\"body\":\"From Smith <3\"\}")
     try expect { create_status == 200 }
     parsed: Result[Note, ReadError] = from_json(create_body)
-    created = parsed ?? Note(id: 0, title: "", body: "")
+    created = try expect_ok(parsed)
     try expect { created.id == 1 }
     try expect { created.title == "Hello" }
 

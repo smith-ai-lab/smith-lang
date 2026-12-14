@@ -1,3 +1,5 @@
+use std.float (abs, is_nan)
+
 // What a check of a test that failed says: the file and the place of the
 // `expect`, the check as it is written, and, when the check is a comparison,
 // what each side of it was.
@@ -526,3 +528,96 @@ pub fn expect(check: Code[fn() -> bool]) -> Code[Result[(), Failed]] {
     }
   }
 }
+
+// Unwraps an `.ok` value or fails the test with the formatted error.
+pub fn expect_ok[T, E](result: take Result[T, E]) -> Result[T, Failed]
+  requires Fmt[E]
+  requires Discard[E]
+{
+  match result {
+    .ok(v) { .ok(v) }
+    .err(e) {
+      .err(Alloc {
+        Failed(
+          path: "",
+          line: 0,
+          column: 0,
+          check: "ok, got err: {e}",
+          sides: .none,
+        )
+      })
+    }
+  }
+}
+
+// Unwraps an `.err` value or fails the test.
+pub fn expect_err[T, E](result: take Result[T, E]) -> Result[E, Failed]
+  requires Discard[T]
+{
+  match result {
+    .ok(_) {
+      .err(
+        Failed(
+          path: "",
+          line: 0,
+          column: 0,
+          check: "err, got ok",
+          sides: .none,
+        ),
+      )
+    }
+    .err(e) { .ok(e) }
+  }
+}
+
+trait Close[T] {
+  fn is_close(actual: T, expected: T, tol: T) -> bool
+}
+
+impl Close[f32] {
+  fn is_close(actual: f32, expected: f32, tol: f32) -> bool {
+    if is_nan(actual) or is_nan(expected) or is_nan(tol) or tol < 0.0 {
+      false
+    } else if actual == expected {
+      true
+    } else {
+      abs(actual - expected) <= tol
+    }
+  }
+}
+
+impl Close[f64] {
+  fn is_close(actual: f64, expected: f64, tol: f64) -> bool {
+    if is_nan(actual) or is_nan(expected) or is_nan(tol) or tol < 0.0 {
+      false
+    } else if actual == expected {
+      true
+    } else {
+      abs(actual - expected) <= tol
+    }
+  }
+}
+
+// Checks that two floats are within `tol` of each other, failing on NaN,
+// negative tolerance, or differing infinities, and reporting both sides.
+pub fn expect_close[T](actual: T, expected: T, tol: T) -> Result[(), Failed]
+  requires Close[T]
+  requires Repr[T]
+  requires Copy[T]
+  requires Discard[T]
+{
+  if Close[T].is_close(actual, expected, tol) {
+    .ok(())
+  } else {
+    .err(Alloc {
+      Failed(
+        path: "",
+        line: 0,
+        column: 0,
+        check: "within {Repr.repr(tol)}",
+        sides: .some(Sides(left: Repr.repr(actual), right: Repr.repr(expected))),
+      )
+    })
+  }
+}
+
