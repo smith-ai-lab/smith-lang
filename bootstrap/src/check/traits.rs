@@ -64,16 +64,8 @@ fn expr_bound(e: &Expr) -> Option<crate::parser::Bound> {
             negative,
             ..
         } => {
-            let n = if *negative {
-                if *magnitude == (i128::MAX as u128) + 1 {
-                    i128::MIN
-                } else {
-                    -i128::try_from(*magnitude).ok()?
-                }
-            } else {
-                i128::try_from(*magnitude).ok()?
-            };
-            Some(crate::parser::Bound::Number(n))
+            let n = i128::try_from(*magnitude).ok()?;
+            Some(crate::parser::Bound::Number(if *negative { -n } else { n }))
         }
         Expr::Arith {
             op: ArithOp::Sub,
@@ -97,12 +89,8 @@ fn expr_bound(e: &Expr) -> Option<crate::parser::Bound> {
             else {
                 return None;
             };
-            let n = if *magnitude == (i128::MAX as u128) + 1 {
-                i128::MIN
-            } else {
-                -i128::try_from(*magnitude).ok()?
-            };
-            Some(crate::parser::Bound::Number(n))
+            let n = i128::try_from(*magnitude).ok()?;
+            Some(crate::parser::Bound::Number(-n))
         }
         Expr::Name { name, .. } => Some(crate::parser::Bound::Name(name.clone())),
         Expr::Field { of, name, .. } if name == "size" => match &**of {
@@ -117,7 +105,7 @@ fn expr_range_type(from: &Expr, to: &Expr, pos: Pos) -> Option<Type> {
     let first = expr_bound(from)?;
     let end = expr_bound(to)?;
     if let (crate::parser::Bound::Number(min), crate::parser::Bound::Number(max)) = (&first, &end)
-        && max.checked_sub(1).is_none_or(|m| m < min - 1)
+        && max < min
     {
         return None;
     }

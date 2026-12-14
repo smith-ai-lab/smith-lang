@@ -147,7 +147,11 @@ impl Int {
         let holder = int.holder();
         (WIDE_BUILT || !int.wide())
             .then_some(())
-            .filter(|()| int.min >= holder.min && max <= holder.max && max >= min - 1)
+            .filter(|()| {
+                int.min >= holder.min
+                    && max <= holder.max
+                    && (max >= min || max.checked_add(1) == Some(min))
+            })
             .map(|()| int)
     }
 

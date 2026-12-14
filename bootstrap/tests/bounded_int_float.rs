@@ -107,6 +107,14 @@ fn bounded_ranges_exact_and_refuses_empty() {
             "expected empty range {empty} to be refused for Bounded.max_value"
         );
     }
+
+    // Out-of-range lower bound (-2^127 == i128::MIN) must be refused cleanly without panicking.
+    let underflow_bound =
+        "fn main() -> Int {\n  _ = Bounded[-170141183460469231731687303715884105728..0].min_value()\n  0\n}\n";
+    assert!(
+        check(underflow_bound.as_bytes()).is_err(),
+        "expected i128::MIN range lower bound to be refused without panicking"
+    );
 }
 
 fn bounded_floats_and_user_type() {
