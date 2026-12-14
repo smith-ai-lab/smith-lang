@@ -487,6 +487,40 @@ fn f(input: take List[Byte]) -> Result[Byte, ()] {
 }
 fn main() <Alloc> { _ = f([1, 2]) }
 "#,
+        // Mutating a variable inside a call callee expression (`call.through`)
+        r#"use std.test (Failed, expect)
+fn id(b: bool) -> bool {
+  b
+}
+fn pick(_: Byte) -> fn(bool) -> bool {
+  id
+}
+fn f(x: Byte) -> Result[Byte, Failed] {
+  mut n: Byte = x
+  try expect { n < 100 and pick(if true {
+    n = 200
+    0
+  } else { 0 })(true) }
+  .ok(n + 100)
+}
+fn main() { _ = f(1) }
+"#,
+        // Mutating a variable inside an element-assignment index expression
+        r#"use std.test (Failed, expect)
+fn f(x: Byte) -> Result[Byte, Failed] {
+  mut n: Byte = x
+  try expect { n < 100 and if true {
+    mut a: [2]Byte = [0, 0]
+    a[if true {
+      n = 200
+      0
+    } else { 0 } % 2] = 1
+    a[0] == 1
+  } else { false } }
+  .ok(n + 100)
+}
+fn main() { _ = f(1) }
+"#,
     ];
     for source in cases {
         assert!(
