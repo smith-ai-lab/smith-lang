@@ -5,13 +5,13 @@ description: Running the same source on a GPU with with device(gpu), persistent 
 status: partial
 built:
   - "`Gpu` in a signature, required by `with device(gpu)` and `std.gpu` operations and propagated to callers up to `main`"
-  - "`with device(gpu)`, which checks at compile time that the rest of the block and what it calls carry no effects, use only fixed-size data (no `List`, `Slice`, `str`, or recursive types), and have no recursion other than a tail call"
+  - "`with device(gpu)` and inline `device(gpu) { ... }` blocks, which check at compile time that the scoped block and what it calls carry no effects, use only fixed-size data (no `List`, `Slice`, `str`, or recursive types), and have no recursion other than a tail call"
   - "SPIR-V 1.3 compute shader emission (`smith::emit_gpu_kernels` / `bootstrap/src/target/spirv.rs`) for elementwise, reduction (`sum`, `mean`), and matmul / dot-product contraction (`sum(for k { ... })`) `for` comprehensions over fixed-size arrays and matrices inside `with device(gpu)` and `std.gpu.run`, executed natively via Vulkan (`libvulkan.so.1` on Linux, `vulkan-1.dll` on Windows)"
   - "Metal Shading Language (MSL) compute kernel emission (`smith::emit_gpu_msl_kernels` / `bootstrap/src/target/msl.rs`) for elementwise, `threadgroup` tree-reduction (`sum`, `mean`), and matmul / dot-product contraction (`sum(for k { ... })`) `for` comprehensions inside `with device(gpu)` and `std.gpu.run`, executed natively via Metal (`Metal.framework` and `libobjc.A.dylib` on macOS) with `MTLResourceStorageModeShared` zero-copy unified memory"
   - "Standalone `smith build` native GPU compute dispatch (`bootstrap/src/scalar/gpu.rs`, `bootstrap/src/target/elf.rs`, `macho.rs`, `pe.rs`) embedding SPIR-V/MSL kernels directly into executables and dispatching natively in-process to Metal (macOS) and Vulkan (Linux/Windows) without `smith run`, keeping `std.gpu.Buffer[T]` resident in device memory across host loop iterations (`gpu.upload`, `gpu.run`, `gpu.download`), and failing loudly with a clear stderr error and non-zero exit when an unhandled `<Gpu>` binary runs with no GPU device"
   - "Explicit `with gpu.cpu()` handler discharging `<Gpu>` to execute device scopes and `std.gpu` buffers on the host CPU (in `smith build`, `smith run`, and `smith test`), and `gpu.available() -> bool` capability query reporting whether a hardware GPU device is present"
   - "`std.gpu` persistent device buffers: `gpu.Buffer[T]` (`without Copy`), `gpu.upload`, `gpu.run`, and `gpu.download`"
-  - "Full device-legal GPU lowering across `with device(gpu)`, `std.gpu.run`, and `std.gpu.run_f16` — propagating through called functions, structs, `loop`s, `if`/`match`, reductions, tiled contractions, local arrays, transcendental math (`exp`, `ln`, `sin`, `cos`), and `HalfBuffer` (`f16`) — to both SPIR-V 1.3 and MSL, with any non-lowerable GPU construct rejected as a compile error rather than silently emitting CPU-only code"
+  - "Full device-legal GPU lowering across `with device(gpu)`, `device(gpu) { ... }`, `std.gpu.run`, and `std.gpu.run_f16` — propagating through called functions, structs, `loop`s, `if`/`match`, reductions, tiled contractions, local arrays, transcendental math (`exp`, `ln`, `sin`, `cos`), and `HalfBuffer` (`f16`) — to both SPIR-V 1.3 and MSL, with any non-lowerable GPU construct rejected as a compile error rather than silently emitting CPU-only code"
 ---
 
 # Devices
@@ -41,6 +41,23 @@ fn train_on_gpu[n: Nat](
   train(data, steps, key)
 }
 ```
+
+## Inline device blocks
+
+Because [`with`](with.md) passes the rest of the block as a trailing lambda, `device(gpu) { ... }` scopes a single expression or block to the GPU and yields its value directly, without a wrapper function.
+
+```
+use std.console (Console, print)
+
+fn log_and_double[n: Nat](xs: [n]f32) -> [n]f32 <Gpu, Console> {
+  print("starting")
+  ys = device(gpu) { for i { xs[i] * 2.0 } }
+  print("done")
+  ys
+}
+```
+
+Outer fixed-size bindings like `xs` are captured into the block directly, while host-only code such as `print` stays outside it. `device(gpu) { ... }` and `with device(gpu)` work inside `if` and `match` branches, loops, nested blocks, and `with gpu.cpu()` handlers, and enforce the same rules on what the scope may hold.
 
 ## What the scope may hold
 
@@ -151,6 +168,7 @@ fn run_on_cpu(xs: [4]f32) -> [4]f32 {
 | Written | Is |
 | --- | --- |
 | `with device(gpu)` | The rest of the block runs on the GPU |
+| `device(gpu) { ... }` | The block runs on the GPU and yields its value inline |
 | `<Gpu>` | The signature of a function that opens a device or uses GPU buffers |
 | `with gpu.cpu()` | Handles `Gpu` explicitly on the host CPU, removing `<Gpu>` from the caller |
 | `gpu.available()` | Reports whether a hardware Metal or Vulkan GPU device is present |

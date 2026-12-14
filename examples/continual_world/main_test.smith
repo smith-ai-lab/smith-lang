@@ -1,12 +1,11 @@
 use encoder (Encoder, ema_step, encode_batch, encode_frame, encoder_init, frame_at, init_encoder_adam, latent_mean_std, train_step, vicreg_transition_loss)
 use env (Action, Body, World, frame_mean, normal_rule, render, rule_for, shifted_rule, step, world_init, zero_action)
 use main (benchmark_action, parse_args)
-use path_a (PathA, PathAConfig, default_config, no_memory_config, observe_and_learn, path_a_init, predict_next_latent)
+use path_a (PathA, default_config, no_memory_config, observe_and_learn, path_a_init, predict_next_latent)
 use path_b
 use std.float (abs, is_finite, is_nan)
 use std.fs (memory)
 use std.gpu
-use std.optim
 use std.random (seeded)
 use std.safetensors
 use std.test (Failed, expect, expect_close, expect_ok)
@@ -172,20 +171,6 @@ fn encoder_l1_diff(a: Encoder, b: Encoder) -> f32 {
   sum(w1) + sum(b1)
 }
 
-fn gpu_eval_encoder(
-  online: Encoder,
-  target: Encoder,
-  frames_t: [2, 16, 16]f32,
-  frames_next: [2, 16, 16]f32,
-) -> ([2]f32, f32, f32) <Gpu> {
-  with device(gpu)
-  z0 = encode_frame(online, frame_at(frames_t, 0))
-  loss = vicreg_transition_loss(online, target, frames_t, frames_next)
-  ema_t = ema_step(target, online, 0.95)
-  z_ema = encode_frame(ema_t, frame_at(frames_next, 0))
-  (z0, loss, z_ema[0])
-}
-
 fn test_encoder_finite_nonzero_latents() -> Result[(), Failed] {
   enc = encoder_init(seeded(101))
   rule = normal_rule()
@@ -253,10 +238,22 @@ fn test_encoder_cpu_gpu_parity() -> Result[(), Failed] <Gpu> {
   z_ema_cpu = encode_frame(ema_cpu, frame_at(frames_next, 0))[0]
 
   (z0_gpu, loss_gpu, z_ema_gpu) = if gpu.available() {
-    gpu_eval_encoder(online, target, frames_t, frames_next)
+    device(gpu) {
+      z0 = encode_frame(online, frame_at(frames_t, 0))
+      loss = vicreg_transition_loss(online, target, frames_t, frames_next)
+      ema_t = ema_step(target, online, 0.95)
+      z_ema = encode_frame(ema_t, frame_at(frames_next, 0))
+      (z0, loss, z_ema[0])
+    }
   } else {
     with gpu.cpu()
-    gpu_eval_encoder(online, target, frames_t, frames_next)
+    device(gpu) {
+      z0 = encode_frame(online, frame_at(frames_t, 0))
+      loss = vicreg_transition_loss(online, target, frames_t, frames_next)
+      ema_t = ema_step(target, online, 0.95)
+      z_ema = encode_frame(ema_t, frame_at(frames_next, 0))
+      (z0, loss, z_ema[0])
+    }
   }
 
   try expect { latent_l1_diff(z0_cpu, z0_gpu) < 0.0001 }
@@ -276,18 +273,6 @@ fn test_encoder_safetensors_roundtrip() -> Result[(), Failed] <Alloc> {
   z_after = encode_frame(loaded, frame)
   try expect { encoder_l1_diff(enc, loaded) == 0.0 }
   expect { latent_l1_diff(z_before, z_after) == 0.0 }
-}
-
-fn gpu_eval_path_a(
-  model: PathA,
-  frame_t: [16, 16]f32,
-  action: Action,
-  frame_next: [16, 16]f32,
-  cfg: PathAConfig,
-) -> ([2]f32, f32, f32, Nat) <Gpu> {
-  with device(gpu)
-  res = observe_and_learn(model, frame_t, action, frame_next, cfg)
-  (res.pred, res.pre_energy, res.settled_energy, res.settle_steps)
 }
 
 fn test_path_a_online_energy_decreases() -> Result[(), Failed] {
@@ -406,10 +391,16 @@ fn test_path_a_cpu_gpu_parity_and_safetensors() -> Result[(), Failed] <Gpu, Allo
 
   res_cpu = observe_and_learn(model, f0, act, f1, cfg)
   (gpu_pred, gpu_pre_e, gpu_set_e, gpu_steps) = if gpu.available() {
-    gpu_eval_path_a(model, f0, act, f1, cfg)
+    device(gpu) {
+      res = observe_and_learn(model, f0, act, f1, cfg)
+      (res.pred, res.pre_energy, res.settled_energy, res.settle_steps)
+    }
   } else {
     with gpu.cpu()
-    gpu_eval_path_a(model, f0, act, f1, cfg)
+    device(gpu) {
+      res = observe_and_learn(model, f0, act, f1, cfg)
+      (res.pred, res.pre_energy, res.settled_energy, res.settle_steps)
+    }
   }
 
   try expect { latent_l1_diff(res_cpu.pred, gpu_pred) < 0.00001 }
@@ -431,19 +422,6 @@ fn test_path_a_cpu_gpu_parity_and_safetensors() -> Result[(), Failed] <Gpu, Allo
   try expect_close(step_before.pre_energy, step_after.pre_energy, tol: 0.0)
   try expect_close(step_before.settled_energy, step_after.settled_energy, tol: 0.0)
   expect { step_before.settle_steps == step_after.settle_steps }
-}
-
-fn gpu_eval_path_b(
-  model: path_b.PathB,
-  opt: optim.Muon[path_b.PathBHead],
-  frame_t: [16, 16]f32,
-  action: Action,
-  frame_next: [16, 16]f32,
-  cfg: path_b.PathBConfig,
-) -> ([2]f32, f32, Nat) <Gpu> {
-  with device(gpu)
-  res = path_b.observe_and_learn(model, opt, frame_t, action, frame_next, cfg)
-  (res.pred, res.pre_loss, res.loop_steps)
 }
 
 fn test_path_b_online_error_decreases() -> Result[(), Failed] {
@@ -538,10 +516,16 @@ fn test_path_b_cpu_gpu_parity_and_safetensors() -> Result[(), Failed] <Gpu, Allo
 
   res_cpu = path_b.observe_and_learn(model, opt, f0, act, f1, cfg)
   (gpu_pred, gpu_loss, gpu_loops) = if gpu.available() {
-    gpu_eval_path_b(model, opt, f0, act, f1, cfg)
+    device(gpu) {
+      res = path_b.observe_and_learn(model, opt, f0, act, f1, cfg)
+      (res.pred, res.pre_loss, res.loop_steps)
+    }
   } else {
     with gpu.cpu()
-    gpu_eval_path_b(model, opt, f0, act, f1, cfg)
+    device(gpu) {
+      res = path_b.observe_and_learn(model, opt, f0, act, f1, cfg)
+      (res.pred, res.pre_loss, res.loop_steps)
+    }
   }
 
   try expect { latent_l1_diff(res_cpu.pred, gpu_pred) < 0.00001 }

@@ -987,15 +987,19 @@ impl<'a> Checker<'a> {
         signature.gives.solved(&sol)
     }
 
-    /// Checks `with device(gpu)`: requires the `Gpu` effect on the enclosing
-    /// function, validates `gpu` and the body block, and checks the body under
+    /// Checks `with device(gpu)` or `device(gpu) { ... }`: requires the `Gpu`
+    /// effect on the enclosing function (unless already inside a GPU scope),
+    /// validates `gpu` and the body block, and checks the body under
     /// `self.in_gpu > 0` so no effects are permitted inside.
     pub(super) fn device_call(&mut self, body: &mut Body<'a>, call: &Call, want: &Want) -> Ty {
         self.device_calls.insert(addr(call));
-        self.needs_named(body, "Gpu", call.pos, "`device(gpu)`");
+        if self.in_gpu == 0 {
+            self.needs_named(body, "Gpu", call.pos, "`device(gpu)`");
+        }
         let Some(first) = call.args.first() else {
             self.errors.push(
-                Error::new(call.pos, "`device` takes `gpu`").with_fix("write `with device(gpu)`"),
+                Error::new(call.pos, "`device` takes `gpu`")
+                    .with_fix("write `with device(gpu)` or `device(gpu) { ... }`"),
             );
             return Ty::Unknown;
         };
@@ -1006,7 +1010,7 @@ impl<'a> Checker<'a> {
         if !is_gpu_name {
             self.errors.push(
                 Error::new(first.value.pos(), "`device` takes `gpu`")
-                    .with_fix("write `with device(gpu)`"),
+                    .with_fix("write `with device(gpu)` or `device(gpu) { ... }`"),
             );
             return Ty::Unknown;
         }
@@ -1014,9 +1018,9 @@ impl<'a> Checker<'a> {
             self.errors.push(
                 Error::new(
                     call.pos,
-                    "`device(gpu)` takes a block, as `with device(gpu)`",
+                    "`device(gpu)` takes a block, as `with device(gpu)` or `device(gpu) { ... }`",
                 )
-                .with_fix("write `with device(gpu)`"),
+                .with_fix("write `with device(gpu)` or `device(gpu) { ... }`"),
             );
             return Ty::Unknown;
         }
@@ -1026,7 +1030,7 @@ impl<'a> Checker<'a> {
                     call.args[2].value.pos(),
                     "`device(gpu)` takes no extra arguments",
                 )
-                .with_fix("write `with device(gpu)`"),
+                .with_fix("write `with device(gpu)` or `device(gpu) { ... }`"),
             );
             return Ty::Unknown;
         }
@@ -1036,14 +1040,14 @@ impl<'a> Checker<'a> {
                     call.args[1].value.pos(),
                     "`device(gpu)` takes a block with no parameters",
                 )
-                .with_fix("write `with device(gpu)`"),
+                .with_fix("write `with device(gpu)` or `device(gpu) { ... }`"),
             );
             return Ty::Unknown;
         };
         if !l.params.is_empty() {
             self.errors.push(
                 Error::new(l.pos, "`device(gpu)` takes a block with no parameters")
-                    .with_fix("write `with device(gpu)`"),
+                    .with_fix("write `with device(gpu)` or `device(gpu) { ... }`"),
             );
             return Ty::Unknown;
         }
