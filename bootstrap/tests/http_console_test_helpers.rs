@@ -55,6 +55,9 @@ fn main() <Console, Alloc> {
   plain = Response.with_body(WithBody(status: 200, headers: [], body: text("hello world")))
   print("plain:{status_of(plain)}:[{body_text(plain)}]")
 
+  empty = Response.with_body(WithBody(status: 200, headers: [], body: text("")))
+  print("empty:{status_of(empty)}:[{body_text(empty)}]")
+
   js = Response.with_body(WithBody(status: 201, headers: [], body: json(42)))
   print("json:{status_of(js)}:[{body_text(js)}]")
 
@@ -66,6 +69,7 @@ fn main() <Console, Alloc> {
     let expected = concat!(
         "bare:204:[]\n",
         "plain:200:[hello world]\n",
+        "empty:200:[]\n",
         "json:201:[42]\n",
         "invalid:200:[]\n",
     );
@@ -198,6 +202,22 @@ fn main() <Console, Alloc> {
     99
   }
   print("cap:{c.value}:{get(c.stdout, 0) ?? ""}:{get(c.stderr, 0) ?? ""}")
+
+  s3 = scripted(["x", "y"]) {
+    first = input() ?? ""
+    second = input() ?? ""
+    print("pair:{first},{second}")
+    items: List[str] = [first, second]
+    items
+  }
+  print("noncopy_s:{s3.value.size}:{get(s3.value, 0) ?? ""}|{get(s3.value, 1) ?? ""}:{get(s3.stdout, 0) ?? ""}")
+
+  c2 = capture {
+    print("listed")
+    items: List[str] = ["a", "b"]
+    items
+  }
+  print("noncopy_c:{c2.value.size}:{get(c2.value, 0) ?? ""}|{get(c2.value, 1) ?? ""}:{get(c2.stdout, 0) ?? ""}")
 }
 "#;
     let expected = concat!(
@@ -206,6 +226,8 @@ fn main() <Console, Alloc> {
         "err:1:after:eof3,eof4\n",
         "with:4:only/none:0\n",
         "cap:99:o:empty:e:empty\n",
+        "noncopy_s:2:x|y:pair:x,y\n",
+        "noncopy_c:2:a|b:listed\n",
     );
     assert_eq!(eval_stdout(source), expected);
 }
