@@ -29,6 +29,10 @@ pub const ONCE: &[Test] = &[
         "std_cli_property_round_trips_generated_flags",
         std_cli_property_round_trips_generated_flags,
     ),
+    (
+        "std_cli_accepts_list_and_slice_directly_and_exposes_free_help",
+        std_cli_accepts_list_and_slice_directly_and_exposes_free_help,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -481,15 +485,83 @@ fn main() <Console, Alloc> {{
     });
 }
 
+const LIST_AND_FREE_HELP_PROGRAM: &str = r#"use std.cli
+use std.console (Console, print)
+use std.list (freeze)
+use std.text (contains)
+
+// Formats and repeats a greeting message.
+struct GreetArgs {
+  // Person or group to greet.
+  name: str
+  // Greeting prefix.
+  greeting: str = "Hello"
+  // Number of times to repeat the greeting.
+  count: 1..100 = 1
+}
+
+fn parse_list(args: List[str]) -> Result[GreetArgs, cli.CliError] <Alloc> {
+  cli.parse(args, program: "greet")
+}
+
+fn parse_slice(args: Slice[str]) -> Result[GreetArgs, cli.CliError] <Alloc> {
+  cli.parse(args, program: "greet")
+}
+
+fn main() <Console, Alloc> {
+  // 1. Direct List[str] without freeze(take ...).
+  raw_list: List[str] = ["--name", "Ada", "--count=3"]
+  match parse_list(raw_list) {
+    .ok(cfg) { print("list:{cfg.greeting},{cfg.name},{cfg.count}") }
+    .err(e) { print("list:ERR:{e}") }
+  }
+
+  // 2. Backwards compatibility: Slice[str] still works.
+  raw_for_slice: List[str] = ["--name=Smith", "--greeting", "Hi"]
+  match parse_slice(freeze(take raw_for_slice)) {
+    .ok(cfg) { print("slice:{cfg.greeting},{cfg.name},{cfg.count}") }
+    .err(e) { print("slice:ERR:{e}") }
+  }
+
+  // 3. Free cli.help[T] works without importing the Cli trait and matches --help.
+  help_named = cli.help[GreetArgs]("greet")
+  help_default = cli.help[GreetArgs]()
+  help_from_flag = match parse_list(["--help"]) {
+    .err(.help(t)) { t }
+    _ { "" }
+  }
+  print("help_eq:{help_named == help_from_flag},{contains(help_named, "greet")},{contains(help_named, "Person or group to greet.")},{contains(help_default, "--count")}")
+
+  // 4. Error cases on direct List[str] input.
+  missing_ok = parse_list([]) is .err(.missing_required(_))
+  unknown_ok = parse_list(["--name", "Ada", "--bogus"]) is .err(.unknown_flag(_))
+  invalid_ok = parse_list(["--name", "Ada", "--count", "999"]) is .err(.invalid_value(_))
+  print("errs:{missing_ok},{unknown_ok},{invalid_ok}")
+}
+"#;
+
+fn std_cli_accepts_list_and_slice_directly_and_exposes_free_help() {
+    let out = eval_stdout(LIST_AND_FREE_HELP_PROGRAM);
+    let expected = "\
+list:Hello,Ada,3
+slice:Hi,Smith,1
+help_eq:true,true,true,true
+errs:true,true,true
+";
+    assert_eq!(out, expected);
+}
+
 fn std_cli_native_matches_evaluator() {
     let targets = runnable();
     if targets.is_empty() {
         return;
     }
-    let program = lower(ALL_TYPES_PROGRAM.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
-    let expected = scalar::run(&scalar::passes(&program));
-    assert_eq!(expected.status, 0);
-    for target in targets {
-        runs_as(ALL_TYPES_PROGRAM.as_bytes(), target, &expected);
+    for source in [ALL_TYPES_PROGRAM, LIST_AND_FREE_HELP_PROGRAM] {
+        let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+        let expected = scalar::run(&scalar::passes(&program));
+        assert_eq!(expected.status, 0);
+        for &target in &targets {
+            runs_as(source.as_bytes(), target, &expected);
+        }
     }
 }
