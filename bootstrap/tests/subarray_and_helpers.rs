@@ -51,6 +51,10 @@ pub const ONCE: &[Test] = &[
         "concat_and_stack_zero_sized_preserve_argument_side_effects",
         concat_and_stack_zero_sized_preserve_argument_side_effects,
     ),
+    (
+        "value_generic_functions_shadow_builtin_array_helpers",
+        value_generic_functions_shadow_builtin_array_helpers,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -333,6 +337,27 @@ fn concat_and_stack_zero_sized_preserve_argument_side_effects() {
         .to_string(),
     );
     assert_eq!(stdout(&source), "A\nB\nC\nD\ndone\n");
+}
+
+/// Regression: value-generic user functions named `zeros`, `concat`, or `stack`
+/// cleanly shadow the built-in array helpers and monomorphize normally.
+fn value_generic_functions_shadow_builtin_array_helpers() {
+    let source = with_header(
+        "fn zeros[n: Nat]() -> [n]f32 { for i { 42.0 } }\n\
+         fn concat[n: Nat](a: [n]f32, b: [n]f32) -> [n]f32 { for i { a[i] + b[i] } }\n\
+         fn stack[n: Nat](a: [n]f32, b: [n]f32) -> [n]f32 { for i { a[i] * b[i] } }\n\n\
+         fn main() <Console, Alloc> {\n\
+         \x20 z: [2]f32 = zeros()\n\
+         \x20 z3 = zeros[3]()\n\
+         \x20 a: [2]f32 = [2.0, 3.0]\n\
+         \x20 b: [2]f32 = [4.0, 5.0]\n\
+         \x20 c = concat(a, b)\n\
+         \x20 s = stack(a, b)\n\
+         \x20 print(\"{z[0]} {z3[2]} {c[0]} {c[1]} {s[0]} {s[1]}\")\n\
+         }\n"
+        .to_string(),
+    );
+    assert_eq!(stdout(&source), "42.0 42.0 6.0 8.0 8.0 15.0\n");
 }
 
 /// End-to-end native executable check for inline + large boxed sub-array indexing and helpers.
