@@ -39,6 +39,18 @@ pub const ONCE: &[Test] = &[
         "autodiff_grad_through_subarray_indexing_and_helpers",
         autodiff_grad_through_subarray_indexing_and_helpers,
     ),
+    (
+        "subarray_zero_sized_assignment_avoids_panic_and_runs_side_effects",
+        subarray_zero_sized_assignment_avoids_panic_and_runs_side_effects,
+    ),
+    (
+        "autodiff_grad_with_single_element_constant_stack",
+        autodiff_grad_with_single_element_constant_stack,
+    ),
+    (
+        "concat_and_stack_zero_sized_preserve_argument_side_effects",
+        concat_and_stack_zero_sized_preserve_argument_side_effects,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -265,6 +277,62 @@ fn autodiff_grad_through_subarray_indexing_and_helpers() {
         \x20 print(\"{g[0, 0]} {g[0, 1]} {g[0, 2]} {g[1, 0]} {g[1, 1]} {g[1, 2]}\")\n\
         }\n";
     assert_eq!(stdout(source), "5.0 5.0 5.0 2.0 2.0 2.0\n");
+}
+
+/// Regression: assigning a sub-array of a zero-sized trailing dimension (`[4, 0]f32`)
+/// compiles and runs cleanly without dividing by zero and preserves index/RHS side effects.
+fn subarray_zero_sized_assignment_avoids_panic_and_runs_side_effects() {
+    let source = with_header(
+        "fn pick_idx() -> 0..4 <Console> {\n\
+         \x20 print(\"idx\")\n\
+         \x20 1\n\
+         }\n\n\
+         fn make_rhs() -> [0]f32 <Console> {\n\
+         \x20 print(\"rhs\")\n\
+         \x20 zeros()\n\
+         }\n\n\
+         fn main() <Console, Alloc> {\n\
+         \x20 mut a: [4, 0]f32 = zeros()\n\
+         \x20 a[0] = zeros()\n\
+         \x20 a[pick_idx()] = make_rhs()\n\
+         \x20 print(\"done\")\n\
+         }\n"
+        .to_string(),
+    );
+    assert_eq!(stdout(&source), "rhs\nidx\ndone\n");
+}
+
+/// Regression: `std.autodiff.grad` preserves the list wrapper on a 1-element constant `stack([a])`.
+fn autodiff_grad_with_single_element_constant_stack() {
+    let source = "use std.autodiff (grad)\n\
+        use std.console (Console, print)\n\n\
+        fn loss(x: f32) -> f32 {\n\
+        \x20 a: [2]f32 = [1.0, 2.0]\n\
+        \x20 s = stack([a])\n\
+        \x20 x * sum(s)\n\
+        }\n\n\
+        fn main() <Console, Alloc> {\n\
+        \x20 g = grad(loss)(1.0)\n\
+        \x20 print(\"{g}\")\n\
+        }\n";
+    assert_eq!(stdout(source), "3.0\n");
+}
+
+/// Regression: `concat` and `stack` on zero-sized `[0]f32` arrays evaluate arguments in order.
+fn concat_and_stack_zero_sized_preserve_argument_side_effects() {
+    let source = with_header(
+        "fn make_empty(tag: str) -> [0]f32 <Console> {\n\
+         \x20 print(tag)\n\
+         \x20 zeros()\n\
+         }\n\n\
+         fn main() <Console, Alloc> {\n\
+         \x20 c: [0]f32 = concat(make_empty(\"A\"), make_empty(\"B\"))\n\
+         \x20 s: [2, 0]f32 = stack(make_empty(\"C\"), make_empty(\"D\"))\n\
+         \x20 print(\"done\")\n\
+         }\n"
+        .to_string(),
+    );
+    assert_eq!(stdout(&source), "A\nB\nC\nD\ndone\n");
 }
 
 /// End-to-end native executable check for inline + large boxed sub-array indexing and helpers.

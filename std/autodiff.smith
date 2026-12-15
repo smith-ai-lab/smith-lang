@@ -1843,7 +1843,9 @@ fn diff_expr(
     if label == "stack" and not __code_has_fn_body(expr) {
       args = __code_args(expr)
       mut parts: List[Code[()]] = []
+      mut is_list_arg = false
       if args.size == 1 and __code_kind(args[0]) == "make" and __code_label(args[0]) == "list" {
+        is_list_arg = true
         largs = __code_args(args[0])
         loop i in 0..largs.size {
           push(mut parts, largs[i])
@@ -1868,6 +1870,11 @@ fn diff_expr(
           mut call_a: List[Code[()]] = []
           loop i in 0..part_syms.size {
             push(mut call_a, sym_to_code(part_syms[i], 64))
+          }
+          if is_list_arg or call_a.size == 1 {
+            mut wrapped: List[Code[()]] = []
+            push(mut wrapped, __code_array(call_a))
+            return make_const_sym(__code_call(expr, wrapped), out_ty, mut tape, mut st, 64)
           }
           return make_const_sym(__code_call(expr, call_a), out_ty, mut tape, mut st, 64)
         }

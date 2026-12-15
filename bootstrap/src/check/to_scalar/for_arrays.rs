@@ -5240,12 +5240,12 @@ impl<'a> Lowering<'a> {
         parts: &[&'a Expr],
         env: &[Ty],
     ) -> (Ty, Vec<form::Value>) {
+        let evals: Vec<(Ty, Vec<form::Value>)> =
+            parts.iter().map(|p| self.expr(out, p, env)).collect();
         let (elem, total) = ty.elements().expect("checked");
         if total == 0 {
             return (ty, Vec::new());
         }
-        let evals: Vec<(Ty, Vec<form::Value>)> =
-            parts.iter().map(|p| self.expr(out, p, env)).collect();
         if !self.is_boxed_array(&ty) {
             let mut out_vals = Vec::new();
             for (_, vals) in evals {

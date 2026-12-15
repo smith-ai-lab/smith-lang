@@ -2811,7 +2811,11 @@ impl<'a> Lowering<'a> {
                         };
                         let (of, n) = array.elements().expect("checked");
                         let (_, slice_elems) = self.subarray_shape(&array, &element.1);
-                        if secret_struct.is_none() && self.is_boxed_array(&array) {
+                        if n == 0 || slice_elems == 0 {
+                            let _ = self.expr(out, &element.1, env);
+                            size = 0;
+                            value = Vec::new();
+                        } else if secret_struct.is_none() && self.is_boxed_array(&array) {
                             let old_ptr = out.names()[at].values[start];
                             let (new_ptr, scalars, stride) = self.alloc_boxed_array(out, of, n);
                             let byte_len = out.int(form::Bits::B64, i128::from(n * stride));
