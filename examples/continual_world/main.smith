@@ -7,7 +7,7 @@ use std.console (Console, print)
 use std.gpu
 use std.nn (mse)
 use std.random (seeded)
-use std.time (Instant, Time, between, milliseconds, now)
+use std.time (Time, elapsed_ms, now)
 
 // Benchmarks Path A (Predictive Coding + Titans) vs. Path B (Looped Attention
 // + RMSNorm + SwiGLU + Titans + Muon) on the streaming continual physics world.
@@ -110,14 +110,7 @@ fn record_step(acc: mut MetricsAcc, sched: PhaseSchedule, i: Nat, err: f32, comp
   acc.compute_sum = acc.compute_sum + float(compute_steps)
 }
 
-fn elapsed_ms(start: Instant, end: Instant) -> f32 {
-  match between(start, end) {
-    .some(d) { float(milliseconds(d)) }
-    .none { 0.0 }
-  }
-}
-
-fn finish_metrics(name: str, acc: MetricsAcc, sched: PhaseSchedule, t0: Instant, t1: Instant) -> PathMetrics {
+fn finish_metrics(name: str, acc: MetricsAcc, sched: PhaseSchedule, elapsed: Nat) -> PathMetrics {
   PathMetrics(
     name: name,
     initial_err: acc.init_sum / float(sched.win),
@@ -125,7 +118,7 @@ fn finish_metrics(name: str, acc: MetricsAcc, sched: PhaseSchedule, t0: Instant,
     shift_err: if acc.shift_count > 0.0 { acc.shift_sum / acc.shift_count } else { 0.0 },
     retention_err: if acc.ret_count > 0.0 { acc.ret_sum / acc.ret_count } else { 0.0 },
     avg_steps: acc.compute_sum / float(sched.steps),
-    ms_per_step: elapsed_ms(t0, t1) / float(sched.steps),
+    ms_per_step: float(elapsed) / float(sched.steps),
   )
 }
 
@@ -156,9 +149,8 @@ pub fn run_path_a(total_steps: Nat, use_shift: bool, use_cpu: bool) -> PathMetri
     model = res.model
     w = w_next
   }
-  t1 = now()
 
-  finish_metrics("Path A (PC + Titans)", acc, sched, t0, t1)
+  finish_metrics("Path A (PC + Titans)", acc, sched, elapsed_ms(t0))
 }
 
 pub fn run_path_b(total_steps: Nat, use_shift: bool, use_cpu: bool) -> PathMetrics <Gpu, Time> {
@@ -189,9 +181,8 @@ pub fn run_path_b(total_steps: Nat, use_shift: bool, use_cpu: bool) -> PathMetri
     opt = res.opt
     w = w_next
   }
-  t1 = now()
 
-  finish_metrics("Path B (Looped Attn + Titans + Muon)", acc, sched, t0, t1)
+  finish_metrics("Path B (Looped Attn + Titans + Muon)", acc, sched, elapsed_ms(t0))
 }
 
 fn print_metrics(m: PathMetrics) <Console, Alloc> {

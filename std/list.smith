@@ -20,6 +20,10 @@ pub fn freeze[T](list: take List[T]) -> Slice[T] {
   __freeze(list)
 }
 
+pub fn get[T: Copy](xs: List[T], i: Nat) -> Option[T] {
+  if i < xs.size { .some(xs[i]) } else { .none }
+}
+
 pub fn contains[T: Eq](xs: List[T], x: T) -> bool {
   loop i in 0..xs.size {
     if xs[i] == x { return true }

@@ -1,7 +1,7 @@
 use main (serve)
 use std.console (Console)
 use std.int (wrapping_add)
-use std.list (push)
+use std.list (get, push)
 use std.mcp (stdio)
 use std.test (Failed, expect)
 use std.text (contains)
@@ -16,7 +16,7 @@ fn scripted[T](lines: List[str], body: fn() -> T <Console>) -> (T, List[str]) <A
     input: fn(_prompt) {
       i = next
       next = wrapping_add(i, 1)
-      if i < lines.size { .some(lines[i]) } else { .none }
+      get(lines, i)
     },
     body: body,
   )

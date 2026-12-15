@@ -13,6 +13,7 @@ built:
   - "an element of a `mut` list assigned as `xs[i] = e`, as [Indexing](../language/indexing.md#assigning-an-element) says"
   - "`xs[..]`, `xs[a..]`, `xs[..b]`, and `xs[a..b]` on a `List`, producing a borrowed [`Slice`](slice.md) without consuming `xs`, as [A slice of a list](../language/ranges.md#a-slice-of-a-list) says"
   - "`with_capacity` of `std.list`, which returns an empty list with pre-allocated storage for at least `cap` elements"
+  - "`get` of `std.list`, which gives `.some(xs[i])` when `i < xs.size` and `.none` otherwise in O(1) time"
   - "not `items`, summing, or a name for an element that cannot be copied in a pattern in brackets"
 ---
 
@@ -75,5 +76,11 @@ fn copy[T: Copy](list: List[T]) -> List[T] <Alloc>
 ```
 
 `copy(xs)` gives a new list of the same elements, which `xs` lends and `push` to either does not change in the other. It needs `T: Copy`, so a list of lists is copied by copying each list in it.
+
+```
+fn get[T: Copy](xs: List[T], i: Nat) -> Option[T]
+```
+
+`get(xs, i)` gives `.some(xs[i])` when `i < xs.size` and `.none` otherwise, in O(1) time, without requiring `i < xs.size` to be proven at the call site. `xs` is lent and `T` has `Copy`, so it works on a `List`, a `Slice`, or a `str`.
 
 The functions that search a list, compare its ends, and join two lists are in [List functions](list-functions.md).

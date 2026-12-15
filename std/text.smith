@@ -35,6 +35,15 @@ pub fn from_utf8(bytes: Slice[Byte]) -> r: Result[str, Utf8Error]
   __utf8(bytes)
 }
 
+pub fn from_utf8_bytes(bytes: take List[Byte]) -> r: Result[str, Utf8Error]
+  ensures match r {
+    .ok(s) { s.size == bytes.size }
+    .err(_) { true }
+  }
+{
+  from_utf8(freeze(take bytes))
+}
+
 pub fn decode(bytes: List[Byte], at: Nat) -> Option[(u32, Nat)] {
   if at >= bytes.size { return .none }
   b0 = bytes[at]

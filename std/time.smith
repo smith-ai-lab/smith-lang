@@ -53,6 +53,12 @@ pub effect Time {
   pub fn sleep(span: Duration)
 }
 
+// The milliseconds elapsed since `start`, and `0` when the clock is before `start`.
+pub fn elapsed_ms(start: Instant) -> 0..4611686018427387904 <Time> {
+  later = now()
+  if later.ms >= start.ms { later.ms - start.ms } else { 0 }
+}
+
 // The eight bytes of a number, the low one first, as the kernel reads them.
 fn put(bytes: mut List[Byte], n: u64) <Alloc> {
   loop i in 0..8 {

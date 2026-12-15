@@ -342,16 +342,15 @@ fn main() <Fs, Net, Alloc, Diverge> {{
 use std.deserialize (ReadError)
 use std.http (Http, Request, Response, status_of)
 use std.json (from_json)
-use std.list (freeze)
 use std.message (Method, content)
 use std.sql
 use std.test (Failed, expect, expect_ok)
-use std.text (contains, from_utf8)
+use std.text (contains, from_utf8_bytes)
 
 fn body_of(r: Response) -> str <Alloc> {
   match r {
     .headers_only(_h) { "" }
-    .with_body(w) { from_utf8(freeze(content(w.body))) ?? "" }
+    .with_body(w) { from_utf8_bytes(content(w.body)) ?? "" }
   }
 }
 
@@ -839,9 +838,9 @@ fn main() <hw.Hardware> {
     let test = r#"use main (uart_write)
 use std.hw (Hardware)
 use std.iter
-use std.list (freeze, push)
+use std.list (push)
 use std.test (Failed, expect)
-use std.text (from_utf8)
+use std.text (from_utf8_bytes)
 
 fn test_uart_writes_exact_bytes_to_pl011() -> Result[(), Failed] <Alloc> {
   mut addrs: List[u64] = []
@@ -859,7 +858,7 @@ fn test_uart_writes_exact_bytes_to_pl011() -> Result[(), Failed] <Alloc> {
   )
   try expect { addrs.size == 21 }
   try expect { addrs |> iter.all { addr -> addr == 0x0900_0000 } }
-  text = from_utf8(freeze(take bytes)) ?? ""
+  text = from_utf8_bytes(take bytes) ?? ""
   expect { text == "Hello from Smith OS!\n" }
 }
 "#
