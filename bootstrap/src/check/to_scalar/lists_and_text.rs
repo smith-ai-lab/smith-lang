@@ -573,6 +573,9 @@ impl<'a> Lowering<'a> {
         slice_elems: u64,
         result_ty: &Ty,
     ) -> Vec<form::Value> {
+        if slice_elems == 0 {
+            return Vec::new();
+        }
         if slice_elems == 1 {
             return self.load(out, address, leaf_scalars);
         }
@@ -598,6 +601,9 @@ impl<'a> Lowering<'a> {
         slice_elems: u64,
         (val_ty, values): (&Ty, &[form::Value]),
     ) {
+        if slice_elems == 0 {
+            return;
+        }
         if slice_elems == 1 {
             for ((ty, place), value) in leaf_scalars.iter().zip(values) {
                 let to = out.moved(address, *place);
@@ -712,6 +718,10 @@ impl<'a> Lowering<'a> {
             Some(s) => Ty::Struct(s, vec![sub_ty]),
             None => sub_ty,
         };
+        if slice_elems == 0 {
+            let _ = self.expr(out, index, env);
+            return (result_ty, Vec::new());
+        }
         if secret_struct.is_none() && self.is_boxed_array(&array) {
             let kinds = self.scalars(element);
             let (places, stride) = form::element(&kinds);
