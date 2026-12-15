@@ -184,7 +184,7 @@ fn wrong(b: Byte) -> Text <Alloc> {
 
 ## UTF-8
 
-`from_utf8` turns a `Slice[Byte]` into a `str`, reading its bytes once and copying nothing, as [Text and bytes](../language/text.md) describes. `decode` and `encode` turn between one character's number (`u32`) and its bytes.
+`from_utf8` turns a `Slice[Byte]` into a `str`, reading its bytes once and copying nothing, as [Text and bytes](../language/text.md) describes. `from_utf8_bytes` takes a `List[Byte]` directly and does the same, without writing `freeze(take bytes)` by hand. `decode` and `encode` turn between one character's number (`u32`) and its bytes.
 
 ```
 pub struct Utf8Error {
@@ -192,6 +192,7 @@ pub struct Utf8Error {
 }
 
 fn from_utf8(bytes: Slice[Byte]) -> Result[str, Utf8Error]
+fn from_utf8_bytes(bytes: take List[Byte]) -> Result[str, Utf8Error]
 fn decode(bytes: List[Byte], at: Nat) -> Option[(u32, Nat)]
 fn encode(code: u32) -> Option[str] <Alloc>
 ```
@@ -303,6 +304,7 @@ fn id_of(part: str) -> Option[u64] {
 | `words(s)` | A `Words` over `s` implementing `Iterate` for `str`, walking each ASCII-whitespace-separated word with no `Alloc` |
 | `split_whitespace(s)` | The `List[str]` of all ASCII-whitespace-separated words of `s` in order, with `Alloc` |
 | `from_utf8(bytes)` | `.ok(text)` of the same bytes, or `.err(Utf8Error(at: ...))` |
+| `from_utf8_bytes(take bytes)` | `.ok(text)` of the same bytes taken from a `List[Byte]`, or `.err(Utf8Error(at: ...))` |
 | `decode(bytes, at)` | `.some` of the number of the character that begins at `at` and the bytes it takes, or `.none` |
 | `encode(code)` | `.some` of the text of the character numbered `code`, with `Alloc`, or `.none` |
 | `hex(n; width, letters)` | The digits of `n` in base 16, padded with leading zeros to `width`, with `Alloc` |

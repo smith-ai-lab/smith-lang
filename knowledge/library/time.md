@@ -4,7 +4,7 @@ title: Time
 description: std.time, with the Time effect, Instant, a point in time, and Duration, a span of time, two types that hold milliseconds in a private field so that a point is never used as a span, or a number as either.
 status: partial
 built:
-  - "`std.time`: `Instant` and `Duration`, each with a private field of `0..4611686018427387904` milliseconds; `ms`, `seconds`, `instant`, `milliseconds`, and `since_1970`; `after`, `between`, and `until`; and the comparison of two of one type"
+  - "`std.time`: `Instant` and `Duration`, each with a private field of `0..4611686018427387904` milliseconds; `ms`, `seconds`, `instant`, `milliseconds`, and `since_1970`; `after`, `between`, `until`, and `elapsed_ms`; and the comparison of two of one type"
   - "`std.time` declares `Time`, with `now` and `sleep` as the page shows them"
   - "`now`, `sleep`, `x509.Certificate.not_before` and `not_after`, `wait_for_time`, `wait_to_read_by`, `wait_to_write_by`, `test_ready_by`, and `time_left` use `Instant` and `Duration`"
   - "on Linux and macOS, on x86-64 and arm64, the system answers both: `now` gives the `Instant` of the system's clock, and `sleep` blocks for at least the `Duration` it is given where no group of tasks is in force; a handler answers both on every target"
@@ -48,6 +48,7 @@ The field of `Instant` and `Duration` is private, as [Public and private](../lan
 | `after(at, span)` | `.some` of the `Instant` a `Duration` after `at`, and `.none` when that is past `2^62` milliseconds |
 | `between(earlier, later)` | The `Duration` from `earlier` to `later`, which requires `earlier <= later` |
 | `until(deadline, now)` | The `Duration` from `now` to `deadline`, and `ms(0)` once the deadline has passed, which is what it is for: the time left to wait |
+| `elapsed_ms(start)` | The milliseconds elapsed from `start` to `now()`, and `0` when `now()` is before `start`, carrying `Time` |
 
 ```
 use std.time (Duration, Time, between, ms, now, sleep)
