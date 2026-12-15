@@ -2704,7 +2704,7 @@ impl<'a> Lowering<'a> {
                         }
                         _ => false,
                     };
-                    let (_, value) = self.expr(out, value, env);
+                    let (val_ty, value) = self.expr(out, value, env);
                     self.keep_in_region(out, name, &value);
                     // The value the name held is dropped where another takes
                     // its place.
@@ -2716,6 +2716,7 @@ impl<'a> Lowering<'a> {
                             None => out.store_array(&home, &value),
                             Some(element) => {
                                 let array = self.typed.type_of(&element.0, env);
+                                let (_, slice_elems) = self.subarray_shape(&array, &element.1);
                                 let address = match self.constant_index(&array, &element.1, env) {
                                     Some(at) => out.moved(home.frame, at as u64 * home.stride),
                                     None => self.element_address(
@@ -2726,17 +2727,13 @@ impl<'a> Lowering<'a> {
                                         env,
                                     ),
                                 };
-                                for ((ty, place), value) in home.scalars.iter().zip(&value) {
-                                    let to = out.moved(address, *place);
-                                    out.emit(
-                                        form::Op::Store {
-                                            ty: *ty,
-                                            address: to,
-                                            value: *value,
-                                        },
-                                        Vec::new(),
-                                    );
-                                }
+                                self.store_subarray(
+                                    out,
+                                    address,
+                                    (&home.scalars, home.stride),
+                                    slice_elems,
+                                    (&val_ty, &value),
+                                );
                             }
                         }
                         let temps = out.temp_drops.pop().unwrap_or_default();
@@ -2813,6 +2810,7 @@ impl<'a> Lowering<'a> {
                             other => (None, other),
                         };
                         let (of, n) = array.elements().expect("checked");
+                        let (_, slice_elems) = self.subarray_shape(&array, &element.1);
                         if secret_struct.is_none() && self.is_boxed_array(&array) {
                             let old_ptr = out.names()[at].values[start];
                             let (new_ptr, scalars, stride) = self.alloc_boxed_array(out, of, n);
@@ -2833,28 +2831,24 @@ impl<'a> Lowering<'a> {
                                     env,
                                 ),
                             };
-                            for ((sty, place), val) in scalars.iter().zip(&value) {
-                                let to = out.moved(address, *place);
-                                out.emit(
-                                    form::Op::Store {
-                                        ty: *sty,
-                                        address: to,
-                                        value: *val,
-                                    },
-                                    Vec::new(),
-                                );
-                            }
+                            self.store_subarray(
+                                out,
+                                address,
+                                (&scalars, stride),
+                                slice_elems,
+                                (&val_ty, &value),
+                            );
                             value = vec![new_ptr];
                         } else {
                             let one = size / n as usize;
                             match self.constant_index(&array, &element.1, env) {
                                 Some(place) => {
                                     start += place * one;
-                                    size = one;
+                                    size = slice_elems as usize * one;
                                 }
                                 None => {
                                     // The array is written to the frame, the element
-                                    // is stored in it, and the array is read back.
+                                    // or sub-array is stored in it, and the array is read back.
                                     let held = out.names()[at].values[start..start + size].to_vec();
                                     let elem_ty = match secret_struct {
                                         Some(s) => Ty::Struct(s, vec![of.clone()]),
@@ -2869,24 +2863,13 @@ impl<'a> Lowering<'a> {
                                         (&array, &element.1),
                                         env,
                                     );
-                                    for ((ty, place), value) in scalars.iter().zip(&value) {
-                                        let to = match place {
-                                            0 => address,
-                                            _ => {
-                                                let by =
-                                                    out.int(form::Bits::B64, i128::from(*place));
-                                                out.binary(form::Binary::Add, address, by)
-                                            }
-                                        };
-                                        out.emit(
-                                            form::Op::Store {
-                                                ty: *ty,
-                                                address: to,
-                                                value: *value,
-                                            },
-                                            Vec::new(),
-                                        );
-                                    }
+                                    self.store_subarray(
+                                        out,
+                                        address,
+                                        (&scalars, stride),
+                                        slice_elems,
+                                        (&val_ty, &value),
+                                    );
                                     let mut back = Vec::new();
                                     for k in 0..n {
                                         let base = out.int(form::Bits::B64, (k * stride) as i128);
@@ -3212,6 +3195,9 @@ impl<'a> Lowering<'a> {
                     Callee::Float => self.float_call(out, expr, call, env),
                     Callee::Reduction => self.reduction_call(out, call, env),
                     Callee::Map => self.map_call(out, expr, call, env),
+                    Callee::Zeros => self.zeros_call(out, expr, env),
+                    Callee::Concat => self.concat_call(out, expr, call, env),
+                    Callee::Stack => self.stack_call(out, expr, call, env),
                     Callee::Value => self.call_value(out, call, env),
                     Callee::Handle(effect) => self.handle(out, expr, call, effect, env),
                     Callee::Arena => self.arena(out, expr, call, env),

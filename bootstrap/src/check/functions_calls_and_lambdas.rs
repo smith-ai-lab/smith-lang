@@ -1797,6 +1797,24 @@ impl<'a> Checker<'a> {
             self.mark_pure_call_comptime(body, call, &ty, errors_before);
             return ty;
         }
+        if for_arrays::is_zeros_call(defs, call) {
+            let errors_before = self.errors.len();
+            let ty = self.zeros_of(body, call, want);
+            self.mark_pure_call_comptime(body, call, &ty, errors_before);
+            return ty;
+        }
+        if for_arrays::is_concat_call(defs, call) {
+            let errors_before = self.errors.len();
+            let ty = self.concat_of(body, call, want);
+            self.mark_pure_call_comptime(body, call, &ty, errors_before);
+            return ty;
+        }
+        if for_arrays::is_stack_call(defs, call) {
+            let errors_before = self.errors.len();
+            let ty = self.stack_of(body, call, want);
+            self.mark_pure_call_comptime(body, call, &ty, errors_before);
+            return ty;
+        }
         if let (Some(effect), false) = (
             defs.effect_def_at(call.name_pos, name),
             defs.function(call.name_pos, name).is_some(),

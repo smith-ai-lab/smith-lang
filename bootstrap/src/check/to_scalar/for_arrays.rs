@@ -5122,6 +5122,150 @@ impl<'a> Lowering<'a> {
             out.load_array(home)
         }
     }
+
+    /// Lowers `zeros()` to either constant zero scalars (unboxed) or a boxed
+    /// region buffer zero-initialized by a counted loop.
+    pub(super) fn zeros_call(
+        &mut self,
+        out: &mut Out<'a>,
+        expr: &'a Expr,
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let ty = self.typed.type_of(expr, env);
+        let (elem, size) = ty.elements().expect("checked");
+        if size == 0 {
+            return (ty, Vec::new());
+        }
+        let kinds = self.scalars(elem);
+        let zero_elem: Vec<form::Value> = kinds
+            .iter()
+            .map(|&t| out.constant(top_values::zero(t), t))
+            .collect();
+        if !self.is_boxed_array(&ty) {
+            let mut vals = Vec::with_capacity(size as usize * zero_elem.len());
+            for _ in 0..size {
+                vals.extend_from_slice(&zero_elem);
+            }
+            return (ty, vals);
+        }
+        let (ptr, scalars, stride) = self.alloc_boxed_array(out, elem, size);
+        let start = out.int(form::Bits::B64, 0);
+        let limit = out.int(form::Bits::B64, i128::from(size));
+        let head = out.new_block();
+        let idx = out.fresh(form::Type::Int(form::Bits::B64));
+        out.blocks[head].params = vec![idx];
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![start],
+        });
+
+        out.current = head;
+        let cond = out.compare(form::Compare::LessU, idx, limit);
+        let body_blk = out.new_block();
+        let exit_blk = out.new_block();
+        out.blocks[head].end = form::End::Switch {
+            on: cond,
+            jumps: vec![
+                form::Jump {
+                    block: exit_blk,
+                    args: Vec::new(),
+                },
+                form::Jump {
+                    block: body_blk,
+                    args: Vec::new(),
+                },
+            ],
+        };
+
+        out.current = body_blk;
+        let stride_val = out.int(form::Bits::B64, i128::from(stride));
+        let byte_off = out.binary(form::Binary::Mul, idx, stride_val);
+        let dst_addr = out.binary(form::Binary::Add, ptr, byte_off);
+        for (&v, &(sty, place)) in zero_elem.iter().zip(&scalars) {
+            let to = out.moved(dst_addr, place);
+            out.emit(
+                form::Op::Store {
+                    ty: sty,
+                    address: to,
+                    value: v,
+                },
+                Vec::new(),
+            );
+        }
+        let one = out.int(form::Bits::B64, 1);
+        let next = out.binary(form::Binary::Add, idx, one);
+        out.blocks[out.current].end = form::End::Jump(form::Jump {
+            block: head,
+            args: vec![next],
+        });
+
+        out.current = exit_blk;
+        (ty, vec![ptr])
+    }
+
+    /// Lowers `concat(a, b)` by sequentially joining both arrays' elements.
+    pub(super) fn concat_call(
+        &mut self,
+        out: &mut Out<'a>,
+        expr: &'a Expr,
+        call: &'a crate::parser::Call,
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let ty = self.typed.type_of(expr, env);
+        let parts = [&call.args[0].value, &call.args[1].value];
+        self.join_arrays(out, ty, &parts, env)
+    }
+
+    /// Lowers `stack(a, b, ...)` or `stack([a, b, ...])` by sequentially
+    /// joining all stacked arrays' elements in row-major order.
+    pub(super) fn stack_call(
+        &mut self,
+        out: &mut Out<'a>,
+        expr: &'a Expr,
+        call: &'a crate::parser::Call,
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let ty = self.typed.type_of(expr, env);
+        let parts: Vec<&'a Expr> = match call.args.as_slice() {
+            [only] if let Expr::List { items, .. } = &only.value => items.iter().collect(),
+            args => args.iter().map(|a| &a.value).collect(),
+        };
+        self.join_arrays(out, ty, &parts, env)
+    }
+
+    fn join_arrays(
+        &mut self,
+        out: &mut Out<'a>,
+        ty: Ty,
+        parts: &[&'a Expr],
+        env: &[Ty],
+    ) -> (Ty, Vec<form::Value>) {
+        let (elem, total) = ty.elements().expect("checked");
+        if total == 0 {
+            return (ty, Vec::new());
+        }
+        let evals: Vec<(Ty, Vec<form::Value>)> =
+            parts.iter().map(|p| self.expr(out, p, env)).collect();
+        if !self.is_boxed_array(&ty) {
+            let mut out_vals = Vec::new();
+            for (_, vals) in evals {
+                out_vals.extend(vals);
+            }
+            return (ty, out_vals);
+        }
+        let (ptr, scalars, stride) = self.alloc_boxed_array(out, elem, total);
+        let mut offset_elems: u64 = 0;
+        for (part_ty, part_vals) in evals {
+            let (_, part_n) = part_ty.elements().expect("checked");
+            if part_n == 0 {
+                continue;
+            }
+            let dst = out.moved(ptr, offset_elems * stride);
+            self.store_subarray(out, dst, (&scalars, stride), part_n, (&part_ty, &part_vals));
+            offset_elems += part_n;
+        }
+        (ty, vec![ptr])
+    }
 }
 
 struct EwOperand {

@@ -21,7 +21,7 @@ pub fn encoder_init(key: take Key) -> Encoder {
 
 // Extracts frame `idx` from a `[2, 16, 16]f32` batch.
 pub fn frame_at(frames: [2, 16, 16]f32, idx: 0..2) -> [16, 16]f32 {
-  for r, c { frames[idx, r, c] }
+  frames[idx]
 }
 
 // Patchifies a `[16, 16]f32` rendered physics frame into 4 `8x8` patches via
@@ -35,11 +35,9 @@ pub fn patch_features(frame: [16, 16]f32) -> [4]f32 {
 
 // Extracts normalized continuous patch features for a 2-frame batch `[2, 16, 16]f32` -> `[2, 4]f32`.
 pub fn patch_features_batch(frames: [2, 16, 16]f32) -> [2, 4]f32 {
-  p0 = patch_features(frame_at(frames, 0))
-  p1 = patch_features(frame_at(frames, 1))
-  for i, p {
-    if i == 0 { p0[p] } else { p1[p] }
-  }
+  p0 = patch_features(frames[0])
+  p1 = patch_features(frames[1])
+  stack(p0, p1)
 }
 
 // Encodes a single rendered `[16, 16]f32` physics frame into a continuous `[2]f32` latent.
