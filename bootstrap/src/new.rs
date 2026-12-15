@@ -340,81 +340,62 @@ fn main() <Fs, Net, Alloc, Diverge> {{
     );
     let test = r#"use main (Note, app)
 use std.deserialize (ReadError)
-use std.http (Http, Request, Response, status_of)
+use std.http (body_text, dispatch, status_of)
 use std.json (from_json)
-use std.message (Method, content)
 use std.sql
 use std.test (Failed, expect, expect_ok)
-use std.text (contains, from_utf8_bytes)
-
-fn body_of(r: Response) -> str <Alloc> {
-  match r {
-    .headers_only(_h) { "" }
-    .with_body(w) { from_utf8_bytes(content(w.body)) ?? "" }
-  }
-}
-
-fn send_req(method: Method, path: str, body: str) -> (100..600, str) <sql.Sql, Alloc> {
-  mut status: 100..600 = 500
-  mut resp = ""
-  Http(
-    request: { Request(method: method, path: path, query: "", headers: [], body: body) },
-    send: fn(r) {
-      status = status_of(r)
-      resp = body_of(r)
-    },
-    body: { app() },
-  )
-  (status, resp)
-}
+use std.text (contains)
 
 fn test_web_html_json_sql_and_mcp() -> Result[(), Failed] <Alloc> {
   sql.memory {
     // 1. Create a note via JSON POST /api/notes
-    (create_status, create_body) = send_req(.post, "/api/notes", "\{\"title\":\"Hello\",\"body\":\"From Smith <3\"\}")
-    try expect { create_status == 200 }
-    parsed: Result[Note, ReadError] = from_json(create_body)
+    created_resp = dispatch(.post, "/api/notes", body: "\{\"title\":\"Hello\",\"body\":\"From Smith <3\"\}") { app() }
+    try expect { status_of(created_resp) == 200 }
+    parsed: Result[Note, ReadError] = from_json(body_text(created_resp))
     created = try expect_ok(parsed)
     try expect { created.id == 1 }
     try expect { created.title == "Hello" }
 
     // 2. Fetch the note via JSON GET /api/notes/1
-    (get_status, get_body) = send_req(.get, "/api/notes/1", "")
-    try expect { get_status == 200 }
-    try expect { contains(get_body, "\"title\":\"Hello\"") }
+    get_resp = dispatch(.get, "/api/notes/1") { app() }
+    try expect { status_of(get_resp) == 200 }
+    try expect { contains(body_text(get_resp), "\"title\":\"Hello\"") }
 
     // 3. Missing note returns 404
-    (miss_status, _miss_body) = send_req(.get, "/api/notes/99", "")
-    try expect { miss_status == 404 }
+    miss_resp = dispatch(.get, "/api/notes/99") { app() }
+    try expect { status_of(miss_resp) == 404 }
 
     // 4. HTML page renders and escapes note content
-    (html_status, html_body) = send_req(.get, "/", "")
-    try expect { html_status == 200 }
+    html_resp = dispatch(.get, "/") { app() }
+    try expect { status_of(html_resp) == 200 }
+    html_body = body_text(html_resp)
     try expect { contains(html_body, "<h1>Smith Notes</h1>") }
     try expect { contains(html_body, "From Smith &lt;3") }
 
     // 5. MCP tools/list exposes the SQL-backed tools
     meta = "\"_meta\":\{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":\{\}\}"
-    (list_status, list_body) = send_req(
+    list_resp = dispatch(
       .post,
       "/mcp",
-      "\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":\{{meta}\}\}",
-    )
-    try expect { list_status == 200 }
+      body: "\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":\{{meta}\}\}",
+    ) { app() }
+    try expect { status_of(list_resp) == 200 }
+    list_body = body_text(list_resp)
     try expect { contains(list_body, "\"name\":\"add_note\"") }
     try expect { contains(list_body, "\"name\":\"list_notes\"") }
 
     // 6. MCP tools/call creates a second note visible to HTTP JSON API
-    (call_status, call_body) = send_req(
+    call_resp = dispatch(
       .post,
       "/mcp",
-      "\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":\{\"name\":\"add_note\",\"arguments\":\{\"title\":\"MCP Note\",\"body\":\"Created via MCP\"\}, {meta}\}\}",
-    )
-    try expect { call_status == 200 }
-    try expect { contains(call_body, "MCP Note") }
+      body: "\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":\{\"name\":\"add_note\",\"arguments\":\{\"title\":\"MCP Note\",\"body\":\"Created via MCP\"\}, {meta}\}\}",
+    ) { app() }
+    try expect { status_of(call_resp) == 200 }
+    try expect { contains(body_text(call_resp), "MCP Note") }
 
-    (all_status, all_body) = send_req(.get, "/api/notes", "")
-    try expect { all_status == 200 }
+    all_resp = dispatch(.get, "/api/notes") { app() }
+    try expect { status_of(all_resp) == 200 }
+    all_body = body_text(all_resp)
     try expect { contains(all_body, "Hello") }
     expect { contains(all_body, "MCP Note") }
   }
@@ -482,35 +463,18 @@ pub fn main() <Console, Alloc> {{
 "#
     );
     let test = r#"use main (serve)
-use std.console (Console)
+use std.console (scripted)
+use std.list (get)
 use std.mcp (stdio)
 use std.test (Failed, expect)
 use std.text (contains)
 
 fn send_mcp(payload: str) -> str <Alloc> {
-  mut sent = false
-  mut reply = ""
-  Console(
-    print: fn(line, _end, to) {
-      match to {
-        .stdout { reply = line }
-        .stderr { }
-      }
-    },
-    input: fn(_prompt) {
-      if sent {
-        .none
-      } else {
-        sent = true
-        .some(payload)
-      }
-    },
-    body: {
-      with stdio()
-      serve()
-    },
-  )
-  reply
+  session = scripted([payload]) {
+    with stdio()
+    serve()
+  }
+  get(session.stdout, 0) ?? ""
 }
 
 fn test_mcp_tools_list_and_call() -> Result[(), Failed] <Alloc> {

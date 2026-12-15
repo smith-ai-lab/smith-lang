@@ -11,7 +11,7 @@ use std.mcp (Incoming, Messages, Reply)
 use std.net (Connection, Listener, Net, NetError, accept, close, listen_on, read, stop, write)
 use std.serialize (Serialize)
 use std.task (quiet, spawn, tasks)
-use std.text (from_text, from_utf8)
+use std.text (from_text, from_utf8, from_utf8_bytes)
 
 pub struct Request {
   pub method: Method
@@ -46,6 +46,14 @@ pub fn status_of(r: Response) -> 100..600 {
   match r {
     .headers_only(h) { h.status }
     .with_body(w) { w.status }
+  }
+}
+
+// The body of a response as text, or `""` when it has none or is not UTF-8.
+pub fn body_text(r: Response) -> str <Alloc> {
+  match r {
+    .headers_only(_h) { "" }
+    .with_body(w) { from_utf8_bytes(content(w.body)) ?? "" }
   }
 }
 
@@ -1575,3 +1583,59 @@ pub fn listen[T](body: fn() -> T <Http>; port: 1..65536) -> T <Net, Alloc, Diver
   }
   unasked(body)
 }
+
+fn copy_str_pairs(pairs: List[(str, str)]) -> List[(str, str)] <Alloc> {
+  mut made: List[(str, str)] = with_capacity(pairs.size)
+  loop i in 0..pairs.size {
+    push(mut made, pairs[i])
+  }
+  made
+}
+
+fn copy_headers(headers: List[(HeaderName, HeaderValue)]) -> List[(HeaderName, HeaderValue)] <Alloc> {
+  mut made: List[(HeaderName, HeaderValue)] = with_capacity(headers.size)
+  loop i in 0..headers.size {
+    push(mut made, headers[i])
+  }
+  made
+}
+
+fn copy_response(r: Response) -> Response <Alloc> {
+  match r {
+    .headers_only(h) {
+      Response.headers_only(HeadersOnly(status: h.status, headers: copy_headers(h.headers)))
+    }
+    .with_body(w) {
+      s = w.status
+      payload = bytes(content(w.body), content_type(w.body))
+      if s >= 200 and s != 204 and s != 304 {
+        Response.with_body(WithBody(status: s, headers: copy_headers(w.headers), body: payload))
+      } else {
+        Response.headers_only(HeadersOnly(status: s, headers: copy_headers(w.headers)))
+      }
+    }
+  }
+}
+
+// Dispatches a single in-memory HTTP request to an `Http`-handled block and
+// returns the `Response` it sent (or a 500 `headers_only` response if none was
+// sent), without opening any socket.
+pub fn dispatch[T](
+  method: Method,
+  path: str,
+  app: fn() -> T <Http>;
+  query: str = "",
+  headers: List[(str, str)] = [],
+  body: str = "",
+) -> Response <Alloc>
+  requires Discard[T]
+{
+  mut resp = bare(500)
+  _ = Http(
+    request: { Request(method: method, path: path, query: query, headers: copy_str_pairs(headers), body: body) },
+    send: fn(r) { resp = copy_response(r) },
+    body: app,
+  )
+  resp
+}
+

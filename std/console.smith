@@ -1,3 +1,6 @@
+use std.int (saturating_add)
+use std.list (get, push)
+
 pub enum Stream {
   stdout
   stderr
@@ -6,4 +9,43 @@ pub enum Stream {
 pub effect Console {
   pub fn print(text: str; end: str = "\n", to: Stream = .stdout)
   pub fn input(prompt: str = "") -> Option[str] <Alloc>
+}
+
+// The result of running a block under `scripted` or `capture`: the block's
+// value alongside the lines written to standard output and standard error.
+pub struct Captured[T] {
+  pub value: T
+  pub stdout: List[str]
+  pub stderr: List[str]
+}
+
+// Runs `body` with `Console` handled in memory: each `input` call yields the
+// next entry from `lines` (or `.none` once exhausted), and `print` calls are
+// recorded into `stdout` and `stderr`.
+pub fn scripted[T](lines: List[str], body: fn() -> T <Console>) -> Captured[T] <Alloc> {
+  mut next: Nat = 0
+  mut stdout_lines: List[str] = []
+  mut stderr_lines: List[str] = []
+  value = Console(
+    print: fn(text, _end, to) {
+      match to {
+        .stdout { push(mut stdout_lines, text) }
+        .stderr { push(mut stderr_lines, text) }
+      }
+    },
+    input: fn(_prompt) {
+      i = next
+      next = saturating_add(i, 1)
+      get(lines, i)
+    },
+    body: body,
+  )
+  Captured(value: value, stdout: stdout_lines, stderr: stderr_lines)
+}
+
+// Runs `body` with `Console` handled in memory and no scripted input (every
+// `input` call yields `.none`), returning its value alongside the lines
+// written to standard output and standard error.
+pub fn capture[T](body: fn() -> T <Console>) -> Captured[T] <Alloc> {
+  scripted([], body)
 }

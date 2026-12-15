@@ -9,6 +9,7 @@ built:
   - "a handler of `Console` gives a lambda for `print` that takes `text`, `end`, and `to`, as written and as defaulted, and it answers a call of `print` in the code under `with`, in a function that carries `Console`, and in a function that one calls, under the handlers outside it; a handler that does not forward a call to the console outside it prints nothing"
   - "`input(prompt)` of `std.console`, which a program calls with `prompt` as written or left out, `\"\"` being the default; with no handler in force the target writes the prompt to standard output before it reads, then gives `.some` of the next line of standard input without its line break, `\\n` or `\\r\\n` ending a line, and a last line that has no line break is a line, and `.none` when standard input has ended; a line of any length is given whole, and reading takes from standard input only the bytes of the line"
   - "`input` on every native target, which are Linux, macOS, and Windows on x86-64 and arm64, and on the evaluator, and in a handler, whose lambda for it, such as `fn(prompt) { input(prompt) }`, hands the call to the console outside it"
+  - "`Captured[T]`, `scripted(lines) { ... }`, and `capture { ... }` of `std.console`, which handle `Console` in memory for tests, feeding scripted input lines (or `.none` once exhausted) and returning the block's value alongside captured `stdout` and `stderr` lines"
   - "not `input` in a WebAssembly module, which is refused with one message"
 ---
 
@@ -55,13 +56,40 @@ fn greet() <Console, Alloc> {
 }
 ```
 
-A handler supplies both operations. This one keeps everything printed to standard output for a test to look at, and passes the rest to the console outside it, which is why it carries `Console` itself.
+## Testing with `scripted` and `capture`
+
+`std.console` provides in-memory handlers so tests can supply input lines and inspect what was printed to standard output and standard error without real streams.
+
+```
+struct Captured[T] {
+  value: T
+  stdout: List[str]
+  stderr: List[str]
+}
+
+fn scripted[T](lines: List[str], body: fn() -> T <Console>) -> Captured[T] <Alloc>
+fn capture[T](body: fn() -> T <Console>) -> Captured[T] <Alloc>
+```
+
+- `scripted(lines) { ... }` answers each `input` call with the next entry of `lines`, returning `.none` once exhausted, and records each `print` call's `text` into `stdout` or `stderr` according to `to`, returning a `Captured` with the block's `value`, `stdout`, and `stderr`.
+- `capture { ... }` is `scripted([], ...)`: it records `stdout` and `stderr` with no scripted input (every `input` call returns `.none`).
+
+```
+use std.console (scripted)
+
+fn test_greet() -> Result[(), Failed] <Alloc> {
+  got = scripted(["Ana"]) { greet() }
+  expect { got.stdout == ["hello Ana"] }
+}
+```
+
+A custom handler supplies both operations. This one keeps everything printed to standard output for a test to look at, and passes the rest to the console outside it, which is why it carries `Console` itself.
 
 ```
 use std.console (Console, input)
 use std.list (push)
 
-fn capture[T](body: fn() -> T <Console>) -> (T, List[str]) <Console, Alloc> {
+fn tee[T](body: fn() -> T <Console>) -> (T, List[str]) <Console, Alloc> {
   mut seen: List[str] = []
   r = Console(
     print: fn(text, end, to) {

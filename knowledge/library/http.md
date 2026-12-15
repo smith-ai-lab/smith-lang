@@ -15,6 +15,7 @@ built:
   - "`at(path, body)` of `std.http`, which answers `Messages` from each POST request to `path` with the request body and headers (names in small letters) as `Incoming`, translates `Reply` (`.answer` as 200 `application/json`, `.nothing` as 202 with no body, `.refused` as its 4xx status with `application/json`), and answers any other method to `path` with 405; tools inside `at` share effects with sibling routes"
   - "`Caller`, the effect `Identity` with `caller()`, and `bearer(check)` of `std.http`, which guards the routes that follow under `with routes()` by checking the `Authorization` header (case-insensitive name) for `Bearer <token>` with a non-empty token that `check` accepts with `.some(c)`, answering 401 without running the route otherwise and answering `Identity` with `c` when accepted; routes before `with bearer(check)` do not require `Identity`, routes carrying `Identity` before a guard are refused at compile time, and `Routing`'s operations are `pub` so programs write their own guards over `Routing` and `Identity`"
   - "compile-time checking of route paths in `get`, `post`, `put`, `patch`, and `delete`: each requires a plain string literal path and checks that every `:name` part of the path matches a parameter of the function, refusing any missing parameter with one error at the path naming both the parameter and the function"
+  - "`body_text(resp)` and `dispatch(method, path; query, headers, body) { ... }` of `std.http`, for reading a `Response` body as `str` (or `\"\"` when it has none or is not UTF-8) and dispatching a single in-memory HTTP request to an `Http`-handled block without sockets"
   - "not the reading of a percent sign in a part"
 ---
 
@@ -236,7 +237,33 @@ struct WithBody {
 
 `Method`, `HeaderName`, `HeaderValue`, and `Payload` are of [`std.message`](message.md), which `std.fetch` imports too. A request whose method is not one of the cases of `Method` is answered 501.
 
-A response with a body is a `with_body`, whose `Payload` says its own type and length. HTTP says a response of status 1xx, 204, or 304 has no body, so a `WithBody` of one is refused where it is written, and a response of such a status is a `headers_only`. A proof field `has_body` says it, as [A struct that holds a proof](../language/proof-fields.md) describes. `Response.with_body(WithBody(status: 204, headers: [], body: text("x")))` is refused: "cannot prove `has_body` of `WithBody`", while the same with status 200 is built. `status_of(r)` is the status of either case.
+A response with a body is a `with_body`, whose `Payload` says its own type and length. HTTP says a response of status 1xx, 204, or 304 has no body, so a `WithBody` of one is refused where it is written, and a response of such a status is a `headers_only`. A proof field `has_body` says it, as [A struct that holds a proof](../language/proof-fields.md) describes. `Response.with_body(WithBody(status: 204, headers: [], body: text("x")))` is refused: "cannot prove `has_body` of `WithBody`", while the same with status 200 is built. `status_of(r)` is the status of either case, and `body_text(r)` is its body as `str` (or `""` for a `headers_only` or non-UTF-8 body).
+
+## Testing without sockets
+
+`dispatch` runs an `Http`-handled block against a single in-memory request and returns the `Response` it sent (or a 500 `headers_only` response if none was sent), without opening a socket.
+
+```
+fn body_text(r: Response) -> str <Alloc>
+
+fn dispatch[T](
+  method: Method,
+  path: str,
+  app: fn() -> T <Http>;
+  query: str = "",
+  headers: List[(str, str)] = [],
+  body: str = "",
+) -> Response <Alloc>
+  requires Discard[T]
+```
+
+```
+use std.http (body_text, dispatch, status_of)
+
+resp = dispatch(.post, "/api/notes", body: "\{\"title\":\"Hello\"\}") { app() }
+try expect { status_of(resp) == 200 }
+try expect { contains(body_text(resp), "Hello") }
+```
 
 ## A header
 
@@ -274,3 +301,5 @@ A status is a `100..600`, so `HeadersOnly(status: 0, headers: [])` is refused wh
 | `with bearer(check)` | The routes after it, reached only with a token `check` accepts, with `Identity` answered for them |
 | `caller()` | Who sent the request, in a function that carries `Identity` |
 | `at("/mcp") { ... }` | What asks for messages, put at a path |
+| `dispatch(.get, "/users/1") { app() }` | Dispatches an in-memory request and returns its `Response` |
+| `body_text(resp)` | Extracts a `Response` body as `str` (or `""`) |
