@@ -1,7 +1,7 @@
 use std.describe (Describe, Describer)
 use std.deserialize (Deserialize, Problem, ReadError, Reader, read)
 use std.int (saturating_add, saturating_sub, wrapping_add, wrapping_mul)
-use std.list (push)
+use std.list (freeze, push)
 use std.text (FromText, Text, append, append_ascii, finish, from_utf8, new, split_once, strip_prefix)
 
 // An error returned when parsing command-line arguments fails, or when help
@@ -32,11 +32,31 @@ impl Fmt[CliError] {
   }
 }
 
+// A sequence of command-line arguments accepted by `std.cli.parse` (`List[str]`
+// or `Slice[str]`).
+pub trait CliArgs[A] {
+  fn to_arg_slice(args: A) -> Slice[str] <Alloc>
+}
+
+impl CliArgs[Slice[str]] {
+  fn to_arg_slice(args: Slice[str]) -> Slice[str] <Alloc> { args }
+}
+
+impl CliArgs[List[str]] {
+  fn to_arg_slice(args: List[str]) -> Slice[str] <Alloc> {
+    mut items: List[str] = []
+    loop i in 0..args.size {
+      push(mut items, args[i])
+    }
+    freeze(take items)
+  }
+}
+
 // Command-line argument parsing and `--help` rendering for any struct that
 // implements `Deserialize` and `Describe`.
 pub trait Cli[T] {
-  fn parse(args: Slice[str]; program: str = "") -> Result[T, CliError] <Alloc>
-  fn help(program: str) -> str <Alloc>
+  fn parse[A: CliArgs](args: A; program: str = "") -> Result[T, CliError] <Alloc>
+  fn help(program: str = "") -> str <Alloc>
 }
 
 impl[T] Cli[T]
@@ -44,14 +64,15 @@ impl[T] Cli[T]
   requires Describe[T]
   requires Discard[T]
 {
-  fn parse(args: Slice[str]; program: str) -> Result[T, CliError] <Alloc> {
+  fn parse[A: CliArgs](args: A; program: str) -> Result[T, CliError] <Alloc> {
+    slice = to_arg_slice(args)
     mut hd = new_help_describer()
     Describe[T].describe(mut hd)
     flush_field(mut hd)
-    if wants_help(args, hd.fields) {
+    if wants_help(slice, hd.fields) {
       return Result.err(.help(format_help(program, hd.doc, hd.fields)))
     }
-    mut r = new_cli_reader(args, take hd.fields)
+    mut r = new_cli_reader(slice, take hd.fields)
     got: Result[T, ReadError] = read(mut r)
     result: Result[T, CliError] = match got {
       .ok(v) { Result.ok(v) }

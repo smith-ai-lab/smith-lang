@@ -10,9 +10,8 @@ status: built
 `std.cli` parses command-line flags into any struct that has [`Deserialize`](deserialize.md) and renders `--help` usage text from its [`Describe`](describe.md) metadata and doc comments.
 
 ```
-use std.cli (Cli, CliError)
+use std.cli
 use std.console (Console, print)
-use std.list (freeze)
 
 // Searches files for a pattern.
 struct SearchArgs {
@@ -24,31 +23,35 @@ struct SearchArgs {
   verbose: bool = false
 }
 
-fn main() <Console, Alloc> {
-  raw: List[str] = ["--pattern", "hello", "--max-count=10", "--verbose"]
-  match Cli[SearchArgs].parse(freeze(take raw), program: "search") {
-    .ok(args) { print("{args.pattern} ({args.max_count})") }
+fn main(args: List[str]) <Console, Alloc> {
+  parsed: Result[SearchArgs, cli.CliError] = cli.parse(args, program: "search")
+  match parsed {
+    .ok(cfg) { print("{cfg.pattern} ({cfg.max_count})") }
     .err(.help(text)) { print(text) }
     .err(e) { print("error: {e}") }
   }
 }
 ```
 
-`Cli[Args].parse` reads the flags into `Args`, applying field defaults and `.none` for omitted `Option` fields. `Cli[Args].help("search")` renders usage text with the struct's doc comment, each flag's kebab-case name, type, optionality, and doc comment.
+`cli.parse` (and `Cli[Args].parse`) accepts either a `List[str]` (such as `args` passed to `main`) or a `Slice[str]` directly, reading the flags into `Args` and applying field defaults and `.none` for omitted `Option` fields. `cli.help[Args]("search")` (and `Cli[Args].help("search")`) renders usage text with the struct's doc comment, each flag's kebab-case name, type, optionality, and doc comment.
 
-## The trait
+## The traits
 
 ```
+pub trait CliArgs[A] {
+  fn to_arg_slice(args: A) -> Slice[str] <Alloc>
+}
+
 pub trait Cli[T] {
-  fn parse(args: Slice[str]; program: str = "") -> Result[T, CliError] <Alloc>
-  fn help(program: str) -> str <Alloc>
+  fn parse[A: CliArgs](args: A; program: str = "") -> Result[T, CliError] <Alloc>
+  fn help(program: str = "") -> str <Alloc>
 }
 ```
 
-Any type `T` that has `Deserialize[T]`, `Describe[T]`, and `Discard[T]` gets `Cli[T]` automatically.
+`CliArgs` is implemented for `List[str]` and `Slice[str]`. Any type `T` that has `Deserialize[T]`, `Describe[T]`, and `Discard[T]` gets `Cli[T]` automatically.
 
-- `Cli[T].parse(args)`, `cli.parse(args)`, or `parse(args)` (including through `try`, as `cfg: SearchArgs = try cli.parse(args, program: "search")`) parses `args` into `T` using the expected type. Passing `program: "tool"` sets the program name used if `--help` or `-h` is present.
-- `Cli[T].help(program)` renders the usage text for `T` using the struct and field doc comments captured for files importing `std.cli` or `std.describe`.
+- `cli.parse(args)`, `parse(args)`, or `Cli[T].parse(args)` (including through `try`, as `cfg: SearchArgs = try cli.parse(args, program: "search")`) parses `args` (`List[str]` or `Slice[str]`) into `T` using the expected type. Passing `program: "tool"` sets the program name used if `--help` or `-h` is present.
+- `cli.help[T](program)` or `Cli[T].help(program)` renders the usage text for `T` (with `program` defaulting to `""`) using the struct and field doc comments captured for files importing `std.cli` or `std.describe`.
 
 ## Flag forms
 
@@ -80,9 +83,10 @@ pub enum CliError {
 
 | Written | Is |
 | --- | --- |
-| `Cli[Args].parse(args)` | `Result[Args, CliError]` parsed from `args` |
+| `cli.parse(args, program: "tool")` | Calls `Cli[T].parse` on a `List[str]` or `Slice[str]` with `T` inferred from the expected type (including through `try`) |
+| `Cli[Args].parse(args)` | `Result[Args, CliError]` parsed from `args` (`List[str]` or `Slice[str]`) |
 | `Cli[Args].parse(args, program: "tool")` | Same, with `"tool"` in `--help` output |
-| `cli.parse(args, program: "tool")` | Calls `Cli[T].parse` with `T` inferred from the expected type (including through `try`) |
+| `cli.help[Args]("tool")` | Usage text for `Args` from `Describe` without importing `Cli` |
 | `Cli[Args].help("tool")` | Usage text for `Args` from `Describe` |
 | `--flag value` / `--flag=value` | Sets field `flag` (or `flag_name` for `--flag-name`) |
 | `--flag` / `--no-flag` | Sets a `bool` field to `true` or `false` |

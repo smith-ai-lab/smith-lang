@@ -1,5 +1,5 @@
 use main (GreetArgs, parse_args, run_cli)
-use std.cli (Cli)
+use std.cli
 use std.test (Failed, expect, expect_err, expect_ok)
 use std.text (contains)
 
@@ -19,7 +19,7 @@ fn test_help_renders_doc_comments() -> Result[(), Failed] <Alloc> {
     .help(t) { t }
     _ { "" }
   }
-  try expect { help_text == Cli[GreetArgs].help("greet") }
+  try expect { help_text == cli.help[GreetArgs]("greet") }
   try expect { contains(help_text, "greet") }
   try expect { contains(help_text, "Person or group to greet.") }
   expect { contains(help_text, "--count") }

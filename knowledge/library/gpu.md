@@ -4,7 +4,7 @@ title: GPU
 description: std.gpu, with persistent device buffers, vector types, typed vertex and fragment shaders, graphics pipelines, and offscreen rendering.
 status: partial
 built:
-  - "`Vec2`, `Vec3`, and `Vec4` float vector structs, positional constructors (`vec2`, `vec3`, `vec4`), componentwise and scalar `Add`/`Sub`/`Mul`/`Div` impls, `Convert` impls into `Vec4`, and read-only 2- to 4-component `{x, y, z, w}` / `{r, g, b, a}` swizzling (lowering to SPIR-V `OpVectorShuffle` and native MSL swizzles)"
+  - "`Vec2`, `Vec3`, and `Vec4` float vector structs, positional constructors (`vec2`, `vec3`, `vec4`, `vec4_xy`, `vec4_xyz`), componentwise and scalar `Add`/`Sub`/`Mul`/`Div` impls, `Convert` impls into `Vec4`, and read-only 2- to 4-component `{x, y, z, w}` / `{r, g, b, a}` swizzling (lowering to SPIR-V `OpVectorShuffle` and native MSL swizzles)"
   - "`Buffer[T]` (`without Copy`), `upload`, `run`, and `download` for persistent fixed-size GPU compute buffers, plus `HalfBuffer[T]` (`without Copy`), `f32_to_f16`, `f16_to_f32`, `upload_f16`, `run_f16`, and `download_f16` for IEEE 754 binary16 (`f16`) storage with `f32` accumulation"
   - "`Mesh[V]`, `Pipeline[V, U]`, `Frame` (all `without Copy`), `mesh` (currently accepting `List[V]`), `pipeline`, `clear`, `draw`, and `offscreen` (currently returning `List[Vec4] <Gpu, Alloc>`) with compile-time vertex/uniform/interpolant interface checking and GPU device-rule checking on shader functions"
   - "SPIR-V 1.3 compute (elementwise, reduction, matmul/contraction, and 16x16 `Workgroup` shared-memory tiled GEMM with `OpControlBarrier` and `Float16`/`SPV_KHR_16bit_storage` support) and vertex/fragment shader emission (`smith::emit_gpu_kernels`, `smith::emit_gpu_graphics_pipelines` / `bootstrap/src/target/spirv.rs`), Vulkan compute and headless offscreen rendering (`VulkanContext` in `bootstrap/src/target/vulkan.rs`), and standalone `smith build` native in-process Vulkan compute dispatch on Linux (`libvulkan.so.1`) and Windows (`vulkan-1.dll`) with persistent `Buffer[T]` residency (`bootstrap/src/scalar/gpu.rs`)"
@@ -18,7 +18,7 @@ The module `std.gpu` provides persistent GPU memory buffers for compute and a ty
 
 ## Vectors and buffers
 
-`Vec2`, `Vec3`, and `Vec4` are fixed-size 32-bit float vector structs used by shaders and render targets. Positional constructors `vec2`, `vec3`, and `vec4` build them without naming each field.
+`Vec2`, `Vec3`, and `Vec4` are fixed-size 32-bit float vector structs used by shaders and render targets. Positional constructors `vec2`, `vec3`, and `vec4` build them without naming each field, and `vec4_xy(v, z, w)` and `vec4_xyz(v, w)` extend `Vec2` and `Vec3` into `Vec4`.
 
 ```
 struct Vec2 {
@@ -169,6 +169,8 @@ fn render_thumbnail() -> [64, 64]Vec4 <Gpu> {
 | `vec2` | `fn vec2(x: f32, y: f32) -> Vec2` | Constructs a `Vec2` with positional arguments |
 | `vec3` | `fn vec3(x: f32, y: f32, z: f32) -> Vec3` | Constructs a `Vec3` with positional arguments |
 | `vec4` | `fn vec4(x: f32, y: f32, z: f32, w: f32) -> Vec4` | Constructs a `Vec4` with positional arguments |
+| `vec4_xy` | `fn vec4_xy(v: Vec2, z: f32, w: f32) -> Vec4` | Extends a `Vec2` with `z` and `w` into a `Vec4` |
+| `vec4_xyz` | `fn vec4_xyz(v: Vec3, w: f32) -> Vec4` | Extends a `Vec3` with `w` into a `Vec4` |
 | `Buffer[T]` | `struct Buffer[T]` (`without Copy`) | Persistent fixed-size value in GPU memory |
 | `HalfBuffer[T]` | `struct HalfBuffer[T]` (`without Copy`) | Persistent half-precision (`f16`) storage buffer in GPU memory |
 | `Mesh[V]` | `struct Mesh[V]` (`without Copy`) | Vertex buffer on the GPU holding vertices of type `V` |

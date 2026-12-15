@@ -52,7 +52,7 @@ struct MetricsAcc {
   compute_sum: f32 = 0.0
 }
 
-pub fn parse_args(args: Slice[str]) -> Result[BenchmarkArgs, cli.CliError] <Alloc> {
+pub fn parse_args(args: List[str]) -> Result[BenchmarkArgs, cli.CliError] <Alloc> {
   cli.parse(args, program: "continual_world")
 }
 
@@ -220,7 +220,7 @@ pub fn run_benchmark(cfg: BenchmarkArgs) -> Result[(), str] <Console, Gpu, Time,
 }
 
 fn main(args: List[str]) -> Option[()] <Console, Gpu, Time, Alloc> {
-  match parse_args(args[..]) {
+  match parse_args(args) {
     .ok(cfg) {
       match run_benchmark(cfg) {
         .ok(_) { .some(()) }

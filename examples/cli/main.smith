@@ -13,11 +13,11 @@ pub struct GreetArgs {
   pub loud: bool = false
 }
 
-pub fn parse_args(args: Slice[str]) -> Result[GreetArgs, cli.CliError] <Alloc> {
+pub fn parse_args(args: List[str]) -> Result[GreetArgs, cli.CliError] <Alloc> {
   cli.parse(args, program: "greet")
 }
 
-pub fn run_cli(args: Slice[str]) -> str <Alloc> {
+pub fn run_cli(args: List[str]) -> str <Alloc> {
   match parse_args(args) {
     .ok(cfg) {
       punct = if cfg.loud { "!" } else { "." }

@@ -573,11 +573,10 @@ pub fn run_triangle() <window.Window, Gpu, Diverge> {
   pipe = gpu.pipeline(
     vertex: fn(v: Vertex, u: Uniforms) -> (Vec4, Inter) {
       scaled = v.pos * u.scale
-      clip: Vec4 = Convert.convert((scaled, 0.0, 1.0))
-      (clip, Inter(color: v.color))
+      (gpu.vec4_xy(scaled, 0.0, 1.0), Inter(color: v.color))
     },
     fragment: fn(inter: Inter, _u: Uniforms) -> Vec4 {
-      Convert.convert((inter.color, 1.0))
+      gpu.vec4_xyz(inter.color, 1.0)
     },
   )
   window.open("Smith Triangle", 800, 600) { win: mut window.Win ->
@@ -674,11 +673,11 @@ pub struct GreetArgs {{
   pub loud: bool = false
 }}
 
-pub fn parse_args(args: Slice[str]) -> Result[GreetArgs, cli.CliError] <Alloc> {{
+pub fn parse_args(args: List[str]) -> Result[GreetArgs, cli.CliError] <Alloc> {{
   cli.parse(args, program: "{name}")
 }}
 
-pub fn run_cli(args: Slice[str]) -> str <Alloc> {{
+pub fn run_cli(args: List[str]) -> str <Alloc> {{
   match parse_args(args) {{
     .ok(cfg) {{
       punct = if cfg.loud {{ "!" }} else {{ "." }}
@@ -696,7 +695,7 @@ fn main() <Console, Alloc> {{
     );
     let test = format!(
         r#"use main (GreetArgs, parse_args, run_cli)
-use std.cli (Cli)
+use std.cli
 use std.test (Failed, expect, expect_err, expect_ok)
 use std.text (contains)
 
@@ -716,7 +715,7 @@ fn test_help_renders_doc_comments() -> Result[(), Failed] <Alloc> {{
     .help(t) {{ t }}
     _ {{ "" }}
   }}
-  try expect {{ help_text == Cli[GreetArgs].help("{name}") }}
+  try expect {{ help_text == cli.help[GreetArgs]("{name}") }}
   try expect {{ contains(help_text, "{name}") }}
   try expect {{ contains(help_text, "Person or group to greet.") }}
   expect {{ contains(help_text, "--count") }}
