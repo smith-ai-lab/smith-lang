@@ -15,30 +15,36 @@ pub(crate) fn is_reduction_name(name: &str) -> bool {
     matches!(name, "sum" | "mean")
 }
 
+/// Whether no user function, struct, trait function, or value-generic template
+/// shadows `name` in scope at `at`.
+fn is_unshadowed_builtin(defs: &Defs, at: Pos, name: &str) -> bool {
+    defs.function(at, name).is_none()
+        && defs.struct_at(at, name).is_none()
+        && defs.trait_fns_at(at, name).next().is_none()
+        && crate::values::template(name, at).is_none()
+}
+
 /// Whether the call is `sum(...)` or `mean(...)` on a view/array, and no user
-/// function, struct, or trait function shadows that name in scope.
+/// function, struct, trait function, or value-generic template shadows that
+/// name in scope.
 pub(crate) fn is_reduction_call(defs: &Defs, call: &Call) -> bool {
     let (at, name) = (call.name_pos, call.callee.as_str());
     is_reduction_name(name)
         && call.qualifier.is_none()
         && call.through.is_none()
         && call.args.len() == 1
-        && defs.function(at, name).is_none()
-        && defs.struct_at(at, name).is_none()
-        && defs.trait_fns_at(at, name).next().is_none()
+        && is_unshadowed_builtin(defs, at, name)
 }
 
 /// Whether `call` is `map(f, v)` on an array/matrix, and no user function,
-/// struct, or trait function shadows `map` in scope.
+/// struct, trait function, or value-generic template shadows `map` in scope.
 pub(crate) fn is_map_call(defs: &Defs, call: &Call) -> bool {
     let (at, name) = (call.name_pos, call.callee.as_str());
     name == "map"
         && call.qualifier.is_none()
         && call.through.is_none()
         && call.args.len() == 2
-        && defs.function(at, name).is_none()
-        && defs.struct_at(at, name).is_none()
-        && defs.trait_fns_at(at, name).next().is_none()
+        && is_unshadowed_builtin(defs, at, name)
 }
 
 /// Whether `name` is a built-in array construction helper (`zeros`, `concat`, or `stack`).
@@ -46,40 +52,34 @@ pub(crate) fn is_array_helper_name(name: &str) -> bool {
     matches!(name, "zeros" | "concat" | "stack")
 }
 
-/// Whether `call` is `zeros()` and no user function, struct, or trait function
-/// shadows `zeros` in scope.
+/// Whether `call` is `zeros()` and no user function, struct, trait function,
+/// or value-generic template shadows `zeros` in scope.
 pub(crate) fn is_zeros_call(defs: &Defs, call: &Call) -> bool {
     let (at, name) = (call.name_pos, call.callee.as_str());
     name == "zeros"
         && call.qualifier.is_none()
         && call.through.is_none()
-        && defs.function(at, name).is_none()
-        && defs.struct_at(at, name).is_none()
-        && defs.trait_fns_at(at, name).next().is_none()
+        && is_unshadowed_builtin(defs, at, name)
 }
 
-/// Whether `call` is `concat(a, b)` and no user function, struct, or trait
-/// function shadows `concat` in scope.
+/// Whether `call` is `concat(a, b)` and no user function, struct, trait
+/// function, or value-generic template shadows `concat` in scope.
 pub(crate) fn is_concat_call(defs: &Defs, call: &Call) -> bool {
     let (at, name) = (call.name_pos, call.callee.as_str());
     name == "concat"
         && call.qualifier.is_none()
         && call.through.is_none()
-        && defs.function(at, name).is_none()
-        && defs.struct_at(at, name).is_none()
-        && defs.trait_fns_at(at, name).next().is_none()
+        && is_unshadowed_builtin(defs, at, name)
 }
 
-/// Whether `call` is `stack(...)` and no user function, struct, or trait
-/// function shadows `stack` in scope.
+/// Whether `call` is `stack(...)` and no user function, struct, trait
+/// function, or value-generic template shadows `stack` in scope.
 pub(crate) fn is_stack_call(defs: &Defs, call: &Call) -> bool {
     let (at, name) = (call.name_pos, call.callee.as_str());
     name == "stack"
         && call.qualifier.is_none()
         && call.through.is_none()
-        && defs.function(at, name).is_none()
-        && defs.struct_at(at, name).is_none()
-        && defs.trait_fns_at(at, name).next().is_none()
+        && is_unshadowed_builtin(defs, at, name)
 }
 
 /// Element type and shape of a fixed-size array (`[n]T`) or matrix (`[m, n]T`, ...).
