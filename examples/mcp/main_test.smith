@@ -1,32 +1,15 @@
 use main (serve)
-use std.console (Console)
-use std.int (wrapping_add)
-use std.list (get, push)
+use std.console (scripted)
 use std.mcp (stdio)
 use std.test (Failed, expect)
 use std.text (contains)
 
-fn scripted[T](lines: List[str], body: fn() -> T <Console>) -> (T, List[str]) <Alloc> {
-  mut next: u64 = 0
-  mut printed: List[str] = []
-  result = Console(
-    print: fn(text, _end, _to) {
-      push(mut printed, text)
-    },
-    input: fn(_prompt) {
-      i = next
-      next = wrapping_add(i, 1)
-      get(lines, i)
-    },
-    body: body,
-  )
-  (result, printed)
-}
-
-fn run_session(lines: List[str]) -> ((), List[str]) <Alloc> {
-  with scripted(lines)
-  with stdio()
-  serve()
+fn run_session(lines: List[str]) -> List[str] <Alloc> {
+  session = scripted(lines) {
+    with stdio()
+    serve()
+  }
+  session.stdout
 }
 
 fn meta() -> str {
@@ -35,7 +18,7 @@ fn meta() -> str {
 
 fn test_discover_and_list_tools() -> Result[(), Failed] <Alloc> {
   m = meta()
-  (_done, replies) = run_session([
+  replies = run_session([
     "\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":\{{m}\}\}",
     "\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":\{{m}\}\}",
     "\{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"\}",
@@ -59,7 +42,7 @@ fn test_discover_and_list_tools() -> Result[(), Failed] <Alloc> {
 
 fn test_call_tools_success_and_error() -> Result[(), Failed] <Alloc> {
   m = meta()
-  (_done, replies) = run_session([
+  replies = run_session([
     "\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":\{\"name\":\"add\",\"arguments\":\{\"a\":2,\"b\":3\},{m}\}\}",
     "\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":\{\"name\":\"divide\",\"arguments\":\{\"a\":6,\"b\":3\},{m}\}\}",
     "\{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":\{\"name\":\"divide\",\"arguments\":\{\"a\":6,\"b\":0\},{m}\}\}",
