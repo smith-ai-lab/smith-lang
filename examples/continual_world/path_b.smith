@@ -68,7 +68,7 @@ pub fn path_b_init(key: take Key) -> PathB {
   ffn_layer: SwiGLU[2, 2] = swiglu_init(take k_ffn)
   head_layer: Linear[2, 2] = init_linear(take k_head)
   mem: memory.Titans[4, 2] = memory.titans(take k_mem)
-  zeros_ctx: [2, 2]f32 = for t, d { 0.0 }
+  zeros_ctx: [2, 2]f32 = zeros()
 
   PathB(
     encoder: enc,
@@ -107,14 +107,12 @@ pub fn init_path_b_muon(model: PathB) -> optim.Muon[PathBHead] {
 }
 
 fn state_action_key(z_t: [2]f32, action: Action) -> [4]f32 {
-  [z_t[0], z_t[1], action.ax, action.ay]
+  concat(z_t, [action.ax, action.ay])
 }
 
 fn next_context(model: PathB, sa: [4]f32) -> [2, 2]f32 {
   cur_tok = linear(model.in_proj, sa)
-  for t, d {
-    if t == 0 { model.ctx[1, d] } else { cur_tok[d] }
-  }
+  stack(model.ctx[1], cur_tok)
 }
 
 fn norm2d(n: RMSNorm[2], h: [2, 2]f32) -> [2, 2]f32 {
@@ -189,7 +187,7 @@ pub fn predict_next_latent(
   mem_ctx = memory.titans_query(model.memory, sa)
   h0 = next_context(model, sa)
   (h_final, loop_steps) = run_looped_depth(model, h0, cfg.tol, cfg.max_loops)
-  last_tok: [2]f32 = for d { h_final[1, d] }
+  last_tok = h_final[1]
   (head_predict(model.slow, last_tok, mem_ctx), loop_steps)
 }
 
@@ -216,7 +214,7 @@ pub fn observe_latent_step(
     cfg.tol,
     cfg.max_loops,
   )
-  last_tok: [2]f32 = for d { h_final[1, d] }
+  last_tok = h_final[1]
   pred = head_predict(model.slow, last_tok, mem_ctx)
   pre_loss = mse(pred, z_next)
 

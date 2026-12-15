@@ -533,11 +533,114 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// Lowers `of[index]` of an array, whose elements are its scalars one
-    /// after another, so that an index known when the program is built picks
-    /// them out and nothing is asked of memory. Any other index reads the
-    /// element from the bytes of the function's frame that the array is written
-    /// to.
+    /// Result type and number of leaf elements covered by `array[index]`.
+    /// Full indexing returns `(element, 1)`; partial indexing on a matrix
+    /// returns `(sub_array_ty, product_of_remaining_dims)`.
+    pub(super) fn subarray_shape(&self, array: &Ty, index: &Expr) -> (Ty, u64) {
+        match array {
+            Ty::Matrix(elem, sizes) => {
+                let k = match index {
+                    Expr::Tuple { items, .. } => items.len(),
+                    _ => 1,
+                };
+                if k < sizes.len() {
+                    let rem = &sizes[k..];
+                    let slice_elems: u64 = rem.iter().product();
+                    let sub_ty = if rem.len() == 1 {
+                        Ty::Array(vec![elem[0].clone()], rem[0])
+                    } else {
+                        Ty::Matrix(vec![elem[0].clone()], rem.to_vec())
+                    };
+                    (sub_ty, slice_elems)
+                } else {
+                    (elem[0].clone(), 1)
+                }
+            }
+            Ty::Array(elem, _) => (elem[0].clone(), 1),
+            _ => unreachable!("checked"),
+        }
+    }
+
+    /// Loads either a single element (`slice_elems == 1`) or a sub-array
+    /// starting at `address`. When the sub-array itself is boxed, returns
+    /// `address` directly with zero copy; otherwise loads each leaf element.
+    fn load_subarray(
+        &mut self,
+        out: &mut Out<'a>,
+        address: form::Value,
+        leaf_scalars: &[(form::Type, u64)],
+        leaf_stride: u64,
+        slice_elems: u64,
+        result_ty: &Ty,
+    ) -> Vec<form::Value> {
+        if slice_elems == 1 {
+            return self.load(out, address, leaf_scalars);
+        }
+        if self.is_boxed_array(result_ty) {
+            return vec![address];
+        }
+        let mut out_vals = Vec::with_capacity(slice_elems as usize * leaf_scalars.len());
+        for k in 0..slice_elems {
+            let elem_addr = out.moved(address, k * leaf_stride);
+            out_vals.extend(self.load(out, elem_addr, leaf_scalars));
+        }
+        out_vals
+    }
+
+    /// Stores either a single element (`slice_elems == 1`) or a sub-array
+    /// starting at `address`. When `val_ty` is a boxed array, copies its bytes
+    /// with `Runtime::Copy`; otherwise stores each leaf element's scalars.
+    pub(super) fn store_subarray(
+        &mut self,
+        out: &mut Out<'a>,
+        address: form::Value,
+        (leaf_scalars, leaf_stride): (&[(form::Type, u64)], u64),
+        slice_elems: u64,
+        (val_ty, values): (&Ty, &[form::Value]),
+    ) {
+        if slice_elems == 1 {
+            for ((ty, place), value) in leaf_scalars.iter().zip(values) {
+                let to = out.moved(address, *place);
+                out.emit(
+                    form::Op::Store {
+                        ty: *ty,
+                        address: to,
+                        value: *value,
+                    },
+                    Vec::new(),
+                );
+            }
+            return;
+        }
+        if self.is_boxed_array(val_ty) {
+            let byte_len = out.int(form::Bits::B64, i128::from(slice_elems * leaf_stride));
+            let _ = self.call_runtime(
+                out,
+                Runtime::Copy,
+                vec![address, values[0], byte_len],
+                Vec::new(),
+            );
+            return;
+        }
+        let step = leaf_scalars.len().max(1);
+        for (k, chunk) in values.chunks(step).enumerate().take(slice_elems as usize) {
+            let elem_addr = out.moved(address, k as u64 * leaf_stride);
+            for ((ty, place), value) in leaf_scalars.iter().zip(chunk) {
+                let to = out.moved(elem_addr, *place);
+                out.emit(
+                    form::Op::Store {
+                        ty: *ty,
+                        address: to,
+                        value: *value,
+                    },
+                    Vec::new(),
+                );
+            }
+        }
+    }
+
+    /// Lowers `of[index]` of an array or matrix, returning either one element
+    /// or a sub-array when fewer than all axes of a matrix are indexed.
     pub(super) fn array_element(
         &mut self,
         out: &mut Out<'a>,
@@ -545,7 +648,7 @@ impl<'a> Lowering<'a> {
         (of, index): (&'a Expr, &'a Expr),
         env: &[Ty],
     ) -> (Ty, Vec<form::Value>) {
-        // An array that is kept in the frame is read at the element alone,
+        // An array that is kept in the frame is read at the element or slice alone,
         // unless it currently lives in a resident GPU buffer and is being read
         // on the host.
         if let Expr::Name { name, .. } = of
@@ -554,24 +657,40 @@ impl<'a> Lowering<'a> {
             && let Some(home) = out.names()[at].home.clone()
         {
             let array = out.names()[at].ty.clone();
-            let (element, _) = array.elements().expect("checked");
+            let (result_ty, slice_elems) = self.subarray_shape(&array, index);
             let address = match self.constant_index(&array, index, env) {
                 Some(at) => out.moved(home.frame, at as u64 * home.stride),
                 None => self.element_address(out, home.frame, home.stride, (&array, index), env),
             };
-            return (element.clone(), self.load(out, address, &home.scalars));
+            let loaded = self.load_subarray(
+                out,
+                address,
+                &home.scalars,
+                home.stride,
+                slice_elems,
+                &result_ty,
+            );
+            return (result_ty, loaded);
         }
         if self.in_gpu_kernel
             && let Some(path) = super::for_arrays::field_access_path(of)
             && let Some(home) = out.field_homes.get(&path).cloned()
         {
             let array = self.typed.type_of(of, env);
-            let (element, _) = array.elements().expect("checked");
+            let (result_ty, slice_elems) = self.subarray_shape(&array, index);
             let address = match self.constant_index(&array, index, env) {
                 Some(at) => out.moved(home.frame, at as u64 * home.stride),
                 None => self.element_address(out, home.frame, home.stride, (&array, index), env),
             };
-            return (element.clone(), self.load(out, address, &home.scalars));
+            let loaded = self.load_subarray(
+                out,
+                address,
+                &home.scalars,
+                home.stride,
+                slice_elems,
+                &result_ty,
+            );
+            return (result_ty, loaded);
         }
         let (raw_ty, values) = self.expr(out, of, env);
         let (secret_struct, array) = match raw_ty {
@@ -584,11 +703,15 @@ impl<'a> Lowering<'a> {
             other => (None, other),
         };
         let (element, n) = array.elements().expect("checked");
-        let result_ty = match secret_struct {
+        let (sub_ty, slice_elems) = self.subarray_shape(&array, index);
+        let leaf_ty = match secret_struct {
             Some(s) => Ty::Struct(s, vec![element.clone()]),
             None => element.clone(),
         };
-        let size = self.size(&result_ty);
+        let result_ty = match secret_struct {
+            Some(s) => Ty::Struct(s, vec![sub_ty]),
+            None => sub_ty,
+        };
         if secret_struct.is_none() && self.is_boxed_array(&array) {
             let kinds = self.scalars(element);
             let (places, stride) = form::element(&kinds);
@@ -597,27 +720,40 @@ impl<'a> Lowering<'a> {
                 Some(at) => out.moved(values[0], at as u64 * stride),
                 None => self.element_address(out, values[0], stride, (&array, index), env),
             };
-            return (result_ty, self.load(out, address, &scalars));
+            let loaded =
+                self.load_subarray(out, address, &scalars, stride, slice_elems, &result_ty);
+            return (result_ty, loaded);
         }
         if let Some(at) = self.constant_index(&array, index, env) {
-            let from = at * size;
-            return (result_ty, values[from..from + size].to_vec());
+            let leaf_size = self.size(&leaf_ty);
+            let from = at * leaf_size;
+            let len = slice_elems as usize * leaf_size;
+            return (result_ty, values[from..from + len].to_vec());
         }
-        let (frame, scalars, stride) = self.written_to_frame(out, &result_ty, n, &values);
+        let (frame, scalars, stride) = self.written_to_frame(out, &leaf_ty, n, &values);
         let address = self.element_address(out, frame, stride, (&array, index), env);
-        (result_ty, self.load(out, address, &scalars))
+        let loaded = self.load_subarray(out, address, &scalars, stride, slice_elems, &result_ty);
+        (result_ty, loaded)
     }
 
-    /// The place among the elements of the array or the matrix `of` that an
-    /// index reads, when it is known where the program is built. A matrix is
-    /// read with an index for each axis, and its elements are held row after
-    /// row, the last axis the one that changes first.
+    /// The place among the leaf elements of the array or the matrix `of` that an
+    /// index reads (or starts at for a sub-array), when it is known where the
+    /// program is built. A matrix's elements are held row after row, the last
+    /// axis the one that changes first.
     pub(super) fn constant_index(&self, of: &Ty, index: &Expr, env: &[Ty]) -> Option<usize> {
         match (of, index) {
-            (Ty::Matrix(_, sizes), Expr::Tuple { items, .. }) => (items.iter().zip(sizes))
-                .try_fold(0, |at, (e, n)| {
+            (Ty::Matrix(_, sizes), Expr::Tuple { items, .. }) => {
+                let prefix = (items.iter().zip(sizes)).try_fold(0usize, |at, (e, n)| {
                     Some(at * *n as usize + self.constant_one(e, env)?)
-                }),
+                })?;
+                let slice_elems: usize = sizes[items.len()..].iter().map(|&n| n as usize).product();
+                Some(prefix * slice_elems)
+            }
+            (Ty::Matrix(_, sizes), single) => {
+                let prefix = self.constant_one(single, env)?;
+                let slice_elems: usize = sizes[1..].iter().map(|&n| n as usize).product();
+                Some(prefix * slice_elems)
+            }
             _ => self.constant_one(index, env),
         }
     }
@@ -678,8 +814,9 @@ impl<'a> Lowering<'a> {
         (frame, scalars.into_iter().zip(places).collect(), stride)
     }
 
-    /// The address of the element of the array or the matrix `of` at `index`,
-    /// in bytes laid out as a list's, the elements of a matrix row after row.
+    /// The address of the element (or start of the sub-array) of the array or
+    /// the matrix `of` at `index`, in bytes laid out as a list's, the elements
+    /// of a matrix row after row.
     pub(super) fn element_address(
         &mut self,
         out: &mut Out<'a>,
@@ -696,6 +833,20 @@ impl<'a> Lowering<'a> {
                     let row = out.binary(form::Binary::Mul, place, size);
                     let at = self.index_number(out, e, env);
                     place = out.binary(form::Binary::Add, row, at);
+                }
+                let slice_elems: u64 = sizes[items.len()..].iter().product();
+                if slice_elems > 1 {
+                    let scale = out.int(form::Bits::B64, i128::from(slice_elems));
+                    place = out.binary(form::Binary::Mul, place, scale);
+                }
+                place
+            }
+            (Ty::Matrix(_, sizes), single) => {
+                let mut place = self.index_number(out, single, env);
+                let slice_elems: u64 = sizes[1..].iter().product();
+                if slice_elems > 1 {
+                    let scale = out.int(form::Bits::B64, i128::from(slice_elems));
+                    place = out.binary(form::Binary::Mul, place, scale);
                 }
                 place
             }

@@ -6156,7 +6156,11 @@ fn not_defined(module: &str, kind: Kind, name: &str) -> ! {
 /// the prelude does not hold is imported from: the module that exports it or
 /// the one that holds an effect the compiler builds.
 fn std_home(name: &str) -> Option<&'static str> {
-    if PRELUDE_LISTED.contains(&name) || for_arrays::is_reduction_name(name) || name == "map" {
+    if PRELUDE_LISTED.contains(&name)
+        || for_arrays::is_reduction_name(name)
+        || for_arrays::is_array_helper_name(name)
+        || name == "map"
+    {
         return None;
     }
     library_export_home(name)
@@ -9001,6 +9005,12 @@ enum Callee {
     Reduction,
     /// `map(f, v)` on a fixed-size array or matrix.
     Map,
+    /// `zeros()` producing an all-zero fixed-size numeric array.
+    Zeros,
+    /// `concat(a, b)` joining two fixed-size arrays along axis 0.
+    Concat,
+    /// `stack(...)` stacking fixed-size arrays along a new leading axis.
+    Stack,
     /// The name of an effect, called with a lambda for each operation and the
     /// body to run with them in force: the effect, by its place among the
     /// file's.
@@ -9664,6 +9674,15 @@ impl<'a> Typed<'a> {
                 if for_arrays::is_map_call(defs, call) {
                     return Callee::Map;
                 }
+                if for_arrays::is_zeros_call(defs, call) {
+                    return Callee::Zeros;
+                }
+                if for_arrays::is_concat_call(defs, call) {
+                    return Callee::Concat;
+                }
+                if for_arrays::is_stack_call(defs, call) {
+                    return Callee::Stack;
+                }
                 let by_type = self.named_calls.get(&addr(call)).copied();
                 if let Some(f) = by_type.or_else(|| defs.function(call.name_pos, name)) {
                     return run(f);
@@ -9771,6 +9790,9 @@ impl<'a> Typed<'a> {
             | Callee::Float
             | Callee::Reduction
             | Callee::Map
+            | Callee::Zeros
+            | Callee::Concat
+            | Callee::Stack
             | Callee::Narrow(_) => Vec::new(),
         }
     }

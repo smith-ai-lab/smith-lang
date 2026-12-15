@@ -9,6 +9,7 @@ built:
   - "a pattern in brackets on a `List`, as [Patterns in brackets](array-patterns.md) says, and not on an array"
   - "a size that is a whole number parameter in brackets after the name of a function or a struct, `[n]f32` with `[n: Nat]`, which a call settles from an argument or from the type the call must give, as [A whole number a call leaves out](inference.md#a-whole-number-a-call-leaves-out) says, and a size written as `+`, `-`, `*`, `/` and `%` of such sizes and numbers, in brackets or not, as `[n + w - 1]f32` or `[h / p, w / p]f32`, worked out exactly and refused where it is below zero or divides by zero; the item is checked and built once for each choice of sizes, as if each size were written as a number there, so two sizes are the same exactly when their numbers are, and a read or a write is refused at an index `arith` does not prove below the size"
   - "a matrix, `[2, 3]f32`, with a size for each axis written as the size of an array is, as a parameter, a result, a binding and a `mut`, built by a [`for`](for.md) over its indices, which is the same type as another exactly when every size and the element are, and held row after row in the frame (or in the two-stack region when large in a program carrying `<Alloc>`, as [Memory](../compiler/memory.md) says)"
+  - "the built-in array construction helpers `zeros()`, `concat(a, b)`, and `stack(a, b, ...)` / `stack([a, b, ...])`, which build an all-zero fixed-size numeric array of the expected shape, join two fixed-size arrays of matching element type and trailing dimensions along axis 0, and stack fixed-size arrays of matching shape along a new leading axis"
   - "not a size that is an ordinary parameter, a binding, or a field, a size that uses an operation other than `+`, `-`, `*`, `/` and `%`, a matrix written out in brackets, or `Fmt` and `Repr` of a matrix"
 ---
 
@@ -107,6 +108,30 @@ This prints `3`.
 
 An array has [`Fmt` and `Repr`](repr.md) when its element has them, and is written as a list is: `[1, 2, 3]`, and `[[1, 2], [3, 4]]` for an array of arrays. It has `Eq`, `Ord`, and `Copy` when its element has them, as [Traits a type is given](automatic-traits.md) says.
 
+## Building arrays: `zeros`, `concat`, `stack`
+
+Three built-in helpers construct fixed-size arrays without writing element-by-element loops:
+
+- `zeros()` builds an all-zero fixed-size numeric array of the shape expected by its context:
+
+  ```
+  ctx: [2, 2]f32 = zeros()
+  ```
+
+- `concat(a, b)` joins two fixed-size arrays along axis 0. Both arrays must have the same element type, the same rank, and matching trailing dimensions; `[m, d]T` and `[n, d]T` produce `[m + n, d]T`.
+
+  ```
+  pair: [4]f32 = concat([1.0, 2.0], [3.0, 4.0])
+  ```
+
+- `stack(a, b, ...)` (or `stack([a, b, ...])`) stacks fixed-size arrays of the same shape and element type along a new leading axis; two `[4]f32` arrays produce `[2, 4]f32`.
+
+  ```
+  batch: [2, 4]f32 = stack(p0, p1)
+  ```
+
+A function of the same name in scope shadows any of these helpers.
+
 ## The forms
 
 | Written | Is |
@@ -115,6 +140,9 @@ An array has [`Fmt` and `Repr`](repr.md) when its element has them, and is writt
 | `[m, k]f32` | An `m` by `k` matrix of floats |
 | `[n]f32` with `n: Nat` in brackets | An array of whatever size the argument has |
 | `[n + w - 1]f32` | An array whose size is worked out from others, exactly |
+| `zeros()` | An all-zero fixed-size numeric array of the expected shape |
+| `concat(a, b)` | Two fixed-size arrays joined along axis 0 |
+| `stack(a, b, ...)` / `stack([a, b, ...])` | Fixed-size arrays stacked along a new leading axis |
 | `List[f32]` | Floats kept together with their size |
 
 Next: [Indexing](indexing.md)

@@ -6,7 +6,7 @@ status: partial
 built:
   - "indexing a `List` of whole numbers or `bool`s as `xs[i]`, which compiles when `arith` proves `i < xs.size` from the size of a list written out or given to a name, the range of a `loop`, an `if`, or a `requires` over a list's `size`, where `i` is a whole number of an unsigned type"
   - "an array whose size is in its type, `a[i]` read and `a[i] = e` assigned of a `mut`, which compile when `arith` proves `i` below the size, from the type of the index, an `if`, or a `requires`, and are refused with `cannot prove that `3 < 3`` otherwise"
-  - "a matrix read as `m[r, c]` and assigned as `m[r, c] = e` of a `mut`, with one index for each size, each of which compiles when `arith` proves it below its size, and refused when the number of indices is not the number of sizes"
+  - "a matrix read as `m[r, c]` and assigned as `m[r, c] = e` of a `mut`, with one index for each size, or with fewer leading indices as a sub-array (`frames[i]` of `[4, 8, 8]f32` gives `[8, 8]f32`, `frames[i, j]` gives `[8]f32`, and `frames[i] = sub` assigns the slice), each index compiling when `arith` proves it below its size, and refused when there are more indices than sizes"
   - "`Index` in the prelude, as a trait a program implements for a type of its own: `x[i]` of that type is a call of the `at` its `impl` gives, which compiles where `valid` is proven, at the index, from a `valid` that is `true`, for a generic `impl` too, or a comparison of the index, and a type with no `impl` is refused with an error that names `Index`; a literal index is of the index type of the one `impl` the type has"
   - "an element of a `mut` list assigned as `xs[i] = e`, of a field as `v.f[i] = e`, or of a `mut` parameter, which compiles where `i < xs.size` is proven as a read is, writes the list where it is, and keeps what is known of `xs.size` and `v.f.size`; one that is lent, or whose elements have no `Discard`, is refused at the list"
   - "`x[i]` of a type parameter bounded by `Index[C, I, T]`, compiling where `Index.valid(x, i)` is proven (such as from `requires Index.valid(c, i)`), with `Index` implemented in the prelude for `List[T]`, `Slice[T]`, and `str`"
@@ -179,13 +179,26 @@ fn zeroed(xs: take List[Byte]) -> List[Byte] {
 
 A list is held by one name, so no other name sees the change. A list that is lent is shared with what lent it, so an element of one is not assigned: `fn zeroed(xs: List[Byte])` is refused at `ys[i]`, with the fix to write `take` before its type. The element that is replaced is dropped, so the elements of the list need [`Discard`](ownership.md#discard).
 
+## Indexing leading axes (sub-arrays)
+
+A multi-dimensional array may be indexed with fewer indices than it has sizes. Each index is proven below its axis's size as for a single element, and the result is the sub-array of the remaining trailing sizes:
+
+```
+fn frame_at(frames: [4, 8, 8]f32, idx: 0..4) -> [8, 8]f32 {
+  frames[idx]
+}
+```
+
+For `a: [d0, d1, d2]f32`, `a[i]` has type `[d1, d2]f32`, `a[i, j]` has type `[d2]f32`, and `a[i][j, k] == a[i, j, k]` and `a[i, j][k] == a[i, j, k]` for every valid `i`, `j`, and `k`. A sub-array of a `mut` multi-dimensional array can be assigned in the same way, as `frames[idx] = next_frame`. Supplying more indices than the array has sizes is refused.
+
 ## The forms
 
 | Written | Means |
 | --- | --- |
 | `x[i]` | `Index.at(x, i)`, the element at place `i`, compiled when `Index.valid(x, i)` is proven |
 | `a[r, c]` | The element of a matrix at row `r` and column `c` |
-| `a[0] = e` | Assigns an element of a `mut` array or list |
+| `frames[i]`, `frames[i, j]` | The sub-array along the leading axes of a multi-dimensional array |
+| `a[0] = e`, `frames[i] = sub` | Assigns an element or sub-array of a `mut` array or list |
 | `Index.valid(x, i)` | Whether `x` has the index `i`, used to prove and never run |
 | `i: 0..n` on an index of size `n` | An index whose type proves it |
 | `loop i in 0..xs.size`, `if i < xs.size`, `requires i < xs.size` | The three ways to prove an index |

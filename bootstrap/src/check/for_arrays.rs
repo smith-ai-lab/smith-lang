@@ -41,6 +41,47 @@ pub(crate) fn is_map_call(defs: &Defs, call: &Call) -> bool {
         && defs.trait_fns_at(at, name).next().is_none()
 }
 
+/// Whether `name` is a built-in array construction helper (`zeros`, `concat`, or `stack`).
+pub(crate) fn is_array_helper_name(name: &str) -> bool {
+    matches!(name, "zeros" | "concat" | "stack")
+}
+
+/// Whether `call` is `zeros()` and no user function, struct, or trait function
+/// shadows `zeros` in scope.
+pub(crate) fn is_zeros_call(defs: &Defs, call: &Call) -> bool {
+    let (at, name) = (call.name_pos, call.callee.as_str());
+    name == "zeros"
+        && call.qualifier.is_none()
+        && call.through.is_none()
+        && defs.function(at, name).is_none()
+        && defs.struct_at(at, name).is_none()
+        && defs.trait_fns_at(at, name).next().is_none()
+}
+
+/// Whether `call` is `concat(a, b)` and no user function, struct, or trait
+/// function shadows `concat` in scope.
+pub(crate) fn is_concat_call(defs: &Defs, call: &Call) -> bool {
+    let (at, name) = (call.name_pos, call.callee.as_str());
+    name == "concat"
+        && call.qualifier.is_none()
+        && call.through.is_none()
+        && defs.function(at, name).is_none()
+        && defs.struct_at(at, name).is_none()
+        && defs.trait_fns_at(at, name).next().is_none()
+}
+
+/// Whether `call` is `stack(...)` and no user function, struct, or trait
+/// function shadows `stack` in scope.
+pub(crate) fn is_stack_call(defs: &Defs, call: &Call) -> bool {
+    let (at, name) = (call.name_pos, call.callee.as_str());
+    name == "stack"
+        && call.qualifier.is_none()
+        && call.through.is_none()
+        && defs.function(at, name).is_none()
+        && defs.struct_at(at, name).is_none()
+        && defs.trait_fns_at(at, name).next().is_none()
+}
+
 /// Element type and shape of a fixed-size array (`[n]T`) or matrix (`[m, n]T`, ...).
 pub(super) fn array_shape(ty: &Ty) -> Option<(&Ty, Vec<u64>)> {
     match ty {
@@ -448,7 +489,7 @@ impl<'a> Checker<'a> {
                 Ty::Matrix(_, sizes) => sizes.clone(),
                 _ => continue,
             };
-            if sizes.len() != at.len() {
+            if at.len() > sizes.len() {
                 continue;
             }
             for (n, e) in sizes.iter().zip(at) {
@@ -460,8 +501,9 @@ impl<'a> Checker<'a> {
         found
     }
 
-    /// Checks `of[i, j]`, a read of an element of a matrix, with one index
-    /// for each axis, each of which `arith` proves below the size of its axis.
+    /// Checks `of[i, j]` or `of[i]`, reading either one element or a sub-array
+    /// along the leading axes of a multi-dimensional array, with each index
+    /// proven by `arith` below the size of its axis.
     pub(super) fn matrix_index(
         &mut self,
         body: &mut Body<'a>,
@@ -474,22 +516,274 @@ impl<'a> Checker<'a> {
             Expr::Tuple { items, .. } => items.iter().collect(),
             one => vec![one],
         };
-        if at.len() != sizes.len() {
+        if at.is_empty() || at.len() > sizes.len() {
             let (written, axes, given) = (written_expr(of), sizes.len(), at.len());
             self.errors.push(Error::new(
                 pos,
                 format!(
-                    "`{written}` is a matrix of {axes} sizes, so it is read with {axes} indices, \
-                     and this has {given}"
+                    "`{written}` is a matrix of {axes} sizes, so it is read with at most {axes} \
+                     indices, and this has {given}"
                 ),
             ));
             return Ty::Unknown;
         }
+        let indexed = at.len();
         for (e, n) in at.into_iter().zip(sizes) {
             if !self.index_type(body, e).unknown() {
                 self.in_range(body, of, Some(*n), e, pos);
             }
         }
-        element.clone()
+        if indexed == sizes.len() {
+            element.clone()
+        } else {
+            with_array_shape(element.clone(), &sizes[indexed..])
+        }
+    }
+
+    /// Checks `zeros()`, producing an all-zero fixed-size numeric array of the
+    /// expected shape from context.
+    pub(super) fn zeros_of(&mut self, body: &mut Body<'a>, call: &Call, want: &Want) -> Ty {
+        if !call.args.is_empty() {
+            self.errors.push(
+                Error::new(
+                    call.pos,
+                    "`zeros` takes no arguments; its shape comes from the expected array type",
+                )
+                .with_fix("write its type, as in `x: [4]f32 = zeros()`"),
+            );
+            return self.unknown_call(body, call);
+        }
+        match want {
+            Want::Ty(Ty::Unknown) => Ty::Unknown,
+            Want::Ty(w) => {
+                let Some((elem, _)) = array_shape(w) else {
+                    let got = self.defs.describe(w, body.scope);
+                    self.errors.push(Error::new(
+                        call.pos,
+                        format!("`zeros` builds a fixed-size array, and {got} is needed here"),
+                    ));
+                    return Ty::Unknown;
+                };
+                match elem {
+                    Ty::Float(_) => w.clone(),
+                    Ty::Int(t) if t.min() <= 0 && t.max() >= 0 => w.clone(),
+                    Ty::Int(_) => {
+                        let got = self.defs.text(elem, body.scope);
+                        self.errors.push(Error::new(
+                            call.pos,
+                            format!(
+                                "`zeros` cannot build `{got}` elements because 0 is out of range"
+                            ),
+                        ));
+                        Ty::Unknown
+                    }
+                    _ => {
+                        let got = self.defs.describe(elem, body.scope);
+                        self.errors.push(Error::new(
+                            call.pos,
+                            format!("`zeros` needs a numeric element type, and this is {got}"),
+                        ));
+                        Ty::Unknown
+                    }
+                }
+            }
+            _ => {
+                self.errors.push(
+                    Error::new(
+                        call.pos,
+                        "`zeros` needs a fixed-size array type from its context",
+                    )
+                    .with_fix("write its type, as in `x: [4]f32 = zeros()`"),
+                );
+                Ty::Unknown
+            }
+        }
+    }
+
+    /// Checks `concat(a, b)`, combining two fixed-size arrays along axis 0.
+    pub(super) fn concat_of(&mut self, body: &mut Body<'a>, call: &Call, want: &Want) -> Ty {
+        let plain = call.args.iter().all(|a| a.name.is_none() && !a.after);
+        if call.args.len() != 2 || !plain {
+            self.errors.push(Error::new(
+                call.pos,
+                "`concat` takes two fixed-size arrays to join along axis 0",
+            ));
+            return self.unknown_call(body, call);
+        }
+        let a_expr = &call.args[0].value;
+        let b_expr = &call.args[1].value;
+
+        let a_want = match (want, a_expr) {
+            (Want::Ty(w), Expr::List { items, .. }) => match array_shape(w) {
+                Some((we, ws)) if ws.len() == 1 => {
+                    Want::Ty(Ty::Array(vec![we.clone()], items.len() as u64))
+                }
+                _ => Want::Any,
+            },
+            _ => Want::Any,
+        };
+        let a_ty = self.expr(body, a_expr, &a_want);
+        if a_ty.unknown() {
+            self.expr(body, b_expr, &Want::Any);
+            return Ty::Unknown;
+        }
+        let Some((elem_a_ref, shape_a)) = array_shape(&a_ty) else {
+            let got = self.defs.describe(&a_ty, body.scope);
+            self.errors.push(Error::new(
+                a_expr.pos(),
+                format!("`concat` needs a fixed-size array, and this is {got}"),
+            ));
+            self.expr(body, b_expr, &Want::Any);
+            return Ty::Unknown;
+        };
+        let elem_a = elem_a_ref.clone();
+
+        let b_want = match (want, b_expr) {
+            (_, Expr::List { items, .. }) if shape_a.len() == 1 => {
+                Want::Ty(Ty::Array(vec![elem_a.clone()], items.len() as u64))
+            }
+            (Want::Ty(w), _) => match array_shape(w) {
+                Some((we, ws))
+                    if we == &elem_a
+                        && ws.len() == shape_a.len()
+                        && ws[1..] == shape_a[1..]
+                        && ws[0] >= shape_a[0] =>
+                {
+                    let mut rem = shape_a.clone();
+                    rem[0] = ws[0] - shape_a[0];
+                    Want::Ty(with_array_shape(elem_a.clone(), &rem))
+                }
+                _ => Want::Any,
+            },
+            _ => Want::Any,
+        };
+        let b_ty = self.expr(body, b_expr, &b_want);
+        if b_ty.unknown() {
+            return Ty::Unknown;
+        }
+        let Some((elem_b_ref, shape_b)) = array_shape(&b_ty) else {
+            let got = self.defs.describe(&b_ty, body.scope);
+            self.errors.push(Error::new(
+                b_expr.pos(),
+                format!("`concat` needs a fixed-size array, and this is {got}"),
+            ));
+            return Ty::Unknown;
+        };
+        if &elem_a != elem_b_ref {
+            let ta = self.defs.text(&elem_a, body.scope);
+            let tb = self.defs.text(elem_b_ref, body.scope);
+            self.errors.push(Error::new(
+                b_expr.pos(),
+                format!("`concat` needs matching element types, and these are `{ta}` and `{tb}`"),
+            ));
+            return Ty::Unknown;
+        }
+        if shape_a.len() != shape_b.len() || shape_a[1..] != shape_b[1..] {
+            let ta = self.defs.text(&a_ty, body.scope);
+            let tb = self.defs.text(&b_ty, body.scope);
+            self.errors.push(Error::new(
+                b_expr.pos(),
+                format!(
+                    "`concat` needs matching trailing dimensions, and these are `{ta}` and `{tb}`"
+                ),
+            ));
+            return Ty::Unknown;
+        }
+        if !ownership::copies(self.defs, body.scope, &elem_a) {
+            self.errors.push(Error::unsupported(
+                call.pos,
+                "`concat` on elements that have no `Copy`",
+            ));
+            return Ty::Unknown;
+        }
+        let mut out_shape = shape_a;
+        out_shape[0] = out_shape[0].saturating_add(shape_b[0]);
+        with_array_shape(elem_a, &out_shape)
+    }
+
+    /// Checks `stack(a, b, ...)` or `stack([a, b, ...])`, stacking fixed-size
+    /// arrays of matching shape along a new leading axis.
+    pub(super) fn stack_of(&mut self, body: &mut Body<'a>, call: &Call, want: &Want) -> Ty {
+        let plain = call.args.iter().all(|a| a.name.is_none() && !a.after);
+        if !plain {
+            self.errors.push(Error::new(
+                call.pos,
+                "`stack` takes fixed-size arrays as positional arguments",
+            ));
+            return self.unknown_call(body, call);
+        }
+        let items: Vec<&Expr> = match call.args.as_slice() {
+            [only] if let Expr::List { items, .. } = &only.value => items.iter().collect(),
+            args => args.iter().map(|a| &a.value).collect(),
+        };
+        let is_list_arg = call.args.len() == 1 && matches!(call.args[0].value, Expr::List { .. });
+        if items.is_empty() || (!is_list_arg && items.len() < 2) {
+            self.errors.push(Error::new(
+                call.pos,
+                "`stack` needs at least two arrays (or a non-empty list of arrays)",
+            ));
+            return self.unknown_call(body, call);
+        }
+
+        let item_want = match want {
+            Want::Ty(w) => match array_shape(w) {
+                Some((we, ws)) if ws.len() >= 2 => Want::Ty(with_array_shape(we.clone(), &ws[1..])),
+                _ => Want::Any,
+            },
+            _ => Want::Any,
+        };
+        let first_ty = self.expr(body, items[0], &item_want);
+        if first_ty.unknown() {
+            for item in &items[1..] {
+                self.expr(body, item, &Want::Any);
+            }
+            return Ty::Unknown;
+        }
+        let Some((elem_0_ref, shape_0)) = array_shape(&first_ty) else {
+            let got = self.defs.describe(&first_ty, body.scope);
+            self.errors.push(Error::new(
+                items[0].pos(),
+                format!("`stack` needs fixed-size arrays, and this is {got}"),
+            ));
+            for item in &items[1..] {
+                self.expr(body, item, &Want::Any);
+            }
+            return Ty::Unknown;
+        };
+        let elem_0 = elem_0_ref.clone();
+        let mut ok = true;
+        for item in &items[1..] {
+            let ty_i = self.expr(body, item, &Want::Ty(first_ty.clone()));
+            if ty_i.unknown() {
+                ok = false;
+                continue;
+            }
+            if ty_i != first_ty {
+                let expected = self.defs.text(&first_ty, body.scope);
+                let got = self.defs.text(&ty_i, body.scope);
+                self.errors.push(Error::new(
+                    item.pos(),
+                    format!(
+                        "`stack` needs arrays of the same shape and element type: expected \
+                         `{expected}`, got `{got}`"
+                    ),
+                ));
+                ok = false;
+            }
+        }
+        if !ok {
+            return Ty::Unknown;
+        }
+        if !ownership::copies(self.defs, body.scope, &elem_0) {
+            self.errors.push(Error::unsupported(
+                call.pos,
+                "`stack` on elements that have no `Copy`",
+            ));
+            return Ty::Unknown;
+        }
+        let mut out_shape = Vec::with_capacity(1 + shape_0.len());
+        out_shape.push(items.len() as u64);
+        out_shape.extend(shape_0);
+        with_array_shape(elem_0, &out_shape)
     }
 }

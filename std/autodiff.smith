@@ -1695,7 +1695,36 @@ fn diff_expr(
         arr_code_fallback = sym_to_code(arr_sym, 64)
         arr_active_fallback = sym_has_active_slot(arr_sym, expr, 64)
         match arr_sym {
-          .tensor((arr_slot, _, _, elem_kind, arr_code)) {
+          .tensor((arr_slot, _, dims, elem_kind, arr_code)) {
+            if idx_codes.size < dims.size {
+              mut rem_dims: List[Nat] = []
+              loop k in idx_codes.size..dims.size {
+                push(mut rem_dims, dims[k])
+              }
+              indexed = __code_index(arr_code, clone_code_list(idx_codes))
+              return match arr_slot {
+                .none { .tensor((.none, __code_type(expr), rem_dims, elem_kind, indexed)) }
+                .some(s_arr) {
+                  if not all_const and not in_for {
+                    return .const_val(__code_error("`grad` requires compile-time constant indices when indexing a differentiated array"))
+                  }
+                  slice_total = dims_product(rem_dims)
+                  mut sub_elems: List[SymVal] = []
+                  loop flat in 0..slice_total {
+                    tail_idxs = decode_nd_index(flat, rem_dims, expr)
+                    mut full_idxs = clone_code_list(idx_codes)
+                    loop ti in 0..tail_idxs.size {
+                      push(mut full_idxs, tail_idxs[ti])
+                    }
+                    elem_code = __code_index(arr_code, clone_code_list(full_idxs))
+                    s_el = alloc_scalar_slot(elem_kind, mut tape, mut st, expr)
+                    push(mut tape.ops, .index_read((s_el, s_arr, full_idxs)))
+                    push(mut sub_elems, .scalar((.some(s_el), elem_kind, elem_code)))
+                  }
+                  .array_val((rem_dims, sub_elems))
+                }
+              }
+            }
             indexed = __code_index(arr_code, clone_code_list(idx_codes))
             return match arr_slot {
               .none { .scalar((.none, elem_kind, indexed)) }
@@ -1710,16 +1739,16 @@ fn diff_expr(
             }
           }
           .array_val((dims, elems)) {
-            if all_const and dims.size >= 1 and const_idxs.size == dims.size {
-              mut flat: Nat = 0
+            if all_const and dims.size >= 1 and const_idxs.size >= 1 and const_idxs.size <= dims.size {
+              mut prefix: Nat = 0
               mut ok = true
-              loop k in 0..dims.size {
+              loop k in 0..const_idxs.size {
                 idx_k = const_idxs[k]
                 dim_k = dims[k]
-                if idx_k < dim_k and flat < 100000 and dim_k < 100000 {
-                  base = bounded_mul(flat, dim_k)
+                if idx_k < dim_k and prefix < 100000 and dim_k < 100000 {
+                  base = bounded_mul(prefix, dim_k)
                   if base < 10000000000 {
-                    flat = base + idx_k
+                    prefix = base + idx_k
                   } else {
                     ok = false
                   }
@@ -1727,8 +1756,33 @@ fn diff_expr(
                   ok = false
                 }
               }
-              if ok and flat < elems.size {
-                return clone_sym(elems[flat], expr, 64)
+              if ok and const_idxs.size == dims.size {
+                if prefix < elems.size {
+                  return clone_sym(elems[prefix], expr, 64)
+                }
+              }
+              if ok and const_idxs.size < dims.size {
+                mut rem_dims: List[Nat] = []
+                loop k in const_idxs.size..dims.size {
+                  push(mut rem_dims, dims[k])
+                }
+                slice_total = dims_product(rem_dims)
+                if prefix < 100000 and slice_total < 100000 {
+                  start_off = bounded_mul(prefix, slice_total)
+                  mut sub_elems: List[SymVal] = []
+                  mut sub_ok = true
+                  loop j in 0..slice_total {
+                    if start_off < 10000000000 and start_off + j < elems.size {
+                      cloned = clone_sym(elems[start_off + j], expr, 64)
+                      push(mut sub_elems, take cloned)
+                    } else {
+                      sub_ok = false
+                    }
+                  }
+                  if sub_ok {
+                    return .array_val((rem_dims, sub_elems))
+                  }
+                }
               }
             }
             if arr_active_fallback {
@@ -1745,6 +1799,90 @@ fn diff_expr(
             return make_const_sym(indexed, __code_type(expr), mut tape, mut st, 64)
           }
         }
+      }
+    }
+
+    if label == "zeros" and not __code_has_fn_body(expr) {
+      z_ty = __code_type(expr)
+      zname = fresh_tmp(mut st, expr)
+      push(mut tape.bindings, .typed((zname, z_ty, expr)))
+      return make_const_sym(__code_var(zname), z_ty, mut tape, mut st, 64)
+    }
+
+    if label == "concat" and not __code_has_fn_body(expr) {
+      args = __code_args(expr)
+      if args.size == 2 {
+        sym_a = diff_expr(args[0], env, in_for, mut tape, mut st, fuel - 1)
+        sym_b = diff_expr(args[1], env, in_for, mut tape, mut st, fuel - 1)
+        out_ty = __code_type(expr)
+        if not sym_has_active_slot(sym_a, expr, 64) and not sym_has_active_slot(sym_b, expr, 64) {
+          mut call_a: List[Code[()]] = []
+          push(mut call_a, sym_to_code(sym_a, 64))
+          push(mut call_a, sym_to_code(sym_b, 64))
+          return make_const_sym(__code_call(expr, call_a), out_ty, mut tape, mut st, 64)
+        }
+        out_dims = __code_type_dims(out_ty)
+        elem_kind = __code_type_kind(__code_type_elem(out_ty))
+        dims_a = __code_type_dims(__code_type(args[0]))
+        dims_b = __code_type_dims(__code_type(args[1]))
+        total_a = dims_product(dims_a)
+        total_b = dims_product(dims_b)
+        mut flat_elems: List[SymVal] = []
+        loop i in 0..total_a {
+          el = sym_array_elem_flat(sym_a, i, dims_a, elem_kind, mut tape, mut st, expr)
+          push(mut flat_elems, take el)
+        }
+        loop i in 0..total_b {
+          el = sym_array_elem_flat(sym_b, i, dims_b, elem_kind, mut tape, mut st, expr)
+          push(mut flat_elems, take el)
+        }
+        return .array_val((out_dims, flat_elems))
+      }
+    }
+
+    if label == "stack" and not __code_has_fn_body(expr) {
+      args = __code_args(expr)
+      mut parts: List[Code[()]] = []
+      if args.size == 1 and __code_kind(args[0]) == "make" and __code_label(args[0]) == "list" {
+        largs = __code_args(args[0])
+        loop i in 0..largs.size {
+          push(mut parts, largs[i])
+        }
+      } else {
+        loop i in 0..args.size {
+          push(mut parts, args[i])
+        }
+      }
+      if parts.size >= 1 {
+        mut part_syms: List[SymVal] = []
+        mut any_active = false
+        loop i in 0..parts.size {
+          ps = diff_expr(parts[i], env, in_for, mut tape, mut st, fuel - 1)
+          if sym_has_active_slot(ps, expr, 64) {
+            any_active = true
+          }
+          push(mut part_syms, take ps)
+        }
+        out_ty = __code_type(expr)
+        if not any_active {
+          mut call_a: List[Code[()]] = []
+          loop i in 0..part_syms.size {
+            push(mut call_a, sym_to_code(part_syms[i], 64))
+          }
+          return make_const_sym(__code_call(expr, call_a), out_ty, mut tape, mut st, 64)
+        }
+        out_dims = __code_type_dims(out_ty)
+        elem_kind = __code_type_kind(__code_type_elem(out_ty))
+        part_dims = __code_type_dims(__code_type(parts[0]))
+        part_total = dims_product(part_dims)
+        mut flat_elems: List[SymVal] = []
+        loop i in 0..part_syms.size {
+          loop j in 0..part_total {
+            el = sym_array_elem_flat(part_syms[i], j, part_dims, elem_kind, mut tape, mut st, expr)
+            push(mut flat_elems, take el)
+          }
+        }
+        return .array_val((out_dims, flat_elems))
       }
     }
 
