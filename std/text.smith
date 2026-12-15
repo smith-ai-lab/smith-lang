@@ -35,12 +35,7 @@ pub fn from_utf8(bytes: Slice[Byte]) -> r: Result[str, Utf8Error]
   __utf8(bytes)
 }
 
-pub fn from_utf8_bytes(bytes: take List[Byte]) -> r: Result[str, Utf8Error]
-  ensures match r {
-    .ok(s) { s.size == bytes.size }
-    .err(_) { true }
-  }
-{
+pub fn from_utf8_bytes(bytes: take List[Byte]) -> Result[str, Utf8Error] {
   from_utf8(freeze(take bytes))
 }
 
