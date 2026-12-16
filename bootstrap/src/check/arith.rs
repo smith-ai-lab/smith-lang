@@ -485,7 +485,17 @@ enum Norm {
 /// `x >= 0`.
 fn normalize(mut con: Con, base_len: usize, nodes: &mut Vec<Node>) -> Norm {
     con.co.retain(|_, k| *k != 0);
-    let g = con.co.values().fold(0, |g, k| gcd(g, *k));
+    let mut g = 0i128;
+    for &k in con.co.values() {
+        if k == 1 || k == -1 {
+            g = 1;
+            break;
+        }
+        g = gcd(g, k);
+        if g == 1 {
+            break;
+        }
+    }
     if g == 0 {
         return if con.c >= 0 {
             Norm::Always
@@ -512,9 +522,85 @@ fn normalize(mut con: Con, base_len: usize, nodes: &mut Vec<Node>) -> Norm {
 
 /// Decides whether `cs` is infeasible over the integers by the Omega test,
 /// returning `Ok(Some(refutation))` when UNSAT and `Ok(None)` when SAT.
+///
+/// Variable-disjoint components are solved independently (checking the
+/// component containing the last constraint, i.e. the negated goal, first)
+/// so unrelated background constraints cannot trigger cross-component work.
 fn feasible_prove(cs: Vec<Con>, base_len: usize, fresh: &mut Fresh) -> Res<Option<Refutation>> {
-    let mut nodes = Vec::new();
-    feasible_with_arena(cs, base_len, &mut nodes, fresh)
+    if cs.len() <= 2 {
+        let mut nodes = Vec::new();
+        return feasible_with_arena(cs, base_len, &mut nodes, fresh);
+    }
+    let last_orig = cs.len() - 1;
+    let mut active: Vec<(usize, Con)> = Vec::with_capacity(cs.len());
+    for (orig_idx, con) in cs.into_iter().enumerate() {
+        if con.co.values().all(|&k| k == 0) {
+            if con.c < 0 {
+                return Ok(Some(finish_false(base_len, &[], con.id)));
+            }
+            continue;
+        }
+        active.push((orig_idx, con));
+    }
+    if active.is_empty() {
+        return Ok(None);
+    }
+    let n = active.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let mut var_owner: crate::hash::Map<usize, usize> = crate::hash::Map::default();
+    for (i, (_, con)) in active.iter().enumerate() {
+        for (&v, &k) in &con.co {
+            if k == 0 {
+                continue;
+            }
+            if let Some(&j) = var_owner.get(&v) {
+                let ri = find(&mut parent, i);
+                let rj = find(&mut parent, j);
+                if ri != rj {
+                    parent[ri.max(rj)] = ri.min(rj);
+                }
+            } else {
+                var_owner.insert(v, i);
+            }
+        }
+    }
+    let mut goal_root: Option<usize> = None;
+    let mut comp_idx: crate::hash::Map<usize, usize> = crate::hash::Map::default();
+    let mut comps: Vec<(usize, Vec<Con>)> = Vec::new();
+    for (i, (orig_idx, con)) in active.into_iter().enumerate() {
+        let r = find(&mut parent, i);
+        if orig_idx == last_orig {
+            goal_root = Some(r);
+        }
+        if let Some(&ci) = comp_idx.get(&r) {
+            comps[ci].1.push(con);
+        } else {
+            let ci = comps.len();
+            comp_idx.insert(r, ci);
+            comps.push((r, vec![con]));
+        }
+    }
+    if comps.len() == 1 {
+        let mut nodes = Vec::new();
+        return feasible_with_arena(comps.pop().unwrap().1, base_len, &mut nodes, fresh);
+    }
+    // Check the component containing the negated goal first, then smallest
+    // components first for fast early UNSAT detection.
+    comps.sort_by_key(|(r, c)| (Some(*r) != goal_root, c.len(), *r));
+    for (_, comp) in comps {
+        let mut nodes = Vec::new();
+        if let Some(r) = feasible_with_arena(comp, base_len, &mut nodes, fresh)? {
+            return Ok(Some(r));
+        }
+    }
+    Ok(None)
 }
 
 fn feasible_with_arena(
@@ -523,29 +609,42 @@ fn feasible_with_arena(
     nodes: &mut Vec<Node>,
     fresh: &mut Fresh,
 ) -> Res<Option<Refutation>> {
+    let mut key_buf: Vec<(usize, i128)> = Vec::new();
+    let mut opp_buf: Vec<(usize, i128)> = Vec::new();
     loop {
-        let mut kept: BTreeMap<Vec<(usize, i128)>, Con> = BTreeMap::new();
+        let mut kept_map: crate::hash::Map<Vec<(usize, i128)>, usize> = crate::hash::Map::default();
+        let mut kept_list: Vec<Con> = Vec::with_capacity(cs.len());
         for con in cs {
             match normalize(con, base_len, nodes) {
                 Norm::Never(id) => return Ok(Some(finish_false(base_len, nodes, id))),
                 Norm::Always => {}
                 Norm::Keep(con) => {
-                    let key: Vec<(usize, i128)> = con.co.iter().map(|(v, k)| (*v, *k)).collect();
-                    match kept.get_mut(&key) {
-                        Some(old) if old.c <= con.c => {}
-                        _ => {
-                            kept.insert(key, con);
+                    key_buf.clear();
+                    key_buf.extend(con.co.iter().map(|(&v, &k)| (v, k)));
+                    if let Some(&idx) = kept_map.get(&key_buf) {
+                        if con.c < kept_list[idx].c {
+                            kept_list[idx] = con;
                         }
+                    } else {
+                        let idx = kept_list.len();
+                        kept_list.push(con);
+                        kept_map.insert(key_buf.clone(), idx);
                     }
                 }
             }
         }
         // Two constraints that bound a sum from both sides at once are an
         // equation, which is solved for a variable.
-        let mut equation: Option<(Con, Con)> = None;
-        for (key, con) in &kept {
-            let opposite: Vec<(usize, i128)> = key.iter().map(|(v, k)| (*v, -k)).collect();
-            if let Some(other) = kept.get(&opposite) {
+        let mut equation: Option<(usize, usize)> = None;
+        let mut equation_min: Option<i128> = None;
+        for (idx, con) in kept_list.iter().enumerate() {
+            opp_buf.clear();
+            opp_buf.extend(con.co.iter().map(|(&v, &k)| (v, -k)));
+            if let Some(&other_idx) = kept_map.get(&opp_buf) {
+                if other_idx < idx {
+                    continue;
+                }
+                let other = &kept_list[other_idx];
                 match add(con.c, other.c)? {
                     s if s < 0 => {
                         let contra = push_node(
@@ -563,20 +662,20 @@ fn feasible_with_arena(
                     0 => {
                         // The equation whose smallest number is the smallest
                         // is solved first, so that one with a number 1 is.
-                        let smallest = |c: &Con| c.co.values().map(|k| k.abs()).min();
-                        if equation
-                            .as_ref()
-                            .is_none_or(|(e, _)| smallest(con) < smallest(e))
-                        {
-                            equation = Some((con.clone(), other.clone()));
+                        let smallest = con.co.values().map(|k| k.abs()).min();
+                        if equation_min.is_none() || smallest < equation_min {
+                            equation_min = smallest;
+                            equation = Some((idx, other_idx));
                         }
                     }
                     _ => {}
                 }
             }
         }
-        cs = kept.into_values().collect();
-        if let Some((eq_pos, eq_neg)) = equation {
+        cs = kept_list;
+        if let Some((i_pos, i_neg)) = equation {
+            let eq_pos = cs[i_pos].clone();
+            let eq_neg = cs[i_neg].clone();
             cs = solve_equation(cs, &eq_pos, &eq_neg, base_len, nodes, fresh)?;
             continue;
         }
@@ -1229,11 +1328,24 @@ fn dark_pairs_plain(lowers: &[Con], uppers: &[Con], v: usize) -> Res<Vec<Con>> {
 /// dark shadow is satisfiable (so no proof exists).
 fn feasible_bool(mut cs: Vec<Con>) -> Res<bool> {
     let mut dummy_nodes = Vec::new();
+    let mut key_buf: Vec<(usize, i128)> = Vec::new();
+    let mut opp_buf: Vec<(usize, i128)> = Vec::new();
     loop {
-        let mut kept: BTreeMap<Vec<(usize, i128)>, Con> = BTreeMap::new();
+        let mut kept_map: crate::hash::Map<Vec<(usize, i128)>, usize> = crate::hash::Map::default();
+        let mut kept_list: Vec<Con> = Vec::with_capacity(cs.len());
         for mut con in cs {
             con.co.retain(|_, k| *k != 0);
-            let g = con.co.values().fold(0, |g, k| gcd(g, *k));
+            let mut g = 0i128;
+            for &k in con.co.values() {
+                if k == 1 || k == -1 {
+                    g = 1;
+                    break;
+                }
+                g = gcd(g, k);
+                if g == 1 {
+                    break;
+                }
+            }
             if g == 0 {
                 if con.c < 0 {
                     return Ok(false);
@@ -1246,35 +1358,45 @@ fn feasible_bool(mut cs: Vec<Con>) -> Res<bool> {
                 }
                 con.c = con.c.div_euclid(g);
             }
-            let key: Vec<(usize, i128)> = con.co.iter().map(|(v, k)| (*v, *k)).collect();
-            match kept.get_mut(&key) {
-                Some(old) if old.c <= con.c => {}
-                _ => {
-                    kept.insert(key, con);
+            key_buf.clear();
+            key_buf.extend(con.co.iter().map(|(&v, &k)| (v, k)));
+            if let Some(&idx) = kept_map.get(&key_buf) {
+                if con.c < kept_list[idx].c {
+                    kept_list[idx] = con;
                 }
+            } else {
+                let idx = kept_list.len();
+                kept_list.push(con);
+                kept_map.insert(key_buf.clone(), idx);
             }
         }
-        let mut equation: Option<(Con, Con)> = None;
-        for (key, con) in &kept {
-            let opposite: Vec<(usize, i128)> = key.iter().map(|(v, k)| (*v, -k)).collect();
-            if let Some(other) = kept.get(&opposite) {
+        let mut equation: Option<(usize, usize)> = None;
+        let mut equation_min: Option<i128> = None;
+        for (idx, con) in kept_list.iter().enumerate() {
+            opp_buf.clear();
+            opp_buf.extend(con.co.iter().map(|(&v, &k)| (v, -k)));
+            if let Some(&other_idx) = kept_map.get(&opp_buf) {
+                if other_idx < idx {
+                    continue;
+                }
+                let other = &kept_list[other_idx];
                 match add(con.c, other.c)? {
                     s if s < 0 => return Ok(false),
                     0 => {
-                        let smallest = |c: &Con| c.co.values().map(|k| k.abs()).min();
-                        if equation
-                            .as_ref()
-                            .is_none_or(|(e, _)| smallest(con) < smallest(e))
-                        {
-                            equation = Some((con.clone(), other.clone()));
+                        let smallest = con.co.values().map(|k| k.abs()).min();
+                        if equation_min.is_none() || smallest < equation_min {
+                            equation_min = smallest;
+                            equation = Some((idx, other_idx));
                         }
                     }
                     _ => {}
                 }
             }
         }
-        cs = kept.into_values().collect();
-        if let Some((eq_pos, eq_neg)) = equation {
+        cs = kept_list;
+        if let Some((i_pos, i_neg)) = equation {
+            let eq_pos = cs[i_pos].clone();
+            let eq_neg = cs[i_neg].clone();
             let mut max_v = cs
                 .iter()
                 .chain([&eq_pos])

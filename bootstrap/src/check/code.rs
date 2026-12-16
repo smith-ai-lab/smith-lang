@@ -1,7 +1,7 @@
 //! Functions over code: `Code[T]`, `code { ... }` expressions and patterns,
 //! `run(...)` splices, and compile-time evaluation and splicing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::*;
@@ -18,8 +18,8 @@ const MADE_CODE: usize = 1 << 26;
 
 /// Collects `"Code"` and every `type` alias in `file` that transitively resolves
 /// to `"Code"`.
-fn code_type_names(file: &File) -> HashSet<&str> {
-    let mut names: HashSet<&str> = HashSet::new();
+pub(super) fn code_type_names(file: &File) -> Set<&str> {
+    let mut names: Set<&str> = Set::default();
     names.insert("Code");
     loop {
         let before = names.len();
@@ -35,11 +35,6 @@ fn code_type_names(file: &File) -> HashSet<&str> {
         }
     }
     names
-}
-
-/// Whether `name` is `"Code"` or a type alias resolving to `"Code"` in `file`.
-pub(super) fn is_code_type_name(file: &File, name: &str) -> bool {
-    name == "Code" || code_type_names(file).contains(name)
 }
 
 /// Whether any function in `file` takes or returns `Code[...]` (directly or

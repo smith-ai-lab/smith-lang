@@ -168,3 +168,42 @@ Measured on 2026-12-14 on the same machine (Linux 6.18.57 `x86_64`, 2 vCPUs `Int
 | `pc_settle` | `smith_cpu` | 0.560 | - | 1.25 MB (1,280 KB) | 80,686 B |
 | `pc_settle` | `c_o3` | 0.132 | - | 768 KB | 20,520 B |
 
+## Profile of multi-module `Code[T]` checking (`examples/continual_world`)
+
+Measured on 2026-12-16 on Linux 6.18.57 (`x86_64`), 2 vCPUs (`Intel(R) Xeon(R) CPU @ 2.30GHz`), 7.8 GiB RAM, with `smith --timings check` and `valgrind --tool=callgrind` on `examples/continual_world`.
+
+### Stage timings (`smith --timings check`)
+
+| Stage | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| `read` | 0.17 ms | 0.15 ms | - |
+| `lex` | 0.47 ms | 0.54 ms | - |
+| `prepare` | 56.11 ms | 56.04 ms | - |
+| `parse` | 6.59 ms | 6.65 ms | - |
+| `check` | 5,716.83 ms | 2,634.88 ms | 2.17× faster |
+| `total` | 5,783.38 ms | 2,701.59 ms | 2.14× faster |
+
+Cold-cache (`SMITH_NO_CACHE=1`) total moved from 5,766.55 ms to 2,816.39 ms (2.05× faster).
+
+### Instruction breakdown (`callgrind`)
+
+| Category / Function | Before (Ir) | Before Share | After (Ir) | After Share |
+| --- | ---: | ---: | ---: | ---: |
+| **Total (`smith check`)** | **24,658,550,459** | **100.0%** | **9,262,661,172** | **100.0%** (2.66× fewer) |
+| `values::run` → `check_reading` (6 rounds) | 23,777,080,445 | 96.4% | 8,378,124,595 | 90.5% |
+| `Checker::body` (3,197 calls) | 19,867,601,071 | 80.6% | 4,642,416,723 | 50.1% |
+| └ `arith::proves` (via `would_fit`) | 13,784,872,660 | 55.9% | 1,480,413,398 | 16.0% |
+| &nbsp;&nbsp;└ `arith::feasible_with_arena` | 13,455,253,465 | 54.6% | 860,054,885 | 9.3% |
+| └ `ownership::check` (`holds_handle` + walk) | 3,237,179,508 | 13.1% | 399,277,310 | 4.3% |
+| `reach` (42 calls) | 698,016,378 | 2.8% | 696,308,510 | 7.5% |
+| `finish_check_file` (1 call) | 709,160,153 | 2.9% | 693,167,118 | 7.5% |
+| `code::evaluate_calls` (3 splice rounds) | 294,207,241 | 1.2% | 294,293,889 | 3.2% |
+| `build_defs` (10 calls) | 268,537,671 | 1.1% | 267,630,601 | 2.9% |
+
+### Three largest causes
+
+1. **Redundant `arith::proves` / `feasible_with_arena` work in `would_fit` (13.78B Ir, 55.9%)**: 1,589 calls to `would_fit` → `arith::proves` ran 4.85M `BTreeMap<Vec<(usize, i128)>, Con>::insert` calls, 5.79M `__umodti3` GCD calls, and 4.73M heap allocations because `feasible_prove` solved all unrelated background constraints together and rebuilt a `BTreeMap` with freshly allocated `Vec` keys and opposites on every elimination iteration. Decomposing `feasible_prove` by connected components (checking the negated goal's component first), replacing `BTreeMap` with `crate::hash::Map` + reused key/opposite buffers, and short-circuiting unit GCDs cut `feasible_with_arena` by 15.6× (and `arith::proves` by 9.3×).
+2. **Repeated full checks across 6 `values::run` template-expansion rounds (23.78B Ir, 96.4% total; ~5/6 discarded)**: `values::run` ran `check_reading` 6 times to resolve omitted `[n: Nat]` / `[n: Pos]` arguments across modules, running full ownership and proof verification on all ~530 reached bodies even after `values::say` had already marked the round as needing a retry. Exposing `values::grew()` lets `Defs::skip_proofs` and `Checker::body` skip discarded proof and ownership work once a round has already grown.
+3. **Uncached `ownership::holds_handle` walks (3.24B Ir, 13.1%) and `code::is_code_type_name` struct scans (160M Ir)**: `holds_handle` recursively substituted and cloned every field of deeply nested structs even when a program imported zero handle/file types (`defs.handles.is_empty() && defs.files.is_empty()`), and `is_code_type_name` rebuilt a `HashSet` over all `file.structs` on every type check before checking `t.args.len() == 1`. Fast-pathing `holds_handle` and caching `code_type_names` in `Defs` eliminated both hotspots.
+
+
