@@ -210,6 +210,12 @@ pub(crate) fn active() -> bool {
     STATE.with(|s| !s.borrow().files.is_empty())
 }
 
+/// Whether the current `values::run` round has already discovered a new copy,
+/// meaning this round's check result will be discarded and re-run.
+pub(crate) fn grew() -> bool {
+    STATE.with(|s| s.borrow().grew)
+}
+
 /// The name of the copy of an item for these numbers.
 fn copy_name(template: &str, numbers: &[u64]) -> String {
     let numbers: Vec<String> = numbers.iter().map(u64::to_string).collect();

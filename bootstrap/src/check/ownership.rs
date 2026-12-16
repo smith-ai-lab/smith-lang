@@ -454,21 +454,55 @@ fn handle_effects(defs: &Defs, ty: &Ty) -> Vec<&'static str> {
 /// Whether a value of the type holds a handle of `net`, which a type parameter
 /// does not say.
 fn holds_handle(defs: &Defs, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
-    let parts: Vec<Ty> = match ty {
+    if defs.handles.is_empty() && defs.files.is_empty() {
+        return false;
+    }
+    match ty {
         Ty::Struct(s, _) if defs.handles.iter().any(|(h, _)| h == s) => return true,
         Ty::Struct(s, _) if defs.files.iter().any(|(h, _)| h == s) => return true,
+        Ty::Struct(s, args) if args.is_empty() => {
+            if seen.contains(ty) {
+                return false;
+            }
+            seen.push(ty.clone());
+            let any = defs.fields[*s].iter().any(|t| holds_handle(defs, t, seen));
+            seen.pop();
+            return any;
+        }
+        Ty::Enum(e, args) if args.is_empty() => {
+            if seen.contains(ty) {
+                return false;
+            }
+            seen.push(ty.clone());
+            let any = defs.cases[*e]
+                .iter()
+                .flatten()
+                .any(|t| holds_handle(defs, t, seen));
+            seen.pop();
+            return any;
+        }
+        Ty::Tuple(items) | Ty::List(items) | Ty::Array(items, _) | Ty::Matrix(items, _) => {
+            if seen.contains(ty) {
+                return false;
+            }
+            seen.push(ty.clone());
+            let any = items.iter().any(|t| holds_handle(defs, t, seen));
+            seen.pop();
+            return any;
+        }
+        Ty::Struct(..) | Ty::Enum(..) => {}
+        _ => return false,
+    }
+    if seen.contains(ty) {
+        return false;
+    }
+    let parts: Vec<Ty> = match ty {
         Ty::Struct(s, args) => defs.fields[*s].iter().map(|t| t.subst(args)).collect(),
         Ty::Enum(e, args) => (defs.cases[*e].iter().flatten())
             .map(|t| t.subst(args))
             .collect(),
-        Ty::Tuple(items) | Ty::List(items) | Ty::Array(items, _) | Ty::Matrix(items, _) => {
-            items.clone()
-        }
-        _ => return false,
+        _ => unreachable!("matched"),
     };
-    if seen.contains(ty) {
-        return false;
-    }
     seen.push(ty.clone());
     let any = parts.iter().any(|t| holds_handle(defs, t, seen));
     seen.pop();

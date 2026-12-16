@@ -1768,6 +1768,8 @@ struct Defs<'a> {
     /// Whether the file has an alias, so that an error says a type as it is
     /// written where it is.
     has_alias: bool,
+    /// `"Code"` and any `type` alias transitively resolving to `"Code"` in `file`.
+    code_type_names: Set<&'a str>,
     /// The type a place needs and how the place writes it, while that place is
     /// checked, so that an error says the type as it is written there.
     written_here: RefCell<Option<(Ty, String)>>,
@@ -1944,6 +1946,9 @@ impl<'a> Defs<'a> {
     /// verified body of a cache-hit user module.
     #[inline]
     pub(super) fn skip_proofs(&self, pos: Pos) -> bool {
+        if crate::values::grew() {
+            return true;
+        }
         if of_std(pos) && self.skip_std_proofs.contains(&module_of(pos)) {
             return true;
         }
@@ -1954,6 +1959,11 @@ impl<'a> Defs<'a> {
             return true;
         }
         false
+    }
+
+    #[inline]
+    fn is_code_type_name(&self, name: &str) -> bool {
+        name == "Code" || self.code_type_names.contains(name)
     }
 
     /// The function the name written at `pos` is: what the module that wrote
@@ -4751,6 +4761,7 @@ fn build_defs<'a>(
         vector_structs: HashMap::new(),
         default_depth: Cell::new(0),
         has_alias: file.structs.iter().any(|s| s.alias.is_some()),
+        code_type_names: code::code_type_names(file),
         written_here: RefCell::new(None),
         spelled: Cell::new(Spelled::default()),
         refused: (file.functions.iter())
@@ -10660,7 +10671,7 @@ impl<'a> Checker<'a> {
     /// Reports the first function type in a type, which only a parameter's
     /// type (or the inner type of `Code[...]`) may be.
     fn no_function(&mut self, t: &Type) -> bool {
-        if code::is_code_type_name(self.defs.file, &t.name) && t.args.len() == 1 {
+        if t.args.len() == 1 && self.defs.is_code_type_name(&t.name) {
             self.passed(&t.args[0]);
             return true;
         }
@@ -10682,7 +10693,7 @@ impl<'a> Checker<'a> {
     }
 
     fn passed(&mut self, t: &Type) {
-        if code::is_code_type_name(self.defs.file, &t.name) && t.args.len() == 1 {
+        if t.args.len() == 1 && self.defs.is_code_type_name(&t.name) {
             self.passed(&t.args[0]);
             return;
         }
@@ -11237,7 +11248,7 @@ impl<'a> Checker<'a> {
         }
         self.look_twice(template);
         self.infer_on = false;
-        if self.errors.len() == errors {
+        if self.errors.len() == errors && !crate::values::grew() {
             let view = self.defs.view(template);
             let scope = self.extended.get(&addr(view.f)).unwrap_or(view.scope);
             let unmarked = ownership::check(
