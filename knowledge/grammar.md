@@ -97,7 +97,7 @@ impl_def   = "impl" [ generics ] IDENT "[" type { "," type } "]" { "requires" ex
 derive     = "derive" IDENT "for" IDENT ;
 without    = "without" IDENT "for" IDENT ;
 use        = "use" IDENT { "." IDENT } [ "as" IDENT ]
-             [ "(" use_name { "," use_name } [ "," ] ")" ] ;   (* `as` after the path is not combined with a list; the list holds names of a module or submodules of a prefix *)
+             [ "(" use_name { "," use_name } [ "," ] ")" ] ;   (* `as` after a module path may be combined with a list of names of that module; a prefix group takes no `as` before `(` *)
 use_name   = IDENT [ "as" IDENT ] ;
 
 block      = "{" { stmt } "}" ;

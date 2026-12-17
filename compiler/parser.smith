@@ -57,8 +57,7 @@ fn is_eof(t: Tok) -> bool {
 // 1 the name of a module        2 a name after `.`
 // 3 a name for the module       4 a name to import or `)`
 // 5 the name to give it         6 `,` or `)`
-// 7 a line break                8 a list of names after a module's `as`,
-//   which is not supported yet  9 `use` after another item
+// 7 a line break                9 `use` after another item
 struct ParseError {
   pos: Pos
   wanted: u64
@@ -201,13 +200,6 @@ fn continues_item(t: Tok) -> bool {
 
 // ---- use ----
 
-fn has_name(alias: Option[Name]) -> bool {
-  match alias {
-    .some(n) { true }
-    .none { false }
-  }
-}
-
 // What follows a name in a list: `as` and the name it gives.
 struct Aliased {
   at: Cursor
@@ -280,9 +272,6 @@ fn use_line(c: take Cursor) -> Result[UseLine, Failed] <Alloc> {
   renamed = try alias_after(take at, 3)
   at = renamed.at
   listed = is_punct(tok(at), p_lparen())
-  if listed and has_name(renamed.alias) {
-    return .err(fail(take at, 8))
-  }
   mut names: List[Listed] = []
   if listed {
     inside = try listed_names(take at)

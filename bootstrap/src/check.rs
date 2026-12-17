@@ -584,13 +584,13 @@ fn cached_std_module(std_idx: usize) -> Option<&'static CachedStdModule> {
                         .map(|(s, _)| s.as_str())
                         .collect::<Vec<_>>()
                         .join(".");
-                    if u.names.is_empty() {
+                    if !u.listed {
                         let alias = u.alias.as_ref().map_or_else(
                             || u.module.last().map(|(s, _)| s.clone()).unwrap_or_default(),
                             |(a, _)| a.clone(),
                         );
                         aliases.push((alias, mod_name));
-                    } else if mod_name == "std" {
+                    } else if mod_name == "std" && u.alias.is_none() {
                         for listed in &u.names {
                             let alias = listed
                                 .alias
@@ -599,6 +599,9 @@ fn cached_std_module(std_idx: usize) -> Option<&'static CachedStdModule> {
                             aliases.push((alias, format!("std.{}", listed.name)));
                         }
                     } else {
+                        if let Some((alias, _)) = &u.alias {
+                            aliases.push((alias.clone(), mod_name.clone()));
+                        }
                         let resolved = if u.module.len() == 1 {
                             aliases
                                 .iter()
@@ -7137,6 +7140,13 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
             let parts: Vec<&str> = u.module.iter().map(|(n, _)| n.as_str()).collect();
             let raw_module = parts.join(".");
             let at = u.module[0].1;
+            if u.listed && u.names.is_empty() {
+                self.errors.push(
+                    Error::new(at, format!("`use` of `{raw_module}` lists no names"))
+                        .with_fix("list the names to import, or remove `()`"),
+                );
+                continue;
+            }
             let qualifier_imports = if !u.listed {
                 let (called, pos) = u.called();
                 Some(vec![(raw_module.clone(), at, called, pos, None)])
@@ -7178,6 +7188,20 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
                     }
                     None
                 } else if self.library.is_module_group(&raw_module, &item_names) {
+                    if let Some((alias, alias_pos)) = &u.alias {
+                        self.errors.push(
+                            Error::new(
+                                *alias_pos,
+                                format!(
+                                    "`{raw_module}` is a module prefix, not a module, so it cannot be given `as {alias}`"
+                                ),
+                            )
+                            .with_fix(format!(
+                                "remove `as {alias}`, or write `as` on each module inside `(...)`"
+                            )),
+                        );
+                        continue;
+                    }
                     Some(
                         u.names
                             .iter()
@@ -7279,6 +7303,55 @@ impl<'l, 'a, 'm> Resolver<'l, 'a, 'm> {
                 };
                 (raw_module, slot)
             };
+            if let Some((called, pos)) = &u.alias {
+                if qualified_modules.contains(&module) {
+                    self.errors.push(
+                        Error::new(
+                            at,
+                            format!("`{module}` is already imported by an earlier `use`"),
+                        )
+                        .with_fix(format!("remove `as {called}` from this `use`")),
+                    );
+                } else {
+                    qualified_modules.push(module.clone());
+                    let error = if let Some((_, other, _)) =
+                        named.iter().find(|(n, ..)| n == called)
+                    {
+                        Some(
+                            Error::new(
+                                *pos,
+                                format!(
+                                    "`{module}` and `{other}` are both `{called}`: a name means one thing"
+                                ),
+                            )
+                            .with_fix(format!("write another name after `as` for `{module}`")),
+                        )
+                    } else {
+                        self.clash(called, *pos, defined, &taken, "a module")
+                    };
+                    match error {
+                        Some(error) => self.errors.push(error),
+                        None => {
+                            named.push((called.clone(), module.clone(), slot));
+                            if let Reader::Module(of) = reader {
+                                self.read[of].aliases.push((called.clone(), slot));
+                            }
+                            let divided = matches!(
+                                reader,
+                                Reader::Module(of) if self.read[of].skip_unused_imports()
+                            );
+                            if !divided && !qualified.iter().any(|q| q.written.0 == *called) {
+                                pending_qualifier_warnings.push((
+                                    called.clone(),
+                                    module.clone(),
+                                    *pos,
+                                    format!("remove `as {called}` from the `use`"),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             if listed_modules.contains(&module) {
                 self.errors.push(
                     Error::new(

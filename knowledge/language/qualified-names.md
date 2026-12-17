@@ -6,7 +6,7 @@ status: partial
 built:
   - "`use a.b`, which brings in the module of a project or of the library itself under its last segment, and `use a.b as c`, which brings it in as `c`, so that `b.name(x)` or `c.name(x)` calls a name of the module that the module writes with `pub`, a function or the construction of a struct, with the module's own names, as in the file that defines them, and an `impl` where it was; nothing is added to the executable by writing the module"
   - "an error at its place for a module whose last segment is the last segment of another imported without `as`, for a name of a module that the file defines, lists, or the prelude holds, for a name written with a module that is not imported, and for a name the module keeps private or does not have; and a warning from `smith check` for a module imported and never written before a name"
-  - "not `as` after a module together with a list"
+  - "combining `as` after a module with a selective name list (`use a.b as c (name)` and `use a.b as c (name as local)`), binding both `c` as the module qualifier and the listed names unqualified in one `use` line, with all collision and unused-import checks applying to both `c` and the listed names, while refusing `as` on a module prefix (`use std as s (...)`) and refusing an empty list `()`"
   - "a `pub` type of a module written with the module, as in `transaction.Transaction` or `anim.Frame`, wherever a type is written and in a `match` pattern of an enum's case (`b.T.case`), with the same errors at their places"
   - "grouped module imports `use parent (a, b)` (and `use parent (a as c, b)`) for `std` and for project folders whose prefix is not itself a module, identical to writing `use parent.a` and `use parent.b` on separate lines, with errors for a missing submodule, a module listed twice in a group, or a second qualifier import of the same module, and a warning from `smith check` at an unused module in the group"
   - "a module qualifier import (`use a.b` or `use a (b)`) alongside a name-list import (`use a.b (name)`) of the same module in one file, allowing both `b.other` and `name`"
@@ -108,7 +108,16 @@ Listing the same submodule twice in a group, as `use std (map, map)`, or importi
 
 ## A module and its names together
 
-A file may import a module as a qualifier and also list specific names from that same module on a second `use` line, writing either the full module path or the qualifier already imported above it.
+A file may bind a module qualifier and list specific names from that same module in a single `use` line by writing `as` before the list:
+
+```
+use std.sql as sql (Sql)
+use std.nn.attention as attn (Attention)
+```
+
+Here `sql` is the module qualifier (`sql.from(...)`) and `Sql` is in scope unqualified (`<Sql>`). Item aliases work inside the list as usual (`use std.sql as db (Sql, Error as DbError)`). `as` applies only to a module, not to a module prefix (`use std as s (sql, http)` is refused), and an empty list `()` is refused.
+
+A file may also import a module as a qualifier and list specific names from it on a second `use` line, writing either the full module path or the qualifier already imported above it.
 
 ```
 use std (map, text)
@@ -129,6 +138,8 @@ All `use` lines sit at the top of the file, at most one qualifier import and one
 | `use m (a as c)` | The name `a` of `m` is in this file as `c` |
 | `use a.b` | The module itself, as `b`, so `b.name` is a name of it |
 | `use a.b as c` | The module itself, as `c`, so `c.name` is a name of it |
+| `use a.b as c (name)` | Both the module itself as `c` (`c.other`) and `name` unqualified |
+| `use a.b as c (name as local)` | Both the module itself as `c` and `name` unqualified as `local` |
 | `use p (a, b)` | The submodules `p.a` and `p.b`, as `a` and `b` |
 | `use p (a as c, b)` | The submodule `p.a` as `c` and `p.b` as `b` |
 | `use a.b` and `use a.b (name)` | Both `b.other` and `name` are in this file |

@@ -520,8 +520,7 @@ fn native_files(name: &str) -> Vec<(&'static str, String)> {
 package = Package(name: "{name}")
 "#
     );
-    let main = r#"use std.gpu
-use gpu (Vec2, Vec3, Vec4, vec2, vec3, vec4)
+    let main = r#"use std.gpu as gpu (Vec2, Vec3, Vec4, vec2, vec3, vec4)
 use std.window
 
 pub struct Vertex {
