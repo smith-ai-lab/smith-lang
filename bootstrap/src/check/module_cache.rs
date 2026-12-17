@@ -240,6 +240,9 @@ fn direct_deps(uses: &[Use], library: &Library<'_>) -> Option<Vec<String>> {
             continue;
         }
         let item_names: Vec<&str> = u.names.iter().map(|n| n.name.as_str()).collect();
+        if u.names.is_empty() {
+            return None;
+        }
         let imported_qual = (u.module.len() == 1)
             .then(|| {
                 named
@@ -248,6 +251,16 @@ fn direct_deps(uses: &[Use], library: &Library<'_>) -> Option<Vec<String>> {
                     .map(|(_, target)| target.clone())
             })
             .flatten();
+        if let Some((alias, _)) = &u.alias {
+            if imported_qual.as_deref().is_some_and(|t| t != raw_module)
+                || library.is_module_group(&raw_module, &item_names)
+            {
+                return None;
+            }
+            deps.push(raw_module.clone());
+            named.push((alias.clone(), raw_module));
+            continue;
+        }
         if let Some(target) = &imported_qual
             && target != &raw_module
         {

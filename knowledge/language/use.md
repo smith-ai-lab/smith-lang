@@ -19,6 +19,7 @@ built:
   - "a function, struct, enum, trait, or `impl` of a module of the standard library whose source is Smith is compiled when a program reaches it, as one of the program's own file is, so the library can be written in Smith; the library's names that the compiler builds, as [the compiler's design](../compiler/modules.md) says, are still supplied by it and can be called directly or through their module qualifier"
   - "both a module import (`use a.b` or `use a (b)`) and a name-list `use a.b (name)` for the same module in one file, while two name-list `use` lines for the same module are still refused"
   - "importing names directly from an already-imported module qualifier (`use b (name)` after `use a.b` or `use a (b)`, or `use c (name)` after `use a.b as c`), with all `use` checks applying identically and ambiguity refused when a top-level project module or folder shares the qualifier's name"
+  - "combining a module qualifier alias with a selective name list in one `use` (`use a.b as c (name)` or `use a.b as c (name as local)`), binding both `c` as the module qualifier and the listed names unqualified, while refusing an empty list `()` and refusing `as` on a module prefix"
 ---
 
 # Importing with use
@@ -156,7 +157,7 @@ If `rollback` is never used in the file, `smith check` warns about it.
 
 ## Where `use` is written
 
-All `use` lines sit at the top of the file. Two names from one module are listed in one `use`, not written as two; a file may also import the same module as a qualifier and list names from either its full path or that qualifier on a later `use` line, as [Importing a module](qualified-names.md#a-module-and-its-names-together) shows.
+All `use` lines sit at the top of the file. Two names from one module are listed in one `use`, not written as two; a file may also bind a module qualifier and list specific names from it in one `use` (`use a.b as c (name)`), or across a qualifier `use` and a name-list `use`, as [Importing a module](qualified-names.md#a-module-and-its-names-together) shows.
 
 ```
 use db.transaction (Transaction, begin, commit)

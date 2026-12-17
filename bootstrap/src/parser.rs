@@ -105,11 +105,10 @@ pub struct Use {
     /// Where `use` is.
     pub pos: Pos,
     pub module: Vec<(String, Pos)>,
-    /// The name the module is imported as, when it is imported itself, and
-    /// where `as` gives another.
+    /// The name the module is imported as, when `as` gives one.
     pub alias: Option<(String, Pos)>,
     /// Whether the module's names are listed. A `use` with no list brings in
-    /// the module itself.
+    /// the module itself; a `use` with both `as` and a list brings in both.
     pub listed: bool,
     pub names: Vec<Listed>,
 }
@@ -934,6 +933,9 @@ fn parse_file(
                         let (name, _) = u.called();
                         let module: Vec<&str> = u.module.iter().map(|(n, _)| n.as_str()).collect();
                         p.modules.push((name.to_string(), module.join(".")));
+                    } else if let Some((alias, _)) = &u.alias {
+                        let module: Vec<&str> = u.module.iter().map(|(n, _)| n.as_str()).collect();
+                        p.modules.push((alias.clone(), module.join(".")));
                     } else {
                         let prefix: Vec<&str> = u.module.iter().map(|(n, _)| n.as_str()).collect();
                         let prefix = prefix.join(".");
@@ -1583,12 +1585,6 @@ impl Parser<'_> {
         }
         let mut names = Vec::new();
         let listed = self.tok() == &Tok::Punct("(");
-        if listed && alias.is_some() {
-            return Err(Error::unsupported(
-                self.pos(),
-                "a list of names after a module's `as`",
-            ));
-        }
         if listed {
             self.bump();
             loop {

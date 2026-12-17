@@ -232,7 +232,7 @@ pub fn read(source: &str) -> Result<Read, Vec<Error>> {
                 qualifiers.push((called.to_string(), module));
                 continue;
             }
-            if u.module.len() == 1 && u.module[0].0 == "std" {
+            if u.alias.is_none() && u.module.len() == 1 && u.module[0].0 == "std" {
                 for item in &u.names {
                     let called = item
                         .alias
@@ -250,6 +250,9 @@ pub fn read(source: &str) -> Result<Read, Vec<Error>> {
             } else {
                 module
             };
+            if let Some((alias, _)) = &u.alias {
+                qualifiers.push((alias.clone(), resolved.clone()));
+            }
             let listed: Vec<String> = u
                 .names
                 .iter()

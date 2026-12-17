@@ -1652,7 +1652,7 @@ fn take_imports(state: &mut State, file: usize, base: &[Token]) {
             }
             continue;
         }
-        if line.module == "std" {
+        if line.module == "std" && line.alias.is_none() {
             for (name, local, ..) in &line.names {
                 if let Some(&from) = state.modules.get(&format!("std.{name}")) {
                     qualifiers.insert(local.clone(), from);
@@ -1663,6 +1663,9 @@ fn take_imports(state: &mut State, file: usize, base: &[Token]) {
         let Some(&from) = state.modules.get(&line.module) else {
             continue;
         };
+        if let Some(qual) = line.alias {
+            qualifiers.insert(qual, from);
+        }
         for (name, local, ..) in &line.names {
             if state.files[from].templates.contains_key(name) {
                 taken.insert(local.clone(), (from, name.clone()));
@@ -1838,7 +1841,7 @@ pub(crate) fn run(
     };
     state.files.push(FileState::default());
     for line in use_lines(&base) {
-        if line.list.is_some() && line.module == "std" {
+        if line.list.is_some() && line.alias.is_none() && line.module == "std" {
             for (name, ..) in &line.names {
                 module_file(&mut state, library, &format!("std.{name}"));
             }

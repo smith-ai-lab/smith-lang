@@ -164,7 +164,7 @@ fn found(t: Tok) -> str <Alloc> {
 }
 
 fn show_error(e: ParseError) <Console, Alloc> {
-  if e.wanted == 8 or e.wanted == 9 {
+  if e.wanted == 9 {
     print("error {e.pos.line} {e.pos.col} {e.wanted} -")
   } else {
     print("error {e.pos.line} {e.pos.col} {e.wanted} {found(e.found)}")
@@ -282,7 +282,7 @@ fn use_lines(g: &mut Gen) -> Written {
     let mut w = Written::new();
     for _ in 0..1 + g.below(3) {
         let (line, col) = (w.line, w.col);
-        let form = g.below(5);
+        let form = g.below(6);
         let head_at = w.expected.len();
         w.put("use ");
         for k in 0..1 + g.below(3) {
@@ -298,9 +298,13 @@ fn use_lines(g: &mut Gen) -> Written {
                 w.put(" as ");
                 w.name("alias", module(g));
             }
-            2..=4 => {
+            2..=5 => {
+                if form == 5 {
+                    w.put(" as ");
+                    w.name("alias", module(g));
+                }
                 listed = 1;
-                w.put(if form == 3 { " (" } else { "(" });
+                w.put(if form == 3 || form == 5 { " (" } else { "(" });
                 let many = if form == 4 { 0 } else { 1 + g.below(3) };
                 for k in 0..many {
                     if k > 0 {
@@ -361,9 +365,6 @@ fn rust_error(e: &smith::diag::Error) -> Option<String> {
     let message = e.message.as_str();
     if message == "`use` comes before every other item of the file" {
         return Some(format!("{at} 9 -"));
-    }
-    if message == "a list of names after a module's `as` is not supported yet" {
-        return Some(format!("{at} 8 -"));
     }
     let (wanted, found) = message.strip_prefix("expected ")?.split_once(", found ")?;
     let wanted = match wanted {

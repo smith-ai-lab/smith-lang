@@ -50,6 +50,14 @@ pub const ONCE: &[Test] = &[
         "use_from_qualifier_refuses_ambiguity_and_mistakes",
         use_from_qualifier_refuses_ambiguity_and_mistakes,
     ),
+    (
+        "combined_use_alias_and_names_matches_separate_lines",
+        combined_use_alias_and_names_matches_separate_lines,
+    ),
+    (
+        "combined_use_mistakes_are_refused_at_their_place",
+        combined_use_mistakes_are_refused_at_their_place,
+    ),
 ];
 
 fn printed(program: &smith::scalar::Program) -> Vec<u8> {
@@ -953,3 +961,311 @@ fn main() <Console> {
     );
     assert_eq!(warnings.len(), 1, "expected only `std.map` warning, got {warnings:?}");
 }
+
+/// `use m as alias (a, b as c)` binds both the module qualifier `alias` and
+/// the selected unqualified names in one `use` statement, compiling to the
+/// exact same executable bytes as writing separate qualifier and name-list
+/// `use` lines for both standard-library and project modules, and preserving
+/// lazy module loading and unused-import warnings.
+fn combined_use_alias_and_names_matches_separate_lines() {
+    let target = any();
+
+    // 1. Standard library module with effect + qualified calls (`use std.sql as sql (Sql)`).
+    let sql_body = "\
+struct Item {
+  id: Int
+  name: str
+}
+
+fn items_table() -> sql.Table[Item] {
+  sql.table(\"items\")
+}
+
+fn count_items() -> Int <Sql, Alloc> {
+  _ = sql.insert(items_table(), Item(id: 1, name: \"a\"))
+  rows = sql.from(items_table()) |> sql.all() ?? []
+  rows.size
+}
+
+fn main() <Console, Alloc> {
+  with sql.memory()
+  n = count_items()
+  console.print(\"{n}\")
+}
+";
+    let sql_combined = format!(
+        "use std.console as console (Console)\nuse std.sql as sql (Sql)\n\n{sql_body}"
+    );
+    let sql_separate = format!(
+        "use std.console\nuse std.console (Console)\nuse std.sql\nuse std.sql (Sql)\n\n{sql_body}"
+    );
+    let warnings = check(sql_combined.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        warnings.is_empty(),
+        "expected no warnings for combined std.sql/std.console use, got {warnings:?}"
+    );
+    let prog = lower(sql_combined.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(printed(&prog), b"1\n");
+    let bytes_combined =
+        compile(sql_combined.as_bytes(), target).unwrap_or_else(|e| panic!("{e:?}"));
+    let bytes_separate =
+        compile(sql_separate.as_bytes(), target).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        bytes_combined, bytes_separate,
+        "combined `use std.sql as sql (Sql)` changed executable bytes"
+    );
+
+    // 2. Item aliases inside a combined `use` (`use std.text as txt (contains as has)`).
+    let aliased_combined = "\
+use std.console as con (Console as Con)
+use std.text as txt (contains as has)
+
+fn main() <Con, Alloc> {
+  s = txt.trim(\"  hello  \")
+  ok = has(s, \"ell\")
+  con.print(\"{s}:{ok}\")
+}
+";
+    let aliased_separate = "\
+use std.console as con
+use std.console (Console as Con)
+use std.text as txt
+use std.text (contains as has)
+
+fn main() <Con, Alloc> {
+  s = txt.trim(\"  hello  \")
+  ok = has(s, \"ell\")
+  con.print(\"{s}:{ok}\")
+}
+";
+    let prog = lower(aliased_combined.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(printed(&prog), b"hello:true\n");
+    let a = compile(aliased_combined.as_bytes(), target).unwrap_or_else(|e| panic!("{e:?}"));
+    let b = compile(aliased_separate.as_bytes(), target).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(a, b, "combined use with item aliases changed executable bytes");
+
+    // 3. Project module combined use (both in entry file and in a helper module) + lazy loading.
+    let tx_src = "use std.int (wrapping_add)\n\n\
+         pub struct Tx {\n  pub n: i32\n}\n\n\
+         pub fn begin(x: i32) -> Tx { Tx(n: wrapping_add(x, 10)) }\n\
+         pub fn finish(t: Tx) -> i32 { wrapping_add(t.n, 5) }\n";
+    let helper_src = "use db.transaction as tx (Tx, begin as start)\n\n\
+         pub fn run(x: i32) -> i32 {\n  \
+           t: Tx = start(x)\n  \
+           tx.finish(t)\n\
+         }\n";
+    let read_unused = std::cell::Cell::new(false);
+    let lookup = |name: &str| match name {
+        "db.transaction" => Some(tx_src.to_string()),
+        "helper" => Some(helper_src.to_string()),
+        "db.unused" => {
+            read_unused.set(true);
+            Some("this is not valid smith\n".to_string())
+        }
+        _ => None,
+    };
+    let project = Project {
+        files: &lookup,
+        entry: None,
+    };
+    let entry_combined = "\
+use std.console as c (Console)
+use db.transaction as tx (Tx)
+use helper (run)
+
+fn main() <Console, Alloc> {
+  t: Tx = tx.begin(1)
+  r = run(tx.finish(t))
+  c.print(\"{r}\")
+}
+";
+    let entry_separate = "\
+use std.console as c
+use std.console (Console)
+use db.transaction as tx
+use db.transaction (Tx)
+use helper (run)
+
+fn main() <Console, Alloc> {
+  t: Tx = tx.begin(1)
+  r = run(tx.finish(t))
+  c.print(\"{r}\")
+}
+";
+    let prog = lower_project(
+        entry_combined.as_bytes(),
+        &[("db.transaction", tx_src), ("helper", helper_src)],
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(printed(&prog), b"31\n");
+    let bc = compile_project_timed(
+        entry_combined.as_bytes(),
+        &project,
+        target,
+        &mut Timings::new(),
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(!read_unused.get(), "unused sibling module must not be read");
+    let bs = compile_project_timed(
+        entry_separate.as_bytes(),
+        &project,
+        target,
+        &mut Timings::new(),
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(bc, bs, "project combined use changed executable bytes");
+
+    // 4. Unused qualifier warning vs unused item warning in a combined `use`.
+    let unused_qual = "\
+use std.console as con (Console, print)
+
+fn main() <Console> {
+  print(\"hi\")
+}
+";
+    let warnings = check(unused_qual.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let con_at = pos_after(&unused_qual[..unused_qual.find("as con").unwrap() + 3]);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.pos == con_at && w.message.contains("std.console")),
+        "expected unused qualifier warning at `con`, got {warnings:?}"
+    );
+    assert_eq!(warnings.len(), 1, "expected only qualifier warning, got {warnings:?}");
+
+    let unused_item = "\
+use std.text as txt (contains)
+
+fn main() {
+  _ = txt.trim(\"hi\")
+}
+";
+    let warnings = check(unused_item.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
+    let contains_at = pos_after(&unused_item[..unused_item.find("contains").unwrap()]);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.pos == contains_at && w.message.contains("contains")),
+        "expected unused item warning at `contains`, got {warnings:?}"
+    );
+    assert_eq!(warnings.len(), 1, "expected only item warning, got {warnings:?}");
+}
+
+/// Invalid combined `use` statements (duplicate qualifier, alias colliding with
+/// an imported item, empty list, missing item, `as` on a module prefix) are
+/// refused with clear diagnostics at their places.
+fn combined_use_mistakes_are_refused_at_their_place() {
+    // 1. Duplicate qualifier name: `use std.sql as s (Sql)` + `use std.http as s`.
+    let dup_qual = "\
+use std.sql as s (Sql)
+use std.http as s
+
+fn main() {}
+";
+    let at = pos_after(&dup_qual[..dup_qual.rfind("as s").unwrap() + 3]);
+    let errors = check(dup_qual.as_bytes()).expect_err("duplicate qualifier must be refused");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.pos == at && e.message.contains("std.http") && e.message.contains("std.sql")),
+        "expected duplicate qualifier error at {at:?}, got {errors:?}"
+    );
+
+    // 2. Duplicate qualifier name in reverse order: `use std.http as s` + `use std.sql as s (Sql)`.
+    let dup_qual_rev = "\
+use std.http as s
+use std.sql as s (Sql)
+
+fn main() {}
+";
+    let at = pos_after(&dup_qual_rev[..dup_qual_rev.rfind("as s").unwrap() + 3]);
+    let errors = check(dup_qual_rev.as_bytes()).expect_err("duplicate qualifier must be refused");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.pos == at && e.message.contains("std.sql") && e.message.contains("std.http")),
+        "expected duplicate qualifier error at {at:?}, got {errors:?}"
+    );
+
+    // 3. Alias colliding with an imported item in the same `use`: `use std.sql as Sql (Sql)`.
+    let self_clash = "\
+use std.sql as Sql (Sql)
+
+fn main() {}
+";
+    let at = pos_after(&self_clash[..self_clash.rfind("Sql").unwrap()]);
+    let errors = check(self_clash.as_bytes()).expect_err("alias/item collision must be refused");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.pos == at && e.message.contains("Sql") && e.message.contains("std.sql")),
+        "expected alias/item collision error at {at:?}, got {errors:?}"
+    );
+
+    // 4. Empty list: `use std.sql as sql ()` and `use std.sql ()`.
+    for src in [
+        "use std.sql as sql ()\n\nfn main() {}\n",
+        "use std.sql ()\n\nfn main() {}\n",
+    ] {
+        let errors = check(src.as_bytes()).expect_err("empty use list must be refused");
+        assert!(
+            errors.iter().any(|e| e.message.contains("std.sql")),
+            "expected empty list error mentioning `std.sql` on {src:?}, got {errors:?}"
+        );
+    }
+
+    // 5. Non-existent item in list: `use std.sql as sql (Nope)`.
+    let missing = "\
+use std.sql as sql (Nope)
+
+fn main() {}
+";
+    let at = pos_after(&missing[..missing.find("Nope").unwrap()]);
+    let errors = check(missing.as_bytes()).expect_err("missing item must be refused");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.pos == at && e.message.contains("Nope")),
+        "expected missing item error at {at:?}, got {errors:?}"
+    );
+
+    // 6. Submodule prefix list with `as`: `use std as s (sql, http)` and project folder prefix.
+    let std_prefix = "\
+use std as s (sql, http)
+
+fn main() {}
+";
+    let at = pos_after(&std_prefix[..std_prefix.find("as s").unwrap() + 3]);
+    let errors = check(std_prefix.as_bytes()).expect_err("`as` on `std` prefix must be refused");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.pos == at && e.message.contains("std") && e.message.contains("prefix")),
+        "expected prefix error at {at:?}, got {errors:?}"
+    );
+
+    let folder_lookup = |name: &str| match name {
+        "db.rows" | "db.tx" => Some("pub fn ok() -> i32 { 1 }\n".to_string()),
+        _ => None,
+    };
+    let folder_project = Project {
+        files: &folder_lookup,
+        entry: None,
+    };
+    let folder_prefix = "\
+use db as d (rows, tx)
+
+fn main() {}
+";
+    let at = pos_after(&folder_prefix[..folder_prefix.find("as d").unwrap() + 3]);
+    let errors =
+        check_project_timed(folder_prefix.as_bytes(), &folder_project, &mut Timings::new())
+            .expect_err("`as` on folder prefix must be refused");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.pos == at && e.message.contains("db") && e.message.contains("prefix")),
+        "expected folder prefix error at {at:?}, got {errors:?}"
+    );
+}
+

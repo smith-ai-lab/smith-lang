@@ -175,7 +175,7 @@ fn resolved_uses(file: &parser::File) -> Vec<(String, &[parser::Listed])> {
         if !u.listed {
             let (called, _) = u.called();
             qualifiers.push((called.to_string(), module));
-        } else if u.module.len() == 1 && u.module[0].0 == "std" {
+        } else if u.alias.is_none() && u.module.len() == 1 && u.module[0].0 == "std" {
             for item in &u.names {
                 let called = item
                     .alias
@@ -192,6 +192,9 @@ fn resolved_uses(file: &parser::File) -> Vec<(String, &[parser::Listed])> {
             } else {
                 module
             };
+            if let Some((alias, _)) = &u.alias {
+                qualifiers.push((alias.clone(), resolved.clone()));
+            }
             out.push((resolved, u.names.as_slice()));
         }
     }
