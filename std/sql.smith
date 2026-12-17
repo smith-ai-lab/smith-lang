@@ -154,6 +154,12 @@ pub struct SelectPlan {
   pub limit: Option[Nat]
 }
 
+pub struct MaxPlan {
+  pub table: str
+  pub column: str
+  pub filters: List[Expr]
+}
+
 pub struct InsertPlan {
   pub table: str
   pub row: RowData
@@ -166,6 +172,7 @@ pub struct DeletePlan {
 
 pub enum Statement {
   select: SelectPlan
+  max: MaxPlan
   insert: InsertPlan
   delete: DeletePlan
   fragment: Fragment
@@ -309,6 +316,36 @@ pub fn one[Row](q: Query[Row]) -> Result[Row, Error] <Sql, Alloc>
   } else {
     decode_row(rows[0])
   }
+}
+
+// Compute the maximum non-null value of a projected column across matching rows.
+// Returns `.ok(.none)` when no rows match (or all values are null), and
+// `.ok(.some(value))` otherwise.
+pub fn max[Row: Discard, K](
+  q: Code[Query[Row]],
+  key: Code[fn(Row) -> K],
+) -> Code[Result[Option[K], Error]]
+  requires Deserialize[K]
+  requires Discard[K]
+{
+  if __code_kind(key) != "fn" {
+    return __code_error("`sql.max` requires a column projection lambda written inline as `\{ u -> u.field \}`")
+  }
+  params = __code_fn_params(key)
+  if params.size != 1 {
+    return __code_error("`sql.max` projection lambda must take exactly one row parameter")
+  }
+  (param_name, _) = params[0]
+  body = __code_fn_body(key)
+  if __code_kind(body) != "field" {
+    return __code_error("`sql.max` requires a single column projection `\{ u -> u.field \}`")
+  }
+  args = __code_args(body)
+  if args.size != 1 or __code_kind(args[0]) != "name" or __code_label(args[0]) != param_name {
+    return __code_error("`sql.max` requires a single column projection `\{ u -> u.field \}`")
+  }
+  col_name: Code[str] = __code_cast(__code_label(body))
+  code { max_ast(run(q), run(col_name), run(key)) }
 }
 
 pub fn insert[Row: Serialize](t: Table[Row], row: Row) -> Result[(), Error] <Sql, Alloc> {
@@ -573,6 +610,41 @@ fn order_by_ast[Row](q: Query[Row], direction: Direction, column: str) -> Query[
     limit: q.limit,
     marker: .none,
   )
+}
+
+fn decode_scalar[K](col: ColumnValue) -> Result[K, Error] <Alloc>
+  requires Deserialize[K]
+  requires Discard[K]
+{
+  mut cols: List[ColumnValue] = []
+  push(mut cols, col)
+  mut r = RowReader(columns: cols, next: 1, current: 0, has_current: true)
+  res: Result[K, ReadError] = read(mut r)
+  match res {
+    .ok(v) { .ok(take v) }
+    .err(e) { .err(.decode(e.path)) }
+  }
+}
+
+fn max_ast[Row, K](q: Query[Row], column: str, _key: fn(Row) -> K) -> Result[Option[K], Error] <Sql, Alloc>
+  requires Deserialize[K]
+  requires Discard[K]
+{
+  rows = try query(.max(MaxPlan(table: q.table, column: column, filters: clone_exprs(q.filters))))
+  if rows.size == 0 {
+    return .ok(.none)
+  }
+  cols = rows[0].columns
+  if cols.size == 0 {
+    return .ok(.none)
+  }
+  match cols[0].value {
+    .null { .ok(.none) }
+    _ {
+      v: K = try decode_scalar(cols[0])
+      .ok(.some(take v))
+    }
+  }
 }
 
 fn col_expr(name: str) -> Expr {
@@ -1122,6 +1194,13 @@ pub fn render_statement(dialect: Dialect, stmt: Statement) -> Rendered <Alloc> {
         .some(n) { append(mut r.buf, " LIMIT {n}") }
         .none {}
       }
+    }
+    .max(plan) {
+      append(mut r.buf, "SELECT MAX(")
+      append_ident(mut r, plan.column)
+      append(mut r.buf, ") FROM ")
+      append_ident(mut r, plan.table)
+      render_filters(mut r, plan.filters)
     }
     .insert(plan) {
       append(mut r.buf, "INSERT INTO ")
@@ -1728,6 +1807,36 @@ fn engine_query(state: DbState, stmt: Statement) -> Result[List[RowData], Error]
               .ok(limited)
             }
           }
+        }
+      }
+    }
+    .max(plan) {
+      match find_table(state.tables, plan.table) {
+        .none {
+          .ok([RowData(columns: [ColumnValue(name: "max", value: .null)])])
+        }
+        .some(idx) {
+          if idx >= state.tables.size {
+            return .ok([RowData(columns: [ColumnValue(name: "max", value: .null)])])
+          }
+          source = state.tables[idx].rows
+          mut best: Value = .null
+          mut has_best = false
+          loop i in 0..source.size {
+            if matches_all(source[i], plan.filters) {
+              v = lookup_column(source[i], plan.column)
+              match v {
+                .null {}
+                _ {
+                  if not has_best or compare_values(v, best) == .greater {
+                    best = v
+                    has_best = true
+                  }
+                }
+              }
+            }
+          }
+          .ok([RowData(columns: [ColumnValue(name: "max", value: best)])])
         }
       }
     }

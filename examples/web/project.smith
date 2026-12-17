@@ -2,9 +2,10 @@ use main
 use std.fs (Fs)
 use std.net (Net)
 use std.project (Package)
+use std.sql
 
 package = Package(name: "web")
 
-pub fn serve(port: 1..65536 = 8080) <Fs, Net, Alloc, Diverge> {
+pub fn serve(port: 1..65536 = 8080) -> Result[(), sql.Error] <Fs, Net, Alloc, Diverge> {
   main.serve(port)
 }
