@@ -338,7 +338,7 @@ fn main() <Fs, Net, Alloc, Diverge> {{
 }}
 "#
     );
-    let test = r#"use main (Note, app)
+    let test = r##"use main (Note, app)
 use std.deserialize (ReadError)
 use std.http (body_text, dispatch, status_of)
 use std.json (from_json)
@@ -346,10 +346,16 @@ use std.sql
 use std.test (Failed, expect, expect_ok)
 use std.text (contains)
 
+fn with_meta(prefix: str) -> str <Alloc> {
+  meta = #""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#
+  close = #"}}"#
+  "{prefix}{meta}{close}"
+}
+
 fn test_web_html_json_sql_and_mcp() -> Result[(), Failed] <Alloc> {
   sql.memory {
     // 1. Create a note via JSON POST /api/notes
-    created_resp = dispatch(.post, "/api/notes", body: "\{\"title\":\"Hello\",\"body\":\"From Smith <3\"\}") { app() }
+    created_resp = dispatch(.post, "/api/notes", body: #"{"title":"Hello","body":"From Smith <3"}"#) { app() }
     try expect { status_of(created_resp) == 200 }
     parsed: Result[Note, ReadError] = from_json(body_text(created_resp))
     created = try expect_ok(parsed)
@@ -359,7 +365,7 @@ fn test_web_html_json_sql_and_mcp() -> Result[(), Failed] <Alloc> {
     // 2. Fetch the note via JSON GET /api/notes/1
     get_resp = dispatch(.get, "/api/notes/1") { app() }
     try expect { status_of(get_resp) == 200 }
-    try expect { contains(body_text(get_resp), "\"title\":\"Hello\"") }
+    try expect { contains(body_text(get_resp), #""title":"Hello""#) }
 
     // 3. Missing note returns 404
     miss_resp = dispatch(.get, "/api/notes/99") { app() }
@@ -373,22 +379,21 @@ fn test_web_html_json_sql_and_mcp() -> Result[(), Failed] <Alloc> {
     try expect { contains(html_body, "From Smith &lt;3") }
 
     // 5. MCP tools/list exposes the SQL-backed tools
-    meta = "\"_meta\":\{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":\{\}\}"
     list_resp = dispatch(
       .post,
       "/mcp",
-      body: "\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":\{{meta}\}\}",
+      body: with_meta(#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"#),
     ) { app() }
     try expect { status_of(list_resp) == 200 }
     list_body = body_text(list_resp)
-    try expect { contains(list_body, "\"name\":\"add_note\"") }
-    try expect { contains(list_body, "\"name\":\"list_notes\"") }
+    try expect { contains(list_body, #""name":"add_note""#) }
+    try expect { contains(list_body, #""name":"list_notes""#) }
 
     // 6. MCP tools/call creates a second note visible to HTTP JSON API
     call_resp = dispatch(
       .post,
       "/mcp",
-      body: "\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":\{\"name\":\"add_note\",\"arguments\":\{\"title\":\"MCP Note\",\"body\":\"Created via MCP\"\}, {meta}\}\}",
+      body: with_meta(#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_note","arguments":{"title":"MCP Note","body":"Created via MCP"},"#),
     ) { app() }
     try expect { status_of(call_resp) == 200 }
     try expect { contains(body_text(call_resp), "MCP Note") }
@@ -400,7 +405,7 @@ fn test_web_html_json_sql_and_mcp() -> Result[(), Failed] <Alloc> {
     expect { contains(all_body, "MCP Note") }
   }
 }
-"#
+"##
     .to_string();
     vec![
         ("project.smith", project),
@@ -462,7 +467,7 @@ pub fn main() <Console, Alloc> {{
 }}
 "#
     );
-    let test = r#"use main (serve)
+    let test = r##"use main (serve)
 use std.console (scripted)
 use std.list (get)
 use std.mcp (stdio)
@@ -477,24 +482,28 @@ fn send_mcp(payload: str) -> str <Alloc> {
   get(session.stdout, 0) ?? ""
 }
 
+fn with_meta(prefix: str) -> str <Alloc> {
+  meta = #""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#
+  close = #"}}"#
+  "{prefix}{meta}{close}"
+}
+
 fn test_mcp_tools_list_and_call() -> Result[(), Failed] <Alloc> {
-  meta = "\"_meta\":\{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":\{\}\}"
+  listed = send_mcp(with_meta(#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"#))
+  try expect { contains(listed, #""name":"add""#) }
+  try expect { contains(listed, #""name":"divide""#) }
 
-  listed = send_mcp("\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":\{{meta}\}\}")
-  try expect { contains(listed, "\"name\":\"add\"") }
-  try expect { contains(listed, "\"name\":\"divide\"") }
-
-  sum_reply = send_mcp("\{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":\{\"name\":\"add\",\"arguments\":\{\"a\":4,\"b\":5\}, {meta}\}\}")
+  sum_reply = send_mcp(with_meta(#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add","arguments":{"a":4,"b":5},"#))
   try expect { contains(sum_reply, "9") }
 
-  div_reply = send_mcp("\{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":\{\"name\":\"divide\",\"arguments\":\{\"a\":6,\"b\":3\}, {meta}\}\}")
+  div_reply = send_mcp(with_meta(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"divide","arguments":{"a":6,"b":3},"#))
   try expect { contains(div_reply, "2") }
 
-  err_reply = send_mcp("\{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":\{\"name\":\"divide\",\"arguments\":\{\"a\":6,\"b\":0\}, {meta}\}\}")
+  err_reply = send_mcp(with_meta(#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"divide","arguments":{"a":6,"b":0},"#))
   try expect { contains(err_reply, "b is zero") }
-  expect { contains(err_reply, "\"isError\":true") }
+  expect { contains(err_reply, #""isError":true"#) }
 }
-"#
+"##
     .to_string();
     vec![
         ("project.smith", project),

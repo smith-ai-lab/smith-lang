@@ -244,6 +244,14 @@ impl<'a> Lexer<'a> {
             }
             '/' if self.peek_second() == Some('/') => self.comment(start),
             '"' => self.string(start),
+            '#' => {
+                let hashes = self.rest.bytes().take_while(|&b| b == b'#').count();
+                if self.rest.as_bytes().get(hashes) == Some(&b'"') {
+                    self.raw_string(start, hashes);
+                } else {
+                    self.punctuation(start, c);
+                }
+            }
             '\'' => self.character(start),
             'a'..='z' | 'A'..='Z' | '_' => self.word(start),
             '0'..='9' => self.number(start),
@@ -482,6 +490,45 @@ impl<'a> Lexer<'a> {
             pieces.retain(|p| *p != Piece::Text(Vec::new()));
             self.push(Tok::Interp(pieces), start);
         }
+    }
+
+    /// Reads a raw string literal opened by `hashes` `#` characters and `"`,
+    /// closed by `"` followed by `hashes` `#` characters, with no escape
+    /// processing or interpolation.
+    fn raw_string(&mut self, start: Pos, hashes: usize) {
+        for _ in 0..=hashes {
+            self.bump();
+        }
+        let mut value = Vec::new();
+        loop {
+            match self.peek() {
+                None | Some('\n') => {
+                    self.error(Error::new(start, NO_CLOSING_QUOTE));
+                    break;
+                }
+                Some('"') => {
+                    if self
+                        .rest
+                        .as_bytes()
+                        .get(1..1 + hashes)
+                        .is_some_and(|s| s.iter().all(|&b| b == b'#'))
+                    {
+                        for _ in 0..=hashes {
+                            self.bump();
+                        }
+                        break;
+                    }
+                    self.bump();
+                    value.push(b'"');
+                }
+                Some(c) => {
+                    self.bump();
+                    let mut buf = [0; 4];
+                    value.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+        }
+        self.push(Tok::Str(value), start);
     }
 
     /// Reads the tokens of an expression in a string, the string that

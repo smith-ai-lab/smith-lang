@@ -82,6 +82,10 @@ pub const MACHINE: &[Test] = &[
         "carriage_return_escapes_are_lexed_as_the_rust_lexer_does",
         carriage_return_escapes_are_lexed_as_the_rust_lexer_does,
     ),
+    (
+        "raw_strings_are_lexed_as_the_rust_lexer_does",
+        raw_strings_are_lexed_as_the_rust_lexer_does,
+    ),
 ];
 
 /// How many programs of each generator a test lexes, and from how many of
@@ -300,6 +304,30 @@ fn carriage_return_escapes_are_lexed_as_the_rust_lexer_does() {
         "\"\\q\"\n",
         "'\\",
         "\"\\",
+    ]
+    .into_iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect();
+    lexes_as_the_rust_lexer_does(&texts);
+}
+
+fn raw_strings_are_lexed_as_the_rust_lexer_does() {
+    let texts: Vec<Vec<u8>> = [
+        "#\"\"#\n",
+        "##\"\"##\n",
+        "#\"{\"jsonrpc\":\"2.0\",\"id\":1}\"#\n",
+        "##\"contains \"# inside\"##\n",
+        "###\"a\"\"##\"#\\n{x}é\"###\n",
+        "\"{ #\"raw\"# }\"\n",
+        "#\"unclosed",
+        "#\"unclosed\"",
+        "##\"unclosed\"#",
+        "#\"line1\nline2\"#\n",
+        "#\"a\rb\"#\n",
+        "#foo\n",
+        "##foo\n",
+        "#\"ok\"##\n",
+        "\"{#\"unclosed",
     ]
     .into_iter()
     .map(|s| s.as_bytes().to_vec())
