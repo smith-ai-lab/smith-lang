@@ -202,10 +202,11 @@ fn web_files(name: &str) -> Vec<(&'static str, String)> {
 use std.fs (Fs)
 use std.net (Net)
 use std.project (Package)
+use std.sql
 
 package = Package(name: "{name}")
 
-pub fn serve(port: 1..65536 = 8080) <Fs, Net, Alloc, Diverge> {{
+pub fn serve(port: 1..65536 = 8080) -> Result[(), sql.Error] <Fs, Net, Alloc, Diverge> {{
   main.serve(port)
 }}
 "#
@@ -268,12 +269,13 @@ pub fn add_note(
   if title.size == 0 {{
     return BadRequest(message: "title must not be empty")
   }}
-  existing = list_notes()
-  mut next_id: Int = 1
-  loop n in existing {{
-    if n.id >= next_id and n.id < max_value() {{
-      next_id = n.id + 1
+  highest = sql.from(notes_table())
+    |> sql.max {{ n -> n.id }} ?? return BadRequest(message: "failed to read notes")
+  next_id: Int = match highest {{
+    .some(id) {{
+      if id < max_value() {{ id + 1 }} else {{ return BadRequest(message: "note id overflow") }}
     }}
+    .none {{ 1 }}
   }}
   note = Note(id: next_id, title: title, body: body)
   sql.insert(notes_table(), note) ?? return BadRequest(message: "failed to store note")
@@ -326,14 +328,13 @@ pub fn app() <Http, sql.Sql, Alloc> {{
   }}
 }}
 
-pub fn serve(port: 1..65536 = 8080) <Fs, Net, Alloc, Diverge> {{
+pub fn serve(port: 1..65536 = 8080) -> Result[(), sql.Error] <Fs, Net, Alloc, Diverge> {{
   with listen(port: port)
-  _ = sql.open("notes.db") {{
-    app()
-  }}
+  with sql.open("notes.db")
+  app()
 }}
 
-fn main() <Fs, Net, Alloc, Diverge> {{
+fn main() -> Result[(), sql.Error] <Fs, Net, Alloc, Diverge> {{
   serve()
 }}
 "#

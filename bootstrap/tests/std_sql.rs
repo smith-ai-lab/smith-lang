@@ -61,6 +61,18 @@ pub const ONCE: &[Test] = &[
         "pipeline_fallback_and_unit_insert",
         pipeline_fallback_and_unit_insert,
     ),
+    (
+        "with_sql_open_propagates_result_and_surfaces_open_errors",
+        with_sql_open_propagates_result_and_surfaces_open_errors,
+    ),
+    (
+        "max_aggregate_runs_renders_and_refuses_invalid_projections",
+        max_aggregate_runs_renders_and_refuses_invalid_projections,
+    ),
+    (
+        "property_max_next_id_is_strictly_increasing_and_unique",
+        property_max_next_id_is_strictly_increasing_and_unique,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -1788,6 +1800,328 @@ fn main() <Console, Alloc> {
     assert_eq!(
         out,
         "empty:0\ntx:ok\nadd:3:third\ncount:3\nrow:1:first\nrow:2:second\nrow:3:third\nfound:second\nnot_found:missing:99\n"
+    );
+}
+
+fn with_sql_open_propagates_result_and_surfaces_open_errors() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs (Fs, memory as fs_memory, write_all)
+use std.sql
+
+struct Note {
+  id: Int
+  title: str
+}
+
+fn seed(path: str) -> Result[(), sql.Error] <Fs, Alloc> {
+  with sql.open(path)
+  notes: sql.Table[Note] = sql.table("notes")
+  _ = sql.insert(notes, Note(id: 1, title: "hello"))
+}
+
+fn count_notes(path: str) -> Result[Nat, sql.Error] <Fs, Alloc> {
+  with sql.open(path)
+  notes: sql.Table[Note] = sql.table("notes")
+  match sql.from(notes) |> sql.all() {
+    .ok(rows) { rows.size }
+    .err(_) { 0 }
+  }
+}
+
+fn main() <Console, Alloc> {
+  with fs_memory([])
+  match seed("ok.smdb") {
+    .ok(_) { print("seed:ok") }
+    .err(e) { print("seed:err:{e}") }
+  }
+  match count_notes("ok.smdb") {
+    .ok(n) { print("count:{n}") }
+    .err(e) { print("count:err:{e}") }
+  }
+
+  _ = write_all("bad.smdb", [1, 2, 3])
+  match seed("bad.smdb") {
+    .ok(_) { print("bad:ok") }
+    .err(.storage(_)) { print("bad:storage_err") }
+    .err(e) { print("bad:other_err:{e}") }
+  }
+}
+"#;
+    let out = run_eval(source);
+    assert_eq!(out, "seed:ok\ncount:1\nbad:storage_err\n");
+}
+
+fn max_aggregate_runs_renders_and_refuses_invalid_projections() {
+    let source = r#"
+use std.console (Console, print)
+use std.fs (memory as fs_memory)
+use std.sql
+use std.sql (Sql)
+
+struct Entry {
+  id: Int
+  group: str
+  label: str
+}
+
+fn max_id_in_group(entries: sql.Table[Entry], group: str) -> Result[Option[Int], sql.Error] <Sql, Alloc> {
+  sql.from(entries)
+    |> sql.where { e -> e.group == group }
+    |> sql.max { e -> e.id }
+}
+
+fn render_with_sqlite[T](body: fn() -> T <Sql>) -> (T, str, Nat) <Alloc> {
+  mut last_sql = ""
+  mut last_count: Nat = 0
+  res = sql.Sql(
+    query: fn(stmt) {
+      r = sql.render_sqlite(stmt)
+      last_sql = r.sql
+      last_count = r.params.size
+      .ok([])
+    },
+    execute: fn(stmt) {
+      r = sql.render_sqlite(stmt)
+      last_sql = r.sql
+      last_count = r.params.size
+      .ok(0)
+    },
+    begin: { .ok(sql.make_tx(1)) },
+    commit: fn(tx) {
+      _ = sql.release_tx(take tx)
+      .ok(())
+    },
+    rollback: fn(tx) {
+      _ = sql.release_tx(take tx)
+      .ok(())
+    },
+    body: body,
+  )
+  (res, last_sql, last_count)
+}
+
+fn render_with_postgres[T](body: fn() -> T <Sql>) -> (T, str, Nat) <Alloc> {
+  mut last_sql = ""
+  mut last_count: Nat = 0
+  res = sql.Sql(
+    query: fn(stmt) {
+      r = sql.render_postgres(stmt)
+      last_sql = r.sql
+      last_count = r.params.size
+      .ok([])
+    },
+    execute: fn(stmt) {
+      r = sql.render_postgres(stmt)
+      last_sql = r.sql
+      last_count = r.params.size
+      .ok(0)
+    },
+    begin: { .ok(sql.make_tx(1)) },
+    commit: fn(tx) {
+      _ = sql.release_tx(take tx)
+      .ok(())
+    },
+    rollback: fn(tx) {
+      _ = sql.release_tx(take tx)
+      .ok(())
+    },
+    body: body,
+  )
+  (res, last_sql, last_count)
+}
+
+fn show_opt_int(tag: str, res: Result[Option[Int], sql.Error]) <Console, Alloc> {
+  match res {
+    .ok(.none) { print("{tag}:none") }
+    .ok(.some(v)) { print("{tag}:some:{v}") }
+    .err(e) { print("{tag}:err:{e}") }
+  }
+}
+
+fn show_opt_str(tag: str, res: Result[Option[str], sql.Error]) <Console, Alloc> {
+  match res {
+    .ok(.none) { print("{tag}:none") }
+    .ok(.some(v)) { print("{tag}:some:{v}") }
+    .err(e) { print("{tag}:err:{e}") }
+  }
+}
+
+fn main() <Console, Alloc> {
+  entries: sql.Table[Entry] = sql.table("entries")
+
+  // 1. In-memory engine: empty, negative, positive, filtered, string
+  sql.memory {
+    show_opt_int("empty", sql.from(entries) |> sql.max { e -> e.id })
+
+    _ = sql.insert(entries, Entry(id: -100, group: "neg", label: "beta"))
+    _ = sql.insert(entries, Entry(id: -5, group: "neg", label: "alpha"))
+    _ = sql.insert(entries, Entry(id: -50, group: "neg", label: "gamma"))
+    show_opt_int("neg", sql.from(entries) |> sql.max { e -> e.id })
+
+    _ = sql.insert(entries, Entry(id: 7, group: "pos", label: "delta"))
+    _ = sql.insert(entries, Entry(id: 42, group: "pos", label: "zeta"))
+    _ = sql.insert(entries, Entry(id: 19, group: "pos", label: "eta"))
+    show_opt_int("all_pos", sql.from(entries) |> sql.max { e -> e.id })
+    show_opt_int("only_neg", max_id_in_group(entries, "neg"))
+    show_opt_int("only_pos", max_id_in_group(entries, "pos"))
+    show_opt_int("no_match", max_id_in_group(entries, "missing"))
+    show_opt_str("max_label", sql.from(entries) |> sql.max { e -> e.label })
+  }
+
+  // 2. Persistent sql.open engine across sessions
+  with fs_memory([])
+  _ = sql.open("max.smdb") {
+    _ = sql.insert(entries, Entry(id: 3, group: "a", label: "x"))
+    _ = sql.insert(entries, Entry(id: 11, group: "a", label: "y"))
+  }
+  _ = sql.open("max.smdb") {
+    show_opt_int("persisted", sql.from(entries) |> sql.max { e -> e.id })
+  }
+
+  // 3. SQLite and PostgreSQL dialect rendering
+  (_, s_all, sn_all) = render_with_sqlite { sql.from(entries) |> sql.max { e -> e.id } }
+  (_, p_all, pn_all) = render_with_postgres { sql.from(entries) |> sql.max { e -> e.id } }
+  print("sqlite_all:{sn_all}:{s_all}")
+  print("pg_all:{pn_all}:{p_all}")
+
+  (_, s_flt, sn_flt) = render_with_sqlite { max_id_in_group(entries, "pos") }
+  (_, p_flt, pn_flt) = render_with_postgres { max_id_in_group(entries, "pos") }
+  print("sqlite_flt:{sn_flt}:{s_flt}")
+  print("pg_flt:{pn_flt}:{p_flt}")
+}
+"#;
+    let out = run_eval(source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "empty:none");
+    assert_eq!(lines[1], "neg:some:-5");
+    assert_eq!(lines[2], "all_pos:some:42");
+    assert_eq!(lines[3], "only_neg:some:-5");
+    assert_eq!(lines[4], "only_pos:some:42");
+    assert_eq!(lines[5], "no_match:none");
+    assert_eq!(lines[6], "max_label:some:zeta");
+    assert_eq!(lines[7], "persisted:some:11");
+    assert_eq!(lines[8], "sqlite_all:0:SELECT MAX(\"id\") FROM \"entries\"");
+    assert_eq!(lines[9], "pg_all:0:SELECT MAX(\"id\") FROM \"entries\"");
+    assert_eq!(
+        lines[10],
+        "sqlite_flt:1:SELECT MAX(\"id\") FROM \"entries\" WHERE \"group\" = ?"
+    );
+    assert_eq!(
+        lines[11],
+        "pg_flt:1:SELECT MAX(\"id\") FROM \"entries\" WHERE \"group\" = $1"
+    );
+
+    // Compile-time refusal of unsupported expression in sql.max
+    let bad_call = r#"
+use std.sql
+use std.sql (Sql)
+
+struct User {
+  id: Int
+}
+
+fn helper(x: Int) -> Int { x }
+
+fn bad(users: sql.Table[User]) -> Result[Option[Int], sql.Error] <Sql, Alloc> {
+  sql.from(users)
+    |> sql.max { u -> helper(u.id) }
+}
+
+fn main() <Alloc> {
+  t: sql.Table[User] = sql.table("users")
+  sql.memory { _ = bad(t) }
+}
+"#;
+    check_refused(bad_call, &["sql.max"]);
+
+    // Compile-time refusal of unknown column in sql.max
+    let bad_field = r#"
+use std.sql
+use std.sql (Sql)
+
+struct User {
+  id: Int
+}
+
+fn bad(users: sql.Table[User]) -> Result[Option[Int], sql.Error] <Sql, Alloc> {
+  sql.from(users)
+    |> sql.max { u -> u.missing }
+}
+
+fn main() <Alloc> {
+  t: sql.Table[User] = sql.table("users")
+  sql.memory { _ = bad(t) }
+}
+"#;
+    check_refused(bad_field, &["missing"]);
+}
+
+fn property_max_next_id_is_strictly_increasing_and_unique() {
+    generate::check(
+        1690,
+        1,
+        |g| (0..3).map(|_| 1 + g.below(4)).collect::<Vec<usize>>(),
+        |counts| {
+            let mut body = String::new();
+            for (idx, &k) in counts.iter().enumerate() {
+                body.push_str(&format!(
+                    r#"
+  t_{idx}: sql.Table[Item] = sql.table("items_{idx}")
+  loop step in 0..{k} {{
+    highest = sql.from(t_{idx}) |> sql.max {{ x -> x.id }} ?? .none
+    next_id: Int = match highest {{
+      .some(id) {{ if id < max_value() {{ id + 1 }} else {{ id }} }}
+      .none {{ 1 }}
+    }}
+    _ = sql.insert(t_{idx}, Item(id: next_id, seq: step))
+    print("ID:{idx}:{{next_id}}")
+  }}
+"#
+                ));
+            }
+
+            let source = format!(
+                r#"
+use std.console (Console, print)
+use std.int (max_value)
+use std.sql
+
+struct Item {{
+  id: Int
+  seq: Nat
+}}
+
+fn main() <Console, Alloc> {{
+  sql.memory {{
+{body}  }}
+}}
+"#
+            );
+
+            let out = run_eval(&source);
+            let lines: Vec<&str> = out.lines().collect();
+            let mut cursor = 0;
+            for (idx, &k) in counts.iter().enumerate() {
+                let mut prev: i64 = 0;
+                for step in 0..k {
+                    let line = lines[cursor];
+                    cursor += 1;
+                    let prefix = format!("ID:{idx}:");
+                    let id: i64 = line
+                        .strip_prefix(&prefix)
+                        .unwrap_or_else(|| panic!("expected prefix {prefix}, got {line}"))
+                        .parse()
+                        .unwrap();
+                    assert!(
+                        id > prev,
+                        "case {idx} step {step}: expected strictly increasing id > {prev}, got {id}"
+                    );
+                    prev = id;
+                }
+            }
+            assert_eq!(cursor, lines.len());
+        },
     );
 }
 

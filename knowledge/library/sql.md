@@ -5,8 +5,8 @@ description: The Sql effect, linear Tx transactions, the typed |> query builder 
 status: partial
 built:
   - "`std.sql` with `pub effect Sql` (`query`, `execute`, `begin`, `commit`, `rollback`), linear `Tx` (`without Copy` and `without Discard`), `make_tx`, `tx_id`, `release_tx`, and `transaction`"
-  - "typed `|>` query builder (`table`, `from`, `where`, `order_by`, `limit`, `all`, `one`, `insert`, `delete`) over plain row structs using `Serialize` and `Deserialize`"
-  - "pure-Smith `Code[T]` compile-time predicate and projection lowering in `sql.where` (`u.field`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `and`, `or`, `not`, literals, `.none`, and outer-scope captured variables bound as `Value` parameters) and `sql.order_by` (`{ u -> u.field }`), with compile-time refusal of unsupported expressions"
+  - "typed `|>` query builder (`table`, `from`, `where`, `order_by`, `limit`, `all`, `one`, `max`, `insert`, `delete`) over plain row structs using `Serialize` and `Deserialize`"
+  - "pure-Smith `Code[T]` compile-time predicate and projection lowering in `sql.where` (`u.field`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `and`, `or`, `not`, literals, `.none`, and outer-scope captured variables bound as `Value` parameters), `sql.order_by` (`{ u -> u.field }`), and `sql.max` (`{ u -> u.field }`), with compile-time refusal of unsupported expressions"
   - "parameterized `Fragment` escape hatch (`fragment`, `sql_text` as pure-Smith `Code[T]` functions refusing dynamic or interpolated SQL strings at compile time, plus `param`, `append_fragment`, `query_fragment`, `exec_fragment`)"
   - "single pure-Smith `<Fs>`-backed storage and query engine: `open(path)` persists to `path` over `<Fs, Alloc>` (initializing empty if missing, persisting standalone writes and outermost transaction commits, rejecting corrupted or truncated files cleanly), and `memory` runs the same `<Fs>`-backed engine in a private `fs.memory` scoped inside its `<Sql>` handler operations without intercepting the caller's `<Fs>`; plus `render_sqlite` (`?`) and `render_postgres` (`$1, $2, ...`) dialect renderers"
 ---
@@ -58,7 +58,7 @@ without Copy for Tx
 without Discard for Tx
 ```
 
-- `query` executes a `Statement` (a `SelectPlan` or `Fragment`) and returns rows of `ColumnValue` pairs.
+- `query` executes a `Statement` (`SelectPlan`, `MaxPlan`, or `Fragment`) and returns rows of `ColumnValue` pairs.
 - `execute` executes a write `Statement` (`InsertPlan`, `DeletePlan`, or `Fragment`) and returns the number of affected rows.
 - `begin`, `commit`, and `rollback` manage a transaction using a linear `Tx` handle.
 
@@ -80,7 +80,7 @@ A custom handler creates a `Tx` with `make_tx(id)`, inspects it with `tx_id(tx)`
 
 ## Compile-time predicate and projection lowering
 
-`sql.where` and `sql.order_by` are ordinary [functions over code](../language/code.md) over `Code[T]`, so predicates and column projections are checked and lowered at **compile time**:
+`sql.where`, `sql.order_by`, and `sql.max` are ordinary [functions over code](../language/code.md) over `Code[T]`, so predicates and column projections are checked and lowered at **compile time**:
 
 - Smith's normal typechecker checks the lambda against `Row`: unknown columns (`u.missing`), mismatched operand types (`u.age >= "oops"`), and non-boolean predicates are refused as ordinary type errors.
 - Supported predicate expressions are lowered into structured `sql.Expr` values at compile time:
@@ -90,7 +90,8 @@ A custom handler creates a `Tx` with `make_tx(id)`, inspects it with `tx_id(tx)`
   - literals (`true`, `false`, numbers, strings, `.none`)
   - outer-scope captured variables and field reads (`min_age`, `cfg.limit`), which are always bound as `sql.Value` parameters via `Serialize` and never interpolated into SQL text
 - Unsupported expressions inside `sql.where` — such as calling an arbitrary Smith function (`helper(u.age) > 0`), indexing a list, interpolated strings, local bindings, or mutations — are refused at compile time.
-- `sql.order_by` accepts only a single column projection `{ u -> u.field }` and refuses any other expression at compile time.
+- `sql.order_by` and `sql.max` accept only a single column projection `{ u -> u.field }` and refuse any other expression at compile time.
+- `sql.max` executes `SELECT MAX("field") FROM "table" [WHERE ...]` and returns `Result[Option[K], Error] <Sql, Alloc>`: `.ok(.none)` when no rows match (or all values are null), and `.ok(.some(value))` otherwise.
 
 ## Parameterized fragments
 
@@ -111,7 +112,7 @@ frag = sql.fragment("WITH ranked AS (SELECT *, ROW_NUMBER() OVER (ORDER BY age D
 
 Because queries target the `Sql` effect, the same `<Sql>` function runs unchanged under different handlers:
 
-- `sql.open(path)` runs the pure-Smith `<Fs>`-backed storage and query engine over the caller's [`Fs`](fs.md) effect and returns `Result[T, Error]`. Opening a non-existent `path` initializes an empty database; standalone `execute` calls and outermost `commit(take tx)` persist to `path`, while rolled-back transactions do not persist; corrupted or truncated database files return `.err(.storage(...))` cleanly. Because `sql.open` uses `<Fs, Alloc>`, it works identically against real files on disk and under an outer `fs.memory(...)`.
+- `sql.open(path)` runs the pure-Smith `<Fs>`-backed storage and query engine over the caller's [`Fs`](fs.md) effect and returns `Result[T, Error]`. Use it with [`with`](../language/with.md) (`with sql.open(path)`) in a function returning `Result[T, sql.Error]` so open failures propagate cleanly. Opening a non-existent `path` initializes an empty database; standalone `execute` calls and outermost `commit(take tx)` persist to `path`, while rolled-back transactions do not persist; corrupted or truncated database files return `.err(.storage(...))` cleanly. Because `sql.open` uses `<Fs, Alloc>`, it works identically against real files on disk and under an outer `fs.memory(...)`.
 - `sql.memory` runs the exact same `<Fs>`-backed engine in a private `fs.memory` scoped strictly inside its `<Sql>` handler operations, so code inside `sql.memory { ... }` that calls `fs.read_all` or `fs.write_all` still hits the caller's outer `<Fs>` untouched.
 - `sql.render_sqlite(stmt)` renders any `Statement` into `Rendered(sql, params)` with `?` placeholders.
 - `sql.render_postgres(stmt)` renders any `Statement` into `Rendered(sql, params)` with `$1, $2, ...` placeholders.
@@ -127,10 +128,11 @@ Because queries target the `Sql` effect, the same `<Sql>` function runs unchange
 | `q \|> sql.order_by(.asc) { u -> u.col }` | A compile-time checked `ORDER BY` clause (`.asc` or `.desc`) |
 | `q \|> sql.limit(n)` | A `LIMIT n` clause |
 | `q \|> sql.all()`, `q \|> sql.one()` | Execute a `SELECT` and decode rows via `Deserialize` |
+| `q \|> sql.max { u -> u.col }` | Execute a `SELECT MAX("col")` aggregate and return `Result[Option[K], Error]` |
 | `sql.insert(t, row)`, `q \|> sql.delete()` | Execute an `INSERT` (`Result[(), Error]`, via `Serialize`) or `DELETE` (`Result[Nat, Error]`) |
 | `sql.transaction { ... }` | Run a block in a transaction; commit on `.ok`, roll back on `.err` |
 | `sql.begin()`, `sql.commit(take tx)`, `sql.rollback(take tx)` | Low-level linear `Tx` operations |
 | `sql.fragment("...") \|> sql.param(v) \|> sql.sql_text("...")` | Parameterized SQL fragment refusing dynamic SQL strings at compile time |
-| `sql.open(path) { ... }` | Persistent `<Fs, Alloc>`-backed `<Sql>` handler with commit and rollback |
+| `with sql.open(path)` / `sql.open(path) { ... }` | Persistent `<Fs, Alloc>`-backed `<Sql>` handler returning `Result[T, Error]` |
 | `sql.memory { ... }` | Same `<Fs>`-backed `<Sql>` engine in a private in-memory filesystem without intercepting the caller's `<Fs>` |
 | `sql.render_sqlite(stmt)`, `sql.render_postgres(stmt)` | Dialect-specific SQL rendering (`?` vs `$1, $2, ...`) |
