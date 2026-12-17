@@ -72,6 +72,7 @@ pub(super) fn split(pos: Pos, operand: Expr) -> Expr {
                 take: None,
                 written: false,
                 piped: None,
+                spread: None,
             }],
             end: pos,
         }),
@@ -132,6 +133,7 @@ pub(super) fn fallback(pos: Pos, left: Expr, right: Expr) -> Expr {
                 take: None,
                 written: false,
                 piped: None,
+                spread: None,
             }],
             end: pos,
         }),
@@ -199,6 +201,7 @@ impl Block {
                 take: None,
                 written: false,
                 piped: None,
+                spread: None,
             });
             before.push(Stmt::Expr(Expr::Call(call)));
             self.inner = before;

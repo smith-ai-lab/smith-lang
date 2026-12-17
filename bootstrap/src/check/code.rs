@@ -1613,12 +1613,43 @@ impl<'a> Evaluator<'a> {
             }
         }
 
-        // Struct construction.
+        // Struct construction (including struct update `S(..base, field: val)`).
         if c.qualifier.is_none()
             && c.through.is_none()
             && let Some((s, _)) = self.defs.struct_with_args_at(c.name_pos, &c.callee)
         {
             let def = &self.defs.file.structs[s];
+            if let Some(base) = c.base() {
+                let base_val = self.eval_expr(&base.value, env)?;
+                let Val::Struct {
+                    fields: base_fields,
+                } = base_val
+                else {
+                    return Err(Control::Error(Error::new(
+                        base.value.pos(),
+                        format!("expected `{}` as struct update base", def.name),
+                    )));
+                };
+                let mut fields: Vec<(String, Val)> = def
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        let v = base_fields
+                            .iter()
+                            .find(|(n, _)| n == &f.name)
+                            .map_or(Val::Unit, |(_, v)| v.clone());
+                        (f.name.clone(), v)
+                    })
+                    .collect();
+                for arg in c.field_args() {
+                    if let Some((name, _)) = &arg.name
+                        && let Some(slot) = fields.iter_mut().find(|(n, _)| n == name)
+                    {
+                        slot.1 = self.eval_expr(&arg.value, env)?;
+                    }
+                }
+                return Ok(Val::Struct { fields });
+            }
             let mut fields = Vec::with_capacity(def.fields.len());
             for (idx, field) in def.fields.iter().enumerate() {
                 let val = if let Some(arg) = c
@@ -4238,16 +4269,38 @@ impl<'a> Evaluator<'a> {
                                 self.defs.struct_with_args_at(call.name_pos, &call.callee)
                             {
                                 let def = &self.defs.file.structs[s];
+                                let base_expr = call.base().map(|b| &b.value);
                                 for (idx, field) in def.fields.iter().enumerate() {
-                                    let val_expr = call
-                                        .args
-                                        .iter()
-                                        .find(|a| {
-                                            a.name.as_ref().is_some_and(|(n, _)| n == &field.name)
-                                        })
-                                        .or_else(|| call.args.get(idx).filter(|a| a.name.is_none()))
-                                        .map(|a| a.value.clone())
-                                        .or_else(|| field.default.clone());
+                                    let val_expr = if let Some(base) = base_expr {
+                                        call.field_args()
+                                            .iter()
+                                            .find(|a| {
+                                                a.name
+                                                    .as_ref()
+                                                    .is_some_and(|(n, _)| n == &field.name)
+                                            })
+                                            .map(|a| a.value.clone())
+                                            .or_else(|| {
+                                                Some(Expr::Field {
+                                                    of: Box::new(base.clone()),
+                                                    name: field.name.clone(),
+                                                    pos: call.pos,
+                                                })
+                                            })
+                                    } else {
+                                        call.args
+                                            .iter()
+                                            .find(|a| {
+                                                a.name
+                                                    .as_ref()
+                                                    .is_some_and(|(n, _)| n == &field.name)
+                                            })
+                                            .or_else(|| {
+                                                call.args.get(idx).filter(|a| a.name.is_none())
+                                            })
+                                            .map(|a| a.value.clone())
+                                            .or_else(|| field.default.clone())
+                                    };
                                     if let Some(ve) = val_expr {
                                         out.push(Val::Tuple(vec![
                                             Val::Str(field.name.clone()),
@@ -4475,6 +4528,7 @@ impl<'a> Evaluator<'a> {
                         take: None,
                         written: false,
                         piped: None,
+                        spread: None,
                     });
                 }
                 let callee = if !sname.contains('@')
@@ -5137,6 +5191,7 @@ impl<'a> Evaluator<'a> {
                         take: None,
                         written: true,
                         piped: None,
+                        spread: None,
                     });
                 }
                 let call = match target.as_expr() {
@@ -5303,6 +5358,7 @@ impl<'a> Evaluator<'a> {
                         take: None,
                         written: true,
                         piped: None,
+                        spread: None,
                     });
                 }
                 Ok(Val::Code(CodeVal::from_expr(
@@ -5368,6 +5424,7 @@ impl<'a> Evaluator<'a> {
                         take: None,
                         written: true,
                         piped: None,
+                        spread: None,
                     });
                 }
                 Ok(Val::Code(CodeVal::from_expr(

@@ -1437,6 +1437,28 @@ impl<'a> Checker<'a> {
             return self.unknown_call(body, call);
         }
         let name = call.callee.as_str();
+        if let Some(base) = call.base() {
+            let is_struct_target = call.through.is_none()
+                && ((call.qualifier.is_none()
+                    && !body.names.iter().any(|(n, _)| n == name)
+                    && (defs.struct_with_args_at(call.name_pos, name).is_some()
+                        || body
+                            .scope
+                            .aliases
+                            .iter()
+                            .any(|(n, ty)| n == name && matches!(ty, Ty::Struct(..)))
+                        || crate::values::template(name, call.name_pos).is_some()))
+                    || call.qualifier.as_ref().is_some_and(|(q, _)| {
+                        crate::values::template_qualified(q, name, call.name_pos).is_some()
+                    }));
+            if !is_struct_target {
+                self.errors.push(Error::new(
+                    base.spread.expect("spread"),
+                    "a struct update (`..`) can only be used when building a struct",
+                ));
+                return self.unknown_call(body, call);
+            }
+        }
         // `code { ... }` quotation expression.
         if code::is_code_expr(call)
             && defs.function(call.name_pos, "code").is_none()
@@ -3444,13 +3466,18 @@ impl<'a> Checker<'a> {
     /// What an argument is written as: a block as the source has it, and any
     /// other expression as `written_expr` says.
     fn argument_text(&self, arg: &Arg) -> String {
-        match &arg.value {
+        let text = match &arg.value {
             Expr::Lambda(l) => self
                 .source_between(l.pos, l.end)
                 .unwrap_or_else(|| "{ ... }".to_string()),
             value if arg.mutable.is_some() => format!("mut {}", written_expr(value)),
             value if arg.take.is_some() => format!("take {}", written_expr(value)),
             value => written_expr(value),
+        };
+        if arg.spread.is_some() {
+            format!("..{text}")
+        } else {
+            text
         }
     }
 

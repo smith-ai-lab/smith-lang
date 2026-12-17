@@ -1018,7 +1018,21 @@ impl<'a> Checker<'a> {
         }
         let before = self.errors.len();
         let mut unknown = false;
-        for arg in &call.args {
+        if let Some(base) = call.base() {
+            let base_want = Want::Ty(Ty::structure(
+                s,
+                sol.iter()
+                    .map(|t| t.clone().unwrap_or(Ty::Unknown))
+                    .collect(),
+            ));
+            let base_gives = self.expr(body, &base.value, &base_want);
+            unknown |= base_gives.unknown();
+            let pattern = Ty::structure(s, (0..vars.names.len()).map(Ty::Param).collect());
+            self.settled = true;
+            self.fit(body, &base.value, &base_gives, &pattern, &mut sol, vars);
+            self.settled = false;
+        }
+        for arg in call.field_args() {
             let field = (arg.name.as_ref())
                 .and_then(|(name, _)| def.fields.iter().position(|f| &f.name == name));
             let is_compound_proof = field.is_some_and(|i| {
@@ -1137,17 +1151,19 @@ impl<'a> Checker<'a> {
                 },
             }
         }
-        let missing: Vec<&str> = (def.fields.iter())
-            .zip(&given)
-            .filter(|(f, given)| !**given && f.default.is_none() && f.ty.statement.is_none())
-            .map(|(f, _)| f.name.as_str())
-            .collect();
-        // A field given by position may be one of those missing.
-        if !missing.is_empty() && !by_position {
-            self.errors.push(Error::new(
-                call.end,
-                format!("`{}` needs a value for {}", def.name, names(&missing)),
-            ));
+        if call.base().is_none() {
+            let missing: Vec<&str> = (def.fields.iter())
+                .zip(&given)
+                .filter(|(f, given)| !**given && f.default.is_none() && f.ty.statement.is_none())
+                .map(|(f, _)| f.name.as_str())
+                .collect();
+            // A field given by position may be one of those missing.
+            if !missing.is_empty() && !by_position {
+                self.errors.push(Error::new(
+                    call.end,
+                    format!("`{}` needs a value for {}", def.name, names(&missing)),
+                ));
+            }
         }
         if defs.cyclic[s] {
             return Ty::Unknown;
@@ -1195,7 +1211,7 @@ impl<'a> Checker<'a> {
         };
         let mut next = 0;
         let mut args = Vec::new();
-        for arg in &call.args {
+        for arg in call.field_args() {
             let place = match &arg.name {
                 Some((name, _)) => def.fields.iter().position(|f| &f.name == name),
                 None => {

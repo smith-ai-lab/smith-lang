@@ -3294,9 +3294,16 @@ fn written(f: &Function, effects: &[&str]) -> String {
 fn written_call(call: &Call) -> String {
     let args: Vec<String> = (call.args.iter())
         .filter(|a| !a.after)
-        .map(|a| match &a.name {
-            Some((name, _)) => format!("{name}: {}", written_expr(&a.value)),
-            None => written_expr(&a.value),
+        .map(|a| {
+            if a.spread.is_some() {
+                let take = if a.take.is_some() { "take " } else { "" };
+                format!("..{take}{}", written_expr(&a.value))
+            } else {
+                match &a.name {
+                    Some((name, _)) => format!("{name}: {}", written_expr(&a.value)),
+                    None => written_expr(&a.value),
+                }
+            }
         })
         .collect();
     format!("{}({})", call.callee, args.join(", "))
@@ -7880,6 +7887,7 @@ fn expand_properties(file: &mut File) {
                         take: Some(ap),
                         written: true,
                         piped: None,
+                        spread: None,
                     }],
                     end: cp,
                 }),
@@ -7915,6 +7923,7 @@ fn expand_properties(file: &mut File) {
                         take: Some(ap),
                         written: true,
                         piped: None,
+                        spread: None,
                     }],
                     end: cp,
                 }),
@@ -7925,6 +7934,7 @@ fn expand_properties(file: &mut File) {
                 take: None,
                 written: true,
                 piped: None,
+                spread: None,
             });
         }
         if !prefix.is_empty() {
@@ -9152,6 +9162,9 @@ impl<'a> Defs<'a> {
     /// or field, in the order of the parameters or fields. A call that
     /// names nothing there is leaves out nothing.
     fn left_out(&self, call: &Call) -> Vec<(usize, &'a Expr)> {
+        if call.base().is_some() {
+            return Vec::new();
+        }
         let file = self.file;
         let position = |f: &Function| {
             (f.params.iter())

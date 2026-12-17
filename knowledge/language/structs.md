@@ -9,6 +9,7 @@ built:
   - "a field whose type is a statement, which holds a proof, as [A struct that holds a proof](proof-fields.md) says"
   - "a value at the top level of a file, `x = e` or `x: T = e`, with optional `pub` for cross-module imports, inferring its type from `e` when `: T` is omitted (and refusing ambiguous initializers such as `xs = []`), worked out when the program is built from literals, structs, enums, tuples, lists, other top-level values, and calls of functions that carry no effect, and read with no call and no memory asked for; one that needs an effect or is defined by itself, an assignment to one, and a second definition of its name are refused at the name"
   - "a list or a slice at the top level whose elements hold a text or a list, as `keywords: List[str]`, on every target, read with no call and no memory asked for, and copied by a `push` to a list read from it"
+  - "base-first struct update syntax `S(..base, field: e)` (and `S(..take base, field: e)` for non-`Copy` structs), evaluating `base` once, copying or moving every unmentioned field from `base`, dropping overridden non-`Copy` fields when `base` is consumed, and refusing unknown or duplicate fields, a mismatched base type, misplaced `..`, `..` on a non-struct call, and private fields from another module"
 ---
 
 # Structs
@@ -110,6 +111,39 @@ fn main() <Console, Alloc> {
 
 This gives "`r` is not a `mut`, so it cannot be assigned to", with the fix "declare it with `mut`: write `mut r` where it is defined". A value of the wrong type is refused as it is for a call: `r.w = "x"` on a `mut r` gives "this gives text, where a `i32` is needed". Assigning to a field the struct does not have gives "`Rect` has no field named `depth`".
 
+## Updating a struct
+
+A new struct that keeps most fields of an existing one writes `..base` first, followed by the fields that change by name.
+
+```
+use std.console (Console, print)
+
+struct Body {
+  x: f32
+  y: f32
+  vx: f32
+  vy: f32
+  radius: f32
+  brightness: f32
+}
+
+fn step_x(b: Body, dt: f32) -> Body {
+  Body(..b, x: b.x + b.vx * dt)
+}
+
+fn main() <Console, Alloc> {
+  b = Body(x: 1.0, y: 2.0, vx: 0.5, vy: 0.0, radius: 0.1, brightness: 1.0)
+  next = step_x(b, 2.0)
+  print("{next.x} {next.y} {next.radius}")
+}
+```
+
+This prints `2.0 2.0 0.1`. The base expression is evaluated once, and every field not named after it is copied from `base`. Writing `Body(..b)` with no overrides copies every field.
+
+When the struct has no `Copy` and any copied field has no `Copy`, `..take base` moves the unmentioned fields out of `base` and drops any overridden fields. Overridden field expressions may still read from `base` before it is moved, as in `State(..take s, step: s.step + 1)`. If every copied field has `Copy`, `..base` without `take` borrows `base` without moving it.
+
+Writing `..base` after a field argument, naming a field twice, naming a field the struct does not have, giving a `base` of another type, using `..` in a call that does not build a struct, or updating a struct with a private field from another module is refused.
+
 ## Defaults
 
 A field may have a default, written after its type with `=`, as a [parameter's](functions.md) is. A default is a fixed value, and any field may have one, wherever it stands. Construction may then leave the field out.
@@ -210,6 +244,7 @@ A top-level value that needs an effect is refused: one that prints, reads a file
 | `struct S { a: T }` | A struct with a field `a` of type `T`, one field to a line |
 | `struct S { a: T = e }` | The same, where construction may leave `a` out and it is `e` |
 | `S(a: e)` | A `S` whose field `a` is `e`, every field named |
+| `S(..base, a: e)` or `S(..take base, a: e)` | A `S` with `a` as `e` and every other field copied or moved from `base` |
 | `s.a` | The field `a` of `s` |
 | `s.a = e` | Replaces the field `a` of the `mut` `s` |
 | `struct S[n: Nat] { a: 0..n }` | A struct whose field has a bound that is a whole number the type names |
