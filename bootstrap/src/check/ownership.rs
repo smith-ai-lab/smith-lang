@@ -3162,6 +3162,27 @@ impl<'a> Walk<'a> {
             }
         }
         Self::record_borrows(st, &call_holder, &arg_borrows);
+        let base_holder = format!("<update-base@{}>", addr(call));
+        let base_is_place = call.base().is_some_and(|b| self.place(&b.value).is_some());
+        if let Some(base_arg) = call.base() {
+            if base_is_place {
+                if let Some(path) = self
+                    .borrow_place(&base_arg.value)
+                    .or_else(|| self.place(&base_arg.value))
+                {
+                    Self::record_borrows(st, &base_holder, &[path]);
+                }
+            } else {
+                self.eval_struct_update_base(
+                    st,
+                    call,
+                    base_arg,
+                    (name, written, value_fn.is_some()),
+                    &call_holder,
+                    &mut arg_borrows,
+                );
+            }
+        }
         for (arg_ix, arg) in call.args.iter().enumerate() {
             if (is_device && arg_ix == 0) || arg.spread.is_some() {
                 continue;
@@ -3310,97 +3331,18 @@ impl<'a> Walk<'a> {
                         ),
                     );
                 }
-            }
-            Self::record_borrows(st, &call_holder, &new_borrows);
-            merge_borrows(&mut arg_borrows, new_borrows);
-        }
-        if let Some(base_arg) = call.base() {
-            let is_struct_update = call.qualifier.is_none()
-                && call.through.is_none()
-                && value_fn.is_none()
-                && (defs.struct_with_args_at(call.name_pos, name).is_some()
-                    || self
-                        .scope
-                        .aliases
-                        .iter()
-                        .any(|(n, ty)| n == name && matches!(ty, Ty::Struct(..))));
-            let (base_flow, consumes_base) = if is_struct_update {
-                let copied_non_copy = if let Some(Ty::Struct(s, args)) =
-                    self.types.get(&addr(&base_arg.value))
-                {
-                    let def = &defs.file.structs[*s];
-                    def.fields.iter().enumerate().any(|(i, f)| {
-                        let is_overridden = call
-                            .field_args()
-                            .iter()
-                            .any(|a| a.name.as_ref().is_some_and(|(n, _)| n == &f.name));
-                        !is_overridden && !copies(defs, self.scope, &defs.fields[*s][i].subst(args))
-                    })
-                } else {
-                    false
-                };
-                let base_is_place = self.written_place(&base_arg.value);
-                let base_copies = self.copies(&base_arg.value);
-                let base_is_temp = self.place(&base_arg.value).is_none();
-                if let Some(at) = base_arg.take {
-                    let why = if !base_is_place {
-                        Some("it is a new value, which nothing else holds".to_string())
-                    } else if base_copies {
-                        self.types
-                            .get(&addr(&base_arg.value))
-                            .filter(|ty| !ty.unknown())
-                            .map(|ty| {
-                                format!(
-                                    "its type, `{}`, has `Copy`",
-                                    self.defs.text(ty, self.scope)
-                                )
-                            })
-                    } else {
-                        None
-                    };
-                    if let Some(why) = why
-                        && let Some(error) = self.error(
-                            at,
-                            format!(
-                                "`take` is written before an argument that is not given away, as {why}"
-                            ),
-                        )
-                    {
-                        error.fix = Some("take away `take`".to_string());
-                    }
-                } else if copied_non_copy && base_is_place {
-                    let at = base_arg.value.pos();
-                    let i = *self.marking.entry(addr(call)).or_insert_with(|| {
-                        self.unmarked.push((call.clone(), Vec::new()));
-                        self.unmarked.len() - 1
-                    });
-                    if !self.unmarked[i].1.contains(&at) {
-                        self.unmarked[i].1.push(at);
-                    }
-                }
-                let consumes =
-                    (base_arg.take.is_some() && !base_copies) || copied_non_copy || base_is_temp;
-                (if consumes { Flow::Stored } else { Flow::Lend }, consumes)
-            } else {
-                (Flow::Lend, false)
-            };
-            let new_borrows = self.eval(st, &base_arg.value, base_flow).borrows;
-            if consumes_base {
-                self.drops.consumed_updates.insert(addr(call));
-            }
-            if let Some(moved) = st.as_mut() {
-                let bad: Vec<(Path, Pos)> = moved
+                let bad_base: Vec<(Path, Pos)> = moved
                     .invalidated
                     .iter()
-                    .filter(|(h, _, _)| *h == call_holder)
+                    .filter(|(h, _, _)| *h == base_holder)
                     .map(|(_, p, at)| (p.clone(), *at))
                     .collect();
-                moved.invalidated.retain(|(h, _, _)| *h != call_holder);
-                for (borrowed, at) in bad {
+                moved.invalidated.retain(|(h, _, _)| *h != base_holder);
+                for (borrowed, at) in bad_base {
                     self.error(
                         at,
                         format!(
-                            "`{}` cannot be changed or given away here while a slice of it is passed to `{written}`",
+                            "`{}` cannot be changed or given away here while `{written}` reads it as its base",
                             self::written(&borrowed)
                         ),
                     );
@@ -3408,6 +3350,20 @@ impl<'a> Walk<'a> {
             }
             Self::record_borrows(st, &call_holder, &new_borrows);
             merge_borrows(&mut arg_borrows, new_borrows);
+        }
+        if let Some(moved) = st.as_mut() {
+            moved.borrows.retain(|(h, _)| *h != base_holder);
+            moved.invalidated.retain(|(h, _, _)| *h != base_holder);
+        }
+        if base_is_place && let Some(base_arg) = call.base() {
+            self.eval_struct_update_base(
+                st,
+                call,
+                base_arg,
+                (name, written, value_fn.is_some()),
+                &call_holder,
+                &mut arg_borrows,
+            );
         }
         if let Some(moved) = st.as_mut() {
             moved.borrows.retain(|(h, _)| *h != call_holder);
@@ -3501,6 +3457,135 @@ impl<'a> Walk<'a> {
         ) {
             error.fix = Some("take away `take`".to_string());
         }
+    }
+
+    /// Evaluates the `..base` argument of a struct update, checks `take`
+    /// markings, refuses implicitly dropping overridden `without Discard`
+    /// fields on consuming updates, and records any borrows into `call_holder`.
+    fn eval_struct_update_base(
+        &mut self,
+        st: &mut State,
+        call: &Call,
+        base_arg: &Arg,
+        (name, written, is_value_fn): (&str, &str, bool),
+        call_holder: &str,
+        arg_borrows: &mut Vec<Path>,
+    ) {
+        let defs = self.defs;
+        let is_struct_update = call.qualifier.is_none()
+            && call.through.is_none()
+            && !is_value_fn
+            && (defs.struct_with_args_at(call.name_pos, name).is_some()
+                || self
+                    .scope
+                    .aliases
+                    .iter()
+                    .any(|(n, ty)| n == name && matches!(ty, Ty::Struct(..))));
+        let (base_flow, consumes_base) = if is_struct_update {
+            let copied_non_copy =
+                if let Some(Ty::Struct(s, args)) = self.types.get(&addr(&base_arg.value)) {
+                    let def = &defs.file.structs[*s];
+                    def.fields.iter().enumerate().any(|(i, f)| {
+                        let is_overridden = call
+                            .field_args()
+                            .iter()
+                            .any(|a| a.name.as_ref().is_some_and(|(n, _)| n == &f.name));
+                        !is_overridden && !copies(defs, self.scope, &defs.fields[*s][i].subst(args))
+                    })
+                } else {
+                    false
+                };
+            let base_is_place = self.written_place(&base_arg.value);
+            let base_copies = self.copies(&base_arg.value);
+            let base_is_temp = self.place(&base_arg.value).is_none();
+            if let Some(at) = base_arg.take {
+                let why = if !base_is_place {
+                    Some("it is a new value, which nothing else holds".to_string())
+                } else if base_copies {
+                    self.types
+                        .get(&addr(&base_arg.value))
+                        .filter(|ty| !ty.unknown())
+                        .map(|ty| {
+                            format!("its type, `{}`, has `Copy`", self.defs.text(ty, self.scope))
+                        })
+                } else {
+                    None
+                };
+                if let Some(why) = why
+                    && let Some(error) = self.error(
+                        at,
+                        format!(
+                            "`take` is written before an argument that is not given away, as {why}"
+                        ),
+                    )
+                {
+                    error.fix = Some("take away `take`".to_string());
+                }
+            } else if copied_non_copy && base_is_place {
+                let at = base_arg.value.pos();
+                let i = *self.marking.entry(addr(call)).or_insert_with(|| {
+                    self.unmarked.push((call.clone(), Vec::new()));
+                    self.unmarked.len() - 1
+                });
+                if !self.unmarked[i].1.contains(&at) {
+                    self.unmarked[i].1.push(at);
+                }
+            }
+            let consumes =
+                (base_arg.take.is_some() && !base_copies) || copied_non_copy || base_is_temp;
+            if consumes
+                && let Some(Ty::Struct(s, args)) = self.types.get(&addr(&base_arg.value)).cloned()
+            {
+                let def = &defs.file.structs[s];
+                for (i, f) in def.fields.iter().enumerate() {
+                    let Some(over_arg) = call
+                        .field_args()
+                        .iter()
+                        .find(|a| a.name.as_ref().is_some_and(|(n, _)| n == &f.name))
+                    else {
+                        continue;
+                    };
+                    let field_ty = defs.fields[s][i].subst(&args);
+                    if let Some(cause) = undiscardable(defs, self.scope, &field_ty) {
+                        let (why, fix) = why_dropped(defs, self.scope, &field_ty, cause);
+                        let message = format!(
+                            "the old value of `{}` is dropped here, as replacing it discards it{why}",
+                            f.name
+                        );
+                        if let Some(error) = self.error(over_arg.value.pos(), message) {
+                            error.fix = Some(fix);
+                        }
+                    }
+                }
+            }
+            (if consumes { Flow::Stored } else { Flow::Lend }, consumes)
+        } else {
+            (Flow::Lend, false)
+        };
+        let new_borrows = self.eval(st, &base_arg.value, base_flow).borrows;
+        if consumes_base {
+            self.drops.consumed_updates.insert(addr(call));
+        }
+        if let Some(moved) = st.as_mut() {
+            let bad: Vec<(Path, Pos)> = moved
+                .invalidated
+                .iter()
+                .filter(|(h, _, _)| *h == call_holder)
+                .map(|(_, p, at)| (p.clone(), *at))
+                .collect();
+            moved.invalidated.retain(|(h, _, _)| *h != call_holder);
+            for (borrowed, at) in bad {
+                self.error(
+                    at,
+                    format!(
+                        "`{}` cannot be changed or given away here while a slice of it is passed to `{written}`",
+                        self::written(&borrowed)
+                    ),
+                );
+            }
+        }
+        Self::record_borrows(st, call_holder, &new_borrows);
+        merge_borrows(arg_borrows, new_borrows);
     }
 
     /// Whether the function a call names carries `net`, `time`, or `task`, which

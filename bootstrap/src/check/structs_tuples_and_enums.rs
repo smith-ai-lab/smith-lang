@@ -1164,6 +1164,24 @@ impl<'a> Checker<'a> {
                     format!("`{}` needs a value for {}", def.name, names(&missing)),
                 ));
             }
+        } else {
+            let missing_proofs: Vec<&str> = (def.fields.iter().enumerate())
+                .zip(&given)
+                .filter(|((i, f), given)| {
+                    !**given && f.ty.statement.is_none() && defs.is_proof_ty(&defs.fields[s][*i])
+                })
+                .map(|((_, f), _)| f.name.as_str())
+                .collect();
+            if !missing_proofs.is_empty() {
+                self.errors.push(Error::new(
+                    call.end,
+                    format!(
+                        "`{}` needs a value for {} when updated",
+                        def.name,
+                        names(&missing_proofs)
+                    ),
+                ));
+            }
         }
         if defs.cyclic[s] {
             return Ty::Unknown;
@@ -1210,7 +1228,8 @@ impl<'a> Checker<'a> {
             return;
         };
         let mut next = 0;
-        let mut args = Vec::new();
+        let mut explicit = Vec::new();
+        let mut given_places = vec![false; def.fields.len()];
         for arg in call.field_args() {
             let place = match &arg.name {
                 Some((name, _)) => def.fields.iter().position(|f| &f.name == name),
@@ -1220,8 +1239,64 @@ impl<'a> Checker<'a> {
                 }
             };
             if let Some(place) = place {
-                args.push((&arg.value, place));
+                given_places[place] = true;
+                explicit.push((&arg.value, place));
             }
+        }
+        let mut synthetic: Vec<(Expr, usize)> = Vec::new();
+        let mut temp_types: Vec<usize> = Vec::new();
+        if let Some(base) = call.base() {
+            let base_type_args = match self.types.get(&addr(&base.value)) {
+                Some(Ty::Struct(_, type_args)) => type_args.clone(),
+                _ => Vec::new(),
+            };
+            for (i, field) in def.fields.iter().enumerate() {
+                if !given_places[i]
+                    && field.ty.statement.is_none()
+                    && !defs.is_proof_ty(&defs.fields[s][i])
+                {
+                    synthetic.push((
+                        Expr::Field {
+                            of: Box::new(base.value.clone()),
+                            name: field.name.clone(),
+                            pos: base.value.pos(),
+                        },
+                        i,
+                    ));
+                }
+            }
+            for (expr, i) in &synthetic {
+                let Expr::Field { of, .. } = expr else {
+                    unreachable!()
+                };
+                // Register types for the cloned base chain so proof checking
+                // can recover the struct's type and its proof field facts.
+                let mut orig_cur = &base.value;
+                let mut clone_cur = &**of;
+                loop {
+                    if let Some(ty) = self.types.get(&addr(orig_cur)).cloned() {
+                        let key = addr(clone_cur);
+                        self.types.insert(key, ty);
+                        temp_types.push(key);
+                    }
+                    match (orig_cur, clone_cur) {
+                        (Expr::Field { of: o1, .. }, Expr::Field { of: o2, .. })
+                        | (Expr::Index { of: o1, .. }, Expr::Index { of: o2, .. }) => {
+                            orig_cur = o1;
+                            clone_cur = o2;
+                        }
+                        _ => break,
+                    }
+                }
+                let field_ty = defs.fields[s][*i].subst(&base_type_args);
+                let key = addr(expr);
+                self.types.insert(key, field_ty);
+                temp_types.push(key);
+            }
+        }
+        let mut args: Vec<(&Expr, usize)> = explicit;
+        for (expr, place) in &synthetic {
+            args.push((expr, *place));
         }
         self.contract_at(
             body,
@@ -1230,6 +1305,9 @@ impl<'a> Checker<'a> {
             function,
             signature,
         );
+        for key in temp_types {
+            self.types.remove(&key);
+        }
     }
 }
 
