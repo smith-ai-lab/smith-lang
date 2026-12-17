@@ -8,11 +8,12 @@ built:
   - "an array in the braces, written as a list is"
   - "a `List` or a `Slice` in the braces, written as [Repr](repr.md) says"
   - "a string whose interpolated expressions are all known at compile time, evaluated at compile time into static read-only data with no `Alloc`"
+  - "raw string literals `#\"...\"#` and `##\"...\"##` (one or more `#` before `\"`, closed by `\"` followed by the same number of `#`), single-line with no escapes and no interpolation"
 ---
 
 # Strings that hold expressions
 
-Every string literal may hold expressions in braces, and there is no other kind of string. Each expression is turned into text by the `Fmt` trait, and the pieces are joined into one `str`.
+A string literal in double quotes may hold expressions in braces. Each expression is turned into text by the `Fmt` trait, and the pieces are joined into one `str`. When text holds quotes, braces, or backslashes that should stay literal, write a [raw string](#raw-strings) instead.
 
 ```
 use std.console (Console, print)
@@ -93,6 +94,25 @@ fn show(x: i32, y: i32) <Console, Alloc> {
 - A brace that is not escaped always opens or closes an expression. A `}` on its own, as in `"a } b"`, is refused: "a `}` in a string closes no expression", with the fix "write `\}` for a brace". A `{` that is never closed, as in `"{x"`, is refused as a string with no closing quote.
 - A string literal ends on the line it starts. A string that runs onto the next line is refused: "this string has no closing quote on the line it starts". A line break in the text is written `\n`.
 
+## Raw strings
+
+One or more `#` directly before `"` opens a raw string, and `"` followed by the exact same number of `#` closes it. Inside a raw string, backslashes and braces are ordinary characters: nothing is escaped, and nothing is interpolated.
+
+```
+use std.console (Console, print)
+
+fn main() <Console> {
+  print(#"{"jsonrpc":"2.0","id":1}"#)
+  print(##"contains "# inside"##)
+}
+```
+
+This prints `{"jsonrpc":"2.0","id":1}` and then `contains "# inside`.
+
+- A `"` followed by fewer `#` than the opening delimiter is literal text. Add another `#` to both ends whenever the text contains the closing delimiter.
+- A raw string ends on the line it starts. A line break or end of file before the closing delimiter is refused: "this string has no closing quote on the line it starts".
+- A raw string never carries `Alloc`, and can be written anywhere a plain string literal can, including in a `match` or `is` pattern.
+
 ## The forms
 
 | Written | Is |
@@ -101,5 +121,6 @@ fn show(x: i32, y: i32) <Console, Alloc> {
 | `"\{"` and `"\}"` | A brace |
 | `"\n"`, `"\r"`, and `"\t"` | A line break, a carriage return, and a tab |
 | `"\""` and `"\\"` | A quote and a backslash |
+| `#"..."#`, `##"..."##` | A raw string with no escapes and no interpolation |
 
 Next: [Repr](repr.md)

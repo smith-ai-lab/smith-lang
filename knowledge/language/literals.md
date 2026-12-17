@@ -229,7 +229,7 @@ This prints `233`.
 
 ## Text, true, and false
 
-A string in double quotes is a `str`, which [Text and bytes](text.md) describes. A string may hold expressions in braces, as [Strings that hold expressions](interpolation.md) says.
+A string in double quotes is a `str`, which [Text and bytes](text.md) describes. A string may hold expressions in braces, or be written raw as `#"..."#` or `##"..."##` with no escapes and no interpolation, as [Strings that hold expressions](interpolation.md) says.
 
 ```
 use std.console (Console, print)
@@ -295,6 +295,7 @@ xs = [1, 2, 3, 4]
 | `'a'` | The code of a character | `97..98` |
 | `2.5`, `1e-5` | A float | `f64` when nothing decides |
 | `"hi"` | A text | `str` |
+| `#"hi"#` | A raw text (no escapes or interpolation) | `str` |
 | `true`, `false` | The cases of `bool` | `bool` |
 | `[1, 2, 3]` | An array | An array of three elements |
 

@@ -901,6 +901,63 @@ fn expression(lx: take Lexer, start: Pos, fuel: u64) -> (Lexer, Option[List[Toke
   }
 }
 
+fn count_hashes(src: Slice[Byte], at: Nat) -> Nat {
+  mut n: Nat = 0
+  if at <= src.size {
+    loop i in at..src.size {
+      if src[i] == '#' { n = saturating_add(n, 1) } else { break }
+    }
+  }
+  n
+}
+
+fn has_hashes(src: Slice[Byte], at: Nat, count: Nat) -> bool {
+  mut matched: Nat = 0
+  loop i in 0..count {
+    match byte_at(src, saturating_add(at, i)) {
+      .some(b) { if b == '#' { matched = saturating_add(matched, 1) } else { break } }
+      .none { break }
+    }
+  }
+  matched == count
+}
+
+// Reads a raw string literal opened by `hashes` `#` characters and `"`, closed
+// by `"` followed by `hashes` `#` characters, with no escapes or interpolation.
+fn raw_string(lx: take Lexer, start: Pos, hashes: Nat) -> Lexer <Alloc> {
+  rounds = lx.src.size
+  mut next = lx
+  loop i in 0..hashes { next = bump(take next) }
+  next = bump(take next)
+  from = next.at
+  mut end = next.at
+  loop round in 0..rounds {
+    match byte_at(next.src, next.at) {
+      .none {
+        end = next.at
+        next = error_at(take next, start, unclosed())
+        break
+      }
+      .some(c) {
+        if c == '\n' {
+          end = next.at
+          next = error_at(take next, start, unclosed())
+          break
+        } else if c == '"' and has_hashes(next.src, saturating_add(next.at, 1), hashes) {
+          end = next.at
+          next = bump(take next)
+          loop i in 0..hashes { next = bump(take next) }
+          break
+        } else {
+          next = bump(take next)
+        }
+      }
+    }
+  }
+  text = text_of(next.src, from, end)
+  push_token(take next, .string(text), start)
+}
+
 // Reads what starts with `c`, which is not a line break: a space, a
 // comment, or a token.
 fn token(lx: take Lexer, start: Pos, c: Byte, fuel: u64) -> Lexer <Alloc>
@@ -912,6 +969,13 @@ fn token(lx: take Lexer, start: Pos, c: Byte, fuel: u64) -> Lexer <Alloc>
     comment(take lx, start)
   } else if c == '"' {
     if fuel > 0 { string(take lx, start, fuel - 1) } else { lx }
+  } else if c == '#' {
+    hashes = count_hashes(lx.src, lx.at)
+    if byte_at(lx.src, saturating_add(lx.at, hashes)) == .some('"') {
+      raw_string(take lx, start, hashes)
+    } else {
+      punct(take lx, start)
+    }
   } else if c == '\'' {
     character(take lx, start)
   } else if is_name_start(c) {

@@ -13,6 +13,7 @@ built:
   - "`case_name` and `code` patterns: `.fn`, `.match`, `.for`, and `.loop` accepted as enum case names, and `code { ... }` patterns in `match` arms"
   - "`??`: right-associative fallback operator over `Try` at lowest binary precedence (below `|>`), allowing `return [ expr ]` or `break` as its right side"
   - "`is`: pattern-matching predicate `expr is pattern` at comparison precedence, giving `bool` and refusing variable bindings in `pattern`"
+  - "`RAW_STRING`: single-line raw string literals `#\"...\"#`, `##\"...\"##`, and so on (one or more `#` directly before `\"`, closed by `\"` followed by the same number of `#`, with no escapes and no `{...}` interpolation)"
 ---
 
 # Smith grammar
@@ -33,6 +34,7 @@ This grammar is the single source of truth for syntax. It is a first draft, and 
 - Literals keep their source spelling, so `0x10` and `16` stay distinct in the syntax tree.
 - A string may hold expressions in braces. The lexer returns the text before a `{`, then ordinary tokens up to the matching `}`, then resumes the string.
 - Inside a string, `TEXT` is a run of characters other than `"`, `\`, `{`, `}`, and a line break. `ESCAPE` is a backslash followed by one of `"`, `\`, `{`, `}`, `n`, `r`, or `t`. A backslash before anything else, a `}` that closes no expression, and a line break before the closing quote are errors.
+- A raw string, `RAW_STRING`, starts with one or more `#` directly before `"` and ends at `"` followed by the exact same number of `#`. Inside a raw string, every character except a line break is literal: backslashes are not escapes, braces do not interpolate, and a `"` followed by fewer `#` than the opening delimiter is literal text. A line break or end of file before the closing delimiter is an error. A `#` not followed by zero or more `#` and `"` is an unexpected character.
 
 ## Precedence
 
@@ -121,7 +123,7 @@ primary    = IDENT | LITERAL | string | "(" [ expr { "," expr } ] ")" | array
            | case | if | match | for | loop | lambda ;
 array      = "[" [ expr { "," expr } [ "," ] ] "]" ;
 
-string     = '"' { TEXT | ESCAPE | "{" expr "}" } '"' ;
+string     = '"' { TEXT | ESCAPE | "{" expr "}" } '"' | RAW_STRING ;
 case       = "." case_name [ "(" [ args ] ")" ] ;
 if         = "if" expr block [ "else" ( block | if ) ] ;
 match      = "match" expr "{" { pattern block } "}" ;
