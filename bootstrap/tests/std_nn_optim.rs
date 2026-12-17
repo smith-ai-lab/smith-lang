@@ -1246,6 +1246,7 @@ use std.console (Console, print)
 use std.nn (l1_norm, l2_norm, rms_norm)
 use std.nn.delta
 use std.nn.linear
+use std.nn.linear (Linear)
 use std.nn.norm
 use std.nn.pc
 use std.nn.swiglu

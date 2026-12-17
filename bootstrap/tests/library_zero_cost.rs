@@ -92,10 +92,19 @@ fn unimported_library_modules_cost_nothing_for_hello() {
 fn nested_and_top_level_std_modules_are_looked_up_by_name() {
     assert!(!library_text("console").is_empty());
     assert!(!library_text("nn.attention").is_empty());
-    assert!(!library_text("nn.memory").is_empty());
+    assert!(!library_text("nn.conv").is_empty());
+    assert!(!library_text("nn.delta").is_empty());
+    assert!(!library_text("nn.evo").is_empty());
+    assert!(!library_text("nn.linear").is_empty());
+    assert!(!library_text("nn.norm").is_empty());
     assert!(!library_text("nn.pc").is_empty());
     assert!(!library_text("nn.ssm").is_empty());
-    assert!(!library_text("nn.evo").is_empty());
+    assert!(!library_text("nn.swiglu").is_empty());
+    assert!(!library_text("nn.titans").is_empty());
+    assert!(!library_text("optim.adam").is_empty());
+    assert!(!library_text("optim.muon").is_empty());
+    assert!(!library_text("optim.sgd").is_empty());
+    assert_eq!(library_text("nn.memory"), "");
     assert_eq!(library_text("attention"), "");
     assert_eq!(library_text("pc"), "");
     assert_eq!(library_text("ssm"), "");
