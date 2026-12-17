@@ -289,9 +289,9 @@ fn main() <Console, Alloc> {
   evil = "'; DROP TABLE users; --"
   frag = sql.fragment("WITH ranked AS (SELECT *, ROW_NUMBER() OVER (ORDER BY age DESC) AS rn FROM users WHERE age >= ")
     |> sql.param(min_age)
-    |> sql.sql_text(" AND name <> ")
+    |> sql.text(" AND name <> ")
     |> sql.param(evil)
-    |> sql.sql_text(") SELECT * FROM ranked WHERE rn <= ")
+    |> sql.text(") SELECT * FROM ranked WHERE rn <= ")
     |> sql.param(10)
 
   s = sql.render_fragment_sqlite(frag)
@@ -347,14 +347,14 @@ use std.sql
 
 fn bad(name: str) -> sql.Fragment <Alloc> {
   sql.fragment("SELECT * FROM users")
-    |> sql.sql_text(" WHERE name = '{name}'")
+    |> sql.text(" WHERE name = '{name}'")
 }
 
 fn main() <Alloc> {
   _ = bad("alice")
 }
 "#;
-    check_refused(interp_append, &["sql_text", "literal"]);
+    check_refused(interp_append, &["text", "literal"]);
 
     // Internal fragment lowering helper is private and cannot be called from user code
     let private_helper = r#"
@@ -804,7 +804,7 @@ impl UserRepo[Repo] {
 
   fn frag(repo: Repo, min_age: Int) -> sql.Fragment <Alloc> {
     base = sql.fragment("SELECT * FROM users WHERE age >= ") |> sql.param(min_age)
-    sql.sql_text(text: " AND 1 = 1", f: base)
+    sql.text(sql: " AND 1 = 1", f: base)
   }
 }
 
@@ -861,20 +861,20 @@ fn main() <Alloc> {
 "#;
     check_refused(impl_bad_frag, &["fragment", "literal"]);
 
-    // 3. Named-arg dynamic `sql.sql_text(text: ..., f: ...)` is refused at compile time
+    // 3. Named-arg dynamic `sql.text(sql: ..., f: ...)` is refused at compile time
     let named_bad_text = r#"
 use std.sql
 
 fn bad(name: str) -> sql.Fragment <Alloc> {
   base = sql.fragment("SELECT * FROM users")
-  sql.sql_text(text: " WHERE name = '{name}'", f: base)
+  sql.text(sql: " WHERE name = '{name}'", f: base)
 }
 
 fn main() <Alloc> {
   _ = bad("alice")
 }
 "#;
-    check_refused(named_bad_text, &["sql_text", "literal"]);
+    check_refused(named_bad_text, &["text", "literal"]);
 
     // 4. First-class function value bypasses are refused at compile time
     let first_class_fragment = r#"
@@ -898,10 +898,10 @@ fn apply(f: fn(sql.Fragment, str) -> sql.Fragment <Alloc>, base: sql.Fragment, s
 }
 
 fn main() <Alloc> {
-  _ = apply(sql.sql_text, sql.fragment("SELECT 1"), " WHERE 1=1")
+  _ = apply(sql.text, sql.fragment("SELECT 1"), " WHERE 1=1")
 }
 "#;
-    check_refused(first_class_sql_text, &["sql_text", "compile time"]);
+    check_refused(first_class_sql_text, &["text", "compile time"]);
 
     let first_class_where = r#"
 use std.sql

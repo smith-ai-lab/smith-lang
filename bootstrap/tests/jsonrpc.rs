@@ -251,7 +251,7 @@ fn show_match(subject: &str, indent: &str) -> String {
 /// header of every program.
 fn header() -> String {
     format!(
-        "use std.console (Console, print)\nuse std.json (raw_json, raw_text)\nuse std.jsonrpc\nuse std.text as texts\n\nfn show(s: str) <Console, Alloc> {{\n  match jsonrpc.read(s) {{\n    .ok(.one(m)) {{\n      {}\n    }}\n    .ok(.many(ms)) {{\n      print(\"batch {{ms.size}}\")\n      loop x in ms {{\n        match x {{\n          .ok(m) {{\n            {}\n          }}\n          .err(f) {{ print(\"member failure {{f.code}}\") }}\n        }}\n      }}\n    }}\n    .err(f) {{ print(\"failure {{f.code}} {{f.message}}\") }}\n  }}\n}}\n\n",
+        "use std.console (Console, print)\nuse std.json (raw, raw_text)\nuse std.jsonrpc\nuse std.text as texts\n\nfn show(s: str) <Console, Alloc> {{\n  match jsonrpc.read(s) {{\n    .ok(.one(m)) {{\n      {}\n    }}\n    .ok(.many(ms)) {{\n      print(\"batch {{ms.size}}\")\n      loop x in ms {{\n        match x {{\n          .ok(m) {{\n            {}\n          }}\n          .err(f) {{ print(\"member failure {{f.code}}\") }}\n        }}\n      }}\n    }}\n    .err(f) {{ print(\"failure {{f.code}} {{f.message}}\") }}\n  }}\n}}\n\n",
         show_match("m", "      "),
         show_match("m", "            ")
     )
@@ -399,7 +399,7 @@ fn with_raw(raw: &Option<String>, v: &str, params: bool, body: &str) -> String {
                 body.to_string()
             };
             format!(
-                "match raw_json({}) {{\n.ok({v}) {{\n{body}}}\n.err(e) {{ print(\"not json\") }}\n}}\n",
+                "match raw({}) {{\n.ok({v}) {{\n{body}}}\n.err(e) {{ print(\"not json\") }}\n}}\n",
                 lit(text)
             )
         }
@@ -905,11 +905,11 @@ fn refusal(source: &str) -> String {
 }
 
 fn parameters_that_are_no_object_or_array_and_a_batch_of_nothing_are_refused_where_they_are_written() {
-    let program = |body: &str| format!("use std.json (raw_json)\nuse std.jsonrpc\nuse std.text as texts\n\nfn main() <Alloc> {{\n{body}}}\n");
+    let program = |body: &str| format!("use std.json (raw)\nuse std.jsonrpc\nuse std.text as texts\n\nfn main() <Alloc> {{\n{body}}}\n");
     let notification = |params: &str| format!("jsonrpc.Notification(method: \"n\", params: {params})");
     // What is right is built.
     let right = program(&format!(
-        "  match raw_json(\"[1]\") {{\n    .ok(v) {{\n      match jsonrpc.array(v) {{\n        .some(p) {{ _ = {} }}\n        .none {{ }}\n      }}\n    }}\n    .err(e) {{ }}\n  }}\n  mut t = texts.new()\n  jsonrpc.write_batch(mut t, [.notification({})])\n  _ = texts.finish(take t)\n",
+        "  match raw(\"[1]\") {{\n    .ok(v) {{\n      match jsonrpc.array(v) {{\n        .some(p) {{ _ = {} }}\n        .none {{ }}\n      }}\n    }}\n    .err(e) {{ }}\n  }}\n  mut t = texts.new()\n  jsonrpc.write_batch(mut t, [.notification({})])\n  _ = texts.finish(take t)\n",
         notification("p"),
         notification(".none")
     ));
@@ -923,7 +923,7 @@ fn parameters_that_are_no_object_or_array_and_a_batch_of_nothing_are_refused_whe
         (notification(".array(jsonrpc.Array(json: v))"), "json"),
         (notification(".object(jsonrpc.Object(json: v))"), "json"),
     ] {
-        let wrong = refusal(&program(&format!("  match raw_json(\"3\") {{\n    .ok(v) {{ _ = {call} }}\n    .err(e) {{ }}\n  }}\n")));
+        let wrong = refusal(&program(&format!("  match raw(\"3\") {{\n    .ok(v) {{ _ = {call} }}\n    .err(e) {{ }}\n  }}\n")));
         assert!(wrong.contains(name), "{wrong:?} for {call}");
         assert_ne!(wrong, "", "{call} is refused");
     }
@@ -946,11 +946,11 @@ fn the_functions_that_make_parameters_check_the_value_they_are_given() {
     let mut body = String::new();
     for v in values {
         body += &format!(
-            "  match raw_json({}) {{\n    .ok(v) {{\n      match jsonrpc.object(v) {{\n        .some(p) {{ print(\"object\") }}\n        .none {{ print(\"no\") }}\n      }}\n      match jsonrpc.array(v) {{\n        .some(p) {{ print(\"array\") }}\n        .none {{ print(\"no\") }}\n      }}\n    }}\n    .err(e) {{ print(\"bad\") }}\n  }}\n",
+            "  match raw({}) {{\n    .ok(v) {{\n      match jsonrpc.object(v) {{\n        .some(p) {{ print(\"object\") }}\n        .none {{ print(\"no\") }}\n      }}\n      match jsonrpc.array(v) {{\n        .some(p) {{ print(\"array\") }}\n        .none {{ print(\"no\") }}\n      }}\n    }}\n    .err(e) {{ print(\"bad\") }}\n  }}\n",
             lit(v)
         );
     }
-    let source = format!("use std.console (Console, print)\nuse std.json (raw_json)\nuse std.jsonrpc\n\nfn main() <Console, Alloc> {{\n{body}}}\n");
+    let source = format!("use std.console (Console, print)\nuse std.json (raw)\nuse std.jsonrpc\n\nfn main() <Console, Alloc> {{\n{body}}}\n");
     let want: Vec<&str> = values
         .iter()
         .flat_map(|v| match v.as_bytes()[0] {

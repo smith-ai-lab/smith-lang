@@ -32,7 +32,7 @@ pub const ONCE: &[Test] = &[
 fn stateful_handler_around_mcp_stdio_lowers_and_runs() {
     let source = r#"use std.console (Console, print)
 use std.int (wrapping_add)
-use std.mcp (Messages, mcp, stdio, tool)
+use std.mcp (Messages, server, stdio, tool)
 
 effect Store {
   fn next_id() -> u64
@@ -48,7 +48,7 @@ fn bump(
 }
 
 fn serve() <Messages, Store, Alloc> {
-  with mcp(name: "counter", version: "1")
+  with server(name: "counter", version: "1")
   tool(bump)
 }
 

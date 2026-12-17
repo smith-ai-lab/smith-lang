@@ -155,12 +155,12 @@ fn hmac_digests_of(cases: &[(Vec<u8>, Vec<u8>)]) -> Vec<String> {
         body += &format!(
             "  k{k}: Slice[Byte] = {key_lit}\n\
              \x20 m{k}: Slice[Byte] = {msg_lit}\n\
-             \x20 d{k} = hmac_sha256(secret(k{k}), m{k})\n\
+             \x20 d{k} = hmac_sha256(wrap(k{k}), m{k})\n\
              \x20 loop i in 0..32 {{ print(\"{{reveal(d{k}[i])}}\") }}\n"
         );
     }
     let source = with_header(format!(
-        "use std.secret (reveal, secret)\nuse std.sha2 (hmac_sha256)\n\nfn main() <Console, Alloc> {{\n{body}}}\n"
+        "use std.secret (reveal, wrap)\nuse std.sha2 (hmac_sha256)\n\nfn main() <Console, Alloc> {{\n{body}}}\n"
     ));
     let program = lower(source.as_bytes()).unwrap_or_else(|e| panic!("{e:?} for\n{source}"));
     let out = scalar::run(&program);
@@ -562,7 +562,7 @@ fn hmac_sha256_has_no_secret_dependent_branches_or_memory_addresses() {
             let source = format!(
                 "use std.bits (bit_or, bit_xor)\n\
                  use std.console (Console)\n\
-                 use std.secret (Secret, is_zero, reveal, secret)\n\
+                 use std.secret (Secret, is_zero, reveal, wrap)\n\
                  use std.sha2 (hmac_sha256)\n\
                  struct Code {{ v: Byte }}\n\
                  impl Exit[Code] {{\n\
@@ -570,7 +570,7 @@ fn hmac_sha256_has_no_secret_dependent_branches_or_memory_addresses() {
                  }}\n\
                  fn check_tag(key: Secret[Slice[Byte]], msg: Slice[Byte], expected: Secret[[32]Byte]) -> Byte {{\n\
                    tag = hmac_sha256(key, msg)\n\
-                   mut diff: Secret[Byte] = secret(0)\n\
+                   mut diff: Secret[Byte] = wrap(0)\n\
                    loop i in 0..32 {{ diff = bit_or(diff, bit_xor(tag[i], expected[i])) }}\n\
                    reveal(diff)\n\
                  }}\n\
@@ -578,7 +578,7 @@ fn hmac_sha256_has_no_secret_dependent_branches_or_memory_addresses() {
                    k: Slice[Byte] = {key_lit}\n\
                    m: Slice[Byte] = {msg_lit}\n\
                    z: [32]Byte = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]\n\
-                   Code(v: check_tag(secret(k), m, secret(z)))\n\
+                   Code(v: check_tag(wrap(k), m, wrap(z)))\n\
                  }}\n"
             );
             let label = format!("hmac_sha256 key_size={ks} variant={variant}");
@@ -647,7 +647,7 @@ fn hmac_sha256_has_no_secret_dependent_branches_or_memory_addresses() {
 /// result cannot be compared with `==` or indexed by a `Secret`.
 fn hmac_sha256_carries_no_effect_and_its_program_never_calls_the_allocator() {
     let source = with_header(
-        "use std.secret (Secret, secret)\n\
+        "use std.secret (Secret, wrap)\n\
          use std.sha2 (hmac_sha256)\n\n\
          fn pure(key: Secret[Slice[Byte]], bytes: Slice[Byte]) -> Secret[[32]Byte] {\n\
            hmac_sha256(key, bytes)\n\
@@ -655,7 +655,7 @@ fn hmac_sha256_carries_no_effect_and_its_program_never_calls_the_allocator() {
          fn main() <Console> {\n\
            key: Slice[Byte] = [1, 2, 3, 4]\n\
            bytes: Slice[Byte] = [5, 6, 7]\n\
-           _ = pure(secret(key), bytes)\n\
+           _ = pure(wrap(key), bytes)\n\
            print(\"done\")\n\
          }\n"
         .to_string(),
@@ -671,7 +671,7 @@ fn hmac_sha256_carries_no_effect_and_its_program_never_calls_the_allocator() {
     assert!(!allocates, "for\n{source}");
 
     // Signature is a `Secret`, so `==` is refused.
-    let bad_eq = "use std.secret (Secret, secret)\n\
+    let bad_eq = "use std.secret (Secret, wrap)\n\
                   use std.sha2 (hmac_sha256)\n\
                   fn f(k: Secret[Slice[Byte]], m: Slice[Byte]) -> bool {\n\
                     hmac_sha256(k, m) == hmac_sha256(k, m)\n\
@@ -679,7 +679,7 @@ fn hmac_sha256_carries_no_effect_and_its_program_never_calls_the_allocator() {
                   fn main() {\n\
                     k: Slice[Byte] = [1]\n\
                     m: Slice[Byte] = [2]\n\
-                    _ = f(secret(k), m)\n\
+                    _ = f(wrap(k), m)\n\
                   }\n";
     assert!(
         check(bad_eq.as_bytes()).is_err(),
@@ -687,11 +687,11 @@ fn hmac_sha256_carries_no_effect_and_its_program_never_calls_the_allocator() {
     );
 
     // Indexing `Secret[Slice[Byte]]` by a `Secret` index is refused.
-    let bad_index = "use std.secret (Secret, secret)\n\
+    let bad_index = "use std.secret (Secret, wrap)\n\
                      fn f(k: Secret[Slice[Byte]], i: Secret[Byte]) -> Secret[Byte] { k[i] }\n\
                      fn main() {\n\
                        k: Slice[Byte] = [1, 2]\n\
-                       _ = f(secret(k), secret(0))\n\
+                       _ = f(wrap(k), wrap(0))\n\
                      }\n";
     assert!(
         check(bad_index.as_bytes()).is_err(),

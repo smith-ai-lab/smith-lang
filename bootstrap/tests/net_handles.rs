@@ -114,7 +114,7 @@ fn server(handle: u64) -> String {
     format!(
         "use std.console (Console)
 use std.list (copy, freeze)
-use std.mcp (Messages, mcp, stdio, tool)
+use std.mcp (Messages, server, stdio, tool)
 use std.net (Chunk, Net, NetError, connect, connection, handle, read, release, write)
 use std.text (from_utf8)
 
@@ -134,7 +134,7 @@ fn ask(word: str) -> Result[str, NetError] <Net, Alloc> {{
 }}
 
 fn serve() <Messages, Net, Alloc> {{
-  with mcp(name: \"peer\", version: \"1\")
+  with server(name: \"peer\", version: \"1\")
   tool(ask)
 }}
 

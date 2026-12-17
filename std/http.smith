@@ -4,7 +4,7 @@ use std.describe (Describe, Describer)
 use std.html (Html)
 use std.http1 (RequestHead, body_of, chunk, request_head)
 use std.int (saturating_add, saturating_sub)
-use std.json (In, RawJson, json_ended, json_in)
+use std.json (In, RawJson, ended, reader)
 use std.list (append, freeze, push, with_capacity)
 use std.message (HeaderName, HeaderValue, Method, Payload, bytes, check_value, content, content_type, header_name, header_value, html, json, text)
 use std.mcp (Incoming, Messages, Reply)
@@ -41,14 +41,6 @@ pub enum Response {
   with_body: WithBody
 }
 
-// The status of a response.
-pub fn status_of(r: Response) -> 100..600 {
-  match r {
-    .headers_only(h) { h.status }
-    .with_body(w) { w.status }
-  }
-}
-
 // The body of a response as text, or `""` when it has none or is not UTF-8.
 pub fn body_text(r: Response) -> str <Alloc> {
   match r {
@@ -64,6 +56,16 @@ pub struct Part {
 
 pub trait Status[E] {
   fn status(e: E) -> 100..600
+}
+
+// The status of a response.
+impl Status[Response] {
+  fn status(e: Response) -> 100..600 {
+    match e {
+      .headers_only(h) { h.status }
+      .with_body(w) { w.status }
+    }
+  }
 }
 
 pub struct NotFound {
@@ -309,7 +311,7 @@ pub struct Reading {
 }
 
 pub fn reading(params: take List[Param], path: take List[Part], query: take List[Part], body: str) -> Reading {
-  Reading(params: params, at: 0, name: "", body: false, depth: 0, top: false, path: path, query: query, has_body: body.size > 0, json: json_in(body))
+  Reading(params: params, at: 0, name: "", body: false, depth: 0, top: false, path: path, query: query, has_body: body.size > 0, json: reader(body))
 }
 
 fn current(r: Reading) -> str {
@@ -547,7 +549,7 @@ impl[A] FromRequest[A]
       .err(e) { Result.err(e) }
       .ok(v) {
         if w.has_body and takes_body(w) {
-          match json_ended(w.json) {
+          match ended(w.json) {
             .ok(done) { Result.ok(v) }
             .err(e) { Result.err(e) }
           }

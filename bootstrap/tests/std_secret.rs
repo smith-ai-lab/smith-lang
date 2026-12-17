@@ -60,10 +60,10 @@ fn assert_refused(label: &str, source: &str) {
 fn secret_same_of_secret_md_compiles_and_matches_equality() {
     let source = r#"use std.bits (bit_or, bit_xor)
 use std.console (Console, print)
-use std.secret (Secret, is_zero, reveal, secret)
+use std.secret (Secret, is_zero, reveal, wrap)
 
 fn same(a: Secret[[32]Byte], b: Secret[[32]Byte]) -> bool {
-  mut diff: Secret[Byte] = secret(0)
+  mut diff: Secret[Byte] = wrap(0)
   loop i in 0..32 { diff = bit_or(diff, bit_xor(a[i], b[i])) }
   reveal(is_zero(diff))
 }
@@ -93,11 +93,11 @@ fn main() <Console, Alloc> {
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
     17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 33
   ]
-  print("{same(secret(z), secret(z))}")
-  print("{same(secret(k1), secret(k2))}")
-  print("{same(secret(k1), secret(diff_first))}")
-  print("{same(secret(k1), secret(diff_mid))}")
-  print("{same(secret(k1), secret(diff_last))}")
+  print("{same(wrap(z), wrap(z))}")
+  print("{same(wrap(k1), wrap(k2))}")
+  print("{same(wrap(k1), wrap(diff_first))}")
+  print("{same(wrap(k1), wrap(diff_mid))}")
+  print("{same(wrap(k1), wrap(diff_last))}")
 }
 "#;
     assert_eq!(run_output(source), "true\ntrue\nfalse\nfalse\nfalse\n");
@@ -109,25 +109,25 @@ fn secret_operations_produce_exact_results_across_widths() {
     let source = r#"use std.bits (bit_and, bit_not, bit_or, bit_xor, shift_left, shift_right)
 use std.console (Console, print)
 use std.int (wrapping_add, wrapping_mul, wrapping_shift_left, wrapping_sub)
-use std.secret (Secret, is_zero, reveal, secret, select)
+use std.secret (Secret, is_zero, reveal, wrap, select)
 
 fn main() <Console, Alloc> {
-  a: Secret[Byte] = secret(250)
-  b: Secret[Byte] = secret(10)
-  c20: Secret[Byte] = secret(20)
-  c1: Secret[Byte] = secret(1)
-  c0: Secret[Byte] = secret(0)
-  c7: Secret[Byte] = secret(7)
-  c42: Secret[Byte] = secret(42)
-  c99: Secret[Byte] = secret(99)
-  c80: Secret[Byte] = secret(0x80)
+  a: Secret[Byte] = wrap(250)
+  b: Secret[Byte] = wrap(10)
+  c20: Secret[Byte] = wrap(20)
+  c1: Secret[Byte] = wrap(1)
+  c0: Secret[Byte] = wrap(0)
+  c7: Secret[Byte] = wrap(7)
+  c42: Secret[Byte] = wrap(42)
+  c99: Secret[Byte] = wrap(99)
+  c80: Secret[Byte] = wrap(0x80)
   print("{reveal(wrapping_add(a, b))}")
   print("{reveal(wrapping_sub(b, a))}")
   print("{reveal(wrapping_mul(c20, c20))}")
   print("{reveal(wrapping_shift_left(c1, 7))}")
 
-  x: Secret[Byte] = secret(0xF0)
-  y: Secret[Byte] = secret(0x3C)
+  x: Secret[Byte] = wrap(0xF0)
+  y: Secret[Byte] = wrap(0x3C)
   print("{reveal(bit_and(x, y))}")
   print("{reveal(bit_or(x, y))}")
   print("{reveal(bit_xor(x, y))}")
@@ -140,8 +140,8 @@ fn main() <Console, Alloc> {
   print("{reveal(select(is_zero(c0), c42, c99))}")
   print("{reveal(select(is_zero(c1), c42, c99))}")
 
-  s64: Secret[i64] = secret(-4)
-  ten64: Secret[i64] = secret(10)
+  s64: Secret[i64] = wrap(-4)
+  ten64: Secret[i64] = wrap(10)
   print("{reveal(wrapping_add(s64, ten64))}")
   print("{reveal(shift_right(s64, 1))}")
 }
@@ -157,106 +157,106 @@ fn secret_refuses_branching_indexing_division_and_formatting() {
     // `leaks` from `secret.md`: no Eq.
     assert_refused(
         "leaks (==)",
-        "use std.secret (Secret, secret)\nfn leaks(key: Secret[Byte], guess: Byte) -> bool { key == secret(guess) }\nfn main() { _ = leaks(secret(1), 1) }\n",
+        "use std.secret (Secret, wrap)\nfn leaks(key: Secret[Byte], guess: Byte) -> bool { key == wrap(guess) }\nfn main() { _ = leaks(wrap(1), 1) }\n",
     );
     // No Ord (<).
     assert_refused(
         "ordering (<)",
-        "use std.secret (Secret, secret)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> bool { a < b }\nfn main() { _ = f(secret(1), secret(2)) }\n",
+        "use std.secret (Secret, wrap)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> bool { a < b }\nfn main() { _ = f(wrap(1), wrap(2)) }\n",
     );
     // Refused as index into an array.
     assert_refused(
         "array index",
-        "use std.secret (Secret, secret)\nfn f(table: [4]Byte, key: Secret[Byte]) -> Byte { table[key] }\nfn main() { _ = f([1, 2, 3, 4], secret(0)) }\n",
+        "use std.secret (Secret, wrap)\nfn f(table: [4]Byte, key: Secret[Byte]) -> Byte { table[key] }\nfn main() { _ = f([1, 2, 3, 4], wrap(0)) }\n",
     );
     // Refused as index into a List.
     assert_refused(
         "list index",
-        "use std.secret (Secret, secret)\nfn f(table: List[Byte], key: Secret[Byte]) -> Byte { table[key] }\nfn main() <Alloc> { _ = f([1, 2, 3, 4], secret(0)) }\n",
+        "use std.secret (Secret, wrap)\nfn f(table: List[Byte], key: Secret[Byte]) -> Byte { table[key] }\nfn main() <Alloc> { _ = f([1, 2, 3, 4], wrap(0)) }\n",
     );
     // Refused as index into a Secret array.
     assert_refused(
         "secret array indexed by secret",
-        "use std.secret (Secret, secret)\nfn f(table: Secret[[4]Byte], key: Secret[Byte]) -> Secret[Byte] { table[key] }\nfn main() { _ = f(secret([1, 2, 3, 4]), secret(0)) }\n",
+        "use std.secret (Secret, wrap)\nfn f(table: Secret[[4]Byte], key: Secret[Byte]) -> Secret[Byte] { table[key] }\nfn main() { _ = f(wrap([1, 2, 3, 4]), wrap(0)) }\n",
     );
     // Refused as condition of `if`.
     assert_refused(
         "if condition (Secret[bool])",
-        "use std.secret (Secret, is_zero, secret)\nfn f(k: Secret[Byte]) -> Byte { if is_zero(k) { 1 } else { 0 } }\nfn main() { _ = f(secret(0)) }\n",
+        "use std.secret (Secret, is_zero, wrap)\nfn f(k: Secret[Byte]) -> Byte { if is_zero(k) { 1 } else { 0 } }\nfn main() { _ = f(wrap(0)) }\n",
     );
     // Refused as value of `match`.
     assert_refused(
         "match scrutinee (Secret[bool])",
-        "use std.secret (Secret, is_zero, secret)\nfn f(k: Secret[Byte]) -> Byte {\n  match is_zero(k) {\n    .true { 1 }\n    .false { 0 }\n  }\n}\nfn main() { _ = f(secret(0)) }\n",
+        "use std.secret (Secret, is_zero, wrap)\nfn f(k: Secret[Byte]) -> Byte {\n  match is_zero(k) {\n    .true { 1 }\n    .false { 0 }\n  }\n}\nfn main() { _ = f(wrap(0)) }\n",
     );
     // Refused as end of `loop`.
     assert_refused(
         "loop bound",
-        "use std.secret (Secret, secret)\nfn f(k: Secret[Byte]) {\n  loop i in 0..k { }\n}\nfn main() { f(secret(3)) }\n",
+        "use std.secret (Secret, wrap)\nfn f(k: Secret[Byte]) {\n  loop i in 0..k { }\n}\nfn main() { f(wrap(3)) }\n",
     );
     // Refused in division and remainder (`/` and `%`).
     assert_refused(
         "division (/)",
-        "use std.secret (Secret, secret)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Secret[Byte] { a / b }\nfn main() { _ = f(secret(6), secret(2)) }\n",
+        "use std.secret (Secret, wrap)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Secret[Byte] { a / b }\nfn main() { _ = f(wrap(6), wrap(2)) }\n",
     );
     assert_refused(
         "remainder (%)",
-        "use std.secret (Secret, secret)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Secret[Byte] { a % b }\nfn main() { _ = f(secret(6), secret(2)) }\n",
+        "use std.secret (Secret, wrap)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Secret[Byte] { a % b }\nfn main() { _ = f(wrap(6), wrap(2)) }\n",
     );
     // Refused in wrapping_div and wrapping_rem.
     assert_refused(
         "wrapping_div",
-        "use std.int (wrapping_div)\nuse std.secret (Secret, secret)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Secret[Byte] { wrapping_div(a, b) }\nfn main() { _ = f(secret(6), secret(2)) }\n",
+        "use std.int (wrapping_div)\nuse std.secret (Secret, wrap)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Secret[Byte] { wrapping_div(a, b) }\nfn main() { _ = f(wrap(6), wrap(2)) }\n",
     );
     assert_refused(
         "wrapping_rem",
-        "use std.int (wrapping_rem)\nuse std.secret (Secret, secret)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Secret[Byte] { wrapping_rem(a, b) }\nfn main() { _ = f(secret(6), secret(2)) }\n",
+        "use std.int (wrapping_rem)\nuse std.secret (Secret, wrap)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Secret[Byte] { wrapping_rem(a, b) }\nfn main() { _ = f(wrap(6), wrap(2)) }\n",
     );
     // Refused in string interpolation (`Fmt`).
     assert_refused(
         "string interpolation",
-        "use std.console (Console, print)\nuse std.secret (Secret, secret)\nfn main() <Console, Alloc> {\n  s: Secret[Byte] = secret(42)\n  print(\"{s}\")\n}\n",
+        "use std.console (Console, print)\nuse std.secret (Secret, wrap)\nfn main() <Console, Alloc> {\n  s: Secret[Byte] = wrap(42)\n  print(\"{s}\")\n}\n",
     );
     // Refused in `Repr`.
     assert_refused(
         "Repr",
-        "use std.secret (Secret, secret)\nfn f(s: Secret[Byte]) -> str <Alloc> { Repr.repr(s) }\nfn main() <Alloc> { _ = f(secret(42)) }\n",
+        "use std.secret (Secret, wrap)\nfn f(s: Secret[Byte]) -> str <Alloc> { Repr.repr(s) }\nfn main() <Alloc> { _ = f(wrap(42)) }\n",
     );
     // Refused in wrapping_div and wrapping_rem inside `requires` contracts too.
     assert_refused(
         "wrapping_div in requires",
-        "use std.int (wrapping_div)\nuse std.secret (Secret, reveal, secret)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Byte\n  requires reveal(wrapping_div(a, b)) == 0\n{\n  reveal(a)\n}\nfn main() { _ = f(secret(0), secret(1)) }\n",
+        "use std.int (wrapping_div)\nuse std.secret (Secret, reveal, wrap)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Byte\n  requires reveal(wrapping_div(a, b)) == 0\n{\n  reveal(a)\n}\nfn main() { _ = f(wrap(0), wrap(1)) }\n",
     );
     assert_refused(
         "wrapping_rem in requires",
-        "use std.int (wrapping_rem)\nuse std.secret (Secret, reveal, secret)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Byte\n  requires reveal(wrapping_rem(a, b)) == 0\n{\n  reveal(a)\n}\nfn main() { _ = f(secret(0), secret(1)) }\n",
+        "use std.int (wrapping_rem)\nuse std.secret (Secret, reveal, wrap)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Byte\n  requires reveal(wrapping_rem(a, b)) == 0\n{\n  reveal(a)\n}\nfn main() { _ = f(wrap(0), wrap(1)) }\n",
     );
     assert_refused(
         "Wrapping.wrapping_div in requires",
-        "use std.secret (Secret, reveal, secret)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Byte\n  requires reveal(Wrapping.wrapping_div(a, b)) == 0\n{\n  reveal(a)\n}\nfn main() { _ = f(secret(0), secret(1)) }\n",
+        "use std.secret (Secret, reveal, wrap)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Byte\n  requires reveal(Wrapping.wrapping_div(a, b)) == 0\n{\n  reveal(a)\n}\nfn main() { _ = f(wrap(0), wrap(1)) }\n",
     );
     // Refused in saturating_add, saturating_sub, saturating_mul.
     assert_refused(
         "saturating_add",
-        "use std.int (saturating_add)\nuse std.secret (Secret, secret)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Secret[Byte] { saturating_add(a, b) }\nfn main() { _ = f(secret(1), secret(2)) }\n",
+        "use std.int (saturating_add)\nuse std.secret (Secret, wrap)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Secret[Byte] { saturating_add(a, b) }\nfn main() { _ = f(wrap(1), wrap(2)) }\n",
     );
     assert_refused(
         "saturating_sub",
-        "use std.int (saturating_sub)\nuse std.secret (Secret, secret)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Secret[Byte] { saturating_sub(a, b) }\nfn main() { _ = f(secret(2), secret(1)) }\n",
+        "use std.int (saturating_sub)\nuse std.secret (Secret, wrap)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Secret[Byte] { saturating_sub(a, b) }\nfn main() { _ = f(wrap(2), wrap(1)) }\n",
     );
     assert_refused(
         "saturating_mul",
-        "use std.int (saturating_mul)\nuse std.secret (Secret, secret)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Secret[Byte] { saturating_mul(a, b) }\nfn main() { _ = f(secret(2), secret(3)) }\n",
+        "use std.int (saturating_mul)\nuse std.secret (Secret, wrap)\nfn f(a: Secret[Byte], b: Secret[Byte]) -> Secret[Byte] { saturating_mul(a, b) }\nfn main() { _ = f(wrap(2), wrap(3)) }\n",
     );
     // Refused on nested Secret[Secret[T]] in is_zero.
     assert_refused(
-        "nested is_zero(secret(secret(0)))",
-        "use std.secret (Secret, is_zero, secret)\nfn f(x: Byte) -> Secret[bool] { is_zero(secret(secret(x))) }\nfn main() { _ = f(0) }\n",
+        "nested is_zero(wrap(wrap(0)))",
+        "use std.secret (Secret, is_zero, wrap)\nfn f(x: Byte) -> Secret[bool] { is_zero(wrap(wrap(x))) }\nfn main() { _ = f(0) }\n",
     );
     // Private field cannot be read or constructed directly outside `std.secret`.
     assert_refused(
         "private field read",
-        "use std.secret (Secret, secret)\nfn f(s: Secret[Byte]) -> Byte { s.value }\nfn main() { _ = f(secret(1)) }\n",
+        "use std.secret (Secret, wrap)\nfn f(s: Secret[Byte]) -> Byte { s.value }\nfn main() { _ = f(wrap(1)) }\n",
     );
     assert_refused(
         "private field construct",
@@ -344,13 +344,13 @@ fn secret_scalar_ir_and_machine_code_have_no_branches_or_secret_loads() {
         let is_zero_only = name == "is_zero";
         let source = if is_zero_only {
             "use std.console (Console)\n\
-             use std.secret (Secret, is_zero, reveal, secret)\n\
+             use std.secret (Secret, is_zero, reveal, wrap)\n\
              struct Code { v: Byte }\n\
              impl Exit[Code] {\n\
                fn exit(value: Code) -> u8 <Console, Alloc> { value.v }\n\
              }\n\
              fn op(x: Byte) -> bool {\n\
-               reveal(is_zero(secret(x)))\n\
+               reveal(is_zero(wrap(x)))\n\
              }\n\
              fn main() -> Code {\n\
                if op(11) { Code(v: 1) } else { Code(v: 0) }\n\
@@ -361,14 +361,14 @@ fn secret_scalar_ir_and_machine_code_have_no_branches_or_secret_loads() {
                 "use std.bits (bit_and, bit_not, bit_or, bit_xor, shift_left, shift_right)\n\
                  use std.console (Console)\n\
                  use std.int (wrapping_add, wrapping_mul, wrapping_shift_left, wrapping_sub)\n\
-                 use std.secret (Secret, is_zero, reveal, secret, select)\n\
+                 use std.secret (Secret, is_zero, reveal, wrap, select)\n\
                  struct Code {{ v: Byte }}\n\
                  impl Exit[Code] {{\n\
                    fn exit(value: Code) -> u8 <Console, Alloc> {{ value.v }}\n\
                  }}\n\
                  fn op(x: Byte, y: Byte) -> Byte {{\n\
-                   a: Secret[Byte] = secret(x)\n\
-                   b: Secret[Byte] = secret(y)\n\
+                   a: Secret[Byte] = wrap(x)\n\
+                   b: Secret[Byte] = wrap(y)\n\
                    reveal({body})\n\
                  }}\n\
                  fn main() -> Code {{\n\
@@ -550,12 +550,12 @@ fn secret_choose_is_never_turned_into_a_jump_by_passes() {
 fn secret_is_zero_in_byte_loop_does_not_ice_in_unroll() {
     let source = r#"use std.console (Console, print)
 use std.int (wrapping_add)
-use std.secret (is_zero, reveal, secret)
+use std.secret (is_zero, reveal, wrap)
 
 fn count_zeros(xs: List[Byte]) -> u64 {
   mut count: u64 = 0
   loop i in 0..xs.size {
-    if reveal(is_zero(secret(xs[i]))) {
+    if reveal(is_zero(wrap(xs[i]))) {
       count = wrapping_add(count, 1)
     }
   }
@@ -573,12 +573,12 @@ fn main() <Console, Alloc> {
     assert_eq!(run_output(source), "7\n");
 }
 
-/// Regression test: `reveal(secret(slice))` on a `Secret[Slice[Byte]]` reads
+/// Regression test: `reveal(wrap(slice))` on a `Secret[Slice[Byte]]` reads
 /// the inner slice (not `.size`) with matching length and elements, and
 /// `proof.rs` propagates `Secret[Slice[Byte]]` argument sizes to callees.
 fn secret_slice_reveal_preserves_length_and_elements() {
     let source = r#"use std.console (Console, print)
-use std.secret (Secret, reveal, secret)
+use std.secret (Secret, reveal, wrap)
 
 fn first_byte(s: Secret[Slice[Byte]]) -> Secret[Byte]
   requires s.size > 0
@@ -588,7 +588,7 @@ fn first_byte(s: Secret[Slice[Byte]]) -> Secret[Byte]
 
 fn main() <Console, Alloc> {
   raw: Slice[Byte] = [10, 20, 30, 40, 50]
-  wrapped: Secret[Slice[Byte]] = secret(raw)
+  wrapped: Secret[Slice[Byte]] = wrap(raw)
   revealed = reveal(wrapped)
   print("{revealed.size}")
   loop i in 0..revealed.size {

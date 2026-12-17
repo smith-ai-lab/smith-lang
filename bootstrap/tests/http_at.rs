@@ -47,7 +47,7 @@ fn http_at_mounts_mcp_alongside_routes_and_shares_sql_state() {
     let source = r#"use std.console (Console, print)
 use std.http (BadRequest, Http, Request, Response, at, get, post, routes)
 use std.list (freeze, push)
-use std.mcp (mcp, tool)
+use std.mcp (server, tool)
 use std.message (Method, content, content_type)
 use std.sql
 use std.sql (Sql)
@@ -130,7 +130,7 @@ fn app() <Http, Sql, Alloc> {
   get("/notes", list_notes)
   post("/notes", create_note)
   at("/mcp") {
-    with mcp(name: "notes", version: "1", origins: ["https://notes.example"])
+    with server(name: "notes", version: "1", origins: ["https://notes.example"])
     tool(add_note)
     tool(list_notes)
   }
@@ -367,7 +367,7 @@ fn main() <Console, Alloc> {
 fn http_at_with_listen_and_sql_open_lowers_and_compiles() {
     let source = r#"use std.fs (Fs)
 use std.http (BadRequest, Http, at, get, listen, post, routes)
-use std.mcp (mcp, tool)
+use std.mcp (server, tool)
 use std.net (Net)
 use std.sql
 use std.sql (Sql)
@@ -427,7 +427,7 @@ fn app() <Http, Sql, Alloc> {
   get("/notes", list_notes)
   post("/notes", create_note)
   at("/mcp") {
-    with mcp(name: "notes", version: "1")
+    with server(name: "notes", version: "1")
     tool(add_note)
     tool(list_notes)
   }

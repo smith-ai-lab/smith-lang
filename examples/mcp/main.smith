@@ -1,6 +1,6 @@
 use std.console (Console)
 use std.int (checked_add, checked_div)
-use std.mcp (Messages, mcp, stdio, tool)
+use std.mcp (Messages, server, stdio, tool)
 
 // Adds two whole numbers.
 pub fn add(
@@ -26,7 +26,7 @@ pub fn divide(
 }
 
 pub fn serve() <Messages, Alloc> {
-  with mcp(name: "calc", version: "1")
+  with server(name: "calc", version: "1")
   tool(add)
   tool(divide)
 }

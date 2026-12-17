@@ -1,5 +1,5 @@
 use std.deserialize (Deserialize, ReadError, Reader, fail)
-use std.json (RawJson, from_json, raw_json, raw_text, to_json)
+use std.json (RawJson, encode, from_json, raw, raw_text)
 use std.list (push)
 use std.text (Text, append)
 
@@ -354,7 +354,7 @@ pub fn read(text: str) -> Result[Received, Failure] <Alloc> {
     }
   } else {
     // A value that is no object or array is a message that is none, or no JSON.
-    whole_text: Result[RawJson, ReadError] = raw_json(text)
+    whole_text: Result[RawJson, ReadError] = raw(text)
     match whole_text {
       .err(e) { .err(parse_error()) }
       .ok(raw) { .err(invalid_request()) }
@@ -364,8 +364,8 @@ pub fn read(text: str) -> Result[Received, Failure] <Alloc> {
 
 fn id_text(id: Id) -> str <Alloc> {
   match id {
-    .number(n) { to_json(n) }
-    .text(t) { to_json(t) }
+    .number(n) { encode(n) }
+    .text(t) { encode(t) }
     .null { "null" }
   }
 }
@@ -387,13 +387,13 @@ pub fn write(to: mut Text, message: Message) <Alloc> {
       append(mut to, ",\"id\":")
       append(mut to, id_text(r.id))
       append(mut to, ",\"method\":")
-      append(mut to, to_json(r.method))
+      append(mut to, encode(r.method))
       params_of(mut to, r.params)
       append(mut to, "\}")
     }
     .notification(n) {
       append(mut to, ",\"method\":")
-      append(mut to, to_json(n.method))
+      append(mut to, encode(n.method))
       params_of(mut to, n.params)
       append(mut to, "\}")
     }
@@ -408,9 +408,9 @@ pub fn write(to: mut Text, message: Message) <Alloc> {
         }
         .err(f) {
           append(mut to, ",\"error\":\{\"code\":")
-          append(mut to, to_json(f.code))
+          append(mut to, encode(f.code))
           append(mut to, ",\"message\":")
-          append(mut to, to_json(f.message))
+          append(mut to, encode(f.message))
           match f.data {
             .some(v) {
               append(mut to, ",\"data\":")

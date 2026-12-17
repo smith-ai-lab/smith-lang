@@ -59,10 +59,10 @@ fn a_function_the_program_lists_of_one_module_is_not_what_another_module_calls_b
     let main = "\
 use std.console (Console, print)
 use std.der (text)
-use std.json (raw_json, raw_text)
+use std.json (raw, raw_text)
 
 fn main() <Console, Alloc> {
-  match raw_json(\"[1, 2]\") {
+  match raw(\"[1, 2]\") {
     .ok(r) { print(raw_text(r)) }
     .err(e) { print(\"refused\") }
   }

@@ -5,10 +5,10 @@ description: std.mcp, with which a program is a Model Context Protocol server wh
 status: partial
 built:
   - "`Incoming`, `Reply`, the effect `Messages`, `Server` with `name`, `version`, `instructions`, `ttl`, and `origins`, and `reply_to(server, incoming)`, which answers one message of the protocol with one `Reply`, an enum of an answer, nothing, or a refusal with its 4xx status: `server/discover`, the checks of the version, of `_meta`, of the headers, and of the origin, and the failures with the statuses the protocol gives them, and -32601 with 404 for every other method; an origin the server does not list is refused with 403 and a failure with no id"
-  - "`mcp(name, version, instructions, ttl, origins)`, written with `with`, which answers the one message `messages` gives with what the lines after it say, `tool(f)` of a function that has `Function`, with `Deserialize` and `Describe` of its `Args`, which lists it with its name, its comment, and the schema of `Args` that `std.jsonschema` gives, and calls it for a `tools/call` of its name with the arguments read from the message, giving a value or a `Result` whose `.err` is a result marked as an error, `-32602` for arguments that do not fit, with the path and the problem of the `ReadError`, and for a tool the server has not, and `server/discover` telling of `tools` when a line offers one, and `stdio()`, which runs the lines once for each line of the standard input, writes each answer as one line, none for a notification, answers `Console` so that `print` goes to the standard error, and ends when input does"
+  - "`server(name, version, instructions, ttl, origins)`, written with `with`, which answers the one message `messages` gives with what the lines after it say, `tool(f)` of a function that has `Function`, with `Deserialize` and `Describe` of its `Args`, which lists it with its name, its comment, and the schema of `Args` that `std.jsonschema` gives, and calls it for a `tools/call` of its name with the arguments read from the message, giving a value or a `Result` whose `.err` is a result marked as an error, `-32602` for arguments that do not fit, with the path and the problem of the `ReadError`, and for a tool the server has not, and `server/discover` telling of `tools` when a line offers one, and `stdio()`, which runs the lines once for each line of the standard input, writes each answer as one line, none for a notification, answers `Console` so that `print` goes to the standard error, and ends when input does"
   - "the comment of a function given to `tool` and of the types it takes and gives reaches the executable, as `Describe` says of a type that is described, and no other does"
   - "the executable is entered through `local` of `project.smith`, which installs `stdio` and calls `main`, built with `smith build local` and run with `smith local`, as the example says, and the effects of a tool are required of the function that names it"
-  - "`Messages`'s operations `message` and `answer` are `pub`, so `std.http.at` and deployments handle `Messages` from outside `std.mcp`, and `at(\"/mcp\") { with mcp(...); tool(...) }` mounts an MCP server at an HTTP path"
+  - "`Messages`'s operations `message` and `answer` are `pub`, so `std.http.at` and deployments handle `Messages` from outside `std.mcp`, and `at(\"/mcp\") { with server(...); tool(...) }` mounts an MCP server at an HTTP path"
   - "not `resource` or `prompt`, which wait on handlers that are given more than a function that is passed by name"
 ---
 
@@ -17,7 +17,7 @@ built:
 `std.mcp` makes a program a server of the Model Context Protocol. A tool is a plain function. Its name is the function's name, its description is the comment on the function, and the schema of its input is made from its parameters.
 
 ```
-use std.mcp (Messages, mcp, tool)
+use std.mcp (Messages, server, tool)
 
 // Divides one whole number by another.
 fn divide(
@@ -36,7 +36,7 @@ fn divide(
 }
 
 pub fn main() <Messages, Alloc> {
-  with mcp(name: "calc", version: "1")
+  with server(name: "calc", version: "1")
   tool(divide)
 }
 ```
@@ -53,33 +53,33 @@ A tool is a function with a name. Each parameter is a member of the object a cli
 
 ## The tools of a server
 
-`mcp` takes what it needs by name, `name` and `version`, and `instructions`, `ttl`, and `origins` where they are wanted, as `fn mcp(body: fn() <Lines, Alloc>; name: str, version: str, ...)` says, and it is written with [`with`](../language/with.md), so the lines after it are what the server offers, and they are run for one message, the one `messages` gives, which they answer, and then `main` ends. A server does not loop: whatever carries the messages runs `main` again for the next. `tool(f)` answers a message that calls `f`, adds `f` to the answer of one that lists the tools, and does nothing for any other.
+`server` takes what it needs by name, `name` and `version`, and `instructions`, `ttl`, and `origins` where they are wanted, as `fn server(body: fn() <Lines, Alloc>; name: str, version: str, ...)` says, and it is written with [`with`](../language/with.md), so the lines after it are what the server offers, and they are run for one message, the one `messages` gives, which they answer, and then `main` ends. A server does not loop: whatever carries the messages runs `main` again for the next. `tool(f)` answers a message that calls `f`, adds `f` to the answer of one that lists the tools, and does nothing for any other.
 
 ```
 fn main() <Messages, Net, Alloc> {
-  with mcp(name: "pages", version: "1")
+  with server(name: "pages", version: "1")
   tool(add)
   tool(divide)
   tool(fetch_page)
 }
 ```
 
-`mcp` takes the name and the version of the server, and what else the protocol lets a server say of itself as arguments with defaults, so a server that says no more writes no more.
+`server` takes the name and the version of the server, and what else the protocol lets a server say of itself as arguments with defaults, so a server that says no more writes no more.
 
 One of those arguments is `ttl`, how many milliseconds a client may keep what it was told of the tools, the resources, and the prompts, and of a resource it read, before asking again. It is 0 when not given, so a client asks each time, and each such answer says it is `private`, for the caller who asked alone, since a [guard](http.md#who-may-call) may give two callers different lists.
 
-The server speaks the version of the protocol dated 2026-07-28, which has no handshake and keeps nothing between two requests. A client that sends `server/discover` is told the versions the server speaks, the capabilities its lines imply, and the instructions `mcp` was given, if any, and every result carries the server's name and version. A request that names a version the server does not speak is answered with the failure -32022 and the versions it does, and a client of an earlier version that begins with `initialize` is answered the same way.
+The server speaks the version of the protocol dated 2026-07-28, which has no handshake and keeps nothing between two requests. A client that sends `server/discover` is told the versions the server speaks, the capabilities its lines imply, and the instructions `server` was given, if any, and every result carries the server's name and version. A request that names a version the server does not speak is answered with the failure -32022 and the versions it does, and a client of an earlier version that begins with `initialize` is answered the same way.
 
 No tool is stored in a value. A tool may have any effects, and they are required of the function its name is written in, as [the effects of a function that is passed](../language/effects.md#a-lambdas-effects) are: a server with a tool that carries `Net` has a `main` that carries `Net`, so the first line of `main` says everything the server can reach. Which tool a message calls is settled when the program is built, and a call of a tool is a direct call.
 
-`tool` takes a function that has [`Function`](../language/traits.md#an-impl-for-a-function), which every function with a name is given, and that is how it has the function's name, its comment, and its parameters with theirs: it reads the arguments struct from the message with [`Deserialize`](deserialize.md), calls the function, and describes the struct with [`Describe`](describe.md) for a client that lists the tools. `tool` reads no code. `tool` carries an effect that `mcp` handles, which is how a line with no value to pass along reaches the message being answered.
+`tool` takes a function that has [`Function`](../language/traits.md#an-impl-for-a-function), which every function with a name is given, and that is how it has the function's name, its comment, and its parameters with theirs: it reads the arguments struct from the message with [`Deserialize`](deserialize.md), calls the function, and describes the struct with [`Describe`](describe.md) for a client that lists the tools. `tool` reads no code. `tool` carries an effect that `server` handles, which is how a line with no value to pass along reaches the message being answered.
 
 ## A resource
 
 A resource is something a client reads by its address. It is a plain function too: `resource` takes the pattern of the address and the function that gives what is there.
 
 ```
-use std.mcp (mcp, resource, tool)
+use std.mcp (server, resource, tool)
 
 // One note, by its number.
 fn note(id: Nat) -> Result[Note, NotFound] <store>
@@ -88,7 +88,7 @@ fn note(id: Nat) -> Result[Note, NotFound] <store>
 fn notes() -> List[Note] <store>
 
 fn main() <Messages, store, Alloc> {
-  with mcp(name: "notes", version: "1")
+  with server(name: "notes", version: "1")
   resource("notes://all", notes)
   resource("notes://note/:id", note)
   tool(add_note)
@@ -104,7 +104,7 @@ The description is the comment, as for a tool. What the function gives has [`Ser
 A prompt is a text a client offers its user, with blanks the user fills. It is a function that takes the blanks and gives the text.
 
 ```
-use std.mcp (mcp, prompt)
+use std.mcp (server, prompt)
 
 // Asks for a summary of one note at a length.
 fn summarise(
@@ -118,7 +118,7 @@ fn summarise(
 }
 
 fn main() <Messages, store, Alloc> {
-  with mcp(name: "notes", version: "1")
+  with server(name: "notes", version: "1")
   prompt(summarise)
 }
 ```
@@ -131,10 +131,10 @@ A client that lists the prompts is told of `summarise`, with its comment and its
 
 `std.mcp` does not ask who a caller is. Who may reach a server is a question about the request that carried the message, and so it belongs to what carries it: a server a client starts on the same machine is reached only by that client, and a server on the network is behind whatever [`std.http`](http.md) does to a request before it reaches [`at`](http.md#a-server-of-messages-at-a-path). Nothing of authorization is written in a tool, a resource, or a prompt.
 
-One check is `mcp`'s own, because the protocol asks it of every server whatever else guards it: where a message came from. A page in a browser can send a request to any server the browser reaches, and the browser says which page with the `Origin` header.
+One check is `server`'s own, because the protocol asks it of every server whatever else guards it: where a message came from. A page in a browser can send a request to any server the browser reaches, and the browser says which page with the `Origin` header.
 
 ```
-with mcp(name: "notes", version: "1", origins: ["https://notes.example"])
+with server(name: "notes", version: "1", origins: ["https://notes.example"])
 ```
 
 `origins` is a list of the origins a browser's page may call from, and it is empty when it is not given. A message with no `Origin` header is answered, as a client that is no browser sends none. A message with one is answered only when the list holds it, exactly as written, and is refused otherwise with 403. So a server that names no origin is closed to every page in a browser, and one that is to be called from a page names that page's origin. A message that came by the standard input has no headers and is always answered.
@@ -162,13 +162,13 @@ effect Messages {
 ```
 
 - `message` gives the message being answered, with what carried it knows of it: the headers of the request it came in, each name in small letters, and none for a message that came by the standard input.
-- `answer` takes what `mcp` says of it, a `Reply`: `.answer(text)`, the text of one message, `.nothing`, for a message that needs no answer, or `.refused((status, text))`, the text of a failure with a status of 400 to 499. Whoever carries messages over HTTP sends an answer as 200, nothing as 202 with no body, and a refusal with its status and its text. Whoever carries them another way writes the text of an answer and of a refusal and nothing for nothing, so `stdio` does. A reply never holds a text beside 202 or no text beside 200, and a refusal is never a 2xx or a 5xx, as the types say: the carrier picks the status of an answer and of nothing, and `mcp` gives one only to a refusal.
+- `answer` takes what `server` says of it, a `Reply`: `.answer(text)`, the text of one message, `.nothing`, for a message that needs no answer, or `.refused((status, text))`, the text of a failure with a status of 400 to 499. Whoever carries messages over HTTP sends an answer as 200, nothing as 202 with no body, and a refusal with its status and its text. Whoever carries them another way writes the text of an answer and of a refusal and nothing for nothing, so `stdio` does. A reply never holds a text beside 202 or no text beside 200, and a refusal is never a 2xx or a 5xx, as the types say: the carrier picks the status of an answer and of nothing, and `server` gives one only to a refusal.
 
-The protocol asks a server to hold the headers of a request to the message inside it, and to choose the status by how the message fails, so `mcp` does both and what carries the message knows nothing of the protocol. `mcp` refuses with status 400 a message whose `Mcp-Method` header is not its method, whose `Mcp-Name` header is not the tool, the prompt, or the address it names, or whose `MCP-Protocol-Version` header is not the version it says inside, each only where there are headers. It refuses with 404 a method it has not, answers with nothing a message that needs no answer, refuses with 400 a request that names a version the server does not speak or leaves out the `_meta` the protocol requires, as the protocol gives each of those failures, and refuses with 403 a message of an origin it does not list, with a failure that has no id. Every other answer is an `.answer`.
+The protocol asks a server to hold the headers of a request to the message inside it, and to choose the status by how the message fails, so `server` does both and what carries the message knows nothing of the protocol. `server` refuses with status 400 a message whose `Mcp-Method` header is not its method, whose `Mcp-Name` header is not the tool, the prompt, or the address it names, or whose `MCP-Protocol-Version` header is not the version it says inside, each only where there are headers. It refuses with 404 a method it has not, answers with nothing a message that needs no answer, refuses with 400 a request that names a version the server does not speak or leaves out the `_meta` the protocol requires, as the protocol gives each of those failures, and refuses with 403 a message of an origin it does not list, with a failure that has no id. Every other answer is an `.answer`.
 
-One message is answered by `reply_to(server, incoming)`, which takes a `Server` holding the arguments of `mcp` and gives the `Reply`, with no effect but `Alloc`, so that what carries the messages, and a test, need no handler to try it.
+One message is answered by `reply_to(server, incoming)`, which takes a `Server` holding the arguments of `server` and gives the `Reply`, with no effect but `Alloc`, so that what carries the messages, and a test, need no handler to try it.
 
-`mcp` asks for one message and gives its answer through the effect `Messages`, and does not know where it comes from. It does not read until input ends, so `main` needs no `diverge`. What answers `messages` is the deployment and not the program, and whatever carries the messages does any looping:
+`server` asks for one message and gives its answer through the effect `Messages`, and does not know where it comes from. It does not read until input ends, so `main` needs no `diverge`. What answers `messages` is the deployment and not the program, and whatever carries the messages does any looping:
 
 - A server a client starts on the same machine reads each line of the standard input as a message and writes each answer to the standard output. `stdio`, of `std.mcp`, is the handler that does it: it runs the rest of `main` once for each line, and ends when input does, installed in a [deployment](../language/deployments.md) as `listen` is.
 - A server on the network takes the message from an HTTP request, one request being one message, and gives the answer as its response, with nothing that loops, as the protocol's transport over HTTP says. In a [WebAssembly module](../compiler/backends.md#the-host-of-a-webassembly-module) the operations of `Messages` are imports, which the host supplies from the request it was called with.
@@ -196,10 +196,10 @@ pub fn local() <Console, Alloc> {
 
 | Written | Is |
 | --- | --- |
-| `with mcp(name: "calc", version: "1")` | A server whose offers are the lines that follow |
+| `with server(name: "calc", version: "1")` | A server whose offers are the lines that follow |
 | `tool(f)` | The function `f` offered as a tool |
 | `resource("notes://note/:id", f)` | What `f` gives, read at each address that fits the pattern |
 | `prompt(f)` | The text `f` gives, offered with its parameters as blanks |
 | `// ...` on a tool, a resource, a prompt, a parameter, or a field | The description a client is given |
 | `-> Result[T, E]` on a tool | `.err(e)` is a result marked as an error |
-| `at("/mcp") { with mcp(...) ... }` | The server at a path of an HTTP server |
+| `at("/mcp") { with server(...) ... }` | The server at a path of an HTTP server |

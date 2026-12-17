@@ -45,7 +45,7 @@ fn program(depth: usize) -> String {
     format!(
         "use std.console (Console, print)
 use std.deserialize (ReadError)
-use std.json (Json, from_json_as, to_json_as)
+use std.json (Json, from_json_as, encode_as)
 use std.list (freeze)
 use std.text (from_utf8)
 
@@ -62,7 +62,7 @@ fn s(bytes: take List[Byte]) -> str {{
   r: Result[E0, ReadError] = from_json_as(s([{}]), k)
   match r {{
     .ok(w) {{
-      match to_json_as(w, k) {{
+      match encode_as(w, k) {{
         .ok(u) {{ print(\"ok\") }}
         .err(c) {{ print(\"clash\") }}
       }}

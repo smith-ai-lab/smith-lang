@@ -84,7 +84,7 @@ const SHOW: &str = "fn show(r: Result[str, Clash]) <Console, Alloc> {\n  match r
 fn with_import(rest: String) -> String {
     let push: &[&str] = if rest.contains("push(") { &["push"] } else { &[] };
     let utf8: &[&str] = if rest.contains("from_utf8(") { &["from_utf8"] } else { &[] };
-    let json: Vec<&str> = ["Clash", "Json", "to_json", "to_json_as"]
+    let json: Vec<&str> = ["Clash", "Json", "encode", "encode_as"]
         .into_iter()
         .filter(|name| rest.contains(name) || SHOW.contains(name))
         .collect();
@@ -655,9 +655,9 @@ fn program(defs: &Defs, t: &Ty, v: &Val) -> String {
     let mut out = format!("{TEXT}{}", defs.source());
     out.push_str(&format!("fn main() <Console, Alloc> {{\n  v: {} = {}\n", defs.name(t), v.source()));
     for settings in SETTINGS {
-        out.push_str(&format!("  show(to_json_as(v, {}))\n", settings.source()));
+        out.push_str(&format!("  show(encode_as(v, {}))\n", settings.source()));
     }
-    out.push_str("  print(to_json(v))\n}\n");
+    out.push_str("  print(encode(v))\n}\n");
     with_import(out)
 }
 
@@ -692,18 +692,18 @@ struct Content {
 }
 
 fn main() <Console, Alloc> {
-  print(to_json(Point(x: 3, y: 4)))
-  print(to_json(Shape.empty))
-  print(to_json(Shape.square(4)))
-  print(to_json(Shape.circle(Circle(radius: 2))))
+  print(encode(Point(x: 3, y: 4)))
+  print(encode(Shape.empty))
+  print(encode(Shape.square(4)))
+  print(encode(Shape.circle(Circle(radius: 2))))
   nested: Option[Option[Byte]] = Option.some(Option.none)
-  print(to_json(nested))
+  print(encode(nested))
   mcp = Json(cases: .tag(\"type\"), names: .camel)
-  show(to_json_as(Shape.empty, mcp))
-  show(to_json_as(Shape.square(4), mcp))
-  show(to_json_as(Shape.circle(Circle(radius: 2)), mcp))
-  show(to_json_as(Content(input_schema: 1), mcp))
-  show(to_json_as(Point(x: 3, y: 4), Json(cases: .tag(\"type\"), names: .camel)))
+  show(encode_as(Shape.empty, mcp))
+  show(encode_as(Shape.square(4), mcp))
+  show(encode_as(Shape.circle(Circle(radius: 2)), mcp))
+  show(encode_as(Content(input_schema: 1), mcp))
+  show(encode_as(Point(x: 3, y: 4), Json(cases: .tag(\"type\"), names: .camel)))
 }
 "
     ));
@@ -771,7 +771,7 @@ fn a_text_is_written_so_that_the_reader_gives_the_same_bytes_back() {
     let all: Vec<u8> = pieces.concat();
     let run = |bytes: &[u8]| {
         let source = with_import(format!(
-            "{TEXT}fn main() <Console, Alloc> {{\n  print(to_json({}))\n}}\n",
+            "{TEXT}fn main() <Console, Alloc> {{\n  print(encode({}))\n}}\n",
             text_source(bytes)
         ));
         let printed = prints(&source);
@@ -788,7 +788,7 @@ fn the_least_and_the_greatest_of_each_whole_number_type_are_written_in_full() {
     let mut body = String::new();
     for (name, least, greatest) in INTS {
         body.push_str(&format!(
-            "  least_{name}: {name} = {least}\n  print(to_json(least_{name}))\n  greatest_{name}: {name} = {greatest}\n  print(to_json(greatest_{name}))\n"
+            "  least_{name}: {name} = {least}\n  print(encode(least_{name}))\n  greatest_{name}: {name} = {greatest}\n  print(encode(greatest_{name}))\n"
         ));
     }
     let source = with_import(format!("fn main() <Console, Alloc> {{\n{body}}}\n"));
@@ -806,7 +806,7 @@ fn camel_of(names: &[&str]) -> Vec<String> {
     }
     source.push_str("fn main() <Console, Alloc> {\n  j = Json(cases: .key, names: .camel)\n");
     for (i, name) in names.iter().enumerate() {
-        source.push_str(&format!("  show(to_json_as(N{i}({}: 1), j))\n", name));
+        source.push_str(&format!("  show(encode_as(N{i}({}: 1), j))\n", name));
     }
     source.push_str("}\n");
     let printed = prints(&with_import(source));
@@ -891,16 +891,16 @@ enum Shape2 {
 
 fn main() <Console, Alloc> {
   j = Json(cases: .tag(\"kind\"), names: .written)
-  show(to_json_as(Shape.empty, j))
-  show(to_json_as(Shape.circle(Circle(radius: 2)), j))
-  show(to_json_as(Shape.square(4), j))
-  show(to_json_as(Shape.pair((1, 2)), j))
-  show(to_json_as(Shape.maybe(Option.some(Circle(radius: 5))), j))
-  show(to_json_as(Shape.maybe(Option.none), j))
-  show(to_json_as(Shape.nested(Shape2.inner(Circle(radius: 6))), j))
-  show(to_json_as(Shape.nested(Shape2.nothing), j))
+  show(encode_as(Shape.empty, j))
+  show(encode_as(Shape.circle(Circle(radius: 2)), j))
+  show(encode_as(Shape.square(4), j))
+  show(encode_as(Shape.pair((1, 2)), j))
+  show(encode_as(Shape.maybe(Option.some(Circle(radius: 5))), j))
+  show(encode_as(Shape.maybe(Option.none), j))
+  show(encode_as(Shape.nested(Shape2.inner(Circle(radius: 6))), j))
+  show(encode_as(Shape.nested(Shape2.nothing), j))
   shapes: List[Shape] = [Shape.empty, Shape.square(1)]
-  show(to_json_as(shapes, j))
+  show(encode_as(shapes, j))
 }
 "
     ));
@@ -955,24 +955,24 @@ fn main() <Console, Alloc> {
   t = Json(cases: .tag(\"type\"), names: .written)
   v = Json(cases: .tag(\"value\"), names: .written)
   c = Circle(type: \"round\", radius: 2)
-  show(to_json_as(Shape.circle(c), t))
-  show(to_json_as(Shape.plain(Plain(radius: 1)), t))
-  show(to_json_as(c, t))
-  show(to_json_as(Shape.inner(Wrap.circle(c)), t))
+  show(encode_as(Shape.circle(c), t))
+  show(encode_as(Shape.plain(Plain(radius: 1)), t))
+  show(encode_as(c, t))
+  show(encode_as(Shape.inner(Wrap.circle(c)), t))
   l1: List[Shape] = [Shape.empty, Shape.circle(c), Shape.square(1)]
-  show(to_json_as(l1, t))
-  show(to_json_as(Holder(inside: Shape.circle(c)), t))
-  show(to_json_as(Shape.square(4), v))
-  show(to_json_as(Shape.empty, v))
-  show(to_json_as(Shape.plain(Plain(radius: 1)), v))
+  show(encode_as(l1, t))
+  show(encode_as(Holder(inside: Shape.circle(c)), t))
+  show(encode_as(Shape.square(4), v))
+  show(encode_as(Shape.empty, v))
+  show(encode_as(Shape.plain(Plain(radius: 1)), v))
   l2: List[Shape] = [Shape.square(1), Shape.circle(c)]
-  show(to_json_as(l2, t))
+  show(encode_as(l2, t))
   l3: List[Shape] = [Shape.circle(c), Shape.square(1)]
-  show(to_json_as(l3, v))
-  show(to_json_as(Named(my_tag: 1), Json(cases: .tag(\"myTag\"), names: .camel)))
-  show(to_json_as(Holder2.of(Named(my_tag: 1)), Json(cases: .tag(\"myTag\"), names: .camel)))
-  show(to_json_as(Holder2.of(Named(my_tag: 1)), Json(cases: .tag(\"my_tag\"), names: .camel)))
-  print(to_json(Shape.circle(c)))
+  show(encode_as(l3, v))
+  show(encode_as(Named(my_tag: 1), Json(cases: .tag(\"myTag\"), names: .camel)))
+  show(encode_as(Holder2.of(Named(my_tag: 1)), Json(cases: .tag(\"myTag\"), names: .camel)))
+  show(encode_as(Holder2.of(Named(my_tag: 1)), Json(cases: .tag(\"my_tag\"), names: .camel)))
+  print(encode(Shape.circle(c)))
 }
 
 enum Holder2 {
@@ -1010,7 +1010,7 @@ fn a_program_that_does_not_import_std_json_is_the_program_it_was() {
     // The same program, with the module imported and a function that writes
     // a value that nothing calls.
     let extended = with_import(format!(
-        "fn unused(p: Point) -> str <Alloc> {{ to_json(p) }}\n\n{items}"
+        "fn unused(p: Point) -> str <Alloc> {{ encode(p) }}\n\n{items}"
     ));
     let (a, b) = (lower(base.as_bytes()).unwrap(), lower(extended.as_bytes()).unwrap());
     assert_eq!(a, b);
@@ -1024,7 +1024,7 @@ fn to_json_asks_for_memory_in_proportion_to_the_text_it_gives() {
     // so that what the writing asks for is the difference of the two.
     let requests = |n: usize, write: bool| {
         let tail = if write {
-            "  t = to_json(xs)\n  print(\"{t.size}\")\n"
+            "  t = encode(xs)\n  print(\"{t.size}\")\n"
         } else {
             "  print(\"{xs.size}\")\n"
         };
@@ -1061,7 +1061,7 @@ fn a_rawjson_is_written_as_the_bytes_it_holds_and_under_value_when_a_case_holds_
         "\"a\\u00e9\\/b\"",
     ];
     let mut source = String::from(
-        "use std.console (Console, print)\nuse std.json (Clash, Json, RawJson, raw_json, to_json, to_json_as)\nuse std.text (from_utf8)\n\n\
+        "use std.console (Console, print)\nuse std.json (Clash, Json, RawJson, encode, encode_as, raw)\nuse std.text (from_utf8)\n\n\
          struct Invocation {\n  args: RawJson\n}\n\n\
          enum Reply {\n  result: RawJson\n  nothing\n}\n\n",
     );
@@ -1071,12 +1071,12 @@ fn a_rawjson_is_written_as_the_bytes_it_holds_and_under_value_when_a_case_holds_
     );
     for text in texts {
         source.push_str(&format!(
-            "  match raw_json({}) {{\n    .ok(r) {{ print(to_json(Invocation(args: r))) }}\n    .err(e) {{ print(\"err\") }}\n  }}\n",
+            "  match raw({}) {{\n    .ok(r) {{ print(encode(Invocation(args: r))) }}\n    .err(e) {{ print(\"err\") }}\n  }}\n",
             text_source(text.as_bytes())
         ));
     }
     source.push_str(
-        "  match raw_json(\"7\") {\n    .ok(seven) {\n      r = Reply.result(seven)\n      show(to_json_as(r, Json(cases: .key, names: .written)))\n      show(to_json_as(r, Json(cases: .tag(\"type\"), names: .written)))\n      show(to_json_as(r, Json(cases: .tag(\"value\"), names: .written)))\n    }\n    .err(e) { print(\"err\") }\n  }\n}\n",
+        "  match raw(\"7\") {\n    .ok(seven) {\n      r = Reply.result(seven)\n      show(encode_as(r, Json(cases: .key, names: .written)))\n      show(encode_as(r, Json(cases: .tag(\"type\"), names: .written)))\n      show(encode_as(r, Json(cases: .tag(\"value\"), names: .written)))\n    }\n    .err(e) { print(\"err\") }\n  }\n}\n",
     );
     let printed = String::from_utf8(prints(&source)).unwrap();
     let mut expected: Vec<String> = texts.iter().map(|t| format!("{{\"args\":{t}}}")).collect();

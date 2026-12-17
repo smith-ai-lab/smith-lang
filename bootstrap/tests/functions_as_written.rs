@@ -63,7 +63,7 @@ fn errors(source: &str) -> Vec<String> {
 /// that writes names as they are once confused.
 fn a_name_listed_from_one_library_module_is_no_other_modules_name() {
     let programs = [
-        "use std.json (Cases, to_json)\nuse std.html (Html, render, text)\n\nfn show(h: Html) {\n}\n\nfn main() <Alloc> {\n  show(render() {\n    text(to_json(1))\n  })\n}\n",
+        "use std.json (Cases, encode)\nuse std.html (Html, render, text)\n\nfn show(h: Html) {\n}\n\nfn main() <Alloc> {\n  show(render() {\n    text(encode(1))\n  })\n}\n",
         "use std.html (Html, render)\n\nfn f(s: Html) {\n}\n\nfn main() <Alloc> {\n  f(render() { })\n}\n",
         "use std.mcp (Incoming)\nuse std.jsonrpc (read)\n\nfn f(i: Incoming) {\n}\n\nfn main() <Alloc> {\n  match read(\"1\") {\n    .ok(r) { }\n    .err(e) { }\n  }\n}\n",
         "use std.text (new, finish)\nuse std.mcp (Incoming)\n\nfn f(i: Incoming) {\n}\n\nfn main() <Alloc> {\n  t = finish(new())\n}\n",

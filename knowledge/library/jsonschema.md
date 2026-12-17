@@ -4,7 +4,7 @@ title: JSON Schema
 description: std.jsonschema, a Describer that gives the JSON Schema of a type for the JSON that std.json writes and reads with the same settings, each comment as a description.
 status: partial
 built:
-  - "`std.jsonschema`, with `json_schema(json)` and `schema_text`, with which `Describe[T].describe` gives a JSON Schema of draft 2020-12 for the JSON that `to_json_as` writes and `from_json_as` reads with the same `Json`, with the comment of each type, field, and case as its `description`"
+  - "`std.jsonschema`, with `from_json(json)` and `schema_text`, with which `Describe[T].describe` gives a JSON Schema of draft 2020-12 for the JSON that `encode_as` writes and `from_json_as` reads with the same `Json`, with the comment of each type, field, and case as its `description`"
   - "not a `Map`, and no `$schema`; a type of another module has no description of its own, as [Describe](describe.md) says"
 ---
 
@@ -16,7 +16,7 @@ built:
 use std.console (Console, print)
 use std.describe (Describe)
 use std.json (Json)
-use std.jsonschema (json_schema, schema_text)
+use std.jsonschema (from_json, schema_text)
 
 // What the note is.
 struct Note {
@@ -28,7 +28,7 @@ struct Note {
 }
 
 fn main() <Console, Alloc> {
-  mut schema = json_schema(Json(cases: .key, names: .written))
+  mut schema = from_json(Json(cases: .key, names: .written))
   Describe[Note].describe(mut schema)
   print(schema_text(take schema))
 }
@@ -36,7 +36,7 @@ fn main() <Console, Alloc> {
 
 This prints, on one line, `{"description":"What the note is.","type":"object","properties":{"title":{"description":"What the note is called.","type":"string"},"weight":{"description":"How much it matters.","type":"integer","minimum":1,"maximum":5},"tags":{"type":"array","items":{"type":"string"}}},"required":["title","tags"]}`.
 
-The schema is of what the same `Json` writes and reads, so a value that `to_json_as` writes fits the schema of its type, and `from_json_as` reads a text exactly when it fits.
+The schema is of what the same `Json` writes and reads, so a value that `encode_as` writes fits the schema of its type, and `from_json_as` reads a text exactly when it fits.
 
 | Shape | Schema |
 | --- | --- |
@@ -50,7 +50,7 @@ The schema is of what the same `Json` writes and reads, so a value that `to_json
 | A struct | `{"type":"object","properties":`each field by its written name`,"required":`the fields that have no default and are not an `Option``}` |
 | An enum | `{"oneOf":`one schema for each case`}` |
 
-A field that has a default or is an `Option` is left out of `required`, which is where `from_json` reads a missing one. With `json_schema(json, unknown: .refuse)`, each object has `"additionalProperties":false`. With `Names.camel`, a field is named as `to_json_as` writes it.
+A field that has a default or is an `Option` is left out of `required`, which is where `from_json` reads a missing one. With `from_json(json, unknown: .refuse)`, each object has `"additionalProperties":false`. With `Names.camel`, a field is named as `encode_as` writes it.
 
 A case with `Cases.key` that holds nothing is `{"const":"name"}`, and one that holds a value is an object with the case's name as its only member. With `Cases.tag`, a case that holds nothing is an object with the tag as its only member, with a `const`, one that holds a struct is the struct's schema with the tag among its properties and required, and any other is an object with the tag and `value`.
 

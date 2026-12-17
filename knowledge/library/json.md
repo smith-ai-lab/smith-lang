@@ -4,21 +4,21 @@ title: JSON
 description: std.json, a format for Serialize and Deserialize that writes a value as JSON text and reads JSON text into a value, the settings that say how a case of an enum and the name of a field look, and RawJson, a part of the text that is read later.
 status: partial
 built:
-  - "`std.json`, which a program imports with `use std.json (to_json, to_json_as, Json)`, with `to_json` and `to_json_as` of any value that has `Serialize` and the `Json`, `Cases`, and `Names` of the settings, written in Smith from `Serialize` and `Writer` alone"
+  - "`std.json`, which a program imports with `use std.json (encode, encode_as, Json)`, with `encode` and `encode_as` of any value that has `Serialize` and the `Json`, `Cases`, and `Names` of the settings, written in Smith from `Serialize` and `Writer` alone"
   - "every shape of the table below, a case of an enum as a key and as a tag, `Names.camel`, and the refusal of a tag that is also a member, with `Clash`"
   - "`from_json` and `from_json_as` of any type that has `Deserialize` and `Discard`, which read the text with a `Reader` written in Smith, with `unknown`, a parameter of `from_json_as`, the errors with their line, column, and path, `describe`, and `RawJson` with its `Deserialize`, and nothing is built between the text and the value"
-  - "`RawJson` written with `to_json` as the bytes it holds, with `raw` of `Writer` and `Reader`, and under `value` where a case that is written with a tag holds it, `raw_json` and `raw_text`, and bytes that are not JSON, or not a text, written as a text"
-  - "`json_string(s)` and `written_member(name, json)`, which give a text as a string of JSON and a field's name as `to_json_as` writes it, for a format built on `std.json`, as [JSON Schema](jsonschema.md)"
+  - "`RawJson` written with `encode` as the bytes it holds, with `raw` of `Writer` and `Reader`, and under `value` where a case that is written with a tag holds it, `raw` and `raw_text`, and bytes that are not JSON, or not a text, written as a text"
+  - "`string(s)` and `written_member(name, json)`, which give a text as a string of JSON and a field's name as `encode_as` writes it, for a format built on `std.json`, as [JSON Schema](jsonschema.md)"
   - "not a float, which waits for `f64`, not a `Map`, which is not built, and not `JsonValue`"
 ---
 
 # JSON
 
-`std.json` writes a value as JSON and reads JSON into a value. `to_json` takes any value that has [`Serialize`](serialize.md) and gives the text, and `from_json` takes a text and gives any value that has [`Deserialize`](deserialize.md).
+`std.json` writes a value as JSON and reads JSON into a value. `encode` takes any value that has [`Serialize`](serialize.md) and gives the text, and `from_json` takes a text and gives any value that has [`Deserialize`](deserialize.md).
 
 ```
 use std.console (Console, print)
-use std.json (to_json)
+use std.json (encode)
 
 struct Point {
   x: Int
@@ -26,7 +26,7 @@ struct Point {
 }
 
 fn main() <Console, Alloc> {
-  print(to_json(Point(x: 3, y: 4)))
+  print(encode(Point(x: 3, y: 4)))
 }
 ```
 
@@ -65,11 +65,11 @@ enum Shape {
 }
 ```
 
-`to_json(Shape.empty)` is `"empty"`, `to_json(Shape.square(4))` is `{"square":4}`, and a `circle` of radius 2 is `{"circle":{"radius":2}}`. Every value is read back from what was written, whatever a case holds.
+`encode(Shape.empty)` is `"empty"`, `encode(Shape.square(4))` is `{"square":4}`, and a `circle` of radius 2 is `{"circle":{"radius":2}}`. Every value is read back from what was written, whatever a case holds.
 
 ## Settings
 
-JSON that another program defines has its own way to write a case and to name a field. The way is said once, in a `Json` value, and `to_json_as` writes with it.
+JSON that another program defines has its own way to write a case and to name a field. The way is said once, in a `Json` value, and `encode_as` writes with it.
 
 ```
 struct Json {
@@ -93,7 +93,7 @@ enum Unknown {
 }
 ```
 
-`to_json(x)` is `to_json_as(x, Json(cases: .key, names: .written))`, and `from_json(text)` is `from_json_as(text, Json(cases: .key, names: .written))`. `unknown` is for reading and is no part of `Json`: `from_json_as` takes it as a parameter of its own, so `to_json_as` cannot be given a setting that only reading has, and one that is given it is refused where it is written. It says what is done with a member of the input that the type has no field of, as [Reading](#reading) says.
+`encode(x)` is `encode_as(x, Json(cases: .key, names: .written))`, and `from_json(text)` is `from_json_as(text, Json(cases: .key, names: .written))`. `unknown` is for reading and is no part of `Json`: `from_json_as` takes it as a parameter of its own, so `encode_as` cannot be given a setting that only reading has, and one that is given it is refused where it is written. It says what is done with a member of the input that the type has no field of, as [Reading](#reading) says.
 
 **`Cases.tag`** writes the case's name as a member of the object, under the name given. With `.tag("type")`:
 
@@ -103,7 +103,7 @@ enum Unknown {
 | A struct | The struct's members after the tag, `{"type":"circle","radius":2}` |
 | Anything else | The value under `value`, `{"type":"square","value":4}` |
 
-**A tag that is also a member is refused.** An object has each name once, so the tag's name may not be the name of another member of the same object. `to_json_as` gives a `Result`, and the error says which enum, which case, and which name.
+**A tag that is also a member is refused.** An object has each name once, so the tag's name may not be the name of another member of the same object. `encode_as` gives a `Result`, and the error says which enum, which case, and which name.
 
 ```
 struct Clash {
@@ -112,7 +112,7 @@ struct Clash {
   member: str
 }
 
-fn to_json_as[T: Serialize](value: T, json: Json) -> Result[str, Clash] <Alloc>
+fn encode_as[T: Serialize](value: T, json: Json) -> Result[str, Clash] <Alloc>
 ```
 
 ```
@@ -121,19 +121,19 @@ struct Circle {
   radius: u64
 }
 
-to_json_as(Shape.circle(Circle(type: "round", radius: 2)), Json(cases: .tag("type"), names: .written))
+encode_as(Shape.circle(Circle(type: "round", radius: 2)), Json(cases: .tag("type"), names: .written))
 ```
 
-This is `.err(Clash(of: "Shape", case: "circle", member: "type"))`: the struct's field `type` would be written beside the tag `type`. The name compared is the one that is written, so with `Names.camel` a field `my_tag` clashes with `.tag("myTag")`. A case that holds anything but a struct is written under `value`, so `.tag("value")` clashes with every such case. The first clash met ends the writing, and no text is given. `to_json` writes no tag, has no clash, and gives a `str`.
+This is `.err(Clash(of: "Shape", case: "circle", member: "type"))`: the struct's field `type` would be written beside the tag `type`. The name compared is the one that is written, so with `Names.camel` a field `my_tag` clashes with `.tag("myTag")`. A case that holds anything but a struct is written under `value`, so `.tag("value")` clashes with every such case. The first clash met ends the writing, and no text is given. `encode` writes no tag, has no clash, and gives a `str`.
 
 **`Names.camel`** writes a field's name with each `_` taken out and the letter after it in upper case, so `input_schema` is `inputSchema`. A `_` stays where the byte before it is `_` or the byte after it is not a lower case letter, so `x_`, `a__b`, and `a_1` are written as they are and `_x` is `X`. No two names of lower case letters, digits, and `_` are written alike. The names of cases are written as they are.
 
 ```
-use std.json (Json, to_json_as)
+use std.json (Json, encode_as)
 
 mcp: Json = Json(cases: .tag("type"), names: .camel)
 
-fn reply(c: Content) -> Result[str, Clash] <Alloc> { to_json_as(c, mcp) }
+fn reply(c: Content) -> Result[str, Clash] <Alloc> { encode_as(c, mcp) }
 ```
 
 The settings hold for the whole value that is written or read. A type that needs another form writes its own `impl` of `Serialize`, as [Serialize](serialize.md#writing-it-yourself) shows, and no type carries a setting of its own.
@@ -194,7 +194,7 @@ mcp: Json = Json(cases: .tag("type"), names: .camel)
 
 With that setting `{"type":"circle","radius":2}` and `{"radius":2,"type":"circle"}` are `Shape.circle(Circle(radius: 2))`, `{"type":"square","value":4}` and `{"value":4,"type":"square"}` are `Shape.square(4)`, and `{"type":"empty"}` is `Shape.empty`. An object that has no tag is the error `missing` with the tag, at its `}`. The members besides the tag are the members of a struct that the case holds, with the rules above, or the one member `value` of any other value, and an object that holds a case that is not a struct has no other member. A name that is no case is the error `case`. When the tag is not the first member, the reader walks the bytes of the object once more to find it, and nothing is copied. Cases are read to any depth, and a case written with a tag asks for memory in proportion to the number of cases that are open round it.
 
-With `Names.camel`, a member is the field whose written name is exactly the member's name. `inputSchema` is the field `input_schema`, and `input_schema` is a member the type has no field of, so it is passed over or refused as `unknown` says. A name that `to_json_as` would not write, as `first_Name` or `_x`, is no field either. The names of cases and the tag are read as they are.
+With `Names.camel`, a member is the field whose written name is exactly the member's name. `inputSchema` is the field `input_schema`, and `input_schema` is a member the type has no field of, so it is passed over or refused as `unknown` says. A name that `encode_as` would not write, as `first_Name` or `_x`, is no field either. The names of cases and the tag are read as they are.
 
 ### What was wrong
 
@@ -229,18 +229,18 @@ With `from_json_as(text, json, unknown: .refuse)`, `{"x":1,"y":3,"z":0}` read as
 
 ## A part of the text that is read later
 
-`RawJson` is a value of the text of one JSON value that is not taken apart. It always holds one whole JSON value, as a `str` always holds UTF-8, so its field is not `pub`, and it is made by reading, or by `raw_json`, which checks.
+`RawJson` is a value of the text of one JSON value that is not taken apart. It always holds one whole JSON value, as a `str` always holds UTF-8, so its field is not `pub`, and it is made by reading, or by `raw`, which checks.
 
 ```
 struct RawJson {
   text: str
 }
 
-fn raw_json(text: str) -> Result[RawJson, ReadError] <Alloc>
+fn raw(text: str) -> Result[RawJson, ReadError] <Alloc>
 fn raw_text(raw: RawJson) -> str
 ```
 
-`raw_json("[1, 2] ")` is `.ok` of a `RawJson` that holds `[1, 2]`, as a piece of the text with the space round it left out, and shares its memory. A text that is not one whole JSON value is the error that reading it gives, so `raw_json(text)` is `.ok` exactly when `from_json(text)` of a `RawJson` is. `raw_text` gives the text.
+`raw("[1, 2] ")` is `.ok` of a `RawJson` that holds `[1, 2]`, as a piece of the text with the space round it left out, and shares its memory. A text that is not one whole JSON value is the error that reading it gives, so `raw(text)` is `.ok` exactly when `from_json(text)` of a `RawJson` is. `raw_text` gives the text.
 
 It has `Deserialize`: read from `std.json`'s reader (or another reader that implements [`ProvenRaw`](deserialize.md#the-shapes) for `RawJson`), it walks the bytes of the value once, proves its slice bounds and UTF-8 boundaries with the [kernel](../language/trust.md), and holds exactly its bytes with no space round it as a piece of the input that shares its memory. Read from any other `Reader`, `Deserialize` takes the bytes from `raw` and checks that they are one whole JSON value, so no reader can make a `RawJson` that holds bytes that are not one whole JSON value. Bytes that are not one value are the error `malformed` of that reader, and no `RawJson`. `from_json(raw_text(raw))` reads it later into a type.
 
@@ -253,7 +253,7 @@ struct Call {
 
 `{"name":"f","arguments":{"x": [1.5e3, "y"]}}` read as a `Call` has `{"x": [1.5e3, "y"]}` for `raw_text(call.arguments)`, with the space in it as it was.
 
-It has `Serialize` too, which writes its bytes where the value goes, as they are, with each space in them and every digit of each number: `to_json` of that `Call` is `{"name":"f","arguments":{"x": [1.5e3, "y"]}}`, and `1.50`, `1e400`, and a number of 40 digits are written as they were read. No program builds a `RawJson` from text, as its field is private, so `to_json` writes what it holds as it is and checks nothing. The bytes of another format are written as a text. Bytes that are not UTF-8 are written as a text with each byte that begins no character as U+FFFD. A `RawJson` that a case holds is a value that is not a struct, so with `Cases.tag` it is written under `value`, and `.tag("value")` clashes with it as it does with any such value. Both use `raw` with `"json"`, which [Serialize](serialize.md#the-shapes) and [Deserialize](deserialize.md#the-shapes) say. Written by another format, a `RawJson` is a text, and read from another format, it is the bytes of a text, so what a format writes it reads back.
+It has `Serialize` too, which writes its bytes where the value goes, as they are, with each space in them and every digit of each number: `encode` of that `Call` is `{"name":"f","arguments":{"x": [1.5e3, "y"]}}`, and `1.50`, `1e400`, and a number of 40 digits are written as they were read. No program builds a `RawJson` from text, as its field is private, so `encode` writes what it holds as it is and checks nothing. The bytes of another format are written as a text. Bytes that are not UTF-8 are written as a text with each byte that begins no character as U+FFFD. A `RawJson` that a case holds is a value that is not a struct, so with `Cases.tag` it is written under `value`, and `.tag("value")` clashes with it as it does with any such value. Both use `raw` with `"json"`, which [Serialize](serialize.md#the-shapes) and [Deserialize](deserialize.md#the-shapes) say. Written by another format, a `RawJson` is a text, and read from another format, it is the bytes of a text, so what a format writes it reads back.
 
 ## Memory
 
@@ -263,12 +263,12 @@ Reading asks for memory for the texts that hold an escape, for the lists of the 
 
 | Written | Is |
 | --- | --- |
-| `to_json(x)` | The JSON of `x`, with a case as a key and names as written |
-| `to_json_as(x, Json(cases: .tag("type"), names: .camel))` | `.ok` of the JSON of `x`, with the case under `type` and names in camel case, or `.err` of the first `Clash` |
+| `encode(x)` | The JSON of `x`, with a case as a key and names as written |
+| `encode_as(x, Json(cases: .tag("type"), names: .camel))` | `.ok` of the JSON of `x`, with the case under `type` and names in camel case, or `.err` of the first `Clash` |
 | `from_json(text)` | `.ok` of the value of the type the place needs, with a case as a key and names as written, or `.err` of the first `ReadError` |
 | `from_json_as(text, Json(cases: .tag("type"), names: .camel), unknown: .refuse)` | The same, with the case under `type`, names in camel case, and a member the type has no field of refused |
 | `describe(e)` | The words of an error, as `1:59: tools[2].timeout: expected a whole number, found a text` |
-| `json_string(s)` | `s` as a string of JSON, between its quotes |
-| `written_member(name, json)` | The name of a field as `to_json_as` writes it with the settings, as `input_schema` is `inputSchema` with `Names.camel` |
-| `RawJson` | One JSON value as its text, which `from_json` reads later and `to_json` writes as it is |
-| `raw_json(text)` | `.ok` of the `RawJson` of one whole JSON value, or the error that reading it gives |
+| `string(s)` | `s` as a string of JSON, between its quotes |
+| `written_member(name, json)` | The name of a field as `encode_as` writes it with the settings, as `input_schema` is `inputSchema` with `Names.camel` |
+| `RawJson` | One JSON value as its text, which `from_json` reads later and `encode` writes as it is |
+| `raw(text)` | `.ok` of the `RawJson` of one whole JSON value, or the error that reading it gives |

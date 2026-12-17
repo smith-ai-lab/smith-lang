@@ -1057,11 +1057,11 @@ fn main() {
 /// `[200]Option[Secret[Byte]]` must never heap-allocate their secret data.
 fn secret_arrays_and_secret_enum_arrays_never_heap_allocate() {
     let source = r#"use std.console (Console, print)
-use std.secret (Secret, reveal, secret, select)
+use std.secret (Secret, reveal, wrap, select)
 
 fn touch_secret_bytes(a: Secret[[200]Byte], b: Secret[[200]Byte], pick: Secret[bool]) -> Secret[Byte] {
   mut chosen = select(pick, a, b)
-  chosen[199] = secret(42)
+  chosen[199] = wrap(42)
   chosen[199]
 }
 
@@ -1072,7 +1072,7 @@ fn touch_secret_floats(a: Secret[[32]f32]) -> Secret[f32] {
 fn touch_secret_enum_array() -> Byte {
   arr: [200]Option[Secret[Byte]] = for i {
     if i == 150 {
-      .some(secret(77))
+      .some(wrap(77))
     } else {
       .none
     }
@@ -1086,12 +1086,12 @@ fn touch_secret_enum_array() -> Byte {
 fn main() <Console, Alloc> {
   raw_a: [200]Byte = for i { i % 200 }
   raw_b: [200]Byte = for i { (i + 1) % 200 }
-  sa: Secret[[200]Byte] = secret(raw_a)
-  sb: Secret[[200]Byte] = secret(raw_b)
-  r1 = reveal(touch_secret_bytes(sa, sb, secret(true)))
+  sa: Secret[[200]Byte] = wrap(raw_a)
+  sb: Secret[[200]Byte] = wrap(raw_b)
+  r1 = reveal(touch_secret_bytes(sa, sb, wrap(true)))
 
   raw_f: [32]f32 = for i { float(i) * 0.5 }
-  sf: Secret[[32]f32] = secret(raw_f)
+  sf: Secret[[32]f32] = wrap(raw_f)
   r2 = reveal(touch_secret_floats(sf))
 
   r3 = touch_secret_enum_array()
@@ -1590,10 +1590,10 @@ fn saxpy_vectorizer_preserves_ssa_dominance_for_header_const_limit() {
 /// - top-level `Secret[[200]Byte]` lowers and runs cleanly
 fn secret_edge_cases_enum_nested_and_top_level() {
     let source = r#"use std.console (Console, print)
-use std.secret (Secret, reveal, secret, select)
+use std.secret (Secret, reveal, wrap, select)
 
 TOP_RAW: [200]Byte = for i { (i * 3 + 7) % 251 }
-TOP_KEY: Secret[[200]Byte] = secret(TOP_RAW)
+TOP_KEY: Secret[[200]Byte] = wrap(TOP_RAW)
 
 fn pick_secret_opt(
   a: Secret[Option[[200]Byte]],
@@ -1623,8 +1623,8 @@ fn main() <Console, Alloc> {
   raw_a: [200]Byte = for i { i % 200 }
   opt_a: Option[[200]Byte] = .some(raw_a)
   opt_none: Option[[200]Byte] = .none
-  chosen_some = reveal(pick_secret_opt(secret(opt_a), secret(opt_none), secret(true)))
-  chosen_none = reveal(pick_secret_opt(secret(opt_a), secret(opt_none), secret(false)))
+  chosen_some = reveal(pick_secret_opt(wrap(opt_a), wrap(opt_none), wrap(true)))
+  chosen_none = reveal(pick_secret_opt(wrap(opt_a), wrap(opt_none), wrap(false)))
   r_some = match chosen_some {
     .some(arr) { arr[199] }
     .none { 0 }
@@ -1636,7 +1636,7 @@ fn main() <Console, Alloc> {
 
   raw_grid: [4][200]Byte = for r { for c { (r * 10 + c) % 200 } }
   raw_row: [200]Byte = for c { (c + 5) % 200 }
-  r_nested = reveal(touch_nested_secret(secret(raw_grid), secret(raw_row), 2))
+  r_nested = reveal(touch_nested_secret(wrap(raw_grid), wrap(raw_row), 2))
   r_top = reveal(read_top_key())
   print("{r_some} {r_none} {r_nested} {r_top}")
 }
@@ -1666,7 +1666,7 @@ fn main() <Console, Alloc> {
 /// must still unbox the `[17]f32` variant and `reveal` must re-box it.
 fn secret_equal_layout_enum_unboxes_and_reboxes() {
     let source = r#"use std.console (Console, print)
-use std.secret (Secret, reveal, secret, select)
+use std.secret (Secret, reveal, wrap, select)
 
 enum EqualLayout {
   boxed: [17]f32
@@ -1686,8 +1686,8 @@ fn main() <Console, Alloc> {
   arr16: [16]f32 = for i { float(i) * 0.25 }
   a: EqualLayout = .boxed(arr17)
   b: EqualLayout = .wide(("ok", arr16, 42.0))
-  chosen_a = reveal(pick_equal(secret(a), secret(b), secret(true)))
-  chosen_b = reveal(pick_equal(secret(a), secret(b), secret(false)))
+  chosen_a = reveal(pick_equal(wrap(a), wrap(b), wrap(true)))
+  chosen_b = reveal(pick_equal(wrap(a), wrap(b), wrap(false)))
   ra = match chosen_a {
     .boxed(xs) { xs[16] }
     .wide((_, _, x)) { x }
@@ -1722,7 +1722,7 @@ fn main() <Console, Alloc> {
 /// into the inner enum to unbox/re-box its `[17]f32` variant.
 fn secret_nested_equal_layout_enum_unboxes_and_reboxes() {
     let source = r#"use std.console (Console, print)
-use std.secret (Secret, reveal, secret, select)
+use std.secret (Secret, reveal, wrap, select)
 
 enum EqualLayout {
   boxed: [17]f32
@@ -1775,16 +1775,16 @@ fn main() <Console, Alloc> {
   a: Option[EqualLayout] = .some(.boxed(arr17))
   b: Option[EqualLayout] = .some(.wide(("ok", arr16, 42.0)))
   none_v: Option[EqualLayout] = .none
-  ra = read_opt(reveal(pick_outer(secret(a), secret(b), secret(true))))
-  rb = read_opt(reveal(pick_outer(secret(a), secret(b), secret(false))))
-  rc = read_opt(reveal(pick_outer(secret(a), secret(none_v), secret(false))))
+  ra = read_opt(reveal(pick_outer(wrap(a), wrap(b), wrap(true))))
+  rb = read_opt(reveal(pick_outer(wrap(a), wrap(b), wrap(false))))
+  rc = read_opt(reveal(pick_outer(wrap(a), wrap(none_v), wrap(false))))
 
   ta: Option[Option[Option[EqualLayout]]] = .some(.some(a))
   tb: Option[Option[Option[EqualLayout]]] = .some(.some(b))
   tnone: Option[Option[Option[EqualLayout]]] = .some(.none)
-  rta = read_triple(reveal(pick_triple(secret(ta), secret(tb), secret(true))))
-  rtb = read_triple(reveal(pick_triple(secret(ta), secret(tb), secret(false))))
-  rtc = read_triple(reveal(pick_triple(secret(ta), secret(tnone), secret(false))))
+  rta = read_triple(reveal(pick_triple(wrap(ta), wrap(tb), wrap(true))))
+  rtb = read_triple(reveal(pick_triple(wrap(ta), wrap(tb), wrap(false))))
+  rtc = read_triple(reveal(pick_triple(wrap(ta), wrap(tnone), wrap(false))))
   print("{ra} {rb} {rc} {rta} {rtb} {rtc}")
 }
 "#;

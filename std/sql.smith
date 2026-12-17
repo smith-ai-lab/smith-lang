@@ -373,11 +373,11 @@ pub fn fragment(text: Code[str]) -> Code[Fragment] {
 
 // Append a compile-time literal SQL string to a fragment.
 // Refuses dynamic or interpolated strings at compile time.
-pub fn sql_text(f: Code[Fragment], text: Code[str]) -> Code[Fragment] {
-  if __code_kind(text) != "literal" {
-    return __code_error("`sql_text` requires a plain SQL string literal, not a dynamic or interpolated string")
+pub fn text(f: Code[Fragment], sql: Code[str]) -> Code[Fragment] {
+  if __code_kind(sql) != "literal" {
+    return __code_error("`text` requires a plain SQL string literal, not a dynamic or interpolated string")
   }
-  code { append_sql_text(run(f), run(text)) }
+  code { append_sql_text(run(f), run(sql)) }
 }
 
 fn make_fragment(text: str) -> Fragment <Alloc> {

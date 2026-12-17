@@ -453,7 +453,7 @@ fn under_a_handler() -> Vec<String> {
     let mut main = String::from(
         "fn said(r: Response) -> str <Alloc> {\n  match r {\n    .headers_only(h) { \"\" }\n    .with_body(w) {\n      match from_utf8(freeze(content(w.body))) {\n        .ok(t) { t }\n        .err(e) { \"\" }\n      }\n    }\n  }\n}\n\nfn copy_of(r: Request) -> Request <Alloc> {\n  Request(method: r.method, path: r.path, query: r.query, headers: [], body: r.body)\n}\n\n\
          fn once[T](asked: Request, sink: fn(Response), body: fn() -> T <Http>) -> T <Alloc> {\n  Http(request: { copy_of(asked) }, send: fn(r) { sink(r) }, body: body)\n}\n\n\
-         fn ask(method: Method, path: str, body: str) <Console, Alloc> {\n  with once(Request(method: method, path: path, query: \"\", headers: [], body: body), fn(r) { print(\"{status_of(r)} {said(r)}\") })\n  app()\n}\n\n\
+         fn ask(method: Method, path: str, body: str) <Console, Alloc> {\n  with once(Request(method: method, path: path, query: \"\", headers: [], body: body), fn(r) { print(\"{status(r)} {said(r)}\") })\n  app()\n}\n\n\
          fn main() <Console, Alloc> {\n",
     );
     for (method, path, body) in REQUESTS {
@@ -461,7 +461,7 @@ fn under_a_handler() -> Vec<String> {
     }
     main.push_str("}\n");
     let routes = routes()
-        .replace("use std.http (Http, get, listen, post, routes)", "use std.console (Console, print)\nuse std.http (Http, Request, Response, get, post, routes, status_of)\nuse std.list (freeze)\nuse std.message (Method, content)\nuse std.text (from_utf8)")
+        .replace("use std.http (Http, get, listen, post, routes)", "use std.console (Console, print)\nuse std.http (Http, Request, Response, get, post, routes, status)\nuse std.list (freeze)\nuse std.message (Method, content)\nuse std.text (from_utf8)")
         .replace("use std.net (Net)\n", "")
         .replace("use std.deserialize (ReadError)\nuse std.text (from_text)\n", "");
     let source = format!("{routes}\n{main}");

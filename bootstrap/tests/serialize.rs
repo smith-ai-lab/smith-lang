@@ -206,9 +206,9 @@ fn main() <Console, Alloc> {{
 /// writes them as a text, as `text` does.
 fn a_rawjson_written_to_a_writer_of_another_format_is_a_text() {
     let source = with_import(
-        &[("std.json", &["RawJson", "raw_json"])],
+        &[("std.json", &["RawJson", "raw"])],
         &format!(
-            "{}struct Invocation {{\n  args: RawJson\n}}\n\nfn main() <Console, Alloc> {{\n  match raw_json(\"[1.50, 1e400]\") {{\n    .ok(r) {{\n      mut l = Log(lines: \"\")\n      write(Invocation(args: r), mut l)\n      print(l.lines)\n    }}\n    .err(e) {{ print(\"err\") }}\n  }}\n}}\n",
+            "{}struct Invocation {{\n  args: RawJson\n}}\n\nfn main() <Console, Alloc> {{\n  match raw(\"[1.50, 1e400]\") {{\n    .ok(r) {{\n      mut l = Log(lines: \"\")\n      write(Invocation(args: r), mut l)\n      print(l.lines)\n    }}\n    .err(e) {{ print(\"err\") }}\n  }}\n}}\n",
             log()
         ),
     );

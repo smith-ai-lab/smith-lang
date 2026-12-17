@@ -11,7 +11,7 @@ built:
   - "`FromRequest`, which `get` and the other methods require of the struct of the function's parameters, is found for it only when each parameter has `FromText` (or is an `Option` of a type that has it) except at most one that has `Deserialize`, read from the body; a function with a parameter that is neither, or with two for the body, is refused where its name is given, with an error that names the parameters, and a type of a program's own `FromText` is refused as not used by a route yet"
   - "`listen(port: p)` of `std.http` on Linux, macOS, and Windows, on x86-64 and arm64, which answers `http` from a socket as [Where the requests come from](#where-the-requests-come-from) says, with each connection in a task of its own, on Linux and on macOS, so that a connection that says nothing holds up no other and 1,000 connections held open at once are each answered, and one connection at a time on Windows, where every call waits where it is, with `with arena()` around each request so that a connection serving requests asks the system for the same memory after 50 requests as after 2,000, and with the frame and the stack of a connection given back when it ends, so that a second wave of 1,000 connections asks the system for no more than the first, and a head of at most 16384 bytes and a body of at most a megabyte, read by `std.http1` whether it has a length or comes in chunks"
   - "`listen` returns when `accept` gives `.closed`, after the connections it took have been served, which a test handler of `Net` that keeps what `write` was given does, and what `write` was given is read after `listen` has returned, for every order that a scheduler of a test of any seed runs the connections in"
-  - "`Response` is an enum of `headers_only`, a `HeadersOnly` of a status and headers, and `with_body`, a `WithBody` that also has a `body` that is a `Payload` of [`std.message`](message.md), which `json`, `form`, `text`, `html`, and `bytes` make, and a proof field `has_body` that the status is 200 or more and is not 204 or 304, so a `WithBody` of any other status is refused where it is written, with the goal stated, and `status_of` gives the status of either; a status is a `100..600`, as `Status.status` gives; `listen` writes the `content-type` and the `content-length` of the payload of a `with_body`, and `content-length: 0` and no `content-type` for a `headers_only`; a header of a response is a `HeaderName` and a `HeaderValue` of `std.message`, which only `header_name` and `header_value` make from texts written out, where the program is built, and `check_name` and `check_value` make from texts known when it runs, as a `Result` with a `HeaderError`; a `header_name` of a text that is no token, or is `content-type`, `content-length`, `connection`, or `transfer-encoding` in any case of its letters, and a `header_value` of a text with a line break, are refused where they are written, with the call and its text in the message; `Request.method` is the `Method` of `std.message`, and a request whose method is not one of its cases is answered 501 and the connection is closed"
+  - "`Response` is an enum of `headers_only`, a `HeadersOnly` of a status and headers, and `with_body`, a `WithBody` that also has a `body` that is a `Payload` of [`std.message`](message.md), which `json`, `form`, `text`, `html`, and `bytes` make, and a proof field `has_body` that the status is 200 or more and is not 204 or 304, so a `WithBody` of any other status is refused where it is written, with the goal stated, and `status` gives the status of either; a status is a `100..600`, as `Status.status` gives; `listen` writes the `content-type` and the `content-length` of the payload of a `with_body`, and `content-length: 0` and no `content-type` for a `headers_only`; a header of a response is a `HeaderName` and a `HeaderValue` of `std.message`, which only `header_name` and `header_value` make from texts written out, where the program is built, and `check_name` and `check_value` make from texts known when it runs, as a `Result` with a `HeaderError`; a `header_name` of a text that is no token, or is `content-type`, `content-length`, `connection`, or `transfer-encoding` in any case of its letters, and a `header_value` of a text with a line break, are refused where they are written, with the call and its text in the message; `Request.method` is the `Method` of `std.message`, and a request whose method is not one of its cases is answered 501 and the connection is closed"
   - "`at(path, body)` of `std.http`, which answers `Messages` from each POST request to `path` with the request body and headers (names in small letters) as `Incoming`, translates `Reply` (`.answer` as 200 `application/json`, `.nothing` as 202 with no body, `.refused` as its 4xx status with `application/json`), and answers any other method to `path` with 405; tools inside `at` share effects with sibling routes"
   - "`Caller`, the effect `Identity` with `caller()`, and `bearer(check)` of `std.http`, which guards the routes that follow under `with routes()` by checking the `Authorization` header (case-insensitive name) for `Bearer <token>` with a non-empty token that `check` accepts with `.some(c)`, answering 401 without running the route otherwise and answering `Identity` with `c` when accepted; routes before `with bearer(check)` do not require `Identity`, routes carrying `Identity` before a guard are refused at compile time, and `Routing`'s operations are `pub` so programs write their own guards over `Routing` and `Identity`"
   - "compile-time checking of route paths in `get`, `post`, `put`, `patch`, and `delete`: each requires a plain string literal path and checks that every `:name` part of the path matches a parameter of the function, refusing any missing parameter with one error at the path naming both the parameter and the function"
@@ -134,14 +134,14 @@ fn main() <Http, store, Alloc> {
   with routes()
   get("/health", health)
   at("/mcp") {
-    with mcp(name: "notes", version: "1")
+    with server(name: "notes", version: "1")
     tool(add_note)
     tool(list_notes)
   }
 }
 ```
 
-`mcp` is the function it is when it stands alone. It does not know of `at`, and `at` does not know of MCP: anything that asks for messages is put at a path the same way.
+`server` is the function it is when it stands alone. It does not know of `at`, and `at` does not know of MCP: anything that asks for messages is put at a path the same way.
 
 ## Who may call
 
@@ -237,7 +237,7 @@ struct WithBody {
 
 `Method`, `HeaderName`, `HeaderValue`, and `Payload` are of [`std.message`](message.md), which `std.fetch` imports too. A request whose method is not one of the cases of `Method` is answered 501.
 
-A response with a body is a `with_body`, whose `Payload` says its own type and length. HTTP says a response of status 1xx, 204, or 304 has no body, so a `WithBody` of one is refused where it is written, and a response of such a status is a `headers_only`. A proof field `has_body` says it, as [A struct that holds a proof](../language/proof-fields.md) describes. `Response.with_body(WithBody(status: 204, headers: [], body: text("x")))` is refused: "cannot prove `has_body` of `WithBody`", while the same with status 200 is built. `status_of(r)` is the status of either case, and `body_text(r)` is its body as `str` (or `""` for a `headers_only` or non-UTF-8 body).
+A response with a body is a `with_body`, whose `Payload` says its own type and length. HTTP says a response of status 1xx, 204, or 304 has no body, so a `WithBody` of one is refused where it is written, and a response of such a status is a `headers_only`. A proof field `has_body` says it, as [A struct that holds a proof](../language/proof-fields.md) describes. `Response.with_body(WithBody(status: 204, headers: [], body: text("x")))` is refused: "cannot prove `has_body` of `WithBody`", while the same with status 200 is built. `status(r)` is the status of either case, and `body_text(r)` is its body as `str` (or `""` for a `headers_only` or non-UTF-8 body).
 
 ## Testing without sockets
 
@@ -258,10 +258,10 @@ fn dispatch[T](
 ```
 
 ```
-use std.http (body_text, dispatch, status_of)
+use std.http (body_text, dispatch, status)
 
 resp = dispatch(.post, "/api/notes", body: "\{\"title\":\"Hello\"\}") { app() }
-try expect { status_of(resp) == 200 }
+try expect { status(resp) == 200 }
 try expect { contains(body_text(resp), "Hello") }
 ```
 

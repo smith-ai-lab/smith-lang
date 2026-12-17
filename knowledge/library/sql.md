@@ -7,7 +7,7 @@ built:
   - "`std.sql` with `pub effect Sql` (`query`, `execute`, `begin`, `commit`, `rollback`), linear `Tx` (`without Copy` and `without Discard`), `make_tx`, `tx_id`, `release_tx`, and `transaction`"
   - "typed `|>` query builder (`table`, `from`, `where`, `order_by`, `limit`, `all`, `one`, `max`, `insert`, `delete`) over plain row structs using `Serialize` and `Deserialize`"
   - "pure-Smith `Code[T]` compile-time predicate and projection lowering in `sql.where` (`u.field`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `and`, `or`, `not`, literals, `.none`, and outer-scope captured variables bound as `Value` parameters), `sql.order_by` (`{ u -> u.field }`), and `sql.max` (`{ u -> u.field }`), with compile-time refusal of unsupported expressions"
-  - "parameterized `Fragment` escape hatch (`fragment`, `sql_text` as pure-Smith `Code[T]` functions refusing dynamic or interpolated SQL strings at compile time, plus `param`, `append_fragment`, `query_fragment`, `exec_fragment`)"
+  - "parameterized `Fragment` escape hatch (`fragment`, `text` as pure-Smith `Code[T]` functions refusing dynamic or interpolated SQL strings at compile time, plus `param`, `append_fragment`, `query_fragment`, `exec_fragment`)"
   - "single pure-Smith `<Fs>`-backed storage and query engine: `open(path)` persists to `path` over `<Fs, Alloc>` (initializing empty if missing, persisting standalone writes and outermost transaction commits, rejecting corrupted or truncated files cleanly), and `memory` runs the same `<Fs>`-backed engine in a private `fs.memory` scoped inside its `<Sql>` handler operations without intercepting the caller's `<Fs>`; plus `render_sqlite` (`?`) and `render_postgres` (`$1, $2, ...`) dialect renderers"
 ---
 
@@ -100,11 +100,11 @@ For SQL features beyond the structured builder — such as CTEs and window funct
 ```
 frag = sql.fragment("WITH ranked AS (SELECT *, ROW_NUMBER() OVER (ORDER BY age DESC) AS rn FROM users WHERE age >= ")
   |> sql.param(min_age)
-  |> sql.sql_text(") SELECT * FROM ranked WHERE rn <= ")
+  |> sql.text(") SELECT * FROM ranked WHERE rn <= ")
   |> sql.param(10)
 ```
 
-- `fragment` and `sql_text` require a plain compile-time SQL string literal. Passing an interpolated string (`"... {name}"`), a variable, or a function call is refused at compile time.
+- `fragment` and `text` require a plain compile-time SQL string literal. Passing an interpolated string (`"... {name}"`), a variable, or a function call is refused at compile time.
 - `param` binds any `Serialize` value as a typed `Value` parameter, rendered as `?` (SQLite) or `$1, $2, ...` (PostgreSQL).
 - `query_fragment` and `exec_fragment` run a `Fragment` through the `Sql` effect.
 
@@ -132,7 +132,7 @@ Because queries target the `Sql` effect, the same `<Sql>` function runs unchange
 | `sql.insert(t, row)`, `q \|> sql.delete()` | Execute an `INSERT` (`Result[(), Error]`, via `Serialize`) or `DELETE` (`Result[Nat, Error]`) |
 | `sql.transaction { ... }` | Run a block in a transaction; commit on `.ok`, roll back on `.err` |
 | `sql.begin()`, `sql.commit(take tx)`, `sql.rollback(take tx)` | Low-level linear `Tx` operations |
-| `sql.fragment("...") \|> sql.param(v) \|> sql.sql_text("...")` | Parameterized SQL fragment refusing dynamic SQL strings at compile time |
+| `sql.fragment("...") \|> sql.param(v) \|> sql.text("...")` | Parameterized SQL fragment refusing dynamic SQL strings at compile time |
 | `with sql.open(path)` / `sql.open(path) { ... }` | Persistent `<Fs, Alloc>`-backed `<Sql>` handler returning `Result[T, Error]` |
 | `sql.memory { ... }` | Same `<Fs>`-backed `<Sql>` engine in a private in-memory filesystem without intercepting the caller's `<Fs>` |
 | `sql.render_sqlite(stmt)`, `sql.render_postgres(stmt)` | Dialect-specific SQL rendering (`?` vs `$1, $2, ...`) |

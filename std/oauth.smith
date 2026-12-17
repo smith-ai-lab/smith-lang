@@ -8,7 +8,7 @@ use std.json (from_json)
 use std.jwt (Key, verify)
 use std.list (freeze, push)
 use std.message (HeaderName, HeaderValue, check_value, header_name, header_value, json)
-use std.secret (Secret, is_zero, reveal, secret)
+use std.secret (Secret, is_zero, reveal, wrap)
 use std.sha2 (sha256)
 use std.text (from_utf8)
 use std.time (Instant, Time, after, instant, ms, now, since_1970)
@@ -253,7 +253,7 @@ fn reject_all[T](
 //   running any guarded route.
 // - Answers `Identity` with the verified token's `subject` and `scopes` for
 //   requests with a valid token.
-pub fn oauth[T](
+pub fn protect[T](
   body: fn() -> T <Routing, Identity>;
   issuer: str,
   audience: str,
@@ -333,7 +333,7 @@ pub fn oauth[T](
 }
 
 // Guards the routes that follow with a required OAuth scope. Carries
-// `Identity`, so it must appear after a guard (such as `oauth` or `bearer`)
+// `Identity`, so it must appear after a guard (such as `protect` or `bearer`)
 // that answers `Identity`. When `caller().scopes` does not contain `scope`,
 // answers `403 Forbidden` with a `WWW-Authenticate` `insufficient_scope`
 // challenge naming `scope` without running the guarded route.
@@ -502,7 +502,7 @@ pub struct AuthServer {
 // Creates a new OAuth 2.1 authorization server for `issuer` guarding `resource`.
 // Authorization codes live for 300 seconds, access tokens for 3600 seconds,
 // and refresh tokens for 30 days.
-pub fn auth_server(issuer: str, resource: str) -> AuthServer {
+pub fn new_auth_server(issuer: str, resource: str) -> AuthServer {
   AuthServer(
     issuer: issuer,
     resource: resource,
@@ -537,11 +537,11 @@ fn trim_trailing_slash(s: str) -> str {
 }
 
 fn hash_token(token: str) -> Secret[[32]Byte] {
-  secret(sha256(token.bytes))
+  wrap(sha256(token.bytes))
 }
 
 fn same_hash(a: Secret[[32]Byte], b: Secret[[32]Byte]) -> bool {
-  mut diff: Secret[Byte] = secret(0)
+  mut diff: Secret[Byte] = wrap(0)
   loop i in 0..32 {
     diff = bit_or(diff, bit_xor(a[i], b[i]))
   }
@@ -811,8 +811,8 @@ fn verify_pkce_s256(verifier: str, challenge: str) -> bool <Alloc> {
           expected[i] = decoded[i]
         }
       }
-      computed = secret(sha256(verifier.bytes))
-      same_hash(computed, secret(expected))
+      computed = wrap(sha256(verifier.bytes))
+      same_hash(computed, wrap(expected))
     }
   }
 }
@@ -1335,7 +1335,7 @@ pub fn verify_token(
 //   against `server` for `server.resource`, answering `401` with
 //   `WWW-Authenticate` when missing or invalid and answering `Identity` with
 //   `Caller(subject, scopes)` when valid.
-pub fn authorization_server(
+pub fn auth_server(
   server: mut AuthServer,
   approve: fn(req: AuthRequest) -> Option[Approval],
   body: fn() <Routing, Identity>,

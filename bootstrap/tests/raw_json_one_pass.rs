@@ -174,11 +174,11 @@ fn main() <Console, Alloc> {{
 fn raw_json_from_json_matches_raw_json_on_valid_and_invalid_inputs() {
     let source = r#"use std.console (Console, print)
 use std.deserialize (ReadError)
-use std.json (RawJson, describe, from_json, raw_json, raw_text)
+use std.json (RawJson, describe, from_json, raw, raw_text)
 
 fn check_one(t: str) <Console, Alloc> {
   a: Result[RawJson, ReadError] = from_json(t)
-  b = raw_json(t)
+  b = raw(t)
   match a {
     .ok(x) {
       match b {
