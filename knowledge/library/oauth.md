@@ -59,7 +59,7 @@ The server of messages at `/mcp` is reached only with a token that `https://logi
 
 ```
 use std.http (at, get, routes)
-use std.mcp (server, tool)
+use std.mcp
 use std.oauth (Approval, AuthRequest, AuthServer, auth_server, new_auth_server)
 
 fn approve(req: AuthRequest) -> Option[Approval] <Alloc> {
@@ -72,8 +72,8 @@ fn server(auth: mut AuthServer) <Http, Time, Entropy, store, Alloc> {
   get("/health", health)
   auth_server(mut auth, approve) {
     at("/mcp") {
-      with server(name: "notes", version: "1")
-      tool(add_note)
+      with mcp.server(name: "notes", version: "1")
+      mcp.tool(add_note)
     }
   }
   ()

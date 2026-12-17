@@ -86,11 +86,11 @@ A function that takes a [settings struct](main.md#settings-and-secrets) is teste
 
 ```
 use main (Settings, client_header)
-use std.secret (secret)
+use std.secret
 use std.test (Failed, expect)
 
 fn test_client_header() -> Result[(), Failed] {
-  settings = Settings(plaid_client_id: "test-client", plaid_secret: secret("test-secret"))
+  settings = Settings(plaid_client_id: "test-client", plaid_secret: secret.wrap("test-secret"))
   expect { client_header(settings) == "test-client" }
 }
 ```

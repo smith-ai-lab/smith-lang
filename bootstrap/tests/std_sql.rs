@@ -341,7 +341,7 @@ fn main() <Alloc> {
 "#;
     check_refused(var_frag, &["fragment", "literal"]);
 
-    // Interpolated string in sql_text() is refused at compile time
+    // Interpolated string in text() is refused at compile time
     let interp_append = r#"
 use std.sql
 
@@ -775,7 +775,7 @@ fn main() <Console, Alloc> {{
 }
 
 fn trait_impl_lowering_and_first_class_function_value_refusal() {
-    // 1. Valid `sql.where`, `sql.order_by`, `sql.fragment`, and named-arg `sql.sql_text` inside a trait `impl`
+    // 1. Valid `sql.where`, `sql.order_by`, `sql.fragment`, and named-arg `sql.text` inside a trait `impl`
     let impl_ok = r#"
 use std.console (Console, print)
 use std.sql
