@@ -107,6 +107,14 @@ impl<'a> Checker<'a> {
             read(defs, &template, gives, wanted, &mut found);
         }
         for (i, arg) in call.args.iter().enumerate() {
+            if arg.spread.is_some() {
+                if let Some(gives) = &template.gives {
+                    let given = self.expr(body, &arg.value, &Want::Any);
+                    unknown |= given.unknown();
+                    read(defs, &template, gives, &given, &mut found);
+                }
+                continue;
+            }
             let shape = match &arg.name {
                 Some((name, _)) => template.inputs.iter().find(|(p, _)| p == name),
                 None => template.inputs.get(i),

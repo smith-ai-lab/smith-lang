@@ -731,6 +731,56 @@ impl<'a> Typed<'a> {
     fn core_struct(&self, call: &Call, s: usize, ty: core::Type) -> Option<Term> {
         let def = &self.defs.file.structs[s];
         let mut fields: Vec<Option<Term>> = vec![None; def.fields.len()];
+        if let Some(base) = call.base() {
+            let base_term = self.core_expr(&base.value)?;
+            let Ty::Struct(_, struct_args) = self.types.get(&addr(&base.value))? else {
+                return None;
+            };
+            let (bind_name, base_ref) = if matches!(base_term.kind, Kind::Name(_)) {
+                (None, base_term.clone())
+            } else {
+                let name = format!("__update_base_{}_{}", call.pos.line, call.pos.col);
+                let name_ref = Term::new(
+                    Kind::Name(name.clone()),
+                    base_term.ty.clone(),
+                    base.value.pos(),
+                );
+                (Some(name), name_ref)
+            };
+            for arg in call.field_args() {
+                let (name, _) = arg.name.as_ref()?;
+                let at = def.fields.iter().position(|f| &f.name == name)?;
+                fields[at] = Some(self.core_expr(&arg.value)?);
+            }
+            for (i, slot) in fields.iter_mut().enumerate() {
+                if slot.is_none() {
+                    let field_ty = self.core_type(&self.defs.fields[s][i].subst(struct_args))?;
+                    *slot = Some(Term::new(
+                        Kind::Field {
+                            of: Box::new(base_ref.clone()),
+                            name: def.fields[i].name.clone(),
+                            index: i,
+                        },
+                        field_ty,
+                        call.pos,
+                    ));
+                }
+            }
+            let args: Option<Vec<Term>> = fields.into_iter().collect();
+            let make = Term::new(Kind::Make(Make::Struct(s), args?), ty.clone(), call.pos);
+            return Some(match bind_name {
+                Some(name) => Term::new(
+                    Kind::Bind {
+                        name,
+                        value: Box::new(base_term),
+                        rest: Box::new(make),
+                    },
+                    ty,
+                    call.pos,
+                ),
+                None => make,
+            });
+        }
         for arg in &call.args {
             let (name, _) = arg.name.as_ref()?;
             let at = def.fields.iter().position(|f| &f.name == name)?;

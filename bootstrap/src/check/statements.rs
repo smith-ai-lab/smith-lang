@@ -344,6 +344,7 @@ pub(super) fn subst_expr(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
                     keeps: a.keeps,
                     written: a.written,
                     piped: a.piped,
+                    spread: a.spread,
                 })
                 .collect(),
             end: c.end,
@@ -1478,6 +1479,7 @@ impl<'a> Checker<'a> {
                                 keeps: false,
                                 written: false,
                                 piped: None,
+                                spread: None,
                             },
                             crate::parser::Arg {
                                 name: None,
@@ -1492,6 +1494,7 @@ impl<'a> Checker<'a> {
                                 keeps: false,
                                 written: false,
                                 piped: None,
+                                spread: None,
                             },
                         ],
                         end: Pos::START,

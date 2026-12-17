@@ -1070,6 +1070,7 @@ fn encode_arg(w: &mut Encoder, a: &Arg) {
     w.opt(&a.take, |w, &p| w.pos(p));
     w.bool(a.written);
     w.opt(&a.piped, |w, &p| w.pos(p));
+    w.opt(&a.spread, |w, &p| w.pos(p));
 }
 
 fn decode_arg(r: &mut Decoder<'_>) -> Option<Arg> {
@@ -1083,6 +1084,7 @@ fn decode_arg(r: &mut Decoder<'_>) -> Option<Arg> {
         take: r.opt(Decoder::pos)?,
         written: r.bool()?,
         piped: r.opt(Decoder::pos)?,
+        spread: r.opt(Decoder::pos)?,
     })
 }
 

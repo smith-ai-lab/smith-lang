@@ -233,11 +233,7 @@ pub fn observe_latent_step(
 
   PathBStepResult(
     model: PathB(
-      encoder: model.encoder,
-      in_proj: model.in_proj,
-      attn: model.attn,
-      ffn: model.ffn,
-      norm_out: model.norm_out,
+      ..model,
       slow: next_slow,
       memory: next_mem,
       ctx: h0,
