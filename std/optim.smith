@@ -1,7 +1,11 @@
 use std.list (push)
 
-// Scalar leaf helper called by generated stateless SGD updates.
+// Scalar leaf helpers called by generated stateless SGD updates.
 fn sgd_step_leaf_f32(p: f32, g: f32, lr: f32) -> f32 {
+  p - lr * g
+}
+
+fn sgd_step_leaf_f64(p: f64, g: f64, lr: f64) -> f64 {
   p - lr * g
 }
 
@@ -151,6 +155,56 @@ pub fn zeros_like[M](model: Code[M]) -> Code[M] {
   __code_cast(wrap_binds(gen.binds, res))
 }
 
+fn is_float_kind(kind: str) -> bool {
+  kind == "f32" or kind == "f64"
+}
+
+fn detect_float_kind(ty: str, _ctx: Code[()], fuel: Nat) -> str
+  decreases fuel
+{
+  if fuel == 0 {
+    return ""
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" or kind == "f64" {
+    return kind
+  }
+  if kind == "array" or kind == "matrix" {
+    return detect_float_kind(__code_type_elem(ty), _ctx, fuel - 1)
+  }
+  if kind == "struct" or kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut found = ""
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      fk = detect_float_kind(fty, _ctx, fuel - 1)
+      if fk == "mixed" {
+        return "mixed"
+      }
+      if fk != "" {
+        if found == "" {
+          found = fk
+        } else if found != fk {
+          return "mixed"
+        }
+      }
+    }
+    return found
+  }
+  ""
+}
+
+fn coerce_float_code(c: Code[()], target_kind: str, label: str) -> Code[()] {
+  ck = __code_type_kind(__code_type(c))
+  if ck == target_kind {
+    return c
+  }
+  if __code_kind(c) == "literal" {
+    return __code_lit_float(__code_label(c))
+  }
+  __code_error(label)
+}
+
 fn build_sgd_step_ty(
   ty: str,
   p: Code[()],
@@ -165,18 +219,20 @@ fn build_sgd_step_ty(
     return __code_error("`optim.sgd` exceeded maximum type nesting depth")
   }
   kind = __code_type_kind(ty)
-  if kind == "f32" {
+  if kind == "f32" or kind == "f64" {
     mut args: List[Code[()]] = []
     push(mut args, p)
     push(mut args, g)
     push(mut args, lr)
-    return __code_call(__code_cast(code { sgd_step_leaf_f32 }), args)
+    leaf_fn = if kind == "f64" { __code_cast(code { sgd_step_leaf_f64 }) } else { __code_cast(code { sgd_step_leaf_f32 }) }
+    return __code_call(leaf_fn, args)
   }
   if kind == "array" {
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
     if dims.size == 1 {
-      if __code_type_kind(elem_ty) == "f32" {
+      ek = __code_type_kind(elem_ty)
+      if is_float_kind(ek) {
         mut idx_names: List[str] = []
         i0 = fresh_name(mut gen, p)
         push(mut idx_names, i0)
@@ -186,7 +242,8 @@ fn build_sgd_step_ty(
         push(mut args, pe)
         push(mut args, ge)
         push(mut args, lr)
-        body = __code_call(__code_cast(code { sgd_step_leaf_f32 }), args)
+        leaf_fn = if ek == "f64" { __code_cast(code { sgd_step_leaf_f64 }) } else { __code_cast(code { sgd_step_leaf_f32 }) }
+        body = __code_call(leaf_fn, args)
         out_name = fresh_name(mut gen, p)
         push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
         return __code_var(out_name)
@@ -209,24 +266,26 @@ fn build_sgd_step_ty(
   if kind == "matrix" {
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
-    if dims.size == 2 {
-      if __code_type_kind(elem_ty) == "f32" {
-        mut idx_names: List[str] = []
-        r0 = fresh_name(mut gen, p)
-        c0 = fresh_name(mut gen, p)
-        push(mut idx_names, r0)
-        push(mut idx_names, c0)
-        pe = __code_index(p, make_idx_vars(idx_names, p))
-        ge = __code_index(g, make_idx_vars(idx_names, g))
-        mut args: List[Code[()]] = []
-        push(mut args, pe)
-        push(mut args, ge)
-        push(mut args, lr)
-        body = __code_call(__code_cast(code { sgd_step_leaf_f32 }), args)
-        out_name = fresh_name(mut gen, p)
-        push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
-        return __code_var(out_name)
+    ek = __code_type_kind(elem_ty)
+    if dims.size >= 2 and is_float_kind(ek) {
+      mut idx_names: List[str] = []
+      loop _ in 0..dims.size {
+        idx_n = fresh_name(mut gen, p)
+        push(mut idx_names, idx_n)
       }
+      pe = __code_index(p, make_idx_vars(idx_names, p))
+      ge = __code_index(g, make_idx_vars(idx_names, g))
+      mut args: List[Code[()]] = []
+      push(mut args, pe)
+      push(mut args, ge)
+      push(mut args, lr)
+      leaf_fn = if ek == "f64" { __code_cast(code { sgd_step_leaf_f64 }) } else { __code_cast(code { sgd_step_leaf_f32 }) }
+      body = __code_call(leaf_fn, args)
+      out_name = fresh_name(mut gen, p)
+      push(mut gen.binds, .typed((out_name, ty, __code_for(idx_names, body))))
+      return __code_var(out_name)
+    }
+    if dims.size == 2 {
       rows = dims[0]
       cols = dims[1]
       mut row_codes: List[Code[()]] = []
@@ -299,27 +358,33 @@ fn build_sgd_step_ty(
     }
     return __code_tuple(elems)
   }
-  __code_error("`optim.sgd` supports floats, fixed-size arrays, tuples, and structs of floats")
+  __code_error("`optim.sgd` supports `f32` and `f64` floats, fixed-size arrays, tuples, and structs")
 }
 
 
-// Stateless gradient descent step: `model - lr * grad` over any model struct `M`.
-pub fn sgd[M](
+// Stateless gradient descent step: `model - lr * grad` over any `f32` or `f64` model struct `M`.
+pub fn sgd[M, F](
   model: Code[M],
   grad: Code[M],
-  lr: Code[f32] = code { 0.01 },
+  lr: Code[F] = __code_cast(__code_lit_float("0.01")),
 ) -> Code[M] {
   mc = __code_cast(model)
   gc = __code_cast(grad)
   lrc = __code_cast(lr)
   ty = __code_type(mc)
+  fk = detect_float_kind(ty, mc, 64)
+  if fk == "mixed" {
+    return __code_cast(__code_error("`optim.sgd` requires all model float parameters to have the same float type (`f32` or `f64`)"))
+  }
+  target_f = if fk == "" { "f32" } else { fk }
+  lrc_coerced = coerce_float_code(lrc, target_f, "`optim.sgd`: `lr` must match model's float type")
   mut gen = OptGen(next_tmp: 0, binds: [])
   mname = fresh_name(mut gen, mc)
   gname = fresh_name(mut gen, gc)
   lrname = fresh_name(mut gen, lrc)
   push(mut gen.binds, .single((mname, mc)))
   push(mut gen.binds, .single((gname, gc)))
-  push(mut gen.binds, .typed((lrname, "f32", lrc)))
+  push(mut gen.binds, .typed((lrname, target_f, lrc_coerced)))
   res = build_sgd_step_ty(ty, __code_var(mname), __code_var(gname), __code_var(lrname), mut gen, 64)
   __code_cast(wrap_binds(gen.binds, res))
 }
