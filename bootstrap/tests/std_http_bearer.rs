@@ -43,7 +43,7 @@ fn run_printed(source: &str) -> Vec<String> {
 
 fn http_bearer_guards_routes_and_answers_identity() {
     let source = r#"use std.console (Console, print)
-use std.http (Caller, Http, Identity, Request, Response, bearer, caller, get, routes, status_of)
+use std.http (Caller, Http, Identity, Request, Response, bearer, caller, get, routes, status)
 use std.int (saturating_add)
 use std.list (freeze, push)
 use std.message (Method, content)
@@ -131,7 +131,7 @@ fn ask(method: Method, path: str, headers: take List[(str, str)]) <Store, Consol
   req = Request(method: method, path: path, query: "", headers: headers, body: "")
   Http(
     request: { copy_req(req) },
-    send: fn(r) { print("{status_of(r)}|{body_text(r)}|{hits()}") },
+    send: fn(r) { print("{status(r)}|{body_text(r)}|{hits()}") },
     body: { app() },
   )
 }
@@ -204,7 +204,7 @@ fn main() <Http, Alloc> {
 
 fn http_custom_guard_answers_identity_from_custom_header() {
     let source = r#"use std.console (Console, print)
-use std.http (Caller, HeadersOnly, Http, Identity, Request, Response, Routing, answered, asked_of, caller, fits, fits_path, get, routes, status_of)
+use std.http (Caller, HeadersOnly, Http, Identity, Request, Response, Routing, answered, asked_of, caller, fits, fits_path, get, routes, status)
 use std.int (saturating_add)
 use std.list (freeze, push)
 use std.message (Method, content)
@@ -334,7 +334,7 @@ fn ask(path: str, headers: take List[(str, str)]) <Counter, Console, Alloc> {
   req = Request(method: .get, path: path, query: "", headers: headers, body: "")
   Http(
     request: { copy_req(req) },
-    send: fn(r) { print("{status_of(r)}|{body_text(r)}|{count()}") },
+    send: fn(r) { print("{status(r)}|{body_text(r)}|{count()}") },
     body: { app() },
   )
 }

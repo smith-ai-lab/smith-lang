@@ -89,7 +89,7 @@ fn program(list: &str, error: &str) -> String {
     format!(
         "use std.console (Console, print)
 use std.deserialize {list}
-use std.json (from_json, to_json)
+use std.json (from_json, encode)
 
 struct P {{
   x: Int
@@ -98,7 +98,7 @@ struct P {{
 fn main() <Console, Alloc> {{
   r: Result[P, {error}] = from_json(\"\\{{\\\"x\\\":1\\}}\")
   match r {{
-    .ok(t) {{ print(to_json(t)) }}
+    .ok(t) {{ print(encode(t)) }}
     .err(e) {{ print(\"bad\") }}
   }}
 }}
@@ -141,14 +141,14 @@ fn round_trip(g: &mut Gen) -> (String, usize) {
     let mut source = format!(
         "{bits}use std.console (Console, print)
 use std.deserialize {list}
-use std.json (Json, from_json, from_json_as, to_json, to_json_as)
+use std.json (Json, from_json, from_json_as, encode, encode_as)
 
 {}fn main() <Console, Alloc> {{
   v: {name} = {value}
-  t = to_json(v)
+  t = encode(v)
   r: Result[{name}, {error}] = from_json(t)
   match r {{
-    .ok(w) {{ print(\"{{to_json(w) == t}}\") }}
+    .ok(w) {{ print(\"{{encode(w) == t}}\") }}
     .err(e) {{ print(\"read\") }}
   }}
 ",
@@ -156,12 +156,12 @@ use std.json (Json, from_json, from_json_as, to_json, to_json_as)
     );
     for (k, setting) in SETTINGS.iter().enumerate() {
         source.push_str(&format!(
-            "  match to_json_as(v, {setting}) {{
+            "  match encode_as(v, {setting}) {{
     .ok(t{k}) {{
       r{k}: Result[{name}, {error}] = from_json_as(t{k}, {setting})
       match r{k} {{
         .ok(w) {{
-          match to_json_as(w, {setting}) {{
+          match encode_as(w, {setting}) {{
             .ok(u{k}) {{ print(\"{{u{k} == t{k}}}\") }}
             .err(c) {{ print(\"clash\") }}
           }}
@@ -239,7 +239,7 @@ fn a_program_that_defines_the_names_of_the_library_beside_the_library_listed_as_
         let error = if lists { "LibError" } else { "ReadError" };
         let source = format!(
             "use std.console (Console, print)
-{deserialize}use std.json (from_json, to_json)
+{deserialize}use std.json (from_json, encode)
 {serialize}use std.text (from_utf8)
 
 struct P {{
@@ -250,7 +250,7 @@ struct P {{
 fn main() <Console, Alloc> {{
   r: Result[P, {error}] = from_json(\"\\{{\\\"x\\\":1\\}}\")
   match r {{
-    .ok(t) {{ print(to_json(t)) }}
+    .ok(t) {{ print(encode(t)) }}
     .err(e) {{ print(\"bad\") }}
   }}
   mut l = Log(lines: \"\")

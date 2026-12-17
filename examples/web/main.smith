@@ -2,7 +2,7 @@ use std.fs (Fs)
 use std.html (Html, a, article, body, h1, h2, head, html, li, link, p, render, text, title, ul)
 use std.http (BadRequest, Http, NotFound, at, get, listen, post, routes)
 use std.int (max_value)
-use std.mcp (mcp, tool)
+use std.mcp (server, tool)
 use std.net (Net)
 use std.sql
 
@@ -107,7 +107,7 @@ pub fn app() <Http, sql.Sql, Alloc> {
   get("/api/notes/:id", get_note)
   post("/api/notes", create_note)
   at("/mcp") {
-    with mcp(name: "notes", version: "1", instructions: .some("Manage notes stored in SQL."))
+    with server(name: "notes", version: "1", instructions: .some("Manage notes stored in SQL."))
     tool(list_notes)
     tool(get_note)
     tool(add_note)

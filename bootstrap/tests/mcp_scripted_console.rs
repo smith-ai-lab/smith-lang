@@ -31,7 +31,7 @@ fn call(id: u32, name: &str, arguments: &str) -> String {
 const SERVER: &str = "use std.console (Console, print)
 use std.int (wrapping_add)
 use std.list (push)
-use std.mcp (Messages, mcp, stdio, tool)
+use std.mcp (Messages, server, stdio, tool)
 
 // Divides one whole number by another.
 fn divide(
@@ -50,7 +50,7 @@ fn divide(
 }
 
 fn serve() <Messages, Alloc> {
-  with mcp(name: \"calc\", version: \"1\")
+  with server(name: \"calc\", version: \"1\")
   tool(divide)
 }
 

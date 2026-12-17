@@ -167,16 +167,16 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
 ",
         ),
         ("oauth", "AuthServer") => (
-            "AuthServer, auth_server",
+            "AuthServer, new_auth_server",
             "fn main() {
-  f(auth_server(\"https://auth.example.com\", \"https://notes.example.com/mcp\"))
+  f(new_auth_server(\"https://auth.example.com\", \"https://notes.example.com/mcp\"))
 }
 ",
         ),
         (_, "RawJson") => (
-            "RawJson, raw_json",
+            "RawJson, raw",
             "fn main() <Alloc> {
-  match raw_json(\"[]\") {
+  match raw(\"[]\") {
     .ok(x) { f(x) }
     .err(e) { }
   }
@@ -184,9 +184,9 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
 ",
         ),
         (_, "JsonSchema") => (
-            "JsonSchema, json_schema",
+            "JsonSchema, from_json",
             "fn main() <Alloc> {
-  f(json_schema(Json(cases: .key, names: .written)))
+  f(from_json(Json(cases: .key, names: .written)))
 }
 ",
         ),
@@ -240,9 +240,9 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
 ",
         ),
         (_, "In") => (
-            "In, json_in",
+            "In, reader",
             "fn main() {
-  f(json_in(\"\"))
+  f(reader(\"\"))
 }
 ",
         ),
@@ -351,7 +351,7 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
         ("jwt", "Claims") => (
             "Claims, Key, verify",
             "fn main() <Time, Alloc> {
-  match verify(\"\", Key.hmac(secret(\"\".bytes)), issuer: \"a\", audience: \"b\") {
+  match verify(\"\", Key.hmac(wrap(\"\".bytes)), issuer: \"a\", audience: \"b\") {
     .ok(x) { f(x) }
     .err(e) { }
   }
@@ -365,10 +365,10 @@ fn around(h: &Hidden, takes: bool) -> (String, String) {
     } else {
         "fn main() {\n  x = f()\n}\n".to_string()
     };
-    // The settings that `json_schema` takes are of another module.
+    // The settings that `from_json` takes are of another module.
     let more = match (h.module.as_str(), h.name.as_str()) {
         (_, "JsonSchema") => "use std.json (Json)\n",
-        ("jwt", "Claims") => "use std.secret (secret)\nuse std.time (Time)\n",
+        ("jwt", "Claims") => "use std.secret (wrap)\nuse std.time (Time)\n",
         _ => "",
     };
     (
@@ -447,7 +447,7 @@ fn library_fields_the_handle_of_a_connection_is_private_and_no_program_makes_one
 }
 
 /// A `RawJson` holds one whole JSON value. A program cannot build one from a
-/// text, and the text it gets from `raw_json` is checked, so what is written
+/// text, and the text it gets from `raw` is checked, so what is written
 /// is JSON.
 fn library_fields_no_program_makes_a_rawjson_from_text_that_is_not_json() {
     let source = "use std.json (RawJson)\n\nfn bad() -> RawJson {\n  RawJson(text: \"] not json\")\n}\n\nfn main() {\n  x = bad()\n}\n";
@@ -460,7 +460,7 @@ fn library_fields_no_program_makes_a_rawjson_from_text_that_is_not_json() {
 
 /// The fix for the field of a `RawJson` names the function that gives it.
 fn library_fields_the_fix_for_a_private_field_names_what_the_module_gives_in_its_place() {
-    let source = "use std.json (RawJson, raw_json)\n\nfn f(s: RawJson) {\n  x = s.text\n}\n\nfn main() <Alloc> {\n  match raw_json(\"[]\") {\n    .ok(x) { f(x) }\n    .err(e) { }\n  }\n}\n";
+    let source = "use std.json (RawJson, raw)\n\nfn f(s: RawJson) {\n  x = s.text\n}\n\nfn main() <Alloc> {\n  match raw(\"[]\") {\n    .ok(x) { f(x) }\n    .err(e) { }\n  }\n}\n";
     let Err(errors) = check(source.as_bytes()) else {
         panic!("accepted");
     };

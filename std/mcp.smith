@@ -2,8 +2,8 @@ use std.base64
 use std.console (Console, input, print)
 use std.describe (Describe)
 use std.deserialize (Deserialize, ReadError, Reader, fail)
-use std.json (Json, RawJson, describe, from_json, json_string, raw_text, to_json)
-use std.jsonschema (json_schema, schema_text)
+use std.json (Json, RawJson, describe, encode, from_json, raw_text, string)
+use std.jsonschema (from_json as schema_from_json, schema_text)
 use std.jsonrpc
 use std.list (freeze, push)
 use std.serialize (Serialize, Writer)
@@ -187,9 +187,9 @@ fn failure_text(id: Option[str], code: Int, message: str, data: Option[str]) -> 
     .none { }
   }
   texts.append(mut b, ",\"error\":\{\"code\":")
-  texts.append(mut b, to_json(code))
+  texts.append(mut b, encode(code))
   texts.append(mut b, ",\"message\":")
-  texts.append(mut b, to_json(message))
+  texts.append(mut b, encode(message))
   match data {
     .some(x) {
       texts.append(mut b, ",\"data\":")
@@ -228,7 +228,7 @@ struct Unsupported {
 
 // -32022, with the versions the server speaks, for a version it does not.
 fn unsupported(id: str, requested: str) -> Reply <Alloc> {
-  data = to_json(Unsupported(supported: [spoken()], requested: requested))
+  data = encode(Unsupported(supported: [spoken()], requested: requested))
   refusal(.some(id), -32022, "Unsupported protocol version", .some(data), 400)
 }
 
@@ -314,7 +314,7 @@ impl Serialize[Discovered] {
 }
 
 fn discovered(server: Server, tools: bool) -> str <Alloc> {
-  to_json(Discovered(
+  encode(Discovered(
     supported_versions: [spoken()],
     capabilities: Capabilities(tools: tools),
     instructions: server.instructions,
@@ -523,7 +523,7 @@ fn call_of(id: str, method: str, params: Option[RawJson]) -> ToolCall <Alloc> {
 }
 
 fn meta_text(server: Server) -> str <Alloc> {
-  to_json(ResultMeta(server_info: ServerInfo(name: server.name, version: server.version)))
+  encode(ResultMeta(server_info: ServerInfo(name: server.name, version: server.version)))
 }
 
 fn list_text(server: Server, entries: List[str]) -> str <Alloc> {
@@ -534,7 +534,7 @@ fn list_text(server: Server, entries: List[str]) -> str <Alloc> {
     texts.append(mut b, entries[i])
   }
   texts.append(mut b, "],\"ttlMs\":")
-  texts.append(mut b, to_json(server.ttl))
+  texts.append(mut b, encode(server.ttl))
   texts.append(mut b, ",\"cacheScope\":\"private\",\"_meta\":")
   texts.append(mut b, meta_text(server))
   texts.append(mut b, "\}")
@@ -546,7 +546,7 @@ fn list_text(server: Server, entries: List[str]) -> str <Alloc> {
 fn call_text(server: Server, failed: bool, value: str) -> str <Alloc> {
   mut b = texts.new()
   texts.append(mut b, "\{\"resultType\":\"complete\",\"content\":[\{\"type\":\"text\",\"text\":")
-  texts.append(mut b, json_string(value))
+  texts.append(mut b, string(value))
   texts.append(mut b, "\}],\"structuredContent\":")
   texts.append(mut b, value)
   if failed { texts.append(mut b, ",\"isError\":true") }
@@ -607,9 +607,9 @@ effect Lines {
   fn refused(code: Int, message: str)
 }
 
-// `mcp` answers the message `messages` gives with what the lines after it say,
+// `server` answers the message `messages` gives with what the lines after it say,
 // and the lines are run for that one message.
-pub fn mcp(
+pub fn server(
   body: fn() <Lines, Alloc>;
   name: str,
   version: str,
@@ -617,8 +617,8 @@ pub fn mcp(
   ttl: Nat = 0,
   origins: take List[str] = [],
 ) <Messages, Alloc> {
-  server = Server(name: name, version: version, instructions: instructions, ttl: ttl, origins: origins)
-  match route(server, message()) {
+  cfg = Server(name: name, version: version, instructions: instructions, ttl: ttl, origins: origins)
+  match route(cfg, message()) {
     .done(reply) { answer(reply) }
     .lines(call) {
       mut any = false
@@ -631,11 +631,11 @@ pub fn mcp(
           call
         },
         listed: fn(entry) { push(mut entries, entry) },
-        answered: fn(failed, value) { result = .some(call_text(server, failed, value)) },
+        answered: fn(failed, value) { result = .some(call_text(cfg, failed, value)) },
         refused: fn(code, why) { failure = .some((code, why)) },
         body: body,
       )
-      answer(conclude(server, call, any, entries, result, failure))
+      answer(conclude(cfg, call, any, entries, result, failure))
     }
   }
 }
@@ -660,8 +660,8 @@ fn route(server: Server, incoming: Incoming) -> Routed <Alloc> {
             .request(r) {
               match r.id {
                 .null { Routed.done(failure(.none, -32600, "Invalid Request", .none)) }
-                .number(n) { request_route(server, incoming, to_json(n), r.method, jsonrpc.params_json(r.params)) }
-                .text(t) { request_route(server, incoming, to_json(t), r.method, jsonrpc.params_json(r.params)) }
+                .number(n) { request_route(server, incoming, encode(n), r.method, jsonrpc.params_json(r.params)) }
+                .text(t) { request_route(server, incoming, encode(t), r.method, jsonrpc.params_json(r.params)) }
               }
             }
           }
@@ -681,7 +681,7 @@ impl[T] Gave[T]
   requires Serialize[T]
   requires Discard[T]
 {
-  fn gave(r: take T) -> (bool, str) <Alloc> { (false, to_json(r)) }
+  fn gave(r: take T) -> (bool, str) <Alloc> { (false, encode(r)) }
 }
 
 impl[T, E] Gave[Result[T, E]]
@@ -692,8 +692,8 @@ impl[T, E] Gave[Result[T, E]]
 {
   fn gave(r: take Result[T, E]) -> (bool, str) <Alloc> {
     match r {
-      .ok(v) { (false, to_json(v)) }
-      .err(e) { (true, to_json(e)) }
+      .ok(v) { (false, encode(v)) }
+      .err(e) { (true, encode(e)) }
     }
   }
 }
@@ -704,14 +704,14 @@ fn entry_of[F, A, R](f: F) -> str <Alloc>
   requires Function[F, A, R]
   requires Describe[A]
 {
-  mut described = json_schema(Json(cases: .key, names: .written))
+  mut described = schema_from_json(Json(cases: .key, names: .written))
   Describe[A].describe(mut described)
   schema = schema_text(take described)
   mut b = texts.new()
   texts.append(mut b, "\{\"name\":")
-  texts.append(mut b, json_string(Function.name(f)))
+  texts.append(mut b, string(Function.name(f)))
   texts.append(mut b, ",\"description\":")
-  texts.append(mut b, json_string(Function.about(f)))
+  texts.append(mut b, string(Function.about(f)))
   texts.append(mut b, ",\"inputSchema\":")
   texts.append(mut b, schema)
   texts.append(mut b, "\}")

@@ -15,7 +15,7 @@ built:
 
 ```
 use std.console (Console, print)
-use std.json (to_json)
+use std.json (encode)
 
 struct Point {
   x: Int
@@ -23,11 +23,11 @@ struct Point {
 }
 
 fn main() <Console, Alloc> {
-  print(to_json(Point(x: 3, y: 4)))
+  print(encode(Point(x: 3, y: 4)))
 }
 ```
 
-This prints `{"x":3,"y":4}`. `Point` has `Serialize` without a line written for it, and `to_json` is a function of `std.json` that hands the value a writer of JSON. `Serialize` and `Writer` are in `std.serialize`, which a program imports with `use std.serialize (Serialize, Writer, write)`, and the prelude holds neither.
+This prints `{"x":3,"y":4}`. `Point` has `Serialize` without a line written for it, and `encode` is a function of `std.json` that hands the value a writer of JSON. `Serialize` and `Writer` are in `std.serialize`, which a program imports with `use std.serialize (Serialize, Writer, write)`, and the prelude holds neither.
 
 ## The trait
 
@@ -120,7 +120,7 @@ struct Session {
 without Serialize for Session
 ```
 
-`to_json(Session(token: "s"))` is then refused, and so is writing any struct that holds a `Session`.
+`encode(Session(token: "s"))` is then refused, and so is writing any struct that holds a `Session`.
 
 ## Writing it yourself
 
@@ -138,7 +138,7 @@ impl Serialize[Celsius] {
 }
 ```
 
-`to_json(Celsius(degrees: 21))` is `21`, and a struct with a `Celsius` field writes `21` for that field.
+`encode(Celsius(degrees: 21))` is `21`, and a struct with a `Celsius` field writes `21` for that field.
 
 ## A format of your own
 

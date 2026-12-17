@@ -1,6 +1,6 @@
 use std.describe (Describer)
 use std.int (saturating_add)
-use std.json (Json, Unknown, json_string, written_member)
+use std.json (Json, Unknown, string, written_member)
 use std.list (push)
 use std.text (Text, append, finish, new)
 
@@ -50,10 +50,10 @@ pub struct JsonSchema {
   top: Nat
 }
 
-// The describer of a JSON Schema for the values that `to_json_as` writes and
+// The describer of a JSON Schema for the values that `encode_as` writes and
 // `from_json_as` reads with the settings, which is told what a type is made
 // of by `Describe[T].describe` and gives the schema with `schema_text`.
-pub fn json_schema(json: Json; unknown: Unknown = .ignore) -> JsonSchema {
+pub fn from_json(json: Json; unknown: Unknown = .ignore) -> JsonSchema {
   JsonSchema(settings: json, unknown: unknown, buffer: new(), scope: .alts, count: 0, tail: "", required: "", case: "", merge: false, about: "", saved: [], top: 0)
 }
 
@@ -66,7 +66,7 @@ fn emit(to: mut JsonSchema, s: str) <Alloc> {
 }
 
 fn emit_json_string(to: mut JsonSchema, s: str) <Alloc> {
-  append(mut to.buffer, json_string(s))
+  append(mut to.buffer, string(s))
 }
 
 fn refuses(unknown: Unknown) -> bool {
@@ -76,9 +76,9 @@ fn refuses(unknown: Unknown) -> bool {
   }
 }
 
-// The name of a member of a struct, as `to_json_as` writes it, as a string.
+// The name of a member of a struct, as `encode_as` writes it, as a string.
 fn member_name(w: JsonSchema, name: str) -> str <Alloc> {
-  json_string(written_member(name, w.settings))
+  string(written_member(name, w.settings))
 }
 
 // Begins an object, with the comment that waits for a value, and `first`.
@@ -149,7 +149,7 @@ fn held_value(to: mut JsonSchema, structure: bool) <Alloc> {
   match to.settings.cases {
     .key {
       node(mut to, "\"type\":\"object\",\"properties\":\{")
-      emit(mut to, json_string(case))
+      emit(mut to, string(case))
       emit(mut to, ":")
       to.scope = .keyed
     }
@@ -159,7 +159,7 @@ fn held_value(to: mut JsonSchema, structure: bool) <Alloc> {
         to.scope = .plain
       } else {
         node(mut to, "\"type\":\"object\",\"properties\":\{")
-        emit(mut to, "{json_string(t)}:\{\"const\":{json_string(case)}\},\"value\":")
+        emit(mut to, "{string(t)}:\{\"const\":{string(case)}\},\"value\":")
         to.scope = .tagged
       }
     }
@@ -219,9 +219,9 @@ impl Describer[JsonSchema] {
         .key { }
         .tag(t) {
           case = d.case
-          emit(mut d, "{json_string(t)}:\{\"const\":{json_string(case)}\}")
+          emit(mut d, "{string(t)}:\{\"const\":{string(case)}\}")
           d.count = 1
-          d.required = json_string(t)
+          d.required = string(t)
         }
       }
     }
@@ -261,11 +261,11 @@ impl Describer[JsonSchema] {
     } else {
       match d.settings.cases {
         .key {
-          node(mut d, "\"const\":{json_string(name)}")
+          node(mut d, "\"const\":{string(name)}")
           emit(mut d, "\}")
         }
         .tag(t) {
-          node(mut d, "\"type\":\"object\",\"properties\":\{{json_string(t)}:\{\"const\":{json_string(name)}\}\},\"required\":[{json_string(t)}]")
+          node(mut d, "\"type\":\"object\",\"properties\":\{{string(t)}:\{\"const\":{string(name)}\}\},\"required\":[{string(t)}]")
           emit(mut d, "\}")
         }
       }
@@ -281,13 +281,13 @@ impl Describer[JsonSchema] {
     match d.scope {
       .keyed {
         case = d.case
-        emit(mut d, "\},\"required\":[{json_string(case)}]")
+        emit(mut d, "\},\"required\":[{string(case)}]")
         closed(mut d)
         emit(mut d, "\}")
       }
       .tagged {
         tag = tag_of(d.settings)
-        emit(mut d, "\},\"required\":[{json_string(tag)},\"value\"]")
+        emit(mut d, "\},\"required\":[{string(tag)},\"value\"]")
         closed(mut d)
         emit(mut d, "\}")
       }

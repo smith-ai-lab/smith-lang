@@ -4,7 +4,7 @@ title: Secret
 description: Secret[T], a value such as a key that the time a program takes must not depend on, which cannot steer a branch or be an index because it lacks the traits those need.
 status: built
 built:
-  - "`Secret[T]` struct in `std.secret` with a private field and `without Eq`, `Ord`, `Hash`, `Fmt`, `Repr`, plus `secret(x)`, `reveal(s)`, `is_zero(s)`, `select(which, a, b)`, `widen_u32(b)`, and `low_byte(x)`"
+  - "`Secret[T]` struct in `std.secret` with a private field and `without Eq`, `Ord`, `Hash`, `Fmt`, `Repr`, plus `wrap(x)`, `reveal(s)`, `is_zero(s)`, `select(which, a, b)`, `widen_u32(b)`, and `low_byte(x)`"
   - "`Wrapping[Secret[T]]` (`wrapping_add`, `wrapping_sub`, `wrapping_mul`, `wrapping_shift_left`) and `Bits[Secret[T]]` (`bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shift_left`, `shift_right`) for every fixed-width whole number (`i8`..`i64`, `u8`..`u64`), with `std.int`'s `wrapping_*` functions bounded by `requires Wrapping[T]` and `std.bits` dispatching through `Bits`"
   - "indexing `Secret[[N]T]` and `Secret[Slice[T]]` (plus `.size` on `Secret[Slice[T]]` and element assignment on `Secret[[N]T]`) with a proven ordinary index to yield `Secret[T]`, refusing a `Secret` as an index, `if` condition, `match` scrutinee, `loop` bound, division/remainder operand, or formatted/printed value"
   - "constant-time lowering marked with `secret: true` on `Op::Binary`, `Op::Compare`, and `Op::Choose`, preserved across all scalar IR passes and lowered without conditional jumps or secret-addressed memory reads on x86-64 and arm64"
@@ -16,10 +16,10 @@ A `Secret[T]` holds a value that must not be learned from how long the program t
 
 ```
 use std.bits (bit_or, bit_xor)
-use std.secret (Secret, is_zero, reveal, secret)
+use std.secret (Secret, is_zero, reveal, wrap)
 
 fn same(a: Secret[[32]Byte], b: Secret[[32]Byte]) -> bool {
-  mut diff: Secret[Byte] = secret(0)
+  mut diff: Secret[Byte] = wrap(0)
   loop i in 0..32 { diff = bit_or(diff, bit_xor(a[i], b[i])) }
   reveal(is_zero(diff))
 }
@@ -38,7 +38,7 @@ A `Secret` of a whole number has the operations whose time does not depend on th
 A `Secret` has no [`Eq`](../language/comparisons.md) and no `Ord`, so comparing one gives no `bool`, and nothing made of it can be the condition of an `if`, the value of a `match`, or the end of a `loop`.
 
 ```
-fn leaks(key: Secret[Byte], guess: Byte) -> bool { key == secret(guess) }
+fn leaks(key: Secret[Byte], guess: Byte) -> bool { key == wrap(guess) }
 ```
 
 This is refused: a `Secret[u8]` has no `Eq`. A `Secret` is not an index, so `table[key]` is refused, as which place of memory is read shows in the time. It has no division and no remainder, which take a time that depends on the numbers on real processors. It has no [`Fmt`](../language/interpolation.md) and no `Repr`, so it is not printed by mistake.
@@ -47,7 +47,7 @@ None of this is a rule of its own. `Secret` is a struct of the library with a pr
 
 ## Making and revealing
 
-`secret(x)` makes a `Secret` of `x`. `reveal(s)` gives the value back as an ordinary one, and is the only way out, so every place where a secret becomes known is a call of `reveal` that can be searched for. What is revealed is the answer, as `same` reveals whether the two were equal, and never the key.
+`wrap(x)` makes a `Secret` of `x`. `reveal(s)` gives the value back as an ordinary one, and is the only way out, so every place where a secret becomes known is a call of `reveal` that can be searched for. What is revealed is the answer, as `same` reveals whether the two were equal, and never the key.
 
 ## What the compiler promises
 
@@ -57,7 +57,7 @@ An operation of a `Secret` is built as instructions whose time does not depend o
 
 | Written | Is |
 | --- | --- |
-| `secret(x)` | `x` as a `Secret` |
+| `wrap(x)` | `x` as a `Secret` |
 | `reveal(s)` | The value of `s`, as an ordinary one |
 | `bit_xor(a, b)`, `wrapping_add(a, b)` | A `Secret`, in a time that does not depend on `a` and `b` |
 | `is_zero(s)` | A `Secret[bool]` |

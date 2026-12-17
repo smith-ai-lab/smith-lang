@@ -36,7 +36,7 @@ fn save[T: Serialize](key: str, value: T) -> Result[(), StoreError] <Store, Allo
 fn load[T: Deserialize](key: str) -> Result[Option[T], StoreError] <Store, Alloc>
 ```
 
-Both are written in Smith with the operations below. `save` keeps the bytes of [`to_json`](json.md) of the value, and `load` reads them with `from_json` as the type the place of its result needs. So what is kept is in one format that the program chose, whatever answers the effect, and a value kept under one deployment is read under another.
+Both are written in Smith with the operations below. `save` keeps the bytes of [`encode`](json.md) of the value, and `load` reads them with `from_json` as the type the place of its result needs. So what is kept is in one format that the program chose, whatever answers the effect, and a value kept under one deployment is read under another.
 
 ## The effect
 
@@ -160,7 +160,7 @@ fn together[T](body: fn() -> Result[T, StoreError] <Store>) -> Result[T, StoreEr
 - A read inside the block sees what the block has written.
 - A block gives a `Result`, and its error decides: `.err` drops every write of the block. A store that cannot keep the writes when the block ends is `.err(.failed(...))`, and then none is kept.
 - A `together` inside another is part of the outer one: its writes are kept when the outer block ends well, and dropped when either gives `.err`.
-- **A request is a group.** [`routes`](http.md) and [`mcp`](mcp.md) run each request and each message inside `together`, and treat a response that is an error as `.err`. So a server writes no `together` line to have the writes of one request kept together, and a program that answers no request, as a command of a project, writes one where it needs it.
+- **A request is a group.** [`routes`](http.md) and [`server`](mcp.md) run each request and each message inside `together`, and treat a response that is an error as `.err`. So a server writes no `together` line to have the writes of one request kept together, and a program that answers no request, as a command of a project, writes one where it needs it.
 - Outside any group, each write is kept alone, when its call returns.
 
 ## Where the bytes are kept

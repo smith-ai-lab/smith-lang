@@ -441,7 +441,7 @@ impl Writer[Out] {
 }
 
 // Finds a tag that is also a member, which `Out` does not look for, so that
-// `to_json` pays nothing for it. It writes nothing and follows the depth of
+// `encode` pays nothing for it. It writes nothing and follows the depth of
 // the value as `Out` does.
 
 // A struct whose members are written beside a tag: the depth its members are
@@ -590,25 +590,25 @@ fn render[T: Serialize](value: T, json: Json) -> str <Alloc> {
   finish(take w.bytes)
 }
 
-pub fn to_json_as[T: Serialize](value: T, json: Json) -> Result[str, Clash] <Alloc> {
+pub fn encode_as[T: Serialize](value: T, json: Json) -> Result[str, Clash] <Alloc> {
   match clash_in(value, json) {
     .none { Result.ok(render(value, json)) }
     .some(c) { Result.err(c) }
   }
 }
 
-pub fn to_json[T: Serialize](value: T) -> str <Alloc> {
+pub fn encode[T: Serialize](value: T) -> str <Alloc> {
   render(value, Json(cases: .key, names: .written))
 }
 
 // A text as a string of JSON, between its quotes.
-pub fn json_string(s: str) -> str <Alloc> {
+pub fn string(s: str) -> str <Alloc> {
   mut w = Out(settings: Json(cases: .key, names: .written), bytes: new(), depth: 0, comma: false, tagged: false, opens: [], top: 0)
   quote(mut w, s)
   finish(take w.bytes)
 }
 
-// The name of a field as `to_json_as` writes it with the settings.
+// The name of a field as `encode_as` writes it with the settings.
 pub fn written_member(name: str, json: Json) -> str <Alloc> {
   camel = match json.names {
     .written { false }
@@ -2476,13 +2476,13 @@ fn again(b: Slice[Byte], from: Nat, name: str) -> Option[Bad] <Alloc> {
 
 // The reader of the text, from its start, for a type that reads a part of
 // what it is given as JSON.
-pub fn json_in(text: str) -> In {
+pub fn reader(text: str) -> In {
   In(text: text, at: 0, mark: 0, json: Json(cases: .key, names: .written), unknown: .ignore, forms: 0, deep: [], cases: 0, pending: false, tags: [])
 }
 
 // Whether the reader is at the end of its text, as one value is read from
 // it, with nothing but space after.
-pub fn json_ended(r: In) -> Result[(), ReadError] <Alloc> {
+pub fn ended(r: In) -> Result[(), ReadError] <Alloc> {
   a = skip_space(r.text.bytes, r.at)
   if a < r.text.bytes.size {
     Result.err(read_error(r.text.bytes, malformed(a)))
@@ -2577,10 +2577,10 @@ fn whole_value(bytes: Slice[Byte]) -> Result[RawJson, Bad] <Alloc> {
 // A `RawJson` of the text, which is checked to be one whole JSON value, with
 // the space round it left out, as it is when it is read. A text that is not
 // gives the error that reading it gives.
-pub fn raw_json(text: str) -> Result[RawJson, ReadError] <Alloc> {
+pub fn raw(text: str) -> Result[RawJson, ReadError] <Alloc> {
   bytes = text.bytes
   match whole_value(bytes) {
-    .ok(raw) { Result.ok(raw) }
+    .ok(v) { Result.ok(v) }
     .err(e) { Result.err(read_error(bytes, e)) }
   }
 }

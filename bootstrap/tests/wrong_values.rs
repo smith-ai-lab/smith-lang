@@ -30,18 +30,18 @@ fn refusal(source: &str) -> String {
 fn a_setting_that_is_for_reading_is_refused_where_text_is_written() {
     let program = |call: &str| {
         format!(
-            "use std.json (Json, from_json_as, to_json_as)\n\nfn main() <Alloc> {{\n  json = Json(cases: .key, names: .written)\n  {call}\n}}\n"
+            "use std.json (Json, from_json_as, encode_as)\n\nfn main() <Alloc> {{\n  json = Json(cases: .key, names: .written)\n  {call}\n}}\n"
         )
     };
     // The setting of reading is given where text is read, and is no part of
     // what writes.
-    assert_eq!(refusal(&program("_ = to_json_as(3, json)")), "");
+    assert_eq!(refusal(&program("_ = encode_as(3, json)")), "");
     let read = "r: Result[Int, ReadError] = from_json_as(\"3\", json, unknown: .refuse)";
     let found = refusal(&program(read).replace("use std.json", "use std.deserialize (ReadError)\nuse std.json"));
     assert_eq!(found, "", "{found}");
-    let wrong = refusal(&program("_ = to_json_as(3, json, unknown: .refuse)"));
+    let wrong = refusal(&program("_ = encode_as(3, json, unknown: .refuse)"));
     assert!(wrong.contains("unknown"), "{wrong:?}");
-    let wrong = refusal(&program("_ = to_json_as(3, Json(cases: .key, names: .written, unknown: .refuse))"));
+    let wrong = refusal(&program("_ = encode_as(3, Json(cases: .key, names: .written, unknown: .refuse))"));
     assert!(wrong.contains("unknown"), "{wrong:?}");
 }
 

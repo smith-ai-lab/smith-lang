@@ -166,7 +166,7 @@ fn jwt_valid_token_verifies_under_custom_time_handler() {
     let source = format!(
         r#"use std.console (Console, print)
 use std.jwt (Claims, JwtError, Key, verify)
-use std.secret (secret)
+use std.secret (wrap)
 use std.time (Instant, Time, instant, since_1970)
 
 fn fixed_time[T](at: Instant, body: fn() -> T <Time>) -> T {{
@@ -188,7 +188,7 @@ fn show(res: Result[Claims, JwtError]) <Console, Alloc> {{
 }}
 
 fn main() <Console, Alloc> {{
-  key = Key.hmac(secret("super-secret-hs256-signing-key-32b".bytes))
+  key = Key.hmac(wrap("super-secret-hs256-signing-key-32b".bytes))
   with fixed_time(instant(1700000000000))
   show(verify({tok_full}, key, issuer: "https://login.example.com", audience: "https://notes.example.com"))
   show(verify({tok_minimal}, key, issuer: "https://login.example.com", audience: "https://notes.example.com"))
@@ -322,7 +322,7 @@ fn jwt_single_field_tampering_gives_exact_error_and_no_claims() {
     let source = format!(
         r#"use std.console (Console, print)
 use std.jwt (Claims, JwtError, Key, verify)
-use std.secret (secret)
+use std.secret (wrap)
 use std.time (Instant, Time, instant)
 
 fn fixed_time[T](at: Instant, body: fn() -> T <Time>) -> T {{
@@ -350,7 +350,7 @@ fn report(name: str, res: Result[Claims, JwtError]) <Console, Alloc> {{
 }}
 
 fn main() <Console, Alloc> {{
-  key = Key.hmac(secret("super-secret-hs256-signing-key-32b".bytes))
+  key = Key.hmac(wrap("super-secret-hs256-signing-key-32b".bytes))
   with fixed_time(instant(1700000000000))
 {checks}}}
 "#
@@ -390,7 +390,7 @@ fn jwt_audience_list_matches_member_and_rejects_missing() {
     let source = format!(
         r#"use std.console (Console, print)
 use std.jwt (Claims, JwtError, Key, verify)
-use std.secret (secret)
+use std.secret (wrap)
 use std.time (Instant, Time, instant)
 
 fn fixed_time[T](at: Instant, body: fn() -> T <Time>) -> T {{
@@ -407,7 +407,7 @@ fn show(res: Result[Claims, JwtError]) <Console, Alloc> {{
 }}
 
 fn main() <Console, Alloc> {{
-  key = Key.hmac(secret("aud-test-key".bytes))
+  key = Key.hmac(wrap("aud-test-key".bytes))
   with fixed_time(instant(1700000000000))
   show(verify({aud_list_match}, key, issuer: "https://login.example.com", audience: "https://notes.example.com"))
   show(verify({aud_list_miss}, key, issuer: "https://login.example.com", audience: "https://notes.example.com"))
@@ -571,7 +571,7 @@ fn jwt_verify_compares_signature_in_constant_time() {
         let source = format!(
             r#"use std.console (Console)
 use std.jwt (Key, verify)
-use std.secret (secret)
+use std.secret (wrap)
 use std.time (Instant, Time, instant)
 
 struct Code {{ v: Byte }}
@@ -584,7 +584,7 @@ fn fixed_time[T](at: Instant, body: fn() -> T <Time>) -> T {{
 }}
 
 fn main() -> Code <Alloc> {{
-  key = Key.hmac(secret({key_lit}.bytes))
+  key = Key.hmac(wrap({key_lit}.bytes))
   with fixed_time(instant(1700000000000))
   match verify({tok_lit}, key, issuer: "https://login.example.com", audience: "https://notes.example.com") {{
     .ok(_) {{ Code(v: 0) }}
@@ -669,7 +669,7 @@ fn main() <Alloc> {
 }
 "#;
     let mutate_subject = r#"use std.jwt (Claims, Key, verify)
-use std.secret (secret)
+use std.secret (wrap)
 use std.time (Time)
 
 fn tamper(c: mut Claims) {
@@ -677,7 +677,7 @@ fn tamper(c: mut Claims) {
 }
 
 fn main() <Time, Alloc> {
-  match verify("", Key.hmac(secret("".bytes)), issuer: "a", audience: "b") {
+  match verify("", Key.hmac(wrap("".bytes)), issuer: "a", audience: "b") {
     .ok(mut c) { tamper(mut c) }
     .err(_) { }
   }
@@ -931,7 +931,7 @@ fn jwt_es256_tampering_and_bad_jwk_give_exact_error_and_no_claims() {
 
     // 2. Algorithm confusion: HS256 token signed with the JWK bytes as HMAC
     //    secret, verified with Key.jwk -> .algorithm; and valid ES256 token
-    //    verified with Key.hmac(secret(jwk.bytes)) -> .algorithm.
+    //    verified with Key.hmac(wrap(jwk.bytes)) -> .algorithm.
     let hs256_with_jwk_secret = sign_token(
         r#"{"alg":"HS256","typ":"JWT","kid":"key-1"}"#,
         valid_payload,
@@ -1001,7 +1001,7 @@ fn jwt_es256_tampering_and_bad_jwk_give_exact_error_and_no_claims() {
         (
             "alg_es256_with_hmac",
             &valid_token,
-            format!("Key.hmac(secret({}.bytes))", smith_string_literal(&valid_jwk)),
+            format!("Key.hmac(wrap({}.bytes))", smith_string_literal(&valid_jwk)),
             "algorithm",
         ),
         (
@@ -1086,7 +1086,7 @@ fn jwt_es256_tampering_and_bad_jwk_give_exact_error_and_no_claims() {
         let source = format!(
             r#"use std.console (Console, print)
 use std.jwt (Claims, JwtError, Key, verify)
-use std.secret (secret)
+use std.secret (wrap)
 use std.time (Instant, Time, instant)
 
 fn fixed_time[T](at: Instant, body: fn() -> T <Time>) -> T {{

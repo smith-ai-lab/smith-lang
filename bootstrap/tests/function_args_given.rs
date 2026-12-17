@@ -50,10 +50,10 @@ const RUN: &str = "fn run[F, A, R](f: F, text: str) -> str <Alloc>\n  \
     requires Function[F, A, R]\n  requires FromJson[A]\n  requires Serialize[A]\n  \
     requires Eq[A]\n  requires Repr[A]\n  requires Discard[A]\n{\n  \
     r: Result[A, ReadError] = from_json(text)\n  match r {\n    \
-    .ok(a) { \"{Repr.repr(a)} {to_json(a)} {Eq.eq(a, a)}\" }\n    .err(e) { \"none\" }\n  }\n}\n\n";
+    .ok(a) { \"{Repr.repr(a)} {encode(a)} {Eq.eq(a, a)}\" }\n    .err(e) { \"none\" }\n  }\n}\n\n";
 
 const USES: &str = "use std.console (Console, print)\nuse std.deserialize (ReadError)\n\
-    use std.json (FromJson, from_json, to_json)\nuse std.serialize (Serialize)\n\n";
+    use std.json (FromJson, from_json, encode)\nuse std.serialize (Serialize)\n\n";
 
 /// The parameters of a function, each with its default if it has one and the
 /// value the JSON gives it if it does.

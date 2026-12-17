@@ -32,7 +32,7 @@ fn smith_program(reps: usize, body: &str) -> String {
     format!(
         "use std.bits (bit_and)
 use std.console (Console, print)
-use std.json (to_json)
+use std.json (encode)
 use std.list (push)
 
 struct Item {{
@@ -126,7 +126,7 @@ fn write(smith: &Path, work: &Path) {
     // The Smith program: its build, and its run net of building the list.
     let (time, reps) = smith_time(smith, work, "json", &expected, |reps| {
         (
-            smith_program(reps, "last = to_json(xs).size"),
+            smith_program(reps, "last = encode(xs).size"),
             smith_program(reps, "last = xs.size"),
         )
     });
@@ -227,7 +227,7 @@ fn smith_reader(reps: usize, body: &str) -> String {
         "use std.bits (bit_and)
 use std.console (Console, print)
 use std.deserialize (Problem, ReadError)
-use std.json (from_json, to_json)
+use std.json (from_json, encode)
 use std.list (push)
 
 struct Item {{
@@ -241,7 +241,7 @@ fn main() <Console, Alloc> {{
   loop k in 0..{reps} {{
     mut xs: List[Item] = []
     loop i in 0..{ITEMS} {{ push(mut xs, Item(id: i, count: -5, on: bit_and(i, 1) == 0)) }}
-    t = to_json(xs)
+    t = encode(xs)
     {body}
   }}
   print(\"{{last}}\")

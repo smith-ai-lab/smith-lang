@@ -905,12 +905,12 @@ fn reading(defs: &Defs, t: &Ty, v: &Val, settings: Settings, cases: &[Case]) -> 
     for (i, case) in cases.iter().enumerate() {
         let json = if case.refuse { "keep, unknown: .refuse" } else { "keep" };
         out.push_str(&format!(
-            "  r{i}: Result[{name}, ReadError] = from_json_as({}, {json})\n  match r{i} {{\n    .ok(w) {{ print(\"ok {{to_json(w) == to_json(v)}}\") }}\n    .err(e) {{ print(say(e)) }}\n  }}\n",
+            "  r{i}: Result[{name}, ReadError] = from_json_as({}, {json})\n  match r{i} {{\n    .ok(w) {{ print(\"ok {{encode(w) == encode(v)}}\") }}\n    .err(e) {{ print(say(e)) }}\n  }}\n",
             text_source(&case.text)
         ));
     }
     out.push_str("}\n");
-    with_import(&["from_json_as", "Json", "to_json"], out)
+    with_import(&["from_json_as", "Json", "encode"], out)
 }
 
 fn run_cases(defs: &Defs, t: &Ty, v: &Val, settings: Settings, cases: &[Case]) {
@@ -1089,12 +1089,12 @@ fn a_value_written_by_to_json_as_is_read_back_as_the_value_for_each_setting(part
         );
         for (k, settings) in SETTINGS.iter().enumerate() {
             source.push_str(&format!(
-                "  j{k} = {}\n  match to_json_as(v, j{k}) {{\n    .ok(t{k}) {{\n      r{k}: Result[{name}, ReadError] = from_json_as(t{k}, j{k})\n      match r{k} {{\n        .ok(w) {{\n          match to_json_as(w, j{k}) {{\n            .ok(u{k}) {{ print(\"ok {{u{k} == t{k}}}\") }}\n            .err(c) {{ print(\"clash\") }}\n          }}\n        }}\n        .err(e) {{ print(say(e)) }}\n      }}\n    }}\n    .err(c) {{ print(\"clash\") }}\n  }}\n",
+                "  j{k} = {}\n  match encode_as(v, j{k}) {{\n    .ok(t{k}) {{\n      r{k}: Result[{name}, ReadError] = from_json_as(t{k}, j{k})\n      match r{k} {{\n        .ok(w) {{\n          match encode_as(w, j{k}) {{\n            .ok(u{k}) {{ print(\"ok {{u{k} == t{k}}}\") }}\n            .err(c) {{ print(\"clash\") }}\n          }}\n        }}\n        .err(e) {{ print(say(e)) }}\n      }}\n    }}\n    .err(c) {{ print(\"clash\") }}\n  }}\n",
                 settings.source()
             ));
         }
         source.push_str("}\n");
-        let source = with_import(&["from_json_as", "Json", "to_json_as"], source);
+        let source = with_import(&["from_json_as", "Json", "encode_as"], source);
         let printed = lines(&prints(&source));
         assert_eq!(printed, vec!["ok true"; SETTINGS.len()], "{source}");
     });
@@ -1183,12 +1183,12 @@ fn cases_in_the_values_of_cases_are_read_to_any_depth(depths: &[usize]) {
         );
         for (name, text, json) in [("key", &key, "k"), ("first", &tag_first, "t"), ("last", &tag_last, "t")] {
             source.push_str(&format!(
-                "  {name}: Result[E0, ReadError] = from_json_as({}, {json})\n  match {name} {{\n    .ok(w) {{\n      match to_json_as(w, {json}) {{\n        .ok(u) {{\n          match to_json_as(v, {json}) {{\n            .ok(x) {{ print(\"ok {{u == x}}\") }}\n            .err(c) {{ print(\"clash\") }}\n          }}\n        }}\n        .err(c) {{ print(\"clash\") }}\n      }}\n    }}\n    .err(e) {{ print(say(e)) }}\n  }}\n",
+                "  {name}: Result[E0, ReadError] = from_json_as({}, {json})\n  match {name} {{\n    .ok(w) {{\n      match encode_as(w, {json}) {{\n        .ok(u) {{\n          match encode_as(v, {json}) {{\n            .ok(x) {{ print(\"ok {{u == x}}\") }}\n            .err(c) {{ print(\"clash\") }}\n          }}\n        }}\n        .err(c) {{ print(\"clash\") }}\n      }}\n    }}\n    .err(e) {{ print(say(e)) }}\n  }}\n",
                 text_source(text.as_bytes())
             ));
         }
         source.push_str("}\n");
-        let source = with_import(&["from_json_as", "Json", "to_json_as"], source);
+        let source = with_import(&["from_json_as", "Json", "encode_as"], source);
         let printed = lines(&prints(&source));
         assert_eq!(printed.len(), 3, "{source}");
         assert_eq!(printed[0], "ok true", "{source}");
@@ -1794,13 +1794,13 @@ fn a_rawjson_holds_the_bytes_of_its_value_and_reads_later_to_the_value_a_direct_
         let text = [&b"{\"head\":1,\"body\":"[..], &written.bytes, &b",\"tail\":null}"[..]].concat();
         let name = defs.name(t);
         let source = format!(
-            "{TEXT}{WRAP}{}fn main() <Console, Alloc> {{\n  v: {name} = {}\n  j = {}\n  r: Result[Wrap, ReadError] = from_json_as({}, j)\n  match r {{\n    .ok(w) {{\n      print(raw_text(w.body))\n      later: Result[{name}, ReadError] = from_json_as(raw_text(w.body), j)\n      match later {{\n        .ok(x) {{ print(\"{{to_json(x) == to_json(v)}}\") }}\n        .err(e) {{ print(say(e)) }}\n      }}\n    }}\n    .err(e) {{ print(say(e)) }}\n  }}\n}}\n",
+            "{TEXT}{WRAP}{}fn main() <Console, Alloc> {{\n  v: {name} = {}\n  j = {}\n  r: Result[Wrap, ReadError] = from_json_as({}, j)\n  match r {{\n    .ok(w) {{\n      print(raw_text(w.body))\n      later: Result[{name}, ReadError] = from_json_as(raw_text(w.body), j)\n      match later {{\n        .ok(x) {{ print(\"{{encode(x) == encode(v)}}\") }}\n        .err(e) {{ print(say(e)) }}\n      }}\n    }}\n    .err(e) {{ print(say(e)) }}\n  }}\n}}\n",
             defs.source(),
             v.source(),
             settings.source(),
             text_source(&text)
         );
-        let source = with_import(&["from_json_as", "Json", "raw_text", "RawJson", "to_json"], source);
+        let source = with_import(&["from_json_as", "Json", "raw_text", "RawJson", "encode"], source);
         let printed = prints(&source);
         let expected = [&body[..], b"\ntrue\n"].concat();
         assert_eq!(String::from_utf8_lossy(&printed), String::from_utf8_lossy(&expected), "{source}");
@@ -1979,12 +1979,12 @@ fn a_rawjson_that_is_read_and_written_is_the_bytes_it_was_less_the_space_round_i
         );
         for (i, text) in texts.iter().enumerate() {
             source.push_str(&format!(
-                "  r{i}: Result[RawJson, ReadError] = from_json({})\n  match r{i} {{\n    .ok(w) {{ print(to_json(w)) }}\n    .err(e) {{ print(say(e)) }}\n  }}\n",
+                "  r{i}: Result[RawJson, ReadError] = from_json({})\n  match r{i} {{\n    .ok(w) {{ print(encode(w)) }}\n    .err(e) {{ print(say(e)) }}\n  }}\n",
                 text_source(text)
             ));
         }
         source.push_str("}\n");
-        let source = with_import(&["from_json", "RawJson", "to_json"], source);
+        let source = with_import(&["from_json", "RawJson", "encode"], source);
         let printed = lines(&prints(&source));
         // A text can hold a line break between its tokens, which is a line of
         // its own in what is printed, so what is printed is compared whole.
@@ -2001,13 +2001,13 @@ fn raw_json_is_ok_exactly_when_reading_a_rawjson_is_and_what_a_rawjson_writes_is
         let mut source = format!(
             "{TEXT}fn show(t: str) <Console, Alloc> {{
   a: Result[RawJson, ReadError] = from_json(t)
-  b = raw_json(t)
+  b = raw(t)
   match a {{
     .ok(x) {{
       match b {{
         .ok(y) {{
           print(if raw_text(x) == raw_text(y) {{ \"ok\" }} else {{ \"texts differ\" }})
-          print(to_json(y))
+          print(encode(y))
         }}
         .err(f) {{ print(\"only reading\") }}
       }}
@@ -2028,7 +2028,7 @@ fn main() <Console, Alloc> {{\n"
             source.push_str(&format!("  show({})\n", text_source(text)));
         }
         source.push_str("}\n");
-        let source = with_import(&["from_json", "raw_json", "raw_text", "RawJson", "to_json"], source);
+        let source = with_import(&["from_json", "raw", "raw_text", "RawJson", "encode"], source);
         let printed = String::from_utf8(prints(&source)).unwrap();
         // What the reader of the test says of each text, and what is written,
         // which is the text less the space round it, and is JSON.
@@ -2052,10 +2052,10 @@ fn a_rawjson_built_by_hand_from_text_that_is_not_json_is_refused() {
     // written as it is.
     let text = "] not json \", \"admin\": true";
     let source = format!(
-        "{TEXT}struct Invocation {{\n  name: str\n  arguments: RawJson\n}}\n\nfn main() <Console, Alloc> {{\n  bad = RawJson(text: {})\n  print(to_json(Invocation(name: \"f\", arguments: bad)))\n}}\n",
+        "{TEXT}struct Invocation {{\n  name: str\n  arguments: RawJson\n}}\n\nfn main() <Console, Alloc> {{\n  bad = RawJson(text: {})\n  print(encode(Invocation(name: \"f\", arguments: bad)))\n}}\n",
         text_source(text.as_bytes())
     );
-    let source = with_import(&["RawJson", "to_json"], source);
+    let source = with_import(&["RawJson", "encode"], source);
     let Err(errors) = lower(source.as_bytes()) else {
         panic!("built:\n{source}");
     };

@@ -216,7 +216,7 @@ pub fn serve(port: 1..65536 = 8080) -> Result[(), sql.Error] <Fs, Net, Alloc, Di
 use std.html (Html, a, article, body, h1, h2, head, html, li, link, p, render, text, title, ul)
 use std.http (BadRequest, Http, NotFound, at, get, listen, post, routes)
 use std.int (max_value)
-use std.mcp (mcp, tool)
+use std.mcp (server, tool)
 use std.net (Net)
 use std.sql
 
@@ -321,7 +321,7 @@ pub fn app() <Http, sql.Sql, Alloc> {{
   get("/api/notes/:id", get_note)
   post("/api/notes", create_note)
   at("/mcp") {{
-    with mcp(name: "{name}", version: "1", instructions: .some("Manage notes stored in SQL."))
+    with server(name: "{name}", version: "1", instructions: .some("Manage notes stored in SQL."))
     tool(list_notes)
     tool(get_note)
     tool(add_note)
@@ -341,7 +341,7 @@ fn main() -> Result[(), sql.Error] <Fs, Net, Alloc, Diverge> {{
     );
     let test = r##"use main (Note, app)
 use std.deserialize (ReadError)
-use std.http (body_text, dispatch, status_of)
+use std.http (body_text, dispatch, status)
 use std.json (from_json)
 use std.sql
 use std.test (Failed, expect, expect_ok)
@@ -357,7 +357,7 @@ fn test_web_html_json_sql_and_mcp() -> Result[(), Failed] <Alloc> {
   sql.memory {
     // 1. Create a note via JSON POST /api/notes
     created_resp = dispatch(.post, "/api/notes", body: #"{"title":"Hello","body":"From Smith <3"}"#) { app() }
-    try expect { status_of(created_resp) == 200 }
+    try expect { status(created_resp) == 200 }
     parsed: Result[Note, ReadError] = from_json(body_text(created_resp))
     created = try expect_ok(parsed)
     try expect { created.id == 1 }
@@ -365,16 +365,16 @@ fn test_web_html_json_sql_and_mcp() -> Result[(), Failed] <Alloc> {
 
     // 2. Fetch the note via JSON GET /api/notes/1
     get_resp = dispatch(.get, "/api/notes/1") { app() }
-    try expect { status_of(get_resp) == 200 }
+    try expect { status(get_resp) == 200 }
     try expect { contains(body_text(get_resp), #""title":"Hello""#) }
 
     // 3. Missing note returns 404
     miss_resp = dispatch(.get, "/api/notes/99") { app() }
-    try expect { status_of(miss_resp) == 404 }
+    try expect { status(miss_resp) == 404 }
 
     // 4. HTML page renders and escapes note content
     html_resp = dispatch(.get, "/") { app() }
-    try expect { status_of(html_resp) == 200 }
+    try expect { status(html_resp) == 200 }
     html_body = body_text(html_resp)
     try expect { contains(html_body, "<h1>Smith Notes</h1>") }
     try expect { contains(html_body, "From Smith &lt;3") }
@@ -385,7 +385,7 @@ fn test_web_html_json_sql_and_mcp() -> Result[(), Failed] <Alloc> {
       "/mcp",
       body: with_meta(#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"#),
     ) { app() }
-    try expect { status_of(list_resp) == 200 }
+    try expect { status(list_resp) == 200 }
     list_body = body_text(list_resp)
     try expect { contains(list_body, #""name":"add_note""#) }
     try expect { contains(list_body, #""name":"list_notes""#) }
@@ -396,11 +396,11 @@ fn test_web_html_json_sql_and_mcp() -> Result[(), Failed] <Alloc> {
       "/mcp",
       body: with_meta(#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_note","arguments":{"title":"MCP Note","body":"Created via MCP"},"#),
     ) { app() }
-    try expect { status_of(call_resp) == 200 }
+    try expect { status(call_resp) == 200 }
     try expect { contains(body_text(call_resp), "MCP Note") }
 
     all_resp = dispatch(.get, "/api/notes") { app() }
-    try expect { status_of(all_resp) == 200 }
+    try expect { status(all_resp) == 200 }
     all_body = body_text(all_resp)
     try expect { contains(all_body, "Hello") }
     expect { contains(all_body, "MCP Note") }
@@ -431,7 +431,7 @@ pub fn local() <Console, Alloc> {{
     let main = format!(
         r#"use std.console (Console)
 use std.int (checked_add, checked_div)
-use std.mcp (Messages, mcp, stdio, tool)
+use std.mcp (Messages, server, stdio, tool)
 
 // Adds two whole numbers.
 pub fn add(
@@ -457,7 +457,7 @@ pub fn divide(
 }}
 
 pub fn serve() <Messages, Alloc> {{
-  with mcp(name: "{name}", version: "1")
+  with server(name: "{name}", version: "1")
   tool(add)
   tool(divide)
 }}

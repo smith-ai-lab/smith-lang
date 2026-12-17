@@ -341,7 +341,7 @@ fn a_field_that_a_proof_field_names_is_refused_an_assignment_and_another_is_not(
     });
 }
 
-const READ_HEAD: &str = "use std.console (Console, print)\nuse std.deserialize (ReadError)\nuse std.json (FromJson, from_json, describe, to_json)\n\n";
+const READ_HEAD: &str = "use std.console (Console, print)\nuse std.deserialize (ReadError)\nuse std.json (FromJson, from_json, describe, encode)\n\n";
 
 /// For every statement over two numbers and every two numbers, the struct that
 /// holds the statement is read from JSON exactly when the statement holds of
@@ -397,7 +397,7 @@ fn a_value_that_was_read_has_the_fact_and_a_value_that_breaks_it_is_refused_with
 /// A struct with a proof field is written as the data it holds.
 fn a_struct_with_a_proof_field_is_written_as_the_data_it_holds() {
     let written = with_header(format!(
-        "{READ_HEAD}struct Span {{\n  lo: Nat\n  hi: Nat\n  ok: lo <= hi\n}}\n\nfn make(lo: Nat, hi: Nat) -> Option[Span] {{\n  match check(lo <= hi) {{\n    .some(q) {{ .some(Span(lo: lo, hi: hi, ok: q)) }}\n    .none {{ .none }}\n  }}\n}}\n\nfn main() <Console, Alloc> {{\n  match make(1, 2) {{\n    .some(s) {{ print(to_json(s)) }}\n    .none {{ print(\"none\") }}\n  }}\n}}\n"
+        "{READ_HEAD}struct Span {{\n  lo: Nat\n  hi: Nat\n  ok: lo <= hi\n}}\n\nfn make(lo: Nat, hi: Nat) -> Option[Span] {{\n  match check(lo <= hi) {{\n    .some(q) {{ .some(Span(lo: lo, hi: hi, ok: q)) }}\n    .none {{ .none }}\n  }}\n}}\n\nfn main() <Console, Alloc> {{\n  match make(1, 2) {{\n    .some(s) {{ print(encode(s)) }}\n    .none {{ print(\"none\") }}\n  }}\n}}\n"
     ));
     assert_eq!(output(&written), "{\"lo\":1,\"hi\":2}\n", "for\n{written}");
 }

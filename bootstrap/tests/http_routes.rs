@@ -53,7 +53,7 @@ fn printed(source: &str) -> String {
 /// The routes of the program, a handler of `http` that gives one request and
 /// prints its response, and a handler of `store`.
 const PROGRAM: &str = "use std.console (Console, print)
-use std.http (Http, NotFound, Request, Response, Routing, delete, get, post, routes, status_of)
+use std.http (Http, NotFound, Request, Response, Routing, delete, get, post, routes, status)
 use std.list (freeze)
 use std.message (Method, content)
 use std.text (from_utf8)
@@ -118,7 +118,7 @@ fn once[T](asked: Request, sink: fn(Response), body: fn() -> T <Http>) -> T <All
 }
 
 fn ask(method: Method, path: str, query: str, body: str) <Console, Alloc> {
-  with once(Request(method: method, path: path, query: query, headers: [], body: body), fn(r) { print(\"{status_of(r)} {said(r)}\") })
+  with once(Request(method: method, path: path, query: query, headers: [], body: body), fn(r) { print(\"{status(r)} {said(r)}\") })
   with fixed_store()
   with routes()
   get(\"/users/:id\", user)

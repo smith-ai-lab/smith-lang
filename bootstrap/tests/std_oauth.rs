@@ -180,10 +180,10 @@ use std.http (Http, Identity, Request, Response, at, caller, get, routes)
 use std.int (saturating_add)
 use std.jwt (Key)
 use std.list (freeze, push)
-use std.mcp (mcp, tool)
+use std.mcp
 use std.message (HeaderName, HeaderValue, Method, content, content_type)
-use std.oauth (oauth)
-use std.secret (secret)
+use std.oauth (protect)
+use std.secret (wrap)
 use std.text (from_utf8)
 use std.time (Instant, Time, instant)
 
@@ -226,14 +226,14 @@ fn add_note(
 fn server(key: Key) <Http, Time, Store, Alloc> {{
   with routes()
   get("/health", health)
-  with oauth(
+  with protect(
     issuer: "https://login.example.com",
     audience: "https://notes.example.com/mcp",
     key: key,
   )
   at("/mcp") {{
-    with mcp(name: "notes", version: "1")
-    tool(add_note)
+    with mcp.server(name: "notes", version: "1")
+    mcp.tool(add_note)
   }}
 }}
 
@@ -283,7 +283,7 @@ fn ask(key: Key, method: Method, path: str, headers: take List[(str, str)], body
 }}
 
 fn main() <Console, Alloc> {{
-  key = Key.hmac(secret("oauth-test-hs256-signing-key-32b".bytes))
+  key = Key.hmac(wrap("oauth-test-hs256-signing-key-32b".bytes))
   with fixed_time(instant(1700000000000))
   with with_store()
   meta = "\"_meta\":\{{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":\{{\}}\}}"
@@ -386,8 +386,8 @@ use std.int (saturating_add)
 use std.jwt (Key)
 use std.list (freeze, push)
 use std.message (HeaderName, HeaderValue, Method, content)
-use std.oauth (needs, oauth)
-use std.secret (secret)
+use std.oauth (needs, protect)
+use std.secret (wrap)
 use std.text (from_utf8)
 use std.time (Instant, Time, instant)
 
@@ -420,7 +420,7 @@ fn add_note() -> str <Identity, Store> {{
 
 fn server(key: Key) <Http, Time, Store, Alloc> {{
   with routes()
-  with oauth(issuer: "https://login.example.com", audience: "https://notes.example.com", key: key)
+  with protect(issuer: "https://login.example.com", audience: "https://notes.example.com", key: key)
   get("/notes", my_notes)
   with needs("notes:write")
   post("/notes", add_note)
@@ -469,7 +469,7 @@ fn ask(key: Key, method: Method, path: str, headers: take List[(str, str)]) <Tim
 }}
 
 fn main() <Console, Alloc> {{
-  key = Key.hmac(secret("scope-test-hs256-signing-key-32b".bytes))
+  key = Key.hmac(wrap("scope-test-hs256-signing-key-32b".bytes))
   with fixed_time(instant(1700000000000))
   with with_store()
   // 0: reader GET /notes -> 200
@@ -506,7 +506,7 @@ fn main() <Console, Alloc> {{
 fn oauth_needs_before_identity_guard_is_refused() {
     let before_oauth = r#"use std.http (Http, post, routes)
 use std.jwt (Key)
-use std.oauth (needs, oauth)
+use std.oauth (needs, protect)
 use std.time (Time)
 
 fn add_note() -> str { "ok" }
@@ -514,7 +514,7 @@ fn add_note() -> str { "ok" }
 fn main(key: Key) <Http, Time, Alloc> {
   with routes()
   with needs("notes:write")
-  with oauth(issuer: "https://login.example.com", audience: "https://notes.example.com", key: key)
+  with protect(issuer: "https://login.example.com", audience: "https://notes.example.com", key: key)
   post("/notes", add_note)
 }
 "#;
@@ -558,7 +558,7 @@ use std.http (Http, Identity, Request, Response, caller, get, post, routes)
 use std.json (from_json)
 use std.list (freeze, push)
 use std.message (HeaderName, HeaderValue, Method, content)
-use std.oauth (Approval, AuthRequest, AuthServer, RegisteredClient, auth_server, authorization_server, needs, register_client_metadata, verify_token)
+use std.oauth (Approval, AuthRequest, AuthServer, RegisteredClient, auth_server, needs, new_auth_server, register_client_metadata, verify_token)
 use std.text (from_utf8)
 use std.time (Instant, Time, instant)
 
@@ -763,7 +763,7 @@ fn ask(
     send: fn(r) {{ got = to_reply(r) }},
     body: {{
       with routes()
-      authorization_server(mut s, approve_unless_deny) {{
+      auth_server(mut s, approve_unless_deny) {{
         get("/notes", my_notes)
         with needs("notes:write")
         post("/notes", write_note)
@@ -777,7 +777,7 @@ fn ask(
 fn main() <Console, Alloc> {{
   with counting_entropy()
   with with_clock(instant(1700000000000))
-  a0 = auth_server("https://auth.example.com", "https://notes.example.com/mcp")
+  a0 = new_auth_server("https://auth.example.com", "https://notes.example.com/mcp")
 
   // 0: RFC 8414 Authorization Server Metadata
   (a1, as_meta) = ask(take a0, .get, "/.well-known/oauth-authorization-server", "", [], "")
@@ -912,7 +912,7 @@ fn ask(
     send: fn(r) {{ got = to_reply(r) }},
     body: {{
       with routes()
-      authorization_server(mut s, approve_all) {{
+      auth_server(mut s, approve_all) {{
         get("/notes", my_notes)
       }}
       ()
@@ -924,7 +924,7 @@ fn ask(
 fn main() <Console, Alloc> {{
   with counting_entropy()
   with with_clock(instant(1700000000000))
-  a0 = auth_server("https://auth.example.com", "https://notes.example.com/mcp")
+  a0 = new_auth_server("https://auth.example.com", "https://notes.example.com/mcp")
 
   (a1, reg) = ask(take a0, .post, "/register", "", [], "\{{\"redirect_uris\":[\"http://127.0.0.1:8080/cb\"]\}}")
   cid = parse_client(reg.body).client_id
@@ -1015,7 +1015,7 @@ fn ask(
     send: fn(r) {{ got = to_reply(r) }},
     body: {{
       with routes()
-      authorization_server(mut s, approve_all) {{
+      auth_server(mut s, approve_all) {{
         get("/notes", my_notes)
       }}
       ()
@@ -1027,7 +1027,7 @@ fn ask(
 fn main() <Console, Alloc> {{
   with counting_entropy()
   with with_clock(instant(1700000000000))
-  a0 = auth_server("https://auth.example.com", "https://notes.example.com/mcp")
+  a0 = new_auth_server("https://auth.example.com", "https://notes.example.com/mcp")
 
   (a1, reg) = ask(take a0, .post, "/register", "", [], "\{{\"redirect_uris\":[\"http://127.0.0.1:8080/cb\"]\}}")
   cid = parse_client(reg.body).client_id

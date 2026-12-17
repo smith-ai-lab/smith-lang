@@ -45,25 +45,25 @@ fn eval_stdout(source: &str) -> String {
 
 fn http_body_text_handles_headers_only_utf8_and_invalid_utf8() {
     let source = r#"use std.console (Console, print)
-use std.http (HeadersOnly, Response, WithBody, body_text, status_of)
+use std.http (HeadersOnly, Response, WithBody, body_text, status)
 use std.message (bytes, header_value, json, text)
 
 fn main() <Console, Alloc> {
   bare = Response.headers_only(HeadersOnly(status: 204, headers: []))
-  print("bare:{status_of(bare)}:[{body_text(bare)}]")
+  print("bare:{status(bare)}:[{body_text(bare)}]")
 
   plain = Response.with_body(WithBody(status: 200, headers: [], body: text("hello world")))
-  print("plain:{status_of(plain)}:[{body_text(plain)}]")
+  print("plain:{status(plain)}:[{body_text(plain)}]")
 
   empty = Response.with_body(WithBody(status: 200, headers: [], body: text("")))
-  print("empty:{status_of(empty)}:[{body_text(empty)}]")
+  print("empty:{status(empty)}:[{body_text(empty)}]")
 
   js = Response.with_body(WithBody(status: 201, headers: [], body: json(42)))
-  print("json:{status_of(js)}:[{body_text(js)}]")
+  print("json:{status(js)}:[{body_text(js)}]")
 
   mut raw: List[Byte] = [65, 255, 66]
   invalid = Response.with_body(WithBody(status: 200, headers: [], body: bytes(raw, header_value("application/octet-stream"))))
-  print("invalid:{status_of(invalid)}:[{body_text(invalid)}]")
+  print("invalid:{status(invalid)}:[{body_text(invalid)}]")
 }
 "#;
     let expected = concat!(
@@ -78,7 +78,7 @@ fn main() <Console, Alloc> {
 
 fn http_dispatch_handles_methods_params_query_headers_body_404_and_no_send() {
     let source = r#"use std.console (Console, print)
-use std.http (Caller, Http, Identity, Redirect, Text, bearer, body_text, caller, dispatch, get, post, routes, status_of)
+use std.http (Caller, Http, Identity, Redirect, Text, bearer, body_text, caller, dispatch, get, post, routes, status)
 
 struct Echo {
   msg: str
@@ -119,25 +119,25 @@ fn app() <Http, Alloc> {
 
 fn main() <Console, Alloc> {
   r1 = dispatch(.get, "/items/7") { app() }
-  print("r1:{status_of(r1)}:{body_text(r1)}")
+  print("r1:{status(r1)}:{body_text(r1)}")
 
   r2 = dispatch(.get, "/items/9", query: "tag=vip") { app() }
-  print("r2:{status_of(r2)}:{body_text(r2)}")
+  print("r2:{status(r2)}:{body_text(r2)}")
 
   r3 = dispatch(.post, "/echo", body: "\{\"msg\":\"hi\"\}") { app() }
-  print("r3:{status_of(r3)}:{body_text(r3)}")
+  print("r3:{status(r3)}:{body_text(r3)}")
 
   r4 = dispatch(.get, "/me") { app() }
-  print("r4:{status_of(r4)}:{body_text(r4)}")
+  print("r4:{status(r4)}:{body_text(r4)}")
 
   r5 = dispatch(.get, "/me", headers: [("Authorization", "Bearer ok")]) { app() }
-  print("r5:{status_of(r5)}:{body_text(r5)}")
+  print("r5:{status(r5)}:{body_text(r5)}")
 
   r6 = dispatch(.get, "/missing") { app() }
-  print("r6:{status_of(r6)}:{body_text(r6)}")
+  print("r6:{status(r6)}:{body_text(r6)}")
 
   r7 = dispatch(.get, "/redir") { app() }
-  st7 = status_of(r7)
+  st7 = status(r7)
   b7 = body_text(r7)
   hdr_count = match r7 {
     .headers_only(h) { h.headers.size }
@@ -147,7 +147,7 @@ fn main() <Console, Alloc> {
 
   // Block that never calls `send` yields 500 headers_only.
   r8 = dispatch(.get, "/silent") { }
-  print("r8:{status_of(r8)}:{body_text(r8)}")
+  print("r8:{status(r8)}:{body_text(r8)}")
 }
 "#;
     let expected = concat!(
@@ -233,7 +233,7 @@ fn main() <Console, Alloc> {
 }
 
 const PARITY_PROGRAM: &str = r#"use std.console (Console, capture, input, print, scripted)
-use std.http (Http, Text, body_text, dispatch, get, post, routes, status_of)
+use std.http (Http, Text, body_text, dispatch, get, post, routes, status)
 use std.list
 
 struct Item {
@@ -258,7 +258,7 @@ fn main() <Console, Alloc> {
   r1 = dispatch(.get, "/ping", query: "q=yes") { app() }
   r2 = dispatch(.post, "/items", body: "\{\"name\":\"pen\"\}") { app() }
   r3 = dispatch(.get, "/nope") { app() }
-  print("http:{status_of(r1)}:{body_text(r1)}|{status_of(r2)}:{body_text(r2)}|{status_of(r3)}:{body_text(r3)}")
+  print("http:{status(r1)}:{body_text(r1)}|{status(r2)}:{body_text(r2)}|{status(r3)}:{body_text(r3)}")
 
   s = scripted(["one", "two"]) {
     a = input() ?? "-"
