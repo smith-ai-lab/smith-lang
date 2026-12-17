@@ -6,7 +6,7 @@
 //! and native targets.
 
 use smith::scalar::{self, Outcome};
-use smith::{check, lower};
+use smith::{check, library_text, lower, lower_in};
 
 use crate::Test;
 use crate::generate::{self, Gen};
@@ -22,6 +22,10 @@ pub const ONCE: &[Test] = &[
         every_single_line_utf8_raw_string_evaluates_byte_for_byte,
     ),
     ("raw_string_lexical_errors", raw_string_lexical_errors),
+    (
+        "raw_strings_in_module_outline",
+        raw_strings_in_module_outline,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -250,4 +254,74 @@ fn main() <Console> {
     for target in targets::runnable() {
         targets::runs_as(source.as_bytes(), target, &said);
     }
+}
+
+/// A library module divided by `outline()` keeps items separated when raw
+/// strings contain braces, quotes, backslashes, or inner `"#` sequences, both
+/// at top level and inside `{...}` string interpolation, without falling back
+/// to whole-file reading.
+fn raw_strings_in_module_outline() {
+    let module = r####"pub fn a() -> str {
+  #""{""#
+}
+
+pub fn b() -> str {
+  "ok"
+}
+
+pub fn c() -> str {
+  #""}""#
+}
+
+pub fn d() -> str {
+  #"\"#
+}
+
+pub fn e() -> str {
+  ##"a"#}"##
+}
+
+pub fn f() -> str <Alloc> {
+  "{#""}""#}"
+}
+
+pub fn unused_broken() -> i32 {
+  "not an int"
+}
+"####;
+    let main = r#"use std.console (Console, print)
+use std.rawmod (a, b, c, d, e, f)
+
+fn main() <Console, Alloc> {
+  print(a())
+  print(b())
+  print(c())
+  print(d())
+  print(e())
+  print(f())
+}
+"#;
+    let library = [
+        ("console", library_text("console")),
+        ("rawmod", module),
+    ];
+    let program = lower_in(main.as_bytes(), &library).unwrap_or_else(|e| panic!("{e:?}"));
+    let expected = concat!("\"{", "\"\n", "ok\n", "\"}", "\"\n", "\\\n", "a\"#}\n", "\"}", "\"\n");
+    assert_eq!(
+        scalar::run(&program),
+        Outcome {
+            stdout: expected.as_bytes().to_vec(),
+            status: 0,
+        }
+    );
+
+    // An unclosed raw string makes `outline()` fall back to whole-file reading
+    // so the lexical error is reported.
+    let broken = "pub fn a() -> str {\n  \"ok\"\n}\n\npub fn bad() -> str {\n  #\"unclosed\n}\n";
+    let main_a = "use std.rawmod (a)\n\nfn main() {\n  _ = a()\n}\n";
+    let errs = lower_in(main_a.as_bytes(), &[("rawmod", broken)]).expect_err("unclosed raw string");
+    assert!(
+        errs.iter().any(|e| e.message.contains("no closing quote")),
+        "expected unclosed error, got {errs:?}"
+    );
 }

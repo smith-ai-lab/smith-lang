@@ -168,6 +168,11 @@ fn brackets(row: &[u8]) -> Option<i64> {
         match row[i] {
             b'/' if row.get(i + 1) == Some(&b'/') => break,
             b'"' => i = string(row, i + 1)?,
+            b'#' => {
+                if let Some(hashes) = raw_string_hashes(row, i) {
+                    i = raw_string(row, i, hashes)?;
+                }
+            }
             b'\'' => {
                 i += 1;
                 if row.get(i) == Some(&b'\\') {
@@ -191,6 +196,35 @@ fn brackets(row: &[u8]) -> Option<i64> {
     Some(depth)
 }
 
+/// Number of leading `#` bytes if `row[at..]` opens a raw string (`#+"`).
+fn raw_string_hashes(row: &[u8], at: usize) -> Option<usize> {
+    let mut hashes = 0;
+    while row.get(at + hashes) == Some(&b'#') {
+        hashes += 1;
+    }
+    (hashes > 0 && row.get(at + hashes) == Some(&b'"')).then_some(hashes)
+}
+
+/// The place of the last `#` that closes the raw string opened at `at` with
+/// `hashes` `#` characters and `"`, or `None` when it is not closed before
+/// `\n`, `\r`, or the end of `row`.
+fn raw_string(row: &[u8], at: usize, hashes: usize) -> Option<usize> {
+    let mut i = at + hashes + 1;
+    while i < row.len() {
+        match row[i] {
+            b'\n' | b'\r' => return None,
+            b'"' if row
+                .get(i + 1..i + 1 + hashes)
+                .is_some_and(|s| s.iter().all(|&b| b == b'#')) =>
+            {
+                return Some(i + hashes);
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 /// The place of the quote that closes the string that `row[from..]` is in
 /// the text of, which may hold expressions in braces that hold strings.
 fn string(row: &[u8], from: usize) -> Option<usize> {
@@ -205,6 +239,11 @@ fn string(row: &[u8], from: usize) -> Option<usize> {
                 while depth > 0 {
                     match *row.get(i)? {
                         b'"' => i = string(row, i + 1)?,
+                        b'#' => {
+                            if let Some(hashes) = raw_string_hashes(row, i) {
+                                i = raw_string(row, i, hashes)?;
+                            }
+                        }
                         b'{' => depth += 1,
                         b'}' => depth -= 1,
                         _ => {}
