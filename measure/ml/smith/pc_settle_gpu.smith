@@ -3,8 +3,8 @@
 // Hierarchy: PcNet[64, 64, 32], max_steps=20, tol=0.0001.
 use std.console (Console, print)
 use std.gpu
-use std.nn.pc (PcNet, init_pc_net, init_state, settle_until, updates)
-use std.optim (sgd_step)
+use std.nn.pc (PcNet, init, init_state, settle_until, updates)
+use std.optim (sgd)
 use std.random (seeded)
 use std.time (Time, between, milliseconds, now)
 
@@ -33,12 +33,12 @@ fn pc_step_gpu(
   state = init_state(model, input)
   settled = settle_until(model, state, input, target, state_lr: 0.1, tol: 0.0001, max_steps: 20)
   g = updates(model, settled.state, input, target)
-  next_model = sgd_step(model, g, 0.01)
+  next_model = sgd(model, g, lr: 0.01)
   (next_model, settled.energy, settled.steps)
 }
 
 fn run_bench() -> (Nat, Nat, f32) <Gpu, Time> {
-  mut model: PcNet[64, 64, 32] = init_pc_net(seeded(7))
+  mut model: PcNet[64, 64, 32] = init(seeded(7))
 
   // Warmup
   (m0, e0, _) = pc_step_gpu(model, make_input(0), make_target(0))

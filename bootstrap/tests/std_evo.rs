@@ -70,7 +70,7 @@ fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
 fn evo_crossover_lerp_nested_struct() {
     let source = r#"use std.console (Console, print)
 use std.nn.evo
-use std.nn (Linear, init_linear)
+use std.nn.linear (Linear, init as init_linear)
 use std.random (seeded, split)
 
 struct Agent {
@@ -144,7 +144,7 @@ fn main() <Console, Alloc> {
 fn evo_crossover_uniform_parent_membership_and_determinism() {
     let source = r#"use std.console (Console, print)
 use std.nn.evo
-use std.nn (Linear, init_linear)
+use std.nn.linear (Linear, init as init_linear)
 use std.random (seeded, split)
 
 struct Agent {
@@ -217,7 +217,7 @@ fn main() <Console, Alloc> {
 fn evo_mutate_identity_perturbation_and_determinism() {
     let source = r#"use std.console (Console, print)
 use std.nn.evo
-use std.nn (Linear, init_linear)
+use std.nn.linear (Linear, init as init_linear)
 use std.random (seeded, split)
 
 struct Agent {
@@ -296,7 +296,8 @@ fn main() <Console, Alloc> {
 fn evo_align_neurons_recovers_permutation_and_midpoint_interpolation() {
     let source = r#"use std.console (Console, print)
 use std.nn.evo
-use std.nn (Linear, apply, init_linear, mse, relu)
+use std.nn (mse, relu)
+use std.nn.linear (Linear, init as init_linear)
 use std.random (seeded, split)
 
 struct Agent {
@@ -318,9 +319,9 @@ fn init_agent(seed: u64) -> Agent {
 }
 
 fn forward(a: Agent, x: [4]f32) -> [2]f32 {
-  h0 = apply(a.enc, x)
+  h0 = a.enc(x)
   h1 = for i { relu(h0[i]) }
-  apply(a.head, h1)
+  a.head(h1)
 }
 
 fn main() <Console, Alloc> {
@@ -395,7 +396,8 @@ fn main() <Console, Alloc> {
 fn evo_selection_and_end_to_end_evolution_loop() {
     let source = r#"use std.console (Console, print)
 use std.nn.evo
-use std.nn (Linear, apply, init_linear, mse, relu)
+use std.nn (mse, relu)
+use std.nn.linear (Linear, init as init_linear)
 use std.random (seeded, split)
 
 struct Agent {
@@ -412,9 +414,9 @@ fn init_agent(seed: u64) -> Agent {
 }
 
 fn forward(a: Agent, x: [2]f32) -> [1]f32 {
-  h0 = apply(a.enc, x)
+  h0 = a.enc(x)
   h1 = for i { relu(h0[i]) }
-  apply(a.head, h1)
+  a.head(h1)
 }
 
 fn fitness(a: Agent) -> f32 {

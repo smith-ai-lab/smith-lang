@@ -68,14 +68,14 @@ fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
 fn pc_hebbian_and_oja_converge_to_principal_direction() {
     let source = r#"use std.console (Console, print)
 use std.float (sqrt)
-use std.nn (Linear, linear)
+use std.nn.linear (Linear)
 use std.nn.pc (hebbian, hebbian_step, oja, oja_step)
 
 fn main() <Console, Alloc> {
   // Exact formula checks for hebbian and oja.
   l0: Linear[2, 1] = Linear(weight: [[0.5, -0.5]], bias: [0.0])
   x0: [2]f32 = [2.0, -1.0]
-  y0 = linear(l0, x0)
+  y0 = l0(x0)
   // y0[0] = 0.5*2.0 + (-0.5)*(-1.0) = 1.5
   h = hebbian(x0, y0)
   o = oja(l0, x0, y0)
@@ -101,7 +101,7 @@ fn main() <Console, Alloc> {
   loop _ in 0..40 {
     loop k in 0..4 {
       x: [2]f32 = [xs[k, 0], xs[k, 1]]
-      y = linear(w, x)
+      y = w(x)
       w = oja_step(w, x, y, 0.04)
     }
   }
@@ -135,11 +135,11 @@ fn main() <Console, Alloc> {
 
 fn pc_infer_reduces_total_energy_monotonically() {
     let source = r#"use std.console (Console, print)
-use std.nn.pc (PcNet, infer, init_pc_net, total_energy)
+use std.nn.pc (PcNet, infer, init, total_energy)
 use std.random (seeded)
 
 fn main() <Console, Alloc> {
-  model: PcNet[2, 4, 1] = init_pc_net(seeded(17))
+  model: PcNet[2, 4, 1] = init(seeded(17))
   x: [2]f32 = [1.0, -0.5]
   y: [1]f32 = [1.0]
 
@@ -170,7 +170,7 @@ fn main() <Console, Alloc> {
 fn pc_continuous_ipc_tick_learns_online_without_backprop() {
     let source = r#"use std.console (Console, print)
 use std.nn (mse)
-use std.nn.pc (PcNet, forward, init_pc_net, init_state, tick, total_energy)
+use std.nn.pc (PcNet, forward, init, init_state, tick, total_energy)
 use std.random (seeded)
 
 fn dataset_loss(m: PcNet[2, 4, 1]) -> f32 {
@@ -183,7 +183,7 @@ fn dataset_loss(m: PcNet[2, 4, 1]) -> f32 {
 
 fn main() <Console, Alloc> {
   // 1. Verify w_lr = 0.0 performs pure inference without modifying model weights.
-  mut m_infer: PcNet[2, 4, 1] = init_pc_net(seeded(23))
+  mut m_infer: PcNet[2, 4, 1] = init(seeded(23))
   w_before = m_infer.w1[0, 0]
   mut s_infer = init_state(m_infer, [1.0, 0.0])
   e_before = total_energy(m_infer, s_infer, [1.0, 0.0], [1.0])
@@ -207,7 +207,7 @@ fn main() <Console, Alloc> {
     [0.0],
   ]
 
-  mut model: PcNet[2, 4, 1] = init_pc_net(seeded(7))
+  mut model: PcNet[2, 4, 1] = init(seeded(7))
   init_loss = dataset_loss(model)
   mut state = init_state(model, [0.0, 0.0])
 
@@ -247,8 +247,9 @@ fn main() <Console, Alloc> {
 fn pc_settle_then_update_with_optim_learns_without_backprop() {
     let source = r#"use std.console (Console, print)
 use std.nn (mse)
-use std.optim (adam_update, init_adam, sgd_step)
-use std.nn.pc (PcNet, forward, infer, init_pc_net, updates)
+use std.optim (sgd as sgd_step)
+use std.optim.adam (init as init_adam, step as adam_update)
+use std.nn.pc (PcNet, forward, infer, init, updates)
 use std.random (seeded)
 
 fn dataset_loss(m: PcNet[2, 4, 1]) -> f32 {
@@ -274,7 +275,7 @@ fn main() <Console, Alloc> {
   ]
 
   // 1. Settle-then-update composed with std.optim.adam_update (no autodiff!).
-  mut m_adam: PcNet[2, 4, 1] = init_pc_net(seeded(7))
+  mut m_adam: PcNet[2, 4, 1] = init(seeded(7))
   init_adam_loss = dataset_loss(m_adam)
   mut opt = init_adam(m_adam, 0.08, 0.9, 0.999, 0.00000001, 0.0)
   loop _ in 0..45 {
@@ -293,7 +294,7 @@ fn main() <Console, Alloc> {
   print("{final_adam_loss}")
 
   // 2. Settle-then-update composed with std.optim.sgd_step on a single sample.
-  mut m_sgd: PcNet[2, 4, 1] = init_pc_net(seeded(11))
+  mut m_sgd: PcNet[2, 4, 1] = init(seeded(11))
   x_s: [2]f32 = [1.0, -0.5]
   y_s: [1]f32 = [0.75]
   l_before = mse(forward(m_sgd, x_s), y_s)
@@ -326,9 +327,9 @@ fn main() <Console, Alloc> {
 fn pc_typechecks_and_runs_in_gpu_device_scope_and_buffer() {
     let source = r#"use std.console (Console, print)
 use std.gpu
-use std.nn (Linear, linear)
-use std.optim (sgd_step)
-use std.nn.pc (PcNet, PcState, infer, init_pc_net, init_state, oja, oja_step, tick, updates)
+use std.nn.linear (Linear)
+use std.optim (sgd as sgd_step)
+use std.nn.pc (PcNet, PcState, infer, init, init_state, oja, oja_step, tick, updates)
 use std.random (seeded)
 
 fn run_pc_in_device(seed: u64) -> f32 <Gpu> {
@@ -338,12 +339,12 @@ fn run_pc_in_device(seed: u64) -> f32 <Gpu> {
 
   // Oja local rule on GPU
   l0: Linear[2, 1] = Linear(weight: [[0.6, 0.8]], bias: [0.0])
-  y0 = linear(l0, x)
+  y0 = l0(x)
   _ = oja(l0, x, y0)
   l1 = oja_step(l0, x, y0, 0.05)
 
   // Continuous iPC tick on GPU
-  mut model: PcNet[2, 3, 1] = init_pc_net(seeded(seed))
+  mut model: PcNet[2, 3, 1] = init(seeded(seed))
   mut state: PcState[3, 1] = init_state(model, x)
   e_tick = tick(mut state, mut model, x, y, 0.2, 0.05)
 
@@ -358,7 +359,7 @@ fn run_pc_in_device(seed: u64) -> f32 <Gpu> {
 fn run_pc_with_buffer(seed: u64) -> f32 <Gpu> {
   x: [2]f32 = [1.0, -0.5]
   y: [1]f32 = [0.8]
-  init_model: PcNet[2, 3, 1] = init_pc_net(seeded(seed))
+  init_model: PcNet[2, 3, 1] = init(seeded(seed))
   mut buf: gpu.Buffer[PcNet[2, 3, 1]] = gpu.upload(init_model)
   e = gpu.run(mut buf) { m ->
     mut net = m

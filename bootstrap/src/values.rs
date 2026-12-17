@@ -123,7 +123,7 @@ struct FileState {
     /// parameters there, by the name it gives them: the file, and the name the
     /// item has.
     imports: HashMap<String, (usize, String)>,
-    /// The modules it imports as qualifiers (`use std.nn.memory` or `use std.nn as n`),
+    /// The modules it imports as qualifiers (`use std.nn.titans` or `use std.nn as n`),
     /// by qualifier name: the file index of that module.
     qualifiers: HashMap<String, usize>,
     /// What the items that are not built say.

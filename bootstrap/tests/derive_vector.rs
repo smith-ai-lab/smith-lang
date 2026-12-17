@@ -53,7 +53,8 @@ fn stdout(source: &str) -> String {
 /// `m - lr * g` in one expression, as well as `std.nn` layers.
 fn derive_vector_linear_and_nested_mlp() {
     let source = r#"use std.console (Console, print)
-use std.nn
+use std.nn.linear
+use std.nn.norm
 
 struct Dense[i: Nat, o: Nat] {
   w: [o, i]f32
@@ -95,10 +96,10 @@ fn main() <Console, Alloc> {
   print("{step.l1.w[0, 0]} {step.l1.b[1]} {step.l2.w[0, 1]} {step.l2.b[0]}")
 
   // Verify std.nn derived structs work directly.
-  sl1: nn.Linear[2, 1] = nn.Linear(weight: [[2.0, 4.0]], bias: [1.0])
-  sl2: nn.Linear[2, 1] = nn.Linear(weight: [[1.0, 2.0]], bias: [0.5])
+  sl1: linear.Linear[2, 1] = linear.Linear(weight: [[2.0, 4.0]], bias: [1.0])
+  sl2: linear.Linear[2, 1] = linear.Linear(weight: [[1.0, 2.0]], bias: [0.5])
   sl3 = sl1 - 0.5 * sl2
-  rn: nn.RMSNorm[2] = nn.rms_norm_init[2]()
+  rn: norm.RMSNorm[2] = norm.init_rms[2]()
   rn2 = 2.0 * rn + rn
   print("{sl3.weight[0, 0]} {sl3.bias[0]} {rn2.weight[0]}")
 }

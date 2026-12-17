@@ -1,86 +1,75 @@
 ---
 type: specification
 title: Neural networks
-description: std.nn, with fixed-size Linear and Norm layers, deterministic initialization, activations, and losses that differentiate under std.autodiff and run on CPU or GPU.
+description: std.nn and its layer submodules (std.nn.linear, std.nn.norm, std.nn.swiglu, std.nn.conv), with stateless functional ops, deterministic init constructors, Call impls, activations, losses, and VICReg/EMA helpers on CPU or GPU.
 status: built
 built:
-  - "`Linear[i: Nat, o: Nat]`, `linear`, `apply`, `init_linear` (Kaiming normal), and `init_linear_xavier` (Xavier/Glorot normal) using `std.random.Key`"
-  - "`Norm[d: Nat]`, `init_norm`, `layer_norm`, `RMSNorm[d: Nat]`, `rms_norm_init`, and N-D `rms_norm`"
-  - "`SwiGLU[i: Nat, h: Nat]`, `swiglu_init`, and N-D `swiglu`"
-  - "Activations `relu`, `sigmoid`, `silu`, `tanh`, `gelu`, `softmax`, and `log_softmax`"
-  - "Losses `mse`, `cross_entropy`, `one_hot`, `variance_loss`, `covariance_loss`, and `vicreg_loss`"
-  - "Whole-struct exponential moving average `ema_update[M]` via `Code[T]` for JEPA/V-JEPA target encoders"
-  - "Generalized N-dimensional `Conv[W, B]`, `conv_init`, `conv` (with `stride` and `pad`), `patchify`, and `unpatchify` for 1D audio, 2D images, 3D video tubelets, or any N-D"
+  - "Stateless functional ops in `std.nn`: activations (`relu`, `sigmoid`, `silu`, `tanh`, `gelu`, `softmax`, `log_softmax`), losses (`mse`, `cross_entropy`, `one_hot`, `variance_loss`, `covariance_loss`, `vicreg_loss`), functional norms (`l2_norm`, `l1_norm`, stateless `rms_norm`), `ema_update`, `patchify`, and `unpatchify`"
+  - "`std.nn.linear`: `Linear[i: Nat, o: Nat]`, `init` (Kaiming normal), `init_xavier` (Xavier/Glorot normal), and `Call[Linear[i, o], [i]f32, [o]f32]`"
+  - "`std.nn.norm`: `LayerNorm[d: Nat]` (`init_layer`, `layer_norm`, `Call`) and `RMSNorm[d: Nat]` (`init_rms`, N-D `rms_norm`, 1D `Call`)"
+  - "`std.nn.swiglu`: `SwiGLU[i: Nat, h: Nat]`, `init`, N-D `apply`, and 1D `Call`"
+  - "`std.nn.conv`: generalized N-dimensional `Conv[W, B]`, `init`, and `apply` (with `stride` and `pad`)"
 ---
 
 # Neural networks
 
-The module `std.nn` holds fixed-size, effect-free neural network layers, initialization functions, activations, and losses. Because every type has a fixed size and carries no `Alloc` or device tags, the same model code runs on the CPU and inside [`with device(gpu)`](../language/devices.md) or [`std.gpu.Buffer`](gpu.md), and differentiates cleanly under [`std.autodiff`](autodiff.md). Specialized neural-network submodules live alongside it under `std.nn`: [`std.nn.attention`](attention.md), [`std.nn.memory`](nn-memory.md), [`std.nn.pc`](pc.md), [`std.nn.ssm`](ssm.md), and [`std.nn.evo`](evo.md).
+The module `std.nn` holds pure, stateless, effect-free neural network operations: activations, losses, functional norms (`l2_norm`, `l1_norm`, stateless `rms_norm`), whole-struct `ema_update`, and N-dimensional `patchify`/`unpatchify`. Stateful layers live in module-scoped submodules with `{module}.init` constructors and `Call` trait implementations: `std.nn.linear`, `std.nn.norm`, `std.nn.swiglu`, `std.nn.conv`, [`std.nn.attention`](attention.md), [`std.nn.titans` and `std.nn.delta`](nn-memory.md), [`std.nn.pc`](pc.md), [`std.nn.ssm`](ssm.md), and [`std.nn.evo`](evo.md).
 
-## Linear layers
+Because every type has a fixed size and carries no `Alloc` or device tags, the same model code runs on the CPU and inside [`with device(gpu)`](../language/devices.md) or [`std.gpu.Buffer`](gpu.md), differentiates cleanly under [`std.autodiff`](autodiff.md), and checkpoints through [`std.safetensors`](safetensors.md).
 
-`Linear[i: Nat, o: Nat]` holds a weight matrix `weight: [o, i]f32` and bias vector `bias: [o]f32`. `linear` (and its alias `apply`) computes `weight @ x + bias`. `init_linear` initializes weights deterministically from a [`std.random.Key`](random.md) with Kaiming normal scaling (`sqrt(2 / i)`) and zero biases; `init_linear_xavier` uses Xavier/Glorot normal scaling (`sqrt(2 / (i + o))`).
+## Linear layers (`std.nn.linear`)
+
+`Linear[i: Nat, o: Nat]` holds `weight: [o, i]f32` and `bias: [o]f32`. It implements `Call[Linear[i, o], [i]f32, [o]f32]`, so calling `w(x)` computes `weight @ x + bias`. `linear.init(take key)` initializes weights deterministically from a [`std.random.Key`](random.md) with Kaiming normal scaling (`sqrt(2 / i)`) and zero biases; `linear.init_xavier(take key)` uses Xavier/Glorot normal scaling (`sqrt(2 / (i + o))`).
 
 ```
-use std.nn (Linear, apply, init_linear, relu)
+use std.nn (relu)
+use std.nn.linear
 use std.random (seeded, split)
 
 struct Mlp[i: Nat, h: Nat, o: Nat] {
-  l1: Linear[i, h]
-  l2: Linear[h, o]
+  l1: linear.Linear[i, h]
+  l2: linear.Linear[h, o]
 }
 
 fn forward[i: Nat, h: Nat, o: Nat](m: Mlp[i, h, o], x: [i]f32) -> [o]f32 {
-  h0 = apply(m.l1, x)
+  h0 = m.l1(x)
   h1 = for k { relu(h0[k]) }
-  apply(m.l2, h1)
+  m.l2(h1)
 }
 ```
 
-## Normalization and feed-forward blocks
+## Normalization and feed-forward blocks (`std.nn.norm`, `std.nn.swiglu`)
 
-`Norm[d: Nat]` holds learnable `gain: [d]f32` and `bias: [d]f32` vectors, initialized to ones and zeros by `init_norm()`. `layer_norm` normalizes a `[d]f32` vector by its mean and variance (`eps = 1e-5`).
+`std.nn.norm` provides `LayerNorm[d: Nat]` (`gain: [d]f32`, `bias: [d]f32`), initialized by `norm.init_layer()` and callable as `ln(x)` or `norm.layer_norm(ln, x; eps)` (default `eps = 1e-5`), and `RMSNorm[d: Nat]` (`weight: [d]f32`), initialized to ones by `norm.init_rms()` and callable as `rn(x)` on `[d]f32` or `norm.rms_norm(rn, x; eps)` over the last axis of any 1D, 2D, 3D, or N-D `f32` array.
 
-`RMSNorm[d: Nat]` holds a learnable `weight: [d]f32` vector initialized to all `1.0` by `rms_norm_init()`. `rms_norm(norm, x; eps)` normalizes over the last dimension of any 1D, 2D, 3D, or N-D `f32` array (`x * weight / sqrt(mean(x^2) + eps)`, defaulting to `eps = 1e-5`).
+`std.nn.swiglu` provides `SwiGLU[i: Nat, h: Nat]` (`gate: Linear[i, h]`, `up: Linear[i, h]`, `down: Linear[h, i]`), initialized by `swiglu.init(take key)` and callable as `ffn(x)` on `[i]f32` or `swiglu.apply(ffn, x)` over the last axis of any 1D, 2D, 3D, or N-D `f32` array.
 
-`SwiGLU[i: Nat, h: Nat]` holds three `Linear` projections (`gate: Linear[i, h]`, `up: Linear[i, h]`, and `down: Linear[h, i]`), initialized deterministically by `swiglu_init(take key)`. `swiglu(block, x)` applies `down(silu(gate(x)) * up(x))` over the last dimension of any 1D, 2D, 3D, or N-D `f32` array. Both `RMSNorm` and `SwiGLU` are pure, differentiable under [`std.autodiff`](autodiff.md), executable inside [`with device(gpu)`](../language/devices.md), and checkpointable through [`std.safetensors`](safetensors.md).
+## Functional norms, activations, and losses (`std.nn`)
 
-## Activations and losses
+`l2_norm(x)` computes `sqrt(sum(x^2))` and `l1_norm(x)` computes `sum(|x|)` over any 1D, 2D, 3D, or N-D fixed-size `f32` array. Stateless `rms_norm(x; eps)` normalizes `x / sqrt(mean(x^2) + eps)` (default `eps = 1e-5`) over the last axis of any N-D `f32` array without requiring a learnable `RMSNorm` struct.
 
 Scalar activations (`relu`, `sigmoid`, `silu`, `tanh`, `gelu`) apply to `f32` values and compose over arrays with `for i { ... }`. `softmax` and `log_softmax` operate over non-empty `[n]f32` vectors (`n: Pos`).
 
 `mse` computes mean squared error between `[n]f32` predictions and targets. `cross_entropy` computes cross-entropy loss between unnormalized `[n]f32` logits and a target probability distribution (such as a vector from `one_hot`).
 
-## Non-collapsing continuous representations
+## Non-collapsing continuous representations (`std.nn`)
 
 `ema_update(target, online, decay)` returns `decay * target + (1.0 - decay) * online` element-wise across any fixed-size model struct, tuple, or 1D/2D `f32` array via [`Code[T]`](../language/code.md), for JEPA / V-JEPA target encoders paired with [`std.autodiff.stop_grad`](autodiff.md).
 
 `variance_loss(z; gamma, eps)` penalizes collapsed feature dimensions via the mean hinge `relu(gamma - sqrt(var(z[:, j]) + eps))`. `covariance_loss(z)` penalizes correlated feature dimensions via the sum of squared off-diagonal covariance entries divided by `d`. `vicreg_loss(z_pred, z_target; inv, var, cov)` combines invariance MSE with variance and covariance regularization.
 
-## N-dimensional convolution and patchification
+## N-dimensional convolution and patchification (`std.nn.conv`, `std.nn`)
 
-`Conv[W, B]` holds a weight tensor `weight: W` of shape `[out_c, in_c, k_0, ..., k_{d-1}]f32` and a bias vector `bias: B` of shape `[out_c]f32`, serving 1D audio (`[T, in_c]f32`), 2D images (`[H, W, in_c]f32`), 3D video (`[T, H, W, in_c]f32`), or any higher spatial rank with a single API. `conv_init(take key)` initializes `Conv[W, B]` deterministically with Kaiming He normal scaling (`sqrt(2 / (in_c * prod(k_m)))`) and zero biases. `conv(layer, input; stride, pad)` validates all shapes at compile time via [`Code[T]`](../language/code.md) and emits a pure, differentiable, GPU-safe `for` expression producing `[o_0, ..., o_{d-1}, out_c]f32` where `o_m = (s_m + 2 * pad - k_m) / stride + 1`.
+`std.nn.conv.Conv[W, B]` holds a weight tensor `weight: W` of shape `[out_c, in_c, k_0, ..., k_{d-1}]f32` and a bias vector `bias: B` of shape `[out_c]f32`, serving 1D audio (`[T, in_c]f32`), 2D images (`[H, W, in_c]f32`), 3D video (`[T, H, W, in_c]f32`), or any higher spatial rank with a single API. `conv.init(take key)` initializes `Conv[W, B]` deterministically with Kaiming He normal scaling (`sqrt(2 / (in_c * prod(k_m)))`) and zero biases. `conv.apply(layer, input; stride, pad)` validates all shapes at compile time via [`Code[T]`](../language/code.md) and emits a pure, differentiable, GPU-safe `for` expression producing `[o_0, ..., o_{d-1}, out_c]f32` where `o_m = (s_m + 2 * pad - k_m) / stride + 1`.
 
-`patchify(x, patch)` reshapes any `[s_0, ..., s_{d-1}, C]f32` tensor (with every `s_m` divisible by `patch`) into `[prod(s_m / patch), patch^d * C]f32` patches (1D audio chunks, 2D image patches, 3D video tubelets). `unpatchify(patches, patch)` is its exact inverse, reconstructing `[s_0, ..., s_{d-1}, C]f32` from the expected target type.
+`std.nn.patchify(x, patch)` reshapes any `[s_0, ..., s_{d-1}, C]f32` tensor (with every `s_m` divisible by `patch`) into `[prod(s_m / patch), patch^d * C]f32` patches. `std.nn.unpatchify(patches, patch)` is its exact inverse, reconstructing `[s_0, ..., s_{d-1}, C]f32` from the expected target type.
 
 ## What it holds
 
+### `std.nn`
+
 | Name | Signature | Gives |
 | --- | --- | --- |
-| `Linear` | `struct Linear[i: Nat, o: Nat] { pub weight: [o, i]f32, pub bias: [o]f32 }` | A fixed-size linear layer |
-| `linear` | `fn linear[i: Nat, o: Nat](layer: Linear[i, o], x: [i]f32) -> [o]f32` | `weight @ x + bias` |
-| `apply` | `fn apply[i: Nat, o: Nat](layer: Linear[i, o], x: [i]f32) -> [o]f32` | Alias of `linear` |
-| `init_linear` | `fn init_linear[i: Pos, o: Nat](key: take Key) -> Linear[i, o]` | Deterministic Kaiming normal init with zero bias |
-| `init_linear_xavier` | `fn init_linear_xavier[i: Pos, o: Pos](key: take Key) -> Linear[i, o]` | Deterministic Xavier/Glorot normal init with zero bias |
-| `Norm` | `struct Norm[d: Nat] { pub gain: [d]f32, pub bias: [d]f32 }` | Learnable normalization parameters |
-| `init_norm` | `fn init_norm[d: Nat]() -> Norm[d]` | Unit gains and zero biases |
-| `layer_norm` | `fn layer_norm[d: Pos](n: Norm[d], x: [d]f32) -> [d]f32` | Layer normalization (`eps = 1e-5`) |
-| `RMSNorm` | `struct RMSNorm[d: Nat] { pub weight: [d]f32 }` | Learnable root-mean-square normalization scale |
-| `rms_norm_init` | `fn rms_norm_init[d: Nat]() -> RMSNorm[d]` | Unit `RMSNorm[d]` weights (`1.0`) |
-| `rms_norm` | `fn rms_norm[N, X](norm: Code[N], x: Code[X]; eps: f32 = 0.00001) -> Code[X]` | Root-mean-square normalization over the last axis of 1D/2D/3D/N-D `f32` arrays |
-| `SwiGLU` | `struct SwiGLU[i: Nat, h: Nat] { pub gate: Linear[i, h], pub up: Linear[i, h], pub down: Linear[h, i] }` | SwiGLU feed-forward block |
-| `swiglu_init` | `fn swiglu_init[i: Pos, h: Pos](key: take Key) -> SwiGLU[i, h]` | Deterministic Kaiming normal init for `SwiGLU[i, h]` |
-| `swiglu` | `fn swiglu[B, X](block: Code[B], x: Code[X]) -> Code[X]` | `down(silu(gate(x)) * up(x))` over the last axis of 1D/2D/3D/N-D `f32` arrays |
 | `relu` | `fn relu(x: f32) -> f32` | `max(x, 0.0)` |
 | `sigmoid` | `fn sigmoid(x: f32) -> f32` | `1.0 / (1.0 + exp(-x))` |
 | `silu` | `fn silu(x: f32) -> f32` | `x * sigmoid(x)` |
@@ -91,12 +80,32 @@ Scalar activations (`relu`, `sigmoid`, `silu`, `tanh`, `gelu`) apply to `f32` va
 | `mse` | `fn mse[n: Pos](pred: [n]f32, target: [n]f32) -> f32` | Mean squared error |
 | `cross_entropy` | `fn cross_entropy[n: Pos](logits: [n]f32, target: [n]f32) -> f32` | Cross-entropy loss over logits and target probabilities |
 | `one_hot` | `fn one_hot[n: Pos](index: 0..n) -> [n]f32` | One-hot vector with `1.0` at `index` |
+| `l2_norm` | `fn l2_norm[X](x: Code[X]) -> Code[f32]` | Euclidean norm `sqrt(sum(x^2))` over any N-D `f32` array |
+| `l1_norm` | `fn l1_norm[X](x: Code[X]) -> Code[f32]` | Manhattan norm `sum(\|x\|)` over any N-D `f32` array |
+| `rms_norm` | `fn rms_norm[X](x: Code[X]; eps: Code[f32] = code { 0.00001 }) -> Code[X]` | Stateless root-mean-square normalization over the last axis of any N-D `f32` array |
 | `ema_update` | `fn ema_update[M](target: Code[M], online: Code[M], decay: Code[f32]) -> Code[M]` | Whole-struct EMA `decay * target + (1.0 - decay) * online` |
 | `variance_loss` | `fn variance_loss[b: Pos, d: Pos](z: [b, d]f32; gamma: f32 = 1.0, eps: f32 = 0.0001) -> f32` | VICReg variance hinge loss across feature dimensions |
 | `covariance_loss` | `fn covariance_loss[b: Pos, d: Pos](z: [b, d]f32) -> f32` | VICReg off-diagonal covariance penalty divided by `d` |
 | `vicreg_loss` | `fn vicreg_loss[b: Pos, d: Pos](z_pred: [b, d]f32, z_target: [b, d]f32; inv: f32 = 25.0, var: f32 = 25.0, cov: f32 = 1.0) -> f32` | Full VICReg invariance, variance, and covariance loss |
-| `Conv` | `struct Conv[W, B] { pub weight: W, pub bias: B }` | Generalized N-dimensional convolution layer |
-| `conv_init` | `fn conv_init[W, B](key: take Code[Key]) -> Code[Conv[W, B]]` | Deterministic Kaiming He init for N-D `Conv[W, B]` with zero bias |
-| `conv` | `fn conv[W, B, X, Out](layer: Code[Conv[W, B]], input: Code[X]; stride: Pos = 1, pad: Nat = 0) -> Code[Out]` | Generalized N-dimensional convolution with compile-time shape checking |
 | `patchify` | `fn patchify[X, Out](x: Code[X], patch: Pos) -> Code[Out]` | Generalized N-D tensor to `[N, P]f32` patch sequence |
 | `unpatchify` | `fn unpatchify[P, Out](patches: Code[P], patch: Pos) -> Code[Out]` | Exact inverse of `patchify` into target `[s_0, ..., s_{d-1}, C]f32` shape |
+
+### `std.nn.linear`, `std.nn.norm`, `std.nn.swiglu`, `std.nn.conv`
+
+| Module | Name | Signature | Gives |
+| --- | --- | --- | --- |
+| `std.nn.linear` | `Linear` | `struct Linear[i: Nat, o: Nat] { pub weight: [o, i]f32, pub bias: [o]f32 }` | Fixed-size linear layer with `Call[Linear[i, o], [i]f32, [o]f32]` |
+| `std.nn.linear` | `init` | `fn init[i: Pos, o: Nat](key: take Key) -> Linear[i, o]` | Deterministic Kaiming normal init with zero bias |
+| `std.nn.linear` | `init_xavier` | `fn init_xavier[i: Pos, o: Pos](key: take Key) -> Linear[i, o]` | Deterministic Xavier/Glorot normal init with zero bias |
+| `std.nn.norm` | `LayerNorm` | `struct LayerNorm[d: Nat] { pub gain: [d]f32, pub bias: [d]f32 }` | Learnable layer normalization with `Call[LayerNorm[d], [d]f32, [d]f32]` |
+| `std.nn.norm` | `init_layer` | `fn init_layer[d: Nat]() -> LayerNorm[d]` | Unit gains and zero biases |
+| `std.nn.norm` | `layer_norm` | `fn layer_norm[d: Pos](n: LayerNorm[d], x: [d]f32; eps: f32 = 0.00001) -> [d]f32` | Layer normalization with configurable `eps` |
+| `std.nn.norm` | `RMSNorm` | `struct RMSNorm[d: Nat] { pub weight: [d]f32 }` | Learnable RMSNorm scale with `Call[RMSNorm[d], [d]f32, [d]f32]` |
+| `std.nn.norm` | `init_rms` | `fn init_rms[d: Nat]() -> RMSNorm[d]` | Unit `RMSNorm[d]` weights (`1.0`) |
+| `std.nn.norm` | `rms_norm` | `fn rms_norm[N, X](norm: Code[N], x: Code[X]; eps: Code[f32] = code { 0.00001 }) -> Code[X]` | Learnable RMSNorm over the last axis of 1D/2D/3D/N-D `f32` arrays |
+| `std.nn.swiglu` | `SwiGLU` | `struct SwiGLU[i: Nat, h: Nat] { pub gate: Linear[i, h], pub up: Linear[i, h], pub down: Linear[h, i] }` | SwiGLU feed-forward block with `Call[SwiGLU[i, h], [i]f32, [i]f32]` |
+| `std.nn.swiglu` | `init` | `fn init[i: Pos, h: Pos](key: take Key) -> SwiGLU[i, h]` | Deterministic Kaiming normal init for `SwiGLU[i, h]` |
+| `std.nn.swiglu` | `apply` | `fn apply[B, X](block: Code[B], x: Code[X]) -> Code[X]` | `down(silu(gate(x)) * up(x))` over the last axis of 1D/2D/3D/N-D `f32` arrays |
+| `std.nn.conv` | `Conv` | `struct Conv[W, B] { pub weight: W, pub bias: B }` | Generalized N-dimensional convolution layer |
+| `std.nn.conv` | `init` | `fn init[W, B](key: take Code[Key]) -> Code[Conv[W, B]]` | Deterministic Kaiming He init for N-D `Conv[W, B]` with zero bias |
+| `std.nn.conv` | `apply` | `fn apply[W, B, X, Out](layer: Code[Conv[W, B]], input: Code[X]; stride: Pos = 1, pad: Nat = 0) -> Code[Out]` | Generalized N-dimensional convolution with compile-time shape checking |

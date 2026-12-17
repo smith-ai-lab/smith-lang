@@ -419,8 +419,8 @@ fn main() <Console, Alloc> {
 fn nn_attention_mha_and_gqa_reference_and_safetensors() {
     let source = r#"use std.console (Console, print)
 use std.fs (memory)
-use std.nn (Linear)
-use std.nn.attention (Attention, attention_init)
+use std.nn.linear (Linear)
+use std.nn.attention (Attention, init as attention_init)
 use std.nn.attention
 use std.random (seeded)
 use std.safetensors
@@ -710,7 +710,7 @@ fn main() <Console, Alloc> {
 fn nn_attention_autodiff_grad_apply_mha() {
     let source = r#"use std.autodiff (grad)
 use std.console (Console, print)
-use std.nn.attention (Attention, attention_init)
+use std.nn.attention (Attention, init as attention_init)
 use std.nn.attention
 use std.random (seeded)
 
@@ -758,8 +758,8 @@ fn main() <Console, Alloc> {
 fn nn_attention_autodiff_grad_apply_gqa() {
     let source = r#"use std.autodiff (grad)
 use std.console (Console, print)
-use std.nn (Linear)
-use std.nn.attention (Attention, attention_init)
+use std.nn.linear (Linear)
+use std.nn.attention (Attention, init as attention_init)
 use std.nn.attention
 use std.random (seeded)
 
@@ -870,7 +870,7 @@ fn main() <Console, Alloc> {
 fn nn_attention_gpu_device_scope() {
     let source = r#"use std.console (Console, print)
 use std.gpu
-use std.nn.attention (Attention, attention_init)
+use std.nn.attention (Attention, init as attention_init)
 use std.nn.attention
 use std.random (seeded)
 
@@ -923,7 +923,7 @@ fn main() {
     );
 
     // Non-divisible H / KVH in attention.apply must be rejected at compile time
-    let bad_gqa = r#"use std.nn.attention (Attention, attention_init)
+    let bad_gqa = r#"use std.nn.attention (Attention, init as attention_init)
 use std.nn.attention
 use std.random (seeded)
 
@@ -939,7 +939,7 @@ fn main() {
     );
 
     // Non-divisible D / H in attention.apply must be rejected at compile time
-    let bad_dh = r#"use std.nn.attention (Attention, attention_init)
+    let bad_dh = r#"use std.nn.attention (Attention, init as attention_init)
 use std.nn.attention
 use std.random (seeded)
 

@@ -58,6 +58,14 @@ pub const ONCE: &[Test] = &[
         "optim_muon_edge_cases_ns_steps_3d_and_non_float_fields",
         optim_muon_edge_cases_ns_steps_3d_and_non_float_fields,
     ),
+    (
+        "nn_functional_norms_and_call_trait_with_autodiff",
+        nn_functional_norms_and_call_trait_with_autodiff,
+    ),
+    (
+        "optim_keyword_defaults_and_runtime_f32_hyperparameters",
+        optim_keyword_defaults_and_runtime_f32_hyperparameters,
+    ),
 ];
 
 fn eval_output(source: &str) -> String {
@@ -97,7 +105,7 @@ fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
 
 fn nn_linear_init_and_apply() {
     let source = r#"use std.console (Console, print)
-use std.nn (Linear, apply, init_linear, init_linear_xavier, linear)
+use std.nn.linear (Linear, init as init_linear, init_xavier as init_linear_xavier)
 use std.random (seeded)
 
 fn main() <Console, Alloc> {
@@ -106,8 +114,8 @@ fn main() <Console, Alloc> {
     bias: [0.25, -0.5],
   )
   x: [3]f32 = [2.0, -1.0, 4.0]
-  y1 = linear(l, x)
-  y2 = apply(l, x)
+  y1 = l(x)
+  y2 = l(x)
   print("{y1[0]}")
   print("{y1[1]}")
   print("{y2[0]}")
@@ -154,22 +162,17 @@ fn nn_norm_activations_and_losses_forward_and_grad() {
     let source = r#"use std.autodiff (grad)
 use std.console (Console, print)
 use std.nn (
-  Norm,
-  RMSNorm,
   cross_entropy,
   gelu,
-  init_norm,
-  layer_norm,
   mse,
   one_hot,
   relu,
-  rms_norm,
-  rms_norm_init,
   sigmoid,
   silu,
   softmax,
   tanh,
 )
+use std.nn.norm (LayerNorm as Norm, RMSNorm, init_layer as init_norm, init_rms as rms_norm_init, layer_norm, rms_norm)
 
 fn act_sum(x: f32) -> f32 {
   relu(x) + sigmoid(x) + silu(x) + tanh(x) + gelu(x)
@@ -265,8 +268,11 @@ fn main() <Console, Alloc> {
 
 fn optim_sgd_and_adam_on_generic_model_structs() {
     let source = r#"use std.console (Console, print)
-use std.nn (Linear, Norm)
-use std.optim (Adam, Sgd, adam_update, init_adam, init_sgd, sgd_step, sgd_update, zeros_like)
+use std.nn.linear (Linear)
+use std.nn.norm (LayerNorm as Norm)
+use std.optim (sgd as sgd_step, zeros_like)
+use std.optim.adam (Adam, init as init_adam, step as adam_update)
+use std.optim.sgd (Sgd, init as init_sgd, step as sgd_update)
 
 struct TinyModel {
   l: Linear[2, 1]
@@ -326,8 +332,11 @@ fn main() <Console, Alloc> {
 fn end_to_end_mlp_converges_xor_with_sgd_and_adam() {
     let source = r#"use std.autodiff (value_and_grad)
 use std.console (Console, print)
-use std.nn (Linear, apply, init_linear, mse, tanh)
-use std.optim (adam_update, init_adam, init_sgd, sgd_step, sgd_update)
+use std.nn (mse, tanh)
+use std.nn.linear (Linear, init as init_linear)
+use std.optim (sgd as sgd_step)
+use std.optim.adam (init as init_adam, step as adam_update)
+use std.optim.sgd (init as init_sgd, step as sgd_update)
 use std.random (seeded, split)
 
 struct XorMlp {
@@ -336,9 +345,9 @@ struct XorMlp {
 }
 
 fn forward(m: XorMlp, x: [2]f32) -> [1]f32 {
-  h0 = apply(m.l1, x)
+  h0 = m.l1(x)
   h = for i { tanh(h0[i]) }
-  apply(m.l2, h)
+  m.l2(h)
 }
 
 fn xor_loss(m: XorMlp) -> f32 {
@@ -441,8 +450,11 @@ fn nn_and_optim_typecheck_and_run_in_gpu_device_scope() {
     let source = r#"use std.autodiff (value_and_grad)
 use std.console (Console, print)
 use std.gpu
-use std.nn (Linear, Norm, apply, gelu, init_linear, init_norm, layer_norm, mse)
-use std.optim (adam_update, init_adam, sgd_step)
+use std.nn (gelu, mse)
+use std.nn.linear (Linear, init as init_linear)
+use std.nn.norm (LayerNorm as Norm, init_layer as init_norm, layer_norm)
+use std.optim (sgd as sgd_step)
+use std.optim.adam (init as init_adam, step as adam_update)
 use std.random (seeded, split)
 
 struct Net {
@@ -452,10 +464,10 @@ struct Net {
 }
 
 fn forward(net: Net, x: [2]f32) -> [1]f32 {
-  h0 = apply(net.l1, x)
+  h0 = net.l1(x)
   h1 = layer_norm(net.n1, h0)
   h2 = for i { gelu(h1[i]) }
-  apply(net.l2, h2)
+  net.l2(h2)
 }
 
 fn sample_loss(net: Net) -> f32 {
@@ -601,12 +613,14 @@ fn gpu_helper_calling_code_fn_accepts_pure_and_rejects_alloc() {
     let positive = r#"use std.autodiff (value_and_grad)
 use std.console (Console, print)
 use std.gpu
-use std.nn (Linear, apply, init_linear, mse)
-use std.optim (adam_update, init_adam, sgd_step)
+use std.nn (mse)
+use std.nn.linear (Linear, init as init_linear)
+use std.optim (sgd as sgd_step)
+use std.optim.adam (init as init_adam, step as adam_update)
 use std.random (seeded)
 
 fn loss(l: Linear[2, 1]) -> f32 {
-  mse(apply(l, [1.0, -1.0]), [0.5])
+  mse(l([1.0, -1.0]), [0.5])
 }
 
 fn train_helper(l0: Linear[2, 1]) -> f32 {
@@ -668,8 +682,10 @@ fn main() <Gpu, Alloc> {
 fn optim_scales_to_large_linear_layers_via_for_comprehensions() {
     // Compile-time scalability: Linear[64, 64] (4096 weights) expands in O(1)
     // AST size via `for` comprehensions without hitting the code step limit.
-    let large_check = r#"use std.nn (Linear)
-use std.optim (adam_update, init_adam, init_sgd, sgd_step, sgd_update, zeros_like)
+    let large_check = r#"use std.nn.linear (Linear)
+use std.optim (sgd as sgd_step, zeros_like)
+use std.optim.adam (init as init_adam, step as adam_update)
+use std.optim.sgd (init as init_sgd, step as sgd_update)
 
 fn main() {
   l: Linear[64, 64] = Linear(
@@ -696,8 +712,10 @@ fn main() {
 
     // Runtime execution check on Linear[16, 16] via the scalar interpreter.
     let source = r#"use std.console (Console, print)
-use std.nn (Linear)
-use std.optim (adam_update, init_adam, init_sgd, sgd_step, sgd_update, zeros_like)
+use std.nn.linear (Linear)
+use std.optim (sgd as sgd_step, zeros_like)
+use std.optim.adam (init as init_adam, step as adam_update)
+use std.optim.sgd (init as init_sgd, step as sgd_update)
 
 fn main() <Console, Alloc> {
   l: Linear[16, 16] = Linear(
@@ -735,6 +753,7 @@ fn main() <Console, Alloc> {
 fn optim_muon_newton_schulz_semi_orthogonal() {
     let source = r#"use std.console (Console, print)
 use std.optim
+use std.optim.muon
 
 fn main() <Console, Alloc> {
   // 1. Square [4, 4]f32
@@ -744,8 +763,8 @@ fn main() <Console, Alloc> {
     [0.3, -0.4, 0.9, 0.5],
     [0.1, 0.6, -0.2, 1.1],
   ]
-  u4 = optim.newton_schulz(g4)
-  u4_explicit = optim.newton_schulz(g4, 5)
+  u4 = muon.newton_schulz(g4)
+  u4_explicit = muon.newton_schulz(g4, 5)
   p4: [4, 4]f32 = for i, j { sum(for k { u4[i, k] * u4[j, k] }) }
   mut max_diag4: f32 = 0.0
   mut max_off4: f32 = 0.0
@@ -770,7 +789,7 @@ fn main() <Console, Alloc> {
     [0.3, 1.1, -0.6, 0.1, 0.9, -0.2],
     [-0.4, 0.2, 1.2, -0.5, 0.3, 0.7],
   ]
-  u36 = optim.newton_schulz(g36)
+  u36 = muon.newton_schulz(g36)
   p36: [3, 3]f32 = for i, j { sum(for k { u36[i, k] * u36[j, k] }) }
   mut max_diag36: f32 = 0.0
   mut max_off36: f32 = 0.0
@@ -790,7 +809,7 @@ fn main() <Console, Alloc> {
 
   // 3. Tall [6, 3]f32 (transpose of g36) -> U^T @ U ≈ I_3 and U63 == U36^T
   g63: [6, 3]f32 = for r, c { g36[c, r] }
-  u63 = optim.newton_schulz(g63)
+  u63 = muon.newton_schulz(g63)
   p63: [3, 3]f32 = for i, j { sum(for k { u63[k, i] * u63[k, j] }) }
   mut max_diag63: f32 = 0.0
   mut max_off63: f32 = 0.0
@@ -819,7 +838,7 @@ fn main() <Console, Alloc> {
 
   // 4. Zero matrix [3, 3]f32 stays finite and zero
   z3: [3, 3]f32 = for r, c { 0.0 }
-  uz = optim.newton_schulz(z3)
+  uz = muon.newton_schulz(z3)
   print("{sum(for r, c { uz[r, c] * uz[r, c] })}")
 }
 "#;
@@ -843,8 +862,10 @@ fn main() <Console, Alloc> {
 fn optim_muon_step_on_nested_model_struct() {
     let source = r#"use std.console (Console, print)
 use std.float (sqrt)
-use std.nn (Linear, Norm, init_norm)
+use std.nn.linear (Linear)
+use std.nn.norm (LayerNorm as Norm, init_layer as init_norm)
 use std.optim
+use std.optim.muon
 
 struct NestedModel {
   l1: Linear[3, 2]
@@ -855,11 +876,11 @@ struct NestedModel {
 }
 
 fn step_nested(
-  opt: optim.Muon[NestedModel],
+  opt: muon.Muon[NestedModel],
   m: NestedModel,
   g: NestedModel,
-) -> (optim.Muon[NestedModel], NestedModel) {
-  optim.muon_step(opt, m, g)
+) -> (muon.Muon[NestedModel], NestedModel) {
+  muon.step(opt, m, g)
 }
 
 fn main() <Console, Alloc> {
@@ -885,7 +906,7 @@ fn main() <Console, Alloc> {
   )
 
   // Step 1 with weight_decay=0.01, lr=0.05, momentum=0.9, adam_lr=0.1
-  opt0: optim.Muon[NestedModel] = optim.muon_init(m, 0.05, 0.9, 0.01, adam_lr: 0.1)
+  opt0: muon.Muon[NestedModel] = muon.init(m, 0.05, 0.9, 0.01, adam_lr: 0.1)
   (opt1, m1) = step_nested(opt0, m, g)
 
   // Reference 2D updates using newton_schulz directly
@@ -894,12 +915,12 @@ fn main() <Console, Alloc> {
   lr: f32 = 0.05
   wd: f32 = 0.01
   u1: [2, 3]f32 = for r, c { 1.9 * g.l1.weight[r, c] }
-  orth1 = optim.newton_schulz(u1, 5)
+  orth1 = muon.newton_schulz(u1, 5)
   exp_w1_00 = m.l1.weight[0, 0] - lr * orth1[0, 0] - lr * wd * m.l1.weight[0, 0]
 
   // l2.weight is [4, 2] (tall): rms_scale = sqrt(max(1.0, 4/2)) = sqrt(2.0)
   u2: [4, 2]f32 = for r, c { 1.9 * g.l2.weight[r, c] }
-  orth2 = optim.newton_schulz(u2, 5)
+  orth2 = muon.newton_schulz(u2, 5)
   two: f32 = 2.0
   rms2 = sqrt(two)
   exp_w2_00 = m.l2.weight[0, 0] - lr * rms2 * orth2[0, 0] - lr * wd * m.l2.weight[0, 0]
@@ -921,7 +942,7 @@ fn main() <Console, Alloc> {
   print("{m1.rms_gain[0]}")
 
   // Also test nesterov=false on step 2
-  opt_no_nest = optim.muon_init(m, 0.05, 0.9, 0.0, nesterov: false)
+  opt_no_nest = muon.init(m, 0.05, 0.9, 0.0, nesterov: false)
   (opt_nn1, _) = step_nested(opt_no_nest, m, g)
   (opt_nn2, _) = step_nested(opt_nn1, m, g)
   print("{opt_nn2.step}")
@@ -952,8 +973,10 @@ fn main() <Console, Alloc> {
 fn optim_muon_mlp_converges_xor() {
     let source = r#"use std.autodiff (value_and_grad)
 use std.console (Console, print)
-use std.nn (Linear, apply, init_linear, mse, tanh)
+use std.nn (mse, tanh)
+use std.nn.linear (Linear, init as init_linear)
 use std.optim
+use std.optim.muon
 use std.random (seeded, split)
 
 struct XorMlp {
@@ -962,9 +985,9 @@ struct XorMlp {
 }
 
 fn forward(m: XorMlp, x: [2]f32) -> [1]f32 {
-  h0 = apply(m.l1, x)
+  h0 = m.l1(x)
   h = for i { tanh(h0[i]) }
-  apply(m.l2, h)
+  m.l2(h)
 }
 
 fn xor_loss(m: XorMlp) -> f32 {
@@ -975,15 +998,15 @@ fn xor_loss(m: XorMlp) -> f32 {
   (l0 + l1 + l2 + l3) / 4.0
 }
 
-fn xor_muon_step(opt: optim.Muon[XorMlp], m: XorMlp) -> (optim.Muon[XorMlp], XorMlp) {
+fn xor_muon_step(opt: muon.Muon[XorMlp], m: XorMlp) -> (muon.Muon[XorMlp], XorMlp) {
   (_, g) = value_and_grad(m) { net -> xor_loss(net) }
-  optim.muon_step(opt, m, g)
+  muon.step(opt, m, g)
 }
 
 fn main() <Console, Alloc> {
   (k1, k2) = split(seeded(7))
   mut net = XorMlp(l1: init_linear(take k1), l2: init_linear(take k2))
-  mut opt = optim.muon_init(net, 0.08, 0.85, 0.0, adam_lr: 0.08)
+  mut opt = muon.init(net, 0.08, 0.85, 0.0, adam_lr: 0.08)
 
   l0 = xor_loss(net)
   mut l10: f32 = 0.0
@@ -1028,8 +1051,11 @@ fn optim_muon_typechecks_and_runs_in_gpu_device_scope() {
     let source = r#"use std.autodiff (value_and_grad)
 use std.console (Console, print)
 use std.gpu
-use std.nn (Linear, Norm, apply, gelu, init_linear, init_norm, layer_norm, mse)
+use std.nn (gelu, mse)
+use std.nn.linear (Linear, init as init_linear)
+use std.nn.norm (LayerNorm as Norm, init_layer as init_norm, layer_norm)
 use std.optim
+use std.optim.muon
 use std.random (seeded, split)
 
 struct Net {
@@ -1039,10 +1065,10 @@ struct Net {
 }
 
 fn forward(net: Net, x: [2]f32) -> [1]f32 {
-  h0 = apply(net.l1, x)
+  h0 = net.l1(x)
   h1 = layer_norm(net.n1, h0)
   h2 = for i { gelu(h1[i]) }
-  apply(net.l2, h2)
+  net.l2(h2)
 }
 
 fn sample_loss(net: Net) -> f32 {
@@ -1057,10 +1083,10 @@ fn train_muon_in_device(seed: u64) -> f32 <Gpu> {
     n1: init_norm(),
     l2: init_linear(take k2),
   )
-  opt = optim.muon_init(net, 0.05, 0.9, 0.01, adam_lr: 0.01)
+  opt = muon.init(net, 0.05, 0.9, 0.01, adam_lr: 0.01)
   (_, g) = value_and_grad(net) { m -> sample_loss(m) }
-  (_, next_net) = optim.muon_step(opt, net, g)
-  u = optim.newton_schulz(next_net.l1.weight)
+  (_, next_net) = muon.step(opt, net, g)
+  u = muon.newton_schulz(next_net.l1.weight)
   sample_loss(next_net) + u[0, 0] * 0.0
 }
 
@@ -1073,9 +1099,9 @@ fn train_muon_with_buffer(seed: u64) -> f32 <Gpu> {
   )
   mut buf: gpu.Buffer[Net] = gpu.upload(init_net)
   loss = gpu.run(mut buf) { m ->
-    opt = optim.muon_init(m, 0.05, 0.9, 0.0, adam_lr: 0.01)
+    opt = muon.init(m, 0.05, 0.9, 0.0, adam_lr: 0.01)
     (l, g) = value_and_grad(m) { net -> sample_loss(net) }
-    (_, next_m) = optim.muon_step(opt, m, g)
+    (_, next_m) = muon.step(opt, m, g)
     (next_m, l)
   }
   final_net = gpu.download(take buf)
@@ -1099,6 +1125,7 @@ fn main() <Console, Alloc> {
 fn optim_muon_edge_cases_ns_steps_3d_and_non_float_fields() {
     let source = r#"use std.console (Console, print)
 use std.optim
+use std.optim.muon
 
 struct MixedModel {
   weight: [2, 3]f32
@@ -1112,13 +1139,13 @@ struct MixedModel {
 fn main() <Console, Alloc> {
   // 1. newton_schulz with steps == 0 returns Frobenius-normalized matrix
   g23: [2, 3]f32 = [[3.0, 4.0, 0.0], [0.0, 0.0, 0.0]]
-  u0_wide = optim.newton_schulz(g23, 0)
+  u0_wide = muon.newton_schulz(g23, 0)
   // ||g23||_F = 5.0 => u0_wide[0, 0] ≈ 3/5 = 0.6, u0_wide[0, 1] ≈ 4/5 = 0.8
   print("{u0_wide[0, 0]}")
   print("{u0_wide[0, 1]}")
 
   g32: [3, 2]f32 = [[3.0, 0.0], [4.0, 0.0], [0.0, 0.0]]
-  u0_tall = optim.newton_schulz(g32, 0)
+  u0_tall = muon.newton_schulz(g32, 0)
   print("{u0_tall[0, 0]}")
   print("{u0_tall[1, 0]}")
 
@@ -1147,19 +1174,19 @@ fn main() <Console, Alloc> {
   )
 
   // Test ns_steps = 7 (> 5) vs ns_steps = 5 vs ns_steps = 0
-  opt7 = optim.muon_init(m, 0.1, 0.9, 0.0, ns_steps: 7, adam_lr: 0.1)
-  (opt7_1, m7) = optim.muon_step(opt7, m, g)
+  opt7 = muon.init(m, 0.1, 0.9, 0.0, ns_steps: 7, adam_lr: 0.1)
+  (opt7_1, m7) = muon.step(opt7, m, g)
 
-  opt5 = optim.muon_init(m, 0.1, 0.9, 0.0, ns_steps: 5, adam_lr: 0.1)
-  (_, m5) = optim.muon_step(opt5, m, g)
+  opt5 = muon.init(m, 0.1, 0.9, 0.0, ns_steps: 5, adam_lr: 0.1)
+  (_, m5) = muon.step(opt5, m, g)
 
-  opt0 = optim.muon_init(m, 0.1, 0.9, 0.0, ns_steps: 0, adam_lr: 0.1)
-  (_, m0) = optim.muon_step(opt0, m, g)
+  opt0 = muon.init(m, 0.1, 0.9, 0.0, ns_steps: 0, adam_lr: 0.1)
+  (_, m0) = muon.step(opt0, m, g)
 
   // Reference: step 1 Nesterov u = 1.9 * g.weight
   u: [2, 3]f32 = for r, c { 1.9 * g.weight[r, c] }
-  orth7 = optim.newton_schulz(u, 7)
-  orth0 = optim.newton_schulz(u, 0)
+  orth7 = muon.newton_schulz(u, 7)
+  orth0 = muon.newton_schulz(u, 0)
   exp7_11 = m.weight[1, 1] - 0.1 * orth7[1, 1]
   exp0_11 = m.weight[1, 1] - 0.1 * orth0[1, 1]
 
@@ -1211,4 +1238,159 @@ fn main() <Console, Alloc> {
     assert_close(vals[11], 1.0, 0.0, "bool field preserved untouched");
     assert_close(vals[12], 1.0, 0.0, "str field preserved untouched");
     assert_close(vals[13], 1.0, 0.0, "opt step count");
+}
+
+fn nn_functional_norms_and_call_trait_with_autodiff() {
+    let source = r#"use std.autodiff (value_and_grad)
+use std.console (Console, print)
+use std.nn (l1_norm, l2_norm, rms_norm)
+use std.nn.delta
+use std.nn.linear
+use std.nn.norm
+use std.nn.pc
+use std.nn.swiglu
+use std.nn.titans
+use std.random (seeded, split)
+
+fn main() <Console, Alloc> {
+  // 1. Functional l2_norm, l1_norm, and stateless rms_norm on 1D and 2D arrays
+  v: [2]f32 = [3.0, -4.0]
+  print("{l2_norm(v)}")
+  print("{l1_norm(v)}")
+
+  m2: [2, 2]f32 = [[3.0, 0.0], [0.0, -4.0]]
+  print("{l2_norm(m2)}")
+  print("{l1_norm(m2)}")
+
+  rn1 = rms_norm(v)
+  // mean(v^2) = (9 + 16)/2 = 12.5, rms = sqrt(12.5 + 1e-5) ≈ 3.535535
+  print("{rn1[0]}")
+  print("{rn1[1]}")
+
+  rn2 = rms_norm(m2, eps: 0.0)
+  print("{rn2[0, 0]}")
+  print("{rn2[1, 1]}")
+
+  // Autodiff through l2_norm and l1_norm
+  (_, g_l2) = value_and_grad(v) { x -> l2_norm(x) }
+  (_, g_l1) = value_and_grad(v) { x -> l1_norm(x) }
+  print("{g_l2[0]}")
+  print("{g_l2[1]}")
+  print("{g_l1[0]}")
+  print("{g_l1[1]}")
+
+  // 2. Call trait on Linear, LayerNorm, RMSNorm, SwiGLU, PcNet, Titans, Delta
+  (k1, kr1) = split(seeded(11))
+  (k2, kr2) = split(take kr1)
+  (k3, k4) = split(take kr2)
+
+  w: linear.Linear[2, 2] = linear.init(take k1)
+  ln_l: norm.LayerNorm[2] = norm.init_layer()
+  rms_l: norm.RMSNorm[2] = norm.init_rms()
+  ffn: swiglu.SwiGLU[2, 3] = swiglu.init(take k2)
+  net: pc.PcNet[2, 3, 2] = pc.init(take k3)
+  tmem: titans.Titans[2, 2] = titans.init(take k4)
+  dmem: delta.Delta[2, 2] = delta.init()
+
+  // Verify Call matches explicit functions and differentiates via value_and_grad
+  (_, gw) = value_and_grad(w) { l -> l2_norm(l(v)) }
+  print("{gw.weight[0, 0] == gw.weight[0, 0]}")
+  print("{ln_l(v)[0] == norm.layer_norm(ln_l, v)[0]}")
+  print("{rms_l(v)[0] == norm.rms_norm(rms_l, v)[0]}")
+  print("{ffn(v)[0] == swiglu.apply(ffn, v)[0]}")
+  print("{net(v)[0] == pc.forward(net, v)[0]}")
+  print("{tmem(v)[0] == titans.query(tmem, v)[0]}")
+  print("{dmem(v)[0] == delta.query(dmem, v)[0]}")
+
+  // 3. titans.update and delta.update without dummy query match step
+  t_upd = titans.update(tmem, v, [1.0, -1.0], lr: 0.08, momentum: 0.5, decay: 0.02)
+  (t_stp, t_out) = titans.step(tmem, v, [1.0, -1.0], v, lr: 0.08, momentum: 0.5, decay: 0.02)
+  print("{t_upd(v)[0] == t_out[0] and t_upd.w1[0, 0] == t_stp.w1[0, 0]}")
+
+  d_upd = delta.update(dmem, v, [1.0, -1.0], beta: 0.25, decay: 0.05)
+  (d_stp, d_out) = delta.step(dmem, v, [1.0, -1.0], v, beta: 0.25, decay: 0.05)
+  print("{d_upd(v)[0] == d_out[0] and d_upd.state[0, 0] == d_stp.state[0, 0]}")
+}
+"#;
+    let out = eval_output(source);
+    let lines: Vec<&str> = out.lines().map(|l| l.trim()).collect();
+    assert_eq!(lines.len(), 21, "output:\n{out}");
+    let f = |i: usize| lines[i].parse::<f64>().expect("float");
+    assert_close(f(0), 5.0, 1e-5, "l2_norm 1D");
+    assert_close(f(1), 7.0, 1e-5, "l1_norm 1D");
+    assert_close(f(2), 5.0, 1e-5, "l2_norm 2D");
+    assert_close(f(3), 7.0, 1e-5, "l1_norm 2D");
+    assert_close(f(4), 3.0 / 12.50001_f64.sqrt(), 1e-4, "stateless rms_norm 1D [0]");
+    assert_close(f(5), -4.0 / 12.50001_f64.sqrt(), 1e-4, "stateless rms_norm 1D [1]");
+    assert_close(f(6), 2.0_f64.sqrt(), 1e-4, "stateless rms_norm 2D [0,0]");
+    assert_close(f(7), -2.0_f64.sqrt(), 1e-4, "stateless rms_norm 2D [1,1]");
+    assert_close(f(8), 0.6, 1e-5, "d/dv[0] l2_norm");
+    assert_close(f(9), -0.8, 1e-5, "d/dv[1] l2_norm");
+    assert_close(f(10), 1.0, 1e-5, "d/dv[0] l1_norm");
+    assert_close(f(11), -1.0, 1e-5, "d/dv[1] l1_norm");
+    for (idx, line) in lines[12..].iter().enumerate() {
+        assert_eq!(*line, "true", "boolean check #{idx} failed in:\n{out}");
+    }
+}
+
+fn optim_keyword_defaults_and_runtime_f32_hyperparameters() {
+    let source = r#"use std.console (Console, print)
+use std.nn.linear
+use std.optim
+use std.optim.adam
+use std.optim.muon
+use std.optim.sgd
+
+fn make_lr(scale: f32) -> f32 {
+  0.05 * scale
+}
+
+fn main() <Console, Alloc> {
+  m: linear.Linear[2, 2] = linear.Linear(
+    weight: [[1.0, 2.0], [3.0, 4.0]],
+    bias: [0.5, -0.5],
+  )
+  g: linear.Linear[2, 2] = linear.Linear(
+    weight: [[1.0, 0.0], [0.0, 1.0]],
+    bias: [1.0, -1.0],
+  )
+  rt_lr = make_lr(2.0)
+
+  // 1. Stateless optim.sgd with default lr (0.01) and runtime lr (0.1)
+  m_def = optim.sgd(m, g)
+  m_rt = optim.sgd(m, g, lr: rt_lr)
+  print("{m_def.weight[0, 0]}")
+  print("{m_rt.weight[0, 0]}")
+
+  // 2. Stateful sgd.init with keyword defaults and runtime lr
+  s_opt = sgd.init(m, lr: rt_lr, momentum: 0.5)
+  (s_opt2, m_s) = sgd.step(s_opt, m, g)
+  print("{m_s.weight[0, 0]}")
+  print("{s_opt2.lr}")
+
+  // 3. Stateful adam.init with defaults and runtime lr
+  a_opt = adam.init(m, lr: rt_lr)
+  (a_opt2, m_a) = adam.step(a_opt, m, g)
+  print("{a_opt2.step}")
+  print("{m_a.weight[0, 0] < m.weight[0, 0]}")
+
+  // 4. Stateful muon.init with defaults and runtime lr
+  mu_opt = muon.init(m, lr: rt_lr, adam_lr: rt_lr)
+  (mu_opt2, m_mu) = muon.step(mu_opt, m, g)
+  print("{mu_opt2.step}")
+  print("{m_mu.weight[0, 0] != m.weight[0, 0]}")
+}
+"#;
+    let out = eval_output(source);
+    let lines: Vec<&str> = out.lines().map(|l| l.trim()).collect();
+    assert_eq!(lines.len(), 8, "output:\n{out}");
+    let f = |i: usize| lines[i].parse::<f64>().expect("float");
+    assert_close(f(0), 0.99, 1e-5, "optim.sgd default lr=0.01");
+    assert_close(f(1), 0.90, 1e-5, "optim.sgd runtime lr=0.1");
+    assert_close(f(2), 0.90, 1e-5, "sgd.step runtime lr=0.1");
+    assert_close(f(3), 0.10, 1e-5, "sgd.init stored runtime lr");
+    assert_close(f(4), 1.0, 0.0, "adam.step count");
+    assert_eq!(lines[5], "true", "adam.step moved weight");
+    assert_close(f(6), 1.0, 0.0, "muon.step count");
+    assert_eq!(lines[7], "true", "muon.step moved weight");
 }

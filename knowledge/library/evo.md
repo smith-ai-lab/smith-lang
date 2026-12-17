@@ -23,7 +23,7 @@ The module `std.nn.evo` holds pure, fixed-size primitives for evolving populatio
 
 ```
 use std.nn.evo
-use std.nn (Linear, init_linear)
+use std.nn.linear (Linear)
 use std.random (seeded, split)
 
 struct Agent {

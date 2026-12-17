@@ -1,0 +1,66 @@
+use std.bits (bit_and, shift_right)
+use std.float (cos, ln, sqrt)
+use std.random (Key, Words, bits, split, threefry)
+
+// A fully connected linear layer `y = weight @ x + bias`.
+pub struct Linear[i: Nat, o: Nat] {
+  pub weight: [o, i]f32
+  pub bias: [o]f32
+}
+
+derive Vector for Linear
+
+// Applies a linear layer to a 1D input vector `y = weight @ x + bias`.
+impl[i: Nat, o: Nat] Call[Linear[i, o], [i]f32, [o]f32] {
+  fn call(f: Linear[i, o], arg: [i]f32) -> [o]f32 {
+    w = f.weight
+    b = f.bias
+    for r { sum(for c { w[r, c] * arg[c] }) + b[r] }
+  }
+}
+
+// Box-Muller transform turning 64 random bits into a standard normal `f32`,
+// matching `std.random.standard_normal`.
+fn normal_from_bits(b: u64) -> f32 {
+  first: f32 = float(shift_right(b, 40) + 1) / 16777216.0
+  second: f32 = float(bit_and(shift_right(b, 16), 0xFFFFFF)) / 16777216.0
+  sqrt(-2.0 * ln(first)) * cos(6.2831855 * second)
+}
+
+// Initializes a `Linear[i, o]` layer deterministically with Kaiming normal
+// weights (`std = sqrt(2 / i)`) and zero biases.
+pub fn init[i: Pos, o: Nat](key: take Key) -> Linear[i, o] {
+  (k0, k1) = split(take key)
+  s0 = bits(take k0)
+  s1 = bits(take k1)
+  fi: f32 = float(i)
+  scale: f32 = sqrt(2.0 / fi)
+  Linear(
+    weight: for r, c {
+      ru: u64 = r % 4294967296
+      cu: u64 = c % 4294967296
+      w = threefry(Words(first: ru, second: cu), Words(first: s0, second: s1))
+      normal_from_bits(w.first) * scale
+    },
+    bias: for _ { 0.0 },
+  )
+}
+
+// Initializes a `Linear[i, o]` layer deterministically with Xavier/Glorot normal
+// weights (`std = sqrt(2 / (i + o))`) and zero biases.
+pub fn init_xavier[i: Pos, o: Pos](key: take Key) -> Linear[i, o] {
+  (k0, k1) = split(take key)
+  s0 = bits(take k0)
+  s1 = bits(take k1)
+  fan: f32 = float(i + o)
+  scale: f32 = sqrt(2.0 / fan)
+  Linear(
+    weight: for r, c {
+      ru: u64 = r % 4294967296
+      cu: u64 = c % 4294967296
+      w = threefry(Words(first: ru, second: cu), Words(first: s0, second: s1))
+      normal_from_bits(w.first) * scale
+    },
+    bias: for _ { 0.0 },
+  )
+}

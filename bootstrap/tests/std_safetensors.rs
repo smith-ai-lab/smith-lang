@@ -36,12 +36,13 @@ fn eval_stdout(source: &str) -> String {
 fn std_safetensors_round_trip_nested_model() {
     let source = r#"use std.console (Console, print)
 use std.fs (memory)
-use std.nn (Linear, Norm, layer_norm, linear)
+use std.nn.linear (Linear)
+use std.nn.norm (LayerNorm)
 use std.safetensors
 
 struct Model {
   enc: Linear[3, 4]
-  norm: Norm[4]
+  norm: LayerNorm[4]
   head: Linear[4, 2]
 }
 
@@ -61,7 +62,7 @@ fn make_model() -> Model {
       },
       bias: [-0.5, 0.0, 0.25, 1.875],
     ),
-    norm: Norm(
+    norm: LayerNorm(
       gain: [1.0, 0.75, 1.25, -0.5],
       bias: [0.0, -0.125, 0.0625, 0.5],
     ),
@@ -93,9 +94,9 @@ fn same_model(a: Model, b: Model) -> bool {
 }
 
 fn forward(m: Model, x: [3]f32) -> [2]f32 {
-  h = linear(m.enc, x)
-  n = layer_norm(m.norm, h)
-  linear(m.head, n)
+  h = m.enc(x)
+  n = m.norm(h)
+  m.head(n)
 }
 
 fn main() <Console, Alloc> {
@@ -131,13 +132,14 @@ use std.console (Console, print)
 use std.fs (memory, read_all)
 use std.int (wrapping_shift_left)
 use std.list (freeze, push)
-use std.nn (Linear, Norm)
+use std.nn.linear (Linear)
+use std.nn.norm (LayerNorm)
 use std.safetensors
 use std.text (from_utf8)
 
 struct Model {
   enc: Linear[3, 4]
-  norm: Norm[4]
+  norm: LayerNorm[4]
   head: Linear[4, 2]
 }
 
@@ -146,7 +148,7 @@ fn byte_u64(b: Byte) -> u64 { b }
 fn main() <Console, Alloc> {
   m = Model(
     enc: Linear(weight: for r, c { 1.0 }, bias: for _ { 0.0 }),
-    norm: Norm(gain: for _ { 1.0 }, bias: for _ { 0.0 }),
+    norm: LayerNorm(gain: for _ { 1.0 }, bias: for _ { 0.0 }),
     head: Linear(weight: for r, c { -0.5 }, bias: for _ { 0.25 }),
   )
   result = memory([]) {
@@ -223,7 +225,7 @@ fn std_safetensors_error_handling_no_panics() {
 use std.console (Console, print)
 use std.fs (memory, write_all)
 use std.list (push)
-use std.nn (Linear)
+use std.nn.linear (Linear)
 use std.safetensors
 use std.safetensors (SafetensorsError)
 

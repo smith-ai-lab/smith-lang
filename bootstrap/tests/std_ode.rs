@@ -190,9 +190,10 @@ fn main() <Console, Alloc> {
 fn ode_flow_matching_trains_and_transports_2d_points() {
     let source = r#"use std.autodiff (grad, value_and_grad)
 use std.console (Console, print)
-use std.nn (Linear, apply, init_linear, mse, tanh)
+use std.nn (mse, tanh)
+use std.nn.linear
 use std.ode (euler, flow_interpolate, flow_sample, flow_target, rk4)
-use std.optim (adam_update, init_adam)
+use std.optim.adam
 use std.random (seeded, split)
 
 // 1. Autodiff through flow_interpolate, flow_target, and fixed-step euler/rk4
@@ -215,20 +216,20 @@ fn euler_ode_obj(a: f32) -> f32 {
 
 // 2. Tiny 2D Flow Matching velocity network: takes [x0, x1, t] -> [vx, vy]
 struct VelocityNet {
-  l1: Linear[3, 4]
-  l2: Linear[4, 2]
+  l1: linear.Linear[3, 4]
+  l2: linear.Linear[4, 2]
 }
 
 fn init_vel_net(seed: u64) -> VelocityNet {
   (k1, k2) = split(seeded(seed))
-  VelocityNet(l1: init_linear(take k1), l2: init_linear(take k2))
+  VelocityNet(l1: linear.init(take k1), l2: linear.init(take k2))
 }
 
 fn velocity(net: VelocityNet, x: [2]f32, t: f32) -> [2]f32 {
   inp: [3]f32 = [x[0], x[1], t]
-  h0 = apply(net.l1, inp)
+  h0 = net.l1(inp)
   h = for i { tanh(h0[i]) }
-  apply(net.l2, h)
+  net.l2(h)
 }
 
 fn fm_pair_loss(net: VelocityNet, x0: [2]f32, x1: [2]f32, t: f32) -> f32 {
@@ -288,11 +289,11 @@ fn main() <Console, Alloc> {
   // Train 2D Flow Matching velocity model with Adam
   mut net = init_vel_net(17)
   init_loss = (fm_batch_loss(net, 0.25) + fm_batch_loss(net, 0.75)) / 2.0
-  mut opt = init_adam(net, 0.1, 0.9, 0.999, 0.00000001, 0.0)
+  mut opt = adam.init(net, lr: 0.1)
   loop step in 0..80 {
     t: f32 = if step % 2 == 0 { 0.25 } else { 0.75 }
     (_, g) = fm_val_and_grad(net, t)
-    (next_opt, next_net) = adam_update(opt, net, g)
+    (next_opt, next_net) = adam.step(opt, net, g)
     opt = next_opt
     net = next_net
   }

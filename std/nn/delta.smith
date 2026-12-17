@@ -1,0 +1,55 @@
+// Fast error-correcting delta-rule matrix memory (Gated DeltaNet).
+pub struct Delta[k: Nat, v: Nat] {
+  pub state: [v, k]f32
+}
+
+derive Vector for Delta
+
+// Initializes a zero `Delta[k, v]` associative memory matrix.
+pub fn init[k: Nat, v: Nat]() -> Delta[k, v] {
+  Delta(state: for _r, _c { 0.0 })
+}
+
+// Queries a `Delta[k, v]` memory by matrix-vector product `state @ q`.
+pub fn query[k: Nat, v: Nat](mem: Delta[k, v], q: [k]f32) -> [v]f32 {
+  for r { sum(for c { mem.state[r, c] * q[c] }) }
+}
+
+impl[k: Nat, v: Nat] Call[Delta[k, v], [k]f32, [v]f32] {
+  fn call(f: Delta[k, v], arg: [k]f32) -> [v]f32 {
+    query(f, arg)
+  }
+}
+
+// Online error-correcting delta-rule update without a query:
+// recalls `old = state @ key`, computes error `err = value - old`, updates
+// `state' = (1 - decay) * state + beta * outer(err, key)` to erase stale
+// associations before writing new ones, and returns the updated `Delta[k, v]`.
+pub fn update[k: Nat, v: Nat](
+  mem: Delta[k, v],
+  key: [k]f32,
+  value: [v]f32;
+  beta: f32 = 0.2,
+  decay: f32 = 0.01,
+) -> Delta[k, v] {
+  old = query(mem, key)
+  err = for r { value[r] - old[r] }
+  retain = 1.0 - decay
+  next_state = for r, c { retain * mem.state[r, c] + beta * err[r] * key[c] }
+  Delta(state: next_state)
+}
+
+// Online error-correcting delta-rule step:
+// updates the memory from `(key, value)` and returns
+// `(updated_mem, query(updated_mem, q))`.
+pub fn step[k: Nat, v: Nat](
+  mem: Delta[k, v],
+  key: [k]f32,
+  value: [v]f32,
+  q: [k]f32;
+  beta: f32 = 0.2,
+  decay: f32 = 0.01,
+) -> (Delta[k, v], [v]f32) {
+  next_mem = update(mem, key, value, beta: beta, decay: decay)
+  (next_mem, query(next_mem, q))
+}

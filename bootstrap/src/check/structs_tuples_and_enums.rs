@@ -384,7 +384,7 @@ impl<'a> Checker<'a> {
         }
         for (field, ty) in def.fields.iter().zip(&defs.fields[s]) {
             if let Some(value) = &field.default {
-                self.default(value, ty, scope, Vec::new(), Vec::new());
+                self.default(value, ty, scope, Vec::new(), Vec::new(), false);
             }
         }
         // What a proof field says is a statement about the other fields.

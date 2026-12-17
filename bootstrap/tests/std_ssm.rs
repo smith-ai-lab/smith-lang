@@ -1,4 +1,4 @@
-//! Tests for `std.nn.ssm` (ZOH discretization, `ssm_step`, differentiable `scan`,
+//! Tests for `std.nn.ssm` (ZOH discretization, `step`, differentiable `scan`,
 //! Mamba-style `SelectiveSsm` with `apply_step` / `apply_sequence`, sequence
 //! memory training via `std.autodiff` + `std.optim`, and `with device(gpu)` /
 //! `std.gpu.Buffer` compatibility).
@@ -14,8 +14,8 @@ pub const ONCE: &[Test] = &[
         ssm_discretize_zoh_and_softplus_forward_and_grad,
     ),
     (
-        "ssm_step_matches_scan_and_apply_step_matches_apply_sequence",
-        ssm_step_matches_scan_and_apply_step_matches_apply_sequence,
+        "step_matches_scan_and_apply_step_matches_apply_sequence",
+        step_matches_scan_and_apply_step_matches_apply_sequence,
     ),
     (
         "ssm_scan_handles_zero_negative_a_bar_and_t1",
@@ -129,7 +129,7 @@ fn main() <Console, Alloc> {
     assert_close(vals[9], vals[10], 5e-3, "grad(softplus) vs fd");
 }
 
-fn ssm_step_matches_scan_and_apply_step_matches_apply_sequence() {
+fn step_matches_scan_and_apply_step_matches_apply_sequence() {
     let source = r#"use std.autodiff (grad)
 use std.console (Console, print)
 use std.random (seeded)
@@ -137,10 +137,10 @@ use std.nn.ssm (
   SelectiveSsm,
   apply_sequence,
   apply_step,
-  init_selective_ssm,
+  init,
   init_state,
   scan,
-  ssm_step,
+  step,
 )
 
 fn scan_loss(
@@ -156,7 +156,7 @@ fn scan_loss(
 }
 
 fn main() <Console, Alloc> {
-  // 1. Verify ssm_step step-by-step matches scan.
+  // 1. Verify step step-by-step matches scan.
   h0: [2, 2]f32 = [[0.1, -0.2], [0.3, 0.4]]
   xs: [4, 2]f32 = [
     [1.0, -0.5],
@@ -175,7 +175,7 @@ fn main() <Console, Alloc> {
   mut max_y_diff: f32 = 0.0
   loop k in 0..4 {
     x_k: [2]f32 = [xs[k, 0], xs[k, 1]]
-    (y_k, h_next) = ssm_step(h_cur, x_k, a_bar, b_bar, c_vec, d_skip)
+    (y_k, h_next) = step(h_cur, x_k, a_bar, b_bar, c_vec, d_skip)
     h_cur = h_next
     loop c in 0..2 {
       d = y_k[c] - ys_scan[k, c]
@@ -199,9 +199,9 @@ fn main() <Console, Alloc> {
   print("{max_h_diff}")
 
   // 2. Verify apply_step step-by-step matches apply_sequence on SelectiveSsm.
-  m1: SelectiveSsm[2, 2] = init_selective_ssm(seeded(42))
-  m2: SelectiveSsm[2, 2] = init_selective_ssm(seeded(42))
-  m3: SelectiveSsm[2, 2] = init_selective_ssm(seeded(99))
+  m1: SelectiveSsm[2, 2] = init(seeded(42))
+  m2: SelectiveSsm[2, 2] = init(seeded(42))
+  m3: SelectiveSsm[2, 2] = init(seeded(99))
   print("{m1.b_proj.weight[0, 0] - m2.b_proj.weight[0, 0]}")
   print("{m1.b_proj.weight[0, 0] - m3.b_proj.weight[0, 0]}")
 
@@ -249,9 +249,9 @@ fn main() <Console, Alloc> {
 "#;
     let vals = parse_floats(&eval_output(source));
     assert_eq!(vals.len(), 8);
-    assert_close(vals[0], 0.0, 1e-6, "ssm_step vs scan max y diff");
-    assert_close(vals[1], 0.0, 1e-6, "ssm_step vs scan max h diff");
-    assert_close(vals[2], 0.0, 0.0, "init_selective_ssm deterministic");
+    assert_close(vals[0], 0.0, 1e-6, "step vs scan max y diff");
+    assert_close(vals[1], 0.0, 1e-6, "step vs scan max h diff");
+    assert_close(vals[2], 0.0, 0.0, "init deterministic");
     assert!(
         vals[3].abs() > 1e-6,
         "different seeds should produce different weights, got {}",
@@ -264,7 +264,7 @@ fn main() <Console, Alloc> {
 
 fn ssm_scan_handles_zero_negative_a_bar_and_t1() {
     let source = r#"use std.console (Console, print)
-use std.nn.ssm (scan, ssm_step)
+use std.nn.ssm (scan, step)
 
 fn main() <Console, Alloc> {
   // 1. Parity for a_bar == 0.0 and a_bar < 0.0 (both ys and h_final).
@@ -286,7 +286,7 @@ fn main() <Console, Alloc> {
   mut y_diff_sum: f32 = 0.0
   loop k in 0..4 {
     x_k: [2]f32 = [xs[k, 0], xs[k, 1]]
-    (y_k, h_next) = ssm_step(h_cur, x_k, a_bar, b_bar, c_vec, d_skip)
+    (y_k, h_next) = step(h_cur, x_k, a_bar, b_bar, c_vec, d_skip)
     h_cur = h_next
     loop c in 0..2 {
       d = y_k[c] - ys_scan[k, c]
@@ -308,7 +308,7 @@ fn main() <Console, Alloc> {
   // 2. Parity for t == 1 with a_bar == 0.0 and a_bar < 0.0.
   xs1: [1, 2]f32 = [[1.25, -0.75]]
   (ys1_scan, hf1_scan) = scan(h0, xs1, a_bar, b_bar, c_vec, d_skip)
-  (y1_step, h1_step) = ssm_step(h0, [xs1[0, 0], xs1[0, 1]], a_bar, b_bar, c_vec, d_skip)
+  (y1_step, h1_step) = step(h0, [xs1[0, 0], xs1[0, 1]], a_bar, b_bar, c_vec, d_skip)
   mut y1_diff_sum: f32 = 0.0
   loop c in 0..2 {
     d = y1_step[c] - ys1_scan[0, c]
@@ -332,10 +332,10 @@ fn main() <Console, Alloc> {
     for (i, v) in vals.iter().enumerate() {
         assert!(v.is_finite(), "output[{i}] must be finite, got {v}");
     }
-    assert_close(vals[0], 0.0, 1e-6, "scan vs ssm_step (a_bar<=0) y diff");
-    assert_close(vals[1], 0.0, 1e-6, "scan vs ssm_step (a_bar<=0) h diff");
-    assert_close(vals[2], 0.0, 1e-6, "scan vs ssm_step (t==1) y diff");
-    assert_close(vals[3], 0.0, 1e-6, "scan vs ssm_step (t==1) h diff");
+    assert_close(vals[0], 0.0, 1e-6, "scan vs step (a_bar<=0) y diff");
+    assert_close(vals[1], 0.0, 1e-6, "scan vs step (a_bar<=0) h diff");
+    assert_close(vals[2], 0.0, 1e-6, "scan vs step (t==1) y diff");
+    assert_close(vals[3], 0.0, 1e-6, "scan vs step (t==1) h diff");
 }
 
 fn ssm_scan_grad_wrt_a_bar_matches_finite_diff() {
@@ -398,10 +398,10 @@ fn main() <Console, Alloc> {
 fn ssm_selective_trains_delayed_copy_via_autodiff_and_optim() {
     let source = r#"use std.autodiff (value_and_grad)
 use std.console (Console, print)
-use std.nn (Linear)
-use std.optim (adam_update, init_adam)
+use std.nn.linear (Linear)
+use std.optim.adam (init as init_adam, step as adam_update)
 use std.random (seeded)
-use std.nn.ssm (SelectiveSsm, apply_sequence, init_selective_ssm, init_state)
+use std.nn.ssm (SelectiveSsm, apply_sequence, init, init_state)
 
 // Delayed-copy sequence memory task:
 // Input carries signal `s` at t = 0 followed by a silent zero step at t = 1;
@@ -421,7 +421,7 @@ fn dataset_loss(m: SelectiveSsm[1, 1], h0: [1, 1]f32) -> f32 {
 fn main() <Console, Alloc> {
   h0: [1, 1]f32 = init_state()
   signals: [2]f32 = [1.0, -1.0]
-  mut model: SelectiveSsm[1, 1] = init_selective_ssm(seeded(11))
+  mut model: SelectiveSsm[1, 1] = init(seeded(11))
   dt_check: Linear[1, 1] = model.dt_proj
   _ = dt_check
   init_loss = dataset_loss(model, h0)
@@ -464,10 +464,10 @@ use std.nn.ssm (
   apply_sequence,
   apply_step,
   discretize_zoh,
-  init_selective_ssm,
+  init,
   init_state,
   scan,
-  ssm_step,
+  step,
 )
 
 fn run_ssm_in_device(seed: u64) -> f32 <Gpu> {
@@ -482,9 +482,9 @@ fn run_ssm_in_device(seed: u64) -> f32 <Gpu> {
   h0: [2, 2]f32 = init_state()
   xs: [2, 2]f32 = [[1.0, -0.5], [0.25, 0.75]]
   (ys_scan, _) = scan(h0, xs, a_bar, b_bar, c_vec, d_skip)
-  (y_one, _) = ssm_step(h0, [1.0, -0.5], a_bar, b_bar, c_vec, d_skip)
+  (y_one, _) = step(h0, [1.0, -0.5], a_bar, b_bar, c_vec, d_skip)
 
-  m: SelectiveSsm[2, 2] = init_selective_ssm(seeded(seed))
+  m: SelectiveSsm[2, 2] = init(seeded(seed))
   (ys_sel, _) = apply_sequence(m, h0, xs)
   (y_sel_one, _) = apply_step(m, h0, [1.0, -0.5])
 
@@ -492,7 +492,7 @@ fn run_ssm_in_device(seed: u64) -> f32 <Gpu> {
 }
 
 fn run_ssm_with_buffer(seed: u64) -> f32 <Gpu> {
-  init_model: SelectiveSsm[2, 2] = init_selective_ssm(seeded(seed))
+  init_model: SelectiveSsm[2, 2] = init(seeded(seed))
   xs: [2, 2]f32 = [[1.0, -0.5], [0.25, 0.75]]
   mut buf: gpu.Buffer[SelectiveSsm[2, 2]] = gpu.upload(init_model)
   res = gpu.run(mut buf) { m ->
@@ -506,7 +506,7 @@ fn run_ssm_with_buffer(seed: u64) -> f32 <Gpu> {
 
 fn main() <Console, Alloc> {
   with gpu.cpu()
-  cpu_m: SelectiveSsm[2, 2] = init_selective_ssm(seeded(19))
+  cpu_m: SelectiveSsm[2, 2] = init(seeded(19))
   cpu_h0: [2, 2]f32 = init_state()
   cpu_xs: [2, 2]f32 = [[1.0, -0.5], [0.25, 0.75]]
   (cpu_ys, _) = apply_sequence(cpu_m, cpu_h0, cpu_xs)

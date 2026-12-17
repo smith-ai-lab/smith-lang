@@ -1,0 +1,243 @@
+use std.float (sqrt)
+use std.list (push)
+use std.text (starts_with)
+
+// Learnable affine parameters for layer normalization.
+pub struct LayerNorm[d: Nat] {
+  pub gain: [d]f32
+  pub bias: [d]f32
+}
+
+derive Vector for LayerNorm
+
+// Initializes a `LayerNorm[d]` with unit gains and zero biases.
+pub fn init_layer[d: Nat]() -> LayerNorm[d] {
+  LayerNorm(gain: for _ { 1.0 }, bias: for _ { 0.0 })
+}
+
+// Applies layer normalization with configurable epsilon (default `1e-5`).
+pub fn layer_norm[d: Pos](
+  n: LayerNorm[d],
+  x: [d]f32;
+  eps: f32 = 0.00001,
+) -> [d]f32 {
+  mu = mean(x)
+  spread = mean(for c { (x[c] - mu) ^ 2 })
+  inv_std = 1.0 / sqrt(spread + eps)
+  for c { n.gain[c] * (x[c] - mu) * inv_std + n.bias[c] }
+}
+
+impl[d: Pos] Call[LayerNorm[d], [d]f32, [d]f32] {
+  fn call(f: LayerNorm[d], arg: [d]f32) -> [d]f32 {
+    layer_norm(f, arg)
+  }
+}
+
+// Learnable scale parameters for root-mean-square normalization.
+pub struct RMSNorm[d: Nat] {
+  pub weight: [d]f32
+}
+
+derive Vector for RMSNorm
+
+// Initializes an `RMSNorm[d]` layer with unit weights (`1.0`).
+pub fn init_rms[d: Nat]() -> RMSNorm[d] {
+  RMSNorm(weight: for _ { 1.0 })
+}
+
+// Reciprocal square root helper for `RMSNorm`.
+fn rms_inv_sqrt(x: f32) -> f32 {
+  1.0 / sqrt(x)
+}
+
+impl[d: Pos] Call[RMSNorm[d], [d]f32, [d]f32] {
+  fn call(f: RMSNorm[d], arg: [d]f32) -> [d]f32 {
+    ms = mean(for c { arg[c] * arg[c] })
+    inv = rms_inv_sqrt(ms + 0.00001)
+    for c { f.weight[c] * arg[c] * inv }
+  }
+}
+
+enum NormBind {
+  single: (str, Code[()])
+  typed: (str, str, Code[()])
+}
+
+struct NormGen {
+  next_tmp: Nat
+  binds: List[NormBind]
+}
+
+fn norm_fresh(gen: mut NormGen, _ctx: Code[()]) -> str {
+  id = gen.next_tmp
+  if id < 1000000000 {
+    gen.next_tmp = id + 1
+  }
+  "__norm_t{id}"
+}
+
+fn norm_wrap_binds(binds: List[NormBind], body: Code[()]) -> Code[()] {
+  mut acc = body
+  loop k in 0..binds.size {
+    idx = binds.size - 1 - k
+    acc = match binds[idx] {
+      .single((name, rhs)) { __code_bind(name, rhs, acc) }
+      .typed((name, ty, rhs)) { __code_bind_typed(name, ty, rhs, acc) }
+    }
+  }
+  acc
+}
+
+fn norm_idx_vars(names: List[str], _ctx: Code[()]) -> List[Code[()]] {
+  mut idxs: List[Code[()]] = []
+  loop k in 0..names.size {
+    push(mut idxs, __code_var(names[k]))
+  }
+  idxs
+}
+
+fn norm_is_struct_named(name: str, base: str, prefix: str) -> bool {
+  name == base or starts_with(name, prefix)
+}
+
+// Applies root-mean-square normalization over the last dimension of a 1D, 2D,
+// 3D, or N-D `f32` array (`x * weight / sqrt(mean(x^2) + eps)`).
+pub fn rms_norm[N, X](
+  norm: Code[N],
+  x: Code[X];
+  eps: Code[f32] = code { 0.00001 },
+) -> Code[X] {
+  nc = __code_cast(norm)
+  xc = __code_cast(x)
+  ec = __code_cast(eps)
+  n_ty = __code_type(nc)
+  x_ty = __code_type(xc)
+
+  if __code_type_kind(n_ty) != "struct" or not norm_is_struct_named(__code_type_name(n_ty), "RMSNorm", "RMSNorm#") {
+    return __code_cast(__code_error("`rms_norm`: first argument must be `RMSNorm[d]`"))
+  }
+  fields = __code_type_fields(n_ty)
+  if fields.size != 1 {
+    return __code_cast(__code_error("`rms_norm`: `RMSNorm[d]` must have a `weight` field"))
+  }
+  (_, w_ty) = fields[0]
+  if __code_type_kind(w_ty) != "array" {
+    return __code_cast(__code_error("`rms_norm`: `weight` must be `[d]f32`"))
+  }
+  w_dims = __code_type_dims(w_ty)
+  w_elem = __code_type_elem(w_ty)
+  if w_dims.size != 1 or __code_type_kind(w_elem) != "f32" or w_dims[0] == 0 {
+    return __code_cast(__code_error("`rms_norm`: `weight` must be `[d]f32` with positive `d`"))
+  }
+  dim = w_dims[0]
+
+  x_kind = __code_type_kind(x_ty)
+  if x_kind != "array" and x_kind != "matrix" {
+    return __code_cast(__code_error("`rms_norm`: `x` must be a fixed-size `f32` array"))
+  }
+  x_dims = __code_type_dims(x_ty)
+  x_elem = __code_type_elem(x_ty)
+  if x_dims.size == 0 or __code_type_kind(x_elem) != "f32" {
+    return __code_cast(__code_error("`rms_norm`: `x` elements must be `f32`"))
+  }
+  loop m in 0..x_dims.size {
+    if x_dims[m] == 0 {
+      return __code_cast(__code_error("`rms_norm`: all `x` dimensions must be positive"))
+    }
+  }
+  rank = x_dims.size
+  if x_dims[rank - 1] != dim {
+    return __code_cast(__code_error("`rms_norm`: last dimension of `x` does not match `RMSNorm` dimension"))
+  }
+
+  mut gen = NormGen(next_tmp: 0, binds: [])
+  nname = norm_fresh(mut gen, nc)
+  xname = norm_fresh(mut gen, xc)
+  ename = norm_fresh(mut gen, ec)
+  wname = norm_fresh(mut gen, nc)
+  push(mut gen.binds, .single((nname, nc)))
+  push(mut gen.binds, .single((xname, xc)))
+  push(mut gen.binds, .typed((ename, "f32", ec)))
+  push(mut gen.binds, .single((wname, __code_field(__code_var(nname), "weight"))))
+
+  if rank == 1 {
+    c_name = norm_fresh(mut gen, xc)
+    mut c_idxs: List[str] = []
+    push(mut c_idxs, c_name)
+    x_c = __code_index(__code_var(xname), norm_idx_vars(c_idxs, xc))
+    sq_for = __code_for(c_idxs, __code_binop("*", x_c, x_c))
+    mut mean_args: List[Code[()]] = []
+    push(mut mean_args, sq_for)
+    ms_name = norm_fresh(mut gen, xc)
+    push(mut gen.binds, .typed((ms_name, "f32", __code_call(__code_var("mean"), mean_args))))
+
+    mut sqrt_args: List[Code[()]] = []
+    push(mut sqrt_args, __code_binop("+", __code_var(ms_name), __code_var(ename)))
+    inv_expr = __code_call(__code_cast(code { rms_inv_sqrt }), sqrt_args)
+    inv_name = norm_fresh(mut gen, xc)
+    push(mut gen.binds, .typed((inv_name, "f32", inv_expr)))
+
+    oc_name = norm_fresh(mut gen, xc)
+    mut oc_idxs: List[str] = []
+    push(mut oc_idxs, oc_name)
+    w_oc = __code_index(__code_var(wname), norm_idx_vars(oc_idxs, nc))
+    x_oc = __code_index(__code_var(xname), norm_idx_vars(oc_idxs, xc))
+    out_body = __code_binop("*", __code_binop("*", w_oc, x_oc), __code_var(inv_name))
+    out_name = norm_fresh(mut gen, xc)
+    push(mut gen.binds, .typed((out_name, x_ty, __code_for(oc_idxs, out_body))))
+    return __code_cast(norm_wrap_binds(gen.binds, __code_var(out_name)))
+  }
+
+  batch_rank = rank - 1
+  mut batch_dims: List[Nat] = []
+  loop m in 0..batch_rank {
+    push(mut batch_dims, x_dims[m])
+  }
+  inv_ty = __code_array_type(batch_dims, x_elem)
+
+  mut batch_idxs: List[str] = []
+  loop _ in 0..batch_rank {
+    bi = norm_fresh(mut gen, xc)
+    push(mut batch_idxs, bi)
+  }
+  c_name = norm_fresh(mut gen, xc)
+  mut c_idxs: List[str] = []
+  push(mut c_idxs, c_name)
+  mut x_red_idxs: List[Code[()]] = []
+  loop m in 0..batch_idxs.size {
+    push(mut x_red_idxs, __code_var(batch_idxs[m]))
+  }
+  push(mut x_red_idxs, __code_var(c_name))
+  x_bc = __code_index(__code_var(xname), x_red_idxs)
+  sq_for = __code_for(c_idxs, __code_binop("*", x_bc, x_bc))
+  mut mean_args: List[Code[()]] = []
+  push(mut mean_args, sq_for)
+  ms_code = __code_call(__code_var("mean"), mean_args)
+  mut sqrt_args: List[Code[()]] = []
+  push(mut sqrt_args, __code_binop("+", ms_code, __code_var(ename)))
+  inv_body = __code_call(__code_cast(code { rms_inv_sqrt }), sqrt_args)
+  inv_name = norm_fresh(mut gen, xc)
+  push(mut gen.binds, .typed((inv_name, inv_ty, __code_for(batch_idxs, inv_body))))
+
+  mut out_batch_idxs: List[str] = []
+  loop _ in 0..batch_rank {
+    obi = norm_fresh(mut gen, xc)
+    push(mut out_batch_idxs, obi)
+  }
+  oc_name = norm_fresh(mut gen, xc)
+  mut out_idxs: List[str] = []
+  loop m in 0..out_batch_idxs.size {
+    push(mut out_idxs, out_batch_idxs[m])
+  }
+  push(mut out_idxs, oc_name)
+
+  mut w_oc_idxs: List[Code[()]] = []
+  push(mut w_oc_idxs, __code_var(oc_name))
+  w_oc = __code_index(__code_var(wname), w_oc_idxs)
+  x_o = __code_index(__code_var(xname), norm_idx_vars(out_idxs, xc))
+  inv_o = __code_index(__code_var(inv_name), norm_idx_vars(out_batch_idxs, xc))
+  out_body = __code_binop("*", __code_binop("*", w_oc, x_o), inv_o)
+  out_name = norm_fresh(mut gen, xc)
+  push(mut gen.binds, .typed((out_name, x_ty, __code_for(out_idxs, out_body))))
+  __code_cast(norm_wrap_binds(gen.binds, __code_var(out_name)))
+}
