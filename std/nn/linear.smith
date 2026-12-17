@@ -2,7 +2,7 @@ use std.bits (bit_and, shift_right)
 use std.float (cos, ln, sqrt)
 use std.random (Key, Words, bits, split, threefry)
 
-// A fully connected linear layer `y = weight @ x + bias`.
+// A fully connected `f32` linear layer `y = weight @ x + bias`.
 pub struct Linear[i: Nat, o: Nat] {
   pub weight: [o, i]f32
   pub bias: [o]f32
@@ -10,9 +10,26 @@ pub struct Linear[i: Nat, o: Nat] {
 
 derive Vector for Linear
 
-// Applies a linear layer to a 1D input vector `y = weight @ x + bias`.
+// A fully connected `f64` linear layer `y = weight @ x + bias`.
+pub struct LinearF64[i: Nat, o: Nat] {
+  pub weight: [o, i]f64
+  pub bias: [o]f64
+}
+
+derive Vector for LinearF64
+
+// Applies an `f32` linear layer to a 1D input vector `y = weight @ x + bias`.
 impl[i: Nat, o: Nat] Call[Linear[i, o], [i]f32, [o]f32] {
   fn call(f: Linear[i, o], arg: [i]f32) -> [o]f32 {
+    w = f.weight
+    b = f.bias
+    for r { sum(for c { w[r, c] * arg[c] }) + b[r] }
+  }
+}
+
+// Applies an `f64` linear layer to a 1D input vector `y = weight @ x + bias`.
+impl[i: Nat, o: Nat] Call[LinearF64[i, o], [i]f64, [o]f64] {
+  fn call(f: LinearF64[i, o], arg: [i]f64) -> [o]f64 {
     w = f.weight
     b = f.bias
     for r { sum(for c { w[r, c] * arg[c] }) + b[r] }
@@ -27,40 +44,106 @@ fn normal_from_bits(b: u64) -> f32 {
   sqrt(-2.0 * ln(first)) * cos(6.2831855 * second)
 }
 
-// Initializes a `Linear[i, o]` layer deterministically with Kaiming normal
-// weights (`std = sqrt(2 / i)`) and zero biases.
-pub fn init[i: Pos, o: Nat](key: take Key) -> Linear[i, o] {
-  (k0, k1) = split(take key)
-  s0 = bits(take k0)
-  s1 = bits(take k1)
-  fi: f32 = float(i)
-  scale: f32 = sqrt(2.0 / fi)
-  Linear(
-    weight: for r, c {
-      ru: u64 = r % 4294967296
-      cu: u64 = c % 4294967296
-      w = threefry(Words(first: ru, second: cu), Words(first: s0, second: s1))
-      normal_from_bits(w.first) * scale
-    },
-    bias: for _ { 0.0 },
-  )
+// Box-Muller transform turning two 64-bit random words into a full-precision
+// standard normal `f64`.
+fn normal_from_words_f64(w0: u64, w1: u64) -> f64 {
+  first: f64 = float(shift_right(w0, 11) + 1) / 9007199254740992.0
+  second: f64 = float(shift_right(w1, 11)) / 9007199254740992.0
+  sqrt(-2.0 * ln(first)) * cos(6.283185307179586 * second)
 }
 
-// Initializes a `Linear[i, o]` layer deterministically with Xavier/Glorot normal
-// weights (`std = sqrt(2 / (i + o))`) and zero biases.
-pub fn init_xavier[i: Pos, o: Pos](key: take Key) -> Linear[i, o] {
-  (k0, k1) = split(take key)
-  s0 = bits(take k0)
-  s1 = bits(take k1)
-  fan: f32 = float(i + o)
-  scale: f32 = sqrt(2.0 / fan)
-  Linear(
-    weight: for r, c {
-      ru: u64 = r % 4294967296
-      cu: u64 = c % 4294967296
-      w = threefry(Words(first: ru, second: cu), Words(first: s0, second: s1))
-      normal_from_bits(w.first) * scale
-    },
-    bias: for _ { 0.0 },
-  )
+// Deterministic Kaiming and Xavier initializers for `Linear[i, o]` (`f32`) and
+// `LinearF64[i, o]` (`f64`).
+pub trait LinearInit[L] {
+  fn init_kaiming(key: take Key) -> L
+  fn init_xavier_layer(key: take Key) -> L
+}
+
+impl[i: Pos, o: Nat] LinearInit[Linear[i, o]] {
+  fn init_kaiming(key: take Key) -> Linear[i, o] {
+    (k0, k1) = split(take key)
+    s0 = bits(take k0)
+    s1 = bits(take k1)
+    fi: f32 = float(i)
+    scale: f32 = sqrt(2.0 / fi)
+    Linear(
+      weight: for r, c {
+        ru: u64 = r % 4294967296
+        cu: u64 = c % 4294967296
+        w = threefry(Words(first: ru, second: cu), Words(first: s0, second: s1))
+        normal_from_bits(w.first) * scale
+      },
+      bias: for _ { 0.0 },
+    )
+  }
+
+  fn init_xavier_layer(key: take Key) -> Linear[i, o] {
+    (k0, k1) = split(take key)
+    s0 = bits(take k0)
+    s1 = bits(take k1)
+    fan: f32 = float(i + o)
+    scale: f32 = sqrt(2.0 / fan)
+    Linear(
+      weight: for r, c {
+        ru: u64 = r % 4294967296
+        cu: u64 = c % 4294967296
+        w = threefry(Words(first: ru, second: cu), Words(first: s0, second: s1))
+        normal_from_bits(w.first) * scale
+      },
+      bias: for _ { 0.0 },
+    )
+  }
+}
+
+impl[i: Pos, o: Nat] LinearInit[LinearF64[i, o]] {
+  fn init_kaiming(key: take Key) -> LinearF64[i, o] {
+    (k0, k1) = split(take key)
+    s0 = bits(take k0)
+    s1 = bits(take k1)
+    fi: f64 = float(i)
+    scale: f64 = sqrt(2.0 / fi)
+    LinearF64(
+      weight: for r, c {
+        ru: u64 = r % 4294967296
+        cu: u64 = c % 4294967296
+        w = threefry(Words(first: ru, second: cu), Words(first: s0, second: s1))
+        normal_from_words_f64(w.first, w.second) * scale
+      },
+      bias: for _ { 0.0 },
+    )
+  }
+
+  fn init_xavier_layer(key: take Key) -> LinearF64[i, o] {
+    (k0, k1) = split(take key)
+    s0 = bits(take k0)
+    s1 = bits(take k1)
+    fan: f64 = float(i + o)
+    scale: f64 = sqrt(2.0 / fan)
+    LinearF64(
+      weight: for r, c {
+        ru: u64 = r % 4294967296
+        cu: u64 = c % 4294967296
+        w = threefry(Words(first: ru, second: cu), Words(first: s0, second: s1))
+        normal_from_words_f64(w.first, w.second) * scale
+      },
+      bias: for _ { 0.0 },
+    )
+  }
+}
+
+// Initializes a `Linear[i, o]` (`f32`) or `LinearF64[i, o]` (`f64`) layer
+// deterministically with Kaiming normal weights (`std = sqrt(2 / i)`) and zero biases.
+pub fn init[L](key: take Key) -> L
+  requires LinearInit[L]
+{
+  LinearInit[L].init_kaiming(take key)
+}
+
+// Initializes a `Linear[i, o]` (`f32`) or `LinearF64[i, o]` (`f64`) layer
+// deterministically with Xavier/Glorot normal weights (`std = sqrt(2 / (i + o))`)
+// and zero biases.
+pub fn init_xavier[L](key: take Key) -> L
+  requires LinearInit[L]
+{
+  LinearInit[L].init_xavier_layer(take key)
 }

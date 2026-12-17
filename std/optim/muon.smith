@@ -4,20 +4,20 @@ use std.list (push)
 use std.optim (zeros_like)
 
 // Stateful Muon optimizer using Newton-Schulz orthogonalized momentum for 2D
-// weight matrices and AdamW fallback for 1D/scalar parameters.
-pub struct Muon[M] {
-  pub lr: f32 = 0.02
-  pub momentum: f32 = 0.95
+// weight matrices and AdamW fallback for 1D/scalar parameters in float type `F` (`f32` or `f64`).
+pub struct Muon[M, F] {
+  pub lr: F
+  pub momentum: F
   pub nesterov: bool = true
   pub ns_steps: Nat = 5
-  pub weight_decay: f32 = 0.0
-  pub adam_lr: f32 = 0.001
-  pub beta1: f32 = 0.9
-  pub beta2: f32 = 0.999
-  pub eps: f32 = 0.00000001
+  pub weight_decay: F
+  pub adam_lr: F
+  pub beta1: F
+  pub beta2: F
+  pub eps: F
   pub step: Nat = 0
-  pub beta1_pow: f32 = 1.0
-  pub beta2_pow: f32 = 1.0
+  pub beta1_pow: F
+  pub beta2_pow: F
   pub m: M
   pub v: M
 }
@@ -66,6 +66,48 @@ fn adam_leaf_f32(
   (nm, nv, np)
 }
 
+fn adam_m_leaf_f64(m: f64, g: f64, b1: f64) -> f64 {
+  b1 * m + (1.0 - b1) * g
+}
+
+fn adam_v_leaf_f64(v: f64, g: f64, b2: f64) -> f64 {
+  b2 * v + (1.0 - b2) * g * g
+}
+
+fn adam_p_leaf_f64(
+  p: f64,
+  nm: f64,
+  nv: f64,
+  lr: f64,
+  eps: f64,
+  wd: f64,
+  bc1: f64,
+  bc2: f64,
+) -> f64 {
+  m_hat = nm / bc1
+  v_hat = nv / bc2
+  p - lr * (m_hat / (sqrt(v_hat) + eps) + wd * p)
+}
+
+fn adam_leaf_f64(
+  p: f64,
+  g: f64,
+  m: f64,
+  v: f64,
+  lr: f64,
+  b1: f64,
+  b2: f64,
+  eps: f64,
+  wd: f64,
+  bc1: f64,
+  bc2: f64,
+) -> (f64, f64, f64) {
+  nm = adam_m_leaf_f64(m, g, b1)
+  nv = adam_v_leaf_f64(v, g, b2)
+  np = adam_p_leaf_f64(p, nm, nv, lr, eps, wd, bc1, bc2)
+  (nm, nv, np)
+}
+
 
 // Compile-time binding emitted while traversing a model type.
 enum OptBind {
@@ -84,7 +126,7 @@ fn fresh_name(gen: mut OptGen, _ctx: Code[()]) -> str {
   if id < 1000000000 {
     gen.next_tmp = id + 1
   }
-  "__opt_t{id}"
+  "__muon_t{id}"
 }
 
 fn wrap_binds(binds: List[OptBind], body: Code[()]) -> Code[()] {
@@ -106,6 +148,56 @@ fn make_idx_vars(names: List[str], _ctx: Code[()]) -> List[Code[()]] {
     push(mut idxs, __code_var(names[k]))
   }
   idxs
+}
+
+fn is_float_kind(kind: str) -> bool {
+  kind == "f32" or kind == "f64"
+}
+
+fn detect_float_kind(ty: str, _ctx: Code[()], fuel: Nat) -> str
+  decreases fuel
+{
+  if fuel == 0 {
+    return ""
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" or kind == "f64" {
+    return kind
+  }
+  if kind == "array" or kind == "matrix" {
+    return detect_float_kind(__code_type_elem(ty), _ctx, fuel - 1)
+  }
+  if kind == "struct" or kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut found = ""
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      fk = detect_float_kind(fty, _ctx, fuel - 1)
+      if fk == "mixed" {
+        return "mixed"
+      }
+      if fk != "" {
+        if found == "" {
+          found = fk
+        } else if found != fk {
+          return "mixed"
+        }
+      }
+    }
+    return found
+  }
+  ""
+}
+
+fn coerce_float_code(c: Code[()], target_kind: str, label: str) -> Code[()] {
+  ck = __code_type_kind(__code_type(c))
+  if ck == target_kind {
+    return c
+  }
+  if __code_kind(c) == "literal" {
+    return __code_lit_float(__code_label(c))
+  }
+  __code_error(label)
 }
 
 
@@ -180,6 +272,45 @@ fn muon_param_leaf_f32(p: f32, orth: f32, lr: f32, rms_scale: f32, wd: f32) -> f
   p - lr * rms_scale * orth - lr * wd * p
 }
 
+fn muon_mom_leaf_f64(m: f64, g: f64, momentum: f64) -> f64 {
+  momentum * m + g
+}
+
+fn muon_lookahead_leaf_f64(g: f64, nm: f64, momentum: f64, nesterov: bool) -> f64 {
+  if nesterov { g + momentum * nm } else { nm }
+}
+
+fn muon_sq_leaf_f64(x: f64) -> f64 {
+  x * x
+}
+
+fn muon_inv_norm_f64(frob_sq: f64) -> f64 {
+  1.0 / (sqrt(frob_sq) + 0.0000001)
+}
+
+fn muon_mul_f64(a: f64, b: f64) -> f64 {
+  a * b
+}
+
+fn muon_ns_b_leaf_f64(a_ij: f64, a_sq_ij: f64) -> f64 {
+  -4.7750 * a_ij + 2.0315 * a_sq_ij
+}
+
+fn muon_ns_x_leaf_f64(x_ij: f64, bx_ij: f64) -> f64 {
+  3.4445 * x_ij + bx_ij
+}
+
+fn muon_rms_scale_f64(rows: Nat, cols: Nat) -> f64 {
+  r: f64 = float(rows)
+  c: f64 = float(cols)
+  ratio: f64 = r / c
+  sqrt(if ratio > 1.0 { ratio } else { 1.0 })
+}
+
+fn muon_param_leaf_f64(p: f64, orth: f64, lr: f64, rms_scale: f64, wd: f64) -> f64 {
+  p - lr * rms_scale * orth - lr * wd * p
+}
+
 fn fresh_ns_name(gen: mut OptGen, salt: Nat, _ctx: Code[()]) -> str {
   id = gen.next_tmp
   if id < 1000000000 {
@@ -188,21 +319,26 @@ fn fresh_ns_name(gen: mut OptGen, salt: Nat, _ctx: Code[()]) -> str {
   "__opt_ns_{salt}_{id}"
 }
 
-// One quintic Newton-Schulz iteration on a working matrix `[small, large]f32`,
-// expanded via `Code[M]` so `muon_ns_loop` runs an arbitrary number of steps at
-// runtime without size-parameter re-checking and stays GPU-compatible.
+// One quintic Newton-Schulz iteration on a working matrix `[small, large]T`
+// (`T` in `f32`, `f64`), expanded via `Code[M]` so the runtime loop runs an
+// arbitrary number of steps and stays GPU-compatible.
 fn muon_ns_iter[M](x: Code[M], salt: Nat) -> Code[M] {
   xc = __code_cast(x)
   ty = __code_type(xc)
   dims = __code_type_dims(ty)
-  if dims.size != 2 {
-    return __code_cast(__code_error("`muon_ns_iter` requires a 2D `[r, c]f32` matrix"))
+  elem_ty = __code_type_elem(ty)
+  ek = __code_type_kind(elem_ty)
+  if dims.size != 2 or not is_float_kind(ek) {
+    return __code_cast(__code_error("`muon_ns_iter` requires a 2D `[r, c]f32` or `[r, c]f64` matrix"))
   }
+  mul_fn = if ek == "f64" { __code_cast(code { muon_mul_f64 }) } else { __code_cast(code { muon_mul_f32 }) }
+  ns_b_fn = if ek == "f64" { __code_cast(code { muon_ns_b_leaf_f64 }) } else { __code_cast(code { muon_ns_b_leaf_f32 }) }
+  ns_x_fn = if ek == "f64" { __code_cast(code { muon_ns_x_leaf_f64 }) } else { __code_cast(code { muon_ns_x_leaf_f32 }) }
   small = dims[0]
   mut sq_dims: List[Nat] = []
   push(mut sq_dims, small)
   push(mut sq_dims, small)
-  sq_ty = __code_array_type(sq_dims, "f32")
+  sq_ty = __code_array_type(sq_dims, ek)
 
   mut gen = OptGen(next_tmp: 0, binds: [])
   x_name = fresh_ns_name(mut gen, salt, xc)
@@ -228,7 +364,7 @@ fn muon_ns_iter[M](x: Code[M], salt: Nat) -> Code[M] {
   push(mut amul_args, __code_index(x_ref, ax1))
   push(mut amul_args, __code_index(x_ref, ax2))
   mut asum_args: List[Code[()]] = []
-  push(mut asum_args, __code_for(a_inner, __code_call(__code_cast(code { muon_mul_f32 }), amul_args)))
+  push(mut asum_args, __code_for(a_inner, __code_call(mul_fn, amul_args)))
   a_name = fresh_ns_name(mut gen, salt, xc)
   push(mut gen.binds, .typed((a_name, sq_ty, __code_for(a_outer, __code_call(__code_var("sum"), asum_args)))))
   a_ref = __code_var(a_name)
@@ -252,7 +388,7 @@ fn muon_ns_iter[M](x: Code[M], salt: Nat) -> Code[M] {
   push(mut smul_args, __code_index(a_ref, sa1))
   push(mut smul_args, __code_index(a_ref, sa2))
   mut ssum_args: List[Code[()]] = []
-  push(mut ssum_args, __code_for(s_inner, __code_call(__code_cast(code { muon_mul_f32 }), smul_args)))
+  push(mut ssum_args, __code_for(s_inner, __code_call(mul_fn, smul_args)))
   asq_name = fresh_ns_name(mut gen, salt, xc)
   push(mut gen.binds, .typed((asq_name, sq_ty, __code_for(s_outer, __code_call(__code_var("sum"), ssum_args)))))
   asq_ref = __code_var(asq_name)
@@ -267,7 +403,7 @@ fn muon_ns_iter[M](x: Code[M], salt: Nat) -> Code[M] {
   push(mut b_args, __code_index(a_ref, make_idx_vars(b_idx, a_ref)))
   push(mut b_args, __code_index(asq_ref, make_idx_vars(b_idx, asq_ref)))
   b_name = fresh_ns_name(mut gen, salt, xc)
-  push(mut gen.binds, .typed((b_name, sq_ty, __code_for(b_idx, __code_call(__code_cast(code { muon_ns_b_leaf_f32 }), b_args)))))
+  push(mut gen.binds, .typed((b_name, sq_ty, __code_for(b_idx, __code_call(ns_b_fn, b_args)))))
   b_ref = __code_var(b_name)
 
   // next_x[i, j] = 3.4445 * x[i, j] + sum_k b_mat[i, k] * x[k, j]
@@ -289,7 +425,7 @@ fn muon_ns_iter[M](x: Code[M], salt: Nat) -> Code[M] {
   push(mut bxmul_args, __code_index(b_ref, bx1))
   push(mut bxmul_args, __code_index(x_ref, bx2))
   mut bxsum_args: List[Code[()]] = []
-  push(mut bxsum_args, __code_for(x_inner, __code_call(__code_cast(code { muon_mul_f32 }), bxmul_args)))
+  push(mut bxsum_args, __code_for(x_inner, __code_call(mul_fn, bxmul_args)))
   bx_sum = __code_call(__code_var("sum"), bxsum_args)
   mut xcur_idx: List[Code[()]] = []
   push(mut xcur_idx, __code_var(xi))
@@ -298,44 +434,116 @@ fn muon_ns_iter[M](x: Code[M], salt: Nat) -> Code[M] {
   push(mut nx_args, __code_index(x_ref, xcur_idx))
   push(mut nx_args, bx_sum)
   nx_name = fresh_ns_name(mut gen, salt, xc)
-  push(mut gen.binds, .typed((nx_name, ty, __code_for(x_outer, __code_call(__code_cast(code { muon_ns_x_leaf_f32 }), nx_args)))))
+  push(mut gen.binds, .typed((nx_name, ty, __code_for(x_outer, __code_call(ns_x_fn, nx_args)))))
   __code_cast(wrap_binds(gen.binds, __code_var(nx_name)))
 }
 
 
-// Initializes a stateful `Muon[M]` optimizer with zero moments and step count 0.
-pub fn init[M](
+// Initializes a stateful `Muon[M, F]` optimizer with zero moments and step count 0.
+pub fn init[M, F, Lr, Mom, Wd, Alr, B1, B2, Eps](
   model: Code[M],
-  lr: Code[f32] = code { 0.02 },
-  momentum: Code[f32] = code { 0.95 },
-  weight_decay: Code[f32] = code { 0.0 };
+  lr: Code[Lr] = __code_cast(__code_lit_float("0.02")),
+  momentum: Code[Mom] = __code_cast(__code_lit_float("0.95")),
+  weight_decay: Code[Wd] = __code_cast(__code_lit_float("0.0"));
   nesterov: Code[bool] = code { true },
   ns_steps: Code[Nat] = code { 5 },
-  adam_lr: Code[f32] = code { 0.001 },
-  beta1: Code[f32] = code { 0.9 },
-  beta2: Code[f32] = code { 0.999 },
-  eps: Code[f32] = code { 0.00000001 },
-) -> Code[Muon[M]] {
+  adam_lr: Code[Alr] = __code_cast(__code_lit_float("0.001")),
+  beta1: Code[B1] = __code_cast(__code_lit_float("0.9")),
+  beta2: Code[B2] = __code_cast(__code_lit_float("0.999")),
+  eps: Code[Eps] = __code_cast(__code_lit_float("0.00000001")),
+) -> Code[Muon[M, F]] {
+  mc = __code_cast(model)
+  lrc = __code_cast(lr)
+  momc = __code_cast(momentum)
+  wdc = __code_cast(weight_decay)
+  alrc = __code_cast(adam_lr)
+  b1c = __code_cast(beta1)
+  b2c = __code_cast(beta2)
+  epsc = __code_cast(eps)
+  ty = __code_type(mc)
+  fk = detect_float_kind(ty, mc, 64)
+  if fk == "mixed" {
+    return __code_cast(__code_error("`muon.init` requires all model float parameters to have the same float type (`f32` or `f64`)"))
+  }
+  target_f = if fk == "" { "f32" } else { fk }
+  lr_coerced = coerce_float_code(lrc, target_f, "`muon.init`: `lr` must match model's float type")
+  mom_coerced = coerce_float_code(momc, target_f, "`muon.init`: `momentum` must match model's float type")
+  wd_coerced = coerce_float_code(wdc, target_f, "`muon.init`: `weight_decay` must match model's float type")
+  alr_coerced = coerce_float_code(alrc, target_f, "`muon.init`: `adam_lr` must match model's float type")
+  b1_coerced = coerce_float_code(b1c, target_f, "`muon.init`: `beta1` must match model's float type")
+  b2_coerced = coerce_float_code(b2c, target_f, "`muon.init`: `beta2` must match model's float type")
+  eps_coerced = coerce_float_code(epsc, target_f, "`muon.init`: `eps` must match model's float type")
   m0: Code[M] = zeros_like(model)
   v0: Code[M] = zeros_like(model)
-  code {
+  mut gen = OptGen(next_tmp: 0, binds: [])
+  lr_name = fresh_name(mut gen, lrc)
+  mom_name = fresh_name(mut gen, momc)
+  wd_name = fresh_name(mut gen, wdc)
+  alr_name = fresh_name(mut gen, alrc)
+  b1_name = fresh_name(mut gen, b1c)
+  b2_name = fresh_name(mut gen, b2c)
+  eps_name = fresh_name(mut gen, epsc)
+  push(mut gen.binds, .typed((lr_name, target_f, lr_coerced)))
+  push(mut gen.binds, .typed((mom_name, target_f, mom_coerced)))
+  push(mut gen.binds, .typed((wd_name, target_f, wd_coerced)))
+  push(mut gen.binds, .typed((alr_name, target_f, alr_coerced)))
+  push(mut gen.binds, .typed((b1_name, target_f, b1_coerced)))
+  push(mut gen.binds, .typed((b2_name, target_f, b2_coerced)))
+  push(mut gen.binds, .typed((eps_name, target_f, eps_coerced)))
+  if target_f == "f64" {
+    lr_t: Code[f64] = __code_cast(__code_var(lr_name))
+    mom_t: Code[f64] = __code_cast(__code_var(mom_name))
+    wd_t: Code[f64] = __code_cast(__code_var(wd_name))
+    alr_t: Code[f64] = __code_cast(__code_var(alr_name))
+    b1_t: Code[f64] = __code_cast(__code_var(b1_name))
+    b2_t: Code[f64] = __code_cast(__code_var(b2_name))
+    eps_t: Code[f64] = __code_cast(__code_var(eps_name))
+    out_code = __code_cast(code {
+      Muon(
+        lr: run(lr_t),
+        momentum: run(mom_t),
+        nesterov: run(nesterov),
+        ns_steps: run(ns_steps),
+        weight_decay: run(wd_t),
+        adam_lr: run(alr_t),
+        beta1: run(b1_t),
+        beta2: run(b2_t),
+        eps: run(eps_t),
+        step: 0,
+        beta1_pow: 1.0,
+        beta2_pow: 1.0,
+        m: run(m0),
+        v: run(v0),
+      )
+    })
+    return __code_cast(wrap_binds(gen.binds, out_code))
+  }
+  lr_t: Code[f32] = __code_cast(__code_var(lr_name))
+  mom_t: Code[f32] = __code_cast(__code_var(mom_name))
+  wd_t: Code[f32] = __code_cast(__code_var(wd_name))
+  alr_t: Code[f32] = __code_cast(__code_var(alr_name))
+  b1_t: Code[f32] = __code_cast(__code_var(b1_name))
+  b2_t: Code[f32] = __code_cast(__code_var(b2_name))
+  eps_t: Code[f32] = __code_cast(__code_var(eps_name))
+  out_code = __code_cast(code {
     Muon(
-      lr: run(lr),
-      momentum: run(momentum),
+      lr: run(lr_t),
+      momentum: run(mom_t),
       nesterov: run(nesterov),
       ns_steps: run(ns_steps),
-      weight_decay: run(weight_decay),
-      adam_lr: run(adam_lr),
-      beta1: run(beta1),
-      beta2: run(beta2),
-      eps: run(eps),
+      weight_decay: run(wd_t),
+      adam_lr: run(alr_t),
+      beta1: run(b1_t),
+      beta2: run(b2_t),
+      eps: run(eps_t),
       step: 0,
       beta1_pow: 1.0,
       beta2_pow: 1.0,
       m: run(m0),
       v: run(v0),
     )
-  }
+  })
+  __code_cast(wrap_binds(gen.binds, out_code))
 }
 
 fn build_muon_update_ty(
@@ -365,7 +573,7 @@ fn build_muon_update_ty(
     return (err, err, err)
   }
   kind = __code_type_kind(ty)
-  if kind == "f32" {
+  if kind == "f32" or kind == "f64" {
     mut args: List[Code[()]] = []
     push(mut args, p)
     push(mut args, g)
@@ -378,7 +586,8 @@ fn build_muon_update_ty(
     push(mut args, wd)
     push(mut args, bc1)
     push(mut args, bc2)
-    call_code = __code_call(__code_cast(code { adam_leaf_f32 }), args)
+    leaf_fn = if kind == "f64" { __code_cast(code { adam_leaf_f64 }) } else { __code_cast(code { adam_leaf_f32 }) }
+    call_code = __code_call(leaf_fn, args)
     mn = fresh_name(mut gen, p)
     vn = fresh_name(mut gen, p)
     pn = fresh_name(mut gen, p)
@@ -396,7 +605,11 @@ fn build_muon_update_ty(
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
     if dims.size == 1 {
-      if __code_type_kind(elem_ty) == "f32" {
+      ek = __code_type_kind(elem_ty)
+      if is_float_kind(ek) {
+        m_fn = if ek == "f64" { __code_cast(code { adam_m_leaf_f64 }) } else { __code_cast(code { adam_m_leaf_f32 }) }
+        v_fn = if ek == "f64" { __code_cast(code { adam_v_leaf_f64 }) } else { __code_cast(code { adam_v_leaf_f32 }) }
+        p_fn = if ek == "f64" { __code_cast(code { adam_p_leaf_f64 }) } else { __code_cast(code { adam_p_leaf_f32 }) }
         mut m_idx: List[str] = []
         mi0 = fresh_name(mut gen, p)
         push(mut m_idx, mi0)
@@ -404,7 +617,7 @@ fn build_muon_update_ty(
         push(mut m_args, __code_index(m, make_idx_vars(m_idx, m)))
         push(mut m_args, __code_index(g, make_idx_vars(m_idx, g)))
         push(mut m_args, b1)
-        m_body = __code_call(__code_cast(code { adam_m_leaf_f32 }), m_args)
+        m_body = __code_call(m_fn, m_args)
         nm_name = fresh_name(mut gen, p)
         push(mut gen.binds, .typed((nm_name, ty, __code_for(m_idx, m_body))))
         nm_ref = __code_var(nm_name)
@@ -416,7 +629,7 @@ fn build_muon_update_ty(
         push(mut v_args, __code_index(v, make_idx_vars(v_idx, v)))
         push(mut v_args, __code_index(g, make_idx_vars(v_idx, g)))
         push(mut v_args, b2)
-        v_body = __code_call(__code_cast(code { adam_v_leaf_f32 }), v_args)
+        v_body = __code_call(v_fn, v_args)
         nv_name = fresh_name(mut gen, p)
         push(mut gen.binds, .typed((nv_name, ty, __code_for(v_idx, v_body))))
         nv_ref = __code_var(nv_name)
@@ -433,7 +646,7 @@ fn build_muon_update_ty(
         push(mut p_args, wd)
         push(mut p_args, bc1)
         push(mut p_args, bc2)
-        p_body = __code_call(__code_cast(code { adam_p_leaf_f32 }), p_args)
+        p_body = __code_call(p_fn, p_args)
         np_name = fresh_name(mut gen, p)
         push(mut gen.binds, .typed((np_name, ty, __code_for(p_idx, p_body))))
         return (nm_ref, nv_ref, __code_var(np_name))
@@ -482,7 +695,15 @@ fn build_muon_update_ty(
   if kind == "matrix" {
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
-    if dims.size == 2 and __code_type_kind(elem_ty) == "f32" and dims[0] > 0 and dims[1] > 0 {
+    ek = __code_type_kind(elem_ty)
+    if dims.size == 2 and is_float_kind(ek) and dims[0] > 0 and dims[1] > 0 {
+      mom_fn = if ek == "f64" { __code_cast(code { muon_mom_leaf_f64 }) } else { __code_cast(code { muon_mom_leaf_f32 }) }
+      look_fn = if ek == "f64" { __code_cast(code { muon_lookahead_leaf_f64 }) } else { __code_cast(code { muon_lookahead_leaf_f32 }) }
+      sq_fn = if ek == "f64" { __code_cast(code { muon_sq_leaf_f64 }) } else { __code_cast(code { muon_sq_leaf_f32 }) }
+      inv_fn = if ek == "f64" { __code_cast(code { muon_inv_norm_f64 }) } else { __code_cast(code { muon_inv_norm_f32 }) }
+      mul_fn = if ek == "f64" { __code_cast(code { muon_mul_f64 }) } else { __code_cast(code { muon_mul_f32 }) }
+      rms_fn = if ek == "f64" { __code_cast(code { muon_rms_scale_f64 }) } else { __code_cast(code { muon_rms_scale_f32 }) }
+      param_fn = if ek == "f64" { __code_cast(code { muon_param_leaf_f64 }) } else { __code_cast(code { muon_param_leaf_f32 }) }
       rows = dims[0]
       cols = dims[1]
       transposed = rows > cols
@@ -491,7 +712,7 @@ fn build_muon_update_ty(
       mut work_dims: List[Nat] = []
       push(mut work_dims, small)
       push(mut work_dims, large)
-      work_ty = __code_array_type(work_dims, "f32")
+      work_ty = __code_array_type(work_dims, ek)
 
       // 1. Momentum buffer: nm = momentum * m + g
       mut nm_idx: List[str] = []
@@ -503,7 +724,7 @@ fn build_muon_update_ty(
       push(mut nm_args, __code_index(m, make_idx_vars(nm_idx, m)))
       push(mut nm_args, __code_index(g, make_idx_vars(nm_idx, g)))
       push(mut nm_args, momentum)
-      nm_body = __code_call(__code_cast(code { muon_mom_leaf_f32 }), nm_args)
+      nm_body = __code_call(mom_fn, nm_args)
       nm_name = fresh_name(mut gen, p)
       push(mut gen.binds, .typed((nm_name, ty, __code_for(nm_idx, nm_body))))
       nm_ref = __code_var(nm_name)
@@ -519,7 +740,7 @@ fn build_muon_update_ty(
       push(mut u_args, __code_index(nm_ref, make_idx_vars(u_idx, nm_ref)))
       push(mut u_args, momentum)
       push(mut u_args, nesterov)
-      u_body = __code_call(__code_cast(code { muon_lookahead_leaf_f32 }), u_args)
+      u_body = __code_call(look_fn, u_args)
       u_name = fresh_name(mut gen, p)
       push(mut gen.binds, .typed((u_name, ty, __code_for(u_idx, u_body))))
       u_ref = __code_var(u_name)
@@ -532,17 +753,17 @@ fn build_muon_update_ty(
       push(mut sq_idx, sq_c)
       mut sq_args: List[Code[()]] = []
       push(mut sq_args, __code_index(u_ref, make_idx_vars(sq_idx, u_ref)))
-      sq_for = __code_for(sq_idx, __code_call(__code_cast(code { muon_sq_leaf_f32 }), sq_args))
+      sq_for = __code_for(sq_idx, __code_call(sq_fn, sq_args))
       mut frob_args: List[Code[()]] = []
       push(mut frob_args, sq_for)
       frob_sum = __code_call(__code_var("sum"), frob_args)
       mut inv_args: List[Code[()]] = []
       push(mut inv_args, frob_sum)
       inv_name = fresh_name(mut gen, p)
-      push(mut gen.binds, .typed((inv_name, "f32", __code_call(__code_cast(code { muon_inv_norm_f32 }), inv_args))))
+      push(mut gen.binds, .typed((inv_name, ek, __code_call(inv_fn, inv_args))))
       inv_ref = __code_var(inv_name)
 
-      // 4. Normalized working matrix [small, large]f32 (transposed if rows > cols)
+      // 4. Normalized working matrix [small, large]T (transposed if rows > cols)
       mut x0_idx: List[str] = []
       x0_r = fresh_name(mut gen, p)
       x0_c = fresh_name(mut gen, p)
@@ -559,7 +780,7 @@ fn build_muon_update_ty(
       mut x0_args: List[Code[()]] = []
       push(mut x0_args, __code_index(u_ref, x0_read))
       push(mut x0_args, inv_ref)
-      x0_body = __code_call(__code_cast(code { muon_mul_f32 }), x0_args)
+      x0_body = __code_call(mul_fn, x0_args)
       x0_name = fresh_name(mut gen, p)
       push(mut gen.binds, .typed((x0_name, work_ty, __code_for(x0_idx, x0_body))))
       x0_ref = __code_var(x0_name)
@@ -589,7 +810,7 @@ fn build_muon_update_ty(
       push(mut rms_args, __code_lit_int(rows))
       push(mut rms_args, __code_lit_int(cols))
       rms_name = fresh_name(mut gen, p)
-      push(mut gen.binds, .typed((rms_name, "f32", __code_call(__code_cast(code { muon_rms_scale_f32 }), rms_args))))
+      push(mut gen.binds, .typed((rms_name, ek, __code_call(rms_fn, rms_args))))
       rms_ref = __code_var(rms_name)
 
       mut p_idx: List[str] = []
@@ -611,12 +832,15 @@ fn build_muon_update_ty(
       push(mut p_args, lr)
       push(mut p_args, rms_ref)
       push(mut p_args, wd)
-      p_body = __code_call(__code_cast(code { muon_param_leaf_f32 }), p_args)
+      p_body = __code_call(param_fn, p_args)
       np_name = fresh_name(mut gen, p)
       push(mut gen.binds, .typed((np_name, ty, __code_for(p_idx, p_body))))
       return (nm_ref, v, __code_var(np_name))
     }
-    if dims.size >= 2 and __code_type_kind(elem_ty) == "f32" {
+    if dims.size >= 2 and is_float_kind(ek) {
+      m_fn = if ek == "f64" { __code_cast(code { adam_m_leaf_f64 }) } else { __code_cast(code { adam_m_leaf_f32 }) }
+      v_fn = if ek == "f64" { __code_cast(code { adam_v_leaf_f64 }) } else { __code_cast(code { adam_v_leaf_f32 }) }
+      p_fn = if ek == "f64" { __code_cast(code { adam_p_leaf_f64 }) } else { __code_cast(code { adam_p_leaf_f32 }) }
       mut m_idx: List[str] = []
       loop _ in 0..dims.size {
         mi = fresh_name(mut gen, p)
@@ -626,7 +850,7 @@ fn build_muon_update_ty(
       push(mut m_args, __code_index(m, make_idx_vars(m_idx, m)))
       push(mut m_args, __code_index(g, make_idx_vars(m_idx, g)))
       push(mut m_args, b1)
-      m_body = __code_call(__code_cast(code { adam_m_leaf_f32 }), m_args)
+      m_body = __code_call(m_fn, m_args)
       nm_name = fresh_name(mut gen, p)
       push(mut gen.binds, .typed((nm_name, ty, __code_for(m_idx, m_body))))
       nm_ref = __code_var(nm_name)
@@ -640,7 +864,7 @@ fn build_muon_update_ty(
       push(mut v_args, __code_index(v, make_idx_vars(v_idx, v)))
       push(mut v_args, __code_index(g, make_idx_vars(v_idx, g)))
       push(mut v_args, b2)
-      v_body = __code_call(__code_cast(code { adam_v_leaf_f32 }), v_args)
+      v_body = __code_call(v_fn, v_args)
       nv_name = fresh_name(mut gen, p)
       push(mut gen.binds, .typed((nv_name, ty, __code_for(v_idx, v_body))))
       nv_ref = __code_var(nv_name)
@@ -659,7 +883,7 @@ fn build_muon_update_ty(
       push(mut p_args, wd)
       push(mut p_args, bc1)
       push(mut p_args, bc2)
-      p_body = __code_call(__code_cast(code { adam_p_leaf_f32 }), p_args)
+      p_body = __code_call(p_fn, p_args)
       np_name = fresh_name(mut gen, p)
       push(mut gen.binds, .typed((np_name, ty, __code_for(p_idx, p_body))))
       return (nm_ref, nv_ref, __code_var(np_name))
@@ -824,18 +1048,18 @@ fn build_muon_update_ty(
     }
     return (__code_tuple(melems), __code_tuple(velems), __code_tuple(pelems))
   }
-  err = __code_error("`muon.step` supports `f32` scalars, fixed-size arrays, tuples, and structs")
+  err = __code_error("`muon.step` supports `f32` and `f64` scalars, fixed-size arrays, tuples, and structs")
   (err, err, err)
 }
 
-// Performs one stateful Muon step: 2D `[M, N]f32` weight matrices use
+// Performs one stateful Muon step: 2D `[M, N]F` weight matrices use
 // Newton-Schulz orthogonalized momentum with RMS aspect-ratio scaling and
 // decoupled weight decay; 1D/scalar/other float parameters fall back to AdamW.
-pub fn step[M](
-  opt: Code[Muon[M]],
+pub fn step[M, F](
+  opt: Code[Muon[M, F]],
   model: Code[M],
   grad: Code[M],
-) -> Code[(Muon[M], M)] {
+) -> Code[(Muon[M, F], M)] {
   oc = __code_cast(opt)
   mc = __code_cast(model)
   gc = __code_cast(grad)
@@ -889,18 +1113,18 @@ pub fn step[M](
     64,
   )
   (new_m, new_v, new_p) = triple
-  lr_t: Code[f32] = __code_cast(lr_ref)
-  mom_t: Code[f32] = __code_cast(mom_ref)
+  lr_t: Code[F] = __code_cast(lr_ref)
+  mom_t: Code[F] = __code_cast(mom_ref)
   nest_t: Code[bool] = __code_cast(nest_ref)
   ns_t: Code[Nat] = __code_cast(ns_ref)
-  wd_t: Code[f32] = __code_cast(wd_ref)
-  alr_t: Code[f32] = __code_cast(alr_ref)
-  b1_t: Code[f32] = __code_cast(b1_ref)
-  b2_t: Code[f32] = __code_cast(b2_ref)
-  eps_t: Code[f32] = __code_cast(eps_ref)
+  wd_t: Code[F] = __code_cast(wd_ref)
+  alr_t: Code[F] = __code_cast(alr_ref)
+  b1_t: Code[F] = __code_cast(b1_ref)
+  b2_t: Code[F] = __code_cast(b2_ref)
+  eps_t: Code[F] = __code_cast(eps_ref)
   step_t: Code[Nat] = __code_cast(step_ref)
-  b1p_t: Code[f32] = __code_cast(__code_var(b1p_name))
-  b2p_t: Code[f32] = __code_cast(__code_var(b2p_name))
+  b1p_t: Code[F] = __code_cast(__code_var(b1p_name))
+  b2p_t: Code[F] = __code_cast(__code_var(b2p_name))
   nm_t: Code[M] = __code_cast(new_m)
   nv_t: Code[M] = __code_cast(new_v)
   np_t: Code[M] = __code_cast(new_p)

@@ -66,6 +66,14 @@ pub const ONCE: &[Test] = &[
         "optim_keyword_defaults_and_runtime_f32_hyperparameters",
         optim_keyword_defaults_and_runtime_f32_hyperparameters,
     ),
+    (
+        "nn_f64_mse_linear_norms_ema_patchify_and_autodiff",
+        nn_f64_mse_linear_norms_ema_patchify_and_autodiff,
+    ),
+    (
+        "optim_f64_sgd_adam_muon_and_autodiff",
+        optim_f64_sgd_adam_muon_and_autodiff,
+    ),
 ];
 
 fn eval_output(source: &str) -> String {
@@ -300,7 +308,7 @@ fn main() <Console, Alloc> {
   print("{m1.n.gain[0]}")
 
   // Stateful SGD with momentum=0.9, weight_decay=0.1
-  opt_s0: Sgd[TinyModel] = init_sgd(m, 0.1, 0.9, 0.1)
+  opt_s0: Sgd[TinyModel, f32] = init_sgd(m, 0.1, 0.9, 0.1)
   (opt_s1, ms1) = sgd_update(opt_s0, m, g)
   // eff_g for weight[0,0] = -1.0 + 0.1 * 2.0 = -0.8
   // v1 = -0.8, p1 = 2.0 - 0.1 * (-0.8) = 2.08
@@ -308,7 +316,7 @@ fn main() <Console, Alloc> {
   print("{ms1.l.weight[0, 0]}")
 
   // Stateful Adam with weight_decay=0.01 (AdamW)
-  opt_a0: Adam[TinyModel] = init_adam(m, 0.1, 0.9, 0.999, 0.00000001, 0.01)
+  opt_a0: Adam[TinyModel, f32] = init_adam(m, 0.1, 0.9, 0.999, 0.00000001, 0.01)
   (opt_a1, ma1) = adam_update(opt_a0, m, g)
   // Step 1 with g = -1.0: m_hat = -1.0, v_hat = 1.0, step_dir ≈ -1.0,
   // decoupled wd = 0.01 * 2.0 = 0.02 => new_p ≈ 2.0 - 0.1 * (-1.0 + 0.02) = 2.098
@@ -876,10 +884,10 @@ struct NestedModel {
 }
 
 fn step_nested(
-  opt: muon.Muon[NestedModel],
+  opt: muon.Muon[NestedModel, f32],
   m: NestedModel,
   g: NestedModel,
-) -> (muon.Muon[NestedModel], NestedModel) {
+) -> (muon.Muon[NestedModel, f32], NestedModel) {
   muon.step(opt, m, g)
 }
 
@@ -906,7 +914,7 @@ fn main() <Console, Alloc> {
   )
 
   // Step 1 with weight_decay=0.01, lr=0.05, momentum=0.9, adam_lr=0.1
-  opt0: muon.Muon[NestedModel] = muon.init(m, 0.05, 0.9, 0.01, adam_lr: 0.1)
+  opt0: muon.Muon[NestedModel, f32] = muon.init(m, 0.05, 0.9, 0.01, adam_lr: 0.1)
   (opt1, m1) = step_nested(opt0, m, g)
 
   // Reference 2D updates using newton_schulz directly
@@ -998,7 +1006,7 @@ fn xor_loss(m: XorMlp) -> f32 {
   (l0 + l1 + l2 + l3) / 4.0
 }
 
-fn xor_muon_step(opt: muon.Muon[XorMlp], m: XorMlp) -> (muon.Muon[XorMlp], XorMlp) {
+fn xor_muon_step(opt: muon.Muon[XorMlp, f32], m: XorMlp) -> (muon.Muon[XorMlp, f32], XorMlp) {
   (_, g) = value_and_grad(m) { net -> xor_loss(net) }
   muon.step(opt, m, g)
 }
@@ -1395,3 +1403,184 @@ fn main() <Console, Alloc> {
     assert_close(f(6), 1.0, 0.0, "muon.step count");
     assert_eq!(lines[7], "true", "muon.step moved weight");
 }
+
+fn nn_f64_mse_linear_norms_ema_patchify_and_autodiff() {
+    let source = r#"use std.autodiff (value_and_grad)
+use std.console (Console, print)
+use std.nn (ema_update, l1_norm, l2_norm, mse, patchify, rms_norm, unpatchify)
+use std.nn.linear
+use std.nn.linear (LinearF64)
+use std.random (seeded, split)
+
+fn main() <Console, Alloc> {
+  // 1. mse in f64 beyond f32 precision (~7 digits):
+  // diffs = [1e-9, -3e-9] => mse = (1e-18 + 9e-18) / 2 = 5e-18 (f32 would give 0.0)
+  p64: [2]f64 = [1.000000001, 1.999999997]
+  t64: [2]f64 = [1.0, 2.0]
+  l64 = mse(p64, t64)
+  print("{l64 * 1000000000000000000.0}")
+
+  // 2D mse in f64 and 1D mse in f32
+  p2d: [2, 2]f64 = [[1.0, 2.0], [3.0, 4.0]]
+  t2d: [2, 2]f64 = [[1.0, 1.0], [3.0, 2.0]]
+  print("{mse(p2d, t2d)}")
+  p32: [2]f32 = [1.0, 3.0]
+  t32: [2]f32 = [2.0, 1.0]
+  print("{mse(p32, t32)}")
+
+  // 2. Autodiff through mse in f64 + comparisons on Code[F] result
+  (loss_ad, g_p) = value_and_grad(p64) { x -> mse(x, t64) }
+  print("{loss_ad > 0.0 and g_p[0] == g_p[0]}")
+  print("{g_p[0] * 1000000000.0}")
+  print("{g_p[1] * 1000000000.0}")
+
+  // 3. LinearF64 init, init_xavier, Call, and autodiff with mse
+  (k1, k2) = split(seeded(7))
+  w_k: linear.LinearF64[2, 2] = linear.init(take k1)
+  w_x: linear.LinearF64[2, 2] = linear.init_xavier(take k2)
+  print("{w_k.bias[0] == 0.0 and w_x.bias[1] == 0.0 and w_k.weight[0, 0] != w_x.weight[0, 0]}")
+
+  l_fixed: LinearF64[2, 2] = LinearF64(
+    weight: [[2.0, -1.0], [0.5, 3.0]],
+    bias: [0.25, -0.5],
+  )
+  x_in: [2]f64 = [1.0, 2.0]
+  y_out = l_fixed(x_in)
+  print("{y_out[0]}")
+  print("{y_out[1]}")
+  (_, g_lin) = value_and_grad(l_fixed) { layer -> mse(layer(x_in), [1.0, 2.0]) }
+  print("{g_lin.bias[0]}")
+  print("{g_lin.weight[0, 1]}")
+
+  // 4. Functional norms, rms_norm, ema_update, patchify/unpatchify in f64
+  v64: [2]f64 = [3.0, -4.0]
+  print("{l2_norm(v64)}")
+  print("{l1_norm(v64)}")
+  rn = rms_norm(v64, eps: 0.0)
+  print("{rn[0]}")
+  t_ema: [2]f64 = [10.0, 20.0]
+  o_ema: [2]f64 = [0.0, 10.0]
+  e_out = ema_update(t_ema, o_ema, 0.9)
+  print("{e_out[0]}")
+  img: [2, 2, 1]f64 = [[[1.0], [2.0]], [[3.0], [4.0]]]
+  patches: [1, 4]f64 = patchify(img, 2)
+  recon: [2, 2, 1]f64 = unpatchify(patches, 2)
+  print("{recon[1, 1, 0]}")
+}
+"#;
+    let out = eval_output(source);
+    let lines: Vec<&str> = out.lines().map(|l| l.trim()).collect();
+    assert_eq!(lines.len(), 16, "output:\n{out}");
+    let f = |i: usize| lines[i].parse::<f64>().expect("float");
+    assert_close(f(0), 5.0, 1e-4, "f64 mse * 1e18 (precision beyond f32)");
+    assert_close(f(1), 1.25, 1e-12, "f64 2D mse");
+    assert_close(f(2), 2.5, 1e-6, "f32 1D mse");
+    assert_eq!(lines[3], "true", "f64 mse autodiff comparison");
+    // d/dx0 ((x0 - 1)^2 + (x1 - 2)^2)/2 = (x0 - 1) = 1e-9; d/dx1 = -3e-9
+    assert_close(f(4), 1.0, 1e-4, "f64 mse grad[0] * 1e9");
+    assert_close(f(5), -3.0, 1e-4, "f64 mse grad[1] * 1e9");
+    assert_eq!(lines[6], "true", "LinearF64 init & init_xavier");
+    // [2*1 - 1*2 + 0.25, 0.5*1 + 3*2 - 0.5] = [0.25, 6.0]
+    assert_close(f(7), 0.25, 1e-12, "LinearF64 Call y[0]");
+    assert_close(f(8), 6.0, 1e-12, "LinearF64 Call y[1]");
+    // mse([0.25, 6.0], [1.0, 2.0]) => d/db0 = (0.25 - 1.0) = -0.75, d/dw[0,1] = -0.75 * 2.0 = -1.5
+    assert_close(f(9), -0.75, 1e-12, "LinearF64 grad bias[0]");
+    assert_close(f(10), -1.5, 1e-12, "LinearF64 grad weight[0,1]");
+    assert_close(f(11), 5.0, 1e-12, "l2_norm f64");
+    assert_close(f(12), 7.0, 1e-12, "l1_norm f64");
+    assert_close(f(13), 3.0 / 12.5_f64.sqrt(), 1e-12, "rms_norm f64");
+    assert_close(f(14), 9.0, 1e-12, "ema_update f64");
+    assert_close(f(15), 4.0, 1e-12, "patchify/unpatchify f64 roundtrip");
+}
+
+fn optim_f64_sgd_adam_muon_and_autodiff() {
+    let source = r#"use std.autodiff (value_and_grad)
+use std.console (Console, print)
+use std.nn (mse)
+use std.nn.linear (LinearF64)
+use std.optim
+use std.optim.adam
+use std.optim.muon
+use std.optim.sgd
+
+struct ModelF64 {
+  layer: LinearF64[2, 2]
+  scale: f64
+}
+
+fn model_loss(m: ModelF64) -> f64 {
+  x: [2]f64 = [1.0, -1.0]
+  y = m.layer(x)
+  scaled: [2]f64 = for i { y[i] * m.scale }
+  mse(scaled, [1.0, -1.0])
+}
+
+fn make_lr64(x: f64) -> f64 {
+  x * 0.5
+}
+
+fn main() <Console, Alloc> {
+  m0 = ModelF64(
+    layer: LinearF64(weight: [[1.0, 0.0], [0.0, 1.0]], bias: [0.0, 0.0]),
+    scale: 1.0,
+  )
+  g0 = ModelF64(
+    layer: LinearF64(weight: [[1.0, 0.0], [0.0, -1.0]], bias: [1.0, -1.0]),
+    scale: 1.0,
+  )
+
+  // 1. zeros_like and stateless optim.sgd in f64 (including f64 precision lr)
+  z = optim.zeros_like(m0)
+  print("{z.layer.weight[0, 0] == 0.0 and z.scale == 0.0}")
+  m_def = optim.sgd(m0, g0)
+  print("{m_def.layer.weight[0, 0]}")
+  tiny_lr: f64 = make_lr64(0.0000000002)
+  m_tiny = optim.sgd(m0, g0, lr: tiny_lr)
+  print("{(1.0 - m_tiny.scale) * 10000000000.0}")
+
+  // 2. Stateful sgd.init / sgd.step in f64
+  s_opt0: sgd.Sgd[ModelF64, f64] = sgd.init(m0, lr: 0.1, momentum: 0.9, weight_decay: 0.1)
+  (s_opt1, m_s1) = sgd.step(s_opt0, m0, g0)
+  // eff_g = 1.0 + 0.1 * 1.0 = 1.1 => p1 = 1.0 - 0.1 * 1.1 = 0.89
+  print("{m_s1.layer.weight[0, 0]}")
+  print("{s_opt1.velocity.scale}")
+
+  // 3. Stateful adam.init / adam.step with autodiff in f64
+  mut m_a = ModelF64(
+    layer: LinearF64(weight: [[0.2, 0.3], [-0.4, 0.1]], bias: [0.1, -0.2]),
+    scale: 0.5,
+  )
+  l_start = model_loss(m_a)
+  mut a_opt: adam.Adam[ModelF64, f64] = adam.init(m_a, lr: 0.1)
+  loop _ in 0..5 {
+    (_, ga) = value_and_grad(m_a) { net -> model_loss(net) }
+    (next_opt, next_m) = adam.step(a_opt, m_a, ga)
+    a_opt = next_opt
+    m_a = next_m
+  }
+  l_end = model_loss(m_a)
+  print("{a_opt.step}")
+  print("{l_end < l_start}")
+
+  // 4. Stateful muon.init / muon.step in f64
+  mu_opt0: muon.Muon[ModelF64, f64] = muon.init(m0, lr: 0.05, adam_lr: 0.05, ns_steps: 3)
+  (mu_opt1, m_mu1) = muon.step(mu_opt0, m0, g0)
+  print("{mu_opt1.step}")
+  print("{m_mu1.layer.weight[0, 0] != m0.layer.weight[0, 0] and m_mu1.scale < m0.scale}")
+}
+"#;
+    let out = eval_output(source);
+    let lines: Vec<&str> = out.lines().map(|l| l.trim()).collect();
+    assert_eq!(lines.len(), 9, "output:\n{out}");
+    let f = |i: usize| lines[i].parse::<f64>().expect("float");
+    assert_eq!(lines[0], "true", "zeros_like f64");
+    assert_close(f(1), 0.99, 1e-12, "optim.sgd f64 default lr=0.01");
+    assert_close(f(2), 1.0, 1e-4, "optim.sgd f64 precision 1e-10 step");
+    assert_close(f(3), 0.89, 1e-12, "sgd.step f64 weight");
+    assert_close(f(4), 1.1, 1e-12, "sgd.step f64 velocity");
+    assert_close(f(5), 5.0, 0.0, "adam.step f64 count");
+    assert_eq!(lines[6], "true", "adam.step f64 reduced loss");
+    assert_close(f(7), 1.0, 0.0, "muon.step f64 count");
+    assert_eq!(lines[8], "true", "muon.step f64 updated 2D and scalar params");
+}
+

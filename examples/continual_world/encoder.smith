@@ -86,7 +86,7 @@ pub fn vicreg_transition_loss(
 }
 
 // Initializes Adam for `Encoder`.
-pub fn init_encoder_adam(online: Encoder, lr: f32) -> adam.Adam[Encoder] {
+pub fn init_encoder_adam(online: Encoder, lr: f32) -> adam.Adam[Encoder, f32] {
   adam.init(online, lr: lr)
 }
 
@@ -107,11 +107,11 @@ fn encoder_vjp_obj(enc: Encoder, feats_t: [2, 4]f32, dz: [2, 2]f32) -> f32 {
 pub fn train_step(
   online: Encoder,
   target: Encoder,
-  opt: adam.Adam[Encoder],
+  opt: adam.Adam[Encoder, f32],
   frames_t: [2, 16, 16]f32,
   frames_next: [2, 16, 16]f32,
   ema_decay: f32,
-) -> (f32, Encoder, Encoder, adam.Adam[Encoder]) {
+) -> (f32, Encoder, Encoder, adam.Adam[Encoder, f32]) {
   feats_t = patch_features_batch(frames_t)
   z_target = stop_grad(encode_batch(target, frames_next))
   z_pred = encode_batch_feats(online, feats_t)

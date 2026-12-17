@@ -1,11 +1,12 @@
 use std.list (push)
 use std.optim (zeros_like)
 
-// Stateful SGD optimizer holding fixed-size velocity matching model type `M`.
-pub struct Sgd[M] {
-  pub lr: f32
-  pub momentum: f32 = 0.0
-  pub weight_decay: f32 = 0.0
+// Stateful SGD optimizer holding fixed-size velocity matching model type `M`
+// and scalar hyperparameters of float type `F` (`f32` or `f64`).
+pub struct Sgd[M, F] {
+  pub lr: F
+  pub momentum: F
+  pub weight_decay: F
   pub velocity: M
 }
 
@@ -22,6 +23,20 @@ fn sgd_vel_leaf_f32(p: f32, g: f32, v: f32, momentum: f32, wd: f32) -> f32 {
 fn sgd_leaf_f32(p: f32, g: f32, v: f32, lr: f32, momentum: f32, wd: f32) -> (f32, f32) {
   nv = sgd_vel_leaf_f32(p, g, v, momentum, wd)
   np = sgd_step_leaf_f32(p, nv, lr)
+  (nv, np)
+}
+
+fn sgd_step_leaf_f64(p: f64, g: f64, lr: f64) -> f64 {
+  p - lr * g
+}
+
+fn sgd_vel_leaf_f64(p: f64, g: f64, v: f64, momentum: f64, wd: f64) -> f64 {
+  momentum * v + g + wd * p
+}
+
+fn sgd_leaf_f64(p: f64, g: f64, v: f64, lr: f64, momentum: f64, wd: f64) -> (f64, f64) {
+  nv = sgd_vel_leaf_f64(p, g, v, momentum, wd)
+  np = sgd_step_leaf_f64(p, nv, lr)
   (nv, np)
 }
 
@@ -43,7 +58,7 @@ fn fresh_name(gen: mut OptGen, _ctx: Code[()]) -> str {
   if id < 1000000000 {
     gen.next_tmp = id + 1
   }
-  "__opt_t{id}"
+  "__sgd_t{id}"
 }
 
 fn wrap_binds(binds: List[OptBind], body: Code[()]) -> Code[()] {
@@ -67,23 +82,111 @@ fn make_idx_vars(names: List[str], _ctx: Code[()]) -> List[Code[()]] {
   idxs
 }
 
+fn is_float_kind(kind: str) -> bool {
+  kind == "f32" or kind == "f64"
+}
 
-// Initializes a stateful `Sgd[M]` optimizer with zero velocity.
-pub fn init[M](
+fn detect_float_kind(ty: str, _ctx: Code[()], fuel: Nat) -> str
+  decreases fuel
+{
+  if fuel == 0 {
+    return ""
+  }
+  kind = __code_type_kind(ty)
+  if kind == "f32" or kind == "f64" {
+    return kind
+  }
+  if kind == "array" or kind == "matrix" {
+    return detect_float_kind(__code_type_elem(ty), _ctx, fuel - 1)
+  }
+  if kind == "struct" or kind == "tuple" {
+    fields = __code_type_fields(ty)
+    mut found = ""
+    loop i in 0..fields.size {
+      (_, fty) = fields[i]
+      fk = detect_float_kind(fty, _ctx, fuel - 1)
+      if fk == "mixed" {
+        return "mixed"
+      }
+      if fk != "" {
+        if found == "" {
+          found = fk
+        } else if found != fk {
+          return "mixed"
+        }
+      }
+    }
+    return found
+  }
+  ""
+}
+
+fn coerce_float_code(c: Code[()], target_kind: str, label: str) -> Code[()] {
+  ck = __code_type_kind(__code_type(c))
+  if ck == target_kind {
+    return c
+  }
+  if __code_kind(c) == "literal" {
+    return __code_lit_float(__code_label(c))
+  }
+  __code_error(label)
+}
+
+
+// Initializes a stateful `Sgd[M, F]` optimizer with zero velocity.
+pub fn init[M, F, Lr, Mom, Wd](
   model: Code[M],
-  lr: Code[f32] = code { 0.01 },
-  momentum: Code[f32] = code { 0.0 },
-  weight_decay: Code[f32] = code { 0.0 },
-) -> Code[Sgd[M]] {
+  lr: Code[Lr] = __code_cast(__code_lit_float("0.01")),
+  momentum: Code[Mom] = __code_cast(__code_lit_float("0.0")),
+  weight_decay: Code[Wd] = __code_cast(__code_lit_float("0.0")),
+) -> Code[Sgd[M, F]] {
+  mc = __code_cast(model)
+  lrc = __code_cast(lr)
+  momc = __code_cast(momentum)
+  wdc = __code_cast(weight_decay)
+  ty = __code_type(mc)
+  fk = detect_float_kind(ty, mc, 64)
+  if fk == "mixed" {
+    return __code_cast(__code_error("`sgd.init` requires all model float parameters to have the same float type (`f32` or `f64`)"))
+  }
+  target_f = if fk == "" { "f32" } else { fk }
+  lr_coerced = coerce_float_code(lrc, target_f, "`sgd.init`: `lr` must match model's float type")
+  mom_coerced = coerce_float_code(momc, target_f, "`sgd.init`: `momentum` must match model's float type")
+  wd_coerced = coerce_float_code(wdc, target_f, "`sgd.init`: `weight_decay` must match model's float type")
   vel: Code[M] = zeros_like(model)
-  code {
+  mut gen = OptGen(next_tmp: 0, binds: [])
+  lr_name = fresh_name(mut gen, lrc)
+  mom_name = fresh_name(mut gen, momc)
+  wd_name = fresh_name(mut gen, wdc)
+  push(mut gen.binds, .typed((lr_name, target_f, lr_coerced)))
+  push(mut gen.binds, .typed((mom_name, target_f, mom_coerced)))
+  push(mut gen.binds, .typed((wd_name, target_f, wd_coerced)))
+  if target_f == "f64" {
+    lr_t: Code[f64] = __code_cast(__code_var(lr_name))
+    mom_t: Code[f64] = __code_cast(__code_var(mom_name))
+    wd_t: Code[f64] = __code_cast(__code_var(wd_name))
+    out_code = __code_cast(code {
+      Sgd(
+        lr: run(lr_t),
+        momentum: run(mom_t),
+        weight_decay: run(wd_t),
+        velocity: run(vel),
+      )
+    })
+    return __code_cast(wrap_binds(gen.binds, out_code))
+  }
+  lr_t: Code[f32] = __code_cast(__code_var(lr_name))
+  mom_t: Code[f32] = __code_cast(__code_var(mom_name))
+  wd_t: Code[f32] = __code_cast(__code_var(wd_name))
+  out_code = __code_cast(code {
     Sgd(
-      lr: run(lr),
-      momentum: run(momentum),
-      weight_decay: run(weight_decay),
+      lr: run(lr_t),
+      momentum: run(mom_t),
+      weight_decay: run(wd_t),
       velocity: run(vel),
     )
-  }
+  })
+  __code_cast(wrap_binds(gen.binds, out_code))
 }
 
 fn build_sgd_update_ty(
@@ -104,7 +207,7 @@ fn build_sgd_update_ty(
     return (err, err)
   }
   kind = __code_type_kind(ty)
-  if kind == "f32" {
+  if kind == "f32" or kind == "f64" {
     mut args: List[Code[()]] = []
     push(mut args, p)
     push(mut args, g)
@@ -112,7 +215,8 @@ fn build_sgd_update_ty(
     push(mut args, lr)
     push(mut args, momentum)
     push(mut args, wd)
-    call_code = __code_call(__code_cast(code { sgd_leaf_f32 }), args)
+    leaf_fn = if kind == "f64" { __code_cast(code { sgd_leaf_f64 }) } else { __code_cast(code { sgd_leaf_f32 }) }
+    call_code = __code_call(leaf_fn, args)
     vn = fresh_name(mut gen, p)
     pn = fresh_name(mut gen, p)
     mut pair_names: List[str] = []
@@ -125,7 +229,10 @@ fn build_sgd_update_ty(
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
     if dims.size == 1 {
-      if __code_type_kind(elem_ty) == "f32" {
+      ek = __code_type_kind(elem_ty)
+      if is_float_kind(ek) {
+        vel_fn = if ek == "f64" { __code_cast(code { sgd_vel_leaf_f64 }) } else { __code_cast(code { sgd_vel_leaf_f32 }) }
+        step_fn = if ek == "f64" { __code_cast(code { sgd_step_leaf_f64 }) } else { __code_cast(code { sgd_step_leaf_f32 }) }
         mut v_idx: List[str] = []
         vi0 = fresh_name(mut gen, p)
         push(mut v_idx, vi0)
@@ -135,7 +242,7 @@ fn build_sgd_update_ty(
         push(mut v_args, __code_index(v, make_idx_vars(v_idx, v)))
         push(mut v_args, momentum)
         push(mut v_args, wd)
-        v_body = __code_call(__code_cast(code { sgd_vel_leaf_f32 }), v_args)
+        v_body = __code_call(vel_fn, v_args)
         nv_name = fresh_name(mut gen, p)
         push(mut gen.binds, .typed((nv_name, ty, __code_for(v_idx, v_body))))
         nv_ref = __code_var(nv_name)
@@ -147,7 +254,7 @@ fn build_sgd_update_ty(
         push(mut p_args, __code_index(p, make_idx_vars(p_idx, p)))
         push(mut p_args, __code_index(nv_ref, make_idx_vars(p_idx, nv_ref)))
         push(mut p_args, lr)
-        p_body = __code_call(__code_cast(code { sgd_step_leaf_f32 }), p_args)
+        p_body = __code_call(step_fn, p_args)
         np_name = fresh_name(mut gen, p)
         push(mut gen.binds, .typed((np_name, ty, __code_for(p_idx, p_body))))
         return (nv_ref, __code_var(np_name))
@@ -183,38 +290,41 @@ fn build_sgd_update_ty(
   if kind == "matrix" {
     dims = __code_type_dims(ty)
     elem_ty = __code_type_elem(ty)
-    if dims.size == 2 {
-      if __code_type_kind(elem_ty) == "f32" {
-        mut v_idx: List[str] = []
-        vr0 = fresh_name(mut gen, p)
-        vc0 = fresh_name(mut gen, p)
-        push(mut v_idx, vr0)
-        push(mut v_idx, vc0)
-        mut v_args: List[Code[()]] = []
-        push(mut v_args, __code_index(p, make_idx_vars(v_idx, p)))
-        push(mut v_args, __code_index(g, make_idx_vars(v_idx, g)))
-        push(mut v_args, __code_index(v, make_idx_vars(v_idx, v)))
-        push(mut v_args, momentum)
-        push(mut v_args, wd)
-        v_body = __code_call(__code_cast(code { sgd_vel_leaf_f32 }), v_args)
-        nv_name = fresh_name(mut gen, p)
-        push(mut gen.binds, .typed((nv_name, ty, __code_for(v_idx, v_body))))
-        nv_ref = __code_var(nv_name)
-
-        mut p_idx: List[str] = []
-        pr0 = fresh_name(mut gen, p)
-        pc0 = fresh_name(mut gen, p)
-        push(mut p_idx, pr0)
-        push(mut p_idx, pc0)
-        mut p_args: List[Code[()]] = []
-        push(mut p_args, __code_index(p, make_idx_vars(p_idx, p)))
-        push(mut p_args, __code_index(nv_ref, make_idx_vars(p_idx, nv_ref)))
-        push(mut p_args, lr)
-        p_body = __code_call(__code_cast(code { sgd_step_leaf_f32 }), p_args)
-        np_name = fresh_name(mut gen, p)
-        push(mut gen.binds, .typed((np_name, ty, __code_for(p_idx, p_body))))
-        return (nv_ref, __code_var(np_name))
+    ek = __code_type_kind(elem_ty)
+    if dims.size >= 2 and is_float_kind(ek) {
+      vel_fn = if ek == "f64" { __code_cast(code { sgd_vel_leaf_f64 }) } else { __code_cast(code { sgd_vel_leaf_f32 }) }
+      step_fn = if ek == "f64" { __code_cast(code { sgd_step_leaf_f64 }) } else { __code_cast(code { sgd_step_leaf_f32 }) }
+      mut v_idx: List[str] = []
+      loop _ in 0..dims.size {
+        vi = fresh_name(mut gen, p)
+        push(mut v_idx, vi)
       }
+      mut v_args: List[Code[()]] = []
+      push(mut v_args, __code_index(p, make_idx_vars(v_idx, p)))
+      push(mut v_args, __code_index(g, make_idx_vars(v_idx, g)))
+      push(mut v_args, __code_index(v, make_idx_vars(v_idx, v)))
+      push(mut v_args, momentum)
+      push(mut v_args, wd)
+      v_body = __code_call(vel_fn, v_args)
+      nv_name = fresh_name(mut gen, p)
+      push(mut gen.binds, .typed((nv_name, ty, __code_for(v_idx, v_body))))
+      nv_ref = __code_var(nv_name)
+
+      mut p_idx: List[str] = []
+      loop _ in 0..dims.size {
+        pi = fresh_name(mut gen, p)
+        push(mut p_idx, pi)
+      }
+      mut p_args: List[Code[()]] = []
+      push(mut p_args, __code_index(p, make_idx_vars(p_idx, p)))
+      push(mut p_args, __code_index(nv_ref, make_idx_vars(p_idx, nv_ref)))
+      push(mut p_args, lr)
+      p_body = __code_call(step_fn, p_args)
+      np_name = fresh_name(mut gen, p)
+      push(mut gen.binds, .typed((np_name, ty, __code_for(p_idx, p_body))))
+      return (nv_ref, __code_var(np_name))
+    }
+    if dims.size == 2 {
       rows = dims[0]
       cols = dims[1]
       mut vrows: List[Code[()]] = []
@@ -328,17 +438,17 @@ fn build_sgd_update_ty(
     }
     return (__code_tuple(velems), __code_tuple(pelems))
   }
-  err = __code_error("`sgd.step` supports `f32` scalars, fixed-size arrays, tuples, and structs")
+  err = __code_error("`sgd.step` supports `f32` and `f64` scalars, fixed-size arrays, tuples, and structs")
   (err, err)
 }
 
 // Performs one stateful SGD step (with momentum and optional weight decay),
 // returning `(updated_opt, updated_model)`.
-pub fn step[M](
-  opt: Code[Sgd[M]],
+pub fn step[M, F](
+  opt: Code[Sgd[M, F]],
   model: Code[M],
   grad: Code[M],
-) -> Code[(Sgd[M], M)] {
+) -> Code[(Sgd[M, F], M)] {
   oc = __code_cast(opt)
   mc = __code_cast(model)
   gc = __code_cast(grad)
@@ -367,9 +477,9 @@ pub fn step[M](
     64,
   )
   (new_v, new_m) = pair
-  lr_t: Code[f32] = __code_cast(lr_ref)
-  mom_t: Code[f32] = __code_cast(mom_ref)
-  wd_t: Code[f32] = __code_cast(wd_ref)
+  lr_t: Code[F] = __code_cast(lr_ref)
+  mom_t: Code[F] = __code_cast(mom_ref)
+  wd_t: Code[F] = __code_cast(wd_ref)
   nv_t: Code[M] = __code_cast(new_v)
   nm_t: Code[M] = __code_cast(new_m)
   out_pair = __code_cast(code {

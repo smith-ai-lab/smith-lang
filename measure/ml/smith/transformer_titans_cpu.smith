@@ -34,11 +34,11 @@ fn block_loss(
 
 fn train_step(
   blk: Block,
-  opt: muon.Muon[Block],
+  opt: muon.Muon[Block, f32],
   mem: titans.Titans[8, 8],
   x: [4, 8]f32,
   target: [4, 8]f32,
-) -> (Block, muon.Muon[Block], titans.Titans[8, 8], f32) {
+) -> (Block, muon.Muon[Block, f32], titans.Titans[8, 8], f32) {
   (loss, g_blk) = value_and_grad(blk) { b -> block_loss(b, x, target) }
   (next_opt, next_blk) = muon.step(opt, blk, g_blk)
   k_vec: [8]f32 = for c { mean(for t { x[t, c] }) }
@@ -56,7 +56,7 @@ fn main() <Console, Time, Alloc> {
     norm2: norm.init_rms(),
     ffn: swiglu.init(take k2),
   )
-  mut opt: muon.Muon[Block] = muon.init(blk, lr: 0.01, ns_steps: 3)
+  mut opt: muon.Muon[Block, f32] = muon.init(blk, lr: 0.01, ns_steps: 3)
   mut mem: titans.Titans[8, 8] = titans.init(take k3)
 
   x: [4, 8]f32 = for t, c { float((t * 19 + c * 7) % 31) * 0.05 - 0.75 }

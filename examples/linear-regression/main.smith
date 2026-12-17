@@ -1,12 +1,12 @@
 use std.autodiff (value_and_grad)
 use std.console (Console, print)
+use std.nn
+use std.optim
 
 pub struct Line {
   pub slope: f64
   pub intercept: f64
 }
-
-derive Vector for Line
 
 pub fn predict(m: Line, x: f64) -> f64 {
   m.slope * x + m.intercept
@@ -14,8 +14,7 @@ pub fn predict(m: Line, x: f64) -> f64 {
 
 pub fn mse(m: Line, xs: [5]f64, ys: [5]f64) -> f64 {
   preds: [5]f64 = for i { predict(m, xs[i]) }
-  diffs = preds - ys
-  mean(for i { diffs[i] * diffs[i] })
+  nn.mse(preds, ys)
 }
 
 pub fn fit(xs: [5]f64, ys: [5]f64, lr: f64, steps: Nat) -> (Line, f64) {
@@ -24,7 +23,7 @@ pub fn fit(xs: [5]f64, ys: [5]f64, lr: f64, steps: Nat) -> (Line, f64) {
   loop _ in 0..steps {
     (loss, g) = value_and_grad(model) { m -> mse(m, xs, ys) }
     last_loss = loss
-    model = model - lr * g
+    model = optim.sgd(model, g, lr: lr)
   }
   (model, last_loss)
 }
