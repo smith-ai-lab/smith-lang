@@ -336,16 +336,17 @@ fn std_nn_linear_forward_and_grad_in_gpu_device() {
     let source = r#"use std.autodiff (value_and_grad)
 use std.console (Console, print)
 use std.gpu
-use std.nn (Linear, apply, linear, mse)
+use std.nn (mse)
+use std.nn.linear (Linear)
 
 fn linear_loss(layer: Linear[4, 3], x: [4]f32, target: [3]f32) -> f32 {
-  pred = apply(layer, x)
+  pred = layer(x)
   mse(pred, target)
 }
 
 fn forward_gpu(layer: Linear[4, 3], x: [4]f32) -> [3]f32 <Gpu> {
   with device(gpu)
-  linear(layer, x)
+  layer(x)
 }
 
 fn grad_gpu(layer: Linear[4, 3], x: [4]f32, target: [3]f32) -> Linear[4, 3] <Gpu> {
@@ -367,7 +368,7 @@ fn main() <Console, Alloc> {
   x: [4]f32 = [1.0, -2.0, 0.5, 3.0]
   target: [3]f32 = [1.0, 0.0, -1.0]
 
-  y_cpu = linear(layer, x)
+  y_cpu = layer(x)
   y_gpu = forward_gpu(layer, x)
   (_, dl_cpu) = value_and_grad(layer) { m -> linear_loss(m, x, target) }
   dl_gpu = grad_gpu(layer, x, target)

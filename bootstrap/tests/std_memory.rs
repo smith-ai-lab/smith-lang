@@ -1,5 +1,5 @@
 //! Tests for adaptive-compute predictive coding (`std.nn.pc.settle_until`),
-//! fast-weight online memory (`std.nn.memory.Titans` and `std.nn.memory.Delta`),
+//! fast-weight online memory (`std.nn.titans.Titans` and `std.nn.delta.Delta`),
 //! and non-collapsing continuous representation helpers (`std.nn.ema_update`,
 //! `std.nn.variance_loss`, `std.nn.covariance_loss`, `std.nn.vicreg_loss`),
 //! including `std.autodiff.grad` and `with device(gpu)` compatibility.
@@ -69,11 +69,11 @@ fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
 
 fn pc_settle_until_adaptive_compute_and_max_steps() {
     let source = r#"use std.console (Console, print)
-use std.nn.pc (PcNet, forward, init_pc_net, init_state, settle_until, total_energy)
+use std.nn.pc (PcNet, forward, init, init_state, settle_until, total_energy)
 use std.random (seeded)
 
 fn main() <Console, Alloc> {
-  model: PcNet[2, 4, 1] = init_pc_net(seeded(17))
+  model: PcNet[2, 4, 1] = init(seeded(17))
   x: [2]f32 = [1.0, -0.5]
   s0 = init_state(model, x)
   base_pred = forward(model, x)
@@ -128,26 +128,27 @@ fn main() <Console, Alloc> {
 fn memory_titans_memorizes_recalls_and_forgets_under_decay() {
     let source = r#"use std.console (Console, print)
 use std.nn
-use std.nn.memory
+use std.nn.delta
+use std.nn.titans
 use std.random (seeded)
 
 fn main() <Console, Alloc> {
-  mut mem: memory.Titans[4, 2] = memory.titans(seeded(11))
+  mut mem: titans.Titans[4, 2] = titans.init(seeded(11))
   k1: [4]f32 = [1.0, 0.0, 0.0, 0.0]
   v1: [2]f32 = [0.8, -0.6]
   k2: [4]f32 = [0.0, 1.0, 0.0, 0.0]
   v2: [2]f32 = [-0.5, 0.9]
 
-  err_before = nn.mse(memory.titans_query(mem, k1), v1) + nn.mse(memory.titans_query(mem, k2), v2)
+  err_before = nn.mse(titans.query(mem, k1), v1) + nn.mse(titans.query(mem, k2), v2)
 
   // Memorize both surprising key-value pairs online.
   loop _ in 0..25 {
-    (m1, _) = memory.titans_step(mem, k1, v1, k1, lr: 0.08, momentum: 0.7, decay: 0.002)
-    (m2, _) = memory.titans_step(m1, k2, v2, k2, lr: 0.08, momentum: 0.7, decay: 0.002)
+    (m1, _) = titans.step(mem, k1, v1, k1, lr: 0.08, momentum: 0.7, decay: 0.002)
+    (m2, _) = titans.step(m1, k2, v2, k2, lr: 0.08, momentum: 0.7, decay: 0.002)
     mem = m2
   }
-  q1 = memory.titans_query(mem, k1)
-  q2 = memory.titans_query(mem, k2)
+  q1 = titans.query(mem, k1)
+  q2 = titans.query(mem, k2)
   err_after = nn.mse(q1, v1) + nn.mse(q2, v2)
   mag_before_decay = q1[0] * q1[0] + q1[1] * q1[1]
 
@@ -155,10 +156,10 @@ fn main() <Console, Alloc> {
   zero_k: [4]f32 = [0.0, 0.0, 0.0, 0.0]
   zero_v: [2]f32 = [0.0, 0.0]
   loop _ in 0..20 {
-    (m_next, _) = memory.titans_step(mem, zero_k, zero_v, k1, lr: 0.0, momentum: 0.0, decay: 0.15)
+    (m_next, _) = titans.step(mem, zero_k, zero_v, k1, lr: 0.0, momentum: 0.0, decay: 0.15)
     mem = m_next
   }
-  q1_decayed = memory.titans_query(mem, k1)
+  q1_decayed = titans.query(mem, k1)
   mag_after_decay = q1_decayed[0] * q1_decayed[0] + q1_decayed[1] * q1_decayed[1]
 
   print("{err_before}")
@@ -186,10 +187,11 @@ fn main() <Console, Alloc> {
 fn memory_delta_overwrites_stale_key_and_decays() {
     let source = r#"use std.console (Console, print)
 use std.nn (mse)
-use std.nn.memory
+use std.nn.delta
+use std.nn.titans
 
 fn main() <Console, Alloc> {
-  mut mem: memory.Delta[4, 2] = memory.delta()
+  mut mem: delta.Delta[4, 2] = delta.init()
   k1: [4]f32 = [1.0, 0.0, 0.0, 0.0]
   k2: [4]f32 = [0.0, 1.0, 0.0, 0.0]
   v1_old: [2]f32 = [1.0, -1.0]
@@ -197,13 +199,13 @@ fn main() <Console, Alloc> {
   v2: [2]f32 = [0.4, 0.8]
 
   // Store initial associations for k1 and k2.
-  (m1, r1) = memory.delta_step(mem, k1, v1_old, k1, beta: 1.0, decay: 0.0)
-  (m2, r2) = memory.delta_step(m1, k2, v2, k2, beta: 1.0, decay: 0.0)
+  (m1, r1) = delta.step(mem, k1, v1_old, k1, beta: 1.0, decay: 0.0)
+  (m2, r2) = delta.step(m1, k2, v2, k2, beta: 1.0, decay: 0.0)
   err_init = mse(r1, v1_old) + mse(r2, v2)
 
   // Overwrite k1 with v1_new: error-correcting delta rule cleanly erases v1_old!
-  (m3, r1_new) = memory.delta_step(m2, k1, v1_new, k1, beta: 1.0, decay: 0.0)
-  r2_preserved = memory.delta_query(m3, k2)
+  (m3, r1_new) = delta.step(m2, k1, v1_new, k1, beta: 1.0, decay: 0.0)
+  r2_preserved = delta.query(m3, k2)
   err_overwrite = mse(r1_new, v1_new)
   err_k2_preserved = mse(r2_preserved, v2)
 
@@ -212,10 +214,10 @@ fn main() <Console, Alloc> {
   k3: [4]f32 = [0.0, 0.0, 1.0, 0.0]
   v3: [2]f32 = [0.0, 0.0]
   loop _ in 0..15 {
-    (mn, _) = memory.delta_step(m_dec, k3, v3, k1, beta: 0.0, decay: 0.15)
+    (mn, _) = delta.step(m_dec, k3, v3, k1, beta: 0.0, decay: 0.15)
     m_dec = mn
   }
-  r1_dec = memory.delta_query(m_dec, k1)
+  r1_dec = delta.query(m_dec, k1)
   mag_before = r1_new[0] * r1_new[0] + r1_new[1] * r1_new[1]
   mag_after = r1_dec[0] * r1_dec[0] + r1_dec[1] * r1_dec[1]
 
@@ -242,7 +244,7 @@ fn main() <Console, Alloc> {
 fn nn_ema_update_on_nested_multi_layer_struct() {
     let source = r#"use std.console (Console, print)
 use std.nn
-use std.nn (Linear, init_linear)
+use std.nn.linear (Linear, init as init_linear)
 use std.random (seeded, split)
 
 struct Encoder {
@@ -287,9 +289,11 @@ fn nn_vicreg_anti_collapse_autodiff_and_gpu() {
     let source = r#"use std.autodiff (grad)
 use std.console (Console, print)
 use std.gpu
-use std.nn (Linear, covariance_loss, ema_update, init_linear, variance_loss, vicreg_loss)
-use std.nn.memory (Delta, Titans, delta, delta_step, titans, titans_step)
-use std.nn.pc (PcNet, init_pc_net, init_state, settle_until)
+use std.nn (covariance_loss, ema_update, variance_loss, vicreg_loss)
+use std.nn.delta
+use std.nn.linear
+use std.nn.pc
+use std.nn.titans
 use std.random (seeded, split)
 
 fn vicreg_obj(pair: ([2, 2]f32, [2, 2]f32)) -> f32 {
@@ -317,19 +321,19 @@ fn gpu_check(seed: u64) -> f32 <Gpu> {
   ]
   loss = vicreg_loss(z_a, z_b)
 
-  l_t: Linear[2, 2] = init_linear(take k1)
-  l_o: Linear[2, 2] = init_linear(take k2)
+  l_t: linear.Linear[2, 2] = linear.init(take k1)
+  l_o: linear.Linear[2, 2] = linear.init(take k2)
   l_ema = ema_update(l_t, l_o, 0.99)
 
-  // Also verify std.nn.pc.settle_until and std.nn.memory in with device(gpu).
-  m_pc: PcNet[2, 3, 1] = init_pc_net(take k3)
-  s_pc = init_state(m_pc, [1.0, 0.0])
-  res_pc = settle_until(m_pc, s_pc, [1.0, 0.0], [0.5], max_steps: 4)
+  // Also verify std.nn.pc.settle_until and std.nn.{titans,delta} in with device(gpu).
+  m_pc: pc.PcNet[2, 3, 1] = pc.init(take k3)
+  s_pc = pc.init_state(m_pc, [1.0, 0.0])
+  res_pc = pc.settle_until(m_pc, s_pc, [1.0, 0.0], [0.5], max_steps: 4)
 
-  m_titans: Titans[2, 1] = titans(take k4)
-  (_, q_t) = titans_step(m_titans, [1.0, 0.0], [0.5], [1.0, 0.0])
-  m_delta: Delta[2, 1] = delta()
-  (_, q_d) = delta_step(m_delta, [1.0, 0.0], [0.5], [1.0, 0.0])
+  m_titans: titans.Titans[2, 1] = titans.init(take k4)
+  (_, q_t) = titans.step(m_titans, [1.0, 0.0], [0.5], [1.0, 0.0])
+  m_delta: delta.Delta[2, 1] = delta.init()
+  (_, q_d) = delta.step(m_delta, [1.0, 0.0], [0.5], [1.0, 0.0])
 
   loss + l_ema.weight[0, 0] * 0.0 + res_pc.energy * 0.0 + q_t[0] * 0.0 + q_d[0] * 0.0
 }

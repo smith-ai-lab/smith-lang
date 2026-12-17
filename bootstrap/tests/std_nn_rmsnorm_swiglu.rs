@@ -116,7 +116,7 @@ fn ref_swiglu(
 
 fn nn_rms_norm_exact_reference_1d_2d_3d() {
     let source = r#"use std.console (Console, print)
-use std.nn (RMSNorm, rms_norm, rms_norm_init)
+use std.nn.norm (RMSNorm, init_rms as rms_norm_init, rms_norm)
 
 fn main() <Console, Alloc> {
   // Unit init check
@@ -195,7 +195,8 @@ fn main() <Console, Alloc> {
 
 fn nn_swiglu_exact_reference_1d_2d_3d() {
     let source = r#"use std.console (Console, print)
-use std.nn (Linear, SwiGLU, swiglu, swiglu_init)
+use std.nn.linear (Linear)
+use std.nn.swiglu (SwiGLU, apply as swiglu, init as swiglu_init)
 use std.random (seeded)
 
 fn main() <Console, Alloc> {
@@ -284,7 +285,7 @@ fn main() <Console, Alloc> {
 fn nn_rms_norm_autodiff_grad_1d_2d_3d() {
     let source = r#"use std.autodiff (grad)
 use std.console (Console, print)
-use std.nn (RMSNorm, rms_norm)
+use std.nn.norm (RMSNorm, rms_norm)
 
 fn loss_1d_x(x: [3]f32, n: RMSNorm[3]) -> f32 {
   y = rms_norm(n, x)
@@ -380,7 +381,8 @@ fn main() <Console, Alloc> {
 fn nn_swiglu_autodiff_grad_1d_2d() {
     let source = r#"use std.autodiff (grad)
 use std.console (Console, print)
-use std.nn (Linear, SwiGLU, swiglu)
+use std.nn.linear (Linear)
+use std.nn.swiglu (SwiGLU, apply as swiglu)
 
 fn make_blk() -> SwiGLU[2, 2] {
   SwiGLU(
@@ -493,7 +495,8 @@ fn main() <Console, Alloc> {
 fn nn_swiglu_autodiff_grad_3d() {
     let source = r#"use std.autodiff (grad)
 use std.console (Console, print)
-use std.nn (Linear, SwiGLU, swiglu)
+use std.nn.linear (Linear)
+use std.nn.swiglu (SwiGLU, apply as swiglu)
 
 fn make_blk() -> SwiGLU[2, 2] {
   SwiGLU(
@@ -567,7 +570,8 @@ fn main() <Console, Alloc> {
 fn nn_rms_norm_and_swiglu_gpu_device_scope() {
     let source = r#"use std.console (Console, print)
 use std.gpu
-use std.nn (RMSNorm, SwiGLU, rms_norm, rms_norm_init, swiglu, swiglu_init)
+use std.nn.norm (RMSNorm, init_rms as rms_norm_init, rms_norm)
+use std.nn.swiglu (SwiGLU, apply as swiglu, init as swiglu_init)
 use std.random (seeded)
 
 fn block_forward_cpu(n: RMSNorm[4], blk: SwiGLU[4, 6], x: [2, 3, 4]f32) -> [2, 3, 4]f32 {
@@ -613,7 +617,8 @@ fn main() <Console, Alloc> {
 fn nn_rms_norm_and_swiglu_safetensors_roundtrip() {
     let source = r#"use std.console (Console, print)
 use std.fs (memory)
-use std.nn (RMSNorm, SwiGLU, rms_norm, swiglu, swiglu_init)
+use std.nn.norm (RMSNorm, rms_norm)
+use std.nn.swiglu (SwiGLU, apply as swiglu, init as swiglu_init)
 use std.random (seeded)
 use std.safetensors
 
@@ -675,7 +680,7 @@ fn main() <Console, Alloc> {
 }
 
 fn nn_rms_norm_and_swiglu_reject_mismatched_shapes() {
-    let bad_rms = r#"use std.nn (RMSNorm, rms_norm, rms_norm_init)
+    let bad_rms = r#"use std.nn.norm (RMSNorm, init_rms as rms_norm_init, rms_norm)
 
 fn main() {
   n: RMSNorm[4] = rms_norm_init()
@@ -689,7 +694,7 @@ fn main() {
         "expected dimension error, got: {err:?}"
     );
 
-    let bad_swiglu = r#"use std.nn (SwiGLU, swiglu, swiglu_init)
+    let bad_swiglu = r#"use std.nn.swiglu (SwiGLU, apply as swiglu, init as swiglu_init)
 use std.random (seeded)
 
 fn main() {

@@ -1,4 +1,6 @@
-use std.nn (Linear, init_linear, tanh)
+use std.nn (tanh)
+use std.nn.linear
+use std.nn.linear (Linear)
 use std.random (Key, split)
 
 // Local Hebbian synaptic potentiation `dW[r, c] = y[r] * x[c]` with zero bias delta.
@@ -24,7 +26,7 @@ pub fn hebbian_step[i: Nat, o: Nat](
   layer: Linear[i, o],
   x: [i]f32,
   y: [o]f32,
-  lr: f32,
+  lr: f32 = 0.01,
 ) -> Linear[i, o] {
   dw = hebbian(x, y)
   Linear(
@@ -38,7 +40,7 @@ pub fn oja_step[i: Nat, o: Nat](
   layer: Linear[i, o],
   x: [i]f32,
   y: [o]f32,
-  lr: f32,
+  lr: f32 = 0.01,
 ) -> Linear[i, o] {
   dw = oja(layer, x, y)
   Linear(
@@ -59,7 +61,7 @@ pub fn energy[n: Nat](pred: [n]f32, target: [n]f32) -> f32 {
 
 // Local energy gradient `dE/d(layer)` for a `Linear[i, o]` layer given
 // pre-synaptic activity `pre` and post-synaptic prediction error `err = target - pred`.
-// Compatible directly with `std.optim` (`sgd_step`, `sgd_update`, `adam_update`).
+// Compatible directly with `std.optim` (`optim.sgd`, `sgd.step`, `adam.step`, `muon.step`).
 pub fn local_grad[i: Nat, o: Nat](pre: [i]f32, err: [o]f32) -> Linear[i, o] {
   Linear(
     weight: for r, c { -(err[r] * pre[c]) },
@@ -91,10 +93,10 @@ pub struct PcState[h: Nat, o: Nat] {
 derive Vector for PcState
 
 // Deterministically initializes a `PcNet[i, h, o]` from a `std.random.Key`.
-pub fn init_pc_net[i: Pos, h: Pos, o: Nat](key: take Key) -> PcNet[i, h, o] {
+pub fn init[i: Pos, h: Pos, o: Nat](key: take Key) -> PcNet[i, h, o] {
   (k1, k2) = split(take key)
-  l1: Linear[i, h] = init_linear(take k1)
-  l2: Linear[h, o] = init_linear(take k2)
+  l1: Linear[i, h] = linear.init(take k1)
+  l2: Linear[h, o] = linear.init(take k2)
   PcNet(
     w1: l1.weight,
     b1: l1.bias,
@@ -116,6 +118,12 @@ pub fn forward[i: Nat, h: Nat, o: Nat](model: PcNet[i, h, o], input: [i]f32) -> 
   h0 = affine(model.w1, model.b1, input)
   h1 = for k { tanh(h0[k]) }
   affine(model.w2, model.b2, h1)
+}
+
+impl[i: Nat, h: Nat, o: Nat] Call[PcNet[i, h, o], [i]f32, [o]f32] {
+  fn call(f: PcNet[i, h, o], arg: [i]f32) -> [o]f32 {
+    forward(f, arg)
+  }
 }
 
 // Initializes `PcState` at the forward equilibrium (`e1 = 0`) for `input`.
@@ -153,8 +161,8 @@ pub fn tick[i: Nat, h: Nat, o: Nat](
   model: mut PcNet[i, h, o],
   input: [i]f32,
   target: [o]f32,
-  x_lr: f32,
-  w_lr: f32,
+  x_lr: f32 = 0.1,
+  w_lr: f32 = 0.01,
 ) -> f32 {
   w1 = model.w1
   b1 = model.b1
@@ -194,8 +202,8 @@ pub fn infer[i: Nat, h: Nat, o: Nat](
   model: PcNet[i, h, o],
   input: [i]f32,
   target: [o]f32,
-  steps: Nat,
-  x_lr: f32,
+  steps: Nat = 20,
+  x_lr: f32 = 0.1,
 ) -> PcState[h, o] {
   mu1 = affine(model.w1, model.b1, input)
   mut hidden = mu1
@@ -217,7 +225,7 @@ pub fn infer[i: Nat, h: Nat, o: Nat](
 
 // Computes purely local per-layer weight energy gradients `dE/d(model)` from a
 // settled `PcState` (no global backprop). Returns a `PcNet[i, h, o]` usable
-// directly with `std.optim` (`sgd_step`, `sgd_update`, `adam_update`).
+// directly with `std.optim` (`optim.sgd`, `sgd.step`, `adam.step`, `muon.step`).
 pub fn updates[i: Nat, h: Nat, o: Nat](
   model: PcNet[i, h, o],
   state: PcState[h, o],

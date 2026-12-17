@@ -1,6 +1,7 @@
 use std.autodiff (Differentiable)
 use std.float (exp, ln)
-use std.nn (Linear, init_linear_xavier, linear, sigmoid)
+use std.nn (sigmoid)
+use std.nn.linear (Linear, init_xavier)
 use std.random (Key, split)
 
 // Smooth, strictly positive softplus activation `ln(1 + exp(x))`, written in a
@@ -87,7 +88,7 @@ pub fn discretize_zoh[n: Nat](a: [n]f32, b: [n]f32, dt: f32) -> ([n]f32, [n]f32)
 //   `h_next[c, j] = a_bar[c, j] * h[c, j] + b_bar[c, j] * x[c]`
 //   `y[c] = sum_j(c_vec[j] * h_next[c, j]) + d_skip[c] * x[c]`
 // Returns `(y, h_next)`.
-pub fn ssm_step[d: Nat, n: Nat](
+pub fn step[d: Nat, n: Nat](
   h: [d, n]f32,
   x: [d]f32,
   a_bar: [d, n]f32,
@@ -153,7 +154,7 @@ pub struct SelectiveSsm[d: Nat, n: Nat] {
 
 derive Vector for SelectiveSsm
 
-// Zero-initialized hidden state `[d, n]f32` for `ssm_step`, `scan`, and `SelectiveSsm`.
+// Zero-initialized hidden state `[d, n]f32` for `step`, `scan`, and `SelectiveSsm`.
 pub fn init_state[d: Nat, n: Nat]() -> [d, n]f32 {
   for r, c { 0.0 }
 }
@@ -162,16 +163,16 @@ pub fn init_state[d: Nat, n: Nat]() -> [d, n]f32 {
 // Uses S4D-Real multi-scale decay `a_log[c, j] = ln(j + 1)`, small positive
 // initial step sizes (`dt_proj.bias = -2.0`), Xavier-initialized projections,
 // and unit skip connection `d_skip = 1.0`.
-pub fn init_selective_ssm[d: Pos, n: Pos](key: take Key) -> SelectiveSsm[d, n] {
+pub fn init[d: Pos, n: Pos](key: take Key) -> SelectiveSsm[d, n] {
   (k_dt, k_bc) = split(take key)
   (k_b, k_c) = split(take k_bc)
-  dt_raw: Linear[d, d] = init_linear_xavier(take k_dt)
+  dt_raw: Linear[d, d] = init_xavier(take k_dt)
   dt_proj: Linear[d, d] = Linear(
     weight: for r, c { dt_raw.weight[r, c] * 0.25 },
     bias: for _ { -2.0 },
   )
-  b_proj: Linear[d, n] = init_linear_xavier(take k_b)
-  c_proj: Linear[d, n] = init_linear_xavier(take k_c)
+  b_proj: Linear[d, n] = init_xavier(take k_b)
+  c_proj: Linear[d, n] = init_xavier(take k_c)
   SelectiveSsm(
     a_log: for r, j {
       fj: f32 = float(j + 1)
@@ -193,14 +194,14 @@ pub fn apply_step[d: Nat, n: Nat](
   h: [d, n]f32,
   x: [d]f32,
 ) -> ([d]f32, [d, n]f32) {
-  dt_raw = linear(m.dt_proj, x)
+  dt_raw = m.dt_proj(x)
   dt = for c { softplus(dt_raw[c]) }
-  b_vec = linear(m.b_proj, x)
-  c_vec = linear(m.c_proj, x)
+  b_vec = m.b_proj(x)
+  c_vec = m.c_proj(x)
   a_log = m.a_log
   a_bar = for c, j { exp(-(dt[c] * exp(a_log[c, j]))) }
   b_bar = for c, j { dt[c] * b_vec[j] }
-  ssm_step(h, x, a_bar, b_bar, c_vec, m.d_skip)
+  step(h, x, a_bar, b_bar, c_vec, m.d_skip)
 }
 
 fn selective_ys[t: Pos, d: Nat, n: Nat](

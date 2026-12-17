@@ -1,7 +1,7 @@
 use std.autodiff (Differentiable, stop_grad)
 use std.float (cos, exp, ln, sin, sqrt)
 use std.list (push)
-use std.nn (Linear, init_linear_xavier)
+use std.nn.linear (Linear, init_xavier)
 use std.random (Key, split)
 
 // Multi-head / grouped-query self-attention layer with projections
@@ -20,17 +20,17 @@ derive Vector for Attention
 
 // Deterministically initializes an `Attention[d, h, kvh]` layer with
 // Xavier/Glorot normal weights and zero biases.
-pub fn attention_init[d: Pos, h: Pos, kvh: Pos](
+pub fn init[d: Pos, h: Pos, kvh: Pos](
   key: take Key,
 ) -> Attention[d, h, kvh] {
   (k1, k_rest1) = split(take key)
   (k2, k_rest2) = split(take k_rest1)
   (k3, k4) = split(take k_rest2)
   Attention(
-    wq: init_linear_xavier(take k1),
-    wk: init_linear_xavier(take k2),
-    wv: init_linear_xavier(take k3),
-    wo: init_linear_xavier(take k4),
+    wq: init_xavier(take k1),
+    wk: init_xavier(take k2),
+    wv: init_xavier(take k3),
+    wo: init_xavier(take k4),
   )
 }
 

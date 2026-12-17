@@ -1,23 +1,22 @@
 // Benchmark 2 (GPU): Transformer block (RMSNorm + Causal RoPE Attention + RMSNorm + SwiGLU)
-// + Titans online fast-weight memory + single-call autodiff.grad + optim.muon_step inside `with device(gpu)`.
+// + Titans online fast-weight memory + single-call autodiff.grad + muon.step inside `with device(gpu)`.
 // Shapes: T=4, D=8, H=2 (dh=4), FFN=16, Titans[8, 8].
 use std.autodiff (value_and_grad)
 use std.console (Console, print)
 use std.gpu
-use std.nn (RMSNorm, SwiGLU, rms_norm_init, swiglu_init)
-use std.nn
-use std.nn.attention (Attention, attention_init)
 use std.nn.attention
-use std.nn.memory (Titans, titans, titans_step)
-use std.optim (Muon, muon_init, muon_step)
+use std.nn.norm
+use std.nn.swiglu
+use std.nn.titans
+use std.optim.muon
 use std.random (seeded, split)
 use std.time (Time, between, milliseconds, now)
 
 struct Block {
-  norm1: RMSNorm[8]
-  attn: Attention[8, 2, 2]
-  norm2: RMSNorm[8]
-  ffn: SwiGLU[8, 16]
+  norm1: norm.RMSNorm[8]
+  attn: attention.Attention[8, 2, 2]
+  norm2: norm.RMSNorm[8]
+  ffn: swiglu.SwiGLU[8, 16]
 }
 
 fn block_loss(
@@ -25,28 +24,28 @@ fn block_loss(
   x: [4, 8]f32,
   target: [4, 8]f32,
 ) -> f32 {
-  h1 = nn.rms_norm(blk.norm1, x)
+  h1 = norm.rms_norm(blk.norm1, x)
   a = attention.apply(blk.attn, h1, causal: true)
   res1: [4, 8]f32 = for t, c { x[t, c] + a[t, c] }
-  h2 = nn.rms_norm(blk.norm2, res1)
-  f = nn.swiglu(blk.ffn, h2)
+  h2 = norm.rms_norm(blk.norm2, res1)
+  f = swiglu.apply(blk.ffn, h2)
   res2: [4, 8]f32 = for t, c { res1[t, c] + f[t, c] }
   mean(for t, c { (res2[t, c] - target[t, c]) * (res2[t, c] - target[t, c]) })
 }
 
 fn train_step_gpu(
   blk: Block,
-  opt: Muon[Block],
-  mem: Titans[8, 8],
+  opt: muon.Muon[Block],
+  mem: titans.Titans[8, 8],
   x: [4, 8]f32,
   target: [4, 8]f32,
-) -> (Block, Muon[Block], Titans[8, 8], f32) <Gpu> {
+) -> (Block, muon.Muon[Block], titans.Titans[8, 8], f32) <Gpu> {
   with device(gpu)
   (loss, g_blk) = value_and_grad(blk) { b -> block_loss(b, x, target) }
-  (next_opt, next_blk) = muon_step(opt, blk, g_blk)
+  (next_opt, next_blk) = muon.step(opt, blk, g_blk)
   k_vec: [8]f32 = for c { mean(for t { x[t, c] }) }
   v_vec: [8]f32 = for c { mean(for t { target[t, c] }) }
-  (next_mem, mem_out) = titans_step(mem, k_vec, v_vec, k_vec)
+  (next_mem, mem_out) = titans.step(mem, k_vec, v_vec, k_vec)
   (next_blk, next_opt, next_mem, loss + mem_out[0])
 }
 
@@ -54,13 +53,13 @@ fn run_bench() -> (Nat, f32) <Gpu, Time> {
   (k1, k_rest) = split(seeded(42))
   (k2, k3) = split(take k_rest)
   mut blk = Block(
-    norm1: rms_norm_init(),
-    attn: attention_init(take k1),
-    norm2: rms_norm_init(),
-    ffn: swiglu_init(take k2),
+    norm1: norm.init_rms(),
+    attn: attention.init(take k1),
+    norm2: norm.init_rms(),
+    ffn: swiglu.init(take k2),
   )
-  mut opt: Muon[Block] = muon_init(blk, lr: 0.01, ns_steps: 3)
-  mut mem: Titans[8, 8] = titans(take k3)
+  mut opt: muon.Muon[Block] = muon.init(blk, lr: 0.01, ns_steps: 3)
+  mut mem: titans.Titans[8, 8] = titans.init(take k3)
 
   x: [4, 8]f32 = for t, c { float((t * 19 + c * 7) % 31) * 0.05 - 0.75 }
   target: [4, 8]f32 = for t, c { float((t * 11 + c * 13) % 29) * 0.05 - 0.7 }

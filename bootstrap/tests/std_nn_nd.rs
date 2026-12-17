@@ -150,7 +150,7 @@ fn main() <Console, Alloc> {
 
 fn nn_conv_exact_numerical_1d_2d_3d() {
     let source = r#"use std.console (Console, print)
-use std.nn (Conv, conv, conv_init)
+use std.nn.conv (Conv, apply as conv, init as conv_init)
 use std.random (seeded)
 
 fn main() <Console, Alloc> {
@@ -231,7 +231,7 @@ fn main() <Console, Alloc> {
 fn nn_conv_autodiff_grad_1d_2d_3d() {
     let source = r#"use std.autodiff (grad)
 use std.console (Console, print)
-use std.nn (Conv, conv)
+use std.nn.conv (Conv, apply as conv)
 
 fn loss_1d_w(l: Conv[[1, 1, 2]f32, [1]f32], x: [3, 1]f32) -> f32 {
   y: [2, 1]f32 = conv(l, x)
@@ -340,7 +340,8 @@ fn main() <Console, Alloc> {
 fn nn_conv_and_patchify_run_in_gpu_device_scope() {
     let source = r#"use std.console (Console, print)
 use std.gpu
-use std.nn (Conv, conv, conv_init, patchify, unpatchify)
+use std.nn (patchify, unpatchify)
+use std.nn.conv (Conv, apply as conv, init as conv_init)
 use std.random (seeded)
 
 fn gpu_sensory(seed: u64) -> (f32, f32, f32) <Gpu> {
@@ -370,7 +371,7 @@ fn main() <Console, Alloc> {
 }
 
 fn nn_conv_and_patchify_reject_invalid_shapes_at_compile_time() {
-    let bad_channels = r#"use std.nn (Conv, conv)
+    let bad_channels = r#"use std.nn.conv (Conv, apply as conv)
 
 fn main() {
   l: Conv[[2, 3, 2]f32, [2]f32] = Conv(weight: for a, b, c { 0.0 }, bias: [0.0, 0.0])
@@ -384,7 +385,7 @@ fn main() {
         "expected channel error, got: {err:?}"
     );
 
-    let bad_bias = r#"use std.nn (Conv, conv)
+    let bad_bias = r#"use std.nn.conv (Conv, apply as conv)
 
 fn main() {
   l: Conv[[2, 1, 2]f32, [3]f32] = Conv(weight: for a, b, c { 0.0 }, bias: [0.0, 0.0, 0.0])
@@ -398,7 +399,7 @@ fn main() {
         "expected bias error, got: {err:?}"
     );
 
-    let bad_kernel = r#"use std.nn (Conv, conv)
+    let bad_kernel = r#"use std.nn.conv (Conv, apply as conv)
 
 fn main() {
   l: Conv[[1, 1, 5]f32, [1]f32] = Conv(weight: for a, b, c { 0.0 }, bias: [0.0])

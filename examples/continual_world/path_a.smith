@@ -1,7 +1,7 @@
 use encoder (Encoder, encode_frame, encoder_init)
 use env (Action)
-use std.nn.memory
 use std.nn.pc
+use std.nn.titans
 use std.random (Key, split)
 
 // Path A continual learner: perceptual `Encoder` + surprise-driven fast-weight
@@ -9,7 +9,7 @@ use std.random (Key, split)
 // inference-time compute (`settle_until`) and zero global backpropagation.
 pub struct PathA {
   pub encoder: Encoder
-  pub memory: memory.Titans[4, 2]
+  pub memory: titans.Titans[4, 2]
   pub pc: pc.PcNet[6, 6, 2]
 }
 
@@ -42,8 +42,8 @@ pub fn path_a_init(key: take Key) -> PathA {
   (k_enc, k_rest) = split(take key)
   (k_mem, k_pc) = split(take k_rest)
   enc = encoder_init(take k_enc)
-  mem: memory.Titans[4, 2] = memory.titans(take k_mem)
-  net: pc.PcNet[6, 6, 2] = pc.init_pc_net(take k_pc)
+  mem: titans.Titans[4, 2] = titans.init(take k_mem)
+  net: pc.PcNet[6, 6, 2] = pc.init(take k_pc)
   PathA(
     encoder: enc,
     memory: mem,
@@ -97,9 +97,9 @@ pub fn predict_next_latent(
 ) -> [2]f32 {
   z_t = encode_frame(model.encoder, frame_t)
   sa = state_action_key(z_t, action)
-  mem_ctx: [2]f32 = if use_memory { memory.titans_query(model.memory, sa) } else { [0.0, 0.0] }
+  mem_ctx: [2]f32 = if use_memory { model.memory(sa) } else { [0.0, 0.0] }
   pc_in = pc_input(z_t, action, mem_ctx)
-  pc_pred = pc.forward(model.pc, pc_in)
+  pc_pred = model.pc(pc_in)
   mem_ctx + pc_pred
 }
 
@@ -108,7 +108,7 @@ pub fn predict_next_latent(
 // 2. Runs adaptive-compute predictive coding settling (`pc.settle_until`) on the
 //    residual target `z_next - mem_ctx`.
 // 3. Updates `PcNet` weights via local energy gradients (`pc.updates`).
-// 4. Updates `Titans` fast weights online from surprise (`memory.titans_step`).
+// 4. Updates `Titans` fast weights online from surprise (`titans.update`).
 pub fn observe_latent_step(
   model: PathA,
   z_t: [2]f32,
@@ -117,7 +117,7 @@ pub fn observe_latent_step(
   cfg: PathAConfig,
 ) -> StepResult {
   sa = state_action_key(z_t, action)
-  mem_ctx: [2]f32 = if cfg.use_memory { memory.titans_query(model.memory, sa) } else { [0.0, 0.0] }
+  mem_ctx: [2]f32 = if cfg.use_memory { model.memory(sa) } else { [0.0, 0.0] }
   pc_in = pc_input(z_t, action, mem_ctx)
   r_target = z_next - mem_ctx
 
@@ -138,16 +138,14 @@ pub fn observe_latent_step(
   next_pc = model.pc - cfg.pc_lr * grads
 
   next_mem = if cfg.use_memory {
-    (updated_mem, _) = memory.titans_step(
+    titans.update(
       model.memory,
       sa,
       z_next,
-      sa,
       lr: cfg.mem_lr,
       momentum: cfg.mem_momentum,
       decay: cfg.mem_decay,
     )
-    updated_mem
   } else {
     model.memory
   }

@@ -1127,7 +1127,8 @@ fn main() <Console, Alloc> {
 fn grad_two_layer_mlp_d64_matches_finite_differences() {
     let source = r#"use std.autodiff (grad)
 use std.console (Console, print)
-use std.nn (Linear, init_linear, linear, tanh)
+use std.nn (tanh)
+use std.nn.linear (Linear, init as init_linear)
 use std.random (seeded, split)
 
 struct Mlp64 {
@@ -1136,9 +1137,9 @@ struct Mlp64 {
 }
 
 fn mlp64_loss(m: Mlp64, x: [64]f32, target: [64]f32) -> f32 {
-  z1 = linear(m.l1, x)
+  z1 = m.l1(x)
   h1: [64]f32 = for i { tanh(z1[i]) }
-  y = linear(m.l2, h1)
+  y = m.l2(h1)
   mean(for i { (y[i] - target[i]) ^ 2 })
 }
 
@@ -1197,11 +1198,15 @@ fn main() <Console, Alloc> {
 fn grad_transformer_titans_block_t8_d16_h2_ffn32_matches_finite_differences() {
     let source = r#"use std.autodiff (grad)
 use std.console (Console, print)
-use std.nn (Linear, RMSNorm, SwiGLU, rms_norm_init, swiglu_init)
-use std.nn
-use std.nn.attention (Attention, attention_init)
+use std.nn.attention (Attention)
 use std.nn.attention
-use std.nn.memory (Titans, titans, titans_step)
+use std.nn.linear (Linear)
+use std.nn.norm (RMSNorm)
+use std.nn.norm
+use std.nn.swiglu (SwiGLU)
+use std.nn.swiglu
+use std.nn.titans (Titans)
+use std.nn.titans
 use std.random (seeded, split)
 
 struct FullBlock {
@@ -1216,14 +1221,14 @@ fn full_block_loss(
   x: [8, 16]f32,
   target: [8, 16]f32,
 ) -> f32 {
-  h = nn.rms_norm(blk.norm, x)
+  h = norm.rms_norm(blk.norm, x)
   a = attention.apply(blk.attn, h, causal: true)
   res1: [8, 16]f32 = for t, c { x[t, c] + a[t, c] }
-  f = nn.swiglu(blk.ffn, res1)
+  f = swiglu.apply(blk.ffn, res1)
   res2: [8, 16]f32 = for t, c { res1[t, c] + f[t, c] }
   k_vec: [16]f32 = for c { mean(for t { res2[t, c] }) }
   v_vec: [16]f32 = for c { mean(for t { target[t, c] }) }
-  (_, mem_out) = titans_step(blk.mem, k_vec, v_vec, k_vec)
+  (_, mem_out) = titans.step(blk.mem, k_vec, v_vec, k_vec)
   seq_loss = mean(for t, c { (res2[t, c] - target[t, c]) ^ 2 })
   mem_loss = mean(for c { (mem_out[c] - v_vec[c]) ^ 2 })
   seq_loss + mem_loss
@@ -1277,10 +1282,10 @@ fn main() <Console, Alloc> {
   (k1, k_r1) = split(seeded(42))
   (k2, k3) = split(take k_r1)
   blk = FullBlock(
-    norm: rms_norm_init(),
-    attn: attention_init(take k1),
-    ffn: swiglu_init(take k2),
-    mem: titans(take k3),
+    norm: norm.init_rms(),
+    attn: attention.init(take k1),
+    ffn: swiglu.init(take k2),
+    mem: titans.init(take k3),
   )
   x: [8, 16]f32 = for t, c { float(t * 3 + c) * 0.02 - 0.2 }
   target: [8, 16]f32 = for t, c { float(t + c * 2) * 0.02 - 0.2 }

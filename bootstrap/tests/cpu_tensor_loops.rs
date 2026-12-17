@@ -225,18 +225,18 @@ fn main() <Console, Alloc> {
 /// boxed matrices matches the evaluator on every runnable native target.
 fn pc_settle_cpu_executable_matches_evaluator() {
     let source = r#"use std.console (Console, print)
-use std.nn.pc (PcNet, init_pc_net, init_state, settle_until, updates)
-use std.optim (sgd_step)
+use std.nn.pc (PcNet, init, init_state, settle_until, updates)
+use std.optim (sgd)
 use std.random (seeded)
 
 fn main() <Console, Alloc> {
-  model: PcNet[18, 18, 9] = init_pc_net(seeded(7))
+  model: PcNet[18, 18, 9] = init(seeded(7))
   input: [18]f32 = for i { (float((i * 7 + 3) % 19) - 9.0) * 0.05 }
   target: [9]f32 = for i { (float((i * 5 + 1) % 13) - 6.0) * 0.05 }
   state = init_state(model, input)
   settled = settle_until(model, state, input, target, state_lr: 0.1, tol: 0.0001, max_steps: 2)
   g = updates(model, settled.state, input, target)
-  next_model = sgd_step(model, g, 0.01)
+  next_model = sgd(model, g, 0.01)
   print("{settled.steps} {settled.energy} {next_model.w1[0, 0]}")
 }
 "#;

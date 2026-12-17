@@ -467,6 +467,7 @@ impl<'a> Checker<'a> {
         scope: &'a Scope,
         params: Vec<&'a str>,
         extra: Vec<Effect>,
+        is_code_fn: bool,
     ) {
         let mut body = Body {
             f: None,
@@ -503,7 +504,7 @@ impl<'a> Checker<'a> {
             comptime_names: Vec::new(),
             comptime_known: Set::default(),
             in_code: 0,
-            is_code_fn: false,
+            is_code_fn,
             owner: None,
         };
         let gives = self.expr(&mut body, value, &Want::Ty(needed.clone()));
@@ -514,6 +515,7 @@ impl<'a> Checker<'a> {
     /// `sig`: the parameters with one come after those without, and each
     /// default is as `default` requires.
     pub(super) fn defaults(&mut self, f: &'a Function, sig: &'a Signature) {
+        let is_code_fn = code::is_code_fn(self.defs, sig);
         let names: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
         let mut first = None;
         let positional = (f.params.iter())
@@ -536,7 +538,7 @@ impl<'a> Checker<'a> {
                 (Some(value), _) => {
                     first = first.or(Some(p.name.as_str()));
                     let extra = sig.fn_effects.get(i).cloned().unwrap_or_default();
-                    self.default(value, ty, &sig.scope, names.clone(), extra);
+                    self.default(value, ty, &sig.scope, names.clone(), extra, is_code_fn);
                 }
                 (None, Some(q)) if ordered => self.errors.push(
                     Error::new(
