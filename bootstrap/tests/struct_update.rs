@@ -32,6 +32,10 @@ pub const ONCE: &[Test] = &[
         "struct_update_refuses_invalid_uses",
         struct_update_refuses_invalid_uses,
     ),
+    (
+        "struct_update_preserves_proof_discard_and_borrow_soundness",
+        struct_update_preserves_proof_discard_and_borrow_soundness,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -314,6 +318,180 @@ fn struct_update_refuses_invalid_uses() {
     ];
     for (src, expected) in cases {
         let errs = check(src.as_bytes()).expect_err("invalid struct update must fail");
+        assert!(
+            errs.iter().any(|e| e.message.contains(expected)),
+            "expected error containing `{expected}` for:\n{src}\ngot: {errs:?}"
+        );
+    }
+}
+
+/// Struct updates preserve proof soundness (simple statement proof fields
+/// carry base facts for unchanged fields and re-verify overridden fields;
+/// compound proof fields must be re-supplied), linearity (`without Discard`
+/// fields cannot be silently dropped by an override on consuming updates),
+/// and borrow/evaluation-order soundness (overrides may read the base but
+/// cannot mutate or move from it).
+fn struct_update_preserves_proof_discard_and_borrow_soundness() {
+    // Positive: updating an unrelated field of a struct with a simple proof
+    // field succeeds because `p.x > 0` holds from `p`.
+    let positive_simple_proof = r#"
+use std.console (Console, print)
+
+struct Pos {
+  x: i32
+  y: i32
+  ok: x > 0
+}
+
+fn move_y(p: Pos) -> Pos {
+  Pos(..p, y: 42)
+}
+
+fn main() <Console, Alloc> {
+  p = Pos(x: 7, y: 1)
+  p2 = move_y(p)
+  print("{p2.x} {p2.y}")
+}
+"#;
+    assert_eq!(run(positive_simple_proof), says(&["7 42"]));
+
+    // Negative cases covering all 3 soundness properties.
+    let refused = [
+        // Blocker 1a: Forged compound proof field (`Sorted(..take s, xs: [10, 1])`).
+        (
+            r#"
+struct Sorted {
+  xs: List[Byte]
+  ordered: fn(i: Nat, j: Nat, p: i < j and j < xs.size) -> xs[i] <= xs[j]
+}
+
+fn main() <Alloc> {
+  xs: List[Byte] = [1]
+  s = Sorted(
+    xs: xs,
+    ordered: fn(i: Nat, j: Nat, p: i < j and j < xs.size) -> xs[i] <= xs[j] { arith },
+  )
+  _ = Sorted(..take s, xs: [10, 1])
+}
+"#,
+            "ordered",
+        ),
+        // Blocker 1b: Violated simple proof field (`Pos(..p, x: -5)`).
+        (
+            r#"
+struct Pos {
+  x: i32
+  y: i32
+  ok: x > 0
+}
+
+fn bad(p: Pos) -> Pos {
+  Pos(..p, x: -5)
+}
+
+fn main() {
+  _ = bad(Pos(x: 1, y: 2))
+}
+"#,
+            "-5 > 0",
+        ),
+        // Blocker 2a: Overriding a `without Discard` field on `..take h`.
+        (
+            r#"
+struct Key {
+  id: i32
+}
+
+without Copy for Key
+without Discard for Key
+
+struct Holder {
+  k: Key
+  tag: i32
+}
+
+fn bad(h: take Holder) -> Holder {
+  Holder(..take h, k: Key(id: 2))
+}
+
+fn main() {
+  h = bad(Holder(k: Key(id: 1), tag: 0))
+  _ = h.tag
+}
+"#,
+            "replacing it discards it",
+        ),
+        // Blocker 2b: Overriding a `without Discard` field on a temporary `..make_holder()`.
+        (
+            r#"
+struct Key {
+  id: i32
+}
+
+without Copy for Key
+without Discard for Key
+
+struct Holder {
+  k: Key
+  tag: i32
+}
+
+fn make_holder() -> Holder {
+  Holder(k: Key(id: 1), tag: 0)
+}
+
+fn bad() -> Holder {
+  Holder(..make_holder(), k: Key(id: 2))
+}
+
+fn main() {
+  h = bad()
+  _ = h.tag
+}
+"#,
+            "Discard",
+        ),
+        // Blocker 3a: Mutating `s.items` inside an override while `..take s` reads `s`.
+        (
+            r#"
+struct State {
+  items: List[i32]
+  step: i32
+}
+
+fn main() <Alloc> {
+  mut s = State(items: [1, 2], step: 0)
+  _ = State(..take s, step: if true {
+    push(mut s.items, 10)
+    99
+  } else {
+    0
+  })
+}
+"#,
+            "base",
+        ),
+        // Blocker 3b: Moving `take s.items` inside an override while `..take s` reads `s`.
+        (
+            r#"
+struct State {
+  items: List[i32]
+  step: i32
+}
+
+fn bad(s: take State) -> State {
+  State(..take s, items: take s.items)
+}
+
+fn main() <Alloc> {
+  _ = bad(State(items: [1, 2], step: 0))
+}
+"#,
+            "base",
+        ),
+    ];
+    for (src, expected) in refused {
+        let errs = check(src.as_bytes()).expect_err("unsound struct update must fail");
         assert!(
             errs.iter().any(|e| e.message.contains(expected)),
             "expected error containing `{expected}` for:\n{src}\ngot: {errs:?}"

@@ -1857,7 +1857,7 @@ impl<'a> Checker<'a> {
     pub(super) fn check_struct_proof_fields(&mut self, body: &mut Body<'a>, call: &Call, s: usize) {
         let def = &self.defs.file.structs[s];
         let mut map = HashMap::new();
-        for arg in &call.args {
+        for arg in call.field_args() {
             if let Some((name, _)) = &arg.name
                 && let Some(i) = def.fields.iter().position(|f| &f.name == name)
                 && !self.defs.is_proof_ty(&self.defs.fields[s][i])
@@ -1865,7 +1865,22 @@ impl<'a> Checker<'a> {
                 map.insert(name.clone(), arg.value.clone());
             }
         }
-        for arg in &call.args {
+        if let Some(base) = call.base() {
+            for (i, field) in def.fields.iter().enumerate() {
+                if !self.defs.is_proof_ty(&self.defs.fields[s][i]) && !map.contains_key(&field.name)
+                {
+                    map.insert(
+                        field.name.clone(),
+                        Expr::Field {
+                            of: Box::new(base.value.clone()),
+                            name: field.name.clone(),
+                            pos: base.value.pos(),
+                        },
+                    );
+                }
+            }
+        }
+        for arg in call.field_args() {
             if let Some((name, _)) = &arg.name
                 && let Some(i) = def.fields.iter().position(|f| &f.name == name)
                 && def.fields[i].ty.statement.is_none()
