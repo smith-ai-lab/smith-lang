@@ -446,6 +446,45 @@ impl<'a> Lowering<'a> {
         let defs = self.typed.defs;
         let def = &defs.file.structs[s];
         let mut fields: Vec<Vec<form::Value>> = vec![Vec::new(); def.fields.len()];
+        if let Some(base) = call.base() {
+            let (base_ty, base_raw) = self.expr(out, &base.value, env);
+            let base_opened = self.open(out, &base_ty, &base_raw);
+            let mut base_fields = Vec::with_capacity(def.fields.len());
+            let mut at_scalar = 0;
+            for field_ty in &defs.fields[s] {
+                let sub_ty = field_ty.subst(inner);
+                let sz = self.size(&sub_ty);
+                base_fields.push(base_opened[at_scalar..at_scalar + sz].to_vec());
+                at_scalar += sz;
+            }
+            let mut overridden = vec![false; def.fields.len()];
+            for Arg { name, value, .. } in call.field_args() {
+                let (_, value) = self.expr(out, value, env);
+                let (name, _) = name.as_ref().expect("checked");
+                let at = def
+                    .fields
+                    .iter()
+                    .position(|f| &f.name == name)
+                    .expect("checked");
+                fields[at] = value;
+                overridden[at] = true;
+            }
+            let consumes = self.typed.drops.consumed_updates.contains(&addr(call));
+            for i in 0..def.fields.len() {
+                if !overridden[i] {
+                    fields[i] = std::mem::take(&mut base_fields[i]);
+                } else if consumes {
+                    let field_ty = defs.fields[s][i].subst(inner);
+                    self.drop_value(out, &field_ty, &base_fields[i]);
+                    if self.asking && self.holds_handle(&field_ty, &mut Vec::new()) {
+                        self.closing = true;
+                        self.close_value(out, &field_ty, &base_fields[i]);
+                        self.closing = false;
+                    }
+                }
+            }
+            return fields.concat();
+        }
         for Arg { name, value, .. } in &call.args {
             let (_, value) = self.expr(out, value, env);
             let (name, _) = name.as_ref().expect("checked");

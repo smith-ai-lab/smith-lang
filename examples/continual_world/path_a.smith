@@ -153,7 +153,7 @@ pub fn observe_latent_step(
   }
 
   StepResult(
-    model: PathA(encoder: model.encoder, memory: next_mem, pc: next_pc),
+    model: PathA(..model, memory: next_mem, pc: next_pc),
     pred: pred,
     pre_energy: pre_e,
     settled_energy: settled.energy,

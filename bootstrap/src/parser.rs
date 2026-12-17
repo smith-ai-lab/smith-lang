@@ -769,6 +769,22 @@ pub struct Call {
     pub end: Pos,
 }
 
+impl Call {
+    /// The `..[take] expr` base of a struct update, if this call starts with one.
+    pub fn base(&self) -> Option<&Arg> {
+        self.args.first().filter(|a| a.spread.is_some())
+    }
+
+    /// The regular arguments of a call, excluding any leading struct-update base.
+    pub fn field_args(&self) -> &[Arg] {
+        if self.base().is_some() {
+            &self.args[1..]
+        } else {
+            &self.args
+        }
+    }
+}
+
 /// An argument, given by position or by the name of its parameter, or a
 /// lambda written after the call, which is its last argument and is for its
 /// last parameter.
@@ -795,6 +811,9 @@ pub struct Arg {
     /// Where `|>` piped this argument into the call, if it was piped:
     /// a piped argument cannot be `mut` or `take`.
     pub piped: Option<Pos>,
+    /// Where `..` is written before this argument, if it is the base of a
+    /// struct update (`S(..base, field: value)` or `S(..take base, ...)`).
+    pub spread: Option<Pos>,
 }
 
 /// Parses a file into its definitions.
@@ -2358,6 +2377,9 @@ impl Parser<'_> {
                 )
                 .with_fix("write a call with parentheses on the right of `|>`, as `x |> f()`"));
             };
+            if let Some(spread_pos) = call.base().and_then(|a| a.spread) {
+                return Err(Error::new(spread_pos, "cannot pipe into a struct update"));
+            }
             call.args.insert(
                 0,
                 Arg {
@@ -2370,6 +2392,7 @@ impl Parser<'_> {
                     take: None,
                     written: false,
                     piped: Some(op_pos),
+                    spread: None,
                 },
             );
             let call = Expr::Call(call);

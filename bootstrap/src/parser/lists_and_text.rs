@@ -58,6 +58,7 @@ fn interpolated(
             take: None,
             written: false,
             piped: None,
+            spread: None,
         }],
         end: pos,
     }))
@@ -165,6 +166,7 @@ pub(super) fn range_expr(start: Expr, end: Expr, op_pos: Pos) -> Expr {
         take: None,
         written: false,
         piped: None,
+        spread: None,
     };
     Expr::Call(Call {
         through: None,

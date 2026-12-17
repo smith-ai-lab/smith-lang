@@ -13,6 +13,7 @@ built:
   - "`case_name` and `code` patterns: `.fn`, `.match`, `.for`, and `.loop` accepted as enum case names, and `code { ... }` patterns in `match` arms"
   - "`??`: right-associative fallback operator over `Try` at lowest binary precedence (below `|>`), allowing `return [ expr ]` or `break` as its right side"
   - "`is`: pattern-matching predicate `expr is pattern` at comparison precedence, giving `bool` and refusing variable bindings in `pattern`"
+  - "`args`: base-first struct update `\"..\" [ \"take\" ] expr [ \",\" [ arg { \",\" arg } [ \",\" ] ] ]` as the first entry of a struct construction's argument list"
 ---
 
 # Smith grammar
@@ -114,7 +115,8 @@ operand    = { "not" } unary ;
 unary      = [ "-" | "try" ] postfix ;
 postfix    = primary { call | "[" index { "," index } "]" | "." case_name } ;
 call       = "(" [ args ] ")" [ lambda ] | lambda ;
-args       = arg { "," arg } [ "," ] ;
+args       = ".." [ "take" ] expr [ "," [ arg { "," arg } [ "," ] ] ]
+           | arg { "," arg } [ "," ] ;
 arg        = [ IDENT ":" ] [ "mut" | "take" ] expr ;   (* `mut` before a place a function changes, `take` before a name or a place it is given *)
 index      = expr | [ expr ] ".." [ expr ] ;
 primary    = IDENT | LITERAL | string | "(" [ expr { "," expr } ] ")" | array

@@ -733,6 +733,7 @@ impl Parser<'_> {
             take: None,
             written: false,
             piped: None,
+            spread: None,
         }))
     }
 
@@ -1065,7 +1066,47 @@ impl Parser<'_> {
             if self.tok() == &Tok::Punct(")") {
                 break;
             }
-            args.push(self.arg()?);
+            if self.tok() == &Tok::Punct("..") {
+                let spread_pos = self.pos();
+                if !args.is_empty() {
+                    if args[0].spread.is_some() {
+                        return Err(Error::new(spread_pos, "a struct update has only one base"));
+                    }
+                    return Err(Error::new(
+                        spread_pos,
+                        "the base of a struct update must come first, as `S(..base, field: value)`",
+                    ));
+                }
+                self.bump();
+                self.skip_newlines();
+                if self.tok() == &Tok::Keyword("mut") {
+                    return Err(Error::new(
+                        self.pos(),
+                        "the base of a struct update cannot be `mut`",
+                    )
+                    .with_fix("write `take` to move it, or leave `mut` out to copy its fields"));
+                }
+                let take = (self.tok() == &Tok::Keyword("take")).then(|| self.pos());
+                if take.is_some() {
+                    self.bump();
+                    self.skip_newlines();
+                }
+                let value = self.expr()?;
+                args.push(Arg {
+                    name: None,
+                    value,
+                    after: false,
+                    mutable: None,
+                    given_back: false,
+                    keeps: false,
+                    take,
+                    written: true,
+                    piped: None,
+                    spread: Some(spread_pos),
+                });
+            } else {
+                args.push(self.arg()?);
+            }
             self.skip_newlines();
             match self.tok() {
                 Tok::Punct(",") => {
@@ -1108,6 +1149,7 @@ impl Parser<'_> {
             take,
             written: true,
             piped: None,
+            spread: None,
         })
     }
 }

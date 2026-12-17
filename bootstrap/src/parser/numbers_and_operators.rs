@@ -199,6 +199,7 @@ impl Parser<'_> {
             take: None,
             written: false,
             piped: None,
+            spread: None,
         };
         Ok(Expr::Call(Call {
             through: None,
@@ -315,6 +316,7 @@ pub(super) fn compared(left: Expr, op: &str, right: Expr, op_pos: Pos) -> Expr {
                     take: None,
                     written: false,
                     piped: None,
+                    spread: None,
                 })
                 .collect(),
             end: op_pos,
