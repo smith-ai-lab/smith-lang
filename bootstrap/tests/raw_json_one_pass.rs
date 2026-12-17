@@ -170,7 +170,7 @@ fn main() <Console, Alloc> {{
 }
 
 /// For valid and invalid JSON texts, `from_json` of `RawJson` produces `.ok`
-/// with the exact same bytes as `raw_json`, or the exact same error otherwise.
+/// with the exact same bytes as `raw`, or the exact same error otherwise.
 fn raw_json_from_json_matches_raw_json_on_valid_and_invalid_inputs() {
     let source = r#"use std.console (Console, print)
 use std.deserialize (ReadError)

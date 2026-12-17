@@ -1,4 +1,4 @@
-//! `std.http.at(path, body)` mounts a `Messages` server (such as `std.mcp.mcp`)
+//! `std.http.at(path, body)` mounts a `Messages` server (such as `std.mcp.server`)
 //! at a path inside `with routes()`, translating HTTP POST requests to
 //! `Incoming` (with lowercased header names) and `Reply` to HTTP responses
 //! (200 JSON, 202 empty, 4xx JSON), answering non-POST requests with 405, and

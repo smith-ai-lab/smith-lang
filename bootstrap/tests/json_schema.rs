@@ -1,6 +1,6 @@
 //! The describer of JSON Schema in `std.jsonschema` gives the draft 2020-12 schema of
 //! a type, which the Model Context Protocol takes as its default dialect, for
-//! the JSON that `to_json_as` writes and `from_json_as` reads with the same
+//! the JSON that `encode_as` writes and `from_json_as` reads with the same
 //! settings: every value of a generated type, written as JSON, fits the schema
 //! of its type, and a field is left out of `required` exactly where
 //! `from_json` reads a missing one. A small checker of schemas, which knows

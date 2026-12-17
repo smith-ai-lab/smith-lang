@@ -735,7 +735,7 @@ fn every_value_is_written_as_the_model_says_for_each_setting_and_is_json_that_re
         let printed = prints(source);
         let lines = lines(&printed);
         let mut settings: Vec<Settings> = SETTINGS.to_vec();
-        // `to_json` is the first setting.
+        // `encode` is the first setting.
         settings.push(SETTINGS[0]);
         assert_eq!(lines.len(), settings.len(), "{source}");
         for (line, settings) in lines.iter().zip(settings) {
