@@ -18,6 +18,10 @@ pub const ONCE: &[Test] = &[
         "cpu_gemm_large_f64_and_batched_emit_parallel_for_and_compile_all_targets",
         cpu_gemm_large_f64_and_batched_emit_parallel_for_and_compile_all_targets,
     ),
+    (
+        "arm64_sme_emits_standard_armv9_fmopa_and_runtime_probe_without_external_blas",
+        arm64_sme_emits_standard_armv9_fmopa_and_runtime_probe_without_external_blas,
+    ),
 ];
 
 pub const MACHINE: &[Test] = &[(
@@ -201,16 +205,105 @@ fn main() <Console, Alloc> {
     }
 }
 
+fn contains_u32_le(bytes: &[u8], word: u32) -> bool {
+    let needle = word.to_le_bytes();
+    bytes.windows(4).any(|w| w == needle)
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Verifies that Linux ARM64 and macOS ARM64 GEMM executables emit standard
+/// ARMv9 SME instructions (`smstart`, `zero {za}`, `fmopa za0.s`, `fmopa za0.d`,
+/// `smstop`) with runtime feature probes and zero external BLAS/Accelerate
+/// linkage, while Windows ARM64 and `aarch64-none` stay on the NEON fallback.
+fn arm64_sme_emits_standard_armv9_fmopa_and_runtime_probe_without_external_blas() {
+    let source = r#"use std.console (Console, print)
+
+fn main() <Console, Alloc> {
+  a: [5, 5]f32 = for i, k { float(i + k + 1) }
+  b: [5, 5]f32 = for k, j { float(k + j + 1) }
+  c = for i, j { sum(for k { a[i, k] * b[k, j] }) }
+
+  da: [5, 5]f64 = for i, k { float(i + k + 1) }
+  db: [5, 5]f64 = for k, j { float(k + j + 1) }
+  dc = for i, j { sum(for k { da[i, k] * db[k, j] }) }
+
+  print("{c[0, 0]} {dc[0, 0]}")
+}
+"#;
+    const SMSTART: u32 = 0xd503_477f;
+    const SMSTOP: u32 = 0xd503_467f;
+    const ZERO_ZA: u32 = 0xc008_00ff;
+    const FMOPA_ZA0_S: u32 = 0x8082_4000;
+    const FMOPA_ZA0_D: u32 = 0x80c2_4000;
+
+    for &target in Target::ALL {
+        let name = target.name();
+        if !name.contains("arm64") && !name.contains("aarch64") {
+            continue;
+        }
+        let bytes = compile(source.as_bytes(), target)
+            .unwrap_or_else(|e| panic!("compile failed for {target:?}: {e:?}"));
+
+        assert!(
+            !contains_bytes(&bytes, b"Accelerate"),
+            "{target:?} must not link Accelerate"
+        );
+        assert!(
+            !contains_bytes(&bytes, b"cblas"),
+            "{target:?} must not link BLAS"
+        );
+
+        if name.starts_with("linux") || name.starts_with("macos") {
+            assert!(
+                contains_u32_le(&bytes, SMSTART),
+                "{target:?} missing smstart"
+            );
+            assert!(contains_u32_le(&bytes, SMSTOP), "{target:?} missing smstop");
+            assert!(
+                contains_u32_le(&bytes, ZERO_ZA),
+                "{target:?} missing zero {{za}}"
+            );
+            assert!(
+                contains_u32_le(&bytes, FMOPA_ZA0_S),
+                "{target:?} missing fmopa za0.s"
+            );
+            assert!(
+                contains_u32_le(&bytes, FMOPA_ZA0_D),
+                "{target:?} missing fmopa za0.d"
+            );
+            if name.starts_with("macos") {
+                assert!(
+                    contains_bytes(&bytes, b"_sysctlbyname\0"),
+                    "{target:?} missing _sysctlbyname import"
+                );
+            }
+        } else {
+            assert!(
+                !contains_u32_le(&bytes, SMSTART),
+                "{target:?} should fall back to NEON without emitting smstart"
+            );
+        }
+    }
+}
+
 /// Runs native executables (and the Linux ARM64 binary under `qemu-aarch64`
-/// when installed) across aligned, unaligned/edge (`1×1`, `3×5×7`, `17×19×23`,
-/// `65×65×65`, `127×129×65`), transposed (`NN`, `TN`, `NT`, `TT`), batched 3D,
-/// and `f32`/`f64` GEMM contractions, checking exact numerical agreement with
-/// Rust `f64` reference computations and determinism across repeated runs.
+/// across both NEON fallback `-cpu cortex-a53` and ARMv9 SME `fmopa` at
+/// `SVL=128/256/512` bits when installed) across aligned, unaligned/edge
+/// (`1×1`, `3×5×7`, `17×19×23`, `17×135×19` multi-`kc`, `65×65×65`,
+/// `127×129×65`), transposed (`NN`, `TN`, `NT`, `TT`), batched 3D, `f32`/`f64`,
+/// and callee-saved `D8..D15` preservation across GEMM calls.
 fn cpu_gemm_simd_microkernels_match_reference_across_shapes_and_transposes() {
     let source = r#"use std.console (Console, print)
 
 fn gemm_f32_17(a: [17, 23]f32, b: [23, 19]f32) -> [17, 19]f32 {
   for i, j { sum(for k { a[i, k] * b[k, j] }) }
+}
+
+fn gemm_f32_17_tn(at: [23, 17]f32, b: [23, 19]f32) -> [17, 19]f32 {
+  for i, j { sum(for k { at[k, i] * b[k, j] }) }
 }
 
 fn gemm_f32_17_nt(a: [17, 23]f32, bt: [19, 23]f32) -> [17, 19]f32 {
@@ -223,6 +316,14 @@ fn gemm_f32_17_tt(at: [23, 17]f32, bt: [19, 23]f32) -> [17, 19]f32 {
 
 fn gemm_f64_17_nt(a: [17, 23]f64, bt: [19, 23]f64) -> [17, 19]f64 {
   for i, j { sum(for k { a[i, k] * bt[j, k] }) }
+}
+
+fn gemm_f32_k135(a: [17, 135]f32, b: [135, 19]f32) -> [17, 19]f32 {
+  for i, j { sum(for k { a[i, k] * b[k, j] }) }
+}
+
+fn gemm_f64_k135(a: [17, 135]f64, b: [135, 19]f64) -> [17, 19]f64 {
+  for i, j { sum(for k { a[i, k] * b[k, j] }) }
 }
 
 fn gemm_f32_127(a: [127, 65]f32, b: [65, 129]f32) -> [127, 129]f32 {
@@ -238,18 +339,32 @@ fn gemm_batch_f32(a: [3, 17, 23]f32, bt: [3, 19, 23]f32) -> [3, 17, 19]f32 {
 }
 
 fn main() <Console, Alloc> {
+  // Keep live f64 values across GEMM calls to verify D8..D15 preservation.
+  keep1: f64 = 123.456
+  keep2: f64 = -789.125
+
   a17: [17, 23]f32 = for i, k { float((i * 11 + k * 5 + 3) % 19) * 0.125 - 1.0 }
   at17: [23, 17]f32 = for k, i { float((i * 11 + k * 5 + 3) % 19) * 0.125 - 1.0 }
   b17: [23, 19]f32 = for k, j { float((k * 7 + j * 3 + 1) % 17) * 0.125 - 0.75 }
   bt17: [19, 23]f32 = for j, k { float((k * 7 + j * 3 + 1) % 17) * 0.125 - 0.75 }
 
   c17_nn = gemm_f32_17(a17, b17)
+  c17_tn = gemm_f32_17_tn(at17, b17)
   c17_nt = gemm_f32_17_nt(a17, bt17)
   c17_tt = gemm_f32_17_tt(at17, bt17)
 
   da17: [17, 23]f64 = for i, k { float((i * 11 + k * 5 + 3) % 19) * 0.125 - 1.0 }
   dbt17: [19, 23]f64 = for j, k { float((k * 7 + j * 3 + 1) % 17) * 0.125 - 0.75 }
   dc17_nt = gemm_f64_17_nt(da17, dbt17)
+
+  // Multi-kc (K = 135 > 128) exercises partial-C ZA reload and accumulation.
+  ak135: [17, 135]f32 = for i, k { float((i * 7 + k * 3 + 1) % 17) * 0.0625 - 0.5 }
+  bk135: [135, 19]f32 = for k, j { float((k * 5 + j * 11 + 2) % 13) * 0.0625 - 0.25 }
+  ck135 = gemm_f32_k135(ak135, bk135)
+
+  dak135: [17, 135]f64 = for i, k { float((i * 7 + k * 3 + 1) % 17) * 0.0625 - 0.5 }
+  dbk135: [135, 19]f64 = for k, j { float((k * 5 + j * 11 + 2) % 13) * 0.0625 - 0.25 }
+  dck135 = gemm_f64_k135(dak135, dbk135)
 
   a127: [127, 65]f32 = for i, k { float((i * 5 + k * 7 + 1) % 23) * 0.0625 - 0.5 }
   b127: [65, 129]f32 = for k, j { float((k * 13 + j * 3 + 2) % 19) * 0.0625 - 0.5 }
@@ -264,13 +379,17 @@ fn main() <Console, Alloc> {
   bbt: [3, 19, 23]f32 = for b, j, k { float((b * 11 + k * 5 + j * 2 + 1) % 17) * 0.125 - 0.75 }
   bc = gemm_batch_f32(ba, bbt)
 
-  print("{c17_nn[0, 0]} {c17_nn[16, 18]} {c17_nt[0, 0]} {c17_nt[16, 18]} {c17_tt[0, 0]} {c17_tt[16, 18]} {dc17_nt[0, 0]} {dc17_nt[16, 18]} {c127_1[0, 0]} {c127_1[63, 64]} {c127_1[126, 128]} {c127_2[0, 0]} {c127_2[63, 64]} {c127_2[126, 128]} {dc65[0, 0]} {dc65[32, 33]} {dc65[64, 64]} {bc[0, 0, 0]} {bc[2, 16, 18]}")
+  print("{c17_nn[0, 0]} {c17_nn[16, 18]} {c17_tn[0, 0]} {c17_tn[16, 18]} {c17_nt[0, 0]} {c17_nt[16, 18]} {c17_tt[0, 0]} {c17_tt[16, 18]} {dc17_nt[0, 0]} {dc17_nt[16, 18]} {ck135[0, 0]} {ck135[16, 18]} {dck135[0, 0]} {dck135[16, 18]} {c127_1[0, 0]} {c127_1[63, 64]} {c127_1[126, 128]} {c127_2[0, 0]} {c127_2[63, 64]} {c127_2[126, 128]} {dc65[0, 0]} {dc65[32, 33]} {dc65[64, 64]} {bc[0, 0, 0]} {bc[2, 16, 18]} {keep1} {keep2}")
 }
 "#;
 
     let a17 = |i: usize, k: usize| (((i * 11 + k * 5 + 3) % 19) as f64) * 0.125 - 1.0;
     let b17 = |k: usize, j: usize| (((k * 7 + j * 3 + 1) % 17) as f64) * 0.125 - 0.75;
     let g17 = |i: usize, j: usize| -> f64 { (0..23).map(|k| a17(i, k) * b17(k, j)).sum() };
+
+    let ak135 = |i: usize, k: usize| (((i * 7 + k * 3 + 1) % 17) as f64) * 0.0625 - 0.5;
+    let bk135 = |k: usize, j: usize| (((k * 5 + j * 11 + 2) % 13) as f64) * 0.0625 - 0.25;
+    let gk135 = |i: usize, j: usize| -> f64 { (0..135).map(|k| ak135(i, k) * bk135(k, j)).sum() };
 
     let a127 = |i: usize, k: usize| (((i * 5 + k * 7 + 1) % 23) as f64) * 0.0625 - 0.5;
     let b127 = |k: usize, j: usize| (((k * 13 + j * 3 + 2) % 19) as f64) * 0.0625 - 0.5;
@@ -299,6 +418,12 @@ fn main() <Console, Alloc> {
         g17(16, 18),
         g17(0, 0),
         g17(16, 18),
+        g17(0, 0),
+        g17(16, 18),
+        gk135(0, 0),
+        gk135(16, 18),
+        gk135(0, 0),
+        gk135(16, 18),
         g127(0, 0),
         g127(63, 64),
         g127(126, 128),
@@ -310,6 +435,8 @@ fn main() <Console, Alloc> {
         g65(64, 64),
         gbatch(0, 0, 0),
         gbatch(2, 16, 18),
+        123.456,
+        -789.125,
     ];
 
     let check_output = |stdout: &str, label: &str| {
@@ -317,21 +444,30 @@ fn main() <Console, Alloc> {
         assert_close(&actual, &expected, 1e-4, label);
         // f64 outputs must be accurate to f64 precision.
         assert_close(
-            &actual[6..8],
-            &expected[6..8],
+            &actual[8..10],
+            &expected[8..10],
             1e-12,
             &format!("{label} f64 17x19"),
         );
         assert_close(
-            &actual[14..17],
-            &expected[14..17],
+            &actual[12..14],
+            &expected[12..14],
+            1e-12,
+            &format!("{label} f64 17x135x19"),
+        );
+        assert_close(
+            &actual[20..23],
+            &expected[20..23],
             1e-12,
             &format!("{label} f64 65x65"),
         );
+        // Callee-saved D8..D15 values must be preserved exactly across GEMM calls.
+        assert_eq!(actual[25], 123.456, "{label}: keep1 preserved");
+        assert_eq!(actual[26], -789.125, "{label}: keep2 preserved");
         // Repeated multi-threaded runs must be bit-for-bit identical.
-        assert_eq!(actual[8], actual[11], "{label}: repeat 127x129 (0,0)");
-        assert_eq!(actual[9], actual[12], "{label}: repeat 127x129 (63,64)");
-        assert_eq!(actual[10], actual[13], "{label}: repeat 127x129 (126,128)");
+        assert_eq!(actual[14], actual[17], "{label}: repeat 127x129 (0,0)");
+        assert_eq!(actual[15], actual[18], "{label}: repeat 127x129 (63,64)");
+        assert_eq!(actual[16], actual[19], "{label}: repeat 127x129 (126,128)");
     };
 
     for target in runnable() {
@@ -347,7 +483,8 @@ fn main() <Console, Alloc> {
         check_output(&stdout, &format!("target {target:?}"));
     }
 
-    // Also verify Linux ARM64 NEON+FMLA executable under `qemu-aarch64` when installed.
+    // Also verify Linux ARM64 binary under `qemu-aarch64` across both the NEON
+    // fallback (`cortex-a53`) and ARMv9 SME `fmopa` (`SVL=128/256/512` bits).
     if !fingerprinting()
         && std::process::Command::new("qemu-aarch64")
             .arg("--version")
@@ -364,20 +501,28 @@ fn main() <Console, Alloc> {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("program");
         crate::executable::write(&path, &bytes);
-        let output = crate::clock::output_within(
-            std::process::Command::new("qemu-aarch64").arg(&path),
-            true,
-        )
-        .unwrap();
+        for (cpu, label) in [
+            ("cortex-a53", "qemu-aarch64 NEON fallback (cortex-a53)"),
+            (
+                "max,sme128=on,sme256=off,sme512=off",
+                "qemu-aarch64 SME fmopa (SVL=128)",
+            ),
+            ("max", "qemu-aarch64 SME fmopa (SVL=256)"),
+            ("max,sme512=on", "qemu-aarch64 SME fmopa (SVL=512 / M4)"),
+        ] {
+            let mut cmd = std::process::Command::new("qemu-aarch64");
+            cmd.arg("-cpu").arg(cpu).arg(&path);
+            let output = crate::clock::output_within(&mut cmd, true).unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{label} exited with {:?}: {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+            check_output(&stdout, label);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "qemu-aarch64 exited with {:?}: {}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-        check_output(&stdout, "qemu-aarch64 arm64");
     }
 }

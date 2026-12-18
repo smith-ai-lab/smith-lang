@@ -29,6 +29,20 @@ pub fn emit(program: &Program) -> (Vec<u8>, Vec<Part>) {
             });
         return (executable, super::shifted(parts, code_addr));
     }
+    if program.uses_gemm() {
+        let code_len = asm.len() + data.iter().map(|(_, d)| d.len()).sum::<usize>();
+        let bss_bytes = ((elf::SME_CAPS_SLOT + 1) * 8) as u64;
+        let (executable, code_addr) = elf::executable_with_bss(
+            Machine::Aarch64,
+            code_len,
+            bss_bytes,
+            |code_addr, bss_addr| {
+                super::write_addresses(program, &mut data, asm.code_len(), code_addr);
+                asm.finish(&data, code_addr, bss_addr)
+            },
+        );
+        return (executable, super::shifted(parts, code_addr));
+    }
     // The executable is loaded where it asks to be, so an address among the
     // data is written as the build knows it.
     super::write_addresses(program, &mut data, asm.code_len(), CODE_ADDRESS);
@@ -475,6 +489,106 @@ impl System for Linux {
     }
 
     fn arguments_by_call(_: &mut Asm) {}
+
+    const HAS_SME: bool = true;
+
+    /// Probes `AT_HWCAP2` (`HWCAP2_SME = 1 << 23`, `HWCAP2_SME_F64F64 = 1 << 25`)
+    /// by reading `/proc/self/auxv` via raw Linux syscalls (`openat`, `read`,
+    /// `close`, zero libc) and caches the bitmask in `elf::SME_CAPS_SLOT`.
+    fn sme_caps(asm: &mut Asm) {
+        const SYS_OPENAT: u16 = 56;
+        const SYS_CLOSE: u16 = 57;
+        const AT_HWCAP2: u16 = 26;
+        const HWCAP2_SME_BIT: u32 = 23;
+        const HWCAP2_SME_F64F64_BIT: u32 = 25;
+        const X9: u32 = 9;
+        const X10: u32 = 10;
+        const X11: u32 = 11;
+        const X12: u32 = 12;
+        const X13: u32 = 13;
+        const X14: u32 = 14;
+        const X15: u32 = 15;
+
+        let done = asm.label();
+        let read_loop = asm.label();
+        let scan_loop = asm.label();
+        let scan_next = asm.label();
+        let close_fd = asm.label();
+        let store_caps = asm.label();
+
+        // Hot path: return cached capability bitmask if already probed.
+        asm.slot_address(X9, elf::SME_CAPS_SLOT);
+        asm.load(X0, 8, false, Place::At(X9));
+        asm.cbnz(X0, done);
+
+        // Slow path: probe `/proc/self/auxv` once per process.
+        asm.reserve_stack(512);
+        asm.mov64(X10, u64::from_le_bytes(*b"/proc/se"));
+        asm.store(Place::Frame(0), X10, 8);
+        asm.mov64(X10, u64::from_le_bytes(*b"lf/auxv\0"));
+        asm.store(Place::Frame(8), X10, 8);
+
+        asm.mov_w(X11, 1); // bit 0 = probed
+        asm.mov64(X0, -100i64 as u64); // AT_FDCWD
+        asm.stack_address(X1, 0);
+        asm.mov_w(X2, 0); // O_RDONLY
+        asm.mov_w(X3, 0);
+        asm.mov_w(X8, SYS_OPENAT);
+        asm.svc();
+        // cmp x0, #0; b.lt store_caps
+        asm.word(0xf100_001f);
+        asm.cond(LT, store_caps);
+
+        asm.mov(X10, X0); // fd
+        asm.bind(read_loop);
+        asm.mov(X0, X10);
+        asm.stack_address(X1, 16);
+        asm.mov_w(X2, 496); // 31 * 16 bytes
+        asm.mov_w(X8, SYS_READ);
+        asm.svc();
+        // cmp x0, #0; b.le close_fd
+        asm.word(0xf100_001f);
+        asm.cond(LE, close_fd);
+        asm.lsr_imm(X12, X0, 4); // number of 16-byte (key, val) entries
+        asm.cbz(X12, close_fd);
+        asm.stack_address(X13, 16);
+
+        asm.bind(scan_loop);
+        asm.load(X14, 8, false, Place::At(X13)); // key
+        asm.cbz(X14, close_fd); // AT_NULL
+        asm.mov_w(X15, AT_HWCAP2);
+        asm.cmp(X14, X15);
+        asm.cond(arm64::NE, scan_next);
+
+        // Found AT_HWCAP2: test HWCAP2_SME and HWCAP2_SME_F64F64.
+        asm.load(X14, 8, false, Place::Displaced { base: X13, disp: 8 });
+        asm.extract_bit(X15, X14, HWCAP2_SME_BIT);
+        asm.cbz(X15, close_fd);
+        asm.mov_w(X15, 2); // bit 1 = FEAT_SME
+        asm.orr_reg(X11, X11, X15);
+        asm.extract_bit(X15, X14, HWCAP2_SME_F64F64_BIT);
+        asm.cbz(X15, close_fd);
+        asm.mov_w(X15, 4); // bit 2 = FEAT_SME_F64F64
+        asm.orr_reg(X11, X11, X15);
+        asm.branch(close_fd);
+
+        asm.bind(scan_next);
+        asm.add_or_sub_imm(false, X13, X13, 16);
+        asm.add_or_sub_imm(true, X12, X12, 1);
+        asm.cbnz(X12, scan_loop);
+        asm.branch(read_loop);
+
+        asm.bind(close_fd);
+        asm.mov(X0, X10);
+        asm.mov_w(X8, SYS_CLOSE);
+        asm.svc();
+
+        asm.bind(store_caps);
+        asm.release_stack(512);
+        asm.store(Place::At(X9), X11, 8);
+        asm.mov(X0, X11);
+        asm.bind(done);
+    }
 }
 
 fn fd(stream: Stream) -> u16 {

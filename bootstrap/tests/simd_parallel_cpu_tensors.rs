@@ -331,8 +331,8 @@ fn main() <Console, Alloc> {
         let bytes = compile(source.as_bytes(), target)
             .unwrap_or_else(|e| panic!("failed to compile for {target:?}: {e:?}"));
         assert!(
-            bytes.len() < 100_000,
-            "executable for {target:?} exceeded 100 KB: {} bytes",
+            bytes.len() < 150_000,
+            "executable for {target:?} exceeded 150 KB: {} bytes",
             bytes.len()
         );
     }

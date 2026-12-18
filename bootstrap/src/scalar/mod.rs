@@ -1764,6 +1764,14 @@ impl Program {
         })
     }
 
+    /// Whether the program contains a CPU GEMM row-slice microkernel
+    /// (`<gemm_f32_rows>` or `<gemm_f64_rows>`).
+    pub fn uses_gemm(&self) -> bool {
+        self.functions
+            .iter()
+            .any(|f| f.name == "<gemm_f32_rows>" || f.name == "<gemm_f64_rows>")
+    }
+
     /// Whether the program dispatches GPU compute operations (`with device(gpu)`
     /// or `std.gpu` device buffers) or queries `gpu.available()`.
     pub fn uses_gpu(&self) -> bool {

@@ -1,0 +1,657 @@
+//! Hand-crafted ARMv9 SME (`smstart` / `fmopa` / `smstop`) 2×2-tile GEMM
+//! microkernels for `<gemm_f32_rows>` (`za0.s..za3.s`) and `<gemm_f64_rows>`
+//! (`za0.d..za3.d`, dispatched only when `FEAT_SME_F64F64` is present).
+//!
+//! Uses only standard documented ARMv9 SME and Streaming SVE instructions
+//! (never undocumented Apple AMX):
+//! - `smstart` (`MSR SVCRSMZA, #1`) / `smstop` (`MSR SVCRSMZA, #0`)
+//! - `rdsvl` (runtime Streaming Vector Length `SVL`, works for 128/256/512/1024/2048-bit)
+//! - `zero {za}`
+//! - `whilelo` predicates (`p0..p3`) for branchless arbitrary-dimension edge masking
+//! - `ld1w` / `ld1d` vector loads (`z0..z3`) and ZA horizontal slice loads/stores
+//! - `fmopa za0..za3` outer-product accumulate (4 tiles = `2*SVL_e × 2*SVL_e`,
+//!   e.g. `32×32` `f32` = 2,048 FLOPs per `k` step on Apple M4)
+//!
+//! ABI / Streaming-mode safety:
+//! - Entering `smstart` and exiting `smstop` zero `V0..V31` (including callee-saved
+//!   `D8..D15`). This kernel saves `D8..D15` before `smstart` and restores them
+//!   after `smstop`.
+//! - Between `smstart` and `smstop`, only integer GPR instructions and legal
+//!   Streaming SVE / SME instructions execute (no NEON or legacy scalar FP).
+
+use super::{Asm, EQ, HS, LO, LS, NE, Place, System, X0, X1, X2, X3, X4, X5, X6, X7, XZR};
+
+const X9: u32 = 9;
+const X10: u32 = 10;
+const X11: u32 = 11;
+const X12: u32 = 12;
+const X13: u32 = 13;
+const X14: u32 = 14;
+const X15: u32 = 15;
+const X19: u32 = 19;
+const X20: u32 = 20;
+const X21: u32 = 21;
+const X22: u32 = 22;
+const X23: u32 = 23;
+const X24: u32 = 24;
+const X25: u32 = 25;
+const X26: u32 = 26;
+const X27: u32 = 27;
+const X28: u32 = 28;
+
+// Stack frame layout (16-byte aligned, total 33,152 bytes).
+const SAVE_GP_BASE: u32 = 0; // X19..X28: 10 * 8 = 80 bytes [0..80)
+const SAVE_FP_BASE: u32 = 80; // D8..D15:   8 * 8 = 64 bytes [80..144)
+
+const S_C_PTR: u32 = 144;
+const S_A_PTR: u32 = 152;
+const S_B_PTR: u32 = 160;
+const S_N: u32 = 168;
+const S_K: u32 = 176;
+const S_A_TRANS: u32 = 184;
+const S_B_TRANS: u32 = 192;
+const S_START: u32 = 200;
+const S_END: u32 = 208;
+const S_C_ROW_BYTES: u32 = 216;
+const S_A_ROW_STRIDE: u32 = 224;
+const S_A_K_STRIDE: u32 = 232;
+const S_B_K_BYTES: u32 = 240;
+const S_SVL_E: u32 = 248;
+const S_TWO_SVL_BYTES: u32 = 256;
+const S_TWO_SVL_E: u32 = 264;
+const S_KC_STEP: u32 = 272;
+const S_KC: u32 = 280;
+const S_K_LEN: u32 = 288;
+const S_I: u32 = 296;
+const S_M_LEN: u32 = 304;
+const S_A_PANEL_PTR: u32 = 312;
+const S_A_PANEL_STRIDE: u32 = 320;
+const S_J: u32 = 328;
+
+const A_PACK_OFF: u32 = 384; // 16-byte aligned
+const PACK_BYTES: u32 = 16_384;
+const B_PACK_OFF: u32 = A_PACK_OFF + PACK_BYTES; // 16,768 (16-byte aligned)
+pub(super) const SME_FRAME_BYTES: u32 = B_PACK_OFF + PACK_BYTES; // 33,152
+
+const SME_KC_MAX: u32 = 128;
+
+/// Standard ARMv9 SME instruction encodings.
+pub(super) mod enc {
+    /// `smstart` (`MSR SVCRSMZA, #1`): enters Streaming SVE mode and enables ZA.
+    pub const SMSTART: u32 = 0xd503_477f;
+    /// `smstop` (`MSR SVCRSMZA, #0`): exits Streaming SVE mode and disables ZA.
+    pub const SMSTOP: u32 = 0xd503_467f;
+    /// `zero {za}`: zeros the entire ZA array (`za0.s..za3.s` / `za0.d..za7.d`).
+    pub const ZERO_ZA: u32 = 0xc008_00ff;
+
+    /// `rdsvl xd, #imm6`: reads Streaming Vector Length in bytes × `imm6`.
+    pub const fn rdsvl(rd: u32, imm6: i32) -> u32 {
+        0x04bf_5800 | (((imm6 as u32) & 0x3f) << 5) | (rd & 0x1f)
+    }
+
+    /// `whilelo pd.<s|d>, xn, xm`: 64-bit unsigned `<` predicate generation.
+    pub const fn whilelo(double: bool, pd: u32, rn: u32, rm: u32) -> u32 {
+        let base = if double { 0x25e0_1c00 } else { 0x25a0_1c00 };
+        base | ((rm & 0x1f) << 16) | ((rn & 0x1f) << 5) | (pd & 0xf)
+    }
+
+    /// `ld1w {zt.s}, pg/z, [xn{, #imm4, mul vl}]` or `ld1d {zt.d}, pg/z, [xn{, #imm4, mul vl}]`.
+    pub const fn ld1_z(double: bool, zt: u32, pg: u32, rn: u32, imm4: i32) -> u32 {
+        let base = if double { 0xa5e0_a000 } else { 0xa540_a000 };
+        base | (((imm4 as u32) & 0xf) << 16) | ((pg & 7) << 10) | ((rn & 0x1f) << 5) | (zt & 0x1f)
+    }
+
+    /// `fmopa za<da>.<s|d>, pn/m, pm/m, zn.<s|d>, zm.<s|d>`.
+    pub const fn fmopa(double: bool, zada: u32, pn: u32, pm: u32, zn: u32, zm: u32) -> u32 {
+        let base = if double { 0x80c0_0000 } else { 0x8080_0000 };
+        let tile = if double { zada & 7 } else { zada & 3 };
+        base | ((zm & 0x1f) << 16) | ((pm & 7) << 13) | ((pn & 7) << 10) | ((zn & 0x1f) << 5) | tile
+    }
+
+    /// `ld1{w|d} {za<zat>h.<s|d>[w<12+rv>, #off]}, pg/z, [xn{, xm, lsl #<2|3>}]`.
+    /// Passing `rm = 31` (`XZR`) selects the unindexed `[xn]` form.
+    pub const fn ld1_za_h(
+        double: bool,
+        zat: u32,
+        rv: u32,
+        pg: u32,
+        rn: u32,
+        rm: u32,
+        off: u32,
+    ) -> u32 {
+        let msz = if double { 3 } else { 2 };
+        let low = if double {
+            ((zat & 7) << 1) | (off & 1)
+        } else {
+            ((zat & 3) << 2) | (off & 3)
+        };
+        0xe000_0000
+            | (msz << 22)
+            | ((rm & 0x1f) << 16)
+            | ((rv & 3) << 13)
+            | ((pg & 7) << 10)
+            | ((rn & 0x1f) << 5)
+            | low
+    }
+
+    /// `st1{w|d} {za<zat>h.<s|d>[w<12+rv>, #off]}, pg, [xn{, xm, lsl #<2|3>}]`.
+    /// Passing `rm = 31` (`XZR`) selects the unindexed `[xn]` form.
+    pub const fn st1_za_h(
+        double: bool,
+        zat: u32,
+        rv: u32,
+        pg: u32,
+        rn: u32,
+        rm: u32,
+        off: u32,
+    ) -> u32 {
+        let msz = if double { 3 } else { 2 };
+        let low = if double {
+            ((zat & 7) << 1) | (off & 1)
+        } else {
+            ((zat & 3) << 2) | (off & 3)
+        };
+        0xe020_0000
+            | (msz << 22)
+            | ((rm & 0x1f) << 16)
+            | ((rv & 3) << 13)
+            | ((pg & 7) << 10)
+            | ((rn & 0x1f) << 5)
+            | low
+    }
+}
+
+/// Emits the complete ARMv9 SME 2×2-tile `fmopa` GEMM row-slice function.
+///
+/// Expects `X0 = start`, `X1 = end`, `X2 = ctx`. Preserves `X19..X28`,
+/// `D8..D15`, `X30`, and `SP`, and returns via `ret`.
+pub(super) fn emit_sme_gemm_rows<S: System>(asm: &mut Asm, double: bool) {
+    let elem: u32 = if double { 8 } else { 4 };
+    let elem_shift: u32 = if double { 3 } else { 2 };
+
+    if S::STACK_BY_PAGE {
+        asm.reserve_stack_by_page(SME_FRAME_BYTES);
+    } else {
+        asm.reserve_stack(SME_FRAME_BYTES);
+    }
+
+    let saved_gp = [X19, X20, X21, X22, X23, X24, X25, X26, X27, X28];
+    for (idx, &r) in saved_gp.iter().enumerate() {
+        asm.store(Place::Frame(SAVE_GP_BASE + (idx as u32) * 8), r, 8);
+    }
+
+    let epilogue_no_fp = asm.label();
+
+    // Quick exit if start >= end.
+    asm.cmp(X0, X1);
+    asm.cond(HS, epilogue_no_fp);
+
+    asm.store(Place::Frame(S_START), X0, 8);
+    asm.store(Place::Frame(S_END), X1, 8);
+
+    // Load ctx fields: [c_ptr, a_ptr, b_ptr, m, n, k, a_trans, b_trans].
+    asm.load(X19, 8, false, Place::At(X2)); // c_ptr
+    asm.store(Place::Frame(S_C_PTR), X19, 8);
+    asm.load(X20, 8, false, Place::Displaced { base: X2, disp: 8 }); // a_ptr
+    asm.store(Place::Frame(S_A_PTR), X20, 8);
+    asm.load(X21, 8, false, Place::Displaced { base: X2, disp: 16 }); // b_ptr
+    asm.store(Place::Frame(S_B_PTR), X21, 8);
+    asm.load(X22, 8, false, Place::Displaced { base: X2, disp: 24 }); // m
+    asm.load(X23, 8, false, Place::Displaced { base: X2, disp: 32 }); // n
+    asm.store(Place::Frame(S_N), X23, 8);
+    asm.load(X24, 8, false, Place::Displaced { base: X2, disp: 40 }); // k
+    asm.store(Place::Frame(S_K), X24, 8);
+    asm.load(X25, 8, false, Place::Displaced { base: X2, disp: 48 }); // a_trans
+    asm.store(Place::Frame(S_A_TRANS), X25, 8);
+    asm.load(X26, 8, false, Place::Displaced { base: X2, disp: 56 }); // b_trans
+    asm.store(Place::Frame(S_B_TRANS), X26, 8);
+
+    // If n == 0, nothing to do.
+    asm.cbz(X23, epilogue_no_fp);
+
+    // c_row_bytes = n * elem (X27)
+    asm.lsl_imm(X27, X23, elem_shift);
+    asm.store(Place::Frame(S_C_ROW_BYTES), X27, 8);
+
+    // b_k_bytes = k * elem (X9)
+    asm.lsl_imm(X9, X24, elem_shift);
+    asm.store(Place::Frame(S_B_K_BYTES), X9, 8);
+
+    // m_bytes = m * elem (X10)
+    asm.lsl_imm(X10, X22, elem_shift);
+
+    // a_row_stride / a_k_stride based on a_trans (X25).
+    asm.mov_w(X11, elem as u16);
+    asm.cmp_imm(X25, 0);
+    asm.csel(X12, X9, X11, EQ); // a_row_stride = (a_trans == 0) ? k*elem : elem
+    asm.csel(X13, X11, X10, EQ); // a_k_stride   = (a_trans == 0) ? elem   : m*elem
+    asm.store(Place::Frame(S_A_ROW_STRIDE), X12, 8);
+    asm.store(Place::Frame(S_A_K_STRIDE), X13, 8);
+
+    // If k == 0, zero C[start..end, 0..n] with integer stores and return without
+    // entering Streaming SVE mode.
+    let k_nonzero = asm.label();
+    asm.cbnz(X24, k_nonzero);
+    asm.sub_reg(X9, X1, X0); // rows = end - start
+    asm.mul_reg(X10, X0, X27);
+    asm.add(X10, X19, X10); // row_ptr = c_ptr + start * c_row_bytes
+    let z_row = asm.label();
+    let z_word = asm.label();
+    let z_next = asm.label();
+    asm.bind(z_row);
+    asm.mov(X11, X10);
+    asm.mov(X12, X27);
+    asm.bind(z_word);
+    asm.cbz(X12, z_next);
+    asm.store(Place::At(X11), XZR, elem);
+    asm.add_or_sub_imm(false, X11, X11, elem);
+    asm.add_or_sub_imm(true, X12, X12, elem);
+    asm.branch(z_word);
+    asm.bind(z_next);
+    asm.add(X10, X10, X27);
+    asm.subs_imm(X9, X9, 1);
+    asm.cond(NE, z_row);
+    asm.branch(epilogue_no_fp);
+
+    asm.bind(k_nonzero);
+
+    // Save callee-saved D8..D15 BEFORE `smstart` (entering/exiting Streaming
+    // SVE mode zeros V0..V31).
+    for idx in 0..8u32 {
+        asm.float_store(Place::Frame(SAVE_FP_BASE + idx * 8), 8 + idx, 8);
+    }
+
+    // =========================================================================
+    // Enter ARMv9 Streaming SVE + ZA mode.
+    // ONLY integer GPR and Streaming SVE/SME instructions until `smstop`!
+    // =========================================================================
+    asm.word(enc::SMSTART);
+
+    // Read runtime Streaming Vector Length in bytes (`svl_bytes`).
+    asm.word(enc::rdsvl(X9, 1)); // svl_bytes (16, 32, 64, 128, or 256)
+    asm.lsr_imm(X10, X9, elem_shift); // svl_e = svl_bytes / elem
+    asm.lsl_imm(X11, X9, 1); // two_svl_bytes = 2 * svl_bytes
+    asm.lsl_imm(X12, X10, 1); // two_svl_e = 2 * svl_e
+    asm.store(Place::Frame(S_SVL_E), X10, 8);
+    asm.store(Place::Frame(S_TWO_SVL_BYTES), X11, 8);
+    asm.store(Place::Frame(S_TWO_SVL_E), X12, 8);
+
+    // kc_step = min(SME_KC_MAX, PACK_BYTES / two_svl_bytes) so packed panels
+    // always fit inside the fixed 16 KB stack buffers for any architectural SVL.
+    asm.mov_w(X13, PACK_BYTES as u16);
+    asm.udiv(X13, X13, X11);
+    asm.mov_w(X14, SME_KC_MAX as u16);
+    asm.cmp(X13, X14);
+    asm.csel(X13, X13, X14, LO);
+    asm.store(Place::Frame(S_KC_STEP), X13, 8);
+
+    // =========================================================================
+    // Outer loop: kc = 0; kc < k; kc += kc_step
+    // =========================================================================
+    let sme_done = asm.label();
+    let kc_loop = asm.label();
+    let kc_next = asm.label();
+
+    asm.mov_w(X9, 0);
+    asm.store(Place::Frame(S_KC), X9, 8);
+
+    asm.bind(kc_loop);
+    asm.load(X9, 8, false, Place::Frame(S_KC));
+    asm.load(X10, 8, false, Place::Frame(S_K));
+    asm.cmp(X9, X10);
+    asm.cond(HS, sme_done);
+
+    // k_len = min(kc + kc_step, k) - kc
+    asm.load(X11, 8, false, Place::Frame(S_KC_STEP));
+    asm.add(X11, X9, X11);
+    asm.cmp(X11, X10);
+    asm.csel(X11, X11, X10, LO);
+    asm.sub_reg(X11, X11, X9);
+    asm.store(Place::Frame(S_K_LEN), X11, 8);
+
+    // =========================================================================
+    // Middle loop: i = start; i < end; i += two_svl_e
+    // =========================================================================
+    let i_loop = asm.label();
+    let i_next = asm.label();
+
+    asm.load(X9, 8, false, Place::Frame(S_START));
+    asm.store(Place::Frame(S_I), X9, 8);
+
+    asm.bind(i_loop);
+    asm.load(X19, 8, false, Place::Frame(S_I));
+    asm.load(X10, 8, false, Place::Frame(S_END));
+    asm.cmp(X19, X10);
+    asm.cond(HS, kc_next);
+
+    // m_len = min(end - i, two_svl_e)
+    asm.sub_reg(X11, X10, X19);
+    asm.load(X12, 8, false, Place::Frame(S_TWO_SVL_E));
+    asm.cmp(X11, X12);
+    asm.csel(X11, X11, X12, LO);
+    asm.store(Place::Frame(S_M_LEN), X11, 8);
+
+    // Row predicates for the 2×2 ZA tile:
+    //   p0 = whilelo(0, m_len)       (top tiles za0, za1)
+    //   p1 = whilelo(svl_e, m_len)   (bottom tiles za2, za3)
+    asm.load(X10, 8, false, Place::Frame(S_SVL_E));
+    asm.word(enc::whilelo(double, 0, XZR, X11));
+    asm.word(enc::whilelo(double, 1, X10, X11));
+
+    // Prepare A panel (either direct when a_trans != 0, or transpose-packed into
+    // A_PACK_OFF once per (kc, i) so it is reused across all j tiles!).
+    let a_direct_path = asm.label();
+    let a_panel_ready = asm.label();
+    asm.load(X12, 8, false, Place::Frame(S_A_TRANS));
+    asm.cbnz(X12, a_direct_path);
+
+    // a_trans == 0: transpose-pack A[i..i+m_len, kc..kc+k_len] into a_pack
+    // with slice stride = two_svl_bytes.
+    asm.stack_address_large(X12, A_PACK_OFF);
+    asm.store(Place::Frame(S_A_PANEL_PTR), X12, 8);
+    asm.load(X14, 8, false, Place::Frame(S_TWO_SVL_BYTES));
+    asm.store(Place::Frame(S_A_PANEL_STRIDE), X14, 8);
+
+    // src_row = a_ptr + i * a_row_stride + kc * elem
+    asm.load(X15, 8, false, Place::Frame(S_A_ROW_STRIDE));
+    asm.mul_reg(X0, X19, X15);
+    asm.load(X1, 8, false, Place::Frame(S_KC));
+    asm.lsl_imm(X1, X1, elem_shift);
+    asm.add(X0, X0, X1);
+    asm.load(X2, 8, false, Place::Frame(S_A_PTR));
+    asm.add(X0, X0, X2); // X0 = src_row
+
+    asm.load(X13, 8, false, Place::Frame(S_M_LEN)); // row count
+    asm.load(X3, 8, false, Place::Frame(S_K_LEN)); // k_len
+    let pack_a_r = asm.label();
+    let pack_a_k = asm.label();
+    asm.bind(pack_a_r);
+    asm.mov(X4, X0); // src
+    asm.mov(X5, X12); // dst
+    asm.mov(X6, X3); // k_cnt
+    asm.bind(pack_a_k);
+    asm.load(X7, elem, false, Place::At(X4));
+    asm.store(Place::At(X5), X7, elem);
+    asm.add_or_sub_imm(false, X4, X4, elem);
+    asm.add(X5, X5, X14);
+    asm.subs_imm(X6, X6, 1);
+    asm.cond(NE, pack_a_k);
+    asm.add(X0, X0, X15);
+    asm.add_or_sub_imm(false, X12, X12, elem);
+    asm.subs_imm(X13, X13, 1);
+    asm.cond(NE, pack_a_r);
+    asm.branch(a_panel_ready);
+
+    // a_trans != 0: A^T[kc, i..i+m_len] is already contiguous along M!
+    asm.bind(a_direct_path);
+    asm.load(X13, 8, false, Place::Frame(S_A_K_STRIDE));
+    asm.load(X14, 8, false, Place::Frame(S_KC));
+    asm.mul_reg(X14, X14, X13);
+    asm.lsl_imm(X15, X19, elem_shift);
+    asm.add(X14, X14, X15);
+    asm.load(X15, 8, false, Place::Frame(S_A_PTR));
+    asm.add(X14, X14, X15);
+    asm.store(Place::Frame(S_A_PANEL_PTR), X14, 8);
+    asm.store(Place::Frame(S_A_PANEL_STRIDE), X13, 8);
+
+    asm.bind(a_panel_ready);
+
+    // =========================================================================
+    // Inner tile loop: j = 0; j < n; j += two_svl_e
+    // =========================================================================
+    let j_loop = asm.label();
+
+    asm.mov_w(X9, 0);
+    asm.store(Place::Frame(S_J), X9, 8);
+
+    asm.bind(j_loop);
+    asm.load(X28, 8, false, Place::Frame(S_J)); // j
+    asm.load(X10, 8, false, Place::Frame(S_N));
+    asm.cmp(X28, X10);
+    asm.cond(HS, i_next);
+
+    // n_len = min(n - j, two_svl_e)
+    asm.sub_reg(X11, X10, X28);
+    asm.load(X12, 8, false, Place::Frame(S_TWO_SVL_E));
+    asm.cmp(X11, X12);
+    asm.csel(X11, X11, X12, LO);
+
+    // Column predicates for the 2×2 ZA tile:
+    //   p2 = whilelo(0, n_len)       (left tiles za0, za2)
+    //   p3 = whilelo(svl_e, n_len)   (right tiles za1, za3)
+    asm.load(X24, 8, false, Place::Frame(S_SVL_E));
+    asm.word(enc::whilelo(double, 2, XZR, X11));
+    asm.word(enc::whilelo(double, 3, X24, X11));
+
+    // Set up B panel: X20 = b_panel_ptr, X21 = b_panel_stride.
+    let b_pack_path = asm.label();
+    let b_panel_ready = asm.label();
+    asm.load(X12, 8, false, Place::Frame(S_B_TRANS));
+    asm.cbnz(X12, b_pack_path);
+
+    // b_trans == 0: B[kc, j..j+n_len] is already contiguous along N!
+    asm.load(X21, 8, false, Place::Frame(S_C_ROW_BYTES));
+    asm.load(X13, 8, false, Place::Frame(S_KC));
+    asm.mul_reg(X20, X13, X21);
+    asm.lsl_imm(X14, X28, elem_shift);
+    asm.add(X20, X20, X14);
+    asm.load(X15, 8, false, Place::Frame(S_B_PTR));
+    asm.add(X20, X20, X15);
+    asm.branch(b_panel_ready);
+
+    // b_trans != 0: transpose-pack B_T[j..j+n_len, kc..kc+k_len] into b_pack
+    // with slice stride = two_svl_bytes.
+    asm.bind(b_pack_path);
+    asm.stack_address_large(X20, B_PACK_OFF);
+    asm.load(X21, 8, false, Place::Frame(S_TWO_SVL_BYTES));
+
+    // src_row = b_ptr + j * b_k_bytes + kc * elem
+    asm.load(X15, 8, false, Place::Frame(S_B_K_BYTES));
+    asm.mul_reg(X0, X28, X15);
+    asm.load(X1, 8, false, Place::Frame(S_KC));
+    asm.lsl_imm(X1, X1, elem_shift);
+    asm.add(X0, X0, X1);
+    asm.load(X2, 8, false, Place::Frame(S_B_PTR));
+    asm.add(X0, X0, X2); // X0 = src_row
+
+    asm.mov(X12, X20); // dst_col
+    asm.mov(X13, X11); // col count = n_len
+    asm.load(X3, 8, false, Place::Frame(S_K_LEN)); // k_len
+    let pack_b_c = asm.label();
+    let pack_b_k = asm.label();
+    asm.bind(pack_b_c);
+    asm.mov(X4, X0); // src
+    asm.mov(X5, X12); // dst
+    asm.mov(X6, X3); // k_cnt
+    asm.bind(pack_b_k);
+    asm.load(X7, elem, false, Place::At(X4));
+    asm.store(Place::At(X5), X7, elem);
+    asm.add_or_sub_imm(false, X4, X4, elem);
+    asm.add(X5, X5, X21);
+    asm.subs_imm(X6, X6, 1);
+    asm.cond(NE, pack_b_k);
+    asm.add(X0, X0, X15);
+    asm.add_or_sub_imm(false, X12, X12, elem);
+    asm.subs_imm(X13, X13, 1);
+    asm.cond(NE, pack_b_c);
+
+    asm.bind(b_panel_ready);
+
+    // X22 = c_tile_base = c_ptr + i * c_row_bytes + j * elem
+    // X23 = c_row_bytes, X24 = svl_e, X25 = m_len
+    asm.load(X23, 8, false, Place::Frame(S_C_ROW_BYTES));
+    asm.load(X19, 8, false, Place::Frame(S_I));
+    asm.mul_reg(X22, X19, X23);
+    asm.lsl_imm(X9, X28, elem_shift);
+    asm.add(X22, X22, X9);
+    asm.load(X10, 8, false, Place::Frame(S_C_PTR));
+    asm.add(X22, X22, X10);
+    asm.load(X25, 8, false, Place::Frame(S_M_LEN));
+
+    // Initialize ZA tiles: zero on first kc slice, otherwise load partial C.
+    let za_load_c = asm.label();
+    let za_ready = asm.label();
+    asm.load(X9, 8, false, Place::Frame(S_KC));
+    asm.cbnz(X9, za_load_c);
+    asm.word(enc::ZERO_ZA);
+    asm.branch(za_ready);
+
+    asm.bind(za_load_c);
+    // m0_cnt = min(m_len, svl_e)
+    asm.cmp(X25, X24);
+    asm.csel(X14, X25, X24, LO);
+    asm.mov_w(X12, 0);
+    asm.mov(X13, X22);
+    let load_top = asm.label();
+    asm.bind(load_top);
+    asm.word(enc::ld1_za_h(double, 0, 0, 2, X13, XZR, 0));
+    asm.word(enc::ld1_za_h(double, 1, 0, 3, X13, X24, 0));
+    asm.add(X13, X13, X23);
+    asm.add_or_sub_imm(false, X12, X12, 1);
+    asm.cmp(X12, X14);
+    asm.cond(LO, load_top);
+
+    // Load bottom tiles za2, za3 if m_len > svl_e.
+    asm.cmp(X25, X24);
+    asm.cond(LS, za_ready);
+    asm.sub_reg(X14, X25, X24); // m1_cnt = m_len - svl_e
+    asm.mov_w(X12, 0);
+    let load_bot = asm.label();
+    asm.bind(load_bot);
+    asm.word(enc::ld1_za_h(double, 2, 0, 2, X13, XZR, 0));
+    asm.word(enc::ld1_za_h(double, 3, 0, 3, X13, X24, 0));
+    asm.add(X13, X13, X23);
+    asm.add_or_sub_imm(false, X12, X12, 1);
+    asm.cmp(X12, X14);
+    asm.cond(LO, load_bot);
+
+    asm.bind(za_ready);
+
+    // =========================================================================
+    // Inner k loop: 2×2 ZA tile outer-product accumulate (4 fmopa per k step).
+    //   X19 = pa, X26 = a_panel_stride
+    //   X20 = pb, X21 = b_panel_stride
+    //   X27 = k_len
+    // =========================================================================
+    asm.load(X19, 8, false, Place::Frame(S_A_PANEL_PTR));
+    asm.load(X26, 8, false, Place::Frame(S_A_PANEL_STRIDE));
+    asm.load(X27, 8, false, Place::Frame(S_K_LEN));
+
+    let k_loop = asm.label();
+    asm.bind(k_loop);
+    asm.word(enc::ld1_z(double, 0, 0, X19, 0)); // z0 = A_col[0..svl_e]
+    asm.word(enc::ld1_z(double, 1, 1, X19, 1)); // z1 = A_col[svl_e..2*svl_e]
+    asm.word(enc::ld1_z(double, 2, 2, X20, 0)); // z2 = B_row[0..svl_e]
+    asm.word(enc::ld1_z(double, 3, 3, X20, 1)); // z3 = B_row[svl_e..2*svl_e]
+    asm.word(enc::fmopa(double, 0, 0, 2, 0, 2)); // za0 += z0 (x) z2
+    asm.word(enc::fmopa(double, 1, 0, 3, 0, 3)); // za1 += z0 (x) z3
+    asm.word(enc::fmopa(double, 2, 1, 2, 1, 2)); // za2 += z1 (x) z2
+    asm.word(enc::fmopa(double, 3, 1, 3, 1, 3)); // za3 += z1 (x) z3
+    asm.add(X19, X19, X26);
+    asm.add(X20, X20, X21);
+    asm.subs_imm(X27, X27, 1);
+    asm.cond(NE, k_loop);
+
+    // =========================================================================
+    // Store ZA tiles za0..za3 back to C[i..i+m_len, j..j+n_len].
+    // =========================================================================
+    asm.cmp(X25, X24);
+    asm.csel(X14, X25, X24, LO);
+    asm.mov_w(X12, 0);
+    asm.mov(X13, X22);
+    let store_top = asm.label();
+    asm.bind(store_top);
+    asm.word(enc::st1_za_h(double, 0, 0, 2, X13, XZR, 0));
+    asm.word(enc::st1_za_h(double, 1, 0, 3, X13, X24, 0));
+    asm.add(X13, X13, X23);
+    asm.add_or_sub_imm(false, X12, X12, 1);
+    asm.cmp(X12, X14);
+    asm.cond(LO, store_top);
+
+    let j_next = asm.label();
+    asm.cmp(X25, X24);
+    asm.cond(LS, j_next);
+    asm.sub_reg(X14, X25, X24);
+    asm.mov_w(X12, 0);
+    let store_bot = asm.label();
+    asm.bind(store_bot);
+    asm.word(enc::st1_za_h(double, 2, 0, 2, X13, XZR, 0));
+    asm.word(enc::st1_za_h(double, 3, 0, 3, X13, X24, 0));
+    asm.add(X13, X13, X23);
+    asm.add_or_sub_imm(false, X12, X12, 1);
+    asm.cmp(X12, X14);
+    asm.cond(LO, store_bot);
+
+    // Next j tile
+    asm.bind(j_next);
+    asm.load(X9, 8, false, Place::Frame(S_TWO_SVL_E));
+    asm.add(X28, X28, X9);
+    asm.store(Place::Frame(S_J), X28, 8);
+    asm.branch(j_loop);
+
+    // Next i tile
+    asm.bind(i_next);
+    asm.load(X19, 8, false, Place::Frame(S_I));
+    asm.load(X9, 8, false, Place::Frame(S_TWO_SVL_E));
+    asm.add(X19, X19, X9);
+    asm.store(Place::Frame(S_I), X19, 8);
+    asm.branch(i_loop);
+
+    // Next kc slice
+    asm.bind(kc_next);
+    asm.load(X9, 8, false, Place::Frame(S_KC));
+    asm.load(X10, 8, false, Place::Frame(S_KC_STEP));
+    asm.add(X9, X9, X10);
+    asm.store(Place::Frame(S_KC), X9, 8);
+    asm.branch(kc_loop);
+
+    // =========================================================================
+    // Exit Streaming SVE mode and restore callee-saved D8..D15 + X19..X28.
+    // =========================================================================
+    asm.bind(sme_done);
+    asm.word(enc::SMSTOP);
+    for idx in 0..8u32 {
+        asm.float_load(8 + idx, 8, Place::Frame(SAVE_FP_BASE + idx * 8));
+    }
+
+    asm.bind(epilogue_no_fp);
+    for (idx, &r) in saved_gp.iter().enumerate() {
+        asm.load(r, 8, false, Place::Frame(SAVE_GP_BASE + (idx as u32) * 8));
+    }
+    asm.release_stack(SME_FRAME_BYTES);
+    asm.ret();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::enc;
+
+    #[test]
+    fn sme_instruction_encodings_match_armv9_isa() {
+        // smstart (MSR SVCRSMZA, #1) and smstop (MSR SVCRSMZA, #0)
+        assert_eq!(enc::SMSTART, 0xd503_477f);
+        assert_eq!(enc::SMSTOP, 0xd503_467f);
+        // zero {za}
+        assert_eq!(enc::ZERO_ZA, 0xc008_00ff);
+        // rdsvl x9, #1
+        assert_eq!(enc::rdsvl(9, 1), 0x04bf_5829);
+        // whilelo p0.s, xzr, x11 and whilelo p2.d, xzr, x11
+        assert_eq!(enc::whilelo(false, 0, 31, 11), 0x25ab_1fe0);
+        assert_eq!(enc::whilelo(true, 2, 31, 11), 0x25eb_1fe2);
+        // ld1w {z0.s}, p0/z, [x19] and ld1w {z1.s}, p1/z, [x19, #1, mul vl]
+        assert_eq!(enc::ld1_z(false, 0, 0, 19, 0), 0xa540_a260);
+        assert_eq!(enc::ld1_z(false, 1, 1, 19, 1), 0xa541_a661);
+        // ld1d {z2.d}, p2/z, [x20] and ld1d {z3.d}, p3/z, [x20, #1, mul vl]
+        assert_eq!(enc::ld1_z(true, 2, 2, 20, 0), 0xa5e0_aa82);
+        assert_eq!(enc::ld1_z(true, 3, 3, 20, 1), 0xa5e1_ae83);
+        // fmopa za0.s, p0/m, p2/m, z0.s, z2.s and fmopa za3.d, p1/m, p3/m, z1.d, z3.d
+        assert_eq!(enc::fmopa(false, 0, 0, 2, 0, 2), 0x8082_4000);
+        assert_eq!(enc::fmopa(true, 3, 1, 3, 1, 3), 0x80c3_6423);
+        // ld1w {za0h.s[w12, #0]}, p2/z, [x13] and st1w {za1h.s[w12, #0]}, p3, [x13, x24, lsl #2]
+        assert_eq!(enc::ld1_za_h(false, 0, 0, 2, 13, 31, 0), 0xe09f_09a0);
+        assert_eq!(enc::st1_za_h(false, 1, 0, 3, 13, 24, 0), 0xe0b8_0da4);
+        // ld1d {za2h.d[w12, #0]}, p2/z, [x13] and st1d {za3h.d[w12, #0]}, p3, [x13, x24, lsl #3]
+        assert_eq!(enc::ld1_za_h(true, 2, 0, 2, 13, 31, 0), 0xe0df_09a4);
+        assert_eq!(enc::st1_za_h(true, 3, 0, 3, 13, 24, 0), 0xe0f8_0da6);
+    }
+}
