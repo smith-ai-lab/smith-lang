@@ -248,6 +248,19 @@ fn assert_close(got: &[f32], expected: &[f32], tol: f32, label: &str) {
     }
 }
 
+fn make_f32_gemm_spec(m: u32, n: u32, k: u32, a_trans: bool, b_trans: bool) -> KernelSpec {
+    let mut spec = make_f16_gemm_spec(m, n, k, b_trans);
+    spec.name = format!("f32_gemm_{m}x{n}x{k}");
+    spec.inputs[0].element = ElementType::F32;
+    spec.inputs[0].shape = if a_trans { vec![k, m] } else { vec![m, k] };
+    spec.inputs[1].element = ElementType::F32;
+    spec.output.element = ElementType::F32;
+    if let Some(ref mut g) = spec.gemm {
+        g.a_trans = a_trans;
+    }
+    spec
+}
+
 fn msl_tiled_gemm_simdgroup_matrix_and_f16_validate() {
     let kernels = emit_gpu_msl_kernels(TILED_GEMM_PATTERNS_SOURCE.as_bytes())
         .unwrap_or_else(|e| panic!("{e:?}"));
@@ -263,6 +276,8 @@ fn msl_tiled_gemm_simdgroup_matrix_and_f16_validate() {
             .unwrap_or_else(|err| panic!("MSL validation failed for {}: {err}", k.spec.name));
         assert!(summary.is_tiled_gemm, "expected tiled GEMM summary");
         assert!(k.source().contains("#include <metal_simdgroup_matrix>"));
+        assert!(k.source().contains("#ifndef SMITH_NO_SIMDGROUP_MATRIX"));
+        assert!(k.source().contains("#else"));
         assert!(k.source().contains("simdgroup_float8x8"));
         assert!(k.source().contains("simdgroup_load("));
         assert!(k.source().contains("simdgroup_multiply_accumulate("));
@@ -271,7 +286,7 @@ fn msl_tiled_gemm_simdgroup_matrix_and_f16_validate() {
         assert_eq!(k.threads_per_threadgroup(), (128, 1, 1));
     }
 
-    // 32x32 @ 32x32 -> 2x2x1 threadgroups.
+    // 32x32 @ 32x32 -> 16x16 tile -> 2x2x1 threadgroups.
     assert_eq!(kernels[0].dispatch_groups(), (2, 2, 1));
     // 13x29 @ 17x29^T + bias -> 2x1x1 threadgroups, transposed B, fused bias, bounds guards.
     let bt_gemm = kernels[1].spec.gemm.as_ref().expect("gemm");
@@ -284,6 +299,31 @@ fn msl_tiled_gemm_simdgroup_matrix_and_f16_validate() {
     assert!(kernels[2].source().contains("if (r < 1u && c < 8u)"));
     // Batched [2, 5, 7] @ [2, 7, 3] -> 1x1x2 threadgroups.
     assert_eq!(kernels[3].dispatch_groups(), (1, 1, 2));
+
+    // Medium tier (64..127): 32x32 threadgroup tile with 2x2 simdgroup_float8x8 accumulators.
+    let med_spec = make_f32_gemm_spec(65, 65, 65, false, false);
+    let med_msl = msl::emit_kernel(&med_spec).expect("emit 65x65x65 MSL");
+    let med_summary = msl::validate_msl(med_msl.source()).expect("validate 65x65x65 MSL");
+    assert!(med_summary.is_tiled_gemm);
+    assert_eq!(med_msl.dispatch_groups(), (3, 3, 1));
+    assert_eq!(med_msl.threads_per_threadgroup(), (128, 1, 1));
+    assert!(med_msl.source().contains("threadgroup float tile_a[640];"));
+    assert!(med_msl.source().contains("threadgroup float tile_b[576];"));
+    assert!(med_msl.source().contains("acc_1_1"));
+    assert!(med_msl.source().contains("float s_acc[8];"));
+
+    // Large tier (>= 128): 64x64 threadgroup tile with 4x4 simdgroup_float8x8 accumulators.
+    let big_spec = make_f32_gemm_spec(256, 256, 256, false, false);
+    let big_msl = msl::emit_kernel(&big_spec).expect("emit 256x256x256 MSL");
+    let big_summary = msl::validate_msl(big_msl.source()).expect("validate 256x256x256 MSL");
+    assert!(big_summary.is_tiled_gemm);
+    assert_eq!(big_msl.dispatch_groups(), (4, 4, 1));
+    assert_eq!(big_msl.threads_per_threadgroup(), (128, 1, 1));
+    assert!(big_msl.source().contains("threadgroup float tile_a[1280];"));
+    assert!(big_msl.source().contains("threadgroup float tile_b[1088];"));
+    assert!(big_msl.source().contains("acc_3_3"));
+    assert!(big_msl.source().contains("float s_acc[32];"));
+    assert!(big_msl.source().contains("if (full_tile) {"));
 
     // Half-precision (`half`) storage with `simdgroup_float8x8` `f32` accumulation.
     let f16_spec = make_f16_gemm_spec(13, 17, 29, true);
@@ -763,6 +803,97 @@ fn main() <Gpu> {
             .expect("metal f16 tiled gemm"),
         );
         assert_close(&got_f16, &exp_na, 5e-2, "metal f16 tiled gemm");
+
+        // Live 32x32 and 64x64 tiled GEMM on Metal across unaligned shapes and NN/TN/NT/TT.
+        let cpu_gemm_t = |m: usize,
+                          n: usize,
+                          k: usize,
+                          a: &[f32],
+                          b: &[f32],
+                          a_trans: bool,
+                          b_trans: bool|
+         -> Vec<f32> {
+            let mut out = vec![0.0f32; m * n];
+            for i in 0..m {
+                for j in 0..n {
+                    let mut acc = 0.0f32;
+                    for kk in 0..k {
+                        let av = if a_trans { a[kk * m + i] } else { a[i * k + kk] };
+                        let bv = if b_trans { b[j * k + kk] } else { b[kk * n + j] };
+                        acc += av * bv;
+                    }
+                    out[i * n + j] = acc;
+                }
+            }
+            out
+        };
+
+        for (label, m, n, k, a_trans, b_trans) in [
+            ("metal 65x65x65 NN (32x32 edge)", 65usize, 65usize, 65usize, false, false),
+            ("metal 127x129x65 TN (32x32 rect edge)", 127, 129, 65, true, false),
+            ("metal 129x129x65 NT (64x64 edge)", 129, 129, 65, false, true),
+            ("metal 128x128x64 TT (64x64 aligned)", 128, 128, 64, true, true),
+        ] {
+            let ma = make_mat(m * k, 0.004);
+            let mb = make_mat(k * n, -0.003);
+            let expected = cpu_gemm_t(m, n, k, &ma, &mb, a_trans, b_trans);
+            let spec = make_f32_gemm_spec(m as u32, n as u32, k as u32, a_trans, b_trans);
+            let msl_k = msl::emit_kernel(&spec).expect("emit tiered MSL GEMM");
+            let got = bytes_to_f32_vec(
+                &mtl.run_kernel(
+                    &msl_k,
+                    &[&f32_slice_to_bytes(&ma), &f32_slice_to_bytes(&mb)],
+                )
+                .unwrap_or_else(|e| panic!("{label} failed: {e}")),
+            );
+            assert_close(&got, &expected, 2e-2, label);
+        }
+
+        // Live 64x64-tiled f16 GEMM (128x128x64) with f32 accumulation.
+        let a128 = make_mat(128 * 64, 0.003);
+        let b128 = make_mat(64 * 128, -0.002);
+        let exp128_f16 = cpu_gemm_t(128, 128, 64, &a128, &b128, false, false);
+        let f16_big = make_f16_gemm_spec(128, 128, 64, false);
+        let f16_big_msl = msl::emit_kernel(&f16_big).expect("emit 128x128 f16 MSL");
+        let got_f16_big = bytes_to_f16_as_f32_vec(
+            &mtl.run_kernel(
+                &f16_big_msl,
+                &[&f16_slice_to_bytes(&a128), &f16_slice_to_bytes(&b128)],
+            )
+            .expect("metal 128x128 f16 tiled gemm"),
+        );
+        assert_close(&got_f16_big, &exp128_f16, 1e-1, "metal 128x128 f16 gemm");
+
+        // Chained resident dispatch_batched (C = A @ B, D = C @ B) flushed by download.
+        let chain_a = make_mat(128 * 128, 0.002);
+        let chain_b = make_mat(128 * 128, -0.002);
+        let chain_c = cpu_gemm_t(128, 128, 128, &chain_a, &chain_b, false, false);
+        let chain_d = cpu_gemm_t(128, 128, 128, &chain_c, &chain_b, false, false);
+        let chain_spec = make_f32_gemm_spec(128, 128, 128, false, false);
+        let chain_msl = msl::emit_kernel(&chain_spec).expect("emit 128x128 chain MSL");
+        let chain_pipe = mtl.compile_pipeline(&chain_msl).expect("compile chain pipe");
+        let buf_a = mtl.upload(&f32_slice_to_bytes(&chain_a)).expect("upload a");
+        let buf_b = mtl.upload(&f32_slice_to_bytes(&chain_b)).expect("upload b");
+        let mut buf_c = mtl.alloc_buffer(128 * 128 * 4).expect("alloc c");
+        let mut buf_d = mtl.alloc_buffer(128 * 128 * 4).expect("alloc d");
+        mtl.dispatch_batched(
+            &chain_pipe,
+            &[&buf_a, &buf_b],
+            &mut buf_c,
+            chain_msl.dispatch_groups(),
+            chain_msl.threads_per_threadgroup(),
+        )
+        .expect("batched dispatch 1");
+        mtl.dispatch_batched(
+            &chain_pipe,
+            &[&buf_c, &buf_b],
+            &mut buf_d,
+            chain_msl.dispatch_groups(),
+            chain_msl.threads_per_threadgroup(),
+        )
+        .expect("batched dispatch 2");
+        let got_chain_d = bytes_to_f32_vec(&mtl.download(&buf_d).expect("download chained d"));
+        assert_close(&got_chain_d, &chain_d, 5e-2, "metal batched chained gemm");
     }
 }
 

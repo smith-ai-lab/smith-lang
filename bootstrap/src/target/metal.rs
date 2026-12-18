@@ -633,7 +633,28 @@ mod imp {
         device_name: String,
         supports_simdgroup_matrix: bool,
         stats: TransferStats,
+        // Cached hot Metal selectors (registered once at init).
+        sel_new_buf_len: Sel,
+        sel_contents: Sel,
+        sel_cmd_buf: Sel,
+        sel_cmd_buf_unretained: Sel,
+        sel_comp_enc: Sel,
+        sel_set_pso: Sel,
+        sel_set_buf: Sel,
+        sel_dispatch: Sel,
+        sel_end_enc: Sel,
+        sel_commit: Sel,
+        sel_wait: Sel,
+        sel_status: Sel,
+        sel_error: Sel,
+        sel_retain: Sel,
+        // Active batched compute command buffer / encoder (retained).
+        batch_cmd: Id,
+        batch_enc: Id,
+        batch_count: u32,
     }
+
+    const MTL_BATCH_MAX: u32 = 32;
 
     impl MetalContext {
         /// Attempts to initialize the system default Metal GPU device.
@@ -675,6 +696,21 @@ mod imp {
                 )
             };
 
+            let sel_new_buf_len = libs.sel(c"newBufferWithLength:options:");
+            let sel_contents = libs.sel(c"contents");
+            let sel_cmd_buf = libs.sel(c"commandBuffer");
+            let sel_cmd_buf_unretained = libs.sel(c"commandBufferWithUnretainedReferences");
+            let sel_comp_enc = libs.sel(c"computeCommandEncoder");
+            let sel_set_pso = libs.sel(c"setComputePipelineState:");
+            let sel_set_buf = libs.sel(c"setBuffer:offset:atIndex:");
+            let sel_dispatch = libs.sel(c"dispatchThreadgroups:threadsPerThreadgroup:");
+            let sel_end_enc = libs.sel(c"endEncoding");
+            let sel_commit = libs.sel(c"commit");
+            let sel_wait = libs.sel(c"waitUntilCompleted");
+            let sel_status = libs.sel(c"status");
+            let sel_error = libs.sel(c"error");
+            let sel_retain = libs.sel(c"retain");
+
             Some(Self {
                 libs,
                 device: device_raw,
@@ -682,6 +718,23 @@ mod imp {
                 device_name,
                 supports_simdgroup_matrix,
                 stats: TransferStats::default(),
+                sel_new_buf_len,
+                sel_contents,
+                sel_cmd_buf,
+                sel_cmd_buf_unretained,
+                sel_comp_enc,
+                sel_set_pso,
+                sel_set_buf,
+                sel_dispatch,
+                sel_end_enc,
+                sel_commit,
+                sel_wait,
+                sel_status,
+                sel_error,
+                sel_retain,
+                batch_cmd: ptr::null_mut(),
+                batch_enc: ptr::null_mut(),
+                batch_count: 0,
             })
         }
 
@@ -708,13 +761,11 @@ mod imp {
         /// Allocates an uninitialized buffer in `MTLResourceStorageModeShared`
         /// unified memory.
         pub fn alloc_buffer(&self, size: usize) -> Result<MetalBuffer, String> {
-            let _pool = AutoreleasePool::new(&self.libs);
             let alloc_len = size.max(4);
-            let sel_new_buf = self.libs.sel(c"newBufferWithLength:options:");
             let raw = unsafe {
                 self.libs.msg_new_buffer(
                     self.device,
-                    sel_new_buf,
+                    self.sel_new_buf_len,
                     alloc_len,
                     MTL_RESOURCE_STORAGE_MODE_SHARED,
                 )
@@ -725,8 +776,8 @@ mod imp {
                 ));
             }
             let owned = OwnedObjc::new(Arc::clone(&self.libs), raw);
-            let sel_contents = self.libs.sel(c"contents");
-            let contents = unsafe { self.libs.msg_ptr(owned.raw(), sel_contents) }.cast::<u8>();
+            let contents =
+                unsafe { self.libs.msg_ptr(owned.raw(), self.sel_contents) }.cast::<u8>();
             if contents.is_null() {
                 return Err("MTLBuffer contents returned nil".to_string());
             }
@@ -748,8 +799,42 @@ mod imp {
             Ok(buf)
         }
 
-        /// Reads bytes out of a shared unified memory buffer.
+        /// Flushes any pending batched compute dispatches and waits for completion.
+        pub fn flush(&mut self) -> Result<(), String> {
+            if self.batch_cmd.is_null() {
+                return Ok(());
+            }
+            let cmd = self.batch_cmd;
+            let enc = self.batch_enc;
+            self.batch_cmd = ptr::null_mut();
+            self.batch_enc = ptr::null_mut();
+            self.batch_count = 0;
+
+            unsafe {
+                self.libs.msg_void(enc, self.sel_end_enc);
+                self.libs.release(enc);
+                self.libs.msg_void(cmd, self.sel_commit);
+                self.libs.msg_void(cmd, self.sel_wait);
+            }
+            let status = unsafe { self.libs.msg_usize(cmd, self.sel_status) };
+            let res = if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
+                let _pool = AutoreleasePool::new(&self.libs);
+                let err = unsafe { self.libs.msg_id(cmd, self.sel_error) };
+                Err(format!(
+                    "Metal command buffer execution failed: {}",
+                    self.libs.error_description(err)
+                ))
+            } else {
+                Ok(())
+            };
+            unsafe { self.libs.release(cmd) };
+            res
+        }
+
+        /// Reads bytes out of a shared unified memory buffer, flushing any
+        /// pending batched compute dispatches first.
         pub fn download(&mut self, buf: &MetalBuffer) -> Result<Vec<u8>, String> {
+            self.flush()?;
             let out = buf.as_slice().to_vec();
             self.stats.downloads += 1;
             Ok(out)
@@ -841,6 +926,88 @@ mod imp {
             drop(p);
         }
 
+        /// Encodes a compute dispatch into the active batched command buffer
+        /// without committing or waiting until [`Self::flush`], [`Self::download`],
+        /// or [`Self::dispatch`] is called (or `MTL_BATCH_MAX` dispatches are queued).
+        pub fn dispatch_batched(
+            &mut self,
+            pipeline: &MetalPipeline,
+            inputs: &[&MetalBuffer],
+            output: &mut MetalBuffer,
+            groups: (u32, u32, u32),
+            threads_per_group: (u32, u32, u32),
+        ) -> Result<(), String> {
+            let total_bindings = inputs.len() as u32 + 1;
+            if total_bindings != pipeline.binding_count {
+                return Err(format!(
+                    "pipeline expects {} buffer bindings, got {}",
+                    pipeline.binding_count, total_bindings
+                ));
+            }
+            if groups.0 == 0 || groups.1 == 0 || groups.2 == 0 {
+                return Err(format!(
+                    "Metal dispatch groups must all be > 0, got {groups:?}"
+                ));
+            }
+            if threads_per_group.0 == 0 || threads_per_group.1 == 0 || threads_per_group.2 == 0 {
+                return Err(format!(
+                    "Metal threads_per_group must all be > 0, got {threads_per_group:?}"
+                ));
+            }
+
+            if self.batch_cmd.is_null() {
+                let _pool = AutoreleasePool::new(&self.libs);
+                let cmd_buf = unsafe { self.libs.msg_id(self.command_queue, self.sel_cmd_buf) };
+                if cmd_buf.is_null() {
+                    return Err("MTLCommandQueue commandBuffer returned nil".to_string());
+                }
+                let encoder = unsafe { self.libs.msg_id(cmd_buf, self.sel_comp_enc) };
+                if encoder.is_null() {
+                    return Err("MTLCommandBuffer computeCommandEncoder returned nil".to_string());
+                }
+                unsafe {
+                    let _ = self.libs.msg_id(cmd_buf, self.sel_retain);
+                    let _ = self.libs.msg_id(encoder, self.sel_retain);
+                }
+                self.batch_cmd = cmd_buf;
+                self.batch_enc = encoder;
+                self.batch_count = 0;
+            }
+
+            let encoder = self.batch_enc;
+            unsafe {
+                self.libs
+                    .msg_void_id(encoder, self.sel_set_pso, pipeline.state);
+                for (i, buf) in inputs.iter().enumerate() {
+                    self.libs
+                        .msg_set_buffer(encoder, self.sel_set_buf, buf.buffer, 0, i);
+                }
+                self.libs
+                    .msg_set_buffer(encoder, self.sel_set_buf, output.buffer, 0, inputs.len());
+                self.libs.msg_dispatch_threadgroups(
+                    encoder,
+                    self.sel_dispatch,
+                    MtlSize {
+                        width: groups.0 as usize,
+                        height: groups.1 as usize,
+                        depth: groups.2 as usize,
+                    },
+                    MtlSize {
+                        width: threads_per_group.0 as usize,
+                        height: threads_per_group.1 as usize,
+                        depth: threads_per_group.2 as usize,
+                    },
+                );
+            }
+
+            self.stats.dispatches += 1;
+            self.batch_count += 1;
+            if self.batch_count >= MTL_BATCH_MAX {
+                self.flush()?;
+            }
+            Ok(())
+        }
+
         /// Dispatches `pipeline` over read-only `inputs` (bound at `0..inputs.len()`)
         /// and writable `output` (bound at `inputs.len()`) in resident unified memory
         /// with zero host-device copies.
@@ -872,42 +1039,34 @@ mod imp {
                     "Metal threads_per_group must all be > 0, got {threads_per_group:?}"
                 ));
             }
+            self.flush()?;
             let _pool = AutoreleasePool::new(&self.libs);
 
-            let sel_cmd_buf = self.libs.sel(c"commandBuffer");
-            let cmd_buf = unsafe { self.libs.msg_id(self.command_queue, sel_cmd_buf) };
+            let cmd_buf = unsafe {
+                self.libs
+                    .msg_id(self.command_queue, self.sel_cmd_buf_unretained)
+            };
             if cmd_buf.is_null() {
                 return Err("MTLCommandQueue commandBuffer returned nil".to_string());
             }
 
-            let sel_enc = self.libs.sel(c"computeCommandEncoder");
-            let encoder = unsafe { self.libs.msg_id(cmd_buf, sel_enc) };
+            let encoder = unsafe { self.libs.msg_id(cmd_buf, self.sel_comp_enc) };
             if encoder.is_null() {
                 return Err("MTLCommandBuffer computeCommandEncoder returned nil".to_string());
             }
 
-            let sel_set_pipe = self.libs.sel(c"setComputePipelineState:");
-            let sel_set_buf = self.libs.sel(c"setBuffer:offset:atIndex:");
-            let sel_dispatch = self
-                .libs
-                .sel(c"dispatchThreadgroups:threadsPerThreadgroup:");
-            let sel_end = self.libs.sel(c"endEncoding");
-            let sel_commit = self.libs.sel(c"commit");
-            let sel_wait = self.libs.sel(c"waitUntilCompleted");
-            let sel_status = self.libs.sel(c"status");
-            let sel_error = self.libs.sel(c"error");
-
             unsafe {
-                self.libs.msg_void_id(encoder, sel_set_pipe, pipeline.state);
+                self.libs
+                    .msg_void_id(encoder, self.sel_set_pso, pipeline.state);
                 for (i, buf) in inputs.iter().enumerate() {
                     self.libs
-                        .msg_set_buffer(encoder, sel_set_buf, buf.buffer, 0, i);
+                        .msg_set_buffer(encoder, self.sel_set_buf, buf.buffer, 0, i);
                 }
                 self.libs
-                    .msg_set_buffer(encoder, sel_set_buf, output.buffer, 0, inputs.len());
+                    .msg_set_buffer(encoder, self.sel_set_buf, output.buffer, 0, inputs.len());
                 self.libs.msg_dispatch_threadgroups(
                     encoder,
-                    sel_dispatch,
+                    self.sel_dispatch,
                     MtlSize {
                         width: groups.0 as usize,
                         height: groups.1 as usize,
@@ -919,14 +1078,14 @@ mod imp {
                         depth: threads_per_group.2 as usize,
                     },
                 );
-                self.libs.msg_void(encoder, sel_end);
-                self.libs.msg_void(cmd_buf, sel_commit);
-                self.libs.msg_void(cmd_buf, sel_wait);
+                self.libs.msg_void(encoder, self.sel_end_enc);
+                self.libs.msg_void(cmd_buf, self.sel_commit);
+                self.libs.msg_void(cmd_buf, self.sel_wait);
             }
 
-            let status = unsafe { self.libs.msg_usize(cmd_buf, sel_status) };
+            let status = unsafe { self.libs.msg_usize(cmd_buf, self.sel_status) };
             if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
-                let err = unsafe { self.libs.msg_id(cmd_buf, sel_error) };
+                let err = unsafe { self.libs.msg_id(cmd_buf, self.sel_error) };
                 return Err(format!(
                     "Metal command buffer execution failed: {}",
                     self.libs.error_description(err)
@@ -1688,6 +1847,7 @@ mod imp {
 
     impl Drop for MetalContext {
         fn drop(&mut self) {
+            let _ = self.flush();
             // Release Metal objects BEFORE `self.libs` (Arc<MetalLibs>) drops,
             // guaranteeing `dlclose` never runs before `release`.
             unsafe {
@@ -1765,6 +1925,10 @@ mod imp {
             Err("Metal is only available on macOS".to_string())
         }
 
+        pub fn flush(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
         pub fn download(&mut self, _buf: &MetalBuffer) -> Result<Vec<u8>, String> {
             Err("Metal is only available on macOS".to_string())
         }
@@ -1788,6 +1952,17 @@ mod imp {
         }
 
         pub fn destroy_pipeline(&self, _p: MetalPipeline) {}
+
+        pub fn dispatch_batched(
+            &mut self,
+            _pipeline: &MetalPipeline,
+            _inputs: &[&MetalBuffer],
+            _output: &mut MetalBuffer,
+            _groups: (u32, u32, u32),
+            _threads_per_group: (u32, u32, u32),
+        ) -> Result<(), String> {
+            Err("Metal is only available on macOS".to_string())
+        }
 
         pub fn dispatch(
             &mut self,
