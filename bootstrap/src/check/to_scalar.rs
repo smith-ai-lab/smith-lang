@@ -104,6 +104,7 @@ fn finalize_gpu_function(body: &mut form::Function, functions: &[form::Function]
                         }
                         "<ln>" => {
                             *function = crate::target::spirv::GPU_INTRINSIC_LN;
+                            args.truncate(1);
                         }
                         "<sin>" => {
                             *function = crate::target::spirv::GPU_INTRINSIC_SIN;
@@ -471,6 +472,7 @@ struct Lowering<'a> {
     float_tables: Option<(usize, usize)>,
     /// The place among the data of the table that `exp` reads, once it is made.
     exp_table: Option<usize>,
+    ln_table: Option<usize>,
     /// The number of the name of the file of each module, once it is asked for.
     files: Map<usize, u32>,
     /// True while building a mini-program for compile-time evaluation.
@@ -533,6 +535,7 @@ impl<'a> Lowering<'a> {
             runtimes: Vec::new(),
             float_tables: None,
             exp_table: None,
+            ln_table: None,
             data: Vec::new(),
             files: Map::default(),
             unders: Map::default(),
