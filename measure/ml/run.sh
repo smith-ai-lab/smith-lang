@@ -1,7 +1,8 @@
 #!/bin/sh
 # ML benchmark harness comparing Smith (CPU and `with device(gpu)`) against
 # baseline C (-O3), optional PyTorch, and optional MLX on:
-#   1. f32 and f16 GEMM ([128, 128] @ [128, 128])
+#   1. f32 GEMM across four orders of magnitude of FLOPs (64, 256, 1024, 2048)
+#      and f16 GEMM ([128, 128] @ [128, 128])
 #   2. Transformer (RMSNorm + Causal RoPE Attention + SwiGLU) + Titans training step
 #   3. Predictive Coding settle_until + local weight update step
 #
@@ -240,19 +241,28 @@ echo ""
 printf "%-20s %-14s %10s %10s %22s %12s\n" "Benchmark" "Backend" "ms/step" "GFLOP/s" "Peak RSS" "Binary (B)"
 printf "%-20s %-14s %10s %10s %22s %12s\n" "--------------------" "--------------" "----------" "----------" "----------------------" "------------"
 
-# 1. GEMM f32 ([128, 128] @ [128, 128])
-build_and_run_smith gemm_f32_cpu
-build_and_run_smith gemm_f32_gpu
-build_and_run_c BENCH_GEMM_F32 bench_gemm_f32
-if [ "$has_torch" = "1" ]; then
-  run_and_record "gemm_f32" "pytorch-cpu" "-" python3 "$here/pytorch/bench.py" gemm_f32 cpu
-  if [ "$has_torch_gpu" = "1" ]; then
-    run_and_record "gemm_f32" "pytorch-gpu" "-" python3 "$here/pytorch/bench.py" gemm_f32 auto
+run_gemm_f32_size() {
+  size="$1"
+  bench="gemm_f32_$size"
+  build_and_run_smith "${bench}_cpu"
+  build_and_run_smith "${bench}_gpu"
+  build_and_run_c "BENCH_GEMM_F32_${size}" "bench_${bench}"
+  if [ "$has_torch" = "1" ]; then
+    run_and_record "$bench" "pytorch-cpu" "-" python3 "$here/pytorch/bench.py" "$bench" cpu
+    if [ "$has_torch_gpu" = "1" ]; then
+      run_and_record "$bench" "pytorch-gpu" "-" python3 "$here/pytorch/bench.py" "$bench" auto
+    fi
   fi
-fi
-if [ "$has_mlx" = "1" ]; then
-  run_and_record "gemm_f32" "mlx" "-" python3 "$here/mlx/bench.py" gemm_f32
-fi
+  if [ "$has_mlx" = "1" ]; then
+    run_and_record "$bench" "mlx" "-" python3 "$here/mlx/bench.py" "$bench"
+  fi
+}
+
+# 1. GEMM f32 across four orders of magnitude of FLOPs (64, 256, 1024, 2048)
+run_gemm_f32_size 64
+run_gemm_f32_size 256
+run_gemm_f32_size 1024
+run_gemm_f32_size 2048
 
 # 2. GEMM f16 ([128, 128] @ [128, 128], f16 storage + f32 accumulation)
 build_and_run_smith gemm_f16_gpu
@@ -266,9 +276,6 @@ fi
 if [ "$has_mlx" = "1" ]; then
   run_and_record "gemm_f16" "mlx" "-" python3 "$here/mlx/bench.py" gemm_f16
 fi
-
-# 2b. Saturated GPU GEMM f32 ([1024, 1024] @ [1024, 1024], persistent Buffer[T])
-build_and_run_smith gemm_1024_gpu
 
 # 3. Transformer (RMSNorm + Causal RoPE Attention + SwiGLU) + Titans + Muon
 build_and_run_smith transformer_titans_cpu

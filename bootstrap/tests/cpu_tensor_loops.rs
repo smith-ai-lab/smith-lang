@@ -159,11 +159,12 @@ fn ml_benchmark_executables_stay_compact_without_unrolling() {
     let ml_dir = repo_root().join("measure/ml/smith");
     let target = runnable()[0];
 
-    let gemm_f32 = std::fs::read(ml_dir.join("gemm_f32_cpu.smith")).expect("gemm_f32_cpu.smith");
-    let gemm_f32_bin = compile(&gemm_f32, target).expect("compile gemm_f32_cpu");
+    let gemm_f32 =
+        std::fs::read(ml_dir.join("gemm_f32_256_cpu.smith")).expect("gemm_f32_256_cpu.smith");
+    let gemm_f32_bin = compile(&gemm_f32, target).expect("compile gemm_f32_256_cpu");
     assert!(
         gemm_f32_bin.len() < 250 * 1024,
-        "gemm_f32_cpu executable too large: {} bytes (limit 250 KB)",
+        "gemm_f32_256_cpu executable too large: {} bytes (limit 250 KB)",
         gemm_f32_bin.len()
     );
 

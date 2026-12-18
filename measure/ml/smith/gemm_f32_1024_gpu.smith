@@ -1,5 +1,5 @@
-// Benchmark (GPU saturated): f32 GEMM [1024, 1024] @ [1024, 1024] using a
-// persistent `std.gpu.Buffer[T]` resident in device memory across steps.
+// Benchmark 1c (GPU): f32 GEMM [1024, 1024] @ [1024, 1024] (2,147,483,648 FLOPs/step)
+// using a persistent `std.gpu.Buffer[T]` resident in device memory across steps.
 use std.console (Console, print)
 use std.gpu
 use std.time (Time, between, milliseconds, now)
@@ -7,11 +7,11 @@ use std.time (Time, between, milliseconds, now)
 fn run_bench() -> (Nat, f32) <Gpu, Time> {
   a_init: [1024, 1024]f32 = for i, j {
     v: f32 = float((i * 17 + j * 31) % 97)
-    (v - 48.0) * 0.001
+    (v - 48.0) * 0.01
   }
   b: [1024, 1024]f32 = for i, j {
     v: f32 = float((i * 23 + j * 13) % 89)
-    (v - 44.0) * 0.001
+    (v - 44.0) * 0.01
   }
 
   mut buf: gpu.Buffer[[1024, 1024]f32] = gpu.upload(a_init)
@@ -23,7 +23,7 @@ fn run_bench() -> (Nat, f32) <Gpu, Time> {
   }
   mut acc: f32 = warm
 
-  steps: Nat = 5
+  steps: Nat = 3
   t0 = now()
   loop _ in 0..steps {
     v = gpu.run(mut buf) { a ->
@@ -51,5 +51,5 @@ fn main() <Gpu, Console, Time, Alloc> {
     run_bench()
   }
   backend = if has_gpu { "smith_gpu" } else { "smith_gpu_cpu" }
-  print("RESULT benchmark=gemm_1024 backend={backend} steps=5 elapsed_ms={elapsed_ms} flops_per_step=2147483648 checksum={acc}")
+  print("RESULT benchmark=gemm_f32_1024 backend={backend} steps=3 elapsed_ms={elapsed_ms} flops_per_step=2147483648 checksum={acc}")
 }

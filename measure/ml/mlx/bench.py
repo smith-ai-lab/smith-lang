@@ -8,8 +8,15 @@ import time
 import mlx.core as mx
 
 
-def bench_gemm_f32() -> None:
-    n = 128
+GEMM_F32_SPECS = {
+    "gemm_f32_64": (64, 200),
+    "gemm_f32_256": (256, 20),
+    "gemm_f32_1024": (1024, 3),
+    "gemm_f32_2048": (2048, 1),
+}
+
+
+def bench_gemm_f32(name: str, n: int, steps: int) -> None:
     idx = mx.arange(n)
     a = (((idx[:, None] * 17 + idx[None, :] * 31) % 97).astype(mx.float32) - 48.0) * 0.01
     b = (((idx[:, None] * 23 + idx[None, :] * 13) % 89).astype(mx.float32) - 44.0) * 0.01
@@ -17,16 +24,16 @@ def bench_gemm_f32() -> None:
     mx.eval(c)
     acc = float(c[0, 0].item())
 
-    steps = 200
     t0 = time.perf_counter()
-    for s in range(steps):
+    for _ in range(steps):
         c = a @ b
         mx.eval(c)
-        acc += float(c[s % n, s % n].item())
+        acc += float(c[0, 0].item())
     t1 = time.perf_counter()
+    flops_per_step = 2 * n * n * n
     print(
-        f"RESULT benchmark=gemm_f32 backend=mlx steps={steps} "
-        f"elapsed_ms={(t1 - t0) * 1000.0:.3f} flops_per_step=4194304 checksum={acc:.6f}"
+        f"RESULT benchmark={name} backend=mlx steps={steps} "
+        f"elapsed_ms={(t1 - t0) * 1000.0:.3f} flops_per_step={flops_per_step} checksum={acc:.6f}"
     )
 
 
@@ -247,14 +254,21 @@ def bench_pc_settle() -> None:
 
 def main() -> None:
     if len(sys.argv) < 2:
-        sys.exit("usage: bench.py <gemm_f32|gemm_f16|transformer_titans|pc_settle>")
+        sys.exit(
+            "usage: bench.py <gemm_f32_64|gemm_f32_256|gemm_f32_1024|gemm_f32_2048|"
+            "gemm_f16|transformer_titans|pc_settle>"
+        )
+    bench = sys.argv[1]
+    if bench in GEMM_F32_SPECS:
+        n, steps = GEMM_F32_SPECS[bench]
+        bench_gemm_f32(bench, n, steps)
+        return
     fns = {
-        "gemm_f32": bench_gemm_f32,
         "gemm_f16": bench_gemm_f16,
         "transformer_titans": bench_transformer_titans,
         "pc_settle": bench_pc_settle,
     }
-    fns[sys.argv[1]]()
+    fns[bench]()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,55 @@
+// Benchmark 1d (GPU): f32 GEMM [2048, 2048] @ [2048, 2048] (17,179,869,184 FLOPs/step)
+// using a persistent `std.gpu.Buffer[T]` resident in device memory across steps.
+use std.console (Console, print)
+use std.gpu
+use std.time (Time, between, milliseconds, now)
+
+fn run_bench() -> (Nat, f32) <Gpu, Time> {
+  a_init: [2048, 2048]f32 = for i, j {
+    v: f32 = float((i * 17 + j * 31) % 97)
+    (v - 48.0) * 0.01
+  }
+  b: [2048, 2048]f32 = for i, j {
+    v: f32 = float((i * 23 + j * 13) % 89)
+    (v - 44.0) * 0.01
+  }
+
+  mut buf: gpu.Buffer[[2048, 2048]f32] = gpu.upload(a_init)
+
+  // Warmup
+  warm = gpu.run(mut buf) { a ->
+    c = for i, j { sum(for k { a[i, k] * b[k, j] }) }
+    (a, c[0, 0])
+  }
+  mut acc: f32 = warm
+
+  steps: Nat = 1
+  t0 = now()
+  loop _ in 0..steps {
+    v = gpu.run(mut buf) { a ->
+      c = for i, j { sum(for k { a[i, k] * b[k, j] }) }
+      (a, c[0, 0])
+    }
+    acc = acc + v
+  }
+  t1 = now()
+
+  _ = gpu.download(take buf)
+  elapsed_ms = match between(t0, t1) {
+    .some(d) { milliseconds(d) }
+    .none { 0 }
+  }
+  (elapsed_ms, acc)
+}
+
+fn main() <Gpu, Console, Time, Alloc> {
+  has_gpu = gpu.available()
+  (elapsed_ms, acc) = if has_gpu {
+    run_bench()
+  } else {
+    with gpu.cpu()
+    run_bench()
+  }
+  backend = if has_gpu { "smith_gpu" } else { "smith_gpu_cpu" }
+  print("RESULT benchmark=gemm_f32_2048 backend={backend} steps=1 elapsed_ms={elapsed_ms} flops_per_step=17179869184 checksum={acc}")
+}
