@@ -3451,6 +3451,7 @@ impl<'a> Lowering<'a> {
 
         let saved_names_len = out.names().len();
         let saved_gpu_handles = std::mem::take(&mut out.gpu_handles);
+        let saved_gpu_f16_handles = std::mem::take(&mut out.gpu_f16_handles);
         let prev_resident = self.resident_for_addr;
         let saved_temps = std::mem::take(&mut self.gpu_run_temp_handles);
 
@@ -3534,6 +3535,7 @@ impl<'a> Lowering<'a> {
                 self.last_gpu_handle = None;
                 out.names_mut().truncate(saved_names_len);
                 out.gpu_handles = saved_gpu_handles;
+                out.gpu_f16_handles = saved_gpu_f16_handles;
                 self.gpu_run_temp_handles = saved_temps;
                 return None;
             }
@@ -3606,6 +3608,7 @@ impl<'a> Lowering<'a> {
 
         out.names_mut().truncate(saved_names_len);
         out.gpu_handles = saved_gpu_handles;
+        out.gpu_f16_handles = saved_gpu_f16_handles;
 
         let mut new_buf_vals = Vec::with_capacity(1 + next_vals.len());
         new_buf_vals.push(new_handle);
