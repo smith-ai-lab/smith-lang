@@ -217,7 +217,7 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 /// Verifies that Linux ARM64 and macOS ARM64 GEMM executables emit standard
 /// ARMv9 SME instructions (`smstart`, `zero {za}`, `fmopa za0.s`, `fmopa za0.d`,
 /// `smstop`) with runtime feature probes and zero external BLAS/Accelerate
-/// linkage, while Windows ARM64 and `aarch64-none` stay on the NEON fallback.
+/// linkage, while Windows ARM64 and freestanding ARM64 stay on the NEON fallback.
 fn arm64_sme_emits_standard_armv9_fmopa_and_runtime_probe_without_external_blas() {
     let source = r#"use std.console (Console, print)
 
