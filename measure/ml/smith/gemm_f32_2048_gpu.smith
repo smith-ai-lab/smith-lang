@@ -4,7 +4,9 @@ use std.console (Console, print)
 use std.gpu
 use std.time (Time, between, milliseconds, now)
 
-fn run_bench() -> (Nat, f32) <Gpu, Time> {
+fn run_bench(steps: Nat) -> (Nat, f32) <Gpu, Console, Time>
+  requires steps >= 1
+{
   a_init: [2048, 2048]f32 = for i, j {
     v: f32 = float((i * 17 + j * 31) % 97)
     (v - 48.0) * 0.01
@@ -16,40 +18,44 @@ fn run_bench() -> (Nat, f32) <Gpu, Time> {
 
   mut buf: gpu.Buffer[[2048, 2048]f32] = gpu.upload(a_init)
 
-  // Warmup
-  warm = gpu.run(mut buf) { a ->
+  // Warmup (flushes pipeline compilation before timing)
+  _ = gpu.run(mut buf) { a ->
     c = for i, j { sum(for k { a[i, k] * b[k, j] }) }
     (a, c[0, 0])
   }
-  mut acc: f32 = warm
 
-  steps: Nat = 1
+  print("BENCH_START")
   t0 = now()
-  loop _ in 0..steps {
-    v = gpu.run(mut buf) { a ->
+  loop _ in 0..(steps - 1) {
+    _ = gpu.run(mut buf) { a ->
       c = for i, j { sum(for k { a[i, k] * b[k, j] }) }
-      (a, c[0, 0])
+      (a, ())
     }
-    acc = acc + v
+  }
+  last = gpu.run(mut buf) { a ->
+    c = for i, j { sum(for k { a[i, k] * b[k, j] }) }
+    (a, c[0, 0])
   }
   t1 = now()
+  print("BENCH_END")
 
   _ = gpu.download(take buf)
   elapsed_ms = match between(t0, t1) {
     .some(d) { milliseconds(d) }
     .none { 0 }
   }
-  (elapsed_ms, acc)
+  (elapsed_ms, last)
 }
 
 fn main() <Gpu, Console, Time, Alloc> {
   has_gpu = gpu.available()
-  (elapsed_ms, acc) = if has_gpu {
-    run_bench()
+  steps: Nat = if has_gpu { 5 } else { 1 }
+  (elapsed_ms, checksum) = if has_gpu {
+    run_bench(5)
   } else {
     with gpu.cpu()
-    run_bench()
+    run_bench(1)
   }
   backend = if has_gpu { "smith_gpu" } else { "smith_gpu_cpu" }
-  print("RESULT benchmark=gemm_f32_2048 backend={backend} steps=1 elapsed_ms={elapsed_ms} flops_per_step=17179869184 checksum={acc}")
+  print("RESULT benchmark=gemm_f32_2048 backend={backend} steps={steps} elapsed_ms={elapsed_ms} flops_per_step=17179869184 checksum={checksum}")
 }

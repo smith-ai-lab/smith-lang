@@ -29,10 +29,11 @@ def pick_device(requested: str) -> torch.device:
 
 
 GEMM_F32_SPECS = {
-    "gemm_f32_64": (64, 200),
-    "gemm_f32_256": (256, 20),
-    "gemm_f32_1024": (1024, 3),
-    "gemm_f32_2048": (2048, 1),
+    # (N, cpu_steps, gpu_steps)
+    "gemm_f32_64": (64, 200, 200),
+    "gemm_f32_256": (256, 20, 20),
+    "gemm_f32_1024": (1024, 3, 10),
+    "gemm_f32_2048": (2048, 1, 5),
 }
 
 
@@ -42,18 +43,17 @@ def bench_gemm_f32(name: str, n: int, steps: int, device: torch.device, backend:
     b = (((idx[:, None] * 23 + idx[None, :] * 13) % 89).float() - 44.0) * 0.01
     c = a @ b
     sync(device)
-    acc = float(c[0, 0].item())
 
     t0 = time.perf_counter()
     for _ in range(steps):
         c = a @ b
-        acc += float(c[0, 0].item())
     sync(device)
     t1 = time.perf_counter()
+    checksum = float(c[0, 0].item())
     flops_per_step = 2 * n * n * n
     print(
         f"RESULT benchmark={name} backend={backend} steps={steps} "
-        f"elapsed_ms={(t1 - t0) * 1000.0:.3f} flops_per_step={flops_per_step} checksum={acc:.6f}"
+        f"elapsed_ms={(t1 - t0) * 1000.0:.3f} flops_per_step={flops_per_step} checksum={checksum:.6f}"
     )
 
 
@@ -272,7 +272,8 @@ def main() -> None:
     device = pick_device(req)
     backend = f"pytorch_{device.type}"
     if bench in GEMM_F32_SPECS:
-        n, steps = GEMM_F32_SPECS[bench]
+        n, cpu_steps, gpu_steps = GEMM_F32_SPECS[bench]
+        steps = cpu_steps if device.type == "cpu" else gpu_steps
         bench_gemm_f32(bench, n, steps, device, backend)
         return
     fns = {

@@ -72,7 +72,6 @@ int main(void) {
 
   gemm_f32(a, b, c);
   volatile float sink = c[0][0];
-  float acc = sink;
 
   const int steps = GEMM_STEPS;
   volatile float zero = 0.0f;
@@ -80,13 +79,14 @@ int main(void) {
   for (int s = 0; s < steps; s++) {
     a[0][0] += zero;
     gemm_f32(a, b, c);
-    acc += c[0][0];
+    sink = c[0][0];
   }
   double t1 = now_ms();
+  float last = sink;
 
   long long flops_per_step = 2LL * GEMM_N * GEMM_N * GEMM_N;
   printf("RESULT benchmark=%s backend=c_o3 steps=%d elapsed_ms=%.3f flops_per_step=%lld checksum=%.6f\n",
-         GEMM_NAME, steps, t1 - t0, flops_per_step, (double)acc);
+         GEMM_NAME, steps, t1 - t0, flops_per_step, (double)last);
   return 0;
 }
 #endif

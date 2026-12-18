@@ -11,7 +11,7 @@ fn gemm_step(a_flat: [16384]f32, b: [128, 128]f32) -> ([16384]f32, f32) {
   (out_flat, c[0, 0])
 }
 
-fn run_bench() -> (Nat, f32) <Gpu, Time> {
+fn run_bench() -> (Nat, f32) <Gpu, Console, Time> {
   a_init: [16384]f32 = for idx {
     i = idx / 128
     j = idx % 128
@@ -40,6 +40,7 @@ fn run_bench() -> (Nat, f32) <Gpu, Time> {
   mut acc: f32 = warm_c0
 
   steps: Nat = 20
+  print("BENCH_START")
   t0 = now()
   loop _ in 0..steps {
     c0 = run_f16(mut a_buf) { a_flat ->
@@ -49,6 +50,7 @@ fn run_bench() -> (Nat, f32) <Gpu, Time> {
     acc = acc + c0
   }
   t1 = now()
+  print("BENCH_END")
 
   _ = download_f16(take a_buf)
   elapsed_ms = match between(t0, t1) {
