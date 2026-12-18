@@ -67,6 +67,7 @@ const S_M_LEN: u32 = 304;
 const S_A_PANEL_PTR: u32 = 312;
 const S_A_PANEL_STRIDE: u32 = 320;
 const S_J: u32 = 328;
+const S_SVL_BYTES: u32 = 336;
 
 const A_PACK_OFF: u32 = 384; // 16-byte aligned
 const PACK_BYTES: u32 = 16_384;
@@ -159,6 +160,89 @@ pub(super) mod enc {
             | ((rn & 0x1f) << 5)
             | low
     }
+
+    /// `st1{w|d} {za<zat>v.<s|d>[w<12+rv>, #off]}, pg, [xn{, xm, lsl #<2|3>}]`.
+    /// Passing `rm = 31` (`XZR`) selects the unindexed `[xn]` form.
+    pub const fn st1_za_v(
+        double: bool,
+        zat: u32,
+        rv: u32,
+        pg: u32,
+        rn: u32,
+        rm: u32,
+        off: u32,
+    ) -> u32 {
+        st1_za_h(double, zat, rv, pg, rn, rm, off) | (1 << 15)
+    }
+}
+
+/// Emits a vectorized ARMv9 SME hardware ZA-tile transpose-pack loop:
+/// transposes `src[0..rows, 0..k_len]` (row stride `X4`) into
+/// `dst[0..k_len, 0..rows]` (slice stride `X5 = two_svl_bytes`) by loading
+/// `SVL_e`-wide horizontal strips into `za0h`/`za1h` and storing them back as
+/// vertical slices from `za0v`/`za1v`.
+///
+/// Expects:
+/// - `X0 = src_base`, `X1 = dst_base`, `X2 = rows` (`1 <= rows <= 2*svl_e`),
+///   `X3 = k_len` (`>= 1`), `X4 = src_stride`, `X5 = dst_stride`,
+///   `X6 = svl_e`, `X7 = svl_bytes`.
+/// - `p_top = whilelo(0, rows)`, `p_bot = whilelo(svl_e, rows)`.
+///
+/// Clobbers `X0`, `X1`, `X9..X13`, and `p4` (preserves `p0..p3` and `X19..X28`).
+fn emit_za_transpose_pack(asm: &mut Asm, double: bool, p_top: u32, p_bot: u32) {
+    let strip_loop = asm.label();
+    let load_top = asm.label();
+    let load_bot = asm.label();
+    let store_vert = asm.label();
+    let store_vert_loop = asm.label();
+
+    asm.mov(X9, X3); // k_rem_total = k_len
+    asm.bind(strip_loop);
+    // k_cur = min(k_rem_total, svl_e)
+    asm.cmp(X9, X6);
+    asm.csel(X10, X9, X6, LO);
+    // p4 = whilelo(0, k_cur)
+    asm.word(enc::whilelo(double, 4, XZR, X10));
+
+    // Load top m0_cnt = min(rows, svl_e) rows horizontally into za0h.
+    asm.cmp(X2, X6);
+    asm.csel(X11, X2, X6, LO);
+    asm.mov_w(X12, 0);
+    asm.mov(X13, X0);
+    asm.bind(load_top);
+    asm.word(enc::ld1_za_h(double, 0, 0, 4, X13, XZR, 0));
+    asm.add(X13, X13, X4);
+    asm.add_or_sub_imm(false, X12, X12, 1);
+    asm.cmp(X12, X11);
+    asm.cond(LO, load_top);
+
+    // Load bottom m1_cnt = rows - svl_e rows horizontally into za1h if rows > svl_e.
+    asm.cmp(X2, X6);
+    asm.cond(LS, store_vert);
+    asm.sub_reg(X11, X2, X6);
+    asm.mov_w(X12, 0);
+    asm.bind(load_bot);
+    asm.word(enc::ld1_za_h(double, 1, 0, 4, X13, XZR, 0));
+    asm.add(X13, X13, X4);
+    asm.add_or_sub_imm(false, X12, X12, 1);
+    asm.cmp(X12, X11);
+    asm.cond(LO, load_bot);
+
+    // Store k_cur vertical slices from za0v and za1v into dst.
+    asm.bind(store_vert);
+    asm.mov_w(X12, 0);
+    asm.bind(store_vert_loop);
+    asm.word(enc::st1_za_v(double, 0, 0, p_top, X1, XZR, 0));
+    asm.word(enc::st1_za_v(double, 1, 0, p_bot, X1, X6, 0));
+    asm.add(X1, X1, X5);
+    asm.add_or_sub_imm(false, X12, X12, 1);
+    asm.cmp(X12, X10);
+    asm.cond(LO, store_vert_loop);
+
+    // Advance src by svl_bytes and decrement k_rem_total by k_cur.
+    asm.add(X0, X0, X7);
+    asm.sub_reg(X9, X9, X10);
+    asm.cbnz(X9, strip_loop);
 }
 
 /// Emits the complete ARMv9 SME 2×2-tile `fmopa` GEMM row-slice function.
@@ -272,6 +356,7 @@ pub(super) fn emit_sme_gemm_rows<S: System>(asm: &mut Asm, double: bool) {
     asm.lsr_imm(X10, X9, elem_shift); // svl_e = svl_bytes / elem
     asm.lsl_imm(X11, X9, 1); // two_svl_bytes = 2 * svl_bytes
     asm.lsl_imm(X12, X10, 1); // two_svl_e = 2 * svl_e
+    asm.store(Place::Frame(S_SVL_BYTES), X9, 8);
     asm.store(Place::Frame(S_SVL_E), X10, 8);
     asm.store(Place::Frame(S_TWO_SVL_BYTES), X11, 8);
     asm.store(Place::Frame(S_TWO_SVL_E), X12, 8);
@@ -338,48 +423,35 @@ pub(super) fn emit_sme_gemm_rows<S: System>(asm: &mut Asm, double: bool) {
     asm.word(enc::whilelo(double, 0, XZR, X11));
     asm.word(enc::whilelo(double, 1, X10, X11));
 
-    // Prepare A panel (either direct when a_trans != 0, or transpose-packed into
-    // A_PACK_OFF once per (kc, i) so it is reused across all j tiles!).
+    // Prepare A panel (either direct when a_trans != 0, or vectorized ZA
+    // transpose-packed into A_PACK_OFF once per (kc, i) so it is reused across
+    // all j tiles!).
     let a_direct_path = asm.label();
     let a_panel_ready = asm.label();
     asm.load(X12, 8, false, Place::Frame(S_A_TRANS));
     asm.cbnz(X12, a_direct_path);
 
-    // a_trans == 0: transpose-pack A[i..i+m_len, kc..kc+k_len] into a_pack
-    // with slice stride = two_svl_bytes.
-    asm.stack_address_large(X12, A_PACK_OFF);
-    asm.store(Place::Frame(S_A_PANEL_PTR), X12, 8);
-    asm.load(X14, 8, false, Place::Frame(S_TWO_SVL_BYTES));
-    asm.store(Place::Frame(S_A_PANEL_STRIDE), X14, 8);
+    // a_trans == 0: vectorized ZA transpose-pack A[i..i+m_len, kc..kc+k_len]
+    // into a_pack with slice stride = two_svl_bytes.
+    asm.stack_address_large(X1, A_PACK_OFF);
+    asm.store(Place::Frame(S_A_PANEL_PTR), X1, 8);
+    asm.load(X5, 8, false, Place::Frame(S_TWO_SVL_BYTES));
+    asm.store(Place::Frame(S_A_PANEL_STRIDE), X5, 8);
 
-    // src_row = a_ptr + i * a_row_stride + kc * elem
-    asm.load(X15, 8, false, Place::Frame(S_A_ROW_STRIDE));
-    asm.mul_reg(X0, X19, X15);
-    asm.load(X1, 8, false, Place::Frame(S_KC));
-    asm.lsl_imm(X1, X1, elem_shift);
-    asm.add(X0, X0, X1);
-    asm.load(X2, 8, false, Place::Frame(S_A_PTR));
-    asm.add(X0, X0, X2); // X0 = src_row
+    // X0 = a_ptr + i * a_row_stride + kc * elem
+    asm.load(X4, 8, false, Place::Frame(S_A_ROW_STRIDE));
+    asm.mul_reg(X0, X19, X4);
+    asm.load(X9, 8, false, Place::Frame(S_KC));
+    asm.lsl_imm(X9, X9, elem_shift);
+    asm.add(X0, X0, X9);
+    asm.load(X9, 8, false, Place::Frame(S_A_PTR));
+    asm.add(X0, X0, X9);
 
-    asm.load(X13, 8, false, Place::Frame(S_M_LEN)); // row count
-    asm.load(X3, 8, false, Place::Frame(S_K_LEN)); // k_len
-    let pack_a_r = asm.label();
-    let pack_a_k = asm.label();
-    asm.bind(pack_a_r);
-    asm.mov(X4, X0); // src
-    asm.mov(X5, X12); // dst
-    asm.mov(X6, X3); // k_cnt
-    asm.bind(pack_a_k);
-    asm.load(X7, elem, false, Place::At(X4));
-    asm.store(Place::At(X5), X7, elem);
-    asm.add_or_sub_imm(false, X4, X4, elem);
-    asm.add(X5, X5, X14);
-    asm.subs_imm(X6, X6, 1);
-    asm.cond(NE, pack_a_k);
-    asm.add(X0, X0, X15);
-    asm.add_or_sub_imm(false, X12, X12, elem);
-    asm.subs_imm(X13, X13, 1);
-    asm.cond(NE, pack_a_r);
+    asm.load(X2, 8, false, Place::Frame(S_M_LEN));
+    asm.load(X3, 8, false, Place::Frame(S_K_LEN));
+    asm.load(X6, 8, false, Place::Frame(S_SVL_E));
+    asm.load(X7, 8, false, Place::Frame(S_SVL_BYTES));
+    emit_za_transpose_pack(asm, double, 0, 1);
     asm.branch(a_panel_ready);
 
     // a_trans != 0: A^T[kc, i..i+m_len] is already contiguous along M!
@@ -439,41 +511,28 @@ pub(super) fn emit_sme_gemm_rows<S: System>(asm: &mut Asm, double: bool) {
     asm.add(X20, X20, X15);
     asm.branch(b_panel_ready);
 
-    // b_trans != 0: transpose-pack B_T[j..j+n_len, kc..kc+k_len] into b_pack
-    // with slice stride = two_svl_bytes.
+    // b_trans != 0: vectorized ZA transpose-pack B_T[j..j+n_len, kc..kc+k_len]
+    // into b_pack with slice stride = two_svl_bytes.
     asm.bind(b_pack_path);
     asm.stack_address_large(X20, B_PACK_OFF);
     asm.load(X21, 8, false, Place::Frame(S_TWO_SVL_BYTES));
 
-    // src_row = b_ptr + j * b_k_bytes + kc * elem
-    asm.load(X15, 8, false, Place::Frame(S_B_K_BYTES));
-    asm.mul_reg(X0, X28, X15);
-    asm.load(X1, 8, false, Place::Frame(S_KC));
-    asm.lsl_imm(X1, X1, elem_shift);
-    asm.add(X0, X0, X1);
-    asm.load(X2, 8, false, Place::Frame(S_B_PTR));
-    asm.add(X0, X0, X2); // X0 = src_row
+    // X0 = b_ptr + j * b_k_bytes + kc * elem
+    asm.load(X4, 8, false, Place::Frame(S_B_K_BYTES));
+    asm.mul_reg(X0, X28, X4);
+    asm.load(X9, 8, false, Place::Frame(S_KC));
+    asm.lsl_imm(X9, X9, elem_shift);
+    asm.add(X0, X0, X9);
+    asm.load(X9, 8, false, Place::Frame(S_B_PTR));
+    asm.add(X0, X0, X9);
 
-    asm.mov(X12, X20); // dst_col
-    asm.mov(X13, X11); // col count = n_len
+    asm.mov(X1, X20); // dst_base = b_pack
+    asm.mov(X2, X11); // rows = n_len
     asm.load(X3, 8, false, Place::Frame(S_K_LEN)); // k_len
-    let pack_b_c = asm.label();
-    let pack_b_k = asm.label();
-    asm.bind(pack_b_c);
-    asm.mov(X4, X0); // src
-    asm.mov(X5, X12); // dst
-    asm.mov(X6, X3); // k_cnt
-    asm.bind(pack_b_k);
-    asm.load(X7, elem, false, Place::At(X4));
-    asm.store(Place::At(X5), X7, elem);
-    asm.add_or_sub_imm(false, X4, X4, elem);
-    asm.add(X5, X5, X21);
-    asm.subs_imm(X6, X6, 1);
-    asm.cond(NE, pack_b_k);
-    asm.add(X0, X0, X15);
-    asm.add_or_sub_imm(false, X12, X12, elem);
-    asm.subs_imm(X13, X13, 1);
-    asm.cond(NE, pack_b_c);
+    asm.mov(X5, X21); // dst_stride = two_svl_bytes
+    asm.mov(X6, X24); // svl_e
+    asm.load(X7, 8, false, Place::Frame(S_SVL_BYTES));
+    emit_za_transpose_pack(asm, double, 2, 3);
 
     asm.bind(b_panel_ready);
 
@@ -528,7 +587,9 @@ pub(super) fn emit_sme_gemm_rows<S: System>(asm: &mut Asm, double: bool) {
     asm.bind(za_ready);
 
     // =========================================================================
-    // Inner k loop: 2×2 ZA tile outer-product accumulate (4 fmopa per k step).
+    // Inner k loop: 2× unrolled software-pipelined 2×2 ZA tile outer-product
+    // accumulate (8 fmopa per 2 k steps, overlapping k+1 loads into z4..z7
+    // with k fmopa on z0..z3).
     //   X19 = pa, X26 = a_panel_stride
     //   X20 = pb, X21 = b_panel_stride
     //   X27 = k_len
@@ -537,20 +598,48 @@ pub(super) fn emit_sme_gemm_rows<S: System>(asm: &mut Asm, double: bool) {
     asm.load(X26, 8, false, Place::Frame(S_A_PANEL_STRIDE));
     asm.load(X27, 8, false, Place::Frame(S_K_LEN));
 
-    let k_loop = asm.label();
-    asm.bind(k_loop);
-    asm.word(enc::ld1_z(double, 0, 0, X19, 0)); // z0 = A_col[0..svl_e]
-    asm.word(enc::ld1_z(double, 1, 1, X19, 1)); // z1 = A_col[svl_e..2*svl_e]
-    asm.word(enc::ld1_z(double, 2, 2, X20, 0)); // z2 = B_row[0..svl_e]
-    asm.word(enc::ld1_z(double, 3, 3, X20, 1)); // z3 = B_row[svl_e..2*svl_e]
+    let k_loop2 = asm.label();
+    let k_tail = asm.label();
+    let k_done = asm.label();
+    asm.cmp_imm(X27, 2);
+    asm.cond(LO, k_tail);
+
+    asm.bind(k_loop2);
+    asm.word(enc::ld1_z(double, 0, 0, X19, 0)); // z0 = A_k[0..svl_e]
+    asm.word(enc::ld1_z(double, 1, 1, X19, 1)); // z1 = A_k[svl_e..2*svl_e]
+    asm.word(enc::ld1_z(double, 2, 2, X20, 0)); // z2 = B_k[0..svl_e]
+    asm.word(enc::ld1_z(double, 3, 3, X20, 1)); // z3 = B_k[svl_e..2*svl_e]
+    asm.add(X19, X19, X26);
+    asm.add(X20, X20, X21);
+    asm.word(enc::ld1_z(double, 4, 0, X19, 0)); // z4 = A_{k+1}[0..svl_e]
+    asm.word(enc::ld1_z(double, 5, 1, X19, 1)); // z5 = A_{k+1}[svl_e..2*svl_e]
+    asm.word(enc::ld1_z(double, 6, 2, X20, 0)); // z6 = B_{k+1}[0..svl_e]
+    asm.word(enc::ld1_z(double, 7, 3, X20, 1)); // z7 = B_{k+1}[svl_e..2*svl_e]
     asm.word(enc::fmopa(double, 0, 0, 2, 0, 2)); // za0 += z0 (x) z2
     asm.word(enc::fmopa(double, 1, 0, 3, 0, 3)); // za1 += z0 (x) z3
     asm.word(enc::fmopa(double, 2, 1, 2, 1, 2)); // za2 += z1 (x) z2
     asm.word(enc::fmopa(double, 3, 1, 3, 1, 3)); // za3 += z1 (x) z3
     asm.add(X19, X19, X26);
     asm.add(X20, X20, X21);
-    asm.subs_imm(X27, X27, 1);
-    asm.cond(NE, k_loop);
+    asm.word(enc::fmopa(double, 0, 0, 2, 4, 6)); // za0 += z4 (x) z6
+    asm.word(enc::fmopa(double, 1, 0, 3, 4, 7)); // za1 += z4 (x) z7
+    asm.word(enc::fmopa(double, 2, 1, 2, 5, 6)); // za2 += z5 (x) z6
+    asm.word(enc::fmopa(double, 3, 1, 3, 5, 7)); // za3 += z5 (x) z7
+    asm.subs_imm(X27, X27, 2);
+    asm.cmp_imm(X27, 2);
+    asm.cond(HS, k_loop2);
+
+    asm.bind(k_tail);
+    asm.cbz(X27, k_done);
+    asm.word(enc::ld1_z(double, 0, 0, X19, 0));
+    asm.word(enc::ld1_z(double, 1, 1, X19, 1));
+    asm.word(enc::ld1_z(double, 2, 2, X20, 0));
+    asm.word(enc::ld1_z(double, 3, 3, X20, 1));
+    asm.word(enc::fmopa(double, 0, 0, 2, 0, 2));
+    asm.word(enc::fmopa(double, 1, 0, 3, 0, 3));
+    asm.word(enc::fmopa(double, 2, 1, 2, 1, 2));
+    asm.word(enc::fmopa(double, 3, 1, 3, 1, 3));
+    asm.bind(k_done);
 
     // =========================================================================
     // Store ZA tiles za0..za3 back to C[i..i+m_len, j..j+n_len].
@@ -653,5 +742,11 @@ mod tests {
         // ld1d {za2h.d[w12, #0]}, p2/z, [x13] and st1d {za3h.d[w12, #0]}, p3, [x13, x24, lsl #3]
         assert_eq!(enc::ld1_za_h(true, 2, 0, 2, 13, 31, 0), 0xe0df_09a4);
         assert_eq!(enc::st1_za_h(true, 3, 0, 3, 13, 24, 0), 0xe0f8_0da6);
+        // st1w {za0v.s[w12, #0]}, p0, [x1] and st1w {za1v.s[w12, #0]}, p1, [x1, x6, lsl #2]
+        assert_eq!(enc::st1_za_v(false, 0, 0, 0, 1, 31, 0), 0xe0bf_8020);
+        assert_eq!(enc::st1_za_v(false, 1, 0, 1, 1, 6, 0), 0xe0a6_8424);
+        // st1d {za0v.d[w12, #0]}, p0, [x1] and st1d {za1v.d[w12, #0]}, p1, [x1, x6, lsl #3]
+        assert_eq!(enc::st1_za_v(true, 0, 0, 0, 1, 31, 0), 0xe0ff_8020);
+        assert_eq!(enc::st1_za_v(true, 1, 0, 1, 1, 6, 0), 0xe0e6_8422);
     }
 }

@@ -26,7 +26,7 @@ const SIGNATURE_PAGE: usize = 0x1000;
 /// The symbols a program may import from `libSystem`, in the order of their
 /// slots in `__got`. A program that never asks for memory imports only the
 /// first three.
-const IMPORTS: [&str; 34] = [
+const IMPORTS: [&str; 36] = [
     "_write",
     "___error",
     "__exit",
@@ -61,6 +61,8 @@ const IMPORTS: [&str; 34] = [
     "_dlopen",
     "_dlsym",
     "_sysctlbyname",
+    "_pthread_create",
+    "_pthread_join",
 ];
 /// `write`, which writes bytes to a file.
 pub const WRITE: usize = 0;
@@ -88,12 +90,16 @@ pub const GETENV: usize = 30;
 pub const DLOPEN: usize = 31;
 /// `dlsym`, which resolves a symbol from a dynamically loaded library.
 pub const DLSYM: usize = 32;
-/// `sysctlbyname`, which queries kernel/CPU capability flags (such as `FEAT_SME`).
+/// `sysctlbyname`, which queries kernel/CPU capability flags and CPU count.
 pub const SYSCTLBYNAME: usize = 33;
-/// Slot index of the 16-byte writable `gpu_state` cell (slots 34 and 35).
-pub const GPU_STATE_SLOT: usize = 34;
-/// Slot index of the 8-byte writable `sme_caps` cache cell (slot 36).
-pub const SME_CAPS_SLOT: usize = 36;
+/// `pthread_create`, which spawns a worker thread via `libSystem`.
+pub const PTHREAD_CREATE: usize = 34;
+/// `pthread_join`, which waits for a worker thread to finish.
+pub const PTHREAD_JOIN: usize = 35;
+/// Slot index of the 16-byte writable `gpu_state` cell (slots 36 and 37).
+pub const GPU_STATE_SLOT: usize = 36;
+/// Slot index of the 8-byte writable `sme_caps` cache cell (slot 38).
+pub const SME_CAPS_SLOT: usize = 38;
 /// The slot of the wrapper of the call `Raw` names, which a program that uses
 /// the network or the clock imports with all the others.
 pub fn slot(call: Raw) -> usize {

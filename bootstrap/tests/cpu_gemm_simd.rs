@@ -238,6 +238,8 @@ fn main() <Console, Alloc> {
     const ZERO_ZA: u32 = 0xc008_00ff;
     const FMOPA_ZA0_S: u32 = 0x8082_4000;
     const FMOPA_ZA0_D: u32 = 0x80c2_4000;
+    const ST1W_ZA0V_S: u32 = 0xe0bf_8020;
+    const ST1D_ZA0V_D: u32 = 0xe0ff_8020;
 
     for &target in Target::ALL {
         let name = target.name();
@@ -274,10 +276,26 @@ fn main() <Console, Alloc> {
                 contains_u32_le(&bytes, FMOPA_ZA0_D),
                 "{target:?} missing fmopa za0.d"
             );
+            assert!(
+                contains_u32_le(&bytes, ST1W_ZA0V_S),
+                "{target:?} missing vectorized st1w za0v.s transpose pack"
+            );
+            assert!(
+                contains_u32_le(&bytes, ST1D_ZA0V_D),
+                "{target:?} missing vectorized st1d za0v.d transpose pack"
+            );
             if name.starts_with("macos") {
                 assert!(
                     contains_bytes(&bytes, b"_sysctlbyname\0"),
                     "{target:?} missing _sysctlbyname import"
+                );
+                assert!(
+                    contains_bytes(&bytes, b"_pthread_create\0"),
+                    "{target:?} missing _pthread_create import"
+                );
+                assert!(
+                    contains_bytes(&bytes, b"_pthread_join\0"),
+                    "{target:?} missing _pthread_join import"
                 );
             }
         } else {
