@@ -2,13 +2,14 @@
 //! `std.nn.Linear` forward + `grad` in `with device(gpu)`, and `f16` GPU
 //! buffer/compute storage tests.
 
+use smith::target::Target;
 use smith::target::metal::MetalContext;
 use smith::target::msl;
 use smith::target::spirv::{
     self, BufferBinding, ElementType, GEMM_TILE, GemmSpec, KernelSpec, ReductionKind,
 };
 use smith::target::vulkan::VulkanContext;
-use smith::{check, emit_gpu_kernels, emit_gpu_msl_kernels, lower, scalar};
+use smith::{check, compile, emit_gpu_kernels, emit_gpu_msl_kernels, lower, scalar};
 
 use crate::Test;
 
@@ -31,10 +32,16 @@ pub const ONCE: &[Test] = &[
     ),
 ];
 
-pub const MACHINE: &[Test] = &[(
-    "gpu_tiled_gemm_aligned_and_non_aligned_match_cpu",
-    gpu_tiled_gemm_aligned_and_non_aligned_match_cpu,
-)];
+pub const MACHINE: &[Test] = &[
+    (
+        "gpu_tiled_gemm_aligned_and_non_aligned_match_cpu",
+        gpu_tiled_gemm_aligned_and_non_aligned_match_cpu,
+    ),
+    (
+        "native_run_f16_half_buffer_gemm_matches_cpu",
+        native_run_f16_half_buffer_gemm_matches_cpu,
+    ),
+];
 
 const TILED_GEMM_PATTERNS_SOURCE: &str = r#"fn gemm_32(a: [32, 32]f32, b: [32, 32]f32) -> [32, 32]f32 <Gpu> {
   with device(gpu)
@@ -758,3 +765,132 @@ fn main() <Gpu> {
         assert_close(&got_f16, &exp_na, 5e-2, "metal f16 tiled gemm");
     }
 }
+
+fn parse_result_checksum(stdout: &str) -> f32 {
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("RESULT benchmark=gemm_f16 "))
+        .unwrap_or_else(|| panic!("missing RESULT line in stdout:\n{stdout}"));
+    let token = line
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("checksum="))
+        .unwrap_or_else(|| panic!("missing checksum= in RESULT line:\n{line}"));
+    token
+        .parse::<f32>()
+        .unwrap_or_else(|e| panic!("invalid checksum float `{token}`: {e}"))
+}
+
+fn native_run_f16_half_buffer_gemm_matches_cpu() {
+    let Some(host) = Target::host() else {
+        eprintln!("skipping native_run_f16_half_buffer_gemm_matches_cpu: unknown host");
+        return;
+    };
+    const NATIVE_F16_GEMM_SOURCE: &str = r#"use std.console (Console, print)
+use std.gpu (HalfBuffer, available, cpu, download_f16, run_f16, upload_f16)
+
+fn gemm_step(a_flat: [16384]f32, b: [128, 128]f32) -> ([16384]f32, f32) {
+  a: [128, 128]f32 = for i, j { a_flat[i * 128 + j] }
+  c: [128, 128]f32 = for i, j { sum(for k { a[i, k] * b[k, j] }) }
+  out_flat: [16384]f32 = for idx { c[idx / 128, idx % 128] }
+  (out_flat, c[0, 0])
+}
+
+fn run_bench() -> f32 <Gpu> {
+  a_init: [16384]f32 = for idx {
+    i = idx / 128
+    j = idx % 128
+    v: f32 = float((i * 17 + j * 31) % 97)
+    (v - 48.0) * 0.01
+  }
+  b_init: [16384]f32 = for idx {
+    i = idx / 128
+    j = idx % 128
+    v: f32 = float((i * 23 + j * 13) % 89)
+    (v - 44.0) * 0.01
+  }
+
+  b_buf: HalfBuffer[[16384]u16] = upload_f16(b_init)
+  b_f16_flat = download_f16(take b_buf)
+  b: [128, 128]f32 = for i, j { b_f16_flat[i * 128 + j] }
+
+  mut a_buf: HalfBuffer[[16384]u16] = upload_f16(a_init)
+  warm_c0 = run_f16(mut a_buf) { a_flat ->
+    (_, c0) = gemm_step(a_flat, b)
+    (a_init, c0)
+  }
+  mut acc: f32 = warm_c0
+  loop _ in 0..2 {
+    c0 = run_f16(mut a_buf) { a_flat ->
+      (_, v0) = gemm_step(a_flat, b)
+      (a_init, v0)
+    }
+    acc = acc + c0
+  }
+  _ = download_f16(take a_buf)
+  acc
+}
+
+fn main() <Gpu, Console, Alloc> {
+  has_gpu = available()
+  acc = if has_gpu {
+    run_bench()
+  } else {
+    with cpu()
+    run_bench()
+  }
+  backend = if has_gpu { "smith_gpu" } else { "smith_gpu_cpu" }
+  print("RESULT benchmark=gemm_f16 backend={backend} checksum={acc}")
+}
+"#;
+
+    let bytes = compile(NATIVE_F16_GEMM_SOURCE.as_bytes(), host)
+        .unwrap_or_else(|e| panic!("failed to compile native f16 GEMM for {}: {e:?}", host.name()));
+    let dir = std::env::temp_dir().join(format!("smith_gemm_f16_native_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let exe = dir.join(host.executable_name("gemm_f16_native"));
+    std::fs::write(&exe, &bytes).expect("write native f16 GEMM executable");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    }
+
+    // 1. Run under explicit CPU fallback (`SMITH_GPU_DISABLE=1`).
+    let mut cpu_cmd = std::process::Command::new(&exe);
+    cpu_cmd.env("SMITH_GPU_DISABLE", "1");
+    let cpu_out = crate::clock::output_within(&mut cpu_cmd, true).expect("run f16 GEMM on CPU");
+    assert!(
+        cpu_out.status.success(),
+        "f16 GEMM CPU mode failed: status={:?}, stderr={}",
+        cpu_out.status,
+        String::from_utf8_lossy(&cpu_out.stderr)
+    );
+    let cpu_stdout = String::from_utf8(cpu_out.stdout).expect("UTF-8 stdout");
+    assert!(
+        cpu_stdout.contains("backend=smith_gpu_cpu"),
+        "expected smith_gpu_cpu backend, got:\n{cpu_stdout}"
+    );
+    let cpu_checksum = parse_result_checksum(&cpu_stdout);
+
+    // 2. Run on live GPU (Metal on macOS arm64 / Vulkan on Linux) without disabling GPU.
+    let mut gpu_cmd = std::process::Command::new(&exe);
+    gpu_cmd.env_remove("SMITH_GPU_DISABLE");
+    let gpu_out = crate::clock::output_within(&mut gpu_cmd, true).expect("run f16 GEMM on GPU");
+    assert!(
+        gpu_out.status.success(),
+        "f16 GEMM native GPU run failed: status={:?}, stderr={}",
+        gpu_out.status,
+        String::from_utf8_lossy(&gpu_out.stderr)
+    );
+    let gpu_stdout = String::from_utf8(gpu_out.stdout).expect("UTF-8 stdout");
+    let gpu_checksum = parse_result_checksum(&gpu_stdout);
+    assert_close(
+        &[gpu_checksum],
+        &[cpu_checksum],
+        1e-2,
+        "native run_f16 HalfBuffer GEMM GPU vs CPU checksum",
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

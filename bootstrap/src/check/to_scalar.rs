@@ -2663,8 +2663,10 @@ impl<'a> Lowering<'a> {
                     }
                     if let Some(h) = gpu_handle {
                         out.gpu_handles.insert(key.to_string(), h);
+                        out.gpu_f16_handles.remove(key.as_ref());
                     } else {
                         out.gpu_handles.remove(key.as_ref());
+                        out.gpu_f16_handles.remove(key.as_ref());
                     }
                     if func.is_some() {
                         let at = out.find(&key).expect("defined");
@@ -3072,7 +3074,9 @@ impl<'a> Lowering<'a> {
                     if !self.in_gpu_kernel
                         && let Some(&handle) = out.gpu_handles.get(name)
                     {
-                        let materialized = self.download_gpu_values(out, handle, &ty, &vals, false);
+                        let is_f16 = out.gpu_f16_handles.contains(name);
+                        let materialized =
+                            self.download_gpu_values(out, handle, &ty, &vals, false, is_f16);
                         (ty, materialized)
                     } else {
                         (ty, vals)

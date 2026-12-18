@@ -170,6 +170,9 @@ pub enum Runtime {
     GpuCpuExit,
     /// Prints a clear missing-GPU error to stderr and exits with status 1.
     GpuFailNoDevice,
+    /// Prints a clear Metal shader/pipeline/dispatch error (with optional NSError
+    /// description) to stderr and exits with status 1.
+    GpuFailMetal,
     /// Checks whether `SMITH_GPU_DISABLE=1` / `true` is set in the environment.
     GpuIsDisabled,
     /// Initializes native Metal compute context on macOS.
@@ -265,6 +268,7 @@ impl Runtime {
             Runtime::GpuCpuEnter => "<gpu_cpu_enter>",
             Runtime::GpuCpuExit => "<gpu_cpu_exit>",
             Runtime::GpuFailNoDevice => "<gpu_fail_no_device>",
+            Runtime::GpuFailMetal => "<gpu_fail_metal>",
             Runtime::GpuIsDisabled => "<gpu_is_disabled>",
             Runtime::GpuInitMetal => "<gpu_init_metal>",
             Runtime::GpuInitVulkan => "<gpu_init_vulkan>",
@@ -378,6 +382,7 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
         Runtime::GpuCpuEnter => super::gpu::cpu_enter(),
         Runtime::GpuCpuExit => super::gpu::cpu_exit(),
         Runtime::GpuFailNoDevice => super::gpu::fail_no_device(),
+        Runtime::GpuFailMetal => super::gpu::fail_metal(),
         Runtime::GpuIsDisabled => super::gpu::is_disabled(),
         Runtime::GpuInitMetal => super::gpu::init_metal(),
         Runtime::GpuInitVulkan => super::gpu::init_vulkan(),
@@ -390,17 +395,20 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
         Runtime::GpuUpload => super::gpu::upload(
             place(Runtime::GpuInit),
             place(Runtime::GpuFailNoDevice),
+            place(Runtime::GpuFailMetal),
             place(Runtime::Copy),
         ),
         Runtime::GpuDownload => super::gpu::download(
             place(Runtime::GpuInit),
             place(Runtime::GpuFailNoDevice),
+            place(Runtime::GpuFailMetal),
             place(Runtime::Copy),
         ),
         Runtime::GpuFree => super::gpu::free(place(Runtime::GpuInit)),
         Runtime::GpuDispatch => super::gpu::dispatch(
             place(Runtime::GpuInit),
             place(Runtime::GpuFailNoDevice),
+            place(Runtime::GpuFailMetal),
             place(Runtime::GpuUpload),
             place(Runtime::GpuDownload),
             place(Runtime::GpuFree),
