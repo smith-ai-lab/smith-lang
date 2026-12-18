@@ -38,6 +38,10 @@ pub const MACHINE: &[Test] = &[
         gpu_tiled_gemm_aligned_and_non_aligned_match_cpu,
     ),
     (
+        "metal_tiered_gemm_tiles_and_batched_dispatch_match_cpu",
+        metal_tiered_gemm_tiles_and_batched_dispatch_match_cpu,
+    ),
+    (
         "native_run_f16_half_buffer_gemm_matches_cpu",
         native_run_f16_half_buffer_gemm_matches_cpu,
     ),
@@ -803,98 +807,144 @@ fn main() <Gpu> {
             .expect("metal f16 tiled gemm"),
         );
         assert_close(&got_f16, &exp_na, 5e-2, "metal f16 tiled gemm");
-
-        // Live 32x32 and 64x64 tiled GEMM on Metal across unaligned shapes and NN/TN/NT/TT.
-        let cpu_gemm_t = |m: usize,
-                          n: usize,
-                          k: usize,
-                          a: &[f32],
-                          b: &[f32],
-                          a_trans: bool,
-                          b_trans: bool|
-         -> Vec<f32> {
-            let mut out = vec![0.0f32; m * n];
-            for i in 0..m {
-                for j in 0..n {
-                    let mut acc = 0.0f32;
-                    for kk in 0..k {
-                        let av = if a_trans { a[kk * m + i] } else { a[i * k + kk] };
-                        let bv = if b_trans { b[j * k + kk] } else { b[kk * n + j] };
-                        acc += av * bv;
-                    }
-                    out[i * n + j] = acc;
-                }
-            }
-            out
-        };
-
-        for (label, m, n, k, a_trans, b_trans) in [
-            ("metal 65x65x65 NN (32x32 edge)", 65usize, 65usize, 65usize, false, false),
-            ("metal 127x129x65 TN (32x32 rect edge)", 127, 129, 65, true, false),
-            ("metal 129x129x65 NT (64x64 edge)", 129, 129, 65, false, true),
-            ("metal 128x128x64 TT (64x64 aligned)", 128, 128, 64, true, true),
-        ] {
-            let ma = make_mat(m * k, 0.004);
-            let mb = make_mat(k * n, -0.003);
-            let expected = cpu_gemm_t(m, n, k, &ma, &mb, a_trans, b_trans);
-            let spec = make_f32_gemm_spec(m as u32, n as u32, k as u32, a_trans, b_trans);
-            let msl_k = msl::emit_kernel(&spec).expect("emit tiered MSL GEMM");
-            let got = bytes_to_f32_vec(
-                &mtl.run_kernel(
-                    &msl_k,
-                    &[&f32_slice_to_bytes(&ma), &f32_slice_to_bytes(&mb)],
-                )
-                .unwrap_or_else(|e| panic!("{label} failed: {e}")),
-            );
-            assert_close(&got, &expected, 2e-2, label);
-        }
-
-        // Live 64x64-tiled f16 GEMM (128x128x64) with f32 accumulation.
-        let a128 = make_mat(128 * 64, 0.003);
-        let b128 = make_mat(64 * 128, -0.002);
-        let exp128_f16 = cpu_gemm_t(128, 128, 64, &a128, &b128, false, false);
-        let f16_big = make_f16_gemm_spec(128, 128, 64, false);
-        let f16_big_msl = msl::emit_kernel(&f16_big).expect("emit 128x128 f16 MSL");
-        let got_f16_big = bytes_to_f16_as_f32_vec(
-            &mtl.run_kernel(
-                &f16_big_msl,
-                &[&f16_slice_to_bytes(&a128), &f16_slice_to_bytes(&b128)],
-            )
-            .expect("metal 128x128 f16 tiled gemm"),
-        );
-        assert_close(&got_f16_big, &exp128_f16, 1e-1, "metal 128x128 f16 gemm");
-
-        // Chained resident dispatch_batched (C = A @ B, D = C @ B) flushed by download.
-        let chain_a = make_mat(128 * 128, 0.002);
-        let chain_b = make_mat(128 * 128, -0.002);
-        let chain_c = cpu_gemm_t(128, 128, 128, &chain_a, &chain_b, false, false);
-        let chain_d = cpu_gemm_t(128, 128, 128, &chain_c, &chain_b, false, false);
-        let chain_spec = make_f32_gemm_spec(128, 128, 128, false, false);
-        let chain_msl = msl::emit_kernel(&chain_spec).expect("emit 128x128 chain MSL");
-        let chain_pipe = mtl.compile_pipeline(&chain_msl).expect("compile chain pipe");
-        let buf_a = mtl.upload(&f32_slice_to_bytes(&chain_a)).expect("upload a");
-        let buf_b = mtl.upload(&f32_slice_to_bytes(&chain_b)).expect("upload b");
-        let mut buf_c = mtl.alloc_buffer(128 * 128 * 4).expect("alloc c");
-        let mut buf_d = mtl.alloc_buffer(128 * 128 * 4).expect("alloc d");
-        mtl.dispatch_batched(
-            &chain_pipe,
-            &[&buf_a, &buf_b],
-            &mut buf_c,
-            chain_msl.dispatch_groups(),
-            chain_msl.threads_per_threadgroup(),
-        )
-        .expect("batched dispatch 1");
-        mtl.dispatch_batched(
-            &chain_pipe,
-            &[&buf_c, &buf_b],
-            &mut buf_d,
-            chain_msl.dispatch_groups(),
-            chain_msl.threads_per_threadgroup(),
-        )
-        .expect("batched dispatch 2");
-        let got_chain_d = bytes_to_f32_vec(&mtl.download(&buf_d).expect("download chained d"));
-        assert_close(&got_chain_d, &chain_d, 5e-2, "metal batched chained gemm");
     }
+}
+
+fn metal_tiered_gemm_tiles_and_batched_dispatch_match_cpu() {
+    let Some(mut mtl) = MetalContext::new() else {
+        eprintln!(
+            "skipping metal_tiered_gemm_tiles_and_batched_dispatch_match_cpu: no Metal device"
+        );
+        return;
+    };
+
+    let make_mat = |len: usize, seed: f32| -> Vec<f32> {
+        (0..len)
+            .map(|i| (((i * 37 + 11) % 23) as f32 - 11.0) * 0.05 + seed)
+            .collect()
+    };
+
+    // Live 32x32 and 64x64 tiled GEMM on Metal across unaligned shapes and NN/TN/NT/TT.
+    let cpu_gemm_t = |m: usize,
+                      n: usize,
+                      k: usize,
+                      a: &[f32],
+                      b: &[f32],
+                      a_trans: bool,
+                      b_trans: bool|
+     -> Vec<f32> {
+        let mut out = vec![0.0f32; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut acc = 0.0f32;
+                for kk in 0..k {
+                    let av = if a_trans {
+                        a[kk * m + i]
+                    } else {
+                        a[i * k + kk]
+                    };
+                    let bv = if b_trans {
+                        b[j * k + kk]
+                    } else {
+                        b[kk * n + j]
+                    };
+                    acc += av * bv;
+                }
+                out[i * n + j] = acc;
+            }
+        }
+        out
+    };
+
+    for (label, m, n, k, a_trans, b_trans) in [
+        (
+            "metal 65x65x65 NN (32x32 edge)",
+            65usize,
+            65usize,
+            65usize,
+            false,
+            false,
+        ),
+        (
+            "metal 127x129x65 TN (32x32 rect edge)",
+            127,
+            129,
+            65,
+            true,
+            false,
+        ),
+        ("metal 129x129x65 NT (64x64 edge)", 129, 129, 65, false, true),
+        (
+            "metal 128x128x64 TT (64x64 aligned)",
+            128,
+            128,
+            64,
+            true,
+            true,
+        ),
+    ] {
+        let ma = make_mat(m * k, 0.004);
+        let mb = make_mat(k * n, -0.003);
+        let expected = cpu_gemm_t(m, n, k, &ma, &mb, a_trans, b_trans);
+        let spec = make_f32_gemm_spec(m as u32, n as u32, k as u32, a_trans, b_trans);
+        let msl_k = msl::emit_kernel(&spec).expect("emit tiered MSL GEMM");
+        let got = bytes_to_f32_vec(
+            &mtl.run_kernel(
+                &msl_k,
+                &[&f32_slice_to_bytes(&ma), &f32_slice_to_bytes(&mb)],
+            )
+            .unwrap_or_else(|e| panic!("{label} failed: {e}")),
+        );
+        assert_close(&got, &expected, 2e-2, label);
+    }
+
+    // Live 64x64-tiled f16 GEMM (128x128x64) with f32 accumulation.
+    let a128 = make_mat(128 * 64, 0.003);
+    let b128 = make_mat(64 * 128, -0.002);
+    let exp128_f16 = cpu_gemm_t(128, 128, 64, &a128, &b128, false, false);
+    let f16_big = make_f16_gemm_spec(128, 128, 64, false);
+    let f16_big_msl = msl::emit_kernel(&f16_big).expect("emit 128x128 f16 MSL");
+    let got_f16_big = bytes_to_f16_as_f32_vec(
+        &mtl.run_kernel(
+            &f16_big_msl,
+            &[&f16_slice_to_bytes(&a128), &f16_slice_to_bytes(&b128)],
+        )
+        .expect("metal 128x128 f16 tiled gemm"),
+    );
+    assert_close(&got_f16_big, &exp128_f16, 1e-1, "metal 128x128 f16 gemm");
+
+    // Chained resident dispatch_batched (C = A @ B, D = C @ B) flushed by download.
+    let chain_a = make_mat(128 * 128, 0.002);
+    let chain_b = make_mat(128 * 128, -0.002);
+    let chain_c = cpu_gemm_t(128, 128, 128, &chain_a, &chain_b, false, false);
+    let chain_d = cpu_gemm_t(128, 128, 128, &chain_c, &chain_b, false, false);
+    let chain_spec = make_f32_gemm_spec(128, 128, 128, false, false);
+    let chain_msl = msl::emit_kernel(&chain_spec).expect("emit 128x128 chain MSL");
+    let chain_pipe = mtl
+        .compile_pipeline(&chain_msl)
+        .expect("compile chain pipe");
+    let buf_a = mtl.upload(&f32_slice_to_bytes(&chain_a)).expect("upload a");
+    let buf_b = mtl.upload(&f32_slice_to_bytes(&chain_b)).expect("upload b");
+    let mut buf_c = mtl.alloc_buffer(128 * 128 * 4).expect("alloc c");
+    let mut buf_d = mtl.alloc_buffer(128 * 128 * 4).expect("alloc d");
+    mtl.dispatch_batched(
+        &chain_pipe,
+        &[&buf_a, &buf_b],
+        &mut buf_c,
+        chain_msl.dispatch_groups(),
+        chain_msl.threads_per_threadgroup(),
+    )
+    .expect("batched dispatch 1");
+    mtl.dispatch_batched(
+        &chain_pipe,
+        &[&buf_c, &buf_b],
+        &mut buf_d,
+        chain_msl.dispatch_groups(),
+        chain_msl.threads_per_threadgroup(),
+    )
+    .expect("batched dispatch 2");
+    let got_chain_d = bytes_to_f32_vec(&mtl.download(&buf_d).expect("download chained d"));
+    assert_close(&got_chain_d, &chain_d, 5e-2, "metal batched chained gemm");
 }
 
 fn parse_result_checksum(stdout: &str) -> f32 {
