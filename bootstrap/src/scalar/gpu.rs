@@ -30,6 +30,7 @@ const U8: Type = Type::Int(Bits::B8);
 const CTX_SIZE: u64 = 65536;
 
 // Metal fields in GpuCtx.
+const OFF_MTL_SIMDGROUP: u64 = 8;
 const OFF_MTL_DEVICE: u64 = 16;
 const OFF_MTL_QUEUE: u64 = 24;
 const OFF_OBJC_GET_CLASS: u64 = 32;
@@ -171,10 +172,26 @@ fn idx_addr(b: &mut Builder, base: Value, idx: Value, stride: Value) -> Value {
 }
 
 fn store_bytes(b: &mut Builder, base: Value, bytes: &[u8]) {
-    for (i, &byte) in bytes.iter().enumerate() {
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let word = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
         let addr = at_off(b, base, i as u64);
-        let v = b.int(Bits::B8, u64::from(byte));
+        let v = b.int(Bits::B64, word);
         b.store(addr, v);
+        i += 8;
+    }
+    if i + 4 <= bytes.len() {
+        let word = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+        let addr = at_off(b, base, i as u64);
+        let v = b.int(Bits::B32, u64::from(word));
+        b.store(addr, v);
+        i += 4;
+    }
+    while i < bytes.len() {
+        let addr = at_off(b, base, i as u64);
+        let v = b.int(Bits::B8, u64::from(bytes[i]));
+        b.store(addr, v);
+        i += 1;
     }
 }
 
@@ -318,90 +335,37 @@ pub(super) fn fail_no_device() -> Function {
     b.finish(&[])
 }
 
-/// Prints a clear Metal runtime error diagnostic (plus `NSError.localizedDescription`
-/// when `err_obj != 0`) to stderr and exits with status 1 so Metal shader, pipeline,
-/// buffer, or dispatch failures are never swallowed silently.
+/// Prints a concise Metal runtime error diagnostic (error code +
+/// `NSError.localizedDescription` when `err_obj != 0`) to stderr and exits with
+/// status 1 so Metal shader, pipeline, buffer, or dispatch failures are never
+/// swallowed silently.
 pub(super) fn fail_metal() -> Function {
     let mut b = Builder::new();
     let [ctx, code, err_obj] = b.params(&[ADDR, U64, U64])[..] else {
         unreachable!()
     };
 
-    let messages: &[(u64, &[u8])] = &[
-        (
-            MTL_ERR_SHADER_COMPILE,
-            b"smith: Metal MSL shader compilation failed",
-        ),
-        (
-            MTL_ERR_ENTRY_NOT_FOUND,
-            b"smith: Metal entry point not found in compiled library",
-        ),
-        (
-            MTL_ERR_PIPELINE_CREATE,
-            b"smith: Metal compute pipeline creation failed",
-        ),
-        (
-            MTL_ERR_BUFFER_ALLOC,
-            b"smith: Metal buffer allocation failed",
-        ),
-        (
-            MTL_ERR_BUFFER_CONTENTS,
-            b"smith: Metal buffer contents returned null",
-        ),
-        (
-            MTL_ERR_BUFFER_BOUNDS,
-            b"smith: Metal download size exceeds buffer length",
-        ),
-        (MTL_ERR_CMD_BUF, b"smith: Metal commandBuffer returned nil"),
-        (
-            MTL_ERR_ENCODER,
-            b"smith: Metal computeCommandEncoder returned nil",
-        ),
-        (
-            MTL_ERR_CMD_EXEC,
-            b"smith: Metal command buffer execution failed",
-        ),
-    ];
-
-    let msg_buf = frame(&mut b, 64);
-    let (after_msg, _) = b.block(&[]);
-
-    for &(err_code, text) in messages {
-        let c = b.int(Bits::B64, err_code);
-        let is_match = b.compare(Compare::Equal, code, c);
-        let (hit_blk, _) = b.block(&[]);
-        let (next_blk, _) = b.block(&[]);
-        branch(&mut b, is_match, hit_blk, vec![], next_blk, vec![]);
-
-        b.at(hit_blk);
-        store_bytes(&mut b, msg_buf, text);
-        let len = b.int(Bits::B64, text.len() as u64);
-        b.emit(
-            Op::System {
-                call: System::Write(Stream::Stderr),
-                args: vec![msg_buf, len],
-            },
-            &[],
-        );
-        b.jump(after_msg, vec![]);
-
-        b.at(next_blk);
-    }
-
-    // Fallback prefix for unknown error code.
-    const FALLBACK: &[u8] = b"smith: Metal runtime error";
-    store_bytes(&mut b, msg_buf, FALLBACK);
-    let fb_len = b.int(Bits::B64, FALLBACK.len() as u64);
+    // Emit "smith: Metal error #<digit>" (21 bytes) into a single stack buffer
+    // to keep the generated native executable compact across all targets.
+    const PREFIX: &[u8] = b"smith: Metal error #";
+    let msg_buf = frame(&mut b, 24);
+    store_bytes(&mut b, msg_buf, PREFIX);
+    let mask = b.int(Bits::B64, 0xf);
+    let digit64 = b.binary(Binary::And, code, mask);
+    let digit8 = b.narrow(digit64, Bits::B8);
+    let ascii0 = b.int(Bits::B8, u64::from(b'0'));
+    let ch = b.binary(Binary::Add, digit8, ascii0);
+    let digit_slot = at_off(&mut b, msg_buf, PREFIX.len() as u64);
+    b.store(digit_slot, ch);
+    let msg_len = b.int(Bits::B64, (PREFIX.len() + 1) as u64);
     b.emit(
         Op::System {
             call: System::Write(Stream::Stderr),
-            args: vec![msg_buf, fb_len],
+            args: vec![msg_buf, msg_len],
         },
         &[],
     );
-    b.jump(after_msg, vec![]);
 
-    b.at(after_msg);
     let zero64 = b.int(Bits::B64, 0);
     let has_err = b.compare(Compare::LessU, zero64, err_obj);
     let (print_err, _) = b.block(&[]);
@@ -804,6 +768,24 @@ pub(super) fn init_metal() -> Function {
     let ns_cls = call_c(&mut b, arg_buf, objc_get_class, &[str_buf]);
     let addr = at_off(&mut b, ctx, OFF_CLS_NSSTRING);
     b.store(addr, ns_cls);
+
+    // `MTLGPUFamilyApple7` (1007) = Apple Silicon M1+ with native hardware
+    // `simdgroup_matrix` (`simdgroup_float8x8`) support.
+    let sel_supports_family = reg_sel(&mut b, arg_buf, sel_reg, str_buf, b"supportsFamily:\0");
+    let apple7 = b.int(Bits::B64, 1007);
+    let simd_raw = call_c(
+        &mut b,
+        arg_buf,
+        msg_send,
+        &[device, sel_supports_family, apple7],
+    );
+    let mask_u8 = b.int(Bits::B64, 0xff);
+    let simd_byte = b.binary(Binary::And, simd_raw, mask_u8);
+    let has_simd = b.compare(Compare::LessU, zero64, simd_byte);
+    let one64 = b.int(Bits::B64, 1);
+    let simd_flag = b.choose(has_simd, one64, zero64);
+    let addr = at_off(&mut b, ctx, OFF_MTL_SIMDGROUP);
+    b.store(addr, simd_flag);
 
     let one8 = b.int(Bits::B8, 1);
     b.ret(vec![one8]);
@@ -1845,6 +1827,7 @@ pub(super) fn dispatch(
     upload_fn: usize,
     download_fn: usize,
     free_fn: usize,
+    copy_fn: usize,
 ) -> Function {
     let mut b = Builder::new();
     let [
@@ -1983,12 +1966,48 @@ pub(super) fn dispatch(
     let sel_rel = load_off(&mut b, U64, ctx, OFF_SEL_RELEASE);
     let utf8 = b.int(Bits::B64, 4); // NSUTF8StringEncoding
 
+    // On non-Apple7 Metal GPUs (e.g. Intel Macs), prepend
+    // `#define SMITH_NO_SIMDGROUP_MATRIX 1\n` so tiled GEMM shaders compile
+    // their scalar fallback instead of referencing `simdgroup_float8x8`.
+    let simd_ok = load_off(&mut b, U64, ctx, OFF_MTL_SIMDGROUP);
+    let has_simd = b.compare(Compare::LessU, zero64, simd_ok);
+    let (rm_no_simd, _) = b.block(&[]);
+    let (rm_have_src, rmp) = b.block(&[ADDR, U64]);
+    let [eff_ptr, eff_len] = rmp[..] else {
+        unreachable!()
+    };
+    branch(
+        &mut b,
+        has_simd,
+        rm_have_src,
+        vec![shader_ptr, shader_len],
+        rm_no_simd,
+        vec![],
+    );
+
+    b.at(rm_no_simd);
+    const NO_SIMD_PREFIX: &[u8] = b"#define SMITH_NO_SIMDGROUP_MATRIX 1\n";
+    let prefix_len = b.int(Bits::B64, NO_SIMD_PREFIX.len() as u64);
+    let total_len = b.binary(Binary::Add, prefix_len, shader_len);
+    let tmp_buf = b.emit(
+        Op::System {
+            call: System::Allocate,
+            args: vec![total_len],
+        },
+        &[ADDR],
+    )[0];
+    store_bytes(&mut b, tmp_buf, NO_SIMD_PREFIX);
+    let dst_body = at_off(&mut b, tmp_buf, NO_SIMD_PREFIX.len() as u64);
+    let _ = b.call(copy_fn, vec![dst_body, shader_ptr, shader_len], &[]);
+    b.jump(rm_have_src, vec![tmp_buf, total_len]);
+
+    b.at(rm_have_src);
     let src_alloc = call_c(&mut b, arg_buf_rm, msg_send, &[ns_cls, sel_alloc]);
     let src_ns = call_c(
         &mut b,
         arg_buf_rm,
         msg_send,
-        &[src_alloc, sel_init_b, shader_ptr, shader_len, utf8],
+        &[src_alloc, sel_init_b, eff_ptr, eff_len, utf8],
     );
     let err_slot = frame(&mut b, 8);
     b.store(err_slot, zero64);

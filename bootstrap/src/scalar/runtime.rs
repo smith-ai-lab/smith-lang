@@ -415,6 +415,7 @@ fn built(kind: Runtime, place: &mut dyn FnMut(Runtime) -> usize) -> Function {
             place(Runtime::GpuUpload),
             place(Runtime::GpuDownload),
             place(Runtime::GpuFree),
+            place(Runtime::Copy),
         ),
         Runtime::WindowEnabled => super::window::is_enabled(),
         Runtime::WindowWriteAll => super::window::write_all(),
