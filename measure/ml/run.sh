@@ -24,11 +24,16 @@ file_bytes() {
   fi
 }
 
-# Build the release Smith compiler if not already present.
-smith="$root/bootstrap/target/release/smith"
-if [ ! -x "$smith" ]; then
-  echo "Building smith compiler (release)..." >&2
-  (cd "$root/bootstrap" && CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=1 cargo build --release --locked)
+# Build the release Smith compiler unless overridden via SMITH.
+if [ -n "${SMITH:-}" ]; then
+  smith="$SMITH"
+  if [ ! -x "$smith" ]; then
+    echo "error: SMITH='$smith' is not executable" >&2
+    exit 1
+  fi
+else
+  smith="$root/bootstrap/target/release/smith"
+  (cd "$root/bootstrap" && cargo build --release --locked --quiet)
 fi
 
 # Pick C compiler and check whether -march=native is supported.
@@ -77,21 +82,66 @@ if command -v python3 >/dev/null 2>&1; then
   fi
 fi
 
+failed=0
+
+format_exit() {
+  rc="$1"
+  if [ "$rc" -gt 128 ]; then
+    sig_num=$((rc - 128))
+    sig_name=$(kill -l "$sig_num" 2>/dev/null || true)
+    if [ -n "$sig_name" ]; then
+      case "$sig_name" in
+        SIG*) ;;
+        *) sig_name="SIG$sig_name" ;;
+      esac
+      printf 'exit=%s (%s)' "$rc" "$sig_name"
+      return
+    fi
+  fi
+  printf 'exit=%s' "$rc"
+}
+
 # Helper: run a command under rss_runner, parse RESULT + RUNNER lines, and print a table row.
 run_and_record() {
-  bin_size="$1"
-  shift
+  fb_bench="$1"
+  fb_backend="$2"
+  bin_size="$3"
+  shift 3
   out_file="$work/out.txt"
   err_file="$work/err.txt"
-  "$work/rss_runner" "$@" >"$out_file" 2>"$err_file"
+  rc=0
+  "$work/rss_runner" "$@" >"$out_file" 2>"$err_file" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    exit_desc=$(format_exit "$rc")
+    echo "error: benchmark failed ($exit_desc): $*" >&2
+    if [ -s "$out_file" ]; then
+      echo "--- stdout ---" >&2
+      cat "$out_file" >&2
+    fi
+    if [ -s "$err_file" ]; then
+      echo "--- stderr ---" >&2
+      cat "$err_file" >&2
+    fi
+    printf "%-20s %-14s %s\n" "$fb_bench" "$fb_backend" "FAILED ($exit_desc)"
+    failed=1
+    return 0
+  fi
 
-  res_line=$(grep '^RESULT ' "$out_file" | head -n 1)
-  run_line=$(grep '^RUNNER ' "$err_file" | tail -n 1)
+  res_line=$(grep '^RESULT ' "$out_file" | head -n 1 || true)
+  run_line=$(grep '^RUNNER ' "$err_file" | tail -n 1 || true)
   if [ -z "$res_line" ]; then
     echo "error: missing RESULT line from command: $*" >&2
-    cat "$out_file" >&2
-    cat "$err_file" >&2
-    exit 1
+    if [ -s "$out_file" ]; then
+      echo "--- stdout ---" >&2
+      cat "$out_file" >&2
+    fi
+    if [ -s "$err_file" ]; then
+      echo "--- stderr ---" >&2
+      cat "$err_file" >&2
+    fi
+    printf "%-20s %-14s %s\n" "$fb_bench" "$fb_backend" "FAILED (missing RESULT)"
+    failed=1
+    return 0
   fi
 
   awk -v res="$res_line" -v run="$run_line" -v bsize="$bin_size" '
@@ -136,18 +186,42 @@ run_and_record() {
 build_and_run_smith() {
   name="$1"
   cp "$here/smith/$name.smith" "$work/$name.smith"
-  (cd "$work" && "$smith" build "$name.smith" >/dev/null)
+  build_log="$work/build.log"
+  rc=0
+  (cd "$work" && "$smith" build "$name.smith") >"$build_log" 2>&1 || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    exit_desc=$(format_exit "$rc")
+    echo "error: smith build failed for $name.smith ($exit_desc)" >&2
+    if [ -s "$build_log" ]; then
+      cat "$build_log" >&2
+    fi
+    printf "%-20s %-14s %s\n" "$name" "smith" "FAILED (build $exit_desc)"
+    failed=1
+    return 0
+  fi
   bsize=$(file_bytes "$work/$name")
-  run_and_record "$bsize" "$work/$name"
+  run_and_record "$name" "smith" "$bsize" "$work/$name"
 }
 
 build_and_run_c() {
   macro="$1"
   out_name="$2"
+  build_log="$work/build.log"
+  rc=0
   # shellcheck disable=SC2086
-  "$cc_bin" $cc_flags "-D$macro" "$here/c/bench.c" -lm -o "$work/$out_name"
+  "$cc_bin" $cc_flags "-D$macro" "$here/c/bench.c" -lm -o "$work/$out_name" >"$build_log" 2>&1 || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    exit_desc=$(format_exit "$rc")
+    echo "error: C build failed for $out_name ($exit_desc)" >&2
+    if [ -s "$build_log" ]; then
+      cat "$build_log" >&2
+    fi
+    printf "%-20s %-14s %s\n" "$out_name" "c" "FAILED (build $exit_desc)"
+    failed=1
+    return 0
+  fi
   bsize=$(file_bytes "$work/$out_name")
-  run_and_record "$bsize" "$work/$out_name"
+  run_and_record "$out_name" "c" "$bsize" "$work/$out_name"
 }
 
 echo "== measure/ml benchmark harness"
@@ -171,26 +245,26 @@ build_and_run_smith gemm_f32_cpu
 build_and_run_smith gemm_f32_gpu
 build_and_run_c BENCH_GEMM_F32 bench_gemm_f32
 if [ "$has_torch" = "1" ]; then
-  run_and_record "-" python3 "$here/pytorch/bench.py" gemm_f32 cpu
+  run_and_record "gemm_f32" "pytorch-cpu" "-" python3 "$here/pytorch/bench.py" gemm_f32 cpu
   if [ "$has_torch_gpu" = "1" ]; then
-    run_and_record "-" python3 "$here/pytorch/bench.py" gemm_f32 auto
+    run_and_record "gemm_f32" "pytorch-gpu" "-" python3 "$here/pytorch/bench.py" gemm_f32 auto
   fi
 fi
 if [ "$has_mlx" = "1" ]; then
-  run_and_record "-" python3 "$here/mlx/bench.py" gemm_f32
+  run_and_record "gemm_f32" "mlx" "-" python3 "$here/mlx/bench.py" gemm_f32
 fi
 
 # 2. GEMM f16 ([128, 128] @ [128, 128], f16 storage + f32 accumulation)
 build_and_run_smith gemm_f16_gpu
 build_and_run_c BENCH_GEMM_F16 bench_gemm_f16
 if [ "$has_torch" = "1" ]; then
-  run_and_record "-" python3 "$here/pytorch/bench.py" gemm_f16 cpu
+  run_and_record "gemm_f16" "pytorch-cpu" "-" python3 "$here/pytorch/bench.py" gemm_f16 cpu
   if [ "$has_torch_gpu" = "1" ]; then
-    run_and_record "-" python3 "$here/pytorch/bench.py" gemm_f16 auto
+    run_and_record "gemm_f16" "pytorch-gpu" "-" python3 "$here/pytorch/bench.py" gemm_f16 auto
   fi
 fi
 if [ "$has_mlx" = "1" ]; then
-  run_and_record "-" python3 "$here/mlx/bench.py" gemm_f16
+  run_and_record "gemm_f16" "mlx" "-" python3 "$here/mlx/bench.py" gemm_f16
 fi
 
 # 2b. Saturated GPU GEMM f32 ([1024, 1024] @ [1024, 1024], persistent Buffer[T])
@@ -201,13 +275,13 @@ build_and_run_smith transformer_titans_cpu
 build_and_run_smith transformer_titans_gpu
 build_and_run_c BENCH_TRANSFORMER_TITANS bench_transformer_titans
 if [ "$has_torch" = "1" ]; then
-  run_and_record "-" python3 "$here/pytorch/bench.py" transformer_titans cpu
+  run_and_record "transformer_titans" "pytorch-cpu" "-" python3 "$here/pytorch/bench.py" transformer_titans cpu
   if [ "$has_torch_gpu" = "1" ]; then
-    run_and_record "-" python3 "$here/pytorch/bench.py" transformer_titans auto
+    run_and_record "transformer_titans" "pytorch-gpu" "-" python3 "$here/pytorch/bench.py" transformer_titans auto
   fi
 fi
 if [ "$has_mlx" = "1" ]; then
-  run_and_record "-" python3 "$here/mlx/bench.py" transformer_titans
+  run_and_record "transformer_titans" "mlx" "-" python3 "$here/mlx/bench.py" transformer_titans
 fi
 
 # 4. Predictive Coding settle_until + local weight update
@@ -215,11 +289,13 @@ build_and_run_smith pc_settle_cpu
 build_and_run_smith pc_settle_gpu
 build_and_run_c BENCH_PC_SETTLE bench_pc_settle
 if [ "$has_torch" = "1" ]; then
-  run_and_record "-" python3 "$here/pytorch/bench.py" pc_settle cpu
+  run_and_record "pc_settle" "pytorch-cpu" "-" python3 "$here/pytorch/bench.py" pc_settle cpu
   if [ "$has_torch_gpu" = "1" ]; then
-    run_and_record "-" python3 "$here/pytorch/bench.py" pc_settle auto
+    run_and_record "pc_settle" "pytorch-gpu" "-" python3 "$here/pytorch/bench.py" pc_settle auto
   fi
 fi
 if [ "$has_mlx" = "1" ]; then
-  run_and_record "-" python3 "$here/mlx/bench.py" pc_settle
+  run_and_record "pc_settle" "mlx" "-" python3 "$here/mlx/bench.py" pc_settle
 fi
+
+exit "$failed"
